@@ -28,6 +28,10 @@ os.environ.setdefault("TQ_NOTIFY_PENDING_DISABLED", "1")
 # 集成用例 `with TestClient(app)` 会把正在运行的实盘会话写成 stopped
 # （2026-11-19 09:45:27 实证：测试进程借 lifespan 改真实 dev.db）。
 os.environ.setdefault("TQ_LIVE_STALE_RECOVERY_DISABLED", "1")
+# 开机自启（2026-11-25）：lifespan 会按 live_sessions.autostart 真正拉起引擎并连
+# 通道/下单链路；测试进程一律关闭，避免误启动真实会话（需要验证的用例直接调
+# core.api.live.autostart_live_sessions 并注入临时库/假引擎）。
+os.environ.setdefault("TQ_LIVE_AUTOSTART_DISABLED", "1")
 # 迁移闸（2026-11-20）：lifespan → core.db.init_db() → alembic upgrade head，
 # 用的是真实配置解析出的库。`with TestClient(app)` 曾把生产 dev.db 从
 # g4a5b6c7d8e9 静默迁到 h5b6c7d8e9f0（12:35 实证）。测试进程一律不迁移。

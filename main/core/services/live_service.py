@@ -2597,6 +2597,8 @@ def list_sessions(db: Session, engines: Optional[Dict[int, LiveEngine]] = None) 
             "failover_enabled": bool(getattr(s, "failover_enabled", False)),
             # H2：待补发拆单剩余笔数（>0 时会话行显示「补发拆单剩余」入口）
             "split_remainder_count": int(split_counts.get(s.id, 0)),
+            # 随系统一起启动（默认 false=保持现状，需手动启动）
+            "autostart": bool(getattr(s, "autostart", False)),
             "status": s.status,
             # 引擎是否真的在本进程注册表中运行（工作台据此区分「状态陈旧」与
             # 真正运行中：status=running 但 engine_running=false = 后端重启后
@@ -3211,6 +3213,8 @@ def create_session(db: Session, data: dict, mode: str) -> dict:
             data.get("intraday_mismatched_risk_enabled")),
         # E1：执行前重判门控（默认关）
         gate_recheck_on_execute=bool(data.get("gate_recheck_on_execute")),
+        # 随系统一起启动（默认关：与升级前一致，需用户手动启动）
+        autostart=bool(data.get("autostart")),
         # G2：盘前参数会话级覆盖（NULL=跟随全局）
         pre_open_auction_enabled=pre_open_patch.get(
             "pre_open_auction_enabled"),
@@ -3356,6 +3360,8 @@ def get_session(db: Session, session_id: int, engine: Optional[LiveEngine] = Non
             if str(getattr(session, "sell_scope", None) or "").strip()
             in SELL_SCOPE_VALUES else "global"),
         "sell_scope_global": live_sell_scope(),
+        # 随系统一起启动（默认 false=保持现状，需手动启动）
+        "autostart": bool(getattr(session, "autostart", False)),
         "status": session.status,
         "started_at": session.started_at,
         "stopped_at": session.stopped_at,
@@ -3472,13 +3478,15 @@ SESSION_EDIT_FIELDS = (
     # G2：盘前参数会话级覆盖（NULL=跟随全局）
     "pre_open_auction_enabled", "pre_open_auction_end_time",
     "pre_open_auction_price_bias_pct",
+    # 随系统一起启动（只影响启动时机，运行中改也不影响当前引擎）
+    "autostart",
 )
 #: 运行中立即生效的字段（纯展示/观测，不影响已加载的交易配置）。
 #: G1 例外：capital_enforce_enabled 是安全开关，运行中必须即时生效（关闭即释放
 #: 借据并回到原资金口径），因此列入立即生效。
 SESSION_IMMEDIATE_FIELDS = frozenset({
     "name", *SESSION_BINDING_FIELDS, "capital_enforce_enabled",
-    "cash_outlet_mode"})
+    "cash_outlet_mode", "autostart"})
 #: 运行中只能「下次启动生效」的字段。
 SESSION_NEXT_START_FIELDS = frozenset(SESSION_EDIT_FIELDS) - SESSION_IMMEDIATE_FIELDS
 
@@ -3599,6 +3607,9 @@ def _normalize_session_patch(db: Session, data: dict,
     if "gate_recheck_on_execute" in data:
         patch["gate_recheck_on_execute"] = bool(
             data.get("gate_recheck_on_execute"))
+    if "autostart" in data:
+        # 随系统一起启动：只影响后端启动时的自动拉起，不改交易语义
+        patch["autostart"] = bool(data.get("autostart"))
     # F1 绑定三选一：单记录 / 运行组 / 拼盘（可空=解除绑定）。合并会话当前值
     # 后校验，避免「只改其中一个」绕过互斥。
     binding_patch: dict = {}

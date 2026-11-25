@@ -2588,6 +2588,9 @@ export interface LiveSessionItem {
   engine?: LiveEngineKey  // 交易引擎（旧数据缺省视作 iquant）
   execution_mode?: LiveExecutionMode  // 执行模式（旧数据缺省视作 auto）
   status: string  // stopped|running|stopping（stopping=引擎真正退出中，仍占用引擎/账户）
+  // 随系统一起启动（默认 false=保持现状，需用户到实盘栏目手动启动）。
+  // 勾选后后端启动时自动串行拉起该会话（只影响启动时机，不改交易语义）。
+  autostart?: boolean
   engine_running?: boolean  // 该会话引擎是否真的在注册表中运行（status=running 但 false=重启后未启动）
   // 账户身份键（launch 成功后由后端解析写入）：qmt:<account>:<type> / gm:<id> /
   // tdx:<account> / ths:<account> / engine:<engine>（取不到账号时降级）

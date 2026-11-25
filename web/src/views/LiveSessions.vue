@@ -1472,6 +1472,21 @@ function dismissStartWarnings(id: number) {
   startWarnings.value = next
 }
 
+/** 随系统一起启动：默认关闭；勾选后后端启动时自动拉起（只影响启动时机）。 */
+const autostartBusy = ref<number | null>(null)
+async function toggleAutostart(s: LiveSessionItem) {
+  if (autostartBusy.value !== null) return
+  autostartBusy.value = s.id
+  try {
+    await updateLiveSession(s.id, { autostart: !s.autostart })
+    load()
+  } catch (e: any) {
+    alert(e?.response?.data?.message || e?.message || '保存「随系统启动」失败')
+  } finally {
+    autostartBusy.value = null
+  }
+}
+
 function confirmKeyboardRisk() {
   if (!ackKeyboardRisk.value || !keyboardRisk.value) return
   const id = keyboardRisk.value.session.id
@@ -2397,6 +2412,7 @@ onUnmounted(() => {
           <th class="col-strategy">组合策略<span class="th-sub">执行模式 · 引擎 · 模式</span></th>
           <th class="col-baseline">资金基准</th>
           <th class="col-status">状态</th>
+          <th class="col-autostart">随系统启动</th>
           <th class="col-scope">存量仓代卖</th>
           <th class="col-actions">操作</th>
         </tr>
@@ -2465,6 +2481,22 @@ onUnmounted(() => {
                   title="监控正常：引擎在册，轮询与风控在线">监控正常</span>
               </div>
             </div>
+          </td>
+          <td class="col-autostart" data-label="随系统启动">
+            <label
+              class="autostart-cell"
+              :title="s.autostart
+                ? '已开启：后端启动后会自动拉起本会话（失败只告警，不阻断其它会话）'
+                : '默认关闭：与升级前一致，需到本页手动点「启动」'"
+            >
+              <input
+                type="checkbox" :checked="!!s.autostart"
+                :disabled="autostartBusy === s.id"
+                data-test="autostart-toggle"
+                @change="toggleAutostart(s)"
+              />
+              <span>{{ s.autostart ? '已开启' : '手动' }}</span>
+            </label>
           </td>
           <td class="col-scope" data-label="存量仓代卖">
             <div class="scope-cell">
@@ -4680,14 +4712,25 @@ onUnmounted(() => {
    4) 状态主徽标与次要徽标分行，行内用 gap 分隔；
    5) 操作分主操作（启动/停止/监控）与次级入口两行。
    所有按钮、可见性条件、接口调用与权限判定均保持原样。 */
-.sessions-table { min-width: 1080px; }
+.sessions-table { min-width: 1200px; }
 .sessions-table thead th { white-space: normal; line-height: 1.3; }
 .sessions-table thead th.col-id { width: 128px; }
 .sessions-table thead th.col-strategy { width: 250px; }
 .sessions-table thead th.col-baseline { width: 132px; }
 .sessions-table thead th.col-status { width: 210px; }
+.sessions-table thead th.col-autostart { width: 96px; }
 .sessions-table thead th.col-scope { width: 132px; }
 .sessions-table thead th.col-actions { width: 236px; }
+.autostart-cell {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--ink-soft);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.autostart-cell input { width: auto; cursor: pointer; }
 .sessions-table tbody td { vertical-align: top; padding: 10px 12px; }
 .sessions-table .th-sub {
   display: block;

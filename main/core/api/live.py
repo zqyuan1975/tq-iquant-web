@@ -421,14 +421,16 @@ def session_signals(
     return ok(data)
 
 
-@router.post("/sessions/{session_id}/start")
-async def start_session(session_id: int, data: Optional[dict] = None,
-                        db: Session = Depends(get_db)):
-    data = data or {}
+async def _start_session_impl(session_id: int, data: dict, db: Session):
+    """启动会话的核心实现（HTTP 路由与开机自启共用）。
+
+    返回 (ok_flag, payload)：ok=True 时 payload 为启动结果 dict；ok=False 时
+    payload 为 ``(status, message[, extra])`` 错误元组。
+    """
     ack_keyboard_risk = bool(data.get("ack_keyboard_risk"))
     session = db.query(LiveSession).filter(LiveSession.id == session_id).first()
     if not session:
-        return err(404, "资源不存在")
+        return False, (404, "资源不存在")
     # C1（终审）：整段「幂等检查 → threadpool 启动（秒级）→ 注册」持 _START_LOCK
     # 串行——并发的第二个 start 会等锁，进锁后见注册表已有引擎 → 幂等返回 running；
     # 不同 session 的并发 start 也被串行化，B6 资源互斥（M1 多会话并行：THS 通道
@@ -436,7 +438,7 @@ async def start_session(session_id: int, data: Optional[dict] = None,
     async with _START_LOCK:
         # 幂等：已在跑直接返回（service 检测 session_id in _ENGINES）
         if session_id in _ENGINES:
-            return ok({"id": session.id, "status": "running"})
+            return True, {"id": session.id, "status": "running"}
 
         # I-6（audit）：同步重活（建引擎 / heartbeat 通道探测 / preflight / recover 重放）
         # 经线程池执行——事件循环不被阻塞（TQ/桥探测失败要等超时，秒级冻结会拖垮 SSE）。
@@ -454,13 +456,11 @@ async def start_session(session_id: int, data: Optional[dict] = None,
             # 结构化 409：data.rule ∈ engine_exclusive/account_exclusive/
             # keyboard_exclusive，data.occupied_by 指认占用方，供前端引导。
             if len(error) >= 3:
-                status, message, extra = error[0], error[1], error[2]
-            else:
-                status, message, extra = error[0], error[1], None
-            return err(status, message, extra)
+                return False, (error[0], error[1], error[2])
+            return False, (error[0], error[1])
         if engine is None:
             # 幂等路径（service 在锁内再查一次注册表，理论上上方已拦，兜底）
-            return ok({"id": session.id, "status": "running"})
+            return True, {"id": session.id, "status": "running"}
 
         # 起 asyncio 循环任务（async 端点内直接在 FastAPI 事件循环建任务）
         asyncio.create_task(engine.start())
@@ -470,13 +470,76 @@ async def start_session(session_id: int, data: Optional[dict] = None,
         # 统一处理 running/started_at/清空上一轮 stopped_at + 启动序号留痕
         svc.mark_session_started(session)
         db.commit()
-        return ok({
+        return True, {
             "id": session.id,
             "status": "running",
             "account_key": getattr(session, "account_key", None),
             "account_key_source": getattr(session, "account_key_source", None),
             "warnings": list(getattr(engine, "start_warnings", []) or []),
-        })
+        }
+
+
+@router.post("/sessions/{session_id}/start")
+async def start_session(session_id: int, data: Optional[dict] = None,
+                        db: Session = Depends(get_db)):
+    ok_flag, payload = await _start_session_impl(session_id, data or {}, db)
+    if not ok_flag:
+        return err(*payload)
+    return ok(payload)
+
+
+#: 开机自启前等待秒数：让 lifespan 后续调度/端口就绪后再拉起引擎（可用参数覆盖）。
+LIVE_AUTOSTART_DELAY_SECONDS = 5.0
+
+
+async def autostart_live_sessions(delay: Optional[float] = None) -> int:
+    """后端启动后自动拉起勾选「随系统一起启动」的会话（默认关闭语义）。
+
+    - 只处理 ``live_sessions.autostart=1`` 的会话；未勾选仍由用户到实盘栏目手动启动；
+    - 串行逐个启动：引擎/账户/键鼠互斥由 ``svc.start_session`` 判定，单个失败只记
+      日志并继续下一个，绝不阻断其它会话或主服务；
+    - ``TQ_LIVE_AUTOSTART_DISABLED=1`` 可整体关闭（测试进程避免误拉起真实会话）；
+    - 返回本次成功拉起的会话数。
+    """
+    if os.environ.get("TQ_LIVE_AUTOSTART_DISABLED") == "1":
+        logger.info("开机自启已禁用（TQ_LIVE_AUTOSTART_DISABLED=1）")
+        return 0
+    wait = LIVE_AUTOSTART_DELAY_SECONDS if delay is None else delay
+    if wait > 0:
+        await asyncio.sleep(wait)
+    try:
+        with SessionLocal() as db:
+            targets = [
+                (row.id, row.name)
+                for row in db.query(LiveSession)
+                .filter(LiveSession.autostart.is_(True))
+                .order_by(LiveSession.id)
+                .all()
+            ]
+    except Exception:  # noqa: BLE001 — 读库失败只告警，不得影响主服务
+        logger.exception("开机自启：读取待启动会话失败（已忽略）")
+        return 0
+    if not targets:
+        return 0
+    started = 0
+    for session_id, name in targets:
+        try:
+            with SessionLocal() as db:
+                ok_flag, payload = await _start_session_impl(session_id, {}, db)
+        except Exception:  # noqa: BLE001 — 单个会话异常不得影响其它会话/主服务
+            logger.exception("开机自启：实盘会话 #%s「%s」启动异常", session_id, name)
+            continue
+        if ok_flag:
+            started += 1
+            logger.warning(
+                "开机自启：实盘会话 #%s「%s」已自动启动（如需停用请取消该会话的"
+                "「随系统一起启动」勾选）", session_id, name)
+        else:
+            logger.warning(
+                "开机自启：实盘会话 #%s「%s」启动失败（%s: %s），需人工处理",
+                session_id, name, payload[0],
+                payload[1] if len(payload) > 1 else "")
+    return started
 
 
 _STOP_AUDIT_OPERATOR = "无鉴权，无法识别操作者"

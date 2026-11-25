@@ -257,6 +257,9 @@ onUnmounted(() => {
                 <td>
                   <span v-if="s.status === 'running'" class="badge badge-green">运行中</span>
                   <span v-else class="badge badge-gray">已停止</span>
+                  <span v-if="s.autostart" class="badge badge-blue"
+                        style="margin-left:6px"
+                        title="已勾选「随系统一起启动」：后端启动后自动拉起本会话">随系统启动</span>
                 </td>
                 <td>
                   <span v-if="(s.reconcile_mismatches || []).length"

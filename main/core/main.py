@@ -1,6 +1,7 @@
 from fastapi import FastAPI, Request
 from fastapi.responses import FileResponse, JSONResponse
 from contextlib import asynccontextmanager
+import asyncio
 import logging
 import os
 
@@ -12,6 +13,7 @@ from core.api.formulas import router as formulas_router
 from core.api.strategies import router as strategies_router
 from core.api.backtest import router as backtest_router
 from core.api.live import router as live_router
+from core.api.live import autostart_live_sessions as _autostart_live_sessions
 from core.api.system import router as system_router
 from core.api.status import router as status_router
 from core.api.tdx import router as tdx_router
@@ -252,7 +254,13 @@ async def lifespan(app: FastAPI):
         except Exception:  # noqa: BLE001 — 调度失败不得阻断交易主服务
             logger.exception("选股宽库构建调度启动失败（主服务继续运行）")
             wide_build_scheduler = None
+    # 开机自启（2026-11-25）：只拉起用户显式勾选「随系统一起启动」的会话（默认关）。
+    # 后台任务、串行启动、单个失败只告警；TQ_LIVE_AUTOSTART_DISABLED=1 可整体关闭。
+    # 与上方僵尸清理的顺序：先置 stopped（冷启动），再由本任务按勾选重新拉起。
+    autostart_task = asyncio.create_task(_autostart_live_sessions())
     yield
+    if not autostart_task.done():
+        autostart_task.cancel()
     if wide_build_scheduler is not None:
         wide_build_scheduler.stop()
     if board_scheduler is not None:

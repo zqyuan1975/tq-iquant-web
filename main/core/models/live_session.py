@@ -135,6 +135,11 @@ class LiveSession(Base):
     # 运行中可切换，引擎每轮 tick 重读本列并同步到各 Portfolio.sell_scope；
     # 全局配置只作新建会话的初始档位来源，本列优先且不反向改写全局配置。
     sell_scope = Column(String(16), nullable=True)
+    # 随系统一起启动（2026-11-25）：1 = 后端启动后自动拉起本会话（串行、失败只告警）；
+    # 0（默认）= 与升级前一致，需用户到实盘栏目手动启动。只影响启动时机，
+    # 不改变任何交易/风控语义。
+    autostart = Column(
+        Boolean, nullable=False, server_default="0", default=False)
     # B2 主备通道（默认关闭）：NULL=未配置备用引擎；failover_enabled=1 时主通道
     # 心跳失败逐日写 channel_failover 建议事件，实际切换仍需人工确认。
     backup_engine = Column(String(16), nullable=True)
