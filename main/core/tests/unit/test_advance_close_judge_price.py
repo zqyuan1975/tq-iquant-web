@@ -189,3 +189,74 @@ def test_no_source_available_is_fail_closed():
     assert sources == {"600000.SH": "none", "000001.SZ": "none"}
     assert lags["600000.SH"] == 60.0       # 仍留痕滞后，便于定位未追平
     assert lags["000001.SZ"] is None
+
+
+# --- 取数链（自有库 → 快照 → 本地）后的来源标注 ---
+
+class _Chain(_Native):
+    """复合取数链替身：有 ``source_chain`` → 不受末级本地源健康态影响。"""
+
+    source_chain = ("snapshot", "tdx_local")
+
+
+def test_chain_source_labels_and_health_not_gating():
+    """复合链即使末级本地源 fallback，也不得跳过整链；来源按 bar 标注解析。"""
+    chain = _Chain({
+        "600000.SH": [dict(
+            _bar("20260805145100", "9.11"), price_source="snapshot")],
+        "000001.SZ": [dict(
+            _bar("20260805145100", "8.88"), price_source="store")],
+    }, fallback=True)
+    closer = _mk_closer(native=chain, synth=_Synth({}))
+
+    prices, sources, _lags = closer._advance_close_prices(_CODES, _TODAY)
+
+    assert prices == {"600000.SH": 9.11, "000001.SZ": 8.88}
+    assert sources == {"600000.SH": "snapshot_synth", "000001.SZ": "store_1m"}
+
+
+def test_chain_unannotated_bar_keeps_legacy_native_label():
+    """无 price_source 标注（旧单源）→ 仍记 native_1m，不误标。"""
+    chain = _Chain({
+        "600000.SH": [_bar("20260805145100", "9.12")],
+        "000001.SZ": [_bar("20260805145100", "8.89")],
+    })
+    closer = _mk_closer(native=chain, synth=_Synth({}))
+
+    _prices, sources, _lags = closer._advance_close_prices(_CODES, _TODAY)
+
+    assert sources == {"600000.SH": "native_1m", "000001.SZ": "native_1m"}
+
+
+def test_chain_local_bar_still_records_native_label():
+    """本地兜底来源 ``tdx_local`` → 判定价仍记 native_1m（兼容既有留档值）。"""
+    chain = _Chain({
+        "600000.SH": [dict(
+            _bar("20260805145100", "9.13"), price_source="tdx_local")],
+        "000001.SZ": [dict(
+            _bar("20260805145100", "8.87"), price_source="tdx_local")],
+    })
+    closer = _mk_closer(native=chain, synth=_Synth({}))
+
+    _prices, sources, _lags = closer._advance_close_prices(_CODES, _TODAY)
+
+    assert sources == {"600000.SH": "native_1m", "000001.SZ": "native_1m"}
+
+
+def test_exec_price_source_reflects_chain_annotation():
+    """执行价（14:53 bar open）来源同样按取数链标注，不一律记 bar_1m。"""
+    chain = _Chain({
+        "600000.SH": [dict(
+            _bar("20260805145300", "9.0", "9.05"), price_source="store")],
+        "000001.SZ": [dict(
+            _bar("20260805145300", "8.8", "8.85"), price_source="snapshot")],
+    })
+    closer = _mk_closer(native=chain, synth=_Synth({}))
+
+    prices, used_fallback, missing, sources = closer._advance_exec_prices(
+        _CODES, _TODAY, (14, 52))
+
+    assert prices == {"600000.SH": 9.05, "000001.SZ": 8.85}
+    assert sources == {"600000.SH": "store_1m", "000001.SZ": "snapshot_synth"}
+    assert used_fallback is False
+    assert missing == []

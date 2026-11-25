@@ -16,7 +16,10 @@ OHLCV 语义：
   close 偏差 ≤ 采样间隔，极值可能漏掉采样间尖峰——1m 级信号/风控可接受）；
 - volume = 快照当日总量差分（Volume 为日累计口径，单位=手），回退异常 clamp 为 0；
   对外输出（1m 与聚合）统一 ×100 转「股」，与 TQ K 线/回测同量纲；
-- 无成交分钟仍产 bar（volume=0、价格持平）——保持 bar 连续性，风控不漏判。
+- 无成交分钟仍产 bar（volume=0、价格持平）——保持 bar 连续性，风控不漏判；
+  但**连续 ≥6 根**「同价且量不前进」判为快照源冻结（实测 2026-11-25 002745：
+  09:32–09:38 快照价 8.73/量 0，同期库内在 8.75–8.80 正常成交），整段丢弃、
+  不推进新鲜度、出 ``snapshot_frozen`` 事件——假 bar 不得进入判定。
 
 时段门控：仅 A 股连续竞价时段（09:30-11:30 / 13:00-15:00，Asia/Shanghai，
 周末硬规则）采样合成；午休/集合竞价不产假 bar。门控关闭时 ``sample()``
@@ -42,6 +45,11 @@ _PM_CLOSE = time(15, 0)
 # 1h 桶余量（count 窗口仍由调用方截断，1m 取数行为不变；每会话内存约
 # code 数 × 130 个小 dict，量级可忽略）。
 _MAX_COMPLETED_BARS = 130
+
+#: 快照源冻结判定阈值：连续这么多根「OHLC 全等且 volume=0」即判冻结。
+#: 6 分钟无任何成交且价格一分不动，对 A 股（含极低流动性票）已远超正常静默；
+#: 阈值过小会把手数极低的真实静默分钟误判成冻结并制造人工缺口。
+FREEZE_MIN_BARS = 6
 
 #: 需要用快照合成 1m 聚合的周期 → 每个周期内含的 1m 根数。
 #: 键与实盘周期口径一致（``1h``，不是回测的 ``60m``）。
@@ -173,10 +181,14 @@ class SnapshotBarSynthesizer:
         codes: List[str],
         fetch_snapshot: FetchSnapshot,
         in_session: SessionGate = default_in_session,
+        freeze_min_bars: int = FREEZE_MIN_BARS,
     ):
         self._codes = list(codes)
         self._fetch = fetch_snapshot
         self._in_session = in_session
+        self.freeze_min_bars = max(int(freeze_min_bars or 0), 2)
+        # 冻结事件回调（引擎注入）：payload 见 _freeze_unlocked。
+        self.on_frozen: Callable[[dict], None] = lambda payload: None
         self._lock = threading.Lock()
         self._reset_all_unlocked()
 
@@ -338,6 +350,10 @@ class SnapshotBarSynthesizer:
         # 最近一根「已闭合」1m bar 的分钟终点（跨 code 取最大）。watchdog 用它
         # 作为行情新鲜度基准：采样/快照拉取一旦停摆，该值不再推进。
         self._last_completed_at: Optional[datetime] = None
+        # 冻结检测状态：当前连续「同价零量」根 / 已判冻结的 code（喂数恢复前
+        # 后续平价零量根一律丢弃）。
+        self._flat_run: Dict[str, List[dict]] = {}
+        self._frozen: set = set()
 
     @property
     def last_completed_at(self) -> Optional[datetime]:
@@ -346,16 +362,87 @@ class SnapshotBarSynthesizer:
             return self._last_completed_at
 
     def _rollover_unlocked(self, now: datetime) -> None:
-        """forming bar 的分钟已结束 → 移入 completed（门控无关，跨午休/隔日补完成）。"""
+        """forming bar 的分钟已结束 → 移入 completed（门控无关，跨午休/隔日补完成）。
+
+        冻结根（连续 ≥``freeze_min_bars`` 根同价零量）不进 ``_completed``、不推进
+        ``_last_completed_at``：既不得进入判定，也不能让 watchdog 把冻结当新鲜。
+        """
         for code in self._codes:
             f = self._forming.get(code)
-            if f is not None and f["label"] <= now:
-                lst = self._completed.setdefault(code, [])
-                lst.append(f)
-                if len(lst) > _MAX_COMPLETED_BARS:
-                    del lst[:len(lst) - _MAX_COMPLETED_BARS]
-                self._last_completed_at = f["label"]
-                self._forming[code] = None
+            if f is None or f["label"] > now:
+                continue
+            self._forming[code] = None
+            if self._freeze_check_unlocked(code, f):
+                continue
+            lst = self._completed.setdefault(code, [])
+            lst.append(f)
+            if len(lst) > _MAX_COMPLETED_BARS:
+                del lst[:len(lst) - _MAX_COMPLETED_BARS]
+            self._last_completed_at = f["label"]
+
+    def _freeze_check_unlocked(self, code: str, bar: dict) -> bool:
+        """判断并处理快照源冻结；返回 True 表示该根必须丢弃。
+
+        判据（第二信号 = 快照累计量连续差分恒为 0）：OHLC 四价全等且 volume=0
+        连续 ``freeze_min_bars`` 根 → 冻结。已判冻结的 code 在喂数恢复（出现任一
+        非平价根或有量根）前，后续平价零量根继续丢弃。
+        """
+        flat = (int(bar.get("volume") or 0) == 0
+                and bar["open"] == bar["high"] == bar["low"] == bar["close"])
+        if not flat:
+            self._flat_run.pop(code, None)
+            self._frozen.discard(code)
+            return False
+        if code in self._frozen:
+            return True
+        run = self._flat_run.setdefault(code, [])
+        run.append(bar)
+        if len(run) < self.freeze_min_bars:
+            return False
+        self._frozen.add(code)
+        self._flat_run.pop(code, None)
+        self._purge_unlocked(code, run)
+        self._freeze_unlocked(code, run)
+        return True
+
+    def _purge_unlocked(self, code: str, run: List[dict]) -> None:
+        """把本轮冻结根中已进入 ``_completed`` 的前几根摘掉（按对象身份）。
+
+        若 ``_last_completed_at`` 正落在被摘掉的根上，回退到剩余根的跨 code
+        最大值——否则冻结期间 watchdog 仍把「假新鲜」当健康。
+        """
+        dropped = {id(b) for b in run}
+        lst = self._completed.get(code) or []
+        kept = [b for b in lst if id(b) not in dropped]
+        if len(kept) == len(lst):
+            return
+        self._completed[code] = kept
+        if (self._last_completed_at is not None
+                and any(b["label"] == self._last_completed_at for b in run)):
+            labels = [b[-1]["label"] for b in self._completed.values() if b]
+            self._last_completed_at = max(labels) if labels else None
+
+    def _freeze_unlocked(self, code: str, run: List[dict]) -> None:
+        """投递冻结事件：票数/根数/时间范围 + 逐根标签（回放据此扣判定次数）。"""
+        labels = [b["label"] for b in run]
+        payload = {
+            "gate": "snapshot_frozen",
+            "code": code,
+            "codes": 1,
+            "bars": len(labels),
+            "window": [labels[0].strftime("%H:%M"), labels[-1].strftime("%H:%M")],
+            "labels": [t.strftime("%H:%M") for t in labels],
+            "freeze_min_bars": self.freeze_min_bars,
+            "at": labels[-1].strftime("%Y-%m-%d %H:%M:%S"),
+        }
+        logger.warning(
+            "快照源疑似冻结，丢弃 %d 根（%s %s–%s）：同价 %.2f 且量不前进",
+            len(labels), code, payload["window"][0], payload["window"][1],
+            float(run[-1]["close"]))
+        try:
+            self.on_frozen(payload)
+        except Exception:
+            logger.warning("快照冻结事件投递失败", exc_info=True)
 
     def _update_forming_unlocked(
         self, code: str, now: datetime, price: float, delta: int,

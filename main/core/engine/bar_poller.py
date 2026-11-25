@@ -33,6 +33,7 @@ from typing import Any, Callable, Dict, List, Optional
 import logging
 
 from .event import BarEvent
+from .live.minute_labels import labels_between
 try:
     from .http_bridge_dispatcher import HttpBridgeDispatcher
 except Exception:
@@ -48,6 +49,17 @@ _BAR_YEAR_MIN = 2000
 _BAR_YEAR_MAX = 2100
 # 越界告警去重：(字段名, 原始值前缀) —— 同一错误形态只报一次，避免刷屏
 _BAR_TIME_WARNED: set = set()
+
+def expected_minute_labels(start: Optional[datetime],
+                           end: Optional[datetime]) -> List[datetime]:
+    """``(start, end)`` 之间应存在的 1m 标签（不含两端）；跨日/逆序 → 空。
+
+    标签集与源规则统一收口在 ``core.engine.live.minute_labels``：有效标签是
+    09:31–11:30 ∪ 13:01–15:00（240 根/日），**不是**「上午 120 + 下午 120」
+    （异常日实测 119 + 121 仍为 240）。13:00 从不是有效标签；源把 11:30 的
+    数据落在 13:00 时，读取层改标回 11:30 保留，不在此计缺口。
+    """
+    return labels_between(start, end)
 
 # 行情轮询窗口默认值(Asia/Shanghai,左闭右开):
 #   09:15 —— 开盘前恢复轮询,给预热缓存留出补齐时间(09:30 首根 bar 不缺历史);
@@ -359,6 +371,9 @@ class BarPoller:
         # 回调:首次基线那根完成 bar 交付一次（BarEvent.baseline=True）。引擎用它放行
         # 已决定好的 deferred 单，但不跑公式信号评估（防重放历史 bar）。
         self.on_baseline_bar: Callable[[BarEvent], None] = lambda bar: None
+        # 回调:1m 水位跳跃审计——(last, 新标签) 之间整根缺失的分钟。缺口必须可见
+        # （源停写/窗口空洞/跨源切换过去会被静默跳过，判定次数就此少一次）。
+        self.on_gap: Callable[[dict], None] = lambda payload: None
 
     @property
     def stock_codes(self) -> List[str]:
@@ -472,6 +487,8 @@ class BarPoller:
         raw_by_code: Dict[str, list] = {}
         # 首次基线那根（各 code 最新完成 bar 合并）：只交付给 on_baseline_bar
         baseline_by_time: Dict[datetime, Dict[str, dict]] = {}
+        # 本轮审计出的 1m 缺口：code -> 缺失标签（不补派，只让缺口可见）
+        gaps: Dict[str, List[datetime]] = {}
         any_data = False
 
         # 一轮行情拉取:批量或逐只(见 _fetch_bars_by_code),后续处理两条路径完全一致
@@ -545,9 +562,42 @@ class BarPoller:
             if completed:
                 self._last_completed[code] = max(completed)
 
+            # 缺 bar 审计（1m）：水位跳跃区间内整根缺失的分钟必须可见，不允许
+            # 静默跳过（跳过的每一分钟 = 少一次判定）。补派轮次是在回填缺口，
+            # 不再重复报账。
+            if (last is not None and new_times and not backfilling
+                    and self._period == "1m"):
+                previous = last
+                for t in sorted(new_times):
+                    missing = expected_minute_labels(previous, t)
+                    if missing:
+                        gaps.setdefault(code, []).extend(missing)
+                    previous = t
+
             # 收集新完成 bar 到合并字典
             for t in new_times:
                 new_by_time.setdefault(t, {})[code] = stime_map[t]
+
+        # 缺根可见：本轮审计到缺口才投递（不补派、不阻断，交上层出 risk 事件）
+        if gaps:
+            payload = {
+                "period": self._period,
+                "missing_total": sum(len(v) for v in gaps.values()),
+                "codes": len(gaps),
+                # 完整缺失标签（台账/回放对齐用），与截断的 sample 分开。
+                "missing": {
+                    code: [t.strftime("%H:%M") for t in labels]
+                    for code, labels in gaps.items()
+                },
+                "sample": {
+                    code: [t.strftime("%H:%M") for t in labels[:10]]
+                    for code, labels in list(gaps.items())[:10]
+                },
+            }
+            try:
+                self.on_gap(payload)
+            except Exception:  # noqa: BLE001 — 审计失败不影响行情主链路
+                logger.warning("分钟缺口事件投递失败", exc_info=True)
 
         # 恢复首轮守护一次性：本轮**有数据**才清除（无数据/异常保留到下一轮，仍安全）。
         # 09:15 恢复时 1m 源常返回空窗口，若此时清掉守护，09:31 首批真实 bar 到来时

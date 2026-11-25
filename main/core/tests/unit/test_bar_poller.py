@@ -23,6 +23,7 @@ from core.engine.bar_poller import (
     DEFAULT_QUOTE_POLL_RESUME,
     BarPoller,
     QuotePollingWindow,
+    expected_minute_labels,
     parse_bar_time,
 )
 from core.engine.event import BarEvent
@@ -824,3 +825,57 @@ def test_resume_guard_survives_empty_first_poll():
     assert poller._last_completed["600000.SH"] == datetime(2026, 8, 5, 9, 30)
     assert poller._resume_guard is False  # 有数据后守护一次性清除
 
+
+# ---------------- 1m 缺根可见 ----------------
+def test_minute_gap_is_reported_not_silently_skipped():
+    """窗口从 10:09 直接跳到 10:13：中间 3 根整根缺失必须审计上报。"""
+    base = {"600000.SH": [_bar("20260805100800", 9.31), _bar("20260805100900", 9.32)]}
+    jump = {"600000.SH": [_bar("20260805100800", 9.31), _bar("20260805100900", 9.32),
+                          _bar("20260805101300", 9.40)]}
+    disp = ClosedBarDispatcher(batches=[base, jump])
+    poller = BarPoller(disp, ["600000.SH"], period="1m", count=10)
+    gaps = []
+    poller.on_gap = gaps.append
+
+    poller.poll()
+    fired = poller.poll()
+
+    assert [b.bar_time for b in fired] == [datetime(2026, 8, 5, 10, 13)]
+    assert gaps == [{
+        "period": "1m",
+        "missing_total": 3,
+        "codes": 1,
+        "missing": {"600000.SH": ["10:10", "10:11", "10:12"]},
+        "sample": {"600000.SH": ["10:10", "10:11", "10:12"]},
+    }]
+
+
+def test_no_gap_when_window_is_continuous():
+    base = {"600000.SH": [_bar("20260805100800", 9.31), _bar("20260805100900", 9.32)]}
+    nxt = {"600000.SH": [_bar("20260805100800", 9.31), _bar("20260805100900", 9.32),
+                         _bar("20260805101000", 9.33)]}
+    poller = BarPoller(ClosedBarDispatcher(batches=[base, nxt]),
+                       ["600000.SH"], period="1m", count=10)
+    gaps = []
+    poller.on_gap = gaps.append
+    poller.poll()
+    poller.poll()
+    assert gaps == []
+
+
+def test_expected_minute_labels_skips_lunch_and_counts_1130():
+    def labels(start, end):
+        return [t.strftime("%H:%M") for t in expected_minute_labels(start, end)]
+
+    assert labels(datetime(2026, 8, 5, 9, 31), datetime(2026, 8, 5, 9, 35)) == [
+        "09:32", "09:33", "09:34"]
+    # 午休不产生缺口；11:30 是「11:29–11:30」的真实成交（TQ 1m 正常日 240 根），
+    # 11:29 → 13:01 的跳跃必须把缺掉的 11:30 报出来（2026-11-24 上游就缺这根）
+    assert labels(datetime(2026, 8, 5, 11, 29), datetime(2026, 8, 5, 13, 1)) == [
+        "11:30"]
+    assert labels(datetime(2026, 8, 5, 11, 30), datetime(2026, 8, 5, 13, 1)) == []
+    assert labels(datetime(2026, 8, 5, 11, 29), datetime(2026, 8, 5, 13, 3)) == [
+        "11:30", "13:01", "13:02"]
+    assert labels(datetime(2026, 8, 5, 11, 29), datetime(2026, 8, 5, 11, 30)) == []
+    # 跨日不审计（隔夜由恢复边界处理）
+    assert labels(datetime(2026, 8, 5, 10, 0), datetime(2026, 8, 6, 9, 33)) == []

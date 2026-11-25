@@ -12,6 +12,7 @@
 """
 from __future__ import annotations
 
+import json
 import os
 import sqlite3
 import threading
@@ -21,7 +22,7 @@ from pathlib import Path
 from typing import Iterable, List, Optional
 
 STORE_FILE_NAME = "minute_store.sqlite3"
-SCHEMA_VERSION = "1"
+SCHEMA_VERSION = "2"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS minute_bars (
@@ -39,6 +40,22 @@ CREATE TABLE IF NOT EXISTS minute_bars (
     PRIMARY KEY (code, period, bar_time)
 ) WITHOUT ROWID;
 CREATE TABLE IF NOT EXISTS minute_meta (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS minute_label_gaps (
+    source             TEXT NOT NULL,
+    trade_date         TEXT NOT NULL,
+    code               TEXT NOT NULL,
+    period             TEXT NOT NULL,
+    missing_labels     TEXT NOT NULL,
+    expected_total     INTEGER NOT NULL,
+    actual_total       INTEGER NOT NULL,
+    morning_count      INTEGER NOT NULL,
+    afternoon_count    INTEGER NOT NULL,
+    known_lunch_mapping INTEGER NOT NULL,
+    affects_judgment   INTEGER NOT NULL,
+    detail             TEXT,
+    updated_at         TEXT NOT NULL,
+    PRIMARY KEY (source, trade_date, code, period)
+) WITHOUT ROWID;
 """
 
 _LOCK = threading.Lock()
@@ -217,21 +234,33 @@ class MinuteStore:
             conn.close()
 
     def recent_bars(self, code: str, period: str = "1m",
-                    count: int = 10) -> List[dict]:
+                    count: int = 10, *,
+                    with_meta: bool = False) -> List[dict]:
+        """最近 ``count`` 根（升序）。
+
+        ``with_meta=True`` 时额外带 ``updated_at``（该行最后一次落库时刻）——
+        实盘优先读层据它判断「标签 <= 墙钟」的最后一根是否已定型（写入发生在
+        分钟结束前说明可能只含前半段数据）。
+        """
         if not self.path.exists():
             return []
         n = max(int(count or 0), 1)
         conn = self._connect()
         try:
             rows = conn.execute(
-                "SELECT bar_time, open, high, low, close, volume, amount "
-                "FROM minute_bars WHERE code=? AND period=? "
+                "SELECT bar_time, open, high, low, close, volume, amount"
+                + (", updated_at" if with_meta else "") +
+                " FROM minute_bars WHERE code=? AND period=? "
                 "ORDER BY bar_time DESC LIMIT ?",
                 (str(code)[:6], str(period), n),
             ).fetchall()
         finally:
             conn.close()
-        return [_row_to_bar(r) for r in reversed(rows)]
+        bars = [_row_to_bar(r) for r in reversed(rows)]
+        if with_meta:
+            for bar, row in zip(bars, reversed(rows)):
+                bar["updated_at"] = row["updated_at"]
+        return bars
 
     def bars_between(self, code: str, period: str, start: str,
                      end: str) -> List[dict]:
@@ -272,6 +301,156 @@ class MinuteStore:
             except (TypeError, ValueError):
                 continue
         return out
+
+    # ------------------------------------------------------------------
+    # 源级可解释缺口台账（1m 标签缺失留档，回放按台账对齐判定次数）
+    # ------------------------------------------------------------------
+
+    def upsert_label_gaps(self, rows: Iterable[dict]) -> int:
+        """写入/覆盖缺口台账行（``source+trade_date+code+period`` 唯一）。
+
+        行字段来自 ``core.engine.live.minute_labels.audit_day``：
+        ``source``/``trade_date``/``code``/``period``/``missing_labels``（列表）/
+        ``expected_total``/``actual_total``（=``total``）/``morning``/``afternoon``
+        （``{"count",..}``）/``known_lunch_mapping``/``affects_judgment``。
+        """
+        payload = []
+        now = _now_iso()
+        for row in rows or []:
+            source = str(row.get("source") or "")
+            day = str(row.get("trade_date") or "")
+            code = str(row.get("code") or "")[:6]
+            period = str(row.get("period") or "1m")
+            if not source or not day or not code:
+                continue
+            morning = row.get("morning") or {}
+            afternoon = row.get("afternoon") or {}
+            detail = {
+                "explainable": row.get("explainable") or [],
+                "unexplained": row.get("unexplained") or [],
+                "unexpected": row.get("unexpected") or [],
+                "morning": morning,
+                "afternoon": afternoon,
+                "source_label": row.get("source_label"),
+                "total_ok": row.get("total_ok"),
+                "judgment_delta": int(row.get("total", 0)) - int(
+                    row.get("expected_total", 240) or 240),
+            }
+            payload.append((
+                source, day, code, period,
+                json.dumps(row.get("missing") or [], ensure_ascii=False),
+                int(row.get("expected_total") or 240),
+                int(row.get("total") or row.get("actual_total") or 0),
+                int(morning.get("count") or 0),
+                int(afternoon.get("count") or 0),
+                1 if row.get("known_lunch_mapping") else 0,
+                1 if row.get("affects_judgment") else 0,
+                json.dumps(detail, ensure_ascii=False),
+                now,
+            ))
+        if not payload:
+            return 0
+        self.ensure_schema()
+        with _LOCK:
+            conn = self._connect()
+            try:
+                conn.executemany(
+                    "INSERT INTO minute_label_gaps"
+                    "(source, trade_date, code, period, missing_labels,"
+                    " expected_total, actual_total, morning_count,"
+                    " afternoon_count, known_lunch_mapping, affects_judgment,"
+                    " detail, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?) "
+                    "ON CONFLICT(source, trade_date, code, period) DO UPDATE SET "
+                    "missing_labels=excluded.missing_labels, "
+                    "expected_total=excluded.expected_total, "
+                    "actual_total=excluded.actual_total, "
+                    "morning_count=excluded.morning_count, "
+                    "afternoon_count=excluded.afternoon_count, "
+                    "known_lunch_mapping=excluded.known_lunch_mapping, "
+                    "affects_judgment=excluded.affects_judgment, "
+                    "detail=excluded.detail, updated_at=excluded.updated_at",
+                    payload,
+                )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+        return len(payload)
+
+    def label_gaps(self, trade_date: Optional[str] = None,
+                   source: Optional[str] = None, code: Optional[str] = None,
+                   period: Optional[str] = None) -> List[dict]:
+        """读缺口台账（可按交易日/源/代码过滤，按日期与代码升序）。"""
+        if not self.path.exists():
+            return []
+        self.ensure_schema()
+        clauses = []
+        params: List[object] = []
+        if trade_date:
+            clauses.append("trade_date=?")
+            params.append(str(trade_date)[:10])
+        if source:
+            clauses.append("source=?")
+            params.append(str(source))
+        if code:
+            clauses.append("code=?")
+            params.append(str(code)[:6])
+        if period:
+            clauses.append("period=?")
+            params.append(str(period))
+        where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+        conn = self._connect()
+        try:
+            rows = conn.execute(
+                "SELECT source, trade_date, code, period, missing_labels,"
+                " expected_total, actual_total, morning_count,"
+                " afternoon_count, known_lunch_mapping, affects_judgment,"
+                " detail, updated_at FROM minute_label_gaps" + where +
+                " ORDER BY trade_date ASC, code ASC", params,
+            ).fetchall()
+        finally:
+            conn.close()
+        out: List[dict] = []
+        for row in rows:
+            try:
+                missing = json.loads(row["missing_labels"] or "[]")
+            except ValueError:
+                missing = []
+            try:
+                detail = json.loads(row["detail"] or "{}")
+            except ValueError:
+                detail = {}
+            out.append({
+                "source": row["source"],
+                "trade_date": row["trade_date"],
+                "code": row["code"],
+                "period": row["period"],
+                "missing": missing,
+                "expected_total": int(row["expected_total"]),
+                "actual_total": int(row["actual_total"]),
+                "morning_count": int(row["morning_count"]),
+                "afternoon_count": int(row["afternoon_count"]),
+                "known_lunch_mapping": bool(row["known_lunch_mapping"]),
+                "affects_judgment": bool(row["affects_judgment"]),
+                "detail": detail,
+                "updated_at": row["updated_at"],
+            })
+        return out
+
+    def label_gap_summary(self, trade_date: Optional[str] = None) -> dict:
+        """台账汇总：票数、真缺口票数、影响判定票数、判定次数净差。"""
+        rows = self.label_gaps(trade_date=trade_date)
+        days = sorted({r["trade_date"] for r in rows})
+        return {
+            "rows": len(rows),
+            "days": days,
+            "flagged": sum(1 for r in rows if r["missing"]),
+            "affects_judgment": sum(1 for r in rows if r["affects_judgment"]),
+            "judgment_delta": sum(
+                int(r["actual_total"]) - int(r["expected_total"]) for r in rows),
+        }
 
     def aggregate_5m(self, code: str, start: str, end: str,
                      min_bars: int = 5) -> List[dict]:

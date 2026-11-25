@@ -2,7 +2,8 @@
 
 **不改** ``NativeMinuteDispatcher`` 的任何既有语义——本类只做包装：
 
-- ``query_quotes_batch`` 先查自有存储（只取 ``label <= now`` 的已闭合 bar）；
+- ``query_quotes_batch`` 先查自有存储（只取 ``label <= now`` 且已定型的已闭合
+  bar；``updated_at < 标签`` 的最后一根视为未写完，等下一轮落库定型再判定）；
 - 只有当该票最新已闭合标签不落后于「当前期望闭合桶」超过
   ``frontier_max_lag`` 根时才采用存储结果；
 - 其余情况（空、落后、存储异常、非 1m 周期）整批/逐票**原样委托 inner**，
@@ -11,6 +12,8 @@
 
 判定口径与 ``NativeMinuteDispatcher`` 一致：标签=分钟桶终点，只看标签
 <= 当前墙钟的 bar；非交易时段不要求「新鲜」（取上一时段收盘数据即可）。
+13:00 不是有效 1m 标签（下午首根是 13:01）：按源约定折叠——同日已有 11:30
+孪生则丢 13:00；只有 13:00 则改标为 11:30 保留（该行承载 11:29–11:30）。
 """
 from __future__ import annotations
 
@@ -21,6 +24,7 @@ from datetime import datetime
 from typing import Callable, Dict, Iterable, List, Optional
 
 from core.engine.bar_poller import parse_bar_time
+from core.engine.live.minute_labels import fold_lunch_labels
 from core.engine.live.native_minute import closed_bars
 from core.engine.live.snapshot_bars import default_in_session
 from core.engine.live.timing import now_shanghai
@@ -30,6 +34,20 @@ from .store import MinuteStore
 logger = logging.getLogger(__name__)
 
 PERIOD_1M = "1m"
+
+
+def _parse_updated_at(value) -> Optional[datetime]:
+    """解析存储行的 ``updated_at``（ISO，naive 上海时间）；不可解析 → None。"""
+    text = str(value or "").strip()
+    if not text:
+        return None
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is not None:
+        parsed = parsed.replace(tzinfo=None)
+    return parsed
 
 
 class StoreFirstMinuteDispatcher:
@@ -82,6 +100,19 @@ class StoreFirstMinuteDispatcher:
         """健康口径完全沿用内层（不新造第二套判定）。"""
         return getattr(self._inner, "minute_health", None)
 
+    @property
+    def synthesizer(self):
+        """内层快照合成器（``MarketDataService`` 自动发现聚合兜底用）。"""
+        return getattr(self._inner, "synthesizer", None)
+
+    @property
+    def source_chain(self):
+        """内层取源优先级（本类恒为链首「自有库」）。"""
+        inner = getattr(self._inner, "source_chain", None)
+        if inner is None:
+            return None
+        return ("store",) + tuple(inner)
+
     def query_quotes_batch(
         self, codes, period: str = PERIOD_1M, count: int = 10,
     ) -> Dict[str, list]:
@@ -131,18 +162,51 @@ class StoreFirstMinuteDispatcher:
 
     def _read_store(self, code: str, count: int,
                     now: datetime) -> tuple[List[dict], bool]:
-        """读存储并只保留已闭合 bar；任何异常都按「未命中」处理。
+        """读存储并只保留可判定的已闭合 bar；任何异常都按「未命中」处理。
 
         返回 ``(bars, failed)``：``failed`` 供保护窗兜底守卫识别「库读失败」。
         """
         try:
-            raw = self._store.recent_bars(code, PERIOD_1M, count + 2)
+            raw = self._store.recent_bars(code, PERIOD_1M, count + 2,
+                                          with_meta=True)
         except Exception:
             logger.warning("分钟存储读取失败 code=%s（回落内层）", code,
                            exc_info=True)
             self._note_read_error()
             return [], True
-        return closed_bars(raw or [], now)[-count:], False
+        # 13:00 按源约定折叠：有 11:30 孪生 → 丢 13:00；只有 13:00 → 改标为
+        # 11:30（区间 11:29–11:30）保留，不能把该分钟丢掉。
+        folded, _info = fold_lunch_labels(raw or [])
+        return self._judgeable_bars(folded, now)[-count:], False
+
+    @staticmethod
+    def _judgeable_bars(raw: List[dict], now: datetime) -> List[dict]:
+        """过滤到「可进入判定」的 1m bar（三道闸，任一不过即丢弃）。
+
+        1. 标签 <= 墙钟（未闭合桶不判定，与原生源同口径）；
+        2. 13:00 不是有效 1m 标签（A 股下午首根是 13:01）。调用方已用
+           :func:`fold_lunch_labels` 按源约定处理过（孪生丢弃 / 改标 11:30），
+           这里只做兜底剔除——正常路径不会命中；
+        3. 剔除未定型根：``updated_at < 标签`` 说明该行最后一次落库发生在该分钟
+           结束之前（盘前预置 / 形成中），内容可能只有前半段，等下一轮写入定型
+           后再判定——不能让「标签已到墙钟」冒充「数据已完整」。
+        """
+        out: List[dict] = []
+        for bar in closed_bars(raw or [], now):
+            label = parse_bar_time(bar)
+            if label is None:
+                continue
+            if label.hour == 13 and label.minute == 0:
+                continue
+            updated_at = _parse_updated_at(bar.get("updated_at"))
+            if updated_at is not None and updated_at < label:
+                continue
+            bar = dict(bar)
+            bar.pop("updated_at", None)
+            # 来源标注：判定价/事件可据此区分「自有库」与内层快照/本地。
+            bar["price_source"] = "store"
+            out.append(bar)
+        return out
 
     def _lag_minutes(self, bars: List[dict], now: datetime) -> Optional[int]:
         """最新已闭合 bar 相对当前分钟桶的落后分钟数；无 bar → None。"""

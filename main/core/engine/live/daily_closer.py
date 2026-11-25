@@ -58,6 +58,26 @@ def _positive_num(value) -> Optional[float]:
     return num if num > 0 else None
 
 
+#: 取数链 ``price_source`` → 判定价留档来源名（顺序：库 → 快照 → 本地）。
+_JUDGE_SOURCE_LABELS = {
+    "store": "store_1m",
+    "snapshot": "snapshot_synth",
+    "tdx_local": "native_1m",
+}
+#: 执行价留档来源名（``bar_1m`` 仍表示「真实 1m K 线」，含自有库/本地）。
+_EXEC_SOURCE_LABELS = {
+    "store": "store_1m",
+    "snapshot": "snapshot_synth",
+    "tdx_local": "bar_1m",
+}
+
+
+def _bar_source(row: dict, labels: dict, default: str) -> str:
+    """按行内 ``price_source`` 标注解析来源名；无标注（旧链路）回 default。"""
+    key = str((row or {}).get("price_source") or "").strip()
+    return labels.get(key, default)
+
+
 # 上海 14:30 日终估值驱动（E5/E6 update_daily：daily_loss 推进/恢复、熔断次日恢复）。
 _DAILY_CLOSE_TIME = (14, 30)
 # 15:05 日线级别（1d/1w/1mon）信号轮次：等周期收盘价落定后用**完整 bar**计算。
@@ -692,9 +712,10 @@ class DailyCloser:
         """14:50 判定留档：判定价 + 信号方向 + 判定价/执行价双来源（逐只）。
 
         写 LiveDecisionEvent(gate="advance_close_judgement")，同日幂等。
-        ``judge_sources``（``native_1m``/``snapshot_synth``/``none``）与
-        ``exec_sources``（``bar_1m``/``snapshot_synth``/``fallback_1451``）
-        **分别记录，不合并**；``judge_lags`` 为原生判定价滞后秒数。
+        ``judge_sources``（``store_1m``/``snapshot_synth``/``native_1m``/``none``）
+        与 ``exec_sources``（``store_1m``/``bar_1m``/``snapshot_synth``/
+        ``fallback_1451``）**分别记录，不合并**；``judge_lags`` 为取数链末根
+        相对 14:51 的滞后秒数。
         """
         start = datetime.combine(today, time.min)
         end = start + timedelta(days=1)
@@ -1204,40 +1225,50 @@ class DailyCloser:
         )
 
     def _native_snapshot(self):
-        """返回 ``(native, live)``：原生 1m 调度器与当前是否可用。
+        """返回 ``(chain, live)``：盘中 1m 取数链与「是否可整链取数」。
 
-        ``native`` 是 ``BarPoller._dispatcher``（``NativeMinuteDispatcher``），
-        不是 ``MarketDataService._native_minute``——后者只是 ``minute_health``
-        健康态对象（见 ``market_data.py`` 的构造注释），没有取数方法。
-        ``live=False`` 表示未启用（非原生分发器 / 无 health）、健康态为
-        stalled/fallback 或读健康失败；此时该 code 必须回落快照合成（逐只判定，
-        不整批降级）。
+        ``chain`` 是 ``BarPoller._dispatcher``，现为「自有库 → 盘中快照 →
+        通达信本地」复合链（``SnapshotFirstMinuteDispatcher``，外层可能再包
+        ``StoreFirstMinuteDispatcher``）。``live`` 语义：
+
+        - 复合链（有 ``source_chain``）：恒为 True——快照是二级、自有库最优先，
+          末级本地源停滞不影响整链取数；
+        - 旧单源（``NativeMinuteDispatcher``）：沿用健康态判定（stalled/fallback
+          → False → 调用方回落快照合成）。
+
+        判定价来源由每根 bar 的 ``price_source`` 标注（``store`` / ``snapshot``
+        / ``tdx_local``）解析，见 ``_bar_source``。
         """
         poller = getattr(self._market_data, "_bar_poller", None)
-        native = getattr(poller, "_dispatcher", None)
-        health = getattr(native, "minute_health", None) if native is not None else None
-        if health is None or not hasattr(native, "query_quotes_batch"):
+        chain = getattr(poller, "_dispatcher", None)
+        if chain is None or not hasattr(chain, "query_quotes_batch"):
+            return None, False
+        if getattr(chain, "source_chain", None):
+            return chain, True
+        health = getattr(chain, "minute_health", None)
+        if health is None:
             return None, False
         try:
-            return native, not health.is_fallback(self._clock())
+            return chain, not health.is_fallback(self._clock())
         except Exception:  # noqa: BLE001
-            return native, False
+            return chain, False
 
     def _advance_close_prices(self, codes, today):
-        """14:50 判定价：原生 1m 优先，不足逐只回落快照合成，最后 fail-closed。
+        """14:50 判定价：取数链（库 → 快照 → 本地）优先，不足回落合成。
 
         返回 ``(prices, sources, lags)``：
           - prices：{code: close}；
-          - sources：{code: ``native_1m`` / ``snapshot_synth`` / ``none``}（逐只）；
-          - lags：{code: 滞后秒数或 None}——原生最后一根标签相对 14:51 的差距，
-            用于说明为何回落（未追平）；非原生来源为 None。
+          - sources：{code: ``store_1m`` / ``snapshot_synth`` / ``native_1m`` /
+            ``none``}（逐只，按 bar 的 ``price_source`` 标注解析）；
+          - lags：{code: 滞后秒数或 None}——最后一根标签相对 14:51 的差距，
+            用于说明为何回落（未追平）；非该链来源为 None。
 
         回落条件（逐 code，命中任一即回落合成）：
-          1. ``live.native_minute.enabled`` 未开（``native is None``）；
-          2. 原生源 stalled / fallback 健康态；
+          1. 无可用取数链（非快照合成通道且无链）；
+          2. 旧单源健康态 stalled / fallback（复合链不受末级本地源健康影响）；
           3. 取回的最后一根标签 ≠ 14:51（不得用 14:50/14:52 顶替）；
           4. 价格无效（0 / 负 / 缺失）。
-        全部复用既有 NativeMinuteDispatcher 与 SnapshotBarSynthesizer，不另写取价。
+        全部复用既有取数链与 SnapshotBarSynthesizer，不另写取价。
         取不到的 code 不返回价格（调用方重试，绝不伪造）。
         """
         target = datetime.combine(today, time(*_ADVANCE_BAR_LABEL))
@@ -1247,13 +1278,13 @@ class DailyCloser:
         synth = self._advance_synth
         native, live = self._native_snapshot()
 
-        # 1) 原生 1m 优先（逐只）
+        # 1) 取数链（自有库 → 快照 → 通达信本地）逐只取 14:51 标签 bar
         if native is not None and live:
             try:
                 batch = native.query_quotes_batch(codes, "1m", 20) or {}
             except Exception:  # noqa: BLE001
                 logger.warning(
-                    "advance close: native 1m quote failed (session %s)",
+                    "advance close: 取数链 1m 取数失败 (session %s)",
                     self._ctx.session_id, exc_info=True)
                 batch = {}
             for code in codes:
@@ -1275,7 +1306,10 @@ class DailyCloser:
                 if px is None:
                     continue  # 价格无效 → 回落合成
                 prices[code] = px
-                sources[code] = "native_1m"
+                # 来源按链标注解析（store_1m / snapshot_synth / native_1m），
+                # 不再一律记 native_1m——换源必须可解释。
+                sources[code] = _bar_source(
+                    last_row, _JUDGE_SOURCE_LABELS, "native_1m")
 
         lacks = [c for c in codes if c not in prices]
 
@@ -1352,10 +1386,12 @@ class DailyCloser:
           - sources：{code: source}，``bar_1m`` / ``snapshot_synth`` / ``fallback_1451``
             （规范 3.3.2 / D14；逐只留痕，供留档五项审计）。
 
-        优先级（规范 3.3.2）：
-          1. ``bar_1m``：原生 1m（``native_minute`` 开启、未停滞）标签 14:53 的 open；
+        优先级（规范 3.3.2；2026-11-25 取源顺序：自有库 → 快照 → 通达信本地）：
+          1. ``bar_1m``：真实 1m bar（自有库命中记 ``store_1m``；本地兜底记
+             ``bar_1m``）标签 14:53 的 open；
           2. ``snapshot_synth``：既有 ``SnapshotBarSynthesizer.open_at(14:52)``；
-          3. ``fallback_1451``：14:53 起先取原生标签 14:52，再回退合成 ``open_at(14:51)``。
+          3. ``fallback_1451``：14:53 起先取 1m 标签 14:52，再回退合成
+             ``open_at(14:51)``。
         三级都取不到 → ``missing``（调用方 fail-closed，不下单，绝不伪造价格）。
 
         返回 ``(prices, used_fallback, missing, sources)``：
@@ -1363,9 +1399,8 @@ class DailyCloser:
 
         2026-11-23 实测：TQ ``get_history_raw`` 的 1m/5m 最后一根停在上一交易日
         15:00（11-20），1d/1w 到当日；外置「数据下载工具」在运行时会盘中写入
-        ``vipdoc\\*\\minline\\*.lc1``，但今日未运行。因此 ``bar_1m`` 级真实存在，
-        但**条件可用**：仅当下载工具在跑且 ``live.native_minute.enabled=true``；
-        否则唯一当日 1m 来源就是快照合成器。
+        ``vipdoc\\*\\minline\\*.lc1``。2026-11-25 起快照为二级来源、本地为末级，
+        故本地工具忘开时仍能取到真实 1m bar（快照/自有库），不再依赖该工具。
         """
         primary_start = datetime.combine(today, time(*_ADVANCE_EXEC_START))
         fallback_start = datetime.combine(today, time(*_ADVANCE_EXEC_FALLBACK_START))
@@ -1382,17 +1417,21 @@ class DailyCloser:
         fallback_label = fallback_start + timedelta(minutes=1)
 
         def _native_open(codes_wanted, label):
-            """从原生 1m（native_minute）取指定标签 bar 的 open。"""
+            """从取数链取指定标签 bar 的 open → ``{code: (px, 来源名)}``。
+
+            来源名按行内 ``price_source`` 解析（``store_1m`` / ``snapshot_synth``
+            / ``bar_1m``），不再把快照/库的来源一律记成 ``bar_1m``。
+            """
             if not native_live or not codes_wanted:
                 return {}
             try:
                 batch = native.query_quotes_batch(codes_wanted, "1m", 20) or {}
             except Exception:  # noqa: BLE001
                 logger.warning(
-                    "advance exec: native 1m quote failed (session %s)",
+                    "advance exec: 取数链 1m 取数失败 (session %s)",
                     self._ctx.session_id, exc_info=True)
                 return {}
-            out: Dict[str, float] = {}
+            out: Dict[str, tuple] = {}
             for code in codes_wanted:
                 row = None
                 for item in batch.get(code) or []:
@@ -1401,17 +1440,18 @@ class DailyCloser:
                         break
                 px = _positive_num(row.get("open")) if row else None
                 if px is not None:
-                    out[code] = px
+                    out[code] = (
+                        px, _bar_source(row, _EXEC_SOURCE_LABELS, "bar_1m"))
             return out
 
         if synth is not None:
             prices = {}
             sources = {}
-            # 1) 真实 1m bar（native_minute 开启且未停滞）：标签 14:53 的 open。
+            # 1) 真实 1m bar（取数链：库 → 快照 → 本地）：标签 14:53 的 open。
             got = _native_open(list(codes), primary_label)
-            prices.update(got)
-            for code in got:
-                sources[code] = "bar_1m"
+            for code, (px, src) in got.items():
+                prices[code] = px
+                sources[code] = src
             # 2) 快照合成（既有合成器 open_at(14:52)，不另写合成）。
             lacks = [c for c in codes if c not in prices]
             if lacks:
@@ -1429,8 +1469,9 @@ class DailyCloser:
             if use_fallback:
                 lacks = [c for c in codes if c not in prices]
                 got = _native_open(lacks, fallback_label)
-                prices.update(got)
-                for code in got:
+                for code, (px, _src) in got.items():
+                    prices[code] = px
+                    # 来源名表达「用了 14:51 起始 bar 兜底」，不区分库/快照/本地。
                     sources[code] = "fallback_1451"
                 if got:
                     used_fallback = True

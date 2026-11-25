@@ -10,8 +10,17 @@
   ``.lc1`` 聚合），与回测同源，不走快照合成；
 - **只保留标签时间 <= 当前墙钟的已闭合 bar**（标签=区间终点）；最后一根
   正在形成的桶丢弃，不进入信号与风控；
+- **1m 不得用昨日数据冒充当日**：``.lc1`` 由外部下载工具补齐，工具忘开时
+  文件里只有昨日收盘及以前的数据。1m 读取一律丢弃「标签日期 != 今日」的根，
+  绝不让昨日 bar 混进当日判定；
+- **当日无数据即回落**：交易时段内已过该时段首根标签时刻（09:31 / 13:01）
+  仍读不到任何当日 1m 根 → 立即回落快照合成（reason=``no_today_data``），
+  不等停滞阈值；文件缺失/读取异常同样静默降级，不向调用方抛错；
+- **逐票新鲜度**：源级健康只看「最快的那只」，同批里某票落后超过停滞阈值
+  （实测 600000 盘中落后 18 分钟、其余票新鲜）→ 该票本轮按无数据处理，
+  不得用陈旧根冒充当日最新；
 - **判新只看 bar 标签前进**，不看 mtime（下载工具对无变化文件会跳过写盘）；
-- 交易时段内超过 ``stall_timeout_seconds`` 未前进（工具未开/被关/清单未更新）
+- 交易时段内超过 ``stall_timeout_seconds`` 未前进（工具中途被关/清单未更新）
   → 自动回落快照合成，WARNING + risk 事件留痕（原因/时刻/滞后）；恢复前进时
   同样留痕并切回原生；
 - 午休与非交易时段不判停滞，避免 11:30–13:00 误报。
@@ -37,6 +46,10 @@ NATIVE_PERIODS = ("1m", "5m", "15m", "30m", "1h")
 _AM_OPEN = time(9, 30)
 _AM_CLOSE = time(11, 30)
 _PM_OPEN = time(13, 0)
+#: 各交易时段「首根已闭合 1m 标签」时刻：09:31 / 13:01。到点仍无当日数据
+#: 即说明外部下载工具没开（`.lc1` 只剩昨日），必须立即回落快照。
+_AM_FIRST_LABEL = time(9, 31)
+_PM_FIRST_LABEL = time(13, 1)
 
 #: 停滞判定的最短阈值：外部工具 15–30s 一轮，阈值过小会在正常写入间隙误报。
 _MIN_STALL_SECONDS = 60.0
@@ -61,6 +74,42 @@ def latest_closed_bar(bars: List[dict], now: datetime) -> Optional[dict]:
     """``bars`` 中标签 ``<= now`` 的最新一根；没有闭合 bar → None。"""
     closed = closed_bars(bars, now)
     return closed[-1] if closed else None
+
+
+def drop_frozen_tail(bars: List[dict], min_run: int = 6) -> List[dict]:
+    """截掉尾部「OHLCV 完全相同且成交量 > 0」的连续重复段。
+
+    原生 ``.lc1`` 由外部工具直接写盘，异常时会出现「标签在前进、内容却是同一
+    根反复填充」的记录。2026-11-24 实测：601128 自 10:04 起 206 根完全相同
+    （6.26 / 546900），600000 全天 239 根相同（10.75 / 2723600）；用 count=12
+    读 600000 也返回 24 根、后 12 根全是同一根填充。这类记录不会被停滞判定拦下
+    （标签仍在前进），只能在此按内容识别——重复段整体丢弃，交回停滞/回落判定，
+    绝不作为真实 bar 进入信号与风控。
+
+    阈值取 6 根：真实成交里连续 6 分钟「四价相同且成交量逐股相同」几乎不可能，
+    而实测的填充段都远超 6 根；零成交分钟（volume=0）允许相邻重复（停牌/无成交
+    的正常形态），不在此列。
+    """
+    if not bars:
+        return []
+
+    def _key(bar: dict):
+        return (bar.get("open"), bar.get("high"), bar.get("low"),
+                bar.get("close"), bar.get("volume"))
+
+    tail = _key(bars[-1])
+    try:
+        tail_volume = float(tail[4] or 0)
+    except (TypeError, ValueError):
+        tail_volume = 0.0
+    if tail_volume <= 0:
+        return list(bars)
+    start = len(bars) - 1
+    while start > 0 and _key(bars[start - 1]) == tail:
+        start -= 1
+    if len(bars) - start >= max(int(min_run), 2):
+        return list(bars[:start])
+    return list(bars)
 
 
 def fetch_native_bars(
@@ -124,8 +173,15 @@ class MinuteSourceHealth:
 
     # --- 观测 ---
 
-    def observe(self, labels: List[Optional[datetime]], now: Optional[datetime] = None) -> None:
-        """上报本轮已闭合 bar 的标签集合；标签前进则刷新前进时刻并尝试恢复。"""
+    def observe(self, labels: List[Optional[datetime]],
+                now: Optional[datetime] = None,
+                expected_today: bool = False) -> None:
+        """上报本轮已闭合 bar 的标签集合；标签前进则刷新前进时刻并尝试恢复。
+
+        ``expected_today=True``（1m 路径）时额外守一条：已过本时段首根标签
+        时刻仍**没有任何当日标签** → 外部下载工具没开，立即回落快照，不等
+        停滞阈值（否则开盘后 1–3 分钟无数据、判定静默缺失）。
+        """
         now = now or self._clock()
         known = [t for t in (labels or []) if t is not None]
         max_label = max(known) if known else None
@@ -138,7 +194,17 @@ class MinuteSourceHealth:
             self.last_advanced_at = max_label
             if self.in_fallback:
                 self._transition(False, now, "native_recovered")
+        if (expected_today and max_label is None and not self.in_fallback
+                and self._in_session(now)
+                and now.time() >= self._first_label_time(now)):
+            self._transition(True, now, "no_today_data")
+            return
         self._evaluate(now)
+
+    @staticmethod
+    def _first_label_time(now: datetime) -> time:
+        """当前交易时段的首根闭合 1m 标签时刻（09:31 / 13:01）。"""
+        return _AM_FIRST_LABEL if now.time() < _PM_OPEN else _PM_FIRST_LABEL
 
     def _evaluate(self, now: datetime) -> None:
         """按墙钟判定停滞；非交易时段（午休/收盘）不判。"""
@@ -263,6 +329,18 @@ class NativeMinuteDispatcher:
         self._fallback = fallback
         self._fetch_batch = fetch_batch or fetch_native_bars
         self._clock = clock
+        # 取数异常（文件缺失/工具未开）只 WARNING 一次，避免每轮刷 traceback。
+        self._fetch_error_logged = False
+
+    @staticmethod
+    def _today_only(bars: List[dict], now: datetime) -> List[dict]:
+        """只保留标签日期 == 今日的 1m 根（昨日数据不得冒充当日）。"""
+        out: List[dict] = []
+        for bar in bars or []:
+            label = parse_bar_time(bar)
+            if label is not None and label.date() == now.date():
+                out.append(bar)
+        return out
 
     def query_quotes_batch(
         self, codes, period: str = "1m", count: int = 10,
@@ -279,21 +357,71 @@ class NativeMinuteDispatcher:
         fetch_n = n + 2 if key == "1m" else n
         try:
             raw = self._fetch_batch(want, key, fetch_n)
+            self._fetch_error_logged = False
         except Exception:  # noqa: BLE001 — 单轮失败不切换，等停滞阈值判定
-            logger.warning("原生分钟取数失败 period=%s（下一轮重试）", key,
-                           exc_info=True)
+            if not self._fetch_error_logged:
+                logger.warning(
+                    "原生分钟取数失败 period=%s（文件缺失或外部下载工具未开，"
+                    "按无当日数据降级快照；后续轮次不再刷该告警）", key)
+                self._fetch_error_logged = True
+            else:
+                logger.debug("原生分钟取数仍失败 period=%s", key)
             raw = {}
+        if key == "1m":
+            # 工具忘开时文件里只剩昨日及更早的数据：一律丢弃跨日根，
+            # 让健康态按「当日无数据」立即回落快照，绝不用昨日冒充当日。
+            raw = {code: self._today_only(raw.get(code) or [], now)
+                   for code in want}
         out = {
-            code: closed_bars(raw.get(code) or [], now)[-n:]
+            code: closed_bars(drop_frozen_tail(raw.get(code) or []), now)[-n:]
             for code in want
         }
         labels = [
             parse_bar_time(bar) for bars in out.values() for bar in bars
         ]
-        self.minute_health.observe(labels, now)
+        self.minute_health.observe(labels, now, expected_today=(key == "1m"))
         if self.minute_health.is_fallback(now):
             return self._fallback_batch(want, key, n)
+        if key == "1m":
+            # 逐票新鲜度（源级健康只反映「最快的那只」）：同批里某票落后超过
+            # 停滞阈值（如 600000 落后 18 分钟，其余票新鲜）→ 该票本轮按无数据
+            # 处理，交给快照/空，绝不用陈旧根冒充当日最新。午休/盘后不要求新鲜。
+            out = self._drop_stale_codes(out, now)
         return out
+
+    def _drop_stale_codes(self, out: Dict[str, list],
+                          now: datetime) -> Dict[str, list]:
+        """剔除标签落后超过停滞阈值的票（仅交易时段内生效）。
+
+        期望标签取「当前墙钟下最新可能已闭合的 1m 标签」：下午 13:00–13:00:59
+        还没有 13:01 根，期望回退到上午末根 11:30——否则跨午休首轮会把正常
+        持仓全部误判为陈旧。
+        """
+        if not default_in_session(now):
+            return out
+        expected = self._expected_label(now)
+        max_lag = max(1, int(self.minute_health.stall_timeout_seconds // 60))
+        kept: Dict[str, list] = {}
+        for code, bars in out.items():
+            labels = [t for t in (parse_bar_time(b) for b in bars) if t is not None]
+            if labels:
+                lag = int((expected - max(labels)).total_seconds() // 60)
+                if lag > max_lag:
+                    logger.debug(
+                        "本地分钟该票陈旧，本轮不采用 code=%s lag=%dmin", code, lag)
+                    kept[code] = []
+                    continue
+            kept[code] = bars
+        return kept
+
+    @staticmethod
+    def _expected_label(now: datetime) -> datetime:
+        """当前墙钟下最新可能闭合的 1m 标签（下午首根 13:01 前回退 11:30）。"""
+        if _PM_OPEN <= now.time() < _PM_FIRST_LABEL:
+            return datetime.combine(now.date(), _AM_CLOSE)
+        if now.time() < _AM_FIRST_LABEL:
+            return datetime.combine(now.date(), _AM_OPEN)
+        return now.replace(second=0, microsecond=0)
 
     def query_quote(self, code: str, period: str = "1m", count: int = 10) -> list:
         return self.query_quotes_batch([code], period, count).get(str(code), [])

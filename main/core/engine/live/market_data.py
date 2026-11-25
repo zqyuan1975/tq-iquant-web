@@ -75,9 +75,8 @@ class MarketDataService:
             _poller_dispatcher = getattr(bar_poller, "_dispatcher", None)
             snapshot_synth = getattr(_poller_dispatcher, "synthesizer", None)
         self._snapshot_synth = snapshot_synth
-        # 原生分钟数据源健康态（开关 live.native_minute.enabled 打开时由
-        # NativeMinuteDispatcher 挂出）：周期派发据此决定「用原生还是回落聚合」。
-        # 关闭时 dispatcher 为 SnapshotQuoteDispatcher，无该属性 → None，行为不变。
+        # 通达信本地分钟（末级源）健康态：取数链为「自有库 → 快照 → 本地」，
+        # 只有快照缺票时本地源才会被查询。未启用 → None（行为不变）。
         self._native_minute = getattr(
             getattr(bar_poller, "_dispatcher", None), "minute_health", None)
         # 驱动一根 bar 的 on_bar 管线（引擎传入 self._handle_bar 绑定方法）；本服务
@@ -267,11 +266,15 @@ class MarketDataService:
             return "no_strategy"
         gate_freshness = period in _FRESHNESS_GATED_PERIODS
         today = boundary_time.date()
+        # 通达信本地分钟（末级源）健康态：取数链为「自有库 → 快照 → 本地」后，
+        # 本地源只在快照缺票时被查询，**未查询前不得按墙钟空判停滞**（否则会
+        # 误报回落并刷 risk 事件）。故只有出现过真实标签（last_advanced_at 非空）
+        # 才采信其健康结论；未启用/未观测 → None / 不判停滞，行为不变。
         native = self._native_minute
-        # 原生分钟源已判定停滞（下载工具未开/被关/清单未更新）→ 本轮不派发
-        # 原生周期 bar，直接走下方快照聚合兜底；留痕由 NativeMinuteDispatcher
-        # 的状态机统一发出（回落/恢复都写 WARNING/INFO + risk 事件）。
-        native_stalled = native is not None and native.is_fallback(boundary_time)
+        native_stalled = (
+            native is not None
+            and getattr(native, "last_advanced_at", None) is not None
+            and native.is_fallback(boundary_time))
         bars_by_code: Dict[str, list] = {}
         stocks: Dict[str, dict] = {}
         stale: List[tuple] = []  # [(code, bar_time)]：最新完成 bar 非当日，被闸拦下

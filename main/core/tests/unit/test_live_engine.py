@@ -14854,6 +14854,77 @@ def test_daily_risk_final_creates_deferred_order_and_is_idempotent():
     assert not any(r.url.path == "/order" for r in rec.requests)  # 收盘后不真报
 
 
+def _risk_engine_with_daily(factory, port, disp, stock, day, close):
+    """引擎 + 终审取数替身（同一 close 口径）。"""
+    engine = _risk_engine(factory, port, disp, [day], stock)
+    engine._closer.fetch_daily_risk_stocks = lambda today: (
+        {stock: {"close": Decimal(close)}},
+        datetime.combine(today, datetime.min.time()))
+    engine._closer.daily_risk_periods = lambda today: ["1d"]
+    return engine
+
+
+def test_daily_risk_final_unauthorized_records_only_no_order():
+    """未授权代卖（platform_quantity=0）：终审只留档达标，不生成任何待执行单。
+
+    两段式语义：风控判定对全部持仓（含未授权）照常计算并落
+    ``live_daily_risk_judgements``；只有已授权代码才允许经 ``_scope_sell_quantity``
+    生成次日集合竞价 deferred 单。未授权必须停在「只记录」这一步。
+    """
+    factory, _ = _db_factory()
+    port, ctx = _portfolio_single(period="1d")
+    port.sell_scope = "platform_only"
+    stock, day = "600000.SH", date(2026, 8, 24)
+    _seed_sellable(ctx, stock, price="10.0")
+    ctx.positions[stock].platform_quantity = 0     # 外部/存量仓，未授权代卖
+    disp, rec = _make_dispatcher(_Recorder(respond=_bridge_ping(("/ping", "/order"))))
+    engine = _risk_engine_with_daily(factory, port, disp, stock, day, "9.0")
+
+    port.on_bar(_risk_bar(stock, "9.0", day, "preliminary"), period="1d")
+    assert engine._signal_bar_deferred == []
+
+    engine._maybe_daily_risk_final(datetime(2026, 8, 24, 16, 0))
+
+    db = factory()
+    rows = db.query(LiveDailyRiskJudgement).all()
+    deferred = db.query(LiveOrder).filter_by(status="deferred").all()
+    skips = db.query(LiveDecisionEvent).filter_by(gate="sell_scope").all()
+    db.close()
+    # 判定两段都留档（达标=triggered True），但没有任何待执行单
+    assert {r.phase for r in rows} == {"preliminary", "final"}
+    assert all(r.triggered is True for r in rows)
+    assert all(r.condition != "" for r in rows)
+    assert deferred == []
+    assert engine._signal_bar_deferred == []
+    # 未授权只记录：落一条 sell_scope/skip（不下单）
+    assert skips and all(e.stock_code == stock for e in skips)
+    assert not any(r.url.path == "/order" for r in rec.requests)
+
+
+def test_daily_risk_final_authorized_creates_deferred_order():
+    """已授权代卖：同样 platform_quantity=0，终审生成次日待执行风控单。"""
+    factory, _ = _db_factory()
+    port, ctx = _portfolio_single(period="1d")
+    port.sell_scope = "platform_only"
+    stock, day = "600000.SH", date(2026, 8, 24)
+    _seed_sellable(ctx, stock, price="10.0")
+    ctx.positions[stock].platform_quantity = 0
+    port.sell_scope_authorized = {stock}           # 按标的授权代卖
+    disp, rec = _make_dispatcher(_Recorder(respond=_bridge_ping(("/ping", "/order"))))
+    engine = _risk_engine_with_daily(factory, port, disp, stock, day, "9.0")
+
+    engine._maybe_daily_risk_final(datetime(2026, 8, 24, 16, 0))
+
+    db = factory()
+    deferred = db.query(LiveOrder).filter_by(status="deferred").all()
+    skips = db.query(LiveDecisionEvent).filter_by(gate="sell_scope").all()
+    db.close()
+    assert len(deferred) == 1 and deferred[0].stock_code == stock
+    assert len(engine._signal_bar_deferred) == 1
+    assert skips == []                             # 授权放行，不记 skip
+    assert not any(r.url.path == "/order" for r in rec.requests)
+
+
 def test_daily_risk_mismatch_pre_sell_final_hold_drops_order():
     """15:05 判卖、16:00 不判：终审为准 → 不生成单，闸门对残留单返回 drop。"""
     factory, _ = _db_factory()

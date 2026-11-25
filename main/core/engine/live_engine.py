@@ -879,6 +879,10 @@ class LiveEngine:
         self._stale_quote_warned: Optional[Set[Tuple[str, str]]] = None
         # 快照合成器（盘中 1m 数据源，TQ 通道专用；None=不启用）
         self._snapshot_synth = snapshot_synth
+        # 16:00 终审附加对账（日线 close/volume vs 当日 1m 汇总）幂等日期 +
+        # 自有分钟库懒加载缓存（未启用下载器/库不存在时保持 None，不建库）。
+        self._daily_1m_cross_check_date: Optional[date] = None
+        self._minute_store_cache = False
         # 14:50 提前收盘价（仅 1d）：原始配置，构造 DailyCloser 时再按 auto 模式收敛
         self._advance_close_enabled_cfg = bool(advance_close_enabled)
         self._advance_close_time_cfg = advance_close_time or "14:51"
@@ -928,6 +932,9 @@ class LiveEngine:
         self._latest_account_cash_at: Optional[datetime] = None
         # ③ 柜台现金 vs 虚拟现金偏差告警节流（monotonic 秒）：只告警不改账
         self._last_cash_diff_at: float = 0.0
+        # ③ 同一交易日同一结论只报一次：记 (trade_date, 已报偏差金额)。
+        # 仅当偏差方向翻转或金额明显变化（≥max(1000 元, 上次|偏差|×20%)）才再报。
+        self._cash_diff_reported: Optional[tuple] = None
         # ⑥ 真实账户总资产 vs 虚拟净值：最近一次比对结果（会话详情展示）+
         # 每会话只告警一次（>20% 视为账本与真实账户失同步，需人工核对）
         self._latest_equity_check: Optional[dict] = None
@@ -1771,6 +1778,11 @@ class LiveEngine:
         self._bar_poller.on_bar = self._on_bar
         # 基线那根（首次建基线/离线恢复首根）也交付引擎：只放行 deferred，不跑公式
         self._bar_poller.on_baseline_bar = self._on_bar
+        # 1m 缺根审计：缺 bar 必须可见（不补派、不阻断）
+        self._bar_poller.on_gap = self._on_minute_gap
+        # 快照源冻结审计：冻结根已被合成器丢弃，这里出 risk 事件（可回放对账）
+        if self._snapshot_synth is not None:
+            self._snapshot_synth.on_frozen = self._on_snapshot_frozen
         self._task = asyncio.create_task(self._loop())
         self._task.add_done_callback(functools.partial(self._on_loop_done, "main"))
         # G5：独立 /deals 回填轮询（5s 节拍，不随主循环 60s 拉 bar 一起）
@@ -5218,9 +5230,11 @@ class LiveEngine:
 
         期望值 = 各组合虚拟现金合计 − 在途买单冻结（柜台「可用」在采集时已扣
         冻结，见 _reserved_buy_cash 的 since 口径说明）。偏差 ≥ max(1000 元, 1%)
-        视为账本与柜台失同步（漏记入金/出金、人工调账、成交未回填）→ 每会话
-        10 分钟最多一条 risk 事件 + WARNING 日志。**绝不据此改虚拟现金**：
-        改账只能走「外部现金流台账」或成交回填，保证可审计、可重放。
+        视为账本与柜台失同步（漏记入金/出金、人工调账、成交未回填）→ 同一交易日
+        同一结论只报一条 risk 事件 + WARNING 日志；偏差方向翻转或金额明显变化
+        （较上次已报偏差变化 ≥ max(1000 元, 上次|偏差|×20%)）才允许再报，且仍受
+        10 分钟防抖窗口约束。**绝不据此改虚拟现金**：改账只能走「外部现金流台账」
+        或成交回填，保证可审计、可重放。
         """
         try:
             virtual = sum((p.account.cash for p in self.portfolios), Decimal("0"))
@@ -5233,10 +5247,23 @@ class LiveEngine:
         base = abs(expected) if expected > 0 else Decimal("1")
         if abs(diff) < max(Decimal("1000"), base * Decimal("0.01")):
             return
+        # 同一交易日同一结论只报一次：金额未明显变化且方向未翻转 → 直接跳过。
+        # 注意本判断在 10 分钟防抖之前：被防抖挡下的「显著变化」不写签名，
+        # 防抖窗口过后会补报，不会丢告警。
+        today = now_shanghai().date()
+        last = self._cash_diff_reported
+        if last is not None and last[0] == today:
+            prev = last[1]
+            sign_changed = (diff > 0) != (prev > 0)
+            notable = abs(diff - prev) >= max(
+                Decimal("1000"), abs(prev) * Decimal("0.2"))
+            if not sign_changed and not notable:
+                return
         nowm = time.monotonic()
         if nowm - self._last_cash_diff_at < 600:
             return
         self._last_cash_diff_at = nowm
+        self._cash_diff_reported = (today, diff)
         logger.warning(
             "cash diff: 柜台可用 %s vs 虚拟现金合计 %s（扣在途冻结后 %s）偏差 %s "
             "(session %s) —— 仅告警，不改账",
@@ -5659,7 +5686,7 @@ class LiveEngine:
                 self._latest_account_cash = Decimal(str(avail))
                 # 采集时刻取读取前下界（read_at），与 captured_at 同源（上海 naive）
                 self._latest_account_cash_at = read_at
-                # ③ 账本-柜台现金偏差观测（只告警不改账，10 分钟节流）
+                # ③ 账本-柜台现金偏差观测（只告警不改账；同日同结论只报一次）
                 self._note_cash_diff(self._latest_account_cash)
             except Exception:  # noqa: BLE001
                 pass
@@ -7931,6 +7958,9 @@ class LiveEngine:
                 db.commit()
                 self._daily_risk_final_done_date = today
                 return
+            # 16:00 终审附加对账：日线 close/volume vs 当日 1m 汇总（只告警）。
+            # 放在取数成功之后、裁量之前：对账结果不参与任何判定。
+            self._cross_check_daily_vs_1m(today, stocks)
             periods = self._closer.daily_risk_periods(today)
             for period in periods:
                 bar = BarEvent(stocks=stocks, bar_time=daily_time,
@@ -8884,6 +8914,195 @@ class LiveEngine:
             db.close()
 
     # ---------------- bar 驱动 ----------------
+    def _minute_store(self):
+        """懒加载自有分钟库：未启用下载器 / 库文件不存在 → None（不主动建库）。"""
+        if self._minute_store_cache is not False:
+            return self._minute_store_cache
+        store = None
+        try:
+            from core.services.minute_download.store import (
+                MinuteStore, default_store_path,
+            )
+            path = default_store_path()
+            if path.exists():
+                store = MinuteStore(path)
+        except Exception:  # noqa: BLE001 — 观测用途，失败按不可用处理
+            store = None
+        self._minute_store_cache = store
+        return store
+
+    def _cross_check_daily_vs_1m(self, today: date,
+                                 daily_stocks: dict) -> None:
+        """16:00 终审附加对账：日线 close/volume vs 当日 1m 汇总（只告警不阻断）。
+
+        阈值：``live.minute_download.cross_check``（默认 close 0.1% / volume 0.5%，
+        覆盖逐根「手→股」取整漂移）。不一致出 ``daily_1m_cross_check`` risk 事件，
+        事件带两边数值与差异；不修改日线、不影响风控裁量与下单。每交易日一次；
+        库不可用或无当日 1m 数据时静默跳过。
+        """
+        if self._daily_1m_cross_check_date == today:
+            return
+        store = self._minute_store()
+        if store is None:
+            return
+        max_close, max_volume = 0.1, 0.5
+        try:
+            section = ((load_config() or {}).get("live") or {}).get(
+                "minute_download") or {}
+            qc_cfg = (section.get("cross_check")
+                      if isinstance(section, dict) else None) or {}
+            max_close = float(qc_cfg.get("max_close_dev_pct", 0.1))
+            max_volume = float(qc_cfg.get("max_volume_dev_pct", 0.5))
+        except (TypeError, ValueError):
+            pass
+        daily = {}
+        for code, bar in (daily_stocks or {}).items():
+            daily[str(code)] = {
+                "close": bar.get("close"),
+                "volume": bar.get("volume"),
+            }
+        try:
+            from core.services.minute_download.qc import (
+                cross_check_day, format_report,
+            )
+            report = cross_check_day(store, today, daily, max_close, max_volume)
+        except Exception:  # noqa: BLE001 — 对账失败不影响终审
+            logger.warning("daily_1m_qc 执行失败（跳过）", exc_info=True)
+            return
+        self._daily_1m_cross_check_date = today
+        if not report.get("checked"):
+            return
+        text = format_report(report, today)
+        if not report.get("mismatches"):
+            logger.info("[daily-1m-qc] %s (session %s)", text, self.session_id)
+            return
+        logger.warning("[daily-1m-qc] %s (session %s)", text, self.session_id)
+        self._emit_risk_safe({
+            "rule": "daily_1m_cross_check",
+            "gate": "daily_1m_cross_check",
+            "session_id": self.session_id,
+            "engine": self._engine_key,
+            "trade_date": today.isoformat(),
+            "checked": int(report["checked"]),
+            "missing": list(report.get("missing") or [])[:50],
+            "mismatch_count": len(report["mismatches"]),
+            "max_close_dev_pct": report["max_close_dev_pct"],
+            "max_volume_dev_pct": report["max_volume_dev_pct"],
+            "mismatches": report["mismatches"][:20],
+            "message": text,
+            "at": now_shanghai().strftime("%Y-%m-%d %H:%M:%S"),
+        }, persist=False)
+
+    def _on_minute_gap(self, payload: dict) -> None:
+        """1m 缺根审计（BarPoller.on_gap）：缺口必须可见，不允许静默少判定。
+
+        过去源停写/跨源切换/窗口空洞只会让该分钟「没有触发」，日志与工作台
+        都看不到，等于判定次数少一次且不可复现回测。这里只留痕（WARNING +
+        risk 事件），不补派、不阻断——补派口径仍由桥离线缺口审计专管。
+
+        同时把缺根写进自有库的「源级可解释缺口」台账（source=``tq_1m``，
+        与回测取数同源）：11:30 在 2026-11-24 这类日被上游丢弃时，台账记录
+        ``missing=["11:30"]``、``actual_total=239``、``affects_judgment=True``，
+        回放据此对齐判定次数（实盘 240 vs 回测 239）。
+        """
+        try:
+            total = int(payload.get("missing_total") or 0)
+            codes = int(payload.get("codes") or 0)
+            sample = payload.get("sample") or {}
+            message = (
+                "分钟数据缺口 %d 根（%d 只票），该时段无判定、不补派" % (total, codes))
+            logger.warning("%s：%s", message, sample)
+            self._emit("risk", {
+                "rule": "minute_gap",
+                "session_id": self.session_id,
+                "engine": self._engine_key,
+                "message": message,
+                "missing_total": total,
+                "codes": codes,
+                "sample": sample,
+                "at": now_shanghai().strftime("%Y-%m-%d %H:%M:%S"),
+            })
+            self._record_gap_ledger(payload.get("missing") or sample)
+        except Exception:  # noqa: BLE001 — 审计投递失败不影响行情主链路
+            logger.warning("分钟缺口事件投递失败", exc_info=True)
+
+    def _record_gap_ledger(self, sample: dict) -> None:
+        """把缺根样本并入当日台账（同源同日同票取并集，幂等）。
+
+        只用于观测/回放对齐：``expected_total`` 固定 240，``actual_total`` 由
+        缺失标签数反推（``240 - len(missing)``），上午/下午根数按 120 名义值
+        反推展示——权威审计仍以 ``minute_labels.audit_day`` 为准。
+        """
+        if not isinstance(sample, dict) or not sample:
+            return
+        store = self._minute_store()
+        if store is None:
+            return
+        day = now_shanghai().date().isoformat()
+        try:
+            existing = {
+                row["code"]: row
+                for row in store.label_gaps(trade_date=day, source="tq_1m")
+            }
+            rows = []
+            for code, labels in sample.items():
+                prev = existing.get(str(code)[:6])
+                merged = sorted(set(
+                    (prev["missing"] if prev else []) + [str(x) for x in labels]))
+                morning_missing = [x for x in merged if x <= "11:30"]
+                afternoon_missing = [x for x in merged if x >= "13:01"]
+                rows.append({
+                    "source": "tq_1m",
+                    "trade_date": day,
+                    "code": str(code)[:6],
+                    "period": "1m",
+                    "missing": merged,
+                    "expected_total": 240,
+                    "total": max(240 - len(merged), 0),
+                    "morning": {"count": max(120 - len(morning_missing), 0)},
+                    "afternoon": {"count": max(120 - len(afternoon_missing), 0)},
+                    "known_lunch_mapping": False,
+                    "affects_judgment": True,
+                    "explainable": [],
+                    "unexplained": merged,
+                    "unexpected": [],
+                    "total_ok": not merged,
+                    "source_label": "TQ/7709 下载 1m（回测取数同源）",
+                })
+            store.upsert_label_gaps(rows)
+        except Exception:  # noqa: BLE001 — 台账是观测，失败只告警
+            logger.warning("缺根台账写入失败", exc_info=True)
+
+    def _on_snapshot_frozen(self, payload: dict) -> None:
+        """快照源冻结审计（SnapshotBarSynthesizer.on_frozen）：冻结根必须可见。
+
+        实测 2026-11-25 002745：快照价/量冻结 7 分钟，库内同期正常成交。冻结根
+        已由合成器丢弃、不推进新鲜度，这里只留痕（WARNING + risk 事件），让
+        「今日判定次数 < 回测根数」有据可查（事件带逐根标签）。
+        """
+        try:
+            code = str(payload.get("code") or "")
+            bars = int(payload.get("bars") or 0)
+            window = payload.get("window") or ["", ""]
+            message = (
+                "快照源冻结：%s 丢弃 %d 根（%s–%s），该时段无判定"
+                % (code, bars, window[0], window[1]))
+            logger.warning("%s", message)
+            self._emit("risk", {
+                "rule": "snapshot_frozen",
+                "session_id": self.session_id,
+                "engine": self._engine_key,
+                "message": message,
+                "code": code,
+                "bars": bars,
+                "window": window,
+                "labels": payload.get("labels") or [],
+                "freeze_min_bars": payload.get("freeze_min_bars"),
+                "at": now_shanghai().strftime("%Y-%m-%d %H:%M:%S"),
+            })
+        except Exception:  # noqa: BLE001 — 审计投递失败不影响行情主链路
+            logger.warning("快照冻结事件投递失败", exc_info=True)
+
     def _on_bar(self, bar: BarEvent) -> None:
         """BarPoller 回调（1m 节拍）：① 驱动 1m 策略；② 按 bar stime 边界分发长周期。
 

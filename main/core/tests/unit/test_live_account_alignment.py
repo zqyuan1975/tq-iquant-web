@@ -1892,34 +1892,60 @@ def test_recover_replays_cash_flows():
     assert port.risk_equity() == Decimal("100000")
 
 
-def test_cash_diff_alerts_once_per_window_without_touching_cash():
-    """柜台现金 vs 虚拟现金偏差只告警不改账，10 分钟节流。"""
+def test_cash_diff_alerts_once_per_day_and_on_notable_change():
+    """柜台现金 vs 虚拟现金偏差：同一交易日同一结论只报一次，仅显著变化/方向翻转再报。
+
+    只告警不改账；10 分钟防抖窗口保留，用于抑制显著变化后的抖动。
+    """
     factory, _ = _db_factory()
     port, _ = _portfolio_single()
     engine = _mk_engine(_AcctDispatcher(), factory, port)
     events = []
     engine._emit = lambda ev, data: events.append((ev, data))
 
-    engine._note_cash_diff(Decimal("150000"))   # 虚拟 10 万，实时 15 万 → 偏差
-    engine._note_cash_diff(Decimal("150000"))   # 节流窗口内 → 不重复
-    hits = [d for ev, d in events
-            if ev == "risk" and d.get("rule") == "cash_diff"]
-    assert len(hits) == 1
-    assert hits[0]["action"] == "notice"
-    assert hits[0]["diff"] == "50000"
+    def hits():
+        return [d for ev, d in events
+                if ev == "risk" and d.get("rule") == "cash_diff"]
+
+    engine._note_cash_diff(Decimal("150000"))   # 虚拟 10 万 → 偏差 +50000
+    engine._note_cash_diff(Decimal("150000"))   # 同 tick 重复 → 不报
+    assert len(hits()) == 1
+    assert hits()[0]["action"] == "notice"
+    assert hits()[0]["diff"] == "50000"
     assert port.account.cash == Decimal("100000")   # 绝不改账
     assert port.external_net_inflow == Decimal("0")
 
-    # 窗口内大幅偏差亦不重复（节流），窗口外恢复告警
+    # 防抖窗口过后，同一交易日同一结论仍不重复
     engine._last_cash_diff_at = 0.0
     engine._note_cash_diff(Decimal("150000"))
-    assert len([d for ev, d in events
-                if ev == "risk" and d.get("rule") == "cash_diff"]) == 2
-    # 小偏差（< max(1000, 1%)）不告警
+    assert len(hits()) == 1
+
+    # 金额明显变化（+50000 → +62000，变化 12000 ≥ 1000）→ 再报
     engine._last_cash_diff_at = 0.0
+    engine._note_cash_diff(Decimal("162000"))
+    assert len(hits()) == 2
+
+    # 小幅变化（500 元 < 1000）→ 不再报
+    engine._last_cash_diff_at = 0.0
+    engine._note_cash_diff(Decimal("162500"))
+    assert len(hits()) == 2
+
+    # 方向翻转（+62000 → -60000）→ 再报
+    engine._last_cash_diff_at = 0.0
+    engine._note_cash_diff(Decimal("40000"))
+    assert len(hits()) == 3
+
+    # 新交易日 → 重新报一次
+    engine._last_cash_diff_at = 0.0
+    engine._cash_diff_reported = (date(2020, 1, 1), Decimal("-60000"))
+    engine._note_cash_diff(Decimal("40000"))
+    assert len(hits()) == 4
+
+    # 小偏差（< max(1000, 1%)）始终不告警
+    engine._last_cash_diff_at = 0.0
+    engine._cash_diff_reported = None
     engine._note_cash_diff(Decimal("100500"))
-    assert len([d for ev, d in events
-                if ev == "risk" and d.get("rule") == "cash_diff"]) == 2
+    assert len(hits()) == 4
 
 
 # ---- ⑥ 真实账户总资产 vs 虚拟净值：>20% 每会话告警一次，池外仓剔除后比对 ----

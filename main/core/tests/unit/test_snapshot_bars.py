@@ -25,11 +25,12 @@ def _fetcher(snaps):
     return fetch
 
 
-def _mk(snaps, codes=("000001.SZ",), gate=None):
+def _mk(snaps, codes=("000001.SZ",), gate=None, freeze_min_bars=6):
     s = SnapshotBarSynthesizer(
         list(codes),
         fetch_snapshot=_fetcher(snaps),
         in_session=gate or (lambda dt: True),
+        freeze_min_bars=freeze_min_bars,
     )
     s._test_snaps = snaps      # 测试钩子：直接改快照表模拟下一次采样
     return s
@@ -332,9 +333,12 @@ def test_aggregated_bars_drops_bucket_with_middle_gap():
 
 def test_aggregated_bars_1h_from_real_sampling_pipeline():
     """真实采样 61 分钟 → 1h 桶（09:31–10:30）可聚合（需保留 ≥60 根 1m）。"""
-    s = _mk({"000001.SZ": {"Now": "10.0", "Volume": "0"}})
+    snaps = {"000001.SZ": {"Now": "10.0", "Volume": "0"}}
+    s = _mk(snaps)
     base = datetime(2026, 11, 3, 9, 30, 30)
     for i in range(61):
+        # 每分钟都有成交（真实票不会 61 分钟同价零量，否则会触发冻结检测）
+        snaps["000001.SZ"] = {"Now": "10.0", "Volume": str(100 * (i + 1))}
         s.sample(base + timedelta(minutes=i))
     bars = s.aggregated_bars(["000001.SZ"], period="1h")["000001.SZ"]
     assert len(bars) == 1
@@ -364,3 +368,77 @@ def test_adapter_serves_aggregated_periods_and_exposes_synthesizer():
     out = ada.query_quotes_batch(["000001.SZ"], "5m", 10)
     assert out["000001.SZ"][0]["stime"] == D1 + "093500"
     assert out["000001.SZ"][0]["source"] == "aggregated_1m"
+
+def test_adapter_never_serves_bar_before_its_minute_ends():
+    """未闭合 bar 不得进入判定：forming（标签=下一分钟终点）在分钟结束前不返回。"""
+    s = _mk({"000001.SZ": {"Now": "10.0", "Volume": "1000"}})
+    adapter = SnapshotQuoteDispatcher(s)
+    s.sample(datetime(2026, 11, 3, 10, 50, 30))
+    s._test_snaps["000001.SZ"] = {"Now": "10.2", "Volume": "1500"}
+    s.sample(datetime(2026, 11, 3, 10, 50, 59))
+    assert adapter.query_quotes_batch(["000001.SZ"], "1m", 5)["000001.SZ"] == []
+
+    s._test_snaps["000001.SZ"] = {"Now": "10.3", "Volume": "1700"}
+    s.sample(datetime(2026, 11, 3, 10, 51, 1))
+    bars = adapter.query_quotes_batch(["000001.SZ"], "1m", 5)["000001.SZ"]
+    assert [b["stime"] for b in bars] == [D1 + "105100"]
+
+
+# --- 冻结检测：连续同价零量 → 丢弃 + snapshot_frozen 事件 ---
+
+def _flat_run(s, mins, start=(10, 0)):
+    """从 start 分钟开始，按分钟推进 len(mins) 次采样（快照价/量不动）。"""
+    h, m = start
+    for i in range(1, len(mins) + 1):
+        s.sample(datetime(2026, 11, 3, h, m + i, 10))
+
+
+def test_frozen_feed_bars_dropped_and_reported_once():
+    """连续 6 根同价零量 → 全部丢弃（含已入 completed 的前几根），且只报一次。"""
+    s = _mk({"000001.SZ": {"Now": "10.0", "Volume": "1000"}})
+    events = []
+    s.on_frozen = events.append
+    s.sample(datetime(2026, 11, 3, 10, 0, 10))      # 形成 10:00 分钟（label 10:01）
+    _flat_run(s, range(7))                          # 10:01..10:07 全部平价零量
+
+    assert s.completed_bars(["000001.SZ"])["000001.SZ"] == []
+    assert len(events) == 1
+    ev = events[0]
+    assert ev["gate"] == "snapshot_frozen"
+    assert ev["code"] == "000001.SZ" and ev["codes"] == 1
+    assert ev["bars"] == 6 and ev["freeze_min_bars"] == 6
+    assert ev["window"] == ["10:01", "10:06"]
+    # 冻结不得让 watchdog 认为「有新 bar」：从未有过真实根 → 保持 None
+    assert s.last_completed_at is None
+
+
+def test_flat_run_below_threshold_is_kept():
+    """5 根是阈值内的真实静默（零成交分钟），照常产出、不报冻结。"""
+    s = _mk({"000001.SZ": {"Now": "10.0", "Volume": "1000"}})
+    events = []
+    s.on_frozen = events.append
+    s.sample(datetime(2026, 11, 3, 10, 0, 10))
+    _flat_run(s, range(5))
+    bars = s.completed_bars(["000001.SZ"])["000001.SZ"]
+    assert [b["stime"] for b in bars] == [D1 + "100100", D1 + "100200",
+                                          D1 + "100300", D1 + "100400",
+                                          D1 + "100500"]
+    assert events == []
+
+
+def test_feed_resume_after_freeze_keeps_real_bars():
+    """喂数恢复（价/量变动）后新根恢复判定，冻结状态解除。"""
+    s = _mk({"000001.SZ": {"Now": "10.0", "Volume": "1000"}})
+    events = []
+    s.on_frozen = events.append
+    s.sample(datetime(2026, 11, 3, 10, 0, 10))
+    _flat_run(s, range(6))                          # 冻结
+    s._test_snaps["000001.SZ"] = {"Now": "10.4", "Volume": "1800"}
+    s.sample(datetime(2026, 11, 3, 10, 7, 10))      # 收掉冻结期最后一根（丢弃）
+    s.sample(datetime(2026, 11, 3, 10, 8, 10))      # 10:08 分钟真实成交收 bar
+    bars = s.completed_bars(["000001.SZ"])["000001.SZ"]
+    assert [b["stime"] for b in bars] == [D1 + "100800"]
+    assert bars[0]["close"] == pytest.approx(10.4)
+    assert bars[0]["volume"] == 80000               # 800 手 → 股
+    assert s.last_completed_at == datetime(2026, 11, 3, 10, 8)
+    assert len(events) == 1

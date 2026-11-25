@@ -3,13 +3,14 @@
 覆盖：未完成桶丢弃、判新只看标签前进（不看 mtime）、停滞回落快照合成、
 标签恢复前进后切回原生（回落/恢复均留痕）。
 """
-from datetime import datetime
+from datetime import date, datetime
 
 from core.engine.bar_poller import BarPoller
 from core.engine.live.native_minute import (
     MinuteSourceHealth,
     NativeMinuteDispatcher,
     closed_bars,
+    drop_frozen_tail,
     latest_closed_bar,
 )
 
@@ -188,3 +189,160 @@ def test_cross_lunch_first_round_no_false_fallback():
     assert health.is_fallback() is False
     assert health.status(now[0])["mode"] == "native"
     assert events == []
+
+# --- 当日过滤 / 无当日数据立即降级（外部下载工具可能忘开）---
+
+def _bar_on(day, hhmm, close=10.0):
+    t = datetime(day.year, day.month, day.day, *hhmm)
+    return {"stime": t.strftime("%Y%m%d%H%M%S"),
+            "open": close, "high": close, "low": close, "close": close,
+            "volume": 100}
+
+
+def test_yesterday_only_no_today_data_falls_back_immediately():
+    """只剩昨日及更早的 .lc1：丢弃、立即回落（no_today_data），绝不冒充当日。"""
+    yesterday = date(2026, 11, 19)
+    fetched = {STOCK: [_bar_on(yesterday, (14, 59)),
+                       _bar_on(yesterday, (15, 0))]}
+    events = []
+    health = MinuteSourceHealth(
+        stall_timeout_seconds=180, clock=lambda: NOW,
+        in_session=lambda dt: True)
+    health.on_transition = events.append
+    d = NativeMinuteDispatcher(
+        health=health, fallback=None,
+        fetch_batch=lambda codes, period, count: fetched,
+        clock=lambda: NOW)
+
+    out = d.query_quotes_batch([STOCK])
+
+    assert not out.get(STOCK)            # 不返回昨日根（空）
+    assert health.in_fallback is True
+    assert health.reason == "no_today_data"
+    assert events and events[-1]["reason"] == "no_today_data"
+
+
+def test_mixed_days_keep_today_bars_only():
+    """拉回跨日数据：只保留标签日期 == 今日的根，昨日根一律丢弃。"""
+    yesterday = date(2026, 11, 19)
+    fetched = {STOCK: [_bar_on(yesterday, (15, 0)),
+                       _bar((10, 32)), _bar((10, 33))]}
+    d = _dispatcher(lambda codes, period, count: fetched, lambda: NOW)
+
+    out = d.query_quotes_batch([STOCK])
+
+    assert _stime_list(out[STOCK]) == [
+        "20261120103200", "20261120103300"]
+
+
+def test_before_first_label_time_no_immediate_fallback():
+    """09:31 之前（首根本不可能闭合）不得因「无当日数据」误判降级。"""
+    now = datetime(2026, 11, 20, 9, 30, 30)
+    health = MinuteSourceHealth(
+        stall_timeout_seconds=180, clock=lambda: now,
+        in_session=lambda dt: True)
+    d = NativeMinuteDispatcher(
+        health=health, fallback=None,
+        fetch_batch=lambda codes, period, count: {STOCK: []},
+        clock=lambda: now)
+
+    assert d.query_quotes_batch([STOCK])[STOCK] == []
+    assert health.in_fallback is False
+
+
+def test_fetch_error_degrades_to_fallback_silently():
+    """文件缺失/读取异常 → 只告警一次、按空降级到快照，不抛错、不阻断。"""
+    def fetch(codes, period, count):
+        raise FileNotFoundError("vipdoc missing")
+
+    fallback = _Fallback()
+    d = _dispatcher(fetch, lambda: NOW, fallback=fallback)
+
+    out = d.query_quotes_batch([STOCK])
+
+    assert _stime_list(out[STOCK]) == ["20261120103200"]  # 用快照兜底
+    assert d._fetch_error_logged is True
+    # 再失败一轮不重复告警，仍按快照返回
+    out = d.query_quotes_batch([STOCK])
+    assert _stime_list(out[STOCK]) == ["20261120103200"]
+
+
+def test_stale_code_in_batch_dropped_per_code():
+    """同批里某票落后超过阈值 → 该票按无数据；源级健康（最快的票）不得掩盖它。"""
+    stale = "600000.SH"
+    fetched = {
+        STOCK: [_bar((10, 32)), _bar((10, 33))],
+        stale: [_bar((10, 12))],          # 落后 21 分钟 > 阈值 3 分钟
+    }
+    d = _dispatcher(lambda codes, period, count: fetched, lambda: NOW)
+
+    out = d.query_quotes_batch([STOCK, stale])
+
+    assert _stime_list(out[STOCK]) == [
+        "20261120103200", "20261120103300"]
+    assert out[stale] == []                # 陈旧根不得冒充当日最新
+
+
+def test_stale_code_kept_outside_session():
+    """午休/盘后不要求新鲜：陈旧票照常返回（下一次开盘再判）。"""
+    now = datetime(2026, 11, 20, 12, 0, 0)
+    fetched = {STOCK: [_bar((11, 30))]}
+    health = MinuteSourceHealth(
+        stall_timeout_seconds=180, clock=lambda: now)
+    d = NativeMinuteDispatcher(
+        health=health, fallback=None,
+        fetch_batch=lambda codes, period, count: fetched,
+        clock=lambda: now)
+
+    out = d.query_quotes_batch([STOCK])
+
+    assert _stime_list(out[STOCK]) == ["20261120113000"]
+
+
+def test_afternoon_first_label_missing_drops_morning_only():
+    """13:01 过后仍只有上午数据 → 该票按无数据（不得把上午末根当下午最新）。"""
+    now = datetime(2026, 11, 20, 13, 2, 0)
+    fetched = {STOCK: [_bar((11, 29)), _bar((11, 30))]}
+    health = MinuteSourceHealth(stall_timeout_seconds=180, clock=lambda: now)
+    d = NativeMinuteDispatcher(
+        health=health, fallback=None,
+        fetch_batch=lambda codes, period, count: fetched,
+        clock=lambda: now)
+
+    assert d.query_quotes_batch([STOCK])[STOCK] == []
+
+
+# --- 尾部冻结/填充段 ---
+
+def _frozen(hhmm, close=6.26, volume=546900):
+    t = datetime(2026, 11, 20, *hhmm)
+    return {"stime": t.strftime("%Y%m%d%H%M%S"),
+            "open": close, "high": close, "low": close, "close": close,
+            "volume": volume}
+
+
+def test_frozen_tail_not_judged_and_health_not_advanced():
+    """尾部填充段（标签前进、内容重复）不得进入判定，也不得骗过停滞判定。"""
+    now = datetime(2026, 11, 20, 10, 40, 30)
+    bars = [_bar((10, 32), 6.24), _bar((10, 33), 6.25)] + [
+        _frozen((10, m)) for m in range(34, 40)]
+    health = MinuteSourceHealth(
+        clock=lambda: now, in_session=lambda dt: True,
+        stall_timeout_seconds=900)
+    d = _dispatcher(lambda c, p, n: {STOCK: bars}, lambda: now, health=health)
+    out = d.query_quotes_batch([STOCK], "1m", 20)
+    assert _stime_list(out[STOCK]) == ["20261120103200", "20261120103300"]
+    assert health.last_label == datetime(2026, 11, 20, 10, 33)
+
+
+def test_zero_volume_repeats_are_kept():
+    """零成交分钟允许相邻重复（停牌/无成交形态），不得被当成填充段截掉。"""
+    bars = [_frozen((10, m), volume=0) for m in range(32, 39)]
+    assert len(drop_frozen_tail(bars)) == len(bars)
+
+
+def test_varying_volume_same_price_is_kept():
+    """价格相同但成交量不同（涨停等）不是填充，必须保留。"""
+    bars = [_frozen((10, m), volume=1000 + i)
+            for i, m in enumerate(range(32, 39))]
+    assert len(drop_frozen_tail(bars)) == len(bars)

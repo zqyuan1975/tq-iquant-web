@@ -22,9 +22,10 @@ import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import date, datetime, time as dt_time, timedelta
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Tuple
+from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from core.services import kline_coverage_ledger as ledger
+from core.engine.live.minute_labels import audit_day, fold_lunch_labels
 
 from .hosts import HostPool, load_host_pool
 from .protocol import (
@@ -39,9 +40,13 @@ PERIOD = "1m"
 DEFAULT_LOOKBACK_TRADING_DAYS = 15
 #: 收盘后（含边界）才把当天登记为已覆盖。
 _CLOSE_TIME = dt_time(15, 0)
+#: 缺根台账扫描时点：收盘清扫之后（当日 1m 已全部落库）。
+_GAP_SCAN_TIME = dt_time(15, 5)
 #: 默认拉取窗口：收盘后仍多留 5 分钟，保证「收盘后那一轮」能落在 15:00 之后。
 DEFAULT_WINDOW_START = "09:15"
 DEFAULT_WINDOW_END = "15:05"
+#: 每轮最多复测的主站数（避免少数死站拖慢盘中轮次）。
+_PROBE_BATCH_PER_ROUND = 2
 
 
 class DownloadError(Exception):
@@ -58,6 +63,10 @@ class DownloadConfig:
     period: str = PERIOD
     interval_seconds: float = 60.0
     page_size: int = MAX_PAGE
+    #: 盘中轮次每票只取最新 N 根（0 = 关闭，退回整页 800 根）。历史缺口交给
+    #: 每个交易日首轮的 lookback 回填；盘中反复拉整页只会把已覆盖的历史重写
+    #: 一遍（实测 800 根/票 ×251 票 = 20 万行/轮）。
+    intraday_count: int = 10
     #: 全局请求速率（不是每连接），所有连接共用同一个限频器。
     #: ``None`` = 按池规模自适应；显式值 = 人工覆盖（0 仍表示不限频）。
     max_req_per_second: Optional[float] = None
@@ -92,6 +101,8 @@ class DownloadConfig:
             interval_seconds=_float(section.get("interval_seconds"), 60.0),
             page_size=min(max(_int(section.get("page_size"), MAX_PAGE), 1),
                           MAX_PAGE),
+            intraday_count=min(
+                max(_int(section.get("intraday_count"), 10), 0), MAX_PAGE),
             max_req_per_second=_optional_float(
                 section.get("max_req_per_second")),
             connections=_clamp_connections(section.get("connections")),
@@ -268,6 +279,7 @@ class MinuteDownloadService:
         request_fn: Optional[Callable] = None,
         clock: Optional[Callable[[], datetime]] = None,
         on_event: Optional[Callable[[dict], None]] = None,
+        probe_fn: Optional[Callable[[str, int], float]] = None,
     ) -> None:
         self.store = store
         self.config = config or DownloadConfig()
@@ -277,6 +289,7 @@ class MinuteDownloadService:
         self.codes_provider = codes_provider
         self.ledger_db_path = ledger_db_path
         self._request = request_fn
+        self._probe = probe_fn
         self._clock = clock
         self._on_event = on_event
         self._stop = threading.Event()
@@ -300,6 +313,12 @@ class MinuteDownloadService:
         self._last_empty_warn = 0.0
         self._stats = {"requests": 0, "failed_requests": 0, "bars_written": 0}
         self._rounds = 0
+        # 当日是否已跑过「历史缺口回填」轮（每日首轮做一次，其余轮只取最新 N 根）。
+        self._backfill_day: Optional[date] = None
+        # 当日 1m 缺根台账是否已扫描（收盘后一次）。
+        self._gap_scan_day: Optional[date] = None
+        # 当日是否已做过「全量站点探活」（每日首个 active 轮一次）。
+        self._probe_day: Optional[date] = None
         self._last_round_at: Optional[str] = None
         self._last_summary: dict = {}
         self._last_error = ""
@@ -450,20 +469,37 @@ class MinuteDownloadService:
             now = self._now()
             state = self._gate_state_at(now)
             self._note_gate(state)
+            if state == "active":
+                # 站点健康复测：隔离中/探活失败/长期未成功的站先探活，
+                # 通过才回轮换池，避免真实请求反复撞死站或单站长期硬扛。
+                # 当日首个 active 轮全量探活一次，避免开盘首轮把真实请求
+                # 打到已知死站（之后每轮最多 2 个，不拖慢盘中轮次）。
+                full_probe = self._probe_day != now.date()
+                self._probe_hosts(full=full_probe)
+                if full_probe:
+                    self._probe_day = now.date()
             codes = self._refresh_codes() if state == "active" else []
+            mode = self._round_mode(now) if codes else "idle"
             summary = {
                 "codes": len(codes), "bars": 0, "requests": 0,
-                "failures": 0, "empty_days": 0,
+                "failures": 0, "empty_days": 0, "mode": mode,
             }
             if codes:
                 self._apply_adaptive(len(codes))
                 started = time.monotonic()
                 if self._connections() <= 1:
-                    self._run_sequential(codes, summary)
+                    self._run_sequential(codes, summary, mode)
                 else:
-                    self._run_pool(codes, summary)
+                    self._run_pool(codes, summary, mode)
                 self._observe_utilization(
                     summary, time.monotonic() - started, state)
+                # 回填轮整轮失败（全票失败/零写入）→ 撤销当日「已回填」标记，
+                # 下一轮重试，避免开盘首轮断网导致全天没有历史补齐。
+                if mode == "backfill" and summary["bars"] == 0 \
+                        and summary["failures"]:
+                    self._backfill_day = None
+            # 收盘后一次：把当日 1m 标签缺口写入台账（源级可解释缺口）。
+            self._maybe_scan_label_gaps(now)
             self._rounds += 1
             self._last_round_at = now.strftime("%Y-%m-%d %H:%M:%S")
             self._last_summary = summary
@@ -472,6 +508,20 @@ class MinuteDownloadService:
     # ------------------------------------------------------------------
     # 交易时段门控
     # ------------------------------------------------------------------
+
+    def _round_mode(self, now: datetime) -> str:
+        """当日首轮做一次历史缺口回填（backfill），其余轮只取最新 N 根（intraday）。
+
+        盘中反复回填没有收益：``planned_missing_days`` 每票一次 SQLite 查询，整页
+        800 根把最近三天已覆盖的行重写一遍（实测 20 万行/轮）。把「补历史」和
+        「追当日」拆成两种轮次，盘中每票只写最新 ``intraday_count`` 根。
+        """
+        if not self.config.intraday_count:
+            return "backfill"
+        if self._backfill_day != now.date():
+            self._backfill_day = now.date()
+            return "backfill"
+        return "intraday"
 
     def _gate_state_at(self, now: datetime) -> str:
         """返回当前的拉取状态（窗口含两端：09:15 与 15:05 都算窗口内）。"""
@@ -532,12 +582,13 @@ class MinuteDownloadService:
         else:
             logger.info("分钟下载器今日非交易日，暂停拉取")
 
-    def _run_sequential(self, codes: Sequence[str], summary: dict) -> None:
+    def _run_sequential(self, codes: Sequence[str], summary: dict,
+                        mode: str = "backfill") -> None:
         for code in codes:
             if self._stop.is_set():
                 break
             try:
-                result = self._download_code(code)
+                result = self._download_code(code, mode)
             except DownloadCancelled:
                 raise
             except Exception as exc:  # noqa: BLE001 - 单票失败不拖垮整轮
@@ -545,10 +596,11 @@ class MinuteDownloadService:
                 continue
             self._merge_result(result, summary)
 
-    def _run_pool(self, codes: Sequence[str], summary: dict) -> None:
+    def _run_pool(self, codes: Sequence[str], summary: dict,
+                  mode: str = "backfill") -> None:
         """连接池路径：每只票一个任务，工作线程各自持有独立连接。"""
         pool = self._ensure_pool()
-        futures = {pool.submit(self._download_code, code): code
+        futures = {pool.submit(self._download_code, code, mode): code
                    for code in codes}
         cancelled = self._stop.is_set()
         for fut in as_completed(futures):
@@ -758,7 +810,9 @@ class MinuteDownloadService:
     # 单票下载
     # ------------------------------------------------------------------
 
-    def _download_code(self, code: str) -> dict:
+    def _download_code(self, code: str, mode: str = "backfill") -> dict:
+        if mode == "intraday" and self.config.intraday_count:
+            return self._download_intraday(code)
         market, code6 = normalize_code(code)
         now = self._now()
         today = now.date()
@@ -803,6 +857,28 @@ class MinuteDownloadService:
             self._record_coverage(code6, covered)
             empty = self._record_empty(code6, missing, covered, reached_end)
         return {"bars": written, "requests": requests, "empty_days": empty}
+
+    def _download_intraday(self, code: str) -> dict:
+        """盘中轻量轮：单请求取最新 ``intraday_count`` 根，不查缺日台账。
+
+        只登记「已收盘日」的覆盖（当日 15:00 后那一轮），盘中当日不标覆盖——
+        覆盖语义仍是「已定型」，与 ``_coverable_days`` 一致。
+        """
+        market, code6 = normalize_code(code)
+        count = min(max(int(self.config.intraday_count), 1),
+                    self.config.page_size)
+        records = self._query(market, code6, 0, count)
+        if not records:
+            return {"bars": 0, "requests": 1, "empty_days": 0}
+        bars = records_to_bars(records)
+        written = self.store.upsert_bars(code6, PERIOD, bars)
+        with self._stats_lock:
+            self._stats["bars_written"] += written
+        now = self._now()
+        covered = self._coverable_days(
+            {rec.day for rec in records}, now.date(), now)
+        self._record_coverage(code6, covered)
+        return {"bars": written, "requests": 1, "empty_days": 0}
 
     def _pages_needed(self, missing: Sequence[date]) -> int:
         """按缺日跨度估算分页数（1m 约 240 根/日，向上取整后 +1 兜底）。"""
@@ -852,6 +928,88 @@ class MinuteDownloadService:
         return len(harmless)
 
     # ------------------------------------------------------------------
+    # 缺根台账（收盘后一次：源级可解释缺口）
+    # ------------------------------------------------------------------
+
+    def _maybe_scan_label_gaps(self, now: datetime) -> None:
+        """收盘后把当日 1m 标签缺口写入台账（每交易日一次，只观测）。
+
+        台账行按「源 + 交易日 + 代码」唯一：``missing`` 是确实缺席的有效标签，
+        ``known_lunch_mapping`` 表示缺失的 11:30 由 13:00 跨午休承载（不算真缺），
+        ``affects_judgment`` 表示该票当日判定次数与「240 根」不一致（回放按此对齐）。
+        干净日不落行（避免每天 251 行噪声）；扫描失败不置标记，下一轮重试。
+        """
+        if now.time() < _GAP_SCAN_TIME:
+            return
+        today = now.date()
+        if self._gap_scan_day == today or not self._is_trading_day(today):
+            return
+        codes = list(self._codes)
+        if not codes:
+            return
+        try:
+            rows, flagged = self.scan_label_gaps(today, codes)
+            if rows:
+                self.store.upsert_label_gaps(rows)
+        except Exception:  # noqa: BLE001 — 台账失败不影响下载主链路
+            logger.warning("分钟缺根台账扫描失败（下一轮重试）", exc_info=True)
+            return
+        self._gap_scan_day = today
+        summary = (
+            "分钟缺根台账：%s 扫描 %d 只，落行 %d，影响判定 %d"
+            % (today, len(codes), len(rows), len(flagged)))
+        if flagged:
+            logger.warning("%s（示例 %s）", summary, [
+                {"code": r["code"], "missing": r["missing"],
+                 "lunch": r["known_lunch_mapping"]} for r in flagged[:5]])
+            self._emit_event({
+                "gate": "minute_download",
+                "rule": "label_gap_ledger",
+                "message": summary,
+                "trade_date": today.isoformat(),
+                "source": SOURCE,
+                "codes": len(codes),
+                "rows": len(rows),
+                "affects_judgment": len(flagged),
+                "sample": [
+                    {"code": r["code"], "missing": r["missing"],
+                     "known_lunch_mapping": r["known_lunch_mapping"],
+                     "affects_judgment": r["affects_judgment"]}
+                    for r in flagged[:10]],
+                "at": now.strftime("%Y-%m-%d %H:%M:%S"),
+            })
+        else:
+            logger.info("%s", summary)
+
+    def scan_label_gaps(self, day: date,
+                        codes: Optional[Sequence[str]] = None
+                        ) -> Tuple[List[dict], List[dict]]:
+        """审计某日自有库 1m 标签（返回 ``(全部落行, 影响判定行)``）。
+
+        13:00 先按源约定折叠（有 11:30 孪生则丢，只有 13:00 则改标 11:30），
+        再按「源约定标签集 + 总根数 240」双条件审计。库内无该日数据的票跳过。
+        """
+        rows: List[dict] = []
+        for code in (codes if codes is not None else self._codes):
+            try:
+                bars = self.store.bars_between(
+                    str(code)[:6], PERIOD, day.isoformat(), day.isoformat())
+            except Exception:  # noqa: BLE001 — 单票读失败不影响其他票
+                logger.warning("缺根台账读取失败 code=%s", code, exc_info=True)
+                continue
+            if not bars:
+                continue
+            folded, info = fold_lunch_labels(bars)
+            audit = audit_day(SOURCE, day, folded, fold_info=info)
+            if (not audit["missing"] and not audit["known_lunch_mapping"]
+                    and audit["total_ok"]):
+                continue  # 干净日不落行
+            audit["code"] = str(code)[:6]
+            audit["period"] = PERIOD
+            rows.append(audit)
+        return rows, [r for r in rows if r["affects_judgment"]]
+
+    # ------------------------------------------------------------------
     # 网络
     # ------------------------------------------------------------------
 
@@ -860,7 +1018,14 @@ class MinuteDownloadService:
         attempts = self.config.retry_times + 1
         errors: List[str] = []
         for attempt in range(attempts):
-            for host, port in self.host_pool.candidates():
+            # 失败即换站：本次尝试内不重撞已失败的站，由 HostPool 按承担量轮换。
+            tried: Set[Tuple[str, int]] = set()
+            while True:
+                cand = self.host_pool.pick(exclude=tried)
+                if cand is None:
+                    break
+                host, port = cand
+                tried.add(cand)
                 if self._stop.is_set():
                     raise DownloadCancelled()
                 self._limiter.acquire()
@@ -883,6 +1048,65 @@ class MinuteDownloadService:
                 self._wait(self.config.retry_backoff_seconds * (2 ** attempt))
         self._set_last_error("全部主站失败: %s" % "; ".join(errors[-3:]))
         raise DownloadError(self._last_error)
+
+    def _probe_hosts(self, full: bool = False) -> None:
+        """站点健康复测：隔离中/探活失败/长期未成功的优先。
+
+        ``full=True`` 为当日首轮全量探活；其余轮次最多 2 个，避免拖慢盘中。
+        探活走独立短连接（协议握手），不占盘中请求配额；成功即解除隔离、
+        刷新延迟并回到轮换池，失败只记录而不放真实流量进去。
+        """
+        if self._probe is None and self._request is not None:
+            return  # 注入了 request_fn 的单测/离线环境不做真实网络探活
+        try:
+            targets = self.host_pool.probe_targets()
+        except Exception:  # noqa: BLE001 — 复测计划失败不影响下载
+            logger.warning("主站复测计划生成失败", exc_info=True)
+            return
+        limit = len(targets) if full else _PROBE_BATCH_PER_ROUND
+        for host, port in targets[:limit]:
+            if self._stop.is_set():
+                return
+            try:
+                latency = self._probe_host(host, port)
+            except Exception as exc:  # noqa: BLE001 — 单站复测失败只记录
+                self.host_pool.report_probe(host, port, False, error=str(exc))
+                logger.debug("主站复测失败 %s:%d %s", host, port, exc)
+                continue
+            recovered = self.host_pool.report_probe(
+                host, port, True, latency_ms=latency)
+            if recovered:
+                logger.warning(
+                    "主站已恢复并回池：%s:%d（探活 %.0fms）", host, port, latency)
+                self._emit_event({
+                    "gate": "minute_download",
+                    "rule": "host_recovered",
+                    "message": "分钟下载主站恢复并回池：%s:%d" % (host, port),
+                    "host": "%s:%d" % (host, port),
+                    "probe_latency_ms": round(latency, 1),
+                    "at": self._now().strftime("%Y-%m-%d %H:%M:%S"),
+                })
+            else:
+                logger.debug(
+                    "主站复测通过 %s:%d（探活 %.0fms）", host, port, latency)
+
+    def _probe_host(self, host: str, port: int) -> float:
+        """返回探活往返毫秒数；失败抛异常（由调用方记失败）。"""
+        if self._probe is not None:
+            return float(self._probe(host, port))
+        from .protocol import TdxClient
+
+        timeout = min(float(self.config.request_timeout_seconds or 5.0), 2.0)
+        t0 = time.monotonic()
+        client = TdxClient(host, port, timeout=timeout)
+        try:
+            client.connect()
+        finally:
+            try:
+                client.close()
+            except Exception:  # noqa: BLE001 — 关闭失败不影响探活结论
+                pass
+        return (time.monotonic() - t0) * 1000.0
 
     def _request_bars(self, host: str, port: int, market: int, code6: str,
                       start: int, count: int) -> List[BarRecord]:
@@ -972,6 +1196,7 @@ class MinuteDownloadService:
             "bars_written": stats["bars_written"],
             "last_error": last_error,
             "hosts": self.host_pool.snapshot(),
+            "hosts_summary": self.host_pool.summary(),
             # 交易时段门控：state 为 active 之外时本轮不请求、不写库。
             "gate": {
                 "state": self._last_gate_state,

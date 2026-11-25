@@ -2071,6 +2071,9 @@ def build_engine(
     # 原生分钟数据源健康态（开关 live.native_minute.enabled；None=未启用/构建失败
     # → 沿用快照合成）。引擎创建后挂 on_transition，回落/恢复写 risk 事件留痕。
     _native_minute_health = None
+    # 盘中分钟取数链（自有库 → 快照 → 通达信本地）：引擎创建后挂
+    # on_source_fallback，层级降级/恢复写 risk 事件留痕。
+    _minute_chain = None
     # 下载池标的提供者：仅给优先读层做覆盖缺口观测（不在池内的票走 inner/快照）。
     # 下载器在 start_session 才建，这里按 session_id 延迟查注册表。
     def _minute_pool_codes_provider():
@@ -2123,9 +2126,12 @@ def build_engine(
                 poll_codes,
                 fetch_snapshot=_snapshot_fallback,
             )
-            _poller_dispatcher = SnapshotQuoteDispatcher(snapshot_synth)
-            # 可选开关（默认关）：1m/5m 读原生 .lc1/.lc5，停滞自动回落上面的
-            # 快照合成。开关打开但构建失败 → 记异常并保持快照合成（默认路径）。
+            _snapshot_dispatcher = SnapshotQuoteDispatcher(snapshot_synth)
+            # 盘中判定用价取源顺序（2026-11-25 定案）：
+            #   自有库（外层 wrap_store_first_minute）→ 盘中快照 → 通达信本地。
+            # 通达信本地的新鲜度依赖外部数据下载工具（可能忘开），降为末级兜底
+            # 与对账源；快照提到二级（TQ 常在线）。
+            _native_dispatcher = None
             _native_cfg = _live_cfg.get("native_minute") or {}
             if bool(_native_cfg.get("enabled", False)):
                 try:
@@ -2136,17 +2142,26 @@ def build_engine(
                         stall_timeout_seconds=float(
                             _native_cfg.get("stall_timeout_seconds", 180) or 180),
                     )
-                    _poller_dispatcher = NativeMinuteDispatcher(
+                    # 不设 fallback（避免与快照链回环）：只有快照缺该票时才由
+                    # 取数链调用本地源，本地源内部仍过当日过滤/冻结/停滞闸。
+                    _native_dispatcher = NativeMinuteDispatcher(
                         health=_native_minute_health,
-                        fallback=_poller_dispatcher,
+                        fallback=None,
                     )
                     logger.info(
-                        "原生分钟数据源已启用（stall_timeout=%ss）：1m 读 .lc1，"
-                        "5m 读 .lc5，15m/30m/1h 走原生周期",
+                        "通达信本地分钟已接入（末级兜底，stall_timeout=%ss）："
+                        "1m 读 .lc1，5m 读 .lc5，15m/30m/1h 走原生周期",
                         _native_minute_health.stall_timeout_seconds)
                 except Exception:
-                    logger.exception("原生分钟数据源构建失败，沿用快照合成")
+                    logger.exception("原生分钟数据源构建失败，仅用快照合成")
                     _native_minute_health = None
+                    _native_dispatcher = None
+            from core.engine.live.minute_chain import (
+                SnapshotFirstMinuteDispatcher,
+            )
+            _minute_chain = SnapshotFirstMinuteDispatcher(
+                _snapshot_dispatcher, native=_native_dispatcher)
+            _poller_dispatcher = _minute_chain
             _snapshot_state["native"] = _native_minute_health
             # 自有分钟存储优先读（默认关）：包在 native/快照外层，未命中、
             # 落后、非 1m、异常一律原样委托 inner，不改原生语义。
@@ -2450,6 +2465,11 @@ def build_engine(
     # 回调在此挂；开关关闭时为 None，零行为变化。
     if _native_minute_health is not None:
         _native_minute_health.on_transition = lambda payload: eng._emit(
+            "risk", dict(payload, session_id=session_id, engine=_engine_key))
+    # 取源层级变化（快照 → 本地兜底 / 恢复快照主源）→ risk 事件留痕：
+    # 判定用价换源不得静默（规范：自有库 → 盘中快照 → 通达信本地）。
+    if _minute_chain is not None:
+        _minute_chain.on_source_fallback = lambda payload: eng._emit(
             "risk", dict(payload, session_id=session_id, engine=_engine_key))
     # 保护窗分钟合成兜底：守卫挂到引擎上供会话详情读取；事件走 risk 流
     # （不落库——该路径要求只读）。仅在快照合成确实启用时挂载。

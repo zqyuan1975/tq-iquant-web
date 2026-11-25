@@ -115,3 +115,43 @@ def test_daily_closer_callback_invoked_and_failure_swallowed():
 
     closer._on_daily_gap_report = lambda d: (_ for _ in ()).throw(RuntimeError("x"))
     DailyCloser._report_daily_gap(closer, date(2026, 8, 25))  # 不抛
+
+
+def test_daily_1m_cross_check_warns_only_once(monkeypatch, tmp_path):
+    """16:00 终审：日线 close/volume vs 当日 1m 汇总，不一致只出事件不阻断。"""
+    from core.engine.live.minute_labels import canonical_labels
+    from core.services.minute_download.store import MinuteStore
+
+    day = date(2026, 11, 24)
+    store = MinuteStore(tmp_path / "minute.sqlite3")
+    store.upsert_bars("688825", "1m", [
+        {"stime": t.strftime("%Y%m%d%H%M00"), "open": 10.0, "high": 10.0,
+         "low": 10.0, "close": 10.0, "volume": 1000, "amount": 0}
+        for t in canonical_labels(day)])
+
+    events = []
+    stub = LiveEngine.__new__(LiveEngine)
+    stub.ctx = SimpleNamespace(session_id=7)
+    stub.session_id = 7
+    stub._engine_key = "tdx"
+    stub._minute_store_cache = store
+    stub._daily_1m_cross_check_date = None
+    stub._emit_risk_safe = lambda payload, persist=False: events.append(payload)
+    monkeypatch.setattr("core.engine.live_engine.load_config", lambda: {})
+
+    daily = {"688825": {"close": 10.5, "volume": 240000}}
+    LiveEngine._cross_check_daily_vs_1m(stub, day, daily)
+
+    assert len(events) == 1
+    payload = events[0]
+    assert payload["gate"] == "daily_1m_cross_check"
+    assert payload["rule"] == "daily_1m_cross_check"
+    assert payload["checked"] == 1
+    item = payload["mismatches"][0]
+    assert item["daily_close"] == 10.5 and item["m1_close"] == 10.0
+    assert item["daily_volume"] == 240000 and item["m1_volume"] == 240000
+    assert item["bars_1m"] == 240
+
+    # 幂等：同一交易日只对账一次（不重复告警）
+    LiveEngine._cross_check_daily_vs_1m(stub, day, daily)
+    assert len(events) == 1

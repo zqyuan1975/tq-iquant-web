@@ -11,6 +11,7 @@
 """
 import struct
 import logging
+import sqlite3
 import threading
 import time as walltime
 import zlib
@@ -303,6 +304,41 @@ def test_run_once_backfills_missing_days_and_records_coverage(tmp_path):
                                 db_path=db) == []
 
 
+def test_intraday_rounds_request_only_latest_bars(tmp_path):
+    """当日首轮做历史回填（整页 800），其后盘中轮每票只取最新 intraday_count 根。"""
+    seen = []
+
+    def req(host, port, market, code, start, count):
+        seen.append((start, count))
+        return [_rec(DAY, 9, 31), _rec(DAY, 9, 32)]
+
+    svc = _service(tmp_path, req, now=datetime(2026, 11, 20, 10, 10),
+                   intraday_count=10)
+    first = svc.run_once()
+    assert first["mode"] == "backfill" and seen[-1] == (0, 800)
+
+    second = svc.run_once()
+    assert second["mode"] == "intraday"
+    assert seen[-1] == (0, 10)          # 只取最新 10 根，不再整页重写
+    assert second["requests"] == 1
+
+
+def test_intraday_count_zero_keeps_full_page_every_round(tmp_path):
+    """intraday_count=0 = 关闭轻量轮（保留旧的整页行为，便于回退）。"""
+    seen = []
+
+    def req(host, port, market, code, start, count):
+        seen.append((start, count))
+        return [_rec(DAY, 9, 31)]
+
+    svc = _service(tmp_path, req, now=datetime(2026, 11, 20, 10, 10),
+                   intraday_count=0)
+    svc.run_once()
+    svc.run_once()
+    assert [c for _, c in seen] == [800, 800]
+    assert svc._last_summary["mode"] == "backfill"
+
+
 def test_query_rotates_host_on_failure(tmp_path):
     seen = []
 
@@ -346,7 +382,7 @@ def test_empty_codes_short_circuits(tmp_path):
                    now=datetime(2026, 11, 20, 10, 10))
     summary = svc.run_once()
     assert summary == {"codes": 0, "bars": 0, "requests": 0,
-                       "failures": 0, "empty_days": 0}
+                       "failures": 0, "empty_days": 0, "mode": "idle"}
 
 
 # ---------------------------------------------------------------------------
@@ -558,7 +594,7 @@ def test_gate_outside_window_does_not_touch_store(tmp_path):
     for _ in range(3):
         summary = svc.run_once()
         assert summary == {"codes": 0, "bars": 0, "requests": 0,
-                           "failures": 0, "empty_days": 0}
+                           "failures": 0, "empty_days": 0, "mode": "idle"}
     assert calls == []
     assert svc.store.count("600000") == 0
     assert svc.status()["rounds"] == 3
@@ -724,6 +760,71 @@ def test_store_first_propagates_inner_error(tmp_path):
         clock=lambda: datetime(2026, 11, 20, 10, 10, 20))
     with pytest.raises(RuntimeError):
         dispatcher.query_quotes_batch(["600000"], "1m", 3)
+
+
+def _touch_updated_at(store, code, bar_time, value):
+    """改某行的 updated_at（模拟「该行最后一次落库早于分钟结束」的未定型行）。"""
+    conn = sqlite3.connect(str(store.path))
+    try:
+        conn.execute(
+            "update minute_bars set updated_at=? where code=? and bar_time=?",
+            (value, code, bar_time))
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def test_store_first_defers_unfinalized_newest_bar(tmp_path):
+    """未定型 bar 不得进入判定：updated_at < 标签说明数据只写了前半段。
+
+    实测依据（2026-11-25 09:26）：盘前库内已存在当日 09:31 行并携带集合竞价
+    量，标签到墙钟时若最后一轮写入仍发生在 09:31 之前，该行就只是半根 bar。
+    """
+    store = _store_with(tmp_path, [8, 9, 10])
+    _touch_updated_at(store, "600000", "2026-11-20 10:10", "2026-11-20T10:09:40")
+    inner = _Inner()
+    dispatcher = StoreFirstMinuteDispatcher(
+        inner, store, clock=lambda: datetime(2026, 11, 20, 10, 10, 20))
+
+    out = dispatcher.query_quotes_batch(["600000"], "1m", 3)
+    assert [b["stime"] for b in out["600000"]] == [
+        "20261120100800", "20261120100900"]
+    assert inner.calls == []      # 仍算新鲜（lag=1），不回落内层
+
+    # 下一轮写入发生在标签之后 → 定型，正常进入判定
+    _touch_updated_at(store, "600000", "2026-11-20 10:10", "2026-11-20T10:10:05")
+    out = dispatcher.query_quotes_batch(["600000"], "1m", 3)
+    assert [b["stime"] for b in out["600000"]][-1] == "20261120101000"
+
+
+def test_store_first_drops_bogus_1300_bar(tmp_path):
+    """剔除 13:00 伪根（实测 2026-11-24 全池 251/251 与 11:30 行完全相同）。"""
+    store = MinuteStore(tmp_path / "minute.sqlite3")
+    store.upsert_bars("600000", "1m", [
+        _bar(11, 29, 10.10), _bar(11, 30, 10.20),
+        _bar(13, 0, 10.20), _bar(13, 1, 10.21),
+    ])
+    dispatcher = StoreFirstMinuteDispatcher(
+        _Inner(), store, clock=lambda: datetime(2026, 11, 20, 13, 1, 20))
+    out = dispatcher.query_quotes_batch(["600000"], "1m", 5)
+    labels = [b["stime"] for b in out["600000"]]
+    assert "20261120130000" not in labels
+    assert labels == ["20261120112900", "20261120113000", "20261120130100"]
+
+
+def test_store_first_relabels_lonely_1300_to_1130(tmp_path):
+    """源把 11:30 落在 13:00 且无 11:30 孪生 → 改标为 11:30 保留（区间 11:29–11:30）。"""
+    store = MinuteStore(tmp_path / "minute.sqlite3")
+    store.upsert_bars("600000", "1m", [
+        _bar(11, 29, 10.10), _bar(13, 0, 10.25), _bar(13, 1, 10.30),
+    ])
+    dispatcher = StoreFirstMinuteDispatcher(
+        _Inner(), store, clock=lambda: datetime(2026, 11, 20, 13, 1, 20))
+    out = dispatcher.query_quotes_batch(["600000"], "1m", 5)
+    labels = [b["stime"] for b in out["600000"]]
+    assert labels == ["20261120112900", "20261120113000", "20261120130100"]
+    moved = [b for b in out["600000"] if b["stime"] == "20261120113000"][0]
+    assert moved["close"] == 10.25  # 该根数据保留，不被当占位剔除
 
 
 # ---------------------------------------------------------------------------
