@@ -131,6 +131,13 @@ def assert_distribution(dist_dir: Path):
             sys.exit(f"出包断言失败：分发目录包含用户数据 {rel}，不得打进安装包")
     print("  用户数据检查通过（无 dev.db / config.yaml）")
 
+    seed_src = REPO / "dist" / "selection_seed" / "selection_seed.sqlite3.gz"
+    seed_dst = dist_dir / "_internal" / "selection_seed" / seed_src.name
+    if seed_src.exists():
+        if not seed_dst.exists() or seed_dst.stat().st_size != seed_src.stat().st_size:
+            sys.exit("出包断言失败：条件选股种子未随包或体积不一致")
+        print(f"  条件选股种子随包：{seed_dst.stat().st_size / 1048576:.1f} MB")
+
     info_path = dist_dir / "build-info.json"
     if not info_path.exists():
         sys.exit("出包断言失败：缺少 build-info.json")
@@ -326,6 +333,19 @@ def copy_assets(dist_dir: Path):
     if deploy.exists():
         shutil.copy2(deploy, bridge_dir / "bridge-deploy.txt")
     print("  bridge/（两个生产桥明文 + 部署说明）")
+
+    # 条件选股种子：仅当构建前已导出才随包（dist/selection_seed/*.gz）。
+    # 只含选股方案/宽库/快照/回放产物，不含实盘、回测与分钟数据。
+    seed_src = REPO / "dist" / "selection_seed" / "selection_seed.sqlite3.gz"
+    if seed_src.exists():
+        seed_dir = dist_dir / "_internal" / "selection_seed"
+        seed_dir.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(seed_src, seed_dir / seed_src.name)
+        print(f"  selection_seed/（条件选股种子 {seed_src.stat().st_size / 1048576:.1f} MB，"
+              f"首次启动空库导入）")
+    else:
+        print("  WARNING: 未找到 dist/selection_seed/selection_seed.sqlite3.gz，"
+              "本次安装包不带选股历史种子")
 
     # VC++ 运行库：Nuitka 只搬它找到的几个，msvcp140_1.dll 常在构建机被漏掉，
     # 目标机若无 VC++ 2015-2022 Redistributable 会直接启动失败 → 从 System32 补齐。

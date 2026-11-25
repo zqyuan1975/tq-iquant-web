@@ -66,7 +66,8 @@ def _start_server(port: int):
     return server, thread
 
 
-def _wait_ready(url: str, timeout: float = 60.0) -> bool:
+def _wait_ready(url: str, timeout: float = 180.0) -> bool:
+    # 首次安装可能先导入条件选股种子（约 1 分钟），等待窗口相应放宽。
     deadline = time.monotonic() + timeout
     while time.monotonic() < deadline:
         if _healthy(url):

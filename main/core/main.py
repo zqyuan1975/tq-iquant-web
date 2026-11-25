@@ -55,6 +55,15 @@ async def lifespan(app: FastAPI):
     # 打包版端口动态（8888~8898），自愈父进程与第二次双击都靠它找到本实例。
     runtime.mark_serving(runtime.resolve_bound_port())
     init_db()
+    # 条件选股种子：仅封装版、仅宽库为空的首次启动导入一次；已有数据绝不覆盖，
+    # 单事务失败整体回滚。导入失败只告警，不阻断交易主服务。
+    try:
+        from core.selection.seed_import import ensure_seed_imported
+        seed_result = ensure_seed_imported()
+        if seed_result.get("status") == "no_seed":
+            logger.info("条件选股种子：未随包提供（跳过）")
+    except Exception:  # noqa: BLE001 — 种子导入失败不得阻断启动
+        logger.warning("条件选股种子导入失败（已回滚，忽略）", exc_info=True)
     # 源码模式运行期数据目录统一（一次性）：旧仓库根 data/ 下的体检游标等
     # 持久 runtime 文件迁到 main/data（与 DB 同目录），原文件留 .bak。打包/
     # TQ_APP_ROOT 模式新旧同目录，自动 no-op。失败只告警，不阻断启动。
