@@ -2794,7 +2794,7 @@ onUnmounted(() => {
         </tbody>
       </table>
       <p v-if="scopeFeedback" style="margin:8px 0 0;font-size:12px"
-         :style="{ color: scopeFeedback.ok ? 'var(--ink-soft)' : 'var(--danger, #c0392b)' }">
+         :style="{ color: scopeFeedback.ok ? 'var(--ink-soft)' : 'var(--red)' }">
         {{ scopeFeedback.text }}
       </p>
       <div v-if="poolPositions.length === 0" class="empty-state">

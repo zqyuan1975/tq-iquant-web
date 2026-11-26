@@ -2081,6 +2081,6 @@ onUnmounted(() => {
 @media (max-width: 900px) { .two-col { grid-template-columns: 1fr; } }
 .badge-red { background: var(--red); color: #fff; }
 .group-row td { background: var(--bg-soft, #f6f7f9); cursor: pointer; user-select: none; }
-.group-row:hover td { background: var(--bg-hover, #eef0f4); }
+.group-row:hover td { background: var(--hover-bg, #eef0f4); }
 .group-toggle { display: inline-block; width: 14px; color: var(--ink-soft); font-size: 11px; }
 </style>

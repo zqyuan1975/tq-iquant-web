@@ -4956,7 +4956,7 @@ watch(theme, () => {
                   <tr v-for="it in pairingHealth.latest.items" :key="it.code">
                     <td>{{ it.label }}</td>
                     <td>{{ it.value === null ? '—' : it.value }}</td>
-                    <td :style="{ color: it.state === 'suspend' ? 'var(--red)' : it.state === 'watch' ? 'var(--yellow)' : 'var(--ink-soft)' }">
+                    <td :style="{ color: it.state === 'suspend' ? 'var(--red)' : it.state === 'watch' ? 'var(--gold)' : 'var(--ink-soft)' }">
                       {{ healthStateText(it.state) }}
                     </td>
                     <td class="note">{{ it.threshold }}</td>

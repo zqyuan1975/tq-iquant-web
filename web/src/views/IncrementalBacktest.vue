@@ -256,9 +256,9 @@ onMounted(async () => {
 }
 .table-wrap { padding: 0; overflow-x: auto; }
 table { width: 100%; border-collapse: collapse; }
-th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--border-color, #eee); white-space: nowrap; }
+th, td { padding: 8px 10px; text-align: left; border-bottom: 1px solid var(--line, #eee); white-space: nowrap; }
 th { font-weight: 600; }
-.muted { color: var(--text-muted, #888); }
+.muted { color: var(--ink-soft, #888); }
 .row-gap { background: rgba(229, 72, 77, 0.10); }
 .row-warn { background: rgba(229, 72, 77, 0.05); }
 .tag { display: inline-block; padding: 1px 6px; margin-right: 4px; border-radius: 4px; background: var(--red-wash); color: var(--red); font-size: 12px; }

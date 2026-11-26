@@ -11,6 +11,7 @@
   --gold: #8a6d1c;
   --blue: #2b5c8a;
   --warn: #c05621;
+  --amber: #d48806;
   --orange: #b45309;
   --accent: #2b5c8a;
   --accent-light: rgba(43,92,138,.09);
@@ -64,6 +65,7 @@
   --gold: #c9a24a;
   --blue: #5a8fc0;
   --warn: #e29b4f;
+  --amber: #e2b04f;
   --orange: #e29b4f;
   --accent: #5a8fc0;
   --accent-light: rgba(90,143,192,.14);
@@ -212,6 +214,12 @@ tbody tr:last-child td{border-bottom:none}
 .field-tag--warn{color:#8a6100;background:#fff7e0;border-color:#f0d08a}
 .field-tag--bad{color:#a32020;background:#fdecec;border-color:#efb2b2}
 .field-tag--neutral{color:#4a5568;background:#f0f2f5;border-color:#cbd2dc}
+/* 暗色下标签改走主题语义色：浅底深字的粉彩块在深色页面上是一块刺眼亮斑，
+   文字也会跟 --ink 的浅色撞色。亮色保持原样。 */
+[data-theme="dark"] .field-tag--good{color:var(--green);background:var(--green-wash);border-color:rgba(63,160,107,.45)}
+[data-theme="dark"] .field-tag--warn{color:var(--warn);background:var(--warn-wash);border-color:rgba(226,155,79,.45)}
+[data-theme="dark"] .field-tag--bad{color:var(--red);background:var(--red-wash);border-color:rgba(224,101,80,.45)}
+[data-theme="dark"] .field-tag--neutral{color:var(--ink-soft);background:var(--hover-bg);border-color:var(--line)}
 .field-evidence{flex:1 0 100%;font-size:11px;line-height:1.35;color:var(--ink-faint)}
 .industry-preset-bar{display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:2px 0 8px}
 .industry-preset-note{font-size:11px;line-height:1.4;color:var(--ink-faint)}
