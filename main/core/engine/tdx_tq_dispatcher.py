@@ -177,7 +177,14 @@ _TDX_OFFLINE_HINTS = (
     "未连接", "连接失败", "连接中断", "断开", "断线", "通信失败", "通信异常",
     "句柄无效", "句柄失效", "账号无效", "账户不存在", "超时", "timeout",
     "socket", "disconnect", "not logged", "login",
+    # 2026-11-26 事故：客户端重启后缓存句柄失效，柜面回「账户句柄不存在」
+    # （ErrorId=9）——必须判成离线并重新 connect，否则重排只会反复撞同一句柄。
+    "账户句柄不存在", "句柄不存在",
 )
+
+#: 句柄类故障（客户端重启/换账号 → 缓存 account_id 失效）：除置离线外还必须
+#: 就地失效连接，让下次 heartbeat/_ensure 重新换取句柄（见 _invalidate_account）。
+_TDX_HANDLE_HINTS = ("账户句柄", "句柄不存在", "句柄无效", "句柄失效")
 
 
 def _last_output_tail() -> str:
@@ -399,6 +406,20 @@ class TdxTqDispatcher(OrderDispatcher):
                 raise BridgeUnavailableError(
                     "通达信交易未就绪：%s" % (self._last_error or "请启动客户端并登录资金账号")
                 )
+
+    def _invalidate_account(self, reason: str) -> None:
+        """账户句柄失效：就地置连接未就绪，下次 heartbeat/_ensure 重新 connect。
+
+        2026-11-26 事故复盘：会话 08:20 自启、通达信客户端 08:53 才启动，旧句柄在
+        客户端重启后失效；09:15 下单回「账户句柄不存在」若只当「可重排拒单」，
+        心跳的资产查询仍可能成功 → 不会重连，09:31 再次撞同一句柄。因此句柄类
+        故障必须显式失效 ``_connected/_account_id``，让重连真正发生。
+        """
+        self._connected = False
+        self._account_id = -1
+        self._last_error = reason
+        logger.warning(
+            "tdx 账户句柄失效，连接置未就绪，等待重新 connect：%s", reason)
 
     def _query(self, name: str, default):
         try:
@@ -1398,13 +1419,22 @@ class TdxTqDispatcher(OrderDispatcher):
                 err_text += "；客户端输出：%s" % tail
             low = tail.lower()
             if any(h in low for h in _TDX_OFFLINE_HINTS):
+                if any(h in low for h in _TDX_HANDLE_HINTS):
+                    # 句柄类：置离线不够，还要失效缓存句柄，否则心跳/重排不会重连。
+                    self._invalidate_account(err_text)
                 raise BridgeUnavailableError(err_text)
             raise BridgeOrderRejected(err_text)
         if isinstance(res, dict):
             err_id = str(res.get("ErrorId", ""))
             if err_id not in ("", "0"):
-                raise BridgeOrderRejected(
-                    "通达信拒单：%s" % (res.get("Error") or res.get("Msg") or res))
+                text = "通达信拒单：%s" % (
+                    res.get("Error") or res.get("Msg") or res)
+                # ErrorId=9 实测为「账户句柄不存在」（2026-11-26）；句柄类故障
+                # 必须重新 connect 换句柄，不能按普通业务拒单重排。
+                if err_id == "9" or any(h in text for h in _TDX_HANDLE_HINTS):
+                    self._invalidate_account(text)
+                    raise BridgeUnavailableError(text)
+                raise BridgeOrderRejected(text)
             msg = str(res.get("Msg") or "")
         else:
             msg = str(res)

@@ -41,6 +41,7 @@ from core.engine.live.engine_watchdog import (
 from core.services.backup_service import BackupScheduler
 from core.services.corporate_action_sync import CorporateActionSyncScheduler
 from core.services.board_auto_refresh import BoardAutoRefreshScheduler
+from core.services.baseline_auto_reset import BaselineAutoResetScheduler
 from core.services.incremental_backtest import IncrementalBacktestScheduler
 from core.selection.wide_build import SelectionWideBuildScheduler
 from core.services.auto_shutdown import arm as arm_auto_shutdown
@@ -254,6 +255,20 @@ async def lifespan(app: FastAPI):
         except Exception:  # noqa: BLE001 — 调度失败不得阻断交易主服务
             logger.exception("选股宽库构建调度启动失败（主服务继续运行）")
             wide_build_scheduler = None
+    # 盘后对账重锚（daemon 线程，方案 B，默认关闭）：交易日 15:05 把基准/昨收/末值
+    # 对齐到当日真实总资产，峰值 max(旧峰值, 当前净值) 不回撤；失败按配置退避重试，
+    # 同一交易日同一组合只成功执行一次。开关见 config.live.baseline_auto_reset。
+    baseline_scheduler = None
+    if os.environ.get("TQ_BASELINE_AUTO_RESET_DISABLED") == "1":
+        logger.info("盘后对账重锚调度已禁用（TQ_BASELINE_AUTO_RESET_DISABLED=1）")
+    else:
+        try:
+            baseline_scheduler = BaselineAutoResetScheduler()
+            baseline_scheduler.start()
+            logger.info("盘后对账重锚调度已启动（进程内，默认关闭，见 config）")
+        except Exception:  # noqa: BLE001 — 调度失败不得阻断交易主服务
+            logger.exception("盘后对账重锚调度启动失败（主服务继续运行）")
+            baseline_scheduler = None
     # 开机自启（2026-11-25）：只拉起用户显式勾选「随系统一起启动」的会话（默认关）。
     # 后台任务、串行启动、单个失败只告警；TQ_LIVE_AUTOSTART_DISABLED=1 可整体关闭。
     # 与上方僵尸清理的顺序：先置 stopped（冷启动），再由本任务按勾选重新拉起。
@@ -261,6 +276,8 @@ async def lifespan(app: FastAPI):
     yield
     if not autostart_task.done():
         autostart_task.cancel()
+    if baseline_scheduler is not None:
+        baseline_scheduler.stop()
     if wide_build_scheduler is not None:
         wide_build_scheduler.stop()
     if board_scheduler is not None:

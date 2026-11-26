@@ -6135,6 +6135,7 @@ def reset_baseline(
     value,
     engines: Optional[Dict[int, LiveEngine]] = None,
     note: Optional[str] = None,
+    preserve_peak: bool = False,
 ) -> Tuple[bool, Optional[Tuple]]:
     """收盘后重置资金基准 + 成套重锚风控锚点（2026-11-16）。
 
@@ -6143,6 +6144,8 @@ def reset_baseline(
       未填写 → 取当日真实总资产。
     - 成套重锚 ``peak_value`` / ``prev_close_value`` / ``_last_bar_total_value`` /
       ``_last_bar_date``（DB risk_state 与运行中内存同时更新）。
+    - ``preserve_peak=True``（2026-11-26 盘后对账重锚）：峰值取
+      ``max(旧峰值, 当前净值)``，**不回撤**，保住多日回撤/熔断的历史锚点。
     - **不清零** ``circuit_breaker_count``、**不解锁** manual_recovery、不改暂停/
       熔断挂起标志——只换基准，不伪装成「恢复」。
     - **绝不**写 ``live_cash_flows`` / 调 ``apply_cash_flow``（会污染
@@ -6221,9 +6224,18 @@ def reset_baseline(
     old_seam_date = link.seam_date
 
     # 成套锚点：只更新四个基准值，暂停/熔断标志与触发日原样保留。
+    new_peak = cur_equity
+    if preserve_peak:
+        try:
+            prev_peak = (Decimal(str(old_peak)).quantize(Decimal("0.01"))
+                         if old_peak not in (None, "") else None)
+        except (ArithmeticError, TypeError, ValueError):
+            prev_peak = None
+        if prev_peak is not None and prev_peak > new_peak:
+            new_peak = prev_peak
     new_state = dict(old_state)
     new_state.setdefault("schema", 2)
-    new_state["peak_value"] = str(cur_equity)
+    new_state["peak_value"] = str(new_peak)
     new_state["prev_close_value"] = str(cur_equity)
     new_state["last_bar_total_value"] = str(cur_equity)
     new_state["last_bar_date"] = now.date().isoformat()
@@ -6233,7 +6245,7 @@ def reset_baseline(
     if port is not None:
         rm = getattr(port, "risk_manager", None)
         if rm is not None:
-            rm.peak_value = cur_equity
+            rm.peak_value = new_peak
             rm.prev_close_value = cur_equity
             rm._last_bar_total_value = cur_equity
             rm._last_bar_date = now.date()
@@ -6296,7 +6308,7 @@ def reset_baseline(
         old_baseline=Decimal(str(old_base)).quantize(Decimal("0.01")) if old_base else None,
         new_baseline=new_base,
         old_peak=Decimal(str(old_peak)) if old_peak is not None else None,
-        new_peak=cur_equity,
+        new_peak=new_peak,
         old_prev_close=Decimal(str(old_prev)) if old_prev is not None else None,
         new_prev_close=cur_equity,
         old_seam_date=old_seam_date,
@@ -6311,6 +6323,84 @@ def reset_baseline(
         session.baseline_version,
     )
     return True, None
+
+
+def reanchor_daily_baseline(
+    db: Session,
+    session_id: int,
+    engines: Optional[Dict[int, LiveEngine]] = None,
+) -> Tuple[bool, Optional[dict]]:
+    """盘后对账重锚（2026-11-26，方案 B）：把当日真实/虚拟偏差一次性归零。
+
+    与 ``reset_baseline`` 的差别：``peak_value`` 取 ``max(旧峰值, 当前净值)``，
+    **不回撤**，多日回撤/熔断口径不变。仅收盘后可执行；同一交易日同一组合
+    只执行一次（按 ``live_baseline_resets.note`` 的 ``daily-reanchor:日期`` 判重）。
+    """
+    session = db.query(LiveSession).filter(LiveSession.id == session_id).first()
+    if session is None:
+        return False, (404, "资源不存在")
+    now = now_shanghai()
+    allowed, reason = _baseline_reset_window_allowed(now)
+    if not allowed:
+        return False, (403, reason)
+    snap = (
+        db.query(LiveAccountSnapshot)
+        .filter(LiveAccountSnapshot.live_session_id == session_id)
+        .order_by(LiveAccountSnapshot.id.desc())
+        .first()
+    )
+    captured = getattr(snap, "captured_at", None) if snap is not None else None
+    if isinstance(captured, str):
+        try:
+            captured = datetime.fromisoformat(captured)
+        except ValueError:
+            captured = None
+    if captured is None or captured.date() != now.date():
+        return False, (409, "今日尚无账户快照：需先有当日真实总资产才能对账重锚")
+
+    marker = "daily-reanchor:%s" % now.date().isoformat()
+    links = (
+        db.query(LiveSessionPortfolio)
+        .filter(LiveSessionPortfolio.session_id == session_id)
+        .all()
+    )
+    done: list = []
+    skipped: list = []
+    failed: list = []
+    for link in links:
+        exists = (
+            db.query(LiveBaselineReset.id)
+            .filter(
+                LiveBaselineReset.live_session_id == session_id,
+                LiveBaselineReset.portfolio_strategy_id == link.portfolio_strategy_id,
+                LiveBaselineReset.note == marker,
+            )
+            .first()
+        )
+        if exists is not None:
+            skipped.append(link.portfolio_strategy_id)
+            continue
+        ok, err = reset_baseline(
+            db, session_id, link.portfolio_strategy_id, None,
+            engines=engines, note=marker, preserve_peak=True,
+        )
+        if ok:
+            done.append(link.portfolio_strategy_id)
+        else:
+            failed.append({"portfolio_id": link.portfolio_strategy_id, "error": err})
+    if failed and not done:
+        return False, (500, {"message": "对账重锚失败", "failed": failed})
+    logger.info(
+        "盘后对账重锚：会话 #%s 完成 %s，跳过 %s，失败 %s",
+        session_id, done, skipped, failed,
+    )
+    return True, {
+        "session_id": session_id,
+        "date": now.date().isoformat(),
+        "done": done,
+        "skipped": skipped,
+        "failed": failed,
+    }
 
 
 def account_preview_by_engine(

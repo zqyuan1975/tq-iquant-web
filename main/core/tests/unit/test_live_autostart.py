@@ -6,6 +6,7 @@
 import asyncio
 from types import SimpleNamespace
 
+import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -77,7 +78,10 @@ def test_autostart_edit_while_running_applies_immediately():
 
 
 def test_autostart_starts_only_flagged_sessions_and_isolates_failures(monkeypatch):
-    """只拉起勾选的会话（按 id 串行）；单个失败/异常不影响后续会话。"""
+    """只拉起勾选的会话（按 id 串行）；单个失败/异常不影响后续会话。
+
+    每个会话启动前必须先等客户端就绪（2026-11-26 事故回归：会话先起、客户端后起）。
+    """
     db = _db()
     first = _session(db, "会话A", autostart=True)
     skipped = _session(db, "会话B", autostart=False)
@@ -90,24 +94,80 @@ def test_autostart_starts_only_flagged_sessions_and_isolates_failures(monkeypatc
 
     calls = []
 
+    async def fake_ready(session_id, name, engine_key, timeout=None):
+        calls.append(("ready", session_id))
+        return True
+
     async def fake_start(session_id, data, session_db):
-        calls.append(session_id)
+        calls.append(("start", session_id))
         if session_id == second.id:
             return False, (409, "账户被占用")
         if session_id == third.id:
             raise RuntimeError("boom")
         return True, {"id": session_id, "status": "running"}
 
+    monkeypatch.setattr(live_api, "_wait_client_ready", fake_ready)
     monkeypatch.setattr(live_api, "_start_session_impl", fake_start)
 
     started = asyncio.run(live_api.autostart_live_sessions(delay=0))
 
     assert started == 1
-    assert calls == [first.id, second.id, third.id]
-    assert skipped.id not in calls
+    assert calls == [
+        ("ready", first.id), ("start", first.id),
+        ("ready", second.id), ("start", second.id),
+        ("ready", third.id), ("start", third.id),
+    ]
+    assert skipped.id not in [sid for _kind, sid in calls]
 
 
 def test_autostart_env_switch_disables(monkeypatch):
     """TQ_LIVE_AUTOSTART_DISABLED=1 时整体关闭（测试/排障用）。"""
     monkeypatch.setenv("TQ_LIVE_AUTOSTART_DISABLED", "1")
     assert asyncio.run(live_api.autostart_live_sessions(delay=0)) == 0
+
+
+def test_wait_client_ready_polls_until_online(monkeypatch):
+    """客户端后起：离线时反复等待，转在线后立即放行。"""
+    monkeypatch.setattr(live_api, "LIVE_AUTOSTART_READY_POLL_SECONDS", 0)
+    monkeypatch.setattr(live_api, "LIVE_AUTOSTART_READY_TIMEOUT_SECONDS", 30.0)
+    states = [False, False, True]
+
+    def fake_probe(engine_key):
+        return states.pop(0), False, "window"
+
+    monkeypatch.setattr(live_api.svc, "_force_channel_probe", fake_probe)
+
+    assert asyncio.run(
+        live_api._wait_client_ready(1, "会话A", "tdx")) is True
+    assert states == []
+
+
+def test_wait_client_ready_timeout_fails_open(monkeypatch):
+    """等待超时：返回 False（调用方仍启动，离线由心跳恢复），不抛异常。"""
+    monkeypatch.setattr(live_api, "LIVE_AUTOSTART_READY_POLL_SECONDS", 0)
+    monkeypatch.setattr(live_api.svc, "_force_channel_probe",
+                        lambda engine_key: (False, False, "window"))
+
+    assert asyncio.run(
+        live_api._wait_client_ready(1, "会话A", "tdx", timeout=0.01)) is False
+
+
+def test_wait_client_ready_unknown_channel_passes(monkeypatch):
+    """未知/不支持探活的通道：不阻塞，按就绪处理（保持原行为）。"""
+    monkeypatch.setattr(live_api, "LIVE_AUTOSTART_READY_POLL_SECONDS", 0)
+    monkeypatch.setattr(live_api.svc, "_force_channel_probe",
+                        lambda engine_key: (None, False, ""))
+
+    assert asyncio.run(
+        live_api._wait_client_ready(1, "会话A", "unknown")) is True
+
+
+def test_wait_client_ready_env_zero_disables(monkeypatch):
+    """TQ_LIVE_AUTOSTART_READY_TIMEOUT=0：关闭等待，直接启动。"""
+    monkeypatch.setenv("TQ_LIVE_AUTOSTART_READY_TIMEOUT", "0")
+    monkeypatch.setattr(
+        live_api.svc, "_force_channel_probe",
+        lambda engine_key: pytest.fail("关闭等待后不得再探活"))
+
+    assert asyncio.run(
+        live_api._wait_client_ready(1, "会话A", "tdx")) is True

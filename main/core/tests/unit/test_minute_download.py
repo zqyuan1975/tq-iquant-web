@@ -560,13 +560,18 @@ def _gate_service(tmp_path, box, calls=None, **cfg):
 def test_window_config_defaults_and_override():
     cfg = DownloadConfig.from_section({})
     assert (cfg.window_start, cfg.window_end) == ("09:15", "15:05")
+    assert cfg.pre_open_backfill_start == "09:05"
     cfg = DownloadConfig.from_section(
         {"window_start": "09:30", "window_end": "14:00"})
     assert (cfg.window_start, cfg.window_end) == ("09:30", "14:00")
+    cfg = DownloadConfig.from_section({"pre_open_backfill_start": ""})
+    assert cfg.pre_open_backfill_start == ""
 
 
 @pytest.mark.parametrize("hh,mm,expected_state", [
-    (9, 14, "before_window"),
+    (9, 4, "before_window"),
+    (9, 5, "pre_open_backfill"),
+    (9, 14, "pre_open_backfill"),
     (9, 15, "active"),
     (15, 4, "active"),
     (15, 5, "active"),
@@ -577,7 +582,8 @@ def test_gate_window_boundaries(tmp_path, hh, mm, expected_state):
     svc, calls = _gate_service(tmp_path, box)
     summary = svc.run_once()
     assert svc.status()["gate"]["state"] == expected_state
-    if expected_state == "active":
+    if expected_state in ("active", "pre_open_backfill"):
+        # 盘前窗口同样做当日首轮回填（补昨日及更早缺口），首次请求 1 次。
         assert summary["requests"] == 1
         assert svc.store.count("600000") == 1
         assert calls == ["600000"]
@@ -586,6 +592,52 @@ def test_gate_window_boundaries(tmp_path, hh, mm, expected_state):
         assert summary["codes"] == 0
         assert svc.store.count("600000") == 0
         assert calls == []
+
+
+def test_pre_open_backfill_runs_once_then_idles(tmp_path):
+    """盘前回填只跑一次；完成后不空转 intraday 请求，等 09:15 常规轮询。"""
+    box = {"now": datetime(2026, 11, 20, 9, 6)}
+    svc, calls = _gate_service(tmp_path, box)
+
+    first = svc.run_once()
+    assert first["mode"] == "backfill"
+    assert first["requests"] == 1
+    assert calls == ["600000"]
+
+    box["now"] = datetime(2026, 11, 20, 9, 7)
+    second = svc.run_once()
+    assert second == {"codes": 0, "bars": 0, "requests": 0,
+                      "failures": 0, "empty_days": 0, "mode": "idle"}
+    assert calls == ["600000"]
+    assert svc.store.count("600000") == 1
+    assert svc.status()["gate"]["state"] == "pre_open_backfill"
+
+
+def test_pre_open_backfill_skips_request_when_history_complete(
+        tmp_path, monkeypatch):
+    """昨日及回看区间已齐全：盘前回填不请求、不写库。"""
+    monkeypatch.setattr(
+        "core.services.minute_download.downloader.planned_missing_days",
+        lambda *a, **k: [])
+    box = {"now": datetime(2026, 11, 20, 9, 6)}
+    svc, calls = _gate_service(tmp_path, box)
+
+    summary = svc.run_once()
+    assert summary["requests"] == 0
+    assert summary["bars"] == 0
+    assert calls == []
+    assert svc.store.count("600000") == 0
+
+
+def test_pre_open_backfill_can_be_disabled(tmp_path):
+    """``pre_open_backfill_start=""`` 关闭盘前窗口，09:15 前保持旧行为。"""
+    box = {"now": datetime(2026, 11, 20, 9, 14)}
+    svc, calls = _gate_service(tmp_path, box, pre_open_backfill_start="")
+
+    summary = svc.run_once()
+    assert svc.status()["gate"]["state"] == "before_window"
+    assert summary["codes"] == 0
+    assert calls == []
 
 
 def test_gate_outside_window_does_not_touch_store(tmp_path):
@@ -670,7 +722,8 @@ def test_gate_falls_back_to_weekday_when_calendar_missing(tmp_path, caplog):
 def test_gate_uses_configured_window(tmp_path):
     box = {"now": datetime(2026, 11, 20, 9, 20)}
     svc, calls = _gate_service(
-        tmp_path, box, window_start="09:30", window_end="14:00")
+        tmp_path, box, window_start="09:30", window_end="14:00",
+        pre_open_backfill_start="")
     assert svc.run_once()["requests"] == 0
     box["now"] = datetime(2026, 11, 20, 9, 30)
     assert svc.run_once()["requests"] == 1
@@ -1003,6 +1056,42 @@ def _snapshot_chain(now_box, *, with_sample=True):
         clock=lambda: now_box["now"],
     )
     return native, health
+
+
+def test_native_health_idle_when_never_participating(caplog):
+    """2026-11-26：从未参与取数（存储/快照全覆盖）→ idle，不误报停滞。"""
+    from core.engine.live.native_minute import MinuteSourceHealth
+
+    box = {"now": datetime(2026, 11, 26, 10, 30, 0)}
+    health = MinuteSourceHealth(
+        stall_timeout_seconds=180, clock=lambda: box["now"])
+    health.started_at = datetime(2026, 11, 26, 10, 16, 0)
+
+    st = health.status()
+    assert st["mode"] == "idle"
+    assert st["participating"] is False
+    assert st["stalled"] is False
+    assert st["lag_seconds"] == 0
+    assert health.is_fallback() is False
+    assert not [r for r in caplog.records if "停止前进" in r.getMessage()]
+
+
+def test_native_health_stalls_only_after_participating(caplog):
+    """参与过取数后才判停滞：observe 过 → 超阈值回落并留痕。"""
+    from core.engine.live.native_minute import MinuteSourceHealth
+
+    box = {"now": datetime(2026, 11, 26, 10, 16, 30)}
+    health = MinuteSourceHealth(
+        stall_timeout_seconds=180, clock=lambda: box["now"])
+    health.started_at = datetime(2026, 11, 26, 10, 16, 0)
+    health.observe([], box["now"])
+    assert health.status()["mode"] == "native"
+
+    box["now"] = datetime(2026, 11, 26, 10, 20, 0)
+    st = health.status()
+    assert st["mode"] == "fallback" and st["stalled"] is True
+    assert st["reason"] == "no_advance"
+    assert [r for r in caplog.records if "停止前进" in r.getMessage()]
 
 
 def test_chain_store_miss_native_stalled_returns_snapshot_bar(

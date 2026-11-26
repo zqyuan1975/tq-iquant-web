@@ -3,6 +3,7 @@ import json
 import logging
 import os
 import threading
+import time
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import Dict, Optional
@@ -491,11 +492,74 @@ async def start_session(session_id: int, data: Optional[dict] = None,
 #: 开机自启前等待秒数：让 lifespan 后续调度/端口就绪后再拉起引擎（可用参数覆盖）。
 LIVE_AUTOSTART_DELAY_SECONDS = 5.0
 
+#: 自启等待交易客户端就绪（2026-11-26 事故：后台/会话 08:20 起、通达信 08:53 才起，
+#: 会话缓存了旧账户句柄，09:15 竞价下单报「账户句柄不存在」）。
+#: 就绪判据复用通道探针（tdx/ths = 客户端窗口存在；goldminer/iquant = 桥 /ping）；
+#: 超时后 fail-open 仍启动（通道离线时引擎不下单，客户端就绪后由心跳自动恢复），
+#: 只留 WARNING 便于追查。``TQ_LIVE_AUTOSTART_READY_TIMEOUT=0`` 可关闭等待。
+LIVE_AUTOSTART_READY_TIMEOUT_SECONDS = 1800.0
+LIVE_AUTOSTART_READY_POLL_SECONDS = 10.0
+
+
+def _autostart_ready_timeout() -> float:
+    raw = os.environ.get("TQ_LIVE_AUTOSTART_READY_TIMEOUT")
+    if raw is None or not str(raw).strip():
+        return LIVE_AUTOSTART_READY_TIMEOUT_SECONDS
+    try:
+        return max(0.0, float(raw))
+    except ValueError:
+        logger.warning("TQ_LIVE_AUTOSTART_READY_TIMEOUT=%r 非法，用默认 %.0fs",
+                       raw, LIVE_AUTOSTART_READY_TIMEOUT_SECONDS)
+        return LIVE_AUTOSTART_READY_TIMEOUT_SECONDS
+
+
+async def _wait_client_ready(session_id: int, name: str, engine_key: str,
+                             timeout: Optional[float] = None) -> bool:
+    """等交易客户端就绪；True=就绪/无法探活/等待被关闭，False=超时未就绪。
+
+    只做只读探活（窗口/桥 ping），不启动客户端、不碰 TQ 交易接口。
+    """
+    limit = _autostart_ready_timeout() if timeout is None else timeout
+    if limit <= 0:
+        return True
+    deadline = time.monotonic() + limit
+    warned = False
+    while True:
+        try:
+            online, _stale, note = await run_in_threadpool(
+                svc._force_channel_probe, engine_key)
+        except Exception:  # noqa: BLE001 — 探活异常不阻断自启（fail-open）
+            logger.warning("开机自启：会话 #%s「%s」通道探活异常，按就绪处理",
+                           session_id, name, exc_info=True)
+            return True
+        if online is None:
+            # 未知/不支持的通道：无法判定就绪，直接放行（保持原行为）
+            return True
+        if online:
+            if warned:
+                logger.warning("开机自启：交易客户端已就绪（%s），继续启动会话 #%s「%s」",
+                               note or engine_key, session_id, name)
+            return True
+        if time.monotonic() >= deadline:
+            logger.warning(
+                "开机自启：等待交易客户端超时（%.0fs，%s 仍离线），仍启动会话 #%s「%s」；"
+                "通道离线期间引擎不下单，客户端就绪后由心跳自动恢复",
+                limit, engine_key, session_id, name)
+            return False
+        if not warned:
+            logger.warning(
+                "开机自启：交易客户端尚未就绪（%s），等待中（最多 %.0fs）……",
+                note or engine_key, limit)
+            warned = True
+        await asyncio.sleep(LIVE_AUTOSTART_READY_POLL_SECONDS)
+
 
 async def autostart_live_sessions(delay: Optional[float] = None) -> int:
     """后端启动后自动拉起勾选「随系统一起启动」的会话（默认关闭语义）。
 
     - 只处理 ``live_sessions.autostart=1`` 的会话；未勾选仍由用户到实盘栏目手动启动；
+    - 每个会话启动前先等其交易客户端就绪（见 ``_wait_client_ready``），避免
+      「会话先起、客户端后起」导致缓存账户句柄在客户端重启后失效；
     - 串行逐个启动：引擎/账户/键鼠互斥由 ``svc.start_session`` 判定，单个失败只记
       日志并继续下一个，绝不阻断其它会话或主服务；
     - ``TQ_LIVE_AUTOSTART_DISABLED=1`` 可整体关闭（测试进程避免误拉起真实会话）；
@@ -510,7 +574,7 @@ async def autostart_live_sessions(delay: Optional[float] = None) -> int:
     try:
         with SessionLocal() as db:
             targets = [
-                (row.id, row.name)
+                (row.id, row.name, svc.session_engine(row))
                 for row in db.query(LiveSession)
                 .filter(LiveSession.autostart.is_(True))
                 .order_by(LiveSession.id)
@@ -522,8 +586,9 @@ async def autostart_live_sessions(delay: Optional[float] = None) -> int:
     if not targets:
         return 0
     started = 0
-    for session_id, name in targets:
+    for session_id, name, engine_key in targets:
         try:
+            await _wait_client_ready(session_id, name, engine_key)
             with SessionLocal() as db:
                 ok_flag, payload = await _start_session_impl(session_id, {}, db)
         except Exception:  # noqa: BLE001 — 单个会话异常不得影响其它会话/主服务
@@ -923,6 +988,7 @@ def reset_baseline(session_id: int, portfolio_id: int,
     - 基准 = 真实账户总资产口径，只缩不放：> 真实总资产 → 400。
     - 盘中（09:15–11:30 / 13:00–15:00）禁用 → 403。
     - 不清零熔断累计次数、不解锁手动恢复、不写 live_cash_flows。
+    - ``preserve_peak=true``：峰值取 max(旧峰值, 当前净值)，用于盘后对账重锚（方案 B）。
     """
     data = data or {}
     value = data.get("value")
@@ -931,6 +997,7 @@ def reset_baseline(session_id: int, portfolio_id: int,
     ok_flag, error = svc.reset_baseline(
         db, session_id, portfolio_id, value,
         engines=_ENGINES, note=data.get("note"),
+        preserve_peak=bool(data.get("preserve_peak")),
     )
     if not ok_flag:
         return err(error[0], error[1])

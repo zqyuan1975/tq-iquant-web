@@ -353,6 +353,16 @@ def _defaults() -> dict:
             "execution_stall_seconds": 180,
             "bridge_timeout_seconds": 90,
             "market_data_stall_seconds": 180,
+            # 2026-11-26（方案 B）：盘后对账重锚。交易日收盘后把基准/昨收/末值对齐到
+            # 当日真实总资产，峰值取 max(旧峰值, 当前净值) 不回撤，用于把人工干预或
+            # 外部成交造成的真实-虚拟偏差每天归零。默认关闭；仅当当日账户快照存在且
+            # 日期=今天才执行，同一交易日同一组合只成功执行一次。time 为
+            # Asia/Shanghai 触发时刻，retry_offsets_minutes 为相对 time 的重试偏移。
+            "baseline_auto_reset": {
+                "enabled": False,
+                "time": "15:05",
+                "retry_offsets_minutes": [5, 15],
+            },
             # 信号判定维度（规范 2026-11-23）：period_close（默认，周期末根确认）/
             # dynamic（周期内逐日滚动，仅 1w/1mon，仅预警不下单）。pre_close_1450
             # （14:50 提前收盘价，仅 1d）只由会话级 advance_close_enabled 显式开启，
@@ -432,6 +442,10 @@ def _defaults() -> dict:
                 # 让收盘后那一轮落在 15:00 之后（当日覆盖才登记）。
                 "window_start": "09:15",
                 "window_end": "15:05",
+                # 盘前历史回填窗口起点（2026-11-26）：09:15 前先把昨日及更早的
+                # 分钟缺口补齐（集合竞价前完成），该窗口内不做 intraday 轮询；
+                # 历史已齐全的标的直接跳过请求与写库。空串 = 关闭（旧行为）。
+                "pre_open_backfill_start": "09:05",
                 "retry_times": 2,
                 "retry_backoff_seconds": 1.5,
                 "request_timeout_seconds": 5.0,
@@ -458,6 +472,10 @@ def _defaults() -> dict:
             "default_engine": "tdx",
             # A-2：在途单超时未成交自动撤单（分钟）；<=0 = 禁用。
             "cancel_unfilled_minutes": 3,
+            # 2026-11-26：TDX「已点击发送但委托表始终无此单」被判 expired/rejected
+            # 后的补报次数上限（默认 1，0=关闭）。判废前 order_machine 已复核委托表
+            # （查询成功且无踪迹），故补报不会与柜台在途单重复；补报价按最新价穿一档。
+            "unclaimed_retry_max": 1,
             # 次日盘前（集合竞价）执行日线级信号单：**默认开启**。
             # 依据：集合竞价是单一价撮合，成交价就是开盘价 = 回测的 next open，
             # 因此「09:15–09:20 报进竞价、挂涨跌停内收 1 跳」与回测「次日开盘价

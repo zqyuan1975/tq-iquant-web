@@ -164,6 +164,10 @@ class MinuteSourceHealth:
         self._clock = clock
         self._in_session = in_session
         self.started_at = clock()
+        #: 是否真正参与过取数：只有「被选中并执行过 observe」才判停滞。
+        #: 未参与（存储/快照全量覆盖）时 last_advanced_at 恒空，若照旧判停滞，
+        #: 面板会误报「原生数据已停止前进」（2026-11-26 实盘误报）。
+        self.observed_once = False
         self.last_label: Optional[datetime] = None
         self.last_advanced_at: Optional[datetime] = None
         self.in_fallback = False
@@ -183,6 +187,7 @@ class MinuteSourceHealth:
         停滞阈值（否则开盘后 1–3 分钟无数据、判定静默缺失）。
         """
         now = now or self._clock()
+        self.observed_once = True
         known = [t for t in (labels or []) if t is not None]
         max_label = max(known) if known else None
         if max_label is not None and (
@@ -207,7 +212,13 @@ class MinuteSourceHealth:
         return _AM_FIRST_LABEL if now.time() < _PM_OPEN else _PM_FIRST_LABEL
 
     def _evaluate(self, now: datetime) -> None:
-        """按墙钟判定停滞；非交易时段（午休/收盘）不判。"""
+        """按墙钟判定停滞；非交易时段（午休/收盘）不判。
+
+        从未参与取数（``observed_once=False``，即取数全由自有存储/快照承担）
+        时不判停滞——否则会把「末级兜底未被选用」误报成「数据停止前进」。
+        """
+        if not self.observed_once:
+            return
         if not self._in_session(now) or self.in_fallback:
             return
         ref = self._reference(now)
@@ -247,19 +258,25 @@ class MinuteSourceHealth:
         return self.in_fallback
 
     def status(self, now: Optional[datetime] = None) -> dict:
-        """工作台/会话详情展示用的只读状态（含最后前进时刻与滞后秒数）。"""
+        """工作台/会话详情展示用的只读状态（含最后前进时刻与滞后秒数）。
+
+        ``mode=idle``：已启用但从未参与取数（存储/快照已全覆盖），不判停滞。
+        """
         now = now or self._clock()
         self._evaluate(now)
+        participating = self.observed_once
         return {
             "enabled": True,
-            "mode": "fallback" if self.in_fallback else "native",
+            "mode": ("idle" if not participating
+                     else "fallback" if self.in_fallback else "native"),
+            "participating": participating,
             "last_advance_at": (
                 self.last_advanced_at.strftime("%Y-%m-%d %H:%M:%S")
                 if self.last_advanced_at is not None else None),
             "last_label": (
                 self.last_label.strftime("%Y-%m-%d %H:%M")
                 if self.last_label is not None else None),
-            "lag_seconds": self._lag_seconds(now),
+            "lag_seconds": self._lag_seconds(now) if participating else 0,
             "stalled": self.in_fallback,
             "reason": self.reason,
             "stall_timeout_seconds": int(self.stall_timeout_seconds),

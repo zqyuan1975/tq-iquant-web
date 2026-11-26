@@ -3265,11 +3265,12 @@ export async function stopLiveSession(id: number) {
   return res.data.data
 }
 
-/** 重置资金基准（收盘后）：value=null → 当日收盘总资产；仅缩不放。 */
+/** 重置资金基准（收盘后）：value=null → 当日收盘总资产；仅缩不放。
+ *  preserve_peak=true → 盘后对账重锚（峰值取 max(旧峰值, 当前净值)，不回撤）。 */
 export async function resetLiveBaseline(
   sessionId: number,
   portfolioId: number,
-  req: { value: number | null; note?: string },
+  req: { value: number | null; note?: string; preserve_peak?: boolean },
 ) {
   const res = await api.post<ApiResponse<{ portfolio_id: number; baseline: number | null }>>(
     `/live/sessions/${sessionId}/portfolios/${portfolioId}/reset-baseline`, req)

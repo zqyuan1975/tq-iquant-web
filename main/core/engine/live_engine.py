@@ -1200,6 +1200,10 @@ class LiveEngine:
         #   防重复触发；(“order”, order_id)：同一收敛单只进一次判定（同一单的收敛
         # 事件可能同时出现在主循环消失路径与 deals 池 53/54 终态路径的输入里）。
         self._requote_fired: set = set()
+        # 2026-11-26：TDX「已点击发送但委托表未出现」判 rejected 后的补报记账。
+        # key 同 _requote_attempts；_unclaimed_retried 按 order id 保证单行只补一次。
+        self._unclaimed_retries: Dict[tuple, int] = {}
+        self._unclaimed_retried: set = set()
         # 批次2：TDX 大额拆单队列（成交驱动）。key=(strategy_id, stock_code)，
         # value={"inflight": OrderEvent 当前在途子单, "pending": [OrderEvent 未提交子单],
         #        "portfolio": Portfolio, "period": str}。子单 1 落库提交后入队，
@@ -4717,6 +4721,10 @@ class LiveEngine:
             if finalized:
                 self._requote_after_timeout_cancel(db, finalized)
                 db.commit()
+            # 2026-11-26：TDX「已点击发送但委托表始终无单」判 rejected 后补报一次
+            # （order 35 事故：该路径不经过撤单收敛，之前完全没有重报）。
+            if self._retry_unclaimed_rejections(db) > 0:
+                db.commit()
 
     def _requote_after_timeout_cancel(self, db: Session, finalized: list) -> None:
         """批次1 3a：撤单收敛 canceled 后的有限追价重下（真机安全约束）。
@@ -4854,6 +4862,186 @@ class LiveEngine:
 
     # /deals 自适应轮询上限（秒）：单轮耗时超过当前间隔时退避，最慢 30s 一轮。
     _DEALS_POLL_MAX_SECONDS = 30.0
+
+    #: 2026-11-26：TDX「已点击发送但委托表始终无此单」的判废标记（非 remark 通道）。
+    _UNCLAIMED_REJECT_MARK = "order match timeout:"
+    #: 未认领补报的检索时间窗（分钟）：只捞最近判废的单，避免历史残留被反复扫描。
+    _UNCLAIMED_RETRY_WINDOW_MIN = 15
+
+    def _unclaimed_retry_max(self) -> int:
+        """未认领补报上限（config.tq_trade.unclaimed_retry_max，默认 1；0=关闭）。"""
+        try:
+            tq = (load_config() or {}).get("tq_trade") or {}
+            return max(0, int(tq.get("unclaimed_retry_max", 1)))
+        except Exception:  # noqa: BLE001 — 配置异常不得打断主循环
+            return 1
+
+    def _retry_unclaimed_rejections(self, db: Session) -> int:
+        """TDX「已点击发送但委托表未出现」判 expired/rejected 后补报一次（2026-11-26）。
+
+        背景（order 35 事故）：风控卖出 603281 在通达信界面已点「发送」，但该行
+        一直待发送、委托表始终无此单；184s 后 expire 判 rejected。该路径既不属于
+        「撤单收敛」，也不受 requote_enabled / risk_chase_max_attempts 控制，止损
+        因此静默漏执行。本方法补一条独立兜底：
+
+        - 只处理 expire 专属标记 ``order match timeout:`` 的单——判废前
+          order_machine 已复核委托表（查询成功且无踪迹）；remark 通道（QMT/掘金）
+          不在此列，保持原行为；
+        - 单行只补报一次（``_unclaimed_retried`` 按 order id 去重），次数上限
+          ``tq_trade.unclaimed_retry_max``（默认 1，0=关闭）；
+        - 价格按最新 1m 收盘穿一档（买 +1 tick / 卖 −1 tick）并夹涨跌停，无最新
+          价则回退原价——补报必须有成交性，不能把未认领单原价再挂一次；
+        - 走与 ``_handle_bar`` 相同的 ``_submit_one_order`` 闸门链
+          （emit_signal=False），在途/资金/风控/熔断全部复用。
+        """
+        limit = self._unclaimed_retry_max()
+        if limit <= 0:
+            return 0
+        cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(
+            minutes=self._UNCLAIMED_RETRY_WINDOW_MIN)
+        rows = (
+            db.query(LiveOrder)
+            .filter(
+                LiveOrder.live_session_id == self.session_id,
+                LiveOrder.status == "rejected",
+                LiveOrder.error_message.like(self._UNCLAIMED_REJECT_MARK + "%"),
+                LiveOrder.created_at >= cutoff,
+            )
+            .order_by(LiveOrder.id)
+            .all()
+        )
+        # 2026-11-26：补报前必须先认领柜台活单——若真单只是迟到出现
+        # （order 35 → 柜台 118693 已报），绑定 ref 回 submitted，
+        # 绝不对仍在柜台撮合的单再报一次（双卖红线）。
+        # 查询失败 = 无法确认柜台是否已有该单，与 expire 的「查不到≠不存在」
+        # 同口径：本轮不补报，等下一轮能查到再说。
+        try:
+            broker_orders = self._dispatcher.query_orders()
+        except Exception as exc:  # noqa: BLE001 — 通道离线/查询异常
+            logger.warning(
+                "unclaimed-retry: 委托表查询失败（%s），本轮不补报（session %s）",
+                exc, self.session_id)
+            return 0
+        # 已被平台任何单认领的柜台 ref：用于区分「本单迟到成交」与「其他单/手工单」
+        try:
+            claimed_refs = set(
+                r[0] for r in db.query(LiveOrder.order_ref).filter(
+                    LiveOrder.live_session_id == self.session_id,
+                    LiveOrder.order_ref.isnot(None),
+                ).all()
+            )
+        except Exception:  # noqa: BLE001 — 查询失败按「无认领」处理（宁拦勿卖）
+            claimed_refs = set()
+        taken_refs: set = set()
+        retried = 0
+        for lo in rows:
+            if lo.id in self._unclaimed_retried:
+                continue
+            if self._adopt_late_broker_order(lo, broker_orders, taken_refs):
+                taken_refs.add(str(lo.order_ref))
+                self._unclaimed_retried.add(lo.id)
+                continue
+            remaining = int(lo.quantity or 0) - int(lo.filled_quantity or 0)
+            if remaining <= 0 or lo.signal_type is None:
+                continue
+            portfolio = next(
+                (p for p in self.portfolios
+                 if p.portfolio_id == lo.portfolio_strategy_id), None)
+            if portfolio is None:
+                continue
+            ctx = portfolio.find_strategy(lo.strategy_id)
+            if ctx is None:
+                continue
+            # 补报前最后一道双卖闸：柜台已有同码同向同量、且未被任何平台单认领的
+            # 已成交/部成委托 → 极可能是本单迟到落表并已成交，绝不能再报一次。
+            orphan = self._unclaimed_filled_orphan(lo, broker_orders, claimed_refs)
+            if orphan is not None:
+                self._unclaimed_retried.add(lo.id)
+                logger.warning(
+                    "unclaimed-retry: order %s %s %s 柜台已有同码同向同量成交委托 "
+                    "ref=%s 且未被平台认领 → 判定本单已在柜台成交，跳过补报"
+                    "（session %s）",
+                    lo.id, lo.trade_type, lo.stock_code,
+                    orphan.get("order_ref"), self.session_id)
+                self._emit("risk", {
+                    "session_id": self.session_id,
+                    "rule": "unclaimed_orphan_filled",
+                    "order_id": lo.id,
+                    "stock_code": lo.stock_code,
+                    "trade_type": str(lo.trade_type or "").upper(),
+                    "quantity": int(lo.quantity or 0),
+                    "broker_order_ref": orphan.get("order_ref"),
+                    "message": (
+                        "委托 %s（%s %s %s 股）判废后柜台出现同码同向同量已成交委托 "
+                        "（柜台单号 %s，未经平台认领），已跳过补报避免重复成交；"
+                        "请核对柜台成交与持仓后人工补录"
+                        % (lo.id, lo.stock_code, str(lo.trade_type or "").upper(),
+                           int(lo.quantity or 0), orphan.get("order_ref"))),
+                })
+                continue
+            key = (lo.strategy_id, lo.stock_code, lo.signal_name or "",
+                   lo.bar_time.date() if lo.bar_time else None)
+            attempts = self._unclaimed_retries.get(key, 0)
+            if attempts >= limit:
+                logger.info(
+                    "unclaimed-retry skip: order %s %s attempts %d >= max %d "
+                    "(session %s)", lo.id, lo.stock_code, attempts, limit,
+                    self.session_id)
+                continue
+            side = str(lo.trade_type or "").upper()
+            step = tick_size(lo.stock_code)
+            orig = Decimal(str(lo.price)) if lo.price is not None else None
+            latest = self._latest_price_for_requote(lo.stock_code)
+            if latest is not None and step:
+                price = latest + step if side == "BUY" else latest - step
+            elif orig is not None:
+                price = orig
+            else:
+                continue  # 无价源：不盲目补报
+            price = self._clamp_release_price(lo, price)
+            retry = OrderEvent(
+                strategy_id=lo.strategy_id,
+                portfolio_id=lo.portfolio_strategy_id,
+                stock_code=lo.stock_code,
+                trade_type=TradeType(side),
+                signal_type=SignalType(lo.signal_type),
+                quantity=remaining,
+                price=price,
+                bar_time=lo.bar_time,
+                signal_name=lo.signal_name or "",
+                signal_bar_date=None,  # 当 bar 提交，不进 deferred 闸门
+            )
+            retry._requote_attempt = attempts + 1
+            if getattr(lo, "split_group", None):
+                retry._split_group = lo.split_group
+                retry._split_seq = lo.split_seq
+                retry._split_total = lo.split_total
+            self._unclaimed_retries[key] = attempts + 1
+            self._unclaimed_retried.add(lo.id)
+            self._rec_live(
+                "unclaimed-retry", "submit", portfolio, retry,
+                message=("委托未认领补报：第 %d/%d 次，%s %s 补报价 %s、数量 %d"
+                         % (attempts + 1, limit, retry.stock_code,
+                            retry.trade_type.value, price, remaining)),
+            )
+            logger.warning(
+                "unclaimed-retry: order %s 已点击发送但委托表无单 → resubmit "
+                "%s %s qty=%s price=%s attempt %d/%d (session %s)",
+                lo.id, retry.trade_type.value, retry.stock_code, remaining,
+                price, attempts + 1, limit, self.session_id)
+            # 同一张单的补报：豁免「同一根 bar 只下一次单」的持久幂等门。
+            retry._requote = True
+            try:
+                self._submit_one_order(
+                    db, portfolio, retry, ctx.period, emit_signal=False)
+                self._drain_decisions(db, portfolio)
+            except Exception:  # noqa: BLE001 — 单票补报失败不得打断主循环
+                logger.exception(
+                    "unclaimed-retry: resubmit failed order %s %s (session %s)",
+                    lo.id, lo.stock_code, self.session_id)
+                continue
+            retried += 1
+        return retried
 
     async def _deals_loop(self) -> None:
         """G5：/deals 成交回报回填的独立轮询（自适应，下限 deals_poll_interval=5s）。
@@ -15140,6 +15328,92 @@ class LiveEngine:
                                     deals: Optional[list]) -> None:
         self._order_machine.sync_terminal_order_status(db, pending, orders, deals)
 
+    #: 柜台仍在撮合/可撤的活单状态（46/47 见 order_machine 状态表）。
+    _BROKER_LIVE_STATUS = (50, 51, 52, 55)
+    #: 柜台已成交/部成（补报前的「可能已成交」判据）。
+    _BROKER_FILLED_STATUS = (55, 56)
+
+    def _unclaimed_filled_orphan(self, lo: LiveOrder, orders: Optional[list],
+                                 claimed_refs: set) -> Optional[dict]:
+        """补报前最后一道双卖闸（2026-11-26）：柜台已出现同码同向同量、且未被
+
+        任何平台单认领的**已成交/部成**委托 → 极可能是本单点击后迟到落表并已成交
+        （180s 复核时尚未出现），此时补报就是重复成交。返回该委托，由调用方跳过
+        补报并留 risk 事件待人工核对；没有则返回 None。
+        """
+        code = str(getattr(lo, "stock_code", "") or "")
+        qty = int(getattr(lo, "quantity", 0) or 0)
+        if not code or qty <= 0:
+            return None
+        want_dir = 48 if str(getattr(lo, "trade_type", "")).upper() == "BUY" else 49
+        for o in orders or []:
+            if int(o.get("direction") or 0) != want_dir:
+                continue
+            if "%s.%s" % (o.get("instrument") or "", o.get("exchange") or "") != code:
+                continue
+            if int(o.get("volume") or 0) != qty:
+                continue
+            if int(o.get("status") or 0) not in self._BROKER_FILLED_STATUS:
+                continue
+            ref = str(o.get("order_ref") or "").strip()
+            if not ref or ref in claimed_refs:
+                continue
+            return o
+        return None
+
+    def _adopt_late_broker_order(self, lo: LiveOrder,
+                                 orders: Optional[list],
+                                 taken_refs: Optional[set] = None) -> bool:
+        """把「迟到出现在柜台的同码同向同量活单」认领回本单（2026-11-26）。
+
+        事故：order 35（风控卖出 603281 2400 @15.33）在通达信界面 09:30:41 点击
+        发送，柜台 09:31:20 才出现委托 118693（已报 0 成交）。TDX 通道 get_orders
+        对陌生 ref 补记插入时间并标 ``insert_fabricated=True``，状态机 legacy 匹配
+        **一律跳过 fabricated 候选**，于是 180s 复核判「无匹配候选」→ 本单 rejected，
+        柜台留下孤儿单 118693（平台侧无在途、随时可能重复卖）。
+
+        这里做保守认领：代码 + 方向 + 委托量完全相等、状态为柜台活单、ref 未被本批
+        其他单占用；**唯一候选**才绑定，歧义不绑（宁可下轮再看）。认领后回写
+        order_ref、恢复 submitted，交由 poll_deals 正常跟踪成交/撤单。
+        """
+        if getattr(lo, "order_ref", None):
+            return False
+        code = str(getattr(lo, "stock_code", "") or "")
+        qty = int(getattr(lo, "quantity", 0) or 0)
+        if not code or qty <= 0:
+            return False
+        want_dir = 48 if str(getattr(lo, "trade_type", "")).upper() == "BUY" else 49
+        taken = taken_refs if taken_refs is not None else set()
+        cands = []
+        for o in orders or []:
+            if int(o.get("direction") or 0) != want_dir:
+                continue
+            if "%s.%s" % (o.get("instrument") or "", o.get("exchange") or "") != code:
+                continue
+            if int(o.get("volume") or 0) != qty:
+                continue
+            if int(o.get("status") or 0) not in self._BROKER_LIVE_STATUS:
+                continue
+            ref = str(o.get("order_ref") or "").strip()
+            if not ref or ref in taken:
+                continue
+            cands.append(o)
+        if len(cands) != 1:
+            return False
+        o = cands[0]
+        ref = str(o.get("order_ref"))
+        lo.order_ref = ref
+        lo.status = "submitted"
+        if (lo.error_message or "").startswith(
+                "order match timeout:"):
+            lo.error_message = None
+        logger.warning(
+            "late-claim: order %s %s %s 柜台出现同码同向同量活单 ref=%s"
+            "（insert_fabricated=%s，已报/部成）→ 认领回本单，不再判废/补报",
+            getattr(lo, "id", None), lo.trade_type, code, ref,
+            o.get("insert_fabricated"))
+        return True
+
     def _recheck_unconfirmed_pending_rows(
         self, db: Session, pending: Optional[list] = None
     ) -> None:
@@ -15178,6 +15452,14 @@ class LiveEngine:
         rows = list(pending)
         if not rows:
             return
+        # 2026-11-26：先尝试把「迟到出现在柜台」的同码同向同量活单认领回本单
+        # （TDX 点击后委托行可能晚 20~40s 出现，且 get_orders 补记时间被 legacy
+        #  模糊匹配跳过 → 真单被误判 unclaimed）。查询失败按无候选处理。
+        try:
+            broker_orders = self._dispatcher.query_orders()
+        except Exception:  # noqa: BLE001
+            broker_orders = []
+        taken_refs: set = set()
         now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
         ports = {p.portfolio_id: p for p in self.portfolios}
         for lo in rows:
@@ -15194,6 +15476,9 @@ class LiveEngine:
             created_naive = (created_at.replace(tzinfo=None)
                              if created_at.tzinfo else created_at)
             if (now_utc - created_naive) < _ORDER_REF_MATCH_TIMEOUT:
+                continue
+            if self._adopt_late_broker_order(lo, broker_orders, taken_refs):
+                taken_refs.add(str(lo.order_ref))
                 continue
             try:
                 state = state_fn(lo)

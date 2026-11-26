@@ -45,6 +45,12 @@ _GAP_SCAN_TIME = dt_time(15, 5)
 #: 默认拉取窗口：收盘后仍多留 5 分钟，保证「收盘后那一轮」能落在 15:00 之后。
 DEFAULT_WINDOW_START = "09:15"
 DEFAULT_WINDOW_END = "15:05"
+#: 盘前历史回填窗口起点（2026-11-26）：只做当日首轮回填（补昨日及更早缺口），
+#: 让「昨日分钟缺失」在集合竞价前补齐；该窗口内不做 intraday 轮询（无新数据，
+#: 只会空转请求）。回填完成后空闲到 09:15，与原先 intraday 口径完全一致。
+#: 取 09:05 而非更早：昨日数据收盘后即定型，08:45 与 09:05 拉到的内容相同；
+#: 09:05 既能避开过早全量探活把故障站打进隔离期，又给 09:31 兜底留足余量。
+DEFAULT_PRE_OPEN_BACKFILL_START = "09:05"
 #: 每轮最多复测的主站数（避免少数死站拖慢盘中轮次）。
 _PROBE_BATCH_PER_ROUND = 2
 
@@ -89,6 +95,9 @@ class DownloadConfig:
     #: 每个交易日的拉取窗口（含两端，``HH:MM``）。窗口外不请求、不写库。
     window_start: str = DEFAULT_WINDOW_START
     window_end: str = DEFAULT_WINDOW_END
+    #: 盘前历史回填窗口起点（``HH:MM``）：该时刻到 ``window_start`` 之间只跑
+    #: 「当日首轮回填」（补昨日及更早缺口），不做 intraday 轮询；空串/None 关闭。
+    pre_open_backfill_start: str = DEFAULT_PRE_OPEN_BACKFILL_START
 
     @classmethod
     def from_section(cls, section: Optional[dict]) -> "DownloadConfig":
@@ -129,6 +138,10 @@ class DownloadConfig:
             window_start=str(
                 section.get("window_start") or DEFAULT_WINDOW_START),
             window_end=str(section.get("window_end") or DEFAULT_WINDOW_END),
+            pre_open_backfill_start=str(
+                section.get("pre_open_backfill_start")
+                if section.get("pre_open_backfill_start") is not None
+                else DEFAULT_PRE_OPEN_BACKFILL_START),
         )
 
 
@@ -347,6 +360,19 @@ class MinuteDownloadService:
             self.config.window_start, dt_time(9, 15))
         self._window_end = _parse_hhmm(
             self.config.window_end, dt_time(15, 5))
+        #: 盘前回填窗口起点；``None`` = 关闭（回到「09:15 才首轮回填」旧行为）。
+        _pre_open_raw = str(
+            getattr(self.config, "pre_open_backfill_start", "") or "").strip()
+        self._pre_open_backfill_start: Optional[dt_time] = (
+            _parse_hhmm(_pre_open_raw, dt_time(9, 5))
+            if _pre_open_raw else None)
+        if (self._pre_open_backfill_start is not None
+                and self._pre_open_backfill_start >= self._window_start):
+            logger.warning(
+                "分钟下载器盘前回填起点 %s 不早于拉取窗口起点 %s，已忽略",
+                self._pre_open_backfill_start.strftime("%H:%M"),
+                self._window_start.strftime("%H:%M"))
+            self._pre_open_backfill_start = None
         self._last_gate_state: Optional[str] = None
         # 交易日历可用性："calendar" / "fallback"（仅状态切换时记日志）。
         self._calendar_mode: Optional[str] = None
@@ -386,12 +412,14 @@ class MinuteDownloadService:
         self._thread.start()
         logger.info(
             "分钟下载器已启动：lookback=%d 交易日 interval=%.0fs qps=%.1f "
-            "connections=%d 自适应=%s 窗口=%s-%s",
+            "connections=%d 自适应=%s 窗口=%s-%s 盘前回填=%s",
             self.config.lookback_trading_days, self.config.interval_seconds,
             self._effective_rps, self._connections(),
             "on" if self.config.adaptive_enabled else "off",
             self._window_start.strftime("%H:%M"),
-            self._window_end.strftime("%H:%M"))
+            self._window_end.strftime("%H:%M"),
+            (self._pre_open_backfill_start.strftime("%H:%M")
+             if self._pre_open_backfill_start else "off"))
         return True
 
     def stop(self, timeout: float = 5.0) -> None:
@@ -469,7 +497,8 @@ class MinuteDownloadService:
             now = self._now()
             state = self._gate_state_at(now)
             self._note_gate(state)
-            if state == "active":
+            pullable = state in ("active", "pre_open_backfill")
+            if pullable:
                 # 站点健康复测：隔离中/探活失败/长期未成功的站先探活，
                 # 通过才回轮换池，避免真实请求反复撞死站或单站长期硬扛。
                 # 当日首个 active 轮全量探活一次，避免开盘首轮把真实请求
@@ -478,7 +507,11 @@ class MinuteDownloadService:
                 self._probe_hosts(full=full_probe)
                 if full_probe:
                     self._probe_day = now.date()
-            codes = self._refresh_codes() if state == "active" else []
+            codes = self._refresh_codes() if pullable else []
+            if state == "pre_open_backfill" and self._backfill_day == now.date():
+                # 盘前回填已完成：不做 intraday 空转（开盘前无新 bar），
+                # 安静等到 09:15 再进入常规轮询。
+                codes = []
             mode = self._round_mode(now) if codes else "idle"
             summary = {
                 "codes": len(codes), "bars": 0, "requests": 0,
@@ -524,10 +557,18 @@ class MinuteDownloadService:
         return "intraday"
 
     def _gate_state_at(self, now: datetime) -> str:
-        """返回当前的拉取状态（窗口含两端：09:15 与 15:05 都算窗口内）。"""
+        """返回当前的拉取状态（窗口含两端：09:15 与 15:05 都算窗口内）。
+
+        2026-11-26 新增 ``pre_open_backfill``：盘前回填窗口 [start, 09:15) 只允许
+        执行「当日首轮回填」（补昨日及更早的历史缺口），让缺失分钟在集合竞价前
+        补齐；该窗口内不做 intraday 轮询，回填完成后空闲等待 09:15。
+        """
         if not self._is_trading_day(now.date()):
             return "non_trading_day"
         t = now.time()
+        if (self._pre_open_backfill_start is not None
+                and self._pre_open_backfill_start <= t < self._window_start):
+            return "pre_open_backfill"
         if t < self._window_start:
             return "before_window"
         if t > self._window_end:
@@ -575,6 +616,13 @@ class MinuteDownloadService:
                             self._window_end.strftime("%H:%M"))
         if state == "active":
             logger.info("分钟下载器已进入交易时段（%s），开始拉取", window)
+        elif state == "pre_open_backfill":
+            logger.info(
+                "分钟下载器已进入盘前回填窗口（%s-%s），先补历史缺口，"
+                "完成后空闲等待 09:15",
+                (self._pre_open_backfill_start.strftime("%H:%M")
+                 if self._pre_open_backfill_start else window),
+                self._window_start.strftime("%H:%M"))
         elif state == "before_window":
             logger.info("分钟下载器已就绪，等待开盘窗口（%s）", window)
         elif state == "after_window":
@@ -821,7 +869,12 @@ class MinuteDownloadService:
         missing = planned_missing_days(
             code6, window_start, today - timedelta(days=1),
             db_path=self.ledger_db_path)
-        pages = self._pages_needed(missing) if missing else 1
+        if not missing:
+            # 昨日及回看区间已齐全：不请求、不写库（2026-11-26）。
+            # 旧实现即使无缺口也会取整页并 upsert 一遍已存在行（20 万行/轮），
+            # 盘前回填窗口引入后属于纯浪费；覆盖台账本就无缺口，跳过不影响语义。
+            return {"bars": 0, "requests": 0, "empty_days": 0}
+        pages = self._pages_needed(missing)
 
         written = 0
         requests = 0
@@ -1197,11 +1250,15 @@ class MinuteDownloadService:
             "last_error": last_error,
             "hosts": self.host_pool.snapshot(),
             "hosts_summary": self.host_pool.summary(),
-            # 交易时段门控：state 为 active 之外时本轮不请求、不写库。
+            # 交易时段门控：state 为 active/pre_open_backfill 之外时本轮不请求、不写库。
             "gate": {
                 "state": self._last_gate_state,
                 "window": [self._window_start.strftime("%H:%M"),
                            self._window_end.strftime("%H:%M")],
+                "pre_open_backfill_window": (
+                    [self._pre_open_backfill_start.strftime("%H:%M"),
+                     self._window_start.strftime("%H:%M")]
+                    if self._pre_open_backfill_start else None),
                 "calendar": self._calendar_mode,
             },
             "config": {

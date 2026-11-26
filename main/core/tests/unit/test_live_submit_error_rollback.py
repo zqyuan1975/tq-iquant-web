@@ -122,6 +122,12 @@ class _StubDispatcher:
     def get_positions(self):
         return []
 
+    def query_orders(self):
+        return []
+
+    def query_deals(self):
+        return []
+
     def get_cash(self):
         return {}
 
@@ -231,6 +237,209 @@ def test_expected_minute_labels_contract_is_closed_interval():
     # 带秒的 end 按分钟标签比较：10:05:30 → 已闭合到 10:05
     labels2 = _expected_minute_labels(start, datetime(2026, 11, 12, 10, 5, 30))
     assert labels2[-1] == datetime(2026, 11, 12, 10, 5)
+
+
+# ---------------- 未认领补报（2026-11-26，order 35 事故） ----------------
+def _rejected_unclaimed_row(**kw):
+    """构造一条 TDX「已点发送但委托表无单」被判 rejected 的历史行。"""
+    base = dict(
+        live_session_id=1, portfolio_strategy_id=1, strategy_id=1,
+        stock_code="603281.SH", trade_type="SELL", order_type="limit",
+        price=Decimal("15.33"), quantity=2400, filled_quantity=0,
+        status="rejected", signal_type="STOP_LOSS", signal_name="stop_loss",
+        bar_time=_BT,
+        error_message=(
+            "order match timeout: no bridge order_ref within 184s"
+            "（已复核委托表：查询成功、无匹配候选；2026-11-26 09:33:45）"),
+        created_at=datetime.now(timezone.utc).replace(tzinfo=None),
+    )
+    base.update(kw)
+    return LiveOrder(**base)
+
+
+def test_unclaimed_retry_resubmits_once():
+    """委托表确认无踪迹 → 补报一次；同一行不重复补报。"""
+    factory, _ = _db_factory()
+    port, ctx = _portfolio()
+    disp = _StubDispatcher()
+    engine = _engine(factory, port, disp)
+    engine._unclaimed_retry_max = lambda: 1
+    db = factory()
+
+    row = _rejected_unclaimed_row()
+    db.add(row)
+    db.commit()
+    ctx.positions["603281.SH"] = Position("603281.SH")
+    ctx.positions["603281.SH"].buy(
+        2400, Decimal("16.12"), datetime(2026, 11, 25, 10, 0))
+
+    assert engine._retry_unclaimed_rejections(db) == 1
+    db.commit()
+    assert len(disp.placed) == 1
+    assert disp.placed[0].stock_code == "603281.SH"
+    assert disp.placed[0].quantity == 2400
+    assert disp.placed[0].trade_type == TradeType.SELL
+
+    # 第二轮：同单已补报过 → 不再重复（防双卖）
+    assert engine._retry_unclaimed_rejections(db) == 0
+    assert len(disp.placed) == 1
+    db.close()
+
+
+def test_unclaimed_retry_ignores_other_reject_reasons():
+    """普通业务拒单/eligibility 失败不得补报（只认 expire 的未认领标记）。"""
+    factory, _ = _db_factory()
+    port, _ctx = _portfolio()
+    disp = _StubDispatcher()
+    engine = _engine(factory, port, disp)
+    engine._unclaimed_retry_max = lambda: 1
+    db = factory()
+
+    db.add(_rejected_unclaimed_row(error_message="通达信拒单：委托价格超出涨跌停"))
+    db.commit()
+
+    assert engine._retry_unclaimed_rejections(db) == 0
+    assert disp.placed == []
+    db.close()
+
+
+def test_unclaimed_retry_adopts_live_broker_order_instead_of_resubmit():
+    """柜台已出现同码同向同量活单（order 35 → 118693）→ 认领，绝不再报一次。"""
+    class _StubWithLiveOrder(_StubDispatcher):
+        def query_orders(self):
+            return [{
+                "source": "BRIDGE", "remark": "", "order_ref": "118693",
+                "instrument": "603281", "exchange": "SH", "direction": 49,
+                "volume": 2400, "traded_volume": 0, "filled_volume": 0,
+                "price": 15.33, "insert_date": "20261126",
+                "insert_time": "093120", "insert_fabricated": True,
+                "status": 50,
+            }]
+
+    factory, _ = _db_factory()
+    port, _ctx = _portfolio()
+    disp = _StubWithLiveOrder()
+    engine = _engine(factory, port, disp)
+    engine._unclaimed_retry_max = lambda: 1
+    db = factory()
+    row = _rejected_unclaimed_row()
+    db.add(row)
+    db.commit()
+
+    assert engine._retry_unclaimed_rejections(db) == 0
+    db.commit()
+    assert disp.placed == []          # 孤儿单仍在柜台：不补报（防双卖）
+    db.refresh(row)
+    assert row.order_ref == "118693"
+    assert row.status == "submitted"
+    db.close()
+
+
+def test_unclaimed_retry_skips_when_orphan_already_filled():
+    """柜台出现同码同向同量「已成交」且未被平台认领的委托 → 认定本单已成交，不补报。"""
+    class _StubWithFilledOrphan(_StubDispatcher):
+        def query_orders(self):
+            return [{
+                "source": "BRIDGE", "remark": "", "order_ref": "118694",
+                "instrument": "603281", "exchange": "SH", "direction": 49,
+                "volume": 2400, "traded_volume": 2400, "filled_volume": 2400,
+                "price": 15.33, "insert_date": "20261126",
+                "insert_time": "093340", "insert_fabricated": True,
+                "status": 56,
+            }]
+
+    factory, _ = _db_factory()
+    port, _ctx = _portfolio()
+    disp = _StubWithFilledOrphan()
+    engine = _engine(factory, port, disp)
+    engine._unclaimed_retry_max = lambda: 1
+    db = factory()
+    row = _rejected_unclaimed_row()
+    db.add(row)
+    db.commit()
+
+    assert engine._retry_unclaimed_rejections(db) == 0
+    db.commit()
+    assert disp.placed == []          # 已在柜台成交：绝不能再报一次（防双卖）
+    db.refresh(row)
+    assert row.status == "rejected"   # 状态不改，等人工核对
+    db.close()
+
+
+def test_unclaimed_retry_not_blocked_by_claimed_filled_order():
+    """同形态成交委托已被平台其它单认领（ref 在库）→ 不是本单孤儿，补报照常。"""
+    class _StubWithClaimedFill(_StubDispatcher):
+        def query_orders(self):
+            return [{
+                "source": "BRIDGE", "remark": "", "order_ref": "118695",
+                "instrument": "603281", "exchange": "SH", "direction": 49,
+                "volume": 2400, "traded_volume": 2400, "filled_volume": 2400,
+                "price": 15.33, "insert_date": "20261126",
+                "insert_time": "093000", "insert_fabricated": False,
+                "status": 56,
+            }]
+
+    factory, _ = _db_factory()
+    port, ctx = _portfolio()
+    disp = _StubWithClaimedFill()
+    engine = _engine(factory, port, disp)
+    engine._unclaimed_retry_max = lambda: 1
+    db = factory()
+    other = _rejected_unclaimed_row()
+    other.order_ref = "118695"
+    other.status = "filled"
+    db.add(other)
+    row = _rejected_unclaimed_row()
+    db.add(row)
+    db.commit()
+    ctx.positions["603281.SH"] = Position("603281.SH")
+    ctx.positions["603281.SH"].buy(
+        2400, Decimal("16.12"), datetime(2026, 11, 25, 10, 0))
+
+    assert engine._retry_unclaimed_rejections(db) == 1
+    db.commit()
+    assert len(disp.placed) == 1
+    db.close()
+
+
+def test_unclaimed_retry_skips_when_broker_query_fails():
+    """委托表查询失败 = 无法确认柜台是否已有该单 → 本轮不补报（查不到≠不存在）。"""
+    class _StubQueryFail(_StubDispatcher):
+        def query_orders(self):
+            raise RuntimeError("bridge offline")
+
+    factory, _ = _db_factory()
+    port, ctx = _portfolio()
+    disp = _StubQueryFail()
+    engine = _engine(factory, port, disp)
+    engine._unclaimed_retry_max = lambda: 1
+    db = factory()
+    db.add(_rejected_unclaimed_row())
+    db.commit()
+    ctx.positions["603281.SH"] = Position("603281.SH")
+    ctx.positions["603281.SH"].buy(
+        2400, Decimal("16.12"), datetime(2026, 11, 25, 10, 0))
+
+    assert engine._retry_unclaimed_rejections(db) == 0
+    assert disp.placed == []
+    db.close()
+
+
+def test_unclaimed_retry_disabled_by_config():
+    """unclaimed_retry_max=0 → 完全关闭补报。"""
+    factory, _ = _db_factory()
+    port, _ctx = _portfolio()
+    disp = _StubDispatcher()
+    engine = _engine(factory, port, disp)
+    engine._unclaimed_retry_max = lambda: 0
+    db = factory()
+
+    db.add(_rejected_unclaimed_row())
+    db.commit()
+
+    assert engine._retry_unclaimed_rejections(db) == 0
+    assert disp.placed == []
+    db.close()
 
 
 # ---------------- P1-6 ----------------

@@ -99,3 +99,51 @@ def test_output_tail_is_per_call(monkeypatch):
     with pytest.raises(BridgeOrderRejected) as ei:
         disp.place_order(_order())
     assert "上一次调用的噪声" not in str(ei.value)
+
+
+def test_minus_one_handle_missing_invalidates_account(monkeypatch):
+    """2026-11-26 事故回归：``账户句柄不存在``（ErrorId=9）必须失效缓存句柄。
+
+    客户端重启后旧句柄失效，若只当「可重排拒单」→ 心跳查询仍可能成功 →
+    永不重连，下一窗口继续撞同一句柄。必须置 ``_connected=False`` /
+    ``_account_id=-1``，让下次 heartbeat/_ensure 重新 connect。
+    """
+    def order_stock(**_kw):
+        print("下单300416.SZ数据错误: {'Error': '账户句柄不存在。', "
+              "'ErrorId': '9', 'run_id': '1'}")
+        return -1
+
+    disp = _dispatcher(monkeypatch, order_stock)
+    with pytest.raises(BridgeUnavailableError) as ei:
+        disp.place_order(_order())
+
+    assert "账户句柄不存在" in str(ei.value), "必须回显客户端真实原因"
+    assert disp._connected is False
+    assert disp._account_id == -1
+    assert "账户句柄不存在" in disp._last_error
+
+
+def test_dict_error_id_9_invalidates_account(monkeypatch):
+    """TQ 直接回 dict（ErrorId=9）时同样要走「失效 + 置离线」，不能按业务拒单。"""
+    def order_stock(**_kw):
+        return {"Error": "账户句柄不存在。", "ErrorId": "9", "run_id": "1"}
+
+    disp = _dispatcher(monkeypatch, order_stock)
+    with pytest.raises(BridgeUnavailableError):
+        disp.place_order(_order())
+
+    assert disp._connected is False
+    assert disp._account_id == -1
+
+
+def test_dict_business_reject_keeps_connection(monkeypatch):
+    """普通业务拒单（非 ErrorId=9/句柄类）不得误伤连接。"""
+    def order_stock(**_kw):
+        return {"Error": "委托价格超出涨跌停", "ErrorId": "2"}
+
+    disp = _dispatcher(monkeypatch, order_stock)
+    with pytest.raises(BridgeOrderRejected):
+        disp.place_order(_order())
+
+    assert disp._connected is True, "业务拒单不能置离线"
+    assert disp._account_id == 1

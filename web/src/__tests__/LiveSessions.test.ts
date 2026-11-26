@@ -1107,8 +1107,30 @@ describe('LiveSessions.vue 资金基准重置（收盘后）', () => {
     await flushPromises()
 
     expect(resetLiveBaseline).toHaveBeenCalledTimes(2)
-    expect(resetLiveBaseline).toHaveBeenCalledWith(9, 1, { value: null })
-    expect(resetLiveBaseline).toHaveBeenCalledWith(9, 2, { value: null })
+    expect(resetLiveBaseline).toHaveBeenCalledWith(
+      9, 1, { value: null, preserve_peak: true })
+    expect(resetLiveBaseline).toHaveBeenCalledWith(
+      9, 2, { value: null, preserve_peak: true })
+    w.unmount()
+    spy.mockRestore()
+  })
+
+  it('取消勾选「保留峰值」→ 传 preserve_peak=false（回到完整重锚）', async () => {
+    const spy = vi.spyOn(Date, 'now').mockReturnValue(Date.parse('2026-11-16T08:00:00Z'))
+    ;(getLiveSessions as any).mockResolvedValue([sessionWithPortfolios])
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    await w.find('[data-test="baseline-reset"]').trigger('click')
+    await flushPromises()
+    const checkbox = w.find('.modal-content input[type="checkbox"]')
+    expect(checkbox.exists()).toBe(true)
+    await checkbox.setValue(false)
+    await w.findAll('button').find((b) => b.text().includes('确认重置'))!.trigger('click')
+    await flushPromises()
+
+    expect(resetLiveBaseline).toHaveBeenCalledWith(
+      9, 1, { value: null, preserve_peak: false })
     w.unmount()
     spy.mockRestore()
   })
@@ -1128,7 +1150,8 @@ describe('LiveSessions.vue 资金基准重置（收盘后）', () => {
     await w.findAll('button').find((b) => b.text().includes('确认重置'))!.trigger('click')
     await flushPromises()
 
-    expect(resetLiveBaseline).toHaveBeenCalledWith(9, 1, { value: 200000 })
+    expect(resetLiveBaseline).toHaveBeenCalledWith(
+      9, 1, { value: 200000, preserve_peak: true })
     expect(w.find('[data-test="baseline-reset-error"]').text()).toContain('禁止重置资金基准')
     w.unmount()
     spy.mockRestore()

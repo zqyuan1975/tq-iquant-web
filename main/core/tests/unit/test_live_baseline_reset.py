@@ -158,3 +158,73 @@ def test_reset_shrinks_to_total_and_reanchors_four_anchors(db_session, monkeypat
     assert audit.baseline_version == 3
     # 起账基准按 min(填写, 真实总资产) 只缩不放
     assert svc.session_baseline_value(session) == float(Decimal("263515.51"))
+
+
+def test_reset_preserve_peak_does_not_roll_back_peak(db_session, monkeypatch):
+    """方案 B：preserve_peak 时峰值取 max(旧峰值, 当前净值)，不回撤。"""
+    session = _mk_session(db_session, baseline_value=Decimal("300000.00"), version=2)
+    link = _mk_link(db_session, session.id, risk_state=json.dumps({
+        "schema": 2,
+        "peak_value": "290000.00",
+        "prev_close_value": "285000.00",
+    }))
+    _mk_snapshot(db_session, session.id, total="263515.51")
+    _freeze(monkeypatch, now=datetime(2026, 11, 16, 15, 30), trading=True)
+
+    ok, err = svc.reset_baseline(db_session, session.id, 1, None, preserve_peak=True)
+    assert ok is True and err is None
+
+    db_session.refresh(link)
+    state = json.loads(link.risk_state)
+    assert state["peak_value"] == "290000.00"
+    assert state["prev_close_value"] == "263515.51"
+    audit = db_session.query(LiveBaselineReset).one()
+    assert audit.new_peak == Decimal("290000.00")
+    assert audit.new_baseline == Decimal("263515.51")
+
+
+def test_reanchor_daily_requires_today_snapshot(db_session, monkeypatch):
+    session = _mk_session(db_session)
+    _mk_link(db_session, session.id)
+    _freeze(monkeypatch, now=datetime(2026, 11, 16, 15, 30), trading=True)
+    ok, err = svc.reanchor_daily_baseline(db_session, session.id)
+    assert ok is False and err[0] == 409
+    assert "今日尚无账户快照" in err[1]
+
+
+def test_reanchor_daily_is_idempotent_per_day(db_session, monkeypatch):
+    session = _mk_session(db_session, baseline_value=Decimal("300000.00"))
+    link = _mk_link(db_session, session.id, risk_state=json.dumps({
+        "schema": 2, "peak_value": "290000.00",
+    }))
+    db_session.add(LiveAccountSnapshot(
+        live_session_id=session.id, engine="tdx",
+        captured_at=datetime(2026, 11, 16, 15, 6),
+        total_asset=Decimal("263515.51"),
+        available_cash=Decimal("108513.51"),
+    ))
+    db_session.commit()
+    _freeze(monkeypatch, now=datetime(2026, 11, 16, 15, 30), trading=True)
+
+    ok, info = svc.reanchor_daily_baseline(db_session, session.id)
+    assert ok is True and info["done"] == [1]
+    db_session.refresh(session)
+    assert session.baseline_value == Decimal("263515.51")
+    db_session.refresh(link)
+    state = json.loads(link.risk_state)
+    assert state["peak_value"] == "290000.00"
+    assert state["prev_close_value"] == "263515.51"
+
+    ok2, info2 = svc.reanchor_daily_baseline(db_session, session.id)
+    assert ok2 is True
+    assert info2["done"] == [] and info2["skipped"] == [1]
+    assert db_session.query(LiveBaselineReset).count() == 1
+
+
+def test_reanchor_daily_rejects_intraday(db_session, monkeypatch):
+    session = _mk_session(db_session)
+    _mk_link(db_session, session.id)
+    _mk_snapshot(db_session, session.id)
+    _freeze(monkeypatch, now=datetime(2026, 11, 16, 10, 0), trading=True)
+    ok, err = svc.reanchor_daily_baseline(db_session, session.id)
+    assert ok is False and err[0] == 403

@@ -146,6 +146,8 @@ const ackKeyboardRisk = ref(false)
 // 资金基准重置弹窗（收盘后可用；留空 = 当日收盘总资产，也可再次手动填写更小值）
 const baselineModal = ref<{ session: LiveSessionItem } | null>(null)
 const baselineValue = ref<number | string>('')
+// 2026-11-26：默认按方案 B 对账重锚（保留峰值），避免每日重置把回撤/熔断的历史锚点清零。
+const baselinePreservePeak = ref(true)
 const baselineError = ref('')
 // C4 多账户并行横幅（可关闭，不阻断任何操作）
 const bannerDismissed = ref(false)
@@ -442,6 +444,11 @@ const minuteCoverage = ref<any>(null)
 const minuteDownload = ref<any>(null)
 const minuteSourceAlert = computed(
   () => minuteSource.value?.enabled === true && minuteSource.value?.stalled === true,
+)
+// 2026-11-26：已启用但从未参与取数（存储/快照已全覆盖）→ 中性展示，不升级告警。
+const minuteSourceIdle = computed(
+  () => minuteSource.value?.enabled === true
+    && minuteSource.value?.participating === false,
 )
 const minuteSourceText = computed(() => {
   const s = minuteSource.value || {}
@@ -1499,6 +1506,7 @@ function openBaseline(s: LiveSessionItem) {
   if (!resetWindow.value.allowed) return
   baselineModal.value = { session: s }
   baselineValue.value = ''
+  baselinePreservePeak.value = true
   baselineError.value = ''
 }
 
@@ -1517,7 +1525,12 @@ async function confirmBaseline() {
   }
   try {
     // 文档 §7 的重置端点是按组合，一个会话的多组合逐个重置
-    for (const pid of pids) await resetLiveBaseline(s.id, pid, { value: v })
+    for (const pid of pids) {
+      await resetLiveBaseline(s.id, pid, {
+        value: v,
+        preserve_peak: baselinePreservePeak.value,
+      })
+    }
     baselineModal.value = null
     load()
   } catch (e: any) {
@@ -2261,7 +2274,13 @@ onUnmounted(() => {
         <template v-else-if="minuteSourceAlert">
           <b>原生分钟数据已停止前进</b>：最后前进 {{ minuteSourceText.last }}，已滞后
           {{ minuteSourceText.lag }}，已自动回落快照合成。请检查「TDX数据工具.exe」是否在运行、
-          清单 CCJX.blk 是否已更新；恢复前进后自动切回原生。
+          清单 <code>CCJX.blk</code>（251 只，仅在股票池变更时才需更新）是否与池一致；
+          恢复前进后自动切回原生。
+        </template>
+        <template v-else-if="minuteSourceIdle">
+          原生分钟数据源已启用，但当前<b>未参与取数</b>（自有存储/快照已覆盖全部标的），
+          因此不做停滞判定、也不告警。本地 <code>.lc1</code> 由「TDX数据工具.exe」持续写入，
+          如需核对新鲜度请直接查看文件更新时间。
         </template>
         <template v-else>
           原生分钟数据源已启用：最后前进 {{ minuteSourceText.last }}
@@ -4064,6 +4083,10 @@ onUnmounted(() => {
         <p style="font-size:12px;color:var(--ink-faint);margin:2px 0 12px">
           默认取当日收盘总资产，只缩不放：填写值只能小于真实总资产；重置不解除熔断、不清零熔断次数。
         </p>
+        <label class="checkbox-row" data-field="baseline-preserve-peak" style="display:flex;align-items:center;gap:6px;font-size:12px">
+          <input v-model="baselinePreservePeak" type="checkbox" />
+          保留峰值（盘后对账重锚）：峰值取 max(旧峰值, 当前净值)，不回撤，多日回撤口径不变
+        </label>
         <p v-if="baselineError" class="form-error" data-test="baseline-reset-error">{{ baselineError }}</p>
       </div>
       <div class="modal-actions">
