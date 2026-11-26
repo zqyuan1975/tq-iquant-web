@@ -345,10 +345,12 @@ def test_new_sections_returns_buckets_decisions_trades_strategy_eval():
     detail["trades"] = [
         {"bar_time": "2024-01-02T09:30:00", "strategy_id": 1, "strategy_name": "s1",
          "stock_code": "000001.SZ", "trade_type": "BUY", "price": 10.0,
-         "quantity": 1000, "amount": 10000.0, "commission": 5.0, "stamp_duty": 0.0},
+         "quantity": 1000, "amount": 10000.0, "commission": 5.0, "stamp_duty": 0.0,
+         "transfer_fee": 1.00},
         {"bar_time": "2024-01-05T09:30:00", "strategy_id": 1, "strategy_name": "s1",
          "stock_code": "000001.SZ", "trade_type": "SELL", "price": 11.0,
-         "quantity": 1000, "amount": 11000.0, "commission": 5.0, "stamp_duty": 5.5},
+         "quantity": 1000, "amount": 11000.0, "commission": 5.0, "stamp_duty": 5.5,
+         "transfer_fee": 1.10},
     ]
     detail["strategy_evaluations"] = [{
         "strategy_id": 1, "strategy_name": "s1",
@@ -358,8 +360,11 @@ def test_new_sections_returns_buckets_decisions_trades_strategy_eval():
     html = build_html_report(detail)
     for token in ["收益分布", "月度收益热力图", "年度日收益箱线图", "各年年收益柱状图",
                   "风控与拦截统计", "止损", "交易明细", "000001.SZ",
-                  "策略绩效评估", "组合整体指标", "策略 #1：s1", "买入"]:
+                  "策略绩效评估", "组合整体指标", "策略 #1：s1", "买入", "过户费"]:
         assert token in html, f"报告缺少 {token!r}"
+    # 第九章逐笔渲染过户费数值（买卖双边）
+    trades_sec = html.split("九、交易明细", 1)[1].split("</section>", 1)[0]
+    assert "1.00" in trades_sec and "1.10" in trades_sec
     assert "chart-return-heat" in html
     assert "chart-box-daily" in html
     assert "chart-return-annual" in html

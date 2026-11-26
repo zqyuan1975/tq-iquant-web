@@ -3445,6 +3445,7 @@ const tradesTable = useTable(
       { key: 'amount', label: '金额', sortable: true, sortValue: (t: any) => Number(t.amount) },
       { key: 'commission', label: '佣金', sortable: true, sortValue: (t: any) => Number(t.commission) },
       { key: 'stamp_duty', label: '印花税', sortable: true, sortValue: (t: any) => Number(t.stamp_duty) },
+      { key: 'transfer_fee', label: '过户费', sortable: true, sortValue: (t: any) => Number(t.transfer_fee) },
     ],
     filters: [
       { kind: 'select', key: 'trade_type', label: '买卖', get: (t: any) => t.trade_type,
@@ -3481,6 +3482,68 @@ function fmtBarTime(t: string | null | undefined): string {
 function layerLabel(l: string): string { return LAYER_LABEL[l] || l || '—' }
 function actionLabel(a: string): string { return ACTION_LABEL[a] || a || '—' }
 
+// 出货闸门 FIFO 配对：每条触发 → 其后最近一笔同标的卖出的已实现盈亏。
+// 口径与离线报告第八章 / 4.3 已实现净利一致：佣金/印花税/过户费按股分摊到买卖两端。
+const EXIT_GATES = new Set(['stop_loss', 'take_profit', 'trailing_stop'])
+const FILL_MATCH_DAYS = 7
+interface ExitFill { qty: number; pnl: number; cost: number; price: number; strategy_id: unknown }
+function fnum(v: unknown): number {
+  const n = Number(v)
+  return Number.isFinite(n) ? n : 0
+}
+function computeExitFills(trades: any[]): Map<string, ExitFill> {
+  const fifo: Record<string, [number, number, number][]> = {}
+  const out = new Map<string, ExitFill>()
+  const sorted = [...(trades || [])].sort((a, b) =>
+    String(a?.bar_time || '').localeCompare(String(b?.bar_time || '')))
+  for (const t of sorted) {
+    const code = String(t?.stock_code || '')
+    const qty = fnum(t?.quantity)
+    const price = fnum(t?.price)
+    if (!code || qty <= 0 || price <= 0) continue
+    const fee_ps = (fnum(t?.commission) + fnum(t?.stamp_duty) + fnum(t?.transfer_fee)) / qty
+    const ttype = t?.trade_type
+    if (ttype === 'BUY') { (fifo[code] ||= []).push([price, qty, fee_ps]); continue }
+    if (ttype !== 'SELL') continue
+    let remaining = qty, pnl = 0, cost = 0
+    while (remaining > 0 && fifo[code]?.length) {
+      const lot = fifo[code][0]
+      const [bp, bq, bcp] = lot
+      const taken = Math.min(remaining, bq)
+      pnl += (price - bp - bcp - fee_ps) * taken
+      cost += (bp + bcp) * taken
+      remaining -= taken
+      if (taken >= bq) fifo[code].shift()
+      else lot[1] = bq - taken
+    }
+    const key = `${code}|${String(t?.bar_time || '')}`
+    const agg = out.get(key) || { qty: 0, pnl: 0, cost: 0, price, strategy_id: t?.strategy_id }
+    agg.qty += qty; agg.pnl += pnl; agg.cost += cost
+    out.set(key, agg)
+  }
+  return out
+}
+function matchExitFill(event: any, sellsByCode: Record<string, [string, ExitFill][]>): [string, ExitFill] | null {
+  const code = String(event?.stock_code || '')
+  const t0 = new Date(String(event?.bar_time || ''))
+  if (isNaN(t0.getTime())) return null
+  for (const [ts, info] of sellsByCode[code] || []) {
+    const t1 = new Date(ts)
+    if (isNaN(t1.getTime())) continue
+    if (t1.getTime() <= t0.getTime()) continue
+    const sid = event?.strategy_id, tsid = info?.strategy_id
+    if (sid != null && tsid != null && sid !== tsid) continue
+    if ((t1.getTime() - t0.getTime()) / 86400000 > FILL_MATCH_DAYS) return null
+    return [ts, info]
+  }
+  return null
+}
+function fmtSignedMoney(v: number | null | undefined): string {
+  if (v === null || v === undefined || !Number.isFinite(Number(v))) return '—'
+  const n = Number(v)
+  return (n >= 0 ? '+' : '-') + Math.abs(n).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+}
+
 // 聚合表按触发次数降序，高频闸门（最该调的参数）排最前。
 const decisionSummary = computed<DecisionSummaryItem[]>(() =>
   [...(detail.value?.decision_summary || [])].sort((a, b) => b.count - a.count))
@@ -3500,6 +3563,40 @@ const selectedEvents = computed<DecisionEventItem[]>(() => {
   return (detail.value?.decisions || []).filter(
     (e) => e.gate === sel.gate && (e.param_name || '') === (sel.param_name || ''))
 })
+
+// 卖出成交按代码分组（时间升序），供触发事件逐笔匹配。
+const exitFills = computed(() => computeExitFills(detail.value?.trades || []))
+const sellsByCode = computed(() => {
+  const m: Record<string, [string, ExitFill][]> = {}
+  for (const [key, info] of exitFills.value) {
+    const idx = key.indexOf('|')
+    const code = idx < 0 ? key : key.slice(0, idx)
+    const ts = idx < 0 ? '' : key.slice(idx + 1)
+    ;(m[code] ||= []).push([ts, info])
+  }
+  for (const k of Object.keys(m)) m[k].sort((a, b) => a[0].localeCompare(b[0]))
+  return m
+})
+// 下钻明细行：出货闸门追加成交时间/成交价/净盈亏/收益率（与离线报告第八章同口径）。
+const decisionDetailRows = computed(() => selectedEvents.value.map((e) => {
+  let fill_time = '—', fill_price = '—', fill_pnl = '—', fill_ret = '—'
+  let fill_pnl_num: number | null = null
+  if (typeof e.gate === 'string' && EXIT_GATES.has(e.gate)) {
+    const m = matchExitFill(e, sellsByCode.value)
+    if (m) {
+      const [ts, info] = m
+      fill_time = String(ts).replace('T', ' ').slice(0, 16)
+      fill_price = fnum(info.price).toFixed(3)
+      const pnl = fnum(info.pnl)
+      const cost = fnum(info.cost)
+      const ret = cost ? (pnl / cost) * 100 : 0
+      fill_pnl_num = pnl
+      fill_pnl = fmtSignedMoney(pnl)
+      fill_ret = (ret >= 0 ? '+' : '-') + Math.abs(ret).toFixed(2) + '%'
+    }
+  }
+  return { ...e, _fill_time: fill_time, _fill_price: fill_price, _fill_pnl: fill_pnl, _fill_ret: fill_ret, _fill_pnl_num: fill_pnl_num }
+}))
 
 // ===== 风控与拦截：聚合摘要 + 下钻明细交互 =====
 const decisionTable = useTable(
@@ -3531,7 +3628,7 @@ const decisionTable = useTable(
   },
 )
 const decisionDetailTable = useTable(
-  computed(() => selectedEvents.value),
+  computed(() => decisionDetailRows.value),
   {
     pageSize: 20,
     keyword: { label: '搜索', placeholder: '代码 / 原因' },
@@ -3541,6 +3638,12 @@ const decisionDetailTable = useTable(
       { key: 'stock_code', label: '代码', searchable: true },
       { key: 'param_value', label: '阈值', searchable: false },
       { key: 'actual_value', label: '触发值', searchable: false },
+      { key: '_fill_time', label: '成交时间', searchable: false },
+      { key: '_fill_price', label: '成交价', searchable: false },
+      { key: '_fill_pnl', label: '净盈亏', sortable: true, searchable: false,
+        sortValue: (e: any) => e._fill_pnl_num ?? null },
+      { key: '_fill_ret', label: '收益率', sortable: true, searchable: false,
+        sortValue: (e: any) => e._fill_pnl_num ?? null },
       { key: 'final_qty', label: '请求/实发', searchable: false },
       { key: 'message', label: '原因', searchable: true },
     ],
@@ -7343,11 +7446,16 @@ watch(theme, () => {
               <td>{{ e.stock_code || '—' }}</td>
               <td>{{ fmtGateVal(e.param_value) }}</td>
               <td>{{ fmtGateVal(e.actual_value) }}</td>
+              <td class="time">{{ e._fill_time }}</td>
+              <td class="num">{{ e._fill_price }}</td>
+              <td class="num" :class="valueClass(e._fill_pnl_num)">{{ e._fill_pnl }}</td>
+              <td class="num" :class="valueClass(e._fill_pnl_num)">{{ e._fill_ret }}</td>
               <td class="num">{{ qtyPair(e.requested_qty, e.final_qty) }}</td>
               <td class="msg">{{ e.message || '—' }}</td>
             </tr>
           </tbody>
         </table>
+        <p class="metric-note" style="margin:8px 0 0">「触发值」是触发当日判据原值（止损/止盈=相对成本、移动止损=相对持仓峰值回撤），<b>不是交易收益</b>；右侧成交时间/成交价/净盈亏/收益率才是对应出货的已实现结果（费用含佣金、印花税、过户费）。触发后一周内未成交显示「—」。</p>
         <div v-if="decisionDetailTable.displayedCount.value === 0" class="empty-state"><p>无匹配事件</p></div>
         <TablePager
           :page="decisionDetailTable.page.value" :page-size="decisionDetailTable.pageSize.value"
@@ -7398,6 +7506,7 @@ watch(theme, () => {
             <td>{{ fmtMoney(t.amount) }}</td>
             <td>{{ fmtMoney(t.commission) }}</td>
             <td>{{ fmtMoney(t.stamp_duty) }}</td>
+            <td>{{ fmtMoney(t.transfer_fee) }}</td>
           </tr>
         </tbody>
       </table>

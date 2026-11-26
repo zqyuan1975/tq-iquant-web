@@ -1863,12 +1863,13 @@ def _trades_section(detail: dict) -> str:
             f"{t['amount']:,.2f}" if t.get("amount") is not None else "—",
             f"{t['commission']:,.2f}" if t.get("commission") is not None else "—",
             f"{t['stamp_duty']:,.2f}" if t.get("stamp_duty") is not None else "—",
+            f"{t['transfer_fee']:,.2f}" if t.get("transfer_fee") is not None else "—",
         ])
         row_cls.append([None, None, None,
                         "pos" if t.get("trade_type") == "BUY" else "neg",
-                        None, None, None, None, None])
-    body = [f'<div class="scroll-tbl">{_table(["时间", "策略", "代码", "类型", "价格", "数量", "金额", "佣金", "印花税"], rows, row_cls)}</div>']
-    body.append(f'<p class="note">共 {len(trades)} 笔成交。买卖红涨绿跌为 A 股口径（买入红、卖出绿）。</p>')
+                        None, None, None, None, None, None])
+    body = [f'<div class="scroll-tbl">{_table(["时间", "策略", "代码", "类型", "价格", "数量", "金额", "佣金", "印花税", "过户费"], rows, row_cls)}</div>']
+    body.append(f'<p class="note">共 {len(trades)} 笔成交。费用含佣金、印花税、过户费；买卖红涨绿跌为 A 股口径（买入红、卖出绿）。</p>')
     return _section(title, "".join(body))
 
 
