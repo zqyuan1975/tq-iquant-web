@@ -664,3 +664,74 @@ def test_cost_capacity_section_empty_when_absent():
     assert "cost_capacity" not in detail
     html = build_html_report(detail)
     assert "无法计算成本与容量" in html
+
+
+def test_decision_drilldown_lists_realized_trade_for_exit_gates():
+    """P1-7：止损/止盈/移动止损下钻同时给出实际成交与本笔已实现盈亏。
+
+    「触发值」只是判据原值（移动止损=相对峰值的回撤比例），收益必须与
+    实际出货成交配对后单列，避免把 11.95% 误读成收益。
+    """
+    detail = _detail()
+    detail["decision_summary"] = [{
+        "gate": "trailing_stop", "layer": "strategy_risk", "action": "trigger",
+        "param_name": "trailing_stop_ratio", "param_value": 0.03,
+        "count": 1, "stock_count": 1,
+        "first_bar_time": "2026-11-25T15:00:00",
+        "last_bar_time": "2026-11-25T15:00:00",
+    }]
+    detail["decisions"] = [{
+        "gate": "trailing_stop", "param_name": "trailing_stop_ratio",
+        "bar_time": "2026-11-25T15:00:00", "strategy_id": 1,
+        "stock_code": "300324.SZ", "param_value": 0.03, "actual_value": 0.1195,
+        "message": "移动止损：整仓成本 4.350 最高 4.770 现价 4.200 回撤 11.95%",
+    }]
+    detail["trades"] = [
+        {"bar_time": "2026-11-24T09:30:00", "strategy_id": 1,
+         "stock_code": "300324.SZ", "trade_type": "BUY", "price": 4.349,
+         "quantity": 57400, "amount": 249618.27, "commission": 62.40,
+         "stamp_duty": 0.0, "transfer_fee": 2.50},
+        {"bar_time": "2026-11-26T09:30:00", "strategy_id": 1,
+         "stock_code": "300324.SZ", "trade_type": "SELL", "price": 4.271,
+         "quantity": 57400, "amount": 245177.98, "commission": 61.29,
+         "stamp_duty": 122.59, "transfer_fee": 2.45},
+    ]
+    html = build_html_report(detail)
+    for token in ["触发值", "成交时间", "成交价", "净盈亏", "收益率", "不是交易收益"]:
+        assert token in html, f"报告缺少 {token!r}"
+    # 触发值仍是回撤比例本身，不冒充收益
+    assert "0.1195" in html
+    # 本笔净盈亏：买卖两端费用按股分摊（与 4.3 已实现净利同口径）
+    buy_fee_ps = (62.40 + 2.50) / 57400
+    sell_fee_ps = (61.29 + 122.59 + 2.45) / 57400
+    pnl = (4.271 - 4.349 - buy_fee_ps - sell_fee_ps) * 57400
+    assert f"{pnl:+,.2f}".replace("-", "−") in html
+    assert "2026-11-26T09:30" in html
+    assert "4.271" in html
+
+
+def test_decision_drilldown_non_exit_gate_has_no_trade_columns():
+    """拦截类闸门（资金不足等）没有出货成交，成交列显示「—」且不误配。"""
+    detail = _detail()
+    detail["decision_summary"] = [{
+        "gate": "insufficient_funds", "layer": "execution", "action": "reject",
+        "param_name": None, "param_value": None, "count": 1, "stock_count": 1,
+        "first_bar_time": "2026-11-25T15:00:00",
+        "last_bar_time": "2026-11-25T15:00:00",
+    }]
+    detail["decisions"] = [{
+        "gate": "insufficient_funds", "param_name": None,
+        "bar_time": "2026-11-25T15:00:00", "strategy_id": 1,
+        "stock_code": "300324.SZ", "param_value": None, "actual_value": None,
+        "message": "资金不足拒单",
+    }]
+    detail["trades"] = [
+        {"bar_time": "2026-11-26T09:30:00", "strategy_id": 1,
+         "stock_code": "300324.SZ", "trade_type": "SELL", "price": 4.271,
+         "quantity": 100, "amount": 427.1, "commission": 5.0,
+         "stamp_duty": 0.21, "transfer_fee": 0.0},
+    ]
+    html = build_html_report(detail)
+    section = html.split("逐笔下钻明细", 1)[1].split("</details>")[0]
+    assert "成交时间" in section
+    assert "4.271" not in section

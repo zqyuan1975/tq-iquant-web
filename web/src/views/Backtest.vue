@@ -3540,7 +3540,7 @@ const decisionDetailTable = useTable(
       { key: 'strategy_id', label: '策略', searchable: false },
       { key: 'stock_code', label: '代码', searchable: true },
       { key: 'param_value', label: '阈值', searchable: false },
-      { key: 'actual_value', label: '实际', searchable: false },
+      { key: 'actual_value', label: '触发值', searchable: false },
       { key: 'final_qty', label: '请求/实发', searchable: false },
       { key: 'message', label: '原因', searchable: true },
     ],

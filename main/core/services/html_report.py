@@ -1690,6 +1690,86 @@ def _gate_val(v) -> str:
         return str(v)
 
 
+#: 会真实出货的闸门：只有它们能对应到一笔卖出成交（其余为拦截/跳过类）。
+_EXIT_GATES = ("stop_loss", "take_profit", "trailing_stop")
+#: 触发 → 成交的匹配上限（自然日）。风控在 T 日收盘触发、T+1 开盘成交；
+#: 超过该窗口视为未成交（T+1 可卖不足、停牌、桥拒单等），不强行配对。
+_FILL_MATCH_DAYS = 7
+
+
+def _exit_fills(trades: List[dict]) -> Dict[tuple, dict]:
+    """成交 FIFO 配对 → ``{(代码, 卖出时间): 该次卖出的已实现盈亏}``。
+
+    口径与「4.3 已实现净利」一致：佣金/印花税/过户费按股分摊到买卖两端。
+    同一卖出跨多批买入时合并为该次卖出的合计（报告按「一次卖出」展示）。
+    """
+    def _f(v) -> float:
+        try:
+            return float(v or 0.0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    fifo: Dict[str, list] = {}
+    out: Dict[tuple, dict] = {}
+    for t in sorted(trades or [], key=lambda x: str(x.get("bar_time") or "")):
+        code = str(t.get("stock_code") or "")
+        qty = _f(t.get("quantity"))
+        price = _f(t.get("price"))
+        if not code or qty <= 0 or price <= 0:
+            continue
+        fee_ps = ((_f(t.get("commission")) + _f(t.get("stamp_duty"))
+                   + _f(t.get("transfer_fee"))) / qty)
+        ttype = t.get("trade_type")
+        if ttype == "BUY":
+            fifo.setdefault(code, []).append([price, qty, fee_ps])
+            continue
+        if ttype != "SELL":
+            continue
+        remaining, pnl, cost = qty, 0.0, 0.0
+        while remaining > 0 and fifo.get(code):
+            bp, bq, bcp = fifo[code][0]
+            taken = min(remaining, bq)
+            pnl += (price - bp - bcp - fee_ps) * taken
+            cost += (bp + bcp) * taken
+            remaining -= taken
+            if taken >= bq:
+                fifo[code].pop(0)
+            else:
+                fifo[code][0][1] = bq - taken
+        key = (code, str(t.get("bar_time") or ""))
+        agg = out.setdefault(
+            key, {"qty": 0, "pnl": 0.0, "cost": 0.0, "price": price,
+                  "strategy_id": t.get("strategy_id")})
+        agg["qty"] += qty
+        agg["pnl"] += pnl
+        agg["cost"] += cost
+    return out
+
+
+def _match_exit_fill(event: dict, sells_by_code: Dict[str, list]):
+    """风控触发 → 其后最近一笔同标的卖出（``(时间, 汇总)`` 或 None）。"""
+    code = str(event.get("stock_code") or "")
+    try:
+        t0 = datetime.fromisoformat(str(event.get("bar_time") or ""))
+    except (TypeError, ValueError):
+        return None
+    for ts, info in sells_by_code.get(code, []):
+        try:
+            t1 = datetime.fromisoformat(ts)
+        except (TypeError, ValueError):
+            continue
+        if t1 <= t0:
+            continue
+        # 多策略同标的并行时按策略区分，避免把别家的卖出算到本条触发上。
+        sid, tsid = event.get("strategy_id"), info.get("strategy_id")
+        if sid is not None and tsid is not None and sid != tsid:
+            continue
+        if (t1 - t0).days > _FILL_MATCH_DAYS:
+            return None
+        return ts, info
+    return None
+
+
 def _decision_section(detail: dict) -> str:
     summary = detail.get("decision_summary") or []
     decisions = detail.get("decisions") or []
@@ -1707,7 +1787,7 @@ def _decision_section(detail: dict) -> str:
         ])
         row_cls.append([None, None, None, None, None, None, None, None, None])
     body = ["<h3>闸门聚合（按触发次数降序）</h3>"]
-    body.append(_table(["闸门", "层", "动作", "参数", "阈值", "触发次数", "首次", "末次", "涉及股票"],
+    body.append(_table(["闸门", "层", "动作", "参数", "阈值/参数值", "触发次数", "首次", "末次", "涉及股票"],
                        rows, row_cls) if rows else _empty("无聚合记录"))
     # 下钻：按 gate 分组，每个 gate 一个折叠明细
     by_gate = {}
@@ -1715,21 +1795,52 @@ def _decision_section(detail: dict) -> str:
         by_gate.setdefault((e.get("gate"), e.get("param_name")), []).append(e)
     if by_gate:
         body.append("<h3>逐笔下钻明细</h3>")
+        # 出货闸门（止损/止盈/移动止损）追加「实际成交 + 本笔已实现盈亏」，
+        # 避免「触发值」被误读成收益（P1-7）。
+        fills = _exit_fills(detail.get("trades") or [])
+        sells_by_code: Dict[str, list] = {}
+        for (code, ts), info in fills.items():
+            sells_by_code.setdefault(code, []).append((ts, info))
+        for v in sells_by_code.values():
+            v.sort()
         for (gate, pname), evs in sorted(by_gate.items(), key=lambda kv: -len(kv[1]))[:20]:
-            ev_rows = []
+            ev_rows, ev_cls = [], []
             for e in evs:
+                fill = (_match_exit_fill(e, sells_by_code)
+                        if e.get("gate") in _EXIT_GATES else None)
+                if fill:
+                    sell_ts, info = fill
+                    pnl = float(info.get("pnl") or 0.0)
+                    cost = float(info.get("cost") or 0.0)
+                    ret = (pnl / cost * 100.0) if cost else 0.0
+                    cells = [esc(str(sell_ts)[:16]), f"{info.get('price', 0):.3f}",
+                             f"{pnl:+,.2f}".replace("-", "−"),
+                             f"{ret:+.2f}%".replace("-", "−")]
+                    colors = [None, None, cls(pnl), cls(pnl)]
+                else:
+                    cells = ["—", "—", "—", "—"]
+                    colors = [None, None, None, None]
                 ev_rows.append([
                     esc(str(e.get("bar_time") or "")[:16]),
                     f"#{e.get('strategy_id')}" if e.get("strategy_id") else "组合",
                     esc(e.get("stock_code") or "—"),
                     _gate_val(e.get("param_value")), _gate_val(e.get("actual_value")),
-                    esc(e.get("message") or "—"),
-                ])
+                ] + cells + [esc(e.get("message") or "—")])
+                ev_cls.append([None] * 5 + colors + [None])
             body.append(
                 f"<details><summary>{esc(_gate_label(gate))}"
                 f"{(' · ' + esc(str(pname))) if pname else ''} — {len(evs)} 条</summary>"
-                + _table(["时间", "策略", "代码", "阈值", "实际", "原因"], ev_rows)
-                + "</details>")
+                f'<div class="scroll-tbl">'
+                + _table(["时间", "策略", "代码", "阈值", "触发值",
+                          "成交时间", "成交价", "净盈亏", "收益率", "原因"],
+                         ev_rows, ev_cls)
+                + "</div></details>")
+        body.append(
+            '<p class="note">「触发值」是触发当日的判据原值——止损=相对成本的亏损比例、'
+            '止盈=相对成本的盈利比例、移动止损=相对持仓峰值的回撤比例，'
+            '<b>不是交易收益</b>；右侧「成交时间/成交价/净盈亏/收益率」才是对应出货卖出的'
+            '已实现结果（费用含佣金、印花税、过户费；成交为信号次日开盘，滑点已计入成交价）。'
+            '触发后未在一周内成交的（停牌、T+1 可卖不足、桥拒单等）显示「—」。</p>')
     return _section(title, "".join(body))
 
 
