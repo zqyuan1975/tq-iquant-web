@@ -31,6 +31,9 @@
   --shadow-md: 0 4px 12px rgba(11,11,11,.10);
   --overlay: rgba(11,11,11,.50);
   --hover-bg: rgba(11,11,11,.045);
+  /* 次级底色（分组表头行/空状态行）：必须成对定义，否则暗色下会落到浅色兜底，
+     与 --ink 的浅色文字叠成同色（条件选股分组标题不可读）。 */
+  --bg-soft: rgba(11,11,11,.035);
   --border: rgba(11,11,11,.14);
   --ticker-up: #b3402a;
   --ticker-down: #1e6b3a;
@@ -81,6 +84,7 @@
   --shadow-md: 0 4px 14px rgba(0,0,0,.50);
   --overlay: rgba(0,0,0,.60);
   --hover-bg: rgba(236,231,223,.05);
+  --bg-soft: rgba(236,231,223,.06);
   --border: rgba(236,231,223,.16);
   --ticker-up: #e06550;
   --ticker-down: #3fa06b;
