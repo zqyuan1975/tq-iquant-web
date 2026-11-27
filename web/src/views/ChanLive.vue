@@ -78,8 +78,8 @@ const fillForm = ref({ filled_qty: 0, filled_price: 0, broker_order_id: '' })
 const errorMsg = ref('')
 const notice = ref('')
 const busyId = ref<number | null>(null)
-const engine = ref('iquant')
-const mode = ref<'simulation' | 'live'>('simulation')
+const engine = ref('tdx_tq')
+const mode = ref<'simulation' | 'live'>('live')
 const ENGINES = [
   { value: 'iquant', label: 'QMT :8790' },
   { value: 'goldminer', label: '掘金 :7801' },

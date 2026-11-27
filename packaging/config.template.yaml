@@ -1,4 +1,4 @@
-# 创懿基金量化投资平台 —— 首次启动配置模板
+﻿# 创懿基金量化投资平台 —— 首次启动配置模板
 # 安装后首次运行会复制为 <数据根目录>\config.yaml，之后所有修改以该文件为准，
 # 本模板不会被覆盖。界面「系统设置」里也能改这些项。
 #
@@ -301,5 +301,5 @@ chan:
   enabled: true
   vendor_dir: vendor/chan_v12
   require_manual_approval: true
-  default_engine: iquant
-  execution_mode: simulation
+  default_engine: tdx_tq
+  execution_mode: live

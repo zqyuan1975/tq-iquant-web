@@ -630,8 +630,8 @@ def _defaults() -> dict:
             "enabled": True,
             "vendor_dir": "vendor/chan_v12",
             "require_manual_approval": True,  # 命令单 draft→approved 必须人工确认
-            "default_engine": "iquant",
-            "execution_mode": "simulation",   # 执行默认仿真，实盘须显式指定
+            "default_engine": "tdx_tq",
+            "execution_mode": "live",         # 缠论实盘初始默认：通达信 TQ 真实下单（人工确认队列前置）
         },
     }
 

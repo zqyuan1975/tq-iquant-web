@@ -116,7 +116,7 @@ describe('ChanReview.vue — 缠论投研页', () => {
 })
 
 describe('ChanLive.vue — 缠论实盘页', () => {
-  it('四引擎可选，默认仿真执行', async () => {
+  it('四引擎可选，初始默认通达信 TQ + 实盘', async () => {
     const w = mount(ChanLive)
     await flushPromises()
     const opts = w.findAll('select').flatMap(s => s.findAll('option').map(o => o.text()))
@@ -125,6 +125,14 @@ describe('ChanLive.vue — 缠论实盘页', () => {
     expect(opts).toContain('通达信 TQ')
     expect(opts).toContain('同花顺 UI')
     expect(opts).toContain('仿真')
+    expect(opts).toContain('实盘')
+    // 初始默认：引擎=通达信 TQ，模式=实盘（config chan.default_engine/execution_mode 同步）
+    const selects = w.findAll('select')
+    const engineSel = selects.find(s => s.findAll('option').some(o => o.text() === '通达信 TQ'))
+    expect(engineSel?.element as HTMLSelectElement).toBeTruthy()
+    expect((engineSel?.element as HTMLSelectElement).value).toBe('tdx_tq')
+    const modeSel = selects.find(s => s.findAll('option').some(o => o.text() === '实盘'))
+    expect((modeSel?.element as HTMLSelectElement).value).toBe('live')
   })
 })
 
