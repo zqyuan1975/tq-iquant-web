@@ -1,4 +1,4 @@
-import { mount } from '@vue/test-utils'
+﻿import { mount } from '@vue/test-utils'
 import { nextTick } from 'vue'
 import { describe, expect, it } from 'vitest'
 import Guide from '../views/Guide.vue'
@@ -14,7 +14,7 @@ describe('Guide', () => {
 
     // 目录已移到右侧悬浮栏：正文不再保留「目录」章节，侧栏链接命中同名标题 id
     const tocLinks = wrapper.findAll('.guide-toc a')
-    expect(tocLinks.length).toBe(13)
+    expect(tocLinks.length).toBe(14)
     expect(wrapper.findAll('.guide-md h2').some((h) => h.text() === '目录')).toBe(false)
     const hrefs = tocLinks.map((a) => decodeURIComponent(a.attributes('href') || ''))
     expect(hrefs).toContain('#一首次启动')
