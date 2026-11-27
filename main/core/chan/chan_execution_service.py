@@ -20,7 +20,8 @@ ALLOWED_ENGINES = {"iquant": "iquant", "goldminer": "goldminer", "tdx_tq": "tdx"
 VALID_TRANSITIONS = {
     "draft": {"approved", "rejected", "canceled"},
     "approved": {"submitted", "canceled"},
-    "submitted": {"filled", "canceled"},
+    # rejected：柜台废单（57）/ THS 执行器 rejected 回执（chan_order_worker 自动收敛）
+    "submitted": {"filled", "canceled", "rejected"},
 }
 
 
@@ -53,6 +54,8 @@ def _serialize(r) -> Dict[str, Any]:
         "order_ref": r.order_ref, "broker_order_id": r.broker_order_id,
         "filled_qty": r.filled_qty,
         "filled_price": float(r.filled_price) if r.filled_price is not None else None,
+        "submitted_at": str(r.submitted_at) if r.submitted_at else None,
+        "requote_attempts": int(r.requote_attempts or 0),
         "operator": r.operator, "approved_at": str(r.approved_at) if r.approved_at else None,
         "note": r.note,
     }
@@ -102,6 +105,17 @@ def _transition(r, target: str) -> bool:
         return False
     r.status = target
     return True
+
+
+def _supports_price_type(dispatcher) -> bool:
+    """桥通道支持显式 price_type；tdx/ths 的 place_order(order) 无该参数。"""
+    st = getattr(dispatcher, "supports_price_type", None)
+    if st is None:
+        return False
+    try:
+        return bool(st("limit"))
+    except Exception:  # noqa: BLE001
+        return False
 
 
 def approve_sheet(sheet_id: int, db, operator: str = "", approved: bool = True,
@@ -186,13 +200,34 @@ def execute_sheet(sheet_id: int, db, engine: Optional[str] = None,
             quantity=qty, price=Decimal(str(price)) if price else None,
             bar_time=datetime.now(), signal_name=r.signal_name,
         )
-        result = dispatcher.place_order(order, price_type="limit" if price else "market")
+        result = dispatcher.place_order(order, price_type="limit" if price else "market") \
+            if _supports_price_type(dispatcher) else dispatcher.place_order(order)
         if not _transition(r, "submitted"):
             return {"ok": False, "error": f"状态 {r.status} 不可提交"}
         r.engine = eng
-        r.order_ref = str(result) if result is not None else ""
+        if isinstance(result, str) and result:
+            # 桥通道：place_order 返回认领键字符串 → 存 order_ref 供守护精确匹配。
+            # TDX 通道返回 TradeEvent（即时成交）或 None——order_ref 留空，由
+            # 守护的 legacy 匹配（code+方向+数量，排除补记行）认领柜台 Wtbh。
+            r.order_ref = result
+        elif result is not None and getattr(dispatcher, "last_enqueued_order_id", None):
+            # THS file_builtin：place_order 秒回 None 但已入队——认领键取入队 id，
+            # 生命周期守护据此匹配执行器回执（rejected / 合同编号）
+            r.order_ref = str(dispatcher.last_enqueued_order_id)
+        # 订单生命周期守护需要：模式（决定桥 URL 与回执匹配）+ 提交时刻（超时基准）
+        try:
+            snap = json.loads(r.snapshot) if r.snapshot else {}
+        except (ValueError, TypeError):
+            snap = {}
+        snap["execution_mode"] = str(mode)
+        r.snapshot = json.dumps(snap, ensure_ascii=False)
+        r.submitted_at = datetime.utcnow()
+        db.commit()
+        # 启动生命周期守护（成交回填 / 超时撤单 / 追价重下；daemon、幂等）
+        from .chan_order_worker import ensure_started
+        ensure_started()
         # 桥返回 TradeEvent（已确认成交）时自动落成交回执，供持仓期止盈止损监控消费；
-        # 返回 None（在途/桥离线）保持 submitted，由前端/运维后续显式回执。
+        # 返回 None（在途/桥离线）保持 submitted，由守护线程/人工显式回执。
         filled = False
         if result is not None and hasattr(result, "quantity") and hasattr(result, "price"):
             try:
@@ -202,8 +237,6 @@ def execute_sheet(sheet_id: int, db, engine: Optional[str] = None,
                 filled = bool(fr.get("ok"))
             except Exception:  # noqa: BLE001
                 filled = False
-        db.commit()
-        # 注意：不调用 dispatcher.close()——会退订全部 TQ 订阅打断主链
         return {"ok": True, "status": "filled" if filled else "submitted",
                 "engine": eng, "result": str(result)}
     except Exception as exc:  # noqa: BLE001

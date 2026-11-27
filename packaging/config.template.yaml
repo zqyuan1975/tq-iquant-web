@@ -303,3 +303,6 @@ chan:
   require_manual_approval: true
   default_engine: tdx_tq
   execution_mode: live
+  order_timeout_seconds: 180
+  requote_max_attempts: 2
+  order_poll_seconds: 5

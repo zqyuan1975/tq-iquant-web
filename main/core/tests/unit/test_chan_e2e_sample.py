@@ -1,0 +1,209 @@
+"""缠论实盘端到端样本（三层推进 → 直到交易完成）。
+
+真实层：vendored 信号判据（缠论买点/威科夫/均线）→ FROZEN_V12 纪律闸（数量
+服务端计算）→ 执行时二次复核（买入时段/单笔风险/档位）→ 持仓期止盈止损判定。
+桩层：柜台边界（dispatcher）与时钟（14:30-14:50 窗口）——真实柜台委托只能
+发生在真实交易时段，由人工在窗口内点击执行触发（AI 不下单）。
+"""
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from decimal import Decimal
+from pathlib import Path
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+VENDOR_CODES = ["000333"]   # 美的集团：2026-11-27 缓存中出现「类二买+SOS」信号
+
+
+@pytest.fixture
+def db():
+    td = Path(__file__).parent / "_tmp_chan_e2e"
+    td.mkdir(exist_ok=True)
+    engine = create_engine(f"sqlite:///{td / 'e2e.db'}")
+    from core.models import Base, ChanBacktestRun, ChanOrderSheet  # noqa: F401
+    Base.metadata.create_all(engine)
+    Session = sessionmaker(bind=engine)
+    yield Session()
+    engine.dispose()
+
+
+# ---------------- 第 1 层：信号计算（真实 vendored 判据） ----------------
+
+def test_layer1_signal_computation_from_real_cache():
+    from core.chan.chan_review_service import get_signals, get_codes
+    assert "000333" in get_codes(), "vendored 缓存应含样本代码"
+    day = max(get_codes() and [None] or [None]) if False else None
+    # 用缓存覆盖末日（信号明细接口按日期取）
+    from core.chan.chan_review_service import list_dates
+    day = sorted(list_dates())[-1]
+    out = get_signals(day, codes=VENDOR_CODES)
+    assert out["rows"], "信号计算应产出样本行"
+    row = out["rows"][0]
+    assert row["code"] == "000333"
+    # 真实 vendored 判据字段齐全：缠论买点 + 威科夫四项 + 均线评分
+    for key in ("buy_action", "buy_signal", "entry_price", "stop_loss",
+                "wyckoff_score", "wyckoff_detail", "ma_score", "ma_level"):
+        assert key in row, key
+    assert row["close"] > 0
+
+
+# ---------------- 第 2 层：信号生成（真实 FROZEN_V12 纪律闸） ----------------
+
+def test_layer2_sheet_build_with_real_discipline(db):
+    from core.chan.chan_review_service import list_dates
+    from core.chan.chan_execution_service import create_sheet
+    from core.models import ChanOrderSheet
+
+    day_compact = sorted(list_dates())[-1].replace("-", "")
+    day = f"{day_compact[:4]}-{day_compact[4:6]}-{day_compact[6:]}"
+    out = get_signals_safe(day_compact)
+    row = out["rows"][0]
+    entry = float(row["entry_price"] or row["close"])
+    stop = float(row["stop_loss"] or entry * 0.97)
+    atr = round(entry * 0.02, 3)
+
+    payload = {
+        "trade_date": day, "code": "000333", "name": "美的集团",
+        "signal_name": "CHAN_B2", "signal_type": "OPEN",
+        "entry_price": entry, "stop_price": stop, "atr": atr,
+        "account": {"total_asset": 1_000_000},
+        "market_state": "震荡",
+        "now_iso": f"{day}T14:35:00",  # 生成端窗口内
+    }
+    sheet = create_sheet(db, payload)
+    assert "error" not in sheet, sheet
+    snap = sheet["snapshot"]
+    computed = snap["discipline_computed"]
+    # 服务端按 v1.2 计算数量：100 股整数倍、单笔风险 ≤0.6%
+    qty = int(computed["quantity"])
+    assert qty >= 100 and qty % 100 == 0
+    assert float(computed["trade_risk"]) <= float(computed["risk_per_trade"])
+    assert computed["discipline_version"] == "1.2"
+    assert sheet["tier"] in ("①", "②", "③")
+    # 调用方传值不采信：target_ratio 由服务端覆写
+    assert sheet["target_ratio"] is not None
+    assert abs(float(sheet["target_ratio"]) -
+               qty * entry / 1_000_000) < 0.02
+    assert db.get(ChanOrderSheet, sheet["id"]).status == "draft"
+    return sheet
+
+
+def get_signals_safe(day: str):
+    from core.chan.chan_review_service import get_signals
+    out = get_signals(day, codes=VENDOR_CODES)
+    assert out["rows"], "样本代码当日应有信号行"
+    return out
+
+
+# ---------------- 第 3 层：人工确认 ----------------
+
+def test_layer3_manual_approval(db):
+    sheet = test_layer2_sheet_build_with_real_discipline(db)
+    from core.chan.chan_execution_service import approve_sheet
+    approved = approve_sheet(sheet["id"], db, operator="tester", approved=True)
+    assert approved["status"] == "approved"
+    return approved
+
+
+# ---------------- 第 4 层：风控真实拦截（窗口外执行必被拦） ----------------
+
+def test_layer4_execute_blocked_outside_buy_window(db):
+    sheet = test_layer3_manual_approval(db)
+    from core.chan.chan_execution_service import execute_sheet
+
+    calls = []
+
+    def _no_dispatcher(*a, **k):
+        calls.append(a)
+        raise AssertionError("窗口外执行不得创建任何柜台通道")
+
+    import core.chan.chan_execution_service as exec_svc
+    orig = exec_svc.make_dispatcher
+    exec_svc.make_dispatcher = _no_dispatcher
+    try:
+        result = execute_sheet(sheet["id"], db, engine="tdx_tq", mode="live")
+    finally:
+        exec_svc.make_dispatcher = orig
+    assert result["ok"] is False
+    # 买入时段铁律真实生效（当前为非交易时段，14:30-14:50 之外）
+    assert "时段" in result["error"], result
+    from core.models import ChanOrderSheet
+    assert db.get(ChanOrderSheet, sheet["id"]).status == "approved"
+
+
+# ---------------- 第 5 层：窗口内执行 → 柜台成交 → 持仓监控（柜台桩） ----------------
+
+class FakeTdxDispatcher:
+    """桩通达信柜台：place_order 返回 None（在途，真实 TDX 非即时成交流程），
+    query_orders 返回全成行；无 supports_price_type / execution_receipts（TDX 形状）。"""
+
+    def __init__(self, qty: int, fill_price: float):
+        self.qty = qty
+        self.fill_price = fill_price
+        self.placed = []
+        self.closed = False
+
+    def place_order(self, order, price_type=None):
+        self.placed.append(order)
+        return None                       # 在途：submitted 等柜台成交
+
+    def query_orders(self, order_id=None):
+        return [{
+            "order_ref": "", "instrument": "000333", "direction": 48,
+            "volume": self.qty, "filled_volume": self.qty, "traded_volume": self.qty,
+            "price": self.fill_price, "status": 56,        # 56 = 全成（终态）
+        }]
+
+    def query_deals(self, order_id=None):
+        return [{"volume": self.qty, "price": self.fill_price}]
+
+    def close(self):                         # 防呆：守护绝不调用
+        self.closed = True
+
+
+def test_layer5_in_window_execute_and_fill_to_holdings(db, monkeypatch):
+    sheet = test_layer3_manual_approval(db)
+    from core.models import ChanOrderSheet
+    row = db.get(ChanOrderSheet, sheet["id"])
+    snap = json.loads(row.snapshot)
+    qty = int(snap["quantity"])
+    fill_price = round(float(snap["discipline_computed"]["entry_price"]) + 0.05, 3)
+
+    # 时钟注入：执行时二次复核的买入时段检查取上海时间 → 打到窗口内 14:35
+    import core.engine.live.timing as timing
+    fake_now = datetime(2026, 11, 27, 14, 35, 0)
+    monkeypatch.setattr(timing, "now_shanghai", lambda: fake_now)
+
+    fake = FakeTdxDispatcher(qty=qty, fill_price=fill_price)
+    import core.chan.chan_execution_service as exec_svc
+    monkeypatch.setattr(exec_svc, "make_dispatcher", lambda *a, **k: fake)
+
+    from core.chan.chan_execution_service import execute_sheet
+    result = execute_sheet(sheet["id"], db, engine="tdx_tq", mode="live")
+    assert result["ok"] is True, result
+    assert result["status"] == "submitted"     # 在途：TDX 非即时成交
+    row = db.get(ChanOrderSheet, sheet["id"])
+    assert row.status == "submitted" and row.submitted_at is not None
+    assert (json.loads(row.snapshot) or {}).get("execution_mode") == "live"
+    assert not fake.closed                     # 红线：绝不调 dispatcher.close()
+
+    # ---- 生命周期守护：柜台全成 → 自动回填（submitted → filled） ----
+    from core.chan.chan_order_worker import process_sheet
+    action = process_sheet(db, row, fake)
+    assert action == "filled"
+    row = db.get(ChanOrderSheet, sheet["id"])
+    assert row.status == "filled" and int(row.filled_qty) == qty
+    assert abs(float(row.filled_price) - fill_price) < 1e-6
+
+    # ---- 持仓期监控（真实 vendored 止盈止损判据） ----
+    from core.chan.chan_holdings_service import evaluate
+    out = evaluate(db, "2026-11-27")
+    assert out["position_count"] >= 1
+    hit = [x for x in out["rows"] if x["code"] == "000333"]
+    assert hit, "持仓监控应识别样本持仓"
+    assert hit[0]["signal"] in ("持有", "止损", "止盈", "警惕")
+    assert hit[0]["price"] > 0 and "action" in hit[0]

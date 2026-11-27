@@ -37,6 +37,11 @@ class ChanOrderSheet(Base):
     filled_qty = Column(Integer, nullable=True)
     filled_price = Column(Numeric(12, 3), nullable=True)
 
+    # 订单生命周期守护（2026-11-27）：submitted 起由 chan_order_worker 接管
+    # （成交回填 / 超时撤单 / 追价重下），语义对齐主链状态机但独立薄实现。
+    submitted_at = Column(DateTime, nullable=True)       # UTC；超时判定基准
+    requote_attempts = Column(Integer, nullable=False, default=0)  # 追价重下次数
+
     operator = Column(String(40), nullable=True)
     approved_at = Column(DateTime, nullable=True)
     note = Column(Text, nullable=True)

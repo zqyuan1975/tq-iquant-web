@@ -632,6 +632,9 @@ def _defaults() -> dict:
             "require_manual_approval": True,  # 命令单 draft→approved 必须人工确认
             "default_engine": "tdx_tq",
             "execution_mode": "live",         # 缠论实盘初始默认：通达信 TQ 真实下单（人工确认队列前置）
+            "order_timeout_seconds": 180,     # submitted 超时撤单阈值（与主链同默认）
+            "requote_max_attempts": 2,        # 撤单收敛后追价重下次数上限
+            "order_poll_seconds": 5,          # 生命周期守护轮询间隔
         },
     }
 
