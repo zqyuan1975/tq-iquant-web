@@ -281,9 +281,12 @@ def health() -> Dict[str, Any]:
                 "guard_ok": False, "guard_output": ""}
 
     try:
+        from .chan_engine_runner import SUBPROCESS_ENV
+
         proc = subprocess.run(
             [sys.executable, "cache_guard.py", target],
             cwd=root, capture_output=True, text=True, timeout=120,
+            env=SUBPROCESS_ENV, encoding="utf-8", errors="replace",
         )
         guard_ok = proc.returncode == 0
         guard_output = (proc.stdout or "")[-2000:]

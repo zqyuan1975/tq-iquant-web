@@ -135,16 +135,22 @@ def rebuild_review(day: str) -> Dict[str, Any]:
     if len(normalized) != 8 or not normalized.isdigit():
         return {"date": day, "status": "failed", "error": "日期格式应为 YYYYMMDD"}
     root = Path(vendor_path())
+    from .chan_engine_runner import SUBPROCESS_ENV
+
     try:
         proc = subprocess.run(
             [sys.executable, "main.py", "reconcile", "--date", normalized],
             cwd=root, capture_output=True, text=True, timeout=900,
+            env=SUBPROCESS_ENV, encoding="utf-8", errors="replace",
         )
     except subprocess.TimeoutExpired:
         return {"date": day, "status": "failed",
                 "error": "reconcile 超时（>900s），请检查 vendored 缓存规模"}
     if proc.returncode != 0:
-        tail = (proc.stderr or proc.stdout or "")[-500:]
+        raw = (proc.stderr or proc.stdout or "").strip()
+        tail = raw[-800:]
+        if len(raw) > 800:
+            tail = "…" + tail
         return {"date": day, "status": "failed",
                 "error": f"reconcile 退出码 {proc.returncode}: {tail}"}
     return {"date": day, "status": "ok",

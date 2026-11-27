@@ -213,6 +213,8 @@ def test_health_runs_cache_guard_and_reports_freshness(cache_dir, fake_tq, monke
 
     def fake_run(argv, **kw):
         captured["argv"] = argv
+        captured["env"] = kw.get("env") or {}
+        captured["encoding"] = kw.get("encoding")
         return Proc()
 
     monkeypatch.setattr(svc.subprocess, "run", fake_run)
@@ -225,6 +227,9 @@ def test_health_runs_cache_guard_and_reports_freshness(cache_dir, fake_tq, monke
     assert h["stale"] is False and h["stale_days"] == 0
     assert h["guard_ok"] is True
     assert "cache_guard.py" in " ".join(captured["argv"])
+    assert captured["encoding"] == "utf-8"
+    assert captured["env"].get("PYTHONIOENCODING") == "utf-8"
+    assert captured["env"].get("PYTHONUTF8") == "1"
 
 
 def test_health_flags_stale_cache(cache_dir, fake_tq, monkeypatch):
@@ -263,6 +268,8 @@ def test_rebuild_review_runs_subprocess(monkeypatch, tmp_path):
     def fake_run(argv, **kw):
         captured["argv"] = list(argv)
         captured["cwd"] = kw.get("cwd")
+        captured["encoding"] = kw.get("encoding")
+        captured["env"] = kw.get("env") or {}
         return Proc()
 
     monkeypatch.setattr(rs.subprocess, "run", fake_run)
@@ -277,6 +284,11 @@ def test_rebuild_review_runs_subprocess(monkeypatch, tmp_path):
     assert "main.py" in captured["argv"] and "reconcile" in captured["argv"]
     assert "--date" in captured["argv"] and "20261120" in captured["argv"]
     assert captured["cwd"] == Path(rs.vendor_path())
+    # Windows 控制台默认 GBK，vendored CLI 会打印 emoji —— 子进程必须强制 UTF-8，
+    # 否则 UnicodeEncodeError 在任何判据运行前就把 reconcile 打死
+    assert captured["encoding"] == "utf-8"
+    assert captured["env"].get("PYTHONIOENCODING") == "utf-8"
+    assert captured["env"].get("PYTHONUTF8") == "1"
     assert "复盘 2026-11-20" in (out.get("markdown") or "")
 
 

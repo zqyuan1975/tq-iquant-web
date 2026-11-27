@@ -19,6 +19,15 @@ from typing import Any, Dict, List, Optional
 
 from .adapter import vendor_path
 
+# Windows 控制台默认 GBK，vendored CLI（main.py / cache_guard.py）会打印 emoji
+# 与中文——子进程不强制 UTF-8 就会在任何判据运行前死于 UnicodeEncodeError
+#（2026-11-27 实证：reconcile 在首个 print 即崩）。所有 chan 子进程统一用此环境。
+SUBPROCESS_ENV = {
+    **os.environ,
+    "PYTHONIOENCODING": "utf-8",
+    "PYTHONUTF8": "1",
+}
+
 _RUNNER = """\
 import json, os, sys
 root = sys.argv[1]
@@ -489,6 +498,7 @@ def run_discipline(cfg: Dict[str, Any]) -> Dict[str, Any]:
         proc = subprocess.run(
             [sys.executable, "-c", _DISCIPLINE_RUNNER, root, inp],
             cwd=root, capture_output=True, text=True, timeout=120,
+            env=SUBPROCESS_ENV, encoding="utf-8", errors="replace",
         )
         if proc.returncode != 0:
             raise RuntimeError(
@@ -513,6 +523,7 @@ def run_signals(codes: List[str], asof: str) -> Dict[str, Any]:
         proc = subprocess.run(
             [sys.executable, "-c", _SIGNAL_RUNNER, root, inp],
             cwd=root, capture_output=True, text=True, timeout=600,
+            env=SUBPROCESS_ENV, encoding="utf-8", errors="replace",
         )
         if proc.returncode != 0:
             raise RuntimeError(f"vendored 信号计算失败：{proc.stderr[-2000:] or proc.stdout[-2000:]}")
@@ -541,6 +552,7 @@ def run_engine(dfs: Dict[str, Any], asof: Optional[str] = None) -> Dict[str, Any
             capture_output=True,
             text=True,
             timeout=600,
+            env=SUBPROCESS_ENV, encoding="utf-8", errors="replace",
         )
         if proc.returncode != 0:
             raise RuntimeError(f"vendored 回测引擎失败：{proc.stderr[-2000:] or proc.stdout[-2000:]}")
