@@ -530,6 +530,97 @@ def run_signals(codes: List[str], asof: str) -> Dict[str, Any]:
         return json.loads(Path(out).read_text(encoding="utf-8"))
 
 
+_INTRADAY_RUNNER = """\
+import json, os, sys
+from datetime import datetime
+root = sys.argv[1]
+inp = sys.argv[2]
+out = sys.argv[3]
+os.chdir(root)
+sys.path.insert(0, root)
+cfg = json.load(open(inp, encoding="utf-8"))
+
+from data.tdx_client import load_kline_cache
+from core.chan import min30_entry_check
+
+# 个股名称来自 TQ 股票列表缓存（state/name_map.json）
+try:
+    _NAME_MAP = (json.load(open(os.path.join(root, "state", "name_map.json"),
+                                encoding="utf-8")) or {}).get("names") or {}
+except Exception:
+    _NAME_MAP = {}
+
+
+def _bar_is_forming(last_row):
+    # 与 vendored main.py:630 逐字同口径：判断最后一根 30 分钟K是否尚未收盘
+    try:
+        d = str(last_row.get("date", ""))
+        today = datetime.now().strftime("%Y-%m-%d")
+        if d < today:
+            return False
+        t = str(last_row.get("second", "000000")).strip().zfill(6)
+        if t == "000000":
+            return False
+        bar_end = datetime.strptime(f"{d} {t}", "%Y-%m-%d %H%M%S")
+        return datetime.now() < bar_end
+    except (ValueError, KeyError, AttributeError):
+        return False
+
+
+rows, missing = [], []
+for raw_code in cfg["codes"]:
+    code = str(raw_code).strip().zfill(6)
+    name = _NAME_MAP.get(code, code)
+    df = load_kline_cache(code, "min30")
+    if df is None or len(df) < 30:
+        rows.append({"code": code, "name": name, "status": "insufficient",
+                     "entry_ok": False, "bars": int(0 if df is None else len(df)),
+                     "detail": "30分钟数据不足，先同步最新K线"})
+        missing.append(code)
+        continue
+    use = df if cfg.get("include_forming") else (
+        df.iloc[:-1].copy() if _bar_is_forming(df.iloc[-1].to_dict()) else df)
+    e = min30_entry_check(use)
+    rows.append({
+        "code": code, "name": name, "status": "ok",
+        "entry_ok": bool(e.get("entry_ok")),
+        "macd_golden_cross": bool(e.get("macd_golden_cross")),
+        "bottom_fractal": bool(e.get("bottom_fractal")),
+        "detail": str(e.get("detail", "")),
+        "bars": int(len(use)),
+    })
+
+json.dump({"rows": rows, "missing": missing},
+          open(out, "w", encoding="utf-8"), ensure_ascii=False, default=str)
+"""
+
+
+def run_intraday(codes: List[str], include_forming: bool = False) -> Dict[str, Any]:
+    """盘中 30 分钟入场确认：子进程跑 vendored ``min30_entry_check``。
+
+    与 vendored ``main.py intraday_cmd`` 同口径（逐字复制其 ``_bar_is_forming``
+    排除逻辑，见 main.py:630）：默认排除未收盘的当前 30 分钟根。
+    """
+    root = vendor_path()
+    with tempfile.TemporaryDirectory() as td:
+        inp = os.path.join(td, "input.json")
+        out = os.path.join(td, "output.json")
+        Path(inp).write_text(
+            json.dumps({"codes": codes, "include_forming": include_forming,
+                        "out": out}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", _INTRADAY_RUNNER, root, inp, out],
+            cwd=root, capture_output=True, text=True, timeout=300,
+            env=SUBPROCESS_ENV, encoding="utf-8", errors="replace",
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"vendored 盘中判定失败：{proc.stderr[-2000:] or proc.stdout[-2000:]}")
+        return json.loads(Path(out).read_text(encoding="utf-8"))
+
+
 def run_engine(dfs: Dict[str, Any], asof: Optional[str] = None) -> Dict[str, Any]:
     """在干净子进程中跑 vendored run_backtest，返回 JSON 结果。"""
     root = vendor_path()

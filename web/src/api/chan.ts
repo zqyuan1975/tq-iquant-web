@@ -210,3 +210,31 @@ export async function refreshChanData(req?: { codes?: string[]; count?: number; 
   }>>('/chan/data/refresh', req || {})
   return res.data.data
 }
+
+// ---------------- 盘中 30 分钟入场确认 ----------------
+
+export interface ChanIntradayRow {
+  code: string
+  name: string
+  status: 'ok' | 'insufficient'
+  entry_ok: boolean
+  macd_golden_cross?: boolean
+  bottom_fractal?: boolean
+  detail: string
+  bars: number
+}
+
+export interface ChanIntradayResult {
+  ok: boolean
+  rows: ChanIntradayRow[]
+  missing: string[]
+  error?: string
+  n_checked?: number
+  n_triggered?: number
+  triggered?: string[]
+}
+
+export async function runChanIntraday(req?: { codes?: string[]; include_forming?: boolean }) {
+  const res = await api.post<ApiResponse<ChanIntradayResult>>('/chan/intraday', req || {})
+  return res.data.data
+}

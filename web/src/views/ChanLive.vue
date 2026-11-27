@@ -7,9 +7,43 @@ import ChanApprovalPanel from './ChanApprovalPanel.vue'
 import { useTable } from '../composables/useTable'
 import {
   getChanSheets, buildChanSheet, executeChanSheet, getChanHoldings, fillChanSheet,
-  getChanDataHealth, refreshChanData,
-  type ChanSheet, type ChanHoldingRow, type ChanDataHealth,
+  getChanDataHealth, refreshChanData, runChanIntraday,
+  type ChanSheet, type ChanHoldingRow, type ChanDataHealth, type ChanIntradayRow,
 } from '../api/chan'
+
+// ---- 盘中 30 分钟入场确认（30分MACD金叉+底分型，vendored 判据） ----
+const intraCodes = ref('')
+const intraForming = ref(false)
+const intraBusy = ref(false)
+const intraRows = ref<ChanIntradayRow[]>([])
+const intraSummary = ref('')
+const intraError = ref('')
+
+function defaultIntraCodes(): string {
+  const codes = sheets.value
+    .filter(s => s.status === 'draft' || s.status === 'filled')
+    .map(s => s.code)
+  return Array.from(new Set(codes)).join(',')
+}
+
+async function doIntraday() {
+  intraBusy.value = true
+  intraError.value = ''
+  intraSummary.value = ''
+  try {
+    const codes = intraCodes.value.split(/[,\s，、]+/).map(s => s.trim()).filter(Boolean)
+    const r = await runChanIntraday({ codes, include_forming: intraForming.value })
+    if (!r.ok) { intraError.value = r.error || '盘中确认失败'; return }
+    intraRows.value = r.rows || []
+    intraSummary.value =
+      `触发 ${r.n_triggered ?? 0} / 检查 ${r.n_checked ?? 0}` +
+      (r.missing?.length ? ` / 数据不足 ${r.missing.length}` : '')
+  } catch (e: any) {
+    intraError.value = e?.response?.data?.message || e?.message || '盘中确认失败'
+  } finally {
+    intraBusy.value = false
+  }
+}
 
 // ---- 数据连接层健康（平台 TDX 唯一通道） ----
 const health = ref<ChanDataHealth | null>(null)
@@ -150,6 +184,7 @@ function openFill(s: ChanSheet) {
 async function load() {
   try {
     sheets.value = await getChanSheets(statusFilter.value || undefined)
+    if (!intraCodes.value) intraCodes.value = defaultIntraCodes()
     await loadHoldings()
   } catch (e: any) { errorMsg.value = e?.message || '加载命令单失败' }
 }
@@ -266,7 +301,43 @@ onMounted(() => { load(); loadHealth() })
     </div>
 
     <div class="frame">
-      <div class="frame-head"><span class="frame-num">02</span><span class="frame-title">待审批（独立队列，不写主链）</span></div>
+      <div class="frame-head"><span class="frame-num">02</span><span class="frame-title">盘中入场确认（30分MACD金叉+底分型，vendored 判据）</span></div>
+      <div class="frame-body">
+        <div class="form-line">
+          <label>确认代码 <input v-model="intraCodes" class="field-select chan-codes"
+            placeholder="逗号分隔；留空取当日命令单代码" /></label>
+          <label class="form-check"><input v-model="intraForming" type="checkbox" />
+            含未收盘根（信号可能反复）</label>
+          <button class="btn btn-sm btn-primary" :disabled="intraBusy" @click="doIntraday">
+            {{ intraBusy ? '判定中…' : '运行入场确认' }}</button>
+          <span v-if="intraSummary" class="form-hint" style="margin:0">{{ intraSummary }}</span>
+        </div>
+        <div v-if="intraError" class="card" style="padding:10px 12px;color:var(--red);margin-top:8px">{{ intraError }}</div>
+        <div v-if="intraRows.length" class="card table-wrap" style="margin-top:8px">
+          <table>
+            <thead><tr>
+              <th>代码</th><th>名称</th><th>确认</th><th>判定依据</th><th class="num">30分钟根数</th>
+            </tr></thead>
+            <tbody>
+              <tr v-for="r in intraRows" :key="r.code">
+                <td class="num">{{ r.code }}</td><td>{{ r.name || '—' }}</td>
+                <td><span class="badge" :class="r.status === 'insufficient' ? 'badge-gray'
+                  : r.entry_ok ? 'badge-red' : 'badge-blue'">
+                  {{ r.status === 'insufficient' ? '数据不足' : (r.entry_ok ? '触发' : '未触发') }}</span></td>
+                <td class="detail-cell" :title="r.detail">{{ r.detail }}</td>
+                <td class="num">{{ r.bars }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <p class="form-hint">核心池与备选池同一判定标准，不因「备选」降标准；触发仅代表 30 分钟入场信号成立，
+          仍须按纪律复核大盘仓位上限 / ATR 档位反推仓位 / 单笔风险 ≤0.6%，入场即设止损只上不下。
+          数据来自「同步最新K线」补齐的 30 分钟K（平台 TQ 通道）。</p>
+      </div>
+    </div>
+
+    <div class="frame">
+      <div class="frame-head"><span class="frame-num">03</span><span class="frame-title">待审批（独立队列，不写主链）</span></div>
       <div class="frame-body">
         <ChanApprovalPanel :sheets="sheets" :busy-id="busyId"
           @approved="load" @error="m => errorMsg = m" />
@@ -274,7 +345,7 @@ onMounted(() => { load(); loadHealth() })
     </div>
 
     <div class="frame">
-      <div class="frame-head"><span class="frame-num">03</span><span class="frame-title">命令单列表</span></div>
+      <div class="frame-head"><span class="frame-num">04</span><span class="frame-title">命令单列表</span></div>
       <div class="frame-body">
         <TableToolbar :filters="filterSpecs" :keyword="{ label: '代码/信号' }"
           :search-text="searchText" :filter-state="filterState"
@@ -312,7 +383,7 @@ onMounted(() => { load(); loadHealth() })
     </div>
 
     <div class="frame">
-      <div class="frame-head"><span class="frame-num">04</span><span class="frame-title">持仓监控（vendored 止盈止损判定，仅独立线成交单）</span></div>
+      <div class="frame-head"><span class="frame-num">05</span><span class="frame-title">持仓监控（vendored 止盈止损判定，仅独立线成交单）</span></div>
       <div class="frame-body">
         <div class="form-line" style="margin-bottom:10px">
           <label>判定日 <input v-model="holdingsAsOf" type="date" class="field-select" /></label>
@@ -375,6 +446,8 @@ onMounted(() => { load(); loadHealth() })
 .form-hint { color:var(--ink-soft); font-size:12px; margin-top:10px; line-height:1.6; }
 .gate-ok { color:var(--green); font-size:12px; margin-top:8px; }
 .detail-cell { max-width:340px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; color:var(--ink-soft); }
+.chan-codes { min-width:260px; }
+.form-check { cursor:pointer; }
 .modal-mask { position:fixed; inset:0; background:rgba(0,0,0,.4); display:flex;
   align-items:center; justify-content:center; z-index:1000; }
 .modal-box { padding:18px; min-width:420px; }

@@ -89,6 +89,20 @@ def data_health():
     return ok(data_svc.health())
 
 
+@router.post("/intraday")
+def intraday(payload: Dict[str, Any] = Body(default={})):
+    """盘中 30 分钟入场确认（30分MACD金叉+底分型，vendored 判据子进程运行）。
+
+    承接归档报告「盘中确认命令」工作流：python tools/fetch_min30.py +
+    python main.py intraday。codes 缺省时由前端传当日命令单/候选代码。
+    """
+    codes = payload.get("codes")
+    if isinstance(codes, str):
+        codes = [c.strip() for c in codes.split(",") if c.strip()]
+    return ok(data_svc.intraday(
+        codes=codes, include_forming=bool(payload.get("include_forming"))))
+
+
 # ---------------- 回测 ----------------
 
 @router.post("/backtest/run")

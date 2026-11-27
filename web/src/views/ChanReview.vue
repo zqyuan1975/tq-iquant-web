@@ -27,12 +27,11 @@ const FLOW_STEPS = [
   { title: '三步法共振', desc: '① 缠论结构初筛（一买/二买/类二买/三买）→ ② 威科夫评分卡四项 ≥2 → ③ 8 条斐波那契均线评分；双通过进核心池，单通过进备选观察，宁缺毋滥（观察池 ≤5）。' },
 ]
 
-const tab = ref<'review' | 'flow' | 'signals' | 'discipline' | 'backtest'>('review')
+const tab = ref<'review' | 'flow' | 'signals' | 'backtest'>('review')
 const TABS = [
   { key: 'review', label: '复盘结果' },
   { key: 'flow', label: '选股流程' },
   { key: 'signals', label: '信号明细' },
-  { key: 'discipline', label: '纪律参数' },
   { key: 'backtest', label: '策略回测' },
 ] as const
 
@@ -208,6 +207,13 @@ function wyckoffTip(r: ChanSignalRow): string {
   return `Spring ${mark(d?.spring)} / ST ${mark(d?.st)} / 努力无结果 ${mark(d?.effort)} / SOS ${mark(d?.sos)}`
 }
 
+// 成交量：0 ＝占位/停牌/数据未落定，显示「—」而不是假 0；非零千分位右对齐
+function fmtVolume(v: number | null | undefined): string {
+  const n = Number(v)
+  if (!Number.isFinite(n) || n <= 0) return '—'
+  return n.toLocaleString('zh-CN', { maximumFractionDigits: 2 })
+}
+
 // 主题跟随全局 useTheme：页面只用 CSS 变量，无内联画布需重建。
 void theme
 
@@ -297,6 +303,30 @@ async function decorateMarkdown() {
     wrap.className = 'md-table-wrap'
     table.replaceWith(wrap)
     wrap.appendChild(table)
+  })
+  // 长表格折叠（≥10 行）：复盘报告里候选池/信号表动辄上百行，默认收起，
+  // summary 显示行数与前几列表头，点击展开；折叠态内仍可纵向滚动、表头吸顶。
+  root.querySelectorAll('.md-table-wrap > table').forEach((table) => {
+    const wrap = table.parentElement as HTMLElement
+    if (!wrap || wrap.parentElement?.classList.contains('md-table-fold')) return
+    const rows = table.querySelectorAll('tbody tr').length
+    if (rows < 10) return
+    const summary = document.createElement('summary')
+    summary.className = 'md-fold-summary'
+    const title = document.createElement('span')
+    title.className = 'md-fold-title'
+    title.textContent = `数据表（${rows} 行）`
+    const hint = document.createElement('span')
+    hint.className = 'md-fold-hint'
+    const cols = Array.from(table.querySelectorAll('thead th'))
+      .map(th => (th.textContent || '').trim()).filter(Boolean).slice(0, 3)
+    hint.textContent = (cols.join(' · ') || '点击展开/收起') + ' · 点击展开/收起'
+    summary.append(title, hint)
+    const details = document.createElement('details')
+    details.className = 'md-table-fold'
+    details.appendChild(summary)
+    wrap.replaceWith(details)
+    details.appendChild(wrap)
   })
 }
 watch(reviewSections, decorateMarkdown)
@@ -405,8 +435,42 @@ void renderedMarkdown
         <div class="frame-body">
           <p class="form-hint" style="margin:0">
             平台通达信（config <code>tdx_path</code>，免费本地 tqcenter SDK）→
-            「同步最新K线」增量补 vendored 缓存 → cache_guard 四项硬校验 →
+            「同步最新K线」增量补 vendored 缓存（日线 + 30 分钟K）→ cache_guard 四项硬校验 →
             本页判据计算（PIT 截断）。不走任何第三方行情源，不接入收费版数据 API。</p>
+        </div>
+      </div>
+      <div class="frame">
+        <div class="frame-head">
+          <span class="frame-num">03</span>
+          <span class="frame-title">纪律冻结参数（只读）</span>
+          <div class="frame-actions">
+            <span class="badge" :class="discipline?.sync_ok ? 'badge-green' : 'badge-red'">
+              {{ discipline?.sync_ok ? '同步一致' : '存在漂移' }}
+            </span>
+          </div>
+        </div>
+        <div class="frame-body">
+          <div v-if="!discipline" class="empty-state">加载中…</div>
+          <div v-else class="frozen-grid">
+            <div class="frozen-item">
+              <span class="frozen-label">纪律版本</span>
+              <span class="num frozen-value">v{{ discipline.version }}</span>
+            </div>
+            <div class="frozen-item">
+              <span class="frozen-label">单笔风险上限（风险%）</span>
+              <span class="num frozen-value">{{ (discipline.risk_per_trade * 100).toFixed(2) }}%</span>
+            </div>
+            <div v-for="(v, k) in (discipline.frozen.position_cap as Record<string, number>) || {}"
+                 :key="k" class="frozen-item">
+              <span class="frozen-label">总仓上限（{{ k }}）</span>
+              <span class="num frozen-value">{{ (Number(v) * 100).toFixed(0) }}%</span>
+            </div>
+          </div>
+          <div v-if="discipline?.warnings?.length" class="card" style="padding:10px 12px;color:var(--warn);margin-top:10px">
+            <div v-for="w in discipline.warnings" :key="w">{{ w }}</div>
+          </div>
+          <p class="form-hint">纪律数值唯一出口为 vendored <code>strategy/discipline_config.py::FROZEN_V12</code>，
+            平台侧不设可改入口；「同步一致」＝副本与 config.yaml 镜像逐键相等（漂移时测试守卫会变红）。</p>
         </div>
       </div>
     </div>
@@ -437,7 +501,7 @@ void renderedMarkdown
               <td><span class="badge" :class="wyckoffBadge(r)" :title="wyckoffTip(r)">{{ r.wyckoff_score }}/4</span></td>
               <td class="num">{{ r.ma_score ?? '—' }}</td>
               <td>{{ r.ma_level || '—' }}</td>
-              <td class="num">{{ r.volume }}</td>
+              <td class="num">{{ fmtVolume(r.volume) }}</td>
             </tr>
             <tr v-if="!pagedRows.length"><td colspan="9" class="empty-state">该日无信号</td></tr>
           </tbody>
@@ -446,36 +510,6 @@ void renderedMarkdown
       <TablePager :page="page" :page-size="pageSize" :total-pages="totalPages"
         :displayed-count="displayedCount" :total-count="totalCount"
         @update:page="setPage" @update:page-size="setPageSize" />
-    </div>
-
-    <!-- 纪律参数 -->
-    <div v-else-if="tab === 'discipline'">
-      <div class="frame">
-        <div class="frame-head"><span class="frame-num">02</span><span class="frame-title">冻结参数（只读）</span>
-          <div class="frame-actions">
-            <span class="badge" :class="discipline?.sync_ok ? 'badge-green' : 'badge-red'">
-              {{ discipline?.sync_ok ? '同步一致' : '存在漂移' }}
-            </span>
-          </div>
-        </div>
-        <div class="frame-body">
-          <div v-if="!discipline" class="empty-state">加载中…</div>
-          <table v-else>
-            <thead><tr><th>参数</th><th>冻结值</th></tr></thead>
-            <tbody>
-              <tr><td><FieldLabel text="版本" /></td><td class="num">{{ discipline.version }}</td></tr>
-              <tr><td><FieldLabel text="单笔风险上限（风险%）" /></td><td class="num">{{ (discipline.risk_per_trade * 100).toFixed(2) }}%</td></tr>
-              <tr v-for="(v, k) in (discipline.frozen.position_cap as Record<string, number>) || {}" :key="k">
-                <td><FieldLabel :text="`总仓上限（${k}）`" /></td>
-                <td class="num">{{ (Number(v) * 100).toFixed(0) }}%</td>
-              </tr>
-            </tbody>
-          </table>
-        </div>
-      </div>
-      <div v-if="discipline?.warnings?.length" class="card" style="padding:12px;color:var(--warn)">
-        <div v-for="w in discipline.warnings" :key="w">{{ w }}</div>
-      </div>
     </div>
 
     <!-- 策略回测 -->
@@ -533,6 +567,11 @@ void renderedMarkdown
   font-variant-numeric:tabular-nums; line-height:1.4; }
 .flow-step-title { font-size:13.5px; font-weight:700; color:var(--ink); margin-bottom:4px; }
 .flow-step-desc { font-size:12.5px; color:var(--ink-soft); line-height:1.7; }
+.frozen-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(200px, 1fr)); gap:10px; }
+.frozen-item { display:flex; flex-direction:column; gap:4px; padding:10px 12px;
+  border:1px solid var(--line); border-radius:var(--radius); background:var(--hover-bg); }
+.frozen-label { font-size:11.5px; color:var(--ink-soft); }
+.frozen-value { font-size:15px; font-weight:700; color:var(--ink); }
 .form-hint { color:var(--ink-soft); font-size:12px; margin-top:10px; line-height:1.7; }
 </style>
 
@@ -596,6 +635,31 @@ void renderedMarkdown
 .guide-md .md-table-wrap {
   margin: 14px 0; overflow-x: auto; border: 1px solid var(--line); border-radius: var(--radius);
 }
+/* 长表格折叠容器（复盘报告 ≥10 行默认收起） */
+.md-table-fold {
+  margin: 14px 0; border: 1px solid var(--line); border-radius: var(--radius);
+  background: var(--card-bg); overflow: hidden;
+}
+.md-table-fold > summary {
+  display: flex; align-items: center; gap: 8px; padding: 8px 12px; cursor: pointer;
+  font-size: 12.5px; color: var(--ink-soft); background: var(--hover-bg);
+  user-select: none; list-style: none;
+}
+.md-table-fold > summary::-webkit-details-marker { display: none; }
+.md-table-fold > summary::before {
+  content: '▸'; color: var(--ink-faint); transition: transform .15s ease; flex: 0 0 auto;
+}
+.md-table-fold[open] > summary::before { transform: rotate(90deg); }
+.md-table-fold > summary:hover { color: var(--ink); }
+.md-fold-title { color: var(--ink); font-weight: 600; }
+.md-fold-hint {
+  margin-left: auto; font-size: 11px; color: var(--ink-faint);
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 62%;
+}
+.md-table-fold .md-table-wrap {
+  margin: 0; border: 0; border-radius: 0; max-height: 420px; overflow-y: auto;
+}
+.md-table-fold .md-table-wrap table th { position: sticky; top: 0; z-index: 1; }
 .guide-md table { width: 100%; min-width: 560px; border-collapse: collapse; font-size: 13px; }
 .guide-md th, .guide-md td {
   padding: 8px 12px; border-bottom: 1px solid var(--line); border-right: 1px solid var(--line);

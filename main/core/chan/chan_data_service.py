@@ -41,6 +41,7 @@ from core.tq.gate import TdxTaskBlocked, TDXLockTimeout
 from core.tq.utils import TDXConnectionError
 
 from .adapter import vendor_path
+from .chan_engine_runner import run_intraday
 
 
 def _cache_dir() -> Path:
@@ -78,8 +79,8 @@ def _suffix_of(code: str) -> str:
     return c + ".SH"
 
 
-def _load_rows(code: str, market: str) -> List[dict]:
-    path = _cache_dir() / f"{market}_{str(code).zfill(6)}_day.json"
+def _load_rows(code: str, market: str, period: str = "day") -> List[dict]:
+    path = _cache_dir() / f"{market}_{str(code).zfill(6)}_{period}.json"
     if not path.is_file():
         return []
     try:
@@ -89,7 +90,7 @@ def _load_rows(code: str, market: str) -> List[dict]:
 
 
 def _validate_rows(code: str, rows: List[dict], target: str) -> List[str]:
-    """cache_guard 等价校验（落盘前内存行直检）。"""
+    """日线落盘前校验（cache_guard 等价，内存行直检）。"""
     problems: List[str] = []
     if len(rows) < 60:
         problems.append(f"行数 {len(rows)} < 60")
@@ -106,6 +107,47 @@ def _validate_rows(code: str, rows: List[dict], target: str) -> List[str]:
     if len(years) > 1:
         problems.append(f"近60行跨年 {sorted(years)}")
     return problems
+
+
+def _validate_min30_rows(rows: List[dict]) -> List[str]:
+    """30 分钟K落盘前校验：≥30 根（min30_entry_check 门槛）、(date,second) 唯一且有序。"""
+    problems: List[str] = []
+    if len(rows) < 30:
+        problems.append(f"行数 {len(rows)} < 30")
+    keys = [(r.get("date", ""), str(r.get("second", "")).zfill(6)) for r in rows]
+    if len(set(keys)) != len(keys):
+        problems.append("存在重复 (date,second)")
+    if keys != sorted(keys):
+        problems.append("(date,second) 乱序")
+    return problems
+
+
+def _extract_bars(fields: Dict[str, Any], minute: bool) -> List[dict]:
+    """TQ 字段 DataFrame → 缓存行（单位换算：股→手、万元→元）。
+
+    minute=True 时秒键取 bar 时刻字符串 ``HHMMSS``（与 vendored fetch_min30
+    缓存同形），minute=False 时秒键固定 0（日线）。
+    """
+    out: List[dict] = []
+    idx = fields["Close"].index
+    for i, ts in enumerate(idx):
+        try:
+            close = float(fields["Close"].iloc[i])
+            if close <= 0:
+                continue
+            out.append({
+                "date": ts.strftime("%Y-%m-%d"),
+                "second": ts.strftime("%H%M%S") if minute else 0,
+                "open": round(float(fields["Open"].iloc[i]), 3),
+                "high": round(float(fields["High"].iloc[i]), 3),
+                "low": round(float(fields["Low"].iloc[i]), 3),
+                "close": round(close, 3),
+                "volume": round(float(fields["Volume"].iloc[i]) / 100.0, 2),
+                "amount": round(float(fields["Amount"].iloc[i]) * 10000.0, 2),
+            })
+        except (TypeError, ValueError, IndexError, KeyError):
+            continue
+    return out
 
 
 def _recompute_pct(rows: List[dict]) -> List[dict]:
@@ -135,6 +177,10 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
     codes=None 时默认覆盖「全部已缓存 A 股 + 上证指数」；显式传 codes 只更新
     指定标的。``full=True``（或缓存不足 60 行）按 400 根重建，否则按 ``count``
     根增量。TQ 通道闸/超时/断连返回结构化原因码，不抛裸异常。
+
+    30 分钟K（盘中入场确认数据源）随同一调用增量补齐（120 根，按
+    ``(date, second)`` 并集合并、同键以 TQ 新数据为准——既修复占位行，也让
+    「形成中」的 30 分钟根随抓取更新）。
     """
     scope: List[tuple] = []          # (code, market, symbol)
     if codes:
@@ -180,56 +226,74 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
         if "Close" in fields and len(getattr(fields["Close"], "index", [])):
             by_symbol[sym] = fields
 
+    # 30 分钟K（盘中入场确认的数据源）：A 股标的随同一次「同步最新K线」增量补齐，
+    # 替代 vendored fetch_min30.py 的 127.0.0.1:17709 端口路径（连接器红线）。
+    min30_by_symbol: Dict[str, Dict[str, Any]] = {}
+    min30_error: Optional[str] = None
+    a_symbols = [sym for _c, market, sym in scope if market == "A" and sym in by_symbol]
+    if a_symbols:
+        try:
+            raw30 = TQData().get_history_raw(
+                stocks=a_symbols, periods=["30m"], start="", end="",
+                dividend_type="none", count=120,
+            )
+            f30 = (raw30 or {}).get("30m") or {}
+            for sym in a_symbols:
+                fields = {}
+                for name in ("Open", "High", "Low", "Close", "Volume", "Amount"):
+                    col = f30.get(name)
+                    if col is not None and sym in getattr(col, "columns", []):
+                        fields[name] = col[sym]
+                if "Close" in fields and len(getattr(fields["Close"], "index", [])):
+                    min30_by_symbol[sym] = fields
+        except (TdxTaskBlocked, TDXLockTimeout, TDXConnectionError) as exc:
+            min30_error = f"TQ 通道拒绝 30 分钟取数：{exc}"
+        except Exception as exc:  # noqa: BLE001
+            min30_error = f"30 分钟K取数异常：{exc}"
+
     results = []
     n_ok = 0
     for code, market, sym in scope:
         if sym not in by_symbol:
             results.append({"code": code, "market": market, "ok": False,
-                            "msg": "TQ 返回空", "added": 0})
+                            "msg": "TQ 返回空", "added": 0, "repaired": 0})
             continue
         old = _load_rows(code, market)
         last_date = old[-1]["date"] if old else None
         need_full = full or len(old) < 60 or not old
 
-        f = by_symbol[sym]
-        idx = [d.strftime("%Y-%m-%d") for d in f["Close"].index]
-        incoming: List[dict] = []
-        for i, d in enumerate(idx):
-            try:
-                close = float(f["Close"].iloc[i])
-                if close <= 0:
-                    continue
-                incoming.append({
-                    "date": d, "second": 0,
-                    "open": round(float(f["Open"].iloc[i]), 3),
-                    "high": round(float(f["High"].iloc[i]), 3),
-                    "low": round(float(f["Low"].iloc[i]), 3),
-                    "close": round(close, 3),
-                    "volume": round(float(f["Volume"].iloc[i]) / 100.0, 2),
-                    "amount": round(float(f["Amount"].iloc[i]) * 10000.0, 2),
-                })
-            except (TypeError, ValueError, IndexError, KeyError):
-                continue
+        incoming = _extract_bars(by_symbol[sym], minute=False)
         if not incoming:
             results.append({"code": code, "market": market, "ok": False,
-                            "msg": "TQ 返回空", "added": 0})
+                            "msg": "TQ 返回空", "added": 0, "repaired": 0})
             continue
 
+        repaired = 0
         if need_full:
             merged, action = list(incoming), "全量重建"
         else:
             fresh = [r for r in incoming if r["date"] > (last_date or "")]
-            if not fresh:
-                results.append({"code": code, "market": market, "ok": True,
-                                "msg": f"已是最新({last_date})，零拉取",
-                                "added": 0})
-                n_ok += 1
-                continue
             by_date = {r["date"]: r for r in old}
+            # 占位行原位修复：缓存里同日成交量为 0（抓取时段不完整的占位行/停牌
+            # 占位被真实行情取代）且 TQ 返回了真实量能 → 原位替换。真实历史行
+            # （量能>0）绝不重写。
+            for r in incoming:
+                old_r = by_date.get(r["date"])
+                if (old_r is not None
+                        and float(old_r.get("volume") or 0) == 0.0
+                        and float(r.get("volume") or 0) > 0.0):
+                    by_date[r["date"]] = r
+                    repaired += 1
             for r in fresh:
                 by_date[r["date"]] = r
+            if not fresh and repaired == 0:
+                results.append({"code": code, "market": market, "ok": True,
+                                "msg": f"已是最新({last_date})，零拉取",
+                                "added": 0, "repaired": 0})
+                n_ok += 1
+                continue
+            action = f"增量+{len(fresh)}" + (f"，修复占位{repaired}行" if repaired else "")
             merged = [by_date[d] for d in sorted(by_date)]
-            action = f"增量+{len(fresh)}"
 
         merged = _recompute_pct(merged)
         target = merged[-1]["date"]
@@ -237,7 +301,7 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
         if problems:
             results.append({"code": code, "market": market, "ok": False,
                             "msg": f"校验失败未落盘: {'; '.join(problems)}",
-                            "added": 0})
+                            "added": 0, "repaired": 0})
             continue
 
         payload = {
@@ -246,14 +310,75 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
             "rows": merged,
         }
         _write_cache_json(_cache_dir() / f"{market}_{code}_day.json", payload)
-        results.append({"code": code, "market": market, "ok": True,
-                        "msg": f"{action} → {len(merged)}根, 末{target}",
-                        "added": len(merged) - len(old)})
+        row = {"code": code, "market": market, "ok": True,
+               "msg": f"{action} → {len(merged)}根, 末{target}",
+               "added": len(merged) - len(old), "repaired": repaired}
+
+        # 30 分钟K：按 (date, second) 并集合并，同键以 TQ 新数据为准——既修复
+        # 占位行，也让「形成中」的 30 分钟根随抓取更新（收盘后即定型）。
+        row["min30_added"] = None
+        if market == "A" and sym in min30_by_symbol:
+            old30 = _load_rows(code, market, period="min30")
+            inc30 = _extract_bars(min30_by_symbol[sym], minute=True)
+            if inc30:
+                by_key = {(r.get("date", ""), str(r.get("second", "")).zfill(6)): r
+                          for r in old30}
+                added30 = sum(1 for r in inc30
+                              if (r["date"], str(r["second"]).zfill(6)) not in by_key)
+                for r in inc30:
+                    by_key[(r["date"], str(r["second"]).zfill(6))] = r
+                merged30 = [by_key[k] for k in sorted(by_key)]
+                merged30 = _recompute_pct(merged30)
+                problems30 = _validate_min30_rows(merged30)
+                if problems30:
+                    row["min30_added"] = None
+                    row["min30_msg"] = f"30分钟K校验未落盘: {'; '.join(problems30)}"
+                else:
+                    payload30 = {
+                        "code": code, "period": "min30", "market": market,
+                        "saved_at": pd.Timestamp.now().isoformat(),
+                        "rows": merged30,
+                    }
+                    _write_cache_json(_cache_dir() / f"{market}_{code}_min30.json",
+                                      payload30)
+                    row["min30_added"] = added30
+        results.append(row)
         n_ok += 1
 
-    return {"ok": n_ok == len(scope) and n_ok > 0, "reason_code": None,
-            "message": f"完成 {n_ok}/{len(scope)}",
-            "results": results}
+    out = {"ok": n_ok == len(scope) and n_ok > 0, "reason_code": None,
+           "message": f"完成 {n_ok}/{len(scope)}" + (
+               f"（30分钟K失败：{min30_error}）" if min30_error else ""),
+           "results": results}
+    if min30_error:
+        out["min30_error"] = min30_error
+    return out
+
+
+def intraday(codes: Optional[List[str]] = None,
+             include_forming: bool = False) -> Dict[str, Any]:
+    """盘中 30 分钟入场确认（30分MACD金叉 + 底分型，vendored min30_entry_check）。
+
+    与 vendored ``main.py intraday`` 同口径：默认排除未收盘的当前 30 分钟根
+    （防盘中假信号）；判据在干净子进程运行（core 包名隔离）。报告中的
+    「python tools/fetch_min30.py / python main.py intraday」工作流由此端点
+    承接——数据走平台 TQ（refresh 的 30 分钟增量），判定走本函数。
+    """
+    code_list = [str(c).strip().zfill(6) for c in (codes or []) if str(c).strip()]
+    if not code_list:
+        return {"ok": False, "rows": [], "missing": [],
+                "error": "未指定 codes（当日命令单代码或候选池代码）"}
+    try:
+        result = run_intraday(codes=code_list, include_forming=include_forming)
+    except RuntimeError as exc:
+        return {"ok": False, "rows": [], "missing": [], "error": str(exc)[-400:]}
+    rows = result.get("rows") or []
+    triggered = [r["code"] for r in rows if r.get("entry_ok")]
+    result.setdefault("missing", [])
+    result["n_checked"] = len(rows)
+    result["n_triggered"] = len(triggered)
+    result["triggered"] = triggered
+    result["ok"] = True
+    return result
 
 
 def health() -> Dict[str, Any]:

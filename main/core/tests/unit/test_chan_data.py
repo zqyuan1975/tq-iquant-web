@@ -32,24 +32,34 @@ def cache_dir(tmp_path, monkeypatch):
 
 @pytest.fixture
 def fake_tq(monkeypatch):
-    """桩 TQData：返回两根日K，单位与真实 tqcenter 一致（Volume=股 / Amount=万元）。"""
+    """桩 TQData：返回两根日K + 两根30分钟K，单位与真实 tqcenter 一致
+    （Volume=股 / Amount=万元；30m 索引为 bar 时刻）。"""
 
     class StubTQ:
         def get_history_raw(self, stocks, periods, start="", end="",
                             dividend_type="none", count=100, priority=None):
-            assert periods == ["1d"]
+            assert periods in (["1d"], ["30m"])
             assert dividend_type == "none", "缠论缓存必须为不复权原始价"
             for s in stocks:
                 assert s.endswith((".SH", ".SZ", ".BJ")), f"代码须带交易所后缀: {s}"
-            idx = pd.to_datetime(["2026-11-26", "2026-11-27"])
-            fields = {
-                "Open": [10.0, 10.5], "High": [10.2, 10.8],
-                "Low": [9.9, 10.4], "Close": [10.1, 10.6],
-                "Volume": [1_000_000.0, 1_200_000.0],   # 股
-                "Amount": [10_000.0, 12_000.0],          # 万元
-            }
-            return {"1d": {k: pd.DataFrame({s: v for s in stocks}, index=idx)
-                           for k, v in fields.items()}}
+            if periods == ["1d"]:
+                idx = pd.to_datetime(["2026-11-26", "2026-11-27"])
+                fields = {
+                    "Open": [10.0, 10.5], "High": [10.2, 10.8],
+                    "Low": [9.9, 10.4], "Close": [10.1, 10.6],
+                    "Volume": [1_000_000.0, 1_200_000.0],   # 股
+                    "Amount": [10_000.0, 12_000.0],          # 万元
+                }
+            else:
+                idx = pd.to_datetime(["2026-11-27 14:30", "2026-11-27 15:00"])
+                fields = {
+                    "Open": [10.5, 10.6], "High": [10.7, 10.9],
+                    "Low": [10.4, 10.55], "Close": [10.6, 10.8],
+                    "Volume": [200_000.0, 240_000.0],
+                    "Amount": [2_000.0, 2_400.0],
+                }
+            return {periods[0]: {k: pd.DataFrame({s: v for s in stocks}, index=idx)
+                                 for k, v in fields.items()}}
 
     from core.chan import chan_data_service as svc
     monkeypatch.setattr(svc, "TQData", StubTQ)
@@ -71,6 +81,25 @@ def _seed(cache_dir: Path, code: str, end_date: str, n: int = 80) -> None:
         json.dumps(payload, ensure_ascii=False), encoding="utf-8")
 
 
+def _seed_min30(cache_dir: Path, code: str, last_date: str,
+                last_second: str, n: int = 80) -> None:
+    """写入 30 分钟K缓存，末根 (date, second) = (last_date, last_second)。"""
+    rows = []
+    for i in range(n - 1):
+        rows.append({"date": f"2026-{(i // 16) + 1:02d}-{(i % 16) + 1:02d}",
+                     "second": "100000", "open": 10.0, "high": 10.1,
+                     "low": 9.9, "close": 10.05, "volume": 500.0,
+                     "amount": 500000.0, "pct_change": 0.0})
+    rows.append({"date": last_date, "second": last_second, "open": 10.0,
+                 "high": 10.1, "low": 9.9, "close": 10.05, "volume": 500.0,
+                 "amount": 500000.0, "pct_change": 0.0})
+    rows.sort(key=lambda r: (r["date"], r["second"]))
+    payload = {"code": code, "period": "min30", "market": "A",
+               "saved_at": "2026-11-25T15:00:00", "rows": rows}
+    (cache_dir / f"A_{code}_min30.json").write_text(
+        json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
 # ---------------- 路由 ----------------
 
 def test_chan_data_routes_registered():
@@ -78,7 +107,7 @@ def test_chan_data_routes_registered():
     paths = {r.path for r in router.routes}
     assert "/api/chan/data/refresh" in paths
     assert "/api/chan/data/health" in paths
-    assert len(paths) == 19, "17 个既有路由 + data/refresh + data/health"
+    assert len(paths) == 20, "17 个既有路由 + data/refresh + data/health + intraday"
 
 
 # ---------------- refresh：平台 TQ 唯一通道 ----------------
@@ -113,6 +142,139 @@ def test_refresh_skips_when_already_latest(cache_dir, fake_tq):
     row = [r for r in out["results"] if r["code"] == "000001"][0]
     assert row["ok"] is True and row["added"] == 0
     assert "已是最新" in row["msg"]
+
+
+def test_refresh_updates_min30_cache(cache_dir, fake_tq):
+    """30 分钟K随「同步最新K线」一并增量补齐（替代被禁的 17709 fetch_min30 路径）。"""
+    _seed(cache_dir, "000001", end_date="2026-11-25")
+    _seed_min30(cache_dir, "000001", last_date="2026-11-27", last_second="140000")
+    from core.chan import chan_data_service as svc
+
+    out = svc.refresh(codes=["000001"])
+    assert out["ok"] is True, out
+    payload = json.loads(
+        (cache_dir / "A_000001_min30.json").read_text(encoding="utf-8"))
+    last = payload["rows"][-1]
+    # 追加了 14:30 与 15:00 两根
+    assert last["date"] == "2026-11-27" and last["second"] == "150000"
+    # 单位换算：240,000 股 ÷100 = 2400 手；2,400 万元 ×10000 = 24,000,000 元
+    assert last["volume"] == pytest.approx(2_400.0)
+    assert last["amount"] == pytest.approx(24_000_000.0)
+    # second 为字符串 HHMMSS，全序列 (date, second) 严格递增无重复
+    keys = [(r["date"], str(r["second"]).zfill(6)) for r in payload["rows"]]
+    assert keys == sorted(set(keys))
+
+
+def test_refresh_repairs_zero_volume_day_rows(cache_dir, fake_tq):
+    """占位行修复：缓存末根成交量=0（抓取时段不完整的占位/停牌日占位），
+    TQ 返回同日真实量能时必须原位替换，而不是因为「只追加 date>末日期」永远留 0。"""
+    # 种子：末日 2026-11-27（与 TQ 返回的最后日期相同），但 volume=0
+    dates = pd.bdate_range(end="2026-11-26", periods=79)
+    price, rows = 10.0, []
+    for d in dates:
+        price = round(price * 1.001, 3)
+        rows.append({"date": d.strftime("%Y-%m-%d"), "second": 0,
+                     "open": price, "high": price, "low": price, "close": price,
+                     "volume": 100.0, "amount": 100000.0, "pct_change": 0.1})
+    rows.append({"date": "2026-11-27", "second": 0, "open": 12.45,
+                 "high": 12.45, "low": 12.45, "close": 12.45,
+                 "volume": 0.0, "amount": 0.0, "pct_change": 0.0})
+    payload = {"code": "000001", "period": "day", "market": "A",
+               "saved_at": "2026-11-27T10:00:00", "rows": rows}
+    (cache_dir / "A_000001_day.json").write_text(
+        json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    from core.chan import chan_data_service as svc
+    out = svc.refresh(codes=["000001"])
+    row = [r for r in out["results"] if r["code"] == "000001"][0]
+    assert row["ok"] is True, row
+    assert row["added"] == 0
+    assert row["repaired"] == 1, row
+    assert "修复" in row["msg"]
+
+    fixed = json.loads(
+        (cache_dir / "A_000001_day.json").read_text(encoding="utf-8"))
+    last = fixed["rows"][-1]
+    assert last["date"] == "2026-11-27"
+    # 占位行被 TQ 真实量能替换（1,200,000 股 ÷100 = 12000 手）
+    assert last["volume"] == pytest.approx(12_000.0)
+    assert last["close"] == pytest.approx(10.6)
+    # 修复不得触碰真实历史行（11-26 仍是种子数据）
+    prev = fixed["rows"][-2]
+    assert prev["volume"] == pytest.approx(100.0)
+
+
+def test_refresh_does_not_rewrite_real_history(cache_dir, fake_tq):
+    """同日已有真实量能的行不得被重写（TQ 同日重拉只修 0 量占位行）。"""
+    _seed(cache_dir, "000001", end_date="2026-11-27")   # 末行 volume=100（真实）
+    from core.chan import chan_data_service as svc
+    out = svc.refresh(codes=["000001"])
+    row = [r for r in out["results"] if r["code"] == "000001"][0]
+    assert row["repaired"] == 0
+    fixed = json.loads(
+        (cache_dir / "A_000001_day.json").read_text(encoding="utf-8"))
+    history = [r for r in fixed["rows"] if r["date"] == "2026-11-26"][0]
+    assert history["volume"] == pytest.approx(100.0)
+
+
+def test_intraday_route_registered():
+    from core.api.chan import router
+    paths = {r.path for r in router.routes}
+    assert "/api/chan/intraday" in paths
+    assert len(paths) == 20
+
+
+def test_intraday_runs_vendored_judgement_in_subprocess(cache_dir, monkeypatch):
+    """盘中入场确认必须子进程跑 vendored min30_entry_check；UTF-8 环境红线同 refresh。"""
+    from core.chan import chan_engine_runner as runner
+
+    captured = {}
+
+    class Proc:
+        returncode, stdout, stderr = 0, "", ""
+
+    def fake_run(argv, **kw):
+        captured["argv"] = list(argv)
+        captured["kw"] = kw
+        inp, out = argv[4], argv[5]
+        cfg = json.loads(Path(inp).read_text(encoding="utf-8"))
+        captured["cfg"] = cfg
+        json.dump({"rows": [{"code": cfg["codes"][0], "name": "平安银行",
+                             "status": "ok", "entry_ok": True,
+                             "detail": "30分MACD金叉；底分型有"}],
+                   "missing": []},
+                  open(out, "w", encoding="utf-8"), ensure_ascii=False)
+        return Proc()
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    out = runner.run_intraday(codes=["000001"], include_forming=False)
+    assert out["rows"][0]["entry_ok"] is True
+    assert "-c" in captured["argv"]              # runner 脚本方式（干净命名空间）
+    assert captured["kw"]["cwd"] == Path(runner.vendor_path()).as_posix() or \
+        Path(captured["kw"]["cwd"]) == Path(runner.vendor_path())
+    assert captured["kw"]["encoding"] == "utf-8"
+    assert captured["kw"]["env"]["PYTHONIOENCODING"] == "utf-8"
+    assert captured["kw"]["env"]["PYTHONUTF8"] == "1"
+    cfg = captured["cfg"]
+    assert cfg["codes"] == ["000001"]
+    assert cfg["include_forming"] is False
+
+
+def test_intraday_service_routes_codes_to_runner(cache_dir, monkeypatch):
+    from core.chan import chan_data_service as svc
+    called = {}
+
+    def fake_run_intraday(codes, include_forming=False):
+        called["codes"] = list(codes or [])
+        called["forming"] = include_forming
+        return {"ok": True, "rows": [], "missing": [],
+                "n_checked": 0, "n_triggered": 0}
+
+    monkeypatch.setattr(svc, "run_intraday", fake_run_intraday)
+    out = svc.intraday(codes=["000001", "600011"], include_forming=True)
+    assert out["ok"] is True
+    assert called["codes"] == ["000001", "600011"]
+    assert called["forming"] is True
 
 
 def test_refresh_never_touches_http_port_or_fetch_tools(cache_dir, fake_tq, monkeypatch):

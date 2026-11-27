@@ -11,8 +11,7 @@ vi.mock('../api/chan', () => ({
   getChanReviewDates: vi.fn().mockResolvedValue({
     dates: ['2026-11-24', '2026-11-25'], coverage_from: '2025-02-27', mode: 'restricted',
   }),
-  getChanReview: vi.fn().mockResolvedValue({ date: '2026-11-25', markdown: '# 复盘\n测试内容' }),
-  rebuildChanReview: vi.fn(),
+  getChanReview: vi.fn().mockResolvedValue({ date: '2026-11-25', markdown: '# 复盘\n测试内容' }),  rebuildChanReview: vi.fn(),
   getChanSignals: vi.fn().mockResolvedValue({
     date: '2026-11-25',
     rows: [{
@@ -46,17 +45,22 @@ vi.mock('../api/chan', () => ({
 import ChanReview from '../views/ChanReview.vue'
 import ChanLive from '../views/ChanLive.vue'
 import ChanApprovalPanel from '../views/ChanApprovalPanel.vue'
+import { getChanReview } from '../api/chan'
 
 describe('ChanReview.vue — 缠论投研页', () => {
   beforeEach(() => vi.clearAllMocks())
 
-  it('五个 Tab 全部渲染，默认展示复盘结果', async () => {
+  it('四个 Tab 全部渲染，默认展示复盘结果；纪律冻结参数并入选股流程', async () => {
     const w = mount(ChanReview)
     await flushPromises()
     const tabs = w.findAll('.tabs .btn').map(t => t.text())
-    expect(tabs).toEqual(['复盘结果', '选股流程', '信号明细', '纪律参数', '策略回测'])
+    expect(tabs).toEqual(['复盘结果', '选股流程', '信号明细', '策略回测'])
     expect(w.find('article').exists()).toBe(true)
     expect(w.text()).toContain('测试内容')
+    // 纪律冻结参数不再单独占 Tab，迁入选股流程 frame 03
+    await w.findAll('.tabs .btn')[1].trigger('click')
+    expect(w.text()).toContain('纪律冻结参数')
+    expect(w.text()).toContain('单笔风险上限')
   })
 
   it('标注受限回放与覆盖起点，不把缓存当全市场历史', async () => {
@@ -76,14 +80,38 @@ describe('ChanReview.vue — 缠论投研页', () => {
     expect(txt).toContain('二买+LPS')
     expect(txt).toContain('威科夫')
     expect(txt).toContain('2/4')
+    // 成交量格式化：非零千分位（0 显示「—」）
+    expect(txt).toContain('12,345')
   })
 
-  it('切到纪律参数 Tab 显示冻结版本', async () => {
+  it('选股流程 Tab 显示纪律冻结版本与同步状态', async () => {
     const w = mount(ChanReview)
     await flushPromises()
-    await w.findAll('.tabs .btn')[3].trigger('click')
+    await w.findAll('.tabs .btn')[1].trigger('click')
     expect(w.text()).toContain('1.2')
     expect(w.text()).toContain('同步一致')
+  })
+
+  it('复盘报告 ≥10 行长表格默认折叠，短表格保持原样', async () => {
+    const rows = Array.from({ length: 12 }, (_, i) => `| 6000${String(i).padStart(2, '0')} | 股票${i} |`).join('\n')
+    const md = '## 一、候选池\n\n| 代码 | 名称 |\n|---|---|\n' + rows
+      + '\n\n## 二、短表\n\n| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n'
+    // 挂载路径会触发两次 loadReview（selectedDate watch + onMounted），两次都喂长表
+    vi.mocked(getChanReview).mockResolvedValueOnce({ date: '2026-11-25', markdown: md })
+    vi.mocked(getChanReview).mockResolvedValueOnce({ date: '2026-11-25', markdown: md })
+    const w = mount(ChanReview)
+    await flushPromises()
+    await flushPromises()
+    const folds = w.findAll('.md-table-fold')
+    expect(folds.length).toBe(1)
+    expect(folds[0].text()).toContain('12 行')
+    // 默认收起，点击 summary 才展开
+    expect((folds[0].element as HTMLDetailsElement).open).toBe(false)
+    await folds[0].find('summary').trigger('click')
+    expect((folds[0].element as HTMLDetailsElement).open).toBe(true)
+    // 12 行表被折叠包裹，2 行短表保持裸表格
+    expect(w.findAll('.md-table-fold table').length).toBe(1)
+    expect(w.findAll('table').length).toBe(2)
   })
 })
 

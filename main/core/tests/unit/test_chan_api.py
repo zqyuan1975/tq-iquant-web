@@ -28,7 +28,7 @@ def test_chan_routes_registered():
     assert "/api/chan/backtest/run" in paths
     assert "/api/chan/sheet/build" in paths
     assert "/api/chan/sheet/{sheet_id}/execute" in paths
-    assert len(paths) == 19
+    assert len(paths) == 20
     assert "/api/chan/holdings" in paths
     assert "/api/chan/sheet/{sheet_id}/fill" in paths
 
