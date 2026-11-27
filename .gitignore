@@ -57,6 +57,15 @@ data/dev.db
 data/health_overview_*.json
 data/backups/
 
+# 缠论独立线运行期数据（判据代码入 git，行情缓存/工具产物不入——与原包
+# 「不包含历史行情缓存」分发原则一致；新环境用 POST /api/chan/data/refresh 补数）
+main/vendor/chan_v12/state/data_cache/*.json
+main/vendor/chan_v12/state/event_flags.json
+main/vendor/chan_v12/tool-results/
+main/data/chan/
+data/chan/
+data/chan_reports/
+
 # Local machine paths (TDX/iQuant install paths)
 config.yaml
 

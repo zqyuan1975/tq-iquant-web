@@ -1,0 +1,210 @@
+"""缠论命令单执行服务（独立线，复用平台四引擎 dispatcher 工厂）。
+
+红线：
+- 不碰 LiveSession / LiveEngine / 主链 dispatcher 实例
+- 绝不调用 TdxTqDispatcher.close()（会退订全部 TQ 订阅，打断主链行情）
+- 纪律闸已在命令单生成端完成，本服务只做执行与回执
+"""
+from __future__ import annotations
+
+import json
+from datetime import datetime
+from decimal import Decimal
+from typing import Any, Dict, List, Optional
+
+from core.engine.event import OrderEvent, TradeType, SignalType
+from core.services.live_service import make_dispatcher
+
+
+ALLOWED_ENGINES = {"iquant": "iquant", "goldminer": "goldminer", "tdx_tq": "tdx", "ths_ui": "ths"}
+VALID_TRANSITIONS = {
+    "draft": {"approved", "rejected", "canceled"},
+    "approved": {"submitted", "canceled"},
+    "submitted": {"filled", "canceled"},
+}
+
+
+def list_sheets(db, status: Optional[str] = None) -> List[Dict[str, Any]]:
+    from core.models import ChanOrderSheet
+    q = db.query(ChanOrderSheet)
+    if status:
+        q = q.filter(ChanOrderSheet.status == status)
+    rows = q.order_by(ChanOrderSheet.id.desc()).limit(500).all()
+    return [_serialize(r) for r in rows]
+
+
+def get_sheet(sheet_id: int, db) -> Optional[Dict[str, Any]]:
+    from core.models import ChanOrderSheet
+    r = db.get(ChanOrderSheet, sheet_id)
+    return _serialize(r) if r else None
+
+
+def _serialize(r) -> Dict[str, Any]:
+    return {
+        "id": r.id, "trade_date": str(r.trade_date), "created_at": str(r.created_at),
+        "code": r.code, "name": r.name, "source": r.source,
+        "signal_name": r.signal_name, "signal_type": r.signal_type,
+        "target_ratio": float(r.target_ratio) if r.target_ratio is not None else None,
+        "stop_price": float(r.stop_price) if r.stop_price is not None else None,
+        "tier": r.tier,
+        "risk_checks": json.loads(r.risk_checks) if r.risk_checks else None,
+        "snapshot": json.loads(r.snapshot) if r.snapshot else None,
+        "status": r.status, "engine": r.engine,
+        "order_ref": r.order_ref, "broker_order_id": r.broker_order_id,
+        "filled_qty": r.filled_qty,
+        "filled_price": float(r.filled_price) if r.filled_price is not None else None,
+        "operator": r.operator, "approved_at": str(r.approved_at) if r.approved_at else None,
+        "note": r.note,
+    }
+
+
+def create_sheet(db, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """从信号 + v1.2 纪律闸生成命令单草稿（不下单）。
+
+    纪律数值与数量一律由服务端按 vendored 计算，调用方传入的 risk_checks /
+    target_ratio / stop_price / quantity 全部不采信，防止绕过风控。
+    """
+    from core.models import ChanOrderSheet
+    from . import chan_discipline_service as discipline
+
+    gate = discipline.evaluate(db, payload)
+    if not gate.get("ok"):
+        reason = gate.get("error") or "；".join(gate.get("violations") or []) or "纪律闸未通过"
+        return {"ok": False, "error": reason, "detail": discipline.risk_checks_payload(gate)}
+
+    computed = gate["computed"]
+    snapshot = dict(payload.get("snapshot") or {})
+    snapshot["quantity"] = computed["quantity"]
+    snapshot["discipline_input"] = gate["input"]
+    snapshot["discipline_computed"] = computed
+
+    r = ChanOrderSheet(
+        trade_date=datetime.strptime(payload["trade_date"], "%Y-%m-%d").date()
+        if isinstance(payload.get("trade_date"), str) else payload["trade_date"],
+        code=str(payload["code"]), name=payload.get("name"),
+        source=payload.get("source"),
+        signal_name=payload["signal_name"], signal_type=payload["signal_type"],
+        target_ratio=computed["position_ratio"], stop_price=computed["clipped_stop"],
+        tier=computed["tier"],
+        risk_checks=json.dumps(discipline.risk_checks_payload(gate),
+                              ensure_ascii=False, default=str),
+        snapshot=json.dumps(snapshot, ensure_ascii=False, default=str),
+        status="draft", engine=payload.get("engine"), note=payload.get("note"),
+    )
+    db.add(r)
+    db.commit()
+    db.refresh(r)
+    return _serialize(r)
+
+
+def _transition(r, target: str) -> bool:
+    if target not in VALID_TRANSITIONS.get(r.status, set()):
+        return False
+    r.status = target
+    return True
+
+
+def approve_sheet(sheet_id: int, db, operator: str = "", approved: bool = True,
+                  note: str = "") -> Optional[Dict[str, Any]]:
+    from core.models import ChanOrderSheet
+    r = db.get(ChanOrderSheet, sheet_id)
+    if r is None:
+        return None
+    if not approved:
+        if not _transition(r, "rejected"):
+            return None
+        r.note = note or r.note
+    else:
+        if not _transition(r, "approved"):
+            return None
+        r.operator = operator or r.operator
+        r.approved_at = datetime.now()
+        r.note = note or r.note
+    db.commit()
+    return _serialize(r)
+
+
+def execute_sheet(sheet_id: int, db, engine: Optional[str] = None,
+                  mode: str = "simulation", price: Optional[float] = None) -> Dict[str, Any]:
+    """按指定引擎下单并回执。mode=simulation 默认，绝不默认实盘。"""
+    from core.models import ChanOrderSheet
+
+    r = db.get(ChanOrderSheet, sheet_id)
+    if r is None:
+        return {"ok": False, "error": "命令单不存在"}
+    if r.status != "approved":
+        return {"ok": False, "error": f"状态 {r.status} 不可执行，须先人工确认（draft→approved）"}
+
+    eng = engine or r.engine
+    if eng not in ALLOWED_ENGINES:
+        return {"ok": False, "error": f"不支持的引擎 {eng}（可选 {sorted(ALLOWED_ENGINES)}）"}
+
+    # 通道字段校验
+    code = str(r.code)
+    if eng in ("iquant", "goldminer", "tdx_tq") and not code[:6].isdigit():
+        return {"ok": False, "error": "股票代码必须是 6 位数字"}
+    if eng == "ths_ui" and (not code[:6].isdigit() or price is None or price <= 0):
+        return {"ok": False, "error": "同花顺通道要求 6 位代码且 price > 0"}
+
+    # 数量只认生成端按 v1.2 仓位/账户资金算出的值；不再兜底 100 股，
+    # 否则任何绕过纪律闸写入的命令单都能以固定数量下单，造成仓位失控。
+    try:
+        snap = json.loads(r.snapshot) if r.snapshot else {}
+        qty = int(snap.get("quantity") or 0)
+    except (ValueError, TypeError):
+        snap, qty = {}, 0
+    if qty < 100 or qty % 100 != 0:
+        return {"ok": False, "error": "命令单缺少合法的 v1.2 计算数量（须为 100 股整数倍且≥100 股）"}
+
+    # 执行前按当前独立线历史复核一次纪律闸，防止审批期间新增成交导致超频/超仓。
+    from . import chan_discipline_service as discipline
+    gate_input = snap.get("discipline_input")
+    if not gate_input:
+        return {"ok": False, "error": "命令单缺少纪律计算输入，拒绝执行"}
+    gate_input = dict(gate_input)
+    gate_input["trade_date"] = str(r.trade_date)
+    gate_input["code"] = code
+    # 买入时段闸在执行时刻复核（审批期间可能已跨出 vendored 铁律买入窗口）；
+    # 卖出/止损单不受时段限制，保留原值即可。now_iso 由服务端取上海时间，不接受调用方覆盖。
+    if str(r.signal_type or "").upper() in ("OPEN", "ADD"):
+        from core.engine.live.timing import now_shanghai
+        gate_input["now_iso"] = now_shanghai().isoformat()
+    gate = discipline.evaluate(db, gate_input, exclude_id=r.id)
+    if not gate.get("ok"):
+        reason = gate.get("error") or "；".join(gate.get("violations") or [])
+        return {"ok": False, "error": f"执行前纪律复核未通过：{reason}"}
+    if int(gate["computed"]["quantity"]) != qty:
+        return {"ok": False, "error": (
+            f"执行前复核数量由 {qty} 变为 {gate['computed']['quantity']}，拒绝执行")}
+
+    try:
+        dispatcher = make_dispatcher(ALLOWED_ENGINES[eng], mode=mode, session_id=0)
+        order = OrderEvent(
+            strategy_id=900001, portfolio_id=0, stock_code=code,
+            trade_type=TradeType.BUY if r.signal_type in ("OPEN", "ADD") else TradeType.SELL,
+            signal_type=SignalType.OPEN if r.signal_type in ("OPEN", "ADD") else SignalType.CLOSE,
+            quantity=qty, price=Decimal(str(price)) if price else None,
+            bar_time=datetime.now(), signal_name=r.signal_name,
+        )
+        result = dispatcher.place_order(order, price_type="limit" if price else "market")
+        if not _transition(r, "submitted"):
+            return {"ok": False, "error": f"状态 {r.status} 不可提交"}
+        r.engine = eng
+        r.order_ref = str(result) if result is not None else ""
+        # 桥返回 TradeEvent（已确认成交）时自动落成交回执，供持仓期止盈止损监控消费；
+        # 返回 None（在途/桥离线）保持 submitted，由前端/运维后续显式回执。
+        filled = False
+        if result is not None and hasattr(result, "quantity") and hasattr(result, "price"):
+            try:
+                from .chan_holdings_service import fill_sheet
+                fr = fill_sheet(r.id, db, int(result.quantity), float(result.price),
+                                getattr(dispatcher, "last_broker_order_id", None))
+                filled = bool(fr.get("ok"))
+            except Exception:  # noqa: BLE001
+                filled = False
+        db.commit()
+        # 注意：不调用 dispatcher.close()——会退订全部 TQ 订阅打断主链
+        return {"ok": True, "status": "filled" if filled else "submitted",
+                "engine": eng, "result": str(result)}
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"执行失败：{exc}"}

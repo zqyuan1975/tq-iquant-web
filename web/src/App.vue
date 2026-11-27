@@ -14,6 +14,7 @@ const titles: Record<string, string> = {
   'backtest': '回测管理', 'backtest-analysis': '回归验证', 'incremental': '增量回测', 'live': '实盘交易',
   'health': '健康总览', 'system': '系统配置', 'events': '关键事件检索', 'troubleshooting': '故障向导',
   'cash-outlets': '现金管理', 'guide': '使用说明', 'corporate-action': '公司行为',
+  'chan-review': '缠论投研', 'chan-live': '缠论实盘',
 }
 
 interface NavEntry { to: string; label: string; icon: string }
@@ -31,6 +32,7 @@ const NAV_GROUPS: NavGroup[] = [
       { to: '/stock-pools', label: '备选股池', icon: 'pools' },
       { to: '/formulas', label: '公式管理', icon: 'formula' },
       { to: '/portfolios', label: '组合策略', icon: 'portfolio' },
+      { to: '/chan-review', label: '缠论投研', icon: 'board' },
     ],
   },
   {
@@ -41,6 +43,7 @@ const NAV_GROUPS: NavGroup[] = [
       { to: '/incremental', label: '增量回测', icon: 'backtest' },
       { to: '/live', label: '实盘交易', icon: 'live' },
       { to: '/cash-outlets', label: '现金管理', icon: 'portfolio' },
+      { to: '/chan-live', label: '缠论实盘', icon: 'live' },
     ],
   },
   {

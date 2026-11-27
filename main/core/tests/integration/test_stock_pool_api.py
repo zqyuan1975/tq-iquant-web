@@ -114,7 +114,7 @@ def test_tdx_list_returns_user_sectors_with_synced_flag(client, monkeypatch):
     data = body["data"]
     assert len(data) == 3
     by_code = {d["code"]: d for d in data}
-    assert by_code["TQCS"] == {"code": "TQCS", "name": "tq自选", "synced": True, "exists_in_tdx": True, "stock_count": 2}
+    assert by_code["TQCS"] == {"code": "TQCS", "name": "tq自选", "synced": True, "exists_in_tdx": True, "stock_count": 2, "origin": "tdx"}
     assert by_code["DEGP"]["synced"] is False
     assert by_code["DEGP"]["stock_count"] == 0
     assert by_code["DEGP"]["exists_in_tdx"] is True

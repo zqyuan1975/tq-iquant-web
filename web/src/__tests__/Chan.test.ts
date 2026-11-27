@@ -1,0 +1,121 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { mount, flushPromises } from '@vue/test-utils'
+import { reactive } from 'vue'
+
+vi.mock('vue-router', () => ({
+  useRoute: () => reactive({ path: '/chan-review', name: 'chan-review' }),
+  RouterLink: { props: ['to'], template: '<a><slot /></a>' },
+}))
+
+vi.mock('../api/chan', () => ({
+  getChanReviewDates: vi.fn().mockResolvedValue({
+    dates: ['2026-11-24', '2026-11-25'], coverage_from: '2025-02-27', mode: 'restricted',
+  }),
+  getChanReview: vi.fn().mockResolvedValue({ date: '2026-11-25', markdown: '# 复盘\n测试内容' }),
+  rebuildChanReview: vi.fn(),
+  getChanSignals: vi.fn().mockResolvedValue({
+    date: '2026-11-25',
+    rows: [{
+      code: '000001', name: '平安银行', date: '2026-11-25', close: 11.2,
+      ma_score: 6, ma_level: '强势', volume: 12345,
+      wyckoff_score: 2, wyckoff_passed: true,
+      wyckoff_detail: { spring: true, st: false, effort: true, sos: false },
+      buy_action: '买入', buy_signal: '二买+LPS', entry_price: 11,
+      stop_loss: 10.5, position_pct: 0.05, buy_reason: '测试理由',
+    }],
+  }),
+  getChanDiscipline: vi.fn().mockResolvedValue({
+    version: '1.2', risk_per_trade: 0.006, frozen: { position_cap: { 强势: 0.3 } },
+    warnings: [], sync_ok: true,
+  }),
+  getChanBacktestRuns: vi.fn().mockResolvedValue([]),
+  runChanBacktest: vi.fn(),
+  getChanBacktestReportUrl: (id: number) => `/api/chan/backtest/${id}/report`,
+   getChanSheets: vi.fn().mockResolvedValue([]),
+   executeChanSheet: vi.fn(),
+   approveChanSheet: vi.fn(),
+   buildChanSheet: vi.fn(),
+   getChanDataHealth: vi.fn().mockResolvedValue({
+     ok: true, reason_code: null, message: '缓存健康', target_date: '2026-11-27',
+     expected_date: '2026-11-27', stale: false, stale_days: 0,
+     n_files: 441, guard_ok: true, guard_output: 'OK',
+   }),
+   refreshChanData: vi.fn().mockResolvedValue({ ok: true, reason_code: null, message: '完成 0/0', results: [] }),
+ }))
+
+import ChanReview from '../views/ChanReview.vue'
+import ChanLive from '../views/ChanLive.vue'
+import ChanApprovalPanel from '../views/ChanApprovalPanel.vue'
+
+describe('ChanReview.vue — 缠论投研页', () => {
+  beforeEach(() => vi.clearAllMocks())
+
+  it('五个 Tab 全部渲染，默认展示复盘结果', async () => {
+    const w = mount(ChanReview)
+    await flushPromises()
+    const tabs = w.findAll('.tabs .btn').map(t => t.text())
+    expect(tabs).toEqual(['复盘结果', '选股流程', '信号明细', '纪律参数', '策略回测'])
+    expect(w.find('article').exists()).toBe(true)
+    expect(w.text()).toContain('测试内容')
+  })
+
+  it('标注受限回放与覆盖起点，不把缓存当全市场历史', async () => {
+    const w = mount(ChanReview)
+    await flushPromises()
+    expect(w.text()).toContain('受限回放')
+    expect(w.text()).toContain('2025-02-27')
+  })
+
+  it('信号明细显示 vendored 买点与威科夫评分', async () => {
+    const w = mount(ChanReview)
+    await flushPromises()
+    await w.findAll('.tabs .btn')[2].trigger('click')
+    await flushPromises()
+    const txt = w.text()
+    expect(txt).toContain('缠论买点')
+    expect(txt).toContain('二买+LPS')
+    expect(txt).toContain('威科夫')
+    expect(txt).toContain('2/4')
+  })
+
+  it('切到纪律参数 Tab 显示冻结版本', async () => {
+    const w = mount(ChanReview)
+    await flushPromises()
+    await w.findAll('.tabs .btn')[3].trigger('click')
+    expect(w.text()).toContain('1.2')
+    expect(w.text()).toContain('同步一致')
+  })
+})
+
+describe('ChanLive.vue — 缠论实盘页', () => {
+  it('四引擎可选，默认仿真执行', async () => {
+    const w = mount(ChanLive)
+    await flushPromises()
+    const opts = w.findAll('select').flatMap(s => s.findAll('option').map(o => o.text()))
+    expect(opts).toContain('QMT :8790')
+    expect(opts).toContain('掘金 :7801')
+    expect(opts).toContain('通达信 TQ')
+    expect(opts).toContain('同花顺 UI')
+    expect(opts).toContain('仿真')
+  })
+})
+
+describe('ChanApprovalPanel.vue — 人工确认', () => {
+  it('草稿单显示确认与驳回按钮', () => {
+    const w = mount(ChanApprovalPanel, {
+      props: {
+        sheets: [{
+          id: 1, trade_date: '2026-11-27', code: '600519', name: '贵州茅台',
+          signal_name: 'CHAN_B2', signal_type: 'OPEN', target_ratio: 0.05,
+          stop_price: 1500, tier: '②', status: 'draft', engine: null,
+          risk_checks: null, snapshot: null,
+        }],
+        busyId: null,
+      },
+    })
+    const txt = w.text()
+    expect(txt).toContain('确认')
+    expect(txt).toContain('驳回')
+    expect(txt).toContain('CHAN_B2')
+  })
+})

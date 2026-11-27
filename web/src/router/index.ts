@@ -21,6 +21,8 @@ const router = createRouter({
     { path: '/system', name: 'system', component: () => import('../views/SystemConfig.vue') },
     { path: '/corporate-action', name: 'corporate-action', component: () => import('../views/CorporateActionSync.vue') },
     { path: '/guide', name: 'guide', component: () => import('../views/Guide.vue') },
+    { path: '/chan-review', name: 'chan-review', component: () => import('../views/ChanReview.vue') },
+    { path: '/chan-live', name: 'chan-live', component: () => import('../views/ChanLive.vue') },
   ],
 })
 

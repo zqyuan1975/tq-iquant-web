@@ -1,0 +1,381 @@
+<script setup lang="ts">
+import { onMounted, ref } from 'vue'
+import PageHeader from '../components/PageHeader.vue'
+import TableToolbar from '../components/TableToolbar.vue'
+import TablePager from '../components/TablePager.vue'
+import ChanApprovalPanel from './ChanApprovalPanel.vue'
+import { useTable } from '../composables/useTable'
+import {
+  getChanSheets, buildChanSheet, executeChanSheet, getChanHoldings, fillChanSheet,
+  getChanDataHealth, refreshChanData,
+  type ChanSheet, type ChanHoldingRow, type ChanDataHealth,
+} from '../api/chan'
+
+// ---- 数据连接层健康（平台 TDX 唯一通道） ----
+const health = ref<ChanDataHealth | null>(null)
+const refreshing = ref(false)
+async function loadHealth() {
+  try { health.value = await getChanDataHealth() }
+  catch { health.value = null }
+}
+async function refreshData() {
+  refreshing.value = true
+  notice.value = ''
+  errorMsg.value = ''
+  try {
+    const r = await refreshChanData({})
+    if (r.ok) notice.value = `K 线缓存已同步平台通达信（${r.message}）`
+    else errorMsg.value = `数据刷新未完成：${r.message || r.reason_code || '未知原因'}`
+    await loadHealth()
+    await loadHoldings()
+  } catch (e: any) {
+    errorMsg.value = e?.response?.data?.message || e?.message || '数据刷新失败'
+  } finally {
+    refreshing.value = false
+  }
+}
+
+const sheets = ref<ChanSheet[]>([])
+const holdings = ref<ChanHoldingRow[]>([])
+const holdingsMeta = ref<{ asof: string; market_drop: number | null; note?: string } | null>(null)
+const holdingsAsOf = ref(new Date().toISOString().slice(0, 10))
+const fillTarget = ref<ChanSheet | null>(null)
+const fillForm = ref({ filled_qty: 0, filled_price: 0, broker_order_id: '' })
+const errorMsg = ref('')
+const notice = ref('')
+const busyId = ref<number | null>(null)
+const engine = ref('iquant')
+const mode = ref<'simulation' | 'live'>('simulation')
+const ENGINES = [
+  { value: 'iquant', label: 'QMT :8790' },
+  { value: 'goldminer', label: '掘金 :7801' },
+  { value: 'tdx_tq', label: '通达信 TQ' },
+  { value: 'ths_ui', label: '同花顺 UI' },
+]
+const statusFilter = ref('')
+
+// 生成端表单：数值全部由服务端按 vendored v1.2 重算，这里只是输入采集
+function shanghaiNow(): string {
+  // 中国用户本机时区即上海；浏览器按 UTC 显示时按 +8 换算，与后端 now_shanghai 同口径
+  const now = new Date()
+  const local = new Date(now.getTime() + (now.getTimezoneOffset() + 480) * 60000)
+  return local.toTimeString().slice(0, 5)
+}
+
+const form = ref({
+  trade_date: new Date().toISOString().slice(0, 10),
+  now_time: shanghaiNow(),  // 铁律买入时段闸：仅 OPEN/ADD 校验
+  code: '', name: '',
+  signal_name: 'CHAN_B2', signal_type: 'OPEN',
+  entry_price: 0, stop_price: 0, atr: 0,
+  total_asset: 0, market_state: '',  // 留空＝服务端从 vendored 上证缓存自动取数
+  monthly_dd: 0, yearly_dd: 0,
+})
+const MARKET_STATES_AUTO = [{ value: '', label: '自动（上证缓存）' }]
+const gateInfo = ref('')
+const building = ref(false)
+const SIGNAL_OPTIONS = ['CHAN_B1', 'CHAN_B2', 'CHAN_B2C', 'CHAN_B3', 'SL', 'TP1', 'TP2', 'TAIL']
+const DIRECTIONS = ['OPEN', 'ADD', 'REDUCE', 'CLOSE']
+const MARKET_STATES = ['强势', '震荡', '破位', '空头']
+const MARKET_OPTIONS = [
+  ...MARKET_STATES_AUTO,
+  ...MARKET_STATES.map(v => ({ value: v, label: v })),
+]
+
+async function doBuild() {
+  building.value = true
+  errorMsg.value = ''
+  gateInfo.value = ''
+  try {
+    const f = form.value
+    const sheet = await buildChanSheet({
+      trade_date: f.trade_date, code: f.code, name: f.name,
+      signal_name: f.signal_name, signal_type: f.signal_type,
+      entry_price: Number(f.entry_price), stop_price: Number(f.stop_price),
+      atr: Number(f.atr),
+      account: { total_asset: Number(f.total_asset) },
+      ...(f.market_state ? { market_state: f.market_state } : {}),
+      now_iso: `${f.trade_date}T${f.now_time || '00:00'}:00`,
+      monthly_dd: Number(f.monthly_dd), yearly_dd: Number(f.yearly_dd),
+      engine: engine.value,
+    })
+    const c = (sheet.snapshot as any)?.discipline_computed
+    gateInfo.value = c
+      ? `已生成 #${sheet.id}：v1.2 ${c.discipline_version}｜${c.tier}档｜数量 ${c.quantity} 股` +
+        `｜仓位 ${(Number(c.position_ratio) * 100).toFixed(2)}%｜单笔风险 ${(Number(c.trade_risk) * 100).toFixed(3)}%`
+      : `已生成 #${sheet.id}`
+    await load()
+  } catch (e: any) {
+    errorMsg.value = `纪律闸未通过：${e?.response?.data?.message || e?.message || '生成失败'}`
+  } finally {
+    building.value = false
+  }
+}
+
+async function loadHoldings() {
+  try {
+    const r = await getChanHoldings(holdingsAsOf.value || undefined)
+    holdings.value = r.rows || []
+    holdingsMeta.value = { asof: r.asof, market_drop: r.market_drop, note: r.note }
+  } catch (e: any) { errorMsg.value = e?.message || '加载持仓监控失败' }
+}
+
+async function doFill() {
+  if (!fillTarget.value) return
+  try {
+    const r = await fillChanSheet(fillTarget.value.id, {
+      filled_qty: Number(fillForm.value.filled_qty),
+      filled_price: Number(fillForm.value.filled_price),
+      broker_order_id: fillForm.value.broker_order_id || undefined,
+    })
+    if (!r.ok) { errorMsg.value = `回执失败：${r.error}`; return }
+    notice.value = `命令单 #${fillTarget.value.id} 已回执为成交`
+    fillTarget.value = null
+    await load()
+    await loadHoldings()
+  } catch (e: any) { errorMsg.value = e?.message || '回执失败' }
+}
+
+function openFill(s: ChanSheet) {
+  fillTarget.value = s
+  const snap = (s.snapshot || {}) as Record<string, any>
+  const entry = Number(snap.discipline_computed?.entry_price || snap.discipline_input?.entry_price || 0)
+  fillForm.value = {
+    filled_qty: Number(snap.quantity || 0),
+    filled_price: entry,
+    broker_order_id: s.broker_order_id || '',
+  }
+}
+
+async function load() {
+  try {
+    sheets.value = await getChanSheets(statusFilter.value || undefined)
+    await loadHoldings()
+  } catch (e: any) { errorMsg.value = e?.message || '加载命令单失败' }
+}
+
+const { columns, filterSpecs, filterState, searchText, page, pageSize, totalPages,
+        pagedRows, displayedCount, totalCount, toggleSort, setPage, setPageSize, reset } =
+  useTable<ChanSheet>(sheets, {
+    columns: [
+      { key: 'id', label: 'ID', sortable: true, sortValue: r => r.id },
+      { key: 'trade_date', label: '交易日', sortable: true },
+      { key: 'code', label: '代码', sortable: true },
+      { key: 'name', label: '名称' },
+      { key: 'signal_name', label: '信号' },
+      { key: 'signal_type', label: '方向' },
+      { key: 'target_ratio', label: '仓位', sortable: true, sortValue: r => r.target_ratio },
+      { key: 'quantity', label: '数量', sortable: true, sortValue: r => orderQuantity(r) },
+      { key: 'stop_price', label: '止损', sortable: true, sortValue: r => r.stop_price },
+      { key: 'status', label: '状态', sortable: true },
+      { key: 'engine', label: '引擎' },
+    ],
+    filters: [
+      { kind: 'select', key: 'status', label: '状态', get: r => r.status,
+        options: ['draft', 'approved', 'submitted', 'filled', 'rejected'].map(v => ({ value: v, label: v })) },
+    ],
+    keyword: { label: '代码/信号', placeholder: '搜索代码或信号' },
+    pageSize: 20,
+  })
+
+function orderQuantity(s: ChanSheet): number | null {
+  const q = (s.snapshot as any)?.quantity
+  return q == null ? null : Number(q)
+}
+
+function statusBadge(status: string): string {
+  return ({ draft: 'badge-gray', approved: 'badge-blue', submitted: 'badge-orange',
+            filled: 'badge-green', rejected: 'badge-red', canceled: 'badge-red' } as Record<string, string>)[status] || 'badge-gray'
+}
+
+async function doExecute(s: ChanSheet) {
+  busyId.value = s.id
+  notice.value = ''
+  try {
+    const r = await executeChanSheet(s.id, { engine: engine.value, mode: mode.value })
+    notice.value = r.ok ? `命令单 #${s.id} 已提交（${engine.value} / ${mode.value}）` : `失败：${r.error}`
+    await load()
+  } catch (e: any) {
+    errorMsg.value = e?.message || '执行失败'
+  } finally {
+    busyId.value = null
+  }
+}
+
+onMounted(() => { load(); loadHealth() })
+</script>
+
+<template>
+  <div>
+    <PageHeader title="缠论实盘" :crumbs="['交易', '缠论实盘']">
+      <span class="status-chip" :title="health?.message || ''">
+        <span class="status-dot" :class="health?.stale === false ? 'online' : 'offline'" />
+        缓存截至 {{ health?.target_date || '—' }}
+      </span>
+      <button class="btn btn-sm" :disabled="refreshing" @click="refreshData">
+        {{ refreshing ? '同步中…' : '↻ 同步最新K线' }}
+      </button>
+      <span class="status-chip">引擎（作用于下一张命令单）</span>
+      <select v-model="engine" class="field-select">
+        <option v-for="e in ENGINES" :key="e.value" :value="e.value">{{ e.label }}</option>
+      </select>
+      <select v-model="mode" class="field-select">
+        <option value="simulation">仿真</option>
+        <option value="live">实盘</option>
+      </select>
+    </PageHeader>
+
+    <div v-if="errorMsg" class="card chan-msg chan-msg-error">{{ errorMsg }}</div>
+    <div v-if="notice" class="card chan-msg chan-msg-ok">{{ notice }}</div>
+
+    <div class="frame">
+      <div class="frame-head"><span class="frame-num">01</span><span class="frame-title">生成命令单（服务端按 v1.2 强制计算数量与纪律闸）</span></div>
+      <div class="frame-body">
+        <div class="card" style="padding:12px">
+          <div class="form-line">
+            <label>交易日 <input v-model="form.trade_date" type="date" class="field-select" /></label>
+            <label>下单时刻 <input v-model="form.now_time" type="time" class="field-select" /></label>
+            <label>代码 <input v-model="form.code" class="field-select" placeholder="6 位代码" /></label>
+            <label>名称 <input v-model="form.name" class="field-select" placeholder="可选" /></label>
+            <label>信号 <select v-model="form.signal_name" class="field-select">
+              <option v-for="v in SIGNAL_OPTIONS" :key="v" :value="v">{{ v }}</option></select></label>
+            <label>方向 <select v-model="form.signal_type" class="field-select">
+              <option v-for="v in DIRECTIONS" :key="v" :value="v">{{ v }}</option></select></label>
+          </div>
+          <div class="form-line">
+            <label>入场价 <input v-model.number="form.entry_price" type="number" step="0.01" class="field-select" /></label>
+            <label>止损价 <input v-model.number="form.stop_price" type="number" step="0.01" class="field-select" /></label>
+            <label>ATR14 <input v-model.number="form.atr" type="number" step="0.01" class="field-select" /></label>
+            <label>账户总资产 <input v-model.number="form.total_asset" type="number" step="1000" class="field-select" /></label>
+            <label>大盘状态 <select v-model="form.market_state" class="field-select">
+              <option v-for="o in MARKET_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option></select></label>
+          </div>
+          <div class="form-line">
+            <label>月回撤 <input v-model.number="form.monthly_dd" type="number" step="0.01" class="field-select" /></label>
+            <label>年回撤 <input v-model.number="form.yearly_dd" type="number" step="0.01" class="field-select" /></label>
+            <button class="btn btn-sm btn-primary" :disabled="building" @click="doBuild">
+              {{ building ? '计算中…' : '生成命令单' }}</button>
+          </div>
+          <div v-if="gateInfo" class="gate-ok">{{ gateInfo }}</div>
+          <div class="form-hint">数量按 v1.2 单票仓位 × 账户总资产 ÷ 入场价计算并取整到 100 股；
+            不足 100 股、④档、空头 0 仓、频率/回撤闸触发时会被直接拒绝，调用方传值一律不采信。
+            大盘状态留空时按交易日从 vendored 上证缓存自动取数（PIT）；下单时刻仅买入（OPEN/ADD）
+            受铁律时段约束，卖出/止损不受限；执行时会按当前上海时间再次复核买入时段。</div>
+        </div>
+      </div>
+    </div>
+
+    <div class="frame">
+      <div class="frame-head"><span class="frame-num">02</span><span class="frame-title">待审批（独立队列，不写主链）</span></div>
+      <div class="frame-body">
+        <ChanApprovalPanel :sheets="sheets" :busy-id="busyId"
+          @approved="load" @error="m => errorMsg = m" />
+      </div>
+    </div>
+
+    <div class="frame">
+      <div class="frame-head"><span class="frame-num">03</span><span class="frame-title">命令单列表</span></div>
+      <div class="frame-body">
+        <TableToolbar :filters="filterSpecs" :keyword="{ label: '代码/信号' }"
+          :search-text="searchText" :filter-state="filterState"
+          :displayed-count="displayedCount" :total-count="totalCount"
+          @update:search-text="v => searchText = v"
+          @update:filter-state="v => filterState = v" @reset="reset" />
+        <div class="card table-wrap">
+          <table>
+            <thead><tr><th v-for="c in columns" :key="c.key" @click="toggleSort(c.key)">{{ c.label }}</th><th>操作</th></tr></thead>
+            <tbody>
+              <tr v-for="r in pagedRows" :key="r.id">
+                <td class="num">{{ r.id }}</td><td class="num">{{ r.trade_date }}</td>
+                <td class="num">{{ r.code }}</td><td>{{ r.name }}</td>
+                <td>{{ r.signal_name }}</td><td>{{ r.signal_type }}</td>
+                <td class="num">{{ r.target_ratio != null ? (Number(r.target_ratio) * 100).toFixed(1) + '%' : '—' }}</td>
+                <td class="num">{{ orderQuantity(r) ?? '—' }}</td>
+                <td class="num">{{ r.stop_price ?? '—' }}</td>
+                <td><span class="badge" :class="statusBadge(r.status)">{{ r.status }}</span></td>
+                <td>{{ r.engine || '—' }}</td>
+                <td>
+                  <button class="btn btn-sm" :disabled="r.status !== 'approved' || busyId === r.id"
+                          @click="doExecute(r)">执行</button>
+                  <button v-if="r.status === 'submitted'" class="btn btn-sm"
+                          style="margin-left:6px" @click="openFill(r)">回执</button>
+                </td>
+              </tr>
+              <tr v-if="!pagedRows.length"><td colspan="12" class="empty-state">暂无命令单</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <TablePager :page="page" :page-size="pageSize" :total-pages="totalPages"
+          :displayed-count="displayedCount" :total-count="totalCount"
+          @update:page="setPage" @update:page-size="setPageSize" />
+      </div>
+    </div>
+
+    <div class="frame">
+      <div class="frame-head"><span class="frame-num">04</span><span class="frame-title">持仓监控（vendored 止盈止损判定，仅独立线成交单）</span></div>
+      <div class="frame-body">
+        <div class="form-line" style="margin-bottom:10px">
+          <label>判定日 <input v-model="holdingsAsOf" type="date" class="field-select" /></label>
+          <button class="btn btn-sm" @click="loadHoldings">刷新判定</button>
+          <span class="form-hint" style="margin:0">
+            {{ holdingsMeta ? `判定日 ${holdingsMeta.asof}｜大盘跌幅 ${holdingsMeta.market_drop != null ? (Number(holdingsMeta.market_drop) * 100).toFixed(2) + '%' : '—'}` : '' }}
+          </span>
+        </div>
+        <div v-if="holdingsMeta?.note" class="card" style="padding:12px;color:var(--ink-soft);font-size:12px">{{ holdingsMeta.note }}</div>
+        <div class="card table-wrap">
+          <table>
+            <thead><tr>
+              <th>代码</th><th>名称</th><th>持仓</th><th class="num">成本</th><th class="num">现价</th>
+              <th class="num">盈亏</th><th>信号</th><th>操作</th><th>判定依据</th>
+            </tr></thead>
+            <tbody>
+              <tr v-for="h in holdings" :key="h.code">
+                <td class="num">{{ h.code }}</td><td>{{ h.name || '—' }}</td>
+                <td class="num">{{ h.quantity }}</td>
+                <td class="num">{{ h.entry_price?.toFixed(2) }}</td>
+                <td class="num">{{ h.price?.toFixed(2) }}</td>
+                <td class="num" :style="{color: Number(h.pnl) >= 0 ? 'var(--red)' : 'var(--green)'}">
+                  {{ (Number(h.pnl) * 100).toFixed(2) }}%</td>
+                <td><span class="badge" :class="h.signal === '止损' ? 'badge-red' : h.signal === '止盈' ? 'badge-green' : 'badge-blue'">{{ h.signal }}</span></td>
+                <td>{{ h.action }}</td><td class="detail-cell" :title="h.detail">{{ h.detail }}</td>
+              </tr>
+              <tr v-if="!holdings.length"><td colspan="9" class="empty-state">独立线暂无已成交持仓（对 submitted 单做成交回执后出现）</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="fillTarget" class="modal-mask" @click.self="fillTarget = null">
+      <div class="card modal-box">
+        <div class="frame-title" style="margin-bottom:12px">成交回执 · 命令单 #{{ fillTarget.id }}（{{ fillTarget.code }}）</div>
+        <div class="form-line">
+          <label>成交数量 <input v-model.number="fillForm.filled_qty" type="number" step="100" class="field-select" /></label>
+          <label>成交价 <input v-model.number="fillForm.filled_price" type="number" step="0.01" class="field-select" /></label>
+          <label>券商单号 <input v-model="fillForm.broker_order_id" class="field-select" placeholder="可选" /></label>
+        </div>
+        <div class="form-line" style="justify-content:flex-end">
+          <button class="btn btn-sm" @click="fillTarget = null">取消</button>
+          <button class="btn btn-sm btn-primary" @click="doFill">确认回执</button>
+        </div>
+      </div>
+    </div>
+  </div>
+</template>
+
+<style scoped>
+.field-select { padding:4px 10px; border:1px solid var(--line); border-radius:var(--radius);
+  background:var(--card-bg); color:var(--ink); font-size:12px; }
+.chan-msg { padding:10px 12px; margin-bottom:12px; font-size:12.5px; border-radius:var(--radius); }
+.chan-msg-error { color:var(--red); background:var(--red-wash); border:1px solid var(--red); }
+.chan-msg-ok { color:var(--ink); background:var(--green-wash); border:1px solid var(--green); }
+.form-line { display:flex; flex-wrap:wrap; gap:10px 16px; align-items:center; margin-bottom:10px; }
+.form-line label { display:inline-flex; align-items:center; gap:6px; color:var(--ink-soft); font-size:12px; }
+.form-line .field-select { width:auto; min-width:88px; }
+.form-hint { color:var(--ink-soft); font-size:12px; margin-top:10px; line-height:1.6; }
+.gate-ok { color:var(--green); font-size:12px; margin-top:8px; }
+.detail-cell { max-width:340px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; color:var(--ink-soft); }
+.modal-mask { position:fixed; inset:0; background:rgba(0,0,0,.4); display:flex;
+  align-items:center; justify-content:center; z-index:1000; }
+.modal-box { padding:18px; min-width:420px; }
+</style>

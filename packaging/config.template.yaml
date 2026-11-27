@@ -295,3 +295,11 @@ selection_wide_build:
   - '16:15'
   - '16:45'
   daily_start: '2023-12-01'
+
+# 缠论 v1.2 独立线（纪律数值唯一出口在 vendored FROZEN_V12，不在此处）
+chan:
+  enabled: true
+  vendor_dir: vendor/chan_v12
+  require_manual_approval: true
+  default_engine: iquant
+  execution_mode: simulation

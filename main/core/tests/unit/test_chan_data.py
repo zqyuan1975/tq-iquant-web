@@ -1,0 +1,318 @@
+"""缠论数据连接层测试（缺口①②收口）：
+
+1. 连接器层唯一取数通道 = 平台 TQ SDK（锚定 config tdx_path，绝不走
+   vendored 工具的 127.0.0.1:17709 HTTP 端口——该端口按 TDX 实例启动顺序
+   动态分配，C:\\专业版 / D:\\iTendx 等其它通达信先启动会抢占端口静默改源）。
+2. 缓存写入口径与 vendored tools/incremental_update.py 一致：
+   股→手(÷100)、万元→元(×10000)、pct_change 全量重算、原子落盘。
+3. rebuild_review 必须子进程运行 vendored main.py（进程内 import 会因
+   vendored 顶层包名 core 与平台 core 冲突而必然失败）。
+"""
+from __future__ import annotations
+
+import json
+from datetime import date, timedelta
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+
+# ---------------- fixtures ----------------
+
+@pytest.fixture
+def cache_dir(tmp_path, monkeypatch):
+    """隔离的 vendored 缓存目录，绝不读写真实 vendor 缓存。"""
+    d = tmp_path / "state" / "data_cache"
+    d.mkdir(parents=True)
+    from core.chan import chan_data_service as svc
+    monkeypatch.setattr(svc, "_cache_dir", lambda: d)
+    return d
+
+
+@pytest.fixture
+def fake_tq(monkeypatch):
+    """桩 TQData：返回两根日K，单位与真实 tqcenter 一致（Volume=股 / Amount=万元）。"""
+
+    class StubTQ:
+        def get_history_raw(self, stocks, periods, start="", end="",
+                            dividend_type="none", count=100, priority=None):
+            assert periods == ["1d"]
+            assert dividend_type == "none", "缠论缓存必须为不复权原始价"
+            for s in stocks:
+                assert s.endswith((".SH", ".SZ", ".BJ")), f"代码须带交易所后缀: {s}"
+            idx = pd.to_datetime(["2026-11-26", "2026-11-27"])
+            fields = {
+                "Open": [10.0, 10.5], "High": [10.2, 10.8],
+                "Low": [9.9, 10.4], "Close": [10.1, 10.6],
+                "Volume": [1_000_000.0, 1_200_000.0],   # 股
+                "Amount": [10_000.0, 12_000.0],          # 万元
+            }
+            return {"1d": {k: pd.DataFrame({s: v for s in stocks}, index=idx)
+                           for k, v in fields.items()}}
+
+    from core.chan import chan_data_service as svc
+    monkeypatch.setattr(svc, "TQData", StubTQ)
+    return StubTQ
+
+
+def _seed(cache_dir: Path, code: str, end_date: str, n: int = 80) -> None:
+    """写入一段收盘价递增的周末跳过日K，末根日期 = end_date。"""
+    dates = pd.bdate_range(end=end_date, periods=n)
+    price, rows = 10.0, []
+    for i, d in enumerate(dates):
+        price = round(price * 1.001, 3)
+        rows.append({"date": d.strftime("%Y-%m-%d"), "second": 0,
+                     "open": price, "high": price, "low": price, "close": price,
+                     "volume": 100.0, "amount": 100000.0, "pct_change": 0.1})
+    payload = {"code": code, "period": "day", "market": "A",
+               "saved_at": "2026-11-25T15:00:00", "rows": rows}
+    (cache_dir / f"A_{code}_day.json").write_text(
+        json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+
+# ---------------- 路由 ----------------
+
+def test_chan_data_routes_registered():
+    from core.api.chan import router
+    paths = {r.path for r in router.routes}
+    assert "/api/chan/data/refresh" in paths
+    assert "/api/chan/data/health" in paths
+    assert len(paths) == 19, "17 个既有路由 + data/refresh + data/health"
+
+
+# ---------------- refresh：平台 TQ 唯一通道 ----------------
+
+def test_refresh_appends_with_unit_conversion(cache_dir, fake_tq):
+    _seed(cache_dir, "000001", end_date="2026-11-25")
+    from core.chan import chan_data_service as svc
+
+    out = svc.refresh(codes=["000001"])
+    assert out["ok"] is True, out
+    row = [r for r in out["results"] if r["code"] == "000001"][0]
+    assert row["ok"] is True and row["added"] == 2, row
+
+    payload = json.loads(
+        (cache_dir / "A_000001_day.json").read_text(encoding="utf-8"))
+    assert payload["code"] == "000001" and payload["period"] == "day"
+    last = payload["rows"][-1]
+    assert last["date"] == "2026-11-27"
+    # 单位换算红线：TQ 股→手(÷100)、万元→元(×10000)
+    assert last["volume"] == pytest.approx(12_000.0)
+    assert last["amount"] == pytest.approx(120_000_000.0)
+    assert last["pct_change"] is not None
+    # 全序列日期严格递增且无重复
+    dates = [r["date"] for r in payload["rows"]]
+    assert dates == sorted(set(dates))
+
+
+def test_refresh_skips_when_already_latest(cache_dir, fake_tq):
+    _seed(cache_dir, "000001", end_date="2026-11-27")
+    from core.chan import chan_data_service as svc
+    out = svc.refresh(codes=["000001"])
+    row = [r for r in out["results"] if r["code"] == "000001"][0]
+    assert row["ok"] is True and row["added"] == 0
+    assert "已是最新" in row["msg"]
+
+
+def test_refresh_never_touches_http_port_or_fetch_tools(cache_dir, fake_tq, monkeypatch):
+    """连接器红线：可执行代码中禁 17709 端口、禁 urllib 外呼、禁 incremental_update
+    工具链、禁收费版 TdxAiData（docstring 中的红线描述不算）。"""
+    import ast
+    import urllib.request
+
+    from core.chan import chan_data_service as svc
+
+    def _no_http(*a, **k):
+        raise AssertionError("缠论取数禁止走 127.0.0.1:17709 HTTP 端口路径")
+
+    monkeypatch.setattr(urllib.request, "urlopen", _no_http)
+    _seed(cache_dir, "000001", end_date="2026-11-25")
+    tree = ast.parse(Path(svc.__file__).read_text(encoding="utf-8"))
+
+    doc_ids = set()
+    for node in ast.walk(tree):
+        if isinstance(node, (ast.Module, ast.FunctionDef,
+                             ast.AsyncFunctionDef, ast.ClassDef)):
+            body = node.body
+            if (body and isinstance(body[0], ast.Expr)
+                    and isinstance(body[0].value, ast.Constant)
+                    and isinstance(body[0].value.value, str)):
+                doc_ids.add(id(body[0].value))
+    code_strings = [n.value for n in ast.walk(tree)
+                    if isinstance(n, ast.Constant) and isinstance(n.value, str)
+                    and id(n) not in doc_ids]
+    assert all("17709" not in s for s in code_strings), "可执行代码引用 17709 端口"
+    assert all("TdxAiData" not in s for s in code_strings), "可执行代码引用收费版 API"
+
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            names = {a.name.split(".")[0] for a in node.names}
+            assert "urllib" not in names and "incremental_update" not in names
+        if isinstance(node, ast.ImportFrom) and node.module:
+            top = node.module.split(".")[0]
+            assert top not in ("urllib", "incremental_update")
+
+    assert svc.refresh(codes=["000001"])["ok"] is True
+
+
+def test_refresh_structured_reason_codes_on_tq_gate(cache_dir, monkeypatch):
+    """TQ 通道闸/超时/断连必须带结构化原因码，不抛裸异常。"""
+    from core.chan import chan_data_service as svc
+    from core.tq.gate import TdxTaskBlocked, TDXLockTimeout
+    from core.tq.utils import TDXConnectionError
+
+    cases = [
+        (TdxTaskBlocked("实盘优先", priority=2, reason="trading_window"),
+         "gate_blocked"),
+        (TDXLockTimeout("等待超时"), "timeout"),
+        (TDXConnectionError("通道不可用"), "channel_unavailable"),
+    ]
+    for exc, reason in cases:
+        class Boom:
+            def get_history_raw(self, *a, **k):
+                raise exc
+
+        monkeypatch.setattr(svc, "TQData", Boom)
+        out = svc.refresh(codes=["000001"])
+        assert out["ok"] is False
+        assert out["reason_code"] == reason
+        assert out["message"]
+
+
+def test_no_paid_tdx_api_reference_anywhere():
+    """收费版通达信（TdxAiData）全仓红线：main/core 与 vendored 包零引用。"""
+    from core.chan import chan_data_service as svc
+    from core.chan.adapter import vendor_path
+
+    roots = [
+        Path(svc.__file__).resolve().parents[1],   # main/core
+        Path(vendor_path()),                        # main/vendor/chan_v12
+    ]
+    for root in roots:
+        for p in root.rglob("*.py"):
+            if "tests" in p.parts:      # 守卫测试自身可以点名违禁项
+                continue
+            assert "TdxAiData" not in p.read_text(encoding="utf-8",
+                                                 errors="ignore"), \
+                f"发现收费版数据 API 引用: {p}"
+
+
+# ---------------- health：cache_guard 健康闸 ----------------
+
+def test_health_runs_cache_guard_and_reports_freshness(cache_dir, fake_tq, monkeypatch):
+    _seed(cache_dir, "000001", end_date="2026-11-25")
+    from core.chan import chan_data_service as svc
+
+    svc.refresh(codes=["000001"])
+
+    class Proc:
+        returncode, stdout, stderr = 0, "OK 000001", ""
+
+    captured = {}
+
+    def fake_run(argv, **kw):
+        captured["argv"] = argv
+        return Proc()
+
+    monkeypatch.setattr(svc.subprocess, "run", fake_run)
+    monkeypatch.setattr(svc, "expected_latest_trading_day",
+                        lambda: date(2026, 11, 27))
+    h = svc.health()
+    assert h["ok"] is True
+    assert h["target_date"] == "2026-11-27"
+    assert h["expected_date"] == "2026-11-27"
+    assert h["stale"] is False and h["stale_days"] == 0
+    assert h["guard_ok"] is True
+    assert "cache_guard.py" in " ".join(captured["argv"])
+
+
+def test_health_flags_stale_cache(cache_dir, fake_tq, monkeypatch):
+    _seed(cache_dir, "000001", end_date="2026-11-25")
+    from core.chan import chan_data_service as svc
+
+    class Proc:
+        returncode, stdout, stderr = 0, "OK", ""
+
+    monkeypatch.setattr(svc.subprocess, "run", lambda *a, **k: Proc())
+    monkeypatch.setattr(svc, "expected_latest_trading_day",
+                        lambda: date(2026, 11, 27))
+    h = svc.health()
+    assert h["target_date"] == "2026-11-25"
+    assert h["stale"] is True and h["stale_days"] == 2
+    assert h["ok"] is False
+
+
+# ---------------- rebuild：子进程隔离 ----------------
+
+def test_rebuild_review_runs_subprocess(monkeypatch, tmp_path):
+    """rebuild 必须以子进程跑 vendored main.py reconcile；进程内 import 是禁区。"""
+    from core.chan import chan_review_service as rs
+
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    (reports / "report_20261120.md").write_text(
+        "# 复盘 2026-11-20\n\n样例", encoding="utf-8")
+    monkeypatch.setattr(rs, "_reports_dir", lambda: reports)
+
+    captured = {}
+
+    class Proc:
+        returncode, stdout, stderr = 0, "reconcile done", ""
+
+    def fake_run(argv, **kw):
+        captured["argv"] = list(argv)
+        captured["cwd"] = kw.get("cwd")
+        return Proc()
+
+    monkeypatch.setattr(rs.subprocess, "run", fake_run)
+
+    import inspect
+    src = inspect.getsource(rs.rebuild_review)
+    assert "chan_module" not in src, "rebuild 禁止进程内 import vendored main"
+    assert "subprocess.run" in src
+
+    out = rs.rebuild_review("20261120")
+    assert out["status"] == "ok", out
+    assert "main.py" in captured["argv"] and "reconcile" in captured["argv"]
+    assert "--date" in captured["argv"] and "20261120" in captured["argv"]
+    assert captured["cwd"] == Path(rs.vendor_path())
+    assert "复盘 2026-11-20" in (out.get("markdown") or "")
+
+
+def test_rebuild_review_failure_keeps_error(monkeypatch, tmp_path):
+    from core.chan import chan_review_service as rs
+
+    reports = tmp_path / "reports"
+    reports.mkdir()
+    monkeypatch.setattr(rs, "_reports_dir", lambda: reports)
+
+    class Proc:
+        returncode, stdout, stderr = 1, "", "boom: cache_guard failed"
+
+    monkeypatch.setattr(rs.subprocess, "run", lambda *a, **k: Proc())
+    out = rs.rebuild_review("20261120")
+    assert out["status"] == "failed"
+    assert "cache_guard" in out["error"]
+
+
+def test_rebuild_review_rejects_bad_date():
+    from core.chan import chan_review_service as rs
+    out = rs.rebuild_review("2026-1-1x")
+    assert out["status"] == "failed" and "YYYYMMDD" in out["error"]
+
+
+# ---------------- W-MON 周标签修复（缺口④） ----------------
+
+def test_week_resample_labels_friday():
+    """周线标签必须落在当周周五（原 W-MON 把本周标到下周一）。"""
+    from core.chan.adapter import chan_module
+    tdx = chan_module("data.tdx_client")
+    idx = pd.to_datetime(["2026-11-23", "2026-11-24", "2026-11-25",
+                          "2026-11-26", "2026-11-27"])
+    df = pd.DataFrame({"open": [1.0] * 5, "high": [1.0] * 5, "low": [1.0] * 5,
+                       "close": [1.0, 2.0, 3.0, 4.0, 5.0],
+                       "volume": [100.0] * 5, "amount": [1000.0] * 5}, index=idx)
+    wk = tdx.resample_week(df.reset_index(drop=False).rename(columns={"index": "date"}))
+    assert list(wk["date"]) == ["2026-11-27"], wk["date"].tolist()
+    assert wk["close"].iloc[0] == 5.0

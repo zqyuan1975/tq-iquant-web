@@ -1,0 +1,547 @@
+"""在独立子进程中运行 vendored 回测引擎。
+
+为什么不直接 import：vendored 使用顶层包名 ``core`` / ``data`` / ``strategy``，
+与平台 ``core`` 包同名。平台进程一旦加载 ``core.chan``，sys.modules 中 ``core``
+已固定为平台包，vendored 的 ``from core.indicators import ...`` 必然解析失败。
+子进程以 vendored 根目录为 cwd、干净 sys.path 启动，彻底隔离命名空间。
+
+纪律数值仍来自 vendored FROZEN_V12（单一事实源），本模块不含任何纪律数字。
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+from typing import Any, Dict, List, Optional
+
+from .adapter import vendor_path
+
+_RUNNER = """\
+import json, os, sys
+root = sys.argv[1]
+inp = sys.argv[2]
+os.chdir(root)
+sys.path.insert(0, root)
+cfg = json.load(open(inp, encoding="utf-8"))
+import pandas as pd
+from data.tdx_client import set_asof_date
+from backtest.backtest_engine import run_backtest
+set_asof_date(cfg.get("asof"))
+dfs = {}
+for code, rows in cfg["dfs"].items():
+    dfs[code] = pd.DataFrame(rows)
+result = run_backtest(dfs)
+set_asof_date(None)
+out = {
+    "stats": result.get("stats") or {},
+    "trades": result.get("trades") or [],
+    "skipped": result.get("skipped") or [],
+    "notes": result.get("notes") or [],
+    "n_symbols": result.get("n_symbols", 0),
+}
+json.dump(out, open(cfg["out"], "w", encoding="utf-8"), ensure_ascii=False, default=str)
+"""
+
+
+_SIGNAL_RUNNER = """\
+import json, os, sys
+root = sys.argv[1]
+inp = sys.argv[2]
+os.chdir(root)
+sys.path.insert(0, root)
+cfg = json.load(open(inp, encoding="utf-8"))
+
+from data.tdx_client import set_asof_date, load_kline_cache, market_name_of
+from core.indicators import calc_ma_score
+
+# 个股真实名称来自 TQ 股票列表缓存（state/name_map.json 的 names 段）；
+# market_name_of 只返回板块标签（主板/创业板/科创板），不能当个股名用。
+try:
+    import json as _json
+    _NAME_MAP = (_json.load(open(os.path.join(root, "state", "name_map.json"),
+                                  encoding="utf-8")) or {}).get("names") or {}
+except Exception:
+    _NAME_MAP = {}
+
+def _stock_name(code):
+    return _NAME_MAP.get(str(code).zfill(6)) or market_name_of(code)
+
+from core.wyckoff import spring_signal, st_signal, effort_result, sos_signal
+from strategy.buy_points import analyze_buy_signals
+
+def num(x):
+    try:
+        return float(x) if x is not None else None
+    except (TypeError, ValueError):
+        return None
+
+set_asof_date(cfg.get("asof"))
+rows = []
+for code in cfg["codes"]:
+    try:
+        df = load_kline_cache(code, "day")
+        if df is None or len(df) < 30:
+            continue
+        buy = analyze_buy_signals(df, None, None) or {}
+        rec = buy.get("recommendation") or {}
+        sp = bool(spring_signal(df).get("detected"))
+        st = bool(st_signal(df).get("detected"))
+        er = bool(effort_result(df).get("accumulate"))
+        sos = bool(sos_signal(df).get("detected"))
+        score = sum([sp, st, er, sos])
+        ma = calc_ma_score(df["close"]) or {}
+        last = df.iloc[-1]
+        rows.append({
+            "code": code,
+            "name": _stock_name(code),
+            "date": str(last.get("date", ""))[:10],
+            "close": num(last.get("close")),
+            "volume": num(last.get("volume")),
+            "ma_score": num(ma.get("score")),
+            "ma_level": ma.get("level"),
+            "wyckoff_score": score,
+            "wyckoff_passed": score >= 2,
+            "wyckoff_detail": {"spring": sp, "st": st, "effort": er, "sos": sos},
+            "buy_action": rec.get("action"),
+            "buy_signal": rec.get("type"),
+            "entry_price": num(rec.get("entry_price")),
+            "stop_loss": num(rec.get("stop_loss")),
+            "position_pct": num(rec.get("position_pct")),
+            "buy_reason": rec.get("reason"),
+        })
+    except Exception:
+        continue
+set_asof_date(None)
+json.dump({"rows": rows}, open(cfg["out"], "w", encoding="utf-8"),
+          ensure_ascii=False, default=str)
+"""
+
+
+_DISCIPLINE_RUNNER = """\
+import json, os, sys, re
+root = sys.argv[1]
+inp = sys.argv[2]
+os.chdir(root)
+sys.path.insert(0, root)
+cfg = json.load(open(inp, encoding="utf-8"))
+
+import pandas as pd
+import strategy.risk as _risk
+from strategy.discipline_config import D, IRON_RULES
+from data.tdx_client import load_kline_cache, set_asof_date
+
+
+def _market_snapshot(trade_date, payload):
+    \"\"\"大盘总仓位自动取数（PIT）：上证日线缓存 → vendored D.position_cap_by_price。
+
+    与 vendored strategy.risk.assess_market 的判定入口完全一致（该函数本身也是
+    调 D.position_cap_by_price），不复制任何阈值。优先级：调用方显式数值 > 缓存
+    自动取数。缓存缺失返回 ok=False，绝不用“震荡 20%”兜底放行。
+    \"\"\"
+    idx_close = payload.get("index_close")
+    idx_ma20 = payload.get("index_ma20")
+    chg = payload.get("index_change_pct")
+    auto = idx_close is None
+    if auto:
+        set_asof_date(trade_date)
+        try:
+            idx = load_kline_cache("000001", "day", market="INDEX")
+            if idx is None or len(idx) < 2:
+                idx = load_kline_cache("000001", "day")
+        finally:
+            set_asof_date(None)
+        if idx is None or len(idx) < 2:
+            return {"ok": False, "error": "缺少 index_close，且 vendored 上证日线缓存不足 2 根",
+                    "state": "未提供", "cap": 0.0, "source": "none"}
+        from core.indicators import ma
+        idx_close = float(idx["close"].iloc[-1])
+        idx_ma20 = float(ma(idx["close"], 20).iloc[-1]) if len(idx) >= 20 else None
+        chg = (idx_close / float(idx["close"].iloc[-2]) - 1) * 100
+    if chg is not None:
+        chg = float(chg)
+        if abs(chg) > 1.0:      # 百分点（如 -3.5）→ 比例，供 D 判定
+            chg = chg / 100.0
+    state, cap = D.position_cap_by_price(float(idx_close), idx_ma20, None, chg)
+    return {
+        "ok": True, "source": "auto" if auto else "payload",
+        "index_close": float(idx_close), "index_ma20": idx_ma20,
+        "index_change_pct": chg, "state": state, "cap": float(cap),
+    }
+
+
+def _buy_window():
+    \"\"\"买入时段从 vendored 铁律文本解析（唯一事实源），不硬编码 14:30/14:50。\"\"\"
+    for rule in IRON_RULES:
+        if "买入只在" not in rule:
+            continue
+        m = re.search(r"(\\d{1,2}):(\\d{2})\\s*[-~至 —]\\s*(\\d{1,2}):(\\d{2})", rule)
+        if m:
+            return (int(m.group(1)), int(m.group(2))), (int(m.group(3)), int(m.group(4))), rule
+    return None
+
+
+def _check_time_window(signal_type, now_iso):
+    \"\"\"买入时段闸：仅 OPEN/ADD 受限；卖出/止损是无条件铁律，不受时段限制。\"\"\"
+    out = {"required": str(signal_type or "").upper() in ("OPEN", "ADD"),
+           "ok": True, "rule": None, "now": now_iso}
+    w = _buy_window()
+    out["rule"] = w[2] if w else None
+    if not out["required"] or not w:
+        return out
+    if not now_iso:
+        out.update(ok=False, reason="买入需要下单时刻 now_iso 做时段校验，未提供")
+        return out
+    from datetime import datetime
+    try:
+        dt = datetime.fromisoformat(str(now_iso).replace("Z", "+00:00"))
+        mins = dt.hour * 60 + dt.minute
+        lo = w[0][0] * 60 + w[0][1]
+        hi = w[1][0] * 60 + w[1][1]
+    except (ValueError, TypeError):
+        out.update(ok=False, reason="now_iso 格式非法，无法校验买入时段")
+        return out
+    in_window = lo <= mins < hi
+    out.update(window=f"{w[0][0]:02d}:{w[0][1]:02d}-{w[1][0]:02d}:{w[1][1]:02d}",
+               ok=in_window)
+    if not in_window:
+        out["reason"] = f"当前 {dt:%H:%M} 不在买入时段 {out['window']}"
+    return out
+
+# 频率闸必须按命令单交易日判定（PIT 语义），不能用系统日期。
+# vendored 的 check_trade_frequency 内部 `week_start.date()` 在 date - Timedelta
+# 得到的 date 对象上不可用（既有缺陷），且它硬编码 date.today()。隔离层按
+# D.frequency 的同一批阈值重算，不复制任何纪律数字；其余闸仍调 vendored 原函数。
+def _day(s):
+    if not s:
+        return None
+    try:
+        return pd.Timestamp(str(s).replace("/", "-")[:10]).date()
+    except (ValueError, TypeError):
+        return None
+
+def _check_frequency(trades, trade_date):
+    out, F = {"ok": True, "violations": []}, D.frequency
+    today = pd.Timestamp(trade_date).date()
+    week_start = today - pd.Timedelta(days=today.weekday())
+    buys = [t for t in trades if t.get("type") == "buy"]
+    stops = [t for t in trades if t.get("type") == "stop"]
+
+    week_buys = [t for t in buys if _day(t.get("date")) and _day(t.get("date")) >= week_start]
+    if len(week_buys) > F["max_per_week"]:
+        out["violations"].append(f"本周买入{len(week_buys)}次>{F['max_per_week']}次")
+    month_buys = [t for t in buys if _day(t.get("date")) and _day(t.get("date")).month == today.month]
+    if len(month_buys) > F["max_per_month"]:
+        out["violations"].append(f"本月买入{len(month_buys)}次>{F['max_per_month']}次")
+    today_buys = [t for t in buys if _day(t.get("date")) == today]
+    if len(today_buys) > F["max_new_per_day"]:
+        out["violations"].append(
+            f"今日买入{len(today_buys)}只>{F['max_new_per_day']}只"
+            f"（合计≤{F['max_new_per_day_pct']*100:.0f}%）")
+
+    need = F["stop_streak_pause"]
+    if len(stops) >= need:
+        recent = sorted(stops, key=lambda t: str(t.get("date", "")), reverse=True)[:need]
+        d0 = _day(recent[0].get("date"))
+        if d0 and (today - d0).days <= F["stop_streak_days"]:
+            out["violations"].append(
+                f"连续{need}笔止损，{F['stop_streak_days']}个交易日内暂停交易")
+    week_stops = [t for t in stops if _day(t.get("date")) and _day(t.get("date")) >= week_start]
+    if len(week_stops) >= F["week_stop_pause"]:
+        out["violations"].append(
+            f"单周止损{len(week_stops)}次≥{F['week_stop_pause']}次，当周停止新开仓")
+    out["ok"] = not out["violations"]
+    return out
+
+trades = cfg.get("trades") or []
+freq = _check_frequency(trades, cfg["trade_date"])
+dd = _risk.check_drawdown(
+    cfg.get("equity_curve") or [],
+    monthly_dd=float(cfg.get("monthly_dd") or 0),
+    yearly_dd=float(cfg.get("yearly_dd") or 0),
+)
+
+entry = float(cfg["entry_price"])
+stop = float(cfg["stop_price"])
+atr = float(cfg["atr"])
+atr_pct = atr / entry if entry > 0 else 1.0
+tier = D.tier_of(atr_pct)
+clipped_stop = D.clip_stop(entry, stop, atr)
+stop_pct = (entry - clipped_stop) / entry if entry > 0 else 1.0
+pos_ratio = D.position_by_tier(atr_pct)
+trade_risk = pos_ratio * max(stop_pct, 0.0)
+
+# 大盘仓位上限：显式数值 > 上证缓存自动取数（PIT）> 文字状态；全无则拒绝。
+# 自动取数失败一律 cap=0，绝不假设震荡放行。
+mkt = {"ok": False, "error": "未提供大盘数据", "state": "未提供", "cap": 0.0,
+       "source": "none"}
+if cfg.get("index_close") is not None or not cfg.get("market_state"):
+    mkt = _market_snapshot(cfg["trade_date"], cfg)
+if not mkt["ok"] and cfg.get("market_state"):
+    # 调用方只给文字状态时，仍走 vendored 的 D.position_cap，不本地硬编码。
+    mkt = {"ok": True, "state": cfg["market_state"],
+           "cap": float(D.position_cap(cfg["market_state"])), "source": "payload_text"}
+market_state, cap = mkt["state"], float(mkt["cap"])
+
+# 买入时段闸：仅 OPEN/ADD，时段从 vendored 铁律文本解析。
+time_gate = _check_time_window(cfg.get("signal_type"), cfg.get("now_iso"))
+
+violations = []
+if not freq["ok"]:
+    violations.extend(freq["violations"])
+if not dd["ok"]:
+    violations.extend(dd["violations"])
+if not mkt["ok"]:
+    violations.append(f"大盘数据不可用：{mkt.get('error')}，禁止开新仓")
+if not time_gate["ok"]:
+    violations.append(time_gate.get("reason") or "买入时段校验未通过")
+if pos_ratio <= 0:
+    violations.append(f"ATR{atr_pct*100:.2f}% 落入{tier['name']}档（不做），仓位为 0")
+if cap <= 0:
+    violations.append(f"大盘状态 {market_state} 仓位上限 0%，禁止开新仓")
+elif pos_ratio > cap + 1e-9:
+    violations.append(f"单票仓位{pos_ratio*100:.2f}% > 大盘{market_state}上限{cap*100:.0f}%")
+if trade_risk > D.risk_per_trade + 1e-9:
+    violations.append(f"单笔风险{trade_risk*100:.3f}% > {D.risk_per_trade*100:.1f}%")
+if cfg.get("account") is None or float(cfg["account"].get("total_asset") or 0) <= 0:
+    violations.append("账户总资产缺失或≤0，无法计算数量")
+
+total_asset = float((cfg.get("account") or {}).get("total_asset") or 0)
+raw_qty = total_asset * min(pos_ratio, cap) / entry if entry > 0 else 0
+# A 股 100 股整数倍；不足 100 股直接拒绝，绝不兜底成 100 股造成超仓。
+qty = int(raw_qty // 100 * 100)
+if qty < 100:
+    violations.append(
+        f"按 v1.2 仓位计算可买 {raw_qty:.1f} 股，不足 100 股最小单位（拒绝兜底下单）")
+
+caps_check = _risk.risk_caps_check([{
+    "code": cfg["code"],
+    "position_pct": pos_ratio,
+    "stop_pct": stop_pct,
+}])
+
+out = {
+    "ok": not violations,
+    "violations": violations,
+    "frequency": freq,
+    "drawdown": dd,
+    "risk_caps": caps_check,
+    "time_window": time_gate,
+    "market": mkt,
+    "computed": {
+        "discipline_version": D.version,
+        "atr_pct": round(atr_pct, 6),
+        "tier": tier["name"],
+        "stop_cap": tier["stop_cap"],
+        "clipped_stop": clipped_stop,
+        "stop_pct": round(stop_pct, 6),
+        "position_ratio": round(pos_ratio, 6),
+        "market_state": market_state,
+        "market_source": mkt.get("source"),
+        "market_cap": round(cap, 6),
+        "trade_risk": round(trade_risk, 6),
+        "risk_per_trade": D.risk_per_trade,
+        "total_asset": total_asset,
+        "entry_price": entry,
+        "raw_qty": round(raw_qty, 2),
+        "quantity": qty,
+        "lot_size": 100,
+    },
+    "iron_rules": _risk.iron_rules_check().get("items", []),
+}
+json.dump(out, open(cfg["out"], "w", encoding="utf-8"), ensure_ascii=False, default=str)
+"""
+
+
+_HOLDINGS_RUNNER = """\
+import json, os, sys
+root = sys.argv[1]
+inp = sys.argv[2]
+os.chdir(root)
+sys.path.insert(0, root)
+cfg = json.load(open(inp, encoding="utf-8"))
+
+import pandas as pd
+from data.tdx_client import load_kline_cache, set_asof_date, ensure_week_from_day
+from strategy.holdings import (
+    check_stop_loss, check_take_profit, check_hold, check_caution, update_stop_line,
+)
+
+set_asof_date(cfg.get("asof"))
+
+def _index_day():
+    df = load_kline_cache("000001", "day", market="INDEX")
+    if df is None or len(df) < 2:
+        df = load_kline_cache("000001", "day")
+    return df
+
+idx = _index_day()
+market_drop = 0.0
+if idx is not None and len(idx) >= 2:
+    market_drop = -(float(idx["close"].iloc[-1]) / float(idx["close"].iloc[-2]) - 1)
+
+rows = []
+for pos in cfg["positions"]:
+    code = str(pos.get("code", "")).zfill(6)
+    dfd = load_kline_cache(code, "day")
+    if dfd is None or len(dfd) < 30:
+        rows.append({**pos, "signal": "数据不足", "action": "检查数据", "detail": ""})
+        continue
+    dfw = load_kline_cache(code, "week")
+    if dfw is None or len(dfw) < 15:
+        dfw = ensure_week_from_day(code)
+    df30 = load_kline_cache(code, "min30")
+
+    item = {
+        "code": code,
+        "entry_price": float(pos.get("entry_price") or 0),
+        "entry_date": str(pos.get("entry_date") or "")[:10],
+        "initial_stop": float(pos.get("initial_stop") or 0),
+        "buy_low": float(pos.get("buy_low") or 0),
+        "buy_type": pos.get("buy_type") or "",
+        "tp_stage": int(pos.get("tp_stage") or 0),
+        "stop_line": float(pos.get("stop_line") or 0),
+        "risk_flags": pos.get("risk_flags") or [],
+        "stop_pct": pos.get("stop_pct"),
+    }
+    cur = float(dfd["close"].iloc[-1])
+    pnl = (cur / item["entry_price"] - 1) if item["entry_price"] > 0 else 0.0
+
+    # 顺序与 vendored main.py::monitor_holdings 完全一致：止损 → 止盈 → 警惕 → 持有
+    sl = check_stop_loss(item, dfd, dfw, market_drop=market_drop, df30=df30, index_df=idx)
+    if sl.get("stop"):
+        if sl.get("executable", True):
+            action, detail = "立即清仓", sl["reason"]
+        else:
+            action = "次日开盘清仓（%s）" % sl.get("block", "")
+            detail = sl["reason"] + "；" + str(sl.get("block", ""))
+        rows.append({**pos, "price": cur, "pnl": pnl, "signal": "止损", "action": action,
+                     "detail": detail, "stop_type": sl.get("type", ""),
+                     "executable": sl.get("executable", True),
+                     "checks": sl.get("checks") or []})
+        continue
+
+    tp = check_take_profit(item, dfd)
+    if tp.get("executed"):
+        actions = {"partial": "减仓50%", "partial_2": "再减30%", "full_clear": "清仓止盈"}
+        rows.append({**pos, "price": cur, "pnl": pnl, "signal": "止盈",
+                     "action": actions.get(tp["action"], "操作"), "detail": tp["detail"],
+                     "tp_stage": tp.get("stage", item["tp_stage"]),
+                     "r_mult": tp.get("r_mult")})
+        continue
+
+    ca = check_caution(dfd)
+    if ca.get("caution"):
+        rows.append({**pos, "price": cur, "pnl": pnl, "signal": "警惕",
+                     "action": "减仓50%", "detail": ca["detail"]})
+        continue
+
+    hd = check_hold(dfd, dfw)
+    if hd.get("hold"):
+        line = update_stop_line(item, dfd)
+        rows.append({**pos, "price": cur, "pnl": pnl, "signal": "持有",
+                     "action": "继续持有",
+                     "detail": "; ".join(hd.get("warnings", [])) or "趋势与量能健康",
+                     "stop_line": line})
+    else:
+        rows.append({**pos, "price": cur, "pnl": pnl, "signal": "持有条件破坏",
+                     "action": "关注",
+                     "detail": "; ".join(hd.get("warnings", []))})
+
+set_asof_date(None)
+json.dump({"rows": rows, "asof": cfg.get("asof"),
+           "market_drop": market_drop}, open(cfg["out"], "w", encoding="utf-8"),
+          ensure_ascii=False, default=str)
+"""
+
+
+def run_holdings(positions: List[Dict[str, Any]], asof: Optional[str] = None) -> Dict[str, Any]:
+    """在干净子进程中按 vendored 持仓判据评估独立线持仓。"""
+    root = vendor_path()
+    with tempfile.TemporaryDirectory() as td:
+        inp = os.path.join(td, "input.json")
+        out = os.path.join(td, "output.json")
+        payload = {"positions": positions, "asof": asof, "out": out}
+        Path(inp).write_text(
+            json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, "-c", _HOLDINGS_RUNNER, root, inp],
+            cwd=root, capture_output=True, text=True, timeout=600,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"vendored 持仓判定失败：{proc.stderr[-2000:] or proc.stdout[-2000:]}")
+        return json.loads(Path(out).read_text(encoding="utf-8"))
+
+
+def run_discipline(cfg: Dict[str, Any]) -> Dict[str, Any]:
+    """在干净子进程中按 vendored v1.2 纪律计算闸结果与命令单数量。"""
+    root = vendor_path()
+    with tempfile.TemporaryDirectory() as td:
+        inp = os.path.join(td, "input.json")
+        out = os.path.join(td, "output.json")
+        payload = dict(cfg)
+        payload["out"] = out
+        Path(inp).write_text(
+            json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, "-c", _DISCIPLINE_RUNNER, root, inp],
+            cwd=root, capture_output=True, text=True, timeout=120,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"vendored 纪律计算失败：{proc.stderr[-2000:] or proc.stdout[-2000:]}")
+        return json.loads(Path(out).read_text(encoding="utf-8"))
+
+
+def run_signals(codes: List[str], asof: str) -> Dict[str, Any]:
+    """在干净子进程中跑 vendored 的买点 / 威科夫 / 均线三套判据。
+
+    口径与技能三步法一致：买点取 ``analyze_buy_signals`` 的 recommendation，
+    威科夫四项（Spring/ST/努力无结果/SOS）各 1 分、≥2 通过，均线取 8 条斐波那契评分。
+    """
+    root = vendor_path()
+    with tempfile.TemporaryDirectory() as td:
+        inp = os.path.join(td, "input.json")
+        out = os.path.join(td, "output.json")
+        Path(inp).write_text(
+            json.dumps({"codes": codes, "asof": asof, "out": out}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", _SIGNAL_RUNNER, root, inp],
+            cwd=root, capture_output=True, text=True, timeout=600,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"vendored 信号计算失败：{proc.stderr[-2000:] or proc.stdout[-2000:]}")
+        return json.loads(Path(out).read_text(encoding="utf-8"))
+
+
+def run_engine(dfs: Dict[str, Any], asof: Optional[str] = None) -> Dict[str, Any]:
+    """在干净子进程中跑 vendored run_backtest，返回 JSON 结果。"""
+    root = vendor_path()
+    with tempfile.TemporaryDirectory() as td:
+        inp = os.path.join(td, "input.json")
+        out = os.path.join(td, "output.json")
+        payload = {
+            "asof": asof,
+            "dfs": {code: df.to_dict(orient="records") for code, df in dfs.items()},
+            "out": out,
+        }
+        # default=str 把 pandas Timestamp/date 转 ISO 字符串；子进程构造 DataFrame
+        # 后 buy_points 用 pd.to_datetime 兼容字符串日期。
+        Path(inp).write_text(json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8")
+        # 用平台解释器的绝对路径（.venv 或系统 Python），保证 pandas 版本一致
+        exe = sys.executable
+        proc = subprocess.run(
+            [exe, "-c", _RUNNER, root, inp],
+            cwd=root,
+            capture_output=True,
+            text=True,
+            timeout=600,
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(f"vendored 回测引擎失败：{proc.stderr[-2000:] or proc.stdout[-2000:]}")
+        return json.loads(Path(out).read_text(encoding="utf-8"))

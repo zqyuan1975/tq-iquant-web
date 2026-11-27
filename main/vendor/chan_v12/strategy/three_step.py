@@ -1,0 +1,336 @@
+"""
+选股三步法 — V1.0手册/复盘示例模式
+====================================
+第一步：缠论结构初筛（构建备选池）——日线一买/二买/类二买结构
+第二步：威科夫背景验证评分卡——Spring/二次测试/努力无结果/SOS 四项各1分，≥2分通过
+第三步：均线强弱评分——8条斐波那契均线，≥5分保留
+→ 综合排序生成核心自选池（前3） + 备选（4-5）
+
+复用现有引擎：core/chan.py（缠论）、core/wyckoff.py（威科夫）、core/indicators.py（均线评分）。
+"""
+from typing import Dict, List, Any, Optional
+
+import pandas as pd
+
+from core.indicators import macd, macd_bottom_divergence, macd_top_divergence, calc_ma_score
+from core.chan import find_bi, find_zhongshu, classify_buy_points
+from core.wyckoff import spring_signal, st_signal, sos_signal, effort_result, analyze_wyckoff
+from data.tdx_client import load_kline_cache, market_name_of, ensure_week_from_day
+
+
+# ============================================================
+# 第一步：缠论结构初筛
+# ============================================================
+
+def _classify_one(code: str, df: pd.DataFrame) -> Dict[str, Any]:
+    """对单只股票做缠论买卖点分类，返回结构化结果"""
+    m = macd(df["close"])
+    bi_list = find_bi(df)
+    zs_list = find_zhongshu(bi_list)
+    div = {"bottom": macd_bottom_divergence(df["close"], m),
+           "top": macd_top_divergence(df["close"], m)}
+    bp = classify_buy_points(df, bi_list, zs_list, m, div)
+
+    # 确定买点类型
+    buy_type = ""
+    if bp.get("buy_2") and bp["buy_2"].get("detected"):
+        buy_type = "二买"
+    elif bp.get("buy_2class") and bp["buy_2class"].get("detected"):
+        buy_type = "类二买"
+    elif bp.get("buy_1") and bp["buy_1"].get("detected"):
+        buy_type = "一买"
+    elif bp.get("buy_3") and bp["buy_3"].get("detected"):
+        buy_type = "三买"
+
+    # 结构特征摘要
+    features = []
+    if buy_type:
+        key = {"一买": "buy_1", "二买": "buy_2", "类二买": "buy_2class", "三买": "buy_3"}[buy_type]
+        features.append(bp[key].get("reason", ""))
+    if div.get("bottom"):
+        features.append("MACD底背驰")
+    if zs_list:
+        zs = zs_list[-1]
+        features.append(f"中枢[{zs['zd']:.2f}-{zs['zg']:.2f}]")
+    if not buy_type:
+        features.append(bp.get("chan_status", "无明确买卖点"))
+
+    return {
+        "code": code, "buy_type": buy_type,
+        "chan_status": bp.get("chan_status", ""),
+        "bi_count": len(bi_list), "zhongshu_count": len(zs_list),
+        "latest_fractal": bp.get("latest_fractal", ""),
+        "features": "; ".join(features),
+        "sell_points": {k: v for k, v in bp.items() if k.startswith("sell") and isinstance(v, dict) and v.get("detected")},
+    }
+
+
+def step1_chan_screen(codes: List[str], min_bars: int = 60) -> Dict[str, Dict[str, Any]]:
+    """
+    第一步：缠论结构初筛。
+    对候选池逐只判断缠论买点，返回 {code: chan_result}。
+    只要出现 一买/二买/类二买/三买 任一结构即纳入备选池。
+    """
+    result = {}
+    for code in codes:
+        code = str(code).zfill(6)
+        df = load_kline_cache(code, "day")
+        if df is None or len(df) < min_bars:
+            continue
+        try:
+            r = _classify_one(code, df)
+            result[code] = r
+        except Exception:
+            continue
+    return result
+
+
+# ============================================================
+# 第二步：威科夫背景验证评分卡
+# ============================================================
+
+def step2_wyckoff_scorecard(codes: List[str], min_bars: int = 30) -> Dict[str, Dict[str, Any]]:
+    """
+    第二步：威科夫评分卡。
+    四项信号各计1分（≥2分通过）：
+      ① Spring（假跌破收回）  ② 二次测试缩量(ST)  ③ 努力无结果  ④ SOS（放量上攻）
+    返回 {code: {spring, st, effort, sos, score, passed}}
+    """
+    result = {}
+    for code in codes:
+        code = str(code).zfill(6)
+        df = load_kline_cache(code, "day")
+        if df is None or len(df) < min_bars:
+            continue
+        sp = spring_signal(df).get("detected", False)
+        st = st_signal(df).get("detected", False)
+        er = effort_result(df).get("accumulate", False)  # 缩量不跌→吸筹
+        sos = sos_signal(df).get("detected", False)
+        score = sum([sp, st, er, sos])
+        result[code] = {
+            "spring": sp, "st": st, "effort": er, "sos": sos,
+            "score": score, "passed": score >= 2,
+        }
+    return result
+
+
+# ============================================================
+# 第三步：均线强弱评分
+# ============================================================
+
+def step3_ma_score(codes: List[str], min_bars: int = 20) -> Dict[str, Dict[str, Any]]:
+    """
+    第三步：8条斐波那契均线强弱评分（≥5分保留）。
+    返回 {code: calc_ma_score 结果 + operable}
+    """
+    result = {}
+    for code in codes:
+        code = str(code).zfill(6)
+        df = load_kline_cache(code, "day")
+        if df is None or len(df) < min_bars:
+            continue
+        try:
+            result[code] = calc_ma_score(df["close"])
+        except Exception:
+            continue
+    return result
+
+
+# ============================================================
+# 三步法汇总：生成核心自选池
+# ============================================================
+
+def run_three_step(codes: List[str], name_map: Optional[Dict[str, str]] = None,
+                   top_n: int = 3) -> Dict[str, Any]:
+    """
+    完整三步法执行：
+      ① 缠论初筛 → 备选池
+      ② 威科夫评分卡（≥2分通过）
+      ③ 均线评分（≥5分保留）
+    综合排序（威科夫分 + 均线分）→ 核心自选池（前top_n） + 备选池（其余通过者）
+    返回结构化结果供报告使用。
+    """
+    name_map = name_map or {}
+
+    # ① 缠论初筛
+    chan_screen = step1_chan_screen(codes)
+    # 为 step1 结果补全 name/market（name_map 优先，否则查行情缓存）
+    from data.tdx_client import load_quote_cache
+    for code, r in chan_screen.items():
+        nm = name_map.get(code)
+        if not nm:
+            q = load_quote_cache(code)
+            nm = q.get("name") if q else ""
+            if nm:
+                name_map[code] = nm
+        r["name"] = nm or code
+        r["market"] = market_name_of(code)
+    candidate_codes = list(chan_screen.keys())
+    if not candidate_codes:
+        return {"step1": {}, "step2": {}, "step3": {}, "core_pool": [], "backup_pool": [],
+                "notes": ["无标的通过缠论结构初筛"]}
+
+    # ② 威科夫评分卡
+    wyckoff_scores = step2_wyckoff_scorecard(candidate_codes)
+
+    # ③ 均线评分
+    ma_scores = step3_ma_score(candidate_codes)
+
+    # 综合：威科夫≥2分 + 均线≥5分 → 核心池
+    passed = []
+    for code in candidate_codes:
+        wy = wyckoff_scores.get(code, {"score": 0, "passed": False})
+        ma = ma_scores.get(code, {"score": 0, "operable": False, "level": ""})
+        chan = chan_screen.get(code, {})
+        if wy.get("passed") and ma.get("operable"):
+            passed.append({
+                "code": code,
+                "name": name_map.get(code, code),
+                "market": market_name_of(code),
+                "buy_type": chan.get("buy_type", ""),
+                "chan_status": chan.get("chan_status", ""),
+                "features": chan.get("features", ""),
+                "wyckoff_score": wy.get("score", 0),
+                "ma_score": ma.get("score", 0),
+                "ma_level": ma.get("level", ""),
+                "total_score": wy.get("score", 0) * 2 + ma.get("score", 0),  # 综合推荐度
+                "wyckoff_detail": {
+                    "spring": wy.get("spring"), "st": wy.get("st"),
+                    "effort": wy.get("effort"), "sos": wy.get("sos"),
+                },
+            })
+
+    # 综合排序（威科夫分优先，其次均线分）
+    passed.sort(key=lambda x: (x["total_score"], x["wyckoff_score"]), reverse=True)
+    core_pool = passed[:top_n]
+    backup_pool = passed[top_n:] if len(passed) > top_n else []
+
+    # 核心池不足时：宁缺毋滥，不降级塞入未达标标的（示例模式"宁错过不做过"）
+    # 仅将"威科夫≥2分 或 均线≥5分"的半达标者放入补充自选池（第六节）
+    half_passed = []
+    if len(core_pool) < top_n:
+        for code in candidate_codes:
+            if code in [p["code"] for p in passed]:
+                continue
+            wy = wyckoff_scores.get(code, {"score": 0, "passed": False})
+            ma = ma_scores.get(code, {"score": 0, "operable": False, "level": ""})
+            chan = chan_screen.get(code, {})
+            if wy.get("passed") or ma.get("operable"):
+                half_passed.append({
+                    "code": code, "name": name_map.get(code, code),
+                    "market": market_name_of(code),
+                    "buy_type": chan.get("buy_type", ""),
+                    "chan_status": chan.get("chan_status", ""),
+                    "features": chan.get("features", ""),
+                    "wyckoff_score": wy.get("score", 0),
+                    "ma_score": ma.get("score", 0),
+                    "ma_level": ma.get("level", ""),
+                    "total_score": wy.get("score", 0) * 2 + ma.get("score", 0),
+                    "wyckoff_detail": {"spring": wy.get("spring"), "st": wy.get("st"),
+                                       "effort": wy.get("effort"), "sos": wy.get("sos")},
+                })
+        half_passed.sort(key=lambda x: (x["total_score"], x["wyckoff_score"]), reverse=True)
+        backup_pool = half_passed  # 半达标者全部进补充池
+
+    return {
+        "step1": chan_screen,
+        "step2": wyckoff_scores,
+        "step3": ma_scores,
+        "core_pool": core_pool,
+        "backup_pool": backup_pool,
+        "notes": [],
+    }
+
+
+# ============================================================
+# 大盘双视角分析（缠论 + 威科夫）
+# ============================================================
+
+def analyze_index_dual(index_df: pd.DataFrame, index_week: Optional[pd.DataFrame] = None) -> Dict[str, Any]:
+    """
+    大盘环境双视角分析（示例模式第一节）：
+      缠论视角：日线向上/向下笔、关键结构位置、突破点位
+      威科夫视角：趋势阶段、量价节奏（放量上涨/回调缩量）
+    返回: {chan_view, wyckoff_view, state, position_limit, strategy}
+    """
+    from core.indicators import ma, vol_ma
+    from core.wyckoff import analyze_wyckoff
+    from strategy.discipline_config import D
+
+    out = {"chan_view": "", "wyckoff_view": "", "state": "震荡",
+           "position_limit": D.position_cap("震荡"), "strategy": "仅做高确定性二买", "key_levels": {}}
+
+    if index_df is None or len(index_df) < 30:
+        out["chan_view"] = "指数数据不足"
+        return out
+
+    close = index_df["close"]
+    cur = float(close.iloc[-1])
+
+    # ---- 缠论视角 ----
+    m = macd(close)
+    bi_list = find_bi(index_df)
+    last_bi = bi_list[-1] if bi_list else None
+    if last_bi:
+        bi_desc = f"日线最近一笔为{'向上' if last_bi['type'] == 'up' else '向下'}笔（{last_bi['start_price']:.0f}→{last_bi['end_price']:.0f}）"
+    else:
+        bi_desc = "日线笔结构未确认"
+    zs_list = find_zhongshu(bi_list)
+    zs_desc = f"；最近中枢[{zs_list[-1]['zd']:.0f}-{zs_list[-1]['zg']:.0f}]" if zs_list else ""
+    div = {"bottom": macd_bottom_divergence(close, m), "top": macd_top_divergence(close, m)}
+    div_desc = "；MACD底背驰" if div["bottom"] else ("；MACD顶背驰" if div["top"] else "；MACD无背离")
+    out["chan_view"] = f"{bi_desc}{zs_desc}{div_desc}"
+    # 关键位：最近中枢上下沿 + 20日线
+    if zs_list:
+        out["key_levels"]["中枢上沿"] = round(zs_list[-1]["zg"], 1)
+        out["key_levels"]["中枢下沿"] = round(zs_list[-1]["zd"], 1)
+    ma20 = float(ma(close, 20).iloc[-1]) if len(close) >= 20 else cur
+    out["key_levels"]["20日线"] = round(ma20, 1)
+
+    # ---- 威科夫视角 ----
+    wy = analyze_wyckoff(index_df)
+    vol = index_df["volume"]
+    v5 = float(vol_ma(vol, 5).iloc[-1]) if len(vol) >= 5 else 1
+    cur_vol = float(vol.iloc[-1])
+    vr = cur_vol / v5 if v5 > 0 else 1
+    chg = (cur / float(close.iloc[-2]) - 1) * 100 if len(close) >= 2 else 0
+    if chg > 0 and vr >= 1.2:
+        vol_desc = f"上涨放量（量比{vr:.2f}）"
+    elif chg < 0 and vr <= 0.8:
+        vol_desc = f"回调缩量（量比{vr:.2f}）"
+    else:
+        vol_desc = f"量能平稳（量比{vr:.2f}）"
+    if wy.get("accumulation", {}).get("detected"):
+        stage = "吸筹阶段"
+    elif wy.get("distribution", {}).get("detected"):
+        stage = "派发阶段"
+    elif chg > 0:
+        stage = "上升趋势阶段"
+    else:
+        stage = "震荡/回调阶段"
+    out["wyckoff_view"] = f"大盘处于{stage}，{vol_desc}"
+
+    # ---- 状态评定（v1.2：文字状态保留，仓位上限一律由 discipline_config.D 给出） ----
+    # 严禁在此硬编码 80/60/50/30/20 —— 那是 v1.0 旧值，曾直接污染报告。
+    from strategy.discipline_config import D
+    ma5 = float(ma(close, 5).iloc[-1]) if len(close) >= 5 else cur
+    ma60 = float(ma(close, 60).iloc[-1]) if len(close) >= 60 else cur
+    if cur < D._cfg["breakdown_line"]:
+        out["state"] = "破位"
+        out["strategy"] = "上证跌破生命线，持仓减半，零新仓"
+    elif cur > ma5 > ma20 and vr >= 1.0 and not div.get("top"):
+        out["state"] = "强势"
+        out["strategy"] = "回踩 + 突破均可（单票≤5%、单笔风险≤0.6%）"
+    elif cur > ma20 and not div.get("top"):
+        out["state"] = "震荡偏强"
+        out["strategy"] = "只做回踩，不做突破追高"
+    elif cur < ma60 and div.get("bottom"):
+        # v1.2：未破生命线(3574.27)不得归零，按震荡20%；破位由最前面的分支处理
+        out["state"] = "震荡"
+        out["strategy"] = "指数偏弱但未破生命线，只做回踩、仓位≤20%"
+    else:
+        out["state"] = "震荡"
+        out["strategy"] = "只做回踩，宁缺毋滥"
+    out["position_limit"] = D.position_cap(out["state"])
+
+    return out

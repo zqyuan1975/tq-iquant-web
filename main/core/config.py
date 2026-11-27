@@ -624,6 +624,15 @@ def _defaults() -> dict:
             "loan_model_enabled": False,
             "cash_outlet_enabled": False,
         },
+        # 缠论 v1.2 独立线（纯增量；纪律数值不在此处，唯一出口是
+        # vendor/chan_v12/strategy/discipline_config.py::FROZEN_V12）
+        "chan": {
+            "enabled": True,
+            "vendor_dir": "vendor/chan_v12",
+            "require_manual_approval": True,  # 命令单 draft→approved 必须人工确认
+            "default_engine": "iquant",
+            "execution_mode": "simulation",   # 执行默认仿真，实盘须显式指定
+        },
     }
 
 

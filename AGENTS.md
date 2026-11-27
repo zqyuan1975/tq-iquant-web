@@ -308,7 +308,19 @@ Web 前端 (Vue 3 + Vite + Pinia) ←HTTP/SSE→ Core (FastAPI)
 - 前端测试在 `web/src/__tests__/` 目录
 - 引擎模块的单元测试应使用 Mock 数据，无需连接通达信
 - 集成测试需小数据集端到端验证
-## 修复与部署协作规则（2026-11-04 起）
+## 缠论投研/实盘独立线（chan-woolfolk-quant v1.2，2026-11-27 注入收口）
+
+**定位**：独立「投研栏目 + 实盘线」，纯增量只增不改（不碰 `core/engine/**`、`live_service`、主链 API 与表）。判据/纪律来自 vendored 副本 `main/vendor/chan_v12/`，与用户级技能源（`~/.workbuddy/skills/chan-woolfolk-quant/scripts`）逐字节同步。
+
+- **双守卫**：`test_vendor_sync.py`（CORE_FILES 14 模块 SHA256 对技能源 + vendored 内部 `FROZEN_V12`↔`config.yaml discipline` 镜像校验 + adapter 暴露 `D` 无平台字面量）。**改 vendored 代码必须 vendor + workbuddy 技能源双源同步**，否则守卫变红。纪律数值唯一出口 vendored `strategy/discipline_config.py::FROZEN_V12`，平台侧禁止任何仓位/止损数字字面量。
+- **服务层 `main/core/chan/`（8 文件）**：`adapter`（sys.path 注入 + 暴露 `D`）；`chan_engine_runner`（**全部判据子进程运行**——vendored 顶层包名 `core/data/strategy` 与平台 `core` 冲突，进程内 import 必然解析到平台包报错；`run_engine/run_signals/run_discipline/run_holdings` 四条链）；`chan_review_service`（复盘归档/信号/纪律快照；**`rebuild_review` 子进程跑 `main.py reconcile --date YYYYMMDD`**，禁进程内 import）；`chan_backtest_service`（独立回测链 → 平台 `Evaluator`/`build_html_report` → `data/chan_reports/*.html`，**零写 `backtest_records`**）；`chan_discipline_service`（服务端强制纪律闸：档位/资金/频率/回撤/大盘状态/买入时段 14:30-14:50，调用方传值一律不采信，执行时二次复核）；`chan_execution_service`（命令单 `draft→approved→submitted→filled`，复用 `live_service.make_dispatcher` 四引擎，`session_id=0`，**禁调 `dispatcher.close()`**）；`chan_holdings_service`（独立线持仓止盈止损，FileHandoff `data/chan` 会话 `900001`）；`chan_data_service`（连接器层，见下）。
+- **数据连接红线（2026-11-27 接线）**：`chan_data_service.refresh` 唯一取数通道 = **平台 TQ SDK**（`TQData.get_history_raw`，内部自带 `get_tdx_lock` + 实盘优先闸 + 锚定 `config.yaml tdx_path`＝本地通达信免费 tqcenter）。**禁止** vendored 工具的 `127.0.0.1:17709` HTTP 端口路径——该端口由各通达信实例的 tqcenter 插件按**启动顺序**动态分配（实证 2026-11-27：`D:\zd_zyb`=17709、`D:\iTendx`=17711），`C:\专业版` 等其它通达信先启动会抢占端口导致**静默改源**；**禁止收费版通达信数据 API**（main/core + vendored 全量零引用，AST 级测试守卫）。缓存写入口径与 vendored `incremental_update.py` 一致：Volume 股÷100→手、Amount 万元×10000→元；只追加 `date>末日期`、`pct_change` 全量重算、落盘前 cache_guard 等价四校验（行数≥60/末行=目标/无重复乱序/近60行不跨年）、临时文件+`os.replace` 原子写；不复权原始价（含停牌 carry-forward 行，与既有缓存约定一致）。API：`POST /api/chan/data/refresh`（codes/count/full）、`GET /api/chan/data/health`（cache_guard 子进程 + 相对「应落定交易日」新鲜度）；缠论投研/缠论实盘两页 PageHeader「缓存截至」chip +「同步最新K线」按钮。
+- **API**：`/api/chan` 共 **19** 路由（review 5 / data 2 / backtest 5 / sheet 4 + fill + events SSE 1 / holdings 1），`test_chan_api.py` 断言路由数。独立表 `chan_order_sheet`（信号 `CHAN_B1/B2/B2C/B3/SL/TP1/TP2/TAIL`）/ `chan_backtest_run`（无 FK，不污染主链统计）；迁移 `k5f6a7b8c9d0`（**当前 head**，紧接 `x4f5a6b7c8d9`）。配置 `config.yaml chan:`（`enabled/vendor_dir/require_manual_approval/default_engine/execution_mode`，与 `config.py` 默认、`packaging/config.template.yaml` 三处同步）。
+- **前端**：`/chan-review`（复盘结果＝vendored 报告按 `## ` 分节装平台 frame 卡片、workbuddy 元信息改 status-chip、装饰 emoji 剥离；选股流程＝静态五步流水线；信号明细；纪律参数；策略回测）+ `/chan-live`（命令单/审批表格/成交回执/持仓监控）；导航「研究→缠论投研」「交易→缠论实盘」。
+- **缺口④处置（原包已知待修点）**：周线标签 `W-MON`→`W-FRI` 已修（vendor+workbuddy 双源同步，旧周线缓存已删除、按需重生成，实证 pandas 3.0.5 W-FRI 默认 label=当周周五）；`bi_area_compare`/`check_divergence` 死代码保留（SKILL.md 自述未启用）；分型右侧确认属滞后非未来函数（接受）；档位③ ATR 倍数待实盘样本累积（接受）。
+- **已知边界**：`/api/chan` 信号/复盘读 vendored 静态缓存（点「同步最新K线」后即最新；`screener_*.json` 属未来数据、PIT 回放自动禁用）；SSE 仅 keepalive 心跳；`rebuild_review` 同步长任务（vendored 全缓存 reconcile 可达分钟级）。
+
+
 
 - **代码修复后只做冒烟测试**：运行本次改动涉及的聚焦 pytest（`uv run pytest core/tests/unit/test_<涉及模块>.py`）/ `npx vitest run <相关测试>` 确认 pass 即止。
 - **禁止由 AI 执行重启/部署**：杀后端进程、启动 `uvicorn`、重开实盘会话一律由用户择时手动执行（启动预热与 TQ 调用会冻结通达信客户端，AI 不掌握用户盘中节奏）。

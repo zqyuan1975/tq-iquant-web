@@ -1,0 +1,291 @@
+"""缠论 v1.2 独立回测 + 平台结论性可视化复用。
+
+计算引擎：vendored backtest/backtest_engine.py（纪律数值唯一出口 D）。
+指标/报告：直接调用平台纯函数 Evaluator().evaluate / build_html_report(detail)，
+不查平台表、不写 backtest_records。
+
+口径隔离：
+- 仓位/止损/止盈/胜率/盈亏比/回撤/总收益 → v1.2 calc_stats（主结论，覆盖 evaluations 同名字段）
+- 夏普/波动/Calmar/VaR 等 v1.2 没有的 → 平台 Evaluator（补充展示，标注口径）
+"""
+from __future__ import annotations
+
+import json
+import threading
+from datetime import date, datetime, timedelta
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any, Dict, List, Optional
+
+from .adapter import D, chan_module, vendor_path
+from .chan_review_service import coverage, get_codes
+
+
+def _cache_dir() -> Path:
+    return Path(vendor_path()) / "state" / "data_cache"
+
+
+def list_runs(db) -> List[Dict[str, Any]]:
+    from core.models import ChanBacktestRun
+    rows = db.query(ChanBacktestRun).order_by(ChanBacktestRun.id.desc()).all()
+    return [{
+        "id": r.id, "name": r.name, "start_date": str(r.start_date),
+        "end_date": str(r.end_date), "status": r.status,
+        "coverage_from": str(r.coverage_from) if r.coverage_from else None,
+        "mode": r.mode, "n_symbols": r.n_symbols,
+        "created_at": str(r.created_at) if r.created_at else None,
+    } for r in rows]
+
+
+def get_run(run_id: int, db) -> Optional[Dict[str, Any]]:
+    from core.models import ChanBacktestRun
+    r = db.get(ChanBacktestRun, run_id)
+    if r is None:
+        return None
+    return {
+        "id": r.id, "name": r.name, "start_date": str(r.start_date),
+        "end_date": str(r.end_date), "status": r.status,
+        "error_message": r.error_message,
+        "params_snapshot": json.loads(r.params_snapshot) if r.params_snapshot else None,
+        "coverage_from": str(r.coverage_from) if r.coverage_from else None,
+        "mode": r.mode, "n_symbols": r.n_symbols,
+        "detail": json.loads(r.detail_json) if r.detail_json else None,
+        "created_at": str(r.created_at) if r.created_at else None,
+        "completed_at": str(r.completed_at) if r.completed_at else None,
+    }
+
+
+def get_report(run_id: int, db) -> Optional[str]:
+    from core.models import ChanBacktestRun
+    r = db.get(ChanBacktestRun, run_id)
+    return r.report_html if r else None
+
+
+def _load_dfs(start: str, end: str, codes: Optional[List[str]]) -> tuple:
+    """按区间读取 vendored 缓存日线，PIT 截断。"""
+    tdx = chan_module("data.tdx_client")
+    tdx.set_asof_date(end)
+    dfs: Dict[str, Any] = {}
+    try:
+        selected = codes or get_codes()
+        for code in selected:
+            df = tdx.load_kline_cache(code, "day")
+            if df is None or df.empty:
+                continue
+            if "date" in df.columns:
+                ds = df["date"].astype(str).str[:10]
+                df = df[(ds >= start) & (ds <= end)].reset_index(drop=True)
+            if len(df) >= 80:
+                dfs[code] = df
+    finally:
+        tdx.set_asof_date(None)
+    return dfs, selected
+
+
+def _build_snapshots(trades: List[Dict], dfs: Dict[str, Any], start: str, end: str) -> List[dict]:
+    """由成交构造逐日净值序列（v1.2 仓位口径）。
+
+    v1.2 回测按已平仓 pnl_pct 统计。这里把每笔收益按其 sell_date 计入当日权益，
+    逐日复利推进，生成平台 Evaluator / build_html_report 需要的 snapshots。
+    """
+    by_day: Dict[str, float] = {}
+    for t in trades:
+        day = str(t.get("sell_date") or "")[:10]
+        if not day:
+            continue
+        try:
+            by_day[day] = by_day.get(day, 0.0) + float(t.get("pnl_pct") or 0) / 100.0
+        except (TypeError, ValueError):
+            continue
+
+    # 区间交易日网格：从缓存里任取一只票的交易日，避免依赖平台交易日历
+    trade_days: List[str] = []
+    for df in dfs.values():
+        if "date" in df.columns:
+            days = sorted({str(d)[:10] for d in df["date"] if start <= str(d)[:10] <= end})
+            if len(days) > len(trade_days):
+                trade_days = days
+    if not trade_days:
+        cur = date.fromisoformat(start)
+        stop = date.fromisoformat(end)
+        while cur <= stop:
+            if cur.weekday() < 5:
+                trade_days.append(cur.isoformat())
+            cur += timedelta(days=1)
+
+    equity = 1.0
+    initial = 1_000_000.0
+    snap = []
+    for day in trade_days:
+        equity *= (1.0 + by_day.get(day, 0.0))
+        total = initial * equity
+        snap.append({
+            # 平台 build_html_report 用 json.dumps 内联图表 option，
+            # 故日期必须是 ISO 字符串（Evaluator._daily_rows 排序同样兼容）
+            "snap_date": day,
+            "total_value": Decimal(round(total, 2)),
+            "cash": Decimal(round(total, 2)),
+            "market_value": Decimal("0"),
+            "benchmark_value": None,
+            "positions": [],
+        })
+    return snap
+
+
+def _build_trade_objs(trades: List[Dict]) -> List[SimpleNamespace]:
+    """把 vendored 成交转成平台 Evaluator FIFO 所需的最小对象契约。
+
+    vendored 无佣金/印花税字段（留 0），Evaluator 按 0 费用计算，避免凭空造成本。
+    """
+    out = []
+    for i, t in enumerate(trades):
+        code = str(t.get("code") or "")
+        buy_day = str(t.get("buy_date") or "")[:10]
+        sell_day = str(t.get("sell_date") or "")[:10]
+        buy_price = t.get("entry_price") or 0
+        sell_price = t.get("sell_price") or t.get("exit_price") or 0
+        for kind, day, price in (("BUY", buy_day, buy_price), ("SELL", sell_day, sell_price)):
+            if not day or not price:
+                continue
+            out.append(SimpleNamespace(
+                strategy_id=900001 + i,
+                stock_code=code,
+                trade_type=SimpleNamespace(value=kind),
+                price=Decimal(str(price)),
+                quantity=1,
+                amount=Decimal(str(price)),
+                commission=Decimal("0"),
+                stamp_duty=Decimal("0"),
+                transfer_fee=Decimal("0"),
+                trade_time=datetime.fromisoformat(day) if "T" in day else datetime.combine(date.fromisoformat(day), datetime.min.time()),
+            ))
+    return out
+
+
+def _build_detail(run_id: int, name: str, start: str, end: str,
+                  stats: Dict, trades: List[Dict], snapshots: List[dict],
+                  ev: Dict, caliber: Dict) -> Dict[str, Any]:
+    """组装 build_html_report 的 detail 契约。"""
+    evaluations = {
+        "total_return": stats.get("total_return", 0) / 100.0,
+        "annual_return": ev.get("annual_return"),
+        "max_drawdown": -abs(float(stats.get("max_drawdown", 0))),
+        "volatility": ev.get("volatility"),
+        "sharpe_ratio": ev.get("sharpe_ratio"),
+        "sortino_ratio": ev.get("sortino_ratio"),
+        "calmar_ratio": ev.get("calmar_ratio"),
+        "win_rate": stats.get("win_rate", 0),
+        "profit_factor": stats.get("profit_factor", 0),
+        "total_trades": stats.get("n_trades", 0),
+        "closed_trades": stats.get("n_trades", 0),
+        "avg_holding_days": stats.get("avg_hold_days", 0),
+        "var_95": ev.get("var_95"),
+        "cvar_95": ev.get("cvar_95"),
+        "ulcer_index": ev.get("ulcer_index"),
+        # 平台独有补充指标
+        "downside_volatility": ev.get("downside_volatility"),
+        "return_stability": ev.get("return_stability"),
+        "worst_daily_return": ev.get("worst_daily_return"),
+    }
+    trade_rows = []
+    for t in trades:
+        trade_rows.append({
+            "id": None, "stock_code": t.get("code"), "stock_name": t.get("name") or "",
+            "trade_type": "SELL", "bar_time": t.get("sell_date"),
+            "price": t.get("sell_price") or t.get("exit_price"),
+            "quantity": 1, "amount": None,
+            "signal_name": t.get("buy_type") or "",
+            "pnl_pct": t.get("pnl_pct"),
+        })
+    return {
+        "record": {
+            "id": run_id, "name": name, "start_date": start, "end_date": end,
+            "warnings": [
+                "口径声明：仓位/止损/胜率/盈亏比/回撤/总收益来自 v1.2 纪律引擎（唯一权威）",
+                "夏普/波动/Calmar/VaR 等为平台通用口径补充指标，仅供横向对照",
+                f"回测引擎: {caliber.get('engine')}; 数据覆盖: {caliber.get('coverage_from')}",
+            ],
+        },
+        "snapshots": snapshots,
+        "evaluations": evaluations,
+        "trades": trade_rows,
+        # 以下块缠论线不产出，报告会自动显示“未计算”，不报错
+        "strategy_evaluations": [], "strategy_snapshots": [],
+        "decision_summary": None, "decision_yearly": [], "decisions": [],
+        "returns_buckets": [], "crisis_alpha": None, "market_regime": None,
+        "robustness": None, "persistence": None, "acceptance": None,
+        "cost_capacity": None, "gate_release": None,
+    }
+
+
+def run_backtest(db, start: str, end: str, codes: Optional[List[str]] = None,
+                 name: Optional[str] = None) -> Dict[str, Any]:
+    """同步执行回测并落 chan_backtest_run。"""
+    from core.models import ChanBacktestRun
+    from core.engine.evaluator import Evaluator
+    from core.services.html_report import build_html_report
+
+    run = ChanBacktestRun(
+        name=name or f"缠论v1.2回测 {start}~{end}",
+        start_date=date.fromisoformat(start), end_date=date.fromisoformat(end),
+        status="running",
+    )
+    db.add(run)
+    db.commit()
+    db.refresh(run)
+
+    try:
+        dfs, selected = _load_dfs(start, end, codes)
+        if not dfs:
+            raise RuntimeError("所选区间/标的无有效日线缓存（需 wantNum≥120 且已落盘）")
+
+        # vendored 以顶层 core/data/strategy 命名，与平台 core 包冲突，
+        # 必须在干净子进程中运行（见 chan_engine_runner 说明）。
+        from .chan_engine_runner import run_engine
+        result = run_engine(dfs, asof=end)
+        stats = result.get("stats") or {}
+        trades = result.get("trades") or []
+
+        snapshots = _build_snapshots(trades, dfs, start, end)
+        trade_objs = _build_trade_objs(trades)
+        if len(snapshots) >= 2:
+            # Evaluator 内部用 snap_date 相减求 days，必须传 date 对象；
+            # 报告序列化前再转回 ISO 字符串。
+            ev_snaps = [dict(s, snap_date=date.fromisoformat(s["snap_date"])) for s in snapshots]
+            ev = Evaluator().evaluate(ev_snaps, benchmark_data=None, trades=trade_objs)
+        else:
+            ev = {}
+
+        cov = coverage()
+        detail = _build_detail(
+            run.id, run.name, start, end, stats, trades, snapshots, ev or {},
+            {"engine": "vendored/chan_v12 backtest_engine", "coverage_from": cov.get("coverage_from")},
+        )
+        html = build_html_report(detail)
+        report_path = str(Path("data") / "chan_reports" / f"chan_backtest_{run.id}.html")
+        rp = Path(report_path)
+        rp.parent.mkdir(parents=True, exist_ok=True)
+        rp.write_text(html, encoding="utf-8")
+
+        run.params_snapshot = json.dumps({
+            "discipline_version": D.version,
+            "codes": selected,
+            "n_symbols": len(dfs),
+            "caliber": "v1.2 + 平台 Evaluator 补充指标",
+        }, ensure_ascii=False)
+        run.coverage_from = date.fromisoformat(cov["coverage_from"]) if cov.get("coverage_from") else None
+        run.mode = cov.get("mode")
+        run.n_symbols = len(dfs)
+        run.detail_json = json.dumps(detail, ensure_ascii=False, default=str)
+        run.report_path = report_path
+        run.report_html = html
+        run.status = "completed"
+        run.completed_at = datetime.now()
+        db.commit()
+        return {"run_id": run.id, "status": "completed", "stats": stats}
+    except Exception as exc:  # noqa: BLE001
+        run.status = "failed"
+        run.error_message = str(exc)
+        db.commit()
+        return {"run_id": run.id, "status": "failed", "error": str(exc)}

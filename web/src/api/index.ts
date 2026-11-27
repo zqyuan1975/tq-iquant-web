@@ -289,6 +289,8 @@ export interface BacktestTradeItem {
   amount: number | null
   commission: number | null
   stamp_duty: number | null
+  // 过户费（双向）：后端 _serialize_trade_with_name 已返回，前端类型补齐
+  transfer_fee?: number | null
   bar_time: string | null
 }
 

@@ -44,3 +44,9 @@ dev = [
 
 [tool.uv.sources]
 tq-iquant-shared = { path = "../shared" }
+
+[tool.pytest.ini_options]
+# vendored 是技能包原样副本，自带 tests 依赖顶层 core/data/strategy 导入路径，
+# 不能进入平台测试套件（会与平台 core 包同名冲突）。其一致性由
+# core/chan/tests/test_vendor_sync.py 守护。
+norecursedirs = ["vendor", ".venv", "__pycache__"]

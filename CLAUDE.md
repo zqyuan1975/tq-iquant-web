@@ -59,11 +59,12 @@ shared/ — tq_iquant_shared 包，被 main 和 live 共同引用
 
 > 测试路径注意：AGENTS.md 写的是 `tests/`，实际位于 `main/core/tests/`。
 
-## 实现状态（更新：2026-11-18）
+## 实现状态（更新：2026-11-27）
 
 **已实现（较完整）**：
-- 31 个 SQLAlchemy 模型文件（33 张表，[main/core/models/](main/core/models/)）+ Alembic 迁移 58 个（init 14 表 + `circuit_breaker_count`/`formula_count`/数据完整性约束/回测增强/`live_sessions.engine`/级联删除/市场多空门控等后续迁移；head = `a4b5c6d7e8f9`）
-- 11 个 API 模块（10 个路由模块 + `response.py`）注册到 [main/core/main.py](main/core/main.py)：stock-pools/formulas/strategies/backtest/live/system/status/tdx/incremental/market-gate 全部可用（回测、实盘 CRUD + start/stop + SSE 流；市场门控状态卡）
+- 51 个 SQLAlchemy 模型文件（79 张表，[main/core/models/](main/core/models/)）+ Alembic 迁移 114 个（head = `k5f6a7b8c9d0`，含缠论独立线 `chan_order_sheet`/`chan_backtest_run`）
+- 21 个 API 路由模块 + `response.py` 注册到 [main/core/main.py](main/core/main.py)：stock-pools/formulas/strategies/backtest/live/system/status/tdx/incremental/market-gate/corporate-actions/investment-board/selection/capital/pairing/kline-coverage/chan 等，约 270 条路由
+- **缠论投研/实盘独立线（2026-11-27，详见 AGENTS.md 同名小节）**：vendored `main/vendor/chan_v12/`（与 workbuddy 技能源 SHA256 双源同步守卫）+ `core/chan/` 8 服务文件（判据全部子进程隔离运行；纪律数值唯一出口 FROZEN_V12）+ `/api/chan` 19 路由 + `/chan-review`、`/chan-live` 两页；数据连接唯一通道＝平台 TQ SDK（免费本地 tqcenter，锚定 `tdx_path`），禁 17709 端口路径与收费版 API
 - QMT 通道 `HttpBridgeDispatcher`（[main/core/engine/http_bridge_dispatcher.py](main/core/engine/http_bridge_dispatcher.py)）+ 行情通道 `BarPoller`（[main/core/engine/bar_poller.py](main/core/engine/bar_poller.py)）+ 桥策略 `live/bridge/iquant_bridge.py`（真机验证过，订单匹配键 `m_strOrderRef` 等已定案）；掘金桥 `goldminer_bridge.py` 同构协议
 - 同花顺 UI 执行通道 `ThsUiDispatcher`（可选，`ths_ui.enabled`；UIA 切「资金股票/当日委托」+ 剪贴板取数，Windows 内置 OCR 自动过复制验证码；`query_quote/query_calendar` 复用 TQ；无备注列，Core 走 legacy 模糊匹配）。双模式 `execute_mode`：`file_builtin`（默认，文件交接层 `core/engine/live/file_handoff.py`——signal/decision/risk 落 JSONL、place_order 入 `orders.jsonl` 秒回 None、内置执行线程按 `execute_interval_seconds` 消费指令、回执落 `results.jsonl`）/ `direct`（同步直呼原行为）
 - 通达信 TQ 交易通道 `TdxTqDispatcher`（[main/core/engine/tdx_tq_dispatcher.py](main/core/engine/tdx_tq_dispatcher.py)）：`tq.stock_account` / `query_stock_asset` / `query_stock_positions` / `query_stock_orders` / `order_stock`，与回测取数共用同一条 TQ 连接；委托表无备注列且无时间列 → `supports_remark=False`，下单后回查 `Wtbh` 认领并在进程内记录提交时间供 legacy 模糊匹配；半自动「下单确认」模式显式拒单告警
