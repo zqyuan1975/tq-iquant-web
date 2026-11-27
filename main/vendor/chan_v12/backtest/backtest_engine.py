@@ -271,3 +271,372 @@ def format_backtest_report(result: Dict[str, Any]) -> str:
     lines.append("")
     lines.append("> ⚠️ 股市有风险，本系统不保证盈利，仅供参考，不构成投资建议。回测结果不代表未来收益。")
     return "\n".join(lines)
+
+
+# ============================================================
+# 组合级 PIT 回测（2026-11-27）：对「投研历史结论」的回测 + 历史仓位复现
+# ============================================================
+# 与逐标的模式（backtest_single/run_backtest）的差异：
+#   - 单一组合账本：现金 + 持仓市值 + 逐日净值曲线（历史仓位真实复现）
+#   - 入场 = 投研结论的机器形态：缠论买点 + 威科夫≥2 + 均线可操作 + 妖股过滤
+#   - 仓位 = 纪律复现：信号档位仓位 × min(单笔风险0.6%÷实际止损幅度, 单票5%铁律)
+#   - 大盘总仓上限（D.position_cap_by_price PIT）+ 频率闸（2/日·7%/日·2/周·8/月）
+#   - 熔断：连续止损停3日 / 单周止损2次当周停 / 月回撤5%·年回撤10% 停开仓
+#   - 分批止盈真实卖出份额（1.5R→50%、2.5R→30% 原建仓股数，尾仓20%移动止盈）
+# 简化假设与逐标的模式一致：信号日收盘价成交、T+1 不模拟、无滑点/费用。
+PORTFOLIO_DEFAULTS = {
+    "initial_cash": 1_000_000.0,
+    "max_positions": 3,        # 与 config.yaml risk.持仓数量上限 同默认
+    "wyckoff_min": 2,          # 三步法第二步：威科夫四项 ≥2
+    "ma_min": 5,               # 三步法第三步：均线评分 ≥5（可操作）
+    "risk_filter": True,       # 妖股 K 线判据过滤（PIT 安全）
+    "min_bars": 80,
+    "min_tail_bars": 5,
+    "single_cap": 0.05,        # 铁律：单票不超 5%
+}
+
+
+def _portfolio_max_positions() -> int:
+    """持仓数量上限（vendored config.yaml risk.持仓数量上限，缺省 3）。"""
+    try:
+        import os as _os
+        import yaml as _yaml
+        p = _os.path.join(_os.path.dirname(_os.path.dirname(
+            _os.path.abspath(__file__))), "config.yaml")
+        with open(p, encoding="utf-8") as f:
+            cfg = (_yaml.safe_load(f) or {}).get("risk") or {}
+        return max(1, int(cfg.get("持仓数量上限") or 3))
+    except Exception:
+        return 3
+
+
+def _wyckoff_score(df) -> tuple:
+    """威科夫四项计分（与信号明细/三步法评分卡同口径）。"""
+    from core.wyckoff import spring_signal, st_signal, effort_result, sos_signal
+    score, det = 0, {}
+    for key, fn in (("spring", spring_signal), ("st", st_signal),
+                    ("effort", effort_result), ("sos", sos_signal)):
+        try:
+            r = fn(df)
+            ok = bool(r.get("detected") or r.get("accumulate"))
+        except Exception:
+            ok = False
+        det[key] = ok
+        score += int(ok)
+    return score, det
+
+
+def _ma_score_of(df) -> tuple:
+    from core.indicators import calc_ma_score
+    m = calc_ma_score(df["close"]) or {}
+    return int(m.get("score") or 0), m.get("level")
+
+
+def _demon_hit(code: str) -> bool:
+    """妖股 K 线判据（PIT 安全；set_asof_date 已在调用方设置）。"""
+    try:
+        from strategy.screening import demon_hunter_flags
+        return bool(demon_hunter_flags(code))
+    except Exception:
+        return False
+
+
+def _entry_plan(rec: Dict[str, Any], price: float, equity: float, cap_today: float,
+                held_value: float, cash: float, max_positions: int, n_positions: int,
+                entries_today: int, entry_cost_today: float,
+                freq: Dict[str, Any], risk_per_trade: float,
+                single_cap: float) -> tuple:
+    """开仓计划（纯函数）：档位仓位 × 实际止损风险 × 单票铁律 × 各项闸门。
+
+    返回 (ok, reason, shares, pos_size, cost)——闸门拒绝时 reason 供计数。
+    """
+    if n_positions >= max_positions:
+        return (False, "max_pos", 0, 0.0, 0.0)
+    stop_price = float(rec.get("initial_stop") or rec.get("stop_loss") or 0)
+    if stop_price <= 0 or stop_price >= price:
+        return (False, "bad_stop", 0, 0.0, 0.0)
+    stop_pct = (price - stop_price) / price
+    if stop_pct <= 0:
+        return (False, "bad_stop", 0, 0.0, 0.0)
+    pos = float(rec.get("position_pct") or 0)
+    # 三重收敛：信号档位仓位、实际止损幅度的 0.6% 风险反推、单票 5% 铁律
+    pos = min(pos, risk_per_trade / stop_pct, single_cap)
+    if pos <= 0:
+        return (False, "zero_size", 0, 0.0, 0.0)
+    shares = int(pos * equity / price / 100) * 100
+    if shares < 100:
+        return (False, "lots", 0, 0.0, 0.0)
+    cost = shares * price
+    if entries_today >= int(freq.get("max_new_per_day", 2)):
+        return (False, "freq_day", 0, 0.0, 0.0)
+    if entry_cost_today + cost > float(freq.get("max_new_per_day_pct", 0.07)) * equity:
+        return (False, "freq_day_pct", 0, 0.0, 0.0)
+    if cash - cost < 0:
+        return (False, "cash", 0, 0.0, 0.0)
+    if held_value + cost > cap_today * equity:
+        return (False, "market_cap", 0, 0.0, 0.0)
+    return (True, "", shares, pos, cost)
+
+
+def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
+                           index_df: Optional[pd.DataFrame] = None,
+                           config: Optional[Dict] = None) -> Dict[str, Any]:
+    """组合级 PIT 回测：投研结论逐日复现 + 历史仓位/净值重建（见头部说明）。"""
+    from datetime import datetime as _dt
+    cfg = _deep_merge(PORTFOLIO_DEFAULTS, config)
+    initial_cash = float(cfg.get("initial_cash", 1_000_000))
+    max_positions = int(cfg.get("max_positions") or _portfolio_max_positions())
+    wyckoff_min = int(cfg.get("wyckoff_min", 2))
+    ma_min = int(cfg.get("ma_min", 5))
+    use_risk_filter = bool(cfg.get("risk_filter", True))
+    min_bars = int(cfg.get("min_bars", 80))
+    min_tail = int(cfg.get("min_tail_bars", 5))
+    single_cap = float(cfg.get("single_cap", 0.05))
+    risk_per_trade = float(D.risk_per_trade)
+    freq = dict(D._cfg.get("frequency") or {})
+    dd_cfg = dict(D._cfg.get("drawdown") or {})
+    tp_cfg = dict(D._cfg.get("take_profit") or {})
+    f1, f2 = float(tp_cfg.get("first_fraction", 0.5)), float(tp_cfg.get("second_fraction", 0.3))
+
+    # 交易日轴：优先指数缓存，其次全标的日期并集
+    if index_df is not None and len(index_df):
+        days = [str(d)[:10] for d in index_df["date"]]
+    else:
+        days = sorted({str(d)[:10] for df in dfs.values() for d in df["date"]})
+    # 每个 code 的 date → 行号 索引（当日无行 = 停牌，估值沿用最后已知价）
+    code_idx = {c: {str(d)[:10]: i for i, d in enumerate(df["date"])}
+                for c, df in dfs.items()}
+
+    cash = initial_cash
+    positions: Dict[str, Dict[str, Any]] = {}
+    trades: List[Dict[str, Any]] = []
+    curve: List[Dict[str, Any]] = []
+    gates = {"entries": 0, "max_pos": 0, "freq_day": 0, "freq_day_pct": 0,
+             "freq_week": 0, "freq_month": 0, "cash": 0, "market_cap": 0,
+             "pause_streak": 0, "pause_week": 0, "month_dd": 0, "year_dd": 0,
+             "demon": 0, "wyckoff": 0, "ma": 0, "lots": 0, "bad_stop": 0}
+    cooldown: Dict[str, int] = {}
+    stop_streak = 0
+    entry_freeze_until = -1          # 连续止损停 N 个交易日（按交易日序号）
+    week_stops: Dict[str, int] = {}
+    month_peak: Dict[str, float] = {}
+    year_peak: Dict[str, float] = {}
+    cur_week_key = None
+    week_paused = False
+
+    def _sell(code: str, pos: Dict, shares: int, price: float, reason: str, day: str, di: int) -> None:
+        nonlocal cash
+        if shares <= 0 or price <= 0:
+            return
+        pnl = (price / pos["entry_price"] - 1) * 100 if pos["entry_price"] > 0 else 0.0
+        trades.append({
+            "code": code, "name": pos.get("name", ""),
+            "buy_date": pos["buy_date"], "buy_price": round(pos["entry_price"], 3),
+            "entry_price": round(pos["entry_price"], 3),
+            "buy_type": pos["buy_type"],
+            "sell_date": day, "sell_price": round(price, 3),
+            "sell_reason": reason, "pnl_pct": round(pnl, 2),
+            "hold_days": di - pos["buy_idx"], "shares": int(shares),
+            "position_pct": pos.get("position_pct"),
+        })
+        cash += shares * price
+        pos["shares"] -= shares
+        pos["sold_cum"] += shares
+
+    for di, day in enumerate(days):
+        # ---- 1) 大盘状态（PIT）：D.position_cap_by_price ----
+        cap_today, state_name = 1.0, "—"
+        if index_df is not None and len(index_df):
+            ip = index_df[index_df["date"].astype(str).str[:10] <= day]
+            if len(ip) >= 21:
+                c = float(ip["close"].iloc[-1])
+                ma20 = float(ip["close"].tail(20).mean())
+                prev = float(ip["close"].iloc[-2]) if len(ip) >= 2 else c
+                chg = (c / prev - 1) * 100.0 if prev else 0.0
+                state_name, cap_today = D.position_cap_by_price(c, ma20, None, chg)
+                cap_today = float(cap_today)
+
+        # ---- 2) 持仓更新：先止损后止盈（真实 holdings 判据，分批卖真实份额） ----
+        market_value = 0.0
+        for code in sorted(list(positions.keys())):
+            pos = positions[code]
+            dfc = dfs.get(code)
+            i = code_idx.get(code, {}).get(day)
+            if dfc is None or i is None:
+                market_value += pos["shares"] * pos.get("last_close", pos["entry_price"])
+                continue
+            prefix = dfc.iloc[: i + 1]
+            close = float(dfc["close"].iloc[i])
+            pos["last_close"] = close
+            item = {"code": code, "entry_price": pos["entry_price"],
+                    "position_pct": pos["position_pct"], "stop_pct": pos["stop_pct"],
+                    "initial_stop": pos["initial_stop"], "buy_low": pos["buy_low"],
+                    "stop_line": pos["stop_line"], "tp_stage": pos["tp_stage"]}
+            sl = check_stop_loss(item, prefix)
+            if sl.get("stop"):
+                _sell(code, pos, pos["shares"], close,
+                      f"止损({sl.get('type', '')})", day, di)
+                stop_streak += 1
+                wk = day[:4] + "-" + _dt.strptime(day, "%Y-%m-%d").strftime("%W")
+                week_stops[wk] = week_stops.get(wk, 0) + 1
+                del positions[code]
+                continue
+            tp = check_take_profit(item, prefix)
+            if tp.get("executed"):
+                act = tp.get("action")
+                if act in ("partial", "partial_2"):
+                    stage = int(tp.get("stage") or (1 if act == "partial" else 2))
+                    target_cum = (int(pos["orig_shares"] * f1) if stage == 1
+                                  else int(pos["orig_shares"] * (f1 + f2)))
+                    delta = min(max(0, target_cum - pos["sold_cum"]), pos["shares"])
+                    _sell(code, pos, delta, close,
+                          f"分批止盈R{tp.get('r_mult') or ''}({act})", day, di)
+                    pos["tp_stage"] = stage
+                else:
+                    _sell(code, pos, pos["shares"], close,
+                          f"清仓止盈({act})", day, di)
+                    stop_streak = 0
+                    del positions[code]
+                    continue
+            if pos["tp_stage"] >= 2:
+                from strategy.holdings import update_stop_line
+                pos["stop_line"] = update_stop_line(item, prefix)
+            market_value += pos["shares"] * close
+
+        equity = cash + market_value
+
+        # ---- 3) 熔断（月/年回撤 → 停开仓至期末；连续止损 / 单周止损） ----
+        ym, yr = day[:7], day[:4]
+        month_peak[ym] = max(month_peak.get(ym, equity), equity)
+        year_peak[yr] = max(year_peak.get(yr, equity), equity)
+        month_paused = equity < month_peak[ym] * (1 - float(dd_cfg.get("month_pause", 0.05)))
+        year_paused = equity < year_peak[yr] * (1 - float(dd_cfg.get("year_pause", 0.10)))
+        week_key = _dt.strptime(day, "%Y-%m-%d").strftime("%G-W%V")
+        if cur_week_key != week_key:
+            cur_week_key = week_key
+            week_paused = False
+        if week_stops.get(week_key, 0) >= int(freq.get("week_stop_pause", 2)):
+            week_paused = True
+        if stop_streak >= int(freq.get("stop_streak_pause", 3)):
+            entry_freeze_until = max(entry_freeze_until, di + int(freq.get("stop_streak_days", 3)))
+            stop_streak = 0
+        entries_paused = (month_paused or year_paused or week_paused
+                          or di <= entry_freeze_until)
+        if month_paused:
+            gates["month_dd"] += 1
+        if year_paused:
+            gates["year_dd"] += 1
+
+        # ---- 4) 开仓扫描（投研结论的机器形态：三步法闸 + 纪律仓位 + 全部闸门） ----
+        entries_today, entry_cost_today = 0, 0.0
+        held_value = sum(p["shares"] * p.get("last_close", p["entry_price"])
+                         for p in positions.values())
+        if not entries_paused:
+            for code in sorted(dfs.keys()):
+                if len(positions) >= max_positions or entries_today >= int(freq.get("max_new_per_day", 2)):
+                    break
+                if code in positions or cooldown.get(code, -1) >= di:
+                    continue
+                dfc = dfs[code]
+                i = code_idx.get(code, {}).get(day)
+                if i is None or i < min_bars or i > len(dfc) - min_tail:
+                    continue
+                prefix = dfc.iloc[: i + 1]
+                if use_risk_filter and _demon_hit(code):
+                    gates["demon"] += 1
+                    continue
+                buy = analyze_buy_signals(prefix, resample_week(prefix), None)
+                rec = buy.get("recommendation", {}) or {}
+                if rec.get("action") != "买入" or not rec.get("entry_price"):
+                    continue
+                wscore, _ = _wyckoff_score(prefix)
+                if wscore < wyckoff_min:
+                    gates["wyckoff"] += 1
+                    continue
+                ma_score, _ = _ma_score_of(prefix)
+                if ma_score < ma_min:
+                    gates["ma"] += 1
+                    continue
+                price = float(dfc["close"].iloc[i])
+                ok, reason, shares, pos_size, cost = _entry_plan(
+                    rec, price, equity, cap_today, held_value, cash,
+                    max_positions, len(positions), entries_today,
+                    entry_cost_today, freq, risk_per_trade, single_cap)
+                if not ok:
+                    gates[reason] = gates.get(reason, 0) + 1
+                    continue
+                cash -= cost
+                entry_cost_today += cost
+                entries_today += 1
+                gates["entries"] += 1
+                positions[code] = {
+                    "code": code, "name": "", "shares": shares,
+                    "orig_shares": shares, "sold_cum": 0,
+                    "entry_price": price, "stop_pct": (price - float(rec.get("initial_stop") or rec.get("stop_loss"))) / price,
+                    "initial_stop": float(rec.get("initial_stop") or rec.get("stop_loss")),
+                    "position_pct": pos_size, "buy_low": float(rec.get("initial_stop") or rec.get("stop_loss")),
+                    "buy_type": str(rec.get("type", "未知")),
+                    "buy_date": day, "buy_idx": di, "stop_line": 0.0,
+                    "tp_stage": 0, "last_close": price,
+                }
+                held_value += cost
+
+        # ---- 5) 日终快照（历史仓位/净值复现） ----
+        market_value = sum(p["shares"] * p.get("last_close", p["entry_price"])
+                           for p in positions.values())
+        equity = cash + market_value
+        curve.append({
+            "date": day, "equity": round(equity, 2), "cash": round(cash, 2),
+            "market_value": round(market_value, 2),
+            "n_positions": len(positions),
+            "market_state": state_name, "cap": cap_today,
+            "paused": bool(month_paused or year_paused or week_paused),
+            "positions": [{"code": c, "shares": p["shares"],
+                           "close": p.get("last_close", p["entry_price"]),
+                           "market_value": round(p["shares"] * p.get("last_close", p["entry_price"]), 2),
+                           "position_pct": p.get("position_pct"),
+                           "buy_type": p.get("buy_type")}
+                          for c, p in sorted(positions.items())],
+        })
+
+    # 收尾：未平仓位按最后已知价平仓
+    last_day = days[-1] if days else ""
+    for code in sorted(list(positions.keys())):
+        pos = positions[code]
+        _sell(code, pos, pos["shares"], pos.get("last_close", pos["entry_price"]),
+              "回测结束平仓", last_day, len(days) - 1)
+        positions.pop(code, None)
+
+    stats = calc_stats(trades)
+    # 组合级统计：真实净值曲线回撤/收益（比逐笔 pnl 更贴近仓位复现口径）
+    eqs = [c["equity"] for c in curve]
+    peak_eq, max_dd = initial_cash, 0.0
+    for e in eqs:
+        peak_eq = max(peak_eq, e)
+        if peak_eq > 0:
+            max_dd = max(max_dd, (peak_eq - e) / peak_eq)
+    final = eqs[-1] if eqs else initial_cash
+    by_code: Dict[str, Dict[str, Any]] = {}
+    for t in trades:
+        agg = by_code.setdefault(t["code"], {"n_trades": 0, "pnl_sum": 0.0, "shares_sum": 0})
+        agg["n_trades"] += 1
+        agg["pnl_sum"] = round(agg["pnl_sum"] + t["pnl_pct"], 2)
+        agg["shares_sum"] += int(t.get("shares") or 0)
+    return {
+        "stats": stats,
+        "portfolio_stats": {
+            "initial_cash": initial_cash, "final_equity": round(final, 2),
+            "total_return": round((final / initial_cash - 1) * 100, 2) if initial_cash else 0.0,
+            "curve_max_drawdown": round(max_dd * 100, 2),
+            "max_positions": max_positions,
+            "n_days": len(days),
+            "gates": gates,
+        },
+        "trades": trades,
+        "equity_curve": curve,
+        "by_code": by_code,
+        "n_symbols": len(dfs),
+        "skipped": [],
+        "notes": ["组合级 PIT 回测：投研结论逐日复现（三步法闸/纪律仓位/大盘总仓/频率闸/熔断）+ 历史仓位与净值重建",
+                  "简化假设：信号日收盘价成交、T+1 与滑点费用不模拟，结果偏乐观，仅供参考"],
+    }

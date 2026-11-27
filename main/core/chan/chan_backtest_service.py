@@ -133,6 +133,39 @@ def _build_snapshots(trades: List[Dict], dfs: Dict[str, Any], start: str, end: s
     return snap
 
 
+def _load_index_rows(start: str, end: str) -> List[Dict[str, Any]]:
+    """上证指数日线缓存（组合级回测的大盘状态/总仓 PIT 数据源）。"""
+    tdx = chan_module("data.tdx_client")
+    try:
+        df = tdx.load_kline_cache("000001", "day", market="INDEX")
+        if df is None or df.empty:
+            df = tdx.load_kline_cache("000001", "day")
+        if df is None or df.empty or "date" not in df.columns:
+            return []
+        ds = df["date"].astype(str).str[:10]
+        df = df[(ds >= start) & (ds <= end)].reset_index(drop=True)
+        return df.to_dict(orient="records")
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _snapshots_from_curve(curve: List[Dict[str, Any]]) -> List[dict]:
+    """组合回测的真实逐日净值/持仓快照（历史仓位复现直接进平台报告）。"""
+    return [{
+        "snap_date": row.get("date"),
+        "total_value": Decimal(round(float(row.get("equity") or 0), 2)),
+        "cash": Decimal(round(float(row.get("cash") or 0), 2)),
+        "market_value": Decimal(round(float(row.get("market_value") or 0), 2)),
+        "benchmark_value": None,
+        "positions": [{
+            "stock_code": p.get("code"),
+            "quantity": int(p.get("shares") or 0),
+            "market_value": Decimal(round(float(p.get("market_value") or 0), 2)),
+            "price": p.get("close"),
+        } for p in row.get("positions") or []],
+    } for row in curve]
+
+
 def _build_trade_objs(trades: List[Dict]) -> List[SimpleNamespace]:
     """把 vendored 成交转成平台 Evaluator FIFO 所需的最小对象契约。
 
@@ -203,7 +236,9 @@ def _build_detail(run_id: int, name: str, start: str, end: str,
             "id": run_id, "name": name, "start_date": start, "end_date": end,
             "warnings": [
                 "口径声明：仓位/止损/胜率/盈亏比/回撤/总收益来自 v1.2 纪律引擎（唯一权威）",
-                "夏普/波动/Calmar/VaR 等为平台通用口径补充指标，仅供横向对照",
+                "组合级 PIT 回测：投研结论逐日复现（三步法闸/档位仓位/大盘总仓/频率闸/熔断）"
+                " + 历史仓位与净值重建（逐日快照含现金/市值/持仓）",
+                "简化假设：信号日收盘价成交、T+1 与滑点费用不模拟，结果偏乐观",
                 f"回测引擎: {caliber.get('engine')}; 数据覆盖: {caliber.get('coverage_from')}",
             ],
         },
@@ -242,12 +277,16 @@ def run_backtest(db, start: str, end: str, codes: Optional[List[str]] = None,
 
         # vendored 以顶层 core/data/strategy 命名，与平台 core 包冲突，
         # 必须在干净子进程中运行（见 chan_engine_runner 说明）。
-        from .chan_engine_runner import run_engine
-        result = run_engine(dfs, asof=end)
+        # 组合级 PIT 回测（2026-11-27）：投研结论逐日复现 + 历史仓位/净值重建。
+        from .chan_engine_runner import run_portfolio_engine
+        index_rows = _load_index_rows(start, end)
+        result = run_portfolio_engine(dfs, index_rows, asof=end)
         stats = result.get("stats") or {}
         trades = result.get("trades") or []
+        portfolio = result.get("portfolio_stats") or {}
+        curve = result.get("equity_curve") or []
 
-        snapshots = _build_snapshots(trades, dfs, start, end)
+        snapshots = _snapshots_from_curve(curve)
         trade_objs = _build_trade_objs(trades)
         if len(snapshots) >= 2:
             # Evaluator 内部用 snap_date 相减求 days，必须传 date 对象；
@@ -260,8 +299,8 @@ def run_backtest(db, start: str, end: str, codes: Optional[List[str]] = None,
         cov = coverage()
         detail = _build_detail(
             run.id, run.name, start, end, stats, trades, snapshots, ev or {},
-            {"engine": "vendored/chan_v12 backtest_engine", "coverage_from": cov.get("coverage_from")},
-        )
+            {"engine": "vendored/chan_v12 run_portfolio_backtest（组合级 PIT）",
+             "coverage_from": cov.get("coverage_from")})
         html = build_html_report(detail)
         report_path = str(Path("data") / "chan_reports" / f"chan_backtest_{run.id}.html")
         rp = Path(report_path)
@@ -272,7 +311,9 @@ def run_backtest(db, start: str, end: str, codes: Optional[List[str]] = None,
             "discipline_version": D.version,
             "codes": selected,
             "n_symbols": len(dfs),
-            "caliber": "v1.2 + 平台 Evaluator 补充指标",
+            "engine": "run_portfolio_backtest",
+            "portfolio_stats": portfolio,
+            "caliber": "v1.2 组合级 PIT + 平台 Evaluator 补充指标",
         }, ensure_ascii=False)
         run.coverage_from = date.fromisoformat(cov["coverage_from"]) if cov.get("coverage_from") else None
         run.mode = cov.get("mode")

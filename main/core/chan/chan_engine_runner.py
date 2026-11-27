@@ -621,6 +621,55 @@ def run_intraday(codes: List[str], include_forming: bool = False) -> Dict[str, A
         return json.loads(Path(out).read_text(encoding="utf-8"))
 
 
+_PORTFOLIO_RUNNER = """\
+import json, os, sys
+root = sys.argv[1]
+inp = sys.argv[2]
+os.chdir(root)
+sys.path.insert(0, root)
+cfg = json.load(open(inp, encoding="utf-8"))
+import pandas as pd
+from data.tdx_client import set_asof_date
+from backtest.backtest_engine import run_portfolio_backtest
+set_asof_date(cfg.get("asof"))
+dfs = {code: pd.DataFrame(rows) for code, rows in cfg["dfs"].items()}
+idx = pd.DataFrame(cfg["index_rows"]) if cfg.get("index_rows") else None
+result = run_portfolio_backtest(dfs, index_df=idx)
+set_asof_date(None)
+json.dump(result, open(cfg["out"], "w", encoding="utf-8"),
+          ensure_ascii=False, default=str)
+"""
+
+
+def run_portfolio_engine(dfs: Dict[str, Any], index_rows: List[Dict[str, Any]],
+                         asof: Optional[str] = None) -> Dict[str, Any]:
+    """在干净子进程中跑 vendored run_portfolio_backtest（组合级 PIT 回测）。"""
+    root = vendor_path()
+    with tempfile.TemporaryDirectory() as td:
+        inp = os.path.join(td, "input.json")
+        out = os.path.join(td, "output.json")
+        payload = {
+            "asof": asof,
+            # 兼容 DataFrame 与行字典列表两种入参（测试/服务两条路径）
+            "dfs": {code: (df.to_dict(orient="records")
+                           if hasattr(df, "to_dict") else df)
+                    for code, df in dfs.items()},
+            "index_rows": index_rows or [],
+            "out": out,
+        }
+        Path(inp).write_text(
+            json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, "-c", _PORTFOLIO_RUNNER, root, inp],
+            cwd=root, capture_output=True, text=True, timeout=1800,
+            env=SUBPROCESS_ENV, encoding="utf-8", errors="replace",
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"vendored 组合回测失败：{proc.stderr[-2000:] or proc.stdout[-2000:]}")
+        return json.loads(Path(out).read_text(encoding="utf-8"))
+
+
 def run_engine(dfs: Dict[str, Any], asof: Optional[str] = None) -> Dict[str, Any]:
     """在干净子进程中跑 vendored run_backtest，返回 JSON 结果。"""
     root = vendor_path()
