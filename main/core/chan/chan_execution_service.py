@@ -75,9 +75,38 @@ def create_sheet(db, payload: Dict[str, Any]) -> Dict[str, Any]:
         reason = gate.get("error") or "；".join(gate.get("violations") or []) or "纪律闸未通过"
         return {"ok": False, "error": reason, "detail": discipline.risk_checks_payload(gate)}
 
+    sig_type = str(payload.get("signal_type") or "").upper()
+    # 命令单层三步法闸（2026-11-27）：OPEN/ADD 强制威科夫≥2 + 均线可操作，
+    # 服务端按当日缓存复算（不采信调用方）；REDUCE/CLOSE 豁免（止损/止盈
+    # 无条件执行铁律，不设选股闸）。
+    three_step = None
+    if sig_type in ("OPEN", "ADD"):
+        from . import chan_review_service as review
+        three_step = review.three_step_gate(str(payload["code"]), str(payload["trade_date"]))
+        if not three_step.get("ok"):
+            return {"ok": False, "error": three_step.get("error"),
+                    "detail": {"three_step": three_step}}
+
     computed = gate["computed"]
     snapshot = dict(payload.get("snapshot") or {})
-    snapshot["quantity"] = computed["quantity"]
+    if sig_type in ("REDUCE", "CLOSE"):
+        # 卖出/减仓数量 = 处置意图本身（持仓期止盈止损/人工复核的份额），
+        # 不得套用买入仓位公式；整手向下取整、≥100。
+        try:
+            sell_qty = int(payload.get("quantity") or 0)
+        except (TypeError, ValueError):
+            sell_qty = 0
+        sell_qty = max(0, sell_qty // 100 * 100)
+        if sell_qty < 100:
+            return {"ok": False, "error": "卖出/减仓数量须为 ≥100 的整手股数",
+                    "detail": {"three_step": three_step}}
+        snapshot["quantity"] = sell_qty
+        snapshot["sell_amount_source"] = "payload"
+        target_ratio = None
+    else:
+        snapshot["quantity"] = computed["quantity"]
+        target_ratio = computed["position_ratio"]
+    snapshot["three_step"] = three_step
     snapshot["discipline_input"] = gate["input"]
     snapshot["discipline_computed"] = computed
 
@@ -87,7 +116,7 @@ def create_sheet(db, payload: Dict[str, Any]) -> Dict[str, Any]:
         code=str(payload["code"]), name=payload.get("name"),
         source=payload.get("source"),
         signal_name=payload["signal_name"], signal_type=payload["signal_type"],
-        target_ratio=computed["position_ratio"], stop_price=computed["clipped_stop"],
+        target_ratio=target_ratio, stop_price=computed["clipped_stop"],
         tier=computed["tier"],
         risk_checks=json.dumps(discipline.risk_checks_payload(gate),
                               ensure_ascii=False, default=str),

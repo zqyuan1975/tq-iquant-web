@@ -3,9 +3,15 @@
 ====================================
 验证：胜率≥60%、盈亏比≥2.5:1、最大回撤≤10%、单笔风险≤0.6%（纪律 v1.2）。
 
-流程（逐日推进）：
-  持仓中 → 先止损后止盈平仓；空仓且非冷却 → 检测买点信号 → 开仓。
-简化假设：信号日收盘价买入（真实为14:30-14:50现价），T+1约束不模拟。
+两种模式：
+  1. backtest_single / run_backtest：逐标的独立回放（信号日收盘价买入，T+1 不模拟）。
+  2. run_portfolio_backtest（2026-11-27 新增）：组合级 PIT 回放——对「投研历史结论」
+     的回测：当日判据（缠论买点 + 威科夫评分≥2 + 均线可操作 + 妖股过滤）→
+     纪律仓位复现（档位反推 × 实际止损幅度风险约束 × 单票5% 铁律 × 大盘状态总仓
+     上限 × 频率闸 2/日·2/周·8/月 × 连续止损停3日 / 单周止损2次当周停 / 月回撤5%
+     停开仓）→ 组合现金账本 + 分批止盈真实卖出份额（1.5R 卖50%、2.5R 卖30%、
+     尾仓 20% 移动止盈）→ 逐日净值/持仓快照。
+简化假设（两模式同）：信号日收盘价买入（真实为14:30-14:50现价），T+1约束不模拟。
 """
 from typing import Dict, List, Any, Optional
 
@@ -84,7 +90,9 @@ def backtest_single(code: str, df: pd.DataFrame, config: Optional[Dict] = None) 
             }
             sl = check_stop_loss(item, prefix)
             if sl.get("stop"):
-                trades.append(_close_trade(code, position, i, cur_price, f"止损({sl.get('type','')})"))
+                trades.append(_close_trade(code, position, i, cur_price,
+                                           f"止损({sl.get('type','')})",
+                                           sell_date=str(df["date"].iloc[i])))
                 position = None
                 cooldown_until = i + cooldown_days
                 continue
@@ -95,7 +103,8 @@ def backtest_single(code: str, df: pd.DataFrame, config: Optional[Dict] = None) 
                     position["tp_stage"] = tp.get("stage", position.get("tp_stage", 0))
                 else:
                     trades.append(_close_trade(code, position, i, cur_price,
-                                               f"清仓止盈({tp.get('action')})"))
+                                               f"清仓止盈({tp.get('action')})",
+                                               sell_date=str(df["date"].iloc[i])))
                     position = None
                     continue
             # 移动止盈线按 MA5 / 回撤1.5ATR 动态更新（v1.2）
@@ -146,25 +155,35 @@ def backtest_single(code: str, df: pd.DataFrame, config: Optional[Dict] = None) 
 
     # 数据末尾仍有持仓：按最新价平仓（持仓中）
     if position is not None:
-        trades.append(_close_trade(code, position, n - 1, float(df["close"].iloc[-1]), "回测结束平仓"))
+        trades.append(_close_trade(code, position, n - 1, float(df["close"].iloc[-1]),
+                                   "回测结束平仓", sell_date=str(df["date"].iloc[-1])))
 
     return {"code": code, "trades": trades, "skipped": False}
 
 
-def _close_trade(code: str, pos: Dict, idx: int, price: float, reason: str) -> Dict[str, Any]:
-    """生成平仓交易记录"""
+def _close_trade(code: str, pos: Dict, idx: int, price: float, reason: str,
+                 sell_date: str = "") -> Dict[str, Any]:
+    """生成平仓交易记录。
+
+    2026-11-27 修复：sell_date 此前恒为空串 → calc_stats 的
+    ``t.get("sell_date")`` 过滤把全部交易丢弃，统计恒为 0 笔（严重统计缺陷）；
+    同时补 ``entry_price`` 键（平台 Evaluator FIFO 需要买入价）。
+    """
     pnl = (price / pos["entry_price"] - 1) * 100 if pos["entry_price"] > 0 else 0.0
     return {
         "code": code,
-        "name": "",
+        "name": pos.get("name", ""),
         "buy_date": pos["buy_date"],
         "buy_price": round(pos["entry_price"], 3),
+        "entry_price": round(pos["entry_price"], 3),
         "buy_type": pos["buy_type"],
-        "sell_date": "",
+        "sell_date": str(sell_date or ""),
         "sell_price": round(price, 3),
         "sell_reason": reason,
         "pnl_pct": round(pnl, 2),
         "hold_days": idx - pos["buy_idx"],
+        "position_pct": pos.get("position_pct"),
+        "shares": pos.get("shares"),
     }
 
 

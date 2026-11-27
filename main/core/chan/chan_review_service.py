@@ -14,6 +14,52 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .adapter import chan_module, vendor_path, D
+from .chan_engine_runner import run_signals
+
+# 三步法闸判定缓存（命令单层，(code, trade_date) → 结论；进程内复用防重复子进程）
+_GATE_CACHE: Dict[tuple, Dict[str, Any]] = {}
+
+
+def three_step_gate(code: str, trade_date: str) -> Dict[str, Any]:
+    """命令单层三步法闸（OPEN/ADD 强制）：威科夫评分 ≥2 且均线评分可操作（≥5）。
+
+    服务端按当日缓存复算（PIT 截断到 trade_date），**不采信调用方传值**——
+    让「威科夫定真假」从建议变成闸。阈值语义出处（非平台自创数字）：
+      - 威科夫 ≥2：vendored ``strategy/three_step.py`` 评分卡「四项 ≥2 通过」
+      - 均线 ≥5：vendored ``core/indicators.py`` calc_ma_score「≥5 可操作」
+    判据计算复用 run_signals 子进程（与信号明细/核心备选同标准）。
+    """
+    key = (str(code).zfill(6), str(trade_date)[:10])
+    hit = _GATE_CACHE.get(key)
+    if hit is not None:
+        return dict(hit)
+    try:
+        result = run_signals([key[0]], key[1].replace("-", ""))
+    except Exception as exc:  # noqa: BLE001
+        out = {"ok": False, "error": f"三步法闸判据计算失败：{exc}",
+               "code": key[0], "trade_date": key[1]}
+        _GATE_CACHE[key] = out
+        return dict(out)
+    rows = result.get("rows") or []
+    if not rows:
+        out = {"ok": False, "code": key[0], "trade_date": key[1],
+               "error": f"{key[0]} 在 {key[1]} 无缓存判据（请先同步最新K线）"}
+        _GATE_CACHE[key] = out
+        return dict(out)
+    row = rows[0]
+    wy = int(row.get("wyckoff_score") or 0)
+    ma = int(row.get("ma_score") or 0)
+    ok = wy >= 2 and ma >= 5
+    out = {
+        "ok": ok, "code": key[0], "trade_date": key[1],
+        "wyckoff_score": wy, "ma_score": ma,
+        "buy_action": row.get("buy_action"), "buy_signal": row.get("buy_signal"),
+        "error": None if ok else (
+            f"三步法闸未通过：威科夫 {wy}/4（须≥2）、均线评分 {ma}（须≥5 可操作）——"
+            "缠论定位置，威科夫定真假；宁可空仓等待，不因备选降标准"),
+    }
+    _GATE_CACHE[key] = out
+    return dict(out)
 
 
 def _reports_dir() -> Path:

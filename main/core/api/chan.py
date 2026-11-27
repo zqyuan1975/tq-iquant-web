@@ -103,6 +103,25 @@ def intraday(payload: Dict[str, Any] = Body(default={})):
         codes=codes, include_forming=bool(payload.get("include_forming"))))
 
 
+# ---------------- 自动调度器（30 分钟根收盘） ----------------
+
+@router.get("/scheduler")
+def scheduler_status():
+    """调度器状态：今日候选池 / 各 bar 收盘处理记录 / 触发清单 / 自动建单。"""
+    from core.chan import chan_scheduler
+    return ok(chan_scheduler.status())
+
+
+@router.post("/scheduler/toggle")
+def scheduler_toggle(payload: Dict[str, Any] = Body(...)):
+    """运行时启停调度器（仅本进程；持久默认看 config chan.scheduler_enabled）。"""
+    from core.chan import chan_scheduler
+    chan_scheduler.set_enabled(bool(payload.get("enabled")))
+    if chan_scheduler.enabled():
+        chan_scheduler.ensure_started()
+    return ok(chan_scheduler.status())
+
+
 # ---------------- 回测 ----------------
 
 @router.post("/backtest/run")

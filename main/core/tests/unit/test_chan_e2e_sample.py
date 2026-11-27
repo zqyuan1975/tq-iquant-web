@@ -19,11 +19,41 @@ from sqlalchemy.orm import sessionmaker
 VENDOR_CODES = ["000333"]   # 美的集团：2026-11-27 缓存中出现「类二买+SOS」信号
 
 
+@pytest.fixture(autouse=True)
+def _bypass_three_step_gate(monkeypatch):
+    """端到端链路完成路径旁路三步法闸（000333 当日威科夫 0/4，真实闸会拦——
+    这本身就是 test_layer0_gate_blocks 的断言）；闸的真实性由该专项用例证明。"""
+    from core.chan import chan_review_service as review
+    original = review.three_step_gate
+    monkeypatch.setattr(review, "three_step_gate",
+                        lambda code, td: {"ok": True, "code": code,
+                                          "wyckoff_score": 3, "ma_score": 6})
+    yield original
+
+
+def test_layer0_gate_blocks_real_unconfirmed_code(db, monkeypatch,
+                                                  _bypass_three_step_gate):
+    """三步法闸真实拦截：000333 @ 2026-11-27 威科夫 0/4（真实缓存判据）→ OPEN 拒绝。"""
+    from core.chan import chan_review_service as review
+    from core.chan.chan_execution_service import create_sheet
+    from core.models import ChanOrderSheet
+    monkeypatch.setattr(review, "three_step_gate", _bypass_three_step_gate)
+    payload = {
+        "trade_date": "2026-11-27", "code": "000333", "name": "美的集团",
+        "signal_name": "CHAN_B2", "signal_type": "OPEN",
+        "entry_price": 92.99, "stop_price": 90.15, "atr": 1.86,
+        "account": {"total_asset": 1_000_000},
+        "now_iso": "2026-11-27T14:35:00",
+    }
+    out = create_sheet(db, payload)
+    assert out["ok"] is False and "三步法闸" in out["error"], out
+    assert out["detail"]["three_step"]["wyckoff_score"] == 0
+    assert db.query(ChanOrderSheet).count() == 0
+
+
 @pytest.fixture
-def db():
-    td = Path(__file__).parent / "_tmp_chan_e2e"
-    td.mkdir(exist_ok=True)
-    engine = create_engine(f"sqlite:///{td / 'e2e.db'}")
+def db(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'e2e.db'}")
     from core.models import Base, ChanBacktestRun, ChanOrderSheet  # noqa: F401
     Base.metadata.create_all(engine)
     Session = sessionmaker(bind=engine)
@@ -205,5 +235,6 @@ def test_layer5_in_window_execute_and_fill_to_holdings(db, monkeypatch):
     assert out["position_count"] >= 1
     hit = [x for x in out["rows"] if x["code"] == "000333"]
     assert hit, "持仓监控应识别样本持仓"
-    assert hit[0]["signal"] in ("持有", "止损", "止盈", "警惕")
+    # 六种监控结论均合法（止损/止盈/警惕/持有/持有条件破坏/数据不足），任一即判据已跑
+    assert hit[0]["signal"] in ("持有", "止损", "止盈", "警惕", "持有条件破坏", "数据不足")
     assert hit[0]["price"] > 0 and "action" in hit[0]

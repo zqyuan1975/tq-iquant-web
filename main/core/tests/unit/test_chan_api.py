@@ -21,6 +21,18 @@ def chan_db():
     engine.dispose()
 
 
+@pytest.fixture(autouse=True)
+def _bypass_three_step_gate(monkeypatch):
+    """既有用例针对纪律闸/执行链，不针对三步法闸（真实缓存判据依赖数据）——
+    默认旁路并保留原函数供专项用例取回；三步法闸自身用例见下方两个。"""
+    from core.chan import chan_review_service as review
+    original = review.three_step_gate
+    monkeypatch.setattr(review, "three_step_gate",
+                        lambda code, trade_date: {"ok": True, "code": code,
+                                                  "wyckoff_score": 3, "ma_score": 6})
+    yield original
+
+
 def test_chan_routes_registered():
     from core.api.chan import router
     paths = {r.path for r in router.routes}
@@ -28,9 +40,46 @@ def test_chan_routes_registered():
     assert "/api/chan/backtest/run" in paths
     assert "/api/chan/sheet/build" in paths
     assert "/api/chan/sheet/{sheet_id}/execute" in paths
-    assert len(paths) == 20
+    assert len(paths) == 22
     assert "/api/chan/holdings" in paths
     assert "/api/chan/sheet/{sheet_id}/fill" in paths
+    assert "/api/chan/scheduler" in paths
+    assert "/api/chan/scheduler/toggle" in paths
+
+
+def test_three_step_gate_real_judgement_from_vendored_cache(_bypass_three_step_gate):
+    """闸的真实判据：run_signals 子进程按缓存复算（威科夫/均线结构化结论）。"""
+    gate = _bypass_three_step_gate("000001", "2025-06-30")
+    assert "ok" in gate and "wyckoff_score" in gate and "ma_score" in gate
+    assert isinstance(gate["ok"], bool)
+
+
+def test_three_step_gate_blocks_open_sheet(chan_db, monkeypatch):
+    """威科夫不足 → OPEN 命令单被闸拦截、不落库（REDUCE/CLOSE 豁免）。"""
+    from core.chan import chan_review_service as review
+    from core.chan.chan_execution_service import create_sheet
+    from core.models import ChanOrderSheet
+
+    monkeypatch.setattr(review, "three_step_gate",
+                        lambda code, td: {"ok": False, "code": code,
+                                          "error": "三步法闸未通过：威科夫 0/4（须≥2）",
+                                          "wyckoff_score": 0, "ma_score": 5})
+    payload = {
+        "trade_date": "2025-06-30", "code": "000001",
+        "signal_name": "CHAN_B2", "signal_type": "OPEN",
+        "entry_price": 10.0, "stop_price": 9.3, "atr": 0.35,
+        "account": {"total_asset": 1000000}, "market_state": "震荡",
+        "now_iso": "2025-06-30T14:35:00",
+    }
+    out = create_sheet(chan_db, payload)
+    assert out["ok"] is False and "三步法闸" in out["error"]
+    assert chan_db.query(ChanOrderSheet).count() == 0
+    # 卖出/止损豁免三步法闸（铁律：止损无条件执行）
+    sell_payload = dict(payload, signal_type="CLOSE", signal_name="SL",
+                        quantity=500)
+    out2 = create_sheet(chan_db, sell_payload)
+    assert out2.get("ok", True) is not False or "三步法" not in str(out2.get("error"))
+    assert int(out2["snapshot"]["quantity"]) == 500
 
 
 def test_discipline_endpoint_reads_vendored_only():

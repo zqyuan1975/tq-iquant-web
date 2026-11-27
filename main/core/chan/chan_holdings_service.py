@@ -15,6 +15,7 @@ from datetime import date, datetime
 from typing import Any, Dict, List, Optional
 
 from .chan_engine_runner import run_holdings
+from .adapter import D
 
 # 独立线专用 session，避免与主链 FileHandoff 目录串线
 _HANDOFF_SESSION = 900001
@@ -96,7 +97,8 @@ def _positions_from_filled(db, asof: date) -> List[Dict[str, Any]]:
         price = float(r.filled_price or 0)
         is_buy = str(r.signal_type or "").upper() in ("OPEN", "ADD")
         pos = by_code.setdefault(code, {
-            "code": code, "name": r.name, "quantity": 0, "entry_price": 0.0,
+            "code": code, "name": r.name, "quantity": 0, "orig_quantity": 0,
+            "entry_price": 0.0,
             "entry_date": str(r.trade_date), "initial_stop": 0.0,
             "buy_low": float(snap.get("buy_low") or 0),
             "buy_type": str(r.signal_name or ""), "tp_stage": 0, "stop_line": 0.0,
@@ -108,6 +110,7 @@ def _positions_from_filled(db, asof: date) -> List[Dict[str, Any]]:
             pos["entry_price"] = ((pos["entry_price"] * pos["quantity"] + price * qty) / total
                                   if total > 0 else pos["entry_price"])
             pos["quantity"] = total
+            pos["orig_quantity"] += qty          # 分批止盈份额基准（原建仓股数）
             pos["entry_date"] = str(r.trade_date)
             pos["initial_stop"] = float(r.stop_price or comp.get("clipped_stop") or 0)
             if pos["buy_low"] <= 0:
@@ -136,3 +139,118 @@ def evaluate(db, asof: Optional[str] = None) -> Dict[str, Any]:
         "market_drop": result.get("market_drop"),
         "position_count": len(positions),
     }
+
+
+# ---------------- 持仓期分批止盈自动化（2026-11-27） ----------------
+
+def _pending_tp_sheet_exists(db, code: str, signal_name: str, today: date) -> bool:
+    """同 code 同止盈档当日已有未完结单（draft/approved/submitted）→ 跳过防重。"""
+    from core.models import ChanOrderSheet
+    row = (db.query(ChanOrderSheet)
+           .filter(ChanOrderSheet.code == str(code).zfill(6))
+           .filter(ChanOrderSheet.signal_name == signal_name)
+           .filter(ChanOrderSheet.signal_type.in_(("REDUCE", "CLOSE")))
+           .filter(ChanOrderSheet.trade_date == today)
+           .filter(ChanOrderSheet.status.in_(("draft", "approved", "submitted")))
+           .first())
+    return row is not None
+
+
+def _lot_floor(n: int) -> int:
+    return max(0, int(n) // 100 * 100)
+
+
+def auto_take_profit_sheets(db, asof: Optional[str] = None,
+                            now_iso: Optional[str] = None) -> Dict[str, Any]:
+    """持仓期分批止盈自动化：监控输出止盈/止损动作 → 自动生成对应份额的
+    SELL 命令单（走同一确认/执行链，require_manual_approval 人工闸保留）。
+
+    映射（vendored holdings 判据 → 命令单）：
+      - 止盈 partial（stage1）→ REDUCE/TP1，份额 = 原建仓股数 × first_fraction
+      - 止盈 partial_2（stage2）→ REDUCE/TP2，份额 = 原建仓股数 × second_fraction
+      - 止盈 full_clear → CLOSE/TAIL（已分批过）或 CLOSE/TP2（直接清仓止盈）
+      - 止损（无条件执行铁律）→ CLOSE/SL 全清（仍需人工确认，零延迟草稿）
+      - 警惕（caution）不自动生成——属观察提示，人工裁量
+
+    份额基准 = 原建仓股数（orig_quantity），整手向下取整、夹 ≤ 当前净持仓；
+    tp_stage 推进由已成交 TP1/TP2/TAIL 回执驱动（_positions_from_filled 读取），
+    未完结单去重防重。止损/减仓豁免三步法闸与买入时段闸（纪律口径一致）。
+    """
+    from .chan_execution_service import create_sheet
+    from core.engine.live.timing import now_shanghai
+
+    day = _as_date(asof) if asof else date.today()
+    positions = _positions_from_filled(db, day)
+    if not positions:
+        return {"ok": True, "asof": str(day), "created": [], "checked": 0}
+    result = run_holdings(positions, asof=str(day))
+    rows = result.get("rows") or []
+    tp = D._cfg.get("take_profit") or {}
+    f1 = float(tp.get("first_fraction") or 0.5)
+    f2 = float(tp.get("second_fraction") or 0.3)
+    total_asset = _account_total_asset()
+    now_str = now_iso or now_shanghai().isoformat()
+    created, skipped = [], []
+    for row in rows:
+        code = str(row.get("code") or "").zfill(6)
+        signal = str(row.get("signal") or "")
+        action = str(row.get("action") or "")
+        net = int(row.get("quantity") or 0)
+        orig = int(row.get("orig_quantity") or net)
+        if net < 100:
+            continue
+        stage = int(row.get("tp_stage") or 0)
+        if signal == "止盈" and action == "减仓50%":
+            plan = ("REDUCE", "TP1", _lot_floor(min(orig * f1, net)))
+        elif signal == "止盈" and action == "再减30%":
+            plan = ("REDUCE", "TP2", _lot_floor(min(orig * f2, net)))
+        elif signal == "止盈" and action == "清仓止盈":
+            plan = ("CLOSE", "TAIL" if stage >= 2 else "TP2", net)
+        elif signal == "止损":
+            plan = ("CLOSE", "SL", net)
+        else:
+            continue
+        stype, sname, qty = plan
+        if qty < 100:
+            skipped.append({"code": code, "reason": f"份额 {qty} 股不足整手",
+                            "plan": sname})
+            continue
+        if _pending_tp_sheet_exists(db, code, sname, day):
+            skipped.append({"code": code, "reason": f"当日已有未完结 {sname} 单",
+                            "plan": sname})
+            continue
+        entry = float(row.get("entry_price") or 0)
+        stop = float(row.get("initial_stop") or 0)
+        atr = max((entry - stop) / 1.5, entry * 0.01) if entry > 0 and stop > 0 else entry * 0.02
+        payload = {
+            "trade_date": str(day), "code": code,
+            "name": row.get("name"), "source": "持仓监控自动化",
+            "signal_name": sname, "signal_type": stype,
+            "quantity": qty,
+            "entry_price": entry, "stop_price": stop or entry * 0.95,
+            "atr": round(atr, 3),
+            "account": {"total_asset": total_asset},
+            "now_iso": now_str,
+            "snapshot": {"tp_stage": stage, "r_mult": row.get("r_mult"),
+                         "detail": row.get("detail"),
+                         "stop_type": row.get("stop_type")},
+        }
+        sheet = create_sheet(db, payload)
+        if "error" in sheet:
+            skipped.append({"code": code, "reason": sheet["error"], "plan": sname})
+            continue
+        created.append({"sheet_id": sheet["id"], "code": code,
+                        "signal_name": sname, "signal_type": stype,
+                        "quantity": qty, "status": sheet["status"]})
+    return {"ok": True, "asof": str(day), "checked": len(rows),
+            "created": created, "skipped": skipped}
+
+
+def _account_total_asset() -> float:
+    """独立线资金基准（config chan.account_total_asset；纪律仓位的分母）。"""
+    try:
+        from core.config import load_config
+        ch = (load_config() or {}).get("chan") or {}
+        return float(ch.get("account_total_asset") or 1_000_000)
+    except Exception:  # noqa: BLE001
+        return 1_000_000.0

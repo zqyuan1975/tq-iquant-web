@@ -270,6 +270,18 @@ async def lifespan(app: FastAPI):
         except Exception:  # noqa: BLE001 — 调度失败不得阻断交易主服务
             logger.exception("盘后对账重锚调度启动失败（主服务继续运行）")
             baseline_scheduler = None
+    # 缠论投研自动调度（daemon 线程，30 分钟 bar 收盘）：数据刷新 + 持仓止盈自动
+    # 建单 + 盘中触发检测；14:30 bar 自动生成 OPEN 命令单（draft），人工确认/
+    # 执行闸保留。开关见 config chan.scheduler_enabled（默认关）。
+    if os.environ.get("TQ_CHAN_SCHEDULER_DISABLED") == "1":
+        logger.info("缠论投研自动调度已禁用（TQ_CHAN_SCHEDULER_DISABLED=1）")
+    else:
+        try:
+            from core.chan.chan_scheduler import ensure_started as _chan_sched_start
+            _chan_sched_start()
+            logger.info("缠论投研自动调度线程已拉起（enabled 见 chan.scheduler_enabled）")
+        except Exception:  # noqa: BLE001 — 调度失败不得阻断交易主服务
+            logger.exception("缠论投研自动调度启动失败（主服务继续运行）")
     # 开机自启（2026-11-25）：只拉起用户显式勾选「随系统一起启动」的会话（默认关）。
     # 后台任务、串行启动、单个失败只告警；TQ_LIVE_AUTOSTART_DISABLED=1 可整体关闭。
     # 与上方僵尸清理的顺序：先置 stopped（冷启动），再由本任务按勾选重新拉起。

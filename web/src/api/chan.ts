@@ -238,3 +238,32 @@ export async function runChanIntraday(req?: { codes?: string[]; include_forming?
   const res = await api.post<ApiResponse<ChanIntradayResult>>('/chan/intraday', req || {})
   return res.data.data
 }
+
+// ---------------- 自动调度器（30 分钟根收盘） ----------------
+
+export interface ChanSchedulerStatus {
+  enabled: boolean
+  running: boolean
+  config: { scheduler_enabled: boolean; account_total_asset: number; bar_closes: string[] }
+  today: {
+    candidates: Array<Record<string, unknown>>
+    candidates_error: string | null
+    boundaries_done: string[]
+    triggers: Array<{ boundary: string; codes: string[]; detail: Record<string, string> }>
+    sheets_created: Array<{ sheet_id: number; code: string; signal_name: string; quantity: number; status: string }>
+    tp_created: Array<{ sheet_id: number; code: string; signal_name: string; quantity: number }>
+    errors: Array<Record<string, unknown>>
+    last_run: string | null
+  }
+  next_bar_close: string | null
+}
+
+export async function getChanScheduler() {
+  const res = await api.get<ApiResponse<ChanSchedulerStatus>>('/chan/scheduler')
+  return res.data.data
+}
+
+export async function toggleChanScheduler(enabled: boolean) {
+  const res = await api.post<ApiResponse<ChanSchedulerStatus>>('/chan/scheduler/toggle', { enabled })
+  return res.data.data
+}

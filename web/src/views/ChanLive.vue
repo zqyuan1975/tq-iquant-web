@@ -8,8 +8,26 @@ import { useTable } from '../composables/useTable'
 import {
   getChanSheets, buildChanSheet, executeChanSheet, getChanHoldings, fillChanSheet,
   getChanDataHealth, refreshChanData, runChanIntraday,
-  type ChanSheet, type ChanHoldingRow, type ChanDataHealth, type ChanIntradayRow,
+  getChanScheduler, toggleChanScheduler,
+  type ChanSheet, type ChanHoldingRow, type ChanDataHealth,
+  type ChanIntradayRow, type ChanSchedulerStatus,
 } from '../api/chan'
+
+// ---- 自动调度器（30 分钟根收盘） ----
+const sched = ref<ChanSchedulerStatus | null>(null)
+const schedBusy = ref(false)
+async function loadScheduler() {
+  try { sched.value = await getChanScheduler() }
+  catch { sched.value = null }
+}
+async function toggleScheduler() {
+  schedBusy.value = true
+  try {
+    sched.value = await toggleChanScheduler(!(sched.value?.enabled))
+  } catch (e: any) {
+    errorMsg.value = e?.message || '调度器开关失败'
+  } finally { schedBusy.value = false }
+}
 
 // ---- 盘中 30 分钟入场确认（30分MACD金叉+底分型，vendored 判据） ----
 const intraCodes = ref('')
@@ -237,7 +255,7 @@ async function doExecute(s: ChanSheet) {
   }
 }
 
-onMounted(() => { load(); loadHealth() })
+onMounted(() => { load(); loadHealth(); loadScheduler() })
 </script>
 
 <template>
@@ -337,7 +355,52 @@ onMounted(() => { load(); loadHealth() })
     </div>
 
     <div class="frame">
-      <div class="frame-head"><span class="frame-num">03</span><span class="frame-title">待审批（独立队列，不写主链）</span></div>
+      <div class="frame-head">
+        <span class="frame-num">03</span><span class="frame-title">自动调度（30 分钟根收盘：刷新 → 止盈建单 → 触发检测 → 14:30 自动生成 OPEN 单）</span>
+        <div class="frame-actions">
+          <span class="status-chip">
+            <span class="status-dot" :class="sched?.enabled ? 'online' : 'offline'" />
+            {{ sched?.enabled ? '调度中' : '已停用' }}
+          </span>
+          <button class="btn btn-sm" :disabled="schedBusy" @click="toggleScheduler">
+            {{ sched?.enabled ? '停用调度' : '启用调度' }}</button>
+        </div>
+      </div>
+      <div class="frame-body">
+        <div class="form-line">
+          <span class="form-hint" style="margin:0">
+            今日候选 {{ (sched?.today?.candidates as any[])?.length ?? 0 }} 只（三步法闸通过且缠论买点成立）｜
+            已处理 bar：{{ (sched?.today?.boundaries_done as string[])?.join('、') || '—' }}｜
+            下一 bar：{{ sched?.next_bar_close || '—' }}
+            <template v-if="sched?.today?.candidates_error">｜{{ sched?.today?.candidates_error }}</template>
+          </span>
+        </div>
+        <div v-if="(sched?.today?.triggers as any[])?.length" class="card table-wrap" style="margin-top:8px">
+          <table>
+            <thead><tr><th>bar 收盘</th><th>触发标的</th><th>判定依据</th></tr></thead>
+            <tbody>
+              <tr v-for="(t, i) in sched!.today.triggers" :key="i">
+                <td class="num">{{ t.boundary }}</td>
+                <td>{{ t.codes.join('、') }}</td>
+                <td class="detail-cell">{{ Object.values(t.detail || {}).join('；') }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+        <div v-if="(sched?.today?.sheets_created as any[])?.length" class="form-hint" style="margin-top:8px">
+          自动生成命令单：{{ (sched!.today.sheets_created as any[]).map(s => `#${s.sheet_id} ${s.code} ${s.signal_name} ${s.quantity}股`).join('；') }}
+          （draft，待人工确认 + 窗口内执行）</div>
+        <div v-if="(sched?.today?.tp_created as any[])?.length" class="form-hint" style="margin-top:8px">
+          持仓止盈/止损自动建单：{{ (sched!.today.tp_created as any[]).map(s => `#${s.sheet_id} ${s.code} ${s.signal_name} ${s.quantity}股`).join('；') }}
+          （draft，待人工确认 + 执行）</div>
+        <p class="form-hint">候选池 = 当日「三步法闸通过（威科夫≥2 + 均线可操作）且缠论买点成立」的标的；
+          0 触发不建单（宁可空仓等待）；命令单停留在 draft，人工确认后窗口内执行。
+          调度默认关（config chan.scheduler_enabled），此处开关仅本进程生效。</p>
+      </div>
+    </div>
+
+    <div class="frame">
+      <div class="frame-head"><span class="frame-num">04</span><span class="frame-title">待审批（独立队列，不写主链）</span></div>
       <div class="frame-body">
         <ChanApprovalPanel :sheets="sheets" :busy-id="busyId"
           @approved="load" @error="m => errorMsg = m" />
@@ -345,7 +408,7 @@ onMounted(() => { load(); loadHealth() })
     </div>
 
     <div class="frame">
-      <div class="frame-head"><span class="frame-num">04</span><span class="frame-title">命令单列表</span></div>
+      <div class="frame-head"><span class="frame-num">05</span><span class="frame-title">命令单列表</span></div>
       <div class="frame-body">
         <TableToolbar :filters="filterSpecs" :keyword="{ label: '代码/信号' }"
           :search-text="searchText" :filter-state="filterState"
@@ -383,7 +446,7 @@ onMounted(() => { load(); loadHealth() })
     </div>
 
     <div class="frame">
-      <div class="frame-head"><span class="frame-num">05</span><span class="frame-title">持仓监控（vendored 止盈止损判定，仅独立线成交单）</span></div>
+      <div class="frame-head"><span class="frame-num">06</span><span class="frame-title">持仓监控（vendored 止盈止损判定，仅独立线成交单）</span></div>
       <div class="frame-body">
         <div class="form-line" style="margin-bottom:10px">
           <label>判定日 <input v-model="holdingsAsOf" type="date" class="field-select" /></label>

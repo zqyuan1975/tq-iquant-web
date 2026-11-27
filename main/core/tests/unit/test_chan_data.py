@@ -107,7 +107,7 @@ def test_chan_data_routes_registered():
     paths = {r.path for r in router.routes}
     assert "/api/chan/data/refresh" in paths
     assert "/api/chan/data/health" in paths
-    assert len(paths) == 20, "17 个既有路由 + data/refresh + data/health + intraday"
+    assert len(paths) == 22, "17 个既有路由 + data 2 + intraday + scheduler 2"
 
 
 # ---------------- refresh：平台 TQ 唯一通道 ----------------
@@ -221,7 +221,7 @@ def test_intraday_route_registered():
     from core.api.chan import router
     paths = {r.path for r in router.routes}
     assert "/api/chan/intraday" in paths
-    assert len(paths) == 20
+    assert len(paths) == 22
 
 
 def test_intraday_runs_vendored_judgement_in_subprocess(cache_dir, monkeypatch):
