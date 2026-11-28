@@ -5742,6 +5742,26 @@ _HEALTH_INFLIGHT: Dict[int, float] = {}
 _HEALTH_CACHE: Dict[Tuple[int, bool], Tuple[float, dict]] = {}
 
 
+def _chan_live_inflight_count(db: Session) -> int:
+    """缠论实盘在途真实委托数（status=submitted 且 snapshot.execution_mode=live）。"""
+    from core.models import ChanOrderSheet
+
+    try:
+        rows = (db.query(ChanOrderSheet)
+                .filter(ChanOrderSheet.status == "submitted").all())
+    except Exception:
+        return 0
+    count = 0
+    for r in rows:
+        try:
+            snap = json.loads(r.snapshot) if r.snapshot else {}
+        except (ValueError, TypeError):
+            snap = {}
+        if str((snap or {}).get("execution_mode") or "").lower() == "live":
+            count += 1
+    return count
+
+
 def start_session(
     db: Session,
     session_id: int,
@@ -5771,6 +5791,14 @@ def start_session(
     if session_id in engines:
         # 幂等：已在跑，直接返回（无 engine 新建，路由据此返回 ok running）
         return None, session, None
+    # 栏目互斥（2026-11-28，用户决策：只允许一个栏目的实盘）：缠论实盘有在途
+    # 真实委托（submitted + live）时禁止启动主链实盘——等订单生命周期守护收敛
+    # （成交/撤单/追价耗尽）后再启动。simulation 不受限。
+    _chan_live = _chan_live_inflight_count(db)
+    if _chan_live:
+        return None, None, (409, (
+            f"栏目互斥：缠论实盘有 {_chan_live} 笔在途真实委托（submitted+live）——"
+            "等生命周期守护收敛（成交/撤单/追价耗尽）后再启动主链实盘会话"))
     # B5：执行模式需在资源冲突检查前确定——影子模式只读行情、不占真实通道/账户/键鼠
     execution_mode = getattr(session, "execution_mode", None) or "auto"
     is_shadow = execution_mode == "shadow"

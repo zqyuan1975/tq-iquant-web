@@ -30,7 +30,7 @@ import json
 import os
 import subprocess
 import sys
-from datetime import date
+from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -46,6 +46,11 @@ from .chan_engine_runner import run_intraday
 
 def _cache_dir() -> Path:
     return Path(vendor_path()) / "state" / "data_cache"
+
+
+def _now_shanghai() -> datetime:
+    from core.engine.live.timing import now_shanghai
+    return now_shanghai()
 
 
 def expected_latest_trading_day(now=None) -> date:
@@ -120,6 +125,92 @@ def _validate_min30_rows(rows: List[dict]) -> List[str]:
     if keys != sorted(keys):
         problems.append("(date,second) 乱序")
     return problems
+
+
+def _bucket_for_label(label: str) -> Optional[str]:
+    """1m 分钟标签（bar_time ``YYYY-MM-DD HH:MM``）→ 30 分钟桶结束时刻 HHMMSS。
+
+    A 股 30 分钟桶：10:00/10:30/11:00/11:30/13:30/14:00/14:30/15:00；
+    13:00 孪生标签按源约定（fold_lunch_labels）改标 11:30（区间 11:29–11:30）。
+    """
+    try:
+        t = str(label).split(" ")[1][:5]
+    except IndexError:
+        return None
+    if t == "13:00":
+        return "113000"
+    try:
+        minutes = int(t[:2]) * 60 + int(t[3:5])
+    except (ValueError, IndexError):
+        return None
+    for bh, bm in ((10, 0), (10, 30), (11, 0), (11, 30),
+                   (13, 30), (14, 0), (14, 30), (15, 0)):
+        b = bh * 60 + bm
+        if b - 30 < minutes <= b:
+            return f"{bh:02d}{bm:02d}00"
+    return None
+
+
+def _merge_min30_from_minutes(code: str, market: str, today: str,
+                              store=None) -> Dict[str, Any]:
+    """①盘中数据下载借用：平台 MinuteStore（盘中循环下载入库的 1m）→
+    30 分钟桶聚合 → 合入缠论 min30 缓存的**当日根**。
+
+    背景：tqcenter 分钟级数据盘中只到上一交易日（TQ 1.3.1 手册口径），
+    平台分钟下载链（通达信 7709 直连 → 自有存储）盘中可得当日 1m——
+    借用即可，不重造取数。聚合桶含「形成中」桶，同键以分钟聚合为准，
+    后续刷新自然定型。store 可注入（测试桩）。
+    """
+    try:
+        if store is None:
+            from core.config import load_config
+            from core.services.minute_download import MinuteStore
+            sec = ((load_config() or {}).get("live") or {}).get("minute_download") or {}
+            store = MinuteStore(sec.get("store_path") or None)
+        bars = store.bars_between(str(code).zfill(6), "1m",
+                                  f"{today} 09:30", f"{today} 15:00")
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "reason": f"分钟库读取失败: {exc}"}
+    if not bars:
+        return {"ok": False, "reason": "minute_store_empty"}
+    agg: Dict[tuple, dict] = {}
+    for b in bars:
+        sec_key = _bucket_for_label(str(b.get("bar_time") or ""))
+        if not sec_key:
+            continue
+        k = (today, sec_key)
+        row = agg.setdefault(k, {
+            "date": today, "second": sec_key,
+            "open": round(float(b.get("open") or 0), 3),
+            "high": round(float(b.get("high") or 0), 3),
+            "low": round(float(b.get("low") or 0), 3),
+            "close": round(float(b.get("close") or 0), 3),
+            "volume": 0.0, "amount": 0.0,
+        })
+        row["high"] = max(row["high"], float(b.get("high") or 0))
+        row["low"] = min(row["low"], float(b.get("low") or 0))
+        row["close"] = round(float(b.get("close") or 0), 3)
+        row["volume"] = round(row["volume"] + float(b.get("volume") or 0), 2)
+        row["amount"] = round(row["amount"] + float(b.get("amount") or 0), 2)
+    if not agg:
+        return {"ok": False, "reason": "no_valid_buckets"}
+    old30 = _load_rows(code, market, period="min30")
+    by_key = {(r.get("date", ""), str(r.get("second", "")).zfill(6)): r
+              for r in old30}
+    added = sum(1 for k in agg if k not in by_key)
+    for k, r in agg.items():
+        by_key[k] = r          # 当日根以分钟聚合为准（同键覆盖）
+    merged = _recompute_pct([by_key[k] for k in sorted(by_key)])
+    problems = _validate_min30_rows(merged)
+    if problems:
+        return {"ok": False, "reason": f"校验未落盘: {'; '.join(problems)}"}
+    payload = {
+        "code": code, "period": "min30", "market": market,
+        "saved_at": pd.Timestamp.now().isoformat(),
+        "rows": merged,
+    }
+    _write_cache_json(_cache_dir() / f"{market}_{str(code).zfill(6)}_min30.json", payload)
+    return {"ok": True, "added": added, "buckets": len(agg)}
 
 
 def _extract_bars(fields: Dict[str, Any], minute: bool) -> List[dict]:
@@ -317,7 +408,11 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
         # 30 分钟K：按 (date, second) 并集合并，同键以 TQ 新数据为准——既修复
         # 占位行，也让「形成中」的 30 分钟根随抓取更新（收盘后即定型）。
         # 无论日线是否「已是最新」都执行（盘中日线恒最新，早退冻结过 30 分钟根）。
+        # TQ 30 分钟无当日根时（tqcenter 分钟级盘中只到上一交易日，TQ 1.3.1
+        # 手册口径）→ 借平台分钟下载链（MinuteStore 当日 1m → 30 分钟桶聚合）。
         day_row["min30_added"] = None
+        day_row["min30_src"] = None
+        _today = _now_shanghai().strftime("%Y-%m-%d")
         if market == "A" and sym in min30_by_symbol:
             old30 = _load_rows(code, market, period="min30")
             inc30 = _extract_bars(min30_by_symbol[sym], minute=True)
@@ -343,6 +438,14 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
                     _write_cache_json(_cache_dir() / f"{market}_{code}_min30.json",
                                       payload30)
                     day_row["min30_added"] = added30
+                    day_row["min30_src"] = "tq"
+        elif market == "A":
+            m30 = _merge_min30_from_minutes(code, market, _today)
+            if m30.get("ok"):
+                day_row["min30_added"] = m30.get("added")
+                day_row["min30_src"] = "minutes"
+            else:
+                day_row["min30_msg"] = f"30分钟K分钟库回退未命中: {m30.get('reason')}"
         results.append(day_row)
         if day_row["ok"]:
             n_ok += 1

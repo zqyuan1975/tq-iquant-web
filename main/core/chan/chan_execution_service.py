@@ -178,6 +178,18 @@ def execute_sheet(sheet_id: int, db, engine: Optional[str] = None,
     if r.status != "approved":
         return {"ok": False, "error": f"状态 {r.status} 不可执行，须先人工确认（draft→approved）"}
 
+    # 栏目互斥（2026-11-28，用户决策：只允许一个栏目的实盘）：主链实盘会话
+    # 运行中时禁止缠论实盘执行（同一资金账户/同一通达信客户端，并发下单互扰）。
+    # simulation 仿真不下真单，不受限。
+    if str(mode).lower() == "live":
+        from core.models import LiveSession
+        running = db.query(LiveSession).filter(
+            LiveSession.status.in_(("running", "stopping"))).count()
+        if running:
+            return {"ok": False, "error": (
+                f"栏目互斥：主链实盘会话运行中 {running} 个——请先停止主链实盘会话，"
+                "再执行缠论命令单（simulation 仿真不受限）")}
+
     eng = engine or r.engine
     if eng not in ALLOWED_ENGINES:
         return {"ok": False, "error": f"不支持的引擎 {eng}（可选 {sorted(ALLOWED_ENGINES)}）"}
