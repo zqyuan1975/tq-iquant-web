@@ -118,3 +118,6 @@ scripts/
 鍥炴祴绉诲姩姝㈡崯鏀剁泭鏍告煡鎶ュ憡-*.html
 鍥炴祴绉诲姩姝㈡崯鏀剁泭鏍告煡鎶ュ憡-*.pdf
 .trae-html-share-packages/
+
+# 缠论结构图运行产物（vendored build_html_report 输出，按次生成不入库）
+main/vendor/chan_v12/reports/report_*_2*.html
