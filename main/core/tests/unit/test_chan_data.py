@@ -1,4 +1,4 @@
-"""缠论数据连接层测试（缺口①②收口）：
+﻿"""缠论数据连接层测试（缺口①②收口）：
 
 1. 连接器层唯一取数通道 = 平台 TQ SDK（锚定 config tdx_path，绝不走
    vendored 工具的 127.0.0.1:17709 HTTP 端口——该端口按 TDX 实例启动顺序
@@ -107,7 +107,7 @@ def test_chan_data_routes_registered():
     paths = {r.path for r in router.routes}
     assert "/api/chan/data/refresh" in paths
     assert "/api/chan/data/health" in paths
-    assert len(paths) == 22, "17 个既有路由 + data 2 + intraday + scheduler 2"
+    assert len(paths) == 24, "17 个既有路由 + data 2 + intraday + scheduler 2"
 
 
 # ---------------- refresh：平台 TQ 唯一通道 ----------------
@@ -221,7 +221,7 @@ def test_intraday_route_registered():
     from core.api.chan import router
     paths = {r.path for r in router.routes}
     assert "/api/chan/intraday" in paths
-    assert len(paths) == 22
+    assert len(paths) == 24
 
 
 def test_intraday_runs_vendored_judgement_in_subprocess(cache_dir, monkeypatch):

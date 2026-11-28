@@ -40,6 +40,7 @@ vi.mock('../api/chan', () => ({
      n_files: 441, guard_ok: true, guard_output: 'OK',
    }),
    refreshChanData: vi.fn().mockResolvedValue({ ok: true, reason_code: null, message: '完成 0/0', results: [] }),
+   getChanHoldingsCurve: vi.fn().mockResolvedValue({ rows: [] }),
  }))
 
 import ChanReview from '../views/ChanReview.vue'
@@ -104,8 +105,7 @@ describe('ChanReview.vue — 缠论投研页', () => {
     expect(w.text()).toContain('同步一致')
   })
 
-  it('复盘报告 ≥10 行长表格默认折叠，可展开也可收起；短表格保持原样', async () => {
-    const rows = Array.from({ length: 12 }, (_, i) => `| 6000${String(i).padStart(2, '0')} | 股票${i} |`).join('\n')
+  it('复盘报告 ≥10 行长表格默认折叠，可展开也可收起；短表格保持原样', async () => {    const rows = Array.from({ length: 12 }, (_, i) => `| 6000${String(i).padStart(2, '0')} | 股票${i} |`).join('\n')
     const md = '## 一、候选池\n\n| 代码 | 名称 |\n|---|---|\n' + rows
       + '\n\n## 二、短表\n\n| A | B |\n|---|---|\n| 1 | 2 |\n| 3 | 4 |\n'
     // 挂载路径会触发两次 loadReview（selectedDate watch + onMounted），两次都喂长表
@@ -126,6 +126,41 @@ describe('ChanReview.vue — 缠论投研页', () => {
     // 12 行表被折叠包裹，2 行短表保持裸表格
     expect(w.findAll('.md-table-fold table').length).toBe(1)
     expect(w.findAll('table').length).toBe(2)
+  })
+
+  it('报告表格卡片化：数字格右对齐 + 买点徽章 + 点击行跳信号明细筛选', async () => {
+    const md = '## 一、候选池\n\n| 代码 | 名称 | 缠论买点类型 | 关键结构 |\n|---|---|---|---|\n'
+      + '| 000333 | 美的集团 | 三买 | 突破中枢回踩 |\n| 600519 | 贵州茅台 | — | 中枢内 |\n'
+      + '\n补充说明文字。'
+    vi.mocked(getChanReview).mockResolvedValueOnce({ date: '2026-11-25', markdown: md })
+    vi.mocked(getChanReview).mockResolvedValueOnce({ date: '2026-11-25', markdown: md })
+    const w = mount(ChanReview)
+    await flushPromises()
+    await flushPromises()
+    const linkRows = w.findAll('tr[data-chan-code]')
+    expect(linkRows.length).toBe(2)                       // 两行行首格均为 6 位代码
+    expect(linkRows[0].text()).toContain('三买')
+    // 买点列徽章化（红=看多）；「—」无徽章
+    expect(linkRows[0].find('.badge-red').exists()).toBe(true)
+    expect(linkRows[1].find('.badge-red').exists()).toBe(false)
+    // 点击行 → 跳信号明细 + 关键词筛选
+    await linkRows[0].trigger('click')
+    expect(w.text()).toContain('缠论买点')
+    expect((w.vm as any).$.setupState.searchText).toBe('000333')
+  })
+
+  it('信号明细行「图」→ 内嵌缠论结构图查看器', async () => {
+    const w = mount(ChanReview)
+    await flushPromises()
+    await w.findAll('.tabs .btn')[1].trigger('click')
+    await flushPromises()
+    expect(w.find('iframe').exists()).toBe(false)
+    const btn = w.findAll('button').find(b => b.text() === '图')
+    expect(btn).toBeTruthy()
+    await btn!.trigger('click')
+    const iframe = w.find('iframe')
+    expect(iframe.exists()).toBe(true)
+    expect(iframe.attributes('src')).toBe('/api/chan/chart?code=000001&date=2026-11-25')
   })
 
   it('回测报告内嵌展示（不弹新窗口）', async () => {

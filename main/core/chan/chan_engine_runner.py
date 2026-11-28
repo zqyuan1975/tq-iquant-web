@@ -676,6 +676,72 @@ def run_portfolio_engine(dfs: Dict[str, Any], index_rows: List[Dict[str, Any]],
         return json.loads(Path(out).read_text(encoding="utf-8"))
 
 
+_CHART_RUNNER = """\
+import json, os, sys
+root = sys.argv[1]
+inp = sys.argv[2]
+os.chdir(root)
+sys.path.insert(0, root)
+cfg = json.load(open(inp, encoding="utf-8"))
+from data.tdx_client import load_kline_cache, load_quote_cache, set_asof_date
+from main import analyze_single
+from core.chan import find_bi, find_zhongshu
+from core.indicators import macd
+from reports.html_report import build_html_report
+code = str(cfg["code"]).zfill(6)
+set_asof_date(cfg.get("asof"))
+out = {"html": None, "error": None}
+try:
+    dfd = load_kline_cache(code, "day")
+    if dfd is None or len(dfd) < 60:
+        out["error"] = f"日线数据不足（{0 if dfd is None else len(dfd)} 根），先同步最新K线"
+    else:
+        r = analyze_single(code)
+        chan_result = {
+            "bi_count": r.get("chan", {}).get("bi_count", 0),
+            "zhongshu_count": r.get("chan", {}).get("zhongshu_count", 0),
+            "chan_status": r.get("chan", {}).get("status", ""),
+            "buy_points": r.get("chan", {}).get("buy_points", {}),
+            "sell_points": r.get("chan", {}).get("sell_points", {}),
+        }
+        m = macd(dfd["close"])
+        bi_list = find_bi(dfd)
+        chan_result["bi_list"] = bi_list
+        chan_result["zhongshu_list"] = find_zhongshu(bi_list)
+        quote = load_quote_cache(code)
+        index_df = load_kline_cache("000001", "day", market="INDEX")
+        path = build_html_report(code, dfd, chan_result, quote=quote, index_df=index_df)
+        with open(path, encoding="utf-8") as f:
+            out["html"] = f.read()
+        out["path"] = path
+except Exception as e:
+    import traceback
+    out["error"] = f"{type(e).__name__}: {e}; {traceback.format_exc()[-600:]}"
+set_asof_date(None)
+json.dump(out, open(cfg["out"], "w", encoding="utf-8"), ensure_ascii=False)
+"""
+
+
+def run_chart(code: str, asof: Optional[str] = None) -> Dict[str, Any]:
+    """在干净子进程中生成单票缠论结构 HTML 图（K线+笔+中枢+买卖点+指数）。"""
+    root = vendor_path()
+    with tempfile.TemporaryDirectory() as td:
+        inp = os.path.join(td, "input.json")
+        out = os.path.join(td, "output.json")
+        Path(inp).write_text(
+            json.dumps({"code": code, "asof": asof, "out": out}, ensure_ascii=False),
+            encoding="utf-8")
+        proc = subprocess.run(
+            [sys.executable, "-c", _CHART_RUNNER, root, inp],
+            cwd=root, capture_output=True, text=True, timeout=300,
+            env=SUBPROCESS_ENV, encoding="utf-8", errors="replace",
+        )
+        if proc.returncode != 0:
+            raise RuntimeError(
+                f"vendored 图表生成失败：{proc.stderr[-1500:] or proc.stdout[-1500:]}")
+        return json.loads(Path(out).read_text(encoding="utf-8"))
+
+
 def run_engine(dfs: Dict[str, Any], asof: Optional[str] = None) -> Dict[str, Any]:
     """在干净子进程中跑 vendored run_backtest，返回 JSON 结果。"""
     root = vendor_path()

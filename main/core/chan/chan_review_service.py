@@ -169,6 +169,31 @@ def get_discipline() -> Dict[str, Any]:
     }
 
 
+def chart_html(code: str, day: Optional[str] = None) -> Dict[str, Any]:
+    """单票缠论结构 HTML 图（K线+笔+中枢+买卖点+上证指数，PIT 截断到 day）。
+
+    vendored ``build_html_report`` 子进程生成（与技能 ``main.py html`` 同口径）。
+    """
+    from .chan_engine_runner import run_chart
+
+    normalized = str(code).replace(".SH", "").replace(".SZ", "").replace(".BJ", "")
+    normalized = "".join(ch for ch in normalized if ch.isdigit())[:6]
+    if len(normalized) != 6:
+        return {"code": code, "error": "代码须为 6 位数字"}
+    asof = None
+    if day:
+        n = day.replace("-", "")
+        if len(n) == 8 and n.isdigit():
+            asof = f"{n[:4]}-{n[4:6]}-{n[6:]}"
+    try:
+        result = run_chart(normalized, asof=asof)
+    except RuntimeError as exc:
+        return {"code": normalized, "error": str(exc)[-400:]}
+    if result.get("error"):
+        return {"code": normalized, "error": result["error"]}
+    return {"code": normalized, "asof": asof, "html": result.get("html")}
+
+
 def rebuild_review(day: str) -> Dict[str, Any]:
     """显式 PIT 重算（同步执行，长任务由路由层决定异步化）。
 

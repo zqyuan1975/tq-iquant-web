@@ -1,4 +1,4 @@
-"""缠论线 API 与服务的隔离测试（不碰生产 DB、不下真实订单、不污染全局 db 模块）。"""
+﻿"""缠论线 API 与服务的隔离测试（不碰生产 DB、不下真实订单、不污染全局 db 模块）。"""
 from __future__ import annotations
 
 import tempfile
@@ -40,7 +40,7 @@ def test_chan_routes_registered():
     assert "/api/chan/backtest/run" in paths
     assert "/api/chan/sheet/build" in paths
     assert "/api/chan/sheet/{sheet_id}/execute" in paths
-    assert len(paths) == 22
+    assert len(paths) == 24
     assert "/api/chan/holdings" in paths
     assert "/api/chan/sheet/{sheet_id}/fill" in paths
     assert "/api/chan/scheduler" in paths

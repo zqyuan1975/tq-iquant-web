@@ -254,3 +254,58 @@ def _account_total_asset() -> float:
         return float(ch.get("account_total_asset") or 1_000_000)
     except Exception:  # noqa: BLE001
         return 1_000_000.0
+
+
+def daily_curve(db, days: int = 60) -> Dict[str, Any]:
+    """独立线持仓市值曲线（历史仓位复现小图数据源）。
+
+    逐成交日推进：净持仓（FIFO 聚合已成交 BUY/SELL）× 当日收盘（vendored
+    日线缓存，缺失回退最后已知价）→ 逐日 {date, n_positions, market_value,
+    positions}。只读聚合，不参与任何记账/风控。
+    """
+    from core.models import ChanOrderSheet
+    from .adapter import chan_module
+
+    today = date.today()
+    rows = (db.query(ChanOrderSheet)
+            .filter(ChanOrderSheet.status == "filled")
+            .filter(ChanOrderSheet.trade_date <= today)
+            .order_by(ChanOrderSheet.trade_date, ChanOrderSheet.id).all())
+    if not rows:
+        return {"rows": [], "note": "独立线无已成交持仓"}
+    tdx = chan_module("data.tdx_client")
+    close_maps: Dict[str, Dict[str, float]] = {}
+
+    def close_of(code: str, day: str) -> float:
+        if code not in close_maps:
+            df = tdx.load_kline_cache(code, "day")
+            close_maps[code] = ({str(d)[:10]: float(c)
+                                 for d, c in zip(df["date"], df["close"])}
+                                if df is not None and len(df) else {})
+        m = close_maps[code]
+        if day in m:
+            return m[day]
+        earlier = [k for k in m if k <= day]
+        return m[max(earlier)] if earlier else 0.0
+
+    net: Dict[str, int] = {}
+    by_day: Dict[str, List] = {}
+    for r in rows:
+        by_day.setdefault(str(r.trade_date), []).append(r)
+    out: List[Dict[str, Any]] = []
+    for day in sorted(by_day)[-max(1, int(days or 60)):]:
+        for r in by_day[day]:
+            code = str(r.code).zfill(6)
+            qty = int(r.filled_qty or 0)
+            if str(r.signal_type or "").upper() in ("OPEN", "ADD"):
+                net[code] = net.get(code, 0) + qty
+            else:
+                net[code] = net.get(code, 0) - qty
+        positions = [{"code": c, "quantity": q,
+                      "close": close_of(c, day),
+                      "market_value": round(q * close_of(c, day), 2)}
+                     for c, q in sorted(net.items()) if q > 0]
+        mv = round(sum(p["market_value"] for p in positions), 2)
+        out.append({"date": day, "n_positions": len(positions),
+                    "market_value": mv, "positions": positions})
+    return {"rows": out, "asof": str(today)}

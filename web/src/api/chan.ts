@@ -239,6 +239,20 @@ export async function runChanIntraday(req?: { codes?: string[]; include_forming?
   return res.data.data
 }
 
+export async function getChanHoldingsCurve(days = 60) {
+  const res = await api.get<ApiResponse<{
+    rows: Array<{
+      date: string
+      n_positions: number
+      market_value: number
+      positions: Array<{ code: string; quantity: number; close: number; market_value: number }>
+    }>
+    asof?: string
+    note?: string
+  }>>('/chan/holdings-curve', { params: { days } })
+  return res.data.data
+}
+
 // ---------------- 自动调度器（30 分钟根收盘） ----------------
 
 export interface ChanSchedulerStatus {

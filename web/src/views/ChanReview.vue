@@ -1,16 +1,20 @@
 <script setup lang="ts">
 import { computed, nextTick, onMounted, ref, watch } from 'vue'
 import { marked } from 'marked'
+import * as echarts from 'echarts'
 import PageHeader from '../components/PageHeader.vue'
 import TableToolbar from '../components/TableToolbar.vue'
 import TablePager from '../components/TablePager.vue'
 import FieldLabel from '../components/FieldLabel.vue'
 import { useTable } from '../composables/useTable'
 import { useTheme } from '../composables/useTheme'
+import { applyBase, setThemed } from '../utils/chanChartTheme'
 import {
   getChanReviewDates, getChanReview, rebuildChanReview, getChanSignals,
   getChanDiscipline, getChanBacktestRuns, runChanBacktest, getChanBacktestReportUrl,
-  getChanDataHealth, refreshChanData, type ChanSignalRow, type ChanDiscipline,
+  getChanDataHealth, refreshChanData,
+  getChanHoldingsCurve,
+  type ChanSignalRow, type ChanDiscipline,
   type ChanBacktestRun, type ChanDataHealth,
 } from '../api/chan'
 
@@ -238,6 +242,42 @@ function strip_cli_blocks(text: string): string {
     .replace(/^>\s*`?python (tools|main\.py)[^\n]*`?\s*$/gm, '')
 }
 
+// ---- 报告 markdown 表格 → 平台表格（历史仓位/候选池卡片化） ----
+// 表格行首格为 6 位代码时打 data-chan-code，点击跳信号明细筛选（报告↔信号联动）；
+// 「买点」列值渲染红色徽章（A 股红=看多）。数字格右对齐。
+const MD_TABLE_RE = /(?:^\|.*\n)+/gm
+const CODE6_RE = /^\d{6}$/
+const NUM_CELL_RE = /^-?[\d,.]+%?$/
+
+function _cells(line: string): string[] {
+  return line.trim().replace(/^\|/, '').replace(/\|$/, '').split('|').map(c => c.trim())
+}
+function _esc(s: string): string {
+  return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+}
+function tablesToPlatformHtml(body: string): string {
+  return body.replace(MD_TABLE_RE, (seg) => {
+    const lines = seg.trim().split('\n').filter(l => l.trim())
+    if (lines.length < 3) return seg          // 至少 表头+分隔+1 行
+    const headers = _cells(lines[0])
+    const bodyRows = lines.slice(2).map(_cells)
+    const th = headers.map(h => `<th>${_esc(h)}</th>`).join('')
+    const trs = bodyRows.map((rc) => {
+      const codeAttr = rc.length && CODE6_RE.test(rc[0]) ? ` data-chan-code="${rc[0]}"` : ''
+      const tds = rc.map((c, j) => {
+        const num = NUM_CELL_RE.test(c.replace(/,/g, '').replace('，', '.'))
+        const cls = num ? ' class="num"' : ''
+        const badge = (headers[j] || '').includes('买点') && c && c !== '—' && c !== '-'
+          ? `<span class="badge badge-red">${_esc(c)}</span>` : _esc(c)
+        return `<td${cls}>${badge}</td>`
+      }).join('')
+      return `<tr${codeAttr}>${tds}</tr>`
+    }).join('')
+    return ('<div class="md-table-wrap"><table><thead><tr>' + th +
+      '</tr></thead><tbody>' + trs + '</tbody></table></div>\n')
+  })
+}
+
 function parseReview(md: string) {
   const lines = md.replace(/\r\n/g, '\n').split('\n')
   const h2Idx = lines.map((l, i) => (l.startsWith('## ') ? i : -1)).filter(i => i >= 0)
@@ -263,7 +303,8 @@ function parseReview(md: string) {
     const title = stripDecor(rawTitle.replace(CN_NUM, ''))
     const bodyLines = lines.slice(h2Idx[k] + 1, bounds[k + 1])
       .filter(l => !/^---+\s*$/.test(l))
-    const body = stripDecor(strip_cli_blocks(bodyLines.join('\n'))).trim()
+    const body = tablesToPlatformHtml(
+      stripDecor(strip_cli_blocks(bodyLines.join('\n')))).trim()
     if (!body) continue
     sections.push({
       num: String(sections.length + 1).padStart(2, '0'),
@@ -310,6 +351,13 @@ async function decorateMarkdown() {
     table.replaceWith(wrap)
     wrap.appendChild(table)
   })
+  // 报告↔信号明细联动：行首格 6 位代码的表格行点击 → 跳信号明细并筛选
+  root.querySelectorAll('tr[data-chan-code]').forEach((tr) => {
+    const code = tr.getAttribute('data-chan-code') || ''
+    if (!code) return
+    tr.classList.add('chan-link-row')
+    tr.addEventListener('click', () => gotoSignals(code))
+  })
   // 长表格折叠（≥10 行）：复盘报告里候选池/信号表动辄上百行，默认收起，
   // summary 显示行数与前几列表头，点击展开；折叠态内仍可纵向滚动、表头吸顶。
   root.querySelectorAll('.md-table-wrap > table').forEach((table) => {
@@ -343,10 +391,55 @@ async function decorateMarkdown() {
 }
 watch(reviewSections, decorateMarkdown)
 
+function gotoSignals(code: string) {
+  searchText.value = code
+  tab.value = 'signals'
+  loadSignals()
+}
+
+// ---- 单票缠论结构图（信号明细行 → 内嵌查看器） ----
+const chartCode = ref('')
+function openChart(code: string) { chartCode.value = code }
+function closeChart() { chartCode.value = '' }
+
+// ---- 独立线持仓市值曲线（历史仓位复现小图） ----
+const curveRef = ref<HTMLElement | null>(null)
+const curveRows = ref<Array<{ date: string; market_value: number; n_positions: number }>>([])
+let curveChart: echarts.ECharts | null = null
+async function loadCurve() {
+  try {
+    const r = await getChanHoldingsCurve(60)
+    curveRows.value = r.rows || []
+    await nextTick()
+    renderCurve()
+  } catch { /* 曲线失败不影响复盘主内容 */ }
+}
+function renderCurve() {
+  if (!curveRef.value || !curveRows.value.length) return
+  try {
+    if (!curveChart) curveChart = echarts.init(curveRef.value)
+    const dates = curveRows.value.map(r => r.date)
+    const mv = curveRows.value.map(r => r.market_value)
+    const option = applyBase({
+      grid: { left: 8, right: 16, top: 24, bottom: 8, containLabel: true },
+      tooltip: { trigger: 'axis' },
+      xAxis: { type: 'category', data: dates, boundaryGap: false },
+      yAxis: { type: 'value', scale: true, splitLine: { lineStyle: { opacity: 0.4 } } },
+      series: [{
+        name: '持仓市值', type: 'line', data: mv, smooth: true, showSymbol: false,
+        lineStyle: { width: 1.6 }, areaStyle: { opacity: 0.18 },
+      }],
+    })
+    setThemed(curveChart, option)
+    curveChart.resize()
+  } catch { /* jsdom/隐藏容器下 echarts 不可用则跳过（测试兼容） */ }
+}
+watch(tab, (t) => { if (t === 'review') nextTick(renderCurve) })
+
 onMounted(async () => {
   await loadHealth()
   await loadDates()
-  await Promise.all([loadReview(), loadDiscipline(), loadRuns()])
+  await Promise.all([loadReview(), loadDiscipline(), loadRuns(), loadCurve()])
 })
 
 const renderedMarkdown = computed(() => {
@@ -416,6 +509,18 @@ void renderedMarkdown
           </div>
         </div>
       </template>
+      <!-- 独立线持仓市值曲线（历史仓位复现小图） -->
+      <div v-if="curveRows.length" class="frame" style="margin-top:12px">
+        <div class="frame-head">
+          <span class="frame-num">▚</span>
+          <span class="frame-title">独立线持仓市值曲线（近 {{ curveRows.length }} 个成交日，净持仓 × 当日收盘）</span>
+        </div>
+        <div class="frame-body">
+          <div ref="curveRef" style="height:260px" />
+          <p class="form-hint">数据来自独立线已成交命令单的逐日净持仓聚合（不含主链持仓）；
+            点击报告表格行可跳信号明细；信号明细行内「图」查看单票缠论结构。</p>
+        </div>
+      </div>
     </div>
 
     <!-- 信号明细 -->
@@ -433,6 +538,7 @@ void renderedMarkdown
           <thead><tr>
             <th v-for="c in columns" :key="c.key" @click="toggleSort(c.key)"
                 :class="{ 't-right': c.key === 'close' || c.key === 'volume' }">{{ c.label }}</th>
+            <th style="width:70px">结构图</th>
           </tr></thead>
           <tbody>
             <tr v-for="r in pagedRows" :key="r.code">
@@ -445,14 +551,25 @@ void renderedMarkdown
               <td class="num">{{ r.ma_score ?? '—' }}</td>
               <td>{{ r.ma_level || '—' }}</td>
               <td class="num">{{ fmtVolume(r.volume) }}</td>
+              <td><button class="btn btn-sm" @click="openChart(r.code)">图</button></td>
             </tr>
-            <tr v-if="!pagedRows.length"><td colspan="9" class="empty-state">该日无信号</td></tr>
+            <tr v-if="!pagedRows.length"><td colspan="10" class="empty-state">该日无信号</td></tr>
           </tbody>
         </table>
       </div>
       <TablePager :page="page" :page-size="pageSize" :total-pages="totalPages"
         :displayed-count="displayedCount" :total-count="totalCount"
         @update:page="setPage" @update:page-size="setPageSize" />
+      <!-- 单票缠论结构图（vendored build_html_report，PIT 截断到所选日期） -->
+      <div v-if="chartCode" class="card" style="padding:10px;margin-top:12px">
+        <div class="form-line" style="justify-content:space-between;margin-bottom:8px">
+          <b>缠论结构图 · {{ chartCode }}（截至 {{ selectedDate }}）</b>
+          <button class="btn btn-sm" @click="closeChart">收起</button>
+        </div>
+        <iframe :src="`/api/chan/chart?code=${chartCode}&date=${selectedDate}`"
+                style="width:100%;height:760px;border:1px solid var(--line);border-radius:var(--radius);background:var(--card-bg)"
+                :title="`缠论结构图 ${chartCode}`" />
+      </div>
     </div>
 
     <!-- 策略回测 -->
@@ -547,6 +664,8 @@ void renderedMarkdown
 .chan-msg-error { color:var(--red); background:var(--red-wash); border:1px solid var(--red); }
 .chan-msg-ok { color:var(--ink); background:var(--green-wash); border:1px solid var(--green); }
 .chan-meta-row { display:flex; flex-wrap:wrap; gap:8px; padding:10px 12px; margin-bottom:12px; }
+.chan-link-row { cursor:pointer; }
+.chan-link-row:hover td { background:var(--hover-bg); }
 .review-body .frame-head { padding:8px 16px; }
 .flow-steps { display:grid; gap:10px; }
 .flow-step { display:flex; gap:12px; align-items:flex-start; padding:12px 14px; }

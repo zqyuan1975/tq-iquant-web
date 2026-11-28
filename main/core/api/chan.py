@@ -210,6 +210,21 @@ def holdings_evaluate(asof: Optional[str] = Query(default=None), db=Depends(_db)
     return ok(holdings.evaluate(db, asof))
 
 
+@router.get("/holdings-curve")
+def holdings_curve(days: int = Query(default=60), db=Depends(_db)):
+    """独立线持仓市值曲线（逐成交日净持仓 × 当日收盘，历史仓位复现小图）。"""
+    return ok(holdings.daily_curve(db, days=days))
+
+
+@router.get("/chart")
+def chart(code: str = Query(...), date: Optional[str] = Query(default=None)):
+    """单票缠论结构 HTML 图（K线+笔+中枢+买卖点+指数，vendored build_html_report）。"""
+    result = review.chart_html(code, date)
+    if result.get("error") or not result.get("html"):
+        return err(422, result.get("error") or "图表生成失败")
+    return HTMLResponse(content=result["html"])
+
+
 @router.post("/sheet/{sheet_id}/fill")
 def sheet_fill(sheet_id: int, payload: Dict[str, Any] = Body(...), db=Depends(_db)):
     """成交回执：submitted → filled，写回成交数量/价格/券商单号。"""
