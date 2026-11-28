@@ -2065,9 +2065,9 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
-/* ===== 全组件主题适配层（2026-11-28 重构） =====
-   所有 select / input / table / badge 统一走 CSS 变量——深浅色自动适配。
-   原实现 select/部分表格无样式（原生浏览器控件）导致两模式刺眼。 */
+/* ===== 全组件主题适配层（2026-11-28 重构 v2） =====
+   裸元素选择器（scoped data-v 隔离组件内生效，无需根类级联）：
+   所有 select / input / table 统一走 CSS 变量——深浅色自动适配。 */
 .tabs { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
 .form-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
 .hint { color: var(--ink-soft); font-size: 12px; }
@@ -2086,64 +2086,75 @@ onUnmounted(() => {
 .group-row:hover td { background: var(--hover-bg); }
 .group-toggle { display: inline-block; width: 14px; color: var(--ink-soft); font-size: 11px; }
 
-/* select / input 统一主题（覆盖本组件全部下拉与文本框） */
-.selection-root select,
-.selection-root input[type="text"],
-.selection-root input[type="number"],
-.selection-root input[type="date"] {
+/* select / input 统一主题（裸选择器：scoped 隔离到本组件） */
+select {
   padding: 4px 10px;
   border: 1px solid var(--line);
   border-radius: var(--radius, 6px);
   background: var(--card-bg);
   color: var(--ink);
   font-size: 12.5px;
-  min-height: 26px;
+  min-height: 28px;
+  padding-right: 22px;
+  cursor: pointer;
+  appearance: auto;
 }
-.selection-root select { padding-right: 22px; cursor: pointer; }
-.selection-root select:hover,
-.selection-root input:hover { border-color: var(--ink-soft); }
-.selection-root select:focus,
-.selection-root input:focus { outline: none; border-color: var(--accent); }
+select:hover { border-color: var(--ink-soft); }
+select:focus { outline: none; border-color: var(--accent); }
+select option, select optgroup {
+  background: var(--card-bg);
+  color: var(--ink);
+}
+input[type="text"], input[type="number"], input[type="date"],
+input:not([type]) {
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius, 6px);
+  background: var(--card-bg);
+  color: var(--ink);
+  font-size: 12.5px;
+  min-height: 28px;
+}
+input[type="text"]:hover, input[type="number"]:hover, input[type="date"]:hover,
+input:not([type]):hover { border-color: var(--ink-soft); }
+input[type="text"]:focus, input[type="number"]:focus, input[type="date"]:focus,
+input:not([type]):focus { outline: none; border-color: var(--accent); }
 
 /* table 统一主题 */
-.selection-root table { width: 100%; border-collapse: collapse; font-size: 13px; }
-.selection-root th, .selection-root td {
+table { width: 100%; border-collapse: collapse; font-size: 13px; }
+th, td {
   padding: 7px 10px; text-align: left; vertical-align: top;
   border-bottom: 1px solid var(--line); color: var(--ink);
 }
-.selection-root th { background: var(--hover-bg); font-weight: 700; white-space: nowrap; }
-.selection-root tr:hover td { background: var(--hover-bg); }
-.selection-root .num { text-align: right; font-variant-numeric: tabular-nums; }
+th { background: var(--hover-bg); font-weight: 700; white-space: nowrap; }
+tr:hover td { background: var(--hover-bg); }
+.num { text-align: right; font-variant-numeric: tabular-nums; }
 
-/* 卡片与 frame 统一 */
-.selection-root .card {
+/* 卡片统一 */
+.card {
   background: var(--card-bg); border: 1px solid var(--border);
   border-radius: var(--radius, 8px); padding: 12px; margin-bottom: 12px;
 }
 /* 长表格限高滚动：页面不再被 100+ 行表格撑长（2026-11-28 用户反馈修复） */
-.selection-root .card.table-wrap { max-height: 420px; overflow-y: auto; overflow-x: auto; }
-.selection-root .card.table-wrap table th {
+.card.table-wrap { max-height: 420px; overflow-y: auto; overflow-x: auto; }
+.card.table-wrap table th {
   position: sticky; top: 0; z-index: 1; background: var(--hover-bg);
 }
 
 /* 折叠区（details） */
-.selection-root details.sec-fold {
+details.sec-fold {
   margin-bottom: 12px; border: 1px solid var(--border);
   border-radius: var(--radius, 8px); background: var(--card-bg); overflow: hidden;
 }
-.selection-root details.sec-fold > summary {
+details.sec-fold > summary {
   display: flex; align-items: center; gap: 10px; padding: 10px 14px;
   cursor: pointer; font-size: 13.5px; font-weight: 700; color: var(--ink);
   background: var(--hover-bg); user-select: none; list-style: none;
 }
-.selection-root details.sec-fold > summary::-webkit-details-marker { display: none; }
-.selection-root details.sec-fold > summary::before {
+details.sec-fold > summary::-webkit-details-marker { display: none; }
+details.sec-fold > summary::before {
   content: '▸'; color: var(--ink-soft); transition: transform .15s ease; font-size: 13px;
 }
-.selection-root details.sec-fold[open] > summary::before { transform: rotate(90deg); }
-.selection-root details.sec-fold > summary .sec-count {
-  margin-left: auto; font-size: 11.5px; color: var(--ink-faint);
-  font-variant-numeric: tabular-nums;
-}
-.selection-root details.sec-fold > .sec-body { padding: 12px 14px; }
+details.sec-fold[open] > summary::before { transform: rotate(90deg); }
+details.sec-fold > .sec-body { padding: 12px 14px; }
 </style>
