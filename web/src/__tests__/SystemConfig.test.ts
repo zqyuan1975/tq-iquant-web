@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+﻿import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 
 // SystemConfig.vue 走 ../api 客户端（getSystemConfigs/updateSystemConfigs）
@@ -29,7 +29,6 @@ import {
 // 与 config.yaml / core/config.py 一致的真实字段
 const mockConfig = {
   tdx_path: 'D:\\zd_zyb',
-  iquant_path: 'D:\\iquant',
   max_concurrent_backtest: 1,
   database: { sqlite_path: 'data/dev.db' },
   backup: {
@@ -199,7 +198,6 @@ describe('SystemConfig.vue', () => {
 
     expect(updateSystemConfigs).toHaveBeenCalledWith(expect.objectContaining({
       tdx_path: 'D:\\zd_zyb',
-      iquant_path: 'D:\\iquant',
       max_concurrent_backtest: 1,
       database: expect.objectContaining({ sqlite_path: 'data/dev.db' }),
       backup: expect.objectContaining({
