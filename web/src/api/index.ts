@@ -5231,3 +5231,107 @@ export async function getSelectionRecalls(snapshotId?: number) {
     '/selection/pool-recall', { params: { snapshot_id: snapshotId } })
   return res.data.data
 }
+
+// ==================== 全平台审计补齐（2026-11-28） ====================
+
+// ---- D3 风控参数待生效队列 ----
+export interface PendingChange {
+  id: number
+  session_id: number
+  portfolio_strategy_id: number | null
+  changes: Record<string, unknown>
+  status: string
+  created_at: string
+}
+export async function listPendingChanges(sessionId: number) {
+  const res = await api.get<ApiResponse<{ items: PendingChange[] }>>(
+    `/live/sessions/${sessionId}/pending-changes`)
+  return res.data.data
+}
+export async function discardPendingChange(sessionId: number, changeId: number) {
+  const res = await api.delete<ApiResponse<null>>(
+    `/live/sessions/${sessionId}/pending-changes/${changeId}`)
+  return res.data.data
+}
+
+// ---- N1 多组合回测 ----
+export interface RunGroupSummary {
+  id: number; name: string; start_date: string; end_date: string
+  status: string; n_portfolios: number; created_at: string
+}
+export interface RunGroupDetail extends RunGroupSummary {
+  records: Array<{ id: number; name: string; portfolio_name?: string; status: string; total_return?: number }>
+  aggregate?: { dates: string[]; equity: number[] }
+}
+export async function runMultiBacktest(req: {
+  portfolio_ids: number[]; start_date: string; end_date: string; name?: string
+}) {
+  const res = await api.post<ApiResponse<{ run_group_id: number; status: string; error?: string }>>(
+    '/backtest/run-multi', req)
+  return res.data.data
+}
+export async function listRunGroups() {
+  const res = await api.get<ApiResponse<RunGroupSummary[]>>('/backtest/run-groups')
+  return res.data.data
+}
+export async function getRunGroup(groupId: number) {
+  const res = await api.get<ApiResponse<RunGroupDetail>>(`/backtest/run-groups/${groupId}`)
+  return res.data.data
+}
+
+// ---- 公司行为诊断 + 批量 ----
+export async function getCADiagnostics(dryRun = true) {
+  const res = await api.post<ApiResponse<{ codes_checked?: number; issues?: Array<Record<string, unknown>> }>>(
+    '/corporate-actions/audit', { dry_run: dryRun })
+  return res.data.data
+}
+export async function batchCorporateActions(rows: Array<Record<string, unknown>>) {
+  const res = await api.post<ApiResponse<{ ok: boolean; added?: number }>>(
+    '/corporate-actions/batch', { rows })
+  return res.data.data
+}
+
+// ---- 选股：行业归属刷新 ----
+export async function refreshIndustry() {
+  const res = await api.post<ApiResponse<{ added: number }>>('/selection/industry/refresh')
+  return res.data.data
+}
+
+// ---- 选股：历史回放 ----
+export async function runReplay(req: { as_ofs: string[]; gp_only?: boolean }) {
+  const res = await api.post<ApiResponse<{ status: string }>>('/selection/replay/run', req)
+  return res.data.data
+}
+export async function getReplayStatus() {
+  const res = await api.get<ApiResponse<Record<string, unknown>>>('/selection/replay/status')
+  return res.data.data
+}
+
+// ---- 选股：PIT 股池成员编辑 ----
+export interface PoolMembership {
+  id: number; pool_id: number; stock_code: string
+  effective_from: string; effective_to: string | null
+}
+export async function listMemberships(poolId: number) {
+  const res = await api.get<ApiResponse<PoolMembership[]>>(
+    `/stock-pools/${poolId}/memberships`)
+  return res.data.data
+}
+export async function addMembership(poolId: number, req: {
+  stock_code: string; effective_from: string; effective_to?: string
+}) {
+  const res = await api.post<ApiResponse<PoolMembership>>(
+    `/stock-pools/${poolId}/memberships`, req)
+  return res.data.data
+}
+export async function updateMembership(mid: number, req: {
+  effective_from?: string; effective_to?: string | null
+}) {
+  const res = await api.put<ApiResponse<PoolMembership>>(
+    `/stock-pools/memberships/${mid}`, req)
+  return res.data.data
+}
+export async function deleteMembership(mid: number) {
+  const res = await api.delete<ApiResponse<null>>(`/stock-pools/memberships/${mid}`)
+  return res.data.data
+}

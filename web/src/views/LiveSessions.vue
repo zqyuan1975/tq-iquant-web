@@ -494,12 +494,37 @@ function snapshotHint(engine: string | null | undefined): string {
   }
   return '后台每 60s 采集一次，无需打开下单窗口'
 }
-type WbTab = 'positions' | 'orders' | 'approvals' | 'trades' | 'decisions' | 'signals' | 'gate' | 'diffs'
+type WbTab = 'positions' | 'orders' | 'approvals' | 'trades' | 'decisions' | 'signals' | 'gate' | 'diffs' | 'pending'
 const wbTab = ref<WbTab>('positions')
 let initialTabFromQuery = false
 const TAB_LABEL: Record<WbTab, string> = {
   positions: '持仓', orders: '委托', approvals: '待审批', trades: '成交', decisions: '决策/拦截',
-  signals: '预警信号', gate: '门控快照', diffs: '差异核销',
+  signals: '预警信号', gate: '门控快照', diffs: '差异核销', pending: '待生效',
+}
+
+import { listPendingChanges, discardPendingChange,
+  type PendingChange } from '../api/index'
+
+// ---- D3 风控参数待生效队列（2026-11-28 前端接通） ----
+const pendingChanges = ref<PendingChange[]>([])
+const pendingLoading = ref(false)
+const pendingBusy = ref<number | null>(null)
+async function loadPendingChanges() {
+  if (selectedSession.value == null) return
+  pendingLoading.value = true
+  try {
+    const r = await listPendingChanges(selectedSession.value)
+    pendingChanges.value = (r as any).items || (r as any) || []
+  } catch { pendingChanges.value = [] }
+  finally { pendingLoading.value = false }
+}
+async function discardChange(id: number) {
+  if (selectedSession.value == null) return
+  pendingBusy.value = id
+  try {
+    await discardPendingChange(selectedSession.value, id)
+    await loadPendingChanges()
+  } finally { pendingBusy.value = null }
 }
 
 // ---- 决策/拦截页签：自带刷新 + 切页签重拉 ----
@@ -663,8 +688,9 @@ async function submitDecisionBatch() {
 
 /** 页签切换：切到决策/拦截时重拉一次历史（其它页签维持既有行为）。 */
 function setWbTab(tab: WbTab) {
-  if (tab === wbTab.value) return
-  wbTab.value = tab
+if (tab === wbTab.value) return
+wbTab.value = tab
+if (tab === 'pending') loadPendingChanges()
   decOnlyDeferred.value = false
   if (tab === 'decisions') void reloadDecisions()
   if (tab === 'gate') void reloadGateSnapshots()
@@ -3205,6 +3231,41 @@ onUnmounted(() => {
           </tr>
           <tr v-if="!diffs.length">
             <td colspan="10" style="color:var(--ink-soft)">暂无差异记录</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+
+    <!-- D3 风控参数待生效队列（2026-11-28 前端接通） -->
+    <div v-if="wbTab === 'pending'" class="table-wrap" data-test="pending-panel">
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+        <button class="btn btn-sm" :disabled="pendingLoading" @click="loadPendingChanges">
+          {{ pendingLoading ? '加载中…' : '↻ 刷新待生效' }}
+        </button>
+        <span style="font-size:12px;color:var(--ink-soft)">
+          运行中修改组合/策略级风控参数 → 进入此队列，下次启动会话时统一生效；放弃则丢弃该变更。
+        </span>
+      </div>
+      <table>
+        <thead><tr>
+          <th>ID</th><th>组合策略</th><th>变更内容</th><th>状态</th><th>创建时间</th><th>操作</th>
+        </tr></thead>
+        <tbody>
+          <tr v-for="pc in pendingChanges" :key="pc.id">
+            <td class="num">{{ pc.id }}</td>
+            <td class="num">{{ pc.portfolio_strategy_id ?? '—' }}</td>
+            <td><code style="font-size:11px">{{ JSON.stringify(pc.changes) }}</code></td>
+            <td><span class="badge" :class="pc.status === 'pending' ? 'badge-orange' : 'badge-gray'">{{ pc.status }}</span></td>
+            <td class="num">{{ pc.created_at }}</td>
+            <td>
+              <button v-if="pc.status === 'pending'" class="btn btn-sm btn-danger"
+                      :disabled="pendingBusy === pc.id"
+                      @click="discardChange(pc.id)">
+                {{ pendingBusy === pc.id ? '…' : '放弃' }}</button>
+            </td>
+          </tr>
+          <tr v-if="!pendingChanges.length">
+            <td colspan="6" style="color:var(--ink-soft)">无待生效变更（运行中修改风控参数后出现在此）</td>
           </tr>
         </tbody>
       </table>

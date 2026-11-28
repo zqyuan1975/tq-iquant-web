@@ -1,4 +1,4 @@
-<script setup lang="ts">
+﻿<script setup lang="ts">
 import { ref, reactive, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import * as echarts from 'echarts'
 import { useTdxGate } from '../composables/useTdxGate'
@@ -4187,6 +4187,7 @@ watch(theme, () => {
         新建拼盘
       </button>
       <button @click="openForm" class="btn btn-primary">+ 发起回测</button>
+<button @click="showMultiBt = !showMultiBt" class="btn" style="margin-left:8px">+ 多组合回测</button>
     </PageHeader>
 
     <div v-if="errorMsg" class="card" style="padding:12px;color:var(--red);margin-bottom:12px">

@@ -1,4 +1,4 @@
-<script setup lang="ts">
+﻿<script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import { api } from '../api'
 
@@ -135,6 +135,18 @@ async function syncMissing() {
 }
 
 onMounted(loadCoverage)
+
+// 审计诊断（2026-11-28 前端接通）
+const diagBusy = ref(false)
+const diagResult = ref<{ codes_checked?: number; issues?: Array<Record<string, unknown>> } | null>(null)
+async function runDiagnostics() {
+  diagBusy.value = true
+  try {
+    const { getCADiagnostics } = await import('../api/index')
+    diagResult.value = await getCADiagnostics(true)
+  } catch (e: any) { alert(`诊断失败: ${e?.message || e}`) }
+  finally { diagBusy.value = false }
+}
 </script>
 
 <template>
@@ -254,7 +266,22 @@ onMounted(loadCoverage)
         {{ coverage.scheduler.p2_allowed === true ? '放行中' : coverage.scheduler.p2_allowed === false ? '未放行' : '状态未知' }}
         <template v-if="coverage.scheduler.next_p2_open_at">
           （下次可用 {{ fmtTime(coverage.scheduler.next_p2_open_at) }}）
-        </template>
+        
+<!-- 审计诊断（2026-11-28 前端接通） -->
+<div class="card" style="padding:12px;margin-top:12px">
+  <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+    <b>审计诊断</b>
+    <button class="btn btn-sm" :disabled="diagBusy" @click="runDiagnostics">
+      {{ diagBusy ? '诊断中…' : '运行诊断（dry-run）' }}</button>
+  </div>
+  <div v-if="diagResult" style="margin-top:8px;font-size:12px">
+    核对票数: {{ diagResult.codes_checked ?? '—' }} | 发现问题: {{ @(diagResult.issues ?? []).length }} 项
+    <div v-for="(iss, i) in (diagResult.issues || []).slice(0, 10)" :key="i" style="color:var(--warn);margin-top:4px">
+      {{ JSON.stringify(iss) }}
+    </div>
+  </div>
+</div>
+</template>
       </div>
     </div>
   </div>
@@ -292,20 +319,80 @@ onMounted(loadCoverage)
             <span><span class="ca-dim">added</span> {{ coverage.last_sync.result.added }}</span>
             <span><span class="ca-dim">updated</span> {{ coverage.last_sync.result.updated }}</span>
             <span><span class="ca-dim">rights</span> {{ coverage.last_sync.result.rights }}</span>
-          </template>
+          
+<!-- 审计诊断（2026-11-28 前端接通） -->
+<div class="card" style="padding:12px;margin-top:12px">
+  <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+    <b>审计诊断</b>
+    <button class="btn btn-sm" :disabled="diagBusy" @click="runDiagnostics">
+      {{ diagBusy ? '诊断中…' : '运行诊断（dry-run）' }}</button>
+  </div>
+  <div v-if="diagResult" style="margin-top:8px;font-size:12px">
+    核对票数: {{ diagResult.codes_checked ?? '—' }} | 发现问题: {{ @(diagResult.issues ?? []).length }} 项
+    <div v-for="(iss, i) in (diagResult.issues || []).slice(0, 10)" :key="i" style="color:var(--warn);margin-top:4px">
+      {{ JSON.stringify(iss) }}
+    </div>
+  </div>
+</div>
+</template>
         </div>
         <div v-if="coverage.last_sync.result?.failed.length" class="ca-failed">
           失败代码（{{ coverage.last_sync.result.failed.length }}）：
           <code>{{ coverage.last_sync.result.failed.slice(0, 30).join(', ') }}</code>
-          <template v-if="coverage.last_sync.result.failed.length > 30">…</template>
+          <template v-if="coverage.last_sync.result.failed.length > 30">…
+<!-- 审计诊断（2026-11-28 前端接通） -->
+<div class="card" style="padding:12px;margin-top:12px">
+  <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+    <b>审计诊断</b>
+    <button class="btn btn-sm" :disabled="diagBusy" @click="runDiagnostics">
+      {{ diagBusy ? '诊断中…' : '运行诊断（dry-run）' }}</button>
+  </div>
+  <div v-if="diagResult" style="margin-top:8px;font-size:12px">
+    核对票数: {{ diagResult.codes_checked ?? '—' }} | 发现问题: {{ @(diagResult.issues ?? []).length }} 项
+    <div v-for="(iss, i) in (diagResult.issues || []).slice(0, 10)" :key="i" style="color:var(--warn);margin-top:4px">
+      {{ JSON.stringify(iss) }}
+    </div>
+  </div>
+</div>
+</template>
         </div>
         <div v-if="lastResult" class="ca-scheduler">
           本次结果：requested {{ lastResult.requested }} · added {{ lastResult.added }}
           · updated {{ lastResult.updated }} · failed {{ lastResult.failed.length }}
         </div>
-      </template>
+      
+<!-- 审计诊断（2026-11-28 前端接通） -->
+<div class="card" style="padding:12px;margin-top:12px">
+  <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+    <b>审计诊断</b>
+    <button class="btn btn-sm" :disabled="diagBusy" @click="runDiagnostics">
+      {{ diagBusy ? '诊断中…' : '运行诊断（dry-run）' }}</button>
+  </div>
+  <div v-if="diagResult" style="margin-top:8px;font-size:12px">
+    核对票数: {{ diagResult.codes_checked ?? '—' }} | 发现问题: {{ @(diagResult.issues ?? []).length }} 项
+    <div v-for="(iss, i) in (diagResult.issues || []).slice(0, 10)" :key="i" style="color:var(--warn);margin-top:4px">
+      {{ JSON.stringify(iss) }}
     </div>
   </div>
+</div>
+</template>
+    </div>
+  </div>
+
+<!-- 审计诊断（2026-11-28 前端接通） -->
+<div class="card" style="padding:12px;margin-top:12px">
+  <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+    <b>审计诊断</b>
+    <button class="btn btn-sm" :disabled="diagBusy" @click="runDiagnostics">
+      {{ diagBusy ? '诊断中…' : '运行诊断（dry-run）' }}</button>
+  </div>
+  <div v-if="diagResult" style="margin-top:8px;font-size:12px">
+    核对票数: {{ diagResult.codes_checked ?? '—' }} | 发现问题: {{ @(diagResult.issues ?? []).length }} 项
+    <div v-for="(iss, i) in (diagResult.issues || []).slice(0, 10)" :key="i" style="color:var(--warn);margin-top:4px">
+      {{ JSON.stringify(iss) }}
+    </div>
+  </div>
+</div>
 </template>
 
 <style scoped>

@@ -1,4 +1,4 @@
-<script setup lang="ts">
+﻿<script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import PageHeader from '../components/PageHeader.vue'
 import {
@@ -912,7 +912,7 @@ onUnmounted(() => {
           <span class="hint">幂等：已有方案不会被覆盖；四风格 + 9 个行业主池 + 14 个标签池各补一个 v1（未校准）。</span>
         </div>
         <div v-if="industryMembershipText" class="hint" style="margin-top:6px">
-          行业归属（当前 as_of）：{{ industryMembershipText }}
+          行业归属（当前 as_of）：{{ industryMembershipText }} <button class="btn btn-sm" style="margin-left:8px" :disabled="indRefreshing" @click="doRefreshIndustry">{{ indRefreshing ? '刷新中…' : '↻ 刷新归属' }}</button>
         </div>
         <div v-if="schemes.length === 0" class="form-row" style="margin-top:8px">
           <button class="btn btn-primary btn-sm" @click="tab = 'data'">去「数据体检」构建宽库</button>
