@@ -877,6 +877,7 @@ onUnmounted(() => {
 </script>
 
 <template>
+  <div class="selection-root">
   <PageHeader title="条件选股">
     <button class="btn" :disabled="loading" @click="loadAll">刷新</button>
   </PageHeader>
@@ -2060,27 +2061,89 @@ onUnmounted(() => {
       </div>
     </div>
   </template>
+  </div>
 </template>
 
 <style scoped>
+/* ===== 全组件主题适配层（2026-11-28 重构） =====
+   所有 select / input / table / badge 统一走 CSS 变量——深浅色自动适配。
+   原实现 select/部分表格无样式（原生浏览器控件）导致两模式刺眼。 */
 .tabs { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
 .form-row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; }
-.form-row input, .form-row select { padding: 4px 8px; }
 .hint { color: var(--ink-soft); font-size: 12px; }
 .weight-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 8px; }
 .weight-item { display: flex; gap: 6px; align-items: center; }
-.weight-item input { width: 80px; padding: 4px 6px; }
 .weight-name { min-width: 96px; font-size: 13px; }
 .gate-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 8px; }
 .gate-item { display: flex; flex-direction: column; gap: 4px; }
-.gate-item input { padding: 4px 6px; }
 .stat-grid { display: flex; gap: 18px; flex-wrap: wrap; margin: 8px 0 4px; }
 .stat-grid > div { display: flex; flex-direction: column; }
 .stat-grid b { font-size: 16px; }
 .two-col { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 @media (max-width: 900px) { .two-col { grid-template-columns: 1fr; } }
-.badge-red { background: var(--red); color: #fff; }
-.group-row td { background: var(--bg-soft, #f6f7f9); cursor: pointer; user-select: none; }
-.group-row:hover td { background: var(--hover-bg, #eef0f4); }
+.badge-red { background: var(--red); color: var(--card-bg); }
+.group-row td { background: var(--bg-soft); cursor: pointer; user-select: none; }
+.group-row:hover td { background: var(--hover-bg); }
 .group-toggle { display: inline-block; width: 14px; color: var(--ink-soft); font-size: 11px; }
+
+/* select / input 统一主题（覆盖本组件全部下拉与文本框） */
+.selection-root select,
+.selection-root input[type="text"],
+.selection-root input[type="number"],
+.selection-root input[type="date"] {
+  padding: 4px 10px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius, 6px);
+  background: var(--card-bg);
+  color: var(--ink);
+  font-size: 12.5px;
+  min-height: 26px;
+}
+.selection-root select { padding-right: 22px; cursor: pointer; }
+.selection-root select:hover,
+.selection-root input:hover { border-color: var(--ink-soft); }
+.selection-root select:focus,
+.selection-root input:focus { outline: none; border-color: var(--accent); }
+
+/* table 统一主题 */
+.selection-root table { width: 100%; border-collapse: collapse; font-size: 13px; }
+.selection-root th, .selection-root td {
+  padding: 7px 10px; text-align: left; vertical-align: top;
+  border-bottom: 1px solid var(--line); color: var(--ink);
+}
+.selection-root th { background: var(--hover-bg); font-weight: 700; white-space: nowrap; }
+.selection-root tr:hover td { background: var(--hover-bg); }
+.selection-root .num { text-align: right; font-variant-numeric: tabular-nums; }
+
+/* 卡片与 frame 统一 */
+.selection-root .card {
+  background: var(--card-bg); border: 1px solid var(--border);
+  border-radius: var(--radius, 8px); padding: 12px; margin-bottom: 12px;
+}
+/* 长表格限高滚动：页面不再被 100+ 行表格撑长（2026-11-28 用户反馈修复） */
+.selection-root .card.table-wrap { max-height: 420px; overflow-y: auto; overflow-x: auto; }
+.selection-root .card.table-wrap table th {
+  position: sticky; top: 0; z-index: 1; background: var(--hover-bg);
+}
+
+/* 折叠区（details） */
+.selection-root details.sec-fold {
+  margin-bottom: 12px; border: 1px solid var(--border);
+  border-radius: var(--radius, 8px); background: var(--card-bg); overflow: hidden;
+}
+.selection-root details.sec-fold > summary {
+  display: flex; align-items: center; gap: 10px; padding: 10px 14px;
+  cursor: pointer; font-size: 13.5px; font-weight: 700; color: var(--ink);
+  background: var(--hover-bg); user-select: none; list-style: none;
+}
+.selection-root details.sec-fold > summary::-webkit-details-marker { display: none; }
+.selection-root details.sec-fold > summary::before {
+  content: '▸'; color: var(--ink-soft); transition: transform .15s ease; font-size: 13px;
+}
+.selection-root details.sec-fold[open] > summary::before { transform: rotate(90deg); }
+.selection-root details.sec-fold > summary .sec-count {
+  margin-left: auto; font-size: 11.5px; color: var(--ink-faint);
+  font-variant-numeric: tabular-nums;
+}
+.selection-root details.sec-fold > .sec-body { padding: 12px 14px; }
 </style>
