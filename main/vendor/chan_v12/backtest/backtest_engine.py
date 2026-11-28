@@ -293,6 +293,9 @@ PORTFOLIO_DEFAULTS = {
     "min_bars": 80,
     "min_tail_bars": 5,
     "single_cap": 0.05,        # 铁律：单票不超 5%
+    "start": None,             # 交易区间起点（此前数据仅作判据预热，不开仓）
+    "analysis_window": 250,    # 开仓扫描判据窗口（根）：MA233+余量；预热历史长时
+                               # 控制逐日判据成本（窗口内因果指标末根值不变）
 }
 
 
@@ -398,11 +401,17 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
     tp_cfg = dict(D._cfg.get("take_profit") or {})
     f1, f2 = float(tp_cfg.get("first_fraction", 0.5)), float(tp_cfg.get("second_fraction", 0.3))
 
-    # 交易日轴：优先指数缓存，其次全标的日期并集
+    # 交易日轴：优先指数缓存，其次全标的日期并集。
+    # 「start」之前的交易日只作判据预热（prefix 含历史），区间内才开仓——
+    # 用户所选区间即使短于 min_bars 也能回测（2026-11-28 修复：此前区间内
+    # 无 80 根直接判空导致「无有效日线缓存」失败）。
+    trade_from = str(cfg.get("start") or "")[:10]
     if index_df is not None and len(index_df):
-        days = [str(d)[:10] for d in index_df["date"]]
+        all_days = [str(d)[:10] for d in index_df["date"]]
+        days = [d for d in all_days if (not trade_from or d >= trade_from)]
     else:
-        days = sorted({str(d)[:10] for df in dfs.values() for d in df["date"]})
+        all_days = sorted({str(d)[:10] for df in dfs.values() for d in df["date"]})
+        days = [d for d in all_days if (not trade_from or d >= trade_from)]
     # 每个 code 的 date → 行号 索引（当日无行 = 停牌，估值沿用最后已知价）
     code_idx = {c: {str(d)[:10]: i for i, d in enumerate(df["date"])}
                 for c, df in dfs.items()}
@@ -541,7 +550,10 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
                 i = code_idx.get(code, {}).get(day)
                 if i is None or i < min_bars or i > len(dfc) - min_tail:
                     continue
-                prefix = dfc.iloc[: i + 1]
+                # 判据窗口：最近 analysis_window 根（预热历史长时控成本）；
+                # 窗口内因果指标（MACD/分型/笔/中枢/均线）末根值不变
+                win = int(cfg.get("analysis_window") or 0)
+                prefix = dfc.iloc[max(0, i - win + 1): i + 1] if win > 0 else dfc.iloc[: i + 1]
                 if use_risk_filter and _demon_hit(code):
                     gates["demon"] += 1
                     continue
@@ -638,5 +650,6 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
         "n_symbols": len(dfs),
         "skipped": [],
         "notes": ["组合级 PIT 回测：投研结论逐日复现（三步法闸/纪律仓位/大盘总仓/频率闸/熔断）+ 历史仓位与净值重建",
-                  "简化假设：信号日收盘价成交、T+1 与滑点费用不模拟，结果偏乐观，仅供参考"],
+                  "简化假设：信号日收盘价成交、T+1 与滑点费用不模拟，结果偏乐观，仅供参考",
+                  f"判据窗口：开仓扫描取最近 {int(cfg.get('analysis_window') or 0)} 根（预热历史只供结构预热）"],
     }

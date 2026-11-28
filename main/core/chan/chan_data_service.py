@@ -269,6 +269,7 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
             continue
 
         repaired = 0
+        day_row = None
         if need_full:
             merged, action = list(incoming), "全量重建"
         else:
@@ -287,36 +288,36 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
             for r in fresh:
                 by_date[r["date"]] = r
             if not fresh and repaired == 0:
-                results.append({"code": code, "market": market, "ok": True,
-                                "msg": f"已是最新({last_date})，零拉取",
-                                "added": 0, "repaired": 0})
-                n_ok += 1
-                continue
-            action = f"增量+{len(fresh)}" + (f"，修复占位{repaired}行" if repaired else "")
-            merged = [by_date[d] for d in sorted(by_date)]
-
-        merged = _recompute_pct(merged)
-        target = merged[-1]["date"]
-        problems = _validate_rows(code, merged, target)
-        if problems:
-            results.append({"code": code, "market": market, "ok": False,
-                            "msg": f"校验失败未落盘: {'; '.join(problems)}",
-                            "added": 0, "repaired": 0})
-            continue
-
-        payload = {
-            "code": code, "period": "day", "market": market,
-            "saved_at": pd.Timestamp.now().isoformat(),
-            "rows": merged,
-        }
-        _write_cache_json(_cache_dir() / f"{market}_{code}_day.json", payload)
-        row = {"code": code, "market": market, "ok": True,
-               "msg": f"{action} → {len(merged)}根, 末{target}",
-               "added": len(merged) - len(old), "repaired": repaired}
+                # 日线已最新：不写日线，但 30 分钟K仍要合并（盘中「形成中」根
+                # 随抓取更新——早退会冻结盘中 30 分钟数据，2026-11-28 实证修复）
+                day_row = {"code": code, "market": market, "ok": True,
+                           "msg": f"已是最新({last_date})，零拉取",
+                           "added": 0, "repaired": 0}
+            else:
+                action = f"增量+{len(fresh)}" + (f"，修复占位{repaired}行" if repaired else "")
+                merged = [by_date[d] for d in sorted(by_date)]
+                merged = _recompute_pct(merged)
+                target = merged[-1]["date"]
+                problems = _validate_rows(code, merged, target)
+                if problems:
+                    day_row = {"code": code, "market": market, "ok": False,
+                               "msg": f"校验失败未落盘: {'; '.join(problems)}",
+                               "added": 0, "repaired": 0}
+                else:
+                    payload = {
+                        "code": code, "period": "day", "market": market,
+                        "saved_at": pd.Timestamp.now().isoformat(),
+                        "rows": merged,
+                    }
+                    _write_cache_json(_cache_dir() / f"{market}_{code}_day.json", payload)
+                    day_row = {"code": code, "market": market, "ok": True,
+                               "msg": f"{action} → {len(merged)}根, 末{target}",
+                               "added": len(merged) - len(old), "repaired": repaired}
 
         # 30 分钟K：按 (date, second) 并集合并，同键以 TQ 新数据为准——既修复
         # 占位行，也让「形成中」的 30 分钟根随抓取更新（收盘后即定型）。
-        row["min30_added"] = None
+        # 无论日线是否「已是最新」都执行（盘中日线恒最新，早退冻结过 30 分钟根）。
+        day_row["min30_added"] = None
         if market == "A" and sym in min30_by_symbol:
             old30 = _load_rows(code, market, period="min30")
             inc30 = _extract_bars(min30_by_symbol[sym], minute=True)
@@ -331,8 +332,8 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
                 merged30 = _recompute_pct(merged30)
                 problems30 = _validate_min30_rows(merged30)
                 if problems30:
-                    row["min30_added"] = None
-                    row["min30_msg"] = f"30分钟K校验未落盘: {'; '.join(problems30)}"
+                    day_row["min30_added"] = None
+                    day_row["min30_msg"] = f"30分钟K校验未落盘: {'; '.join(problems30)}"
                 else:
                     payload30 = {
                         "code": code, "period": "min30", "market": market,
@@ -341,9 +342,10 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
                     }
                     _write_cache_json(_cache_dir() / f"{market}_{code}_min30.json",
                                       payload30)
-                    row["min30_added"] = added30
-        results.append(row)
-        n_ok += 1
+                    day_row["min30_added"] = added30
+        results.append(day_row)
+        if day_row["ok"]:
+            n_ok += 1
 
     out = {"ok": n_ok == len(scope) and n_ok > 0, "reason_code": None,
            "message": f"完成 {n_ok}/{len(scope)}" + (

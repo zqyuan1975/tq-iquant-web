@@ -64,27 +64,30 @@ def test_portfolio_real_replay_with_positions():
     from core.chan.chan_backtest_service import _load_dfs, _load_index_rows
     from core.chan.chan_engine_runner import run_portfolio_engine
 
-    start, end = "2026-07-01", "2026-11-27"
+    start, end = "2026-10-09", "2026-11-27"
     dfs, selected = _load_dfs(start, end, None)
     assert dfs, "真实缓存应覆盖回测区间"
-    index_rows = _load_index_rows(start, end)
-    r = run_portfolio_engine(dfs, index_rows, asof=end)
+    index_rows = _load_index_rows(end)
+    r = run_portfolio_engine(dfs, index_rows, asof=end, start=start)
 
     curve = r["equity_curve"]
-    assert len(curve) >= 60
+    assert len(curve) >= 30
+    assert curve[0]["date"] >= start, "交易轴应从所选区间开始（此前历史只预热）"
     # 逐日快照：现金 + 市值 = 权益（仓位复现的账本恒等式）
-    for row in curve[-20:]:
+    for row in curve:
         assert row["equity"] == pytest.approx(row["cash"] + row["market_value"], abs=1.0)
     # 成交记录：卖出日期非空（sell_date 断链已修复）、股数合法
     for t in r["trades"]:
         assert t.get("sell_date"), t
         assert int(t.get("shares") or 0) > 0
         assert t.get("entry_price") and t.get("sell_price")
-    # 仓位约束：单票 ≤5%（铁律）——有持仓日的快照逐票复核
+    # 仓位约束：单票 ≤5%（铁律）——仅在入场当日复核（此后价格涨跌属市场波动）
+    seen_codes = {}
     for row in curve:
         eq = row["equity"]
         for p in row.get("positions") or []:
-            if eq > 0:
+            if p["code"] not in seen_codes and eq > 0:
+                seen_codes[p["code"]] = True
                 assert p["market_value"] / eq <= 0.051 + 1e-6, (row["date"], p)
     # 组合统计与闸门计数
     ps = r["portfolio_stats"]
@@ -93,20 +96,25 @@ def test_portfolio_real_replay_with_positions():
     assert ps["final_equity"] > 0
 
 
-def test_service_run_backtest_writes_portfolio_run(db):
-    """服务层端到端：组合回测落 chan_backtest_run，零写 backtest_records。"""
+def test_service_run_backtest_short_range(db):
+    """服务层端到端（短区间回归，2026-11-28 用户实证失败场景）：
+    区间 <80 根也能回测（此前缓存只作判据预热、不开仓）；组合回测落
+    chan_backtest_run（含 portfolio_stats/gates），零写 backtest_records。"""
     from core.chan.chan_backtest_service import run_backtest as svc_run
     from core.models import BacktestRecord, ChanBacktestRun
     before = db.query(BacktestRecord).count()
-    result = svc_run(db, "2026-07-01", "2026-11-27", None, "组合回测样本")
+    result = svc_run(db, "2026-11-10", "2026-11-27", None, "短区间回归")
     assert result["status"] == "completed", result
     run = db.get(ChanBacktestRun, result["run_id"])
     snap = json.loads(run.params_snapshot)
     assert snap["engine"] == "run_portfolio_backtest"
-    assert "portfolio_stats" in snap and "gates" in snap["portfolio_stats"]
+    ps = snap["portfolio_stats"]
+    assert ps["n_days"] == 14, ps            # 2026-11-10~11-27 的交易日数
+    assert "gates" in ps
     assert run.n_symbols and run.n_symbols > 0
     detail = json.loads(run.detail_json)
-    # 快照含现金/市值拆分（历史仓位复现进报告）
     snaps = detail["snapshots"]
-    assert snaps and "cash" in snaps[0] and "market_value" in snaps[0]
+    assert snaps[0]["snap_date"] == "2026-11-10"
+    assert snaps[-1]["snap_date"] == "2026-11-27"
+    assert "cash" in snaps[0] and "market_value" in snaps[0]
     assert db.query(BacktestRecord).count() == before

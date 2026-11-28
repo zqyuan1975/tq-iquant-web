@@ -16,10 +16,8 @@ from sqlalchemy.orm import sessionmaker
 
 
 @pytest.fixture
-def db():
-    td = Path(__file__).parent / "_tmp_chan_worker"
-    td.mkdir(exist_ok=True)
-    engine = create_engine(f"sqlite:///{td / 'worker.db'}")
+def db(tmp_path):
+    engine = create_engine(f"sqlite:///{tmp_path / 'worker.db'}")
     from core.models import Base, ChanBacktestRun, ChanOrderSheet  # noqa: F401
     Base.metadata.create_all(engine)
     Session = sessionmaker(bind=engine)

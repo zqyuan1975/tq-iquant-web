@@ -63,7 +63,11 @@ def get_report(run_id: int, db) -> Optional[str]:
 
 
 def _load_dfs(start: str, end: str, codes: Optional[List[str]]) -> tuple:
-    """按区间读取 vendored 缓存日线，PIT 截断。"""
+    """按区间读取 vendored 缓存日线，PIT 截断到 end。
+
+    2026-11-28 起**不再按 start 截断**：start 之前的缓存作为判据预热
+    （组合回测只在 start 之后开仓），区间短于 80 根也能回测。
+    """
     tdx = chan_module("data.tdx_client")
     tdx.set_asof_date(end)
     dfs: Dict[str, Any] = {}
@@ -75,7 +79,7 @@ def _load_dfs(start: str, end: str, codes: Optional[List[str]]) -> tuple:
                 continue
             if "date" in df.columns:
                 ds = df["date"].astype(str).str[:10]
-                df = df[(ds >= start) & (ds <= end)].reset_index(drop=True)
+                df = df[ds <= end].reset_index(drop=True)
             if len(df) >= 80:
                 dfs[code] = df
     finally:
@@ -133,8 +137,8 @@ def _build_snapshots(trades: List[Dict], dfs: Dict[str, Any], start: str, end: s
     return snap
 
 
-def _load_index_rows(start: str, end: str) -> List[Dict[str, Any]]:
-    """上证指数日线缓存（组合级回测的大盘状态/总仓 PIT 数据源）。"""
+def _load_index_rows(end: str) -> List[Dict[str, Any]]:
+    """上证指数日线缓存（组合回测大盘状态/总仓 PIT 数据源；全历史供预热）。"""
     tdx = chan_module("data.tdx_client")
     try:
         df = tdx.load_kline_cache("000001", "day", market="INDEX")
@@ -143,7 +147,7 @@ def _load_index_rows(start: str, end: str) -> List[Dict[str, Any]]:
         if df is None or df.empty or "date" not in df.columns:
             return []
         ds = df["date"].astype(str).str[:10]
-        df = df[(ds >= start) & (ds <= end)].reset_index(drop=True)
+        df = df[ds <= end].reset_index(drop=True)
         return df.to_dict(orient="records")
     except Exception:  # noqa: BLE001
         return []
@@ -279,8 +283,8 @@ def run_backtest(db, start: str, end: str, codes: Optional[List[str]] = None,
         # 必须在干净子进程中运行（见 chan_engine_runner 说明）。
         # 组合级 PIT 回测（2026-11-27）：投研结论逐日复现 + 历史仓位/净值重建。
         from .chan_engine_runner import run_portfolio_engine
-        index_rows = _load_index_rows(start, end)
-        result = run_portfolio_engine(dfs, index_rows, asof=end)
+        index_rows = _load_index_rows(end)
+        result = run_portfolio_engine(dfs, index_rows, asof=end, start=start)
         stats = result.get("stats") or {}
         trades = result.get("trades") or []
         portfolio = result.get("portfolio_stats") or {}
