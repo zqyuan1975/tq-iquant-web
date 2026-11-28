@@ -18,19 +18,9 @@ marked.setOptions({ gfm: true, breaks: false })
 
 const { theme } = useTheme()
 
-// 选股流程静态步骤（与 vendored run_screening / run_three_step 判据一致，平台话术）
-const FLOW_STEPS = [
-  { title: '流动性双轨过滤', desc: '高换手轨：换手 2%–15% 且近 20 日均额 ≥ 动态门槛（随上证量能 k=MA20/MA250 缩放，夹 0.6–1.5）；低换手蓝筹轨：换手 0.5%–2% 且日均额 ≥ 3 亿、市值 ≥ 500 亿。市值分档：主板 ≥200 亿 / 创业板 ≥100 亿 / 科创板 ≥150 亿。' },
-  { title: '风险过滤', desc: '排除 ST/退市预警；妖股判据（60 日涨幅 ≥100%、20 日 ≥3 次涨停、20 日振幅 ≥80%、MA20 乖离 ≥30%，命中即排）；暴雷按事件表关键词（PIT 截断，无事件数据时仅 K 线代理警告不硬排）。' },
-  { title: '周线趋势过滤', desc: '5 周均线向上 + MACD 0 轴上方或金叉 + 无顶分型 + 无连续 3 周阴线；周线走弱一律不进备选池。' },
-  { title: '威科夫吸筹过滤', desc: '20 日振幅 ≤20%、量能收缩（Vol5/Vol20 ≤0.70）、出现 Spring / ST / LPS / SOS 结构迹象；与缠论结构互为验证。' },
-  { title: '三步法共振', desc: '① 缠论结构初筛（一买/二买/类二买/三买）→ ② 威科夫评分卡四项 ≥2 → ③ 8 条斐波那契均线评分；双通过进核心池，单通过进备选观察，宁缺毋滥（观察池 ≤5）。' },
-]
-
-const tab = ref<'review' | 'flow' | 'signals' | 'backtest'>('review')
+const tab = ref<'review' | 'signals' | 'backtest'>('review')
 const TABS = [
   { key: 'review', label: '复盘结果' },
-  { key: 'flow', label: '选股流程' },
   { key: 'signals', label: '信号明细' },
   { key: 'backtest', label: '策略回测' },
 ] as const
@@ -194,6 +184,12 @@ function runBadge(status: string): string {
   return status === 'completed' ? 'badge-green' : status === 'failed' ? 'badge-red' : 'badge-blue'
 }
 
+// 回测报告内嵌查看（同平台回测页范式：页内展示，不弹新窗口）
+const reportRunId = ref<number | null>(null)
+function toggleReport(runId: number) {
+  reportRunId.value = reportRunId.value === runId ? null : runId
+}
+
 // 买点用红色徽章（A 股红=看多/涨），威科夫达标用蓝色，未达标灰色。
 function buyBadge(r: ChanSignalRow): string {
   return r.buy_action === '买入' ? 'badge-red' : 'badge-gray'
@@ -227,9 +223,19 @@ const reviewSections = ref<ReviewSection[]>([])
 
 const CN_NUM = /^(一|二|三|四|五|六|七|八|九|十)[、.．]\s*/
 const DECOR_EMOJI = /[🌐📍📌🎯💡🔍📊🚀]/g
+// workbuddy 时代的 CLI 操作提示（fetch_min30 / main.py intraday 等）不进前端：
+// 平台已把该工作流自动化（同步最新K线 + 盘中入场确认 + 自动调度），报告保留结论、剥离命令
+const CLI_BLOCK = /```[\s\S]*?```/g
 
 function stripDecor(text: string): string {
   return text.replace(DECOR_EMOJI, '')
+}
+
+function strip_cli_blocks(text: string): string {
+  return text
+    .replace(CLI_BLOCK, (block) =>
+      /fetch_min30|main\.py intraday|refresh_screener|incremental_update/.test(block) ? '' : block)
+    .replace(/^>\s*`?python (tools|main\.py)[^\n]*`?\s*$/gm, '')
 }
 
 function parseReview(md: string) {
@@ -257,7 +263,7 @@ function parseReview(md: string) {
     const title = stripDecor(rawTitle.replace(CN_NUM, ''))
     const bodyLines = lines.slice(h2Idx[k] + 1, bounds[k + 1])
       .filter(l => !/^---+\s*$/.test(l))
-    const body = stripDecor(bodyLines.join('\n')).trim()
+    const body = stripDecor(strip_cli_blocks(bodyLines.join('\n'))).trim()
     if (!body) continue
     sections.push({
       num: String(sections.length + 1).padStart(2, '0'),
@@ -327,6 +333,12 @@ async function decorateMarkdown() {
     details.appendChild(summary)
     wrap.replaceWith(details)
     details.appendChild(wrap)
+    // 显式接管开合（原生 details 在部分表格滚动容器内点击 summary 不回卷——
+    // preventDefault 后手动翻转，保证「展开/收起」双向确定）
+    summary.addEventListener('click', (e) => {
+      e.preventDefault()
+      details.open = !details.open
+    })
   })
 }
 watch(reviewSections, decorateMarkdown)
@@ -406,75 +418,6 @@ void renderedMarkdown
       </template>
     </div>
 
-    <!-- 选股流程 -->
-    <div v-else-if="tab === 'flow'" class="flow-wrap">
-      <div class="frame">
-        <div class="frame-head">
-          <span class="frame-num">01</span>
-          <span class="frame-title">盘后选股流水线（vendored v1.2 判据）</span>
-        </div>
-        <div class="frame-body">
-          <div class="flow-steps">
-            <div v-for="(st, i) in FLOW_STEPS" :key="st.title" class="flow-step card">
-              <span class="flow-step-num">{{ String(i + 1).padStart(2, '0') }}</span>
-              <div>
-                <div class="flow-step-title">{{ st.title }}</div>
-                <div class="flow-step-desc">{{ st.desc }}</div>
-              </div>
-            </div>
-          </div>
-          <p class="form-hint">判据全部来自 vendored v1.2（流动性双轨 / 风险过滤 / 周线趋势 / 威科夫吸筹 / 三步法共振），
-            纪律数值唯一出口 FROZEN_V12。每日实际执行结果见「复盘结果」Tab 的「选股系统三步法执行过程」章节。</p>
-        </div>
-      </div>
-      <div class="frame">
-        <div class="frame-head">
-          <span class="frame-num">02</span>
-          <span class="frame-title">数据链</span>
-        </div>
-        <div class="frame-body">
-          <p class="form-hint" style="margin:0">
-            平台通达信（config <code>tdx_path</code>，免费本地 tqcenter SDK）→
-            「同步最新K线」增量补 vendored 缓存（日线 + 30 分钟K）→ cache_guard 四项硬校验 →
-            本页判据计算（PIT 截断）。不走任何第三方行情源，不接入收费版数据 API。</p>
-        </div>
-      </div>
-      <div class="frame">
-        <div class="frame-head">
-          <span class="frame-num">03</span>
-          <span class="frame-title">纪律冻结参数（只读）</span>
-          <div class="frame-actions">
-            <span class="badge" :class="discipline?.sync_ok ? 'badge-green' : 'badge-red'">
-              {{ discipline?.sync_ok ? '同步一致' : '存在漂移' }}
-            </span>
-          </div>
-        </div>
-        <div class="frame-body">
-          <div v-if="!discipline" class="empty-state">加载中…</div>
-          <div v-else class="frozen-grid">
-            <div class="frozen-item">
-              <span class="frozen-label">纪律版本</span>
-              <span class="num frozen-value">v{{ discipline.version }}</span>
-            </div>
-            <div class="frozen-item">
-              <span class="frozen-label">单笔风险上限（风险%）</span>
-              <span class="num frozen-value">{{ (discipline.risk_per_trade * 100).toFixed(2) }}%</span>
-            </div>
-            <div v-for="(v, k) in (discipline.frozen.position_cap as Record<string, number>) || {}"
-                 :key="k" class="frozen-item">
-              <span class="frozen-label">总仓上限（{{ k }}）</span>
-              <span class="num frozen-value">{{ (Number(v) * 100).toFixed(0) }}%</span>
-            </div>
-          </div>
-          <div v-if="discipline?.warnings?.length" class="card" style="padding:10px 12px;color:var(--warn);margin-top:10px">
-            <div v-for="w in discipline.warnings" :key="w">{{ w }}</div>
-          </div>
-          <p class="form-hint">纪律数值唯一出口为 vendored <code>strategy/discipline_config.py::FROZEN_V12</code>，
-            平台侧不设可改入口；「同步一致」＝副本与 config.yaml 镜像逐键相等（漂移时测试守卫会变红）。</p>
-        </div>
-      </div>
-    </div>
-
     <!-- 信号明细 -->
     <div v-else-if="tab === 'signals'">
       <div v-if="loading" class="card" style="padding:12px;margin-bottom:12px;color:var(--ink-soft)">
@@ -525,7 +468,9 @@ void renderedMarkdown
             <div class="field-row field-span-2"><FieldLabel text="名称（可选）" />
               <input v-model="btName" placeholder="默认：缠论v1.2回测" /></div>
           </div>
-          <p class="form-hint">引擎来自 vendored v1.2 纪律；风险收益报告直接调用平台同款报告服务。默认使用全部缓存标的。</p>
+          <p class="form-hint">引擎来自 vendored v1.2 纪律（组合级 PIT：三步法闸/档位仓位/大盘总仓/频率闸/熔断，
+            历史仓位复现）。区间外的历史缓存只作判据预热，任意区间长度均可回测；
+            0 成交＝三步法闸全拦（闸门计数见报告），属「宁缺毋滥」的正常结论。默认使用全部缓存标的。</p>
           <button class="btn btn-primary btn-sm" :disabled="btBusy" @click="startBacktest">
             {{ btBusy ? '运行中…' : '运行回测' }}
           </button>
@@ -541,11 +486,53 @@ void renderedMarkdown
               <td><span class="badge" :class="runBadge(r.status)">{{ r.status }}</span></td>
               <td class="num">{{ r.n_symbols ?? '—' }}</td>
               <td class="num">{{ r.coverage_from || '—' }}</td>
-              <td><a v-if="r.status === 'completed'" :href="getChanBacktestReportUrl(r.id)" target="_blank">查看报告</a><span v-else>—</span></td>
+              <td><button v-if="r.status === 'completed'" class="btn btn-sm"
+                          @click="toggleReport(r.id)">{{ reportRunId === r.id ? '收起报告' : '查看报告' }}</button>
+                  <span v-else>—</span></td>
             </tr>
             <tr v-if="!runs.length"><td colspan="7" class="empty-state">暂无回测记录</td></tr>
           </tbody>
         </table>
+      </div>
+      <!-- 报告内嵌展示（同平台回测页范式，不弹新窗口） -->
+      <div v-if="reportRunId" class="card" style="padding:8px;margin-top:12px">
+        <iframe :src="getChanBacktestReportUrl(reportRunId)"
+                style="width:100%;height:820px;border:1px solid var(--line);border-radius:var(--radius);background:var(--card-bg)"
+                :title="`缠论回测报告 #${reportRunId}`" />
+      </div>
+      <div class="frame" style="margin-top:16px">
+        <div class="frame-head">
+          <span class="frame-num">04</span>
+          <span class="frame-title">纪律冻结参数（只读）</span>
+          <div class="frame-actions">
+            <span class="badge" :class="discipline?.sync_ok ? 'badge-green' : 'badge-red'">
+              {{ discipline?.sync_ok ? '同步一致' : '存在漂移' }}
+            </span>
+          </div>
+        </div>
+        <div class="frame-body">
+          <div v-if="!discipline" class="empty-state">加载中…</div>
+          <div v-else class="frozen-grid">
+            <div class="frozen-item">
+              <span class="frozen-label">纪律版本</span>
+              <span class="num frozen-value">v{{ discipline.version }}</span>
+            </div>
+            <div class="frozen-item">
+              <span class="frozen-label">单笔风险上限（风险%）</span>
+              <span class="num frozen-value">{{ (discipline.risk_per_trade * 100).toFixed(2) }}%</span>
+            </div>
+            <div v-for="(v, k) in (discipline.frozen.position_cap as Record<string, number>) || {}"
+                 :key="k" class="frozen-item">
+              <span class="frozen-label">总仓上限（{{ k }}）</span>
+              <span class="num frozen-value">{{ (Number(v) * 100).toFixed(0) }}%</span>
+            </div>
+          </div>
+          <div v-if="discipline?.warnings?.length" class="card" style="padding:10px 12px;color:var(--warn);margin-top:10px">
+            <div v-for="w in discipline.warnings" :key="w">{{ w }}</div>
+          </div>
+          <p class="form-hint">纪律数值唯一出口为 vendored <code>strategy/discipline_config.py::FROZEN_V12</code>，
+            平台侧不设可改入口；「同步一致」＝副本与 config.yaml 镜像逐键相等（漂移时测试守卫会变红）。</p>
+        </div>
       </div>
     </div>
   </div>
