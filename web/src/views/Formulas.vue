@@ -387,11 +387,14 @@ async function doTestRun() {
   }
   testRunning.value = true
   try {
+    // 有源码（手工新建/信号标准化生成/编辑后填了源码）→ 源码试算路径；
+    // 通达信导入公式平台库不存源码（content 空）→ 后端按 formula_id 走公式名
+    // 计算（与回测/实盘同路径）。后端二选一强校验：content 非空时不传
+    // formula_id，否则 400（2026-11-28 审计修复：原实现两者同传恒 400）。
+    const hasContent = !!(testRunSource.value.content || '').trim()
     testResult.value = await testRunFormula({
-      // 通达信导入公式平台库不存源码（content 空）→ 后端按 formula_id 走
-      // 公式名计算（与回测/实盘同路径）；手工新建公式有源码 → 源码试算
-      content: testRunSource.value.content || '',
-      formula_id: testRunSource.value.id,
+      content: hasContent ? testRunSource.value.content : '',
+      ...(hasContent ? {} : { formula_id: testRunSource.value.id }),
       stock_codes: codes,
       period: testRunForm.value.period,
       count: testRunForm.value.count || 20,

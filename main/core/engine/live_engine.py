@@ -8340,7 +8340,16 @@ class LiveEngine:
 
     # ---------------- C4 每日对账日报 ----------------
     def _build_reconciliation_report(self, db: Session) -> dict:
-        """汇总柜台 vs 虚拟的持仓/现金/净值差异与当日委托/成交笔数（只读）。"""
+        """汇总柜台 vs 虚拟的持仓/现金/净值差异与当日委托/成交笔数（只读）。
+
+        读虚拟账本持 ``_book_lock``（2026-11-28 审计修复）：HTTP 线程直调原实现
+        与持锁的 deals 回填池真并发，可读到「现金已扣、持仓未更新」的撕裂快照
+        （positions_diff/cash_diff 失真）。
+        """
+        with self._book_lock:
+            return self._build_reconciliation_report_locked(db)
+
+    def _build_reconciliation_report_locked(self, db: Session) -> dict:
         now = now_shanghai()
         today = now.date()
         snap = (
@@ -11057,14 +11066,24 @@ class LiveEngine:
         """批准一条审批单：以当下时间重建订单并**重走全部闸门**后提交。
 
         返回 ``{"status": approved|rejected|expired|blocked, ...}``。
+        并发认领（2026-11-28 审计修复）：先条件更新 pending→submitting 原子
+        认领，0 行即 409——check-then-act 原实现下双页签同时批准会各自重建
+        OrderEvent（bar_time 不同）→ 闸键全错开 → 同一信号双份真实委托。
         """
         db = self._db_session_factory()
         try:
             row = db.get(LiveApprovalQueue, approval_id)
             if row is None or row.live_session_id != self.session_id:
                 raise LookupError("审批单不存在")
-            if row.status != "pending":
+            claimed = (db.query(LiveApprovalQueue)
+                       .filter(LiveApprovalQueue.id == approval_id,
+                               LiveApprovalQueue.status == "pending")
+                       .update({"status": "submitting"},
+                               synchronize_session=False))
+            db.commit()
+            if claimed == 0:
                 raise ValueError("审批单状态为 %s，不可再批准" % row.status)
+            row.status = "submitting"
             now = self.ctx.clock()
             if row.expires_at is not None and now > row.expires_at:
                 row.status = "expired"
@@ -11095,7 +11114,8 @@ class LiveEngine:
             self._approval_submitted_id = None
             self._submit_one_order(db, portfolio, order, row.period,
                                    emit_signal=False)
-            submitted_id = self._approval_submitted_id
+            submitted_id = getattr(order, "_approval_submitted_id", None) or \
+                self._approval_submitted_id
             row.decided_at = now
             if submitted_id is None:
                 row.status = "rejected"
@@ -11485,6 +11505,10 @@ class LiveEngine:
         仅在 `execution_mode=manual` 的会话开放（半自动的人工兜底场景）。
         卖出要求虚拟持仓足额；买入不检查虚拟现金（柜台已扣款，允许负现金，
         差异由每日对账暴露）。费用缺省 0，应按柜台实际填写，否则现金差会进对账。
+
+        记账段（落库 + _apply_filled_trade）持 ``_book_lock``（2026-11-28 审计
+        修复）：HTTP 线程直调原实现与持锁的 deals 回填池真并发——违反「跨池
+        记账一律 _book_lock」的自定约束。
         """
         if not self._is_manual_mode():
             raise ManualActionError(
@@ -11572,7 +11596,9 @@ class LiveEngine:
             db.commit()
             db.refresh(trade)
 
-            self._apply_filled_trade(live_order, px, qty, amount, comm)
+            # 记账段持 _book_lock（2026-11-28 审计修复：与 deals 回填池互斥）
+            with self._book_lock:
+                self._apply_filled_trade(live_order, px, qty, amount, comm)
             self._record_manual_action(
                 action_type="manual_trade", portfolio_id=portfolio.portfolio_id,
                 stock_code=code, trade_type=tt, quantity=qty, price=px,
@@ -11880,14 +11906,16 @@ class LiveEngine:
         if pos is None:
             pos = Position(code)
             ctx.positions[code] = pos
-        applied = pos.apply_trade(trade)
-        if applied < abs(delta):
-            logger.warning(
-                "accept_counter_truth: 持仓改账按可应用量入账 %s < %s (%s)",
-                applied, abs(delta), code)
-        if applied > 0:
-            portfolio.account.apply_trade(trade.scaled_to(applied))
-            portfolio.note_trade(trade.scaled_to(applied))
+        # 内存记账段持 _book_lock（2026-11-28 审计修复：与 deals 回填池互斥）
+        with self._book_lock:
+            applied = pos.apply_trade(trade)
+            if applied < abs(delta):
+                logger.warning(
+                    "accept_counter_truth: 持仓改账按可应用量入账 %s < %s (%s)",
+                    applied, abs(delta), code)
+            if applied > 0:
+                portfolio.account.apply_trade(trade.scaled_to(applied))
+                portfolio.note_trade(trade.scaled_to(applied))
         self._record_manual_action(
             action_type="position_adjust", portfolio_id=portfolio_id,
             stock_code=code,
@@ -13030,8 +13058,11 @@ class LiveEngine:
         live_order, bar_mark_key, had_deferred_row = registered
         # I1：把落库行 id 挂回订单，人工补单 / 人工平仓据此判断「已受理 vs 闸门拦截」
         order._live_order_id = live_order.id
-        # M1：批准回放路径把真正提交的 live_orders.id 回传 approve_approval
+        # M1：批准回放路径把真正提交的 live_orders.id 挂到订单对象上回传
+        # approve_approval——经 order 传递（2026-11-28 审计修复）避免共享变量
+        # `_approval_submitted_id` 在并发批准不同审批单时串号
         if getattr(order, "_approval_passed", False):
+            order._approval_submitted_id = live_order.id
             self._approval_submitted_id = live_order.id
         # 审批用的 Position 在临界区内取得；这里重取同一对象供 execute 二次审批/回填用
         # （approve 中 BUY 首次建仓已保证存在，SELL 取不到则为 None，语义与旧代码一致）。
@@ -16452,6 +16483,26 @@ class LiveEngine:
                            self.session_id, exc_info=True)
         # M1：待批队列只做提示，不自动重放（停止已把未批单置 dropped；残留 pending
         # 多为异常停机留下的行，批准动作需要运行中实例与「当下」行情，交人工处理）。
+        # submitting（2026-11-28 并发认领引入的中间态）：批准进行中进程崩溃的残留行
+        # ——既非 pending（不可再批准）也无 live_order，卡死即死行；recover 统一收敛
+        # 为 rejected 留审计（人工可重发信号/手工补单）。
+        try:
+            submitting = (db.query(LiveApprovalQueue)
+                          .filter(LiveApprovalQueue.live_session_id == self.session_id,
+                                  LiveApprovalQueue.status == "submitting").all())
+            for _row in submitting:
+                _row.status = "rejected"
+                _row.reason = "批准中断（进程重启），审批行收敛为 rejected"
+                _row.decided_at = now_shanghai()
+            if submitting:
+                db.commit()
+                logger.warning(
+                    "recover: %d 条 submitting 审批单（批准中断残留）已收敛 rejected "
+                    "(session %s)", len(submitting), self.session_id)
+        except Exception:  # noqa: BLE001
+            db.rollback()
+            logger.warning("recover: submitting 审批单收敛失败 (session %s)",
+                           self.session_id, exc_info=True)
         try:
             pending_approvals = self._count_pending_approvals()
             if pending_approvals:

@@ -1955,9 +1955,32 @@ def run_validation(db: Session, session_id: int, ps_id: int,
                    from_date: Optional[date] = None,
                    to_date: Optional[date] = None,
                    now: Optional[datetime] = None) -> dict:
-    """从接缝日（或 from_date）全量重算，与续跑结果按特征级容差对账。"""
+    """从接缝日（或 from_date）全量重算，与续跑结果按特征级容差对账。
+
+    与自动备份互斥（2026-11-28 审计修复）：原实现缺 ``MAINTENANCE_GATE``——
+    每周自动双跑校验/手动校验可与备份 VACUUM INTO 并发计算+末尾写库，SQLite
+    库级写锁争用（busy_timeout=5s）可致任一侧 database is locked（与
+    2026-11-20 15:10 事故同款互斥缺口）。与 run_incremental 同一把门。
+    """
     to_date = to_date or datetime.now(_TZ).date()
     cfg = _cfg()
+    if not MAINTENANCE_GATE.acquire(timeout=GATE_WAIT_SECONDS):
+        logger.info(
+            "incremental validation deferred (session %s, ps %s): 自动备份进行中",
+            session_id, ps_id)
+        return {"status": "deferred",
+                "reason": "自动备份进行中，本轮跳过（调度器稍后重试）"}
+    try:
+        return _run_validation_locked(db, session_id, ps_id, from_date, to_date,
+                                      now, cfg)
+    finally:
+        MAINTENANCE_GATE.release()
+
+
+def _run_validation_locked(db: Session, session_id: int, ps_id: int,
+                           from_date: Optional[date],
+                           to_date: Optional[date],
+                           now: Optional[datetime], cfg: dict) -> dict:
     with _INCR_LOCK:
         link = (
             db.query(LiveSessionPortfolio)

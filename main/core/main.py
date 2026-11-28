@@ -122,6 +122,19 @@ async def lifespan(app: FastAPI):
         n2 = recover_stale_running_batch_runs(db)
         if n2:
             logger.warning("启动恢复：%d 条僵尸 running 批量任务（walk-forward/参数微扰）已标记 failed", n2)
+        # 选股 run / 看板 run 僵尸恢复（2026-11-28 审计修复：同步计算进程中断
+        # 会永久停留 running，前端"运行记录"恒显示刷新中）
+        try:
+            from core.services.selection_run_service import recover_stale_runs as _rec_sel
+            from core.services.board_service import recover_stale_runs as _rec_board
+            _ns = _rec_sel(db)
+            if _ns:
+                logger.warning("启动恢复：%d 条僵尸 running 选股 run 已标记 failed", _ns)
+            _nb = _rec_board(db)
+            if _nb:
+                logger.warning("启动恢复：%d 条僵尸 running 看板 run 已标记 failed", _nb)
+        except Exception:  # noqa: BLE001
+            logger.warning("启动恢复：选股/看板僵尸 run 清理失败（忽略）", exc_info=True)
         # 实盘同类缺陷（2026-11-04 实证）：后端重启不会自动恢复引擎，但 DB 仍留
         # status=running → 工作台显示「运行中」而 bridge-status=not_running。
         # 冷启动时引擎注册表必为空，安全统一置 stopped（逐条日志留原因），

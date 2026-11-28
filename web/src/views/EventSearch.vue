@@ -29,7 +29,18 @@ const end = ref('')
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / (pageSize.value || 100))))
 
 function fmtTime(iso: string | null | undefined): string {
-  return iso && iso.length >= 19 ? iso.replace('T', ' ').slice(0, 19) : '—'
+  // created_at 由后端标 UTC（+00:00）——按平台约定转上海时间展示
+  // （与 liveWorkbench.parseBeijingTime 同口径，2026-11-28 审计修复：原实现
+  // 直接截取 UTC 字符串，比墙钟早 8 小时，与「按上海日筛选」自相矛盾）
+  if (!iso) return '—'
+  const s = iso.length >= 19 ? iso.replace('T', ' ').slice(0, 19) : ''
+  if (!s) return '—'
+  const withZone = iso.endsWith('Z') || /[+-]\d{2}:\d{2}$/.test(iso)
+  const d = new Date(withZone ? iso : iso + '+00:00')
+  if (Number.isNaN(d.getTime())) return s
+  const pad = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ` +
+    `${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`
 }
 
 function buildFilters(): DecisionEventSearchFilters {

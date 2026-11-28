@@ -7930,13 +7930,14 @@ def _apply_decision_filters(query, *, gate: Optional[str] = None,
             LiveDecisionEvent.gate.like(like),
         ))
     if start is not None:
-        query = query.filter(
-            LiveDecisionEvent.created_at
-            >= datetime.combine(start, datetime.min.time()))
+        # created_at 为 UTC（SQLite CURRENT_TIMESTAMP）：上海日边界先减 8 小时
+        # 再比（2026-11-28 审计修复——原实现上海 00:00–08:00 的事件落前一日）
+        shanghai_start = datetime.combine(start, datetime.min.time()) - timedelta(hours=8)
+        query = query.filter(LiveDecisionEvent.created_at >= shanghai_start)
     if end is not None:
-        query = query.filter(
-            LiveDecisionEvent.created_at
-            < datetime.combine(end + timedelta(days=1), datetime.min.time()))
+        shanghai_end = datetime.combine(
+            end + timedelta(days=1), datetime.min.time()) - timedelta(hours=8)
+        query = query.filter(LiveDecisionEvent.created_at < shanghai_end)
     return query
 
 

@@ -326,10 +326,13 @@ def _mark_coverage(code: str, status: str, window=("", ""),
 
 
 def missing_coverage_codes(db: Session, codes: Iterable[str]) -> List[str]:
-    """返回「未回填」的代码（回测 exact 档据此标 corporate_actions_missing）。
+    """返回「未回填/已过期」的代码（回测 exact 档据此标 corporate_actions_missing）。
 
-    已覆盖 = 清单里 covered/no_events，或事件表里有手工/自动录入的任何行。
-    两次都查不到 → 视为未回填（宁可显式标记，不静默当无事件）。
+    已覆盖 = 清单里 covered/no_events **且核对时间未过期**，或事件表里有
+    手工/自动录入的行。2026-11-28 审计修复：原实现只看 status——首次同步后
+    新公告的分红/送转永不进 corporate_actions（covered 永久冻结）。现按
+    ``checked_at`` 判过期（早于最近一个已收盘交易日即视为缺失，重同步走
+    upsert 幂等，代价可控）。
     """
     from core.models import CorporateAction
 
@@ -337,9 +340,21 @@ def missing_coverage_codes(db: Session, codes: Iterable[str]) -> List[str]:
     wanted = list(dict.fromkeys(c for c in wanted if c))
     if not wanted:
         return []
+
+    def _expired(item: dict) -> bool:
+        checked = str(item.get("checked_at") or "")
+        if not checked:
+            return True                      # 无核对时间 = 无法证明新鲜
+        try:
+            checked_day = datetime.fromisoformat(checked).date()
+        except ValueError:
+            return True
+        return checked_day < _last_settled_trade_day()
+
     covered: Set[str] = {
         code for code, item in _read_coverage().items()
         if isinstance(item, dict) and item.get("status") in ("covered", "no_events")
+        and not _expired(item)
     }
     try:
         rows = (db.query(CorporateAction.code)
@@ -348,6 +363,17 @@ def missing_coverage_codes(db: Session, codes: Iterable[str]) -> List[str]:
     except Exception:  # noqa: BLE001 — 读事件表失败按未覆盖处理（显式标记）
         logger.warning("公司行为覆盖核对失败（按未覆盖处理）", exc_info=True)
     return sorted(code for code in wanted if code not in covered)
+
+
+def _last_settled_trade_day() -> date:
+    """最近一个已收盘的交易日（15:00 后含今天，否则回退上一交易日）。"""
+    now = datetime.now()
+    day = now.date()
+    if (now.hour, now.minute) < (15, 5):
+        day -= timedelta(days=1)
+    while day.weekday() >= 5:
+        day -= timedelta(days=1)
+    return day
 
 
 def resolve_backfill_codes(db: Session, pool_ids: Iterable[int] = (1,)) -> dict:

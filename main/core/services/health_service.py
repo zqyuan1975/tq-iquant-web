@@ -153,6 +153,15 @@ def _session_item(db, session: LiveSession, now: datetime,
                                 db, sid, live_service.ENGINES, auto_fill=False,
                                 max_codes=_OVERVIEW_DATA_HEALTH_MAX_CODES,
                                 time_budget_seconds=budget))
+        if not data_health:
+            # 降级兜底（2026-11-28 审计修复）：运行中会话体检异常时 data_health
+            # 为 None，不预置降级形状会让下方 return 引用未绑定的 data 抛
+            # NameError，冲垮整个健康总览（违背「子项异常不冒泡」的模块契约）。
+            data_health = {"available": False, "unavailable": True,
+                           "reason": "data_health_failed", "in_progress": False,
+                           "skipped": False, "truncated": False,
+                           "health": {}, "codes_total": None,
+                           "codes_checked": None}
     if data_health:
         raw = data_health.get("health") or {}
         periods = {}
@@ -242,6 +251,10 @@ def _session_item(db, session: LiveSession, now: datetime,
                     "key": c.get("key"),
                     "label": c.get("label"),
                     "ok": bool(c.get("ok")),
+                    # applicable=False（如停止态的 client_online / 运行中未装备用
+                    # 通道）必须透传——前端「不适用」分支依赖它，丢了会把非适用
+                    # 项渲染成绿色「通过」（2026-11-28 审计修复）
+                    "applicable": bool(c.get("applicable", True)),
                     "detail": c.get("detail") or "",
                 }
                 for c in checks

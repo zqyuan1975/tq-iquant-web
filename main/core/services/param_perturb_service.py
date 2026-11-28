@@ -1,4 +1,4 @@
-"""P2b 参数微扰敏感性分析（验证纪律层，新功能，默认不使用）。
+﻿"""P2b 参数微扰敏感性分析（验证纪律层，新功能，默认不使用）。
 
 对组合下各子策略的数值参数逐一做 ±perturb_pct 扰动（乘性因子，各策略
 按自身基准值缩放），每参数低/高方向各跑一轮子回测，外加 1 轮无扰动
@@ -28,6 +28,7 @@ from sqlalchemy.orm import Session
 from core.models import (
     BacktestEvaluation, BacktestRecord, ParamPerturbRun, PortfolioStrategy, Strategy,
 )
+from core.tq.gate import TdxTaskBlocked
 from core.services.backtest_service import clamp_perturbed_value, run_backtest
 
 logger = logging.getLogger(__name__)
@@ -142,6 +143,11 @@ def _run_one(db: Session, ps: PortfolioStrategy, req, run: ParamPerturbRun,
         for f in _ROUND_METRIC_FIELDS:
             v = getattr(ev, f, None) if ev is not None else None
             entry[f] = int(v) if f == "total_trades" and v is not None else _f(v)
+    except TdxTaskBlocked:
+        # 交易时段闸拒绝：按闸契约向上（409+下次可用时刻），
+        # 不吞成「全轮出错」（2026-11-28 审计修复）
+        db.rollback()
+        raise
     except Exception as exc:  # 单轮失败不拖垮整轮：记录错误继续下一轮
         db.rollback()
         logger.exception("[PP#%s] 轮次 %s 子回测失败", run.id, tag)

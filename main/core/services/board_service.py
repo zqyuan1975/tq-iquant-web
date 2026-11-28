@@ -1219,6 +1219,25 @@ def watch_counts(db: Session, period: str,
     return {"overbought": ob, "oversold": os_}
 
 
+def recover_stale_runs(db, stale_minutes: int = 30) -> int:
+    """僵尸 running 看板 run 启动恢复（2026-11-28 审计修复，同上语义）。"""
+    from datetime import datetime as _dt, timedelta as _td
+    from core.models import BoardRun
+    cutoff = _dt.utcnow() - _td(minutes=max(1, int(stale_minutes)))
+    stale = (db.query(BoardRun)
+             .filter(BoardRun.status == "running").all())
+    n = 0
+    for r in stale:
+        started = getattr(r, "started_at", None)
+        if started is not None and started.replace(tzinfo=None) >= cutoff:
+            continue
+        r.status = "failed"
+        r.error = (getattr(r, "error", None) or "") or "进程中断（启动恢复）"
+        db.commit()
+        n += 1
+    return n
+
+
 def meta(db: Session) -> dict:
     return {
         "formula_version": RATING_FORMULA_VERSION,

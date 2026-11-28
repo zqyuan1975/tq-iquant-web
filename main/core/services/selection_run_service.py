@@ -105,6 +105,28 @@ def serialize_snapshot(db, snap: SelectionSnapshot,
     }
 
 
+def recover_stale_runs(db, stale_minutes: int = 30) -> int:
+    """僵尸 running 选股 run 启动恢复（2026-11-28 审计修复）：同步计算进程中途
+    退出会让 SelectionRun 永久停留 running，前端"运行记录"恒显示刷新中。
+    与平台 recover_stale_running_* 同语义：超时 running 置 failed 留审计。
+    """
+    from datetime import datetime as _dt, timedelta as _td
+    from core.models import SelectionRun
+    cutoff = _dt.utcnow() - _td(minutes=max(1, int(stale_minutes)))
+    stale = (db.query(SelectionRun)
+             .filter(SelectionRun.status == "running").all())
+    n = 0
+    for r in stale:
+        started = getattr(r, "created_at", None)
+        if started is not None and started.replace(tzinfo=None) >= cutoff:
+            continue
+        r.status = "failed"
+        r.error = (getattr(r, "error", None) or "")
+        db.commit()
+        n += 1
+    return n
+
+
 def run_schemes(db, scheme_ids: Optional[List[int]] = None,
                 as_of: Optional[date] = None,
                 note: str = "") -> Dict[str, Any]:

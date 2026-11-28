@@ -3,10 +3,14 @@ from threading import Lock
 from typing import List, Optional
 from urllib.parse import quote
 
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import HTMLResponse, Response
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
+
+logger = logging.getLogger(__name__)
 
 from core.api.response import err, ok
 from core.config import load_config

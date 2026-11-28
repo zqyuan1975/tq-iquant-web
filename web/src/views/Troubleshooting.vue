@@ -71,13 +71,18 @@ async function submitGateOverride() {
   gateBusy.value = true
   gateModalError.value = ''
   try {
-    await setTdxGateOverride({
+    const gateResp = await setTdxGateOverride({
       confirm: true, reason: gateReason.value.trim(), minutes,
     })
     gateModal.value = false
+    // 回显用响应里的实际值（后端按 tq_gate.override_max_minutes 默认 120 夹紧，
+    // 请求 240 实际只放开 120——2026-11-28 审计修复：原实现写死请求值误导操作者）
+    const respMinutes = Number((gateResp?.override as any)?.minutes
+      ?? (gateResp?.override as any)?.override_minutes ?? minutes)
+    const effective = Number.isFinite(respMinutes) && respMinutes > 0 ? respMinutes : minutes
     opsFeedback.value = {
       ok: true,
-      text: `TQ 闸已临时覆盖 ${minutes} 分钟：P2 后台任务可抢占通道，到期自动恢复`,
+      text: `TQ 闸已临时覆盖 ${effective} 分钟：P2 后台任务可抢占通道，到期自动恢复`,
     }
     await loadGate()
   } catch (e: any) {

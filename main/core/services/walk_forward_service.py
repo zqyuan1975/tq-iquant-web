@@ -26,6 +26,7 @@ from sqlalchemy.orm import Session
 from core.models import BacktestRecord, PortfolioStrategy, WalkForwardRun
 from core.services.backtest_service import run_backtest, safe_compute_robustness
 from core.services.oos_gate import evaluate_oos_gate
+from core.tq.gate import TdxTaskBlocked
 
 logger = logging.getLogger(__name__)
 
@@ -164,6 +165,11 @@ def run_walk_forward(db: Session, ps: PortfolioStrategy, req) -> dict:
             entry["oos_return"] = out_seg.get("return")
             entry["oos_benchmark_return"] = out_seg.get("benchmark_return")
             entry["gate"] = evaluate_oos_gate(oos, min_ratio)
+        except TdxTaskBlocked:
+            # 交易时段闸拒绝：按闸契约向上（409+下次可用时刻），
+            # 不吞成「全窗出错」（2026-11-28 审计修复）
+            db.rollback()
+            raise
         except Exception as exc:  # 单窗失败不拖垮整轮：记录错误继续下一窗
             db.rollback()
             logger.exception("[WF#%s] 窗口 %s 子回测失败", run.id, w["index"])

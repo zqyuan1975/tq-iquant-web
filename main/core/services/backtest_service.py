@@ -5708,9 +5708,10 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         _bt_cfg = (load_config() or {}).get("backtest") or {}
 
         def _on_progress(pct):
-            # 引擎已节流（至多约 100 次），此处逐次提交，运行中 progress 真实递增（#10）。
-            rec.progress = pct
-            db.commit()
+            # 引擎节流回调仅作观测日志（2026-11-28 审计修复）：progress 列已随
+            # 迁移 f7a8b9c0d1e2 删除（无读者/无 API/前端零轮询），原实现写已删
+            # 列是静默 no-op 却伴随 ≤100 次 commit（ORM 全过期 + WAL fsync）纯开销
+            logger.debug("backtest #%s 进度 %s%%", getattr(rec, "id", "?"), pct)
 
         result = engine.run(
             portfolio,
