@@ -1832,6 +1832,29 @@ function healthStateText(state: string): string {
 // ---- 0021 E5：多组合回测批（运行组）折叠与钻取 ----
 const runGroups = ref<BacktestRunGroupSummary[]>([])
 const runGroupsError = ref('')
+// ---- N1 多组合回测表单（2026-11-28 前端接通） ----
+const showMultiBt = ref(false)
+const multiBtBusy = ref(false)
+const multiBtStart = ref('')
+const multiBtEnd = ref('')
+const multiBtName = ref('')
+const multiBtSelected = ref<number[]>([])
+const multiBtMsg = ref('')
+async function submitMultiBt() {
+  if (!multiBtSelected.value.length) { multiBtMsg.value = '请勾选至少一个组合'; return }
+  if (!multiBtStart.value || !multiBtEnd.value) { multiBtMsg.value = '请填写起止日期'; return }
+  multiBtBusy.value = true; multiBtMsg.value = ''
+  try {
+    const r = await runMultiBacktest({
+      portfolio_ids: multiBtSelected.value,
+      start_date: multiBtStart.value, end_date: multiBtEnd.value,
+      name: multiBtName.value || undefined,
+    })
+    multiBtMsg.value = r.status === 'completed' ? `多组合回测完成（run-group #${r.run_group_id}）` : `失败：${r.error || ''}`
+    await loadRunGroups()
+  } catch (e: any) { multiBtMsg.value = e?.message || '多组合回测失败' }
+  finally { multiBtBusy.value = false }
+}
 const runGroupOpen = ref(false)
 const runGroupExpandedId = ref<number | null>(null)
 const runGroupDetail = ref<BacktestRunGroupDetail | null>(null)
@@ -4189,6 +4212,31 @@ watch(theme, () => {
       <button @click="openForm" class="btn btn-primary">+ 发起回测</button>
 <button @click="showMultiBt = !showMultiBt" class="btn" style="margin-left:8px">+ 多组合回测</button>
     </PageHeader>
+
+    <!-- N1 多组合回测表单（2026-11-28 前端接通） -->
+    <div v-if="showMultiBt" class="card" style="padding:14px;margin-bottom:12px;border-left:3px solid var(--accent)">
+      <strong>多组合回测（run-multi）</strong>
+      <div class="form-row" style="margin-top:10px">
+        <label>起始 <input v-model="multiBtStart" type="date" class="field-select" /></label>
+        <label>结束 <input v-model="multiBtEnd" type="date" class="field-select" /></label>
+        <label>名称 <input v-model="multiBtName" class="field-select" placeholder="可选" /></label>
+      </div>
+      <div style="margin-top:8px">
+        <span style="font-size:12px;color:var(--ink-soft)">勾选参与组合（{{ multiBtSelected.length }}/{{ portfolios.length }}）：</span>
+        <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px">
+          <label v-for="p in portfolios" :key="p.id"
+                 style="display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border:1px solid var(--line);border-radius:5px;font-size:12px;cursor:pointer">
+            <input type="checkbox" :value="p.id" v-model="multiBtSelected" />
+            {{ p.name }}
+          </label>
+        </div>
+      </div>
+      <div style="margin-top:10px">
+        <button class="btn btn-primary btn-sm" :disabled="multiBtBusy" @click="submitMultiBt">
+          {{ multiBtBusy ? '运行中…' : '运行多组合回测' }}</button>
+        <span v-if="multiBtMsg" style="font-size:12px;margin-left:8px;color:var(--ink-soft)">{{ multiBtMsg }}</span>
+      </div>
+    </div>
 
     <div v-if="errorMsg" class="card" style="padding:12px;color:var(--red);margin-bottom:12px">
       {{ errorMsg }}

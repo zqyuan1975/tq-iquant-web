@@ -874,6 +874,64 @@ onMounted(() => {
 onUnmounted(() => {
   if (buildTimer !== undefined) window.clearInterval(buildTimer)
 })
+
+// ---- 行业归属刷新（2026-11-28 前端接通） ----
+const indRefreshing = ref(false)
+async function doRefreshIndustry() {
+  indRefreshing.value = true
+  try {
+    const { refreshIndustry } = await import('../api/index')
+    const r = await refreshIndustry()
+    alert(`行业归属已刷新（新增 ${r.added ?? 0} 条）`)
+  } catch (e: any) { alert(`刷新失败: ${e?.message || e}`) }
+  finally { indRefreshing.value = false }
+}
+
+// ---- 选股历史回放（2026-11-28 前端接通） ----
+const replayBusy = ref(false)
+const replayAsofs = ref('')
+const replayGpOnly = ref(false)
+async function doReplay() {
+  const asofs = replayAsofs.value.trim().split(',').map(s => s.trim()).filter(Boolean)
+  if (!asofs.length) { alert('请填写 as_of 日期（逗号分隔，如 2024-04-30,2025-06-30）'); return }
+  replayBusy.value = true
+  try {
+    const { runReplay, getReplayStatus } = await import('../api/index')
+    await runReplay({ as_ofs: asofs, gp_only: replayGpOnly.value })
+    const st = await getReplayStatus()
+    alert(`回放完成: ${JSON.stringify(st)}`)
+  } catch (e: any) { alert(`回放失败: ${e?.message || e}`) }
+  finally { replayBusy.value = false }
+}
+
+// ---- PIT 股池成员编辑（2026-11-28 前端接通） ----
+const memberPoolId = ref<number | null>(null)
+const memberRows = ref<Array<{ id: number; stock_code: string; effective_from: string; effective_to: string | null }>>([])
+const newMemberCode = ref('')
+const newMemberFrom = ref('')
+async function loadMembers(poolId: number) {
+  memberPoolId.value = poolId
+  try {
+    const { listMemberships } = await import('../api/index')
+    memberRows.value = await listMemberships(poolId)
+  } catch { memberRows.value = [] }
+}
+async function addMember() {
+  if (!memberPoolId.value || !newMemberCode.value || !newMemberFrom.value) return
+  try {
+    const { addMembership } = await import('../api/index')
+    await addMembership(memberPoolId.value, {
+      stock_code: newMemberCode.value, effective_from: newMemberFrom.value })
+    await loadMembers(memberPoolId.value)
+  } catch (e: any) { alert(`添加失败: ${e?.message || e}`) }
+}
+async function delMember(mid: number) {
+  try {
+    const { deleteMembership } = await import('../api/index')
+    await deleteMembership(mid)
+    if (memberPoolId.value) await loadMembers(memberPoolId.value)
+  } catch (e: any) { alert(`删除失败: ${e?.message || e}`) }
+}
 </script>
 
 <template>
@@ -1910,6 +1968,51 @@ onUnmounted(() => {
     </div>
 
     <!-- 6. 使用说明：口径与当前实现逐条对应，未实现的能力不写入 -->
+    <!-- 6. 回放与股池成员编辑（2026-11-28 前端接通） -->
+    <div v-show="tab === 'data'">
+      <div class="card" style="padding:12px;margin-bottom:12px">
+        <h3 style="margin-top:0">历史回放（PIT）</h3>
+        <div class="form-row">
+          <input v-model="replayAsofs" placeholder="as_of 日期，逗号分隔：2024-04-30,2025-06-30" style="flex:1" />
+          <label class="hint" style="display:inline-flex;gap:4px;align-items:center;cursor:pointer">
+            <input type="checkbox" v-model="replayGpOnly" /> 仅 GP（一致预期）
+          </label>
+          <button class="btn btn-primary btn-sm" :disabled="replayBusy" @click="doReplay">
+            {{ replayBusy ? '回放中…' : '运行回放' }}</button>
+        </div>
+        <p class="hint">回放重建历史 as_of 快照 + 因子缓存（禁止未来数据）。选择策略面板回放用。</p>
+      </div>
+      <div class="card" style="padding:12px;margin-bottom:12px">
+        <h3 style="margin-top:0">PIT 股池成员编辑</h3>
+        <div class="form-row">
+          <select v-model.number="memberPoolId" @change="loadMembers(memberPoolId!)" style="min-width:180px">
+            <option :value="null" disabled>选择股池…</option>
+            <option v-for="p in (meta?.pools || [])" :key="p.id" :value="p.id">{{ p.name }}</option>
+          </select>
+        </div>
+        <div v-if="memberPoolId && memberRows.length" style="margin-top:8px">
+          <div class="card table-wrap">
+            <table>
+              <thead><tr><th>代码</th><th>生效起</th><th>生效止</th><th>操作</th></tr></thead>
+              <tbody>
+                <tr v-for="m in memberRows" :key="m.id">
+                  <td class="num">{{ m.stock_code }}</td>
+                  <td>{{ m.effective_from }}</td>
+                  <td>{{ m.effective_to || '（有效）' }}</td>
+                  <td><button class="btn btn-sm btn-danger" @click="delMember(m.id)">删</button></td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div v-if="memberPoolId" class="form-row" style="margin-top:8px">
+          <input v-model="newMemberCode" placeholder="6 位代码" style="width:100px" />
+          <input v-model="newMemberFrom" type="date" />
+          <button class="btn btn-sm btn-primary" @click="addMember">添加成员</button>
+        </div>
+      </div>
+    </div>
+
     <div v-show="tab === 'guide'">
       <div class="card" style="padding:14px;margin-bottom:12px">
         <h3 style="margin-top:0">最短使用路径</h3>

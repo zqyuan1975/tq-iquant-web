@@ -147,6 +147,28 @@ async function runDiagnostics() {
   } catch (e: any) { alert(`诊断失败: ${e?.message || e}`) }
   finally { diagBusy.value = false }
 }
+
+// 公司行为批量录入（2026-11-28 前端接通）
+const batchText = ref('')
+const batchBusy = ref(false)
+const batchMsg = ref('')
+async function doBatch() {
+  if (!batchText.value.trim()) { batchMsg.value = '请粘贴 CSV 行'; return }
+  batchBusy.value = true; batchMsg.value = ''
+  try {
+    const lines = batchText.value.trim().split('\n').filter(l => l.trim())
+    const rows = lines.map(l => {
+      const [code, event_type, ex_date, cash_per_share, share_ratio, note] = l.split(',').map(s => s.trim())
+      return { code, event_type, ex_date, cash_per_share: cash_per_share ? Number(cash_per_share) : undefined,
+               share_ratio: share_ratio ? Number(share_ratio) : undefined, note: note || '' }
+    })
+    const { batchCorporateActions } = await import('../api/index')
+    const r = await batchCorporateActions(rows)
+    batchMsg.value = `批量录入完成（added=${r.added ?? 0}）`
+    batchText.value = ''
+  } catch (e: any) { batchMsg.value = e?.message || '批量录入失败' }
+  finally { batchBusy.value = false }
+}
 </script>
 
 <template>
@@ -281,6 +303,18 @@ async function runDiagnostics() {
     </div>
   </div>
 </div>
+
+<!-- 批量录入（2026-11-28 前端接通） -->
+<div class="card" style="padding:12px;margin-top:12px">
+  <b>批量录入（CSV：code,event_type,ex_date,cash_per_share,share_ratio,note）</b>
+  <textarea v-model="batchText" rows="4" style="width:100%;margin-top:6px;padding:6px 8px;border:1px solid var(--line);border-radius:5px;background:var(--card-bg);color:var(--ink);font-family:var(--font-mono,monospace);font-size:12px"
+            placeholder="600011,dividend,2026-06-15,0.35,,&#10;600011,split,2026-06-15,,0.3,"></textarea>
+  <div style="margin-top:6px">
+    <button class="btn btn-primary btn-sm" :disabled="batchBusy" @click="doBatch">
+      {{ batchBusy ? '录入中…' : '批量录入' }}</button>
+    <span v-if="batchMsg" style="font-size:12px;margin-left:8px;color:var(--ink-soft)">{{ batchMsg }}</span>
+  </div>
+</div>
 </template>
       </div>
     </div>
@@ -334,6 +368,18 @@ async function runDiagnostics() {
     </div>
   </div>
 </div>
+
+<!-- 批量录入（2026-11-28 前端接通） -->
+<div class="card" style="padding:12px;margin-top:12px">
+  <b>批量录入（CSV：code,event_type,ex_date,cash_per_share,share_ratio,note）</b>
+  <textarea v-model="batchText" rows="4" style="width:100%;margin-top:6px;padding:6px 8px;border:1px solid var(--line);border-radius:5px;background:var(--card-bg);color:var(--ink);font-family:var(--font-mono,monospace);font-size:12px"
+            placeholder="600011,dividend,2026-06-15,0.35,,&#10;600011,split,2026-06-15,,0.3,"></textarea>
+  <div style="margin-top:6px">
+    <button class="btn btn-primary btn-sm" :disabled="batchBusy" @click="doBatch">
+      {{ batchBusy ? '录入中…' : '批量录入' }}</button>
+    <span v-if="batchMsg" style="font-size:12px;margin-left:8px;color:var(--ink-soft)">{{ batchMsg }}</span>
+  </div>
+</div>
 </template>
         </div>
         <div v-if="coverage.last_sync.result?.failed.length" class="ca-failed">
@@ -352,6 +398,18 @@ async function runDiagnostics() {
     <div v-for="(iss, i) in (diagResult.issues || []).slice(0, 10)" :key="i" style="color:var(--warn);margin-top:4px">
       {{ JSON.stringify(iss) }}
     </div>
+  </div>
+</div>
+
+<!-- 批量录入（2026-11-28 前端接通） -->
+<div class="card" style="padding:12px;margin-top:12px">
+  <b>批量录入（CSV：code,event_type,ex_date,cash_per_share,share_ratio,note）</b>
+  <textarea v-model="batchText" rows="4" style="width:100%;margin-top:6px;padding:6px 8px;border:1px solid var(--line);border-radius:5px;background:var(--card-bg);color:var(--ink);font-family:var(--font-mono,monospace);font-size:12px"
+            placeholder="600011,dividend,2026-06-15,0.35,,&#10;600011,split,2026-06-15,,0.3,"></textarea>
+  <div style="margin-top:6px">
+    <button class="btn btn-primary btn-sm" :disabled="batchBusy" @click="doBatch">
+      {{ batchBusy ? '录入中…' : '批量录入' }}</button>
+    <span v-if="batchMsg" style="font-size:12px;margin-left:8px;color:var(--ink-soft)">{{ batchMsg }}</span>
   </div>
 </div>
 </template>
@@ -375,6 +433,18 @@ async function runDiagnostics() {
     </div>
   </div>
 </div>
+
+<!-- 批量录入（2026-11-28 前端接通） -->
+<div class="card" style="padding:12px;margin-top:12px">
+  <b>批量录入（CSV：code,event_type,ex_date,cash_per_share,share_ratio,note）</b>
+  <textarea v-model="batchText" rows="4" style="width:100%;margin-top:6px;padding:6px 8px;border:1px solid var(--line);border-radius:5px;background:var(--card-bg);color:var(--ink);font-family:var(--font-mono,monospace);font-size:12px"
+            placeholder="600011,dividend,2026-06-15,0.35,,&#10;600011,split,2026-06-15,,0.3,"></textarea>
+  <div style="margin-top:6px">
+    <button class="btn btn-primary btn-sm" :disabled="batchBusy" @click="doBatch">
+      {{ batchBusy ? '录入中…' : '批量录入' }}</button>
+    <span v-if="batchMsg" style="font-size:12px;margin-left:8px;color:var(--ink-soft)">{{ batchMsg }}</span>
+  </div>
+</div>
 </template>
     </div>
   </div>
@@ -391,6 +461,18 @@ async function runDiagnostics() {
     <div v-for="(iss, i) in (diagResult.issues || []).slice(0, 10)" :key="i" style="color:var(--warn);margin-top:4px">
       {{ JSON.stringify(iss) }}
     </div>
+  </div>
+</div>
+
+<!-- 批量录入（2026-11-28 前端接通） -->
+<div class="card" style="padding:12px;margin-top:12px">
+  <b>批量录入（CSV：code,event_type,ex_date,cash_per_share,share_ratio,note）</b>
+  <textarea v-model="batchText" rows="4" style="width:100%;margin-top:6px;padding:6px 8px;border:1px solid var(--line);border-radius:5px;background:var(--card-bg);color:var(--ink);font-family:var(--font-mono,monospace);font-size:12px"
+            placeholder="600011,dividend,2026-06-15,0.35,,&#10;600011,split,2026-06-15,,0.3,"></textarea>
+  <div style="margin-top:6px">
+    <button class="btn btn-primary btn-sm" :disabled="batchBusy" @click="doBatch">
+      {{ batchBusy ? '录入中…' : '批量录入' }}</button>
+    <span v-if="batchMsg" style="font-size:12px;margin-left:8px;color:var(--ink-soft)">{{ batchMsg }}</span>
   </div>
 </div>
 </template>
