@@ -439,6 +439,14 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
                                       payload30)
                     day_row["min30_added"] = added30
                     day_row["min30_src"] = "tq"
+            # TQ 30 分钟无当日根（tqcenter 分钟级盘中只到上一交易日）→ 分钟库回退
+            if merged30 and merged30[-1]["date"] != _today:
+                m30 = _merge_min30_from_minutes(code, market, _today)
+                if m30.get("ok"):
+                    day_row["min30_added"] = (day_row["min30_added"] or 0) + m30.get("added", 0)
+                    day_row["min30_src"] = f"{day_row['min30_src']}+minutes"
+                elif not day_row.get("min30_msg"):
+                    day_row["min30_msg"] = f"当日30分钟根缺失，分钟库回退未命中: {m30.get('reason')}"
         elif market == "A":
             m30 = _merge_min30_from_minutes(code, market, _today)
             if m30.get("ok"):

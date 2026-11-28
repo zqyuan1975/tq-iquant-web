@@ -120,6 +120,7 @@ const form = ref({
   code: '', name: '',
   signal_name: 'CHAN_B2', signal_type: 'OPEN',
   entry_price: 0, stop_price: 0, atr: 0,
+  sell_qty: 0,                 // REDUCE/CLOSE：卖出/减仓股数（整手 ≥100）
   total_asset: 0, market_state: '',  // 留空＝服务端从 vendored 上证缓存自动取数
   monthly_dd: 0, yearly_dd: 0,
 })
@@ -145,6 +146,8 @@ async function doBuild() {
       signal_name: f.signal_name, signal_type: f.signal_type,
       entry_price: Number(f.entry_price), stop_price: Number(f.stop_price),
       atr: Number(f.atr),
+      ...(f.signal_type === 'REDUCE' || f.signal_type === 'CLOSE'
+        ? { quantity: Number(f.sell_qty) } : {}),
       account: { total_asset: Number(f.total_asset) },
       ...(f.market_state ? { market_state: f.market_state } : {}),
       now_iso: `${f.trade_date}T${f.now_time || '00:00'}:00`,
@@ -299,6 +302,8 @@ onMounted(() => { load(); loadHealth(); loadScheduler() })
             <label>入场价 <input v-model.number="form.entry_price" type="number" step="0.01" class="field-select" /></label>
             <label>止损价 <input v-model.number="form.stop_price" type="number" step="0.01" class="field-select" /></label>
             <label>ATR14 <input v-model.number="form.atr" type="number" step="0.01" class="field-select" /></label>
+            <label v-if="form.signal_type === 'REDUCE' || form.signal_type === 'CLOSE'">
+              卖出数量 <input v-model.number="form.sell_qty" type="number" step="100" min="100" class="field-select" placeholder="整手 ≥100" /></label>
             <label>账户总资产 <input v-model.number="form.total_asset" type="number" step="1000" class="field-select" /></label>
             <label>大盘状态 <select v-model="form.market_state" class="field-select">
               <option v-for="o in MARKET_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option></select></label>
