@@ -1,4 +1,4 @@
-<script setup lang="ts">
+﻿<script setup lang="ts">
 // 投资看板（只读）：市场多空状态（整体迁移自备选股池）+ 128 个 881 二级行业
 // 相对大盘的多头先后 + 行业成分股相对行业指数的领先 + 日线/30m 双视图。
 // 不接下单、不进 market_gate、不改变任何策略与风控行为。
@@ -69,7 +69,7 @@ function signed(v: number | null | undefined): string {
 }
 
 function runTime(t: string | null): string {
-  // started_at 形如 2026-11-24T16:00:03 → 11-24 16:00
+  // started_at 形如 2026-11-24T16:10:03 → 11-24 16:10
   return t ? t.slice(5, 16).replace('T', ' ') : '—'
 }
 
@@ -90,8 +90,8 @@ function triggerLabel(t: string | null): string {
 
 // 当前周期对应的自动刷新时点提示（日线 / 30m 不同）
 const autoHint = computed(() => period.value === '30m'
-  ? '每交易日 11:35 / 16:00 自动刷新 30m 行业层（盘中标签由放行窗补齐）'
-  : '每交易日 09:05 / 16:00 自动刷新')
+  ? '每交易日 11:35 / 16:10 自动刷新 30m 行业层（盘中标签由放行窗补齐）'
+  : '每交易日 09:05 / 16:10 自动刷新')
 
 // 30m 视图下当前快照的最后一根已闭合 bar（判断序列更新到哪一根）
 const lastBarAt = computed(() => {

@@ -1,4 +1,4 @@
-# -*- coding: utf-8 -*-
+﻿# -*- coding: utf-8 -*-
 """池子有效性（召回）验证。
 
 口径（用户 2026-11-24 校正）：池只是**候选域**，最终买什么由导入公式择时决定。
@@ -100,6 +100,12 @@ def _evaluate(db, formula: Formula, open_signals: Dict[str, float],
     window = max(1, int(signal_window_days or 1))
     start = _fmt_day(as_of - timedelta(days=warmup_days))
     end = _fmt_day(as_of)
+    if str(getattr(formula, "engine", "") or "") == "builtin":
+        # 平台内置判别公式不在通达信公式库（2026-11-28 审计修复）：按名求值
+        # 会静默用 TDX 同名公式（口径错位）或整批失败——显式拒绝
+        raise RecallError(
+            "公式 %s 为平台内置引擎（engine=builtin），不在通达信公式库，"
+            "无法做择时召回验证" % formula.name)
     api = TQFormula()
     out: Dict[str, Dict[str, Any]] = {}
     for i in range(0, len(codes), chunk):

@@ -202,7 +202,8 @@ def get_config_path() -> Path:
 def _defaults() -> dict:
     return {
         "tdx_path": "D:\\zd_zyb",
-        "iquant_path": "",
+        # iquant_path 已删除（2026-11-28 审计）：QMT 桥由客户端自身加载、
+        # 无需平台配置客户端路径（用户使用说明已注明），原键全仓无消费方。
         "max_concurrent_backtest": 1,
         # P2-7：TQ 全局锁（_tdx_lock）获取超时（秒）。通达信卡住/长任务占用时，
         # 拿不到锁的调用方不再无限等待，超时抛 TDXLockTimeout 并跳过本轮 TQ 操作；

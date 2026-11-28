@@ -86,6 +86,14 @@ def _mark(code, status):
     cas._write_coverage(data)
 
 
+@pytest.fixture(autouse=True)
+def _freeze_clock(monkeypatch):
+    """covered 过期判定（2026-11-28 审计修复引入 checked_at 过期重同步）需要
+    时钟注入：本组测试统一把「当下」钉在 2026-11-24（与既有 clock fixture 同日），
+    使 _mark 写入的 checked_at 相对当下新鲜（不触发过期重同步）。"""
+    monkeypatch.setattr(cas, "_CLOCK", lambda: datetime(2026, 11, 24, 16, 0, 0))
+
+
 def test_skips_when_disabled_or_before_time(scheduler):
     make, clock = scheduler
     assert make(enabled=False).maybe_run() is None

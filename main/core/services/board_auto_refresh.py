@@ -179,7 +179,12 @@ def _clear_query_cache() -> None:
 
 def _default_run(trigger: str, period: str, scope: str,
                  as_of: Optional[date]) -> dict:
-    """真实刷新：建 run → 清缓存 → P2 优先级执行（与手动刷新同链路）。"""
+    """真实刷新：建 run → P2 优先级执行 → 落库后清缓存（与手动刷新同链路）。
+
+    2026-11-28 审计修复：原实现在 execute_run **之前**清缓存——刷新运行期间
+    （分钟级）任何页面请求会把旧快照重新灌入 60s TTL 缓存，刷新完成后最多
+    60s 读到旧数据。改为落库后清缓存，页面立即读到新快照。
+    """
     from core.db import SessionLocal
     from core.tq.gate import P2, tdx_priority
 
@@ -189,10 +194,11 @@ def _default_run(trigger: str, period: str, scope: str,
         run_id = run.id
     finally:
         db.close()
+    with tdx_priority(P2):
+        result = svc.execute_run(run_id, period, scope, as_of=as_of)
     _clear_query_cache()
     svc.clear_benchmark_cache()
-    with tdx_priority(P2):
-        return svc.execute_run(run_id, period, scope, as_of=as_of)
+    return result
 
 
 # ---------------------------------------------------------------- 调度器

@@ -161,47 +161,54 @@ def sync_corporate_actions(db: Session, codes: Iterable[str],
             no_events.append(code)
             _mark_coverage(code, "no_events", window=(start, end))
             continue
+        # 逐票写库段并入 try（2026-11-28 审计修复）：原实现 _upsert/查询段在
+        # try 外——单票事件级写库异常（如 sqlite busy）会中断整批、本轮状态
+        # 不落、已 add 未 commit 的票丢失，违背「逐票独立成败」自述
         wrote = 0
-        for item in rows:
-            ex = item["ex_date"]
-            bonus = item["bonus"] or Decimal("0")
-            share_bonus = item["share_bonus"] or Decimal("0")
-            allotment = item["allotment"] or Decimal("0")
-            allot_price = item["allot_price"]
-            if bonus > 0:
-                status = _upsert(db, {
-                    "code": code, "event_type": "dividend", "ex_date": ex,
-                    "cash_per_share": (bonus / Decimal("10")).quantize(_Q6),
-                    "note": "auto:tdx_divid_factors",
-                })
-                added += status == "added"
-                updated += status == "updated"
-                wrote += 1
-            if share_bonus > 0:
-                status = _upsert(db, {
-                    "code": code, "event_type": "split", "ex_date": ex,
-                    "share_ratio": (share_bonus / Decimal("10")).quantize(_Q6),
-                    "note": "auto:tdx_divid_factors",
-                })
-                added += status == "added"
-                updated += status == "updated"
-                wrote += 1
-            if allotment > 0 or (allot_price or Decimal("0")) > 0:
-                status = _upsert(db, {
-                    "code": code, "event_type": "rights", "ex_date": ex,
-                    "share_ratio": ((allotment or Decimal("0")) / Decimal("10")).quantize(_Q6)
-                    if allotment > 0 else None,
-                    "rights_price": allot_price,
-                    "note": RIGHTS_UNHANDLED + "（配股本批不接入账，仅标记）",
-                })
-                added += status == "added"
-                updated += status == "updated"
-                rights += 1
-                wrote += 1
         try:
+            for item in rows:
+                ex = item["ex_date"]
+                bonus = item["bonus"] or Decimal("0")
+                share_bonus = item["share_bonus"] or Decimal("0")
+                allotment = item["allotment"] or Decimal("0")
+                allot_price = item["allot_price"]
+                if bonus > 0:
+                    status = _upsert(db, {
+                        "code": code, "event_type": "dividend", "ex_date": ex,
+                        "cash_per_share": (bonus / Decimal("10")).quantize(_Q6),
+                        "note": "auto:tdx_divid_factors",
+                    })
+                    added += status == "added"
+                    updated += status == "updated"
+                    wrote += 1
+                if share_bonus > 0:
+                    status = _upsert(db, {
+                        "code": code, "event_type": "split", "ex_date": ex,
+                        "share_ratio": (share_bonus / Decimal("10")).quantize(_Q6),
+                        "note": "auto:tdx_divid_factors",
+                    })
+                    added += status == "added"
+                    updated += status == "updated"
+                    wrote += 1
+                if allotment > 0 or (allot_price or Decimal("0")) > 0:
+                    status = _upsert(db, {
+                        "code": code, "event_type": "rights", "ex_date": ex,
+                        "share_ratio": ((allotment or Decimal("0")) / Decimal("10")).quantize(_Q6)
+                        if allotment > 0 else None,
+                        "rights_price": allot_price,
+                        "note": RIGHTS_UNHANDLED + "（配股本批不接入账，仅标记）",
+                    })
+                    added += status == "added"
+                    updated += status == "updated"
+                    rights += 1
+                    wrote += 1
             db.commit()
-        except Exception:  # noqa: BLE001 — 单票写库失败只影响该票
+        except Exception as exc:  # noqa: BLE001 — 单票写库失败只影响该票
             db.rollback()
+            failed.append(code)
+            logger.warning("公司行为写库失败 %s：%s", code, exc)
+            _mark_coverage(code, "failed", window=(start, end))
+            continue
             failed.append(code)
             logger.exception("公司行为写入失败 %s", code)
             _mark_coverage(code, "failed", window=(start, end))
@@ -219,6 +226,12 @@ def sync_corporate_actions(db: Session, codes: Iterable[str],
 def fetch_ex_date_codes(codes: Iterable[str], day: date,
                         window_days: int = 30) -> dict:
     """直查 TQ 判定「当日除权除息」的股票（不写库，供盘前核对/补数用）。
+
+    .. deprecated:: 2026-11-28
+        全仓零生产调用（审计确认）——除权闸当前完全依赖 corporate_actions 表
+        数据。保留此函数作为盘前兜底的候选接入点；接入或删除由后续决策。
+        依赖前必须先修「covered 冻结」问题（missing_coverage_codes 现按
+        checked_at 过期重同步），否则闸与账同源失效。
 
     返回 ``{"ok": bool, "codes": {code: [event_type, ...]}, "failed": [code]}``。
     ``ok=False`` 表示整批取数不可用（调用方 fail-open 放行 + 记一条
@@ -365,9 +378,16 @@ def missing_coverage_codes(db: Session, codes: Iterable[str]) -> List[str]:
     return sorted(code for code in wanted if code not in covered)
 
 
-def _last_settled_trade_day() -> date:
-    """最近一个已收盘的交易日（15:00 后含今天，否则回退上一交易日）。"""
-    now = datetime.now()
+#: 时钟（测试可 monkeypatch）：_last_settled_trade_day 的「当下」
+_CLOCK = datetime.now
+
+
+def _last_settled_trade_day(now_fn=None) -> date:
+    """最近一个已收盘的交易日（15:05 后含今天，否则回退上一交易日）。
+
+    ``now_fn`` 可注入（测试时钟）；缺省用模块级 ``_CLOCK``（可 monkeypatch）。
+    """
+    now = (now_fn or _CLOCK)()
     day = now.date()
     if (now.hour, now.minute) < (15, 5):
         day -= timedelta(days=1)

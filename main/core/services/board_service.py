@@ -601,6 +601,7 @@ def compute_stocks(db: Session, period: str, as_of: date,
                     logger.warning("投资看板：成分股列表失败", exc_info=True)
 
     by_industry: Dict[str, List[dict]] = {}
+    batch_pending: List[str] = []
     for m in membership:
         by_industry.setdefault(m["industry_code"], []).append(m)
 
@@ -609,11 +610,17 @@ def compute_stocks(db: Session, period: str, as_of: date,
         total += len(codes)
         frames = _fetch_many(codes, period, as_of)
         all_frames.update(frames)
+        # 批级失败判定（2026-11-28 审计修复）：整行业 _fetch_many 空 → 该行业
+        # 全部成员计入 pending（可重试），而非静默 insufficient（结构性缺口，
+        # run 显示 ok 不触发补跑）——成分股列表整批失败同样计入 pending
+        batch_failed = (len(codes) > 0 and not frames)
         ind_b = ind_bull.get(ind_code)
         for m in members:
-            got = _frame_for(frames.get(m["stock_code"]), period, as_of, now)
+            got = _frame_for(frames.get(m["stock_code"]), period, as_of, now) if not batch_failed else None
             if not got:
                 skipped.append(m["stock_code"])
+                if batch_failed:
+                    batch_pending.append(m["stock_code"])
                 continue
             frame, closed_at, effective = got
             last = frame.iloc[-1]
@@ -647,6 +654,11 @@ def compute_stocks(db: Session, period: str, as_of: date,
         db.commit()
     db.commit()
     pending, insufficient = _split_skips(skipped, all_frames, period, as_of, now)
+    # 批级失败行业的 skipped 从 insufficient 纠正为 pending（可重试）——
+    # 2026-11-28 审计修复：整行业 _fetch_many 空原被误判结构性缺口
+    if batch_pending:
+        pending.extend(c for c in batch_pending if c not in pending)
+        insufficient = [c for c in insufficient if c not in set(batch_pending)]
     return {
         "industries": len(by_industry),
         "total": total,

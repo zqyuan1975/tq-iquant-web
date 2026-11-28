@@ -10,14 +10,13 @@ import {
 import { fmtBytes } from '../utils/format'
 import PageHeader from '../components/PageHeader.vue'
 
-// 与 core/config.py _defaults() 对齐：回测字段 tdx_path、QMT 字段 iquant_path、
+// 与 core/config.py _defaults() 对齐：回测字段 tdx_path、
 // max_concurrent_backtest(回测并发上限)、database.sqlite_path(数据库路径)、
 // iquant_bridge.simulation/live.base_url(两个模式位当前都指 8790；该账户为 QMT 仿真账户/仿真资金，8791 信用腿未启用)
 // SystemConfig 接口定义见 api/index.ts（对齐 config.py _defaults()）
 const DEFAULTS: SystemConfig = {
   tdx_path: 'D:\\zd_zyb',
-  iquant_path: '',
-  max_concurrent_backtest: 1,
+    max_concurrent_backtest: 1,
   database: { sqlite_path: '' },
   backup: {
     enabled: true,
@@ -82,8 +81,7 @@ onMounted(async () => {
     const data = await getSystemConfigs()
     config.value = {
       tdx_path: data.tdx_path ?? DEFAULTS.tdx_path,
-      iquant_path: data.iquant_path ?? DEFAULTS.iquant_path,
-      max_concurrent_backtest: data.max_concurrent_backtest ?? DEFAULTS.max_concurrent_backtest,
+            max_concurrent_backtest: data.max_concurrent_backtest ?? DEFAULTS.max_concurrent_backtest,
       database: { sqlite_path: data.database?.sqlite_path ?? DEFAULTS.database.sqlite_path },
       backup: {
         enabled: data.backup?.enabled ?? DEFAULTS.backup.enabled,

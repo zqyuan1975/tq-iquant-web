@@ -410,7 +410,14 @@ def publish(db, snapshot_id: int, code: Optional[str] = None,
     wanted = set(codes)
     for member in open_rows:
         if member.stock_code not in wanted:
-            member.effective_to = snap.as_of - timedelta(days=1)
+            # 同 as_of 重复发布防倒挂（2026-11-28 审计修复）：开口区间起点
+            # ≥ 本次 as_of 时关闭只会造出 effective_from > effective_to 的
+            # 倒挂区间（污染 list_pools 的 membership/interval 计数），直接删除
+            if member.effective_from is not None \
+                    and member.effective_from >= snap.as_of:
+                db.delete(member)
+            else:
+                member.effective_to = snap.as_of - timedelta(days=1)
     existing = {
         (m.stock_code, m.effective_from)
         for m in db.query(StockPoolMembership)
