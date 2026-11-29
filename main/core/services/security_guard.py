@@ -34,26 +34,67 @@ logger = logging.getLogger("core.services.security_guard")
 MAIN = Path(__file__).resolve().parent.parent.parent  # main/
 ROOT = MAIN.parent  # 项目根
 
-# 外联白名单（已知合法的外网目标）
-KNOWN_EXTERNAL_PREFIXES = (
-    "119.147.212.",   # TDX 行情主站
-    "14.215.128.",    # TDX 行情主站
-    "115.238.56.",    # TDX 行情主站
-    "124.71.187.",    # TDX 行情主站
-    "111.229.247.",   # TDX 行情主站
-)
+# 外联白名单：全部从 config.yaml 动态识别，不硬编码
+# （TDX 行情主站 IP ← live.minute_download.hosts；webhook 域名 ← notify.*；
+#   SMTP ← notify.email.smtp_host；通达信路径 ← tdx_path）
+def _known_external_hosts() -> Tuple[set, set]:
+    """从 config.yaml 动态收集外联白名单 → (allowed_ips, allowed_domains)。"""
+    from core.services.minute_download import load_host_pool
+    cfg = load_config() or {}
+    ips: set = set()
+    domains: set = set()
 
-# vendor 关键文件（完整性守护对象）
-_VENDOR_CORE_FILES = [
-    "vendor/chan_v12/strategy/discipline_config.py",
-    "vendor/chan_v12/core/chan.py",
-    "vendor/chan_v12/core/indicators.py",
-    "vendor/chan_v12/core/wyckoff.py",
-    "vendor/chan_v12/strategy/buy_points.py",
-    "vendor/chan_v12/strategy/holdings.py",
-    "vendor/chan_v12/backtest/backtest_engine.py",
-    "vendor/chan_v12/data/tdx_client.py",
-]
+    # ① TDX 行情主站（minute_download hosts 段 / 环境变量 / 内置默认）
+    section = (cfg.get("live") or {}).get("minute_download") or {}
+    try:
+        from core.services.minute_download.hosts import parse_hosts
+        configured = parse_hosts(section.get("hosts")) if section.get("hosts") else None
+        if configured:
+            for host, _port in configured:
+                ips.add(str(host))
+    except Exception:  # noqa: BLE001
+        pass
+    # 内置默认也纳入白名单（这些是公开通达信行情主站，用户可在 config 替换）
+    try:
+        from core.services.minute_download.hosts import DEFAULT_HOSTS
+        for host, _port in DEFAULT_HOSTS:
+            ips.add(str(host))
+    except Exception:  # noqa: BLE001
+        pass
+
+    # ② 告警外发 webhook 域名（用户在 config.yaml notify.webhook_url 自行配置）
+    notify = cfg.get("notify") or {}
+    for key in ("webhook_url",):
+        url = str(notify.get(key) or "")
+        if url.startswith("https://") or url.startswith("http://"):
+            domain = url.split("/")[2] if "/" in url[8:] else url[8:].split("/")[0]
+            domains.add(domain)
+    wecom_url = str((notify.get("wecom") or {}).get("webhook_url") or "")
+    if wecom_url.startswith("https://"):
+        domains.add(wecom_url.split("/")[2])
+
+    # ③ SMTP 主机（邮件告警渠道）
+    email = notify.get("email") or {}
+    smtp_host = str(email.get("smtp_host") or "")
+    if smtp_host:
+        domains.add(smtp_host)
+
+    return ips, domains
+
+
+# vendor 完整性守护：动态发现全部 .py 文件（不硬编码清单）
+def _vendor_files() -> List[Path]:
+    """vendor/chan_v12/ 下全部 .py 文件（排除 state/tool-results/缓存）。"""
+    vendor = MAIN / "vendor/chan_v12"
+    if not vendor.is_dir():
+        return []
+    out = []
+    for p in sorted(vendor.rglob("*.py")):
+        rel = str(p.relative_to(vendor))
+        if rel.startswith(("state/", "tool-results/", ".workbuddy")):
+            continue
+        out.append(p)
+    return out
 
 _FINGERPRINT_FILE = MAIN / "data" / "security_fingerprints.json"
 
@@ -166,36 +207,31 @@ def check_config_fingerprint() -> Dict[str, Any]:
 
 
 def check_vendor_integrity() -> Dict[str, Any]:
-    """vendored 缠论代码完整性：关键文件 SHA256 与上次快照比对（漂移→阻拦级）。"""
-    vendor_dir = MAIN / "vendor/chan_v12"
-    if not vendor_dir.is_dir():
+    """vendored 缠论代码完整性：全部 .py 文件 SHA256 与上次快照比对（漂移→阻拦级）。"""
+    files = _vendor_files()
+    if not files:
         return {"ok": True, "detail": "vendor/chan_v12 不存在（未部署缠论线）", "level": "info"}
     fp = _load_fingerprints()
     changed = []
-    for rel in _VENDOR_CORE_FILES:
-        p = MAIN / rel
-        if not p.is_file():
-            changed.append(rel + "（缺失）")
-            continue
+    for p in files:
         sha = _sha256(p)
-        key = f"vendor:{rel}"
+        key = f"vendor:{p.name}"
         prev = fp.get(key)
         if prev is None:
             fp[key] = sha or ""
         elif prev != sha:
-            changed.append(rel)
+            changed.append(p.name)
     if changed:
-        for rel in _VENDOR_CORE_FILES:
-            p = MAIN / rel
+        for p in files:
             sha = _sha256(p)
             if sha:
-                fp[f"vendor:{rel}"] = sha
+                fp[f"vendor:{p.name}"] = sha
         _save_fingerprints(fp)
         return {"ok": False,
-                "detail": f"vendored 缠论代码变更（{len(changed)} 文件）：{'; '.join(changed[:4])}"
+                "detail": f"vendored 缠论代码变更（{len(changed)} 文件）：{'; '.join(changed[:6])}"
                           "——请确认变更经 test_vendor_sync 双源同步流程",
                 "level": "critical"}
-    return {"ok": True, "detail": f"vendored 完整性 {len(_VENDOR_CORE_FILES)} 文件指纹一致", "level": "info"}
+    return {"ok": True, "detail": f"vendored 完整性 {len(files)} 文件指纹一致", "level": "info"}
 
 
 def check_single_instance_lock() -> Dict[str, Any]:
