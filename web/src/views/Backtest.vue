@@ -1847,7 +1847,7 @@ async function submitMultiBt() {
   multiBtBusy.value = true; multiBtMsg.value = ''
   try {
     const r = await runMultiBacktest({
-      portfolio_ids: multiBtSelected.value,
+      portfolio_strategy_ids: multiBtSelected.value,
       start_date: multiBtStart.value, end_date: multiBtEnd.value,
       name: multiBtName.value || undefined,
     })
