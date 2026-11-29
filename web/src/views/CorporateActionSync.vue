@@ -297,7 +297,7 @@ async function doBatch() {
       {{ diagBusy ? '诊断中…' : '运行诊断（dry-run）' }}</button>
   </div>
   <div v-if="diagResult" style="margin-top:8px;font-size:12px">
-    核对票数: {{ diagResult.codes_checked ?? '—' }} | 发现问题: {{ @(diagResult.issues ?? []).length }} 项
+    核对票数: {{ diagResult.codes_checked ?? '—' }} | 发现问题: {{ (diagResult.issues ?? []).length }} 项
     <div v-for="(iss, i) in (diagResult.issues || []).slice(0, 10)" :key="i" style="color:var(--warn);margin-top:4px">
       {{ JSON.stringify(iss) }}
     </div>
@@ -362,7 +362,7 @@ async function doBatch() {
       {{ diagBusy ? '诊断中…' : '运行诊断（dry-run）' }}</button>
   </div>
   <div v-if="diagResult" style="margin-top:8px;font-size:12px">
-    核对票数: {{ diagResult.codes_checked ?? '—' }} | 发现问题: {{ @(diagResult.issues ?? []).length }} 项
+    核对票数: {{ diagResult.codes_checked ?? '—' }} | 发现问题: {{ (diagResult.issues ?? []).length }} 项
     <div v-for="(iss, i) in (diagResult.issues || []).slice(0, 10)" :key="i" style="color:var(--warn);margin-top:4px">
       {{ JSON.stringify(iss) }}
     </div>
@@ -394,7 +394,7 @@ async function doBatch() {
       {{ diagBusy ? '诊断中…' : '运行诊断（dry-run）' }}</button>
   </div>
   <div v-if="diagResult" style="margin-top:8px;font-size:12px">
-    核对票数: {{ diagResult.codes_checked ?? '—' }} | 发现问题: {{ @(diagResult.issues ?? []).length }} 项
+    核对票数: {{ diagResult.codes_checked ?? '—' }} | 发现问题: {{ (diagResult.issues ?? []).length }} 项
     <div v-for="(iss, i) in (diagResult.issues || []).slice(0, 10)" :key="i" style="color:var(--warn);margin-top:4px">
       {{ JSON.stringify(iss) }}
     </div>
@@ -427,7 +427,7 @@ async function doBatch() {
       {{ diagBusy ? '诊断中…' : '运行诊断（dry-run）' }}</button>
   </div>
   <div v-if="diagResult" style="margin-top:8px;font-size:12px">
-    核对票数: {{ diagResult.codes_checked ?? '—' }} | 发现问题: {{ @(diagResult.issues ?? []).length }} 项
+    核对票数: {{ diagResult.codes_checked ?? '—' }} | 发现问题: {{ (diagResult.issues ?? []).length }} 项
     <div v-for="(iss, i) in (diagResult.issues || []).slice(0, 10)" :key="i" style="color:var(--warn);margin-top:4px">
       {{ JSON.stringify(iss) }}
     </div>
@@ -457,7 +457,7 @@ async function doBatch() {
       {{ diagBusy ? '诊断中…' : '运行诊断（dry-run）' }}</button>
   </div>
   <div v-if="diagResult" style="margin-top:8px;font-size:12px">
-    核对票数: {{ diagResult.codes_checked ?? '—' }} | 发现问题: {{ @(diagResult.issues ?? []).length }} 项
+    核对票数: {{ diagResult.codes_checked ?? '—' }} | 发现问题: {{ (diagResult.issues ?? []).length }} 项
     <div v-for="(iss, i) in (diagResult.issues || []).slice(0, 10)" :key="i" style="color:var(--warn);margin-top:4px">
       {{ JSON.stringify(iss) }}
     </div>

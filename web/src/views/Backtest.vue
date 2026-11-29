@@ -18,6 +18,7 @@ import {
   approvePairingPlan, deletePairingPlan, getPairingPlan,
   getPairingHealth, resumePairingHealth, retirePairingHealth,
   listBacktestRunGroups, getBacktestRunGroup,
+  runMultiBacktest,
 } from '../api'
 import type {
   BacktestRecordItem, BacktestDetailItem, PortfolioItem,

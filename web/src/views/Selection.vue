@@ -869,6 +869,7 @@ function causeLabel(key: string): string {
 
 onMounted(() => {
   loadAll()
+  loadStockPools()
   loadBuildStatus()
 })
 onUnmounted(() => {
@@ -909,6 +910,14 @@ const memberPoolId = ref<number | null>(null)
 const memberRows = ref<Array<{ id: number; stock_code: string; effective_from: string; effective_to: string | null }>>([])
 const newMemberCode = ref('')
 const newMemberFrom = ref('')
+const stockPools = ref<Array<{ id: number; name: string }>>([])
+async function loadStockPools() {
+  try {
+    const { api } = await import('../api/index')
+    const r = await api.get('/stock-pools')
+    stockPools.value = (r.data?.data || []) as Array<{ id: number; name: string }>
+  } catch { stockPools.value = [] }
+}
 async function loadMembers(poolId: number) {
   memberPoolId.value = poolId
   try {
@@ -1987,7 +1996,7 @@ async function delMember(mid: number) {
         <div class="form-row">
           <select v-model.number="memberPoolId" @change="loadMembers(memberPoolId!)" style="min-width:180px">
             <option :value="null" disabled>选择股池…</option>
-            <option v-for="p in (meta?.pools || [])" :key="p.id" :value="p.id">{{ p.name }}</option>
+            <option v-for="sp in stockPools" :key="sp.id" :value="sp.id">{{ sp.name }}</option>
           </select>
         </div>
         <div v-if="memberPoolId && memberRows.length" style="margin-top:8px">

@@ -510,19 +510,19 @@ const pendingChanges = ref<PendingChange[]>([])
 const pendingLoading = ref(false)
 const pendingBusy = ref<number | null>(null)
 async function loadPendingChanges() {
-  if (selectedSession.value == null) return
+  if (activeSessionId == null) return
   pendingLoading.value = true
   try {
-    const r = await listPendingChanges(selectedSession.value)
+    const r = await listPendingChanges(activeSessionId)
     pendingChanges.value = (r as any).items || (r as any) || []
   } catch { pendingChanges.value = [] }
   finally { pendingLoading.value = false }
 }
 async function discardChange(id: number) {
-  if (selectedSession.value == null) return
+  if (activeSessionId == null) return
   pendingBusy.value = id
   try {
-    await discardPendingChange(selectedSession.value, id)
+    await discardPendingChange(activeSessionId, id)
     await loadPendingChanges()
   } finally { pendingBusy.value = null }
 }

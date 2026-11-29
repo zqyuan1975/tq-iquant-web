@@ -1,4 +1,4 @@
-import axios from 'axios'
+﻿import axios from 'axios'
 
 export const api = axios.create({ baseURL: '/api' })
 
@@ -3330,7 +3330,6 @@ export interface BackupConfig {
 
 export interface SystemConfig {
   tdx_path: string
-  iquant_path: string
   max_concurrent_backtest: number
   database: { sqlite_path: string }
   backup: BackupConfig
