@@ -1,4 +1,4 @@
-"""应用版本号（Python 运行时唯一来源）。
+﻿"""应用版本号（Python 运行时唯一来源）。
 
 出包版本号以 ``packaging/app-version.iss`` 的 ``AppVersion`` 为唯一真相：
 ``main/build_package.py`` 读取该文件写入 exe 元数据与 build-info.json。
@@ -6,4 +6,4 @@
 （tests 无强校验，升级版本时两处同步改）。
 """
 
-APP_VERSION = "1.0.7"
+APP_VERSION = "1.0.8"
