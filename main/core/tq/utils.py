@@ -76,10 +76,12 @@ def _find_tdx_pid() -> Optional[int]:
 
 
 def _check_tdx_restarted() -> None:
-    """检测通达信进程 PID 变化 → 自动重连 tqcenter DLL。
+    """检测通达信连接状态 → 自动重连 tqcenter DLL。
 
     在 ``get_tq()`` 入口调用（每 30s 检查一次，非每次调用都查）。
     通达信交易日 8:50–9:05 初始化会导致进程重启 → 本函数自动感知并重连。
+    增强（2026-11-28）：除 PID 变化检测外，还检测同 PID 下 DLL 连接失效
+    （通达信盘中可能因其他原因断开重连），通过轻量 TQ 调用探活实现。
     """
     global _tdx_pid, _tq, _tq_initialized, _pid_check_at
     now = _time_mod.monotonic()
@@ -88,18 +90,32 @@ def _check_tdx_restarted() -> None:
     _pid_check_at = now
     if _tdx_pid is None:
         return  # 尚未成功连接过（首次初始化），不检查
-    if _pid_alive(_tdx_pid):
-        return  # 旧进程仍存活
-    # 旧通达信进程已死 → 找新 PID 并重连
-    new_pid = _find_tdx_pid()
-    if new_pid is None:
-        logger.warning("通达信进程 %s 已退出，新实例未启动——TQ 连接保持断开", _tdx_pid)
+
+    # ---- ① PID 变化检测：通达信进程重启 ----
+    if not _pid_alive(_tdx_pid):
+        new_pid = _find_tdx_pid()
+        if new_pid is None:
+            logger.warning("通达信进程 %s 已退出，新实例未启动——TQ 连接保持断开", _tdx_pid)
+            _tq = None
+            _tq_initialized = False
+            return
+        logger.warning(
+            "通达信进程重启 PID %s → %s，自动重连 tqcenter DLL", _tdx_pid, new_pid)
         _tq = None
         _tq_initialized = False
+        _tdx_pid = new_pid
         return
-    logger.warning(
-        "通达信进程重启 PID %s → %s，自动重连 tqcenter DLL", _tdx_pid, new_pid)
-    _tq = None
+
+    # ---- ② DLL 连接探活：同 PID 但 tqcenter 连接可能断开（盘中网络抖动等） ----
+    if _tq is not None and _tq_initialized:
+        try:
+            _tq.get_stock_list(market=0)
+        except Exception:
+            logger.warning(
+                "tqcenter DLL 连接失效（PID %s 存活但调用异常），自动重连", _tdx_pid,
+                exc_info=True)
+            _tq = None
+            _tq_initialized = False
     _tq_initialized = False
     _tdx_pid = new_pid
 
