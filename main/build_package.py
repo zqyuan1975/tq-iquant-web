@@ -138,10 +138,22 @@ def assert_distribution(dist_dir: Path):
         )
     print(f"  前端入口 index.html sha256={dist_hash}（与 web/dist 一致）")
 
-    for rel in ("data/dev.db", "config.yaml"):
-        if (dist_dir / rel).exists():
-            sys.exit(f"出包断言失败：分发目录包含用户数据 {rel}，不得打进安装包")
-    print("  用户数据检查通过（无 dev.db / config.yaml）")
+    # data/、logs/ 只允许为空占位目录：构建机上跑过程序时残留的 minute_store.sqlite3、
+    # dev.db、日志若被 recursesubdirs 打进安装包，既膨胀体积又会把本机运行数据带到目标机。
+    runtime_files = []
+    for sub in ("data", "logs"):
+        sub_dir = dist_dir / sub
+        if sub_dir.exists():
+            runtime_files.extend(
+                str(f.relative_to(dist_dir)) for f in sub_dir.rglob("*") if f.is_file())
+    if runtime_files:
+        sys.exit(
+            "出包断言失败：分发目录含用户运行数据（%s…共 %d 个文件），不得打进安装包"
+            % ("、".join(sorted(runtime_files)[:3]), len(runtime_files)))
+    # config.yaml 为封装版预填模板（含 tdx_path），随包分发；不得缺失
+    if not (dist_dir / "config.yaml").exists():
+        sys.exit("出包断言失败：缺少封装版预填 config.yaml")
+    print("  用户数据检查通过（data/、logs/ 无运行数据；config.yaml 为预填模板）")
 
     seed_src = REPO / "dist" / "selection_seed" / "selection_seed.sqlite3.gz"
     seed_dst = dist_dir / "_internal" / "selection_seed" / seed_src.name

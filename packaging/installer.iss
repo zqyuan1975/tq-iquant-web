@@ -68,7 +68,10 @@ Type: filesandordirs; Name: "{app}\alembic"
 
 [Files]
 ; 主程序与运行期资源（data/、logs/ 内的用户数据不在本清单内，升级不覆盖）
-Source: "{#DistDir}\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+; config.yaml 单独处理（下方 onlyifdoesntexist）：全新安装部署预填 tdx_path 的配置，
+; 覆盖升级时保留用户已改过的配置，避免每次升级把 tdx_path / 实盘参数重置。
+Source: "{#DistDir}\*"; DestDir: "{app}"; Excludes: "config.yaml"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#DistDir}\config.yaml"; DestDir: "{app}"; Flags: onlyifdoesntexist uninsneveruninstall
 ; 桥脚本：必须在 QMT 客户端 Python 3.6.8 / 掘金终端内明文运行，只作为独立文件随包附带
 ; 只随包 QMT(8790 股票账户) 与 掘金(7801) 两个生产桥；信用账户腿 iquant_bridge_live.py 保留在仓库但不部署
 Source: "..\live\bridge\iquant_bridge.py"; DestDir: "{app}\bridge"; Flags: ignoreversion
