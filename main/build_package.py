@@ -155,6 +155,18 @@ def assert_distribution(dist_dir: Path):
         sys.exit("出包断言失败：缺少封装版预填 config.yaml")
     print("  用户数据检查通过（data/、logs/ 无运行数据；config.yaml 为预填模板）")
 
+    # 缠论 vendored 源码是运行期 sys.path 依赖（core/chan/adapter.py 把
+    # <app>/vendor/chan_v12 插进 sys.path 后再 import），不是编译进 exe 的模块：
+    # 缺了会在 import core.api.chan 时 ModuleNotFoundError，整个后端起不来
+    # （2026-11-29 1.0.8 实机事故）。必须随包且必须校验。
+    discipline = dist_dir / "vendor" / "chan_v12" / "strategy" / "discipline_config.py"
+    if not discipline.exists():
+        sys.exit(
+            "出包断言失败：缺少 vendor/chan_v12/strategy/discipline_config.py"
+            "（缠论运行期依赖，缺失会导致后端 import 失败、桌面壳静默退出）")
+    vendor_files = sum(1 for _ in (dist_dir / "vendor").rglob("*") if _.is_file())
+    print(f"  缠论 vendored 源码随包：vendor/chan_v12（{vendor_files} 个文件）")
+
     seed_src = REPO / "dist" / "selection_seed" / "selection_seed.sqlite3.gz"
     seed_dst = dist_dir / "_internal" / "selection_seed" / seed_src.name
     if seed_src.exists():
@@ -353,6 +365,20 @@ def copy_assets(dist_dir: Path):
     )
     print("  alembic/（首次启动自动迁移，已排除 __pycache__/*.pyc）")
 
+    # 缠论 v1.2 vendored 目录：core/chan/adapter.py 在运行期把
+    # <app>/vendor/chan_v12 插入 sys.path 后再 import，属于「源码数据」而非编译模块，
+    # 必须以文件形式随包；否则封装版 import core.api.chan 直接 ModuleNotFoundError。
+    vendor_src = ROOT / "vendor"
+    if not vendor_src.exists():
+        sys.exit(f"缺少 vendored 缠论目录：{vendor_src}")
+    shutil.copytree(
+        vendor_src,
+        dist_dir / "vendor",
+        dirs_exist_ok=True,
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    print("  vendor/（缠论 v1.2 vendored 源码，运行期 sys.path 导入）")
+
     (dist_dir / "data").mkdir(parents=True, exist_ok=True)
     (dist_dir / "logs").mkdir(parents=True, exist_ok=True)
     # 数据目录只占位，安装器不覆盖用户已有 data/
@@ -384,14 +410,23 @@ def copy_assets(dist_dir: Path):
         print("  WARNING: 未找到 dist/selection_seed/selection_seed.sqlite3.gz，"
               "本次安装包不带选股历史种子")
 
-    # VC++ 运行库：Nuitka 只搬它找到的几个，msvcp140_1.dll 常在构建机被漏掉，
-    # 目标机若无 VC++ 2015-2022 Redistributable 会直接启动失败 → 从 System32 补齐。
+    # VC++ 运行库：一律以构建机 System32 的当前版本强制覆盖分发目录根。
+    # 两个已实证的坑：
+    # 1) Nuitka 只搬它找到的几个，msvcp140_1.dll 常在构建机被漏掉，目标机若无
+    #    VC++ 2015-2022 Redistributable 会直接启动失败 → 必须补齐；
+    # 2) winrt 包的包数据里带了一份 14.29.30157 的 msvcp140.dll，被 Nuitka 当包数据
+    #    搬进分发目录根，运行期按「exe 同目录优先」压掉系统的 14.5 系列，与
+    #    msvcp140_1.dll(14.5) / vcruntime140.dll(14.4+) 版本错配（1.0.8 实机 WER：
+    #    MSVCP140.dll 0xc0000005）→ 所以不再「缺失才补」，一律覆盖成 System32 版本。
     system32 = Path(os.environ.get("SystemRoot", r"C:\Windows")) / "System32"
     for dll in ("msvcp140.dll", "msvcp140_1.dll", "vcruntime140.dll", "vcruntime140_1.dll"):
-        if (dist_dir / dll).exists() or not (system32 / dll).exists():
+        src = system32 / dll
+        if not src.exists():
+            print(f"  WARNING: 构建机 System32 缺少 {dll}，无法校正版本")
             continue
-        shutil.copy2(system32 / dll, dist_dir / dll)
-        print(f"  {dll}（VC++ 运行库补齐）")
+        existed = (dist_dir / dll).exists()
+        shutil.copy2(src, dist_dir / dll)
+        print(f"  {dll}（{'已用 System32 版本覆盖' if existed else 'VC++ 运行库补齐'}）")
 
 
 def _git_info():

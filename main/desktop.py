@@ -231,5 +231,59 @@ def main() -> int:
         lock.release()
 
 
+def _startup_error_paths() -> list:
+    """启动异常日志的候选根目录：可写根目录 → exe 所在目录 → 系统临时目录。"""
+    from pathlib import Path
+
+    bases = []
+    try:
+        from core.config import app_root
+        bases.append(app_root())
+    except Exception:  # noqa: BLE001 — 配置层自身坏了就退到下一候选
+        pass
+    try:
+        bases.append(Path(sys.argv[0]).resolve().parent)
+    except Exception:  # noqa: BLE001
+        pass
+    import tempfile
+    bases.append(Path(tempfile.gettempdir()))
+    return bases
+
+
+def _write_startup_error(exc: BaseException) -> str:
+    """把未捕获的启动异常写进 ``<root>/logs/startup_error.log``。
+
+    打包版是 ``--windows-console-mode=disable``，没有可写的 stderr：未捕获异常在
+    输出阶段会崩在 CRT 里（WER 表现为 MSVCP140.dll 0xc0000005），用户只看到进程
+    静默消失、什么都查不到。这里保证任何启动异常都留一份可读的落盘记录。
+    返回写成功的路径（全部失败返回空串）。
+    """
+    import traceback
+
+    detail = "".join(traceback.format_exception(type(exc), exc, exc.__traceback__))
+    body = (
+        "\n===== 启动失败 %s =====\nargv: %s\ncwd: %s\n\n%s\n"
+        % (time.strftime("%Y-%m-%d %H:%M:%S"), sys.argv, os.getcwd(), detail)
+    )
+    for base in _startup_error_paths():
+        path = base / "logs" / "startup_error.log"
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            with open(path, "a", encoding="utf-8") as fh:
+                fh.write(body)
+            return str(path)
+        except OSError:
+            continue
+    return ""
+
+
 if __name__ == "__main__":
-    sys.exit(main())
+    try:
+        sys.exit(main())
+    except SystemExit:
+        raise
+    except BaseException as exc:  # noqa: BLE001 — 兜底：绝不允许静默崩溃
+        path = _write_startup_error(exc)
+        if path:
+            logger.error("启动失败，详情见 %s", path)
+        sys.exit(1)

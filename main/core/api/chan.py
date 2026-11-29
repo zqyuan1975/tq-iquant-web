@@ -8,18 +8,30 @@ import json
 from datetime import datetime
 from typing import Any, Dict, List, Optional
 
-from fastapi import APIRouter, Body, Depends, Query
+from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.responses import HTMLResponse, StreamingResponse
 
 from core.api.response import err, ok
 from core.db import SessionLocal
+from core.chan.adapter import VendorUnavailable, require_discipline
 from core.chan import chan_review_service as review
 from core.chan import chan_backtest_service as backtest
 from core.chan import chan_execution_service as execution
 from core.chan import chan_holdings_service as holdings
 from core.chan import chan_data_service as data_svc
 
-router = APIRouter(prefix="/api/chan", tags=["chan_v12"])
+
+def _require_vendor() -> None:
+    """缠论端点统一闸：vendored 依赖缺失时给明确 503，而不是 NoneType 500。"""
+    try:
+        require_discipline()
+    except VendorUnavailable as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+router = APIRouter(
+    prefix="/api/chan", tags=["chan_v12"], dependencies=[Depends(_require_vendor)]
+)
 
 
 def _db():

@@ -75,3 +75,35 @@ def test_adapter_exposes_discipline_without_literal_numbers():
     assert D.risk_per_trade == 0.006
     assert D.position_cap("强势") == 0.30
     assert D.position_cap("破位") == 0.10
+
+
+def test_load_discipline_degrades_to_none_when_vendor_missing(monkeypatch, caplog):
+    """缺 vendor 时只降级告警，不抛异常：缠论可选，不得拖垮平台启动。
+
+    对应 2026-11-29 1.0.8 实机事故（封装版漏打 vendor → 后端 import 失败）。
+    """
+    import builtins
+
+    from core.chan import adapter
+
+    real_import = builtins.__import__
+
+    def fake_import(name, *args, **kwargs):
+        if name == "strategy" or name.startswith("strategy."):
+            raise ModuleNotFoundError("No module named 'strategy'")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fake_import)
+    with caplog.at_level("WARNING"):
+        assert adapter._load_discipline() is None
+    assert any("缠论 vendored 依赖不可用" in r.getMessage() for r in caplog.records)
+
+
+def test_require_discipline_raises_clear_error_when_missing(monkeypatch):
+    """缺失时缠论入口必须抛明确错误，而不是 None 引发 AttributeError。"""
+    from core.chan import adapter
+
+    monkeypatch.setattr(adapter, "D", None)
+    with pytest.raises(adapter.VendorUnavailable) as ei:
+        adapter.require_discipline()
+    assert "vendor" in str(ei.value)
