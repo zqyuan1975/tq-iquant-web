@@ -522,6 +522,22 @@ def overview(session_factory=None, now: Optional[datetime] = None) -> dict:
     elif problems:
         level = LEVEL_WARN
 
+    # 安全防护维度（2026-11-28：端口暴露/外联白名单/配置指纹/vendor完整性/锁/账本）
+    security = None
+    try:
+        from core.services.security_guard import status_summary
+        security = status_summary(db)
+    except Exception:  # noqa: BLE001 — 安全检查异常不冲垮健康总览
+        logger.warning("安全防护检查异常（降级为不可用）", exc_info=True)
+        security = {"ok": True, "checks": [], "critical_count": 0,
+                    "warning_count": 0, "critical": [], "warnings": []}
+    if security and security.get("critical_count"):
+        for c in security["critical"]:
+            _add(LEVEL_ERROR, "安全防护：%(check)s —— %(detail)s"
+                 % {"check": c.get("check", ""), "detail": c.get("detail", "")},
+                 kind="security_guard",
+                 observe="安全防护阻拦级问题：修复前新会话/新回测启动将被拦截")
+
     return {
         "generated_at": now.isoformat(),
         # 便于现场核对硬截止是否生效（耗时应在 budget_seconds 内）。
@@ -541,6 +557,7 @@ def overview(session_factory=None, now: Optional[datetime] = None) -> dict:
             "last_scan_at": watchdog.get("last_scan_at"),
             "active_alarms": watchdog.get("active_alarms") or [],
         },
+        "security": security,
         "channels": channels,
         "sessions": items,
         "tasks": {

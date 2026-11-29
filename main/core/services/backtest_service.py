@@ -5225,6 +5225,7 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
                  param_perturb_run_id: Optional[int] = None) -> dict:
     """回测主链路（从路由 _run_backtest_locked 迁入）。
 
+    安全防护 preflight（2026-11-28）：critical 安全问题阻拦新回测启动。
     前置：路由层已保证 ps 非 None、日期合法、已持并发锁。
     内部：写 record(running) → assemble → build_klines → build_signal_cache →
           build_benchmark_data → 空行情保护 → engine.run →
@@ -5240,6 +5241,11 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
 
     返回纯 dict（不经 ok() 包装，由路由层统一 ok()）。
     """
+    # 安全防护 preflight（2026-11-28）：critical 安全问题阻拦新回测
+    from core.services.security_guard import security_preflight
+    _sec_err = security_preflight(db)
+    if _sec_err is not None:
+        return {"status": "failed", "error": _sec_err[1]}
     strategies = (
         db.query(Strategy)
         .filter_by(portfolio_id=ps.id)

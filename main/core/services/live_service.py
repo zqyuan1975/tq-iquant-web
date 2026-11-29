@@ -5788,6 +5788,11 @@ def start_session(
     session = db.query(LiveSession).filter(LiveSession.id == session_id).first()
     if not session:
         return None, None, (404, "资源不存在")
+    # 安全防护 preflight（2026-11-28）：critical 安全问题阻拦新会话启动
+    from core.services.security_guard import security_preflight
+    sec_err = security_preflight(db)
+    if sec_err is not None:
+        return None, None, sec_err
     if session_id in engines:
         # 幂等：已在跑，直接返回（无 engine 新建，路由据此返回 ok running）
         return None, session, None
