@@ -1844,17 +1844,21 @@ const multiBtMsg = ref('')
 async function submitMultiBt() {
   if (!multiBtSelected.value.length) { multiBtMsg.value = '请勾选至少一个组合'; return }
   if (!multiBtStart.value || !multiBtEnd.value) { multiBtMsg.value = '请填写起止日期'; return }
-  multiBtBusy.value = true; multiBtMsg.value = ''
+  multiBtBusy.value = true
+  multiBtMsg.value = '多组合回测运行中（全市场 ~220 交易日约 5–15 分钟，请勿关闭页面）…'
   try {
     const r = await runMultiBacktest({
       portfolio_strategy_ids: multiBtSelected.value,
       start_date: multiBtStart.value, end_date: multiBtEnd.value,
       name: multiBtName.value || undefined,
     })
-    multiBtMsg.value = r.status === 'completed' ? `多组合回测完成（run-group #${r.run_group_id}）` : `失败：${r.error || ''}`
+    multiBtMsg.value = r.status === 'completed'
+      ? `✅ 多组合回测完成（run-group #${r.run_group_id}），查看下方运行组列表`
+      : `❌ ${r.error || '回测失败'}`
     await loadRunGroups()
-  } catch (e: any) { multiBtMsg.value = e?.message || '多组合回测失败' }
-  finally { multiBtBusy.value = false }
+  } catch (e: any) {
+    multiBtMsg.value = `❌ ${e?.message || '多组合回测失败'}`
+  } finally { multiBtBusy.value = false }
 }
 const runGroupOpen = ref(false)
 const runGroupExpandedId = ref<number | null>(null)

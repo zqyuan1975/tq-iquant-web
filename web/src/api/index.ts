@@ -5265,8 +5265,9 @@ export interface RunGroupDetail extends RunGroupSummary {
 export async function runMultiBacktest(req: {
   portfolio_strategy_ids: number[]; start_date: string; end_date: string; name?: string
 }) {
+  // 多组合回测同步运行可达 5–15 分钟，超时 30 分钟（与单组合回测同等待遇）
   const res = await api.post<ApiResponse<{ run_group_id: number; status: string; error?: string }>>(
-    '/backtest/run-multi', req)
+    '/backtest/run-multi', req, { timeout: 1800000 })
   return res.data.data
 }
 export async function listRunGroups() {
