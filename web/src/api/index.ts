@@ -5263,7 +5263,7 @@ export interface RunGroupDetail extends RunGroupSummary {
   aggregate?: { dates: string[]; equity: number[] }
 }
 export async function runMultiBacktest(req: {
-  portfolio_ids: number[]; start_date: string; end_date: string; name?: string
+  portfolio_strategy_ids: number[]; start_date: string; end_date: string; name?: string
 }) {
   const res = await api.post<ApiResponse<{ run_group_id: number; status: string; error?: string }>>(
     '/backtest/run-multi', req)

@@ -33,6 +33,76 @@ _init_lock = threading.Lock()
 _tq = None
 _tq_initialized = False
 
+# ---- 通达信进程重启自动握手（2026-11-28 审计新增） ----
+# 通达信交易日 8:50–9:05 有初始化流程，进程可能重启（PID 变化）→ tqcenter DLL
+# 句柄绑死旧 PID → 所有 TQ 调用返回 None/异常。此处自动检测 PID 变化并重连。
+import ctypes as _ctypes
+import time as _time_mod
+
+_tdx_pid: Optional[int] = None           # 上次成功连接的通达信进程 PID
+_pid_check_at: float = 0.0               # 上次 PID 检查的 monotonic 时间戳
+_PID_CHECK_INTERVAL = 30.0               # PID 检查间隔（秒），避免热路径开销
+_KERNEL32 = _ctypes.windll.kernel32
+_PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+
+
+def _pid_alive(pid: int) -> bool:
+    """检查进程是否存活（Windows OpenProcess，零 subprocess 开销）。"""
+    try:
+        handle = _KERNEL32.OpenProcess(
+            _PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+        if handle:
+            _KERNEL32.CloseHandle(handle)
+            return True
+        return False
+    except Exception:
+        return True  # 探测失败保守视为存活（宁可多等不可误断）
+
+
+def _find_tdx_pid() -> Optional[int]:
+    """通过 tasklist 查找 tdxw.exe 进程 PID（约 50ms，仅在检测到重启后调用）。"""
+    try:
+        import subprocess
+        r = subprocess.run(
+            ["tasklist", "/FI", "IMAGENAME eq tdxw.exe", "/FO", "CSV", "/NH"],
+            capture_output=True, text=True, timeout=5)
+        for line in r.stdout.strip().split("\n"):
+            parts = line.split('","')
+            if len(parts) >= 2 and "tdxw" in parts[0].lower():
+                return int(parts[1].strip('"'))
+    except Exception:
+        pass
+    return None
+
+
+def _check_tdx_restarted() -> None:
+    """检测通达信进程 PID 变化 → 自动重连 tqcenter DLL。
+
+    在 ``get_tq()`` 入口调用（每 30s 检查一次，非每次调用都查）。
+    通达信交易日 8:50–9:05 初始化会导致进程重启 → 本函数自动感知并重连。
+    """
+    global _tdx_pid, _tq, _tq_initialized, _pid_check_at
+    now = _time_mod.monotonic()
+    if now - _pid_check_at < _PID_CHECK_INTERVAL:
+        return
+    _pid_check_at = now
+    if _tdx_pid is None:
+        return  # 尚未成功连接过（首次初始化），不检查
+    if _pid_alive(_tdx_pid):
+        return  # 旧进程仍存活
+    # 旧通达信进程已死 → 找新 PID 并重连
+    new_pid = _find_tdx_pid()
+    if new_pid is None:
+        logger.warning("通达信进程 %s 已退出，新实例未启动——TQ 连接保持断开", _tdx_pid)
+        _tq = None
+        _tq_initialized = False
+        return
+    logger.warning(
+        "通达信进程重启 PID %s → %s，自动重连 tqcenter DLL", _tdx_pid, new_pid)
+    _tq = None
+    _tq_initialized = False
+    _tdx_pid = new_pid
+
 # P2-7：锁获取超时默认值/进程内缓存。读 config.yaml 有磁盘 IO，TQ 调用是热路径，
 # 只在首次获取时读一次；改配置需重启（config.yaml 说明同此）。
 _LOCK_TIMEOUT_DEFAULT = 30.0
@@ -158,8 +228,10 @@ def get_tq():
 
     连接标识用本文件路径（utils.py），唯一标识本进程。
     需通达信（回测版 new_tdx64）已启动并登录行情。
+    通达信进程重启（交易日 8:50–9:05 初始化）→ PID 变化自动检测并重连。
     """
     global _tq, _tq_initialized
+    _check_tdx_restarted()
     if _tq is not None and _tq_initialized:
         return _tq
     # 首次导入 + initialize 串行：两个线程并发进 initialize 会对同一 DLL 句柄
@@ -177,6 +249,9 @@ def get_tq():
                 raise TDXConnectionError(
                     f"连接通达信失败，请确认通达信已启动并登录：{e}") from e
             _tq_initialized = True
+            # 记录通达信 PID（供重启检测）
+            global _tdx_pid
+            _tdx_pid = _find_tdx_pid()
     return _tq
 
 
