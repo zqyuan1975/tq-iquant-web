@@ -166,6 +166,11 @@ def assert_distribution(dist_dir: Path):
             "（缠论运行期依赖，缺失会导致后端 import 失败、桌面壳静默退出）")
     vendor_files = sum(1 for _ in (dist_dir / "vendor").rglob("*") if _.is_file())
     print(f"  缠论 vendored 源码随包：vendor/chan_v12（{vendor_files} 个文件）")
+    # 纪律数值的权威源 config.yaml 必须随包：安装器对根 config.yaml 用了
+    # Excludes（按文件名匹配、对子目录同样生效），这份要单独部署，缺了这里就发现不了。
+    vendor_cfg = dist_dir / "vendor" / "chan_v12" / "config.yaml"
+    if not vendor_cfg.exists():
+        sys.exit("出包断言失败：缺少 vendor/chan_v12/config.yaml（缠论纪律数值权威源）")
 
     seed_src = REPO / "dist" / "selection_seed" / "selection_seed.sqlite3.gz"
     seed_dst = dist_dir / "_internal" / "selection_seed" / seed_src.name

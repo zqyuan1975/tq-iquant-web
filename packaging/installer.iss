@@ -72,6 +72,10 @@ Type: filesandordirs; Name: "{app}\alembic"
 ; 覆盖升级时保留用户已改过的配置，避免每次升级把 tdx_path / 实盘参数重置。
 Source: "{#DistDir}\*"; DestDir: "{app}"; Excludes: "config.yaml"; Flags: ignoreversion recursesubdirs createallsubdirs
 Source: "{#DistDir}\config.yaml"; DestDir: "{app}"; Flags: onlyifdoesntexist uninsneveruninstall
+; 注意：Inno 的 Excludes 按「文件名」匹配、对子目录同样生效，上面那条 Excludes: "config.yaml"
+; 会连 vendor\chan_v12\config.yaml（缠论纪律数值的唯一权威源，vendor 测试要对照它）一起漏掉，
+; 因此必须单独补一条把它按原路径部署回去。
+Source: "{#DistDir}\vendor\chan_v12\config.yaml"; DestDir: "{app}\vendor\chan_v12"; Flags: ignoreversion
 ; 桥脚本：必须在 QMT 客户端 Python 3.6.8 / 掘金终端内明文运行，只作为独立文件随包附带
 ; 只随包 QMT(8790 股票账户) 与 掘金(7801) 两个生产桥；信用账户腿 iquant_bridge_live.py 保留在仓库但不部署
 Source: "..\live\bridge\iquant_bridge.py"; DestDir: "{app}\bridge"; Flags: ignoreversion
