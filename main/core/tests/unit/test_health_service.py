@@ -111,7 +111,7 @@ def test_overview_empty_is_ok(session_factory, patched):
     assert res["level"] == "ok" and res["problems"] == []
     assert res["sessions"] == []
     for key in ("core", "channels", "tasks", "backup", "disk", "notify",
-                "alert_totals", "watchdog"):
+                "alert_totals", "watchdog", "security"):
         assert key in res
     assert res["tasks"]["trade_date"] == "2026-11-18"
     assert res["disk"]["ok"] is True
@@ -170,7 +170,7 @@ def test_overview_counts_today_alerts_and_warns(session_factory, patched):
                               "pending_approvals": 1}
     assert item["channel_guard"]["checks"] == [
         {"key": "client_online", "label": "客户端/桥在线", "ok": True,
-         "detail": ""}]
+         "applicable": True, "detail": ""}]
     assert res["alert_totals"] == {"open_decisions": 3, "deferred_orders": 1,
                                   "pending_approvals": 1}
     assert res["level"] == "warn"

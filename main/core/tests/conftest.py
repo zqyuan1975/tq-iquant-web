@@ -36,6 +36,8 @@ os.environ.setdefault("TQ_LIVE_AUTOSTART_DISABLED", "1")
 # 用的是真实配置解析出的库。`with TestClient(app)` 曾把生产 dev.db 从
 # g4a5b6c7d8e9 静默迁到 h5b6c7d8e9f0（12:35 实证）。测试进程一律不迁移。
 os.environ.setdefault("TQ_INIT_DB_DISABLED", "1")
+# 安全防护守卫测试禁用（2026-11-28）：vendor 完整性/单实例锁等在测试环境不适用
+os.environ.setdefault("TQ_SECURITY_CHECK_DISABLED", "1")
 # 双保险：库路径重定向到临时文件。即便闸被人关掉，lifespan 的初始化也不会落到
 # main/data/dev.db；同时让「测试进程写真实库」这类事故从根上断掉。
 _TEST_DB_PATH = Path(tempfile.gettempdir()) / ("tq_test_%d.db" % os.getpid())
