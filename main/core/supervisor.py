@@ -101,9 +101,14 @@ def _setup_supervisor_logging(root: Path) -> None:
 
 # ---------------------------------------------------------------- 子进程命令
 def child_command(port: Optional[int] = None) -> list:
-    """拉起 ``--serve`` 子进程的命令行（打包版复用 exe，源码版复用 desktop.py）。"""
+    """拉起 ``--serve`` 子进程的命令行（打包版复用 exe，源码版复用 desktop.py）。
+
+    2026-11-28 审计修复：Nuitka standalone 编译后 ``sys.executable`` 可能指向
+    编译时的 python.exe（安装目录无此文件）导致 FileNotFoundError。
+    改用 ``sys.argv[0]``（实际启动的可执行文件路径 = tq-iquant.exe）。
+    """
     if is_frozen_app():
-        cmd = [sys.executable, "--serve"]
+        cmd = [sys.argv[0], "--serve"]
     else:
         entry = Path(__file__).resolve().parent.parent / "desktop.py"
         cmd = [sys.executable, str(entry), "--serve"]

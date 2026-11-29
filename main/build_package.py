@@ -68,6 +68,18 @@ PACKAGED_FEATURE_OVERRIDES = {
     ("logging", "daily_rotate"): True,
 }
 
+#: 构建机 config.yaml 的 tdx_path 自动注入封装版模板（非硬编码——读取本机配置）。
+#: 用户安装后可在 config.yaml 或系统配置页自行修改。
+def _build_machine_tdx_path() -> str:
+    """读取构建机 config.yaml 的 tdx_path（注入安装包模板用）。"""
+    src = REPO / "config.yaml"
+    try:
+        import yaml
+        cfg = yaml.safe_load(src.read_text(encoding="utf-8")) or {}
+        return str(cfg.get("tdx_path") or "")
+    except Exception:
+        return ""
+
 
 def _get_path(data, path):
     cur = data
@@ -300,8 +312,19 @@ def copy_assets(dist_dir: Path):
     if CONFIG_TEMPLATE.exists():
         # 源码模板保持安全默认；封装版按「能力/入口全开」渲染后随包分发。
         rendered = render_packaged_template(CONFIG_TEMPLATE.read_text(encoding="utf-8"))
+        # 构建机 tdx_path 注入（2026-11-28：用户要求安装后 tdx_path 即可用）
+        _tdx = _build_machine_tdx_path()
+        if _tdx:
+            rendered = re.sub(
+                r"^tdx_path:\s*['\"]?[^\n]*",
+                f"tdx_path: '{_tdx}'",
+                rendered, count=1, flags=re.MULTILINE)
+            print(f"  tdx_path 已注入封装版模板: {_tdx}")
         (dist_dir / "config.template.yaml").write_text(rendered, encoding="utf-8")
         print(f"  config.template.yaml（封装版功能开关已开启：{len(PACKAGED_FEATURE_OVERRIDES)} 项）")
+        # 同步写一份 config.yaml（安装器据此部署，用户免手动配置 tdx_path）
+        (dist_dir / "config.yaml").write_text(rendered, encoding="utf-8")
+        print(f"  config.yaml（含 tdx_path={_tdx}）")
 
     alembic_src = ROOT / "alembic"
     if not alembic_src.exists():
