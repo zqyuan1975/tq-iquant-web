@@ -327,9 +327,11 @@ def copy_assets(dist_dir: Path):
         # 构建机 tdx_path 注入（2026-11-28：用户要求安装后 tdx_path 即可用）
         _tdx = _build_machine_tdx_path()
         if _tdx:
+            # 用函数作替换体：Windows 路径含反斜杠（D:\zd_zyb），
+            # 直接当 re.sub 的替换模板会触发 bad escape \z。
             rendered = re.sub(
                 r"^tdx_path:\s*['\"]?[^\n]*",
-                f"tdx_path: '{_tdx}'",
+                lambda _m: f"tdx_path: '{_tdx}'",
                 rendered, count=1, flags=re.MULTILINE)
             print(f"  tdx_path 已注入封装版模板: {_tdx}")
         (dist_dir / "config.template.yaml").write_text(rendered, encoding="utf-8")
