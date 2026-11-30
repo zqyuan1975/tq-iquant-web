@@ -139,8 +139,20 @@ def test_hourly_reads_last_closed_bar_and_volume_ratio(monkeypatch, tmp_path):
 
 
 def test_hourly_missing_today_bar_is_explicit(monkeypatch, tmp_path):
+    """当日 30 分钟根缺失必须显式标 no_today_bar（不静默、不拿旧根顶替）。"""
     from core.chan import chan_timetable_service as svc
+    from core.services import minute_download as md
 
+    class _EmptyStore:
+        """桩分钟库：恒返回空——不读真实 store_path，用例与运行日/环境无关。"""
+
+        def __init__(self, *args, **kwargs):
+            pass
+
+        def bars_between(self, *args, **kwargs):
+            return []
+
+    monkeypatch.setattr(md, "MinuteStore", _EmptyStore)
     cache = tmp_path / "cache"
     cache.mkdir()
     monkeypatch.setattr(svc, "_cache_dir", lambda: cache)

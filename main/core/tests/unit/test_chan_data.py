@@ -144,12 +144,19 @@ def test_refresh_skips_when_already_latest(cache_dir, fake_tq):
     assert "已是最新" in row["msg"]
 
 
-def test_refresh_updates_min30_cache(cache_dir, fake_tq):
-    """30 分钟K随「同步最新K线」一并增量补齐（替代被禁的 17709 fetch_min30 路径）。"""
+def test_refresh_updates_min30_cache(cache_dir, fake_tq, monkeypatch):
+    """30 分钟K随「同步最新K线」一并增量补齐（替代被禁的 17709 fetch_min30 路径）。
+
+    分钟库回退（`_merge_min30_from_minutes`）打桩为未命中：本用例只验 TQ 30 分钟
+    增量合并，不读真实 MinuteStore，也不依赖「今天」是哪一天。
+    """
     _seed(cache_dir, "000001", end_date="2026-11-25")
     _seed_min30(cache_dir, "000001", last_date="2026-11-27", last_second="140000")
     from core.chan import chan_data_service as svc
 
+    monkeypatch.setattr(svc, "_merge_min30_from_minutes",
+                        lambda code, market, day: {"ok": False, "added": 0,
+                                                   "reason": "测试桩：分钟库不参与"})
     out = svc.refresh(codes=["000001"])
     assert out["ok"] is True, out
     payload = json.loads(
