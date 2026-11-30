@@ -2378,6 +2378,115 @@ export async function liquidateAllSessions(
   return res.data.data
 }
 
+/** M2 全局应急开关状态（halt_new_positions=true 表示已暂停新开仓）。 */
+export interface EmergencyState {
+  halt_new_positions: boolean
+  reason: string | null
+  operator: string | null
+  updated_at: string | null
+}
+
+export async function getEmergencyState() {
+  const res = await api.get<ApiResponse<EmergencyState>>('/live/emergency')
+  return res.data.data
+}
+
+/** M2 一键暂停全部：停新开仓，卖出/风控/回填照常。 */
+export async function pauseAllSessions(reason?: string, operator?: string) {
+  const res = await api.post<ApiResponse<EmergencyState>>(
+    '/live/emergency/pause-all',
+    { ...(reason ? { reason } : {}), ...(operator ? { operator } : {}) })
+  return res.data.data
+}
+
+/** M2 解除全局暂停（恢复新开仓）。 */
+export async function resumeAllSessions(reason?: string, operator?: string) {
+  const res = await api.post<ApiResponse<EmergencyState>>(
+    '/live/emergency/resume-all',
+    { ...(reason ? { reason } : {}), ...(operator ? { operator } : {}) })
+  return res.data.data
+}
+
+// ---------------------------------------------------------------------------
+// I1/I4 人工操作（仅 execution_mode=manual 的会话开放补单/补成交；平仓与现金改账
+// 对运行中会话通用）。全部写 live_manual_actions 审计。
+// ---------------------------------------------------------------------------
+export interface ManualActionBody {
+  portfolio_strategy_id: number
+  stock_code: string
+  trade_type: 'BUY' | 'SELL'
+  quantity: number
+  price?: number | string
+  strategy_id?: number
+  note?: string
+}
+
+/** I1 人工补单：走与策略单完全相同的提交链（闸门/资金/T+1 全生效）。 */
+export async function submitManualOrder(sessionId: number, body: ManualActionBody) {
+  const res = await api.post<ApiResponse<Record<string, unknown>>>(
+    `/live/sessions/${sessionId}/manual/orders`, body)
+  return res.data.data
+}
+
+/** I4 手工成交录入：柜台已成交，补进虚拟账本（不走桥、不做闸门检查）。 */
+export async function submitManualTrade(
+  sessionId: number,
+  body: ManualActionBody & { commission?: number | string },
+) {
+  const res = await api.post<ApiResponse<Record<string, unknown>>>(
+    `/live/sessions/${sessionId}/manual/trades`, body)
+  return res.data.data
+}
+
+/** I1 人工平仓：按虚拟持仓全额生成 SELL CLOSE。 */
+export async function manualClosePosition(
+  sessionId: number,
+  body: { portfolio_strategy_id: number; stock_code: string; strategy_id?: number; price?: number | string; note?: string },
+) {
+  const res = await api.post<ApiResponse<Record<string, unknown>>>(
+    `/live/sessions/${sessionId}/manual/close`, body)
+  return res.data.data
+}
+
+export type CashFlowType = 'deposit' | 'withdraw' | 'dividend' | 'other'
+
+/** I1 现金改账：登记外部现金流（入金/出金/分红），运行中立即生效。 */
+export async function adjustLiveCash(
+  sessionId: number,
+  body: {
+    portfolio_strategy_id: number
+    flow_type: CashFlowType
+    amount: number | string
+    flow_date?: string
+    note?: string
+  },
+) {
+  const res = await api.post<ApiResponse<{ flow: Record<string, unknown>; manual_action: Record<string, unknown> }>>(
+    `/live/sessions/${sessionId}/manual/cash-adjust`, body)
+  return res.data.data
+}
+
+export interface ManualActionRow {
+  id: number
+  live_session_id: number
+  portfolio_strategy_id: number | null
+  action_type: string
+  stock_code: string | null
+  quantity: number | null
+  price: string | null
+  cash_delta: string | null
+  result: string
+  reason: string | null
+  created_at: string | null
+}
+
+/** I1 人工操作审计（补单/平仓/改账，含被闸门拦下的尝试）。 */
+export async function getManualActions(sessionId: number, limit = 100) {
+  const res = await api.get<ApiResponse<{ actions: ManualActionRow[] }>>(
+    `/live/sessions/${sessionId}/manual/actions`, { params: { limit } })
+  return res.data.data
+}
+
 /** G4：盘前效果统计（只读，按日/周）。 */
 export interface LivePreOpenBucket {
   bucket: string

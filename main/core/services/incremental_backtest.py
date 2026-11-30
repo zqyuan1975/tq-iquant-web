@@ -2296,6 +2296,13 @@ def _record_scheduler_failure(db: Session, session_id: int, ps_id: int,
             pass
 
 
+# 调度失败重试策略（2026-11-30 体检）：同一 (会话, 组合, 日期) 当日最多尝试
+# _MAX_DAILY_ATTEMPTS 次，失败后按 _BACKOFF_SECONDS 递增退避。此前无上限无退避，
+# TQ 断链时一夜刷 610 条 ERROR 堆栈（logs/core.log 已 7.4MB）。
+_MAX_DAILY_ATTEMPTS = 3
+_BACKOFF_SECONDS = (120.0, 600.0, 1800.0)
+
+
 class IncrementalBacktestScheduler:
     """进程内每日续跑 + 每周双跑校验（daemon 线程，60s 轮询）。
 
@@ -2318,6 +2325,12 @@ class IncrementalBacktestScheduler:
         # 失败事件去重：同一 (会话, 组合, 闸门, 日期) 只落一行（调度 60s 一轮重试，
         # 不节流会把 live_decision_events 刷屏）
         self._notified_failures: set = set()
+        # 失败退避（2026-11-30 体检）：同一 (会话, 组合, 日期) 当日最多重试
+        # _MAX_DAILY_ATTEMPTS 次，间隔按 _BACKOFF_SECONDS 递增；用尽后当日不再重试，
+        # 次日自动清零。此前失败后每 60s 无限重试，TQ 断链时一夜刷 610 条 ERROR 堆栈。
+        self._attempts: Dict[tuple, int] = {}
+        self._next_attempt_at: Dict[tuple, datetime] = {}
+        self._attempt_day: Optional[date] = None
 
     def start(self) -> None:
         with self._lock:
@@ -2345,12 +2358,44 @@ class IncrementalBacktestScheduler:
             if self._stop.wait(self._interval):
                 break
 
+    def _retry_gate(self, key: tuple, now: datetime) -> Optional[str]:
+        """当日重试闸：返回跳过原因（None=可以跑）。
+
+        当日首次失败后按 ``_BACKOFF_SECONDS`` 退避，最多 ``_MAX_DAILY_ATTEMPTS`` 次；
+        用尽后当日不再尝试（次日 ``maybe_run`` 里的日期轮转会把计数清零）。
+        """
+        attempts = self._attempts.get(key, 0)
+        if attempts >= _MAX_DAILY_ATTEMPTS:
+            return "exhausted"
+        next_at = self._next_attempt_at.get(key)
+        if next_at is not None and now < next_at:
+            return "backoff"
+        return None
+
+    def _mark_failure(self, key: tuple, now: datetime) -> int:
+        """记一次失败并排下一次重试时刻，返回累计尝试次数。"""
+        attempts = self._attempts.get(key, 0) + 1
+        self._attempts[key] = attempts
+        if attempts < _MAX_DAILY_ATTEMPTS:
+            delay = _BACKOFF_SECONDS[min(attempts - 1, len(_BACKOFF_SECONDS) - 1)]
+            self._next_attempt_at[key] = now + timedelta(seconds=delay)
+        return attempts
+
+    def _reset_retry_state_if_needed(self, today: date) -> None:
+        if self._attempt_day == today:
+            return
+        self._attempt_day = today
+        self._attempts.clear()
+        self._next_attempt_at.clear()
+        self._notified_failures.clear()
+
     def maybe_run(self) -> Optional[dict]:
         cfg = self._cfg()
         if not cfg.get("enabled", True):
             return None
         now = self._now()
         today = now.date()
+        self._reset_retry_state_if_needed(today)
         daily_hm = _parse_hm(cfg.get("daily_at", "15:10"), "15:10")
         if (now.hour, now.minute) < daily_hm:
             return None
@@ -2371,11 +2416,23 @@ class IncrementalBacktestScheduler:
                 )
                 if _checkpoint_done(ckpt, today):
                     continue
+                retry_key = (link.session_id, link.portfolio_strategy_id, today)
+                gate = self._retry_gate(retry_key, now)
+                if gate == "exhausted":
+                    logger.info(
+                        "增量回测当日重试已用尽（%d 次），跳过至次日 (session %s, ps %s)",
+                        _MAX_DAILY_ATTEMPTS, link.session_id,
+                        link.portfolio_strategy_id)
+                    continue
+                if gate == "backoff":
+                    continue
                 try:
                     with tdx_priority(P2):
                         run_incremental(
                             db, link.session_id, link.portfolio_strategy_id,
                             today=today, now=now)
+                    self._attempts.pop(retry_key, None)
+                    self._next_attempt_at.pop(retry_key, None)
                 except TdxTaskBlocked:
                     # 交易时段被闸拦下：不当作失败（不落错误事件），15:15 后下轮自动重跑
                     logger.info(
@@ -2384,10 +2441,20 @@ class IncrementalBacktestScheduler:
                         link.session_id, link.portfolio_strategy_id)
                     continue
                 except Exception as exc:  # noqa: BLE001
-                    logger.exception(
-                        "增量回测失败 (session %s, ps %s)",
-                        link.session_id, link.portfolio_strategy_id)
+                    attempts = self._mark_failure(retry_key, now)
                     db.rollback()
+                    # 同键当日只在首次失败打完整堆栈，后续降 INFO（避免整夜刷 ERROR）
+                    if attempts == 1:
+                        logger.exception(
+                            "增量回测失败 (session %s, ps %s)，当日最多重试 %d 次",
+                            link.session_id, link.portfolio_strategy_id,
+                            _MAX_DAILY_ATTEMPTS)
+                    else:
+                        logger.info(
+                            "增量回测再次失败（第 %d/%d 次，%s: %s）(session %s, ps %s)",
+                            attempts, _MAX_DAILY_ATTEMPTS,
+                            type(exc).__name__, exc, link.session_id,
+                            link.portfolio_strategy_id)
                     key = (link.session_id, link.portfolio_strategy_id,
                            "incremental_backtest", today)
                     if key not in self._notified_failures:

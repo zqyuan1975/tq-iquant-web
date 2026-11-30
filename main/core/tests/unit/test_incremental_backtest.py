@@ -1359,3 +1359,43 @@ def test_scheduler_records_failure_event_once_per_day(db_session, monkeypatch):
     assert rows[0].layer == "live_gate"
     assert rows[0].live_session_id == sess_id
     assert "boom" in (rows[0].message or "")
+
+
+def test_scheduler_retry_backoff_and_daily_attempt_cap(db_session, monkeypatch):
+    """失败按指数退避重试，退避期内不跑，当日最多 3 次后停止（次日才重置）。"""
+    sess, ps, link = _seed_live_link(db_session)
+    link.seam_date = date(2026, 1, 5)
+    db_session.commit()
+
+    calls = {"n": 0}
+
+    def _boom(*args, **kwargs):
+        calls["n"] += 1
+        raise RuntimeError("boom")
+
+    monkeypatch.setattr(ib, "run_incremental", _boom)
+    clock = {"now": datetime(2026, 1, 6, 15, 30)}
+    sched = ib.IncrementalBacktestScheduler(
+        cfg_provider=lambda: {"enabled": True, "daily_at": "15:10"},
+        session_factory=lambda: db_session,
+        now_fn=lambda: clock["now"],
+    )
+
+    sched.maybe_run()                      # 第 1 次失败
+    assert calls["n"] == 1
+    sched.maybe_run()                      # 退避窗口内 → 跳过
+    assert calls["n"] == 1
+    clock["now"] += timedelta(seconds=121)
+    sched.maybe_run()                      # 第 2 次
+    assert calls["n"] == 2
+    clock["now"] += timedelta(seconds=601)
+    sched.maybe_run()                      # 第 3 次
+    assert calls["n"] == 3
+    clock["now"] += timedelta(seconds=7200)
+    sched.maybe_run()                      # 当日用尽 → 不再调用
+    assert calls["n"] == 3
+
+    clock["now"] = datetime(2026, 1, 7, 15, 30)   # 次日重置
+    sched.maybe_run()
+    assert calls["n"] == 4
+

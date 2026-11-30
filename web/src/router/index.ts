@@ -23,6 +23,13 @@ const router = createRouter({
     { path: '/guide', name: 'guide', component: () => import('../views/Guide.vue') },
     { path: '/chan-review', name: 'chan-review', component: () => import('../views/ChanReview.vue') },
     { path: '/chan-live', name: 'chan-live', component: () => import('../views/ChanLive.vue') },
+    // 兜底：未知路径不再渲染空白内容区（后端 SPA 回退会把 index.html 发回来，
+    // 没有这条则 router-view 为空，只看到侧栏）。放最后，具名路由优先匹配。
+    {
+      path: '/:pathMatch(.*)*',
+      name: 'not-found',
+      component: () => import('../views/NotFound.vue'),
+    },
   ],
 })
 

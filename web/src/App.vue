@@ -14,7 +14,7 @@ const titles: Record<string, string> = {
   'backtest': '回测管理', 'backtest-analysis': '回归验证', 'incremental': '增量回测', 'live': '实盘交易',
   'health': '健康总览', 'system': '系统配置', 'events': '关键事件检索', 'troubleshooting': '故障向导',
   'cash-outlets': '现金管理', 'guide': '使用说明', 'corporate-action': '公司行为',
-  'chan-review': '缠论投研', 'chan-live': '缠论实盘',
+  'chan-review': '缠论投研', 'chan-live': '缠论实盘', 'not-found': '页面不存在',
 }
 
 interface NavEntry { to: string; label: string; icon: string }

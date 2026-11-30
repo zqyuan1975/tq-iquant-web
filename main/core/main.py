@@ -6,6 +6,7 @@ import logging
 import os
 
 from core.db import init_db, SessionLocal
+from core.config import load_config
 from core.version import APP_VERSION
 from core.api.stock_pools import router as stock_pools_router
 from core.api.corporate_actions import router as corporate_actions_router
@@ -242,8 +243,9 @@ async def lifespan(app: FastAPI):
         except Exception:  # noqa: BLE001 — 归档调度失败不得阻断交易主服务
             logger.exception("决策事件归档调度启动失败（主服务继续运行）")
             archive_scheduler = None
-    # 投资看板自动刷新（daemon 线程，交易日 09:05/16:00 各刷新一次行业 + 成分股）：
-    # 只写 board_* 表，不碰实盘取数/下单/风控/回测主链；时点与开关见 config。
+    # 投资看板自动刷新（daemon 线程，时点见 config.investment_board.auto_refresh：
+    # 现网默认日线 09:05/16:10、30m 11:35/16:10）：只写 board_* 表，不碰实盘取数/
+    # 下单/风控/回测主链；时点与开关见 config（日志按实际配置打印，避免文案漂移）。
     board_scheduler = None
     if os.environ.get("TQ_BOARD_AUTO_REFRESH_DISABLED") == "1":
         logger.info("投资看板自动刷新调度已禁用（TQ_BOARD_AUTO_REFRESH_DISABLED=1）")
@@ -251,8 +253,19 @@ async def lifespan(app: FastAPI):
         try:
             board_scheduler = BoardAutoRefreshScheduler()
             board_scheduler.start()
+            _board_times = ", ".join(
+                str(x) for x in (
+                    load_config().get("investment_board", {})
+                    .get("auto_refresh", {}) or {}
+                ).get("times", []) or []) or "配置未设置"
+            _board_times_30m = ", ".join(
+                str(x) for x in (
+                    load_config().get("investment_board", {})
+                    .get("auto_refresh", {}) or {}
+                ).get("times_30m", []) or []) or "配置未设置"
             logger.info("投资看板自动刷新调度已启动"
-                        "（进程内，交易日日线 09:05/16:00、30m 11:35/16:00）")
+                        "（进程内，交易日日线 %s、30m %s）",
+                        _board_times, _board_times_30m)
         except Exception:  # noqa: BLE001 — 调度失败不得阻断交易主服务
             logger.exception("投资看板自动刷新调度启动失败（主服务继续运行）")
             board_scheduler = None
@@ -471,7 +484,11 @@ import sys as _sys
 
 class SPAStaticFiles(StaticFiles):
     """SPA 前端托管：未知前端路由（如 /dashboard）回退 index.html，
-    浏览器直接刷新不再返回 {"detail":"Not Found"}；/api 未知路径仍返回 JSON 404。"""
+    浏览器直接刷新不再返回 {"detail":"Not Found"}。
+
+    ``/api`` 未知路径不在此类处理：由上游 ``api_not_found`` catch-all 统一返回
+    404 envelope（本类只兜 GET，未知 POST 会被 StaticFiles 判成 405）。
+    """
 
     async def get_response(self, path: str, scope):
         # Windows 下 Starlette 会把路径分隔符转成反斜杠 → 归一化后再判断
@@ -495,6 +512,27 @@ class SPAStaticFiles(StaticFiles):
 
 def _is_frozen() -> bool:
     return hasattr(_sys, 'frozen') or (_sys.argv[0] and _sys.argv[0].endswith('.exe'))
+
+
+# 未注册的 /api 路径统一返回 404 envelope。
+# 为什么不放在 SPAStaticFiles 里：静态托管的 mount("/") 只对 GET 生效，未知路径的
+# POST/PUT/DELETE 会被 StaticFiles 以「方法不允许」405 拒绝——把「接口不存在」
+# 伪装成「方法不对」（2026-11-30 体检：缺失的 /api/chan/auto-trade/toggle 正是被
+# 兜成 405，排障走错方向）；GET 分支虽然 404，但 body 为空、不是统一 envelope。
+# 该 catch-all 注册在全部业务路由之后、静态 mount 之前，只吃掉没人认领的 /api/*。
+@app.api_route(
+    "/api/{path:path}",
+    methods=["GET", "POST", "PUT", "DELETE", "PATCH", "HEAD", "OPTIONS"],
+    include_in_schema=False,
+)
+async def api_not_found(path: str):
+    from core.api.response import err as _err
+
+    return JSONResponse(
+        status_code=404,
+        content=_err(404, f"接口不存在：/api/{path}"),
+    )
+
 
 if _is_frozen():
     _base = _Path(_sys.argv[0]).resolve().parent

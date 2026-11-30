@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 
 // 会话 CRUD/启停 + 工作台历史查询 + 组合选单全走 ../api 客户端（import 的即 mock 的 vi.fn）
-const { mockGetLiveSessions, mockCreateLiveSession, mockStartLiveSession, mockStopLiveSession, mockGetLiveChannel, mockTestLiveChannel, mockGetLiveSession, mockGetWatchdogStatus, mockGetLiveAccountPreview, mockResetLiveBaseline, mockGetLiveParamsDrift, mockGetLiveCashFlows, mockCreateLiveCashFlow, mockGetLiveDataHealth, mockGetLivePositionScopes, mockSetLivePositionScope, mockAdjustLivePosition, mockGetLiveReconciliationDiffs, mockResolveLiveReconciliationDiff } = vi.hoisted(() => ({
+const { mockGetLiveSessions, mockCreateLiveSession, mockStartLiveSession, mockStopLiveSession, mockGetLiveChannel, mockTestLiveChannel, mockGetLiveSession, mockGetWatchdogStatus, mockGetLiveAccountPreview, mockResetLiveBaseline, mockGetLiveParamsDrift, mockGetLiveCashFlows, mockCreateLiveCashFlow, mockGetLiveDataHealth, mockGetLivePositionScopes, mockSetLivePositionScope, mockAdjustLivePosition, mockGetLiveReconciliationDiffs, mockResolveLiveReconciliationDiff, mockGetEmergencyState, mockPauseAllSessions, mockResumeAllSessions, mockSubmitManualOrder, mockGetManualActions } = vi.hoisted(() => ({
   mockGetLiveSessions: vi.fn(),
   mockCreateLiveSession: vi.fn(),
   mockStartLiveSession: vi.fn(),
@@ -22,6 +22,11 @@ const { mockGetLiveSessions, mockCreateLiveSession, mockStartLiveSession, mockSt
   mockAdjustLivePosition: vi.fn(),
   mockGetLiveReconciliationDiffs: vi.fn(),
   mockResolveLiveReconciliationDiff: vi.fn(),
+  mockGetEmergencyState: vi.fn(),
+  mockPauseAllSessions: vi.fn(),
+  mockResumeAllSessions: vi.fn(),
+  mockSubmitManualOrder: vi.fn(),
+  mockGetManualActions: vi.fn(),
 }))
 vi.mock('../api', () => ({
   getLiveSessions: mockGetLiveSessions,
@@ -42,6 +47,14 @@ vi.mock('../api', () => ({
   adjustLivePosition: mockAdjustLivePosition,
   getLiveReconciliationDiffs: mockGetLiveReconciliationDiffs,
   resolveLiveReconciliationDiff: mockResolveLiveReconciliationDiff,
+  getEmergencyState: mockGetEmergencyState,
+  pauseAllSessions: mockPauseAllSessions,
+  resumeAllSessions: mockResumeAllSessions,
+  submitManualOrder: mockSubmitManualOrder,
+  submitManualTrade: vi.fn(),
+  manualClosePosition: vi.fn(),
+  adjustLiveCash: vi.fn(),
+  getManualActions: mockGetManualActions,
   getLivePositions: vi.fn(),
   getLiveOrders: vi.fn(),
   getLiveTrades: vi.fn(),
@@ -2481,6 +2494,79 @@ describe('LiveSessions — warnings 与恢复事件（P2/P3）', () => {
 })
 
 // ---- 任务三：运维端点入口（手工改账 / 差异核销）----
+describe('LiveSessions — 实盘应急与人工操作入口（2026-11-30 体检补齐）', () => {
+  const running = {
+    id: 3, name: '实盘A', mode: 'live', engine: 'tdx', execution_mode: 'manual',
+    status: 'running', started_at: '2026-11-30T09:00:00', stopped_at: null,
+    portfolio_ids: [1],
+  }
+
+  beforeEach(() => {
+    ;(getLiveSessions as any).mockResolvedValue([running])
+    ;(getPortfolios as any).mockResolvedValue([
+      { id: 1, name: '组合A', strategies: [{ id: 11 }] },
+    ])
+    ;(getFormulas as any).mockResolvedValue([])
+    ;(mockGetEmergencyState as any).mockResolvedValue({
+      halt_new_positions: false, reason: null, operator: null, updated_at: null,
+    })
+    ;(mockGetManualActions as any).mockResolvedValue({ actions: [] })
+  })
+
+  it('全局暂停/恢复：按钮调对应接口并同步徽标', async () => {
+    ;(mockPauseAllSessions as any).mockResolvedValue({
+      halt_new_positions: true, reason: '前端手动暂停', operator: null, updated_at: null,
+    })
+    ;(mockResumeAllSessions as any).mockResolvedValue({
+      halt_new_positions: false, reason: '前端手动恢复', operator: null, updated_at: null,
+    })
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+
+    const w = mount(LiveSessions)
+    await flushPromises()
+    expect(w.find('[data-test="global-halt-badge"]').text()).toContain('新开仓正常')
+
+    await w.find('[data-test="pause-all"]').trigger('click')
+    await flushPromises()
+    expect(mockPauseAllSessions).toHaveBeenCalled()
+    expect(w.find('[data-test="global-halt-badge"]').text()).toContain('新开仓已暂停')
+
+    await w.find('[data-test="resume-all"]').trigger('click')
+    await flushPromises()
+    expect(mockResumeAllSessions).toHaveBeenCalled()
+    expect(w.find('[data-test="global-halt-badge"]').text()).toContain('新开仓正常')
+  })
+
+  it('人工操作页签：补单表单提交调 manual/orders 并刷新台账', async () => {
+    ;(mockSubmitManualOrder as any).mockResolvedValue({ ok: true })
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    // 切到「人工操作」页签
+    const tabBtn = w.findAll('button').find((b) => b.text() === '人工操作')
+    expect(tabBtn).toBeTruthy()
+    await tabBtn!.trigger('click')
+    await flushPromises()
+    expect(w.find('[data-test="manual-panel"]').exists()).toBe(true)
+
+    await w.find('[data-test="manual-kind-order"]').trigger('click')
+    const inputs = w.find('[data-test="manual-panel"]').findAll('input')
+    // 组合 ID / 子策略 ID / 代码 / 价格 / 数量 / 备注
+    await inputs[0].setValue('1')
+    await inputs[2].setValue('600000.SH')
+    await inputs[3].setValue('10.5')
+    await inputs[4].setValue('100')
+    await w.find('[data-test="manual-submit"]').trigger('click')
+    await flushPromises()
+
+    expect(mockSubmitManualOrder).toHaveBeenCalledWith(3, expect.objectContaining({
+      portfolio_strategy_id: 1, stock_code: '600000.SH', trade_type: 'BUY', quantity: 100,
+    }))
+  })
+})
+
 describe('LiveSessions — 运维入口（二次确认 + 结果反馈）', () => {
   const stoppedWithPortfolio = {
     id: 8, name: '模拟盘B', mode: 'simulation', status: 'stopped',

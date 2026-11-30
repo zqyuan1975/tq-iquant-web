@@ -19,6 +19,9 @@ import {
   getLiveOrders, getLiveTrades, getLivePositions, getLiveDecisions, getLiveSignals, getPortfolios,
   getLivePositionScopes, setLivePositionScope,
   adjustLivePosition, getLiveReconciliationDiffs, resolveLiveReconciliationDiff,
+  getEmergencyState, pauseAllSessions, resumeAllSessions, type EmergencyState,
+  submitManualOrder, submitManualTrade, manualClosePosition, adjustLiveCash,
+  getManualActions, type ManualActionRow, type CashFlowType,
   type ReconciliationDiffItem,
   ackLiveDecision, previewLiveDecisionBatch, batchAckLiveDecisions,
   type DecisionBatchFilters, type DecisionBatchPreview,
@@ -494,12 +497,12 @@ function snapshotHint(engine: string | null | undefined): string {
   }
   return '后台每 60s 采集一次，无需打开下单窗口'
 }
-type WbTab = 'positions' | 'orders' | 'approvals' | 'trades' | 'decisions' | 'signals' | 'gate' | 'diffs' | 'pending'
+type WbTab = 'positions' | 'orders' | 'approvals' | 'trades' | 'decisions' | 'signals' | 'gate' | 'diffs' | 'pending' | 'manual'
 const wbTab = ref<WbTab>('positions')
 let initialTabFromQuery = false
 const TAB_LABEL: Record<WbTab, string> = {
   positions: '持仓', orders: '委托', approvals: '待审批', trades: '成交', decisions: '决策/拦截',
-  signals: '预警信号', gate: '门控快照', diffs: '差异核销', pending: '待生效',
+  signals: '预警信号', gate: '门控快照', diffs: '差异核销', pending: '待生效', manual: '人工操作',
 }
 
 import { listPendingChanges, discardPendingChange,
@@ -695,6 +698,7 @@ if (tab === 'pending') loadPendingChanges()
   if (tab === 'decisions') void reloadDecisions()
   if (tab === 'gate') void reloadGateSnapshots()
   if (tab === 'diffs') void loadDiffs()
+  if (tab === 'manual') void loadManualActions()
 }
 
 // ---- E2：每日市场门控快照（每组合每日一条，工作台回看门控判定依据）----
@@ -1341,12 +1345,13 @@ async function load() {
     initialTabFromQuery = true
     const q = new URLSearchParams(window.location.search).get('tab')
     const validTabs: WbTab[] = ['positions', 'decisions', 'orders',
-                               'approvals', 'trades', 'gate', 'signals', 'diffs']
+                               'approvals', 'trades', 'gate', 'signals', 'diffs', 'manual']
     if (q && (validTabs as string[]).includes(q)) {
       wbTab.value = q as WbTab
       if (q === 'decisions') void reloadDecisions()
       if (q === 'gate') void reloadGateSnapshots()
       if (q === 'diffs') void loadDiffs()
+      if (q === 'manual') void loadManualActions()
     }
   }
   runningEngine.value = (target?.engine as LiveEngineKey) || null
@@ -1789,6 +1794,148 @@ function scopeCellTitle(code: string): string {
 
 // ---- 运维操作：手工改账 / 差异核销（二次确认 + 后端审计）----
 const opsFeedback = ref<{ ok: boolean; text: string } | null>(null)
+
+// ---- M2 全局暂停 / 恢复（2026-11-30 体检补齐入口）----
+// 暂停只挡新开仓；卖出、止损、风控、成交回填照常（后端 set_global_halt 语义）。
+const emergency = ref<EmergencyState | null>(null)
+const emergencyBusy = ref(false)
+async function loadEmergency() {
+  try { emergency.value = await getEmergencyState() }
+  catch { emergency.value = null }
+}
+async function toggleGlobalHalt(halt: boolean) {
+  if (halt && !window.confirm(
+    '暂停后所有运行中会话不再开新仓（买入）。\n卖出、止损、风控熔断、成交回填照常执行。\n确认暂停全部新开仓？')) return
+  emergencyBusy.value = true
+  try {
+    emergency.value = halt
+      ? await pauseAllSessions('前端手动暂停')
+      : await resumeAllSessions('前端手动恢复')
+    opsFeedback.value = { ok: true, text: halt ? '已暂停全部新开仓' : '已解除全局暂停' }
+  } catch (e: any) {
+    opsFeedback.value = {
+      ok: false,
+      text: (halt ? '暂停' : '恢复') + '失败：'
+        + (e?.response?.data?.message || e?.message || '未知错误'),
+    }
+  } finally {
+    emergencyBusy.value = false
+  }
+}
+
+// ---- I1/I4 人工操作（补单 / 补成交 / 平仓 / 现金改账）+ 审计台账 ----
+type ManualKind = 'order' | 'trade' | 'close' | 'cash'
+const manualKind = ref<ManualKind>('order')
+const MANUAL_KIND_LABEL: Record<ManualKind, string> = {
+  order: '人工补单', trade: '补录成交', close: '人工平仓', cash: '现金改账',
+}
+const MANUAL_KINDS = (Object.keys(MANUAL_KIND_LABEL) as ManualKind[]).map(
+  (k) => ({ key: k, label: MANUAL_KIND_LABEL[k] }))
+const manualForm = ref({
+  portfolio_strategy_id: '' as number | string,
+  strategy_id: '' as number | string,
+  stock_code: '',
+  trade_type: 'BUY' as 'BUY' | 'SELL',
+  quantity: '' as number | string,
+  price: '' as number | string,
+  commission: '' as number | string,
+  flow_type: 'deposit' as CashFlowType,
+  amount: '' as number | string,
+  flow_date: '',
+  note: '',
+})
+const manualBusy = ref(false)
+const manualError = ref('')
+const manualRows = ref<ManualActionRow[]>([])
+const manualLoading = ref(false)
+
+async function loadManualActions() {
+  const id = watchedSessionId.value
+  if (id === null) { manualRows.value = []; return }
+  manualLoading.value = true
+  try { manualRows.value = (await getManualActions(id, 100)).actions || [] }
+  catch (e: any) {
+    manualError.value = '人工操作台账加载失败：' + (e?.response?.data?.message || e?.message || '未知错误')
+  } finally { manualLoading.value = false }
+}
+
+function resetManualForm() {
+  manualForm.value = {
+    portfolio_strategy_id: '', strategy_id: '', stock_code: '', trade_type: 'BUY',
+    quantity: '', price: '', commission: '', flow_type: 'deposit', amount: '',
+    flow_date: '', note: '',
+  }
+  manualError.value = ''
+}
+
+/** 提交前按动作分别校验（金额/数量/代码），再做一次确认，避免误写真实账本。 */
+async function submitManual() {
+  const id = watchedSessionId.value
+  if (id === null) { manualError.value = '请先在「持仓」页签聚焦一个运行中会话'; return }
+  const f = manualForm.value
+  manualError.value = ''
+  const pid = Number(f.portfolio_strategy_id)
+  if (!Number.isInteger(pid) || pid <= 0) { manualError.value = '组合策略 ID 必填'; return }
+
+  let confirmText = ''
+  let run: () => Promise<unknown>
+  if (manualKind.value === 'cash') {
+    const amount = Number(f.amount)
+    if (!Number.isFinite(amount) || amount === 0) { manualError.value = '金额须为非零数值（入金正数 / 出金负数）'; return }
+    confirmText = `确认在会话 #${id} 组合 ${pid} 登记现金流 ${f.flow_type} ${amount}？`
+    run = () => adjustLiveCash(id, {
+      portfolio_strategy_id: pid, flow_type: f.flow_type, amount,
+      ...(f.flow_date ? { flow_date: f.flow_date } : {}),
+      ...(f.note ? { note: f.note } : {}),
+    })
+  } else {
+    const code = String(f.stock_code || '').trim().toUpperCase()
+    if (!code) { manualError.value = '股票代码不能为空'; return }
+    const qty = Number(f.quantity)
+    if (!Number.isInteger(qty) || qty <= 0) { manualError.value = '数量须为正整数'; return }
+    const price = f.price === '' ? undefined : Number(f.price)
+    if (price !== undefined && !(price > 0)) { manualError.value = '价格须为正数'; return }
+    confirmText = `确认在会话 #${id} 组合 ${pid} ${MANUAL_KIND_LABEL[manualKind.value]}：${code} `
+      + `${f.trade_type} ${qty} 股${price ? ' @ ' + price : ''}？`
+    if (manualKind.value === 'order') {
+      if (f.trade_type !== 'BUY') { manualError.value = '人工补单只支持买入（卖出请用「人工平仓」或补录成交）'; return }
+      run = () => submitManualOrder(id, {
+        portfolio_strategy_id: pid, stock_code: code, trade_type: 'BUY', quantity: qty,
+        ...(price !== undefined ? { price } : {}),
+        ...(f.strategy_id ? { strategy_id: Number(f.strategy_id) } : {}),
+        ...(f.note ? { note: f.note } : {}),
+      })
+    } else if (manualKind.value === 'trade') {
+      run = () => submitManualTrade(id, {
+        portfolio_strategy_id: pid, stock_code: code, trade_type: f.trade_type, quantity: qty,
+        ...(price !== undefined ? { price } : {}),
+        ...(f.strategy_id ? { strategy_id: Number(f.strategy_id) } : {}),
+        ...(f.commission !== '' ? { commission: Number(f.commission) } : {}),
+        ...(f.note ? { note: f.note } : {}),
+      })
+    } else {
+      run = () => manualClosePosition(id, {
+        portfolio_strategy_id: pid, stock_code: code,
+        ...(price !== undefined ? { price } : {}),
+        ...(f.strategy_id ? { strategy_id: Number(f.strategy_id) } : {}),
+        ...(f.note ? { note: f.note } : {}),
+      })
+    }
+  }
+  if (!window.confirm(confirmText + '\n\n该操作直接写实盘账本并留审计，确认执行？')) return
+  manualBusy.value = true
+  try {
+    await run()
+    opsFeedback.value = { ok: true, text: `${MANUAL_KIND_LABEL[manualKind.value]}已提交（会话 #${id}）` }
+    resetManualForm()
+    await loadManualActions()
+  } catch (e: any) {
+    manualError.value = e?.response?.data?.message || e?.message || '人工操作失败'
+  } finally {
+    manualBusy.value = false
+  }
+}
+
 
 // 手工持仓改账（I1，仅停止的会话）：停止态会话不在运行工作台焦点里，
 // 因此弹窗内单独选会话（默认当前会话若已停止，否则第一个停止会话）。
@@ -2252,6 +2399,7 @@ async function testChannel() {
 
 onMounted(() => {
   load()
+  loadEmergency()
   // 通道在线态 15s 轮询（与决策流 SSE 互补：SSE 掉线时仍能看到状态）；
   // 同时刷新 nowTick，使「重置资金基准」在跨过 15:00 后自动解禁。
   bridgeTimer = setInterval(() => {
@@ -2445,6 +2593,29 @@ onUnmounted(() => {
     >{{ channelTestMsg.text }}</span>
     <span class="channel-hint">自动模式可在「新建实盘」时另选引擎；默认引擎在 系统配置 → 通达信 TQ 通道 修改</span>
     <span class="channel-hint">支持跨引擎多会话并行（不同账户）；同一引擎类型同时仅一个会话；同一实盘账户跨引擎也仅一个会话；同时运行键鼠通道（通达信/同花顺）需二次确认风险</span>
+    <!-- M2 全局暂停/恢复（新开仓闸）：暂停只挡买入，卖出/止损/风控/回填照常 -->
+    <span
+      class="badge"
+      :class="emergency?.halt_new_positions ? 'badge-red' : 'badge-gray'"
+      :title="emergency?.halt_new_positions
+        ? `已暂停新开仓（${emergency.reason || '未填原因'}，${emergency.operator || '未填操作人'}）`
+        : '当前允许新开仓'"
+      data-test="global-halt-badge"
+    >{{ emergency?.halt_new_positions ? '新开仓已暂停' : '新开仓正常' }}</span>
+    <button
+      v-if="!emergency?.halt_new_positions"
+      class="btn btn-sm" :disabled="emergencyBusy"
+      data-test="pause-all"
+      title="暂停全部运行中会话的新开仓（买入）；卖出/止损/风控/成交回填不受影响"
+      @click="toggleGlobalHalt(true)"
+    >{{ emergencyBusy ? '处理中…' : '暂停新开仓' }}</button>
+    <button
+      v-else
+      class="btn btn-sm" :disabled="emergencyBusy"
+      data-test="resume-all"
+      title="解除全局暂停，恢复新开仓"
+      @click="toggleGlobalHalt(false)"
+    >{{ emergencyBusy ? '处理中…' : '恢复新开仓' }}</button>
     <router-link to="/system" style="margin-left:auto;font-size:13px">通道配置 →</router-link>
   </div>
 
@@ -3234,6 +3405,131 @@ onUnmounted(() => {
           </tr>
         </tbody>
       </table>
+    </div>
+
+    <!-- I1/I4 人工操作（补单 / 补成交 / 平仓 / 现金改账）：全部走既有提交链并写审计 -->
+    <div v-if="wbTab === 'manual'" data-test="manual-panel">
+      <p class="form-hint" style="margin:0 0 10px">
+        目标会话：<b>{{ watchedSessionId === null ? '未聚焦' : '#' + watchedSessionId }}</b>
+        （先到「持仓」页签切到运行中会话）。
+        补单走与策略单完全相同的提交链（闸门/资金/T+1 生效，仅 execution_mode=manual 可用）；
+        补录成交是「柜台已成交」的事后入账（不经桥、不做闸门检查）；
+        人工平仓按虚拟持仓全额卖出；现金改账登记外部现金流（入金正数 / 出金负数）。
+      </p>
+      <div class="card" style="padding:12px;margin-bottom:12px">
+        <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
+          <button
+            v-for="k in MANUAL_KINDS" :key="k.key"
+            class="btn btn-sm" :class="manualKind === k.key ? 'btn-primary' : ''"
+            :data-test="'manual-kind-' + k.key"
+            @click="manualKind = k.key"
+          >{{ k.label }}</button>
+        </div>
+        <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:0 14px">
+          <label class="field">
+            <span>组合策略 ID</span>
+            <input v-model="manualForm.portfolio_strategy_id" type="number" min="1"
+                   placeholder="必填，见上方组合策略 chip">
+          </label>
+          <label v-if="manualKind !== 'cash'" class="field">
+            <span>子策略 ID</span>
+            <input v-model="manualForm.strategy_id" type="number" min="1" placeholder="可选">
+          </label>
+          <template v-if="manualKind === 'cash'">
+            <label class="field">
+              <span>现金流类型</span>
+              <select v-model="manualForm.flow_type">
+                <option value="deposit">deposit 入金</option>
+                <option value="withdraw">withdraw 出金</option>
+                <option value="dividend">dividend 分红</option>
+                <option value="other">other 其他</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>金额（有符号）</span>
+              <input v-model="manualForm.amount" type="number" step="0.01"
+                     placeholder="入金正数 / 出金负数">
+            </label>
+            <label class="field">
+              <span>发生日期</span>
+              <input v-model="manualForm.flow_date" type="date" placeholder="可选，默认今天">
+            </label>
+          </template>
+          <template v-else>
+            <label class="field">
+              <span>股票代码</span>
+              <input v-model="manualForm.stock_code" placeholder="如 600000.SH">
+            </label>
+            <label v-if="manualKind !== 'close'" class="field">
+              <span>方向</span>
+              <select v-model="manualForm.trade_type" :disabled="manualKind === 'order'">
+                <option value="BUY">BUY 买入</option>
+                <option value="SELL">SELL 卖出</option>
+              </select>
+            </label>
+            <label class="field">
+              <span>{{ manualKind === 'close' ? '参考价（可选）' : '委托/成交价' }}</span>
+              <input v-model="manualForm.price" type="number" step="0.001">
+            </label>
+            <label v-if="manualKind !== 'close'" class="field">
+              <span>数量（股）</span>
+              <input v-model="manualForm.quantity" type="number" min="1">
+            </label>
+            <label v-if="manualKind === 'trade'" class="field">
+              <span>手续费（可选）</span>
+              <input v-model="manualForm.commission" type="number" step="0.01">
+            </label>
+          </template>
+          <label class="field" style="grid-column:1/-1">
+            <span>备注</span>
+            <input v-model="manualForm.note" placeholder="写入审计，建议写清来源（电话/其他终端）">
+          </label>
+        </div>
+        <p v-if="manualError" style="color:var(--red);font-size:12px;margin:8px 0 0">{{ manualError }}</p>
+        <div style="display:flex;gap:8px;margin-top:10px">
+          <button class="btn btn-sm btn-primary" :disabled="manualBusy || watchedSessionId === null"
+                  data-test="manual-submit" @click="submitManual">
+            {{ manualBusy ? '提交中…' : '提交' + MANUAL_KIND_LABEL[manualKind] }}
+          </button>
+          <button class="btn btn-sm" @click="resetManualForm">清空</button>
+        </div>
+      </div>
+
+      <div class="table-wrap">
+        <div style="display:flex;gap:10px;align-items:center;margin-bottom:8px">
+          <button class="btn btn-sm" :disabled="manualLoading || watchedSessionId === null"
+                  @click="loadManualActions">
+            {{ manualLoading ? '加载中…' : '↻ 刷新台账' }}
+          </button>
+          <span style="font-size:12px;color:var(--ink-soft)">人工操作审计（含被闸门拦下的尝试，倒序 100 条）</span>
+        </div>
+        <table>
+          <thead><tr>
+            <th>#</th><th>时间</th><th>动作</th><th>组合</th><th>代码</th>
+            <th>数量</th><th>价格</th><th>现金变动</th><th>结果</th><th>说明</th>
+          </tr></thead>
+          <tbody>
+            <tr v-for="r in manualRows" :key="r.id">
+              <td>{{ r.id }}</td>
+              <td>{{ r.created_at || '—' }}</td>
+              <td>{{ r.action_type }}</td>
+              <td>{{ r.portfolio_strategy_id ?? '—' }}</td>
+              <td>{{ r.stock_code || '—' }}</td>
+              <td>{{ r.quantity ?? '—' }}</td>
+              <td>{{ r.price ?? '—' }}</td>
+              <td>{{ r.cash_delta ?? '—' }}</td>
+              <td>
+                <span class="badge"
+                      :class="r.result === 'applied' ? 'badge-green' : 'badge-orange'">{{ r.result }}</span>
+              </td>
+              <td style="max-width:320px;white-space:normal">{{ r.reason || '—' }}</td>
+            </tr>
+            <tr v-if="!manualRows.length">
+              <td colspan="10" style="color:var(--ink-soft)">暂无人工操作记录</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
     </div>
 
     <!-- D3 风控参数待生效队列（2026-11-28 前端接通） -->
