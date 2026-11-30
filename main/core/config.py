@@ -637,6 +637,11 @@ def _defaults() -> dict:
             # 威科夫背景验证窗口（交易日）：与回测 backtest_engine.wyckoff_window 同口径，
             # 窗口内出现过即计分；传 1 回严格同 bar。
             "wyckoff_window": 5,
+            # 持仓期止盈/止损判定价口径：True（默认）＝只用已闭合的 30 分钟根与日线，
+            # 成型根一律丢弃（与盘中入场 include_forming=False 同口径，回测可复现）；
+            # 成型根若穿越阈值只记「成型根告警」，不生成命令单、不下单。
+            # False＝旧行为（判定价含当日成型日线/未收盘 30 分钟根）。
+            "holdings_closed_bar_only": True,
             "default_engine": "tdx_tq",
             "execution_mode": "live",         # 缠论实盘初始默认：通达信 TQ 真实下单（人工确认队列前置）
             "order_timeout_seconds": 180,     # submitted 超时撤单阈值（与主链同默认）

@@ -11,14 +11,34 @@ filled_price，同时复用平台 FileHandoff 落一条执行回执（session_id
 from __future__ import annotations
 
 import json
+import logging
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional
 
 from .chan_engine_runner import run_holdings
 from .adapter import D
 
+logger = logging.getLogger("core.chan.holdings")
+
 # 独立线专用 session，避免与主链 FileHandoff 目录串线
 _HANDOFF_SESSION = 900001
+
+# 成型根告警节流：同一标的、同一档次（止损类别/止盈动作）当日只提醒一次。
+_forming_seen_day: Optional[str] = None
+_forming_seen: set = set()
+
+
+def _forming_alert_is_new(day: date, code: str, level: str) -> bool:
+    """成型根告警节流：同 code 同档次当日不重复刷（进程内去重）。"""
+    global _forming_seen_day, _forming_seen
+    key = str(day)
+    if _forming_seen_day != key:
+        _forming_seen_day, _forming_seen = key, set()
+    sig = f"{str(code).zfill(6)}|{level}"
+    if sig in _forming_seen:
+        return False
+    _forming_seen.add(sig)
+    return True
 
 
 def _as_date(value: Any) -> date:
@@ -172,6 +192,10 @@ def auto_take_profit_sheets(db, asof: Optional[str] = None,
       - 止损（无条件执行铁律）→ CLOSE/SL 全清（仍需人工确认，零延迟草稿）
       - 警惕（caution）不自动生成——属观察提示，人工裁量
 
+    成型根（``row.forming``）：判定价默认只用已闭合根（config
+    ``chan.holdings_closed_bar_only``），成型根穿越阈值只产「成型根告警」事件
+    （同 code 同档次当日节流一次），**不生成命令单、不下单**。
+
     份额基准 = 原建仓股数（orig_quantity），整手向下取整、夹 ≤ 当前净持仓；
     tp_stage 推进由已成交 TP1/TP2/TAIL 回执驱动（_positions_from_filled 读取），
     未完结单去重防重。止损/减仓豁免三步法闸与买入时段闸（纪律口径一致）。
@@ -182,7 +206,8 @@ def auto_take_profit_sheets(db, asof: Optional[str] = None,
     day = _as_date(asof) if asof else date.today()
     positions = _positions_from_filled(db, day)
     if not positions:
-        return {"ok": True, "asof": str(day), "created": [], "checked": 0}
+        return {"ok": True, "asof": str(day), "created": [], "checked": 0,
+                "forming_alerts": []}
     result = run_holdings(positions, asof=str(day))
     rows = result.get("rows") or []
     tp = D._cfg.get("take_profit") or {}
@@ -190,13 +215,27 @@ def auto_take_profit_sheets(db, asof: Optional[str] = None,
     f2 = float(tp.get("second_fraction") or 0.3)
     total_asset = _account_total_asset()
     now_str = now_iso or now_shanghai().isoformat()
-    created, skipped = [], []
+    created, skipped, forming_alerts = [], [], []
     for row in rows:
         code = str(row.get("code") or "").zfill(6)
         signal = str(row.get("signal") or "")
         action = str(row.get("action") or "")
         net = int(row.get("quantity") or 0)
         orig = int(row.get("orig_quantity") or net)
+        if row.get("forming"):
+            # 成型根只提醒：绝不生成命令单（同 code 同档次当日节流一次）
+            level = str(row.get("level") or "成型根")
+            if not _forming_alert_is_new(day, code, level):
+                continue
+            forming_alerts.append({
+                "code": code, "name": row.get("name"), "level": level,
+                "signal": signal, "action": "仅提醒（未执行）",
+                "price": row.get("price"), "detail": row.get("detail"),
+                "forming": True, "not_executed": True,
+            })
+            logger.warning("缠论持仓成型根告警（未执行）%s %s：%s",
+                           code, level, row.get("detail"))
+            continue
         if net < 100:
             continue
         stage = int(row.get("tp_stage") or 0)
@@ -243,7 +282,8 @@ def auto_take_profit_sheets(db, asof: Optional[str] = None,
                         "signal_name": sname, "signal_type": stype,
                         "quantity": qty, "status": sheet["status"]})
     return {"ok": True, "asof": str(day), "checked": len(rows),
-            "created": created, "skipped": skipped}
+            "created": created, "skipped": skipped,
+            "forming_alerts": forming_alerts}
 
 
 def _account_total_asset() -> float:

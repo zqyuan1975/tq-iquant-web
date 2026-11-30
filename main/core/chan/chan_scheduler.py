@@ -58,6 +58,7 @@ state: Dict[str, Any] = {
     "triggers": [],            # [{boundary, codes, detail}]
     "sheets_created": [],      # [{sheet_id, code, signal_name, quantity}]
     "tp_created": [],
+    "forming_alerts": [],      # 成型根告警（只提醒不执行；同标的同档次当日节流）
     "auto_executed": [],       # 自动交易开关：已自动批准并提交的命令单
     "auto_errors": [],         # 自动交易开关：批准/执行失败明细
     "errors": [],
@@ -194,6 +195,7 @@ def _reset_day_if_needed(now: datetime) -> None:
         state["triggers"] = []
         state["sheets_created"] = []
         state["tp_created"] = []
+        state["forming_alerts"] = []
         state["auto_executed"] = []
         state["auto_errors"] = []
         state["errors"] = []
@@ -345,11 +347,15 @@ def run_boundary(now: Optional[datetime] = None,
     db = session_factory()
     try:
         tp = auto_take_profit_sheets(db, asof=day)
-        out["tp"] = {"created": tp.get("created") or [], "checked": tp.get("checked")}
+        out["tp"] = {"created": tp.get("created") or [], "checked": tp.get("checked"),
+                     "forming_alerts": tp.get("forming_alerts") or []}
         if tp.get("created"):
             state["tp_created"].extend(tp["created"])
             # 自动交易开关：卖单不受买入时段限制，生成即可自动批准+执行
             out["tp"]["auto"] = auto_execute_sheets(db, tp["created"], now)
+        if tp.get("forming_alerts"):
+            # 成型根告警：只进状态/日志，永不进入 auto_execute_sheets（不建单不下单）
+            state["forming_alerts"].extend(tp["forming_alerts"])
     finally:
         db.close()
 
@@ -424,11 +430,13 @@ def status() -> Dict[str, Any]:
         "running": bool(_thread is not None and _thread.is_alive()),
         "config": {"scheduler_enabled": bool(_chan_cfg().get("scheduler_enabled")),
                    "auto_trade_enabled": bool(_chan_cfg().get("auto_trade_enabled", False)),
+                   "holdings_closed_bar_only": bool(
+                       _chan_cfg().get("holdings_closed_bar_only", True)),
                    "account_total_asset": account_total_asset(),
                    "bar_closes": [f"{h:02d}:{m:02d}" for h, m in BAR_CLOSES]},
         "today": {k: state.get(k) for k in
                   ("candidates", "candidates_error", "boundaries_done",
-                   "triggers", "sheets_created", "tp_created",
+                   "triggers", "sheets_created", "tp_created", "forming_alerts",
                    "auto_executed", "auto_errors", "errors", "last_run")},
         "next_bar_close": next(
             (f"{h:02d}:{m:02d}" for h, m in BAR_CLOSES

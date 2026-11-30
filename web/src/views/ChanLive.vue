@@ -417,6 +417,9 @@ onMounted(() => { load(); loadHealth(); loadScheduler() })
         <div v-if="(sched?.today?.tp_created as any[])?.length" class="form-hint" style="margin-top:8px">
           持仓止盈/止损自动建单：{{ (sched!.today.tp_created as any[]).map(s => `#${s.sheet_id} ${s.code} ${s.signal_name} ${s.quantity}股`).join('；') }}
           （{{ sched?.auto_trade_enabled ? '自动批准/执行' : 'draft，待人工确认 + 执行' }}）</div>
+        <div v-if="(sched?.today?.forming_alerts as any[])?.length" class="form-hint" style="margin-top:8px;color:var(--orange)">
+          成型根告警（未收盘，仅提醒、未执行、不建单；同标的同档次当日只提醒一次）：
+          {{ (sched!.today.forming_alerts as any[]).map(a => `${a.code} ${a.level}`).join('；') }}</div>
         <div v-if="(sched?.today?.auto_executed as any[])?.length" class="form-hint" style="margin-top:8px">
           自动交易已提交：{{ (sched!.today.auto_executed as any[]).map(s => `#${s.sheet_id} ${s.code} ${s.status}`).join('；') }}</div>
         <div v-if="(sched?.today?.auto_errors as any[])?.length" class="form-hint" style="margin-top:8px;color:var(--red)">
@@ -500,7 +503,7 @@ onMounted(() => { load(); loadHealth(); loadScheduler() })
                 <td class="num">{{ h.price?.toFixed(2) }}</td>
                 <td class="num" :style="{color: Number(h.pnl) >= 0 ? 'var(--red)' : 'var(--green)'}">
                   {{ (Number(h.pnl) * 100).toFixed(2) }}%</td>
-                <td><span class="badge" :class="h.signal === '止损' ? 'badge-red' : h.signal === '止盈' ? 'badge-green' : 'badge-blue'">{{ h.signal }}</span></td>
+                <td><span class="badge" :class="h.signal === '止损' ? 'badge-red' : h.signal === '止盈' ? 'badge-green' : h.signal === '成型根告警' ? 'badge-orange' : 'badge-blue'">{{ h.signal }}</span></td>
                 <td>{{ h.action }}</td><td class="detail-cell" :title="h.detail">{{ h.detail }}</td>
               </tr>
               <tr v-if="!holdings.length"><td colspan="9" class="empty-state">独立线暂无已成交持仓（对 submitted 单做成交回执后出现）</td></tr>

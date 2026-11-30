@@ -13,6 +13,7 @@ import json
 import os
 import subprocess
 import tempfile
+from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
@@ -366,6 +367,7 @@ json.dump(out, open(cfg["out"], "w", encoding="utf-8"), ensure_ascii=False, defa
 
 _HOLDINGS_RUNNER = """\
 import json, os, sys
+from datetime import datetime
 root = sys.argv[1]
 inp = sys.argv[2]
 os.chdir(root)
@@ -379,6 +381,57 @@ from strategy.holdings import (
 )
 
 set_asof_date(cfg.get("asof"))
+# 判定价口径：True（默认）＝只用已闭合根（含成型根只告警不执行）；
+# False＝旧行为（判定价含当日成型日线/未收盘 30 分钟根）。
+CLOSED_ONLY = bool(cfg.get("closed_bar_only", True))
+
+def _now():
+    # 判定时刻由主进程注入（PIT 可复现、可测）；缺省回退本机当前时间
+    raw = str(cfg.get("now_iso") or "")
+    if raw:
+        try:
+            return datetime.strptime(raw[:19], "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            pass
+    return datetime.now()
+
+NOW = _now()
+
+def _bar_is_forming(last_row):
+    # 与 vendored main.py:630 逐字同口径：判断最后一根 30 分钟K是否尚未收盘
+    try:
+        d = str(last_row.get("date", ""))
+        today = NOW.strftime("%Y-%m-%d")
+        if d < today:
+            return False
+        t = str(last_row.get("second", "000000")).strip().zfill(6)
+        if t == "000000":
+            return False
+        bar_end = datetime.strptime(f"{d} {t}", "%Y-%m-%d %H%M%S")
+        return NOW < bar_end
+    except (ValueError, KeyError, AttributeError):
+        return False
+
+def _day_bar_forming(df):
+    # 当日日线在 15:00 前仍是成型根（盘中缓存可能已带今日行）
+    if df is None or len(df) == 0:
+        return False
+    try:
+        d = str(df.iloc[-1].get("date", ""))[:10]
+    except (ValueError, KeyError, AttributeError):
+        return False
+    return d == NOW.strftime("%Y-%m-%d") and (NOW.hour, NOW.minute) < (15, 0)
+
+def _drop_forming_day(df, min_keep):
+    if CLOSED_ONLY and df is not None and len(df) > min_keep and _day_bar_forming(df):
+        return df.iloc[:-1].copy()
+    return df
+
+def _drop_forming_30(df):
+    if CLOSED_ONLY and df is not None and len(df) > 1 and \\
+            _bar_is_forming(df.iloc[-1].to_dict()):
+        return df.iloc[:-1].copy()
+    return df
 
 def _index_day():
     df = load_kline_cache("000001", "day", market="INDEX")
@@ -386,22 +439,39 @@ def _index_day():
         df = load_kline_cache("000001", "day")
     return df
 
-idx = _index_day()
-market_drop = 0.0
-if idx is not None and len(idx) >= 2:
-    market_drop = -(float(idx["close"].iloc[-1]) / float(idx["close"].iloc[-2]) - 1)
+def _drop_of(idx):
+    if idx is None or len(idx) < 2:
+        return 0.0
+    return -(float(idx["close"].iloc[-1]) / float(idx["close"].iloc[-2]) - 1)
+
+idx_raw = _index_day()
+idx = _drop_forming_day(idx_raw, 2)
+market_drop = _drop_of(idx)
+market_drop_raw = _drop_of(idx_raw)
+
+TP_ACTIONS = {"partial": "减仓50%", "partial_2": "再减30%", "full_clear": "清仓止盈"}
 
 rows = []
 for pos in cfg["positions"]:
     code = str(pos.get("code", "")).zfill(6)
-    dfd = load_kline_cache(code, "day")
-    if dfd is None or len(dfd) < 30:
+    dfd_raw = load_kline_cache(code, "day")
+    if dfd_raw is None or len(dfd_raw) < 30:
         rows.append({**pos, "signal": "数据不足", "action": "检查数据", "detail": ""})
         continue
     dfw = load_kline_cache(code, "week")
     if dfw is None or len(dfw) < 15:
         dfw = ensure_week_from_day(code)
-    df30 = load_kline_cache(code, "min30")
+    df30_raw = load_kline_cache(code, "min30")
+
+    # 判定价只用闭合根：成型日线（15:00 前）与未收盘 30 分钟根一律丢弃
+    dfd = _drop_forming_day(dfd_raw, 30)
+    df30 = _drop_forming_30(df30_raw)
+    forming_parts = []
+    if dfd is not dfd_raw:
+        forming_parts.append("日线")
+    if df30 is not df30_raw:
+        forming_parts.append("30分钟")
+    forming_txt = "、".join(forming_parts)
 
     item = {
         "code": code,
@@ -417,6 +487,7 @@ for pos in cfg["positions"]:
     }
     cur = float(dfd["close"].iloc[-1])
     pnl = (cur / item["entry_price"] - 1) if item["entry_price"] > 0 else 0.0
+    judge_bar = str(dfd["date"].iloc[-1])[:10]
 
     # 顺序与 vendored main.py::monitor_holdings 完全一致：止损 → 止盈 → 警惕 → 持有
     sl = check_stop_loss(item, dfd, dfw, market_drop=market_drop, df30=df30, index_df=idx)
@@ -429,17 +500,42 @@ for pos in cfg["positions"]:
         rows.append({**pos, "price": cur, "pnl": pnl, "signal": "止损", "action": action,
                      "detail": detail, "stop_type": sl.get("type", ""),
                      "executable": sl.get("executable", True),
+                     "judge_bar": judge_bar,
                      "checks": sl.get("checks") or []})
         continue
 
     tp = check_take_profit(item, dfd)
     if tp.get("executed"):
-        actions = {"partial": "减仓50%", "partial_2": "再减30%", "full_clear": "清仓止盈"}
         rows.append({**pos, "price": cur, "pnl": pnl, "signal": "止盈",
-                     "action": actions.get(tp["action"], "操作"), "detail": tp["detail"],
+                     "action": TP_ACTIONS.get(tp["action"], "操作"), "detail": tp["detail"],
                      "tp_stage": tp.get("stage", item["tp_stage"]),
+                     "judge_bar": judge_bar,
                      "r_mult": tp.get("r_mult")})
         continue
+
+    # 成型根告警：闭合根未触发，但含成型根的口径会穿越阈值 → 只提醒，不建单/不下单
+    if forming_txt:
+        fs = check_stop_loss(item, dfd_raw, dfw, market_drop=market_drop_raw,
+                             df30=df30_raw, index_df=idx_raw)
+        ftp = None if fs.get("stop") else check_take_profit(item, dfd_raw)
+        if fs.get("stop") or (ftp is not None and ftp.get("executed")):
+            raw_close = float(dfd_raw["close"].iloc[-1])
+            if fs.get("stop"):
+                level = "止损-" + str(fs.get("type") or "")
+                why = str(fs.get("reason") or "")
+            else:
+                level = "止盈-" + str(ftp.get("action") or "")
+                why = str(ftp.get("detail") or "")
+            rows.append({**pos, "price": raw_close,
+                         "pnl": (raw_close / item["entry_price"] - 1)
+                                if item["entry_price"] > 0 else 0.0,
+                         "signal": "成型根告警", "action": "仅提醒（未执行）",
+                         "forming": True, "level": level, "judge_bar": judge_bar,
+                         "detail": (
+                             "未闭合%s根穿越阈值：%s；闭合根（截至%s）未触发 → "
+                             "不生成命令单、不下单，待收盘后由下一轮判定"
+                             % (forming_txt, why, judge_bar))})
+            continue
 
     ca = check_caution(dfd)
     if ca.get("caution"):
@@ -461,18 +557,41 @@ for pos in cfg["positions"]:
 
 set_asof_date(None)
 json.dump({"rows": rows, "asof": cfg.get("asof"),
-           "market_drop": market_drop}, open(cfg["out"], "w", encoding="utf-8"),
+           "market_drop": market_drop, "closed_bar_only": CLOSED_ONLY},
+          open(cfg["out"], "w", encoding="utf-8"),
           ensure_ascii=False, default=str)
 """
 
 
-def run_holdings(positions: List[Dict[str, Any]], asof: Optional[str] = None) -> Dict[str, Any]:
-    """在干净子进程中按 vendored 持仓判据评估独立线持仓。"""
+def holdings_closed_bar_only() -> bool:
+    """判定价口径：True（默认）＝只用已闭合根；False＝旧行为（含成型根）。"""
+    try:
+        from core.config import load_config
+        ch = (load_config() or {}).get("chan") or {}
+        return bool(ch.get("holdings_closed_bar_only", True))
+    except Exception:  # noqa: BLE001
+        return True
+
+
+def run_holdings(positions: List[Dict[str, Any]], asof: Optional[str] = None,
+                 closed_bar_only: Optional[bool] = None,
+                 now_iso: Optional[str] = None) -> Dict[str, Any]:
+    """在干净子进程中按 vendored 持仓判据评估独立线持仓。
+
+    ``closed_bar_only``：判定价口径——True（默认读 config
+    ``chan.holdings_closed_bar_only``）只用已闭合的 30 分钟根/日线，成型根若
+    穿越阈值只产「成型根告警」行（不建单、不下单）；False 回旧行为。
+    ``now_iso``：判定时刻（成型根判定基准）；缺省取本机当前时间。
+    """
     root = vendor_path()
+    only_closed = (holdings_closed_bar_only() if closed_bar_only is None
+                   else bool(closed_bar_only))
+    now_iso = now_iso or datetime.now().isoformat(timespec="seconds")
     with tempfile.TemporaryDirectory() as td:
         inp = os.path.join(td, "input.json")
         out = os.path.join(td, "output.json")
-        payload = {"positions": positions, "asof": asof, "out": out}
+        payload = {"positions": positions, "asof": asof, "now_iso": now_iso,
+                   "closed_bar_only": only_closed, "out": out}
         Path(inp).write_text(
             json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8")
         proc = subprocess.run(

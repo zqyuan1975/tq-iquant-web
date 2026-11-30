@@ -303,6 +303,7 @@ chan:
   require_manual_approval: true
   auto_trade_enabled: false          # 自动交易开关（默认关；开启后调度器 draft 单自动批准+执行，纪律闸/时段/互斥仍生效）
   wyckoff_window: 5                  # 威科夫背景验证窗口（交易日，与回测同口径；1=严格同 bar）
+  holdings_closed_bar_only: true     # 止盈/止损判定价口径：true=只用已闭合 30 分钟根/日线（成型根只告警不执行，回测可复现）；false=旧行为（含成型根）
   default_engine: tdx_tq
   execution_mode: live
   order_timeout_seconds: 180
