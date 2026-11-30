@@ -2,9 +2,14 @@ import logging
 import os
 import sys
 import threading
+import time
+import traceback
 from pathlib import Path
+from typing import Dict
 from sqlalchemy import create_engine, event
+from sqlalchemy.exc import TimeoutError as SATimeoutError
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import QueuePool
 
 from core.config import app_root, is_frozen_app, load_config, use_app_root
 
@@ -41,9 +46,62 @@ def _db_path() -> Path:
 _db_file = _db_path()
 SQLALCHEMY_DATABASE_URL = f"sqlite:///{_db_file.as_posix()}"
 
+
+def _pool_settings() -> dict:
+    """连接池参数（``database`` 段可配，默认 15 + 25 溢出 + 借出前探活）。
+
+    2026-11-30 实盘实证：默认 5+10=15 条连接在开盘突发即被占满，实盘 tick、
+    ``/api/live/*``、健康总览全部 `QueuePool limit ... reached` 超时，账户快照
+    从 5s 节拍掉到十几分钟一条。上限放大到 15+25，并打开借出追踪（见
+    ``pool_status``）以便下次复现能直接指到具体调用栈。
+    """
+    try:
+        cfg = (load_config() or {}).get("database", {}) or {}
+    except Exception:  # noqa: BLE001 — 配置读取失败不得阻断引擎创建
+        cfg = {}
+
+    def _int(key: str, default: int) -> int:
+        try:
+            val = int(cfg.get(key, default))
+        except (TypeError, ValueError):
+            return default
+        return val if val > 0 else default
+
+    return {
+        "pool_size": _int("pool_size", 15),
+        "max_overflow": _int("max_overflow", 25),
+        "pool_pre_ping": bool(cfg.get("pool_pre_ping", True)),
+        "track_checkouts": bool(cfg.get("track_checkouts", True)),
+    }
+
+
+_POOL_CFG = _pool_settings()
+
+#: 连接池观测：计数 + 「谁借出没还」的现场（线程名 + 精简调用栈）。
+_STATS_LOCK = threading.Lock()
+_COUNTERS = {"checkouts": 0, "checkins": 0, "timeouts": 0}
+_CHECKOUTS: Dict[int, dict] = {}
+
+
+class TrackedQueuePool(QueuePool):
+    """QueuePool + 取连接超时计数（只计数，不改变取/还语义）。"""
+
+    def _do_get(self):  # noqa: D401 — SQLAlchemy 内部钩子
+        try:
+            return super()._do_get()
+        except SATimeoutError:
+            with _STATS_LOCK:
+                _COUNTERS["timeouts"] += 1
+            raise
+
+
 engine = create_engine(
     SQLALCHEMY_DATABASE_URL,
     connect_args={"check_same_thread": False, "timeout": 5},
+    poolclass=TrackedQueuePool,
+    pool_size=_POOL_CFG["pool_size"],
+    max_overflow=_POOL_CFG["max_overflow"],
+    pool_pre_ping=_POOL_CFG["pool_pre_ping"],
 )
 SessionLocal = sessionmaker(bind=engine)
 
@@ -68,6 +126,81 @@ def _enable_sqlite_fk(dbapi_conn, connection_record):
     cursor.execute("PRAGMA journal_mode=WAL")
     cursor.execute("PRAGMA busy_timeout=5000")
     cursor.close()
+
+
+_SKIP_STACK_FILES = ("db.py", "sqlalchemy", "session.py", "orm\\", "orm/")
+
+
+@event.listens_for(engine, "checkout")
+def _on_checkout(dbapi_conn, connection_record, connection_proxy):
+    """记录每次借出：线程名 + 精简调用栈（用于定位「借出不还」）。"""
+    with _STATS_LOCK:
+        _COUNTERS["checkouts"] += 1
+        if not _POOL_CFG["track_checkouts"] or len(_CHECKOUTS) > 400:
+            return
+        frames = []
+        for frame in traceback.extract_stack(limit=18)[:-1]:
+            name = os.path.basename(frame.filename)
+            if any(key in frame.filename for key in _SKIP_STACK_FILES):
+                continue
+            frames.append("%s:%d in %s" % (name, frame.lineno, frame.name))
+        _CHECKOUTS[id(dbapi_conn)] = {
+            "at": time.time(),
+            "thread": threading.current_thread().name,
+            "stack": frames[-8:],
+        }
+
+
+@event.listens_for(engine, "checkin")
+def _on_checkin(dbapi_conn, connection_record):
+    with _STATS_LOCK:
+        _COUNTERS["checkins"] += 1
+        _CHECKOUTS.pop(id(dbapi_conn), None)
+
+
+def pool_status(top: int = 5) -> dict:
+    """只读连接池状态：in_use / idle / overflow / 超时次数 / 最久借出栈。
+
+    供 ``GET /api/system/db-pool`` 长期观测；``oldest`` 里每条都带线程名与
+    调用栈，能直接回答「谁借了连接没还」。
+    """
+    now = time.time()
+    with _STATS_LOCK:
+        counters = dict(_COUNTERS)
+        leased = [(now - info["at"], info) for info in _CHECKOUTS.values()]
+    leased.sort(key=lambda item: -item[0])
+    pool = engine.pool
+
+    def _safe(fn_name: str):
+        try:
+            return getattr(pool, fn_name)()
+        except Exception:  # noqa: BLE001 — 观测接口不得因池实现差异报错
+            return None
+
+    return {
+        "pool_class": type(pool).__name__,
+        "configured": {
+            "size": _POOL_CFG["pool_size"],
+            "max_overflow": _POOL_CFG["max_overflow"],
+            "pre_ping": _POOL_CFG["pool_pre_ping"],
+            "track_checkouts": _POOL_CFG["track_checkouts"],
+        },
+        "in_use": counters["checkouts"] - counters["checkins"],
+        "checked_out": _safe("checkedout"),
+        "idle": _safe("checkedin"),
+        "overflow": _safe("overflow"),
+        "timeout_errors": counters["timeouts"],
+        "checkouts_total": counters["checkouts"],
+        "checkins_total": counters["checkins"],
+        "oldest": [
+            {
+                "held_seconds": round(age, 1),
+                "thread": info["thread"],
+                "stack": info["stack"],
+            }
+            for age, info in leased[:max(0, int(top))]
+        ],
+    }
 
 
 def _alembic_revisions() -> str:

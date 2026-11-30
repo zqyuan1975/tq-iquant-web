@@ -16,6 +16,17 @@ def health_overview_route():
     return ok(health_service.overview())
 
 
+@router.get("/db-pool")
+def db_pool_route(top: int = 5):
+    """连接池只读观测：in_use / idle / overflow / 超时次数 / 最久借出栈。
+
+    2026-11-30 实盘事故（开盘连接池 15 条被占满、tick 与接口全超时）后新增：
+    ``oldest`` 直接给出「谁借出没还」的线程名与调用栈。纯只读，不碰业务库。
+    """
+    from core.db import pool_status
+    return ok(pool_status(top=top))
+
+
 @router.get("/configs")
 def get_config_route():
     return ok(get_config())

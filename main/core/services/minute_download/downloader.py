@@ -324,6 +324,7 @@ class MinuteDownloadService:
         self._pool_size = 0
         self._codes: List[str] = []
         self._last_empty_warn = 0.0
+        self._last_unavailable_warn = 0.0
         self._stats = {"requests": 0, "failed_requests": 0, "bars_written": 0}
         self._rounds = 0
         # 当日是否已跑过「历史缺口回填」轮（每日首轮做一次，其余轮只取最新 N 根）。
@@ -828,10 +829,16 @@ class MinuteDownloadService:
         if self.codes_provider is None:
             return list(self._codes)
         try:
-            raw = list(self.codes_provider() or [])
+            raw = self.codes_provider()
         except Exception:
             logger.warning("取会话标的清单失败，沿用上一轮清单", exc_info=True)
             return list(self._codes)
+        if raw is None:
+            # provider 明确表示「本轮清单不可用」（如 DB 抖动）：沿用上一轮，
+            # 且不参与下面的自适应档位重算——否则池会瞬间塌到「仅持仓」。
+            self._warn_codes_unavailable()
+            return list(self._codes)
+        raw = list(raw)
         seen = set()
         codes = []
         for item in raw:
@@ -853,6 +860,15 @@ class MinuteDownloadService:
             return
         self._last_empty_warn = now
         logger.warning("分钟下载器标的清单为空（组合/备选池未就绪），本轮空转")
+
+    def _warn_codes_unavailable(self) -> None:
+        now = time.monotonic()
+        if now - self._last_unavailable_warn < 60:
+            return
+        self._last_unavailable_warn = now
+        logger.warning(
+            "分钟下载：本轮标的清单不可用（DB 未取到），沿用上一轮 %d 只",
+            len(self._codes))
 
     # ------------------------------------------------------------------
     # 单票下载

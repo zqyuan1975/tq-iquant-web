@@ -168,10 +168,16 @@ def session_minute_codes_provider(session_id: int, engine):
 
     池走 DB（每轮新开 Session，避免跨线程复用请求级 Session）；持仓读引擎
     内存（有 ``book_lock`` 时加锁，防遍历中变更）。
+
+    返回值契约：DB 读取失败时返回 ``None``（而非降级成「仅持仓」）——下载器
+    见到 ``None`` 会沿用上一轮清单。2026-11-30 实证：DB 连接池抖动的几轮里
+    「降级为仅持仓」把下载池从 496 只缩到 2 只，并连带把自适应档位从
+    6/18 降到 4/12，抖动恢复后还要多轮才爬回来。
     """
     def _provider():
         codes: set = set()
         db = None
+        pool_ok = True
         try:
             db = SessionLocal()
             links = (
@@ -182,15 +188,18 @@ def session_minute_codes_provider(session_id: int, engine):
             for link in links:
                 codes.update(resolve_stock_codes(db, link.portfolio_strategy_id))
         except Exception:
+            pool_ok = False
             logger.warning(
-                "分钟下载：取会话股票池失败 (session %s)", session_id,
-                exc_info=True)
+                "分钟下载：取会话股票池失败 (session %s)，本轮沿用上一轮清单",
+                session_id, exc_info=True)
         finally:
             if db is not None:
                 try:
                     db.close()
                 except Exception:
                     pass
+        if not pool_ok:
+            return None
         for port in list(getattr(engine, "portfolios", None) or []):
             lock = getattr(port, "book_lock", None)
             try:

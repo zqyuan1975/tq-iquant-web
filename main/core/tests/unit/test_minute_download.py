@@ -252,6 +252,37 @@ def _service(tmp_path, request_fn, codes=("600000",), now=None, **cfg):
     )
 
 
+def test_refresh_codes_keeps_pool_when_provider_unavailable(tmp_path):
+    """provider 返回 None（DB 抖动）：沿用上一轮清单，不清空、不塌到持仓。
+
+    2026-11-30 实证：DB 连接池抖动时 provider 曾降级成「仅持仓」，把下载池
+    从 496 只缩到 2 只。契约改为 None + 沿用上一轮。
+    """
+    svc = _service(tmp_path, lambda code, days: [], codes=("600000", "000001"))
+    assert svc._refresh_codes() == ["600000", "000001"]
+    svc.codes_provider = lambda: None
+    assert svc._refresh_codes() == ["600000", "000001"]
+    assert svc._codes == ["600000", "000001"]
+    # provider 抛异常同样保留上一轮（既有行为不回退）
+    def _boom():
+        raise RuntimeError("db down")
+    svc.codes_provider = _boom
+    assert svc._refresh_codes() == ["600000", "000001"]
+
+
+def test_session_codes_provider_returns_none_on_db_failure(monkeypatch):
+    """DB 取池失败 → 返回 None（而不是降级成「仅持仓」）。"""
+    from core.services import live_service
+
+    class _BrokenSession:
+        def __call__(self):
+            raise RuntimeError("QueuePool limit reached")
+
+    monkeypatch.setattr(live_service, "SessionLocal", _BrokenSession())
+    provider = live_service.session_minute_codes_provider(1, object())
+    assert provider() is None
+
+
 def test_planned_missing_days_from_ledger(tmp_path):
     db = tmp_path / "ledger.sqlite3"
     days = [date(2026, 11, 16), date(2026, 11, 17)]
