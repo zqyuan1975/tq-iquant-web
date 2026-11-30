@@ -28,6 +28,7 @@ from core.api.kline_coverage import router as kline_coverage_router
 from core.api.data_observability import router as data_observability_router
 from core.api.live_position_scope import router as live_position_scope_router
 from core.api.chan import router as chan_router
+from core.api.chan_timetable import router as chan_timetable_router
 from core.tq.gate import TdxTaskBlocked
 from core.logging_config import setup_logging
 from core.services.backtest_service import (
@@ -295,6 +296,18 @@ async def lifespan(app: FastAPI):
             logger.info("缠论投研自动调度线程已拉起（enabled 见 chan.scheduler_enabled）")
         except Exception:  # noqa: BLE001 — 调度失败不得阻断交易主服务
             logger.exception("缠论投研自动调度启动失败（主服务继续运行）")
+    # 缠论说明书 1.02 时间表（daemon 线程）：09:15-09:30 盘前体检、09:30-14:30
+    # 每小时量能/K线查看、15:00-15:30 盘后复盘。只读/复盘，不生成/执行委托；
+    # 开关见 config chan.timetable.enabled（默认开）。
+    if os.environ.get("TQ_CHAN_TIMETABLE_DISABLED") == "1":
+        logger.info("缠论时间表调度已禁用（TQ_CHAN_TIMETABLE_DISABLED=1）")
+    else:
+        try:
+            from core.chan import chan_timetable_service as _chan_timetable
+            _chan_timetable.ensure_started()
+            logger.info("缠论时间表调度线程已拉起（盘前/每小时量能/盘后复盘）")
+        except Exception:  # noqa: BLE001 — 调度失败不得阻断交易主服务
+            logger.exception("缠论时间表调度启动失败（主服务继续运行）")
     # 开机自启（2026-11-25）：只拉起用户显式勾选「随系统一起启动」的会话（默认关）。
     # 后台任务、串行启动、单个失败只告警；TQ_LIVE_AUTOSTART_DISABLED=1 可整体关闭。
     # 与上方僵尸清理的顺序：先置 stopped（冷启动），再由本任务按勾选重新拉起。
@@ -314,6 +327,11 @@ async def lifespan(app: FastAPI):
         archive_scheduler.stop()
     if incr_scheduler is not None:
         incr_scheduler.stop()
+    try:
+        from core.chan import chan_timetable_service as _chan_timetable
+        _chan_timetable.shutdown()
+    except Exception:  # noqa: BLE001
+        pass
     if backup_scheduler is not None:
         backup_scheduler.stop()
     if watchdog is not None:
@@ -344,6 +362,7 @@ app.include_router(kline_coverage_router)
 app.include_router(data_observability_router)
 app.include_router(live_position_scope_router)
 app.include_router(chan_router)
+app.include_router(chan_timetable_router)
 
 
 @app.exception_handler(TdxTaskBlocked)

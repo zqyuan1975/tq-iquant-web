@@ -638,6 +638,20 @@ def _defaults() -> dict:
             "order_poll_seconds": 5,          # 生命周期守护轮询间隔
             "scheduler_enabled": False,       # 30 分钟根收盘自动调度（默认关）
             "account_total_asset": 1_000_000,  # 调度器自动生成命令单的资金基准
+            # 说明书 1.02 时间表（默认开；只读/复盘，不生成/执行委托）：
+            # 09:15-09:30 盘前体检、每小时量能/K线、15:00-15:30 盘后复盘。
+            "timetable": {
+                "enabled": True,
+                "premarket_at": "09:15",
+                "premarket_end": "09:30",
+                "hourly_watch": ["10:30", "11:30", "13:30", "14:30"],
+                "hourly_grace_minutes": 10,
+                "postmarket_at": "15:15",
+                "postmarket_retry_at": "15:28",
+                "postmarket_end": "15:30",
+                "postmarket_refresh": True,
+                "postmarket_rebuild": True,
+            },
         },
     }
 

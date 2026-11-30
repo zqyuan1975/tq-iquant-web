@@ -17,6 +17,10 @@ import {
   type ChanSignalRow, type ChanDiscipline,
   type ChanBacktestRun, type ChanDataHealth,
 } from '../api/chan'
+import {
+  getChanTimetable, runChanPremarket, runChanHourly, runChanPostmarket,
+  type ChanTimetableStatus,
+} from '../api/chanTimetable'
 
 marked.setOptions({ gfm: true, breaks: false })
 
@@ -62,6 +66,39 @@ async function refreshData() {
     errorMsg.value = e?.response?.data?.message || e?.message || '数据刷新失败'
   } finally {
     refreshing.value = false
+  }
+}
+
+// ---- 说明书 1.02 时间表（盘前体检 / 每小时量能K线 / 盘后复盘） ----
+const timetable = ref<ChanTimetableStatus | null>(null)
+const ttBusy = ref('')
+async function loadTimetable() {
+  try { timetable.value = await getChanTimetable() }
+  catch { timetable.value = null }
+}
+const TT_LABEL: Record<string, string> = {
+  pending: '待执行', due: '可执行', done: '已完成', missed: '已错过', running: '执行中',
+}
+function ttLabel(status?: string) {
+  return TT_LABEL[status || ''] || status || '—'
+}
+async function runTimetable(kind: 'premarket' | 'hourly' | 'postmarket') {
+  if (ttBusy.value) return
+  ttBusy.value = kind
+  notice.value = ''
+  errorMsg.value = ''
+  try {
+    if (kind === 'premarket') await runChanPremarket()
+    else if (kind === 'hourly') await runChanHourly()
+    else await runChanPostmarket()
+    notice.value = `已执行：${kind === 'premarket' ? '盘前体检' : kind === 'hourly' ? '每小时量能/K线' : '盘后复盘'}`
+    await loadTimetable()
+    await loadHealth()
+    if (kind === 'postmarket') await loadDates()
+  } catch (e: any) {
+    errorMsg.value = e?.response?.data?.message || e?.message || '时间表任务执行失败'
+  } finally {
+    ttBusy.value = ''
   }
 }
 
@@ -440,6 +477,7 @@ onMounted(async () => {
   await loadHealth()
   await loadDates()
   await Promise.all([loadReview(), loadDiscipline(), loadRuns(), loadCurve()])
+  await loadTimetable()
 })
 
 const renderedMarkdown = computed(() => {
@@ -481,6 +519,46 @@ void renderedMarkdown
       <div class="frame-body">
         <div v-if="errorMsg" class="card chan-msg chan-msg-error">{{ errorMsg }}</div>
         <div v-if="notice" class="card chan-msg chan-msg-ok">{{ notice }}</div>
+      </div>
+    </div>
+
+    <div class="frame">
+      <div class="frame-head">
+        <span class="frame-num">01</span>
+        <span class="frame-title">今日时间表（说明书 1.02）</span>
+        <div class="frame-actions">
+          <button class="btn btn-sm" :disabled="!!ttBusy" @click="runTimetable('premarket')">
+            {{ ttBusy === 'premarket' ? '执行中…' : '盘前体检' }}
+          </button>
+          <button class="btn btn-sm" :disabled="!!ttBusy" @click="runTimetable('hourly')">
+            {{ ttBusy === 'hourly' ? '执行中…' : '量能/K线' }}
+          </button>
+          <button class="btn btn-sm" :disabled="!!ttBusy" @click="runTimetable('postmarket')">
+            {{ ttBusy === 'postmarket' ? '执行中…' : '盘后复盘' }}
+          </button>
+        </div>
+      </div>
+      <div class="frame-body">
+        <div v-if="!timetable" class="form-hint">时间表状态不可用（缠论 vendored 依赖缺失，或后端尚未重启到新版本）</div>
+        <template v-else>
+          <div class="chan-meta-row">
+            <span class="status-chip">{{ timetable.phase }}</span>
+            <span class="status-chip">核心池 {{ timetable.today.core_codes.length }} 只</span>
+            <span class="status-chip">{{ timetable.running ? '调度线程运行中' : '调度线程未运行' }}</span>
+          </div>
+          <div v-if="timetable.today.premarket?.market?.ok" class="form-hint" style="margin:6px 0 2px">
+            上证 {{ timetable.today.premarket.market.close }}（{{ timetable.today.premarket.market.change_pct }}%）｜{{ timetable.today.premarket.market.state }}｜仓位上限 {{ (Number(timetable.today.premarket.market.position_cap || 0) * 100).toFixed(0) }}%
+            <span v-if="timetable.today.premarket.market.risk_flags?.length">｜风险：{{ timetable.today.premarket.market.risk_flags.join('；') }}</span>
+          </div>
+          <div style="margin-top:6px">
+            <div v-for="t in timetable.timetable" :key="t.key"
+                 style="display:flex;gap:12px;align-items:center;padding:3px 0;font-size:13px">
+              <span class="status-chip" style="min-width:96px;justify-content:center">{{ t.window }}</span>
+              <span style="flex:1">{{ t.task }}</span>
+              <span class="status-chip">{{ ttLabel(t.status) }}</span>
+            </div>
+          </div>
+        </template>
       </div>
     </div>
 

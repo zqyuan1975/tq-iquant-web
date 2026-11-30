@@ -308,3 +308,15 @@ chan:
   order_poll_seconds: 5
   scheduler_enabled: false          # 30 分钟根收盘自动调度（刷新+止盈建单+触发检测+14:30 自动生成 OPEN 单；人工确认/执行闸保留）
   account_total_asset: 1000000      # 调度器自动生成命令单的资金基准（仓位分母）
+  # 说明书 1.02 时间表（只读/复盘，不生成、不执行任何委托；默认开）
+  timetable:
+    enabled: true
+    premarket_at: "09:15"           # 盘前体检窗口：大盘系统性风险/核心池隔夜消息/结构确认
+    premarket_end: "09:30"
+    hourly_watch: ["10:30", "11:30", "13:30", "14:30"]   # 每小时量能/K线查看
+    hourly_grace_minutes: 10        # 到点后允许补跑的分钟数
+    postmarket_at: "15:15"          # 盘后复盘：记录操作/更新三步法/持仓结构
+    postmarket_retry_at: "15:28"    # 首次未完成（日线未落定）时的重试槽
+    postmarket_end: "15:30"
+    postmarket_refresh: true        # 复盘前增量刷新平台 TDX 日线（被通道闸拒绝则跳过）
+    postmarket_rebuild: true        # 调用 vendored reconcile 生成当日复盘报告
