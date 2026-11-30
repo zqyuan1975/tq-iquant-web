@@ -603,7 +603,12 @@ def test_create_session_rejects_duplicate_and_missing_portfolio(client, mock_bri
 
 
 def test_bridge_status_endpoint(client, mock_bridge):
-    """未运行 → online=None；运行中 → online=heartbeat()。"""
+    """未运行 → online=None 且回显会话状态；运行中 → online=引擎内存态。
+
+    2026-11-30：payload 增补 last_heartbeat_at/last_failure_at/last_error/
+    offline_since（只读引擎内存，不探活），status 由固定 "not_running" 改为
+    真实会话状态。
+    """
     c, Session = client
     db = Session()
     ps_id = _seed(db)
@@ -613,8 +618,11 @@ def test_bridge_status_endpoint(client, mock_bridge):
     # 未运行
     resp = c.get("/api/live/sessions/%d/bridge-status" % sid)
     assert resp.status_code == 200
-    assert resp.json()["data"]["online"] is None
-    assert resp.json()["data"]["status"] == "not_running"
+    body = resp.json()["data"]
+    assert body["online"] is None
+    assert body["status"] == "stopped"
+    assert body["last_heartbeat_at"] is None
+    assert body["last_error"] is None
 
     # 启动后桥在线（mock /ping 返回 ok）
     c.post("/api/live/sessions/%d/start" % sid)

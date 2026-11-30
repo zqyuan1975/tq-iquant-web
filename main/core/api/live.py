@@ -10,6 +10,7 @@ from typing import Dict, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.concurrency import run_in_threadpool
+from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
 
 from core.api.response import err, ok
@@ -1034,15 +1035,30 @@ def channel_test(data: Optional[dict] = None):
 
 @router.get("/sessions/{session_id}/bridge-status")
 def bridge_status(session_id: int, db: Session = Depends(get_db)):
-    """桥在线状态（§11 切片5 并入，本切片先放最小端点）。
+    """桥在线状态（§11 切片5 并入；2026-11-30 补心跳/失败原因，且不再阻塞）。
 
-    引擎运行中取 dispatcher.heartbeat()；未运行返回 unknown。
+    运行中会话直接读引擎内存态（``_bridge_online`` 由主循环每轮写入），**不查库、
+    不发探针**——此前先查库再兜底 ``heartbeat()``，SQLite 写锁竞争 + TQ 通道忙时
+    实测 30s 后 500。未运行会话才查库取 status。
     """
-    session = db.query(LiveSession).filter(LiveSession.id == session_id).first()
+    engine = _ENGINES.get(session_id)
+    if engine is not None:
+        return ok(svc.bridge_status(session_id, "running", engine))
+    try:
+        session = (db.query(LiveSession)
+                   .filter(LiveSession.id == session_id).first())
+    except OperationalError:
+        # 库忙时不再 500：把状态当作未知返回，页面显示「读取失败，稍后重试」
+        db.rollback()
+        return ok({
+            "online": None, "status": "unknown", "engine": None,
+            "last_heartbeat_at": None, "last_failure_at": None,
+            "last_error": "数据库忙，状态未知",
+            "offline_since": None,
+        })
     if not session:
         return err(404, "资源不存在")
-    engine = _ENGINES.get(session_id)
-    return ok(svc.bridge_status(session_id, session.status, engine))
+    return ok(svc.bridge_status(session_id, session.status, None))
 
 
 # ---- B4b: 历史查询端点（orders / trades / positions）----

@@ -538,7 +538,12 @@ def test_bridge_status_reads_engine_state_without_probe():
     engine = SimpleNamespace(
         bridge_online=False,
         dispatcher=SimpleNamespace(heartbeat=_boom))
-    assert svc.bridge_status(1, "running", engine) == {"online": False, "status": "running"}
+    data = svc.bridge_status(1, "running", engine)
+    assert data["online"] is False
+    assert data["status"] == "running"
+    # 2026-11-30：新增心跳/失败原因字段（缺失即为 None），仍不得触发探活
+    assert data["last_heartbeat_at"] is None
+    assert data["last_error"] is None
 
 
 def test_make_dispatcher_by_engine(monkeypatch):

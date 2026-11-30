@@ -1392,6 +1392,11 @@ class LiveEngine:
         # None = 尚未 start（直接同步调 _emit 的旧测试路径 → 直接 put_nowait）。
         self._loop_ref: Optional[asyncio.AbstractEventLoop] = None
         self._bridge_online = True
+        # 桥心跳观测（2026-11-30）：页面 GET /bridge-status 只读这两个内存字段，
+        # 不再为了展示去发阻塞探针（TDX/TQ 忙时会排到 30s+）。
+        self._bridge_last_ok_at: Optional[datetime] = None
+        self._bridge_last_fail_at: Optional[datetime] = None
+        self._bridge_last_error: Optional[str] = None
         # P2-6：桥离线起点（只记第一次，供恢复时计算缺口与补派 count；恢复成功后清空）
         self._offline_since: Optional[datetime] = None
         # 恢复首轮的补派计划（count/gap_start）与待消费的放大 count（P2-6）
@@ -2344,14 +2349,20 @@ class LiveEngine:
                 logger.exception("%s error (session %s)", name, self.session_id)
 
     # ---------------- P2-6 桥离线缺口恢复 ----------------
-    def _mark_bridge_offline(self, now: datetime) -> None:
+    def _mark_bridge_offline(self, now: datetime, reason: Optional[str] = None) -> None:
         """置离线状态并只记录**首次**离线时点（缺口审计/补派起点）。
 
         2026-11-13：在线态 True→False 翻转时落一条 ``channel_offline`` 决策事件
         ——「退出后 1 分钟内重启」只要有一次心跳失败就留痕，不等 watchdog 阈值。
+
+        2026-11-30：同时记 ``_bridge_last_fail_at`` / ``_bridge_last_error``，
+        供 ``GET /sessions/{id}/bridge-status`` 展示最近失败原因（只读内存态，
+        页面无需再发探针）。
         """
         was_online = self._bridge_online
         self._bridge_online = False
+        self._bridge_last_fail_at = now
+        self._bridge_last_error = reason or "heartbeat_failed"
         if self._offline_since is None:
             self._offline_since = now
         if was_online:
@@ -2408,11 +2419,13 @@ class LiveEngine:
         """
         if self._bridge_online:
             self._maybe_close_stale_offline(now)
+            self._bridge_last_ok_at = now
             return
         seconds = 0.0
         if self._offline_since is not None:
             seconds = max((now - self._offline_since).total_seconds(), 0.0)
         self._bridge_online = True
+        self._bridge_last_ok_at = now
         self._record_channel_state(
             online=True, reason="heartbeat_ok", now=now, seconds=seconds)
 
@@ -5778,6 +5791,9 @@ class LiveEngine:
             live_session_id=self.session_id,
             engine=self._engine_key or "unknown",
             captured_at=now,
+            # 2026-11-30：与 captured_at 同口径（上海墙钟）显式写入，避免
+            # server_default=func.now() 在 SQLite 下写 UTC 造成同表两列差 8 小时。
+            created_at=now,
             total_asset=_finite_or_none(asset.get("total_asset")),
             available_cash=_finite_or_none(asset.get("available")),
             market_value=_finite_or_none(asset.get("market_value")),

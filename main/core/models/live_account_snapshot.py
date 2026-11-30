@@ -1,3 +1,5 @@
+from datetime import datetime, timedelta, timezone
+
 from sqlalchemy import (
     Column, DateTime, ForeignKey, Index, Integer, Numeric, String,
 )
@@ -5,6 +7,13 @@ from sqlalchemy.orm import relationship
 from sqlalchemy.sql import func
 
 from .base import Base
+
+_SH_TZ = timezone(timedelta(hours=8))
+
+
+def _now_shanghai() -> datetime:
+    """上海墙钟 naive（本表两个时间字段统一用这个语义，见类注释）。"""
+    return datetime.now(_SH_TZ).replace(tzinfo=None)
 
 
 class LiveAccountSnapshot(Base):
@@ -17,6 +26,16 @@ class LiveAccountSnapshot(Base):
     - 回测继承与实盘账户全貌比对（工作台展示）。
 
     采集节拍按通道：tdx/iquant 5s（deals 节拍）、ths 60s（UI 读表重）。
+
+    **时间语义（2026-11-30 统一）**：``captured_at`` 与 ``created_at`` 均为
+    **Asia/Shanghai 墙钟 naive**，不再混用「captured 本地 / created UTC」。
+    理由：``captured_at`` 被 watchdog 新鲜度、``func.date()`` 按日聚合、增量接缝
+    峰值的日期判定共同消费，交易日本身就是上海日；把它改成 UTC 会整体偏移一日。
+    因此反向对齐——``created_at`` 显式写同一时刻（``default=_now_shanghai``，
+    写入端也显式赋值），保证「同一行两个时间字段语义一致」。
+    历史行（created_at 曾按 SQLite ``CURRENT_TIMESTAMP`` 写 UTC）用
+    ``alembic/versions`` 里的数据迁移 ``UPDATE created_at = captured_at`` 回填。
+
     保留策略：采集方负责清理 7 天前的历史行。
     """
     __tablename__ = "live_account_snapshots"
@@ -31,7 +50,8 @@ class LiveAccountSnapshot(Base):
     total_asset = Column(Numeric(16, 2), nullable=True)
     available_cash = Column(Numeric(16, 2), nullable=True)
     market_value = Column(Numeric(16, 2), nullable=True)
-    created_at = Column(DateTime, server_default=func.now())
+    created_at = Column(DateTime, server_default=func.now(),
+                        default=_now_shanghai)
 
     positions = relationship(
         "LiveAccountPositionSnapshot",

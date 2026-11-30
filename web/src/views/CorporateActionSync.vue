@@ -1,6 +1,6 @@
 ﻿<script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { api } from '../api'
+import { api, getCorporateActionDiagnostics, type CorporateActionDiagnostic } from '../api'
 
 interface PoolCoverage {
   pool_id: number
@@ -134,7 +134,32 @@ async function syncMissing() {
   }
 }
 
-onMounted(loadCoverage)
+onMounted(() => {
+  loadCoverage()
+  loadDiagnostics()
+})
+
+// ---- 除权事件诊断（未登记的公司行为，按「复权/原始收盘比值跳变」推测）----
+const diagnostics = ref<CorporateActionDiagnostic[]>([])
+const diagnosticsTotal = ref(0)
+const diagnosticsBusy = ref(false)
+const diagnosticsError = ref('')
+
+async function loadDiagnostics() {
+  diagnosticsBusy.value = true
+  diagnosticsError.value = ''
+  try {
+    const data = await getCorporateActionDiagnostics({ page: 1, page_size: 100 })
+    diagnostics.value = data.items || []
+    diagnosticsTotal.value = data.total || 0
+  } catch (e: any) {
+    diagnostics.value = []
+    diagnosticsError.value = e?.response?.data?.message || e?.message || '诊断加载失败'
+  } finally {
+    diagnosticsBusy.value = false
+  }
+}
+
 
 // 审计诊断（2026-11-28 前端接通）
 const diagBusy = ref(false)
@@ -189,6 +214,56 @@ async function doBatch() {
   </div>
   <div v-if="notice" class="card" style="padding:12px;color:var(--green);margin-bottom:16px">
     {{ notice }}
+  </div>
+
+  <!-- 除权事件诊断：收盘后按「复权/原始收盘比值跳变」推测的未登记公司行为 -->
+  <div class="frame" data-test="corporate-action-diagnostics">
+    <div class="frame-head">
+      <span class="frame-num">00</span>
+      <span class="frame-title">除权事件诊断</span>
+      <span class="frame-caption">
+        共 {{ diagnosticsTotal }} 条待核对（最多显示 100 条）
+      </span>
+      <button class="btn btn-sm" style="margin-left:auto"
+              :disabled="diagnosticsBusy" data-test="diagnostics-refresh"
+              @click="loadDiagnostics">
+        {{ diagnosticsBusy ? '检测中…' : '↻ 刷新诊断' }}
+      </button>
+    </div>
+    <div class="frame-body">
+      <p class="form-hint" style="margin:0 0 8px">
+        判据：前复权/不复权收盘价比值在相邻交易日跳变超过阈值，推测存在未登记的除权除息；
+        仅作提示（heuristic），核对后到「公司行为」补登记，否则该票的止损/成本基准可能失真。
+      </p>
+      <div v-if="diagnosticsError" style="color:var(--red);font-size:12px;margin-bottom:8px">
+        {{ diagnosticsError }}
+      </div>
+      <div v-if="diagnosticsBusy && !diagnostics.length">加载中…</div>
+      <div v-else-if="!diagnostics.length" class="empty-state">暂无待核对诊断</div>
+      <div v-else class="table-wrap">
+        <table>
+          <thead><tr>
+            <th>#</th><th>代码</th><th>破口日</th><th>前一交易日</th>
+            <th>推算跌幅</th><th>昨收</th><th>推算除权价</th>
+            <th>推测类型</th><th>来源</th><th>检出时间</th>
+          </tr></thead>
+          <tbody>
+            <tr v-for="d in diagnostics" :key="d.id">
+              <td>{{ d.id }}</td>
+              <td>{{ d.code }}</td>
+              <td>{{ d.break_date || '—' }}</td>
+              <td>{{ d.prev_trade_date || '—' }}</td>
+              <td>{{ d.implied_drop_pct === null ? '—' : d.implied_drop_pct + '%' }}</td>
+              <td>{{ d.prev_close ?? '—' }}</td>
+              <td>{{ d.implied_ex_price ?? '—' }}</td>
+              <td>{{ d.suspected_event_type || '—' }}</td>
+              <td>{{ d.source || '—' }}</td>
+              <td>{{ fmtTime(d.created_at) }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
   </div>
 
   <div class="frame">

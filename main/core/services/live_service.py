@@ -1094,15 +1094,20 @@ def _known_engine_online(engine) -> Optional[bool]:
     return None
 
 
-def _live_bridge_online(engine) -> bool:
-    """运行中引擎的桥在线状态：优先引擎内存最近已知值（不新发 /ping）。
+def _live_bridge_online(engine) -> Optional[bool]:
+    """运行中引擎的桥在线状态：只读引擎内存最近已知值（**不新发 /ping**）。
 
-    兜底（引擎无 ``bridge_online`` 的替身/旧实现）才直接探活一次，保留旧语义。
+    2026-11-30：此前兜底会直接 ``dispatcher.heartbeat()``——TDX/TQ 通道忙时该调用
+    会排到 30s 以上直至 500，前端一刷新就卡死。桥探活由引擎主循环负责写
+    ``_bridge_online``，页面只读，未知就返回 None 由界面显示「未知」。
     """
-    known = _known_engine_online(engine)
-    if known is not None:
-        return known
-    return bool(engine.dispatcher.heartbeat())
+    return _known_engine_online(engine)
+
+
+def _iso_opt(dt: Optional[datetime]) -> Optional[str]:
+    """任意 naive 时间 → 带 +08:00 的 ISO（引擎内存时间为上海墙钟）。"""
+    return _iso_cst(dt) if dt is not None and dt.tzinfo is None else (
+        dt.isoformat() if dt is not None else None)
 
 
 def _native_minute_status(engine) -> dict:
@@ -7180,10 +7185,26 @@ def liquidate_all(db: Session, confirm: Optional[str], reason: Optional[str],
 
 
 def bridge_status(session_id: int, status: str, engine: Optional[LiveEngine]) -> dict:
-    """桥在线状态（§11 切片5 并入）。引擎运行中取最近已知在线态（不新发 /ping）；未运行返回 not_running。"""
+    """桥在线状态（§11 切片5 并入；2026-11-30 补心跳/失败原因）。
+
+    只读引擎内存态，不新发探针、不查库：TDX/TQ 忙时也不会把页面拖到超时。
+    """
     if engine is None:
-        return {"online": None, "status": "not_running"}
-    return {"online": _live_bridge_online(engine), "status": status}
+        return {
+            "online": None, "status": status, "engine": None,
+            "last_heartbeat_at": None, "last_failure_at": None,
+            "last_error": None, "offline_since": None,
+        }
+    return {
+        "online": _live_bridge_online(engine),
+        "status": status,
+        "engine": getattr(engine, "_engine_key", None)
+        or getattr(engine, "engine", None),
+        "last_heartbeat_at": _iso_opt(getattr(engine, "_bridge_last_ok_at", None)),
+        "last_failure_at": _iso_opt(getattr(engine, "_bridge_last_fail_at", None)),
+        "last_error": getattr(engine, "_bridge_last_error", None),
+        "offline_since": _iso_opt(getattr(engine, "_offline_since", None)),
+    }
 
 
 # ---------------------------------------------------------------------------

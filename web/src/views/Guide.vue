@@ -21,7 +21,9 @@ function slugify(text: string): string {
 
 interface TocItem { id: string; num: string; title: string }
 
-const html = marked.parse(guideSource) as string
+// 文档源可能被编辑器写成 UTF-8 BOM 开头（\uFEFF 会让首行 `# 标题` 不被识别，
+// 渲染后整页缺 h1、目录锚点错位）。这里先剥掉 BOM 再解析。
+const html = marked.parse(guideSource.replace(/^\uFEFF/, '')) as string
 const bodyRef = ref<HTMLElement | null>(null)
 /** 侧栏目录：章节 id + 中文序号 + 标题（序号单独着色，窄栏更省宽度） */
 const toc = ref<TocItem[]>([])

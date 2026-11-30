@@ -22,6 +22,9 @@ import {
   getEmergencyState, pauseAllSessions, resumeAllSessions, type EmergencyState,
   submitManualOrder, submitManualTrade, manualClosePosition, adjustLiveCash,
   getManualActions, type ManualActionRow, type CashFlowType,
+  getLiveSessionBridgeStatus, type LiveBridgeStatus,
+  getLiveAccountRisk, updateLiveAccountRisk, recoverLiveAccountRisk,
+  type LiveAccountRisk,
   type ReconciliationDiffItem,
   ackLiveDecision, previewLiveDecisionBatch, batchAckLiveDecisions,
   type DecisionBatchFilters, type DecisionBatchPreview,
@@ -497,12 +500,13 @@ function snapshotHint(engine: string | null | undefined): string {
   }
   return '后台每 60s 采集一次，无需打开下单窗口'
 }
-type WbTab = 'positions' | 'orders' | 'approvals' | 'trades' | 'decisions' | 'signals' | 'gate' | 'diffs' | 'pending' | 'manual'
+type WbTab = 'positions' | 'orders' | 'approvals' | 'trades' | 'decisions' | 'signals' | 'gate' | 'diffs' | 'pending' | 'manual' | 'risk'
 const wbTab = ref<WbTab>('positions')
 let initialTabFromQuery = false
 const TAB_LABEL: Record<WbTab, string> = {
   positions: '持仓', orders: '委托', approvals: '待审批', trades: '成交', decisions: '决策/拦截',
   signals: '预警信号', gate: '门控快照', diffs: '差异核销', pending: '待生效', manual: '人工操作',
+  risk: '桥/风控',
 }
 
 import { listPendingChanges, discardPendingChange,
@@ -699,6 +703,7 @@ if (tab === 'pending') loadPendingChanges()
   if (tab === 'gate') void reloadGateSnapshots()
   if (tab === 'diffs') void loadDiffs()
   if (tab === 'manual') void loadManualActions()
+  if (tab === 'risk') { void loadBridge(); void loadChannelHealth(); void loadRisk() }
 }
 
 // ---- E2：每日市场门控快照（每组合每日一条，工作台回看门控判定依据）----
@@ -1345,13 +1350,15 @@ async function load() {
     initialTabFromQuery = true
     const q = new URLSearchParams(window.location.search).get('tab')
     const validTabs: WbTab[] = ['positions', 'decisions', 'orders',
-                               'approvals', 'trades', 'gate', 'signals', 'diffs', 'manual']
+                               'approvals', 'trades', 'gate', 'signals', 'diffs',
+                               'manual', 'risk']
     if (q && (validTabs as string[]).includes(q)) {
       wbTab.value = q as WbTab
       if (q === 'decisions') void reloadDecisions()
       if (q === 'gate') void reloadGateSnapshots()
       if (q === 'diffs') void loadDiffs()
       if (q === 'manual') void loadManualActions()
+      if (q === 'risk') { void loadBridge(); void loadChannelHealth(); void loadRisk() }
     }
   }
   runningEngine.value = (target?.engine as LiveEngineKey) || null
@@ -1794,6 +1801,138 @@ function scopeCellTitle(code: string): string {
 
 // ---- 运维操作：手工改账 / 差异核销（二次确认 + 后端审计）----
 const opsFeedback = ref<{ ok: boolean; text: string } | null>(null)
+
+// ---- 桥连通状态 + 账户级风控线（2026-11-30 体检补齐入口）----
+const bridge = ref<LiveBridgeStatus | null>(null)
+const bridgeBusy = ref(false)
+const bridgeError = ref('')
+const channelHealth = ref<LiveSessionChannelHealth | null>(null)
+const channelHealthBusy = ref(false)
+
+async function loadBridge() {
+  const id = watchedSessionId.value
+  if (id === null) { bridge.value = null; return }
+  bridgeBusy.value = true
+  bridgeError.value = ''
+  try { bridge.value = await getLiveSessionBridgeStatus(id) }
+  catch (e: any) {
+    bridge.value = null
+    bridgeError.value = e?.response?.data?.message || e?.message || '桥状态读取失败'
+  } finally { bridgeBusy.value = false }
+}
+
+async function loadChannelHealth() {
+  const id = watchedSessionId.value
+  if (id === null) { channelHealth.value = null; return }
+  channelHealthBusy.value = true
+  try { channelHealth.value = await getLiveSessionChannelHealth(id) }
+  catch { channelHealth.value = null }
+  finally { channelHealthBusy.value = false }
+}
+
+const bridgeBadge = computed(() => {
+  const b = bridge.value
+  if (!b || b.online === null) return { cls: 'badge-gray', text: '桥状态未知' }
+  return b.online
+    ? { cls: 'badge-green', text: '桥在线' }
+    : { cls: 'badge-red', text: '桥离线' }
+})
+
+// 会话列表异步加载完成后才有 watchedSessionId，这里跟着切会话重取桥状态
+watch(watchedSessionId, (id) => {
+  if (id === null) { bridge.value = null; return }
+  void loadBridge()
+})
+
+const risk = ref<LiveAccountRisk | null>(null)
+const riskBusy = ref(false)
+const riskError = ref('')
+const riskRecoverReason = ref('')
+const riskForm = ref({
+  enabled: false,
+  max_drawdown: '' as number | string,
+  daily_loss_limit: '' as number | string,
+})
+
+/** 后端阈值是比率（0.15），界面按百分数展示（15%）。 */
+function _pct(v: number | null | undefined): number | string {
+  return v === null || v === undefined ? '' : Number((v * 100).toFixed(4))
+}
+
+function _ratio(raw: number | string): number | null {
+  if (raw === '' || raw === null || raw === undefined) return null
+  const n = Number(raw)
+  return Number.isFinite(n) && n > 0 ? n / 100 : null
+}
+
+function _applyRisk(data: LiveAccountRisk) {
+  risk.value = data
+  riskForm.value = {
+    enabled: !!data.enabled,
+    max_drawdown: _pct(data.max_drawdown),
+    daily_loss_limit: _pct(data.daily_loss_limit),
+  }
+}
+
+async function loadRisk() {
+  const id = watchedSessionId.value
+  if (id === null) { risk.value = null; return }
+  riskBusy.value = true
+  riskError.value = ''
+  try { _applyRisk(await getLiveAccountRisk(id)) }
+  catch (e: any) {
+    risk.value = null
+    riskError.value = e?.response?.data?.message || e?.message || '账户风控读取失败'
+  } finally { riskBusy.value = false }
+}
+
+async function saveRisk() {
+  const id = watchedSessionId.value
+  if (id === null) { riskError.value = '请先聚焦一个会话'; return }
+  const body = {
+    enabled: riskForm.value.enabled,
+    max_drawdown: _ratio(riskForm.value.max_drawdown),
+    daily_loss_limit: _ratio(riskForm.value.daily_loss_limit),
+  }
+  if (riskForm.value.max_drawdown !== '' && body.max_drawdown === null) {
+    riskError.value = '最大回撤须为大于 0 的百分数'; return
+  }
+  if (riskForm.value.daily_loss_limit !== '' && body.daily_loss_limit === null) {
+    riskError.value = '单日亏损阈值须为大于 0 的百分数'; return
+  }
+  const summary = `开关=${body.enabled ? '开' : '关'}，`
+    + `最大回撤=${body.max_drawdown === null ? '不设' : (body.max_drawdown * 100) + '%'}，`
+    + `单日亏损=${body.daily_loss_limit === null ? '不设' : (body.daily_loss_limit * 100) + '%'}`
+  if (!window.confirm(`确认修改会话 #${id} 的账户级风控（运行中即时生效于后续 bar 判定）？\n\n${summary}`)) return
+  riskBusy.value = true
+  riskError.value = ''
+  try {
+    _applyRisk(await updateLiveAccountRisk(id, body))
+    opsFeedback.value = { ok: true, text: '账户级风控已保存' }
+  } catch (e: any) {
+    riskError.value = e?.response?.data?.message || e?.message || '保存失败'
+  } finally { riskBusy.value = false }
+}
+
+async function recoverRisk() {
+  const id = watchedSessionId.value
+  if (id === null) return
+  const reason = riskRecoverReason.value.trim()
+  if (!window.confirm(
+    `确认人工恢复会话 #${id} 的账户级熔断？\n\n`
+    + `恢复后新开仓恢复，峰值基准沿用当前账户；原因会写入审计。\n`
+    + `恢复原因：${reason || '（未填）'}`)) return
+  riskBusy.value = true
+  riskError.value = ''
+  try {
+    _applyRisk(await recoverLiveAccountRisk(id, reason || undefined))
+    riskRecoverReason.value = ''
+    opsFeedback.value = { ok: true, text: '账户级熔断已恢复' }
+  } catch (e: any) {
+    riskError.value = e?.response?.data?.message || e?.message || '恢复失败'
+  } finally { riskBusy.value = false }
+}
+
 
 // ---- M2 全局暂停 / 恢复（2026-11-30 体检补齐入口）----
 // 暂停只挡新开仓；卖出、止损、风控、成交回填照常（后端 set_global_halt 语义）。
@@ -2400,6 +2539,7 @@ async function testChannel() {
 onMounted(() => {
   load()
   loadEmergency()
+  loadBridge()
   // 通道在线态 15s 轮询（与决策流 SSE 互补：SSE 掉线时仍能看到状态）；
   // 同时刷新 nowTick，使「重置资金基准」在跨过 15:00 后自动解禁。
   bridgeTimer = setInterval(() => {
@@ -2616,6 +2756,26 @@ onUnmounted(() => {
       title="解除全局暂停，恢复新开仓"
       @click="toggleGlobalHalt(false)"
     >{{ emergencyBusy ? '处理中…' : '恢复新开仓' }}</button>
+    <!-- 桥连通状态（会话详情/通道区常驻；只读引擎内存态，不探活） -->
+    <span
+      class="badge" :class="bridgeBadge.cls"
+      :title="bridge
+        ? `引擎=${bridge.engine || '—'}；最近心跳=${bridge.last_heartbeat_at || '无'}`
+          + (bridge.last_error ? `；最近失败=${bridge.last_error}（${bridge.last_failure_at || '—'}）` : '')
+          + (bridge.offline_since ? `；离线自 ${bridge.offline_since}` : '')
+        : (bridgeError || '未取到桥状态')"
+      data-test="bridge-badge"
+    >{{ bridgeBadge.text }}</span>
+    <span
+      v-if="bridge?.last_heartbeat_at"
+      style="font-size:12px;color:var(--ink-faint)"
+      data-test="bridge-heartbeat"
+    >心跳 {{ bridge.last_heartbeat_at.slice(11, 19) }}</span>
+    <button
+      v-if="bridgeBusy || bridge?.online === null || bridgeError"
+      class="btn btn-sm" :disabled="bridgeBusy"
+      data-test="bridge-refresh" @click="loadBridge"
+    >{{ bridgeBusy ? '读取中…' : '↻ 桥状态' }}</button>
     <router-link to="/system" style="margin-left:auto;font-size:13px">通道配置 →</router-link>
   </div>
 
@@ -3405,6 +3565,125 @@ onUnmounted(() => {
           </tr>
         </tbody>
       </table>
+    </div>
+
+    <!-- 桥连通状态 + 账户级风控线（2026-11-30 体检补齐入口） -->
+    <div v-if="wbTab === 'risk'" data-test="risk-panel">
+      <div class="card" style="padding:12px;margin-bottom:12px">
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+          <b style="font-size:13px">桥连通状态</b>
+          <span class="badge" :class="bridgeBadge.cls" data-test="risk-bridge-online">{{ bridgeBadge.text }}</span>
+          <span class="form-hint">目标会话：{{ watchedSessionId === null ? '未聚焦' : '#' + watchedSessionId }}</span>
+          <button class="btn btn-sm" :disabled="bridgeBusy" data-test="risk-bridge-refresh" @click="loadBridge">
+            {{ bridgeBusy ? '读取中…' : '↻ 刷新桥状态' }}
+          </button>
+          <button class="btn btn-sm" :disabled="channelHealthBusy" @click="loadChannelHealth">
+            {{ channelHealthBusy ? '检测中…' : '↻ 通道体检' }}
+          </button>
+        </div>
+        <p v-if="bridgeError" style="color:var(--red);font-size:12px;margin:0 0 8px">{{ bridgeError }}</p>
+        <table v-if="bridge">
+          <tbody>
+            <tr><th style="width:140px">引擎</th><td>{{ bridge.engine || '—' }}</td></tr>
+            <tr><th>最近一次心跳</th><td>{{ bridge.last_heartbeat_at || '尚无（引擎未运行或刚启动）' }}</td></tr>
+            <tr><th>最近一次失败</th><td>
+              {{ bridge.last_failure_at || '无' }}
+              <span v-if="bridge.last_error" style="color:var(--red)">（{{ bridge.last_error }}）</span>
+            </td></tr>
+            <tr><th>离线起始</th><td>{{ bridge.offline_since || '当前未离线' }}</td></tr>
+            <tr><th>会话状态</th><td>{{ bridge.status }}</td></tr>
+          </tbody>
+        </table>
+        <p class="form-hint" style="margin:8px 0 0">
+          心跳由引擎主循环每轮写入；本页只读内存态，不会为了刷新而向柜台/桥发探针。
+        </p>
+
+        <template v-if="channelHealth">
+          <div style="margin-top:10px;border-top:1px solid var(--line);padding-top:8px">
+            <div style="font-size:13px;font-weight:600;margin-bottom:6px">通道体检（channel-health）</div>
+            <p style="font-size:12px;margin:0 0 6px">{{ channelHealth.advice }}</p>
+            <table>
+              <thead><tr><th>角色</th><th>引擎</th><th>在线</th><th>来源</th><th>说明</th><th>检测时间</th></tr></thead>
+              <tbody>
+                <tr v-for="(c, i) in [channelHealth.primary, channelHealth.backup]" :key="i" v-show="c">
+                  <td>{{ i === 0 ? '主通道' : '备用通道' }}</td>
+                  <td>{{ c?.label || c?.engine || '—' }}</td>
+                  <td>
+                    <span class="badge"
+                          :class="c?.online === true ? 'badge-green' : (c?.online === false ? 'badge-red' : 'badge-gray')">
+                      {{ c?.online === true ? '在线' : (c?.online === false ? '离线' : '未知') }}
+                    </span>
+                  </td>
+                  <td>{{ c?.online_source || '—' }}</td>
+                  <td style="max-width:320px;white-space:normal">{{ c?.detail || '—' }}</td>
+                  <td>{{ c?.checked_at || '—' }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </template>
+      </div>
+
+      <div class="card" style="padding:12px">
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+          <b style="font-size:13px">账户级风控线</b>
+          <span v-if="risk" class="badge" :class="risk.halted ? 'badge-red' : 'badge-green'">
+            {{ risk.halted ? '已熔断' : '正常' }}
+          </span>
+          <span v-if="risk?.breaker_active" class="badge badge-red">回撤熔断生效</span>
+          <span v-if="risk?.daily_pause_active" class="badge badge-orange">单日亏损暂停</span>
+          <button class="btn btn-sm" :disabled="riskBusy" @click="loadRisk">
+            {{ riskBusy ? '读取中…' : '↻ 刷新' }}
+          </button>
+        </div>
+        <p v-if="riskError" style="color:var(--red);font-size:12px;margin:0 0 8px">{{ riskError }}</p>
+        <p class="form-hint" style="margin:0 0 10px">
+          账户级（跨组合汇总）阈值；运行中保存即时生效于后续 bar 判定。阈值留空 = 不设该条线。
+        </p>
+        <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:0 14px">
+          <label class="field">
+            <span>启用账户级风控</span>
+            <select v-model="riskForm.enabled">
+              <option :value="true">开启</option>
+              <option :value="false">关闭</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>最大回撤（%）</span>
+            <input v-model="riskForm.max_drawdown" type="number" step="0.1" min="0" placeholder="如 15 = 15%">
+          </label>
+          <label class="field">
+            <span>单日亏损阈值（%）</span>
+            <input v-model="riskForm.daily_loss_limit" type="number" step="0.1" min="0" placeholder="如 5 = 5%">
+          </label>
+        </div>
+        <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">
+          <button class="btn btn-sm btn-primary" :disabled="riskBusy || watchedSessionId === null"
+                  data-test="risk-save" @click="saveRisk">保存风控配置</button>
+        </div>
+        <table v-if="risk" style="margin-top:10px">
+          <tbody>
+            <tr><th style="width:140px">熔断状态</th><td>{{ risk.halted ? '已熔断（需人工恢复）' : '正常' }}</td></tr>
+            <tr><th>今日触发次数</th><td>{{ risk.triggers }}</td></tr>
+            <tr><th>峰值资产</th><td>{{ risk.peak_value }}</td></tr>
+            <tr><th>昨收基准</th><td>{{ risk.prev_close_value ?? '—' }}</td></tr>
+            <tr><th>熔断触发日</th><td>{{ risk.breaker_trigger_date || '—' }}</td></tr>
+            <tr><th>人工恢复过</th><td>{{ risk.manual_recovery ? '是' : '否' }}</td></tr>
+          </tbody>
+        </table>
+        <div style="margin-top:10px;border-top:1px solid var(--line);padding-top:8px">
+          <label class="field">
+            <span>恢复原因（写入审计）</span>
+            <input v-model="riskRecoverReason" placeholder="如：已核对回撤来源，人工确认恢复"
+                   data-test="risk-recover-reason">
+          </label>
+          <button class="btn btn-sm" :disabled="riskBusy || watchedSessionId === null || !risk?.halted"
+                  data-test="risk-recover" @click="recoverRisk"
+                  title="仅在已熔断时可用；恢复后新开仓恢复，峰值基准沿用当前账户">
+            人工恢复熔断
+          </button>
+        </div>
+      </div>
     </div>
 
     <!-- I1/I4 人工操作（补单 / 补成交 / 平仓 / 现金改账）：全部走既有提交链并写审计 -->

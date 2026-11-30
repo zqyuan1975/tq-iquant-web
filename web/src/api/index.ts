@@ -2487,6 +2487,101 @@ export async function getManualActions(sessionId: number, limit = 100) {
   return res.data.data
 }
 
+// ---------------------------------------------------------------------------
+// 桥连通状态 / 账户级风控线（2026-11-30 体检补齐入口）
+// ---------------------------------------------------------------------------
+export interface LiveBridgeStatus {
+  /** true=在线 / false=离线 / null=未知（引擎未运行或尚无心跳） */
+  online: boolean | null
+  /** 会话状态 running/stopped/…；引擎未注册时取库内状态 */
+  status: string
+  engine: string | null
+  /** 最近一次心跳成功时刻（+08:00） */
+  last_heartbeat_at: string | null
+  /** 最近一次心跳失败时刻（+08:00） */
+  last_failure_at: string | null
+  /** 最近一次失败原因（heartbeat_failed / 桥异常文本） */
+  last_error: string | null
+  /** 本轮离线起始时刻（在线时为 null） */
+  offline_since: string | null
+}
+
+export async function getLiveSessionBridgeStatus(sessionId: number) {
+  const res = await api.get<ApiResponse<LiveBridgeStatus>>(
+    `/live/sessions/${sessionId}/bridge-status`)
+  return res.data.data
+}
+
+export interface LiveAccountRisk {
+  enabled: boolean
+  /** 账户级最大回撤阈值（0.15 = 15%），null=未设 */
+  max_drawdown: number | null
+  /** 单日亏损阈值（0.05 = 5%），null=未设 */
+  daily_loss_limit: number | null
+  halted: boolean
+  breaker_active: boolean
+  daily_pause_active: boolean
+  triggers: number
+  manual_recovery: boolean
+  peak_value: number
+  prev_close_value: number | null
+  last_date: string | null
+  breaker_trigger_date: string | null
+  running: boolean
+}
+
+export async function getLiveAccountRisk(sessionId: number) {
+  const res = await api.get<ApiResponse<LiveAccountRisk>>(
+    `/live/sessions/${sessionId}/account-risk`)
+  return res.data.data
+}
+
+/** 配置账户级开关与阈值（运行中即时生效于后续 bar 判定）。 */
+export async function updateLiveAccountRisk(
+  sessionId: number,
+  body: { enabled: boolean; max_drawdown?: number | null; daily_loss_limit?: number | null },
+) {
+  const res = await api.put<ApiResponse<LiveAccountRisk>>(
+    `/live/sessions/${sessionId}/account-risk`, body)
+  return res.data.data
+}
+
+/** 人工恢复账户级熔断（记原因；运行中同步内存态）。 */
+export async function recoverLiveAccountRisk(sessionId: number, reason?: string) {
+  const res = await api.post<ApiResponse<LiveAccountRisk>>(
+    `/live/sessions/${sessionId}/account-risk/recover`,
+    { ...(reason ? { reason } : {}) })
+  return res.data.data
+}
+
+/** 公司行为诊断项（收盘后按「复权/原始比值跳变」推测的未登记除权事件）。 */
+export interface CorporateActionDiagnostic {
+  id: number
+  diagnostic_type: string
+  code: string
+  break_date: string | null
+  prev_trade_date: string | null
+  implied_ratio: number | null
+  implied_drop_pct: number | null
+  prev_close: number | null
+  implied_ex_price: number | null
+  suspected_event_type: string | null
+  window_start: string | null
+  window_end: string | null
+  source: string | null
+  created_at: string | null
+}
+
+export async function getCorporateActionDiagnostics(params?: {
+  page?: number; page_size?: number; diagnostic_type?: string
+}) {
+  const res = await api.get<ApiResponse<{
+    total: number; page: number; page_size: number
+    items: CorporateActionDiagnostic[]
+  }>>('/corporate-actions/diagnostics', { params })
+  return res.data.data
+}
+
 /** G4：盘前效果统计（只读，按日/周）。 */
 export interface LivePreOpenBucket {
   bucket: string

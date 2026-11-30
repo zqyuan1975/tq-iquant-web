@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 
 // 会话 CRUD/启停 + 工作台历史查询 + 组合选单全走 ../api 客户端（import 的即 mock 的 vi.fn）
-const { mockGetLiveSessions, mockCreateLiveSession, mockStartLiveSession, mockStopLiveSession, mockGetLiveChannel, mockTestLiveChannel, mockGetLiveSession, mockGetWatchdogStatus, mockGetLiveAccountPreview, mockResetLiveBaseline, mockGetLiveParamsDrift, mockGetLiveCashFlows, mockCreateLiveCashFlow, mockGetLiveDataHealth, mockGetLivePositionScopes, mockSetLivePositionScope, mockAdjustLivePosition, mockGetLiveReconciliationDiffs, mockResolveLiveReconciliationDiff, mockGetEmergencyState, mockPauseAllSessions, mockResumeAllSessions, mockSubmitManualOrder, mockGetManualActions } = vi.hoisted(() => ({
+const { mockGetLiveSessions, mockCreateLiveSession, mockStartLiveSession, mockStopLiveSession, mockGetLiveChannel, mockTestLiveChannel, mockGetLiveSession, mockGetWatchdogStatus, mockGetLiveAccountPreview, mockResetLiveBaseline, mockGetLiveParamsDrift, mockGetLiveCashFlows, mockCreateLiveCashFlow, mockGetLiveDataHealth, mockGetLivePositionScopes, mockSetLivePositionScope, mockAdjustLivePosition, mockGetLiveReconciliationDiffs, mockResolveLiveReconciliationDiff, mockGetEmergencyState, mockPauseAllSessions, mockResumeAllSessions, mockSubmitManualOrder, mockGetManualActions, mockGetBridgeStatus, mockGetAccountRisk, mockUpdateAccountRisk, mockRecoverAccountRisk, mockGetChannelHealth } = vi.hoisted(() => ({
   mockGetLiveSessions: vi.fn(),
   mockCreateLiveSession: vi.fn(),
   mockStartLiveSession: vi.fn(),
@@ -27,6 +27,11 @@ const { mockGetLiveSessions, mockCreateLiveSession, mockStartLiveSession, mockSt
   mockResumeAllSessions: vi.fn(),
   mockSubmitManualOrder: vi.fn(),
   mockGetManualActions: vi.fn(),
+  mockGetBridgeStatus: vi.fn(),
+  mockGetAccountRisk: vi.fn(),
+  mockUpdateAccountRisk: vi.fn(),
+  mockRecoverAccountRisk: vi.fn(),
+  mockGetChannelHealth: vi.fn(),
 }))
 vi.mock('../api', () => ({
   getLiveSessions: mockGetLiveSessions,
@@ -55,6 +60,11 @@ vi.mock('../api', () => ({
   manualClosePosition: vi.fn(),
   adjustLiveCash: vi.fn(),
   getManualActions: mockGetManualActions,
+  getLiveSessionBridgeStatus: mockGetBridgeStatus,
+  getLiveAccountRisk: mockGetAccountRisk,
+  updateLiveAccountRisk: mockUpdateAccountRisk,
+  recoverLiveAccountRisk: mockRecoverAccountRisk,
+  getLiveSessionChannelHealth: mockGetChannelHealth,
   getLivePositions: vi.fn(),
   getLiveOrders: vi.fn(),
   getLiveTrades: vi.fn(),
@@ -2494,6 +2504,118 @@ describe('LiveSessions — warnings 与恢复事件（P2/P3）', () => {
 })
 
 // ---- 任务三：运维端点入口（手工改账 / 差异核销）----
+describe('LiveSessions — 桥状态 / 账户级风控（2026-11-30 体检补齐入口）', () => {
+  const running = {
+    id: 4, name: '实盘B', mode: 'live', engine: 'tdx', execution_mode: 'manual',
+    status: 'running', started_at: '2026-11-30T09:00:00', stopped_at: null,
+    portfolio_ids: [1],
+  }
+  const bridgeOk = {
+    online: true, status: 'running', engine: 'tdx',
+    last_heartbeat_at: '2026-11-30T09:26:31+08:00',
+    last_failure_at: '2026-11-30T09:20:00+08:00',
+    last_error: 'heartbeat_failed', offline_since: null,
+  }
+  const riskNormal = {
+    enabled: true, max_drawdown: 0.15, daily_loss_limit: 0.05,
+    halted: false, breaker_active: false, daily_pause_active: false,
+    triggers: 2, manual_recovery: false, peak_value: 250000,
+    prev_close_value: 242000, last_date: '2026-11-28',
+    breaker_trigger_date: null, running: true,
+  }
+
+  beforeEach(() => {
+    ;(getLiveSessions as any).mockResolvedValue([running])
+    ;(getPortfolios as any).mockResolvedValue([
+      { id: 1, name: '组合A', strategies: [{ id: 11 }] },
+    ])
+    ;(getFormulas as any).mockResolvedValue([])
+    ;(mockGetEmergencyState as any).mockResolvedValue({
+      halt_new_positions: false, reason: null, operator: null, updated_at: null,
+    })
+    ;(mockGetBridgeStatus as any).mockResolvedValue(bridgeOk)
+    ;(mockGetChannelHealth as any).mockResolvedValue({
+      session_id: 4, advice: '主通道在线', failover_enabled: false,
+      primary: {
+        engine: 'tdx', label: '通达信TQ', online: true, online_source: 'snapshot',
+        detail: 'ok', checked_at: '2026-11-30T09:26:40+08:00',
+      },
+      backup: null,
+    })
+    ;(mockGetAccountRisk as any).mockResolvedValue(riskNormal)
+  })
+
+  it('通道区展示桥状态徽标与最近心跳', async () => {
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    expect(w.find('[data-test="bridge-badge"]').text()).toContain('桥在线')
+    expect(w.find('[data-test="bridge-heartbeat"]').text()).toContain('09:26:31')
+  })
+
+  it('桥离线时徽标转红并给出失败原因', async () => {
+    ;(mockGetBridgeStatus as any).mockResolvedValue({
+      ...bridgeOk, online: false, offline_since: '2026-11-30T09:25:00+08:00',
+    })
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    expect(w.find('[data-test="bridge-badge"]').text()).toContain('桥离线')
+  })
+
+  it('账户风控：百分数按比率保存，且需二次确认', async () => {
+    ;(mockUpdateAccountRisk as any).mockResolvedValue({
+      ...riskNormal, max_drawdown: 0.2, daily_loss_limit: 0.08,
+    })
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+
+    const w = mount(LiveSessions)
+    await flushPromises()
+    const tabBtn = w.findAll('button').find((b) => b.text() === '桥/风控')
+    expect(tabBtn).toBeTruthy()
+    await tabBtn!.trigger('click')
+    await flushPromises()
+
+    // 15% / 5% 回填
+    const panel = w.find('[data-test="risk-panel"]')
+    expect((panel.find('[data-test="risk-save"]').exists())).toBe(true)
+
+    const inputs = panel.findAll('input')
+    await inputs[0].setValue('20')
+    await inputs[1].setValue('8')
+    await panel.find('[data-test="risk-save"]').trigger('click')
+    await flushPromises()
+
+    expect(confirmSpy).toHaveBeenCalled()
+    expect(mockUpdateAccountRisk).toHaveBeenCalledWith(4, {
+      enabled: true, max_drawdown: 0.2, daily_loss_limit: 0.08,
+    })
+  })
+
+  it('账户风控：未熔断时恢复按钮禁用，熔断后可恢复', async () => {
+    ;(mockUpdateAccountRisk as any).mockResolvedValue(riskNormal)
+    const w = mount(LiveSessions)
+    await flushPromises()
+    const tabBtn = w.findAll('button').find((b) => b.text() === '桥/风控')
+    await tabBtn!.trigger('click')
+    await flushPromises()
+
+    const recoverBtn = w.find('[data-test="risk-recover"]')
+    expect(recoverBtn.attributes('disabled')).toBeDefined()
+
+    // 熔断态 → 可恢复
+    ;(mockGetAccountRisk as any).mockResolvedValue({
+      ...riskNormal, halted: true, breaker_active: true,
+    })
+    ;(mockRecoverAccountRisk as any).mockResolvedValue({ ...riskNormal, halted: false })
+    vi.spyOn(window, 'confirm').mockReturnValue(true)
+    await w.findAll('button').find((b) => b.text() === '↻ 刷新')!.trigger('click')
+    await flushPromises()
+    const recoverBtn2 = w.find('[data-test="risk-recover"]')
+    expect(recoverBtn2.attributes('disabled')).toBeUndefined()
+  })
+})
+
 describe('LiveSessions — 实盘应急与人工操作入口（2026-11-30 体检补齐）', () => {
   const running = {
     id: 3, name: '实盘A', mode: 'live', engine: 'tdx', execution_mode: 'manual',
