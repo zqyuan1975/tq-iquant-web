@@ -643,6 +643,28 @@ def _defaults() -> dict:
             # 成型根若穿越阈值只记「成型根告警」，不生成命令单、不下单。
             # False＝旧行为（判定价含当日成型日线/未收盘 30 分钟根）。
             "holdings_closed_bar_only": True,
+            # 回测成交口径（2026-11-30）：与实盘三步法时序对齐——T 日盘后出池、
+            # T+1 14:00–14:30 的 30 分钟根收线确认、14:31–14:50 的 1 分钟 VWAP 成交。
+            # minute_root 留空 = 用顶层 tdx_path/vipdoc；缺 1 分钟先降级 30 分钟开盘，
+            # 再缺回落日线收盘并打 fill_fallback 标（两层都可在 fill 段关闭）。
+            "backtest": {
+                "minute_root": "",
+                "confirm_tail_bars": 0,       # 0 = 全历史（口径最严）
+                "fill": {
+                    "window_start": "14:31",
+                    "window_end": "14:50",
+                    "confirm_label": "14:30",
+                    "allow_30m_open_fallback": True,
+                    "allow_daily_close_fallback": True,
+                },
+                "cost": {
+                    "commission_rate": 0.00025,    # 佣金万 2.5
+                    "commission_min": 5.0,         # 单笔最低 5 元
+                    "stamp_duty_rate": 0.0005,     # 印花税千 0.5（仅卖出）
+                    "transfer_fee_rate": 0.00001,  # 过户费十万分之一（双向）
+                    "slippage_bps": 10.0,          # 滑点 10bp
+                },
+            },
             "default_engine": "tdx_tq",
             "execution_mode": "live",         # 缠论实盘初始默认：通达信 TQ 真实下单（人工确认队列前置）
             "order_timeout_seconds": 180,     # submitted 超时撤单阈值（与主链同默认）

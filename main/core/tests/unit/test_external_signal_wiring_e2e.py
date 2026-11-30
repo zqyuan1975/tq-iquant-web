@@ -135,14 +135,13 @@ def test_external_signal_file_end_to_end(tmp_path, caplog):
         assert orders[0].bar_time == datetime.strptime(minute, "%Y-%m-%d %H:%M")
         assert "external signal inject:" in caplog.text
 
-        # 同分钟晚到第二行（不同代码、同池）= 被消费但不重复下单同代码同方向；
-        # 且源层有 same-minute 留痕
+        # 同分钟晚到第二行（同代码同槽同分钟）= 被消费但不重复处理/下单
         _append_tdx_row(path, "600000", "浦发银行", minute,
                         "9.31", "1.10%", "100", "分时突击")
         eng._tick_external_signals()
         assert len(_orders(factory)) == 1
         assert "same-minute row consumed" in caplog.text
-        assert "already consumed" in caplog.text
+        assert "duplicate row ignored" in caplog.text
 
         # 池外代码：不产生委托，留 out of scope 痕迹
         _append_tdx_row(path, "300456", "赛微电子", minute,

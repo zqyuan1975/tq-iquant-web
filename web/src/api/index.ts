@@ -2239,6 +2239,9 @@ export interface LivePositionItem {
   // 池外外部仓（代码不在任何组合股票池）：true 时前端显示「池外·不参与风控」徽章；
   // 旧接口缺省/池信息未知时按 false 降级（不显示徽章）
   out_of_pool?: boolean
+  // 平台自己买入且未平掉的股数（槽位闸口径）：>0 才占 max_positions 名额，
+  // 账户原有/手工导入仓恒 0；旧接口缺省时前端按「—」处理
+  platform_quantity?: number
   // D6 峰值（移动止损基准）：峰值价格 / 峰值日期 / 来源（bar/table/period/daily/
   // snapshot/cost/import）与中文标签；旧接口缺省时前端显示「—」
   highest_price?: number
@@ -2737,7 +2740,8 @@ export async function searchDecisionEvents(filters: DecisionEventSearchFilters =
 }
 
 // ---- 预警信号（alert 模式）：live.session_signals ----
-// 字段对齐 live_service.serialize_signal；alert_status: sent|failed|skipped 等
+// 字段对齐 live_service.serialize_signal；
+// alert_status: sent|failed|skipped|blocked_window（TQ 收盘保护窗暂缓，15:10 后自动补推）
 export interface LiveSignalItem {
   id: number
   portfolio_id: number
@@ -2751,8 +2755,8 @@ export interface LiveSignalItem {
   trigger_value: number
   price: string | null
   execution_mode: string
-  status: string  // new|notified|...
-  alert_status: string | null  // sent|failed|skipped
+  status: string  // new|alerted|failed|blocked_window
+  alert_status: string | null  // sent|failed|skipped|blocked_window
   alert_error: string | null
   tdx_run_id: string | null
   created_at: string | null
@@ -2993,6 +2997,142 @@ export async function getLiveDataHealth(sessionId: number, autoFill = true) {
   const res = await api.get<ApiResponse<Record<string, any>>>(
     `/live/sessions/${sessionId}/data-health`,
     { params: { auto_fill: autoFill } },
+  )
+  return res.data.data
+}
+
+// ---- 外部信号单（通达信条件预警 / 手动粘贴）：看板 + 预览 + 导入 ----
+export interface ExternalSignalSizing {
+  strategy_id: number
+  portfolio_id: number
+  period: string
+  in_pool: boolean
+  holding: boolean
+  max_positions: number | null
+  positions_used: number
+  strategy_fund: number
+  buy_quantity: number
+  buy_amount: number
+  sell_quantity: number
+  sell_amount: number
+  note: string
+}
+
+export interface ExternalSignalOrder {
+  id: number
+  trade_type: string
+  quantity: number
+  filled_quantity: number
+  filled_price: number | null
+  status: string
+  price: number | null
+  error_message: string | null
+}
+
+export interface ExternalSignalRow {
+  id: number
+  slot_id: number | null
+  source: string
+  raw_line: string | null
+  code: string
+  name: string | null
+  formula_name: string
+  period: string | null
+  signal_time: string | null
+  price: number | null
+  direction: string
+  status: string
+  reason: string | null
+  order_ids: number[]
+  orders: ExternalSignalOrder[]
+  sizing: ExternalSignalSizing[]
+}
+
+export interface ExternalSignalSlot {
+  id: number
+  code: string
+  trade_date: string
+  direction: string
+  formula_name: string
+  period: string
+  first_time: string | null
+  last_time: string | null
+  trigger_count: number
+  latest_price: number | null
+  status: string
+  status_reason: string | null
+  injected_at: string | null
+  injected_price: number | null
+  superseded_count: number
+  drift_alerted: boolean
+  verify_status: string | null
+  verify_reason: string | null
+  verify_at: string | null
+}
+
+export interface ExternalSignalBoard {
+  status: Record<string, any>
+  risk_notice: string
+  date: string
+  slots: ExternalSignalSlot[]
+  rows: ExternalSignalRow[]
+  summary: Record<string, number>
+  limit: number
+}
+
+/** 外部信号单看板（只读）：来源状态 + 今日信号槽 + 逐行记录与拒绝原因。 */
+export async function getExternalSignals(sessionId: number, limit = 200) {
+  const res = await api.get<ApiResponse<ExternalSignalBoard>>(
+    `/live/sessions/${sessionId}/external-signals`, { params: { limit } })
+  return res.data.data
+}
+
+export interface ExternalSignalPreviewRow {
+  line_no: number
+  raw: string
+  status: string
+  reason: string
+  code: string | null
+  name: string | null
+  signal_time: string | null
+  price: number | null
+  formula_name: string | null
+  sizing: ExternalSignalSizing[]
+}
+
+export interface ExternalSignalPreview {
+  date: string
+  source: string
+  formula_names: string[]
+  status: string
+  risk_notice: string
+  rows: ExternalSignalPreviewRow[]
+  summary: { total: number; ok: number; rejected: number }
+}
+
+/** 只读解析预览：逐行给「会不会导入/为什么拒绝」+ 预计股数/资金/名额。 */
+export async function previewExternalSignals(
+  sessionId: number, content?: string,
+) {
+  const res = await api.post<ApiResponse<ExternalSignalPreview>>(
+    `/live/sessions/${sessionId}/external-signals/preview`,
+    content != null ? { content } : {},
+  )
+  return res.data.data
+}
+
+/** 手动导入：运行中 + 已启用外部信号 + 可导入时段；逐行走同一注入链。 */
+export async function importExternalSignals(
+  sessionId: number, content?: string,
+) {
+  const res = await api.post<ApiResponse<{
+    imported: Array<Record<string, any>>
+    parsed: ExternalSignalPreviewRow[]
+    risk_notice: string
+    summary: { total: number; ok: number; rejected: number }
+  }>>(
+    `/live/sessions/${sessionId}/external-signals/import`,
+    content != null ? { content } : {},
   )
   return res.data.data
 }
@@ -3271,6 +3411,11 @@ export interface LiveCashFlowItem {
   amount: string          // 有符号：>0 流入，<0 流出
   flow_date: string | null
   note: string | null
+  /** C2 红冲关系：本行冲销的原流水 id（红冲行自身不可再被冲正）。 */
+  reversal_of_id?: number | null
+  /** 原流水被哪条红冲行冲销（非空即已作废，界面划线）。 */
+  reversed_by_id?: number | null
+  voided?: boolean
   created_at: string | null
 }
 
@@ -3303,6 +3448,94 @@ export async function createLiveCashFlow(
     amount: string; flow_date: string | null; note: string | null
     net_inflow: string; engine_applied: boolean
   }>>(`/live/sessions/${sessionId}/cash-flows`, req)
+  return res.data.data
+}
+
+/** C2 现金流红冲（禁止物理删除）：反向补一笔并作废旧行，note 由后端写入红冲行留痕。 */
+export async function reverseLiveCashFlow(
+  sessionId: number, flowId: number, note: string,
+) {
+  const res = await api.post<ApiResponse<{
+    id: number; session_id: number; portfolio_id: number; flow_type: string
+    amount: string; flow_date: string | null; note: string | null
+    reversal_of_id: number; net_inflow: string; engine_applied: boolean
+  }>>(`/live/sessions/${sessionId}/cash-flows/${flowId}/reverse`, { note })
+  return res.data.data
+}
+
+/** 停止会话的结构化审计留痕（读 logs/stop_audit.jsonl，最新在前）。 */
+export interface LiveStopAuditItem {
+  ts: string
+  event: string
+  session_id: number
+  session_name: string | null
+  source_ip: string | null
+  source_port: number | null
+  operator: string
+  result: string
+  reason: string
+  status_before: string | null
+  status_after: string | null
+  process: string
+}
+
+export async function getLiveStopAudits(sessionId: number, limit = 50) {
+  const res = await api.get<ApiResponse<{ items: LiveStopAuditItem[]; path: string }>>(
+    `/live/sessions/${sessionId}/stop-audits`, { params: { limit } })
+  return res.data.data
+}
+
+/** C4 每日对账日报（金额为两位小数字符串；同一会话+日期覆盖更新）。 */
+export interface LiveReconciliationReportItem {
+  id: number
+  live_session_id: number
+  report_date: string | null
+  engine: string | null
+  positions_total: number | null
+  positions_matched: number | null
+  positions_diff: number | null
+  cash_expected: string | null
+  cash_actual: string | null
+  cash_diff: string | null
+  equity_expected: string | null
+  equity_actual: string | null
+  equity_deviation_pct: string | null
+  order_count: number | null
+  trade_count: number | null
+  detail: Record<string, unknown> | null
+  created_at: string | null
+  updated_at: string | null
+}
+
+export async function getLiveReconciliationReports(sessionId: number, limit = 30) {
+  const res = await api.get<ApiResponse<LiveReconciliationReportItem[]>>(
+    `/live/sessions/${sessionId}/reports`, { params: { limit } })
+  return res.data.data
+}
+
+/** 立即生成当日对账日报（需会话运行中：以运行中的柜台快照为准，否则后端 409）。 */
+export async function generateLiveReconciliationReport(sessionId: number) {
+  const res = await api.post<ApiResponse<LiveReconciliationReportItem>>(
+    `/live/sessions/${sessionId}/reports`)
+  return res.data.data
+}
+
+/** A3 组合资金日序列（日终 14:30 落库；按日倒序，每组合每日一条）。 */
+export interface LivePortfolioDailyItem {
+  trade_date: string
+  portfolio_strategy_id: number
+  cash: number | null
+  market_value: number | null
+  total_value: number | null
+  risk_value: number | null
+  weight: number | null
+  position_count: number | null
+  detail: Record<string, unknown> | null
+}
+
+export async function getLivePortfolioDaily(sessionId: number, days = 30) {
+  const res = await api.get<ApiResponse<LivePortfolioDailyItem[]>>(
+    `/live/sessions/${sessionId}/portfolio-daily`, { params: { days } })
   return res.data.data
 }
 
@@ -4798,6 +5031,24 @@ export async function createSelectionScheme(req: {
 
 export async function getSelectionScheme(id: number) {
   const res = await api.get<ApiResponse<SelectionSchemeDetail>>(`/selection/schemes/${id}`)
+  return res.data.data
+}
+
+/** 方案元信息编辑（名称/描述/启用状态）；修订版本仍通过版本接口新建，历史不可改写。 */
+export async function updateSelectionScheme(
+  id: number,
+  req: { name?: string; description?: string; status?: 'active' | 'archived' },
+) {
+  const res = await api.put<ApiResponse<{
+    id: number; name: string; pool_key: string; status: string
+  }>>(`/selection/schemes/${id}`, req)
+  return res.data.data
+}
+
+/** 方案版本历史（新→旧）；用于独立刷新/回看，回滚目标通过 activateSelectionVersion 启用。 */
+export async function getSelectionSchemeVersions(schemeId: number) {
+  const res = await api.get<ApiResponse<SelectionVersionItem[]>>(
+    `/selection/schemes/${schemeId}/versions`)
   return res.data.data
 }
 

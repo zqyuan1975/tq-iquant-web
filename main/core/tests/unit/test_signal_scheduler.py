@@ -238,6 +238,76 @@ def test_execute_inject_completed_caps_bars_and_price():
     assert mon.calls
 
 
+def test_execute_inject_takes_channel_at_p0_in_protected_window():
+    """TQ 闸回归：日线轮次（15:05）在保护窗内，取数必须按 P0 取通道。
+
+    背景（2026-11-30 封装版实证）：15:05 日线信号轮次落在 TQ 收盘保护窗
+    14:55–15:10 内，``_quote`` 若按默认 P1 取会被闸整体拒绝 → 整批日线信号
+    丢失。信号轮的取数属主链，与公式计算同口径 P0；推送（send_warn）仍走 P1，
+    窗内被拒由 SignalMonitor 记 blocked_window，15:10 后自动补推。
+    """
+    from datetime import timedelta, timezone
+
+    from core.tq import gate as tq_gate
+
+    strategy = _strategy(signal_frequency="1d", signal_at="15:05",
+                         signal_data_end="completed")
+    md = ExecuteMarketData()
+    seen = []
+    disp = SimpleNamespace(
+        query_quote=lambda code, period="1m", count=10: (
+            seen.append(tq_gate.current_priority())
+            # 真闸：若未按 P0 取通道，保护窗内这里会抛 TdxTaskBlocked
+            or _assert_p0_and_return()
+        )
+    )
+    ctx = SimpleNamespace(
+        portfolios=[SimpleNamespace(portfolio_id=1, strategies=[strategy])],
+        code_period_count={}, dispatcher=disp)
+    sched = SignalScheduler(
+        ctx, md,
+        lambda: FakeCalendar([date(2026, 11, 23)]),
+        {1: "momentum"}, {"momentum": 200}, {1: 10}, FakeMonitor(), FakeAlert(),
+    )
+    batch = DueBatch(
+        portfolio=ctx.portfolios[0], strategies=[strategy],
+        frequency="1d", period="1d", mode="inject",
+        bar_time=datetime(2026, 11, 23, 15, 5),
+        data_end_date=date(2026, 11, 23),
+    )
+    tq_gate.reset_for_tests(
+        config=dict(tq_gate.DEFAULT_GATE_CONFIG),
+        clock=lambda: datetime(2026, 11, 23, 15, 5,
+                              tzinfo=timezone(timedelta(hours=8))),
+        trading_day_fn=lambda d: True,
+        live_running_fn=lambda: True,
+    )
+    tq_gate.GATE.reset_state()
+    try:
+        blocked = False
+        try:
+            tq_gate.GATE.acquire(tq_gate.P1, timeout=1)
+            tq_gate.GATE.release()
+        except tq_gate.TdxTaskBlocked:
+            blocked = True
+        assert blocked, "注入时钟应处于 14:55–15:10 保护窗"
+
+        sched.execute(batch)
+    finally:
+        tq_gate.reset_for_tests()
+        tq_gate.GATE.reset_state()
+
+    assert seen and all(level == tq_gate.P0 for level in seen), seen
+
+
+def _assert_p0_and_return():
+    from core.tq import gate as tq_gate
+    level = tq_gate.current_priority()
+    assert tq_gate.GATE.acquire(level, timeout=1)
+    tq_gate.GATE.release()
+    return list(_BARS)
+
+
 def test_execute_tolerates_none_monitor_and_alert():
     strategy = _strategy(signal_frequency="1d", signal_at="14:30",
                          signal_data_end="completed")

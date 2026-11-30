@@ -196,6 +196,38 @@ def test_postmarket_data_not_ready_skips_rebuild(monkeypatch):
     assert called["n"] == 0
 
 
+def test_postmarket_rejects_intraday_snapshot_day_bar(monkeypatch):
+    """末行日期对得上但当日行是盘中快照（settled=False）→ 不得算复盘、显式告警。
+
+    2026-11-30 实证：缓存当日行 saved_at=10:01、close 13.43（真实收盘 13.55），
+    旧逻辑只看 target_date 就判定 data_ready，复盘/评分全用 10:00 的价。
+    """
+    from core.chan import chan_timetable_service as svc
+    from core.chan import chan_data_service, chan_review_service
+
+    monkeypatch.setattr(svc, "settings", lambda: {
+        **svc.DEFAULT_SETTINGS, "enabled": True,
+        "postmarket_refresh": True, "postmarket_rebuild": True})
+    monkeypatch.setattr(chan_data_service, "refresh", lambda count=15: {
+        "ok": True, "message": "完成 219/219", "reason_code": None})
+    monkeypatch.setattr(chan_data_service, "health", lambda: {
+        "target_date": "2026-11-30", "expected_date": "2026-11-30",
+        "settled": False, "unsettled_files": 219})
+    called = {"n": 0}
+
+    def _rebuild(day):
+        called["n"] += 1
+        return {"status": "ok"}
+
+    monkeypatch.setattr(chan_review_service, "rebuild_review", _rebuild)
+
+    out = svc.postmarket(now=datetime(2026, 11, 30, 15, 16))
+    assert out["ok"] is False
+    assert out["data_ready"] is False and out["data_settled"] is False
+    assert called["n"] == 0
+    assert any("未按收盘落定" in e for e in out["errors"]), out["errors"]
+
+
 def test_postmarket_records_operations_and_three_step(monkeypatch, tmp_path):
     from core.chan import chan_timetable_service as svc
     from core.chan import chan_data_service, chan_holdings_service, chan_review_service

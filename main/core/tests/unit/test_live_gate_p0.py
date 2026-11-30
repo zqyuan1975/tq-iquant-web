@@ -223,6 +223,62 @@ def test_gate_update_failure_emits_risk_and_persists_event():
     assert db.query(LiveDecisionEvent).count() == 1
 
 
+# ------------------------------------------- 保护窗暂缓信号补推（blocked_window）
+
+class _FakeMonitor:
+    def __init__(self, stats):
+        self.blocked_pending = True
+        self.stats = stats
+        self.calls = 0
+
+    def retry_blocked(self):
+        self.calls += 1
+        return self.stats
+
+
+def _engine_for_retry():
+    return LiveEngine(
+        session_id=1, portfolios=[],
+        dispatcher=SimpleNamespace(query_calendar=lambda: []),
+        bar_poller=object(), db_session_factory=_make_db(),
+    )
+
+
+def test_retry_blocked_skips_inside_protected_window():
+    """保护窗内不尝试补推（每轮被拒只会刷日志），窗口结束后再推。"""
+    eng = _engine_for_retry()
+    mon = _FakeMonitor({"pending": 2, "sent": 0, "blocked": 2, "failed": 0})
+    eng._signal_monitor = mon
+    eng._maybe_retry_blocked_signals(_at(15, 5))   # 保护窗内
+    assert mon.calls == 0
+    assert eng._blocked_signals_scanned is False
+
+
+def test_retry_blocked_runs_after_window_and_emits_notice():
+    eng = _engine_for_retry()
+    mon = _FakeMonitor({"pending": 0, "sent": 2, "blocked": 0, "failed": 0})
+    eng._signal_monitor = mon
+    notices = []
+    eng._emit = lambda kind, payload: notices.append((kind, payload))
+    eng._maybe_retry_blocked_signals(_at(15, 12))  # 保护窗结束后
+    assert mon.calls == 1
+    assert notices and notices[0][0] == "notice"
+    assert "补推 2 条" in notices[0][1]["message"]
+    # 已补推完（blocked_pending=False）且扫描过一次 → 后续 tick 不再查库
+    eng._maybe_retry_blocked_signals(_at(15, 13))
+    assert mon.calls == 1
+
+
+def test_retry_blocked_scans_once_after_restart():
+    """进程重启后首轮 tick 无条件扫一次（DB 行是权威足迹）。"""
+    eng = _engine_for_retry()
+    mon = _FakeMonitor({"pending": 0, "sent": 0, "blocked": 0, "failed": 0})
+    mon.blocked_pending = False        # 新进程内存里没有待补推标记
+    eng._signal_monitor = mon
+    eng._maybe_retry_blocked_signals(_at(15, 12))
+    assert mon.calls == 1
+
+
 # ------------------------------------------- 看板：快照优先 / 无快照回退
 
 def _snapshot(db, *, as_of, direction=-1, strength=40,

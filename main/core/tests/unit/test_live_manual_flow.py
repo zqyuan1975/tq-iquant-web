@@ -25,8 +25,9 @@ from core.engine.position import Position
 from core.engine.risk_manager import PortfolioRiskManager, StrategyRiskManager
 from core.engine.strategy_context import StrategyContext
 from core.models import (
-    Base, LiveApprovalQueue, LiveManualAction, LiveOrder, LiveSession,
-    LiveSessionPortfolio, LiveTrade, PortfolioStrategy, StockPool, Strategy,
+    Base, LiveApprovalQueue, LiveDecisionEvent, LiveManualAction, LiveOrder,
+    LiveSession, LiveSessionPortfolio, LiveTrade, PortfolioStrategy, StockPool,
+    Strategy,
 )
 from core.services import live_service
 from tq_iquant_shared.constants import SignalType, TradeType
@@ -379,11 +380,37 @@ def test_force_close_blocked_for_external_position_under_platform_only():
         assert False, "platform_only 下纯外部仓应拒绝代卖"
     except ManualActionError as exc:
         assert exc.http_status == 409
+        assert "代卖授权" in str(exc)   # 提示必须告诉用户去哪里授权
     assert disp.orders == []
     actions = _query(factory, LiveManualAction)
     assert len(actions) == 1
     assert actions[0].action_type == "force_close"
     assert actions[0].result == "blocked"
+
+
+def test_force_close_authorized_external_position_is_allowed():
+    """已授权代卖：platform_only 下平台仓 0 也按整仓放行（不再 409）。"""
+    factory, _ = _db_factory()
+    port, ctx = _portfolio()
+    port.sell_scope = "platform_only"
+    port.sell_scope_authorized = {STOCK}
+    pos = Position(STOCK)
+    pos.quantity = 5300
+    pos.avg_cost = Decimal("10")
+    pos.platform_quantity = 0
+    ctx.positions[STOCK] = pos
+    engine, disp = _engine(factory, port, mode="manual")
+    engine._approval_cfg_cache = {
+        "ttl_seconds": 900.0, "exempt_sells": True,
+        "manual_max_amount": Decimal("0"), "min_interval_ms": 0,
+    }
+
+    result = engine.force_close_position(1, STOCK, price=Decimal("9.5"))
+
+    assert result["quantity"] == 5300
+    actions = _query(factory, LiveManualAction)
+    assert actions[0].action_type == "force_close"
+    assert actions[0].result != "blocked"
 
 
 def test_force_close_submits_full_virtual_quantity():
@@ -500,16 +527,75 @@ def test_manual_trade_rejects_sell_over_position():
         assert exc.http_status == 400
 
 
-def test_manual_trade_requires_manual_mode():
+def test_manual_trade_auto_requires_confirm_then_books_with_audit():
+    """auto 会话补录：不确认 → 400 且不落库；确认后入账 + 台账 + 决策事件。"""
     factory, _ = _db_factory()
-    port, _ctx = _portfolio()
-    engine, _ = _engine(factory, port, mode="auto")
+    port, ctx = _portfolio()
+    engine, disp = _engine(factory, port, mode="auto")
 
     try:
-        engine.submit_manual_trade(1, STOCK, "BUY", 100, price=Decimal("10"))
-        assert False, "auto 会话不开放手工成交录入"
+        engine.submit_manual_trade(1, STOCK, "BUY", 100, price=Decimal("10"),
+                                   commission=Decimal("0"))
+        assert False, "auto 会话补录必须先二次确认"
     except ManualActionError as exc:
-        assert exc.http_status == 409
+        assert exc.http_status == 400
+    assert _query(factory, LiveOrder) == []
+
+    result = engine.submit_manual_trade(
+        1, STOCK, "BUY", 1000, price=Decimal("10"), commission=Decimal("5"),
+        confirm=True, note="其他终端买入")
+
+    assert result["status"] == "filled"
+    assert disp.orders == []                      # 只记账，不再走柜台
+    actions = _query(factory, LiveManualAction)
+    assert len(actions) == 1 and "auto 会话补录" in (actions[0].reason or "")
+    events = _query(factory, LiveDecisionEvent, gate="manual_trade_recorded")
+    assert len(events) == 1
+    assert events[0].stock_code == STOCK and events[0].action == "record"
+
+
+def test_manual_trade_buy_rejects_insufficient_virtual_cash():
+    """买入按虚拟可用现金校验：不足直接拒绝，不落台账/成交。"""
+    factory, _ = _db_factory()
+    port, ctx = _portfolio()
+    port.account.cash = Decimal("100")
+    engine, _ = _engine(factory, port, mode="manual")
+
+    try:
+        engine.submit_manual_trade(1, STOCK, "BUY", 1000, price=Decimal("10"),
+                                   commission=Decimal("0"))
+        assert False, "现金不足应拒绝"
+    except ManualActionError as exc:
+        assert exc.http_status == 400
+        assert "虚拟可用现金不足" in str(exc)
+    assert _query(factory, LiveOrder) == []
+    assert _query(factory, LiveTrade) == []
+
+
+def test_manual_trade_buy_overdraft_requires_flag_and_records_cash_diff():
+    """显式允许透支：入账为负现金，并落 cash_diff 事件 + 台账注明。"""
+    factory, _ = _db_factory()
+    port, ctx = _portfolio()
+    port.account.cash = Decimal("1000")
+    engine, _ = _engine(factory, port, mode="manual")
+
+    try:
+        engine.submit_manual_trade(1, STOCK, "BUY", 1000, price=Decimal("10"),
+                                   commission=Decimal("0"))
+        assert False, "未显式确认透支应拒绝"
+    except ManualActionError as exc:
+        assert exc.http_status == 400
+
+    result = engine.submit_manual_trade(
+        1, STOCK, "BUY", 1000, price=Decimal("10"), commission=Decimal("0"),
+        allow_overdraft=True, note="柜台已扣款")
+
+    assert result["status"] == "filled"
+    assert port.account.cash == Decimal("-9000")
+    events = _query(factory, LiveDecisionEvent, gate="cash_diff")
+    assert len(events) == 1 and events[0].action == "overdraft"
+    actions = _query(factory, LiveManualAction)
+    assert "透支" in (actions[0].reason or "")
 
 
 def test_approval_cfg_preserves_zero_manual_interval(monkeypatch):

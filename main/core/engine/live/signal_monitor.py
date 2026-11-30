@@ -11,6 +11,11 @@ from core.engine.live.timing import now_shanghai
 
 logger = logging.getLogger(__name__)
 
+#: 保护窗暂缓：TQ 收盘保护窗（tq_gate.p0_only，14:55–15:10）内 P1 推送被闸
+#: 拒绝时信号的可重试状态。**不是失败**——15:10 后由引擎自动补推，
+#: 前端文案为「保护窗暂缓（15:10 后恢复）」，账号/订单状态不受影响。
+BLOCKED_STATUS = "blocked_window"
+
 
 class SignalMonitor:
     def __init__(
@@ -25,6 +30,8 @@ class SignalMonitor:
         self.execution_mode = execution_mode
         self.clock = clock
         self._last_value: Dict[tuple, int] = {}
+        # 是否存在保护窗暂缓待补推的信号（引擎 tick 据此决定要不要查库）
+        self.blocked_pending = False
         self._load_last_states()
 
     def _load_last_states(self) -> None:
@@ -88,15 +95,16 @@ class SignalMonitor:
                     self._last_value[key] = current
         if candidates:
             if not self._persist_and_alert(candidates):
-                # 推送失败（alert_status=failed）：恢复推送前水位，让同电平
-                # 信号下一轮重新进入候选重试（DB 层按 bar_time 幂等去重不变，
-                # 脉冲信号天然重触发不受影响）。
+                # 推送未成功（失败或保护窗暂缓）：恢复推送前水位，让同电平信号
+                # 下一轮重新进入候选重试（DB 层按 bar_time 幂等去重不变，暂缓行
+                # 由 exists 分支原地重推而非新建；脉冲信号天然重触发不受影响）。
                 for key, prev in prev_values.items():
                     self._last_value[key] = prev
 
     def _persist_and_alert(self, candidates: list) -> bool:
         db = self._db()
         rows = []
+        seen_ids = set()
         try:
             for c in candidates:
                 exists = db.query(LiveSignal).filter_by(
@@ -108,6 +116,12 @@ class SignalMonitor:
                     bar_time=c["bar_time"],
                 ).first()
                 if exists is not None:
+                    # 保护窗暂缓的行：本轮再试一次推送（同 bar 后续轮次/R 线重复
+                    # 触发都是机会），已发送/已失败的不重复推。
+                    if (exists.status == BLOCKED_STATUS
+                            and exists.id not in seen_ids):
+                        seen_ids.add(exists.id)
+                        rows.append(exists)
                     continue
                 row = LiveSignal(
                     live_session_id=self.session_id,
@@ -128,59 +142,147 @@ class SignalMonitor:
                 db.add(row)
                 db.flush()
                 rows.append(row)
+                seen_ids.add(row.id)
             db.commit()
             if not rows:
                 return True
-            items = [
-                WarnItem(
-                    stock_code=r.stock_code,
-                    time=r.bar_time.strftime("%Y%m%d%H%M%S"),
-                    price=str(r.price if r.price is not None else 0),
-                    close=str(r.price if r.price is not None else 0),
-                    bs_flag="0" if r.signal_type in ("OPEN", "ADD")
-                    else "1" if r.signal_type in ("REDUCE", "CLOSE") else "2",
-                    reason=(r.formula_name + "-" + r.signal_name)[:25],
-                )
-                for r in rows
-            ]
-            try:
-                result = self._alert.send_warn(items)
-            except Exception as exc:  # noqa: BLE001
-                result = {"ok": False, "ErrorId": "", "Error": str(exc)}
-            for r in rows:
-                r.alerted_at = self.clock()
-                if result.get("ok"):
-                    r.status = "alerted"
-                    r.alert_status = "sent"
-                    r.tdx_run_id = str(result.get("run_id") or "")[:30]
-                else:
-                    r.status = "failed"
-                    r.alert_status = "failed"
-                    r.alert_error = str(
-                        result.get("Error") or result.get("ErrorId") or "send_warn failed"
-                    )[:500]
+            result = self._push_rows(rows)
+            self._apply_push_result(rows, result)
             db.commit()
-            for r in rows:
-                self._emit("signal", {
-                    "signal_id": r.id,
-                    "session_id": self.session_id,
-                    "portfolio_id": r.portfolio_strategy_id,
-                    "strategy_id": r.strategy_id,
-                    "stock_code": r.stock_code,
-                    "signal_name": r.signal_name,
-                    "signal_type": r.signal_type,
-                    "bar_time": r.bar_time.isoformat(),
-                    "price": str(r.price) if r.price is not None else None,
-                    "execution_mode": r.execution_mode,
-                    "alert_status": r.alert_status,
-                    "alert_error": r.alert_error,
-                    "tdx_run_id": r.tdx_run_id,
-                })
+            self._emit_signals(rows)
             return bool(result.get("ok"))
         except Exception:
             db.rollback()
             logger.exception("persist live signals failed")
             return False
+        finally:
+            db.close()
+
+    def _push_rows(self, rows) -> Dict:
+        """发一轮 send_warn；保护窗拒绝单独标记（不当作发送失败）。"""
+        from core.tq.gate import TdxTaskBlocked
+
+        items = [
+            WarnItem(
+                stock_code=r.stock_code,
+                time=r.bar_time.strftime("%Y%m%d%H%M%S"),
+                price=str(r.price if r.price is not None else 0),
+                close=str(r.price if r.price is not None else 0),
+                bs_flag="0" if r.signal_type in ("OPEN", "ADD")
+                else "1" if r.signal_type in ("REDUCE", "CLOSE") else "2",
+                reason=(r.formula_name + "-" + r.signal_name)[:25],
+            )
+            for r in rows
+        ]
+        try:
+            return self._alert.send_warn(items)
+        except TdxTaskBlocked as exc:
+            # TQ 收盘保护窗（14:55–15:10）：P1 推送被闸拒绝 = 暂缓，不是失败。
+            nxt = getattr(exc, "next_available_at", None)
+            when = nxt.strftime("%H:%M") if nxt else "15:10"
+            return {
+                "ok": False,
+                "blocked": True,
+                "next_at": when,
+                "Error": "保护窗暂缓（%s 后自动补推）：%s" % (when, exc),
+            }
+        except Exception as exc:  # noqa: BLE001
+            return {"ok": False, "blocked": False, "Error": str(exc)}
+
+    def _apply_push_result(self, rows, result: Dict) -> None:
+        ok = bool(result.get("ok"))
+        blocked = bool(result.get("blocked"))
+        error = str(result.get("Error") or result.get("ErrorId") or "send_warn failed")
+        for r in rows:
+            if ok:
+                r.alerted_at = self.clock()
+                r.status = "alerted"
+                r.alert_status = "sent"
+                r.alert_error = None
+                r.tdx_run_id = str(result.get("run_id") or "")[:30]
+            elif blocked:
+                # 暂缓：状态与订单状态分开，不写 failed（不触发任何「发送失败」告警）
+                r.status = BLOCKED_STATUS
+                r.alert_status = BLOCKED_STATUS
+                r.alert_error = error[:500]
+            else:
+                r.alerted_at = self.clock()
+                r.status = "failed"
+                r.alert_status = "failed"
+                r.alert_error = error[:500]
+        self.blocked_pending = blocked
+
+    def _emit_signals(self, rows) -> None:
+        for r in rows:
+            self._emit("signal", {
+                "signal_id": r.id,
+                "session_id": self.session_id,
+                "portfolio_id": r.portfolio_strategy_id,
+                "strategy_id": r.strategy_id,
+                "stock_code": r.stock_code,
+                "signal_name": r.signal_name,
+                "signal_type": r.signal_type,
+                "bar_time": r.bar_time.isoformat(),
+                "price": str(r.price) if r.price is not None else None,
+                "execution_mode": r.execution_mode,
+                "alert_status": r.alert_status,
+                "alert_error": r.alert_error,
+                "tdx_run_id": r.tdx_run_id,
+            })
+
+    def retry_blocked(self, limit: int = 200) -> Dict[str, int]:
+        """补推保护窗暂缓的信号（15:10 后由引擎 tick 调用；可重复调用）。
+
+        返回 ``{"pending": n, "sent": n, "blocked": n, "failed": n}``；仍被闸
+        拒绝时保持暂缓状态下一轮再试，绝不清空队列。DB 行已是权威足迹——
+        进程重启后引擎首轮 tick 会重新扫出这些行，不依赖内存队列。
+        """
+        db = self._db()
+        try:
+            ids = [
+                row[0] for row in
+                db.query(LiveSignal.id)
+                .filter(LiveSignal.live_session_id == self.session_id,
+                        LiveSignal.status == BLOCKED_STATUS)
+                .order_by(LiveSignal.id)
+                .limit(limit)
+                .all()
+            ]
+        finally:
+            db.close()
+        if not ids:
+            self.blocked_pending = False
+            return {"pending": 0, "sent": 0, "blocked": 0, "failed": 0}
+        db = self._db()
+        try:
+            rows = (db.query(LiveSignal)
+                    .filter(LiveSignal.id.in_(ids))
+                    .order_by(LiveSignal.id)
+                    .all())
+            if not rows:
+                self.blocked_pending = False
+                return {"pending": 0, "sent": 0, "blocked": 0, "failed": 0}
+            result = self._push_rows(rows)
+            self._apply_push_result(rows, result)
+            db.commit()
+            self._emit_signals(rows)
+            if bool(result.get("ok")):
+                logger.info(
+                    "保护窗暂缓信号补推完成：%d 条（session %s）",
+                    len(rows), self.session_id)
+            pending = 0 if bool(result.get("ok")) else len(rows)
+            return {
+                "pending": pending,
+                "sent": len(rows) if result.get("ok") else 0,
+                "blocked": 0 if result.get("ok") else len(rows),
+                "failed": 0 if (result.get("ok") or result.get("blocked"))
+                else len(rows),
+            }
+        except Exception:
+            db.rollback()
+            logger.exception("retry blocked signals failed (session %s)",
+                             self.session_id)
+            return {"pending": len(ids), "sent": 0, "blocked": len(ids), "failed": 0}
         finally:
             db.close()
 

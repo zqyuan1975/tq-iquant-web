@@ -77,7 +77,7 @@ export const GATE_LABEL: Record<string, string> = {
   halted_bar_no_price: '停牌/无价格',
   slave_master_block: '从策略主仓限制',
   open_already_holding: '已持仓不再开仓',
-  max_positions_full: '持股数达上限',
+  max_positions_full: '名额已满',
   reduce_qty_too_small: '减仓量过小',
   add_threshold_not_met: '加仓阈值未达',
   add_count_exceeded: '加仓次数超限',
@@ -391,7 +391,10 @@ function formatDecision(data: Record<string, unknown>): string {
   const pv = fmtNum(data.param_value)
   const av = fmtNum(data.actual_value)
   if (pv || av) {
-    parts.push(`阈值${pv || '—'} 实际${av || '—'}`)
+    // max_positions_full：actual 是「已占名额（平台仓 + 在途/本 bar 排队）」，
+    // 不是持仓数——空账户也会出现 actual=上限，故显式标注口径，避免误读。
+    const suffix = gate === 'max_positions_full' ? '（阈值=名额上限，实际=已占名额）' : ''
+    parts.push(`阈值${pv || '—'} 实际${av || '—'}${suffix}`)
   }
 
   const msg = fmt(data.message)

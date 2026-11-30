@@ -39,7 +39,7 @@
       </template>
       <span v-else style="color:var(--ink-soft)">暂无覆盖采样</span>
 
-      <span class="minute-obs-label">保护窗兜底</span>
+      <span class="minute-obs-label" title="分钟下载兜底窗（14:55–14:57）：自有库失败/落后且原生停滞时的 P3 只读兜底，与 TQ 收盘保护窗（14:55–15:10）不是一回事">分钟下载兜底窗</span>
       <template v-if="fallbackEnabled">
         <span
           class="badge"

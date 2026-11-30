@@ -57,3 +57,17 @@ export async function runChanPostmarket(req?: { date?: string; rebuild?: boolean
     '/chan/timetable/postmarket/run', req || {})
   return res.data.data
 }
+
+/** 指定日（默认今日）已落盘的盘前/每小时/盘后结果回读；缺哪段就是 null。 */
+export interface ChanTimetableHistory {
+  date: string
+  premarket: Record<string, any> | null
+  hourly: Record<string, any> | null
+  postmarket: Record<string, any> | null
+}
+
+export async function getChanTimetableHistory(date?: string) {
+  const res = await api.get<ApiResponse<ChanTimetableHistory>>(
+    '/chan/timetable/history', { params: date ? { date } : {} })
+  return res.data.data
+}

@@ -1316,13 +1316,20 @@ def manual_order(session_id: int, data: dict):
 
 @router.post("/sessions/{session_id}/manual/trades")
 def manual_trade(session_id: int, data: dict):
-    """I4 手工成交录入（仅 execution_mode=manual）：柜台已成交，补进虚拟账本。
+    """I4 手工成交录入（manual / auto）：柜台已成交，补进虚拟账本。
 
-    不经过桥、不占审批、不做买入闸门检查；卖出要求虚拟持仓足额。
+    - manual：原有行为不变（不经桥、不占审批、不做买入闸门检查）；
+    - auto：必须 ``confirm=true`` 二次确认（只记账、不走柜台、会占名额且让策略
+      认定已持有），并额外落一条 ``manual_trade_recorded`` 决策事件；
+    - ``commission`` 必填（无手续费显式传 0）：不填会让现金差异进对账；
+    - 买入按虚拟可用现金校验，超现金需 ``allow_overdraft=true`` 并落现金差异事件。
     """
     eng, error = _running_engine(session_id)
     if error is not None:
         return error
+    if "commission" not in data:
+        return err(400, "commission 必填：请按柜台实际手续费填写（无手续费也请显式传 0）；"
+                        "不填会让现金差异进对账")
     try:
         portfolio_id = int(data.get("portfolio_strategy_id") or data.get("portfolio_id"))
     except (TypeError, ValueError):
@@ -1337,6 +1344,8 @@ def manual_trade(session_id: int, data: dict):
             strategy_id=data.get("strategy_id"),
             commission=data.get("commission"),
             note=data.get("note"),
+            confirm=bool(data.get("confirm")),
+            allow_overdraft=bool(data.get("allow_overdraft")),
         )
     except Exception as exc:  # noqa: BLE001 — ManualActionError 带状态码
         if hasattr(exc, "http_status"):
@@ -1828,3 +1837,52 @@ def watchdog_status():
             "active_alarms": [],
         })
     return ok(watchdog.status())
+
+
+# ---------------------------------------------------------------------------
+# 外部信号单（通达信条件预警 / 手动粘贴）：看板 + 只读预览 + 手动导入
+# ---------------------------------------------------------------------------
+@router.get("/sessions/{session_id}/external-signals")
+def session_external_signals(session_id: int, limit: int = 200,
+                             db: Session = Depends(get_db)):
+    """外部信号单看板（只读）：来源状态 + 今日信号槽 + 逐行记录与拒绝原因。"""
+    data = svc.external_signal_board(
+        db, session_id, _ENGINES, limit=max(1, min(int(limit or 200), 500)))
+    if data is None:
+        return err(404, "资源不存在")
+    return ok(data)
+
+
+@router.post("/sessions/{session_id}/external-signals/preview")
+def preview_session_external_signals(session_id: int, data: dict,
+                                     db: Session = Depends(get_db)):
+    """只解析不落库：逐行给出「会不会导入/为什么拒绝」+ 预计股数/资金/名额。
+
+    body: ``{"content": "..."}``；不传 content 则读取会话配置的预警文件。
+    """
+    content = (data or {}).get("content")
+    if content is not None and len(str(content)) > 5 * 1024 * 1024:
+        return err(400, "粘贴内容过大（上限 5MB），请直接使用信号文件")
+    result = svc.preview_external_signals(
+        db, session_id, _ENGINES, content=content)
+    if result is None:
+        return err(404, "资源不存在")
+    return ok(result)
+
+
+@router.post("/sessions/{session_id}/external-signals/import")
+def import_session_external_signals(session_id: int, data: dict,
+                                    db: Session = Depends(get_db)):
+    """手动导入：运行中 + 已启用外部信号 + 可导入时段；逐行走同一注入链。
+
+    body: ``{"content": "..."}``；不传 content 则读取会话配置的预警文件。
+    只导入预览为 ok 的行，其余行原样回传原因；不会绕过任何交易闸门。
+    """
+    content = (data or {}).get("content")
+    if content is not None and len(str(content)) > 5 * 1024 * 1024:
+        return err(400, "粘贴内容过大（上限 5MB），请直接使用信号文件")
+    ok_flag, result = svc.import_external_signals(
+        db, session_id, _ENGINES, content=content)
+    if not ok_flag:
+        return err(result[0], result[1])
+    return ok(result)

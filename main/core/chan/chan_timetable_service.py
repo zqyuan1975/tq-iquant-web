@@ -535,6 +535,18 @@ def postmarket(now: Optional[datetime] = None, day: Optional[str] = None,
     result["data_after"] = health
     target = str(health.get("target_date") or "")
     data_ready = bool(target and target >= day)
+    # 当日行必须是「收盘落定」数据（settled=True，即 15:00 之后写入）：
+    # 盘中刷新的当日行（如 11-30 saved_at=10:01、close 13.43 而非 13.55）
+    # 末行日期照样等于当日，但量能与收盘价都是快照，拿去算评分会把止损距离
+    # 和仓位带歪（2026-11-30 实证）。非当日复算（历史日）不设此限。
+    settled_ok = True
+    if day == now.date().isoformat() and not health.get("settled", True):
+        settled_ok = False
+        errors.append(
+            f"当日日线未按收盘落定（{int(health.get('unsettled_files') or 0)} 个缓存文件 "
+            f"saved_at 早于 15:00）：盘后复盘留待重试槽，不用盘中价算评分")
+    result["data_settled"] = settled_ok
+    data_ready = bool(data_ready and settled_ok)
     result["data_ready"] = data_ready
     if not data_ready:
         result["skipped"] = (f"当日日线未落定（缓存截至 {target or '空'}，"

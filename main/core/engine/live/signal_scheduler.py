@@ -155,7 +155,12 @@ class SignalScheduler:
         return list(self.market_data._bar_poller.stock_codes)
 
     def _quote(self, code, period, count):
-        bars = self.ctx.dispatcher.query_quote(code, period=period, count=count)
+        # 信号轮的取数属实盘主链：日线轮次实测落在 15:05（TQ 收盘保护窗
+        # 14:55–15:10 内），按 P1 取会被闸整体拒绝 → 整批日线信号丢失。
+        # 与 _execute_compute 的公式计算同口径显式按 P0 取通道；真正的「推送」
+        # （send_warn）仍走 P1，保护窗内会被暂缓到 15:10 后自动补推。
+        with tdx_priority(P0):
+            bars = self.ctx.dispatcher.query_quote(code, period=period, count=count)
         return self.market_data._sort_and_cap(bars or [], count)
 
     def _execute_inject(self, batch: DueBatch) -> None:

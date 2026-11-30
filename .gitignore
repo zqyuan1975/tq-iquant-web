@@ -4,12 +4,12 @@ __pycache__/
 *.egg-info/
 .venv/
 *.egg
-# Pyinstaller / Nuitka 打包产物与缓存
+# Pyinstaller / Nuitka æ‰“åŒ…äº§ç‰©ä¸Žç¼“å­˜
 dist/
 build/
 .nuitka-cache/
 .build/
-# 图标构建中间产物（矢量源与 app.ico 入库，渲染结果不入库）
+# å›¾æ ‡æž„å»ºä¸­é—´äº§ç‰©ï¼ˆçŸ¢é‡æºä¸Ž app.ico å…¥åº“ï¼Œæ¸²æŸ“ç»“æžœä¸å…¥åº“ï¼‰
 packaging/icon/master_1024.png
 packaging/icon/preview_*.png
 
@@ -48,17 +48,17 @@ logs/
 *.log
 main/stdin.empty
 web/stdin.empty
-# 仓库根 data/ 整体按本地残留忽略（锚定根目录，不影响 main/data；后者另有独立规则）
+# ä»“åº“æ ¹ data/ æ•´ä½“æŒ‰æœ¬åœ°æ®‹ç•™å¿½ç•¥ï¼ˆé”šå®šæ ¹ç›®å½•ï¼Œä¸å½±å“ main/dataï¼›åŽè€…å¦æœ‰ç‹¬ç«‹è§„åˆ™ï¼‰
 /data/
-# 源码版后端运行期写出的实例信息（server.json：端口/pid/版本），运行时产物不入库
+# æºç ç‰ˆåŽç«¯è¿è¡ŒæœŸå†™å‡ºçš„å®žä¾‹ä¿¡æ¯ï¼ˆserver.jsonï¼šç«¯å£/pid/ç‰ˆæœ¬ï¼‰ï¼Œè¿è¡Œæ—¶äº§ç‰©ä¸å…¥åº“
 /data/runtime/
-# 源码版本地运行数据：开发库、健康巡检快照、自动备份目录
+# æºç ç‰ˆæœ¬åœ°è¿è¡Œæ•°æ®ï¼šå¼€å‘åº“ã€å¥åº·å·¡æ£€å¿«ç…§ã€è‡ªåŠ¨å¤‡ä»½ç›®å½•
 data/dev.db
 data/health_overview_*.json
 data/backups/
 
-# 缠论独立线运行期数据（判据代码入 git，行情缓存/工具产物不入——与原包
-# 「不包含历史行情缓存」分发原则一致；新环境用 POST /api/chan/data/refresh 补数）
+# ç¼ è®ºç‹¬ç«‹çº¿è¿è¡ŒæœŸæ•°æ®ï¼ˆåˆ¤æ®ä»£ç å…¥ gitï¼Œè¡Œæƒ…ç¼“å­˜/å·¥å…·äº§ç‰©ä¸å…¥â€”â€”ä¸ŽåŽŸåŒ…
+# ã€Œä¸åŒ…å«åŽ†å²è¡Œæƒ…ç¼“å­˜ã€åˆ†å‘åŽŸåˆ™ä¸€è‡´ï¼›æ–°çŽ¯å¢ƒç”¨ POST /api/chan/data/refresh è¡¥æ•°ï¼‰
 main/vendor/chan_v12/state/data_cache/*.json
 main/vendor/chan_v12/state/event_flags.json
 main/vendor/chan_v12/tool-results/
@@ -80,7 +80,7 @@ main/data/*.sqlite3
 # Draft docs (local working notes, not for commit)
 docs/draft/
 
-# 本地报告产物（生成物，未被文档引用，仅本机留存；按具体路径忽略，避免误伤文档引用图）
+# æœ¬åœ°æŠ¥å‘Šäº§ç‰©ï¼ˆç”Ÿæˆç‰©ï¼Œæœªè¢«æ–‡æ¡£å¼•ç”¨ï¼Œä»…æœ¬æœºç•™å­˜ï¼›æŒ‰å…·ä½“è·¯å¾„å¿½ç•¥ï¼Œé¿å…è¯¯ä¼¤æ–‡æ¡£å¼•ç”¨å›¾ï¼‰
 docs/reports/backtest_report_01_A4_2026-11-19.pdf
 docs/reports/screenshots/backtest-advanced-capacity.png
 docs/reports/screenshots/backtest-advanced-capacity-full.png
@@ -101,6 +101,8 @@ main/nuitka-crash-report.xml
 main/scripts_rerun_fix.py
 main/core/tests/tdx_compare/last_report.json
 main/core/tests/unit/test_dbg_pywinauto.py
+# 缠论 worker 测试的临时库（运行期产物，曾被误入库）
+main/core/tests/unit/_tmp_chan_worker/
 
 # Editor / agent session state
 .trae/
@@ -110,14 +112,14 @@ main/core/tests/unit/test_dbg_pywinauto.py
 scripts/
 
 # Daily diagnostics / intermediate artifacts
-# 工作区约定：每日诊断与中间产物放在 YYYY-MM-DD/<task-slug>/work/ 下，
-# 只用于当日追溯，不属平台代码，不进版本库；否则会让打包产物的 git_dirty 恒为 true。
+# å·¥ä½œåŒºçº¦å®šï¼šæ¯æ—¥è¯Šæ–­ä¸Žä¸­é—´äº§ç‰©æ”¾åœ¨ YYYY-MM-DD/<task-slug>/work/ ä¸‹ï¼Œ
+# åªç”¨äºŽå½“æ—¥è¿½æº¯ï¼Œä¸å±žå¹³å°ä»£ç ï¼Œä¸è¿›ç‰ˆæœ¬åº“ï¼›å¦åˆ™ä¼šè®©æ‰“åŒ…äº§ç‰©çš„ git_dirty æ’ä¸º trueã€‚
 /2026-*/
 
-# 交付物：核查报告与分享包（生成物，仅本机留存，不入库）
-回测移动止损收益核查报告-*.html
-回测移动止损收益核查报告-*.pdf
+# äº¤ä»˜ç‰©ï¼šæ ¸æŸ¥æŠ¥å‘Šä¸Žåˆ†äº«åŒ…ï¼ˆç”Ÿæˆç‰©ï¼Œä»…æœ¬æœºç•™å­˜ï¼Œä¸å…¥åº“ï¼‰
+å›žæµ‹ç§»åŠ¨æ­¢æŸæ”¶ç›Šæ ¸æŸ¥æŠ¥å‘Š-*.html
+å›žæµ‹ç§»åŠ¨æ­¢æŸæ”¶ç›Šæ ¸æŸ¥æŠ¥å‘Š-*.pdf
 .trae-html-share-packages/
 
-# ���۽ṹͼ���в��vendored build_html_report ������������ɲ���⣩
+# ²øÂÛ½á¹¹Í¼ÔËÐÐ²úÎï£¨vendored build_html_report Êä³ö£¬°´´ÎÉú³É²»Èë¿â£©
 main/vendor/chan_v12/reports/report_*_2*.html

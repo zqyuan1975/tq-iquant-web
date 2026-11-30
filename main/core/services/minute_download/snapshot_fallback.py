@@ -1,14 +1,15 @@
-"""保护窗内「分钟数据合成」只读兜底（P3，最低优先级）。
+﻿"""分钟下载兜底窗内「分钟数据合成」只读兜底（P3，最低优先级）。
 
 背景
 ----
 实盘 1m 的三级回落是「自有库 → 原生 ``.lc1`` → 快照合成」。14:55–15:10 是
-收盘保护窗（``tq_gate.p0_only``），通道闸只放行 P0，快照取数（默认 P1）被
+TQ 收盘保护窗（``tq_gate.p0_only``），通道闸只放行 P0，快照取数（默认 P1）被
 拒绝；若此时自有库异常且原生停滞，1m 会彻底无源。
 
 本模块只在「快照合成采样」这一条**只读**路径上补一个受控兜底：
 
-- 仅在保护窗内、且窗口收窄到 ``14:55:00–14:57:00`` 才可能触发；
+- 仅在 TQ 收盘保护窗内、且窗口收窄到 ``14:55:00–14:57:00``（分钟下载兜底窗）
+  才可能触发；
 - 触发条件必须窄：库读失败 / 库 lag 超阈值（含库空）/ 原生停滞，三者之一；
 - 走独立的最低优先级 ``P3``（让行于 P0/P1/P2），并再叠一层本地限频；
 - 只读：只调快照批量取数，不写库、不下单、不改引擎状态；
@@ -81,7 +82,7 @@ def _positive_int(value, default: int) -> int:
 
 
 class SnapshotFallbackGuard:
-    """快照取数守卫：正常走 P1，保护窗内按窄条件走 P3 只读兜底。
+    """快照取数守卫：正常走 P1，TQ 收盘保护窗内按窄条件走 P3 只读兜底。
 
     作为 ``SnapshotBarSynthesizer(fetch_snapshot=guard)`` 的可调用对象使用。
     """
@@ -160,16 +161,16 @@ class SnapshotFallbackGuard:
         window_state = self._window_state(now)
         if not self._enabled:
             self._note_blocked("fallback_disabled", policy, window_state)
-            raise self._blocked("保护窗兜底已在配置中关闭", "fallback_disabled",
+            raise self._blocked("分钟下载兜底窗已在配置中关闭", "fallback_disabled",
                                 policy)
         if window_state != "open":
             self._note_blocked(window_state, policy, window_state)
             reason = ("closing_auction" if window_state == "closing_auction"
                       else "outside_fallback_window")
             message = (
-                "保护窗兜底已关闭：14:57 起为收盘集合竞价，快照不能代表连续"
+                "分钟下载兜底窗已关闭：14:57 起为收盘集合竞价，快照不能代表连续"
                 "竞价 1m，拒绝兜底" if reason == "closing_auction"
-                else "保护窗兜底仅允许 %s–%s"
+                else "分钟下载兜底窗仅允许 %s–%s"
                 % (self._window_start.strftime("%H:%M"),
                    self._window_end.strftime("%H:%M")))
             raise self._blocked(message, reason, policy)
@@ -178,12 +179,12 @@ class SnapshotFallbackGuard:
         if not triggers:
             self._note_blocked("healthy", policy, window_state)
             raise self._blocked(
-                "分钟数据源正常，保护窗内不触发快照兜底", "healthy", policy)
+                "分钟数据源正常，分钟下载兜底窗内不触发快照兜底", "healthy", policy)
 
         if not self._take_token():
             self._note_blocked("rate_limited", policy, window_state)
             raise self._blocked(
-                "保护窗兜底触发本地限频（%ss/%s 每分钟）"
+                "分钟下载兜底窗触发本地限频（%ss/%s 每分钟）"
                 % (self._min_interval, self._max_per_minute),
                 "rate_limited", policy)
 
@@ -284,7 +285,7 @@ class SnapshotFallbackGuard:
         if not should_emit:
             return
         message = (
-            "保护窗内分钟数据兜底触发（原因=%s，库 lag=%s 分钟，窗口=%s，"
+            "分钟下载兜底窗内分钟数据兜底触发（原因=%s，库 lag=%s 分钟，窗口=%s，"
             "允许时段=%s–%s）"
             % (reason,
                "未知" if lag is None else lag,
@@ -308,7 +309,7 @@ class SnapshotFallbackGuard:
             try:
                 self.emit_event(payload)
             except Exception:  # noqa: BLE001 — 留痕失败不影响取数
-                logger.warning("保护窗兜底事件投递失败", exc_info=True)
+                logger.warning("分钟下载兜底窗事件投递失败", exc_info=True)
 
     def _note_blocked(self, reason: str, policy: Dict, window_state: str) -> None:
         key = {

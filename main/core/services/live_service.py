@@ -30,7 +30,10 @@ import time
 import uuid
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+
+from sqlalchemy.orm import sessionmaker
 
 from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
@@ -44,6 +47,7 @@ from core.models import (
     StockPoolStock, StockPoolMembership, Formula, FormulaSignal, LiveOrder, LiveTrade, LiveDecisionEvent,
     LiveDecisionAckLog,
     LiveSignal, LiveAccountSnapshot, LiveAccountPositionSnapshot,
+    LiveExternalSignal, LiveExternalSignalSlot,
     LiveCashFlow, LiveBaselineReset,
     LiveManualAction, LiveReconciliationDiff, LiveReconciliationReport,
     LiveOutOfPoolDecision, LiveCorporateAction,
@@ -85,6 +89,8 @@ from core.engine.execution_engine import ShadowDispatcher
 from core.engine.live.market_data import MarketDataService
 from core.engine.live.fallback_quote import FallbackQuoteDispatcher
 from core.engine.live.timing import now_shanghai
+from core.engine.live.external_signal_source import preview_signal_text
+from core.engine.live.external_signal_records import list_signal_keys
 from core.services import portfolio_settings
 from core.services import capital_inheritance
 from core.engine import capital_enforce
@@ -7506,6 +7512,11 @@ def engine_virtual_positions(engine: LiveEngine) -> List[dict]:
                     "quantity": pos.quantity,
                     "avg_cost": _display_price(pos.avg_cost),
                     "market_value": _display_money(pos.market_value),
+                    # 槽位闸口径（2026-11-30）：平台自己买入且未平掉的股数。前端
+                    # 持仓表用它区分「平台仓 / 账户全仓」，解释名额为何已满——
+                    # 名额只数 platform_quantity>0，外部/手工导入仓不占名额。
+                    "platform_quantity": int(
+                        getattr(pos, "platform_quantity", 0) or 0),
                     # D6：内存态峰值（可能比峰值表更新，尚未 flush）
                     "highest_price": _display_price(
                         getattr(pos, "highest_price", None) or 0),
@@ -9229,3 +9240,340 @@ def compute_theory_vs_live(
 
 def _fmt_date(value) -> str:
     return value.isoformat() if value else "-"
+
+
+# ---------------------------------------------------------------------------
+# 外部信号单（通达信条件预警 / 手动粘贴）：只读台账 + 预览 + 手动导入
+# ---------------------------------------------------------------------------
+#: 页面/文档共用的风险声明（动态 K 线）。
+EXTERNAL_SIGNAL_RISK_NOTICE = (
+    "日线及以上信号单来自通达信「动态 K 线」条件预警：盘中可能触发、收盘后条件"
+    "可能不再成立（信号消失）。平台在 15:06 后用 TQ 在已完成日线上重算同一公式："
+    "仍成立=reconfirmed；不再成立=disappeared，只保留导入记录并发告警，绝不静默"
+    "撤单、绝不追价；取不到数据=unverified，需人工确认。信号单只提供代码/方向/"
+    "信号时间/价格/公式名，不含股数——股数完全由会话绑定组合的策略参数（单票"
+    "仓位比例、可用资金、100 股整手、名额上限）计算，与公式信号同一条 "
+    "Portfolio.on_bar 路径。"
+)
+
+#: 预览/文件读取上限（与 ExternalSignalFileSource 的 4MB 尾部读取同口径）。
+_EXTERNAL_SIGNAL_PREVIEW_MAX_BYTES = 4 * 1024 * 1024
+_EXTERNAL_SIGNAL_LOOKBACK_SECONDS = 300
+
+
+def _db_factory_for(db: Session):
+    """按当前请求的 bind 造会话工厂（台账读写用，避免依赖全局 SessionLocal）。"""
+    return sessionmaker(bind=db.get_bind(), expire_on_commit=False)
+
+
+def _external_session_formula_names(db: Session, session_id: int) -> List[str]:
+    """会话绑定组合策略用到的公式名（会话未运行时的预览口径）。"""
+    try:
+        rows = (
+            db.query(Formula.name)
+            .join(Strategy, Strategy.formula_id == Formula.id)
+            .join(LiveSessionPortfolio,
+                  LiveSessionPortfolio.portfolio_strategy_id == Strategy.id)
+            .filter(LiveSessionPortfolio.session_id == session_id)
+            .distinct()
+            .all()
+        )
+        return sorted({r[0] for r in rows if r[0]})
+    except Exception:  # noqa: BLE001 — 预览降级为空公式集（逐行显示未匹配）
+        logger.warning("外部信号预览公式名查询失败", exc_info=True)
+        return []
+
+
+def _read_external_signal_file(path: Optional[str]) -> str:
+    """读取预警文件供预览（GBK 优先、UTF-8 兜底，最多 4MB 尾部）。"""
+    if not path:
+        return ""
+    try:
+        p = Path(path)
+        if not p.is_file():
+            return ""
+        size = p.stat().st_size
+        with p.open("rb") as f:
+            if size > _EXTERNAL_SIGNAL_PREVIEW_MAX_BYTES:
+                f.seek(size - _EXTERNAL_SIGNAL_PREVIEW_MAX_BYTES)
+                raw = f.read()
+                # 丢弃被截断的首行
+                raw = raw.split(b"\n", 1)[1] if b"\n" in raw else raw
+            else:
+                raw = f.read()
+        try:
+            return raw.decode("gbk")
+        except UnicodeDecodeError:
+            return raw.decode("utf-8", errors="replace")
+    except Exception:  # noqa: BLE001 — 预览失败按空文本（前端显示读取失败）
+        logger.warning("外部信号文件读取失败：%s", path, exc_info=True)
+        return ""
+
+
+def _external_order_summaries(db: Session, order_ids: List[int]) -> Dict[int, dict]:
+    """台账行「关联委托」摘要（id/方向/数量/成交/状态/价格）。"""
+    ids = [i for i in order_ids if i]
+    if not ids:
+        return {}
+    try:
+        rows = db.query(LiveOrder).filter(LiveOrder.id.in_(ids)).all()
+        return {
+            r.id: {
+                "id": r.id, "trade_type": r.trade_type,
+                "quantity": r.quantity,
+                "filled_quantity": r.filled_quantity,
+                "filled_price": (float(r.filled_price)
+                                 if r.filled_price is not None else None),
+                "status": r.status, "price": (float(r.price)
+                                             if r.price is not None else None),
+                "error_message": r.error_message,
+            }
+            for r in rows
+        }
+    except Exception:  # noqa: BLE001
+        logger.warning("外部信号关联委托摘要查询失败", exc_info=True)
+        return {}
+
+
+def external_signal_board(
+    db: Session, session_id: int, engines: Dict[int, LiveEngine],
+    limit: int = 200,
+) -> Optional[dict]:
+    """工作台「外部信号单」看板数据（只读）：状态 + 今日信号槽 + 逐行记录。
+
+    - status：文件源运行态（未运行也返回 enabled=False + 路径/说明）；
+    - slots：今日信号槽（聚合：首次/末次触发、次数、是否已注入、注入价、
+      收盘复核结论）；
+    - rows：今日每次触发的原始行 + 处置状态/拒绝原因/关联委托；
+    - sizing：运行中按组合策略参数预演「预计股数/占用资金/名额占用」；
+    - summary：今日各状态计数。
+    """
+    session = db.query(LiveSession).filter(LiveSession.id == session_id).first()
+    if session is None:
+        return None
+    engine = engines.get(session_id)
+    if engine is not None:
+        try:
+            status = engine.external_signal_status()
+        except Exception:  # noqa: BLE001
+            status = {"enabled": False, "note": "信号链路状态读取失败"}
+        status["running"] = True
+    else:
+        status = {
+            "enabled": False,
+            "path": session.signal_file_path,
+            "running": False,
+            "note": ("会话未运行：可预览解析结果，但股数/名额与实时状态需启动后"
+                     "计算；导入需会话运行且处于可导入时段"),
+        }
+    today = now_shanghai().date()
+    day_start = datetime(today.year, today.month, today.day)
+    rows = (
+        db.query(LiveExternalSignal)
+        .filter(LiveExternalSignal.live_session_id == session_id,
+                LiveExternalSignal.signal_time >= day_start)
+        .order_by(LiveExternalSignal.signal_time.desc(),
+                  LiveExternalSignal.id.desc())
+        .limit(limit)
+        .all()
+    )
+    slots = (
+        db.query(LiveExternalSignalSlot)
+        .filter(LiveExternalSignalSlot.live_session_id == session_id,
+                LiveExternalSignalSlot.trade_date == today)
+        .order_by(LiveExternalSignalSlot.first_time.desc(),
+                  LiveExternalSignalSlot.id.desc())
+        .limit(limit)
+        .all()
+    )
+    order_rows = _external_order_summaries(
+        db, [int(i) for r in rows for i in (r.order_ids or "").split(",") if i])
+    result_rows = []
+    summary: Dict[str, int] = {}
+    for r in rows:
+        summary[r.status] = summary.get(r.status, 0) + 1
+        sizing = []
+        if engine is not None and r.formula_name:
+            try:
+                sizing = [
+                    item for item in engine.preview_external_sizing({
+                        "code": r.code, "formula_name": r.formula_name,
+                        "price": (float(r.price) if r.price is not None else None),
+                        "time": r.signal_time,
+                    }) if item.get("period") == r.period
+                ]
+            except Exception:  # noqa: BLE001 — 预演失败不影响台账展示
+                sizing = []
+        ids = [int(i) for i in (r.order_ids or "").split(",") if i]
+        result_rows.append({
+            "id": r.id, "slot_id": r.slot_id, "source": r.source,
+            "raw_line": r.raw_line, "code": r.code, "name": r.name,
+            "formula_name": r.formula_name, "period": r.period,
+            "signal_time": (r.signal_time.strftime("%Y-%m-%d %H:%M")
+                            if r.signal_time else None),
+            "price": float(r.price) if r.price is not None else None,
+            "direction": r.direction, "status": r.status,
+            "reason": r.reason, "order_ids": ids,
+            "orders": [order_rows[i] for i in ids if i in order_rows],
+            "sizing": sizing,
+        })
+    result_slots = [{
+        "id": s.id, "code": s.code, "trade_date": s.trade_date.isoformat(),
+        "direction": s.direction, "formula_name": s.formula_name,
+        "period": s.period,
+        "first_time": (s.first_time.strftime("%Y-%m-%d %H:%M")
+                       if s.first_time else None),
+        "last_time": (s.last_time.strftime("%Y-%m-%d %H:%M")
+                      if s.last_time else None),
+        "trigger_count": s.trigger_count,
+        "latest_price": (float(s.latest_price)
+                         if s.latest_price is not None else None),
+        "status": s.status, "status_reason": s.status_reason,
+        "injected_at": (s.injected_at.strftime("%Y-%m-%d %H:%M:%S")
+                        if s.injected_at else None),
+        "injected_price": (float(s.injected_price)
+                           if s.injected_price is not None else None),
+        "superseded_count": s.superseded_count,
+        "drift_alerted": bool(s.drift_alerted),
+        "verify_status": s.verify_status,
+        "verify_reason": s.verify_reason,
+        "verify_at": (s.verify_at.strftime("%Y-%m-%d %H:%M:%S")
+                      if s.verify_at else None),
+    } for s in slots]
+    return {
+        "status": status,
+        "risk_notice": EXTERNAL_SIGNAL_RISK_NOTICE,
+        "date": today.isoformat(),
+        "slots": result_slots,
+        "rows": result_rows,
+        "summary": summary,
+        "limit": limit,
+    }
+
+
+def preview_external_signals(
+    db: Session, session_id: int, engines: Dict[int, LiveEngine],
+    content: Optional[str] = None,
+) -> Optional[dict]:
+    """只读解析预览：逐行给出「会不会导入/为什么拒绝」，不写库、不下单。
+
+    content 为空时读取会话配置的预警文件（最多 4MB 尾部）；提供 content 时只解析
+    粘贴文本。运行中额外附「预计股数/占用资金/名额占用」（与真实下单同一套参数）。
+    """
+    session = db.query(LiveSession).filter(LiveSession.id == session_id).first()
+    if session is None:
+        return None
+    engine = engines.get(session_id)
+    if engine is not None and getattr(engine, "_signal_source", None) is not None:
+        names = set(engine._signal_source.formula_names)
+    else:
+        names = set(_external_session_formula_names(db, session_id))
+    text = content if (content is not None and str(content).strip()) else \
+        _read_external_signal_file(session.signal_file_path)
+    now = now_shanghai()
+    try:
+        known = list_signal_keys(_db_factory_for(db), session_id, now)
+    except Exception:  # noqa: BLE001
+        known = set()
+    parsed = preview_signal_text(
+        text, names, now=now,
+        lookback_seconds=_EXTERNAL_SIGNAL_LOOKBACK_SECONDS, known_keys=known)
+    for row in parsed:
+        sizing = []
+        if row["status"] == "ok" and engine is not None:
+            try:
+                sizing = engine.preview_external_sizing({
+                    "code": row["code"], "formula_name": row["formula_name"],
+                    "price": (float(row["price"])
+                              if row["price"] is not None else None),
+                    "time": row["time"],
+                })
+            except Exception:  # noqa: BLE001
+                sizing = []
+        row["sizing"] = sizing
+        row["signal_time"] = (row["time"].strftime("%Y-%m-%d %H:%M")
+                              if row["time"] else None)
+        row["price"] = (float(row["price"])
+                        if row["price"] is not None else None)
+        row["time"] = row["signal_time"]
+    return {
+        "date": now.strftime("%Y-%m-%d %H:%M:%S"),
+        "source": ("content" if (content is not None and str(content).strip())
+                   else session.signal_file_path),
+        "formula_names": sorted(names),
+        "status": ("running" if engine is not None else "stopped"),
+        "risk_notice": EXTERNAL_SIGNAL_RISK_NOTICE,
+        "rows": parsed,
+        "summary": {
+            "total": len(parsed),
+            "ok": sum(1 for r in parsed if r["status"] == "ok"),
+            "rejected": sum(1 for r in parsed
+                            if r["status"] not in ("ok", "blank", "header")),
+        },
+    }
+
+
+def import_external_signals(
+    db: Session, session_id: int, engines: Dict[int, LiveEngine],
+    content: Optional[str] = None,
+) -> tuple:
+    """工作台手动导入：仅运行中 + 已启用外部信号文件 + 可导入时段。
+
+    只导入预览为 ok 的行（公式名匹配、当日、未超新鲜度窗口、未导入过），
+    逐行走与文件轮询完全相同的注入链（全部闸门不绕过）；其余行原样回传原因。
+    返回 (ok_flag, data_or_(code, message))。
+    """
+    session = db.query(LiveSession).filter(LiveSession.id == session_id).first()
+    if session is None:
+        return False, (404, "资源不存在")
+    engine = engines.get(session_id)
+    if engine is None:
+        return False, (409, "会话未运行：手动导入要求真实注入交易链路，请先启动会话")
+    if getattr(engine, "_signal_source", None) is None:
+        return False, (400, "会话未启用外部信号文件模式（signal_file_path 为空）；"
+                            "手动导入会与 TQ 公式信号双触发，已拒绝")
+    now = now_shanghai()
+    try:
+        if not engine._quote_poll_active(now):
+            return False, (400, "当前不在可导入时段（交易日 09:15–11:30 / "
+                                "13:00–15:05），本次不导入")
+    except Exception:  # noqa: BLE001
+        pass
+    text = content if (content is not None and str(content).strip()) else \
+        _read_external_signal_file(session.signal_file_path)
+    if not text.strip():
+        return False, (400, "没有可导入的信号内容（粘贴文本或信号文件为空）")
+    names = set(engine._signal_source.formula_names)
+    try:
+        known = list_signal_keys(_db_factory_for(db), session_id, now)
+    except Exception:  # noqa: BLE001
+        known = set()
+    parsed = preview_signal_text(
+        text, names, now=now,
+        lookback_seconds=_EXTERNAL_SIGNAL_LOOKBACK_SECONDS, known_keys=known)
+    sigs = []
+    for row in parsed:
+        if row["status"] != "ok":
+            continue
+        sigs.append({
+            "code": row["code"], "name": row["name"], "time": row["time"],
+            "price": row["price"], "formula_name": row["formula_name"],
+            "raw": row["raw"],
+        })
+    outcomes = engine.import_external_signals(sigs, source="manual") if sigs else []
+    for row in parsed:
+        row["signal_time"] = (row["time"].strftime("%Y-%m-%d %H:%M")
+                              if row["time"] else None)
+        row["price"] = (float(row["price"])
+                        if row["price"] is not None else None)
+        row["time"] = row["signal_time"]
+    return True, {
+        "imported": outcomes,
+        "parsed": parsed,
+        "risk_notice": EXTERNAL_SIGNAL_RISK_NOTICE,
+        "summary": {
+            "total": len(parsed),
+            "ok": len(sigs),
+            "rejected": len(parsed) - len(sigs),
+        },
+    }

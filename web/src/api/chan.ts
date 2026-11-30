@@ -121,6 +121,13 @@ export async function getChanBacktestRuns() {
   return res.data.data
 }
 
+/** 单次回测的结构化 detail（成交/闸门计数/指标），用于前端展开详情而不必读 HTML 报告。 */
+export async function getChanBacktestDetail(runId: number) {
+  const res = await api.get<ApiResponse<Record<string, unknown> | null>>(
+    `/chan/backtest/${runId}/detail`)
+  return res.data.data
+}
+
 export function getChanBacktestReportUrl(runId: number): string {
   return `/api/chan/backtest/${runId}/report`
 }

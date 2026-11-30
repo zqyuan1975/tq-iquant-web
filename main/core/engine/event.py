@@ -36,6 +36,11 @@ class BarEvent:
     # 不生成可执行单）；'final' = 16:00 终审（判定可落库，次日竞价按它放行）。
     # None = 普通轮次（分钟策略 / 回测 / 未启用两段式），行为逐字不变。
     risk_judgement: Optional[str] = None
+    # 外部信号单注入标记（2026-11-30）：True = 该 bar 由通达信条件预警/手动导入
+    # 合成，stocks 里只有一只股票且 close=信号价。护栏：只驱动信号，不跑
+    # 止损/止盈/移动止损（避免陈旧/偏离的信号价当天误触风控），风控由下一根
+    # 真实行情 bar 照常评估。
+    external_signal: bool = False
 
 
 @dataclass

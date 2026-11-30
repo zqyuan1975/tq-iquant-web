@@ -5,7 +5,9 @@
 # 本文件与 main/core/config.py 的 _defaults() 对齐：缺键时运行时取代码默认值，
 # 但模板显式列全所有键，便于用户查看/修改，也避免升级后新旧配置口径不一致。
 # 注意：封装版出包时会按「能力/入口全开、执行类安全默认」再渲染一份模板
-# （见 main/build_package.py 的 PACKAGED_FEATURE_OVERRIDES），本文件保持源码安全默认。
+# （见 main/build_package.py 的 PACKAGED_FEATURE_OVERRIDES）。例外：分钟数据链
+# （live.native_minute / live.minute_download）按「与生产一致」直接在本模板置 true，
+# 使新装的封装版实盘走「自有库 → 盘中快照 → 通达信本地」，而不是只靠快照合成。
 
 tdx_path: ''
 # QMT/iQuant 客户端安装路径（留空则在界面里选择）
@@ -22,6 +24,8 @@ tq_gate:
   lunch_p2: ["11:30", "13:00"]
   after_close_p2: ["15:15", "24:00"]
   trading: [["09:10", "11:30"], ["13:00", "15:10"]]
+  # TQ 收盘保护窗：只放行 P0（实盘主链）；P1 辅助任务（含 send_warn 预警推送）
+  # 在此窗内暂缓，15:10 后自动补推。与 14:55–14:57 的「分钟下载兜底窗」不是一回事。
   p0_only: ["14:55", "15:10"]
   p1_max_per_minute: 600
   p2_max_per_minute: 600
@@ -144,15 +148,17 @@ live:
   quote_fallback:
     enabled: false
     chain: ["tq", "iquant", "goldminer"]
-  # 原生分钟数据源（默认关闭；关闭时走快照合成，行为与接入前一致）。
+  # 原生分钟数据源（默认开启，与生产一致）：关闭时走快照合成。
+  # 分钟链优先级 = 自有库（minute_download）→ 盘中快照 → 通达信本地（原生）。
   native_minute:
-    enabled: false
+    enabled: true
     stall_timeout_seconds: 180
-  # 内置分钟数据下载（7709 直连，默认关闭）：只下会话组合+备选池，落自有
-  # SQLite（不写 vipdoc）；两个开关都置 false 即完全回到接入前行为。
+  # 内置分钟数据下载（7709 直连，默认开启，与生产一致）：只下会话组合+备选池，
+  # 落自有 SQLite（不写 vipdoc）；store_first=自有库作为实盘 1m 的优先读层，
+  # 落后/空/非 1m/异常一律原样委托内层。两个开关都置 false 即回到接入前行为。
   minute_download:
-    enabled: false
-    store_first: false
+    enabled: true
+    store_first: true
     store_path: data/minute_store.sqlite3
     period: "1m"
     lookback_trading_days: 15
@@ -165,8 +171,9 @@ live:
     max_req_per_second_max: 36.0
     high_streak_threshold: 3
     max_raise_tiers: 1
-    # 保护窗分钟合成只读兜底（P3）：仅 14:55–14:57 且库失败/落后/原生停滞时
-    # 触发；14:57 起收盘集合竞价明确不兜底。
+    # 分钟下载兜底窗（P3 只读）：仅 14:55–14:57 且库失败/落后/原生停滞时触发；
+    # 14:57 起收盘集合竞价明确不兜底。注意：这是「分钟下载兜底窗」，
+    # 与 tq_gate.p0_only 的「TQ 收盘保护窗」（14:55–15:10）是两回事。
     protected_fallback_enabled: true
     protected_fallback_window_start: "14:55"
     protected_fallback_window_end: "14:57"
@@ -306,6 +313,23 @@ chan:
   auto_trade_enabled: false          # 自动交易开关（默认关；开启后调度器 draft 单自动批准+执行，纪律闸/时段/互斥仍生效）
   wyckoff_window: 5                  # 威科夫背景验证窗口（交易日，与回测同口径；1=严格同 bar）
   holdings_closed_bar_only: true     # 止盈/止损判定价口径：true=只用已闭合 30 分钟根/日线（成型根只告警不执行，回测可复现）；false=旧行为（含成型根）
+  # 回测成交口径（与实盘三步法时序对齐）：T 日盘后出池 → T+1 14:00–14:30 的 30 分钟根
+  # 收线确认 → 14:31–14:50 的 1 分钟 VWAP 成交。minute_root 留空 = tdx_path/vipdoc。
+  backtest:
+    minute_root: ""
+    confirm_tail_bars: 0             # 30 分钟确认取尾部根数（0=全历史，口径最严）
+    fill:
+      window_start: "14:31"          # 成交窗口下界（严格晚于 14:30 那根 30m 收线）
+      window_end: "14:50"
+      confirm_label: "14:30"         # T+1 确认所用 30 分钟根标签（14:00–14:30 收线）
+      allow_30m_open_fallback: true  # 缺 1 分钟：按下一根 30 分钟开盘成交
+      allow_daily_close_fallback: true  # 再缺：回落日线收盘并打 fill_fallback 标
+    cost:
+      commission_rate: 0.00025       # 佣金万 2.5
+      commission_min: 5.0            # 单笔最低 5 元
+      stamp_duty_rate: 0.0005        # 印花税千 0.5（仅卖出）
+      transfer_fee_rate: 0.00001     # 过户费十万分之一（双向）
+      slippage_bps: 10.0             # 滑点 10bp
   default_engine: tdx_tq
   execution_mode: live
   order_timeout_seconds: 180

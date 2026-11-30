@@ -118,7 +118,7 @@ describe('formatEvent decision', () => {
   it('gateLabel maps known gates and falls back to raw code', () => {
     expect(gateLabel('stop_loss')).toBe('止损')
     expect(gateLabel('insufficient_funds')).toBe('资金不足拒单')
-    expect(gateLabel('max_positions_full')).toBe('持股数达上限')
+    expect(gateLabel('max_positions_full')).toBe('名额已满')
     expect(gateLabel('some_unknown_gate')).toBe('some_unknown_gate')
   })
 
@@ -198,8 +198,9 @@ describe('formatEvent decision', () => {
       stock_code: '600000.SH', param_name: 'max_positions',
       param_value: 5, actual_value: 5,
     })
-    expect(text).toContain('持股数达上限 600000.SH')
-    expect(text).toContain('阈值5 实际5')
+    expect(text).toContain('名额已满 600000.SH')
+    // actual 是「已占名额」而非持仓数：文案必须显式标注口径
+    expect(text).toContain('阈值5 实际5（阈值=名额上限，实际=已占名额）')
   })
 
   it('formats manual_intervention (人工干预) as backend message, not blocked qty', () => {

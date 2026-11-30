@@ -2,7 +2,7 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 
 // 会话 CRUD/启停 + 工作台历史查询 + 组合选单全走 ../api 客户端（import 的即 mock 的 vi.fn）
-const { mockGetLiveSessions, mockCreateLiveSession, mockStartLiveSession, mockStopLiveSession, mockGetLiveChannel, mockTestLiveChannel, mockGetLiveSession, mockGetWatchdogStatus, mockGetLiveAccountPreview, mockResetLiveBaseline, mockGetLiveParamsDrift, mockGetLiveCashFlows, mockCreateLiveCashFlow, mockGetLiveDataHealth, mockGetLivePositionScopes, mockSetLivePositionScope, mockAdjustLivePosition, mockGetLiveReconciliationDiffs, mockResolveLiveReconciliationDiff, mockGetEmergencyState, mockPauseAllSessions, mockResumeAllSessions, mockSubmitManualOrder, mockGetManualActions, mockGetBridgeStatus, mockGetAccountRisk, mockUpdateAccountRisk, mockRecoverAccountRisk, mockGetChannelHealth } = vi.hoisted(() => ({
+const { mockGetLiveSessions, mockCreateLiveSession, mockStartLiveSession, mockStopLiveSession, mockGetLiveChannel, mockTestLiveChannel, mockGetLiveSession, mockGetWatchdogStatus, mockGetLiveAccountPreview, mockResetLiveBaseline, mockGetLiveParamsDrift, mockGetLiveCashFlows, mockCreateLiveCashFlow, mockReverseLiveCashFlow, mockGetLiveStopAudits, mockGetLiveReports, mockGenerateLiveReport, mockGetLivePortfolioDaily, mockGetLiveDataHealth, mockGetLivePositionScopes, mockSetLivePositionScope, mockAdjustLivePosition, mockGetLiveReconciliationDiffs, mockResolveLiveReconciliationDiff, mockGetEmergencyState, mockPauseAllSessions, mockResumeAllSessions, mockSubmitManualOrder, mockGetManualActions, mockGetBridgeStatus, mockGetAccountRisk, mockUpdateAccountRisk, mockRecoverAccountRisk, mockGetChannelHealth } = vi.hoisted(() => ({
   mockGetLiveSessions: vi.fn(),
   mockCreateLiveSession: vi.fn(),
   mockStartLiveSession: vi.fn(),
@@ -16,6 +16,11 @@ const { mockGetLiveSessions, mockCreateLiveSession, mockStartLiveSession, mockSt
   mockGetLiveParamsDrift: vi.fn(),
   mockGetLiveCashFlows: vi.fn(),
   mockCreateLiveCashFlow: vi.fn(),
+  mockReverseLiveCashFlow: vi.fn(),
+  mockGetLiveStopAudits: vi.fn(),
+  mockGetLiveReports: vi.fn(),
+  mockGenerateLiveReport: vi.fn(),
+  mockGetLivePortfolioDaily: vi.fn(),
   mockGetLiveDataHealth: vi.fn(),
   mockGetLivePositionScopes: vi.fn(),
   mockSetLivePositionScope: vi.fn(),
@@ -46,6 +51,11 @@ vi.mock('../api', () => ({
   getLiveParamsDrift: mockGetLiveParamsDrift,
   getLiveCashFlows: mockGetLiveCashFlows,
   createLiveCashFlow: mockCreateLiveCashFlow,
+  reverseLiveCashFlow: mockReverseLiveCashFlow,
+  getLiveStopAudits: mockGetLiveStopAudits,
+  getLiveReconciliationReports: mockGetLiveReports,
+  generateLiveReconciliationReport: mockGenerateLiveReport,
+  getLivePortfolioDaily: mockGetLivePortfolioDaily,
   getLiveDataHealth: mockGetLiveDataHealth,
   getLivePositionScopes: mockGetLivePositionScopes,
   setLivePositionScope: mockSetLivePositionScope,
@@ -101,7 +111,7 @@ class FakeEventSource {
 }
 
 import LiveSessions from '../views/LiveSessions.vue'
-import { getLiveSessions, createLiveSession, startLiveSession, stopLiveSession, getLivePositions, getLiveOrders, getLiveTrades, getLiveDecisions, getLiveSignals, getPortfolios, getLiveChannel, testLiveChannel, sendUserBlock, getFormulas, getLiveSession, getWatchdogStatus, getLiveAccountPreview, resetLiveBaseline, getLiveParamsDrift, getLiveCashFlows, createLiveCashFlow, getLiveDataHealth } from '../api'
+import { getLiveSessions, createLiveSession, startLiveSession, stopLiveSession, getLivePositions, getLiveOrders, getLiveTrades, getLiveDecisions, getLiveSignals, getPortfolios, getLiveChannel, testLiveChannel, sendUserBlock, getFormulas, getLiveSession, getWatchdogStatus, getLiveAccountPreview, resetLiveBaseline, getLiveParamsDrift, getLiveCashFlows, createLiveCashFlow, reverseLiveCashFlow, getLiveStopAudits, generateLiveReconciliationReport, getLivePortfolioDaily, getLiveDataHealth } from '../api'
 import { deriveBlockCode } from '../utils/blockCode'
 
 const runningSession = { id: 7, name: '模拟盘A', mode: 'simulation', status: 'running', started_at: null, stopped_at: null, portfolio_ids: [] }
@@ -135,6 +145,11 @@ beforeEach(() => {
   })
   ;(getLiveCashFlows as any).mockResolvedValue({ flows: [], net_inflow: [], total_net_inflow: '0' })
   ;(createLiveCashFlow as any).mockResolvedValue({ id: 1, net_inflow: '10000' })
+  ;(reverseLiveCashFlow as any).mockResolvedValue({ id: 2, reversal_of_id: 1, net_inflow: '0' })
+  ;(getLiveStopAudits as any).mockResolvedValue({ items: [], path: '' })
+  ;(mockGetLiveReports as any).mockResolvedValue([])
+  ;(generateLiveReconciliationReport as any).mockResolvedValue({ id: 1, report_date: '2026-11-28' })
+  ;(getLivePortfolioDaily as any).mockResolvedValue([])
   ;(getLiveChannel as any).mockResolvedValue({
     engine: 'iquant',
     active: 'iquant_bridge',
@@ -417,6 +432,35 @@ describe('LiveSessions.vue 工作台(B4b)', () => {
     w.unmount()
   })
 
+  it('持仓 tab 名额口径说明：平台仓 / 账户全仓并排，解释 actual 不是持仓数', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([runningSession])
+    ;(getLivePositions as any).mockResolvedValue([
+      { stock_code: '600000.SH', quantity: 300, avg_cost: 10, market_value: 3000,
+        portfolio_id: 1, strategy_id: 1, source: 'strategy', platform_quantity: 300 },
+      { stock_code: '000001.SZ', quantity: 1000, avg_cost: 12, market_value: 13000,
+        portfolio_id: null, strategy_id: null, source: 'external', platform_quantity: 0 },
+    ])
+    ;(getPortfolios as any).mockResolvedValue([
+      { id: 1, name: '稳健组合', strategies: [{ id: 1, name: '日线趋势', portfolio_id: 1 }] },
+    ])
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    // 名额口径说明：平台仓 1 只 / 账户全仓（无快照 → 0 只）
+    const hint = w.find('[data-test="slot-metric-hint"]')
+    expect(hint.exists()).toBe(true)
+    expect(hint.text()).toContain('平台仓')
+    expect(hint.text()).toContain('账户全仓')
+    expect(hint.text()).toContain('已占名额')
+    // 持仓表新增「平台仓/全仓」列：平台仓 300 / 全仓 300，外部仓 0 / 1000
+    const posTable = w.findAll('table').find((t) => t.text().includes('平台仓/全仓'))!
+    expect(posTable).toBeTruthy()
+    const rows = posTable.findAll('tbody tr')
+    expect(rows[0].text()).toContain('300 / 300')
+    expect(rows[1].text()).toContain('0 / 1000')
+    w.unmount()
+  })
+
   it('持仓 tab 池外仓单列「池外（不参与业绩）」：池外行不再混在策略持仓表里', async () => {
     ;(getLiveSessions as any).mockResolvedValue([runningSession])
     ;(getLivePositions as any).mockResolvedValue([
@@ -617,9 +661,9 @@ describe('LiveSessions.vue 工作台(B4b)', () => {
     es.emit('decision', { gate: 'max_positions_full', layer: 'signal_gate', action: 'block',
       stock_code: '600000.SH', strategy_id: null, param_name: 'max_positions',
       param_value: 5, actual_value: 5, requested_qty: null, final_qty: null,
-      message: '持股数已达上限 5' })
+      message: '名额已满：平台仓 0 只 + 本 bar 已排队/在途 5 只 = 5 / 上限 5；账户全仓 0 只，600000.SH 不开新仓' })
     await flushPromises()
-    expect(w.text()).toContain('持股数达上限')
+    expect(w.text()).toContain('名额已满')
     expect(w.text()).toContain('600000.SH')
 
     // >200 字符的池外清单：title 带完整原文（后端已不截断，前端不再二次裁剪）
@@ -1625,6 +1669,43 @@ describe('LiveSessions.vue 执行模式 + 预警信号', () => {
     w.unmount()
   })
 
+  it('预警信号 tab：保护窗暂缓（blocked_window）不显示为发送失败，且与信号状态分列', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([
+      { ...runningSession, execution_mode: 'alert' },
+    ])
+    ;(getLiveSignals as any).mockResolvedValue({
+      items: [
+        {
+          id: 31, session_id: 7, portfolio_id: 1, strategy_id: 10, formula_id: 3,
+          stock_code: '000858.SZ', period: '1d', signal_name: 'BUY',
+          signal_type: 'OPEN', trigger_value: 1, price: '150.00',
+          bar_time: '2026-11-30T15:05:00', formula_name: '日线突破',
+          execution_mode: 'alert', status: 'blocked_window',
+          alert_status: 'blocked_window',
+          alert_error: '保护窗暂缓（15:10 后自动补推）：TQ 收盘保护窗', tdx_run_id: null,
+          created_at: '2026-11-30T15:05:01', alerted_at: null,
+        },
+      ],
+    })
+    ;(getPortfolios as any).mockResolvedValue([
+      { id: 1, name: '稳健组合', strategies: [{ id: 10, name: '日线趋势' }] },
+    ])
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    await w.findAll('button').find((b) => b.text() === '预警信号')!.trigger('click')
+    await flushPromises()
+
+    // 暂缓文案：可重试语义 + 15:10 恢复，不用红色「发送失败」
+    expect(w.text()).toContain('保护窗暂缓（15:10 后恢复）')
+    expect(w.text()).toContain('15:10 后自动补推')
+    expect(w.text()).not.toContain('发送失败')
+    // 信号状态与预警推送分列：信号状态列显示「保护窗暂缓」
+    expect(w.text()).toContain('信号状态')
+    expect(w.text()).toContain('预警推送')
+    w.unmount()
+  })
+
   it('预警信号 tab 空态：无信号时给出口径说明（audit I3 准确文案）', async () => {
     ;(getLiveSessions as any).mockResolvedValue([
       { ...runningSession, execution_mode: 'alert' },
@@ -2336,6 +2417,175 @@ describe('LiveSessions — 外部现金流台账（P1）', () => {
     w.unmount()
   })
 })
+
+describe('LiveSessions — 现金流冲正（C2：二次确认 + 强制原因）', () => {
+  const normalFlow = { id: 11, portfolio_id: 3, flow_type: 'deposit', amount: '50000.00', flow_date: '2026-11-10', note: '追加', created_at: null }
+
+  it('打开冲正弹窗展示原流水；未填原因不发请求', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([{ ...runningSession, portfolio_ids: [3] }])
+    ;(getPortfolios as any).mockResolvedValue([{ id: 3, name: '稳健组合', strategies: [] }])
+    ;(getLiveCashFlows as any).mockResolvedValue({
+      flows: [normalFlow], net_inflow: [{ portfolio_id: 3, net_inflow: '50000.00' }],
+      total_net_inflow: '50000.00',
+    })
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    await w.find('[data-test="cash-flow-open"]').trigger('click')
+    await flushPromises()
+    await w.find('[data-test="cash-flow-reverse-open"]').trigger('click')
+    await flushPromises()
+
+    const modal = w.find('[data-test="cash-flow-reverse-modal"]')
+    expect(modal.exists()).toBe(true)
+    expect(modal.text()).toContain('50,000.00')
+
+    await w.find('[data-test="cash-flow-reverse-confirm"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-test="cash-flow-reverse-error"]').text()).toContain('必须填写冲正原因')
+    expect(reverseLiveCashFlow).not.toHaveBeenCalled()
+    w.unmount()
+  })
+
+  it('填写原因 → 调冲正接口并重拉台账；已作废/红冲行不再给冲正入口', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([{ ...runningSession, portfolio_ids: [3] }])
+    ;(getPortfolios as any).mockResolvedValue([{ id: 3, name: '稳健组合', strategies: [] }])
+    ;(getLiveCashFlows as any).mockResolvedValue({
+      flows: [
+        normalFlow,
+        { ...normalFlow, id: 12, amount: '-10000.00', flow_type: 'withdraw', note: '录错一笔',
+          reversed_by_id: 13, voided: true },
+        { ...normalFlow, id: 13, amount: '10000.00', flow_type: 'withdraw', note: '红冲 #12',
+          reversal_of_id: 12 },
+      ],
+      net_inflow: [{ portfolio_id: 3, net_inflow: '40000.00' }],
+      total_net_inflow: '40000.00',
+    })
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    await w.find('[data-test="cash-flow-open"]').trigger('click')
+    await flushPromises()
+    // 只有正常行可冲正：已作废行与红冲行都不给按钮
+    expect(w.findAll('[data-test="cash-flow-reverse-open"]')).toHaveLength(1)
+    expect(w.find('[data-test="cash-flow-row-12"]').text()).toContain('已作废')
+    expect(w.find('[data-test="cash-flow-row-13"]').text()).toContain('红冲行')
+
+    await w.find('[data-test="cash-flow-reverse-open"]').trigger('click')
+    await flushPromises()
+    await w.find('input[data-field="cash-flow-reverse-reason"]').setValue('金额录错 50000 → 5000')
+    ;(getLiveCashFlows as any).mockClear()
+    await w.find('[data-test="cash-flow-reverse-confirm"]').trigger('click')
+    await flushPromises()
+
+    expect(reverseLiveCashFlow).toHaveBeenCalledTimes(1)
+    expect((reverseLiveCashFlow as any).mock.calls[0]).toEqual([7, 11, '金额录错 50000 → 5000'])
+    expect(getLiveCashFlows).toHaveBeenCalledWith(7)
+    expect(w.find('[data-test="cash-flow-reverse-modal"]').exists()).toBe(false)
+    w.unmount()
+  })
+})
+
+describe('LiveSessions — 停止审计（谁/何时/原因 + 事件检索联动）', () => {
+  it('打开弹窗展示审计行，行尾链接带会话与当日区间', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([runningSession])
+    ;(getLiveStopAudits as any).mockResolvedValue({
+      items: [{
+        ts: '2026-11-28T14:59:03', event: 'live_session_stop_request', session_id: 7,
+        session_name: '模拟盘A', source_ip: '127.0.0.1', source_port: 50123,
+        operator: '无鉴权，无法识别操作者', result: 'success',
+        reason: '本进程注册表命中引擎，已置 stopping 并调度收敛',
+        status_before: 'running', status_after: 'stopping', process: 'dev#1234',
+      }],
+      path: 'logs/stop_audit.jsonl',
+    })
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    await w.find('[data-test="stop-audit-open"]').trigger('click')
+    await flushPromises()
+
+    const modal = w.find('[data-test="stop-audit-modal"]')
+    expect(modal.exists()).toBe(true)
+    expect(getLiveStopAudits).toHaveBeenCalledWith(7, 100)
+    expect(modal.text()).toContain('无鉴权，无法识别操作者')
+    expect(modal.text()).toContain('本进程注册表命中引擎')
+    expect(modal.text()).toContain('running → stopping')
+    expect(modal.text()).toContain('logs/stop_audit.jsonl')
+    const href = modal.find('a').attributes('href') || ''
+    expect(href).toContain('/events?')
+    expect(href).toContain('session_id=7')
+    expect(href).toContain('start=2026-11-28')
+    expect(href).toContain('end=2026-11-28')
+    w.unmount()
+  })
+})
+
+describe('LiveSessions — 对账日报 / 组合日净值（后端已有接口补入口）', () => {
+  it('对账日报页签：列表展示 + 生成后刷新', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([runningSession])
+    ;(mockGetLiveReports as any).mockResolvedValue([{
+      id: 5, live_session_id: 7, report_date: '2026-11-28', engine: 'iquant',
+      positions_total: 4, positions_matched: 4, positions_diff: 0,
+      cash_expected: '1000.00', cash_actual: '990.00', cash_diff: '-10.00',
+      equity_expected: null, equity_actual: null, equity_deviation_pct: '0.5000',
+      order_count: 2, trade_count: 2, detail: null, created_at: null,
+      updated_at: '2026-11-28 15:06:00',
+    }])
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    const tab = w.findAll('.wb-tabs button').find((b) => b.text() === '对账日报')!
+    await tab.trigger('click')
+    await flushPromises()
+
+    const panel = w.find('[data-test="reports-panel"]')
+    expect(panel.exists()).toBe(true)
+    expect(panel.text()).toContain('2026-11-28')
+    expect(panel.text()).toContain('1,000.00')
+    expect(panel.text()).toContain('0.50%')
+
+    ;(mockGetLiveReports as any).mockClear()
+    await w.find('[data-test="reports-generate"]').trigger('click')
+    await flushPromises()
+    expect(generateLiveReconciliationReport).toHaveBeenCalledWith(7)
+    expect(mockGetLiveReports).toHaveBeenCalledWith(7, 30)
+    expect(w.find('[data-test="reports-notice"]').text()).toContain('已生成')
+    w.unmount()
+  })
+
+  it('净值曲线页签：按日汇总总资产并渲染折线', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([runningSession])
+    ;(getPortfolios as any).mockResolvedValue([
+      { id: 3, name: '稳健组合', strategies: [] },
+      { id: 4, name: '进取组合', strategies: [] },
+    ])
+    ;(getLivePortfolioDaily as any).mockResolvedValue([
+      { trade_date: '2026-11-28', portfolio_strategy_id: 3, cash: 500, market_value: 700, total_value: 1200, risk_value: 700, weight: 0.58, position_count: 2, detail: null },
+      { trade_date: '2026-11-28', portfolio_strategy_id: 4, cash: 600, market_value: 1500, total_value: 2100, risk_value: 1500, weight: 0.71, position_count: 3, detail: null },
+      { trade_date: '2026-11-27', portfolio_strategy_id: 3, cash: 500, market_value: 500, total_value: 1000, risk_value: 500, weight: 0.5, position_count: 1, detail: null },
+      { trade_date: '2026-11-27', portfolio_strategy_id: 4, cash: 600, market_value: 1400, total_value: 2000, risk_value: 1400, weight: 0.7, position_count: 2, detail: null },
+    ])
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    const tab = w.findAll('.wb-tabs button').find((b) => b.text() === '净值曲线')!
+    await tab.trigger('click')
+    await flushPromises()
+
+    expect(getLivePortfolioDaily).toHaveBeenCalledWith(7, 30)
+    const panel = w.find('[data-test="netvalue-panel"]')
+    const chart = w.find('[data-test="netvalue-chart"]')
+    expect(chart.exists()).toBe(true)
+    expect(chart.text()).toContain('3,300.00')          // 最新合计 1200+2100
+    expect(chart.text()).toContain('3,000.00')          // 前一日合计 1000+2000
+    expect(chart.find('polyline').exists()).toBe(true)
+    expect(panel.text()).toContain('稳健组合')
+    expect(panel.text()).toContain('进取组合')
+    w.unmount()
+  })
+})
+
 
 describe('LiveSessions — warnings 与恢复事件（P2/P3）', () => {
   it('create 返回 warnings → 顶部软告警横幅可见且可关闭', async () => {

@@ -23,7 +23,7 @@ from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
-from decimal import Decimal, ROUND_CEILING, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_HALF_UP
 from typing import (
     AsyncIterator, Callable, Dict, List, Optional, Set, Tuple,
 )
@@ -101,6 +101,33 @@ from .live.cross_check import (
 from .live.external_signal_source import (
     ExternalSignalFileSource,
     normalize_external_symbol,
+)
+# 外部信号单台账（只读观测：写入失败绝不影响交易链路）
+from .live.external_signal_records import (
+    claim_drift_alert,
+    load_verifiable_slots,
+    mark_slot_injected,
+    mark_slot_status,
+    mark_slot_verified,
+    query_orders_for_signal,
+    record_trigger,
+    touch_slot,
+    trigger_status,
+)
+from ..models.live_external_signal import (
+    SLOT_INJECTED,
+    STATUS_ALERT_ONLY,
+    STATUS_DISAPPEARED,
+    STATUS_GATE_BLOCKED,
+    STATUS_INJECTED,
+    STATUS_INVALID,
+    STATUS_NO_POSITION,
+    STATUS_NO_STRATEGY,
+    STATUS_OUT_OF_SCOPE,
+    STATUS_PERIOD_IGNORED,
+    STATUS_RECONFIRMED,
+    STATUS_SUPERSEDED,
+    STATUS_UNVERIFIED,
 )
 from .live.context import EngineContext
 from .live.market_data import (
@@ -208,6 +235,10 @@ def choose_requote_price(
 _SELL_SIGNAL_TYPES = (SignalType.REDUCE, SignalType.CLOSE)
 # 不可解析动作告警节流：每 50 条打印一次（计数从 1 开始，首条即告警）。
 _UNPARSEABLE_WARN_EVERY = 50
+# 外部信号收盘复核时间（2026-11-30）：15:06 起、每日一次。用 TQ 在已完成日线上
+# 重算同公式，判定 reconfirmed / disappeared / unverified；只写台账与告警，
+# 绝不撤单/改单。日线轮次 15:05 用 TQ 拉日线，错开 1 分钟减少通道争用。
+_EXTERNAL_VERIFY_TIME = (15, 6)
 # 盘前放行截止余量（2026-11-11）：桥通道 30s（一次 HTTP 往返 + 受理确认足够）；
 # UI 自动化通道按 25s/单估算（点字段 + 键入价 + 等 4s 防覆盖 + 弹窗处置），
 # 下限 120s、上限 240s——窗口 09:15–09:20 共 300s，上限避免把窗口压没。
@@ -734,9 +765,9 @@ class LiveEngine:
         # 独立于主循环 60s 拉 bar 节拍——信号最坏延迟 = 本间隔 + 单次 _handle_bar，
         # 不再是被行情轮询拉长的近一分钟。只读一个小文本文件，开销可忽略。
         signal_poll_interval: float = 5.0,
-        # 同代码 + 同日 + 同方向是否只认第一条（默认 True=保留既有语义）。
-        # False 时同方向每次预警都注入（会重复加仓/重复卖出），仅特殊场景
-        # 由配置显式打开；默认关（不改变既有行为）。
+        # 已注入后同槽（代码+交易日+方向+周期/公式）是否允许再次注入（默认
+        # True=不允许，后续同槽只留档 superseded）。False 时同槽新一分钟触发
+        # 会再次注入（可能重复加仓/重复卖出），仅特殊场景由配置显式打开。
         external_signal_daily_dedup: bool = True,
         # 14:50 提前收盘价（B，可选增强，仅 1d）：默认关 → 1d/1w/1mon 都在 15:05
         # 收盘落定后用完整 bar 算信号、次日开盘执行。开启后仅 1d 提前：用快照合成
@@ -886,6 +917,8 @@ class LiveEngine:
         # 14:50 提前收盘价（仅 1d）：原始配置，构造 DailyCloser 时再按 auto 模式收敛
         self._advance_close_enabled_cfg = bool(advance_close_enabled)
         self._advance_close_time_cfg = advance_close_time or "14:51"
+        # 勾选但因执行模式不生效（alert）时的「已勾选但被忽略」提示去重（每交易日一次）
+        self._advance_ignored_notified_date: Optional[date] = None
         # 日线风控两段式裁定时点（2026-11-25，config.tq_trade 可配）：
         # - 15:05 预判 = 日线收盘落定轮次，只留档、不生成可执行单；
         # - 16:00 终审 = 通达信本地日线收盘已落盘（判据与回测日线同源），同时
@@ -1049,6 +1082,9 @@ class LiveEngine:
         self._formula_id_by_strategy = formula_id_by_strategy or {}
         self._tq_alert = None
         self._signal_monitor = signal_monitor
+        # 保护窗暂缓信号补推的「已扫过」标记：DB 行是权威足迹，进程重启后
+        # 首轮 tick 无条件扫一次（把上次运行遗留的 blocked_window 推出去）。
+        self._blocked_signals_scanned = False
         if enable_signal_monitor and signal_monitor is None:
             from ..tq.alert import TQAlert
             from .live.signal_monitor import SignalMonitor
@@ -1108,12 +1144,14 @@ class LiveEngine:
         # 日期变更时清空 (代码, 方向) 去重集合并调 source.reset_daily()（游标
         # 归位当前时间）。
         self._ext_sig_last_date: date = now_shanghai().date()
-        # 外部信号方向去重：同代码 + 同日 + 同方向各认第一条（买入/卖出互不
-        # 吞并）；元素为 (symbol, "buy"|"sell")。方向由策略公式信号配置决定
-        # （预警文件不含方向列）。
+        # 外部信号方向去重：旧口径「同代码+同日+同方向只认第一条」已由信号槽
+        # 分阶段口径（2026-11-30）替换；该集合保留仅为兼容旧字段/日志，不再参与
+        # 交易判定。
         self._ext_seen: Set[Tuple[str, str]] = set()
         # 不可解析动作（未知 signal_type）计数：每 50 条 warning 一次。
         self._ext_unparseable_count = 0
+        # 收盘复核完成日期（每日一次，幂等）。
+        self._ext_verify_done_date: Optional[date] = None
         # 可观测计数（GET 会话详情的 signal_source 字段）：已消费信号行数 +
         # 最近一次消费的墙钟时间。cursor_time 只反映通达信时间戳，二者配合可
         # 判断「文件在长、引擎在收」。
@@ -3073,10 +3111,13 @@ class LiveEngine:
                     logger.warning(
                         "minute download supervisor failed (session %s)",
                         self.session_id, exc_info=True)
+            # 保护窗暂缓信号补推：TQ 收盘保护窗（14:55–15:10）内 send_warn 被闸
+            # 拒绝的信号落 status=blocked_window，窗口结束后由本轮 tick 自动补推
+            # （alert 模式同样需要，故放在 alert 分支之前）。
+            _seg("blocked_signals", lambda: self._maybe_retry_blocked_signals(now))
             if self.execution_mode == "alert":
                 _seg("alert", lambda: self._tick_alert(now))
-                return
-            # E8：心跳前的在线状态，用于离线→在线转场时重建基线
+                return            # E8：心跳前的在线状态，用于离线→在线转场时重建基线
             was_online = self._bridge_online
             if not _seg("heartbeat", self._dispatcher.heartbeat):
                 self._mark_bridge_offline(now)
@@ -3187,6 +3228,10 @@ class LiveEngine:
             # 15:05 收盘清扫：交易日收盘后对仍未完结的单做确定性兜底（成交回填 +
             # 终态同步 + 剩余按 A 股收盘未成交=撤单标 canceled）。实时轮询的权威收口。
             _seg("close_sweep", self._maybe_close_sweep)
+            # 外部信号单收盘复核（15:06 起每日一次）：日线及以上用 TQ 在已完成
+            # 日线上重算同公式，标记 reconfirmed/disappeared/unverified 并发告警；
+            # 只写台账与事件，绝不撤单/改单。
+            _seg("external_verify", self._maybe_verify_external_signals)
             # I-7（audit）：收盘流程完成后每交易日一次对账复查（虚拟 vs 桥实际）——
             # 此时在途单已终态收敛、成交已回填，差异最可信。
             _seg("reconcile_after_close", self._maybe_reconcile_after_close)
@@ -4427,6 +4472,10 @@ class LiveEngine:
             "last_consumed_at": (
                 self._ext_last_consumed_at.strftime("%Y-%m-%d %H:%M:%S")
                 if self._ext_last_consumed_at else None),
+            "verify_done_date": (
+                self._ext_verify_done_date.isoformat()
+                if self._ext_verify_done_date else None),
+            "verify_time": "%02d:%02d" % _EXTERNAL_VERIFY_TIME,
         }
 
     def _tick_external_signals(self) -> None:
@@ -4464,17 +4513,18 @@ class LiveEngine:
                 logger.exception(
                     "external signal process error (session %s)", self.session_id)
 
-    def _process_external_signal(self, sig: dict) -> None:
+    def _process_external_signal(self, sig: dict, source: str = "file"):
         """单条外部信号注入入口：与主循环 _handle_bar 互斥（RLock，可重入）。
 
         独立信号线程执行整条处理（读持仓 → 方向去重 → 注入 signal_cache →
         _handle_bar 全套），与主循环 bar 的持仓/信号评估串行，避免并发读写
         组合账本。内部 _handle_bar 再取同一把 RLock 是重入，不额外阻塞。
+        返回本条信号的处置结果（工作台手动导入逐行展示用）。
         """
         with self._handle_bar_lock:
-            self._process_external_signal_locked(sig)
+            return self._process_external_signal_locked(sig, source=source)
 
-    def _process_external_signal_locked(self, sig: dict) -> None:
+    def _process_external_signal_locked(self, sig: dict, source: str = "file"):
         """单条外部信号注入：公式名匹配策略 → 方向分类/去重 → 合成 bar 注入
         signal_cache → _handle_bar 全套（风控/审批/在途闸/去重与 bar 驱动同链）。
 
@@ -4487,24 +4537,62 @@ class LiveEngine:
         - 其它 signal_type：不可解析动作，丢弃 + 每 50 条节流告警，绝不猜
           方向、绝不默认成买入。
 
-        去重键 = 同代码 + 同日 + 同方向（买卖各自认第一条，互不吞并）；同方向
-        内重复推送不重复下单。买入/卖出方向由策略公式信号配置决定（预警文件
-        8 列不含方向列）。
+        分阶段去重（2026-11-30）：信号槽键 = 会话 + 代码 + 交易日 + 方向 +
+        周期/公式。未注入前同槽以最新一条为准（价格覆盖，保留首次/末次时间与
+        累计次数）；一旦注入，后续同槽触发只留档 `superseded`，绝不重下；新价
+        与注入价差超过 max(3 跳, 1%) 只发一次 `external_signal_price_drift`
+        告警，绝不追价/撤单。方向不同不合并；同一物理行重复读取不重复处理。
+        买入/卖出方向由策略公式信号配置决定（预警文件不含方向列）。
+
+        周期映射：合成 bar 的 period = 目标子策略周期，不会被周期过滤丢弃；
+        日内周期信号时间落在盘前/午休/盘后 → 明确拒绝并写原因（gate_blocked）。
+
+        风控护栏：合成 bar 带 `external_signal=True`，Portfolio.on_bar 据此
+        `skip_external_risk`——只驱动公式信号，不跑止损/止盈/移动止损（信号价
+        可能落后数分钟，避免当天误触）；风控由下一根真实行情 bar 评估。
 
         预警文件 8 列没有数量/比例列：REDUCE 按清仓执行（signal_cache 以 CLOSE
         覆盖动作，日志 + risk 事件显式标注「未给出比例，按清仓执行」），不静默
         猜一个百分比；CLOSE 恒清仓。
+
+        台账（live_external_signals）：每个出口都写一行「状态 + 原因」，供工作台
+        展示解析/拒绝原因；写台账失败只告警，不影响任何交易判定。返回
+        ``{"status","direction","reason","order_ids"}`` 供手动导入逐行回传。
         """
-        source = self._signal_source
-        if source is None:
-            return
+        signal_source = self._signal_source
+        if signal_source is None:
+            return None
         symbol = normalize_external_symbol(sig.get("code"))
+        formula_name = sig.get("formula_name") or ""
+        bar_time = sig.get("time")
+        price = sig.get("price")
+        trade_date = (bar_time.date() if isinstance(bar_time, datetime)
+                      else now_shanghai().date())
+
+        def _row(status: str, direction: str = "unknown",
+                 period: Optional[str] = None, reason: str = "",
+                 order_ids=None, slot_id=None):
+            try:
+                record_trigger(
+                    self._db_session_factory, self.session_id, sig,
+                    source=source, direction=direction, period=period,
+                    status=status, reason=reason, order_ids=order_ids,
+                    slot_id=slot_id)
+            except Exception:  # noqa: BLE001 — 台账失败绝不影响信号处理
+                logger.warning(
+                    "external signal record write failed (ignored) session=%s",
+                    self.session_id, exc_info=True)
+            return {
+                "status": status, "direction": direction, "period": period,
+                "reason": reason or None, "order_ids": list(order_ids or []),
+            }
+
         if not symbol:
             logger.warning(
                 "external signal invalid code %r (session %s)",
                 sig.get("code"), self.session_id)
-            return
-        formula_name = sig.get("formula_name") or ""
+            return _row(
+                STATUS_INVALID, reason="代码无效：%r" % (sig.get("code"),))
         targets = [
             (port, ctx)
             for port in self.portfolios
@@ -4516,7 +4604,9 @@ class LiveEngine:
                 "external signal dropped (no matching strategy): %s %s "
                 "formula=%s (session %s)",
                 symbol, sig.get("time"), formula_name, self.session_id)
-            return
+            return _row(
+                STATUS_NO_STRATEGY,
+                reason="公式名「%s」未匹配本会话任何策略" % formula_name)
         # 归属过滤（0011 接线）：会话/组合策略股票池不含该代码 → 不产生委托，
         # 并留 INFO 痕迹（不是静默丢弃）。卖出侧例外：只要该策略实际持有，池外
         # 也允许卖出（时点池把股票移出后不能把已有持仓锁死）。
@@ -4532,10 +4622,15 @@ class LiveEngine:
                 "external signal out of scope (not in session stock pools, no "
                 "holding): %s %s formula=%s (session %s)",
                 symbol, sig.get("time"), formula_name, self.session_id)
-            return
-        # 逐目标策略按方向拆分公式信号配置（未知动作忽略 + 节流告警）
-        plan = []
-        has_buy = has_sell = False
+            return _row(
+                STATUS_OUT_OF_SCOPE,
+                reason="代码不在本会话任何目标策略股票池内，且无持仓")
+        # 逐目标策略按方向拆分公式信号配置（未知动作忽略 + 节流告警）。
+        # 分阶段去重（2026-11-30）：槽 = 会话+代码+交易日+方向+周期/公式；
+        # 未注入前同槽以最新一条为准，已注入后同槽只留档（superseded）。
+        entries = []  # (port, ctx, direction, cfgs)
+        notes: list = []
+        has_buy_possible = has_sell_possible = False
         for port, ctx in targets:
             buy_cfgs, sell_cfgs = [], []
             for cfg in ctx.formula_signals:
@@ -4551,153 +4646,272 @@ class LiveEngine:
             in_pool = ctx.stock_pool is None or symbol in ctx.stock_pool
             # 买入必须池内；卖出只要实际持有（池外老持仓照样能卖）
             if in_pool and buy_cfgs and not holding:
-                has_buy = True
-            if sell_cfgs and holding:
-                has_sell = True
-            plan.append((port, ctx, buy_cfgs, sell_cfgs))
-        # 方向级去重：同代码 + 同日 + 同方向各认第一条（可由配置关闭）
-        if self._ext_daily_dedup:
-            take_buy = has_buy and (symbol, "buy") not in self._ext_seen
-            take_sell = has_sell and (symbol, "sell") not in self._ext_seen
-        else:
-            take_buy, take_sell = has_buy, has_sell
-        if not take_buy and not take_sell:
-            logger.info(
-                "external signal skip: %s %s direction(s) already consumed "
-                "today (session %s)", symbol, sig.get("time"), self.session_id)
-            return
-        bar_time = sig["time"]
-        price = sig["price"]
-        reduce_clear_warned = set()  # 同一行同一 REDUCE 信号只标注一次
-        injected_buy = injected_sell = False
-        for port, ctx, buy_cfgs, sell_cfgs in plan:
-            held_pos = ctx.positions.get(symbol)
-            holding = held_pos is not None and held_pos.quantity > 0
-            in_pool = ctx.stock_pool is None or symbol in ctx.stock_pool
-            buy_allowed, sell_allowed = [], []
-            if take_buy and buy_cfgs and in_pool:
-                # 买入类原闸门（一行不改）；槽位口径同 _submit_one_order：
-                # 只数平台自己买入成交过的持仓，None 上限=该策略未配置 → 不限
-                held_count = self._platform_held_count(ctx)
-                pos_limit = self._slot_limit(port, ctx)
-                if pos_limit is not None and held_count >= pos_limit:
-                    logger.info(
-                        "external signal skip: strategy %s max_positions full "
-                        "(%d/%d) (session %s)",
-                        ctx.strategy_id, held_count, pos_limit, self.session_id)
-                elif holding:
-                    logger.info(
-                        "external signal skip: strategy %s already holding %s "
-                        "(session %s)", ctx.strategy_id, symbol, self.session_id)
-                else:
-                    buy_allowed = buy_cfgs
-            if take_sell and sell_cfgs:
-                # 卖出类：不做仓位/资金检查；无持仓不卖（不得卖空）
+                entries.append((port, ctx, "buy", buy_cfgs))
+                has_buy_possible = True
+            elif in_pool and buy_cfgs and holding:
+                has_buy_possible = True
+                notes.append("策略%s已持有该股（加仓走 ADD）" % ctx.strategy_id)
+            if sell_cfgs:
+                has_sell_possible = True
                 if holding:
-                    sell_allowed = sell_cfgs
+                    entries.append((port, ctx, "sell", sell_cfgs))
                 else:
-                    logger.info(
-                        "external sell skip: strategy %s no position %s "
-                        "(no short) (session %s)",
-                        ctx.strategy_id, symbol, self.session_id)
-            if not buy_allowed and not sell_allowed:
+                    notes.append("策略%s无持仓（不得卖空）" % ctx.strategy_id)
+        if not entries:
+            logger.info(
+                "external signal not injected (no executable direction): %s %s "
+                "(session %s)", symbol, sig.get("time"), self.session_id)
+            if has_sell_possible and not any_holding and not has_buy_possible:
+                return _row(
+                    STATUS_NO_POSITION,
+                    reason="卖出类信号但本会话无该股持仓（不得卖空）")
+            return _row(
+                STATUS_GATE_BLOCKED,
+                reason="；".join(dict.fromkeys(notes)) or "闸门拦截，未注入")
+        # 按 (周期, 方向) 分组 = 信号槽；同组多策略共用一个槽、一次注入。
+        groups: dict = {}
+        for port, ctx, direction, cfgs in entries:
+            groups.setdefault((ctx.period, direction), []).append(
+                (port, ctx, cfgs))
+        results: list = []
+        for (period, direction), items in groups.items():
+            # 同一行被重复读取（文件未变/源重复投递）：不重复处理、不重复计数。
+            dup_status = trigger_status(
+                self._db_session_factory, self.session_id, sig, period,
+                direction)
+            slot = touch_slot(
+                self._db_session_factory, self.session_id,
+                symbol=symbol, trade_date=trade_date, direction=direction,
+                formula_name=formula_name, period=period,
+                signal_time=bar_time, price=price,
+                count_trigger=dup_status is None,
+            )
+            slot_id = (slot or {}).get("id")
+            if dup_status in (STATUS_INJECTED, STATUS_SUPERSEDED):
+                reason = ("重复读取同一行（同槽同分钟，原状态 %s），本次不重复"
+                          "处理；台账已保留首次结果" % dup_status)
+                logger.info(
+                    "external signal duplicate row ignored: %s %s dir=%s "
+                    "formula=%s (session %s)", symbol, bar_time, direction,
+                    formula_name, self.session_id)
+                results.append(_row(dup_status, direction, period, reason,
+                                    slot_id=slot_id))
+                continue
+            already_injected = bool(
+                slot and slot.get("status") == SLOT_INJECTED
+                and self._ext_daily_dedup)
+            if already_injected:
+                # 已注入：绝不重下、绝不追价、绝不撤单，只更新末次时间/次数
+                injected_price = slot.get("injected_price")
+                reason = "同槽已于 %s 注入（注入价 %s），本次只留档不重下" % (
+                    (slot.get("last_time") or bar_time).strftime("%H:%M"),
+                    injected_price if injected_price is not None else "—")
+                drift = self._note_external_price_drift(
+                    slot_id, symbol, formula_name, injected_price, price)
+                if drift:
+                    reason += "；新价偏离已注入价超过 max(3 跳, 1%%)，已发价格漂移告警"
+                logger.info(
+                    "external signal superseded: %s %s dir=%s formula=%s "
+                    "slot=%s (session %s)", symbol, bar_time, direction,
+                    formula_name, slot_id, self.session_id)
+                res = _row(STATUS_SUPERSEDED, direction, period, reason,
+                           slot_id=slot_id)
+                results.append(res)
                 continue
             # 规范 2026-11-23：1w/1mon 的外部预警信号不得进入下单链。
-            # - 默认 period_close：周/月内信号未到周期末 → 忽略（留痕）；
-            # - dynamic：只进 SignalMonitor 预警，绝不下单。
-            if ctx.period in ps.DYNAMIC_PERIODS:
-                outs = []
-                for cfg, is_sell in (
-                    [(cfg, False) for cfg in buy_allowed]
-                    + [(cfg, True) for cfg in sell_allowed]
-                ):
-                    if is_sell and cfg.get("signal_type") == SignalType.REDUCE:
-                        outs.append({
+            if period in ps.DYNAMIC_PERIODS:
+                alert_only = False
+                for port, ctx, cfgs in items:
+                    outs = []
+                    for cfg in cfgs:
+                        if (direction == "sell"
+                                and cfg.get("signal_type") == SignalType.REDUCE):
+                            outs.append({
+                                "name": cfg["signal_name"], "value": 1,
+                                "signal_type": SignalType.CLOSE.value,
+                            })
+                        else:
+                            outs.append({"name": cfg["signal_name"], "value": 1})
+                    period_bar = BarEvent(
+                        stocks={symbol: {
+                            "open": price, "high": price, "low": price,
+                            "close": price, "volume": 0,
+                        }},
+                        bar_time=bar_time,
+                        period=ctx.period,
+                        external_signal=True,
+                    )
+                    self.signal_cache[(ctx.strategy_id, symbol, bar_time)] = outs
+                    if (ps.is_dynamic(ctx.period, self._period_signal_mode_cfg)
+                            and self._signal_monitor is not None):
+                        self._handle_period_alert(port, period_bar)
+                        alert_only = True
+                        logger.info(
+                            "external period signal alert-only (dynamic): %s %s "
+                            "period=%s (session %s)",
+                            symbol, bar_time, ctx.period, self.session_id)
+                    else:
+                        logger.info(
+                            "external period signal ignored (period_close "
+                            "requires period-end bar): %s %s period=%s "
+                            "(session %s)",
+                            symbol, bar_time, ctx.period, self.session_id)
+                if alert_only:
+                    mark_slot_status(
+                        self._db_session_factory, slot_id, "alert_only",
+                        "1w/1mon 外部信号只进预警，不下单")
+                    res = _row(STATUS_ALERT_ONLY, direction, period,
+                               "1w/1mon 外部信号只进预警，不下单", slot_id=slot_id)
+                else:
+                    mark_slot_status(
+                        self._db_session_factory, slot_id, "pending",
+                        "1w/1mon period_close 模式：非周期末信号忽略")
+                    res = _row(
+                        STATUS_PERIOD_IGNORED, direction, period,
+                        "1w/1mon period_close 模式：非周期末信号忽略（不交易）",
+                        slot_id=slot_id)
+                results.append(res)
+                continue
+            # 周期映射：bar.period 直接取目标子策略周期（30m 组合收到 1m/level2
+            # 公式信号也按 30m 注入），不经过周期过滤；唯一例外是日内周期的
+            # 可下单时段闸——信号时间落在盘前/午休/盘后时明确拒绝并写原因。
+            if (period not in self._DAILY_PERIODS
+                    and not self._trading_allowed_for(bar_time, period)):
+                block_reason = (
+                    "信号时间 %s 不在该周期可下单时段（日内周期仅 "
+                    "09:30–11:30 / 13:00–15:00），本行不交易"
+                    % bar_time.strftime("%H:%M"))
+                logger.info(
+                    "external signal skip: %s %s period=%s outside intraday "
+                    "session (session %s)", symbol, bar_time, period,
+                    self.session_id)
+                mark_slot_status(
+                    self._db_session_factory, slot_id, "pending", block_reason)
+                results.append(_row(
+                    STATUS_GATE_BLOCKED, direction, period, block_reason,
+                    slot_id=slot_id))
+                continue
+            # 买入类原闸门（一行不改）：槽位口径同 _submit_one_order。
+            allowed_items = []
+            for port, ctx, cfgs in items:
+                if direction == "buy":
+                    held_count = self._platform_held_count(ctx)
+                    pos_limit = self._slot_limit(port, ctx)
+                    if pos_limit is not None and held_count >= pos_limit:
+                        logger.info(
+                            "external signal skip: strategy %s max_positions "
+                            "full (%d/%d) (session %s)", ctx.strategy_id,
+                            held_count, pos_limit, self.session_id)
+                        notes.append("策略%s槽位已满(%d/%d)"
+                                     % (ctx.strategy_id, held_count, pos_limit))
+                        continue
+                allowed_items.append((port, ctx, cfgs))
+            if not allowed_items:
+                block_reason = "；".join(dict.fromkeys(notes)) or "闸门拦截，未注入"
+                mark_slot_status(
+                    self._db_session_factory, slot_id, "pending", block_reason)
+                results.append(_row(
+                    STATUS_GATE_BLOCKED, direction, period, block_reason,
+                    slot_id=slot_id))
+                continue
+            reduce_clear_warned = set()  # 同一行同一 REDUCE 信号只标注一次
+            for port, ctx, cfgs in allowed_items:
+                outputs = []
+                for cfg in cfgs:
+                    if (direction == "sell"
+                            and cfg.get("signal_type") == SignalType.REDUCE):
+                        # 预警文件无比例列 → REDUCE 按清仓执行（CLOSE 覆盖动作）
+                        outputs.append({
                             "name": cfg["signal_name"], "value": 1,
                             "signal_type": SignalType.CLOSE.value,
                         })
+                        name = cfg["signal_name"]
+                        if name not in reduce_clear_warned:
+                            reduce_clear_warned.add(name)
+                            msg = (
+                                "外部信号 REDUCE 未给出减仓比例（预警文件无比例"
+                                "列），按清仓执行：%s formula=%s signal=%s "
+                                "(session %s)"
+                                % (symbol, formula_name, name, self.session_id)
+                            )
+                            logger.warning(msg)
+                            self._emit("risk", {
+                                "rule": "external_reduce_no_ratio",
+                                "stock_code": symbol,
+                                "message": msg,
+                            })
                     else:
-                        outs.append({"name": cfg["signal_name"], "value": 1})
-                period_bar = BarEvent(
+                        outputs.append({"name": cfg["signal_name"], "value": 1})
+                bar = BarEvent(
                     stocks={symbol: {
                         "open": price, "high": price, "low": price,
                         "close": price, "volume": 0,
                     }},
                     bar_time=bar_time,
                     period=ctx.period,
+                    external_signal=True,
                 )
-                self.signal_cache[(ctx.strategy_id, symbol, bar_time)] = outs
-                if (ps.is_dynamic(ctx.period, self._period_signal_mode_cfg)
-                        and self._signal_monitor is not None):
-                    self._handle_period_alert(port, period_bar)
-                    logger.info(
-                        "external period signal alert-only (dynamic): %s %s "
-                        "period=%s (session %s)",
-                        symbol, bar_time, ctx.period, self.session_id)
-                else:
-                    logger.info(
-                        "external period signal ignored (period_close requires "
-                        "period-end bar): %s %s period=%s (session %s)",
-                        symbol, bar_time, ctx.period, self.session_id)
-                continue
-            # 「实际注入」才占本日方向名额：避免重复买入行把卖出名额一并吞掉
-            if buy_allowed:
-                injected_buy = True
-            if sell_allowed:
-                injected_sell = True
-            outputs = []
-            for cfg, is_sell in (
-                [(cfg, False) for cfg in buy_allowed]
-                + [(cfg, True) for cfg in sell_allowed]
-            ):
-                if is_sell and cfg.get("signal_type") == SignalType.REDUCE:
-                    # 预警文件无比例列 → REDUCE 按清仓执行（CLOSE 覆盖动作）
-                    outputs.append({
-                        "name": cfg["signal_name"], "value": 1,
-                        "signal_type": SignalType.CLOSE.value,
-                    })
-                    name = cfg["signal_name"]
-                    if name not in reduce_clear_warned:
-                        reduce_clear_warned.add(name)
-                        msg = (
-                            "外部信号 REDUCE 未给出减仓比例（预警文件无比例列），"
-                            "按清仓执行：%s formula=%s signal=%s (session %s)"
-                            % (symbol, formula_name, name, self.session_id)
-                        )
-                        logger.warning(msg)
-                        self._emit("risk", {
-                            "rule": "external_reduce_no_ratio",
-                            "stock_code": symbol,
-                            "message": msg,
-                        })
-                else:
-                    outputs.append({"name": cfg["signal_name"], "value": 1})
-            bar = BarEvent(
-                stocks={symbol: {
-                    "open": price, "high": price, "low": price,
-                    "close": price, "volume": 0,
-                }},
-                bar_time=bar_time,
-                period=ctx.period,
-            )
-            self.signal_cache[(ctx.strategy_id, symbol, bar_time)] = outputs
-            self._handle_bar(port, bar)
-        if injected_buy:
-            self._ext_seen.add((symbol, "buy"))
-        if injected_sell:
-            self._ext_seen.add((symbol, "sell"))
-        if not injected_buy and not injected_sell:
+                self.signal_cache[(ctx.strategy_id, symbol, bar_time)] = outputs
+                self._handle_bar(port, bar)
+            order_ids = query_orders_for_signal(
+                self._db_session_factory, self.session_id, symbol, bar_time)
+            reason = ("已注入交易链路（方向 %s，后续仍受资金/审批/在途/T+1 等"
+                      "闸门约束）" % direction)
+            if notes:
+                reason += "；跳过：" + "；".join(dict.fromkeys(notes))
+            mark_slot_injected(
+                self._db_session_factory, slot_id, price, now_shanghai(),
+                reason=reason)
             logger.info(
-                "external signal not injected (gate blocked): %s %s "
-                "(session %s)", symbol, bar_time, self.session_id)
-            return
-        directions = "+".join(
-            d for d, ok in (("buy", injected_buy), ("sell", injected_sell)) if ok)
-        logger.info(
-            "external signal inject: %s %s price=%s formula=%s directions=%s "
-            "-> %d strategy instance(s) (session %s)",
-            symbol, bar_time, price, formula_name, directions,
-            len(targets), self.session_id)
+                "external signal inject: %s %s price=%s formula=%s dir=%s "
+                "period=%s -> %d strategy instance(s) (session %s)",
+                symbol, bar_time, price, formula_name, direction, period,
+                len(allowed_items), self.session_id)
+            results.append(_row(
+                STATUS_INJECTED, direction, period, reason,
+                order_ids=order_ids, slot_id=slot_id))
+        if not results:
+            return None
+        if len(results) == 1:
+            return results[0]
+        first = dict(results[0])
+        first["also"] = results[1:]
+        return first
+
+    def _note_external_price_drift(
+        self, slot_id, symbol: str, formula_name: str,
+        injected_price, new_price,
+    ) -> bool:
+        """已注入槽的新价偏离超过 max(3 跳, 1%) → 告警一次（不追价、不撤单）。
+
+        返回 True 表示本次确实发出了告警（供台账原因文案）。
+        """
+        try:
+            base = (injected_price if injected_price is not None
+                    else Decimal(str(new_price)))
+            new = Decimal(str(new_price)) if new_price is not None else base
+            step = tick_size(symbol) or Decimal("0.01")
+            threshold = max(step * 3, base * Decimal("0.01"))
+            if abs(new - base) <= threshold:
+                return False
+        except Exception:  # noqa: BLE001 — 展示/告警判定失败不阻断
+            return False
+        if not claim_drift_alert(self._db_session_factory, slot_id, new_price):
+            return False
+        msg = (
+            "外部信号价格漂移：%s formula=%s 已注入价 %s，同槽新触发价 %s，"
+            "偏离超过 max(3 跳, 1%%)；平台不追价、不撤单，已注入委托保持不变"
+            % (symbol, formula_name, base, new))
+        logger.warning("%s (session %s)", msg, self.session_id)
+        self._emit("risk", {
+            "rule": "external_signal_price_drift",
+            "stock_code": symbol,
+            "formula_name": formula_name,
+            "injected_price": str(base),
+            "new_price": str(new),
+            "message": msg,
+        })
+        return True
 
     def _warn_unparseable_action(
         self, symbol: str, signal_type, formula_name: str
@@ -4711,6 +4925,237 @@ class LiveEngine:
                 symbol, formula_name, signal_type,
                 self._ext_unparseable_count, _UNPARSEABLE_WARN_EVERY,
                 self.session_id)
+
+    # ------------------------------------------------------------------
+    # 外部信号单：工作台手动导入 + 收盘复核（动态 K 线风险）
+    # ------------------------------------------------------------------
+    def import_external_signals(self, rows: list, source: str = "manual") -> list:
+        """工作台手动导入：逐行走同一条注入链（全部闸门不绕过），回传逐行结果。
+
+        前提：本会话必须已配置外部信号文件（signal_file_path）——外部信号模式
+        与 TQ 公式模式互斥，未配置时手动注入会与 TQ 公式形成双触发，直接拒绝。
+        仅允许盘中调用（由 API 层用 ``_quote_poll_active`` 把关），收盘后导入
+        不会产生有效委托。
+        """
+        if self._signal_source is None:
+            return [{
+                "status": "rejected",
+                "reason": "会话未启用外部信号文件模式（signal_file_path 为空），"
+                          "手动导入会与 TQ 公式信号双触发，已拒绝",
+            }]
+        results: list = []
+        for sig in rows or []:
+            try:
+                res = self._process_external_signal(sig, source=source) or {}
+            except Exception as e:  # noqa: BLE001 — 单行失败不阻断其余行
+                logger.exception(
+                    "manual external signal import error (session %s)",
+                    self.session_id)
+                res = {"status": "rejected", "reason": "处理异常：%s" % e}
+            res = dict(res)
+            res.update({
+                "code": sig.get("code"), "name": sig.get("name"),
+                "formula_name": sig.get("formula_name"),
+                "signal_time": (sig.get("time").strftime("%Y-%m-%d %H:%M")
+                                if isinstance(sig.get("time"), datetime) else None),
+                "price": (str(sig.get("price"))
+                          if sig.get("price") is not None else None),
+            })
+            results.append(res)
+        return results
+
+    def preview_external_sizing(self, sig: dict) -> list:
+        """只读预演：按组合策略参数估算每行信号的预计股数/占用资金/名额占用。
+
+        与真实下单完全同一套参数与算法（capital_ratio × 组合净值 → 单票仓位比例
+        → 100 股整手 → 名额上限），不写任何账本、不产生委托、不占用名额。
+        卖出方向按当前策略持仓整数给出预计可卖数量（实际受 T+1 可用与代卖范围
+        约束，导入时仍由提交链判定）。会话未运行/无匹配策略时返回空列表。
+        """
+        symbol = normalize_external_symbol(sig.get("code"))
+        formula = sig.get("formula_name")
+        try:
+            price = Decimal(str(sig.get("price")))
+        except (InvalidOperation, TypeError, ValueError):
+            return []
+        if not symbol or price <= 0:
+            return []
+        out: list = []
+        with self._handle_bar_lock:
+            for port in self.portfolios:
+                for ctx in port.strategies:
+                    if ctx.formula_name != formula:
+                        continue
+                    pos = ctx.positions.get(symbol)
+                    holding = pos is not None and pos.quantity > 0
+                    in_pool = ctx.stock_pool is None or symbol in ctx.stock_pool
+                    held_count = self._platform_held_count(ctx)
+                    limit = self._slot_limit(port, ctx)
+                    lot = 100  # A 股整手（与 Portfolio._lot 同口径）
+                    equity = port.total_value(BarEvent(
+                        stocks={symbol: {
+                            "open": price, "high": price, "low": price,
+                            "close": price, "volume": 0,
+                        }},
+                        bar_time=sig.get("time"), period=ctx.period,
+                    ))
+                    if port.position_sizing == "fixed":
+                        fund = ctx.capital_ratio * port.account.initial_capital
+                    else:
+                        cap = getattr(port, "equity_cap", None)
+                        fund = ctx.capital_ratio * (
+                            min(equity, cap) if cap is not None else equity)
+                    buy_qty = int(
+                        ctx.single_open_ratio * fund / price / lot) * lot
+                    sell_qty = int(pos.quantity) if holding else 0
+                    row = {
+                        "strategy_id": ctx.strategy_id,
+                        "portfolio_id": port.portfolio_id,
+                        "period": ctx.period,
+                        "in_pool": in_pool,
+                        "holding": holding,
+                        "max_positions": limit,
+                        "positions_used": held_count,
+                        "strategy_fund": float(fund),
+                        "buy_quantity": buy_qty,
+                        "buy_amount": float(price * buy_qty),
+                        "sell_quantity": sell_qty,
+                        "sell_amount": float(price * sell_qty),
+                    }
+                    if not in_pool and not holding:
+                        row["note"] = "池外且无持仓：导入时按 out_of_scope 拒绝"
+                    elif in_pool and not holding:
+                        if limit is not None and held_count >= limit:
+                            row["note"] = "名额已满（%d/%d）：导入时拦截" % (
+                                held_count, limit)
+                        else:
+                            row["note"] = "预计买入 %d 股，占用约 %.2f 元" % (
+                                buy_qty, float(price * buy_qty))
+                    elif holding:
+                        row["note"] = "已持仓：买入类信号不再开仓，卖出按持仓"
+                    out.append(row)
+        return out
+
+    def _maybe_verify_external_signals(self, now: Optional[datetime] = None) -> None:
+        """收盘后复核当日外部信号（日线及以上动态 K 线风险，每日一次）。
+
+        通达信条件预警在盘中取**动态 K 线**，盘中触发的日线信号在收盘后条件可能
+        不再成立（信号「消失」）。平台策略：
+        - 保留导入台账，绝不因复核失败/消失而撤单或改单；
+        - 15:06 后用 TQ 在**已完成日线**上重算同一公式：
+          仍触发 → reconfirmed；不再触发 → disappeared 并发 risk 告警；
+          取不到数据/公式不可用 → unverified（显式「未裁定」，不静默当通过）；
+        - 只复核方向为买/双向的已注入记录（卖出侧同样保留台账，但卖出信号
+          消失不改变已生成的卖单——卖单只受风控与 T+1 闸门约束）。
+        复核只写台账与事件，不进入任何下单/撤单路径。
+        """
+        if self._signal_source is None:
+            return
+        now = now or now_shanghai()
+        if (now.hour, now.minute) < _EXTERNAL_VERIFY_TIME:
+            return
+        today = now.date()
+        if self._ext_verify_done_date == today:
+            return
+        try:
+            if not self._calendar.is_trading_day(today):
+                return
+        except Exception:  # noqa: BLE001 — 日历异常不阻断（下轮重试）
+            return
+        rows = load_verifiable_slots(
+            self._db_session_factory, self.session_id, today)
+        if not rows:
+            self._ext_verify_done_date = today
+            return
+        tq_formula = getattr(self, "_tq_formula", None)
+        extract = getattr(self.market_data, "_extract_latest_signal", None)
+        for row in rows:
+            if row.get("verify_status"):
+                continue  # 当日已复核过（跨重启重跑时幂等）
+            targets = [
+                ctx for port in self.portfolios for ctx in port.strategies
+                if ctx.formula_name == row["formula_name"]
+                and str(getattr(ctx, "period", "")).lower() == "1d"
+            ]
+            if not targets:
+                continue  # 非日线级（30m/60m 等）：不在本复核范围
+            ctx = targets[0]
+            if tq_formula is None or extract is None:
+                mark_slot_verified(
+                    self._db_session_factory, row["id"], STATUS_UNVERIFIED,
+                    "收盘复核不可用：本通道无 TQ 公式引擎，无法在日线上重算")
+                continue
+            symbol = normalize_external_symbol(row["code"])
+            cfgs = [
+                c for c in ctx.formula_signals
+                if c.get("signal_name")
+                and c.get("signal_type") in (_BUY_SIGNAL_TYPES + _SELL_SIGNAL_TYPES)
+            ]
+            if not cfgs:
+                mark_slot_verified(
+                    self._db_session_factory, row["id"], STATUS_UNVERIFIED,
+                    "收盘复核不可用：策略未配置可解释的公式信号输出")
+                continue
+            try:
+                from core.tq.gate import P1, tdx_priority
+                with tdx_priority(P1):
+                    raw = tq_formula.compute(
+                        row["formula_name"], "", [symbol], period="1d",
+                        count=-1, dividend_type=0)
+            except Exception as e:  # noqa: BLE001 — 复核失败只告警
+                logger.warning(
+                    "external signal verify failed %s %s (session %s): %s",
+                    symbol, row["formula_name"], self.session_id, e)
+                mark_slot_verified(
+                    self._db_session_factory, row["id"], STATUS_UNVERIFIED,
+                    "收盘复核取数失败：%s（未裁定，请人工确认）" % e)
+                continue
+            outputs = extract(raw, symbol)
+            if not outputs:
+                mark_slot_verified(
+                    self._db_session_factory, row["id"], STATUS_UNVERIFIED,
+                    "收盘复核无公式输出（数据未落盘或公式不可用，未裁定）")
+                continue
+            values = {o.get("name"): o.get("value") for o in outputs}
+            triggered = False
+            for cfg in cfgs:
+                value = values.get(cfg.get("signal_name"))
+                if value is None:
+                    continue
+                try:
+                    if int(value) >= int(cfg.get("trigger_value", 1) or 1):
+                        triggered = True
+                        break
+                except (TypeError, ValueError):
+                    continue
+            if triggered:
+                mark_slot_verified(
+                    self._db_session_factory, row["id"], STATUS_RECONFIRMED,
+                    "收盘复核：日线收盘后同公式条件仍成立")
+            else:
+                last_hit = row.get("last_time")
+                msg = (
+                    "外部信号收盘复核消失（日线以上动态 K 线风险）：%s %s "
+                    "formula=%s，盘中触发但收盘后条件不再成立；"
+                    "已导入记录保留，平台不静默撤单，请人工确认是否处理"
+                    % (symbol, last_hit, row["formula_name"]))
+                logger.warning("%s (session %s)", msg, self.session_id)
+                self._emit("risk", {
+                    "rule": "external_signal_disappeared",
+                    "stock_code": symbol,
+                    "formula_name": row["formula_name"],
+                    "last_trigger_time": (last_hit.strftime("%Y-%m-%d %H:%M")
+                                          if last_hit else None),
+                    "message": msg,
+                })
+                mark_slot_verified(
+                    self._db_session_factory, row["id"], STATUS_DISAPPEARED,
+                    "收盘后同公式条件不再成立（动态 K 线），记录保留、未撤单，"
+                    "请人工确认")
+        self._ext_verify_done_date = today
+        logger.info(
+            "external signal close verification done (session %s, %s): %d row(s)",
+            self.session_id, today, len(rows))
 
     def _sweep_timeout_orders(self, db: Session) -> None:
         """主循环超时收割段（P2 + A-2）：expire 兜底收割 + 超时撤单收割，同块提交。
@@ -5900,6 +6345,26 @@ class LiveEngine:
         # （归零路径是快照覆盖，不是再 apply 一次成交）。
         mirrored = self._mirror_bridge_positions(db, positions, now)
         imported = self._import_external_positions(db, positions, now, prev_peaks)
+        # 槽位闸解释性口径（2026-11-30）：把「账户全仓只数」同步给各组合，只用于
+        # max_positions_full 的文案（平台仓 N / 账户全仓 M / 本 bar 已排队 K），
+        # **不参与判定**——名额仍只数 platform_quantity>0。空账户实证：18 个信号、
+        # 上限 10 时前 10 个占位（本 bar 排队），后 8 个被拦，页面写「持股 10」会
+        # 让人误以为凭空多了 10 个仓位。
+        try:
+            counter_count = 0
+            for _r in positions:
+                if not isinstance(_r, dict):
+                    continue
+                try:
+                    if int(_finite_or_none(_r.get("volume")) or 0) > 0:
+                        counter_count += 1
+                except (TypeError, ValueError, OverflowError):
+                    continue
+            for _port in self.ctx.portfolios:
+                _port.counter_position_count = counter_count
+        except Exception:  # noqa: BLE001 — 纯展示字段，失败不影响采集主链路
+            logger.debug("counter position count failed (session %s)",
+                         self.session_id, exc_info=True)
         # ⑥ 真实账户总资产 vs 虚拟净值（导入/镜面之后比对，避免继承仓尚未入账
         # 时产生一次性大偏差误告警；偏差只展示/告警一次，不改账）
         total_asset = _finite_or_none(asset.get("total_asset"))
@@ -8055,7 +8520,60 @@ class LiveEngine:
 
     def _maybe_advance_daily_close(self, now: Optional[datetime] = None) -> None:
         """14:50 提前收盘价轮次（薄委托 → DailyCloser；仅 1d，会话级开关）。"""
+        now = now or now_shanghai()
+        self._maybe_notify_advance_ignored(now)
         self._closer.maybe_advance_daily_close(now)
+
+    def _maybe_notify_advance_ignored(self, now: datetime) -> None:
+        """勾选了 14:50 但执行模式不允许 → 当日落一条「已勾选但被忽略」。
+
+        此前是静默失效：会话勾了开关、页面无任何提示、也查不到事件。现在只在
+        alert（非 auto/shadow）下拉一条 LiveDecisionEvent + risk 事件，避免
+        「勾了以为会提前成交」的误解；auto/shadow 正常执行，不产生噪声。
+        """
+        if not self._advance_close_enabled_cfg:
+            return
+        if self.execution_mode in ("auto", "shadow"):
+            return
+        today = now.date()
+        if self._advance_ignored_notified_date == today:
+            return
+        msg = ("已勾选 14:50 提前收盘价（advance_close_enabled），但执行模式为 %s："
+               "本日提前轮次不执行（仅 auto/shadow 生效）；日线信号仍按 15:05 "
+               "收盘价判定、次日开盘执行" % self.execution_mode)
+        # 先写库（页面可见），再广播（SSE 实时）。任一步失败都不得影响交易。
+        db = None
+        try:
+            db = self._db_session_factory()
+            start = datetime.combine(today, datetime.min.time())
+            exists = (db.query(LiveDecisionEvent.id)
+                      .filter(LiveDecisionEvent.live_session_id == self.session_id,
+                              LiveDecisionEvent.gate == "advance_close_ignored",
+                              LiveDecisionEvent.created_at >= start)
+                      .first())
+            if exists is None:
+                db.add(LiveDecisionEvent(
+                    live_session_id=self.session_id,
+                    gate="advance_close_ignored",
+                    layer="live_gate",
+                    action="ignored",
+                    param_name="advance_close_enabled",
+                    message=msg[:200],
+                ))
+                db.commit()
+        except Exception:  # noqa: BLE001 — 提示链路失败不得影响交易
+            if db is not None:
+                db.rollback()
+            logger.warning("advance_close ignored persist failed", exc_info=True)
+        finally:
+            if db is not None:
+                db.close()
+        self._advance_ignored_notified_date = today
+        logger.warning("%s (session %s)", msg, self.session_id)
+        self._emit("risk", {
+            "gate": "advance_close_ignored", "action": "ignored",
+            "rule": "advance_close_enabled", "message": msg,
+        })
 
     # ---------------- 日线风控两段式裁定（15:05 预判 / 16:00 终审） ----------------
     def _on_daily_risk_judgement(self, portfolio, phase, ctx, stock_code, pos,
@@ -9978,6 +10496,46 @@ class LiveEngine:
             logger.warning("门控快照落库失败（session %s, portfolio %s）",
                            self.session_id, pid, exc_info=True)
 
+    def _maybe_retry_blocked_signals(self, now: Optional[datetime] = None) -> None:
+        """补推「保护窗暂缓」的信号（TQ 收盘保护窗 14:55–15:10 被拒的那批）。
+
+        背景：15:05 的日线信号轮次落在保护窗内，取数已按 P0 放行，但 send_warn
+        是 P1 → 被闸拒绝。旧实现把它写成 ``status=failed``（页面「发送失败」），
+        15:10 后也不再有轮次去补 → 信号永久丢失。现在改为 ``blocked_window``
+        暂缓态，窗口一过由本 tick 自动补推；进程重启同样有效（DB 行是权威足迹）。
+        """
+        monitor = self._signal_monitor
+        if monitor is None or not hasattr(monitor, "retry_blocked"):
+            return
+        if not getattr(monitor, "blocked_pending", False) and self._blocked_signals_scanned:
+            return
+        now = now or now_shanghai()
+        try:
+            from core.tq.gate import evaluate_policy
+            policy = evaluate_policy(now)
+        except Exception:  # noqa: BLE001 — 闸状态不可读：下轮再试，不误推
+            return
+        if policy.get("protected"):
+            # 保护窗内不尝试：每轮都被拒一次只会刷日志，窗口结束后再推
+            return
+        self._blocked_signals_scanned = True
+        try:
+            stats = monitor.retry_blocked()
+        except Exception:  # noqa: BLE001 — 补推失败不影响交易主链路
+            logger.exception("保护窗暂缓信号补推失败（session %s）",
+                             self.session_id)
+            return
+        if stats.get("sent"):
+            logger.info("保护窗暂缓信号已补推 %d 条（session %s）",
+                        stats["sent"], self.session_id)
+            self._emit("notice", {
+                "session_id": self.session_id,
+                "message": "保护窗暂缓信号已补推 %d 条（TQ 收盘保护窗 15:10 结束）"
+                           % stats["sent"],
+            })
+        # 待补推状态以本次返回值回写（仍被闸拒 → True，下轮再试）
+        monitor.blocked_pending = bool(stats.get("pending"))
+
     def _tick_alert(self, now: Optional[datetime] = None) -> None:
         """alert 单轮：TQ 心跳 → 拉行情 → 调度信号；不碰委托/成交/持仓。"""
         was_online = self._bridge_online
@@ -10744,6 +11302,7 @@ class LiveEngine:
                 bar, signal_cache=self.signal_cache, period=bar.period,
                 inflight_opens=inflight_opens or None,
                 mismatched_risk=mismatched_risk,
+                skip_external_risk=bool(getattr(bar, "external_signal", False)),
             )
             if released:
                 orders = list(released) + list(orders or [])
@@ -11506,11 +12065,37 @@ class LiveEngine:
         finally:
             db.close()
 
+    def _record_manual_overdraft(self, db, code: str, *, need: Decimal,
+                                 cash: Decimal, amount: Decimal,
+                                 comm: Decimal) -> None:
+        """补录成交透支放行：落现金差异事件（gate=cash_diff / action=overdraft）。
+
+        透支只是「记账口径」，不会从柜台扣钱；差额最终由每日对账暴露，故这里
+        必须留一条可检索的事件，避免事后只能从台账推断（2026-11-30）。
+        """
+        msg = ("手工成交透支放行（已显式确认）：%s 买入需要 %s"
+               "（成交额 %s + 手续费 %s），虚拟可用现金 %s，透支 %s；"
+               "差额将进入现金差异对账"
+               % (code, need, amount, comm, cash, need - cash))
+        try:
+            db.add(LiveDecisionEvent(
+                live_session_id=self.session_id, gate="cash_diff", layer="finance",
+                action="overdraft", stock_code=code,
+                param_name="allow_overdraft", message=msg[:200]))
+            db.commit()
+        except Exception:  # noqa: BLE001 — 台账/事件失败不得阻断已确认的入账
+            db.rollback()
+            logger.warning("manual trade overdraft event persist failed", exc_info=True)
+        self._emit("risk", {"gate": "cash_diff", "action": "overdraft",
+                            "rule": "manual_trade", "message": msg})
+
     def submit_manual_trade(self, portfolio_id: int, stock_code: str,
                             trade_type, quantity: int, price=None,
                             strategy_id: Optional[int] = None,
                             commission=None,
-                            note: Optional[str] = None) -> dict:
+                            note: Optional[str] = None,
+                            confirm: bool = False,
+                            allow_overdraft: bool = False) -> dict:
         """I4 手工成交录入：柜台已成交（电话/其他终端），把成交补进虚拟账本。
 
         与 I1 人工补单不同：**不经过桥、不占审批、不做闸门检查**——成交已经发生，
@@ -11518,17 +12103,26 @@ class LiveEngine:
         + `live_trades`，再走与真实成交回报完全相同的 `_apply_filled_trade`
         （持仓/现金/成本/风控冷静期/策略归因一次到位）。
 
-        仅在 `execution_mode=manual` 的会话开放（半自动的人工兜底场景）。
-        卖出要求虚拟持仓足额；买入不检查虚拟现金（柜台已扣款，允许负现金，
-        差异由每日对账暴露）。费用缺省 0，应按柜台实际填写，否则现金差会进对账。
+        开放范围（2026-11-30）：`manual` 与 `auto` 会话都可用；auto 必须
+        ``confirm=True`` 二次确认，并额外落 `manual_trade_recorded` 决策事件。
+        卖出要求虚拟持仓足额；买入按虚拟可用现金校验，超现金必须
+        ``allow_overdraft=True``（差额落 cash_diff 事件）；手续费必填（API 层强制），
+        以免现金差异进对账。
 
         记账段（落库 + _apply_filled_trade）持 ``_book_lock``（2026-11-28 审计
         修复）：HTTP 线程直调原实现与持锁的 deals 回填池真并发——违反「跨池
         记账一律 _book_lock」的自定约束。
         """
-        if not self._is_manual_mode():
+        mode = (self.execution_mode or "").strip().lower()
+        if mode not in ("manual", "auto"):
             raise ManualActionError(
-                "手工成交录入仅在 execution_mode=manual 的会话可用", 409)
+                "手工成交录入仅在 execution_mode=manual 或 auto 的会话可用"
+                "（当前 %s）" % (self.execution_mode or "未知"), 409)
+        if mode == "auto" and not confirm:
+            raise ManualActionError(
+                "auto 会话补录成交会直接写实盘账本、占 max_positions 名额并让策略"
+                "认定该票已持有；它只记账、不经柜台、不做买入闸门检查。"
+                "确需补录请显式确认（confirm=true）", 400)
         portfolio = self._approval_portfolio(portfolio_id)
         if portfolio is None:
             raise ManualActionError("组合 %s 不在本会话运行实例中" % portfolio_id, 409)
@@ -11574,6 +12168,23 @@ class LiveEngine:
         if db is None:
             raise ManualActionError("会话未绑定数据库，无法录入手工成交", 503)
         try:
+            overdraft = False
+            if tt == TradeType.BUY:
+                # 按虚拟可用现金校验（2026-11-30）：补录成交虽不走柜台，但会改虚拟账本；
+                # 超现金必须显式 allow_overdraft，并把差额落成现金差异事件。
+                cash = Decimal(str(
+                    getattr(getattr(portfolio, "account", None), "cash", 0) or 0))
+                need = amount + comm
+                if need > cash:
+                    if not allow_overdraft:
+                        raise ManualActionError(
+                            "虚拟可用现金不足：需要 %s（成交额 %s + 手续费 %s），"
+                            "当前可用 %s；请调小数量或先做现金改账。如确需透支，"
+                            "请显式勾选「允许透支」后重试（差额会进现金差异对账）"
+                            % (need, amount, comm, cash), 400)
+                    overdraft = True
+                    self._record_manual_overdraft(
+                        db, code, need=need, cash=cash, amount=amount, comm=comm)
             live_order = LiveOrder(
                 live_session_id=self.session_id,
                 portfolio_strategy_id=portfolio.portfolio_id,
@@ -11615,14 +12226,38 @@ class LiveEngine:
             # 记账段持 _book_lock（2026-11-28 审计修复：与 deals 回填池互斥）
             with self._book_lock:
                 self._apply_filled_trade(live_order, px, qty, amount, comm)
+            flags = []
+            if mode == "auto":
+                flags.append("auto 会话补录（仅记账、未走柜台）")
+            if overdraft:
+                flags.append("透支放行（差额进现金差异对账）")
+            audit_reason = "；".join(
+                [str(note).strip()] + flags if note else flags)
             self._record_manual_action(
                 action_type="manual_trade", portfolio_id=portfolio.portfolio_id,
                 stock_code=code, trade_type=tt, quantity=qty, price=px,
                 live_order_id=live_order.id,
                 cash_delta=(-amount - comm if tt == TradeType.BUY
                             else amount - comm),
-                reason=note,
+                reason=audit_reason or None,
             )
+            if mode == "auto":
+                # 审计双落（2026-11-30）：台账之外再落一条决策事件，页面「决策事件」
+                # 可直接检索；写明只记账、占名额、策略视为已持有。
+                try:
+                    db.add(LiveDecisionEvent(
+                        live_session_id=self.session_id,
+                        gate="manual_trade_recorded", layer="live_gate",
+                        action="record", stock_code=code,
+                        message=("auto 会话补录成交（仅记账、未走柜台）：%s %s %s 股 @ %s，"
+                                 "手续费 %s；该票计入平台仓、占 max_positions 名额，"
+                                 "策略按已持有处理" % (code, tt.value, qty, px, comm))[:200],
+                    ))
+                    db.commit()
+                except Exception:  # noqa: BLE001 — 审计失败不影响已入账成交
+                    db.rollback()
+                    logger.warning("manual trade record event persist failed",
+                                   exc_info=True)
             logger.info(
                 "[manual-trade] %s %s %s @ %s (order=%s trade=%s session=%s)",
                 tt.value, qty, code, px, live_order.id, trade.id, self.session_id)
@@ -11762,13 +12397,19 @@ class LiveEngine:
                 "组合 %s 策略 %s 无 %s 持仓" % (portfolio_id, ctx.strategy_id, code), 409)
         if (getattr(portfolio, "sell_scope", "full") == "platform_only"
                 and int(getattr(pos, "platform_quantity", 0) or 0) <= 0):
-            self._record_manual_action(
-                action_type="force_close", portfolio_id=portfolio_id,
-                stock_code=code, trade_type="SELL", quantity=int(pos.quantity),
-                result="blocked",
-                reason="live_sell_scope=platform_only：纯外部仓不代卖")
-            raise ManualActionError(
-                "live_sell_scope=platform_only：%s 为纯外部仓，不代卖" % code, 409)
+            authorized = code in (getattr(portfolio, "sell_scope_authorized", set()) or set())
+            if not authorized:
+                self._record_manual_action(
+                    action_type="force_close", portfolio_id=portfolio_id,
+                    stock_code=code, trade_type="SELL", quantity=int(pos.quantity),
+                    result="blocked",
+                    reason="live_sell_scope=platform_only：平台仓 0 且未授权代卖")
+                raise ManualActionError(
+                    "live_sell_scope=platform_only：%s 平台仓为 0 且未授权代卖；"
+                    "请先在持仓行「代卖授权」放开后重试（或在柜台操作）" % code, 409)
+            # 已授权代卖：按整仓可卖量放行（T+1/涨跌停/审批/时点等闸门仍由提交链收窄）
+            logger.warning("人工平仓按代卖授权放行：%s（会话 %s，整仓 %s 股）",
+                           code, self.session_id, int(pos.quantity))
         qty = int(pos.quantity)
         self._manual_throttle("close:%s:%s" % (portfolio_id, code))
         px = self._manual_price(portfolio, code, price, TradeType.SELL)

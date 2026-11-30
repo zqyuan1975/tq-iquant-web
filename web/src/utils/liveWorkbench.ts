@@ -59,6 +59,9 @@ export interface PositionRow {
   attribution?: 'pool' | 'fallback'
   // 池外外部仓（后端 out_of_pool）：只展示/对账，不进风控、不占槽位、不代卖
   out_of_pool?: boolean
+  // 平台自己买入且未平掉的股数（槽位闸口径）：>0 才占 max_positions 名额；
+  // 账户原有/手工导入仓恒 0。旧接口缺省时前端显示「—」。
+  platform_quantity?: number
   // D6 峰值（移动止损基准）：价格 / 日期 / 来源标记
   highest_price?: number
   peak_bar_time?: string | null
@@ -389,11 +392,15 @@ export function upsertPositionRows(rows: PositionRow[], ev: Ev): PositionRow[] {
     source: (ev.source as string) || 'strategy',
     attribution: (ev.attribution as PositionRow['attribution']) || undefined,
     out_of_pool: ev.out_of_pool === true ? true : undefined,
+    platform_quantity: (ev.platform_quantity as number | undefined) ?? undefined,
   }
   const idx = rows.findIndex((r) => positionRowKey(r) === positionRowKey(row))
-  // SSE position 事件不携带归属 → 保留已有行的标注，避免徽标闪没
+  // SSE position 事件不携带归属/名额口径 → 保留已有行的标注，避免徽标闪没
   if (!row.attribution && idx >= 0) row.attribution = rows[idx].attribution
   if (!row.out_of_pool && idx >= 0) row.out_of_pool = rows[idx].out_of_pool
+  if (row.platform_quantity === undefined && idx >= 0) {
+    row.platform_quantity = rows[idx].platform_quantity
+  }
   if (row.quantity <= 0) {
     if (idx < 0) return rows
     const next = [...rows]
@@ -420,6 +427,7 @@ export function positionHistoryToRows(items: LivePositionItem[]): PositionRow[] 
     source: i.source || 'strategy',
     attribution: i.attribution,
     out_of_pool: i.out_of_pool === true ? true : undefined,
+    platform_quantity: i.platform_quantity,
     highest_price: i.highest_price,
     peak_bar_time: i.peak_bar_time,
     peak_source: i.peak_source,

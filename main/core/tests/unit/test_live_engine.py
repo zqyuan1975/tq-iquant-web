@@ -32,6 +32,7 @@ from core.engine.strategy_context import StrategyContext
 from core.models import (
     Base, LiveOrder, LiveTrade, LiveSession, LiveSessionPortfolio,
     LiveDecisionEvent, LiveBarOrderMark, LiveDailyRiskJudgement,
+    LiveExternalSignal, LiveExternalSignalSlot,
 )
 from tq_iquant_shared.constants import SignalType, TradeType
 
@@ -11356,25 +11357,34 @@ def test_process_external_signal_formula_match_runs_full_pipeline():
     assert engine.signal_cache[(1, "600000.SH", _EXT_SIG["time"])] == [
         {"name": "open_sig", "value": 1},
     ]
-    # 处理成功后占本日「买入方向」去重名额（同代码同方向只认第一条）
-    assert engine._ext_seen == {("600000.SH", "buy")}
+    # 分阶段口径（2026-11-30）：注入成功 → 信号槽置 injected，触发留档 1 行
+    db = factory()
+    slot = db.query(LiveExternalSignalSlot).one()
+    assert slot.status == "injected"
+    assert slot.direction == "buy"
+    assert slot.trigger_count == 1
+    assert db.query(LiveExternalSignal).count() == 1
+    db.close()
 
 
 def test_process_external_signal_dedup_by_direction():
-    """同代码同方向已消费 → 跳过；卖出方向独立，不受买入已消费影响。"""
+    """同一行重复投递 → 只处理一次、不重复计数；台账保留首次 injected。"""
     factory, _ = _db_factory()
     port, ctx = _portfolio_external()
     engine = _external_engine(factory, port)
     engine._signal_source = _StubSignalSource()
-    engine._ext_seen.add(("600000.SH", "buy"))
 
+    engine._process_external_signal(dict(_EXT_SIG))
     engine._process_external_signal(dict(_EXT_SIG))
 
     db = factory()
-    assert db.query(LiveOrder).count() == 0
+    assert db.query(LiveOrder).count() == 1
+    slot = db.query(LiveExternalSignalSlot).one()
+    assert slot.trigger_count == 1
+    assert slot.superseded_count == 0
+    rows = db.query(LiveExternalSignal).all()
+    assert [r.status for r in rows] == ["injected"]
     db.close()
-    # 买入方向被去重后，卖出方向未消费但该策略无卖出信号配置 → 无注入
-    assert ("600000.SH", "sell") not in engine._ext_seen
 
 
 def test_process_external_signal_daily_dedup_disabled_allows_repeat(monkeypatch):
@@ -11398,11 +11408,13 @@ def test_process_external_signal_daily_dedup_disabled_allows_repeat(monkeypatch)
     monkeypatch.setattr(engine, "_handle_bar", lambda *a, **k: calls.append(a))
 
     engine._process_external_signal(dict(_EXT_SIG))
-    engine._process_external_signal(dict(_EXT_SIG))
+    second = dict(_EXT_SIG)
+    second["time"] = datetime(2026, 10, 30, 9, 51)
+    engine._process_external_signal(second)
 
     assert len(calls) == 2
 
-    # 默认（去重开）：第二条同方向不再注入
+    # 默认（去重开）：同槽新一分钟触发不再注入，只留档 superseded
     factory2, _ = _db_factory()
     port2, ctx2 = _portfolio_external()
     disp2, _ = _make_dispatcher(_Recorder())
@@ -11415,7 +11427,9 @@ def test_process_external_signal_daily_dedup_disabled_allows_repeat(monkeypatch)
     calls2 = []
     monkeypatch.setattr(engine2, "_handle_bar", lambda *a, **k: calls2.append(a))
     engine2._process_external_signal(dict(_EXT_SIG))
-    engine2._process_external_signal(dict(_EXT_SIG))
+    second2 = dict(_EXT_SIG)
+    second2["time"] = datetime(2026, 10, 30, 9, 51)
+    engine2._process_external_signal(second2)
     assert len(calls2) == 1
 
 
@@ -11455,7 +11469,10 @@ def test_process_external_signal_sell_allowed_outside_pool_when_holding():
 
     engine._process_external_signal(dict(_EXT_SIG))
 
-    assert ("600000.SH", "sell") in engine._ext_seen
+    db = factory()
+    slot = db.query(LiveExternalSignalSlot).one()
+    db.close()
+    assert slot.direction == "sell" and slot.status == "injected"
 
 
 def test_process_external_signal_max_positions_full_blocks(monkeypatch):
@@ -11587,7 +11604,10 @@ def test_external_sell_signal_allowed_with_position_and_t1_available():
     assert orders[0].trade_type == "sell"
     assert orders[0].signal_name == "sig_close"
     assert orders[0].quantity == 1000
-    assert ("600000.SH", "sell") in engine._ext_seen
+    db = factory()
+    slot = db.query(LiveExternalSignalSlot).one()
+    db.close()
+    assert slot.direction == "sell" and slot.status == "injected"
 
 
 def test_external_sell_signal_blocked_when_t1_available_zero():
@@ -11619,6 +11639,7 @@ def test_external_sell_signal_rejected_without_position(monkeypatch):
     assert ("600000.SH", "sell") not in engine._ext_seen
     db = factory()
     assert db.query(LiveOrder).count() == 0
+    assert db.query(LiveExternalSignalSlot).count() == 0
     db.close()
     assert not any(r.url.path == "/order" for r in rec.requests)
 
@@ -11637,9 +11658,13 @@ def test_external_buy_then_sell_same_day_not_swallowed():
 
     db = factory()
     orders = db.query(LiveOrder).order_by(LiveOrder.id).all()
+    slots = {
+        s.direction: s for s in db.query(LiveExternalSignalSlot).all()
+    }
     db.close()
     assert [o.trade_type for o in orders] == ["buy", "sell"]
-    assert engine._ext_seen == {("600000.SH", "buy"), ("600000.SH", "sell")}
+    assert slots["buy"].status == "injected"
+    assert slots["sell"].status == "injected"
 
 
 def test_external_same_direction_duplicates_only_first(monkeypatch):

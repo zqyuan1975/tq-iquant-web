@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 from datetime import date, timedelta
+from datetime import date, datetime
 from pathlib import Path
 
 import pandas as pd
@@ -212,7 +213,7 @@ def test_refresh_repairs_zero_volume_day_rows(cache_dir, fake_tq):
 
 
 def test_refresh_does_not_rewrite_real_history(cache_dir, fake_tq):
-    """同日已有真实量能的行不得被重写（TQ 同日重拉只修 0 量占位行）。"""
+    """已落定的真实历史行不得被重写（TQ 同日重拉只修 0 量占位行）。"""
     _seed(cache_dir, "000001", end_date="2026-11-27")   # 末行 volume=100（真实）
     from core.chan import chan_data_service as svc
     out = svc.refresh(codes=["000001"])
@@ -222,6 +223,109 @@ def test_refresh_does_not_rewrite_real_history(cache_dir, fake_tq):
         (cache_dir / "A_000001_day.json").read_text(encoding="utf-8"))
     history = [r for r in fixed["rows"] if r["date"] == "2026-11-26"][0]
     assert history["volume"] == pytest.approx(100.0)
+
+
+# ---------------- refresh：当日行收盘落定（2026-11-30 修复） ----------------
+
+def _seed_intraday_today(cache_dir: Path, day: str = "2026-11-30",
+                         close: float = 13.43,
+                         volume: float = 364_220.08) -> Path:
+    """模拟实盘现状：盘中 10:01 的整体刷新把「当日行」写成了快照。"""
+    _seed(cache_dir, "600919", end_date="2026-11-27")
+    p = cache_dir / "A_600919_day.json"
+    payload = json.loads(p.read_text(encoding="utf-8"))
+    payload["saved_at"] = f"{day}T10:01:00"
+    payload["rows"].append({"date": day, "second": 0, "open": 13.40, "high": 13.48,
+                            "low": 13.36, "close": close, "volume": volume,
+                            "amount": 500_000_000.0, "pct_change": 0.1})
+    p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+    return p
+
+
+def _stub_tq(close: float, volume_shares: float, day: str = "2026-11-30",
+             ohlc: tuple = (13.42, 13.60, 13.38),
+             amount_wan: float = 233_196.34):
+    """TQ 桩：只返回两行（上一交易日 + 当日收盘后的真实行）。"""
+    class StubTQ:
+        def get_history_raw(self, stocks=None, periods=None, start="", end="",
+                            dividend_type=None, count=0):
+            if periods != ["1d"]:
+                return {"30m": {}}
+            idx = pd.to_datetime(["2026-11-27", day])
+            fields = {
+                "Open": [13.40, ohlc[0]], "High": [13.50, ohlc[1]],
+                "Low": [13.30, ohlc[2]], "Close": [13.46, close],
+                "Volume": [169_533_312.0, volume_shares],
+                "Amount": [227_806.23, amount_wan]}
+            return {"1d": {k: pd.DataFrame({s: v for s in stocks}, index=idx)
+                           for k, v in fields.items()}}
+    return StubTQ
+
+
+def test_refresh_rewrites_intraday_snapshot_after_close(cache_dir, monkeypatch):
+    """15:00 之后刷新必须把当日行的盘中快照重写成收盘数据（600919 实证场景）。"""
+    from core.chan import chan_data_service as svc
+
+    _seed_intraday_today(cache_dir)
+    monkeypatch.setattr(svc, "TQData", _stub_tq(13.55, 172_203_072.0))
+    monkeypatch.setattr(svc, "_merge_min30_from_minutes",
+                        lambda code, market, day: {"ok": False, "added": 0,
+                                                   "reason": "测试桩：分钟库不参与"})
+    monkeypatch.setattr(svc, "_now_shanghai",
+                        lambda: datetime(2026, 11, 30, 15, 20))
+    monkeypatch.setattr(svc, "expected_latest_trading_day",
+                        lambda: date(2026, 11, 30))
+
+    out = svc.refresh(codes=["600919"])
+    row = [r for r in out["results"] if r["code"] == "600919"][0]
+    assert row["ok"] is True and row["repaired"] == 1, row
+    assert out["ok"] is True, out
+
+    payload = json.loads(
+        (cache_dir / "A_600919_day.json").read_text(encoding="utf-8"))
+    last = payload["rows"][-1]
+    assert last["date"] == "2026-11-30"
+    assert last["close"] == pytest.approx(13.55)
+    assert last["volume"] == pytest.approx(1_722_030.72)   # 股 → 手
+    assert payload["settled"] is True
+    assert payload["saved_at"][:10] == "2026-11-30"
+
+
+def test_refresh_alarms_when_day_bar_still_unsettled(cache_dir, monkeypatch):
+    """当日行仍是盘中快照时不得静默「已是最新」：必须 ok=False + 明确原因码。"""
+    from core.chan import chan_data_service as svc
+
+    # TQ 返回与缓存完全相同的值 → 没有可重写的变化 → saved_at 仍是 10:01
+    _seed_intraday_today(cache_dir)
+    monkeypatch.setattr(svc, "TQData", _stub_tq(
+        13.43, 36_422_008.0, ohlc=(13.40, 13.48, 13.36), amount_wan=50_000.0))
+    monkeypatch.setattr(svc, "_merge_min30_from_minutes",
+                        lambda code, market, day: {"ok": False, "added": 0,
+                                                   "reason": "测试桩：分钟库不参与"})
+    monkeypatch.setattr(svc, "_now_shanghai",
+                        lambda: datetime(2026, 11, 30, 15, 20))
+    monkeypatch.setattr(svc, "expected_latest_trading_day",
+                        lambda: date(2026, 11, 30))
+
+    out = svc.refresh(codes=["600919"])
+    assert out["ok"] is False
+    assert out["reason_code"] == "day_bar_unsettled"
+    assert "600919" in out["unsettled"]
+    assert "收盘" in out["message"]
+
+
+def test_row_settled_marks_only_own_day_before_close():
+    """落定判据：行日期当天 15:00 前写入=盘中快照；次日补写=收盘数据。"""
+    from core.chan.chan_data_service import _row_settled
+
+    assert _row_settled({"saved_at": "2026-11-30T10:01:00"}, "2026-11-30") is False
+    assert _row_settled({"saved_at": "2026-11-30T15:15:00"}, "2026-11-30") is True
+    assert _row_settled({"saved_at": "2026-12-01T09:00:00"}, "2026-11-30") is True
+    # 新文件以 settled 标记为准
+    assert _row_settled({"settled": False, "saved_at": "2026-11-30T16:00:00"},
+                        "2026-11-30") is False
+    assert _row_settled({"settled": True, "saved_at": "2026-11-30T10:01:00"},
+                        "2026-11-30") is True
 
 
 def test_intraday_route_registered():

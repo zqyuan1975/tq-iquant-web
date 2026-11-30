@@ -7,6 +7,9 @@
 口径隔离：
 - 仓位/止损/止盈/胜率/盈亏比/回撤/总收益 → v1.2 calc_stats（主结论，覆盖 evaluations 同名字段）
 - 夏普/波动/Calmar/VaR 等 v1.2 没有的 → 平台 Evaluator（补充展示，标注口径）
+- 成交时序/成本：vendored 引擎按「T 日盘后出池 → T+1 14:30 的 30 分钟根确认 →
+  14:31–14:50 的 1 分钟 VWAP 成交」撮合，佣金/印花税/过户费/滑点全部计入 pnl；
+  平台 Evaluator 的费用字段仍传 0（成本已在 pnl 里，避免重复扣）。
 """
 from __future__ import annotations
 
@@ -180,7 +183,8 @@ def _snapshots_from_curve(curve: List[Dict[str, Any]]) -> List[dict]:
 def _build_trade_objs(trades: List[Dict]) -> List[SimpleNamespace]:
     """把 vendored 成交转成平台 Evaluator FIFO 所需的最小对象契约。
 
-    vendored 无佣金/印花税字段（留 0），Evaluator 按 0 费用计算，避免凭空造成本。
+    费用字段留 0：vendored 已在成交价（滑点）与 pnl（佣金/印花税/过户费）里
+    扣过成本，Evaluator 再按费率扣一遍就是重复计费。
     """
     out = []
     for i, t in enumerate(trades):
@@ -256,7 +260,11 @@ def _build_detail(run_id: int, name: str, start: str, end: str,
                 "口径声明：仓位/止损/胜率/盈亏比来自 v1.2 纪律引擎；组合收益/回撤取净值曲线口径",
                 "组合级 PIT 回测：投研结论逐日复现（三步法闸/档位仓位/大盘总仓/频率闸/熔断）"
                 " + 历史仓位与净值重建（逐日快照含现金/市值/持仓）",
-                "简化假设：信号日收盘价成交、T+1 与滑点费用不模拟，结果偏乐观",
+                "成交口径：T 日盘后出池 → T+1 14:30 的 30 分钟根收线确认（底分型+MACD金叉，"
+                "只认已闭合根）→ 14:31–14:50 的 1 分钟成交量加权均价成交；买入当日不卖出，"
+                "当日触发的止损/清仓止盈顺延到下一交易日开盘，分批止盈按 max(次日开盘, 目标价)",
+                "成本已计入 pnl：佣金万2.5（最低5元）+ 卖出印花税千0.5 + 过户费十万分之一"
+                " + 滑点10bp（可在配置 chan.backtest.cost 覆盖）",
                 f"回测引擎: {caliber.get('engine')}; 数据覆盖: {caliber.get('coverage_from')}",
                 *[str(n) for n in (caliber.get("notes") or [])],
                 *[str(n) for n in (caliber.get("funnel") or [])],
@@ -290,25 +298,68 @@ def _funnel_notes(gates: Dict[str, Any], n_trades: int, n_days: int) -> List[str
     缠论回测此前只回一个 total_return=0 的平曲线，用户看不到是哪一道闸把样本
     卡成 0 笔（2026-11-30 实证：2026-08-03~11-27 共 15472 个候选 code-day，
     全部被妖股/威科夫/均线闸拒掉，成交 0 笔，夏普/回撤自然全是空值）。
+
+    2026-11-30 起成交链是两段式：盘后出池（扫描闸）→ 次日 30 分钟确认 + 窗口成交。
+    两段各自独立计数，前者之和 = 扫描数，后者之和 = 出池数。
     """
     if not gates:
         return []
-    parts = [
+    scan_parts = [
         f"扫描 {int(gates.get('scanned', 0))} 个 code-day",
         f"妖股过滤 {int(gates.get('demon', 0))}",
         f"威科夫<2 {int(gates.get('wyckoff', 0))}",
         f"均线<5 {int(gates.get('ma', 0))}",
         f"无买点 {int(gates.get('no_signal', 0))}",
+        f"日线数据不一致 {int(gates.get('data_mismatch', 0))}",
+        f"出池 {int(gates.get('pending', 0))}",
+    ]
+    fill_parts = [
+        f"出池待执行 {int(gates.get('pending', 0))}",
+        f"30分钟未确认 {int(gates.get('no_confirm', 0))}",
+        f"无分钟数据 {int(gates.get('no_minute', 0))}",
+        f"停牌无当日日线 {int(gates.get('no_session', 0))}",
+        f"日线数据不一致 {int(gates.get('data_mismatch_entry', 0))}",
+        f"已持有/冷却 {int(gates.get('skip_held', 0))}",
         f"仓位/现金/总仓闸 {int(gates.get('max_pos', 0)) + int(gates.get('cash', 0)) + int(gates.get('market_cap', 0))}",
         f"其它闸 {int(gates.get('lots', 0)) + int(gates.get('bad_stop', 0)) + int(gates.get('freq_day', 0)) + int(gates.get('freq_day_pct', 0))}",
-        f"入场 {int(gates.get('entries', 0))}",
+        f"成交 {int(gates.get('entries', 0))}",
     ]
-    out = ["开仓闸漏斗：" + " / ".join(parts)]
+    out = ["开仓闸漏斗（盘后出池）：" + " / ".join(scan_parts),
+           "开仓闸漏斗（T+1 确认与成交）：" + " / ".join(fill_parts)]
+    fill_1m = int(gates.get("fill_1m", 0))
+    fill_30m = int(gates.get("fill_30m", 0))
+    fill_daily = int(gates.get("fill_daily", 0))
+    if fill_1m + fill_30m + fill_daily:
+        out.append(f"成交价来源：1分钟窗口VWAP {fill_1m} / 30分钟开盘降级 {fill_30m}"
+                   f" / 日线收盘降级（fill_fallback）{fill_daily}")
+    if int(gates.get("sell_blocked", 0)):
+        out.append(f"卖出受阻顺延（一字板/停牌）{int(gates.get('sell_blocked', 0))} 次")
     if n_trades == 0:
         out.append(
             "⚠️ 本区间成交 0 笔：净值恒等于本金，因此波动率/夏普/回撤/Calmar 等风险指标"
-            "无样本可算（不是指标层故障）。请对照上方漏斗确认是哪一道闸未通过；"
-            "威科夫同 bar 口径过严时可把回测的 wyckoff_window 放宽到 5 个交易日。")
+            "无样本可算（不是指标层故障）。请对照上方两段漏斗确认卡在哪一段："
+            "出池段过严可把回测的 wyckoff_window 放宽到 5 个交易日；"
+            "T+1 段多为「30 分钟未确认」（底分型+MACD 金叉是硬条件，只认 14:30 已闭合根）。")
+    return out
+
+
+def _engine_config() -> Dict[str, Any]:
+    """回测引擎口径覆盖（平台配置 chan.backtest → vendored 引擎 config）。
+
+    默认值即实盘口径：T+1 14:30 的 30 分钟根确认、14:31–14:50 的 1 分钟 VWAP、
+    佣金万 2.5（最低 5 元）/ 印花税千 0.5（卖出）/ 过户费十万分之一 / 滑点 10bp。
+    ``minute_root`` 留空时用平台 ``tdx_path``/vipdoc。
+    """
+    from core.config import load_config
+
+    cfg = load_config() or {}
+    bt = dict(((cfg.get("chan") or {}).get("backtest")) or {})
+    if not bt.get("minute_root"):
+        bt["minute_root"] = str(Path(str(cfg.get("tdx_path") or "D:\\zd_zyb")) / "vipdoc")
+    out: Dict[str, Any] = {"minute_root": bt.get("minute_root")}
+    for key in ("fill", "cost", "confirm_tail_bars"):
+        if bt.get(key) is not None:
+            out[key] = bt[key]
     return out
 
 
@@ -338,7 +389,8 @@ def run_backtest(db, start: str, end: str, codes: Optional[List[str]] = None,
         # 组合级 PIT 回测（2026-11-27）：投研结论逐日复现 + 历史仓位/净值重建。
         from .chan_engine_runner import run_portfolio_engine
         index_rows = _load_index_rows(end)
-        result = run_portfolio_engine(dfs, index_rows, asof=end, start=start)
+        result = run_portfolio_engine(dfs, index_rows, asof=end, start=start,
+                                      config=_engine_config())
         stats = result.get("stats") or {}
         trades = result.get("trades") or []
         portfolio = result.get("portfolio_stats") or {}

@@ -5,13 +5,16 @@
 
 两种模式：
   1. backtest_single / run_backtest：逐标的独立回放（信号日收盘价买入，T+1 不模拟）。
+     仅用于单票历史验证，**不是实盘可复现口径**。
   2. run_portfolio_backtest（2026-11-27 新增）：组合级 PIT 回放——对「投研历史结论」
      的回测：当日判据（缠论买点 + 威科夫评分≥2 + 均线可操作 + 妖股过滤）→
      纪律仓位复现（档位反推 × 实际止损幅度风险约束 × 单票5% 铁律 × 大盘状态总仓
      上限 × 频率闸 2/日·2/周·8/月 × 连续止损停3日 / 单周止损2次当周停 / 月回撤5%
      停开仓）→ 组合现金账本 + 分批止盈真实卖出份额（1.5R 卖50%、2.5R 卖30%、
      尾仓 20% 移动止盈）→ 逐日净值/持仓快照。
-简化假设（两模式同）：信号日收盘价买入（真实为14:30-14:50现价），T+1约束不模拟。
+     2026-11-30 起成交口径与实盘三步法对齐（T 日盘后出池 → T+1 14:30 的 30 分钟根
+     收线确认 → 14:31–14:50 的 1 分钟 VWAP 成交 + 真实成本 + T+1 止损），详见
+     ``PORTFOLIO_DEFAULTS`` 与 ``backtest/minute_provider.py``。
 """
 from typing import Dict, List, Any, Optional
 
@@ -283,7 +286,12 @@ def format_backtest_report(result: Dict[str, Any]) -> str:
 #   - 大盘总仓上限（D.position_cap_by_price PIT）+ 频率闸（2/日·7%/日·2/周·8/月）
 #   - 熔断：连续止损停3日 / 单周止损2次当周停 / 月回撤5%·年回撤10% 停开仓
 #   - 分批止盈真实卖出份额（1.5R→50%、2.5R→30% 原建仓股数，尾仓20%移动止盈）
-# 简化假设与逐标的模式一致：信号日收盘价成交、T+1 不模拟、无滑点/费用。
+# 成交口径（2026-11-30 起与实盘三步法对齐，不再是「信号日收盘价成交」）：
+#   T 日盘后出池 → T+1 14:00–14:30 的 30 分钟根收线确认（底分型 + MACD 金叉，
+#   只认已闭合根）→ 14:31–14:50 的 1 分钟 VWAP 成交 → 买入当日不得卖出，
+#   买入当日触发的止损次日按开盘价处理。缺 1 分钟降级 30 分钟开盘，再缺回落
+#   日线收盘并打 fill_fallback 标。成本按佣金万2.5(最低5元)/印花税千0.5(卖出)/
+#   过户费十万分之一/滑点 10bp，全部可配置（PORTFOLIO_DEFAULTS.fill/cost）。
 PORTFOLIO_DEFAULTS = {
     "initial_cash": 1_000_000.0,
     "max_positions": 3,        # 与 config.yaml risk.持仓数量上限 同默认
@@ -303,6 +311,23 @@ PORTFOLIO_DEFAULTS = {
                                # 与缠论买点同日共振 0 次 → 任何 ≤75 交易日回测恒为空仓。
                                # 威科夫本就是「吸筹背景」验证，故回测默认取 5 日窗口；
                                # 想复现严格口径传 1 即可，结论会标注实际口径。
+    # ---- 成交撮合（T+1 窗口）----
+    "minute_root": "",         # 本地通达信 vipdoc 根（含 sh/sz/minline/*.lc1）
+    "confirm_tail_bars": 0,    # 30 分钟确认取尾部根数（0=全历史，口径最严）
+    "fill": {
+        "window_start": "14:31",    # 成交窗口下界（严格晚于 14:30 那根 30m 收线）
+        "window_end": "14:50",      # 成交窗口上界
+        "confirm_label": "14:30",   # T+1 确认所用 30m 根标签（14:00–14:30 收线）
+        "allow_30m_open_fallback": True,   # 缺 1m：按下一根 30m 开盘成交
+        "allow_daily_close_fallback": True,  # 再缺：回落日线收盘并打 fill_fallback
+    },
+    "cost": {
+        "commission_rate": 0.00025,   # 佣金万 2.5
+        "commission_min": 5.0,        # 单笔最低 5 元
+        "stamp_duty_rate": 0.0005,    # 印花税千 0.5（仅卖出）
+        "transfer_fee_rate": 0.00001,  # 过户费十万分之一（双向）
+        "slippage_bps": 10.0,         # 滑点 10bp
+    },
 }
 
 
@@ -448,12 +473,60 @@ def _entry_plan(rec: Dict[str, Any], price: float, equity: float, cap_today: flo
     return (True, "", shares, pos, cost)
 
 
+def trade_fees(amount: float, side: str, cost_cfg: Optional[Dict[str, Any]] = None) -> float:
+    """单边费用（佣金万 2.5 最低 5 元 + 过户费双向 + 印花税仅卖出）。
+
+    默认值与 PORTFOLIO_DEFAULTS.cost 同口径，独立成模块函数以便对账测试。
+    """
+    c = dict(PORTFOLIO_DEFAULTS["cost"])
+    c.update(cost_cfg or {})
+    if amount <= 0:
+        return 0.0
+    commission = max(amount * float(c.get("commission_rate", 0.00025)),
+                     float(c.get("commission_min", 5.0)))
+    transfer = amount * float(c.get("transfer_fee_rate", 0.00001))
+    stamp = amount * float(c.get("stamp_duty_rate", 0.0005)) if side == "sell" else 0.0
+    return round(commission + transfer + stamp, 2)
+
+
+def apply_slippage(price: float, side: str,
+                   cost_cfg: Optional[Dict[str, Any]] = None) -> float:
+    """成交价滑点：买入上浮、卖出下压（默认 10bp）。"""
+    c = dict(PORTFOLIO_DEFAULTS["cost"])
+    c.update(cost_cfg or {})
+    bps = float(c.get("slippage_bps", 10.0)) / 10000.0
+    return float(price) * (1.0 + bps) if side == "buy" else float(price) * (1.0 - bps)
+
+
 def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
                            index_df: Optional[pd.DataFrame] = None,
                            config: Optional[Dict] = None) -> Dict[str, Any]:
-    """组合级 PIT 回测：投研结论逐日复现 + 历史仓位/净值重建（见头部说明）。"""
+    """组合级 PIT 回测：三步法时序 + T+1 窗口成交 + 真实成本 + T+1 止损。
+
+    时序（与实盘可复现口径一致，见模块头部）：
+      T 日盘后：三步法闸 + 缠论买点 → 只把候选压入 ``pending[T+1]``，不当日成交；
+      T+1 14:30：读 14:00–14:30 那根 30 分钟根（已收线）做底分型 + MACD 金叉确认；
+      T+1 14:31–14:50：按 1 分钟成交窗口 VWAP 成交（逐级降级见 ``fill`` 配置）；
+      T+1 当日不卖（T+1 铁律），当日触发的止损顺延到下一交易日开盘处理。
+
+    无未来函数：信号只读 ≤ T 日收盘（日线）+ T+1 14:30 及以前的 30 分钟根；
+    成交只读 14:31–14:50 的 1 分钟根；15:00 根只用于收盘一致性校验与持仓估值。
+    """
     from datetime import datetime as _dt
+    from backtest.minute_provider import MinuteProvider
+
     cfg = _deep_merge(PORTFOLIO_DEFAULTS, config)
+    fill_cfg = dict(PORTFOLIO_DEFAULTS["fill"])
+    fill_cfg.update(cfg.get("fill") or {})
+    cost_cfg = dict(PORTFOLIO_DEFAULTS["cost"])
+    cost_cfg.update(cfg.get("cost") or {})
+    confirm_label = str(fill_cfg.get("confirm_label") or "14:30")
+    confirm_tail = int(cfg.get("confirm_tail_bars") or 0)
+    allow_30m_open = bool(fill_cfg.get("allow_30m_open_fallback", True))
+    allow_daily_close = bool(fill_cfg.get("allow_daily_close_fallback", True))
+    provider = MinuteProvider(cfg.get("minute_root"), fill_cfg["window_start"],
+                              fill_cfg["window_end"], confirm_label)
+
     initial_cash = float(cfg.get("initial_cash", 1_000_000))
     max_positions = int(cfg.get("max_positions") or _portfolio_max_positions())
     wyckoff_min = int(cfg.get("wyckoff_min", 2))
@@ -492,7 +565,12 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
              "freq_week": 0, "freq_month": 0, "cash": 0, "market_cap": 0,
              "pause_streak": 0, "pause_week": 0, "month_dd": 0, "year_dd": 0,
              "demon": 0, "wyckoff": 0, "ma": 0, "lots": 0, "bad_stop": 0,
-             "scanned": 0, "no_signal": 0}
+             "scanned": 0, "no_signal": 0,
+             # 成交链漏斗（T+1 窗口口径）
+             "pending": 0, "no_minute": 0, "no_confirm": 0, "data_mismatch": 0,
+             "data_mismatch_entry": 0, "skip_held": 0, "no_session": 0,
+             "fill_1m": 0, "fill_30m": 0, "fill_daily": 0, "sell_blocked": 0,
+             "tp_not_touched": 0}
     gate_cache: Dict[str, Dict[str, Any]] = {}
     demon_thr = _demon_thresholds() if use_risk_filter else {}
     cooldown: Dict[str, int] = {}
@@ -503,25 +581,76 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
     year_peak: Dict[str, float] = {}
     cur_week_key = None
     week_paused = False
+    #: T 日盘后出的池 → 次日执行（key = 执行日）
+    pending: Dict[str, List[Dict[str, Any]]] = {}
+    #: 日线/分钟不一致的标注（最多保留 20 条，避免 detail_json 膨胀）
+    audits: List[Dict[str, Any]] = []
 
-    def _sell(code: str, pos: Dict, shares: int, price: float, reason: str, day: str, di: int) -> None:
-        nonlocal cash
-        if shares <= 0 or price <= 0:
+    def _fees(amount: float, side: str) -> float:
+        """佣金（万 2.5，最低 5 元）+ 过户费（双向）+ 印花税（仅卖出）。"""
+        return trade_fees(amount, side, cost_cfg)
+
+    def _note_audit(bad: Optional[Dict[str, Any]]) -> None:
+        if not bad:
             return
-        pnl = (price / pos["entry_price"] - 1) * 100 if pos["entry_price"] > 0 else 0.0
+        if len(audits) < 20 and bad not in audits:
+            audits.append(bad)
+
+    def _audit(code: str, day: str, i: Optional[int]) -> Optional[Dict[str, Any]]:
+        """日线 vs 1 分钟一致性校验（只读；不一致即视为该日判据/成交不可信）。"""
+        dfc = dfs.get(code)
+        if dfc is None or i is None:
+            return None
+        return provider.audit_day(code, day, float(dfc["close"].iloc[i]),
+                                  float(dfc["volume"].iloc[i]))
+
+    def _sell(code: str, pos: Dict, shares: int, raw_price: float, reason: str,
+              day: str, di: int, source: str = "close") -> None:
+        """按原始成交价卖出（含滑点与费用），pnl 为净收益（成本后）。"""
+        nonlocal cash
+        if shares <= 0 or raw_price <= 0:
+            return
+        px = apply_slippage(raw_price, "sell", cost_cfg)
+        gross = shares * px
+        fee = _fees(gross, "sell")
+        net = gross - fee
+        unit_cost = ((float(pos["entry_net"]) / float(pos["orig_shares"]))
+                     if pos.get("orig_shares") else float(pos["entry_price"]))
+        cost = unit_cost * shares
+        pnl = (net / cost - 1.0) * 100 if cost > 0 else 0.0
         trades.append({
             "code": code, "name": pos.get("name", ""),
-            "buy_date": pos["buy_date"], "buy_price": round(pos["entry_price"], 3),
-            "entry_price": round(pos["entry_price"], 3),
+            "signal_date": pos.get("signal_date"), "buy_date": pos["buy_date"],
+            "buy_price": round(float(pos.get("entry_fill") or pos["entry_price"]), 3),
+            "entry_price": round(float(pos["entry_price"]), 3),
+            "entry_fee": round(float(pos.get("entry_fee") or 0.0), 2),
             "buy_type": pos["buy_type"],
-            "sell_date": day, "sell_price": round(price, 3),
+            "sell_date": day, "sell_price": round(px, 3),
+            "sell_fill": round(float(raw_price), 3),
+            "sell_fee": round(fee, 2),
+            "fill_source": pos.get("fill_source"),
+            "exit_source": source,
             "sell_reason": reason, "pnl_pct": round(pnl, 2),
             "hold_days": di - pos["buy_idx"], "shares": int(shares),
             "position_pct": pos.get("position_pct"),
         })
-        cash += shares * price
+        cash += net
         pos["shares"] -= shares
         pos["sold_cum"] += shares
+
+    def _exit_blocked(code: str, i: int, dfc: pd.DataFrame) -> bool:
+        """当日无法卖出（一字板/停牌）：止损只能顺延，不得按理论价成交。"""
+        if float(dfc["volume"].iloc[i]) <= 0:
+            return True
+        return (float(dfc["high"].iloc[i]) == float(dfc["low"].iloc[i]))
+
+    def _mark(code: str, day: str, i: Optional[int], close: float) -> float:
+        """持仓估值价：日线为盘中残缺根时改用 1 分钟 15:00 收盘。"""
+        bad = _audit(code, day, i)
+        if bad and bad.get("minute_close"):
+            _note_audit(bad)
+            return float(bad["minute_close"])
+        return float(close)
 
     for di, day in enumerate(days):
         # ---- 1) 大盘状态（PIT）：D.position_cap_by_price ----
@@ -536,7 +665,33 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
                 state_name, cap_today = D.position_cap_by_price(c, ma20, None, chg)
                 cap_today = float(cap_today)
 
-        # ---- 2) 持仓更新：先止损后止盈（真实 holdings 判据，分批卖真实份额） ----
+        # ---- 1.5) 上一交易日收盘判定的止损：今日开盘执行 ----
+        for code in sorted(list(positions.keys())):
+            pos = positions[code]
+            pend = pos.get("pending_exit")
+            if not pend:
+                continue
+            dfc = dfs.get(code)
+            i = code_idx.get(code, {}).get(day)
+            if dfc is None or i is None:
+                continue                      # 停牌：继续顺延
+            if _exit_blocked(code, i, dfc):
+                gates["sell_blocked"] += 1
+                continue
+            pend_kind = str(pos.get("pending_kind") or "stop")
+            _sell(code, pos, pos["shares"], float(dfc["open"].iloc[i]), pend, day, di,
+                  source="next_open")
+            pos.pop("pending_exit", None)
+            pos.pop("pending_kind", None)
+            if pend_kind == "stop":
+                stop_streak += 1
+                wk = day[:4] + "-" + _dt.strptime(day, "%Y-%m-%d").strftime("%W")
+                week_stops[wk] = week_stops.get(wk, 0) + 1
+            else:
+                stop_streak = 0
+            del positions[code]
+
+        # ---- 2) 持仓更新：先止损后止盈（买入当日不得卖出） ----
         market_value = 0.0
         for code in sorted(list(positions.keys())):
             pos = positions[code]
@@ -547,43 +702,157 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
                 continue
             prefix = dfc.iloc[: i + 1]
             close = float(dfc["close"].iloc[i])
-            pos["last_close"] = close
+            mark = _mark(code, day, i, close)
+            pos["last_close"] = mark
+            bought_today = pos["buy_idx"] == di
             item = {"code": code, "entry_price": pos["entry_price"],
                     "position_pct": pos["position_pct"], "stop_pct": pos["stop_pct"],
                     "initial_stop": pos["initial_stop"], "buy_low": pos["buy_low"],
                     "stop_line": pos["stop_line"], "tp_stage": pos["tp_stage"]}
             sl = check_stop_loss(item, prefix)
-            if sl.get("stop"):
-                _sell(code, pos, pos["shares"], close,
-                      f"止损({sl.get('type', '')})", day, di)
-                stop_streak += 1
-                wk = day[:4] + "-" + _dt.strptime(day, "%Y-%m-%d").strftime("%W")
-                week_stops[wk] = week_stops.get(wk, 0) + 1
-                del positions[code]
+            if sl.get("stop") and not bought_today:
+                cat = str(sl.get("type") or "")
+                stop_price = float(pos["initial_stop"] or 0) or (
+                    pos["entry_price"] * (1 - float(pos["stop_pct"] or 0)))
+                if _exit_blocked(code, i, dfc):
+                    gates["sell_blocked"] += 1
+                elif cat == "幅度" and stop_price > 0:
+                    # 幅度止损是价格触发（盘中挂单）：当日按 min(开盘, 止损价) 成交
+                    o = float(dfc["open"].iloc[i])
+                    _sell(code, pos, pos["shares"], min(o, stop_price),
+                          f"止损({cat})", day, di, source="stop_price")
+                    stop_streak += 1
+                    wk = day[:4] + "-" + _dt.strptime(day, "%Y-%m-%d").strftime("%W")
+                    week_stops[wk] = week_stops.get(wk, 0) + 1
+                    del positions[code]
+                    continue
+                else:
+                    # 结构/量能/突发止损收盘才判定 → 次日开盘成交（当日不虚构成交价）
+                    pos["pending_exit"] = f"止损({cat})"
+                    pos["pending_kind"] = "stop"
+                    market_value += pos["shares"] * mark
+                    continue
+            if bought_today:
+                market_value += pos["shares"] * mark
                 continue
             tp = check_take_profit(item, prefix)
             if tp.get("executed"):
                 act = tp.get("action")
                 if act in ("partial", "partial_2"):
+                    # R 倍数目标是价格触发（盘中可挂单）：按 max(开盘, 目标价) 成交，
+                    # 即「可实现价」——开盘已跳空高于目标就取开盘（更好），否则挂在
+                    # 目标价成交；不再按当日收盘价虚拟成交。
                     stage = int(tp.get("stage") or (1 if act == "partial" else 2))
-                    target_cum = (int(pos["orig_shares"] * f1) if stage == 1
-                                  else int(pos["orig_shares"] * (f1 + f2)))
-                    delta = min(max(0, target_cum - pos["sold_cum"]), pos["shares"])
-                    _sell(code, pos, delta, close,
-                          f"分批止盈R{tp.get('r_mult') or ''}({act})", day, di)
-                    pos["tp_stage"] = stage
+                    plan = D.take_profit_plan(float(pos["entry_price"]),
+                                              float(pos["initial_stop"] or 0), close)
+                    tgt = plan.get("t2_price") if stage >= 2 else plan.get("t1_price")
+                    hi = float(dfc["high"].iloc[i])
+                    if _exit_blocked(code, i, dfc):
+                        gates["sell_blocked"] += 1
+                    elif tgt and float(tgt) <= hi:
+                        target_cum = (int(pos["orig_shares"] * f1) if stage == 1
+                                      else int(pos["orig_shares"] * (f1 + f2)))
+                        delta = min(max(0, target_cum - pos["sold_cum"]), pos["shares"])
+                        _sell(code, pos, delta,
+                              max(float(dfc["open"].iloc[i]), float(tgt)),
+                              f"分批止盈R{tp.get('r_mult') or ''}({act})", day, di,
+                              source="tp_target")
+                        pos["tp_stage"] = stage
+                    elif tgt:
+                        # 目标价当日未被触及：挂单未成交，等后续交易日再触发
+                        gates["tp_not_touched"] += 1
                 else:
-                    _sell(code, pos, pos["shares"], close,
-                          f"清仓止盈({act})", day, di)
-                    stop_streak = 0
-                    del positions[code]
+                    # 清仓止盈（量能预警/一卖二卖/移动止盈线）收盘才判定 →
+                    # 与止损同口径：次日开盘成交，不再用当日收盘价
+                    pos["pending_exit"] = f"止盈({act})"
+                    pos["pending_kind"] = "tp"
+                    market_value += pos["shares"] * mark
                     continue
             if pos["tp_stage"] >= 2:
                 from strategy.holdings import update_stop_line
                 pos["stop_line"] = update_stop_line(item, prefix)
-            market_value += pos["shares"] * close
+            market_value += pos["shares"] * pos.get("last_close", close)
 
         equity = cash + market_value
+
+        # ---- 2.5) T+1 窗口成交：14:30 确认 → 14:31–14:50 VWAP ----
+        entries_today, entry_cost_today = 0, 0.0
+        for cand in pending.pop(day, []) or []:
+            code = cand["code"]
+            rec = cand["rec"]
+            if code in positions or cooldown.get(code, -1) >= di:
+                gates["skip_held"] += 1
+                continue
+            dfc = dfs[code]
+            i = code_idx.get(code, {}).get(day)
+            if i is None:
+                gates["no_session"] += 1      # 停牌/当日无日线：该信号作废
+                continue
+            cm = provider.get(code)
+            if cm is None:
+                gates["no_minute"] += 1
+                continue
+            audit = _audit(code, day, i)
+            if audit:
+                _note_audit(audit)
+                gates["data_mismatch_entry"] += 1
+                continue
+            conf = cm.confirm(day, confirm_label, tail=confirm_tail)
+            if not conf.get("entry_ok"):
+                gates["no_confirm"] += 1
+                continue
+            fill = provider.fill(code, day, daily_close=float(dfc["close"].iloc[i]),
+                                 allow_30m_open=allow_30m_open,
+                                 allow_daily_close=allow_daily_close)
+            price = float(fill.get("price") or 0)
+            if price <= 0:
+                gates["no_minute"] += 1
+                continue
+            held_value = sum(p["shares"] * p.get("last_close", p["entry_price"])
+                             for p in positions.values())
+            ok, reason, shares, pos_size, _ = _entry_plan(
+                rec, price, equity, cap_today, held_value, cash,
+                max_positions, len(positions), entries_today,
+                entry_cost_today, freq, risk_per_trade, single_cap)
+            if not ok:
+                gates[reason] = gates.get(reason, 0) + 1
+                continue
+            # 含滑点与买入费用的真实资金占用（现金不足则按手数收敛）
+            while shares >= 100:
+                px_in = apply_slippage(price, "buy", cost_cfg)
+                gross_in = shares * px_in
+                fee_in = _fees(gross_in, "buy")
+                cost_in = gross_in + fee_in
+                if cost_in <= cash:
+                    break
+                shares -= 100
+            if shares < 100:
+                gates["cash"] += 1
+                continue
+            cash -= cost_in
+            entry_cost_today += cost_in
+            entries_today += 1
+            gates["entries"] += 1
+            gates[{"1m_vwap": "fill_1m", "30m_open": "fill_30m",
+                   "daily_close": "fill_daily"}.get(fill["source"], "fill_daily")] += 1
+            stop_price = float(rec.get("initial_stop") or rec.get("stop_loss") or 0)
+            positions[code] = {
+                "code": code, "name": "", "shares": shares,
+                "orig_shares": shares, "sold_cum": 0,
+                "entry_price": price, "entry_fill": price, "entry_fee": fee_in,
+                "entry_net": cost_in,
+                "stop_pct": (price - stop_price) / price if price > 0 else 0.0,
+                "initial_stop": stop_price,
+                "position_pct": pos_size, "buy_low": stop_price,
+                "buy_type": str(rec.get("type", "未知")),
+                "signal_date": cand.get("signal_day"),
+                "buy_date": day, "buy_idx": di, "stop_line": 0.0,
+                "tp_stage": 0, "last_close": price,
+                "fill_source": fill["source"], "fill_fallback": bool(fill.get("fallback")),
+                "confirm": {"bars": conf.get("bars"), "last_label": conf.get("last_label"),
+                            "detail": conf.get("detail")},
+            }
+            held_value += cost_in
 
         # ---- 3) 熔断（月/年回撤 → 停开仓至期末；连续止损 / 单周止损） ----
         ym, yr = day[:7], day[:4]
@@ -607,13 +876,14 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
         if year_paused:
             gates["year_dd"] += 1
 
-        # ---- 4) 开仓扫描（投研结论的机器形态：三步法闸 + 纪律仓位 + 全部闸门） ----
-        entries_today, entry_cost_today = 0, 0.0
-        held_value = sum(p["shares"] * p.get("last_close", p["entry_price"])
-                         for p in positions.values())
-        if not entries_paused:
+        # ---- 4) 盘后出池（T 日结论 → 次日 pending；当日不成交） ----
+        next_day = days[di + 1] if di + 1 < len(days) else None
+        queued = len(pending.get(next_day, [])) if next_day else 0
+        if next_day and not entries_paused:
             for code in sorted(dfs.keys()):
-                if len(positions) >= max_positions or entries_today >= int(freq.get("max_new_per_day", 2)):
+                if len(positions) + queued >= max_positions:
+                    break
+                if queued >= int(freq.get("max_new_per_day", 2)):
                     break
                 if code in positions or cooldown.get(code, -1) >= di:
                     continue
@@ -652,29 +922,16 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
                 if rec.get("action") != "买入" or not rec.get("entry_price"):
                     gates["no_signal"] += 1
                     continue
-                price = float(dfc["close"].iloc[i])
-                ok, reason, shares, pos_size, cost = _entry_plan(
-                    rec, price, equity, cap_today, held_value, cash,
-                    max_positions, len(positions), entries_today,
-                    entry_cost_today, freq, risk_per_trade, single_cap)
-                if not ok:
-                    gates[reason] = gates.get(reason, 0) + 1
+                # 出池当日日线必须可信（盘中残缺根会把判据整体带偏）
+                audit = _audit(code, day, i)
+                if audit:
+                    _note_audit(audit)
+                    gates["data_mismatch"] += 1
                     continue
-                cash -= cost
-                entry_cost_today += cost
-                entries_today += 1
-                gates["entries"] += 1
-                positions[code] = {
-                    "code": code, "name": "", "shares": shares,
-                    "orig_shares": shares, "sold_cum": 0,
-                    "entry_price": price, "stop_pct": (price - float(rec.get("initial_stop") or rec.get("stop_loss"))) / price,
-                    "initial_stop": float(rec.get("initial_stop") or rec.get("stop_loss")),
-                    "position_pct": pos_size, "buy_low": float(rec.get("initial_stop") or rec.get("stop_loss")),
-                    "buy_type": str(rec.get("type", "未知")),
-                    "buy_date": day, "buy_idx": di, "stop_line": 0.0,
-                    "tp_stage": 0, "last_close": price,
-                }
-                held_value += cost
+                pending.setdefault(next_day, []).append(
+                    {"code": code, "rec": dict(rec), "signal_day": day})
+                queued += 1
+                gates["pending"] += 1
 
         # ---- 5) 日终快照（历史仓位/净值复现） ----
         market_value = sum(p["shares"] * p.get("last_close", p["entry_price"])
@@ -717,6 +974,38 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
         agg["n_trades"] += 1
         agg["pnl_sum"] = round(agg["pnl_sum"] + t["pnl_pct"], 2)
         agg["shares_sum"] += int(t.get("shares") or 0)
+    win = f"{fill_cfg['window_start']}-{fill_cfg['window_end']}"
+    notes = [
+        "组合级 PIT 回测：投研结论逐日复现（三步法闸/纪律仓位/大盘总仓/频率闸/熔断）"
+        " + 历史仓位与净值重建",
+        f"成交口径（与实盘对齐）：T 日盘后出池 → T+1 {confirm_label} 的 30 分钟根收线确认"
+        f"（底分型 + MACD 金叉，只认已闭合根）→ {win} 的 1 分钟成交量加权均价成交；"
+        "买入当日不卖（T+1 铁律），当日触发的止损顺延到下一交易日开盘处理",
+        f"降级链：缺 1 分钟 → 30 分钟下一根开盘（{'启用' if allow_30m_open else '关闭'}）"
+        f" → 日线收盘并打 fill_fallback 标（{'启用' if allow_daily_close else '关闭'}）",
+        f"成本：佣金{float(cost_cfg['commission_rate']) * 10000:.1f}‱（最低"
+        f"{float(cost_cfg['commission_min']):.0f}元）+ 印花税"
+        f"{float(cost_cfg['stamp_duty_rate']) * 1000:.1f}‰（卖出）+ 过户费"
+        f"{float(cost_cfg['transfer_fee_rate']) * 10000:.1f}‱ + 滑点"
+        f"{float(cost_cfg['slippage_bps']):.0f}bp；pnl 为费用后净收益",
+        "止损成交：幅度止损按 min(当日开盘, 止损价)，结构/量能/突发止损按次日开盘；"
+        "一字板/停牌顺延（sell_blocked）",
+        "止盈成交：R 倍数分批按 max(当日开盘, 目标价)（价格触发，可实现价），"
+        "清仓类（量能/一卖二卖/移动止盈线，收盘才判定）按次日开盘；不再按当日收盘价成交",
+        f"判据窗口：开仓扫描取最近 {int(cfg.get('analysis_window') or 0)} 根（预热历史只供结构预热）",
+        (f"威科夫背景验证：同 bar 口径（近 1 根）" if wyckoff_window <= 1 else
+         f"威科夫背景验证：近 {wyckoff_window} 个交易日内出现过即计分（回测口径，"
+         f"实盘命令单闸仍为同 bar；传 wyckoff_window=1 可回到严格口径）"),
+        f"妖股过滤：{'逐 bar PIT 判定' if use_risk_filter else '已关闭'}",
+        ("分钟数据源：本地通达信 .lc1（" + str(provider.root) + "）"
+         if provider.available else
+         "⚠️ 未配置 minute_root：1 分钟/30 分钟取数不可用，T+1 确认与窗口成交全部拒单"
+         "（fail-closed，回测不会退回收盘价成交）"),
+    ]
+    if audits:
+        notes.append("数据一致性标注（日线 vs 1 分钟，最多 20 条）：" + "；".join(
+            f"{a['code']} {a['day']} close{a.get('close_diff_pct')}% vol"
+            f"{a.get('volume_ratio')}" for a in audits[:20]))
     return {
         "stats": stats,
         "portfolio_stats": {
@@ -726,17 +1015,15 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
             "max_positions": max_positions,
             "n_days": len(days),
             "gates": gates,
+            "fill": {"window": win, "confirm_label": confirm_label,
+                     "slippage_bps": float(cost_cfg.get("slippage_bps", 0.0)),
+                     "cost": dict(cost_cfg)},
+            "audits": audits,
         },
         "trades": trades,
         "equity_curve": curve,
         "by_code": by_code,
         "n_symbols": len(dfs),
         "skipped": [],
-        "notes": ["组合级 PIT 回测：投研结论逐日复现（三步法闸/纪律仓位/大盘总仓/频率闸/熔断）+ 历史仓位与净值重建",
-                  "简化假设：信号日收盘价成交、T+1 与滑点费用不模拟，结果偏乐观，仅供参考",
-                  f"判据窗口：开仓扫描取最近 {int(cfg.get('analysis_window') or 0)} 根（预热历史只供结构预热）",
-                  (f"威科夫背景验证：同 bar 口径（近 1 根）" if wyckoff_window <= 1 else
-                   f"威科夫背景验证：近 {wyckoff_window} 个交易日内出现过即计分（回测口径，"
-                   f"实盘命令单闸仍为同 bar；传 wyckoff_window=1 可回到严格口径）"),
-                  f"妖股过滤：{'逐 bar PIT 判定' if use_risk_filter else '已关闭'}"],
+        "notes": notes,
     }

@@ -30,6 +30,7 @@ from .live_daily_risk_judgement import LiveDailyRiskJudgement
 from .live_trade import LiveTrade
 from .live_cash_flow import LiveCashFlow
 from .live_signal import LiveSignal
+from .live_external_signal import LiveExternalSignal, LiveExternalSignalSlot
 from .live_account_snapshot import LiveAccountSnapshot, LiveAccountPositionSnapshot
 from .incremental_backtest import (
     IncrementalBacktestCheckpoint,
@@ -117,6 +118,8 @@ __all__ = [
     "LiveTrade",
     "LiveCashFlow",
     "LiveSignal",
+    "LiveExternalSignal",
+    "LiveExternalSignalSlot",
     "LiveAccountSnapshot",
     "LiveAccountPositionSnapshot",
     "IncrementalBacktestCheckpoint",

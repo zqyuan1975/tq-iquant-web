@@ -114,6 +114,9 @@ class TestSignalGates:
         assert ev.param_name == "max_positions"
         assert ev.param_value == 5 and ev.actual_value == 5
         assert ev.stock_code == "000009.SZ" and ev.strategy_id == 1
+        # 文案口径（2026-11-30）：不得写成「账户 M 只已满」
+        assert "平台仓 5 / 上限 5" in ev.message
+        assert "不占名额" in ev.message
 
     def test_open_already_holding_recorded(self):
         r = DecisionRecorder()
@@ -563,6 +566,52 @@ class TestOpenGateInflight:
         orders = port.on_bar(bar, signal_cache=cache, inflight_opens={1: {"000001.SZ"}})
         # 1 held（在途票已计入）+ 0 新增 → 仍有 1 个空位给 000002.SZ
         assert [o.stock_code for o in orders] == ["000002.SZ"]
+
+    def test_empty_account_burst_message_splits_platform_counter_and_queue(self):
+        """空账户 18 信号 / 上限 10（2026-11-30 封装版实证口径）。
+
+        前 10 笔在本 bar 内先占位（随后因收盘 defer 到次日），后 8 笔被
+        max_positions_full 拦下；actual_value=10 是「已占名额」而不是持仓数。
+        message 必须并排给出 平台仓 / 本 bar 已排队 / 账户全仓，否则页面
+        看起来像凭空多了 10 个仓位。
+        """
+        r = DecisionRecorder()
+        port, ctx = _portfolio(recorder=r, max_positions=10)
+        port.counter_position_count = 0  # 柜台空账户
+        t = datetime(2026, 1, 4, 15, 0)
+        codes = ["%06d.SZ" % (i + 1) for i in range(18)]
+        bar = _bar({c: _ohlcv(10) for c in codes}, t)
+        cache = {(1, c, t): [{"name": "open_sig", "value": 1}] for c in codes}
+        ctx.formula_signals = [
+            {"signal_name": "open_sig", "signal_type": SignalType.OPEN, "trigger_value": 1},
+        ]
+        orders = port.on_bar(bar, signal_cache=cache)
+        assert len(orders) == 10  # 10 个进（占名额）
+        blocked = [e for e in r.drain() if e.gate == "max_positions_full"]
+        assert len(blocked) == 8  # 8 个拦
+        ev = blocked[0]
+        assert ev.param_value == 10 and ev.actual_value == 10
+        assert "平台仓 0 / 上限 10" in ev.message
+        assert "本 bar 已排队/在途 10 只" in ev.message
+        assert "账户全仓 0 只" in ev.message
+
+    def test_message_reports_counter_count_when_available(self):
+        """柜台有仓（外部/手工）时账户全仓如实显示，但名额仍只数平台仓。"""
+        r = DecisionRecorder()
+        port, ctx = _portfolio(recorder=r, max_positions=1)
+        port.counter_position_count = 3
+        t = datetime(2026, 1, 4, 15, 0)
+        codes = ["000001.SZ", "000002.SZ"]
+        bar = _bar({c: _ohlcv(10) for c in codes}, t)
+        cache = {(1, c, t): [{"name": "open_sig", "value": 1}] for c in codes}
+        ctx.formula_signals = [
+            {"signal_name": "open_sig", "signal_type": SignalType.OPEN, "trigger_value": 1},
+        ]
+        orders = port.on_bar(bar, signal_cache=cache)
+        assert len(orders) == 1
+        ev = _find(r.drain(), "max_positions_full")
+        assert ev.actual_value == 1
+        assert "平台仓 0 / 上限 1" in ev.message and "账户全仓 3 只" in ev.message
 
 
 # ===========================================================================

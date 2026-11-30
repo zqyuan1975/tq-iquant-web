@@ -3,7 +3,7 @@
 通达信客户端「条件预警」可配置公式触发时动态输出文本文件（GBK 编码、CRLF、
 追加写入、制表符分隔，每行一条，行尾常带一个多余 TAB）：
 
-    当前版本（真机样本 BDXH.txt，无行号列，7 列 + 行尾 TAB）：
+    当前版本（真机样本 tjyj.txt / BDXH.txt，无行号列，7 列 + 现量列可缺省）：
     300456\\t赛微电子\\t2026-09-08 23:08\\t37.61\\t-2.77%\\t 5387\\t波段加仓\\t
 
     早期版本（带行号列，8 列，保留兼容）：
@@ -82,6 +82,150 @@ def normalize_external_symbol(code: str) -> str:
     return "%s.%s" % (code6, _exchange_for(code6))
 
 
+def _detect_layout(cols: List[str]):
+    """按首列探测列布局：首列是 6 位代码 → 当前版本（无行号）；
+    首列是纯数字行号且次列是 6 位代码 → 早期版本（带行号）。"""
+    if len(cols) >= _LAYOUT_PLAIN[5] and _CODE_RE.match(cols[0]):
+        return _LAYOUT_PLAIN
+    if (len(cols) >= _LAYOUT_LEGACY[5] and cols[0].isdigit()
+            and _CODE_RE.match(cols[1])):
+        return _LAYOUT_LEGACY
+    return None
+
+
+def _looks_like_header(cols: List[str]) -> bool:
+    """表头行识别：通达信部分版本会在文件首行输出「代码 名称 …」表头。
+
+    只做宽松匹配（避免把股票名含「代码」的极端行当表头：还要求该行时间列
+    解析失败/不存在）。表头跳过不告警（避免每轮刷 WARNING）。
+    """
+    head = "\t".join(cols[:3])
+    return ("代码" in head or "名称" in head or "预警" in head) and (
+        len(cols) < 4 or not any(
+            _parse_time_text(c) for c in cols[2:4]))
+
+
+def _parse_time_text(text: str) -> Optional[datetime]:
+    for fmt in _TIME_FORMATS:
+        try:
+            return datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+    return None
+
+
+def _parse_columns(cols: List[str]) -> Tuple[Optional[Dict], Optional[Tuple[str, str]]]:
+    """列数组 → (信号 dict | None, (原因类别, 告警文案) | None)。
+
+    只做纯解析，不判断公式名/新鲜度（供文件源与工作台预览共用同一套口径）。
+    失败原因类别沿用文件源告警去重键：列数/代码、代码、时间、价格；表头行为
+    ``("header", "")``，调用方静默跳过。
+    """
+    layout = _detect_layout(cols)
+    if layout is None:
+        if _looks_like_header(cols):
+            return None, ("header", "")
+        return None, (
+            "列数/代码",
+            "列数不足或代码列无效（%d 列，首列 %r）" % (len(cols), cols[0]),
+        )
+    code_idx, name_idx, time_idx, price_idx, formula_idx, _min_cols = layout
+    code = re.sub(r"\D", "", cols[code_idx])
+    if len(code) != 6:
+        return None, ("代码", "代码无效（%r）" % cols[code_idx])
+    ts = _parse_time_text(cols[time_idx])
+    if ts is None:
+        return None, ("时间", "时间解析失败（%r）" % cols[time_idx])
+    try:
+        price = Decimal(cols[price_idx])
+    except InvalidOperation:
+        return None, ("价格", "价格解析失败（%r）" % cols[price_idx])
+    return {
+        "code": code,
+        "name": cols[name_idx],
+        "time": ts,
+        "price": price,
+        "formula_name": cols[formula_idx],
+        "raw": "\t".join(cols),
+    }, None
+
+
+#: 预览行的处置标记（工作台展示用；与台账 status 不同——这里是「会不会导入」）
+PREVIEW_OK = "ok"
+PREVIEW_BLANK = "blank"
+PREVIEW_HEADER = "header"
+PREVIEW_PARSE_ERROR = "parse_error"
+PREVIEW_FORMULA_MISMATCH = "formula_mismatch"
+PREVIEW_STALE = "stale"
+PREVIEW_DUPLICATE = "duplicate"
+PREVIEW_NOT_TODAY = "not_today"
+
+
+def preview_signal_text(
+    text: str,
+    formula_names: Set[str],
+    now: Optional[datetime] = None,
+    lookback_seconds: int = 300,
+    known_keys: Optional[Set[Tuple[str, str, datetime, str]]] = None,
+) -> List[Dict]:
+    """只读解析一段预警文本（不读盘、不写库、无副作用），逐行返回处置结论。
+
+    ``known_keys`` 为已入库唯一键 ``(code, formula_name, signal_time, direction)``
+    集合（direction 未知时用空串），用于提示「已导入过」。``now`` 为空时不做
+    新鲜度/当日判定（纯格式预览）。
+    """
+    names = set(formula_names or ())
+    rows: List[Dict] = []
+    for idx, raw in enumerate(text.splitlines(), 1):
+        line = raw.strip().lstrip("﻿").strip()
+        row = {"line_no": idx, "raw": raw, "status": PREVIEW_OK, "reason": "",
+               "code": None, "name": None, "time": None, "price": None,
+               "formula_name": None}
+        if not line:
+            row.update(status=PREVIEW_BLANK, reason="空行")
+            rows.append(row)
+            continue
+        cols = [c.strip() for c in line.split("\t")]
+        sig, err = _parse_columns(cols)
+        if err is not None:
+            kind, msg = err
+            if kind == "header":
+                row.update(status=PREVIEW_HEADER, reason="表头行，跳过")
+            else:
+                row.update(status=PREVIEW_PARSE_ERROR, reason=msg or kind)
+            rows.append(row)
+            continue
+        row.update(
+            code=sig["code"], name=sig["name"], time=sig["time"],
+            price=sig["price"], formula_name=sig["formula_name"],
+        )
+        if sig["formula_name"] not in names:
+            row.update(
+                status=PREVIEW_FORMULA_MISMATCH,
+                reason="公式名「%s」不在本会话任何策略的公式中（会话公式：%s）"
+                       % (sig["formula_name"],
+                          "、".join(sorted(names)) if names else "无"),
+            )
+        elif now is not None and sig["time"].date() != now.date():
+            row.update(
+                status=PREVIEW_NOT_TODAY,
+                reason="非当日信号（%s），不导入" % sig["time"].strftime("%Y-%m-%d"),
+            )
+        elif now is not None and sig["time"] < now - timedelta(
+                seconds=max(0, int(lookback_seconds))):
+            row.update(
+                status=PREVIEW_STALE,
+                reason="早于新鲜度窗口（%d 秒），按文件源口径不交易"
+                       % max(0, int(lookback_seconds)),
+            )
+        elif known_keys and (sig["code"], sig["formula_name"], sig["time"], ""
+                             ) in known_keys:
+            row.update(status=PREVIEW_DUPLICATE,
+                       reason="该信号已导入过（同代码+公式+信号时间）")
+        rows.append(row)
+    return rows
+
+
 class ExternalSignalFileSource:
     """通达信条件预警文本文件信号源。
 
@@ -135,8 +279,9 @@ class ExternalSignalFileSource:
         输出）。解析失败的行跳过 + warning 留痕。
 
         去重不在本层做：文件不含买卖方向（方向由策略公式信号配置决定），
-        同代码同日可能先出买入、后出卖出行。引擎按「同代码 + 同日 + 同方向」
-        去重（默认各认第一条，可由配置放开），本层只保证「不重读已消费的行」。
+        同代码同日可能先出买入、后出卖出行。引擎按信号槽（代码 + 交易日 +
+        方向 + 周期/公式）分阶段去重——未注入前以最新一条为准，注入后同槽只
+        留档（superseded）不重下，本层只保证「不重读已消费的行」。
         """
         now = self._clock()
         cutoff = now - timedelta(seconds=self._lookback_seconds)
@@ -308,71 +453,29 @@ class ExternalSignalFileSource:
 
     @staticmethod
     def _detect_layout(cols: List[str]):
-        """按首列探测列布局：首列是 6 位代码 → 当前版本（无行号）；
-        首列是纯数字行号且次列是 6 位代码 → 早期版本（带行号）。"""
-        if len(cols) >= _LAYOUT_PLAIN[5] and _CODE_RE.match(cols[0]):
-            return _LAYOUT_PLAIN
-        if (len(cols) >= _LAYOUT_LEGACY[5] and cols[0].isdigit()
-                and _CODE_RE.match(cols[1])):
-            return _LAYOUT_LEGACY
-        return None
+        """按首列探测列布局（见模块级 _detect_layout：文件源与预览共用）。"""
+        return _detect_layout(cols)
 
     @staticmethod
     def _looks_like_header(cols: List[str]) -> bool:
-        """表头行识别：通达信部分版本会在文件首行输出「代码 名称 …」表头。
-
-        只做宽松匹配（避免把股票名含「代码」的极端行当表头：还要求该行时间列
-        解析失败/不存在）。表头跳过不告警（避免每轮刷 WARNING）。
-        """
-        head = "\t".join(cols[:3])
-        return ("代码" in head or "名称" in head or "预警" in head) and (
-            len(cols) < 4 or not any(
-                ExternalSignalFileSource._parse_time(c)
-                for c in cols[2:4]))
+        """表头行识别（见模块级 _looks_like_header：文件源与预览共用）。"""
+        return _looks_like_header(cols)
 
     @staticmethod
     def _parse_time(text: str) -> Optional[datetime]:
-        for fmt in _TIME_FORMATS:
-            try:
-                return datetime.strptime(text, fmt)
-            except ValueError:
-                continue
-        return None
+        return _parse_time_text(text)
 
     def _parse_line(self, line: str):
         """单行解析：布局探测 → 代码 6 位 → 公式名匹配 → 时间/价格解析。
-        任何一步失败返回 None（跳过 + warning，去重）。"""
+        任何一步失败返回 None（跳过 + warning，去重）。解析口径与工作台预览
+        共用 ``_parse_columns``，保证「预览通过 = 文件源能读」。"""
         cols = [c.strip() for c in line.split("\t")]
-        layout = self._detect_layout(cols)
-        if layout is None:
-            if self._looks_like_header(cols):
-                return None  # 表头：静默跳过（不算坏行，不产生告警）
-            self._warn_bad_line(
-                "列数/代码",
-                "列数不足或代码列无效（%d 列，首列 %r）" % (len(cols), cols[0]),
-            )
+        sig, err = _parse_columns(cols)
+        if err is not None:
+            kind, msg = err
+            if kind != "header":
+                self._warn_bad_line(kind, msg)
             return None
-        code_idx, name_idx, time_idx, price_idx, formula_idx, _min_cols = layout
-        code = re.sub(r"\D", "", cols[code_idx])
-        if len(code) != 6:
-            self._warn_bad_line("代码", "代码无效（%r）" % cols[code_idx])
-            return None
-        formula = cols[formula_idx]
-        if formula not in self._formula_names:
+        if sig["formula_name"] not in self._formula_names:
             return None  # 未匹配公式名：正常静默跳过（文件可能混有其它公式预警）
-        ts = self._parse_time(cols[time_idx])
-        if ts is None:
-            self._warn_bad_line("时间", "时间解析失败（%r）" % cols[time_idx])
-            return None
-        try:
-            price = Decimal(cols[price_idx])
-        except InvalidOperation:
-            self._warn_bad_line("价格", "价格解析失败（%r）" % cols[price_idx])
-            return None
-        return {
-            "code": code,
-            "name": cols[name_idx],
-            "time": ts,
-            "price": price,
-            "formula_name": formula,
-        }
+        return sig

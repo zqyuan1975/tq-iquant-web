@@ -21,6 +21,7 @@ import {
   getSelectionRun,
   getSelectionRuns,
   getSelectionScheme,
+  getSelectionSchemeVersions,
   getSelectionSchemes,
   getSelectionSessionBinding,
   getSelectionSnapshot,
@@ -33,6 +34,7 @@ import {
   seedSelectionSchemes,
   startSelectionBuild,
   unbindSelectionSession,
+  updateSelectionScheme,
   type PushTdxResult,
   type SelectionBindResult,
   type SelectionBuildStatus,
@@ -128,6 +130,7 @@ const BUILD_PHASE_LABEL: Record<string, string> = {
 
 const selected = ref<{
   id: number; code: string; name: string; pool_key: string
+  description: string | null; status: string
   versions: SelectionVersionItem[]
 } | null>(null)
 const newScheme = reactive({ code: '', name: '', pool_key: 'value', description: '' })
@@ -457,7 +460,8 @@ async function refreshSchemes() {
     const detail = await getSelectionScheme(selected.value.id)
     selected.value = {
       id: detail.id, code: detail.code, name: detail.name,
-      pool_key: detail.pool_key, versions: detail.versions,
+      pool_key: detail.pool_key, description: detail.description,
+      status: detail.status, versions: detail.versions,
     }
   }
 }
@@ -468,8 +472,11 @@ async function openScheme(item: SelectionSchemeItem | { id: number }) {
     const detail = await getSelectionScheme(item.id)
     selected.value = {
       id: detail.id, code: detail.code, name: detail.name,
-      pool_key: detail.pool_key, versions: detail.versions,
+      pool_key: detail.pool_key, description: detail.description,
+      status: detail.status, versions: detail.versions,
     }
+    resetSchemeEdit()
+    expandedVersionId.value = null
     const active = detail.versions.find((v) => v.status === 'active')
     buildEditor((active?.spec as SelectionSpec) || undefined)
     infoMsg.value = active
@@ -491,6 +498,73 @@ async function submitScheme() {
   } catch (e: any) {
     errorMsg.value = errMsg(e)
   }
+}
+
+// ---- 方案元信息编辑（PUT /selection/schemes/{id}）----
+// 只改名称/描述/启用状态；参数改动仍走「保存为新版本」，历史版本不可改写。
+const schemeEdit = reactive({
+  name: '', description: '', status: 'active' as 'active' | 'archived',
+})
+const schemeSaving = ref(false)
+const versionsLoading = ref(false)
+const expandedVersionId = ref<number | null>(null)
+
+function resetSchemeEdit() {
+  if (!selected.value) return
+  schemeEdit.name = selected.value.name
+  schemeEdit.description = selected.value.description || ''
+  schemeEdit.status = selected.value.status === 'archived' ? 'archived' : 'active'
+}
+
+async function saveSchemeMeta() {
+  if (!selected.value) return
+  const name = schemeEdit.name.trim()
+  if (!name) {
+    errorMsg.value = '方案名称不能为空'
+    return
+  }
+  errorMsg.value = ''
+  schemeSaving.value = true
+  try {
+    await updateSelectionScheme(selected.value.id, {
+      name,
+      description: schemeEdit.description,
+      status: schemeEdit.status,
+    })
+    await refreshSchemes()
+    resetSchemeEdit()
+    infoMsg.value = `方案信息已更新（${name} · ${schemeEdit.status === 'archived' ? '已归档' : '启用'}）`
+  } catch (e: any) {
+    errorMsg.value = errMsg(e)
+  } finally {
+    schemeSaving.value = false
+  }
+}
+
+/** 独立刷新版本历史（GET /schemes/{id}/versions），用于回看/选择回滚目标。 */
+async function reloadVersions() {
+  if (!selected.value) return
+  versionsLoading.value = true
+  errorMsg.value = ''
+  try {
+    selected.value.versions = await getSelectionSchemeVersions(selected.value.id)
+    if (expandedVersionId.value !== null
+        && !selected.value.versions.some((v) => v.id === expandedVersionId.value)) {
+      expandedVersionId.value = null
+    }
+  } catch (e: any) {
+    errorMsg.value = errMsg(e)
+  } finally {
+    versionsLoading.value = false
+  }
+}
+
+function toggleVersionSpec(v: SelectionVersionItem) {
+  expandedVersionId.value = expandedVersionId.value === v.id ? null : v.id
+}
+
+function versionSpecText(v: SelectionVersionItem): string {
+  return JSON.stringify(v.spec, null, 2)
 }
 
 async function seedDefaults() {
@@ -1040,37 +1114,79 @@ async function delMember(mid: number) {
       </div>
 
       <template v-if="selected">
+        <div class="card" style="padding:12px;margin-top:12px" data-test="scheme-meta-card">
+          <h3 style="margin-top:0">方案信息（{{ selected.code }}）</h3>
+          <div class="form-row" style="align-items:flex-end">
+            <label class="hint">名称
+              <input v-model="schemeEdit.name" data-field="scheme-edit-name" placeholder="方案名称" />
+            </label>
+            <label class="hint">状态
+              <select v-model="schemeEdit.status" data-field="scheme-edit-status">
+                <option value="active">启用</option>
+                <option value="archived">归档</option>
+              </select>
+            </label>
+            <label class="hint" style="flex:1;min-width:220px">描述
+              <input v-model="schemeEdit.description" data-field="scheme-edit-description"
+                     placeholder="可选，说明口径/用途" />
+            </label>
+            <button class="btn btn-primary btn-sm" :disabled="schemeSaving"
+                    data-test="scheme-save-meta" @click="saveSchemeMeta">
+              {{ schemeSaving ? '保存中…' : '保存方案信息' }}
+            </button>
+          </div>
+          <p class="hint">只改元信息（名称/描述/启用状态）；参数改动请保存为新版本，历史版本不可改写。</p>
+        </div>
+
         <div class="card" style="padding:12px;margin-top:12px">
           <h3 style="margin-top:0">
             {{ selected.name }}（{{ selected.code }} · {{ poolLabel(selected.pool_key) }}）的版本
           </h3>
+          <div class="form-row" style="margin-bottom:8px">
+            <button class="btn btn-sm" :disabled="versionsLoading"
+                    data-test="scheme-versions-reload" @click="reloadVersions">
+              {{ versionsLoading ? '加载中…' : '↻ 刷新版本历史' }}
+            </button>
+            <span class="hint">回滚目标＝任选一个历史版本点「启用/回滚」；启用互斥，其余版本自动归档。</span>
+          </div>
           <div class="card table-wrap" style="margin-bottom:12px">
             <table>
               <thead><tr><th>版本</th><th>状态</th><th>权重和</th><th>spec_hash</th><th>字段指纹</th><th>校准</th><th>说明</th><th>操作</th></tr></thead>
               <tbody>
-                <tr v-for="v in selected.versions" :key="v.id">
-                  <td>v{{ v.version }}</td>
-                  <td>
-                    <span :class="v.status === 'active' ? 'badge badge-green' : 'badge badge-gray'">
-                      {{ v.status === 'active' ? '启用' : (v.status === 'archived' ? '归档' : '草稿') }}
-                    </span>
-                  </td>
-                  <td>{{ v.weight_sum ?? '—' }}</td>
-                  <td style="color:var(--ink-soft)">{{ v.spec_hash }}</td>
-                  <td style="color:var(--ink-soft)">{{ v.field_fingerprint }}</td>
-                  <td>
-                    <span v-if="v.uncalibrated" class="badge" style="background:var(--line);color:var(--ink-soft)" title="排序未经全买型验证；本池按候选域口径验证召回">排序未验证（候选域口径）</span>
-                    <span v-else class="badge badge-green">已校准</span>
-                  </td>
-                  <td style="color:var(--ink-soft)">{{ v.note || '—' }}</td>
-                  <td>
-                    <button
-                      v-if="v.status !== 'active'" class="btn btn-sm"
-                      @click="activate(v)"
-                    >启用</button>
-                    <span v-else class="hint">当前启用</span>
-                  </td>
-                </tr>
+                <template v-for="v in selected.versions" :key="v.id">
+                  <tr>
+                    <td>v{{ v.version }}</td>
+                    <td>
+                      <span :class="v.status === 'active' ? 'badge badge-green' : 'badge badge-gray'">
+                        {{ v.status === 'active' ? '启用' : (v.status === 'archived' ? '归档' : '草稿') }}
+                      </span>
+                    </td>
+                    <td>{{ v.weight_sum ?? '—' }}</td>
+                    <td style="color:var(--ink-soft)">{{ v.spec_hash }}</td>
+                    <td style="color:var(--ink-soft)">{{ v.field_fingerprint }}</td>
+                    <td>
+                      <span v-if="v.uncalibrated" class="badge" style="background:var(--line);color:var(--ink-soft)" title="排序未经全买型验证；本池按候选域口径验证召回">排序未验证（候选域口径）</span>
+                      <span v-else class="badge badge-green">已校准</span>
+                    </td>
+                    <td style="color:var(--ink-soft)">{{ v.note || '—' }}</td>
+                    <td>
+                      <button class="btn btn-sm" data-test="scheme-version-spec"
+                              @click="toggleVersionSpec(v)">{{ expandedVersionId === v.id ? '收起参数' : '参数' }}</button>
+                      <button
+                        v-if="v.status !== 'active'" class="btn btn-sm"
+                        data-test="scheme-version-activate"
+                        title="启用该历史版本（回滚到它的参数）"
+                        @click="activate(v)"
+                      >启用/回滚</button>
+                      <span v-else class="hint">当前启用</span>
+                    </td>
+                  </tr>
+                  <tr v-if="expandedVersionId === v.id">
+                    <td colspan="8">
+                      <pre class="version-spec" data-test="scheme-version-spec-body">{{ versionSpecText(v) }}</pre>
+                    </td>
+                  </tr>
+                </template>
               </tbody>
             </table>
             <div v-if="selected.versions.length === 0" class="empty-state"><p>该方案还没有版本</p></div>
@@ -2197,6 +2313,12 @@ async function delMember(mid: number) {
 .group-row td { background: var(--bg-soft); cursor: pointer; user-select: none; }
 .group-row:hover td { background: var(--hover-bg); }
 .group-toggle { display: inline-block; width: 14px; color: var(--ink-soft); font-size: 11px; }
+.version-spec {
+  margin: 0; padding: 10px 12px; max-height: 260px; overflow: auto;
+  background: var(--bg-soft); border: 1px solid var(--line); border-radius: var(--radius, 6px);
+  font-family: var(--font-mono); font-size: 12px; line-height: 1.6; white-space: pre-wrap;
+  color: var(--ink-soft);
+}
 
 /* select / input 统一主题（裸选择器：scoped 隔离到本组件） */
 select {

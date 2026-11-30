@@ -63,7 +63,9 @@ DEFAULT_GATE_CONFIG: Dict = {
     "after_close_p2": ["15:15", "24:00"],
     # 交易时段：只允许 P0 + 限额 P1
     "trading": [["09:10", "11:30"], ["13:00", "15:10"]],
-    # 收盘保护窗口：仅 P0（15:05 日线轮次实测 52–64s，留缓冲）
+    # TQ 收盘保护窗：仅 P0（15:05 日线轮次实测 52–64s，留缓冲）。
+    # 命名与「分钟下载兜底窗」（minute_download.protected_fallback_*，
+    # 14:55–14:57 的分钟合成只读兜底）区分开，两者时段重叠但不是一回事。
     "p0_only": ["14:55", "15:10"],
     # 交易时段 P1/P2 每分钟最大放行次数（令牌桶，防单类任务长期占满通道）
     "p1_max_per_minute": 600,
@@ -537,7 +539,7 @@ class TdxChannelGate:
         if priority == P1 and not policy["p1_allowed"]:
             nxt = _protected_end(now, cfg)
             raise TdxTaskBlocked(
-                "实盘收盘保护窗口（%s）内暂停实盘辅助 TQ 任务；%s 后恢复"
+                "TQ 收盘保护窗（%s）内暂停实盘辅助 TQ 任务（P1）；%s 后恢复"
                 % ("–".join(cfg.get("p0_only") or ["14:55", "15:10"]),
                    nxt.strftime("%H:%M")),
                 priority=priority, reason="protected_window",
@@ -551,7 +553,7 @@ class TdxChannelGate:
                 window=policy["window"], next_available_at=nxt)
         if priority == P3 and not policy["p3_allowed"]:
             raise TdxTaskBlocked(
-                "P3 只允许在实盘收盘保护窗口内用于分钟数据只读兜底；当前不在窗口内",
+                "P3 只允许在 TQ 收盘保护窗内用于分钟数据只读兜底；当前不在窗口内",
                 priority=priority, reason="p3_window_only",
                 window=policy["window"])
         return policy

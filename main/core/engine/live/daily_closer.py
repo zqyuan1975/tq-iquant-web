@@ -190,6 +190,9 @@ class DailyCloser:
         self._advance_exec_wait_warned_date = None
         self._advance_exec_fallback_warned_date = None
         self._advance_exec_missing_date = None
+        # 14:50 轮次被跳过的 code（执行价双缺 / 日线陈旧）→ 15:05 只对这些 code
+        # 按收盘价补跑（次日开盘执行）。每个交易日只补一次（P1，2026-11-30）。
+        self._advance_supplement_done_date: Optional[date] = None
 
     @staticmethod
     def _parse_hhmm(raw, default):
@@ -616,6 +619,11 @@ class DailyCloser:
         if advance_codes and self._advance_recheck_done_date != today:
             self._reconcile_advance_close(today, daily_time, bars_by_code, advance_codes)
             self._advance_recheck_done_date = today
+        # B（14:50 提前轮次）已消费当日 1d 信号 → 本轮 periods 不含 1d。
+        # 补齐两处缺口（2026-11-30）：日线风控 preliminary 留档（P2）与被跳过
+        # code 的收盘口径补跑（P1）。每日一次，已成交 code 不重复驱动。
+        if self._advance_enabled and self._advance_done(today) and "1d" not in periods:
+            self._supplement_after_advance(today, daily_time, stocks, bars_by_code)
         self._mark_daily_bars_done(today)
         # P0-1（2026-11-23）：15:05 日线轮次后触发一次公司行为漏记检测。
         # 后台线程、只写诊断表；失败只告警，不影响日终收尾与实盘下单语义。
@@ -784,6 +792,129 @@ class DailyCloser:
             logger.warning("advance_close judgement persist failed", exc_info=True)
         finally:
             db.close()
+
+    def _record_advance_skipped(self, today: date, daily_time: datetime,
+                                reasons: Dict[str, str]) -> None:
+        """14:50 轮次被跳过的 code 逐只留档（gate=advance_close_skipped，同日幂等）。
+
+        这些 code 当日既没有委托、又因 B 已 mark done 而不会进入 15:05 的正常 1d
+        轮次。留档是 15:05 补跑的唯一依据，跨重启有效（P1，2026-11-30）。
+        """
+        start = datetime.combine(today, time.min)
+        end = start + timedelta(days=1)
+        db = self._ctx.db_session_factory()
+        try:
+            exists = {
+                r[0] for r in db.query(LiveDecisionEvent.stock_code).filter(
+                    LiveDecisionEvent.live_session_id == self._ctx.session_id,
+                    LiveDecisionEvent.gate == "advance_close_skipped",
+                    LiveDecisionEvent.bar_time >= start,
+                    LiveDecisionEvent.bar_time < end,
+                ).all() if r[0]
+            }
+            added = 0
+            for code, reason in reasons.items():
+                if code in exists:
+                    continue
+                db.add(LiveDecisionEvent(
+                    live_session_id=self._ctx.session_id,
+                    gate="advance_close_skipped",
+                    layer="signal",
+                    action="skip",
+                    stock_code=code,
+                    bar_time=daily_time,
+                    param_name=reason,
+                    message=(
+                        "14:50 提前轮次跳过（%s）：本日不下单；15:05 按收盘价"
+                        "补跑该 code（次日开盘执行）" % reason)[:200],
+                ))
+                added += 1
+            if added:
+                db.commit()
+        except Exception:  # noqa: BLE001 — 留档失败不得影响已提交的委托
+            db.rollback()
+            logger.warning("advance_close skipped persist failed", exc_info=True)
+        finally:
+            db.close()
+
+    def _advance_skipped_codes(self, today: date) -> Set[str]:
+        """当日 14:50 轮次被跳过、待 15:05 补跑的 code 集合（读留档，跨重启）。"""
+        start = datetime.combine(today, time.min)
+        end = start + timedelta(days=1)
+        db = self._ctx.db_session_factory()
+        try:
+            rows = db.query(LiveDecisionEvent.stock_code).filter(
+                LiveDecisionEvent.live_session_id == self._ctx.session_id,
+                LiveDecisionEvent.gate == "advance_close_skipped",
+                LiveDecisionEvent.bar_time >= start,
+                LiveDecisionEvent.bar_time < end,
+            ).all()
+            return {r[0] for r in rows if r[0]}
+        except Exception:  # noqa: BLE001
+            db.rollback()
+            logger.warning("advance_close skipped load failed", exc_info=True)
+            return set()
+        finally:
+            db.close()
+
+    def _supplement_after_advance(self, today: date, daily_time: datetime,
+                                  stocks: Dict[str, dict],
+                                  bars_by_code: Dict[str, list]) -> None:
+        """B 已消费当日 1d 信号时，15:05 的两处补齐（2026-11-30）。
+
+        P2：日线风控两段式的 ``preliminary`` 留档原本挂在被跳过的 1d 轮次上，
+        跳过就整段缺失，终审前没有可比基线 → 用 ``risk_only`` 单跑一次裁定
+        （不产信号、不下单；16:00 终审仍是唯一可执行依据）。
+        P1：14:50 因执行价双缺 / 日线陈旧被跳过的个别 code，当日既不下单也没有
+        次日顺延信号 → 只对它们按 ``post_close`` 口径补跑（次日开盘执行）。
+        幂等：每交易日一次（``_advance_supplement_done_date``）。
+        """
+        if self._advance_supplement_done_date == today:
+            return
+        risk_bar = BarEvent(stocks=stocks, bar_time=daily_time, period="1d",
+                            post_close=True, risk_judgement="preliminary")
+        failed = False
+        for portfolio in list(self._ctx.portfolios):
+            try:
+                portfolio.on_bar(risk_bar, period="1d", risk_only=True)
+            except Exception:  # noqa: BLE001 — 留档失败不影响补跑与日终收尾
+                failed = True
+                logger.exception(
+                    "advance-close preliminary risk error (portfolio %s)",
+                    getattr(portfolio, "portfolio_id", "?"))
+        codes = self._advance_skipped_codes(today)
+        sub_bars = {c: bars_by_code[c] for c in codes if c in bars_by_code}
+        if not sub_bars:
+            if codes:
+                logger.warning(
+                    "advance close fallback: %d skipped code(s) 当日无新鲜日线，"
+                    "本日不补跑 (session %s)", len(codes), self._ctx.session_id)
+            if not failed:
+                self._advance_supplement_done_date = today
+            return
+        sub_stocks = {c: stocks[c] for c in sub_bars if c in stocks}
+        if not sub_stocks:
+            return
+        bar_event = BarEvent(stocks=sub_stocks, bar_time=daily_time, period="1d",
+                             post_close=True)
+        df_cache: Dict = {}
+        raw_cache: Dict = {}
+        for portfolio in list(self._ctx.portfolios):
+            try:
+                self._on_bar(portfolio, bar_event, bars_by_code=sub_bars,
+                             df_cache=df_cache, raw_cache=raw_cache)
+            except Exception:  # noqa: BLE001
+                failed = True
+                logger.exception(
+                    "advance-close fallback drive error (portfolio %s, %s)",
+                    getattr(portfolio, "portfolio_id", "?"), daily_time)
+        if not failed:
+            self._advance_supplement_done_date = today
+        logger.info(
+            "advance close fallback driven (session %s, %s): %d code(s) 补跑，"
+            "其余 %d code 已在 14:50 轮次成交",
+            self._ctx.session_id, daily_time, len(sub_stocks),
+            max(0, len(stocks) - len(sub_stocks)))
 
     def _reconcile_advance_close(
         self, today: date, daily_time: datetime, bars_by_code: Dict[str, list],
@@ -1155,20 +1286,24 @@ class DailyCloser:
         adv_stocks: Dict[str, dict] = {}
         adv_exec: Dict[str, float] = {}
         skipped = 0
+        skipped_reasons: Dict[str, str] = {}
         for code, close in prices.items():
             px = exec_prices.get(code)
             if px is None:
                 # fail-closed：两处开盘价都取不到 → 该 code 本轮不下单（不伪造价格）
                 skipped += 1
+                skipped_reasons[code] = "exec_price_missing"
                 continue
             rows = bars_by_code.get(code) or []
             if not rows:
                 skipped += 1
+                skipped_reasons[code] = "daily_bar_missing"
                 continue
             last_st = parse_bar_time(rows[-1])
             # 只覆盖「今日」的 forming 1d bar；陈旧 bar 不伪造（跳过，不误发昨日信号）
             if last_st is None or last_st.date() != today:
                 skipped += 1
+                skipped_reasons[code] = "daily_bar_stale"
                 continue
             last = dict(rows[-1])
             last["close"] = close
@@ -1218,6 +1353,10 @@ class DailyCloser:
             exec_sources=exec_sources, exec_prices=exec_prices)
         self.last_advance_close_date = today
         self._persist_advance_done(today)
+        # P1（2026-11-30）：被跳过的 code 不能随 done 标记一起丢——落一条逐只事件，
+        # 15:05 据此只对这些 code 按收盘价补跑（次日开盘执行），已成交的 code 不再驱动。
+        if skipped_reasons:
+            self._record_advance_skipped(today, daily_time, skipped_reasons)
         logger.info(
             "advance close driven (session %s, %s): %d code(s), skipped=%d, at=%s",
             self._ctx.session_id, daily_time, len(adv_stocks), skipped,

@@ -12,14 +12,15 @@ import { applyBase, setThemed } from '../utils/chanChartTheme'
 import {
   getChanReviewDates, getChanReview, rebuildChanReview, getChanSignals,
   getChanDiscipline, getChanBacktestRuns, runChanBacktest, getChanBacktestReportUrl,
+  getChanBacktestDetail,
   getChanDataHealth, refreshChanData,
   getChanHoldingsCurve,
   type ChanSignalRow, type ChanDiscipline,
   type ChanBacktestRun, type ChanDataHealth,
 } from '../api/chan'
 import {
-  getChanTimetable, runChanPremarket, runChanHourly, runChanPostmarket,
-  type ChanTimetableStatus,
+  getChanTimetable, getChanTimetableHistory, runChanPremarket, runChanHourly, runChanPostmarket,
+  type ChanTimetableStatus, type ChanTimetableHistory,
 } from '../api/chanTimetable'
 
 marked.setOptions({ gfm: true, breaks: false })
@@ -101,6 +102,67 @@ async function runTimetable(kind: 'premarket' | 'hourly' | 'postmarket') {
     ttBusy.value = ''
   }
 }
+
+// ---- 时间表历史回读（GET /chan/timetable/history）：指定日已落盘的盘前/每小时/盘后 ----
+const ttHistoryDate = ref('')
+const ttHistory = ref<ChanTimetableHistory | null>(null)
+const ttHistoryLoading = ref(false)
+const ttHistoryError = ref('')
+async function loadTimetableHistory() {
+  ttHistoryLoading.value = true
+  ttHistoryError.value = ''
+  try {
+    ttHistory.value = await getChanTimetableHistory(ttHistoryDate.value || undefined)
+  } catch (e: any) {
+    ttHistory.value = null
+    ttHistoryError.value = e?.response?.data?.message || e?.message || '时间表历史回读失败'
+  } finally {
+    ttHistoryLoading.value = false
+  }
+}
+
+// ---- 回测详情（GET /chan/backtest/{id}/detail）：结构化指标/成交/口径告警 ----
+const detailRunId = ref<number | null>(null)
+const detailLoading = ref(false)
+const detailError = ref('')
+const backtestDetail = ref<Record<string, any> | null>(null)
+async function toggleRunDetail(id: number) {
+  if (detailRunId.value === id) { detailRunId.value = null; backtestDetail.value = null; return }
+  detailRunId.value = id
+  backtestDetail.value = null
+  detailError.value = ''
+  detailLoading.value = true
+  try {
+    backtestDetail.value = await getChanBacktestDetail(id)
+  } catch (e: any) {
+    detailError.value = e?.response?.data?.message || e?.message || '回测详情加载失败'
+  } finally {
+    detailLoading.value = false
+  }
+}
+
+/** 详情指标取值（evaluations 里收益/回撤是小数，成交/胜率是百分数或计数）。 */
+function detailEval(key: string): number | null {
+  const ev = (backtestDetail.value?.evaluations || {}) as Record<string, any>
+  const v = ev[key]
+  return v === null || v === undefined ? null : Number(v)
+}
+function detailPct(key: string): string {
+  const v = detailEval(key)
+  return v === null || Number.isNaN(v) ? '—' : `${(v * 100).toFixed(2)}%`
+}
+function detailNum(key: string, digits = 2): string {
+  const v = detailEval(key)
+  return v === null || Number.isNaN(v) ? '—' : v.toFixed(digits)
+}
+const detailWarnings = computed<string[]>(() => {
+  const rec = (backtestDetail.value?.record || {}) as Record<string, any>
+  return Array.isArray(rec.warnings) ? rec.warnings.map((x: unknown) => String(x)) : []
+})
+const detailTrades = computed<any[]>(() => {
+  const rows = backtestDetail.value?.trades
+  return Array.isArray(rows) ? rows.slice(0, 200) : []
+})
 
 async function loadDates() {
   try {
@@ -592,6 +654,40 @@ void renderedMarkdown
             </div>
           </div>
         </template>
+        <div data-test="timetable-history" style="margin-top:12px;border-top:1px solid var(--line);padding-top:10px">
+          <div class="form-line" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
+            <b style="font-size:13px">历史回读</b>
+            <input v-model="ttHistoryDate" type="date" data-field="timetable-history-date"
+                   style="width:150px" />
+            <button class="btn btn-sm" :disabled="ttHistoryLoading"
+                    data-test="timetable-history-load" @click="loadTimetableHistory">
+              {{ ttHistoryLoading ? '读取中…' : '回读该日结果' }}
+            </button>
+            <span class="form-hint" style="margin:0">留空＝今日；只读已落盘的盘前/每小时/盘后 JSON。</span>
+          </div>
+          <div v-if="ttHistoryError" class="chan-msg chan-msg-error" style="margin-top:8px">{{ ttHistoryError }}</div>
+          <template v-if="ttHistory">
+            <p class="form-hint" style="margin:8px 0 4px">回读日期：{{ ttHistory.date }}</p>
+            <table class="data-table" style="width:100%;font-size:12.5px">
+              <thead><tr><th style="width:90px">窗口</th><th style="width:80px">是否有结果</th><th>摘要</th></tr></thead>
+              <tbody>
+                <tr v-for="sec in [
+                  { key: 'premarket', label: '盘前体检', val: ttHistory.premarket },
+                  { key: 'hourly', label: '每小时量能/K线', val: ttHistory.hourly },
+                  { key: 'postmarket', label: '盘后复盘', val: ttHistory.postmarket },
+                ]" :key="sec.key" :data-test="`timetable-history-${sec.key}`">
+                  <td>{{ sec.label }}</td>
+                  <td>{{ sec.val ? '有' : '无' }}</td>
+                  <td>
+                    <pre v-if="sec.val"
+                         style="margin:0;max-height:140px;overflow:auto;white-space:pre-wrap;font-size:11.5px;color:var(--ink-soft)">{{ JSON.stringify(sec.val, null, 2) }}</pre>
+                    <span v-else style="color:var(--ink-soft)">该日未执行或未落盘</span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </template>
+        </div>
       </div>
     </div>
 
@@ -710,7 +806,7 @@ void renderedMarkdown
       </div>
       <div class="card table-wrap">
         <table>
-          <thead><tr><th>ID</th><th>名称</th><th>区间</th><th>状态</th><th>标的数</th><th>覆盖起点</th><th>报告</th></tr></thead>
+          <thead><tr><th>ID</th><th>名称</th><th>区间</th><th>状态</th><th>标的数</th><th>覆盖起点</th><th>报告</th><th>详情</th></tr></thead>
           <tbody>
             <tr v-for="r in runs" :key="r.id">
               <td class="num">{{ r.id }}</td><td>{{ r.name }}</td>
@@ -721,10 +817,63 @@ void renderedMarkdown
               <td><button v-if="r.status === 'completed'" class="btn btn-sm"
                           @click="toggleReport(r.id)">{{ reportRunId === r.id ? '收起报告' : '查看报告' }}</button>
                   <span v-else>—</span></td>
+              <td><button v-if="r.status === 'completed'" class="btn btn-sm"
+                          data-test="chan-backtest-detail-open"
+                          @click="toggleRunDetail(r.id)">{{ detailRunId === r.id ? '收起详情' : '查看详情' }}</button>
+                  <span v-else>—</span></td>
             </tr>
-            <tr v-if="!runs.length"><td colspan="7" class="empty-state">暂无回测记录</td></tr>
+            <tr v-if="!runs.length"><td colspan="8" class="empty-state">暂无回测记录</td></tr>
           </tbody>
         </table>
+      </div>
+      <!-- 回测详情（结构化 detail：口径指标/成交/告警；与 HTML 报告同源） -->
+      <div v-if="detailRunId" class="card" style="padding:12px;margin-top:12px" data-test="chan-backtest-detail">
+        <div class="form-line" style="display:flex;justify-content:space-between;align-items:center">
+          <b>回测详情 #{{ detailRunId }}</b>
+          <button class="btn btn-sm" @click="toggleRunDetail(detailRunId)">收起</button>
+        </div>
+        <div v-if="detailLoading" class="empty-state">加载中…</div>
+        <div v-else-if="detailError" class="chan-msg chan-msg-error">{{ detailError }}</div>
+        <template v-else-if="backtestDetail">
+          <div class="frozen-grid" style="margin-top:10px">
+            <div class="frozen-item"><span class="frozen-label">总收益（净值曲线口径）</span>
+              <span class="num frozen-value">{{ detailPct('total_return') }}</span></div>
+            <div class="frozen-item"><span class="frozen-label">年化收益</span>
+              <span class="num frozen-value">{{ detailPct('annual_return') }}</span></div>
+            <div class="frozen-item"><span class="frozen-label">最大回撤</span>
+              <span class="num frozen-value">{{ detailPct('max_drawdown') }}</span></div>
+            <div class="frozen-item"><span class="frozen-label">夏普比率</span>
+              <span class="num frozen-value">{{ detailNum('sharpe_ratio') }}</span></div>
+            <div class="frozen-item"><span class="frozen-label">胜率（v1.2 交易层）</span>
+              <span class="num frozen-value">{{ detailNum('win_rate', 1) }}%</span></div>
+            <div class="frozen-item"><span class="frozen-label">盈亏比</span>
+              <span class="num frozen-value">{{ detailNum('profit_factor') }}</span></div>
+            <div class="frozen-item"><span class="frozen-label">成交笔数</span>
+              <span class="num frozen-value">{{ detailEval('total_trades') ?? 0 }}</span></div>
+            <div class="frozen-item"><span class="frozen-label">平均持仓天数</span>
+              <span class="num frozen-value">{{ detailNum('avg_holding_days', 1) }}</span></div>
+          </div>
+          <div v-if="detailWarnings.length" class="card" style="padding:10px 12px;margin-top:10px;color:var(--ink-soft)">
+            <div v-for="w in detailWarnings" :key="w" style="font-size:12.5px">· {{ w }}</div>
+          </div>
+          <div class="table-wrap" style="margin-top:10px;max-height:320px;overflow:auto">
+            <table style="font-size:12.5px">
+              <thead><tr><th>代码</th><th>名称</th><th>卖出日</th><th>价格</th><th>收益%</th><th>买点</th></tr></thead>
+              <tbody>
+                <tr v-for="(t, i) in detailTrades" :key="`${t.stock_code}-${t.bar_time}-${i}`">
+                  <td class="num">{{ t.stock_code }}</td>
+                  <td>{{ t.stock_name || '—' }}</td>
+                  <td class="num">{{ t.bar_time || '—' }}</td>
+                  <td class="num">{{ t.price ?? '—' }}</td>
+                  <td class="num">{{ t.pnl_pct ?? '—' }}</td>
+                  <td>{{ t.signal_name || '—' }}</td>
+                </tr>
+                <tr v-if="!detailTrades.length"><td colspan="6" class="empty-state">该次回测无成交</td></tr>
+              </tbody>
+            </table>
+          </div>
+          <p class="form-hint">成交列表最多展示前 200 笔；完整明细与图表见上方 HTML 报告。</p>
+        </template>
       </div>
       <!-- 报告内嵌展示（同平台回测页范式，不弹新窗口） -->
       <div v-if="reportRunId" class="card" style="padding:8px;margin-top:12px">

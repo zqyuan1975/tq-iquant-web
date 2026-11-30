@@ -1,0 +1,182 @@
+"""14:50 提前收盘价的三个缺口回归（2026-11-30）。
+
+P1：14:50 轮次因「执行价双缺 / 日线陈旧」被跳过的个别 code，此前会随
+    ``advance_close_done_date`` 一起丢掉——15:05 的 1d 整轮被跳过，既不下单也
+    没有次日顺延信号。现在逐只留档 ``advance_close_skipped``，15:05 只补跑这些
+    code（post_close，次日开盘执行），已成交 code 不重复驱动。
+P2：日线风控两段式的 ``preliminary`` 留档挂在 15:05 的 1d 轮次上，B 消费后
+    整段缺失。现在 15:05 用 ``risk_only`` 单跑一次裁定：不产信号、不下单。
+P3：alert 模式勾选 14:50 此前静默失效。现在落一条 ``advance_close_ignored``
+    决策事件（每日一次），auto/shadow 不产生该事件。
+"""
+from datetime import date, datetime
+from types import SimpleNamespace
+
+from core.engine.live.daily_closer import DailyCloser
+from core.tests.unit.test_live_engine import _db_factory
+
+_TODAY = date(2026, 8, 5)  # 周三
+_NOW = datetime(2026, 8, 5, 14, 56)
+_CODES = ["600000.SH", "000001.SZ"]
+
+
+def _d1(stime: str, close: str = "9.10") -> dict:
+    return {"stime": stime, "open": "9.00", "high": "9.20", "low": "8.90",
+            "close": close, "volume": "1000"}
+
+
+def _closer(on_bar=None, portfolios=None, db=None, enabled=True):
+    factory, _ = db or _db_factory()
+    ctx = SimpleNamespace(
+        session_id=1,
+        portfolios=portfolios or [],
+        db_session_factory=factory,
+        dispatcher=None,
+        code_period_count={},
+        clock=lambda: _NOW,
+        stop_requested=lambda: False,
+    )
+    calendar = SimpleNamespace(
+        is_trading_day=lambda d: True,
+        is_half_day=lambda d: False,
+    )
+    return DailyCloser(
+        ctx=ctx,
+        market_data=SimpleNamespace(),
+        breaker=None,
+        orders=None,
+        on_bar=on_bar or (lambda *a, **k: None),
+        calendar_provider=lambda: calendar,
+        emit=lambda *a, **k: None,
+        set_bridge_offline=lambda: None,
+        advance_close_enabled=enabled,
+        advance_close_time="14:52",
+    )
+
+
+def _today_bars():
+    return {c: [_d1("20260805000000")] for c in _CODES}
+
+
+# ---------------- P1：跳过 code 留档 + 15:05 只补跑这些 code ----------------
+
+def test_skipped_code_recorded_and_only_that_code_is_supplemented():
+    calls = []
+    portfolio = SimpleNamespace(portfolio_id=1, on_bar=lambda *a, **k: None)
+    closer = _closer(on_bar=lambda pf, bar, **kw: calls.append(bar),
+                     portfolios=[portfolio])
+    closer._fetch_1d_bars = _today_bars
+    closer._advance_close_prices = lambda codes, today: (
+        {"600000.SH": 9.10, "000001.SZ": 8.80}, {}, {})
+    # 000001 执行价双缺 → 本轮跳过；600000 正常成交
+    closer._advance_exec_prices = lambda codes, today, hhmm: (
+        {"600000.SH": 9.05}, False, ["000001.SZ"], {})
+
+    closer.maybe_advance_daily_close(_NOW)
+
+    assert closer._advance_done(_TODAY) is True
+    assert closer._advance_skipped_codes(_TODAY) == {"000001.SZ"}
+    assert len(calls) == 1 and set(calls[0].stocks) == {"600000.SH"}
+
+    # 15:05 补齐：只驱动被跳过的 code，已成交的 600000 不再重复
+    calls.clear()
+    bars = _today_bars()
+    stocks = {c: {"open": 9.0, "high": 9.2, "low": 8.9, "close": 9.1,
+                  "volume": 1000} for c in _CODES}
+    closer._supplement_after_advance(_TODAY, datetime(2026, 8, 5), stocks, bars)
+
+    assert len(calls) == 1
+    assert set(calls[0].stocks) == {"000001.SZ"}
+    assert calls[0].post_close is True        # 收盘后 → 次日开盘执行
+    # 已补跑成功 → 当日不重复
+    closer._supplement_after_advance(_TODAY, datetime(2026, 8, 5), stocks, bars)
+    assert len(calls) == 1
+
+
+def test_all_codes_skipped_keeps_done_unset_for_full_round():
+    """全部 code 执行价缺失 → 不落 done（15:05 整轮补跑），不产生跳过留档。"""
+    calls = []
+    closer = _closer(on_bar=lambda pf, bar, **kw: calls.append(bar))
+    closer._fetch_1d_bars = _today_bars
+    closer._advance_close_prices = lambda codes, today: (
+        {"600000.SH": 9.10, "000001.SZ": 8.80}, {}, {})
+    closer._advance_exec_prices = lambda codes, today, hhmm: (
+        {}, False, list(_CODES), {})
+
+    closer.maybe_advance_daily_close(_NOW)
+
+    assert closer._advance_done(_TODAY) is False
+    assert closer._advance_skipped_codes(_TODAY) == set()
+    assert calls == []
+
+
+# ---------------- P2：15:05 补写日线风控 preliminary 留档 ----------------
+
+def test_supplement_writes_preliminary_risk_only():
+    seen = []
+    portfolio = SimpleNamespace(
+        portfolio_id=2,
+        on_bar=lambda bar, period=None, risk_only=False: seen.append(
+            (period, risk_only, bar.risk_judgement, bar.post_close)),
+    )
+    calls = []
+    closer = _closer(on_bar=lambda pf, bar, **kw: calls.append(bar),
+                     portfolios=[portfolio])
+    stocks = {c: {"open": 9.0, "high": 9.2, "low": 8.9, "close": 9.1,
+                  "volume": 1000} for c in _CODES}
+
+    closer._supplement_after_advance(_TODAY, datetime(2026, 8, 5), stocks,
+                                     _today_bars())
+
+    assert seen == [("1d", True, "preliminary", True)]
+    assert calls == []          # 无跳过 code → 不额外驱动信号
+
+
+# ---------------- P3：alert 模式勾选 → 落 advance_close_ignored 事件 ----------------
+
+def _engine_stub(factory, mode):
+    from core.engine.live_engine import LiveEngine
+    eng = LiveEngine.__new__(LiveEngine)
+    eng.ctx = SimpleNamespace(session_id=1)      # session_id 是读 ctx 的 property
+    eng._advance_close_enabled_cfg = True
+    eng.execution_mode = mode
+    eng._advance_ignored_notified_date = None
+    eng._db_session_factory = factory
+    eng.emitted = []
+    eng._emit = lambda t, p: eng.emitted.append((t, p))
+    return eng
+
+
+def _ignored_events(factory):
+    from core.models import LiveDecisionEvent
+    db = factory()
+    try:
+        return (db.query(LiveDecisionEvent)
+                .filter(LiveDecisionEvent.gate == "advance_close_ignored")
+                .all())
+    finally:
+        db.close()
+
+
+def test_alert_mode_checked_emits_ignored_event_once_per_day():
+    factory, _ = _db_factory()
+    eng = _engine_stub(factory, "alert")
+
+    eng._maybe_notify_advance_ignored(datetime(2026, 8, 5, 14, 52))
+    eng._maybe_notify_advance_ignored(datetime(2026, 8, 5, 14, 53))
+
+    rows = _ignored_events(factory)
+    assert len(rows) == 1
+    assert "alert" in rows[0].message
+    assert eng.emitted and eng.emitted[0][0] == "risk"
+    assert eng.emitted[0][1]["gate"] == "advance_close_ignored"
+
+
+def test_auto_mode_does_not_emit_ignored_event():
+    factory, _ = _db_factory()
+    eng = _engine_stub(factory, "auto")
+
+    eng._maybe_notify_advance_ignored(datetime(2026, 8, 5, 14, 52))
+
+    assert _ignored_events(factory) == []
+    assert eng.emitted == []

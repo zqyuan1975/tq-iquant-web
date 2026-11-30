@@ -43,18 +43,23 @@ import {
   type LiveSessionChannelHealth, type LiveChannelGuard, type LiveOcrStatus,
   recoverLiveBreaker, getLiveChannel, testLiveChannel, sendUserBlock, getFormulas, getWatchdogStatus,
   getLiveAccountPreview, resetLiveBaseline,
-  getLiveParamsDrift, getLiveCashFlows, createLiveCashFlow,
+  getLiveParamsDrift, getLiveCashFlows, createLiveCashFlow, reverseLiveCashFlow,
+  getLiveStopAudits, getLiveReconciliationReports, generateLiveReconciliationReport,
+  getLivePortfolioDaily,
   getTheoryVsLive, getBacktestRecords, listPairingPlans,
   type TheoryVsLiveResult, type BacktestRecordItem, type PairingPlanSummary,
   type CapitalInheritanceReport,
   type PortfolioItem, type LiveSessionItem,
   type LiveChannelInfo, type LiveChannelEngine, type LiveEngineKey, type LiveExecutionMode, type LiveSignalItem,
   type FormulaItem, type WatchdogAlarm, type ParamsDrift, type LiveCashFlowList, type LiveCashFlowType,
+  type LiveCashFlowItem, type LiveStopAuditItem,
+  type LiveReconciliationReportItem, type LivePortfolioDailyItem,
 } from '../api'
 import PageHeader from '../components/PageHeader.vue'
 import ApprovalPanel from '../components/ApprovalPanel.vue'
 import MinuteObservability from '../components/MinuteObservability.vue'
 import { deriveBlockCode } from '../utils/blockCode'
+import ExternalSignalPanel from '../components/ExternalSignalPanel.vue'
 
 const sessions = ref<LiveSessionItem[]>([])
 const loading = ref(true)
@@ -394,6 +399,24 @@ const positions = ref<PositionRow[]>([])
 // 误读为组合净值的一部分。
 const poolPositions = computed(() => positions.value.filter((p) => p.out_of_pool !== true))
 const outOfPoolPositions = computed(() => positions.value.filter((p) => p.out_of_pool === true))
+// 名额口径解释（2026-11-30）：平台仓 = 平台自己买入且未平掉的持仓（platform_quantity>0，
+// 槽位闸唯一口径）；账户全仓 = 柜台快照里 quantity>0 的代码数（含原有/手工仓）。
+// 名额满但账户空仓时，这两个数字并排就能说明 actual 是「已占名额」而非持仓数。
+const platformHeldCount = computed(() => new Set(
+  poolPositions.value
+    .filter((p) => Number(p.platform_quantity || 0) > 0)
+    .map((p) => p.stock_code),
+).size)
+const counterHeldCount = computed(() => {
+  const sid = watchedSessionId.value
+  const rows = sid ? (accountSnapshots.value[sid]?.positions || []) : []
+  return new Set(
+    (rows as Array<{ stock_code?: string; quantity?: number }>)
+      .filter((r) => Number(r.quantity || 0) > 0)
+      .map((r) => r.stock_code)
+      .filter(Boolean),
+  ).size
+})
 const orders = ref<OrderRow[]>([])
 // G1：待放行的顺延委托（运行中人工放行/放弃；DB 权威 + 内存可达性）
 const deferredOrders = ref<LiveDeferredOrderItem[]>([])
@@ -500,13 +523,13 @@ function snapshotHint(engine: string | null | undefined): string {
   }
   return '后台每 60s 采集一次，无需打开下单窗口'
 }
-type WbTab = 'positions' | 'orders' | 'approvals' | 'trades' | 'decisions' | 'signals' | 'gate' | 'diffs' | 'pending' | 'manual' | 'risk'
+type WbTab = 'positions' | 'orders' | 'approvals' | 'trades' | 'decisions' | 'signals' | 'gate' | 'diffs' | 'pending' | 'manual' | 'risk' | 'reports' | 'netvalue' | 'extsignal'
 const wbTab = ref<WbTab>('positions')
 let initialTabFromQuery = false
 const TAB_LABEL: Record<WbTab, string> = {
   positions: '持仓', orders: '委托', approvals: '待审批', trades: '成交', decisions: '决策/拦截',
   signals: '预警信号', gate: '门控快照', diffs: '差异核销', pending: '待生效', manual: '人工操作',
-  risk: '桥/风控',
+  risk: '桥/风控', reports: '对账日报', netvalue: '净值曲线', extsignal: '外部信号单',
 }
 
 import { listPendingChanges, discardPendingChange,
@@ -704,6 +727,8 @@ if (tab === 'pending') loadPendingChanges()
   if (tab === 'diffs') void loadDiffs()
   if (tab === 'manual') void loadManualActions()
   if (tab === 'risk') { void loadBridge(); void loadChannelHealth(); void loadRisk() }
+  if (tab === 'reports') void loadReports()
+  if (tab === 'netvalue') void loadPortfolioDaily()
 }
 
 // ---- E2：每日市场门控快照（每组合每日一条，工作台回看门控判定依据）----
@@ -746,7 +771,12 @@ function signalTypeLabel(t: string): string {
   return SIGNAL_TYPE_LABEL[t] || t
 }
 const ALERT_STATUS_LABEL: Record<string, string> = {
-  sent: '已发送', failed: '发送失败', skipped: '已跳过',
+  sent: '已发送',
+  failed: '发送失败',
+  skipped: '已跳过',
+  // TQ 收盘保护窗（14:55–15:10）内 send_warn 被闸拒绝：可重试的暂缓态，
+  // 窗口结束（15:10）后引擎自动补推，不是发送失败。
+  blocked_window: '保护窗暂缓（15:10 后恢复）',
 }
 function alertStatusLabel(s: string | null): string {
   if (!s) return '—'
@@ -755,6 +785,24 @@ function alertStatusLabel(s: string | null): string {
 function alertStatusClass(s: string | null): string {
   if (s === 'sent') return 'badge-green'
   if (s === 'failed') return 'badge-red'
+  if (s === 'blocked_window') return 'badge-orange'
+  return 'badge-gray'
+}
+// 信号自身状态（与「预警推送」分开显示：暂缓既不是失败也不是已推送）
+const SIGNAL_STATUS_LABEL: Record<string, string> = {
+  new: '待推送',
+  alerted: '已推送',
+  failed: '推送失败',
+  blocked_window: '保护窗暂缓',
+}
+function signalStatusLabel(s: string | null | undefined): string {
+  if (!s) return '—'
+  return SIGNAL_STATUS_LABEL[s] || s
+}
+function signalStatusClass(s: string | null | undefined): string {
+  if (s === 'alerted') return 'badge-green'
+  if (s === 'failed') return 'badge-red'
+  if (s === 'blocked_window') return 'badge-orange'
   return 'badge-gray'
 }
 function fmtTime(t: string | null): string {
@@ -1351,7 +1399,7 @@ async function load() {
     const q = new URLSearchParams(window.location.search).get('tab')
     const validTabs: WbTab[] = ['positions', 'decisions', 'orders',
                                'approvals', 'trades', 'gate', 'signals', 'diffs',
-                               'manual', 'risk']
+                               'manual', 'risk', 'reports', 'netvalue']
     if (q && (validTabs as string[]).includes(q)) {
       wbTab.value = q as WbTab
       if (q === 'decisions') void reloadDecisions()
@@ -1359,6 +1407,8 @@ async function load() {
       if (q === 'diffs') void loadDiffs()
       if (q === 'manual') void loadManualActions()
       if (q === 'risk') { void loadBridge(); void loadChannelHealth(); void loadRisk() }
+      if (q === 'reports') void loadReports()
+      if (q === 'netvalue') void loadPortfolioDaily()
     }
   }
   runningEngine.value = (target?.engine as LiveEngineKey) || null
@@ -1665,6 +1715,206 @@ function netInflowOf(pid: number): string {
   const row = cashFlows.value?.net_inflow?.find((x) => x.portfolio_id === pid)
   return row ? formatMoney2(Number(row.net_inflow)) : '—'
 }
+
+// ---- C2 现金流红冲（2026-11-30 前端接通）：二次确认 + 强制原因留痕 ----
+// 后端不做物理删除：冲正＝反向补一笔同类型流水并作废原行（Σamount 归零），
+// 原因写入红冲行备注；同一笔只能冲一次，红冲行本身不可再冲。
+const reverseTarget = ref<LiveCashFlowItem | null>(null)
+const reverseReason = ref('')
+const reverseBusy = ref(false)
+const reverseError = ref('')
+
+function openReverse(f: LiveCashFlowItem) {
+  reverseTarget.value = f
+  reverseReason.value = ''
+  reverseError.value = ''
+}
+
+function closeReverse() {
+  reverseTarget.value = null
+  reverseReason.value = ''
+  reverseError.value = ''
+}
+
+async function submitReverse() {
+  const target = reverseTarget.value
+  const sid = cashFlowModal.value?.session.id
+  if (!target || sid === undefined) return
+  const reason = reverseReason.value.trim()
+  if (!reason) {
+    reverseError.value = '必须填写冲正原因（会写入红冲行备注，作为审计留痕）'
+    return
+  }
+  reverseBusy.value = true
+  reverseError.value = ''
+  try {
+    await reverseLiveCashFlow(sid, target.id, reason)
+    closeReverse()
+    await loadCashFlows(sid)
+  } catch (e: any) {
+    reverseError.value = e?.response?.data?.message || e?.message || '冲正失败'
+  } finally {
+    reverseBusy.value = false
+  }
+}
+
+/** 台账行状态：已作废（被红冲）/红冲行/正常；只有正常行可冲正。 */
+function cashFlowStatus(f: LiveCashFlowItem): { text: string; cls: string } {
+  if (f.reversed_by_id || f.voided) return { text: '已作废', cls: 'badge-gray' }
+  if (f.reversal_of_id) return { text: '红冲行', cls: 'badge-orange' }
+  return { text: '正常', cls: 'badge-green' }
+}
+
+function canReverse(f: LiveCashFlowItem): boolean {
+  return !f.voided && !f.reversed_by_id && !f.reversal_of_id
+}
+
+// ---- 停止审计（logs/stop_audit.jsonl 查询入口）：谁 / 何时 / 原因 ----
+const stopAuditModal = ref<{ session: LiveSessionItem } | null>(null)
+const stopAudits = ref<LiveStopAuditItem[]>([])
+const stopAuditPath = ref('')
+const stopAuditLoading = ref(false)
+const stopAuditError = ref('')
+
+async function openStopAudits(s: LiveSessionItem) {
+  stopAuditModal.value = { session: s }
+  stopAudits.value = []
+  stopAuditPath.value = ''
+  stopAuditError.value = ''
+  void loadStopAudits(s.id)
+}
+
+async function loadStopAudits(sessionId: number) {
+  stopAuditLoading.value = true
+  stopAuditError.value = ''
+  try {
+    const d = await getLiveStopAudits(sessionId, 100)
+    if (stopAuditModal.value?.session.id !== sessionId) return
+    stopAudits.value = d?.items || []
+    stopAuditPath.value = d?.path || ''
+  } catch (e: any) {
+    stopAuditError.value = e?.response?.data?.message || e?.message || '停止审计加载失败'
+  } finally {
+    stopAuditLoading.value = false
+  }
+}
+
+function closeStopAudits() {
+  stopAuditModal.value = null
+  stopAudits.value = []
+  stopAuditPath.value = ''
+  stopAuditError.value = ''
+}
+
+/** 停止审计 ↔ 关键事件检索联动：按会话 + 审计当日落到同一批决策事件。 */
+function stopAuditEventUrl(a: LiveStopAuditItem): string {
+  const day = (a.ts || '').slice(0, 10)
+  const q = new URLSearchParams({ session_id: String(a.session_id) })
+  if (day) { q.set('start', day); q.set('end', day) }
+  return `/events?${q.toString()}`
+}
+
+function stopAuditResultBadge(a: LiveStopAuditItem): string {
+  return a.result === 'success' ? 'badge-green' : 'badge-red'
+}
+
+// ---- C4 每日对账日报：列表 + 立即生成（需运行中）----
+// 日报/净值属于「历史可回看」数据：无运行中会话时回退到列表首个会话，
+// 停止后仍可查看，不必等重新启动。
+const wbTargetSessionId = computed<number | null>(
+  () => watchedSessionId.value ?? sessions.value[0]?.id ?? null,
+)
+const reports = ref<LiveReconciliationReportItem[]>([])
+const reportsLoading = ref(false)
+const reportsGenerating = ref(false)
+const reportsError = ref('')
+const reportsNotice = ref('')
+
+async function loadReports() {
+  const id = wbTargetSessionId.value
+  if (id === null) return
+  reportsLoading.value = true
+  reportsError.value = ''
+  try {
+    const rows = await getLiveReconciliationReports(id, 30)
+    if (wbTargetSessionId.value !== id) return
+    reports.value = rows || []
+  } catch (e: any) {
+    reportsError.value = e?.response?.data?.message || e?.message || '日报加载失败'
+  } finally {
+    reportsLoading.value = false
+  }
+}
+
+async function generateReport() {
+  const id = wbTargetSessionId.value
+  if (id === null) return
+  reportsGenerating.value = true
+  reportsError.value = ''
+  reportsNotice.value = ''
+  try {
+    const row = await generateLiveReconciliationReport(id)
+    reportsNotice.value = `已生成 ${row?.report_date || '当日'} 对账日报`
+    await loadReports()
+  } catch (e: any) {
+    reportsError.value = e?.response?.data?.message || e?.message || '生成失败'
+  } finally {
+    reportsGenerating.value = false
+  }
+}
+
+// ---- A3 组合资金日序列：净值曲线（按日汇总各组合总资产）----
+const portfolioDaily = ref<LivePortfolioDailyItem[]>([])
+const portfolioDailyLoading = ref(false)
+const portfolioDailyDays = ref(30)
+const portfolioDailyError = ref('')
+
+async function loadPortfolioDaily() {
+  const id = wbTargetSessionId.value
+  if (id === null) return
+  portfolioDailyLoading.value = true
+  portfolioDailyError.value = ''
+  try {
+    const rows = await getLivePortfolioDaily(id, portfolioDailyDays.value)
+    if (wbTargetSessionId.value !== id) return
+    portfolioDaily.value = rows || []
+  } catch (e: any) {
+    portfolioDailyError.value = e?.response?.data?.message || e?.message || '净值序列加载失败'
+  } finally {
+    portfolioDailyLoading.value = false
+  }
+}
+
+/** 按日汇总全部组合的总资产（升序），供 SVG 曲线使用。 */
+const equitySeries = computed(() => {
+  const byDay = new Map<string, number>()
+  for (const r of portfolioDaily.value) {
+    if (r.total_value === null || r.total_value === undefined) continue
+    byDay.set(r.trade_date, (byDay.get(r.trade_date) || 0) + Number(r.total_value))
+  }
+  return Array.from(byDay.entries())
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
+    .map(([date, value]) => ({ date, value }))
+})
+
+/** SVG 折线几何（无图表库依赖；首尾等距铺满 600×160 视口）。 */
+const equityChart = computed(() => {
+  const rows = equitySeries.value
+  if (rows.length === 0) return null
+  const W = 600
+  const H = 160
+  const values = rows.map((r) => r.value)
+  const min = Math.min(...values)
+  const max = Math.max(...values)
+  const span = max - min || 1
+  const pts = rows.map((r, i) => {
+    const x = rows.length === 1 ? W / 2 : (i / (rows.length - 1)) * W
+    const y = H - ((r.value - min) / span) * (H - 16) - 8
+    return { x, y, ...r }
+  })
+  const points = pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')
+  return { width: W, height: H, points, min, max, pts }
+})
 
 async function stopSession(id: number) {
   // 二次确认（2026-11-20）：停止按钮紧挨会话行、一点就停，且停止会跳过当日日终，
@@ -1985,6 +2235,12 @@ const manualForm = ref({
 })
 const manualBusy = ref(false)
 const manualError = ref('')
+// 补录成交（2026-11-30）：auto 会话也可入账，但必须二次确认；买入超现金需显式允许透支
+const manualAllowOverdraft = ref(false)
+const watchedSessionMode = computed(() => {
+  const s = sessions.value.find((x) => x.id === watchedSessionId.value)
+  return String(s?.execution_mode || '').toLowerCase()
+})
 const manualRows = ref<ManualActionRow[]>([])
 const manualLoading = ref(false)
 
@@ -2005,6 +2261,7 @@ function resetManualForm() {
     flow_date: '', note: '',
   }
   manualError.value = ''
+  manualAllowOverdraft.value = false
 }
 
 /** 提交前按动作分别校验（金额/数量/代码），再做一次确认，避免误写真实账本。 */
@@ -2045,11 +2302,24 @@ async function submitManual() {
         ...(f.note ? { note: f.note } : {}),
       })
     } else if (manualKind.value === 'trade') {
+      if (f.commission === '' || !Number.isFinite(Number(f.commission)) || Number(f.commission) < 0) {
+        manualError.value = '手续费必填：请按柜台实际手续费填写（无手续费填 0）；不填会让现金差异进对账'
+        return
+      }
+      if (watchedSessionMode.value === 'auto') {
+        confirmText += '\n注意：auto 会话补录会直接写实盘账本、占 max_positions 名额，并让策略'
+          + '认定该票已持有；它只记账、不走柜台、不做买入闸门检查。'
+      }
+      if (f.trade_type === 'BUY' && manualAllowOverdraft.value) {
+        confirmText += '\n已勾选「允许透支」：虚拟可用现金不足时仍会入账，差额落 cash_diff 事件并进对账。'
+      }
       run = () => submitManualTrade(id, {
         portfolio_strategy_id: pid, stock_code: code, trade_type: f.trade_type, quantity: qty,
         ...(price !== undefined ? { price } : {}),
         ...(f.strategy_id ? { strategy_id: Number(f.strategy_id) } : {}),
-        ...(f.commission !== '' ? { commission: Number(f.commission) } : {}),
+        commission: Number(f.commission),
+        ...(watchedSessionMode.value === 'auto' ? { confirm: true } : {}),
+        ...(f.trade_type === 'BUY' && manualAllowOverdraft.value ? { allow_overdraft: true } : {}),
         ...(f.note ? { note: f.note } : {}),
       })
     } else {
@@ -2914,6 +3184,10 @@ onUnmounted(() => {
                   title="通道级守护：检查客户端/桥、运行态引擎、备用通道与待生效配置"
                 >通道守护</button>
                 <button
+                  @click="openStopAudits(s)" class="btn btn-sm" data-test="stop-audit-open"
+                  title="停止请求审计留痕（谁/何时/原因），可按该次停止日期跳到关键事件检索"
+                >停止审计</button>
+                <button
                   v-if="(s.split_remainder_count || 0) > 0"
                   @click="openSplitRemainders(s)" class="btn btn-sm" data-test="split-reorder-open"
                   title="停止时丢失的拆单子单剩余量；需会话运行中才能补发"
@@ -3111,14 +3385,26 @@ onUnmounted(() => {
 
     <!-- 持仓（序号 + 组合/子策略归属，同票多子策略分多行；来源分级：策略/原有持仓） -->
     <div v-if="wbTab === 'positions'" class="table-wrap">
+      <p class="opt-desc-text" data-test="slot-metric-hint" style="margin:0 0 8px">
+        <strong>名额口径</strong>：平台仓 <b>{{ platformHeldCount }}</b> / 上限
+        <code>max_positions</code>（按各组合策略分别判定；账户全仓
+        <b>{{ counterHeldCount }}</b>，不占名额）。
+        占名额 = 「平台买入成交过的持仓 + 本 bar 已排队/在途买单」，账户原有/手工导入仓
+        （含池外）不占名额。因此空账户上单轮信号超过上限时会出现「10 进 8 拦」——
+        决策事件里的 <code>actual</code> 是<b>已占名额</b>，不是持仓数。
+      </p>
       <table>
-        <thead><tr><th>序号</th><th>组合策略</th><th>子策略</th><th>代码</th><th>数量</th><th>成本价</th><th>市值</th><th>峰值</th><th>峰值日期</th><th>峰值来源</th><th>来源</th><th>代卖授权</th></tr></thead>
+        <thead><tr><th>序号</th><th>组合策略</th><th>子策略</th><th>代码</th><th>数量</th><th>平台仓/全仓</th><th>成本价</th><th>市值</th><th>峰值</th><th>峰值日期</th><th>峰值来源</th><th>来源</th><th>代卖授权</th></tr></thead>
         <tbody>
           <tr v-for="(p, i) in poolPositions" :key="positionRowKey(p)">
             <td style="color:var(--ink-soft)">{{ i + 1 }}</td>
             <td>{{ p.portfolio_id !== null && p.portfolio_id !== undefined ? portfolioName(p.portfolio_id) : '—' }}</td>
             <td>{{ strategyName(p.portfolio_id, p.strategy_id) }}</td>
-            <td>{{ p.stock_code }}</td><td>{{ p.quantity }}</td><td>{{ fmtCost(p.avg_cost) }}</td><td>{{ fmtMoney(p.market_value) }}</td>
+            <td>{{ p.stock_code }}</td><td>{{ p.quantity }}</td>
+            <td :title="'占 max_positions 名额的是「平台仓」部分（平台自己买入且未平掉的股数）；账户原有/手工导入仓不占名额'">
+              {{ p.platform_quantity ?? '—' }} / {{ p.quantity }}
+            </td>
+            <td>{{ fmtCost(p.avg_cost) }}</td><td>{{ fmtMoney(p.market_value) }}</td>
             <td>{{ p.highest_price ? fmtCost(p.highest_price) : '—' }}</td>
             <td>{{ p.peak_bar_time ? String(p.peak_bar_time).replace('T', ' ').slice(0, 16) : '—' }}</td>
             <td>
@@ -3513,6 +3799,113 @@ onUnmounted(() => {
       </div>
     </div>
 
+    <!-- C4 每日对账日报：列表 + 立即生成（需运行中：以柜台快照为准） -->
+    <div v-if="wbTab === 'reports'" class="table-wrap" data-test="reports-panel">
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+        <button class="btn btn-sm" :disabled="reportsLoading" data-test="reports-reload"
+                @click="loadReports">{{ reportsLoading ? '加载中…' : '↻ 刷新日报' }}</button>
+        <button class="btn btn-sm btn-primary" :disabled="reportsGenerating"
+                data-test="reports-generate" @click="generateReport">
+          {{ reportsGenerating ? '生成中…' : '生成当日日报' }}
+        </button>
+        <span style="font-size:12px;color:var(--ink-soft)">
+          目标会话 #{{ wbTargetSessionId ?? '—' }}：日报＝柜台快照与虚拟账本同源比对（持仓/现金/净值偏差）；
+          同一会话同一日覆盖更新，重复生成安全。
+        </span>
+      </div>
+      <p v-if="reportsNotice" style="margin:0 0 8px;font-size:12px;color:var(--ink-soft)" data-test="reports-notice">
+        {{ reportsNotice }}
+      </p>
+      <p v-if="reportsError" class="form-error" data-test="reports-error">{{ reportsError }}</p>
+      <table v-if="reports.length">
+        <thead><tr>
+          <th>报告日</th><th>引擎</th><th>持仓（匹配/差异）</th><th>现金期望</th><th>现金实际</th>
+          <th>现金差</th><th>净值偏差</th><th>委托/成交</th><th>更新时间</th>
+        </tr></thead>
+        <tbody>
+          <tr v-for="r in reports" :key="r.id" :data-test="`report-row-${r.id}`">
+            <td>{{ r.report_date || '—' }}</td>
+            <td>{{ r.engine || '—' }}</td>
+            <td>
+              {{ r.positions_total ?? '—' }}
+              <span style="color:var(--ink-soft)">（{{ r.positions_matched ?? '—' }}/{{ r.positions_diff ?? '—' }}）</span>
+            </td>
+            <td>{{ r.cash_expected !== null ? formatMoney2(Number(r.cash_expected)) : '—' }}</td>
+            <td>{{ r.cash_actual !== null ? formatMoney2(Number(r.cash_actual)) : '—' }}</td>
+            <td :style="Number(r.cash_diff || 0) !== 0 ? 'color:var(--red)' : ''">
+              {{ r.cash_diff !== null ? formatMoney2(Number(r.cash_diff)) : '—' }}
+            </td>
+            <td>{{ r.equity_deviation_pct !== null ? `${Number(r.equity_deviation_pct).toFixed(2)}%` : '—' }}</td>
+            <td>{{ r.order_count ?? '—' }} / {{ r.trade_count ?? '—' }}</td>
+            <td>{{ r.updated_at || r.created_at || '—' }}</td>
+          </tr>
+        </tbody>
+      </table>
+      <div v-else-if="!reportsLoading" class="empty-state">
+        <p>暂无对账日报：可在会话运行中点「生成当日日报」，或等日终自动落库（最近 30 天）。</p>
+      </div>
+    </div>
+
+    <!-- A3 组合日净值：日终 14:30 落库的组合资金日序列 + 合计净值曲线 -->
+    <div v-if="wbTab === 'netvalue'" data-test="netvalue-panel">
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
+        <select v-model.number="portfolioDailyDays" class="field-select" style="width:auto"
+                data-test="netvalue-days" @change="loadPortfolioDaily">
+          <option :value="7">近 7 天</option>
+          <option :value="30">近 30 天</option>
+          <option :value="90">近 90 天</option>
+          <option :value="365">近 1 年</option>
+        </select>
+        <button class="btn btn-sm" :disabled="portfolioDailyLoading" data-test="netvalue-reload"
+                @click="loadPortfolioDaily">{{ portfolioDailyLoading ? '加载中…' : '↻ 刷新净值' }}</button>
+        <span style="font-size:12px;color:var(--ink-soft)">
+          目标会话 #{{ wbTargetSessionId ?? '—' }}：日终 14:30 估值落库（每组合每日一条）；曲线为各组合总资产按日汇总。
+        </span>
+      </div>
+      <p v-if="portfolioDailyError" class="form-error" data-test="netvalue-error">{{ portfolioDailyError }}</p>
+      <div v-if="equityChart" class="card" style="padding:10px 12px;margin-bottom:12px" data-test="netvalue-chart">
+        <div style="display:flex;justify-content:space-between;font-size:12px;color:var(--ink-soft)">
+          <span>组合合计总资产（{{ equitySeries.length }} 个交易日）</span>
+          <span>最新 {{ formatMoney2(equitySeries[equitySeries.length - 1]?.value ?? 0) }} 元</span>
+        </div>
+        <svg :viewBox="`0 0 ${equityChart.width} ${equityChart.height}`"
+             style="width:100%;height:180px;display:block"
+             role="img" aria-label="组合合计总资产曲线">
+          <polyline :points="equityChart.points" fill="none"
+                    stroke="var(--accent,#3b82f6)" stroke-width="1.8" />
+        </svg>
+        <div style="display:flex;justify-content:space-between;font-size:11px;color:var(--ink-faint)">
+          <span>{{ equitySeries[0]?.date }}</span>
+          <span>最高 {{ formatMoney2(equityChart.max) }} / 最低 {{ formatMoney2(equityChart.min) }}</span>
+          <span>{{ equitySeries[equitySeries.length - 1]?.date }}</span>
+        </div>
+      </div>
+      <div v-else-if="!portfolioDailyLoading" class="empty-state">
+        <p>暂无组合日净值：日终 14:30 估值落库后显示（所选区间内没有记录）。</p>
+      </div>
+      <div v-if="portfolioDaily.length" class="table-wrap">
+        <table>
+          <thead><tr>
+            <th>日期</th><th>组合</th><th>现金</th><th>市值</th><th>总资产</th>
+            <th>风控口径市值</th><th>仓位权重</th><th>持仓数</th>
+          </tr></thead>
+          <tbody>
+            <tr v-for="r in portfolioDaily" :key="`${r.trade_date}-${r.portfolio_strategy_id}`"
+                :data-test="`netvalue-row-${r.trade_date}-${r.portfolio_strategy_id}`">
+              <td>{{ r.trade_date }}</td>
+              <td>{{ portfolioName(r.portfolio_strategy_id) }}</td>
+              <td>{{ r.cash !== null ? formatMoney2(r.cash) : '—' }}</td>
+              <td>{{ r.market_value !== null ? formatMoney2(r.market_value) : '—' }}</td>
+              <td>{{ r.total_value !== null ? formatMoney2(r.total_value) : '—' }}</td>
+              <td>{{ r.risk_value !== null ? formatMoney2(r.risk_value) : '—' }}</td>
+              <td>{{ r.weight !== null ? `${(Number(r.weight) * 100).toFixed(1)}%` : '—' }}</td>
+              <td>{{ r.position_count ?? '—' }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+    </div>
+
     <!-- C1 差异核销：虚拟持仓 vs 柜台实际对账差异；accept/忽略/标记均二次确认 -->
     <div v-if="wbTab === 'diffs'" class="table-wrap" data-test="diffs-panel">
       <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
@@ -3692,8 +4085,11 @@ onUnmounted(() => {
         目标会话：<b>{{ watchedSessionId === null ? '未聚焦' : '#' + watchedSessionId }}</b>
         （先到「持仓」页签切到运行中会话）。
         补单走与策略单完全相同的提交链（闸门/资金/T+1 生效，仅 execution_mode=manual 可用）；
-        补录成交是「柜台已成交」的事后入账（不经桥、不做闸门检查）；
-        人工平仓按虚拟持仓全额卖出；现金改账登记外部现金流（入金正数 / 出金负数）。
+        补录成交是「柜台已成交」的事后入账（不经桥、不做闸门检查），<b>manual 与 auto 会话都可用</b>：
+        auto 需二次确认，且只记账、不走柜台、<b>会占 max_positions 名额并让策略认定该票已持有</b>；
+        <b>手续费必填</b>（无手续费请填 0，不填会让现金差异进对账），买入按虚拟可用现金校验，
+        超出需显式勾选「允许透支」并落 cash_diff 事件；
+        人工平仓按虚拟持仓全额卖出（platform_only 下平台仓为 0 时需先在持仓行授权代卖）；现金改账登记外部现金流（入金正数 / 出金负数）。
       </p>
       <div class="card" style="padding:12px;margin-bottom:12px">
         <div style="display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-bottom:10px">
@@ -3755,8 +4151,14 @@ onUnmounted(() => {
               <input v-model="manualForm.quantity" type="number" min="1">
             </label>
             <label v-if="manualKind === 'trade'" class="field">
-              <span>手续费（可选）</span>
-              <input v-model="manualForm.commission" type="number" step="0.01">
+              <span>手续费（必填，无则填 0）</span>
+              <input v-model="manualForm.commission" type="number" step="0.01" min="0"
+                     placeholder="不填会进现金差异对账">
+            </label>
+            <label v-if="manualKind === 'trade' && manualForm.trade_type === 'BUY'"
+                   class="field" style="grid-column:1/-1;display:flex;gap:8px;align-items:center">
+              <input v-model="manualAllowOverdraft" type="checkbox" />
+              <span>允许透支（虚拟可用现金不足时仍入账；差额落 cash_diff 事件并进对账）</span>
             </label>
           </template>
           <label class="field" style="grid-column:1/-1">
@@ -3859,7 +4261,7 @@ onUnmounted(() => {
         <thead><tr>
           <th>bar 时间</th><th>组合/策略</th><th>代码</th><th>公式</th><th>信号</th>
           <th>类型</th><th>触发值</th><th>价格</th>
-          <th>预警推送</th><th>推送时间</th><th>错误</th>
+          <th>信号状态</th><th>预警推送</th><th>推送时间</th><th>错误</th>
         </tr></thead>
         <tbody>
           <tr v-for="s in signals" :key="s.id">
@@ -3874,18 +4276,32 @@ onUnmounted(() => {
             <td>{{ s.trigger_value }}</td>
             <td>{{ s.price ?? '—' }}</td>
             <td>
+              <span class="badge" :class="signalStatusClass(s.status)"
+                :title="s.status === 'blocked_window'
+                  ? 'TQ 收盘保护窗（14:55–15:10）内暂缓推送，15:10 后自动补推' : ''"
+              >{{ signalStatusLabel(s.status) }}</span>
+            </td>
+            <td>
               <span class="badge" :class="alertStatusClass(s.alert_status)"
                 :title="s.tdx_run_id ? `tdx_run_id: ${s.tdx_run_id}` : ''"
               >{{ alertStatusLabel(s.alert_status) }}</span>
             </td>
             <td style="color:var(--ink-soft)">{{ fmtTime(s.alerted_at) }}</td>
-            <td style="color:var(--red);font-size:11px;white-space:normal;min-width:120px">{{ s.alert_error || '—' }}</td>
+            <td :style="{ color: s.status === 'blocked_window' ? 'var(--ink-soft)' : 'var(--red)', fontSize: '11px', whiteSpace: 'normal', minWidth: '120px' }">{{ s.alert_error || '—' }}</td>
           </tr>
         </tbody>
       </table>
       <div v-if="signals.length === 0" class="empty-state">
-        <p>暂无预警信号。alert（半自动）模式信号触发后落库并经通达信 send_warn 推送；auto（全自动）模式默认同样推送（审计旁路），信号均落库供本页查看。</p>
+        <p>暂无预警信号。alert（半自动）模式信号触发后落库并经通达信 send_warn 推送；auto（全自动）模式默认同样推送（审计旁路），信号均落库供本页查看。TQ 收盘保护窗（14:55–15:10）内推送被闸拦下时记为「保护窗暂缓」，15:10 后自动补推，不是发送失败。</p>
       </div>
+    </div>
+
+    <!-- 外部信号单：通达信条件预警文件 / 手动粘贴导入（解析预览 + 闸门原因 + 动态 K 线风险） -->
+    <div v-if="wbTab === 'extsignal'">
+      <ExternalSignalPanel
+        :session-id="watchedSessionId != null ? Number(watchedSessionId) : null"
+        :sessions="sessions"
+      />
     </div>
   </div>
 
@@ -4234,16 +4650,21 @@ onUnmounted(() => {
       </p>
       <div class="opt-block">
         <div class="opt-grid">
-          <input v-model="form.advance_close_enabled" type="checkbox" class="opt-check" />
+          <input v-model="form.advance_close_enabled" type="checkbox" class="opt-check"
+                 :disabled="form.execution_mode === 'alert'" />
           <span class="opt-title">14:50 提前收盘价（pre_close_1450，仅日线 1d，当日尾盘报单）</span>
           <div class="opt-desc">
             <b>勾选后是真实下单、当日尾盘即可成交，不是提醒或演练。</b>
+            <span v-if="form.execution_mode === 'alert'" style="color:var(--red)">
+              当前执行模式为「只预警」，本开关不生效（仅 auto/shadow 生效），已勾选的历史会话会在决策事件里显示
+              <code>advance_close_ignored</code>。
+            </span>
             仅 <code>1d</code> 生效；「只进预警、不生成委托」只约束 <code>dynamic</code>（1w/1mon 滚动模式），
             与本档无关。周线/月线策略不受本开关影响。
             <template v-if="form.advance_close_enabled">
               <label class="opt-sub-label">提前收盘价执行时点</label>
               <select v-model="form.advance_close_time">
-                <option value="14:51">14:51（默认）</option>
+                <option value="14:51">14:51（默认；实际轮次不早于 14:52）</option>
                 <option value="14:52">14:52</option>
                 <option value="14:55">14:55</option>
                 <option value="14:57">14:57</option>
@@ -4252,7 +4673,7 @@ onUnmounted(() => {
                 <strong>信号判定维度（三选一，互斥）</strong>：<code>period_close</code>（默认，周期末根收盘后判定：日线 15:05 / 周线本周最后交易日 / 月线本月最后交易日）＜<code>dynamic</code>（1w/1mon 可选，周期内逐日滚动，<b>只进预警、不生成委托</b>）＜本开关 <code>pre_close_1450</code>（仅 1d，14:50 实时价代理收盘价，可当日尾盘报单）。同一策略只能选一个；周线/月线与日线策略各自独立，不互相触发出单。<br />
                 <strong>默认（不勾选 = 关闭，显式 true/false 永远优先）</strong>：1d/1w/1mon 都等周期收盘价落定后（15:05）用完整 bar 算信号，次一交易日开盘执行；14:30 只做日终估值/日亏/熔断恢复，不再产生日线级信号。周线/月线仅在周期最后一个交易日的 15:05 轮次计算。<br />
                 <strong>勾选后（仅 1d 提前）</strong>：14:50 用快照合成 1m bar 的收盘价定信号，<strong>委托价取 14:52 起始 1m bar 的开盘价</strong>（考虑报价时延，取不到回退 14:51 起始 bar 的开盘价并推送 fallback 风控事件；两者都取不到则该股本日不下单），该轮 1d 信号<strong>当日尾盘提交成交</strong>（不受 risk_timing=next_day 的次日顺延）。<strong>周线/月线不受影响</strong>（仍收盘落定 + 次日执行）。<br />
-                <strong>双留档与收盘复核</strong>：14:50 判定时记录判定价与信号方向；15:05 用最终收盘价复核并记录 <code>final_close</code> 与 <code>reversed</code>（信号反转只标记告警，不自动反向/撤单）。14:50 轮次与 15:05 同为 <code>tdx_priority(P0)</code>，避免被收盘保护窗挤掉。数量/资金/仓位仍按 14:50 收盘价计算；成本价以柜台成交回填为准。外部信号文件模式下 1d 信号仍来自文件，本时点只补跑日线风控。仅自动模式、仅实盘；当日只执行一次（重启不重复）；会话须在 14:50 前启动。
+                <strong>双留档与收盘复核</strong>：14:50 判定时记录判定价与信号方向；15:05 用最终收盘价复核并记录 <code>final_close</code> 与 <code>reversed</code>（信号反转只标记告警，不自动反向/撤单）。14:50 轮次与 15:05 同为 <code>tdx_priority(P0)</code>，避免被收盘保护窗挤掉。<strong>补齐（2026-11-30）</strong>：个别 code 若「14:52/14:51 开盘价都取不到 / 日线陈旧」被跳过，15:05 只对这些 code 按收盘价补跑（次日开盘执行），不会因提前轮次已执行而丢掉当日信号；同时 15:05 仍用 <code>risk_only</code> 补写日线风控 <code>preliminary</code> 留档（不产信号、不下单，终审仍在 16:00）。数量/资金/仓位仍按 14:50 收盘价计算；成本价以柜台成交回填为准。外部信号文件模式下 1d 信号仍来自文件，本时点只补跑日线风控。仅 auto/shadow 生效（alert 模式勾选会被忽略并落 <code>advance_close_ignored</code> 事件）；当日只执行一次（重启不重复）；会话须在 14:50 前启动。
               </p>
             </template>
           </div>
@@ -4770,16 +5191,30 @@ onUnmounted(() => {
         </div>
         <table v-if="cashFlows?.flows?.length" class="table">
           <thead>
-            <tr><th>日期</th><th>组合</th><th>类型</th><th>方向</th><th>金额（元）</th><th>备注</th></tr>
+            <tr><th>日期</th><th>组合</th><th>类型</th><th>方向</th><th>金额（元）</th><th>备注</th><th>状态</th><th>操作</th></tr>
           </thead>
           <tbody>
-            <tr v-for="f in cashFlows.flows" :key="f.id">
+            <tr v-for="f in cashFlows.flows" :key="f.id"
+                :data-test="`cash-flow-row-${f.id}`"
+                :style="(f.voided || f.reversed_by_id) ? 'text-decoration:line-through;opacity:.62' : ''">
               <td>{{ f.flow_date || '—' }}</td>
               <td>{{ portfolioName(f.portfolio_id) }}</td>
               <td>{{ CASH_FLOW_TYPE_LABEL[f.flow_type] || f.flow_type }}</td>
               <td>{{ cashFlowDirection(f) }}</td>
               <td>{{ formatMoney2(Number(f.amount)) }}</td>
               <td>{{ f.note || '—' }}</td>
+              <td>
+                <span class="badge" :class="cashFlowStatus(f).cls"
+                      :title="f.reversal_of_id ? `冲销原流水 #${f.reversal_of_id}` : (f.reversed_by_id ? `已被红冲行 #${f.reversed_by_id} 冲销` : '')">
+                  {{ cashFlowStatus(f).text }}
+                </span>
+              </td>
+              <td>
+                <button v-if="canReverse(f)" class="btn btn-sm" data-test="cash-flow-reverse-open"
+                        title="红冲：反向补一笔并作废本行（不物理删除）；需二次确认并填写原因"
+                        @click="openReverse(f)">冲正</button>
+                <span v-else style="font-size:12px;color:var(--ink-soft)">—</span>
+              </td>
             </tr>
           </tbody>
         </table>
@@ -4792,6 +5227,88 @@ onUnmounted(() => {
       </div>
       <div class="modal-actions">
         <button class="btn" @click="closeCashFlows">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ C2 现金流冲正（二次确认 + 强制原因）============ -->
+  <div v-if="reverseTarget" class="modal-overlay" data-test="cash-flow-reverse-modal"
+       @click.self="closeReverse">
+    <div class="modal-content">
+      <h3>冲正一笔现金流</h3>
+      <div class="modal-body">
+        <p>将作废流水 #{{ reverseTarget.id }}，并反向补一笔同类型流水（金额取反），
+          使累计净流入归零。原记录保留且标记「已作废」，全程可审计。</p>
+        <table class="table" style="margin-bottom:10px">
+          <tbody>
+            <tr><th style="width:90px">日期</th><td>{{ reverseTarget.flow_date || '—' }}</td></tr>
+            <tr><th>组合</th><td>{{ portfolioName(reverseTarget.portfolio_id) }}</td></tr>
+            <tr><th>类型/方向</th>
+              <td>{{ CASH_FLOW_TYPE_LABEL[reverseTarget.flow_type] || reverseTarget.flow_type }} / {{ cashFlowDirection(reverseTarget) }}</td></tr>
+            <tr><th>金额（元）</th><td>{{ formatMoney2(Number(reverseTarget.amount)) }}</td></tr>
+            <tr><th>备注</th><td>{{ reverseTarget.note || '—' }}</td></tr>
+          </tbody>
+        </table>
+        <div class="form-group">
+          <label>冲正原因（必填，写入红冲行备注留痕）</label>
+          <input v-model="reverseReason" type="text" data-field="cash-flow-reverse-reason"
+                 maxlength="200" placeholder="如：金额录错 50000 → 5000" />
+          <p class="field-hint" style="font-size:12px;color:var(--ink-faint)">
+            红冲不可撤销：同一笔只能冲正一次，红冲行本身不能再被冲正；如需恢复请重新登记一笔。
+          </p>
+          <p v-if="reverseError" class="form-error" data-test="cash-flow-reverse-error">{{ reverseError }}</p>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-danger" :disabled="reverseBusy" data-test="cash-flow-reverse-confirm"
+                @click="submitReverse">{{ reverseBusy ? '冲正中…' : '确认冲正（不可撤销）' }}</button>
+        <button class="btn" :disabled="reverseBusy" @click="closeReverse">取消</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- ============ 停止会话审计（logs/stop_audit.jsonl）============ -->
+  <div v-if="stopAuditModal" class="modal-overlay modal-lg" data-test="stop-audit-modal"
+       @click.self="closeStopAudits">
+    <div class="modal-content">
+      <h3>停止审计 · 会话 #{{ stopAuditModal.session.id }}「{{ stopAuditModal.session.name }}」</h3>
+      <div class="modal-body">
+        <p style="font-size:12px;color:var(--ink-soft)">
+          每次停止请求（含失败/幂等）都会留痕：系统无鉴权，操作者字段恒为「无鉴权，无法识别操作者」，
+          以来源 IP / 进程 + 时间定位。行尾「相关事件」按该次停止日期跳到关键事件检索。
+        </p>
+        <div style="display:flex;gap:8px;align-items:center;margin-bottom:8px">
+          <button class="btn btn-sm" :disabled="stopAuditLoading"
+                  @click="loadStopAudits(stopAuditModal.session.id)">
+            {{ stopAuditLoading ? '读取中…' : '↻ 刷新' }}
+          </button>
+          <span v-if="stopAuditPath" style="font-size:12px;color:var(--ink-faint)">来源文件：{{ stopAuditPath }}</span>
+        </div>
+        <p v-if="stopAuditError" class="form-error" data-test="stop-audit-error">{{ stopAuditError }}</p>
+        <table v-if="stopAudits.length" class="table">
+          <thead>
+            <tr><th>时间</th><th>操作者</th><th>结果</th><th>原因</th><th>状态变更</th><th>来源</th><th>相关事件</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="(a, i) in stopAudits" :key="`${a.ts}-${i}`" :data-test="`stop-audit-row-${i}`">
+              <td>{{ a.ts }}</td>
+              <td>{{ a.operator || '—' }}</td>
+              <td><span class="badge" :class="stopAuditResultBadge(a)">{{ a.result === 'success' ? '成功' : '失败' }}</span></td>
+              <td style="max-width:320px;overflow-wrap:anywhere">{{ a.reason || '—' }}</td>
+              <td>{{ a.status_before || '—' }} → {{ a.status_after || '—' }}</td>
+              <td style="font-size:12px;color:var(--ink-soft)">
+                {{ a.source_ip || '—' }}:{{ a.source_port ?? '—' }}<br>{{ a.process || '—' }}
+              </td>
+              <td><a :href="stopAuditEventUrl(a)" target="_blank" rel="noopener">事件检索</a></td>
+            </tr>
+          </tbody>
+        </table>
+        <div v-else-if="!stopAuditLoading" class="empty-state">
+          <p>暂无停止审计记录（该会话还没有停止请求，或审计文件尚未落盘）。</p>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button class="btn" @click="closeStopAudits">关闭</button>
       </div>
     </div>
   </div>

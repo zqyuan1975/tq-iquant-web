@@ -30,6 +30,7 @@ vi.mock('../api/chan', () => ({
   getChanBacktestRuns: vi.fn().mockResolvedValue([]),
   runChanBacktest: vi.fn(),
   getChanBacktestReportUrl: (id: number) => `/api/chan/backtest/${id}/report`,
+  getChanBacktestDetail: vi.fn().mockResolvedValue(null),
    getChanSheets: vi.fn().mockResolvedValue([]),
    executeChanSheet: vi.fn(),
    approveChanSheet: vi.fn(),
@@ -42,6 +43,25 @@ vi.mock('../api/chan', () => ({
    refreshChanData: vi.fn().mockResolvedValue({ ok: true, reason_code: null, message: '完成 0/0', results: [] }),
    getChanHoldingsCurve: vi.fn().mockResolvedValue({ rows: [] }),
  }))
+
+vi.mock('../api/chanTimetable', () => ({
+  getChanTimetable: vi.fn().mockResolvedValue({
+    settings: {
+      enabled: true, premarket_at: '09:15', premarket_end: '09:25',
+      hourly_watch: ['10:30'], postmarket_at: '15:05',
+      postmarket_retry_at: '15:20', postmarket_end: '16:00',
+    },
+    phase: '盘后', now: '2026-11-27 16:10:00', running: false,
+    timetable: [{ key: 'premarket', window: '09:15', task: '盘前体检', status: 'done' }],
+    today: { day: '2026-11-27', premarket: null, hourly: [], postmarket: null, core_codes: [], errors: [] },
+  }),
+  getChanTimetableHistory: vi.fn().mockResolvedValue({
+    date: '2026-11-27', premarket: { ok: true, market: { close: 3100 } }, hourly: null, postmarket: null,
+  }),
+  runChanPremarket: vi.fn(),
+  runChanHourly: vi.fn(),
+  runChanPostmarket: vi.fn(),
+}))
 
 import ChanReview from '../views/ChanReview.vue'
 import ChanLive from '../views/ChanLive.vue'
@@ -179,6 +199,57 @@ describe('ChanReview.vue — 缠论投研页', () => {
     const iframe = w.find('iframe')
     expect(iframe.exists()).toBe(true)
     expect(iframe.attributes('src')).toBe('/api/chan/backtest/3/report')
+  })
+
+  it('回测详情：展开结构化指标/成交，不必先读 HTML 报告', async () => {
+    const { getChanBacktestRuns, getChanBacktestDetail } = await import('../api/chan')
+    vi.mocked(getChanBacktestRuns).mockResolvedValue([{
+      id: 5, name: '组合回测', start_date: '2026-11-01', end_date: '2026-11-27',
+      status: 'completed', n_symbols: 120, coverage_from: '2025-02-28',
+    }])
+    vi.mocked(getChanBacktestDetail).mockResolvedValue({
+      record: { id: 5, name: '组合回测', warnings: ['口径声明：胜率来自 v1.2 纪律引擎'] },
+      evaluations: {
+        total_return: 0.125, annual_return: 0.3, max_drawdown: -0.08,
+        sharpe_ratio: 1.42, win_rate: 55.5, profit_factor: 1.8,
+        total_trades: 9, avg_holding_days: 4.2,
+      },
+      trades: [
+        { stock_code: '600519', stock_name: '贵州茅台', bar_time: '2026-11-20', price: 1500, pnl_pct: 3.2, signal_name: '二买' },
+      ],
+    })
+    const w = mount(ChanReview)
+    await flushPromises()
+    await w.findAll('.tabs .btn')[2].trigger('click')
+    await flushPromises()
+
+    await w.find('[data-test="chan-backtest-detail-open"]').trigger('click')
+    await flushPromises()
+
+    expect(getChanBacktestDetail).toHaveBeenCalledWith(5)
+    const detail = w.find('[data-test="chan-backtest-detail"]')
+    expect(detail.exists()).toBe(true)
+    expect(detail.text()).toContain('12.50%')
+    expect(detail.text()).toContain('55.5%')
+    expect(detail.text()).toContain('600519')
+    expect(detail.text()).toContain('二买')
+    expect(detail.text()).toContain('口径声明：胜率来自 v1.2 纪律引擎')
+  })
+
+  it('时间表历史回读：可查指定日已落盘的盘前/每小时/盘后结果', async () => {
+    const { getChanTimetableHistory } = await import('../api/chanTimetable')
+    const w = mount(ChanReview)
+    await flushPromises()
+
+    ;(w.find('input[data-field="timetable-history-date"]') as any).setValue('2026-11-27')
+    await w.find('[data-test="timetable-history-load"]').trigger('click')
+    await flushPromises()
+
+    expect(getChanTimetableHistory).toHaveBeenCalledWith('2026-11-27')
+    const panel = w.find('[data-test="timetable-history"]')
+    expect(panel.text()).toContain('回读日期：2026-11-27')
+    expect(w.find('[data-test="timetable-history-premarket"]').text()).toContain('有')
+    expect(w.find('[data-test="timetable-history-hourly"]').text()).toContain('无')
   })
 })
 

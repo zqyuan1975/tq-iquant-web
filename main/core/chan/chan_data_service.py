@@ -13,7 +13,11 @@ vendored 包内均零引用，测试断言守住该状态）。
 缓存写入口径与 vendored ``tools/incremental_update.py`` 完全一致（2026-11-24
 真机验证）：
   - TQ Volume 股 ÷ 100 → 缓存 手；TQ Amount 万元 × 10000 → 缓存 元；
-  - 只追加 ``date > 缓存末日期`` 的行（增量合并，绝不全量覆盖）；
+  - 增量合并：新增 ``date > 缓存末日期`` 的行；**最新一根永远允许重写**
+    （TQ 是权威源，盘中抓到的当日行在 15:00 后会变成收盘数据；
+    2026-11-30 修复：旧「量能>0 即绝不重写」把当日行永久冻结在 10:01 快照）；
+  - 写入时按 ``15:00`` 打 ``settled`` 标（盘中 False / 盘后 True），
+    盘后刷新若当日行仍未落定 → ``ok=False``+``day_bar_unsettled`` 显式报警；
   - ``pct_change`` 对合并后全序列重算；
   - 落盘前四项校验（行数 ≥60 / 末行 = 目标 / 无重复 / 无乱序 / 近 60 行不跨年），
     校验失败不落盘（与 cache_guard 同口径，文件保持旧内容）。
@@ -260,6 +264,59 @@ def _write_cache_json(path: Path, payload: Dict[str, Any]) -> None:
     os.replace(tmp, path)
 
 
+def _load_meta(code: str, market: str, period: str = "day") -> Dict[str, Any]:
+    """读缓存文件的完整 payload（含 saved_at/settled 元信息，rows 保留）。"""
+    p = _cache_dir() / f"{market}_{str(code).zfill(6)}_{period}.json"
+    try:
+        return json.loads(p.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+
+
+def _row_changed(old: Dict[str, Any], new: Dict[str, Any]) -> bool:
+    """日线行是否真的变了（价格/量能任一超出容差才算，避免无谓重写）。"""
+    for key, eps in (("open", 1e-6), ("high", 1e-6), ("low", 1e-6),
+                     ("close", 1e-6), ("volume", 1e-2), ("amount", 1e-2)):
+        try:
+            a, b = float(old.get(key) or 0), float(new.get(key) or 0)
+        except (TypeError, ValueError):
+            return True
+        if abs(a - b) > max(eps, abs(b) * 1e-6):
+            return True
+    return False
+
+
+def _row_settled(meta: Dict[str, Any], bar_date: str) -> bool:
+    """缓存里的某根行是否已「收盘落定」。
+
+    优先用新写入的 ``settled`` 标记；老文件（无该字段）用 ``saved_at`` 推断：
+    只有「在行日期当天、15:00 前写入」的行才是盘中快照（11-30 实证
+    saved_at=10:01），其余（次日及以后补写）都视为收盘数据。
+    """
+    flag = meta.get("settled")
+    if isinstance(flag, bool):
+        return flag
+    saved = str(meta.get("saved_at") or "")
+    d = str(bar_date)[:10]
+    if saved[:10] != d:
+        return True
+    return saved[11:16] >= "15:00"
+
+
+def _day_bar_settled(bar_date: str, now: Optional[datetime] = None) -> bool:
+    """该日线根是否已收盘落定：行日期早于今天，或今天且本地时间 ≥ 15:00。
+
+    盘中（如 10:01 的整体刷新）写入的「当日行」量能与收盘价都还只是快照，
+    必须标 False，否则盘后复盘会把 10:00 的价当收盘价用（2026-11-30 实证：
+    600919 缓存 13.43 vs 真实收盘 13.55、量只有前 30 分钟）。
+    """
+    now = now or _now_shanghai()
+    d = str(bar_date)[:10]
+    if d < now.strftime("%Y-%m-%d"):
+        return True
+    return d == now.strftime("%Y-%m-%d") and now.strftime("%H:%M") >= "15:00"
+
+
 def refresh(codes: Optional[List[str]] = None, count: int = 15,
             full: bool = False) -> Dict[str, Any]:
     """从平台 TDX（D:\\zd_zyb）增量更新 vendored 日线缓存。
@@ -360,19 +417,31 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
 
         repaired = 0
         day_row = None
+        latest_in = max((r["date"] for r in incoming), default=None)
+        meta_old = _load_meta(code, market)
         if need_full:
             merged, action = list(incoming), "全量重建"
         else:
             fresh = [r for r in incoming if r["date"] > (last_date or "")]
             by_date = {r["date"]: r for r in old}
             # 占位行原位修复：缓存里同日成交量为 0（抓取时段不完整的占位行/停牌
-            # 占位被真实行情取代）且 TQ 返回了真实量能 → 原位替换。真实历史行
-            # （量能>0）绝不重写。
+            # 占位被真实行情取代）且 TQ 返回了真实量能 → 原位替换。
+            # 最新一根「未落定」时允许重写（2026-11-30 修复）：盘中抓到的当日行
+            # 量能＞0 但不是收盘值（实证 11-30 行 saved_at=10:01、量只有前 30 分钟、
+            # close 13.43 而非 13.55），旧逻辑「量能>0 即真实历史行，绝不重写」把它
+            # 永久冻结在 10:00 快照，盘后复盘与回测全用错价。已落定的真实历史行
+            # 仍然绝不重写（守 test_refresh_does_not_rewrite_real_history）。
             for r in incoming:
                 old_r = by_date.get(r["date"])
-                if (old_r is not None
-                        and float(old_r.get("volume") or 0) == 0.0
-                        and float(r.get("volume") or 0) > 0.0):
+                if old_r is None:
+                    continue
+                placeholder = (float(old_r.get("volume") or 0) == 0.0
+                               and float(r.get("volume") or 0) > 0.0)
+                latest = (latest_in is not None and r["date"] == latest_in
+                          and r["date"] >= (last_date or ""))
+                if placeholder or (latest
+                                   and not _row_settled(meta_old, r["date"])
+                                   and _row_changed(old_r, r)):
                     by_date[r["date"]] = r
                     repaired += 1
             for r in fresh:
@@ -397,12 +466,17 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
                     payload = {
                         "code": code, "period": "day", "market": market,
                         "saved_at": pd.Timestamp.now().isoformat(),
+                        "bar_date": target,
+                        # 收盘落定标记：盘中刷新写入的行 settled=False，只有
+                        # 15:00 之后写入才算收盘数据（盘后复盘/回测据此判定可信）
+                        "settled": _day_bar_settled(target),
                         "rows": merged,
                     }
                     _write_cache_json(_cache_dir() / f"{market}_{code}_day.json", payload)
                     day_row = {"code": code, "market": market, "ok": True,
                                "msg": f"{action} → {len(merged)}根, 末{target}",
-                               "added": len(merged) - len(old), "repaired": repaired}
+                               "added": len(merged) - len(old), "repaired": repaired,
+                               "settled": payload["settled"]}
 
         # 30 分钟K：按 (date, second) 并集合并，同键以 TQ 新数据为准——既修复
         # 占位行，也让「形成中」的 30 分钟根随抓取更新（收盘后即定型）。
@@ -463,6 +537,32 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
            "results": results}
     if min30_error:
         out["min30_error"] = min30_error
+
+    # 盘后落定校验（2026-11-30）：15:00 之后本轮刷新必须让「当日行」成为收盘数据。
+    # 旧逻辑对同日行「量能>0 即真实历史，绝不重写」，盘后刷新会静默返回「已是最新」，
+    # 缓存冻结在盘中快照（11-30: saved_at=10:01、close 13.43 而非 13.55）。
+    # 这里显式复核：若当日行仍未落定 → ok=False + reason_code=day_bar_unsettled，
+    # 调用方（盘后复盘/调度）据此告警并进重试槽，而不是拿盘中价算评分。
+    if _now_shanghai().strftime("%H:%M") >= "15:00":
+        expected = expected_latest_trading_day().isoformat()
+        unsettled: List[str] = []
+        for row in results:
+            if not row.get("ok"):
+                continue
+            meta = _load_meta(row["code"], row["market"])
+            rows_ = meta.get("rows") or []
+            if not rows_ or str(rows_[-1].get("date"))[:10] != expected:
+                continue      # 该票当日无行（停牌/未上市），不参与落定校验
+            if not _row_settled(meta, expected):
+                unsettled.append(str(row["code"]))
+        if unsettled:
+            out.update({
+                "ok": False, "reason_code": "day_bar_unsettled",
+                "message": (f"当日日线未按收盘落定：{len(unsettled)} 只（如 "
+                            f"{','.join(unsettled[:5])}）缓存 saved_at 早于 15:00 或"
+                            f"TQ 未返回收盘数据，请重试刷新后再复盘"),
+                "unsettled": unsettled,
+            })
     return out
 
 
@@ -539,6 +639,21 @@ def health() -> Dict[str, Any]:
     if expected <= date.fromisoformat(target):
         stale_days = 0
     stale = stale_days >= 1
+    # 当日「收盘落定」复核（2026-11-30）：末行日期对得上不代表是收盘数据——
+    # 盘中刷新写下的行 saved_at 早于 15:00，量能与收盘价都还是快照。
+    # 这里统计目标日仍未落定的文件数，盘后复盘据此拒绝用盘中价算评分。
+    settled = True
+    unsettled = 0
+    if target == expected.isoformat():
+        for p in _cache_dir().glob("*_day.json"):
+            meta = _load_meta(p.stem.split("_")[1] if p.stem.startswith("A_") else "000001",
+                              p.stem.split("_")[0])
+            rows_ = meta.get("rows") or []
+            if not rows_ or str(rows_[-1].get("date"))[:10] != target:
+                continue
+            if not _row_settled(meta, target):
+                unsettled += 1
+        settled = unsettled == 0
     return {
         "ok": bool(guard_ok and not stale),
         "reason_code": None if (guard_ok and not stale) else (
@@ -553,4 +668,6 @@ def health() -> Dict[str, Any]:
         "n_files": n_files,
         "guard_ok": guard_ok,
         "guard_output": guard_output,
+        "settled": settled,
+        "unsettled_files": unsettled,
     }

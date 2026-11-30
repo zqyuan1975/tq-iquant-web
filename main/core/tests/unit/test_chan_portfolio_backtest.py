@@ -124,14 +124,16 @@ def test_service_run_backtest_short_range(db):
     assert any("成交 0 笔" in w for w in warnings), warnings
 
 
-def test_wyckoff_window_gate_controls_samples():
-    """威科夫口径决定有没有样本：同 bar（window=1）恒 0 笔，5 日背景窗口才有成交。
+def test_wyckoff_window_controls_pool_and_funnel_invariant():
+    """威科夫口径决定「出池」样本；两段漏斗各自闭合（出池段/成交段互不串账）。
 
     2026-11-30 实证：2026-08-03~11-27 共 15472 个候选 code-day，同 bar 口径下
-    与缠论买点同日共振 0 次 → 任何 ≤75 交易日的回测都只能得到一条平曲线
-    （于是夏普/回撤/Calmar 全是空值，用户看到的「无法产生有效结果」）。
+    与缠论买点同日共振 0 次 → 出池 0，回测只能得到平曲线。
+    2026-11-30 起成交链改两段式（T 日盘后出池 → T+1 30 分钟确认 + 窗口成交），
+    故本用例断言的是「出池」而非「成交」：成交还额外受 30 分钟底分型+MACD 金叉
+    （14:30 已闭合根）约束，见 test_chan_backtest_fill_caliber.py。
     """
-    from core.chan.chan_backtest_service import _load_dfs, _load_index_rows
+    from core.chan.chan_backtest_service import _load_dfs, _load_index_rows, _engine_config
     from core.chan.chan_engine_runner import run_portfolio_engine
 
     start, end = "2026-08-03", "2026-09-30"
@@ -141,13 +143,22 @@ def test_wyckoff_window_gate_controls_samples():
         pytest.skip("无 vendored 日线缓存，跳过真实回放")
     index_rows = _load_index_rows(end)
     strict = run_portfolio_engine(dfs, index_rows, asof=end, start=start,
-                                  config={"wyckoff_window": 1})
+                                  config={**_engine_config(), "wyckoff_window": 1})
     relaxed = run_portfolio_engine(dfs, index_rows, asof=end, start=start,
-                                   config={"wyckoff_window": 5})
-    assert strict["portfolio_stats"]["gates"]["entries"] == 0, strict["portfolio_stats"]
-    assert relaxed["portfolio_stats"]["gates"]["entries"] > 0, relaxed["portfolio_stats"]
-    assert len(relaxed["trades"]) > 0
-    # 闸门重排不得漏计：每个被扫描的 code-day 恰好落在一个出口计数上
-    g = relaxed["portfolio_stats"]["gates"]
-    assert sum(v for k, v in g.items() if k != "scanned") == g["scanned"], g
+                                   config={**_engine_config(), "wyckoff_window": 5})
+    gs = strict["portfolio_stats"]["gates"]
+    gr = relaxed["portfolio_stats"]["gates"]
+    assert gs["pending"] == 0, gs
+    assert gr["pending"] > 0, gr
+    # 出池段：每个被扫描的 code-day 恰好落在一个出口上
+    assert sum(gs[k] for k in ("demon", "wyckoff", "ma", "no_signal",
+                               "data_mismatch", "pending")) == gs["scanned"], gs
+    # 成交段：每个出池候选恰好落在一个出口上（含 30 分钟未确认）
+    assert sum(gr[k] for k in ("no_confirm", "no_minute", "no_session",
+                               "data_mismatch_entry", "skip_held", "max_pos", "cash",
+                               "market_cap", "lots", "bad_stop", "freq_day",
+                               "freq_day_pct", "entries")) == gr["pending"], gr
+    assert gr["entries"] <= gr["pending"]
+    # 成交必须来自 1 分钟窗口（或显式降级），不得出现无来源成交
+    assert gr["fill_1m"] + gr["fill_30m"] + gr["fill_daily"] == gr["entries"], gr
 

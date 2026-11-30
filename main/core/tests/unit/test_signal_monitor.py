@@ -166,6 +166,82 @@ def test_monitor_failed_alert_rolls_back_last_value():
     db.close()
 
 
+class FakeBlockedAlert(FakeAlert):
+    """TQ 收盘保护窗内 P1 推送被闸拒绝（TdxTaskBlocked）的通道。"""
+
+    def send_warn(self, items):
+        from core.tq.gate import TdxTaskBlocked
+        raise TdxTaskBlocked(
+            "TQ 收盘保护窗（14:55–15:10）内暂停实盘辅助 TQ 任务（P1）；15:10 后恢复",
+            priority=1, reason="protected_window", window="p0_only",
+            next_available_at=datetime(2026, 10, 26, 15, 10))
+
+
+def test_monitor_marks_blocked_window_not_failed():
+    """保护窗内被拒 = 暂缓（blocked_window），绝不落 failed/「发送失败」。"""
+    Session, _ = _factory()
+    _seed(Session)
+    mon = SignalMonitor(1, Session, FakeBlockedAlert(), lambda t, p: None, "alert")
+    ctx = _ctx()
+    t1 = datetime(2026, 10, 26, 15, 5)
+    cache = {(1, "000001.SZ", t1): [{"name": "buy", "value": 1}]}
+    mon.evaluate(ctx, _bar_at(t1), cache,
+                 strategies=ctx.strategies, frequency="1d")
+    db = Session()
+    row = db.query(LiveSignal).one()
+    assert row.status == "blocked_window"
+    assert row.alert_status == "blocked_window"
+    assert "保护窗" in row.alert_error and "15:10" in row.alert_error
+    assert row.alerted_at is None  # 未发出 → 不算推送时间
+    db.close()
+    assert mon.blocked_pending is True
+
+
+def test_retry_blocked_pushes_after_window():
+    """15:10 后补推：同一行原地变 sent，不新建行、不改 bar_time。"""
+    Session, _ = _factory()
+    _seed(Session)
+    mon = SignalMonitor(1, Session, FakeBlockedAlert(), lambda t, p: None, "alert")
+    ctx = _ctx()
+    t1 = datetime(2026, 10, 26, 15, 5)
+    cache = {(1, "000001.SZ", t1): [{"name": "buy", "value": 1}]}
+    mon.evaluate(ctx, _bar_at(t1), cache,
+                 strategies=ctx.strategies, frequency="1d")
+    # 窗口结束：换回正常通道补推
+    ok = FakeAlert()
+    mon._alert = ok
+    stats = mon.retry_blocked()
+    assert stats == {"pending": 0, "sent": 1, "blocked": 0, "failed": 0}
+    assert len(ok.items) == 1 and ok.items[0].stock_code == "000001.SZ"
+    db = Session()
+    row = db.query(LiveSignal).one()
+    assert row.status == "alerted" and row.alert_status == "sent"
+    assert row.alert_error is None and row.alerted_at is not None
+    db.close()
+    assert mon.blocked_pending is False
+    # 再补推一次：已无暂缓行
+    assert mon.retry_blocked()["pending"] == 0
+
+
+def test_retry_blocked_stays_pending_when_still_in_window():
+    """仍在保护窗（通道仍拒）时保持暂缓，下轮再试，不误判失败。"""
+    Session, _ = _factory()
+    _seed(Session)
+    mon = SignalMonitor(1, Session, FakeBlockedAlert(), lambda t, p: None, "alert")
+    ctx = _ctx()
+    t1 = datetime(2026, 10, 26, 15, 5)
+    cache = {(1, "000001.SZ", t1): [{"name": "buy", "value": 1}]}
+    mon.evaluate(ctx, _bar_at(t1), cache,
+                 strategies=ctx.strategies, frequency="1d")
+    stats = mon.retry_blocked()
+    assert stats["blocked"] == 1 and stats["sent"] == 0
+    db = Session()
+    row = db.query(LiveSignal).one()
+    assert row.status == "blocked_window"
+    db.close()
+    assert mon.blocked_pending is True
+
+
 def test_monitor_success_keeps_last_value():
     Session, _ = _factory()
     _seed(Session)

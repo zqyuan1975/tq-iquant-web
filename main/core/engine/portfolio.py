@@ -296,6 +296,10 @@ class Portfolio:
         # 组合全部策略持仓去重股票数判定，≥ 上限拒绝新开仓。0=不限（直接构造
         # Portfolio 的引擎单测默认不受限）；builder 从组合表装配。
         self.max_holdings: int = 0
+        # 柜台（账户全仓）持仓只数：仅实盘引擎在账户快照采集后写入，回测恒 None。
+        # 只用于槽位闸的解释性文案（「平台仓 N / 账户全仓 M」）——槽位口径本身
+        # 仍只数 platform_quantity>0，绝不用它参与判定（否则外部/手工仓会占名额）。
+        self.counter_position_count: Optional[int] = None
         # 单票集中度上限 / 现金留存下限（组合表字段，**仅实盘接线**，回测恒 None）：
         # max_single_position_pct = 买入后该代码组合市值 ÷ 组合总资产 ≤ 阈值；
         # min_cash_reserve_pct   = 买入后剩余现金 ÷ 组合总资产 ≥ 阈值。
@@ -761,6 +765,7 @@ class Portfolio:
         mismatched_risk: bool = False,
         inflight_risk_sells: Optional[Dict[int, set]] = None,
         risk_only: bool = False,
+        skip_external_risk: bool = False,
     ) -> List[OrderEvent]:
         """处理一根 bar：取信号 + 风控检查 + 优先级排序 → 返回待执行订单列表。
 
@@ -785,6 +790,10 @@ class Portfolio:
         BacktestEngine 从 deferred 队列注入，含缩量未成交残量）。命中时该票本 bar
         只刷新峰值、不再评估风控、不重复产生 trigger 事件与订单——残量由原单在
         后续 bar 继续分批成交（对齐实盘 `inflight_sell` 去重语义）。默认 None=旧行为。
+        skip_external_risk：外部信号单合成 bar 专用（2026-11-30）——只驱动公式
+        信号，不跑止损/止盈/移动止损。信号价来自通达信预警（可能落后数分钟），
+        若拿它做风控判定会当天误触移动止损/止盈；风控留给下一根真实行情 bar 按
+        真实价评估。默认 False=行为逐字不变（回测/公式信号路径不受影响）。
         """
         # 工作副本：本 bar 处理过程中每排一个 OPEN 就地登记，同 bar 后续信号可见
         inflight: Dict[int, set] = {
@@ -826,7 +835,8 @@ class Portfolio:
                 continue
             strat_orders = self._process_strategy(
                 ctx, bar, signal_cache, inflight, skip_risk_codes=skip_risk,
-                open_sink=deferred_opens, include_signals=not risk_only)
+                open_sink=deferred_opens, include_signals=not risk_only,
+                include_risks=not skip_external_risk)
             orders.extend(strat_orders)
             # follow_master 状态镜像：slave 处理完自身信号后，对"master 已不再持有"的
             # 持仓股全平（本 bar 已自行卖出的股票去重）。以 master 的已成交持仓为准，
@@ -1149,12 +1159,15 @@ class Portfolio:
         inflight: Dict[int, set], include_signals: bool = True,
         skip_risk_codes: Optional[set] = None,
         open_sink: Optional[list] = None,
+        include_risks: bool = True,
     ) -> List[OrderEvent]:
         """单策略 bar 处理：公式信号 + 风控检查 → 合并排序 → 转订单。
 
         include_signals=False（周期解耦盘中风控）：跳过公式信号评估，仅产出
         风控单——非本策略周期的 bar 到来时按当前 bar 价核算止损/止盈/移动止损
         （实盘快照合成 1m bar 盘中风控；信号周期锁不受影响）。
+        include_risks=False（外部信号单合成 bar）：只驱动公式信号，不评估风控，
+        避免陈旧信号价当天误触止损/止盈/移动止损（风控由下一根真实 bar 评估）。
         skip_risk_codes：在途风控卖单未结清的股票（含缩量残量）→ 跳过风控评估，
         避免同一持仓重复触发；峰值仍由 _check_risks_locked 内部刷新。
         open_sink：非 None 时（B 跨策略排序开启）把 OPEN 信号收集到该列表，
@@ -1165,7 +1178,10 @@ class Portfolio:
             if include_signals else []
         )
         # 风控检查：对每只持仓股票检查止损/止盈/移动止损
-        risk_signals = self._check_risks(ctx, bar, skip_codes=skip_risk_codes)
+        risk_signals = (
+            self._check_risks(ctx, bar, skip_codes=skip_risk_codes)
+            if include_risks else []
+        )
 
         # E3 空头减仓档（默认关）：每空头连续段内每只持仓只减一次
         bear_signals = (
@@ -1697,13 +1713,22 @@ class Portfolio:
                     "OPEN 拦截:max_positions 已满（持有 %d + 在途 %d >= 上限 %d，%s 不开新仓）",
                     held, len(inflight_codes - held_codes), pos_limit, sig.stock_code,
                 )
+                queued = len(inflight_codes - held_codes)
+                # 文案口径（2026-11-30）：actual_value 是「已占名额」= 平台仓 +
+                # 本 bar 已排队/在途，**不是持仓数**。空账户上单轮 18 个信号、
+                # 上限 10 时，前 10 个先占位（本 bar 排队）→ 后 8 个被拦，
+                # actual=10 而平台仓/全仓都是 0；只写「持股数已达上限」会让页面
+                # 看起来凭空多了 10 个仓位，故三个数并排给出。
+                counter = getattr(self, "counter_position_count", None)
                 self._rec("max_positions_full", "signal_gate", "block", ctx, sig, bar,
                           param_name="max_positions",
                           param_value=float(pos_limit),
                           actual_value=float(effective),
-                          message="持股数已达上限 %d（持有 %d 只 + 在途 %d 只），%s 不开新仓"
-                                  % (pos_limit, held,
-                                     len(inflight_codes - held_codes), sig.stock_code))
+                          message="名额已满：平台仓 %d / 上限 %d（账户全仓 %s，不占名额）；"
+                                  "本 bar 已排队/在途 %d 只，%s 不开新仓"
+                                  % (held, pos_limit,
+                                     "未知" if counter is None else "%d 只" % counter,
+                                     queued, sig.stock_code))
                 return []
             # 本 bar 排队登记：同 bar 后续 OPEN 信号按已占用空位计数
             if inflight is not None:

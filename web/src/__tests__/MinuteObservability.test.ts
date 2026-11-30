@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+﻿import { describe, expect, it } from 'vitest'
 import { mount } from '@vue/test-utils'
 import MinuteObservability from '../components/MinuteObservability.vue'
 
@@ -91,7 +91,7 @@ describe('MinuteObservability', () => {
     partial.unmount()
   })
 
-  it('保护窗兜底未触发时明确显示「未触发」，不空白', () => {
+  it('分钟下载兜底窗未触发时明确显示「未触发」，不空白', () => {
     const w = mount(MinuteObservability, {
       props: {
         download: {
@@ -109,7 +109,7 @@ describe('MinuteObservability', () => {
     w.unmount()
   })
 
-  it('保护窗兜底触发：原因/lag/窗口/时间均可见', () => {
+  it('分钟下载兜底窗触发：原因/lag/窗口/时间均可见', () => {
     const w = mount(MinuteObservability, {
       props: {
         download: {
