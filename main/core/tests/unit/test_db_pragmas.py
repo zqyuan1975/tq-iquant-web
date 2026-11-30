@@ -44,3 +44,13 @@ def test_db_pool_route_is_read_only():
     assert "in_use" in body and "overflow" in body
     assert "timeout_errors" in body and isinstance(body["oldest"], list)
 
+
+def test_live_sse_stream_does_not_hold_request_db_session():
+    """SSE 端点不得挂 get_db：流存活期间会把连接一直借出（2026-11-30 池耗尽根因）。"""
+    from core.api.live import router
+
+    route = next(r for r in router.routes
+                 if getattr(r, "path", "").endswith("/{session_id}/stream"))
+    dep_names = [getattr(d.call, "__name__", "") for d in route.dependant.dependencies]
+    assert "get_db" not in dep_names
+

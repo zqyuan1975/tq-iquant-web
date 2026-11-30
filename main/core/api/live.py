@@ -1719,15 +1719,26 @@ async def _heartbeat_stream(request: Request, session_id: int,
 
 
 @router.get("/sessions/{session_id}/stream")
-async def session_stream(session_id: int, request: Request, db: Session = Depends(get_db)):
+async def session_stream(session_id: int, request: Request):
     """实盘 session 实时事件流（SSE，design §5.6.10）。
 
     运行中：转发引擎 stream_events（signal/order/trade/position/risk 五类事件，
     空闲 30s 由引擎内置 ping 心跳）；未运行：仅 ping 保活。
     每个连接绑定一个 session（无鉴权，EventSource 断线自动重连）。
+
+    注意：本端点**不得**用 ``Depends(get_db)``。SSE 响应存活多久，请求级
+    Session 就被借出多久（``get_db`` 的 close 只在响应结束后执行）；开着实盘
+    页面即长期占住 1 条连接，多标签/多次刷新叠加后可耗尽连接池。2026-11-30
+    开盘事故实证：池 5+10 被 15 条常驻 SSE 连接占满，实盘 tick 与全部接口
+    30s 超时。此处改为「校验存在性用短会话、随即关闭」再开始推流。
     """
-    session = db.query(LiveSession).filter(LiveSession.id == session_id).first()
-    if not session:
+    db = SessionLocal()
+    try:
+        exists = db.query(LiveSession.id).filter(
+            LiveSession.id == session_id).first() is not None
+    finally:
+        db.close()
+    if not exists:
         # 用 HTTPException(404) 而非 body-code:EventSource 需真实 HTTP 错误码才触发 onerror,
         # body-code + HTTP 200 会让 EventSource 静默失败无提示。
         raise HTTPException(status_code=404, detail="session 不存在")
