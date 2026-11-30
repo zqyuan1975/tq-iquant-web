@@ -185,13 +185,27 @@ def demon_hunter_flags(code: str, cfg: Optional[Dict[str, Any]] = None) -> List[
     """
     妖股自建判据（纯K线，PIT安全）。命中任一条件即返回对应标记。
     条件来自 config.yaml screening.risk_filter.妖股判据。
+
+    数据从缓存读取（按当前 `set_asof_date` 截断）；**批量/逐日回放请直接调
+    :func:`demon_flags_of_frame`**，把已截断到当日的行情传进来，避免每个
+    code-day 重复读一次 JSON、也避免误用未截断的全量缓存（未来函数）。
+    """
+    dfd = load_kline_cache(str(code).zfill(6), "day")
+    return demon_flags_of_frame(code, dfd, cfg)
+
+
+def demon_flags_of_frame(code: str, dfd: pd.DataFrame,
+                         cfg: Optional[Dict[str, Any]] = None) -> List[str]:
+    """妖股判据的纯函数形态：`dfd` 必须是**已截断到判定日**的行情。
+
+    与 :func:`demon_hunter_flags` 同一套阈值（config.yaml screening.risk_filter.妖股判据），
+    只是把「取数」与「判定」拆开——回测逐日复现时按已截断的 prefix 调用即可保持 PIT。
     """
     sc = cfg or _screening_cfg()
     rf = sc.get("risk_filter") or {}
     p = rf.get("妖股判据") or {}
     if not p:
         return []
-    dfd = load_kline_cache(str(code).zfill(6), "day")
     if dfd is None or len(dfd) < 60:
         return []
     close = pd.to_numeric(dfd["close"], errors="coerce").dropna()

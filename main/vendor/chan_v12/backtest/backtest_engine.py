@@ -296,6 +296,13 @@ PORTFOLIO_DEFAULTS = {
     "start": None,             # 交易区间起点（此前数据仅作判据预热，不开仓）
     "analysis_window": 250,    # 开仓扫描判据窗口（根）：MA233+余量；预热历史长时
                                # 控制逐日判据成本（窗口内因果指标末根值不变）
+    "wyckoff_window": 5,       # 威科夫「背景验证」回看根数（口径说明见下方实测）
+                               # 1 = 严格同 bar；5 = 近 5 个交易日内出现过即计分。
+                               # 2026-11-30 实测：同 bar 口径在 2026-08-03~11-27
+                               # 的 17005 个 code-day 里只有 125 个可达 ≥2 分（0.73%），
+                               # 与缠论买点同日共振 0 次 → 任何 ≤75 交易日回测恒为空仓。
+                               # 威科夫本就是「吸筹背景」验证，故回测默认取 5 日窗口；
+                               # 想复现严格口径传 1 即可，结论会标注实际口径。
 }
 
 
@@ -313,35 +320,95 @@ def _portfolio_max_positions() -> int:
         return 3
 
 
-def _wyckoff_score(df) -> tuple:
-    """威科夫四项计分（与信号明细/三步法评分卡同口径）。"""
-    from core.wyckoff import spring_signal, st_signal, effort_result, sos_signal
-    score, det = 0, {}
-    for key, fn in (("spring", spring_signal), ("st", st_signal),
-                    ("effort", effort_result), ("sos", sos_signal)):
-        try:
-            r = fn(df)
-            ok = bool(r.get("detected") or r.get("accumulate"))
-        except Exception:
-            ok = False
-        det[key] = ok
-        score += int(ok)
-    return score, det
-
-
 def _ma_score_of(df) -> tuple:
     from core.indicators import calc_ma_score
     m = calc_ma_score(df["close"]) or {}
     return int(m.get("score") or 0), m.get("level")
 
 
-def _demon_hit(code: str) -> bool:
-    """妖股 K 线判据（PIT 安全；set_asof_date 已在调用方设置）。"""
+def _demon_thresholds() -> Dict[str, Any]:
+    """妖股判据阈值（config.yaml screening.risk_filter.妖股判据，唯一来源）。"""
     try:
-        from strategy.screening import demon_hunter_flags
-        return bool(demon_hunter_flags(code))
+        from strategy.screening import _screening_cfg
+        return ((_screening_cfg().get("risk_filter") or {}).get("妖股判据") or {})
     except Exception:
-        return False
+        return {}
+
+
+def _demon_flags_vector(code: str, df: pd.DataFrame,
+                        thr: Dict[str, Any]) -> Optional[np.ndarray]:
+    """妖股判据的逐 bar 向量化版本（PIT：第 i 项只用到 df 的前 i+1 根）。
+
+    与 ``strategy.screening.demon_flags_of_frame`` 同一批阈值与同一批条件，
+    差别只在实现：这里用滚动序列一次算完，避免每个 code-day 重读一次缓存
+    （旧实现 75 交易日 × 218 标的 ≈ 1.6 万次 JSON 读取，实测 250 秒）。
+    """
+    if not thr or df is None or len(df) < 60:
+        return None
+    from data.tdx_client import market_name_of
+    limit_up = (float(thr.get("双创涨停幅度", 0.198))
+                if market_name_of(code) in ("创业板", "科创板")
+                else float(thr.get("主板涨停幅度", 0.098)))
+    close = pd.to_numeric(df["close"], errors="coerce")
+    high = pd.to_numeric(df["high"], errors="coerce")
+    low = pd.to_numeric(df["low"], errors="coerce")
+    if len(close) < 60:
+        return None
+    base = float(close.iloc[0]) if close.iloc[0] else None
+    chg60 = close / close.shift(60) - 1.0
+    if base:
+        chg60 = chg60.fillna(close / base - 1.0)
+    pct = close.pct_change()
+    lu20 = (pct >= limit_up * 0.97).rolling(20).sum()
+    l20 = low.rolling(20).min()
+    amp20 = (high.rolling(20).max() - l20) / l20.where(l20 > 0)
+    bias20 = close / close.rolling(20).mean() - 1.0
+    hit = ((chg60 >= float(thr.get("60日涨幅阈值", 1.0)))
+           | (lu20 >= int(thr.get("近20日涨停次数阈值", 3)))
+           | (amp20 >= float(thr.get("20日振幅阈值", 0.8)))
+           | (bias20 >= float(thr.get("MA20乖离阈值", 0.30))))
+    return hit.fillna(False).to_numpy(dtype=bool)
+
+
+def _precompute_gates(code: str, df: pd.DataFrame, lo: int, hi: int,
+                      window: int, risk_filter: bool,
+                      thr: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """逐 bar 预计算「廉价闸」：威科夫四项位掩码 + 妖股标记（O(1) 查表）。
+
+    2026-11-30 性能修复：判据本身仍原样调用 vendored 信号函数（口径零改动），
+    只是把「每 code-day 重算 4 个信号 + 重采样周线 + 重读缓存」改为按 bar 一次算好，
+    回测逐日只查表。位掩码 4 位分别对应 Spring / ST / 努力无结果 / SOS。
+    """
+    from core.wyckoff import spring_signal, st_signal, effort_result, sos_signal
+    fns = (spring_signal, st_signal, effort_result, sos_signal)
+    mask: Dict[int, int] = {}
+    for i in range(max(0, lo), hi + 1):
+        sub = df.iloc[: i + 1]
+        m = 0
+        for bit, fn in enumerate(fns):
+            try:
+                r = fn(sub)
+                if bool(r.get("detected") or r.get("accumulate")):
+                    m |= 1 << bit
+            except Exception:  # noqa: BLE001 — 单票单根判据异常不得中断回测
+                pass
+        mask[i] = m
+    demon: Optional[Dict[int, bool]] = None
+    if risk_filter:
+        vec = _demon_flags_vector(code, df, thr if thr is not None else _demon_thresholds())
+        demon = {i: bool(vec[i]) for i in range(max(0, lo), hi + 1)} if vec is not None else {}
+    return {"mask": mask, "demon": demon}
+
+
+def _wyckoff_score_at(gates: Dict[str, Any], i: int, window: int) -> int:
+    """威科夫计分（同 bar 或近 window 根内任一根出现过即计 1 分）。"""
+    mask = gates["mask"]
+    if window <= 1:
+        return bin(mask.get(i, 0)).count("1")
+    m = 0
+    for j in range(i - window + 1, i + 1):
+        m |= mask.get(j, 0)
+    return bin(m).count("1")
 
 
 def _entry_plan(rec: Dict[str, Any], price: float, equity: float, cap_today: float,
@@ -395,6 +462,7 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
     min_bars = int(cfg.get("min_bars", 80))
     min_tail = int(cfg.get("min_tail_bars", 5))
     single_cap = float(cfg.get("single_cap", 0.05))
+    wyckoff_window = max(1, int(cfg.get("wyckoff_window") or 1))
     risk_per_trade = float(D.risk_per_trade)
     freq = dict(D._cfg.get("frequency") or {})
     dd_cfg = dict(D._cfg.get("drawdown") or {})
@@ -423,7 +491,10 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
     gates = {"entries": 0, "max_pos": 0, "freq_day": 0, "freq_day_pct": 0,
              "freq_week": 0, "freq_month": 0, "cash": 0, "market_cap": 0,
              "pause_streak": 0, "pause_week": 0, "month_dd": 0, "year_dd": 0,
-             "demon": 0, "wyckoff": 0, "ma": 0, "lots": 0, "bad_stop": 0}
+             "demon": 0, "wyckoff": 0, "ma": 0, "lots": 0, "bad_stop": 0,
+             "scanned": 0, "no_signal": 0}
+    gate_cache: Dict[str, Dict[str, Any]] = {}
+    demon_thr = _demon_thresholds() if use_risk_filter else {}
     cooldown: Dict[str, int] = {}
     stop_streak = 0
     entry_freeze_until = -1          # 连续止损停 N 个交易日（按交易日序号）
@@ -550,24 +621,36 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
                 i = code_idx.get(code, {}).get(day)
                 if i is None or i < min_bars or i > len(dfc) - min_tail:
                     continue
+                gates["scanned"] += 1
+                # 判据成本排序（2026-11-30）：先查「预计算好的廉价闸」
+                # （威科夫背景/妖股，O(1)），只有全部通过的才付最贵的
+                # analyze_buy_signals（约 45ms：分型/笔/中枢+周线重采样）。
+                # 各闸是 AND 关系，重排不改变任何入场结论。
+                gc = gate_cache.get(code)
+                if gc is None:
+                    idxs = [code_idx[code][d] for d in days if d in code_idx.get(code, {})]
+                    lo = (min(idxs) if idxs else i) - wyckoff_window + 1
+                    hi = max(idxs) if idxs else i
+                    gc = gate_cache[code] = _precompute_gates(
+                        code, dfc, lo, hi, wyckoff_window, use_risk_filter, demon_thr)
+                if use_risk_filter and (gc["demon"] or {}).get(i, False):
+                    gates["demon"] += 1
+                    continue
+                if _wyckoff_score_at(gc, i, wyckoff_window) < wyckoff_min:
+                    gates["wyckoff"] += 1
+                    continue
                 # 判据窗口：最近 analysis_window 根（预热历史长时控成本）；
                 # 窗口内因果指标（MACD/分型/笔/中枢/均线）末根值不变
                 win = int(cfg.get("analysis_window") or 0)
                 prefix = dfc.iloc[max(0, i - win + 1): i + 1] if win > 0 else dfc.iloc[: i + 1]
-                if use_risk_filter and _demon_hit(code):
-                    gates["demon"] += 1
+                ma_score, _ = _ma_score_of(prefix)
+                if ma_score < ma_min:
+                    gates["ma"] += 1
                     continue
                 buy = analyze_buy_signals(prefix, resample_week(prefix), None)
                 rec = buy.get("recommendation", {}) or {}
                 if rec.get("action") != "买入" or not rec.get("entry_price"):
-                    continue
-                wscore, _ = _wyckoff_score(prefix)
-                if wscore < wyckoff_min:
-                    gates["wyckoff"] += 1
-                    continue
-                ma_score, _ = _ma_score_of(prefix)
-                if ma_score < ma_min:
-                    gates["ma"] += 1
+                    gates["no_signal"] += 1
                     continue
                 price = float(dfc["close"].iloc[i])
                 ok, reason, shares, pos_size, cost = _entry_plan(
@@ -651,5 +734,9 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
         "skipped": [],
         "notes": ["组合级 PIT 回测：投研结论逐日复现（三步法闸/纪律仓位/大盘总仓/频率闸/熔断）+ 历史仓位与净值重建",
                   "简化假设：信号日收盘价成交、T+1 与滑点费用不模拟，结果偏乐观，仅供参考",
-                  f"判据窗口：开仓扫描取最近 {int(cfg.get('analysis_window') or 0)} 根（预热历史只供结构预热）"],
+                  f"判据窗口：开仓扫描取最近 {int(cfg.get('analysis_window') or 0)} 根（预热历史只供结构预热）",
+                  (f"威科夫背景验证：同 bar 口径（近 1 根）" if wyckoff_window <= 1 else
+                   f"威科夫背景验证：近 {wyckoff_window} 个交易日内出现过即计分（回测口径，"
+                   f"实盘命令单闸仍为同 bar；传 wyckoff_window=1 可回到严格口径）"),
+                  f"妖股过滤：{'逐 bar PIT 判定' if use_risk_filter else '已关闭'}"],
     }
