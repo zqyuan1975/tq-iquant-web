@@ -107,6 +107,8 @@ def _check_tdx_restarted() -> None:
         return
 
     # ---- ② DLL 连接探活：同 PID 但 tqcenter 连接可能断开（盘中网络抖动等） ----
+    # 探活通过 → 连接保持原状，不得重置 _tq_initialized（否则下次 get_tq() 会每
+    # 30s 重新 initialize 一次 DLL）；只有探活失败才重置，交由 get_tq() 重连。
     if _tq is not None and _tq_initialized:
         try:
             _tq.get_stock_list(market=0)
@@ -116,8 +118,6 @@ def _check_tdx_restarted() -> None:
                 exc_info=True)
             _tq = None
             _tq_initialized = False
-    _tq_initialized = False
-    _tdx_pid = new_pid
 
 # P2-7：锁获取超时默认值/进程内缓存。读 config.yaml 有磁盘 IO，TQ 调用是热路径，
 # 只在首次获取时读一次；改配置需重启（config.yaml 说明同此）。

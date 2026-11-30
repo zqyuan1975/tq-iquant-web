@@ -207,15 +207,17 @@ def check_config_fingerprint() -> Dict[str, Any]:
 
 
 def check_vendor_integrity() -> Dict[str, Any]:
-    """vendored 缠论代码完整性：全部 .py 文件 SHA256 与上次快照比对（漂移→阻拦级）。"""
+    """vendored 缠论代码完整性：全部 .py 文件 SHA256 与上次快照比对（漂移→警告级）。"""
     files = _vendor_files()
     if not files:
         return {"ok": True, "detail": "vendor/chan_v12 不存在（未部署缠论线）", "level": "info"}
+    vendor_dir = MAIN / "vendor/chan_v12"
     fp = _load_fingerprints()
     changed = []
     for p in files:
         sha = _sha256(p)
-        key = f"vendor:{p.name}"
+        # 键用相对路径：只用文件名会让多个 __init__.py 撞同一键 → 永久误报「变更」
+        key = f"vendor:{p.relative_to(vendor_dir).as_posix()}"
         prev = fp.get(key)
         if prev is None:
             fp[key] = sha or ""
@@ -225,7 +227,7 @@ def check_vendor_integrity() -> Dict[str, Any]:
         for p in files:
             sha = _sha256(p)
             if sha:
-                fp[f"vendor:{p.name}"] = sha
+                fp[f"vendor:{p.relative_to(vendor_dir).as_posix()}"] = sha
         _save_fingerprints(fp)
         # vendor 变更在开发环境常见（test_vendor_sync 已守护双源同步），
         # 降级为 warning 不阻拦——只提示人工确认变更经审计流程
@@ -237,17 +239,30 @@ def check_vendor_integrity() -> Dict[str, Any]:
 
 
 def check_single_instance_lock() -> Dict[str, Any]:
-    """单实例锁：runtime server.json 存在且 supervisor.lock 未被清（锁丢失→阻拦级）。"""
+    """单实例锁：仅 **supervised**（自愈/桌面壳）模式要求 lock 文件存在。
+
+    ``server.lock`` / ``supervisor.lock`` 只由 ``core.supervisor`` 获取（防自愈
+    模式双开）。源码直启（``uv run uvicorn core.main:app`` / manage.ps1）本来
+    就不持锁，此时「无锁文件」是正常形态——若按 critical 处理会把源码运行误判
+    成「多实例并发」，进而按规则拦掉全部新回测/新会话（2026-11-30 实证）。
+    """
     lock_dir = MAIN / "data/runtime"
     server_lock = lock_dir / "server.lock"
     supervisor_lock = lock_dir / "supervisor.lock"
     server_json = lock_dir / "server.json"
     if not server_json.is_file():
         return {"ok": True, "detail": "server.json 不存在（源码运行或未启动）", "level": "info"}
-    # 双击/部署模式应有 lock 文件
-    locks_ok = server_lock.is_file() or supervisor_lock.is_file()
-    if locks_ok:
+    if server_lock.is_file() or supervisor_lock.is_file():
         return {"ok": True, "detail": "单实例锁存在", "level": "info"}
+    try:
+        info = json.loads(server_json.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        info = {}
+    supervised = bool(info.get("supervised")) or os.environ.get("TQ_SUPERVISED") == "1"
+    if not supervised:
+        return {"ok": True,
+                "detail": f"源码直启模式（未启用 supervisor，lock 不适用；pid={info.get('pid') or '?'}）",
+                "level": "info"}
     return {"ok": False,
             "detail": "单实例锁丢失（server.json 存在但 lock 文件不在）——可能多实例并发",
             "level": "critical"}

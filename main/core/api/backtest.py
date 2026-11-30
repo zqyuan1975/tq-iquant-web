@@ -632,6 +632,11 @@ def run_backtest(req: BacktestRequest, db: Session = Depends(get_db)):
         )
     try:
         payload = _run_p2(_svc_run_backtest, db, ps, req)
+        # preflight 拒绝等「未落 record 的失败」以 dict 形式返回：必须转成显式错误，
+        # 否则 HTTP 200 + code=0 + 无 record_id，前端只会表现为「点了没反应」。
+        if isinstance(payload, dict) and payload.get("status") == "failed" \
+                and payload.get("error"):
+            return err(409, payload["error"])
         if req.pairing_plan_id:
             try:
                 from core.services import pairing_service

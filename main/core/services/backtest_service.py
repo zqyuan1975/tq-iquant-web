@@ -5245,6 +5245,8 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
     from core.services.security_guard import security_preflight
     _sec_err = security_preflight(db)
     if _sec_err is not None:
+        # 必须落日志：本分支不写 record，若只回 dict 使用者会看到「点发起后毫无反应」
+        logger.warning("回测被安全防护 preflight 拒绝：%s", _sec_err[1])
         return {"status": "failed", "error": _sec_err[1]}
     strategies = (
         db.query(Strategy)

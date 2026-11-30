@@ -822,6 +822,34 @@ def test_post_backtest_409_when_already_running(client, monkeypatch):
     assert resp2.json()["code"] == 0
 
 
+def test_post_backtest_preflight_block_surfaces_error(client, monkeypatch):
+    """安全防护 preflight 拒绝（不落 record、仅返回 status=failed）→ 必须转成可见错误。
+
+    2026-11-30 实证：源码直启被「单实例锁」误判 critical 后，服务层回 dict，
+    路由层仍以 code=0 返回 → 前端点「发起回测」后毫无反应、也不落任何记录。
+    契约：失败必须给非 0 code + message，前端才能提示原因。
+    """
+    c, Session = client
+    db = Session()
+    ps_id, _, _ = _seed(db)
+    db.close()
+    payload = _post_payload(ps_id, "sec_block_test")
+
+    monkeypatch.setattr(
+        bt_api, "_svc_run_backtest",
+        lambda *a, **kw: {"status": "failed", "error": "安全防护阻拦：单实例锁丢失"})
+
+    resp = c.post("/api/backtest", json=payload)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["code"] == 409
+    assert "安全防护阻拦" in body["message"]
+    # 未进入回测主链路 → 不落 record
+    db = Session()
+    assert db.query(BacktestRecord).filter_by(name="sec_block_test").count() == 0
+    db.close()
+
+
 def test_post_backtest_lock_released_after_failure(client, monkeypatch):
     """回测中途抛异常（→ 500）后，锁必须已释放——后续回测不被 409 误拒（防永久楔死）。"""
     c, Session = client
