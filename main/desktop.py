@@ -171,7 +171,68 @@ def _wait_for_instance(timeout: float):
     return None
 
 
+def _run_python_subprocess(argv: list) -> int:
+    """封装态下把本程序当 Python 解释器用（缠论等模块的子进程入口）。
+
+    签名等价于 ``python <args...>``：支持 ``-c CODE``、``-m MODULE``、``script.py``。
+    必须最先分派：否则子进程参数被桌面壳忽略，会像用户实测那样「再拉起一个
+    平台主窗口」（点缠论复盘后主窗口里套出第二个实例）。源码态不会走到这里。
+    """
+    import runpy
+
+    rest = argv[argv.index("--py-subproc") + 1:]
+    if not rest:
+        sys.stderr.write("--py-subproc 缺少参数\n")
+        return 2
+    head, tail = rest[0], rest[1:]
+    saved = sys.argv
+    try:
+        if head == "-c":
+            if not tail:
+                sys.stderr.write("--py-subproc -c 缺少代码\n")
+                return 2
+            sys.argv = ["-c", *tail[1:]]
+            exec(compile(tail[0], "<string>", "exec"),
+                 {"__name__": "__main__", "__file__": "<string>"})
+        elif head == "-m":
+            if not tail:
+                sys.stderr.write("--py-subproc -m 缺少模块名\n")
+                return 2
+            sys.argv = [tail[0], *tail[1:]]
+            runpy.run_module(tail[0], run_name="__main__", alter_sys=True)
+        else:
+            sys.argv = [head, *tail]
+            runpy.run_path(head, run_name="__main__")
+    except SystemExit as exc:
+        if exc.code is None:
+            return 0
+        return exc.code if isinstance(exc.code, int) else 1
+    finally:
+        sys.argv = saved
+    return 0
+
+
+def _looks_like_python_argv(argv: list) -> bool:
+    """参数是否形如 python 命令行（``-c`` / ``-m`` / ``xxx.py``）。"""
+    if not argv:
+        return False
+    head = argv[0]
+    return head in ("-c", "-m") or head.lower().endswith(".py")
+
+
 def main() -> int:
+    # 封装态下本 exe 兼作 Python 解释器（缠论子进程），优先分派，绝不进桌面壳
+    if "--py-subproc" in sys.argv:
+        return _run_python_subprocess(sys.argv)
+
+    from core.config import is_frozen_app
+
+    # 兜底：任何遗留的「用 sys.executable 起 python 子进程」写法，在封装态都会
+    # 被识别成 python 调用并就地分派，避免再套出一个平台主窗口。
+    if is_frozen_app() and _looks_like_python_argv(sys.argv[1:]):
+        logger.warning("检测到 python 式子进程参数，按解释器分派：%s", sys.argv[1:])
+        return _run_python_subprocess([sys.argv[0], "--py-subproc", *sys.argv[1:]])
+
     # 自愈模式与后端子进程模式交给 supervisor（同一条源码/打包路径）
     if "--supervise" in sys.argv or "--serve" in sys.argv:
         from core.supervisor import main as supervisor_main

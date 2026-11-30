@@ -8,7 +8,6 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import sys
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -207,10 +206,11 @@ def rebuild_review(day: str) -> Dict[str, Any]:
         return {"date": day, "status": "failed", "error": "日期格式应为 YYYYMMDD"}
     root = Path(vendor_path())
     from .chan_engine_runner import SUBPROCESS_ENV
+    from .subproc import python_command
 
     try:
         proc = subprocess.run(
-            [sys.executable, "main.py", "reconcile", "--date", normalized],
+            python_command(["main.py", "reconcile", "--date", normalized]),
             cwd=root, capture_output=True, text=True, timeout=900,
             env=SUBPROCESS_ENV, encoding="utf-8", errors="replace",
         )

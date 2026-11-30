@@ -29,7 +29,6 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import sys
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -520,9 +519,10 @@ def health() -> Dict[str, Any]:
 
     try:
         from .chan_engine_runner import SUBPROCESS_ENV
+        from .subproc import python_command
 
         proc = subprocess.run(
-            [sys.executable, "cache_guard.py", target],
+            python_command(["cache_guard.py", target]),
             cwd=root, capture_output=True, text=True, timeout=120,
             env=SUBPROCESS_ENV, encoding="utf-8", errors="replace",
         )

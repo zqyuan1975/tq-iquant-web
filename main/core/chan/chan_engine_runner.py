@@ -12,12 +12,12 @@ from __future__ import annotations
 import json
 import os
 import subprocess
-import sys
 import tempfile
 from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .adapter import vendor_path
+from .subproc import python_command
 
 # Windows 控制台默认 GBK，vendored CLI（main.py / cache_guard.py）会打印 emoji
 # 与中文——子进程不强制 UTF-8 就会在任何判据运行前死于 UnicodeEncodeError
@@ -476,7 +476,7 @@ def run_holdings(positions: List[Dict[str, Any]], asof: Optional[str] = None) ->
         Path(inp).write_text(
             json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8")
         proc = subprocess.run(
-            [sys.executable, "-c", _HOLDINGS_RUNNER, root, inp],
+            python_command(["-c", _HOLDINGS_RUNNER, root, inp]),
             cwd=root, capture_output=True, text=True, timeout=600,
         )
         if proc.returncode != 0:
@@ -496,7 +496,7 @@ def run_discipline(cfg: Dict[str, Any]) -> Dict[str, Any]:
         Path(inp).write_text(
             json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8")
         proc = subprocess.run(
-            [sys.executable, "-c", _DISCIPLINE_RUNNER, root, inp],
+            python_command(["-c", _DISCIPLINE_RUNNER, root, inp]),
             cwd=root, capture_output=True, text=True, timeout=120,
             env=SUBPROCESS_ENV, encoding="utf-8", errors="replace",
         )
@@ -521,7 +521,7 @@ def run_signals(codes: List[str], asof: str) -> Dict[str, Any]:
             encoding="utf-8",
         )
         proc = subprocess.run(
-            [sys.executable, "-c", _SIGNAL_RUNNER, root, inp],
+            python_command(["-c", _SIGNAL_RUNNER, root, inp]),
             cwd=root, capture_output=True, text=True, timeout=600,
             env=SUBPROCESS_ENV, encoding="utf-8", errors="replace",
         )
@@ -611,7 +611,7 @@ def run_intraday(codes: List[str], include_forming: bool = False) -> Dict[str, A
             encoding="utf-8",
         )
         proc = subprocess.run(
-            [sys.executable, "-c", _INTRADAY_RUNNER, root, inp, out],
+            python_command(["-c", _INTRADAY_RUNNER, root, inp, out]),
             cwd=root, capture_output=True, text=True, timeout=300,
             env=SUBPROCESS_ENV, encoding="utf-8", errors="replace",
         )
@@ -666,7 +666,7 @@ def run_portfolio_engine(dfs: Dict[str, Any], index_rows: List[Dict[str, Any]],
         Path(inp).write_text(
             json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8")
         proc = subprocess.run(
-            [sys.executable, "-c", _PORTFOLIO_RUNNER, root, inp],
+            python_command(["-c", _PORTFOLIO_RUNNER, root, inp]),
             cwd=root, capture_output=True, text=True, timeout=1800,
             env=SUBPROCESS_ENV, encoding="utf-8", errors="replace",
         )
@@ -732,7 +732,7 @@ def run_chart(code: str, asof: Optional[str] = None) -> Dict[str, Any]:
             json.dumps({"code": code, "asof": asof, "out": out}, ensure_ascii=False),
             encoding="utf-8")
         proc = subprocess.run(
-            [sys.executable, "-c", _CHART_RUNNER, root, inp],
+            python_command(["-c", _CHART_RUNNER, root, inp]),
             cwd=root, capture_output=True, text=True, timeout=300,
             env=SUBPROCESS_ENV, encoding="utf-8", errors="replace",
         )
@@ -756,10 +756,8 @@ def run_engine(dfs: Dict[str, Any], asof: Optional[str] = None) -> Dict[str, Any
         # default=str 把 pandas Timestamp/date 转 ISO 字符串；子进程构造 DataFrame
         # 后 buy_points 用 pd.to_datetime 兼容字符串日期。
         Path(inp).write_text(json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8")
-        # 用平台解释器的绝对路径（.venv 或系统 Python），保证 pandas 版本一致
-        exe = sys.executable
         proc = subprocess.run(
-            [exe, "-c", _RUNNER, root, inp],
+            python_command(["-c", _RUNNER, root, inp]),
             cwd=root,
             capture_output=True,
             text=True,
