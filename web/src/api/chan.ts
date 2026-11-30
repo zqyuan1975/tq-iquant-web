@@ -278,6 +278,7 @@ export interface ChanSchedulerStatus {
     auto_executed: Array<{ sheet_id: number; code: string; status: string; engine: string; mode: string }>
     auto_errors: Array<{ sheet_id: number; code?: string; error: string }>
     errors: Array<Record<string, unknown>>
+    forming_alerts: Array<{ code: string; level: string } & Record<string, unknown>>
     last_run: string | null
   }
   next_bar_close: string | null
