@@ -95,8 +95,11 @@ export async function rebuildChanReview(date: string) {
 }
 
 export async function getChanSignals(date: string, codes?: string[]) {
-  const res = await api.get<ApiResponse<{ date: string; rows: ChanSignalRow[]; coverage?: ChanCoverage }>>(
-    '/chan/signals', { params: { date, codes: codes?.join(',') } })
+  // 首次全市场 PIT 复算约 29.5s；给 90s 余量，后端按 (date,codes,数据指纹) 缓存后秒开
+  const res = await api.get<ApiResponse<{
+    date: string; rows: ChanSignalRow[]; coverage?: ChanCoverage
+    cached?: boolean; elapsed_ms?: number
+  }>>('/chan/signals', { params: { date, codes: codes?.join(',') }, timeout: 90000 })
   return res.data.data
 }
 

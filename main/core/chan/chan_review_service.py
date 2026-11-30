@@ -5,9 +5,12 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
+import threading
+import time
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -17,6 +20,90 @@ from .chan_engine_runner import run_signals
 
 # 三步法闸判定缓存（命令单层，(code, trade_date) → 结论；进程内复用防重复子进程）
 _GATE_CACHE: Dict[tuple, Dict[str, Any]] = {}
+
+# 信号明细缓存（2026-11-30）：全市场 219 只子进程约 29.5s，按 (asof, codes, 数据指纹)
+# 做内存 + 磁盘双层缓存；15:30 盘后复盘也会预计算同一 key，页面再次打开秒开。
+_SIGNALS_CACHE_TTL = 1800  # 秒；数据指纹变化会立即失效，TTL 只兜住同批数据
+_SIGNALS_MEM: Dict[str, Dict[str, Any]] = {}
+_SIGNALS_KEY_LOCKS: Dict[str, threading.Lock] = {}
+_SIGNALS_MEM_LOCK = threading.Lock()
+
+
+def _signals_cache_dir() -> Path:
+    try:
+        from core.config import app_root
+        return Path(app_root()) / "data" / "chan" / "signals_cache"
+    except Exception:  # noqa: BLE001
+        return Path("data") / "chan" / "signals_cache"
+
+
+def _cache_data_signature() -> str:
+    """vendored 数据缓存指纹：文件数 + 最新 mtime + mtime 求和；刷新后自动失效。"""
+    base = Path(vendor_path()) / "state" / "data_cache"
+    try:
+        values = []
+        with os.scandir(base) as it:
+            for entry in it:
+                if entry.is_file():
+                    values.append(entry.stat().st_mtime_ns)
+    except OSError:
+        return "0:0:0"
+    if not values:
+        return "0:0:0"
+    return f"{len(values)}:{max(values)}:{sum(values)}"
+
+
+def _signals_cache_key(asof: str, codes: List[str]) -> str:
+    digest = hashlib.sha1(",".join(sorted(codes)).encode("utf-8")).hexdigest()[:16]
+    return f"{asof}_{digest}"
+
+
+def _read_signals_cache(key: str, signature: str) -> Optional[Dict[str, Any]]:
+    now = time.time()
+    hit = _SIGNALS_MEM.get(key)
+    if (hit and hit.get("signature") == signature
+            and now - float(hit.get("built_at") or 0) < _SIGNALS_CACHE_TTL):
+        return dict(hit.get("payload") or {})
+    path = _signals_cache_dir() / f"{key}.json"
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    built_at = float(data.get("built_at") or 0)
+    if data.get("signature") != signature or now - built_at >= _SIGNALS_CACHE_TTL:
+        return None
+    payload = data.get("payload") or {}
+    _SIGNALS_MEM[key] = {"built_at": built_at, "signature": signature, "payload": payload}
+    return dict(payload)
+
+
+def _write_signals_cache(key: str, signature: str, payload: Dict[str, Any]) -> None:
+    built_at = time.time()
+    _SIGNALS_MEM[key] = {"built_at": built_at, "signature": signature, "payload": payload}
+    try:
+        directory = _signals_cache_dir()
+        directory.mkdir(parents=True, exist_ok=True)
+        path = directory / f"{key}.json"
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps({"signature": signature, "built_at": built_at,
+                                   "payload": payload}, ensure_ascii=False),
+                       encoding="utf-8")
+        os.replace(tmp, path)
+        cutoff = built_at - 2 * 86400
+        for entry in directory.iterdir():
+            try:
+                if entry.is_file() and entry.stat().st_mtime < cutoff:
+                    entry.unlink()
+            except OSError:
+                continue
+    except OSError:
+        pass  # 缓存落盘失败不影响本次结果
+
+
+def clear_signals_cache() -> None:
+    """测试/数据重算用：清空进程内缓存（磁盘文件按数据指纹/TTL 自然失效）。"""
+    _SIGNALS_MEM.clear()
+
 
 
 def three_step_gate(code: str, trade_date: str) -> Dict[str, Any]:
@@ -150,10 +237,31 @@ def get_signals(day: str, codes: Optional[List[str]] = None) -> Dict[str, Any]:
     asof = f"{normalized[:4]}-{normalized[4:6]}-{normalized[6:]}"
     selected = list(codes) if codes else get_codes()
     if not selected:
-        return {"date": day, "rows": [], "coverage": coverage()}
+        return {"date": day, "rows": [], "coverage": coverage(), "cached": False}
 
-    result = run_signals(selected, asof)
-    return {"date": day, "rows": result.get("rows") or [], "coverage": coverage()}
+    started = time.perf_counter()
+    signature = _cache_data_signature()
+    key = _signals_cache_key(asof, selected)
+    hit = _read_signals_cache(key, signature)
+    if hit is not None:
+        hit["cached"] = True
+        hit["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
+        return hit
+
+    with _SIGNALS_MEM_LOCK:
+        lock = _SIGNALS_KEY_LOCKS.setdefault(key, threading.Lock())
+    # 同 key 并发只算一次：第二个请求在这里等待，拿到第一个请求写好的缓存
+    with lock:
+        hit = _read_signals_cache(key, signature)
+        computed = hit is None
+        if hit is None:
+            result = run_signals(selected, asof)
+            hit = {"date": day, "rows": result.get("rows") or [], "coverage": coverage()}
+            _write_signals_cache(key, signature, hit)
+    payload = dict(hit)
+    payload["cached"] = not computed
+    payload["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
+    return payload
 
 
 def get_discipline() -> Dict[str, Any]:

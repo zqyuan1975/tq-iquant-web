@@ -1,0 +1,71 @@
+"""信号明细缓存 + 命令单事件流上限（2026-11-30）。
+
+缓存依赖注入：不跑真实子进程、不读真实 vendored 缓存、不写仓库文件。
+"""
+from __future__ import annotations
+
+import inspect
+from pathlib import Path
+
+import pytest
+
+
+@pytest.fixture(autouse=True)
+def _clear():
+    from core.chan import chan_review_service as review
+    review.clear_signals_cache()
+    yield
+    review.clear_signals_cache()
+
+
+def test_get_signals_caches_by_date_codes_and_data_fingerprint(monkeypatch, tmp_path):
+    from core.chan import chan_review_service as review
+    from core.chan import chan_engine_runner
+
+    calls = []
+
+    def _run(codes, asof):
+        calls.append((tuple(codes), asof))
+        return {"rows": [{"code": codes[0], "date": asof}]}
+
+    # get_signals 内部是局部 import，必须打到 runner 模块
+    monkeypatch.setattr(chan_engine_runner, "run_signals", _run)
+    monkeypatch.setattr(review, "coverage", lambda: {"mode": "restricted"})
+    monkeypatch.setattr(review, "_signals_cache_dir", lambda: Path(tmp_path))
+    monkeypatch.setattr(review, "_cache_data_signature", lambda: "sig-1")
+
+    first = review.get_signals("20261128", codes=["000333"])
+    second = review.get_signals("20261128", codes=["000333"])
+    assert first["cached"] is False and len(calls) == 1
+    assert second["cached"] is True and len(calls) == 1
+    assert second["rows"][0]["code"] == "000333"
+
+    # 不同标的 → 独立 key
+    review.get_signals("20261128", codes=["600011"])
+    assert len(calls) == 2
+
+    # 数据指纹变化（刷新）→ 立即失效重算
+    monkeypatch.setattr(review, "_cache_data_signature", lambda: "sig-2")
+    third = review.get_signals("20261128", codes=["000333"])
+    assert third["cached"] is False and len(calls) == 3
+
+
+def test_get_signals_empty_pool_short_circuits(monkeypatch):
+    from core.chan import chan_review_service as review
+
+    called = {"n": 0}
+    monkeypatch.setattr(review, "get_codes", lambda: [])
+    monkeypatch.setattr(review, "run_signals", lambda codes, asof: called.update(n=1))
+
+    out = review.get_signals("20261128")
+    assert out["rows"] == [] and out["cached"] is False and called["n"] == 0
+
+
+def test_sheet_events_is_bounded_async_heartbeat():
+    from core.api import chan
+
+    # async 生成器 + 固定 10 次心跳，不再 while True 阻塞线程池 worker
+    assert inspect.iscoroutinefunction(chan.sheet_events)
+    source = inspect.getsource(chan.sheet_events)
+    assert "for _ in range(10)" in source
+    assert "while True:" not in source

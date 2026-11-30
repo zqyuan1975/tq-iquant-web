@@ -155,6 +155,11 @@ watch(selectedDate, () => {
 
 // ---- 信号明细 ----
 const signalRows = ref<ChanSignalRow[]>([])
+const signalCacheHit = ref(false)
+const signalsSlow = ref(false)
+const signalsInFlight = new Map<string, Promise<void>>()
+let signalsSeq = 0
+let signalsSlowTimer: ReturnType<typeof setTimeout> | null = null
 const { columns, filterSpecs, filterState, searchText, page, pageSize, totalPages,
         pagedRows, displayedCount, totalCount, toggleSort, setPage, setPageSize, reset } =
   useTable<ChanSignalRow>(signalRows, {
@@ -176,20 +181,45 @@ const { columns, filterSpecs, filterState, searchText, page, pageSize, totalPage
   })
 
 async function loadSignals() {
-  if (!selectedDate.value) return
+  const day = selectedDate.value
+  if (!day) return
+  // in-flight 去重：同一日期并发只发一次（复盘正文点代码 + tab watch 会撞车）
+  const existing = signalsInFlight.get(day)
+  if (existing) return existing
+  const seq = ++signalsSeq
+  signalsSlow.value = false
+  if (signalsSlowTimer) clearTimeout(signalsSlowTimer)
+  signalsSlowTimer = setTimeout(() => {
+    if (seq === signalsSeq) signalsSlow.value = true
+  }, 12000)
   loading.value = true
-  try {
-    const d = await getChanSignals(selectedDate.value)
-    signalRows.value = d.rows || []
-    if (d.coverage) {
-      coverageFrom.value = d.coverage.coverage_from || coverageFrom.value
-      mode.value = d.coverage.mode || mode.value
+  const task = (async () => {
+    try {
+      const d = await getChanSignals(day)
+      if (seq !== signalsSeq) return  // 过期响应丢弃（日期已切换）
+      signalRows.value = d.rows || []
+      signalCacheHit.value = !!d.cached
+      if (d.coverage) {
+        coverageFrom.value = d.coverage.coverage_from || coverageFrom.value
+        mode.value = d.coverage.mode || mode.value
+      }
+    } catch (e: any) {
+      if (seq === signalsSeq) {
+        errorMsg.value = e?.code === 'ECONNABORTED'
+          ? '信号计算超时（首次约 30 秒），请稍后重试；已算过的日期会命中缓存'
+          : (e?.message || '加载信号失败')
+      }
+    } finally {
+      if (seq === signalsSeq) {
+        loading.value = false
+        signalsSlow.value = false
+        if (signalsSlowTimer) clearTimeout(signalsSlowTimer)
+      }
+      signalsInFlight.delete(day)
     }
-  } catch (e: any) {
-    errorMsg.value = e?.message || '加载信号失败'
-  } finally {
-    loading.value = false
-  }
+  })()
+  signalsInFlight.set(day, task)
+  return task
 }
 
 // ---- 纪律参数 ----
@@ -430,8 +460,11 @@ watch(reviewSections, decorateMarkdown)
 
 function gotoSignals(code: string) {
   searchText.value = code
-  tab.value = 'signals'
-  loadSignals()
+  if (tab.value === 'signals') {
+    loadSignals()  // 已在本页：手动刷新；切页场景由 watch(tab) 统一触发，避免双算
+  } else {
+    tab.value = 'signals'
+  }
 }
 
 // ---- 单票缠论结构图（信号明细行 → 内嵌查看器） ----
@@ -604,7 +637,11 @@ void renderedMarkdown
     <!-- 信号明细 -->
     <div v-else-if="tab === 'signals'">
       <div v-if="loading" class="card" style="padding:12px;margin-bottom:12px;color:var(--ink-soft)">
-        正在按 vendored v1.2 判据计算全缓存标的（约数秒）…
+        正在按 vendored v1.2 判据计算全缓存标的（首次约 30 秒，之后命中缓存秒开）…
+        <span v-if="signalsSlow"> 仍在计算（全市场 PIT 复算，请稍候）…</span>
+      </div>
+      <div v-else-if="signalCacheHit" class="form-hint" style="margin-bottom:8px">
+        本次命中信号缓存（同一日期/标的/数据指纹，30 分钟内复用）
       </div>
       <TableToolbar :filters="filterSpecs" :keyword="{ label: '代码/名称' }"
         :search-text="searchText" :filter-state="filterState"

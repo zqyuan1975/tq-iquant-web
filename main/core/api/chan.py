@@ -253,15 +253,22 @@ def sheet_fill(sheet_id: int, payload: Dict[str, Any] = Body(...), db=Depends(_d
 # ---------------- SSE 事件流 ----------------
 
 @router.get("/sheet/{sheet_id}/events")
-def sheet_events(sheet_id: int):
-    """命令单事件流：保活心跳 + 状态变更时前端轮询兜底。"""
+async def sheet_events(sheet_id: int):
+    """命令单事件流（兼容保留）：有限心跳，最多约 5 分钟后自动结束。
+
+    前端从未调用（命令单状态刷新走 ``GET /sheet/{id}`` 轮询）；此前是
+    ``while True`` + 阻塞 sleep，每个连接永久占用一个线程池 worker。
+    改为 async + 上限，连接到期主动收尾，避免线程泄漏。
+    """
     import asyncio
 
-    def gen():
+    async def gen():
         yield 'data: ' + json.dumps({"type": "connected", "sheet_id": sheet_id}) + '\n\n'
-        while True:
-            yield 'data: ' + json.dumps({"type": "ping", "time": datetime.now().isoformat()}) + '\n\n'
-            import time
-            time.sleep(30)
+        for _ in range(10):
+            await asyncio.sleep(30)
+            yield 'data: ' + json.dumps({"type": "ping",
+                                         "time": datetime.now().isoformat()}) + '\n\n'
+        yield 'data: ' + json.dumps({"type": "bye",
+                                     "reason": "bounded_heartbeat"}) + '\n\n'
 
     return StreamingResponse(gen(), media_type="text/event-stream")
