@@ -146,10 +146,13 @@ def test_execute_live_blocked_while_main_session_running(db):
     sheet = _seed_approved_sheet(db)
     _seed_running_live_session(db)
     out = execute_sheet(sheet.id, db, engine="tdx_tq", mode="live")
-    assert out["ok"] is False and "栏目互斥" in out["error"]
+    assert out["ok"] is False and "交易互斥" in out["error"]
+    # 拦截必须留痕在命令单 note（命令单表无 live_session_id 外键）
+    db.refresh(sheet)
+    assert "交易互斥拦截" in str(sheet.note or "")
     # simulation 不受限（互斥只挡真单）
     out2 = execute_sheet(sheet.id, db, engine="iquant", mode="simulation")
-    assert "栏目互斥" not in str(out2.get("error"))
+    assert "交易互斥" not in str(out2.get("error"))
 
 
 def test_chan_live_inflight_blocks_start_session_preflight(db):

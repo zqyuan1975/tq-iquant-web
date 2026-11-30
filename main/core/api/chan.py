@@ -138,7 +138,7 @@ def scheduler_toggle(payload: Dict[str, Any] = Body(...)):
 def auto_trade_toggle(payload: Dict[str, Any] = Body(...)):
     """运行时启停缠论实盘「自动交易」（仅本进程；持久默认看 config chan.auto_trade_enabled）。
 
-    开启后调度器生成的 draft 单自动「批准→执行」，纪律闸/买入时段/栏目互斥仍生效；
+    开启后调度器生成的 draft 单自动「批准→执行」，纪律闸/买入时段/交易互斥仍生效；
     关闭即回到 draft 人工确认。不影响主链实盘会话的 execution_mode。
     """
     from core.chan import chan_scheduler

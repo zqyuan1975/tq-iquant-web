@@ -127,7 +127,7 @@ def auto_execute_sheets(db, created: List[dict], now: datetime) -> List[dict]:
       - 仅在 chan.auto_trade_enabled（或运行时开关）开启时生效；
       - OPEN/ADD 只在 14:30-14:50 买入窗口内自动执行，窗口外保持 draft；
       - REDUCE/CLOSE 不受时段限制（止损/止盈无条件执行铁律）；
-      - 执行前 execute_sheet 会再复核纪律闸、数量与栏目互斥；
+      - 执行前 execute_sheet 会再复核纪律闸、数量与交易互斥（键鼠档/桥档）；
       - 关闭开关后不再自动批准，已生成的 draft 仍按原人工流程处理。
     """
     if not auto_trade_enabled() or not created:

@@ -250,7 +250,7 @@ const BACKEND_GATES = [
   'volume_cap_shrink', 'volume_cap_defer',
   'params_drift', 'exposure_cap', 'max_single_position', 'min_cash_reserve',
   'order_amount_cap', 'risk_sell_residual', 'requote', 'insufficient_cash',
-  'after_close_defer', 'keyboard_exclusive', 'peak_seed', 'split_children_lost',
+  'after_close_defer', 'keyboard_exclusive', 'trade_mutex', 'peak_seed', 'split_children_lost',
 ]
 const BACKEND_ACTIONS = [
   'alert', 'apply', 'approve', 'block', 'cancel', 'cancel_requeue', 'error',

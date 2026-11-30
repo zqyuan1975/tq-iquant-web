@@ -891,9 +891,9 @@ class ThsUiDispatcher(OrderDispatcher):
         先拿本通道 GUI 锁再拿跨引擎锁：THS 自己的读表线程只在 G 上排队，
         不会「持 U 等 G」把跨引擎锁攥住饿死 TDX。TDX 只取 U 不取 G，无环。
 
-        注意：UI_AUTO_LOCK 是 threading.RLock，**只在同一后端进程内互斥**；
-        另一个后端进程、独立探针脚本、用户手工操作都不会排队
-        （见 docs/execution-contract.md「同进程互斥」）。
+        注意：UI_AUTO_LOCK 是「线程 RLock + Windows 命名互斥体」的跨进程闸
+        （2026-11-30 起）：同一后端进程内多线程串行，**同机器上其它进程**
+        （第二个后端/独立脚本）也会被同名互斥体挡住；用户手工操作不在其列。
         """
         t = self.UI_LOCK_TIMEOUT if timeout is None else timeout
         return UI_AUTO_LOCK.acquire(timeout=t)

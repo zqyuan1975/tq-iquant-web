@@ -8,8 +8,15 @@
 本模块提供两件套：
 - ``window_image_name(pid)``：进程映像名（ctypes QueryFullProcessImageName，
   带缓存），供弹窗归属判定；
-- ``UI_AUTO_LOCK``：进程级互斥锁——任何鼠标/键盘模拟段落必须持锁执行，
-  双引擎的 UI 自动化在此串行（同进程内不同线程）。
+- ``UI_AUTO_LOCK``：**可重入的跨进程** UI 自动化闸——任何鼠标/键盘模拟段落
+  必须持锁执行。它由「线程 RLock + Windows 命名互斥体」组成：
+
+  * 线程 RLock：同一后端进程内不同线程串行（TDX 确认面板 / THS 执行器）；
+  * 命名互斥体（``Local\\TQ_iQuant_ui_automation``）：同一台机器上**任意进程**
+    之间串行（2026-11-30 补：此前只有 RLock，第二个后端进程 / 独立脚本调用
+    pywinauto 时不会排队，可能和实盘抢同一个桌面）。
+
+  非 Windows 或命名互斥体创建失败 → 退化为纯线程锁并只告警一次（不阻断）。
 
 通道判定：弹窗属主进程映像名含 "tdx" → 通达信；含 "xiadan"/"hexin" → 同花顺。
 """
@@ -22,9 +29,140 @@ from typing import Optional
 
 logger = logging.getLogger(__name__)
 
-# 双引擎 UI 自动化互斥（进程级）：THS _execute_via_ui / TDX _confirm_order_dialog
-# 等鼠标键盘段落持锁串行，防焦点/鼠标竞态。
-UI_AUTO_LOCK = threading.RLock()
+#: 跨进程命名互斥体（Local\ 命名空间：同一登录会话内的所有进程可见）。
+_NAMED_MUTEX = "Local\\TQ_iQuant_ui_automation"
+
+_WAIT_OBJECT_0 = 0x00000000
+_WAIT_ABANDONED = 0x00000080
+_WAIT_TIMEOUT = 0x00000102
+_INFINITE = 0xFFFFFFFF
+
+
+def _k32():
+    """kernel32 句柄（句柄按 64 位声明，避免 ctypes 默认 c_int 截断）。"""
+    k32 = ctypes.windll.kernel32
+    k32.CreateMutexW.restype = ctypes.c_void_p
+    k32.CreateMutexW.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_wchar_p)
+    k32.WaitForSingleObject.restype = ctypes.c_uint32
+    k32.WaitForSingleObject.argtypes = (ctypes.c_void_p, ctypes.c_uint32)
+    k32.ReleaseMutex.restype = ctypes.c_int
+    k32.ReleaseMutex.argtypes = (ctypes.c_void_p,)
+    k32.CloseHandle.restype = ctypes.c_int
+    k32.CloseHandle.argtypes = (ctypes.c_void_p,)
+    return k32
+
+
+class _UIGate:
+    """可重入的「线程 + 跨进程」UI 自动化闸（drop-in 替换 threading.RLock）。
+
+    用法与 RLock 完全一致（``with UI_AUTO_LOCK:`` / ``acquire(timeout=)`` /
+    ``release()``），额外在**跨进程**维度排队：任何持有同名命名互斥体的进程
+    执行键鼠段落时，其它进程会阻塞（fail-closed，而不是抢桌面）。
+    """
+
+    def __init__(self, name: str = _NAMED_MUTEX):
+        self._name = name
+        self._rlock = threading.RLock()
+        self._local = threading.local()
+        self._handle: Optional[int] = None
+        self._handle_failed = False
+
+    # ---- 命名互斥体 ----
+    def _mutex_handle(self) -> Optional[int]:
+        if self._handle is not None or self._handle_failed:
+            return self._handle
+        try:
+            handle = _k32().CreateMutexW(None, 0, self._name)
+        except Exception:  # noqa: BLE001 — 非 Windows / API 不可用
+            self._handle_failed = True
+            logger.warning("跨进程 UI 互斥体不可用（非 Windows？），"
+                           "退化为进程内互斥：%s", self._name)
+            return None
+        if not handle:
+            self._handle_failed = True
+            logger.warning("创建跨进程 UI 互斥体失败：%s", self._name)
+            return None
+        self._handle = int(handle)
+        return self._handle
+
+    def _wait_named(self, blocking: bool, timeout: float) -> bool:
+        """占用命名互斥体。返回 False 表示超时/异常（调用方必须放弃键鼠段落）。"""
+        handle = self._mutex_handle()
+        if not handle:
+            return True
+        if timeout is not None and timeout >= 0:
+            ms = max(1, int(timeout * 1000))
+        elif blocking:
+            ms = _INFINITE
+        else:
+            ms = 0
+        try:
+            rc = int(_k32().WaitForSingleObject(ctypes.c_void_p(handle), ms))
+        except Exception:  # noqa: BLE001
+            logger.exception("等待跨进程 UI 互斥体异常")
+            return False
+        if rc in (_WAIT_OBJECT_0, _WAIT_ABANDONED):
+            # ABANDONED = 上一个持有者进程已退出（内核自动释放），照常占用
+            return True
+        if rc == _WAIT_TIMEOUT:
+            logger.warning("等待跨进程 UI 互斥体超时（%.1fs）：另一进程正占用键鼠",
+                           ms / 1000.0)
+        else:
+            logger.error("等待跨进程 UI 互斥体失败：rc=%s", rc)
+        return False
+
+    def _release_named(self) -> None:
+        handle = self._mutex_handle()
+        if not handle:
+            return
+        try:
+            if not _k32().ReleaseMutex(ctypes.c_void_p(handle)):
+                logger.error("释放跨进程 UI 互斥体失败（非持有线程？）")
+        except Exception:  # noqa: BLE001
+            logger.exception("释放跨进程 UI 互斥体异常")
+
+    # ---- RLock 兼容接口 ----
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        if timeout is None:
+            timeout = -1
+        if timeout is not None and timeout >= 0:
+            got = self._rlock.acquire(timeout=timeout)
+        elif blocking:
+            got = self._rlock.acquire()
+        else:
+            got = self._rlock.acquire(blocking=False)
+        if not got:
+            return False
+        depth = getattr(self._local, "depth", 0)
+        if depth == 0 and not self._wait_named(blocking, timeout):
+            self._rlock.release()
+            return False
+        self._local.depth = depth + 1
+        return True
+
+    def release(self) -> None:
+        depth = getattr(self._local, "depth", 0)
+        if depth <= 0:
+            # 与 threading.RLock 同口径：非持有线程/未持有 → 直接报错，绝不
+            # 「顺手」释放别人的跨进程互斥体（那会让两个进程同时操作桌面）。
+            raise RuntimeError("cannot release un-acquired lock")
+        if depth == 1:
+            self._release_named()
+        self._local.depth = depth - 1
+        self._rlock.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.release()
+        return False
+
+
+# 双引擎 UI 自动化互斥（线程 + 跨进程）：THS _execute_via_ui /
+# TDX _confirm_order_dialog 等鼠标键盘段落持锁串行，防焦点/鼠标竞态。
+UI_AUTO_LOCK = _UIGate()
 
 # 通道 → 属主进程映像名关键词（小写）
 _CHANNEL_PROC_KEYWORDS = {

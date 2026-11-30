@@ -526,10 +526,11 @@ def _defaults() -> dict:
             # → 限价 = 当日首根 1m bar 开盘价（夹涨跌停、quantize 到分）；True →
             # 不按首根 open 定价，改用通道默认对手价，优先成交而非价格可复现。
             "deferred_release_ensure_fill": False,
-            # 键鼠类通道（tdx/ths）互斥：False（默认）＝软拦，未带
-            # ack_keyboard_risk 的启动请求返回 409 要求确认，带 ack 放行并留痕；
-            # True ＝ 硬拦，检测到冲突一律 409（ack 也不放行）。
-            "keyboard_conflict_hard_block": False,
+            # 键鼠类通道（tdx/ths）互斥：True（默认，2026-11-30 起）＝硬拦，
+            # 检测到冲突一律 409（ack 也不放行）——两个通道都要靠同一个鼠标键盘
+            # 桌面下单，物理上不能并行；False 退回软拦，未带 ack_keyboard_risk 的
+            # 启动请求 409 要求确认，带 ack 放行并留痕（仅供异常场景临时放行）。
+            "keyboard_conflict_hard_block": True,
             # H2 参数绑定漂移：False（默认）＝绑定了回测记录的会话启动时若组合参数
             # 与 params_snapshot 不一致，只 WARNING + 决策事件（gate=params_drift）；
             # True ＝ 升级为 409 阻断启动（需先对齐参数）。
@@ -632,7 +633,7 @@ def _defaults() -> dict:
             "vendor_dir": "vendor/chan_v12",
             "require_manual_approval": True,  # 命令单 draft→approved 必须人工确认
             # 自动交易开关（默认关）：开启后调度器生成的 draft 单自动「批准→执行」，
-            # 仍走完整纪律闸/栏目互斥/买入时段/生命周期守护；关闭即回到人工确认。
+            # 仍走完整纪律闸/交易互斥/买入时段/生命周期守护；关闭即回到人工确认。
             "auto_trade_enabled": False,
             # 威科夫背景验证窗口（交易日）：与回测 backtest_engine.wyckoff_window 同口径，
             # 窗口内出现过即计分；传 1 回严格同 bar。

@@ -212,7 +212,9 @@ tq_trade:
   live_sell_scope: platform_only
   intraday_mismatched_risk_enabled: false
   deferred_release_ensure_fill: false
-  keyboard_conflict_hard_block: false
+  # 键鼠类通道（tdx/ths）互斥：true（默认）硬拦，检测到冲突一律 409（ack 也拒）；
+  # false 退回软拦（未带 ack_keyboard_risk 的启动 409 要求确认，带 ack 放行并留痕）
+  keyboard_conflict_hard_block: true
   params_drift_block: false
   # 对账差异台账（默认关闭；关闭时只发既有告警/事件）
   reconciliation_ledger_enabled: false

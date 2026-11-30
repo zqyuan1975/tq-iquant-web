@@ -178,18 +178,6 @@ def execute_sheet(sheet_id: int, db, engine: Optional[str] = None,
     if r.status != "approved":
         return {"ok": False, "error": f"状态 {r.status} 不可执行，须先人工确认（draft→approved）"}
 
-    # 栏目互斥（2026-11-28，用户决策：只允许一个栏目的实盘）：主链实盘会话
-    # 运行中时禁止缠论实盘执行（同一资金账户/同一通达信客户端，并发下单互扰）。
-    # simulation 仿真不下真单，不受限。
-    if str(mode).lower() == "live":
-        from core.models import LiveSession
-        running = db.query(LiveSession).filter(
-            LiveSession.status.in_(("running", "stopping"))).count()
-        if running:
-            return {"ok": False, "error": (
-                f"栏目互斥：主链实盘会话运行中 {running} 个——请先停止主链实盘会话，"
-                "再执行缠论命令单（simulation 仿真不受限）")}
-
     eng = engine or r.engine
     if eng not in ALLOWED_ENGINES:
         return {"ok": False, "error": f"不支持的引擎 {eng}（可选 {sorted(ALLOWED_ENGINES)}）"}
@@ -211,6 +199,38 @@ def execute_sheet(sheet_id: int, db, engine: Optional[str] = None,
     if qty < 100 or qty % 100 != 0:
         return {"ok": False, "error": "命令单缺少合法的 v1.2 计算数量（须为 100 股整数倍且≥100 股）"}
 
+    # 交易互斥（2026-11-30，用户决策：按「是否占用鼠键桌面」分档，双向闭环）：
+    # 键鼠档（tdx_tq/ths_ui）与任何正在运行的键鼠实盘会话互斥；桥档
+    # （iquant/goldminer）只与**同引擎**占用互斥（同终端同账户）。两者可并行。
+    # simulation 不下真单，不受限。占位在锁内登记并保留到「submitted 已落库」
+    # 之后释放，闭合两个入口同时通过检查的竞态窗口。
+    from core.services import trade_mutex as mutex
+    tier = mutex.tier_of(ALLOWED_ENGINES[eng])
+    token = ""
+    if str(mode).lower() == "live":
+        try:
+            token = mutex.reserve(
+                owner="chan:%s" % r.id, tier=tier,
+                engine=ALLOWED_ENGINES[eng],
+                db_check=lambda: mutex.live_session_conflict(
+                    db, tier, ALLOWED_ENGINES[eng]),
+                note="缠论命令单 #%s %s" % (r.id, code),
+            )
+        except mutex.TradeGateBusy as busy:
+            _note_mutex_block(db, r, busy.message)
+            return {"ok": False, "error": busy.message, "rule": busy.rule,
+                    "detail": busy.payload}
+    try:
+        return _execute_reserved(db, r, code, eng, mode, price, qty, snap)
+    finally:
+        # 释放交易互斥占位：成功路径已把 submitted（live）落库，主链启动侧读 DB
+        # 即可看到在途真单；失败路径释放，避免长时间占住键鼠档。
+        mutex.release(token)
+
+
+def _execute_reserved(db, r, code: str, eng: str, mode: str,
+                      price, qty: int, snap: Dict[str, Any]) -> Dict[str, Any]:
+    """互斥占位已登记后的执行体（纪律复核 → 下单 → 落 submitted 回执）。"""
     # 执行前按当前独立线历史复核一次纪律闸，防止审批期间新增成交导致超频/超仓。
     from . import chan_discipline_service as discipline
     gate_input = snap.get("discipline_input")
@@ -282,3 +302,25 @@ def execute_sheet(sheet_id: int, db, engine: Optional[str] = None,
                 "engine": eng, "result": str(result)}
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": f"执行失败：{exc}"}
+
+
+_MUTEX_NOTE_TAG = "交易互斥拦截"
+
+
+def _note_mutex_block(db, r, message: str) -> None:
+    """把互斥拦截原因写进命令单 note（可见、可审计；同因去重避免刷屏）。
+
+    命令单表无 live_session_id 外键，写 LiveDecisionEvent 会污染主链统计，
+    所以拦截留痕落在命令单自身。
+    """
+    try:
+        text = f"{_MUTEX_NOTE_TAG}：{message}"
+        if _MUTEX_NOTE_TAG in str(r.note or "") and text[:120] in str(r.note or ""):
+            return
+        r.note = (((str(r.note) + "；") if r.note else "") + text)[:500]
+        db.commit()
+    except Exception:  # noqa: BLE001 — 留痕失败不得改变拦截结论
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass

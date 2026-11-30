@@ -154,6 +154,7 @@ export const GATE_LABEL: Record<string, string> = {
   insufficient_cash: '可用资金不足',
   after_close_defer: '收盘后顺延',
   keyboard_exclusive: '键鼠通道独占',
+  trade_mutex: '交易互斥（实盘入口）',
   peak_seed: '峰值种入',
   // _rec 口径补齐（同轮审计扫出）
   risk_cooldown: '风控冷静期',

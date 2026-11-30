@@ -339,6 +339,18 @@ def _cycle() -> int:
             except (ValueError, TypeError):
                 snap = {}
             mode = str(snap.get("execution_mode") or "live")
+            # 交易互斥（2026-11-30）：在途真单的追价/撤单同样要占鼠键桌面，先确认
+            # 没有同档的平台实盘会话占着——有则本轮跳过（fail-closed：不点不键）。
+            if mode.lower() == "live":
+                from core.services import trade_mutex
+                tier = trade_mutex.tier_of(eng)
+                busy = trade_mutex.live_session_conflict(db, tier, eng)
+                if busy:
+                    _append_note(r, "交易互斥拦截：" + str(busy.get("message") or ""))
+                    db.commit()
+                    logger.warning("chan worker 跳过 sheet#%s：%s",
+                                   r.id, busy.get("message"))
+                    continue
             try:
                 d = dispatcher_for(eng, mode)
             except Exception as exc:  # noqa: BLE001

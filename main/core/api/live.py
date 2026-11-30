@@ -446,39 +446,46 @@ async def _start_session_impl(session_id: int, data: dict, db: Session):
         # 经线程池执行——事件循环不被阻塞（TQ/桥探测失败要等超时，秒级冻结会拖垮 SSE）。
         # 先取齐纯值，避免 worker 线程访问 loop 线程加载的 ORM 实例属性。
         mode = session.mode
-        engine, _session, error = await run_in_threadpool(
-            lambda: svc.start_session(
-                db, session_id, _ENGINES, mode,
-                db_session_factory=SessionLocal,
-                dispatcher_cls=None,
-                ack_keyboard_risk=ack_keyboard_risk,
-            ),
-        )
-        if error is not None:
-            # 结构化 409：data.rule ∈ engine_exclusive/account_exclusive/
-            # keyboard_exclusive，data.occupied_by 指认占用方，供前端引导。
-            if len(error) >= 3:
-                return False, (error[0], error[1], error[2])
-            return False, (error[0], error[1])
-        if engine is None:
-            # 幂等路径（service 在锁内再查一次注册表，理论上上方已拦，兜底）
-            return True, {"id": session.id, "status": "running"}
+        engine = None
+        try:
+            engine, _session, error = await run_in_threadpool(
+                lambda: svc.start_session(
+                    db, session_id, _ENGINES, mode,
+                    db_session_factory=SessionLocal,
+                    dispatcher_cls=None,
+                    ack_keyboard_risk=ack_keyboard_risk,
+                    hold_until_registered=True,
+                ),
+            )
+            if error is not None:
+                # 结构化 409：data.rule ∈ trade_mutex/engine_exclusive/account_exclusive/
+                # keyboard_exclusive，data.occupied_by 指认占用方，供前端引导。
+                if len(error) >= 3:
+                    return False, (error[0], error[1], error[2])
+                return False, (error[0], error[1])
+            if engine is None:
+                # 幂等路径（service 在锁内再查一次注册表，理论上上方已拦，兜底）
+                return True, {"id": session.id, "status": "running"}
 
-        # 起 asyncio 循环任务（async 端点内直接在 FastAPI 事件循环建任务）
-        asyncio.create_task(engine.start())
-        # 注册先于 commit，闭合 B6 窗口（与重构前顺序一致）；注册仍在 _START_LOCK
-        # 临界区内，check-then-act 窗口已闭合（C1）。
-        _ENGINES[session_id] = engine
-        # 统一处理 running/started_at/清空上一轮 stopped_at + 启动序号留痕
-        svc.mark_session_started(session)
-        db.commit()
-        return True, {
-            "id": session.id,
-            "status": "running",
-            "account_key": getattr(session, "account_key", None),
-            "account_key_source": getattr(session, "account_key_source", None),
-            "warnings": list(getattr(engine, "start_warnings", []) or []),
-        }
+            # 起 asyncio 循环任务（async 端点内直接在 FastAPI 事件循环建任务）
+            asyncio.create_task(engine.start())
+            # 注册先于 commit，闭合 B6 窗口（与重构前顺序一致）；注册仍在 _START_LOCK
+            # 临界区内，check-then-act 窗口已闭合（C1）。
+            _ENGINES[session_id] = engine
+            # 统一处理 running/started_at/清空上一轮 stopped_at + 启动序号留痕
+            svc.mark_session_started(session)
+            db.commit()
+            return True, {
+                "id": session.id,
+                "status": "running",
+                "account_key": getattr(session, "account_key", None),
+                "account_key_source": getattr(session, "account_key_source", None),
+                "warnings": list(getattr(engine, "start_warnings", []) or []),
+            }
+        finally:
+            # 交易互斥占位必须等「注册 + status=running 落库」之后才释放：这段窗口
+            # 里缠论实盘若通过，就会与本会话同时占桌面下单（2026-11-30）。
+            svc.release_start_guard(engine)
 
 
 @router.post("/sessions/{session_id}/start")

@@ -6,7 +6,8 @@
 - 引擎组装：build_engine（查 link/PS/strategy/股票池/Formula，算 code_period_count，
   建 dispatcher/poller/LiveEngine）
 - 进程注册表：ENGINES（session_id -> LiveEngine）+ B6 资源互斥守卫
-  （M1 多会话并行：仅 THS 通道键鼠独占，tdx/iquant 可并行，组合重叠=复制交易）
+  （M1 多会话并行：tdx/ths 键鼠档全平台唯一、缠论实盘与本平台双向互斥，
+  见 core.services.trade_mutex；掘金/QMT 桥档按引擎独占、可与键鼠档并行）
 - session CRUD：list/create/get/delete + start/stop 业务体
 - 熔断手动恢复：recover_breaker（运行中双写 / 未运行只改 DB）
 - 历史查询 + 序列化：orders/trades/positions（运行中读内存，停止后从 live_trades 重放）
@@ -37,6 +38,7 @@ from sqlalchemy.orm import Session
 from core.config import load_config
 from core.db import SessionLocal
 from core.runtime import process_tag
+from core.services import trade_mutex
 from core.models import (
     LiveSession, LiveSessionPortfolio, PortfolioStrategy, Strategy,
     StockPoolStock, StockPoolMembership, Formula, FormulaSignal, LiveOrder, LiveTrade, LiveDecisionEvent,
@@ -5184,8 +5186,9 @@ def delete_session(db: Session, session_id: int, engines: Dict[int, LiveEngine])
 # 并发约束（C1 引擎类型独占 / C2 账户独占 / C3 键鼠软拦 / C4 多账户并行）
 # ---------------------------------------------------------------------------
 
-#: 键鼠 UI 自动化引擎（tdx 走通达信交易窗口、ths 走 xiadan.exe）：同时启动有
-#: 误点风险，属「建议级」而非硬拦（默认软拦，config 可升级为硬拦）。
+#: 键鼠 UI 自动化引擎（tdx 走通达信交易窗口、ths 走 xiadan.exe）：两者都要靠
+#: 同一套鼠标键盘操作同一个桌面，物理上不能同时下单——默认**硬拦**（见
+#: _check_keyboard_conflict；config 可显式退回软拦 ack）。
 KEYBOARD_ENGINES = ("tdx", "ths")
 
 #: stopping 中间态的最长租约（秒）：stop 先置 stopping 并在注册表保留，引擎
@@ -5301,6 +5304,35 @@ def _record_decision_event(
         ))
     except Exception:  # noqa: BLE001 — 观测失败不得阻断启动
         logger.warning("写入决策事件失败（gate=%s）", gate, exc_info=True)
+
+
+def _record_block_event_persisted(
+    db: Session,
+    session_id: int,
+    gate: str,
+    message: str,
+    action: str = "block",
+) -> None:
+    """启动被互斥拦下时**独立事务**落一条决策事件。
+
+    不用请求 db：启动失败时路由不会 commit，而请求事务里可能还有
+    apply_pending_changes 等不该因失败而生效的写入；独立 Session 只写事件行，
+    保证「被拦了哪一次、为什么」可追溯。
+    """
+    try:
+        bind = db.get_bind()
+        tmp = Session(bind=bind)
+        try:
+            tmp.add(LiveDecisionEvent(
+                live_session_id=int(session_id), gate=gate, layer="live_gate",
+                action=action, message=(message or "")[:200] or None,
+            ))
+            tmp.commit()
+        finally:
+            tmp.close()
+    except Exception:  # noqa: BLE001 — 观测失败不得改变拦截结论
+        logger.warning("写入互斥拦截事件失败（gate=%s session=%s）",
+                       gate, session_id, exc_info=True)
 
 
 def _engine_occupancy_warnings(db: Session, session) -> list:
@@ -5431,14 +5463,17 @@ def _check_keyboard_conflict(
     engines: Dict[int, LiveEngine],
     ack_keyboard_risk: bool,
 ) -> Optional[Tuple[int, str, dict]]:
-    """C3 键鼠类互斥（tdx / ths）：默认软拦（409 要求显式 ack），可配置升级硬拦。
+    """C3 键鼠类互斥（tdx / ths）：默认**硬拦**，配置可退回软拦（ack 确认）。
 
-    两者都是键鼠 UI 自动化，同时启动有误点风险，但底层已有
-    ``win_dialog_scope`` 的 UI 自动化互斥锁防「同时操作」；真正残留的是
-    「人看错窗口点错」。软拦语义（2026-11-16 起 ack 真正改变结果）：
-    未带 ``ack_keyboard_risk`` → 409 要求确认；带 ack → 放行并留 WARNING +
-    决策事件。``tq_trade.keyboard_conflict_hard_block=true`` 时升级为无条件 409
-    （ack 也不放行）。
+    物理依据（2026-11-30 用户决策）：通达信 TQ 与同花顺 UI 两个通道的委托最终
+    都要用鼠标/键盘操作**同一个桌面**，同时运行即「两个入口抢同一套键鼠」，
+    底层 ``UI_AUTO_LOCK`` 只能串行化单次操作，挡不住焦点/误点与并发下单意图，
+    所以平台内按资源的默认口径是硬拦，与缠论侧的互斥同档。
+
+    语义：
+    - ``tq_trade.keyboard_conflict_hard_block`` 缺省为 **True** → 一律 409（ack 也拒）；
+    - 显式配 False → 软拦：未带 ``ack_keyboard_risk`` 返回 409 要求确认，带 ack
+      放行并留 WARNING + 决策事件（异常场景的临时放行通道，默认不应打开）。
     """
     eng = session_engine(session)
     if eng not in KEYBOARD_ENGINES:
@@ -5453,7 +5488,7 @@ def _check_keyboard_conflict(
         return None
     hard_block = bool(
         (load_config().get("tq_trade") or {}).get(
-            "keyboard_conflict_hard_block", False))
+            "keyboard_conflict_hard_block", True))
     payload = {
         "rule": "keyboard_exclusive",
         "engine": eng,
@@ -5463,11 +5498,14 @@ def _check_keyboard_conflict(
         "requires_ack": not hard_block,
     }
     message = (
-        "键鼠类通道互斥提醒：会话 %d「%s」（%s）正在运行，同时启动 %s 有误点风险，"
-        "建议先停止一个，或在多设备上分别操作"
+        "键鼠档交易互斥：会话 %d「%s」（%s）正在运行，同时启动 %s 会抢同一个"
+        "鼠标键盘桌面（物理上无法同时下单），已拒绝启动"
         % (peer.id, peer.name, session_engine(peer), eng)
     )
     if hard_block:
+        logger.warning("键鼠档互斥硬拦：%s", message)
+        _record_block_event_persisted(
+            db, session.id, "keyboard_exclusive", message)
         return 409, message, payload
     if ack_keyboard_risk:
         logger.warning("键鼠互斥已确认放行（ack_keyboard_risk）：%s", message)
@@ -5477,9 +5515,11 @@ def _check_keyboard_conflict(
             param_name="peer_session", actual_value=float(peer.id), message=message,
         )
         return None
+    _record_block_event_persisted(
+        db, session.id, "keyboard_exclusive", message)
     return (
         409,
-        message + "。如确认风险，请携带 ack_keyboard_risk=true 重试",
+        message + "。键鼠软拦仍在生效：如确认风险，请携带 ack_keyboard_risk=true 重试",
         payload,
     )
 
@@ -5784,6 +5824,7 @@ def start_session(
     db_session_factory=SessionLocal,
     dispatcher_cls=None,
     ack_keyboard_risk: bool = False,
+    hold_until_registered: bool = False,
 ) -> Tuple[Optional[LiveEngine], Optional[LiveSession], Optional[Tuple]]:
     """启动 session 的业务体。
 
@@ -5795,9 +5836,14 @@ def start_session(
     - error 为 None 且 engine 为 None：幂等命中（session 已在跑），路由直接返回 ok running。
     - 否则 error = (http_status, message)。
 
-    多会话并行（M1）：B6 全局限 1 已移除，改为资源互斥——仅 THS 通道键鼠独占
-    （_check_channel_conflict），tdx/iquant 会话可并行；同组合挂多会话=复制交易
+    多会话并行（M1）：B6 全局限 1 已移除，改为资源互斥——tdx/ths 两个键鼠通道
+    全平台唯一（_check_channel_conflict 同引擎独占 + _check_keyboard_conflict
+    跨引擎默认硬拦），并与缠论实盘双向互斥（trade_mutex 分档占位）；
+    iquant/goldminer 桥档按引擎独占，可与键鼠档并行；同组合挂多会话=复制交易
     （各会话独立虚拟账本，执行偏差用户自担）。
+
+    ``hold_until_registered``：路由在「注册 ENGINES + 置 running 落库」之后再
+    release_start_guard；单测/内部演练传 False（占位立即释放，不泄漏）。
     """
     session = db.query(LiveSession).filter(LiveSession.id == session_id).first()
     if not session:
@@ -5810,17 +5856,84 @@ def start_session(
     if session_id in engines:
         # 幂等：已在跑，直接返回（无 engine 新建，路由据此返回 ok running）
         return None, session, None
-    # 栏目互斥（2026-11-28，用户决策：只允许一个栏目的实盘）：缠论实盘有在途
-    # 真实委托（submitted + live）时禁止启动主链实盘——等订单生命周期守护收敛
-    # （成交/撤单/追价耗尽）后再启动。simulation 不受限。
-    _chan_live = _chan_live_inflight_count(db)
-    if _chan_live:
-        return None, None, (409, (
-            f"栏目互斥：缠论实盘有 {_chan_live} 笔在途真实委托（submitted+live）——"
-            "等生命周期守护收敛（成交/撤单/追价耗尽）后再启动主链实盘会话"))
     # B5：执行模式需在资源冲突检查前确定——影子模式只读行情、不占真实通道/账户/键鼠
     execution_mode = getattr(session, "execution_mode", None) or "auto"
     is_shadow = execution_mode == "shadow"
+    # 交易互斥（2026-11-30，用户决策：按「是否占用鼠键桌面」分档，双向闭环）：
+    # 键鼠档（tdx/ths）与缠论键鼠在途真单互斥；桥档（iquant/goldminer）只与
+    # **同引擎**在途真单互斥（同终端同账户）；两档互不阻塞。判定与占位在同一把
+    # 锁内完成，占位保留到本会话注册 running 落库后才由路由 release_start_guard
+    # 释放，因此缠论入口不可能在「检查通过→注册完成」的窗口里插进真单。
+    eng_key = session_engine(session)
+    tier = trade_mutex.TIER_NONE if is_shadow else trade_mutex.tier_of(eng_key)
+    try:
+        token = trade_mutex.reserve(
+            owner="live:%s" % session_id, tier=tier, engine=eng_key,
+            db_check=lambda: trade_mutex.chan_live_conflict(db, tier, eng_key),
+            note="平台实盘会话 #%s「%s」(%s)" % (session_id, session.name, eng_key),
+        )
+    except trade_mutex.TradeGateBusy as busy:
+        _record_block_event_persisted(db, session_id, "trade_mutex", busy.message)
+        return None, session, (409, busy.message, busy.payload)
+    try:
+        engine, sess, error = _start_session_locked(
+            db, session, engines, mode,
+            db_session_factory=db_session_factory,
+            dispatcher_cls=dispatcher_cls,
+            ack_keyboard_risk=ack_keyboard_risk,
+            execution_mode=execution_mode, is_shadow=is_shadow,
+        )
+    except Exception:
+        trade_mutex.release(token)
+        raise
+    if error is not None or engine is None:
+        trade_mutex.release(token)
+        return engine, sess, error
+    if not hold_until_registered:
+        # 非路由调用方（单测/内部演练）没有「注册+commit」这一步，直接释放，
+        # 避免占位泄漏到 TTL 后误挡其它入口。
+        trade_mutex.release(token)
+        return engine, sess, error
+    # 成功且由路由负责注册：占位随引擎带到路由，注册+commit 之后再释放
+    # （release_start_guard），闭合最后一段「已建引擎但 DB 还没 running」的窗口。
+    try:
+        engine._trade_mutex_token = token
+    except Exception:  # noqa: BLE001 — 挂不上就退回 TTL 兜底
+        trade_mutex.release(token)
+    return engine, sess, error
+
+
+def release_start_guard(engine) -> None:
+    """释放 start_session 登记的交易互斥占位（路由在「注册+commit」之后调用）。
+
+    幂等：未带占位（影子模式/幂等路径/启动失败）直接返回。
+    """
+    token = getattr(engine, "_trade_mutex_token", None) if engine is not None else None
+    if not token:
+        return
+    try:
+        trade_mutex.release(token)
+    finally:
+        try:
+            engine._trade_mutex_token = None
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _start_session_locked(
+    db: Session,
+    session: LiveSession,
+    engines: Dict[int, LiveEngine],
+    mode: str,
+    *,
+    db_session_factory,
+    dispatcher_cls,
+    ack_keyboard_risk: bool,
+    execution_mode: str,
+    is_shadow: bool,
+) -> Tuple[Optional[LiveEngine], Optional[LiveSession], Optional[Tuple]]:
+    """start_session 的临界区体（互斥占位已在调用方登记，返回语义完全相同）。"""
+    session_id = int(session.id)
     # D3（2026-11-18）：建引擎前应用本会话待生效风控参数变更。
     # 无 pending 时行为与改动前逐字一致；应用失败不阻断启动（只告警）。
     try:
