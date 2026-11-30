@@ -154,17 +154,24 @@ def _load_index_rows(end: str) -> List[Dict[str, Any]]:
 
 
 def _snapshots_from_curve(curve: List[Dict[str, Any]]) -> List[dict]:
-    """组合回测的真实逐日净值/持仓快照（历史仓位复现直接进平台报告）。"""
+    """组合回测的真实逐日净值/持仓快照（历史仓位复现直接进平台报告）。
+
+    净值必须 Decimal(str(round(x, 2)))，不能 Decimal(round(x, 2))：后者把 float 的
+    二进制误差带进 Decimal（detail_json 里出现 1002643.199999999953…）。
+    """
+    def _dec(x) -> Decimal:
+        return Decimal(str(round(float(x or 0), 2)))
+
     return [{
         "snap_date": row.get("date"),
-        "total_value": Decimal(round(float(row.get("equity") or 0), 2)),
-        "cash": Decimal(round(float(row.get("cash") or 0), 2)),
-        "market_value": Decimal(round(float(row.get("market_value") or 0), 2)),
+        "total_value": _dec(row.get("equity")),
+        "cash": _dec(row.get("cash")),
+        "market_value": _dec(row.get("market_value")),
         "benchmark_value": None,
         "positions": [{
             "stock_code": p.get("code"),
             "quantity": int(p.get("shares") or 0),
-            "market_value": Decimal(round(float(p.get("market_value") or 0), 2)),
+            "market_value": _dec(p.get("market_value")),
             "price": p.get("close"),
         } for p in row.get("positions") or []],
     } for row in curve]
@@ -204,10 +211,17 @@ def _build_detail(run_id: int, name: str, start: str, end: str,
                   stats: Dict, trades: List[Dict], snapshots: List[dict],
                   ev: Dict, caliber: Dict) -> Dict[str, Any]:
     """组装 build_html_report 的 detail 契约。"""
+    portfolio = caliber.get("portfolio_stats") or {}
+    # 组合级收益/回撤用净值曲线口径（组合回测的唯一权威账本）；
+    # 逐笔 pnl 求和只作交易层参考，混用会把组合收益算错（2026-11-30 修正）。
+    total_return = portfolio.get("total_return")
+    max_dd = portfolio.get("curve_max_drawdown")
     evaluations = {
-        "total_return": stats.get("total_return", 0) / 100.0,
+        "total_return": (float(total_return) / 100.0) if total_return is not None
+        else stats.get("total_return", 0) / 100.0,
         "annual_return": ev.get("annual_return"),
-        "max_drawdown": -abs(float(stats.get("max_drawdown", 0))),
+        "max_drawdown": (-abs(float(max_dd) / 100.0)) if max_dd is not None
+        else -abs(float(stats.get("max_drawdown", 0))),
         "volatility": ev.get("volatility"),
         "sharpe_ratio": ev.get("sharpe_ratio"),
         "sortino_ratio": ev.get("sortino_ratio"),
@@ -238,13 +252,15 @@ def _build_detail(run_id: int, name: str, start: str, end: str,
     return {
         "record": {
             "id": run_id, "name": name, "start_date": start, "end_date": end,
-            "warnings": [
-                "口径声明：仓位/止损/胜率/盈亏比/回撤/总收益来自 v1.2 纪律引擎（唯一权威）",
+            "warnings": _dedup([
+                "口径声明：仓位/止损/胜率/盈亏比来自 v1.2 纪律引擎；组合收益/回撤取净值曲线口径",
                 "组合级 PIT 回测：投研结论逐日复现（三步法闸/档位仓位/大盘总仓/频率闸/熔断）"
                 " + 历史仓位与净值重建（逐日快照含现金/市值/持仓）",
                 "简化假设：信号日收盘价成交、T+1 与滑点费用不模拟，结果偏乐观",
                 f"回测引擎: {caliber.get('engine')}; 数据覆盖: {caliber.get('coverage_from')}",
-            ],
+                *[str(n) for n in (caliber.get("notes") or [])],
+                *[str(n) for n in (caliber.get("funnel") or [])],
+            ]),
         },
         "snapshots": snapshots,
         "evaluations": evaluations,
@@ -256,6 +272,44 @@ def _build_detail(run_id: int, name: str, start: str, end: str,
         "robustness": None, "persistence": None, "acceptance": None,
         "cost_capacity": None, "gate_release": None,
     }
+
+
+def _dedup(items: List[str]) -> List[str]:
+    """去重保序（引擎 notes 与平台口径声明有重叠，避免报告里同句出现两遍）。"""
+    seen, out = set(), []
+    for it in items:
+        if it not in seen:
+            seen.add(it)
+            out.append(it)
+    return out
+
+
+def _funnel_notes(gates: Dict[str, Any], n_trades: int, n_days: int) -> List[str]:
+    """开仓闸漏斗（逐项计数）→ 直接说明「为什么没有成交」。
+
+    缠论回测此前只回一个 total_return=0 的平曲线，用户看不到是哪一道闸把样本
+    卡成 0 笔（2026-11-30 实证：2026-08-03~11-27 共 15472 个候选 code-day，
+    全部被妖股/威科夫/均线闸拒掉，成交 0 笔，夏普/回撤自然全是空值）。
+    """
+    if not gates:
+        return []
+    parts = [
+        f"扫描 {int(gates.get('scanned', 0))} 个 code-day",
+        f"妖股过滤 {int(gates.get('demon', 0))}",
+        f"威科夫<2 {int(gates.get('wyckoff', 0))}",
+        f"均线<5 {int(gates.get('ma', 0))}",
+        f"无买点 {int(gates.get('no_signal', 0))}",
+        f"仓位/现金/总仓闸 {int(gates.get('max_pos', 0)) + int(gates.get('cash', 0)) + int(gates.get('market_cap', 0))}",
+        f"其它闸 {int(gates.get('lots', 0)) + int(gates.get('bad_stop', 0)) + int(gates.get('freq_day', 0)) + int(gates.get('freq_day_pct', 0))}",
+        f"入场 {int(gates.get('entries', 0))}",
+    ]
+    out = ["开仓闸漏斗：" + " / ".join(parts)]
+    if n_trades == 0:
+        out.append(
+            "⚠️ 本区间成交 0 笔：净值恒等于本金，因此波动率/夏普/回撤/Calmar 等风险指标"
+            "无样本可算（不是指标层故障）。请对照上方漏斗确认是哪一道闸未通过；"
+            "威科夫同 bar 口径过严时可把回测的 wyckoff_window 放宽到 5 个交易日。")
+    return out
 
 
 def run_backtest(db, start: str, end: str, codes: Optional[List[str]] = None,
@@ -301,10 +355,15 @@ def run_backtest(db, start: str, end: str, codes: Optional[List[str]] = None,
             ev = {}
 
         cov = coverage()
+        gates = portfolio.get("gates") or {}
+        funnel = _funnel_notes(gates, len(trades), len(curve))
         detail = _build_detail(
             run.id, run.name, start, end, stats, trades, snapshots, ev or {},
             {"engine": "vendored/chan_v12 run_portfolio_backtest（组合级 PIT）",
-             "coverage_from": cov.get("coverage_from")})
+             "coverage_from": cov.get("coverage_from"),
+             "portfolio_stats": portfolio,
+             "notes": result.get("notes") or [],
+             "funnel": funnel})
         html = build_html_report(detail)
         report_path = str(Path("data") / "chan_reports" / f"chan_backtest_{run.id}.html")
         rp = Path(report_path)
@@ -317,6 +376,7 @@ def run_backtest(db, start: str, end: str, codes: Optional[List[str]] = None,
             "n_symbols": len(dfs),
             "engine": "run_portfolio_backtest",
             "portfolio_stats": portfolio,
+            "caliber_notes": result.get("notes") or [],
             "caliber": "v1.2 组合级 PIT + 平台 Evaluator 补充指标",
         }, ensure_ascii=False)
         run.coverage_from = date.fromisoformat(cov["coverage_from"]) if cov.get("coverage_from") else None

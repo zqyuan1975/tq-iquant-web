@@ -753,8 +753,10 @@ from backtest.backtest_engine import run_portfolio_backtest
 set_asof_date(cfg.get("asof"))
 dfs = {code: pd.DataFrame(rows) for code, rows in cfg["dfs"].items()}
 idx = pd.DataFrame(cfg["index_rows"]) if cfg.get("index_rows") else None
-config = {"start": cfg.get("start")} if cfg.get("start") else None
-result = run_portfolio_backtest(dfs, index_df=idx, config=config)
+config = dict(cfg.get("config") or {})
+if cfg.get("start"):
+    config["start"] = cfg.get("start")
+result = run_portfolio_backtest(dfs, index_df=idx, config=config or None)
 set_asof_date(None)
 json.dump(result, open(cfg["out"], "w", encoding="utf-8"),
           ensure_ascii=False, default=str)
@@ -763,10 +765,13 @@ json.dump(result, open(cfg["out"], "w", encoding="utf-8"),
 
 def run_portfolio_engine(dfs: Dict[str, Any], index_rows: List[Dict[str, Any]],
                          asof: Optional[str] = None,
-                         start: Optional[str] = None) -> Dict[str, Any]:
+                         start: Optional[str] = None,
+                         config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """在干净子进程中跑 vendored run_portfolio_backtest（组合级 PIT 回测）。
 
     ``start``：交易区间起点——此前缓存只作判据预热（区间短于 80 根也可回测）。
+    ``config``：引擎口径覆盖（如 ``wyckoff_window`` / ``wyckoff_min`` / ``ma_min``），
+    不传则用 vendored PORTFOLIO_DEFAULTS。
     """
     root = vendor_path()
     with tempfile.TemporaryDirectory() as td:
@@ -775,6 +780,7 @@ def run_portfolio_engine(dfs: Dict[str, Any], index_rows: List[Dict[str, Any]],
         payload = {
             "asof": asof,
             "start": start,
+            "config": config or {},
             # 兼容 DataFrame 与行字典列表两种入参（测试/服务两条路径）
             "dfs": {code: (df.to_dict(orient="records")
                            if hasattr(df, "to_dict") else df)

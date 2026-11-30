@@ -118,3 +118,36 @@ def test_service_run_backtest_short_range(db):
     assert snaps[-1]["snap_date"] == "2026-11-27"
     assert "cash" in snaps[0] and "market_value" in snaps[0]
     assert db.query(BacktestRecord).count() == before
+    # 零成交时必须显式标注（此前只回一条平曲线，用户无法判断是哪道闸卡住）
+    warnings = [str(w) for w in detail["record"]["warnings"]]
+    assert any("开仓闸漏斗" in w for w in warnings), warnings
+    assert any("成交 0 笔" in w for w in warnings), warnings
+
+
+def test_wyckoff_window_gate_controls_samples():
+    """威科夫口径决定有没有样本：同 bar（window=1）恒 0 笔，5 日背景窗口才有成交。
+
+    2026-11-30 实证：2026-08-03~11-27 共 15472 个候选 code-day，同 bar 口径下
+    与缠论买点同日共振 0 次 → 任何 ≤75 交易日的回测都只能得到一条平曲线
+    （于是夏普/回撤/Calmar 全是空值，用户看到的「无法产生有效结果」）。
+    """
+    from core.chan.chan_backtest_service import _load_dfs, _load_index_rows
+    from core.chan.chan_engine_runner import run_portfolio_engine
+
+    start, end = "2026-08-03", "2026-09-30"
+    codes = ["000651", "002179", "300413", "000001", "000776", "000333"]
+    dfs, _ = _load_dfs(start, end, codes)
+    if not dfs:
+        pytest.skip("无 vendored 日线缓存，跳过真实回放")
+    index_rows = _load_index_rows(end)
+    strict = run_portfolio_engine(dfs, index_rows, asof=end, start=start,
+                                  config={"wyckoff_window": 1})
+    relaxed = run_portfolio_engine(dfs, index_rows, asof=end, start=start,
+                                   config={"wyckoff_window": 5})
+    assert strict["portfolio_stats"]["gates"]["entries"] == 0, strict["portfolio_stats"]
+    assert relaxed["portfolio_stats"]["gates"]["entries"] > 0, relaxed["portfolio_stats"]
+    assert len(relaxed["trades"]) > 0
+    # 闸门重排不得漏计：每个被扫描的 code-day 恰好落在一个出口计数上
+    g = relaxed["portfolio_stats"]["gates"]
+    assert sum(v for k, v in g.items() if k != "scanned") == g["scanned"], g
+
