@@ -341,6 +341,21 @@ class Evaluator:
     # 交易指标：FIFO 匹配计算 P&L
     # ========================================================================
     @staticmethod
+    def _cost_per_share(tr) -> Decimal:
+        """成交费用按股分摊（Decimal 口径）。
+
+        2026-11-30 修复：旧实现写 ``(tr.commission or 0) + ...``，而 ``Decimal("0")``
+        为假值 → 被替换成 int 0，费用于是变成 float，``tr.price - buy_price - 0.0``
+        抛 TypeError（Decimal - float）。零费用成交（缠论回测的成交契约）必触发，
+        表现为「一旦真有成交，指标层直接 500」。真实成交佣金非零时行为不变。
+        """
+        qty = Decimal(str(tr.quantity or 1))
+        cost = (Decimal(str(getattr(tr, "commission", 0) or 0))
+                + Decimal(str(getattr(tr, "stamp_duty", 0) or 0))
+                + Decimal(str(getattr(tr, "transfer_fee", 0) or 0)))
+        return cost / qty if qty else cost
+
+    @staticmethod
     def _compute_trade_metrics(trades: List) -> dict:
         """从 TradeEvent 列表计算 win_rate / profit_factor / total_trades / avg_holding_days。
 
@@ -372,12 +387,10 @@ class Evaluator:
                 fifo[key] = deque()
 
             if tr.trade_type.value == "BUY":
-                buy_cost_ps = ((tr.commission or 0) + (tr.stamp_duty or 0)
-                               + (getattr(tr, "transfer_fee", 0) or 0)) / tr.quantity
+                buy_cost_ps = Evaluator._cost_per_share(tr)
                 fifo[key].append((tr.price, tr.quantity, tr.trade_time, buy_cost_ps))
             elif tr.trade_type.value == "SELL":
-                sell_cost_ps = ((tr.commission or 0) + (tr.stamp_duty or 0)
-                                + (getattr(tr, "transfer_fee", 0) or 0)) / tr.quantity
+                sell_cost_ps = Evaluator._cost_per_share(tr)
                 remaining = tr.quantity
                 while remaining > 0 and fifo[key]:
                     buy_price, buy_qty, buy_time, buy_cost_ps = fifo[key][0]
