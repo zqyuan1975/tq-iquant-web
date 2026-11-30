@@ -306,7 +306,7 @@ chan:
   order_timeout_seconds: 180
   requote_max_attempts: 2
   order_poll_seconds: 5
-  scheduler_enabled: false          # 30 分钟根收盘自动调度（刷新+止盈建单+触发检测+14:30 自动生成 OPEN 单；人工确认/执行闸保留）
+  scheduler_enabled: true           # 30 分钟根收盘自动调度（刷新+止盈建单+触发检测+14:30 自动生成 OPEN 单）；只产 draft，不自动下单
   account_total_asset: 1000000      # 调度器自动生成命令单的资金基准（仓位分母）
   # 说明书 1.02 时间表（只读/复盘，不生成、不执行任何委托；默认开）
   timetable:

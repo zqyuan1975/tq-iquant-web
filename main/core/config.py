@@ -636,7 +636,7 @@ def _defaults() -> dict:
             "order_timeout_seconds": 180,     # submitted 超时撤单阈值（与主链同默认）
             "requote_max_attempts": 2,        # 撤单收敛后追价重下次数上限
             "order_poll_seconds": 5,          # 生命周期守护轮询间隔
-            "scheduler_enabled": False,       # 30 分钟根收盘自动调度（默认关）
+            "scheduler_enabled": True,        # 30 分钟根收盘自动调度（默认开；只产 draft 草稿，不自动下单）
             "account_total_asset": 1_000_000,  # 调度器自动生成命令单的资金基准
             # 说明书 1.02 时间表（默认开；只读/复盘，不生成/执行委托）：
             # 09:15-09:30 盘前体检、每小时量能/K线、15:00-15:30 盘后复盘。

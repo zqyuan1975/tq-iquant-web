@@ -400,7 +400,7 @@ onMounted(() => { load(); loadHealth(); loadScheduler() })
           （draft，待人工确认 + 执行）</div>
         <p class="form-hint">候选池 = 当日「三步法闸通过（威科夫≥2 + 均线可操作）且缠论买点成立」的标的；
           0 触发不建单（宁可空仓等待）；命令单停留在 draft，人工确认后窗口内执行。
-          调度默认关（config chan.scheduler_enabled），此处开关仅本进程生效。</p>
+          调度默认开（config chan.scheduler_enabled；只产草稿，不自动下单），此处开关仅本进程生效。</p>
       </div>
     </div>
 

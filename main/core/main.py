@@ -286,7 +286,7 @@ async def lifespan(app: FastAPI):
             baseline_scheduler = None
     # 缠论投研自动调度（daemon 线程，30 分钟 bar 收盘）：数据刷新 + 持仓止盈自动
     # 建单 + 盘中触发检测；14:30 bar 自动生成 OPEN 命令单（draft），人工确认/
-    # 执行闸保留。开关见 config chan.scheduler_enabled（默认关）。
+    # 执行闸保留。开关见 config chan.scheduler_enabled（默认开；只产草稿，不自动下单）。
     if os.environ.get("TQ_CHAN_SCHEDULER_DISABLED") == "1":
         logger.info("缠论投研自动调度已禁用（TQ_CHAN_SCHEDULER_DISABLED=1）")
     else:
