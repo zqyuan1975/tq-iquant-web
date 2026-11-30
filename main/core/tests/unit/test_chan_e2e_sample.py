@@ -231,7 +231,7 @@ def test_layer5_in_window_execute_and_fill_to_holdings(db, monkeypatch):
 
     # ---- 持仓期监控（真实 vendored 止盈止损判据） ----
     from core.chan.chan_holdings_service import evaluate
-    out = evaluate(db, "2026-11-27")
+    out = evaluate(db, str(row.trade_date))
     assert out["position_count"] >= 1
     hit = [x for x in out["rows"] if x["code"] == "000333"]
     assert hit, "持仓监控应识别样本持仓"

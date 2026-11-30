@@ -634,6 +634,9 @@ def _defaults() -> dict:
             # 自动交易开关（默认关）：开启后调度器生成的 draft 单自动「批准→执行」，
             # 仍走完整纪律闸/栏目互斥/买入时段/生命周期守护；关闭即回到人工确认。
             "auto_trade_enabled": False,
+            # 威科夫背景验证窗口（交易日）：与回测 backtest_engine.wyckoff_window 同口径，
+            # 窗口内出现过即计分；传 1 回严格同 bar。
+            "wyckoff_window": 5,
             "default_engine": "tdx_tq",
             "execution_mode": "live",         # 缠论实盘初始默认：通达信 TQ 真实下单（人工确认队列前置）
             "order_timeout_seconds": 180,     # submitted 超时撤单阈值（与主链同默认）

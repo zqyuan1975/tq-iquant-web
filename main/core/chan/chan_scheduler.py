@@ -215,6 +215,14 @@ def compute_candidates(now: datetime) -> List[Dict[str, Any]]:
         state["candidates_error"] = f"信号计算失败：{exc}"
         return []
     out = []
+    buy_codes = [str(r.get("code") or "").zfill(6) for r in (result.get("rows") or [])
+                 if str(r.get("buy_action") or "") == "买入"]
+    # 威科夫窗口口径与回测对齐：先批量算窗口并集分数，逐票闸直接命中缓存
+    try:
+        from core.chan.chan_review_service import wyckoff_window_scores
+        wyckoff_window_scores(buy_codes, now.strftime("%Y-%m-%d"))
+    except Exception:  # noqa: BLE001  窗口预计算失败不阻断，逐票闸会自行重算/报错
+        pass
     for row in result.get("rows") or []:
         code = str(row.get("code") or "")
         if str(row.get("buy_action") or "") != "买入":
@@ -228,7 +236,10 @@ def compute_candidates(now: datetime) -> List[Dict[str, Any]]:
             "entry_price": row.get("entry_price"),
             "stop_loss": row.get("stop_loss"),
             "close": row.get("close"),
-            "wyckoff_score": row.get("wyckoff_score"),
+            "wyckoff_score": gate.get("wyckoff_score", row.get("wyckoff_score")),
+            "wyckoff_window": gate.get("wyckoff_window"),
+            "wyckoff_window_dates": gate.get("wyckoff_window_dates"),
+            "wyckoff_detail": gate.get("wyckoff_detail"),
             "ma_score": row.get("ma_score"),
         })
     state["candidates"] = out
@@ -280,6 +291,10 @@ def auto_build_sheets(db, triggered: List[Dict[str, Any]], now: datetime) -> Lis
             "entry_price": round(entry, 3), "stop_price": stop,
             "atr": round(atr, 3),
             "account": {"total_asset": account_total_asset()},
+            "snapshot": {"wyckoff": {"window": t.get("wyckoff_window"),
+                                     "score": t.get("wyckoff_score"),
+                                     "dates": t.get("wyckoff_window_dates"),
+                                     "detail": t.get("wyckoff_detail")}},
             "now_iso": now.isoformat(timespec="seconds"),
         }
         sheet = create_sheet(db, payload)

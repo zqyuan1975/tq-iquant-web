@@ -32,6 +32,15 @@ def _bypass_three_step_gate(monkeypatch):
     monkeypatch.setattr(review, "three_step_gate",
                         lambda code, td: {"ok": True, "code": code,
                                           "wyckoff_score": 3, "ma_score": 6})
+    review._GATE_CACHE.clear()
+    review._WY_WINDOW_CACHE.clear()
+    review._DATES_CACHE.clear()
+    # 候选层批量窗口预计算旁路（真实实现另有用例覆盖）
+    monkeypatch.setattr(review, "wyckoff_window_scores",
+                        lambda codes, td, window=None: {
+                            str(c).zfill(6): {"score": 3, "window": 5, "window_actual": 5,
+                                              "dates": [], "detail": {}, "latest": {}}
+                            for c in codes})
 
 
 @pytest.fixture

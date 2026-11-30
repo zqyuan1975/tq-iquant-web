@@ -106,6 +106,96 @@ def clear_signals_cache() -> None:
 
 
 
+_WY_WINDOW_CACHE: Dict[tuple, tuple] = {}
+_DATES_CACHE: Dict[tuple, List[str]] = {}
+_WY_WINDOW_TTL = 1800
+
+
+def wyckoff_window() -> int:
+    """威科夫背景验证窗口（交易日数）：config chan.wyckoff_window，默认 5。
+
+    与回测 backtest_engine.wyckoff_window 同口径：窗口内任一交易日出现过该信号即计 1 分；
+    传 1 回到严格同 bar 口径。
+    """
+    try:
+        from core.config import load_config
+        raw = ((load_config() or {}).get("chan") or {}).get("wyckoff_window", 5)
+        return max(1, int(raw or 5))
+    except Exception:  # noqa: BLE001
+        return 5
+
+
+def _trading_dates_ending(trade_date: str, n: int) -> List[str]:
+    """取截至 trade_date（含）的最近 n 个交易日；来源为日线缓存，历史不足时如实返回。"""
+    key = (str(trade_date)[:10], int(n))
+    hit = _DATES_CACHE.get(key)
+    if hit is not None:
+        return list(hit)
+    dates = set()
+    try:
+        files = list(_cache_dir().glob("A_*_day.json"))[:10]
+    except OSError:
+        files = []
+    for p in files:
+        try:
+            rows = json.loads(p.read_text(encoding="utf-8")).get("rows") or []
+        except (OSError, ValueError, KeyError, TypeError):
+            continue
+        for r in rows:
+            d = str(r.get("date") or "")[:10]
+            if d and d <= key[0]:
+                dates.add(d)
+    out = sorted(dates)[-int(n):]
+    _DATES_CACHE[key] = out
+    return list(out)
+
+
+def wyckoff_window_scores(codes: List[str], trade_date: str,
+                          window: Optional[int] = None) -> Dict[str, Dict[str, Any]]:
+    """批量计算窗口内威科夫四项的「并集计分」（与回测 _wyckoff_score_at 同口径）。
+
+    返回 {code: {score, detail, window, window_actual, dates, latest}}；
+    latest 为窗口末个交易日的原始行（供均线/买点判据复用，避免重复子进程）。
+    """
+    w = max(1, int(window or wyckoff_window()))
+    norm = [str(c).zfill(6) for c in codes]
+    key = (str(trade_date)[:10], w, hash(tuple(sorted(norm))))
+    hit = _WY_WINDOW_CACHE.get(key)
+    if hit and time.time() - float(hit[0]) < _WY_WINDOW_TTL:
+        return {k: dict(v) for k, v in (hit[1] or {}).items()}
+
+    dates = _trading_dates_ending(trade_date, w)
+    names = ("spring", "st", "effort", "sos")
+    agg = {c: {k: False for k in names} for c in norm}
+    latest: Dict[str, Dict[str, Any]] = {}
+    for d in dates:
+        result = run_signals(norm, d.replace("-", ""))
+        for row in result.get("rows") or []:
+            c = str(row.get("code") or "").zfill(6)
+            if c not in agg:
+                continue
+            det = row.get("wyckoff_detail") or {}
+            for k in names:
+                agg[c][k] = agg[c][k] or bool(det.get(k))
+            if d == dates[-1]:
+                latest[c] = row
+    payload: Dict[str, Dict[str, Any]] = {}
+    for c, flags in agg.items():
+        payload[c] = {
+            "score": sum(1 for k in names if flags[k]),
+            "detail": dict(flags),
+            "window": w,
+            "window_actual": len(dates),
+            "dates": list(dates),
+            "latest": latest.get(c) or {},
+        }
+    _WY_WINDOW_CACHE[key] = (time.time(), payload)
+    # 逐票再落一份，three_step_gate 的单票查询可直接命中，避免重复子进程
+    for c, v in payload.items():
+        _WY_WINDOW_CACHE[(str(trade_date)[:10], w, hash((c,)))] = (time.time(), {c: dict(v)})
+    return {k: dict(v) for k, v in payload.items()}
+
+
 def three_step_gate(code: str, trade_date: str) -> Dict[str, Any]:
     """命令单层三步法闸（OPEN/ADD 强制）：威科夫评分 ≥2 且均线评分可操作（≥5）。
 
@@ -113,35 +203,42 @@ def three_step_gate(code: str, trade_date: str) -> Dict[str, Any]:
     让「威科夫定真假」从建议变成闸。阈值语义出处（非平台自创数字）：
       - 威科夫 ≥2：vendored ``strategy/three_step.py`` 评分卡「四项 ≥2 通过」
       - 均线 ≥5：vendored ``core/indicators.py`` calc_ma_score「≥5 可操作」
-    判据计算复用 run_signals 子进程（与信号明细/核心备选同标准）。
+    威科夫口径与回测 ``wyckoff_window`` 对齐：窗口内出现过即计分（默认 5 个交易日，
+    传 1 回严格同 bar）；窗口随结论一并返回，避免与回测再次对不上。
     """
-    key = (str(code).zfill(6), str(trade_date)[:10])
+    w = wyckoff_window()
+    key = (str(code).zfill(6), str(trade_date)[:10], w)
     hit = _GATE_CACHE.get(key)
     if hit is not None:
         return dict(hit)
     try:
-        result = run_signals([key[0]], key[1].replace("-", ""))
+        info = wyckoff_window_scores([key[0]], key[1], w).get(key[0]) or {}
     except Exception as exc:  # noqa: BLE001
         out = {"ok": False, "error": f"三步法闸判据计算失败：{exc}",
-               "code": key[0], "trade_date": key[1]}
+               "code": key[0], "trade_date": key[1], "wyckoff_window": w}
         _GATE_CACHE[key] = out
         return dict(out)
-    rows = result.get("rows") or []
-    if not rows:
+    row = info.get("latest") or {}
+    if not row:
         out = {"ok": False, "code": key[0], "trade_date": key[1],
+               "wyckoff_window": w,
                "error": f"{key[0]} 在 {key[1]} 无缓存判据（请先同步最新K线）"}
         _GATE_CACHE[key] = out
         return dict(out)
-    row = rows[0]
-    wy = int(row.get("wyckoff_score") or 0)
+    wy = int(info.get("score") or 0)
     ma = int(row.get("ma_score") or 0)
+    dates = info.get("dates") or []
+    span = f"{dates[0]}~{dates[-1]}" if dates else "无"
     ok = wy >= 2 and ma >= 5
     out = {
         "ok": ok, "code": key[0], "trade_date": key[1],
         "wyckoff_score": wy, "ma_score": ma,
+        "wyckoff_window": w, "wyckoff_window_actual": int(info.get("window_actual") or 0),
+        "wyckoff_window_dates": dates, "wyckoff_detail": info.get("detail") or {},
         "buy_action": row.get("buy_action"), "buy_signal": row.get("buy_signal"),
         "error": None if ok else (
-            f"三步法闸未通过：威科夫 {wy}/4（须≥2）、均线评分 {ma}（须≥5 可操作）——"
+            f"三步法闸未通过：威科夫 {wy}/4（窗口 {w} 个交易日 {span}，须≥2）、"
+            f"均线评分 {ma}（须≥5 可操作）——"
             "缠论定位置，威科夫定真假；宁可空仓等待，不因备选降标准"),
     }
     _GATE_CACHE[key] = out
