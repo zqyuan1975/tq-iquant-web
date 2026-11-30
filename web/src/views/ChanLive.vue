@@ -8,7 +8,7 @@ import { useTable } from '../composables/useTable'
 import {
   getChanSheets, buildChanSheet, executeChanSheet, getChanHoldings, fillChanSheet,
   getChanDataHealth, refreshChanData, runChanIntraday,
-  getChanScheduler, toggleChanScheduler,
+  getChanScheduler, toggleChanScheduler, toggleChanAutoTrade,
   type ChanSheet, type ChanHoldingRow, type ChanDataHealth,
   type ChanIntradayRow, type ChanSchedulerStatus,
 } from '../api/chan'
@@ -26,6 +26,19 @@ async function toggleScheduler() {
     sched.value = await toggleChanScheduler(!(sched.value?.enabled))
   } catch (e: any) {
     errorMsg.value = e?.message || '调度器开关失败'
+  } finally { schedBusy.value = false }
+}
+async function toggleAutoTrade() {
+  const next = !(sched.value?.auto_trade_enabled)
+  if (next && !window.confirm(
+    '开启后，调度器生成的命令单会自动「批准→执行」，不再等待人工确认。\n' +
+    '纪律闸、14:30-14:50 买入窗口、栏目互斥仍生效；默认关闭，可随时关回人工确认。\n' +
+    '确认开启缠论实盘自动交易？')) return
+  schedBusy.value = true
+  try {
+    sched.value = await toggleChanAutoTrade(next)
+  } catch (e: any) {
+    errorMsg.value = e?.message || '自动交易开关失败'
   } finally { schedBusy.value = false }
 }
 
@@ -367,8 +380,14 @@ onMounted(() => { load(); loadHealth(); loadScheduler() })
             <span class="status-dot" :class="sched?.enabled ? 'online' : 'offline'" />
             {{ sched?.enabled ? '调度中' : '已停用' }}
           </span>
+          <span class="status-chip">
+            <span class="status-dot" :class="sched?.auto_trade_enabled ? 'online' : 'offline'" />
+            自动交易{{ sched?.auto_trade_enabled ? '开' : '关' }}
+          </span>
           <button class="btn btn-sm" :disabled="schedBusy" @click="toggleScheduler">
             {{ sched?.enabled ? '停用调度' : '启用调度' }}</button>
+          <button class="btn btn-sm" :disabled="schedBusy" @click="toggleAutoTrade">
+            {{ sched?.auto_trade_enabled ? '关闭自动交易' : '开启自动交易' }}</button>
         </div>
       </div>
       <div class="frame-body">
@@ -394,13 +413,19 @@ onMounted(() => { load(); loadHealth(); loadScheduler() })
         </div>
         <div v-if="(sched?.today?.sheets_created as any[])?.length" class="form-hint" style="margin-top:8px">
           自动生成命令单：{{ (sched!.today.sheets_created as any[]).map(s => `#${s.sheet_id} ${s.code} ${s.signal_name} ${s.quantity}股`).join('；') }}
-          （draft，待人工确认 + 窗口内执行）</div>
+          （{{ sched?.auto_trade_enabled ? '自动批准/执行' : 'draft，待人工确认 + 窗口内执行' }}）</div>
         <div v-if="(sched?.today?.tp_created as any[])?.length" class="form-hint" style="margin-top:8px">
           持仓止盈/止损自动建单：{{ (sched!.today.tp_created as any[]).map(s => `#${s.sheet_id} ${s.code} ${s.signal_name} ${s.quantity}股`).join('；') }}
-          （draft，待人工确认 + 执行）</div>
+          （{{ sched?.auto_trade_enabled ? '自动批准/执行' : 'draft，待人工确认 + 执行' }}）</div>
+        <div v-if="(sched?.today?.auto_executed as any[])?.length" class="form-hint" style="margin-top:8px">
+          自动交易已提交：{{ (sched!.today.auto_executed as any[]).map(s => `#${s.sheet_id} ${s.code} ${s.status}`).join('；') }}</div>
+        <div v-if="(sched?.today?.auto_errors as any[])?.length" class="form-hint" style="margin-top:8px;color:var(--red)">
+          自动交易失败：{{ (sched!.today.auto_errors as any[]).map(s => `#${s.sheet_id} ${s.code || ''} ${s.error}`).join('；') }}</div>
         <p class="form-hint">候选池 = 当日「三步法闸通过（威科夫≥2 + 均线可操作）且缠论买点成立」的标的；
-          0 触发不建单（宁可空仓等待）；命令单停留在 draft，人工确认后窗口内执行。
-          调度默认开（config chan.scheduler_enabled；只产草稿，不自动下单），此处开关仅本进程生效。</p>
+          0 触发不建单（宁可空仓等待）；默认命令单停留在 draft，人工确认后窗口内执行。
+          调度默认开（config chan.scheduler_enabled；只产草稿，不自动下单），此处开关仅本进程生效。
+          自动交易默认关（config chan.auto_trade_enabled）；开启后调度单自动批准+执行，
+          但纪律闸、14:30-14:50 买入窗口、栏目互斥（主链实盘运行中禁止缠论实盘下单）仍生效。</p>
       </div>
     </div>
 

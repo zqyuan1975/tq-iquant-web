@@ -260,8 +260,14 @@ export async function getChanHoldingsCurve(days = 60) {
 
 export interface ChanSchedulerStatus {
   enabled: boolean
+  auto_trade_enabled: boolean
   running: boolean
-  config: { scheduler_enabled: boolean; account_total_asset: number; bar_closes: string[] }
+  config: {
+    scheduler_enabled: boolean
+    auto_trade_enabled: boolean
+    account_total_asset: number
+    bar_closes: string[]
+  }
   today: {
     candidates: Array<Record<string, unknown>>
     candidates_error: string | null
@@ -269,6 +275,8 @@ export interface ChanSchedulerStatus {
     triggers: Array<{ boundary: string; codes: string[]; detail: Record<string, string> }>
     sheets_created: Array<{ sheet_id: number; code: string; signal_name: string; quantity: number; status: string }>
     tp_created: Array<{ sheet_id: number; code: string; signal_name: string; quantity: number }>
+    auto_executed: Array<{ sheet_id: number; code: string; status: string; engine: string; mode: string }>
+    auto_errors: Array<{ sheet_id: number; code?: string; error: string }>
     errors: Array<Record<string, unknown>>
     last_run: string | null
   }
@@ -282,5 +290,10 @@ export async function getChanScheduler() {
 
 export async function toggleChanScheduler(enabled: boolean) {
   const res = await api.post<ApiResponse<ChanSchedulerStatus>>('/chan/scheduler/toggle', { enabled })
+  return res.data.data
+}
+
+export async function toggleChanAutoTrade(enabled: boolean) {
+  const res = await api.post<ApiResponse<ChanSchedulerStatus>>('/chan/auto-trade/toggle', { enabled })
   return res.data.data
 }

@@ -40,11 +40,12 @@ def test_chan_routes_registered():
     assert "/api/chan/backtest/run" in paths
     assert "/api/chan/sheet/build" in paths
     assert "/api/chan/sheet/{sheet_id}/execute" in paths
-    assert len(paths) == 24
+    assert len(paths) == 25
     assert "/api/chan/holdings" in paths
     assert "/api/chan/sheet/{sheet_id}/fill" in paths
     assert "/api/chan/scheduler" in paths
     assert "/api/chan/scheduler/toggle" in paths
+    assert "/api/chan/auto-trade/toggle" in paths
 
 
 def test_three_step_gate_real_judgement_from_vendored_cache(_bypass_three_step_gate):

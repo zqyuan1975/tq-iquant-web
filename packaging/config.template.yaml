@@ -301,6 +301,7 @@ chan:
   enabled: true
   vendor_dir: vendor/chan_v12
   require_manual_approval: true
+  auto_trade_enabled: false          # 自动交易开关（默认关；开启后调度器 draft 单自动批准+执行，纪律闸/时段/互斥仍生效）
   default_engine: tdx_tq
   execution_mode: live
   order_timeout_seconds: 180

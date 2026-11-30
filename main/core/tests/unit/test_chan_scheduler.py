@@ -47,9 +47,12 @@ def _fresh_state():
     sched.state["triggers"] = []
     sched.state["sheets_created"] = []
     sched.state["tp_created"] = []
+    sched.state["auto_executed"] = []
+    sched.state["auto_errors"] = []
     sched.state["errors"] = []
     yield
     sched.state["day"] = None
+    sched.set_auto_trade(False)
 
 
 def _sig_row(code="000333", name="美的集团", buy="买入", wy=3, ma=6):
@@ -273,3 +276,83 @@ def test_auto_tp_caution_not_automated(monkeypatch, db):
                         }]))
     out = auto_take_profit_sheets(db, asof="2026-11-30")
     assert out["created"] == [] and out["checked"] == 1
+
+
+# ---------------- 自动交易开关（默认关；开启后 draft 自动批准+执行） ----------------
+
+def _stub_exec(monkeypatch):
+    """拦截 approve/execute，记录调用序列，返回可控结果。"""
+    calls = {"approve": [], "execute": []}
+    from core.chan import chan_execution_service as ex
+
+    def fake_approve(sheet_id, db, operator="", approved=True, note=""):
+        calls["approve"].append((sheet_id, operator))
+        return {"id": sheet_id, "status": "approved"}
+
+    def fake_execute(sheet_id, db, engine=None, mode="simulation", price=None):
+        calls["execute"].append((sheet_id, engine, mode))
+        return {"ok": True, "status": "submitted"}
+
+    monkeypatch.setattr(ex, "approve_sheet", fake_approve)
+    monkeypatch.setattr(ex, "execute_sheet", fake_execute)
+    return calls
+
+
+def test_auto_trade_off_keeps_draft(monkeypatch):
+    """开关关闭（默认）→ 不自动批准/执行，保持人工确认。"""
+    from core.chan import chan_scheduler as sched
+    calls = _stub_exec(monkeypatch)
+    sched.set_auto_trade(False)
+    out = sched.auto_execute_sheets(
+        None, [{"sheet_id": 1, "code": "000333", "signal_type": "CLOSE"}],
+        datetime(2026, 11, 30, 10, 0))
+    assert out == [] and calls == {"approve": [], "execute": []}
+
+
+def test_auto_trade_sell_executes_any_time(monkeypatch):
+    """开启后卖单（止盈/止损）不守买入窗口，生成即批准+执行。"""
+    from core.chan import chan_scheduler as sched
+    calls = _stub_exec(monkeypatch)
+    sched.set_auto_trade(True)
+    out = sched.auto_execute_sheets(
+        None,
+        [{"sheet_id": 7, "code": "000333", "signal_type": "REDUCE"},
+         {"sheet_id": 8, "code": "000333", "signal_type": "CLOSE"}],
+        datetime(2026, 11, 30, 10, 0))
+    assert len(out) == 2
+    assert calls["approve"] == [(7, "auto_trade"), (8, "auto_trade")]
+    assert [c[0] for c in calls["execute"]] == [7, 8]
+
+
+def test_auto_trade_buy_only_inside_1430_1450(monkeypatch):
+    """开启后买单只在 14:30-14:50 自动执行；窗口外保持 draft。"""
+    from core.chan import chan_scheduler as sched
+    calls = _stub_exec(monkeypatch)
+    sched.set_auto_trade(True)
+    item = [{"sheet_id": 9, "code": "000333", "signal_type": "OPEN"}]
+
+    out = sched.auto_execute_sheets(None, item, datetime(2026, 11, 30, 10, 0))
+    assert out and out[0].get("skipped") == "out_of_buy_window"
+    assert calls["approve"] == []
+
+    out = sched.auto_execute_sheets(None, item, datetime(2026, 11, 30, 14, 30))
+    assert out and out[0].get("status") == "submitted"
+    assert calls["approve"] == [(9, "auto_trade")]
+
+
+def test_auto_trade_execute_failure_recorded(monkeypatch):
+    """执行失败（如栏目互斥/纪律复核）不抛异常，记入 auto_errors。"""
+    from core.chan import chan_scheduler as sched
+    from core.chan import chan_execution_service as ex
+    monkeypatch.setattr(ex, "approve_sheet",
+                        lambda sid, db, operator="", approved=True, note="": {"id": sid})
+    monkeypatch.setattr(ex, "execute_sheet",
+                        lambda sid, db, engine=None, mode="simulation", price=None:
+                        {"ok": False, "error": "栏目互斥：主链实盘会话运行中"})
+    sched.set_auto_trade(True)
+    out = sched.auto_execute_sheets(
+        None, [{"sheet_id": 11, "code": "000333", "signal_type": "CLOSE"}],
+        datetime(2026, 11, 30, 10, 0))
+    assert out == []
+    assert sched.state["auto_errors"][0]["sheet_id"] == 11
+    assert "栏目互斥" in sched.state["auto_errors"][0]["error"]

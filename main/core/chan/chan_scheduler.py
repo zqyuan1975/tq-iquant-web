@@ -10,7 +10,8 @@
         缠论买点成立」的标的——投研结论的机器可执行形态）
   2. 14:30 bar 收盘：对当日触发过的候选自动生成 OPEN 命令单（纪律闸服务端
      算量、三步法闸复核；14:30:xx 在买入时段窗口内，生成端时段闸天然通过），
-     停留在 draft 等人工确认 + 人工执行（require_manual_approval 铁律保留）。
+     默认停留在 draft 等人工确认 + 人工执行（require_manual_approval 铁律保留）；
+     config chan.auto_trade_enabled=true 时改为自动「批准→执行」（默认关）。
 
 安全边界：
   - 只在交易日运行（周末 + 内置休市表）；数据刷新被 TQ 通道闸拒绝时跳过
@@ -46,6 +47,7 @@ _lock = threading.Lock()
 _thread: Optional[threading.Thread] = None
 _stop = threading.Event()
 _runtime_enabled: Optional[bool] = None       # None=跟随 config
+_auto_trade_runtime: Optional[bool] = None    # None=跟随 config chan.auto_trade_enabled
 _last_boundary_key: Optional[str] = None      # "YYYY-MM-DD|HH:MM"
 
 state: Dict[str, Any] = {
@@ -56,6 +58,8 @@ state: Dict[str, Any] = {
     "triggers": [],            # [{boundary, codes, detail}]
     "sheets_created": [],      # [{sheet_id, code, signal_name, quantity}]
     "tp_created": [],
+    "auto_executed": [],       # 自动交易开关：已自动批准并提交的命令单
+    "auto_errors": [],         # 自动交易开关：批准/执行失败明细
     "errors": [],
     "last_run": None,
 }
@@ -86,6 +90,76 @@ def set_enabled(value: bool) -> None:
     global _runtime_enabled
     with _lock:
         _runtime_enabled = bool(value)
+
+
+def auto_trade_enabled() -> bool:
+    """自动交易开关：运行时覆盖优先，否则读 config chan.auto_trade_enabled（默认关）。"""
+    global _auto_trade_runtime
+    if _auto_trade_runtime is not None:
+        return bool(_auto_trade_runtime)
+    return bool(_chan_cfg().get("auto_trade_enabled", False))
+
+
+def set_auto_trade(value: bool) -> None:
+    global _auto_trade_runtime
+    with _lock:
+        _auto_trade_runtime = bool(value)
+
+
+def _in_buy_window(now: datetime) -> bool:
+    """v1.2 铁律买入窗口 14:30-14:50（含端点）；卖出/止损不受限。"""
+    return (now.hour, now.minute) >= (14, 30) and (now.hour, now.minute) <= (14, 50)
+
+
+def _auto_trade_cfg() -> Tuple[str, str]:
+    """自动执行使用的通道与模式：config chan.default_engine / execution_mode。"""
+    cfg = _chan_cfg()
+    engine = str(cfg.get("default_engine") or "tdx_tq")
+    mode = str(cfg.get("execution_mode") or "live")
+    return engine, mode
+
+
+def auto_execute_sheets(db, created: List[dict], now: datetime) -> List[dict]:
+    """自动交易：把本轮新建的 draft 单「批准 → 执行」，失败不阻断后续轮次。
+
+    安全边界（与人工链路完全一致）：
+      - 仅在 chan.auto_trade_enabled（或运行时开关）开启时生效；
+      - OPEN/ADD 只在 14:30-14:50 买入窗口内自动执行，窗口外保持 draft；
+      - REDUCE/CLOSE 不受时段限制（止损/止盈无条件执行铁律）；
+      - 执行前 execute_sheet 会再复核纪律闸、数量与栏目互斥；
+      - 关闭开关后不再自动批准，已生成的 draft 仍按原人工流程处理。
+    """
+    if not auto_trade_enabled() or not created:
+        return []
+    from .chan_execution_service import approve_sheet, execute_sheet
+
+    engine, mode = _auto_trade_cfg()
+    results: List[dict] = []
+    for item in created:
+        sid = item.get("sheet_id")
+        if not sid:
+            continue
+        stype = str(item.get("signal_type") or "").upper()
+        if stype in ("OPEN", "ADD") and not _in_buy_window(now):
+            results.append({"sheet_id": sid, "code": item.get("code"),
+                            "skipped": "out_of_buy_window"})
+            continue
+        approved = approve_sheet(int(sid), db, operator="auto_trade",
+                                 note="自动交易开关：自动批准")
+        if approved is None:
+            state["auto_errors"].append({"sheet_id": sid, "error": "状态不可批准"})
+            continue
+        res = execute_sheet(int(sid), db, engine=engine, mode=mode)
+        if res.get("ok"):
+            results.append({"sheet_id": sid, "code": item.get("code"),
+                            "status": res.get("status"), "engine": engine,
+                            "mode": mode})
+        else:
+            state["auto_errors"].append({"sheet_id": sid, "code": item.get("code"),
+                                         "error": res.get("error")})
+    if results:
+        state["auto_executed"].extend(results)
+    return results
 
 
 def _now() -> datetime:
@@ -120,6 +194,8 @@ def _reset_day_if_needed(now: datetime) -> None:
         state["triggers"] = []
         state["sheets_created"] = []
         state["tp_created"] = []
+        state["auto_executed"] = []
+        state["auto_errors"] = []
         state["errors"] = []
 
 
@@ -213,6 +289,7 @@ def auto_build_sheets(db, triggered: List[Dict[str, Any]], now: datetime) -> Lis
             continue
         created.append({"sheet_id": sheet["id"], "code": code,
                         "signal_name": sheet["signal_name"],
+                        "signal_type": "OPEN",
                         "quantity": sheet["snapshot"].get("quantity"),
                         "status": sheet["status"]})
     if created:
@@ -256,6 +333,8 @@ def run_boundary(now: Optional[datetime] = None,
         out["tp"] = {"created": tp.get("created") or [], "checked": tp.get("checked")}
         if tp.get("created"):
             state["tp_created"].extend(tp["created"])
+            # 自动交易开关：卖单不受买入时段限制，生成即可自动批准+执行
+            out["tp"]["auto"] = auto_execute_sheets(db, tp["created"], now)
     finally:
         db.close()
 
@@ -275,6 +354,7 @@ def run_boundary(now: Optional[datetime] = None,
                 db2 = session_factory()
                 try:
                     out["sheets"] = auto_build_sheets(db2, triggered, now)
+                    out["sheets_auto"] = auto_execute_sheets(db2, out["sheets"], now)
                 finally:
                     db2.close()
     state["boundaries_done"].append(boundary)
@@ -325,13 +405,16 @@ def status() -> Dict[str, Any]:
     _reset_day_if_needed(now)
     return {
         "enabled": enabled(),
+        "auto_trade_enabled": auto_trade_enabled(),
         "running": bool(_thread is not None and _thread.is_alive()),
         "config": {"scheduler_enabled": bool(_chan_cfg().get("scheduler_enabled")),
+                   "auto_trade_enabled": bool(_chan_cfg().get("auto_trade_enabled", False)),
                    "account_total_asset": account_total_asset(),
                    "bar_closes": [f"{h:02d}:{m:02d}" for h, m in BAR_CLOSES]},
         "today": {k: state.get(k) for k in
                   ("candidates", "candidates_error", "boundaries_done",
-                   "triggers", "sheets_created", "tp_created", "errors", "last_run")},
+                   "triggers", "sheets_created", "tp_created",
+                   "auto_executed", "auto_errors", "errors", "last_run")},
         "next_bar_close": next(
             (f"{h:02d}:{m:02d}" for h, m in BAR_CLOSES
              if (now.hour, now.minute) < (h, m)),
