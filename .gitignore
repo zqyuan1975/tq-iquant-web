@@ -62,6 +62,9 @@ data/backups/
 main/vendor/chan_v12/state/data_cache/*.json
 main/vendor/chan_v12/state/event_flags.json
 main/vendor/chan_v12/tool-results/
+# 缠论运行期产物：行情缓存备份目录（每次刷新生成一份）与每日复盘报告，均不入库
+main/vendor/chan_v12/state/data_cache_backup_*/
+main/vendor/chan_v12/reports/report_*.md
 main/data/chan/
 data/chan/
 data/chan_reports/

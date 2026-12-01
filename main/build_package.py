@@ -38,6 +38,24 @@ CONFIG_TEMPLATE = REPO / "packaging" / "config.template.yaml"
 VERSION_FILE = REPO / "packaging" / "app-version.iss"
 CORE_VERSION_FILE = ROOT / "core" / "version.py"
 
+#: 拷贝阶段统一排除的运行期/测试残留：测试临时库（core/tests/unit/_tmp_chan_worker/
+#: worker.db 这类）、运行期 sqlite（dev.db / minute_store.sqlite3）、字节码缓存。
+#: 唯一允许随包的数据库副本是条件选股种子（*.sqlite3.gz，首次启动导入）。
+PACKAGE_IGNORE_PATTERNS = (
+    "__pycache__", "*.pyc", "*.pyo",
+    "_tmp_*",
+    "*.db", "*.db-wal", "*.db-shm",
+    "*.sqlite3", "*.sqlite3-wal", "*.sqlite3-shm",
+)
+
+#: 包内明令禁止出现的运行期产物（相对路径末段匹配）+ 任何目录名以 _tmp_ 开头的残留。
+FORBIDDEN_BASENAMES = {
+    "dev.db", "dev.db-wal", "dev.db-shm",
+    "minute_store.sqlite3", "minute_store.sqlite3-wal", "minute_store.sqlite3-shm",
+    "server.lock", "startup_error.log",
+}
+FORBIDDEN_SUFFIXES = (".db", ".db-wal", ".db-shm", ".sqlite3", ".sqlite3-wal", ".sqlite3-shm")
+
 
 def read_version() -> str:
     """从 packaging/app-version.iss 读取版本号（唯一来源，避免两处写死不一致）。"""
@@ -122,9 +140,32 @@ def sha256_file(path: Path) -> str:
     return digest.hexdigest()
 
 
+def _forbidden_artifacts(dist_dir: Path) -> list[str]:
+    """扫描分发目录里的运行期/测试残留（拷贝排除兜不住时的最后一道闸）。"""
+    hits = []
+    for path in dist_dir.rglob("*"):
+        rel = path.relative_to(dist_dir)
+        if "__pycache__" in rel.parts or any(p.startswith("_tmp_") for p in rel.parts):
+            hits.append(str(rel))
+            continue
+        if path.is_file() and (
+                path.name in FORBIDDEN_BASENAMES or path.name.endswith(FORBIDDEN_SUFFIXES)):
+            hits.append(str(rel))
+    return hits
+
+
 def assert_distribution(dist_dir: Path):
     """出包断言：前端入口一致、无用户数据、版本档案一致、封装开关已开启。"""
     print("\n=== 出包断言 ===")
+
+    # 第一道闸：运行期产物 / 测试临时库一律不许进包（dev.db、minute_store.sqlite3、
+    # _tmp_chan_worker/worker.db、server.lock、__pycache__ 等）。
+    bad = _forbidden_artifacts(dist_dir)
+    if bad:
+        sys.exit(
+            "出包断言失败：分发目录含运行期产物/测试残留（%s…共 %d 个）——"
+            "先清理源目录，或检查拷贝排除规则 PACKAGE_IGNORE_PATTERNS"
+            % ("、".join(sorted(bad)[:3]), len(bad)))
 
     index = dist_dir / "_internal" / "web" / "dist" / "index.html"
     if not index.exists():
@@ -138,8 +179,9 @@ def assert_distribution(dist_dir: Path):
         )
     print(f"  前端入口 index.html sha256={dist_hash}（与 web/dist 一致）")
 
-    # data/、logs/ 只允许为空占位目录：构建机上跑过程序时残留的 minute_store.sqlite3、
-    # dev.db、日志若被 recursesubdirs 打进安装包，既膨胀体积又会把本机运行数据带到目标机。
+    # data/、logs/ 只允许为空占位目录（data/runtime/ 等空目录由安装器创建）：构建机上
+    # 跑过程序时残留的 minute_store.sqlite3、dev.db、server.lock、日志若被
+    # recursesubdirs 打进安装包，既膨胀体积又会把本机运行数据带到目标机。
     runtime_files = []
     for sub in ("data", "logs"):
         sub_dir = dist_dir / sub
@@ -148,7 +190,8 @@ def assert_distribution(dist_dir: Path):
                 str(f.relative_to(dist_dir)) for f in sub_dir.rglob("*") if f.is_file())
     if runtime_files:
         sys.exit(
-            "出包断言失败：分发目录含用户运行数据（%s…共 %d 个文件），不得打进安装包"
+            "出包断言失败：data/、logs/ 只允许空目录占位，不得含文件"
+            "（%s…共 %d 个文件），不得打进安装包"
             % ("、".join(sorted(runtime_files)[:3]), len(runtime_files)))
     # config.yaml 为封装版预填模板（含 tdx_path），随包分发；不得缺失
     if not (dist_dir / "config.yaml").exists():
@@ -361,12 +404,13 @@ def copy_assets(dist_dir: Path):
     if not alembic_src.exists():
         sys.exit("缺少 main/alembic，无法在目标机自动建库/升级")
     # 排除 __pycache__/*.pyc：构建机的字节码缓存与目标机解释器/时间戳无关，
-    # 打进包只会残留过期副本（曾是 alembic\versions\__pycache__\*.cpython-313.pyc）。
+    # 打进包只会残留过期副本（曾是 alembic\versions\__pycache__\*.cpython-313.pyc）；
+    # 统一按 PACKAGE_IGNORE_PATTERNS 排除测试临时库与运行期 sqlite。
     shutil.copytree(
         alembic_src,
         dist_dir / "alembic",
         dirs_exist_ok=True,
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        ignore=shutil.ignore_patterns(*PACKAGE_IGNORE_PATTERNS),
     )
     print("  alembic/（首次启动自动迁移，已排除 __pycache__/*.pyc）")
 
@@ -380,7 +424,7 @@ def copy_assets(dist_dir: Path):
         vendor_src,
         dist_dir / "vendor",
         dirs_exist_ok=True,
-        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+        ignore=shutil.ignore_patterns(*PACKAGE_IGNORE_PATTERNS),
     )
     print("  vendor/（缠论 v1.2 vendored 源码，运行期 sys.path 导入）")
 

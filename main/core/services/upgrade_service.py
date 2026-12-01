@@ -15,6 +15,7 @@
 from __future__ import annotations
 
 import logging
+import sys
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
@@ -23,7 +24,7 @@ from alembic.config import Config
 from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
 
-from core.config import app_root, load_config, use_app_root
+from core.config import app_root, is_frozen_app, load_config, use_app_root
 from core.db import engine
 from core.engine.live.timing import now_shanghai
 from core.services import backup_service
@@ -62,8 +63,25 @@ def guard_settings(cfg: Optional[dict] = None) -> dict:
 
 
 def _alembic_config() -> Config:
+    """定位迁移脚本目录，与 ``core.db.init_db`` 同源。
+
+    - 源码态：``main/alembic``；封装态：``<exe 同级>/alembic``（安装器随包部署）。
+    - **不读 alembic.ini**：env.py 会 fileConfig(disable_existing_loggers=True) 禁用
+      core.* 日志；封装版也不随包 ini，读它只会得到
+      「No 'script_location' key」这种无意义失败。
+    - 数据库 URL 由 alembic/env.py 自行从 config.yaml / TQ_DB_PATH 读取（与 db.py 同源）。
+    """
     base = app_root() if use_app_root() else _MAIN_DIR
-    return Config(str(base / "alembic.ini"))
+    script_dir = base / "alembic"
+    if is_frozen_app():
+        packaged = Path(sys.argv[0]).resolve().parent / "alembic"
+        if (packaged / "env.py").exists():
+            script_dir = packaged
+    if not (script_dir / "env.py").exists():
+        raise FileNotFoundError("缺少迁移脚本目录：%s" % script_dir)
+    cfg = Config()
+    cfg.set_main_option("script_location", str(script_dir))
+    return cfg
 
 
 def _down_revisions(revision) -> tuple:
@@ -82,8 +100,9 @@ def migration_status() -> dict:
         heads = list(script.get_heads())
         with engine.connect() as conn:
             current = list(MigrationContext.configure(conn).get_current_heads())
-    except Exception as exc:  # noqa: BLE001 — 读取失败降级，不影响启动
-        logger.info("升级检查：读取迁移版本失败（%s: %s）", type(exc).__name__, exc)
+    except Exception as exc:  # noqa: BLE001 — 读取失败降级为提示，不影响启动
+        # 提示级：版本复核失败既不影响启动也不影响交易，不应在日志里刷成错误/警告。
+        logger.debug("升级检查：读取迁移版本失败（%s: %s）", type(exc).__name__, exc)
         return {
             "available": False,
             "error": "%s: %s" % (type(exc).__name__, exc),
