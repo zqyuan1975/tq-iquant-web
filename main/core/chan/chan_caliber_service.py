@@ -27,6 +27,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional
 
 from .adapter import vendor_path
+from .chan_codes import norm_code
 
 #: 候选链路口径：``legacy``（缓存池 → 三步法，默认，逐字等于现状）|
 #: ``market_first``（当日全市场筛选 → liquidity+risk → 补日K → 三步法）
@@ -42,17 +43,43 @@ _RUN_LOCK = threading.Lock()
 
 
 def mode() -> str:
-    """当前候选链路：``config.yaml: chan.caliber_mode``（默认 legacy）。
+    """当前候选链路：``config.yaml: chan.caliber_mode``（默认 ``market_first``）。
 
-    非法值/读不到 → legacy（fail-safe：不因配置笔误把主线切到全市场链路）。
+    2026-12-01 主线定为 market_first；**读不到/非法值也按 market_first 处理**
+    （fail-closed：宁可当日不出池，也不静默退回缓存池口径冒充当日全市场筛选）。
+    ``legacy`` 只保留给历史回放（见 ``chan_review_service.candidates_of``）。
     """
     try:
         from core.config import load_config
         raw = str(((load_config() or {}).get("chan") or {}).get("caliber_mode")
-                  or "legacy").strip()
-    except Exception:  # noqa: BLE001
-        return "legacy"
-    return raw if raw in MODES else "legacy"
+                  or "market_first").strip()
+    except Exception:  # noqa: BLE001 — 配置读不到按主线走，不退回 legacy
+        return "market_first"
+    return raw if raw in MODES else "market_first"
+
+
+def last_success(day: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """最近一份**成功**的链路留档（``day`` 之前含当日，按日期倒序取第一个）。
+
+    fail-closed 专用：当日重建失败时沿用它（调用方必须披露留档日期），
+    绝不因此改走 legacy。
+    """
+    d = _norm(day)
+    try:
+        files = sorted(_runs_dir().glob("market_first_*.json"), reverse=True)
+    except OSError:
+        return None
+    for path in files:
+        tag = path.stem.replace("market_first_", "")
+        if tag > d:
+            continue
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        if payload.get("ok"):
+            return payload
+    return None
 
 
 def _runs_dir() -> Path:
@@ -115,7 +142,7 @@ def _name_map() -> Dict[str, str]:
     try:
         payload = json.loads(_state("name_map.json").read_text(encoding="utf-8")) or {}
         names = payload.get("names") or payload
-        return {str(k).zfill(6): str(v) for k, v in names.items() if v}
+        return {norm_code(k): str(v) for k, v in names.items() if v}
     except (OSError, ValueError):
         return {}
 
@@ -139,7 +166,7 @@ def risk_gate(code: str, day: Optional[str] = None,
     供审计/排查，避免静默。
     """
     d = _norm(day)
-    c = str(code).zfill(6)
+    c = norm_code(code)
     if os.environ.get("TQ_CHAN_RISK_GATE_DISABLED") == "1":
         # 测试/离线环境统一旁路（仓库既有 TQ_*_DISABLED 惯例），不改变实盘语义
         return {"code": c, "day": d, "ok": True, "blocked": False, "reasons": [],
@@ -216,29 +243,34 @@ def compare(day: Optional[str] = None) -> Dict[str, Any]:
         "candidates": len(cand.get("candidates") or []),
         "chain_note": cand.get("chain_note"),
     }
+    # 链路以实际候选结果为准（fail-closed 时不会被 legacy 顶替）
+    payload["chain"] = cand.get("chain") or payload["chain"]
+    payload["pool_source"] = cand.get("pool_source") or payload["pool_source"]
+    if cand.get("chain_note"):
+        payload["chain_note"] = cand.get("chain_note")
     rows = sig.get("rows") or []
     names = _name_map()
     buy = []
     for r in rows:
-        code = str(r.get("code") or "").zfill(6)
+        code = norm_code(r.get("code") or "")
         if str(r.get("buy_action") or "") == "买入" and code not in buy:
             buy.append(code)
             if r.get("name"):
                 names.setdefault(code, str(r.get("name")))
 
-    cache_cand = [str(c.get("code")).zfill(6) for c in (cand.get("candidates") or [])]
-    gate_failed = {str(x.get("code") or "").zfill(6): x
+    cache_cand = [norm_code(c.get("code")) for c in (cand.get("candidates") or [])]
+    gate_failed = {norm_code(x.get("code") or ""): x
                    for x in (cand.get("gate_failed") or [])}
     payload["cache_candidates"] = [
         {"code": c, "name": names.get(c), "wyckoff_score":
             next((x.get("wyckoff_score") for x in (cand.get("candidates") or [])
-                  if str(x.get("code")).zfill(6) == c), None),
+                  if norm_code(x.get("code")) == c), None),
          "ma_score": next((x.get("ma_score") for x in (cand.get("candidates") or [])
-                           if str(x.get("code")).zfill(6) == c), None)}
+                           if norm_code(x.get("code")) == c), None)}
         for c in cache_cand
     ]
 
-    snap = {str(r.get("sec_code")).zfill(6): r for r in screener_rows()
+    snap = {norm_code(r.get("sec_code")): r for r in screener_rows()
             if r.get("sec_code")}
     vendor_rows = [snap[c] for c in buy if c in snap]
     try:
@@ -251,7 +283,7 @@ def compare(day: Optional[str] = None) -> Dict[str, Any]:
     risk_detail = v.get("risk_detail") or {}
     liq_failed = v.get("liquidity_failed") or {}
     tracks = v.get("tracks") or {}
-    risk_kept = [str(c).zfill(6) for c in (v.get("risk_kept") or [])]
+    risk_kept = [norm_code(c) for c in (v.get("risk_kept") or [])]
     payload["thresholds"] = v.get("thresholds") or {}
     payload["market_liquidity"] = v.get("market_liquidity") or {}
     payload["no_snapshot"] = v.get("no_snapshot") or []
@@ -260,9 +292,9 @@ def compare(day: Optional[str] = None) -> Dict[str, Any]:
     ]
 
     # 差异票（方向一）：当日买点票里被后版前置闸挡掉的（含无快照/流动性/风险三级原因）
-    blocked_vendor = set(str(c).zfill(6) for c in (v.get("liquidity_kept") or [])) - set(risk_kept)
+    blocked_vendor = set(norm_code(c) for c in (v.get("liquidity_kept") or [])) - set(risk_kept)
     blocked_vendor |= set(liq_failed)
-    blocked_vendor |= set(str(c).zfill(6) for c in payload["no_snapshot"])
+    blocked_vendor |= set(norm_code(c) for c in payload["no_snapshot"])
     for c in buy:
         if c not in blocked_vendor:
             continue
@@ -398,7 +430,7 @@ def _market_first_impl(day: Optional[str] = None, *,
         payload["error"] = f"vendored 筛股失败：{exc}"
         _stage("liquidity+risk", t0, error=str(exc)[:200])
         return payload
-    pool = [str(c).zfill(6) for c in (screened.get("codes") or [])]
+    pool = [norm_code(c) for c in (screened.get("codes") or [])]
     payload["pool_size"] = int(screened.get("pool_size") or len(rows))
     payload["after_liquidity"] = int(screened.get("after_liquidity") or 0)
     payload["after_risk"] = int(screened.get("after_risk") or len(pool))
@@ -494,7 +526,7 @@ def _market_first_impl(day: Optional[str] = None, *,
         return payload
     sig_rows = sig.get("rows") or []
     buy_rows = [r for r in sig_rows if str(r.get("buy_action") or "") == "买入"]
-    buy = [str(r.get("code") or "").zfill(6) for r in buy_rows]
+    buy = [norm_code(r.get("code") or "") for r in buy_rows]
     payload["buy_count"] = len(buy)
     payload["buy_codes"] = list(buy)
     _stage("signals", t0, **{"in": len(available), "out": len(buy),
@@ -515,7 +547,7 @@ def _market_first_impl(day: Optional[str] = None, *,
             review.wyckoff_window_scores(buy, d)
         except Exception:  # noqa: BLE001
             pass
-    name_of = {str(r.get("code") or "").zfill(6): r.get("name") for r in buy_rows}
+    name_of = {norm_code(r.get("code") or ""): r.get("name") for r in buy_rows}
     t0 = time.perf_counter()
     for c in buy:
         if c in blocked:
@@ -534,7 +566,7 @@ def _market_first_impl(day: Optional[str] = None, *,
                 "ma_score": g.get("ma_score"), "reason": g.get("error")})
             continue
         rec = next((r for r in buy_rows
-                    if str(r.get("code") or "").zfill(6) == c), {})
+                    if norm_code(r.get("code") or "") == c), {})
         payload["candidates"].append({
             "code": c, "name": rec.get("name") or name_of.get(c),
             "buy_signal": rec.get("buy_signal"),
@@ -579,7 +611,8 @@ def chain_status(day: Optional[str] = None) -> Dict[str, Any]:
         "caliber_mode": mode(),
         "day": d,
         "legacy": {"chain": "legacy", "pool_source": "cache_files",
-                   "note": "缓存票池 → 买点 → 三步法（默认，逐字等于现状）"},
+                   "note": ("缓存池口径（冻结池，非当日全市场筛选）：仅历史回放/应急；"
+                            "返回带 chain=legacy + chain_note，不得当作当日结果")},
         "market_first": {
             "chain": "market_first", "pool_source": "tq_full_market",
             "built_at": payload.get("built_at"),
@@ -597,12 +630,13 @@ def chain_status(day: Optional[str] = None) -> Dict[str, Any]:
             "notes": payload.get("notes") or [],
             "error": payload.get("error"),
         },
-        "note": ("legacy=缓存票池（219 只冻结池）→ 三步法；market_first=当日全市场"
-                 "筛选（liquidity+risk）→ 补日K → 补30分钟K → 三步法。切换只改 "
-                 "chan.caliber_mode，不改任何阈值。"),
+        "note": ("market_first（默认主线）=当日全市场筛选（liquidity+risk）→补日K→"
+                 "补30分钟K→三步法；legacy=缓存池口径，仅历史回放/应急，"
+                 "返回必带 chain=legacy + chain_note。当日链路失败 fail-closed："
+                 "沿用上一份成功留档并标日期，无留档则不出池，绝不回落 legacy。"),
     }
 
 
 __all__ = ["compare", "risk_gate", "screener_rows", "RETURN_NOTE",
-           "mode", "market_first", "last_run", "chain_status",
+           "mode", "market_first", "last_run", "last_success", "chain_status",
            "minute_state_of", "MODES"]

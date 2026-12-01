@@ -37,19 +37,96 @@ def iso(tmp_path, monkeypatch):
     review._CAND_CACHE.clear()
 
 
-def test_mode_defaults_legacy_and_rejects_bogus(monkeypatch):
+def test_mode_defaults_market_first_and_rejects_bogus(monkeypatch):
+    """2026-12-01 主线定为 market_first：缺省/非法值都按主线处理（fail-closed）。"""
     from core import config as core_config
 
     monkeypatch.setattr(core_config, "load_config", lambda *a, **k: {"chan": {}})
-    assert caliber.mode() == "legacy"
-
-    monkeypatch.setattr(core_config, "load_config",
-                        lambda *a, **k: {"chan": {"caliber_mode": "market_first"}})
     assert caliber.mode() == "market_first"
 
     monkeypatch.setattr(core_config, "load_config",
-                        lambda *a, **k: {"chan": {"caliber_mode": "bogus"}})
+                        lambda *a, **k: {"chan": {"caliber_mode": "legacy"}})
     assert caliber.mode() == "legacy"
+
+    monkeypatch.setattr(core_config, "load_config",
+                        lambda *a, **k: {"chan": {"caliber_mode": "bogus"}})
+    assert caliber.mode() == "market_first"
+
+
+def test_fail_closed_never_falls_back_to_legacy(monkeypatch, iso):
+    """当日链路失败且无留档：不出池，且绝不调用 legacy 的买点/闸。"""
+    from core import config as core_config
+
+    monkeypatch.setattr(core_config, "load_config",
+                        lambda *a, **k: {"chan": {"caliber_mode": "market_first"}})
+    monkeypatch.setattr(caliber, "market_first",
+                        lambda day=None, **kw: {"ok": False, "error": "TQ 通道闸拒绝"})
+    monkeypatch.setattr(caliber, "last_run", lambda day=None: None)
+    monkeypatch.setattr(caliber, "last_success", lambda day=None: None)
+    called = {"legacy": 0}
+
+    def _boom(*a, **k):
+        called["legacy"] += 1
+        raise AssertionError("fail-closed 不得回落 legacy")
+
+    monkeypatch.setattr(review, "run_signals", _boom)
+    monkeypatch.setattr(review, "get_codes", _boom)
+
+    today = datetime.now().strftime("%Y-%m-%d")
+    out = review.candidates_of(today)
+    assert out["chain"] == "market_first"
+    assert out["candidates"] == [] and out["pool_size"] == 0
+    assert "fail-closed" in (out["error"] or "")
+    assert called["legacy"] == 0
+
+
+def test_fail_closed_uses_last_artifact_with_date(monkeypatch, iso):
+    """当日失败 → 沿用上一份成功留档并标注日期，仍标 market_first。"""
+    from core import config as core_config
+
+    monkeypatch.setattr(core_config, "load_config",
+                        lambda *a, **k: {"chan": {"caliber_mode": "market_first"}})
+    monkeypatch.setattr(caliber, "market_first",
+                        lambda day=None, **kw: {"ok": False, "error": "快照为空"})
+    monkeypatch.setattr(caliber, "last_run", lambda day=None: None)
+    monkeypatch.setattr(caliber, "last_success", lambda day=None: {
+        "day": "2026-11-28", "ok": True,
+        "candidates": [{"code": "600111", "name": "北方稀土"}],
+        "pool_size": 5584, "after_liquidity": 260, "after_risk": 200,
+        "available_codes": 200, "buy_count": 3, "gate_failed": [], "blocked": [],
+    })
+    out = review.candidates_of(datetime.now().strftime("%Y-%m-%d"))
+    assert out["chain"] == "market_first"
+    assert out["fallback"] is True and out["chain_date"] == "2026-11-28"
+    assert [c["code"] for c in out["candidates"]] == ["600111"]
+    assert "沿用 2026-11-28" in (out["chain_note"] or "")
+
+
+def test_historical_uses_artifact_or_marks_legacy(monkeypatch, iso):
+    """历史日期：有该日留档走留档；无留档才走 legacy 且明确标注口径。"""
+    from core import config as core_config
+
+    monkeypatch.setattr(core_config, "load_config",
+                        lambda *a, **k: {"chan": {"caliber_mode": "market_first"}})
+    monkeypatch.setattr(review, "get_codes", lambda: ["600000"])
+    monkeypatch.setattr(review, "run_signals", lambda codes, day: {"rows": []})
+    monkeypatch.setattr(review, "wyckoff_window_scores", lambda codes, day: {})
+    monkeypatch.setattr(review, "three_step_gate", lambda c, d: {"ok": True})
+
+    monkeypatch.setattr(caliber, "last_run", lambda day=None: None)
+    old = review.candidates_of("2026-11-27")
+    assert old["chain"] == "legacy"
+    assert "非当日全市场筛选" in (old["chain_note"] or "")
+
+    review._CAND_CACHE.clear()
+    monkeypatch.setattr(caliber, "last_run", lambda day=None: {
+        "day": "2026-11-27", "ok": True, "candidates": [],
+        "pool_size": 5584, "after_liquidity": 214, "after_risk": 198,
+        "available_codes": 198, "buy_count": 0, "gate_failed": [], "blocked": [],
+    })
+    out = review.candidates_of("2026-11-27")
+    assert out["chain"] == "market_first"
+    assert "留档" in (out["chain_note"] or "")
 
 
 def test_market_first_runs_six_stages_with_observability(iso):
@@ -93,26 +170,6 @@ def test_market_first_runs_six_stages_with_observability(iso):
     saved = json.loads((tmp / "data" / "chan" / f"market_first_{day}.json")
                        .read_text(encoding="utf-8"))
     assert saved["chain"] == "market_first" and saved["timings"]
-
-
-def test_candidates_of_market_first_only_for_today(monkeypatch, iso):
-    from core import config as core_config
-
-    monkeypatch.setattr(core_config, "load_config",
-                        lambda *a, **k: {"chan": {"caliber_mode": "market_first"}})
-    monkeypatch.setattr(review, "get_codes", lambda: ["600000"])
-    monkeypatch.setattr(review, "run_signals", lambda codes, day: {"rows": []})
-    monkeypatch.setattr(review, "wyckoff_window_scores", lambda codes, day: {})
-    monkeypatch.setattr(review, "three_step_gate", lambda c, d: {"ok": True})
-
-    old = review.candidates_of("2026-11-27")
-    assert old["chain"] == "legacy" and "非当日" in (old["chain_note"] or "")
-
-    today = datetime.now().strftime("%Y-%m-%d")
-    monkeypatch.setattr(review, "_candidates_market_first",
-                        lambda d, note=None: {"date": d, "chain": "market_first",
-                                              "candidates": [], "pool_stages": {}})
-    assert review.candidates_of(today)["chain"] == "market_first"
 
 
 def test_fill_daily_batches_and_resumes(iso):

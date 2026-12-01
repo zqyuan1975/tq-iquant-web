@@ -6,7 +6,9 @@
 from __future__ import annotations
 
 import hashlib
+import bisect
 import json
+import logging
 import os
 import subprocess
 import threading
@@ -19,6 +21,8 @@ from .adapter import chan_module, vendor_path, D
 from .chan_engine_runner import run_intraday, run_signals
 from .chan_judge_archive import load_boundary as load_judge_boundary
 from .chan_judge_archive import load_day as load_judge_day
+from .chan_scope import DAILY_MIN_BARS, MIN30_MIN_BARS, SCOPE, V12_SOURCE
+from .chan_codes import norm_code
 
 # 三步法闸判定缓存（命令单层，(code, trade_date) → 结论；进程内复用防重复子进程）
 _GATE_CACHE: Dict[tuple, Dict[str, Any]] = {}
@@ -162,7 +166,7 @@ def wyckoff_window_scores(codes: List[str], trade_date: str,
     latest 为窗口末个交易日的原始行（供均线/买点判据复用，避免重复子进程）。
     """
     w = max(1, int(window or wyckoff_window()))
-    norm = [str(c).zfill(6) for c in codes]
+    norm = [norm_code(c) for c in codes]
     key = (str(trade_date)[:10], w, hash(tuple(sorted(norm))))
     hit = _WY_WINDOW_CACHE.get(key)
     if hit and time.time() - float(hit[0]) < _WY_WINDOW_TTL:
@@ -175,7 +179,7 @@ def wyckoff_window_scores(codes: List[str], trade_date: str,
     for d in dates:
         result = run_signals(norm, d.replace("-", ""))
         for row in result.get("rows") or []:
-            c = str(row.get("code") or "").zfill(6)
+            c = norm_code(row.get("code") or "")
             if c not in agg:
                 continue
             det = row.get("wyckoff_detail") or {}
@@ -231,7 +235,7 @@ def three_step_gate(code: str, trade_date: str) -> Dict[str, Any]:
     w = wyckoff_window()
     th = three_step_thresholds()
     wy_min, ma_min = th["wyckoff_min_score"], th["ma_min_score"]
-    key = (str(code).zfill(6), str(trade_date)[:10], w, wy_min, ma_min)
+    key = (norm_code(code), str(trade_date)[:10], w, wy_min, ma_min)
     hit = _GATE_CACHE.get(key)
     if hit is not None:
         return dict(hit)
@@ -291,12 +295,12 @@ def _report_dates() -> set:
     return out
 
 
-def _trading_calendar() -> List[str]:
-    """交易日历：日线缓存里出现过的全部交易日（219 只取并集）。
+def _calendar_data() -> Tuple[List[str], Dict[str, List[str]]]:
+    """交易日历 + 逐票日期序列（同一趟解析，按「文件 + mtime」缓存）。
 
     为什么不用单只票：停牌/次新会让单票日历缺日；为什么不用「首末日期」：
     那样区间中间的交易日全部丢失（旧实现正是如此，428 个交易日只给出 32 个）。
-    解析成本按「文件 + mtime」做进程内缓存，缓存不变就不重复读盘。
+    逐票序列用于「数据下限」统计（某日往前该票有多少根日线）。
     """
     files = sorted(_cache_dir().glob("A_*_day.json"))
     try:
@@ -304,21 +308,58 @@ def _trading_calendar() -> List[str]:
     except OSError:
         key = None
     if key is not None and _CAL_CACHE.get("key") == key:
-        return list(_CAL_CACHE["dates"])
-    dates = set()
+        return list(_CAL_CACHE["dates"]), _CAL_CACHE.get("by_code") or {}
+    dates, by_code = set(), {}
     for p in files:
+        parts = p.stem.split("_")
+        code = parts[1] if len(parts) >= 2 else p.stem
         try:
             rows = json.loads(p.read_text(encoding="utf-8")).get("rows") or []
         except (OSError, ValueError):
             continue
+        ds = []
         for r in rows:
             d = r.get("date")
             if isinstance(d, str) and len(d) >= 10:
+                ds.append(d[:10])
                 dates.add(d[:10])
+        by_code[code] = sorted(ds)
     out = sorted(dates)
     if key is not None:
         _CAL_CACHE["key"], _CAL_CACHE["dates"] = key, out
-    return out
+        _CAL_CACHE["by_code"] = by_code
+    return out, by_code
+
+
+def _trading_calendar() -> List[str]:
+    """交易日历：日线缓存里出现过的全部交易日（219 只取并集）。"""
+    return _calendar_data()[0]
+
+
+def _data_limit_report(day: str) -> Dict[str, Any]:
+    """显式数据下限：日线 <60 根不判买点，并**逐票列出**被排除的票（不静默）。
+
+    根数口径：该票日线缓存里 ``date <= day`` 的行数（= 截至该日可用日线根数）。
+    停牌日无 K 线，因此长期停牌票也可能落进 <60；这同样属于"数据不足以判买点"，
+    照实列出（含首根日期，便于区分"次新"与"长期停牌"）。
+    """
+    _, by_code = _calendar_data()
+    excluded = []
+    for code, ds in by_code.items():
+        n = bisect.bisect_right(ds, day)
+        if n < DAILY_MIN_BARS:
+            excluded.append({
+                "code": code, "bars": n, "required": DAILY_MIN_BARS,
+                "first_bar": ds[0] if ds else None,
+            })
+    excluded.sort(key=lambda x: (x["bars"], x["code"]))
+    return {
+        "daily_min_bars": DAILY_MIN_BARS,
+        "min30_min_bars": MIN30_MIN_BARS,
+        "excluded_count": len(excluded),
+        "excluded": excluded,
+        "scope": dict(SCOPE),
+    }
 
 
 def list_dates() -> List[str]:
@@ -377,26 +418,41 @@ def _norm_day(day: str) -> str:
 def candidates_of(day: str, signal_runner=None) -> Dict[str, Any]:
     """某日三步选股候选池（复盘与调度器共用同一函数，不各走一路）。
 
-    链路（``chan.caliber_mode``）：
-      - ``legacy``（默认）：缓存票池 → 买点 → 剔除利空 → 威科夫 ≥2 且均线 ≥5；
-      - ``market_first``：当日全市场筛选（liquidity+risk）→ 补日K → 补30分钟K →
-        买点 → 三步法闸（见 ``chan_caliber_service.market_first``）。
+    链路（``chan.caliber_mode``，**默认 market_first**）：
+      - ``market_first``（主线）：当日全市场筛选（liquidity+risk）→ 补日K →
+        补30分钟K → 买点 → 三步法闸（见 ``chan_caliber_service.market_first``）；
+      - ``legacy``（仅历史回放）：缓存票池 → 买点 → 剔除利空 → 威科夫 ≥2 且均线 ≥5，
+        返回必带 ``chain=legacy`` + ``chain_note`` 明示「缓存池口径，非当日全市场筛选」。
 
-    ``market_first`` 只对**当日**生效：全市场快照只有当日口径，历史日期回放会引入
-    未来函数 → 自动回落 legacy 并在 ``chain_note`` 里写明原因。
+    当日口径 **fail-closed**：全市场链路失败时不回落 legacy——优先沿用上一份成功
+    留档并在 ``chain_date`` 标出其日期，无可用留档则不出池（``candidates=[]`` +
+    ``error`` 说明）。历史日期优先用该日留档；无留档才走 legacy 并写明原因。
     """
     d = _norm_day(day)
-    chain = "legacy"
-    try:
-        from .chan_caliber_service import mode as caliber_mode
-        chain = caliber_mode()
-    except Exception:  # noqa: BLE001 — 口径读不到按现状 legacy
-        chain = "legacy"
+    today = datetime.now().strftime("%Y-%m-%d")
+    chain = "market_first"
     chain_note: Optional[str] = None
-    if chain == "market_first" and d != datetime.now().strftime("%Y-%m-%d"):
-        chain_note = (f"{d} 非当日：全市场快照只有当日口径，历史回放会引入未来函数，"
-                      "本次改走 legacy（缓存票池）")
+    try:
+        from . import chan_caliber_service as caliber
+        mode = caliber.mode()
+    except Exception:  # noqa: BLE001 — 口径读不到按主线走（不静默退回 legacy）
+        caliber, mode = None, "market_first"  # type: ignore[assignment]
+    if mode == "legacy":
         chain = "legacy"
+        chain_note = ("chan.caliber_mode=legacy：缓存池口径（冻结池，非当日全市场筛选），"
+                      "仅保留给历史回放/应急，不得当作当日全市场筛选结果")
+    elif d == today:
+        chain = "market_first"
+    else:
+        art = caliber.last_run(d) if caliber is not None else None
+        if art and art.get("ok"):
+            chain = "market_first"
+            chain_note = (f"历史回放使用 {d} 当日链路留档（全市场快照为该日口径，"
+                          "未用今日数据倒推）")
+        else:
+            chain = "legacy"
+            chain_note = (f"历史回放无当日全市场快照（{d} 无链路留档）：本次走缓存池口径，"
+                          "非当日全市场筛选")
     key = f"{d}|{chain}"
     hit = _CAND_CACHE.get(key)
     if hit is not None:
@@ -440,7 +496,7 @@ def _candidates_legacy(day: str, chain_note: Optional[str] = None,
     except Exception:  # noqa: BLE001
         blocked = {}
     out["blocked"] = sorted(blocked)
-    buy_all = [str(r.get("code") or "").zfill(6) for r in rows
+    buy_all = [norm_code(r.get("code") or "") for r in rows
                if str(r.get("buy_action") or "") == "买入"]
     out["blocked_buy"] = sorted(set(buy_all) & set(blocked))
     buy = [c for c in buy_all if c not in blocked]
@@ -452,13 +508,13 @@ def _candidates_legacy(day: str, chain_note: Optional[str] = None,
             pass
     t0 = time.perf_counter()
     for c in buy:
+        rec = next((r for r in rows if norm_code(r.get("code") or "") == c), {})
         g = three_step_gate(c, day)
         if not g.get("ok"):
-            out["gate_failed"].append({"code": c,
+            out["gate_failed"].append({"code": c, "name": rec.get("name"),
                                        "wyckoff_score": g.get("wyckoff_score"),
                                        "ma_score": g.get("ma_score")})
             continue
-        rec = next((r for r in rows if str(r.get("code") or "").zfill(6) == c), {})
         out["candidates"].append({
             "code": c, "name": rec.get("name"), "buy_signal": rec.get("buy_signal"),
             "entry_price": rec.get("entry_price"), "stop_loss": rec.get("stop_loss"),
@@ -488,12 +544,43 @@ def _candidates_market_first(day: str,
     }
     try:
         from . import chan_caliber_service as caliber
+        today = datetime.now().strftime("%Y-%m-%d")
         cached = caliber.last_run(day) or {}
-        # 当日已跑完的链路结果直接复用（盘后跑一次，页面/报告/调度读同一份）
-        mf = cached if cached.get("ok") else caliber.market_first(day) or {}
+        if cached.get("ok"):
+            # 当日已跑完的链路结果直接复用（盘后跑一次，页面/报告/调度读同一份）
+            mf = cached
+        elif day != today:
+            # 历史回放绝不回退到今日快照（防未来函数），也不现场重跑
+            mf = {"ok": False,
+                  "error": f"{day} 非当日且无链路留档：历史回放不重跑全市场快照"}
+        else:
+            mf = caliber.market_first(day) or {}
     except Exception as exc:  # noqa: BLE001
         out["error"] = f"全市场链路失败：{exc}"
         return out
+    if not mf.get("ok"):
+        reason = mf.get("error") or "当日链路未产出"
+        prev = None
+        try:
+            from . import chan_caliber_service as caliber
+            prev = caliber.last_success(day) if day == datetime.now().strftime("%Y-%m-%d") \
+                else None
+        except Exception:  # noqa: BLE001
+            prev = None
+        if prev:
+            mf = dict(prev)
+            out["fallback"] = True
+            out["chain_date"] = prev.get("day")
+            out["chain_note"] = (
+                f"当日全市场链路失败（{reason}）：沿用 {prev.get('day')} 的成功留档，"
+                "未回落 legacy（fail-closed，候选为历史日期口径，需人工确认时效）")
+        else:
+            out["error"] = (f"fail-closed：{reason}；无可用历史留档 → 本次不出池"
+                            "（不回落 legacy 冒充当日结果）")
+            out["chain_note"] = "fail-closed：当日全市场链路失败且无留档，候选为空"
+            out["pool_size"] = 0
+            return out
+    out["chain_date"] = out.get("chain_date") or day
     gate_failed = list(mf.get("gate_failed") or [])
     out.update({
         "pool_size": int(mf.get("available_codes") or 0),
@@ -504,7 +591,7 @@ def _candidates_market_first(day: str,
         "candidates": mf.get("candidates") or [],
         "buy_count": int(mf.get("buy_count") or 0),
         "blocked": mf.get("blocked") or [],
-        "blocked_buy": sorted({str(x.get("code") or "").zfill(6) for x in gate_failed
+        "blocked_buy": sorted({norm_code(x.get("code") or "") for x in gate_failed
                                if x.get("stage") == "blacklist"}),
         "gate_failed": gate_failed,
         "error": mf.get("error"),
@@ -519,6 +606,128 @@ def _candidates_market_first(day: str,
     if not out["candidates"] and not out["error"]:
         out["note"] = "全市场链路当日无标的通过三步法闸（宁缺毋滥，不是故障）"
     return out
+
+
+def live_cap() -> int:
+    """实盘出池上限：``chan.pool.max_live_codes``（默认 3，0 = 不限）。
+
+    原包口径：核心池 top_n=3（3 只 × 单仓 5% 压在大盘仓位上限内）。本项只约束
+    **实盘出池**（参与建单），报告核心池/补充池仍按 ``three_step.py`` 的 top_n=3
+    各算各的，互不影响。设 0 = 多给候选、人工筛。
+    """
+    try:
+        from core.config import load_config
+        raw = ((load_config() or {}).get("chan") or {}).get("pool") or {}
+        return max(0, int(raw.get("max_live_codes", 3) or 0))
+    except Exception:  # noqa: BLE001 — 配置读不到按收敛默认 3
+        return 3
+
+
+def _live_key(item: Dict[str, Any]) -> Tuple[int, int]:
+    """实盘出池排序：威科夫×2 + 均线 降序，同分再看威科夫（报告核心池同口径）。"""
+    wy = int(item.get("wyckoff_score") or 0)
+    ma = int(item.get("ma_score") or 0)
+    return (wy * 2 + ma, wy)
+
+
+def truncate_live(items: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """按实盘上限截断并返回审计字段（``max_live_codes``/``truncated``/…）。"""
+    cap = live_cap()
+    ranked = sorted(items, key=_live_key, reverse=True)
+    kept = ranked[:cap] if cap else ranked
+    dropped = ranked[cap:] if cap else []
+    if dropped:
+        logging.getLogger("core.chan.review").warning(
+            "chan live_pool 截断：chan.pool.max_live_codes=%s，出池 %s 只，"
+            "截掉 %s 只：%s", cap, len(ranked), len(dropped),
+            "、".join(str(x.get("code")) for x in dropped[:10]))
+    return {
+        "items": kept,
+        "max_live_codes": cap,
+        "truncated": bool(dropped),
+        "dropped_count": len(dropped),
+        "dropped_codes": [str(x.get("code")) for x in dropped],
+        "pool_size": len(ranked),
+    }
+
+
+def pool_views(day: str) -> Dict[str, Any]:
+    """三套口径**并列展示**（纯只读：不改变出池/建单/确认的任何输入）。
+
+    - ``report_core``   报告核心池：_v1.2 ``three_step.py`` 规则（双达标，按
+      ``威科夫×2+均线`` 降序，``top_n=3``）——仅观察，**不建单**
+    - ``report_backup`` 报告补充自选池：达标溢出 ``passed[3:]``，或核心池不足 3 只时
+      的「威科夫≥2 或 均线≥5」半达标补位（不限量）——仅观察，**不建单**
+    - ``live_pool``     实盘出池：``candidates_of`` 逐票过闸（威科夫≥2 且均线≥5），
+      再按 ``chan.pool.max_live_codes``（默认 3，0=不限）截断——参与 14:30 建单
+
+    三者都来自**同一次** ``candidates_of`` 计算（同 PIT 数据、同阈值），因此数字可
+    直接并列比较；本函数只做排序/切分/标注，不参与任何交易判定。
+    """
+    norm = str(day).replace("-", "")
+    if len(norm) != 8 or not norm.isdigit():
+        return {"date": day, "error": "日期格式应为 YYYYMMDD"}
+    d = f"{norm[:4]}-{norm[4:6]}-{norm[6:]}"
+    cand = candidates_of(d)
+    th = three_step_thresholds()
+    wy_min, ma_min = th["wyckoff_min_score"], th["ma_min_score"]
+
+    def _total(r: Dict[str, Any]) -> int:
+        return int(r.get("wyckoff_score") or 0) * 2 + int(r.get("ma_score") or 0)
+
+    def _key(r: Dict[str, Any]) -> Tuple[int, int]:
+        return (_total(r), int(r.get("wyckoff_score") or 0))
+
+    passed = [dict(r, total_score=_total(r)) for r in (cand.get("candidates") or [])]
+    passed.sort(key=_key, reverse=True)
+    core = passed[:3]                      # _v1.2: core_pool = passed[:top_n]
+    if len(passed) > 3:                    # _v1.2: backup_pool = passed[top_n:]
+        backup, kind = passed[3:], "达标溢出"
+    elif len(core) < 3:                    # _v1.2: 核心不足 → 半达标补位
+        half = [dict(g, total_score=_total(g)) for g in (cand.get("gate_failed") or [])
+                if int(g.get("wyckoff_score") or 0) >= wy_min
+                or int(g.get("ma_score") or 0) >= ma_min]
+        half.sort(key=_key, reverse=True)
+        backup, kind = half, ("半达标补位" if half else "无")
+    else:
+        backup, kind = [], "无"
+
+    def _view(label: str, source: str, rule: str, trades: bool,
+              items: List[Dict[str, Any]], **extra: Any) -> Dict[str, Any]:
+        return {"label": label, "source": source, "rule": rule, "trades": trades,
+                "count": len(items), "codes": [x["code"] for x in items],
+                "items": items, **extra}
+
+    live = truncate_live(passed)
+    return {
+        "date": d,
+        "thresholds": th,
+        "max_live_codes": live["max_live_codes"],
+        "truncated": live["truncated"],
+        "dropped_count": live["dropped_count"],
+        "dropped_codes": live["dropped_codes"],
+        "live_pool": _view(
+            "实盘出池",
+            "chan_review_service.candidates_of（逐票过闸 + chan.pool.max_live_codes 截断）",
+            (f"威科夫≥{wy_min} 且 均线≥{ma_min}；按「威科夫×2+均线」降序，"
+             f"上限 {live['max_live_codes']}（0=不限）；参与 14:30 建单"),
+            True, live["items"],
+            max_live_codes=live["max_live_codes"], truncated=live["truncated"],
+            dropped_count=live["dropped_count"], dropped_codes=live["dropped_codes"],
+            pool_size=live["pool_size"]),
+        "report_core": _view(
+            "报告核心池", "three_step.py::run_three_step（_v1.2 原包）",
+            "双达标（威科夫≥2 且 均线≥5）+ top_n=3，按「威科夫×2+均线」降序；仅观察、不建单",
+            False, core),
+        "report_backup": _view(
+            "报告补充自选池", "three_step.py::run_three_step（_v1.2 原包）",
+            "达标溢出 passed[3:] 或（核心池<3 时）威科夫≥2 或 均线≥5 的半达标补位；不限量；仅观察、不建单",
+            False, backup, kind=kind),
+        "v12": dict(V12_SOURCE),
+        "note": "报告两池仅观察、不建单；实盘只认 live_pool。三者由同一次 PIT 信号计算得出；"
+                "归档报告由独立子进程生成，候选集可能不同，数字以本页同一次计算为准。",
+        "candidates_error": cand.get("error"),
+    }
 
 
 def _sheets_of(trade_date: str, codes: List[str]) -> Dict[str, Dict[str, Any]]:
@@ -540,7 +749,7 @@ def _sheets_of(trade_date: str, codes: List[str]) -> Dict[str, Dict[str, Any]]:
              .filter(ChanOrderSheet.code.in_(codes)))
         out: Dict[str, Dict[str, Any]] = {}
         for r in q.all():
-            out[str(r.code).zfill(6)] = {
+            out[norm_code(r.code)] = {
                 "sheet_id": r.id, "status": r.status,
                 "signal_name": r.signal_name, "signal_type": r.signal_type,
                 "filled_qty": r.filled_qty,
@@ -627,7 +836,7 @@ def _bar_sequence(day: str, codes: List[str],
                 res = run_intraday(codes=miss, include_forming=False,
                                    as_of=day, bar=bar, expected_bar=bar)
                 for r in res.get("rows") or []:
-                    code = str(r.get("code") or "").zfill(6)
+                    code = norm_code(r.get("code") or "")
                     rows[code], source[code] = r, "重算"
             except Exception:  # noqa: BLE001
                 pass
@@ -671,6 +880,8 @@ def intraday_review(day: str) -> Dict[str, Any]:
         "buy_count": cand.get("buy_count"), "blocked": cand.get("blocked") or [],
         "gate_failed": cand.get("gate_failed") or [], "rows": [],
         "error": cand.get("error"),
+        # 显式数据下限：日线 <60 根不判买点，被排除的票逐条列出（0 也要写 0）
+        "data_limit": _data_limit_report(d),
     }
     if cand.get("error"):
         return base
@@ -702,7 +913,7 @@ def intraday_review(day: str) -> Dict[str, Any]:
         try:
             res = run_intraday(codes=miss, include_forming=False, as_of=nxt)
             for r in res.get("rows") or []:
-                code = str(r.get("code") or "").zfill(6)
+                code = norm_code(r.get("code") or "")
                 judged[code], src[code] = r, "重算"
         except Exception as exc:  # noqa: BLE001
             base["error"] = f"次日 14:30 判定重算失败：{exc}"
@@ -820,9 +1031,25 @@ def get_signals(day: str, codes: Optional[List[str]] = None) -> Dict[str, Any]:
         return {"date": day, "rows": [], "error": "日期格式应为 YYYYMMDD"}
 
     asof = f"{normalized[:4]}-{normalized[4:6]}-{normalized[6:]}"
+    pool_source = "explicit" if codes else "cache_files"
     selected = list(codes) if codes else get_codes()
+    if not codes:
+        # 主线口径下当日信号明细应覆盖全市场达标票，而不是冻结缓存池：
+        # 有当日链路留档就直接用其 screened_pool（只读，不重跑），否则如实标 pool_source。
+        try:
+            from . import chan_caliber_service as caliber
+            if caliber.mode() == "market_first" and asof == datetime.now().strftime("%Y-%m-%d"):
+                run = caliber.last_run(asof) or {}
+                pool = [norm_code(c) for c in (run.get("screened_pool") or [])]
+                if run.get("ok") and pool:
+                    selected, pool_source = pool, "tq_full_market"
+                else:
+                    pool_source = "cache_files(no_market_first_pool)"
+        except Exception:  # noqa: BLE001 — 口径读不到仍按缓存池并如实标注
+            pool_source = "cache_files"
     if not selected:
-        return {"date": day, "rows": [], "coverage": coverage(), "cached": False}
+        return {"date": day, "rows": [], "coverage": coverage(), "cached": False,
+                "pool_source": pool_source}
 
     started = time.perf_counter()
     signature = _cache_data_signature()
@@ -831,6 +1058,10 @@ def get_signals(day: str, codes: Optional[List[str]] = None) -> Dict[str, Any]:
     if hit is not None:
         hit["cached"] = True
         hit["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
+        hit.setdefault("pool_source", pool_source)
+        have = {str(r.get("code") or "") for r in (hit.get("rows") or [])}
+        missing = [c for c in selected if c not in have]
+        hit["excluded_no_bar"] = {"count": len(missing), "codes": missing}
         return hit
 
     with _SIGNALS_MEM_LOCK:
@@ -841,9 +1072,16 @@ def get_signals(day: str, codes: Optional[List[str]] = None) -> Dict[str, Any]:
         computed = hit is None
         if hit is None:
             result = run_signals(selected, asof)
-            hit = {"date": day, "rows": result.get("rows") or [], "coverage": coverage()}
+            hit = {"date": day, "rows": result.get("rows") or [], "coverage": coverage(),
+                   "pool_source": pool_source}
             _write_signals_cache(key, signature, hit)
     payload = dict(hit)
+    payload.setdefault("pool_source", pool_source)
+    # 显式数据下限：池里有票但当日无 K 线（缓存未刷新/次新/长期停牌）不静默丢弃，
+    # 逐票列出，前端与自检可按 excluded_no_bar 核对「池 - 行」的差额来源
+    have = {str(r.get("code") or "") for r in (payload.get("rows") or [])}
+    missing = [c for c in selected if c not in have]
+    payload["excluded_no_bar"] = {"count": len(missing), "codes": missing}
     payload["cached"] = not computed
     payload["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
     return payload

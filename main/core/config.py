@@ -771,11 +771,15 @@ def _defaults() -> dict:
             "reconcile": {
                 "realtime_today": True,
             },
-            # 候选链路口径（2026-12-01）：legacy（默认，逐字等于现状）| market_first。
-            # legacy = 缓存票池 → 买点 → 三步法；market_first = 当日全市场快照 →
-            # liquidity+risk → 补日K → 补30分钟K → 买点 → 三步法。复盘与调度器共用
-            # 同一候选函数，切换只改本项（不改任何阈值）；market_first 仅当日生效。
-            "caliber_mode": "legacy",
+            # 候选链路口径（2026-12-01）：market_first（默认主线）| legacy（仅历史回放）。
+            # market_first = 当日全市场快照 → liquidity+risk → 补日K → 补30分钟K →
+            # 三步法；legacy = 缓存票池 → 三步法，仅在查历史日期且当日无链路留档时使用，
+            # 返回里带 chain=legacy + chain_note 明示「缓存池口径，非当日全市场筛选」。
+            # 当日重建失败 fail-closed：沿用上一份成功留档并标注日期，绝不回落 legacy。
+            "caliber_mode": "market_first",
+            # 实盘出池容量（原包收敛）：默认 3 只，0=不限；只约束参与建单的
+            # live_pool，报告核心池仍按 three_step.py 的 top_n=3。
+            "pool": {"max_live_codes": 3},
         },
     }
 

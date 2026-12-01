@@ -20,6 +20,7 @@ from core.chan import chan_backtest_service as backtest
 from core.chan import chan_execution_service as execution
 from core.chan import chan_holdings_service as holdings
 from core.chan import chan_data_service as data_svc
+from core.chan.chan_codes import norm_code
 
 
 def _require_vendor() -> None:
@@ -67,6 +68,13 @@ def review_dates():
     """可查询日期：交易日历 × 缓存覆盖区间，逐日带 has_report/in_cache/rebuildable。"""
     return ok({"dates": review.list_dates(), "items": review.date_items(),
                **review.coverage()})
+
+
+@router.get("/pools")
+@_vendor_guarded
+def chan_pools(date: str = Query(..., description="YYYYMMDD")):
+    """三套口径并列（只读）：报告核心池 / 报告补充自选池 / 实盘出池。"""
+    return ok(review.pool_views(date))
 
 
 @router.get("/review/intraday")
@@ -288,6 +296,25 @@ def list_accounts(engine: Optional[str] = Query(default=None),
         return err(500, f"账户枚举失败：{exc}")
 
 
+@router.get("/account")
+def account_binding(engine: Optional[str] = Query(default=None),
+                    mode: Optional[str] = Query(default=None)):
+    """当前生效的账户绑定（只读，含「是否与平台同一账户」三态判定）。
+
+    ``platform_scope.state``：same=同一账户 / different=已隔离 / unknown=无法判定
+    （任一侧账号为空）；``shared_with_platform`` 只由该三态推导。
+    """
+    from core.chan import chan_broker
+    from core.chan.chan_execution_service import ALLOWED_ENGINES
+    eng = str(engine or chan_broker.default_engine())
+    if eng not in ALLOWED_ENGINES:
+        return err(422, f"不支持的引擎 {eng}（可选 {sorted(ALLOWED_ENGINES)}）")
+    try:
+        return ok(chan_broker.binding(eng, str(mode or "live")))
+    except Exception as exc:  # noqa: BLE001 — 解析失败照实回，不装作已隔离
+        return err(500, f"账户绑定解析失败：{exc}")
+
+
 @router.post("/account/bind")
 def bind_account(payload: Dict[str, Any] = Body(default={})):
     """锁定账户：先校验、通过才写盘（config.chan.account），写盘即生效、无需重启。
@@ -377,7 +404,7 @@ def sheet_list(status: Optional[str] = Query(default=None),
         from core.chan.chan_blacklist_service import active_map
         blocked = active_map()
         for row in data if isinstance(data, list) else data.get("rows") or []:
-            row["blocked"] = str(row.get("code") or "").zfill(6) in blocked
+            row["blocked"] = norm_code(row.get("code") or "") in blocked
     except Exception:  # noqa: BLE001
         pass
     return ok(data)
@@ -478,7 +505,7 @@ def holdings_evaluate(asof: Optional[str] = Query(default=None), db=Depends(_db)
         st = reconcile.status()
         diffs = {str(x.get("code")): x for x in st.get("open") or []}
         for row in data.get("rows") or []:
-            hit = diffs.get(str(row.get("code")).zfill(6))
+            hit = diffs.get(norm_code(row.get("code")))
             if hit:
                 row["reconcile"] = {
                     "kind": hit.get("kind"), "kind_text": hit.get("kind_text"),
@@ -496,7 +523,7 @@ def holdings_evaluate(asof: Optional[str] = Query(default=None), db=Depends(_db)
         from core.chan.chan_blacklist_service import active_map
         blocked = active_map()
         for row in data.get("rows") or []:
-            hit = blocked.get(str(row.get("code") or "").zfill(6))
+            hit = blocked.get(norm_code(row.get("code") or ""))
             if hit:
                 row["blocked"] = {"reason": hit.get("reason"),
                                   "until_date": hit.get("until_date"),

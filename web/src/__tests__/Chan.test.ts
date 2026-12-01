@@ -17,6 +17,32 @@ vi.mock('../api/chan', () => ({
     ],
     coverage_from: '2025-02-27', mode: 'restricted',
   }),
+  getChanPools: vi.fn().mockResolvedValue({
+    date: '2026-11-25',
+    thresholds: { wyckoff_min_score: 2, ma_min_score: 5 },
+    report_core: {
+      label: '报告核心池', source: 'three_step.py::run_three_step（_v1.2 原包）',
+      rule: '双达标 + top_n=3', trades: false, count: 1, codes: ['600027'], items: [],
+    },
+    report_backup: {
+      label: '报告补充自选池', source: 'three_step.py::run_three_step（_v1.2 原包）',
+      rule: '半达标补位', trades: false, count: 2, codes: ['600028', '600029'],
+      items: [], kind: '半达标补位',
+    },
+    live_pool: {
+      label: '实盘出池', source: 'chan_review_service.candidates_of（逐票过闸，无容量上限）',
+      rule: '威科夫≥2 且 均线≥5；无上限', trades: true, count: 3,
+      codes: ['600027', '600030', '600031'], items: [],
+    },
+    v12: {
+      file: 'strategy/three_step.py', function: 'run_three_step', lines: 'L179-233',
+      bytes: 14398, sha256_prefix: '8f6dec37d263c766',
+      external_path: 'D:\\project\\chan-woolfolk-quant_v1.2\\scripts\\strategy\\three_step.py',
+      byte_identical: true, quotes: ['L205  core_pool = passed[:top_n]'],
+      notes: ['top_n 默认 3（run_three_step(top_n=3)）'],
+    },
+    note: '报告两池仅观察、不建单；实盘只认 live_pool。',
+  }),
   getChanReviewIntraday: vi.fn().mockResolvedValue({
     date: '2026-11-25', trade_date: '2026-11-26',
     candidates: [], rows: [], note: '该日无三步选股候选',
@@ -121,7 +147,15 @@ vi.mock('../api/chan', () => ({
        },
        account: {
          engine: 'tdx_tq', channel: 'tdx', account: '8899001234',
-         label: '******1234', source: 'platform', shared_with_platform: true,
+         label: '******1234', source: 'platform', shared_with_platform: null,
+         platform_scope: {
+           state: 'unknown', label: '无法判定是否共用', shared: null,
+           platform_field: 'tq_trade.account', chan_field: 'chan.account.tdx',
+           platform_configured: true, chan_configured: false,
+           platform_value: '******1234', chan_value: '',
+           basis: 'chan.account.tdx 为空；TQ 不提供账号枚举，读不出客户端当前登录账号',
+           consequence: '判定依据不足：交易互斥只防同时下单，不隔离资金与持仓',
+         },
          key: 'tdx:8899001234',
        },
      }],
@@ -137,12 +171,20 @@ vi.mock('../api/chan', () => ({
      ],
      current: { engine: 'tdx_tq', channel: 'tdx', account: '8899001234',
                 label: '******1234', source: 'platform',
-                shared_with_platform: true, locked: false, key: 'tdx:8899001234' },
+                shared_with_platform: null, locked: false, key: 'tdx:8899001234' },
      note: '通达信 TQ 不提供账号枚举，这里只校验已知账号',
    }),
    bindChanAccount: vi.fn().mockResolvedValue({
      engine: 'tdx_tq', channel: 'tdx', account: '6611223344', label: '******3344',
      source: 'chan', shared_with_platform: false, locked: true, key: 'tdx:6611223344',
+     platform_scope: {
+       state: 'different', label: '已与平台隔离', shared: false,
+       platform_field: 'tq_trade.account', chan_field: 'chan.account.tdx',
+       platform_configured: true, chan_configured: true,
+       platform_value: '******1234', chan_value: '******3344',
+       basis: '平台 tq_trade.account 为 ******1234、缠论 chan.account.tdx 为 ******3344',
+       consequence: '两套系统读写不同账户，资金与持仓互不影响',
+     },
    }),
  }))
 
@@ -278,6 +320,29 @@ describe('ChanReview.vue — 缠论投研页', () => {
     // 有自己的表格，不属于报告 markdown 渲染范围）
     expect(w.findAll('.md-table-fold table').length).toBe(1)
     expect(w.findAll('article table').length).toBe(2)
+  })
+
+  it('三套口径并列：报告两池标「仅观察」，实盘出池标「参与建单」并给 _v1.2 指纹', async () => {
+    const w = mount(ChanReview)
+    await flushPromises()
+    expect(w.find('[data-test="pools-compare"]').exists()).toBe(true)
+    expect(w.find('[data-test="pool-report_core"]').text()).toContain('仅观察 · 不建单')
+    expect(w.find('[data-test="pool-report_backup"]').text()).toContain('仅观察 · 不建单')
+    expect(w.find('[data-test="pool-report_backup"]').text()).toContain('半达标补位')
+    const live = w.find('[data-test="pool-live_pool"]').text()
+    expect(live).toContain('参与 14:30 建单')
+    expect(live).toContain('3')
+    expect(w.find('[data-test="pools-compare"]').text()).toContain('8f6dec37d263c766')
+  })
+
+  it('数据下限显式展示：日线 60 根写在复核区，排除 0 也写 0', async () => {
+    const w = mount(ChanReview)
+    await flushPromises()
+    const el = w.find('[data-test="data-limit"]')
+    expect(el.exists()).toBe(true)
+    expect(el.text()).toContain('日线 ≥60 根')
+    expect(el.text()).toContain('30 分钟 ≥30 根')
+    expect(w.find('[data-test="excluded-count"]').text()).toBe('0')
   })
 
   it('自由输入日期三分判定：交易日可查 / 非交易日 / 超出覆盖不给重算', async () => {
@@ -487,8 +552,8 @@ describe('ChanLive.vue — 缠论实盘页', () => {
     expect(panel.text()).toContain('账户持仓 1 只')
     // 失败原因必须可读（不是「执行失败」这类兜底文案）
     expect(panel.text()).toContain('桥端口无监听')
-    // 账户归属必须显式：不能让用户把平台账户的持仓当成缠论的
-    expect(panel.text()).toContain('账户 ******1234（与平台共用）')
+    // 账户归属必须显式：不能让用户把平台账户的持仓当成缠论的（三态 unknown）
+    expect(panel.text()).toContain('账户 ******1234（是否共用无法判定）')
     expect(w.find('[data-test="chan-account-shared"]').exists()).toBe(true)
     // 账户持仓明细（可卖数量单独可见，T+1 锁定能看出来）
     expect(panel.text()).toContain('000001')
@@ -525,7 +590,7 @@ describe('ChanLive.vue — 缠论实盘页', () => {
     const unlocked = {
       ...base,
       engines: base.engines.map((e: any) => ({
-        ...e, account: { ...e.account, locked: false, shared_with_platform: true },
+        ...e, account: { ...e.account, locked: false, shared_with_platform: null },
       })),
     }
     ;(getChanEngineStatus as any).mockResolvedValueOnce(unlocked)
@@ -543,7 +608,67 @@ describe('ChanLive.vue — 缠论实盘页', () => {
     expect(w.find('[data-test="chan-account-fetch"]').exists()).toBe(true)
   })
 
-  it('拉取账户：列出候选（账号/名称/可达）并可锁定为缠论专属', async () => {
+  it('账户与平台同一账户：显著提示共用资金/持仓，并说明互斥不隔离', async () => {
+    const { getChanEngineStatus } = await import('../api/chan')
+    const base = await (getChanEngineStatus as any).getMockImplementation()()
+    const same = {
+      ...base,
+      engines: base.engines.map((e: any) => ({
+        ...e,
+        account: {
+          ...e.account, locked: true, source: 'chan', shared_with_platform: true,
+          platform_scope: {
+            ...e.account.platform_scope,
+            state: 'same', label: '与平台同一账户', shared: true,
+            chan_configured: true, chan_value: '******1234',
+            basis: '平台 tq_trade.account 与缠论 chan.account.tdx 相同（******1234）',
+            consequence: '交易互斥只防两套系统同时下单，不隔离资金与持仓',
+          },
+        },
+      })),
+    }
+    ;(getChanEngineStatus as any).mockResolvedValueOnce(same)
+    const w = mount(ChanLive)
+    await flushPromises()
+    expect(w.find('[data-test="chan-engine-account"]').text())
+      .toContain('账户 ******1234（与平台同一账户）')
+    const warn = w.find('[data-test="chan-account-shared"]')
+    expect(warn.attributes('data-scope')).toBe('same')
+    expect(warn.text()).toContain('资金与持仓共用')
+    expect(warn.text()).toContain('不隔离资金与持仓')
+    // 根治方法必须可操作：改平台侧账号，不是只锁 chan.account
+    expect(warn.text()).toContain('tq_trade.account')
+    expect(warn.text()).toContain('不能把两个系统分家')
+  })
+
+  it('账户已隔离：chip 标已隔离且不弹共用告警', async () => {
+    const { getChanEngineStatus } = await import('../api/chan')
+    const base = await (getChanEngineStatus as any).getMockImplementation()()
+    const different = {
+      ...base,
+      engines: base.engines.map((e: any) => ({
+        ...e,
+        account: {
+          ...e.account, locked: true, source: 'chan', shared_with_platform: false,
+          platform_scope: {
+            ...e.account.platform_scope,
+            state: 'different', label: '已与平台隔离', shared: false,
+            chan_configured: true, chan_value: '******3344',
+            basis: '平台 tq_trade.account 为 ******1234、缠论 chan.account.tdx 为 ******3344',
+            consequence: '两套系统读写不同账户，资金与持仓互不影响',
+          },
+        },
+      })),
+    }
+    ;(getChanEngineStatus as any).mockResolvedValueOnce(different)
+    const w = mount(ChanLive)
+    await flushPromises()
+    expect(w.find('[data-test="chan-engine-account"]').text())
+      .toContain('账户 ******1234（已隔离）')
+    expect(w.find('[data-test="chan-account-shared"]').exists()).toBe(false)
+  })
+
+  it('拉取账户：列出候选（账号/名称/可达）并可锁定该账户', async () => {
     const { listChanAccounts, bindChanAccount } = await import('../api/chan')
     const w = mount(ChanLive)
     await flushPromises()
@@ -556,7 +681,7 @@ describe('ChanLive.vue — 缠论实盘页', () => {
     expect(modal.text()).toContain('6611223344')
     // 已生效那行的按钮禁用 → 只点未选中项对应的按钮
     const btns = modal.findAll('button')
-      .filter(b => b.text() === '锁定为缠论专属' && b.attributes('disabled') === undefined)
+      .filter(b => b.text() === '锁定该账户' && b.attributes('disabled') === undefined)
     expect(btns.length).toBe(1)
     await btns[0].trigger('click')
     await flushPromises()

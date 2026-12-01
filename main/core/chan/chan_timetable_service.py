@@ -24,6 +24,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from core.config import load_config
+from .chan_codes import norm_code
 
 logger = logging.getLogger("core.chan.chan_timetable")
 
@@ -164,7 +165,7 @@ def _read_json(path: Path) -> Dict[str, Any]:
 
 
 def _load_rows(code: str, period: str = "day", market: str = "A") -> List[dict]:
-    path = _cache_dir() / f"{market}_{str(code).zfill(6)}_{period}.json"
+    path = _cache_dir() / f"{market}_{norm_code(code)}_{period}.json"
     if not path.is_file():
         return []
     return _read_json(path).get("rows") or []
@@ -253,7 +254,7 @@ def load_events(codes: List[str], asof: str) -> Dict[str, Any]:
 
     path = Path(vendor_path()) / "state" / "event_flags.json"
     data = _read_json(path)
-    wanted = {str(c).zfill(6) for c in codes}
+    wanted = {norm_code(c) for c in codes}
     if not wanted:
         return {"ok": True, "source": str(path), "asof": str(asof)[:10],
                 "count": 0, "events": [],
@@ -298,7 +299,7 @@ def split_core(rows: List[dict]) -> Tuple[List[dict], List[dict]]:
         except (TypeError, ValueError):
             continue
         item = {
-            "code": str(row.get("code") or "").zfill(6),
+            "code": norm_code(row.get("code") or ""),
             "name": row.get("name"), "buy_signal": row.get("buy_signal"),
             "close": row.get("close"), "entry_price": row.get("entry_price"),
             "stop_loss": row.get("stop_loss"),
@@ -342,8 +343,8 @@ def premarket(now: Optional[datetime] = None, day: Optional[str] = None) -> Dict
             blocked = {}
         if blocked:
             def _keep(c):
-                return str(c.get("code") or "").zfill(6) not in blocked
-            dropped = [str(c.get("code") or "").zfill(6)
+                return norm_code(c.get("code") or "") not in blocked
+            dropped = [norm_code(c.get("code") or "")
                        for c in (core + backup) if not _keep(c)]
             core = [c for c in core if _keep(c)]
             backup = [c for c in backup if _keep(c)]
@@ -353,7 +354,21 @@ def premarket(now: Optional[datetime] = None, day: Optional[str] = None) -> Dict
                              "asof": max((str(r.get("date")) for r in rows
                                           if r.get("date")), default=None)}
         result["core_pool"] = core
-        result["backup_pool"] = backup[:10]
+        # 命名去撞车（2026-12-01）：这里不是 _v1.2 的「补充自选池」，而是「买点成立但
+        # 未过三步法闸」的**观察名单**（截断 10 只），不参与建单。对外以
+        # overflow_watchlist 为准，backup_pool 仅作旧字段别名保留。
+        result["overflow_watchlist"] = backup[:10]
+        result["backup_pool"] = result["overflow_watchlist"]   # 兼容别名（勿新增引用）
+        result["pool_meta"] = {
+            "core_pool": {"label": "实盘出池", "rule": "威科夫≥2 且 均线≥5（逐票过闸，无上限）",
+                          "trades": True},
+            "overflow_watchlist": {
+                "label": "未过闸观察名单（非 _v1.2 补充自选池）",
+                "rule": "买点成立但未同时满足威科夫≥2 与 均线≥5；展示截断 10 只",
+                "trades": False},
+            "backup_pool": {"deprecated": True,
+                            "replaced_by": "overflow_watchlist"},
+        }
         state["core_codes"] = [c["code"] for c in core]
     except Exception as exc:  # noqa: BLE001
         result["signals"] = {"ok": False, "error": f"三步法信号计算失败：{exc}"}
@@ -403,7 +418,7 @@ def _today_min30(code: str, day: str) -> Tuple[List[dict], str]:
 
         sec = ((_lc() or {}).get("live") or {}).get("minute_download") or {}
         store = MinuteStore(sec.get("store_path") or None)
-        bars = store.bars_between(str(code).zfill(6), "1m", f"{day} 09:30", f"{day} 15:00")
+        bars = store.bars_between(norm_code(code), "1m", f"{day} 09:30", f"{day} 15:00")
     except Exception:  # noqa: BLE001
         return [], "none"
     agg: Dict[str, dict] = {}

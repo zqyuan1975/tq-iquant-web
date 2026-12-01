@@ -33,6 +33,8 @@ export interface ChanUniverseStatus {
   cache_codes: number
   selected_codes: number
   effective_codes: number
+  /** 实盘出池上限（chan.pool.max_live_codes，0=不限） */
+  max_live_codes?: number
   last_build: null | {
     built_at?: string
     day?: string
@@ -52,6 +54,15 @@ export interface ChanUniverseStatus {
 }
 
 /** 链路现状：本次走哪条、池子来源与规模、各阶段耗时（复盘与调度共用同一候选） */
+export interface ChanChainStage {
+  name: string
+  label?: string | null
+  count?: number | null
+  dropped?: number | null
+  elapsed_ms?: number | null
+  note?: string | null
+}
+
 export interface ChanChainStatus {
   caliber_mode: 'legacy' | 'market_first' | string
   day: string
@@ -70,7 +81,7 @@ export interface ChanChainStatus {
     passed?: string[]
     minute30?: number | null
     timings?: Record<string, number>
-    stages?: Array<Record<string, unknown>>
+    stages?: ChanChainStage[]
     notes?: string[]
     error?: string | null
   }
@@ -118,6 +129,14 @@ export interface ChanReviewBarCell {
   volume_pass: boolean | null
   reason: string | null
   source: string
+}
+
+/** 缠论数据下限（显式规则）：日线不足 daily_min_bars 根不判买点，逐票列出被排除者 */
+export interface ChanReviewDataLimit {
+  daily_min_bars: number
+  min30_min_bars: number
+  excluded_count: number
+  excluded: Array<{ code: string; bars: number; required: number; first_bar: string | null }>
 }
 
 export interface ChanSignalRow {
@@ -259,6 +278,57 @@ export async function getChanReviewCaliber(date: string) {
   return res.data.data
 }
 
+/** 三套口径并列：报告核心池 / 报告补充自选池 / 实盘出池（只读展示） */
+export interface ChanPoolView {
+  label: string
+  source: string
+  rule: string
+  /** true = 参与 14:30 建单；false = 仅观察 */
+  trades: boolean
+  count: number
+  codes: string[]
+  items: Array<Record<string, unknown>>
+  /** 实盘出池专用：本次生效上限（0=不限）、是否截断、被截掉的代码 */
+  max_live_codes?: number
+  truncated?: boolean
+  dropped_count?: number
+  dropped_codes?: string[]
+  pool_size?: number
+  /** 补充池来源：达标溢出 / 半达标补位 / 无 */
+  kind?: string
+}
+
+export interface ChanPoolsView {
+  date: string
+  thresholds?: { wyckoff_min_score: number; ma_min_score: number }
+  max_live_codes?: number
+  truncated?: boolean
+  dropped_count?: number
+  dropped_codes?: string[]
+  report_core: ChanPoolView
+  report_backup: ChanPoolView
+  live_pool: ChanPoolView
+  v12?: {
+    file: string
+    function: string
+    lines: string
+    bytes: number
+    sha256_prefix: string
+    external_path: string
+    byte_identical: boolean
+    quotes: string[]
+    notes: string[]
+  }
+  note?: string
+  error?: string
+}
+
+export async function getChanPools(date: string) {
+  const res = await api.get<ApiResponse<ChanPoolsView>>(
+    '/chan/pools', { params: { date }, timeout: 300000 })
+  return res.data.data
+}
+
 /** 盘中 30 分钟信号复核：候选池 → 次日 14:30 判定 → 建单/成交 */
 export async function getChanReviewIntraday(date: string) {
   const res = await api.get<ApiResponse<{
@@ -268,6 +338,8 @@ export async function getChanReviewIntraday(date: string) {
     rows: ChanReviewIntradayRow[]
     bar_closes?: string[]
     tradable_bars?: string[]
+    /** 显式数据下限：日线 ≥N 根不满足即不判买点，并逐票列出（0 也返回 0） */
+    data_limit?: ChanReviewDataLimit
     buy_count?: number
     blocked?: string[]
     gate_failed?: Array<{ code: string; wyckoff_score?: number; ma_score?: number }>
@@ -301,6 +373,38 @@ export async function getChanUniverse() {
 export async function rebuildChanUniverse(date?: string) {
   const res = await api.post<ApiResponse<Record<string, unknown>>>(
     '/chan/universe/rebuild', date ? { date } : {}, { timeout: 300000 })
+  return res.data.data
+}
+
+// ---------------------------------------------------------------------------
+// 全市场链路（后版口径）：legacy 缓存票池 vs market_first 全市场筛选
+// ---------------------------------------------------------------------------
+
+/** 链路现状（只读）：本次走 legacy 还是 market_first、池子来源与规模、各段耗时。 */
+export async function getChanChain(date?: string) {
+  const res = await api.get<ApiResponse<ChanChainStatus>>('/chan/review/chain',
+    { params: date ? { date } : {} })
+  return res.data.data
+}
+
+export interface ChanChainRunResult {
+  ok?: boolean
+  skipped?: boolean
+  reason?: string
+  running?: boolean
+  built_at?: string | null
+  pool_size?: number | null
+  after_liquidity?: number | null
+  after_risk?: number | null
+  candidates?: Array<{ code: string }>
+  error?: string | null
+  notes?: string[]
+}
+
+/** 手动跑一次全市场链路（仅 caliber_mode=market_first 执行，否则 skipped）。 */
+export async function runChanChain(date?: string) {
+  const res = await api.post<ApiResponse<ChanChainRunResult>>(
+    '/chan/review/chain/run', date ? { date } : {}, { timeout: 600000 })
   return res.data.data
 }
 
@@ -390,6 +494,15 @@ export async function executeChanSheet(id: number, req: {
   const res = await api.post<ApiResponse<{
     ok: boolean; status?: string; error?: string; result?: string
   }>>(`/chan/sheet/${id}/execute`, req)
+  return res.data.data
+}
+
+/** 重试「弹窗已填单、等人工点发送」（pending_send）的命令单。
+ *  auto_send 不传 = 跟随配置（默认不点）；行已消失且柜台有单会自动转 submitted。 */
+export async function retryChanSheet(id: number, req: { auto_send?: boolean } = {}) {
+  const res = await api.post<ApiResponse<{
+    ok: boolean; status?: string; error?: string; order_ref?: string
+  }>>(`/chan/sheet/${id}/retry`, req)
   return res.data.data
 }
 
@@ -691,7 +804,30 @@ export interface ChanPositionSnapshot {
   error: string | null
 }
 
-/** 缠论侧真正生效的账户/通道绑定（source=platform 表示回退平台配置、与平台共用）。 */
+/**
+ * 「缠论账户是否与平台同一账户」三态判定（后端 chan_broker.platform_scope）。
+ * same=两侧账号相同（共用资金与持仓）；different=两侧账号不同（已隔离）；
+ * unknown=任一侧为空，TQ 读不出登录账号，按可能共用保守处理。
+ */
+export interface ChanPlatformScope {
+  state: 'same' | 'different' | 'unknown'
+  label: string
+  /** 兼容字段来源：same→true / different→false / unknown→null */
+  shared: boolean | null
+  platform_field: string | null
+  chan_field: string | null
+  platform_configured: boolean | null
+  chan_configured: boolean | null
+  /** 脱敏后的值（通达信资金账号只留后 4 位） */
+  platform_value: string
+  chan_value: string
+  /** 判定依据：哪个字段为空 / 两个值是否相等 */
+  basis: string
+  /** 后果说明：互斥只防同时下单、不隔离资金与持仓 */
+  consequence: string
+}
+
+/** 缠论侧真正生效的账户/通道绑定（source=platform 表示回退平台配置）。 */
 export interface ChanAccountBinding {
   engine: string
   channel: string
@@ -699,8 +835,10 @@ export interface ChanAccountBinding {
   account_type?: string
   label: string
   source: 'chan' | 'platform' | 'unknown'
-  /** true = 未配置缠论专属账户，读的是平台那个账户（不具备账户隔离） */
+  /** 由 platform_scope.state 推导：true=同一账户 / false=已隔离 / null=无法判定 */
   shared_with_platform: boolean | null
+  /** 三态判定（新增；undefined = 后端版本过旧，按 unknown 显示） */
+  platform_scope?: ChanPlatformScope
   /** 用户是否已显式锁定该引擎账户（false = 未锁定，实盘执行会被拦） */
   locked?: boolean
   key: string | null
@@ -734,7 +872,7 @@ export async function listChanAccounts(req: { engine: string; mode?: string }) {
   return res.data.data
 }
 
-/** 锁定账户：把选中的账号写进 config.chan.account，之后即为缠论专属。 */
+/** 锁定账户：把选中的账号写进 config.chan.account（是否与平台隔离看返回的 platform_scope）。 */
 export async function bindChanAccount(req: { engine: string; account: string; mode?: string }) {
   const res = await api.post<ApiResponse<ChanAccountBinding>>('/chan/account/bind', req)
   return res.data.data

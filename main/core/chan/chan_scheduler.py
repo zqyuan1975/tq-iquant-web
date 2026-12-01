@@ -29,8 +29,9 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from core.config import load_config
 
-from .chan_engine_runner import run_intraday, volume_shadow_cfg
+from .chan_engine_runner import confirm_mode_cfg, run_intraday, volume_shadow_cfg
 from .chan_review_service import run_signals as _run_signals
+from .chan_codes import norm_code
 
 logger = logging.getLogger("core.chan.chan_scheduler")
 
@@ -172,7 +173,8 @@ def auto_execute_sheets(db, created: List[dict], now: datetime) -> List[dict]:
         if res.get("ok"):
             results.append({"sheet_id": sid, "code": item.get("code"),
                             "status": res.get("status"), "engine": engine,
-                            "mode": mode})
+                            "mode": mode, "message": res.get("message"),
+                            "popup": res.get("popup")})
         else:
             state["auto_errors"].append({"sheet_id": sid, "code": item.get("code"),
                                          "error": res.get("error")})
@@ -240,12 +242,18 @@ def compute_candidates(now: datetime) -> List[Dict[str, Any]]:
     except Exception as exc:  # noqa: BLE001
         state["candidates_error"] = f"信号计算失败：{exc}"
         return []
-    blocked_buy = [str(c).zfill(6) for c in (cand.get("blocked_buy") or [])]
+    blocked_buy = [norm_code(c) for c in (cand.get("blocked_buy") or [])]
     if blocked_buy:
         state["blocked_candidates"] = sorted(
             set(state.get("blocked_candidates") or []) | set(blocked_buy))
+    # 实盘出池容量（chan.pool.max_live_codes，默认 3，0=不限）：建单链只认截断后集合
+    from core.chan.chan_review_service import truncate_live
+    live = truncate_live(list(cand.get("candidates") or []))
+    state["live_pool_cap"] = live["max_live_codes"]
+    state["live_pool_truncated"] = live["truncated"]
+    state["live_pool_dropped"] = live["dropped_codes"]
     out: List[Dict[str, Any]] = []
-    for row in cand.get("candidates") or []:
+    for row in live["items"]:
         code = str(row.get("code") or "")
         out.append({
             "code": code, "name": row.get("name"),
@@ -278,7 +286,7 @@ def _signal_name_of(buy_signal: str) -> str:
 def _has_open_sheet_today(db, code: str, day) -> bool:
     from core.models import ChanOrderSheet
     row = (db.query(ChanOrderSheet)
-           .filter(ChanOrderSheet.code == str(code).zfill(6))
+           .filter(ChanOrderSheet.code == norm_code(code))
            .filter(ChanOrderSheet.signal_type == "OPEN")
            .filter(ChanOrderSheet.trade_date == day)
            .filter(ChanOrderSheet.status.in_(("draft", "approved", "submitted", "filled")))
@@ -344,14 +352,26 @@ def _defer_sheets_to_next_day(db, created: List[dict], reason: str) -> List[dict
 
 
 def auto_build_sheets(db, triggered: List[Dict[str, Any]], now: datetime) -> List[dict]:
-    """14:30 bar：触发候选自动生成 OPEN 命令单（draft，待人工确认/执行）。"""
+    """14:30 bar：触发候选自动生成 OPEN 命令单（draft，待人工确认/执行）。
+
+    最后一道容量闸（``chan.pool.max_live_codes``，默认 3，0=不限）：只按
+    「威科夫×2+均线」给 `triggered` 排序后截断，**不允许绕过 compute_candidates
+    的实盘出池上限**——多传的候选会被记录并丢弃，不建单。
+    """
     from core.chan.chan_execution_service import create_sheet
+    from core.chan.chan_review_service import truncate_live
     from core.models import ChanOrderSheet
 
+    live = truncate_live(list(triggered or []))
+    if live["dropped_count"]:
+        logger.warning(
+            "chan 建单链截断：上限 %s，传入 %s，丢弃 %s：%s",
+            live["max_live_codes"], live["pool_size"], live["dropped_count"],
+            "、".join(live["dropped_codes"][:10]))
     day = now.date().isoformat()
     created = []
-    for t in triggered:
-        code = str(t.get("code") or "").zfill(6)
+    for t in live["items"]:
+        code = norm_code(t.get("code") or "")
         if _has_open_sheet_today(db, code, day):
             continue
         entry = float(t.get("entry_price") or t.get("close") or 0)
@@ -493,7 +513,7 @@ def run_boundary(now: Optional[datetime] = None,
     if blocked:
         kept, skipped_codes = [], []
         for c in candidates:
-            code = str(c.get("code") or "").zfill(6)
+            code = norm_code(c.get("code") or "")
             if code in blocked:
                 skipped_codes.append(code)
                 if note_skipped:
@@ -508,7 +528,7 @@ def run_boundary(now: Optional[datetime] = None,
                 set(state.get("blocked_candidates") or []) | set(skipped_codes))
             out["blacklist_skipped"] = sorted(set(skipped_codes))
             candidates = kept
-            codes = [str(c.get("code") or "").zfill(6) for c in candidates]
+            codes = [norm_code(c.get("code") or "") for c in candidates]
     if codes:
         # 逐 bar 判定（2026-12-01）：**每个** 30 分钟边界都判，且判定必须落在本边界
         # 那一根收线根上（expected_bar=boundary）。数据没到就记 stale、不拿上一根顶替。
@@ -517,6 +537,10 @@ def run_boundary(now: Optional[datetime] = None,
         intra = run_intraday(codes=codes, include_forming=False,
                              expected_bar=boundary)
         rows = intra.get("rows") or []
+        if boundary == "14:30":
+            # 确认口径回显：last_bar（默认，只认 14:30 那根）| any_bar（10:00…14:30
+            # 任一根成立即算数）。两口径成交都在 14:31–14:50；15:00 根不参与。
+            out["confirm_mode"] = confirm_mode_cfg()
         out["bar_ready"] = not any(r.get("stale") for r in rows)
         if not out["bar_ready"]:
             out["stale_codes"] = [r["code"] for r in rows if r.get("stale")][:20]
@@ -524,7 +548,7 @@ def run_boundary(now: Optional[datetime] = None,
                          "error": "收线根未就绪（缓存最后一根不是本边界），"
                                   "本轮不判定，窗口内重试"})
         hit = [r for r in rows if r.get("entry_ok")
-               and str(r.get("code") or "").zfill(6) not in blocked]
+               and norm_code(r.get("code") or "") not in blocked]
         # 30 分钟量能影子统计（2026-12-01）：逐票把「若加量能条件是否通过」写入判定
         # 记录（与 stale/底分型/金叉并列），仅留档——不参与 entry_ok、不建单、不下单。
         _record_volume_shadow(rows, boundary)
@@ -576,7 +600,7 @@ def _record_volume_shadow(rows: List[Dict[str, Any]], boundary: str) -> None:
              for i, x in enumerate(state.get("volume_shadow") or [])}
     for r in rows or []:
         sh = r.get("volume_shadow") or {}
-        code = str(r.get("code") or "").zfill(6)
+        code = norm_code(r.get("code") or "")
         if not sh or not code:
             continue
         item = {"boundary": boundary, "code": code, "name": r.get("name"),
@@ -747,6 +771,7 @@ def status() -> Dict[str, Any]:
                        _chan_cfg().get("holdings_closed_bar_only", True)),
                    "account_total_asset": account_total_asset(),
                    "intraday_volume_shadow": volume_shadow_cfg(),
+                   "confirm_mode": confirm_mode_cfg(),
                    "bar_closes": [f"{h:02d}:{m:02d}" for h, m in BAR_CLOSES]},
         "today": {k: state.get(k) for k in
                   ("candidates", "candidates_error", "boundaries_done",

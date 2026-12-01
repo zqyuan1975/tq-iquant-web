@@ -12,7 +12,10 @@ import { applyBase, setThemed } from '../utils/chanChartTheme'
 import {
   getChanReviewDates, getChanReview, rebuildChanReview, getChanSignals,
   getChanReviewIntraday,
+  getChanPools,
   getChanUniverse, rebuildChanUniverse,
+  getChanChain, runChanChain,
+  type ChanChainStatus, type ChanChainStage,
   getChanReviewCaliber,
   getChanDiscipline, getChanBacktestRuns, runChanBacktest, getChanBacktestReportUrl,
   getChanBacktestDetail, deleteChanBacktest,
@@ -21,8 +24,10 @@ import {
   type ChanSignalRow, type ChanDiscipline,
   type ChanBacktestRun, type ChanDataHealth,
   type ChanReviewDateStatus, type ChanReviewIntradayRow,
+  type ChanReviewDataLimit, type ChanPoolsView,
   type ChanUniverseStatus, type ChanCaliberCompare,
 } from '../api/chan'
+import ChanPoolsCompare from '../components/ChanPoolsCompare.vue'
 import {
   getChanTimetable, getChanTimetableHistory, runChanPremarket, runChanHourly, runChanPostmarket,
   type ChanTimetableStatus, type ChanTimetableHistory,
@@ -103,16 +108,18 @@ const universeBuildNotes = computed(() => (universe.value?.last_build?.notes || 
 
 // 链路披露：本次走 legacy（缓存票池）还是 market_first（当日全市场筛选），池子来源与规模
 const CHAIN_LABEL: Record<string, string> = {
-  legacy: '缓存票池 → 三步法',
+  legacy: '缓存池口径 → 三步法（非当日全市场筛选）',
   market_first: '全市场筛选 → 补日K/30分钟K → 三步法',
 }
 const chainText = computed(() => {
   const c = universe.value?.chain
-  const mode = c?.caliber_mode || universe.value?.caliber_mode || 'legacy'
+  const mode = c?.caliber_mode || universe.value?.caliber_mode || 'market_first'
   const mf = c?.market_first
-  if (mode !== 'market_first') return `本次链路：${CHAIN_LABEL.legacy}（chan.caliber_mode=legacy）`
+  if (mode !== 'market_first') {
+    return `本次链路：${CHAIN_LABEL.legacy}（chan.caliber_mode=legacy，仅历史回放/应急）`
+  }
   if (!mf?.built_at) {
-    return `本次链路：${CHAIN_LABEL.market_first}（尚未跑出当日结果：盘后自动跑或手动触发）`
+    return `本次链路：${CHAIN_LABEL.market_first}（尚未跑出当日结果：盘后自动跑或手动触发；失败不出池，不回落缓存池）`
   }
   const pieces = [`全市场 ${mf.pool_size ?? '—'}`, `过流动性 ${mf.after_liquidity ?? '—'}`,
     `过风险 ${mf.after_risk ?? '—'}`, `可判定 ${mf.available_codes ?? '—'}`,
@@ -164,6 +171,111 @@ async function rebuildUniverse() {
     errorMsg.value = `票池重建失败：${e?.response?.data?.message || e?.message || '未知错误'}`
   } finally {
     universeBusy.value = false
+  }
+}
+
+// ---- 全市场链路（后版口径）：legacy 缓存池 vs market_first 全市场筛选 ----
+const chain = ref<ChanChainStatus | null>(null)
+const chainError = ref('')
+const chainRunBusy = ref(false)
+
+async function loadChain() {
+  chainError.value = ''
+  try {
+    chain.value = await getChanChain(selectedDate.value || undefined)
+  } catch (e: any) {
+    chain.value = null
+    chainError.value = e?.response?.data?.message || e?.message || '链路现状读取失败'
+  }
+}
+
+const chainModeLabel = computed(() => {
+  const m = chain.value?.caliber_mode
+  if (!m) return '—'
+  return m === 'market_first' ? 'market_first（全市场筛选）' : 'legacy（缓存票池）'
+})
+
+const chainToday = computed(() => {
+  const d = new Date()
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+})
+
+/** 该日期没有 market_first 产物 → 主线自动回落 legacy 缓存票池。 */
+const chainFallbackText = computed(() => {
+  const mf = chain.value?.market_first
+  if (!chain.value) return ''
+  if (chain.value.day && chain.value.day !== chainToday.value) {
+    return `按 ${chain.value.day} 历史回放：没有当日全市场链路产物时，主线自动回落 legacy 缓存票池。`
+  }
+  if (!mf?.built_at) {
+    return '今日尚无全市场链路产物：主线走 legacy 缓存票池（冻结池），不是筛选失败。'
+  }
+  return ''
+})
+
+const chainStages = computed<ChanChainStage[]>(() => {
+  const mf = chain.value?.market_first
+  if (mf?.stages?.length) return mf.stages
+  const t = mf?.timings || {}
+  return Object.entries(t).map(([name, ms]) => ({
+    name, label: null, count: null, dropped: null, elapsed_ms: ms as number | null, note: null,
+  }))
+})
+
+const CHAIN_STAGE_LABEL: Record<string, string> = {
+  snapshot: '全市场快照',
+  liquidity: '过流动性',
+  risk: '过风险',
+  kline: '补日K',
+  minute30: '补30分钟K',
+  three_step: '三步法判定',
+  signals: '出池',
+}
+
+async function runChainOnce() {
+  const mode = chain.value?.caliber_mode
+  const enabled = mode === 'market_first'
+  const text = enabled
+    ? [
+      '确认手动跑一次全市场链路？',
+      '',
+      '会做什么：拉全市场快照 → 过流动性 → 过风险 → 补日K/30分钟K → 三步法 → 出池，',
+      '结果写入 data/chan/market_first_<day>.json（分批 + 断点续跑，中断可再点继续）。',
+      '',
+      '耗时：30 秒级（全市场取数占大头）。',
+      '',
+      '影响：只重建候选链；不改持仓、不建单、不下单，不改任何阈值。',
+    ].join('\n')
+    : [
+      `当前 chan.caliber_mode=${mode || 'legacy'}：未启用全市场链路。`,
+      '点确认只会返回 skipped，不会取数、不改缓存、不改实盘票池。',
+      '',
+      '要改口径请改配置 chan.caliber_mode=market_first（写盘即生效，无需重启），',
+      '再回到这里执行。仍要发起一次确认请求吗？',
+    ].join('\n')
+  if (!window.confirm(text)) return
+  chainRunBusy.value = true
+  chainError.value = ''
+  notice.value = ''
+  errorMsg.value = ''
+  try {
+    const r: any = await runChanChain(selectedDate.value || undefined)
+    if (r?.skipped) {
+      notice.value = `链路未执行：${r?.reason || '当前口径不是 market_first'}`
+    } else if (r?.running) {
+      notice.value = '已有链路在跑：本次返回的是上一次结果，请稍后刷新查看进度。'
+    } else if (r?.error) {
+      errorMsg.value = `链路执行失败：${r.error}`
+    } else {
+      notice.value = `链路已完成：全市场 ${r?.pool_size ?? '—'} → 过流动性 ${r?.after_liquidity ?? '—'}`
+        + ` → 过风险 ${r?.after_risk ?? '—'} → 候选 ${(r?.candidates || []).length}`
+    }
+    await loadChain()
+  } catch (e: any) {
+    errorMsg.value = `链路执行失败：${e?.response?.data?.message || e?.message || '未知错误'}`
+  } finally {
+    chainRunBusy.value = false
   }
 }
 
@@ -368,12 +480,37 @@ const intraday = ref<{
   gate_failed?: Array<{ code: string; wyckoff_score?: number; ma_score?: number }>
   bar_closes?: string[]
   tradable_bars?: string[]
+  data_limit?: ChanReviewDataLimit
   note?: string | null
   error?: string | null
   sources?: string[]
 } | null>(null)
 const intradayLoading = ref(false)
 const intradayError = ref('')
+
+// ---- 三套口径并列：报告核心池 / 报告补充自选池 / 实盘出池（只读展示）----
+const pools = ref<ChanPoolsView | null>(null)
+const poolsLoading = ref(false)
+const poolsError = ref('')
+
+async function loadPools() {
+  if (!selectedDate.value) return
+  const day = selectedDate.value
+  poolsLoading.value = true
+  poolsError.value = ''
+  try {
+    const d = await getChanPools(day)
+    if (day !== selectedDate.value) return
+    pools.value = d
+    if (d.error) poolsError.value = d.error
+  } catch (e: any) {
+    if (day !== selectedDate.value) return
+    pools.value = null
+    poolsError.value = e?.response?.data?.message || e?.message || '口径对照加载失败'
+  } finally {
+    if (day === selectedDate.value) poolsLoading.value = false
+  }
+}
 
 async function loadIntraday() {
   if (!selectedDate.value) return
@@ -452,7 +589,7 @@ async function rebuild() {
 
 watch(tab, (t) => { if (t === 'signals') loadSignals() })
 watch(selectedDate, () => {
-  if (tab.value === 'review') { loadReview(); loadIntraday(); loadCaliber() }
+  if (tab.value === 'review') { loadReview(); loadIntraday(); loadCaliber(); loadPools() }
   if (tab.value === 'signals') loadSignals()
 })
 
@@ -856,6 +993,7 @@ watch(tab, (t) => { if (t === 'review') nextTick(renderCurve) })
 
 onMounted(async () => {
   void loadUniverse()
+  void loadChain()
   await loadHealth()
   await loadDates()
   await Promise.all([loadReview(), loadDiscipline(), loadRuns(), loadCurve()])
@@ -939,6 +1077,75 @@ void renderedMarkdown
         未启用（chan.universe.enabled=false）：票池 = 已缓存 K 线标的，重建不会改变实盘票池，
         也不会覆盖任何缓存。
       </div>
+    </div>
+
+    <!-- 全市场链路：本次走 legacy 还是 market_first、各段筛选与耗时、可否手动触发 -->
+    <div class="card" style="padding:12px 14px;margin-bottom:12px" data-test="chan-chain">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <strong style="font-size:13px">全市场链路</strong>
+        <span class="status-chip" data-test="chan-chain-mode">
+          <span class="status-dot" :class="chain?.caliber_mode === 'market_first' ? 'online' : 'offline'" />
+          {{ chainModeLabel }}
+        </span>
+        <span v-if="chain" class="status-chip">日期 {{ chain.day || '今日' }}</span>
+        <span style="flex:1" />
+        <button class="btn btn-sm" data-test="chan-chain-run" :disabled="chainRunBusy" @click="runChainOnce">
+          {{ chainRunBusy ? '执行中…' : (chain?.caliber_mode === 'market_first' ? '▶ 跑一次链路' : '▶ 跑一次链路（未启用）') }}
+        </button>
+        <button class="btn btn-sm" :disabled="chainRunBusy" @click="loadChain">刷新</button>
+      </div>
+
+      <div v-if="chainError" class="chan-msg chan-msg-error" style="margin-top:8px">{{ chainError }}</div>
+
+      <template v-if="chain">
+        <div style="margin-top:8px;font-size:12px;color:var(--ink-soft)" data-test="chan-chain-summary">
+          本次链路：
+          <template v-if="chain.market_first?.built_at">
+            market_first（{{ chain.market_first.pool_source }}）→
+            全市场 {{ chain.market_first.pool_size ?? '—' }} ·
+            过流动性 {{ chain.market_first.after_liquidity ?? '—' }} ·
+            过风险 {{ chain.market_first.after_risk ?? '—' }} ·
+            可判定 {{ chain.market_first.available_codes ?? '—' }} ·
+            出池 {{ chain.market_first.buy_count ?? '—' }}
+            <span v-if="chain.market_first.candidates != null">（候选 {{ chain.market_first.candidates }}）</span>
+            <span v-if="chain.market_first.minute30 != null"> · 30 分钟判失败 {{ chain.market_first.minute30 }}</span>
+          </template>
+          <template v-else>
+            legacy（{{ chain.legacy?.pool_source }}）· {{ chain.legacy?.note }}
+          </template>
+        </div>
+
+        <div v-if="chainFallbackText" data-test="chan-chain-fallback"
+             style="margin-top:6px;font-size:12px;color:var(--warn)">
+          {{ chainFallbackText }}
+        </div>
+
+        <div v-if="chainStages.length" style="margin-top:8px">
+          <table>
+            <thead>
+              <tr><th>阶段</th><th>数量</th><th>筛掉</th><th>耗时</th></tr>
+            </thead>
+            <tbody>
+              <tr v-for="(s, i) in chainStages" :key="s.name + i">
+                <td>{{ s.label || CHAIN_STAGE_LABEL[s.name] || s.name }}</td>
+                <td>{{ s.count ?? '—' }}</td>
+                <td>{{ s.dropped ?? '—' }}</td>
+                <td>{{ s.elapsed_ms != null ? (s.elapsed_ms / 1000).toFixed(1) + ' s' : '—' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div style="margin-top:6px;font-size:12px;color:var(--ink-faint)" data-test="chan-chain-note">
+          {{ chain.note }}
+        </div>
+        <ul v-if="chain.market_first?.notes?.length" style="margin:4px 0 0;padding-left:18px;font-size:12px;color:var(--warn)">
+          <li v-for="(n, i) in chain.market_first.notes" :key="i">{{ n }}</li>
+        </ul>
+        <div v-if="chain.market_first?.error" class="chan-msg chan-msg-error" style="margin-top:6px">
+          {{ chain.market_first.error }}
+        </div>
+      </template>
     </div>
 
     <div class="frame">
@@ -1137,6 +1344,22 @@ void renderedMarkdown
         </div>
       </div>
 
+      <!-- 三套口径并列：报告核心池 / 报告补充自选池 / 实盘出池（纯展示，不改候选集合） -->
+      <div class="frame" data-test="pools-frame">
+        <div class="frame-head">
+          <span class="frame-num">三池</span>
+          <span class="frame-title">出池口径并列（报告口径仅观察 vs 实盘出池参与建单）</span>
+          <div class="frame-actions">
+            <button class="btn btn-sm" :disabled="poolsLoading" @click="loadPools">
+              {{ poolsLoading ? '加载中…' : '↻ 刷新' }}
+            </button>
+          </div>
+        </div>
+        <div class="frame-body">
+          <ChanPoolsCompare :pools="pools" :loading="poolsLoading" :error="poolsError" />
+        </div>
+      </div>
+
       <!-- 盘中 30 分钟信号复核：该日候选池 → 次日 14:30 收线根判定（与实盘同一判据） -->
       <div class="frame" data-test="intraday-review">
         <div class="frame-head">
@@ -1159,6 +1382,31 @@ void renderedMarkdown
               <span v-if="intraday.trade_date">｜判定日 {{ intraday.trade_date }} 14:30</span>
               <span v-if="intraday.note">｜{{ intraday.note }}</span>
             </p>
+            <p class="form-hint" style="margin:0 0 8px" data-test="data-limit">
+              数据下限：日线 ≥{{ intraday.data_limit?.daily_min_bars ?? 60 }} 根
+              （上市/缓存不足 {{ intraday.data_limit?.daily_min_bars ?? 60 }} 个交易日不判买点）｜
+              30 分钟 ≥{{ intraday.data_limit?.min30_min_bars ?? 30 }} 根｜
+              当日因日线根数不足被排除：<b data-test="excluded-count">{{ intraday.data_limit?.excluded_count ?? 0 }}</b> 只
+            </p>
+            <table v-if="(intraday.data_limit?.excluded || []).length" class="data-table"
+                   style="width:100%;font-size:12px;margin:0 0 10px" data-test="excluded-table">
+              <thead><tr>
+                <th style="width:120px">代码</th>
+                <th style="width:130px">首根日期</th>
+                <th style="width:100px">实际根数</th>
+                <th style="width:100px">需要根数</th>
+                <th>原因</th>
+              </tr></thead>
+              <tbody>
+                <tr v-for="x in intraday.data_limit!.excluded" :key="'ex-' + x.code" :data-code="x.code">
+                  <td>{{ x.code }}</td>
+                  <td>{{ x.first_bar || '—' }}</td>
+                  <td>{{ x.bars }}</td>
+                  <td>{{ x.required }}</td>
+                  <td>日线根数不足，不判买点</td>
+                </tr>
+              </tbody>
+            </table>
             <table v-if="intraday.rows.length" class="data-table" style="width:100%;font-size:12.5px">
               <thead><tr>
                 <th style="width:150px">代码 / 名称</th>

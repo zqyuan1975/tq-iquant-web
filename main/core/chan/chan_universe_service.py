@@ -39,6 +39,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .adapter import vendor_path
+from .chan_codes import norm_code
 
 #: 原包 screener 快照在 vendored 缓存里的文件名（``screener_{tag}.json``）
 SCREENER_TAG = "default"
@@ -85,6 +86,16 @@ def fetch_kline() -> bool:
     return bool(_cfg().get("fetch_kline", True))
 
 
+def _max_live_codes() -> int:
+    """实盘出池上限（``chan.pool.max_live_codes``，默认 3，0=不限）——仅披露用。"""
+    try:
+        from core.config import load_config
+        pool = ((load_config() or {}).get("chan") or {}).get("pool") or {}
+        return max(0, int(pool.get("max_live_codes", 3) or 0))
+    except Exception:  # noqa: BLE001
+        return 3
+
+
 def _store_path() -> Path:
     try:
         from core.config import app_root
@@ -124,7 +135,7 @@ def active_codes() -> List[str]:
     if not enabled() or source() != "tq_full_market":
         return []
     payload = last_build() or {}
-    return [str(c).zfill(6) for c in (payload.get("codes") or [])]
+    return [norm_code(c) for c in (payload.get("codes") or [])]
 
 
 def merged_codes(base_codes: Optional[List[str]] = None) -> List[str]:
@@ -133,7 +144,7 @@ def merged_codes(base_codes: Optional[List[str]] = None) -> List[str]:
     只有 ``enabled=true`` 且 ``source=tq_full_market`` 才会并上重建结果；
     其余情况逐字返回现有缓存标的列表。
     """
-    base = [str(c).zfill(6) for c in (base_codes if base_codes is not None
+    base = [norm_code(c) for c in (base_codes if base_codes is not None
                                       else cache_codes())]
     extra = active_codes()
     if not extra:
@@ -200,6 +211,7 @@ def pool_status() -> Dict[str, Any]:
         "cache_codes": len(cache),
         "selected_codes": len(selected),
         "effective_codes": len(merged),
+        "max_live_codes": _max_live_codes(),
         "last_build": {k: payload.get(k) for k in (
             "built_at", "day", "requested", "pool_size", "after_liquidity",
             "after_risk", "added", "notes")} if payload else None,
@@ -234,7 +246,7 @@ def _name_map() -> Dict[str, str]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8")) or {}
         names = payload.get("names") or payload
-        return {str(k).zfill(6): str(v) for k, v in names.items() if v}
+        return {norm_code(k): str(v) for k, v in names.items() if v}
     except (OSError, ValueError):
         return {}
 
@@ -372,7 +384,7 @@ def _write_progress(payload: Dict[str, Any]) -> None:
 
 def cached_last_date(code: str) -> str:
     """该标的日线缓存末行日期（无缓存/坏文件返回空串）。"""
-    path = _cache_dir() / f"A_{str(code).zfill(6)}_day.json"
+    path = _cache_dir() / f"A_{norm_code(code)}_day.json"
     try:
         rows = json.loads(path.read_text(encoding="utf-8")).get("rows") or []
     except (OSError, ValueError, KeyError, TypeError):
@@ -524,7 +536,7 @@ def minute_state(code: str, day: Optional[str] = None) -> Dict[str, Any]:
     与底分型最小窗口）且最后根覆盖到 ``day``。缺根**不是**「无信号」——调用方
     必须据此标 stale/缺失，而不是让判定静默返回空。
     """
-    c6 = str(code).zfill(6)
+    c6 = norm_code(code)
     d = str(day or datetime.now().strftime("%Y-%m-%d"))[:10]
     try:
         rows = json.loads((_cache_dir() / f"A_{c6}_min30.json")
@@ -719,7 +731,7 @@ def rebuild(day: Optional[str] = None,
                    "after_liquidity": screened.get("after_liquidity"),
                    "elapsed_s": timings["screen"]})
 
-    passed = [str(c).zfill(6) for c in (screened.get("codes") or [])]
+    passed = [norm_code(c) for c in (screened.get("codes") or [])]
     cached = set(cache_codes())
     added = [c for c in passed if c not in cached]
 
