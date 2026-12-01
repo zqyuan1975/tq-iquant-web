@@ -446,6 +446,8 @@ export interface ChanSchedulerStatus {
     auto_errors: Array<{ sheet_id: number; code?: string; error: string }>
     errors: Array<Record<string, unknown>>
     forming_alerts: Array<{ code: string; level: string } & Record<string, unknown>>
+    /** 本轮被人工利空阻断剔除的候选代码（出池/判定环节拦截，页面可见） */
+    blocked_candidates: string[]
     last_run: string | null
   }
   next_bar_close: string | null

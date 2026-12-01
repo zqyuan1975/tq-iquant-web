@@ -17,6 +17,8 @@ import {
   type ChanEngineStatus, type ChanEngineState,
   type ChanAccountList, type ChanAccountCandidate,
   type ChanReconcileStatus, type ChanReconcileItem,
+  getChanBlacklist, blockChanCode, releaseChanCode, liquidateChanCode,
+  type ChanBlacklistStatus, type ChanBlacklistEntry,
 } from '../api/chan'
 
 // ---- 自动调度器（30 分钟根收盘） ----
@@ -399,6 +401,115 @@ async function doFix() {
   } finally { reconcileBusy.value = false }
 }
 
+// ---- 人工利空阻断（只禁新建/加仓；已持仓止损止盈继续生效；清仓需二次确认） ----
+const blacklist = ref<ChanBlacklistStatus | null>(null)
+const blBusy = ref(false)
+const blForm = ref({
+  code: '', reason: '', operator: '',
+  until_mode: 'today' as 'today' | 'date' | 'forever', until_date: '',
+})
+const releaseTarget = ref<ChanBlacklistEntry | null>(null)
+const releaseForm = ref({ operator: '', reason: '' })
+const liquidateTarget = ref<{ code: string; name?: string | null; quantity?: number } | null>(null)
+const liquidateForm = ref({ operator: '', reason: '' })
+const blockedHoldings = computed(() => holdings.value.filter(h => h.blocked))
+
+async function loadBlacklist() {
+  try { blacklist.value = await getChanBlacklist() }
+  catch { blacklist.value = null }
+}
+
+async function doBlock() {
+  const f = blForm.value
+  const code = f.code.trim()
+  if (!/^\d{6}$/.test(code)) { errorMsg.value = '股票代码必须是 6 位数字'; return }
+  if (!f.reason.trim()) { errorMsg.value = '必须填写利空原因'; return }
+  if (!f.operator.trim()) { errorMsg.value = '必须填写操作人'; return }
+  if (f.until_mode === 'date' && !f.until_date) { errorMsg.value = '请选择到期日'; return }
+  blBusy.value = true
+  errorMsg.value = ''
+  notice.value = ''
+  try {
+    const r = await blockChanCode({
+      code,
+      reason: f.reason.trim(),
+      operator: f.operator.trim(),
+      until_mode: f.until_mode,
+      until_date: f.until_mode === 'date' ? f.until_date : undefined,
+      name: holdings.value.find(h => h.code === code)?.name || undefined,
+    })
+    const voided = r.voided_sheet_ids || []
+    const canceled = r.canceled_sheet_ids || []
+    const unable = r.unable_cancel_sheet_ids || []
+    notice.value = `已阻断 ${code}：作废未提交买单 ${voided.length} 张，撤销在途买单 ${canceled.length} 张` +
+      (unable.length ? `，撤不掉的 ${unable.length} 张已标注（#${unable.join('、#')}）` : '') +
+      '；已持仓的止损止盈继续生效，只禁新建/加仓'
+    blForm.value = { code: '', reason: '', operator: f.operator, until_mode: 'today', until_date: '' }
+    await loadBlacklist()
+    await load()
+    await loadHoldings()
+  } catch (e: any) {
+    errorMsg.value = e?.response?.data?.message || e?.message || '加入阻断名单失败'
+  } finally { blBusy.value = false }
+}
+
+function openRelease(entry: ChanBlacklistEntry) {
+  releaseTarget.value = entry
+  releaseForm.value = { operator: blForm.value.operator, reason: '' }
+}
+
+async function doRelease() {
+  if (!releaseTarget.value) return
+  if (!releaseForm.value.operator.trim()) { errorMsg.value = '必须填写操作人'; return }
+  blBusy.value = true
+  errorMsg.value = ''
+  try {
+    const code = releaseTarget.value.code
+    const r = await releaseChanCode({
+      code,
+      operator: releaseForm.value.operator.trim(),
+      reason: releaseForm.value.reason.trim(),
+    })
+    const skipped = r.skipped_rounds || []
+    notice.value = `已解除 ${code} 阻断（审计已留痕）` +
+      (skipped.length ? `；期间跳过 ${skipped.length} 轮：${skipped.join('、')}` : '')
+    releaseTarget.value = null
+    await loadBlacklist()
+    await loadScheduler()
+  } catch (e: any) {
+    errorMsg.value = e?.response?.data?.message || e?.message || '解除阻断失败'
+  } finally { blBusy.value = false }
+}
+
+function openLiquidate(code: string, name?: string | null, quantity?: number) {
+  liquidateTarget.value = { code, name, quantity }
+  liquidateForm.value = { operator: blForm.value.operator, reason: '' }
+}
+
+async function doLiquidate() {
+  if (!liquidateTarget.value) return
+  if (!liquidateForm.value.operator.trim()) { errorMsg.value = '必须填写操作人'; return }
+  if (!liquidateForm.value.reason.trim()) { errorMsg.value = '必须填写清仓原因'; return }
+  blBusy.value = true
+  errorMsg.value = ''
+  try {
+    const r = await liquidateChanCode({
+      code: liquidateTarget.value.code,
+      operator: liquidateForm.value.operator.trim(),
+      reason: liquidateForm.value.reason.trim(),
+      confirm: true,
+    })
+    notice.value = `已生成清仓草稿 #${r.sheet_id}（${r.code} ${r.quantity} 股，状态 ${r.status}）` +
+      '——不会自动下单，需在命令单列表批准并执行'
+    liquidateTarget.value = null
+    await loadBlacklist()
+    await load()
+    await loadHoldings()
+  } catch (e: any) {
+    errorMsg.value = e?.response?.data?.message || e?.message || '清仓单生成失败'
+  } finally { blBusy.value = false }
+}
+
 async function doFill() {
   if (!fillTarget.value) return
   try {
@@ -484,7 +595,7 @@ async function doExecute(s: ChanSheet) {
   }
 }
 
-onMounted(() => { load(); loadHealth(); loadScheduler(); loadEngineStatus(); loadReconcile() })
+onMounted(() => { load(); loadHealth(); loadScheduler(); loadEngineStatus(); loadReconcile(); loadBlacklist() })
 </script>
 
 <template>
@@ -708,6 +819,11 @@ onMounted(() => { load(); loadHealth(); loadScheduler(); loadEngineStatus(); loa
             <template v-if="sched?.today?.candidates_error">｜{{ sched?.today?.candidates_error }}</template>
           </span>
         </div>
+        <div v-if="sched?.today?.blocked_candidates?.length" class="form-hint"
+             style="margin-top:8px;color:var(--red)">
+          因人工利空阻断剔除（不进候选池、不判定、不建单）：
+          {{ sched?.today?.blocked_candidates?.join('、') }}
+        </div>
         <div v-if="(sched?.today?.triggers as any[])?.length" class="card table-wrap" style="margin-top:8px">
           <table>
             <thead><tr><th>bar 收盘</th><th>触发标的</th><th>判定依据</th></tr></thead>
@@ -778,7 +894,9 @@ onMounted(() => { load(); loadHealth(); loadScheduler(); loadEngineStatus(); loa
                 <td class="num">{{ r.stop_price ?? '—' }}</td>
                 <td><span class="badge" :class="statusBadge(r.status)">{{ r.status }}</span>
                   <span v-if="r.hidden" class="badge badge-gray" style="margin-left:4px"
-                        :title="`隐藏于 ${r.hidden_at || ''}${r.hidden_reason ? '：' + r.hidden_reason : ''}`">已隐藏</span></td>
+                        :title="`隐藏于 ${r.hidden_at || ''}${r.hidden_reason ? '：' + r.hidden_reason : ''}`">已隐藏</span>
+                  <span v-if="r.blocked" class="badge badge-red" style="margin-left:4px"
+                        title="人工利空阻断：该标的禁止新建/加仓（已持仓的止损止盈继续生效）">利空阻断</span></td>
                 <td>{{ r.engine || '—' }}</td>
                 <td class="detail-cell" :title="r.note || ''">{{ r.note || '—' }}</td>
                 <td>
@@ -834,6 +952,8 @@ onMounted(() => { load(); loadHealth(); loadScheduler(); loadEngineStatus(); loa
                   {{ h.name || '—' }}
                   <span v-if="h.reconcile" class="badge badge-red"
                         :title="`对账：${h.reconcile.kind_text}，缠论 ${h.reconcile.chan_qty} / 柜台 ${h.reconcile.broker_qty}（差 ${h.reconcile.diff}）`">对账差异</span>
+                  <span v-if="h.blocked" class="badge badge-red" style="margin-left:4px"
+                        :title="`利空阻断：${h.blocked.reason}（${h.blocked.until_date || '长期'}）；止损止盈继续生效，仅禁新建/加仓`">利空阻断</span>
                 </td>
                 <td class="num">{{ h.quantity }}</td>
                 <td class="num">{{ h.entry_price?.toFixed(2) }}</td>
@@ -895,6 +1015,128 @@ onMounted(() => { load(); loadHealth(); loadScheduler(); loadEngineStatus(); loa
       </div>
     </div>
 
+    <div class="frame" data-test="chan-blacklist-panel">
+      <div class="frame-head">
+        <span class="frame-num">07</span>
+        <span class="frame-title">人工利空阻断（保存即生效；只禁新建/加仓，已持仓止损止盈继续生效）</span>
+        <div class="frame-actions">
+          <span class="status-chip" :class="blacklist?.n_active ? 'chan-warn-chip' : ''">
+            生效 {{ blacklist?.n_active ?? 0 }} 只
+          </span>
+          <button class="btn btn-sm" :disabled="blBusy" @click="loadBlacklist">刷新名单</button>
+        </div>
+      </div>
+      <div class="frame-body">
+        <div class="form-line">
+          <label>代码
+            <input v-model="blForm.code" class="field-select" style="width:88px"
+                   data-test="chan-blacklist-code" placeholder="6 位数字" /></label>
+          <label>有效期
+            <select v-model="blForm.until_mode" class="field-select"
+                    data-test="chan-blacklist-until-mode">
+              <option value="today">当日有效（收盘后自动失效）</option>
+              <option value="date">到指定日期</option>
+              <option value="forever">长期（手动解除）</option>
+            </select></label>
+          <label v-if="blForm.until_mode === 'date'">到期日
+            <input v-model="blForm.until_date" type="date" class="field-select" /></label>
+          <label>操作人
+            <input v-model="blForm.operator" class="field-select" style="width:96px"
+                   placeholder="必填" /></label>
+        </div>
+        <div class="form-line">
+          <label style="flex:1">利空原因
+            <input v-model="blForm.reason" class="field-select" style="flex:1"
+                   data-test="chan-blacklist-reason"
+                   placeholder="必填，例如：业绩预亏公告 / 监管问询 / 重大诉讼" /></label>
+          <button class="btn btn-sm btn-primary" :disabled="blBusy" @click="doBlock">
+            {{ blBusy ? '处理中…' : '加入阻断（立即生效）' }}</button>
+        </div>
+        <div class="form-hint" style="margin:0 0 8px">{{ blacklist?.rule || '' }}</div>
+
+        <div class="card table-wrap">
+          <table>
+            <thead><tr>
+              <th>代码</th><th>名称</th><th>原因</th><th>有效期</th><th>状态</th>
+              <th>操作人 / 时间</th><th>解除留痕</th><th>操作</th>
+            </tr></thead>
+            <tbody>
+              <tr v-for="e in blacklist?.entries || []" :key="e.code + e.created_at">
+                <td class="num">{{ e.code }}</td>
+                <td>{{ e.name || '—' }}</td>
+                <td class="detail-cell" :title="e.reason">{{ e.reason }}</td>
+                <td>{{ e.until_text }}
+                  <span v-if="e.skipped_rounds?.length" class="form-hint" style="display:block;margin:0">
+                    已跳过 {{ e.skipped_rounds.length }} 轮</span></td>
+                <td>
+                  <span class="badge" :class="e.status === 'active' ? 'badge-red'
+                    : e.status === 'expired' ? 'badge-gray' : 'badge-green'">
+                    {{ e.status === 'active' ? '阻断中' : e.status === 'expired' ? '已到期' : '已解除' }}</span>
+                </td>
+                <td class="num">{{ e.operator }}<br />{{ fmtTs(e.created_at) }}</td>
+                <td class="detail-cell">
+                  <template v-if="e.released_at">
+                    {{ e.released_by || '—' }} / {{ fmtTs(e.released_at) }}<br />{{ e.release_reason || '' }}
+                  </template>
+                  <template v-else>—</template>
+                </td>
+                <td>
+                  <button v-if="e.status === 'active'" class="btn btn-sm" :disabled="blBusy"
+                          @click="openRelease(e)">解除</button>
+                  <button v-if="e.status === 'active'" class="btn btn-sm" style="margin-left:6px"
+                          :disabled="blBusy"
+                          @click="openLiquidate(e.code, e.name, holdings.find(h => h.code === e.code)?.quantity)">
+                    连同清仓</button>
+                </td>
+              </tr>
+              <tr v-if="!(blacklist?.entries || []).length">
+                <td colspan="8" class="empty-state">
+                  阻断名单为空（出池 / 30 分钟确认 / 建单 / 存量单与在途单 四处拦截均生效）</td></tr>
+            </tbody>
+          </table>
+        </div>
+
+        <div v-if="blockedHoldings.length" class="card"
+             data-test="chan-blocked-holdings"
+             style="padding:12px;margin-top:12px;border:1px solid var(--red);background:var(--red-wash)">
+          <div class="form-line" style="margin-bottom:6px">
+            <span class="frame-title" style="font-size:13px;color:var(--red)">
+              已阻断但仍持仓（{{ blockedHoldings.length }} 只）</span>
+            <span class="form-hint" style="margin:0">
+              默认口径：<b>继续持仓，止损止盈照常生效</b>，只禁止新建与加仓；
+              确需清仓请用「连同清仓」（二次确认后仅生成 draft 草稿单，不自动下单）。
+            </span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead><tr>
+                <th>代码</th><th>名称</th><th class="num">持仓</th><th class="num">成本</th>
+                <th class="num">现价</th><th>信号</th><th>阻断原因</th><th>操作</th>
+              </tr></thead>
+              <tbody>
+                <tr v-for="h in blockedHoldings" :key="h.code">
+                  <td class="num">{{ h.code }}</td>
+                  <td>{{ h.name || '—' }}</td>
+                  <td class="num">{{ h.quantity }}</td>
+                  <td class="num">{{ h.entry_price?.toFixed(2) }}</td>
+                  <td class="num">{{ h.price?.toFixed(2) }}</td>
+                  <td>{{ h.signal }} {{ h.action }}</td>
+                  <td class="detail-cell" :title="h.blocked?.reason || ''">{{ h.blocked?.reason || '—' }}</td>
+                  <td>
+                    <button class="btn btn-sm" :disabled="blBusy"
+                            @click="openLiquidate(h.code, h.name, h.quantity)">连同清仓</button>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+        <div v-else class="form-hint" style="margin-top:8px">
+          当前没有「已阻断但仍持仓」的标的。
+        </div>
+      </div>
+    </div>
+
     <div v-if="fixTarget" class="modal-mask" @click.self="fixTarget = null">
       <div class="card modal-box" style="min-width:520px">
         <div class="frame-title" style="margin-bottom:10px">
@@ -917,6 +1159,58 @@ onMounted(() => { load(); loadHealth(); loadScheduler(); loadEngineStatus(); loa
         <div class="form-line" style="justify-content:flex-end">
           <button class="btn btn-sm" @click="fixTarget = null">取消</button>
           <button class="btn btn-sm btn-primary" :disabled="reconcileBusy" @click="doFix">确认修正</button>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="releaseTarget" class="modal-mask" @click.self="releaseTarget = null">
+      <div class="card modal-box">
+        <div class="frame-title" style="margin-bottom:10px">
+          解除阻断 · {{ releaseTarget.code }} {{ releaseTarget.name || '' }}</div>
+        <div class="form-hint" style="margin:0 0 10px">
+          解除后该标的恢复参与出池与 30 分钟判定、可再新建/加仓。
+          本次解除会写一条审计（操作人、时间、原因、阻断期间跳过的轮次）。
+        </div>
+        <div class="form-line">
+          <label>操作人
+            <input v-model="releaseForm.operator" class="field-select" placeholder="必填" /></label>
+        </div>
+        <div class="form-line">
+          <label style="flex:1">原因
+            <input v-model="releaseForm.reason" class="field-select"
+                   placeholder="可选，例如：利空已澄清 / 公告误读" /></label>
+        </div>
+        <div class="form-line" style="justify-content:flex-end">
+          <button class="btn btn-sm" @click="releaseTarget = null">取消</button>
+          <button class="btn btn-sm btn-primary" :disabled="blBusy" @click="doRelease">确认解除</button>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="liquidateTarget" class="modal-mask" @click.self="liquidateTarget = null">
+      <div class="card modal-box" data-test="chan-blacklist-liquidate-modal" style="min-width:520px">
+        <div class="frame-title" style="margin-bottom:10px">
+          连同清仓 · {{ liquidateTarget.code }} {{ liquidateTarget.name || '' }}
+        </div>
+        <div class="form-hint" style="margin:0 0 10px">
+          当前持仓 {{ liquidateTarget.quantity ?? '—' }} 股。
+          <b>默认口径是继续持仓、止损止盈照常生效</b>；此处仅在二次确认后生成一张
+          <b>draft 清仓草稿单</b>，<b>不会自动下单</b>——仍需回命令单列表人工批准并执行。
+          清仓会写一条审计（操作人、时间、原因、影响范围）。
+        </div>
+        <div class="form-line">
+          <label>操作人
+            <input v-model="liquidateForm.operator" class="field-select" placeholder="必填" /></label>
+        </div>
+        <div class="form-line">
+          <label style="flex:1">清仓原因
+            <input v-model="liquidateForm.reason" class="field-select"
+                   placeholder="必填，例如：利空升级，主动清仓" /></label>
+        </div>
+        <div class="form-line" style="justify-content:flex-end">
+          <button class="btn btn-sm" @click="liquidateTarget = null">取消（继续持仓）</button>
+          <button class="btn btn-sm btn-primary" :disabled="blBusy" @click="doLiquidate">
+            二次确认，生成清仓单</button>
         </div>
       </div>
     </div>
