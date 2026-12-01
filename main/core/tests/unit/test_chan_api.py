@@ -74,7 +74,9 @@ def test_chan_routes_registered():
     # + GET /pools（三套口径并列展示，2026-12-01）
     # + GET /account（账户绑定三态判定：same/different/unknown，2026-12-01）
     # + POST /sheet/{sheet_id}/retry（pending_send 待发送重试，2026-12-01）
-    assert len(paths) == 49
+    # + GET /drill（演练模式只读数据，2026-12-02）
+    assert len(paths) == 50
+    assert "/api/chan/drill" in paths
     assert "/api/chan/sheet/{sheet_id}/retry" in paths
     assert "/api/chan/backtest/{run_id}" in paths
     assert "/api/chan/sheet/{sheet_id}" in paths

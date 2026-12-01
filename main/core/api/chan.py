@@ -84,6 +84,23 @@ def review_intraday(date: str = Query(..., description="YYYYMMDD")):
     return ok(review.intraday_review(date))
 
 
+@router.get("/drill")
+@_vendor_guarded
+def drill(date: Optional[str] = Query(default=None, description="选票日 YYYYMMDD（默认最近链路留档）"),
+          total_asset: Optional[float] = Query(default=None, description="演练用账户总资产"),
+          hit_code: str = Query(default="000596", description="命中示例代码"),
+          miss_code: str = Query(default="000333", description="未命中示例代码"),
+          db=Depends(_db)):
+    """演练模式数据（纯只读）：选票链路 / 逐根判定 / 仓位与价格 / 两种下单路径。
+
+    不写任何实盘表、不创建 dispatcher、不调用真实下单通道；模拟弹窗完全在前端。
+    """
+    from core.chan import chan_drill_service
+    return ok(chan_drill_service.build_drill(
+        db=db, date=date, total_asset=total_asset,
+        hit_code=hit_code, miss_code=miss_code))
+
+
 @router.get("/review")
 def review_get(date: str = Query(..., description="YYYYMMDD")):
     return ok(review.get_review(date))

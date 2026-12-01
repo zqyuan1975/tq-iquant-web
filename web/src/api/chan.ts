@@ -1051,3 +1051,227 @@ export async function getChanMonitor() {
   const res = await api.get<ApiResponse<ChanMonitorSnapshot>>('/chan/monitor')
   return res.data.data
 }
+
+// ---------------- 演练 / 教程（纯只读，不产生真实交易） ----------------
+
+export interface ChanDrillStage {
+  key: string
+  label: string
+  why: string
+  in: number | null
+  out: number | null
+  dropped: number | null
+  failed: number | null
+  missing: Record<string, number> | null
+  elapsed_s: number | null
+  error?: string | null
+}
+
+export interface ChanDrillExcludedItem {
+  code: string
+  name: string | null
+  stage: string
+  reason: string | null
+  amount_source?: string | null
+}
+
+export interface ChanDrillExcluded {
+  detail_available: boolean
+  counts: Record<string, number | null>
+  liquidity: ChanDrillExcludedItem[]
+  risk: ChanDrillExcludedItem[]
+  gate: ChanDrillExcludedItem[]
+  failures: Array<Record<string, unknown>>
+  note: string
+  thresholds?: Record<string, unknown>
+  market_liquidity?: Record<string, unknown>
+}
+
+export interface ChanDrillPool {
+  available: boolean
+  day: string
+  built_at?: string | null
+  source: string
+  pool_source?: string | null
+  stages: ChanDrillStage[]
+  counts: Record<string, number | null>
+  candidates: Array<Record<string, unknown>>
+  excluded: ChanDrillExcluded
+  notes?: string[]
+  note: string
+  error?: string
+}
+
+export interface ChanDrillBar {
+  bar: string
+  label: string
+  why: string
+  tradable: boolean
+  entry_ok: boolean
+  macd_golden_cross: boolean | null
+  bottom_fractal: boolean | null
+  stale: boolean
+  volume_ratio: number | null
+  volume_pass: boolean | null
+  reason: string | null
+  source: string
+  detail?: string | null
+  saved_at?: string | null
+  open?: number | null
+  high?: number | null
+  low?: number | null
+  close?: number | null
+  volume?: number | null
+  pct_change?: number | null
+}
+
+export interface ChanDrillJudgment {
+  available: boolean
+  day: string
+  preferred_day: string
+  fallback: boolean
+  fallback_note: string
+  code: string
+  name: string | null
+  hit: boolean
+  hit_found: boolean
+  first_signal_bar: string | null
+  bar_1430: ChanDrillBar | null
+  bars: ChanDrillBar[]
+  bar_count: number
+  source: string
+  error: string
+}
+
+export interface ChanDrillComputed {
+  discipline_version?: string
+  atr_pct?: number
+  tier?: string
+  stop_cap?: number
+  clipped_stop?: number
+  stop_pct?: number
+  position_ratio?: number
+  market_state?: string
+  market_cap?: number
+  trade_risk?: number
+  risk_per_trade?: number
+  total_asset?: number
+  entry_price?: number
+  raw_qty?: number
+  quantity?: number
+  lot_size?: number
+}
+
+export interface ChanDrillSizing {
+  available: boolean
+  code: string
+  day: string
+  total_asset: number
+  atr: number
+  entry_price: number | null
+  struct_stop: number | null
+  computed: ChanDrillComputed | null
+  violations?: string[]
+  error: string
+  formula: string
+  struct_stop_source?: string
+}
+
+export interface ChanDrillClamp {
+  kind: string
+  from: number
+  to: number
+  limit_up?: number
+  limit_down?: number
+  base?: number
+  ratio?: number
+  bound?: number
+}
+
+export interface ChanDrillPricing {
+  available: boolean
+  code: string
+  day: string
+  bar: string
+  basis_price: number | null
+  tick: number | null
+  raw_price: number | null
+  limit: { prev_close: number; up: number; down: number } | null
+  cage: {
+    supported: boolean
+    base?: number
+    base_source?: string
+    base_kind?: string
+    ratio?: number | null
+    board?: string
+    upper?: number
+    reason?: string
+  } | null
+  clamps: ChanDrillClamp[]
+  final_price: number | null
+  amount: number | null
+  position_pct: number | null
+  error: string
+  note: string
+  limit_error?: string
+}
+
+export interface ChanDrillRouting {
+  window: string
+  manual_steps: string[]
+  auto_steps: string[]
+  difference: string
+  mock: {
+    code: string
+    name: string | null
+    direction: string
+    price: number | null
+    quantity: number | null
+    order_ref: string
+    note: string
+  }
+}
+
+export interface ChanDrillData {
+  mode: 'drill'
+  disclaimer: string
+  isolation: { writes: string[]; live_calls: string[]; note: string }
+  selection_day: string
+  preferred_trade_day: string
+  samples_note: string
+  pool: ChanDrillPool
+  judgment: {
+    hit: ChanDrillJudgment
+    miss: ChanDrillJudgment
+    bar_closes: string[]
+    tradable_bars: string[]
+  }
+  sizing: ChanDrillSizing
+  pricing: ChanDrillPricing
+  reference_sheet: {
+    sheet_id: number
+    trade_date: string
+    code: string
+    name: string | null
+    status: string
+    quantity: number
+    position_ratio: number | null
+    tier: string | null
+    clipped_stop: number | null
+    total_asset: number | null
+  } | null
+  routing: ChanDrillRouting
+}
+
+export async function getChanDrill(params: {
+  date?: string
+  total_asset?: number
+  hit_code?: string
+  miss_code?: string
+} = {}) {
+  const res = await api.get<ApiResponse<ChanDrillData>>('/chan/drill', {
+    params,
+    timeout: 120000,   // 首次要读链路留档 + 逐根判定，给足时间
+  })
+  return res.data.data
+}

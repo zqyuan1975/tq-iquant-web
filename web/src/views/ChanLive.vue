@@ -4,6 +4,7 @@ import PageHeader from '../components/PageHeader.vue'
 import TableToolbar from '../components/TableToolbar.vue'
 import TablePager from '../components/TablePager.vue'
 import ChanApprovalPanel from './ChanApprovalPanel.vue'
+import ChanDrill from './ChanDrill.vue'
 import { useTable } from '../composables/useTable'
 import {
   getChanSheets, buildChanSheet, executeChanSheet, retryChanSheet, getChanHoldings, fillChanSheet,
@@ -26,6 +27,13 @@ import {
 // ---- 自动调度器（30 分钟根收盘） ----
 const sched = ref<ChanSchedulerStatus | null>(null)
 const schedBusy = ref(false)
+// ---- 演练 / 教程（独立全屏层，不接入实盘面板状态） ----
+const drillOpen = ref(false)
+const drillEverOpened = ref(false)
+function openDrill() {
+  drillEverOpened.value = true
+  drillOpen.value = true
+}
 async function loadScheduler() {
   try { sched.value = await getChanScheduler() }
   catch { sched.value = null }
@@ -833,6 +841,8 @@ onBeforeUnmount(() => {
 <template>
   <div>
     <PageHeader title="缠论实盘" :crumbs="['交易', '缠论实盘']">
+      <button class="btn btn-sm" data-test="chan-drill-open" title="流程演示 + 使用教程（不产生真实交易）"
+        @click="openDrill">▷ 演练/教程</button>
       <span class="status-chip" :title="health?.message || ''">
         <span class="status-dot" :class="health?.stale === false ? 'online' : 'offline'" />
         缓存截至 {{ health?.target_date || '—' }}
@@ -1805,6 +1815,7 @@ onBeforeUnmount(() => {
         </div>
       </div>
     </div>
+    <ChanDrill v-if="drillEverOpened" v-show="drillOpen" @close="drillOpen = false" />
   </div>
 </template>
 

@@ -186,6 +186,73 @@ vi.mock('../api/chan', () => ({
        consequence: '两套系统读写不同账户，资金与持仓互不影响',
      },
    }),
+  getChanDrill: vi.fn().mockResolvedValue((() => {
+    const bars = (hit1430: boolean) => ['10:00', '10:30', '11:00', '11:30', '13:30', '14:00', '14:30', '15:00']
+      .map((bar, i) => ({
+        bar, label: bar === '14:30' ? '14:30（最后可交易根）' : bar, why: '测试判据',
+        tradable: bar !== '15:00',
+        entry_ok: (bar === '10:00' && !hit1430) || (bar === '14:30' && hit1430),
+        macd_golden_cross: (bar === '10:00' && !hit1430) || (bar === '14:30' && hit1430),
+        bottom_fractal: (bar === '10:00' && !hit1430) || (bar === '14:30' && hit1430),
+        stale: false, volume_ratio: 1.2,
+        volume_pass: (bar === '10:00' && !hit1430) || (bar === '14:30' && hit1430),
+        reason: null, source: '测试', open: 100 + i, high: 101 + i,
+        low: 99 + i, close: 100 + i, volume: 1000, pct_change: 0.5,
+      }))
+    const judgment = (hit: boolean) => ({
+      available: true, day: '2026-11-30', preferred_day: '2026-12-02', fallback: true,
+      fallback_note: '12-02 未收线，改用 11-30 真实样本',
+      code: hit ? '000596' : '000333', name: hit ? '古井贡酒' : '美的集团',
+      hit, hit_found: hit, first_signal_bar: hit ? '14:30' : '10:00',
+      bar_1430: bars(hit)[6], bars: bars(hit), bar_count: 8, source: '测试', error: '',
+    })
+    return {
+      mode: 'drill', disclaimer: '演练模式 · 不产生真实交易',
+      isolation: { writes: [], live_calls: [], note: '只读测试' },
+      selection_day: '2026-12-01', preferred_trade_day: '2026-12-02', samples_note: '真实样本说明',
+      pool: {
+        available: true, day: '2026-12-01', source: '测试',
+        stages: [{ key: 'market_snapshot', label: '全市场快照', why: '先拿全市场底表',
+          in: null, out: 10, dropped: null, failed: null, missing: null, elapsed_s: 1.2, error: null }],
+        counts: { market: 10, after_liquidity: 8, after_risk: 6, available: 5, buy: 2, candidates: 0 },
+        candidates: [],
+        excluded: { detail_available: true,
+          counts: { gate_failed: 1, liquidity_dropped: 2, risk_dropped: 1, no_snapshot: 0 },
+          liquidity: [{ code: '000002', name: '万科A', stage: 'liquidity', reason: '成交额不足' }],
+          risk: [{ code: '000003', name: '风险票', stage: 'risk', reason: '妖股判据命中' }],
+          gate: [{ code: '000895', name: '双汇发展', stage: 'three_step', reason: '威科夫 0/4' }],
+          failures: [], note: '测试明细' },
+        notes: [], note: '当日无票通过三步法',
+      },
+      judgment: { hit: judgment(true), miss: judgment(false),
+        bar_closes: ['10:00', '10:30', '11:00', '11:30', '13:30', '14:00', '14:30', '15:00'],
+        tradable_bars: ['10:00', '10:30', '11:00', '11:30', '13:30', '14:00', '14:30'] },
+      sizing: {
+        available: true, code: '000596', day: '2026-11-30', total_asset: 1000000,
+        atr: 5.376, entry_price: 103.1, struct_stop: 99.08,
+        computed: { tier: '②', position_ratio: 0.04, quantity: 300, clipped_stop: 95.0364,
+          atr_pct: 0.052, stop_pct: 0.079, trade_risk: 0.0031, raw_qty: 387.97 },
+        violations: [], error: '', formula: '仓位公式', struct_stop_source: '测试结构位',
+      },
+      pricing: {
+        available: true, code: '000596', day: '2026-11-30', bar: '14:30',
+        basis_price: 103.1, tick: 0.01, raw_price: 103.11,
+        limit: { prev_close: 104.66, up: 115.13, down: 94.19 },
+        cage: { supported: true, base: 103.1, ratio: 0.02, upper: 105.16, board: 'main' },
+        clamps: [], final_price: 103.11, amount: 30933, position_pct: 0.0309, error: '', note: '测试口径',
+      },
+      reference_sheet: { sheet_id: 1, trade_date: '2026-11-27', code: '000333',
+        name: '美的集团', status: 'approved', quantity: 500, position_ratio: 0.05,
+        tier: '①', clipped_stop: 88.0615, total_asset: 1000000 },
+      routing: {
+        window: '14:30–14:50', manual_steps: ['判定', '草稿', '人工确认', '执行', '发送', '认领', '回填'],
+        auto_steps: ['判定', '草稿', '自动批准', '自动执行', '自动发送', '认领', '回填'],
+        difference: '区别只在谁点发送',
+        mock: { code: '000596', name: '古井贡酒', direction: '买入', price: 103.11,
+          quantity: 300, order_ref: 'WT-DRILL-20261130-000596', note: '模拟界面' },
+      },
+    }
+  })()),
  }))
 
 vi.mock('../api/chanTimetable', () => ({
@@ -210,7 +277,8 @@ vi.mock('../api/chanTimetable', () => ({
 import ChanReview from '../views/ChanReview.vue'
 import ChanLive from '../views/ChanLive.vue'
 import ChanApprovalPanel from '../views/ChanApprovalPanel.vue'
-import { getChanReview } from '../api/chan'
+import ChanDrill from '../views/ChanDrill.vue'
+import { getChanReview, getChanDrill } from '../api/chan'
 
 describe('ChanReview.vue — 缠论投研页', () => {
   beforeEach(() => vi.clearAllMocks())
@@ -746,6 +814,25 @@ describe('ChanLive.vue — 缠论实盘页', () => {
     expect(hideChanSheet).toHaveBeenLastCalledWith(12, { hidden: false, operator: '页面操作' })
     vi.unstubAllGlobals()
   })
+
+  it('提供「演练/教程」独立入口：打开不改变实盘面板，关闭后保留已加载数据', async () => {
+    const w = mount(ChanLive)
+    await flushPromises()
+    expect(w.find('[data-test="chan-drill-open"]').exists()).toBe(true)
+    await w.find('[data-test="chan-drill-open"]').trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('演练模式 · 不产生真实交易')
+    expect(w.text()).toContain('三步流程')
+    // 关闭只隐藏，不销毁；再次打开不重复请求
+    await w.find('.drill-close').trigger('click')
+    await flushPromises()
+    expect((w.find('.drill-overlay').element as HTMLElement).style.display).toBe('none')
+    const calls = vi.mocked(getChanDrill).mock.calls.length
+    await w.find('[data-test="chan-drill-open"]').trigger('click')
+    await flushPromises()
+    expect((w.find('.drill-overlay').element as HTMLElement).style.display).not.toBe('none')
+    expect(vi.mocked(getChanDrill).mock.calls.length).toBe(calls)
+  })
 })
 
 describe('ChanApprovalPanel.vue — 人工确认', () => {
@@ -765,5 +852,47 @@ describe('ChanApprovalPanel.vue — 人工确认', () => {
     expect(txt).toContain('确认')
     expect(txt).toContain('驳回')
     expect(txt).toContain('CHAN_B2')
+  })
+})
+
+describe('ChanDrill.vue — 演练模式', () => {
+  beforeEach(() => vi.clearAllMocks())
+
+  it('显著标识演练模式，且五步（含总览）都能切换', async () => {
+    const w = mount(ChanDrill)
+    await flushPromises()
+    expect(w.text()).toContain('演练模式 · 不产生真实交易')
+    expect(w.text()).toContain('三步流程')
+    const steps = w.findAll('.drill-step-btn')
+    expect(steps).toHaveLength(5)
+    await steps[1].trigger('click')
+    expect(w.text()).toContain('第一步：收盘后选票')
+    await steps[2].trigger('click')
+    expect(w.text()).toContain('第二步：次日 8 根 30 分钟 bar 逐根判定')
+    await steps[3].trigger('click')
+    expect(w.text()).toContain('第三步：14:30 命中后')
+    await steps[4].trigger('click')
+    expect(w.text()).toContain('第四步：下单的两条路')
+  })
+
+  it('模拟弹窗只推进前端状态：发送 → 认领 → 成交回填，不再请求接口', async () => {
+    const w = mount(ChanDrill)
+    await flushPromises()
+    const callsAfterLoad = vi.mocked(getChanDrill).mock.calls.length
+    await w.findAll('.drill-step-btn')[4].trigger('click')
+
+    await w.find('[data-test="drill-confirm"]').trigger('click')
+    await w.find('[data-test="drill-execute"]').trigger('click')
+    expect(w.text()).toContain('待发送（弹窗已填单）')
+
+    await w.find('[data-test="drill-send"]').trigger('click')
+    expect(w.text()).toContain('已发送 · 待认领')
+    await w.find('[data-test="drill-claim"]').trigger('click')
+    expect(w.text()).toContain('已认领委托号')
+    await w.find('[data-test="drill-fill"]').trigger('click')
+    expect(w.text()).toContain('已成交（模拟回填）')
+
+    // 整个发送/认领/回填过程没有再调用后端
+    expect(vi.mocked(getChanDrill).mock.calls.length).toBe(callsAfterLoad)
   })
 })
