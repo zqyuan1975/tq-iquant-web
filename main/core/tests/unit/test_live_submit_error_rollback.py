@@ -15,6 +15,7 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
+from core.engine import live_engine as le
 from core.engine.bar_poller import BarPoller
 from core.engine.event import OrderEvent, TradeEvent
 from core.engine.live_engine import LiveEngine, _expected_minute_labels
@@ -257,8 +258,15 @@ def _rejected_unclaimed_row(**kw):
     return LiveOrder(**base)
 
 
-def test_unclaimed_retry_resubmits_once():
-    """委托表确认无踪迹 → 补报一次；同一行不重复补报。"""
+def test_unclaimed_retry_requeues_once(monkeypatch):
+    """确认失败（委托表无踪迹）→ 回 deferred 等下一窗口重试；同一行不重复回队。
+
+    2026-12-01 口径变更：不再「直接补报一次」，改为「确认失败=下单未成功」回队，
+    避免在通达信窗口未就绪时反复点『发送』。
+    """
+    # 固定到「分钟单可重试窗口」内，避免按墙钟跑在午休/收盘后变成出窗口判废
+    monkeypatch.setattr(le, "now_shanghai",
+                        lambda: datetime(2026, 12, 1, 10, 0))
     factory, _ = _db_factory()
     port, ctx = _portfolio()
     disp = _StubDispatcher()
@@ -275,14 +283,19 @@ def test_unclaimed_retry_resubmits_once():
 
     assert engine._retry_unclaimed_rejections(db) == 1
     db.commit()
-    assert len(disp.placed) == 1
-    assert disp.placed[0].stock_code == "603281.SH"
-    assert disp.placed[0].quantity == 2400
-    assert disp.placed[0].trade_type == TradeType.SELL
+    assert disp.placed == []           # 不直接补报：回队由放行路径统一提交
+    db.refresh(row)
+    assert row.status == "deferred"
+    assert "confirm_failed" in (row.error_message or "")
+    queued = list(engine._signal_bar_deferred)
+    assert len(queued) == 1
+    assert queued[0].stock_code == "603281.SH"
+    assert int(queued[0].quantity) == 2400
+    assert queued[0].trade_type == TradeType.SELL
 
-    # 第二轮：同单已补报过 → 不再重复（防双卖）
+    # 第二轮：行已 deferred（不在 rejected 候选里）→ 不再重复回队（防双卖）
     assert engine._retry_unclaimed_rejections(db) == 0
-    assert len(disp.placed) == 1
+    assert len(engine._signal_bar_deferred) == 1
     db.close()
 
 
@@ -366,7 +379,11 @@ def test_unclaimed_retry_skips_when_orphan_already_filled():
     db.close()
 
 
-def test_unclaimed_retry_not_blocked_by_claimed_filled_order():
+def test_unclaimed_retry_not_blocked_by_claimed_filled_order(monkeypatch):
+    """同形态成交委托已被平台其它单认领（ref 在库）→ 不是本单孤儿，按新口径回队。"""
+    # 固定窗口，避免测试按墙钟跑在午休/收盘后
+    monkeypatch.setattr(le, "now_shanghai",
+                        lambda: datetime(2026, 12, 1, 10, 0))
     """同形态成交委托已被平台其它单认领（ref 在库）→ 不是本单孤儿，补报照常。"""
     class _StubWithClaimedFill(_StubDispatcher):
         def query_orders(self):
@@ -398,7 +415,9 @@ def test_unclaimed_retry_not_blocked_by_claimed_filled_order():
 
     assert engine._retry_unclaimed_rejections(db) == 1
     db.commit()
-    assert len(disp.placed) == 1
+    assert disp.placed == []           # 回队，不直接补报
+    db.refresh(row)
+    assert row.status == "deferred"
     db.close()
 
 

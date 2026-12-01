@@ -575,6 +575,34 @@ _REPLENISH_CREATED_WINDOW = ((9, 15), (9, 21))
 def _in_clock_window(hm: tuple, window: tuple) -> bool:
     """(时, 分) 是否落在左闭右开的时间窗内。"""
     return window[0] <= hm < window[1]
+
+
+# 「下单确认失败」的可恢复性分类（2026-12-01）：事件里直接写明「可自动恢复 /
+# 需人工」，避免运维只能看原始文案猜。
+_UNCONFIRMED_AUTO_HINTS = ("无法置顶", "被其它窗口遮挡", "被其他窗口遮挡",
+                          "置顶重试", "窗口未激活", "无法激活")
+_UNCONFIRMED_MANUAL_HINTS = ("可视区未见", "未见基线之后", "未发送行",
+                             "待用户确认", "自动确认已关闭", "找不到本次委托行")
+
+
+def _unconfirmed_recoverability(message: str) -> tuple:
+    """把确认失败文案映射成 (level, 可读说明)。
+
+    level: ``auto``=重试即可自愈（窗口遮挡/未激活）；``manual``=必须人工处理
+    （窗口里根本没这行/未发送行残留）；``unknown``=文案无法识别，按人工处理。
+    """
+    text = message or ""
+    for hint in _UNCONFIRMED_AUTO_HINTS:
+        if hint in text:
+            return ("auto",
+                    "可自动恢复：确认窗口被遮挡/未激活，下一次确认会重新激活并重试，"
+                    "无需人工")
+    for hint in _UNCONFIRMED_MANUAL_HINTS:
+        if hint in text:
+            return ("manual",
+                    "需人工：交易信号窗口未出现本单待发送行（或残留未发送行），"
+                    "请人工核对窗口并『取消』残留行后再重试")
+    return ("unknown", "原因不明，按需人工处理：请核对交易信号窗口与委托表")
 # 重排次数落库标记（写 live_orders.error_message，与 deferred_extended: 同惯例，
 # 不新增模型列/迁移）。格式：deferred_retry:n=<次数>; <原因>
 _RETRY_MARKER = "deferred_retry:n="
@@ -5497,23 +5525,42 @@ class LiveEngine:
             key = (lo.strategy_id, lo.stock_code, lo.signal_name or "",
                    lo.bar_time.date() if lo.bar_time else None)
             attempts = self._unclaimed_retries.get(key, 0)
-            if attempts >= limit:
-                logger.info(
-                    "unclaimed-retry skip: order %s %s attempts %d >= max %d "
-                    "(session %s)", lo.id, lo.stock_code, attempts, limit,
-                    self.session_id)
-                continue
+            hint_level, hint_text = _unconfirmed_recoverability(
+                lo.error_message or "")
+            reason_raw = strip_status_markers(lo.error_message or "")[0]
             side = str(lo.trade_type or "").upper()
-            step = tick_size(lo.stock_code)
-            orig = Decimal(str(lo.price)) if lo.price is not None else None
-            latest = self._latest_price_for_requote(lo.stock_code)
-            if latest is not None and step:
-                price = latest + step if side == "BUY" else latest - step
-            elif orig is not None:
-                price = orig
-            else:
-                continue  # 无价源：不盲目补报
-            price = self._clamp_release_price(lo, price)
+            now = now_shanghai()
+            today = now.date()
+            ctx_period = (getattr(ctx, "period", None) or "").lower()
+            is_daily = (not ctx_period) or ctx_period in _DAILY_PERIODS
+            # 允许重试的当日窗口：日线单只能靠盘前/开盘放行（09:15–09:36）；
+            # 分钟单靠下一根 1m bar 放行（09:30–14:57）。窗口外直接判废+告警。
+            window_open = (
+                _in_clock_window((now.hour, now.minute), ((9, 15), (9, 36)))
+                if is_daily else
+                _in_clock_window((now.hour, now.minute), _REPLENISH_WINDOW))
+            if attempts >= limit:
+                self._unclaimed_retried.add(lo.id)
+                self._record_unconfirmed_terminal(
+                    db, portfolio, lo, attempts + 1,
+                    "重试次数已用尽（%d/%d）" % (attempts, limit),
+                    hint_level, hint_text)
+                continue
+            if not window_open:
+                self._unclaimed_retried.add(lo.id)
+                self._record_unconfirmed_terminal(
+                    db, portfolio, lo, attempts + 1,
+                    "已过当日重试窗口（%s）" % ("日线 09:15–09:36" if is_daily
+                                              else "分钟 09:30–14:57"),
+                    hint_level, hint_text)
+                continue
+            # 2026-12-01：确认失败 = 下单未成功，**不判终态**——回 deferred 等下一个
+            # 允许窗口再报；次数随 `deferred_retry:n=` 落库（重启不归零），超上限
+            # 才判废并告警。同日重试要求「signal_bar_date 的下一交易日 == 今天」，
+            # 故写入前一交易日（盘前放行窗口按此判定 due）。
+            count = attempts + 1
+            self._unclaimed_retries[key] = count
+            self._unclaimed_retried.add(lo.id)
             retry = OrderEvent(
                 strategy_id=lo.strategy_id,
                 portfolio_id=lo.portfolio_strategy_id,
@@ -5521,42 +5568,101 @@ class LiveEngine:
                 trade_type=TradeType(side),
                 signal_type=SignalType(lo.signal_type),
                 quantity=remaining,
-                price=price,
+                # 补报价由放行路径按当日开盘价/最新价重定（_refresh_release_price），
+                # 这里保留原价占位，不做「价源缺失就静默跳过」的旧行为。
+                price=(Decimal(str(lo.price)) if lo.price is not None
+                       else Decimal("0")),
                 bar_time=lo.bar_time,
                 signal_name=lo.signal_name or "",
-                signal_bar_date=None,  # 当 bar 提交，不进 deferred 闸门
+                # 同日重试：due=今天（盘前/开盘档）；分钟单的 bar 放行按此也不受影响
+                signal_bar_date=(today - timedelta(days=1)),
             )
-            retry._requote_attempt = attempts + 1
-            if getattr(lo, "split_group", None):
-                retry._split_group = lo.split_group
-                retry._split_seq = lo.split_seq
-                retry._split_total = lo.split_total
-            self._unclaimed_retries[key] = attempts + 1
-            self._unclaimed_retried.add(lo.id)
-            self._rec_live(
-                "unclaimed-retry", "submit", portfolio, retry,
-                message=("委托未认领补报：第 %d/%d 次，%s %s 补报价 %s、数量 %d"
-                         % (attempts + 1, limit, retry.stock_code,
-                            retry.trade_type.value, price, remaining)),
-            )
+            retry._deferred_row_id = lo.id
+            retry._deferred_retry_count = count
+            retry._requeued_for_retry = True
+            retry._unconfirmed_hint = hint_text
+            lo.status = "deferred"
+            lo.error_message = ("%s%d; confirm_failed: %s"
+                                % (_RETRY_MARKER, count, reason_raw))[:500]
+            with self._book_lock:
+                self._pending_orders.pop(lo.id, None)
+                self._signal_bar_deferred.append(retry)
+                db.commit()
             logger.warning(
-                "unclaimed-retry: order %s 已点击发送但委托表无单 → resubmit "
-                "%s %s qty=%s price=%s attempt %d/%d (session %s)",
-                lo.id, retry.trade_type.value, retry.stock_code, remaining,
-                price, attempts + 1, limit, self.session_id)
-            # 同一张单的补报：豁免「同一根 bar 只下一次单」的持久幂等门。
-            retry._requote = True
-            try:
-                self._submit_one_order(
-                    db, portfolio, retry, ctx.period, emit_signal=False)
-                self._drain_decisions(db, portfolio)
-            except Exception:  # noqa: BLE001 — 单票补报失败不得打断主循环
-                logger.exception(
-                    "unclaimed-retry: resubmit failed order %s %s (session %s)",
-                    lo.id, lo.stock_code, self.session_id)
-                continue
+                "unclaimed-retry: order %s %s %s 确认失败 → 回 deferred "
+                "（第 %d/%d 次，%s）(session %s)",
+                lo.id, lo.stock_code, lo.trade_type, count, limit,
+                hint_text, self.session_id)
+            self._rec_live(
+                "order_unconfirmed", "requeue", portfolio, retry,
+                message=("确认失败=下单未成功：回 deferred 等下一窗口重试"
+                         "（第 %d/%d 次；原因：%s；%s）"
+                         % (count, limit, reason_raw or "未点击/未见委托行",
+                            hint_text)),
+            )
+            self._emit("risk", {
+                "session_id": self.session_id,
+                "engine": self._engine_key,
+                "gate": "order_unconfirmed",
+                "action": "requeue",
+                "rule": "confirm_failed_requeue",
+                "order_id": lo.id,
+                "code": lo.stock_code,
+                "side": side,
+                "attempt": count,
+                "max_attempts": limit,
+                "recoverability": hint_level,
+                "message": ("确认失败不判废：%s（第 %d/%d 次重试；%s）"
+                            % (reason_raw or "未点击/未见委托行",
+                               count, limit, hint_text)),
+            })
             retried += 1
         return retried
+
+    def _record_unconfirmed_terminal(self, db: Session, portfolio: Portfolio,
+                                     lo: LiveOrder, attempt: int, why: str,
+                                     hint_level: str, hint_text: str) -> None:
+        """确认失败已达上限/出窗口：维持 rejected 终态，落事件 + 风险告警。"""
+        reason = strip_status_markers(lo.error_message or "")[0]
+        message = ("确认失败最终判废：%s（已尝试 %d 次；%s；%s）"
+                   % (reason or "未点击/未见委托行", attempt - 1, why, hint_text))
+        logger.error("[order_unconfirmed] order %s %s %s %s (session %s)",
+                     lo.id, lo.stock_code, lo.trade_type, message,
+                     self.session_id)
+        try:
+            signal_type = SignalType(lo.signal_type) if lo.signal_type else SignalType.OPEN
+        except ValueError:
+            signal_type = SignalType.OPEN
+        self._rec_live(
+            "order_unconfirmed", "reject", portfolio,
+            OrderEvent(
+                strategy_id=lo.strategy_id,
+                portfolio_id=lo.portfolio_strategy_id,
+                stock_code=lo.stock_code,
+                trade_type=TradeType(str(lo.trade_type or "buy").upper()),
+                signal_type=signal_type,
+                quantity=int(lo.quantity or 0),
+                price=Decimal(str(lo.price)) if lo.price is not None else Decimal("0"),
+                bar_time=lo.bar_time,
+                signal_name=lo.signal_name or "",
+            ),
+            message=message,
+        )
+        self._emit("risk", {
+            "session_id": self.session_id,
+            "engine": self._engine_key,
+            "gate": "order_unconfirmed",
+            "action": "reject",
+            "rule": "confirm_failed_terminal",
+            "order_id": lo.id,
+            "code": lo.stock_code,
+            "recoverability": hint_level,
+            "message": message,
+        })
+        try:
+            self._drain_decisions(db, portfolio)
+        except Exception:  # noqa: BLE001 — 观测失败不影响交易
+            logger.exception("order_unconfirmed: drain decisions failed")
 
     def _replenish_already_bought_today(self, db: Session, lo: LiveOrder) -> bool:
         """该策略该标的当日是否已有 BUY 成交（补报前的 T+1 排重，保守口径）。
@@ -14379,8 +14485,17 @@ class LiveEngine:
             # 受 _DEFERRED_RETRY_MAX 上限约束；只有参数错误/资金不足/通道不支持这类
             # 真错误（_is_retryable_reject=False）或次数用尽才落终态 rejected。
             # 回显桥侧真实原因（此前被吞成笼统 "approval failed"，真机查不了原因）。
+            # 2026-12-01：把「窗口被遮挡/未见到行」归类成「可自动恢复 / 需人工」，
+            # 直接写进回队事件，避免运维只能读原始文案。
+            _hint_level, _hint_text = _unconfirmed_recoverability(str(e))
             if _is_retryable_reject(e) and self._requeue_rejected_order(
-                    db, portfolio, order, live_order, str(e)):
+                    db, portfolio, order, live_order, str(e),
+                    event_message=(
+                        "下单确认失败（%s）：回 deferred 等下一窗口重试"
+                        "（第 %d/%d 次尝试；可恢复性=%s：%s）"
+                        % (str(e),
+                           int(getattr(order, "_deferred_retry_count", 0) or 0) + 2,
+                           _DEFERRED_RETRY_MAX + 1, _hint_level, _hint_text))):
                 order._submit_outcome = _SUBMIT_DEFERRED
                 order._submit_reason = "桥拒单可重排：%s" % str(e)
                 return
