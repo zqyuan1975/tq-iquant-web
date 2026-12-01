@@ -74,12 +74,18 @@
       <span v-else style="color:var(--ink-soft)" data-test="util-na">暂无采样</span>
 
       <span class="minute-obs-label">规模建议</span>
-      <button
-        v-if="sizingRows.length"
-        class="btn btn-sm"
-        data-test="sizing-toggle"
-        @click="showSizing = !showSizing"
-      >{{ showSizing ? '收起' : `建议 ${sizingRows.length} 档` }}</button>
+      <template v-if="sizingRows.length">
+        <button
+          class="btn btn-sm"
+          data-test="sizing-toggle"
+          @click="showSizing = !showSizing"
+        >{{ showSizing ? '收起' : `档位建议（${sizingRows.length} 条）` }}</button>
+        <span
+          v-if="download.sizing?.tier"
+          class="badge badge-gray"
+          data-test="sizing-current"
+        >当前 {{ download.sizing.tier }} 档</span>
+      </template>
       <span v-else style="color:var(--ink-soft)">不可用</span>
       <div v-if="showSizing && sizingRows.length" class="minute-obs-table-wrap" data-test="sizing-table">
         <table class="minute-obs-table">
@@ -160,8 +166,7 @@ interface SizingLike {
   tier_index?: number | null
   tier?: string
   table?: SizingRowLike[]
-}
-interface DownloadLike {
+}interface DownloadLike {
   enabled?: boolean
   alive?: boolean
   stalled?: boolean

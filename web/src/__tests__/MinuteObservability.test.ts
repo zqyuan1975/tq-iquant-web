@@ -187,6 +187,7 @@ describe('MinuteObservability', () => {
           enabled: true, alive: true,
           sizing: {
             tier_index: 1,
+            tier: '151–400',
             table: [
               { tier_index: 0, tier: '≤150', connections: 2, max_req_per_second: 6, single_host_sustainable: true, note: '小池不浪费连接' },
               { tier_index: 1, tier: '151–400', connections: 4, max_req_per_second: 12, single_host_sustainable: true, note: '251 只实测档' },
@@ -197,7 +198,9 @@ describe('MinuteObservability', () => {
       },
     })
 
-    expect(w.find('[data-test="sizing-toggle"]').text()).toContain('建议 3 档')
+    // 是「建议表的行数」，不是「推荐升到第 3 档」
+    expect(w.find('[data-test="sizing-toggle"]').text()).toContain('档位建议（3 条）')
+    expect(w.find('[data-test="sizing-current"]').text()).toContain('当前 151–400 档')
     await w.find('[data-test="sizing-toggle"]').trigger('click')
     const table = w.find('[data-test="sizing-table"]')
     expect(table.text()).toContain('151–400')
