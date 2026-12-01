@@ -203,6 +203,11 @@ class SignalSpec:
     #: 当日涨跌停（可选；调用方已有 /price_limit 数据时传入，缺省 0=未知）
     limit_up: float = 0.0
     limit_down: float = 0.0
+    #: 观测字段（2026-12-01）：落 meta.txt 用，用于区分「引擎下单 / 单测 / 手工」
+    #: 与具体会话。默认值保证老调用方不用改。
+    pid: int = 0
+    entry: str = ""
+    session_id: Optional[int] = None
 
     @property
     def seconds(self) -> Optional[int]:
@@ -1943,6 +1948,12 @@ class TdxSignalConfirmer:
                 "code6=%s direction=%s volume=%s price=%s sent_at=%s"
                 % (spec.code6, spec.direction, spec.volume, spec.price,
                    spec.sent_at),
+                # 观测（2026-12-01）：来源进程/入口/会话——单测驱动真实 UI 时
+                # 可据此区分，不再只能靠价格数量指纹推断。
+                "pid=%s entry=%s session_id=%s"
+                % (spec.pid or os.getpid(),
+                   spec.entry or "unknown",
+                   "-" if spec.session_id in (None, 0) else spec.session_id),
                 "detail=%s" % detail,
                 "stale_matching_rows=%d" % stale,
                 "price_probe=%r" % (self._price_probe,),

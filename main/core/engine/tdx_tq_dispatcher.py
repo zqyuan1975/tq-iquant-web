@@ -25,6 +25,7 @@ import contextlib
 import hashlib
 import io
 import logging
+import os
 import re
 import threading
 import time
@@ -268,6 +269,20 @@ class TdxTqDispatcher(OrderDispatcher):
         # 「已发送信号至客户端，待用户确认！」，信号落在客户端「交易信号」窗口，
         # 每行需点「发送」才真正报柜台。
         self._auto_confirm_dialog = bool(auto_confirm_dialog)
+        # 2026-12-01 测试护栏：跑 pytest 或显式 TDX_DRY_RUN=1 时，**禁止**驱动真实
+        # 通达信 UI。事故：本机跑 test_tdx_tq_dispatcher 时确认器真的去「交易信号」
+        # 窗口找行点『发送』，在真实客户端留下 000001/600000 待发送行与
+        # logs/tdx_confirm 快照（单测只 mock 了 get_tq，没隔离 Windows 确认层）。
+        self._dry_run_reason = self._detect_dry_run_reason()
+        # 只有「会用内置 Windows 确认器」时才需要强制关闭；显式注入了确认器桩
+        # （测试替身）时不动参数——桩不会碰真实客户端。
+        if (self._dry_run_reason and self._auto_confirm_dialog
+                and confirmer is None):
+            self._auto_confirm_dialog = False
+            logger.warning(
+                "TDX 自动确认已强制关闭（%s）：dry-run 下不驱动真实客户端 UI；"
+                "如需真机确认请显式传 auto_confirm_dialog=True 且不要设 TDX_DRY_RUN",
+                self._dry_run_reason)
         #: 单笔下单「定位待发送行 + 点击 + 等委托表」的总时限（秒）
         self._confirm_timeout = float(confirm_timeout)
         #: 可注入的确认器（测试用）；None 时首次需要才构造
@@ -314,6 +329,30 @@ class TdxTqDispatcher(OrderDispatcher):
     @property
     def last_error(self) -> str:
         return self._last_error
+
+    @staticmethod
+    def _detect_dry_run_reason() -> str:
+        """返回强制 dry-run 的原因（空串=按参数正常执行）。
+
+        - ``TDX_DRY_RUN=1``：显式演练开关（运维/联调），优先；
+        - ``PYTEST_CURRENT_TEST``：pytest 用例正在执行——单测绝不能驱动真实客户端
+          UI（2026-12-01 事故：单测在真实「交易信号」窗口点『发送』）。
+        """
+        if str(os.environ.get("TDX_DRY_RUN", "")).strip() in ("1", "true", "yes"):
+            return "TDX_DRY_RUN=1"
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return "pytest"
+        return ""
+
+    @staticmethod
+    def entry_tag() -> str:
+        """本次确认调用来源：test / manual / engine（写入 tdx_confirm/meta.txt）。"""
+        if os.environ.get("PYTEST_CURRENT_TEST"):
+            return "test"
+        tag = str(os.environ.get("TDX_ENTRY", "")).strip().lower()
+        if tag in ("manual", "engine", "test"):
+            return tag
+        return "engine"
 
     @property
     def last_unconfirmed_message(self) -> str:
@@ -1566,6 +1605,8 @@ class TdxTqDispatcher(OrderDispatcher):
                 volume=volume,
                 price=float(getattr(live_order, "price", 0) or 0),
                 sent_at=sent_at,
+                pid=os.getpid(), entry=self.entry_tag(),
+                session_id=getattr(self, "session_id", None),
             )
             return self._get_confirmer().pending_row_state(spec)
         except Exception:  # noqa: BLE001
@@ -1599,7 +1640,9 @@ class TdxTqDispatcher(OrderDispatcher):
         spec = SignalSpec(code6=code6, direction=direction, volume=int(vol),
                           price=float(price), sent_at=sent_at,
                           limit_up=float(limit_up),
-                          limit_down=float(limit_down))
+                          limit_down=float(limit_down),
+                          pid=os.getpid(), entry=self.entry_tag(),
+                          session_id=getattr(self, "session_id", None))
         state = {"ref": ""}
 
         def _submitted() -> bool:

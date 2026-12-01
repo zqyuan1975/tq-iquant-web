@@ -1044,12 +1044,19 @@ def make_dispatcher(engine: str, mode: str = "simulation", session_id: int = 0):
         if TdxTqDispatcher is None:
             raise RuntimeError("通达信 TQ 交易通道不可用")
         cfg = tq_trade_config()
-        return TdxTqDispatcher(
+        dispatcher = TdxTqDispatcher(
             account=cfg["account"], account_type=cfg["account_type"],
             price_mode=cfg["price_mode"], client_path=cfg["client_path"],
             auto_confirm_dialog=cfg["auto_confirm_dialog"],
             confirm_timeout=cfg["confirm_timeout"],
         )
+        # 确认器观测（2026-12-01）：tdx_confirm/meta.txt 记录会话号，便于定位
+        # 「哪个会话/哪个入口在下单」。属性缺失时忽略（不影响下单）。
+        try:
+            dispatcher.session_id = session_id
+        except Exception:  # noqa: BLE001
+            pass
+        return dispatcher
     if engine == "goldminer":
         if HttpBridgeDispatcher is None:
             raise RuntimeError("HttpBridgeDispatcher not available")
