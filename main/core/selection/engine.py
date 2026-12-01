@@ -105,9 +105,73 @@ def warehouse_meta(db) -> Optional[SelectionWarehouseMeta]:
     return db.query(SelectionWarehouseMeta).first()
 
 
+_GP_HIST_MIN_PERIODS = 4
+
+
+def gp_history(db, as_of: date) -> Dict[str, dict]:
+    """每票 ≤as_of 的股息率序列与最新质押比例（GP21 / GP20）。
+
+    ``dp_5y_pct`` 需要「当日股息率在自身历史中的分位」，而 GP 快照是按 as_of
+    累积的：窗口就是仓库里已有的期数（首批 2024-04 起，不足 5 年）。期数
+    <4 期时留空，不拿当期值自身凑 1.0。由 ``compute`` 每次调用取一次，
+    再传给 ``_build_records``，避免 27 个方案重复扫表。
+    """
+    from core.models.selection import SelectionGpSnapshot
+
+    out: Dict[str, dict] = {}
+    rows = (db.query(SelectionGpSnapshot.code, SelectionGpSnapshot.div_yield_pct,
+                     SelectionGpSnapshot.pledge_ratio)
+            .filter(SelectionGpSnapshot.as_of <= as_of)
+            .order_by(SelectionGpSnapshot.code, SelectionGpSnapshot.as_of).all())
+    for code, div_yield, pledge in rows:
+        item = out.setdefault(code, {"yields": [], "pledge": None})
+        value = _num(div_yield)
+        if value is not None and value > 0:
+            item["yields"].append(value)
+        pledge_val = _num(pledge)
+        if pledge_val is not None:
+            item["pledge"] = pledge_val
+    return out
+
+
 # ---------------------------------------------------------------------------
 # 序列工具
 # ---------------------------------------------------------------------------
+
+def truncate_series(series: dict, as_of: date) -> dict:
+    """把一条财报序列截断到 ``announce_time <= as_of``（PIT 唯一入口）。
+
+    - 同一 ``tag_time`` 有多个版本时取截止日前**最后一次披露**（重述按当时可见版本）；
+    - 截止日前未披露的期次整期剔除；
+    - 非列表键（code 等）原样保留。
+
+    当期路径（``as_of == 导入日``）同样要过这一层：仓里只要出现过公告日晚于
+    决策日的期次（回补/预披露/补录），直接取最后一期就等于用未来数据选股。
+    """
+    tags = list(series.get("tag_time") or [])
+    anns = list(series.get("announce_time") or [])
+    cutoff = int(as_of.strftime("%Y%m%d"))
+    picked: Dict[str, Tuple[int, int]] = {}
+    for idx, (tag, ann) in enumerate(zip(tags, anns)):
+        try:
+            ann_int = int(ann)
+        except (TypeError, ValueError):
+            continue
+        if ann_int > cutoff:
+            continue
+        key = str(tag)
+        prev = picked.get(key)
+        if prev is None or ann_int >= prev[0]:
+            picked[key] = (ann_int, idx)
+    order = [idx for _, idx in sorted(picked.values(), key=lambda p: p[1])]
+    out: Dict[str, Any] = {}
+    for key, value in series.items():
+        if isinstance(value, list) and len(value) == len(tags):
+            out[key] = [value[i] for i in order]
+        else:
+            out[key] = value
+    return out
+
 
 def _col(series: dict, key: str) -> List[Optional[float]]:
     return [_num(v) for v in (series.get(key) or [])]
@@ -120,6 +184,50 @@ def _last(series: dict, key: str) -> Optional[float]:
     return None
 
 
+def _last_nz(series: dict, key: str) -> Optional[float]:
+    """最后一个非空且非 0 的值。
+
+    TQ 对财务缺失统一填 0（field_dict 的 ``zero_is_missing``），直接把 0 当真实值
+    会把「没取到」误判成「确实为 0」：例如 FN329(ROIC) 在金融股恒为 0，
+    不跳过就会让 ``roic_adj`` 取 0 而不是回退 ROE。
+    """
+    for val in reversed(_col(series, key)):
+        if val not in (None, 0.0):
+            return val
+    return None
+
+
+#: 累计口径 → 年化系数（FN197/FN329 等按报告期累计披露）。
+_ANNUALIZE = {"0331": 4.0, "0630": 2.0, "0930": 4.0 / 3.0, "1231": 1.0}
+
+
+def _annualized_tail(series: dict, key: str, n: int = 12) -> List[float]:
+    """近 n 期累计值逐期年化后的序列（缺失/0 跳过）。
+
+    直接把 Q1/H1/9M/年报放在同一序列里取均值-标准差，等于把「披露到第几季」
+    当成质量：实测茅台 FN197 为 Q1 10.06 / H1 17.72 / 9M 23.77 / 年报 33.65，
+    未年化的 std 会凭空变大。年化后（×4/×2/×4/3/×1）才可比。
+    """
+    tags = [str(t) for t in (series.get("tag_time") or [])]
+    vals = _col(series, key)
+    out: List[float] = []
+    for tag, val in list(zip(tags, vals))[-n:]:
+        if val in (None, 0.0):
+            continue
+        factor = _ANNUALIZE.get(tag[4:8])
+        if factor is None:
+            continue
+        out.append(val * factor)
+    return out
+
+
+def _mean_std_adj(vals: List[float]) -> Optional[float]:
+    """均值 - 标准差（越稳越高）；少于 3 期不计算，避免用两点冒充稳定性。"""
+    if len(vals) < 3:
+        return None
+    return statistics.mean(vals) - statistics.pstdev(vals)
+
+
 def _tail(series: dict, key: str, n: int) -> List[float]:
     return [v for v in _col(series, key)[-n:] if v is not None]
 
@@ -129,11 +237,15 @@ def _tail_nonzero(series: dict, key: str, n: int) -> List[float]:
 
 
 def _yoy(series: dict, key: str) -> Optional[float]:
+    """同比：同一报告期位置 t 与 t-4 比较（累计口径下仍可比）。
+
+    任一端为 0 都视为缺失——TQ 填 0 的语义是「没取到」，不是「真的为 0」。
+    """
     vals = _col(series, key)
     if len(vals) < 5:
         return None
     a, b = vals[-1], vals[-5]
-    if a is None or b in (None, 0.0):
+    if a in (None, 0.0) or b in (None, 0.0):
         return None
     return (a / b - 1.0) * 100.0
 
@@ -161,8 +273,8 @@ def _annual_cagr(series: dict, key: str, years: int) -> Optional[float]:
         return None
 
 
-def _trend(series: dict, key: str, n: int) -> Optional[float]:
-    vals = _tail(series, key, n)
+def _trend_of(vals: List[float]) -> Optional[float]:
+    """序列线性斜率/均值（每期变化，%），三点起算。"""
     if len(vals) < 3:
         return None
     xs = list(range(len(vals)))
@@ -174,6 +286,10 @@ def _trend(series: dict, key: str, n: int) -> Optional[float]:
     slope = sum((x - mx) * (y - my) for x, y in zip(xs, vals)) / denom
     scale = abs(my) if abs(my) > 1e-9 else 1.0
     return slope / scale * 100.0
+
+
+def _trend(series: dict, key: str, n: int) -> Optional[float]:
+    return _trend_of(_tail(series, key, n))
 
 
 def _mean(vals: List[float]) -> Optional[float]:
@@ -227,26 +343,42 @@ def _dividend_factors(rows: list, price: Optional[float]) -> Dict[str, Any]:
             "dp3": dp3, "dp_annual": dp_annual, "dps_growth": dps_growth}
 
 
-def _build_records(db, meta, pit: Optional[dict] = None) -> List[Dict[str, Any]]:
+def _build_records(db, meta, pit: Optional[dict] = None,
+                   as_of: Optional[date] = None,
+                   gp_hist: Optional[Dict[str, dict]] = None) -> List[Dict[str, Any]]:
     """构造打分记录。
 
     ``pit`` 非空 = 历史回放时点重建（见 ``replay.py``）：财报只用截断序列，
-    K 线派生与总市值取 as_of 当日，PE/PB/一致预期/ST 标记等不可重建项留空，
-    绝不用导入日快照冒充历史值。
+    K 线派生与总市值取 as_of 当日，PE/PB/一致预期等不可重建项留空；
+    ST/退市/上市日/行业若 ``pit['state']`` 有 ≤as_of 的日快照则按快照还原，
+    没有快照的票显式标 ``state_known=False`` 而不是静默当「非 ST」。
     """
     stocks = db.query(SelectionWarehouseStock).all()
     if pit is None:
         fins = _series_map(db.query(SelectionWarehouseFin).all())
+        # 当期路径也按公告日截断：仓里若出现公告日晚于决策日的期次（补录/
+        # 预披露），直接取最后一期就是用未来数据选股。
+        cutoff = as_of or meta.as_of
+        if cutoff is not None:
+            fins = {code: truncate_series(series, cutoff)
+                    for code, series in fins.items()}
         divs = _div_map(db.query(SelectionWarehouseDividend).all())
         metrics: Dict[str, dict] = {}
         gp_map: Dict[str, dict] = {}
+        states: Dict[str, dict] = {}
     else:
         fins = pit.get("series") or {}
         divs = pit.get("dividends") or {}
         metrics = pit.get("metrics") or {}
         gp_map = pit.get("gp") or {}
+        states = pit.get("state") or {}
 
     recs: List[Dict[str, Any]] = []
+    hist_as_of = as_of or (pit or {}).get("as_of") or meta.as_of
+    if gp_hist is None:
+        gp_hist = (pit or {}).get("gp_hist")
+    if gp_hist is None:
+        gp_hist = gp_history(db, hist_as_of) if hist_as_of else {}
     for stock in stocks:
         info = _json_blob(stock.info_blob)
         if pit is None:
@@ -264,11 +396,19 @@ def _build_records(db, meta, pit: Optional[dict] = None) -> List[Dict[str, Any]]
                 if stock.max_drawdown_pct is not None else None
             is_st = (_num(info.get("IsSTGP")) or 0) != 0
             is_quit = (_num(info.get("IsQuitGP")) or 0) != 0
-            fin_periods = int(stock.fin_periods or 0)
+            # 估值/市值快照的真实行情日：宽库可能停更，落后 as_of 时必须在
+            # quality 里报出来，不能把 11-13 的价格当成 12-01 的当日值。
+            hq_date = _num(more.get("HqDate"))
+            state_known = True
+            state_as_of = meta.as_of
+            j_start_state = str(info.get("J_start") or "")
+            fin_periods = (len(series.get("tag_time") or [])
+                           or int(stock.fin_periods or 0))
             gp_yield = None
         else:
             more = {}
             go = {}
+            hq_date = None
             series = fins.get(stock.code, {})
             metric = metrics.get(stock.code) or {}
             price = _num(metric.get("close"))
@@ -281,35 +421,47 @@ def _build_records(db, meta, pit: Optional[dict] = None) -> List[Dict[str, Any]]
             ltsz = zsz
             volatility = _num(metric.get("volatility_pct"))
             drawdown = _num(metric.get("max_drawdown_pct"))
-            # ST/退市标记只有当前值，不可 PIT 重建 → 一律置否并在 quality 披露
-            is_st = False
-            is_quit = False
+            state = states.get(stock.code) or {}
+            state_known = bool(state)
+            is_st = bool(_num(state.get("is_st"))) if state_known else False
+            is_quit = bool(_num(state.get("is_quit"))) if state_known else False
+            state_as_of = state.get("as_of") if state_known else None
+            # 上市日是**不可变**事实（不会因后续事件改写），无历史状态快照时
+            # 直接用当前值不构成前视；as_of 之后上市的票会被 new_listing 挡住。
+            j_start_state = str(state.get("j_start") or info.get("J_start") or "")
             fin_periods = len(series.get("tag_time") or [])
             gp_yield = _num(gp.get("GP21"))
-        rev = _last(series, "FN319")
-        ocf = _last(series, "FN107")
-        capex = _last(series, "FN114")
-        np_last = _last(series, "FN125")
+        rev = _last_nz(series, "FN319")
+        ocf = _last_nz(series, "FN107")
+        capex = _last_nz(series, "FN114")
+        # FN125 = 分配股利、利润或偿付利息支付的现金（手册口径），不是归母净利；
+        # 作为 fcf_cover 的「现金分红」分母，含利息部分需在披露里注明。
+        dividend_cash = _last_nz(series, "FN125")
         cap_yuan = zsz * 1e8 if zsz else None
 
-        roic = _last(series, "FN329")
-        roe = _last(series, "FN197")
-        gm = _last(series, "FN202")
-        earn_qual = _last(series, "FN228")
+        gm = _last_nz(series, "FN202")
+        earn_qual = _last_nz(series, "FN228")
+        # FN170 = 经营活动现金流净额/负债合计(%)，分子是**累计**现金流：Q1 天然
+        # 只有全年 1/4，与 FN210/FN327（存量比率）直接取均值会系统性低估偿债
+        # 质量（实测茅台 FN170：Q1 19.94 → 年报 123.3）。先按报告期年化再入均值。
         solvency_vals = []
-        for key, sign in (("FN170", 1.0), ("FN210", -1.0), ("FN327", -1.0)):
-            val = _last(series, key)
+        ocf_to_debt = _annualized_tail(series, "FN170", 1)
+        if ocf_to_debt:
+            solvency_vals.append(ocf_to_debt[-1])
+        for key in ("FN210", "FN327"):
+            val = _last_nz(series, key)
             if val is not None:
-                solvency_vals.append(sign * val)
-        audit = _last(series, "FN336")
-        if pit is None:
-            payout = _last(series, "FN337")
-        else:
-            # PIT：TQ 的 FN337 在多数季报为 0（分红率只在年报口径完整），直取
-            # 「最近一期」会把正常分红的票误杀。改用 ≤T 最近年报的非零值，仍
-            # 属纯 PIT 口径（只用到 as_of 前已公告数据）。
-            payout = next((v for _tag, v in reversed(_annual(series, "FN337"))
-                           if v not in (None, 0.0)), None)
+                solvency_vals.append(-val)
+        # 审计意见 0 = 未审计（季报恒 0），不能当「最优审计」；只认最近年报点。
+        audit = None
+        for _tag, _val in reversed(_annual(series, "FN336")):
+            if _val not in (None, 0.0):
+                audit = _val
+                break
+        # FN337 股利支付率只在年报口径完整，季报 0 属未披露。直取「最近一期」
+        # 会把 95% 的正常分红股按 payout=0 误杀（实测最新期非零仅 243/5580）。
+        payout = next((v for _tag, v in reversed(_annual(series, "FN337"))
+                       if v not in (None, 0.0)), None)
         payouts = _tail_nonzero(series, "FN337", 8)
 
         fcf = None
@@ -320,7 +472,7 @@ def _build_records(db, meta, pit: Optional[dict] = None) -> List[Dict[str, Any]]
                 cfp = fcf / cap_yuan * 100.0
         elif ocf is not None and cap_yuan:
             cfp = ocf / cap_yuan * 100.0
-        fcf_cover = (fcf / np_last) if fcf is not None and np_last and np_last != 0 else None
+        fcf_cover = (fcf / dividend_cash) if fcf is not None and dividend_cash else None
 
         g_fwd = None
         g_rev = None
@@ -337,10 +489,27 @@ def _build_records(db, meta, pit: Optional[dict] = None) -> List[Dict[str, Any]]
 
         g_hist = _last(series, "FN184")
         g_hist_3y = _annual_cagr(series, "FN96", 3)
+        # 4/5 年 CAGR：字段字典已登记但目前不在任何权重里（D3 窄字段集），
+        # 只计算并留存，供版本配置与回测评估，不改现有打分。
+        g_hist_4y = _annual_cagr(series, "FN96", 4)
+        g_hist_5y = _annual_cagr(series, "FN96", 5)
         peg_hist = None
         if pe and g_hist_3y and g_hist_3y > 0:
             peg_hist = pe / g_hist_3y
         neg_peg_hist = -peg_hist if peg_hist is not None and 0 < peg_hist < 100 else None
+
+        # ROE/ROIC 都是「累计口径」，先逐期年化再取 均值-标准差；
+        # FN329 在金融股恒 0 → roic_adj 回退到 ROE（并在 quality 披露）。
+        roe_adj = _mean_std_adj(_annualized_tail(series, "FN197", 12))
+        # 近 8 期 ROE 稳定性（取负标准差，越大越稳）：金融池专用分用
+        roe_tail8 = _annualized_tail(series, "FN197", 8)
+        roe_stab8 = (-statistics.pstdev(roe_tail8)
+                     if len(roe_tail8) >= 3 else None)
+        roic_adj = _mean_std_adj(_annualized_tail(series, "FN329", 12))
+        if roic_adj is None:
+            roic_adj = roe_adj
+        roic_trend = _trend_of(_annualized_tail(series, "FN329", 12))
+        roe_trend = _trend_of(_annualized_tail(series, "FN197", 12))
 
         div = _dividend_factors(divs.get(stock.code), price)
         if gp_yield is not None and gp_yield > 0:
@@ -348,6 +517,31 @@ def _build_records(db, meta, pit: Optional[dict] = None) -> List[Dict[str, Any]]
             # 当日股价」的近似（后者在分红序列不完整时会低估）
             div["dp_annual"] = gp_yield
             div["dp3"] = gp_yield
+
+        # --- 已登记但目前不进权重的辅助量（D3 窄字段集）：只计算+留存 ---
+        hist = gp_hist.get(stock.code) or {}
+        yields = hist.get("yields") or []
+        cur_yield = gp_yield if gp_yield is not None else (
+            yields[-1] if yields else None)
+        dp_5y_pct = None
+        if cur_yield and len(yields) >= 4:
+            dp_5y_pct = sum(1 for v in yields if v <= cur_yield) / float(len(yields))
+        pledge = hist.get("pledge")
+        if pit is None:
+            shareholders = _num(info.get("J_gdrs"))
+            shares_total = _last_nz(series, "FN238") or (
+                (_num(info.get("J_zgb")) or 0.0) * 1e4 or None)
+            shares_float = _last_nz(series, "FN239") or (
+                (_num(info.get("ActiveCapital")) or 0.0) * 1e4 or None)
+        else:
+            state = states.get(stock.code) or {}
+            shareholders = _num(state.get("shareholders"))
+            shares_total = (_num(state.get("total_shares")) or 0.0) * 1e4 or None
+            shares_float = (_num(state.get("active_capital")) or 0.0) * 1e4 or None
+        # 总市值/收盘价 反推股本，与总股本互相校验（口径错会在这里露出来）
+        shares_implied = (zsz * 1e8 / price) if (zsz and price) else None
+        shares_check = ((shares_implied / shares_total - 1.0) * 100.0
+                        if shares_implied and shares_total else None)
 
         factors = {
             "ep": 1.0 / pe if pe and pe > 0 else None,
@@ -361,9 +555,10 @@ def _build_records(db, meta, pit: Optional[dict] = None) -> List[Dict[str, Any]]
             "payout": payout,
             "payout_stab": -statistics.pstdev(payouts) if len(payouts) >= 2 else None,
             "fcf_cover": fcf_cover,
-            "roic_adj": roic if roic is not None else roe,
-            "roe_adj": roe,
+            "roic_adj": roic_adj,
+            "roe_adj": roe_adj,
             "roe_yoy": _yoy(series, "FN197"),
+            "roe_stab8": roe_stab8,
             "gm": gm if gm not in (None, 0.0) else None,
             "earn_qual": earn_qual if earn_qual is not None else None,
             "solvency": _mean(solvency_vals),
@@ -373,6 +568,9 @@ def _build_records(db, meta, pit: Optional[dict] = None) -> List[Dict[str, Any]]
             "peg_fwd": peg_fwd,
             "neg_peg_fwd": neg_peg_fwd,
             "g_hist_3y": g_hist_3y,
+            "g_hist_4y": g_hist_4y,
+            "g_hist_5y": g_hist_5y,
+            "dp_5y_pct": dp_5y_pct,
             "np_yoy": _yoy(series, "FN232"),
             "rev_yoy": _yoy(series, "FN230"),
             "accel": _trend(series, "FN184", 8),
@@ -380,9 +578,7 @@ def _build_records(db, meta, pit: Optional[dict] = None) -> List[Dict[str, Any]]
             if g_hist is not None and _last(series, "FN285") is not None else None,
             "peg_hist": peg_hist,
             "neg_peg_hist": neg_peg_hist,
-            "roic_trend": (_trend(series, "FN329", 12)
-                           if _trend(series, "FN329", 12) is not None
-                           else _trend(series, "FN197", 12)),
+            "roic_trend": (roic_trend if roic_trend is not None else roe_trend),
             "volatility": volatility,
             "volatility_rev": -volatility if volatility is not None else None,
             "max_drawdown": drawdown,
@@ -395,8 +591,14 @@ def _build_records(db, meta, pit: Optional[dict] = None) -> List[Dict[str, Any]]
             if factors[key] is not None and not -100 <= factors[key] <= 300:
                 factors[key] = None
 
-        j_start = str(info.get("J_start") or "")
+        j_start = j_start_state
         l1, l2_tags, _sector_code = sector_pools.classify(stock.sector_name)
+        if pit is not None:
+            # 行业归属会随时间调整：≤as_of 的状态快照里有 l1 就用它，
+            # 否则等于用今日行业给历史票分组（前视）。
+            state_l1 = str((states.get(stock.code) or {}).get("l1") or "").strip()
+            if state_l1:
+                l1 = state_l1
         recs.append({
             "code": stock.code,
             "name": stock.name or info.get("Name") or "",
@@ -408,7 +610,20 @@ def _build_records(db, meta, pit: Optional[dict] = None) -> List[Dict[str, Any]]
             "pe": pe, "pb": pb, "ltsz": ltsz,
             "is_st": is_st,
             "is_quit": is_quit,
+            "valuation_as_of": int(hq_date) if hq_date else None,
+            "state_known": state_known,
+            "state_as_of": state_as_of.isoformat()
+            if hasattr(state_as_of, "isoformat") else state_as_of,
             "j_start": j_start,
+            # 已取未用的辅助量：随快照留存，便于回测评估与口径校验
+            "aux": {
+                "pledge_ratio": pledge,
+                "shareholders": shareholders,
+                "total_shares": shares_total,
+                "float_shares": shares_float,
+                "shares_implied": shares_implied,
+                "shares_check_pct": shares_check,
+            },
             "fin_periods": fin_periods,
             "audit": audit,
             "go_covered": bool(g_fwd is not None),
@@ -438,22 +653,35 @@ def _apply_gates(recs: List[Dict[str, Any]], as_of: date,
                  gates: Dict[str, Any],
                  pe_mode: str = DEFAULT_PE_MODE,
                  group_only: bool = False,
-                 pit: bool = False) -> Dict[str, int]:
+                 pit: bool = False,
+                 pe_mode_map: Optional[Dict[str, str]] = None,
+                 financial_exempt: bool = False) -> Dict[str, int]:
     """硬闸门。``pit=True`` 时跳过依赖导入日快照的门槛（PE/PB/流通市值），
-    因为这些字段在历史 as_of 不可重建；ST/退市标记同理不参与（见 quality）。
+    因为这些字段在历史 as_of 不可重建。ST/退市看 ``rec['state_known']``：
+    有 ≤as_of 的状态日快照就按快照执行（历史 ST 会照常剔除），没有快照的票
+    放行并在 quality 披露 ``st_state_unknown``，绝不当成「确认非 ST」。
+
+    ``financial_exempt=True``（行业池）：``is_financial`` 的成员跳过 PE/PB/
+    流通市值，与 L1 金融池同口径，被跳过计入返回值 ``financial_exempt``。
+    ``pe_mode_map`` 按轨道覆盖 PE 口径（键为 ``forward``/``historical``，
+    成长池 forward 轨用 ``loss_discount``）。
     """
     max_pe = float(gates.get("max_pe", MAX_PE))
     min_mv = float(gates.get("min_float_mv", MIN_FLOAT_MV))
     if pe_mode not in PE_MODES:
         raise EngineError("未知 PE 口径：%r" % pe_mode)
+    for mode in (pe_mode_map or {}).values():
+        if mode not in PE_MODES:
+            raise EngineError("未知 PE 口径：%r" % mode)
     drops: Dict[str, int] = {}
+    exempt = 0
 
     def drop(rec, reason: str) -> None:
         rec["gate"] = reason
         drops[reason] = drops.get(reason, 0) + 1
 
     for rec in recs:
-        if not pit:
+        if not pit or rec.get("state_known"):
             if rec["is_st"]:
                 drop(rec, "st")
                 continue
@@ -472,19 +700,26 @@ def _apply_gates(recs: List[Dict[str, Any]], as_of: date,
         if group_only:
             # 金融地产第一阶段只分组：不套估值/财务门槛，避免把成员挡掉
             continue
-        if not pit:
+        if financial_exempt and rec["is_financial"]:
+            # 行业池里的金融成员与 L1 金融池同口径：不套 PE/PB/流通市值
+            rec["financial_exempt"] = True
+            exempt += 1
+        elif not pit:
+            # 轨道级 PE 口径：成长池 forward 轨放宽亏损，historical 轨仍 strict
+            track_key = "forward" if rec.get("go_covered") else "historical"
+            mode = (pe_mode_map or {}).get(track_key, pe_mode)
             if rec["pe"] is None:
-                if pe_mode != "loss_allowed":
+                if mode != "loss_allowed":
                     drop(rec, "pe_missing")
                     continue
             elif rec["pe"] > max_pe:
                 drop(rec, "pe_out_of_range")
                 continue
             elif rec["pe"] <= 0:
-                if pe_mode == "strict":
+                if mode == "strict":
                     drop(rec, "pe_out_of_range")
                     continue
-                if pe_mode == "loss_discount":
+                if mode == "loss_discount":
                     # 亏损股降权：放行但记折扣，打分后乘到综合得分上
                     rec["pe_discount"], rec["pe_discount_band"] = _loss_discount(rec["pe"])
                 # loss_allowed：放行且不打折
@@ -499,6 +734,8 @@ def _apply_gates(recs: List[Dict[str, Any]], as_of: date,
             continue
         if rec["audit"] is not None and rec["audit"] >= 3:
             drop(rec, "audit_nonstandard")
+    if exempt:
+        drops["financial_exempt"] = exempt
     return drops
 
 
@@ -655,6 +892,61 @@ def _renorm_weights(weights: Optional[Dict[str, float]],
     return {k: round(v / total, 6) for k, v in kept.items()}, dropped
 
 
+def _dividend_fallback_ok(factors: Dict[str, Any],
+                          gates: Dict[str, Any]) -> bool:
+    """payout 缺失时的替代口径：近三年至少分红一次 + div_streak 达标 + 当期有股息。
+
+    payout（FN337）只在年报点有效、全市场非空仅约 4%，缺失本身是数据缺陷而
+    不是「不分红」的证据，所以缺失不硬剔除，但必须能用分红事件侧证。
+    """
+    streak = factors.get("div_streak") or 0
+    return (streak >= 1
+            and streak >= gates.get("min_div_streak", 3)
+            and (factors.get("dp3") or 0) > 0)
+
+
+def _score_financial(items: List[Dict[str, Any]],
+                     weights: Dict[str, float]) -> None:
+    """金融地产池内专用分：池内百分位加权（缺失给中性 0.5）。
+
+    默认口径 ``{bp: .4, roe_stab8: .35, dp_annual: .25}``——BP(=1/PB) 越高越
+    便宜、ROE 近 8 期标准差越小越稳、股息率越高越好。该分只用于池内排序与
+    展示，**不接组合权重**，也不进入四风格池。
+    """
+    if not items or not weights:
+        return
+    total_w = sum(float(w) for w in weights.values() if float(w) > 0)
+    if total_w <= 0:
+        return
+    for key in weights:
+        vals = sorted(float(r["factors"][key]) for r in items
+                      if r["factors"].get(key) is not None)
+        n = len(vals)
+        if n < 2:
+            continue
+        for rec in items:
+            val = rec["factors"].get(key)
+            if val is None:
+                rec["pct"][key] = NEUTRAL_PCT
+            else:
+                below = sum(1 for v in vals if v <= float(val))
+                rec["pct"][key] = (below - 0.5) / n
+    for rec in items:
+        score = 0.0
+        covered = 0.0
+        for key, weight in weights.items():
+            w = float(weight)
+            if w <= 0:
+                continue
+            score += w * rec["pct"].get(key, NEUTRAL_PCT)
+            if rec["factors"].get(key) is not None:
+                covered += w
+        rec["score"] = round(score, 6)
+        rec["coverage"] = round(covered / total_w, 4)
+        rec["score_status"] = "financial_score"
+        rec["weights_used"] = {k: float(v) for k, v in weights.items()}
+
+
 def _rank_select(recs: List[Dict[str, Any]], pool: str, spec: dict,
                  as_of: date) -> Dict[str, Any]:
     weights = spec["weights"]
@@ -676,7 +968,15 @@ def _rank_select(recs: List[Dict[str, Any]], pool: str, spec: dict,
                 reason = "div_streak_short"
             elif not f.get("dp3") or f["dp3"] <= 0:
                 reason = "no_dividend"
-            elif f.get("payout") is not None and not 0 < f["payout"] <= gates.get("max_payout", 100):
+            elif f.get("payout") is None:
+                # payout 全市场覆盖极低（年报点才有效）：缺失不硬剔除，走替代口径
+                # 「近三年至少分红一次 + div_streak 达标」，通过则保留并标记
+                # payout_missing（数据缺陷另记，不进闸门）。
+                if not _dividend_fallback_ok(f, gates):
+                    reason = "payout_missing_no_div"
+                else:
+                    rec["payout_missing"] = True
+            elif not 0 < f["payout"] <= gates.get("max_payout", 100):
                 reason = "payout_out_of_range"
             elif f.get("fcf_cover") is not None and f["fcf_cover"] < gates.get("min_fcf_cover", 1.0):
                 reason = "fcf_cover_low"
@@ -732,15 +1032,40 @@ def _rank_select(recs: List[Dict[str, Any]], pool: str, spec: dict,
     stats["eligible"] = len(eligible)
     selected: List[Dict[str, Any]] = []
     if pool == "growth" and track == "both":
+        # 双轨统一总量：轨内先按配额截断，再把空轨的余额让给另一轨
+        # （历史 as_of 没有 GO 一致预期 → forward 轨恒空，若不回补总量会缩水到 40）
+        total = int(spec.get("top_n_total") or top_n)
+        quota = spec.get("track_quota") or {"forward": 0.6, "historical": 0.4}
+        n_fwd = int(round(total * float(quota.get("forward", 0.6))))
+        n_fwd = min(max(n_fwd, 0), total)
+        picks = {"forward": n_fwd, "historical": total - n_fwd}
+        buckets: Dict[str, List[Dict[str, Any]]] = {}
         for tr in ("forward", "historical"):
             bucket = [r for r in eligible if r["track"] == tr]
             bucket.sort(key=lambda r: (-(r["score"] or 0), r["code"]))
-            stats["tracks"][tr] = {"eligible": len(bucket),
-                                   "selected": min(top_n, len(bucket))}
-            selected.extend(bucket[:top_n])
+            buckets[tr] = bucket
+        takes = {tr: buckets[tr][:picks[tr]] for tr in buckets}
+        shortfall = total - sum(len(v) for v in takes.values())
+        if shortfall > 0:
+            order = sorted(buckets,
+                           key=lambda tr: len(buckets[tr]) - len(takes[tr]),
+                           reverse=True)
+            for tr in order:
+                extra = buckets[tr][len(takes[tr]):]
+                if not extra or shortfall <= 0:
+                    continue
+                add = min(shortfall, len(extra))
+                takes[tr].extend(extra[:add])
+                shortfall -= add
+        for tr in ("forward", "historical"):
+            stats["tracks"][tr] = {"eligible": len(buckets[tr]),
+                                   "quota": picks[tr],
+                                   "selected": len(takes[tr])}
+            selected.extend(takes[tr])
         selected.sort(key=lambda r: (-(r["score"] or 0), r["code"]))
         for idx, rec in enumerate(selected, start=1):
             rec["rank"] = idx
+        stats["top_n_total"] = total
     else:
         eligible.sort(key=lambda r: (-(r["score"] or 0), r["code"]))
         for idx, rec in enumerate(eligible[:top_n], start=1):
@@ -750,6 +1075,11 @@ def _rank_select(recs: List[Dict[str, Any]], pool: str, spec: dict,
             "eligible": len(eligible), "selected": len(selected)}
     stats["selected"] = len(selected)
     stats["capped"] = len(eligible) > len(selected)
+    stats["truncated"] = len(eligible) > len(selected)
+    # payout 缺失但走替代口径保留的票数（数据缺陷跟踪，不进闸门）
+    stats["payout_missing"] = sum(1 for r in selected if r.get("payout_missing"))
+    stats["payout_missing_eligible"] = sum(
+        1 for r in eligible if r.get("payout_missing"))
     return stats
 
 
@@ -773,20 +1103,22 @@ def _rank_select_industry(recs: List[Dict[str, Any]], pool: str, spec: dict,
                           ) -> Dict[str, Any]:
     """行业池排序：L1 主池按自身权重；L2 标签池按个股所属 L1 权重。
 
-    金融地产（L1 与 L2 内的成员）只分组不打分：``score`` 保持 None，
-    不写 0.5 之类占位值。
+    金融地产只做分组 + **池内专用分**（``financial_score``：PB 反向 / ROE 近 8
+    期稳定性 / 股息率），该分只用于池内排序与展示，不接组合权重。
+    所有行业池一律按 ``top_n`` 截断（``stats.truncated`` 标出是否截断）。
     """
     pool_def = sector_pools.get_pool(pool)
     group_only = bool(spec.get("group_only") or pool_def.get("group_only"))
     cross = bool(spec.get("cross_pool") or pool_def.get("cross_pool"))
     top_n = int(spec.get("top_n", pool_def.get("top_n", 200)))
-    no_truncate = bool(spec.get("no_truncate") or pool_def.get("no_truncate"))
     track = pool_def.get("track")
     weights = spec.get("weights") or {}
     weights_hist = spec.get("weights_hist") or {}
+    extra_gates = spec.get("extra_gates") or pool_def.get("extra_gates") or {}
     stats: Dict[str, Any] = {"pool_key": pool, "eligible": 0, "selected": 0,
                              "tracks": {}, "group_only": group_only,
-                             "cross_pool": cross}
+                             "cross_pool": cross,
+                             "extra_gates": dict(extra_gates)}
 
     eligible: List[Dict[str, Any]] = []
     for rec in recs:
@@ -798,6 +1130,17 @@ def _rank_select_industry(recs: List[Dict[str, Any]], pool: str, spec: dict,
             rec["score_status"] = "group_only"
             rec["track"] = None
             eligible.append(rec)
+            continue
+        f = rec["factors"]
+        # 池级附加闸门（公用事业：分红连续年数 + 支付率区间；不做 fcf_cover 硬闸）
+        min_streak = extra_gates.get("min_div_streak")
+        max_payout = extra_gates.get("max_payout")
+        if min_streak is not None and (f.get("div_streak") or 0) < min_streak:
+            rec["exclude_reason"] = "div_streak_short"
+            continue
+        if (max_payout is not None and f.get("payout") is not None
+                and not 0 < f["payout"] <= max_payout):
+            rec["exclude_reason"] = "payout_out_of_range"
             continue
         use = weights
         if cross:
@@ -839,21 +1182,28 @@ def _rank_select_industry(recs: List[Dict[str, Any]], pool: str, spec: dict,
 
     stats["eligible"] = len(eligible)
     if group_only:
-        eligible.sort(key=lambda r: r["code"])
-        take = eligible
+        fs_weights = (spec.get("financial_score") or pool_def.get("financial_score")
+                      or {})
+        _score_financial(eligible, fs_weights)
+        stats["financial_score"] = dict(fs_weights)
+        eligible.sort(key=lambda r: (r.get("score") is None,
+                                     -(r["score"] or 0), r["code"]))
+        take = eligible[:top_n]
     elif cross:
         # 跨 L1 的分值不可直接比较：先按 L1 分组，再组内按分排序；
         # 无分值（金融地产）排在有分值成员之后
         eligible.sort(key=lambda r: (r.get("score") is None, r.get("l1") or "",
                                      -(r["score"] or 0), r["code"]))
-        take = eligible if no_truncate else eligible[:top_n]
+        take = eligible[:top_n]
     else:
         eligible.sort(key=lambda r: (-(r["score"] or 0), r["code"]))
-        take = eligible if no_truncate else eligible[:top_n]
+        take = eligible[:top_n]
     for idx, rec in enumerate(take, start=1):
         rec["rank"] = idx
     stats["selected"] = len(take)
     stats["capped"] = len(eligible) > len(take)
+    stats["truncated"] = len(eligible) > len(take)
+    stats["top_n"] = top_n
     breakdown: Dict[str, int] = {}
     for rec in take:
         key = rec.get("l1") or "未分类"
@@ -883,16 +1233,21 @@ def _row_payload(rec: Dict[str, Any]) -> Dict[str, Any]:
         "pe_discount": rec.get("pe_discount"),
         "pe_discount_band": rec.get("pe_discount_band"),
         "score_undiscounted": rec.get("score_undiscounted"),
+        "payout_missing": bool(rec.get("payout_missing")),
+        # 已获取但未进权重的辅助量（质押/股东户数/股本校验），供按票追溯
+        "aux": rec.get("aux") or {},
     }
 
 
 def compute(db, spec: dict, as_of: Optional[date] = None,
-            replay_ctx: Optional[dict] = None) -> Dict[str, Any]:
+            replay_ctx: Optional[dict] = None,
+            include_dropped: bool = False) -> Dict[str, Any]:
     """计算一个方案的选股结果，返回 {as_of, pool_key, stats, quality, rows}。
 
     ``as_of`` 早于导入仓快照日时走 PIT 回放（``replay.py`` 重建），不读导入日
     估值/一致预期快照；``replay_ctx`` 可复用同一 as_of 的重建结果，避免逐方案
-    重复全表扫描。
+    重复全表扫描。``include_dropped=True`` 时额外返回 ``dropped``（每条被剔除
+    记录 + 原因），供快照按日落库后按票查询排除原因。
     """
     meta = warehouse_meta(db)
     if meta is None:
@@ -921,7 +1276,8 @@ def compute(db, spec: dict, as_of: Optional[date] = None,
     if pit_mode:
         recs = replay_mod.copy_records(replay_ctx)
     else:
-        recs = _build_records(db, meta)
+        recs = _build_records(db, meta, as_of=as_of,
+                              gp_hist=gp_history(db, as_of))
     universe_total = len(recs)
     membership_used = None
     if industry:
@@ -937,8 +1293,15 @@ def compute(db, spec: dict, as_of: Optional[date] = None,
                               % (pool_def["label"], as_of.isoformat()))
     gates = spec.get("gates") or {}
     pe_mode = spec.get("pe_mode") or DEFAULT_PE_MODE
+    pe_mode_map: Dict[str, str] = {}
+    if pool == "growth" and spec.get("pe_mode_forward"):
+        # 只给成长池 forward 轨放宽亏损，historical 轨与其它池保持 strict
+        pe_mode_map["forward"] = spec["pe_mode_forward"]
     drops = _apply_gates(recs, as_of, gates, pe_mode=pe_mode,
-                         group_only=group_only, pit=pit_mode)
+                         group_only=group_only, pit=pit_mode,
+                         pe_mode_map=pe_mode_map,
+                         financial_exempt=industry)
+    financial_exempt = int(drops.pop("financial_exempt", 0))
 
     weights = spec.get("weights") or {}
     keys = set(weights) | set(spec.get("weights_hist") or {})
@@ -950,8 +1313,9 @@ def compute(db, spec: dict, as_of: Optional[date] = None,
         keys |= set(pool_def.get("weights") or {})
         keys |= set(pool_def.get("weights_hist") or {})
         if group_only:
-            # 只分组不打分：仅展示字段，不参与权重
-            keys |= {"ep", "bp", "dp_annual", "roe_adj", "div_streak"}
+            # 只分组：展示字段 + 金融池专用分所需字段（不参与组合权重）
+            keys |= {"ep", "bp", "dp_annual", "roe_adj", "div_streak",
+                     "roe_stab8", "pe"}
     dropped_factors: List[str] = []
     renormalized: Dict[str, Any] = {}
     l1_map: Optional[Dict[str, Tuple[dict, dict]]] = None
@@ -1021,6 +1385,8 @@ def compute(db, spec: dict, as_of: Optional[date] = None,
         "top_n": int(spec.get("top_n", 100)),
         "track_mode": spec.get("track", "both") if pool == "growth" else None,
         "pe_mode": pe_mode,
+        "pe_mode_by_track": (dict(pe_mode_map) if pe_mode_map else {}),
+        "financial_exempt": financial_exempt,
         "pit_mode": pit_mode,
         "factors_dropped": dropped_factors,
         "loss_candidates": sum(1 for r in recs if r.get("pe_discount")),
@@ -1040,8 +1406,8 @@ def compute(db, spec: dict, as_of: Optional[date] = None,
             "label": pool_def["label"],
             "kind": "l2" if pool_def.get("cross_pool") else "l1",
             "group_only": group_only,
-            "no_truncate": bool(spec.get("no_truncate")
-                                or pool_def.get("no_truncate")),
+            "no_truncate": False,
+            "truncated": bool(stats.get("truncated")),
             "member_count": len(recs),
             "universe_total": universe_total,
         }
@@ -1076,14 +1442,54 @@ def compute(db, spec: dict, as_of: Optional[date] = None,
         rows.append(payload)
     dropped = [r for r in recs if r["gate"] is not None
                or r.get("exclude_reason")]
+    dropped_rows: List[Dict[str, Any]] = []
+    if include_dropped:
+        for rec in dropped:
+            dropped_rows.append({
+                "code": rec["code"], "name": rec.get("name"),
+                "sector": rec.get("sector"), "l1": rec.get("l1"),
+                "gate": rec.get("gate"),
+                "exclude_reason": rec.get("exclude_reason") or rec.get("gate"),
+            })
+    if include_dropped:
+        # 全量留痕：过了闸门但既没入选、也没进近邻展示（超出 2×top_n）的票
+        # 同样落一条 not_in_top_n，保证 rows_total == universe/member_count。
+        seen = {r["code"] for r in rows}
+        seen.update(r["code"] for r in dropped_rows)
+        for rec in recs:
+            if rec["code"] in seen:
+                continue
+            dropped_rows.append({
+                "code": rec["code"], "name": rec.get("name"),
+                "sector": rec.get("sector"), "l1": rec.get("l1"),
+                "gate": None, "exclude_reason": "not_in_top_n",
+            })
     stats["rows_kept"] = len(rows)
-    stats["rows_dropped_detail_omitted"] = len(dropped)
+    stats["rows_dropped_detail_omitted"] = 0 if include_dropped else len(dropped)
+    stats["rows_dropped_detail"] = len(dropped_rows)
+    stats["rows_total"] = len(rows) + len(dropped_rows)
 
     fields = sorted(keys)
     quality = {
         "field_set_version": FIELD_SET_VERSION,
         "field_fingerprint": field_set_fingerprint(fields),
         "fields": fields,
+        "gates": {
+            "thresholds": {
+                "max_pe": float(gates.get("max_pe", MAX_PE)),
+                "min_float_mv": float(gates.get("min_float_mv", MIN_FLOAT_MV)),
+                "min_fin_periods": MIN_FIN_PERIODS,
+                "new_listing_days": 365,
+                "min_div_streak": gates.get("min_div_streak", 3),
+                "max_payout": gates.get("max_payout", 100.0),
+                "min_fcf_cover": gates.get("min_fcf_cover", 1.0),
+                "max_roic_trend_drop": gates.get("max_roic_trend_drop", -5.0),
+            },
+            "drops": dict(drops),
+            "financial_exempt": financial_exempt,
+            "note": ("默认闸门可用版本参数 gates / extra_gates 覆盖；drops 为本次"
+                     "被挡只数（universe_total=%d）" % universe_total),
+        },
         "warehouse_as_of": meta.as_of.isoformat(),
         "warehouse_imported_at": meta.imported_at.isoformat(timespec="seconds")
         if meta.imported_at else None,
@@ -1112,6 +1518,21 @@ def compute(db, spec: dict, as_of: Optional[date] = None,
         "notes": json.loads(meta.counts_json).get("notes", [])
         if meta.counts_json else [],
     }
+    val_dates = sorted({str(r["valuation_as_of"]) for r in recs
+                        if r.get("valuation_as_of")})
+    if val_dates:
+        quality["valuation_as_of"] = val_dates[-1]
+        try:
+            lag = (as_of - date(int(val_dates[-1][:4]), int(val_dates[-1][4:6]),
+                                int(val_dates[-1][6:8]))).days
+            quality["valuation_stale_days"] = lag
+            if lag > 3:
+                quality.setdefault("warnings", []).append(
+                    "估值/市值快照停在 %s（落后 as_of %d 天）：PE/PB/市值类因子"
+                    "与硬门槛用的是该日值，不是决策日值"
+                    % (val_dates[-1], lag))
+        except (ValueError, TypeError):
+            pass
     if pit_mode:
         ctx_quality = replay_ctx.get("quality") or {}
         quality.update({
@@ -1123,7 +1544,15 @@ def compute(db, spec: dict, as_of: Optional[date] = None,
                              "未上市票由 new_listing 闸门剔除"),
             "pit_unavailable": ctx_quality.get("pit_unavailable") or [],
             "pit": ctx_quality,
-            "gates_skipped": ["st", "quit", "pe_missing", "pe_out_of_range",
+            "state_restore": {
+                "known": sum(1 for r in recs if r.get("state_known")),
+                "unknown": sum(1 for r in recs if not r.get("state_known")),
+                "rule": ("ST/退市/行业分组按 ≤as_of 最近一期 selection_wh_state 日快照还原；"
+                         "无快照的票放行且在此计数，不当「确认非 ST」；"
+                         "上市日为不可变事实，取当前值不影响时点正确性"),
+                "as_of": as_of.isoformat(),
+            },
+            "gates_skipped": ["pe_missing", "pe_out_of_range",
                               "pb_invalid", "float_mv_low"],
             "factors_dropped": dropped_factors,
             "weights_renormalized": renormalized,
@@ -1154,4 +1583,4 @@ def compute(db, spec: dict, as_of: Optional[date] = None,
                 "金融地产第一阶段只分组不打分：综合分留空，不用 0.5 等占位值冒充；"
                 "不套估值/财务门槛")
     return {"as_of": as_of, "pool_key": pool, "stats": stats,
-            "quality": quality, "rows": rows}
+            "quality": quality, "rows": rows, "dropped": dropped_rows}

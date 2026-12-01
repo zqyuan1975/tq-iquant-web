@@ -34,6 +34,8 @@ from core.selection import wide_store as store
 
 DEFAULT_DAILY_START = date(2023, 12, 1)
 DEFAULT_MODE = "incremental"
+#: 财报增量刷新默认星期（0=周一）：周一/周四各一次，覆盖披露季的密集更新。
+DEFAULT_FIN_REFRESH_WEEKDAYS = (0, 3)
 STATE_FILE_NAME = "selection_wide_build_state.json"
 LOG_FILE_NAME = "selection_wide_build.log"
 SOURCE_PATH = "builtin:selection-wide-build"
@@ -95,6 +97,36 @@ def resolve_as_of(tq, explicit: Optional[date] = None) -> date:
         return today
     parsed = sorted(d for d in (sources.to_date(x) for x in days) if d and d <= today)
     return parsed[-1] if parsed else today
+
+
+def _valid_day(value: Any) -> bool:
+    text = str(value or "").strip()
+    return len(text) == 8 and text.isdigit()
+
+
+def fin_needs_refresh(tag: Any, announce: Any, expected: str) -> bool:
+    """该票财报是否需要重拉：报告期/公告期缺失，或报告期落后于应披露期。"""
+    return (not _valid_day(tag)) or (not _valid_day(announce)) or str(tag) < expected
+
+
+def expected_fin_tag(as_of: date) -> str:
+    """按法定披露期限推算「此刻应已披露的最新报告期」（YYYYMMDD）。
+
+    年报与一季报 4-30、半年报 8-31、三季报 10-31。窗口从披露季开始算：
+    2-4 月按上年年报推进，5-6 月按一季报，7-9 月按半年报，10-12 月按三季报，
+    1 月仍按上年三季报（年报尚未进入披露期）。库里报告期落后于此值即视为
+    待刷新，等价于「按披露节奏增量拉取 + 失败重试」。
+    """
+    year, month = as_of.year, as_of.month
+    if month >= 10:
+        return "%d0930" % year
+    if month >= 7:
+        return "%d0630" % year
+    if month >= 5:
+        return "%d0331" % year
+    if month >= 2:
+        return "%d1231" % (year - 1)
+    return "%d0930" % (year - 1)
 
 
 def state_path() -> Path:
@@ -183,8 +215,15 @@ def run_build(*, mode: str = DEFAULT_MODE,
               session_factory: Optional[Callable[[], Session]] = None,
               tq: Any = None,
               trigger: str = "manual",
-              slot: Optional[str] = None) -> Dict[str, Any]:
-    """执行一次构建；返回结构化结果（不抛业务异常，P2 阻塞也返回状态）。"""
+              slot: Optional[str] = None,
+              refresh_profiles: Optional[bool] = None,
+              refresh_fin: Optional[bool] = None) -> Dict[str, Any]:
+    """执行一次构建；返回结构化结果（不抛业务异常，P2 阻塞也返回状态）。
+
+    ``refresh_profiles`` / ``refresh_fin`` 为 None 时按配置与触发方式决定：
+    估值默认每日刷新；财报只在调度触发且当天命中 ``fin_refresh_weekdays``
+    时刷新，手工/API 触发一律刷新（人工要求就是要最新）。
+    """
     if mode not in ("incremental", "full"):
         raise ValueError("mode 只能是 incremental 或 full")
     from core.db import SessionLocal
@@ -195,6 +234,14 @@ def run_build(*, mode: str = DEFAULT_MODE,
     client = tq or TQData()
     now = datetime.now()
     run_id = run_id or today_run_id()
+    settings = build_settings()
+    if refresh_profiles is None:
+        refresh_profiles = settings["refresh_profiles_daily"]
+    if refresh_fin is None:
+        refresh_fin = settings["fin_refresh_enabled"]
+        if trigger == "scheduled":
+            refresh_fin = (refresh_fin
+                           and now.weekday() in settings["fin_refresh_weekdays"])
     as_of = resolve_as_of(client, as_of)
     start_day = daily_start or DEFAULT_DAILY_START
     db = factory()
@@ -242,7 +289,16 @@ def run_build(*, mode: str = DEFAULT_MODE,
 
             def phase_profile() -> Dict[str, Any]:
                 have = set() if mode == "full" else store.existing_codes(db)
-                slots = _slot_batches(universe, lambda c: c not in have, "profile")
+                flags = store.financial_map(db)
+                if mode == "full" or refresh_profiles:
+                    # 估值/市值是当日快照：只补缺失票会让 PE/PB 停在首建日
+                    # （实测 more_blob.HqDate 5581/5584 停在 20261113）。
+                    def need(code: str) -> bool:
+                        return True
+                else:
+                    def need(code: str) -> bool:
+                        return code not in have
+                slots = _slot_batches(universe, need, "profile")
                 if slots:
                     store.plan_batches(
                         db, run_id=run_id, mode=mode, phase="profile",
@@ -264,6 +320,8 @@ def run_build(*, mode: str = DEFAULT_MODE,
                             "more": item.get("more"),
                             "info": item.get("info"),
                             "gp": gp.get(code),
+                            # 回填既有金融标记，否则冲突更新会把它覆盖成 False
+                            "is_financial": flags.get(code, False),
                         })
                     store.upsert_stocks(db, rows)
                     store.record_progress(
@@ -276,8 +334,20 @@ def run_build(*, mode: str = DEFAULT_MODE,
                 return {"batches": len(slots), "rows": fetched}
 
             def phase_fin() -> Dict[str, Any]:
-                have = set() if mode == "full" else store.fin_codes(db)
-                slots = _slot_batches(universe, lambda c: c not in have, "fin")
+                marks = store.fin_marks(db)
+                have = set(marks)
+                expected = expected_fin_tag(as_of)
+
+                def need(code: str) -> bool:
+                    if mode == "full" or code not in have:
+                        return True
+                    if not refresh_fin:
+                        return False
+                    tag, announce = marks.get(code, (None, None))
+                    # 报告期/公告期缺失或落后于法定披露期限 → 重拉（失败自动重试）
+                    return fin_needs_refresh(tag, announce, expected)
+
+                slots = _slot_batches(universe, need, "fin")
                 if slots:
                     store.plan_batches(
                         db, run_id=run_id, mode=mode, phase="fin",
@@ -301,7 +371,8 @@ def run_build(*, mode: str = DEFAULT_MODE,
                         payload={"codes": len(batch), "rows": len(rows)})
                     db.commit()
                     fetched += len(rows)
-                return {"batches": len(slots), "rows": fetched}
+                return {"batches": len(slots), "rows": fetched,
+                        "expected_tag": expected}
 
             def phase_dividend() -> Dict[str, Any]:
                 have = set() if mode == "full" else store.dividend_codes(db)
@@ -408,7 +479,24 @@ def run_build(*, mode: str = DEFAULT_MODE,
 
         def phase_publish() -> Dict[str, Any]:
             metrics = store.recompute_metrics(db, as_of)
+            # ST/退市/上市日/股东数/股本/行业只有当前值：按日累积成状态快照，
+            # 回放才能按 ≤as_of 还原（早于首期没有状态，引擎会显式披露）。
+            state_rows = store.snapshot_state(db, as_of)
             counts = store.table_counts(db)
+            counts["state_rows"] = state_rows
+            fin = store.fin_bounds(db)
+            previous = store.meta_row(db)
+            try:
+                prev_counts = json.loads(previous.counts_json or "{}") \
+                    if previous is not None else {}
+            except ValueError:
+                prev_counts = {}
+            # 财报推进到新报告期 → 旧选股结果已过时，标记需重算（不强跑，避免
+            # 后台重算与实盘取数抢 P2 通道）。
+            counts["fin_max_tag"] = fin["max_tag"]
+            counts["fin_codes_without_tag"] = fin["codes_without_tag"]
+            counts["needs_recalc"] = bool(
+                fin["max_tag"] and fin["max_tag"] != prev_counts.get("fin_max_tag"))
             store.publish_meta(db, as_of=as_of, source_path=SOURCE_PATH,
                                counts=counts)
             store.record_progress(
@@ -520,11 +608,24 @@ def build_settings(cfg: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
             return int(hour) * 60 + int(minute)
 
     slots = raw.get("retry_slots") or ["15:45", "16:15", "16:45"]
+    weekdays = raw.get("fin_refresh_weekdays")
+    if weekdays is None:
+        weekdays = DEFAULT_FIN_REFRESH_WEEKDAYS
+    try:
+        weekdays = sorted({int(d) % 7 for d in weekdays})
+    except (TypeError, ValueError):
+        weekdays = list(DEFAULT_FIN_REFRESH_WEEKDAYS)
     return {
         "enabled": bool(raw.get("enabled", False)),
         "daily_at_hm": _hm(raw.get("daily_at"), "15:30"),
         "retry_hm": sorted({_hm(v, "15:45") for v in slots}),
         "daily_start": str(raw.get("daily_start") or DEFAULT_DAILY_START),
+        # 估值/市值是当日快照（PE/PB 随价格变），必须每日刷新；默认开。
+        "refresh_profiles_daily": bool(raw.get("refresh_profiles_daily", True)),
+        # 财报按披露节奏增量刷新（见 expected_fin_tag），默认开；
+        # 调度只在指定星期几跑财报刷新，避免每天重拉 5584 只全序列。
+        "fin_refresh_enabled": bool(raw.get("fin_refresh_enabled", True)),
+        "fin_refresh_weekdays": weekdays,
     }
 
 
@@ -619,6 +720,34 @@ class SelectionWideBuildScheduler:
             result = run_build(
                 mode="incremental", run_id=run_id, trigger="scheduled",
                 slot=slot_text)
+            if (result or {}).get("status") == "succeeded":
+                # 构建成功后按日落选股快照（只读本地仓，不占 TQ 通道）。
+                # 失败只记在 result 里，绝不回滚已发布的宽库快照。
+                result["selection"] = self.deliver_selection(
+                    (result or {}).get("as_of"))
             return result
         finally:
             release_build()
+
+    def deliver_selection(self, as_of_text: Optional[str]) -> Dict[str, Any]:
+        """按日交付选股（运行→冻结→版本池→序列池），供回测按日期取成分。"""
+        from core.services import selection_run_service
+
+        db = self._session_factory()
+        try:
+            as_of = None
+            if as_of_text:
+                as_of = datetime.strptime(str(as_of_text)[:10], "%Y-%m-%d").date()
+            out = selection_run_service.deliver(db, as_of=as_of)
+            return {"as_of": out.get("as_of"),
+                    "delivered": len(out.get("delivered") or []),
+                    "skipped": len(out.get("skipped") or [])}
+        except Exception as exc:  # noqa: BLE001 — 选股失败不影响宽库发布
+            logger.warning("构建后选股交付失败：%s", exc)
+            try:
+                db.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            return {"error": "%s: %s" % (type(exc).__name__, str(exc)[:300])}
+        finally:
+            db.close()

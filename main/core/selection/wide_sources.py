@@ -32,6 +32,10 @@ from core.selection.warehouse import REQUIRED_FN
 
 #: more_info 里允许进入宽库的列（均已在 field_dict 登记）。
 MORE_INFO_FIELDS: tuple = ("StaticPE_TTM", "PB_MRQ", "Zsz", "Ltsz", "HqDate")
+#: stock_info 需要的列：ST/退市/上市日三闸的判据，加上股本与股东户数。
+#: 只取 Name 会让新票的 ST/退市/次新闸全部失效（实测 3 只新票 info 只有 Name）。
+INFO_FIELDS: tuple = ("Name", "IsSTGP", "IsQuitGP", "J_start", "J_gdrs",
+                      "J_zgb", "ActiveCapital", "HSStockKind")
 #: 逐日指标里允许进入宽库的列。
 GP_FIELDS: tuple = ("GP16",)
 #: 日线字段（回放/派生指标）。
@@ -90,6 +94,12 @@ def _day(value: Any) -> str:
     return day.strftime("%Y%m%d") if day else ""
 
 
+def _is_day(value: Any) -> bool:
+    """是否为合法的 YYYYMMDD 文本（拒绝 "nan"/"None"/空串）。"""
+    text = str(value or "").strip()
+    return len(text) == 8 and text.isdigit()
+
+
 def registered_columns(source: str) -> set:
     """field_dict 中某来源已登记的原始列名；口径层只允许这些列。"""
     return {
@@ -126,12 +136,13 @@ def fetch_profiles(tq, codes: Sequence[str]) -> List[Dict[str, Any]]:
     if not codes:
         return []
     more = tq.get_more_info_batch(list(codes), list(MORE_INFO_FIELDS)) or {}
-    info = tq.get_stock_info_batch(list(codes), ["Name"]) or {}
+    info = tq.get_stock_info_batch(list(codes), list(INFO_FIELDS)) or {}
     out: List[Dict[str, Any]] = []
     for code in codes:
         m_raw = more.get(code) or {}
         i_raw = info.get(code) or {}
         more_vals = _filter_payload(m_raw, MORE_INFO_FIELDS)
+        info_vals = _filter_payload(i_raw, INFO_FIELDS)
         name = None
         for key in ("Name", "name"):
             if i_raw.get(key):
@@ -142,11 +153,13 @@ def fetch_profiles(tq, codes: Sequence[str]) -> List[Dict[str, Any]]:
                 if m_raw.get(key):
                     name = str(m_raw[key]).strip()
                     break
+        if name:
+            info_vals["Name"] = name
         out.append({
             "code": code,
             "name": name,
             "more": more_vals,
-            "info": {"Name": name} if name else {},
+            "info": info_vals,
         })
     return out
 
@@ -179,7 +192,10 @@ def fetch_financials(tq, codes: Sequence[str],
         for _, row in part.iterrows():
             tag = str(row.get("tag_time") or "").strip()
             announce = str(row.get("announce_time") or "").strip()
-            if not tag or not announce:
+            # TQ 对缺报告期的行返回 NaN，``str(nan).strip()`` 会得到字符串 "nan"，
+            # 直接落库会让 last_tag_time 变成 "nan"（实测 4 只新票），必须按
+            # 「8 位数字」硬校验，而不是只判空。
+            if not _is_day(tag) or not _is_day(announce):
                 continue
             series["tag_time"].append(tag)
             series["announce_time"].append(announce)

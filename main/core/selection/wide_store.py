@@ -3,7 +3,7 @@
 
 职责边界：
 
-* **只写**：``selection_wh_stocks/fin/dividend/daily``、``selection_wh_meta``、
+* **只写**：``selection_wh_stocks/fin/dividend/daily/state``、``selection_wh_meta``、
   ``selection_wh_build_progress``；
 * **不做取数**（口径层负责），**不做阶段判断**（编排层负责）；
 * 每个批次一个事务：数据行 + progress 行一起提交，失败批次整体回滚；
@@ -28,6 +28,7 @@ from core.models.selection import (
     SelectionWarehouseDividend,
     SelectionWarehouseFin,
     SelectionWarehouseMeta,
+    SelectionWarehouseState,
     SelectionWarehouseStock,
 )
 
@@ -136,6 +137,52 @@ def fin_codes(db) -> set:
 
 def dividend_codes(db) -> set:
     return {code for (code,) in db.query(SelectionWarehouseDividend.code).all()}
+
+
+def fin_marks(db) -> Dict[str, tuple]:
+    """code → (last_tag_time, last_announce_time)，供「财报是否需要重拉」判定。"""
+    rows = (db.query(SelectionWarehouseFin.code,
+                     SelectionWarehouseFin.last_tag_time,
+                     SelectionWarehouseFin.last_announce_time).all())
+    return {code: (tag, ann) for code, tag, ann in rows}
+
+
+def financial_map(db) -> Dict[str, bool]:
+    """code → is_financial。
+
+    ``upsert_stocks`` 的冲突分支会把 ``is_financial`` 覆盖成入参值，刷新 profile
+    时必须回填既有标记，否则每天刷新一次就把 387 只金融股全部重置为 False。
+    """
+    rows = (db.query(SelectionWarehouseStock.code,
+                     SelectionWarehouseStock.is_financial).all())
+    return {code: bool(flag) for code, flag in rows}
+
+
+def fin_bounds(db) -> Dict[str, Any]:
+    """财报快照边界：最新报告期（只认 8 位数字）与无有效报告期的代码数。"""
+    tags = [str(tag) for (tag,) in
+            db.query(SelectionWarehouseFin.last_tag_time).all() if tag]
+    valid = [tag for tag in tags if len(tag) == 8 and tag.isdigit()]
+    return {
+        "max_tag": max(valid) if valid else None,
+        "codes": len(tags),
+        "codes_without_tag": len(tags) - len(valid),
+    }
+
+
+def phase_refreshed_at(db) -> Dict[str, str]:
+    """各阶段最近一次 done 的时间，用于披露「财务/估值数据最后更新时间」。"""
+    rows = (db.query(SelectionWarehouseBuildProgress.phase,
+                     func.max(SelectionWarehouseBuildProgress.updated_at))
+            .filter(SelectionWarehouseBuildProgress.status == "done")
+            .group_by(SelectionWarehouseBuildProgress.phase).all())
+    out: Dict[str, str] = {}
+    for phase, moment in rows:
+        if moment is None:
+            continue
+        out[str(phase)] = (moment.isoformat(timespec="seconds")
+                           if hasattr(moment, "isoformat") else str(moment))
+    return out
 
 
 def daily_watermarks(db) -> Dict[str, date]:
@@ -294,6 +341,62 @@ def refresh_sector_membership(db, as_of: date) -> int:
     from core.selection import sector_pools
 
     return sector_pools.refresh_membership(db, as_of)
+
+
+# ------------------------------------------------------------------ state
+def snapshot_state(db, as_of: date) -> int:
+    """把当前 ST/退市/上市日/股东数/股本/行业按 ``as_of`` 落一行（幂等）。
+
+    TQ 这些字段只有当前值；要按历史决策日还原，只能从首次刷新起按日累积。
+    同一 ``(as_of, code)`` 重复刷新只更新数值，不新增行。
+    """
+    from core.selection import sector_pools
+
+    def _num(value):
+        try:
+            out = float(value)
+        except (TypeError, ValueError):
+            return None
+        return out if out == out else None
+
+    rows = []
+    for stock in db.query(SelectionWarehouseStock).all():
+        info = decode_json(stock.info_blob) or {}
+        l1, _l2, sector_code = sector_pools.classify(stock.sector_name)
+        rows.append({
+            "as_of": as_of,
+            "code": stock.code,
+            "is_st": (_num(info.get("IsSTGP")) or 0) != 0,
+            "is_quit": (_num(info.get("IsQuitGP")) or 0) != 0,
+            "j_start": str(info.get("J_start") or "")[:8] or None,
+            "shareholders": _num(info.get("J_gdrs")),
+            "total_shares": _num(info.get("J_zgb")),
+            "active_capital": _num(info.get("ActiveCapital")),
+            "sector_code": sector_code or stock.sector_code,
+            "sector_name": stock.sector_name,
+            "l1": l1,
+            "source": "tq:stock_info",
+        })
+    if not rows:
+        return 0
+    for batch in _chunks(rows, 200):
+        stmt = sqlite_insert(SelectionWarehouseState).values(batch)
+        stmt = stmt.on_conflict_do_update(
+            index_elements=["as_of", "code"],
+            set_={
+                "is_st": stmt.excluded.is_st,
+                "is_quit": stmt.excluded.is_quit,
+                "j_start": stmt.excluded.j_start,
+                "shareholders": stmt.excluded.shareholders,
+                "total_shares": stmt.excluded.total_shares,
+                "active_capital": stmt.excluded.active_capital,
+                "sector_code": stmt.excluded.sector_code,
+                "sector_name": stmt.excluded.sector_name,
+                "l1": stmt.excluded.l1,
+                "source": stmt.excluded.source,
+            })
+        db.execute(stmt)
+    return len(rows)
 
 
 # ------------------------------------------------------------------ metrics

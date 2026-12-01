@@ -1477,6 +1477,11 @@ async function delMember(mid: number) {
           <div><span class="hint">命中</span><b>{{ runDetail.stats?.selected ?? '—' }}</b></div>
           <div><span class="hint">Top N（每轨）</span><b>{{ runDetail.stats?.top_n ?? '—' }}</b></div>
           <div v-if="runDetail.stats?.track_mode"><span class="hint">轨道</span><b>{{ trackLabel(runDetail.stats.track_mode) }}</b></div>
+          <div v-if="runDetail.stats?.sector_pool"><span class="hint">有效池</span><b>{{ runDetail.stats.sector_pool.label }}</b></div>
+          <div v-if="runDetail.stats?.truncated !== undefined">
+            <span class="hint">Top N 截断</span>
+            <b>{{ runDetail.stats.truncated ? '已截断' : '未截断（全量入选）' }}</b>
+          </div>
         </div>
 
         <div class="two-col">
@@ -1502,6 +1507,41 @@ async function delMember(mid: number) {
                 <tbody>
                   <tr v-for="(n, k) in (runDetail.stats?.factor_coverage || {})" :key="k">
                     <td>{{ k }}</td><td>{{ n }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+        </div>
+
+        <div
+          v-if="Object.keys(runDetail.stats?.tracks || {}).length || Object.keys(runDetail.stats?.extra_gates || {}).length"
+          class="two-col"
+        >
+          <div v-if="Object.keys(runDetail.stats?.tracks || {}).length">
+            <h4>轨道配额（每轨可打分 / 配额 / 入选）</h4>
+            <div class="card table-wrap" style="max-height:220px;overflow:auto">
+              <table data-test="selection-tracks">
+                <thead><tr><th>轨道</th><th>可打分</th><th>配额</th><th>入选</th></tr></thead>
+                <tbody>
+                  <tr v-for="(t, k) in (runDetail.stats?.tracks || {})" :key="k">
+                    <td>{{ trackLabel(String(k)) }}</td>
+                    <td>{{ t.eligible }}</td>
+                    <td>{{ t.quota ?? '—' }}</td>
+                    <td>{{ t.selected }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </div>
+          <div v-if="Object.keys(runDetail.stats?.extra_gates || {}).length">
+            <h4>本次生效的附加闸门</h4>
+            <div class="card table-wrap" style="max-height:220px;overflow:auto">
+              <table data-test="selection-extra-gates">
+                <thead><tr><th>闸门</th><th>阈值</th></tr></thead>
+                <tbody>
+                  <tr v-for="(v, k) in (runDetail.stats?.extra_gates || {})" :key="k">
+                    <td>{{ k }}</td><td>{{ v }}</td>
                   </tr>
                 </tbody>
               </table>
@@ -2371,8 +2411,14 @@ tr:hover td { background: var(--hover-bg); }
 }
 /* 长表格限高滚动：页面不再被 100+ 行表格撑长（2026-11-28 用户反馈修复） */
 .card.table-wrap { max-height: 420px; overflow-y: auto; overflow-x: auto; }
+/* 吸顶表头：--hover-bg 半透明会让滚动中的正文行透上来（表头看似被压掉一半），
+   改为 card-bg 实底 + 同色浅染叠加，层级提到内容行之上，内阴影补细分隔线 */
 .card.table-wrap table th {
-  position: sticky; top: 0; z-index: 1; background: var(--hover-bg);
+  position: sticky; top: 0; z-index: 3;
+  background-color: var(--card-bg);
+  background-image: linear-gradient(var(--hover-bg), var(--hover-bg));
+  border-bottom-color: transparent;
+  box-shadow: inset 0 -1px 0 var(--line);
 }
 
 /* 折叠区（details） */

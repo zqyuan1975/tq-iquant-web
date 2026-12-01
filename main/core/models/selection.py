@@ -302,6 +302,39 @@ class SelectionSectorMembership(Base):
     )
 
 
+class SelectionWarehouseState(Base):
+    """每票按日的状态快照（ST/退市/上市日/股东数/股本/行业）。
+
+    这些字段在 TQ 只有「当前值」，要按历史时点还原只能**从首次刷新起按日累积**。
+    回放按 ``as_of <= 决策日`` 取最近一期；早于首期的日期没有状态，引擎标
+    ``state_known=False`` 并披露，绝不用今日值冒充历史。
+    ``(as_of, code)`` 唯一，同一天重复刷新只更新不刷行。
+    """
+
+    __tablename__ = "selection_wh_state"
+
+    as_of = Column(Date, primary_key=True)
+    code = Column(String(20), primary_key=True)
+    is_st = Column(Boolean, nullable=False, default=False)
+    is_quit = Column(Boolean, nullable=False, default=False)
+    # 上市日（不可变事实，YYYYMMDD）
+    j_start = Column(String(8), nullable=True)
+    # 股东人数（J_gdrs）
+    shareholders = Column(Numeric(20, 2), nullable=True)
+    # 总股本（J_zgb 万股）/ 流通股本（ActiveCapital 万股）
+    total_shares = Column(Numeric(20, 4), nullable=True)
+    active_capital = Column(Numeric(20, 4), nullable=True)
+    sector_code = Column(String(40), nullable=True)
+    sector_name = Column(String(60), nullable=True)
+    l1 = Column(String(40), nullable=True)
+    source = Column(String(40), nullable=False, default="tq:stock_info")
+    created_at = Column(DateTime, server_default=func.now())
+
+    __table_args__ = (
+        Index("ix_selection_wh_state_asof", "as_of"),
+    )
+
+
 class SelectionWarehouseDaily(Base):
     """日线收盘序列（内置构建/回补产物）：回放窗口只需 2023-12 起。
 

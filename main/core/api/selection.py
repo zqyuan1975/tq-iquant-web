@@ -51,6 +51,8 @@ class VersionReq(BaseModel):
 class RunReq(BaseModel):
     as_of: Optional[date] = None
     scheme_ids: Optional[List[int]] = None
+    # 同一 (版本, as_of) 已有快照默认复用；force=True 强制重算（口径修复后补算历史）
+    force: bool = False
 
 
 class PublishReq(BaseModel):
@@ -335,16 +337,62 @@ def gp_audit(day: date = Query(...), threshold_pct: float = 5.0,
 
 @router.post("/runs")
 def create_runs(req: RunReq, db: Session = Depends(get_db)):
-    """跑一次选股并落库；返回逐方案结果（含跳过原因）。"""
+    """跑一次选股并落库；返回逐方案结果（含跳过原因）。
+
+    同一 ``(方案版本, as_of)`` 已有快照时复用（``reused=true``），重复调用
+    不会新增快照，也不会改变当日结果。
+    """
     try:
         result = run_svc.run_schemes(db, scheme_ids=req.scheme_ids,
-                                     as_of=req.as_of)
+                                     as_of=req.as_of, force=req.force)
     except run_svc.RunError as exc:
         return _bad(exc)
     except Exception as exc:  # pragma: no cover - 防御性
         db.rollback()
         return err(500, "选股失败：%s" % exc)
     return ok(result)
+
+
+class RecomputeReq(BaseModel):
+    """按日期重算（回测调用）：任意交易日用当时可见数据复现当天结果。"""
+    as_of: date
+    scheme_ids: Optional[List[int]] = None
+    force: bool = False
+
+
+@router.post("/recompute")
+def recompute(req: RecomputeReq, db: Session = Depends(get_db)):
+    """按指定决策日重算选股（PIT 重建），幂等落快照并返回命中/排除明细。
+
+    - 财报按 ``announce_time <= as_of`` 截断（不用未来数据）；
+    - ST/退市/上市日/行业按 ``selection_wh_state <= as_of`` 还原；
+    - 同一日期已算过则复用（``reused=true``），``force=true`` 才重算。
+    """
+    try:
+        result = run_svc.run_schemes(db, scheme_ids=req.scheme_ids,
+                                     as_of=req.as_of, force=req.force)
+    except run_svc.RunError as exc:
+        return _bad(exc)
+    except engine.EngineError as exc:
+        return _bad(exc)
+    except Exception as exc:  # pragma: no cover - 防御性
+        db.rollback()
+        return err(500, "按日期重算失败：%s" % exc)
+    result["day"] = run_svc.day_selection(
+        db, req.as_of, include_codes=False)
+    return ok(result)
+
+
+@router.get("/asof")
+def selection_asof(day: date = Query(...), pool_key: Optional[str] = None,
+                   include_codes: bool = True,
+                   db: Session = Depends(get_db)):
+    """按决策日读取已落库的选股结果（回测按日期取成分的唯一入口）。
+
+    ``available=false`` 表示该日没有快照，绝不回落今日成分。
+    """
+    return ok(run_svc.day_selection(db, day, pool_key=pool_key,
+                                    include_codes=include_codes))
 
 
 @router.get("/runs")

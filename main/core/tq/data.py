@@ -313,12 +313,13 @@ class TQData:
 
     def get_financial_data(
         self, stocks: List[str], table_list: List[str],
-        start_time: str = "", report_type: str = "report_time", priority=None,
+        start_time: str = "", report_type: str = "tag_time", priority=None,
     ) -> pd.DataFrame:
         """批量财报序列（FN 字段 × 报告期）。
 
-        ``report_type="report_time"`` 按公告日返回；结果同时带 tag_time /
-        announce_time 平行数组，PIT 截断由调用方完成。
+        手册（get_financial_data）只认 ``announce_time`` / ``tag_time`` 两个取值；
+        默认 ``tag_time`` 按报告期返回全序列，结果同时带 tag_time / announce_time
+        平行数组，PIT 截断由调用方完成（``announce_time <= as_of``）。
         """
         codes = [c for c in (stocks or []) if c]
         if not codes or not table_list:

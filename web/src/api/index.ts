@@ -5186,16 +5186,43 @@ export interface SelectionSpec {
 export interface SelectionStats {
   pool_key?: string
   universe?: number
+  universe_total?: number
   gate_passed?: number
   eligible?: number
   selected?: number
   top_n?: number
+  top_n_total?: number
   track_mode?: string | null
   gate_drops?: Record<string, number>
   factor_coverage?: Record<string, number>
-  tracks?: Record<string, { eligible: number; selected: number }>
+  /** 逐轨（forward/historical 或行业池标签）的可打分/配额/入选只数 */
+  tracks?: Record<string, { eligible: number; selected: number; quota?: number }>
+  /** 行业池：top_n 截断后是否真的截断（false=全量入选） */
+  truncated?: boolean
+  /** 行业池元信息（仅行业池池型有值） */
+  sector_pool?: {
+    key: string
+    label: string
+    kind: 'l1' | 'l2'
+    group_only: boolean
+    no_truncate: boolean
+    truncated: boolean
+    member_count: number
+    universe_total: number
+  } | null
+  /** 本次生效的附加闸门（min_div_streak / max_payout 等） */
+  extra_gates?: Record<string, number>
+  pe_mode_by_track?: Record<string, string>
+  financial_exempt?: boolean
+  pit_mode?: string
+  factors_dropped?: string[]
+  neutralization?: { applied?: boolean; method?: string; reason?: string }
+  high_corr_pairs?: { a: string; b: string; spearman: number }[]
+  corr_threshold?: number
   rows_kept?: number
+  rows_dropped_detail?: number
   rows_dropped_detail_omitted?: number
+  rows_total?: number
   capped?: boolean
   pe_mode?: string
   loss_candidates?: number

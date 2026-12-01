@@ -75,7 +75,7 @@ def test_financial_data_passes_params(fake):
     assert call["stock_list"] == ["000001.SZ"]
     assert call["field_list"] == ["FN1", "FN313"]
     assert call["start_time"] == "20100101"
-    assert call["report_type"] == "report_time"
+    assert call["report_type"] == "tag_time"
     assert len(out) == 1
     assert list(out["Code"]) == ["000001.SZ"]
 

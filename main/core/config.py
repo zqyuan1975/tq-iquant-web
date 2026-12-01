@@ -251,6 +251,13 @@ def _defaults() -> dict:
             "daily_at": "15:30",
             "retry_slots": ["15:45", "16:15", "16:45"],
             "daily_start": "2023-12-01",
+            # 估值/市值（PE/PB/Zsz/Ltsz/HqDate）是当日快照，默认每日全量刷新；
+            # 关掉会退化成「只补新票」，PE/PB 停在首建日。
+            "refresh_profiles_daily": True,
+            # 财报按法定披露期限增量刷新（落后于应披露报告期才重拉，失败自动重试）；
+            # fin_refresh_weekdays 只在调度触发时生效，0=周一。
+            "fin_refresh_enabled": True,
+            "fin_refresh_weekdays": [0, 3],
         },
         # 告警外发（core/services/notify_service.py）：默认关闭，未配置时行为与
         # 接入前逐字一致（不建线程、不发请求）。只做「既有事件旁路再发一条」，

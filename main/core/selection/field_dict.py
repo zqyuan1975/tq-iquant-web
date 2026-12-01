@@ -77,8 +77,9 @@ _SPECS: Tuple[FieldSpec, ...] = (
           note="128 个二级行业；金融股 market=49 单列"),
     _spec("hq_date", SOURCE_MORE_INFO, "HqDate", "日期", False, False,
           note="行情时点；停牌时落后于当日，可作停牌间接判据"),
-    _spec("announce_time", SOURCE_FN, "FN314", "YYMMDD", False, True,
-          note="公告日，PIT 硬闸锚点；FN313/FN315 为平行数组"),
+    _spec("announce_time", SOURCE_FN, "FN314", "YYYYMMDD", False, True,
+          note="财报公告日。手册（FN314）标「YYMMDD」，实测落库 announce_time 为 "
+               "8 位 YYYYMMDD（如 20261030），代码按 8 位解析；PIT 只取 <= 决策日的期次"),
 
     # --- L0：估值与规模 ---
     _spec("pe_ttm", SOURCE_MORE_INFO, "StaticPE_TTM", "倍", False, False,
@@ -95,10 +96,11 @@ _SPECS: Tuple[FieldSpec, ...] = (
           note="1/PE_TTM；PE<=0 已在硬门槛剔除"),
     _spec("bp", SOURCE_MORE_INFO, "PB_MRQ", "1/倍", True, False, pools=(VALUE,),
           note="1/PB_MRQ"),
-    _spec("cfp", SOURCE_FN, "FN307", "1/倍", True, True, pools=(VALUE, DIVIDEND),
-          note="FN307(元) / (Zsz(亿元)*1e8)；量纲勿混用"),
+    _spec("cfp", SOURCE_FN, "FN107-FN114", "1/倍", True, True, pools=(VALUE, DIVIDEND),
+          note="自由现金流/总市值 = (FN107 经营现金流−FN114 资本开支)/(Zsz(亿元)*1e8)；"
+               "缺 FN114 时用 FN107 代理并标注；量纲勿混用"),
     _spec("sp", SOURCE_FN, "FN319", "1/倍", True, True, pools=(VALUE,),
-          note="FN319(万元) / (Zsz(亿元)*1e4)"),
+          note="FN319=营业总收入TTM(万元) / (Zsz(亿元)*1e4)；TTM 口径，非单年"),
 
     # --- L1：红利 ---
     _spec("dp_annual", SOURCE_DIVIDEND, "Bonus", "%", False, True, pools=(DIVIDEND,),
@@ -108,37 +110,44 @@ _SPECS: Tuple[FieldSpec, ...] = (
     _spec("dp3", SOURCE_DIVIDEND, "Bonus", "%", False, True, pools=(DIVIDEND,),
           note="近 3 年平均股息率；不足 3 年淘汰"),
     _spec("payout", SOURCE_FN, "FN337", "%", True, True, pools=(DIVIDEND,),
-          note="FN337(tag_time 以 1231 结尾)；缺失时用 DPS*FN238/FN96 自算"),
+          note="只取年报（tag_time 以 1231 结尾）的非零值；季报为 0 属未披露，"
+               "不得当真实分红率（否则误杀正常分红股）"),
     _spec("dps_growth", SOURCE_DIVIDEND, "Bonus", "%/年", False, True, pools=(DIVIDEND,),
           note="逐年 DPS 回归斜率/首年 DPS；≥3 年"),
     _spec("fcf_cover", SOURCE_FN, "FN107", "倍", True, True, pools=(QUALITY, DIVIDEND),
-          note="(FN107-FN114)/现金分红总额；FN125 含利息须标注"),
+          note="(FN107-FN114)/FN125；FN125=分配股利、利润或偿付利息支付的现金（含利息，"
+               "非净利，手册口径），作现金分红代理"),
     _spec("div_gt_raise", SOURCE_GO, "GO42", "布尔", False, False, pools=(DIVIDEND,),
           note="GO42>GO43；不否决但标注；GO 无历史"),
 
     # --- L1：质量 ---
     _spec("roic_adj", SOURCE_FN, "FN329", "%", True, True,
-          note="mean(近12季)-std(近12季)；金融股用 FN197 代理并标注"),
+          note="FN329 为累计口径，先按报告期年化（Q1×4/H1×2/9M×4/3/年报×1）再取"
+               "mean(近12季)-std(近12季)；金融股 FN329 常为 0，用 FN197 代理并标注"),
     _spec("roe_adj", SOURCE_FN, "FN197", "%", True, True, pools=(QUALITY,),
-          note="mean(近12季)-std(近12季)"),
+          note="FN197 为累计口径，年化后 mean(近12季)-std(近12季)"),
     _spec("roe_yoy", SOURCE_FN, "FN197", "pp", True, True, pools=(GROWTH, QUALITY),
           note="FN197[t]-FN197[t-4]；不足 5 期置空"),
     _spec("gm", SOURCE_FN, "FN202", "%", True, True, pools=(QUALITY,),
           note="FN202 水平 + 近 8 季趋势；金融股缺则分组"),
     _spec("earn_qual", SOURCE_FN, "FN228", "倍", True, True, pools=(QUALITY,),
           note="mean(FN228,(FN107-FN86)/FN40)；eq2 分支的 FN86/FN40 尚未取数，恒空"),
-    _spec("solvency", SOURCE_FN, "FN170", "%", True, True, pools=(QUALITY,),
-          note="FN170/FN210/FN327 合成；金融股不适用"),
+    _spec("solvency", SOURCE_FN, "FN170/FN210/FN327", "%", True, True, pools=(QUALITY,),
+          note="FN170=经营活动现金流净额/负债合计(%)按报告期**年化**后，与 "
+               "-FN210(资产负债率)、-FN327(有息负债率) 取均值；FN170 分子是累计"
+               "现金流，不年化会把 Q1 系统性低估成偿债恶化"),
     _spec("govern", SOURCE_FN, "FN336", "布尔", False, True, pools=(QUALITY,),
-          note="审计意见取负（0 标准无保留最佳）；越低越好"),
+          note="审计意见：0=未审计（季报恒 0，不可当最优）、1=无保留、2=带强调段、"
+               "3=保留、4=无法表示、5=否定；只取最近年报（1231）点后取负"),
 
     # --- L1：成长（前瞻轨） ---
     _spec("g_fwd_2y", SOURCE_GO, "GO8", "%", True, False, pools=(GROWTH,),
           note="(GO10/GO8)^(1/2)-1；GO 无历史，历史快照整轨停用"),
     _spec("g_rev_2y", SOURCE_GO, "GO11", "%", True, False, pools=(GROWTH,),
           note="(GO13/GO11)^(1/2)-1"),
-    _spec("peg_fwd", SOURCE_GO, "GO23", "倍", True, False, pools=(GROWTH,),
-          note="GO23/g_fwd_2y(%)；g_fwd<=0 置空"),
+    _spec("peg_fwd", SOURCE_GO, "StaticPE_TTM/GO8", "倍", True, False, pools=(GROWTH,),
+          note="PE_TTM / g_fwd_2y(%)，即 StaticPE_TTM 除以 (GO10/GO8)^(1/2)-1；"
+               "GO23 未接入，勿按 GO23 理解"),
     _spec("target_upside", SOURCE_GO, "GO3", "%", True, False, pools=(),
           note="GO3/收盘价-1；覆盖低，仅展示不入模"),
 
@@ -146,9 +155,9 @@ _SPECS: Tuple[FieldSpec, ...] = (
     _spec("g_hist_3y", SOURCE_FN, "FN96", "%", True, True, pools=(GROWTH,),
           note="(FN96[2025]/FN96[2022])^(1/3)-1；点不足置空不外推"),
     _spec("g_hist_4y", SOURCE_FN, "FN96", "%", True, True, pools=(GROWTH,),
-          note="同上，跨度 4 年"),
+          note="同上，跨度 4 年；已计算并留存，不在权重集（D3 窄字段集）"),
     _spec("g_hist_5y", SOURCE_FN, "FN96", "%", True, True, pools=(GROWTH,),
-          note="同上，跨度 5 年"),
+          note="同上，跨度 5 年；已计算并留存，不在权重集（D3 窄字段集）"),
     _spec("np_yoy", SOURCE_FN, "FN232", "%", True, True, pools=(GROWTH,),
           note="FN232[t]/FN232[t-4]-1；基期<=0 置空"),
     _spec("rev_yoy", SOURCE_FN, "FN230", "%", True, True, pools=(GROWTH,),
@@ -157,10 +166,11 @@ _SPECS: Tuple[FieldSpec, ...] = (
           note="近 8 季 FN184 同比线性斜率；不足置空"),
     _spec("roic_trend", SOURCE_FN, "FN329", "pp/季", True, True, pools=(GROWTH, DIVIDEND),
           note="FN329 近 12 季斜率；金融股用 ROE 代理"),
-    _spec("deliver", SOURCE_FN, "FN285", "pp", True, True, pools=(GROWTH,),
-          note="mean(FN285,FN286)-FN184；无预告则中性 0.5"),
+    _spec("deliver", SOURCE_FN, "FN184-FN285", "pp", True, True, pools=(GROWTH,),
+          note="FN184(净利润累计同比%) − FN285(业绩预告归母增速下限%)；"
+               "实际覆盖极低（全市场约 15 只），缺失走行业分位中性 0.5"),
     _spec("peg_hist", SOURCE_MORE_INFO, "StaticPE_TTM", "倍", True, False, pools=(GROWTH,),
-          note="PE_TTM/FN184(%)；增速<=0 置空"),
+          note="PE_TTM / g_hist_3y(%)（不是 FN184 单期同比）；增速<=0 置空"),
 
     # --- L1：风险（K 线 / GP 时序） ---
     _spec("volatility", SOURCE_KLINE, "Close", "%", False, True, pools=(QUALITY, DIVIDEND),
@@ -171,7 +181,8 @@ _SPECS: Tuple[FieldSpec, ...] = (
     _spec("max_drawdown", SOURCE_KLINE, "Close", "%", False, True, pools=(DIVIDEND,),
           note="min(Close/cummax(Close)-1)；<60 日剔除"),
     _spec("dp_5y_pct", SOURCE_GP, "GP21", "0-1", False, True, pools=(DIVIDEND,),
-          note="GP21 近 5 年百分位；时序短则留空"),
+          note="当日股息率在自身 GP21 历史中的分位（窗口=仓库已有期数，首批自 "
+               "2024-04，不足 5 年；<4 期留空）。已计算并留存，不在权重集内"),
 
     # --- 辅助：股本与原始财务（供 PIT 与面值计算） ---
     _spec("total_shares", SOURCE_FN, "FN238", "股", True, True,
@@ -192,12 +203,13 @@ _SPECS: Tuple[FieldSpec, ...] = (
     # --- L1：红利稳定性 / 成长 PEG / 规模（打分链路实际调用） ---
     _spec("payout_stab", SOURCE_FN, "FN337", "pp", True, True, pools=(DIVIDEND,),
           note="-pstdev(近 8 期 FN337)；越稳越高，缺失置空"),
-    _spec("neg_peg_fwd", SOURCE_GO, "GO23/GO8", "1/倍", True, False, pools=(GROWTH,),
+    _spec("neg_peg_fwd", SOURCE_GO, "StaticPE_TTM/GO8", "1/倍", True, False, pools=(GROWTH,),
           note="0<peg_fwd<100 时取 -peg_fwd；未覆盖或增速<=0 置空"),
     _spec("neg_peg_hist", SOURCE_MORE_INFO, "StaticPE_TTM/FN184", "1/倍", True, False,
           pools=(GROWTH,), note="0<peg_hist<100 时取 -peg_hist；增速<=0 置空"),
     _spec("size", SOURCE_MORE_INFO, "Ltsz", "亿元", True, False,
-          pools=(VALUE, DIVIDEND), note="流通市值；与 GP16 总市值口径不同，勿混用"),
+          pools=(VALUE, DIVIDEND),
+          note="当期用流通市值 Ltsz；历史回放无流通市值序列，用 GP16 总市值代理并披露"),
 )
 
 FIELD_REGISTRY: Dict[str, FieldSpec] = {s.key: s for s in _SPECS}

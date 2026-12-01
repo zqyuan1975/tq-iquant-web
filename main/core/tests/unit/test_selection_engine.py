@@ -65,7 +65,8 @@ def _fin_rows(idx: int):
             "tag_time": tag,
             "announce_time": tag,
             "FN197": 8.0 + idx * 3 + i * 0.1,
-            "FN336": 0.0,
+            # 审计意见只有年报点有值（季报恒 0 = 未审计），引擎按年报点取
+            "FN336": 1.0 if tag.endswith("1231") else 0.0,
             "FN96": annual_np,
             "FN307": annual_np * 1.4,
             "FN319": annual_rev,

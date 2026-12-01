@@ -230,23 +230,29 @@ L1_POOLS: Dict[str, dict] = {
     "industry:financial": {
         "key": "industry:financial", "scheme_code": "ind_financial",
         "label": "金融地产", "l1": "金融地产", "top_n": 400,
-        "group_only": True, "no_truncate": True, "weights": {},
-        "description": "第一阶段只分组不打分：综合分留空，展示 PB/EP/股息率/ROE",
+        "group_only": True, "weights": {},
+        # 池内专用分（PB 反向 0.4 + ROE 近 8 期稳定性 0.35 + 股息率 0.25）：
+        # 只用于池内排序与展示，不进组合权重
+        "financial_score": {"bp": 0.4, "roe_stab8": 0.35, "dp_annual": 0.25},
+        "description": "分组 + 池内专用分（不接组合权重）：PB 反向 / ROE 稳定性 / 股息率",
     },
     "industry:utility": {
         "key": "industry:utility", "scheme_code": "ind_utility",
         "label": "公用事业", "l1": "公用事业", "top_n": 200,
+        # 分红可持续性硬闸：只挡连续分红年数与支付率区间；
+        # 资本开支重、FCF 覆盖常年 <1，fcf_cover 保持排序权重不做硬闸
+        "extra_gates": {"min_div_streak": 3, "max_payout": 100.0},
         "weights": {"dp3": .25, "fcf_cover": .20, "cfp": .20,
                     "roic_adj": .15, "roic_trend": .10, "volatility_rev": .10},
-        "description": "高股息可持续性 + 低波；不用 PEG/GO 增速/PB 作主因子",
+        "description": "高股息可持续性（div_streak/payout 硬闸）+ 低波；不用 PEG/GO 增速/PB 作主因子",
     },
     "industry:agriculture": {
         "key": "industry:agriculture", "scheme_code": "ind_agriculture",
         "label": "农业", "l1": "农业", "top_n": 200,
-        "pe_mode": "loss_allowed", "no_truncate": True,
+        "pe_mode": "loss_allowed",
         "weights": {"bp": .25, "cfp": .20, "roic_adj": .20,
                     "roic_trend": .15, "sp": .10, "size": .10},
-        "description": "与周期同权重；必须放宽 PE>0，全量输出不截断",
+        "description": "与周期同权重；必须放宽 PE>0；按 top_n 截断",
     },
     "industry:other": {
         "key": "industry:other", "scheme_code": "ind_other",
@@ -329,8 +335,10 @@ def default_spec(pool_key: str) -> dict:
         spec["weights_hist"] = dict(pool.get("weights_hist") or {})
     if pool.get("group_only"):
         spec["group_only"] = True
-    if pool.get("no_truncate"):
-        spec["no_truncate"] = True
+    if pool.get("financial_score"):
+        spec["financial_score"] = dict(pool["financial_score"])
+    if pool.get("extra_gates"):
+        spec["extra_gates"] = dict(pool["extra_gates"])
     if pool.get("cross_pool"):
         spec["cross_pool"] = True
         spec["l2_tag"] = pool["l2_tag"]

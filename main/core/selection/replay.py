@@ -80,35 +80,12 @@ def _wh_key(db) -> tuple:
 
 # ------------------------------------------------------------------ 财报截断
 def truncate_series(series: dict, as_of: date) -> dict:
-    """把一条财报序列截断到 ``announce_time <= as_of``。
+    """把一条财报序列截断到 ``announce_time <= as_of``（PIT 唯一实现）。
 
-    - 同一 ``tag_time`` 多版本：取截止日前最后一次披露（重述按当时可见版本）；
-    - 截止日前未披露的期次整期剔除；
-    - 返回的新 dict 只含保留下来的期次，其余键原样保留。
+    实现在 ``engine.truncate_series``：当期路径与回放路径共用同一口径，
+    避免「回放按公告日、当期按报告期」两套规则。
     """
-    tags = list(series.get("tag_time") or [])
-    anns = list(series.get("announce_time") or [])
-    cutoff = _cutoff(as_of)
-    picked: Dict[str, Tuple[int, int]] = {}
-    for idx, (tag, ann) in enumerate(zip(tags, anns)):
-        try:
-            ann_int = int(ann)
-        except (TypeError, ValueError):
-            continue
-        if ann_int > cutoff:
-            continue
-        key = str(tag)
-        prev = picked.get(key)
-        if prev is None or ann_int >= prev[0]:
-            picked[key] = (ann_int, idx)
-    order = [idx for _, idx in sorted(picked.values(), key=lambda p: p[1])]
-    out: Dict[str, Any] = {}
-    for key, value in series.items():
-        if isinstance(value, list) and len(value) == len(tags):
-            out[key] = [value[i] for i in order]
-        else:
-            out[key] = value
-    return out
+    return engine.truncate_series(series, as_of)
 
 
 def _load_series(db, as_of: date) -> Dict[str, dict]:
@@ -123,6 +100,35 @@ def _load_series(db, as_of: date) -> Dict[str, dict]:
         if series:
             out[code] = truncate_series(series, as_of)
     return out
+
+
+# ------------------------------------------------------------------ 历史状态
+def load_states(db, as_of: date) -> Dict[str, dict]:
+    """取每只票 ≤as_of 的最近一期状态快照（ST/退市/上市日/股东数/股本/行业）。
+
+    只有从首次写入 ``selection_wh_state`` 起才有历史；早于首期时返回空字典，
+    由引擎把 ``state_known`` 标 False 并在 quality 披露，绝不用今日值冒充。
+    """
+    from core.models.selection import SelectionWarehouseState
+
+    cutoff = as_of.isoformat()
+    latest: Dict[str, Any] = {}
+    rows = (db.query(SelectionWarehouseState)
+            .filter(SelectionWarehouseState.as_of <= as_of)
+            .order_by(SelectionWarehouseState.code,
+                      SelectionWarehouseState.as_of).all())
+    for row in rows:
+        latest[row.code] = {
+            "as_of": row.as_of.isoformat() if row.as_of else None,
+            "is_st": row.is_st, "is_quit": row.is_quit,
+            "j_start": row.j_start, "shareholders": row.shareholders,
+            "total_shares": row.total_shares,
+            "active_capital": row.active_capital,
+            "sector_name": row.sector_name, "l1": row.l1,
+        }
+    if not latest:
+        return {}
+    return latest
 
 
 # ------------------------------------------------------------------ 分红
@@ -312,13 +318,15 @@ def build_context(db, as_of: date) -> dict:
     dividends = _load_dividends(db, as_of)
     metrics = _load_metrics(db, as_of)
     gp = _gp_map(db, as_of)
+    states = load_states(db, as_of)
     universe = _universe_codes(db)
     if not series:
         raise ReplayError("内置仓没有财报序列，无法重建 %s" % as_of.isoformat())
 
     recs = engine._build_records(db, meta, pit={
         "series": series, "dividends": dividends,
-        "metrics": metrics, "gp": gp})
+        "metrics": metrics, "gp": gp, "state": states,
+        "gp_hist": engine.gp_history(db, as_of)})
     periods = sorted(len(s.get("tag_time") or []) for s in series.values())
     div_rows = sum(len(v) for v in dividends.values())
     counts = {
@@ -332,11 +340,18 @@ def build_context(db, as_of: date) -> dict:
         "gp_codes": len(gp),
         "gp_yield_codes": sum(1 for vals in gp.values()
                               if vals.get("GP21") is not None),
+        "state_codes": len(states),
         "kline_codes": len(metrics),
         "kline_missing": len(universe) - len(metrics),
         "elapsed_sec": round(time.time() - started, 2),
     }
     warnings: List[str] = []
+    if states and len(states) < len(universe) * 0.9:
+        warnings.append("历史状态覆盖 %d/%d：缺状态快照的票不判 ST/退市"
+                        % (len(states), len(universe)))
+    if not states:
+        warnings.append("没有任何 ≤%s 的历史状态快照：ST/退市不参与筛选（会在"
+                        " quality.state_restore 记为 unknown）" % as_of.isoformat())
     if len(gp) < len(universe) * GP_MIN_COVERAGE:
         warnings.append(
             "GP16 覆盖率 %d/%d 偏低：市值/股息率类因子覆盖不足，先跑 replay --gp-only"
@@ -352,6 +367,8 @@ def build_context(db, as_of: date) -> dict:
         "market_cap_source": "get_gpjy_value_by_date GP16（万元）→ 亿元；按年 + 月日取",
         "dividend_source": "selection_wh_dividend 除权日 <= as_of（源头 get_divid_factors）；dp3/dp_annual 优先当日 GP21",
         "kline_source": "selection_wh_daily 不复权收盘；trade_date <= as_of 后取近 252 个交易日",
+        "state_source": ("ST/退市/上市日/股东数/股本取 selection_wh_state ≤as_of 最近一期；"
+                         "无快照的票不判 ST（state_restore.unknown 计数）"),
         "counts": counts,
         "warnings": warnings,
         "pit_unavailable": [
@@ -360,8 +377,6 @@ def build_context(db, as_of: date) -> dict:
             {"field": "ltsz", "reason": "没有历史流通市值；规模因子用 GP16 总市值代理"},
             {"field": "g_fwd_2y/g_rev_2y/neg_peg_fwd",
              "reason": "GO 一致预期没有历史序列；成长池强制走 historical 轨"},
-            {"field": "is_st", "reason": "ST 标记只有当前值，回放置否并在此披露"},
-            {"field": "is_quit", "reason": "退市标记只有当前值，回放置否并在此披露"},
         ],
     }
     return {"as_of": as_of, "records": recs, "quality": quality}
@@ -530,7 +545,7 @@ def run_as_of(db, as_of: date, *, publish_version: bool = True,
         _record_progress(db, phase, key, "running", started=True)
         try:
             res = selection_run_service.run_schemes(
-                db, scheme_ids=[scheme.id], as_of=as_of)
+                db, scheme_ids=[scheme.id], as_of=as_of, force=force)
         except Exception as exc:
             _record_progress(db, phase, key, "failed", error=str(exc))
             summary["errors"].append("%s: %s" % (key, exc))
@@ -848,6 +863,16 @@ def run_batch(as_ofs: Optional[Sequence[date]] = None, *,
                             "errors": ["%s: %s" % (type(exc).__name__, exc)]})
         finally:
             db.close()
+    # 批次结束后重算成员区间：否则新落库的 as_of 不会进
+    # selection_pool_intervals，回测按日期取成分时看不到最新一期。
+    db = SessionLocal()
+    try:
+        try:
+            rebuild_intervals(db, write=True)
+        except Exception:  # noqa: BLE001 — 区间失败不回滚已落库快照
+            traceback.print_exc()
+    finally:
+        db.close()
     return results
 
 

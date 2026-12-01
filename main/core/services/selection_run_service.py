@@ -17,7 +17,7 @@ from core.models.selection import (
     SelectionFactorValidation, SelectionRun, SelectionScheme,
     SelectionSchemeVersion, SelectionSnapshot, SelectionSnapshotStock,
     SelectionWarehouseDividend, SelectionWarehouseFin, SelectionWarehouseMeta,
-    SelectionWarehouseStock,
+    SelectionWarehouseState, SelectionWarehouseStock,
 )
 from core.models.stock_pool import StockPool
 from core.models.stock_pool_membership import StockPoolMembership
@@ -129,8 +129,13 @@ def recover_stale_runs(db, stale_minutes: int = 30) -> int:
 
 def run_schemes(db, scheme_ids: Optional[List[int]] = None,
                 as_of: Optional[date] = None,
-                note: str = "") -> Dict[str, Any]:
-    """对指定方案（默认全部启用方案）跑一次选股并落库。"""
+                note: str = "", force: bool = False) -> Dict[str, Any]:
+    """对指定方案（默认全部启用方案）跑一次选股并落库。
+
+    幂等：同一 ``(版本, as_of)`` 已有快照时直接复用（``reused=True``），
+    不重算、不新增快照——保证「同一日期重复调用结果稳定」；``force=True``
+    才强制重算（口径修复后补算历史用）。
+    """
     meta = engine.warehouse_meta(db)
     target_as_of = as_of or (meta.as_of if meta else None)
     if target_as_of is None:
@@ -159,6 +164,19 @@ def run_schemes(db, scheme_ids: Optional[List[int]] = None,
             })
             continue
 
+        if not force:
+            existing = (db.query(SelectionSnapshot)
+                        .filter_by(scheme_version_id=version.id,
+                                   as_of=target_as_of)
+                        .order_by(SelectionSnapshot.id.desc()).first())
+            if existing is not None:
+                existing_run = db.get(SelectionRun, existing.run_id)
+                if existing_run is not None:
+                    item = serialize_run(db, existing_run, existing)
+                    item["reused"] = True
+                    results.append(item)
+                    continue
+
         spec = json.loads(version.spec_json)
         wh_hash = meta.imported_at.isoformat() if meta and meta.imported_at else ""
         params_hash = hashlib.sha256(
@@ -172,7 +190,7 @@ def run_schemes(db, scheme_ids: Optional[List[int]] = None,
         db.refresh(run)
 
         try:
-            result = engine.compute(db, spec, target_as_of)
+            result = engine.compute(db, spec, target_as_of, include_dropped=True)
         except engine.EngineError as exc:
             run.status = "skipped"
             run.error = str(exc)
@@ -191,6 +209,8 @@ def run_schemes(db, scheme_ids: Optional[List[int]] = None,
             continue
 
         stats = result["stats"]
+        dropped = result.get("dropped") or []
+        stats["snapshot_rows"] = len(result["rows"]) + len(dropped)
         # 把「本轮用到的因子」的稳定性验证明细一并落到质量披露：说明每个权重
         # 是否有历史证据支撑，避免只给分数不给依据。
         used_factors = set(spec.get("weights") or {}) | set(
@@ -229,12 +249,29 @@ def run_schemes(db, scheme_ids: Optional[List[int]] = None,
         db.add(snap)
         db.flush()
         for row in result["rows"]:
+            is_selected = bool(row["selected"])
+            reason = row.get("exclude_reason") or row.get("gate")
+            if not is_selected and not reason:
+                # 过了硬闸门但没进 top_n：同样留原因，才能按票回答「为什么没选」
+                reason = "not_in_top_n"
             db.add(SelectionSnapshotStock(
                 snapshot_id=snap.id, code=row["code"], rank=row.get("rank"),
-                score=row.get("score"), selected=bool(row["selected"]),
+                score=row.get("score"), selected=is_selected,
                 pool_key=result["pool_key"],
-                exclude_reason=row.get("exclude_reason") or row.get("gate"),
+                exclude_reason=(str(reason)[:200] if reason else None),
                 factor_json=json.dumps(row, ensure_ascii=False),
+            ))
+        # 硬闸门剔除的票全量落库（只带代码/名称/行业/原因，不带整套因子，
+        # 否则单日 27 个方案 × 5584 只的 factor_json 会把库撑爆）。
+        for item in dropped:
+            db.add(SelectionSnapshotStock(
+                snapshot_id=snap.id, code=item["code"], rank=None, score=None,
+                selected=False, pool_key=result["pool_key"],
+                exclude_reason=(str(item.get("exclude_reason")
+                                    or item.get("gate") or "excluded")[:200]),
+                factor_json=json.dumps(
+                    {"name": item.get("name"), "sector": item.get("sector"),
+                     "l1": item.get("l1")}, ensure_ascii=False),
             ))
         run.status = "succeeded"
         run.stock_count = len(selected)
@@ -310,6 +347,14 @@ def snapshot_detail(db, snapshot_id: int, include_stocks: bool = True,
     if snap is None:
         raise LookupError("快照不存在：%s" % snapshot_id)
     data = serialize_snapshot(db, snap)
+    summary = (db.query(SelectionSnapshotStock.exclude_reason, func.count())
+               .filter_by(snapshot_id=snapshot_id)
+               .group_by(SelectionSnapshotStock.exclude_reason).all())
+    data["exclude_summary"] = {
+        (reason or "none"): count for reason, count in summary}
+    data["rows_total"] = sum(count for _reason, count in summary)
+    data["selected_count"] = int(
+        data["exclude_summary"].get("none", 0))
     if include_stocks:
         q = db.query(SelectionSnapshotStock).filter_by(snapshot_id=snapshot_id)
         if selected_only:
@@ -321,6 +366,48 @@ def snapshot_detail(db, snapshot_id: int, include_stocks: bool = True,
         rows = q.limit(max(1, min(limit, 5000))).all()
         data["stocks"] = [_stock_payload(r) for r in rows]
     return data
+
+
+def day_selection(db, as_of: date, pool_key: Optional[str] = None,
+                  include_codes: bool = True) -> Dict[str, Any]:
+    """按决策日取当日选股结果（回测/回看唯一入口，只读、不重算）。
+
+    ``available=False`` 表示该日没有落库快照——调用方必须显式处理，不能用
+    今天的成分冒充历史。命中/排除两类都返回：``codes`` 为当日命中集，
+    ``exclude_summary`` 给出每个排除原因的票数（可再按票查原因）。
+    """
+    q = (db.query(SelectionSnapshot, SelectionSchemeVersion, SelectionScheme)
+         .join(SelectionSchemeVersion,
+               SelectionSchemeVersion.id == SelectionSnapshot.scheme_version_id)
+         .join(SelectionScheme,
+               SelectionScheme.id == SelectionSchemeVersion.scheme_id)
+         .filter(SelectionSnapshot.as_of == as_of))
+    if pool_key:
+        q = q.filter(SelectionScheme.pool_key == pool_key)
+    items = []
+    for snap, version, scheme in q.order_by(SelectionScheme.pool_key).all():
+        reasons = dict((reason or "none", count) for reason, count in
+                       db.query(SelectionSnapshotStock.exclude_reason,
+                                func.count())
+                       .filter_by(snapshot_id=snap.id)
+                       .group_by(SelectionSnapshotStock.exclude_reason).all())
+        item = {
+            "snapshot_id": snap.id,
+            "scheme_id": scheme.id, "scheme_code": scheme.code,
+            "scheme_name": scheme.name, "pool_key": scheme.pool_key,
+            "version": version.version,
+            "frozen": bool(snap.frozen),
+            "selected": reasons.get("none", 0),
+            "exclude_summary": reasons,
+        }
+        if include_codes:
+            item["codes"] = sorted(
+                code for (code,) in
+                db.query(SelectionSnapshotStock.code)
+                .filter_by(snapshot_id=snap.id, selected=True).all())
+        items.append(item)
+    return {"as_of": as_of.isoformat(), "available": bool(items),
+            "items": items}
 
 
 def list_snapshots(db, limit: int = 50) -> List[Dict[str, Any]]:
@@ -493,6 +580,18 @@ def warehouse_status(db) -> Dict[str, Any]:
     fin_rows = db.query(func.count(SelectionWarehouseFin.code)).scalar() or 0
     div_rows = db.query(func.count(SelectionWarehouseDividend.code)).scalar() or 0
     stale_days = (date.today() - meta.as_of).days
+    try:
+        from core.selection import wide_store
+        refreshed = wide_store.phase_refreshed_at(db)
+        fin_bounds = wide_store.fin_bounds(db)
+    except Exception:  # noqa: BLE001 — 展示信息失败不影响 data-status
+        refreshed, fin_bounds = {}, {}
+    snap_days, snap_rows = (db.query(
+        func.count(func.distinct(SelectionSnapshot.as_of)),
+        func.count(SelectionSnapshot.id)).one())
+    last_snap = (db.query(func.max(SelectionSnapshot.as_of)).scalar())
+    state_days = (db.query(func.count(func.distinct(SelectionWarehouseState.as_of)))
+                  .scalar() or 0)
     return {
         "ready": True,
         "as_of": meta.as_of.isoformat(),
@@ -500,10 +599,20 @@ def warehouse_status(db) -> Dict[str, Any]:
         if meta.imported_at else None,
         "source_path": meta.source_path,
         "source_size_mb": float(meta.source_size_mb) if meta.source_size_mb else None,
+        # as_of 只表示「快照切换日」，看不出财报/估值是否停更，单独给出：
         "stale_days": stale_days,
+        "fin_max_tag": counts.get("fin_max_tag") or fin_bounds.get("max_tag"),
+        "fin_codes_without_tag": fin_bounds.get("codes_without_tag"),
+        "needs_recalc": bool(counts.get("needs_recalc", False)),
+        "refreshed_at": refreshed,
         "stock_count": stock_rows,
         "fin_count": fin_rows,
         "dividend_count": div_rows,
+        # 历史可回溯覆盖：快照按日留存了几天、近一期是哪天、状态快照几天
+        "snapshot_days": int(snap_days or 0),
+        "snapshot_rows": int(snap_rows or 0),
+        "snapshot_last_as_of": last_snap.isoformat() if last_snap else None,
+        "state_days": int(state_days),
         "counts": counts,
         "wide_db": wide,
     }

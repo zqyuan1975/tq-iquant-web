@@ -51,6 +51,12 @@ DEFAULT_SPECS: Dict[str, dict] = {
         "pool_key": "growth",
         "track": "both",
         "top_n": 100,
+        # 双轨统一总量：forward:historical = 6:4，轨内先截断再统一排名
+        "top_n_total": 100,
+        "track_quota": {"forward": 0.6, "historical": 0.4},
+        # 只给 forward 轨放宽亏损（科技/成长常见），historical 仍按 strict
+        "pe_mode": DEFAULT_PE_MODE,
+        "pe_mode_forward": "loss_discount",
         "weights": {"g_fwd_2y": .35, "neg_peg_fwd": .30, "g_rev_2y": .15,
                     "accel": .10, "roic_trend": .10},
         "weights_hist": {"np_yoy": .35, "neg_peg_hist": .30, "rev_yoy": .20,
@@ -181,6 +187,27 @@ def validate_spec(spec: dict) -> dict:
     top_n = spec.get("top_n", 100)
     if isinstance(top_n, bool) or not isinstance(top_n, int) or not 1 <= top_n <= 1000:
         raise SpecError("top_n 必须是 1..1000 的整数")
+    if "top_n_total" in spec:
+        total = spec["top_n_total"]
+        if isinstance(total, bool) or not isinstance(total, int) \
+                or not 1 <= total <= 1000:
+            raise SpecError("top_n_total 必须是 1..1000 的整数")
+    quota = spec.get("track_quota")
+    if quota is not None:
+        if not isinstance(quota, dict) or set(quota) - {"forward", "historical"}:
+            raise SpecError("track_quota 只允许 forward/historical")
+        if any(isinstance(v, bool) or not isinstance(v, (int, float))
+               for v in quota.values()):
+            raise SpecError("track_quota 权重必须是数字")
+        if abs(sum(float(v) for v in quota.values()) - 1.0) > WEIGHT_TOLERANCE:
+            raise SpecError("track_quota 权重和必须为 1")
+    if "pe_mode_forward" in spec and spec["pe_mode_forward"] not in PE_MODES:
+        raise SpecError("pe_mode_forward 必须是 %s 之一" % "/".join(PE_MODES))
+    extra_gates = spec.get("extra_gates")
+    if extra_gates is not None:
+        if not isinstance(extra_gates, dict):
+            raise SpecError("extra_gates 必须是对象")
+        _check_gates(extra_gates)
 
     if "neutralize" in spec and not isinstance(spec["neutralize"], bool):
         raise SpecError("neutralize 必须是布尔值")

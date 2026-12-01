@@ -39,25 +39,25 @@ from core.selection import validation, wide_db
 REQUIRED_FN = [
     "FN197",  # 年化 ROE %
     "FN336",  # 审计意见
-    "FN96",   # 归母净利（年）
-    "FN307",  # 经营现金流（年）
-    "FN319",  # 营业收入（年）
-    "FN107",  # 经营现金流（期）
-    "FN114",  # 资本开支（期）
-    "FN125",  # 归母净利（期）
-    "FN232",  # 归母净利（季）
-    "FN230",  # 营业收入（季）
-    "FN184",  # 营收同比
-    "FN285",  # 归母净利同比
-    "FN329",  # ROIC
-    "FN202",  # 毛利率
-    "FN228",  # 应计/净利（盈利质量）
-    "FN170",  # 流动比率
+    "FN96",   # 归母净利（报告期）
+    "FN307",  # 近一年经营活动现金流净额（备用：fcf 用 FN107−FN114，不再读此列）
+    "FN319",  # 营业总收入 TTM（万元）
+    "FN107",  # 经营活动现金流净额（报告期）
+    "FN114",  # 购建固定/无形/长期资产支付的现金（资本开支）
+    "FN125",  # 分配股利、利润或偿付利息支付的现金（现金分红代理，非净利）
+    "FN232",  # 归属于母公司所有者的净利润（报告期）
+    "FN230",  # 营业收入（报告期）
+    "FN184",  # 净利润增长率（%）
+    "FN285",  # 业绩预告-本期归母净利同比增幅下限（未来一个报告期）
+    "FN329",  # 投入资本回报率 ROIC
+    "FN202",  # 销售毛利率（%，非金融类）
+    "FN228",  # 经营活动现金净流量与净利润比率
+    "FN170",  # 经营活动现金流净额/负债合计（%），非流动比率（FN159）
     "FN210",  # 资产负债率
     "FN327",  # 有息负债率
-    "FN337",  # 分红率
-    "FN238",  # 总股本（备用）
-    "FN239",  # 流通股本（备用）
+    "FN337",  # 股利支付率（%，仅年报点有效）
+    "FN238",  # 总股本（备用：仅在快照 aux.shares_check_pct 做口径校验）
+    "FN239",  # 流通股本（备用：同上）
 ]
 
 FIN_COLUMNS = ["code", "tag_time", "announce_time"] + REQUIRED_FN
@@ -424,6 +424,12 @@ def import_warehouse(db, path: Optional[str] = None,
     except Exception:
         db.rollback()
         raise
+
+    # 状态日快照（ST/退市/上市日/股东数/股本/行业）：只累积不删除，供历史回放
+    # 按 ≤as_of 还原；重导同一 as_of 只覆盖数值。
+    from core.selection import wide_store
+    wide_store.snapshot_state(db, meta_row["as_of"])
+    db.commit()
 
     return {
         "as_of": meta_row["as_of"].isoformat(),
