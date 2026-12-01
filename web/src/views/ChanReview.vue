@@ -11,12 +11,16 @@ import { useTheme } from '../composables/useTheme'
 import { applyBase, setThemed } from '../utils/chanChartTheme'
 import {
   getChanReviewDates, getChanReview, rebuildChanReview, getChanSignals,
+  getChanReviewIntraday,
+  getChanUniverse, rebuildChanUniverse,
   getChanDiscipline, getChanBacktestRuns, runChanBacktest, getChanBacktestReportUrl,
   getChanBacktestDetail, deleteChanBacktest,
   getChanDataHealth, refreshChanData,
   getChanHoldingsCurve,
   type ChanSignalRow, type ChanDiscipline,
   type ChanBacktestRun, type ChanDataHealth,
+  type ChanReviewDateStatus, type ChanReviewIntradayRow,
+  type ChanUniverseStatus,
 } from '../api/chan'
 import {
   getChanTimetable, getChanTimetableHistory, runChanPremarket, runChanHourly, runChanPostmarket,
@@ -35,6 +39,8 @@ const TABS = [
 ] as const
 
 const dates = ref<string[]>([])
+/** 逐日状态（has_report / in_cache / rebuildable），下拉文案与默认项用 */
+const dateItems = ref<ChanReviewDateStatus[]>([])
 const coverageFrom = ref<string | null>(null)
 const mode = ref<string>('')
 const selectedDate = ref('')
@@ -42,6 +48,103 @@ const markdown = ref('')
 const errorMsg = ref('')
 const notice = ref('')
 const loading = ref(false)
+
+// ---- 缠论票池（≠ 条件选股池）：来源/规模/阈值/口径差异 + 手动重建 ----
+const universe = ref<ChanUniverseStatus | null>(null)
+const universeError = ref('')
+const universeBusy = ref(false)
+async function loadUniverse() {
+  universeError.value = ''
+  try {
+    universe.value = await getChanUniverse()
+  } catch (e: any) {
+    universe.value = null
+    universeError.value = e?.response?.data?.message || e?.message || '票池现状读取失败'
+  }
+}
+
+const SOURCE_LABEL: Record<string, string> = {
+  cache_files: '已缓存 K 线标的（冻结，不做全市场重建）',
+  tq_full_market: 'TQ 全市场快照（按原包筛选口径重建）',
+}
+
+const universeThresholdText = computed(() => {
+  const t: any = universe.value?.chan_thresholds || {}
+  if (!Object.keys(t).length) return '阈值未披露（vendored config.yaml 读取失败）'
+  const range = Array.isArray(t['换手率区间']) && t['换手率区间'].length >= 2
+    ? `${(Number(t['换手率区间'][0]) * 100).toFixed(1)}%–${(Number(t['换手率区间'][1]) * 100).toFixed(1)}%`
+    : '—'
+  return `总市值下限 主板 ${t['市值下限_主板亿'] ?? '—'} 亿 / 创业板 ${t['市值下限_创业板亿'] ?? '—'} 亿`
+    + ` / 科创板 ${t['市值下限_科创板亿'] ?? '—'} 亿；近 20 日均额 ${t['日均成交额亿'] ?? '—'} 亿；`
+    + `换手率 ${range}；次新不剔除`
+})
+
+const selectionContrastText = computed(() => {
+  const t: any = universe.value?.selection_thresholds || {}
+  if (!Object.keys(t).length) return '条件选股口径：流通市值 ≥20 亿（默认）'
+  return `条件选股口径：${t['市值口径'] || '流通市值'} ≥${t['流通市值下限亿'] ?? '—'} 亿；`
+    + `剔 ST/退市；次新 ${t['次新天数'] ?? '—'} 天内剔除`
+})
+
+const universeBuildText = computed(() => {
+  const b = universe.value?.last_build
+  if (!b) return '尚无重建记录（票池 = 已缓存标的）'
+  const pieces = [`${b.built_at || '—'} 重建 ${b.day || '—'}`]
+  if (b.requested != null) pieces.push(`全市场 ${b.requested}`)
+  if (b.after_liquidity != null) pieces.push(`过流动性 ${b.after_liquidity}`)
+  if (b.after_risk != null) pieces.push(`过风险 ${b.after_risk}`)
+  if (b.pool_size != null) pieces.push(`入选 ${b.pool_size}`)
+  if (Array.isArray(b.added)) pieces.push(`新增 ${b.added.length}`)
+  return pieces.join(' · ')
+})
+
+const universeBuildNotes = computed(() => (universe.value?.last_build?.notes || []).filter(Boolean))
+
+async function rebuildUniverse() {
+  const u = universe.value
+  const enabled = !!u?.enabled
+  const text = enabled
+    ? [
+      '确认重建缠论候选票池？',
+      '',
+      '会做什么：',
+      '· 拉 TQ 全市场快照 → 覆盖 vendored screener_default.json；',
+      '· 按原包流动性/风险口径筛选 → 达标票补日 K；',
+      '· 覆盖 data/chan/universe.json（来源/规模/阈值/缺失统计全量披露）。',
+      '',
+      '耗时：全市场取数 + 筛选约 1–3 分钟；新增标的补日 K 按数量叠加，可能更久。',
+      '',
+      '影响：只改缠论票池与后续 30 分钟调度候选；不改条件选股池、不改持仓、不下单。',
+      '重建期间请勿重复触发。',
+    ].join('\n')
+    : [
+      '当前 chan.universe.enabled=false（默认关闭）：',
+      '重建会直接返回 disabled，不取数、不覆盖任何缓存，实盘票池不变。',
+      '',
+      '仍要发起一次确认请求（用于验证接口与查看后端原因）吗？',
+    ].join('\n')
+  if (!window.confirm(text)) return
+  universeBusy.value = true
+  universeError.value = ''
+  notice.value = ''
+  errorMsg.value = ''
+  try {
+    const r: any = await rebuildChanUniverse()
+    if (r?.ok) {
+      notice.value = `候选票池已重建：全市场 ${r.requested ?? '—'} 只 → 入选 ${(r.codes || []).length} 只`
+        + `（新增 ${(r.added || []).length}）`
+      await loadUniverse()
+      await loadDates()
+    } else {
+      errorMsg.value = `票池重建未完成：${r?.message || r?.reason_code || '未知原因'}`
+      await loadUniverse()
+    }
+  } catch (e: any) {
+    errorMsg.value = `票池重建失败：${e?.response?.data?.message || e?.message || '未知错误'}`
+  } finally {
+    universeBusy.value = false
+  }
+}
 
 // ---- 数据连接层健康（平台 TDX 唯一通道：免费本地 tqcenter，锚定 tdx_path） ----
 const health = ref<ChanDataHealth | null>(null)
@@ -173,13 +276,98 @@ async function loadDates() {
   try {
     const d = await getChanReviewDates()
     dates.value = d.dates || []
+    dateItems.value = d.items || dates.value.map((x) => ({
+      date: x, has_report: false, in_cache: true, rebuildable: true,
+    }))
     coverageFrom.value = d.coverage_from || null
     mode.value = d.mode || ''
     if (!selectedDate.value && dates.value.length) {
-      selectedDate.value = dates.value[dates.value.length - 1]
+      // 默认选「最近一个有归档复盘」的日期；都没有才退到最新交易日
+      const withReport = dateItems.value.filter((x) => x.has_report)
+      selectedDate.value = withReport.length
+        ? withReport[withReport.length - 1].date
+        : dates.value[dates.value.length - 1]
     }
+    if (!freeDate.value && selectedDate.value) freeDate.value = selectedDate.value
   } catch (e: any) {
     errorMsg.value = e?.message || '加载日期列表失败'
+  }
+}
+
+/** 下拉文案：该日是否有归档复盘、能否用缓存重算（不伪造结果） */
+function dateLabel(d: string) {
+  const it = dateItems.value.find((x) => x.date === d)
+  if (!it) return d
+  if (it.has_report) return `${d} · 有复盘`
+  if (it.rebuildable) return `${d} · 无复盘（可重算）`
+  return `${d} · 无数据`
+}
+
+const selectedDateStatus = computed<ChanReviewDateStatus | null>(
+  () => dateItems.value.find((x) => x.date === selectedDate.value) || null,
+)
+
+/** 自由输入日期（YYYY-MM-DD）：先判「能不能查/能不能重算」，覆盖外不给假选项 */
+const freeDate = ref('')
+
+const freeDateInfo = computed(() => {
+  const raw = (freeDate.value || '').trim()
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(raw)) {
+    return { text: '请输入 YYYY-MM-DD', jumpable: false, rebuildable: false }
+  }
+  const it = dateItems.value.find((x) => x.date === raw)
+  if (it) {
+    return {
+      text: it.has_report ? '交易日 · 有归档复盘' : '交易日且有缓存 · 可重算',
+      jumpable: true, rebuildable: it.rebuildable,
+    }
+  }
+  const ds = dates.value
+  const inRange = ds.length > 0 && raw >= ds[0] && raw <= ds[ds.length - 1]
+  return inRange
+    ? { text: '非交易日（不在交易日历内）', jumpable: false, rebuildable: false }
+    : { text: '超出缓存覆盖 · 无数据', jumpable: false, rebuildable: false }
+})
+
+function jumpFreeDate(rebuildAfter = false) {
+  const day = (freeDate.value || '').trim()
+  if (!freeDateInfo.value.jumpable) return
+  const changed = day !== selectedDate.value
+  selectedDate.value = day
+  if (!changed && tab.value === 'review') { loadReview(); loadIntraday() }
+  if (rebuildAfter) rebuild()
+}
+
+// ---- 盘中 30 分钟信号复核（该日候选池 → 次日 14:30 收线根判定）----
+const intraday = ref<{
+  date: string
+  trade_date: string | null
+  candidates: ChanReviewIntradayRow[]
+  rows: ChanReviewIntradayRow[]
+  gate_failed?: Array<{ code: string; wyckoff_score?: number; ma_score?: number }>
+  note?: string | null
+  error?: string | null
+  sources?: string[]
+} | null>(null)
+const intradayLoading = ref(false)
+const intradayError = ref('')
+
+async function loadIntraday() {
+  if (!selectedDate.value) return
+  const day = selectedDate.value
+  intradayLoading.value = true
+  intradayError.value = ''
+  try {
+    const d = await getChanReviewIntraday(day)
+    if (day !== selectedDate.value) return   // 切日期后旧响应丢弃
+    intraday.value = d
+    if (d.error) intradayError.value = d.error
+  } catch (e: any) {
+    if (day !== selectedDate.value) return
+    intraday.value = null
+    intradayError.value = e?.response?.data?.message || e?.message || '盘中信号复核加载失败'
+  } finally {
+    if (day === selectedDate.value) intradayLoading.value = false
   }
 }
 
@@ -216,7 +404,7 @@ async function rebuild() {
 
 watch(tab, (t) => { if (t === 'signals') loadSignals() })
 watch(selectedDate, () => {
-  if (tab.value === 'review') loadReview()
+  if (tab.value === 'review') { loadReview(); loadIntraday() }
   if (tab.value === 'signals') loadSignals()
 })
 
@@ -601,6 +789,7 @@ function renderCurve() {
 watch(tab, (t) => { if (t === 'review') nextTick(renderCurve) })
 
 onMounted(async () => {
+  void loadUniverse()
   await loadHealth()
   await loadDates()
   await Promise.all([loadReview(), loadDiscipline(), loadRuns(), loadCurve()])
@@ -632,20 +821,85 @@ void renderedMarkdown
       </button>
     </PageHeader>
 
+    <!-- 缠论票池：来源/规模/阈值 + 与条件选股的口径差异（底部可手动重建） -->
+    <div class="card" style="padding:12px 14px;margin-bottom:12px" data-test="chan-universe">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <strong style="font-size:13px">缠论票池</strong>
+        <span class="status-chip">
+          <span class="status-dot" :class="universe?.enabled ? 'online' : 'offline'" />
+          {{ universe ? (universe.enabled ? '重建已启用' : '未启用（冻结缓存）') : '读取中…' }}
+        </span>
+        <span class="status-chip" data-test="chan-universe-source">
+          来源 {{ SOURCE_LABEL[universe?.source || ''] || universe?.source || '—' }}
+        </span>
+        <span class="status-chip" data-test="chan-universe-scale">
+          生效 {{ universe?.effective_codes ?? '—' }} 只（缓存 {{ universe?.cache_codes ?? '—' }}
+          + 重建 {{ universe?.selected_codes ?? '—' }}）
+        </span>
+        <span class="status-chip">上限 {{ universe?.max_codes ? universe.max_codes + ' 只' : '不限' }}</span>
+        <span style="flex:1" />
+        <button class="btn btn-sm" data-test="chan-universe-rebuild"
+                :disabled="universeBusy" @click="rebuildUniverse">
+          {{ universeBusy ? '重建中…' : (universe?.enabled ? '↻ 重建票池' : '↻ 发起重建（未启用）') }}
+        </button>
+        <button class="btn btn-sm" :disabled="universeBusy" @click="loadUniverse">刷新</button>
+      </div>
+
+      <div v-if="universeError" class="chan-msg chan-msg-error" style="margin-top:8px">
+        {{ universeError }}
+      </div>
+
+      <div style="margin-top:8px;font-size:12px;color:var(--ink-soft)" data-test="chan-universe-threshold">
+        当前阈值：{{ universeThresholdText }}
+      </div>
+      <div style="margin-top:4px;font-size:12px;color:var(--ink-faint)" data-test="chan-universe-contrast">
+        {{ selectionContrastText }}
+      </div>
+      <div style="margin-top:4px;font-size:12px;color:var(--ink-faint)" data-test="chan-universe-note">
+        {{ universe?.note || '缠论票池 ≠ 条件选股池（选股用流通市值 20 亿）' }}
+      </div>
+      <div style="margin-top:6px;font-size:12px;color:var(--ink-soft)" data-test="chan-universe-build">
+        上次重建：{{ universeBuildText }}
+      </div>
+      <ul v-if="universeBuildNotes.length" style="margin:4px 0 0;padding-left:18px;font-size:12px;color:var(--warn)">
+        <li v-for="(n, i) in universeBuildNotes" :key="i">{{ n }}</li>
+      </ul>
+      <div v-if="universe && !universe.enabled" data-test="chan-universe-disabled"
+           style="margin-top:6px;font-size:12px;color:var(--warn)">
+        未启用（chan.universe.enabled=false）：票池 = 已缓存 K 线标的，重建不会改变实盘票池，
+        也不会覆盖任何缓存。
+      </div>
+    </div>
+
     <div class="frame">
       <div class="frame-head">
         <span class="frame-num">00</span>
         <span class="frame-title">查询日期</span>
         <div class="frame-actions">
           <select v-model="selectedDate" class="field-select">
-            <option v-for="d in dates" :key="d" :value="d">{{ d }}</option>
+            <option v-for="d in dates" :key="d" :value="d">{{ dateLabel(d) }}</option>
           </select>
           <button class="btn btn-sm" :disabled="loading" @click="rebuild">PIT 重算该日</button>
         </div>
       </div>
       <div class="frame-body">
+        <!-- 自由输入任意日期：先给判定（交易日/非交易日/超出覆盖），再决定跳转或重算 -->
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin:0 0 10px">
+          <input v-model="freeDate" type="date" class="field-select" style="width:160px"
+                 data-test="review-date-input" @keyup.enter="jumpFreeDate()" />
+          <button class="btn btn-sm" :disabled="!freeDateInfo.jumpable"
+                  data-test="review-date-jump" @click="jumpFreeDate()">确认跳转</button>
+          <button class="btn btn-sm" :disabled="!freeDateInfo.rebuildable"
+                  data-test="review-date-rebuild" @click="jumpFreeDate(true)">PIT 重算该日</button>
+          <span class="form-hint" style="margin:0"
+                :style="{ color: freeDateInfo.jumpable ? '' : '#c0392b' }"
+                data-test="review-date-status">{{ freeDateInfo.text }}</span>
+        </div>
         <div v-if="errorMsg" class="card chan-msg chan-msg-error">{{ errorMsg }}</div>
         <div v-if="notice" class="card chan-msg chan-msg-ok">{{ notice }}</div>
+        <p v-if="selectedDateStatus && !selectedDateStatus.has_report" class="form-hint" style="margin:0">
+          该日无归档复盘{{ selectedDateStatus.rebuildable ? '；缓存有当日 K 线，可直接点「PIT 重算该日」生成' : '，且缓存未覆盖该日' }}。
+        </p>
       </div>
     </div>
 
@@ -730,6 +984,69 @@ void renderedMarkdown
 
     <!-- 复盘结果：分节装进平台 frame -->
     <div v-if="tab === 'review'">
+      <!-- 盘中 30 分钟信号复核：该日候选池 → 次日 14:30 收线根判定（与实盘同一判据） -->
+      <div class="frame" data-test="intraday-review">
+        <div class="frame-head">
+          <span class="frame-num">30′</span>
+          <span class="frame-title">盘中 30 分钟信号复核（次日 14:30 收线根）</span>
+          <div class="frame-actions">
+            <button class="btn btn-sm" :disabled="intradayLoading" data-test="intraday-reload"
+                    @click="loadIntraday">
+              {{ intradayLoading ? '判定中…' : '↻ 重新计算' }}
+            </button>
+          </div>
+        </div>
+        <div class="frame-body">
+          <div v-if="intradayLoading" class="card empty-state">判定中…（无判定记录的标的需按 30 分钟缓存复算，首票约 10~30 秒）</div>
+          <div v-else-if="intradayError" class="card chan-msg chan-msg-error">{{ intradayError }}</div>
+          <template v-else-if="intraday">
+            <p class="form-hint" style="margin:0 0 8px">
+              候选池 {{ intraday.candidates?.length || 0 }} 只（该日买点成立 ＋ 威科夫≥2 ＋ 均线≥5）
+              <span v-if="intraday.gate_failed?.length">｜三步法闸未过 {{ intraday.gate_failed.length }} 只</span>
+              <span v-if="intraday.trade_date">｜判定日 {{ intraday.trade_date }} 14:30</span>
+              <span v-if="intraday.note">｜{{ intraday.note }}</span>
+            </p>
+            <table v-if="intraday.rows.length" class="data-table" style="width:100%;font-size:12.5px">
+              <thead><tr>
+                <th style="width:150px">代码 / 名称</th>
+                <th style="width:90px">买点</th>
+                <th style="width:90px">威科夫/均线</th>
+                <th style="width:70px">底分型</th>
+                <th style="width:90px">MACD金叉</th>
+                <th style="width:130px">量能影子</th>
+                <th style="width:70px">判定</th>
+                <th style="width:110px">建单/成交</th>
+                <th>卡在哪一条</th>
+                <th style="width:60px">来源</th>
+              </tr></thead>
+              <tbody>
+                <tr v-for="r in intraday.rows" :key="r.code" :data-code="r.code">
+                  <td>{{ r.code }} {{ r.name || '' }}</td>
+                  <td>{{ r.buy_signal || '—' }}</td>
+                  <td>{{ r.wyckoff_score ?? '—' }} / {{ r.ma_score ?? '—' }}</td>
+                  <td>{{ r.bottom_fractal ? '✓' : '✗' }}</td>
+                  <td>{{ r.macd_golden_cross ? '✓' : '✗' }}</td>
+                  <td>
+                    <span v-if="r.volume_ratio === null || r.volume_ratio === undefined">—</span>
+                    <span v-else>{{ r.volume_ratio }}{{ r.volume_pass ? ' 配合' : ' 不配合' }}</span>
+                  </td>
+                  <td>{{ r.entry_ok ? '触发' : (r.stale ? 'stale' : '未触发') }}</td>
+                  <td>
+                    <template v-if="r.order">
+                      {{ r.order.status }}<span v-if="r.filled"> · 已成交</span>
+                    </template>
+                    <span v-else>未建单</span>
+                  </td>
+                  <td>{{ r.blocked_at || '—' }}</td>
+                  <td><span class="status-chip">{{ r.source }}</span></td>
+                </tr>
+              </tbody>
+            </table>
+            <div v-else class="card empty-state">该日无候选，无需复核</div>
+          </template>
+        </div>
+      </div>
+
       <div v-if="loading" class="card empty-state">加载中…</div>
       <div v-else-if="!reviewSections.length" class="card empty-state">该日暂无归档报告，可点上方「PIT 重算该日」生成</div>
       <template v-else>

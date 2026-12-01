@@ -20,6 +20,7 @@ import {
   getChanBlacklist, blockChanCode, releaseChanCode, liquidateChanCode,
   type ChanBlacklistStatus, type ChanBlacklistEntry,
   getChanMonitor, type ChanMonitorSnapshot,
+  getChanUniverse, rebuildChanUniverse, type ChanUniverseStatus,
 } from '../api/chan'
 
 // ---- 自动调度器（30 分钟根收盘） ----
@@ -83,6 +84,52 @@ async function doIntraday() {
   } finally {
     intraBusy.value = false
   }
+}
+
+// ---- 候选票池（缠论票池 ≠ 条件选股池） ----
+const universe = ref<ChanUniverseStatus | null>(null)
+const universeBusy = ref(false)
+async function loadUniverse() {
+  try { universe.value = await getChanUniverse() }
+  catch { universe.value = null }
+}
+async function refreshUniverse() {
+  if (!universe.value?.enabled) {
+    errorMsg.value = '票池重建默认关闭（config.chan.universe.enabled=false）：'
+      + '当前票池 = 已缓存 K 线标的集合，未做全市场重建'
+    return
+  }
+  universeBusy.value = true
+  notice.value = ''
+  errorMsg.value = ''
+  try {
+    const r: any = await rebuildChanUniverse()
+    if (r?.ok) notice.value = `候选票池已重建：全市场 ${r.requested ?? '—'} → 达标 ${(r.codes || []).length} 只（新增 ${(r.added || []).length}）`
+    else errorMsg.value = `票池重建未完成：${r?.message || r?.reason_code || '未知原因'}`
+    await loadUniverse()
+  } catch (e: any) {
+    errorMsg.value = e?.response?.data?.message || e?.message || '票池重建失败'
+  } finally { universeBusy.value = false }
+}
+const universeText = computed(() => {
+  const u = universe.value
+  if (!u) return '票池：—'
+  if (!u.enabled) return '票池：冻结缓存（重建未启用）'
+  return `票池：${u.effective_codes} 只（缓存 ${u.cache_codes} + 重建 ${u.selected_codes}）`
+})
+const chanThresholdText = computed(() => {
+  const t: any = universe.value?.chan_thresholds || {}
+  return `总市值 主板${t['市值下限_主板亿'] ?? '—'}亿/创业板${t['市值下限_创业板亿'] ?? '—'}亿/`
+    + `科创板${t['市值下限_科创板亿'] ?? '—'}亿；换手率 ${fmtRange(t['换手率区间'])}；`
+    + `近20日均额 ${t['日均成交额亿'] ?? '—'}亿×量能系数；次新不剔除`
+})
+const selectionThresholdText = computed(() => {
+  const t: any = universe.value?.selection_thresholds || {}
+  return `流通市值 ≥${t['流通市值下限亿'] ?? '—'}亿；剔 ST/退市；次新 ${t['次新天数'] ?? '—'} 天内剔除`
+})
+function fmtRange(v: any): string {
+  if (!Array.isArray(v) || v.length < 2) return '—'
+  return `${(Number(v[0]) * 100).toFixed(1)}%–${(Number(v[1]) * 100).toFixed(1)}%`
 }
 
 // ---- 数据连接层健康（平台 TDX 唯一通道） ----
@@ -734,7 +781,7 @@ async function doExecute(s: ChanSheet) {
   }
 }
 
-onMounted(() => { load(); loadHealth(); loadScheduler(); loadEngineStatus(); loadReconcile(); loadBlacklist(); startMonitorPolling() })
+onMounted(() => { load(); loadHealth(); loadScheduler(); loadEngineStatus(); loadReconcile(); loadBlacklist(); loadUniverse(); startMonitorPolling() })
 onBeforeUnmount(() => {
   if (monitorTimer != null) { window.clearInterval(monitorTimer); monitorTimer = null }
 })
@@ -859,7 +906,50 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div class="frame">
+    <div class="frame" data-test="chan-universe-panel">
+      <div class="frame-head">
+        <span class="frame-num">池</span>
+        <span class="frame-title">候选票池（缠论票池 ≠ 条件选股池）</span>
+        <div class="frame-actions">
+          <span class="status-chip" data-test="chan-universe-summary">{{ universeText }}</span>
+          <button class="btn btn-sm" data-test="chan-universe-refresh"
+            :disabled="universeBusy" @click="refreshUniverse">
+            {{ universeBusy ? '重建中…' : '↻ 重建票池' }}
+          </button>
+        </div>
+      </div>
+      <div class="frame-body">
+        <div class="chan-msg" :class="universe?.enabled ? 'chan-msg-ok' : ''">
+          <p class="chan-line">
+            <b>口径差异：</b>{{ universe?.note
+              || '缠论票池与条件选股是两套独立闸门：市值口径、次新与风控判据都不同，'
+                 + '同一只票一边过一边不过属正常，不是数据错误。' }}
+          </p>
+          <p class="chan-line">
+            <span>来源 <b>{{ universe?.source || '—' }}</b></span>
+            <span>缓存标的 <b>{{ universe?.cache_codes ?? '—' }}</b></span>
+            <span>重建选出 <b>{{ universe?.selected_codes ?? '—' }}</b></span>
+            <span>当前生效 <b>{{ universe?.effective_codes ?? '—' }}</b></span>
+            <span>上限 <b>{{ universe?.max_codes ? universe.max_codes : '不限' }}</b></span>
+          </p>
+          <p class="chan-line" v-if="universe">
+            <span>缠论筛选口径（仅 source=tq_full_market 重建时生效；默认关闭＝票池不设市值闸，就是已有缓存标的）：{{ chanThresholdText }}</span>
+          </p>
+          <p class="chan-line" v-if="universe">
+            <span>条件选股口径：{{ selectionThresholdText }}</span>
+          </p>
+          <p class="chan-line" v-if="universe?.last_build">
+            上次重建 {{ universe.last_build.built_at || '—' }}：全市场
+            {{ universe.last_build.requested ?? '—' }} → 流动性后
+            {{ universe.last_build.after_liquidity ?? '—' }} → 风险后
+            {{ universe.last_build.after_risk ?? '—' }}，新增
+            {{ (universe.last_build.added || []).length }} 只
+          </p>
+        </div>
+      </div>
+    </div>
+
+    <div class="frame" data-test="chan-sheet-build-panel">
       <div class="frame-head"><span class="frame-num">01</span><span class="frame-title">生成命令单（服务端按 v1.2 强制计算数量与纪律闸）</span></div>
       <div class="frame-body">
         <div class="card" style="padding:12px">

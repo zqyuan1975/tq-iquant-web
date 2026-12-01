@@ -8,8 +8,71 @@ export interface ChanCoverage {
   n_symbols?: number
 }
 
+export interface ChanReviewDateStatus {
+  date: string
+  /** 该日有归档复盘（reports/report_YYYYMMDD.md） */
+  has_report: boolean
+  /** 该日在日线缓存覆盖区间内（有数据、可判定） */
+  in_cache: boolean
+  /** 可由缓存 PIT 重算（当前等价 in_cache） */
+  rebuildable: boolean
+}
+
 export interface ChanReviewDateInfo extends ChanCoverage {
   dates: string[]
+  /** 逐日状态；dates 字段保留纯字符串数组兼容旧逻辑 */
+  items?: ChanReviewDateStatus[]
+}
+
+/** 候选票池披露（缠论票池 ≠ 条件选股池：总市值分档 vs 流通市值 20 亿） */
+export interface ChanUniverseStatus {
+  enabled: boolean
+  source: 'cache_files' | 'tq_full_market' | string
+  max_codes: number
+  fetch_kline: boolean
+  cache_codes: number
+  selected_codes: number
+  effective_codes: number
+  last_build: null | {
+    built_at?: string
+    day?: string
+    requested?: number
+    pool_size?: number
+    after_liquidity?: number
+    after_risk?: number
+    added?: string[]
+    notes?: string[]
+  }
+  chan_thresholds: Record<string, unknown>
+  selection_thresholds: Record<string, unknown>
+  note: string
+}
+
+/** 盘中 30 分钟信号复核的一行（候选 → 次日 14:30 判定 → 建单/成交） */
+export interface ChanReviewIntradayRow {
+  code: string
+  name: string | null
+  buy_signal: string | null
+  entry_price: number | null
+  stop_loss: number | null
+  wyckoff_score: number | null
+  ma_score: number | null
+  judge_date: string | null
+  judge_status: string | null
+  entry_ok: boolean
+  bottom_fractal: boolean
+  macd_golden_cross: boolean
+  stale: boolean
+  volume_ratio: number | null
+  volume_pass: boolean | null
+  volume_threshold: number | null
+  judge_detail: string | null
+  ordered: boolean
+  filled: boolean
+  order: { sheet_id: number; status: string; filled_qty?: number | null } | null
+  blocked_at: string | null
+  /** 记录 = 读已有判定记录；重算 = 用 30 分钟缓存按同一判据复算 */
+  source: string
 }
 
 export interface ChanSignalRow {
@@ -101,6 +164,22 @@ export async function rebuildChanReview(date: string) {
   return res.data.data
 }
 
+/** 盘中 30 分钟信号复核：候选池 → 次日 14:30 判定 → 建单/成交 */
+export async function getChanReviewIntraday(date: string) {
+  const res = await api.get<ApiResponse<{
+    date: string
+    trade_date: string | null
+    candidates: ChanReviewIntradayRow[]
+    rows: ChanReviewIntradayRow[]
+    buy_count?: number
+    blocked?: string[]
+    gate_failed?: Array<{ code: string; wyckoff_score?: number; ma_score?: number }>
+    sources?: string[]
+    note?: string | null
+    error?: string | null
+  }>>('/chan/review/intraday', { params: { date }, timeout: 180000 })
+  return res.data.data
+}
 export async function getChanSignals(date: string, codes?: string[]) {
   // 首次全市场 PIT 复算约 29.5s；给 90s 余量，后端按 (date,codes,数据指纹) 缓存后秒开
   const res = await api.get<ApiResponse<{
@@ -112,6 +191,19 @@ export async function getChanSignals(date: string, codes?: string[]) {
 
 export async function getChanDiscipline() {
   const res = await api.get<ApiResponse<ChanDiscipline>>('/chan/discipline')
+  return res.data.data
+}
+
+/** 候选票池现状：来源/规模/阈值 + 与条件选股的口径差异（只读） */
+export async function getChanUniverse() {
+  const res = await api.get<ApiResponse<ChanUniverseStatus>>('/chan/universe')
+  return res.data.data
+}
+
+/** 手动触发一次盘后重建（受 chan.universe.enabled 闸门约束；关闭时直接返回 disabled） */
+export async function rebuildChanUniverse(date?: string) {
+  const res = await api.post<ApiResponse<Record<string, unknown>>>(
+    '/chan/universe/rebuild', date ? { date } : {}, { timeout: 300000 })
   return res.data.data
 }
 

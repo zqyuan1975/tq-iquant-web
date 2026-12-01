@@ -9,7 +9,17 @@ vi.mock('vue-router', () => ({
 
 vi.mock('../api/chan', () => ({
   getChanReviewDates: vi.fn().mockResolvedValue({
-    dates: ['2026-11-24', '2026-11-25'], coverage_from: '2025-02-27', mode: 'restricted',
+    dates: ['2026-11-18', '2026-11-24', '2026-11-25'],
+    items: [
+      { date: '2026-11-18', has_report: false, in_cache: true, rebuildable: true },
+      { date: '2026-11-24', has_report: false, in_cache: true, rebuildable: true },
+      { date: '2026-11-25', has_report: true, in_cache: true, rebuildable: true },
+    ],
+    coverage_from: '2025-02-27', mode: 'restricted',
+  }),
+  getChanReviewIntraday: vi.fn().mockResolvedValue({
+    date: '2026-11-25', trade_date: '2026-11-26',
+    candidates: [], rows: [], note: '该日无三步选股候选',
   }),
   getChanReview: vi.fn().mockResolvedValue({ date: '2026-11-25', markdown: '# 复盘\n测试内容' }),  rebuildChanReview: vi.fn(),
   getChanSignals: vi.fn().mockResolvedValue({
@@ -27,6 +37,18 @@ vi.mock('../api/chan', () => ({
     version: '1.2', risk_per_trade: 0.006, frozen: { position_cap: { 强势: 0.3 } },
     warnings: [], sync_ok: true,
   }),
+  getChanUniverse: vi.fn().mockResolvedValue({
+    enabled: false, source: 'cache_files', max_codes: 0, fetch_kline: true,
+    cache_codes: 219, selected_codes: 0, effective_codes: 219, last_build: null,
+    chan_thresholds: {
+      市值口径: '总市值', 市值下限_主板亿: 200, 市值下限_创业板亿: 100,
+      市值下限_科创板亿: 150, 换手率区间: [0.02, 0.15], 日均成交额亿: 30,
+      剔除次新: false, 剔除ST: true, 剔除退市: true,
+    },
+    selection_thresholds: { 市值口径: '流通市值', 流通市值下限亿: 20, 次新天数: 365 },
+    note: '缠论票池 ≠ 条件选股池：缠论按总市值分档，条件选股按流通市值 20 亿。',
+  }),
+  rebuildChanUniverse: vi.fn(),
   getChanBacktestRuns: vi.fn().mockResolvedValue([]),
   runChanBacktest: vi.fn(),
   getChanBacktestReportUrl: (id: number) => `/api/chan/backtest/${id}/report`,
@@ -197,6 +219,32 @@ describe('ChanReview.vue — 缠论投研页', () => {
     // 12 行表被折叠包裹，2 行短表保持裸表格
     expect(w.findAll('.md-table-fold table').length).toBe(1)
     expect(w.findAll('table').length).toBe(2)
+  })
+
+  it('自由输入日期三分判定：交易日可查 / 非交易日 / 超出覆盖不给重算', async () => {
+    const w = mount(ChanReview)
+    await flushPromises()
+    const input = w.find('[data-test="review-date-input"]')
+    const status = () => w.find('[data-test="review-date-status"]').text()
+    const rebuildBtn = () => w.find('[data-test="review-date-rebuild"]')
+
+    await input.setValue('2026-11-25')
+    expect(status()).toContain('有归档复盘')
+    expect((rebuildBtn().element as HTMLButtonElement).disabled).toBe(false)
+
+    await input.setValue('2026-11-20')          // 区间内但不在交易日历
+    expect(status()).toContain('非交易日')
+    expect((rebuildBtn().element as HTMLButtonElement).disabled).toBe(true)
+
+    await input.setValue('2024-01-02')          // 早于覆盖起点
+    expect(status()).toContain('超出缓存覆盖')
+    expect((rebuildBtn().element as HTMLButtonElement).disabled).toBe(true)
+
+    await input.setValue('2026-11-18')
+    expect(status()).toContain('交易日且有缓存')
+    await w.find('[data-test="review-date-jump"]').trigger('click')
+    await flushPromises()
+    expect((w.find('select').element as HTMLSelectElement).value).toBe('2026-11-18')
   })
 
   it('报告表格卡片化：数字格右对齐 + 买点徽章 + 点击行跳信号明细筛选', async () => {
@@ -386,6 +434,19 @@ describe('ChanLive.vue — 缠论实盘页', () => {
     // 账户持仓明细（可卖数量单独可见，T+1 锁定能看出来）
     expect(panel.text()).toContain('000001')
     expect(panel.text()).toContain('800')
+  })
+
+  it('候选票池面板明示「缠论票池 ≠ 条件选股池」与两套市值口径', async () => {
+    const w = mount(ChanLive)
+    await flushPromises()
+    const panel = w.find('[data-test="chan-universe-panel"]')
+    expect(panel.exists()).toBe(true)
+    // 默认关闭：票池 = 冻结缓存，不能让人以为已经在跑全市场重建
+    expect(panel.text()).toContain('冻结缓存')
+    // 两套口径必须在页面上同时可见，避免两边打架时被当成故障排查
+    expect(panel.text()).toContain('缠论票池 ≠ 条件选股池')
+    expect(panel.text()).toContain('总市值')
+    expect(panel.text()).toContain('流通市值')
   })
 
   it('探测按钮触发显式探测（探活 + 持仓快照）', async () => {
