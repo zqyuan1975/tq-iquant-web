@@ -139,6 +139,13 @@ live:
   bridge_connect_timeout_seconds: 3
   # 成交价相对审批价的偏离告警阈值（%）；<=0 关闭监控。
   fill_price_deviation_pct: 1.0
+  # 盘后对账重锚（默认关闭）：交易日 time（默认 15:05）把基准/昨收/末值对齐到当日
+  # 真实总资产，峰值取 max(旧峰值, 当前净值) 不回撤，用于每天归零真实-虚拟偏差；
+  # 仅当当日账户快照存在且日期=今天才执行，同一交易日同一组合只成功一次。
+  baseline_auto_reset:
+    enabled: false
+    time: "15:05"
+    retry_offsets_minutes: [5, 15]
   # 行情轮询窗口（Asia/Shanghai，左闭右开）：窗口外停 BarPoller 行情拉取。
   quote_polling:
     enabled: true
@@ -190,6 +197,9 @@ live:
     # 落在 15:00 之后（当日覆盖登记依赖这一点，不要缩到 15:00 之前）
     window_start: "09:15"
     window_end: "15:05"
+    # 盘前历史缺口回填起点（默认 09:05）：09:15 前先把昨日及更早的分钟缺口补齐，
+    # 该窗口内不做 intraday 轮询；历史已齐全的标的跳过请求与写库。空串 = 关闭。
+    pre_open_backfill_start: "09:05"
     retry_times: 2
     retry_backoff_seconds: 1.5
     request_timeout_seconds: 5
@@ -208,6 +218,9 @@ tq_trade:
   account_type: stock
   auto_confirm_dialog: true
   cancel_unfilled_minutes: 3
+  # TDX「已点击发送但委托表始终无此单」被判 expired/rejected 后的补报次数上限
+  # （默认 1，0=关闭）。判废前已复核委托表（查询成功且无踪迹），故不会与在途单重复。
+  unclaimed_retry_max: 1
   client_path: ''
   price_mode: my
   # 新建实盘会话未显式选引擎时的默认交易引擎
@@ -215,7 +228,15 @@ tq_trade:
   # 次日盘前（集合竞价）执行日线级信号单
   pre_open_auction_enabled: true
   pre_open_auction_end_time: "09:20"
+  # 盘前委托价的**可选让价上限**（%）：null/留空 = 不设上限（直接取涨跌停内收 1 跳，
+  # 竞价单一价撮合不会买贵/卖低）；0–10 = 上限（买 min(涨停−1跳, 信号价×(1+上限))）；
+  # 0 = 完全不让价。此处 2.0 只是模板显式值，代码缺省为 null。
   pre_open_auction_price_bias_pct: 2.0
+  # 日线风控两段式裁定：15:05 预判（只留档，不生成可执行单）→ 16:00 终审
+  # （通达信本地日线已落盘，判据与回测同源）。仅 execution_mode=auto/shadow 生效；
+  # 次日盘前放行闸只认 final，缺失（未裁定）则该持仓风控单当日不放行并告警。
+  daily_risk_precheck_time: "15:05"
+  daily_risk_final_time: "16:00"
   # 顺延单积压告警（0=关闭）
   deferred_backlog_warn_count: 0
   deferred_backlog_warn_days: 0
@@ -264,10 +285,10 @@ incremental_backtest:
 investment_board:
   auto_refresh:
     enabled: true
-    times: ["09:05", "16:00"]          # 日线
+    times: ["09:05", "16:10"]          # 日线（16:10 错开 16:00 日线风控终审）
     period: 1d
     scope: all
-    times_30m: ["11:35", "16:00"]      # 30m 行业层（午休 + 盘后）
+    times_30m: ["11:35", "16:10"]      # 30m 行业层（午休 + 盘后）
     scope_30m: industries
     retry_partial: true                # 截断后在下一个放行窗补跑一次
     retry_cooldown_minutes: 5
