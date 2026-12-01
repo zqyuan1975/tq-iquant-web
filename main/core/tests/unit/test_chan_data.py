@@ -639,8 +639,9 @@ def test_rebuild_review_runs_subprocess(monkeypatch, tmp_path):
 
     monkeypatch.setattr(rs.subprocess, "run", fake_run)
 
-    import inspect
-    src = inspect.getsource(rs.rebuild_review)
+    # 按模块文件文本定位（inspect.getsource 依赖运行时行号，整套跑时会被其他用例带偏）
+    src = Path(rs.__file__).read_text(encoding="utf-8")
+    src = src.split("def rebuild_review", 1)[1].split("\ndef ", 1)[0]
     assert "chan_module" not in src, "rebuild 禁止进程内 import vendored main"
     assert "subprocess.run" in src
 
