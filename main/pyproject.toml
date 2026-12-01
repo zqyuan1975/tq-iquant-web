@@ -49,4 +49,15 @@ tq-iquant-shared = { path = "../shared" }
 # vendored 是技能包原样副本，自带 tests 依赖顶层 core/data/strategy 导入路径，
 # 不能进入平台测试套件（会与平台 core 包同名冲突）。其一致性由
 # core/chan/tests/test_vendor_sync.py 守护。
-norecursedirs = ["vendor", ".venv", "__pycache__"]
+norecursedirs = ["vendor", ".venv", "__pycache__", "scripts"]
+# 只收集 core/tests：scripts/ 下是手工联调脚本（如 scripts/tq_gate_test.py，导入即连
+# 真实通达信），按 ``*_test.py`` 命名规则会被 Default 直连收集，把手工脚本当用例跑。
+testpaths = ["core/tests"]
+markers = [
+    "external: 依赖真实外部环境（真实行情缓存/真实柜台/真实桥端口/真实墙钟整点），默认不收集；用 -m external 单独跑。其余用例必须靠隔离夹具（core/tests/conftest.py 的 _isolate_process_globals）保持确定性，不得用本标记放行。",
+]
+# --capture=sys：默认的 fd 级捕获会把「非 UTF-8 写入 fd 1」的字节收进临时文件，
+# 之后每次 readouterr() 都抛 UnicodeDecodeError（2026-12-01 实测：路上有原生/GBK
+# 输出时整片 ERROR，与用例对错无关）。改成 sys 级捕获后 capfd/capsys 照常可用，
+# 非 Python 层的字节不再毒化捕获文件。
+addopts = "-m 'not external' --capture=sys"

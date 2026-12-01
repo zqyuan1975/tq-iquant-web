@@ -107,3 +107,28 @@ def test_migrate_disabled_by_env(tmp_path, monkeypatch):
     assert runtime.migrate_legacy_data_files(old, new) == []
     assert (old / "health_sample_cursor.json").exists()
     assert not new.exists()
+
+
+def test_test_process_never_uses_production_db(monkeypatch):
+    """防回落：测试进程解析出的库必须在临时目录，不得落到 main/data/dev.db。
+
+    2026-12-01 证据：生产 dev.db 里出现过 chan_order_sheet id=1
+    （「端到端测试样本」/operator=e2e-test），来源是某次「在 pytest 里跑但没有走
+    core/tests/conftest.py、且 TQ_DB_PATH 缺失」的运行按 database.sqlite_path
+    回落到了生产库。这里双重断言：① 当前进程解析出的库不在 main/data 下；
+    ② 即便脱离 conftest（无 TQ_DB_PATH），pytest 环境下 core.db 也会强制临时库。
+    """
+    import tempfile
+
+    from core import db as core_db
+
+    db_file = Path(str(core_db._db_file)).resolve()
+    prod_data = (Path(core_db.__file__).resolve().parent.parent / "data").resolve()
+    assert prod_data not in db_file.parents, f"测试库落在生产数据目录：{db_file}"
+    assert db_file.name.startswith("tq_test_"), f"测试库文件名不合规：{db_file}"
+
+    monkeypatch.delenv("TQ_DB_PATH", raising=False)
+    monkeypatch.setenv("PYTEST_CURRENT_TEST", "simulated::test_db_fallback")
+    fallback = core_db._pytest_db_override()
+    assert fallback, "pytest 环境且未显式给 TQ_DB_PATH 时必须强制临时库"
+    assert Path(fallback).parent == Path(tempfile.gettempdir())

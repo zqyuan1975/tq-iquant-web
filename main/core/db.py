@@ -1,11 +1,12 @@
 import logging
 import os
 import sys
+import tempfile
 import threading
 import time
 import traceback
 from pathlib import Path
-from typing import Dict
+from typing import Dict, Optional
 from sqlalchemy import create_engine, event
 from sqlalchemy.exc import TimeoutError as SATimeoutError
 from sqlalchemy.orm import sessionmaker
@@ -20,6 +21,25 @@ logger = logging.getLogger(__name__)
 _MAIN_DIR = Path(__file__).resolve().parent.parent
 
 
+def _pytest_db_override() -> Optional[str]:
+    """pytest 进程且未显式给 ``TQ_DB_PATH`` 时，强制一个临时库路径。
+
+    背景（2026-12-01）：生产 ``main/data/dev.db`` 里出现了
+    ``chan_order_sheet id=1（000333 / 端到端测试样本 / operator=e2e-test）``——
+    某次「在 pytest 里跑、但没走 core/tests/conftest.py（rootdir 不同/单文件直跑）
+    且 TQ_DB_PATH 缺失」的运行按 ``database.sqlite_path`` 回落到了生产库并写入。
+    这里在解析源头兜底：只要检测到 pytest 环境，就不允许落到生产库。
+    显式 ``TQ_DB_PATH`` 优先，conftest 会给出每进程唯一的临时文件。
+    """
+    if os.environ.get("PYTEST_CURRENT_TEST") is None and "pytest" not in sys.modules:
+        return None
+    if os.environ.get("TQ_DB_PATH"):
+        return None
+    if os.environ.get("TQ_DB_ALLOW_PROD_IN_TESTS") == "1":
+        return None
+    return str(Path(tempfile.gettempdir()) / ("tq_test_%d.db" % os.getpid()))
+
+
 def _db_path() -> Path:
     """数据库路径：优先 config.yaml，fallback 到应用根目录（可写）。
 
@@ -27,7 +47,7 @@ def _db_path() -> Path:
     任何走 ``SessionLocal`` 的 lifespan 逻辑（含 ``init_db``）都碰不到生产 dev.db。
     相对路径锚定规则与 config.yaml 的 ``sqlite_path`` 完全一致。
     """
-    override = os.environ.get("TQ_DB_PATH")
+    override = os.environ.get("TQ_DB_PATH") or _pytest_db_override()
     if override:
         p = Path(override)
         if not p.is_absolute():

@@ -1,4 +1,5 @@
 import logging
+import os
 import sys
 import threading
 import time
@@ -239,6 +240,21 @@ def _import_tq():
     return tq
 
 
+def _real_channel_disabled() -> bool:
+    """测试进程禁用真实通达信通道（``TQ_TQ_CHANNEL_DISABLED=1``）。
+
+    背景（2026-12-01 实证）：测试进程里若真连上 tqcenter.dll，DLL 内部的原生
+    ``printf`` 会按 GBK 往 fd 1 写中文（会话结束那行「TQ数据连接已关闭」就是它
+    打的）。pytest 默认 fd 级捕获把这些非 UTF-8 字节收进临时文件，之后**每个**
+    用例的 ``readouterr()`` 都抛 ``UnicodeDecodeError: byte 0x86 position 128``，
+    全量跑从该点起整片 ERROR；同时用例会读到真实账户资产（246629.22）而不是桩
+    数据。故测试进程一律禁止真实连接，用例需要通道时用替身注入
+    （``monkeypatch.setattr(core.tq.utils, "get_tq", ...)``）；确实要连真柜台的
+    用例加 ``@pytest.mark.external`` 并显式 ``TQ_TQ_CHANNEL_DISABLED=0`` 单跑。
+    """
+    return os.environ.get("TQ_TQ_CHANNEL_DISABLED") == "1"
+
+
 def get_tq():
     """获取 tqcenter.tq 单例，首次调用惰性 initialize 连接。
 
@@ -247,6 +263,10 @@ def get_tq():
     通达信进程重启（交易日 8:50–9:05 初始化）→ PID 变化自动检测并重连。
     """
     global _tq, _tq_initialized
+    if _real_channel_disabled() and _tq is None:
+        raise TDXConnectionError(
+            "测试进程禁用真实通达信通道（TQ_TQ_CHANNEL_DISABLED=1）："
+            "请用替身注入 core.tq.utils.get_tq")
     _check_tdx_restarted()
     if _tq is not None and _tq_initialized:
         return _tq
@@ -274,6 +294,10 @@ def get_tq():
 def init_tq(tdx_path: str):
     """显式初始化（兼容旧接口）；tdx_path 用于注入 sys.path。"""
     global _tq, _tq_initialized
+    if _real_channel_disabled():
+        raise TDXConnectionError(
+            "测试进程禁用真实通达信通道（TQ_TQ_CHANNEL_DISABLED=1）："
+            "请用替身注入 core.tq.utils.init_tq")
     inject_tqcenter_path(tdx_path)
     if _tq is None:
         _tq = _import_tq()

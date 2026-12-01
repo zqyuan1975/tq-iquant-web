@@ -361,58 +361,69 @@ def _assert_formula_ok(stats: dict, name: str) -> None:
     )
 
 
+@pytest.mark.external
 def test_tqverify1_matches_builtin(compare_stats):
     """均线/引用/逻辑/极值族 25 条输出线逐 bar 对比。"""
     _assert_formula_ok(compare_stats, "TQVERIFY1")
 
 
+@pytest.mark.external
 def test_tqverify2_matches_builtin(compare_stats):
     """条件/累计/统计回归/数学族 25 条输出线逐 bar 对比。"""
     _assert_formula_ok(compare_stats, "TQVERIFY2")
 
 
+@pytest.mark.external
 def test_tqverify3_matches_builtin(compare_stats):
     """批次3扩展：数学逐点/位置/排名/逻辑/统计/均线 28 条输出线逐 bar 对比。"""
     _assert_formula_ok(compare_stats, "TQVERIFY3")
 
 
+@pytest.mark.external
 def test_tqverify4_matches_builtin(compare_stats):
     """批次4扩展：寻找极值/均线/逻辑引用/形态 15 条输出线逐 bar 对比。"""
     _assert_formula_ok(compare_stats, "TQVERIFY4")
 
 
+@pytest.mark.external
 def test_tqverify5_matches_builtin(compare_stats):
     """批次5扩展：时间分量/K线状态 12 条输出线逐 bar 对比。"""
     _assert_formula_ok(compare_stats, "TQVERIFY5")
 
 
+@pytest.mark.external
 def test_tqverify6_matches_builtin(compare_stats):
     """批次6扩展：别名/排名跨度/涨跌停/累乘/时间过滤 16 条输出线逐 bar 对比。"""
     _assert_formula_ok(compare_stats, "TQVERIFY6")
 
 
+@pytest.mark.external
 def test_tqverify7_matches_builtin(compare_stats):
     """批次7扩展：动态窗口（REF/SUM/LLV/HHV 窗口为序列）7 条输出线逐 bar 对比。"""
     _assert_formula_ok(compare_stats, "TQVERIFY7")
 
 
+@pytest.mark.external
 def test_tqverify8_matches_builtin(compare_stats):
     """批次8扩展：XMA/HHVLLV/MEDIAN/UPDOWN/MAX6/NEWSAR/TFILTER/TTFILTER/DRAWNULL
     20 条输出线逐 bar 对比。"""
     _assert_formula_ok(compare_stats, "TQVERIFY8")
 
 
+@pytest.mark.external
 def test_tqverify8b_matches_builtin(compare_stats):
     """批次8扩展：时间/周期符号 WEEKOFYEAR/PERIOD 2 条输出线逐 bar 对比。"""
     _assert_formula_ok(compare_stats, "TQVERIFY8B")
 
 
+@pytest.mark.external
 def test_tqverify9_matches_builtin(compare_stats):
     """批次9a 跨周期引用：C#WEEK/HIGH#WEEK/C#MONTH 等对齐语义 12 条输出线逐 bar
     对比（重点实证 E7 周线时间戳惯例与 E8 所属取值语义）。"""
     _assert_formula_ok(compare_stats, "TQVERIFY9")
 
 
+@pytest.mark.external
 def test_tqverify9b_matches_builtin(compare_stats):
     """批次9b 跨公式引用：TESTA.A1 / TESTA.A1#WEEK 组合语法 7 条输出线逐 bar 对比
     （TESTA 内容=A1:CLOSE;，各线分别等价于 C/REF(C,5)/MA(C,5)/C#WEEK/
