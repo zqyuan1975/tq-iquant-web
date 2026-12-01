@@ -6,8 +6,10 @@
 因此本模块承担三件事：
 
 1. :func:`binding` —— 解析某引擎在缠论侧**真正生效的账户/通道身份**：
-   ``chan.account.*`` 有配置就用缠论的，没有则回退平台同名通道配置，并显式
-   标注 ``shared_with_platform``（前端必须显示，避免把平台账户的持仓当缠论的）。
+   ``chan.account.*`` 有配置就用缠论的，没有则回退平台同名通道配置，并用
+   :func:`platform_scope` 给出「与平台是否同一账户」的三态判定
+   （``same`` / ``different`` / ``unknown``，前端必须显示，避免把平台账户的
+   持仓当缠论的）。``shared_with_platform`` 仅由该三态推导，不再独立判断。
 2. :func:`make_dispatcher` —— 缠论唯一建连入口。执行（execute）、探测
    （probe）、生命周期守护（worker）**都必须走这里**，否则会出现「读 A 账户的
    持仓、往 B 账户下单」的串账户风险。
@@ -82,12 +84,86 @@ def _iq_mode(mode: str) -> str:
     return "live" if str(mode or "").lower() == "live" else "simulation"
 
 
+def _identity(value: str) -> str:
+    """账户标识归一（仅去空白/末尾斜杠，不做任何猜测或模糊匹配）。"""
+    return str(value or "").strip().rstrip("/")
+
+
+def platform_scope(platform_field: str, chan_field: str,
+                   platform_value: str, chan_value: str,
+                   mask: bool = False) -> Dict[str, Any]:
+    """「缠论账户是否与平台同一账户」的三态判定（只判定，不改下单/互斥）。
+
+    口径（2026-12-01 用户要求）：
+      - 平台侧字段与 ``chan.account`` 侧字段**都非空**时比字符串：
+        相同 → ``same``；不同 → ``different``；
+      - 任一方为空 → ``unknown``——TQ 不提供账号枚举，读不出客户端当前登录
+        账号，只能按「可能共用」保守处理。
+
+    返回的 ``basis`` 写明依据（哪个字段为空 / 两个值是否相等），``consequence``
+    写明后果（交易互斥只防同时下单、不隔离资金与持仓），供 API/页面/校验共用
+    同一份口径。值按 ``mask`` 脱敏（通达信资金账号必须脱敏；桥地址/窗口标题
+    不是资金账号，可原样展示）。
+    """
+    p_raw = str(platform_value or "").strip()
+    c_raw = str(chan_value or "").strip()
+    p, c = _identity(p_raw), _identity(c_raw)
+    show = _mask if mask else (lambda v: v)
+
+    if p and c:
+        state = "same" if p == c else "different"
+    else:
+        state = "unknown"
+
+    if state == "same":
+        label = "与平台同一账户"
+        basis = ("平台 %s 与缠论 %s 相同（%s）：两套系统读写同一个账户"
+                 % (platform_field, chan_field, show(p)))
+        consequence = ("交易互斥只防两套系统同时下单，不隔离资金与持仓；"
+                       "本页持仓/可用属于同一账户，平台侧任何委托都会改变缠论看到的持仓")
+    elif state == "different":
+        label = "已与平台隔离"
+        basis = ("平台 %s 为 %s、缠论 %s 为 %s：两个标识不同，账户已隔离"
+                 % (platform_field, show(p), chan_field, show(c)))
+        consequence = "两套系统读写不同账户，资金与持仓互不影响"
+    else:
+        missing = []
+        if not p:
+            missing.append("%s 为空" % platform_field)
+        if not c:
+            missing.append("%s 为空" % chan_field)
+        label = "无法判定是否共用"
+        basis = ("%s；TQ 不提供账号枚举，读不出客户端当前登录账号，"
+                 "无法确认两侧是否同一账户 → 按可能共用处理"
+                 % "、".join(missing or ["两侧账户标识均无法读取"]))
+        consequence = ("判定依据不足：交易互斥只防同时下单，不隔离资金与持仓；"
+                       "请把两侧账户都显式填成资金账号后再判定")
+
+    return {
+        "state": state,
+        "label": label,
+        # 兼容字段的直接来源：same→True / different→False / unknown→None
+        "shared": {"same": True, "different": False, "unknown": None}[state],
+        "platform_field": platform_field,
+        "chan_field": chan_field,
+        "platform_configured": bool(p),
+        "chan_configured": bool(c),
+        "platform_value": show(p),
+        "chan_value": show(c),
+        "basis": basis,
+        "consequence": consequence,
+    }
+
+
 def binding(engine_key: str, mode: str = "live") -> Dict[str, Any]:
     """解析该引擎在缠论侧生效的账户/通道身份（含是否与平台共用）。
 
-    返回 ``{engine, channel, account, account_type, label, source, shared_with_platform, key}``；
-    ``source=chan`` 表示命中了缠论专属配置，``platform`` 表示回退平台配置。
-    未知引擎抛 ``RuntimeError``（绝不静默回退到别的通道）。
+    返回 ``{engine, channel, account, account_type, label, source,
+    shared_with_platform, platform_scope, key}``；``source=chan`` 表示命中了
+    缠论专属配置，``platform`` 表示回退平台配置。``shared_with_platform``
+    **只由** ``platform_scope.state`` 推导（same=True / different=False /
+    unknown=None），不允许另行判断。未知引擎抛 ``RuntimeError``（绝不静默回退
+    到别的通道）。
     """
     from core.services import live_service
 
@@ -99,27 +175,35 @@ def binding(engine_key: str, mode: str = "live") -> Dict[str, Any]:
 
     if name == "tdx":
         plat = live_service.tq_trade_config()
+        plat_account = str(plat.get("account") or "")
         own = str(acc.get("tdx") or "").strip()
-        account = own or str(plat.get("account") or "")
+        account = own or plat_account
+        scope = platform_scope("tq_trade.account", "chan.account.tdx",
+                               plat_account, own, mask=True)
         return {
             "engine": eng, "channel": name, "account": account,
             "account_type": str(acc.get("account_type") or plat.get("account_type")
                                 or "stock"),
             "label": _mask(account) or "TQ 默认资金账号",
             "source": "chan" if own else "platform",
-            "shared_with_platform": not own,
+            "shared_with_platform": scope["shared"],
+            "platform_scope": scope,
             "locked": bool(own),
             "key": "tdx:%s" % (account or "<tq-default>"),
         }
 
     if name == "ths":
         plat = live_service.ths_ui_config()
+        plat_title = str(plat.get("window_title") or "")
         own = str(acc.get("ths_window_title") or "").strip()
-        title = own or plat["window_title"]
+        title = own or plat_title
+        scope = platform_scope("ths_ui.window_title", "chan.account.ths_window_title",
+                               plat_title, own)
         return {
             "engine": eng, "channel": name, "account": title, "account_type": "",
             "label": title, "source": "chan" if own else "platform",
-            "shared_with_platform": not own,
+            "shared_with_platform": scope["shared"],
+            "platform_scope": scope,
             "locked": bool(own),
             "key": "ths:%s" % title,
         }
@@ -127,29 +211,38 @@ def binding(engine_key: str, mode: str = "live") -> Dict[str, Any]:
     if name == "iquant":
         plat = live_service.iquant_config()
         mode_key = _iq_mode(mode)
+        plat_url = str(plat.get(mode_key) or "")
         own = str(acc.get("iquant_%s_url" % mode_key) or "").strip()
-        url = own or plat[mode_key]
+        url = own or plat_url
+        scope = platform_scope("iquant_bridge.%s.base_url" % mode_key,
+                               "chan.account.iquant_%s_url" % mode_key,
+                               plat_url, own)
         return {
             "engine": eng, "channel": name, "account": url, "account_type": "",
             "url": url,
             "label": "QMT %s" % url, "source": "chan" if own else "platform",
-            "shared_with_platform": not own,
+            "shared_with_platform": scope["shared"],
+            "platform_scope": scope,
             "locked": bool(own),
             "key": "iquant:%s" % url,
         }
 
     plat = live_service.goldminer_config()
+    plat_url = str(plat["base_url"] or "")
     own_url = str(acc.get("goldminer_url") or "").strip()
-    url = own_url or plat["base_url"]
+    url = own_url or plat_url
     # 掘金账户由桥进程内的终端登录决定，Core 侧无法按请求切换；缠论要独立账户
     # 只能起一个**绑定该账户的专属桥**（goldminer_url）。account_id 仅作展示。
     account_id = str(plat.get("account_id") or "")
+    scope = platform_scope("goldminer.base_url",
+                           "chan.account.goldminer_url", plat_url, own_url)
     return {
         "engine": eng, "channel": name, "account": account_id, "account_type": "",
         "url": url,
         "label": "掘金 %s / %s" % (url, _mask(account_id) or "默认账户"),
         "source": "chan" if own_url else "platform",
-        "shared_with_platform": not own_url,
+        "shared_with_platform": scope["shared"],
+        "platform_scope": scope,
         "locked": bool(own_url),
         "key": "goldminer:%s" % url,
     }
@@ -166,6 +259,29 @@ def account_key(engine_key: str, mode: str = "live") -> Optional[str]:
 def allow_shared_platform() -> bool:
     """是否显式允许「未锁定账户 → 共用平台账户」下单（config，默认 False）。"""
     return bool(_account_cfg().get("allow_shared_platform", False))
+
+
+def popup_cfg() -> Dict[str, Any]:
+    """缠论通达信「弹窗填单 + 人点发送」开关（config.chan.tdx_popup）。
+
+    - ``enabled``（默认 True）：下单走「推送委托行 → 人工点『发送』」；
+      False 时退回平台口径（``tq_trade.auto_confirm_dialog`` 决定是否自动点）。
+    - ``auto_send``（默认 **False**）：是否由程序自动点『发送』。
+      默认关——窗口被遮挡/点不中时程序只回报原因，绝不静默当成功。
+    - ``confirm_timeout``：自动点发送/人工确认的等待时限（秒）。
+    """
+    raw = _chan_cfg().get("tdx_popup")
+    raw = raw if isinstance(raw, dict) else {}
+    try:
+        timeout = float(raw.get("confirm_timeout") or 12.0)
+    except (TypeError, ValueError):
+        timeout = 12.0
+    return {
+        "enabled": bool(raw.get("enabled", True)),
+        "auto_send": bool(raw.get("auto_send", False)),
+        "confirm_timeout": max(3.0, timeout),
+    }
+
 
 
 def lock_key(engine_key: str, mode: str = "live") -> str:
@@ -438,10 +554,17 @@ def verify_account(engine_key: str, account: str, mode: str = "live") -> Dict[st
                 return {"ok": False, "engine": eng, "channel": name,
                         "account": value, "error": "通达信 TQ 交易通道不可用"}
             cfg = live_service.tq_trade_config()
+            pcfg = popup_cfg()
+            live = str(mode or "").lower() == "live"
+            if live and pcfg["enabled"]:
+                manual, auto_confirm = True, bool(pcfg["auto_send"])
+            else:
+                manual, auto_confirm = False, bool(cfg["auto_confirm_dialog"])
             d = cls(account=value, account_type=cfg["account_type"],
                     price_mode=cfg["price_mode"], client_path=cfg["client_path"],
-                    auto_confirm_dialog=cfg["auto_confirm_dialog"],
-                    confirm_timeout=cfg["confirm_timeout"])
+                    auto_confirm_dialog=auto_confirm,
+                    confirm_timeout=pcfg["confirm_timeout"],
+                    manual_send=manual)
         else:
             cls = live_service.ThsUiDispatcher
             if cls is None:
@@ -519,11 +642,20 @@ def make_dispatcher(engine_key: str, mode: str = "live", session_id: int = 0):
         if dis is None:
             raise RuntimeError("通达信 TQ 交易通道不可用")
         cfg = live_service.tq_trade_config()
+        pcfg = popup_cfg()
+        live = str(mode or "").lower() == "live"
+        # 弹窗填单只作用于实盘（live）：simulation 或关闭开关时保持平台原口径
+        # （auto_confirm_dialog 仍取 tq_trade 配置），绝不无声改平台行为。
+        if live and pcfg["enabled"]:
+            manual, auto_confirm = True, bool(pcfg["auto_send"])
+        else:
+            manual, auto_confirm = False, bool(cfg["auto_confirm_dialog"])
         return dis(
             account=b["account"], account_type=b["account_type"],
             price_mode=cfg["price_mode"], client_path=cfg["client_path"],
-            auto_confirm_dialog=cfg["auto_confirm_dialog"],
-            confirm_timeout=cfg["confirm_timeout"],
+            auto_confirm_dialog=auto_confirm,
+            confirm_timeout=pcfg["confirm_timeout"],
+            manual_send=manual,
         )
 
     if name == "ths":

@@ -3,8 +3,8 @@
 关键不变量（用户 2026-12-01 口径）：
 1. 下单 / 探测 / 持仓核对 / 生命周期守护走**同一个**建连工厂 → 不可能「读 A 账户
    的持仓、往 B 账户下单」；
-2. 未配置 chan.account 时回退平台配置，并显式标注 shared_with_platform（页面
-   必须提示持仓数字是谁的）；
+2. 账户「是否与平台同一账户」按三态判定（same/different/unknown），
+   ``shared_with_platform`` 只由三态推导（页面必须提示持仓数字是谁的）；
 3. 账户切换后，已提交命令单不再自动回填/追价（防跨账户串单）；
 4. 互斥按「引擎/鼠键占用」判，与账户无关（账户不同不构成并行理由）。
 """
@@ -51,7 +51,7 @@ def _cfg(monkeypatch, account=None):
 # ---------------- ① 账户解析 ----------------
 
 def test_tdx_falls_back_to_platform_account(monkeypatch):
-    """未配置 chan.account → 用平台配置，且明确标注共用（不是静默）。"""
+    """未配置 chan.account → 用平台配置；因缠论侧为空，三态只能判 unknown。"""
     _cfg(monkeypatch)
     from core.services import live_service
     monkeypatch.setattr(live_service, "tq_trade_config", lambda: {
@@ -59,7 +59,12 @@ def test_tdx_falls_back_to_platform_account(monkeypatch):
         "client_path": "", "auto_confirm_dialog": True, "confirm_timeout": 12.0})
     from core.chan import chan_broker
     b = chan_broker.binding("tdx_tq", "live")
-    assert b["source"] == "platform" and b["shared_with_platform"] is True
+    assert b["source"] == "platform"
+    # 任一方为空 → unknown（不再用「配置来源」直接断言共用）
+    assert b["shared_with_platform"] is None
+    assert b["platform_scope"]["state"] == "unknown"
+    assert b["platform_scope"]["platform_value"] == "******1234"
+    assert b["platform_scope"]["chan_value"] == ""
     assert b["account"] == "8899001234"
     assert b["label"] == "******1234"                # 脱敏，不把账号打到前端
     assert b["key"] == "tdx:8899001234"
@@ -74,6 +79,7 @@ def test_tdx_uses_chan_account_when_configured(monkeypatch):
     from core.chan import chan_broker
     b = chan_broker.binding("tdx_tq", "live")
     assert b["source"] == "chan" and b["shared_with_platform"] is False
+    assert b["platform_scope"]["state"] == "different"
     assert b["account"] == "6611223344" and b["account_type"] == "credit"
     assert b["key"] == "tdx:6611223344"
 
@@ -90,7 +96,10 @@ def test_iquant_binding_is_mode_specific(monkeypatch):
     live = chan_broker.binding("iquant", "live")
     sim = chan_broker.binding("iquant", "simulation")
     assert live["url"] == "http://127.0.0.1:8795" and live["source"] == "chan"
-    assert sim["url"] == "http://127.0.0.1:8790" and sim["shared_with_platform"] is True
+    assert live["platform_scope"]["state"] == "different"
+    # 仿真桥缠论侧未配 → 任一方为空，只能 unknown（不再直接标共用）
+    assert sim["url"] == "http://127.0.0.1:8790" and sim["shared_with_platform"] is None
+    assert sim["platform_scope"]["state"] == "unknown"
 
 
 def test_ths_binding_uses_window_title(monkeypatch):
@@ -359,6 +368,110 @@ def test_unlocked_binding_reports_locked_false(monkeypatch):
     assert b["locked"] is False and b["source"] == "platform"
 
 
+# ---------------- ⑥b 「与平台是否同一账户」三态判定（2026-12-01） ----------------
+
+def _set_tdx_pair(monkeypatch, chan_value, plat_value):
+    """同时注入缠论侧 chan.account.tdx 与平台侧 tq_trade.account。"""
+    from core.services import live_service
+    chan = _cfg(monkeypatch, {"tdx": chan_value})
+    monkeypatch.setattr(live_service, "tq_trade_config", lambda: {
+        "account": plat_value, "account_type": "stock", "price_mode": "my",
+        "client_path": "", "auto_confirm_dialog": True, "confirm_timeout": 12.0})
+    return chan
+
+
+@pytest.mark.parametrize(
+    "chan_value,plat_value,state,shared,basis_keyword",
+    [
+        ("6611223344", "6611223344", "same", True, "相同"),
+        ("6611223344", "8899001234", "different", False, "不同"),
+        ("6611223344", "", "unknown", None, "tq_trade.account 为空"),
+        ("", "8899001234", "unknown", None, "chan.account.tdx 为空"),
+        ("", "", "unknown", None, "chan.account.tdx 为空"),
+    ],
+)
+def test_platform_scope_three_states(monkeypatch, chan_value, plat_value, state,
+                                     shared, basis_keyword):
+    """五种组合：同、不同、平台空、缠论空、都空；shared 只由三态推导。"""
+    _set_tdx_pair(monkeypatch, chan_value, plat_value)
+    from core.chan import chan_broker
+    b = chan_broker.binding("tdx_tq", "live")
+    scope = b["platform_scope"]
+    assert scope["state"] == state
+    assert scope["shared"] is shared
+    assert b["shared_with_platform"] is shared          # 不允许独立判断
+    assert scope["platform_configured"] is bool(plat_value)
+    assert scope["chan_configured"] is bool(chan_value)
+    assert basis_keyword in scope["basis"]              # 依据写清是哪个字段/是否相等
+    assert scope["consequence"]
+    # 资金账号必须脱敏（整串不回传前端）
+    for raw, shown in ((plat_value, scope["platform_value"]),
+                       (chan_value, scope["chan_value"])):
+        if raw:
+            assert raw not in shown and shown.endswith(raw[-4:])
+
+
+def test_scope_consistent_across_bind_query_and_preflight(monkeypatch):
+    """绑定返回 / 等价查询（engine-status 的 account）/ preflight 三处同一口径。"""
+    _set_tdx_pair(monkeypatch, "6611223344", "8899001234")
+    from core.chan import chan_broker, chan_engine_probe as probe
+
+    bound = chan_broker.binding("tdx_tq", "live")
+    monkeypatch.setattr(chan_broker, "verify_account",
+                        lambda *a, **k: {"ok": True, "engine": "tdx_tq",
+                                         "channel": "tdx", "account": "6611223344",
+                                         "account_type": "stock", "error": None})
+    monkeypatch.setattr(chan_broker, "_write_account_config", lambda k, v: True)
+    bind_out = chan_broker.bind_account("tdx_tq", "6611223344", "live")
+    assert bind_out["platform_scope"] == bound["platform_scope"]
+    assert bind_out["shared_with_platform"] is False
+
+    queried = next(e["account"] for e in probe.status("live")["engines"]
+                   if e["engine"] == "tdx_tq")
+    assert queried["platform_scope"] == bound["platform_scope"]
+    assert queried["shared_with_platform"] is False
+
+    class Acct:
+        last_probe_error = None
+        last_error = ""
+
+        def heartbeat(self):
+            return True
+
+        def query_positions(self):
+            return [{"instrument": "000001.SZ", "volume": 1000,
+                     "available": 1000, "cost": 10.0}]
+
+    pf = probe.preflight("tdx_tq", "live", "000001", "OPEN", 500,
+                         dispatcher=Acct())
+    assert pf["ok"] is False and pf["rule"] == "duplicate_buy"
+    assert "（账户已隔离）" in pf["error"]
+    assert pf["detail"]["account"]["platform_scope"] == bound["platform_scope"]
+
+
+def test_preflight_wording_marks_unknown_scope(monkeypatch):
+    """任一方为空 → preflight 文案必须是「无法判定」，不能写成共用/专属。"""
+    _set_tdx_pair(monkeypatch, "", "8899001234")
+    from core.chan import chan_engine_probe as probe
+
+    class Acct:
+        last_probe_error = None
+        last_error = ""
+
+        def heartbeat(self):
+            return True
+
+        def query_positions(self):
+            return [{"instrument": "000001.SZ", "volume": 1000,
+                     "available": 1000, "cost": 10.0}]
+
+    pf = probe.preflight("tdx_tq", "live", "000001", "OPEN", 500,
+                         dispatcher=Acct())
+    assert pf["rule"] == "duplicate_buy"
+    assert "（是否与平台共用无法判定）" in pf["error"]
+    assert pf["detail"]["account"]["platform_scope"]["state"] == "unknown"
+
+
 def _seed_live_sheet(db):
     from core.models import ChanOrderSheet
     r = ChanOrderSheet(
@@ -442,8 +555,9 @@ def test_allow_shared_platform_is_explicit_escape_hatch(monkeypatch):
             return []
 
     pf = probe.preflight("tdx_tq", "live", "000001", "OPEN", 500, dispatcher=Ch())
-    assert pf["ok"] is True                       # 显式放行（detail 里仍标注共用）
-    assert pf["detail"]["account"]["shared_with_platform"] is True
+    assert pf["ok"] is True                       # 显式放行（detail 里仍标注账户归属）
+    assert pf["detail"]["account"]["shared_with_platform"] is None
+    assert pf["detail"]["account"]["platform_scope"]["state"] == "unknown"
 
 
 def test_lock_key_per_engine():
