@@ -765,6 +765,12 @@ def _defaults() -> dict:
                 "max_codes": 0,            # 0 = 不限；>0 按「缓存池 + 重建池」顺序截断
                 "fetch_kline": True,       # 重建后为新增标的补日K（补了才进缠论判定）
             },
+            # reconcile 回放边界（2026-12-01）：true=当日盘后走实时模式（不传 --date），
+            # 只有真正的历史日期才回放。false=恒回放（旧行为，后版「当日全市场选股」
+            # 段不会出现）。
+            "reconcile": {
+                "realtime_today": True,
+            },
         },
     }
 

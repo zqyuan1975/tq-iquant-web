@@ -592,7 +592,10 @@ def get_review(day: str) -> Dict[str, Any]:
             "date": day, "markdown": None,
             "error": "该日无归档报告；如缓存有当日 K 线，可调用 rebuild 走 PIT 重算",
         }
-    return {"date": day, "markdown": path.read_text(encoding="utf-8"), "source": "archive"}
+    text = path.read_text(encoding="utf-8")
+    return {"date": day, "markdown": text, "source": "archive",
+            # 报告里带「历史回放」标记即回放；否则为实时盘后复盘（2026-12-01 起区分）
+            "mode": "replay" if "历史回放" in text else "realtime"}
 
 
 def get_codes() -> List[str]:
@@ -693,6 +696,20 @@ def chart_html(code: str, day: Optional[str] = None) -> Dict[str, Any]:
     return {"code": normalized, "asof": asof, "html": result.get("html")}
 
 
+def _realtime_today_enabled() -> bool:
+    """当日盘后是否走实时模式（不带 --date）：config ``chan.reconcile.realtime_today``。
+
+    默认 True：只有真正的历史日期才传 ``--date`` 走回放；当日盘后走实时模式，
+    后版的「当日全市场选股」段（liquidity_filter 双轨/动态量能）才有内容。
+    """
+    try:
+        from core.config import load_config
+        raw = ((load_config() or {}).get("chan") or {}).get("reconcile") or {}
+        return bool(raw.get("realtime_today", True))
+    except Exception:  # noqa: BLE001
+        return True
+
+
 def rebuild_review(day: str) -> Dict[str, Any]:
     """显式 PIT 重算（同步执行，长任务由路由层决定异步化）。
 
@@ -700,6 +717,10 @@ def rebuild_review(day: str) -> Dict[str, Any]:
     ——vendored 顶层包名 ``core`` 与平台 ``core`` 冲突，进程内 ``import main``
     必然解析到平台包而失败（chan_engine_runner 同款约束）。    子进程 cwd=vendored
     根目录、干净命名空间，与技能 CLI 逐字同路径。
+
+    回放边界（2026-12-01）：当日盘后默认走实时模式（不传 ``--date``），让后版的
+    「当日全市场选股」链路（双轨换手率/动态量能/20日均额）真正执行；只有历史日期
+    才传 ``--date`` 进入回放（回放时 vendored 会禁用选股池，防未来函数）。
     """
     normalized = day.replace("-", "")
     if len(normalized) != 8 or not normalized.isdigit():
@@ -708,7 +729,12 @@ def rebuild_review(day: str) -> Dict[str, Any]:
     from .chan_engine_runner import SUBPROCESS_ENV
     from .subproc import failure_message, vendor_command
 
-    cmd = vendor_command(root, "main.py", ["reconcile", "--date", normalized])
+    formatted = f"{normalized[:4]}-{normalized[4:6]}-{normalized[6:]}"
+    realtime = (formatted == datetime.now().strftime("%Y-%m-%d")
+                and _realtime_today_enabled())
+    mode = "realtime" if realtime else "replay"
+    argv = ["reconcile"] if realtime else ["reconcile", "--date", normalized]
+    cmd = vendor_command(root, "main.py", argv)
     try:
         proc = subprocess.run(
             cmd,
@@ -716,11 +742,11 @@ def rebuild_review(day: str) -> Dict[str, Any]:
             env=SUBPROCESS_ENV, encoding="utf-8", errors="replace",
         )
     except subprocess.TimeoutExpired:
-        return {"date": day, "status": "failed",
+        return {"date": day, "status": "failed", "mode": mode,
                 "error": "reconcile 超时（>900s），请检查 vendored 缓存规模"}
     if proc.returncode != 0:
-        return {"date": day, "status": "failed",
+        return {"date": day, "status": "failed", "mode": mode,
                 "error": failure_message("复盘报告重算（reconcile）", proc, cmd)}
-    return {"date": day, "status": "ok",
+    return {"date": day, "status": "ok", "mode": mode,
             "stdout_tail": (proc.stdout or "")[-500:],
             "markdown": (get_review(day) or {}).get("markdown")}

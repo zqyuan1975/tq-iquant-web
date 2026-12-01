@@ -434,6 +434,11 @@ chan:
     source: cache_files            # cache_files=冻结缓存（默认）| tq_full_market=盘后重建
     max_codes: 0                   # 0 = 不限；>0 按「缓存池 + 重建池」顺序截断
     fetch_kline: true              # 重建后为新增标的补日K（补了才会进入缠论判定）
+  # reconcile 回放边界（2026-12-01）：true（默认）＝当日盘后走实时模式（不传 --date），
+  # 只有真正的历史日期才走回放。改 false 恢复旧行为（恒回放 → 后版「当日全市场选股」
+  # 与双轨/动态量能判据在报告里不会出现）。
+  reconcile:
+    realtime_today: true
   account_total_asset: 1000000      # 调度器自动生成命令单的资金基准（仓位分母）
   # 说明书 1.02 时间表（只读/复盘，不生成、不执行任何委托；默认开）
   timetable:
