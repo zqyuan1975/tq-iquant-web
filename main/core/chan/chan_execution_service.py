@@ -284,6 +284,39 @@ def create_sheet(db, payload: Dict[str, Any]) -> Dict[str, Any]:
                     "detail": {"blacklist": {"code": hit.get("code"),
                                              "reason": hit.get("reason"),
                                              "until_date": hit.get("until_date")}}}
+    # 命令单层妖股/暴雷硬闸（2026-12-01）：复用 vendored ``filter_codes_by_risk``
+    # （与后版盘后选股/核心池同一判据），OPEN/ADD 命中即拒；REDUCE/CLOSE 豁免
+    # ——已持仓的止损/止盈不因判据变化被拦（沿用既有规则）。
+    # 暴雷关键词判据未接入（见 chan_caliber_service 边界说明），本闸实际硬拦
+    # 妖股判据 + K 线代理命中；命中写一条审计（代码/判据/阈值）。
+    risk_gate = None
+    if sig_type in ("OPEN", "ADD"):
+        from . import chan_caliber_service as caliber
+        from . import chan_audit
+        risk_gate = caliber.risk_gate(str(payload["code"]),
+                                      str(payload.get("trade_date") or ""),
+                                      name=payload.get("name"))
+        if risk_gate.get("blocked"):
+            try:
+                chan_audit.record(
+                    db, chan_audit.ACTION_RISK_BLOCK, chan_audit.TARGET_SHEET, 0,
+                    label=str(payload["code"]).zfill(6),
+                    operator=str(payload.get("source") or "engine"),
+                    reason="；".join(risk_gate.get("reasons") or [])[:500],
+                    detail={"code": str(payload["code"]).zfill(6),
+                            "day": risk_gate.get("day"),
+                            "reasons": risk_gate.get("reasons"),
+                            "thresholds": risk_gate.get("thresholds"),
+                            "signal_type": sig_type},
+                )
+                db.commit()
+            except Exception:  # noqa: BLE001 审计失败不回滚拦截语义
+                db.rollback()
+            return {"ok": False,
+                    "error": (f"{str(payload['code']).zfill(6)} 命中妖股/暴雷判据，"
+                              f"拒绝建单：{'；'.join(risk_gate.get('reasons') or [])}"),
+                    "detail": {"risk_gate": {k: risk_gate.get(k) for k in
+                                             ("code", "day", "reasons", "thresholds", "error")}}}
     # 命令单层三步法闸（2026-11-27）：OPEN/ADD 强制威科夫≥2 + 均线可操作，
     # 服务端按当日缓存复算（不采信调用方）；REDUCE/CLOSE 豁免（止损/止盈
     # 无条件执行铁律，不设选股闸）。
@@ -293,7 +326,7 @@ def create_sheet(db, payload: Dict[str, Any]) -> Dict[str, Any]:
         three_step = review.three_step_gate(str(payload["code"]), str(payload["trade_date"]))
         if not three_step.get("ok"):
             return {"ok": False, "error": three_step.get("error"),
-                    "detail": {"three_step": three_step}}
+                    "detail": {"three_step": three_step, "risk_gate": risk_gate}}
 
     computed = gate["computed"]
     snapshot = dict(payload.get("snapshot") or {})
@@ -315,6 +348,7 @@ def create_sheet(db, payload: Dict[str, Any]) -> Dict[str, Any]:
         snapshot["quantity"] = computed["quantity"]
         target_ratio = computed["position_ratio"]
     snapshot["three_step"] = three_step
+    snapshot["risk_gate"] = risk_gate
     snapshot["discipline_input"] = gate["input"]
     snapshot["discipline_computed"] = computed
 

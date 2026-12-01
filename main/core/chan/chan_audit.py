@@ -25,6 +25,8 @@ ACTION_WINDOW_FREEZE = "buy_window_freeze"
 ACTION_TRADABILITY_BLOCK = "tradability_block"
 #: 15:00 收盘边界建单 → 冻结到次日开盘
 ACTION_DEFER_NEXT_DAY = "sheet_defer_next_day"
+#: 命令单妖股/暴雷闸命中拒单（2026-12-01）：代码/判据/阈值落 detail
+ACTION_RISK_BLOCK = "risk_gate_block"
 
 TARGET_BACKTEST = "chan_backtest_run"
 TARGET_SHEET = "chan_order_sheet"
