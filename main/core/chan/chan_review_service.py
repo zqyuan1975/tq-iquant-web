@@ -13,10 +13,11 @@ import threading
 import time
 from datetime import date, datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from .adapter import chan_module, vendor_path, D
 from .chan_engine_runner import run_intraday, run_signals
+from .chan_judge_archive import load_boundary as load_judge_boundary
 from .chan_judge_archive import load_day as load_judge_day
 
 # 三步法闸判定缓存（命令单层，(code, trade_date) → 结论；进程内复用防重复子进程）
@@ -345,6 +346,14 @@ def date_items() -> List[Dict[str, Any]]:
 
 
 _CAND_CACHE: Dict[str, Any] = {}
+_SEQ_CACHE: Dict[str, Any] = {}
+
+#: 30 分钟 bar 收盘序列（与调度器 ``BAR_CLOSES`` 同口径）。
+#: 14:30 是**最后一个可用于交易的判定点**（14:30–14:50 成交窗口）；15:00 根只留档，
+#: 不得作为交易依据，因此在复核里标 ``tradable=False``。
+BAR_CLOSES: Tuple[str, ...] = ("10:00", "10:30", "11:00", "11:30",
+                               "13:30", "14:00", "14:30", "15:00")
+TRADABLE_BARS = {"10:00", "10:30", "11:00", "11:30", "13:30", "14:00", "14:30"}
 
 
 def _next_trading_day(day: str) -> Optional[str]:
@@ -572,6 +581,72 @@ def _blocked_at(j: Dict[str, Any], sheet: Dict[str, Any]) -> Optional[str]:
         "已成交" if sheet.get("filled_qty") else None)
 
 
+def _bar_reason(j: Dict[str, Any]) -> Optional[str]:
+    """单根 bar 的「没触发」原因（触发返回 None）。"""
+    if not j:
+        return "无判定数据"
+    if str(j.get("status") or "") == "insufficient":
+        return "30分钟数据不足"
+    if j.get("stale") or str(j.get("status") or "") == "stale_bar":
+        return "该根缺失（stale）"
+    if j.get("entry_ok"):
+        return None
+    why = []
+    if not j.get("bottom_fractal"):
+        why.append("底分型未成立")
+    if not j.get("macd_golden_cross"):
+        why.append("MACD未金叉")
+    return "、".join(why) or "未触发"
+
+
+def _bar_sequence(day: str, codes: List[str],
+                  seed: Optional[Dict[str, Dict[str, Any]]] = None
+                  ) -> Dict[str, List[Dict[str, Any]]]:
+    """次日**每根 30 分钟 bar**的判定序列（记录优先，缺失按同一判据重算）。
+
+    口径与实盘逐 bar 判定完全一致：同一 ``min30_entry_check``；同一 stale 语义
+    （缺该根即记 stale，不拿前一根顶替）。15:00 根 ``tradable=False``——只留档，
+    不可作为交易依据（建单只发生在 14:30 根之后的 14:30–14:50 窗口）。
+    """
+    seed = seed or {}
+    out: Dict[str, List[Dict[str, Any]]] = {c: [] for c in codes}
+    for bar in BAR_CLOSES:
+        recorded = load_judge_boundary(day, bar)
+        rows: Dict[str, Dict[str, Any]] = {}
+        source: Dict[str, str] = {}
+        for c in codes:
+            if bar == "14:30" and c in seed:
+                rows[c], source[c] = seed[c], "记录" if c in recorded else "重算"
+            elif c in recorded:
+                rows[c], source[c] = recorded[c], "记录"
+        miss = [c for c in codes if c not in rows]
+        if miss:
+            try:
+                res = run_intraday(codes=miss, include_forming=False,
+                                   as_of=day, bar=bar, expected_bar=bar)
+                for r in res.get("rows") or []:
+                    code = str(r.get("code") or "").zfill(6)
+                    rows[code], source[code] = r, "重算"
+            except Exception:  # noqa: BLE001
+                pass
+        for c in codes:
+            j = rows.get(c) or {}
+            sh = j.get("volume_shadow") or {}
+            out[c].append({
+                "bar": bar,
+                "tradable": bar in TRADABLE_BARS,
+                "entry_ok": bool(j.get("entry_ok")),
+                "macd_golden_cross": bool(j.get("macd_golden_cross")),
+                "bottom_fractal": bool(j.get("bottom_fractal")),
+                "stale": bool(j.get("stale")),
+                "volume_ratio": sh.get("ratio"),
+                "volume_pass": sh.get("pass"),
+                "reason": _bar_reason(j),
+                "source": source.get(c, "无数据"),
+            })
+    return out
+
+
 def intraday_review(day: str) -> Dict[str, Any]:
     """「盘中 30 分钟信号复核」：该日候选池在**次日 14:30 收线根**的判定结果。
 
@@ -653,6 +728,14 @@ def intraday_review(day: str) -> Dict[str, Any]:
             "source": src.get(code, "无数据"),
         })
         base["rows"].append(c)
+    # 次日逐 bar 判定序列（10:00 → 15:00；15:00 只留档、标 tradable=False）
+    seq = _bar_sequence(nxt, codes, seed={"14:30": judged})
+    for c in base["rows"]:
+        c["sequence"] = seq.get(c["code"], [])
+        c["first_signal_bar"] = next((b["bar"] for b in c["sequence"]
+                                      if b["entry_ok"]), None)
+    base["bar_closes"] = list(BAR_CLOSES)
+    base["tradable_bars"] = sorted(TRADABLE_BARS)
     base["sources"] = sorted({r["source"] for r in base["rows"]})
     return base
 

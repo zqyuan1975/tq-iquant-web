@@ -58,8 +58,8 @@ def append(day: str, boundary: str, rows: Iterable[Dict[str, Any]]) -> int:
         return 0
 
 
-def load_day(day: str) -> Dict[str, Dict[str, Any]]:
-    """读某日「14:30 边界」判定记录 → {code: 记录}；无文件/坏文件返回空。"""
+def load_boundary(day: str, boundary: str) -> Dict[str, Dict[str, Any]]:
+    """读某日**某个 30 分钟边界**的判定记录 → {code: 记录}；无文件/坏文件返回空。"""
     try:
         p = day_path(day)
         if not p.is_file():
@@ -70,12 +70,17 @@ def load_day(day: str) -> Dict[str, Dict[str, Any]]:
     out: Dict[str, Dict[str, Any]] = {}
     for key, rec in (data.get("judgments") or {}).items():
         try:
-            boundary, code = str(key).split("|", 1)
+            b, code = str(key).split("|", 1)
         except ValueError:
             continue
-        if boundary == "14:30" and isinstance(rec, dict):
+        if b == boundary and isinstance(rec, dict):
             out[code] = dict(rec)
     return out
+
+
+def load_day(day: str) -> Dict[str, Dict[str, Any]]:
+    """读某日「14:30 边界」判定记录 → {code: 记录}（交易决策那一根）。"""
+    return load_boundary(day, "14:30")
 
 
 def boundaries_of(day: str) -> List[str]:

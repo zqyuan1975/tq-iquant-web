@@ -71,9 +71,10 @@ def _stub_pipeline(monkeypatch, rv, intraday_rows, calls=None):
     monkeypatch.setattr(rv, "three_step_gate", lambda code, day: {
         "ok": True, "wyckoff_score": 3, "ma_score": 6})
 
-    def _run(codes, include_forming=False, expected_bar=None, as_of=""):
+    def _run(codes, include_forming=False, expected_bar=None, as_of="", bar=""):
         if calls is not None:
-            calls.append({"codes": list(codes), "as_of": as_of})
+            calls.append({"codes": list(codes), "as_of": as_of,
+                          "bar": bar or expected_bar})
         return {"rows": [dict(r) for r in intraday_rows]}
 
     monkeypatch.setattr(rv, "run_intraday", _run)
@@ -93,13 +94,20 @@ def test_intraday_review_recomputes_and_reports_blocking_reason(dirs, monkeypatc
 
     out = rv.intraday_review("20261127")
     assert out["trade_date"] == "2026-11-28"        # 次日＝交易日历里下一天
-    assert calls and calls[0]["as_of"] == "2026-11-28"
+    assert any(c["bar"] == "14:30" and c["as_of"] == "2026-11-28" for c in calls)
     row = out["rows"][0]
     assert row["source"] == "重算"
     assert row["macd_golden_cross"] is True and row["bottom_fractal"] is False
     assert row["volume_ratio"] == 0.8 and row["volume_pass"] is False
     assert row["blocked_at"] == "底分型未成立"
     assert row["ordered"] is False and row["filled"] is False
+    # 逐 bar 序列：8 根全覆盖，15:00 只留档不可交易，未触发原因逐根给出
+    seq = row["sequence"]
+    assert [x["bar"] for x in seq] == list(rv.BAR_CLOSES)
+    assert seq[-1]["bar"] == "15:00" and seq[-1]["tradable"] is False
+    assert all(x["tradable"] for x in seq[:-1])
+    assert seq[0]["reason"] == "底分型未成立"
+    assert row["first_signal_bar"] is None
 
 
 def test_intraday_review_prefers_recorded_judgment(dirs, monkeypatch):
@@ -119,5 +127,6 @@ def test_intraday_review_prefers_recorded_judgment(dirs, monkeypatch):
     row = out["rows"][0]
     assert row["source"] == "记录"
     assert row["entry_ok"] is True and row["volume_pass"] is True
-    assert calls == []                              # 记录命中，不再重算
+    # 14:30 走记录、不再重算；其余 bar 无记录，按同一判据补算
+    assert not any(c["bar"] == "14:30" for c in calls)
     assert "未建单" in (row["blocked_at"] or "")

@@ -954,17 +954,19 @@ def _bar_is_forming(last_row):
 
 rows, missing = [], []
 expected = str(cfg.get("expected_bar") or "").strip()   # 例如 "14:30"
-as_of = str(cfg.get("as_of") or "").strip()             # 历史复核：截断到该日 14:30
+as_of = str(cfg.get("as_of") or "").strip()             # 历史复核：截断到该日指定 bar
+bar = str(cfg.get("bar") or "").strip() or expected or "14:30"
+bar_key = bar.replace(":", "").zfill(4) + "00"          # "14:30" → "143000"
 for raw_code in cfg["codes"]:
     code = str(raw_code).strip().zfill(6)
     name = _NAME_MAP.get(code, code)
     df = load_kline_cache(code, "min30")
     if df is not None and as_of:
-        # 历史复核只看到 as_of 当日 14:30 收线根：与实盘同一份判据、同一份缓存，
-        # 只是把「现在」换成 as_of 当天这个边界，避免用未来数据。
+        # 历史复核只看到 as_of 当日该 bar 的收线根：与实盘同一份判据、同一份缓存，
+        # 只是把「现在」换成那一根，避免用未来数据。
         secs = df["second"].astype(str).str.zfill(6)
         dts = df["date"].astype(str).str[:10]
-        df = df[(dts < as_of) | ((dts == as_of) & (secs <= "143000"))].copy()
+        df = df[(dts < as_of) | ((dts == as_of) & (secs <= bar_key))].copy()
     if df is None or len(df) < 30:
         rows.append({"code": code, "name": name, "status": "insufficient",
                      "entry_ok": False, "bars": int(0 if df is None else len(df)),
@@ -1040,7 +1042,7 @@ json.dump({"rows": rows, "missing": missing},
 
 def run_intraday(codes: List[str], include_forming: bool = False,
                  expected_bar: Optional[str] = None,
-                 as_of: str = "") -> Dict[str, Any]:
+                 as_of: str = "", bar: str = "") -> Dict[str, Any]:
     """盘中 30 分钟入场确认：子进程跑 vendored ``min30_entry_check``。
 
     与 vendored ``main.py intraday_cmd`` 同口径（逐字复制其 ``_bar_is_forming``
@@ -1064,7 +1066,8 @@ def run_intraday(codes: List[str], include_forming: bool = False,
         Path(inp).write_text(
             json.dumps({"codes": codes, "include_forming": include_forming,
                         "expected_bar": expected_bar or ("14:30" if as_of else None),
-                        "as_of": as_of, "out": out,
+                        "as_of": as_of, "bar": bar or expected_bar or "",
+                        "out": out,
                         "volume_shadow": volume_shadow_cfg()},
                        ensure_ascii=False),
             encoding="utf-8",

@@ -510,8 +510,12 @@ def run_boundary(now: Optional[datetime] = None,
             candidates = kept
             codes = [str(c.get("code") or "").zfill(6) for c in candidates]
     if codes:
+        # 逐 bar 判定（2026-12-01）：**每个** 30 分钟边界都判，且判定必须落在本边界
+        # 那一根收线根上（expected_bar=boundary）。数据没到就记 stale、不拿上一根顶替。
+        # 14:30 是最后一个可用于交易的判定点；15:00 根只留档，绝不据此建单（见下方
+        # `if boundary == "14:30"` 的建单分支）。
         intra = run_intraday(codes=codes, include_forming=False,
-                             expected_bar=boundary if boundary == "14:30" else None)
+                             expected_bar=boundary)
         rows = intra.get("rows") or []
         out["bar_ready"] = not any(r.get("stale") for r in rows)
         if not out["bar_ready"]:
