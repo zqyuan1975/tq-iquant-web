@@ -30,7 +30,7 @@ import re
 import threading
 import time
 from datetime import datetime, timedelta
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional
 
 from core.tq.utils import TDXConnectionError, get_tdx_lock, get_tq, inject_tqcenter_path, _tdx_path, P0
@@ -39,7 +39,9 @@ from .event import OrderEvent, TradeEvent
 from .execution_engine import OrderDispatcher
 from .http_bridge_dispatcher import BridgeOrderRejected, BridgeUnavailableError
 from .live.timing import now_shanghai
-from .price_limit import extract_name, resolve_limit_rule
+from .price_limit import (
+    board_for, extract_name, is_st_name, resolve_limit_rule,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -64,6 +66,29 @@ _STATUS_MAP = {0: 57, 1: 50, 2: 55, 3: 56, 4: 53, 5: 54}
 #: 认领超时（秒）：与 live/order_machine._ORDER_REF_MATCH_TIMEOUT 同口径（180s）。
 #: 仅用于「认领价差不符」风险事件的倒计时说明，不参与任何判定。
 _CLAIM_EXPIRE_SECONDS = 180
+
+# 涨跌停价：**行情直给优先**（2026-12-01 用户口径）。
+# 只读探测实测（TQ get_more_info_batch）：ZTPrice=涨停价、DTPrice=跌停价、
+# HqDate=行情日期(YYYYMMDD)；get_pricevol 的 LastClose=交易所前收。
+# get_zdt_data 只有涨跌停状态无价格，get_market_snapshot 本机 RPC 异常，均不采用。
+_QUOTE_LIMIT_FIELDS = ("ZTPrice", "DTPrice", "HqDate")
+#: 行情涨跌停价缓存秒数（盘前/开盘档一轮多单，同票不重复打 TQ）。
+_QUOTE_LIMIT_TTL_SECONDS = 20.0
+#: 兜底幅度配置键：config.tq_trade.price_limit_fallback_ratios
+_FALLBACK_RATIO_KEY = "price_limit_fallback_ratios"
+#: 兜底幅度配置缓存秒数（改配置后不重启也能在下一轮生效）。
+_FALLBACK_RATIO_TTL_SECONDS = 60.0
+
+# 连续竞价「有效申报价格范围」（价格笼子，2026-12-01）：09:25 之后限价申报的
+# 买价不得高于基准价×(1+ratio)、卖价不得低于基准价×(1-ratio)；集合竞价无笼子。
+# 基准价取「对手方一档」（买→卖一、卖→买一），无对手价用最新成交价。
+# 比例按板块配置（config.tq_trade.price_cage_ratios），代码里不写死。
+_CAGE_RATIO_KEY = "price_cage_ratios"
+#: 笼子基准价行情缓存秒数（随盘变化，必须比涨跌停价缓存短）。
+_CAGE_QUOTE_TTL_SECONDS = 5.0
+#: 行情快照里基准价候选字段（TQ get_market_snapshot_batch 实测）：
+#: Now=最新价、Buyp/Sellp=买/卖五档价格列表（一档为 [0]）。
+_CAGE_SNAPSHOT_FIELDS = ("Now", "Buyp", "Sellp", "Open")
 
 # 手册 query_stock_positions 字段：Code / Cbj(成本价) / TotalVol / CanUseVol
 _POS_VOL_KEYS = ("TotalVol", "Amount", "Volume", "Cjsl")
@@ -318,6 +343,14 @@ class TdxTqDispatcher(OrderDispatcher):
         #: 证券名称缓存 symbol -> (YYYY-MM-DD, name)：ST 判定用（名称按日失效，
         #: 摘帽/戴帽次日重取）。取不到记 None，避免每单重复打 TQ。
         self._name_cache: Dict[str, tuple] = {}
+        #: 行情直给涨跌停价缓存 symbol -> (ts, (up, down, hq_date, last_close)|None)
+        self._quote_limits_cache: Dict[str, tuple] = {}
+        #: 兜底幅度表缓存 (ts, {board/st_board: Decimal})
+        self._fallback_ratios_cache: tuple = (0.0, {})
+        #: 价格笼子幅度表缓存 (ts, {board: Decimal})
+        self._cage_ratios_cache: tuple = (0.0, {})
+        #: 笼子基准价行情缓存 symbol -> (ts, {now,bid1,ask1,open}|None)
+        self._cage_quote_cache: Dict[str, tuple] = {}
         #: B8（2026-11-10）：成交方向兜底用——上一次 query_deals 时的持仓数量快照
         #: （6 位代码 → 数量）。委托表/成交行查不到方向时，用「本次 - 上次」的
         #: 持仓增量推断方向（增=买、减=卖，低置信，仅兜底并打 WARNING）。
@@ -325,10 +358,6 @@ class TdxTqDispatcher(OrderDispatcher):
         self._pos_snapshot_lock = threading.Lock()
 
     # ---- 连接 ----
-
-    @property
-    def last_error(self) -> str:
-        return self._last_error
 
     @staticmethod
     def _detect_dry_run_reason() -> str:
@@ -353,6 +382,10 @@ class TdxTqDispatcher(OrderDispatcher):
         if tag in ("manual", "engine", "test"):
             return tag
         return "engine"
+
+    @property
+    def last_error(self) -> str:
+        return self._last_error
 
     @property
     def last_unconfirmed_message(self) -> str:
@@ -1110,6 +1143,249 @@ class TdxTqDispatcher(OrderDispatcher):
         self._name_cache[symbol] = (today, name)
         return name
 
+    # ---- 涨跌停价：行情直给优先，配置幅度兜底（2026-12-01） ----
+
+    def _quote_limits_acceptable(self, hq_date: str) -> bool:
+        """行情涨跌停价是否「当日」口径（HqDate == 今日，上海时区）。
+
+        HqDate 不是今日 = 行情快照未滚动到今天（客户端未连/未推送），此时
+        涨停价仍是上一交易日的区间；按「字段缺失」处理走配置兜底，绝不拿
+        上一交易日的板价给今日放行价做夹取。
+        """
+        text = str(hq_date or "").strip()
+        if not text:
+            return False
+        return text == now_shanghai().date().strftime("%Y%m%d")
+
+    def _quote_limit_prices(self, symbol: str):
+        """行情直给的 ``(涨停价, 跌停价, HqDate, 前收)``；缺字段/异常 → None。
+
+        主路径（用户 2026-12-01 口径）：交易所口径的涨跌停价由行情直接给出，
+        **不做百分比推导**。前收取 ``get_pricevol`` 的 ``LastClose``（同一条
+        行情快照口径）。结果按 ``_QUOTE_LIMIT_TTL_SECONDS`` 缓存，盘前一轮多单
+        不会重复打 TQ。
+        """
+        now = time.time()
+        cached = self._quote_limits_cache.get(symbol)
+        if cached is not None and now - cached[0] < _QUOTE_LIMIT_TTL_SECONDS:
+            return cached[1]
+        result = None
+        try:
+            from core.tq.data import TQData
+            data = TQData()
+            raw = data.get_more_info_batch([symbol], list(_QUOTE_LIMIT_FIELDS))
+            row = (raw or {}).get(symbol) if isinstance(raw, dict) else None
+            if isinstance(row, dict):
+                up = _num(row, ("ZTPrice",))
+                down = _num(row, ("DTPrice",))
+                hq_date = str(row.get("HqDate") or "").strip()
+                if up and down and up > 0 and down > 0 and up > down:
+                    last_close = None
+                    try:
+                        pv = data.get_pricevol([symbol]) or {}
+                        pv_row = pv.get(symbol) if isinstance(pv, dict) else None
+                        if isinstance(pv_row, dict):
+                            last_close = _num(pv_row, ("LastClose",))
+                    except Exception as e:  # noqa: BLE001 前收只是文案/兜底基准
+                        logger.debug("行情前收不可得（%s）：%s", symbol, e)
+                    if not last_close:
+                        # 行情前收取不到 → 用最近已完成日线收盘补位（仅文案/基准）
+                        basis = self._prev_close_and_listing(symbol, pre_open=True)
+                        if basis is not None:
+                            last_close = float(basis[0])
+                    result = (
+                        Decimal(str(up)).quantize(Decimal("0.001")),
+                        Decimal(str(down)).quantize(Decimal("0.001")),
+                        hq_date,
+                        Decimal(str(last_close)) if last_close else None,
+                    )
+        except Exception as e:  # noqa: BLE001 行情缺失 → 配置兜底，绝不阻断
+            logger.debug("行情涨跌停价不可得（%s）：%s", symbol, e)
+        self._quote_limits_cache[symbol] = (now, result)
+        return result
+
+    def _config_ratio_table(self, key: str, cache_attr: str) -> Dict[str, Decimal]:
+        """读配置里的「板块 → 比例」表（缓存 ``_FALLBACK_RATIO_TTL_SECONDS``）。
+
+        ``tq_trade.<key>`` 下按板块给可改幅度；非法值（≤0 / ≥1 / 非数值）忽略，
+        缺键即视为该板块不可用（调用方按不猜/不报处理）。
+        """
+        now = time.time()
+        ts, table = getattr(self, cache_attr)
+        if table and now - ts < _FALLBACK_RATIO_TTL_SECONDS:
+            return table
+        out: Dict[str, Decimal] = {}
+        try:
+            from core.config import load_config
+            tq_cfg = load_config().get("tq_trade") or {}
+            raw = tq_cfg.get(key) if isinstance(tq_cfg, dict) else None
+        except Exception:  # noqa: BLE001 配置不可读 → 视为无表
+            raw = None
+        if isinstance(raw, dict):
+            for name, value in raw.items():
+                try:
+                    ratio = Decimal(str(value))
+                except (InvalidOperation, ValueError):
+                    continue
+                if Decimal("0") < ratio < Decimal("1"):
+                    out[str(name).strip().lower()] = ratio
+        setattr(self, cache_attr, (now, out))
+        return out
+
+    def _fallback_limit_ratios(self) -> Dict[str, Decimal]:
+        """配置里的兜底幅度表（``config.tq_trade.price_limit_fallback_ratios``）。
+
+        只在「行情直给涨跌停价」不可用时使用（用户 2026-12-01 口径：金额/幅度
+        不散落在代码里，按板块可改）。键：``main`` / ``chinext`` / ``star`` /
+        ``bse``，ST 用 ``st_<board>`` 显式覆盖（ST 规则随板块与监管调整，配置
+        没给就不猜——按不可得处理）。
+        """
+        return self._config_ratio_table(
+            _FALLBACK_RATIO_KEY, "_fallback_ratios_cache")
+
+    def _cage_ratios(self) -> Dict[str, Decimal]:
+        """配置里的价格笼子幅度表（``config.tq_trade.price_cage_ratios``）。"""
+        return self._config_ratio_table(_CAGE_RATIO_KEY, "_cage_ratios_cache")
+
+    def _cage_snapshot(self, symbol: str) -> Optional[dict]:
+        """笼子基准价行情（最新价 / 买一 / 卖一），5s 缓存；取不到 → None。"""
+        now = time.time()
+        cached = self._cage_quote_cache.get(symbol)
+        if cached is not None and now - cached[0] < _CAGE_QUOTE_TTL_SECONDS:
+            return cached[1]
+        out = None
+        try:
+            from core.tq.data import TQData
+            raw = TQData().get_market_snapshot_batch([symbol], [])
+            row = (raw or {}).get(symbol) if isinstance(raw, dict) else None
+            if isinstance(row, dict):
+                def _level(field: str) -> Optional[Decimal]:
+                    seq = row.get(field)
+                    if isinstance(seq, (list, tuple)) and seq:
+                        seq = seq[0]
+                    try:
+                        value = Decimal(str(seq))
+                    except (InvalidOperation, ValueError):
+                        return None
+                    return value if value > 0 else None
+
+                out = {
+                    "now": _level("Now"),
+                    "bid1": _level("Buyp"),
+                    "ask1": _level("Sellp"),
+                    "open": _level("Open"),
+                }
+        except Exception as e:  # noqa: BLE001 行情缺失 → 上层按不报单处理
+            logger.debug("价格笼子基准行情不可得（%s）：%s", symbol, e)
+        self._cage_quote_cache[symbol] = (now, out)
+        return out
+
+    def price_cage_info(self, stock_code: str,
+                        direction: str = "buy") -> Optional[Dict[str, Any]]:
+        """连续竞价「有效申报价格范围」口径（价格笼子）。
+
+        返回 ``{"supported", "base", "base_kind", "ratio", "board", "reason"}``：
+
+        * ``supported=False`` —— 该板块未配置笼子幅度（ETF/转债/未知代码等）：
+          调用方按「无笼子能力」跳过，不拦单；
+        * ``supported=True`` 且 ``base`` 为空 —— 基准价缺失（最新价与对手一档
+          都没有）：调用方**不报单**并落 ``cage_unavailable`` 事件；
+        * 基准价：买 → 卖一（无卖一取最新价）；卖 → 买一（无买一取最新价），
+          与交易所「对手方一档 / 最新成交价」口径一致。
+        """
+        try:
+            symbol = normalize_symbol(stock_code)
+            board = board_for(symbol)
+            ratio = self._cage_ratios().get(board)
+            if ratio is None:
+                return {"supported": False, "base": None, "base_kind": "",
+                        "ratio": None, "board": board,
+                        "reason": "board=%s 未配置价格笼子幅度" % board}
+            snap = self._cage_snapshot(symbol)
+            if not snap:
+                return {"supported": True, "base": None, "base_kind": "",
+                        "ratio": ratio, "board": board,
+                        "reason": "基准价行情不可得（最新价/买一/卖一均缺失）"}
+            if str(direction).lower() == "sell":
+                base, kind = snap.get("bid1"), "bid1"
+            else:
+                base, kind = snap.get("ask1"), "ask1"
+            if base is None:
+                base, kind = snap.get("now"), "last"
+            if base is None:
+                return {"supported": True, "base": None, "base_kind": "",
+                        "ratio": ratio, "board": board,
+                        "reason": "基准价缺失（对手一档与最新价均为空）"}
+            return {"supported": True, "base": base, "base_kind": kind,
+                    "ratio": ratio, "board": board, "reason": ""}
+        except Exception as e:  # noqa: BLE001
+            logger.warning("价格笼子取数失败（%s）：%s", stock_code, e)
+            return {"supported": True, "base": None, "base_kind": "",
+                    "ratio": None, "board": "", "reason": "取数异常：%s" % e}
+
+    def _fallback_ratio(
+        self, symbol: str, name: Optional[str], rule,
+    ) -> Optional[Decimal]:
+        """兜底幅度：配置表按板块取；ST 缺 ``st_<board>`` 键 → None（不猜）。
+
+        新股（无涨跌幅限制）/ETF/转债/未知代码（``rule.ratio is None``）一律
+        不兜底，交调用方按 ``limit_unavailable`` 处理。
+        """
+        if rule is None or rule.ratio is None:
+            return None
+        ratios = self._fallback_limit_ratios()
+        if is_st_name(name):
+            ratio = ratios.get("st_%s" % rule.board)
+            if ratio is None:
+                logger.info(
+                    "涨跌停兜底：%s 为 ST 且未配置 st_%s 幅度，按不可得处理",
+                    symbol, rule.board)
+            return ratio
+        return ratios.get(board_for(symbol))
+
+    def price_limit_info(self, stock_code: str) -> Optional[Dict[str, Any]]:
+        """当日涨跌停区间 + 口径来源（行情直给优先，配置幅度兜底）。
+
+        返回 ``{"prev_close", "limit_up", "limit_down", "source",
+        "hq_date", "rule"}``；``source`` 语义：
+
+        * ``quote``           —— 行情直给 ``ZTPrice``/``DTPrice``（交易所口径，
+                                 不做百分比推导，即使与配置表冲突也以行情为准）；
+        * ``fallback_config`` —— 行情缺字段/未滚动，用「最近已完成日线前收 ×
+                                 配置兜底幅度」；事件里必须标注「使用了兜底幅度」；
+        * 返回 ``None``       —— 区间不可得（缺前收 / 缺幅度 / 无涨跌停限制），
+                                 调用方**不得报单**，落 price_unavailable /
+                                 limit_unavailable 事件。
+        """
+        try:
+            symbol = normalize_symbol(stock_code)
+            quote = self._quote_limit_prices(symbol)
+            if quote is not None and self._quote_limits_acceptable(quote[2]):
+                up, down, hq_date, last_close = quote
+                return {"prev_close": last_close, "limit_up": up,
+                        "limit_down": down, "source": "quote",
+                        "hq_date": hq_date, "rule": None}
+            basis = self._prev_close_and_listing(symbol, pre_open=True)
+            if basis is None:
+                return None
+            prev_close, listed_bars, earliest = basis
+            name = self._stock_name(symbol)
+            rule = resolve_limit_rule(
+                symbol, name=name, listed_bars=listed_bars,
+                earliest_bar_date=earliest, today=now_shanghai().date())
+            ratio = self._fallback_ratio(symbol, name, rule)
+            if ratio is None:
+                logger.info("涨跌停兜底幅度不可得（%s）：%s", symbol,
+                            rule.label if rule is not None else "-")
+                return None
+            limit_up, limit_down = self._limit_prices(prev_close, ratio)
+            return {"prev_close": prev_close, "limit_up": limit_up,
+                    "limit_down": limit_down, "source": "fallback_config",
+                    "hq_date": None, "rule": rule}
+        except Exception as e:  # noqa: BLE001
+            logger.warning("涨跌停价取数失败（%s）：%s", stock_code, e)
+            return None
+
     def _prev_close_and_listing(self, symbol: str, pre_open: bool):
         """取 ``(前收, 上市已交易日数, 最早日线日期)``；无有效数据返回 None。
 
@@ -1124,8 +1400,20 @@ class TdxTqDispatcher(OrderDispatcher):
         try:
             earliest = series.index[0].date()
             if pre_open:
-                value = float(series.iloc[-1])
-                listed_bars = len(series)
+                # 2026-12-01 修正（002011/601100/002130/002422/300019 事故）：
+                # 09:30 之后当日日线 bar 已存在且**盘中实时更新**，旧实现无条件取
+                # 最后一根 → 拿「当日盘中快照价」当昨收，涨跌停区间整体偏移
+                # （实证 300019 用 12.68 当昨收推出涨停 15.22，而真实涨停 15.10，
+                # 放行价 15.21 被柜台判「价格错误，超过涨跌停限制」）。
+                # 当日 bar 存在时前收必须取倒数第二根（最近一个**已完成**交易日）。
+                if series.index[-1].date() == now_shanghai().date():
+                    if len(series) < 2:
+                        return None
+                    value = float(series.iloc[-2])
+                    listed_bars = len(series) - 1
+                else:
+                    value = float(series.iloc[-1])
+                    listed_bars = len(series)
             else:
                 if len(series) < 2:
                     return None
@@ -1160,9 +1448,9 @@ class TdxTqDispatcher(OrderDispatcher):
         返回拒绝原因文案；通过/跳过返回 None。
 
         引擎按组合 price_limit_check_enabled 配置门控调用（与回测同门控），
-        place_order 不再内联校验（防双查）。幅度不按「板块固定比例」，改由
-        ``core.engine.price_limit.resolve_limit_rule`` 按「板块 + ST + 新股上市
-        初期」判定（get_zdt_data 只有涨跌停状态无价格，不采用）。
+        place_order 不再内联校验（防双查）。口径（2026-12-01）：**行情直给的
+        ZTPrice/DTPrice 优先**（交易所口径，不做百分比推导）；行情缺字段时才退回
+        ``resolve_limit_rule`` 按「板块 + ST + 新股上市初期」本地推。
         市价单（price 空/非正，成交价由交易所决定）与取不到有效前收（无数据 /
         前复权早期失真 <1 元）跳过；新股/ETF/转债等无可靠幅度也跳过——整个
         校验块 fail-open：校验自身故障绝不阻断下单，超限价由柜台复核。
@@ -1171,61 +1459,68 @@ class TdxTqDispatcher(OrderDispatcher):
             return None
         try:
             symbol = normalize_symbol(stock_code)
+            order_price = Decimal(str(price))
+            # 主路径（2026-12-01）：行情直给的当日涨跌停价优先，不做百分比推导，
+            # 即使与板块/配置幅度冲突也以行情为准。
+            quote = self._quote_limit_prices(symbol)
+            if quote is not None and self._quote_limits_acceptable(quote[2]):
+                limit_up, limit_down, hq_date = quote[0], quote[1], quote[2]
+                if direction == "buy" and order_price >= limit_up:
+                    return ("委托买价 %s ≥ 涨停价 %s（行情口径 HqDate=%s"
+                            "，source=quote），已拦截"
+                            % (price, limit_up, hq_date))
+                if direction == "sell" and order_price <= limit_down:
+                    return ("委托卖价 %s ≤ 跌停价 %s（行情口径 HqDate=%s"
+                            "，source=quote），已拦截"
+                            % (price, limit_down, hq_date))
+                return None
             basis = self._prev_close_and_listing(symbol, pre_open=False)
             if basis is None:
                 return None
             prev_close, listed_bars, earliest = basis
+            name = self._stock_name(symbol)
             rule = resolve_limit_rule(
-                symbol, name=self._stock_name(symbol),
+                symbol, name=name,
                 listed_bars=listed_bars, earliest_bar_date=earliest,
                 today=now_shanghai().date())
-            if rule.ratio is None:
+            # 兜底幅度同样取配置表（不散落硬编码；ST 需显式 st_<board>）
+            ratio = self._fallback_ratio(symbol, name, rule)
+            if ratio is None:
                 logger.info(
                     "涨跌停校验跳过（%s 无可靠幅度，fail-open 交柜台）：%s",
-                    symbol, rule.label)
+                    symbol, rule.label if rule is not None else "-")
                 return None
-            limit_up, limit_down = self._limit_prices(prev_close, rule.ratio)
-            order_price = Decimal(str(price))
+            label = rule.label if rule is not None else "-"
+            limit_up, limit_down = self._limit_prices(prev_close, ratio)
             if direction == "buy" and order_price >= limit_up:
                 return ("委托买价 %s ≥ 涨停价 %s（前收 %s，%s），已拦截"
-                        % (price, limit_up, prev_close, rule.label))
+                        % (price, limit_up, prev_close, label))
             if direction == "sell" and order_price <= limit_down:
                 return ("委托卖价 %s ≤ 跌停价 %s（前收 %s，%s），已拦截"
-                        % (price, limit_down, prev_close, rule.label))
+                        % (price, limit_down, prev_close, label))
             return None
         except Exception as e:
             logger.warning("涨跌停前置校验异常，跳过检查继续下单：%s", e)
             return None
 
     def price_limit_bounds(self, stock_code: str):
-        """当日涨跌停价 ``(prev_close, up, down)``（盘前集合竞价定价用）。
+        """当日涨跌停价 ``(prev_close, up, down)``（兼容旧调用口径）。
 
-        盘前前收取「最近一根已完成日线收盘」（此刻当日 bar 尚不存在，所以与
-        ``check_price_limit`` 的「最新 bar 必须今日」口径不同），幅度由
-        ``resolve_limit_rule`` 按板块/ST/新股判定。无可靠幅度（新股无限制、
-        ETF、转债、未知代码）或无数据/异常 → None（调用方按不夹价 fail-open）。
+        内部委托 ``price_limit_info``：行情直给优先、配置幅度兜底；区间不可得
+        （缺前收/缺幅度/无涨跌停限制）→ None。盘前/开盘/顺延放行一律应改用
+        ``price_limit_info`` 以拿到口径来源。
         """
+        info = self.price_limit_info(stock_code)
+        if not info:
+            return None
+        prev = info.get("prev_close")
         try:
-            symbol = normalize_symbol(stock_code)
-            basis = self._prev_close_and_listing(symbol, pre_open=True)
-            if basis is None:
-                return None
-            prev_close, listed_bars, earliest = basis
-            rule = resolve_limit_rule(
-                symbol, name=self._stock_name(symbol),
-                listed_bars=listed_bars, earliest_bar_date=earliest,
-                today=now_shanghai().date())
-            if rule.ratio is None:
-                logger.info(
-                    "盘前涨跌停无可靠幅度，跳过夹价（%s）：%s",
-                    symbol, rule.label)
-                return None
-            limit_up, limit_down = self._limit_prices(prev_close, rule.ratio)
-            logger.debug("盘前涨跌停推算 %s prev=%s %s",
-                         symbol, prev_close, rule.label)
-            return float(prev_close), float(limit_up), float(limit_down)
-        except Exception as e:  # noqa: BLE001
-            logger.warning("盘前涨跌停取价失败，跳过夹价：%s", e)
+            return (
+                float(prev) if prev is not None else None,
+                float(info["limit_up"]),
+                float(info["limit_down"]),
+            )
+        except (TypeError, ValueError, KeyError):
             return None
 
     @staticmethod

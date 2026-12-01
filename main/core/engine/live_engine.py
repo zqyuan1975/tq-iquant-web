@@ -549,6 +549,13 @@ _DEFERRED_RETRY_MAX = 2
 #   需要改基准时走「按柜台总资产重置基准」，而不是临时改用可用现金。
 _MIN_FILL_RATIO = Decimal("0.8")
 
+# 放行价在当日涨跌停区间内要留的安全跳数（2026-12-01）：002011/601100/002130/
+# 002422/300019 的顺延单被柜台以「价格错误，超过涨跌停限制」拒单，根因是放行价
+# 贴着本地推算的涨停（涨停−1 跳），而本地前收口径与柜台差 1–2 分即越界。
+# 留 2 跳余量：买价 ≤ 涨停−2 跳、卖价 ≥ 跌停+2 跳，仍在可成交区间内（集合竞价
+# 单一价撮合，成交价恒为开盘价），只牺牲「贴板价」的极端情形。
+_RELEASE_LIMIT_SAFETY_TICKS = 2
+
 # 开盘竞价未成交补报（2026-12-01 新增）。
 # 事故链：前一交易日收盘出 18 只信号（策略上限 10 只持仓）→ 次日 09:15 集合竞价
 # 放行 10 笔 → 竞价/开盘后一只未成交 → 09:20 后既没有回 deferred 队列（deferred
@@ -3944,6 +3951,9 @@ class LiveEngine:
                         portfolio, order, now, recheck_reason)
                     continue
                 order._pre_open_bar_time = order.bar_time  # 原信号 bar 时间（回队恢复）
+                # 2026-12-01：标记为「盘前/开盘放行单」——提交前必须按当日涨跌停
+                # 重算区间并夹价（`_release_price_guard`），缺价不报。
+                order._pre_open_placement = True
                 order.bar_time = now  # 决策时间戳语义：本次报单时点
                 if price_resolver is not None:
                     # 开盘档：只认当日开盘价。取不到 → 恢复原 bar_time 回队，
@@ -3973,8 +3983,9 @@ class LiveEngine:
                     _cap = self._pre_open.price_bias_pct
                     release_msg = (
                         "盘前集合竞价放行：signal_bar_date=%s，委托价 %s"
-                        "（涨跌停内收 1 跳%s；集合竞价按开盘价撮合）"
+                        "（涨跌停内收 %d 跳%s；集合竞价按开盘价撮合）"
                         % (order.signal_bar_date, fmt_price(order.price),
+                           int(_RELEASE_LIMIT_SAFETY_TICKS),
                            "，让价上限 %s%%" % _cap
                            if _cap is not None else ""))
                 self._rec_live(
@@ -4472,18 +4483,45 @@ class LiveEngine:
             return
         order._deferred_row_id = None
 
-    def _price_limit_bounds(self, stock_code: str):
-        """当日涨跌停价 (prev_close, up, down)；通道不支持/无数据 → None（fail-open）。"""
+    def _price_limit_info(self, stock_code: str) -> Optional[dict]:
+        """当日涨跌停区间 + 口径来源（通道实现可选）。
+
+        优先用通道的 ``price_limit_info``（TDX：行情直给 ZTPrice/DTPrice 优先，
+        缺失才用配置兜底幅度）；通道未实现时退回 ``price_limit_bounds`` 的三元组
+        （口径来源标 ``channel``）。返回 None = 区间不可得（放行类订单不得报单）。
+        """
+        fn = getattr(self._dispatcher, "price_limit_info", None)
+        if callable(fn):
+            try:
+                info = fn(stock_code)
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "当日涨跌停取价失败：%s", stock_code, exc_info=True)
+                info = None
+            return info or None
         fn = getattr(self._dispatcher, "price_limit_bounds", None)
         if not callable(fn):
             return None
         try:
-            return fn(stock_code)
+            bounds = fn(stock_code)
         except Exception:  # noqa: BLE001
             logger.warning(
-                "pre-open price limit fetch failed, skip clamp: %s",
-                stock_code, exc_info=True)
+                "当日涨跌停取价失败：%s", stock_code, exc_info=True)
             return None
+        if not bounds:
+            return None
+        prev_close, limit_up, limit_down = bounds
+        return {"prev_close": prev_close, "limit_up": limit_up,
+                "limit_down": limit_down, "source": "channel",
+                "hq_date": None, "rule": None}
+
+    def _price_limit_bounds(self, stock_code: str):
+        """当日涨跌停价 (prev_close, up, down)；取不到 → None（仍有 fail-open 调用方）。"""
+        info = self._price_limit_info(stock_code)
+        if not info:
+            return None
+        return (info.get("prev_close"), info.get("limit_up"),
+                info.get("limit_down"))
 
     def _pre_open_price(self, order: OrderEvent) -> Optional[Decimal]:
         """盘前委托价：涨跌停内收 1 跳（买=涨停−1 跳，卖=跌停+1 跳）。
@@ -4502,10 +4540,13 @@ class LiveEngine:
         保守报单，绝不猜板价。
         """
         tick = tick_size(order.stock_code) or Decimal("0.01")
+        margin = tick * _RELEASE_LIMIT_SAFETY_TICKS
         cap = self._pre_open.price_bias_pct
         base = order.price if order.price is not None and order.price > 0 else None
-        bounds = self._price_limit_bounds(order.stock_code)
-        prev_close, limit_up, limit_down = bounds if bounds else (None, None, None)
+        info = self._price_limit_info(order.stock_code) or {}
+        prev_close = info.get("prev_close")
+        limit_up = info.get("limit_up")
+        limit_down = info.get("limit_down")
         if base is None and prev_close:
             base = Decimal(str(prev_close))
         if base is None:
@@ -4513,7 +4554,7 @@ class LiveEngine:
         cap_ratio = (cap / Decimal("100")) if cap is not None else None
         if order.trade_type == TradeType.BUY:
             if limit_up:
-                price = Decimal(str(limit_up)) - tick
+                price = Decimal(str(limit_up)) - margin
             elif cap_ratio is not None:
                 price = base * (Decimal("1") + cap_ratio)
             else:
@@ -4522,7 +4563,7 @@ class LiveEngine:
                 price = min(price, base * (Decimal("1") + cap_ratio))
         else:
             if limit_down:
-                price = Decimal(str(limit_down)) + tick
+                price = Decimal(str(limit_down)) + margin
             elif cap_ratio is not None:
                 price = base * (Decimal("1") - cap_ratio)
             else:
@@ -8575,18 +8616,221 @@ class LiveEngine:
         return price if price > 0 else None
 
     def _clamp_release_price(self, order, price: Decimal) -> Decimal:
-        """放行价夹进当日涨跌停（各收 1 跳）并 quantize 到最小价位。"""
+        """放行价夹进当日涨跌停（各留 ``_RELEASE_LIMIT_SAFETY_TICKS`` 跳）。
+
+        区间取自 ``_price_limit_info``：行情直给的 ZTPrice/DTPrice 优先（交易所
+        口径），缺失才用配置兜底幅度。取不到区间时不夹（由
+        ``_release_price_guard`` 在提交前决定「不报单」），绝不猜板价。
+        """
         tick = tick_size(order.stock_code) or Decimal("0.01")
-        bounds = self._price_limit_bounds(order.stock_code)
-        _, limit_up, limit_down = bounds if bounds else (None, None, None)
+        info = self._price_limit_info(order.stock_code) or {}
+        limit_up = info.get("limit_up")
+        limit_down = info.get("limit_down")
         if limit_up is not None and limit_down is not None:
             up = Decimal(str(limit_up))
             down = Decimal(str(limit_down))
+            margin = tick * _RELEASE_LIMIT_SAFETY_TICKS
             if order.trade_type == TradeType.BUY:
-                price = min(price, up - tick)
+                price = min(price, up - margin)
             else:
-                price = max(price, down + tick)
+                price = max(price, down + margin)
         return price.quantize(tick, rounding=ROUND_HALF_UP)
+
+    def _is_release_like(self, order) -> bool:
+        """是否为「放行/顺延重试/补报」类订单（必须走当日涨跌停硬闸）。"""
+        return bool(
+            getattr(order, "_release_priced", False)
+            or getattr(order, "_pre_open_placement", False)
+            or getattr(order, "_requeued_for_retry", False)
+            or getattr(order, "_replenish_attempt", None)
+            or getattr(order, "_deferred_retry_count", None))
+
+    def _release_price_guard(self, order) -> Optional[str]:
+        """放行前按**当日**涨跌停重算并夹价；算不出来就不报（返回原因）。
+
+        2026-12-01（002011/002130/002422/601100/300019 被柜台判「价格错误，
+        超过涨跌停限制」）：
+          * 区间主路径 = 行情直给的涨停价/跌停价（交易所口径，不做百分比推导）；
+            行情缺字段/未滚动到今日 → 配置兜底幅度（``fallback_config``）；
+          * 拿到区间后把价夹进 ``[跌停+N跳, 涨停−N跳]``（买不高于涨停、卖不低于
+            跌停），N=``_RELEASE_LIMIT_SAFETY_TICKS``；
+          * 拿不到区间（缺当日参考价/缺幅度/通道异常）→ **不报**，落
+            ``price_gate/skip``（rule=price_unavailable 或 limit_unavailable）
+            事件并让调用方回队，而不是拿旧价去撞柜台；
+          * 兜底幅度生效时额外落一条事件，标明「使用了兜底幅度」（便于事后核对）；
+          * 返回 None=放行；返回字符串=不报原因。
+
+        2026-12-01 追加「价格笼子」：09:25 之后（连续竞价）还要按有效申报价格
+        范围再夹一次（买 ≤ 基准×(1+ratio)、卖 ≥ 基准×(1-ratio)，基准=对手一档，
+        无对手价用最新价，比例来自配置）。集合竞价（09:15–09:25）保留贴涨跌停
+        行为，不套笼子。两闸都命中时先涨跌停后笼子，最终价必须同时满足两者；
+        笼子基准价缺失 → 不报单，落 ``cage_unavailable`` 事件。
+        """
+        tick = tick_size(order.stock_code) or Decimal("0.01")
+        # 通道是否声明「涨跌停取价」能力：TDX 提供了 price_limit_info（行情直给 +
+        # 配置兜底 + 可读来源）→ 严格口径（缺价不报）；仅实现旧三元组且返回 None
+        # 的通道（以及测试替身）保持旧 fail-open，避免把「通道没这能力」误判成
+        # 「当日参考价缺失」而掐死所有放行单。
+        strict = callable(getattr(self._dispatcher, "price_limit_info", None))
+        info = self._price_limit_info(order.stock_code)
+        if not info:
+            if not strict:
+                return None
+            reason = "缺当日参考价/涨跌停价（区间不可得），不报单"
+            self._record_price_unavailable(order, reason, rule="price_unavailable")
+            return reason
+        limit_up = info.get("limit_up")
+        limit_down = info.get("limit_down")
+        if limit_up is None or limit_down is None:
+            reason = "当日涨跌停区间不完整（%s/%s），不报单" % (limit_up, limit_down)
+            self._record_price_unavailable(order, reason, rule="limit_unavailable")
+            return reason
+        source = info.get("source") or "unknown"
+        up = Decimal(str(limit_up))
+        down = Decimal(str(limit_down))
+        if source == "fallback_config":
+            rule = info.get("rule")
+            msg = ("使用了兜底幅度（行情未给当日涨跌停价）：%s 前收 %s，"
+                   "区间 [%s, %s]%s"
+                   % (order.stock_code, info.get("prev_close"),
+                      fmt_price(down), fmt_price(up),
+                      "，%s" % rule.label if rule is not None else ""))
+            logger.info("[price_gate] %s %s %s", order.stock_code,
+                        order.trade_type.value, msg)
+            self._record_price_gate_event(order, "fallback", msg)
+        margin = tick * _RELEASE_LIMIT_SAFETY_TICKS
+        price = order.price if order.price is not None else Decimal("0")
+        if order.trade_type == TradeType.BUY:
+            capped = min(price, up - margin)
+        else:
+            capped = max(price, down + margin)
+        capped = capped.quantize(tick, rounding=ROUND_HALF_UP)
+        if capped <= 0:
+            reason = "夹价后价格非法（%s），不报单" % capped
+            self._record_price_unavailable(order, reason, rule="price_unavailable")
+            return reason
+        if capped != price.quantize(tick, rounding=ROUND_HALF_UP):
+            msg = ("【涨跌停】放行价越界已夹回：%s %s %s → %s"
+                   "（当日涨跌停 [%s, %s]，source=%s，留 %d 跳余量）"
+                   % (order.stock_code, order.trade_type.value,
+                      fmt_price(price), fmt_price(capped),
+                      fmt_price(down), fmt_price(up), source,
+                      int(_RELEASE_LIMIT_SAFETY_TICKS)))
+            logger.warning(
+                "release price clamped by limit: %s %s %s → %s"
+                "（当日涨跌停 [%s, %s]，source=%s） (session %s)",
+                order.stock_code, order.trade_type.value, fmt_price(price),
+                fmt_price(capped), fmt_price(down), fmt_price(up), source,
+                self.session_id)
+            self._record_price_gate_event(order, "clamp", msg)
+        # ---- 连续竞价价格笼子（2026-12-01）----
+        if self._cage_window_active(now_shanghai()):
+            cage = self._price_cage_info(order)
+            if cage is not None and cage.get("supported"):
+                base = cage.get("base")
+                ratio = cage.get("ratio")
+                if base is None or ratio is None:
+                    reason = "价格笼子基准价不可得：%s；不报单" % (
+                        cage.get("reason") or "-")
+                    self._record_price_unavailable(
+                        order, reason, rule="cage_unavailable")
+                    return reason
+                base_dec = Decimal(str(base))
+                ratio_dec = Decimal(str(ratio))
+                if order.trade_type == TradeType.BUY:
+                    bound = base_dec * (Decimal("1") + ratio_dec)
+                    cage_price = min(capped, bound)
+                else:
+                    bound = base_dec * (Decimal("1") - ratio_dec)
+                    cage_price = max(capped, bound)
+                cage_price = cage_price.quantize(tick, rounding=ROUND_HALF_UP)
+                if cage_price != capped:
+                    kind = {"ask1": "卖一", "bid1": "买一",
+                            "last": "最新价"}.get(cage.get("base_kind"), "基准价")
+                    msg = ("【价格笼子】%s %s 申报 %s 超出有效申报价格范围"
+                           "（%s %s，比例 %s，边界 %s），已夹回 %s；"
+                           "原价 %s → 最终 %s；涨跌停 [%s, %s]"
+                           % (order.stock_code, order.trade_type.value,
+                              fmt_price(capped), kind, fmt_price(base_dec),
+                              fmt_pct(ratio_dec), fmt_price(bound),
+                              fmt_price(cage_price), fmt_price(price),
+                              fmt_price(cage_price),
+                              fmt_price(down), fmt_price(up)))
+                    logger.warning(
+                        "release price clamped by cage: %s %s %s → %s"
+                        "（%s %s，ratio=%s） (session %s)",
+                        order.stock_code, order.trade_type.value,
+                        fmt_price(capped), fmt_price(cage_price), kind,
+                        fmt_price(base_dec), ratio_dec, self.session_id)
+                    self._record_price_gate_event(order, "clamp_cage", msg)
+                    capped = cage_price
+        order.price = capped
+        return None
+
+    @staticmethod
+    def _cage_window_active(now: datetime) -> bool:
+        """连续竞价（有价格笼子）时段：09:25–14:57；集合竞价不套笼子。"""
+        hm = (now.hour, now.minute)
+        return (9, 25) <= hm < (14, 57)
+
+    def _price_cage_info(self, order) -> Optional[dict]:
+        """通道提供的价格笼子口径；通道无此能力 → None（保持旧行为）。"""
+        fn = getattr(self._dispatcher, "price_cage_info", None)
+        if not callable(fn):
+            return None
+        try:
+            return fn(order.stock_code,
+                      str(getattr(order.trade_type, "value", order.trade_type)))
+        except Exception as e:  # noqa: BLE001 取数异常按基准价不可得处理
+            logger.warning("价格笼子取价失败（%s）：%s", order.stock_code, e)
+            return {"supported": True, "base": None, "ratio": None,
+                    "reason": "取数异常：%s" % e}
+
+    def _record_price_gate_event(self, order, action: str, message: str) -> None:
+        """落一条 price_gate 决策事件（不依赖 Portfolio 对象，放行闸内可用）。"""
+        try:
+            self._recorder.record(
+                gate="price_gate", layer="live_gate", action=action,
+                portfolio_id=getattr(order, "portfolio_id", None),
+                strategy_id=getattr(order, "strategy_id", None),
+                stock_code=order.stock_code, bar_time=order.bar_time,
+                message=message,
+            )
+        except Exception:  # noqa: BLE001 — 观测失败不影响交易
+            logger.exception("price_gate/%s: record failed", action)
+
+    def _record_price_unavailable(self, order, reason: str,
+                                  rule: str = "price_unavailable") -> None:
+        """缺当日参考价/区间不完整 → 不报单，落可追溯事件（含可读原因）。"""
+        logger.error(
+            "[%s] %s %s %s：%s (session %s)", rule,
+            order.stock_code, order.trade_type.value,
+            fmt_price(order.price), reason, self.session_id)
+        try:
+            self._recorder.record(
+                gate="price_gate", layer="live_gate", action="skip",
+                portfolio_id=getattr(order, "portfolio_id", None),
+                strategy_id=getattr(order, "strategy_id", None),
+                stock_code=order.stock_code, bar_time=order.bar_time,
+                message=("不报单（%s）：%s %s 原价 %s；%s"
+                         % (rule, order.stock_code, order.trade_type.value,
+                            fmt_price(order.price), reason)),
+            )
+        except Exception:  # noqa: BLE001 — 观测失败不影响交易
+            logger.exception("%s: record failed", rule)
+        self._emit_risk_safe({
+            "session_id": self.session_id,
+            "engine": getattr(self, "_engine_key", None),
+            "portfolio_id": getattr(order, "portfolio_id", None),
+            "strategy_id": getattr(order, "strategy_id", None),
+            "stock_code": order.stock_code,
+            "trade_type": order.trade_type.value,
+            "gate": "price_gate",
+            "action": "skip",
+            "rule": rule,
+            "message": reason,
+        }, persist=True)
+        order._price_unavailable = True
 
     @staticmethod
     def _is_risk_sell_order(order) -> bool:
@@ -8739,8 +8983,9 @@ class LiveEngine:
                 portfolio_id=getattr(order, "portfolio_id", None),
                 strategy_id=getattr(order, "strategy_id", None),
                 stock_code=order.stock_code, bar_time=order.bar_time,
-                message="放行价=%s %s（限价，涨跌停内收 1 跳）"
-                        % (source_label, fmt_price(order.price)),
+                message="放行价=%s %s（限价，涨跌停内收 %d 跳）"
+                        % (source_label, fmt_price(order.price),
+                           int(_RELEASE_LIMIT_SAFETY_TICKS)),
             )
             return "day_open" if is_daily else "first_bar_open"
         source = self._refresh_submit_price(order)
@@ -14427,6 +14672,17 @@ class LiveEngine:
         # 用于判定「请求是否已真正发出」，决定异常时能否安全回滚。
         prev_broker_oid = getattr(self._dispatcher, "last_broker_order_id", None)
         try:
+            # 2026-12-01：放行/顺延/补报类订单提交前必须按**当日**涨跌停重算区间
+            # 并夹价（行情直给优先、配置幅度兜底）；区间算不出来就不报单，回队
+            # 等下一窗口，绝不用旧价硬撞柜台（002011/601100/002130/002422/300019
+            # 被柜台判「价格错误，超过涨跌停限制」的根因修复）。
+            if self._is_release_like(order):
+                limit_reason = self._release_price_guard(order)
+                if limit_reason is not None:
+                    self._requeue_price_unavailable(
+                        db, portfolio, order, live_order, limit_reason)
+                    order._submit_reason = "价格区间不可得：%s" % limit_reason
+                    return
             # 涨跌停前置校验（price_limit_check_enabled 配置门控，通道无关，
             # 口径与回测同源）：approve（cap_quantity）之后、place_order 之前。
             # 返回拒绝原因 → raise BridgeOrderRejected 沿用既有拒单路径
@@ -15471,8 +15727,9 @@ class LiveEngine:
                     portfolio_id=getattr(order, "portfolio_id", None),
                     strategy_id=getattr(order, "strategy_id", None),
                     stock_code=order.stock_code, bar_time=order.bar_time,
-                    message="放行价=同周期 %s bar 开盘价 %s（限价，涨跌停内收 1 跳）"
-                            % (bar_period, fmt_price(order.price)),
+                    message="放行价=同周期 %s bar 开盘价 %s（限价，涨跌停内收 %d 跳）"
+                            % (bar_period, fmt_price(order.price),
+                               int(_RELEASE_LIMIT_SAFETY_TICKS)),
                 )
             else:
                 self._refresh_release_price(order)
@@ -15701,6 +15958,48 @@ class LiveEngine:
                 row_id, self.session_id)
         finally:
             db.close()
+
+    def _requeue_price_unavailable(
+        self, db: Session, portfolio: Portfolio, order: OrderEvent,
+        live_order: LiveOrder, reason: str,
+    ) -> None:
+        """放行价区间不可得 → 不报单：回 deferred（受重试上限）或终态 rejected。
+
+        走 ``_requeue_rejected_order`` 既有语义（行保持 deferred、次数落
+        ``deferred_retry:n=``、重启可恢复、上限 2 次后终态），避免缺价时在同一
+        窗口反复空转；事件 gate 用 ``price_gate`` 便于与涨跌停拦截区分。
+        """
+        attempt = int(getattr(order, "_deferred_retry_count", 0) or 0) + 1
+        if self._requeue_rejected_order(
+            db, portfolio, order, live_order, reason, gate="price_gate",
+            event_message=(
+                "价格区间不可得（%s）：回 deferred 等下一窗口重试"
+                "（第 %d/%d 次尝试；不拿旧价硬报）"
+                % (reason, attempt, _DEFERRED_RETRY_MAX + 1)),
+        ):
+            order._submit_outcome = _SUBMIT_DEFERRED
+            return
+        live_order.status = "rejected"
+        live_order.error_message = ("price_unavailable: %s" % reason)[:500]
+        order._submit_reason = "价格区间不可得：%s" % reason
+        self._rec_live(
+            "price_gate", "reject", portfolio, order,
+            message="价格区间不可得，重试次数用尽判废：%s" % reason)
+        with self._book_lock:
+            self._pending_orders.pop(live_order.id, None)
+            self._emit("order", {
+                "portfolio_id": portfolio.portfolio_id,
+                "order_id": live_order.id,
+                "status": "rejected",
+                "stock_code": live_order.stock_code,
+                "trade_type": (live_order.trade_type or "").upper(),
+                "quantity": live_order.quantity,
+                "bar_time": (live_order.bar_time.isoformat()
+                             if live_order.bar_time else None),
+                "error_message": strip_status_markers(
+                    live_order.error_message)[0],
+            })
+            db.commit()
 
     def _requeue_rejected_order(
         self, db: Session, portfolio: Portfolio, order: OrderEvent,

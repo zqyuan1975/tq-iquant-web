@@ -176,6 +176,18 @@ class TQData:
                 raise
             return []
 
+    def get_pricevol(self, stocks: List[str]) -> dict:
+        """股票价格/成交量快照：{code: {LastClose/Now/Volume/Zaf}}，薄透传。
+
+        仅取 ``LastClose``（交易所前收）供涨跌停文案/基准使用；无涨跌停价字段
+        （涨停价/跌停价走 ``get_more_info_batch`` 的 ZTPrice/DTPrice）。
+        空列表短路不触 SDK。
+        """
+        if not stocks:
+            return {}
+        with get_tdx_lock():
+            return get_tq().get_pricevol(list(stocks)) or {}
+
     def get_zdt_data(self, stocks: List[str]) -> dict:
         """涨跌停状态：{code: {ZDTStatusNow/ZDTStatusOri/FirstTimeZT/DT, ...}}。
 

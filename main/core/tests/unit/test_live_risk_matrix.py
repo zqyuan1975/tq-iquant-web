@@ -439,6 +439,8 @@ def test_item07_price_limit_dispatcher_blocks_limit_up_and_down():
 
     d = TdxTqDispatcher()
     # 隔离真实 TQ：前收/上市日数/名称全部桩化（list 20 根 → 非新股；非 ST）。
+    # 2026-12-01：行情直给涨跌停价优先，这里显式桩成「行情不可得」以走本地推算口径。
+    d._quote_limit_prices = lambda symbol: None
     d._prev_close_and_listing = lambda symbol, pre_open=False: (
         Decimal("10"), 20, date(2020, 1, 2))
     d._stock_name = lambda symbol: "测试股份"

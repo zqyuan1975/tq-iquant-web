@@ -136,7 +136,7 @@ def test_connect_reports_tdx_not_logged_in(monkeypatch):
         raise TDXConnectionError("无法加载 tqcenter")
 
     monkeypatch.setattr("core.engine.tdx_tq_dispatcher.get_tq", boom)
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     assert d.heartbeat() is False
     assert "tqcenter" in d.last_error
 
@@ -144,7 +144,7 @@ def test_connect_reports_tdx_not_logged_in(monkeypatch):
 def test_get_asset_normalizes_field_names(fake):
     fake.asset = {"Asset": 100000.0, "Cash": 20000.0, "MarketValue": 80000.0,
                   "TotalFreeze": 0.0}
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     out = d.get_asset()
     assert out["total_asset"] == 100000.0
     assert out["available"] == 20000.0
@@ -159,7 +159,7 @@ def test_get_positions_keeps_zero_available(fake):
         {"Code": "600000", "TotalVol": 500, "CanUseVol": 500, "Cbj": 8.0,
          "MarketValue": 4100.0},
     ]
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     rows = d.query_positions()
     assert rows[0] == {"instrument": "000001", "exchange": "SZ", "volume": 1000,
                        "available": 0, "cost": 10.0, "price": 0.0, "name": ""}
@@ -173,7 +173,7 @@ def test_query_orders_maps_status_and_skips_cancel_rows(fake):
         _order(code="600000", flag=1, status=5, ref="W002"),  # 全部撤单(卖出)
         {**_order(ref="W003"), "BSFlag": -1},               # 撤单流水，跳过
     ]
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     rows = d.query_orders()
     assert len(rows) == 2
     o = rows[0]
@@ -236,7 +236,7 @@ def test_place_order_keeps_submitted_when_order_not_in_orders_table(fake, no_quo
     正确行为：返回 None + last_unconfirmed_order_id，引擎保持 submitted，
     由 deals 轮询 legacy 模糊认领，最坏 180s 超时收口。
     """
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     fake.orders = []
     order = SimpleNamespace(
         strategy_id=1, portfolio_id=2, stock_code="000001",
@@ -455,7 +455,7 @@ def test_place_order_skips_confirm_when_value_2(fake, no_quote):
 
 
 def test_place_order_failure_returns_rejected(fake, no_quote):
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     fake.order_result = -1
     order = SimpleNamespace(
         strategy_id=1, portfolio_id=2, stock_code="000001",
@@ -470,7 +470,7 @@ def test_place_order_error_id_raises(monkeypatch, no_quote):
     tq = FakeTq(order_result={"ErrorId": "5", "Error": "资金不足"})
     monkeypatch.setattr("core.engine.tdx_tq_dispatcher.get_tq", lambda: tq)
     monkeypatch.setattr("core.engine.tdx_tq_dispatcher._tqconst", lambda: CONST)
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     order = SimpleNamespace(
         strategy_id=1, portfolio_id=2, stock_code="600000",
         trade_type=TradeType.SELL, signal_type=SignalType.CLOSE, signal_name="close_sig",
@@ -483,7 +483,7 @@ def test_place_order_error_id_raises(monkeypatch, no_quote):
 
 def test_query_calendar_and_quote_degrade_to_empty(monkeypatch):
     """TQ 数据不可用时不抛异常（交易日历 fail-open，行情返回空）。"""
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     monkeypatch.setattr(
         "core.tq.data.TQData",
         lambda: SimpleNamespace(get_history_raw=lambda *a, **k: (_ for _ in ()).throw(RuntimeError("no tdx"))),
@@ -543,7 +543,7 @@ def test_query_calendar_prefers_trading_dates(monkeypatch):
     """get_trading_dates 命中 → 直接返回，不再走 000001.SH 日线反推。"""
     tqd = FakeTQData(trading_dates=["20261023", "20261026"], raise_history=True)
     monkeypatch.setattr("core.tq.data.TQData", lambda: tqd)
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     assert d.query_calendar() == ["20261023", "20261026"]
     assert tqd.history_calls == []          # 未走日线反推回退
     market, start, end = tqd.cal_args
@@ -558,7 +558,7 @@ def test_query_calendar_falls_back_to_daily_index(monkeypatch):
     raw = {"1d": {"Close": pd.DataFrame({"000001.SH": [1.0, 1.1, 1.2]}, index=idx)}}
     tqd = FakeTQData(trading_dates=[], history_raw=raw)
     monkeypatch.setattr("core.tq.data.TQData", lambda: tqd)
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     assert d.query_calendar() == ["20261021", "20261022", "20261023"]
     assert tqd.history_calls and tqd.history_calls[0][0] == ["000001.SH"]
 
@@ -567,7 +567,7 @@ def test_query_calendar_all_fail_returns_empty(monkeypatch):
     """两层都失败 → [] 且 last_error（fail-open 契约不变）。"""
     tqd = FakeTQData(raise_dates=True, raise_history=True)
     monkeypatch.setattr("core.tq.data.TQData", lambda: tqd)
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     assert d.query_calendar() == []
     assert "unavailable" in d.last_error
 
@@ -582,7 +582,7 @@ def test_close_unsubscribes_current_subscriptions(fake, monkeypatch, caplog):
     fake.subscribed = ["000001.SZ", "600000.SH"]
     tqd = FakeTQData()
     monkeypatch.setattr("core.tq.data.TQData", lambda: tqd)
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     d._connected = True
     with caplog.at_level(logging.INFO, logger="core.engine.tdx_tq_dispatcher"):
         d.close()
@@ -597,7 +597,7 @@ def test_close_empty_subscription_skips_unsubscribe(fake, monkeypatch):
     fake.subscribed = []
     tqd = FakeTQData()
     monkeypatch.setattr("core.tq.data.TQData", lambda: tqd)
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     d.close()
     assert tqd.unsub_calls == []
     assert d._connected is False
@@ -608,7 +608,7 @@ def test_close_swallows_subscription_query_error(fake, monkeypatch):
     fake.subscribed = RuntimeError("bridge down")
     tqd = FakeTQData()
     monkeypatch.setattr("core.tq.data.TQData", lambda: tqd)
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     d._connected = True
     d.close()  # 不抛
     assert tqd.unsub_calls == []
@@ -623,7 +623,7 @@ def test_close_swallows_unsubscribe_error(fake, monkeypatch):
         lambda: SimpleNamespace(
             unsubscribe_bars=lambda stocks: (_ for _ in ()).throw(RuntimeError("unsub boom"))),
     )
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     d.close()  # 不抛
 
 
@@ -660,7 +660,7 @@ def test_check_price_limit_blocks_buy_at_limit_up(fake, monkeypatch):
     monkeypatch.setattr(
         "core.tq.data.TQData",
         lambda: FakeQuoteData(_raw_1d_close("000001.SZ", [10.0, 10.0])))
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     reason = d.check_price_limit("000001", "buy", Decimal("11.00"))
     assert reason is not None
     assert "涨停价" in reason
@@ -673,7 +673,7 @@ def test_check_price_limit_blocks_sell_at_limit_down(fake, monkeypatch):
     monkeypatch.setattr(
         "core.tq.data.TQData",
         lambda: FakeQuoteData(_raw_1d_close("000001.SZ", [10.0, 10.0])))
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     reason = d.check_price_limit("000001", "sell", Decimal("9.00"))
     assert reason is not None
     assert "跌停价" in reason
@@ -687,7 +687,7 @@ def test_place_order_buy_below_limit_up_passes(fake, monkeypatch):
         "core.tq.data.TQData",
         lambda: FakeQuoteData(_raw_1d_close("000001.SZ", [10.0, 10.0])))
     fake.orders = [_order(price=10.99, ref="W801")]
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     assert d.check_price_limit("000001", "buy", Decimal("10.99")) is None
     trade = d.place_order(_limit_order(price=Decimal("10.99")))
     assert trade is not None
@@ -700,7 +700,7 @@ def test_place_order_sell_above_limit_down_passes(fake, monkeypatch):
         "core.tq.data.TQData",
         lambda: FakeQuoteData(_raw_1d_close("000001.SZ", [10.0, 10.0])))
     fake.orders = [_order(flag=1, price=9.01, ref="W802")]
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     assert d.check_price_limit("000001", "sell", Decimal("9.01")) is None
     trade = d.place_order(
         _limit_order(trade_type=TradeType.SELL, price=Decimal("9.01")))
@@ -715,7 +715,7 @@ def test_place_order_no_inline_limit_check(fake, monkeypatch):
         "core.tq.data.TQData",
         lambda: FakeQuoteData(_raw_1d_close("000001.SZ", [10.0, 10.0])))
     fake.orders = [_order(price=11.00, ref="W807")]
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     assert d.check_price_limit("000001", "buy", Decimal("11.00")) is not None
     trade = d.place_order(_limit_order(price=Decimal("11.00")))
     assert trade is not None
@@ -727,7 +727,7 @@ def test_check_price_limit_market_price_skips(fake, monkeypatch):
     monkeypatch.setattr(
         "core.tq.data.TQData",
         lambda: FakeQuoteData(_raw_1d_close("000001.SZ", [10.0, 10.0])))
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     assert d.check_price_limit("000001", "buy", None) is None
     assert d.check_price_limit("000001", "buy", 0) is None
 
@@ -738,7 +738,7 @@ def test_check_price_limit_quote_error_fail_open(fake, monkeypatch):
         "core.tq.data.TQData",
         lambda: FakeQuoteData(error=RuntimeError("no tdx")))
     fake.orders = [_order(price=11.00, ref="W804")]
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     assert d.check_price_limit("000001", "buy", Decimal("11.00")) is None
     trade = d.place_order(_limit_order(price=Decimal("11.00")))
     assert trade is not None
@@ -750,7 +750,7 @@ def test_check_price_limit_distorted_prev_close_fail_open(fake, monkeypatch):
         "core.tq.data.TQData",
         lambda: FakeQuoteData(_raw_1d_close("000001.SZ", [0.4, 0.5])))
     fake.orders = [_order(price=11.00, ref="W805")]
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     assert d.check_price_limit("000001", "buy", Decimal("11.00")) is None
     trade = d.place_order(_limit_order(price=Decimal("11.00")))
     assert trade is not None
@@ -765,7 +765,7 @@ def test_check_price_limit_stale_bar_skips(fake, monkeypatch):
     monkeypatch.setattr(
         "core.tq.data.TQData", lambda: FakeQuoteData(raw))
     fake.orders = [_order(price=11.00, ref="W806")]
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     assert d.check_price_limit("000001", "buy", Decimal("11.00")) is None
     trade = d.place_order(_limit_order(price=Decimal("11.00")))
     assert trade is not None
@@ -777,7 +777,7 @@ def test_check_price_limit_fresh_bar_still_blocks_limit_up(fake, monkeypatch):
     monkeypatch.setattr(
         "core.tq.data.TQData",
         lambda: FakeQuoteData(_raw_1d_close("000001.SZ", [10.0, 10.0])))
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     reason = d.check_price_limit("000001", "buy", Decimal("11.00"))
     assert reason is not None
     assert "涨停价" in reason
@@ -800,12 +800,16 @@ def _patch_name(monkeypatch, name):
 
 
 def test_check_price_limit_main_st_uses_5pct(fake, monkeypatch):
-    """主板 ST 幅度 5%（不是 10%）：10.50 = 前收 10 × 1.05 → 拦；10.49 放行。"""
+    """主板 ST 幅度来自配置 st_main（0.05）：10.50 拦、10.49 放行。"""
     monkeypatch.setattr(
         "core.tq.data.TQData",
         lambda: FakeQuoteData(_raw_1d_close("600000.SH", [10.0, 10.0])))
     _patch_name(monkeypatch, "ST浦发")
-    d = TdxTqDispatcher()
+    monkeypatch.setattr(
+        "core.config.load_config",
+        lambda *a, **kw: {"tq_trade": {"price_limit_fallback_ratios": {
+            "main": 0.10, "st_main": 0.05}}})
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     reason = d.check_price_limit("600000", "buy", Decimal("10.50"))
     assert reason is not None
     assert "涨停价" in reason
@@ -814,24 +818,32 @@ def test_check_price_limit_main_st_uses_5pct(fake, monkeypatch):
 
 
 def test_check_price_limit_chinext_st_keeps_20pct(fake, monkeypatch):
-    """创业板 ST 不降档（仍 20%）：11.50 放行，12.00 才拦（旧实现按 10% 会误拦）。"""
+    """创业板 ST 不降档（配置 st_chinext=0.20）：11.50 放行，12.00 才拦。"""
     monkeypatch.setattr(
         "core.tq.data.TQData",
         lambda: FakeQuoteData(_raw_1d_close("300750.SZ", [10.0, 10.0])))
     _patch_name(monkeypatch, "*ST宁德")
-    d = TdxTqDispatcher()
+    monkeypatch.setattr(
+        "core.config.load_config",
+        lambda *a, **kw: {"tq_trade": {"price_limit_fallback_ratios": {
+            "chinext": 0.20, "st_chinext": 0.20}}})
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     assert d.check_price_limit("300750", "buy", Decimal("11.50")) is None
     reason = d.check_price_limit("300750", "buy", Decimal("12.00"))
     assert reason is not None and "12.00" in reason
 
 
 def test_check_price_limit_star_20pct(fake, monkeypatch):
-    """科创板 20%（ST 同样 20%）：11.99 放行、12.00 拦。"""
+    """科创板 20%（ST 同样 20%，配置 st_star=0.20）：11.99 放行、12.00 拦。"""
     monkeypatch.setattr(
         "core.tq.data.TQData",
         lambda: FakeQuoteData(_raw_1d_close("688981.SH", [10.0, 10.0])))
     _patch_name(monkeypatch, "*ST中芯")
-    d = TdxTqDispatcher()
+    monkeypatch.setattr(
+        "core.config.load_config",
+        lambda *a, **kw: {"tq_trade": {"price_limit_fallback_ratios": {
+            "star": 0.20, "st_star": 0.20}}})
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     assert d.check_price_limit("688981", "buy", Decimal("11.99")) is None
     assert d.check_price_limit("688981", "buy", Decimal("12.00")) is not None
 
@@ -842,7 +854,7 @@ def test_check_price_limit_bse_30pct(fake, monkeypatch):
         "core.tq.data.TQData",
         lambda: FakeQuoteData(_raw_1d_close("830799.BJ", [10.0, 10.0])))
     _patch_name(monkeypatch, "艾融软件")
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     assert d.check_price_limit("830799", "buy", Decimal("12.99")) is None
     reason = d.check_price_limit("830799", "buy", Decimal("13.00"))
     assert reason is not None and "board=bse" in reason
@@ -857,7 +869,7 @@ def test_check_price_limit_new_listing_first_5_days_skips(fake, monkeypatch):
         "core.tq.data.TQData",
         lambda: FakeQuoteData(_bars("600001.SH", [10.0] * 5)))
     _patch_name(monkeypatch, "新股甲")
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     # 11.50 超过 10% 幅度，若是老股必拦；新股窗口内应放行（交柜台）
     assert d.check_price_limit("600001", "buy", Decimal("11.50")) is None
 
@@ -868,7 +880,7 @@ def test_check_price_limit_new_listing_window_ends_on_day6(fake, monkeypatch):
         "core.tq.data.TQData",
         lambda: FakeQuoteData(_bars("600001.SH", [10.0] * 6)))
     _patch_name(monkeypatch, "新股甲")
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     reason = d.check_price_limit("600001", "buy", Decimal("11.00"))
     assert reason is not None and "涨停价" in reason
 
@@ -881,7 +893,7 @@ def test_check_price_limit_stale_local_bars_not_treated_as_new_listing(fake, mon
                                        index=idx)}}
     monkeypatch.setattr("core.tq.data.TQData", lambda: FakeQuoteData(raw))
     _patch_name(monkeypatch, "老股乙")
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     reason = d.check_price_limit("600002", "buy", Decimal("11.00"))
     assert reason is not None and "board=main" in reason
 
@@ -892,7 +904,7 @@ def test_check_price_limit_fund_skips_local_check(fake, monkeypatch):
         "core.tq.data.TQData",
         lambda: FakeQuoteData(_raw_1d_close("510050.SH", [10.0, 10.0])))
     _patch_name(monkeypatch, "50ETF")
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     assert d.check_price_limit("510050", "buy", Decimal("11.00")) is None
 
 
@@ -902,21 +914,44 @@ def test_check_price_limit_name_unknown_uses_board_default(fake, monkeypatch):
         "core.tq.data.TQData",
         lambda: FakeQuoteData(_raw_1d_close("000001.SZ", [10.0, 10.0])))
     _patch_name(monkeypatch, None)
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     reason = d.check_price_limit("000001", "buy", Decimal("11.00"))
     assert reason is not None
     assert "source=board_default_name_unknown" in reason
     assert "confidence=medium" in reason
 
 
-def test_price_limit_bounds_main_st_5pct(fake, monkeypatch):
-    """盘前涨跌停：主板 ST → 前收 10 的 10.50 / 9.50。"""
+def test_price_limit_bounds_st_uses_config_ratio(fake, monkeypatch):
+    """主板 ST 兜底幅度来自配置（st_main），不在代码里写死 5%。
+
+    行情未给涨跌停价时才走配置兜底；配置 st_main=0.05 → 前收 10 的 10.50/9.50。
+    """
     monkeypatch.setattr(
         "core.tq.data.TQData",
         lambda: FakeQuoteData(_raw_1d_close("600000.SH", [10.0])))
     _patch_name(monkeypatch, "ST浦发")
-    d = TdxTqDispatcher()
+    monkeypatch.setattr(
+        "core.config.load_config",
+        lambda *a, **kw: {"tq_trade": {"price_limit_fallback_ratios": {
+            "main": 0.10, "st_main": 0.05}}})
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
+    info = d.price_limit_info("600000")
+    assert info is not None and info["source"] == "fallback_config"
     assert d.price_limit_bounds("600000") == (10.0, 10.5, 9.5)
+
+
+def test_price_limit_bounds_st_without_config_is_unavailable(fake, monkeypatch):
+    """ST 未配置 st_<board> → 不猜幅度：区间不可得（None，调用方不报单）。"""
+    monkeypatch.setattr(
+        "core.tq.data.TQData",
+        lambda: FakeQuoteData(_raw_1d_close("600000.SH", [10.0])))
+    _patch_name(monkeypatch, "ST浦发")
+    monkeypatch.setattr(
+        "core.config.load_config",
+        lambda *a, **kw: {"tq_trade": {"price_limit_fallback_ratios": {
+            "main": 0.10}}})
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
+    assert d.price_limit_bounds("600000") is None
 
 
 def test_price_limit_bounds_new_listing_returns_none(fake, monkeypatch):
@@ -924,7 +959,7 @@ def test_price_limit_bounds_new_listing_returns_none(fake, monkeypatch):
     monkeypatch.setattr(
         "core.tq.data.TQData", lambda: FakeQuoteData(_bars("300999.SZ", [10.0] * 3)))
     _patch_name(monkeypatch, "新股丙")
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     assert d.price_limit_bounds("300999") is None
 
 
@@ -934,8 +969,118 @@ def test_price_limit_bounds_fund_returns_none(fake, monkeypatch):
         "core.tq.data.TQData",
         lambda: FakeQuoteData(_raw_1d_close("510050.SH", [10.0])))
     _patch_name(monkeypatch, "50ETF")
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     assert d.price_limit_bounds("510050") is None
+
+
+# ---------------- 涨跌停价：行情直给优先 / 配置兜底（2026-12-01）----------------
+
+class FakeLimitQuoteData(FakeQuoteData):
+    """假 TQData：行情直给涨跌停价（ZTPrice/DTPrice/HqDate）+ 前收 + 买卖一档。"""
+
+    def __init__(self, raw=None, zt=None, dt=None, hq_date=None, last_close=None,
+                 now=None, bid1=None, ask1=None):
+        super().__init__(raw)
+        self._zt = zt
+        self._dt = dt
+        self._hq_date = (hq_date if hq_date is not None
+                         else now_shanghai().date().strftime("%Y%m%d"))
+        self._last_close = last_close
+        self._now = now
+        self._bid1 = bid1
+        self._ask1 = ask1
+
+    def get_more_info_batch(self, stocks, fields):
+        if self._zt is None and self._dt is None:
+            return {stocks[0]: {}}
+        return {stocks[0]: {"ZTPrice": str(self._zt), "DTPrice": str(self._dt),
+                            "HqDate": self._hq_date}}
+
+    def get_pricevol(self, stocks):
+        return {stocks[0]: {"LastClose": str(self._last_close)}}
+
+    def get_market_snapshot_batch(self, stocks, fields):
+        return {stocks[0]: {
+            "Now": self._now,
+            "Buyp": [self._bid1] if self._bid1 is not None else [],
+            "Sellp": [self._ask1] if self._ask1 is not None else [],
+            "Open": None,
+        }}
+
+
+def test_price_limit_info_prefers_quote_over_config_ratio(fake, monkeypatch):
+    """行情带涨跌停价 → 直接用（即使与配置幅度表冲突也以行情为准）。"""
+    monkeypatch.setattr(
+        "core.tq.data.TQData",
+        lambda: FakeLimitQuoteData(
+            _raw_1d_close("300019.SZ", [10.0, 10.0]),
+            zt=Decimal("15.10"), dt=Decimal("10.06"),
+            last_close=Decimal("12.58")))
+    # 兜底表故意给主板 10%（若被采用会推成 13.10/10.10）
+    monkeypatch.setattr(
+        "core.config.load_config",
+        lambda *a, **kw: {"tq_trade": {"price_limit_fallback_ratios": {
+            "main": 0.10, "chinext": 0.10}}})
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
+    info = d.price_limit_info("300019")
+    assert info is not None and info["source"] == "quote"
+    assert info["limit_up"] == Decimal("15.10")
+    assert info["limit_down"] == Decimal("10.06")
+    assert info["prev_close"] == Decimal("12.58")
+    assert d.price_limit_bounds("300019") == (12.58, 15.10, 10.06)
+
+
+def test_price_limit_info_falls_back_to_config_when_fields_missing(fake, monkeypatch):
+    """行情缺 ZTPrice/DTPrice → 前收 × 配置幅度兜底，source=fallback_config。"""
+    monkeypatch.setattr(
+        "core.tq.data.TQData",
+        lambda: FakeLimitQuoteData(_raw_1d_close("300019.SZ", [12.58, 12.58])))
+    monkeypatch.setattr(
+        "core.config.load_config",
+        lambda *a, **kw: {"tq_trade": {"price_limit_fallback_ratios": {
+            "chinext": 0.20}}})
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
+    info = d.price_limit_info("300019")
+    assert info is not None and info["source"] == "fallback_config"
+    assert info["limit_up"] == Decimal("15.10")
+    assert info["limit_down"] == Decimal("10.06")
+
+
+def test_price_limit_info_ignores_stale_quote_date(fake, monkeypatch):
+    """HqDate 未滚动到今日 → 不用上一交易日的板价，退配置兜底。"""
+    monkeypatch.setattr(
+        "core.tq.data.TQData",
+        lambda: FakeLimitQuoteData(
+            _raw_1d_close("600000.SH", [10.0, 10.0]),
+            zt=Decimal("11.00"), dt=Decimal("9.00"), hq_date="20260101"))
+    monkeypatch.setattr(
+        "core.config.load_config",
+        lambda *a, **kw: {"tq_trade": {"price_limit_fallback_ratios": {
+            "main": 0.10}}})
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
+    info = d.price_limit_info("600000")
+    assert info is not None and info["source"] == "fallback_config"
+
+
+def test_price_limit_bounds_skips_today_forming_bar(fake, monkeypatch):
+    """回归 2026-12-01：当日日线 bar 已存在（盘中实时）时前收取倒数第二根。
+
+    300019 当日盘中价 12.68、昨日收盘 12.58：旧实现拿 12.68 当昨收推出涨停
+    15.22（放行价 15.21 被柜台判「价格错误，超过涨跌停限制」）；修正后 15.10。
+    """
+    today = now_shanghai().date()
+    closes = [12.0, 12.1, 12.2, 12.3, 12.4, 12.14, 12.58, 12.68]
+    idx = [pd.Timestamp(today - timedelta(days=len(closes) - 1 - i))
+           for i in range(len(closes))]
+    raw = {"1d": {"Close": pd.DataFrame({"300019.SZ": closes}, index=idx)}}
+    monkeypatch.setattr(
+        "core.tq.data.TQData", lambda: FakeLimitQuoteData(raw))
+    monkeypatch.setattr(
+        "core.config.load_config",
+        lambda *a, **kw: {"tq_trade": {"price_limit_fallback_ratios": {
+            "chinext": 0.20}}})
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
+    assert d.price_limit_bounds("300019") == (12.58, 15.10, 10.06)
 
 
 def test_stock_name_cached_per_day(fake, monkeypatch):
@@ -948,10 +1093,74 @@ def test_stock_name_cached_per_day(fake, monkeypatch):
             return {stocks[0]: {"Name": "ST测试"}}
 
     monkeypatch.setattr("core.tq.data.TQData", lambda: _Info({}))
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     assert d._stock_name("600000.SH") == "ST测试"
     assert d._stock_name("600000.SH") == "ST测试"
     assert len(calls) == 1
+
+
+# ---------------- 连续竞价价格笼子（2026-12-01）----------------
+
+def _cage_dispatcher(monkeypatch, *, now=None, bid1=None, ask1=None,
+                     ratios=None):
+    monkeypatch.setattr(
+        "core.tq.data.TQData",
+        lambda: FakeLimitQuoteData({}, now=now, bid1=bid1, ask1=ask1))
+    monkeypatch.setattr(
+        "core.config.load_config",
+        lambda *a, **kw: {"tq_trade": {"price_cage_ratios": (
+            ratios if ratios is not None
+            else {"main": 0.02, "chinext": 0.02, "star": 0.02})}})
+    return TdxTqDispatcher(auto_confirm_dialog=False)
+
+
+def test_price_cage_buy_uses_ask1(monkeypatch):
+    """买入基准价 = 卖一（对手一档），比例取自配置。"""
+    d = _cage_dispatcher(monkeypatch, now=11.55, bid1=11.54, ask1=11.56)
+    info = d.price_cage_info("600000", "buy")
+    assert info["supported"] is True
+    assert info["base"] == Decimal("11.56")
+    assert info["base_kind"] == "ask1"
+    assert info["ratio"] == Decimal("0.02")
+
+
+def test_price_cage_sell_uses_bid1(monkeypatch):
+    d = _cage_dispatcher(monkeypatch, now=11.55, bid1=11.54, ask1=11.56)
+    info = d.price_cage_info("600000", "sell")
+    assert info["base"] == Decimal("11.54")
+    assert info["base_kind"] == "bid1"
+
+
+def test_price_cage_falls_back_to_last_price(monkeypatch):
+    """无对手一档 → 用最新成交价作基准（交易所口径）。"""
+    d = _cage_dispatcher(monkeypatch, now=11.55)
+    info = d.price_cage_info("600000", "buy")
+    assert info["base"] == Decimal("11.55")
+    assert info["base_kind"] == "last"
+
+
+def test_price_cage_missing_base_is_unavailable(monkeypatch):
+    """最新价与对手一档全空 → supported=True 但 base=None（调用方不报单）。"""
+    d = _cage_dispatcher(monkeypatch)
+    info = d.price_cage_info("600000", "buy")
+    assert info["supported"] is True
+    assert info["base"] is None
+    assert "基准价" in info["reason"]
+
+
+def test_price_cage_unsupported_board_skips(monkeypatch):
+    """ETF/转债/未配置板块 → supported=False（不套笼子，保持旧行为）。"""
+    d = _cage_dispatcher(monkeypatch, now=3.0, ask1=3.01)
+    info = d.price_cage_info("510050", "buy")
+    assert info["supported"] is False
+
+
+def test_price_cage_ratio_from_config(monkeypatch):
+    """比例按板块配置（主板 1% 示例），不是代码常量。"""
+    d = _cage_dispatcher(monkeypatch, now=10.0, ask1=10.0,
+                         ratios={"main": 0.01})
+    info = d.price_cage_info("600000", "buy")
+    assert info["ratio"] == Decimal("0.01")
 
 
 # ---------------- TQ 1.3.1：批量行情 query_quotes_batch ----------------
@@ -978,7 +1187,7 @@ def test_supports_batch_quote_flag():
 def test_query_quotes_batch_shape(monkeypatch):
     tqd = FakeQuoteData(_raw_1m_multi())
     monkeypatch.setattr("core.tq.data.TQData", lambda: tqd)
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     out = d.query_quotes_batch(["000001.SZ", "600000.SH"], period="1m", count=10)
     assert set(out.keys()) == {"000001.SZ", "600000.SH"}
     b = out["000001.SZ"]
@@ -997,7 +1206,7 @@ def test_query_quotes_batch_filters_invalid_codes(monkeypatch):
     """无效代码剔除（不进 SDK 调用），结果键保留原始入参。"""
     tqd = FakeQuoteData(_raw_1m_multi())
     monkeypatch.setattr("core.tq.data.TQData", lambda: tqd)
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     out = d.query_quotes_batch(["000001", "12", "xyz"], period="1m")
     assert set(out.keys()) == {"000001"}
     assert tqd.history_calls[0][0] == ["000001.SZ"]
@@ -1007,7 +1216,7 @@ def test_query_quotes_batch_error_returns_empty(monkeypatch):
     """批量查询异常 → {} + last_error（BarPoller 据此回退逐只）。"""
     tqd = FakeQuoteData(error=RuntimeError("no tdx"))
     monkeypatch.setattr("core.tq.data.TQData", lambda: tqd)
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     assert d.query_quotes_batch(["000001.SZ"]) == {}
     assert "batch" in d.last_error
 
@@ -1016,7 +1225,7 @@ def test_query_quote_consistent_with_batch(monkeypatch):
     """单股 query_quote 与批量结果同转换规则（共用 _raw_to_bars）。"""
     tqd = FakeQuoteData(_raw_1m_multi())
     monkeypatch.setattr("core.tq.data.TQData", lambda: tqd)
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     one = d.query_quote("000001", period="1m", count=10)
     batch = d.query_quotes_batch(["000001"], period="1m", count=10)
     assert one == batch["000001"]
@@ -1360,13 +1569,14 @@ def _live_order(**kw):
 
 def test_last_unconfirmed_message_property():
     """TDX 补齐 last_unconfirmed_message，引擎可把它写进 live_orders.error_message。"""
-    d = TdxTqDispatcher()
+    d = TdxTqDispatcher(auto_confirm_dialog=False)
     assert d.last_unconfirmed_message == ""
     d._last_unconfirmed_message = "已受理未认领：已点击『发送』但行仍待发送"
     assert d.last_unconfirmed_message == "已受理未认领：已点击『发送』但行仍待发送"
 
 
 def test_pending_row_state_builds_spec_from_live_order():
+    # 注入确认器桩 → 不构造真实 Windows 确认器，pytest 护栏不禁用（桩不碰 UI）
     stub = _StubConfirmer("pending")
     d = TdxTqDispatcher(auto_confirm_dialog=True, confirmer=stub)
     assert d.pending_row_state(_live_order()) == "pending"
@@ -1375,6 +1585,29 @@ def test_pending_row_state_builds_spec_from_live_order():
     assert spec.direction == "sell"
     assert spec.volume == 220
     assert spec.sent_at == datetime(2026, 11, 18, 11, 8, 42)
+    # 观测字段（2026-12-01）：进程/入口会话写入 spec，落 meta.txt
+    assert spec.pid > 0
+    assert spec.entry == "test"
+
+
+def test_pytest_env_forces_auto_confirm_off():
+    """pytest 环境下即使不传参，也强制关闭自动确认（不驱动真实通达信 UI）。"""
+    d = TdxTqDispatcher()
+    assert d._dry_run_reason == "pytest"
+    assert d._auto_confirm_dialog is False
+    # 真实确认器根本没被构造 → 不可能点击任何窗口
+    assert d._confirmer is None
+    assert d.pending_row_state(_live_order()) is None
+
+
+def test_tdx_dry_run_env_forces_auto_confirm_off(monkeypatch):
+    monkeypatch.delenv("PYTEST_CURRENT_TEST", raising=False)
+    monkeypatch.setenv("TDX_DRY_RUN", "1")
+    d = TdxTqDispatcher(auto_confirm_dialog=True)
+    assert d._dry_run_reason == "TDX_DRY_RUN=1"
+    assert d._auto_confirm_dialog is False
+    assert d._confirmer is None
+    assert d.pending_row_state(_live_order()) is None
 
 
 def test_pending_row_state_disabled_when_auto_confirm_off():
@@ -1392,7 +1625,7 @@ def test_query_quote_requests_unadjusted_bars(monkeypatch):
     fq = FakeQuoteData({"1m": {"Close": pd.DataFrame(
         {"603187.SH": [10.22]}, index=idx)}})
     monkeypatch.setattr("core.tq.data.TQData", lambda: fq)
-    bars = TdxTqDispatcher().query_quote("603187", period="1m", count=5)
+    bars = TdxTqDispatcher(auto_confirm_dialog=False).query_quote("603187", period="1m", count=5)
     assert bars and bars[0]["close"] == 10.22
     assert fq.history_calls[0][2]["dividend_type"] == "none"
 
@@ -1403,7 +1636,7 @@ def test_query_quotes_batch_requests_unadjusted_bars(monkeypatch):
     fq = FakeQuoteData({"1m": {"Close": pd.DataFrame(
         {"603187.SH": [10.22], "600211.SH": [45.0]}, index=idx)}})
     monkeypatch.setattr("core.tq.data.TQData", lambda: fq)
-    out = TdxTqDispatcher().query_quotes_batch(
+    out = TdxTqDispatcher(auto_confirm_dialog=False).query_quotes_batch(
         ["603187", "600211"], period="1m", count=5)
     assert set(out) == {"603187", "600211"}
     assert fq.history_calls[0][2]["dividend_type"] == "none"
@@ -1415,7 +1648,7 @@ def test_daily_close_series_keeps_front_caliber_for_limit_base(monkeypatch):
     fq = FakeQuoteData({"1d": {"Close": pd.DataFrame(
         {"603187.SH": [10.0, 10.2]}, index=idx)}})
     monkeypatch.setattr("core.tq.data.TQData", lambda: fq)
-    series = TdxTqDispatcher()._daily_close_series("603187.SH", 10)
+    series = TdxTqDispatcher(auto_confirm_dialog=False)._daily_close_series("603187.SH", 10)
     assert list(series) == [10.0, 10.2]
     assert fq.history_calls[0][2]["dividend_type"] == "front"
 

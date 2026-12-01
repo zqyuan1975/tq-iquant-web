@@ -5872,8 +5872,10 @@ def test_deals_loop_polls_deals_at_own_interval():
         await engine.start()
         # 审计 #37：原固定 sleep(0.05) 断言 >=3 在调度抖动下偶发失败（_tick_deals 经
         # 线程池派发，比直调多一次跨线程调度，时序更易抖）。改为有界等待：轮询 calls
-        # 直到达到阈值或超时——稳态后必达 3（0.01s 间隔 × 0.5s 窗口足够余量）。
-        deadline = asyncio.get_event_loop().time() + 0.5
+        # 直到达到阈值或超时——稳态后必达 3。
+        # 2026-12-01：0.5s 窗口在整机高负载（并行跑全量）时仍只跑到 2 次；窗口放宽到
+        # 3s（阈值与语义不变：仍是「至少 3 次、按自己的节拍轮询」），不再随机器负载红。
+        deadline = asyncio.get_event_loop().time() + 3.0
         while len(calls) < 3 and asyncio.get_event_loop().time() < deadline:
             await asyncio.sleep(0.005)
         await engine.stop()
@@ -13571,31 +13573,38 @@ def _pre_open_order(trade_type, price="9.0", code="600000.SH"):
     )
 
 
-def test_pre_open_price_uses_limit_minus_one_tick():
-    """默认不设上限：买 = 涨停−1 跳，卖 = 跌停+1 跳（收 1 跳绕开本地校验）。"""
+def _limit_info(prev, up, down):
+    """_price_limit_info 桩（行情直给口径）。"""
+    return {"prev_close": Decimal(str(prev)), "limit_up": Decimal(str(up)),
+            "limit_down": Decimal(str(down)), "source": "quote",
+            "hq_date": None, "rule": None}
+
+
+def test_pre_open_price_uses_limit_safety_ticks():
+    """默认不设上限：买 = 涨停−2 跳，卖 = 跌停+2 跳（留余量绕开本地校验）。"""
     factory, _ = _db_factory()
     port, _ = _portfolio_single(period="1d")
     disp, _ = _make_dispatcher(_Recorder())
     engine = _pre_open_engine(
         factory, port, disp, [date(2026, 8, 25)], "600000.SH")
     # 昨收 9.00 / 涨停 9.90 / 跌停 8.10（主板 ±10%）
-    engine._price_limit_bounds = lambda code: (9.0, 9.90, 8.10)
-    assert engine._pre_open_price(_pre_open_order(TradeType.BUY)) == Decimal("9.89")
+    engine._price_limit_info = lambda code: _limit_info(9.0, 9.90, 8.10)
+    assert engine._pre_open_price(_pre_open_order(TradeType.BUY)) == Decimal("9.88")
     assert engine._pre_open_price(
-        _pre_open_order(TradeType.SELL, code="000001.SZ")) == Decimal("8.11")
+        _pre_open_order(TradeType.SELL, code="000001.SZ")) == Decimal("8.12")
 
 
 def test_pre_open_price_covers_gap_over_old_bias():
-    """跳空 5%：旧「信号价+2%」会漏单，新口径挂涨停−1 跳仍按开盘价成交。"""
+    """跳空 5%：旧「信号价+2%」会漏单，新口径挂涨停−2 跳仍按开盘价成交。"""
     factory, _ = _db_factory()
     port, _ = _portfolio_single(period="1d")
     disp, _ = _make_dispatcher(_Recorder())
     engine = _pre_open_engine(
         factory, port, disp, [date(2026, 8, 25)], "600000.SH")
-    engine._price_limit_bounds = lambda code: (9.0, 9.90, 8.10)
+    engine._price_limit_info = lambda code: _limit_info(9.0, 9.90, 8.10)
     open_price = Decimal("9.45")          # 高开 5% > 旧让价 2%
     price = engine._pre_open_price(_pre_open_order(TradeType.BUY))
-    assert price == Decimal("9.89")
+    assert price == Decimal("9.88")
     assert price > open_price             # 买价高于开盘价 → 竞价必成交（成交价=开盘价）
 
 
@@ -13608,7 +13617,7 @@ def test_pre_open_price_optional_cap_and_failopen():
         factory, port, disp, [date(2026, 8, 25)], "600000.SH",
         pre_open_auction_price_bias_pct=2,
     )
-    engine._price_limit_bounds = lambda code: (9.0, 10.8, 7.2)   # 20% 板
+    engine._price_limit_info = lambda code: _limit_info(9.0, 10.8, 7.2)  # 20% 板
     buy = _pre_open_order(TradeType.BUY)
     assert engine._pre_open_price(buy) == Decimal("9.18")        # 9.00×1.02
     # 0 = 完全不让价
@@ -13616,7 +13625,7 @@ def test_pre_open_price_optional_cap_and_failopen():
     assert engine._pre_open_price(buy) == Decimal("9.00")
     # fail-open：拿不到板价 → 按信号价，绝不猜板价
     engine._pre_open.price_bias_pct = None
-    engine._price_limit_bounds = lambda code: None
+    engine._price_limit_info = lambda code: None
     assert engine._pre_open_price(buy) == Decimal("9.00")
 
 
