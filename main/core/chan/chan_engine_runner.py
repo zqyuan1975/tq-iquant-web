@@ -102,6 +102,18 @@ def _stock_name(code):
 from core.wyckoff import spring_signal, st_signal, effort_result, sos_signal
 from strategy.buy_points import analyze_buy_signals
 
+# 妖股判据的「展示用数值」（2026-12-01）：判定只认 demon_flags_of_frame 的命中结果，
+# 这里额外算出的计数/幅度/涨幅/乖离仅用于页面列展示，不参与任何闸门与出池。
+# 阈值同样取自 vendored config（不新增常量）；import 失败时降级为不展示，绝不影响信号。
+try:
+    import pandas as _pd
+    from strategy.screening import demon_flags_of_frame as _demon_flags
+    from strategy.screening import _screening_cfg as _screen_cfg
+except Exception:
+    _pd = None
+    _demon_flags = None
+    _screen_cfg = None
+
 def num(x):
     try:
         return float(x) if x is not None else None
@@ -124,6 +136,33 @@ for code in cfg["codes"]:
         score = sum([sp, st, er, sos])
         ma = calc_ma_score(df["close"]) or {}
         last = df.iloc[-1]
+        # 妖股判据：命中结论走 vendored 同一函数（同一份 config、同一段已 PIT 截断的 df），
+        # 数值列只做展示。口径为不复权（日线缓存 dividend_type=none）。
+        flags, lu_cnt, amp20, chg60, bias20 = [], 0, None, None, None
+        if _demon_flags is not None:
+            try:
+                flags = list(_demon_flags(code, df) or [])
+                _p = ((_screen_cfg() or {}).get("risk_filter") or {}).get("妖股判据") or {}
+                _lu = float(_p.get("双创涨停幅度", 0.198)
+                            if market_name_of(code) in ("创业板", "科创板")
+                            else _p.get("主板涨停幅度", 0.098))
+                _c = _pd.to_numeric(df["close"], errors="coerce")
+                _pcts = _c.pct_change().tail(20).dropna()
+                lu_cnt = int((_pcts >= _lu * 0.97).sum())
+                _h = _pd.to_numeric(df["high"], errors="coerce")
+                _l = _pd.to_numeric(df["low"], errors="coerce")
+                if len(_l) >= 20:
+                    _lo = float(_l.tail(20).min())
+                    if _lo > 0:
+                        amp20 = round((float(_h.tail(20).max()) - _lo) / _lo * 100, 2)
+                if len(_c) >= 61:
+                    chg60 = round((float(_c.iloc[-1]) / float(_c.iloc[-61]) - 1) * 100, 2)
+                if len(_c) >= 20:
+                    _ma20 = float(_c.tail(20).mean())
+                    if _ma20 > 0:
+                        bias20 = round((float(_c.iloc[-1]) / _ma20 - 1) * 100, 2)
+            except Exception:
+                flags, lu_cnt, amp20, chg60, bias20 = [], 0, None, None, None
         rows.append({
             "code": code,
             "name": _stock_name(code),
@@ -141,6 +180,12 @@ for code in cfg["codes"]:
             "stop_loss": num(rec.get("stop_loss")),
             "position_pct": num(rec.get("position_pct")),
             "buy_reason": rec.get("reason"),
+            # 妖股判据展示列（不复权口径）：仅展示，不参与三步法闸/出池/下单
+            "limit_up_count_20": lu_cnt,
+            "amplitude_20_pct": amp20,
+            "chg_60_pct": chg60,
+            "ma20_bias_pct": bias20,
+            "demon_flags": flags,
         })
     except Exception:
         continue

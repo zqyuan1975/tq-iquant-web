@@ -46,6 +46,35 @@ export interface ChanUniverseStatus {
   chan_thresholds: Record<string, unknown>
   selection_thresholds: Record<string, unknown>
   note: string
+  /** 候选链路口径（legacy 缓存票池 | market_first 当日全市场筛选） */
+  caliber_mode?: 'legacy' | 'market_first' | string
+  chain?: ChanChainStatus
+}
+
+/** 链路现状：本次走哪条、池子来源与规模、各阶段耗时（复盘与调度共用同一候选） */
+export interface ChanChainStatus {
+  caliber_mode: 'legacy' | 'market_first' | string
+  day: string
+  legacy: { chain: string; pool_source: string; note: string }
+  market_first: {
+    chain: string
+    pool_source: string
+    built_at?: string | null
+    ok?: boolean | null
+    pool_size?: number | null
+    after_liquidity?: number | null
+    after_risk?: number | null
+    available_codes?: number | null
+    buy_count?: number | null
+    candidates?: number
+    passed?: string[]
+    minute30?: number | null
+    timings?: Record<string, number>
+    stages?: Array<Record<string, unknown>>
+    notes?: string[]
+    error?: string | null
+  }
+  note: string
 }
 
 /** 盘中 30 分钟信号复核的一行（候选 → 次日 14:30 判定 → 建单/成交） */
@@ -73,6 +102,22 @@ export interface ChanReviewIntradayRow {
   blocked_at: string | null
   /** 记录 = 读已有判定记录；重算 = 用 30 分钟缓存按同一判据复算 */
   source: string
+  /** 次日逐 bar 判定序列（10:00…15:00；15:00 只留档、不可交易） */
+  sequence?: ChanReviewBarCell[]
+  first_signal_bar?: string | null
+}
+
+export interface ChanReviewBarCell {
+  bar: string
+  tradable: boolean
+  entry_ok: boolean
+  macd_golden_cross: boolean
+  bottom_fractal: boolean
+  stale: boolean
+  volume_ratio: number | null
+  volume_pass: boolean | null
+  reason: string | null
+  source: string
 }
 
 export interface ChanSignalRow {
@@ -94,6 +139,17 @@ export interface ChanSignalRow {
   stop_loss: number | null
   position_pct: number | null
   buy_reason: string | null
+  /** 妖股判据展示字段（不复权口径，2026-12-01）：仅展示，不参与三步法闸/出池/下单 */
+  /** 近 20 个交易日涨停次数（主板≥9.8%×0.97、双创≥19.8%×0.97 计一次） */
+  limit_up_count_20?: number | null
+  /** 20 日振幅%（(最高-最低)/最低） */
+  amplitude_20_pct?: number | null
+  /** 60 日涨幅%（不足 61 根为 null） */
+  chg_60_pct?: number | null
+  /** MA20 乖离%（收盘/MA20-1） */
+  ma20_bias_pct?: number | null
+  /** 命中的妖股判据（vendored demon_flags_of_frame 原文，如「20日3次涨停」） */
+  demon_flags?: string[]
 }
 
 export interface ChanDiscipline {
@@ -189,6 +245,12 @@ export interface ChanCaliberCompare {
   no_snapshot: string[]
   note: string
   error?: string | null
+  /** 链路披露：本次主线走哪条链路、池子来源与规模 */
+  caliber_mode?: string
+  chain?: string
+  pool_source?: string
+  cache_chain?: Record<string, unknown>
+  market_first?: ChanChainStatus['market_first']
 }
 
 export async function getChanReviewCaliber(date: string) {
@@ -204,6 +266,8 @@ export async function getChanReviewIntraday(date: string) {
     trade_date: string | null
     candidates: ChanReviewIntradayRow[]
     rows: ChanReviewIntradayRow[]
+    bar_closes?: string[]
+    tradable_bars?: string[]
     buy_count?: number
     blocked?: string[]
     gate_failed?: Array<{ code: string; wyckoff_score?: number; ma_score?: number }>

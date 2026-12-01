@@ -56,8 +56,10 @@ def _cache_data_signature() -> str:
 
 
 def _signals_cache_key(asof: str, codes: List[str]) -> str:
+    """信号缓存键。``v2`` 版本前缀（2026-12-01）：行内新增妖股判据展示字段，
+    旧缓存 payload 没有这些键，换前缀让磁盘缓存自然失效，避免页面长期显示「—」。"""
     digest = hashlib.sha1(",".join(sorted(codes)).encode("utf-8")).hexdigest()[:16]
-    return f"{asof}_{digest}"
+    return f"v2_{asof}_{digest}"
 
 
 def _read_signals_cache(key: str, signature: str) -> Optional[Dict[str, Any]]:

@@ -101,6 +101,26 @@ const universeBuildText = computed(() => {
 
 const universeBuildNotes = computed(() => (universe.value?.last_build?.notes || []).filter(Boolean))
 
+// 链路披露：本次走 legacy（缓存票池）还是 market_first（当日全市场筛选），池子来源与规模
+const CHAIN_LABEL: Record<string, string> = {
+  legacy: '缓存票池 → 三步法',
+  market_first: '全市场筛选 → 补日K/30分钟K → 三步法',
+}
+const chainText = computed(() => {
+  const c = universe.value?.chain
+  const mode = c?.caliber_mode || universe.value?.caliber_mode || 'legacy'
+  const mf = c?.market_first
+  if (mode !== 'market_first') return `本次链路：${CHAIN_LABEL.legacy}（chan.caliber_mode=legacy）`
+  if (!mf?.built_at) {
+    return `本次链路：${CHAIN_LABEL.market_first}（尚未跑出当日结果：盘后自动跑或手动触发）`
+  }
+  const pieces = [`全市场 ${mf.pool_size ?? '—'}`, `过流动性 ${mf.after_liquidity ?? '—'}`,
+    `过风险 ${mf.after_risk ?? '—'}`, `可判定 ${mf.available_codes ?? '—'}`,
+    `出池 ${mf.candidates ?? 0}`]
+  if (mf.minute30) pieces.push(`30分钟缺根 ${mf.minute30}`)
+  return `本次链路：${CHAIN_LABEL.market_first}（${pieces.join(' · ')}）`
+})
+
 async function rebuildUniverse() {
   const u = universe.value
   const enabled = !!u?.enabled
@@ -346,6 +366,8 @@ const intraday = ref<{
   candidates: ChanReviewIntradayRow[]
   rows: ChanReviewIntradayRow[]
   gate_failed?: Array<{ code: string; wyckoff_score?: number; ma_score?: number }>
+  bar_closes?: string[]
+  tradable_bars?: string[]
   note?: string | null
   error?: string | null
   sources?: string[]
@@ -453,6 +475,17 @@ const { columns, filterSpecs, filterState, searchText, page, pageSize, totalPage
       { key: 'wyckoff_score', label: '威科夫', sortable: true, sortValue: r => r.wyckoff_score },
       { key: 'ma_score', label: '均线评分', sortable: true, sortValue: r => r.ma_score },
       { key: 'ma_level', label: '评级' },
+      // 妖股判据展示列（2026-12-01）：数值来自 vendored 同一份 config 与同一段 df，
+      // 只展示、不参与出池；日线缓存为不复权价，列头据此标注口径。
+      { key: 'limit_up_count_20', label: '20日涨停次数(不复权)', sortable: true,
+        sortValue: r => r.limit_up_count_20 ?? -1 },
+      { key: 'amplitude_20_pct', label: '20日振幅%(不复权)', sortable: true,
+        sortValue: r => r.amplitude_20_pct ?? -1e9 },
+      { key: 'chg_60_pct', label: '60日涨幅%(不复权)', sortable: true,
+        sortValue: r => r.chg_60_pct ?? -1e9 },
+      { key: 'ma20_bias_pct', label: 'MA20乖离%(不复权)', sortable: true,
+        sortValue: r => r.ma20_bias_pct ?? -1e9 },
+      { key: 'demon_flags', label: '妖股判据(不复权)' },
       { key: 'volume', label: '成交量', sortable: true, sortValue: r => r.volume },
     ],
     filters: [{ kind: 'select', key: 'ma_level', label: '评级', get: r => r.ma_level || '',
@@ -587,6 +620,13 @@ function fmtVolume(v: number | null | undefined): string {
   const n = Number(v)
   if (!Number.isFinite(n) || n <= 0) return '—'
   return n.toLocaleString('zh-CN', { maximumFractionDigits: 2 })
+}
+
+// 妖股判据数值列：null/缺失＝数据不足（如不足 61 根算不了 60 日涨幅），显示「—」不留假 0
+function fmtPct(v: number | null | undefined): string {
+  if (v === null || v === undefined) return '—'
+  const n = Number(v)
+  return Number.isFinite(n) ? n.toFixed(2) : '—'
 }
 
 // 主题跟随全局 useTheme：页面只用 CSS 变量，无内联画布需重建。
@@ -879,6 +919,9 @@ void renderedMarkdown
       <div style="margin-top:8px;font-size:12px;color:var(--ink-soft)" data-test="chan-universe-threshold">
         当前阈值：{{ universeThresholdText }}
       </div>
+      <div style="margin-top:4px;font-size:12px;color:var(--ink-soft)" data-test="chan-universe-chain">
+        {{ chainText }}
+      </div>
       <div style="margin-top:4px;font-size:12px;color:var(--ink-faint)" data-test="chan-universe-contrast">
         {{ selectionContrastText }}
       </div>
@@ -1153,6 +1196,36 @@ void renderedMarkdown
               </tbody>
             </table>
             <div v-else class="card empty-state">该日无候选，无需复核</div>
+            <div v-if="intraday.rows.length" style="margin-top:12px" data-test="intraday-sequence">
+              <p class="form-hint" style="margin:0 0 6px">
+                逐 bar 判定序列（次日每根 30 分钟 bar 收盘后判一次；<b>14:30 是最后一个可交易判定点</b>，
+                成交窗口 14:30–14:50；15:00 根只留档、不作交易依据；悬停看未触发原因）
+              </p>
+              <table class="data-table" style="width:100%;font-size:12px">
+                <thead><tr>
+                  <th style="width:150px">代码 / 名称</th>
+                  <th v-for="b in (intraday.bar_closes || [])" :key="'h' + b"
+                      style="text-align:center"
+                      :style="{ color: b === '15:00' ? '#999' : '' }">
+                    {{ b }}<template v-if="b === '15:00'"><br />（不可交易）</template>
+                  </th>
+                  <th style="width:110px">首个成立 bar</th>
+                </tr></thead>
+                <tbody>
+                  <tr v-for="r in intraday.rows" :key="'seq-' + r.code" :data-code="r.code">
+                    <td>{{ r.code }} {{ r.name || '' }}</td>
+                    <td v-for="cell in (r.sequence || [])" :key="'c' + r.code + cell.bar"
+                        style="text-align:center;font-weight:600"
+                        :title="cell.reason || '触发（判据成立）'"
+                        :style="{ color: cell.entry_ok ? '#1a7f37' : '#c0392b',
+                                  opacity: cell.tradable ? 1 : 0.45 }">
+                      {{ cell.entry_ok ? '✓' : (cell.stale ? '∅' : '✗') }}
+                    </td>
+                    <td>{{ r.first_signal_bar || '—' }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
           </template>
         </div>
       </div>
@@ -1207,7 +1280,8 @@ void renderedMarkdown
         <table>
           <thead><tr>
             <th v-for="c in columns" :key="c.key" @click="toggleSort(c.key)"
-                :class="{ 't-right': c.key === 'close' || c.key === 'volume' }">{{ c.label }}</th>
+                :class="{ 't-right': ['close', 'volume', 'limit_up_count_20',
+                  'amplitude_20_pct', 'chg_60_pct', 'ma20_bias_pct'].includes(c.key) }">{{ c.label }}</th>
             <th style="width:70px">结构图</th>
           </tr></thead>
           <tbody>
@@ -1220,10 +1294,21 @@ void renderedMarkdown
               <td><span class="badge" :class="wyckoffBadge(r)" :title="wyckoffTip(r)">{{ r.wyckoff_score }}/4</span></td>
               <td class="num">{{ r.ma_score ?? '—' }}</td>
               <td>{{ r.ma_level || '—' }}</td>
+              <td class="num">{{ r.limit_up_count_20 ?? '—' }}</td>
+              <td class="num">{{ fmtPct(r.amplitude_20_pct) }}</td>
+              <td class="num">{{ fmtPct(r.chg_60_pct) }}</td>
+              <td class="num">{{ fmtPct(r.ma20_bias_pct) }}</td>
+              <td>
+                <span v-if="r.demon_flags?.length" class="badge badge-red"
+                      :title="`命中妖股判据：${r.demon_flags.join('；')}（不复权口径）`">
+                  {{ r.demon_flags.join(' / ') }}
+                </span>
+                <span v-else class="form-hint">—</span>
+              </td>
               <td class="num">{{ fmtVolume(r.volume) }}</td>
               <td><button class="btn btn-sm" @click="openChart(r.code)">图</button></td>
             </tr>
-            <tr v-if="!pagedRows.length"><td colspan="10" class="empty-state">该日无信号</td></tr>
+            <tr v-if="!pagedRows.length"><td colspan="15" class="empty-state">该日无信号</td></tr>
           </tbody>
         </table>
       </div>

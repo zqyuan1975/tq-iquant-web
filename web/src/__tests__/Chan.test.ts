@@ -46,6 +46,20 @@ vi.mock('../api/chan', () => ({
       wyckoff_detail: { spring: true, st: false, effort: true, sos: false },
       buy_action: '买入', buy_signal: '二买+LPS', entry_price: 11,
       stop_loss: 10.5, position_pct: 0.05, buy_reason: '测试理由',
+      // 妖股判据展示字段（命中）：判据命中的票给醒目标记
+      limit_up_count_20: 3, amplitude_20_pct: 85.6,
+      chg_60_pct: 128.4, ma20_bias_pct: 32.1,
+      demon_flags: ['20日3次涨停', '20日振幅86%'],
+    }, {
+      // 未命中：数值照常展示，判据列显示「—」
+      code: '600000', name: '浦发银行', date: '2026-11-25', close: 9.8,
+      ma_score: 4, ma_level: '中性', volume: 0,
+      wyckoff_score: 1, wyckoff_passed: false,
+      wyckoff_detail: { spring: false, st: false, effort: true, sos: false },
+      buy_action: '观望', buy_signal: null, entry_price: null,
+      stop_loss: null, position_pct: null, buy_reason: null,
+      limit_up_count_20: 0, amplitude_20_pct: 9.54,
+      chg_60_pct: null, ma20_bias_pct: 1.68, demon_flags: [],
     }],
   }),
   getChanDiscipline: vi.fn().mockResolvedValue({
@@ -219,6 +233,19 @@ describe('ChanReview.vue — 缠论投研页', () => {
     expect(txt).toContain('2/4')
     // 成交量格式化：非零千分位（0 显示「—」）
     expect(txt).toContain('12,345')
+    // 妖股判据展示列（2026-12-01）：列头标注不复权口径，命中给红标、未命中显示数值
+    expect(txt).toContain('20日涨停次数(不复权)')
+    expect(txt).toContain('20日振幅%(不复权)')
+    expect(txt).toContain('60日涨幅%(不复权)')
+    expect(txt).toContain('MA20乖离%(不复权)')
+    expect(txt).toContain('妖股判据(不复权)')
+    expect(txt).toContain('85.60')
+    expect(txt).toContain('128.40')
+    // 未命中票的数值照常显示；缺数据（60 日涨幅 null）显示「—」
+    expect(txt).toContain('9.54')
+    // 命中的判据必须以醒目徽章呈现（不是普通文本）
+    const hitBadges = w.findAll('.badge-red').filter(b => b.text().includes('20日3次涨停'))
+    expect(hitBadges.length).toBe(1)
   })
 
   it('切到策略回测 Tab 显示冻结版本与同步状态', async () => {
