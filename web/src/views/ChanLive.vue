@@ -6,7 +6,7 @@ import TablePager from '../components/TablePager.vue'
 import ChanApprovalPanel from './ChanApprovalPanel.vue'
 import { useTable } from '../composables/useTable'
 import {
-  getChanSheets, buildChanSheet, executeChanSheet, getChanHoldings, fillChanSheet,
+  getChanSheets, buildChanSheet, executeChanSheet, retryChanSheet, getChanHoldings, fillChanSheet,
   deleteChanSheet, hideChanSheet, voidChanSheet,
   getChanDataHealth, refreshChanData, runChanIntraday,
   getChanScheduler, toggleChanScheduler, toggleChanAutoTrade,
@@ -127,6 +127,11 @@ const selectionThresholdText = computed(() => {
   const t: any = universe.value?.selection_thresholds || {}
   return `流通市值 ≥${t['流通市值下限亿'] ?? '—'}亿；剔 ST/退市；次新 ${t['次新天数'] ?? '—'} 天内剔除`
 })
+// 实盘出池容量（chan.pool.max_live_codes，默认 3，0=不限）：只约束参与建单的 live_pool
+const liveCapText = computed(() => {
+  const cap = universe.value?.max_live_codes
+  return cap === 0 ? '实盘出池上限：不限（0=多给候选、人工筛）' : `实盘出池上限：${cap ?? 3} 只（0=不限）`
+})
 function fmtRange(v: any): string {
   if (!Array.isArray(v) || v.length < 2) return '—'
   return `${(Number(v[0]) * 100).toFixed(1)}%–${(Number(v[1]) * 100).toFixed(1)}%`
@@ -246,15 +251,30 @@ const positionsText = computed(() => {
   if (!p.ok) return `账户持仓 读取失败${p.count != null ? `（上次 ${p.count} 只）` : ''}`
   return `账户持仓 ${p.count ?? 0} 只`
 })
+const accountScope = computed(() => engineState.value?.account?.platform_scope || null)
+// 三态：same=与平台同一账户 / different=已隔离 / unknown=无法判定（按可能共用）
+const scopeState = computed<'same' | 'different' | 'unknown'>(() => {
+  const s = accountScope.value?.state
+  return s === 'same' || s === 'different' || s === 'unknown' ? s : 'unknown'
+})
 const accountText = computed(() => {
   const a = engineState.value?.account
   if (!a) return '账户 未知'
   if (a.locked === false) return `账户 未锁定（共用 ${a.label}）`
-  if (a.shared_with_platform === null) return `账户 ${a.label}`
-  return `账户 ${a.label}${a.shared_with_platform ? '（与平台共用）' : '（缠论专属）'}`
+  const suffix = scopeState.value === 'different' ? '（已隔离）'
+    : scopeState.value === 'same' ? '（与平台同一账户）' : '（是否共用无法判定）'
+  return `账户 ${a.label}${suffix}`
 })
-const accountShared = computed(() => engineState.value?.account?.shared_with_platform === true)
+const accountShared = computed(() => scopeState.value === 'same')
+const accountMaybeShared = computed(() => scopeState.value === 'unknown')
 const accountUnlocked = computed(() => engineState.value?.account?.locked === false)
+const accountRisk = computed(() => accountUnlocked.value || accountShared.value || accountMaybeShared.value)
+const accountScopeTitle = computed(() => {
+  if (accountUnlocked.value) return '账户未锁定：实盘执行会被拦下（account_unlocked）——请点「拉取账户」选择后锁定'
+  if (accountShared.value) return '平台与缠论配置的是同一个资金账号：资金与持仓共用（互斥只防同时下单）'
+  if (accountMaybeShared.value) return accountScope.value?.basis || '任一侧账号为空，无法判定是否与平台共用'
+  return '平台与缠论配置的账号不同：账户已隔离'
+})
 
 function fmtTs(iso: string | null | undefined): string {
   if (!iso) return '—'
@@ -310,7 +330,11 @@ async function _bind(account: string) {
   accountErr.value = ''
   try {
     const b = await bindChanAccount({ engine: engine.value, account, mode: mode.value })
-    notice.value = `已锁定 ${ENGINE_LABEL[engine.value] || engine.value} 账户 ${b.label}（缠论专属）`
+    const st = b.platform_scope?.state
+    const scopeText = st === 'same' ? '与平台同一账户（资金与持仓共用，未隔离）'
+      : st === 'different' ? '已与平台隔离'
+      : '是否与平台共用无法判定（任一侧账号为空）'
+    notice.value = `已锁定 ${ENGINE_LABEL[engine.value] || engine.value} 账户 ${b.label}（${scopeText}）`
     accountList.value = null
     await loadEngineStatus()
   } catch (e: any) {
@@ -750,7 +774,7 @@ const { columns, filterSpecs, filterState, searchText, page, pageSize, totalPage
     ],
     filters: [
       { kind: 'select', key: 'status', label: '状态', get: r => r.status,
-        options: ['draft', 'approved', 'submitted', 'filled', 'rejected'].map(v => ({ value: v, label: v })) },
+        options: ['draft', 'approved', 'pending_send', 'submitted', 'filled', 'rejected'].map(v => ({ value: v, label: v })) },
     ],
     keyword: { label: '代码/信号', placeholder: '搜索代码或信号' },
     pageSize: 20,
@@ -763,6 +787,7 @@ function orderQuantity(s: ChanSheet): number | null {
 
 function statusBadge(status: string): string {
   return ({ draft: 'badge-gray', approved: 'badge-blue', submitted: 'badge-orange',
+            pending_send: 'badge-orange',
             filled: 'badge-green', rejected: 'badge-red', canceled: 'badge-red' } as Record<string, string>)[status] || 'badge-gray'
 }
 
@@ -776,6 +801,24 @@ async function doExecute(s: ChanSheet) {
     await loadEngineStatus()   // 执行即探活，台账顺带刷新（只读内存）
   } catch (e: any) {
     errorMsg.value = e?.message || '执行失败'
+  } finally {
+    busyId.value = null
+  }
+}
+
+async function doRetrySend(s: ChanSheet) {
+  // 「弹窗已填单、等人工点发送」的重试：后端先核对行是否还在窗口里，
+  // 已消失且柜台有单 → 自动转 submitted；仍在待发送 → 提示人工点『发送』。
+  busyId.value = s.id
+  notice.value = ''
+  try {
+    const r = await retryChanSheet(s.id)
+    notice.value = r.ok
+      ? `命令单 #${s.id}：${r.status === 'submitted' ? `已认领柜台委托 ${r.order_ref || ''}` : '已重新推送，请在通达信点『发送』'}`
+      : `待发送：${r.error}`
+    await load()
+  } catch (e: any) {
+    errorMsg.value = e?.message || '重试失败'
   } finally {
     busyId.value = null
   }
@@ -821,12 +864,8 @@ onBeforeUnmount(() => {
             {{ ENGINE_LABEL[engine] || engine }} · {{ onlineText }}
           </span>
           <span class="status-chip" data-test="chan-engine-account"
-            :class="{ 'chan-warn-chip': accountShared || accountUnlocked }"
-            :title="accountUnlocked
-              ? '账户未锁定：实盘执行会被拦下（account_unlocked）——请点「拉取账户」选择后锁定'
-              : accountShared
-                ? '未配置 chan.account，当前读/下的就是平台那个账户——本页持仓数字属于平台账户'
-                : '缠论专属账户（config.chan.account）'">
+            :class="{ 'chan-warn-chip': accountRisk }"
+            :title="accountScopeTitle">
             {{ accountText }}
           </span>
           <button class="btn btn-sm" data-test="chan-account-fetch" :disabled="bindingBusy"
@@ -841,8 +880,8 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <div class="frame-body">
-        <div v-if="accountUnlocked || accountShared" class="chan-msg chan-msg-error"
-          data-test="chan-account-shared">
+        <div v-if="accountRisk" class="chan-msg chan-msg-error"
+          data-test="chan-account-shared" :data-scope="scopeState">
           <template v-if="accountUnlocked">
             <b>账户未锁定：下单会被拒绝</b>。缠论不会猜账户（当前会落到
             {{ engineState?.account?.label || '平台默认账号' }}），实盘执行在建连之前就会被
@@ -856,11 +895,21 @@ onBeforeUnmount(() => {
             </template>
             写盘即生效、无需重启 Core。
           </template>
+          <template v-else-if="accountShared">
+            <b>缠论与平台是同一个资金账号：资金与持仓共用</b>。
+            判定依据：{{ accountScope?.basis }}。{{ accountScope?.consequence }}。
+            本页「账户持仓 / 已用 / 可卖」读的就是这同一个账户，平台侧任何手工或策略
+            委托都会改变缠论看到的持仓。<b>要真正隔离</b>：把
+            <code>{{ accountScope?.platform_field }}</code> 显式写成另一个资金账号
+            （或另起一个登录另一个账号的通达信实例），再重新锁定本页账户——只锁定
+            <code>{{ accountScope?.chan_field }}</code> 不能把两个系统分家。
+          </template>
           <template v-else>
-            当前未配置缠论专属账户（config.chan.account），下面这些持仓与「已用/可卖」数字
-            <b>属于平台那个账户</b>，不是缠论独立账户——下单前请确认这是有意共用（已置
-            allow_shared_platform: true，属临时逃生口，风险见《用户使用说明》14.3），
-            否则锁定缠论自己的账户后再执行。
+            <b>无法判定缠论账户是否与平台共用</b>。
+            判定依据：{{ accountScope?.basis }}。{{ accountScope?.consequence }}。
+            请把 <code>{{ accountScope?.platform_field || '平台账户' }}</code> 与
+            <code>{{ accountScope?.chan_field || 'chan.account' }}</code>
+            都显式填成资金账号（TQ 读不出客户端当前登录账号），否则只能按「可能共用」对待。
           </template>
         </div>
         <div class="form-line" style="margin-bottom:6px">
@@ -937,6 +986,9 @@ onBeforeUnmount(() => {
           </p>
           <p class="chan-line" v-if="universe">
             <span>条件选股口径：{{ selectionThresholdText }}</span>
+          </p>
+          <p class="chan-line" v-if="universe" data-test="live-cap">
+            <span>{{ liveCapText }}（只约束实盘出池；报告核心池仍按原包 top_n=3）</span>
           </p>
           <p class="chan-line" v-if="universe?.last_build">
             上次重建 {{ universe.last_build.built_at || '—' }}：全市场
@@ -1018,7 +1070,9 @@ onBeforeUnmount(() => {
             </tbody>
           </table>
         </div>
-        <p class="form-hint">核心池与备选池同一判定标准，不因「备选」降标准；触发仅代表 30 分钟入场信号成立，
+        <p class="form-hint">核心池（=实盘出池，逐票过闸、无容量上限）与「未过闸观察名单」（买点成立但未同时满足
+          威科夫≥2 与 均线≥5，展示截断 10 只）同一 30 分钟判定标准，不因「观察」降标准；两者都**不**等同
+          报告里的「补充自选池（_v1.2，仅观察）」。触发仅代表 30 分钟入场信号成立，
           仍须按纪律复核大盘仓位上限 / ATR 档位反推仓位 / 单笔风险 ≤0.6%，入场即设止损只上不下。
           数据来自「同步最新K线」补齐的 30 分钟K（平台 TQ 通道）。</p>
       </div>
@@ -1136,6 +1190,9 @@ onBeforeUnmount(() => {
                           @click="doExecute(r)">执行</button>
                   <button v-if="r.status === 'submitted'" class="btn btn-sm"
                           style="margin-left:6px" @click="openFill(r)">回执</button>
+                  <button v-if="r.status === 'pending_send'" class="btn btn-sm"
+                          style="margin-left:6px" data-test="chan-sheet-retry"
+                          :disabled="busyId === r.id" @click="doRetrySend(r)">重试发送</button>
                   <button v-if="r.status === 'approved'" class="btn btn-sm"
                           style="margin-left:6px" data-test="chan-sheet-void"
                           :disabled="sheetBusyId === r.id" @click="openVoid(r)">作废</button>
@@ -1702,6 +1759,11 @@ onBeforeUnmount(() => {
           锁定前会先<b>校验</b>该账号（真连一次柜台/桥），<b>校验通过才写盘</b>；
           写盘即生效、无需重启 Core（执行链每次执行都重新解析同一份 config.chan.account）。
         </div>
+        <div class="form-hint" style="margin:0 0 10px">
+          注意：锁定只解决「缠论该连哪个号」，<b>不等于与平台分家</b>。锁定后页面顶部会按三态
+          标注「与平台同一账户 / 已隔离 / 无法判定」——只有两侧账号都显式填写且不同，
+          才是真正的账户隔离。
+        </div>
         <div v-if="accountErr" class="chan-msg chan-msg-error">{{ accountErr }}</div>
         <div class="card table-wrap">
           <table>
@@ -1720,7 +1782,7 @@ onBeforeUnmount(() => {
                 <td>{{ c.selected ? '当前生效' : '—' }}</td>
                 <td>
                   <button class="btn btn-sm" :disabled="bindingBusy || c.selected"
-                    @click="doBindAccount(c)">锁定为缠论专属</button>
+                    @click="doBindAccount(c)">锁定该账户</button>
                 </td>
               </tr>
               <tr v-if="!accountList.candidates.length">

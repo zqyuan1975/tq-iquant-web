@@ -691,6 +691,13 @@ def _defaults() -> dict:
                 "min_ratio": 1.0,
                 "require_up_bar": True,
             },
+            # 30 分钟确认口径（实盘与回测**同一开关**，2026-12-01）：
+            #   last_bar（默认，现状）：只有 14:30 那根（14:00–14:30 收线）成立才算；
+            #   any_bar            ：次日 10:00…14:30 任一根成立即算数（首个成立的
+            #                        根记在判定记录/成交记录的 first_hit_bar）。
+            # 两种口径的成交窗口都不变（14:31–14:50 的 1 分钟根），15:00 根永不参与。
+            # 回测的「判据只读 ≤14:30 的根」约束同样不变。
+            "confirm_mode": "last_bar",
             # 持仓期止盈/止损判定价口径：True（默认）＝只用已闭合的 30 分钟根与日线，
             # 成型根一律丢弃（与盘中入场 include_forming=False 同口径，回测可复现）；
             # 成型根若穿越阈值只记「成型根告警」，不生成命令单、不下单。
@@ -707,6 +714,10 @@ def _defaults() -> dict:
                     "window_start": "14:31",
                     "window_end": "14:50",
                     "confirm_label": "14:30",
+                    # 成交价口径：vwap（默认，窗口 1 分钟成交量加权均价，与实盘现状
+                    # 对齐）| first_tick（14:31 首分钟开盘价 + 滑点，用于对照实盘
+                    # 「基准价 +1 tick」能挂到的价与回测假设差多少）
+                    "mode": "vwap",
                     "allow_30m_open_fallback": True,
                     "allow_daily_close_fallback": True,
                 },
@@ -736,6 +747,27 @@ def _defaults() -> dict:
             "order_timeout_seconds": 180,     # submitted 超时撤单阈值（与主链同默认）
             "requote_max_attempts": 2,        # 撤单收敛后追价重下次数上限
             "order_poll_seconds": 5,          # 生命周期守护轮询间隔
+            # 通达信「弹窗填单 + 人点发送」（2026-12-01 缠论实盘）：
+            # 14:30 确认通过后把代码/价格/数量推到客户端「交易信号」窗口，
+            # **默认不自动点『发送』**（人只点发送），是否自动由 auto_send 决定。
+            "tdx_popup": {
+                "enabled": True,             # 走弹窗填单（False 退回平台自动确认口径）
+                "auto_send": False,          # 默认关：绝不自动点发送
+                "confirm_timeout": 12.0,     # 自动点发送/人工确认等待时限（秒）
+            },
+            # 14:31–14:50 自动成交价口径（2026-12-01 定稿，实盘唯一出口）：
+            #   基准价 = 14:30 那根 30 分钟 bar 收盘（等价 14:31 首分钟开盘）
+            #   买价 +1 最小价位、卖价 −1；未成交 ±1 tick 追价，最多 2 次；
+            #   14:50 未成交撤单（只作放弃时点，不作定价依据）。
+            # 参数改动会写进每张命令单 snapshot.fill_caliber，事后可核。
+            "live_fill": {
+                "basis": "bar_1430_close",   # 基准价来源
+                "tick_offset": 1,            # 买 +N tick / 卖 −N tick
+                "requote_max_attempts": 2,   # 追价次数上限（0=不追）
+                "give_up_at": "14:50",       # 未成交撤单时点
+                "limit_safety_ticks": 1,     # 涨跌停夹取余量（跳）
+                "cage_enabled": True,        # 连续竞价价格笼子夹取
+            },
             "scheduler_enabled": True,        # 30 分钟根收盘自动调度（默认开；只产 draft 草稿，不自动下单）
             "account_total_asset": 1_000_000,  # 调度器自动生成命令单的资金基准
             # 说明书 1.02 时间表（默认开；只读/复盘，不生成/执行委托）：

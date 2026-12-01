@@ -314,10 +314,13 @@ PORTFOLIO_DEFAULTS = {
     # ---- 成交撮合（T+1 窗口）----
     "minute_root": "",         # 本地通达信 vipdoc 根（含 sh/sz/minline/*.lc1）
     "confirm_tail_bars": 0,    # 30 分钟确认取尾部根数（0=全历史，口径最严）
+    "confirm_mode": "last_bar",  # last_bar=只认 14:30 那根（现状）；
+                                 # any_bar=次日 10:00…14:30 任一根成立即算数
     "fill": {
         "window_start": "14:31",    # 成交窗口下界（严格晚于 14:30 那根 30m 收线）
         "window_end": "14:50",      # 成交窗口上界
         "confirm_label": "14:30",   # T+1 确认所用 30m 根标签（14:00–14:30 收线）
+        "mode": "vwap",             # vwap（默认）| first_tick（14:31 首分钟开盘价）
         "allow_30m_open_fallback": True,   # 缺 1m：按下一根 30m 开盘成交
         "allow_daily_close_fallback": True,  # 再缺：回落日线收盘并打 fill_fallback
     },
@@ -511,6 +514,12 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
 
     无未来函数：信号只读 ≤ T 日收盘（日线）+ T+1 14:30 及以前的 30 分钟根；
     成交只读 14:31–14:50 的 1 分钟根；15:00 根只用于收盘一致性校验与持仓估值。
+
+    ``confirm_mode``（与实盘 ``chan.confirm_mode`` 同一开关，默认 ``last_bar``）：
+      * ``last_bar``：只有 14:30 那根 30 分钟根成立才算（现状）；
+      * ``any_bar``：10:00…14:30 任一根成立即算数（首个成立的根记在
+        ``confirm.hit_bar``，成交记录同名字段），成交窗口仍是 14:31–14:50。
+    两种口径都只读 ≤14:30 的根，15:00 根永不参与判定。
     """
     from datetime import datetime as _dt
     from backtest.minute_provider import MinuteProvider
@@ -522,8 +531,19 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
     cost_cfg.update(cfg.get("cost") or {})
     confirm_label = str(fill_cfg.get("confirm_label") or "14:30")
     confirm_tail = int(cfg.get("confirm_tail_bars") or 0)
+    #: 30 分钟确认口径：last_bar（默认，现状）| any_bar（10:00…14:30 任一根成立）
+    #: 与实盘同一开关（平台 config.yaml chan.confirm_mode），判据同一份
+    #: ``min30_entry_check``；两种口径的成交窗口都是 14:31–14:50。
+    confirm_mode = str(cfg.get("confirm_mode") or "last_bar")
+    if confirm_mode not in ("last_bar", "any_bar"):
+        confirm_mode = "last_bar"
     allow_30m_open = bool(fill_cfg.get("allow_30m_open_fallback", True))
     allow_daily_close = bool(fill_cfg.get("allow_daily_close_fallback", True))
+    #: 成交价口径（2026-12-01）：vwap（默认）| first_tick（14:31 首分钟开盘价，
+    #: 用于对照实盘「基准价 +1 tick」能挂到的价）。未知值一律回落 vwap。
+    fill_mode = str(fill_cfg.get("mode") or "vwap").strip().lower()
+    if fill_mode not in ("vwap", "first_tick"):
+        fill_mode = "vwap"
     provider = MinuteProvider(cfg.get("minute_root"), fill_cfg["window_start"],
                               fill_cfg["window_end"], confirm_label)
 
@@ -569,8 +589,9 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
              # 成交链漏斗（T+1 窗口口径）
              "pending": 0, "no_minute": 0, "no_confirm": 0, "data_mismatch": 0,
              "data_mismatch_entry": 0, "skip_held": 0, "no_session": 0,
-             "fill_1m": 0, "fill_30m": 0, "fill_daily": 0, "sell_blocked": 0,
-             "tp_not_touched": 0}
+             "fill_1m": 0, "fill_first_tick": 0, "fill_30m": 0,
+             "fill_daily": 0, "sell_blocked": 0,
+             "tp_not_touched": 0, "entry_any_bar": 0}
     gate_cache: Dict[str, Dict[str, Any]] = {}
     demon_thr = _demon_thresholds() if use_risk_filter else {}
     cooldown: Dict[str, int] = {}
@@ -633,6 +654,9 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
             "sell_reason": reason, "pnl_pct": round(pnl, 2),
             "hold_days": di - pos["buy_idx"], "shares": int(shares),
             "position_pct": pos.get("position_pct"),
+            # 确认口径留档（any_bar 下「首个成立 bar」用于事后核对这一笔为何入场）
+            "confirm_mode": (pos.get("confirm") or {}).get("mode"),
+            "confirm_bar": (pos.get("confirm") or {}).get("hit_bar"),
         })
         cash += net
         pos["shares"] -= shares
@@ -797,13 +821,14 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
                 _note_audit(audit)
                 gates["data_mismatch_entry"] += 1
                 continue
-            conf = cm.confirm(day, confirm_label, tail=confirm_tail)
+            conf = cm.confirm(day, confirm_label, tail=confirm_tail, mode=confirm_mode)
             if not conf.get("entry_ok"):
                 gates["no_confirm"] += 1
                 continue
             fill = provider.fill(code, day, daily_close=float(dfc["close"].iloc[i]),
                                  allow_30m_open=allow_30m_open,
-                                 allow_daily_close=allow_daily_close)
+                                 allow_daily_close=allow_daily_close,
+                                 mode=fill_mode)
             price = float(fill.get("price") or 0)
             if price <= 0:
                 gates["no_minute"] += 1
@@ -833,8 +858,12 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
             entry_cost_today += cost_in
             entries_today += 1
             gates["entries"] += 1
-            gates[{"1m_vwap": "fill_1m", "30m_open": "fill_30m",
+            gates[{"1m_vwap": "fill_1m", "1m_first_tick": "fill_first_tick",
+                   "30m_open": "fill_30m",
                    "daily_close": "fill_daily"}.get(fill["source"], "fill_daily")] += 1
+            # any_bar 口径下「确认根不是 14:30 那根」的入场数（新增的那批）
+            if conf.get("hit_bar") and str(conf.get("hit_bar")) != confirm_label:
+                gates["entry_any_bar"] += 1
             stop_price = float(rec.get("initial_stop") or rec.get("stop_loss") or 0)
             positions[code] = {
                 "code": code, "name": "", "shares": shares,
@@ -850,7 +879,10 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
                 "tp_stage": 0, "last_close": price,
                 "fill_source": fill["source"], "fill_fallback": bool(fill.get("fallback")),
                 "confirm": {"bars": conf.get("bars"), "last_label": conf.get("last_label"),
-                            "detail": conf.get("detail")},
+                            "detail": conf.get("detail"), "mode": confirm_mode,
+                            "hit_bar": conf.get("hit_bar"),
+                            "hits": conf.get("hits"),
+                            "checked_bars": conf.get("checked_bars")},
             }
             held_value += cost_in
 
@@ -979,8 +1011,17 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
         "组合级 PIT 回测：投研结论逐日复现（三步法闸/纪律仓位/大盘总仓/频率闸/熔断）"
         " + 历史仓位与净值重建",
         f"成交口径（与实盘对齐）：T 日盘后出池 → T+1 {confirm_label} 的 30 分钟根收线确认"
-        f"（底分型 + MACD 金叉，只认已闭合根）→ {win} 的 1 分钟成交量加权均价成交；"
-        "买入当日不卖（T+1 铁律），当日触发的止损顺延到下一交易日开盘处理",
+        f"（底分型 + MACD 金叉，只认已闭合根）→ {win} 的 "
+        + ("1 分钟成交量加权均价成交；" if fill_mode == "vwap" else
+           "14:31 首分钟开盘价成交（first_tick：等价 14:30 那根 30 分钟收盘）；")
+        + "买入当日不卖（T+1 铁律），当日触发的止损顺延到下一交易日开盘处理",
+        (f"成交价口径：fill_mode={fill_mode}"
+         + ("（默认 VWAP）" if fill_mode == "vwap" else
+            "（first_tick：14:31 首分钟开盘价 + 滑点，用于对照实盘「基准价+1 tick」）")),
+        (f"30分钟确认口径：{confirm_mode}"
+         + ("（默认：只认 14:30 那根收线根）" if confirm_mode == "last_bar" else
+            "（10:00…14:30 任一根成立即算数，首个成立的根记在 confirm_bar；"
+            "15:00 根不参与）")),
         f"降级链：缺 1 分钟 → 30 分钟下一根开盘（{'启用' if allow_30m_open else '关闭'}）"
         f" → 日线收盘并打 fill_fallback 标（{'启用' if allow_daily_close else '关闭'}）",
         f"成本：佣金{float(cost_cfg['commission_rate']) * 10000:.1f}‱（最低"
@@ -1016,6 +1057,7 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
             "n_days": len(days),
             "gates": gates,
             "fill": {"window": win, "confirm_label": confirm_label,
+                     "confirm_mode": confirm_mode,
                      "slippage_bps": float(cost_cfg.get("slippage_bps", 0.0)),
                      "cost": dict(cost_cfg)},
             "audits": audits,

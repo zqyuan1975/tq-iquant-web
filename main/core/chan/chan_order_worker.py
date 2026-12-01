@@ -67,10 +67,52 @@ def order_timeout_seconds() -> int:
 
 
 def requote_max_attempts() -> int:
+    """追价次数上限：优先取成交价口径 chan.live_fill.requote_max_attempts（默认 2），
+    未配置时回退旧键 chan.requote_max_attempts，保证两种写法都能生效。"""
+    try:
+        from .chan_fill_price import config as _fill_cfg
+        if _fill_cfg().get("requote_max_attempts") is not None:
+            return max(0, int(_fill_cfg()["requote_max_attempts"]))
+    except Exception:  # noqa: BLE001
+        pass
     try:
         return max(0, int(_chan_cfg().get("requote_max_attempts") or 2))
     except (TypeError, ValueError):
         return 2
+
+
+def _hm(text, default: tuple) -> tuple:
+    try:
+        parts = str(text or "").split(":")
+        return (int(parts[0]), int(parts[1]))
+    except (ValueError, IndexError, TypeError):
+        return default
+
+
+def give_up_hm() -> tuple:
+    """放弃时点（chan.live_fill.give_up_at，默认 14:50）——只作放弃，不作定价。"""
+    try:
+        from .chan_fill_price import config as _fill_cfg
+        return _hm(_fill_cfg().get("give_up_at"), (14, 50))
+    except Exception:  # noqa: BLE001
+        return (14, 50)
+
+
+def _give_up_due(now_sh: datetime, snap: Dict[str, Any], r) -> bool:
+    """该单是否已到「14:50 未成交撤单」时点（仅当日单；已撤过不再重复）。"""
+    if not isinstance(snap, dict) or snap.get("give_up_canceled"):
+        return False
+    try:
+        if str(r.trade_date) != now_sh.date().isoformat():
+            return False
+    except Exception:  # noqa: BLE001
+        return False
+    return (now_sh.hour, now_sh.minute) >= give_up_hm()
+
+
+def _now_sh() -> datetime:
+    from .chan_scheduler import _now as _chan_now
+    return _chan_now()
 
 
 def poll_seconds() -> int:
@@ -387,6 +429,35 @@ def process_sheet(db, r, dispatcher, now: Optional[datetime] = None) -> str:
             return "rejected"
         return "waiting"
 
+    # ---- 14:50 放弃时点：未成交撤单（不留次日）----
+    # 口径（2026-12-01 定稿）：14:50 只作放弃时点、不作定价依据；当日单在此时点
+    # 仍活跃就撤单，撤单受理后由下一轮 53/54 收敛为 canceled，余量不追价。
+    if _give_up_due(_now_sh(), snap, r):
+        ref = str(r.order_ref or row.get("order_ref") or "")
+        ok = False
+        if ref:
+            try:
+                ok = bool(dispatcher.cancel_order(ref, str(r.code)[:6]))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("chan worker 14:50 撤单异常 sheet#%s: %s", r.id, exc)
+                ok = False
+        if ok:
+            snap["give_up_canceled"] = True
+            r.snapshot = json.dumps(snap, ensure_ascii=False)
+            _append_note(r, "14:50 放弃时点：未成交撤单已受理（不留次日）")
+            _audit(db, r, "fill_window_give_up", "14:50 未成交撤单",
+                   {"order_ref": ref, "status": status})
+            db.commit()
+            return "give_up_cancel_sent"
+        msg = "14:50 放弃时点：未成交撤单未受理（%s），下一轮重试" % (
+            "缺委托号" if not ref else "柜台拒绝")
+        if msg not in str(r.note or ""):
+            _append_note(r, msg)
+            _audit(db, r, "fill_window_give_up", msg,
+                   {"order_ref": ref, "status": status})
+            db.commit()
+        return "give_up_cancel_retry"
+
     # ---- 在途（48/49/50/51/52/55）---- 超时 → 撤单，收敛后由下一轮处理
     if age > timeout:
         try:
@@ -400,6 +471,123 @@ def process_sheet(db, r, dispatcher, now: Optional[datetime] = None) -> str:
         _append_note(r, "超时撤单未受理，下一轮重试")
         return "cancel_retry"
     return "waiting"
+
+
+def process_pending_send(db, r, dispatcher, now: Optional[datetime] = None) -> str:
+    """「已填单、等人工点发送」单的推进（pending_send，2026-12-01）。
+
+    - 行已消失 + 柜台有单 → 人工点过『发送』→ submitted（认领委托号）；
+    - 行已消失 + 柜台无单 + 已过 14:50 → canceled（次日重评，不重推）；
+    - 行仍在待发送 + 已过 14:50 → 撤掉残留行，撤成功才 canceled；撤不掉如实
+      留原因并保持 pending_send（绝不静默当成功，也不留脏行）；
+    - 其余时间只留一条可读备注（同因去重，不刷屏）。
+    """
+    now = now or _now_sh()
+    try:
+        snap = json.loads(r.snapshot) if r.snapshot else {}
+    except (ValueError, TypeError):
+        snap = {}
+    popup = dict(snap.get("popup") or {})
+    if not popup:
+        msg = "待发送：命令单缺少弹窗明细（渠道/代码/价/量），需人工核对柜台"
+        if msg not in str(r.note or ""):
+            _append_note(r, msg)
+            db.commit()
+        return "popup_missing"
+    sent_at = None
+    raw = str(popup.get("sent_at") or "")
+    if raw:
+        try:
+            sent_at = datetime.fromisoformat(raw)
+        except ValueError:
+            sent_at = None
+    state = None
+    fn = getattr(dispatcher, "pending_row_state_of", None)
+    if callable(fn):
+        try:
+            state = fn(popup.get("code"), popup.get("direction"),
+                       int(popup.get("volume") or 0),
+                       float(popup.get("price") or 0), sent_at)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("chan worker 复核待发送行失败 sheet#%s: %s", r.id, exc)
+            state = "unknown"
+    give_up = _give_up_due(now, snap, r)
+
+    if state == "absent":
+        find = getattr(dispatcher, "find_submitted_ref", None)
+        ref = ""
+        if callable(find):
+            try:
+                ref = str(find(popup) or "")
+            except Exception:  # noqa: BLE001
+                ref = ""
+        if ref:
+            if not _transition(db, r, "submitted"):
+                return "waiting"
+            r.order_ref = ref
+            r.submitted_at = datetime.utcnow()
+            snap["popup_state"] = "sent"
+            r.snapshot = json.dumps(snap, ensure_ascii=False)
+            _append_note(r, "人工已点『发送』，柜台委托已认领（%s）" % ref)
+            _audit(db, r, "tdx_popup_sent", "人工已点发送，委托已认领",
+                   {"order_ref": ref})
+            db.commit()
+            return "popup_sent"
+        if give_up:
+            if _transition(db, r, "canceled"):
+                snap["popup_state"] = "canceled_row_absent"
+                r.snapshot = json.dumps(snap, ensure_ascii=False)
+                _append_note(r, "14:50 放弃时点：待发送行已消失且柜台无此单，"
+                                "收敛 canceled（次日重评）")
+                _audit(db, r, "fill_window_give_up",
+                       "待发送行已消失且柜台无此单：收敛 canceled",
+                       {"state": "absent"})
+                db.commit()
+                return "canceled_row_absent"
+            return "waiting"
+        msg = ("待发送：行已不在「交易信号」窗口且柜台无此单（可能在客户端被取消），"
+               "14:50 前可在页面「重试发送」重新推送")
+        if msg not in str(r.note or ""):
+            _append_note(r, msg)
+            db.commit()
+        return "waiting_row_absent"
+
+    if give_up:
+        cancel = getattr(dispatcher, "cancel_pending_popup", None)
+        out = (cancel(popup) if callable(cancel)
+               else {"ok": False, "detail": "通道不支持撤待发送行"})
+        if out.get("ok"):
+            if _transition(db, r, "canceled"):
+                snap["popup_state"] = "canceled_give_up"
+                r.snapshot = json.dumps(snap, ensure_ascii=False)
+                _append_note(r, "14:50 放弃时点：未点『发送』的待发送行已撤掉"
+                                "（不留次日），次日重评")
+                _audit(db, r, "tdx_popup_cancel",
+                       "14:50 撤掉未发送的残留行", {"detail": out.get("detail")})
+                db.commit()
+                return "canceled_give_up"
+            return "waiting"
+        msg = ("14:50 放弃时点：撤掉待发送行失败（%s），请人工在客户端"
+               "『取消』该行" % (out.get("detail") or "原因未知"))
+        if msg not in str(r.note or ""):
+            _append_note(r, msg)
+            _audit(db, r, "tdx_popup_cancel", msg, {"detail": out.get("detail")})
+            db.commit()
+        return "cancel_failed_manual"
+
+    if state == "pending":
+        msg = ("待发送：行仍在「交易信号」窗口，等待人工点『发送』"
+               "（14:50 前未发送会自动撤掉该行）")
+        if msg not in str(r.note or ""):
+            _append_note(r, msg)
+            db.commit()
+        return "waiting_manual_send"
+
+    msg = "待发送：行状态不可判（窗口缺失/被遮挡/OCR 不可读），请人工核对客户端"
+    if msg not in str(r.note or ""):
+        _append_note(r, msg)
+        db.commit()
+    return "unknown"
 
 
 def _transition(db, r, target: str) -> bool:
@@ -481,6 +669,27 @@ def _requote_or_cancel(db, r, dispatcher, snap: Dict[str, Any],
         logger.warning("chan worker 追价下单异常 sheet#%s: %s", r.id, exc)
         result = None
 
+    # 弹窗填单（2026-12-01）：追价重下同样只推到「交易信号」窗口，等人工点
+    # 『发送』——不能按「已报出」继续算在途，否则会拿一个未发送行当委托去等成交。
+    if str(getattr(dispatcher, "last_submit_state", "") or "") == "pending_send":
+        popup = dict(getattr(dispatcher, "last_pending_detail", {}) or {})
+        snap["popup"] = popup
+        snap["popup_state"] = "pending_send"
+        snap["requote"] = {"attempt": attempts + 1, "price": new_px}
+        r.snapshot = json.dumps(snap, ensure_ascii=False)
+        r.requote_attempts = attempts + 1
+        r.order_ref = ""
+        r.submitted_at = None
+        if _transition(db, r, "pending_send"):
+            _append_note(r, f"追价第 {attempts + 1} 次已推送待发送 @ {new_px}，"
+                            f"请人工点『发送』")
+            _audit(db, r, "tdx_popup_push", "追价重下推送待发送",
+                   {"popup": popup, "price": new_px})
+            db.commit()
+            return "requote_pending_send"
+        db.commit()
+        return "waiting"
+
     r.requote_attempts = attempts + 1
     r.submitted_at = now
     # 记住本次挂价：下一次追价在它基础上再 ±1 tick（分钟级递进，不回到计划价）
@@ -515,7 +724,8 @@ def _cycle() -> int:
             db.rollback()
             logger.exception("chan worker 窗口收口异常")
         sheets = (db.query(ChanOrderSheet)
-                  .filter(ChanOrderSheet.status == "submitted").all())
+                  .filter(ChanOrderSheet.status.in_(("submitted", "pending_send")))
+                  .all())
         for r in sheets:
             eng = str(r.engine or "")
             if eng not in ALLOWED_ENGINES:
@@ -567,7 +777,11 @@ def _cycle() -> int:
                                eng, mode, r.id, exc)
                 continue
             try:
-                process_sheet(db, r, d)
+                if str(r.status) == "pending_send":
+                    # 弹窗填单：等人工点『发送』；认领 / 14:50 撤残留行都在这里收口
+                    process_pending_send(db, r, d)
+                else:
+                    process_sheet(db, r, d)
                 db.commit()
             except Exception:  # noqa: BLE001
                 db.rollback()

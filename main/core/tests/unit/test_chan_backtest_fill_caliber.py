@@ -116,6 +116,15 @@ out["vwap_fallback"] = f1["fallback"]
 out["window_bars"] = cm.quote(D1).window_bars
 out["close_1500"] = cm.quote(D1).close_1500
 
+# first_tick 口径（2026-12-01）：14:31 首分钟开盘价，用于对照实盘「基准价+1 tick」
+ft = p.fill("600919", D1, mode="first_tick")
+out["first_tick_price"] = ft["price"]
+out["first_tick_source"] = ft["source"]
+out["first_tick_fallback"] = ft["fallback"]
+out["open_1431"] = cm.quote(D1).open_1431
+ft_missing = p.fill("600919", D2, mode="first_tick")
+out["first_tick_missing_source"] = ft_missing["source"]
+
 # 只改 15:00 根（收盘集合竞价）与 14:30 及以前的根：成交价必须不变
 tmp2 = tempfile.mkdtemp()
 rows = build(D1)
@@ -215,6 +224,16 @@ def test_signal_frame_never_reads_after_1430(provider_report):
     # 涂改 14:30 之后的 1 分钟根：确认输入（根数/收盘合计）必须一字不变
     assert provider_report["confirm_closes_after_tail_change"] == provider_report["confirm_closes_original"]
     assert provider_report["confirm_last_label_after_tail_change"].endswith(" 14:30")
+
+
+def test_fill_first_tick_uses_1431_open(provider_report):
+    """first_tick 口径 = 14:31 首分钟开盘价；缺窗口时按 30 分钟开盘降级。"""
+    assert provider_report["first_tick_source"] == "1m_first_tick"
+    assert provider_report["first_tick_fallback"] is False
+    assert provider_report["first_tick_price"] == pytest.approx(
+        provider_report["open_1431"])
+    # D2 缺 1 分钟窗口：first_tick 也走同一降级链（30m 开盘），不静默用错价
+    assert provider_report["first_tick_missing_source"] == "30m_open"
 
 
 def test_fill_degrade_chain(provider_report):

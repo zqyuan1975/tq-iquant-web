@@ -662,6 +662,29 @@ def holdings_closed_bar_only() -> bool:
         return True
 
 
+#: 入场确认可用的 30 分钟收线标签（日内升序；与 A 股 8 个桶去掉 15:00 一致）。
+#: ``confirm_mode="any_bar"`` 时按这个顺序逐根判，任一根成立即算数；
+#: 15:00 根永不参与确认与成交。与回测 ``backtest.minute_provider.CONFIRM_BARS``
+#: 逐项相同（那边读 .lc1 聚合，这边读 30 分钟缓存，判据同一份）。
+CONFIRM_BARS = ("10:00", "10:30", "11:00", "11:30", "13:30", "14:00", "14:30")
+
+
+def confirm_mode_cfg() -> str:
+    """30 分钟确认口径（config ``chan.confirm_mode``）：last_bar（默认）| any_bar。
+
+    实盘（调度器 14:30 轮次）与回测（``chan_backtest_service`` → 引擎
+    ``confirm_mode``）都通过本函数取值 → 只有一个开关，不存在各配一份。
+    非法/缺失一律回落 ``last_bar``（现状），保证不改默认语义。
+    """
+    try:
+        from core.config import load_config
+        ch = (load_config() or {}).get("chan") or {}
+        mode = str(ch.get("confirm_mode") or "last_bar").strip()
+    except Exception:  # noqa: BLE001
+        return "last_bar"
+    return mode if mode in ("last_bar", "any_bar") else "last_bar"
+
+
 def run_holdings(positions: List[Dict[str, Any]], asof: Optional[str] = None,
                  closed_bar_only: Optional[bool] = None,
                  now_iso: Optional[str] = None,
@@ -1002,6 +1025,71 @@ expected = str(cfg.get("expected_bar") or "").strip()   # 例如 "14:30"
 as_of = str(cfg.get("as_of") or "").strip()             # 历史复核：截断到该日指定 bar
 bar = str(cfg.get("bar") or "").strip() or expected or "14:30"
 bar_key = bar.replace(":", "").zfill(4) + "00"          # "14:30" → "143000"
+# 确认口径（chan.confirm_mode）：仅 14:30 建单轮次可能为 any_bar；其余边界逐根判。
+mode = str(cfg.get("confirm_mode") or "last_bar")
+confirm_bars = [str(b) for b in (cfg.get("confirm_bars") or [])]
+_VCONF = cfg.get("volume_shadow") or {}
+
+
+def _volume_shadow(frame):
+    # 量能影子统计（只留档、不参与判定）；失败返回 None。
+    if not _VCONF.get("enabled", True):
+        return None
+    try:
+        from core.indicators import vol_ma, volume_ratio_vs
+        v = frame["volume"]
+        vr = float(volume_ratio_vs(v, vol_ma(v, 5), -1))
+        chg_v = ((float(frame["close"].iloc[-1]) / float(frame["close"].iloc[-2]) - 1)
+                 if len(frame) >= 2 else 0.0)
+        thr = float(_VCONF.get("min_ratio", 1.0))
+        need_up = bool(_VCONF.get("require_up_bar", True))
+        vol_ok = vr >= thr
+        up_ok = (chg_v > 0) if need_up else True
+        passed = bool(vol_ok and up_ok)
+        return {
+            "ratio": round(vr, 3), "chg": round(chg_v, 5), "threshold": thr,
+            "require_up_bar": need_up, "pass": passed,
+            "detail": ("30分量能%s（量比%.2f%s%.2f，涨跌%+.2f%%%s）·影子口径未参与判定"
+                       % ("配合" if passed else "不配合", vr,
+                          "≥" if vol_ok else "<", thr, chg_v * 100,
+                          "" if up_ok else "，非阳线")),
+        }
+    except Exception:  # noqa: BLE001 — 影子统计失败绝不影响主判定
+        return None
+
+
+def _scan_any_bars(use, ref_date):
+    # any_bar：当日 10:00…expected 逐根判，返回首个成立根与逐根结论。
+    # 与回测 minute_provider.CodeMinute._confirm_any 同一规则：同一
+    # min30_entry_check、同一 stale 语义（该根缺失就跳过，不拿上一根顶替），
+    # 15:00 根永不进入（confirm_bars 上界就是 expected）。
+    dts = use["date"].astype(str).str[:10]
+    secs = use["second"].astype(str).str.zfill(6)
+    checked, hits, first = [], [], None
+    for b in confirm_bars:
+        if expected and b > expected:
+            break
+        bk = b.replace(":", "").zfill(4) + "00"
+        sub = use[(dts < ref_date) | ((dts == ref_date) & (secs <= bk))]
+        if len(sub) == 0:
+            continue
+        if (str(sub["date"].iloc[-1])[:10] != ref_date
+                or str(sub["second"].iloc[-1]).zfill(6) != bk):
+            continue                 # 该根缺失（停牌/半天/数据未到）：不判，不顶替
+        if len(sub) < 30:
+            continue
+        e_b = min30_entry_check(sub)
+        checked.append(b)
+        if e_b.get("entry_ok"):
+            hits.append(b)
+            if first is None:
+                first = {"bar": b, "detail": str(e_b.get("detail", "")),
+                         "macd_golden_cross": bool(e_b.get("macd_golden_cross")),
+                         "bottom_fractal": bool(e_b.get("bottom_fractal")),
+                         "frame": sub}
+    return {"checked": checked, "hits": hits, "first": first}
+
+
 for raw_code in cfg["codes"]:
     code = str(raw_code).strip().zfill(6)
     name = _NAME_MAP.get(code, code)
@@ -1024,12 +1112,12 @@ for raw_code in cfg["codes"]:
     # （14:30:0x 刷新、TQ/分钟库还没落 14:30 根）**不做判定**，交给调度器重试，
     # 否则会拿 30 分钟前的价悄悄判出一个「成立/不成立」。
     # 历史复核时「当日」＝as_of，其余语义不变。
+    ref_date = as_of or datetime.now().strftime("%Y-%m-%d")
     if expected:
         exp_key = expected.replace(":", "").zfill(4) + "00"
         last = use.iloc[-1]
         last_date = str(last.get("date", ""))[:10]
         last_key = str(last.get("second", "000000")).strip().zfill(6)
-        ref_date = as_of or datetime.now().strftime("%Y-%m-%d")
         if last_date != ref_date or last_key != exp_key:
             rows.append({
                 "code": code, "name": name, "status": "stale_bar",
@@ -1046,30 +1134,29 @@ for raw_code in cfg["codes"]:
     # **不参与 entry_ok / 不建单 / 不下单**。口径＝日线端 holdings.check_hold 的
     # 「上涨放量（量比≥1.0）」：确认根量比（成交量÷VOL5，含自身）≥ 阈值，且
     # （可关）确认根为阳线。阈值来自平台 config chan.intraday_volume_shadow。
-    shadow = None
-    vcfg = cfg.get("volume_shadow") or {}
-    if vcfg.get("enabled", True):
-        try:
-            from core.indicators import vol_ma, volume_ratio_vs
-            v = use["volume"]
-            vr = float(volume_ratio_vs(v, vol_ma(v, 5), -1))
-            chg_v = ((float(use["close"].iloc[-1]) / float(use["close"].iloc[-2]) - 1)
-                     if len(use) >= 2 else 0.0)
-            thr = float(vcfg.get("min_ratio", 1.0))
-            need_up = bool(vcfg.get("require_up_bar", True))
-            vol_ok = vr >= thr
-            up_ok = (chg_v > 0) if need_up else True
-            passed = bool(vol_ok and up_ok)
-            shadow = {
-                "ratio": round(vr, 3), "chg": round(chg_v, 5), "threshold": thr,
-                "require_up_bar": need_up, "pass": passed,
-                "detail": ("30分量能%s（量比%.2f%s%.2f，涨跌%+.2f%%%s）·影子口径未参与判定"
-                           % ("配合" if passed else "不配合", vr,
-                              "≥" if vol_ok else "<", thr, chg_v * 100,
-                              "" if up_ok else "，非阳线")),
-            }
-        except Exception:  # noqa: BLE001 — 影子统计失败绝不影响主判定
-            shadow = None
+    shadow = _volume_shadow(use)
+    extra = {}
+    if mode == "any_bar" and expected:
+        # any_bar（2026-12-01，可选口径）：当日 10:00…14:30 任一根成立即算数；
+        # 成交窗口仍是 14:31–14:50，15:00 根不参与。首个成立的根留档 first_hit_bar。
+        scan = _scan_any_bars(use, ref_date)
+        if scan["first"]:
+            first = scan["first"]
+            e = {"entry_ok": True,
+                 "macd_golden_cross": first["macd_golden_cross"],
+                 "bottom_fractal": first["bottom_fractal"],
+                 "detail": "any_bar：首个成立 bar %s（%s）" % (first["bar"], first["detail"])}
+            shadow = _volume_shadow(first["frame"]) or shadow
+        else:
+            e = {"entry_ok": False,
+                 "macd_golden_cross": bool(e.get("macd_golden_cross")),
+                 "bottom_fractal": bool(e.get("bottom_fractal")),
+                 "detail": "any_bar：%s 共 %d 根均未成立（末根 %s：%s）" % (
+                     "/".join(scan["checked"]) or "—", len(scan["checked"]),
+                     expected, e.get("detail", ""))}
+        extra = {"confirm_mode": "any_bar",
+                 "first_hit_bar": (scan["first"] or {}).get("bar"),
+                 "hit_bars": scan["hits"], "checked_bars": scan["checked"]}
     rows.append({
         "code": code, "name": name, "status": "ok",
         "entry_ok": bool(e.get("entry_ok")),
@@ -1078,6 +1165,7 @@ for raw_code in cfg["codes"]:
         "detail": str(e.get("detail", "")),
         "volume_shadow": shadow,
         "bars": int(len(use)),
+        **extra,
     })
 
 json.dump({"rows": rows, "missing": missing},
@@ -1103,8 +1191,15 @@ def run_intraday(codes: List[str], include_forming: bool = False,
 
     每行另带 ``volume_shadow``：30 分钟量能「影子统计」（只留档、不参与判定），
     阈值取 config ``chan.intraday_volume_shadow``。
+
+    确认口径（``chan.confirm_mode``，与回测同一开关）**只在 14:30 建单轮次生效**：
+    ``any_bar`` 时逐根判 10:00…14:30、任一根成立即算数（行内 ``first_hit_bar``）；
+    其余边界与历史复核（``as_of``）仍逐根判当前那一根，判定记录逐根可核。
     """
     root = vendor_path()
+    mode = "last_bar"
+    if not as_of and str(expected_bar or "") == "14:30":
+        mode = confirm_mode_cfg()
     with tempfile.TemporaryDirectory() as td:
         inp = os.path.join(td, "input.json")
         out = os.path.join(td, "output.json")
@@ -1112,6 +1207,8 @@ def run_intraday(codes: List[str], include_forming: bool = False,
             json.dumps({"codes": codes, "include_forming": include_forming,
                         "expected_bar": expected_bar or ("14:30" if as_of else None),
                         "as_of": as_of, "bar": bar or expected_bar or "",
+                        "confirm_mode": mode,
+                        "confirm_bars": list(CONFIRM_BARS),
                         "out": out,
                         "volume_shadow": volume_shadow_cfg()},
                        ensure_ascii=False),

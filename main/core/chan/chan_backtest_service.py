@@ -24,6 +24,7 @@ from typing import Any, Dict, List, Optional
 
 from .adapter import D, chan_module, vendor_path
 from .chan_review_service import coverage, get_codes
+from .chan_codes import norm_code
 
 
 def _cache_dir() -> Path:
@@ -44,7 +45,7 @@ def _decode_lc1_date(raw: int) -> str:
 def _lc1_path(root: Optional[Path], code: str) -> Optional[Path]:
     if root is None:
         return None
-    c6 = str(code).zfill(6)
+    c6 = norm_code(code)
     market = "sh" if c6[0] in ("6", "9") else ("bj" if c6[0] in ("4", "8") else "sz")
     p = root / market / "minline" / f"{market}{c6}.lc1"
     return p if p.is_file() else None
@@ -73,7 +74,7 @@ def minute_coverage(codes: List[str], start: str, end: str) -> Dict[str, Any]:
     missing: List[Dict[str, Any]] = []
     covered = 0
     for code in codes:
-        c6 = str(code).zfill(6)
+        c6 = norm_code(code)
         p = _lc1_path(root, c6)
         if p is None:
             missing.append({"code": c6, "reason": "缺 .lc1（无 1 分钟原生文件）"})
@@ -482,10 +483,12 @@ def _funnel_notes(gates: Dict[str, Any], n_trades: int, n_days: int) -> List[str
     out = ["开仓闸漏斗（盘后出池）：" + " / ".join(scan_parts),
            "开仓闸漏斗（T+1 确认与成交）：" + " / ".join(fill_parts)]
     fill_1m = int(gates.get("fill_1m", 0))
+    fill_tick = int(gates.get("fill_first_tick", 0))
     fill_30m = int(gates.get("fill_30m", 0))
     fill_daily = int(gates.get("fill_daily", 0))
-    if fill_1m + fill_30m + fill_daily:
-        out.append(f"成交价来源：1分钟窗口VWAP {fill_1m} / 30分钟开盘降级 {fill_30m}"
+    if fill_1m + fill_tick + fill_30m + fill_daily:
+        out.append(f"成交价来源：1分钟窗口VWAP {fill_1m} / 首分钟开盘(first_tick) {fill_tick}"
+                   f" / 30分钟开盘降级 {fill_30m}"
                    f" / 日线收盘降级（fill_fallback）{fill_daily}")
     if int(gates.get("sell_blocked", 0)):
         out.append(f"卖出受阻顺延（一字板/停牌）{int(gates.get('sell_blocked', 0))} 次")
@@ -515,12 +518,22 @@ def _engine_config() -> Dict[str, Any]:
     for key in ("fill", "cost", "confirm_tail_bars"):
         if bt.get(key) is not None:
             out[key] = bt[key]
+    # 30 分钟确认口径：与实盘同一个开关（chan.confirm_mode），不放在 backtest 段，
+    # 避免回测/实盘各配一份出现「一边买一边不买」。默认 last_bar = 现状。
+    from .chan_engine_runner import confirm_mode_cfg
+    out["confirm_mode"] = confirm_mode_cfg()
     return out
 
 
 def run_backtest(db, start: str, end: str, codes: Optional[List[str]] = None,
-                 name: Optional[str] = None) -> Dict[str, Any]:
-    """同步执行回测并落 chan_backtest_run。"""
+                 name: Optional[str] = None,
+                 fill_mode: Optional[str] = None) -> Dict[str, Any]:
+    """同步执行回测并落 chan_backtest_run。
+
+    ``fill_mode``（2026-12-01）：单次覆盖成交价口径——``vwap``（默认）或
+    ``first_tick``（14:31 首分钟开盘价 + 滑点）。不传即用
+    ``chan.backtest.fill.mode``（默认 vwap，行为不变）。
+    """
     from core.models import ChanBacktestRun
     from core.engine.evaluator import Evaluator
     from core.services.html_report import build_html_report
@@ -544,8 +557,12 @@ def run_backtest(db, start: str, end: str, codes: Optional[List[str]] = None,
         # 组合级 PIT 回测（2026-11-27）：投研结论逐日复现 + 历史仓位/净值重建。
         from .chan_engine_runner import run_portfolio_engine
         index_rows = _load_index_rows(end)
+        engine_cfg = _engine_config()
+        mode = str(fill_mode or "").strip().lower()
+        if mode in ("vwap", "first_tick"):
+            engine_cfg["fill"] = dict(engine_cfg.get("fill") or {}, mode=mode)
         result = run_portfolio_engine(dfs, index_rows, asof=end, start=start,
-                                      config=_engine_config())
+                                      config=engine_cfg)
         stats = result.get("stats") or {}
         trades = result.get("trades") or []
         portfolio = result.get("portfolio_stats") or {}
@@ -596,6 +613,7 @@ def run_backtest(db, start: str, end: str, codes: Optional[List[str]] = None,
             "engine": "run_portfolio_backtest",
             "portfolio_stats": portfolio,
             "caliber_notes": result.get("notes") or [],
+            "fill_mode": (engine_cfg.get("fill") or {}).get("mode") or "vwap",
             "caliber": "v1.2 组合级 PIT + 平台 Evaluator 补充指标",
         }, ensure_ascii=False)
         run.coverage_from = date.fromisoformat(cov["coverage_from"]) if cov.get("coverage_from") else None

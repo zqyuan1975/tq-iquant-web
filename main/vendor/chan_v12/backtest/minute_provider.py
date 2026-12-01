@@ -54,6 +54,11 @@ _BUCKET_ENDS = np.array([600, 630, 660, 690, 810, 840, 870, 900], dtype=np.int64
 #: 收盘集合竞价/尾盘（14:57–15:00）：只用于诊断，不参与成交。
 _TAIL_MINUTE = 900
 
+#: 入场确认可用的 30 分钟收线标签（日内升序，与 A 股 8 个桶去掉 15:00 一致）：
+#: ``confirm_mode="any_bar"`` 时按这个顺序逐根判，任一根成立即算数；
+#: 15:00 根永不参与确认与成交（只做收盘一致性校验与估值）。
+CONFIRM_BARS = ("10:00", "10:30", "11:00", "11:30", "13:30", "14:00", "14:30")
+
 #: 常驻内存的票数上限（每票 30 分钟全历史约 8 根/日，1 分钟原始帧解析后丢弃）。
 _MAX_CACHED_CODES = 64
 
@@ -112,22 +117,78 @@ class CodeMinute:
         b = self.bars30
         return b[b["date"] <= cut]
 
-    def confirm(self, day: str, label: str = "14:30", tail: int = 0) -> Dict[str, Any]:
+    def confirm(self, day: str, label: str = "14:30", tail: int = 0,
+                mode: str = "last_bar") -> Dict[str, Any]:
         """T+1 的 30 分钟入场确认（底分型 + MACD 金叉，只认已闭合根）。
 
         ``tail`` > 0 时只取窗口内最后 ``tail`` 根（受 ``label`` 上界约束，不会
         引入未来根）；0 = 全历史（默认，口径最严格）。
+
+        ``mode``（与实盘同一开关 ``chan.confirm_mode``）：
+          * ``last_bar``（默认，现状）：只看 ``label`` 那一根（14:00–14:30 收线）；
+          * ``any_bar``：``10:00…label`` 逐根判，任一根成立即算数，首个成立的根
+            记在 ``hit_bar``；该根缺失（停牌/半天/无数据）就跳过，不拿上一根顶替。
+        两种口径都只用 ≤ ``label`` 的根，15:00 根永不参与。
         """
+        if str(mode) != "any_bar":
+            from core.chan import min30_entry_check
+
+            frame = self.signal_frame(day, label)
+            if tail and tail > 0:
+                frame = frame.iloc[-int(tail):]
+            if frame is None or len(frame) < 30:
+                return {"entry_ok": False, "detail": "30分钟数据不足", "bars": 0}
+            out = dict(min30_entry_check(frame))
+            out["bars"] = int(len(frame))
+            out["last_label"] = str(frame["date"].iloc[-1])
+            return out
+        return self._confirm_any(day, label, tail)
+
+    def _confirm_any(self, day: str, label: str = "14:30",
+                     tail: int = 0) -> Dict[str, Any]:
+        """``any_bar``：当日 10:00…14:30 逐根判定，取首个成立根（无则未成立）。"""
         from core.chan import min30_entry_check
 
-        frame = self.signal_frame(day, label)
-        if tail and tail > 0:
-            frame = frame.iloc[-int(tail):]
-        if frame is None or len(frame) < 30:
-            return {"entry_ok": False, "detail": "30分钟数据不足", "bars": 0}
-        out = dict(min30_entry_check(frame))
-        out["bars"] = int(len(frame))
-        out["last_label"] = str(frame["date"].iloc[-1])
+        day = str(day)[:10]
+        bars = [b for b in CONFIRM_BARS if b <= str(label)]
+        checked: List[str] = []
+        hits: List[str] = []
+        first: Optional[Dict[str, Any]] = None
+        last: Dict[str, Any] = {}
+        for b in bars:
+            cut = f"{day} {b}"
+            frame = self.bars30[self.bars30["date"] <= cut]
+            # 该根必须真实存在：缺失就跳过（不拿上一根顶替出结论）
+            if len(frame) == 0 or str(frame["date"].iloc[-1]) != cut:
+                continue
+            if tail and tail > 0:
+                frame = frame.iloc[-int(tail):]
+            if len(frame) < 30:
+                continue
+            e = dict(min30_entry_check(frame))
+            checked.append(b)
+            last = {**e, "bar": b, "bars": int(len(frame)),
+                    "last_label": str(frame["date"].iloc[-1])}
+            if e.get("entry_ok"):
+                hits.append(b)
+                if first is None:
+                    first = last
+        if first is not None:
+            out = dict(first)
+            out["entry_ok"] = True
+            out["hit_bar"] = first["bar"]
+            out["detail"] = f"any_bar：首个成立 bar {first['bar']}（{first.get('detail', '')}）"
+        else:
+            out = dict(last)
+            out["entry_ok"] = False
+            out["hit_bar"] = None
+            out["detail"] = (
+                f"any_bar：{'/'.join(checked)} 共 {len(checked)} 根均未成立"
+                + (f"（末根 {last['bar']}：{last.get('detail', '')}）"
+                   if last.get("bar") else "（当日无 30 分钟根）"))
+        out["checked_bars"] = checked
+        out["hits"] = hits
+        out["mode"] = "any_bar"
         return out
 
     # ---------- 成交（只读 14:31–14:50 的 1 分钟根） ----------
@@ -277,15 +338,26 @@ class MinuteProvider:
 
     def fill(self, code: str, day: str, daily_close: Optional[float] = None,
              allow_30m_open: bool = True,
-             allow_daily_close: bool = True) -> Dict[str, Any]:
+             allow_daily_close: bool = True,
+             mode: str = "vwap") -> Dict[str, Any]:
         """T+1 成交价：窗口 VWAP → 30 分钟下一根开盘 → 日线收盘（逐级降级）。
 
+        ``mode``（2026-12-01）：``vwap``（默认）＝14:31–14:50 的 1 分钟成交量加权
+        均价；``first_tick``＝14:31 首分钟开盘价（等价 14:30 那根 30 分钟收盘），
+        用于对照实盘「基准价 +1 tick」能挂到的价与回测假设差多少。两种口径都在
+        同一窗口内成交，滑点/费用由引擎按同一套 ``cost`` 计算。
+
         返回 ``{price, source, fallback, detail}``；source ∈
-        ``1m_vwap`` / ``30m_open`` / ``daily_close`` / ``none``。
+        ``1m_vwap`` / ``1m_first_tick`` / ``30m_open`` / ``daily_close`` / ``none``。
         """
         cm = self.get(code)
         q = cm.quote(day) if cm is not None else None
-        if q is not None and q.vwap and q.vwap > 0:
+        if str(mode).lower() == "first_tick" and q is not None and q.open_1431:
+            return {"price": float(q.open_1431), "source": "1m_first_tick",
+                    "fallback": False,
+                    "detail": (f"{_hhmm(self.window_start)} 首分钟开盘价"
+                               f"（等价 14:30 那根 30 分钟收盘）")}
+        if q is not None and q.vwap and q.vwap > 0 and str(mode).lower() != "first_tick":
             return {"price": float(q.vwap), "source": "1m_vwap", "fallback": False,
                     "detail": f"{_hhmm(self.window_start)}-{_hhmm(self.window_end)} "
                               f"VWAP（{q.window_bars} 根、量 {int(q.window_volume)} 股）"}

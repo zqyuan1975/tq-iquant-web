@@ -393,6 +393,10 @@ chan:
     enabled: true
     min_ratio: 1.0
     require_up_bar: true
+  # 30 分钟确认口径（实盘与回测同一开关）：last_bar（默认，现状）=只有 14:30 那根
+  # （14:00–14:30 收线）成立才算；any_bar=次日 10:00…14:30 任一根成立即算数。
+  # 两种口径都在 14:31–14:50 成交，15:00 根永不参与；首个成立的根留档 first_hit_bar。
+  confirm_mode: last_bar
   holdings_closed_bar_only: true     # 止盈/止损判定价口径：true=只用已闭合 30 分钟根/日线（成型根只告警不执行，回测可复现）；false=旧行为（含成型根）
   # 回测成交口径（与实盘三步法时序对齐）：T 日盘后出池 → T+1 14:00–14:30 的 30 分钟根
   # 收线确认 → 14:31–14:50 的 1 分钟 VWAP 成交。minute_root 留空 = tdx_path/vipdoc。
@@ -403,6 +407,9 @@ chan:
       window_start: "14:31"          # 成交窗口下界（严格晚于 14:30 那根 30m 收线）
       window_end: "14:50"
       confirm_label: "14:30"         # T+1 确认所用 30 分钟根标签（14:00–14:30 收线）
+      # 成交价口径：vwap（默认，窗口 1 分钟成交量加权均价）| first_tick
+      # （14:31 首分钟开盘价 + 滑点，用于对照实盘「基准价 +1 tick」能挂到的价）
+      mode: vwap
       allow_30m_open_fallback: true  # 缺 1 分钟：按下一根 30 分钟开盘成交
       allow_daily_close_fallback: true  # 再缺：回落日线收盘并打 fill_fallback 标
     cost:
@@ -421,6 +428,27 @@ chan:
   order_timeout_seconds: 180
   requote_max_attempts: 2
   order_poll_seconds: 5
+  # 通达信「弹窗填单 + 人点发送」（2026-12-01）：14:30 确认通过后按 1.2 纪律算
+  # 总仓/单仓股数/委托价，把代码/价格/数量推到客户端「交易信号」窗口。
+  #   enabled  ：true（默认）=走弹窗填单；false=退回平台口径（自动确认按 tq_trade）
+  #   auto_send：默认 false＝程序不点『发送』，由人点；窗口被遮挡/点不中时
+  #              只回报原因，不静默当成功
+  #   confirm_timeout：自动点发送/人工确认等待时限（秒）
+  tdx_popup:
+    enabled: true
+    auto_send: false
+    confirm_timeout: 12.0
+  # 14:31–14:50 自动成交价口径（2026-12-01 定稿）：基准价 = 14:30 那根 30 分钟 bar
+  # 收盘（等价 14:31 首分钟开盘）；买 +1 最小价位 / 卖 −1；未成交 ±1 tick 追价，
+  # 最多 2 次；14:50 未成交撤单（只作放弃时点，不作定价依据）。
+  # 每一单的「基准价来源/加价档位/追价次数/放弃时点」都写进 snapshot.fill_caliber。
+  live_fill:
+    basis: bar_1430_close
+    tick_offset: 1
+    requote_max_attempts: 2
+    give_up_at: "14:50"
+    limit_safety_ticks: 1
+    cage_enabled: true
   scheduler_enabled: true           # 30 分钟根收盘自动调度（刷新+止盈建单+触发检测+14:30 自动生成 OPEN 单）；只产 draft，不自动下单
   # 候选票池来源（2026-12-01）：默认关闭，票池 = vendored 缓存已有 A_*_day.json 标的集合。
   # 开启 tq_full_market 后，盘后复盘窗口按**原包条件选股口径**重建候选池：

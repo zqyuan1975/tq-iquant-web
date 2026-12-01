@@ -53,6 +53,24 @@ def test_norm_digits_handles_ocr_confusions():
     assert _norm_digits("lOO") == "100"
 
 
+def test_row_cancel_cell_is_detected_for_pending_row():
+    """「取消」按钮单元格（OCR 常拆成「取」「消」两格）必须能定位，
+    14:50 撤掉未发送的残留行靠它——定位不到只能如实报失败，不猜坐标。"""
+    rows = _rows(_row_words("0020S6", "300", "14", "52", "42", 70))
+    row = rows[0]
+    assert row.cancel is not None and row.cancel.text == "取消"
+    hit = _match_row(rows, SPEC, allow_price_missing=False)
+    assert hit is not None and hit.cancel is not None
+
+
+def test_cancel_without_window_reports_reason(monkeypatch):
+    c = TdxSignalConfirmer(timeout=0.1)
+    monkeypatch.setattr(c, "_pick_window", lambda: None)
+    out = c.cancel(SPEC)
+    assert out.ok is False
+    assert "交易信号" in out.detail
+
+
 def test_build_rows_groups_by_y_and_exposes_row_fields():
     """只按 y 聚行（列不合并）：语义（时间/按钮）由 Row 属性按 x 邻近精确处理。"""
     rows = _rows(_row_words("0020S6", "300", "14", "43", "09", 70))

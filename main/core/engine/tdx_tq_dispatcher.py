@@ -31,7 +31,7 @@ import threading
 import time
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from core.tq.utils import TDXConnectionError, get_tdx_lock, get_tq, inject_tqcenter_path, _tdx_path, P0
 
@@ -285,11 +285,21 @@ class TdxTqDispatcher(OrderDispatcher):
     def __init__(self, account: str = "", account_type: str = "stock",
                  price_mode: str = "my", client_path: str = "",
                  auto_confirm_dialog: bool = True, confirm_timeout: float = 12.0,
-                 confirmer=None, on_claim_anomaly=None, **_kwargs):
+                 confirmer=None, on_claim_anomaly=None,
+                 manual_send: bool = False, **_kwargs):
         self._account = str(account or "")
         self._account_type = str(account_type or "stock")
         self._price_mode = str(price_mode or "my")
         self._client_path = str(client_path or "")
+        # 「弹窗填单 + 人点发送」（缠论实盘，2026-12-01）：order_stock 把代码/价格/
+        # 数量推到客户端「交易信号」窗口后**不自动点『发送』**，只把待发送状态与
+        # 口径写回调用方；是否自动点发送由 auto_confirm_dialog 决定（默认关）。
+        # 默认 False = 平台主链原行为（受理即自动确认），不受缠论开关影响。
+        self._manual_send = bool(manual_send)
+        #: 本次 place_order 的提交状态：submitted / pending_send / popup_unavailable
+        self.last_submit_state: str = ""
+        #: 待发送明细（代码/方向/数量/价格/推送时刻/窗口/原因），供命令单留痕与重试
+        self.last_pending_detail: Dict[str, object] = {}
         # 「下单确认」自动确认（无人值守）：实盘账户 order_stock 恒返回 Value=1
         # 「已发送信号至客户端，待用户确认！」，信号落在客户端「交易信号」窗口，
         # 每行需点「发送」才真正报柜台。
@@ -1711,6 +1721,22 @@ class TdxTqDispatcher(OrderDispatcher):
                 "explicit order price" % (order.price,))
 
         direction = "buy" if order.trade_type.value == "BUY" else "sell"
+        self.last_submit_state = ""
+        self.last_pending_detail = {}
+        # 缠论「弹窗填单」模式：推送前先确认「交易信号」窗口在不在——
+        # 窗口不在时 order_stock 仍会建行，但人看不到也点不到，等于留下
+        # 不可见的残留待发送行。这里 fail-closed：不推送、不回执成功。
+        if self._manual_send:
+            ready, why = self.popup_window_ready()
+            if not ready:
+                self.last_submit_state = "popup_unavailable"
+                self.last_pending_detail = {
+                    "code": code6, "direction": direction, "volume": vol,
+                    "price": price, "reason": why,
+                    "window_ready": False, "dry_run": self._dry_run_reason,
+                }
+                self._last_error = why
+                raise BridgeOrderRejected(why)
         # 涨跌停前置校验已上移引擎提交链（price_limit_check_enabled 门控，
         # check_price_limit 公共方法，四通道同口径）；此处不再内联校验（防双查）。
         const = _tqconst()
@@ -1785,6 +1811,30 @@ class TdxTqDispatcher(OrderDispatcher):
                 symbol, direction, price, vol, code6, sent_at,
                 dialog_before, msg, baseline)
 
+        # 缠论「弹窗填单 + 人点发送」：待确认态一律不自动点发送（auto_confirm_dialog
+        # 为真时走上面的既有确认链，成功就继续正常回执）。留痕 + 返回 None，
+        # 由命令单进入 pending_send 等待人工点『发送』，守护线程随后认领。
+        if pending and self._manual_send:
+            self.last_pending_detail = {
+                "code": code6, "direction": direction, "volume": vol,
+                "price": price,
+                "sent_at": sent_at.isoformat(timespec="seconds"),
+                "window_ready": True, "dry_run": self._dry_run_reason,
+                "auto_send": bool(self._auto_confirm_dialog),
+                "clicked": bool(clicked),
+                "reason": confirm_detail or ("已推送「交易信号」窗口，"
+                                             "代码/价格/数量已填好，等待人工点『发送』"),
+                "hint": ("请在通达信「交易信号」窗口点本行『发送』；"
+                         "14:50 前未发送系统会撤掉该待发送行"),
+            }
+            if not ref:
+                self.last_submit_state = "pending_send"
+                self._last_error = str(self.last_pending_detail["reason"])
+                logger.info(
+                    "缠论弹窗填单：%s %s %s股 @%s 已推送待发送（auto_send=%s）",
+                    direction, symbol, vol, price, self._auto_confirm_dialog)
+                return None
+
         if not ref:
             ref = self._resolve_order_id(symbol, direction, price, vol)
         if not ref:
@@ -1820,6 +1870,7 @@ class TdxTqDispatcher(OrderDispatcher):
 
         now = now_shanghai()
         self._submit_times[ref] = (now.strftime("%Y%m%d"), now.strftime("%H%M%S"))
+        self.last_submit_state = "submitted"
         # I-2（终审）：本进程真实下单认领的 ref 不是 fabricated（resolve 回查期间
         # get_orders 可能已把它当陌生 ref 补记过），清除标记让状态机 legacy 匹配正常绑定。
         self._fabricated_refs.discard(ref)
@@ -1876,7 +1927,7 @@ class TdxTqDispatcher(OrderDispatcher):
         ``None`` = 本通道不支持（自动确认关闭或 LiveOrder 字段不全），调用方
         直接跳过、保持既有 expire 行为。只读截图 + OCR，不点击、不取消。
         """
-        if not self._auto_confirm_dialog:
+        if not self._auto_confirm_dialog and not self._manual_send:
             return None
         try:
             code6 = re.sub(
@@ -1893,20 +1944,145 @@ class TdxTqDispatcher(OrderDispatcher):
             # 上海时间显示 → +8h 对齐再看秒数。
             sent_at = (created_at + timedelta(hours=8)
                        if isinstance(created_at, datetime) else None)
+            return self.pending_row_state_of(
+                code6, direction, volume,
+                float(getattr(live_order, "price", 0) or 0), sent_at)
+        except Exception:  # noqa: BLE001
+            logger.exception("tdx pending_row_state 异常，按不支持（None）处理")
+            return None
+
+    def pending_row_state_of(self, code6: str, direction: str, volume: int,
+                             price: float, sent_at=None) -> Optional[str]:
+        """按「代码/方向/数量/价格/推送时刻」复核待发送行状态（只读，不点击）。"""
+        if self._dry_run_reason and self._confirmer is None:
+            return "unknown"
+        try:
             from .live.tdx_signal_confirm import SignalSpec
             spec = SignalSpec(
-                code6=code6,
-                direction=direction,
-                volume=volume,
-                price=float(getattr(live_order, "price", 0) or 0),
-                sent_at=sent_at,
+                code6=str(code6), direction=str(direction), volume=int(volume),
+                price=float(price or 0), sent_at=sent_at,
                 pid=os.getpid(), entry=self.entry_tag(),
                 session_id=getattr(self, "session_id", None),
             )
             return self._get_confirmer().pending_row_state(spec)
         except Exception:  # noqa: BLE001
-            logger.exception("tdx pending_row_state 异常，按不支持（None）处理")
-            return None
+            logger.exception("tdx pending_row_state_of 异常，按不可判处理")
+            return "unknown"
+
+    def popup_window_ready(self) -> Tuple[bool, str]:
+        """「交易信号」窗口是否可用于弹窗填单（可见即尝试提出来）。
+
+        返回 ``(ready, reason)``；reason 只在使用侧记录，不弹窗、不点击。
+        dry-run（pytest / TDX_DRY_RUN=1）一律视为就绪且不碰真实 UI。
+        """
+        if self._dry_run_reason and self._confirmer is None:
+            return True, ""
+        try:
+            conf = self._get_confirmer()
+            window = conf.probe_window()
+            if window is None:
+                return False, (
+                    "未找到标题含「交易信号」的 tdxw.exe 窗口：客户端未打开该窗口时"
+                    "推送会留下看不见也点不到的待发送行，已拒绝推送；"
+                    "请先打开通达信「交易信号」窗口后重试")
+            if not window.visible:
+                try:
+                    conf.force_show(window)
+                except Exception as exc:  # noqa: BLE001
+                    return False, "「交易信号」窗口不可见且无法提取到前台：%s" % exc
+            return True, ""
+        except Exception as exc:  # noqa: BLE001
+            return False, "检测「交易信号」窗口失败：%s" % exc
+
+    def find_submitted_ref(self, detail: Dict[str, object]) -> str:
+        """按弹窗明细回查委托表：本单是否已被人工点过『发送』（返回委托号）。"""
+        try:
+            code6 = str((detail or {}).get("code") or "")
+            direction = str((detail or {}).get("direction") or "buy")
+            price = float((detail or {}).get("price") or 0)
+            volume = int((detail or {}).get("volume") or 0)
+            if len(code6) != 6 or volume <= 0:
+                return ""
+            self._ensure()
+            return self._resolve_order_id(normalize_symbol(code6), direction,
+                                          price, volume, attempts=1)
+        except Exception:  # noqa: BLE001
+            logger.exception("tdx 回查已发送委托异常")
+            return ""
+
+    def click_pending_popup(self, detail: Dict[str, object]) -> Dict[str, object]:
+        """补点本单在「交易信号」窗口的『发送』（仅 auto_send 打开时由调用方触发）。"""
+        if self._dry_run_reason and self._confirmer is None:
+            return {"ok": False, "ref": "", "clicks": 0,
+                    "detail": "dry-run（%s）：不驱动客户端 UI" % self._dry_run_reason}
+        if not self._auto_confirm_dialog:
+            return {"ok": False, "ref": "", "clicks": 0,
+                    "detail": "自动点发送已关闭（chan.tdx_popup.auto_send=false）"}
+        try:
+            from .live.tdx_signal_confirm import SignalSpec
+            sent_at = None
+            raw = str((detail or {}).get("sent_at") or "")
+            if raw:
+                try:
+                    sent_at = datetime.fromisoformat(raw)
+                except ValueError:
+                    sent_at = None
+            spec = SignalSpec(
+                code6=str(detail.get("code") or ""),
+                direction=str(detail.get("direction") or "buy"),
+                volume=int(detail.get("volume") or 0),
+                price=float(detail.get("price") or 0),
+                sent_at=sent_at, pid=os.getpid(), entry=self.entry_tag(),
+                session_id=getattr(self, "session_id", None),
+            )
+            outcome = self._get_confirmer().confirm(spec)
+            ref = ""
+            if outcome.ok:
+                ref = self._resolve_order_id(
+                    normalize_symbol(spec.code6), spec.direction,
+                    spec.price, spec.volume, attempts=2)
+            return {"ok": bool(outcome.ok and ref), "ref": ref,
+                    "clicks": int(outcome.clicks), "detail": outcome.detail}
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("tdx 补点发送异常")
+            return {"ok": False, "ref": "", "clicks": 0, "detail": str(exc)}
+
+    def cancel_pending_popup(self, detail: Dict[str, object]) -> Dict[str, object]:
+        """撤掉本单在「交易信号」窗口里未发送的残留行（14:50 放弃时点用）。
+
+        只在「代码+方向+数量+价格+时间」唯一命中一行时点击该行『取消』，
+        命中不了就如实返回失败原因（绝不对坐标做猜测，避免误撤他人委托）。
+        """
+        if self._dry_run_reason and self._confirmer is None:
+            return {"ok": False, "clicks": 0,
+                    "detail": "dry-run（%s）：不驱动客户端 UI，未点击任何行"
+                              % self._dry_run_reason}
+        try:
+            from .live.tdx_signal_confirm import SignalSpec
+            sent_at = None
+            raw = str((detail or {}).get("sent_at") or "")
+            if raw:
+                try:
+                    sent_at = datetime.fromisoformat(raw)
+                except ValueError:
+                    sent_at = None
+            spec = SignalSpec(
+                code6=str(detail.get("code") or ""),
+                direction=str(detail.get("direction") or "buy"),
+                volume=int(detail.get("volume") or 0),
+                price=float(detail.get("price") or 0),
+                sent_at=sent_at, pid=os.getpid(), entry=self.entry_tag(),
+                session_id=getattr(self, "session_id", None),
+            )
+            if len(spec.code6) != 6 or spec.volume <= 0:
+                return {"ok": False, "clicks": 0,
+                        "detail": "待发送明细不完整，无法唯一匹配取消（需人工核对）"}
+            out = self._get_confirmer().cancel(spec)
+            return {"ok": bool(out.ok), "clicks": int(out.clicks),
+                    "detail": out.detail}
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("tdx 取消待发送行异常")
+            return {"ok": False, "clicks": 0, "detail": "取消待发送行异常：%s" % exc}
 
     def _confirm_pending_order(self, symbol: str, direction: str, price: float,
                                vol: int, code6: str, sent_at, dialog_before,

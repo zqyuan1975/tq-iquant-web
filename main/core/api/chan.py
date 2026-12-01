@@ -349,7 +349,8 @@ def backtest_run(payload: Dict[str, Any] = Body(...), db=Depends(_db)):
     if isinstance(codes, str):
         codes = [c.strip() for c in codes.split(",") if c.strip()]
     return ok(backtest.run_backtest(
-        db, start, end, codes, payload.get("name")))
+        db, start, end, codes, payload.get("name"),
+        fill_mode=payload.get("fill_mode")))
 
 
 @router.get("/backtest/runs")
@@ -487,6 +488,21 @@ def sheet_execute(sheet_id: int, payload: Dict[str, Any] = Body(default={}), db=
         price=payload.get("price"),
     )
     return ok(result) if result.get("ok") else err(422, result.get("error", "执行失败"), result)
+
+
+@router.post("/sheet/{sheet_id}/retry")
+def sheet_retry(sheet_id: int, payload: Dict[str, Any] = Body(default={}),
+                db=Depends(_db)):
+    """重试「弹窗已填单、等人工点发送」（pending_send）的命令单。
+
+    先看本单行是否还在客户端「交易信号」窗口：已消失且柜台有单 → submitted；
+    仍在待发送 → 只有显式传 auto_send=true（或配置已开）才补点『发送』；
+    行状态不可判 → 如实回报原因，不改状态（绝不静默当成功）。
+    """
+    auto_send = payload.get("auto_send")
+    result = execution.retry_pending_send(
+        sheet_id, db, auto_send=None if auto_send is None else bool(auto_send))
+    return ok(result) if result.get("ok") else err(422, result.get("error", "重试失败"), result)
 
 
 # ---------------- 持仓期止盈止损（独立线） ----------------

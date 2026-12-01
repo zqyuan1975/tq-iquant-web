@@ -285,6 +285,55 @@ def test_layer5_in_window_execute_and_fill_to_holdings(db, monkeypatch):
 
 # ---------------- 下单价来源（分钟级执行，不再等下一根 30 分钟） ----------------
 
+def test_layer5b_popup_pending_send_requires_manual_click(db, monkeypatch):
+    """弹窗填单：委托行推到「交易信号」窗口后落 pending_send（不是 submitted），
+    留 snapshot.popup + fill_caliber；守护在人工点发送前不改状态。"""
+    sheet = test_layer3_manual_approval(db)
+    from core.models import ChanOrderSheet
+    row = db.get(ChanOrderSheet, sheet["id"])
+    qty = int((json.loads(row.snapshot) or {})["quantity"])
+
+    import core.engine.live.timing as timing
+    fake_now = datetime(2026, 11, 27, 14, 35, 0)
+    monkeypatch.setattr(timing, "now_shanghai", lambda: fake_now)
+
+    class PopupStub(FakeTdxDispatcher):
+        def place_order(self, order, price_type=None):
+            self.placed.append(order)
+            self.last_submit_state = "pending_send"
+            self.last_pending_detail = {
+                "code": "000333", "direction": "buy", "volume": int(order.quantity),
+                "price": float(order.price), "sent_at": fake_now.isoformat(),
+                "window_ready": True, "auto_send": False, "clicked": False,
+                "reason": "已推送「交易信号」窗口，等待人工点『发送』",
+            }
+            return None
+
+    fake = PopupStub(qty=qty, fill_price=0.0)
+    import core.chan.chan_execution_service as exec_svc
+    monkeypatch.setattr(exec_svc, "make_dispatcher", lambda *a, **k: fake)
+
+    from core.chan.chan_execution_service import execute_sheet
+    result = execute_sheet(sheet["id"], db, engine="tdx_tq", mode="live")
+    assert result["ok"] is True and result["status"] == "pending_send", result
+    row = db.get(ChanOrderSheet, sheet["id"])
+    assert row.status == "pending_send" and row.submitted_at is None
+    snap_after = json.loads(row.snapshot) or {}
+    assert snap_after["popup"]["price"] == pytest.approx(result["price"])
+    # 成交价口径必须落档：基准价来源/加价档位/追价次数/放弃时点
+    cal = snap_after.get("fill_caliber") or {}
+    assert cal.get("basis_price") and cal.get("tick_offset") == 1
+    assert cal.get("requote_max_attempts") == 2 and cal.get("give_up_at") == "14:50"
+    assert cal.get("basis_source") in ("bar_1430_close", "signal_price_fallback",
+                                       "entry_price_fallback")
+    # 未点发送：守护不得把它当 submitted/filled
+    from core.chan.chan_order_worker import process_pending_send
+    fake.pending_row_state_of = lambda *a, **k: "pending"
+    action = process_pending_send(db, row, fake, now=fake_now)
+    assert action == "waiting_manual_send"
+    assert db.get(ChanOrderSheet, sheet["id"]).status == "pending_send"
+
+
 def test_execute_price_resolution_for_minute_level_orders():
     """显式价 > 判定时信号价 > 计划入场价；桥通道无价保持市价；TDX/THS 无价拒绝。
 

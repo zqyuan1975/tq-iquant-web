@@ -17,16 +17,23 @@ from core.engine.event import OrderEvent, TradeType, SignalType
 from . import chan_broker
 from . import chan_engine_probe as probe
 from .chan_broker import ENGINES as ALLOWED_ENGINES
+from .chan_codes import norm_code
 
 
 #: 缠论引擎键 → 平台通道名（唯一定义在 chan_broker.ENGINES，此处沿用旧名兼容）。
 VALID_TRANSITIONS = {
     "draft": {"approved", "rejected", "canceled"},
-    "approved": {"submitted", "canceled"},
+    "approved": {"submitted", "canceled", "pending_send"},
+    # pending_send：弹窗填单已推送、等人工点『发送』（2026-12-01 缠论实盘）。
+    #   人工点了 → submitted（守护线程认领）；14:50 放弃 → 撤残留行后 canceled；
+    #   行已消失且柜台无此单 → 可重建（重新推送）或 canceled。
+    "pending_send": {"submitted", "canceled", "rejected"},
     # rejected：柜台废单（57）/ THS 执行器 rejected 回执（chan_order_worker 自动收敛）
     # frozen：14:50 窗口收口后仍在途的买单（收盘后冻结为「窗口外待次日处理」，
     #         不再追价；由 chan_order_worker.sweep_buy_window 收敛，人工次日处理）
-    "submitted": {"filled", "canceled", "rejected", "frozen"},
+    # submitted → pending_send：追价重下时旧单已撤、新单只推到「交易信号」窗口
+    #   等人工点『发送』（弹窗填单口径，2026-12-01），不能继续按在途算。
+    "submitted": {"filled", "canceled", "rejected", "frozen", "pending_send"},
     "frozen": set(),
 }
 
@@ -279,7 +286,7 @@ def create_sheet(db, payload: Dict[str, Any]) -> Dict[str, Any]:
             hit = None
         if hit is not None:
             return {"ok": False,
-                    "error": (f"{str(payload.get('code')).zfill(6)} 在人工利空阻断名单内："
+                    "error": (f"{norm_code(payload.get('code'))} 在人工利空阻断名单内："
                               f"{hit.get('reason')}（有效期：{hit.get('until_date') or '手动解除'}）"),
                     "detail": {"blacklist": {"code": hit.get("code"),
                                              "reason": hit.get("reason"),
@@ -300,10 +307,10 @@ def create_sheet(db, payload: Dict[str, Any]) -> Dict[str, Any]:
             try:
                 chan_audit.record(
                     db, chan_audit.ACTION_RISK_BLOCK, chan_audit.TARGET_SHEET, 0,
-                    label=str(payload["code"]).zfill(6),
+                    label=norm_code(payload["code"]),
                     operator=str(payload.get("source") or "engine"),
                     reason="；".join(risk_gate.get("reasons") or [])[:500],
-                    detail={"code": str(payload["code"]).zfill(6),
+                    detail={"code": norm_code(payload["code"]),
                             "day": risk_gate.get("day"),
                             "reasons": risk_gate.get("reasons"),
                             "thresholds": risk_gate.get("thresholds"),
@@ -313,7 +320,7 @@ def create_sheet(db, payload: Dict[str, Any]) -> Dict[str, Any]:
             except Exception:  # noqa: BLE001 审计失败不回滚拦截语义
                 db.rollback()
             return {"ok": False,
-                    "error": (f"{str(payload['code']).zfill(6)} 命中妖股/暴雷判据，"
+                    "error": (f"{norm_code(payload['code'])} 命中妖股/暴雷判据，"
                               f"拒绝建单：{'；'.join(risk_gate.get('reasons') or [])}"),
                     "detail": {"risk_gate": {k: risk_gate.get(k) for k in
                                              ("code", "day", "reasons", "thresholds", "error")}}}
@@ -392,6 +399,14 @@ def _supports_price_type(dispatcher) -> bool:
 #: 必须显式给价的通道：TDX 下单框结构上必须有价（price<=0 直接拒单），
 #: THS 的 place_order 也按委托价填单。桥通道支持市价（price_type=market）。
 _PRICE_REQUIRED_ENGINES = frozenset({"tdx_tq", "ths_ui"})
+
+#: 基准价来源 → 下单记录里的 price_source（复盘时能看出「这一单挂的是哪根价」）
+_PRICE_SOURCE_OF = {
+    "bar_1430_close": "bar_1430",
+    "signal_price_fallback": "signal",
+    "entry_price_fallback": "entry",
+    "explicit": "explicit",
+}
 
 
 def _round_to_tick(price: float, code: str) -> float:
@@ -513,14 +528,19 @@ def execute_sheet(sheet_id: int, db, engine: Optional[str] = None,
             return {"ok": False, "error": busy.message, "rule": busy.rule,
                     "detail": busy.payload}
     try:
-        # 分钟级执行的下单价（判定通过后立刻挂单，不再等下一根 30 分钟）：
-        # 显式价 > snapshot.signal_price（判定当时的价）> 计划入场价。放在互斥闸
-        # 之后：先回答「这个通道现在能不能动」，再回答「挂什么价」。
+        # 分钟级执行的下单价：tdx/ths 的基准价（14:30 收线根）必须由真实通道取，
+        # 因此这里只透传人工显式价，其余在建连后按「14:31–14:50 成交价口径」
+        # 统一算出（基准价 + ±1 tick + 涨跌停/笼子夹取），并留痕到 snapshot。
+        if eng in _PRICE_REQUIRED_ENGINES:
+            explicit = None
+            try:
+                if price is not None and float(price) > 0:
+                    explicit = round(float(price), 3)
+            except (TypeError, ValueError):
+                explicit = None
+            return _execute_reserved(db, r, code, eng, mode, explicit, qty, snap,
+                                     price_source="explicit" if explicit else "")
         price, price_source = _resolve_price(eng, code, price, snap)
-        if price_source == "missing":
-            return {"ok": False,
-                    "error": ("命令单缺少可执行价格（signal_price / 计划入场价均缺失）："
-                              "%s 通道必须显式限价，拒绝下单（fail-closed）" % eng)}
         return _execute_reserved(db, r, code, eng, mode, price, qty, snap,
                                  price_source=price_source)
     finally:
@@ -600,15 +620,41 @@ def _execute_reserved(db, r, code: str, eng: str, mode: str,
             return {"ok": False, "rule": trad.get("kind") or "not_tradable",
                     "error": msg}
 
+        # ---- 14:31–14:50 成交价口径（2026-12-01 定稿）----
+        # 基准价 = 14:30 那根 30 分钟 bar 收盘（等价 14:31 首分钟开盘）；
+        # 买 +1 tick / 卖 −1 tick；受当日涨跌停与连续竞价价格笼子夹取。
+        # 取不到基准价 → fail-closed 拒单（绝不按 0 价或猜价报出去）。
+        caliber = None
+        direction = "buy" if str(r.signal_type or "").upper() in ("OPEN", "ADD") else "sell"
+        if eng in _PRICE_REQUIRED_ENGINES:
+            from . import chan_fill_price
+            caliber = chan_fill_price.resolve(
+                eng, code, direction, snap, explicit=price,
+                dispatcher=dispatcher)   # 基准价一律取「执行当日」14:30 收线根
+            if not caliber.get("ok"):
+                return {"ok": False, "rule": "fill_price_unavailable",
+                        "error": caliber.get("reason") or "成交价口径定价失败",
+                        "detail": {"fill_caliber": caliber}}
+            price = caliber["price"]
+            price_source = _PRICE_SOURCE_OF.get(caliber.get("basis_source"), "caliber")
+
         order = OrderEvent(
             strategy_id=900001, portfolio_id=0, stock_code=code,
-            trade_type=TradeType.BUY if r.signal_type in ("OPEN", "ADD") else TradeType.SELL,
-            signal_type=SignalType.OPEN if r.signal_type in ("OPEN", "ADD") else SignalType.CLOSE,
+            trade_type=TradeType.BUY if direction == "buy" else TradeType.SELL,
+            signal_type=SignalType.OPEN if direction == "buy" else SignalType.CLOSE,
             quantity=qty, price=Decimal(str(price)) if price else None,
             bar_time=datetime.now(), signal_name=r.signal_name,
         )
         result = dispatcher.place_order(order, price_type="limit" if price else "market") \
             if _supports_price_type(dispatcher) else dispatcher.place_order(order)
+        # 弹窗填单（缠论实盘）：委托行已推到「交易信号」窗口、等人工点『发送』。
+        # 这不是「已提交柜台」，必须落到 pending_send 等守护认领；窗口不可用/
+        # 自动点发送失败同样带原因回到这里，不静默当成功。
+        if str(getattr(dispatcher, "last_submit_state", "") or "") == "pending_send":
+            return _record_pending_send(
+                db, r, eng, mode, code, direction, qty, price, price_source,
+                snap, acct, dict(getattr(dispatcher, "last_pending_detail", {}) or {}),
+                caliber)
         if not _transition(r, "submitted"):
             return {"ok": False, "error": f"状态 {r.status} 不可提交"}
         r.engine = eng
@@ -631,6 +677,10 @@ def _execute_reserved(db, r, code: str, eng: str, mode: str,
         # 复盘可查「这一单挂的是判定价还是人工价」。
         snap["execution_price"] = float(price) if price else None
         snap["price_source"] = price_source
+        # 成交价口径全量留痕（基准价来源/加价档位/追价上限/放弃时点/夹取明细），
+        # 事后核对「这一单为什么挂这个价」只看这一个字段即可。
+        if caliber:
+            snap["fill_caliber"] = caliber
         if price:
             snap["last_order_price"] = float(price)
         # 账户指纹：守护据此发现「提交后账户被换掉」，杜绝跨账户串单
@@ -641,6 +691,21 @@ def _execute_reserved(db, r, code: str, eng: str, mode: str,
         r.snapshot = json.dumps(snap, ensure_ascii=False)
         r.submitted_at = datetime.utcnow()
         db.commit()
+        # 成交价口径事件（2026-12-01）：基准价来源/加价档位/追价次数/放弃时点
+        # 逐单落事件，事后只看事件流也能还原「为什么挂这个价」。
+        if caliber:
+            try:
+                from . import chan_audit
+                chan_audit.record(
+                    db, action=chan_audit.ACTION_FILL_CALIBER,
+                    target_type=chan_audit.TARGET_SHEET, target_id=int(r.id),
+                    label=f"{code} {r.signal_name} {r.signal_type}",
+                    operator="chan_execution", reason=chan_fill_price.describe(caliber),
+                    detail={"engine": eng, "mode": mode, "price": price,
+                            "price_source": price_source,
+                            "fill_caliber": caliber})
+            except Exception:  # noqa: BLE001  审计失败不影响执行
+                pass
         # 启动生命周期守护（成交回填 / 超时撤单 / 追价重下；daemon、幂等）
         from .chan_order_worker import ensure_started
         ensure_started()
@@ -663,6 +728,266 @@ def _execute_reserved(db, r, code: str, eng: str, mode: str,
 
 _MUTEX_NOTE_TAG = "交易互斥拦截"
 _PREFLIGHT_NOTE_TAG = "执行前校验拦截"
+
+
+def _record_pending_send(db, r, eng: str, mode: str, code: str, direction: str,
+                         qty: int, price: Optional[float], price_source: str,
+                         snap: Dict[str, Any], acct: Dict[str, Any],
+                         popup: Dict[str, Any], caliber: Optional[dict]) -> Dict[str, Any]:
+    """落「弹窗已填单、等人工点发送」状态（approved → pending_send）。
+
+    **不是**成交、**不是**柜台在途：订单行仍在客户端「交易信号」窗口，只有人
+    点了『发送』才真正报柜台。这里必须保留完整口径 + 窗口原因，供人工核对与
+    重试；14:50 前未发送由守护撤掉残留行，绝不静默当成功。
+    """
+    from . import chan_audit
+
+    if not _transition(r, "pending_send"):
+        return {"ok": False, "error": f"状态 {r.status} 不可进入待发送"}
+    r.engine = eng
+    snap = dict(snap or {})
+    snap["execution_mode"] = str(mode)
+    snap["execution_price"] = float(price) if price else None
+    snap["price_source"] = price_source
+    if caliber:
+        snap["fill_caliber"] = caliber
+    if price:
+        snap["last_order_price"] = float(price)
+    if acct:
+        snap["account_key"] = acct.get("key")
+        snap["account_label"] = acct.get("label")
+        snap["account_source"] = acct.get("source")
+    snap["popup"] = dict(popup or {})
+    snap["popup_state"] = "pending_send"
+    r.snapshot = json.dumps(snap, ensure_ascii=False)
+    note = "通达信弹窗已填单：等待人工点『发送』（%s）" % (
+        (popup or {}).get("reason") or "代码/价格/数量已填好")
+    r.note = f"{note}｜{r.note}" if r.note else note
+    try:
+        chan_audit.record(
+            db, action=chan_audit.ACTION_POPUP_PUSH,
+            target_type=chan_audit.TARGET_SHEET, target_id=int(r.id),
+            label=f"{code} {r.signal_name} {r.signal_type}",
+            operator="chan_execution", reason=note,
+            detail={"engine": eng, "mode": mode, "direction": direction,
+                    "quantity": qty, "price": price,
+                    "price_source": price_source, "popup": popup,
+                    "fill_caliber": caliber})
+    except Exception:  # noqa: BLE001  审计失败不得改变状态
+        pass
+    db.commit()
+    return {"ok": True, "status": "pending_send", "engine": eng,
+            "price": price, "quantity": qty, "popup": popup,
+            "fill_caliber": caliber,
+            "message": "已在通达信「交易信号」窗口填好本单，请人工点『发送』"}
+
+
+def retry_pending_send(sheet_id: int, db, dispatcher=None,
+                       auto_send: Optional[bool] = None) -> Dict[str, Any]:
+    """重试一张 pending_send 单：先看行在不在，再决定认领 / 补点 / 重新推送。
+
+    口径（安全优先，宁可停下等人也不重复报单）：
+      1. 行已消失 → 柜台查到本单 → submitted（人已点过『发送』）；
+      2. 行已消失 → 柜台查无此单 → 仍可重试时**重新推送一次**（旧行已不在，
+         不会残留两行）；已过放弃时点 → canceled；
+      3. 行仍在待发送 → auto_send 打开才补点『发送』，否则如实回报「等人工」；
+      4. 行状态不可判（窗口缺失/遮挡/OCR 不可读）→ 回报原因，不改状态。
+    """
+    from core.models import ChanOrderSheet
+    from . import chan_audit, chan_fill_price
+
+    r = db.get(ChanOrderSheet, sheet_id)
+    if r is None:
+        return {"ok": False, "error": f"命令单 #{sheet_id} 不存在"}
+    if str(r.status or "") != "pending_send":
+        return {"ok": False, "error": f"状态 {r.status} 不是待发送（pending_send），无需重试"}
+    try:
+        snap = json.loads(r.snapshot) if r.snapshot else {}
+    except (ValueError, TypeError):
+        snap = {}
+    popup = dict(snap.get("popup") or {})
+    if not popup:
+        return {"ok": False, "error": "命令单缺少弹窗明细，无法重试（请人工核对柜台）"}
+
+    eng = str(r.engine or "") or "tdx_tq"
+    mode = str(snap.get("execution_mode") or "live")
+    try:
+        d = dispatcher or make_dispatcher(eng, mode=mode, session_id=0)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "error": f"通道不可用，无法重试：{exc}"}
+
+    sent_at = None
+    raw = str(popup.get("sent_at") or "")
+    if raw:
+        try:
+            sent_at = datetime.fromisoformat(raw)
+        except ValueError:
+            sent_at = None
+    state = None
+    fn = getattr(d, "pending_row_state_of", None)
+    if callable(fn):
+        state = fn(popup.get("code"), popup.get("direction"),
+                   int(popup.get("volume") or 0), float(popup.get("price") or 0),
+                   sent_at)
+
+    if state == "absent":
+        ref = ""
+        find = getattr(d, "find_submitted_ref", None)
+        if callable(find):
+            try:
+                ref = str(find(popup) or "")
+            except Exception:  # noqa: BLE001
+                ref = ""
+        if ref:
+            if not _transition(r, "submitted"):
+                return {"ok": False, "error": f"状态 {r.status} 不可提交"}
+            r.order_ref = ref
+            r.submitted_at = datetime.utcnow()
+            snap["popup_state"] = "sent"
+            r.snapshot = json.dumps(snap, ensure_ascii=False)
+            db.commit()
+            return {"ok": True, "status": "submitted", "order_ref": ref,
+                    "message": "人工已点『发送』，柜台委托已认领"}
+        cfg = chan_fill_price.config()
+        hm = (datetime.now().hour, datetime.now().minute)
+        give_up = _parse_hm(cfg.get("give_up_at"), (14, 50))
+        if hm >= give_up:
+            if _transition(r, "canceled"):
+                snap["popup_state"] = "canceled_after_give_up"
+                r.snapshot = json.dumps(snap, ensure_ascii=False)
+                _note_pending(db, r, "待发送行已消失且柜台无此单（已过放弃时点），收敛 canceled")
+                db.commit()
+                return {"ok": True, "status": "canceled",
+                        "message": "已过 14:50 放弃时点，本单不重推、次日重评"}
+            return {"ok": False, "error": f"状态 {r.status} 不可撤销"}
+        # 旧行已不在、柜台也无此单 → 重新推送一次（不会残留两行）
+        return _repush_pending(db, r, d, eng, mode, snap, popup)
+
+    if state == "pending":
+        allow = bool(getattr(d, "_auto_confirm_dialog", False)) if auto_send is None \
+            else bool(auto_send)
+        if not allow:
+            return {"ok": False, "status": "pending_send", "state": "pending",
+                    "error": "行仍在「交易信号」窗口待发送：请人工点『发送』，"
+                             "或显式开启自动点发送后重试"}
+        click = getattr(d, "click_pending_popup", None)
+        if not callable(click):
+            return {"ok": False, "error": "该通道不支持自动点发送"}
+        out = click(popup)
+        if not out.get("ok"):
+            _note_pending(db, r, "自动点『发送』未成功：%s" % out.get("detail"))
+            db.commit()
+            return {"ok": False, "status": "pending_send",
+                    "error": out.get("detail") or "自动点『发送』未成功"}
+        ref = str(out.get("ref") or "")
+        if not ref:
+            _note_pending(db, r, "已点『发送』但委托表未认领：%s" % out.get("detail"))
+            db.commit()
+            return {"ok": False, "status": "pending_send",
+                    "error": "已点『发送』但委托表未出现该单，保持待发送等下一轮认领"}
+        if not _transition(r, "submitted"):
+            return {"ok": False, "error": f"状态 {r.status} 不可提交"}
+        r.order_ref = ref
+        r.submitted_at = datetime.utcnow()
+        snap["popup_state"] = "sent"
+        r.snapshot = json.dumps(snap, ensure_ascii=False)
+        db.commit()
+        from .chan_order_worker import ensure_started
+        ensure_started()
+        return {"ok": True, "status": "submitted", "order_ref": ref,
+                "message": "已自动点『发送』并认领柜台委托"}
+
+    reason = ("窗口缺失/被遮挡/OCR 不可读，无法判断本单行状态"
+              if state == "unknown" else "无法读取「交易信号」窗口行状态")
+    _note_pending(db, r, "重试未执行：%s" % reason)
+    db.commit()
+    return {"ok": False, "status": "pending_send", "state": state, "error": reason}
+
+
+def _parse_hm(text, default) -> tuple:
+    try:
+        parts = str(text or "").split(":")
+        return (int(parts[0]), int(parts[1]))
+    except (ValueError, IndexError, TypeError):
+        return default
+
+
+def _note_pending(db, r, msg: str) -> None:
+    """pending_send 的自有备注（同因去重，避免守护每轮刷屏）。"""
+    prefix = "待发送："
+    line = f"{prefix}{msg}"[:400]
+    note = str(r.note or "")
+    if line in note:
+        return
+    r.note = f"{line}｜{note}" if note else line
+
+
+def _repush_pending(db, r, dispatcher, eng: str, mode: str,
+                    snap: Dict[str, Any], popup: Dict[str, Any]) -> Dict[str, Any]:
+    """旧行已消失且柜台无单：重新推送一次弹窗填单（同一张命令单，不新建单）。"""
+    from core.engine.event import OrderEvent, SignalType, TradeType
+    from . import chan_audit
+
+    code = str(r.code)
+    direction = "buy" if str(r.signal_type or "").upper() in ("OPEN", "ADD") else "sell"
+    try:
+        qty = int((snap.get("quantity") or 0))
+        price = float(snap.get("execution_price") or 0) or None
+    except (TypeError, ValueError):
+        return {"ok": False, "error": "命令单缺少数量/价格，无法重新推送"}
+    if qty <= 0:
+        return {"ok": False, "error": "命令单缺少合法数量，无法重新推送"}
+    order = OrderEvent(
+        strategy_id=900001, portfolio_id=0, stock_code=code,
+        trade_type=TradeType.BUY if direction == "buy" else TradeType.SELL,
+        signal_type=SignalType.OPEN if direction == "buy" else SignalType.CLOSE,
+        quantity=qty, price=Decimal(str(price)) if price else None,
+        bar_time=datetime.now(), signal_name=r.signal_name,
+    )
+    try:
+        dispatcher.place_order(order)
+    except Exception as exc:  # noqa: BLE001
+        _note_pending(db, r, "重新推送失败：%s" % exc)
+        db.commit()
+        return {"ok": False, "error": f"重新推送失败：{exc}"}
+    if str(getattr(dispatcher, "last_submit_state", "") or "") != "pending_send":
+        # 通道直接回执成功（受理即报出）：按 submitted 收口，委托号以柜台回查为准
+        if _transition(r, "submitted"):
+            find = getattr(dispatcher, "find_submitted_ref", None)
+            ref = ""
+            if callable(find):
+                try:
+                    ref = str(find(popup) or "")
+                except Exception:  # noqa: BLE001
+                    ref = ""
+            r.order_ref = ref
+            r.submitted_at = datetime.utcnow()
+            snap["popup_state"] = "sent"
+            r.snapshot = json.dumps(snap, ensure_ascii=False)
+            db.commit()
+            return {"ok": True, "status": "submitted",
+                    "message": "重新推送后通道直接受理，已收口 submitted"}
+        return {"ok": False, "error": f"状态 {r.status} 不可提交"}
+    new_popup = dict(getattr(dispatcher, "last_pending_detail", {}) or {})
+    snap["popup"] = new_popup
+    snap["popup_state"] = "pending_send"
+    snap["popup_retries"] = int(snap.get("popup_retries") or 0) + 1
+    r.snapshot = json.dumps(snap, ensure_ascii=False)
+    _note_pending(db, r, "已重新推送弹窗（旧行已消失，第 %s 次）"
+                  % snap["popup_retries"])
+    try:
+        chan_audit.record(
+            db, action=chan_audit.ACTION_POPUP_PUSH,
+            target_type=chan_audit.TARGET_SHEET, target_id=int(r.id),
+            label=f"{code} {r.signal_name} {r.signal_type}",
+            operator="chan_retry", reason="重新推送弹窗填单",
+            detail={"engine": eng, "mode": mode, "retry": snap["popup_retries"],
+                    "popup": new_popup})
+    except Exception:  # noqa: BLE001
+        pass
+    db.commit()
+    return {"ok": True, "status": "pending_send", "popup": new_popup,
+            "message": "已重新推送弹窗，请人工点『发送』"}
 
 
 def _note_preflight_block(db, r, pf: Dict[str, Any]) -> None:

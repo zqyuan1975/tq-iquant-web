@@ -97,6 +97,14 @@ def test_intraday_review_recomputes_and_reports_blocking_reason(dirs, monkeypatc
     assert any(c["bar"] == "14:30" and c["as_of"] == "2026-11-28" for c in calls)
     row = out["rows"][0]
     assert row["source"] == "重算"
+    # 数据下限显式化：不足 60 根的票逐条列出（本例缓存只有 3 根）
+    lim = out["data_limit"]
+    assert lim["daily_min_bars"] == 60 and lim["min30_min_bars"] == 30
+    assert lim["excluded_count"] == 1
+    assert lim["excluded"][0]["code"] == "000001"
+    # 截至复盘日 2026-11-27 只有 1 根（11-27 当天），远低于 60
+    assert lim["excluded"][0]["bars"] == 1 and lim["excluded"][0]["required"] == 60
+    assert lim["excluded"][0]["first_bar"] == "2026-11-27"
     assert row["macd_golden_cross"] is True and row["bottom_fractal"] is False
     assert row["volume_ratio"] == 0.8 and row["volume_pass"] is False
     assert row["blocked_at"] == "底分型未成立"
@@ -108,6 +116,52 @@ def test_intraday_review_recomputes_and_reports_blocking_reason(dirs, monkeypatc
     assert all(x["tradable"] for x in seq[:-1])
     assert seq[0]["reason"] == "底分型未成立"
     assert row["first_signal_bar"] is None
+
+
+def test_pool_views_three_calibers_side_by_side(dirs, monkeypatch):
+    """三套口径并列：报告核心池/补充池（_v1.2）与实盘出池，数字与来源标注正确。"""
+    rv = dirs["review"]
+
+    def _fake_cand(day):
+        return {
+            "candidates": [   # 实盘出池（逐票过闸，无上限）
+                {"code": "000001", "name": "A", "wyckoff_score": 4, "ma_score": 7},
+                {"code": "000002", "name": "B", "wyckoff_score": 3, "ma_score": 6},
+                {"code": "000003", "name": "C", "wyckoff_score": 2, "ma_score": 5},
+                {"code": "000004", "name": "D", "wyckoff_score": 2, "ma_score": 5},
+            ],
+            "gate_failed": [
+                {"code": "000005", "name": "E", "wyckoff_score": 1, "ma_score": 6},  # 半达标
+                {"code": "000006", "name": "F", "wyckoff_score": 0, "ma_score": 0},  # 都不达标
+            ],
+            "error": None,
+        }
+
+    monkeypatch.setattr(rv, "candidates_of", _fake_cand)
+    monkeypatch.setattr(rv, "live_cap", lambda: 0)   # 本用例验三池口径，容量下限单独测
+    out = rv.pool_views("20261127")
+    assert out["live_pool"]["count"] == 4 and out["live_pool"]["trades"] is True
+    assert out["report_core"]["count"] == 3 and out["report_core"]["trades"] is False
+    assert out["report_core"]["codes"] == ["000001", "000002", "000003"]
+    # passed=4 > 3 → 补充池=达标溢出 passed[3:]，不是半达标补位
+    assert out["report_backup"]["kind"] == "达标溢出"
+    assert out["report_backup"]["codes"] == ["000004"]
+    assert out["report_backup"]["trades"] is False
+    assert out["v12"]["sha256_prefix"] == "8f6dec37d263c766"
+
+    # 核心池不足 3 只 → 半达标补位（仅 wy>=2 或 ma>=5），不达标者两池都不进
+    def _few(day):
+        return {"candidates": [{"code": "000001", "wyckoff_score": 2, "ma_score": 5}],
+                "gate_failed": [
+                    {"code": "000005", "wyckoff_score": 1, "ma_score": 6},
+                    {"code": "000006", "wyckoff_score": 0, "ma_score": 0}],
+                "error": None}
+
+    monkeypatch.setattr(rv, "candidates_of", _few)
+    out2 = rv.pool_views("20261127")
+    assert out2["report_core"]["count"] == 1
+    assert out2["report_backup"]["kind"] == "半达标补位"
+    assert out2["report_backup"]["codes"] == ["000005"]
 
 
 def test_intraday_review_prefers_recorded_judgment(dirs, monkeypatch):
@@ -130,3 +184,96 @@ def test_intraday_review_prefers_recorded_judgment(dirs, monkeypatch):
     # 14:30 走记录、不再重算；其余 bar 无记录，按同一判据补算
     assert not any(c["bar"] == "14:30" for c in calls)
     assert "未建单" in (row["blocked_at"] or "")
+
+
+def _pool_cand(codes_scores):
+    return {"candidates": [{"code": c, "name": c, "wyckoff_score": wy, "ma_score": ma}
+                           for c, wy, ma in codes_scores],
+            "gate_failed": [], "error": None}
+
+
+def test_live_pool_capacity_default3_truncates_and_report_unaffected(monkeypatch):
+    """默认上限 3：实盘出池截到 3 只并披露被截代码；报告两池按原包 top_n=3 不受影响。"""
+    from core.chan import chan_review_service as rv
+
+    monkeypatch.setattr(rv, "candidates_of", lambda day: _pool_cand([
+        ("000001", 4, 7), ("000002", 3, 6), ("000003", 2, 5), ("000004", 2, 5)]))
+    monkeypatch.setattr(rv, "live_cap", lambda: 3)
+    out = rv.pool_views("20261127")
+
+    assert out["max_live_codes"] == 3
+    assert out["truncated"] is True and out["dropped_count"] == 1
+    assert out["dropped_codes"] == ["000004"]
+    assert out["live_pool"]["codes"] == ["000001", "000002", "000003"]
+    assert out["live_pool"]["dropped_codes"] == ["000004"]
+    # 报告口径独立：核心池仍 top_n=3，补充池仍是达标溢出（含被实盘截掉的 000004）
+    assert out["report_core"]["codes"] == ["000001", "000002", "000003"]
+    assert out["report_backup"]["codes"] == ["000004"]
+
+
+def test_live_pool_capacity_zero_means_unlimited(monkeypatch):
+    from core.chan import chan_review_service as rv
+
+    monkeypatch.setattr(rv, "candidates_of", lambda day: _pool_cand([
+        ("000001", 4, 7), ("000002", 3, 6), ("000003", 2, 5), ("000004", 2, 5)]))
+    monkeypatch.setattr(rv, "live_cap", lambda: 0)
+    out = rv.pool_views("20261127")
+
+    assert out["max_live_codes"] == 0
+    assert out["truncated"] is False and out["dropped_count"] == 0
+    assert out["live_pool"]["count"] == 4
+
+
+def test_live_pool_tie_breaks_by_wyckoff(monkeypatch):
+    """总分相同看威科夫：A15 > C11(wy4) > B11(wy3) > D9，截 3 只丢 D。"""
+    from core.chan import chan_review_service as rv
+
+    monkeypatch.setattr(rv, "candidates_of", lambda day: _pool_cand([
+        ("000003", 2, 5), ("000002", 3, 5), ("000004", 4, 3), ("000001", 4, 7)]))
+    monkeypatch.setattr(rv, "live_cap", lambda: 3)
+    out = rv.pool_views("20261127")
+    assert out["live_pool"]["codes"] == ["000001", "000004", "000002"]
+    assert out["dropped_codes"] == ["000003"]
+
+
+def test_truncate_live_is_shared_by_scheduler(monkeypatch):
+    """调度器候选池与三池卡用同一截断函数（默认 3）。"""
+    from core.chan import chan_review_service as rv
+
+    monkeypatch.setattr(rv, "live_cap", lambda: 2)
+    live = rv.truncate_live([{"code": "000001", "wyckoff_score": 2, "ma_score": 5},
+                             {"code": "000002", "wyckoff_score": 4, "ma_score": 5},
+                             {"code": "000003", "wyckoff_score": 3, "ma_score": 5}])
+    assert [x["code"] for x in live["items"]] == ["000002", "000003"]
+    assert live["dropped_codes"] == ["000001"] and live["max_live_codes"] == 2
+
+
+def test_auto_build_sheets_cannot_bypass_live_cap(monkeypatch):
+    """建单链最后一道闸：传入 5 只也只建上限内的单。"""
+    import types
+    from datetime import datetime
+
+    from core.chan import chan_execution_service as ex
+    from core.chan import chan_review_service as rv
+    from core.chan import chan_scheduler as sched
+
+    monkeypatch.setattr(rv, "live_cap", lambda: 3)
+    monkeypatch.setattr(sched, "_has_open_sheet_today", lambda db, code, day: False)
+    monkeypatch.setattr(sched, "_tradability", lambda code, day, name=None: {"known": False})
+    created = []
+
+    def _create(db, payload):
+        created.append(payload["code"])
+        return {"id": len(created), "ok": True, "signal_name": payload["signal_name"],
+                "signal_type": payload["signal_type"], "status": "draft",
+                "snapshot": {"quantity": 100}}
+
+    monkeypatch.setattr(ex, "create_sheet", _create)
+    sched.state["errors"] = []
+    triggered = [{"code": f"00000{i}", "wyckoff_score": 6 - i, "ma_score": 5,
+                  "entry_price": 10.0, "stop_loss": 9.0, "buy_signal": "一买"}
+                 for i in range(1, 6)]
+    out = sched.auto_build_sheets(types.SimpleNamespace(commit=lambda: None),
+                                  triggered, datetime(2026, 12, 1, 14, 31))
+    assert len(created) == 3 and len(out) == 3
+    assert created == ["000001", "000002", "000003"]

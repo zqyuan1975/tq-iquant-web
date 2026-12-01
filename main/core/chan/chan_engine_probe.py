@@ -392,6 +392,19 @@ def _block(rule: str, error: str, detail: Dict[str, Any]) -> Dict[str, Any]:
     return {"ok": False, "rule": rule, "error": error, "detail": detail}
 
 
+def _scope_suffix(account: Optional[Dict[str, Any]]) -> str:
+    """账户归属后缀：只用三态判定，不再按 source/shared 旁路判断。
+
+    same → 与平台同一账户；different → 账户已隔离；unknown → 无法判定是否共用。
+    """
+    state = ((account or {}).get("platform_scope") or {}).get("state")
+    if state == "same":
+        return "（与平台同一账户）"
+    if state == "different":
+        return "（账户已隔离）"
+    return "（是否与平台共用无法判定）"
+
+
 def account_gate(engine: str, mode: str = "live",
                  account: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """账户锁定闸（不建连、不查柜台）：解析失败/为空/未锁定 → 一律拒绝。
@@ -461,7 +474,7 @@ def preflight(engine: str, mode: str, code: str, signal_type: str, quantity: int
             acct = {}
     acct_text = "账户 %s%s" % (
         (acct or {}).get("label") or "未知",
-        "（与平台共用）" if (acct or {}).get("shared_with_platform") else "（缠论专属）")
+        _scope_suffix(acct))
     detail: Dict[str, Any] = {"engine": None, "positions": None, "position": None,
                               "account": acct}
 
@@ -547,9 +560,20 @@ def _bindings(mode: str) -> Dict[str, Dict[str, Any]]:
         try:
             out[eng] = binding(eng, mode)
         except Exception as exc:  # noqa: BLE001
-            out[eng] = {"engine": eng, "label": "未知（%s）" % exc,
-                        "source": "unknown", "shared_with_platform": None,
-                        "key": None}
+            out[eng] = {
+                "engine": eng, "label": "未知（%s）" % exc,
+                "source": "unknown", "shared_with_platform": None,
+                "platform_scope": {
+                    "state": "unknown", "label": "无法判定是否共用",
+                    "shared": None, "platform_field": None, "chan_field": None,
+                    "platform_configured": None, "chan_configured": None,
+                    "platform_value": "", "chan_value": "",
+                    "basis": "账户解析失败：%s（无法确认与平台是否同一账户）" % exc,
+                    "consequence": "判定依据不足：交易互斥只防同时下单，"
+                                   "不隔离资金与持仓",
+                },
+                "locked": False,
+                "key": None}
     return out
 
 

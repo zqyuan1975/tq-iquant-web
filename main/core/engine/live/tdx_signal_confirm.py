@@ -436,6 +436,26 @@ class Row:
                     )
         return None
 
+    @property
+    def cancel(self) -> Optional[Cell]:
+        """本行『取消』按钮单元格（OCR 常把「取」「消」拆成两格）。"""
+        ws = sorted(self.cells, key=lambda c: c.x)
+        for i, w in enumerate(ws):
+            t = w.text.replace(" ", "")
+            if "取消" in t:
+                return w
+            if t == "取" and i + 1 < len(ws):
+                nxt = ws[i + 1]
+                nt = nxt.text.replace(" ", "")
+                if nt.startswith("消") and nxt.x - w.right <= 4 and \
+                        abs(nxt.cy - w.cy) <= 3:
+                    return Cell(
+                        text="取消", x=w.x, y=min(w.y, nxt.y),
+                        w=max(nxt.right, w.right) - w.x,
+                        h=max(w.h, nxt.h),
+                    )
+        return None
+
 
 @dataclass
 class ConfirmOutcome:
@@ -444,6 +464,15 @@ class ConfirmOutcome:
     clicks: int = 0
     method: str = ""
     stale: int = 0
+
+
+@dataclass
+class CancelOutcome:
+    """撤掉「交易信号」窗口里一行未发送委托的结果（只按唯一命中点击）。"""
+
+    ok: bool
+    detail: str
+    clicks: int = 0
 
 
 class _WindowEnumProc:
@@ -1086,6 +1115,78 @@ class TdxSignalConfirmer:
         with _dpi_ctx():   # 窗口坐标与鼠标坐标统一到物理像素（见 _dpi_ctx）
             return self._confirm_impl(spec, is_submitted, deadline, on_clicked,
                                       baseline)
+
+    # ---- 弹窗填单（人工点发送）配套：只读探测 / 取消残留行 ----
+
+    def probe_window(self) -> Optional[WindowRef]:
+        """只读探测「交易信号」窗口（不截图、不点击）；不存在返回 None。"""
+        try:
+            return self._pick_window()
+        except Exception:  # noqa: BLE001
+            return None
+
+    def force_show(self, window: WindowRef) -> None:
+        """把窗口提出来（仅 SetWindowPos，不动尺寸/焦点）；失败抛原异常。"""
+        self._force_show(window)
+
+    def cancel(self, spec: SignalSpec,
+               baseline: Optional[Sequence[tuple]] = None) -> CancelOutcome:
+        """撤掉本单在「交易信号」窗口里的未发送行（14:50 放弃时点）。
+
+        只在「代码+方向+数量+价格+行时间」**唯一**命中、且该行仍为待发送
+        （未显示「已发送」）时点击该行『取消』；命中不了/多候选/点不到一律
+        返回失败原因，绝不对坐标做猜测（误撤他人委托比留一行更危险）。
+        """
+        with _dpi_ctx():
+            return self._cancel_impl(spec, baseline)
+
+    def _cancel_impl(self, spec: SignalSpec,
+                     baseline: Optional[Sequence[tuple]] = None) -> CancelOutcome:
+        if not spec.code6 or int(spec.volume or 0) <= 0 or not spec.price:
+            return CancelOutcome(False, "待发送明细不完整，无法唯一匹配取消（需人工核对）")
+        window = self._pick_window()
+        if window is None:
+            return CancelOutcome(False, "未找到「交易信号」窗口，无法撤掉待发送行（需人工核对）")
+        deadline = time.time() + min(6.0, self.timeout)
+        detail = "未匹配到本单的待发送行"
+        while time.time() < deadline:
+            rows = self._read_rows(window)
+            if not rows:
+                detail = "「交易信号」窗口截图/OCR 无有效文本（渲染未完成或被遮挡）"
+                time.sleep(0.4)
+                continue
+            hit = _match_row(rows, spec, baseline=baseline,
+                             allow_price_missing=False)
+            if hit is None:
+                time.sleep(0.4)
+                continue
+            if hit.sent:
+                return CancelOutcome(
+                    False, "该行已显示「已发送」，不按待发送行取消（请核对柜台委托）")
+            cell = hit.cancel
+            if cell is None:
+                return CancelOutcome(
+                    False, "行内未读出『取消』按钮（OCR 不可读），未点击（请人工取消）")
+            sx = window.rect[0] + cell.cx
+            sy = window.rect[1] + cell.cy
+            method = self._click(window, sx, sy, hit)
+            if method == "busy":
+                detail = "UI 互斥锁被其它通道占用，本轮未点击"
+                time.sleep(0.3)
+                continue
+            if not method:
+                return CancelOutcome(
+                    False, "目标窗口无法置顶或『取消』按钮被其它窗口遮挡，未点击")
+            time.sleep(0.6)
+            rows2 = self._read_rows(window)
+            if _match_row(rows2, spec, baseline=baseline,
+                          allow_price_missing=False) is None:
+                logger.info("tdx 交易信号：已取消待发送行 %s %s x%s @%s",
+                            spec.direction, spec.code6, spec.volume, spec.price)
+                return CancelOutcome(True, "已点击『取消』，该待发送行已消失", 1)
+            return CancelOutcome(
+                False, "已点击『取消』但该行仍在，请人工在客户端取消", 1)
+        return CancelOutcome(False, detail)
 
     def _confirm_impl(self, spec: SignalSpec,
                       is_submitted: Optional[Callable[[], bool]] = None,
