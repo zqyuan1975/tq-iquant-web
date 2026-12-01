@@ -83,12 +83,29 @@ async def test_api_health_returns_same_json_even_for_browser_accept():
 
 @pytest.mark.anyio
 async def test_unknown_api_path_still_returns_json_404():
-    """未知 /api 路径必须保持 JSON 404，不能被 SPA 回退劫持。"""
+    """未知 /api 路径必须返回统一 JSON 404 envelope，不能被 SPA 回退劫持。
+
+    当前契约（``core/main.py`` 的 ``/api/{path:path}`` 兜底，与请求方法无关）：
+    ``{"code": 404, "message": "接口不存在：<path>", "data": null}``。
+    不再是 FastAPI 默认的 ``{"detail": "Not Found"}``；GET/POST/DELETE 与嵌套路径
+    都要走同一 envelope（POST 以前会被 StaticFiles 判成 405）。
+    """
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        resp = await client.get("/api/definitely-not-a-route-xyz")
-        assert resp.status_code == 404
-        assert resp.json() == {"detail": "Not Found"}
+        cases = [
+            ("GET", "/api/definitely-not-a-route-xyz"),
+            ("POST", "/api/definitely-not-a-route-xyz"),
+            ("DELETE", "/api/nested/unknown/path/xyz"),
+        ]
+        for method, url in cases:
+            resp = await client.request(method, url)
+            assert resp.status_code == 404, (method, url)
+            assert "application/json" in resp.headers.get("content-type", ""), (method, url)
+            body = resp.json()
+            assert body["code"] == 404, (method, url, body)
+            assert str(body["message"]).startswith("接口不存在"), (method, url, body)
+            assert url in str(body["message"]), (method, url, body)
+            assert body["data"] is None, (method, url, body)
 
 
 @pytest.mark.anyio
