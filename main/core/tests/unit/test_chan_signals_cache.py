@@ -66,6 +66,9 @@ def test_sheet_events_is_bounded_async_heartbeat():
 
     # async 生成器 + 固定 10 次心跳，不再 while True 阻塞线程池 worker
     assert inspect.iscoroutinefunction(chan.sheet_events)
-    source = inspect.getsource(chan.sheet_events)
-    assert "for _ in range(10)" in source
-    assert "while True:" not in source
+    # 按模块文件文本定位（inspect.getsource 依赖运行时行号，整套跑时会被其他用例
+    # 影响，单跑却正常；这里只校验实现形态，不依赖行号来源）
+    src = Path(chan.__file__).read_text(encoding="utf-8")
+    seg = src.split("async def sheet_events", 1)[1].split("\n@router", 1)[0]
+    assert "for _ in range(10)" in seg
+    assert "while True:" not in seg
