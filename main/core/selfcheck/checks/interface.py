@@ -152,9 +152,17 @@ def load_backend_app():
 # ----------------------------------------------------------------------
 
 def _string_at(text: str, start: int) -> Optional[Tuple[str, int]]:
-    """从 ``start`` 起找最近的字符串字面量，返回 (内容, 结束下标)。"""
+    """从 ``start`` 起找最近的「路径型」字符串字面量，返回 (内容, 结束下标)。
+
+    只认 ``/`` 开头的字面量：泛型实参里也会出现字符串（``Omit<T, 'bucket'>``），
+    那不是 URL，必须跳过继续找，否则 ``/live/sessions/{id}/pre-open-stats``
+    这类调用会被误判成「没有字符串参数」。
+    泛型实参里带分号是常见写法（``api.post<ApiResponse<{ ok: boolean; id: number }>>(``），
+    所以 ``;`` 只有在括号/尖括号都不嵌套时才算「跨语句」终止符。
+    """
     quote = None
     begin = -1
+    depth = 0
     i = start
     limit = min(len(text), start + 400)
     while i < limit:
@@ -163,14 +171,22 @@ def _string_at(text: str, start: int) -> Optional[Tuple[str, int]]:
             if ch in "'\"`":
                 quote = ch
                 begin = i + 1
-            elif ch == ";":
+            elif ch in "<({[":
+                depth += 1
+            elif ch in ">)}]":
+                depth = max(0, depth - 1)
+            elif ch == ";" and depth == 0:
                 return None  # 跨语句了，说明这条调用没有字符串参数
         else:
             if ch == "\\":
                 i += 2
                 continue
             if ch == quote:
-                return text[begin:i], i + 1
+                content = text[begin:i]
+                if content.startswith("/") or content.startswith("`"):
+                    return content, i + 1
+                quote = None  # 类型参数里的普通字符串，继续往后找 URL
+                begin = -1
         i += 1
     return None
 
@@ -218,7 +234,12 @@ def extract_frontend_calls(text: str, file_label: str) -> List[FrontendCall]:
 def collect_frontend_calls(api_dir: Path,
                            web_dir: Optional[Path] = None
                            ) -> List[FrontendCall]:
-    """扫 ``web/src/api/*.ts`` 的 axios 调用 + 全前端 ``EventSource``。"""
+    """扫 ``web/src/api/*.ts`` 的 axios 调用 + 其余前端源码的 axios/``EventSource``。
+
+    视图里直接 ``api.get('/x')``（不走 api 目录封装）同样是真实入口，只扫 api 目录
+    会把这类调用漏掉，后端路由被误判成「前端无入口」。``__tests__`` 下的桩调用
+    不是入口，排除。
+    """
     api_dir = Path(api_dir)
     if not api_dir.exists():
         raise CheckSkipped(f"前端 api 目录不存在：{api_dir}")
@@ -245,16 +266,15 @@ def collect_frontend_calls(api_dir: Path,
                 continue
             if path.parent == api_dir:
                 continue  # 上面已扫过
+            if "__tests__" in path.parts:
+                continue  # 测试桩不等于页面入口
             try:
-                if "EventSource" not in path.read_text(
-                        encoding="utf-8", errors="replace"):
-                    continue
+                head = path.read_text(encoding="utf-8", errors="replace")
             except OSError:
                 continue
-            text = read_text(path)
-            if text is None:
+            if "api." not in head and "EventSource" not in head:
                 continue
-            add(extract_frontend_calls(text, path.name))
+            add(extract_frontend_calls(head, path.name))
     return calls
 
 
