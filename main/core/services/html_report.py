@@ -287,6 +287,41 @@ def _section(title: str, body: str) -> str:
     return f'<section><h2>{esc(title)}</h2>{body}</section>'
 
 
+def _analysis_unavailable(title: str, block: Optional[dict], requires: str) -> str:
+    """分析块缺失/未完成时的占位：必须写清「缺什么数据、需要多少样本」。
+
+    回测完成即自动计算三块分析（市场状态×绩效 / 稳健性 / 持续性），正常记录不会
+    走到这里；仍为 None 多半是自动计算上线前创建的老记录或计算被中断。此时给出
+    具体原因与补救入口，而不是笼统的「本次回测未计算」。
+    """
+    if block is None:
+        return _section(title, _empty(
+            f"该记录暂无本模块结果（多为自动计算上线前创建的回测，或计算被中断）。"
+            f"本模块需要{requires}；可在回测详情页点「重新计算」生成。"))
+    status = str(block.get("status") or "")
+    err = block.get("error") or ""
+    if status == "running":
+        return _section(title, _empty(
+            "正在计算（回测完成即自动计算，派生图表与判定随后补齐），"
+            "稍候刷新页面或重新导出即可。"))
+    if status == "insufficient":
+        return _section(title, _empty(
+            f"样本不足，未给出结论：{err or requires}。"))
+    if status == "failed":
+        return _section(title, _empty(
+            f"计算失败：{err or '未记录具体原因'}。本模块需要{requires}；"
+            f"可在回测详情页点「重新计算」重试。"))
+    return _section(title, _empty(
+        f"本模块状态为 {status or '未知'}：{err or requires}。"))
+
+
+# 各分析块的数据门槛（占位说明里必须写清「缺哪类数据、需要多少样本」）
+_ROBUSTNESS_REQUIRES = "组合日快照（≥2 条）+ 成交明细（年度收益、3 年滚动、集中度、样本内外均按快照现算）"
+_PERSISTENCE_REQUIRES = (
+    "组合日快照 + 主基准指数日线；分年度超额/风险/交易结构按年给出，"
+    "判定阿尔法衰减还要求 ≥2 个满年（每满年 ≥200 交易日）")
+
+
 def _cost_capacity_section(detail: dict) -> str:
     """二、成本与容量：显性成本拖累 / 相对收盘偏离 / 容量与冲击成本。
 
@@ -1114,15 +1149,20 @@ def _robustness_block(d: dict, charts: List[Tuple[str, dict]]) -> str:
     return out
 
 
+_MARKET_REGIME_TITLE = "三、市场状态×绩效（机遇/中性Alpha · 风格 · 行业 · 稳健性）"
+# 市场状态×绩效的数据门槛（与 backtest_service._MARKET_REGIME_MIN_DAYS 同源）
+_MARKET_REGIME_MIN_DAYS = 210
+_MARKET_REGIME_REQUIRES = (
+    f"组合日快照 + 基准/宽基指数日线（且策略与基准有 ≥{_MARKET_REGIME_MIN_DAYS} "
+    f"个共同交易日）")
+
+
 def _market_regime_section(detail: dict,
                            charts: List[Tuple[str, dict]]) -> str:
     mr = detail.get("market_regime")
-    if mr is None:
-        return _section("三、市场状态×绩效（机遇/中性Alpha · 风格 · 行业 · 稳健性）",
-                        _empty("本次回测未计算市场状态分析"))
-    if mr.get("status") != "completed":
-        return _section("三、市场状态×绩效（机遇/中性Alpha · 风格 · 行业 · 稳健性）",
-                        _empty(f"分析状态：{esc(mr.get('status'))}；{esc(mr.get('error') or '')}"))
+    if mr is None or mr.get("status") != "completed":
+        return _analysis_unavailable(
+            _MARKET_REGIME_TITLE, mr, _MARKET_REGIME_REQUIRES)
     d = mr.get("data") or {}
     body = ["<h3>3.1 市场状态×绩效总表</h3>", _regime_states(d),
             "<h3>3.2 机遇 Alpha（上涨捕获）</h3>", _opportunity(d),
@@ -1139,19 +1179,15 @@ def _market_regime_section(detail: dict,
             _industry_block(d, charts),
             "<h3>3.9 稳健性体检 🔬（只读快照计算，不重跑回测）</h3>",
             _robustness_block(d, charts)]
-    return _section("三、市场状态×绩效（机遇/中性Alpha · 风格 · 行业 · 稳健性）",
-                    "".join(body))
+    return _section(_MARKET_REGIME_TITLE, "".join(body))
 
 
 def _robustness_section(detail: dict) -> str:
     """四、稳健性检验：年度/3年滚动/个股集中度/样本内外（纯后处理）。"""
     title = "四、稳健性检验（年度 / 3年滚动 / 集中度 / 样本内外）"
     rb = detail.get("robustness")
-    if rb is None:
-        return _section(title, _empty("本次回测未计算稳健性检验"))
-    if rb.get("status") != "completed":
-        return _section(title, _empty(
-            f"分析状态：{esc(rb.get('status'))}；{esc(rb.get('error') or '')}"))
+    if rb is None or rb.get("status") != "completed":
+        return _analysis_unavailable(title, rb, _ROBUSTNESS_REQUIRES)
     d = rb.get("data") or {}
     cards = "".join([
         _kpi("总收益", pct(d.get("total_return")), value_cls=cls(d.get("total_return"))),
@@ -1538,11 +1574,8 @@ def _persistence_section(detail: dict, charts: List[Tuple[str, dict]]) -> str:
     """五、持续性检验（阿尔法衰减 vs 风格钟摆）：分年度超额/风险/交易结构 + 滚动年化。"""
     title = "五、持续性检验（阿尔法衰减 vs 风格钟摆）"
     pp = detail.get("persistence")
-    if pp is None:
-        return _section(title, _empty("本次回测未计算持续性检验"))
-    if pp.get("status") != "completed":
-        return _section(title, _empty(
-            f"分析状态：{esc(pp.get('status'))}；{esc(pp.get('error') or '')}"))
+    if pp is None or pp.get("status") != "completed":
+        return _analysis_unavailable(title, pp, _PERSISTENCE_REQUIRES)
     d = pp.get("data") or {}
     v = d.get("verdict") or {}
     level_label = {
@@ -1847,16 +1880,42 @@ def _decision_section(detail: dict) -> str:
 # ---------------------------------------------------------------------------
 # 交易明细
 # ---------------------------------------------------------------------------
+_SIGNAL_TYPE_LABEL = {
+    "OPEN": "开仓", "ADD": "加仓", "REDUCE": "减仓", "CLOSE": "清仓",
+    "STOP_LOSS": "止损", "TAKE_PROFIT": "止盈", "TRAILING_STOP": "移动止损",
+}
+# 风控触发的卖出（signal_name 只是内部规则名，来源就是风控规则本身）
+_RISK_SIGNAL_TYPES = ("STOP_LOSS", "TAKE_PROFIT", "TRAILING_STOP")
+
+
+def _signal_source(t: dict) -> str:
+    """成交的「信号来源」：公式信号 → 开仓·动量1号；风控 → 风控·止损；
+    取不到信号名 → 未知（表格下方统一说明原因，不留空）。"""
+    name = str(t.get("signal_name") or "").strip()
+    stype = str(t.get("signal_type") or "").strip()
+    label = _SIGNAL_TYPE_LABEL.get(stype, stype)
+    if not name:
+        return "未知"
+    if stype in _RISK_SIGNAL_TYPES or not stype:
+        return f"风控 · {label}" if label else f"风控 · {name}"
+    return f"{label or '信号'} · {name}"
+
+
 def _trades_section(detail: dict) -> str:
     trades = detail.get("trades") or []
     title = "九、交易明细"
     if not trades:
         return _section(title, _empty("本次回测无成交记录"))
     rows, row_cls = [], []
+    unknown = 0
     for t in sorted(trades, key=lambda x: str(x.get("bar_time") or "")):
+        source = _signal_source(t)
+        if source == "未知":
+            unknown += 1
         rows.append([
             esc(str(t.get("bar_time") or "")[:16]),
             esc(t.get("strategy_name") or f"#{t.get('strategy_id')}"),
+            esc(source),
             esc(t.get("stock_code")), esc(t.get("trade_type")),
             f"{t['price']:.3f}" if t.get("price") is not None else "—",
             str(t.get("quantity", 0)),
@@ -1865,11 +1924,16 @@ def _trades_section(detail: dict) -> str:
             f"{t['stamp_duty']:,.2f}" if t.get("stamp_duty") is not None else "—",
             f"{t['transfer_fee']:,.2f}" if t.get("transfer_fee") is not None else "—",
         ])
-        row_cls.append([None, None, None,
+        row_cls.append([None, None, None, None,
                         "pos" if t.get("trade_type") == "BUY" else "neg",
                         None, None, None, None, None, None])
-    body = [f'<div class="scroll-tbl">{_table(["时间", "策略", "代码", "类型", "价格", "数量", "金额", "佣金", "印花税", "过户费"], rows, row_cls)}</div>']
+    body = [f'<div class="scroll-tbl">{_table(["时间", "策略", "信号来源", "代码", "类型", "价格", "数量", "金额", "佣金", "印花税", "过户费"], rows, row_cls)}</div>']
     body.append(f'<p class="note">共 {len(trades)} 笔成交。费用含佣金、印花税、过户费；买卖红涨绿跌为 A 股口径（买入红、卖出绿）。</p>')
+    body.append('<p class="note">信号来源 = 触发该笔成交的信号：公式信号显示「信号类型 · 公式名」'
+                '（开仓/加仓/减仓/清仓），风控卖出显示「风控 · 止损/止盈/移动止损」。'
+                + (f'其中 {unknown} 笔未记录信号名，标为「未知」（旧记录或非信号来源的成交，'
+                   '如强平/人工干预，无法追溯到具体信号）。' if unknown else '')
+                + '</p>')
     return _section(title, "".join(body))
 
 

@@ -194,11 +194,62 @@ def test_report_contains_all_modules_and_gate_states():
     assert "趋势上涨" in html
 
 
-def test_uncomputed_modules_show_empty_state():
-    detail = _detail(crisis_alpha=None, market_regime=None)
+def test_uncomputed_modules_show_specific_reason():
+    """分析块缺失时写清「缺什么数据/需要多少样本」，不再笼统「本次回测未计算」。"""
+    detail = _detail(crisis_alpha=None, market_regime=None, robustness=None,
+                     persistence=None)
     html = build_html_report(detail)
-    assert "本次回测未计算危机 Alpha 专项" in html
-    assert "本次回测未计算市场状态分析" in html
+    assert "本次回测未计算市场状态分析" not in html
+    assert "本次回测未计算稳健性检验" not in html
+    assert "本次回测未计算持续性检验" not in html
+    # 三块都给出数据门槛与补救入口
+    assert "本模块需要组合日快照 + 基准/宽基指数日线" in html
+    assert "≥210 个共同交易日" in html
+    assert "组合日快照（≥2 条）+ 成交明细" in html
+    assert "每满年 ≥200 交易日" in html
+    assert "可在回测详情页点「重新计算」" in html
+
+
+def test_uncomputed_modules_report_failed_and_running_states():
+    """计算失败写明原因；计算中说明会自动补齐，不误导为「未计算」。"""
+    detail = _detail(
+        market_regime={"status": "failed", "error": "基准指数无数据（TQ 取数失败）"},
+        robustness={"status": "running", "error": None},
+        persistence={"status": "insufficient",
+                     "error": "有效满年不足 2 年，仅展示分年度数据"},
+    )
+    html = build_html_report(detail)
+    assert "计算失败：基准指数无数据（TQ 取数失败）" in html
+    assert "正在计算（回测完成即自动计算" in html
+    assert "样本不足，未给出结论：有效满年不足 2 年" in html
+
+
+def test_trades_section_has_signal_source_column():
+    """交易明细补「信号来源」列：公式信号写明类型+公式名，风控写明规则，
+    取不到信号名的写「未知」并在表下说明原因。"""
+    detail = _detail()
+    detail["trades"] = [
+        {"bar_time": "2024-01-02T09:30:00", "strategy_id": 1, "strategy_name": "s1",
+         "signal_name": "动量1号", "signal_type": "OPEN",
+         "stock_code": "000001.SZ", "trade_type": "BUY", "price": 10.0,
+         "quantity": 1000, "amount": 10000.0, "commission": 5.0, "stamp_duty": 0.0,
+         "transfer_fee": 1.00},
+        {"bar_time": "2024-01-05T09:30:00", "strategy_id": 1, "strategy_name": "s1",
+         "signal_name": "trailing_stop", "signal_type": "TRAILING_STOP",
+         "stock_code": "000001.SZ", "trade_type": "SELL", "price": 11.0,
+         "quantity": 1000, "amount": 11000.0, "commission": 5.0, "stamp_duty": 5.5,
+         "transfer_fee": 1.10},
+        {"bar_time": "2024-01-06T09:30:00", "strategy_id": 1, "strategy_name": "s1",
+         "stock_code": "000002.SZ", "trade_type": "BUY", "price": 8.0,
+         "quantity": 500, "amount": 4000.0, "commission": 5.0, "stamp_duty": 0.0,
+         "transfer_fee": 0.40},
+    ]
+    html = build_html_report(detail)
+    assert "信号来源" in html
+    assert "开仓 · 动量1号" in html
+    assert "风控 · 移动止损" in html
+    assert "未知" in html
+    assert "其中 1 笔未记录信号名" in html
 
 
 def test_robustness_ok_renders_tables_and_chart():

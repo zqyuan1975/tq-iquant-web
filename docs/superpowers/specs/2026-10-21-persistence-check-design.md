@@ -65,6 +65,27 @@
   - 与 `/records/{id}/crisis-alpha/recompute` 同款：404 记录不存在；返回 `ok(result)`（含 status/payload/skipped）
 - 详情接口 `get_record_detail` 返回 `persistence` 字段（读表，未计算为 null）
 
+### 3.4.1 自动计算（2026-12-01 增补）
+
+- **触发点**：与稳健性检验完全一致 —— `run_backtest` 收尾调用
+  `compute_post_backtest_analyses`（危机 Alpha → 稳健性 → 市场状态×绩效 → 持续性），
+  多组合 `run_multi_backtest` 的每个成员记录复用同一函数（此前多组合批不做任何
+  派生分析，导出报告整块留「未计算」占位）。
+- **复用**：自动与手动共用 `recompute_persistence`，不另起一套计算逻辑；
+  默认判定基准取 `resolve_crisis_benchmark` 的解析结果（组合配置 `benchmark_index`），
+  手动重算才允许 `benchmark_code` 覆盖。
+- **状态**：`status` 取值 `running / completed / failed`。
+  - 进入耗时环节（`build_index_close_series` 取指数日线）前先落 `running`，
+    详情页/离线报告据此显示「计算中」；
+  - 计算异常 → `failed` + `error`（保留上次成功 payload），不抛给回测主链路，
+    回测记录仍为 `completed`；
+  - 进程内 `_persistence_inflight` 去重：自动计算与手动重算并发时，后到者直接回
+    当前状态，不重复取数、不重复计算。
+- **页面**：详情页区块直接展示结果，无需点按钮；保留 `重新计算`（含判定基准下拉），
+  `running` 时按钮禁用并显示「计算中…」，同时轮询详情（4s × 15 次）自动同步到最终态。
+- **报告**：HTML 与 PDF 同源（PDF 打印同一份 HTML）；分析块缺失/未完成时写清
+  「缺哪类数据、需要多少样本」，不再输出笼统的「本次回测未计算」。
+
 ### 3.5 基准集合（复用）
 `core/engine/crisis_alpha.py:CRISIS_BENCHMARKS`（6 只宽基）：
 中证全指 `000985.CSI`、沪深300 `000300.SH`、中证500 `000905.SH`、中证1000 `000852.SH`、

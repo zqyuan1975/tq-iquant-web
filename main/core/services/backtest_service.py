@@ -17,6 +17,7 @@ import hashlib
 import json
 import logging
 import math
+import threading
 from datetime import datetime, date, timedelta, timezone
 from decimal import Decimal
 from typing import Dict, List, Optional, Tuple, Union
@@ -2064,13 +2065,41 @@ def _serialize_persistence(row) -> dict:
     }
 
 
+#: 正在计算持续性检验的回测记录（进程内）：自动触发与手动重算共用，
+#: 重复触发直接回现状，不重复取指数、不重复算。
+_persistence_inflight: set = set()
+_persistence_inflight_lock = threading.Lock()
+
+
+def _persistence_try_begin(record_id: int) -> bool:
+    """占用该回测的持续性计算权；已有计算在跑返回 False。"""
+    with _persistence_inflight_lock:
+        if record_id in _persistence_inflight:
+            return False
+        _persistence_inflight.add(record_id)
+        return True
+
+
+def _persistence_end(record_id: int) -> None:
+    with _persistence_inflight_lock:
+        _persistence_inflight.discard(record_id)
+
+
+def _persistence_running_payload() -> dict:
+    """计算进行中且还没有任何落库行时的占位（前端据此显示「计算中」）。"""
+    return {"status": "running", "error": None, "computed_at": None,
+            "skipped_benchmarks": [], "data": None}
+
+
 def recompute_persistence(
     db: Session, record_id: int, benchmark_code: Optional[str] = None,
 ) -> Optional[dict]:
-    """离线重算持续性检验（详情页手动触发）。记录不存在返回 None（路由 404）。
+    """计算并落库持续性检验。回测完成自动触发与详情页手动重算共用此实现。
 
-    benchmark_code：可选「判定基准」覆盖。默认用组合基准；成长类策略可切到创业板指等，
-    避免用沪深300 衡量成长策略时把风格贝塔算进超额。仅作用于本模块，不改组合配置。
+    记录不存在返回 None（路由 404）。
+    benchmark_code：可选「判定基准」覆盖。默认用组合基准（resolve_crisis_benchmark
+    的解析结果，即组合配置的 benchmark_index）；成长类策略可切到创业板指等，避免用
+    沪深300 衡量成长策略时把风格贝塔算进超额。仅作用于本模块，不改组合配置。
     """
     rec = db.get(BacktestRecord, record_id)
     if rec is None:
@@ -2103,41 +2132,110 @@ def recompute_persistence(
         benchmark_code = resolution["benchmark_code"]
         benchmark_name = resolution["benchmark_name"]
     codes = [benchmark_code] + [spec["code"] for spec in CRISIS_BENCHMARKS]
-    closes = build_index_close_series(codes, rec.start_date, rec.end_date)
-    skipped = [spec["name"] for spec in CRISIS_BENCHMARKS if spec["code"] not in closes]
-    main_closes = closes.get(benchmark_code)
-    if not main_closes:
-        row = _upsert_persistence(
-            db, record_id, "failed",
-            error="主基准指数无数据（TQ 取数失败或代码不被支持）", skipped=skipped,
+    if not _persistence_try_begin(record_id):
+        # 已有计算在跑（回测刚完成自动触发 / 另一端点了重算）：不重复取数、不重复算
+        row = (
+            db.query(BacktestPersistenceAnalysis)
+            .filter_by(backtest_record_id=record_id).one_or_none()
         )
+        return _serialize_persistence(row) if row is not None else _persistence_running_payload()
+    try:
+        # 状态先行落库：取指数日线是最耗时的环节，详情页/离线报告应能看到「计算中」
+        _upsert_persistence(db, record_id, "running")
+        closes = build_index_close_series(codes, rec.start_date, rec.end_date)
+        skipped = [spec["name"] for spec in CRISIS_BENCHMARKS if spec["code"] not in closes]
+        main_closes = closes.get(benchmark_code)
+        if not main_closes:
+            row = _upsert_persistence(
+                db, record_id, "failed",
+                error="主基准指数无数据（TQ 取数失败或代码不被支持）", skipped=skipped,
+            )
+            return _serialize_persistence(row)
+        nav_series = {s.snap_date: s.total_value for s in snaps}
+        utilization_series = {
+            s.snap_date: Decimal(str(s.market_value)) / Decimal(str(s.total_value))
+            for s in snaps
+            if s.total_value is not None and Decimal(str(s.total_value)) > 0
+            and s.market_value is not None
+        }
+        trades = [{
+            "bar_time": t.bar_time.date(),
+            "trade_type": t.trade_type,
+            "amount": t.amount, "commission": t.commission, "stamp_duty": t.stamp_duty,
+            "transfer_fee": t.transfer_fee,
+            "price": t.price, "quantity": t.quantity,
+            "strategy_id": t.strategy_id, "stock_code": t.stock_code,
+        } for t in db.query(BacktestTrade).filter_by(backtest_record_id=record_id).all()]
+        payload = compute_persistence(
+            nav_series, trades,
+            {c: closes[c] for c in codes if c in closes},
+            benchmark_code, benchmark_name,
+            utilization_series=utilization_series,
+        )
+        if payload.get("status") == "failed":
+            row = _upsert_persistence(db, record_id, "failed", error=payload.get("error"), skipped=skipped)
+        else:
+            row = _upsert_persistence(db, record_id, "completed", skipped=skipped, payload=payload)
         return _serialize_persistence(row)
-    nav_series = {s.snap_date: s.total_value for s in snaps}
-    utilization_series = {
-        s.snap_date: Decimal(str(s.market_value)) / Decimal(str(s.total_value))
-        for s in snaps
-        if s.total_value is not None and Decimal(str(s.total_value)) > 0
-        and s.market_value is not None
-    }
-    trades = [{
-        "bar_time": t.bar_time.date(),
-        "trade_type": t.trade_type,
-        "amount": t.amount, "commission": t.commission, "stamp_duty": t.stamp_duty,
-        "transfer_fee": t.transfer_fee,
-        "price": t.price, "quantity": t.quantity,
-        "strategy_id": t.strategy_id, "stock_code": t.stock_code,
-    } for t in db.query(BacktestTrade).filter_by(backtest_record_id=record_id).all()]
-    payload = compute_persistence(
-        nav_series, trades,
-        {c: closes[c] for c in codes if c in closes},
-        benchmark_code, benchmark_name,
-        utilization_series=utilization_series,
+    except Exception as exc:
+        # 计算异常只标本模块 failed（保留上次成功 payload），不能把状态停在 running
+        db.rollback()
+        try:
+            row = _upsert_persistence(db, record_id, "failed", error=str(exc) or repr(exc))
+        except Exception:
+            db.rollback()
+            return {"status": "failed", "error": str(exc) or repr(exc),
+                    "computed_at": None, "skipped_benchmarks": [], "data": None}
+        return _serialize_persistence(row)
+    finally:
+        _persistence_end(record_id)
+
+
+def safe_compute_persistence(
+    db: Session, record_id: int, benchmark_code: Optional[str] = None,
+) -> Optional[dict]:
+    """回测完成后的自动持续性检验（与 safe_compute_robustness 同款安全包装）。
+
+    计算复用 recompute_persistence（详情页手动重算走同一条路径，口径必须一致）；
+    任何异常都只把本模块状态落 failed，不中断回测主链路、不改回测记录状态。
+    """
+    try:
+        return recompute_persistence(db, record_id, benchmark_code=benchmark_code)
+    except Exception as exc:
+        db.rollback()
+        try:
+            row = _upsert_persistence(db, record_id, "failed", error=str(exc) or repr(exc))
+            return _serialize_persistence(row)
+        except Exception:
+            db.rollback()
+            return None
+
+
+def compute_post_backtest_analyses(
+    db: Session, record_id: int, ps: PortfolioStrategy,
+    snapshots: List[dict], start: date, end: date,
+) -> dict:
+    """回测完成后的派生分析：危机 Alpha / 稳健性 / 市场状态×绩效 / 持续性检验。
+
+    单组合 ``run_backtest`` 与多组合 ``run_multi_backtest`` 共用这一条收尾链路
+    （同一触发点、同一实现），避免两条路径口径分叉。每块都由 safe_ 包装执行：
+    失败只把该块标 failed（含原因），不中断回测主链路、不改回测记录状态。
+    返回各块分析行（稳健性的行供 OOS 采纳门槛复用）。
+    """
+    out = {}
+    out["crisis_alpha"] = safe_compute_crisis_alpha(
+        db, record_id, ps, snapshots, start, end)
+    out["robustness"] = safe_compute_robustness(db, record_id)
+    trades_orm = (
+        db.query(BacktestTrade)
+        .filter_by(backtest_record_id=record_id)
+        .order_by(BacktestTrade.bar_time, BacktestTrade.id)
+        .all()
     )
-    if payload.get("status") == "failed":
-        row = _upsert_persistence(db, record_id, "failed", error=payload.get("error"), skipped=skipped)
-    else:
-        row = _upsert_persistence(db, record_id, "completed", skipped=skipped, payload=payload)
-    return _serialize_persistence(row)
+    out["market_regime"] = safe_compute_market_regime(
+        db, record_id, ps, snapshots, trades_orm, start, end)
+    out["persistence"] = safe_compute_persistence(db, record_id)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -5856,24 +5954,12 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
     finally:
         backtest_cancel.release([record_id])
 
-    safe_compute_crisis_alpha(
-        db, rec.id, ps, result["snapshots"], req.start_date, req.end_date
-    )
-    rb_row = safe_compute_robustness(db, rec.id)
-
-    # 机遇/中性Alpha（市场状态×绩效）随回测同时计算（与危机Alpha 同点，非手动重算）：
-    # 用已落库成交（_persist_result 已写入 backtest_trades）走与「离线重算」完全一致的
-    # 路径；失败由 safe_ 包装标 failed，不阻断回测主链路。
-    trades_orm = (
-        db.query(BacktestTrade)
-        .filter_by(backtest_record_id=rec.id)
-        .order_by(BacktestTrade.bar_time, BacktestTrade.id)
-        .all()
-    )
-    safe_compute_market_regime(
-        db, rec.id, ps, result["snapshots"], trades_orm,
-        req.start_date, req.end_date,
-    )
+    # 派生分析随回测完成自动计算（与多组合 run_multi_backtest 同一收尾链路）：
+    # 危机 Alpha → 稳健性 → 市场状态×绩效（机遇/中性 Alpha）→ 持续性检验。
+    # 失败由各 safe_ 包装标 failed（含原因），回测记录仍为 completed，不影响回测结果。
+    post_rows = compute_post_backtest_analyses(
+        db, rec.id, ps, result["snapshots"], req.start_date, req.end_date)
+    rb_row = post_rows.get("robustness")
 
     # C7 IS/OOS 采纳门槛（默认关）：仅启用时按稳健性 oos 块评估并落库；
     # rejected 只标记不删记录（审计友好）；数据不足 gate_status=None。
@@ -6351,6 +6437,24 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
         group.aggregate_json = json.dumps(aggregate, ensure_ascii=False, default=str)
         group.finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
         db.commit()
+
+        # 与单组合 run_backtest 同一收尾链路（compute_post_backtest_analyses）：
+        # 危机 Alpha / 稳健性 / 市场状态×绩效 / 持续性检验随回测完成自动计算，
+        # 导出报告不再出现「本次回测未计算」占位。整段再兜一层：分析失败绝不
+        # 影响已落库的成员记录与组状态。
+        try:
+            for e in entries:
+                ps = e["ps"]
+                rid = records.get(ps.id)
+                if rid is None:
+                    continue
+                res = per_portfolio.get(ps.id) or {}
+                compute_post_backtest_analyses(
+                    db, rid, ps, res.get("snapshots") or [], start_date, end_date)
+        except Exception:
+            db.rollback()
+            logger.warning("多组合回测收尾分析失败（回测结果不受影响）", exc_info=True)
+
         return {
             "run_group_id": group_id,
             "records": [

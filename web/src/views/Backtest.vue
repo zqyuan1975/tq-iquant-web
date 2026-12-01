@@ -2156,6 +2156,8 @@ const rbRecomputeWarn = ref(false)
 const rbRecomputeMsgClass = computed(() => (rbRecomputeWarn.value ? 'ca-msg ca-warn' : 'ca-msg'))
 
 // ===== 持续性检验（阿尔法衰减 vs 风格钟摆）=====
+// 计算时机与稳健性检验一致：回测完成即自动计算（结果随详情/报告一起出），
+// 「重新计算」按钮保留用于换判定基准或事后补算。
 const persistence = computed(() => detail.value?.persistence ?? null)
 const pStatus = computed(() => persistence.value?.status ?? null)
 const pData = computed(() => {
@@ -2165,6 +2167,9 @@ const pData = computed(() => {
   if (!item || !item.data) return null
   return item.data
 })
+// running：回测完成后的自动计算正在进行（或另一端刚点了重算）
+const pRunning = computed(() => pStatus.value === 'running')
+const pBusy = computed(() => pRecomputing.value || (pRunning.value && !pRefreshGaveUp.value))
 // 老 payload 可能没有 benchmarks 字段（该字段是后续版本才加入 payload 的），
 // 这里必须双重可选链，否则渲染期直接 TypeError 导致整块白屏。
 const pMainBench = computed(() => pData.value?.benchmarks?.find(b => b.is_main) ?? null)
@@ -2257,8 +2262,15 @@ async function recomputePersistence() {
   pRecomputeWarn.value = false
   try {
     const res = await recomputePersistenceAnalysis(id, pBenchSel.value || undefined)
-    pRecomputeMsg.value = res.status === 'completed' ? '计算完成' : `计算未完成：${res.error || res.status}`
-    pRecomputeWarn.value = res.status !== 'completed'
+    if (res.status === 'running') {
+      // 后端已有计算在跑（自动计算/另一处触发）：不重复计算，等它算完
+      pRecomputeMsg.value = '计算进行中，完成后自动刷新'
+      pRecomputeWarn.value = true
+      schedulePRefresh()
+    } else {
+      pRecomputeMsg.value = res.status === 'completed' ? '计算完成' : `计算未完成：${res.error || res.status}`
+      pRecomputeWarn.value = res.status !== 'completed'
+    }
     detail.value = await getBacktestDetail(id, acceptanceProfile.value)
     persistenceSectionEl.value?.scrollIntoView({ behavior: 'smooth' })
   } catch (e) {
@@ -2269,6 +2281,60 @@ async function recomputePersistence() {
     nextTick(renderPRolling)
   }
 }
+
+// 「计算中」自动刷新：自动计算发生在回测请求内，若详情页是在计算中打开的，
+// 需要自己同步到最终态（算完直接出结果 / 算失败显示原因）。最多轮询 15 次
+// （4s 一次），超时后保留手动刷新与「重新计算」。
+const P_REFRESH_MAX = 15
+const P_REFRESH_MS = 4000
+let pRefreshTimer: ReturnType<typeof setTimeout> | null = null
+let pRefreshTries = 0
+const pRefreshGaveUp = ref(false)
+
+function stopPRefresh() {
+  if (pRefreshTimer) {
+    clearTimeout(pRefreshTimer)
+    pRefreshTimer = null
+  }
+}
+
+function schedulePRefresh() {
+  stopPRefresh()
+  const id = currentRecord.value?.id
+  if (!id || !pRunning.value || pRefreshGaveUp.value) return
+  pRefreshTimer = setTimeout(async () => {
+    pRefreshTimer = null
+    if (pRefreshTries >= P_REFRESH_MAX) {
+      pRefreshGaveUp.value = true
+      return
+    }
+    pRefreshTries += 1
+    try {
+      const d = await getBacktestDetail(id, acceptanceProfile.value)
+      // 期间切到别的记录：不覆盖当前详情
+      if (currentRecord.value?.id !== id) return
+      detail.value = d
+      await nextTick()
+      if (!pCollapsed.value) renderPRolling()
+    } catch {
+      // 轮询失败不弹窗：保留当前展示，用户可手动刷新或「重新计算」
+      pRefreshGaveUp.value = true
+      return
+    }
+    schedulePRefresh()
+  }, P_REFRESH_MS)
+}
+
+watch(
+  pRunning,
+  (v) => {
+    pRefreshTries = 0
+    pRefreshGaveUp.value = false
+    if (v) schedulePRefresh()
+    else stopPRefresh()
+  },
+  { immediate: true },
+)
 
 async function togglePSection() {
   pCollapsed.value = !pCollapsed.value
@@ -4150,6 +4216,7 @@ onUnmounted(() => {
   window.removeEventListener('resize', handleResize)
   disposeNavReselect?.()
   disposeNavReselect = null
+  stopPRefresh()
   disposeAllCharts()
 })
 
@@ -7130,23 +7197,35 @@ watch(theme, () => {
       <template v-if="!pCollapsed">
         <div v-if="pStatus === null" class="card" style="padding:12px">
           <p style="color:var(--ink-soft);margin:0 0 8px">
-            本次回测尚未计算持续性检验（分年度超额/风险/交易结构 + 滚动年化，判定阿尔法衰减 vs 风格钟摆）。
+            本次回测未产出持续性检验（回测完成时会自动计算；分年度超额/风险/交易结构 + 滚动年化，判定阿尔法衰减 vs 风格钟摆）。若长时间为空，可手动重新计算。
           </p>
-          <button class="btn btn-sm btn-primary" :disabled="pRecomputing" @click="recomputePersistence">
-            {{ pRecomputing ? '计算中…' : '重新计算' }}
+          <button class="btn btn-sm btn-primary" :disabled="pBusy" @click="recomputePersistence">
+            {{ pBusy ? '计算中…' : '重新计算' }}
           </button>
           <span v-if="pRecomputeMsg" :class="pRecomputeMsgClass">{{ pRecomputeMsg }}</span>
         </div>
 
+        <div v-else-if="pRunning && !pData" class="card" style="padding:12px">
+          <p style="color:var(--ink-soft);margin:0 0 8px">
+            持续性检验正在计算（回测完成即自动触发，取指数日线较耗时）。本区块会自动刷新，无需再点按钮。
+          </p>
+          <button v-if="!pRefreshGaveUp" class="btn btn-sm btn-primary" disabled>计算中…</button>
+          <button v-else class="btn btn-sm btn-primary" @click="recomputePersistence">重新计算</button>
+          <span v-if="pRefreshGaveUp" class="ca-msg ca-warn">计算耗时较长，可手动刷新页面或点「重新计算」重试</span>
+        </div>
+
         <div v-else-if="pStatus === 'failed' && !pData" class="card" style="padding:12px">
           <p style="color:var(--red);margin:0 0 8px">持续性检验失败：{{ persistence?.error || '未知原因' }}</p>
-          <button class="btn btn-sm btn-primary" :disabled="pRecomputing" @click="recomputePersistence">
-            {{ pRecomputing ? '计算中…' : '重新计算' }}
+          <button class="btn btn-sm btn-primary" :disabled="pBusy" @click="recomputePersistence">
+            {{ pBusy ? '计算中…' : '重新计算' }}
           </button>
           <span v-if="pRecomputeMsg" :class="pRecomputeMsgClass">{{ pRecomputeMsg }}</span>
         </div>
 
         <template v-else-if="pData">
+          <p v-if="pRunning" class="ca-note">
+            持续性检验重算进行中，下方为上次成功结果，完成后自动刷新。
+          </p>
           <p v-if="pStatus === 'failed'" class="ca-note" style="color:var(--red)">
             本次重算失败（{{ persistence?.error || '未知原因' }}），下方为上次成功结果；可稍后重试。
           </p>
@@ -7173,7 +7252,7 @@ watch(theme, () => {
               </span>
               <label class="p-bench-pick">
                 判定基准
-                <select class="field-select" v-model="pBenchSel" :disabled="pRecomputing" @change="recomputePersistence">
+                <select class="field-select" v-model="pBenchSel" :disabled="pBusy" @change="recomputePersistence">
                   <option v-for="b in pBenchOptions" :key="b.code" :value="b.code">
                     {{ b.name }}（{{ b.code }}）
                   </option>
@@ -7185,8 +7264,8 @@ watch(theme, () => {
               <span v-if="persistence?.skipped_benchmarks?.length" class="p-warn">
                 无数据跳过：{{ persistence?.skipped_benchmarks.join('、') }}
               </span>
-              <button class="btn btn-sm" :disabled="pRecomputing" @click="recomputePersistence">
-                {{ pRecomputing ? '计算中…' : '重新计算' }}
+              <button class="btn btn-sm" :disabled="pBusy" @click="recomputePersistence">
+                {{ pBusy ? '计算中…' : '重新计算' }}
               </button>
               <span v-if="pRecomputeMsg" :class="pRecomputeWarn ? 'p-msg p-msg-warn' : 'p-msg'">{{ pRecomputeMsg }}</span>
             </div>

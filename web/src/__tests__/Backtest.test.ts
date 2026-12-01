@@ -3089,6 +3089,82 @@ describe('Backtest.vue — 持续性检验 section', () => {
     expect(sel.findAll('option').length).toBe(6)
     expect((sel.element as HTMLSelectElement).value).toBe('000300.SH')
   })
+
+  it('自动计算进行中（running）：显示计算中并禁用重算按钮', async () => {
+    // 回测完成即自动计算；计算中打开详情页时必须给出「计算中」而不是「未计算」
+    ;(getBacktestDetail as any).mockResolvedValue({
+      ...mockDetail,
+      persistence: { status: 'running', error: null, computed_at: null, data: null },
+    })
+
+    const w = mount(Backtest)
+    await flushPromises()
+    await w.findAll('button').filter(b => b.text().includes('查看'))[0].trigger('click')
+    await flushPromises()
+    await w.findAll('.section-title').find(h => h.text().includes('持续性检验'))!.trigger('click')
+    await flushPromises()
+
+    expect(w.text()).toContain('持续性检验正在计算')
+    expect(w.text()).not.toContain('未产出持续性检验')
+    const busy = w.findAll('button').filter(b => b.text().includes('计算中'))
+    expect(busy.length).toBeGreaterThan(0)
+    expect(busy.every(b => (b.element as HTMLButtonElement).disabled)).toBe(true)
+    expect((recomputePersistenceAnalysis as any).mock.calls.length).toBe(0)
+    w.unmount() // 停掉「计算中」轮询定时器
+  })
+
+  it('计算失败（failed 且无历史结果）：显示原因并可重新计算', async () => {
+    ;(getBacktestDetail as any).mockResolvedValue({
+      ...mockDetail,
+      persistence: { status: 'failed', error: '主基准指数无数据（TQ 取数失败）', data: null },
+    })
+
+    const w = mount(Backtest)
+    await flushPromises()
+    await w.findAll('button').filter(b => b.text().includes('查看'))[0].trigger('click')
+    await flushPromises()
+    await w.findAll('.section-title').find(h => h.text().includes('持续性检验'))!.trigger('click')
+    await flushPromises()
+
+    expect(w.text()).toContain('持续性检验失败：主基准指数无数据（TQ 取数失败）')
+    const btn = w.findAll('button').find(b => b.text().includes('重新计算'))!
+    expect(btn.exists()).toBe(true)
+    expect((btn.element as HTMLButtonElement).disabled).toBe(false)
+  })
+
+  it('重算期间按钮禁用：重复点击不重复计算', async () => {
+    const payload = {
+      status: 'completed',
+      data: {
+        status: 'completed', error: null, years: [], rolling: null,
+        benchmarks: [{ code: '000300.SH', name: '沪深300', is_main: true, available: true }],
+        verdict: { level: 'stable', reasons: [], summary: '稳定', caveat: '', signals: [], window_years: [] },
+      },
+    }
+    ;(getBacktestDetail as any).mockResolvedValue({ ...mockDetail, persistence: payload })
+    let release: any
+    ;(recomputePersistenceAnalysis as any).mockImplementation(
+      () => new Promise((r) => { release = r }))
+
+    const w = mount(Backtest)
+    await flushPromises()
+    await w.findAll('button').filter(b => b.text().includes('查看'))[0].trigger('click')
+    await flushPromises()
+    await w.findAll('.section-title').find(h => h.text().includes('持续性检验'))!.trigger('click')
+    await flushPromises()
+
+    const btn = () => w.findAll('button').find(b => /重新计算|计算中/.test(b.text()))!
+    await btn().trigger('click')
+    await flushPromises()
+    expect((btn().element as HTMLButtonElement).disabled).toBe(true)
+    await btn().trigger('click') // 禁用态/守卫下第二次点击不得再发请求
+    await flushPromises()
+    expect((recomputePersistenceAnalysis as any).mock.calls.length).toBe(1)
+
+    release({ status: 'completed', error: null })
+    await flushPromises()
+    expect((btn().element as HTMLButtonElement).disabled).toBe(false)
+  })
 })
 
 describe('Backtest.vue — 年化换手显示口径', () => {

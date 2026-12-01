@@ -1625,3 +1625,32 @@ def test_export_pdf_returns_file_or_503(client, monkeypatch):
     blocked = c.get(f"/api/backtest/records/{rid}/export/pdf")
     assert blocked.json()["code"] == 503
     assert "Edge" in blocked.json()["message"]
+
+
+def test_export_html_and_pdf_share_sections_and_columns(client, monkeypatch):
+    """HTML 与 PDF 同源：章节标题/列头一致（PDF 打印的就是这份 HTML）。
+
+    同时验证三块分析在回测完成后已有结果（失败也带具体原因），
+    报告里不再出现「本次回测未计算」占位。
+    """
+    c, Session = client
+    db = Session()
+    ps_id, _, _ = _seed(db)
+    db.close()
+    _mock_data(monkeypatch)
+    rid = _post_backtest(c, ps_id).json()["data"]["record_id"]
+
+    captured = {}
+    monkeypatch.setattr(
+        bt_api, "html_to_pdf",
+        lambda html: captured.setdefault("html", html) and b"%PDF-1.4 stub")
+    assert c.get(f"/api/backtest/records/{rid}/export/pdf").status_code == 200
+    html = c.get(f"/api/backtest/records/{rid}/export/html").text
+    assert captured["html"] == html
+
+    for token in ("市场状态×绩效", "稳健性检验", "持续性检验", "交易明细", "信号来源"):
+        assert token in html, f"HTML 缺少 {token!r}"
+        assert token in captured["html"], f"PDF 源 HTML 缺少 {token!r}"
+    for token in ("本次回测未计算市场状态分析", "本次回测未计算稳健性检验",
+                  "本次回测未计算持续性检验"):
+        assert token not in html

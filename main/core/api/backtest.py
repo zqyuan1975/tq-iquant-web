@@ -431,9 +431,12 @@ def recompute_record_validation(record_id: int, db: Session = Depends(get_db)):
 def recompute_record_persistence(
     record_id: int, benchmark_code: str | None = None, db: Session = Depends(get_db),
 ):
-    """离线重算持续性检验（分年度超额/风险/交易结构 + 滚动年化，判定阿尔法衰减 vs 风格钟摆）。
+    """重算持续性检验（分年度超额/风险/交易结构 + 滚动年化，判定阿尔法衰减 vs 风格钟摆）。
 
-    benchmark_code：可选判定基准覆盖（默认组合基准）。仅影响本模块，不改组合配置。
+    该块在回测完成时已自动计算（与稳健性检验同点），此处仅供换判定基准或事后补算；
+    自动与手动共用同一实现 recompute_persistence。计算中（running）再次触发直接回
+    当前状态，不重复计算。
+    benchmark_code：可选判定基准覆盖（默认组合基准），仅影响本模块，不改组合配置。
     """
     try:
         result = _run_p2(_svc_recompute_persistence, db, record_id,

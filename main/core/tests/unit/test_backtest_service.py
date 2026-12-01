@@ -33,6 +33,7 @@ from core.models import (
     BacktestDecisionEvent,
     BacktestCrisisAlpha,
     BacktestMarketRegimeAnalysis,
+    BacktestPersistenceAnalysis,
 )
 from core.services import backtest_service as svc
 
@@ -949,6 +950,163 @@ def test_run_backtest_auto_computes_robustness(db_session, monkeypatch):
                         lambda db, record_id: called.append(record_id))
     rid = svc.run_backtest(db_session, ps, _req())["record_id"]
     assert called == [rid]
+
+
+def test_run_backtest_post_analyses_chain_order(db_session, monkeypatch):
+    """回测收尾按固定顺序自动计算四块派生分析（危机Alpha→稳健性→市场状态→持续性）。"""
+    ps, _ = _seed(db_session)
+    _patch_data_layer(monkeypatch, _NO_TRADES_RESULT)
+    seen = []
+
+    def _recorder(name):
+        def _fn(*a, **kw):
+            seen.append(name)
+            return None
+        return _fn
+
+    for _n in ("safe_compute_crisis_alpha", "safe_compute_robustness",
+               "safe_compute_market_regime", "safe_compute_persistence"):
+        monkeypatch.setattr(svc, _n, _recorder(_n))
+    rid = svc.run_backtest(db_session, ps, _req())["record_id"]
+    assert seen == ["safe_compute_crisis_alpha", "safe_compute_robustness",
+                    "safe_compute_market_regime", "safe_compute_persistence"]
+    assert rid
+
+
+def test_run_multi_backtest_shares_post_analyses_chain():
+    """多组合批与单组合共用同一收尾链路（否则导出报告全留「未计算」占位）。"""
+    import inspect
+
+    src = inspect.getsource(svc.run_multi_backtest)
+    assert "compute_post_backtest_analyses" in src
+
+
+# ---------------------------------------------------------------------------
+# 持续性检验：回测完成自动计算（与稳健性同点）+ 手动重算（同一实现）
+# ---------------------------------------------------------------------------
+def _fake_index_closes(codes, start, end):
+    """覆盖种子快照日期的基准日线（收益 0.05%，便于断言超额口径）。"""
+    days = [date(2024, 1, 2), date(2024, 12, 31)]
+    return {c: {d: Decimal("2000") + Decimal(i) for i, d in enumerate(days)}
+            for c in codes}
+
+
+def test_recompute_persistence_completed_and_detail_embeds(db_session, monkeypatch):
+    rec, _ = _seed_robustness_record(db_session)
+    monkeypatch.setattr(svc, "build_index_close_series", _fake_index_closes)
+    r = svc.recompute_persistence(db_session, rec.id)
+    assert r["status"] == "completed"
+    assert r["skipped_benchmarks"] == []
+    assert r["data"]["years"][0]["year"] == 2024
+    assert r["data"]["years"][0]["bench_returns"]["000300.SH"] is not None
+    # 详情接口直接带出（页面/报告无需再点按钮）
+    detail = svc.get_record_detail(db_session, rec.id)
+    assert detail["persistence"]["status"] == "completed"
+    assert detail["persistence"]["data"]["years"]
+
+
+def test_recompute_persistence_marks_running_while_fetching(db_session, monkeypatch):
+    """取指数日线期间状态必须是 running（长回测时页面可见「计算中」）。"""
+    rec, _ = _seed_robustness_record(db_session)
+    seen = {}
+
+    def _spy(codes, start, end):
+        row = (db_session.query(BacktestPersistenceAnalysis)
+               .filter_by(backtest_record_id=rec.id).one_or_none())
+        seen["status"] = row.status if row is not None else None
+        return _fake_index_closes(codes, start, end)
+
+    monkeypatch.setattr(svc, "build_index_close_series", _spy)
+    svc.recompute_persistence(db_session, rec.id)
+    assert seen["status"] == "running"
+
+
+def test_safe_compute_persistence_marks_failed_on_error(db_session, monkeypatch):
+    """计算异常只标本模块 failed（含原因），不抛、不留在 running。"""
+    rec, _ = _seed_robustness_record(db_session)
+
+    def _boom(*a, **kw):
+        raise RuntimeError("persist_boom")
+
+    monkeypatch.setattr(svc, "build_index_close_series", _boom)
+    r = svc.safe_compute_persistence(db_session, rec.id)
+    assert r["status"] == "failed"
+    assert "persist_boom" in r["error"]
+    row = (db_session.query(BacktestPersistenceAnalysis)
+           .filter_by(backtest_record_id=rec.id).one())
+    assert row.status == "failed"
+    assert "persist_boom" in row.error
+
+
+def test_recompute_persistence_overwrites_previous_result(db_session, monkeypatch):
+    """重算覆盖旧结果：单行 upsert，payload 换成新口径。"""
+    rec, _ = _seed_robustness_record(db_session)
+    monkeypatch.setattr(svc, "build_index_close_series", _fake_index_closes)
+    first = svc.recompute_persistence(db_session, rec.id)
+    assert first["status"] == "completed"
+
+    def _flat(codes, start, end):
+        days = [date(2024, 1, 2), date(2024, 12, 31)]
+        return {c: {d: Decimal("2000") for d in days} for c in codes}
+
+    monkeypatch.setattr(svc, "build_index_close_series", _flat)
+    second = svc.recompute_persistence(db_session, rec.id)
+    rows = (db_session.query(BacktestPersistenceAnalysis)
+            .filter_by(backtest_record_id=rec.id).all())
+    assert len(rows) == 1
+    assert json.loads(rows[0].payload_json)["years"][0]["bench_returns"]["000300.SH"] == 0.0
+    assert second["data"]["years"][0]["bench_returns"]["000300.SH"] == 0.0
+
+
+def test_recompute_persistence_skips_when_already_running(db_session, monkeypatch):
+    """同一记录已在计算 → 不再取数/重算，直接回现状（重复点击不重复计算）。"""
+    rec, _ = _seed_robustness_record(db_session)
+    calls = []
+    monkeypatch.setattr(
+        svc, "build_index_close_series",
+        lambda codes, start, end: calls.append(1) or _fake_index_closes(codes, start, end))
+    assert svc._persistence_try_begin(rec.id) is True
+    try:
+        r = svc.recompute_persistence(db_session, rec.id)
+    finally:
+        svc._persistence_end(rec.id)
+    assert r["status"] == "running"
+    assert calls == []
+
+
+def test_recompute_persistence_missing_record_returns_none(db_session):
+    assert svc.recompute_persistence(db_session, 99999) is None
+
+
+def test_run_backtest_still_completed_when_persistence_fails(db_session, monkeypatch):
+    """持续性检验计算失败只标本模块 failed，回测记录仍 completed（不拖垮回测）。"""
+    ps, _ = _seed(db_session)
+    _patch_data_layer(monkeypatch, None)
+    snapshots = [
+        {"snap_date": date(2026, 7, 29), "total_value": Decimal("100000"),
+         "cash": Decimal("100000"), "market_value": Decimal("0")},
+        {"snap_date": date(2026, 7, 30), "total_value": Decimal("100995"),
+         "cash": Decimal("99995"), "market_value": Decimal("1000")},
+    ]
+    fake_result = {
+        "trades": [], "snapshots": snapshots,
+        "evaluations": {"total_return": Decimal("0.00995")},
+        "strategy_snapshots": {}, "strategy_evaluations": {},
+    }
+    monkeypatch.setattr(svc.BacktestEngine, "run", lambda self, portfolio, **kw: fake_result)
+    monkeypatch.setattr(svc, "build_index_close_series", _fake_index_closes)
+
+    def _boom(*a, **kw):
+        raise RuntimeError("persistence_boom")
+
+    monkeypatch.setattr(svc, "compute_persistence", _boom)
+    result = svc.run_backtest(db_session, ps, _req())
+    rec = db_session.get(BacktestRecord, result["record_id"])
+    assert rec.status == "completed"
+    row = (db_session.query(BacktestPersistenceAnalysis)
+           .filter_by(backtest_record_id=rec.id).one())
+    assert row.status == "failed"
+    assert "persistence_boom" in row.error
 
 
 def test_ensure_pool_clone_copies_params_and_swaps_pool(db_session):
