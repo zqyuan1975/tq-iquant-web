@@ -187,7 +187,8 @@ def test_fix_requires_two_days_then_applies_with_audit(db, monkeypatch):
     assert d["sheet_id"] == fixed["sheet_id"] and d["at"]
 
     # 修正后再次对账 → 无差异，未处理清单清空
-    assert rc.run(db, asof="2026-12-01")["n_diff"] == 0
+    # 修正单按当日入账，因此要用「今天」对账；写死 2026-12-01 会在跨日后仍看到旧差异
+    assert rc.run(db, asof=date.today().isoformat())["n_diff"] == 0
     assert rc.status()["n_open"] == 0
 
 

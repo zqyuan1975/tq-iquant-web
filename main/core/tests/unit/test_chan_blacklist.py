@@ -125,15 +125,19 @@ def test_block_and_release_validate_operator_reason_length(db):
 
 def test_expiry_by_date_and_today(db):
     from core.chan import chan_blacklist_service as bl
-    bl.block(db, "000333", "利空", "tester", until_mode="date", until_date="2026-12-01")
-    assert bl.is_blocked("000333", "2026-12-01") is not None
-    assert bl.is_blocked("000333", "2026-12-02") is None
-    st = bl.status(day="2026-12-02")
+    from datetime import date, timedelta
+    # 到期口径按运行日裁定：今天生效、明天失效，不写死具体日期（跨日会假失败）
+    today = date.today().isoformat()
+    tomorrow = (date.today() + timedelta(days=1)).isoformat()
+    bl.block(db, "000333", "利空", "tester", until_mode="date", until_date=today)
+    assert bl.is_blocked("000333", today) is not None
+    assert bl.is_blocked("000333", tomorrow) is None
+    st = bl.status(day=tomorrow)
     assert st["entries"][0]["status"] == "expired" and st["n_active"] == 0
 
     bl.block(db, "600011", "当日利空", "tester", until_mode="today")
-    assert bl.is_blocked("600011", "2026-12-01") is not None
-    assert bl.is_blocked("600011", "2026-12-02") is None
+    assert bl.is_blocked("600011", today) is not None
+    assert bl.is_blocked("600011", tomorrow) is None
 
 
 # ---------------- 拦截：出池 / 确认 / 建单 ----------------
