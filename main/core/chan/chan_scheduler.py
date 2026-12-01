@@ -536,6 +536,13 @@ def run_boundary(now: Optional[datetime] = None,
         # 30 分钟量能影子统计（2026-12-01）：逐票把「若加量能条件是否通过」写入判定
         # 记录（与 stale/底分型/金叉并列），仅留档——不参与 entry_ok、不建单、不下单。
         _record_volume_shadow(rows, boundary)
+        # 判定记录留档（2026-12-01）：供复盘「盘中信号复核」优先读取，缺失再重算。
+        # 只写 state/intraday_judge/<date>.json，不参与判定/建单；写失败只记 warning。
+        try:
+            from .chan_judge_archive import append as _archive_judgment
+            _archive_judgment(day, boundary, rows)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("判定记录留档失败(%s %s)：%s", day, boundary, exc)
         if hit:
             tri = {"boundary": boundary, "codes": [r["code"] for r in hit],
                    "detail": {r["code"]: _detail_with_shadow(r) for r in hit},

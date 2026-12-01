@@ -1,0 +1,93 @@
+"""30 分钟判定记录落盘（复盘「盘中信号复核」优先读取，缺失再重算）。
+
+只存**判定结论**（底分型/金叉/量能影子/stale/文案），不存行情；按交易日一个
+JSON，以 ``boundary|code`` 为键合并（同键覆盖重写）。写失败只记 warning：
+这是留档，不是交易链路，绝不允许影响实盘判定与建单。
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+from datetime import datetime
+from pathlib import Path
+from typing import Any, Dict, Iterable, List
+
+from .adapter import vendor_path
+
+logger = logging.getLogger(__name__)
+
+#: 落盘字段（与 run_intraday 的行字段同名，复盘可直接复用）
+_FIELDS = ("status", "entry_ok", "macd_golden_cross", "bottom_fractal",
+           "stale", "volume_shadow", "detail", "bars", "last_bar")
+
+
+def _dir() -> Path:
+    return Path(vendor_path()) / "state" / "intraday_judge"
+
+
+def day_path(day: str) -> Path:
+    return _dir() / f"{str(day).replace('-', '')[:8]}.json"
+
+
+def append(day: str, boundary: str, rows: Iterable[Dict[str, Any]]) -> int:
+    """把某边界的逐票判定并入当日记录文件，返回写入条数（失败返回 0）。"""
+    try:
+        p = day_path(day)
+        data: Dict[str, Any] = {"date": str(day)[:10], "judgments": {}}
+        if p.is_file():
+            data = json.loads(p.read_text(encoding="utf-8")) or data
+        store = data.setdefault("judgments", {})
+        n = 0
+        for r in rows or []:
+            code = str(r.get("code") or "").zfill(6)
+            if not code:
+                continue
+            rec = {"boundary": boundary, "name": r.get("name"),
+                   "saved_at": datetime.now().isoformat()}
+            rec.update({k: r.get(k) for k in _FIELDS})
+            store[f"{boundary}|{code}"] = rec
+            n += 1
+        p.parent.mkdir(parents=True, exist_ok=True)
+        tmp = p.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, p)
+        return n
+    except Exception as exc:  # noqa: BLE001 — 留档失败不得影响交易链路
+        logger.warning("30分钟判定记录落盘失败(%s %s)：%s", day, boundary, exc)
+        return 0
+
+
+def load_day(day: str) -> Dict[str, Dict[str, Any]]:
+    """读某日「14:30 边界」判定记录 → {code: 记录}；无文件/坏文件返回空。"""
+    try:
+        p = day_path(day)
+        if not p.is_file():
+            return {}
+        data = json.loads(p.read_text(encoding="utf-8")) or {}
+    except (OSError, ValueError):
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    for key, rec in (data.get("judgments") or {}).items():
+        try:
+            boundary, code = str(key).split("|", 1)
+        except ValueError:
+            continue
+        if boundary == "14:30" and isinstance(rec, dict):
+            out[code] = dict(rec)
+    return out
+
+
+def boundaries_of(day: str) -> List[str]:
+    """该日已落盘的边界列表（复盘用于标注「记录」覆盖到哪些时点）。"""
+    try:
+        p = day_path(day)
+        if not p.is_file():
+            return []
+        data = json.loads(p.read_text(encoding="utf-8")) or {}
+    except (OSError, ValueError):
+        return []
+    found = set()
+    for key in (data.get("judgments") or {}):
+        found.add(str(key).split("|", 1)[0])
+    return sorted(found)

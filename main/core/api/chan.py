@@ -64,7 +64,16 @@ def _db():
 
 @router.get("/review/dates")
 def review_dates():
-    return ok({"dates": review.list_dates(), **review.coverage()})
+    """可查询日期：交易日历 × 缓存覆盖区间，逐日带 has_report/in_cache/rebuildable。"""
+    return ok({"dates": review.list_dates(), "items": review.date_items(),
+               **review.coverage()})
+
+
+@router.get("/review/intraday")
+@_vendor_guarded
+def review_intraday(date: str = Query(..., description="YYYYMMDD")):
+    """盘中 30 分钟信号复核：该日候选池在次日 14:30 收线根的判定/建单/成交。"""
+    return ok(review.intraday_review(date))
 
 
 @router.get("/review")

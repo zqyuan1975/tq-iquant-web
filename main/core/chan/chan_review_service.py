@@ -16,7 +16,8 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .adapter import chan_module, vendor_path, D
-from .chan_engine_runner import run_signals
+from .chan_engine_runner import run_intraday, run_signals
+from .chan_judge_archive import load_day as load_judge_day
 
 # 三步法闸判定缓存（命令单层，(code, trade_date) → 结论；进程内复用防重复子进程）
 _GATE_CACHE: Dict[tuple, Dict[str, Any]] = {}
@@ -275,27 +276,280 @@ def _cache_dir() -> Path:
     return Path(vendor_path()) / "state" / "data_cache"
 
 
-def list_dates() -> List[str]:
-    """列出所有可查询日期（归档报告 + K 线缓存覆盖）。"""
-    dates = set()
+_CAL_CACHE: Dict[str, Any] = {"key": None, "dates": []}
+
+
+def _report_dates() -> set:
+    out = set()
     for p in _reports_dir().glob("report_*.md"):
         stem = p.stem.replace("report_", "")
         if len(stem) == 8 and stem.isdigit():
-            dates.add(f"{stem[:4]}-{stem[4:6]}-{stem[6:]}")
-    # 缓存覆盖起点：从日线缓存里取每票首末日期
-    for p in _cache_dir().glob("A_*_day.json"):
+            out.add(f"{stem[:4]}-{stem[4:6]}-{stem[6:]}")
+    return out
+
+
+def _trading_calendar() -> List[str]:
+    """交易日历：日线缓存里出现过的全部交易日（219 只取并集）。
+
+    为什么不用单只票：停牌/次新会让单票日历缺日；为什么不用「首末日期」：
+    那样区间中间的交易日全部丢失（旧实现正是如此，428 个交易日只给出 32 个）。
+    解析成本按「文件 + mtime」做进程内缓存，缓存不变就不重复读盘。
+    """
+    files = sorted(_cache_dir().glob("A_*_day.json"))
+    try:
+        key = tuple((p.name, p.stat().st_mtime_ns) for p in files)
+    except OSError:
+        key = None
+    if key is not None and _CAL_CACHE.get("key") == key:
+        return list(_CAL_CACHE["dates"])
+    dates = set()
+    for p in files:
         try:
-            payload = json.loads(p.read_text(encoding="utf-8"))
-            rows = payload.get("rows") or []
-            if not rows:
-                continue
-            first, last = rows[0].get("date"), rows[-1].get("date")
-            for d in (first, last):
-                if d and isinstance(d, str):
-                    dates.add(str(d)[:10])
-        except (OSError, ValueError, KeyError, TypeError):
+            rows = json.loads(p.read_text(encoding="utf-8")).get("rows") or []
+        except (OSError, ValueError):
             continue
-    return sorted(dates)
+        for r in rows:
+            d = r.get("date")
+            if isinstance(d, str) and len(d) >= 10:
+                dates.add(d[:10])
+    out = sorted(dates)
+    if key is not None:
+        _CAL_CACHE["key"], _CAL_CACHE["dates"] = key, out
+    return out
+
+
+def list_dates() -> List[str]:
+    """可查询日期＝交易日历 × 日线缓存覆盖区间（覆盖内每个交易日都给）。
+
+    旧实现是「归档报告文件名 ∪ 每只票缓存的首/末两天」，导致 428 个交易日只列
+    出 32 个（其余交易日即便有数据也选不到），且 23 个"边界日"选了必然无报告。
+    现在按交易日历给全量；有没有报告由 :func:`date_items` 标状态，不在这里过滤。
+    """
+    return sorted(set(_trading_calendar()) | _report_dates())
+
+
+def date_items() -> List[Dict[str, Any]]:
+    """下拉逐日状态：``has_report`` / ``in_cache`` / ``rebuildable``。
+
+    ``dates`` 保持纯字符串数组（前端既有逻辑不动），状态只做增补字段：
+      - has_report ：该日有归档复盘（reports/report_YYYYMMDD.md）
+      - in_cache   ：该日在日线缓存覆盖区间内（有数据、可判定）
+      - rebuildable：可由缓存 PIT 重算（当前等价 in_cache）
+    """
+    cal = set(_trading_calendar())
+    reports = _report_dates()
+    return [{"date": d,
+             "has_report": d in reports,
+             "in_cache": d in cal,
+             "rebuildable": d in cal} for d in sorted(cal | reports)]
+
+
+_CAND_CACHE: Dict[str, Any] = {}
+
+
+def _next_trading_day(day: str) -> Optional[str]:
+    """交易日历里 day 之后的下一个交易日（无则 None）。"""
+    for d in _trading_calendar():
+        if d > day:
+            return d
+    return None
+
+
+def candidates_of(day: str) -> Dict[str, Any]:
+    """某日三步选股候选池（与调度器 ``compute_candidates`` 同一套判据与顺序）。
+
+    买点成立（vendored ``analyze_buy_signals``）→ 剔除利空名单 → 威科夫 ≥2 且
+    均线 ≥5（:func:`three_step_gate`，阈值取 ``chan.three_step``）。逐日进程内缓存。
+    """
+    hit = _CAND_CACHE.get(day)
+    if hit is not None:
+        return dict(hit)
+    out: Dict[str, Any] = {"date": day, "candidates": [], "buy_count": 0,
+                           "blocked": [], "gate_failed": [], "error": None}
+    try:
+        res = run_signals(get_codes(), day)
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = f"信号计算失败：{exc}"
+        return out
+    rows = res.get("rows") or []
+    out["buy_count"] = len(rows)
+    try:
+        from core.chan.chan_blacklist_service import active_map
+        blocked = active_map(day)
+    except Exception:  # noqa: BLE001
+        blocked = {}
+    out["blocked"] = sorted(blocked)
+    buy = [str(r.get("code") or "").zfill(6) for r in rows
+           if str(r.get("buy_action") or "") == "买入"
+           and str(r.get("code") or "").zfill(6) not in blocked]
+    if buy:
+        try:
+            # 一次批量预热窗口分数（与调度器同做法），逐票闸直接命中缓存
+            wyckoff_window_scores(buy, day)
+        except Exception:  # noqa: BLE001
+            pass
+    for c in buy:
+        g = three_step_gate(c, day)
+        if not g.get("ok"):
+            out["gate_failed"].append({"code": c,
+                                       "wyckoff_score": g.get("wyckoff_score"),
+                                       "ma_score": g.get("ma_score")})
+            continue
+        rec = next((r for r in rows if str(r.get("code") or "").zfill(6) == c), {})
+        out["candidates"].append({
+            "code": c, "name": rec.get("name"), "buy_signal": rec.get("buy_signal"),
+            "entry_price": rec.get("entry_price"), "stop_loss": rec.get("stop_loss"),
+            "wyckoff_score": g.get("wyckoff_score"), "ma_score": g.get("ma_score"),
+        })
+    _CAND_CACHE[day] = out
+    return dict(out)
+
+
+def _sheets_of(trade_date: str, codes: List[str]) -> Dict[str, Dict[str, Any]]:
+    """该交易日的缠论命令单摘要 → {code: 记录}（建单/成交的事实来源）。"""
+    if not codes:
+        return {}
+    try:
+        from core.db import SessionLocal
+        from core.models import ChanOrderSheet
+    except Exception:  # noqa: BLE001
+        return {}
+    try:
+        db = SessionLocal()
+    except Exception:  # noqa: BLE001
+        return {}
+    try:
+        q = (db.query(ChanOrderSheet)
+             .filter(ChanOrderSheet.trade_date == date.fromisoformat(trade_date))
+             .filter(ChanOrderSheet.code.in_(codes)))
+        out: Dict[str, Dict[str, Any]] = {}
+        for r in q.all():
+            out[str(r.code).zfill(6)] = {
+                "sheet_id": r.id, "status": r.status,
+                "signal_name": r.signal_name, "signal_type": r.signal_type,
+                "filled_qty": r.filled_qty,
+                "filled_price": (float(r.filled_price)
+                                 if r.filled_price is not None else None),
+                "hidden": bool(getattr(r, "hidden_at", None)),
+            }
+        return out
+    except Exception:  # noqa: BLE001
+        return {}
+    finally:
+        try:
+            db.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _blocked_at(j: Dict[str, Any], sheet: Dict[str, Any]) -> Optional[str]:
+    """没走到成交的那一步卡在哪（人话原因，可多条并列）。"""
+    if not j:
+        return "无判定数据（无判定记录且 30 分钟缓存无法重算）"
+    st = str(j.get("status") or "")
+    if st == "insufficient":
+        return "30分钟数据不足（<30 根）"
+    if j.get("stale") or st == "stale_bar":
+        return "该日 14:30 收线根缺失（stale，不拿上一根顶替）"
+    why = []
+    if not j.get("bottom_fractal"):
+        why.append("底分型未成立")
+    if not j.get("macd_golden_cross"):
+        why.append("MACD 未金叉")
+    if not j.get("entry_ok"):
+        return "、".join(why) or "入场判据未成立"
+    if not sheet:
+        return "判定成立但未建单（自动交易关闭／不在 14:30–14:50 窗口／纪律闸拦截）"
+    s = str(sheet.get("status") or "")
+    return {"draft": "已建单待审批", "approved": "已审批待执行",
+            "rejected": "纪律闸拒绝", "submitted": "已报未成交",
+            "canceled": "已撤单", "expired": "已过期"}.get(s) or (
+        "已成交" if sheet.get("filled_qty") else None)
+
+
+def intraday_review(day: str) -> Dict[str, Any]:
+    """「盘中 30 分钟信号复核」：该日候选池在**次日 14:30 收线根**的判定结果。
+
+    口径与实盘判定完全同一份代码：``run_intraday`` → vendored
+    ``min30_entry_check``（MACD 金叉 + 底分型）＋ 同一 stale 闸（缺该日 14:30
+    收线根即判 stale，不拿上一根顶替）＋ 同一量能影子口径。
+
+    数据来源优先级：**已有判定记录**（``state/intraday_judge/<date>.json``，
+    由调度器每次边界落盘）→ 缺失时用 30 分钟缓存按同一判据重算；每行标
+    ``source``（记录/重算）。建单与成交来自 ``chan_order_sheet``（事实记录）。
+    """
+    norm = str(day).replace("-", "")
+    if len(norm) != 8 or not norm.isdigit():
+        return {"date": day, "rows": [], "error": "日期格式应为 YYYYMMDD"}
+    d = f"{norm[:4]}-{norm[4:6]}-{norm[6:]}"
+    cand = candidates_of(d)
+    base: Dict[str, Any] = {
+        "date": d, "trade_date": None,
+        "candidates": cand.get("candidates") or [],
+        "buy_count": cand.get("buy_count"), "blocked": cand.get("blocked") or [],
+        "gate_failed": cand.get("gate_failed") or [], "rows": [],
+        "error": cand.get("error"),
+    }
+    if cand.get("error"):
+        return base
+    if not base["candidates"]:
+        base["note"] = "该日无三步选股候选（买点成立且威科夫≥2、均线≥5 的标的为 0）"
+        return base
+    nxt = _next_trading_day(d)
+    if not nxt:
+        base["note"] = "缓存未覆盖该日之后的交易日，暂无可复核的次日 14:30"
+        for c in base["candidates"]:
+            c.update({"judge_date": None, "judge_status": None, "entry_ok": False,
+                      "bottom_fractal": False, "macd_golden_cross": False,
+                      "stale": False, "volume_ratio": None, "volume_pass": None,
+                      "volume_threshold": None, "judge_detail": None,
+                      "ordered": False, "filled": False, "order": None,
+                      "blocked_at": "缓存未覆盖次日，无法复核", "source": "无数据"})
+            base["rows"].append(c)
+        return base
+    base["trade_date"] = nxt
+    codes = [c["code"] for c in base["candidates"]]
+    recorded = load_judge_day(nxt)
+    judged: Dict[str, Dict[str, Any]] = {}
+    src: Dict[str, str] = {}
+    for c in codes:
+        if c in recorded:
+            judged[c], src[c] = recorded[c], "记录"
+    miss = [c for c in codes if c not in judged]
+    if miss:
+        try:
+            res = run_intraday(codes=miss, include_forming=False, as_of=nxt)
+            for r in res.get("rows") or []:
+                code = str(r.get("code") or "").zfill(6)
+                judged[code], src[code] = r, "重算"
+        except Exception as exc:  # noqa: BLE001
+            base["error"] = f"次日 14:30 判定重算失败：{exc}"
+    sheets = _sheets_of(nxt, codes)
+    for c in base["candidates"]:
+        code = c["code"]
+        j = judged.get(code) or {}
+        sh = sheets.get(code) or {}
+        shadow = j.get("volume_shadow") or {}
+        c.update({
+            "judge_date": nxt,
+            "judge_status": j.get("status"),
+            "entry_ok": bool(j.get("entry_ok")),
+            "bottom_fractal": bool(j.get("bottom_fractal")),
+            "macd_golden_cross": bool(j.get("macd_golden_cross")),
+            "stale": bool(j.get("stale")),
+            "volume_ratio": shadow.get("ratio"),
+            "volume_pass": shadow.get("pass"),
+            "volume_threshold": shadow.get("threshold"),
+            "judge_detail": j.get("detail"),
+            "ordered": bool(sh),
+            "filled": bool(sh.get("filled_qty")),
+            "order": sh or None,
+            "blocked_at": _blocked_at(j, sh),
+            "source": src.get(code, "无数据"),
+        })
+        base["rows"].append(c)
+    base["sources"] = sorted({r["source"] for r in base["rows"]})
+    return base
 
 
 def coverage() -> Dict[str, Any]:
