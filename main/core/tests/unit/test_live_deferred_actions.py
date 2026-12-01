@@ -153,6 +153,31 @@ def _queue_order(engine, row):
     return order
 
 
+def test_list_deferred_orders_moves_waiting_marker_to_status_note():
+    """运行中会话的待放行列表（引擎序列化，非 svc 回退路径）：
+
+    历史 marker（waiting_first_bar:since=…）不得出现在错误列，等待说明走
+    status_note；日线级给「等 T+1 开盘」且不含 00:00:00。
+    """
+    factory, _ = _db_factory()
+    port, _ = _portfolio()
+    engine = _engine(factory, port, _StubDispatcher())
+    db = factory()
+    row = _deferred_row(db, bar_time=datetime(2026, 11, 30, 0, 0))
+    row.error_message = "waiting_first_bar:since=2026-11-30T00:00"
+    db.commit()
+
+    item = engine.list_deferred_orders()[0]
+    assert "waiting_first_bar" not in (item["error_message"] or "")
+    assert item["error_message"] == ""
+    note = item["status_note"]
+    assert note["code"] == "deferred_daily_next_open"
+    assert "等 T+1 开盘" in note["text"]
+    assert "00:00" not in note["text"]
+    assert note["date"] == "2026-11-30"
+    db.close()
+
+
 # ---- 列表 ----
 
 def test_list_deferred_orders_marks_memory_and_retry():
@@ -369,4 +394,137 @@ def test_abandon_requires_deferred_status_and_confirm_less_is_api_level():
         engine.abandon_deferred_order(row.id)
     with pytest.raises(LookupError):
         engine.abandon_deferred_order(123456)
+    db.close()
+
+
+# ---- 顺延买单资金闸（2026-12-01）----
+
+def _buy_order(quantity: int, price: str = "9.3") -> OrderEvent:
+    return OrderEvent(
+        strategy_id=1, portfolio_id=1, stock_code=_STOCK,
+        trade_type=TradeType.BUY, signal_type=SignalType.OPEN,
+        quantity=quantity, price=Decimal(price),
+        bar_time=_SIGNAL_DAY, signal_name="open_sig",
+    )
+
+
+def _submit_deferred(engine, db, port, order):
+    engine._submit_one_order(db, port, order, "1d", post_close=True)
+    engine._drain_decisions(db, port)
+    db.commit()
+
+
+def _cash_events(db, action=None):
+    q = db.query(LiveDecisionEvent).filter(
+        LiveDecisionEvent.gate == "insufficient_cash")
+    if action:
+        q = q.filter(LiveDecisionEvent.action == action)
+    return q.all()
+
+
+def test_deferred_buy_skipped_when_cash_below_target_share():
+    """顺延单建单即过资金闸：可用 < 目标份额 80% → 整笔不排队 + 可读事件。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio()
+    engine = _engine(factory, port, _StubDispatcher())
+    engine._buy_available_cash = lambda *_a, **_k: Decimal("2000")
+    db = factory()
+
+    _submit_deferred(engine, db, port, _buy_order(600))
+
+    assert engine._signal_bar_deferred == []
+    assert db.query(LiveOrder).count() == 0
+    events = _cash_events(db, "skip")
+    assert len(events) == 1
+    assert "资金不足" in (events[0].message or "")
+    assert "差" in (events[0].message or "")
+    db.close()
+
+
+def test_deferred_buy_shrinks_to_available_cash():
+    """可用够 80% 门槛但不足目标 → 按可用现金缩到整手后排队。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio()
+    engine = _engine(factory, port, _StubDispatcher())
+    engine._buy_available_cash = lambda *_a, **_k: Decimal("5000")
+    db = factory()
+
+    order = _buy_order(600)
+    _submit_deferred(engine, db, port, order)
+
+    assert order.quantity == 500
+    assert order.target_quantity == 600
+    row = db.query(LiveOrder).one()
+    assert row.status == "deferred" and row.quantity == 500
+    assert len(_cash_events(db, "shrink")) == 1
+    db.close()
+
+
+def test_deferred_buys_deduct_cash_sequentially():
+    """同轮多笔顺延买单逐笔扣减：前一笔占用后，后一笔不足门槛即跳过。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio()
+    engine = _engine(factory, port, _StubDispatcher())
+    engine._buy_available_cash = lambda *_a, **_k: Decimal("5500")
+    db = factory()
+
+    _submit_deferred(engine, db, port, _buy_order(600))
+    _submit_deferred(engine, db, port, _buy_order(600))
+
+    rows = db.query(LiveOrder).all()
+    assert len(rows) == 1 and rows[0].quantity == 500
+    assert len(engine._signal_bar_deferred) == 1
+    assert len(_cash_events(db, "skip")) == 1
+    db.close()
+
+
+def test_release_rejected_when_current_cash_short_with_shortfall():
+    """放行前按当前可用现金复核：超出即拒绝并回报缺口，单子回队不丢。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio()
+    engine = _engine(factory, port, _StubDispatcher())
+    engine._refresh_release_price = lambda order: None
+    engine._buy_available_cash = lambda *_a, **_k: Decimal("100")
+    db = factory()
+    row = _deferred_row(db)
+    target = _queue_order(engine, row)
+
+    result = engine.release_deferred_order(row.id)
+
+    assert result["status"] == "blocked"
+    assert result["reason"] == "insufficient_cash"
+    assert result["required"] == pytest.approx(930.0)
+    assert result["available"] == pytest.approx(100.0)
+    assert result["shortfall"] == pytest.approx(830.0)
+    assert "还差" in result["message"]
+    assert target in engine._signal_bar_deferred
+    db.expire_all()
+    assert db.query(LiveOrder).filter(LiveOrder.id == row.id).one().status == "deferred"
+    events = db.query(LiveDecisionEvent).filter(
+        LiveDecisionEvent.gate == "deferred_manual",
+        LiveDecisionEvent.action == "block").all()
+    assert events and "还差" in (events[0].message or "")
+    db.close()
+
+
+def test_list_deferred_orders_reports_cash_shortfall_in_release_order():
+    """列表按放行顺序逐笔扣减可用现金：后面的单标出还差多少且不可达。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio()
+    engine = _engine(factory, port, _StubDispatcher())
+    engine._buy_available_cash = lambda *_a, **_k: Decimal("1000")
+    db = factory()
+    row1 = _deferred_row(db)
+    row2 = _deferred_row(db)
+    _queue_order(engine, row1)
+    _queue_order(engine, row2)
+
+    items = {i["id"]: i for i in engine.list_deferred_orders()}
+    assert items[row1.id]["required_amount"] == pytest.approx(930.0)
+    assert items[row1.id]["cash_available"] == pytest.approx(1000.0)
+    assert items[row1.id]["shortfall"] == 0.0
+    assert items[row1.id]["reachable"] is True
+    assert items[row2.id]["cash_available"] == pytest.approx(70.0)
+    assert items[row2.id]["shortfall"] == pytest.approx(860.0)
+    assert items[row2.id]["reachable"] is False
     db.close()

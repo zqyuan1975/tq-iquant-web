@@ -75,6 +75,8 @@ except Exception:
 from core.engine.bar_poller import BarPoller
 from core.engine.live_engine import LiveEngine
 from core.engine.live.breaker import manual_reset_reanchor_enabled
+from core.engine.live.order_status import (
+    order_status_note, signal_status_note, strip_status_markers)
 from core.engine.position import Position
 from core.engine.format import dec_money
 from core.engine.decision import summarize_decisions
@@ -784,10 +786,10 @@ def session_baseline_value(session_row) -> Optional[float]:
     return None
 
 
-def latest_account_total_asset(db: Session, session_id: int) -> Optional[float]:
-    """最近一次账户快照的真实总资产（供「只缩不放」的 min 截断与重置锚点）。"""
+def latest_account_snapshot_row(db: Session, session_id: int):
+    """本会话最近一次账户快照（取不到返回 None；异常按无数据处理）。"""
     try:
-        row = (
+        return (
             db.query(LiveAccountSnapshot)
             .filter(LiveAccountSnapshot.live_session_id == session_id)
             .order_by(LiveAccountSnapshot.id.desc())
@@ -795,6 +797,11 @@ def latest_account_total_asset(db: Session, session_id: int) -> Optional[float]:
         )
     except Exception:  # noqa: BLE001 — 取不到按无数据，不阻断启动
         return None
+
+
+def latest_account_total_asset(db: Session, session_id: int) -> Optional[float]:
+    """最近一次账户快照的真实总资产（供「只缩不放」的 min 截断与重置锚点）。"""
+    row = latest_account_snapshot_row(db, session_id)
     if row is None:
         return None
     try:
@@ -826,6 +833,189 @@ def resolve_effective_baseline(db: Session, session_row, session_id: int) -> Opt
     if total is not None and total < value:
         return total
     return value
+
+
+def split_baseline_amount(base_value, weights: List[float]) -> List[Decimal]:
+    """按权重把会话基准切给各组合（最大余数法落到分，最后一组承接余数）。
+
+    与 ``build_engine`` 起账切分同一实现——展示用的「各组合生效资金」必须与
+    真正起账切出来的数逐分一致，否则页面上的基准与实际仓位口径会打架。
+    """
+    count = len(weights)
+    if count == 0:
+        return []
+    base_dec = Decimal(str(base_value)).quantize(Decimal("0.01"))
+    total_weight = sum(weights)
+    out: List[Decimal] = []
+    remaining = base_dec
+    for idx, weight in enumerate(weights):
+        last = idx == count - 1
+        if total_weight > 0:
+            if last:
+                amt = remaining
+            else:
+                amt = (base_dec * Decimal(str(weight)) / Decimal(str(total_weight))
+                       ).quantize(Decimal("0.01"))
+                if amt > remaining:
+                    amt = remaining
+                remaining -= amt
+        else:
+            amt = (base_dec / Decimal(count)).quantize(Decimal("0.01"))
+            if last:
+                amt = remaining
+            remaining -= amt
+        out.append(amt)
+    return out
+
+
+# 资金基准来源标签（会话状态接口 / 前端横幅共用，禁止各写一份字面量）。
+CAPITAL_BASELINE_SOURCE_FILLED = "live_capital"
+CAPITAL_BASELINE_SOURCE_FALLBACK = "initial_capital"
+# 基准变更的顺延单口径：顺延单数量不重算，只能放弃或重跑。
+CAPITAL_BASELINE_DEFERRED_NOTE = (
+    "基准变更只影响新信号；存量顺延单不会按新基准重算，需放弃或重跑")
+
+
+def capital_baseline_status(
+    db: Session,
+    session_id: int,
+    session_row=None,
+    links=None,
+    probe: bool = False,
+) -> Optional[dict]:
+    """资金基准来源与**实际生效值**（2026-12-01：回落不再静默）。
+
+    口径（与 build_engine 起账同一实现）：
+      * ``source=live_capital``：会话填写了基准 → ``effective_value`` =
+        min(填写值, 真实总资产)（只缩不放），按各组合 initial_capital 占比切分；
+      * ``source=initial_capital``：未填写 → 各组合按自身 ``initial_capital``
+        起账，``fallback=True``，页面红字提示 + 引擎每日落一条 decision 事件
+        （gate=capital_baseline / action=fallback）。
+
+    账户资产：``counter_total_asset`` 优先取本会话最近账户快照；``probe=True``
+    先实时探测通道（只读，不下单），失败再回退快照。**建议基准取总资产，
+    不是可用现金**（可用现金只在页面上作参考，不参与基准计算）。
+    """
+    session = session_row
+    if session is None:
+        session = db.query(LiveSession).filter(LiveSession.id == session_id).first()
+    if session is None:
+        return None
+    if links is None:
+        links = (
+            db.query(LiveSessionPortfolio)
+            .filter(LiveSessionPortfolio.session_id == session_id)
+            .all()
+        )
+    pids = [int(link.portfolio_strategy_id) for link in links]
+    ps_rows = {}
+    if pids:
+        ps_rows = {
+            row.id: row for row in
+            db.query(PortfolioStrategy).filter(PortfolioStrategy.id.in_(pids)).all()
+        }
+    filled_value = session_baseline_value(session)
+    effective_value = resolve_effective_baseline(db, session, session_id)
+    fallback = effective_value is None
+
+    weights: List[float] = []
+    initial_caps: List[float] = []
+    for pid in pids:
+        row = ps_rows.get(pid)
+        try:
+            cap = float(getattr(row, "initial_capital", 0) or 0) if row else 0.0
+        except (TypeError, ValueError):
+            cap = 0.0
+        initial_caps.append(cap)
+        weights.append(cap)
+    split = split_baseline_amount(effective_value, weights) if not fallback else []
+    portfolio_items = []
+    effective_total = Decimal("0")
+    for idx, pid in enumerate(pids):
+        if fallback:
+            amt = Decimal(str(initial_caps[idx])).quantize(Decimal("0.01"))
+        else:
+            amt = split[idx]
+        effective_total += amt
+        portfolio_items.append({
+            "portfolio_id": pid,
+            "initial_capital": initial_caps[idx],
+            "effective_capital": float(amt),
+        })
+
+    # 柜台总资产（建议基准）：优先实时探测（probe），否则用最近快照。
+    counter_total = None
+    counter_cash = None
+    counter_at = None
+    counter_source = None
+    if probe:
+        preview, _error = account_preview_by_engine(
+            db, session_engine(session), mode=getattr(session, "mode", None))
+        if preview:
+            counter_total = preview.get("total_asset")
+            counter_cash = preview.get("available")
+            counter_at = preview.get("captured_at")
+            counter_source = preview.get("source")
+    if counter_total is None:
+        snap = latest_account_snapshot_row(db, session_id)
+        if snap is not None:
+            try:
+                counter_total = (
+                    float(snap.total_asset)
+                    if snap.total_asset is not None else None)
+                counter_cash = (
+                    float(snap.available_cash)
+                    if getattr(snap, "available_cash", None) is not None else None)
+            except (TypeError, ValueError):
+                counter_total = None
+            counter_at = (
+                snap.captured_at.isoformat() if snap.captured_at else None)
+            counter_source = "snapshot"
+
+    try:
+        deferred_count = int(
+            db.query(func.count(LiveOrder.id))
+            .filter(
+                LiveOrder.live_session_id == session_id,
+                LiveOrder.status == "deferred",
+            )
+            .scalar() or 0)
+    except Exception:  # noqa: BLE001 — 计数失败不影响基准展示
+        deferred_count = 0
+
+    effective_total = effective_total.quantize(Decimal("0.01"))
+    hint = ""
+    if fallback:
+        hint = ("资金基准未设置，当前按组合初始资金 %s 执行，仓位按此计算"
+                % _money_text(effective_total))
+    return {
+        "source": (CAPITAL_BASELINE_SOURCE_FALLBACK if fallback
+                   else CAPITAL_BASELINE_SOURCE_FILLED),
+        "fallback": fallback,
+        "filled_value": filled_value,
+        "effective_value": effective_value,
+        "effective_total": float(effective_total),
+        "baseline_mode": getattr(session, "baseline_mode", None),
+        "baseline_set_at": getattr(session, "baseline_set_at", None),
+        "baseline_version": int(getattr(session, "baseline_version", 0) or 0),
+        "portfolios": portfolio_items,
+        "counter_total_asset": counter_total,
+        "counter_available_cash": counter_cash,
+        "counter_captured_at": counter_at,
+        "counter_source": counter_source,
+        "suggested_value": counter_total,
+        "hint": hint,
+        "deferred_order_count": deferred_count,
+        "deferred_recalc_notice": CAPITAL_BASELINE_DEFERRED_NOTE,
+    }
+
+
+def _money_text(value) -> str:
+    """金额文案（千分位两位小数）；异常回退原样字符串。"""
+    try:
+        return "{:,.2f}".format(float(value))
+    except (TypeError, ValueError):
+        return str(value)
 
 
 def make_dispatcher(engine: str, mode: str = "simulation", session_id: int = 0):
@@ -1968,24 +2158,9 @@ def build_engine(
     # 回测口径；实盘基准是会话级覆盖）。取不到基准时保持旧行为。
     if baseline_effective is not None and baseline_weights:
         base_dec = Decimal(str(baseline_effective)).quantize(Decimal("0.01"))
-        total_weight = sum(w for _, w in baseline_weights)
-        remaining = base_dec
-        for idx, (port, weight) in enumerate(baseline_weights):
-            last = idx == len(baseline_weights) - 1
-            if total_weight > 0:
-                if last:
-                    amt = remaining
-                else:
-                    amt = (base_dec * Decimal(str(weight)) / Decimal(str(total_weight))
-                           ).quantize(Decimal("0.01"))
-                    if amt > remaining:
-                        amt = remaining
-                    remaining -= amt
-            else:
-                amt = (base_dec / Decimal(len(baseline_weights))).quantize(Decimal("0.01"))
-                if last:
-                    amt = remaining
-                remaining -= amt
+        amounts = split_baseline_amount(
+            base_dec, [w for _, w in baseline_weights])
+        for (port, _weight), amt in zip(baseline_weights, amounts):
             port.account.initial_capital = amt
             port.account.cash = amt
         logger.info(
@@ -1993,6 +2168,21 @@ def build_engine(
             session_id, base_dec,
             [str(p.account.initial_capital) for p, _ in baseline_weights],
         )
+
+    # 资金基准来源快照（2026-12-01）：交给引擎，供「未设置基准 → 每日一条
+    # capital_baseline/fallback 事件」使用；回落不再是只写日志的静默行为。
+    _capital_baseline_cfg = {
+        "source": (
+            CAPITAL_BASELINE_SOURCE_FILLED if baseline_effective is not None
+            else CAPITAL_BASELINE_SOURCE_FALLBACK),
+        "fallback": baseline_effective is None,
+        "filled_value": session_baseline_value(session_row),
+        "effective_value": baseline_effective,
+        "effective_total": (
+            float(sum((p.account.initial_capital
+                       for p, _ in baseline_weights), Decimal("0")))
+            if baseline_weights else None),
+    }
 
     # 批量查 Formula，建 {strategy_id: formula_name} + {formula_name: formula_count}
     # formula_count（Q4 决策4）为公式级注入根数：实盘注入 count 来自该字段，非全局 200。
@@ -2393,6 +2583,8 @@ def build_engine(
         dispatcher=dispatcher,
         bar_poller=poller,
         db_session_factory=db_session_factory,
+        # 资金基准来源（2026-12-01）：未设置基准时每日落一条 fallback 事件
+        capital_baseline=_capital_baseline_cfg,
         tq_formula=TQFormula(),
         formula_by_strategy=formula_by_strategy,
         formula_count=200,
@@ -3316,6 +3508,11 @@ def get_session(db: Session, session_id: int, engine: Optional[LiveEngine] = Non
             if getattr(session, "baseline_value", None) is not None else None),
         "baseline_version": int(getattr(session, "baseline_version", 0) or 0),
         "baseline_set_at": getattr(session, "baseline_set_at", None),
+        # 资金基准来源与生效值（2026-12-01）：source=live_capital 填写值 /
+        # initial_capital 回落；fallback=True 时前端红字提示，引擎每日落一条
+        # decision 事件，避免「按组合初始资金执行」只在日志里。
+        "capital_baseline": capital_baseline_status(
+            db, session_id, session_row=session, links=portfolios),
         "adopt_inherited_positions": bool(
             getattr(session, "adopt_inherited_positions", True)),
         # H2 参数绑定（A7）：绑定的回测记录 + 当前参数与快照差异（None=未绑定）
@@ -6302,6 +6499,8 @@ def reset_baseline(
     engines: Optional[Dict[int, LiveEngine]] = None,
     note: Optional[str] = None,
     preserve_peak: bool = False,
+    bump_baseline_version: bool = True,
+    baseline_mode: Optional[str] = None,
 ) -> Tuple[bool, Optional[Tuple]]:
     """收盘后重置资金基准 + 成套重锚风控锚点（2026-11-16）。
 
@@ -6423,12 +6622,18 @@ def reset_baseline(
     # 会话基准（live_capital 兼容列同步写，语义 = 实盘资金基准）。
     session.baseline_value = new_base
     session.live_capital = new_base
-    session.baseline_mode = "manual" if value is not None else "total_asset"
+    session.baseline_mode = (
+        baseline_mode or ("manual" if value is not None else "total_asset"))
     session.baseline_set_at = now
-    session.baseline_version = int(session.baseline_version or 0) + 1
+    # 会话级重置（多组合一次性）由 reset_baseline_from_account 调多次本函数：
+    # 只让第一次递增版本，保证「一次人工操作 = 版本 +1」，审计行与顺延单标记同源。
+    if bump_baseline_version:
+        session.baseline_version = int(session.baseline_version or 0) + 1
 
-    # 顺延单打上基准版本（保留信号原始目标量）；数量/价格不动——放行时
-    # _allocate_batch_buys 会按真实可用动态比例缩量。
+    # 顺延单只打基准版本留痕（``live_orders.baseline_version`` 仅审计用）：
+    # **数量/价格一律不动**——基准变更只影响新信号，存量顺延单不会按新基准重算，
+    # 需人工放弃或重跑（页面同步提示）。改数量会变成「用昨天的信号按今天的钱下单」，
+    # 两端不可比，故明确不重算。
     deferred = (
         db.query(LiveOrder)
         .filter(
@@ -6489,6 +6694,108 @@ def reset_baseline(
         session.baseline_version,
     )
     return True, None
+
+
+def reset_baseline_from_account(
+    db: Session,
+    session_id: int,
+    value=None,
+    engines: Optional[Dict[int, LiveEngine]] = None,
+    note: Optional[str] = None,
+    preserve_peak: bool = False,
+) -> Tuple[bool, Optional[dict]]:
+    """按**柜台总资产**重置整会话资金基准（2026-12-01 新增入口）。
+
+    与逐组合 ``reset_baseline`` 的区别只在「谁来决定金额」：
+      * ``value=None`` → 取柜台总资产（最近账户快照；无快照时实时探测一次通道）；
+      * 显式 ``value`` → 仍只缩不放（> 柜台总资产直接 400）。
+    金额口径是**总资产（可用资金 + 持仓市值），不是可用现金**——可用现金只够
+    买多少，而仓位大小按总资产定，用可用现金作基准会让仓位与回测口径脱节。
+
+    一次人工操作 = 版本 +1：多组合逐个重锚时只让第一个组合递增
+    ``baseline_version``（``bump_baseline_version``），审计行与顺延单标记同源。
+    顺延单数量不重算（只打版本留痕），页面提示需人工放弃或重跑。
+    """
+    session = db.query(LiveSession).filter(LiveSession.id == session_id).first()
+    if session is None:
+        return False, (404, "资源不存在")
+    now = now_shanghai()
+    allowed, reason = _baseline_reset_window_allowed(now)
+    if not allowed:
+        return False, (403, reason)
+    links = (
+        db.query(LiveSessionPortfolio)
+        .filter(LiveSessionPortfolio.session_id == session_id)
+        .all()
+    )
+    if not links:
+        return False, (400, "该会话没有可重置的组合策略")
+
+    total = latest_account_total_asset(db, session_id)
+    total_source = "snapshot" if total is not None else None
+    if total is None:
+        # 无快照（会话从未跑过/当轮还没采到）：实时探测一次通道，只读不下单。
+        preview, _error = account_preview_by_engine(
+            db, session_engine(session), mode=getattr(session, "mode", None))
+        if preview and preview.get("total_asset") is not None:
+            total = float(preview["total_asset"])
+            total_source = preview.get("source") or "live"
+    if total is not None:
+        total = Decimal(str(total)).quantize(Decimal("0.01"))
+
+    if value is not None:
+        try:
+            new_base = Decimal(str(value)).quantize(Decimal("0.01"))
+        except (ArithmeticError, TypeError, ValueError):
+            return False, (400, "资金基准须为数字")
+        if new_base <= 0:
+            return False, (400, "资金基准须大于 0")
+        if total is not None and new_base > total:
+            return False, (
+                400,
+                "资金基准只缩不放：填写值 %s 超过柜台总资产 %s，请填写 ≤ %s 的金额"
+                % (new_base, total, total),
+            )
+    else:
+        if total is None:
+            return False, (
+                400, "取不到柜台总资产：请先让会话采到一次账户快照，或显式填写资金基准")
+        new_base = total
+
+    for idx, link in enumerate(links):
+        ok_flag, error = reset_baseline(
+            db, session_id, link.portfolio_strategy_id, new_base,
+            engines=engines, note=note, preserve_peak=preserve_peak,
+            bump_baseline_version=(idx == 0),
+            baseline_mode="total_asset",
+        )
+        if not ok_flag:
+            return False, error
+
+    session = db.query(LiveSession).filter(LiveSession.id == session_id).first()
+    status = capital_baseline_status(db, session_id, session_row=session)
+    return True, {
+        "session_id": session_id,
+        "baseline_value": (
+            float(session.baseline_value)
+            if session is not None and session.baseline_value is not None else None),
+        "baseline_version": (
+            int(session.baseline_version or 0) if session is not None else 0),
+        "baseline_set_at": (
+            session.baseline_set_at.isoformat()
+            if session is not None and session.baseline_set_at else None),
+        "counter_total_asset": (
+            float(total) if total is not None else None),
+        "counter_total_asset_source": total_source,
+        "capital_baseline": status,
+        "status": "reset",
+        "message": (
+            "基准已按柜台总资产重置为 %s（生效时间 %s）；只影响新信号，"
+            "存量顺延单不会重算，需放弃或重跑"
+            % (_money_text(new_base),
+               (session.baseline_set_at.isoformat()
+                if session is not None and session.baseline_set_at else "-"))),
+    }
 
 
 def reanchor_daily_baseline(
@@ -7355,7 +7662,12 @@ def _iso_utc(dt: Optional[datetime]) -> Optional[str]:
     return dt.replace(tzinfo=timezone.utc).isoformat() if dt else None
 
 
+# 委托「状态说明」口径（deferred 等待提示与错误分开）由引擎侧共用模块提供，
+# 见 core/engine/live/order_status.py（与 live_engine 共用，避免口径漂移）。
+
+
 def serialize_order(o: LiveOrder) -> dict:
+    clean_error, _ = strip_status_markers(o.error_message)
     return {
         "id": o.id,
         "live_session_id": o.live_session_id,
@@ -7374,7 +7686,9 @@ def serialize_order(o: LiveOrder) -> dict:
         "filled_quantity": o.filled_quantity,
         "filled_price": float(o.filled_price) if o.filled_price is not None else None,
         "status": o.status,
-        "error_message": o.error_message,
+        # 状态类提示（deferred 等）与错误分开：error_message 只剩真错误
+        "error_message": clean_error,
+        "status_note": order_status_note(o),
         "signal_name": o.signal_name,
         "signal_type": o.signal_type,
         "bar_time": _iso_cst(o.bar_time),
@@ -7754,8 +8068,16 @@ def session_deferred_orders(db: Session, session_id: int) -> Optional[List[dict]
                 else row.bar_time.date().isoformat()),
             "status": row.status,
             "retry_count": retry,
-            "error_message": row.error_message,
+            "error_message": strip_status_markers(row.error_message)[0],
+            "status_note": order_status_note(row),
             "in_memory": False,
+            # 停止态没有运行实例，无法计算可用现金：字段置空而不是给「可达」。
+            "required_amount": (
+                float(Decimal(str(row.price)) * Decimal(int(row.quantity or 0)))
+                if row.price is not None else None),
+            "cash_available": None,
+            "shortfall": 0.0,
+            "reachable": False,
         })
     return items
 
@@ -8548,6 +8870,18 @@ def search_decision_events(db: Session, *, session_id: Optional[int] = None,
 
 
 def serialize_signal(s: LiveSignal) -> dict:
+    # 保护窗拒绝不是错误：新版本 blocked_window、旧版本 failed+保护窗文案
+    # 都走 status_note（前端灰/橙角标），错误列只在确有错误时显示红字。
+    status_note = signal_status_note(s.status, s.alert_status, s.alert_error)
+    alert_error = None if status_note is not None else s.alert_error
+    status = s.status
+    alert_status = s.alert_status
+    if status_note is not None and status_note["code"] == "signal_blocked_window_legacy":
+        # 旧版本把保护窗拒绝落成 failed：对外状态按语义归还为「暂缓」，让各版本
+        # 前端都能直接显示「保护窗暂缓」而不是红色「推送失败」。DB 行不动
+        # （补推仍按 failed+文案识别），原始值另给 raw_* 供审计。
+        status = "blocked_window"
+        alert_status = "blocked_window"
     return {
         "id": s.id,
         "portfolio_id": s.portfolio_strategy_id,
@@ -8561,9 +8895,12 @@ def serialize_signal(s: LiveSignal) -> dict:
         "trigger_value": s.trigger_value,
         "price": str(s.price) if s.price is not None else None,
         "execution_mode": s.execution_mode,
-        "status": s.status,
-        "alert_status": s.alert_status,
-        "alert_error": s.alert_error,
+        "status": status,
+        "status_note": status_note,
+        "alert_status": alert_status,
+        "alert_error": alert_error,
+        "raw_status": s.status,
+        "raw_alert_status": s.alert_status,
         "tdx_run_id": s.tdx_run_id,
         "created_at": _iso_utc(s.created_at),
         # alerted_at 由 SignalMonitor 用 now_shanghai() 写入（非 server_default），
@@ -9326,7 +9663,8 @@ def _external_order_summaries(db: Session, order_ids: List[int]) -> Dict[int, di
                                  if r.filled_price is not None else None),
                 "status": r.status, "price": (float(r.price)
                                              if r.price is not None else None),
-                "error_message": r.error_message,
+                "error_message": strip_status_markers(r.error_message)[0],
+                "status_note": order_status_note(r),
             }
             for r in rows
         }

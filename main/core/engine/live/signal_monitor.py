@@ -3,11 +3,14 @@ import logging
 from datetime import datetime
 from typing import Callable, Dict, List, Optional
 
+from sqlalchemy import and_, or_
 from sqlalchemy.orm import Session
 
 from core.models import LiveSignal
 from core.tq.alert import WarnItem
 from core.engine.live.timing import now_shanghai
+from core.engine.live.order_status import (
+    PROTECTED_WINDOW_MARKERS, is_protected_window_error)
 
 logger = logging.getLogger(__name__)
 
@@ -233,17 +236,37 @@ class SignalMonitor:
     def retry_blocked(self, limit: int = 200) -> Dict[str, int]:
         """补推保护窗暂缓的信号（15:10 后由引擎 tick 调用；可重复调用）。
 
+        口径覆盖两类行：
+        * 新版本 ``status=blocked_window``；
+        * 旧版本把同一保护窗拒绝落成 ``status=failed``（错误文案含保护窗特征），
+          **限当日**（``alerted_at`` 不早于今天零点）——只补当天的暂缓，绝不把
+          往日过期信号在次日重发。跨日的旧 failed 行保持原样，仅在展示层按
+          「保护窗暂缓（旧版记录）」灰字呈现（见 ``order_status.signal_status_note``）。
+
         返回 ``{"pending": n, "sent": n, "blocked": n, "failed": n}``；仍被闸
         拒绝时保持暂缓状态下一轮再试，绝不清空队列。DB 行已是权威足迹——
         进程重启后引擎首轮 tick 会重新扫出这些行，不依赖内存队列。
         """
         db = self._db()
         try:
+            day_start = self.clock().replace(
+                hour=0, minute=0, second=0, microsecond=0)
+            legacy_text_filters = [
+                LiveSignal.alert_error.like("%%%s%%" % marker)
+                for marker in PROTECTED_WINDOW_MARKERS
+            ]
             ids = [
                 row[0] for row in
                 db.query(LiveSignal.id)
-                .filter(LiveSignal.live_session_id == self.session_id,
-                        LiveSignal.status == BLOCKED_STATUS)
+                .filter(
+                    LiveSignal.live_session_id == self.session_id,
+                    or_(
+                        LiveSignal.status == BLOCKED_STATUS,
+                        and_(LiveSignal.status == "failed",
+                             LiveSignal.alerted_at >= day_start,
+                             or_(*legacy_text_filters)),
+                    ),
+                )
                 .order_by(LiveSignal.id)
                 .limit(limit)
                 .all()
@@ -259,6 +282,13 @@ class SignalMonitor:
                     .filter(LiveSignal.id.in_(ids))
                     .order_by(LiveSignal.id)
                     .all())
+            # 双保险：SQL 已按文案粗筛，这里按同一口径精筛（防 LIKE 误伤）。
+            rows = [
+                r for r in rows
+                if str(r.status or "").lower() == BLOCKED_STATUS
+                or (str(r.status or "").lower() == "failed"
+                    and is_protected_window_error(r.alert_error))
+            ]
             if not rows:
                 self.blocked_pending = False
                 return {"pending": 0, "sent": 0, "blocked": 0, "failed": 0}

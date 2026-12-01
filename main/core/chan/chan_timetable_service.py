@@ -334,6 +334,20 @@ def premarket(now: Optional[datetime] = None, day: Optional[str] = None) -> Dict
         sig = _signals(day)
         rows = sig.get("rows") or []
         core, backup = split_core(rows)
+        # 人工利空阻断（2026-12-01）：出池即剔除，名单内标的不进核心/备选池
+        try:
+            from .chan_blacklist_service import active_map
+            blocked = active_map(day)
+        except Exception:  # noqa: BLE001
+            blocked = {}
+        if blocked:
+            def _keep(c):
+                return str(c.get("code") or "").zfill(6) not in blocked
+            dropped = [str(c.get("code") or "").zfill(6)
+                       for c in (core + backup) if not _keep(c)]
+            core = [c for c in core if _keep(c)]
+            backup = [c for c in backup if _keep(c)]
+            result["blacklist_excluded"] = sorted(set(dropped))
         result["signals"] = {"ok": True, "n_rows": len(rows),
                              "coverage": sig.get("coverage") or coverage(),
                              "asof": max((str(r.get("date")) for r in rows
@@ -708,6 +722,17 @@ def _loop() -> None:
                     state["postmarket_attempts"].append(now.strftime("%H:%M"))
                     threading.Thread(target=_postmarket_worker, args=(now,),
                                      name="chan-postmarket", daemon=True).start()
+                # 持仓对账（2026-12-01）：09:20 盘前 / 15:10-15:30 盘后各一次，
+                # 与柜台真实持仓比对；只告警不改账（窗口内失败下一轮重试）。
+                try:
+                    from . import chan_reconcile_service as reconcile
+                    slot = reconcile.maybe_run(now)
+                    if slot:
+                        state["reconcile_last"] = slot
+                except Exception:  # noqa: BLE001
+                    logger.exception("缠论持仓对账调度异常")
+                    state["errors"].append({"task": "reconcile",
+                                            "error": "持仓对账调度异常"})
         except Exception:  # noqa: BLE001
             logger.exception("缠论时间表调度循环异常")
         _stop.wait(20)

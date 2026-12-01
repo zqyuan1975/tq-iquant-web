@@ -43,6 +43,8 @@ import {
   type LiveSessionChannelHealth, type LiveChannelGuard, type LiveOcrStatus,
   recoverLiveBreaker, getLiveChannel, testLiveChannel, sendUserBlock, getFormulas, getWatchdogStatus,
   getLiveAccountPreview, resetLiveBaseline,
+  getLiveCapitalBaseline, resetLiveBaselineFromAccount,
+  type LiveCapitalBaseline,
   getLiveParamsDrift, getLiveCashFlows, createLiveCashFlow, reverseLiveCashFlow,
   getLiveStopAudits, getLiveReconciliationReports, generateLiveReconciliationReport,
   getLivePortfolioDaily,
@@ -160,6 +162,18 @@ const baselineValue = ref<number | string>('')
 // 2026-11-26：默认按方案 B 对账重锚（保留峰值），避免每日重置把回撤/熔断的历史锚点清零。
 const baselinePreservePeak = ref(true)
 const baselineError = ref('')
+// ---- 资金基准来源（2026-12-01）：未设置 live_capital 时回落组合 initial_capital ----
+// 后端 GET /sessions/{id}/capital-baseline 返回 source（live_capital/initial_capital）
+// 与实际生效值；fallback=true 时顶部红字提示，且引擎每交易日落一条决策事件。
+const capitalBaseline = ref<LiveCapitalBaseline | null>(null)
+const capitalBaselineLoading = ref(false)
+// 按柜台总资产重置基准（人工确认；基准取总资产，不是可用现金）
+const acctBaselineModal = ref(false)
+const acctBaselineValue = ref<number | string>('')
+const acctBaselineConfirm = ref(false)
+const acctBaselineBusy = ref(false)
+const acctBaselineError = ref('')
+const acctBaselineResult = ref<{ baseline: number | null; at: string | null; version: number; message: string } | null>(null)
 // C4 多账户并行横幅（可关闭，不阻断任何操作）
 const bannerDismissed = ref(false)
 // 重置窗口判定的时钟（随 15s 轮询刷新，跨过 15:00 后按钮自动解禁）
@@ -471,8 +485,26 @@ const minuteSource = ref<any>(null)
 const minuteRoute = ref<any>(null)
 const minuteCoverage = ref<any>(null)
 const minuteDownload = ref<any>(null)
-const minuteSourceAlert = computed(
+const minuteSourceStalled = computed(
   () => minuteSource.value?.enabled === true && minuteSource.value?.stalled === true,
+)
+// 自有库承担比例：决定「末级本地源不可用」是红色还是黄色（红色=主源也弱）。
+const minuteStorePct = computed<number | null>(() => {
+  const r = minuteRoute.value || {}
+  const total = Number(r.requests) || 0
+  if (total <= 0) return null
+  return Math.round((Number(r.store) || 0) / total * 100)
+})
+const minuteStoreLow = computed(() => {
+  const pct = minuteStorePct.value
+  return pct === null || pct < 60
+})
+// 红色只在「自有库覆盖低 + 末级源无当日数据」时亮；其余灰/黄。
+const minuteSourceAlert = computed(
+  () => minuteSourceStalled.value && minuteStoreLow.value,
+)
+const minuteSourceWarn = computed(
+  () => minuteSourceStalled.value && !minuteStoreLow.value,
 )
 // 2026-11-26：已启用但从未参与取数（存储/快照已全覆盖）→ 中性展示，不升级告警。
 const minuteSourceIdle = computed(
@@ -481,9 +513,18 @@ const minuteSourceIdle = computed(
 )
 const minuteSourceText = computed(() => {
   const s = minuteSource.value || {}
-  const last = s.last_advance_at ? String(s.last_advance_at) : '从未前进'
-  const lag = typeof s.lag_seconds === 'number' ? `${s.lag_seconds} 秒` : '未知'
-  return { last, lag }
+  // 从未前进时不给「最后前进/滞后秒数」：参考点是本时段起点，不是断开时长。
+  const noData = s.last_advance_at == null
+  const last = noData ? '' : String(s.last_advance_at)
+  const lag = typeof s.lag_seconds === 'number' ? `${s.lag_seconds} 秒` : ''
+  return { last, lag, noData }
+})
+// 清单提示里的池规模走实时值（旧版把 251 写死在文案里，2026-12-01）。
+const minutePoolText = computed(() => {
+  const n = Number(minuteDownload.value?.codes)
+  return Number.isFinite(n) && n > 0
+    ? `（${n} 只，仅在股票池变更时才需更新）`
+    : '（仅在股票池变更时才需更新）'
 })
 let bridgeTimer: ReturnType<typeof setInterval> | null = null
 
@@ -1028,6 +1069,16 @@ async function loadDeferredOrders(id: number | null = activeSessionId) {
   }
 }
 
+/** 待放行委托的队列态：内存可达 + 现金可达（旧接口无 reachable 字段时按可达）。 */
+function deferredQueueLabel(o: LiveDeferredOrderItem): string {
+  if (!o.in_memory) return '不在队列'
+  return o.reachable === false ? '现金不足' : '可达'
+}
+function deferredQueueClass(o: LiveDeferredOrderItem): string {
+  if (!o.in_memory) return 'badge-gray'
+  return o.reachable === false ? 'badge-orange' : 'badge-green'
+}
+
 async function onReleaseDeferred(o: LiveDeferredOrderItem) {
   if (activeSessionId === null) return
   const label = `${o.stock_code} ${tradeTypeLabel(o.trade_type)} ${o.quantity} 股`
@@ -1038,7 +1089,9 @@ async function onReleaseDeferred(o: LiveDeferredOrderItem) {
   try {
     const r = await releaseLiveDeferredOrder(activeSessionId, o.id)
     if (r.status === 'blocked') {
-      alert('已尝试提交但被闸门拦下，已回队等待自动重试（详见决策/拦截）。')
+      alert(r.reason === 'insufficient_cash' && r.message
+        ? r.message
+        : '已尝试提交但被闸门拦下，已回队等待自动重试（详见决策/拦截）。')
     }
     await loadDeferredOrders()
     await loadHistory(activeSessionId)
@@ -1626,6 +1679,60 @@ async function confirmBaseline() {
   }
 }
 
+/** 资金基准来源（只读）；probe=true 时实时探一次柜台账户（打开重置弹窗时用）。 */
+async function loadCapitalBaseline(probe = false) {
+  const id = watchedSessionId.value
+  if (id === null) { capitalBaseline.value = null; return }
+  capitalBaselineLoading.value = true
+  try {
+    const d = await getLiveCapitalBaseline(id, probe)
+    if (watchedSessionId.value === id) capitalBaseline.value = d
+  } catch { /* 保持现状：横幅缺数据不阻断页面 */ }
+  finally { capitalBaselineLoading.value = false }
+}
+
+/** 打开「按柜台总资产重置基准」：默认填入建议值（= 柜台总资产，不是可用现金）。 */
+function openAcctBaseline() {
+  if (watchedSessionId.value === null) return
+  const b = capitalBaseline.value
+  acctBaselineModal.value = true
+  acctBaselineValue.value = b?.suggested_value != null ? String(b.suggested_value) : ''
+  acctBaselineConfirm.value = false
+  acctBaselineError.value = ''
+  acctBaselineResult.value = null
+  void loadCapitalBaseline(true)
+}
+
+async function confirmAcctBaseline() {
+  const id = watchedSessionId.value
+  if (id === null) return
+  if (!acctBaselineConfirm.value) {
+    acctBaselineError.value = '请先勾选确认：重置基准会改变后续新信号的仓位计算'
+    return
+  }
+  const raw = acctBaselineValue.value
+  const v = raw === '' ? null : Number(raw)
+  if (v !== null && (!Number.isFinite(v) || v <= 0)) {
+    acctBaselineError.value = '请填写大于 0 的金额，或留空取柜台总资产'
+    return
+  }
+  acctBaselineBusy.value = true
+  acctBaselineError.value = ''
+  try {
+    const r = await resetLiveBaselineFromAccount(id, { value: v, confirm: true })
+    acctBaselineResult.value = {
+      baseline: r.baseline_value, at: r.baseline_set_at,
+      version: r.baseline_version, message: r.message,
+    }
+    if (r.capital_baseline) capitalBaseline.value = r.capital_baseline
+    load()
+  } catch (e: any) {
+    acctBaselineError.value = e?.response?.data?.message || e?.message || '重置失败'
+  } finally {
+    acctBaselineBusy.value = false
+  }
+}
+
 // ---- 参数漂移（随会话列表刷新；只查 running/stopping）----
 async function loadParamsDrift() {
   const active = sessions.value.filter(isSessionActive)
@@ -2090,8 +2197,10 @@ const bridgeBadge = computed(() => {
 
 // 会话列表异步加载完成后才有 watchedSessionId，这里跟着切会话重取桥状态
 watch(watchedSessionId, (id) => {
-  if (id === null) { bridge.value = null; return }
+  if (id === null) { bridge.value = null; capitalBaseline.value = null; return }
   void loadBridge()
+  // 资金基准来源随聚焦会话切换（红字横幅/重置入口都按会话隔离）
+  void loadCapitalBaseline()
 })
 
 const risk = ref<LiveAccountRisk | null>(null)
@@ -2815,6 +2924,8 @@ onMounted(() => {
   bridgeTimer = setInterval(() => {
     nowTick.value = Date.now()
     refreshBridgeOnline()
+    // 基准回落/顺延单数量随轮询轻量刷新（不带 probe，避免每次打通道）
+    if (watchedSessionId.value !== null) void loadCapitalBaseline()
   }, 15000)
 })
 onUnmounted(() => {
@@ -2842,7 +2953,8 @@ onUnmounted(() => {
   <!-- 盘中数据轮询常驻提示（不可关闭）：默认关闭原生源时给出启用方式与差异；
        开启后展示最后前进时刻，minute_source.stalled 时升级为醒目告警。 -->
   <div class="card minute-source-banner"
-       :class="{ 'minute-source-alert': minuteSourceAlert }"
+       :class="{ 'minute-source-alert': minuteSourceAlert,
+                 'minute-source-warn': minuteSourceWarn }"
        data-test="minute-source-banner">
     <div>
       <strong>盘中数据轮询，请确认已启用数据下载工具</strong>
@@ -2855,11 +2967,14 @@ onUnmounted(() => {
           只使用已闭合 bar；判新只看 bar 标签前进；
           原生数据超过阈值不前进会自动回落快照合成并留痕。
         </template>
-        <template v-else-if="minuteSourceAlert">
-          <b>原生分钟数据已停止前进</b>：最后前进 {{ minuteSourceText.last }}，已滞后
-          {{ minuteSourceText.lag }}，已自动回落快照合成。请检查「TDX数据工具.exe」是否在运行、
-          清单 <code>CCJX.blk</code>（251 只，仅在股票池变更时才需更新）是否与池一致；
-          恢复前进后自动切回原生。
+        <template v-else-if="minuteSourceStalled">
+          <b>末级本地源不可用</b>：{{ minuteSourceText.noData
+            ? '本时段无数据（至今没有当日分钟）'
+            : `最后前进 ${minuteSourceText.last}，已滞后 ${minuteSourceText.lag}` }}，
+          本轮跳过；自有库/快照不受影响<template v-if="minuteSourceAlert">，但自有库当前只承担
+          {{ minuteStorePct === null ? 0 : minuteStorePct }}% 的取数，请尽快恢复本地数据工具</template>。
+          如需恢复，请检查「TDX数据工具.exe」是否在运行、清单 <code>CCJX.blk</code>{{ minutePoolText }}
+          是否与池一致；恢复前进后自动切回。
         </template>
         <template v-else-if="minuteSourceIdle">
           原生分钟数据源已启用，但当前<b>未参与取数</b>（自有存储/快照已覆盖全部标的），
@@ -2867,8 +2982,10 @@ onUnmounted(() => {
           如需核对新鲜度请直接查看文件更新时间。
         </template>
         <template v-else>
-          原生分钟数据源已启用：最后前进 {{ minuteSourceText.last }}
-          （滞后 {{ minuteSourceText.lag }}），当前 1m/5m 读本地原生文件；停滞将自动回落快照合成。
+          原生分钟数据源已启用：{{ minuteSourceText.noData
+            ? '本时段无数据'
+            : `最后前进 ${minuteSourceText.last}（滞后 ${minuteSourceText.lag}）` }}，
+          当前 1m/5m 读本地原生文件；停滞后仅跳过末级本地源，自有库/快照不受影响。
         </template>
       </div>
       <MinuteObservability
@@ -3274,6 +3391,40 @@ onUnmounted(() => {
       </div>
     </div>
 
+    <!-- 资金基准来源（2026-12-01）：未设置 live_capital → 回落组合 initial_capital。
+         回落不只写日志：此处红字 + 引擎每日一条决策事件（gate=capital_baseline）。 -->
+    <div
+      v-if="watchedSessionId !== null && capitalBaseline"
+      class="baseline-banner"
+      :class="{ 'is-fallback': capitalBaseline.fallback }"
+      data-test="capital-baseline-banner"
+    >
+      <div class="baseline-banner-text">
+        <span v-if="capitalBaseline.fallback" data-test="capital-baseline-fallback">
+          资金基准未设置，当前按组合初始资金
+          <b>{{ formatMoney2(capitalBaseline.effective_total) }}</b>
+          执行，仓位按此计算。
+        </span>
+        <span v-else>
+          资金基准（{{ capitalBaseline.baseline_mode === 'manual' ? '手动填写' : '按柜台总资产' }}）：
+          <b>{{ formatMoney2(capitalBaseline.effective_value ?? capitalBaseline.effective_total) }}</b>
+          <template v-if="capitalBaseline.baseline_set_at">，生效于 {{ capitalBaseline.baseline_set_at }}</template>
+        </span>
+        <span class="baseline-banner-sub">
+          基准取柜台总资产（可用现金 + 持仓市值），不是可用现金；
+          {{ capitalBaseline.deferred_recalc_notice }}<template
+            v-if="capitalBaseline.deferred_order_count > 0"
+          >（当前顺延单 {{ capitalBaseline.deferred_order_count }} 笔）</template>
+        </span>
+      </div>
+      <button
+        class="btn btn-sm"
+        :disabled="capitalBaselineLoading"
+        data-test="capital-baseline-open"
+        @click="openAcctBaseline"
+      >按柜台总资产重置基准</button>
+    </div>
+
     <!-- 运维操作结果反馈（改账 / 差异核销） -->
     <p v-if="opsFeedback" style="margin:0 0 12px;font-size:12px"
        :style="{ color: opsFeedback.ok ? 'var(--ink-soft)' : 'var(--red)' }">
@@ -3495,11 +3646,23 @@ onUnmounted(() => {
               <td>{{ o.price ?? '-' }}</td>
               <td>{{ o.retry_count }}</td>
               <td>
-                <span class="badge" :class="o.in_memory ? 'badge-green' : 'badge-gray'">
-                  {{ o.in_memory ? '可达' : '不在队列' }}
+                <span class="badge" :class="deferredQueueClass(o)">
+                  {{ deferredQueueLabel(o) }}
                 </span>
               </td>
-              <td style="max-width:280px;white-space:normal;color:var(--ink-soft)">{{ o.error_message || '—' }}</td>
+              <td style="max-width:300px;white-space:normal;color:var(--ink-soft)">
+                <span
+                  v-if="o.status_note"
+                  class="badge"
+                  :class="o.status_note.code === 'deferred_protected_window' ? 'badge-blue' : 'badge-gray'"
+                  data-test="deferred-status-note"
+                >{{ o.status_note.text }}</span>
+                <span v-if="o.error_message" :style="{ color: 'var(--red)', marginLeft: o.status_note ? '6px' : '0' }">{{ o.error_message }}</span>
+                <span v-if="(o.shortfall ?? 0) > 0" style="color:var(--red);margin-left:6px">
+                  现金不足：需 {{ fmtMoney(o.required_amount) }} / 可用 {{ fmtMoney(o.cash_available) }}，差 {{ fmtMoney(o.shortfall) }}
+                </span>
+                <span v-if="!o.status_note && !o.error_message && !((o.shortfall ?? 0) > 0)">—</span>
+              </td>
               <td style="white-space:nowrap">
                 <button
                   class="btn btn-sm" type="button"
@@ -3569,7 +3732,7 @@ onUnmounted(() => {
         <span style="font-size:12px;color:var(--ink-faint)">按北京时间自然日 · 共 {{ filteredOrders.length }} 条</span>
       </div>
       <table>
-        <thead><tr><th>时间（北京时间）</th><th>方向</th><th>代码</th><th>状态</th><th>数量</th><th>价格</th><th>已成交</th><th>进度</th><th>错误</th></tr></thead>
+        <thead><tr><th>时间（北京时间）</th><th>方向</th><th>代码</th><th>状态</th><th>数量</th><th>价格</th><th>已成交</th><th>进度</th><th>状态说明</th><th>错误</th></tr></thead>
         <tbody>
           <tr v-for="o in filteredOrders" :key="o.key">
             <td style="color:var(--ink-soft)">{{ o.time || '—' }}</td>
@@ -3589,7 +3752,18 @@ onUnmounted(() => {
                 class="badge badge-gray" style="margin-left:4px"
               >追价 {{ o.requote_attempt }} 次</span>
             </td>
-            <td style="color:var(--red);max-width:280px;white-space:normal">{{ o.error_message ?? '-' }}</td>
+            <!-- 状态说明（非错误）：deferred 等待提示，灰/蓝角标；与「错误」列分开 -->
+            <td style="max-width:260px;white-space:normal" data-test="order-status-note">
+              <span
+                v-if="o.status_note"
+                class="badge"
+                :class="o.status_note.code === 'deferred_protected_window' ? 'badge-blue' : 'badge-gray'"
+                :title="o.status_note.code === 'deferred_protected_window'
+                  ? 'TQ 收盘保护窗（14:55–15:10）内暂缓，15:10 后自动恢复' : '等待中，不是报单失败'"
+              >{{ o.status_note.text }}</span>
+              <span v-else style="color:var(--ink-faint)">—</span>
+            </td>
+            <td style="color:var(--red);max-width:280px;white-space:normal" data-test="order-error">{{ o.error_message || '' }}</td>
           </tr>
         </tbody>
       </table>
@@ -4276,18 +4450,20 @@ onUnmounted(() => {
             <td>{{ s.trigger_value }}</td>
             <td>{{ s.price ?? '—' }}</td>
             <td>
-              <span class="badge" :class="signalStatusClass(s.status)"
-                :title="s.status === 'blocked_window'
-                  ? 'TQ 收盘保护窗（14:55–15:10）内暂缓推送，15:10 后自动补推' : ''"
-              >{{ signalStatusLabel(s.status) }}</span>
+              <span class="badge" :class="s.status_note ? 'badge-orange' : signalStatusClass(s.status)"
+                :title="s.status_note
+                  ? s.status_note.text
+                  : (s.status === 'blocked_window'
+                    ? 'TQ 收盘保护窗（14:55–15:10）内暂缓推送，15:10 后自动补推' : '')"
+              >{{ s.status_note ? '保护窗暂缓' : signalStatusLabel(s.status) }}</span>
             </td>
             <td>
-              <span class="badge" :class="alertStatusClass(s.alert_status)"
-                :title="s.tdx_run_id ? `tdx_run_id: ${s.tdx_run_id}` : ''"
-              >{{ alertStatusLabel(s.alert_status) }}</span>
+              <span class="badge" :class="s.status_note ? 'badge-orange' : alertStatusClass(s.alert_status)"
+                :title="s.status_note ? s.status_note.text : (s.tdx_run_id ? `tdx_run_id: ${s.tdx_run_id}` : '')"
+              >{{ s.status_note ? '保护窗暂缓' : alertStatusLabel(s.alert_status) }}</span>
             </td>
             <td style="color:var(--ink-soft)">{{ fmtTime(s.alerted_at) }}</td>
-            <td :style="{ color: s.status === 'blocked_window' ? 'var(--ink-soft)' : 'var(--red)', fontSize: '11px', whiteSpace: 'normal', minWidth: '120px' }">{{ s.alert_error || '—' }}</td>
+            <td :style="{ color: (s.status === 'blocked_window' || s.status_note) ? 'var(--ink-soft)' : 'var(--red)', fontSize: '11px', whiteSpace: 'normal', minWidth: '120px' }">{{ s.alert_error || '—' }}</td>
           </tr>
         </tbody>
       </table>
@@ -5138,7 +5314,8 @@ onUnmounted(() => {
         <label>实盘资金基准<span class="label-note">（元）</span></label>
         <input v-model="baselineValue" type="number" min="0" placeholder="留空 = 当日收盘总资产" data-field="baseline-reset-value" />
         <p style="font-size:12px;color:var(--ink-faint);margin:2px 0 12px">
-          默认取当日收盘总资产，只缩不放：填写值只能小于真实总资产；重置不解除熔断、不清零熔断次数。
+          默认取当日收盘总资产，只缩不放：填写值只能小于真实总资产；重置不解除熔断、不清零熔断次数。<br />
+          基准变更只影响新信号，<b>存量顺延单不会重算，需放弃或重跑</b>。
         </p>
         <label class="checkbox-row" data-field="baseline-preserve-peak" style="display:flex;align-items:center;gap:6px;font-size:12px">
           <input v-model="baselinePreservePeak" type="checkbox" />
@@ -5149,6 +5326,52 @@ onUnmounted(() => {
       <div class="modal-actions">
         <button class="btn btn-primary" @click="confirmBaseline">确认重置</button>
         <button class="btn" @click="baselineModal = null">取消</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 按柜台总资产重置基准（人工确认；取总资产，不是可用现金；不重算存量顺延单） -->
+  <div v-if="acctBaselineModal" class="modal-overlay" @click.self="acctBaselineModal = false">
+    <div class="modal-content">
+      <h3>按柜台总资产重置资金基准</h3>
+      <div class="modal-body">
+        <p v-if="capitalBaseline">
+          会话 #{{ watchedSessionId }}「{{ sessions.find((s) => s.id === watchedSessionId)?.name }}」
+        </p>
+        <p style="font-size:12px;color:var(--ink-soft);margin:2px 0 10px" data-test="acct-baseline-counter">
+          当前柜台总资产：
+          <b>{{ capitalBaseline?.counter_total_asset != null ? formatMoney2(capitalBaseline.counter_total_asset) : '取不到（通道未就绪/无快照）' }}</b>
+          <span v-if="capitalBaseline?.counter_captured_at">（{{ capitalBaseline.counter_captured_at }}）</span><br />
+          可用现金：{{ capitalBaseline?.counter_available_cash != null ? formatMoney2(capitalBaseline.counter_available_cash) : '—' }}
+          <span class="muted">仅参考，不作基准</span><br />
+          建议基准值（= 柜台总资产）：<b>{{ capitalBaseline?.suggested_value != null ? formatMoney2(capitalBaseline.suggested_value) : '—' }}</b>
+        </p>
+        <label>新资金基准<span class="label-note">（元，留空 = 取柜台总资产，只缩不放）</span></label>
+        <input
+          v-model="acctBaselineValue" type="number" min="0"
+          placeholder="留空 = 柜台总资产"
+          data-field="acct-baseline-value"
+        />
+        <p style="font-size:12px;color:var(--ink-faint);margin:2px 0 12px">
+          重置会递增基准版本并重捕接缝，只影响之后的新信号；<b>存量顺延单不会按新基准重算，需放弃或重跑</b>。
+          不解除熔断、不清零熔断次数、不写现金流台账。
+        </p>
+        <label class="checkbox-row" style="display:flex;align-items:center;gap:6px;font-size:12px" data-field="acct-baseline-confirm">
+          <input v-model="acctBaselineConfirm" type="checkbox" />
+          我确认按上述金额重置资金基准
+        </label>
+        <p v-if="acctBaselineError" class="form-error" data-test="acct-baseline-error">{{ acctBaselineError }}</p>
+        <p v-if="acctBaselineResult" class="baseline-preview" data-test="acct-baseline-result">
+          已重置：基准 <b>{{ acctBaselineResult.baseline != null ? formatMoney2(acctBaselineResult.baseline) : '—' }}</b>，
+          生效时间 {{ acctBaselineResult.at || '—' }}（版本 {{ acctBaselineResult.version }}）。
+          {{ acctBaselineResult.message }}
+        </p>
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-primary" :disabled="acctBaselineBusy" @click="confirmAcctBaseline">
+          {{ acctBaselineBusy ? '重置中…' : '确认重置' }}
+        </button>
+        <button class="btn" @click="acctBaselineModal = false">关闭</button>
       </div>
     </div>
   </div>
@@ -5645,6 +5868,12 @@ onUnmounted(() => {
   background: rgba(217, 48, 38, 0.14);
 }
 .minute-source-alert strong { color: var(--red, #d93026); }
+/* 末级本地源不可用、但自有库/快照承担正常：黄色观测项，不升级为红色告警 */
+.minute-source-warn {
+  border-left-color: var(--amber, #d98a00);
+  background: rgba(217, 138, 0, 0.12);
+}
+.minute-source-warn strong { color: var(--amber, #d98a00); }
 /* 引擎下拉占用引导（C1） */
 .engine-occupied-hint {
   display: flex;
@@ -5658,6 +5887,18 @@ onUnmounted(() => {
 /* 新建弹窗真实总资产预览 / 内联校验错误 */
 .baseline-preview { font-size: 12px; color: var(--ink-soft); margin: -6px 0 12px; }
 .baseline-preview.warn { color: var(--orange, #e67e22); }
+/* 资金基准来源横幅（2026-12-01）：回落组合 initial_capital 时红字显式提示 */
+.baseline-banner {
+  display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
+  padding: 8px 12px; margin: 0 0 12px; border-radius: 6px;
+  border: 1px solid var(--line, #2a2f3a);
+  background: var(--bg-soft, rgba(255, 255, 255, 0.03));
+  font-size: 13px;
+}
+.baseline-banner.is-fallback { border-color: var(--red); color: var(--red); }
+.baseline-banner-text { display: flex; flex-direction: column; gap: 4px; }
+.baseline-banner-sub { font-size: 12px; color: var(--ink-soft); }
+.baseline-banner.is-fallback .baseline-banner-sub { color: var(--ink-soft); }
 .muted { font-size: 12px; color: var(--ink-faint); }
 /* B3 通道守护检查清单 */
 .guard-check-list { list-style: none; padding: 0; margin: 0 0 12px; }

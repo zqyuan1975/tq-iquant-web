@@ -411,11 +411,12 @@ def rebuild_review(day: str) -> Dict[str, Any]:
         return {"date": day, "status": "failed", "error": "日期格式应为 YYYYMMDD"}
     root = Path(vendor_path())
     from .chan_engine_runner import SUBPROCESS_ENV
-    from .subproc import python_command
+    from .subproc import failure_message, vendor_command
 
+    cmd = vendor_command(root, "main.py", ["reconcile", "--date", normalized])
     try:
         proc = subprocess.run(
-            python_command(["main.py", "reconcile", "--date", normalized]),
+            cmd,
             cwd=root, capture_output=True, text=True, timeout=900,
             env=SUBPROCESS_ENV, encoding="utf-8", errors="replace",
         )
@@ -423,12 +424,8 @@ def rebuild_review(day: str) -> Dict[str, Any]:
         return {"date": day, "status": "failed",
                 "error": "reconcile 超时（>900s），请检查 vendored 缓存规模"}
     if proc.returncode != 0:
-        raw = (proc.stderr or proc.stdout or "").strip()
-        tail = raw[-800:]
-        if len(raw) > 800:
-            tail = "…" + tail
         return {"date": day, "status": "failed",
-                "error": f"reconcile 退出码 {proc.returncode}: {tail}"}
+                "error": failure_message("复盘报告重算（reconcile）", proc, cmd)}
     return {"date": day, "status": "ok",
             "stdout_tail": (proc.stdout or "")[-500:],
             "markdown": (get_review(day) or {}).get("markdown")}

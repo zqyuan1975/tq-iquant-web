@@ -242,6 +242,106 @@ def test_retry_blocked_stays_pending_when_still_in_window():
     assert mon.blocked_pending is True
 
 
+def test_retry_blocked_includes_legacy_failed_rows_same_day():
+    """旧版本进程把保护窗拒绝落成 failed：同日仍要能被补推（两版表现一致）。"""
+    Session, _ = _factory()
+    _seed(Session)
+    db = Session()
+    db.add(LiveSignal(
+        live_session_id=1, portfolio_strategy_id=1, strategy_id=1,
+        stock_code="000001.SZ", period="1d",
+        bar_time=datetime(2026, 10, 26, 0, 0), formula_name="momentum",
+        signal_name="buy", signal_type="OPEN", trigger_value=1,
+        execution_mode="alert", status="failed", alert_status="failed",
+        alert_error="实盘收盘保护窗口（14:55–15:10）内暂停实盘辅助 TQ 任务；15:10 后恢复",
+        alerted_at=datetime(2026, 10, 26, 15, 7, 20),
+    ))
+    db.commit()
+    ok = FakeAlert()
+    mon = SignalMonitor(1, Session, ok, lambda t, p: None, "alert",
+                        clock=lambda: datetime(2026, 10, 26, 15, 12))
+    stats = mon.retry_blocked()
+    assert stats == {"pending": 0, "sent": 1, "blocked": 0, "failed": 0}
+    assert len(ok.items) == 1
+    db.expire_all()
+    row = db.query(LiveSignal).one()
+    assert row.status == "alerted" and row.alert_status == "sent"
+    assert row.alert_error is None
+    db.close()
+
+
+def test_retry_blocked_ignores_cross_day_legacy_failed():
+    """跨日的旧 failed 行不重发（避免次日推送过期信号），但保持可读状态。"""
+    Session, _ = _factory()
+    _seed(Session)
+    db = Session()
+    db.add(LiveSignal(
+        live_session_id=1, portfolio_strategy_id=1, strategy_id=1,
+        stock_code="000001.SZ", period="1d",
+        bar_time=datetime(2026, 10, 24, 0, 0), formula_name="momentum",
+        signal_name="buy", signal_type="OPEN", trigger_value=1,
+        execution_mode="alert", status="failed", alert_status="failed",
+        alert_error="实盘收盘保护窗口（14:55–15:10）内暂停实盘辅助 TQ 任务；15:10 后恢复",
+        alerted_at=datetime(2026, 10, 24, 15, 7, 20),
+    ))
+    db.commit()
+    ok = FakeAlert()
+    mon = SignalMonitor(1, Session, ok, lambda t, p: None, "alert",
+                        clock=lambda: datetime(2026, 10, 26, 15, 12))
+    assert mon.retry_blocked()["pending"] == 0
+    assert ok.items == []
+    db.expire_all()
+    assert db.query(LiveSignal).one().status == "failed"
+    db.close()
+
+
+def test_serialize_signal_moves_protected_window_error_to_status_note():
+    """展示口径：保护窗拒绝不是错误——新/旧两种落库形态都走 status_note。"""
+    from core.services.live_service import serialize_signal
+
+    recent = LiveSignal(
+        id=1, live_session_id=1, portfolio_strategy_id=1, strategy_id=1,
+        stock_code="000001.SZ", period="1d", bar_time=datetime(2026, 10, 26, 0, 0),
+        formula_name="momentum", signal_name="buy", signal_type="OPEN",
+        trigger_value=1, execution_mode="alert", status="failed",
+        alert_status="failed",
+        alert_error="实盘收盘保护窗口（14:55–15:10）内暂停实盘辅助 TQ 任务；15:10 后恢复",
+        alerted_at=datetime(2026, 10, 26, 15, 7, 20),
+    )
+    item = serialize_signal(recent)
+    assert item["status_note"]["code"] == "signal_blocked_window_legacy"
+    assert "保护窗" in item["status_note"]["text"]
+    assert item["alert_error"] is None
+    # 对外状态按语义归还为「暂缓」（各版本前端都不再显示红色「推送失败」）
+    assert item["status"] == "blocked_window"
+    assert item["alert_status"] == "blocked_window"
+    assert item["raw_status"] == "failed"
+
+    blocked = LiveSignal(
+        id=2, live_session_id=1, portfolio_strategy_id=1, strategy_id=1,
+        stock_code="000001.SZ", period="1d", bar_time=datetime(2026, 10, 26, 0, 0),
+        formula_name="momentum", signal_name="buy", signal_type="OPEN",
+        trigger_value=1, execution_mode="alert", status="blocked_window",
+        alert_status="blocked_window", alert_error="保护窗暂缓（15:10 后自动补推）",
+        alerted_at=None,
+    )
+    item2 = serialize_signal(blocked)
+    assert item2["status_note"]["code"] == "signal_blocked_window"
+    assert item2["alert_error"] is None
+
+    failed = LiveSignal(
+        id=3, live_session_id=1, portfolio_strategy_id=1, strategy_id=1,
+        stock_code="000001.SZ", period="1d", bar_time=datetime(2026, 10, 26, 0, 0),
+        formula_name="momentum", signal_name="buy", signal_type="OPEN",
+        trigger_value=1, execution_mode="alert", status="failed",
+        alert_status="failed", alert_error="send_warn 返回失败",
+        alerted_at=datetime(2026, 10, 26, 15, 7, 20),
+    )
+    item3 = serialize_signal(failed)
+    assert item3["status_note"] is None
+    assert item3["alert_error"] == "send_warn 返回失败"
+
+
 def test_monitor_success_keeps_last_value():
     Session, _ = _factory()
     _seed(Session)

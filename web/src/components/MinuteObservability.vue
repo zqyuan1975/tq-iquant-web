@@ -6,7 +6,7 @@
         <span class="badge badge-gray" data-test="route-store">自有存储 {{ route.store }}</span>
         <span class="badge badge-gray" data-test="route-inner">原生/快照 {{ route.inner }}</span>
         <span style="color:var(--ink-soft)">
-          本轮请求 {{ routeTotal }}（存储占比 {{ storePct }}%）
+          累计请求 {{ routeTotal }}（存储占比 {{ storePct }}%）
         </span>
       </template>
       <span v-else style="color:var(--ink-soft)">本轮暂无取数采样</span>
@@ -67,7 +67,7 @@
         <span class="badge" :class="utilClass" data-test="util-rps">{{ utilRpsText }}</span>
         <span class="badge badge-gray" data-test="util-round">{{ utilRoundText }}</span>
         <span style="color:var(--ink-soft)" data-test="util-streak">
-          连续顶格 {{ utilization?.high_streak ?? 0 }} · 告警 {{ utilization?.alerts ?? 0 }}
+          连续高负载 {{ utilization?.high_streak ?? 0 }} · 告警 {{ utilization?.alerts ?? 0 }}
         </span>
         <span class="badge" :class="raiseClass" data-test="util-raise">{{ raiseText }}</span>
       </template>

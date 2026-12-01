@@ -158,6 +158,34 @@ def test_first_observation_stale_falls_back_immediately():
     assert health.is_fallback() is True
 
 
+def test_never_advanced_reports_no_lag_and_no_fake_duration():
+    """从未前进（本地无当日数据）：lag=None，事件不再报「已滞后 N 秒」。
+
+    2026-12-01：参考点是本时段起点，把它当「已滞后」会把整段时间算成
+    数据中断（实盘横幅曾显示「从未前进，已滞后 2416 秒」）。
+    """
+    now = [datetime(2026, 11, 20, 13, 40, 16)]
+    health = MinuteSourceHealth(stall_timeout_seconds=180, clock=lambda: now[0])
+    events = []
+    health.on_transition = events.append
+    d = NativeMinuteDispatcher(
+        health=health, fallback=None,
+        fetch_batch=lambda codes, period, count: {STOCK: []},
+        clock=lambda: now[0])
+
+    out = d.query_quotes_batch([STOCK])
+    assert out == {}          # fallback=None：末级源不给数据，也不假装有
+    st = health.status(now[0])
+    assert st["mode"] == "fallback"
+    assert st["stalled"] is True
+    assert st["last_advance_at"] is None
+    assert st["no_today_data"] is True
+    assert st["lag_seconds"] is None
+    assert events[-1]["lag_seconds"] is None
+    assert "已滞后" not in events[-1]["message"]
+    assert "跳过本轮" in events[-1]["message"]
+
+
 def test_cross_lunch_first_round_no_false_fallback():
     """跨午休首轮：上午 11:30 标签不得把午休算成停滞；下午首根到达仍为原生。"""
     now = [datetime(2026, 11, 20, 13, 0, 5)]

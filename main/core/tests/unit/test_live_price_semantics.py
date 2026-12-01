@@ -240,42 +240,75 @@ def test_waiting_first_bar_silent_before_0931_or_empty_queue():
     assert events2 == []
 
 
-def test_waiting_marker_written_to_deferred_rows():
-    """deferred 行 error_message 追加等待起点，status 仍由原行保持 deferred。"""
-    eng, _ = _waiting_engine([])
-    row = SimpleNamespace(id=5, error_message="deferred:due=2026-11-24")
+def test_deferred_daily_order_note_is_next_open_not_00_00_00():
+    """日线级 deferred：状态说明给「等 T+1 开盘（信号日 …）」，不出现 00:00:00。"""
+    from core.services.live_service import order_status_note
 
-    class _Q:
-        def filter(self, *args):
-            return self
+    row = SimpleNamespace(status="deferred", bar_time=_at(0, 0),
+                          error_message=None)
+    note = order_status_note(row)
+    assert note["code"] == "deferred_daily_next_open"
+    assert "等 T+1 开盘" in note["text"]
+    assert _TODAY.isoformat() in note["text"]
+    assert "00:00" not in note["text"]
+    assert note["date"] == _TODAY.isoformat()
 
-        def all(self):
-            return [row]
 
-    class _DB:
-        committed = False
+def test_deferred_status_note_moves_out_of_error_and_strips_legacy_marker():
+    """历史写在 error_message 的等待标记：错误列清空，等待说明走 status_note。"""
+    from core.services.live_service import order_status_note, strip_status_markers
 
-        def query(self, *args):
-            return _Q()
+    raw = "deferred:due=2026-11-24; waiting_first_bar:since=%sT14:55" % \
+        _TODAY.isoformat()
+    clean, since = strip_status_markers(raw)
+    assert "waiting_first_bar" not in clean
+    assert clean == "deferred:due=2026-11-24"
+    assert since.endswith("T14:55")
 
-        def commit(self):
-            self.committed = True
+    row = SimpleNamespace(status="deferred", bar_time=_at(14, 55),
+                          error_message=raw)
+    note = order_status_note(row)
+    assert note["code"] == "deferred_waiting_first_bar"
+    assert "等待首根 1m bar" in note["text"]
+    assert "%s 14:55" % _TODAY.isoformat() in note["text"]
 
-        def rollback(self):
-            pass
 
-        def close(self):
-            pass
+def test_blocked_window_order_note_is_retryable_semantics():
+    """保护窗暂缓与信号状态列口径一致：可重试，不当错误。"""
+    from core.services.live_service import order_status_note
 
-    db = _DB()
-    eng._db_session_factory = lambda: db
-    eng._mark_deferred_waiting_rows(
-        [SimpleNamespace(_deferred_row_id=5, bar_time=_at(14, 55))],
-        _at(14, 55))
-    assert "deferred:due=2026-11-24" in row.error_message
-    assert ("waiting_first_bar:since=%sT14:55" % _TODAY.isoformat()
-            in row.error_message)
-    assert db.committed
+    row = SimpleNamespace(
+        status="deferred", bar_time=_at(15, 5),
+        error_message="TQ 收盘保护窗（14:55–15:10）内暂停；15:10 后恢复")
+    note = order_status_note(row)
+    assert note["code"] == "deferred_protected_window"
+    assert note["text"] == "保护窗暂缓（15:10 后恢复）"
+
+
+def test_non_deferred_order_has_no_status_note():
+    from core.services.live_service import order_status_note
+
+    for status in ("filled", "submitted", "rejected", "canceled"):
+        assert order_status_note(SimpleNamespace(
+            status=status, bar_time=_at(9, 40), error_message="")) is None
+
+
+def test_serialize_order_keeps_error_clean_and_carries_status_note():
+    from core.services.live_service import serialize_order
+
+    o = SimpleNamespace(
+        id=1, live_session_id=2, portfolio_strategy_id=1, strategy_id=3,
+        stock_code="600000.SH", trade_type="buy", order_type="limit",
+        price=10.0, quantity=100, orig_quantity=100, filled_quantity=0,
+        filled_price=None, status="deferred", signal_name="open_sig",
+        signal_type="OPEN",
+        error_message="waiting_first_bar:since=%sT14:55" % _TODAY.isoformat(),
+        bar_time=_at(0, 0), order_ref=None, bridge_order_id=None,
+        created_at=None, updated_at=None,
+    )
+    d = serialize_order(o)
+    assert d["error_message"] == ""          # 错误列不再被状态提示污染
+    assert d["status_note"]["code"] == "deferred_daily_next_open"
 
 
 # ---------------------------------------------------------------- F6

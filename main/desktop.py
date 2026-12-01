@@ -171,14 +171,44 @@ def _wait_for_instance(timeout: float):
     return None
 
 
+def _drop_shadow_packages() -> None:
+    """清掉与 vendored 同名的顶层包，避免 vendored 代码被平台包抢占。
+
+    2026-12-01 实机日志实证（``D:\\创懿基金量化投资平台\\logs\\startup_error.log``）：
+    ``--py-subproc main.py reconcile`` 在**同一个进程**里 ``runpy.run_path``，而平台
+    早已把 ``core`` 加载成平台包，vendored 的 ``from core.chan import week_trend``
+    于是命中平台 ``core`` → ``ImportError: cannot import name 'week_trend' from
+    'core.chan' (…\\core\\chan\\__init__.py)``；信号计算侧则是 ``ModuleNotFoundError:
+    No module named 'core.indicators'``。两者同一根因：命名空间串包。
+    ``--py-subproc`` 是一次性解释器进程（跑完即退出，不回到平台），故清理安全。
+    注意：清 ``sys.modules`` 只解决「已被导入」的情形；封装态下 Nuitka 的内置模块
+    表位于 ``sys.meta_path`` 且排在 ``PathFinder`` 之前，所以 vendored 入口还必须经
+    ``core.chan.subproc.vendor_command`` 的引导脚本把同名顶层包重新指向 vendor。
+    """
+    shadowed = ("core", "data", "strategy", "backtest")
+    for name in [n for n in list(sys.modules)
+                 if n.split(".")[0] in shadowed]:
+        sys.modules.pop(name, None)
+
+
 def _run_python_subprocess(argv: list) -> int:
     """封装态下把本程序当 Python 解释器用（缠论等模块的子进程入口）。
 
-    签名等价于 ``python <args...>``：支持 ``-c CODE``、``-m MODULE``、``script.py``。
+    签名等价于 ``python <args...>``：支持 ``script.py``（推荐）、``-c CODE``、
+    ``-m MODULE``。封装态下 ``-c``/``-m`` 会被 Nuitka 的 self-execution 保护在
+    进入本函数之前拦下，所以生产路径一律走「临时脚本 + 脚本路径」。
     必须最先分派：否则子进程参数被桌面壳忽略，会像用户实测那样「再拉起一个
     平台主窗口」（点缠论复盘后主窗口里套出第二个实例）。源码态不会走到这里。
     """
     import runpy
+
+    # 本进程就是安装目录里的 exe：把打包身份显式带进解释器状态。Nuitka 不设
+    # sys.frozen，而下面会把 sys.argv[0] 改成脚本路径，is_frozen_app() 于是误判成
+    # 源码态 → 子进程里再起 python 子进程时会用不存在的 <安装目录>\python.exe
+    #（2026-12-01 实机验证：WinError 2 系统找不到指定的文件）。
+    if (os.path.splitext(str(argv[0]))[1].lower() == ".exe"
+            and not hasattr(sys, "frozen")):
+        sys.frozen = True
 
     rest = argv[argv.index("--py-subproc") + 1:]
     if not rest:
@@ -191,6 +221,7 @@ def _run_python_subprocess(argv: list) -> int:
             if not tail:
                 sys.stderr.write("--py-subproc -c 缺少代码\n")
                 return 2
+            _drop_shadow_packages()
             sys.argv = ["-c", *tail[1:]]
             exec(compile(tail[0], "<string>", "exec"),
                  {"__name__": "__main__", "__file__": "<string>"})
@@ -198,11 +229,18 @@ def _run_python_subprocess(argv: list) -> int:
             if not tail:
                 sys.stderr.write("--py-subproc -m 缺少模块名\n")
                 return 2
+            _drop_shadow_packages()
             sys.argv = [tail[0], *tail[1:]]
             runpy.run_module(tail[0], run_name="__main__", alter_sys=True)
         else:
-            sys.argv = [head, *tail]
-            runpy.run_path(head, run_name="__main__")
+            script = os.path.abspath(head)
+            if not os.path.isfile(script):
+                sys.stderr.write(f"--py-subproc 脚本不存在：{script}\n")
+                return 2
+            _drop_shadow_packages()
+            sys.argv = [script, *tail]
+            sys.path.insert(0, os.path.dirname(script))
+            runpy.run_path(script, run_name="__main__")
     except SystemExit as exc:
         if exc.code is None:
             return 0
@@ -344,7 +382,14 @@ if __name__ == "__main__":
     except SystemExit:
         raise
     except BaseException as exc:  # noqa: BLE001 — 兜底：绝不允许静默崩溃
+        import traceback
+
         path = _write_startup_error(exc)
+        # stderr 里也带上 traceback 末行：父进程只能看到退出码与 stderr，
+        # 只写「详情见日志」会让上游报「退出码 1，启动失败」而查不到原因。
+        last = "".join(traceback.format_exception_only(type(exc), exc)).strip().splitlines()
+        sys.stderr.write(f"启动失败：{last[-1] if last else type(exc).__name__}\n")
         if path:
+            sys.stderr.write(f"详情见 {path}\n")
             logger.error("启动失败，详情见 %s", path)
         sys.exit(1)

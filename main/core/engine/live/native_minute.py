@@ -265,6 +265,7 @@ class MinuteSourceHealth:
         now = now or self._clock()
         self._evaluate(now)
         participating = self.observed_once
+        never_advanced = self.last_advanced_at is None
         return {
             "enabled": True,
             "mode": ("idle" if not participating
@@ -276,7 +277,12 @@ class MinuteSourceHealth:
             "last_label": (
                 self.last_label.strftime("%Y-%m-%d %H:%M")
                 if self.last_label is not None else None),
-            "lag_seconds": self._lag_seconds(now) if participating else 0,
+            # 从未前进时不给「滞后秒数」：此时参考点是本时段起点（09:30/13:00），
+            # 把它当作「已滞后 N 秒」会夸大成整段时间的数据中断（2026-12-01）。
+            "lag_seconds": (0 if not participating
+                            else None if never_advanced
+                            else self._lag_seconds(now)),
+            "no_today_data": bool(participating and never_advanced),
             "stalled": self.in_fallback,
             "reason": self.reason,
             "stall_timeout_seconds": int(self.stall_timeout_seconds),
@@ -293,9 +299,16 @@ class MinuteSourceHealth:
             self.last_advanced_at.strftime("%H:%M:%S")
             if self.last_advanced_at is not None else "从未前进")
         if to_fallback:
-            message = (
-                "原生分钟数据停止前进（最后前进 %s，已滞后 %d 秒），"
-                "自动回落快照合成" % (last_at, lag))
+            if self.last_advanced_at is None:
+                # 从未前进：没有「上次前进」可对比，不报滞后秒数（否则会把
+                # 本时段起点到现在的整段算成数据中断），只说本轮已跳过。
+                message = (
+                    "末级本地分钟源本时段无当日数据，跳过本轮"
+                    "（自有库/快照不受影响）")
+            else:
+                message = (
+                    "原生分钟数据停止前进（最后前进 %s，已滞后 %d 秒），"
+                    "跳过末级本地源（自有库/快照不受影响）" % (last_at, lag))
             logger.warning("%s（reason=%s, at=%s）", message, reason, now)
         else:
             message = (
@@ -310,7 +323,8 @@ class MinuteSourceHealth:
             "last_advance_at": (
                 self.last_advanced_at.strftime("%Y-%m-%d %H:%M:%S")
                 if self.last_advanced_at is not None else None),
-            "lag_seconds": lag,
+            "lag_seconds": (
+                None if self.last_advanced_at is None else lag),
             "at": now.strftime("%Y-%m-%d %H:%M:%S"),
         }
         if self.on_transition is None:

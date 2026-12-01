@@ -175,6 +175,8 @@ from core.models import (
 )
 from core.tq.formula import TQFormula
 from core.tq.utils import TDXLockTimeout
+from core.engine.live.order_status import (
+    order_status_note, strip_status_markers)
 from tq_iquant_shared.constants import SignalType, TradeType
 
 logger = logging.getLogger(__name__)
@@ -539,7 +541,40 @@ _DEFERRED_RETRY_MAX = 2
 # 单只「实际可买金额 / 目标份额」低于该比例 → 视为缩量残仓，整笔跳过（不缩量）。
 # 2026-11-16：仓位份额按「组合总资产 × single_open_ratio」计算，与回测一致；
 # 资金不足时宁可少开一只，也不把 17% 的目标仓位当成正常开仓。阈值做成常量便于调整。
+# 2026-12-01 取舍（明确不做的方案）：**不新增「按可用现金实时定量」开关**。
+#   理由：① 可用现金是「今天能买多少」的约束，不是仓位分母；按它定量会让单只
+#   仓位随可用资金漂移，与回测（总资产 × 比例）不可比；② 保留 80% 门槛 +
+#   「按可用额向下取整手」的缩量已覆盖可用不足的情形（目标份额买不满时只缩这一
+#   只，不做等比稀释）；③ 再开一个开关等于给同一件事两套口径，排查成本更高。
+#   需要改基准时走「按柜台总资产重置基准」，而不是临时改用可用现金。
 _MIN_FILL_RATIO = Decimal("0.8")
+
+# 开盘竞价未成交补报（2026-12-01 新增）。
+# 事故链：前一交易日收盘出 18 只信号（策略上限 10 只持仓）→ 次日 09:15 集合竞价
+# 放行 10 笔 → 竞价/开盘后一只未成交 → 09:20 后既没有回 deferred 队列（deferred
+# 放行只认队列里的单），也没有「剩余名额补齐」逻辑 → 当日空仓。
+# 本机制只补「当日盘前（09:15–09:21）放行、零成交且已撤/已判废」的 BUY 单：
+#   * 窗口：交易日 09:31–14:57 内（开盘价与首根 1m bar 都齐了才补，且不靠近收盘）；
+#   * 次数上限 / 最小间隔：同一逻辑单每日最多 2 次，两次至少隔 5 分钟；
+#   * 价格偏离上限：相对**原委托价**（= 信号价经盘前让价/涨跌停夹取后的价）2%，
+#     超出不补；补报价仍由 _refresh_release_price 定价并夹涨跌停内收 1 跳；
+#   * 名额：缺口 = max_positions − 平台持仓 − 在途 BUY，按原委托先后顺序补前面的；
+#   * 只当日有效、只补 BUY；SELL 仍由风控/撤单路径负责（sell_scope 口径不变）；
+#   * 提交复用 _submit_one_order 全闸门（资金/T+1/涨跌停/在途/熔断/成交量），不绕过；
+#   * 每次补报或不补报都落 decision 事件（原因、第几次、价格、结果）。
+# 原则：宁可少补不许补过头——任何条件不满足都显式落「不补报」原因，不静默。
+_REPLENISH_MAX_ATTEMPTS = 2
+_REPLENISH_MIN_INTERVAL_SECONDS = 300
+_REPLENISH_MAX_DEVIATION_PCT = Decimal("0.02")
+#: 补报窗口（含起点、不含终点）
+_REPLENISH_WINDOW = ((9, 31), (14, 57))
+#: 候选委托的创建窗口（本地时间，含起点、不含终点）：盘前集合竞价放行段
+_REPLENISH_CREATED_WINDOW = ((9, 15), (9, 21))
+
+
+def _in_clock_window(hm: tuple, window: tuple) -> bool:
+    """(时, 分) 是否落在左闭右开的时间窗内。"""
+    return window[0] <= hm < window[1]
 # 重排次数落库标记（写 live_orders.error_message，与 deferred_extended: 同惯例，
 # 不新增模型列/迁移）。格式：deferred_retry:n=<次数>; <原因>
 _RETRY_MARKER = "deferred_retry:n="
@@ -815,6 +850,11 @@ class LiveEngine:
         # 总闸**的兜底上限（桥账户快照缺失时），**不再**覆盖各组合的虚拟起账资金
         # ——分账不分池（2026-11-11 P1-①）：每个组合起账 = 该组合配置资金。
         account_total_capital: Optional[Decimal] = None,
+        # 资金基准来源（2026-12-01）：{source, fallback, filled_value,
+        # effective_value, effective_total}。fallback=True（未设置 live_capital、
+        # 各组合按自身 initial_capital 起账）时每交易日落一条
+        # ``capital_baseline/fallback`` 决策事件，避免「按组合初始资金执行」只在日志里。
+        capital_baseline: Optional[dict] = None,
         # A1 资金池（2026-11-18）：off/equal/risk_budget/priority；
         # rebalance_enabled=True 时每交易日首 bar 再平衡（默认关闭）。
         capital_pool_mode: str = "off",
@@ -979,6 +1019,9 @@ class LiveEngine:
         self._account_total_capital = (
             Decimal(str(account_total_capital))
             if account_total_capital is not None else None)
+        # 资金基准来源（None/空 dict = 按填写基线，不产生 fallback 事件）
+        self._capital_baseline: dict = dict(capital_baseline or {})
+        self._capital_baseline_notified_date: Optional[date] = None
         # A1 资金池：默认 off（不改既有分账语义）。首 bar 分配一次；开启再平衡后
         # 每个交易日首 bar 按当前总现金重新分配（只挪虚拟现金，不强制卖出）。
         self.capital_pool_mode = (
@@ -1242,6 +1285,13 @@ class LiveEngine:
         # key 同 _requote_attempts；_unclaimed_retried 按 order id 保证单行只补一次。
         self._unclaimed_retries: Dict[tuple, int] = {}
         self._unclaimed_retried: set = set()
+        # 开盘竞价未成交补报（2026-12-01）：key=(portfolio_id, strategy_id, code)，
+        # value=当日已补报次数 / 上次补报时刻；_replenish_noted 去重「不补报」原因
+        # （同一 key 同一原因每日只落一条事件，避免每 tick 刷屏）。
+        self._replenish_day: Optional[date] = None
+        self._replenish_attempts: Dict[tuple, int] = {}
+        self._replenish_last_at: Dict[tuple, datetime] = {}
+        self._replenish_noted: set = set()
         # 批次2：TDX 大额拆单队列（成交驱动）。key=(strategy_id, stock_code)，
         # value={"inflight": OrderEvent 当前在途子单, "pending": [OrderEvent 未提交子单],
         #        "portfolio": Portfolio, "period": str}。子单 1 落库提交后入队，
@@ -3089,6 +3139,9 @@ class LiveEngine:
         self._refresh_sell_scope()
         # 按标的授权代卖：每轮重读启用集合（默认空 = 维持 platform_only 原逻辑）
         self._refresh_sell_scope_authorized()
+        # 资金基准回落显式化（2026-12-01）：未设置 live_capital 时每日一条事件，
+        # 与页面红字横幅同一来源；只在 fallback 时触发，正常会话零开销。
+        self._maybe_notify_capital_baseline_fallback(now)
         # P2-8：分段耗时画像（ms）。只观测不改执行顺序——风控/对账/清扫一律保留。
         t_round = time.monotonic()
         prof: Dict[str, int] = {}
@@ -3214,6 +3267,10 @@ class LiveEngine:
             db_tick = self._db_session_factory()
             try:
                 _seg("sweep_timeout", lambda: self._sweep_timeout_orders(db_tick))
+                # 开盘竞价未成交补报（2026-12-01）：09:15 放行的买单全未成交/判废后
+                # 既无回队也无名额补齐 → 当日空仓。窗口内按剩余名额做有上限的补报；
+                # 放在 sweep 之后，本轮刚撤掉的单同轮即可进入候选。
+                _seg("replenish", lambda: self._maybe_replenish_unfilled(db_tick, now))
                 # M1 半自动审批队列：超时未批准的开仓单转 expired（60s 节拍）。
                 # 只在 manual 模式有队列；方法自身按表查询、无行即返回。
                 _seg("expire_approvals", lambda: self._expire_approvals(db_tick))
@@ -5500,6 +5557,285 @@ class LiveEngine:
                 continue
             retried += 1
         return retried
+
+    def _replenish_already_bought_today(self, db: Session, lo: LiveOrder) -> bool:
+        """该策略该标的当日是否已有 BUY 成交（补报前的 T+1 排重，保守口径）。
+
+        补报带 ``_requote`` 标记（= 同一张逻辑单的续做），会豁免
+        ``_submit_one_order`` 里按信号粒度的 bought_today 排重。若不在这里补一道
+        检查，同日另一条信号已买过同码时补报会变成二次买入。查询失败按「已买过」
+        处理（宁可少补）。
+        """
+        day = (lo.bar_time.date() if lo.bar_time else now_shanghai().date())
+        day_start = datetime.combine(day, datetime.min.time())
+        try:
+            return (
+                db.query(LiveTrade.id)
+                .filter(
+                    LiveTrade.live_session_id == self.session_id,
+                    LiveTrade.portfolio_strategy_id == lo.portfolio_strategy_id,
+                    LiveTrade.strategy_id == lo.strategy_id,
+                    LiveTrade.stock_code == lo.stock_code,
+                    func.lower(LiveTrade.trade_type) == "buy",
+                    LiveTrade.trade_time >= day_start,
+                    LiveTrade.trade_time < day_start + timedelta(days=1),
+                )
+                .first()
+            ) is not None
+        except Exception:  # noqa: BLE001 — 查不到按「已买过」保守处理
+            logger.exception(
+                "replenish: 当日成交查询失败，按已买过处理 (session %s)",
+                self.session_id)
+            return True
+
+    def _note_replenish_skip(self, db: Session, portfolio: Portfolio, ctx,
+                             lo: LiveOrder, key: tuple, reason: str) -> None:
+        """落一条「不补报」决策事件（同一 key 同一原因每日只一条，避免刷屏）。"""
+        noted_key = key + (reason,)
+        if noted_key in self._replenish_noted:
+            return
+        self._replenish_noted.add(noted_key)
+        self._recorder.record(
+            gate="replenish", layer="live_gate", action="skip",
+            portfolio_id=portfolio.portfolio_id,
+            strategy_id=lo.strategy_id,
+            stock_code=lo.stock_code,
+            bar_time=lo.bar_time,
+            message="不补报 %s BUY：%s" % (lo.stock_code, reason),
+        )
+        logger.info(
+            "replenish skip: order %s %s %s — %s (session %s)",
+            lo.id, lo.stock_code, lo.trade_type, reason, self.session_id)
+
+    def _maybe_replenish_unfilled(self, db: Session, now: datetime) -> int:
+        """盘前放行未成交的买单：当日窗口内按「剩余名额 − 在途 − 已成交」补报。
+
+        事故链（2026-12-01 核定）：前一交易日收盘出 18 只信号（策略上限 10 只），
+        次日 09:15 集合竞价放行 10 笔 → 全部未成交 → 09:20 后这些单既不在
+        ``_signal_bar_deferred`` 队列（deferred 放行只认队列内单），也没有任何
+        「按目标名额补齐」逻辑 → 09:31 之后不再报单，当日空仓。
+
+        本方法只补**当日盘前（09:15–09:21）放行、零成交、已撤单/判废**的 BUY：
+        - 窗口：交易日 09:31–14:57（开盘价/首根 1m bar 已就绪，且远离收盘）；
+        - 上限：同一逻辑单每日最多 ``_REPLENISH_MAX_ATTEMPTS`` 次，两次间隔
+          ≥ ``_REPLENISH_MIN_INTERVAL_SECONDS``（引擎内存计数，重启清零可接受）；
+        - 价格：由 ``_refresh_release_price`` 定（当日开盘价/实时 close，夹涨跌停），
+          相对原委托价偏离 > ``_REPLENISH_MAX_DEVIATION_PCT`` 则不补；
+        - 名额：缺口 = max_positions − 平台持仓 − 在途 BUY，按原委托先后顺序补；
+        - 只当日有效、只补 BUY（SELL 走风控/撤单路径，sell_scope 口径不变）；
+        - 提交走 ``_submit_one_order``（资金/T+1/涨跌停/在途/熔断全闸门复用）；
+        - 每次补报/不补报都落 decision 事件（原因、第几次、价格、结果），不静默。
+        """
+        if self.execution_mode != "auto":
+            return 0
+        if not _in_clock_window((now.hour, now.minute), _REPLENISH_WINDOW):
+            return 0
+        today = now.date()
+        try:
+            if not self._calendar.is_trading_day(today):
+                return 0
+        except Exception:  # noqa: BLE001 — 日历异常不得打断主循环
+            logger.exception(
+                "replenish: 交易日历查询失败，本轮不补报 (session %s)",
+                self.session_id)
+            return 0
+        if self._replenish_day != today:
+            self._replenish_day = today
+            self._replenish_attempts.clear()
+            self._replenish_last_at.clear()
+            self._replenish_noted.clear()
+
+        # created_at 是库内 UTC：当日 00:00（本地）换算成 UTC 下界，再按本地时间窗
+        # 精确过滤；多留一天冗余，避免时区/入库延迟漏单。
+        cutoff = datetime.combine(today, datetime.min.time()) - timedelta(hours=8)
+        rows = (
+            db.query(LiveOrder)
+            .filter(
+                LiveOrder.live_session_id == self.session_id,
+                LiveOrder.trade_type == "buy",
+                LiveOrder.status.in_(("canceled", "rejected", "expired")),
+                LiveOrder.filled_quantity == 0,
+                LiveOrder.created_at >= cutoff,
+            )
+            .order_by(LiveOrder.id)
+            .all()
+        )
+        candidates: List[LiveOrder] = []
+        for lo in rows:
+            created_local = lo.created_at + timedelta(hours=8)
+            if created_local.date() != today:
+                continue
+            if not _in_clock_window(
+                    (created_local.hour, created_local.minute),
+                    _REPLENISH_CREATED_WINDOW):
+                continue
+            message = lo.error_message or ""
+            if message.startswith(_MANUAL_REVIEW_MARKER):
+                continue  # 待人工核对：禁止自动重报
+            if message.startswith(self._UNCLAIMED_REJECT_MARK):
+                continue  # 已有「未认领补报」专属路径，不重复补
+            candidates.append(lo)
+        if not candidates:
+            return 0
+
+        groups: Dict[tuple, List[LiveOrder]] = {}
+        for lo in candidates:
+            groups.setdefault(
+                (lo.portfolio_strategy_id, lo.strategy_id), []).append(lo)
+
+        submitted = 0
+        touched: Dict[int, Portfolio] = {}
+        for (pid, sid), items in groups.items():
+            portfolio = next(
+                (p for p in self.portfolios if p.portfolio_id == pid), None)
+            if portfolio is None:
+                continue
+            ctx = portfolio.find_strategy(sid)
+            if ctx is None:
+                continue
+            touched[pid] = portfolio
+            pos_limit = self._slot_limit(portfolio, ctx)
+            held = self._platform_held_count(ctx)
+            inflight = (
+                db.query(LiveOrder)
+                .filter(
+                    LiveOrder.live_session_id == self.session_id,
+                    LiveOrder.portfolio_strategy_id == pid,
+                    LiveOrder.strategy_id == sid,
+                    LiveOrder.trade_type == "buy",
+                    LiveOrder.status.in_(("submitted", "partial")),
+                )
+                .count()
+            )
+            # 缺口：无 max_positions（None）= 不按名额限制，仅受候选数与次数上限约束
+            gap = (None if pos_limit is None
+                   else int(pos_limit) - int(held) - int(inflight))
+            picked = 0
+            for lo in items:
+                key = (pid, sid, lo.stock_code)
+                attempts = self._replenish_attempts.get(key, 0)
+                if attempts >= _REPLENISH_MAX_ATTEMPTS:
+                    self._note_replenish_skip(
+                        db, portfolio, ctx, lo, key,
+                        "补报次数已用尽（%d/%d）"
+                        % (attempts, _REPLENISH_MAX_ATTEMPTS))
+                    continue
+                last_at = self._replenish_last_at.get(key)
+                if (last_at is not None
+                        and (now - last_at).total_seconds()
+                        < _REPLENISH_MIN_INTERVAL_SECONDS):
+                    continue  # 节流中：不记账，避免每 tick 刷一条
+                if gap is not None and picked >= gap:
+                    self._note_replenish_skip(
+                        db, portfolio, ctx, lo, key,
+                        "名额已满：平台持仓 %d + 在途 BUY %d >= 上限 %d"
+                        % (held, inflight, int(pos_limit)))
+                    continue
+                if self._replenish_already_bought_today(db, lo):
+                    self._note_replenish_skip(
+                        db, portfolio, ctx, lo, key,
+                        "当日已有同标的 BUY 成交（T+1 排重）")
+                    continue
+                signal_type = None
+                if lo.signal_type:
+                    try:
+                        signal_type = SignalType(lo.signal_type)
+                    except ValueError:
+                        signal_type = None
+                if signal_type is None:
+                    self._note_replenish_skip(
+                        db, portfolio, ctx, lo, key,
+                        "原委托缺少 signal_type，无法按同一逻辑单补报")
+                    continue
+                base = (Decimal(str(lo.price))
+                        if lo.price is not None else None)
+                order = OrderEvent(
+                    strategy_id=lo.strategy_id,
+                    portfolio_id=lo.portfolio_strategy_id,
+                    stock_code=lo.stock_code,
+                    trade_type=TradeType.BUY,
+                    signal_type=signal_type,
+                    quantity=int(lo.quantity or 0),
+                    price=base or Decimal("0"),
+                    bar_time=now,
+                    signal_name=lo.signal_name or "",
+                    # 日线语义：按「当日开盘价」定价（与竞价放行同口径）
+                    signal_bar_date=(lo.bar_time.date() if lo.bar_time else today),
+                )
+                order._replenish_attempt = attempts + 1
+                try:
+                    price_source = self._refresh_release_price(order)
+                except Exception:  # noqa: BLE001 — 取价异常按「不能定价」处理
+                    logger.exception(
+                        "replenish: pricing failed order %s %s (session %s)",
+                        lo.id, lo.stock_code, self.session_id)
+                    self._note_replenish_skip(
+                        db, portfolio, ctx, lo, key, "补报价取数异常，本轮不补")
+                    continue
+                if base is None or base <= 0:
+                    self._note_replenish_skip(
+                        db, portfolio, ctx, lo, key, "无原委托价，无法校验价格偏离")
+                    continue
+                deviation = abs(order.price - base) / base
+                if deviation > _REPLENISH_MAX_DEVIATION_PCT:
+                    self._note_replenish_skip(
+                        db, portfolio, ctx, lo, key,
+                        "价格偏离 %.2f%% 超过上限 %.0f%%（补报价 %s / 原价 %s）"
+                        % (float(deviation) * 100,
+                           float(_REPLENISH_MAX_DEVIATION_PCT) * 100,
+                           fmt_price(order.price), fmt_price(base)))
+                    continue
+                # 同一张逻辑单的续做：豁免 bar 幂等门与成交量二次缩量（首报已缩过、
+                # 残量已入队）。bought_today 的严格口径已在上方单独校验。
+                order._requote = True
+                self._replenish_attempts[key] = attempts + 1
+                self._replenish_last_at[key] = now
+                self._rec_live(
+                    "replenish", "submit", portfolio, order,
+                    message=("盘前放行未成交补报：第 %d/%d 次，%s BUY 补报价 %s"
+                             "（原价 %s，偏离 %.2f%%，定价来源 %s），数量 %d"
+                             % (attempts + 1, _REPLENISH_MAX_ATTEMPTS,
+                                lo.stock_code, fmt_price(order.price),
+                                fmt_price(base), float(deviation) * 100,
+                                price_source, int(order.quantity or 0))),
+                )
+                logger.warning(
+                    "replenish: order %s %s %s 盘前未成交 → resubmit qty=%s "
+                    "price=%s (%s) attempt %d/%d (session %s)",
+                    lo.id, lo.stock_code, lo.trade_type,
+                    int(order.quantity or 0), fmt_price(order.price),
+                    price_source, attempts + 1, _REPLENISH_MAX_ATTEMPTS,
+                    self.session_id)
+                try:
+                    self._submit_one_order(
+                        db, portfolio, order, ctx.period, emit_signal=False)
+                except Exception:  # noqa: BLE001 — 单票补报失败不打断主循环
+                    db.rollback()
+                    logger.exception(
+                        "replenish: resubmit failed order %s %s (session %s)",
+                        lo.id, lo.stock_code, self.session_id)
+                    continue
+                outcome = getattr(order, "_submit_outcome", None)
+                if outcome != _SUBMIT_SUBMITTED:
+                    self._rec_live(
+                        "replenish", "block", portfolio, order,
+                        message=("盘前放行未成交补报第 %d/%d 次未提交：%s（%s）"
+                                 % (attempts + 1, _REPLENISH_MAX_ATTEMPTS,
+                                    outcome or "unknown",
+                                    getattr(order, "_submit_reason", None)
+                                    or _SUBMIT_REASON_DEFAULT)),
+                    )
+                    continue
+                submitted += 1
+                picked += 1
+        for portfolio in touched.values():
+            try:
+                self._drain_decisions(db, portfolio)
+            except Exception:  # noqa: BLE001 — 观测链路失败不影响交易
+                logger.exception(
+                    "replenish: drain decisions failed (session %s)",
+                    self.session_id)
+        return submitted
 
     async def _deals_loop(self) -> None:
         """G5：/deals 成交回报回填的独立轮询（自适应，下限 deals_poll_interval=5s）。
@@ -8414,7 +8750,7 @@ class LiveEngine:
                     "trade_type": (lo.trade_type or "").upper(),
                     "quantity": lo.quantity,
                     "bar_time": lo.bar_time.isoformat() if lo.bar_time else None,
-                    "error_message": lo.error_message,
+                    "error_message": strip_status_markers(lo.error_message)[0],
                 })
             db.commit()
         except Exception:
@@ -8523,6 +8859,69 @@ class LiveEngine:
         now = now or now_shanghai()
         self._maybe_notify_advance_ignored(now)
         self._closer.maybe_advance_daily_close(now)
+
+    def _maybe_notify_capital_baseline_fallback(self, now: datetime) -> None:
+        """资金基准未设置（回落各组合 initial_capital）时，每交易日落一条事件。
+
+        2026-12-01：基准回落此前只写日志——页面上看不出「仓位是按示例资金算的」，
+        事后也查不到。现在：
+          * 会话状态接口返回 ``capital_baseline.source/effective_*``（前端红字横幅）；
+          * 引擎每日落一条 ``LiveDecisionEvent(gate=capital_baseline,
+            action=fallback)``（同一天只一条，跨重启也不重复）。
+        要消除回落，走「按柜台总资产重置基准」（reset_baseline）入口。
+        """
+        cfg = getattr(self, "_capital_baseline", None) or {}
+        if not cfg.get("fallback"):
+            return
+        today = now.date()
+        if getattr(self, "_capital_baseline_notified_date", None) == today:
+            return
+        total = cfg.get("effective_total")
+        try:
+            total_text = "{:,.2f}".format(float(total)) if total is not None else "-"
+        except (TypeError, ValueError):
+            total_text = str(total)
+        msg = ("资金基准未设置：按各组合 initial_capital 起账（合计 %s），仓位按此计算；"
+               "可在会话页「按柜台总资产重置基准」显式设定" % total_text)
+        db = None
+        try:
+            db = self._db_session_factory()
+            start = datetime.combine(today, datetime.min.time())
+            exists = (
+                db.query(LiveDecisionEvent.id)
+                .filter(LiveDecisionEvent.live_session_id == self.session_id,
+                        LiveDecisionEvent.gate == "capital_baseline",
+                        LiveDecisionEvent.action == "fallback",
+                        LiveDecisionEvent.created_at >= start)
+                .first()
+            )
+            if exists is None:
+                db.add(LiveDecisionEvent(
+                    live_session_id=self.session_id,
+                    gate="capital_baseline",
+                    layer="capital_gate",
+                    action="fallback",
+                    param_name="live_capital",
+                    actual_value=(float(total) if total is not None else None),
+                    message=msg[:200],
+                ))
+                db.commit()
+        except Exception:  # noqa: BLE001 — 观测链路失败不得影响交易
+            if db is not None:
+                db.rollback()
+            logger.warning(
+                "capital baseline fallback persist failed (session %s)",
+                self.session_id, exc_info=True)
+        finally:
+            if db is not None:
+                db.close()
+        self._capital_baseline_notified_date = today
+        logger.warning("%s (session %s)", msg, self.session_id)
+        self._emit("risk", {
+            "session_id": self.session_id,
+            "gate": "capital_baseline", "action": "fallback",
+            "rule": "live_capital", "message": msg,
+        })
 
     def _maybe_notify_advance_ignored(self, now: datetime) -> None:
         """勾选了 14:50 但执行模式不允许 → 当日落一条「已勾选但被忽略」。
@@ -11740,6 +12139,9 @@ class LiveEngine:
         return 0
 
     def serialize_deferred_order(self, row, in_memory: bool = False) -> dict:
+        # 与 live_service.serialize_order 同口径（共用 core.engine.live.order_status）：
+        # 运行中会话的「待放行委托」走本方法（不走 svc.session_deferred_orders），
+        # 等待提示必须走 status_note，历史 marker 不得再出现在 error 列。
         return {
             "id": row.id,
             "portfolio_strategy_id": row.portfolio_strategy_id,
@@ -11757,12 +12159,26 @@ class LiveEngine:
                 else row.bar_time.date().isoformat()),
             "status": row.status,
             "retry_count": self._deferred_retry_count(row),
-            "error_message": row.error_message,
+            "error_message": strip_status_markers(row.error_message)[0],
+            "status_note": order_status_note(row),
             "in_memory": bool(in_memory),
+            # 资金可达性（由 list_deferred_orders 按放行顺序逐笔扣减后覆盖；
+            # 单行调用时只表达内存可达，避免前端误判「可放行」）
+            "required_amount": (
+                float(Decimal(str(row.price)) * Decimal(int(row.quantity or 0)))
+                if row.price is not None else None),
+            "cash_available": None,
+            "shortfall": 0.0,
+            "reachable": bool(in_memory),
         }
 
     def list_deferred_orders(self) -> list:
-        """G1：本会话待放行的顺延委托（DB 权威 + 内存队列可达性标记）。"""
+        """G1：本会话待放行的顺延委托（DB 权威 + 内存队列可达性 + 现金可达性）。
+
+        现金可达性按「列表顺序（bar_time, id）= 放行顺序」逐笔扣减可用现金：
+        前面的大额单先占额度，后面的单标出 ``shortfall``（还差多少），页面据此
+        显示「现金不足」而不是一律「可达」。
+        """
         db = self._db_session_factory()
         try:
             rows = (
@@ -11776,8 +12192,31 @@ class LiveEngine:
                 getattr(o, "_deferred_row_id", None)
                 for o in self._signal_bar_deferred
             }
-            return [self.serialize_deferred_order(
-                r, in_memory=r.id in memory_ids) for r in rows]
+            items = []
+            remaining: Dict[int, Decimal] = {}
+            for r in rows:
+                item = self.serialize_deferred_order(
+                    r, in_memory=r.id in memory_ids)
+                pid = r.portfolio_strategy_id
+                if (str(r.trade_type or "").lower() == "buy"
+                        and pid is not None and item["required_amount"]):
+                    portfolio = self._approval_portfolio(pid)
+                    if portfolio is not None:
+                        if pid not in remaining:
+                            remaining[pid] = self._buy_available_cash(portfolio)
+                        need = Decimal(str(item["required_amount"]))
+                        avail = remaining[pid]
+                        item["cash_available"] = float(avail)
+                        if need <= avail:
+                            remaining[pid] = avail - need
+                            item["shortfall"] = 0.0
+                        else:
+                            item["shortfall"] = float(
+                                (need - avail).quantize(Decimal("0.01")))
+                        item["reachable"] = (
+                            bool(item["in_memory"]) and item["shortfall"] <= 0)
+                items.append(item)
+            return items
         finally:
             db.close()
 
@@ -11820,6 +12259,42 @@ class LiveEngine:
                     o for o in self._signal_bar_deferred if o is not target]
             target.bar_time = now
             self._refresh_release_price(target)
+            # 放行前资金复核（2026-12-01）：建单时的现金可能在次日已变化（卖出
+            # 未成交/资金被其它单占用/账户可用下降）。按「当前可用现金 − 其它
+            # 顺延单占用」再次校验，超出即拒绝并回报缺口，不静默缩量。
+            if target.trade_type == TradeType.BUY:
+                price = getattr(target, "price", None)
+                qty = int(getattr(target, "quantity", 0) or 0)
+                if price is not None and price > 0 and qty > 0:
+                    need = Decimal(str(price)) * Decimal(qty)
+                    avail = self._deferred_buy_available(
+                        portfolio, exclude=target)
+                    if need > avail:
+                        shortfall = (need - avail).quantize(Decimal("0.01"))
+                        msg = ("顺延委托放行被资金闸拦下：需 %s（%d 股 @%s），"
+                               "当前可用现金 %s，还差 %s"
+                               % (fmt_money(need), qty, fmt_price(price),
+                                  fmt_money(avail), fmt_money(shortfall)))
+                        target.bar_time = orig_bar_time
+                        with self._book_lock:
+                            if all(o is not target
+                                   for o in self._signal_bar_deferred):
+                                self._signal_bar_deferred.append(target)
+                        self._rec_live(
+                            "deferred_manual", "block", portfolio, target,
+                            message=msg, requested_qty=qty, final_qty=0,
+                            param_name="cash", param_value=float(avail))
+                        self._drain_decisions(db, portfolio)
+                        db.commit()
+                        return {
+                            "status": "blocked",
+                            "reason": "insufficient_cash",
+                            "order_id": order_id,
+                            "required": float(need),
+                            "available": float(avail),
+                            "shortfall": float(shortfall),
+                            "message": msg,
+                        }
             row_id = getattr(target, "_deferred_row_id", None)
             try:
                 self._submit_one_order(
@@ -12821,6 +13296,100 @@ class LiveEngine:
                 avail = shared_cap
         return avail
 
+    def _deferred_buy_committed(self, portfolio_id: int,
+                                exclude: Optional[OrderEvent] = None) -> Decimal:
+        """顺延队列里本组合买单已占用的资金（price × quantity 合计）。
+
+        顺延单没有提交到柜台，不占 ``_pending_orders`` 的资金预留；若不在放行前
+        逐笔扣减，收盘后同一轮 10+ 个信号会各自按「比例 × 策略资金」排队，金额
+        总和远超账户可用现金（2026-12-01 实证：10 笔 15.97 万 vs 可用 9.9 万）。
+        """
+        total = Decimal("0")
+        with self._book_lock:
+            for o in self._signal_bar_deferred:
+                if o is exclude:
+                    continue
+                if getattr(o, "portfolio_id", None) != portfolio_id:
+                    continue
+                if getattr(o, "trade_type", None) != TradeType.BUY:
+                    continue
+                price = getattr(o, "price", None)
+                qty = int(getattr(o, "quantity", 0) or 0)
+                if price is None or price <= 0 or qty <= 0:
+                    continue
+                total += Decimal(str(price)) * Decimal(qty)
+        return total
+
+    def _deferred_buy_available(self, portfolio: Portfolio,
+                                exclude: Optional[OrderEvent] = None) -> Decimal:
+        """顺延买单可用现金 = 账户可用现金 − 已在队列的顺延买单占用。"""
+        avail = (self._buy_available_cash(portfolio)
+                 - self._deferred_buy_committed(portfolio.portfolio_id, exclude))
+        return avail if avail > 0 else Decimal("0")
+
+    def _gate_deferred_buy_cash(self, portfolio: Portfolio,
+                                order: OrderEvent) -> bool:
+        """顺延买单的资金闸（建单时逐笔扣减，True=可入队）。
+
+        口径与 ``_allocate_batch_buys`` 一致：目标份额 = ``single_open_ratio ×
+        策略资金``（未取整）；可用 < 目标 × 80% → 整笔不排队并记 ``insufficient_cash``；
+        否则按可用额缩到整手。顺延单次日放行时还会再按「当时的可用现金」复核一次
+        （``release_deferred_order`` / 批量分配），两处都不放宽。
+        """
+        if order.trade_type != TradeType.BUY:
+            return True
+        price = getattr(order, "price", None)
+        qty = int(getattr(order, "quantity", 0) or 0)
+        if price is None or price <= 0 or qty <= 0:
+            order._submit_reason = "顺延买单价格/数量无效"
+            order._submit_outcome = _SUBMIT_BLOCKED
+            return False
+        need = Decimal(str(price)) * Decimal(qty)
+        avail = self._deferred_buy_available(portfolio)
+        if need <= avail:
+            return True
+        target = self._order_target_share(portfolio, order) or need
+        min_accept = (target * _MIN_FILL_RATIO).quantize(Decimal("0.01"))
+        shortfall = (need - avail).quantize(Decimal("0.01"))
+        if avail < min_accept:
+            msg = ("顺延买单资金不足：目标份额 %s（%d 股 @%s），顺延可用现金 %s，"
+                   "差 %s（低于目标 %d%% 门槛），本笔不排队"
+                   % (fmt_money(target), qty, fmt_price(price), fmt_money(avail),
+                      fmt_money(shortfall), int(_MIN_FILL_RATIO * 100)))
+            self._rec_live(
+                "insufficient_cash", "skip", portfolio, order,
+                message=msg, requested_qty=qty, final_qty=0,
+                param_name="cash", param_value=float(avail),
+            )
+            order._submit_reason = "顺延买单资金不足（差 %s）" % fmt_money(shortfall)
+            order._submit_outcome = _SUBMIT_BLOCKED
+            logger.info("%s（session %s）", msg, self.session_id)
+            return False
+        lot = self._engine._lot(order.stock_code)
+        new_qty = int(avail / price / lot) * lot
+        if new_qty < lot:
+            self._rec_live(
+                "insufficient_cash", "skip", portfolio, order,
+                message=("顺延买单按可用现金 %s 缩量后不足 1 手（价 %s × %d 股），"
+                         "本笔不排队" % (fmt_money(avail), fmt_price(price), qty)),
+                requested_qty=qty, final_qty=0,
+                param_name="cash", param_value=float(avail),
+            )
+            order._submit_reason = "顺延买单资金不足（不足 1 手）"
+            order._submit_outcome = _SUBMIT_BLOCKED
+            return False
+        self._rec_live(
+            "insufficient_cash", "shrink", portfolio, order,
+            message=("顺延买单按可用现金缩量：请求 %d 股（目标份额 %s），可用 %s，"
+                     "缩至 %d 股 @%s，差 %s"
+                     % (qty, fmt_money(target), fmt_money(avail), new_qty,
+                        fmt_price(price), fmt_money(shortfall))),
+            requested_qty=qty, final_qty=new_qty,
+            param_name="cash", param_value=float(avail),
+        )
+        order.quantity = new_qty
+        return True
+
     def _order_target_share(
         self, portfolio: Portfolio, order: OrderEvent,
     ) -> Optional[Decimal]:
@@ -12860,6 +13429,11 @@ class LiveEngine:
         目的：实盘每只仓位规模与回测一致（组合总资产 × single_open_ratio），
         而非按可用资金把每只稀释成小仓（那样两端收益不可比）。卖出释放资金只让
         「更多只买得满」，不抬高单只份额。
+
+        2026-12-01 明确取舍：**不引入「按可用现金实时定量」开关**——保留本方法的
+        80% 门槛与「按可用额向下缩量」，分母恒为总资产口径的策略资金；要改变仓位
+        规模只能改资金基准（reset_baseline）。另：基准变更**不重算**已生成的顺延单
+        （数量在信号生成时锁定），需人工放弃或重跑。
         """
         candidates = [
             o for o in (orders or [])
@@ -13401,6 +13975,13 @@ class LiveEngine:
                 order._submit_outcome = _SUBMIT_DEFERRED
                 order._submit_reason = "同键已顺延（去重）"
                 return
+            # 资金闸（顺延单也必须在建单时过）：deferred 不占 _pending_orders 的
+            # 资金预留，旧实现直接入队 → 收盘后同一轮 10+ 个信号各按「比例 ×
+            # 策略资金」排队，合计金额可远超可用现金（2026-12-01 实证 1.6 倍），
+            # 页面又只标「可达」，放行时才逐笔失败。这里按可用现金逐笔扣减。
+            # 位置在幂等去重之后：已存在的同键行不重复占用额度。
+            if not self._gate_deferred_buy_cash(portfolio, order):
+                return
             self._signal_bar_deferred.append(order)
             # P2 持久化：deferred 落库（status=deferred），重启 recover 重建
             # 内存队列——否则日线级止损/信号单随重启消失、永不执行
@@ -13788,7 +14369,7 @@ class LiveEngine:
                     "trade_type": (live_order.trade_type or "").upper(),
                     "quantity": live_order.quantity,
                     "bar_time": live_order.bar_time.isoformat() if live_order.bar_time else None,
-                    "error_message": live_order.error_message,
+                    "error_message": strip_status_markers(live_order.error_message)[0],
                 })
                 db.commit()
             return
@@ -13825,7 +14406,7 @@ class LiveEngine:
                     "trade_type": (live_order.trade_type or "").upper(),
                     "quantity": live_order.quantity,
                     "bar_time": live_order.bar_time.isoformat() if live_order.bar_time else None,
-                    "error_message": live_order.error_message,
+                    "error_message": strip_status_markers(live_order.error_message)[0],
                 })
                 db.commit()
             return
@@ -13883,7 +14464,7 @@ class LiveEngine:
                     "trade_type": (live_order.trade_type or "").upper(),
                     "quantity": live_order.quantity,
                     "bar_time": live_order.bar_time.isoformat() if live_order.bar_time else None,
-                    "error_message": live_order.error_message,
+                    "error_message": strip_status_markers(live_order.error_message)[0],
                 })
                 db.commit()
             detach_loaded(db, live_order)
@@ -13966,7 +14547,7 @@ class LiveEngine:
                         "trade_type": (live_order.trade_type or "").upper(),
                         "quantity": live_order.quantity,
                         "bar_time": live_order.bar_time.isoformat() if live_order.bar_time else None,
-                        "error_message": live_order.error_message,
+                        "error_message": strip_status_markers(live_order.error_message)[0],
                     })
                     db.commit()
                 return
@@ -14506,44 +15087,8 @@ class LiveEngine:
                 "reason": "no_minute_bar_today",
                 "message": message,
             })
-            self._mark_deferred_waiting_rows(queue, oldest_at)
         except Exception:  # noqa: BLE001 — 观测失败不影响主链路
             logger.debug("deferred waiting-first-bar note failed", exc_info=True)
-
-    def _mark_deferred_waiting_rows(self, queue: List[OrderEvent],
-                                    since: datetime) -> None:
-        """把「等首根 1m bar」的等待原因与起点写到 deferred 行的 error_message。
-
-        仅标注不改 status（仍是 deferred，与 canceled 明确区分）；marker 幂等，
-        页面/重启后都能看到 ``waiting_first_bar:since=<信号时间>``。best-effort，
-        失败不影响主链路。
-        """
-        factory = getattr(self, "_db_session_factory", None)
-        if factory is None:
-            return
-        row_ids = {
-            getattr(o, "_deferred_row_id", None) for o in queue
-        }
-        row_ids.discard(None)
-        if not row_ids:
-            return
-        marker = "waiting_first_bar:since=%s" % since.strftime("%Y-%m-%dT%H:%M")
-        db = factory()
-        try:
-            rows = db.query(LiveOrder).filter(LiveOrder.id.in_(row_ids)).all()
-            for row in rows:
-                if marker in str(row.error_message or ""):
-                    continue
-                row.error_message = (
-                    ((row.error_message + "; ") if row.error_message else "")
-                    + marker)[:500]
-            db.commit()
-        except Exception:  # noqa: BLE001
-            db.rollback()
-            logger.debug("mark deferred waiting rows failed (session %s)",
-                         self.session_id, exc_info=True)
-        finally:
-            db.close()
 
     # 掘金桥 1m 放行探测的硬预算：单轮最多占用主循环的秒数（实测单只 ~5s）
     _BRIDGE_PROBE_BUDGET_SECONDS = 15.0
@@ -15093,7 +15638,9 @@ class LiveEngine:
                 "quantity": live_order.quantity,
                 "price": float(live_order.price) if live_order.price is not None else None,
                 "bar_time": live_order.bar_time.isoformat() if live_order.bar_time else None,
-                "error_message": live_order.error_message,
+                # 状态说明与错误分开（前端据此显示灰/蓝角标，不从 marker 猜）
+                "error_message": strip_status_markers(live_order.error_message)[0],
+                "status_note": order_status_note(live_order),
             })
             db.commit()
         logger.warning(

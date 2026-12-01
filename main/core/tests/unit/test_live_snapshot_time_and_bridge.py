@@ -32,7 +32,7 @@ class _FakeEngine:
 
 def test_snapshot_created_at_is_shanghai_wallclock(db_session):
     """ORM 默认值必须是上海墙钟（回归：曾由 SQLite func.now() 写 UTC，差 8 小时）。"""
-    now = datetime(2026, 11, 30, 9, 26, 36)
+    now = datetime.now(_SH_TZ).replace(tzinfo=None) - timedelta(minutes=1)
     snap = LiveAccountSnapshot(
         live_session_id=1, engine="tdx", captured_at=now,
         total_asset=100000, available_cash=50000, market_value=50000,
@@ -61,7 +61,9 @@ def test_daily_grouping_not_shifted_across_midnight(db_session):
     选取 09:26 上海时间：若 created_at 仍写 UTC（01:26）虽同日，但 08:00 前
     的采集会整体前移一天——这里用 07:30 与 00:05 两个边界值锁住不跨日错位。
     """
-    for ts in (datetime(2026, 11, 30, 0, 5, 0), datetime(2026, 11, 30, 7, 30, 0)):
+    today = datetime.now(_SH_TZ).date()
+    for ts in (datetime.combine(today, datetime.min.time()).replace(hour=0, minute=5),
+               datetime.combine(today, datetime.min.time()).replace(hour=7, minute=30)):
         db_session.add(LiveAccountSnapshot(
             live_session_id=2, engine="tdx", captured_at=ts,
             total_asset=1, available_cash=1, market_value=0))
@@ -74,7 +76,7 @@ def test_daily_grouping_not_shifted_across_midnight(db_session):
         func.date(LiveAccountSnapshot.created_at)).filter(
         LiveAccountSnapshot.live_session_id == 2).all()
     assert sorted(r[0] for r in by_captured) == sorted(r[0] for r in by_created)
-    assert all(r[0] == "2026-11-30" for r in by_created)
+    assert all(r[0] == today.isoformat() for r in by_created)
 
 
 def test_bridge_status_reads_memory_only():

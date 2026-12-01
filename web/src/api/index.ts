@@ -2193,8 +2193,11 @@ export interface LiveOrderItem {
   quantity: number
   filled_quantity: number
   filled_price: number | null
-  status: string  // submitted|filled|partial|rejected|canceled
+  status: string  // submitted|filled|partial|rejected|canceled|deferred|blocked_window
   error_message: string | null
+  // 状态类提示（与错误分开）：deferred 单的等待说明，如「等 T+1 开盘（信号日 …）」
+  // /「等待首根 1m bar」/「保护窗暂缓（15:10 后恢复）」。非 deferred 为 null。
+  status_note?: { code: string; text: string; date?: string | null } | null
   signal_name: string | null
   signal_type: string | null
   bar_time: string | null
@@ -2273,7 +2276,15 @@ export interface LiveDeferredOrderItem {
   status: string
   retry_count: number
   error_message?: string | null
+  // 状态说明（非错误）：如「等 T+1 开盘（信号日 …）」「保护窗暂缓（15:10 后恢复）」
+  status_note?: { code: string; text: string; date?: string | null } | null
   in_memory: boolean
+  // 资金可达性（放行顺序逐笔扣减）：required_amount=本单金额，
+  // cash_available=轮到本单时的可用现金，shortfall>0=还差多少；reachable=队列+现金都可达
+  required_amount?: number | null
+  cash_available?: number | null
+  shortfall?: number
+  reachable?: boolean
 }
 
 export async function getLiveDeferredOrders(sessionId: number) {
@@ -2284,7 +2295,17 @@ export async function getLiveDeferredOrders(sessionId: number) {
 
 /** G1：人工放行（仅 auto，需 confirm）。 */
 export async function releaseLiveDeferredOrder(sessionId: number, orderId: number) {
-  const res = await api.post<ApiResponse<{ status: string; order_id: number; live_order_id?: number | null }>>(
+  const res = await api.post<ApiResponse<{
+    status: string
+    order_id: number
+    live_order_id?: number | null
+    // 资金闸拒绝时给出缺口（reason=insufficient_cash）
+    reason?: string
+    required?: number
+    available?: number
+    shortfall?: number
+    message?: string
+  }>>(
     `/live/sessions/${sessionId}/deferred-orders/${orderId}/release`, { confirm: true })
   return res.data.data
 }
@@ -2756,6 +2777,11 @@ export interface LiveSignalItem {
   price: string | null
   execution_mode: string
   status: string  // new|alerted|failed|blocked_window
+  // 状态说明（非错误）：保护窗暂缓（含旧版 failed+保护窗文案的行），前端灰/橙显示
+  status_note?: { code: string; text: string; date?: string | null } | null
+  // 原始库内状态（旧版 failed+保护窗文案的行对外 status 已按语义归还为 blocked_window）
+  raw_status?: string | null
+  raw_alert_status?: string | null
   alert_status: string | null  // sent|failed|skipped|blocked_window
   alert_error: string | null
   tdx_run_id: string | null
@@ -2812,6 +2838,9 @@ export interface LiveSessionItem {
   // 通道在线态（会话详情接口返回；列表接口通常不返回 → undefined=未知）
   bridge_online?: boolean | null
   live_capital?: number | null  // 实盘资金基准（元）；null=以真实通道总资产为基准（只缩不放）
+  // 资金基准来源与生效值（2026-12-01）：未设置 live_capital 时回落各组合
+  // initial_capital——fallback=true 时页面红字提示，且引擎每日落一条决策事件。
+  capital_baseline?: LiveCapitalBaseline | null
   started_at: string | null
   stopped_at: string | null
   portfolio_ids: number[]
@@ -2863,6 +2892,31 @@ export interface LiveSessionItem {
   pairing_plan_id?: number | null
   // F2 只读继承报告（未绑定 enabled=false；不参与交易）
   capital_inheritance?: CapitalInheritanceReport | null
+}
+
+/** 资金基准来源与生效值（2026-12-01）。
+ *
+ * source=live_capital（填写值）/ initial_capital（未设置 → 回落组合初始资金）。
+ * 回落时 fallback=true：页面红字提示「资金基准未设置」，引擎每日落一条决策事件。
+ */
+export interface LiveCapitalBaseline {
+  source: 'live_capital' | 'initial_capital'
+  fallback: boolean
+  filled_value: number | null
+  effective_value: number | null   // 会话级生效基准（回落时为 null）
+  effective_total: number          // 实际生效资金合计（回落=各组合 initial_capital 之和）
+  baseline_mode: string | null
+  baseline_set_at: string | null
+  baseline_version: number
+  portfolios: { portfolio_id: number; initial_capital: number; effective_capital: number }[]
+  counter_total_asset: number | null     // 柜台总资产（建议基准口径）
+  counter_available_cash: number | null  // 可用现金（仅参考，不作基准）
+  counter_captured_at: string | null
+  counter_source: string | null
+  suggested_value: number | null
+  hint: string
+  deferred_order_count: number
+  deferred_recalc_notice: string
 }
 
 // F2 实盘继承矩阵（计划 → 会话；只读）
@@ -3713,6 +3767,34 @@ export async function resetLiveBaseline(
 ) {
   const res = await api.post<ApiResponse<{ portfolio_id: number; baseline: number | null }>>(
     `/live/sessions/${sessionId}/portfolios/${portfolioId}/reset-baseline`, req)
+  return res.data.data
+}
+
+/** 资金基准来源与生效值（只读）；probe=true 时实时探测柜台账户（可能较慢）。 */
+export async function getLiveCapitalBaseline(sessionId: number, probe = false) {
+  const res = await api.get<ApiResponse<LiveCapitalBaseline>>(
+    `/live/sessions/${sessionId}/capital-baseline`,
+    { params: probe ? { probe: true } : {} })
+  return res.data.data
+}
+
+/** 按柜台总资产重置整会话资金基准（人工确认；value 省略 = 取柜台总资产）。
+ *  基准取总资产（可用现金 + 持仓市值），不是可用现金；只缩不放。 */
+export async function resetLiveBaselineFromAccount(
+  sessionId: number,
+  req: { value?: number | null; confirm: true; note?: string; preserve_peak?: boolean },
+) {
+  const res = await api.post<ApiResponse<{
+    session_id: number
+    baseline_value: number | null
+    baseline_version: number
+    baseline_set_at: string | null
+    counter_total_asset: number | null
+    counter_total_asset_source: string | null
+    capital_baseline: LiveCapitalBaseline | null
+    status: string
+    message: string
+  }>>(`/live/sessions/${sessionId}/capital-baseline/reset-from-account`, req)
   return res.data.data
 }
 

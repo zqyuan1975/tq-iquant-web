@@ -23,6 +23,7 @@ from core.models import (
     Base, StockPool, StockPoolStock, Formula, FormulaSignal,
     PortfolioStrategy, Strategy, LiveOrder, LiveTrade, LiveSessionPortfolio,
     LiveDecisionEvent, LiveSession, CapitalPairingPlan,
+    LiveAccountSnapshot,
 )
 from core.engine.position import Position
 import core.api.live as live_api
@@ -1693,4 +1694,82 @@ def test_concurrent_start_same_session_registers_single_engine(
     assert r2["code"] == 0 and r2["data"]["status"] == "running"  # 幂等语义
     assert calls["n"] == 1  # 第二次 start 走幂等路径，svc.start_session 仅调用一次
     assert list(live_api._ENGINES) == [sid]  # 仅注册一个引擎（无双引擎并发下单）
+
+
+# ---------------- 资金基准来源显式化 / 按柜台总资产重置（2026-12-01）----------------
+
+def _freeze_baseline_window(monkeypatch, trading=True):
+    """把重置窗口固定在交易日收盘后（15:30），避免测试跑在盘中/周末时 403。"""
+    class _Cal:
+        def is_trading_day(self, d):  # noqa: ARG002
+            return trading
+
+    monkeypatch.setattr(live_svc, "now_shanghai",
+                        lambda: datetime(2026, 12, 1, 15, 30))
+    monkeypatch.setattr(live_svc, "_baseline_reset_calendar", lambda: _Cal())
+
+
+def test_session_detail_exposes_capital_baseline_fallback(client, mock_bridge):
+    """未设置 live_capital → 详情返回 source=initial_capital / fallback=true。"""
+    c, Session = client
+    db = Session()
+    try:
+        ps_id = _seed(db)
+    finally:
+        db.close()
+    sid = _create_session(c, portfolio_ids=(ps_id,), live_capital=None)
+
+    detail = c.get("/api/live/sessions/%s" % sid).json()["data"]
+    baseline = detail["capital_baseline"]
+    assert baseline["source"] == "initial_capital"
+    assert baseline["fallback"] is True
+    assert baseline["effective_total"] == 100000.0
+    assert "资金基准未设置" in baseline["hint"]
+
+
+def test_capital_baseline_reset_from_account_api(client, mock_bridge, monkeypatch):
+    """按柜台总资产重置：confirm 必填；回显新基准与生效时间；版本 +1。"""
+    c, Session = client
+    db = Session()
+    try:
+        ps_id = _seed(db)
+    finally:
+        db.close()
+    sid = _create_session(c, portfolio_ids=(ps_id,), live_capital=None)
+    # 采一次账户快照（总资产 ≠ 可用现金，验证取的是总资产）
+    db = Session()
+    try:
+        db.add(LiveAccountSnapshot(
+            live_session_id=sid, engine="goldminer",
+            captured_at=datetime.now(),
+            total_asset=Decimal("263515.51"),
+            available_cash=Decimal("108513.51")))
+        db.commit()
+    finally:
+        db.close()
+    _freeze_baseline_window(monkeypatch)
+
+    preview = c.get("/api/live/sessions/%s/capital-baseline" % sid).json()["data"]
+    assert preview["suggested_value"] == pytest.approx(263515.51)
+    assert preview["counter_available_cash"] == pytest.approx(108513.51)
+
+    # 未确认 → 400
+    bad = c.post("/api/live/sessions/%s/capital-baseline/reset-from-account" % sid,
+                 json={}).json()
+    assert bad["code"] == 400
+
+    resp = c.post("/api/live/sessions/%s/capital-baseline/reset-from-account" % sid,
+                  json={"confirm": True}).json()
+    assert resp["code"] == 0, resp
+    data = resp["data"]
+    assert data["baseline_value"] == pytest.approx(263515.51)
+    assert data["baseline_version"] == 1
+    assert data["baseline_set_at"]
+    assert data["capital_baseline"]["fallback"] is False
+    assert "顺延单" in data["message"]
+
+    after = c.get("/api/live/sessions/%s" % sid).json()["data"]["capital_baseline"]
+    assert after["source"] == "live_capital"
+    assert after["fallback"] is False
+    assert after["effective_value"] == pytest.approx(263515.51)
 

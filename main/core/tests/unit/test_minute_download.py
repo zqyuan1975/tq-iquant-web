@@ -937,6 +937,7 @@ def test_host_pool_isolation_and_latency_order():
 
 def _adaptive_service(tmp_path, codes, now=None, **cfg):
     config = DownloadConfig(**cfg)
+    clock = now if callable(now) else (lambda: now) if now is not None else None
     return MinuteDownloadService(
         store=MinuteStore(tmp_path / "minute.sqlite3"),
         config=config,
@@ -944,7 +945,7 @@ def _adaptive_service(tmp_path, codes, now=None, **cfg):
         codes_provider=lambda: list(codes),
         ledger_db_path=tmp_path / "ledger.sqlite3",
         request_fn=lambda *a: [],
-        clock=(lambda: now) if now else None,
+        clock=clock,
     )
 
 
@@ -977,30 +978,139 @@ def test_adaptive_applies_mapping_then_raises_once(tmp_path):
     now = datetime(2026, 11, 20, 10, 10)
     svc = _adaptive_service(
         tmp_path, codes, now=now, adaptive_enabled=True,
-        high_streak_threshold=3, max_raise_tiers=1, interval_seconds=60)
+        high_streak_threshold=3, max_raise_tiers=1, interval_seconds=60,
+        alert_cooldown_seconds=0)
     svc._codes = list(codes)
     svc._apply_adaptive(251)
     assert svc._effective_connections == 4
     assert svc._effective_rps == 12.0
 
-    # 连续 3 轮 actual_rps 顶格（12/12）→ 告警一次并抬一档到 6/18。
+    # 压力判据只看轮次耗时：57.5s/60s(96%)，rps 仅 12/1（限频器远未吃满）
+    # 也必须抬档——证明 rps 占比不再参与触发。
     for _ in range(3):
-        svc._observe_utilization({"requests": 12}, 1.0, "active")
+        svc._observe_utilization({"requests": 12}, 57.5, "active")
     util = svc.status()["utilization"]
     assert util["alerts"] == 1
     assert util["auto_raised_tiers"] == 1
     assert util["raise_exhausted"] is False
+    assert util["rps_ratio"] < 0.2
     assert svc._effective_connections == 6
     assert svc._effective_rps == 18.0
 
-    # 再连续 3 轮顶格：已到抬档上限 → 只告警。
+    # 再连续 3 轮有压力：已到抬档上限 → 只告警。
     for _ in range(3):
-        svc._observe_utilization({"requests": 18}, 1.0, "active")
+        svc._observe_utilization({"requests": 18}, 57.5, "active")
     util = svc.status()["utilization"]
     assert util["alerts"] == 2
     assert util["raise_exhausted"] is True
     assert svc._effective_connections == 6
     assert svc._effective_rps == 18.0
+
+
+def test_rps_saturation_without_round_pressure_does_not_alert(tmp_path):
+    """限频器吃满但轮次只占 1/3 间隔 → 只展示，不告警、不抬档。"""
+    codes = [f"6{i:05d}" for i in range(251)]
+    svc = _adaptive_service(
+        tmp_path, codes, now=datetime(2026, 11, 20, 10, 10),
+        adaptive_enabled=True, high_streak_threshold=3, max_raise_tiers=1,
+        interval_seconds=60, alert_cooldown_seconds=0)
+    svc._codes = list(codes)
+    svc._apply_adaptive(251)
+    # 20s 内 240 次请求 = 12 rps（刚好等于上限），但只占 60s 的 33%。
+    for _ in range(3):
+        svc._observe_utilization({"requests": 240}, 20.0, "active")
+    util = svc.status()["utilization"]
+    assert util["rps_ratio"] >= 0.99
+    assert util["rps_saturated"] is True
+    assert util["saturated"] is False
+    assert util["alerts"] == 0
+    assert util["auto_raised_tiers"] == 0
+    assert svc._effective_rps == 12.0
+
+
+def test_alert_cooldown_suppresses_repeat_within_window(tmp_path):
+    codes = [f"6{i:05d}" for i in range(251)]
+    clock = [datetime(2026, 11, 20, 10, 10, 0)]
+    svc = _adaptive_service(
+        tmp_path, codes, now=lambda: clock[0], adaptive_enabled=True,
+        high_streak_threshold=1, max_raise_tiers=2, interval_seconds=60,
+        alert_cooldown_seconds=600)
+    svc._codes = list(codes)
+    svc._apply_adaptive(251)
+
+    svc._observe_utilization({"requests": 1}, 57.0, "active")
+    assert svc.status()["utilization"]["alerts"] == 1
+    # 冷却窗口内再有压力轮：只计数不重复告警。
+    svc._observe_utilization({"requests": 1}, 57.0, "active")
+    assert svc.status()["utilization"]["alerts"] == 1
+    clock[0] += timedelta(seconds=601)
+    svc._observe_utilization({"requests": 1}, 57.0, "active")
+    assert svc.status()["utilization"]["alerts"] == 2
+
+
+def test_auto_raised_tier_relaxes_after_long_low_load(tmp_path):
+    """长期低负载 → 档位回落一档，raise_exhausted 复位（档位不单向爬升）。"""
+    codes = [f"6{i:05d}" for i in range(251)]
+    svc = _adaptive_service(
+        tmp_path, codes, now=datetime(2026, 11, 20, 10, 10),
+        adaptive_enabled=True, high_streak_threshold=1, max_raise_tiers=1,
+        relax_streak_threshold=2, interval_seconds=60,
+        alert_cooldown_seconds=0)
+    svc._codes = list(codes)
+    svc._apply_adaptive(251)
+    svc._observe_utilization({"requests": 12}, 57.0, "active")
+    assert svc._raise_bonus == 1
+    assert svc._effective_rps == 18.0
+
+    for _ in range(2):
+        svc._observe_utilization({"requests": 12}, 20.0, "active")
+    util = svc.status()["utilization"]
+    assert util["auto_raised_tiers"] == 0
+    assert util["raise_exhausted"] is False
+    assert util["last_relax_at"] is not None
+    assert svc._effective_connections == 4
+    assert svc._effective_rps == 12.0
+
+
+def test_refresh_codes_keeps_previous_pool_when_returns_empty(tmp_path):
+    """清单瞬时读空（非 None）也沿用上一轮，档位不跟着塌。"""
+    feeds = [["600000", "000001"], []]
+    svc = MinuteDownloadService(
+        store=MinuteStore(tmp_path / "minute.sqlite3"),
+        config=DownloadConfig(interval_seconds=60),
+        host_pool=HostPool([("127.0.0.1", 7709)]),
+        codes_provider=lambda: feeds.pop(0) if feeds else [],
+        ledger_db_path=tmp_path / "ledger.sqlite3",
+        request_fn=lambda *a: [],
+        clock=lambda: datetime(2026, 11, 20, 10, 10),
+    )
+    assert svc._refresh_codes() == ["600000", "000001"]
+    assert svc._refresh_codes() == ["600000", "000001"]
+    assert svc._codes == ["600000", "000001"]
+    assert svc.status()["sizing"]["pool_size"] == 2
+
+
+def test_last_round_at_marks_round_end(tmp_path):
+    """last_round_at 记轮次结束时刻（否则健康轮会被报成多 45s 前）。"""
+    clock = [datetime(2026, 11, 20, 10, 0, 0)]
+
+    def req(host, port, market, code, start, count):
+        clock[0] = datetime(2026, 11, 20, 10, 0, 45)
+        return []
+
+    svc = MinuteDownloadService(
+        store=MinuteStore(tmp_path / "minute.sqlite3"),
+        config=DownloadConfig(interval_seconds=60, connections=1),
+        host_pool=HostPool([("127.0.0.1", 7709)]),
+        codes_provider=lambda: ["600000"],
+        ledger_db_path=tmp_path / "ledger.sqlite3",
+        request_fn=req,
+        clock=lambda: clock[0],
+    )
+    svc.run_once()
+    st = svc.status()
+    assert st["last_round_at"] == "2026-11-20 10:00:45"
+    assert st["last_round_age_seconds"] == 0
 
 
 def test_explicit_config_disables_adaptive_raise(tmp_path):
@@ -1014,7 +1124,7 @@ def test_explicit_config_disables_adaptive_raise(tmp_path):
     assert svc._effective_connections == 4
     assert svc._effective_rps == 12.0
     for _ in range(3):
-        svc._observe_utilization({"requests": 12}, 1.0, "active")
+        svc._observe_utilization({"requests": 12}, 57.0, "active")
     util = svc.status()["utilization"]
     assert util["explicit_override"] is True
     assert util["auto_raised_tiers"] == 0
@@ -1122,7 +1232,9 @@ def test_native_health_stalls_only_after_participating(caplog):
     st = health.status()
     assert st["mode"] == "fallback" and st["stalled"] is True
     assert st["reason"] == "no_advance"
-    assert [r for r in caplog.records if "停止前进" in r.getMessage()]
+    # 从未前进时不报「停止前进/已滞后 N 秒」，只说明本时段无当日数据（2026-12-01）
+    assert not [r for r in caplog.records if "停止前进" in r.getMessage()]
+    assert [r for r in caplog.records if "无当日数据" in r.getMessage()]
 
 
 def test_chain_store_miss_native_stalled_returns_snapshot_bar(

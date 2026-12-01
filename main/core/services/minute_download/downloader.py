@@ -87,6 +87,11 @@ class DownloadConfig:
     high_streak_threshold: int = 3
     high_watermark: float = 0.9
     max_raise_tiers: int = 1
+    #: 利用率告警冷却（秒）：同一原因在窗口内只报一次，避免每 3 轮刷屏
+    #: （2026-11-30 实测一天 38 条，全是「限频器吃满」这种常态）。
+    alert_cooldown_seconds: float = 600.0
+    #: 连续多少轮「无压力」才回落一档：档位不能只升不降（长期低负载降档）。
+    relax_streak_threshold: int = 6
     retry_times: int = 2
     retry_backoff_seconds: float = 1.5
     request_timeout_seconds: float = 5.0
@@ -124,6 +129,10 @@ class DownloadConfig:
                 _int(section.get("high_streak_threshold"), 3), 1),
             high_watermark=_ratio(section.get("high_watermark"), 0.9),
             max_raise_tiers=max(_int(section.get("max_raise_tiers"), 1), 0),
+            alert_cooldown_seconds=_float0(
+                section.get("alert_cooldown_seconds"), 600.0),
+            relax_streak_threshold=max(
+                _int(section.get("relax_streak_threshold"), 6), 1),
             retry_times=max(_int(section.get("retry_times"), 2), 0),
             # 0 = 不等待退避 / 不隔离，均为合法语义（见 _wait 与 HostPool），
             # 用 _float0 保留；缺省/None/空串才回落默认。
@@ -346,10 +355,13 @@ class MinuteDownloadService:
             "interval_seconds": float(self.config.interval_seconds or 0),
             "elapsed_ratio": None,
             "high_streak": 0,
+            "low_streak": 0,
             "saturated": False,
+            "rps_saturated": False,
             "alerts": 0,
             "last_alert_at": None,
             "last_alert_reason": "",
+            "last_relax_at": None,
             "raise_exhausted": False,
             "last_round_at": None,
         }
@@ -535,7 +547,9 @@ class MinuteDownloadService:
             # 收盘后一次：把当日 1m 标签缺口写入台账（源级可解释缺口）。
             self._maybe_scan_label_gaps(now)
             self._rounds += 1
-            self._last_round_at = now.strftime("%Y-%m-%d %H:%M:%S")
+            # 记「轮次结束」时刻：status 的 last_round_age_seconds 是「最近一轮
+            # 多久前完成的」，用起点会把 45s 的健康轮报成 60–105s（2026-12-01）。
+            self._last_round_at = self._now().strftime("%Y-%m-%d %H:%M:%S")
             self._last_summary = summary
             return summary
 
@@ -728,7 +742,18 @@ class MinuteDownloadService:
 
     def _observe_utilization(self, summary: dict, elapsed: float,
                              state: str) -> None:
-        """记录本轮 actual_rps/上限、耗时/interval；连续顶格则告警并抬档。"""
+        """记录本轮 actual_rps/上限、耗时/interval，并按轮次耗时判压力。
+
+        压力只看 ``elapsed_ratio``（轮次耗时 / interval）：限频器吃满
+        （actual_rps == 上限）是设计内的稳态——实测 rps 100% 时轮次只占
+        interval 的 35%，不代表容量不足，因此 **rps 占比只展示、不触发
+        告警与抬档**（2026-12-01 修正：旧口径一天刷 38 条相同告警并无必要
+        地把 18→24）。
+
+        - 连续 ``high_streak_threshold`` 轮有压力 → 告警（带冷却）并抬一档；
+        - 连续 ``relax_streak_threshold`` 轮无压力且已抬过档 → 回落一档，
+          避免档位只升不降（抬档后 ``raise_exhausted`` 也随之复位）。
+        """
         if state != "active" or elapsed <= 0:
             return
         requests = int(summary.get("requests") or 0)
@@ -737,10 +762,10 @@ class MinuteDownloadService:
         rps_ratio = (actual_rps / cap) if cap > 0 else 0.0
         interval = float(self.config.interval_seconds or 0)
         elapsed_ratio = (elapsed / interval) if interval > 0 else 0.0
-        saturated = (
-            rps_ratio >= float(self.config.high_watermark)
-            or elapsed_ratio >= 1.0)
-        now_text = self._now().strftime("%Y-%m-%d %H:%M:%S")
+        watermark = float(self.config.high_watermark)
+        pressure = elapsed_ratio >= watermark
+        now = self._now()
+        now_text = now.strftime("%Y-%m-%d %H:%M:%S")
         with self._util_lock:
             self._util.update({
                 "actual_rps": round(actual_rps, 3),
@@ -749,22 +774,38 @@ class MinuteDownloadService:
                 "round_seconds": round(elapsed, 3),
                 "interval_seconds": interval,
                 "elapsed_ratio": round(elapsed_ratio, 4),
-                "saturated": bool(saturated),
+                # saturated 的语义 = 轮次有压力（供前端红色高亮），
+                # 限频器吃满单独用 rps_saturated 展示。
+                "saturated": bool(pressure),
+                "rps_saturated": bool(rps_ratio >= watermark),
                 "last_round_at": now_text,
             })
-            if not saturated:
+            if not pressure:
                 self._util["high_streak"] = 0
-                return
-            streak = int(self._util.get("high_streak") or 0) + 1
-            self._util["high_streak"] = streak
-            threshold = max(int(self.config.high_streak_threshold or 1), 1)
-            if streak < threshold:
-                return
+                self._util["low_streak"] = (
+                    int(self._util.get("low_streak") or 0) + 1)
+                low_streak = self._util["low_streak"]
+            else:
+                self._util["low_streak"] = 0
+                low_streak = 0
+                streak = int(self._util.get("high_streak") or 0) + 1
+                self._util["high_streak"] = streak
+        if not pressure:
+            self._relax_tier_if_idle(now_text, low_streak, elapsed, interval,
+                                     elapsed_ratio)
+            return
+        threshold = max(int(self.config.high_streak_threshold or 1), 1)
+        if streak < threshold:
+            return
+        with self._util_lock:
             self._util["high_streak"] = 0
+            if self._alert_in_cooldown(now):
+                # 冷却期内只计数不告警：同一原因不重复刷屏。
+                return
             self._util["alerts"] = int(self._util.get("alerts") or 0) + 1
             self._util["last_alert_at"] = now_text
             self._util["last_alert_reason"] = (
-                "round_timeout" if elapsed_ratio >= 1.0 else "rps_saturated")
+                "round_timeout" if elapsed_ratio >= 1.0 else "round_tight")
             alerts = self._util["alerts"]
             reason = self._util["last_alert_reason"]
         explicit = (self.config.connections is not None
@@ -772,10 +813,10 @@ class MinuteDownloadService:
         can_raise = (self.config.adaptive_enabled and not explicit
                      and self._raise_bonus < int(self.config.max_raise_tiers))
         message = (
-            "分钟下载利用率告警：actual_rps=%.2f/%.1f(%.0f%%) 轮次=%.1fs/"
-            "%.0fs(%.0f%%) 连续%d轮顶格；%s"
-            % (actual_rps, cap, rps_ratio * 100, elapsed, interval,
-               elapsed_ratio * 100, threshold,
+            "分钟下载利用率告警：轮次=%.1fs/%.0fs(%.0f%%) 连续%d轮接近/超过"
+            "间隔；actual_rps=%.2f/%.1f(%.0f%%，仅展示)；%s"
+            % (elapsed, interval, elapsed_ratio * 100, threshold,
+               actual_rps, cap, rps_ratio * 100,
                ("自动抬一档" if can_raise else "已达上限，仅告警")))
         logger.warning("%s", message)
         self._emit_event({
@@ -799,6 +840,53 @@ class MinuteDownloadService:
         else:
             with self._util_lock:
                 self._util["raise_exhausted"] = True
+
+    def _alert_in_cooldown(self, now: datetime) -> bool:
+        """距上次利用率告警是否仍在冷却窗口内（0 = 不冷却）。"""
+        seconds = float(self.config.alert_cooldown_seconds or 0)
+        if seconds <= 0:
+            return False
+        last_text = self._util.get("last_alert_at")
+        if not last_text:
+            return False
+        try:
+            last = datetime.strptime(str(last_text), "%Y-%m-%d %H:%M:%S")
+        except ValueError:
+            return False
+        return (now - last).total_seconds() < seconds
+
+    def _relax_tier_if_idle(self, now_text: str, low_streak: int,
+                            elapsed: float, interval: float,
+                            elapsed_ratio: float) -> None:
+        """长期无压力且此前抬过档 → 回落一档（档位不单向爬升）。"""
+        threshold = max(int(self.config.relax_streak_threshold or 1), 1)
+        if self._raise_bonus <= 0 or low_streak < threshold:
+            return
+        with self._util_lock:
+            self._util["low_streak"] = 0
+            self._util["last_relax_at"] = now_text
+            self._util["raise_exhausted"] = False
+        self._raise_bonus -= 1
+        self._apply_adaptive(len(self._codes))
+        message = (
+            "分钟下载利用率回落：轮次=%.1fs/%.0fs(%.0f%%) 连续%d轮低于阈值，"
+            "档位回落至 connections=%d rps=%.1f（档位 +%d）"
+            % (elapsed, interval, elapsed_ratio * 100, threshold,
+               self._effective_connections, self._effective_rps,
+               self._raise_bonus))
+        logger.info("%s", message)
+        self._emit_event({
+            "gate": "minute_download",
+            "rule": "adaptive_relax",
+            "message": message,
+            "round_seconds": round(elapsed, 3),
+            "interval_seconds": interval,
+            "elapsed_ratio": round(elapsed_ratio, 4),
+            "effective_connections": self._effective_connections,
+            "effective_max_req_per_second": self._effective_rps,
+            "auto_raised_tiers": self._raise_bonus,
+            "at": now_text,
+        })
 
     def _emit_event(self, payload: dict) -> None:
         if self._on_event is None:
@@ -849,10 +937,25 @@ class MinuteDownloadService:
             if code6 not in seen:
                 seen.add(code6)
                 codes.append(code6)
+        if not codes and self._codes:
+            # 空列表与 None 同义：组合/备选池瞬时读空不得把下载池清空——
+            # 否则自适应档位会跟着掉到 2/6（2026-11-30 抖动事故的残留路径）。
+            self._warn_empty_keep()
+            return list(self._codes)
         self._codes = codes
         if not codes:
             self._warn_empty_codes()
         return list(codes)
+
+    def _warn_empty_keep(self) -> None:
+        """本轮清单为空 → 沿用上一轮（节流告警，避免每轮刷屏）。"""
+        now = time.monotonic()
+        if now - self._last_unavailable_warn < 60:
+            return
+        self._last_unavailable_warn = now
+        logger.warning(
+            "分钟下载：本轮标的清单为空（组合/备选池瞬时读空），沿用上一轮 %d 只",
+            len(self._codes))
 
     def _warn_empty_codes(self) -> None:
         now = time.monotonic()

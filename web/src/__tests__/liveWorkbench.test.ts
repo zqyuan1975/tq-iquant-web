@@ -64,6 +64,31 @@ describe('liveWorkbench', () => {
     expect(rows[0].time).toBe('10:30:00')
   })
 
+  it('orderHistoryToRows：日线级委托只显示交易日，不显示 00:00:00', () => {
+    const rows = orderHistoryToRows([{
+      id: 9, stock_code: '600000.SH', trade_type: 'BUY', status: 'deferred',
+      quantity: 100, price: 10.5, filled_quantity: 0, filled_price: null,
+      error_message: '', bar_time: '2026-11-30T00:00:00+08:00',
+      status_note: { code: 'deferred_daily_next_open', text: '等 T+1 开盘（信号日 2026-11-30）' },
+    } as any])
+    expect(rows[0].daily).toBe(true)
+    expect(rows[0].time).toBe('2026-11-30（日线）')
+    expect(rows[0].time).not.toContain('00:00:00')
+    expect(rows[0].status_note?.code).toBe('deferred_daily_next_open')
+  })
+
+  it('orderHistoryToRows：分钟级委托保留时分秒，status_note 透传', () => {
+    const rows = orderHistoryToRows([{
+      id: 10, stock_code: '600000.SH', trade_type: 'BUY', status: 'deferred',
+      quantity: 100, price: 10.5, filled_quantity: 0, filled_price: null,
+      error_message: '', bar_time: '2026-11-30T14:55:00+08:00',
+      status_note: { code: 'deferred_waiting_first_bar', text: '等待首根 1m bar' },
+    } as any])
+    expect(rows[0].daily).toBe(false)
+    expect(rows[0].time).toBe('14:55:00')
+    expect(rows[0].status_note?.code).toBe('deferred_waiting_first_bar')
+  })
+
   it('tradeEventToRow 映射成交事件', () => {
     const row = tradeEventToRow({
       trade_type: 'SELL', stock_code: '600000.SH', price: 11.0, quantity: 100, amount: 1100,

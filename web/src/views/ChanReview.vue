@@ -12,7 +12,7 @@ import { applyBase, setThemed } from '../utils/chanChartTheme'
 import {
   getChanReviewDates, getChanReview, rebuildChanReview, getChanSignals,
   getChanDiscipline, getChanBacktestRuns, runChanBacktest, getChanBacktestReportUrl,
-  getChanBacktestDetail,
+  getChanBacktestDetail, deleteChanBacktest,
   getChanDataHealth, refreshChanData,
   getChanHoldingsCurve,
   type ChanSignalRow, type ChanDiscipline,
@@ -113,6 +113,11 @@ async function loadTimetableHistory() {
   ttHistoryError.value = ''
   try {
     ttHistory.value = await getChanTimetableHistory(ttHistoryDate.value || undefined)
+    // 回读到哪一天，复盘正文就切到哪一天（同一页两块视图保持同一天；留空＝今日，
+    // 后端已把空值回落成今日并回填 date）。日期不在可查询列表里时不动，
+    // 避免「查询日期」下拉出现不在选项内的空值。
+    const day = ttHistory.value?.date
+    if (day && dates.value.includes(day)) selectedDate.value = day
   } catch (e: any) {
     ttHistory.value = null
     ttHistoryError.value = e?.response?.data?.message || e?.message || '时间表历史回读失败'
@@ -315,6 +320,33 @@ async function startBacktest() {
 
 function runBadge(status: string): string {
   return status === 'completed' ? 'badge-green' : status === 'failed' ? 'badge-red' : 'badge-blue'
+}
+
+// 删除回测记录（级联清落盘报告 + 成交明细/指标随记录删除；二次确认，不可恢复）
+const runBusyId = ref<number | null>(null)
+async function removeRun(r: ChanBacktestRun) {
+  const label = `#${r.id} ${r.name || ''}（${r.start_date} ~ ${r.end_date}）`
+  if (!window.confirm(
+    `确认删除回测 ${label}？\n` +
+    '将同时删除该次回测的成交明细、指标、落盘 HTML 报告与报告缓存，' +
+    '操作不可恢复（会落一条审计记录）。')) return
+  runBusyId.value = r.id
+  errorMsg.value = ''
+  notice.value = ''
+  try {
+    const out = await deleteChanBacktest(r.id, { operator: '页面删除' })
+    notice.value = `已删除回测 ${out.label || `#${r.id}`}` +
+      (out.deleted?.files_removed?.length ? `（清理产物 ${out.deleted.files_removed.length} 个）` : '')
+    // 正在看这条记录的报告/详情时一并收起，避免 iframe 指向已删除数据
+    if (reportRunId.value === r.id) reportRunId.value = null
+    if (detailRunId.value === r.id) { detailRunId.value = null; backtestDetail.value = null }
+    await loadRuns()
+  } catch (e: any) {
+    // 后端 409/500 的可读原因（运行中、产物删不掉）直接透出，不套兜底文案
+    errorMsg.value = e?.response?.data?.message || e?.message || '删除回测失败'
+  } finally {
+    runBusyId.value = null
+  }
 }
 
 // 回测报告内嵌查看（同平台回测页范式：页内展示，不弹新窗口）
@@ -655,16 +687,16 @@ void renderedMarkdown
           </div>
         </template>
         <div data-test="timetable-history" style="margin-top:12px;border-top:1px solid var(--line);padding-top:10px">
-          <div class="form-line" style="display:flex;gap:8px;align-items:center;flex-wrap:wrap">
-            <b style="font-size:13px">历史回读</b>
-            <input v-model="ttHistoryDate" type="date" data-field="timetable-history-date"
-                   style="width:150px" />
+          <div class="chan-history-bar">
+            <span class="chan-history-label">历史回读</span>
+            <input v-model="ttHistoryDate" type="date" class="chan-history-date"
+                   data-field="timetable-history-date" aria-label="历史回读日期" />
             <button class="btn btn-sm" :disabled="ttHistoryLoading"
                     data-test="timetable-history-load" @click="loadTimetableHistory">
               {{ ttHistoryLoading ? '读取中…' : '回读该日结果' }}
             </button>
-            <span class="form-hint" style="margin:0">留空＝今日；只读已落盘的盘前/每小时/盘后 JSON。</span>
           </div>
+          <p class="form-hint" style="margin:6px 0 0">留空＝今日；只读已落盘的盘前/每小时/盘后 JSON。</p>
           <div v-if="ttHistoryError" class="chan-msg chan-msg-error" style="margin-top:8px">{{ ttHistoryError }}</div>
           <template v-if="ttHistory">
             <p class="form-hint" style="margin:8px 0 4px">回读日期：{{ ttHistory.date }}</p>
@@ -806,7 +838,7 @@ void renderedMarkdown
       </div>
       <div class="card table-wrap">
         <table>
-          <thead><tr><th>ID</th><th>名称</th><th>区间</th><th>状态</th><th>标的数</th><th>覆盖起点</th><th>报告</th><th>详情</th></tr></thead>
+          <thead><tr><th>ID</th><th>名称</th><th>区间</th><th>状态</th><th>标的数</th><th>覆盖起点</th><th>报告</th><th>详情</th><th>操作</th></tr></thead>
           <tbody>
             <tr v-for="r in runs" :key="r.id">
               <td class="num">{{ r.id }}</td><td>{{ r.name }}</td>
@@ -821,8 +853,11 @@ void renderedMarkdown
                           data-test="chan-backtest-detail-open"
                           @click="toggleRunDetail(r.id)">{{ detailRunId === r.id ? '收起详情' : '查看详情' }}</button>
                   <span v-else>—</span></td>
+              <td><button class="btn btn-sm" data-test="chan-backtest-delete"
+                          :disabled="r.status === 'running' || runBusyId === r.id"
+                          @click="removeRun(r)">{{ runBusyId === r.id ? '删除中…' : '删除' }}</button></td>
             </tr>
-            <tr v-if="!runs.length"><td colspan="8" class="empty-state">暂无回测记录</td></tr>
+            <tr v-if="!runs.length"><td colspan="9" class="empty-state">暂无回测记录</td></tr>
           </tbody>
         </table>
       </div>
@@ -943,6 +978,18 @@ void renderedMarkdown
 .frozen-label { font-size:11.5px; color:var(--ink-soft); }
 .frozen-value { font-size:15px; font-weight:700; color:var(--ink); }
 .form-hint { color:var(--ink-soft); font-size:12px; margin-top:10px; line-height:1.7; }
+/* 历史回读：与上方「查询日期」同一排布（标题 + 控件 + 右侧按钮），提示语另起一行。
+   日期用原生 type=date（自带日历选择器），不套 .field-select——那条规则带
+   appearance:none，会把日历按钮一并抹掉，只剩一个看不出能点的空框。 */
+.chan-history-bar { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.chan-history-label { font-size:13px; font-weight:600; color:var(--ink); }
+.chan-history-date {
+  height:26px; min-width:170px; padding:0 8px; box-sizing:border-box;
+  border:1px solid var(--line); border-radius:var(--radius);
+  background:var(--card-bg); color:var(--ink); font-size:12px;
+}
+.chan-history-date:hover { border-color:var(--line-strong); }
+.chan-history-date:focus { outline:none; border-color:var(--accent); box-shadow:0 0 0 2px var(--accent-light); }
 </style>
 
 <!-- 复盘报告正文：与平台「使用说明」页的 .guide-md 逐条一致（分节内嵌紧凑版）。

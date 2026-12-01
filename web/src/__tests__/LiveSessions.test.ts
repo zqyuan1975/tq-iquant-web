@@ -308,6 +308,43 @@ describe('LiveSessions.vue 工作台(B4b)', () => {
     w.unmount()
   })
 
+  it('委托 tab：deferred 等待提示走「状态说明」列，错误列留空不出红字', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([runningSession])
+    // 委托表默认只看今日：用北京今日日期，避免被日期过滤掉
+    const todayCst = new Date(Date.now() + 8 * 3600 * 1000).toISOString().slice(0, 10)
+    ;(getLiveOrders as any).mockResolvedValue([
+      { id: 21, stock_code: '600000.SH', trade_type: 'BUY', status: 'deferred',
+        quantity: 100, price: 10.5, filled_quantity: 0, filled_price: null,
+        // 后端已剥离历史 marker，error 只剩真错误
+        error_message: '',
+        bar_time: `${todayCst}T00:00:00+08:00`,
+        status_note: { code: 'deferred_daily_next_open', text: `等 T+1 开盘（信号日 ${todayCst}）` } },
+      { id: 22, stock_code: '000001.SZ', trade_type: 'BUY', status: 'rejected',
+        quantity: 100, price: 10, filled_quantity: 0, filled_price: null,
+        error_message: '资金不足', bar_time: `${todayCst}T10:05:00+08:00` },
+    ])
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    await w.findAll('button').find((b) => b.text().includes('委托'))!.trigger('click')
+    await flushPromises()
+
+    // 状态说明列：等待提示是灰/蓝角标，不是错误
+    const notes = w.findAll('[data-test="order-status-note"]')
+    expect(notes.length).toBe(2)
+    expect(notes[0].text()).toContain(`等 T+1 开盘（信号日 ${todayCst}）`)
+    expect(notes[0].find('.badge').classes()).toContain('badge-gray')
+    expect(w.text()).not.toContain('waiting_first_bar')
+    // 错误列：deferred 行留空，真错误行才出红字
+    const errors = w.findAll('[data-test="order-error"]')
+    expect(errors[0].text()).toBe('')
+    expect(errors[1].text()).toContain('资金不足')
+    // 日线级委托时间列不出现 00:00:00
+    expect(w.text()).toContain(`${todayCst}（日线）`)
+    expect(w.text()).not.toContain('00:00:00')
+    w.unmount()
+  })
+
   it('成交页签默认只看今日（时间列标日期，切「全部」可查看历史成交）', async () => {
     ;(getLiveSessions as any).mockResolvedValue([runningSession])
     const todayIso = new Date().toISOString()
@@ -3051,6 +3088,83 @@ describe('LiveSessions — 运维入口（二次确认 + 结果反馈）', () =>
     await flushPromises()
     expect(w.find('[data-test="diff-modal"]').exists()).toBe(true)
     expect(w.find('[data-test="diff-error"]').text()).toContain('差异不存在或已处理')
+    w.unmount()
+  })
+})
+
+describe('LiveSessions — 末级本地分钟源横幅（2026-12-01）', () => {
+  const baseDetail = {
+    account_snapshot: null,
+    trading_calendar: null,
+    minute_download: { enabled: true, alive: true, codes: 496 },
+  }
+
+  async function mountWithDetail(detail: Record<string, unknown>) {
+    ;(getLiveSessions as any).mockResolvedValue([runningSession])
+    ;(getLiveSession as any).mockResolvedValue(detail)
+    vi.useFakeTimers()
+    const w = mount(LiveSessions)
+    // refreshBridgeOnline 挂在 15s 轮询上（首轮也走这个定时器）
+    await vi.advanceTimersByTimeAsync(15000)
+    await flushPromises()
+    return w
+  }
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('末级源无数据 + 自有库覆盖低 → 红色，且文案不再说「回退快照合成」', async () => {
+    const w = await mountWithDetail({
+      ...baseDetail,
+      minute_source: {
+        enabled: true, stalled: true, participating: true,
+        last_advance_at: '2026-11-30 11:29:00', lag_seconds: 2007,
+      },
+      minute_route: { requests: 100, store: 10, inner: 90 },
+    })
+
+    const banner = w.find('[data-test="minute-source-banner"]')
+    expect(banner.classes()).toContain('minute-source-alert')
+    expect(banner.text()).toContain('末级本地源不可用')
+    expect(banner.text()).toContain('本轮跳过')
+    expect(banner.text()).toContain('自有库当前只承担')
+    expect(banner.text()).toContain('10%')
+    expect(banner.text()).toContain('496 只')          // 实时池数，非硬编码
+    expect(banner.text()).not.toContain('已自动回落快照合成')
+    w.unmount()
+  })
+
+  it('末级源无数据但自有库覆盖正常 → 黄色观测项，不亮红', async () => {
+    const w = await mountWithDetail({
+      ...baseDetail,
+      minute_source: {
+        enabled: true, stalled: true, participating: true,
+        last_advance_at: '2026-11-30 11:29:00', lag_seconds: 2007,
+      },
+      minute_route: { requests: 100, store: 97, inner: 3 },
+    })
+
+    const banner = w.find('[data-test="minute-source-banner"]')
+    expect(banner.classes()).toContain('minute-source-warn')
+    expect(banner.classes()).not.toContain('minute-source-alert')
+    expect(banner.text()).toContain('自有库/快照不受影响')
+    w.unmount()
+  })
+
+  it('从未前进（lag=null）→ 说「本时段至今没有当日分钟数据」，不报滞后秒数', async () => {
+    const w = await mountWithDetail({
+      ...baseDetail,
+      minute_source: {
+        enabled: true, stalled: true, participating: true,
+        last_advance_at: null, lag_seconds: null, no_today_data: true,
+      },
+      minute_route: { requests: 100, store: 20, inner: 80 },
+    })
+
+    const banner = w.find('[data-test="minute-source-banner"]')
+    expect(banner.text()).toContain('本时段无数据')
+    expect(banner.text()).not.toContain('已滞后')
     w.unmount()
   })
 })

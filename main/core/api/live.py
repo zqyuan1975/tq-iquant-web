@@ -1021,6 +1021,50 @@ def reset_baseline(session_id: int, portfolio_id: int,
     })
 
 
+@router.get("/sessions/{session_id}/capital-baseline")
+def get_capital_baseline(session_id: int, probe: bool = False,
+                         db: Session = Depends(get_db)):
+    """资金基准来源与生效值（2026-12-01：回落不再静默）。
+
+    - ``source=live_capital``：填写值生效（min(填写值, 真实总资产)）；
+    - ``source=initial_capital``：未设置 → 回落各组合 initial_capital，
+      ``fallback=true``（前端红字提示 + 引擎每日一条 decision 事件）。
+    - ``probe=true``：实时探测通道账户资产（只读、不下单），取不到回退快照。
+    - ``suggested_value`` = 柜台**总资产**（不是可用现金），供「按柜台总资产重置」用。
+    """
+    data = svc.capital_baseline_status(db, session_id, probe=probe)
+    if data is None:
+        return err(404, "资源不存在")
+    return ok(data)
+
+
+@router.post("/sessions/{session_id}/capital-baseline/reset-from-account")
+def reset_capital_baseline_from_account(session_id: int,
+                                        data: Optional[dict] = None,
+                                        db: Session = Depends(get_db)):
+    """按柜台总资产重置整会话资金基准（人工确认后）。
+
+    - body: ``{confirm: true, value?: number, note?: string, preserve_peak?: bool}``
+    - 未给 value → 取柜台总资产（快照优先，无快照时实时探测一次）；
+      给了 value → 仍只缩不放（> 柜台总资产 400）。
+    - 基准取**总资产**（可用现金 + 持仓市值），不是可用现金。
+    - 递增 baseline_version（一次操作只 +1）+ 重捕接缝；**不重算存量顺延单**，
+      响应里回显新基准与生效时间，并提示顺延单需放弃或重跑。
+    """
+    data = data or {}
+    if not data.get("confirm"):
+        return err(400, "重置资金基准会改变后续仓位计算，需显式确认（confirm=true）")
+    ok_flag, result = svc.reset_baseline_from_account(
+        db, session_id, data.get("value"),
+        engines=_ENGINES,
+        note=data.get("note") or "reset-from-account",
+        preserve_peak=bool(data.get("preserve_peak")),
+    )
+    if not ok_flag:
+        return err(result[0], result[1])
+    return ok(result)
+
+
 @router.get("/channel")
 def channel_info(engine: Optional[str] = None):
     """交易引擎清单 + 当前生效通道与在线状态。

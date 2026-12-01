@@ -20,7 +20,7 @@ describe('MinuteObservability', () => {
 
     expect(w.text()).toContain('自有存储 7')
     expect(w.text()).toContain('原生/快照 3')
-    expect(w.text()).toContain('本轮请求 10（存储占比 70%）')
+    expect(w.text()).toContain('累计请求 10（存储占比 70%）')
     expect(w.text()).toContain('存活')
     expect(w.text()).toContain('最近一轮 12 秒前')
     expect(w.text()).toContain('池外 2 只')
@@ -135,7 +135,7 @@ describe('MinuteObservability', () => {
     w.unmount()
   })
 
-  it('限频利用率与自动抬档：展示实际/上限、轮次/interval 与抬档状态', () => {
+  it('限频利用率：rps 吃满只展示，不判红色（压力看轮次占比）', () => {
     const w = mount(MinuteObservability, {
       props: {
         download: {
@@ -143,7 +143,7 @@ describe('MinuteObservability', () => {
           utilization: {
             actual_rps: 11.95, rps_cap: 12, rps_ratio: 0.996,
             round_seconds: 21.2, interval_seconds: 60, elapsed_ratio: 0.353,
-            high_streak: 2, alerts: 1, saturated: true,
+            high_streak: 2, alerts: 1, saturated: false, rps_saturated: true,
             auto_raised_tiers: 1, max_raise_tiers: 1, raise_exhausted: false,
           },
         },
@@ -153,8 +153,30 @@ describe('MinuteObservability', () => {
     expect(w.find('[data-test="util-rps"]').text()).toContain('11.9 / 12')
     expect(w.find('[data-test="util-rps"]').text()).toContain('100%')
     expect(w.find('[data-test="util-round"]').text()).toContain('21.2s / 60s')
-    expect(w.find('[data-test="util-rps"]').classes()).toContain('badge-red')
+    // rps 100% 但轮次只占 35% → 灰色，不误报红色压力
+    expect(w.find('[data-test="util-rps"]').classes()).not.toContain('badge-red')
+    expect(w.text()).toContain('连续高负载 2 · 告警 1')
     expect(w.find('[data-test="util-raise"]').text()).toBe('已抬 1/1 档')
+    w.unmount()
+  })
+
+  it('限频利用率：轮次接近间隔才标红（真实压力）', () => {
+    const w = mount(MinuteObservability, {
+      props: {
+        download: {
+          enabled: true, alive: true,
+          utilization: {
+            actual_rps: 8.0, rps_cap: 12, rps_ratio: 0.67,
+            round_seconds: 58.0, interval_seconds: 60, elapsed_ratio: 0.967,
+            high_streak: 1, alerts: 2, saturated: true, rps_saturated: false,
+            auto_raised_tiers: 1, max_raise_tiers: 1, raise_exhausted: true,
+          },
+        },
+      },
+    })
+
+    expect(w.find('[data-test="util-rps"]').classes()).toContain('badge-red')
+    expect(w.find('[data-test="util-raise"]').text()).toBe('已达上限，仅告警')
     w.unmount()
   })
 

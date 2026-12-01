@@ -29,6 +29,11 @@ def _cache_dir() -> Path:
     return Path(vendor_path()) / "state" / "data_cache"
 
 
+#: 回测报告落盘目录（单文件 HTML）；测试可 monkeypatch 到临时目录，
+#: 避免删除用例误删仓库 data/ 下的真实报告。
+_REPORT_DIR = Path("data") / "chan_reports"
+
+
 def list_runs(db) -> List[Dict[str, Any]]:
     from core.models import ChanBacktestRun
     rows = db.query(ChanBacktestRun).order_by(ChanBacktestRun.id.desc()).all()
@@ -63,6 +68,82 @@ def get_report(run_id: int, db) -> Optional[str]:
     from core.models import ChanBacktestRun
     r = db.get(ChanBacktestRun, run_id)
     return r.report_html if r else None
+
+
+def _run_label(r) -> str:
+    return f"#{r.id} {r.name or ('%s~%s' % (r.start_date, r.end_date))}"
+
+
+def _artifact_paths(run_id: int, report_path: Optional[str]) -> List[Path]:
+    """该次回测的落盘产物清单（**不含** vendored 全市场 K 线缓存）。
+
+    成交明细/指标没有独立表，全部内联在 ``detail_json``（trades / evaluations），
+    随记录行一起删除即级联干净；需要额外清理的只有报告 HTML。
+    ``_cache_dir()`` 是 vendored 共享行情缓存（全市场共用），按 run 删会毁数据，
+    因此绝不进这里。
+    """
+    candidates: List[Path] = [Path(_REPORT_DIR) / f"chan_backtest_{run_id}.html"]
+    if report_path:
+        candidates.insert(0, Path(str(report_path)))
+    seen, out = set(), []
+    for p in candidates:
+        key = str(p.absolute())
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(p)
+    return out
+
+
+def delete_run(run_id: int, db, operator: str = "", reason: str = "") -> Dict[str, Any]:
+    """删除一次回测记录：级联清落盘产物 + 审计留痕。
+
+    状态闸：``running`` 一律拒绝（409）——运行中的引擎仍在往这条记录写结果，
+    删掉会留下孤儿产物且无法复现。产物删不掉也**不删库**（否则留下无法定位的
+    孤儿文件），返回 500 说明具体路径，可重试。
+    """
+    from core.models import ChanBacktestRun
+    from . import chan_audit
+
+    r = db.get(ChanBacktestRun, run_id)
+    if r is None:
+        return {"ok": False, "code": 404, "error": f"回测记录 #{run_id} 不存在"}
+    if str(r.status) == "running":
+        return {"ok": False, "code": 409,
+                "error": f"回测 #{run_id} 正在运行，不能删除；等回测结束后再删"}
+
+    label = _run_label(r)
+    snapshot = {
+        "name": r.name, "start_date": str(r.start_date), "end_date": str(r.end_date),
+        "status": r.status, "mode": r.mode, "n_symbols": r.n_symbols,
+        "report_path": r.report_path,
+        "n_trades": len((json.loads(r.detail_json).get("trades") or []))
+        if r.detail_json else 0,
+    }
+    removed: List[str] = []
+    failed: List[str] = []
+    for path in _artifact_paths(run_id, r.report_path):
+        if not path.exists():
+            continue
+        try:
+            path.unlink()
+            removed.append(str(path))
+        except OSError as exc:
+            failed.append(f"{path}（{exc}）")
+    if failed:
+        return {"ok": False, "code": 500,
+                "error": "落盘报告删除失败，已保留回测记录（可重试）：" + "；".join(failed),
+                "detail": {"files_removed": removed, "files_failed": failed}}
+
+    chan_audit.record(
+        db, chan_audit.ACTION_BACKTEST_DELETE, chan_audit.TARGET_BACKTEST, run_id,
+        label=label, operator=operator, reason=reason,
+        detail={**snapshot, "files_removed": removed, "files_failed": []})
+    db.delete(r)
+    db.commit()
+    return {"ok": True, "run_id": run_id, "label": label,
+            "deleted": {**snapshot, "files_removed": removed}}
+
 
 
 def _load_dfs(start: str, end: str, codes: Optional[List[str]]) -> tuple:
@@ -417,7 +498,7 @@ def run_backtest(db, start: str, end: str, codes: Optional[List[str]] = None,
              "notes": result.get("notes") or [],
              "funnel": funnel})
         html = build_html_report(detail)
-        report_path = str(Path("data") / "chan_reports" / f"chan_backtest_{run.id}.html")
+        report_path = str(Path(_REPORT_DIR) / f"chan_backtest_{run.id}.html")
         rp = Path(report_path)
         rp.parent.mkdir(parents=True, exist_ok=True)
         rp.write_text(html, encoding="utf-8")

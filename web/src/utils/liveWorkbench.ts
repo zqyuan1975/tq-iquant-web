@@ -23,6 +23,10 @@ export interface OrderRow {
   filled_quantity: number | null
   filled_price: number | null
   error_message: string | null
+  // 状态说明（非错误）：deferred 的等待提示，灰/蓝展示，与「错误」列分列
+  status_note?: { code: string; text: string; date?: string | null } | null
+  // 日线级委托（信号时点 00:00）：时间列只显示交易日，不显示 00:00:00
+  daily?: boolean
   // H5 进度：拆单子单 x/N、组级汇总（已成交笔数/剩余股数）、追价第 j 次
   split_group?: string | null
   split_seq?: number | null
@@ -292,10 +296,13 @@ export function summarizeDecisionRows(
 export function orderEventToRow(ev: Ev, liveTime = ''): OrderRow {
   const oid = (ev.order_id as number) ?? null
   const t = parseBeijingTime(ev.bar_time as string | undefined)
+  const daily = typeof ev.bar_time === 'string' && ev.bar_time.includes('T00:00:00')
+  const dayText = typeof ev.bar_time === 'string' ? ev.bar_time.slice(0, 10) : ''
   return {
     key: oid !== null ? oid : nextEventId(),
     order_id: oid,
-    time: liveTime || t.text,
+    // 日线级委托不显示 00:00:00（bar 标签不是真时间），只显示交易日
+    time: liveTime || (daily ? `${dayText}（日线）` : t.text),
     ts: liveTime ? Date.now() : t.ts,
     stock_code: (ev.stock_code as string) || '',
     trade_type: (ev.trade_type as string) || '',
@@ -305,6 +312,8 @@ export function orderEventToRow(ev: Ev, liveTime = ''): OrderRow {
     filled_quantity: (ev.filled_quantity as number) ?? null,
     filled_price: (ev.filled_price as number) ?? null,
     error_message: (ev.error_message as string) ?? null,
+    status_note: (ev.status_note as OrderRow['status_note']) ?? null,
+    daily,
   }
 }
 
@@ -313,10 +322,13 @@ export function orderHistoryToRows(items: LiveOrderItem[]): OrderRow[] {
   return items.map((i) => {
     const bt = parseBeijingTime(i.bar_time)
     const ct = parseBeijingTime(i.created_at)
+    // 日线级委托：bar 标签是当日 00:00（不是真时间），只显示交易日
+    const daily = !!i.bar_time && i.bar_time.includes('T00:00:00')
+    const dayText = i.bar_time ? i.bar_time.slice(0, 10) : ''
     return {
       key: -i.id,
       order_id: i.id,
-      time: bt.text || ct.text,
+      time: daily ? `${dayText}（日线）` : (bt.text || ct.text),
       ts: bt.ts ?? ct.ts,
       stock_code: i.stock_code,
       trade_type: i.trade_type,
@@ -326,6 +338,8 @@ export function orderHistoryToRows(items: LiveOrderItem[]): OrderRow[] {
       filled_quantity: i.filled_quantity,
       filled_price: i.filled_price,
       error_message: i.error_message,
+      status_note: i.status_note ?? null,
+      daily,
       split_group: i.split_group ?? null,
       split_seq: i.split_seq ?? null,
       split_total: i.split_total ?? null,
@@ -587,6 +601,8 @@ export function upsertOrderRow(
     filled_quantity: incoming.filled_quantity ?? prev.filled_quantity,
     filled_price: incoming.filled_price ?? prev.filled_price,
     error_message: incoming.error_message ?? prev.error_message,
+    // 状态说明由后端序列化给出，SSE 事件不带 → 保留已有说明，避免角标闪没
+    status_note: incoming.status_note ?? prev.status_note,
   }
   return next
 }
