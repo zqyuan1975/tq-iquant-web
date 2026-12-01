@@ -129,6 +129,37 @@ def data_health():
     return ok(data_svc.health())
 
 
+# ---------------- 候选票池（缠论票池 ≠ 条件选股池） ----------------
+
+@router.get("/universe")
+def universe_status():
+    """票池现状：来源/规模/阈值，以及与「条件选股」的口径差异。
+
+    ``enabled=false``（默认）时票池 = 缓存标的集合；``source=tq_full_market``
+    且盘后重建过时，返回重建选出的标的数与上一次重建的各级数量。
+    """
+    from core.chan import chan_universe_service as universe
+    return ok(universe.pool_status())
+
+
+@router.post("/universe/rebuild")
+@_vendor_guarded
+def universe_rebuild(payload: Dict[str, Any] = Body(default={})):
+    """手动触发一次盘后重建（同样受 chan.universe.enabled 闸门约束）。
+
+    默认关闭时返回 ``reason_code=disabled``，不会覆盖任何缓存或票池。
+    """
+    from core.chan import chan_universe_service as universe
+    day = str(payload.get("date") or "").replace("-", "")
+    if day:
+        if len(day) != 8 or not day.isdigit():
+            return err(422, "date 须为 YYYYMMDD")
+        day = f"{day[:4]}-{day[4:6]}-{day[6:]}"
+    else:
+        day = None
+    return ok(universe.rebuild(day))
+
+
 @router.post("/intraday")
 def intraday(payload: Dict[str, Any] = Body(default={})):
     """盘中 30 分钟入场确认（30分MACD金叉+底分型，vendored 判据子进程运行）。

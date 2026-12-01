@@ -680,6 +680,64 @@ def run_signals(codes: List[str], asof: str) -> Dict[str, Any]:
         return json.loads(Path(out).read_text(encoding="utf-8"))
 
 
+_UNIVERSE_RUNNER = """\
+import json, os, sys
+root = sys.argv[1]
+inp = sys.argv[2]
+os.chdir(root)
+sys.path.insert(0, root)
+cfg = json.load(open(inp, encoding="utf-8"))
+
+import pandas as pd
+from data.tdx_client import save_screener_cache
+from strategy.screening import liquidity_filter, risk_filter
+
+df = pd.DataFrame(cfg["rows"])
+# 与技能「条件选股→落盘」同一条链路：先写 screener_{tag}.json，再跑同一套闸门
+save_screener_cache(cfg.get("query") or "chan.universe", df,
+                    tag=cfg.get("tag") or "default")
+diag = {}
+df1 = liquidity_filter(df, diag)
+df2 = risk_filter(df1, diag)
+
+reasons = {}
+for code, item in (diag.get("risk_detail") or {}).items():
+    verdict = str(item.get("判定") or "")
+    if verdict.startswith("排除"):
+        for part in verdict.replace("排除:", "").split(";"):
+            key = part.split(":")[0] or part
+            reasons[key] = reasons.get(key, 0) + 1
+out = {
+    "pool_size": int(len(df)),
+    "after_liquidity": int(len(df1)),
+    "after_risk": int(len(df2)),
+    "codes": [str(c).zfill(6) for c in df2.get("sec_code", [])],
+    "liquidity_tracks": diag.get("liquidity_tracks") or {},
+    "market_liquidity": diag.get("market_liquidity") or {},
+    "risk_reasons": reasons,
+}
+json.dump(out, open(cfg["out"], "w", encoding="utf-8"), ensure_ascii=False, default=str)
+"""
+
+
+def run_universe_screen(rows: List[Dict[str, Any]], query: str) -> Dict[str, Any]:
+    """在干净子进程里跑 vendored 的选股闸门（流动性 + 风险），返回达标票。
+
+    与技能 ``main.py screen`` 同一实现（``strategy/screening.py``），阈值唯一出口
+    仍是 vendored ``config.yaml`` 的 screening 段——本函数不复制任何阈值。
+    """
+    root = vendor_path()
+    with tempfile.TemporaryDirectory() as td:
+        inp = os.path.join(td, "input.json")
+        out = os.path.join(td, "output.json")
+        Path(inp).write_text(
+            json.dumps({"rows": rows, "query": query, "out": out}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        _run_vendor("全市场筛选", _UNIVERSE_RUNNER, [root, inp], root, 600)
+        return json.loads(Path(out).read_text(encoding="utf-8"))
+
+
 _INTRADAY_RUNNER = """\
 import json, os, sys
 from datetime import datetime
@@ -719,10 +777,17 @@ def _bar_is_forming(last_row):
 
 rows, missing = [], []
 expected = str(cfg.get("expected_bar") or "").strip()   # 例如 "14:30"
+as_of = str(cfg.get("as_of") or "").strip()             # 历史复核：截断到该日 14:30
 for raw_code in cfg["codes"]:
     code = str(raw_code).strip().zfill(6)
     name = _NAME_MAP.get(code, code)
     df = load_kline_cache(code, "min30")
+    if df is not None and as_of:
+        # 历史复核只看到 as_of 当日 14:30 收线根：与实盘同一份判据、同一份缓存，
+        # 只是把「现在」换成 as_of 当天这个边界，避免用未来数据。
+        secs = df["second"].astype(str).str.zfill(6)
+        dts = df["date"].astype(str).str[:10]
+        df = df[(dts < as_of) | ((dts == as_of) & (secs <= "143000"))].copy()
     if df is None or len(df) < 30:
         rows.append({"code": code, "name": name, "status": "insufficient",
                      "entry_ok": False, "bars": int(0 if df is None else len(df)),
@@ -734,20 +799,22 @@ for raw_code in cfg["codes"]:
     # 收线根新鲜度：判定必须落在「本边界那一根」上。缓存最后一根还停在上一根时
     # （14:30:0x 刷新、TQ/分钟库还没落 14:30 根）**不做判定**，交给调度器重试，
     # 否则会拿 30 分钟前的价悄悄判出一个「成立/不成立」。
+    # 历史复核时「当日」＝as_of，其余语义不变。
     if expected:
         exp_key = expected.replace(":", "").zfill(4) + "00"
         last = use.iloc[-1]
         last_date = str(last.get("date", ""))[:10]
         last_key = str(last.get("second", "000000")).strip().zfill(6)
-        today = datetime.now().strftime("%Y-%m-%d")
-        if last_date != today or last_key != exp_key:
+        ref_date = as_of or datetime.now().strftime("%Y-%m-%d")
+        if last_date != ref_date or last_key != exp_key:
             rows.append({
                 "code": code, "name": name, "status": "stale_bar",
                 "entry_ok": False, "stale": True, "bars": int(len(use)),
                 "last_bar": f"{last_date} {last_key[:2]}:{last_key[2:4]}",
-                "detail": (f"期望 {expected} 收线根，缓存最后一根是 "
+                "detail": (f"期望 {ref_date} {expected} 收线根，缓存最后一根是 "
                            f"{last_date} {last_key[:2]}:{last_key[2:4]}，"
-                           "本轮数据未就绪，等待重试（不拿上一根判定）"),
+                           + ("该日收线根缺失，无法判定（不拿上一根顶替）" if as_of
+                              else "本轮数据未就绪，等待重试（不拿上一根判定）")),
             })
             continue
     e = min30_entry_check(use)
@@ -795,7 +862,8 @@ json.dump({"rows": rows, "missing": missing},
 
 
 def run_intraday(codes: List[str], include_forming: bool = False,
-                 expected_bar: Optional[str] = None) -> Dict[str, Any]:
+                 expected_bar: Optional[str] = None,
+                 as_of: str = "") -> Dict[str, Any]:
     """盘中 30 分钟入场确认：子进程跑 vendored ``min30_entry_check``。
 
     与 vendored ``main.py intraday_cmd`` 同口径（逐字复制其 ``_bar_is_forming``
@@ -804,6 +872,10 @@ def run_intraday(codes: List[str], include_forming: bool = False,
     ``expected_bar``（"14:30"）传入时要求最后一根已收线根就是它，否则逐票返回
     ``status=stale_bar`` 且不下结论——14:30 是唯一买入建单边界，判定必须落在
     这一根上；数据没到就由调度器在窗口内重试，而不是拿上一根蒙一个结论。
+
+    ``as_of``（"YYYY-MM-DD"）用于**历史复核**：只喂到该日 14:30 收线根为止的
+    30 分钟缓存，判定口径与实盘完全同一份 ``min30_entry_check``；stale 语义
+    同样成立（缓存缺该日 14:30 根则该票记 stale，不拿前一根顶替）。
 
     每行另带 ``volume_shadow``：30 分钟量能「影子统计」（只留档、不参与判定），
     阈值取 config ``chan.intraday_volume_shadow``。
@@ -814,7 +886,8 @@ def run_intraday(codes: List[str], include_forming: bool = False,
         out = os.path.join(td, "output.json")
         Path(inp).write_text(
             json.dumps({"codes": codes, "include_forming": include_forming,
-                        "expected_bar": expected_bar, "out": out,
+                        "expected_bar": expected_bar or ("14:30" if as_of else None),
+                        "as_of": as_of, "out": out,
                         "volume_shadow": volume_shadow_cfg()},
                        ensure_ascii=False),
             encoding="utf-8",

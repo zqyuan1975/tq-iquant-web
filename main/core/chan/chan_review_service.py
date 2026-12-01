@@ -564,10 +564,20 @@ def coverage() -> Dict[str, Any]:
         except (OSError, ValueError, KeyError, TypeError):
             continue
     from_d = min(first_dates) if first_dates else None
+    try:
+        from .chan_universe_service import pool_status
+        universe = pool_status()
+        universe = {"enabled": universe["enabled"], "source": universe["source"],
+                    "cache_codes": universe["cache_codes"],
+                    "selected_codes": universe["selected_codes"],
+                    "effective_codes": universe["effective_codes"]}
+    except Exception:  # noqa: BLE001
+        universe = None
     return {
         "coverage_from": from_d,
         "mode": "full" if from_d and from_d <= "2024-01-01" else "restricted",
         "n_symbols": len(list(_cache_dir().glob("A_*_day.json"))),
+        "universe": universe,
     }
 
 
@@ -586,13 +596,22 @@ def get_review(day: str) -> Dict[str, Any]:
 
 
 def get_codes() -> List[str]:
-    """从缓存文件名提取可用标的（格式 A_000001_day.json）。"""
+    """从缓存文件名提取可用标的（格式 A_000001_day.json）。
+
+    ``chan.universe.enabled=true`` 且 ``source=tq_full_market`` 时并入盘后重建的
+    候选票池（``chan_universe_service.merged_codes``）；默认关闭时逐字不变。
+    """
     codes = []
     for p in _cache_dir().glob("A_*_day.json"):
         parts = p.stem.split("_")
         if len(parts) >= 2:
             codes.append(parts[1])
-    return sorted(set(codes))
+    base = sorted(set(codes))
+    try:
+        from .chan_universe_service import merged_codes
+        return merged_codes(base)
+    except Exception:  # noqa: BLE001 — 票池扩展失败不得影响原有判定
+        return base
 
 
 def get_signals(day: str, codes: Optional[List[str]] = None) -> Dict[str, Any]:

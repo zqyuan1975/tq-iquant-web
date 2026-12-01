@@ -570,6 +570,28 @@ def postmarket(now: Optional[datetime] = None, day: Optional[str] = None,
         _write_json(f"postmarket_{day}.json", result)
         return result
 
+    # 候选票池盘后重建（2026-12-01）：chan.universe.enabled=false（默认）时只记
+    # skipped，票池仍等于缓存文件集合；开启后按原包条件选股口径重建，并在同一次
+    # 盘后流程里让下面的 reconcile / 三步法直接吃到新池。
+    try:
+        from . import chan_universe_service as universe
+        if universe.enabled() and universe.source() == "tq_full_market":
+            ub = universe.rebuild(day)
+            result["universe"] = {k: ub.get(k) for k in (
+                "ok", "reason_code", "message", "requested", "pool_size",
+                "after_liquidity", "after_risk", "added", "missing", "notes")}
+            if not ub.get("ok"):
+                errors.append(f"候选票池重建未完成：{ub.get('message')}")
+        else:
+            result["universe"] = {
+                "ok": True, "skipped": True,
+                "reason": ("chan.universe.enabled=false：票池保持冻结缓存"
+                           if not universe.enabled() else
+                           f"chan.universe.source={universe.source()}：未启用全市场重建")}
+    except Exception as exc:  # noqa: BLE001
+        result["universe"] = {"ok": False, "error": f"候选票池重建异常：{exc}"}
+        errors.append(result["universe"]["error"])
+
     if rebuild:
         try:
             rb = review.rebuild_review(day)
@@ -785,6 +807,7 @@ def status() -> Dict[str, Any]:
                 "holdings": post.get("holdings"),
                 "three_step": post.get("three_step"),
                 "rebuild": post.get("rebuild"),
+                "universe": post.get("universe"),
                 "errors": post.get("errors") or [],
             } if post else None,
             "core_codes": state.get("core_codes") or [],

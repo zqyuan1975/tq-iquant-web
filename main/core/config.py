@@ -752,6 +752,19 @@ def _defaults() -> dict:
                 "postmarket_refresh": True,
                 "postmarket_rebuild": True,
             },
+            # 候选票池来源（2026-12-01）：默认关闭——票池 = vendored 缓存里已有
+            # A_*_day.json 的标的集合（冻结池），行为逐字不变。
+            # 开启 source: tq_full_market 后，盘后复盘窗口按原包条件选股口径重建：
+            # 总市值分档（主板200/创业板100/科创板150亿）+ 换手率 2%-15%（低换手
+            # 蓝筹轨 0.5%-2%）+ 近20日真实日均成交额 30亿×量能系数 + 剔 ST/退市/
+            # 妖股/暴雷；阈值唯一出口是 vendor/chan_v12/config.yaml 的 screening 段。
+            # 注意：缠论票池 ≠ 条件选股池（后者按流通市值 20 亿 + 次新 365 天）。
+            "universe": {
+                "enabled": False,
+                "source": "cache_files",   # cache_files=冻结缓存 | tq_full_market=盘后重建
+                "max_codes": 0,            # 0 = 不限；>0 按「缓存池 + 重建池」顺序截断
+                "fetch_kline": True,       # 重建后为新增标的补日K（补了才进缠论判定）
+            },
         },
     }
 
