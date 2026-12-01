@@ -33,6 +33,30 @@ def _bypass_three_step_gate(monkeypatch):
     yield original
 
 
+def test_chan_account_endpoint_exposes_platform_scope(monkeypatch):
+    """GET /api/chan/account 与绑定/执行 preflight 同一口径（三态判定）。"""
+    from core.chan import chan_broker
+    from core.services import live_service
+    monkeypatch.setattr(chan_broker, "_chan_cfg", lambda: {
+        "default_engine": "tdx_tq", "execution_mode": "live",
+        "account": {"tdx": "6611223344", "allow_shared_platform": True}})
+    monkeypatch.setattr(live_service, "tq_trade_config", lambda: {
+        "account": "8899001234", "account_type": "stock", "price_mode": "my",
+        "client_path": "", "auto_confirm_dialog": True, "confirm_timeout": 12.0})
+    from fastapi.testclient import TestClient
+    from core.main import app
+
+    r = TestClient(app).get("/api/chan/account",
+                            params={"engine": "tdx_tq", "mode": "live"})
+    body = r.json()
+    assert body["code"] == 0
+    d = body["data"]
+    assert d["platform_scope"]["state"] == "different"
+    assert d["shared_with_platform"] is False
+    assert d["platform_scope"]["platform_field"] == "tq_trade.account"
+    assert d["platform_scope"]["chan_field"] == "chan.account.tdx"
+
+
 def test_chan_routes_registered():
     from core.api.chan import router
     paths = {r.path for r in router.routes}
@@ -47,7 +71,11 @@ def test_chan_routes_registered():
     # + GET /universe、POST /universe/rebuild（候选票池披露/重建，2026-12-01）
     # + GET /review/caliber（后版口径并列视图，2026-12-01）
     # + GET /review/chain、POST /review/chain/run（链路披露/手动跑全市场链路，2026-12-01）
-    assert len(paths) == 46
+    # + GET /pools（三套口径并列展示，2026-12-01）
+    # + GET /account（账户绑定三态判定：same/different/unknown，2026-12-01）
+    # + POST /sheet/{sheet_id}/retry（pending_send 待发送重试，2026-12-01）
+    assert len(paths) == 49
+    assert "/api/chan/sheet/{sheet_id}/retry" in paths
     assert "/api/chan/backtest/{run_id}" in paths
     assert "/api/chan/sheet/{sheet_id}" in paths
     assert "/api/chan/sheet/{sheet_id}/hide" in paths
@@ -160,11 +188,27 @@ def test_signals_endpoint_no_core_package_collision():
     assert rows[0]["name"] not in ("主板", "创业板", "科创板", "其他")
     assert rows[0]["name"] == "平安银行"
 
-    # 前端实际调用方式：不带 codes，覆盖全部缓存标的（不截断 200 只）
+    # 前端实际调用方式：不带 codes —— 按当前链路口径取池，不截断 200 只
     full = c.get("/api/chan/signals", params={"date": dates[-1]})
     assert full.status_code == 200, full.text[:300]
-    full_rows = full.json()["data"]["rows"]
-    assert len(full_rows) == len(codes), "不应再截断到 200 只"
+    full_body = full.json()["data"]
+    full_rows = full_body["rows"]
+    source = full_body.get("pool_source")
+    if source == "tq_full_market":
+        # 主线口径：当日全市场筛选池（>=200 只也可能 <200，不再按 200 截断）
+        from core.chan import chan_caliber_service as caliber
+        pool = caliber.last_run(dates[-1]) or {}
+        expected = {str(x).zfill(6) for x in (pool.get("screened_pool") or [])}
+        assert {r["code"] for r in full_rows} == expected
+    else:
+        # 数据下限：池里有票但当日无日线（缓存未刷新 / 次新 / 长期停牌）不返回行，
+        # 但必须显式披露（excluded_no_bar），不得静默丢弃。
+        # 2026-12-01 实测：池 372 只、当日有日线 312 只 → 312 行 + 60 只被排除。
+        miss = set((full_body.get("excluded_no_bar") or {}).get("codes") or [])
+        assert miss <= set(codes)
+        assert len(full_rows) == len(codes) - len(miss), "池 - 无当日K线票 = 返回行数"
+        assert len(full_body.get("rows") or []) + len(miss) == len(codes)
+        assert source in ("cache_files", "cache_files(no_market_first_pool)")
 
 
 def _valid_gate_payload(**overrides):
