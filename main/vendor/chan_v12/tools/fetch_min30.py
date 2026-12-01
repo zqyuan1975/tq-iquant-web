@@ -39,6 +39,13 @@ def _pct(rows: list) -> list:
     return rows
 
 
+# A 股 30 分钟K的 8 个收线刻度；TQ 盘中会把「形成中/快照」行的时刻标成取数时钟
+# （如 10:05、10:35），这类伪行一律丢弃，否则会污染 MACD/VOL5/分型，
+# 且永远匹配不上 expected_bar="14:30"（2026-11-25/11-30 实证）。
+M30_SECONDS = {"100000", "103000", "110000", "113000",
+               "133000", "140000", "143000", "150000"}
+
+
 def fetch_batch(symbols: list, count: int) -> dict:
     """一次拉多只30分钟K，返回 {symbol: rows}（已换算单位）。"""
     res = tq_call("get_market_data", {"stock_list": symbols, "count": count,
@@ -57,6 +64,8 @@ def fetch_batch(symbols: list, count: int) -> dict:
             if len(d) == 8 and d.isdigit():
                 d = f"{d[:4]}-{d[4:6]}-{d[6:]}"
             t = str(times[i]).strip().zfill(6)
+            if t not in M30_SECONDS:
+                continue
             try:
                 rows.append({
                     "date": d,

@@ -214,6 +214,53 @@ def test_refresh_repairs_zero_volume_day_rows(cache_dir, fake_tq):
     assert prev["volume"] == pytest.approx(100.0)
 
 
+# ---------------- refresh：30 分钟帧的伪行（2026-11-25/11-30 污染修复） ----------------
+
+def test_refresh_drops_offgrid_min30_rows(cache_dir, monkeypatch):
+    """TQ 30 分钟帧若混入非整 30 分钟刻度的行（盘中快照被标成取数时钟 14:35），
+    必须丢弃且不计入合并；缓存里遗留的同形伪行在本次合并中一并剔除。"""
+    import pandas as pd
+
+    _seed(cache_dir, "000001", end_date="2026-11-27")
+    _seed_min30(cache_dir, "000001", last_date="2026-11-27", last_second="150000")
+    p = cache_dir / "A_000001_min30.json"
+    payload = json.loads(p.read_text(encoding="utf-8"))
+    payload["rows"].append({"date": "2026-11-27", "second": "143500", "open": 10.0,
+                           "high": 10.1, "low": 9.9, "close": 10.05,
+                           "volume": 500.0, "amount": 500000.0, "pct_change": 0.0})
+    payload["rows"].sort(key=lambda r: (r["date"], str(r["second"])))
+    p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+
+    class StubTQ:
+        def get_history_raw(self, stocks, periods, start="", end="",
+                            dividend_type="none", count=100, priority=None):
+            if periods == ["1d"]:
+                idx = pd.to_datetime(["2026-11-27"])
+                f = {"Open": [10.0], "High": [10.2], "Low": [9.9], "Close": [10.1],
+                     "Volume": [1_000_000.0], "Amount": [10_000.0]}
+            else:
+                idx = pd.to_datetime(["2026-11-27 14:30", "2026-11-27 14:35",
+                                      "2026-11-27 15:00"])
+                f = {"Open": [10.5, 10.55, 10.6], "High": [10.7, 10.75, 10.9],
+                     "Low": [10.4, 10.45, 10.55], "Close": [10.6, 10.65, 10.8],
+                     "Volume": [200_000.0, 50_000.0, 240_000.0],
+                     "Amount": [2_000.0, 500.0, 2_400.0]}
+            return {periods[0]: {k: pd.DataFrame({s: v for s in stocks}, index=idx)
+                                 for k, v in f.items()}}
+
+    from core.chan import chan_data_service as svc
+    monkeypatch.setattr(svc, "TQData", StubTQ)
+    monkeypatch.setattr(svc, "_merge_min30_from_minutes",
+                        lambda code, market, day: {"ok": False, "added": 0, "reason": "桩"})
+    out = svc.refresh(codes=["000001"])
+    row = [r for r in out["results"] if r["code"] == "000001"][0]
+    assert row["min30_offgrid_dropped"] == 1, row
+    rows = json.loads(p.read_text(encoding="utf-8"))["rows"]
+    seconds = {str(r["second"]).zfill(6) for r in rows}
+    assert "143500" not in seconds          # 存量伪行被合并剔除
+    assert "143000" in seconds and "150000" in seconds
+
+
 def test_refresh_does_not_rewrite_real_history(cache_dir, fake_tq):
     """已落定的真实历史行不得被重写（TQ 同日重拉只修 0 量占位行）。"""
     _seed(cache_dir, "000001", end_date="2026-11-27")   # 末行 volume=100（真实）
