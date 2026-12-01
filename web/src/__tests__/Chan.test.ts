@@ -22,6 +22,21 @@ vi.mock('../api/chan', () => ({
     candidates: [], rows: [], note: '该日无三步选股候选',
   }),
   getChanReview: vi.fn().mockResolvedValue({ date: '2026-11-25', markdown: '# 复盘\n测试内容' }),  rebuildChanReview: vi.fn(),
+  getChanReviewCaliber: vi.fn().mockResolvedValue({
+    day: '2026-11-25',
+    cache_candidates: [{ code: '600000', name: '浦发银行', wyckoff_score: 3, ma_score: 6 }],
+    vendor_candidates: [{ code: '601939', name: '建设银行', track: '低换手蓝筹' }],
+    diff: {
+      cache_only: [],
+      vendor_only: [{ code: '601939', name: '建设银行', stage: 'three_step',
+        reason: '三步法闸未通过（威科夫 0/4、均线 7）' }],
+      vendor_dropped: [{ code: '688187', name: '时代电气', stage: 'liquidity',
+        reason: '蓝筹轨日均额 2.5亿 < 3.0亿' }],
+    },
+    counts: { buy: 13, cache_candidates: 1, vendor_candidates: 1, liquidity_kept: 1 },
+    thresholds: {}, market_liquidity: {}, screener: {}, no_snapshot: [],
+    note: '后版关键词暴雷判据未接入（无 event_flags 导入入口）：暴雷仅 K 线代理 warn_only，不硬排除。',
+  }),
   getChanSignals: vi.fn().mockResolvedValue({
     date: '2026-11-25',
     rows: [{
@@ -176,6 +191,22 @@ describe('ChanReview.vue — 缠论投研页', () => {
     expect(w.text()).toContain('2025-02-27')
   })
 
+  it('后版口径对照面板并列两套候选并披露暴雷判据边界', async () => {
+    const w = mount(ChanReview)
+    await flushPromises()
+    const panel = w.find('[data-test="caliber-compare"]')
+    expect(panel.exists()).toBe(true)
+    const text = panel.text()
+    // 两套口径同时可见（缓存池候选 / 后版口径候选）
+    expect(text).toContain('缓存池候选')
+    expect(text).toContain('后版口径候选')
+    // 差异票与剔除原因
+    expect(text).toContain('三步法闸')
+    expect(text).toContain('蓝筹轨日均额 2.5亿')
+    // 第 4 条边界：关键词暴雷判据未接入必须写在页面上
+    expect(text).toContain('关键词暴雷判据未接入')
+  })
+
   it('信号明细显示 vendored 买点与威科夫评分', async () => {
     const w = mount(ChanReview)
     await flushPromises()
@@ -216,9 +247,10 @@ describe('ChanReview.vue — 缠论投研页', () => {
     expect((folds[0].element as HTMLDetailsElement).open).toBe(true)
     await folds[0].find('summary').trigger('click')
     expect((folds[0].element as HTMLDetailsElement).open).toBe(false)
-    // 12 行表被折叠包裹，2 行短表保持裸表格
+    // 12 行表被折叠包裹，2 行短表保持裸表格（只数报告正文；后版口径对照卡片
+    // 有自己的表格，不属于报告 markdown 渲染范围）
     expect(w.findAll('.md-table-fold table').length).toBe(1)
-    expect(w.findAll('table').length).toBe(2)
+    expect(w.findAll('article table').length).toBe(2)
   })
 
   it('自由输入日期三分判定：交易日可查 / 非交易日 / 超出覆盖不给重算', async () => {

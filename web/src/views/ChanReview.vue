@@ -13,6 +13,7 @@ import {
   getChanReviewDates, getChanReview, rebuildChanReview, getChanSignals,
   getChanReviewIntraday,
   getChanUniverse, rebuildChanUniverse,
+  getChanReviewCaliber,
   getChanDiscipline, getChanBacktestRuns, runChanBacktest, getChanBacktestReportUrl,
   getChanBacktestDetail, deleteChanBacktest,
   getChanDataHealth, refreshChanData,
@@ -20,7 +21,7 @@ import {
   type ChanSignalRow, type ChanDiscipline,
   type ChanBacktestRun, type ChanDataHealth,
   type ChanReviewDateStatus, type ChanReviewIntradayRow,
-  type ChanUniverseStatus,
+  type ChanUniverseStatus, type ChanCaliberCompare,
 } from '../api/chan'
 import {
   getChanTimetable, getChanTimetableHistory, runChanPremarket, runChanHourly, runChanPostmarket,
@@ -378,6 +379,7 @@ async function loadReview() {
   try {
     const d = await getChanReview(selectedDate.value)
     markdown.value = d.markdown || ''
+    reviewMode.value = d.mode || ''
     if (d.error) errorMsg.value = d.error
   } catch (e: any) {
     errorMsg.value = e?.message || '加载复盘失败'
@@ -385,6 +387,30 @@ async function loadReview() {
     loading.value = false
   }
 }
+
+// ---- 后版口径对照（只读）：缓存池候选 vs 后版 liquidity+risk 筛后候选 ----
+const reviewMode = ref<'' | 'realtime' | 'replay'>('')
+const caliber = ref<ChanCaliberCompare | null>(null)
+const caliberError = ref('')
+const caliberLoading = ref(false)
+async function loadCaliber() {
+  if (!selectedDate.value) return
+  caliberLoading.value = true
+  caliberError.value = ''
+  try {
+    caliber.value = await getChanReviewCaliber(selectedDate.value)
+    if (caliber.value?.error) caliberError.value = caliber.value.error
+  } catch (e: any) {
+    caliber.value = null
+    caliberError.value = e?.response?.data?.message || e?.message || '后版口径对照计算失败'
+  } finally {
+    caliberLoading.value = false
+  }
+}
+const caliberStageText = (s: string) => ({
+  liquidity: '流动性闸', risk: '妖股/暴雷闸', no_snapshot: '无选股池快照',
+  three_step: '三步法闸',
+} as Record<string, string>)[s] || s
 
 async function rebuild() {
   if (!selectedDate.value) return
@@ -404,7 +430,7 @@ async function rebuild() {
 
 watch(tab, (t) => { if (t === 'signals') loadSignals() })
 watch(selectedDate, () => {
-  if (tab.value === 'review') { loadReview(); loadIntraday() }
+  if (tab.value === 'review') { loadReview(); loadIntraday(); loadCaliber() }
   if (tab.value === 'signals') loadSignals()
 })
 
@@ -793,6 +819,7 @@ onMounted(async () => {
   await loadHealth()
   await loadDates()
   await Promise.all([loadReview(), loadDiscipline(), loadRuns(), loadCurve()])
+  void loadCaliber()
   await loadTimetable()
 })
 
@@ -984,6 +1011,89 @@ void renderedMarkdown
 
     <!-- 复盘结果：分节装进平台 frame -->
     <div v-if="tab === 'review'">
+      <!-- 后版口径对照（只读）：缓存池候选 vs 后版 liquidity+risk 筛后候选 -->
+      <div class="frame" data-test="caliber-compare">
+        <div class="frame-head">
+          <span class="frame-num">≠</span>
+          <span class="frame-title">后版口径对照（只读，不参与建单）</span>
+          <div class="frame-actions">
+            <span class="status-chip" v-if="reviewMode" data-test="review-mode">
+              {{ reviewMode === 'replay' ? '本次报告：历史回放' : '本次报告：实时盘后' }}
+            </span>
+            <button class="btn btn-sm" :disabled="caliberLoading" data-test="caliber-reload"
+                    @click="loadCaliber">
+              {{ caliberLoading ? '计算中…' : '↻ 重新对照' }}
+            </button>
+          </div>
+        </div>
+        <div class="frame-body">
+          <div v-if="caliberLoading" class="card empty-state">
+            对照计算中…（子进程按后版 liquidity + risk 判据复算，约 10~30 秒）
+          </div>
+          <div v-else-if="caliberError" class="card chan-msg chan-msg-error">{{ caliberError }}</div>
+          <template v-else-if="caliber">
+            <p class="form-hint" style="margin:0 0 8px">
+              当日买点 {{ caliber.counts.buy ?? 0 }} 只｜缓存池候选
+              {{ caliber.counts.cache_candidates ?? 0 }} 只｜后版口径候选
+              {{ caliber.counts.vendor_candidates ?? 0 }} 只
+              <span v-if="caliber.counts.liquidity_kept != null">
+                （流动性闸后 {{ caliber.counts.liquidity_kept }} 只）</span>
+            </p>
+            <p class="form-hint" style="margin:0 0 10px;color:#b45309">{{ caliber.note }}</p>
+            <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
+              <div class="card" style="padding:10px">
+                <b>缓存池候选（平台主线）</b>
+                <p class="form-hint" style="margin:4px 0">
+                  三步法闸：威科夫≥2 ＋ 均线≥5 ＋ 利空名单</p>
+                <p v-if="!caliber.cache_candidates.length" class="form-hint">当日无候选</p>
+                <p v-for="x in caliber.cache_candidates" :key="'cc' + x.code"
+                   style="margin:4px 0;font-size:12.5px">
+                  {{ x.code }} {{ x.name || '' }}
+                  <span class="form-hint">（威科夫 {{ x.wyckoff_score ?? '—' }} / 均线 {{ x.ma_score ?? '—' }}）</span>
+                </p>
+              </div>
+              <div class="card" style="padding:10px">
+                <b>后版口径候选</b>
+                <p class="form-hint" style="margin:4px 0">
+                  liquidity_filter（双轨/动态量能/20日均额）＋ filter_codes_by_risk（妖股/暴雷）</p>
+                <p v-if="!caliber.vendor_candidates.length" class="form-hint">当日无候选</p>
+                <p v-for="x in caliber.vendor_candidates" :key="'vc' + x.code"
+                   style="margin:4px 0;font-size:12.5px">
+                  {{ x.code }} {{ x.name || '' }}
+                  <span v-if="x.track" class="form-hint">｜{{ x.track }}轨</span>
+                </p>
+              </div>
+            </div>
+            <table v-if="caliber.diff.vendor_only.length" class="data-table"
+                   style="width:100%;font-size:12.5px;margin-top:10px">
+              <thead><tr>
+                <th style="width:180px">差异票（后版可入池 · 平台未选出）</th>
+                <th>卡在哪一条</th>
+              </tr></thead>
+              <tbody>
+                <tr v-for="x in caliber.diff.vendor_only" :key="'vo' + x.code">
+                  <td>{{ x.code }} {{ x.name || '' }}</td>
+                  <td>{{ caliberStageText(x.stage) }}｜{{ x.reason }}</td>
+                </tr>
+              </tbody>
+            </table>
+            <table v-if="caliber.diff.vendor_dropped.length" class="data-table"
+                   style="width:100%;font-size:12.5px;margin-top:10px">
+              <thead><tr>
+                <th style="width:180px">差异票（买点成立但被后版前置闸剔除）</th>
+                <th>剔除原因</th>
+              </tr></thead>
+              <tbody>
+                <tr v-for="x in caliber.diff.vendor_dropped" :key="'vd' + x.code">
+                  <td>{{ x.code }} {{ x.name || '' }}</td>
+                  <td>{{ caliberStageText(x.stage) }}｜{{ x.reason }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </template>
+        </div>
+      </div>
+
       <!-- 盘中 30 分钟信号复核：该日候选池 → 次日 14:30 收线根判定（与实盘同一判据） -->
       <div class="frame" data-test="intraday-review">
         <div class="frame-head">

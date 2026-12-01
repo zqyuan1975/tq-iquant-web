@@ -153,14 +153,47 @@ export async function getChanReviewDates() {
 }
 
 export async function getChanReview(date: string) {
-  const res = await api.get<ApiResponse<{ date: string; markdown: string | null; error?: string }>>(
+  const res = await api.get<ApiResponse<{ date: string; markdown: string | null
+    error?: string; mode?: 'realtime' | 'replay' }>>(
     '/chan/review', { params: { date } })
   return res.data.data
 }
 
 export async function rebuildChanReview(date: string) {
-  const res = await api.post<ApiResponse<{ date: string; status: string; error?: string }>>(
+  const res = await api.post<ApiResponse<{ date: string; status: string
+    error?: string; mode?: 'realtime' | 'replay' }>>(
     '/chan/review/rebuild', { date })
+  return res.data.data
+}
+
+/** 后版口径对照（只读）：缓存池候选 vs 后版 liquidity+risk 筛后候选 + 差异票原因 */
+export interface ChanCaliberDiffItem {
+  code: string
+  name?: string | null
+  stage: 'liquidity' | 'risk' | 'no_snapshot' | 'three_step' | string
+  reason?: string | null
+  amount_source?: string | null
+}
+
+export interface ChanCaliberCompare {
+  day: string
+  cache_candidates: { code: string; name?: string | null
+    wyckoff_score?: number | null; ma_score?: number | null }[]
+  vendor_candidates: { code: string; name?: string | null; track?: string | null }[]
+  diff: { cache_only: ChanCaliberDiffItem[]; vendor_only: ChanCaliberDiffItem[]
+    vendor_dropped: ChanCaliberDiffItem[] }
+  counts: Record<string, number>
+  thresholds: Record<string, unknown>
+  market_liquidity: Record<string, unknown>
+  screener: Record<string, unknown>
+  no_snapshot: string[]
+  note: string
+  error?: string | null
+}
+
+export async function getChanReviewCaliber(date: string) {
+  const res = await api.get<ApiResponse<ChanCaliberCompare>>(
+    '/chan/review/caliber', { params: { date }, timeout: 300000 })
   return res.data.data
 }
 
