@@ -76,8 +76,51 @@ def test_block_validation(db):
     assert bl.block(db, "000333", "x", "tester", until_mode="date",
                     until_date="2026-01-01")["ok"] is False
     assert bl.block(db, "000333", "x", "tester", until_mode="bad")["ok"] is False
-    bl.block(db, "000333", "x", "tester")
-    assert bl.block(db, "000333", "y", "tester")["ok"] is False   # 已在名单内
+    bl.block(db, "000333", "利空", "tester")
+    assert bl.block(db, "000333", "其他", "tester")["ok"] is False   # 已在名单内
+
+
+def test_block_accepts_prefixed_and_suffixed_codes(db):
+    """代码输入兼容 000001 / 000001.SZ / sh600000，并回显规范化后的 6 位代码。"""
+    from core.chan import chan_blacklist_service as bl
+
+    out = bl.block(db, "000001.SZ", "业绩预亏", "tester")
+    assert out["ok"] is True and out["code"] == "000001"
+    assert out["entry"]["code"] == "000001"
+    assert bl.is_blocked("000001") is not None
+    assert bl.is_blocked("000001.SZ") is not None
+
+    out2 = bl.block(db, "sh600000", "监管问询", "tester")
+    assert out2["ok"] is True and out2["code"] == "600000"
+    assert bl.is_blocked("600000.SH") is not None
+
+    # 无法识别/补位不作数的写法仍然拒绝
+    assert bl.block(db, "12345", "利空", "tester")["ok"] is False
+    assert bl.block(db, "abcdef", "利空", "tester")["ok"] is False
+    assert bl.block(db, "000001.SZ.SH", "利空", "tester")["ok"] is False
+
+    # 解除同样接受带后缀写法
+    rel = bl.release(db, "000001.SZ", "tester")
+    assert rel["ok"] is True and rel["code"] == "000001"
+
+
+def test_block_and_release_validate_operator_reason_length(db):
+    """操作人 2–20 字、原因 2–200 字（前后端同口径）。"""
+    from core.chan import chan_blacklist_service as bl
+
+    assert "操作人需 2–20 字" in bl.block(db, "000333", "利空", "a")["error"]
+    assert "操作人需 2–20 字" in bl.block(db, "000333", "利空", "x" * 21)["error"]
+    assert "利空原因需 2–200 字" in bl.block(db, "000333", "x", "tester")["error"]
+    assert "利空原因需 2–200 字" in bl.block(db, "000333", "x" * 201, "tester")["error"]
+    assert bl.block(db, "000333", "利空", "ab")["ok"] is True      # 2 字边界通过
+    assert "操作人需 2–20 字" in bl.release(db, "000333", "a")["error"]
+    assert "原因需 2–200 字" in bl.release(db, "000333", "tester", "x")["error"]
+    assert bl.release(db, "000333", "tester", "利空澄清")["ok"] is True
+    # 清仓同样校验（未在持仓 → 校验通过后再报无持仓，说明长度校验已放行）
+    err = bl.liquidate(db, "000333", "tester", "x", confirm=True)["error"]
+    assert "清仓原因需 2–200 字" in err
+    err2 = bl.liquidate(db, "000333", "a", "利空升级", confirm=True)["error"]
+    assert "操作人需 2–20 字" in err2
 
 
 def test_expiry_by_date_and_today(db):
@@ -227,7 +270,7 @@ def test_blocked_holding_still_gets_stop_loss_sheet(db, monkeypatch):
     _sheet(db, sig="CHAN_B2", stype="OPEN", status="filled", qty=1000, price=10.0)
     bl.block(db, "000333", "利空", "tester")
     monkeypatch.setattr("core.chan.chan_holdings_service.run_holdings",
-                        lambda positions, asof=None: {"rows": [{
+                        lambda positions, asof=None, **kw: {"rows": [{
                             "code": "000333", "name": "美的集团", "quantity": 1000,
                             "orig_quantity": 1000, "entry_price": 10.0,
                             "initial_stop": 9.5, "signal": "止损",
@@ -249,6 +292,76 @@ def test_liquidate_requires_confirm_and_block(db):
     again = bl.liquidate(db, "000333", "tester", "再来一次", confirm=True)
     assert again["ok"] is False and "未完结" in again["error"]
     assert len(_audits(db, bl.ACTION_LIQUIDATE)) == 1
+
+
+# ---------------- 落库证据：字段 / 重启读回 / 审计 detail ----------------
+
+def test_block_persists_all_fields_and_reads_back_after_restart(db, _state):
+    """阻断写入后：代码/原因/操作人/有效期/创建时间落盘；重新读文件仍一致。"""
+    from core.chan import chan_blacklist_service as bl
+
+    out = bl.block(db, "000001.SZ", "业绩预亏公告，预亏 3–5 亿", "张三工号8899",
+                   until_mode=bl.UNTIL_DATE, until_date="2026-12-31")
+    assert out["ok"] is True and out["code"] == "000001"
+
+    # 1) 磁盘原始行（data/chan/blacklist.json → entries[]）
+    raw = json.loads(_state.read_text(encoding="utf-8"))["entries"]
+    row = [e for e in raw if e["code"] == "000001"][0]
+    assert row["reason"] == "业绩预亏公告，预亏 3–5 亿"
+    assert row["operator"] == "张三工号8899"
+    assert row["until_mode"] == "date" and row["until_date"] == "2026-12-31"
+    assert row["created_at"]
+    assert row["released_at"] is None
+
+    # 2) 「重启」后读回：服务层无进程内缓存，status() 是重新读盘的结果
+    st = bl.status()
+    e = [x for x in st["entries"] if x["code"] == "000001"][0]
+    assert e["operator"] == "张三工号8899"
+    assert e["reason"] == "业绩预亏公告，预亏 3–5 亿"
+    assert e["expires_at"] == "2026-12-31"
+    assert e["until_text"] == "至 2026-12-31"
+    assert e["status"] == bl.ST_ACTIVE
+    assert st["n_active"] == 1
+
+
+def test_audit_rows_persist_operator_reason_and_detail_across_sessions(db, _state):
+    """chan_audit_log：operator/reason 落列，detail 带完整字段；新 session 可读回。"""
+    from core.chan import chan_blacklist_service as bl
+    from core.models import ChanAuditLog
+
+    bl.block(db, "000333", "立案调查", "张三", until_mode=bl.UNTIL_TODAY)
+    bl.release(db, "000333", "李四", "利空澄清")
+
+    # 同一 engine 另开 session ＝ 重启后读库
+    New = sessionmaker(bind=db.get_bind())
+    other = New()
+    try:
+        rows = {r.action: r for r in other.query(ChanAuditLog).all()}
+        blocked = rows[bl.ACTION_BLOCK]
+        assert blocked.target_type == bl.TARGET_BLACKLIST
+        assert blocked.operator == "张三" and blocked.reason == "立案调查"
+        det = json.loads(blocked.detail)
+        assert det["code"] == "000333" and det["until_mode"] == "today"
+        assert det["expires_at"] == det["until_date"]
+        assert det["operator"] == "张三" and det["reason"] == "立案调查"
+        assert blocked.created_at is not None
+
+        released = rows[bl.ACTION_RELEASE]
+        assert released.operator == "李四" and released.reason == "利空澄清"
+        det2 = json.loads(released.detail)
+        assert det2["code"] == "000333"
+        assert det2["blocked_by"] == "张三"
+        assert det2["blocked_at"]
+        assert det2["released_by"] == "李四"
+        assert det2["release_reason"] == "利空澄清"
+        assert det2["expires_at"] == det2["until_date"]
+    finally:
+        other.close()
+
+    # 解除结果也落盘：status() 能读回 released_by / release_reason
+    e = [x for x in bl.status()["entries"] if x["code"] == "000333"][0]
+    assert e["status"] == bl.ST_RELEASED
+    assert e["released_by"] == "李四" and e["release_reason"] == "利空澄清"
 
 
 # ---------------- 解除 / 审计 ----------------

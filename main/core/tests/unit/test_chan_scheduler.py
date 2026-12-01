@@ -213,7 +213,7 @@ def test_auto_tp_creates_tp1_reduce_sheet(monkeypatch, db):
     from core.chan.chan_holdings_service import auto_take_profit_sheets
     _seed_filled_buy(db, qty=2000, entry=90.0, stop=87.0)
     monkeypatch.setattr("core.chan.chan_holdings_service.run_holdings",
-                        lambda positions, asof=None: _holdings_rows([{
+                        lambda positions, asof=None, **kw: _holdings_rows([{
                             "code": "000333", "name": "美的集团", "quantity": 2000,
                             "orig_quantity": 2000, "entry_price": 90.0,
                             "initial_stop": 87.0, "signal": "止盈",
@@ -246,7 +246,7 @@ def test_auto_tp_stage2_and_full_clear(monkeypatch, db):
         engine="tdx_tq", snapshot="{}", filled_qty=1000, filled_price=95.0))
     db.commit()
     monkeypatch.setattr("core.chan.chan_holdings_service.run_holdings",
-                        lambda positions, asof=None: _holdings_rows([{
+                        lambda positions, asof=None, **kw: _holdings_rows([{
                             "code": "000333", "name": "美的集团", "quantity": 1000,
                             "orig_quantity": 2000, "entry_price": 90.0,
                             "initial_stop": 87.0, "signal": "止盈",
@@ -263,7 +263,7 @@ def test_auto_tp_stop_loss_creates_close_sheet(monkeypatch, db):
     from core.chan.chan_holdings_service import auto_take_profit_sheets
     _seed_filled_buy(db, qty=2000)
     monkeypatch.setattr("core.chan.chan_holdings_service.run_holdings",
-                        lambda positions, asof=None: _holdings_rows([{
+                        lambda positions, asof=None, **kw: _holdings_rows([{
                             "code": "000333", "name": "美的集团", "quantity": 2000,
                             "orig_quantity": 2000, "entry_price": 90.0,
                             "initial_stop": 87.0, "signal": "止损",
@@ -282,7 +282,7 @@ def test_auto_tp_caution_not_automated(monkeypatch, db):
     from core.chan.chan_holdings_service import auto_take_profit_sheets
     _seed_filled_buy(db, qty=2000)
     monkeypatch.setattr("core.chan.chan_holdings_service.run_holdings",
-                        lambda positions, asof=None: _holdings_rows([{
+                        lambda positions, asof=None, **kw: _holdings_rows([{
                             "code": "000333", "name": "美的集团", "quantity": 2000,
                             "orig_quantity": 2000, "entry_price": 90.0,
                             "initial_stop": 87.0, "signal": "警惕",
@@ -498,7 +498,7 @@ def test_auto_tp_pending_sheet_blocks_across_days(monkeypatch, db):
     db.add(pending)
     db.commit()
     monkeypatch.setattr("core.chan.chan_holdings_service.run_holdings",
-                        lambda positions, asof=None: _holdings_rows([{
+                        lambda positions, asof=None, **kw: _holdings_rows([{
                             "code": "000333", "name": "美的集团", "quantity": 2000,
                             "orig_quantity": 2000, "entry_price": 90.0,
                             "initial_stop": 87.0, "signal": "止盈",
@@ -523,7 +523,7 @@ def test_stop_line_persists_and_never_moves_down(monkeypatch, tmp_path):
     monkeypatch.setattr(hs, "_state_path", lambda: state)
 
     monkeypatch.setattr(hs, "run_holdings",
-                        lambda positions, asof=None: {"rows": [
+                        lambda positions, asof=None, **kw: {"rows": [
                             {"code": "000333", "tp_stage": 2, "stop_line": 95.5,
                              "entry_price": 90.0}]})
     pos = [{"code": "000333", "tp_stage": 2, "stop_line": 0.0,
@@ -534,7 +534,7 @@ def test_stop_line_persists_and_never_moves_down(monkeypatch, tmp_path):
     # 进程重启（重新读文件）：旧线注入，且更低的线不会把它改小
     seen = {}
 
-    def _fake(positions, asof=None):
+    def _fake(positions, asof=None, **kw):
         seen["stop_line"] = float(positions[0]["stop_line"] or 0)
         return {"rows": [{"code": "000333", "tp_stage": 2, "stop_line": 95.0,
                           "entry_price": 90.0}]}
@@ -549,7 +549,7 @@ def test_stop_line_persists_and_never_moves_down(monkeypatch, tmp_path):
     # 同一代码清仓后重新建仓（均价不同）→ 旧线作废，不误触发移动止损
     seen2 = {}
 
-    def _fake2(positions, asof=None):
+    def _fake2(positions, asof=None, **kw):
         seen2["stop_line"] = float(positions[0]["stop_line"] or 0)
         return {"rows": [{"code": "000333", "tp_stage": 2, "stop_line": 0}]}
 

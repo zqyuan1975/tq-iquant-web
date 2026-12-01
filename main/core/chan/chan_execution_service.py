@@ -24,7 +24,10 @@ VALID_TRANSITIONS = {
     "draft": {"approved", "rejected", "canceled"},
     "approved": {"submitted", "canceled"},
     # rejected：柜台废单（57）/ THS 执行器 rejected 回执（chan_order_worker 自动收敛）
-    "submitted": {"filled", "canceled", "rejected"},
+    # frozen：14:50 窗口收口后仍在途的买单（收盘后冻结为「窗口外待次日处理」，
+    #         不再追价；由 chan_order_worker.sweep_buy_window 收敛，人工次日处理）
+    "submitted": {"filled", "canceled", "rejected", "frozen"},
+    "frozen": set(),
 }
 
 #: 建连入口：套用缠论专属账户绑定（execute / probe / worker 必须同一工厂）。
@@ -140,6 +143,60 @@ def delete_sheet(sheet_id: int, db, operator: str = "",
     db.commit()
     return {"ok": True, "sheet_id": sheet_id, "status": status,
             "label": label, "deleted": detail}
+
+
+def void_sheet(sheet_id: int, db, operator: str = "",
+               reason: str = "") -> Dict[str, Any]:
+    """作废已批准但未提交的命令单：approved → canceled（补上死行出口）。
+
+    ``approved`` 此前既不在可删集合也不在可隐藏集合，页面卡成死行。这里只放开
+    **没出过门** 的 approved（无 order_ref / broker_order_id / submitted_at）：
+    作废后按 ``canceled`` 规则可删。已提交/已成交一律不放开（只允许隐藏归档）。
+    """
+    from core.models import ChanOrderSheet
+    from . import chan_audit
+
+    r = db.get(ChanOrderSheet, sheet_id)
+    if r is None:
+        return {"ok": False, "code": 404, "error": f"命令单 #{sheet_id} 不存在"}
+    status = str(r.status or "")
+    if status != "approved":
+        return {"ok": False, "code": 409, "status": status,
+                "error": (f"命令单 #{sheet_id} 状态 {status} 不可作废：只有"
+                          "已批准(approved)且未提交的单可作废；"
+                          "已提交/已成交请改用「隐藏归档」")}
+    if r.order_ref or r.broker_order_id or r.submitted_at:
+        return {"ok": False, "code": 409, "status": status,
+                "error": (f"命令单 #{sheet_id} 已有柜台痕迹（order_ref="
+                          f"{r.order_ref or '—'}、broker_order_id="
+                          f"{r.broker_order_id or '—'}），不允许作废，"
+                          "请改用「隐藏归档」")}
+    err = chan_audit.text_len_error(operator, "操作人", 2, 20)
+    if err:
+        return {"ok": False, "code": 422, "error": err}
+    err = chan_audit.text_len_error(reason, "作废原因", 2, 200)
+    if err:
+        return {"ok": False, "code": 422, "error": err}
+
+    detail = {
+        "status": status, "code": r.code, "name": r.name,
+        "signal_name": r.signal_name, "signal_type": r.signal_type,
+        "engine": r.engine, "order_ref": r.order_ref,
+        "broker_order_id": r.broker_order_id,
+        "created_at": str(r.created_at) if r.created_at else None,
+        "note_before": r.note,
+    }
+    label = _sheet_label(r)
+    note = (f"作废（approved→canceled）：{str(reason).strip()}"
+            f"｜操作人 {str(operator).strip()}")
+    r.status = "canceled"
+    r.note = f"{note}｜{r.note}" if r.note else note
+    chan_audit.record(db, chan_audit.ACTION_SHEET_VOID, chan_audit.TARGET_SHEET,
+                      sheet_id, label=label, operator=str(operator).strip(),
+                      reason=str(reason).strip(), detail=detail)
+    db.commit()
+    return {"ok": True, "sheet_id": sheet_id, "status": "canceled",
+            "label": label, "note": r.note}
 
 
 def set_sheet_hidden(sheet_id: int, db, hidden: bool, operator: str = "",
@@ -486,6 +543,29 @@ def _execute_reserved(db, r, code: str, eng: str, mode: str,
                 return {"ok": False, "rule": pf.get("rule"),
                         "error": pf.get("error") or "执行前校验未通过",
                         "detail": pf.get("detail")}
+        # 当日不可成交闸（2026-12-01）：停牌 / 一字涨跌停当日没有对手盘，报出去
+        # 只会挂在板上或被柜台拒；在建连之后、下单之前拦下，原因写 note + 审计。
+        from . import chan_data_service as _data
+        trad = _data.tradability(code, str(r.trade_date), r.name)
+        if trad.get("known") and not trad.get("tradable"):
+            msg = "当日不可成交拦截：%s（不下单，次日重评）" % (
+                trad.get("reason") or trad.get("kind"))
+            if msg not in str(r.note or ""):
+                r.note = f"{msg}｜{r.note}" if r.note else msg
+                try:
+                    from . import chan_audit
+                    chan_audit.record(
+                        db, action=chan_audit.ACTION_TRADABILITY_BLOCK,
+                        target_type=chan_audit.TARGET_SHEET, target_id=int(r.id),
+                        label=f"{r.code} {r.signal_name} {r.signal_type}",
+                        operator="chan_execution", reason=msg,
+                        detail={"kind": trad.get("kind")})
+                except Exception:  # noqa: BLE001  审计失败不影响拦截结论
+                    pass
+                db.commit()
+            return {"ok": False, "rule": trad.get("kind") or "not_tradable",
+                    "error": msg}
+
         order = OrderEvent(
             strategy_id=900001, portfolio_id=0, stock_code=code,
             trade_type=TradeType.BUY if r.signal_type in ("OPEN", "ADD") else TradeType.SELL,

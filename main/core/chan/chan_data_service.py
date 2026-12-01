@@ -117,6 +117,12 @@ def _validate_rows(code: str, rows: List[dict], target: str) -> List[str]:
     return problems
 
 
+# A 股 30 分钟K的 8 个收线刻度（HHMMSS）。min30 缓存只允许出现这些秒键；
+# 其余（如 10:05、10:35 这类取数时钟/快照时刻）属伪行，落盘前一律丢弃。
+M30_SECONDS = {"100000", "103000", "110000", "113000",
+               "133000", "140000", "143000", "150000"}
+
+
 def _validate_min30_rows(rows: List[dict]) -> List[str]:
     """30 分钟K落盘前校验：≥30 根（min30_entry_check 门槛）、(date,second) 唯一且有序。"""
     problems: List[str] = []
@@ -127,6 +133,9 @@ def _validate_min30_rows(rows: List[dict]) -> List[str]:
         problems.append("存在重复 (date,second)")
     if keys != sorted(keys):
         problems.append("(date,second) 乱序")
+    offgrid = [k[1] for k in keys if k[1] not in M30_SECONDS]
+    if offgrid:
+        problems.append(f"非30分钟刻度 {len(offgrid)} 行（如 {sorted(set(offgrid))[:5]}）")
     return problems
 
 
@@ -216,11 +225,17 @@ def _merge_min30_from_minutes(code: str, market: str, today: str,
     return {"ok": True, "added": added, "buckets": len(agg)}
 
 
-def _extract_bars(fields: Dict[str, Any], minute: bool) -> List[dict]:
+def _extract_bars(fields: Dict[str, Any], minute: bool,
+                  expected_seconds: Optional[set] = None) -> List[dict]:
     """TQ 字段 DataFrame → 缓存行（单位换算：股→手、万元→元）。
 
     minute=True 时秒键取 bar 时刻字符串 ``HHMMSS``（与 vendored fetch_min30
     缓存同形），minute=False 时秒键固定 0（日线）。
+
+    ``expected_seconds``（30 分钟刻度集合）传入时，**非整 30 分钟刻度的行直接丢弃**：
+    TQ 30 分钟帧在盘中会把「形成中/快照」行的时刻标成取数时钟（如 10:05、10:35），
+    这类行一旦按 (date, second) 并集落盘，就会在 min30 序列里掺入伪行，污染
+    MACD/VOL5/分型，且永远匹配不上 ``expected_bar="14:30"``（2026-11-25/11-30 实证）。
     """
     out: List[dict] = []
     idx = fields["Close"].index
@@ -229,9 +244,12 @@ def _extract_bars(fields: Dict[str, Any], minute: bool) -> List[dict]:
             close = float(fields["Close"].iloc[i])
             if close <= 0:
                 continue
+            sec = ts.strftime("%H%M%S") if minute else 0
+            if expected_seconds is not None and sec not in expected_seconds:
+                continue
             out.append({
                 "date": ts.strftime("%Y-%m-%d"),
-                "second": ts.strftime("%H%M%S") if minute else 0,
+                "second": sec,
                 "open": round(float(fields["Open"].iloc[i]), 3),
                 "high": round(float(fields["High"].iloc[i]), 3),
                 "low": round(float(fields["Low"].iloc[i]), 3),
@@ -488,10 +506,21 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
         _today = _now_shanghai().strftime("%Y-%m-%d")
         if market == "A" and sym in min30_by_symbol:
             old30 = _load_rows(code, market, period="min30")
-            inc30 = _extract_bars(min30_by_symbol[sym], minute=True)
+            fields30 = min30_by_symbol[sym]
+            inc30 = _extract_bars(fields30, minute=True,
+                                  expected_seconds=M30_SECONDS)
+            # 丢弃的伪行数（非 30 分钟刻度：TQ 盘中快照/取数时钟行）随结果回传，便于体检
+            dropped30 = max(0, len(getattr(fields30["Close"], "index", [])) - len(inc30))
+            if dropped30:
+                day_row["min30_offgrid_dropped"] = dropped30
+            merged30 = list(old30)
             if inc30:
-                by_key = {(r.get("date", ""), str(r.get("second", "")).zfill(6)): r
-                          for r in old30}
+                by_key = {}
+                for r in old30:
+                    sk = str(r.get("second", "")).zfill(6)
+                    # 存量伪行（历史遗留的非整 30 分钟刻度）在本次合并中一并剔除
+                    if sk in M30_SECONDS:
+                        by_key[(r.get("date", ""), sk)] = r
                 added30 = sum(1 for r in inc30
                               if (r["date"], str(r["second"]).zfill(6)) not in by_key)
                 for r in inc30:
@@ -598,6 +627,92 @@ def intraday(codes: Optional[List[str]] = None,
     result["stale"] = stale
     result["ok"] = True
     return result
+
+
+def _limit_prices(code: str, day: str, name: Optional[str] = None) -> Optional[Dict[str, float]]:
+    """当日涨停/跌停价（按前一交易日收盘 × 板块幅度；取不到返回 None）。
+
+    幅度复用实盘同一份 ``limit_ratio_for``（ST 5% / 创业板科创板 20% / 北交所
+    30% 与主链一致），这里只做「是否一字封板」的识别，不参与任何下单定价。
+    """
+    prev = 0.0
+    try:
+        daily = [r for r in _load_rows(code, "A", period="day")
+                 if str(r.get("date"))[:10] < str(day)[:10]]
+        if daily:
+            prev = float(daily[-1].get("close") or 0)
+    except (TypeError, ValueError, OSError):
+        prev = 0.0
+    if prev <= 0:
+        return None
+    try:
+        from core.engine.market_rules import limit_ratio_for
+        ratio = float(limit_ratio_for(str(code).zfill(6), name=name))
+    except Exception:  # noqa: BLE001  幅度取不到按主板 10% 估（只影响识别，不影响下单）
+        ratio = 0.10
+    return {"prev_close": round(prev, 3),
+            "up": round(prev * (1 + ratio), 2),
+            "down": round(prev * (1 - ratio), 2)}
+
+
+def tradability(code: str, day: Optional[str] = None,
+                name: Optional[str] = None) -> Dict[str, Any]:
+    """当日可成交性识别（停牌 / 一字涨跌停）：只读缓存，绝不触发 TQ。
+
+    判据（数据来自当日 30 分钟根，与 14:30 判定同一份缓存）：
+
+    - **停牌**：当日 30 分钟根全无，或全部 ``volume`` 为 0；
+    - **一字涨停/跌停**：当日每根都无振幅（``high == low``）且收盘贴在涨停价 /
+      跌停价上——开盘即封板，当天买不到（涨停）/ 卖不出（跌停）。
+
+    三态返回，避免「数据没到」被当成「停牌」误杀：
+    ``known=False`` = 当日数据未落库，未判定（调用方按原流程继续，由收线根
+    新鲜度闸负责）；``known=True, tradable=False`` = 已确认当日不可成交。
+    """
+    c6 = str(code or "").zfill(6)
+    d = str(day or _now_shanghai().date().isoformat())[:10]
+    bars: List[dict] = []
+    try:
+        bars = [r for r in _load_rows(c6, "A", period="min30")
+                if str(r.get("date"))[:10] == d]
+    except (OSError, ValueError, TypeError):
+        bars = []
+    if not bars:
+        return {"code": c6, "day": d, "known": False, "tradable": True,
+                "kind": "unknown",
+                "reason": "当日无 30 分钟数据（未落库或非交易日），未判定停牌/一字板"}
+    total_vol = 0.0
+    for r in bars:
+        try:
+            total_vol += float(r.get("volume") or 0)
+        except (TypeError, ValueError):
+            continue
+    if total_vol <= 0:
+        return {"code": c6, "day": d, "known": True, "tradable": False,
+                "kind": "suspend",
+                "reason": "当日成交量为 0（停牌），当日不可成交，不下单、不追价"}
+    try:
+        highs = [float(r.get("high") or 0) for r in bars]
+        lows = [float(r.get("low") or 0) for r in bars]
+        last_close = float(bars[-1].get("close") or 0)
+    except (TypeError, ValueError):
+        return {"code": c6, "day": d, "known": False, "tradable": True,
+                "kind": "unknown", "reason": "当日 30 分钟根缺少开高低收，未判定"}
+    sealed = all(h > 0 and abs(h - l) < 0.005 for h, l in zip(highs, lows))
+    limit = _limit_prices(c6, d, name)
+    if sealed and limit and last_close > 0:
+        if last_close >= limit["up"] - 0.005:
+            return {"code": c6, "day": d, "known": True, "tradable": False,
+                    "kind": "limit_up_sealed", "limit": limit,
+                    "reason": ("一字涨停封板（当日无振幅、收在涨停价 %.2f），"
+                               "开盘即封板买不到，当日不可成交" % limit["up"])}
+        if last_close <= limit["down"] + 0.005:
+            return {"code": c6, "day": d, "known": True, "tradable": False,
+                    "kind": "limit_down_sealed", "limit": limit,
+                    "reason": ("一字跌停封板（当日无振幅、收在跌停价 %.2f），"
+                               "卖不出，当日不可成交" % limit["down"])}
+    return {"code": c6, "day": d, "known": True, "tradable": True,
+            "kind": None, "reason": "", "limit": limit}
 
 
 def health() -> Dict[str, Any]:

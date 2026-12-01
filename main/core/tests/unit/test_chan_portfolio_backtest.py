@@ -59,6 +59,7 @@ def test_portfolio_engine_mechanics_synthetic():
     assert r["portfolio_stats"]["final_equity"] == pytest.approx(1_000_000)
 
 
+@pytest.mark.external
 def test_portfolio_real_replay_with_positions():
     """真实缓存回放：判据/纪律/仓位全真实；成交带卖出日期与股数；快照含持仓。"""
     from core.chan.chan_backtest_service import _load_dfs, _load_index_rows
@@ -96,6 +97,7 @@ def test_portfolio_real_replay_with_positions():
     assert ps["final_equity"] > 0
 
 
+@pytest.mark.external
 def test_service_run_backtest_short_range(db):
     """服务层端到端（短区间回归，2026-11-28 用户实证失败场景）：
     区间 <80 根也能回测（此前缓存只作判据预热、不开仓）；组合回测落
@@ -124,6 +126,7 @@ def test_service_run_backtest_short_range(db):
     assert any("成交 0 笔" in w for w in warnings), warnings
 
 
+@pytest.mark.external
 def test_wyckoff_window_controls_pool_and_funnel_invariant():
     """威科夫口径决定「出池」样本；两段漏斗各自闭合（出池段/成交段互不串账）。
 

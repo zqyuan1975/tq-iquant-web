@@ -154,6 +154,16 @@ export async function deleteChanSheet(id: number, req?: { operator?: string; rea
   return res.data.data
 }
 
+/** 作废已批准（未提交、无 order_ref）的命令单：approved → canceled，之后可按 canceled 删除。 */
+export async function voidChanSheet(id: number, req: {
+  operator: string; reason: string
+}) {
+  const res = await api.post<ApiResponse<{
+    ok: boolean; sheet_id: number; status: string; label: string; note?: string
+  }>>(`/chan/sheet/${id}/void`, req)
+  return res.data.data
+}
+
 /** 隐藏/恢复命令单（只允许已提交/已成交的单；hidden=false 即恢复）。 */
 export async function hideChanSheet(id: number, req: {
   hidden: boolean; operator?: string; reason?: string
@@ -323,6 +333,7 @@ export async function blockChanCode(req: {
   until_mode: 'today' | 'date' | 'forever'; until_date?: string
 }) {
   const res = await api.post<ApiResponse<{
+    ok?: boolean; code?: string
     entry?: ChanBlacklistEntry; voided_sheet_ids?: number[]
     canceled_sheet_ids?: number[]; unable_cancel_sheet_ids?: number[]
   }>>('/chan/blacklist/block', req)
@@ -330,8 +341,10 @@ export async function blockChanCode(req: {
 }
 
 export async function releaseChanCode(req: { code: string; operator: string; reason?: string }) {
-  const res = await api.post<ApiResponse<{ entry?: ChanBlacklistEntry; skipped_rounds?: string[] }>>(
-    '/chan/blacklist/release', req)
+  const res = await api.post<ApiResponse<{
+    ok?: boolean; code?: string
+    entry?: ChanBlacklistEntry; skipped_rounds?: string[]
+  }>>('/chan/blacklist/release', req)
   return res.data.data
 }
 
@@ -591,6 +604,18 @@ export interface ChanMonitorPulse {
   pending_buy_retry: string | null
   /** idle=空闲 / retrying=窗口内重试 / abandoned=当日已放弃 */
   state: 'idle' | 'retrying' | 'abandoned' | string
+  /** 14:50 窗口收口状态（open=窗口内 / closed=已收口 / outside=窗口外） */
+  buy_window?: {
+    window: string
+    state: 'open' | 'closed' | 'outside' | string
+    state_text: string
+    at: string | null
+    day: string | null
+    n_canceled: number
+    n_frozen: number
+    n_closed_inflight: number
+    rule: string
+  } | null
   scheduler_running: boolean | null
   auto_trade_enabled: boolean | null
   severity: ChanSeverity

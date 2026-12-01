@@ -394,18 +394,33 @@ def _block(rule: str, error: str, detail: Dict[str, Any]) -> Dict[str, Any]:
 
 def account_gate(engine: str, mode: str = "live",
                  account: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
-    """账户锁定闸（不建连、不查柜台）：未显式锁定且未允许共用 → 拒绝。
+    """账户锁定闸（不建连、不查柜台）：解析失败/为空/未锁定 → 一律拒绝。
 
-    单独暴露给执行链，让「未锁定」在建任何连接之前就被拦下（不占通道）。
+    2026-12-01 修复 fail-open：此前 ``binding`` 抛异常时被吞成 ``{}``，而
+    ``if acct and not acct.get("locked")`` 对空 dict 直接跳过判定 → 账户解析
+    失败反而放行，等于「系统猜一个账户下单」。现在按 fail-closed 口径：
+      - 解析抛异常 → 拒绝（rule=account_unknown，原因含异常原文）；
+      - 解析为空 dict → 拒绝（不能确认落在哪个账户）；
+      - 未显式锁定且未允许共用 → 拒绝（沿用原规则 account_unlocked）。
     """
     acct = account
     if acct is None:
         try:
             from .chan_broker import binding
             acct = binding(engine, mode)
-        except Exception:  # noqa: BLE001
-            acct = {}
-    if acct and not acct.get("locked") and not _allow_shared():
+        except Exception as exc:  # noqa: BLE001
+            return _block(
+                "account_unknown",
+                "缠论账户解析异常（%s / %s）：%s——无法确认下单落在哪个账户，"
+                "已拒绝下单（fail-closed）。请检查 config 后到页面「拉取账户」重新锁定"
+                % (engine, mode, exc), {"account": None})
+    if not acct:
+        return _block(
+            "account_unknown",
+            "缠论账户解析为空（%s / %s）：拿不到账户/通道标识就无法确认下单账户，"
+            "已拒绝下单（fail-closed，不再默认放行）——请到页面「拉取账户」选中或"
+            "手填后重试" % (engine, mode), {"account": {}})
+    if not acct.get("locked") and not _allow_shared():
         from .chan_broker import lock_key
         try:
             key = lock_key(engine, mode)

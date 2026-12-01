@@ -16,11 +16,45 @@ from core.indicators import (
     swing_range_amplitude, highest_lowest, n_day_return,
 )
 
-# 量能阈值（对应文档）
-SHRINK_LIGHT = 0.80   # 轻度缩量
-SHRINK_HEAVY = 0.60   # 重度缩量
-EXPAND_LIGHT = 1.20   # 轻度放量
-EXPAND_HEAVY = 1.50   # 重度放量
+# 量能阈值（对应文档）——默认值与 config.yaml 的 volume / price_volume 段一字不差。
+# 2026-12-01 接线：这两段此前是「死配置」（写进 config.yaml 但代码从未读取，改配置
+# 无任何效果）；现在启动时读同一份 config.yaml，缺键/读失败一律回落到下列默认值，
+# 判据行为与硬编码时期逐字一致（默认值 === 原常量值）。
+# 生效时机：模块导入（每次子进程判据运行都会重新读取），改值需重启才生效。
+_DEFAULT_THRESHOLDS: Dict[str, float] = {
+    "轻度缩量": 0.80, "重度缩量": 0.60, "轻度放量": 1.20, "重度放量": 1.50,
+    "spring_threshold": 0.02, "ut_threshold": 0.01,
+    "放量不涨_涨幅": 0.005, "缩量不跌_跌幅": 0.003,
+    "st_回测距离": 0.03, "st_量比上限": 0.70,
+    "sos_涨幅下限": 0.03,
+}
+
+
+def _load_thresholds() -> Dict[str, float]:
+    """读取 config.yaml 的 volume / price_volume 段；只取已知键，缺省用默认值。"""
+    cfg = dict(_DEFAULT_THRESHOLDS)
+    try:
+        import os
+        import yaml
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "config.yaml")
+        with open(path, encoding="utf-8") as f:
+            raw = yaml.safe_load(f) or {}
+        for section in ("volume", "price_volume"):
+            for k, v in (raw.get(section) or {}).items():
+                if k in cfg:
+                    cfg[k] = float(v)
+    except Exception:  # noqa: BLE001 — 配置缺失/损坏一律回落默认值，绝不阻断判据
+        pass
+    return cfg
+
+
+TH: Dict[str, float] = _load_thresholds()
+
+SHRINK_LIGHT = TH["轻度缩量"]   # 轻度缩量
+SHRINK_HEAVY = TH["重度缩量"]   # 重度缩量
+EXPAND_LIGHT = TH["轻度放量"]   # 轻度放量
+EXPAND_HEAVY = TH["重度放量"]   # 重度放量
 
 
 # ============================================================
@@ -46,19 +80,22 @@ def volume_profile(df: pd.DataFrame) -> Dict[str, Any]:
 # 2. 单一信号检测（均基于最新K线 + 历史窗口）
 # ============================================================
 
-def spring_signal(df: pd.DataFrame, threshold: float = 0.02) -> Dict[str, Any]:
+def spring_signal(df: pd.DataFrame, threshold: Optional[float] = None) -> Dict[str, Any]:
     """
     Spring（弹簧效应/假跌破）：
       当日最低价跌破前20日低点，跌破幅度≤2%；
       当日收盘价收回至前低之上；
       成交量不显著放量（≤VOL5的120%）。
     文档定义：假跌破区间下沿≤2%，当日快速收回，收盘价＞区间下沿。
+    threshold 缺省取 config.yaml volume.spring_threshold（默认 0.02）。
     """
     out = {"detected": False, "detail": ""}
     n = len(df)
     if n < 25:
         return out
 
+    if threshold is None:
+        threshold = TH["spring_threshold"]
     low = df["low"]
     close = df["close"]
     vol = df["volume"]
@@ -74,7 +111,7 @@ def spring_signal(df: pd.DataFrame, threshold: float = 0.02) -> Dict[str, Any]:
     break_pct = (prev_low - today_low) / prev_low
     if today_low < prev_low and break_pct <= threshold and today_close > prev_low:
         vr = volume_ratio_vs(vol, v5, -1)
-        if vr <= 1.2:
+        if vr <= EXPAND_LIGHT:
             out["detected"] = True
             out["prev_low"] = prev_low
             out["today_low"] = today_low
@@ -89,18 +126,21 @@ def spring_signal(df: pd.DataFrame, threshold: float = 0.02) -> Dict[str, Any]:
     return out
 
 
-def ut_signal(df: pd.DataFrame, threshold: float = 0.01) -> Dict[str, Any]:
+def ut_signal(df: pd.DataFrame, threshold: Optional[float] = None) -> Dict[str, Any]:
     """
     UT（上冲回落/假突破）：
       当日最高价突破前20日高点，突破幅度≤1%；
       当日收盘价跌回前高之下；
       成交量放量（>VOL5的150%）。
+    threshold 缺省取 config.yaml volume.ut_threshold（默认 0.01）。
     """
     out = {"detected": False, "detail": ""}
     n = len(df)
     if n < 25:
         return out
 
+    if threshold is None:
+        threshold = TH["ut_threshold"]
     high = df["high"]
     close = df["close"]
     vol = df["volume"]
@@ -116,7 +156,7 @@ def ut_signal(df: pd.DataFrame, threshold: float = 0.01) -> Dict[str, Any]:
     break_pct = (today_high - prev_high) / prev_high
     if today_high > prev_high and break_pct <= threshold and today_close < prev_high:
         vr = volume_ratio_vs(vol, v5, -1)
-        if vr >= 1.5:
+        if vr >= EXPAND_HEAVY:
             out["detected"] = True
             out["prev_high"] = prev_high
             out["today_high"] = today_high
@@ -147,7 +187,7 @@ def sos_signal(df: pd.DataFrame) -> Dict[str, Any]:
     vr = volume_ratio_vs(vol, v5, -1)
     chg = float(close.iloc[-1]) / float(close.iloc[-2]) - 1 if n >= 2 else 0
 
-    if vr >= 1.5 and chg >= 0.03:
+    if vr >= EXPAND_HEAVY and chg >= TH["sos_涨幅下限"]:
         out["detected"] = True
         out["vol_ratio"] = vr
         out["pct_change"] = chg
@@ -208,7 +248,7 @@ def st_signal(df: pd.DataFrame) -> Dict[str, Any]:
 
     if prev_low > 0:
         retrace = abs(cur_close - prev_low) / prev_low
-        if retrace <= 0.03 and vr <= 0.70:
+        if retrace <= TH["st_回测距离"] and vr <= TH["st_量比上限"]:
             out["detected"] = True
             out["detail"] = f"ST: 回测前低{prev_low:.2f}（距{retrace*100:.1f}%），缩量至{vr:.2f}倍"
         else:
@@ -235,10 +275,10 @@ def effort_result(df: pd.DataFrame) -> Dict[str, Any]:
     vr = volume_ratio_vs(vol, v5, -1)
     chg = float(close.iloc[-1]) / float(close.iloc[-2]) - 1 if n >= 2 else 0
 
-    if vr >= 1.5 and chg <= 0.005:
+    if vr >= EXPAND_HEAVY and chg <= TH["放量不涨_涨幅"]:
         out["sell_off"] = True
         out["detail"] = f"放量不涨: 量比{vr:.2f}，涨幅{chg*100:.1f}% → 主力出货嫌疑"
-    elif vr <= 0.60 and chg >= -0.003:
+    elif vr <= SHRINK_HEAVY and chg >= -TH["缩量不跌_跌幅"]:
         out["accumulate"] = True
         out["detail"] = f"缩量不跌: 量比{vr:.2f}，跌幅{chg*100:.1f}% → 抛压枯竭，吸筹迹象"
     else:

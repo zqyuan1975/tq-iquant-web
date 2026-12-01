@@ -404,6 +404,7 @@ set_asof_date(cfg.get("asof"))
 # 判定价口径：True（默认）＝只用已闭合根（含成型根只告警不执行）；
 # False＝旧行为（判定价含当日成型日线/未收盘 30 分钟根）。
 CLOSED_ONLY = bool(cfg.get("closed_bar_only", True))
+EXPECTED = str(cfg.get("expected_bar") or "").strip()   # 例如 "14:30"（收线根新鲜度闸）
 
 def _now():
     # 判定时刻由主进程注入（PIT 可复现、可测）；缺省回退本机当前时间
@@ -492,6 +493,29 @@ for pos in cfg["positions"]:
     if df30 is not df30_raw:
         forming_parts.append("30分钟")
     forming_txt = "、".join(forming_parts)
+
+    # 持仓侧收线根新鲜度闸（2026-12-01，与买入侧 expected_bar 完全对称）：
+    # 判定必须落在「本边界那一根已收线根」上。缓存最后一根还停在上一根时
+    # （14:30:0x 刷新、TQ/分钟库还没落 14:30 根）**逐票标 stale、不下结论**，
+    # 否则会拿 13:30/14:00 的旧根悄悄判出一个止损/止盈并建单。
+    if EXPECTED:
+        if df30 is None or len(df30) == 0:
+            rows.append({**pos, "signal": "数据未就绪", "action": "不下结论（stale）",
+                         "stale": True, "judge_bar": "",
+                         "detail": ("期望 %s 收线根，但该票无 30 分钟数据；"
+                                    "本轮不判定（不拿日线顶替 30 分钟止损）" % EXPECTED)})
+            continue
+        _exp_key = EXPECTED.replace(":", "").zfill(4) + "00"
+        _last30 = df30.iloc[-1]
+        _lb_date = str(_last30.get("date", ""))[:10]
+        _lb_key = str(_last30.get("second", "000000")).strip().zfill(6)
+        if _lb_date != NOW.strftime("%Y-%m-%d") or _lb_key != _exp_key:
+            rows.append({**pos, "signal": "数据未就绪", "action": "不下结论（stale）",
+                         "stale": True, "judge_bar": _lb_date,
+                         "detail": ("期望 %s 收线根，缓存最后一根是 %s %s:%s；"
+                                    "本轮不判定（不拿上一根出结论），等下一边界"
+                                    % (EXPECTED, _lb_date, _lb_key[:2], _lb_key[2:4]))})
+            continue
 
     item = {
         "code": code,
@@ -595,13 +619,18 @@ def holdings_closed_bar_only() -> bool:
 
 def run_holdings(positions: List[Dict[str, Any]], asof: Optional[str] = None,
                  closed_bar_only: Optional[bool] = None,
-                 now_iso: Optional[str] = None) -> Dict[str, Any]:
+                 now_iso: Optional[str] = None,
+                 expected_bar: Optional[str] = None) -> Dict[str, Any]:
     """在干净子进程中按 vendored 持仓判据评估独立线持仓。
 
     ``closed_bar_only``：判定价口径——True（默认读 config
     ``chan.holdings_closed_bar_only``）只用已闭合的 30 分钟根/日线，成型根若
     穿越阈值只产「成型根告警」行（不建单、不下单）；False 回旧行为。
     ``now_iso``：判定时刻（成型根判定基准）；缺省取本机当前时间。
+    ``expected_bar``（"14:30" 等）：收线根新鲜度闸。给定后要求该票最后一根
+    **已收线** 30 分钟根就是本边界的根，否则逐票标 ``stale`` 不下结论——与
+    买入侧 ``run_intraday(expected_bar=...)`` 完全对称，避免持仓判定拿
+    13:30/14:00 的旧根悄悄判出止损/止盈。
     """
     root = vendor_path()
     only_closed = (holdings_closed_bar_only() if closed_bar_only is None
@@ -611,7 +640,8 @@ def run_holdings(positions: List[Dict[str, Any]], asof: Optional[str] = None,
         inp = os.path.join(td, "input.json")
         out = os.path.join(td, "output.json")
         payload = {"positions": positions, "asof": asof, "now_iso": now_iso,
-                   "closed_bar_only": only_closed, "out": out}
+                   "closed_bar_only": only_closed, "out": out,
+                   "expected_bar": expected_bar}
         Path(inp).write_text(
             json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8")
         _run_vendor("持仓判定", _HOLDINGS_RUNNER, [root, inp], root, 600)
@@ -721,12 +751,41 @@ for raw_code in cfg["codes"]:
             })
             continue
     e = min30_entry_check(use)
+    # 30 分钟量能「影子统计」（2026-12-01）：只算「若加量能条件是否通过」并入档，
+    # **不参与 entry_ok / 不建单 / 不下单**。口径＝日线端 holdings.check_hold 的
+    # 「上涨放量（量比≥1.0）」：确认根量比（成交量÷VOL5，含自身）≥ 阈值，且
+    # （可关）确认根为阳线。阈值来自平台 config chan.intraday_volume_shadow。
+    shadow = None
+    vcfg = cfg.get("volume_shadow") or {}
+    if vcfg.get("enabled", True):
+        try:
+            from core.indicators import vol_ma, volume_ratio_vs
+            v = use["volume"]
+            vr = float(volume_ratio_vs(v, vol_ma(v, 5), -1))
+            chg_v = ((float(use["close"].iloc[-1]) / float(use["close"].iloc[-2]) - 1)
+                     if len(use) >= 2 else 0.0)
+            thr = float(vcfg.get("min_ratio", 1.0))
+            need_up = bool(vcfg.get("require_up_bar", True))
+            vol_ok = vr >= thr
+            up_ok = (chg_v > 0) if need_up else True
+            passed = bool(vol_ok and up_ok)
+            shadow = {
+                "ratio": round(vr, 3), "chg": round(chg_v, 5), "threshold": thr,
+                "require_up_bar": need_up, "pass": passed,
+                "detail": ("30分量能%s（量比%.2f%s%.2f，涨跌%+.2f%%%s）·影子口径未参与判定"
+                           % ("配合" if passed else "不配合", vr,
+                              "≥" if vol_ok else "<", thr, chg_v * 100,
+                              "" if up_ok else "，非阳线")),
+            }
+        except Exception:  # noqa: BLE001 — 影子统计失败绝不影响主判定
+            shadow = None
     rows.append({
         "code": code, "name": name, "status": "ok",
         "entry_ok": bool(e.get("entry_ok")),
         "macd_golden_cross": bool(e.get("macd_golden_cross")),
         "bottom_fractal": bool(e.get("bottom_fractal")),
         "detail": str(e.get("detail", "")),
+        "volume_shadow": shadow,
         "bars": int(len(use)),
     })
 
@@ -745,6 +804,9 @@ def run_intraday(codes: List[str], include_forming: bool = False,
     ``expected_bar``（"14:30"）传入时要求最后一根已收线根就是它，否则逐票返回
     ``status=stale_bar`` 且不下结论——14:30 是唯一买入建单边界，判定必须落在
     这一根上；数据没到就由调度器在窗口内重试，而不是拿上一根蒙一个结论。
+
+    每行另带 ``volume_shadow``：30 分钟量能「影子统计」（只留档、不参与判定），
+    阈值取 config ``chan.intraday_volume_shadow``。
     """
     root = vendor_path()
     with tempfile.TemporaryDirectory() as td:
@@ -752,12 +814,30 @@ def run_intraday(codes: List[str], include_forming: bool = False,
         out = os.path.join(td, "output.json")
         Path(inp).write_text(
             json.dumps({"codes": codes, "include_forming": include_forming,
-                        "expected_bar": expected_bar, "out": out},
+                        "expected_bar": expected_bar, "out": out,
+                        "volume_shadow": volume_shadow_cfg()},
                        ensure_ascii=False),
             encoding="utf-8",
         )
         _run_vendor("盘中判定", _INTRADAY_RUNNER, [root, inp, out], root, 300)
         return json.loads(Path(out).read_text(encoding="utf-8"))
+
+
+def volume_shadow_cfg() -> Dict[str, Any]:
+    """30 分钟量能影子统计配置（config chan.intraday_volume_shadow）。
+
+    默认 min_ratio=1.0 与日线端 ``holdings.check_hold`` 的「上涨放量（量比≥1.0）」
+    同一口径；require_up_bar=True 要求确认根为阳线。**只用于留档统计**，
+    不参与 ``min30_entry_check`` 判定、不影响建单。
+    """
+    try:
+        from core.config import load_config
+        raw = ((load_config() or {}).get("chan") or {}).get("intraday_volume_shadow") or {}
+        return {"enabled": bool(raw.get("enabled", True)),
+                "min_ratio": float(raw.get("min_ratio", 1.0)),
+                "require_up_bar": bool(raw.get("require_up_bar", True))}
+    except Exception:  # noqa: BLE001
+        return {"enabled": True, "min_ratio": 1.0, "require_up_bar": True}
 
 
 _PORTFOLIO_RUNNER = """\

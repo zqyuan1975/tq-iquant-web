@@ -144,6 +144,22 @@ def _append_note(r, msg: str) -> None:
 #: 真单守护允许动柜台的时段（09:25-11:35 / 12:55-15:05）；其余时间只留备注。
 _SESSION_WINDOWS = (((9, 25), (11, 35)), ((12, 55), (15, 5)))
 
+#: v1.2 买入窗口收口时刻（14:50）与收盘冻结时刻（15:00 之后、会话外）
+_WINDOW_CLOSE = (14, 50)
+_FREEZE_AFTER = (15, 0)
+
+#: 窗口收口状态（调度脉搏/监控页读它，说明「现在是否还有跨窗口单」）
+_WINDOW_STATE: Dict[str, Any] = {
+    "day": None, "at": None, "state": "open",
+    "n_canceled": 0, "n_frozen": 0, "n_closed_inflight": 0,
+    "canceled": [], "frozen": [], "closed_inflight": [],
+}
+
+
+def window_state() -> Dict[str, Any]:
+    """只读：14:50 窗口收口的最近一轮状态（供调度脉搏展示）。"""
+    return dict(_WINDOW_STATE)
+
 
 def in_live_session(now: Optional[datetime] = None) -> bool:
     """真单守护现在能否核对柜台（交易日 + 交易时段）。
@@ -157,6 +173,123 @@ def in_live_session(now: Optional[datetime] = None) -> bool:
         return False
     hm = (sh.hour, sh.minute)
     return any(lo <= hm < hi for lo, hi in _SESSION_WINDOWS)
+
+
+def _audit(db, r, action: str, reason: str, detail: Optional[Dict[str, Any]] = None) -> None:
+    """窗口收口/不可成交类留痕（与业务变更同事务提交；失败不阻断守护）。"""
+    try:
+        from . import chan_audit
+        chan_audit.record(
+            db, action=action, target_type=chan_audit.TARGET_SHEET, target_id=int(r.id),
+            label=f"{r.code} {r.signal_name} {r.signal_type}",
+            operator="chan_order_worker", reason=reason, detail=detail)
+    except Exception:  # noqa: BLE001  审计失败不得影响状态收口
+        logger.warning("chan worker 审计写入失败 sheet#%s action=%s", getattr(r, "id", "?"), action)
+
+
+def _tradability_of(r) -> Dict[str, Any]:
+    """当日可成交性（停牌/一字涨跌停）；读缓存失败一律按「未判定」放行到其它闸。"""
+    try:
+        from .chan_data_service import tradability
+        return tradability(str(r.code), str(r.trade_date), getattr(r, "name", None))
+    except Exception:  # noqa: BLE001
+        return {"known": False, "tradable": True, "kind": "unknown", "reason": ""}
+
+
+def sweep_buy_window(db, now: Optional[datetime] = None) -> Dict[str, Any]:
+    """14:50 窗口收口 + 收盘冻结 + 当日不可成交标记（幂等，每轮守护都跑）。
+
+    口径（2026-12-01 用户指定，安全优先）：
+      - 14:50 起：当日 OPEN/ADD 的 **draft/approved → canceled**（还没出过门，
+        作废零风险），note/审计写「未提交买单作废，需次日重评」；
+      - 14:50 起：仍在途（submitted）的买单 → 在 snapshot 打 ``window_closed``
+        标记 + note，**不再追价**（柜台事实照旧回填/超时撤单，不漏成交）；
+      - 收盘后（15:00 之后且已不在交易时段）：仍在途的买单 → 状态 ``frozen``
+        （「窗口外待次日处理」），不再自动动作，留给人工次日核对；
+      - 当日停牌 / 一字涨跌停：在 snapshot 打 ``not_tradable`` 标记，追价分支
+        据此收敛 canceled（不进追价循环），原因写 note/审计。
+    """
+    from core.models import ChanOrderSheet
+    from .chan_scheduler import _is_trading_day, _now as _chan_now
+
+    now = now or _chan_now()
+    day = now.date()
+    hm = (now.hour, now.minute)
+    out: Dict[str, Any] = {"day": str(day), "at": now.isoformat(timespec="seconds"),
+                           "state": "open", "n_canceled": 0, "n_frozen": 0,
+                           "n_closed_inflight": 0, "canceled": [], "frozen": [],
+                           "closed_inflight": []}
+    try:
+        trading = _is_trading_day(day)
+    except Exception:  # noqa: BLE001
+        trading = False
+    if not trading or hm < _WINDOW_CLOSE:
+        _WINDOW_STATE.update(out)
+        return out
+    out["state"] = "closed"
+    rows = (db.query(ChanOrderSheet)
+            .filter(ChanOrderSheet.trade_date == day)
+            .filter(ChanOrderSheet.signal_type.in_(("OPEN", "ADD"))).all())
+    closing = now >= now.replace(hour=15, minute=0, second=0, microsecond=0)
+    session = in_live_session(now)
+    for r in rows:
+        st = str(r.status or "")
+        try:
+            snap = json.loads(r.snapshot) if r.snapshot else {}
+        except (ValueError, TypeError):
+            snap = {}
+        if st in ("draft", "approved"):
+            if _transition(db, r, "canceled"):
+                _append_note(r, "14:50 买入窗口收口：未提交的买单作废（未挂单、无柜台影响），"
+                                "需次日重评（不自动顺延）")
+                _audit(db, r, "buy_window_cancel",
+                       "14:50 窗口收口：未提交买单作废", {"status": st})
+                db.commit()
+                out["canceled"].append(r.id)
+            continue
+        if st != "submitted":
+            continue
+        changed = False
+        if not snap.get("window_closed"):
+            snap["window_closed"] = True
+            r.snapshot = json.dumps(snap, ensure_ascii=False)
+            _append_note(r, "14:50 买入窗口收口：在途买单不再追价；收盘后冻结为"
+                            "「窗口外待次日处理」，柜台委托次日人工核对")
+            _audit(db, r, "buy_window_freeze",
+                   "14:50 窗口收口：在途买单停止追价", {"phase": "closed"})
+            changed = True
+            out["closed_inflight"].append(r.id)
+        trad = _tradability_of(r)
+        if trad.get("known") and not trad.get("tradable"):
+            if snap.get("not_tradable") != trad.get("reason"):
+                snap["not_tradable"] = trad.get("reason")
+                r.snapshot = json.dumps(snap, ensure_ascii=False)
+                _append_note(r, "当日不可成交：%s" % (trad.get("reason") or trad.get("kind")))
+                _audit(db, r, "tradability_block",
+                       "当日不可成交：%s" % (trad.get("reason") or ""),
+                       {"kind": trad.get("kind")})
+                changed = True
+        elif snap.get("not_tradable"):
+            snap.pop("not_tradable", None)
+            r.snapshot = json.dumps(snap, ensure_ascii=False)
+            changed = True
+        if changed:
+            db.commit()
+        if closing and not session and not snap.get("window_closed_frozen"):
+            if _transition(db, r, "frozen"):
+                snap["window_closed_frozen"] = True
+                r.snapshot = json.dumps(snap, ensure_ascii=False)
+                _append_note(r, "收盘仍为在途：冻结为「窗口外待次日处理」"
+                                "（不再追价、不自动顺延），次日开盘人工核对柜台委托")
+                _audit(db, r, "buy_window_freeze",
+                       "收盘冻结：窗口外待次日处理", {"phase": "frozen"})
+                db.commit()
+                out["frozen"].append(r.id)
+    out["n_canceled"] = len(out["canceled"])
+    out["n_frozen"] = len(out["frozen"])
+    out["n_closed_inflight"] = len(out["closed_inflight"])
+    _WINDOW_STATE.update(out)
+    return out
 
 
 def _place(dispatcher, order: OrderEvent, limit: bool):
@@ -285,6 +418,28 @@ def _requote_or_cancel(db, r, dispatcher, snap: Dict[str, Any],
     """零成交 + 撤单收敛：追价重下（±1 tick、次数上限）或收敛 canceled。"""
     from core.models import ChanOrderSheet
 
+    is_buy = str(r.signal_type or "").upper() in ("OPEN", "ADD")
+
+    # 14:50 窗口收口（sweep_buy_window 打的标记）：禁止跨窗口继续追价。
+    if is_buy and snap.get("window_closed"):
+        if _transition(db, r, "canceled"):
+            _append_note(r, "14:50 买入窗口收口：不再追价，收敛 canceled（需次日重评）")
+            _audit(db, r, "buy_window_cancel", "窗口外追价被拒：收敛 canceled")
+            db.commit()
+            return "canceled_window_closed"
+        return "waiting"
+
+    # 当日不可成交（停牌 / 一字涨跌停）：不进追价循环，收敛并留原因。
+    if snap.get("not_tradable"):
+        if _transition(db, r, "canceled"):
+            _append_note(r, "当日不可成交（%s）：不进追价循环，收敛 canceled，"
+                            "次日重评（不重复报单）" % snap.get("not_tradable"))
+            _audit(db, r, "tradability_block",
+                   "当日不可成交：不追价，收敛 canceled")
+            db.commit()
+            return "canceled_untradable"
+        return "waiting"
+
     attempts = int(r.requote_attempts or 0)
     max_attempts = requote_max_attempts()
     if attempts >= max_attempts:
@@ -312,7 +467,6 @@ def _requote_or_cancel(db, r, dispatcher, snap: Dict[str, Any],
 
     code6 = str(r.code)[:6]
     tick = float(tick_size(code6))
-    is_buy = str(r.signal_type or "").upper() in ("OPEN", "ADD")
     new_px = round(px0 + (tick if is_buy else -tick), 3)
     order = OrderEvent(
         strategy_id=900001, portfolio_id=0, stock_code=str(r.code),
@@ -354,6 +508,12 @@ def _cycle() -> int:
 
     db = SessionLocal()
     try:
+        # 14:50 窗口收口 / 收盘冻结 / 当日不可成交标记（幂等；只改本线 DB 状态）
+        try:
+            sweep_buy_window(db)
+        except Exception:  # noqa: BLE001  收口失败不得阻断在途单守护
+            db.rollback()
+            logger.exception("chan worker 窗口收口异常")
         sheets = (db.query(ChanOrderSheet)
                   .filter(ChanOrderSheet.status == "submitted").all())
         for r in sheets:

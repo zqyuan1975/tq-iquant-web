@@ -1076,7 +1076,19 @@ void renderedMarkdown
 .md-table-fold .md-table-wrap {
   margin: 0; border: 0; border-radius: 0; max-height: 420px; overflow-y: auto;
 }
-.md-table-fold .md-table-wrap table th { position: sticky; top: 0; z-index: 1; }
+/* 吸顶表头（威科夫评分 / 均线评分 / 单项达标观察等长表，口径统一）：
+   1) 必须实底——.guide-md th 的 --hover-bg 是半透明，滚动中的正文行会从表头背后透上来，
+      看起来像表头被正文压掉一半；
+   2) 层级必须高于内容行——正文行不定位，sticky 表头给 z-index 才稳定压在内容之上；
+   3) border-collapse 下 sticky 单元格的 border 会随内容一起滚走（露缝/重影），
+      改用内阴影补一条细分隔线，底边 border 透明避免双线。 */
+.review-body .guide-md .md-table-wrap table thead th {
+  position: sticky; top: 0; z-index: 3;
+  background-color: var(--card-bg);
+  background-image: linear-gradient(var(--hover-bg), var(--hover-bg));
+  border-bottom-color: transparent;
+  box-shadow: inset 0 -1px 0 var(--line);
+}
 .guide-md table { width: 100%; min-width: 560px; border-collapse: collapse; font-size: 13px; }
 .guide-md th, .guide-md td {
   padding: 8px 12px; border-bottom: 1px solid var(--line); border-right: 1px solid var(--line);

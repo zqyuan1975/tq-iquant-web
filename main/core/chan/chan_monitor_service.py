@@ -130,6 +130,8 @@ def _pulse_block(sched: Dict[str, Any]) -> Dict[str, Any]:
         "last_error": (errors[-1] if errors else None),
         "n_errors": len(errors),
         "pending_buy_retry": pending,
+        # 14:50 窗口收口：未提交作废数 / 在途停追价数 / 收盘冻结数（原样透传）
+        "buy_window": sched.get("buy_window"),
         "state": state,
         "scheduler_running": sched.get("running"),
         "auto_trade_enabled": sched.get("auto_trade_enabled"),

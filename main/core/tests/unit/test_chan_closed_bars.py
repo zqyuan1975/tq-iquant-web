@@ -303,7 +303,7 @@ def test_forming_alert_no_sheet_and_throttled(monkeypatch, db):
     from core.models import ChanOrderSheet
     _seed_filled_buy(db)
     monkeypatch.setattr(hs, "run_holdings",
-                        lambda positions, asof=None: {"rows": [_forming_row()]})
+                        lambda positions, asof=None, **kw: {"rows": [_forming_row()]})
     out = hs.auto_take_profit_sheets(db, asof="2026-11-30")
     assert out["created"] == [] and out["skipped"] == []
     assert len(out["forming_alerts"]) == 1
@@ -315,7 +315,7 @@ def test_forming_alert_no_sheet_and_throttled(monkeypatch, db):
     assert out2["created"] == [] and out2["forming_alerts"] == []
 
     monkeypatch.setattr(hs, "run_holdings",
-                        lambda positions, asof=None: {
+                        lambda positions, asof=None, **kw: {
                             "rows": [_forming_row("止盈-partial")]})
     out3 = hs.auto_take_profit_sheets(db, asof="2026-11-30")
     assert len(out3["forming_alerts"]) == 1 and out3["created"] == []
@@ -335,7 +335,7 @@ def test_scheduler_forming_alert_in_buy_window_no_order(monkeypatch, db_factory)
     monkeypatch.setattr("core.chan.chan_data_service.refresh",
                         lambda codes=None, count=15, full=False: {"ok": True})
     monkeypatch.setattr(hs, "run_holdings",
-                        lambda positions, asof=None: {"rows": [_forming_row()]})
+                        lambda positions, asof=None, **kw: {"rows": [_forming_row()]})
     sched.state["forming_alerts"] = []
     sched.set_auto_trade(True)
     try:
@@ -370,7 +370,7 @@ def test_scheduler_close_boundary_creates_sheet(monkeypatch, db_factory):
     monkeypatch.setattr("core.chan.chan_data_service.refresh",
                         lambda codes=None, count=15, full=False: {"ok": True})
     monkeypatch.setattr(hs, "run_holdings",
-                        lambda positions, asof=None: {"rows": [_closed_stop_row()]})
+                        lambda positions, asof=None, **kw: {"rows": [_closed_stop_row()]})
     monkeypatch.setattr("core.chan.chan_execution_service.create_sheet",
                         lambda db, payload: {
                             "id": 101, "status": "draft",

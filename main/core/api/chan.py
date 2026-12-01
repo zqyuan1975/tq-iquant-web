@@ -310,6 +310,24 @@ def sheet_delete(sheet_id: int, operator: str = Query(default=""),
                result.get("detail"))
 
 
+@router.post("/sheet/{sheet_id}/void")
+def sheet_void(sheet_id: int, payload: Dict[str, Any] = Body(default={}),
+               db=Depends(_db)):
+    """作废已批准（approved、未提交、无 order_ref）的命令单：approved → canceled。
+
+    作废后按 canceled 规则可删；已提交/已成交仍只能隐藏（不放开）。
+    """
+    result = execution.void_sheet(
+        sheet_id, db,
+        operator=str(payload.get("operator") or ""),
+        reason=str(payload.get("reason") or ""),
+    )
+    if result.get("ok"):
+        return ok(result)
+    return err(int(result.get("code") or 500), result.get("error") or "作废失败",
+               result.get("detail"))
+
+
 @router.post("/sheet/{sheet_id}/hide")
 def sheet_hide(sheet_id: int, payload: Dict[str, Any] = Body(default={}),
                db=Depends(_db)):

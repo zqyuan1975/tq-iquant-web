@@ -18,6 +18,11 @@ from sqlalchemy.orm import sessionmaker
 
 VENDOR_CODES = ["000333"]   # 美的集团：2026-11-27 缓存中出现「类二买+SOS」信号
 
+#: 依赖真实行情缓存（main/data/chan 下由通达信下载落盘的数据）与 vendored 判据：
+#: 缓存缺失/被后台任务重写时结论会变。默认不收集（`-m 'not external'`），
+#: 需要时 `pytest -m external core/tests/unit/test_chan_e2e_sample.py`。
+pytestmark = pytest.mark.external
+
 
 @pytest.fixture(autouse=True)
 def _bypass_three_step_gate(monkeypatch):
@@ -156,9 +161,20 @@ def test_layer3_manual_approval(db):
 
 # ---------------- 第 4 层：风控真实拦截（窗口外执行必被拦） ----------------
 
-def test_layer4_execute_blocked_outside_buy_window(db):
+def test_layer4_execute_blocked_outside_buy_window(db, monkeypatch):
     sheet = test_layer3_manual_approval(db)
     from core.chan.chan_execution_service import execute_sheet
+    from core.models import ChanOrderSheet
+
+    # 时钟桩：执行时刻的买入时段闸读的是墙钟（core.engine.live.timing.now_shanghai）。
+    # 不桩住的话，本机恰好在 14:30–14:50 买入窗口内跑这条「窗口外必被拦」的用例会
+    # 随跑的时间点漂移（2026-12-01 14:4x 实测：闸放行、直接走到建连，报
+    # 「窗口外执行不得创建任何柜台通道」）。这里固定成同交易日的 10:00。
+    row = db.get(ChanOrderSheet, sheet["id"])
+    frozen = datetime.strptime(str(row.trade_date), "%Y-%m-%d").replace(
+        hour=10, minute=0, second=0, microsecond=0)
+    from core.engine.live import timing as live_timing
+    monkeypatch.setattr(live_timing, "now_shanghai", lambda: frozen)
 
     calls = []
 
@@ -174,9 +190,9 @@ def test_layer4_execute_blocked_outside_buy_window(db):
     finally:
         exec_svc.make_dispatcher = orig
     assert result["ok"] is False
-    # 买入时段铁律真实生效（当前为非交易时段，14:30-14:50 之外）
+    # 买入时段铁律真实生效（桩住的下单时刻 10:00 在 14:30-14:50 之外）
     assert "时段" in result["error"], result
-    from core.models import ChanOrderSheet
+    assert calls == []  # 闸在闸门处就拦住，绝不建连
     assert db.get(ChanOrderSheet, sheet["id"]).status == "approved"
 
 

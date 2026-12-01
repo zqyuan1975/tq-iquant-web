@@ -42,7 +42,8 @@ def test_chan_routes_registered():
     assert "/api/chan/sheet/{sheet_id}/execute" in paths
     # + DELETE /backtest/{run_id}、DELETE /sheet/{sheet_id}、POST /sheet/{sheet_id}/hide
     # + 持仓对账 GET /reconcile、POST /reconcile/run、POST /reconcile/fix
-    assert len(paths) == 39
+    # + POST /sheet/{sheet_id}/void（approved 作废出口，2026-12-01）
+    assert len(paths) == 40
     assert "/api/chan/backtest/{run_id}" in paths
     assert "/api/chan/sheet/{sheet_id}" in paths
     assert "/api/chan/sheet/{sheet_id}/hide" in paths
@@ -556,6 +557,62 @@ def test_sheet_approved_in_flight_cannot_delete_or_hide(chan_db):
     assert out["ok"] is False and out["code"] == 409 and "在途" in out["error"]
     hid = set_sheet_hidden(r.id, chan_db, True)
     assert hid["ok"] is False and hid["code"] == 409 and "在途" in hid["error"]
+
+
+def test_sheet_void_approved_then_deletable(chan_db):
+    """approved（未提交、无 order_ref）→ 作废为 canceled → 可按 canceled 规则删除。"""
+    from core.chan.chan_execution_service import delete_sheet, void_sheet
+    from core.models import ChanAuditLog, ChanOrderSheet
+
+    r = _mk_sheet(chan_db, status="approved")
+    out = void_sheet(r.id, chan_db, operator="tester", reason="重复建单")
+    assert out["ok"] is True and out["status"] == "canceled"
+    row = chan_db.get(ChanOrderSheet, r.id)
+    assert row.status == "canceled"
+    assert "重复建单" in (row.note or "") and "approved→canceled" in (row.note or "")
+    audit = chan_db.query(ChanAuditLog).filter(
+        ChanAuditLog.action == "sheet_void").one()
+    assert audit.operator == "tester" and "重复建单" in (audit.reason or "")
+    # 作废后按 canceled 规则可删（死行出口闭环）
+    deleted = delete_sheet(r.id, chan_db, operator="tester", reason="清理")
+    assert deleted["ok"] is True
+    assert chan_db.get(ChanOrderSheet, r.id) is None
+
+
+def test_sheet_void_rejects_other_status_and_broker_traces(chan_db):
+    """已提交/已成交/草稿一律不作废；approved 但已有柜台痕迹同样拒绝。"""
+    from core.chan.chan_execution_service import void_sheet
+    from core.models import ChanOrderSheet
+
+    for status in ("submitted", "filled", "draft", "canceled"):
+        r = _mk_sheet(chan_db, status=status)
+        out = void_sheet(r.id, chan_db, operator="tester", reason="作废")
+        assert out["ok"] is False and out["code"] == 409
+        assert chan_db.get(ChanOrderSheet, r.id).status == status
+
+    r = _mk_sheet(chan_db, status="approved")
+    r.order_ref = "TQ0001"
+    chan_db.commit()
+    out = void_sheet(r.id, chan_db, operator="tester", reason="作废")
+    assert out["ok"] is False and "柜台痕迹" in out["error"]
+    assert chan_db.get(ChanOrderSheet, r.id).status == "approved"
+
+
+def test_sheet_void_validates_operator_and_reason(chan_db):
+    """操作人 2–20 字、作废原因 2–200 字（与阻断页同口径）。"""
+    from core.chan.chan_execution_service import void_sheet
+    from core.models import ChanOrderSheet
+
+    r = _mk_sheet(chan_db, status="approved")
+    assert "操作人需 2–20 字" in void_sheet(
+        r.id, chan_db, operator="a", reason="作废")["error"]
+    assert "作废原因需 2–200 字" in void_sheet(
+        r.id, chan_db, operator="tester", reason="x")["error"]
+    assert "操作人需 2–20 字" in void_sheet(
+        r.id, chan_db, operator="x" * 21, reason="作废")["error"]
+    assert "作废原因需 2–200 字" in void_sheet(
+        r.id, chan_db, operator="tester", reason="x" * 201)["error"]
+    assert chan_db.get(ChanOrderSheet, r.id).status == "approved"
 
 
 def test_sheet_hide_archive_filters_default_list(chan_db):

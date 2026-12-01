@@ -110,6 +110,12 @@ def test_funnel_counts(db, monkeypatch):
 def test_data_block_flags_stale_codes(db, monkeypatch):
     from core.chan import chan_monitor_service as mon
     from core.chan import chan_scheduler as sched
+    # 时钟桩：滞后判定拿 `_now()` 与 bar_end 比（STALE_MINUTES=35）。不桩住的话，
+    # 本机在 14:30 之后超过 35 分钟跑这条用例时，`fresh`（14:30 那根）自己就被判
+    # 成 stale，断言随跑的时间点漂移（2026-12-01 15:2x 实测多出 000333）。
+    today = date.today()
+    monkeypatch.setattr(mon, "_now", lambda: datetime(
+        today.year, today.month, today.day, 14, 32))
     monkeypatch.setattr(sched, "status", lambda: {
         "running": True, "auto_trade_enabled": False, "next_bar_close": None,
         "pending_buy_retry": None,
@@ -118,6 +124,9 @@ def test_data_block_flags_stale_codes(db, monkeypatch):
                   "errors": [], "auto_errors": []}})
     fresh = _bar("000333")
     old = _bar("600011", day=(date.today() - timedelta(days=1)).isoformat())
+    # 自选集合钉死两只：_watched_codes 会并上缓存/持仓里的代码，跨用例顺序不同
+    # 时会多出别的票，让 stale 断言随环境漂移（2026-12-01 全量回归实测）。
+    monkeypatch.setattr(mon, "_watched_codes", lambda hints: ["000333", "600011"])
     monkeypatch.setattr(mon, "_last_min30_bar",
                         lambda code: fresh if code == "000333" else old)
     out = mon.snapshot(db)

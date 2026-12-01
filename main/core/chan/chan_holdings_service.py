@@ -122,7 +122,8 @@ def _persist_stop_lines(rows: List[Dict[str, Any]],
 
 
 def run_holdings_stateful(positions: List[Dict[str, Any]],
-                          asof: Optional[str] = None) -> Dict[str, Any]:
+                          asof: Optional[str] = None,
+                          expected_bar: Optional[str] = None) -> Dict[str, Any]:
     """带移动止盈线台账的持仓判定：先注入已落盘的线，再把新线落盘。
 
     vendored ``update_stop_line`` 只在「持有」分支算线，而线本身没有任何持久化：
@@ -148,7 +149,7 @@ def run_holdings_stateful(positions: List[Dict[str, Any]],
                 continue   # 旧持仓的线，不能套到新持仓上
             if float(saved.get("stop_line") or 0) > float(pos.get("stop_line") or 0):
                 pos["stop_line"] = float(saved["stop_line"])
-    result = run_holdings(positions, asof=asof)
+    result = run_holdings(positions, asof=asof, expected_bar=expected_bar)
     if tail:
         codes = {_code_of(p) for p in tail}
         _persist_stop_lines([r for r in (result.get("rows") or [])
@@ -250,14 +251,20 @@ def _positions_from_filled(db, asof: date) -> List[Dict[str, Any]]:
     return [p for p in by_code.values() if p["quantity"] > 0]
 
 
-def evaluate(db, asof: Optional[str] = None) -> Dict[str, Any]:
-    """评估独立线当前持仓的止盈止损信号（PIT 截断到 asof）。"""
+def evaluate(db, asof: Optional[str] = None,
+             expected_bar: Optional[str] = None) -> Dict[str, Any]:
+    """评估独立线当前持仓的止盈止损信号（PIT 截断到 asof）。
+
+    ``expected_bar``（"14:30" 等）透传到 vendored 判据：给定后要求逐票最后一根
+    已收线根就是本边界根，否则该票返回 ``stale`` 行、**不下结论**（与买入侧
+    14:30 判定的收线根新鲜度闸对称）。
+    """
     day = _as_date(asof) if asof else date.today()
     positions = _positions_from_filled(db, day)
     if not positions:
         return {"asof": str(day), "rows": [], "market_drop": None,
                 "note": "独立线无已成交持仓；执行回执（submitted→filled）后出现"}
-    result = run_holdings_stateful(positions, asof=str(day))
+    result = run_holdings_stateful(positions, asof=str(day), expected_bar=expected_bar)
     return {
         "asof": str(day),
         "rows": result.get("rows") or [],
@@ -290,7 +297,8 @@ def _lot_floor(n: int) -> int:
 
 
 def auto_take_profit_sheets(db, asof: Optional[str] = None,
-                            now_iso: Optional[str] = None) -> Dict[str, Any]:
+                            now_iso: Optional[str] = None,
+                            expected_bar: Optional[str] = None) -> Dict[str, Any]:
     """持仓期分批止盈自动化：监控输出止盈/止损动作 → 自动生成对应份额的
     SELL 命令单（走同一确认/执行链，require_manual_approval 人工闸保留）。
 
@@ -317,7 +325,7 @@ def auto_take_profit_sheets(db, asof: Optional[str] = None,
     if not positions:
         return {"ok": True, "asof": str(day), "created": [], "checked": 0,
                 "forming_alerts": []}
-    result = run_holdings_stateful(positions, asof=str(day))
+    result = run_holdings_stateful(positions, asof=str(day), expected_bar=expected_bar)
     rows = result.get("rows") or []
     tp = D._cfg.get("take_profit") or {}
     f1 = float(tp.get("first_fraction") or 0.5)
@@ -344,6 +352,13 @@ def auto_take_profit_sheets(db, asof: Optional[str] = None,
             })
             logger.warning("缠论持仓成型根告警（未执行）%s %s：%s",
                            code, level, row.get("detail"))
+            continue
+        if row.get("stale"):
+            # 收线根新鲜度闸：本轮缓存里该票最后一根不是本边界根 → 不下结论、
+            # 不建单（原因写进 skipped，页面可见），等下一个 30 分钟边界重判。
+            skipped.append({"code": code, "stale": True,
+                            "reason": str(row.get("detail") or "收线根未就绪（stale）"),
+                            "plan": "跳过（不下结论）"})
             continue
         if net < 100:
             continue
@@ -398,6 +413,7 @@ def auto_take_profit_sheets(db, asof: Optional[str] = None,
                         "quantity": qty, "status": sheet["status"]})
     return {"ok": True, "asof": str(day), "checked": len(rows),
             "created": created, "skipped": skipped,
+            "stale": [str(r.get("code") or "").zfill(6) for r in rows if r.get("stale")],
             "forming_alerts": forming_alerts}
 
 

@@ -29,7 +29,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from core.config import load_config
 
-from .chan_engine_runner import run_intraday
+from .chan_engine_runner import run_intraday, volume_shadow_cfg
 from .chan_review_service import run_signals as _run_signals
 
 logger = logging.getLogger("core.chan.chan_scheduler")
@@ -65,6 +65,7 @@ state: Dict[str, Any] = {
     "sheets_created": [],      # [{sheet_id, code, signal_name, quantity}]
     "tp_created": [],
     "forming_alerts": [],      # 成型根告警（只提醒不执行；同标的同档次当日节流）
+    "volume_shadow": [],       # 30 分钟量能影子统计（只留档，绝不参与判定）
     "auto_executed": [],       # 自动交易开关：已自动批准并提交的命令单
     "auto_errors": [],         # 自动交易开关：批准/执行失败明细
     "errors": [],
@@ -213,6 +214,7 @@ def _reset_day_if_needed(now: datetime) -> None:
         state["sheets_created"] = []
         state["tp_created"] = []
         state["forming_alerts"] = []
+        state["volume_shadow"] = []
         state["auto_executed"] = []
         state["auto_errors"] = []
         state["errors"] = []
@@ -296,6 +298,63 @@ def _has_open_sheet_today(db, code: str, day) -> bool:
     return row is not None
 
 
+def _tradability(code: str, day: str, name=None) -> Dict[str, Any]:
+    """当日可成交性（停牌/一字涨跌停）；读缓存失败按「未判定」放行到既有闸。"""
+    try:
+        from core.chan.chan_data_service import tradability
+        return tradability(code, day, name)
+    except Exception:  # noqa: BLE001
+        return {"known": False, "tradable": True, "kind": "unknown", "reason": ""}
+
+
+def _next_trading_day(day) -> Any:
+    """下一个交易日（跳过周末与内置休市；最多前探 15 天）。"""
+    from datetime import timedelta
+    d = day + timedelta(days=1)
+    for _ in range(15):
+        if _is_trading_day(d):
+            return d
+        d += timedelta(days=1)
+    return day + timedelta(days=1)
+
+
+def _defer_sheets_to_next_day(db, created: List[dict], reason: str) -> List[dict]:
+    """15:00 收盘边界新建的单：改 trade_date 到次日开盘处理，避免变成废单。
+
+    只动还没出过门的 draft/approved；已提交/已成交的性质不同（另由守护处理）。
+    状态保持 draft（次日开盘人工确认或自动交易再执行），note + 审计写清原因。
+    """
+    from core.models import ChanOrderSheet
+    from core.chan import chan_audit
+    deferred: List[dict] = []
+    for item in created or []:
+        sid = item.get("sheet_id")
+        if not sid:
+            continue
+        row = db.get(ChanOrderSheet, int(sid))
+        if row is None or str(row.status) not in ("draft", "approved"):
+            continue
+        before = str(row.trade_date)
+        nxt = _next_trading_day(row.trade_date)
+        row.trade_date = nxt
+        note = f"{reason}（trade_date {before} → {nxt}，次日开盘处理）"
+        row.note = f"{note}｜{row.note}" if row.note else note
+        try:
+            chan_audit.record(
+                db, action=chan_audit.ACTION_DEFER_NEXT_DAY,
+                target_type=chan_audit.TARGET_SHEET, target_id=int(row.id),
+                label=f"{row.code} {row.signal_name} {row.signal_type}",
+                operator="chan_scheduler", reason=note,
+                detail={"from": before, "to": str(nxt)})
+        except Exception:  # noqa: BLE001  审计失败不影响顺延
+            logger.warning("15:00 顺延审计写入失败 sheet#%s", row.id)
+        deferred.append({"sheet_id": row.id, "code": row.code,
+                         "signal_name": row.signal_name, "trade_date": str(nxt)})
+    if deferred:
+        db.commit()
+    return deferred
+
+
 def auto_build_sheets(db, triggered: List[Dict[str, Any]], now: datetime) -> List[dict]:
     """14:30 bar：触发候选自动生成 OPEN 命令单（draft，待人工确认/执行）。"""
     from core.chan.chan_execution_service import create_sheet
@@ -332,6 +391,30 @@ def auto_build_sheets(db, triggered: List[Dict[str, Any]], now: datetime) -> Lis
         if "error" in sheet:
             state["errors"].append({"boundary": "14:30", "code": code,
                                     "error": sheet["error"]})
+            continue
+        # 当日不可成交（停牌 / 一字涨跌停）：建单即置 rejected 并写原因，
+        # 不进自动执行/追价循环（否则会挂在板上或被柜台拒，留下误导性失败记录）。
+        trad = _tradability(code, day, t.get("name"))
+        if trad.get("known") and not trad.get("tradable"):
+            row = db.get(ChanOrderSheet, int(sheet["id"]))
+            msg = "当日不可成交：%s（建单即拒，不进追价循环，次日重评）" % (
+                trad.get("reason") or trad.get("kind"))
+            if row is not None:
+                row.status = "rejected"
+                row.note = f"{msg}｜{row.note}" if row.note else msg
+                try:
+                    from core.chan import chan_audit
+                    chan_audit.record(
+                        db, action=chan_audit.ACTION_TRADABILITY_BLOCK,
+                        target_type=chan_audit.TARGET_SHEET, target_id=int(row.id),
+                        label=f"{row.code} {row.signal_name} {row.signal_type}",
+                        operator="chan_scheduler", reason=msg,
+                        detail={"kind": trad.get("kind")})
+                except Exception:  # noqa: BLE001
+                    logger.warning("不可成交审计写入失败 code=%s", code)
+                db.commit()
+            state["auto_errors"].append({"boundary": "14:30", "code": code, "error": msg})
+            state["errors"].append({"boundary": "14:30", "code": code, "error": msg})
             continue
         created.append({"sheet_id": sheet["id"], "code": code,
                         "signal_name": sheet["signal_name"],
@@ -381,13 +464,28 @@ def run_boundary(now: Optional[datetime] = None,
     # b) 持仓期分批止盈自动化（生成 draft SELL 单，人工确认/执行）
     db = session_factory()
     try:
-        tp = auto_take_profit_sheets(db, asof=day)
+        # 持仓侧收线根新鲜度闸：要求该票最后一根已收线根就是本边界的根，
+        # 否则逐票 stale、不下结论（与买入侧 expected_bar 对称）。
+        tp = auto_take_profit_sheets(db, asof=day, expected_bar=boundary)
         out["tp"] = {"created": tp.get("created") or [], "checked": tp.get("checked"),
-                     "forming_alerts": tp.get("forming_alerts") or []}
+                     "forming_alerts": tp.get("forming_alerts") or [],
+                     "stale": tp.get("stale") or [],
+                     "skipped": tp.get("skipped") or []}
+        if tp.get("stale"):
+            out["tp_stale"] = tp.get("stale")
+            _error_once({"boundary": boundary,
+                         "error": "持仓判定收线根未就绪（stale）：%s，本轮不下结论"
+                                  % "、".join(tp.get("stale") or [])})
         if tp.get("created"):
             state["tp_created"].extend(tp["created"])
-            # 自动交易开关：卖单不受买入时段限制，生成即可自动批准+执行
-            out["tp"]["auto"] = auto_execute_sheets(db, tp["created"], now)
+            if boundary == "15:00":
+                # 15:00 边界已收盘：当日不可能成交，直接顺延到次日开盘处理，
+                # 不自动执行（否则会生成一张当天必废的单）。
+                out["tp"]["deferred"] = _defer_sheets_to_next_day(
+                    db, tp["created"], "15:00 收盘边界建单：当日已不可成交")
+            else:
+                # 自动交易开关：卖单不受买入时段限制，生成即可自动批准+执行
+                out["tp"]["auto"] = auto_execute_sheets(db, tp["created"], now)
         if tp.get("forming_alerts"):
             # 成型根告警：只进状态/日志，永不进入 auto_execute_sheets（不建单不下单）
             state["forming_alerts"].extend(tp["forming_alerts"])
@@ -435,9 +533,14 @@ def run_boundary(now: Optional[datetime] = None,
                                   "本轮不判定，窗口内重试"})
         hit = [r for r in rows if r.get("entry_ok")
                and str(r.get("code") or "").zfill(6) not in blocked]
+        # 30 分钟量能影子统计（2026-12-01）：逐票把「若加量能条件是否通过」写入判定
+        # 记录（与 stale/底分型/金叉并列），仅留档——不参与 entry_ok、不建单、不下单。
+        _record_volume_shadow(rows, boundary)
         if hit:
             tri = {"boundary": boundary, "codes": [r["code"] for r in hit],
-                   "detail": {r["code"]: r.get("detail") for r in hit}}
+                   "detail": {r["code"]: _detail_with_shadow(r) for r in hit},
+                   "volume_shadow": {r["code"]: r.get("volume_shadow")
+                                     for r in hit if r.get("volume_shadow")}}
             state["triggers"].append(tri)
             out["triggers"] = hit
             by_code = {c["code"]: c for c in candidates}
@@ -454,6 +557,40 @@ def run_boundary(now: Optional[datetime] = None,
         state["boundaries_done"].append(boundary)
     state["last_run"] = now.isoformat(timespec="seconds")
     return out
+
+
+def _detail_with_shadow(row: Dict[str, Any]) -> str:
+    """判定依据文案 + 影子量能结论（只展示/留档，不参与判定）。"""
+    base = str(row.get("detail") or "")
+    sh = row.get("volume_shadow") or {}
+    if not sh.get("detail"):
+        return base
+    return f"{base}；{sh['detail']}" if base else str(sh["detail"])
+
+
+def _record_volume_shadow(rows: List[Dict[str, Any]], boundary: str) -> None:
+    """把本轮逐票影子量能结论并入当日留档（同 boundary+code 覆盖，幂等）。
+
+    只写 state/log，不返回、不参与任何判定或建单决策。
+    """
+    index = {(x.get("boundary"), x.get("code")): i
+             for i, x in enumerate(state.get("volume_shadow") or [])}
+    for r in rows or []:
+        sh = r.get("volume_shadow") or {}
+        code = str(r.get("code") or "").zfill(6)
+        if not sh or not code:
+            continue
+        item = {"boundary": boundary, "code": code, "name": r.get("name"),
+                "entry_ok": bool(r.get("entry_ok")),
+                "pass": bool(sh.get("pass")), "ratio": sh.get("ratio"),
+                "chg": sh.get("chg"), "threshold": sh.get("threshold"),
+                "detail": sh.get("detail")}
+        key = (boundary, code)
+        if key in index:
+            state["volume_shadow"][index[key]] = item
+        else:
+            index[key] = len(state["volume_shadow"])
+            state["volume_shadow"].append(item)
 
 
 def _error_once(entry: Dict[str, Any]) -> None:
@@ -572,6 +709,32 @@ def shutdown() -> None:
     _stop.set()
 
 
+def _buy_window_status(now: datetime) -> Dict[str, Any]:
+    """14:50 窗口收口的对外可见状态（数据源在 chan_order_worker.sweep_buy_window）。"""
+    try:
+        from .chan_order_worker import window_state
+        st = window_state() or {}
+    except Exception:  # noqa: BLE001  守护未启动也要能展示
+        st = {}
+    if st.get("state") == "closed":
+        state = "closed"
+    elif _in_buy_window(now):
+        state = "open"
+    else:
+        state = "outside"
+    return {
+        "window": "14:30-14:50", "state": state,
+        "state_text": {"open": "窗口内（可建单/执行）",
+                       "closed": "已收口（14:50 后不再建单/追价）",
+                       "outside": "窗口外"}.get(state, state),
+        "at": st.get("at"), "day": st.get("day"),
+        "n_canceled": st.get("n_canceled") or 0,
+        "n_frozen": st.get("n_frozen") or 0,
+        "n_closed_inflight": st.get("n_closed_inflight") or 0,
+        "rule": "14:50 起未提交买单作废、在途不再追价、收盘冻结为「窗口外待次日处理」",
+    }
+
+
 def status() -> Dict[str, Any]:
     now = _now()
     _reset_day_if_needed(now)
@@ -584,14 +747,17 @@ def status() -> Dict[str, Any]:
                    "holdings_closed_bar_only": bool(
                        _chan_cfg().get("holdings_closed_bar_only", True)),
                    "account_total_asset": account_total_asset(),
+                   "intraday_volume_shadow": volume_shadow_cfg(),
                    "bar_closes": [f"{h:02d}:{m:02d}" for h, m in BAR_CLOSES]},
         "today": {k: state.get(k) for k in
                   ("candidates", "candidates_error", "boundaries_done",
                    "triggers", "sheets_created", "tp_created", "forming_alerts",
                    "auto_executed", "auto_errors", "errors", "last_run",
-                   "blocked_candidates")},
+                   "blocked_candidates", "volume_shadow")},
         # 14:30 轮次是否还挂在窗口内重试（"YYYY-MM-DD|14:30"）；None=无待重试
         "pending_buy_retry": _pending_buy_key,
+        # 14:50 窗口收口可见状态（未提交作废 / 在途冻结 / 收盘冻结）
+        "buy_window": _buy_window_status(now),
         "next_bar_close": next(
             (f"{h:02d}:{m:02d}" for h, m in BAR_CLOSES
              if (now.hour, now.minute) < (h, m)),

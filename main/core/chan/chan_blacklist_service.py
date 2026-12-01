@@ -83,10 +83,30 @@ def _code(code: Any) -> str:
     return str(code or "").strip().zfill(6)
 
 
+def _normalize_code(code: Any) -> Optional[str]:
+    """把常见写法规范化成 6 位代码；无法识别返回 None。
+
+    接受：``000001`` / ``000001.SZ`` / ``000001.SH`` / ``sz000001`` / ``sh600000``
+    （大小写、前后缀、中间空格均可）。**不做 zfill 补位**：5 位补成 6 位会把
+    用户输错的代码当成合法代码。
+    """
+    raw = str(code or "").strip().upper().replace(" ", "")
+    if not raw:
+        return None
+    for suffix in (".SZ", ".SH", ".BJ", ".SS"):
+        if raw.endswith(suffix):
+            raw = raw[: -len(suffix)]
+            break
+    for prefix in ("SZ", "SH", "BJ"):
+        if raw.startswith(prefix):
+            raw = raw[len(prefix):]
+            break
+    return raw if (raw.isdigit() and len(raw) == 6) else None
+
+
 def _valid_code(code: Any) -> bool:
-    """原始输入必须是 6 位数字（防 5 位代码被 zfill 成合法 6 位）。"""
-    raw = str(code or "").strip()
-    return raw.isdigit() and len(raw) == 6
+    """原始输入可否规范化成 6 位代码（防 5 位代码被 zfill 成合法 6 位）。"""
+    return _normalize_code(code) is not None
 
 
 def _entry_status(entry: Dict[str, Any], day: str) -> str:
@@ -119,7 +139,21 @@ def active_map(day: Optional[str] = None) -> Dict[str, Dict[str, Any]]:
 
 
 def is_blocked(code: Any, day: Optional[str] = None) -> Optional[Dict[str, Any]]:
-    return active_map(day).get(_code(code))
+    code6 = _normalize_code(code)
+    if code6 is None:
+        return None
+    return active_map(day).get(code6)
+
+
+def _expires_at(entry: Dict[str, Any]) -> Optional[str]:
+    """到期日（today=当日收盘、date=指定日、forever=None 长期手动解除）。
+
+    与 ``until_date`` 同值，单独给一个语义明确的字段名，接口/页面都用它。
+    """
+    mode = str(entry.get("until_mode") or UNTIL_FOREVER)
+    if mode == UNTIL_FOREVER:
+        return None
+    return entry.get("until_date") or None
 
 
 def status(day: Optional[str] = None) -> Dict[str, Any]:
@@ -131,6 +165,7 @@ def status(day: Optional[str] = None) -> Dict[str, Any]:
             "code": _code(e.get("code")),
             "status": _entry_status(e, d),
             "until_text": _until_text(e),
+            "expires_at": _expires_at(e),
             "skipped_rounds": list(e.get("skipped_rounds") or []),
         })
     items.sort(key=lambda x: (x.get("status") != ST_ACTIVE,
@@ -164,13 +199,17 @@ def block(db, code: Any, reason: str, operator: str,
     """
     from core.models import ChanOrderSheet
 
-    code6 = _code(code)
-    if not _valid_code(code):
-        return {"ok": False, "error": "股票代码必须是 6 位数字"}
-    if not str(reason or "").strip():
-        return {"ok": False, "error": "必须填写利空原因"}
-    if not str(operator or "").strip():
-        return {"ok": False, "error": "必须填写操作人"}
+    code6 = _normalize_code(code)
+    if code6 is None:
+        return {"ok": False,
+                "error": "股票代码无法识别：请填 6 位数字，可带 .SZ/.SH"
+                         "（如 000001、000001.SZ、sh600000）"}
+    err = chan_audit.text_len_error(reason, "利空原因", 2, 200)
+    if err:
+        return {"ok": False, "error": err}
+    err = chan_audit.text_len_error(operator, "操作人", 2, 20)
+    if err:
+        return {"ok": False, "error": err}
     mode = str(until_mode or UNTIL_FOREVER).strip().lower()
     if mode not in (UNTIL_TODAY, UNTIL_DATE, UNTIL_FOREVER):
         return {"ok": False, "error": f"有效期类型非法：{until_mode}"}
@@ -259,6 +298,8 @@ def block(db, code: Any, reason: str, operator: str,
         operator=entry["operator"], reason=entry["reason"],
         detail={"code": code6, "until_mode": mode, "until_date": until,
                 "until_text": _until_text(entry), "at": now_iso,
+                "expires_at": until,
+                "operator": entry["operator"], "reason": entry["reason"],
                 "voided_sheet_ids": voided,
                 "canceled_sheet_ids": canceled,
                 "unable_cancel_sheet_ids": unable,
@@ -274,15 +315,25 @@ def block(db, code: Any, reason: str, operator: str,
                     "canceled_sheet_ids": canceled,
                     "unable_cancel_sheet_ids": unable})
     db.commit()
-    return {"ok": True, "entry": entry, "voided_sheet_ids": voided,
-            "canceled_sheet_ids": canceled, "unable_cancel_sheet_ids": unable}
+    return {"ok": True, "code": code6, "entry": entry,
+            "voided_sheet_ids": voided,
+            "canceled_sheet_ids": canceled,
+            "unable_cancel_sheet_ids": unable}
 
 
 def release(db, code: Any, operator: str, reason: str = "") -> Dict[str, Any]:
     """解除阻断（手动）。留痕：操作人/时间/原因/期间被跳过的轮次。"""
-    code6 = _code(code)
-    if not str(operator or "").strip():
-        return {"ok": False, "error": "必须填写操作人"}
+    code6 = _normalize_code(code)
+    if code6 is None:
+        return {"ok": False,
+                "error": "股票代码无法识别：请填 6 位数字，可带 .SZ/.SH"}
+    err = chan_audit.text_len_error(operator, "操作人", 2, 20)
+    if err:
+        return {"ok": False, "error": err}
+    if str(reason or "").strip():
+        err = chan_audit.text_len_error(reason, "原因", 2, 200)
+        if err:
+            return {"ok": False, "error": err}
     payload = _load()
     entry = None
     for e in payload.get("entries") or []:
@@ -302,11 +353,20 @@ def release(db, code: Any, operator: str, reason: str = "") -> Dict[str, Any]:
         label=f"{code6} {entry.get('name') or ''}".strip(),
         operator=entry["released_by"], reason=entry["release_reason"],
         detail={"code": code6, "until_text": _until_text(entry),
+                "until_mode": entry.get("until_mode"),
+                "until_date": entry.get("until_date"),
+                "expires_at": _expires_at(entry),
                 "blocked_at": entry.get("created_at"),
+                "blocked_by": entry.get("operator"),
+                "block_reason": entry.get("reason"),
                 "released_at": entry["released_at"],
+                "released_by": entry["released_by"],
+                "release_reason": entry["release_reason"],
+                "operator": entry["released_by"],
+                "reason": entry["release_reason"],
                 "skipped_rounds": list(entry.get("skipped_rounds") or [])})
     db.commit()
-    return {"ok": True, "entry": entry,
+    return {"ok": True, "code": code6, "entry": entry,
             "skipped_rounds": list(entry.get("skipped_rounds") or [])}
 
 
@@ -342,11 +402,18 @@ def liquidate(db, code: Any, operator: str, reason: str,
     from core.models import ChanOrderSheet
     from .chan_holdings_service import _positions_from_filled
 
-    code6 = _code(code)
+    code6 = _normalize_code(code)
+    if code6 is None:
+        return {"ok": False,
+                "error": "股票代码无法识别：请填 6 位数字，可带 .SZ/.SH"}
     if not confirm:
         return {"ok": False, "error": "清仓需要二次确认（confirm=true）"}
-    if not str(operator or "").strip() or not str(reason or "").strip():
-        return {"ok": False, "error": "清仓必须填写操作人与原因"}
+    err = chan_audit.text_len_error(operator, "操作人", 2, 20)
+    if err:
+        return {"ok": False, "error": err}
+    err = chan_audit.text_len_error(reason, "清仓原因", 2, 200)
+    if err:
+        return {"ok": False, "error": err}
     entry = is_blocked(code6)
     if entry is None:
         return {"ok": False, "error": f"{code6} 当前不在阻断名单，清仓走常规持仓处置"}

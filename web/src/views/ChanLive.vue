@@ -7,7 +7,7 @@ import ChanApprovalPanel from './ChanApprovalPanel.vue'
 import { useTable } from '../composables/useTable'
 import {
   getChanSheets, buildChanSheet, executeChanSheet, getChanHoldings, fillChanSheet,
-  deleteChanSheet, hideChanSheet,
+  deleteChanSheet, hideChanSheet, voidChanSheet,
   getChanDataHealth, refreshChanData, runChanIntraday,
   getChanScheduler, toggleChanScheduler, toggleChanAutoTrade,
   getChanEngineStatus, probeChanEngine, listChanAccounts, bindChanAccount,
@@ -420,12 +420,33 @@ async function loadBlacklist() {
   catch { blacklist.value = null }
 }
 
+// 阻断/清仓/作废的文本校验（与后端 chan_audit.text_len_error 同口径）：
+// 操作人 2–20 字、原因 2–200 字；返回 null 表示通过。
+function textLenError(value: string, label: string, lo: number, hi: number): string | null {
+  const n = (value || '').trim().length
+  if (n === 0) return `必须填写${label}`
+  if (n < lo || n > hi) return `${label}需 ${lo}–${hi} 字（当前 ${n} 字）`
+  return null
+}
+// 代码输入兼容 000001 / 000001.SZ / sh600000；这里只做前端提示，最终以后端回显为准
+function normalizeCodeRaw(raw: string): string | null {
+  let s = (raw || '').trim().toUpperCase().replace(/\s+/g, '')
+  s = s.replace(/\.(SZ|SH|BJ|SS)$/, '')
+  s = s.replace(/^(SZ|SH|BJ)/, '')
+  return /^\d{6}$/.test(s) ? s : null
+}
+
 async function doBlock() {
   const f = blForm.value
-  const code = f.code.trim()
-  if (!/^\d{6}$/.test(code)) { errorMsg.value = '股票代码必须是 6 位数字'; return }
-  if (!f.reason.trim()) { errorMsg.value = '必须填写利空原因'; return }
-  if (!f.operator.trim()) { errorMsg.value = '必须填写操作人'; return }
+  const code = normalizeCodeRaw(f.code)
+  if (!code) {
+    errorMsg.value = '股票代码无法识别：请填 6 位数字，可带 .SZ/.SH（如 000001、000001.SZ、sh600000）'
+    return
+  }
+  const reasonErr = textLenError(f.reason, '利空原因', 2, 200)
+  if (reasonErr) { errorMsg.value = reasonErr; return }
+  const operatorErr = textLenError(f.operator, '操作人', 2, 20)
+  if (operatorErr) { errorMsg.value = operatorErr; return }
   if (f.until_mode === 'date' && !f.until_date) { errorMsg.value = '请选择到期日'; return }
   blBusy.value = true
   errorMsg.value = ''
@@ -442,7 +463,7 @@ async function doBlock() {
     const voided = r.voided_sheet_ids || []
     const canceled = r.canceled_sheet_ids || []
     const unable = r.unable_cancel_sheet_ids || []
-    notice.value = `已阻断 ${code}：作废未提交买单 ${voided.length} 张，撤销在途买单 ${canceled.length} 张` +
+    notice.value = `已阻断 ${r.code || code}：作废未提交买单 ${voided.length} 张，撤销在途买单 ${canceled.length} 张` +
       (unable.length ? `，撤不掉的 ${unable.length} 张已标注（#${unable.join('、#')}）` : '') +
       '；已持仓的止损止盈继续生效，只禁新建/加仓'
     blForm.value = { code: '', reason: '', operator: f.operator, until_mode: 'today', until_date: '' }
@@ -461,7 +482,12 @@ function openRelease(entry: ChanBlacklistEntry) {
 
 async function doRelease() {
   if (!releaseTarget.value) return
-  if (!releaseForm.value.operator.trim()) { errorMsg.value = '必须填写操作人'; return }
+  const operatorErr = textLenError(releaseForm.value.operator, '操作人', 2, 20)
+  if (operatorErr) { errorMsg.value = operatorErr; return }
+  if (releaseForm.value.reason.trim()) {
+    const reasonErr = textLenError(releaseForm.value.reason, '原因', 2, 200)
+    if (reasonErr) { errorMsg.value = reasonErr; return }
+  }
   blBusy.value = true
   errorMsg.value = ''
   try {
@@ -489,8 +515,10 @@ function openLiquidate(code: string, name?: string | null, quantity?: number) {
 
 async function doLiquidate() {
   if (!liquidateTarget.value) return
-  if (!liquidateForm.value.operator.trim()) { errorMsg.value = '必须填写操作人'; return }
-  if (!liquidateForm.value.reason.trim()) { errorMsg.value = '必须填写清仓原因'; return }
+  const operatorErr = textLenError(liquidateForm.value.operator, '操作人', 2, 20)
+  if (operatorErr) { errorMsg.value = operatorErr; return }
+  const reasonErr = textLenError(liquidateForm.value.reason, '清仓原因', 2, 200)
+  if (reasonErr) { errorMsg.value = reasonErr; return }
   blBusy.value = true
   errorMsg.value = ''
   try {
@@ -509,6 +537,38 @@ async function doLiquidate() {
   } catch (e: any) {
     errorMsg.value = e?.response?.data?.message || e?.message || '清仓单生成失败'
   } finally { blBusy.value = false }
+}
+
+// ---- approved 作废（未提交、无 order_ref）：作废后按 canceled 规则可删 ----
+const voidTarget = ref<ChanSheet | null>(null)
+const voidForm = ref({ operator: '', reason: '' })
+const voidBusy = ref(false)
+
+function openVoid(s: ChanSheet) {
+  voidTarget.value = s
+  voidForm.value = { operator: blForm.value.operator, reason: '' }
+}
+
+async function doVoid() {
+  if (!voidTarget.value) return
+  const operatorErr = textLenError(voidForm.value.operator, '操作人', 2, 20)
+  if (operatorErr) { errorMsg.value = operatorErr; return }
+  const reasonErr = textLenError(voidForm.value.reason, '作废原因', 2, 200)
+  if (reasonErr) { errorMsg.value = reasonErr; return }
+  voidBusy.value = true
+  errorMsg.value = ''
+  notice.value = ''
+  try {
+    const r = await voidChanSheet(voidTarget.value.id, {
+      operator: voidForm.value.operator.trim(),
+      reason: voidForm.value.reason.trim(),
+    })
+    notice.value = `已作废命令单 #${r.sheet_id}（approved → ${r.status}），现可按「删除」清理`
+    voidTarget.value = null
+    await load()
+  } catch (e: any) {
+    errorMsg.value = e?.response?.data?.message || e?.message || '作废失败'
+  } finally { voidBusy.value = false }
 }
 
 // ---- 运行监控（聚合接口 + 15s 轮询；无数据一律显示「—」，绝不用 0 冒充） ----
@@ -986,6 +1046,9 @@ onBeforeUnmount(() => {
                           @click="doExecute(r)">执行</button>
                   <button v-if="r.status === 'submitted'" class="btn btn-sm"
                           style="margin-left:6px" @click="openFill(r)">回执</button>
+                  <button v-if="r.status === 'approved'" class="btn btn-sm"
+                          style="margin-left:6px" data-test="chan-sheet-void"
+                          :disabled="sheetBusyId === r.id" @click="openVoid(r)">作废</button>
                   <button v-if="canDelete(r)" class="btn btn-sm"
                           style="margin-left:6px" data-test="chan-sheet-delete"
                           :disabled="sheetBusyId === r.id" @click="removeSheet(r)">删除</button>
@@ -1112,7 +1175,7 @@ onBeforeUnmount(() => {
         <div class="form-line">
           <label>代码
             <input v-model="blForm.code" class="field-select" style="width:88px"
-                   data-test="chan-blacklist-code" placeholder="6 位数字" /></label>
+                   data-test="chan-blacklist-code" placeholder="6 位数字，可带 .SZ/.SH" /></label>
           <label>有效期
             <select v-model="blForm.until_mode" class="field-select"
                     data-test="chan-blacklist-until-mode">
@@ -1123,14 +1186,14 @@ onBeforeUnmount(() => {
           <label v-if="blForm.until_mode === 'date'">到期日
             <input v-model="blForm.until_date" type="date" class="field-select" /></label>
           <label>操作人
-            <input v-model="blForm.operator" class="field-select" style="width:96px"
-                   placeholder="必填" /></label>
+            <input v-model="blForm.operator" class="field-select" style="width:110px"
+                   placeholder="姓名或工号" /></label>
         </div>
         <div class="form-line">
           <label style="flex:1">利空原因
             <input v-model="blForm.reason" class="field-select" style="flex:1"
                    data-test="chan-blacklist-reason"
-                   placeholder="必填，例如：业绩预亏公告 / 监管问询 / 重大诉讼" /></label>
+                   placeholder="2026-12-01 业绩预亏公告，预亏 3–5 亿" /></label>
           <button class="btn btn-sm btn-primary" :disabled="blBusy" @click="doBlock">
             {{ blBusy ? '处理中…' : '加入阻断（立即生效）' }}</button>
         </div>
@@ -1263,6 +1326,13 @@ onBeforeUnmount(() => {
               <b v-if="monitor?.pulse">{{ onOffText(monitor.pulse.scheduler_running, '运行中', '未运行') }}
                 / {{ onOffText(monitor.pulse.auto_trade_enabled) }}</b>
               <b v-else>—</b></div>
+            <div class="monitor-row"><span>买入窗口（14:30–14:50）</span>
+              <b>{{ monitor?.pulse?.buy_window?.state_text || '—' }}</b></div>
+            <div v-if="monitor?.pulse?.buy_window" class="monitor-note">
+              14:50 收口：未提交作废 {{ monitor.pulse.buy_window.n_canceled }} 张｜
+              在途停追价 {{ monitor.pulse.buy_window.n_closed_inflight }} 张｜
+              收盘冻结 {{ monitor.pulse.buy_window.n_frozen }} 张
+            </div>
             <div v-if="monitor?.pulse?.last_error?.error" class="monitor-note" style="color:var(--red)">
               上次失败（共 {{ monitor.pulse.n_errors }} 条）：{{ monitor.pulse.last_error.error }}</div>
           </div>
@@ -1451,16 +1521,41 @@ onBeforeUnmount(() => {
         </div>
         <div class="form-line">
           <label>操作人
-            <input v-model="releaseForm.operator" class="field-select" placeholder="必填" /></label>
+            <input v-model="releaseForm.operator" class="field-select" placeholder="姓名或工号" /></label>
         </div>
         <div class="form-line">
           <label style="flex:1">原因
             <input v-model="releaseForm.reason" class="field-select"
-                   placeholder="可选，例如：利空已澄清 / 公告误读" /></label>
+                   placeholder="可选，例如：利空已澄清，公告误读" /></label>
         </div>
         <div class="form-line" style="justify-content:flex-end">
           <button class="btn btn-sm" @click="releaseTarget = null">取消</button>
           <button class="btn btn-sm btn-primary" :disabled="blBusy" @click="doRelease">确认解除</button>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="voidTarget" class="modal-mask" @click.self="voidTarget = null">
+      <div class="card modal-box" data-test="chan-sheet-void-modal">
+        <div class="frame-title" style="margin-bottom:10px">
+          作废命令单 #{{ voidTarget.id }} · {{ voidTarget.code }} {{ voidTarget.signal_name }}</div>
+        <div class="form-hint" style="margin:0 0 10px">
+          只对 <b>approved（已批准、未提交、无柜台委托号）</b> 开放：作废后状态变为
+          canceled，可按「删除」清理；已提交或已成交仍只能「隐藏归档」。
+          作废会写审计（操作人、时间、原因）。
+        </div>
+        <div class="form-line">
+          <label>操作人
+            <input v-model="voidForm.operator" class="field-select" placeholder="姓名或工号" /></label>
+        </div>
+        <div class="form-line">
+          <label style="flex:1">作废原因
+            <input v-model="voidForm.reason" class="field-select"
+                   placeholder="2026-12-01 重复建单，作废重来" /></label>
+        </div>
+        <div class="form-line" style="justify-content:flex-end">
+          <button class="btn btn-sm" @click="voidTarget = null">取消</button>
+          <button class="btn btn-sm btn-primary" :disabled="voidBusy" @click="doVoid">确认作废</button>
         </div>
       </div>
     </div>
@@ -1478,12 +1573,12 @@ onBeforeUnmount(() => {
         </div>
         <div class="form-line">
           <label>操作人
-            <input v-model="liquidateForm.operator" class="field-select" placeholder="必填" /></label>
+            <input v-model="liquidateForm.operator" class="field-select" placeholder="姓名或工号" /></label>
         </div>
         <div class="form-line">
           <label style="flex:1">清仓原因
             <input v-model="liquidateForm.reason" class="field-select"
-                   placeholder="必填，例如：利空升级，主动清仓" /></label>
+                   placeholder="2026-12-01 利空升级，主动清仓" /></label>
         </div>
         <div class="form-line" style="justify-content:flex-end">
           <button class="btn btn-sm" @click="liquidateTarget = null">取消（继续持仓）</button>

@@ -649,6 +649,26 @@ def _defaults() -> dict:
             # 威科夫背景验证窗口（交易日）：与回测 backtest_engine.wyckoff_window 同口径，
             # 窗口内出现过即计分；传 1 回严格同 bar。
             "wyckoff_window": 5,
+            # 三步法闸阈值（2026-12-01 参数化，默认值与 vendored 手册定义完全一致，
+            # 改动即改选股口径：调高=更严/出池更少，调低=放水，回测须同步同参）：
+            #   wyckoff_min_score：威科夫四要素（Spring/二次测试/努力无结果/SOS）窗口内
+            #                      计分下限，手册「四项 ≥2 分通过」
+            #   ma_min_score     ：8 条斐波那契均线站上条数下限，手册「≥5 分可操作」
+            "three_step": {
+                "wyckoff_min_score": 2,
+                "ma_min_score": 5,
+            },
+            # 30 分钟量能影子统计（2026-12-01）：只留档、不参与判定、不改变出池与下单。
+            # 判定时按日线端「上涨放量（量比 ≥1.0）」同一口径，另算一份「若加量能条件
+            # 是否通过」，与 stale/底分型/金叉并列写进判定记录。
+            #   min_ratio     ：确认根量比（成交量 / VOL5，含自身）下限，默认 1.0
+            #                   （对齐 vendored holdings.check_hold 的「上涨放量」口径）
+            #   require_up_bar：是否要求确认根为阳线（收盘 ≥ 前收），默认 true
+            "intraday_volume_shadow": {
+                "enabled": True,
+                "min_ratio": 1.0,
+                "require_up_bar": True,
+            },
             # 持仓期止盈/止损判定价口径：True（默认）＝只用已闭合的 30 分钟根与日线，
             # 成型根一律丢弃（与盘中入场 include_forming=False 同口径，回测可复现）；
             # 成型根若穿越阈值只记「成型根告警」，不生成命令单、不下单。

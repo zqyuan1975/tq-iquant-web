@@ -16,9 +16,32 @@ ACTION_BACKTEST_DELETE = "backtest_delete"
 ACTION_SHEET_DELETE = "sheet_delete"
 ACTION_SHEET_HIDE = "sheet_hide"
 ACTION_SHEET_UNHIDE = "sheet_unhide"
+#: approved（未提交、无 order_ref）作废为 canceled（2026-12-01）
+ACTION_SHEET_VOID = "sheet_void"
+#: 14:50 买入窗口收口（2026-12-01）：未提交作废 / 在途冻结到次日
+ACTION_WINDOW_CANCEL = "buy_window_cancel"
+ACTION_WINDOW_FREEZE = "buy_window_freeze"
+#: 当日不可成交（停牌 / 一字涨跌停）建单即拒
+ACTION_TRADABILITY_BLOCK = "tradability_block"
+#: 15:00 收盘边界建单 → 冻结到次日开盘
+ACTION_DEFER_NEXT_DAY = "sheet_defer_next_day"
 
 TARGET_BACKTEST = "chan_backtest_run"
 TARGET_SHEET = "chan_order_sheet"
+
+
+def text_len_error(value: Any, label: str, lo: int = 2, hi: int = 200) -> Optional[str]:
+    """操作人/原因等自由文本的长度校验（前后端同口径）。
+
+    返回 None 表示通过；否则返回可直接展示的中文提示。空值单独提示「必须填写」，
+    避免和「2–20 字」的提示混在一起看不出是漏填还是太短。
+    """
+    n = len(str(value or "").strip())
+    if n == 0:
+        return f"必须填写{label}"
+    if n < lo or n > hi:
+        return f"{label}需 {lo}–{hi} 字（当前 {n} 字）"
+    return None
 
 
 def record(db, action: str, target_type: str, target_id: int,

@@ -196,9 +196,27 @@ def wyckoff_window_scores(codes: List[str], trade_date: str,
     return {k: dict(v) for k, v in payload.items()}
 
 
+def three_step_thresholds() -> Dict[str, int]:
+    """三步法闸阈值：config chan.three_step（默认 威科夫≥2 / 均线≥5）。
+
+    默认值即 vendored 手册定义（``strategy/three_step.py``「四项 ≥2 通过」、
+    ``core/indicators.py::calc_ma_score``「≥5 可操作」），配置只是把这两个
+    口径从代码里搬出来，默认行为逐字不变。调高＝更严，调低＝放水。
+    """
+    try:
+        from core.config import load_config
+        raw = ((load_config() or {}).get("chan") or {}).get("three_step") or {}
+        wy = int(raw.get("wyckoff_min_score", 2))
+        ma = int(raw.get("ma_min_score", 5))
+        return {"wyckoff_min_score": max(0, wy), "ma_min_score": max(0, ma)}
+    except Exception:  # noqa: BLE001
+        return {"wyckoff_min_score": 2, "ma_min_score": 5}
+
+
 def three_step_gate(code: str, trade_date: str) -> Dict[str, Any]:
     """命令单层三步法闸（OPEN/ADD 强制）：威科夫评分 ≥2 且均线评分可操作（≥5）。
 
+    研判阈值取自 ``chan.three_step``（默认 2 / 5，见 :func:`three_step_thresholds`），
     服务端按当日缓存复算（PIT 截断到 trade_date），**不采信调用方传值**——
     让「威科夫定真假」从建议变成闸。阈值语义出处（非平台自创数字）：
       - 威科夫 ≥2：vendored ``strategy/three_step.py`` 评分卡「四项 ≥2 通过」
@@ -207,7 +225,9 @@ def three_step_gate(code: str, trade_date: str) -> Dict[str, Any]:
     传 1 回严格同 bar）；窗口随结论一并返回，避免与回测再次对不上。
     """
     w = wyckoff_window()
-    key = (str(code).zfill(6), str(trade_date)[:10], w)
+    th = three_step_thresholds()
+    wy_min, ma_min = th["wyckoff_min_score"], th["ma_min_score"]
+    key = (str(code).zfill(6), str(trade_date)[:10], w, wy_min, ma_min)
     hit = _GATE_CACHE.get(key)
     if hit is not None:
         return dict(hit)
@@ -215,13 +235,14 @@ def three_step_gate(code: str, trade_date: str) -> Dict[str, Any]:
         info = wyckoff_window_scores([key[0]], key[1], w).get(key[0]) or {}
     except Exception as exc:  # noqa: BLE001
         out = {"ok": False, "error": f"三步法闸判据计算失败：{exc}",
-               "code": key[0], "trade_date": key[1], "wyckoff_window": w}
+               "code": key[0], "trade_date": key[1], "wyckoff_window": w,
+               "thresholds": th}
         _GATE_CACHE[key] = out
         return dict(out)
     row = info.get("latest") or {}
     if not row:
         out = {"ok": False, "code": key[0], "trade_date": key[1],
-               "wyckoff_window": w,
+               "wyckoff_window": w, "thresholds": th,
                "error": f"{key[0]} 在 {key[1]} 无缓存判据（请先同步最新K线）"}
         _GATE_CACHE[key] = out
         return dict(out)
@@ -229,16 +250,17 @@ def three_step_gate(code: str, trade_date: str) -> Dict[str, Any]:
     ma = int(row.get("ma_score") or 0)
     dates = info.get("dates") or []
     span = f"{dates[0]}~{dates[-1]}" if dates else "无"
-    ok = wy >= 2 and ma >= 5
+    ok = wy >= wy_min and ma >= ma_min
     out = {
         "ok": ok, "code": key[0], "trade_date": key[1],
         "wyckoff_score": wy, "ma_score": ma,
         "wyckoff_window": w, "wyckoff_window_actual": int(info.get("window_actual") or 0),
         "wyckoff_window_dates": dates, "wyckoff_detail": info.get("detail") or {},
+        "thresholds": th,
         "buy_action": row.get("buy_action"), "buy_signal": row.get("buy_signal"),
         "error": None if ok else (
-            f"三步法闸未通过：威科夫 {wy}/4（窗口 {w} 个交易日 {span}，须≥2）、"
-            f"均线评分 {ma}（须≥5 可操作）——"
+            f"三步法闸未通过：威科夫 {wy}/4（窗口 {w} 个交易日 {span}，须≥{wy_min}）、"
+            f"均线评分 {ma}（须≥{ma_min} 可操作）——"
             "缠论定位置，威科夫定真假；宁可空仓等待，不因备选降标准"),
     }
     _GATE_CACHE[key] = out
