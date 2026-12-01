@@ -1,5 +1,5 @@
-<script setup lang="ts">
-import { onMounted, ref } from 'vue'
+﻿<script setup lang="ts">
+import { computed, onMounted, ref, watch } from 'vue'
 import PageHeader from '../components/PageHeader.vue'
 import TableToolbar from '../components/TableToolbar.vue'
 import TablePager from '../components/TablePager.vue'
@@ -7,10 +7,16 @@ import ChanApprovalPanel from './ChanApprovalPanel.vue'
 import { useTable } from '../composables/useTable'
 import {
   getChanSheets, buildChanSheet, executeChanSheet, getChanHoldings, fillChanSheet,
+  deleteChanSheet, hideChanSheet,
   getChanDataHealth, refreshChanData, runChanIntraday,
   getChanScheduler, toggleChanScheduler, toggleChanAutoTrade,
+  getChanEngineStatus, probeChanEngine, listChanAccounts, bindChanAccount,
+  getChanReconcile, runChanReconcile, fixChanReconcile,
   type ChanSheet, type ChanHoldingRow, type ChanDataHealth,
   type ChanIntradayRow, type ChanSchedulerStatus,
+  type ChanEngineStatus, type ChanEngineState,
+  type ChanAccountList, type ChanAccountCandidate,
+  type ChanReconcileStatus, type ChanReconcileItem,
 } from '../api/chan'
 
 // ---- 自动调度器（30 分钟根收盘） ----
@@ -118,6 +124,162 @@ const ENGINES = [
   { value: 'ths_ui', label: '同花顺 UI' },
 ]
 const statusFilter = ref('')
+// 「显示已隐藏」：默认只看活跃单；打开后连同隐藏归档单一起列出（后端 include_hidden）
+const showHidden = ref(false)
+const sheetBusyId = ref<number | null>(null)
+
+// 真删只对草稿/被拒/已撤销开放；已提交柜台或已成交必须保留审计链，只做隐藏归档
+const DELETABLE_STATUSES = ['draft', 'rejected', 'canceled']
+const ARCHIVABLE_STATUSES = ['submitted', 'filled']
+function canDelete(s: ChanSheet) { return DELETABLE_STATUSES.includes(s.status) }
+function canArchive(s: ChanSheet) { return ARCHIVABLE_STATUSES.includes(s.status) }
+
+async function removeSheet(s: ChanSheet) {
+  if (!window.confirm(
+    `确认删除命令单 #${s.id}（${s.code} ${s.signal_name} ${s.status}）？\n` +
+    '删除后不可恢复（会落一条审计记录）。只有草稿/被拒/已撤销的单可删除，' +
+    '已提交或已成交请改用「隐藏」。')) return
+  sheetBusyId.value = s.id
+  errorMsg.value = ''
+  notice.value = ''
+  try {
+    await deleteChanSheet(s.id, { operator: '页面删除' })
+    notice.value = `已删除命令单 #${s.id}`
+    await load()
+  } catch (e: any) {
+    // 409（状态不满足）原因直接透出：已提交/已成交建议改隐藏
+    errorMsg.value = e?.response?.data?.message || e?.message || '删除命令单失败'
+  } finally {
+    sheetBusyId.value = null
+  }
+}
+
+async function toggleSheetHidden(s: ChanSheet, hidden: boolean) {
+  const tip = hidden
+    ? `确认隐藏命令单 #${s.id}（${s.code} ${s.status}）？\n` +
+      '隐藏后默认列表不再显示，可勾选「显示已隐藏」查看；数据与审计链完整保留。'
+    : `确认恢复命令单 #${s.id}（${s.code}）到默认列表？`
+  if (!window.confirm(tip)) return
+  sheetBusyId.value = s.id
+  errorMsg.value = ''
+  notice.value = ''
+  try {
+    await hideChanSheet(s.id, { hidden, operator: '页面操作' })
+    notice.value = `命令单 #${s.id} 已${hidden ? '隐藏（归档）' : '恢复'}`
+    await load()
+  } catch (e: any) {
+    errorMsg.value = e?.response?.data?.message || e?.message || '操作失败'
+  } finally {
+    sheetBusyId.value = null
+  }
+}
+
+
+// ---- 交易引擎在线与账户绑定（只读探活，不下单） ----
+const engineStatus = ref<ChanEngineStatus | null>(null)
+const probing = ref(false)
+const ENGINE_LABEL: Record<string, string> = {
+  iquant: 'QMT', goldminer: '掘金', tdx_tq: '通达信 TQ', ths_ui: '同花顺 UI',
+}
+const engineState = computed<ChanEngineState | null>(() => {
+  const st = engineStatus.value
+  if (!st) return null
+  return st.engines.find(e => e.engine === engine.value) || null
+})
+const onlineText = computed(() => {
+  const online = engineState.value?.online
+  return online === true ? '在线' : online === false ? '离线' : '未探测'
+})
+const positionsText = computed(() => {
+  const p = engineState.value?.positions
+  if (!p || (!p.at && !p.last_ok_at)) return '账户持仓 未探测'
+  if (!p.ok) return `账户持仓 读取失败${p.count != null ? `（上次 ${p.count} 只）` : ''}`
+  return `账户持仓 ${p.count ?? 0} 只`
+})
+const accountText = computed(() => {
+  const a = engineState.value?.account
+  if (!a) return '账户 未知'
+  if (a.locked === false) return `账户 未锁定（共用 ${a.label}）`
+  if (a.shared_with_platform === null) return `账户 ${a.label}`
+  return `账户 ${a.label}${a.shared_with_platform ? '（与平台共用）' : '（缠论专属）'}`
+})
+const accountShared = computed(() => engineState.value?.account?.shared_with_platform === true)
+const accountUnlocked = computed(() => engineState.value?.account?.locked === false)
+
+function fmtTs(iso: string | null | undefined): string {
+  if (!iso) return '—'
+  const d = new Date(iso)
+  if (Number.isNaN(d.getTime())) return String(iso)
+  return d.toLocaleString('zh-CN', { hour12: false })
+}
+
+function ageText(seconds: number | null | undefined): string {
+  if (seconds == null) return ''
+  if (seconds < 60) return `${Math.round(seconds)} 秒前`
+  if (seconds < 3600) return `${Math.round(seconds / 60)} 分钟前`
+  return `${(seconds / 3600).toFixed(1)} 小时前`
+}
+
+async function loadEngineStatus() {
+  try { engineStatus.value = await getChanEngineStatus(mode.value) }
+  catch { engineStatus.value = null }
+}
+
+async function probeNow() {
+  probing.value = true
+  errorMsg.value = ''
+  try {
+    await probeChanEngine({ engine: engine.value, mode: mode.value })
+    notice.value = `已探测 ${ENGINE_LABEL[engine.value] || engine.value}（${mode.value}）`
+    await loadEngineStatus()
+  } catch (e: any) {
+    errorMsg.value = e?.response?.data?.message || e?.message || '引擎探测失败'
+  } finally {
+    probing.value = false
+  }
+}
+
+// ---- 拉取账户 / 锁定账户（账户必须由用户显式锁定，系统不猜） ----
+const accountList = ref<ChanAccountList | null>(null)
+const accountErr = ref('')
+const accountManual = ref('')
+const bindingBusy = ref(false)
+
+async function openAccounts() {
+  accountErr.value = ''
+  accountManual.value = ''
+  bindingBusy.value = true
+  try { accountList.value = await listChanAccounts({ engine: engine.value, mode: mode.value }) }
+  catch (e: any) {
+    accountErr.value = e?.response?.data?.message || e?.message || '账户枚举失败'
+  } finally { bindingBusy.value = false }
+}
+
+async function _bind(account: string) {
+  bindingBusy.value = true
+  accountErr.value = ''
+  try {
+    const b = await bindChanAccount({ engine: engine.value, account, mode: mode.value })
+    notice.value = `已锁定 ${ENGINE_LABEL[engine.value] || engine.value} 账户 ${b.label}（缠论专属）`
+    accountList.value = null
+    await loadEngineStatus()
+  } catch (e: any) {
+    // 校验未通过时后端 422 且不写盘，这里原样展示原因
+    accountErr.value = e?.response?.data?.message || e?.message || '锁定账户失败'
+  } finally { bindingBusy.value = false }
+}
+
+async function doBindAccount(c: ChanAccountCandidate) {
+  await _bind(c.url || c.account)
+}
+
+async function doBindManual() {
+  const v = accountManual.value.trim()
+  if (v) await _bind(v)
+}
+
+// 引擎/模式切换 → 重新读台账（只读内存，不发探针）
+watch([engine, mode], () => { loadEngineStatus() })
 
 // 生成端表单：数值全部由服务端按 vendored v1.2 重算，这里只是输入采集
 function shanghaiNow(): string {
@@ -186,6 +348,55 @@ async function loadHoldings() {
     holdings.value = r.rows || []
     holdingsMeta.value = { asof: r.asof, market_drop: r.market_drop, note: r.note }
   } catch (e: any) { errorMsg.value = e?.message || '加载持仓监控失败' }
+  await loadReconcile()
+}
+
+// ---- 持仓对账（缠论台账 ⇄ 柜台真实持仓；只告警不改账） ----
+const reconcile = ref<ChanReconcileStatus | null>(null)
+const reconcileBusy = ref(false)
+const fixTarget = ref<ChanReconcileItem | null>(null)
+const fixForm = ref({ operator: '', reason: '', price: '' })
+
+async function loadReconcile() {
+  try { reconcile.value = await getChanReconcile() }
+  catch { reconcile.value = null }
+}
+
+async function doReconcile() {
+  reconcileBusy.value = true
+  try {
+    const r = await runChanReconcile({ engine: engine.value, mode: mode.value })
+    notice.value = `对账完成：差异 ${r.n_diff ?? 0} 条（新增告警 ${r.n_new_alert ?? 0}，消除 ${r.n_resolved ?? 0}）`
+    await loadReconcile()
+  } catch (e: any) {
+    errorMsg.value = `对账失败：${e?.message || e}`
+  } finally { reconcileBusy.value = false }
+}
+
+function openFix(item: ChanReconcileItem) {
+  fixTarget.value = item
+  fixForm.value = { operator: '', reason: '', price: '' }
+}
+
+async function doFix() {
+  if (!fixTarget.value) return
+  reconcileBusy.value = true
+  try {
+    const r = await fixChanReconcile({
+      code: fixTarget.value.code,
+      operator: fixForm.value.operator.trim(),
+      reason: fixForm.value.reason.trim(),
+      price: fixForm.value.price ? Number(fixForm.value.price) : undefined,
+    })
+    notice.value = r.applied
+      ? `已按柜台为准修正 ${r.code}：${r.chan_before} → ${r.broker_after} 股（命令单 #${r.sheet_id}）`
+      : (r.message || '无需修正')
+    fixTarget.value = null
+    await loadReconcile()
+    await loadHoldings()
+  } catch (e: any) {
+    errorMsg.value = `修正失败：${e?.message || e}`
+  } finally { reconcileBusy.value = false }
 }
 
 async function doFill() {
@@ -217,7 +428,7 @@ function openFill(s: ChanSheet) {
 
 async function load() {
   try {
-    sheets.value = await getChanSheets(statusFilter.value || undefined)
+    sheets.value = await getChanSheets(statusFilter.value || undefined, showHidden.value)
     if (!intraCodes.value) intraCodes.value = defaultIntraCodes()
     await loadHoldings()
   } catch (e: any) { errorMsg.value = e?.message || '加载命令单失败' }
@@ -238,6 +449,7 @@ const { columns, filterSpecs, filterState, searchText, page, pageSize, totalPage
       { key: 'stop_price', label: '止损', sortable: true, sortValue: r => r.stop_price },
       { key: 'status', label: '状态', sortable: true },
       { key: 'engine', label: '引擎' },
+      { key: 'note', label: '说明' },
     ],
     filters: [
       { kind: 'select', key: 'status', label: '状态', get: r => r.status,
@@ -264,6 +476,7 @@ async function doExecute(s: ChanSheet) {
     const r = await executeChanSheet(s.id, { engine: engine.value, mode: mode.value })
     notice.value = r.ok ? `命令单 #${s.id} 已提交（${engine.value} / ${mode.value}）` : `失败：${r.error}`
     await load()
+    await loadEngineStatus()   // 执行即探活，台账顺带刷新（只读内存）
   } catch (e: any) {
     errorMsg.value = e?.message || '执行失败'
   } finally {
@@ -271,7 +484,7 @@ async function doExecute(s: ChanSheet) {
   }
 }
 
-onMounted(() => { load(); loadHealth(); loadScheduler() })
+onMounted(() => { load(); loadHealth(); loadScheduler(); loadEngineStatus(); loadReconcile() })
 </script>
 
 <template>
@@ -296,6 +509,102 @@ onMounted(() => { load(); loadHealth(); loadScheduler() })
 
     <div v-if="errorMsg" class="card chan-msg chan-msg-error">{{ errorMsg }}</div>
     <div v-if="notice" class="card chan-msg chan-msg-ok">{{ notice }}</div>
+
+    <div class="frame" data-test="chan-engine-panel">
+      <div class="frame-head">
+        <span class="frame-num">00</span>
+        <span class="frame-title">交易引擎在线与账户绑定（实盘执行前 fail-closed 校验）</span>
+        <div class="frame-actions">
+          <span class="status-chip" :title="engineState?.last_error || ''">
+            <span class="status-dot" :class="engineState?.online === true ? 'online'
+              : engineState?.online === false ? 'offline' : ''" />
+            {{ ENGINE_LABEL[engine] || engine }} · {{ onlineText }}
+          </span>
+          <span class="status-chip" data-test="chan-engine-account"
+            :class="{ 'chan-warn-chip': accountShared || accountUnlocked }"
+            :title="accountUnlocked
+              ? '账户未锁定：实盘执行会被拦下（account_unlocked）——请点「拉取账户」选择后锁定'
+              : accountShared
+                ? '未配置 chan.account，当前读/下的就是平台那个账户——本页持仓数字属于平台账户'
+                : '缠论专属账户（config.chan.account）'">
+            {{ accountText }}
+          </span>
+          <button class="btn btn-sm" data-test="chan-account-fetch" :disabled="bindingBusy"
+            @click="openAccounts">拉取账户</button>
+          <span class="status-chip" data-test="chan-engine-positions" :title="engineState?.positions?.error || ''">
+            <span class="status-dot" :class="engineState?.positions?.ok ? 'online'
+              : (engineState?.positions?.at || engineState?.positions?.error) ? 'offline' : ''" />
+            {{ positionsText }}
+          </span>
+          <button class="btn btn-sm" :disabled="probing" @click="probeNow">
+            {{ probing ? '探测中…' : '探测引擎' }}</button>
+        </div>
+      </div>
+      <div class="frame-body">
+        <div v-if="accountUnlocked || accountShared" class="chan-msg chan-msg-error"
+          data-test="chan-account-shared">
+          <template v-if="accountUnlocked">
+            <b>账户未锁定：下单会被拒绝</b>。缠论不会猜账户（当前会落到
+            {{ engineState?.account?.label || '平台默认账号' }}），实盘执行在建连之前就会被
+            「account_unlocked」拦下。请点右上角<b>「拉取账户」</b>：
+            <template v-if="engine === 'tdx_tq'">
+              通达信无法枚举账号，请在下单框<b>手填资金账号</b>后点「校验并锁定」——
+              <b>校验通过才写盘</b>（连不上就不写配置）。
+            </template>
+            <template v-else>
+              从柜台/桥返回的清单里选中一个即可锁定（同花顺=交易窗口标题，QMT/掘金=桥）。
+            </template>
+            写盘即生效、无需重启 Core。
+          </template>
+          <template v-else>
+            当前未配置缠论专属账户（config.chan.account），下面这些持仓与「已用/可卖」数字
+            <b>属于平台那个账户</b>，不是缠论独立账户——下单前请确认这是有意共用（已置
+            allow_shared_platform: true，属临时逃生口，风险见《用户使用说明》14.3），
+            否则锁定缠论自己的账户后再执行。
+          </template>
+        </div>
+        <div class="form-line" style="margin-bottom:6px">
+          <span class="form-hint" style="margin:0">
+            最近成功：{{ fmtTs(engineState?.last_heartbeat_at) }}
+            <template v-if="engineState?.age_seconds != null">（{{ ageText(engineState?.age_seconds) }}）</template>
+            ｜最近失败：{{ fmtTs(engineState?.last_failure_at) }}
+            <template v-if="engineState?.last_error">｜原因：{{ engineState.last_error }}</template>
+            <template v-if="engineState?.offline_since">｜离线自 {{ fmtTs(engineState.offline_since) }}</template>
+          </span>
+        </div>
+        <div class="form-line" style="margin-bottom:6px">
+          <span class="form-hint" style="margin:0">
+            账户持仓同步：{{ engineState?.positions?.ok ? '正常' : (engineState?.positions?.at ? '读取失败（持仓未知）' : '未探测') }}
+            ｜上次成功读取：{{ fmtTs(engineState?.positions?.last_ok_at) }}
+            <template v-if="engineState?.positions?.error">｜{{ engineState.positions.error }}</template>
+            <template v-if="engineState?.positions?.ok === false && engineState?.positions?.count != null">
+              ｜上次读到 {{ engineState.positions.count }} 只（非空仓证据，勿据此下单）</template>
+          </span>
+        </div>
+        <span class="form-hint" style="margin:0">
+          实盘执行前会再做一次同样的校验：账户未锁定 / 引擎离线 / 持仓状态未知一律拒绝下单
+          （fail-closed），并在命令单「说明」列写明原因；仿真（simulation）不查真账户、不受影响。
+          交易互斥按<b>引擎分档</b>：通达信、同花顺同属鼠键档（共用同一个桌面）必须互斥；
+          QMT/掘金属桥档、只与同引擎互斥——所以「缠论走通达信 + 平台走 QMT」这类跨档组合
+          允许并行。本卡片只读探活（心跳 + 持仓快照），不下单、不改账；不做后台定时探测——
+          TDX 探活要抢 TQ 锁，定时扫会与主链实盘抢通道，所以按需点击「探测引擎」即可。
+        </span>
+        <div v-if="engineState?.positions?.rows?.length" class="card table-wrap" style="margin-top:8px">
+          <table>
+            <thead><tr><th>账户持仓代码</th><th class="num">持仓数量</th><th class="num">可卖数量</th>
+              <th class="num">成本价</th></tr></thead>
+            <tbody>
+              <tr v-for="p in engineState.positions.rows" :key="p.code">
+                <td class="num">{{ p.code }}</td><td class="num">{{ p.volume }}</td>
+                <td class="num" :style="{ color: p.available > 0 ? 'inherit' : 'var(--ink-soft)' }">
+                  {{ p.available }}</td>
+                <td class="num">{{ p.cost ? p.cost.toFixed(2) : '—' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
 
     <div class="frame">
       <div class="frame-head"><span class="frame-num">01</span><span class="frame-title">生成命令单（服务端按 v1.2 强制计算数量与纪律闸）</span></div>
@@ -443,6 +752,14 @@ onMounted(() => { load(); loadHealth(); loadScheduler() })
     <div class="frame">
       <div class="frame-head"><span class="frame-num">05</span><span class="frame-title">命令单列表</span></div>
       <div class="frame-body">
+        <div class="form-line" style="margin-bottom:8px">
+          <label class="form-check"><input v-model="showHidden" type="checkbox"
+            data-test="chan-sheet-show-hidden" @change="load()" />
+            显示已隐藏（归档）</label>
+          <span class="form-hint" style="margin:0">
+            已提交柜台或已成交的单不能删除（审计链要保留），只能隐藏归档；隐藏不动订单状态。
+          </span>
+        </div>
         <TableToolbar :filters="filterSpecs" :keyword="{ label: '代码/信号' }"
           :search-text="searchText" :filter-state="filterState"
           :displayed-count="displayedCount" :total-count="totalCount"
@@ -459,16 +776,30 @@ onMounted(() => { load(); loadHealth(); loadScheduler() })
                 <td class="num">{{ r.target_ratio != null ? (Number(r.target_ratio) * 100).toFixed(1) + '%' : '—' }}</td>
                 <td class="num">{{ orderQuantity(r) ?? '—' }}</td>
                 <td class="num">{{ r.stop_price ?? '—' }}</td>
-                <td><span class="badge" :class="statusBadge(r.status)">{{ r.status }}</span></td>
+                <td><span class="badge" :class="statusBadge(r.status)">{{ r.status }}</span>
+                  <span v-if="r.hidden" class="badge badge-gray" style="margin-left:4px"
+                        :title="`隐藏于 ${r.hidden_at || ''}${r.hidden_reason ? '：' + r.hidden_reason : ''}`">已隐藏</span></td>
                 <td>{{ r.engine || '—' }}</td>
+                <td class="detail-cell" :title="r.note || ''">{{ r.note || '—' }}</td>
                 <td>
                   <button class="btn btn-sm" :disabled="r.status !== 'approved' || busyId === r.id"
                           @click="doExecute(r)">执行</button>
                   <button v-if="r.status === 'submitted'" class="btn btn-sm"
                           style="margin-left:6px" @click="openFill(r)">回执</button>
+                  <button v-if="canDelete(r)" class="btn btn-sm"
+                          style="margin-left:6px" data-test="chan-sheet-delete"
+                          :disabled="sheetBusyId === r.id" @click="removeSheet(r)">删除</button>
+                  <template v-else-if="canArchive(r)">
+                    <button v-if="!r.hidden" class="btn btn-sm" style="margin-left:6px"
+                            data-test="chan-sheet-hide"
+                            :disabled="sheetBusyId === r.id" @click="toggleSheetHidden(r, true)">隐藏</button>
+                    <button v-else class="btn btn-sm" style="margin-left:6px"
+                            data-test="chan-sheet-unhide"
+                            :disabled="sheetBusyId === r.id" @click="toggleSheetHidden(r, false)">恢复</button>
+                  </template>
                 </td>
               </tr>
-              <tr v-if="!pagedRows.length"><td colspan="12" class="empty-state">暂无命令单</td></tr>
+              <tr v-if="!pagedRows.length"><td colspan="13" class="empty-state">暂无命令单</td></tr>
             </tbody>
           </table>
         </div>
@@ -496,8 +827,14 @@ onMounted(() => { load(); loadHealth(); loadScheduler() })
               <th class="num">盈亏</th><th>信号</th><th>操作</th><th>判定依据</th>
             </tr></thead>
             <tbody>
-              <tr v-for="h in holdings" :key="h.code">
-                <td class="num">{{ h.code }}</td><td>{{ h.name || '—' }}</td>
+              <tr v-for="h in holdings" :key="h.code"
+                  :style="h.reconcile ? { background: 'rgba(196,30,58,0.06)' } : undefined">
+                <td class="num">{{ h.code }}</td>
+                <td>
+                  {{ h.name || '—' }}
+                  <span v-if="h.reconcile" class="badge badge-red"
+                        :title="`对账：${h.reconcile.kind_text}，缠论 ${h.reconcile.chan_qty} / 柜台 ${h.reconcile.broker_qty}（差 ${h.reconcile.diff}）`">对账差异</span>
+                </td>
                 <td class="num">{{ h.quantity }}</td>
                 <td class="num">{{ h.entry_price?.toFixed(2) }}</td>
                 <td class="num">{{ h.price?.toFixed(2) }}</td>
@@ -509,6 +846,77 @@ onMounted(() => { load(); loadHealth(); loadScheduler() })
               <tr v-if="!holdings.length"><td colspan="9" class="empty-state">独立线暂无已成交持仓（对 submitted 单做成交回执后出现）</td></tr>
             </tbody>
           </table>
+        </div>
+
+        <div class="card" style="padding:12px;margin-top:12px">
+          <div class="form-line" style="margin-bottom:8px">
+            <span class="frame-title" style="font-size:13px">持仓对账（缠论台账 ⇄ 柜台真实持仓，只告警不改账）</span>
+            <button class="btn btn-sm" :disabled="reconcileBusy" @click="doReconcile">
+              {{ reconcileBusy ? '对账中…' : '立即对账' }}
+            </button>
+            <span class="form-hint" style="margin:0">
+              {{ reconcile?.last_run_at ? `最近 ${reconcile.last_run_at.replace('T', ' ')}｜` : '尚未对账｜' }}
+              {{ reconcile?.last_result
+                  ? (reconcile.last_result.ok
+                      ? `差异 ${reconcile.n_open} 条（新增告警 ${reconcile.last_result.n_new_alert ?? 0}）`
+                      : `读取失败：${reconcile.last_result.error}`)
+                  : '结果未知' }}
+            </span>
+          </div>
+          <div class="form-hint" style="margin:0 0 8px">{{ reconcile?.rule || '' }}</div>
+          <div v-if="reconcile?.open?.length" class="card table-wrap">
+            <table>
+              <thead><tr>
+                <th>代码</th><th>名称</th><th>差异类型</th><th class="num">缠论台账</th>
+                <th class="num">柜台持仓</th><th class="num">可卖</th><th class="num">差额</th>
+                <th class="num">连续</th><th>处理</th>
+              </tr></thead>
+              <tbody>
+                <tr v-for="d in reconcile.open" :key="d.code + d.kind">
+                  <td class="num">{{ d.code }}</td><td>{{ d.name || '—' }}</td>
+                  <td><span class="badge badge-red">{{ d.kind_text }}</span></td>
+                  <td class="num">{{ d.chan_qty }}</td><td class="num">{{ d.broker_qty }}</td>
+                  <td class="num">{{ d.broker_available ?? '—' }}</td>
+                  <td class="num" style="color:var(--red)">{{ d.diff > 0 ? '+' : '' }}{{ d.diff }}</td>
+                  <td class="num">{{ d.days }} 日</td>
+                  <td>
+                    <button v-if="d.allow_fix" class="btn btn-sm" :disabled="reconcileBusy"
+                            @click="openFix(d)">以柜台为准修正</button>
+                    <span v-else class="form-hint" style="margin:0">
+                      需连续 {{ reconcile.fix_min_days }} 日差异
+                    </span>
+                  </td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+          <div v-else class="empty-state">无未处理差异（盘前 09:20 / 盘后 15:10-15:30 自动对账）</div>
+        </div>
+      </div>
+    </div>
+
+    <div v-if="fixTarget" class="modal-mask" @click.self="fixTarget = null">
+      <div class="card modal-box" style="min-width:520px">
+        <div class="frame-title" style="margin-bottom:10px">
+          以柜台为准修正 · {{ fixTarget.code }} {{ fixTarget.name || '' }}
+        </div>
+        <div class="form-hint" style="margin:0 0 10px">
+          缠论台账 {{ fixTarget.chan_qty }} 股 / 柜台 {{ fixTarget.broker_qty }} 股（{{ fixTarget.kind_text }}，
+          连续 {{ fixTarget.days }} 日）。修正会写一张「对账人工修正」调整单把台账对齐柜台，
+          <b>不会下任何真实委托</b>，并记录操作人、时间、改前改后与原因。
+        </div>
+        <div class="form-line">
+          <label>操作人 <input v-model="fixForm.operator" class="field-select" placeholder="必填" /></label>
+          <label>修正价 <input v-model="fixForm.price" type="number" step="0.01"
+                             class="field-select" placeholder="留空=柜台成本价" /></label>
+        </div>
+        <div class="form-line">
+          <label style="flex:1">原因 <input v-model="fixForm.reason" class="field-select"
+                     placeholder="必填，例如：柜台已成交但回执未回填" /></label>
+        </div>
+        <div class="form-line" style="justify-content:flex-end">
+          <button class="btn btn-sm" @click="fixTarget = null">取消</button>
+          <button class="btn btn-sm btn-primary" :disabled="reconcileBusy" @click="doFix">确认修正</button>
         </div>
       </div>
     </div>
@@ -527,6 +935,57 @@ onMounted(() => { load(); loadHealth(); loadScheduler() })
         </div>
       </div>
     </div>
+
+    <div v-if="accountList" class="modal-mask" @click.self="accountList = null">
+      <div class="card modal-box" data-test="chan-account-modal" style="min-width:560px">
+        <div class="frame-title" style="margin-bottom:8px">
+          拉取账户 · {{ ENGINE_LABEL[accountList.engine] || accountList.engine }}</div>
+        <div class="form-hint" style="margin:0 0 10px">{{ accountList.note }}</div>
+        <div class="form-hint" style="margin:0 0 10px">
+          锁定前会先<b>校验</b>该账号（真连一次柜台/桥），<b>校验通过才写盘</b>；
+          写盘即生效、无需重启 Core（执行链每次执行都重新解析同一份 config.chan.account）。
+        </div>
+        <div v-if="accountErr" class="chan-msg chan-msg-error">{{ accountErr }}</div>
+        <div class="card table-wrap">
+          <table>
+            <thead><tr><th>引擎</th><th>账户 / 窗口</th><th>名称</th><th>可达</th>
+              <th>归属</th><th>操作</th></tr></thead>
+            <tbody>
+              <tr v-for="c in accountList.candidates" :key="c.engine + c.account">
+                <td>{{ ENGINE_LABEL[c.engine] || c.engine }}</td>
+                <td class="num">{{ c.account }}</td>
+                <td>{{ c.label }}</td>
+                <td>
+                  <span class="status-dot" :class="c.reachable === true ? 'online'
+                    : c.reachable === false ? 'offline' : ''" />
+                  {{ c.reachable === true ? '可达' : c.reachable === false ? '不可达' : '未知' }}
+                </td>
+                <td>{{ c.selected ? '当前生效' : '—' }}</td>
+                <td>
+                  <button class="btn btn-sm" :disabled="bindingBusy || c.selected"
+                    @click="doBindAccount(c)">锁定为缠论专属</button>
+                </td>
+              </tr>
+              <tr v-if="!accountList.candidates.length">
+                <td colspan="6" class="empty-state">没有枚举到候选账户（可手填后锁定）</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="form-line" style="margin-top:10px">
+          <label>手填账号 / 窗口标题
+            <input v-model="accountManual" class="field-select"
+              data-test="chan-account-manual"
+              :placeholder="engine === 'tdx_tq' ? '通达信资金账号，如 8899001234'
+                : engine === 'ths_ui' ? '交易窗口标题，如 网上股票交易系统5.0'
+                : '桥地址，如 http://127.0.0.1:8791'" /></label>
+          <button class="btn btn-sm" :disabled="bindingBusy || !accountManual.trim()"
+            @click="doBindManual">校验并锁定</button>
+        </div>
+        <div class="form-line" style="justify-content:flex-end">
+          <button class="btn btn-sm" @click="accountList = null">关闭</button>
+        </div>
+      </div>
+    </div>
   </div>
 </template>
 
@@ -540,6 +999,7 @@ onMounted(() => { load(); loadHealth(); loadScheduler() })
 .form-line label { display:inline-flex; align-items:center; gap:6px; color:var(--ink-soft); font-size:12px; }
 .form-line .field-select { width:auto; min-width:88px; }
 .form-hint { color:var(--ink-soft); font-size:12px; margin-top:10px; line-height:1.6; }
+.chan-warn-chip { color:var(--red); border-color:var(--red); background:var(--red-wash); }
 .gate-ok { color:var(--green); font-size:12px; margin-top:8px; }
 .detail-cell { max-width:340px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; color:var(--ink-soft); }
 .chan-codes { min-width:260px; }

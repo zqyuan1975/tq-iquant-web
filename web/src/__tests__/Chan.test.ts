@@ -31,6 +31,16 @@ vi.mock('../api/chan', () => ({
   runChanBacktest: vi.fn(),
   getChanBacktestReportUrl: (id: number) => `/api/chan/backtest/${id}/report`,
   getChanBacktestDetail: vi.fn().mockResolvedValue(null),
+  deleteChanBacktest: vi.fn().mockResolvedValue({
+    ok: true, run_id: 8, label: '#8 组合回测',
+    deleted: { files_removed: ['data/chan_reports/chan_backtest_8.html'], n_trades: 2 },
+  }),
+  deleteChanSheet: vi.fn().mockResolvedValue({
+    ok: true, sheet_id: 11, status: 'draft', label: '#11 000001 CHAN_B2/OPEN draft 2026-11-27',
+  }),
+  hideChanSheet: vi.fn().mockResolvedValue({
+    ok: true, sheet_id: 12, hidden: true, status: 'submitted',
+  }),
    getChanSheets: vi.fn().mockResolvedValue([]),
    executeChanSheet: vi.fn(),
    approveChanSheet: vi.fn(),
@@ -42,6 +52,47 @@ vi.mock('../api/chan', () => ({
    }),
    refreshChanData: vi.fn().mockResolvedValue({ ok: true, reason_code: null, message: '完成 0/0', results: [] }),
    getChanHoldingsCurve: vi.fn().mockResolvedValue({ rows: [] }),
+   getChanEngineStatus: vi.fn().mockResolvedValue({
+     mode: 'live', default_engine: 'tdx_tq',
+     preflight: { enabled: true, position_check: true },
+     engines: [{
+       engine: 'tdx_tq', mode: 'live', online: true,
+       checked_at: '2026-12-01T10:31:05+08:00',
+       last_heartbeat_at: '2026-12-01T10:31:05+08:00',
+       last_failure_at: '2026-12-01T09:40:00+08:00',
+       last_error: '桥端口无监听（桥进程未启动）',
+       offline_since: null, latency_ms: 18.4, age_seconds: 12,
+       positions: {
+         ok: true, at: '2026-12-01T10:31:05+08:00',
+         last_ok_at: '2026-12-01T10:31:05+08:00', age_seconds: 12, count: 1,
+         rows: [{ code: '000001', volume: 1000, available: 800, cost: 10.5 }],
+         error: null,
+       },
+       account: {
+         engine: 'tdx_tq', channel: 'tdx', account: '8899001234',
+         label: '******1234', source: 'platform', shared_with_platform: true,
+         key: 'tdx:8899001234',
+       },
+     }],
+   }),
+   probeChanEngine: vi.fn().mockResolvedValue({ engine: 'tdx_tq', mode: 'live', online: true }),
+   listChanAccounts: vi.fn().mockResolvedValue({
+     engine: 'tdx_tq', channel: 'tdx',
+     candidates: [
+       { engine: 'tdx_tq', channel: 'tdx', account: '8899001234',
+         label: '******1234', reachable: true, error: null, selected: true },
+       { engine: 'tdx_tq', channel: 'tdx', account: '6611223344',
+         label: '******3344', reachable: true, error: null, selected: false },
+     ],
+     current: { engine: 'tdx_tq', channel: 'tdx', account: '8899001234',
+                label: '******1234', source: 'platform',
+                shared_with_platform: true, locked: false, key: 'tdx:8899001234' },
+     note: '通达信 TQ 不提供账号枚举，这里只校验已知账号',
+   }),
+   bindChanAccount: vi.fn().mockResolvedValue({
+     engine: 'tdx_tq', channel: 'tdx', account: '6611223344', label: '******3344',
+     source: 'chan', shared_with_platform: false, locked: true, key: 'tdx:6611223344',
+   }),
  }))
 
 vi.mock('../api/chanTimetable', () => ({
@@ -251,9 +302,56 @@ describe('ChanReview.vue — 缠论投研页', () => {
     expect(w.find('[data-test="timetable-history-premarket"]').text()).toContain('有')
     expect(w.find('[data-test="timetable-history-hourly"]').text()).toContain('无')
   })
+
+  it('回测列表有删除入口：二次确认后调用删除接口（级联+审计由后端做）', async () => {
+    const { getChanBacktestRuns, deleteChanBacktest } = await import('../api/chan')
+    vi.mocked(getChanBacktestRuns).mockResolvedValue([{
+      id: 8, name: '组合回测', start_date: '2026-11-01', end_date: '2026-11-27',
+      status: 'completed', n_symbols: 120, coverage_from: '2025-02-28',
+    }])
+    const confirmMock = vi.fn((_msg?: string) => true)
+    vi.stubGlobal('confirm', confirmMock)
+    const w = mount(ChanReview)
+    await flushPromises()
+    await w.findAll('.tabs .btn')[2].trigger('click')
+    await flushPromises()
+
+    const btn = w.find('[data-test="chan-backtest-delete"]')
+    expect(btn.exists()).toBe(true)
+    await btn.trigger('click')
+    await flushPromises()
+
+    expect(confirmMock).toHaveBeenCalled()
+    // 确认文案必须讲清「级联删产物、不可恢复」
+    expect(String(confirmMock.mock.calls[0][0])).toContain('不可恢复')
+    expect(deleteChanBacktest).toHaveBeenCalledWith(8, { operator: '页面删除' })
+    expect(w.text()).toContain('已删除回测')
+    vi.unstubAllGlobals()
+  })
+
+  it('回测删除二次确认取消时不动接口', async () => {
+    const { getChanBacktestRuns, deleteChanBacktest } = await import('../api/chan')
+    vi.mocked(getChanBacktestRuns).mockResolvedValue([{
+      id: 9, name: '组合回测', start_date: '2026-11-01', end_date: '2026-11-27',
+      status: 'completed', n_symbols: 120, coverage_from: '2025-02-28',
+    }])
+    const confirmMock = vi.fn(() => false)
+    vi.stubGlobal('confirm', confirmMock)
+    const w = mount(ChanReview)
+    await flushPromises()
+    await w.findAll('.tabs .btn')[2].trigger('click')
+    await flushPromises()
+
+    await w.find('[data-test="chan-backtest-delete"]').trigger('click')
+    await flushPromises()
+    expect(deleteChanBacktest).not.toHaveBeenCalled()
+    vi.unstubAllGlobals()
+  })
 })
 
 describe('ChanLive.vue — 缠论实盘页', () => {
+  beforeEach(() => vi.clearAllMocks())
+
   it('四引擎可选，初始默认通达信 TQ + 实盘', async () => {
     const w = mount(ChanLive)
     await flushPromises()
@@ -271,6 +369,137 @@ describe('ChanLive.vue — 缠论实盘页', () => {
     expect((engineSel?.element as HTMLSelectElement).value).toBe('tdx_tq')
     const modeSel = selects.find(s => s.findAll('option').some(o => o.text() === '实盘'))
     expect((modeSel?.element as HTMLSelectElement).value).toBe('live')
+  })
+
+  it('展示引擎在线状态 / 最近成功 / 账户持仓同步（只读台账，不阻塞）', async () => {
+    const w = mount(ChanLive)
+    await flushPromises()
+    const panel = w.find('[data-test="chan-engine-panel"]')
+    expect(panel.exists()).toBe(true)
+    expect(panel.text()).toContain('通达信 TQ · 在线')
+    expect(panel.text()).toContain('账户持仓 1 只')
+    // 失败原因必须可读（不是「执行失败」这类兜底文案）
+    expect(panel.text()).toContain('桥端口无监听')
+    // 账户归属必须显式：不能让用户把平台账户的持仓当成缠论的
+    expect(panel.text()).toContain('账户 ******1234（与平台共用）')
+    expect(w.find('[data-test="chan-account-shared"]').exists()).toBe(true)
+    // 账户持仓明细（可卖数量单独可见，T+1 锁定能看出来）
+    expect(panel.text()).toContain('000001')
+    expect(panel.text()).toContain('800')
+  })
+
+  it('探测按钮触发显式探测（探活 + 持仓快照）', async () => {
+    const { probeChanEngine } = await import('../api/chan')
+    const w = mount(ChanLive)
+    await flushPromises()
+    const btn = w.findAll('button').find(b => b.text() === '探测引擎')
+    expect(btn).toBeTruthy()
+    await btn!.trigger('click')
+    await flushPromises()
+    expect(probeChanEngine).toHaveBeenCalledWith({ engine: 'tdx_tq', mode: 'live' })
+  })
+
+  it('账户未锁定：chip 明示未锁定且提示会被拦下', async () => {
+    const { getChanEngineStatus } = await import('../api/chan')
+    const base = await (getChanEngineStatus as any).getMockImplementation()()
+    const unlocked = {
+      ...base,
+      engines: base.engines.map((e: any) => ({
+        ...e, account: { ...e.account, locked: false, shared_with_platform: true },
+      })),
+    }
+    ;(getChanEngineStatus as any).mockResolvedValueOnce(unlocked)
+    const w = mount(ChanLive)
+    await flushPromises()
+    const chip = w.find('[data-test="chan-engine-account"]')
+    expect(chip.text()).toContain('未锁定')
+    const warn = w.find('[data-test="chan-account-shared"]')
+    expect(warn.text()).toContain('下单会被拒绝')
+    // 通达信不能枚举 → 必须明确引导手填 + 校验通过才写盘
+    expect(warn.text()).toContain('手填资金账号')
+    expect(warn.text()).toContain('校验通过才写盘')
+    expect(warn.text()).toContain('无需重启')
+    // 拉取账户入口必须在页面上（引导可操作）
+    expect(w.find('[data-test="chan-account-fetch"]').exists()).toBe(true)
+  })
+
+  it('拉取账户：列出候选（账号/名称/可达）并可锁定为缠论专属', async () => {
+    const { listChanAccounts, bindChanAccount } = await import('../api/chan')
+    const w = mount(ChanLive)
+    await flushPromises()
+    const fetchBtn = w.find('[data-test="chan-account-fetch"]')
+    await fetchBtn.trigger('click')
+    await flushPromises()
+    expect(listChanAccounts).toHaveBeenCalledWith({ engine: 'tdx_tq', mode: 'live' })
+    const modal = w.find('[data-test="chan-account-modal"]')
+    expect(modal.exists()).toBe(true)
+    expect(modal.text()).toContain('6611223344')
+    // 已生效那行的按钮禁用 → 只点未选中项对应的按钮
+    const btns = modal.findAll('button')
+      .filter(b => b.text() === '锁定为缠论专属' && b.attributes('disabled') === undefined)
+    expect(btns.length).toBe(1)
+    await btns[0].trigger('click')
+    await flushPromises()
+    expect(bindChanAccount).toHaveBeenCalledWith(
+      { engine: 'tdx_tq', account: '6611223344', mode: 'live' })
+  })
+
+  it('命令单：草稿可删除（二次确认），已提交/已成交只给隐藏', async () => {
+    const { getChanSheets, deleteChanSheet, hideChanSheet } = await import('../api/chan')
+    vi.mocked(getChanSheets).mockResolvedValue([{
+      id: 11, trade_date: '2026-11-27', code: '000001', name: '平安银行',
+      signal_name: 'CHAN_B2', signal_type: 'OPEN', target_ratio: 0.05,
+      stop_price: 10, tier: '①', status: 'draft', engine: null,
+      risk_checks: null, snapshot: { quantity: 1000 },
+    }])
+    const confirmMock = vi.fn((_msg?: string) => true)
+    vi.stubGlobal('confirm', confirmMock)
+    const w = mount(ChanLive)
+    await flushPromises()
+
+    const del = w.find('[data-test="chan-sheet-delete"]')
+    expect(del.exists()).toBe(true)
+    expect(w.find('[data-test="chan-sheet-hide"]').exists()).toBe(false)
+    await del.trigger('click')
+    await flushPromises()
+    expect(String(confirmMock.mock.calls[0][0])).toContain('不可恢复')
+    expect(deleteChanSheet).toHaveBeenCalledWith(11, { operator: '页面删除' })
+    expect(hideChanSheet).not.toHaveBeenCalled()
+    vi.unstubAllGlobals()
+  })
+
+  it('已提交的单不能删，只能隐藏；隐藏后可用「显示已隐藏」切换查看并恢复', async () => {
+    const { getChanSheets, deleteChanSheet, hideChanSheet } = await import('../api/chan')
+    const row = {
+      id: 12, trade_date: '2026-11-27', code: '600519', name: '贵州茅台',
+      signal_name: 'CHAN_B2', signal_type: 'OPEN', target_ratio: 0.05,
+      stop_price: 1400, tier: '②', status: 'submitted', engine: 'tdx_tq',
+      risk_checks: null, snapshot: { quantity: 100 }, hidden: false,
+    }
+    vi.mocked(getChanSheets).mockResolvedValue([row])
+    const confirmMock = vi.fn((_msg?: string) => true)
+    vi.stubGlobal('confirm', confirmMock)
+    const w = mount(ChanLive)
+    await flushPromises()
+
+    expect(w.find('[data-test="chan-sheet-delete"]').exists()).toBe(false)
+    await w.find('[data-test="chan-sheet-hide"]').trigger('click')
+    await flushPromises()
+    expect(deleteChanSheet).not.toHaveBeenCalled()
+    expect(hideChanSheet).toHaveBeenCalledWith(12, { hidden: true, operator: '页面操作' })
+
+    // 勾选「显示已隐藏」→ 带 include_hidden 重新拉取，隐藏行显示徽章 + 恢复按钮
+    vi.mocked(getChanSheets).mockResolvedValue([{ ...row, hidden: true }])
+    await w.find('[data-test="chan-sheet-show-hidden"]').setValue(true)
+    await flushPromises()
+    expect(getChanSheets).toHaveBeenLastCalledWith(undefined, true)
+    expect(w.text()).toContain('已隐藏')
+    const undo = w.find('[data-test="chan-sheet-unhide"]')
+    expect(undo.exists()).toBe(true)
+    await undo.trigger('click')
+    await flushPromises()
+    expect(hideChanSheet).toHaveBeenLastCalledWith(12, { hidden: false, operator: '页面操作' })
+    vi.unstubAllGlobals()
   })
 })
 

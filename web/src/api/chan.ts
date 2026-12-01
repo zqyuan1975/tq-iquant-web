@@ -75,6 +75,13 @@ export interface ChanSheet {
   filled_price?: number | null
   operator?: string | null
   note?: string | null
+  /** true = 已隐藏/归档（默认列表不显示，可切换查看；数据与审计链保留） */
+  hidden?: boolean
+  hidden_at?: string | null
+  hidden_by?: string | null
+  hidden_reason?: string | null
+  /** 人工利空阻断命中：页面标红（不改历史单状态） */
+  blocked?: boolean
 }
 
 export async function getChanReviewDates() {
@@ -132,8 +139,38 @@ export function getChanBacktestReportUrl(runId: number): string {
   return `/api/chan/backtest/${runId}/report`
 }
 
-export async function getChanSheets(status?: string) {
-  const res = await api.get<ApiResponse<ChanSheet[]>>('/chan/sheet', { params: { status } })
+export async function getChanSheets(status?: string, includeHidden = false) {
+  const res = await api.get<ApiResponse<ChanSheet[]>>('/chan/sheet', {
+    params: { status, include_hidden: includeHidden },
+  })
+  return res.data.data
+}
+
+/** 删除命令单（仅 draft/rejected/canceled；已提交或已成交后端返回 409）。 */
+export async function deleteChanSheet(id: number, req?: { operator?: string; reason?: string }) {
+  const res = await api.delete<ApiResponse<{
+    ok: boolean; sheet_id: number; status: string; label: string
+  }>>(`/chan/sheet/${id}`, { params: req || {} })
+  return res.data.data
+}
+
+/** 隐藏/恢复命令单（只允许已提交/已成交的单；hidden=false 即恢复）。 */
+export async function hideChanSheet(id: number, req: {
+  hidden: boolean; operator?: string; reason?: string
+}) {
+  const res = await api.post<ApiResponse<{
+    ok: boolean; sheet_id: number; hidden: boolean; status: string
+    already_hidden?: boolean
+  }>>(`/chan/sheet/${id}/hide`, req)
+  return res.data.data
+}
+
+/** 删除回测记录：级联清落盘报告 + 审计留痕（running 状态后端返回 409）。 */
+export async function deleteChanBacktest(runId: number, req?: { operator?: string; reason?: string }) {
+  const res = await api.delete<ApiResponse<{
+    ok: boolean; run_id: number; label: string
+    deleted: { files_removed: string[]; n_trades: number } & Record<string, unknown>
+  }>>(`/chan/backtest/${runId}`, { params: req || {} })
   return res.data.data
 }
 
@@ -171,6 +208,13 @@ export interface ChanHoldingRow {
   r_mult?: number | null
   stop_line?: number
   checks?: Array<{ name: string; triggered: boolean; reason: string }>
+  /** 对账差异（只标注，不改数量）：命中时页面标红 */
+  reconcile?: {
+    kind: string; kind_text: string; chan_qty: number; broker_qty: number
+    diff: number; days: number; allow_fix: boolean
+  }
+  /** 人工利空阻断：命中时提示「已阻断但仍持仓」，止损止盈仍生效 */
+  blocked?: { reason: string; until_date?: string | null; created_at?: string } | null
 }
 
 export async function getChanHoldings(asof?: string) {
@@ -181,6 +225,122 @@ export async function getChanHoldings(asof?: string) {
     position_count?: number
     note?: string
   }>>('/chan/holdings', { params: { asof } })
+  return res.data.data
+}
+
+export interface ChanReconcileItem {
+  code: string
+  name?: string | null
+  kind: 'qty_diff' | 'chan_only' | 'broker_only' | string
+  kind_text: string
+  chan_qty: number
+  broker_qty: number
+  broker_available?: number
+  diff: number
+  first_seen: string
+  last_seen: string
+  days: number
+  allow_fix: boolean
+}
+
+export interface ChanReconcileStatus {
+  last_run_at: string | null
+  last_ok_at: string | null
+  last_result: {
+    ok: boolean
+    at: string
+    engine: string
+    mode: string
+    n_chan: number | null
+    n_broker: number | null
+    n_diff: number
+    n_new_alert?: number
+    n_resolved?: number
+    error: string | null
+  } | null
+  n_open: number
+  open: ChanReconcileItem[]
+  rule: string
+  threshold: number
+  fix_min_days: number
+  slots: Record<string, string>
+}
+
+export async function getChanReconcile() {
+  const res = await api.get<ApiResponse<ChanReconcileStatus>>('/chan/reconcile')
+  return res.data.data
+}
+
+export async function runChanReconcile(req: { engine?: string; mode?: string } = {}) {
+  const res = await api.post<ApiResponse<{
+    ok: boolean; n_diff?: number; n_chan?: number; n_broker?: number
+    n_new_alert?: number; n_resolved?: number; open?: ChanReconcileItem[]
+  }>>('/chan/reconcile/run', req)
+  return res.data.data
+}
+
+export async function fixChanReconcile(req: {
+  code: string; operator: string; reason: string; price?: number
+}) {
+  const res = await api.post<ApiResponse<{
+    ok: boolean; applied?: boolean; code?: string; sheet_id?: number
+    chan_before?: number; broker_after?: number; delta?: number
+    message?: string; error?: string
+  }>>('/chan/reconcile/fix', req)
+  return res.data.data
+}
+
+export interface ChanBlacklistEntry {
+  code: string
+  name?: string | null
+  reason: string
+  until_mode: 'today' | 'date' | 'forever' | string
+  until_date?: string | null
+  until_text: string
+  status: 'active' | 'released' | 'expired' | string
+  created_at: string
+  operator: string
+  released_at?: string | null
+  released_by?: string | null
+  release_reason?: string | null
+  skipped_rounds?: string[]
+}
+
+export interface ChanBlacklistStatus {
+  entries: ChanBlacklistEntry[]
+  n_active: number
+  today: string
+  rule: string
+}
+
+export async function getChanBlacklist() {
+  const res = await api.get<ApiResponse<ChanBlacklistStatus>>('/chan/blacklist')
+  return res.data.data
+}
+
+export async function blockChanCode(req: {
+  code: string; reason: string; operator: string; name?: string
+  until_mode: 'today' | 'date' | 'forever'; until_date?: string
+}) {
+  const res = await api.post<ApiResponse<{
+    entry?: ChanBlacklistEntry; voided_sheet_ids?: number[]
+    canceled_sheet_ids?: number[]; unable_cancel_sheet_ids?: number[]
+  }>>('/chan/blacklist/block', req)
+  return res.data.data
+}
+
+export async function releaseChanCode(req: { code: string; operator: string; reason?: string }) {
+  const res = await api.post<ApiResponse<{ entry?: ChanBlacklistEntry; skipped_rounds?: string[] }>>(
+    '/chan/blacklist/release', req)
+  return res.data.data
+}
+
+export async function liquidateChanCode(req: {
+  code: string; operator: string; reason: string; confirm: boolean
+}) {
+  const res = await api.post<ApiResponse<{
+    sheet_id?: number; quantity?: number; status?: string; code?: string
+  }>>('/chan/blacklist/liquidate', req)
   return res.data.data
 }
 
@@ -303,5 +463,113 @@ export async function toggleChanScheduler(enabled: boolean) {
 
 export async function toggleChanAutoTrade(enabled: boolean) {
   const res = await api.post<ApiResponse<ChanSchedulerStatus>>('/chan/auto-trade/toggle', { enabled })
+  return res.data.data
+}
+
+// ---------------- 交易引擎在线与账户持仓（下单前 fail-closed 校验） ----------------
+
+export interface ChanAccountPosition {
+  code: string
+  volume: number
+  available: number
+  cost: number
+}
+
+export interface ChanPositionSnapshot {
+  /** false = 读取失败（状态未知，绝不当空仓） */
+  ok: boolean
+  at: string | null
+  last_ok_at: string | null
+  age_seconds: number | null
+  /** 从未成功读取过为 null */
+  count: number | null
+  rows: ChanAccountPosition[]
+  error: string | null
+}
+
+/** 缠论侧真正生效的账户/通道绑定（source=platform 表示回退平台配置、与平台共用）。 */
+export interface ChanAccountBinding {
+  engine: string
+  channel: string
+  account: string
+  account_type?: string
+  label: string
+  source: 'chan' | 'platform' | 'unknown'
+  /** true = 未配置缠论专属账户，读的是平台那个账户（不具备账户隔离） */
+  shared_with_platform: boolean | null
+  /** 用户是否已显式锁定该引擎账户（false = 未锁定，实盘执行会被拦） */
+  locked?: boolean
+  key: string | null
+}
+
+export interface ChanAccountCandidate {
+  engine: string
+  channel: string
+  account: string
+  label: string
+  account_type?: string
+  url?: string
+  reachable: boolean | null
+  error: string | null
+  selected: boolean
+}
+
+export interface ChanAccountList {
+  engine: string
+  channel: string
+  candidates: ChanAccountCandidate[]
+  current: ChanAccountBinding
+  note: string
+}
+
+/** 拉取账户：从柜台/桥枚举候选账户（只读，不写配置）。 */
+export async function listChanAccounts(req: { engine: string; mode?: string }) {
+  const res = await api.get<ApiResponse<ChanAccountList>>('/chan/accounts', {
+    params: req, timeout: 60000,
+  })
+  return res.data.data
+}
+
+/** 锁定账户：把选中的账号写进 config.chan.account，之后即为缠论专属。 */
+export async function bindChanAccount(req: { engine: string; account: string; mode?: string }) {
+  const res = await api.post<ApiResponse<ChanAccountBinding>>('/chan/account/bind', req)
+  return res.data.data
+}
+
+export interface ChanEngineState {
+  engine: string
+  mode: string
+  /** null = 从未探测（未知） */
+  online: boolean | null
+  checked_at: string | null
+  last_heartbeat_at: string | null
+  last_failure_at: string | null
+  last_error: string | null
+  offline_since: string | null
+  latency_ms: number | null
+  age_seconds: number | null
+  positions: ChanPositionSnapshot
+  account?: ChanAccountBinding | null
+}
+
+export interface ChanEngineStatus {
+  mode: string
+  default_engine: string
+  engines: ChanEngineState[]
+  preflight: { enabled: boolean; position_check: boolean }
+}
+
+/** 引擎在线台账（后端只读内存，不新发探针；页面刷新不会卡通道）。 */
+export async function getChanEngineStatus(mode?: string) {
+  const res = await api.get<ApiResponse<ChanEngineStatus>>('/chan/engine-status', {
+    params: mode ? { mode } : {},
+  })
+  return res.data.data
+}
+
+/** 显式探测一次：只读探活 + 账户持仓快照（不下单）。 */
+export async function probeChanEngine(req: { engine: string; mode?: string }) {
+  const res = await api.post<ApiResponse<ChanEngineState>>('/chan/engine-probe', req,
+    { timeout: 60000 })   // TDX/同花顺探活含一次真实连接，给足 60s
   return res.data.data
 }
