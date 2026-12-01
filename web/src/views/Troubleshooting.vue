@@ -4,8 +4,8 @@ import { RouterLink } from 'vue-router'
 import PageHeader from '../components/PageHeader.vue'
 import {
   getHealthOverview, getTdxGateStatus, setTdxGateOverride,
-  clearTdxGateOverride, liquidateAllSessions,
-  type HealthOverview, type TdxGateStatus,
+  clearTdxGateOverride, liquidateAllSessions, getLiveEngineRegistry,
+  type HealthOverview, type TdxGateStatus, type LiveEngineRegistry,
 } from '../api'
 
 interface PlaybookCheck {
@@ -270,12 +270,47 @@ async function load() {
   }
 }
 
+// ---- 引擎注册表（进程 vs DB）：排查「DB 已 stopped 但进程仍在写」 ----
+const registry = ref<LiveEngineRegistry | null>(null)
+const registryLoading = ref(false)
+const registryError = ref('')
+
+const registryMismatches = computed(() => {
+  const r = registry.value
+  if (!r) return [] as string[]
+  const out: string[] = []
+  for (const e of r.engines || []) {
+    if (e.mismatch) {
+      out.push(`会话 #${e.session_id}：本进程引擎仍在跑，DB 状态为 ${e.db_status}`)
+    }
+  }
+  for (const e of r.db_active_without_engine || []) {
+    out.push(`会话 #${e.session_id}：DB 认为在跑（${e.db_status}），但本进程没有该引擎`)
+  }
+  return out
+})
+
+async function loadRegistry() {
+  registryLoading.value = true
+  registryError.value = ''
+  try {
+    registry.value = await getLiveEngineRegistry()
+  } catch (e) {
+    registryError.value = '读取引擎注册表失败：'
+      + (e instanceof Error ? e.message : String(e))
+  } finally {
+    registryLoading.value = false
+  }
+}
+
 onMounted(() => {
   load()
   void loadGate()
+  void loadRegistry()
   timer = setInterval(() => {
     load()
     void loadGate()
+    void loadRegistry()
   }, 30000)
 })
 
@@ -475,6 +510,65 @@ onUnmounted(() => {
         <button class="btn" :disabled="liquidating" @click="liquidateModal = false">取消</button>
       </div>
     </div>
+  </div>
+
+  <!-- 引擎注册表：进程内引擎 vs DB 会话状态（错配会导致「stop 静默成功却不停机」） -->
+  <div class="card" style="padding:14px;margin-bottom:12px" data-test="engine-registry">
+    <div class="ts-head">
+      <div>
+        <b>引擎注册表（进程 vs DB）</b>
+        <span v-if="registry" class="ts-time">
+          pid {{ registry.pid }} · 端口 {{ registry.port ?? '—' }} ·
+          注册引擎 {{ registry.engines.length }} 个
+        </span>
+      </div>
+      <button class="btn btn-sm" :disabled="registryLoading" @click="loadRegistry">
+        {{ registryLoading ? '读取中…' : '刷新' }}
+      </button>
+    </div>
+    <div v-if="registryError" style="color:var(--red);font-size:13px;margin-top:8px">{{ registryError }}</div>
+    <template v-else-if="registry">
+      <div v-if="registryMismatches.length" style="margin-top:8px">
+        <div v-for="(m, i) in registryMismatches" :key="i" style="color:var(--red);font-size:12px">
+          {{ m }}
+        </div>
+      </div>
+      <p v-else class="ts-src" style="margin:8px 0 0">
+        进程内引擎与 DB 会话状态一致，无错配。
+      </p>
+      <div class="ts-section">
+        <div class="ts-section-title">本进程已注册引擎</div>
+        <div v-if="!registry.engines.length" class="ts-src">本进程没有注册任何引擎（未运行会话，或引擎在其他进程）。</div>
+        <div v-else class="table-wrap">
+          <table>
+            <thead><tr><th>会话</th><th>引擎运行</th><th>DB 状态</th><th>启动时刻</th><th>最近 tick</th><th>诊断</th></tr></thead>
+            <tbody>
+              <tr v-for="e in registry.engines" :key="e.session_id">
+                <td>#{{ e.session_id }}</td>
+                <td>{{ e.running ? '运行中' : '已停止' }}</td>
+                <td>{{ e.db_status || '—' }}</td>
+                <td>{{ e.started_at || '—' }}</td>
+                <td>{{ e.last_tick_at || '—' }}</td>
+                <td>
+                  <span class="badge" :class="e.mismatch ? 'badge-red' : 'badge-green'">
+                    {{ e.mismatch ? '进程在跑 / DB 已停' : '一致' }}
+                  </span>
+                </td>
+              </tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+      <div v-if="registry.db_active_without_engine.length" class="ts-section">
+        <div class="ts-section-title" style="color:var(--red)">DB 认为在跑但本进程无引擎</div>
+        <ul class="ts-problems">
+          <li v-for="e in registry.db_active_without_engine" :key="e.session_id" class="error">
+            会话 #{{ e.session_id }}：DB 状态 {{ e.db_status }}，停机会静默成功但不会真的停止
+            —— 实例可能在其他进程运行，请先确认是否多开。
+          </li>
+        </ul>
+      </div>
+    </template>
   </div>
 
   <div class="ts-grid">

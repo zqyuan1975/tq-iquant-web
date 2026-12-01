@@ -17,7 +17,9 @@ import {
   listPairingPlans, createPairingPlan, evaluatePairingPlan,
   approvePairingPlan, deletePairingPlan, getPairingPlan,
   getPairingHealth, resumePairingHealth, retirePairingHealth,
+  getPairingEligibility,
   listBacktestRunGroups, getBacktestRunGroup,
+  getBacktestRunGroupAggregate, cancelBacktestRunGroup,
   runMultiBacktest,
 } from '../api'
 import type {
@@ -38,7 +40,8 @@ import type {
   CapitalUtilizationStats,
   CashOutletItem, CashOutletEvaluation,
   PairingPlanSummary, PairingPlanDetail, PairingHealthHistory,
-  BacktestRunGroupSummary, BacktestRunGroupDetail,
+  PairingEligibility,
+  BacktestRunGroupSummary, BacktestRunGroupDetail, BacktestRunGroupAggregate,
   GateReleaseResult,
 } from '../api'
 import { gateLabel, LAYER_LABEL, ACTION_LABEL } from '../utils/liveEvents'
@@ -1896,6 +1899,106 @@ async function toggleRunGroup(group: BacktestRunGroupSummary) {
 async function toggleRunGroups() {
   runGroupOpen.value = !runGroupOpen.value
   if (runGroupOpen.value) await loadRunGroups()
+}
+
+// ---- 0021 E3：组级取消 / 聚合曲线（后端聚合落库后冻结，接口只读不重算） ----
+const runGroupFeedback = ref('')
+const runGroupCancelBusy = ref<Record<number, boolean>>({})
+const runGroupAggregate = ref<Record<number, BacktestRunGroupAggregate | null>>({})
+const runGroupAggregateBusy = ref<Record<number, boolean>>({})
+
+async function onCancelRunGroup(g: BacktestRunGroupSummary) {
+  const ok = window.confirm(
+    `确认取消多组合回测批 #${g.id}「${g.name}」？\n\n`
+    + '影响：\n'
+    + '· 组内运行中成员共享同一取消事件，任一成员取消即中止整批；\n'
+    + '· 引擎在下一根 bar 前退出，已跑部分不落半截结果；\n'
+    + '· 已完成的成员记录与聚合结果保留不动。',
+  )
+  if (!ok) return
+  runGroupCancelBusy.value = { ...runGroupCancelBusy.value, [g.id]: true }
+  runGroupFeedback.value = ''
+  try {
+    const r = await cancelBacktestRunGroup(g.id)
+    runGroupFeedback.value = `已对运行组 #${r.group_id} 下发取消：`
+      + `运行中成员 ${r.running_members.join('、') || '无'}；`
+      + `已置位取消 ${r.cancel_requested.join('、') || '无'}（整批生效）。`
+      + '成员将在下一根 bar 前退出，可稍后刷新查看状态。'
+    await loadRunGroups()
+    if (runGroupExpandedId.value === g.id) {
+      runGroupDetail.value = await getBacktestRunGroup(g.id)
+    }
+  } catch (e) {
+    runGroupFeedback.value = `取消失败：${errMsg(e)}`
+  } finally {
+    const next = { ...runGroupCancelBusy.value }
+    delete next[g.id]
+    runGroupCancelBusy.value = next
+  }
+}
+
+async function toggleRunGroupAggregate(g: BacktestRunGroupSummary) {
+  if (runGroupAggregate.value[g.id]) {
+    const next = { ...runGroupAggregate.value }
+    delete next[g.id]
+    runGroupAggregate.value = next
+    return
+  }
+  runGroupAggregateBusy.value = { ...runGroupAggregateBusy.value, [g.id]: true }
+  try {
+    const agg = await getBacktestRunGroupAggregate(g.id)
+    runGroupAggregate.value = {
+      ...runGroupAggregate.value,
+      [g.id]: (agg && (agg as BacktestRunGroupAggregate).series) ? agg as BacktestRunGroupAggregate : null,
+    }
+    if (!runGroupAggregate.value[g.id]) {
+      runGroupFeedback.value = `运行组 #${g.id} 尚无聚合曲线：成员全部完成并收尾后才会生成。`
+    }
+  } catch (e) {
+    runGroupFeedback.value = `聚合曲线读取失败：${errMsg(e)}`
+  } finally {
+    const next = { ...runGroupAggregateBusy.value }
+    delete next[g.id]
+    runGroupAggregateBusy.value = next
+  }
+}
+
+// ---- E1–E12 策略资格（拼盘可用性）只读判定 ----
+const eligPortfolioId = ref<number | null>(null)
+const eligScope = ref<'L2' | 'L3'>('L2')
+const eligBusy = ref(false)
+const eligError = ref('')
+const eligResult = ref<PairingEligibility | null>(null)
+const ELIG_STATUS_LABEL: Record<string, string> = {
+  ELIGIBLE: '可拼盘', WATCH: '观察（有告警）', INELIGIBLE: '不可拼盘', STALE: '参数已漂移',
+}
+
+function eligStatusClass(status: string | undefined): string {
+  if (status === 'ELIGIBLE') return 'badge-green'
+  if (status === 'WATCH') return 'badge-orange'
+  if (status === 'INELIGIBLE' || status === 'STALE') return 'badge-red'
+  return 'badge-gray'
+}
+
+async function checkEligibility() {
+  const pid = eligPortfolioId.value || pairingForm.value.portfolio_strategy_id
+  if (!pid) { eligError.value = '请先选择组合'; return }
+  eligBusy.value = true
+  eligError.value = ''
+  eligResult.value = null
+  try {
+    const data = await getPairingEligibility(pid, { scope: eligScope.value })
+    const anyData = data as any
+    if (anyData?.enabled === false) {
+      eligError.value = (anyData.reasons || []).join('；') || '资金池/拼盘开关未启用'
+      return
+    }
+    eligResult.value = data as PairingEligibility
+  } catch (e) {
+    eligError.value = errMsg(e)
+  } finally {
+    eligBusy.value = false
+  }
 }
 
 function openForm() {
@@ -4347,6 +4450,8 @@ watch(theme, () => {
       </div>
       <div v-if="runGroupOpen" style="margin-top:8px">
         <div v-if="runGroupsError" style="color:var(--red);margin-bottom:6px">{{ runGroupsError }}</div>
+        <div v-if="runGroupFeedback" class="note" data-test="run-group-feedback"
+             style="margin-bottom:6px;color:var(--ink-soft)">{{ runGroupFeedback }}</div>
         <div v-if="!runGroups.length" class="note">暂无运行组。发起多组合回测或 L3 拼盘回测后在此出现。</div>
         <div v-for="g in runGroups" :key="g.id" style="border-top:1px solid var(--line);padding:8px 0">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
@@ -4359,6 +4464,43 @@ watch(theme, () => {
             </span>
             <span v-if="g.pairing_plan_id" class="badge badge-blue">拼盘 #{{ g.pairing_plan_id }}</span>
             <span v-if="g.aggregate_frozen" class="badge badge-gray" title="聚合指标落库后冻结，只读">聚合已冻结</span>
+            <button v-if="g.status === 'running'" class="btn btn-sm" data-test="run-group-cancel"
+                    :disabled="runGroupCancelBusy[g.id]" @click="onCancelRunGroup(g)">
+              {{ runGroupCancelBusy[g.id] ? '取消中…' : '取消整批' }}
+            </button>
+            <button class="btn btn-sm" data-test="run-group-aggregate"
+                    :disabled="runGroupAggregateBusy[g.id]"
+                    :title="g.aggregate_frozen ? '显示已冻结的聚合曲线' : '尚未生成聚合（成员需全部完成）'"
+                    @click="toggleRunGroupAggregate(g)">
+              {{ runGroupAggregateBusy[g.id] ? '读取中…'
+                : runGroupAggregate[g.id] ? '收起聚合' : '聚合曲线' }}
+            </button>
+          </div>
+          <div v-if="runGroupAggregate[g.id]" data-test="run-group-aggregate-panel"
+               style="margin:6px 0 0 18px;border-left:2px solid var(--line);padding-left:10px">
+            <div style="display:flex;gap:14px;flex-wrap:wrap;font-size:12px">
+              <span>成员组合 <b>{{ runGroupAggregate[g.id]!.portfolio_count }}</b></span>
+              <span>初始资金 <b>{{ fmtMoney(runGroupAggregate[g.id]!.initial_capital) }}</b></span>
+              <span>期末合计 <b>{{ fmtMoney(runGroupAggregate[g.id]!.final_value) }}</b></span>
+              <span>合计收益
+                <b :style="{ color: (runGroupAggregate[g.id]!.total_return ?? 0) >= 0 ? 'var(--green)' : 'var(--red)' }">
+                  {{ runGroupAggregate[g.id]!.total_return === null ? '—'
+                    : fmtSignedPct(runGroupAggregate[g.id]!.total_return! * 100) }}
+                </b>
+              </span>
+              <span class="note">曲线 {{ runGroupAggregate[g.id]!.series.length }} 个交易日（同组合同日总市值求和，缺口日按前值携带）</span>
+            </div>
+            <table style="margin-top:6px">
+              <thead><tr><th>成员组合</th><th>期末市值</th><th>成交笔数</th><th>快照天数</th></tr></thead>
+              <tbody>
+                <tr v-for="p in runGroupAggregate[g.id]!.portfolios" :key="p.portfolio_strategy_id">
+                  <td>{{ poolName(p.portfolio_strategy_id) }}</td>
+                  <td>{{ fmtMoney(p.final_value) }}</td>
+                  <td>{{ p.trades_count }}</td>
+                  <td>{{ p.snapshots_count }}</td>
+                </tr>
+              </tbody>
+            </table>
           </div>
           <div v-if="runGroupExpandedId === g.id" style="margin:6px 0 0 18px">
             <div v-if="runGroupDetailBusy" class="note">加载成员…</div>
@@ -4977,6 +5119,68 @@ watch(theme, () => {
             L2：同组合内 1 个借款方；L3：可跨组合 2–3 个借款方，第 4 个按队列/拒绝策略处理。
             评估通过只代表可进入合并回测，不会启动实盘。
           </p>
+
+          <!-- E1–E12 资格自检：建拼盘前先看组合是否够格（只读，不写库） -->
+          <div class="form-group" data-test="pairing-eligibility">
+            <label class="group-label">策略资格自检（E1–E12，只读）</label>
+            <div style="display:flex;gap:10px;flex-wrap:wrap;align-items:flex-end">
+              <div class="field-row">
+                <span class="field-label">组合</span>
+                <select v-model.number="eligPortfolioId">
+                  <option :value="null" disabled>请选择组合</option>
+                  <option v-for="p in portfolios" :key="p.id" :value="p.id">{{ p.name }}</option>
+                </select>
+              </div>
+              <div class="field-row">
+                <span class="field-label">口径</span>
+                <select v-model="eligScope">
+                  <option value="L2">L2 同组合</option>
+                  <option value="L3">L3 跨组合</option>
+                </select>
+              </div>
+              <button class="btn btn-sm" data-test="pairing-eligibility-check"
+                      :disabled="eligBusy" @click="checkEligibility">
+                {{ eligBusy ? '判定中…' : '检查资格' }}
+              </button>
+              <span style="color:var(--ink-faint);font-size:12px">
+                缺省取该组合最近一条已完成回测；L3 口径下 E9 容量缺失按拒绝处理。
+              </span>
+            </div>
+            <div v-if="eligError" style="color:var(--red);margin-top:8px">{{ eligError }}</div>
+            <template v-if="eligResult">
+              <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:8px 0 6px">
+                <span class="badge" :class="eligStatusClass(eligResult.status)">
+                  {{ ELIG_STATUS_LABEL[eligResult.status || ''] || eligResult.status }}
+                </span>
+                <span style="font-size:12px;color:var(--ink-soft)">
+                  回测记录 #{{ eligResult.record_id ?? '—' }} ·
+                  口径 {{ eligResult.scope }} ·
+                  判定 {{ eligResult.decided_at }}
+                </span>
+                <span v-if="eligResult.codes?.length" style="font-size:12px;color:var(--red)">
+                  未通过：{{ eligResult.codes.map(c => c.code).join('、') }}
+                </span>
+                <span v-else style="font-size:12px;color:var(--green)">全部通过</span>
+              </div>
+              <div class="table-wrap" style="max-height:240px;overflow:auto">
+                <table>
+                  <thead><tr><th>检查项</th><th>结果</th><th>说明</th></tr></thead>
+                  <tbody>
+                    <tr v-for="c in eligResult.checks" :key="c.code">
+                      <td>{{ c.code }} {{ c.name }}</td>
+                      <td>
+                        <span class="badge" :class="c.passed ? 'badge-green'
+                          : (c.severity === 'reject' ? 'badge-red' : 'badge-orange')">
+                          {{ c.passed ? '通过' : (c.severity === 'reject' ? '拒绝' : '告警') }}
+                        </span>
+                      </td>
+                      <td style="color:var(--ink-soft);font-size:12px">{{ c.message }}</td>
+                    </tr>
+                  </tbody>
+                </table>
+              </div>
+            </template>
+          </div>
           <div class="form-group">
             <label class="group-label">拼盘配置</label>
             <div class="field-grid">

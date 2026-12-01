@@ -3,11 +3,12 @@ import { ref, onMounted } from 'vue'
 import PageHeader from '../components/PageHeader.vue'
 import {
   listCashOutlets, evaluateCashOutlet, registerCashOutlet,
+  getCashOutlet, updateCashOutlet, verifyCashOutlet,
   listCashOutletOps, createCashOutletOp, confirmCashOutletOp,
   rejectCashOutletOp, returnCashOutletOp, reconcileCashOutletOps,
 } from '../api'
 import type {
-  CashOutletItem, CashOutletEvaluation,
+  CashOutletItem, CashOutletEvaluation, CashOutletUpdatePayload,
   CashOutletOp, CashOutletOpsSummary,
 } from '../api'
 
@@ -69,9 +70,10 @@ function closeRegister() {
 
 function regErrMsg(e: unknown): string {
   const anyErr = e as any
+  // 404 说明后端没有这条路由（部署版本落后），不是业务错误：给通用提示，
+  // 不再写死「重启 Core 后生效」——路由已在当前后端提供，误导排查方向。
   if (anyErr?.response?.status === 404) {
-    return '登记接口暂不可用：新增路由需重启 Core 后才会加载，请重启后重试'
-      + '（前端已上线，无需重新构建）。'
+    return '登记接口不存在：当前后端版本可能落后于前端，请确认后端已更新到最新版本。'
   }
   return anyErr?.response?.data?.message || anyErr?.message || '登记失败，请稍后重试'
 }
@@ -241,6 +243,199 @@ async function evaluate(row: CashOutletItem) {
   }
 }
 
+// ===== 配置修改（PUT /capital/outlets/{id}）：只改配置，不动台账与验证证据 =====
+const showEdit = ref(false)
+const editBusy = ref(false)
+const editError = ref('')
+const editNotice = ref('')
+const editOriginal = ref<CashOutletItem | null>(null)
+const editForm = ref({
+  name: '', category: 'repo', channel: 'manual', channel_order_enabled: false,
+  liquidity: 't0', term_days: '' as string | number, risk_level: '',
+  inflow_certainty: '', min_amount: '', max_single_amount: '',
+  max_daily_amount: '', settlement_max_days: '' as string | number,
+  status: 'active', notes: '',
+})
+
+function fillEditForm(row: CashOutletItem) {
+  editForm.value = {
+    name: row.name || '',
+    category: row.category || 'repo',
+    channel: row.channel || 'manual',
+    channel_order_enabled: !!row.channel_order_enabled,
+    liquidity: row.liquidity || 't0',
+    term_days: row.term_days ?? '',
+    risk_level: row.risk_level || '',
+    inflow_certainty: row.inflow_certainty || '',
+    min_amount: row.min_amount || '',
+    max_single_amount: row.max_single_amount || '',
+    max_daily_amount: row.max_daily_amount || '',
+    settlement_max_days: row.settlement_max_days ?? '',
+    status: row.status || 'active',
+    notes: row.notes || '',
+  }
+}
+
+async function openEdit(row: CashOutletItem) {
+  editError.value = ''
+  editNotice.value = ''
+  editOriginal.value = row
+  fillEditForm(row)
+  showEdit.value = true
+  try {
+    const data = await getCashOutlet(row.id)
+    if (data.item) {
+      editOriginal.value = data.item
+      fillEditForm(data.item)
+    }
+  } catch (e) {
+    editError.value = errMsg(e)
+  }
+}
+
+function closeEdit() {
+  if (editBusy.value) return
+  showEdit.value = false
+}
+
+/** 只提交真正改过的字段（exclude_unset 语义），并给出人话差异。 */
+function buildEditPayload(): { payload: CashOutletUpdatePayload; changes: string[] } {
+  const o = editOriginal.value
+  const f = editForm.value
+  const payload: CashOutletUpdatePayload = {}
+  const changes: string[] = []
+  const cmp = <K extends keyof CashOutletUpdatePayload>(
+    key: K, label: string, next: CashOutletUpdatePayload[K] | string | number | undefined,
+  ) => {
+    const prev = (o as any)?.[key]
+    const norm = (v: unknown) => (v === '' || v === null || v === undefined ? null : String(v))
+    if (norm(prev) === norm(next)) return
+    payload[key] = next as any
+    changes.push(`${label}：${prev ?? '—'} → ${next === '' ? '—' : next}`)
+  }
+  cmp('name', '名称', f.name.trim())
+  cmp('category', '类型', f.category)
+  cmp('channel', '通道', f.channel)
+  cmp('channel_order_enabled', '程序化下单', f.channel !== 'manual' && f.channel_order_enabled)
+  cmp('liquidity', '流动性', f.liquidity)
+  cmp('term_days', '期限天数', f.liquidity === 'term' && f.term_days !== '' ? Number(f.term_days) : undefined)
+  cmp('risk_level', '风险等级', f.risk_level)
+  cmp('inflow_certainty', '回流确定性', f.inflow_certainty)
+  cmp('min_amount', '起投金额', f.min_amount.trim())
+  cmp('max_single_amount', '单笔上限', f.max_single_amount.trim())
+  cmp('max_daily_amount', '单日上限', f.max_daily_amount.trim())
+  cmp('settlement_max_days', '结算上限天数',
+    f.settlement_max_days === '' ? undefined : Number(f.settlement_max_days))
+  cmp('status', '状态', f.status)
+  cmp('notes', '备注', f.notes.trim())
+  return { payload, changes }
+}
+
+async function submitEdit() {
+  const { payload, changes } = buildEditPayload()
+  if (!changes.length) {
+    editError.value = '没有改动，未提交'
+    return
+  }
+  const target = editOriginal.value
+  const text = [
+    `确认修改现金出口「${target?.code ?? ''} ${target?.name ?? ''}」的配置？`,
+    '',
+    '影响：',
+    '· 只改配置参数，不产生台账、不划转、不下单；',
+    '· 之后的 C1–C8 评估与 P3 自动放行按新配置判定；',
+    '· 已有的验证证据与在途台账保持不变。',
+    '',
+    '改动：',
+    ...changes.map((c) => `· ${c}`),
+  ].join('\n')
+  if (!window.confirm(text)) return
+  editBusy.value = true
+  editError.value = ''
+  try {
+    const data = await updateCashOutlet(target!.id, payload)
+    showEdit.value = false
+    await load()
+    editNotice.value = `已更新 ${data.item.code} ${data.item.name}：${changes.join('；')}`
+    if (evaluation.value && evaluation.value.outlet_id === data.item.id) {
+      evaluation.value = null
+      evaluationError.value = '出口配置已变更，原评估结果已作废，请重新点击「评估」'
+    }
+  } catch (e) {
+    editError.value = errMsg(e)
+  } finally {
+    editBusy.value = false
+  }
+}
+
+// ===== C8 通道验证核验（POST /capital/outlets/{id}/verify）：只登记证据 =====
+const showVerify = ref(false)
+const verifyBusy = ref(false)
+const verifyError = ref('')
+const verifyNotice = ref('')
+const verifyTarget = ref<CashOutletItem | null>(null)
+const verifyForm = ref({ amount: '', result: '', valid_days: 365 })
+
+function openVerify(row: CashOutletItem) {
+  verifyTarget.value = row
+  verifyError.value = ''
+  verifyForm.value = {
+    amount: row.verify_amount || '',
+    result: '',
+    valid_days: 365,
+  }
+  showVerify.value = true
+}
+
+function closeVerify() {
+  if (verifyBusy.value) return
+  showVerify.value = false
+}
+
+async function submitVerify() {
+  const row = verifyTarget.value
+  if (!row) return
+  const amt = verifyForm.value.amount.trim()
+  const result = verifyForm.value.result.trim()
+  if (!amt || !(Number(amt) > 0)) {
+    verifyError.value = '验证金额必须 > 0'
+    return
+  }
+  if (!result) {
+    verifyError.value = '请填写验证结果（如：小额实盘买入+赎回成功，用时 3 分钟）'
+    return
+  }
+  const days = Number(verifyForm.value.valid_days) || 365
+  const text = [
+    `确认登记「${row.code} ${row.name}」的 C8 通道验证证据？`,
+    '',
+    `· 金额：${amt} 元`,
+    `· 有效期：${days} 天（到期后需重新核验）`,
+    '',
+    '影响：',
+    '· 仅登记验证证据，不发起任何委托或划转；',
+    '· 登记后该标的在有效期内满足 C8，可参与 P3 自动放行；',
+    '· 若实际未做小额实盘验证，请勿登记。',
+  ].join('\n')
+  if (!window.confirm(text)) return
+  verifyBusy.value = true
+  verifyError.value = ''
+  try {
+    await verifyCashOutlet(row.id, { amount: amt, result, valid_days: days })
+    showVerify.value = false
+    await load()
+    verifyNotice.value = `已登记 ${row.code} 的 C8 验证证据（金额 ${amt} 元，有效期 ${days} 天）`
+    if (evaluation.value && evaluation.value.outlet_id === row.id) {
+      evaluation.value = null
+      evaluationError.value = '验证证据已更新，请重新点击「评估」查看 C8 判定'
+    }
+  } catch (e) {
+    verifyError.value = errMsg(e)
+  } finally {
+    verifyBusy.value = false
+  }
+}
+
 function limitText(row: CashOutletItem): string {
   const parts: string[] = []
   if (row.min_amount) parts.push(`起 ${row.min_amount}`)
@@ -296,14 +491,19 @@ onMounted(load)
                 <td>{{ row.risk_level || '—' }}</td>
                 <td class="num">{{ limitText(row) }}</td>
                 <td>
-                  <span v-if="row.verified" class="badge badge-green">已验</span>
+                  <span v-if="row.verified" class="badge badge-green"
+                        :title="`验证金额 ${row.verify_amount || '—'}；${row.verify_result || '无说明'}`">已验</span>
                   <span v-else class="badge badge-gray">未验</span>
                   <span v-if="row.verify_expires_at" class="muted expires">至 {{ row.verify_expires_at }}</span>
                 </td>
                 <td>{{ row.status === 'active' ? '启用' : '归档' }}</td>
-                <td>
+                <td class="ops-cell">
                   <button class="btn" :disabled="evaluating === row.id" @click="evaluate(row)">
                     {{ evaluating === row.id ? '评估中…' : '评估' }}
+                  </button>
+                  <button class="btn" data-test="outlet-edit" @click="openEdit(row)">配置</button>
+                  <button class="btn" data-test="outlet-verify" @click="openVerify(row)">
+                    {{ row.verified ? '重新核验' : '核验 C8' }}
                   </button>
                 </td>
               </tr>
@@ -386,6 +586,8 @@ onMounted(load)
 
       <div v-if="opsError" class="card panel error">{{ opsError }}</div>
       <div v-if="regNotice" class="card panel reg-ok">{{ regNotice }}</div>
+      <div v-if="editNotice" class="card panel reg-ok" data-test="outlet-edit-notice">{{ editNotice }}</div>
+      <div v-if="verifyNotice" class="card panel reg-ok" data-test="outlet-verify-notice">{{ verifyNotice }}</div>
 
       <div v-if="opsSummary" class="card panel">
         <div class="eval-head">
@@ -531,6 +733,127 @@ onMounted(load)
           </div>
         </div>
       </div>
+
+      <!-- 配置修改（PUT /capital/outlets/{id}）：只改配置参数 -->
+      <div v-if="showEdit" class="modal-overlay" @click.self="closeEdit">
+        <div class="modal-content" data-test="outlet-edit-modal">
+          <h3>修改配置 · {{ editOriginal?.code }} {{ editOriginal?.name }}</h3>
+          <div class="reg-grid">
+            <label>名称
+              <input v-model="editForm.name" placeholder="可留空则沿用代码" />
+            </label>
+            <label>类型
+              <select v-model="editForm.category">
+                <option value="repo">逆回购</option>
+                <option value="etf_money">货基 ETF</option>
+                <option value="other">其他</option>
+              </select>
+            </label>
+            <label>通道
+              <select v-model="editForm.channel"
+                      @change="editForm.channel === 'manual' && (editForm.channel_order_enabled = false)">
+                <option value="manual">manual（仅人工）</option>
+                <option value="tq">tq</option>
+                <option value="qmt">qmt</option>
+                <option value="gj">gj</option>
+              </select>
+            </label>
+            <label>流动性
+              <select v-model="editForm.liquidity">
+                <option value="t0">T+0</option>
+                <option value="t1">T+1</option>
+                <option value="term">到期</option>
+              </select>
+            </label>
+            <label v-if="editForm.liquidity === 'term'">到期天数
+              <input v-model="editForm.term_days" type="number" min="1" max="7" />
+            </label>
+            <label>风险等级
+              <select v-model="editForm.risk_level">
+                <option value="R1">R1</option>
+                <option value="R2">R2</option>
+                <option value="">未评（C6 会拦住）</option>
+              </select>
+            </label>
+            <label>回流确定性
+              <select v-model="editForm.inflow_certainty">
+                <option value="certain">确定</option>
+                <option value="probable">可能（C7 提示）</option>
+                <option value="">未填</option>
+              </select>
+            </label>
+            <label>起投金额（元）
+              <input v-model="editForm.min_amount" placeholder="如 1000，可留空" />
+            </label>
+            <label>单笔上限（元）
+              <input v-model="editForm.max_single_amount" placeholder="可留空" />
+            </label>
+            <label>单日上限（元）
+              <input v-model="editForm.max_daily_amount" placeholder="可留空" />
+            </label>
+            <label>结算上限天数
+              <input v-model="editForm.settlement_max_days" type="number" min="0" />
+            </label>
+            <label>状态
+              <select v-model="editForm.status">
+                <option value="active">启用</option>
+                <option value="archived">归档（不再参与评估/放行）</option>
+              </select>
+            </label>
+            <label class="full">备注
+              <input v-model="editForm.notes" placeholder="可留空" />
+            </label>
+            <label class="reg-check full">
+              <input v-model="editForm.channel_order_enabled" type="checkbox"
+                     :disabled="editForm.channel === 'manual'" />
+              该通道支持程序化下单（manual 不支持）
+            </label>
+          </div>
+          <div class="muted reg-tip">
+            只改配置参数：不产生台账、不划转、不下单；改动立即影响后续 C1–C8 评估与 P3 自动放行判定，
+            已有验证证据与在途台账保持不变。
+          </div>
+          <div v-if="editError" class="error reg-msg">{{ editError }}</div>
+          <div class="modal-actions">
+            <button class="btn" :disabled="editBusy" @click="closeEdit">取消</button>
+            <button class="btn btn-primary" :disabled="editBusy" @click="submitEdit">
+              {{ editBusy ? '保存中…' : '保存修改' }}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      <!-- C8 核验：登记小额实盘验证证据 -->
+      <div v-if="showVerify" class="modal-overlay" @click.self="closeVerify">
+        <div class="modal-content" data-test="outlet-verify-modal">
+          <h3>核验 C8 · {{ verifyTarget?.code }} {{ verifyTarget?.name }}</h3>
+          <p class="muted" style="margin-top:-4px">
+            只登记验证证据，不发起任何交易。登记后该标的在有效期内满足 C8，
+            P3 自动放行才可能生效；到期需重新核验。
+          </p>
+          <div class="reg-grid">
+            <label>验证金额（元）
+              <input v-model="verifyForm.amount" placeholder="如 1000，必须 > 0" />
+              <span class="hint">实际小额实盘动用的金额，用于留痕核对。</span>
+            </label>
+            <label>有效期（天）
+              <input v-model.number="verifyForm.valid_days" type="number" min="1" max="3650" />
+              <span class="hint">默认 365 天，到期后 verified 视为失效。</span>
+            </label>
+            <label class="full">验证结果
+              <input v-model="verifyForm.result" placeholder="如：买入 1000 元当日赎回成功，费用 0.1 元" />
+              <span class="hint">写清操作与耗时，便于日后复核；最长 200 字。</span>
+            </label>
+          </div>
+          <div v-if="verifyError" class="error reg-msg">{{ verifyError }}</div>
+          <div class="modal-actions">
+            <button class="btn" :disabled="verifyBusy" @click="closeVerify">取消</button>
+            <button class="btn btn-primary" :disabled="verifyBusy" @click="submitVerify">
+              {{ verifyBusy ? '登记中…' : '确认核验' }}
+            </button>
+          </div>
+        </div>
+      </div>
     </template>
   </div>
 </template>
@@ -563,6 +886,7 @@ onMounted(load)
 .state-fail .check-name { color: var(--red); }
 .state-warn .check-name { color: var(--warn); }
 .expires { margin-left: 6px; font-size: 11px; }
+.ops-cell { display: flex; flex-wrap: wrap; gap: 6px; }
 .muted { color: var(--ink-faint); font-size: 12px; }
 .link-btn {
   background: none; border: none; padding: 0; margin-left: 4px; cursor: pointer;

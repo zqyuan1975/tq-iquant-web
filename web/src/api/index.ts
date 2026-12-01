@@ -2511,6 +2511,79 @@ export async function getManualActions(sessionId: number, limit = 100) {
   return res.data.data
 }
 
+/** I3 池外外部仓处置记录（include=纳入组合池 / ignore=永久忽略告警）。 */
+export interface LiveOutOfPoolAction {
+  id: number
+  live_session_id: number
+  stock_code: string
+  action: 'include' | 'ignore' | string
+  portfolio_strategy_id: number | null
+  note: string | null
+  created_at: string | null
+  updated_at: string | null
+}
+
+export async function listLiveOutOfPoolActions(sessionId: number) {
+  const res = await api.get<ApiResponse<LiveOutOfPoolAction[]>>(
+    `/live/sessions/${sessionId}/out-of-pool/actions`)
+  return res.data.data
+}
+
+/**
+ * I3 池外仓处置（写操作，落审计 + 刷新引擎内存）。
+ * include 需给 portfolio_strategy_id：把代码加进该组合当前股票池（PIT 组合补成员区间）。
+ */
+export async function recordLiveOutOfPoolAction(
+  sessionId: number,
+  payload: { stock_code: string; action: 'include' | 'ignore'
+    portfolio_strategy_id?: number; note?: string },
+) {
+  const res = await api.post<ApiResponse<LiveOutOfPoolAction>>(
+    `/live/sessions/${sessionId}/out-of-pool/actions`, payload)
+  return res.data.data
+}
+
+/** C5 实盘公司行为台账（手工事件 + 启发式送转识别），按生效日倒序。 */
+export interface LiveCorporateActionRow {
+  id: number
+  live_session_id: number
+  portfolio_strategy_id: number | null
+  code: string
+  event_type: string
+  ex_date: string | null
+  applied_date: string | null
+  amount: string | null
+  qty_delta: number | null
+  note: string | null
+  created_at: string | null
+}
+
+export async function getLiveCorporateActions(sessionId: number, limit = 200) {
+  const res = await api.get<ApiResponse<LiveCorporateActionRow[]>>(
+    `/live/sessions/${sessionId}/corporate-actions`, { params: { limit } })
+  return res.data.data
+}
+
+/** 进程内引擎注册表 vs DB 会话状态（排查「DB 已 stopped 但进程仍写」）。 */
+export interface LiveEngineRegistry {
+  pid: number
+  port: number | null
+  engines: {
+    session_id: number
+    running: boolean
+    started_at: string | null
+    last_tick_at: string | null
+    db_status: string | null
+    mismatch: boolean
+  }[]
+  db_active_without_engine: { session_id: number; db_status: string }[]
+}
+
+export async function getLiveEngineRegistry() {
+  const res = await api.get<ApiResponse<LiveEngineRegistry>>('/live/engine-registry')
+  return res.data.data
+}
+
 // ---------------------------------------------------------------------------
 // 桥连通状态 / 账户级风控线（2026-11-30 体检补齐入口）
 // ---------------------------------------------------------------------------
@@ -4652,6 +4725,42 @@ export async function listPairingPlans(params?: { scope?: string; status?: strin
   return res.data.data
 }
 
+// ---------------------------------------------------------------------------
+// E1–E12 策略资格只读判定（拼盘可用性）
+// ---------------------------------------------------------------------------
+export interface PairingEligibilityCheck {
+  code: string
+  name: string
+  passed: boolean
+  severity: 'reject' | 'warn' | string
+  message: string
+  detail?: Record<string, unknown> | null
+}
+
+export interface PairingEligibility {
+  enabled?: boolean
+  status?: string
+  reasons?: string[]
+  portfolio_strategy_id: number
+  record_id: number | null
+  scope: 'L2' | 'L3' | string
+  decided_at: string
+  codes: { code: string; severity: string; message: string }[]
+  checks: PairingEligibilityCheck[]
+  metrics: Record<string, unknown>
+  fingerprint: Record<string, unknown>
+}
+
+/** 组合策略的拼盘资格（只读）：缺省取该组合最近一条已完成回测。 */
+export async function getPairingEligibility(
+  portfolioStrategyId: number,
+  params?: { record_id?: number; scope?: 'L2' | 'L3' },
+) {
+  const res = await api.get<ApiResponse<PairingEligibility | { enabled: false; status: string; reasons: string[] }>>(
+    `/pairing/eligibility/${portfolioStrategyId}`, { params })
+  return res.data.data
+}
+
 export async function getPairingPlan(planId: number) {
   const res = await api.get<ApiResponse<PairingPlanDetail>>(`/pairing/plans/${planId}`)
   return res.data.data
@@ -4790,6 +4899,42 @@ export async function getBacktestRunGroup(groupId: number) {
   return res.data.data
 }
 
+/** 多组合回测批聚合曲线（各组合同日总市值求和；落库后冻结只读）。 */
+export interface BacktestRunGroupAggregate {
+  portfolio_count: number
+  initial_capital: string
+  final_value: string
+  total_return: number | null
+  series: { date: string; total_value: string }[]
+  portfolios: {
+    portfolio_strategy_id: number
+    final_value: string
+    trades_count: number
+    snapshots_count: number
+  }[]
+}
+
+export async function getBacktestRunGroupAggregate(groupId: number) {
+  const res = await api.get<ApiResponse<Partial<BacktestRunGroupAggregate>>>(
+    `/backtest/run-groups/${groupId}/aggregate`)
+  return res.data.data
+}
+
+export interface BacktestRunGroupCancelResult {
+  group_id: number
+  status: string
+  running_members: number[]
+  cancel_requested: number[]
+  all_batch: boolean
+}
+
+/** 组级取消：取消组内任一成员即中止整批（成员共享取消事件）。 */
+export async function cancelBacktestRunGroup(groupId: number) {
+  const res = await api.post<ApiResponse<BacktestRunGroupCancelResult>>(
+    `/backtest/run-groups/${groupId}/cancel`, {})
+  return res.data.data
+}
+
 // ---------------------------------------------------------------------------
 // 现金出口（0021 C4，只读影子；未验证一律 OUTLET_NOT_VERIFIED）
 // ---------------------------------------------------------------------------
@@ -4883,6 +5028,47 @@ export async function evaluateCashOutlet(
 ) {
   const res = await api.post<ApiResponse<CashOutletEvaluation>>(
     `/capital/outlets/${outletId}/evaluate`, payload)
+  return res.data.data
+}
+
+export async function getCashOutlet(outletId: number) {
+  const res = await api.get<ApiResponse<{ enabled: boolean; item: CashOutletItem }>>(
+    `/capital/outlets/${outletId}`)
+  return res.data.data
+}
+
+/** 只改配置：不产生台账、不影响已有验证证据以外的状态。 */
+export type CashOutletUpdatePayload = Partial<{
+  name: string
+  category: string
+  channel: string
+  channel_order_enabled: boolean
+  liquidity: string
+  term_days: number
+  settlement_max_days: number
+  min_amount: string
+  max_single_amount: string
+  max_daily_amount: string
+  min_increment: string
+  risk_level: string
+  inflow_certainty: string
+  status: string
+  notes: string
+}>
+
+export async function updateCashOutlet(outletId: number, payload: CashOutletUpdatePayload) {
+  const res = await api.put<ApiResponse<{ enabled: boolean; item: CashOutletItem }>>(
+    `/capital/outlets/${outletId}`, payload)
+  return res.data.data
+}
+
+/** C8 通道验证证据登记：只记录小额实盘结果，不发起任何交易。 */
+export async function verifyCashOutlet(
+  outletId: number,
+  payload: { amount: string; result: string; valid_days?: number; verified_at?: string },
+) {
+  const res = await api.post<ApiResponse<{ enabled: boolean; item: CashOutletItem }>>(
+    `/capital/outlets/${outletId}/verify`, payload)
   return res.data.data
 }
 

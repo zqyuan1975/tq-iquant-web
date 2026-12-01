@@ -23,6 +23,8 @@ import {
   getEmergencyState, pauseAllSessions, resumeAllSessions, type EmergencyState,
   submitManualOrder, submitManualTrade, manualClosePosition, adjustLiveCash,
   getManualActions, type ManualActionRow, type CashFlowType,
+  listLiveOutOfPoolActions, recordLiveOutOfPoolAction,
+  type LiveOutOfPoolAction, getLiveCorporateActions, type LiveCorporateActionRow,
   getLiveSessionBridgeStatus, type LiveBridgeStatus,
   getLiveAccountRisk, updateLiveAccountRisk, recoverLiveAccountRisk,
   type LiveAccountRisk,
@@ -414,6 +416,136 @@ const positions = ref<PositionRow[]>([])
 // 误读为组合净值的一部分。
 const poolPositions = computed(() => positions.value.filter((p) => p.out_of_pool !== true))
 const outOfPoolPositions = computed(() => positions.value.filter((p) => p.out_of_pool === true))
+
+// ---- I3 池外仓处置（include 纳入组合池 / ignore 永久忽略告警）----
+// 只处置告警与股票池成员关系：include 让下一轮采集按池内继承仓入账并扣减配置资金；
+// ignore 仅抑制 out_of_pool_position 告警，仓位仍展示、仍不参与风控/不占槽位/不代卖。
+const oopModal = ref(false)
+const oopTarget = ref<PositionRow | null>(null)
+const oopForm = ref<{ action: 'include' | 'ignore'; portfolio_id: number; note: string }>({
+  action: 'ignore', portfolio_id: 0, note: '',
+})
+const oopBusy = ref(false)
+const oopError = ref('')
+const oopFeedback = ref<{ ok: boolean; text: string } | null>(null)
+const oopActions = ref<LiveOutOfPoolAction[]>([])
+const oopActionsOpen = ref(false)
+const oopActionsLoading = ref(false)
+
+function sessionPortfolioOptions(): number[] {
+  const s = sessions.value.find((x) => x.id === watchedSessionId.value)
+  return s?.portfolio_ids || []
+}
+
+function openOutOfPoolModal(p: PositionRow) {
+  const opts = sessionPortfolioOptions()
+  const fallback = (p.portfolio_id ?? opts[0] ?? 0) as number
+  oopTarget.value = p
+  oopForm.value = {
+    action: 'ignore',
+    portfolio_id: opts.includes(fallback) ? fallback : (opts[0] ?? 0),
+    note: '',
+  }
+  oopError.value = ''
+  oopFeedback.value = null
+  oopModal.value = true
+}
+
+async function submitOutOfPoolAction() {
+  const p = oopTarget.value
+  const sid = watchedSessionId.value
+  if (!p || sid === null) return
+  const f = oopForm.value
+  const portfolioName = portfolioNameOf(f.portfolio_id)
+  if (f.action === 'include' && !f.portfolio_id) {
+    oopError.value = '纳入组合池需要先选择目标组合'
+    return
+  }
+  const impact = f.action === 'include'
+    ? `把 ${p.stock_code} 加入组合「${portfolioName}」当前股票池：\n`
+      + '· PIT 组合同步补一条 effective_from=今天的成员区间；\n'
+      + '· 下一轮持仓采集按池内继承仓导入虚拟账本，并按规则扣减配置资金；\n'
+      + '· 运行中会话立即刷新引擎内存（本 tick 后生效）；\n'
+      + '· 仍不代卖、不改其他持仓与卖出范围。'
+    : `把 ${p.stock_code} 标记为永久忽略：\n`
+      + '· 仅抑制 out_of_pool_position 告警（每日一条汇总事件不再提示）；\n'
+      + '· 仓位仍在持仓表展示，仍不参与风控、不占槽位、不代卖；\n'
+      + '· 不改股票池，不会入账。'
+  if (!window.confirm(`确认处置池外仓 ${p.stock_code}（${p.quantity} 股）？\n\n${impact}`)) return
+  oopBusy.value = true
+  oopError.value = ''
+  try {
+    await recordLiveOutOfPoolAction(sid, {
+      stock_code: p.stock_code,
+      action: f.action,
+      portfolio_strategy_id: f.action === 'include' ? f.portfolio_id : undefined,
+      note: f.note.trim() || undefined,
+    })
+    oopModal.value = false
+    oopFeedback.value = {
+      ok: true,
+      text: f.action === 'include'
+        ? `已把 ${p.stock_code} 纳入组合「${portfolioName}」股票池：下一轮持仓采集将按池内继承仓入账。`
+        : `已把 ${p.stock_code} 标记为永久忽略：告警已抑制，仓位仍仅展示。`,
+    }
+    await loadOutOfPoolActions()
+  } catch (e) {
+    oopError.value = (e as any)?.response?.data?.message || (e as Error)?.message || '处置失败'
+  } finally {
+    oopBusy.value = false
+  }
+}
+
+function portfolioNameOf(id: number): string {
+  if (!id) return '—'
+  return portfolios.value.find((p) => p.id === id)?.name || `#${id}`
+}
+
+async function loadOutOfPoolActions() {
+  const sid = watchedSessionId.value
+  if (sid === null) return
+  oopActionsLoading.value = true
+  try {
+    oopActions.value = await listLiveOutOfPoolActions(sid)
+  } catch {
+    oopActions.value = []
+  } finally {
+    oopActionsLoading.value = false
+  }
+}
+
+async function toggleOutOfPoolActions() {
+  oopActionsOpen.value = !oopActionsOpen.value
+  if (oopActionsOpen.value) await loadOutOfPoolActions()
+}
+
+// ---- C5 实盘公司行为台账（分红/送转/手工事件，按生效日倒序）----
+const corpActionsOpen = ref(false)
+const corpActions = ref<LiveCorporateActionRow[]>([])
+const corpActionsLoading = ref(false)
+const corpActionsError = ref('')
+
+async function toggleCorporateActions() {
+  corpActionsOpen.value = !corpActionsOpen.value
+  if (!corpActionsOpen.value) return
+  const sid = watchedSessionId.value
+  if (sid === null) return
+  corpActionsLoading.value = true
+  corpActionsError.value = ''
+  try {
+    corpActions.value = await getLiveCorporateActions(sid, 200)
+  } catch (e) {
+    corpActionsError.value = (e as any)?.response?.data?.message
+      || (e as Error)?.message || '读取公司行为台账失败'
+    corpActions.value = []
+  } finally {
+    corpActionsLoading.value = false
+  }
+}
+
+const CORP_EVENT_LABEL: Record<string, string> = {
+  dividend: '现金分红', split: '送转股', other: '其他',
+}
 // 名额口径解释（2026-11-30）：平台仓 = 平台自己买入且未平掉的持仓（platform_quantity>0，
 // 槽位闸唯一口径）；账户全仓 = 柜台快照里 quantity>0 的代码数（含原有/手工仓）。
 // 名额满但账户空仓时，这两个数字并排就能说明 actual 是「已占名额」而非持仓数。
@@ -3704,7 +3836,7 @@ onUnmounted(() => {
     <div v-if="wbTab === 'positions' && outOfPoolPositions.length > 0" class="table-wrap">
       <p style="margin:0 0 8px;font-weight:600">池外（不参与业绩）</p>
       <table>
-        <thead><tr><th>序号</th><th>代码</th><th>数量</th><th>成本价</th><th>市值（参考）</th><th>说明</th></tr></thead>
+        <thead><tr><th>序号</th><th>代码</th><th>数量</th><th>成本价</th><th>市值（参考）</th><th>说明</th><th>处置</th></tr></thead>
         <tbody>
           <tr v-for="(p, i) in outOfPoolPositions" :key="positionRowKey(p)">
             <td style="color:var(--ink-soft)">{{ i + 1 }}</td>
@@ -3715,13 +3847,83 @@ onUnmounted(() => {
                 池外·不参与业绩
               </span>
             </td>
+            <td>
+              <button class="btn btn-sm" data-test="out-of-pool-dispose"
+                      :disabled="oopBusy" @click="openOutOfPoolModal(p)">处置</button>
+            </td>
           </tr>
         </tbody>
       </table>
       <p style="margin:8px 0 0;color:var(--ink-soft);font-size:12px">
         这些代码不在本会话任何组合股票池：不计入虚拟净值、不参与风控、不占槽位、平台不代卖。
-        如需纳入策略管理，请把代码加入对应组合股票池。
+        可点「处置」纳入某个组合股票池（下一轮采集按池内继承仓入账），或永久忽略该告警（仓位仍仅展示）。
       </p>
+      <div v-if="oopFeedback" style="margin-top:6px;font-size:12px"
+           :style="{ color: oopFeedback.ok ? 'var(--ink-soft)' : 'var(--red)' }">
+        {{ oopFeedback.text }}
+      </div>
+      <div style="margin-top:8px">
+        <button class="btn btn-sm" data-test="out-of-pool-history" @click="toggleOutOfPoolActions">
+          {{ oopActionsOpen ? '收起处置记录' : '查看处置记录' }}
+        </button>
+        <template v-if="oopActionsOpen">
+          <div v-if="oopActionsLoading" style="font-size:12px;color:var(--ink-faint);margin-top:6px">加载中…</div>
+          <div v-else-if="!oopActions.length" style="font-size:12px;color:var(--ink-faint);margin-top:6px">
+            该会话还没有处置记录。
+          </div>
+          <table v-else style="margin-top:6px">
+            <thead><tr><th>代码</th><th>处置</th><th>目标组合</th><th>备注</th><th>时间</th></tr></thead>
+            <tbody>
+              <tr v-for="a in oopActions" :key="a.id">
+                <td>{{ a.stock_code }}</td>
+                <td>
+                  <span class="badge" :class="a.action === 'include' ? 'badge-blue' : 'badge-gray'">
+                    {{ a.action === 'include' ? '纳入组合池' : '永久忽略' }}
+                  </span>
+                </td>
+                <td>{{ a.portfolio_strategy_id ? portfolioNameOf(a.portfolio_strategy_id) : '—' }}</td>
+                <td style="color:var(--ink-soft)">{{ a.note || '—' }}</td>
+                <td style="color:var(--ink-soft)">{{ a.updated_at || a.created_at || '—' }}</td>
+              </tr>
+            </tbody>
+          </table>
+        </template>
+      </div>
+    </div>
+
+    <!-- C5 实盘公司行为台账（分红/送转/手工事件）：折叠懒加载 -->
+    <div v-if="wbTab === 'positions'" class="table-wrap" data-test="corporate-actions">
+      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+        <strong style="font-size:13px">公司行为台账（C5）</strong>
+        <button class="btn btn-sm" @click="toggleCorporateActions">
+          {{ corpActionsOpen ? '收起' : '展开查看' }}
+        </button>
+        <span style="font-size:12px;color:var(--ink-faint)">
+          已应用到虚拟账本的分红/送转与手工事件（事件唯一键幂等），只读
+        </span>
+      </div>
+      <template v-if="corpActionsOpen">
+        <div v-if="corpActionsLoading" style="font-size:12px;color:var(--ink-faint);margin-top:6px">加载中…</div>
+        <div v-else-if="corpActionsError" style="color:var(--red);font-size:12px;margin-top:6px">{{ corpActionsError }}</div>
+        <div v-else-if="!corpActions.length" style="font-size:12px;color:var(--ink-faint);margin-top:6px">
+          该会话暂无公司行为记录。
+        </div>
+        <table v-else style="margin-top:6px">
+          <thead><tr><th>代码</th><th>类型</th><th>除权日</th><th>生效日</th><th>金额</th><th>股数变动</th><th>组合</th><th>备注</th></tr></thead>
+          <tbody>
+            <tr v-for="c in corpActions" :key="c.id">
+              <td>{{ c.code }}</td>
+              <td>{{ CORP_EVENT_LABEL[c.event_type] || c.event_type }}</td>
+              <td>{{ c.ex_date || '—' }}</td>
+              <td>{{ c.applied_date || '—' }}</td>
+              <td>{{ c.amount ?? '—' }}</td>
+              <td>{{ c.qty_delta ?? '—' }}</td>
+              <td>{{ c.portfolio_strategy_id ? portfolioNameOf(c.portfolio_strategy_id) : '—' }}</td>
+              <td style="color:var(--ink-soft)">{{ c.note || '—' }}</td>
+            </tr>
+          </tbody>
+        </table>
+      </template>
     </div>
 
     <!-- 委托 -->
@@ -6028,6 +6230,51 @@ onUnmounted(() => {
       </div>
       <div class="modal-actions">
         <button @click="showGuide = false" class="btn btn-primary">知道了</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- I3 池外仓处置：include 纳入组合池 / ignore 永久忽略（写操作二次确认 + 审计） -->
+  <div v-if="oopModal" class="modal-overlay" data-test="out-of-pool-modal" @click.self="oopModal = false">
+    <div class="modal-content">
+      <h3>池外仓处置 · {{ oopTarget?.stock_code }}</h3>
+      <div class="modal-body">
+        <p class="form-hint" style="margin:0 0 10px">
+          持仓 {{ oopTarget?.quantity }} 股，成本 {{ fmtCost(oopTarget?.avg_cost ?? null) }}，
+          当前为「池外·不参与业绩」：不进虚拟净值、不参与风控、不占槽位、平台不代卖。
+        </p>
+        <div class="form-group">
+          <label>处置动作</label>
+          <select v-model="oopForm.action" data-test="out-of-pool-action">
+            <option value="ignore">ignore · 永久忽略告警（仓位仍仅展示）</option>
+            <option value="include">include · 纳入组合股票池（下一轮采集入账）</option>
+          </select>
+        </div>
+        <div v-if="oopForm.action === 'include'" class="form-group">
+          <label>目标组合</label>
+          <select v-model.number="oopForm.portfolio_id" data-test="out-of-pool-portfolio">
+            <option :value="0" disabled>请选择本会话的组合</option>
+            <option v-for="pid in sessionPortfolioOptions()" :key="pid" :value="pid">
+              {{ portfolioNameOf(pid) }}
+            </option>
+          </select>
+          <p class="form-hint" style="margin:4px 0 0">
+            纳入后下一轮持仓采集按池内继承仓导入虚拟账本，并按规则扣减配置资金；
+            PIT 组合同步补一条 effective_from=今天的成员区间；运行中会话立即刷新引擎内存。
+          </p>
+        </div>
+        <div class="form-group">
+          <label>备注（可选，写审计）</label>
+          <input v-model="oopForm.note" placeholder="如：账户原有仓，确认纳入策略管理" />
+        </div>
+        <p v-if="oopError" class="form-error">{{ oopError }}</p>
+      </div>
+      <div class="modal-actions">
+        <button class="btn btn-primary" :disabled="oopBusy"
+                data-test="out-of-pool-submit" @click="submitOutOfPoolAction">
+          {{ oopBusy ? '提交中…' : '提交处置' }}
+        </button>
+        <button class="btn" :disabled="oopBusy" @click="oopModal = false">取消</button>
       </div>
     </div>
   </div>
