@@ -13,10 +13,13 @@ from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
 from core.engine.event import OrderEvent, TradeType, SignalType
-from core.services.live_service import make_dispatcher
+
+from . import chan_broker
+from . import chan_engine_probe as probe
+from .chan_broker import ENGINES as ALLOWED_ENGINES
 
 
-ALLOWED_ENGINES = {"iquant": "iquant", "goldminer": "goldminer", "tdx_tq": "tdx", "ths_ui": "ths"}
+#: 缠论引擎键 → 平台通道名（唯一定义在 chan_broker.ENGINES，此处沿用旧名兼容）。
 VALID_TRANSITIONS = {
     "draft": {"approved", "rejected", "canceled"},
     "approved": {"submitted", "canceled"},
@@ -24,14 +27,41 @@ VALID_TRANSITIONS = {
     "submitted": {"filled", "canceled", "rejected"},
 }
 
+#: 建连入口：套用缠论专属账户绑定（execute / probe / worker 必须同一工厂）。
+#: 单测 monkeypatch 本模块的 make_dispatcher 即可整体替换建连。
+make_dispatcher = chan_broker.make_dispatcher
 
-def list_sheets(db, status: Optional[str] = None) -> List[Dict[str, Any]]:
+#: 可**真删**的状态：草稿（从未出过门）、柜台/执行器废单、已撤销。
+#: 已提交柜台或已成交的单审计链必须保留，只允许隐藏归档（见 ARCHIVABLE_STATUSES）。
+DELETABLE_STATUSES = frozenset({"draft", "rejected", "canceled"})
+#: 只允许隐藏/归档的状态：已到柜台或已成交（真删会断掉指令→回执→成交的追溯链）。
+ARCHIVABLE_STATUSES = frozenset({"submitted", "filled"})
+
+
+def _account_binding(eng: str, mode: str) -> Dict[str, Any]:
+    """账户绑定解析（失败不阻断执行：绑定信息缺失时按「未知来源」留痕）。"""
+    try:
+        return chan_broker.binding(eng, mode)
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def list_sheets(db, status: Optional[str] = None,
+                include_hidden: bool = False) -> List[Dict[str, Any]]:
+    """命令单列表：默认隐藏「已归档」的单（hidden_at 非空），可切换查看。
+
+    隐藏只是列表视图归档，不改 status——订单守护与持仓聚合仍按原状态消费，
+    否则隐藏一张在途单会让回执/止损监控看不见它。
+    """
     from core.models import ChanOrderSheet
     q = db.query(ChanOrderSheet)
     if status:
         q = q.filter(ChanOrderSheet.status == status)
+    if not include_hidden:
+        q = q.filter(ChanOrderSheet.hidden_at.is_(None))
     rows = q.order_by(ChanOrderSheet.id.desc()).limit(500).all()
     return [_serialize(r) for r in rows]
+
 
 
 def get_sheet(sheet_id: int, db) -> Optional[Dict[str, Any]]:
@@ -58,7 +88,112 @@ def _serialize(r) -> Dict[str, Any]:
         "requote_attempts": int(r.requote_attempts or 0),
         "operator": r.operator, "approved_at": str(r.approved_at) if r.approved_at else None,
         "note": r.note,
+        "hidden": r.hidden_at is not None,
+        "hidden_at": str(r.hidden_at) if r.hidden_at else None,
+        "hidden_by": r.hidden_by,
+        "hidden_reason": r.hidden_reason,
     }
+
+
+def _sheet_label(r) -> str:
+    return f"#{r.id} {r.code} {r.signal_name}/{r.signal_type} {r.status} {r.trade_date}"
+
+
+def delete_sheet(sheet_id: int, db, operator: str = "",
+                 reason: str = "") -> Dict[str, Any]:
+    """真删命令单：仅草稿 / 被拒 / 已撤销；其余状态返回 409 并说明原因。
+
+    已提交柜台或已成交的单不允许真删（指令→回执→成交的审计链会断），
+    改为 :func:`set_sheet_hidden` 隐藏归档；已批准（在途）连隐藏也不行。
+    """
+    from core.models import ChanOrderSheet
+    from . import chan_audit
+
+    r = db.get(ChanOrderSheet, sheet_id)
+    if r is None:
+        return {"ok": False, "code": 404, "error": f"命令单 #{sheet_id} 不存在"}
+    status = str(r.status or "")
+    if status in ARCHIVABLE_STATUSES:
+        return {"ok": False, "code": 409, "status": status,
+                "error": (f"命令单 #{sheet_id} 状态 {status}（已提交柜台/已成交）"
+                          "不允许删除：审计链必须保留，请改用「隐藏/归档」")}
+    if status not in DELETABLE_STATUSES:
+        return {"ok": False, "code": 409, "status": status,
+                "error": (f"命令单 #{sheet_id} 状态 {status} 不允许删除：只有草稿(draft)、"
+                          "被拒(rejected)、已撤销(canceled)可删除；已批准待提交属在途单，"
+                          "须先撤销或等待回执")}
+    detail = {
+        "status": status, "code": r.code, "name": r.name,
+        "signal_name": r.signal_name, "signal_type": r.signal_type,
+        "engine": r.engine, "order_ref": r.order_ref,
+        "broker_order_id": r.broker_order_id,
+        "filled_qty": r.filled_qty,
+        "filled_price": float(r.filled_price) if r.filled_price is not None else None,
+        "created_at": str(r.created_at) if r.created_at else None,
+        "note": r.note,
+    }
+    label = _sheet_label(r)
+    chan_audit.record(db, chan_audit.ACTION_SHEET_DELETE, chan_audit.TARGET_SHEET,
+                      sheet_id, label=label, operator=operator, reason=reason,
+                      detail=detail)
+    db.delete(r)
+    db.commit()
+    return {"ok": True, "sheet_id": sheet_id, "status": status,
+            "label": label, "deleted": detail}
+
+
+def set_sheet_hidden(sheet_id: int, db, hidden: bool, operator: str = "",
+                     reason: str = "") -> Dict[str, Any]:
+    """隐藏/恢复命令单（仅已提交/已成交的单可隐藏；不动 status、不删数据）。
+
+    已批准（在途）不允许隐藏：它随时会被执行，藏起来只会让回执/熔断看不见它；
+    草稿/被拒/已撤销应当直接删除而不是隐藏。两种都返回 409 说明原因。
+    """
+    from core.models import ChanOrderSheet
+    from . import chan_audit
+
+    r = db.get(ChanOrderSheet, sheet_id)
+    if r is None:
+        return {"ok": False, "code": 404, "error": f"命令单 #{sheet_id} 不存在"}
+    status = str(r.status or "")
+
+    if not hidden:
+        if r.hidden_at is None:
+            return {"ok": False, "code": 409, "status": status,
+                    "error": f"命令单 #{sheet_id} 未被隐藏，无需恢复"}
+        r.hidden_at = None
+        r.hidden_by = None
+        r.hidden_reason = None
+        chan_audit.record(db, chan_audit.ACTION_SHEET_UNHIDE, chan_audit.TARGET_SHEET,
+                          sheet_id, label=_sheet_label(r), operator=operator,
+                          reason=reason, detail={"status": status})
+        db.commit()
+        return {"ok": True, "sheet_id": sheet_id, "hidden": False,
+                "status": status}
+
+    if r.hidden_at is not None:
+        return {"ok": True, "sheet_id": sheet_id, "hidden": True,
+                "status": status, "already_hidden": True}
+    if status not in ARCHIVABLE_STATUSES:
+        if status in DELETABLE_STATUSES:
+            return {"ok": False, "code": 409, "status": status,
+                    "error": (f"命令单 #{sheet_id} 状态 {status} 可直接删除，无需隐藏；"
+                              "隐藏只用于必须保留审计链的已提交/已成交单")}
+        return {"ok": False, "code": 409, "status": status,
+                "error": (f"命令单 #{sheet_id} 状态 {status}（已批准待提交，在途）"
+                          "不能隐藏：请先撤销或等待成交回执")}
+
+    r.hidden_at = datetime.now()
+    r.hidden_by = (str(operator)[:40] if operator else None)
+    r.hidden_reason = (str(reason)[:200] if reason else None)
+    chan_audit.record(db, chan_audit.ACTION_SHEET_HIDE, chan_audit.TARGET_SHEET,
+                      sheet_id, label=_sheet_label(r), operator=operator,
+                      reason=reason,
+                      detail={"status": status, "code": r.code,
+                              "order_ref": r.order_ref,
+                              "broker_order_id": r.broker_order_id})
+    db.commit()
+    return {"ok": True, "sheet_id": sheet_id, "hidden": True, "status": status}
 
 
 def create_sheet(db, payload: Dict[str, Any]) -> Dict[str, Any]:
@@ -76,6 +211,22 @@ def create_sheet(db, payload: Dict[str, Any]) -> Dict[str, Any]:
         return {"ok": False, "error": reason, "detail": discipline.risk_checks_payload(gate)}
 
     sig_type = str(payload.get("signal_type") or "").upper()
+    # 人工利空阻断（2026-12-01）：名单内标的一律不建买入单（建单是最后一道闸）。
+    # 卖出/减仓不拦：已持仓的止损止盈默认继续生效，清仓走显式二次确认入口。
+    if sig_type in ("OPEN", "ADD"):
+        try:
+            from .chan_blacklist_service import is_blocked
+            hit = is_blocked(str(payload.get("code") or ""),
+                             str(payload.get("trade_date") or "")[:10] or None)
+        except Exception:  # noqa: BLE001  名单读取失败不阻断建单（其它闸仍在）
+            hit = None
+        if hit is not None:
+            return {"ok": False,
+                    "error": (f"{str(payload.get('code')).zfill(6)} 在人工利空阻断名单内："
+                              f"{hit.get('reason')}（有效期：{hit.get('until_date') or '手动解除'}）"),
+                    "detail": {"blacklist": {"code": hit.get("code"),
+                                             "reason": hit.get("reason"),
+                                             "until_date": hit.get("until_date")}}}
     # 命令单层三步法闸（2026-11-27）：OPEN/ADD 强制威科夫≥2 + 均线可操作，
     # 服务端按当日缓存复算（不采信调用方）；REDUCE/CLOSE 豁免（止损/止盈
     # 无条件执行铁律，不设选股闸）。
@@ -147,6 +298,58 @@ def _supports_price_type(dispatcher) -> bool:
         return False
 
 
+#: 必须显式给价的通道：TDX 下单框结构上必须有价（price<=0 直接拒单），
+#: THS 的 place_order 也按委托价填单。桥通道支持市价（price_type=market）。
+_PRICE_REQUIRED_ENGINES = frozenset({"tdx_tq", "ths_ui"})
+
+
+def _round_to_tick(price: float, code: str) -> float:
+    """按该标的 tick 向下取整到合法价位（买单不追高、卖单更易成交，保守方向）。"""
+    import math
+
+    try:
+        from core.engine.market_rules import tick_size
+        tick = float(tick_size(str(code)[:6]))
+    except Exception:  # noqa: BLE001
+        tick = 0.01
+    if tick <= 0:
+        tick = 0.01
+    return round(math.floor(price / tick + 1e-9) * tick, 3)
+
+
+def _resolve_price(engine: str, code: str, price: Optional[float],
+                   snap: Dict[str, Any]) -> tuple:
+    """分钟级执行的下单价来源（返回 (价, 来源)）。
+
+    优先级：调用方显式价 > 命令单 ``snapshot.signal_price``（判定当时的价，
+    持仓止盈止损建单时写入）> 纪律计算的计划入场价 ``entry_price``。
+    桥通道（iquant/goldminer）无价时保持市价单，语义不变。
+
+    TDX/THS **不接受**无价委托（TDX 直接 ``invalid order price``），此前这里
+    恒为 None → 手动/自动执行在默认引擎 tdx_tq 上必然失败，属「阻断成交」，
+    因此这两个通道必须有价，取不到就明确拒绝而不是把单打到柜台再报错。
+    """
+    try:
+        if price is not None and float(price) > 0:
+            return round(float(price), 3), "explicit"
+    except (TypeError, ValueError):
+        pass
+    if engine not in _PRICE_REQUIRED_ENGINES:
+        return None, "market"
+    candidates = (
+        (snap.get("signal_price"), "signal"),
+        ((snap.get("discipline_input") or {}).get("entry_price"), "entry"),
+        ((snap.get("discipline_computed") or {}).get("entry_price"), "entry"),
+    )
+    for value, source in candidates:
+        try:
+            if value is not None and float(value) > 0:
+                return _round_to_tick(float(value), code), source
+        except (TypeError, ValueError):
+            continue
+    return None, "missing"
+
+
 def approve_sheet(sheet_id: int, db, operator: str = "", approved: bool = True,
                   note: str = "") -> Optional[Dict[str, Any]]:
     from core.models import ChanOrderSheet
@@ -184,10 +387,8 @@ def execute_sheet(sheet_id: int, db, engine: Optional[str] = None,
 
     # 通道字段校验
     code = str(r.code)
-    if eng in ("iquant", "goldminer", "tdx_tq") and not code[:6].isdigit():
+    if eng in ("iquant", "goldminer", "tdx_tq", "ths_ui") and not code[:6].isdigit():
         return {"ok": False, "error": "股票代码必须是 6 位数字"}
-    if eng == "ths_ui" and (not code[:6].isdigit() or price is None or price <= 0):
-        return {"ok": False, "error": "同花顺通道要求 6 位代码且 price > 0"}
 
     # 数量只认生成端按 v1.2 仓位/账户资金算出的值；不再兜底 100 股，
     # 否则任何绕过纪律闸写入的命令单都能以固定数量下单，造成仓位失控。
@@ -221,7 +422,16 @@ def execute_sheet(sheet_id: int, db, engine: Optional[str] = None,
             return {"ok": False, "error": busy.message, "rule": busy.rule,
                     "detail": busy.payload}
     try:
-        return _execute_reserved(db, r, code, eng, mode, price, qty, snap)
+        # 分钟级执行的下单价（判定通过后立刻挂单，不再等下一根 30 分钟）：
+        # 显式价 > snapshot.signal_price（判定当时的价）> 计划入场价。放在互斥闸
+        # 之后：先回答「这个通道现在能不能动」，再回答「挂什么价」。
+        price, price_source = _resolve_price(eng, code, price, snap)
+        if price_source == "missing":
+            return {"ok": False,
+                    "error": ("命令单缺少可执行价格（signal_price / 计划入场价均缺失）："
+                              "%s 通道必须显式限价，拒绝下单（fail-closed）" % eng)}
+        return _execute_reserved(db, r, code, eng, mode, price, qty, snap,
+                                 price_source=price_source)
     finally:
         # 释放交易互斥占位：成功路径已把 submitted（live）落库，主链启动侧读 DB
         # 即可看到在途真单；失败路径释放，避免长时间占住键鼠档。
@@ -229,7 +439,8 @@ def execute_sheet(sheet_id: int, db, engine: Optional[str] = None,
 
 
 def _execute_reserved(db, r, code: str, eng: str, mode: str,
-                      price, qty: int, snap: Dict[str, Any]) -> Dict[str, Any]:
+                      price, qty: int, snap: Dict[str, Any],
+                      price_source: str = "explicit") -> Dict[str, Any]:
     """互斥占位已登记后的执行体（纪律复核 → 下单 → 落 submitted 回执）。"""
     # 执行前按当前独立线历史复核一次纪律闸，防止审批期间新增成交导致超频/超仓。
     from . import chan_discipline_service as discipline
@@ -253,7 +464,28 @@ def _execute_reserved(db, r, code: str, eng: str, mode: str,
             f"执行前复核数量由 {qty} 变为 {gate['computed']['quantity']}，拒绝执行")}
 
     try:
-        dispatcher = make_dispatcher(ALLOWED_ENGINES[eng], mode=mode, session_id=0)
+        # 账户绑定在构造前解析：下单、探测、守护必须落在同一个账户上
+        acct = _account_binding(eng, mode)
+        is_live = str(mode).lower() == "live"
+        guard_on = is_live and probe.preflight_enabled()
+        if guard_on:
+            # 账户锁定闸先跑：未锁定在建连之前就拒绝（不占通道、不猜账号）
+            gate = probe.account_gate(eng, mode, acct)
+            if not gate.get("ok"):
+                _note_preflight_block(db, r, gate)
+                return {"ok": False, "rule": gate.get("rule"),
+                        "error": gate.get("error"), "detail": gate.get("detail")}
+        dispatcher = make_dispatcher(eng, mode=mode, session_id=0)
+        # 执行前 fail-closed 校验（2026-12-01）：引擎在线 + 账户持仓事实。
+        # 仿真不下真单，不查真账户（也不占通道）；实盘离线/状态未知一律拒绝。
+        if guard_on:
+            pf = probe.preflight(eng, mode, code, r.signal_type, qty,
+                                 dispatcher=dispatcher, account=acct)
+            if not pf.get("ok"):
+                _note_preflight_block(db, r, pf)
+                return {"ok": False, "rule": pf.get("rule"),
+                        "error": pf.get("error") or "执行前校验未通过",
+                        "detail": pf.get("detail")}
         order = OrderEvent(
             strategy_id=900001, portfolio_id=0, stock_code=code,
             trade_type=TradeType.BUY if r.signal_type in ("OPEN", "ADD") else TradeType.SELL,
@@ -281,6 +513,17 @@ def _execute_reserved(db, r, code: str, eng: str, mode: str,
         except (ValueError, TypeError):
             snap = {}
         snap["execution_mode"] = str(mode)
+        # 下单价与来源留痕：守护追价以 last_order_price 为基准（每次 ±1 tick 递进），
+        # 复盘可查「这一单挂的是判定价还是人工价」。
+        snap["execution_price"] = float(price) if price else None
+        snap["price_source"] = price_source
+        if price:
+            snap["last_order_price"] = float(price)
+        # 账户指纹：守护据此发现「提交后账户被换掉」，杜绝跨账户串单
+        if acct:
+            snap["account_key"] = acct.get("key")
+            snap["account_label"] = acct.get("label")
+            snap["account_source"] = acct.get("source")
         r.snapshot = json.dumps(snap, ensure_ascii=False)
         r.submitted_at = datetime.utcnow()
         db.commit()
@@ -305,6 +548,25 @@ def _execute_reserved(db, r, code: str, eng: str, mode: str,
 
 
 _MUTEX_NOTE_TAG = "交易互斥拦截"
+_PREFLIGHT_NOTE_TAG = "执行前校验拦截"
+
+
+def _note_preflight_block(db, r, pf: Dict[str, Any]) -> None:
+    """把执行前校验的可读原因写进命令单 note（可见、可审计；同因去重）。
+
+    与交易互斥留痕同口径：命令单表无 live_session_id 外键，不能写主链决策事件。
+    """
+    try:
+        text = f"{_PREFLIGHT_NOTE_TAG}：{pf.get('error') or '未通过'}"
+        if _PREFLIGHT_NOTE_TAG in str(r.note or "") and text[:120] in str(r.note or ""):
+            return
+        r.note = (((str(r.note) + "；") if r.note else "") + text)[:500]
+        db.commit()
+    except Exception:  # noqa: BLE001 — 留痕失败不得改变拦截结论
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def _note_mutex_block(db, r, message: str) -> None:

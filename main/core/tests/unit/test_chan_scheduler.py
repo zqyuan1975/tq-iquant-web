@@ -1,4 +1,4 @@
-"""缠论调度器 + 持仓期止盈自动化测试。
+﻿"""缠论调度器 + 持仓期止盈自动化测试。
 
 调度器纯函数化：信号/刷新/盘中判定全部注入桩；时钟注入；
 会话工厂注入（不碰 core.db 全局）。真实判据链（create_sheet 纪律闸）
@@ -59,8 +59,13 @@ def _fresh_state():
     sched.state["auto_executed"] = []
     sched.state["auto_errors"] = []
     sched.state["errors"] = []
+    sched.state["boundaries_done"] = []
+    sched._last_boundary_key = None
+    sched._pending_buy_key = None
     yield
     sched.state["day"] = None
+    sched._last_boundary_key = None
+    sched._pending_buy_key = None
     sched.set_auto_trade(False)
 
 
@@ -126,7 +131,7 @@ def test_boundary_1430_auto_builds_open_sheet(monkeypatch, db_factory):
     hit_row = {"code": "000333", "name": "美的集团", "status": "ok",
                "entry_ok": True, "detail": "30分MACD金叉；底分型有"}
     monkeypatch.setattr(sched, "run_intraday",
-                        lambda codes, include_forming=False: {"rows": [hit_row]})
+                        lambda codes, include_forming=False, expected_bar=None: {"rows": [hit_row]})
 
     now = datetime(2026, 11, 30, 14, 30, 5)
     out = sched.run_boundary(now, session_factory=db_factory)
@@ -157,7 +162,7 @@ def test_boundary_other_bars_do_not_build(monkeypatch, db_factory):
     monkeypatch.setattr("core.chan.chan_data_service.refresh",
                         lambda codes=None, count=15, full=False: {"ok": True})
     monkeypatch.setattr(sched, "run_intraday",
-                        lambda codes, include_forming=False: {"rows": [
+                        lambda codes, include_forming=False, expected_bar=None: {"rows": [
                             {"code": "000333", "status": "ok", "entry_ok": True}]})
     out = sched.run_boundary(datetime(2026, 11, 30, 13, 30, 0),
                              session_factory=db_factory)
@@ -174,7 +179,7 @@ def test_no_trigger_no_sheet(monkeypatch, db_factory):
     monkeypatch.setattr("core.chan.chan_data_service.refresh",
                         lambda codes=None, count=15, full=False: {"ok": True})
     monkeypatch.setattr(sched, "run_intraday",
-                        lambda codes, include_forming=False: {"rows": [
+                        lambda codes, include_forming=False, expected_bar=None: {"rows": [
                             {"code": "000333", "status": "ok", "entry_ok": False,
                              "detail": "30分MACD未金叉；底分型无"}]})
     out = sched.run_boundary(datetime(2026, 11, 30, 14, 30, 5),
@@ -365,3 +370,191 @@ def test_auto_trade_execute_failure_recorded(monkeypatch):
     assert out == []
     assert sched.state["auto_errors"][0]["sheet_id"] == 11
     assert "栏目互斥" in sched.state["auto_errors"][0]["error"]
+
+
+# ---------------- 14:30 唯一买入窗口：补跑 / 重试 / 放弃 ----------------
+
+def _stub_window_chain(monkeypatch, hit: bool = True):
+    """盘中判定链桩：一条买入信号 + 30 分确认（建单走真实纪律闸算量）。"""
+    from core.chan import chan_scheduler as sched
+    monkeypatch.setattr(sched, "_run_signals",
+                        lambda codes, day: {"rows": [_sig_row()]})
+    monkeypatch.setattr(sched, "run_intraday",
+                        lambda codes, include_forming=False, expected_bar=None: {"rows": [
+                            {"code": "000333", "name": "美的集团", "status": "ok",
+                             "entry_ok": hit, "detail": "30分MACD金叉；底分型有"}]})
+
+
+def test_buy_window_is_half_open_and_auto_execute_stops_at_1450(monkeypatch):
+    """窗口上界 [14:30,14:50)：14:50 整点不自动执行（与纪律闸口径一致）。"""
+    from core.chan import chan_scheduler as sched
+    assert sched._in_buy_window(datetime(2026, 11, 30, 14, 29, 59)) is False
+    assert sched._in_buy_window(datetime(2026, 11, 30, 14, 30, 0)) is True
+    assert sched._in_buy_window(datetime(2026, 11, 30, 14, 49, 59)) is True
+    assert sched._in_buy_window(datetime(2026, 11, 30, 14, 50, 0)) is False
+
+    calls = _stub_exec(monkeypatch)
+    sched.set_auto_trade(True)
+    out = sched.auto_execute_sheets(
+        None, [{"sheet_id": 12, "code": "000333", "signal_type": "OPEN"}],
+        datetime(2026, 11, 30, 14, 50))
+    assert out and out[0]["skipped"] == "out_of_buy_window"
+    assert calls["approve"] == []
+
+
+def test_1430_refresh_blocked_retries_inside_window(monkeypatch, db_factory):
+    """14:30 刷新被 TQ 闸拒绝 → 不放弃，窗口内下一轮重试并照样建单。"""
+    from core.chan import chan_scheduler as sched
+    calls = []
+
+    def _refresh(codes=None, count=15, full=False):
+        calls.append(1)
+        if len(calls) == 1:
+            return {"ok": False, "reason_code": "gate_blocked", "message": "实盘优先"}
+        return {"ok": True}
+
+    monkeypatch.setattr("core.chan.chan_data_service.refresh", _refresh)
+    _stub_window_chain(monkeypatch)
+
+    out1 = sched._tick(datetime(2026, 11, 30, 14, 30, 5), session_factory=db_factory)
+    assert out1["sheets"] == []
+    assert sched._pending_buy_key == "2026-11-30|14:30"
+
+    out2 = sched._tick(datetime(2026, 11, 30, 14, 31, 0), session_factory=db_factory)
+    assert len(out2["sheets"]) == 1, out2
+    assert sched._pending_buy_key is None
+
+
+def test_1430_stale_bar_does_not_judge_and_retries(monkeypatch, db_factory):
+    """14:30 收线根还没落（缓存最后一根仍是 14:00）→ 不判定不建单，窗口内重试。"""
+    from core.chan import chan_scheduler as sched
+    monkeypatch.setattr("core.chan.chan_data_service.refresh",
+                        lambda codes=None, count=15, full=False: {"ok": True})
+    calls = {"n": 0}
+
+    def _intra(codes, include_forming=False, expected_bar=None):
+        calls["n"] += 1
+        assert expected_bar == "14:30"
+        if calls["n"] == 1:
+            return {"rows": [{"code": "000333", "status": "stale_bar",
+                              "entry_ok": False, "stale": True,
+                              "last_bar": "2026-11-30 14:00"}]}
+        return {"rows": [{"code": "000333", "status": "ok", "entry_ok": True,
+                          "detail": "30分MACD金叉；底分型有"}]}
+
+    monkeypatch.setattr(sched, "_run_signals", lambda codes, day: {"rows": [_sig_row()]})
+    monkeypatch.setattr(sched, "run_intraday", _intra)
+
+    out1 = sched._tick(datetime(2026, 11, 30, 14, 30, 5), session_factory=db_factory)
+    assert out1["bar_ready"] is False and out1["sheets"] == []
+    assert sched._pending_buy_key == "2026-11-30|14:30"
+
+    out2 = sched._tick(datetime(2026, 11, 30, 14, 31, 0), session_factory=db_factory)
+    assert len(out2["sheets"]) == 1, out2
+    assert sched._pending_buy_key is None
+
+
+def test_1432_catch_up_when_boundary_tick_skipped(monkeypatch, db_factory):
+    """整点轮次被跳过（线程忙 / 进程 14:32 才起来）→ 窗口内补跑一次并建单。"""
+    from core.chan import chan_scheduler as sched
+    monkeypatch.setattr("core.chan.chan_data_service.refresh",
+                        lambda codes=None, count=15, full=False: {"ok": True})
+    _stub_window_chain(monkeypatch)
+
+    out = sched._tick(datetime(2026, 11, 30, 14, 32, 0), session_factory=db_factory)
+    assert len(out["sheets"]) == 1, out
+    # 补跑成功后不再重复补跑（同一天只建一次单，另有 _has_open_sheet_today 兜底）
+    assert sched._tick(datetime(2026, 11, 30, 14, 33, 0),
+                       session_factory=db_factory) is None
+
+
+def test_retry_gives_up_at_1448_and_records_reason(monkeypatch, db_factory):
+    """到补跑时限（14:48）仍未完成 → 停止重试并显式记「当日放弃」。"""
+    from core.chan import chan_scheduler as sched
+    monkeypatch.setattr("core.chan.chan_data_service.refresh",
+                        lambda codes=None, count=15, full=False:
+                        {"ok": False, "reason_code": "gate_blocked", "message": "实盘优先"})
+    _stub_window_chain(monkeypatch)
+
+    sched._tick(datetime(2026, 11, 30, 14, 30, 5), session_factory=db_factory)
+    assert sched._pending_buy_key == "2026-11-30|14:30"
+    assert sched._tick(datetime(2026, 11, 30, 14, 49, 0),
+                       session_factory=db_factory) is None
+    assert sched._pending_buy_key is None
+    assert any("当日放弃" in str(e.get("error")) for e in sched.state["errors"])
+
+
+# ---------------- 分批止盈去重（跨日）+ 移动止盈线持久化 ----------------
+
+def test_auto_tp_pending_sheet_blocks_across_days(monkeypatch, db):
+    """昨日未执行的 TP1 草稿今天仍挡住同档建单（同一档不允许卖两次）。"""
+    from core.chan.chan_holdings_service import auto_take_profit_sheets
+    from core.models import ChanOrderSheet
+    _seed_filled_buy(db, qty=2000, entry=90.0, stop=87.0)
+    pending = ChanOrderSheet(
+        trade_date=date(2026, 11, 29), code="000333", name="美的集团",
+        signal_name="TP1", signal_type="REDUCE", status="draft",
+        engine="tdx_tq", snapshot=json.dumps({"quantity": 1000}))
+    db.add(pending)
+    db.commit()
+    monkeypatch.setattr("core.chan.chan_holdings_service.run_holdings",
+                        lambda positions, asof=None: _holdings_rows([{
+                            "code": "000333", "name": "美的集团", "quantity": 2000,
+                            "orig_quantity": 2000, "entry_price": 90.0,
+                            "initial_stop": 87.0, "signal": "止盈",
+                            "action": "减仓50%", "detail": "触及1.5R",
+                            "tp_stage": 1, "r_mult": 1.6,
+                        }]))
+    out = auto_take_profit_sheets(db, asof="2026-11-30")
+    assert out["created"] == []
+    assert out["skipped"] and out["skipped"][0]["pending_sheet_id"] == pending.id
+
+    # 昨日单被撤销 → 不再挡（允许按当轮信号重新建单）
+    pending.status = "canceled"
+    db.commit()
+    out2 = auto_take_profit_sheets(db, asof="2026-11-30")
+    assert len(out2["created"]) == 1
+
+
+def test_stop_line_persists_and_never_moves_down(monkeypatch, tmp_path):
+    """stage>=2 余仓移动止盈线落盘并在重启后注入；只上不下；换仓后作废。"""
+    from core.chan import chan_holdings_service as hs
+    state = tmp_path / "holdings_state.json"
+    monkeypatch.setattr(hs, "_state_path", lambda: state)
+
+    monkeypatch.setattr(hs, "run_holdings",
+                        lambda positions, asof=None: {"rows": [
+                            {"code": "000333", "tp_stage": 2, "stop_line": 95.5,
+                             "entry_price": 90.0}]})
+    pos = [{"code": "000333", "tp_stage": 2, "stop_line": 0.0,
+            "entry_price": 90.0, "quantity": 400}]
+    hs.run_holdings_stateful(pos, asof="2026-11-30")
+    assert json.loads(state.read_text(encoding="utf-8"))["000333"]["stop_line"] == 95.5
+
+    # 进程重启（重新读文件）：旧线注入，且更低的线不会把它改小
+    seen = {}
+
+    def _fake(positions, asof=None):
+        seen["stop_line"] = float(positions[0]["stop_line"] or 0)
+        return {"rows": [{"code": "000333", "tp_stage": 2, "stop_line": 95.0,
+                          "entry_price": 90.0}]}
+
+    monkeypatch.setattr(hs, "run_holdings", _fake)
+    pos2 = [{"code": "000333", "tp_stage": 2, "stop_line": 0.0,
+             "entry_price": 90.0, "quantity": 400}]
+    hs.run_holdings_stateful(pos2, asof="2026-11-30")
+    assert seen["stop_line"] == 95.5
+    assert json.loads(state.read_text(encoding="utf-8"))["000333"]["stop_line"] == 95.5
+
+    # 同一代码清仓后重新建仓（均价不同）→ 旧线作废，不误触发移动止损
+    seen2 = {}
+
+    def _fake2(positions, asof=None):
+        seen2["stop_line"] = float(positions[0]["stop_line"] or 0)
+        return {"rows": [{"code": "000333", "tp_stage": 2, "stop_line": 0}]}
+
+    monkeypatch.setattr(hs, "run_holdings", _fake2)
+    pos3 = [{"code": "000333", "tp_stage": 2, "stop_line": 0.0,
+             "entry_price": 80.0, "quantity": 400}]
+    hs.run_holdings_stateful(pos3, asof="2026-11-30")
+    assert seen2["stop_line"] == 0.0

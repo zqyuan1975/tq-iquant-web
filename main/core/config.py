@@ -431,6 +431,10 @@ def _defaults() -> dict:
                 "max_req_per_second_max": 36.0,
                 "high_streak_threshold": 3,
                 "max_raise_tiers": 1,
+                # 利用率告警冷却（秒）与长期低负载回落档位的轮数（2026-12-01）：
+                # 压力只看轮次耗时；rps 吃满只展示，不告警、不抬档。
+                "alert_cooldown_seconds": 600,
+                "relax_streak_threshold": 6,
                 "protected_fallback_enabled": True,
                 "protected_fallback_window_start": "14:55",
                 "protected_fallback_window_end": "14:57",
@@ -667,6 +671,19 @@ def _defaults() -> dict:
             },
             "default_engine": "tdx_tq",
             "execution_mode": "live",         # 缠论实盘初始默认：通达信 TQ 真实下单（人工确认队列前置）
+            # 缠论专用账户（2026-12-01，用户口径：账户必须显式锁定，系统不猜）：
+            # 四个引擎各一个配置项，填好即绑定；留空＝「未锁定」，实盘执行会被
+            # preflight 拦下（规则 account_unlocked），不会静默默认用平台账户下单。
+            # 确认要共用平台账户时置 allow_shared_platform: True 显式放行。
+            "account": {
+                "tdx": "",                    # 通达信资金账号
+                "account_type": "",           # 空＝回退 tq_trade.account_type
+                "ths_window_title": "",       # 同花顺窗口标题（不同窗口=不同登录账号）
+                "iquant_live_url": "",        # 缠论专用 QMT 真实资金桥
+                "iquant_simulation_url": "",
+                "goldminer_url": "",          # 缠论专用掘金桥（账户由桥内终端登录决定）
+                "allow_shared_platform": False,
+            },
             "order_timeout_seconds": 180,     # submitted 超时撤单阈值（与主链同默认）
             "requote_max_attempts": 2,        # 撤单收敛后追价重下次数上限
             "order_poll_seconds": 5,          # 生命周期守护轮询间隔

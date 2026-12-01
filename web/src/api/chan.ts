@@ -575,3 +575,127 @@ export async function probeChanEngine(req: { engine: string; mode?: string }) {
     { timeout: 60000 })   // TDX/同花顺探活含一次真实连接，给足 60s
   return res.data.data
 }
+
+// ---------------- 运行监控（七块聚合；无数据一律 null，绝不用 0 冒充） ----------------
+
+export type ChanSeverity = 'ok' | 'warn' | 'error'
+
+export interface ChanMonitorPulse {
+  next_bar_close: string | null
+  rounds_done: string[]
+  n_rounds: number
+  last_run: string | null
+  last_error: { error?: string } | null
+  n_errors: number
+  /** 非空表示 14:30 轮次仍挂在买入窗口内重试（"YYYY-MM-DD|14:30"） */
+  pending_buy_retry: string | null
+  /** idle=空闲 / retrying=窗口内重试 / abandoned=当日已放弃 */
+  state: 'idle' | 'retrying' | 'abandoned' | string
+  scheduler_running: boolean | null
+  auto_trade_enabled: boolean | null
+  severity: ChanSeverity
+}
+
+export interface ChanMonitorData {
+  ok?: boolean
+  error?: string
+  reason_code?: string | null
+  message?: string | null
+  target_date?: string | null
+  expected_date?: string | null
+  /** 日线是否已 settled（target_date >= expected_date） */
+  day_settled: boolean | null
+  stale_days?: number | null
+  n_files?: number | null
+  guard_ok?: boolean | null
+  last_bar: { code: string; label: string; closed: boolean } | null
+  lag_minutes: number | null
+  stale_codes: string[] | null
+  n_watched?: number
+  severity: ChanSeverity
+}
+
+export interface ChanMonitorFunnel {
+  pool: number | null
+  three_step_pass: number | null
+  confirm_hit: number | null
+  sheets_created: number | null
+  executed: number | null
+  filled: number | null
+  rejects_top: Array<{ reason: string; count: number }> | null
+  severity: ChanSeverity
+}
+
+export interface ChanMonitorSheets {
+  counts: Record<string, number> | null
+  n_inflight: number | null
+  oldest_inflight_seconds: number | null
+  requote_attempts: number | null
+  timeout_cancels: number | null
+  avg_slippage_pct: number | null
+  severity: ChanSeverity
+}
+
+export interface ChanMonitorHoldingRow {
+  code: string
+  name: string | null
+  quantity: number
+  /** T+1 可卖；持仓快照缺失或过期时为 null */
+  available: number | null
+  tp_stage: number
+  entry_price: number | null
+  price: number | null
+  initial_stop: number | null
+  stop_line: number | null
+  distance_to_stop_pct: number | null
+  next_tp_price: number | null
+  distance_to_tp_pct: number | null
+  stop_broken: boolean
+}
+
+export interface ChanMonitorHoldings {
+  rows: ChanMonitorHoldingRow[] | null
+  n: number | null
+  next_judge_bar: string | null
+  stops_broken: string[] | null
+  position_snapshot_at: string | null
+  severity: ChanSeverity
+}
+
+export interface ChanMonitorGates {
+  counts: Record<string, number> | null
+  recent: string[] | null
+  n_total: number | null
+  severity: ChanSeverity
+}
+
+export interface ChanMonitorSummary {
+  signals: number | null
+  sheets: number | null
+  filled: number | null
+  realized_pnl: number | null
+  realized_pnl_method: string
+  fees: number | null
+  fees_note: string
+  blocked_active: number | null
+  alerts: number | null
+}
+
+export interface ChanMonitorSnapshot {
+  at: string
+  trading_day: boolean | null
+  pulse: ChanMonitorPulse | null
+  data: ChanMonitorData | null
+  funnel: ChanMonitorFunnel | null
+  sheets: ChanMonitorSheets | null
+  holdings: ChanMonitorHoldings | null
+  gates: ChanMonitorGates | null
+  summary: ChanMonitorSummary | null
+  reconcile: { last_run_at: string | null; n_open: number | null; last_ok: boolean | null } | null
+  severity: { level: ChanSeverity; reasons: string[] }
+}
+
+export async function getChanMonitor() {
+  const res = await api.get<ApiResponse<ChanMonitorSnapshot>>('/chan/monitor')
+  return res.data.data
+}

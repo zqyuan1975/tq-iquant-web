@@ -171,6 +171,10 @@ live:
     max_req_per_second_max: 36.0
     high_streak_threshold: 3
     max_raise_tiers: 1
+    # 压力只看轮次耗时（轮次/interval）；rps 吃满属常态，只展示不告警/不抬档。
+    # 告警冷却避免同一原因刷屏；连续 relax_streak_threshold 轮低负载回落一档。
+    alert_cooldown_seconds: 600
+    relax_streak_threshold: 6
     # 分钟下载兜底窗（P3 只读）：仅 14:55–14:57 且库失败/落后/原生停滞时触发；
     # 14:57 起收盘集合竞价明确不兜底。注意：这是「分钟下载兜底窗」，
     # 与 tq_gate.p0_only 的「TQ 收盘保护窗」（14:55–15:10）是两回事。
@@ -309,6 +313,20 @@ selection_wide_build:
 chan:
   enabled: true
   vendor_dir: vendor/chan_v12
+  # 缠论专用资金账户（2026-12-01）：与平台共用同一套交易引擎，但可以是不同账户。
+  # 留空 = 回退平台同名通道配置（页面标注「与平台共用账户」，不具备账户隔离）；
+  # 下单 / 探测 / 持仓核对 / 生命周期守护全部按这里解析出的账户执行。
+  account:
+    tdx: ''                     # 通达信资金账号
+    account_type: ''            # 缺省回退 tq_trade.account_type
+    ths_window_title: ''        # 同花顺窗口标题（不同窗口=不同登录账号）
+    iquant_live_url: ''         # 缠论专用 QMT 真实资金桥
+    iquant_simulation_url: ''
+    goldminer_url: ''           # 缠论专用掘金桥（账户由桥内终端登录决定）
+    # false（默认）＝账户必须显式锁定：未填即「未锁定」，实盘执行会被 preflight
+    # 以 account_unlocked 拦下（不静默用平台默认账号下单）。确认要共用平台账户
+    # 才改 true。
+    allow_shared_platform: false
   require_manual_approval: true
   auto_trade_enabled: false          # 自动交易开关（默认关；开启后调度器 draft 单自动批准+执行，纪律闸/时段/互斥仍生效）
   wyckoff_window: 5                  # 威科夫背景验证窗口（交易日，与回测同口径；1=严格同 bar）
@@ -332,6 +350,11 @@ chan:
       slippage_bps: 10.0             # 滑点 10bp
   default_engine: tdx_tq
   execution_mode: live
+  # 执行前 fail-closed 校验（2026-12-01）：实盘下单前先探活引擎，再核对账户持仓
+  # （重复买入 / 无仓卖出 / 超可卖数量）。只作用于 mode=live，仿真不受限；
+  # 两个开关可独立回退（全关＝恢复「直接下单，失败只说执行失败」的旧行为）。
+  preflight_enabled: true
+  preflight_position_check: true
   order_timeout_seconds: 180
   requote_max_attempts: 2
   order_poll_seconds: 5

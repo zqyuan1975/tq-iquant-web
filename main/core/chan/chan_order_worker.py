@@ -32,7 +32,7 @@ from core.config import load_config
 from core.db import SessionLocal
 from core.engine.event import OrderEvent, SignalType, TradeType
 from core.engine.market_rules import tick_size
-from core.services.live_service import make_dispatcher
+from .chan_broker import make_dispatcher
 
 from .chan_execution_service import ALLOWED_ENGINES
 
@@ -86,7 +86,7 @@ def dispatcher_for(eng: str, mode: str):
     with _DISPATCHERS_LOCK:
         d = _DISPATCHERS.get(key)
         if d is None:
-            d = make_dispatcher(ALLOWED_ENGINES[eng], mode=mode, session_id=0)
+            d = make_dispatcher(eng, mode=mode, session_id=0)
             _DISPATCHERS[key] = d
         return d
 
@@ -139,6 +139,24 @@ def _deals_avg_price(dispatcher, r, fallback: float) -> float:
 
 def _append_note(r, msg: str) -> None:
     r.note = f"{msg}｜{r.note}" if r.note else msg
+
+
+#: 真单守护允许动柜台的时段（09:25-11:35 / 12:55-15:05）；其余时间只留备注。
+_SESSION_WINDOWS = (((9, 25), (11, 35)), ((12, 55), (15, 5)))
+
+
+def in_live_session(now: Optional[datetime] = None) -> bool:
+    """真单守护现在能否核对柜台（交易日 + 交易时段）。
+
+    进程重启后 submitted 单靠 ``_cycle`` 重新接管（回填/撤单/追价）。非交易时段
+    不建 dispatcher、不碰柜台，避免半夜抢占 TQ/终端；只留一条可读备注。
+    """
+    from .chan_scheduler import _is_trading_day, _now as _chan_now
+    sh = now or _chan_now()
+    if not _is_trading_day(sh.date()):
+        return False
+    hm = (sh.hour, sh.minute)
+    return any(lo <= hm < hi for lo, hi in _SESSION_WINDOWS)
 
 
 def _place(dispatcher, order: OrderEvent, limit: bool):
@@ -277,7 +295,12 @@ def _requote_or_cancel(db, r, dispatcher, snap: Dict[str, Any],
 
     try:
         qty = int(snap.get("quantity") or 0)
-        px0 = float((snap.get("discipline_computed") or {}).get("entry_price")
+        # 追价基准必须用「上一笔实际挂出的价」（每次 ±1 tick 递进），而不是计划
+        # 入场价：判定通过后是分钟级交易，行情一旦走过入场价，按入场价重挂只会
+        # 原价反复报单、永远不成交。没有历史挂价才回退入场价。
+        px0 = float(snap.get("last_order_price")
+                    or snap.get("execution_price")
+                    or (snap.get("discipline_computed") or {}).get("entry_price")
                     or snap.get("entry_price") or 0)
     except (TypeError, ValueError):
         qty, px0 = 0, 0.0
@@ -306,6 +329,9 @@ def _requote_or_cancel(db, r, dispatcher, snap: Dict[str, Any],
 
     r.requote_attempts = attempts + 1
     r.submitted_at = now
+    # 记住本次挂价：下一次追价在它基础上再 ±1 tick（分钟级递进，不回到计划价）
+    snap["last_order_price"] = new_px
+    r.snapshot = json.dumps(snap, ensure_ascii=False)
     if result is not None:
         r.order_ref = str(result)
         _append_note(r, f"追价第 {attempts + 1} 次 @ {new_px}")
@@ -339,9 +365,32 @@ def _cycle() -> int:
             except (ValueError, TypeError):
                 snap = {}
             mode = str(snap.get("execution_mode") or "live")
+            # 账户切换闸（2026-12-01）：命令单提交时绑定的账户若已不是当前生效
+            # 账户，就不能再拿当前账户的委托表去认领/撤单/追价——那会把 A 账户
+            # 的单认到 B 账户的持仓上（跨账户串单）。只停自动动作，状态留给人工。
+            expected = str(snap.get("account_key") or "")
+            if expected:
+                from .chan_broker import account_key
+                current = account_key(eng, mode)
+                if current and current != expected:
+                    _append_note(
+                        r, "账户已切换，停止自动回填/追价（提交时 %s，当前 %s），"
+                           "请人工核对柜台委托" % (expected, current))
+                    db.commit()
+                    logger.warning("chan worker 跳过 sheet#%s：账户已切换 %s → %s",
+                                   r.id, expected, current)
+                    continue
             # 交易互斥（2026-11-30）：在途真单的追价/撤单同样要占鼠键桌面，先确认
             # 没有同档的平台实盘会话占着——有则本轮跳过（fail-closed：不点不键）。
             if mode.lower() == "live":
+                # 非交易时段不动柜台（不建 dispatcher）：重启前提交的在途单留给
+                # 下一交易时段接手，这里只补一条可读原因（不重复堆备注）。
+                if not in_live_session():
+                    if "非交易时段：在途单守护暂不核对柜台" not in str(r.note or ""):
+                        _append_note(r, "非交易时段：在途单守护暂不核对柜台/不撤单追价，"
+                                        "下一交易时段自动接手")
+                        db.commit()
+                    continue
                 from core.services import trade_mutex
                 tier = trade_mutex.tier_of(eng)
                 busy = trade_mutex.live_session_conflict(db, tier, eng)

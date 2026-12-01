@@ -31,6 +31,21 @@ def _bypass_three_step_gate(monkeypatch):
     yield original
 
 
+@pytest.fixture(autouse=True)
+def _locked_chan_account(monkeypatch):
+    """账户锁定：本文件走实盘执行链，需显式锁定账户（否则 account_unlocked 拦截）。
+
+    真实 config 里 chan.account.tdx 为空＝未锁定；这里只替换解析，不改配置文件。
+    """
+    from core.chan import chan_broker
+    monkeypatch.setattr(chan_broker, "_chan_cfg", lambda: {
+        "default_engine": "tdx_tq", "execution_mode": "live",
+        "preflight_enabled": True, "preflight_position_check": True,
+        "account": {"tdx": "E2E0001", "account_type": "stock",
+                    "allow_shared_platform": False},
+    })
+
+
 def test_layer0_gate_blocks_real_unconfirmed_code(db, monkeypatch,
                                                   _bypass_three_step_gate):
     """三步法闸真实拦截：000333 @ 2026-11-27 威科夫 0/4（真实缓存判据）→ OPEN 拒绝。"""
@@ -169,13 +184,20 @@ def test_layer4_execute_blocked_outside_buy_window(db):
 
 class FakeTdxDispatcher:
     """桩通达信柜台：place_order 返回 None（在途，真实 TDX 非即时成交流程），
-    query_orders 返回全成行；无 supports_price_type / execution_receipts（TDX 形状）。"""
+    query_orders 返回全成行；无 supports_price_type / execution_receipts（TDX 形状）。
+    执行前 fail-closed 校验需要 heartbeat + query_positions：桩账户空仓且在线。"""
 
     def __init__(self, qty: int, fill_price: float):
         self.qty = qty
         self.fill_price = fill_price
         self.placed = []
         self.closed = False
+
+    def heartbeat(self):
+        return True
+
+    def query_positions(self):
+        return []                        # 桩账户空仓（OPEN 建仓不重复）
 
     def place_order(self, order, price_type=None):
         self.placed.append(order)
@@ -218,7 +240,12 @@ def test_layer5_in_window_execute_and_fill_to_holdings(db, monkeypatch):
     assert result["status"] == "submitted"     # 在途：TDX 非即时成交
     row = db.get(ChanOrderSheet, sheet["id"])
     assert row.status == "submitted" and row.submitted_at is not None
-    assert (json.loads(row.snapshot) or {}).get("execution_mode") == "live"
+    snap_after = json.loads(row.snapshot) or {}
+    assert snap_after.get("execution_mode") == "live"
+    # 分钟级执行必须带出合法下单价（TDX 不接受无价委托）；来源与价一并留痕
+    assert snap_after.get("execution_price") and snap_after["execution_price"] > 0
+    assert snap_after.get("price_source") in ("entry", "signal", "explicit")
+    assert float(fake.placed[0].price) == pytest.approx(snap_after["execution_price"])
     assert not fake.closed                     # 红线：绝不调 dispatcher.close()
 
     # ---- 生命周期守护：柜台全成 → 自动回填（submitted → filled） ----
@@ -238,3 +265,26 @@ def test_layer5_in_window_execute_and_fill_to_holdings(db, monkeypatch):
     # 六种监控结论均合法（止损/止盈/警惕/持有/持有条件破坏/数据不足），任一即判据已跑
     assert hit[0]["signal"] in ("持有", "止损", "止盈", "警惕", "持有条件破坏", "数据不足")
     assert hit[0]["price"] > 0 and "action" in hit[0]
+
+
+# ---------------- 下单价来源（分钟级执行，不再等下一根 30 分钟） ----------------
+
+def test_execute_price_resolution_for_minute_level_orders():
+    """显式价 > 判定时信号价 > 计划入场价；桥通道无价保持市价；TDX/THS 无价拒绝。
+
+    TDX 的 order_stock 必须有价（price<=0 直接拒单），THS 也按委托价填单——
+    此前 execute_sheet 恒传 price=None，默认引擎 tdx_tq 的手动/自动执行必然失败。
+    """
+    from core.chan.chan_execution_service import _resolve_price
+
+    assert _resolve_price("tdx_tq", "000333", None, {}) == (None, "missing")
+    assert _resolve_price("iquant", "000333", None, {}) == (None, "market")
+    assert _resolve_price("tdx_tq", "000333", 92.6, {}) == (92.6, "explicit")
+
+    snap = {"signal_price": 95.679, "discipline_input": {"entry_price": 92.99}}
+    px, src = _resolve_price("tdx_tq", "000333", None, snap)
+    assert src == "signal" and px == pytest.approx(95.67)      # 向下取整到 tick
+
+    px2, src2 = _resolve_price("ths_ui", "000333", None,
+                               {"discipline_input": {"entry_price": 92.995}})
+    assert src2 == "entry" and px2 == pytest.approx(92.99)

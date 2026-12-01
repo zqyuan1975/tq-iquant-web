@@ -1,5 +1,5 @@
 ﻿<script setup lang="ts">
-import { computed, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import PageHeader from '../components/PageHeader.vue'
 import TableToolbar from '../components/TableToolbar.vue'
 import TablePager from '../components/TablePager.vue'
@@ -19,6 +19,7 @@ import {
   type ChanReconcileStatus, type ChanReconcileItem,
   getChanBlacklist, blockChanCode, releaseChanCode, liquidateChanCode,
   type ChanBlacklistStatus, type ChanBlacklistEntry,
+  getChanMonitor, type ChanMonitorSnapshot,
 } from '../api/chan'
 
 // ---- 自动调度器（30 分钟根收盘） ----
@@ -510,6 +511,84 @@ async function doLiquidate() {
   } finally { blBusy.value = false }
 }
 
+// ---- 运行监控（聚合接口 + 15s 轮询；无数据一律显示「—」，绝不用 0 冒充） ----
+const monitor = ref<ChanMonitorSnapshot | null>(null)
+const monitorErr = ref('')
+const monitorLoading = ref(false)
+const monitorTickAt = ref('')
+let monitorTimer: number | null = null
+
+async function loadMonitor() {
+  if (monitorLoading.value) return   // 上一次未返回就跳过本轮，避免请求堆积
+  monitorLoading.value = true
+  try {
+    monitor.value = await getChanMonitor()
+    monitorTickAt.value = new Date().toLocaleTimeString('zh-CN', { hour12: false })
+    monitorErr.value = ''
+  } catch (e: any) {
+    monitorErr.value = e?.response?.data?.message || e?.message || '运行监控读取失败'
+  } finally { monitorLoading.value = false }
+}
+
+function startMonitorPolling() {
+  loadMonitor()
+  if (monitorTimer == null) monitorTimer = window.setInterval(loadMonitor, 15000)
+}
+
+const SEV_TEXT: Record<string, string> = { ok: '正常', warn: '注意', error: '异常' }
+const PULSE_STATE: Record<string, string> = {
+  idle: '空闲（等下一个 30m 边界）',
+  retrying: '窗口内重试建单（14:30–14:50）',
+  abandoned: '当日已放弃',
+}
+
+function sevClass(level: string | null | undefined): string {
+  return level === 'error' ? 'chan-sev-error' : level === 'warn' ? 'chan-sev-warn' : 'chan-sev-ok'
+}
+function numText(v: number | null | undefined, suffix = ''): string {
+  return v == null ? '—' : `${v}${suffix}`
+}
+function pctText(v: number | null | undefined, digits = 2): string {
+  if (v == null) return '—'
+  const n = Number(v)
+  if (Number.isNaN(n)) return '—'
+  return `${n > 0 ? '+' : ''}${n.toFixed(digits)}%`
+}
+function durText(seconds: number | null | undefined): string {
+  if (seconds == null) return '—'
+  return seconds < 60 ? `${Math.round(seconds)} 秒` : `${(seconds / 60).toFixed(1)} 分钟`
+}
+function minText(minutes: number | null | undefined): string {
+  return minutes == null ? '—' : `${minutes} 分钟`
+}
+function onOffText(v: boolean | null | undefined, on = '开', off = '关'): string {
+  return v == null ? '—' : (v ? on : off)
+}
+function stageText(stage: number): string {
+  return stage >= 2 ? '余仓（移动止损）' : stage === 1 ? '一档止盈后' : '首档'
+}
+function pnlColor(v: number | null | undefined): string | undefined {
+  if (v == null || v === 0) return undefined
+  return v > 0 ? 'var(--red)' : 'var(--green)'
+}
+
+const funnelSteps = computed(() => {
+  const f = monitor.value?.funnel
+  if (!f) return []
+  return [
+    { label: '出池', value: f.pool },
+    { label: '三步法通过', value: f.three_step_pass },
+    { label: '30m 确认', value: f.confirm_hit },
+    { label: '建单', value: f.sheets_created },
+    { label: '执行/提交', value: f.executed },
+    { label: '成交', value: f.filled },
+  ]
+})
+const sheetCountRows = computed(() =>
+  Object.entries(monitor.value?.sheets?.counts || {}).map(([label, count]) => ({ label, count })))
+const gateCountRows = computed(() =>
+  Object.entries(monitor.value?.gates?.counts || {}).map(([label, count]) => ({ label, count })))
+
 async function doFill() {
   if (!fillTarget.value) return
   try {
@@ -595,7 +674,10 @@ async function doExecute(s: ChanSheet) {
   }
 }
 
-onMounted(() => { load(); loadHealth(); loadScheduler(); loadEngineStatus(); loadReconcile(); loadBlacklist() })
+onMounted(() => { load(); loadHealth(); loadScheduler(); loadEngineStatus(); loadReconcile(); loadBlacklist(); startMonitorPolling() })
+onBeforeUnmount(() => {
+  if (monitorTimer != null) { window.clearInterval(monitorTimer); monitorTimer = null }
+})
 </script>
 
 <template>
@@ -1137,6 +1219,202 @@ onMounted(() => { load(); loadHealth(); loadScheduler(); loadEngineStatus(); loa
       </div>
     </div>
 
+    <div class="frame" data-test="chan-monitor-panel">
+      <div class="frame-head">
+        <span class="frame-num">08</span>
+        <span class="frame-title">运行监控（只读聚合，15 秒轮询；无数据一律显示 —）</span>
+        <div class="frame-actions">
+          <span class="status-chip" :class="sevClass(monitor?.severity?.level)">
+            整体 {{ SEV_TEXT[monitor?.severity?.level || 'ok'] || '未知' }}
+          </span>
+          <span class="form-hint" style="margin:0">
+            {{ monitor?.at ? `数据时刻 ${fmtTs(monitor.at)}` : '尚未取到' }}<template
+              v-if="monitorTickAt">｜本轮 {{ monitorTickAt }}</template>
+          </span>
+          <button class="btn btn-sm" :disabled="monitorLoading" @click="loadMonitor">
+            {{ monitorLoading ? '刷新中…' : '立即刷新' }}</button>
+        </div>
+      </div>
+      <div class="frame-body">
+        <div v-if="monitorErr" class="chan-msg chan-msg-error">{{ monitorErr }}</div>
+        <div class="form-hint" style="margin:0 0 8px">
+          只读：不触发 TQ 探针、不下单、不写库；空数据展示「—」而不是 0。
+          分级：红=异常 / 黄=注意 / 中性=正常
+          <template v-if="monitor?.severity?.reasons?.length">｜命中：{{ monitor.severity.reasons.join('、') }}</template>
+          <template v-if="!monitor">｜尚未取到数据（15 秒后自动重试）</template>
+        </div>
+
+        <div class="monitor-grid">
+          <div class="card monitor-card" data-test="chan-monitor-pulse">
+            <div class="monitor-title"><span>调度脉搏</span>
+              <span class="badge" :class="sevClass(monitor?.pulse?.severity)">
+                {{ SEV_TEXT[monitor?.pulse?.severity || 'ok'] }}</span></div>
+            <div class="monitor-row"><span>下一 30m 边界</span>
+              <b>{{ monitor?.pulse?.next_bar_close || '—' }}</b></div>
+            <div class="monitor-row"><span>今日已处理轮次</span>
+              <b>{{ monitor?.pulse ? `${monitor.pulse.n_rounds} 轮` : '—' }}</b></div>
+            <div class="monitor-row"><span>已处理 bar</span>
+              <b>{{ monitor?.pulse?.rounds_done?.join('、') || '—' }}</b></div>
+            <div class="monitor-row"><span>状态</span>
+              <b>{{ monitor?.pulse ? (PULSE_STATE[monitor.pulse.state] || monitor.pulse.state) : '—' }}</b></div>
+            <div class="monitor-row"><span>上次运行</span>
+              <b>{{ fmtTs(monitor?.pulse?.last_run) }}</b></div>
+            <div class="monitor-row"><span>调度器 / 自动交易</span>
+              <b v-if="monitor?.pulse">{{ onOffText(monitor.pulse.scheduler_running, '运行中', '未运行') }}
+                / {{ onOffText(monitor.pulse.auto_trade_enabled) }}</b>
+              <b v-else>—</b></div>
+            <div v-if="monitor?.pulse?.last_error?.error" class="monitor-note" style="color:var(--red)">
+              上次失败（共 {{ monitor.pulse.n_errors }} 条）：{{ monitor.pulse.last_error.error }}</div>
+          </div>
+
+          <div class="card monitor-card" data-test="chan-monitor-data">
+            <div class="monitor-title"><span>数据新鲜度</span>
+              <span class="badge" :class="sevClass(monitor?.data?.severity)">
+                {{ SEV_TEXT[monitor?.data?.severity || 'ok'] }}</span></div>
+            <div class="monitor-row"><span>最后 30m 根</span>
+              <b v-if="monitor?.data?.last_bar">
+                {{ monitor.data.last_bar.label }}（{{ monitor.data.last_bar.code }}，{{
+                  monitor.data.last_bar.closed ? '已收线' : '未收线' }}）</b>
+              <b v-else>—</b></div>
+            <div class="monitor-row"><span>滞后</span>
+              <b>{{ minText(monitor?.data?.lag_minutes) }}</b></div>
+            <div class="monitor-row"><span>日线 settled</span>
+              <b>{{ monitor?.data?.day_settled == null ? '—'
+                : (monitor.data.day_settled ? '已 settled' : '未 settled') }}</b></div>
+            <div class="monitor-row"><span>缓存覆盖</span>
+              <b v-if="monitor?.data">{{ numText(monitor.data.n_watched) }} 只关注 /
+                {{ numText(monitor.data.n_files) }} 文件</b>
+              <b v-else>—</b></div>
+            <div class="monitor-row"><span>缓存截至 / 期望</span>
+              <b v-if="monitor?.data">{{ monitor.data.target_date || '—' }} /
+                {{ monitor.data.expected_date || '—' }}</b>
+              <b v-else>—</b></div>
+            <div v-if="monitor?.data?.stale_codes?.length" class="monitor-note" style="color:var(--orange)">
+              stale {{ monitor.data.stale_codes.length }} 只：{{ monitor.data.stale_codes.join('、') }}</div>
+            <div v-if="monitor?.data?.message" class="monitor-note">{{ monitor.data.message }}</div>
+          </div>
+
+          <div class="card monitor-card" data-test="chan-monitor-funnel">
+            <div class="monitor-title"><span>候选漏斗</span>
+              <span class="badge" :class="sevClass(monitor?.funnel?.severity)">
+                {{ SEV_TEXT[monitor?.funnel?.severity || 'ok'] }}</span></div>
+            <div v-if="funnelSteps.length" class="monitor-steps">
+              <template v-for="(s, i) in funnelSteps" :key="s.label">
+                <span><b>{{ s.value ?? '—' }}</b><i>{{ s.label }}</i></span>
+                <em v-if="i < funnelSteps.length - 1">→</em>
+              </template>
+            </div>
+            <div v-else class="monitor-note">暂无漏斗数据（调度器尚未产出候选）</div>
+            <ul v-if="monitor?.funnel?.rejects_top?.length" class="monitor-list">
+              <li v-for="(r, i) in monitor?.funnel?.rejects_top || []" :key="i">
+                拒绝原因 Top{{ i + 1 }}：{{ r.reason }} × {{ r.count }}</li>
+            </ul>
+          </div>
+
+          <div class="card monitor-card" data-test="chan-monitor-sheets">
+            <div class="monitor-title"><span>命令单生命线</span>
+              <span class="badge" :class="sevClass(monitor?.sheets?.severity)">
+                {{ SEV_TEXT[monitor?.sheets?.severity || 'ok'] }}</span></div>
+            <div class="monitor-row"><span>提交在途</span>
+              <b>{{ numText(monitor?.sheets?.n_inflight, ' 张') }}</b></div>
+            <div class="monitor-row"><span>在途最久</span>
+              <b>{{ durText(monitor?.sheets?.oldest_inflight_seconds) }}</b></div>
+            <div class="monitor-row"><span>追价次数</span>
+              <b>{{ numText(monitor?.sheets?.requote_attempts, ' 次') }}</b></div>
+            <div class="monitor-row"><span>超时撤单</span>
+              <b>{{ numText(monitor?.sheets?.timeout_cancels, ' 张') }}</b></div>
+            <div class="monitor-row"><span>平均滑点</span>
+              <b>{{ pctText(monitor?.sheets?.avg_slippage_pct, 3) }}</b></div>
+            <div class="monitor-row"><span>状态计数</span>
+              <b v-if="sheetCountRows.length">{{ sheetCountRows.map(s => `${s.label} ${s.count}`).join('｜') }}</b>
+              <b v-else>—</b></div>
+          </div>
+
+          <div class="card monitor-card" data-test="chan-monitor-gates">
+            <div class="monitor-title"><span>拦截与闸门</span>
+              <span class="badge" :class="sevClass(monitor?.gates?.severity)">
+                {{ SEV_TEXT[monitor?.gates?.severity || 'ok'] }}</span></div>
+            <div class="monitor-row"><span>命中总数</span>
+              <b>{{ numText(monitor?.gates?.n_total, ' 条') }}</b></div>
+            <div v-for="g in gateCountRows" :key="g.label" class="monitor-row">
+              <span>{{ g.label }}</span><b>{{ g.count }}</b></div>
+            <div v-if="!gateCountRows.length" class="monitor-note">今日无拦截记录</div>
+            <ul v-if="monitor?.gates?.recent?.length" class="monitor-list">
+              <li v-for="(g, i) in monitor?.gates?.recent || []" :key="i" :title="g">{{ g }}</li>
+            </ul>
+          </div>
+
+          <div class="card monitor-card" data-test="chan-monitor-summary">
+            <div class="monitor-title"><span>当日汇总</span></div>
+            <div class="monitor-row"><span>信号 / 建单 / 成交</span>
+              <b v-if="monitor?.summary">{{ numText(monitor.summary.signals) }} /
+                {{ numText(monitor.summary.sheets) }} / {{ numText(monitor.summary.filled) }}</b>
+              <b v-else>—</b></div>
+            <div class="monitor-row"><span>已实现盈亏</span>
+              <b :style="{ color: pnlColor(monitor?.summary?.realized_pnl) }">
+                <template v-if="monitor?.summary?.realized_pnl != null">
+                  {{ monitor.summary.realized_pnl > 0 ? '+' : '' }}{{ monitor.summary.realized_pnl.toFixed(2) }} 元
+                </template>
+                <template v-else>—</template></b></div>
+            <div class="monitor-row"><span>费用</span>
+              <b>{{ monitor?.summary?.fees == null ? '—' : monitor.summary.fees.toFixed(2) }}</b></div>
+            <div class="monitor-row"><span>阻断中 / 告警</span>
+              <b v-if="monitor?.summary">{{ numText(monitor.summary.blocked_active) }} /
+                {{ numText(monitor.summary.alerts) }}</b>
+              <b v-else>—</b></div>
+            <div class="monitor-note">
+              {{ monitor?.summary?.realized_pnl_method || '盈亏口径未知' }}<template
+                v-if="monitor?.summary?.fees_note">；{{ monitor.summary.fees_note }}</template>
+            </div>
+          </div>
+
+          <div class="card monitor-card monitor-card-wide" data-test="chan-monitor-holdings">
+            <div class="monitor-title">
+              <span>持仓守护<span v-if="monitor?.holdings"
+                    class="badge" :class="sevClass(monitor.holdings.severity)"
+                    style="margin-left:8px">{{ SEV_TEXT[monitor.holdings.severity] }}</span></span>
+              <span class="form-hint" style="margin:0">
+                下次判定 bar：{{ monitor?.holdings?.next_judge_bar || '—' }}
+                ｜止损线取 max(初始止损, 移动止盈线)</span>
+            </div>
+            <div v-if="monitor?.holdings?.stops_broken?.length" class="monitor-note"
+                 style="color:var(--red)">
+              已跌破止损线（应已有止损单）：{{ monitor.holdings.stops_broken.join('、') }}</div>
+            <div v-if="monitor?.holdings?.rows?.length" class="table-wrap">
+              <table>
+                <thead><tr>
+                  <th>代码</th><th>名称</th><th class="num">持仓</th><th class="num">T+1 可卖</th>
+                  <th>档位</th><th class="num">成本</th><th class="num">现价</th>
+                  <th class="num">止损/移动线</th><th class="num">距止损</th>
+                  <th class="num">下一档止盈</th><th class="num">距止盈</th>
+                </tr></thead>
+                <tbody>
+                  <tr v-for="h in monitor?.holdings?.rows || []" :key="h.code"
+                      :style="h.stop_broken ? { background: 'rgba(196,30,58,0.06)' } : undefined">
+                    <td class="num">{{ h.code }}</td>
+                    <td>{{ h.name || '—' }}</td>
+                    <td class="num">{{ h.quantity }}</td>
+                    <td class="num">{{ h.available ?? '—' }}</td>
+                    <td>{{ stageText(h.tp_stage) }}</td>
+                    <td class="num">{{ h.entry_price?.toFixed(2) ?? '—' }}</td>
+                    <td class="num">{{ h.price?.toFixed(2) ?? '—' }}</td>
+                    <td class="num">{{ h.stop_line?.toFixed(3) ?? '—' }}</td>
+                    <td class="num">{{ pctText(h.distance_to_stop_pct) }}</td>
+                    <td class="num">{{ h.next_tp_price?.toFixed(2) ?? '—' }}</td>
+                    <td class="num">{{ pctText(h.distance_to_tp_pct) }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+            <div v-else class="empty-state">暂无持仓（独立线无已成交买单，或持仓查询尚未聚合）</div>
+            <div v-if="monitor?.holdings?.position_snapshot_at" class="monitor-note">
+              账户持仓快照：{{ fmtTs(monitor.holdings.position_snapshot_at) }}
+              （超过 30 分钟则 T+1 可卖留空，不用 0 冒充）</div>
+          </div>
+        </div>
+      </div>
+    </div>
+
     <div v-if="fixTarget" class="modal-mask" @click.self="fixTarget = null">
       <div class="card modal-box" style="min-width:520px">
         <div class="frame-title" style="margin-bottom:10px">
@@ -1301,4 +1579,25 @@ onMounted(() => { load(); loadHealth(); loadScheduler(); loadEngineStatus(); loa
 .modal-mask { position:fixed; inset:0; background:rgba(0,0,0,.4); display:flex;
   align-items:center; justify-content:center; z-index:1000; }
 .modal-box { padding:18px; min-width:420px; }
+/* 运行监控：七块栅格 + 红/黄/中性三档（中性灰，不用红） */
+.monitor-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(300px, 1fr)); gap:12px; }
+.monitor-card { padding:12px; font-size:12px; }
+.monitor-card-wide { grid-column:1 / -1; }
+.monitor-title { display:flex; align-items:center; justify-content:space-between; gap:8px;
+  font-size:13px; font-weight:600; margin-bottom:8px; }
+.monitor-row { display:flex; justify-content:space-between; gap:10px; padding:2px 0;
+  color:var(--ink-soft); }
+.monitor-row b { color:var(--ink); font-weight:500; text-align:right; }
+.monitor-note { margin-top:6px; color:var(--ink-soft); font-size:11.5px; line-height:1.5; }
+.monitor-list { margin:6px 0 0; padding-left:16px; color:var(--ink-soft); font-size:11.5px;
+  line-height:1.6; max-height:96px; overflow:auto; }
+.monitor-list li { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+.monitor-steps { display:flex; flex-wrap:wrap; gap:4px 10px; align-items:flex-start; margin:4px 0; }
+.monitor-steps span { display:inline-flex; flex-direction:column; align-items:center; min-width:52px; }
+.monitor-steps b { font-size:15px; color:var(--ink); }
+.monitor-steps i { font-style:normal; font-size:11px; color:var(--ink-soft); }
+.monitor-steps em { font-style:normal; color:var(--ink-soft); align-self:center; }
+.chan-sev-ok { color:var(--ink-soft); border-color:var(--line); background:transparent; }
+.chan-sev-warn { color:var(--orange); border-color:var(--orange); background:transparent; }
+.chan-sev-error { color:var(--red); border-color:var(--red); background:var(--red-wash); }
 </style>

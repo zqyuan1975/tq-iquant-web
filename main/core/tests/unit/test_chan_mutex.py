@@ -168,3 +168,85 @@ def test_chan_live_inflight_blocks_start_session_preflight(db):
     row.snapshot = json.dumps({"execution_mode": "simulation"})
     db.commit()
     assert _chan_live_inflight_count(db) == 0
+
+
+def test_cross_tier_combinations_allowed(db):
+    """跨档必须放行（2026-12-01 用户口径，不做一刀切）：
+
+    - 缠论走通达信（键鼠档）+ 平台走 QMT（桥档）→ 放行
+    - 缠论走 QMT（桥档）+ 平台走通达信（键鼠档）→ 放行
+    - 同档（tdx↔tdx/ths、qmt↔qmt）→ 拦
+    """
+    from core.models import ChanOrderSheet
+    from core.services import trade_mutex
+
+    # 场景 A：缠论 tdx_tq 在途（键鼠档）+ 平台 iquant（桥档）
+    _seed_approved_sheet(db)
+    row = db.query(ChanOrderSheet).first()
+    row.status = "submitted"
+    row.engine = "tdx_tq"
+    row.snapshot = json.dumps({"execution_mode": "live"})
+    db.commit()
+    assert trade_mutex.chan_live_conflict(db, trade_mutex.TIER_BRIDGE, "iquant") is None
+    # 同档仍要拦：平台 ths（键鼠档）
+    assert trade_mutex.chan_live_conflict(db, trade_mutex.TIER_KEYBOARD, "ths") is not None
+
+    # 场景 B：缠论 iquant 在途（桥档）+ 平台 tdx（键鼠档）
+    row.engine = "iquant"
+    db.commit()
+    assert trade_mutex.chan_live_conflict(db, trade_mutex.TIER_KEYBOARD, "tdx") is None
+    # 同引擎桥档仍要拦
+    assert trade_mutex.chan_live_conflict(db, trade_mutex.TIER_BRIDGE, "iquant") is not None
+
+
+def test_platform_session_conflict_respects_tier(db):
+    """反向：平台会话占用对缠论入口同样按档判。
+
+    平台 QMT 桥会话在跑 → 缠论走通达信（键鼠档）放行；缠论走同引擎 QMT 才拦。
+    """
+    from core.models import LiveSession
+    from core.services import trade_mutex
+
+    db.add(LiveSession(name="平台QMT会话", mode="live", status="running",
+                       engine="iquant", execution_mode="auto"))
+    db.commit()
+
+    assert trade_mutex.live_session_conflict(
+        db, trade_mutex.TIER_KEYBOARD, "tdx_tq") is None      # 跨档放行
+    assert trade_mutex.live_session_conflict(
+        db, trade_mutex.TIER_KEYBOARD, "ths_ui") is None
+    assert trade_mutex.live_session_conflict(
+        db, trade_mutex.TIER_BRIDGE, "iquant") is not None    # 同引擎桥档拦
+    assert trade_mutex.live_session_conflict(
+        db, trade_mutex.TIER_BRIDGE, "goldminer") is None
+
+
+def test_chan_live_inflight_blocks_platform_by_engine_tier(db):
+    """双向互斥证据（平台侧入口）：按引擎/鼠键档判，与账户无关。
+
+    键鼠档：缠论任一键鼠通道在途 → 挡平台键鼠会话（同一个桌面）；
+    桥档：只挡**同引擎**（同终端），不同引擎的桥互不阻塞。
+    """
+    from core.models import ChanOrderSheet
+    from core.services import trade_mutex
+
+    _seed_approved_sheet(db)
+    row = db.query(ChanOrderSheet).first()
+    row.status = "submitted"
+    row.engine = "tdx_tq"
+    row.snapshot = json.dumps({"execution_mode": "live"})
+    db.commit()
+
+    hit = trade_mutex.chan_live_conflict(db, trade_mutex.TIER_KEYBOARD, "ths")
+    assert hit and "缠论实盘" in hit["message"]
+    # 桥档不同引擎：不受键鼠档在途影响
+    assert trade_mutex.chan_live_conflict(db, trade_mutex.TIER_BRIDGE, "iquant") is None
+
+    # 缠论桥档在途 → 只挡同引擎的平台桥会话
+    row.engine = "iquant"
+    row.snapshot = json.dumps({"execution_mode": "live"})
+    db.commit()
+    same = trade_mutex.chan_live_conflict(db, trade_mutex.TIER_BRIDGE, "iquant")
+    assert same and "桥档" in same["message"]
+    assert trade_mutex.chan_live_conflict(db, trade_mutex.TIER_BRIDGE, "goldminer") is None
+    assert trade_mutex.chan_live_conflict(db, trade_mutex.TIER_KEYBOARD, "tdx") is None

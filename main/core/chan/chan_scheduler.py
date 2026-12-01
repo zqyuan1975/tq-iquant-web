@@ -49,6 +49,12 @@ _stop = threading.Event()
 _runtime_enabled: Optional[bool] = None       # None=跟随 config
 _auto_trade_runtime: Optional[bool] = None    # None=跟随 config chan.auto_trade_enabled
 _last_boundary_key: Optional[str] = None      # "YYYY-MM-DD|HH:MM"
+_pending_buy_key: Optional[str] = None        # 14:30 轮次未完成 → 窗口内重试的日键
+
+#: v1.2 铁律买入窗口 [14:30, 14:50)（与纪律闸 vendored 铁律 `lo <= t < hi` 同口径）
+_BUY_WINDOW = ((14, 30), (14, 50))
+#: 14:30 轮次补跑/重试的最晚**启动**时刻：留 2 分钟把判定+建单+挂单做完
+_BUY_RETRY_UNTIL = (14, 48)
 
 state: Dict[str, Any] = {
     "day": None,
@@ -63,6 +69,7 @@ state: Dict[str, Any] = {
     "auto_errors": [],         # 自动交易开关：批准/执行失败明细
     "errors": [],
     "last_run": None,
+    "blocked_candidates": [],  # 本轮被人工利空阻断剔除的候选（页面可见）
 }
 
 
@@ -108,8 +115,18 @@ def set_auto_trade(value: bool) -> None:
 
 
 def _in_buy_window(now: datetime) -> bool:
-    """v1.2 铁律买入窗口 14:30-14:50（含端点）；卖出/止损不受限。"""
-    return (now.hour, now.minute) >= (14, 30) and (now.hour, now.minute) <= (14, 50)
+    """v1.2 铁律买入窗口 [14:30, 14:50)；卖出/止损不受限。
+
+    上界与纪律闸（vendored 铁律解析出的 ``lo <= t < hi``）同一口径：14:50 整点
+    已不在买入时段，这里若含 14:50 会先「自动批准→执行」再被纪律闸拒绝，留下
+    误导性的失败记录。
+    """
+    return _BUY_WINDOW[0] <= (now.hour, now.minute) < _BUY_WINDOW[1]
+
+
+def _buy_retry_allowed(now: datetime) -> bool:
+    """14:30 轮次补跑/重试是否还允许**启动**（剩余时间够走完一轮）。"""
+    return _in_buy_window(now) and (now.hour, now.minute) <= _BUY_RETRY_UNTIL
 
 
 def _auto_trade_cfg() -> Tuple[str, str]:
@@ -199,6 +216,7 @@ def _reset_day_if_needed(now: datetime) -> None:
         state["auto_executed"] = []
         state["auto_errors"] = []
         state["errors"] = []
+        state["blocked_candidates"] = []
 
 
 def compute_candidates(now: datetime) -> List[Dict[str, Any]]:
@@ -217,8 +235,15 @@ def compute_candidates(now: datetime) -> List[Dict[str, Any]]:
         state["candidates_error"] = f"信号计算失败：{exc}"
         return []
     out = []
+    # 三. 人工利空阻断（2026-12-01）：命中名单的标的不出现在候选池（出池即剔除）
+    try:
+        from core.chan.chan_blacklist_service import active_map
+        blocked = active_map(now.strftime("%Y-%m-%d"))
+    except Exception:  # noqa: BLE001  名单读取失败不得阻断调度（下面各环节仍有闸）
+        blocked = {}
     buy_codes = [str(r.get("code") or "").zfill(6) for r in (result.get("rows") or [])
-                 if str(r.get("buy_action") or "") == "买入"]
+                 if str(r.get("buy_action") or "") == "买入"
+                 and str(r.get("code") or "").zfill(6) not in blocked]
     # 威科夫窗口口径与回测对齐：先批量算窗口并集分数，逐票闸直接命中缓存
     try:
         from core.chan.chan_review_service import wyckoff_window_scores
@@ -228,6 +253,10 @@ def compute_candidates(now: datetime) -> List[Dict[str, Any]]:
     for row in result.get("rows") or []:
         code = str(row.get("code") or "")
         if str(row.get("buy_action") or "") != "买入":
+            continue
+        if str(code).zfill(6) in blocked:
+            state["blocked_candidates"] = sorted(
+                set(state.get("blocked_candidates") or []) | {str(code).zfill(6)})
             continue
         gate = three_step_gate(code, now.strftime("%Y-%m-%d"))
         if not gate.get("ok"):
@@ -316,8 +345,14 @@ def auto_build_sheets(db, triggered: List[Dict[str, Any]], now: datetime) -> Lis
 
 
 def run_boundary(now: Optional[datetime] = None,
-                 session_factory=None) -> Dict[str, Any]:
-    """一个 30 分钟 bar 收盘轮次：刷新 → 止盈自动化 → 入场确认 →（14:30）自动建单。"""
+                 session_factory=None,
+                 boundary: Optional[str] = None) -> Dict[str, Any]:
+    """一个 30 分钟 bar 收盘轮次：刷新 → 止盈自动化 → 入场确认 →（14:30）自动建单。
+
+    ``boundary`` 显式传入时以它为准：14:30 轮次在窗口内重试/补跑时，真实时刻已是
+    14:3x-14:4x，按 ``now`` 推断会得出 "14:35" 之类非建单边界，导致「补跑跑了但
+    不建单」。
+    """
     from core.db import SessionLocal as _default_factory
     from core.chan.chan_data_service import refresh
     from core.chan.chan_holdings_service import auto_take_profit_sheets
@@ -325,7 +360,7 @@ def run_boundary(now: Optional[datetime] = None,
     session_factory = session_factory or _default_factory
     now = now or _now()
     _reset_day_if_needed(now)
-    boundary = _boundary_of(now) or now.strftime("%H:%M")
+    boundary = str(boundary or _boundary_of(now) or now.strftime("%H:%M"))
     day = now.date().isoformat()
     out: Dict[str, Any] = {"day": day, "boundary": boundary, "refresh": None,
                            "tp": None, "triggers": [], "sheets": []}
@@ -360,9 +395,46 @@ def run_boundary(now: Optional[datetime] = None,
         db.close()
 
     # c) 盘中入场确认（候选池）
+    # 14:30 边界要求最后一根已收线根就是 14:30（判定落在收线那一刻的根上）；
+    # 数据没到 → 逐票 stale_bar 不下结论，由 _tick 在窗口内重试。
+    # 人工利空阻断（2026-12-01）：命中名单的标的不做 30 分钟确认（跳过并记轮次）。
+    blocked: Dict[str, Dict[str, Any]] = {}
+    try:
+        from core.chan.chan_blacklist_service import active_map, note_skipped
+        blocked = active_map(now.date().isoformat())
+    except Exception:  # noqa: BLE001
+        note_skipped = None  # type: ignore[assignment]
+    if blocked:
+        kept, skipped_codes = [], []
+        for c in candidates:
+            code = str(c.get("code") or "").zfill(6)
+            if code in blocked:
+                skipped_codes.append(code)
+                if note_skipped:
+                    try:
+                        note_skipped(code, boundary)
+                    except Exception:  # noqa: BLE001
+                        logger.warning("记录阻断跳过轮次失败：%s", code)
+                continue
+            kept.append(c)
+        if skipped_codes:
+            state["blocked_candidates"] = sorted(
+                set(state.get("blocked_candidates") or []) | set(skipped_codes))
+            out["blacklist_skipped"] = sorted(set(skipped_codes))
+            candidates = kept
+            codes = [str(c.get("code") or "").zfill(6) for c in candidates]
     if codes:
-        intra = run_intraday(codes=codes, include_forming=False)
-        hit = [r for r in intra.get("rows") or [] if r.get("entry_ok")]
+        intra = run_intraday(codes=codes, include_forming=False,
+                             expected_bar=boundary if boundary == "14:30" else None)
+        rows = intra.get("rows") or []
+        out["bar_ready"] = not any(r.get("stale") for r in rows)
+        if not out["bar_ready"]:
+            out["stale_codes"] = [r["code"] for r in rows if r.get("stale")][:20]
+            _error_once({"boundary": boundary,
+                         "error": "收线根未就绪（缓存最后一根不是本边界），"
+                                  "本轮不判定，窗口内重试"})
+        hit = [r for r in rows if r.get("entry_ok")
+               and str(r.get("code") or "").zfill(6) not in blocked]
         if hit:
             tri = {"boundary": boundary, "codes": [r["code"] for r in hit],
                    "detail": {r["code"]: r.get("detail") for r in hit}}
@@ -378,27 +450,106 @@ def run_boundary(now: Optional[datetime] = None,
                     out["sheets_auto"] = auto_execute_sheets(db2, out["sheets"], now)
                 finally:
                     db2.close()
-    state["boundaries_done"].append(boundary)
+    if boundary not in state["boundaries_done"]:
+        state["boundaries_done"].append(boundary)
     state["last_run"] = now.isoformat(timespec="seconds")
     return out
 
 
+def _error_once(entry: Dict[str, Any]) -> None:
+    """状态里的错误去重（同 boundary 同原因只留一条，避免重试把状态刷爆）。"""
+    key = (entry.get("boundary"), entry.get("error"))
+    for old in state["errors"]:
+        if (old.get("boundary"), old.get("error")) == key:
+            return
+    state["errors"].append(entry)
+
+
+def _run_once(now: datetime, boundary: Optional[str] = None,
+              session_factory=None) -> Tuple[Dict[str, Any], bool]:
+    """跑一轮并返回 (输出, 判定数据是否就绪)。异常不抛出（调度线程不能死）。"""
+    try:
+        out = run_boundary(now, session_factory=session_factory, boundary=boundary)
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("chan scheduler 轮次异常 %s", now.isoformat(timespec="seconds"))
+        return {"ok": False, "error": str(exc)}, False
+    return out, bool((out.get("refresh") or {}).get("ok")) and bool(out.get("bar_ready", True))
+
+
+def _tick(now: Optional[datetime] = None, session_factory=None) -> Optional[Dict[str, Any]]:
+    """单次轮询决策：30 分钟根收盘 → 14:30 补跑（整点被跳过）→ 窗口内重试。
+
+    「不漏窗口」的三条路径（14:30 是唯一买入建单边界，错过就没有下一次）：
+      1. 整点命中：正常跑一轮；若刷新失败/异常 → 记为待重试；
+      2. 整点轮次被跳过（线程忙、进程 14:3x 才启动）→ 窗口内补跑一次；
+      3. 待重试且仍在窗口内 → 每轮轮询重试，直到成功或用尽窗口预算。
+    最晚启动时刻 ``_BUY_RETRY_UNTIL``(14:48)，之后不再启动并显式记一条「当日放弃」。
+    """
+    global _last_boundary_key, _pending_buy_key
+    now = now or _now()
+    _reset_day_if_needed(now)
+    if not _is_trading_day(now.date()):
+        return None
+
+    day = now.date().isoformat()
+    buy_key = f"{day}|14:30"
+    b = _boundary_of(now)
+    key = f"{day}|{b}" if b else None
+
+    if b and key != _last_boundary_key:
+        _last_boundary_key = key
+        out, ready = _run_once(now, session_factory=session_factory)
+        if b == "14:30" and not ready:
+            if _buy_retry_allowed(now):
+                _pending_buy_key = buy_key
+                _error_once({"boundary": "14:30",
+                             "error": "14:30 轮次数据/判定未完成（刷新失败或异常），"
+                                      "窗口内自动重试"})
+            else:
+                _error_once({"boundary": "14:30",
+                             "error": "14:30 轮次失败且已过补跑时限（14:48），"
+                                      "当日不再自动建单，需人工处理"})
+        return out
+
+    # 窗口外：不再补跑/重试；若还挂着待重试 → 显式收敛为「当日放弃」
+    if not _in_buy_window(now):
+        if _pending_buy_key == buy_key:
+            _pending_buy_key = None
+            _error_once({"boundary": "14:30",
+                         "error": "14:30-14:50 买入窗口已过，本次未完成建单/挂单，"
+                                  "当日放弃（不自动顺延次日）"})
+        return None
+
+    # 14:30 待重试（上一轮刷新失败/异常）
+    if _pending_buy_key == buy_key:
+        if not _buy_retry_allowed(now):
+            _pending_buy_key = None
+            _error_once({"boundary": "14:30",
+                         "error": "已到补跑时限（14:48），14:30 轮次仍未完成，"
+                                  "当日放弃，需人工处理"})
+            return None
+        out, ready = _run_once(now, boundary="14:30", session_factory=session_factory)
+        if ready:
+            _pending_buy_key = None
+        return out
+
+    # 整点轮次被跳过（线程忙 / 进程 14:3x 才启动）→ 窗口内补跑一次
+    if (_last_boundary_key != buy_key
+            and "14:30" not in (state.get("boundaries_done") or [])
+            and _buy_retry_allowed(now)):
+        _last_boundary_key = buy_key
+        out, ready = _run_once(now, boundary="14:30", session_factory=session_factory)
+        if not ready:
+            _pending_buy_key = buy_key
+        return out
+    return None
+
+
 def _loop() -> None:
-    global _last_boundary_key
     while not _stop.is_set():
         try:
             if enabled():
-                now = _now()
-                _reset_day_if_needed(now)
-                if _is_trading_day(now.date()):
-                    b = _boundary_of(now)
-                    key = f"{now.date().isoformat()}|{b}" if b else None
-                    if b and key != _last_boundary_key:
-                        _last_boundary_key = key
-                        try:
-                            run_boundary(now)
-                        except Exception:  # noqa: BLE001
-                            logger.exception("chan scheduler 轮次异常 %s", key)
+                _tick()
         except Exception:  # noqa: BLE001
             logger.exception("chan scheduler 循环异常")
         _stop.wait(20)
@@ -437,7 +588,10 @@ def status() -> Dict[str, Any]:
         "today": {k: state.get(k) for k in
                   ("candidates", "candidates_error", "boundaries_done",
                    "triggers", "sheets_created", "tp_created", "forming_alerts",
-                   "auto_executed", "auto_errors", "errors", "last_run")},
+                   "auto_executed", "auto_errors", "errors", "last_run",
+                   "blocked_candidates")},
+        # 14:30 轮次是否还挂在窗口内重试（"YYYY-MM-DD|14:30"）；None=无待重试
+        "pending_buy_retry": _pending_buy_key,
         "next_bar_close": next(
             (f"{h:02d}:{m:02d}" for h, m in BAR_CLOSES
              if (now.hour, now.minute) < (h, m)),

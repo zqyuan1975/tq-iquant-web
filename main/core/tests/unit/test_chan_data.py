@@ -108,7 +108,8 @@ def test_chan_data_routes_registered():
     paths = {r.path for r in router.routes}
     assert "/api/chan/data/refresh" in paths
     assert "/api/chan/data/health" in paths
-    assert len(paths) == 25, "17 个既有路由 + data 2 + intraday + scheduler 2 + auto-trade 1"
+    assert len(paths) == 39, ("25 个既有路由 + 引擎在线/探活 2 + 删除/隐藏归档 3 "
+                              "+ 历史回读 1 + 持仓对账 3 + 利空阻断 4")
 
 
 # ---------------- refresh：平台 TQ 唯一通道 ----------------
@@ -332,7 +333,7 @@ def test_intraday_route_registered():
     from core.api.chan import router
     paths = {r.path for r in router.routes}
     assert "/api/chan/intraday" in paths
-    assert len(paths) == 25
+    assert len(paths) == 39
 
 
 def test_intraday_runs_vendored_judgement_in_subprocess(cache_dir, monkeypatch):
@@ -347,7 +348,9 @@ def test_intraday_runs_vendored_judgement_in_subprocess(cache_dir, monkeypatch):
     def fake_run(argv, **kw):
         captured["argv"] = list(argv)
         captured["kw"] = kw
-        inp, out = argv[4], argv[5]
+        # 源码态：[python, <临时脚本>, root, inp, out]；封装态在首位多一层引导脚本，
+        # 但「最后两个参数固定是 inp/out」这一点两种模式一致。
+        inp, out = argv[-2], argv[-1]
         cfg = json.loads(Path(inp).read_text(encoding="utf-8"))
         captured["cfg"] = cfg
         json.dump({"rows": [{"code": cfg["codes"][0], "name": "平安银行",
@@ -360,7 +363,8 @@ def test_intraday_runs_vendored_judgement_in_subprocess(cache_dir, monkeypatch):
     monkeypatch.setattr(runner.subprocess, "run", fake_run)
     out = runner.run_intraday(codes=["000001"], include_forming=False)
     assert out["rows"][0]["entry_ok"] is True
-    assert "-c" in captured["argv"]              # runner 脚本方式（干净命名空间）
+    assert str(captured["argv"][1]).endswith(".py")   # runner 脚本方式（干净命名空间）
+    assert "-c" not in captured["argv"]               # 封装态下 -c 会被 Nuitka 拦截
     assert captured["kw"]["cwd"] == Path(runner.vendor_path()).as_posix() or \
         Path(captured["kw"]["cwd"]) == Path(runner.vendor_path())
     assert captured["kw"]["encoding"] == "utf-8"
@@ -375,9 +379,10 @@ def test_intraday_service_routes_codes_to_runner(cache_dir, monkeypatch):
     from core.chan import chan_data_service as svc
     called = {}
 
-    def fake_run_intraday(codes, include_forming=False):
+    def fake_run_intraday(codes, include_forming=False, expected_bar=None):
         called["codes"] = list(codes or [])
         called["forming"] = include_forming
+        called["expected_bar"] = expected_bar
         return {"ok": True, "rows": [], "missing": [],
                 "n_checked": 0, "n_triggered": 0}
 

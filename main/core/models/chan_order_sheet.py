@@ -45,3 +45,11 @@ class ChanOrderSheet(Base):
     operator = Column(String(40), nullable=True)
     approved_at = Column(DateTime, nullable=True)
     note = Column(Text, nullable=True)
+
+    # 隐藏/归档（2026-12-01）：已提交柜台或已成交的单**不允许真删**（审计链必须保留），
+    # 只能打「隐藏」标记：默认列表不显示、可按开关查看，隐藏不动 status，
+    # 订单守护/持仓聚合仍按 status 消费，语义只是「列表视图归档」。
+    hidden_at = Column(DateTime, nullable=True, index=True)
+    hidden_by = Column(String(40), nullable=True)
+    hidden_reason = Column(String(200), nullable=True)
+

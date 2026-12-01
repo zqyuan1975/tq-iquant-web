@@ -209,7 +209,7 @@ def _merge_min30_from_minutes(code: str, market: str, today: str,
         return {"ok": False, "reason": f"校验未落盘: {'; '.join(problems)}"}
     payload = {
         "code": code, "period": "min30", "market": market,
-        "saved_at": pd.Timestamp.now().isoformat(),
+        "saved_at": _now_shanghai().isoformat(),
         "rows": merged,
     }
     _write_cache_json(_cache_dir() / f"{market}_{str(code).zfill(6)}_min30.json", payload)
@@ -465,7 +465,7 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
                 else:
                     payload = {
                         "code": code, "period": "day", "market": market,
-                        "saved_at": pd.Timestamp.now().isoformat(),
+                        "saved_at": _now_shanghai().isoformat(),
                         "bar_date": target,
                         # 收盘落定标记：盘中刷新写入的行 settled=False，只有
                         # 15:00 之后写入才算收盘数据（盘后复盘/回测据此判定可信）
@@ -505,7 +505,7 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
                 else:
                     payload30 = {
                         "code": code, "period": "min30", "market": market,
-                        "saved_at": pd.Timestamp.now().isoformat(),
+                        "saved_at": _now_shanghai().isoformat(),
                         "rows": merged30,
                     }
                     _write_cache_json(_cache_dir() / f"{market}_{code}_min30.json",
@@ -567,28 +567,35 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
 
 
 def intraday(codes: Optional[List[str]] = None,
-             include_forming: bool = False) -> Dict[str, Any]:
+             include_forming: bool = False,
+             expected_bar: Optional[str] = None) -> Dict[str, Any]:
     """盘中 30 分钟入场确认（30分MACD金叉 + 底分型，vendored min30_entry_check）。
 
     与 vendored ``main.py intraday`` 同口径：默认排除未收盘的当前 30 分钟根
     （防盘中假信号）；判据在干净子进程运行（core 包名隔离）。报告中的
     「python tools/fetch_min30.py / python main.py intraday」工作流由此端点
     承接——数据走平台 TQ（refresh 的 30 分钟增量），判定走本函数。
+
+    ``expected_bar``（"14:30"）时要求最后一根已收线根就是它，否则逐票标
+    ``stale_bar`` 不下结论（14:30 收线那一刻的判定不能用上一根顶替）。
     """
     code_list = [str(c).strip().zfill(6) for c in (codes or []) if str(c).strip()]
     if not code_list:
         return {"ok": False, "rows": [], "missing": [],
                 "error": "未指定 codes（当日命令单代码或候选池代码）"}
     try:
-        result = run_intraday(codes=code_list, include_forming=include_forming)
+        result = run_intraday(codes=code_list, include_forming=include_forming,
+                              expected_bar=expected_bar)
     except RuntimeError as exc:
         return {"ok": False, "rows": [], "missing": [], "error": str(exc)[-400:]}
     rows = result.get("rows") or []
+    stale = [r["code"] for r in rows if r.get("stale")]
     triggered = [r["code"] for r in rows if r.get("entry_ok")]
     result.setdefault("missing", [])
     result["n_checked"] = len(rows)
     result["n_triggered"] = len(triggered)
     result["triggered"] = triggered
+    result["stale"] = stale
     result["ok"] = True
     return result
 
@@ -619,10 +626,10 @@ def health() -> Dict[str, Any]:
 
     try:
         from .chan_engine_runner import SUBPROCESS_ENV
-        from .subproc import python_command
+        from .subproc import vendor_command
 
         proc = subprocess.run(
-            python_command(["cache_guard.py", target]),
+            vendor_command(root, "cache_guard.py", [target]),
             cwd=root, capture_output=True, text=True, timeout=120,
             env=SUBPROCESS_ENV, encoding="utf-8", errors="replace",
         )

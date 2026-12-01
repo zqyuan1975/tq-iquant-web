@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 from datetime import date, datetime
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .chan_engine_runner import run_holdings
@@ -50,6 +51,110 @@ def _as_date(value: Any) -> date:
         return datetime.strptime(str(value)[:10], "%Y-%m-%d").date()
     except (ValueError, TypeError):
         return date(1900, 1, 1)
+
+
+# ---------------- 移动止盈线持久化（stage>=2 余仓移动止损） ----------------
+
+def _state_path() -> Path:
+    """移动止盈线台账（code → 线价）。落盘而非进程内：重启后余仓移动止损仍生效。"""
+    try:
+        from core.config import app_root
+        return Path(app_root()) / "data" / "chan" / "holdings_state.json"
+    except Exception:  # noqa: BLE001
+        return Path("data") / "chan" / "holdings_state.json"
+
+
+def _load_stop_lines() -> Dict[str, Dict[str, float]]:
+    """读已落盘的移动止盈线（缺失/损坏一律当无，绝不当成 0 价去触发）。"""
+    try:
+        payload = json.loads(_state_path().read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    out: Dict[str, Dict[str, float]] = {}
+    for code, item in (payload or {}).items():
+        try:
+            line = float((item or {}).get("stop_line") or 0)
+            entry = float((item or {}).get("entry_price") or 0)
+        except (TypeError, ValueError, AttributeError):
+            continue
+        if line > 0:
+            out[str(code).zfill(6)] = {"stop_line": line, "entry_price": entry}
+    return out
+
+
+def _persist_stop_lines(rows: List[Dict[str, Any]],
+                        keep: Optional[set] = None) -> None:
+    """把本轮判据算出的移动止盈线落盘；**只上不下**（与 update_stop_line 同口径）。
+
+    ``keep`` 给定时顺带裁剪台账：只保留当前 stage>=2 的标的，避免旧持仓（已清仓
+    或重新建仓）留下的高线在新持仓上立刻触发移动止损。
+    """
+    current = _load_stop_lines()
+    changed = False
+    if keep is not None:
+        pruned = {c: v for c, v in current.items() if c in keep}
+        if pruned != current:
+            current, changed = pruned, True
+    for row in rows or []:
+        code = str(row.get("code") or "").zfill(6)
+        try:
+            line = float(row.get("stop_line") or 0)
+            entry = float(row.get("entry_price") or 0)
+        except (TypeError, ValueError):
+            continue
+        old = current.get(code) or {}
+        if line > 0 and line > float(old.get("stop_line") or 0) + 1e-9:
+            current[code] = {"stop_line": round(line, 3), "entry_price": round(entry, 3)}
+            changed = True
+    if not changed:
+        return
+    try:
+        path = _state_path()
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = {code: {**item,
+                          "updated_at": datetime.now().isoformat(timespec="seconds")}
+                   for code, item in current.items()}
+        tmp = path.with_suffix(path.suffix + ".tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        tmp.replace(path)
+    except OSError as exc:  # 落盘失败不改变本次判定结论
+        logger.warning("缠论移动止盈线落盘失败：%s", exc)
+
+
+def run_holdings_stateful(positions: List[Dict[str, Any]],
+                          asof: Optional[str] = None) -> Dict[str, Any]:
+    """带移动止盈线台账的持仓判定：先注入已落盘的线，再把新线落盘。
+
+    vendored ``update_stop_line`` 只在「持有」分支算线，而线本身没有任何持久化：
+    此前 ``_positions_from_filled`` 恒给 ``stop_line=0`` → stage>=2 的余仓
+    （20%）移动止损（跌破 MA5 / 回撤 1.5ATR）永远不触发，只剩初始止损兜底，
+    浮盈保护等于不存在。这里按 code 持久化，且只上不下。
+
+    只对 ``tp_stage >= 2`` 的标的读写：移动止盈线只在这个阶段被消费，其它阶段
+    读写它既无意义、又会把「无持仓相关状态」写进台账。台账按 code + 建仓均价
+    归属：同一代码清仓后重新建仓（均价不同）时旧线作废，不会误触发。
+    """
+    def _code_of(pos: Dict[str, Any]) -> str:
+        return str(pos.get("code") or "").zfill(6)
+
+    tail = [p for p in (positions or []) if int(p.get("tp_stage") or 0) >= 2]
+    if tail:
+        lines = _load_stop_lines()
+        for pos in tail:
+            saved = lines.get(_code_of(pos)) or {}
+            entry = float(pos.get("entry_price") or 0)
+            saved_entry = float(saved.get("entry_price") or 0)
+            if entry > 0 and saved_entry > 0 and abs(entry - saved_entry) > 0.01:
+                continue   # 旧持仓的线，不能套到新持仓上
+            if float(saved.get("stop_line") or 0) > float(pos.get("stop_line") or 0):
+                pos["stop_line"] = float(saved["stop_line"])
+    result = run_holdings(positions, asof=asof)
+    if tail:
+        codes = {_code_of(p) for p in tail}
+        _persist_stop_lines([r for r in (result.get("rows") or [])
+                             if str(r.get("code") or "").zfill(6) in codes],
+                            keep=codes)
+    return result
 
 
 def _handoff_write_result(sheet) -> None:
@@ -152,7 +257,7 @@ def evaluate(db, asof: Optional[str] = None) -> Dict[str, Any]:
     if not positions:
         return {"asof": str(day), "rows": [], "market_drop": None,
                 "note": "独立线无已成交持仓；执行回执（submitted→filled）后出现"}
-    result = run_holdings(positions, asof=str(day))
+    result = run_holdings_stateful(positions, asof=str(day))
     return {
         "asof": str(day),
         "rows": result.get("rows") or [],
@@ -163,17 +268,21 @@ def evaluate(db, asof: Optional[str] = None) -> Dict[str, Any]:
 
 # ---------------- 持仓期分批止盈自动化（2026-11-27） ----------------
 
-def _pending_tp_sheet_exists(db, code: str, signal_name: str, today: date) -> bool:
-    """同 code 同止盈档当日已有未完结单（draft/approved/submitted）→ 跳过防重。"""
+def _pending_tp_sheet(db, code: str, signal_name: str):
+    """同 code 同止盈/止损档的**未完结**单（draft/approved/submitted），不限当日。
+
+    此前只挡「当日」未完结单：昨日没执行的 TP1 草稿今天不再被看见，会再生成一张
+    TP1 → 同一档（原建仓 50%）可以被卖两次。档位去重必须跨日，直到那张单被
+    执行/撤销/拒绝为止；被撤销或被拒的单不再挡（允许按当轮信号重新建单）。
+    """
     from core.models import ChanOrderSheet
-    row = (db.query(ChanOrderSheet)
-           .filter(ChanOrderSheet.code == str(code).zfill(6))
-           .filter(ChanOrderSheet.signal_name == signal_name)
-           .filter(ChanOrderSheet.signal_type.in_(("REDUCE", "CLOSE")))
-           .filter(ChanOrderSheet.trade_date == today)
-           .filter(ChanOrderSheet.status.in_(("draft", "approved", "submitted")))
-           .first())
-    return row is not None
+    return (db.query(ChanOrderSheet)
+            .filter(ChanOrderSheet.code == str(code).zfill(6))
+            .filter(ChanOrderSheet.signal_name == signal_name)
+            .filter(ChanOrderSheet.signal_type.in_(("REDUCE", "CLOSE")))
+            .filter(ChanOrderSheet.status.in_(("draft", "approved", "submitted")))
+            .order_by(ChanOrderSheet.id.desc())
+            .first())
 
 
 def _lot_floor(n: int) -> int:
@@ -208,7 +317,7 @@ def auto_take_profit_sheets(db, asof: Optional[str] = None,
     if not positions:
         return {"ok": True, "asof": str(day), "created": [], "checked": 0,
                 "forming_alerts": []}
-    result = run_holdings(positions, asof=str(day))
+    result = run_holdings_stateful(positions, asof=str(day))
     rows = result.get("rows") or []
     tp = D._cfg.get("take_profit") or {}
     f1 = float(tp.get("first_fraction") or 0.5)
@@ -254,9 +363,13 @@ def auto_take_profit_sheets(db, asof: Optional[str] = None,
             skipped.append({"code": code, "reason": f"份额 {qty} 股不足整手",
                             "plan": sname})
             continue
-        if _pending_tp_sheet_exists(db, code, sname, day):
-            skipped.append({"code": code, "reason": f"当日已有未完结 {sname} 单",
-                            "plan": sname})
+        pending = _pending_tp_sheet(db, code, sname)
+        if pending is not None:
+            skipped.append({"code": code,
+                            "reason": (f"已有未完结 {sname} 单 #{pending.id}"
+                                       f"（{pending.trade_date} {pending.status}），"
+                                       "同一档不重复卖"),
+                            "plan": sname, "pending_sheet_id": pending.id})
             continue
         entry = float(row.get("entry_price") or 0)
         stop = float(row.get("initial_stop") or 0)
@@ -272,7 +385,9 @@ def auto_take_profit_sheets(db, asof: Optional[str] = None,
             "now_iso": now_str,
             "snapshot": {"tp_stage": stage, "r_mult": row.get("r_mult"),
                          "detail": row.get("detail"),
-                         "stop_type": row.get("stop_type")},
+                         "stop_type": row.get("stop_type"),
+                         # 判定当时的价：执行端无显式价时据此挂限价（分钟级执行）
+                         "signal_price": float(row.get("price") or 0) or None},
         }
         sheet = create_sheet(db, payload)
         if "error" in sheet:

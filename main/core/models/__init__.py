@@ -9,6 +9,7 @@ from .strategy import Strategy
 from .backtest_record import BacktestRecord
 from .chan_order_sheet import ChanOrderSheet
 from .chan_backtest_run import ChanBacktestRun
+from .chan_audit_log import ChanAuditLog
 from .backtest_run_group import BacktestRunGroup
 from .backtest_trade import BacktestTrade
 from .backtest_daily_snapshot import BacktestDailySnapshot
@@ -97,6 +98,7 @@ __all__ = [
     "BacktestRecord",
     "ChanOrderSheet",
     "ChanBacktestRun",
+    "ChanAuditLog",
     "BacktestRunGroup",
     "BacktestTrade",
     "BacktestDailySnapshot",

@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from .adapter import vendor_path
-from .subproc import python_command
+from .subproc import failure_message, inline_script, vendor_command
 
 # Windows 控制台默认 GBK，vendored CLI（main.py / cache_guard.py）会打印 emoji
 # 与中文——子进程不强制 UTF-8 就会在任何判据运行前死于 UnicodeEncodeError
@@ -28,6 +28,26 @@ SUBPROCESS_ENV = {
     "PYTHONIOENCODING": "utf-8",
     "PYTHONUTF8": "1",
 }
+
+
+def _run_vendor(label: str, code: str, argv: List[str], cwd: str,
+                timeout: float) -> None:
+    """以「临时脚本 + argv」执行一段 vendored 内联代码，失败抛可读异常。
+
+    2026-12-01：封装态下 ``python_command(["-c", code, …])`` 会拼成
+    ``tq-iquant.exe --py-subproc -c …``，而 Nuitka 的 self-execution 保护在进入
+    我们的 Python 代码之前就拦下 ``-c`` 并 exit 2（``--py-subproc`` 没机会执行）。
+    因此内联代码必须先落成临时 ``.py`` 文件，再以脚本路径 + argv 传入；参数语义
+    不变（脚本内仍按 ``sys.argv[1:]`` 取值）。
+    """
+    with inline_script(code) as script:
+        cmd = vendor_command(cwd, script, argv)
+        proc = subprocess.run(
+            cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout,
+            env=SUBPROCESS_ENV, encoding="utf-8", errors="replace",
+        )
+    if proc.returncode != 0:
+        raise RuntimeError(failure_message(label, proc, cmd))
 
 _RUNNER = """\
 import json, os, sys
@@ -594,13 +614,7 @@ def run_holdings(positions: List[Dict[str, Any]], asof: Optional[str] = None,
                    "closed_bar_only": only_closed, "out": out}
         Path(inp).write_text(
             json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8")
-        proc = subprocess.run(
-            python_command(["-c", _HOLDINGS_RUNNER, root, inp]),
-            cwd=root, capture_output=True, text=True, timeout=600,
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"vendored 持仓判定失败：{proc.stderr[-2000:] or proc.stdout[-2000:]}")
+        _run_vendor("持仓判定", _HOLDINGS_RUNNER, [root, inp], root, 600)
         return json.loads(Path(out).read_text(encoding="utf-8"))
 
 
@@ -614,14 +628,7 @@ def run_discipline(cfg: Dict[str, Any]) -> Dict[str, Any]:
         payload["out"] = out
         Path(inp).write_text(
             json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8")
-        proc = subprocess.run(
-            python_command(["-c", _DISCIPLINE_RUNNER, root, inp]),
-            cwd=root, capture_output=True, text=True, timeout=120,
-            env=SUBPROCESS_ENV, encoding="utf-8", errors="replace",
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"vendored 纪律计算失败：{proc.stderr[-2000:] or proc.stdout[-2000:]}")
+        _run_vendor("纪律计算", _DISCIPLINE_RUNNER, [root, inp], root, 120)
         return json.loads(Path(out).read_text(encoding="utf-8"))
 
 
@@ -639,13 +646,7 @@ def run_signals(codes: List[str], asof: str) -> Dict[str, Any]:
             json.dumps({"codes": codes, "asof": asof, "out": out}, ensure_ascii=False),
             encoding="utf-8",
         )
-        proc = subprocess.run(
-            python_command(["-c", _SIGNAL_RUNNER, root, inp]),
-            cwd=root, capture_output=True, text=True, timeout=600,
-            env=SUBPROCESS_ENV, encoding="utf-8", errors="replace",
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"vendored 信号计算失败：{proc.stderr[-2000:] or proc.stdout[-2000:]}")
+        _run_vendor("信号计算", _SIGNAL_RUNNER, [root, inp], root, 600)
         return json.loads(Path(out).read_text(encoding="utf-8"))
 
 
@@ -687,6 +688,7 @@ def _bar_is_forming(last_row):
 
 
 rows, missing = [], []
+expected = str(cfg.get("expected_bar") or "").strip()   # 例如 "14:30"
 for raw_code in cfg["codes"]:
     code = str(raw_code).strip().zfill(6)
     name = _NAME_MAP.get(code, code)
@@ -699,6 +701,25 @@ for raw_code in cfg["codes"]:
         continue
     use = df if cfg.get("include_forming") else (
         df.iloc[:-1].copy() if _bar_is_forming(df.iloc[-1].to_dict()) else df)
+    # 收线根新鲜度：判定必须落在「本边界那一根」上。缓存最后一根还停在上一根时
+    # （14:30:0x 刷新、TQ/分钟库还没落 14:30 根）**不做判定**，交给调度器重试，
+    # 否则会拿 30 分钟前的价悄悄判出一个「成立/不成立」。
+    if expected:
+        exp_key = expected.replace(":", "").zfill(4) + "00"
+        last = use.iloc[-1]
+        last_date = str(last.get("date", ""))[:10]
+        last_key = str(last.get("second", "000000")).strip().zfill(6)
+        today = datetime.now().strftime("%Y-%m-%d")
+        if last_date != today or last_key != exp_key:
+            rows.append({
+                "code": code, "name": name, "status": "stale_bar",
+                "entry_ok": False, "stale": True, "bars": int(len(use)),
+                "last_bar": f"{last_date} {last_key[:2]}:{last_key[2:4]}",
+                "detail": (f"期望 {expected} 收线根，缓存最后一根是 "
+                           f"{last_date} {last_key[:2]}:{last_key[2:4]}，"
+                           "本轮数据未就绪，等待重试（不拿上一根判定）"),
+            })
+            continue
     e = min30_entry_check(use)
     rows.append({
         "code": code, "name": name, "status": "ok",
@@ -714,11 +735,16 @@ json.dump({"rows": rows, "missing": missing},
 """
 
 
-def run_intraday(codes: List[str], include_forming: bool = False) -> Dict[str, Any]:
+def run_intraday(codes: List[str], include_forming: bool = False,
+                 expected_bar: Optional[str] = None) -> Dict[str, Any]:
     """盘中 30 分钟入场确认：子进程跑 vendored ``min30_entry_check``。
 
     与 vendored ``main.py intraday_cmd`` 同口径（逐字复制其 ``_bar_is_forming``
     排除逻辑，见 main.py:630）：默认排除未收盘的当前 30 分钟根。
+
+    ``expected_bar``（"14:30"）传入时要求最后一根已收线根就是它，否则逐票返回
+    ``status=stale_bar`` 且不下结论——14:30 是唯一买入建单边界，判定必须落在
+    这一根上；数据没到就由调度器在窗口内重试，而不是拿上一根蒙一个结论。
     """
     root = vendor_path()
     with tempfile.TemporaryDirectory() as td:
@@ -726,17 +752,11 @@ def run_intraday(codes: List[str], include_forming: bool = False) -> Dict[str, A
         out = os.path.join(td, "output.json")
         Path(inp).write_text(
             json.dumps({"codes": codes, "include_forming": include_forming,
-                        "out": out}, ensure_ascii=False),
+                        "expected_bar": expected_bar, "out": out},
+                       ensure_ascii=False),
             encoding="utf-8",
         )
-        proc = subprocess.run(
-            python_command(["-c", _INTRADAY_RUNNER, root, inp, out]),
-            cwd=root, capture_output=True, text=True, timeout=300,
-            env=SUBPROCESS_ENV, encoding="utf-8", errors="replace",
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"vendored 盘中判定失败：{proc.stderr[-2000:] or proc.stdout[-2000:]}")
+        _run_vendor("盘中判定", _INTRADAY_RUNNER, [root, inp, out], root, 300)
         return json.loads(Path(out).read_text(encoding="utf-8"))
 
 
@@ -790,14 +810,7 @@ def run_portfolio_engine(dfs: Dict[str, Any], index_rows: List[Dict[str, Any]],
         }
         Path(inp).write_text(
             json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8")
-        proc = subprocess.run(
-            python_command(["-c", _PORTFOLIO_RUNNER, root, inp]),
-            cwd=root, capture_output=True, text=True, timeout=1800,
-            env=SUBPROCESS_ENV, encoding="utf-8", errors="replace",
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"vendored 组合回测失败：{proc.stderr[-2000:] or proc.stdout[-2000:]}")
+        _run_vendor("组合回测", _PORTFOLIO_RUNNER, [root, inp], root, 1800)
         return json.loads(Path(out).read_text(encoding="utf-8"))
 
 
@@ -856,14 +869,7 @@ def run_chart(code: str, asof: Optional[str] = None) -> Dict[str, Any]:
         Path(inp).write_text(
             json.dumps({"code": code, "asof": asof, "out": out}, ensure_ascii=False),
             encoding="utf-8")
-        proc = subprocess.run(
-            python_command(["-c", _CHART_RUNNER, root, inp]),
-            cwd=root, capture_output=True, text=True, timeout=300,
-            env=SUBPROCESS_ENV, encoding="utf-8", errors="replace",
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(
-                f"vendored 图表生成失败：{proc.stderr[-1500:] or proc.stdout[-1500:]}")
+        _run_vendor("图表生成", _CHART_RUNNER, [root, inp], root, 300)
         return json.loads(Path(out).read_text(encoding="utf-8"))
 
 
@@ -881,14 +887,5 @@ def run_engine(dfs: Dict[str, Any], asof: Optional[str] = None) -> Dict[str, Any
         # default=str 把 pandas Timestamp/date 转 ISO 字符串；子进程构造 DataFrame
         # 后 buy_points 用 pd.to_datetime 兼容字符串日期。
         Path(inp).write_text(json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8")
-        proc = subprocess.run(
-            python_command(["-c", _RUNNER, root, inp]),
-            cwd=root,
-            capture_output=True,
-            text=True,
-            timeout=600,
-            env=SUBPROCESS_ENV, encoding="utf-8", errors="replace",
-        )
-        if proc.returncode != 0:
-            raise RuntimeError(f"vendored 回测引擎失败：{proc.stderr[-2000:] or proc.stdout[-2000:]}")
+        _run_vendor("回测引擎", _RUNNER, [root, inp], root, 600)
         return json.loads(Path(out).read_text(encoding="utf-8"))

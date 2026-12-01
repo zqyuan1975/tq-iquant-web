@@ -99,8 +99,10 @@ def test_premarket_collects_market_events_structure(monkeypatch):
                                                       "coverage": {"mode": "restricted"}})
     monkeypatch.setattr(svc, "load_events", lambda codes, asof: {
         "ok": True, "count": 0, "events": [], "note": "无事件"})
-    monkeypatch.setattr(chan_engine_runner, "run_intraday", lambda codes, include_forming=False: {
-        "rows": [{"code": "000333", "entry_ok": False, "detail": "30分MACD未金叉"}]})
+    monkeypatch.setattr(chan_engine_runner, "run_intraday",
+                        lambda codes, include_forming=False, expected_bar=None: {
+        "rows": [{"code": "000333", "entry_ok": False,
+                  "detail": "30分MACD未金叉"}]})
 
     out = svc.premarket(now=datetime(2026, 11, 30, 9, 16))
     assert out["ok"] is True

@@ -47,8 +47,11 @@ os.environ.setdefault("TQ_DB_PATH", str(_TEST_DB_PATH))
 os.environ.setdefault("TQ_HANDOFF_ARCHIVE_DISABLED", "1")
 # TQ 通道闸（core/tq/gate.py）：测试进程默认关闭分级/时段策略，避免用例结果
 # 依赖墙上时钟（例如 14:55–15:10 保护窗口会把默认 P1 调用整体拒掉）。
-# 闸自身的用例走 reset_for_tests 注入配置，不受此开关影响。
-os.environ.setdefault("TQ_GATE_FORCE_ALLOW", "1")
+# 闸自身的用例走 reset_for_tests 注入配置，不受此开关影响；它们会显式
+# monkeypatch.delenv 后再注入，因此这里**硬置**（而不是 setdefault）：外部
+# shell 若残留 TQ_GATE_FORCE_ALLOW=0/空串，setdefault 不会覆盖，整批用例就会
+# 在保护窗时段内随墙上时钟变红（2026-12-01 两个会话同时报的 6–8 项即此）。
+os.environ["TQ_GATE_FORCE_ALLOW"] = "1"
 # N4（2026-11-23）：lifespan 会把仓库根 data/ 的 runtime 文件迁到 main/data。
 # 测试进程绝不动真实文件（需要验证迁移的用例显式传 old_dir/new_dir）。
 os.environ.setdefault("TQ_DATA_DIR_MIGRATION_DISABLED", "1")
@@ -79,6 +82,24 @@ def pytest_sessionfinish(session, exitstatus):
             Path(str(_TEST_DB_PATH) + suffix).unlink(missing_ok=True)
         except OSError:
             pass
+
+
+@pytest.fixture(autouse=True)
+def _reset_tq_gate_state():
+    """用例结束后还原 TQ 闸的注入态（配置/时钟/实盘判定）。
+
+    防御「用例内 reset_for_tests 注入后中途失败、finally 未执行」把注入时钟
+    （如 15:00 + live_running=True）泄漏给后续文件，使默认 P1 调用被保护窗
+    拒绝。闸自身的用例在用例体内注入，不受本清理影响。
+    """
+    yield
+    try:
+        from core.tq import gate
+        gate.clear_override()
+        gate.reset_for_tests()
+        gate.GATE.reset_state()
+    except Exception:  # noqa: BLE001 — 清理失败不改变用例结论
+        pass
 
 
 @pytest.fixture

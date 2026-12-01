@@ -309,6 +309,16 @@ async def lifespan(app: FastAPI):
             logger.info("缠论投研自动调度线程已拉起（enabled 见 chan.scheduler_enabled）")
         except Exception:  # noqa: BLE001 — 调度失败不得阻断交易主服务
             logger.exception("缠论投研自动调度启动失败（主服务继续运行）")
+    # 缠论在途单守护（2026-12-01）：submitted 单的回填/撤单/追价。此前只在「本
+    # 进程执行过一笔单」时惰性启动 → 进程重启后在途单无人接管（不回填、不撤单、
+    # 缠论持仓不更新，止损线跟着丢）。改为随主服务启动；非交易时段由
+    # worker.in_live_session 闸住，不建 dispatcher、不碰柜台。
+    try:
+        from core.chan.chan_order_worker import ensure_started as _chan_worker_start
+        _chan_worker_start()
+        logger.info("缠论在途单守护线程已拉起（仅交易时段核对柜台）")
+    except Exception:  # noqa: BLE001 — 守护失败不得阻断交易主服务
+        logger.exception("缠论在途单守护启动失败（主服务继续运行）")
     # 缠论说明书 1.02 时间表（daemon 线程）：09:15-09:30 盘前体检、09:30-14:30
     # 每小时量能/K线查看、15:00-15:30 盘后复盘。只读/复盘，不生成/执行委托；
     # 开关见 config chan.timetable.enabled（默认开）。

@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+import functools
 import json
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -27,6 +28,23 @@ def _require_vendor() -> None:
         require_discipline()
     except VendorUnavailable as exc:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
+
+
+def _vendor_guarded(fn):
+    """vendored 子进程失败（RuntimeError）→ 可读 envelope，不再裸 500。
+
+    2026-11-30 实机日志：``GET /api/chan/signals`` 因 ``run_signals`` 抛 RuntimeError
+    直穿 FastAPI，前端只看到 ``Request failed with status code 500``（access.log 13 次
+    500 全部落在这个接口）。子进程失败属于「依赖不可用」而不是服务端代码缺陷，改为
+    code=503 的 envelope，message 带上真实原因（含 traceback 末行）。
+    """
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        try:
+            return fn(*args, **kwargs)
+        except RuntimeError as exc:
+            return err(503, str(exc))
+    return wrapper
 
 
 router = APIRouter(
@@ -63,6 +81,7 @@ def review_rebuild(payload: Dict[str, Any] = Body(...)):
 
 
 @router.get("/signals")
+@_vendor_guarded
 def signals(date: str = Query(...), codes: Optional[str] = Query(default=None)):
     code_list = [c.strip() for c in codes.split(",") if c.strip()] if codes else None
     return ok(review.get_signals(date, code_list))
@@ -146,6 +165,67 @@ def auto_trade_toggle(payload: Dict[str, Any] = Body(...)):
     return ok(chan_scheduler.status())
 
 
+# ---------------- 交易引擎在线与账户持仓（下单前 fail-closed 校验） ----------------
+
+@router.get("/engine-status")
+def engine_status(mode: Optional[str] = Query(default=None)):
+    """引擎在线台账（只读内存，**绝不新发探针**——TDX/TQ 忙时页面也不会卡）。
+
+    返回各引擎的 online / 最近成功 / 最近失败原因 / 离线起点，以及账户持仓
+    同步状态（ok=False 表示读取失败＝未知，不是空仓）。
+    """
+    from core.chan import chan_engine_probe as probe
+    return ok(probe.status(mode))
+
+
+@router.post("/engine-probe")
+def engine_probe(payload: Dict[str, Any] = Body(default={})):
+    """显式探测一次（页面「探测」按钮）：只读探活 + 账户持仓快照，不下单。"""
+    from core.chan import chan_engine_probe as probe
+    from core.chan.chan_execution_service import ALLOWED_ENGINES
+    engine = str(payload.get("engine") or probe.default_engine())
+    if engine not in ALLOWED_ENGINES:
+        return err(422, f"不支持的引擎 {engine}（可选 {sorted(ALLOWED_ENGINES)}）")
+    return ok(probe.probe_with_positions(engine, payload.get("mode")))
+
+
+@router.get("/accounts")
+def list_accounts(engine: Optional[str] = Query(default=None),
+                  mode: Optional[str] = Query(default=None)):
+    """拉取账户：从柜台/桥枚举候选账户（只读，不写配置、不下单）。"""
+    from core.chan import chan_broker
+    from core.chan.chan_execution_service import ALLOWED_ENGINES
+    eng = str(engine or chan_broker.default_engine())
+    if eng not in ALLOWED_ENGINES:
+        return err(422, f"不支持的引擎 {eng}（可选 {sorted(ALLOWED_ENGINES)}）")
+    try:
+        return ok(chan_broker.list_accounts(eng, str(mode or "live")))
+    except Exception as exc:  # noqa: BLE001 — 枚举失败照实回，不装作没账户
+        return err(500, f"账户枚举失败：{exc}")
+
+
+@router.post("/account/bind")
+def bind_account(payload: Dict[str, Any] = Body(default={})):
+    """锁定账户：先校验、通过才写盘（config.chan.account），写盘即生效、无需重启。
+
+    校验失败返回 422 且**不写配置**——不把打不通的账号写进 config。
+    """
+    from core.chan import chan_broker
+    from core.chan.chan_execution_service import ALLOWED_ENGINES
+    eng = str(payload.get("engine") or chan_broker.default_engine())
+    if eng not in ALLOWED_ENGINES:
+        return err(422, f"不支持的引擎 {eng}（可选 {sorted(ALLOWED_ENGINES)}）")
+    account = str(payload.get("account") or "").strip()
+    if not account:
+        return err(422, "account 不能为空；如需解除锁定，请直接编辑 config.chan.account")
+    try:
+        return ok(chan_broker.bind_account(eng, account, str(payload.get("mode") or "live")))
+    except ValueError as exc:            # 校验未通过 → 未落盘
+        return err(422, str(exc))
+    except Exception as exc:  # noqa: BLE001
+        return err(500, f"写入账户绑定失败：{exc}")
+
+
 # ---------------- 回测 ----------------
 
 @router.post("/backtest/run")
@@ -186,11 +266,65 @@ def backtest_detail(run_id: int, db=Depends(_db)):
     return ok(data.get("detail")) if data else err(404, "回测记录不存在")
 
 
+@router.delete("/backtest/{run_id}")
+def backtest_delete(run_id: int, operator: str = Query(default=""),
+                    reason: str = Query(default=""), db=Depends(_db)):
+    """删除回测记录：级联清落盘报告 + 审计留痕（running 状态返回 409）。"""
+    result = backtest.delete_run(run_id, db, operator=operator, reason=reason)
+    if result.get("ok"):
+        return ok(result)
+    return err(int(result.get("code") or 500), result.get("error") or "删除失败",
+               result.get("detail"))
+
+
+
 # ---------------- 命令单 ----------------
 
 @router.get("/sheet")
-def sheet_list(status: Optional[str] = Query(default=None), db=Depends(_db)):
-    return ok(execution.list_sheets(db, status))
+def sheet_list(status: Optional[str] = Query(default=None),
+               include_hidden: bool = Query(default=False), db=Depends(_db)):
+    """命令单列表：默认不含已隐藏（归档）的单，include_hidden=true 时一并返回。
+
+    列表给每行标注 ``blocked``（是否在人工利空阻断名单内），页面据此标红；
+    阻断只禁止新建/加仓，不改历史单状态。
+    """
+    data = execution.list_sheets(db, status, include_hidden=include_hidden)
+    try:
+        from core.chan.chan_blacklist_service import active_map
+        blocked = active_map()
+        for row in data if isinstance(data, list) else data.get("rows") or []:
+            row["blocked"] = str(row.get("code") or "").zfill(6) in blocked
+    except Exception:  # noqa: BLE001
+        pass
+    return ok(data)
+
+
+@router.delete("/sheet/{sheet_id}")
+def sheet_delete(sheet_id: int, operator: str = Query(default=""),
+                 reason: str = Query(default=""), db=Depends(_db)):
+    """删除命令单：仅草稿/被拒/已撤销；已提交或已成交返回 409（改用隐藏）。"""
+    result = execution.delete_sheet(sheet_id, db, operator=operator, reason=reason)
+    if result.get("ok"):
+        return ok(result)
+    return err(int(result.get("code") or 500), result.get("error") or "删除失败",
+               result.get("detail"))
+
+
+@router.post("/sheet/{sheet_id}/hide")
+def sheet_hide(sheet_id: int, payload: Dict[str, Any] = Body(default={}),
+               db=Depends(_db)):
+    """隐藏/归档命令单（hidden=false 即恢复）：只允许已提交/已成交的单。"""
+    result = execution.set_sheet_hidden(
+        sheet_id, db,
+        hidden=bool(payload.get("hidden", True)),
+        operator=str(payload.get("operator") or ""),
+        reason=str(payload.get("reason") or ""),
+    )
+    if result.get("ok"):
+        return ok(result)
+    return err(int(result.get("code") or 500), result.get("error") or "操作失败",
+               result.get("detail"))
+
 
 
 @router.post("/sheet/build")
@@ -229,9 +363,133 @@ def sheet_execute(sheet_id: int, payload: Dict[str, Any] = Body(default={}), db=
 # ---------------- 持仓期止盈止损（独立线） ----------------
 
 @router.get("/holdings")
+@_vendor_guarded
 def holdings_evaluate(asof: Optional[str] = Query(default=None), db=Depends(_db)):
-    """按 vendored 判据评估独立线已成交持仓；asof 缺省为今天。"""
-    return ok(holdings.evaluate(db, asof))
+    """按 vendored 判据评估独立线已成交持仓；asof 缺省为今天。
+
+    同时把当日未处理的对账差异挂到对应行（``reconcile``），供页面标红——
+    对账本身只告警不改账，这里也不改动任何数量。
+    """
+    data = holdings.evaluate(db, asof)
+    try:
+        from core.chan import chan_reconcile_service as reconcile
+        st = reconcile.status()
+        diffs = {str(x.get("code")): x for x in st.get("open") or []}
+        for row in data.get("rows") or []:
+            hit = diffs.get(str(row.get("code")).zfill(6))
+            if hit:
+                row["reconcile"] = {
+                    "kind": hit.get("kind"), "kind_text": hit.get("kind_text"),
+                    "chan_qty": hit.get("chan_qty"),
+                    "broker_qty": hit.get("broker_qty"),
+                    "diff": hit.get("diff"), "days": hit.get("days"),
+                    "allow_fix": hit.get("allow_fix"),
+                }
+        data["reconcile"] = {"last_run_at": st.get("last_run_at"),
+                             "n_open": st.get("n_open")}
+    except Exception:  # noqa: BLE001 — 对账附件失败不影响持仓判定
+        pass
+    # 人工利空阻断：已阻断但仍持仓的标的单独提示（止损止盈默认继续生效，不停止损）
+    try:
+        from core.chan.chan_blacklist_service import active_map
+        blocked = active_map()
+        for row in data.get("rows") or []:
+            hit = blocked.get(str(row.get("code") or "").zfill(6))
+            if hit:
+                row["blocked"] = {"reason": hit.get("reason"),
+                                  "until_date": hit.get("until_date"),
+                                  "created_at": hit.get("created_at")}
+        data["blocked_holdings"] = sorted(
+            str(r.get("code")) for r in (data.get("rows") or []) if r.get("blocked"))
+    except Exception:  # noqa: BLE001
+        pass
+    return ok(data)
+
+
+# ---------------- 持仓对账（缠论台账 ⇄ 柜台，只告警不改账） ----------------
+
+@router.get("/reconcile")
+def reconcile_status():
+    """最近一次对账时间/结果/差异条数/未处理差异清单。"""
+    from core.chan import chan_reconcile_service as reconcile
+    return ok(reconcile.status())
+
+
+# ---------------- 人工利空阻断名单（纯人工复核，无外部数据源） ----------------
+
+@router.get("/monitor")
+def monitor_snapshot(db=Depends(_db)):
+    """运行监控聚合（只读）：调度脉搏 / 数据新鲜度 / 候选漏斗 / 命令单生命线 /
+    持仓守护 / 拦截闸门 / 当日汇总。前端 15s 轮询，无 SSE。"""
+    from core.chan import chan_monitor_service as monitor
+    return ok(monitor.snapshot(db))
+
+
+@router.get("/blacklist")
+def blacklist_status(day: Optional[str] = Query(default=None)):
+    """阻断名单（代码/原因/有效期/状态/操作人时间）+ 生效条数。"""
+    from core.chan import chan_blacklist_service as blacklist
+    return ok(blacklist.status(day))
+
+
+@router.post("/blacklist/block")
+def blacklist_block(payload: Dict[str, Any] = Body(...), db=Depends(_db)):
+    """加入阻断名单并立即生效：作废存量未提交买单、尝试撤在途买单（卖出单不动）。"""
+    from core.chan import chan_blacklist_service as blacklist
+    result = blacklist.block(
+        db, payload.get("code"), payload.get("reason"), payload.get("operator"),
+        until_mode=str(payload.get("until_mode") or blacklist.UNTIL_FOREVER),
+        until_date=payload.get("until_date"), name=payload.get("name"),
+        cancel_inflight=bool(payload.get("cancel_inflight", True)))
+    return ok(result) if result.get("ok") else err(
+        422, result.get("error") or "加入阻断名单失败", result)
+
+
+@router.post("/blacklist/release")
+def blacklist_release(payload: Dict[str, Any] = Body(...), db=Depends(_db)):
+    """手动解除阻断（留痕：操作人/时间/原因/期间跳过的轮次）。"""
+    from core.chan import chan_blacklist_service as blacklist
+    result = blacklist.release(db, payload.get("code"), payload.get("operator"),
+                              str(payload.get("reason") or ""))
+    return ok(result) if result.get("ok") else err(
+        422, result.get("error") or "解除阻断失败", result)
+
+
+@router.post("/blacklist/liquidate")
+def blacklist_liquidate(payload: Dict[str, Any] = Body(...), db=Depends(_db)):
+    """「连同清仓」二次确认：生成清仓草稿单（默认口径是继续持仓+止损止盈生效）。"""
+    from core.chan import chan_blacklist_service as blacklist
+    result = blacklist.liquidate(
+        db, payload.get("code"), payload.get("operator"),
+        str(payload.get("reason") or ""), confirm=bool(payload.get("confirm")))
+    return ok(result) if result.get("ok") else err(
+        422, result.get("error") or "清仓单生成失败", result)
+
+
+@router.post("/reconcile/run")
+def reconcile_run(payload: Dict[str, Any] = Body(default={}), db=Depends(_db)):
+    """立即对账一次（读柜台持仓，只读；命中差异写审计 + 命令单 note）。"""
+    from core.chan import chan_reconcile_service as reconcile
+    result = reconcile.run(db, engine=payload.get("engine"),
+                           mode=payload.get("mode"), source="api")
+    return ok(result) if result.get("ok") else err(
+        422, result.get("error") or "对账失败", result)
+
+
+@router.post("/reconcile/fix")
+def reconcile_fix(payload: Dict[str, Any] = Body(...), db=Depends(_db)):
+    """人工「以柜台为准」修正（同一差异连续两日以上才允许；必须留痕）。"""
+    from core.chan import chan_reconcile_service as reconcile
+    raw_price = payload.get("price")
+    try:
+        price = float(raw_price) if raw_price not in (None, "") else None
+    except (TypeError, ValueError):
+        return err(422, "price 必须为数值")
+    result = reconcile.apply_broker_truth(
+        db, payload.get("code"), payload.get("operator"), payload.get("reason"),
+        price=price, engine=payload.get("engine"), mode=payload.get("mode"))
+    return ok(result) if result.get("ok") else err(
+        422, result.get("error") or "修正失败", result)
 
 
 @router.get("/holdings-curve")

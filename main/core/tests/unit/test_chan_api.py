@@ -40,12 +40,26 @@ def test_chan_routes_registered():
     assert "/api/chan/backtest/run" in paths
     assert "/api/chan/sheet/build" in paths
     assert "/api/chan/sheet/{sheet_id}/execute" in paths
-    assert len(paths) == 25
+    # + DELETE /backtest/{run_id}、DELETE /sheet/{sheet_id}、POST /sheet/{sheet_id}/hide
+    # + 持仓对账 GET /reconcile、POST /reconcile/run、POST /reconcile/fix
+    assert len(paths) == 39
+    assert "/api/chan/backtest/{run_id}" in paths
+    assert "/api/chan/sheet/{sheet_id}" in paths
+    assert "/api/chan/sheet/{sheet_id}/hide" in paths
     assert "/api/chan/holdings" in paths
+    assert "/api/chan/reconcile" in paths
+    assert "/api/chan/reconcile/run" in paths
+    assert "/api/chan/reconcile/fix" in paths
     assert "/api/chan/sheet/{sheet_id}/fill" in paths
     assert "/api/chan/scheduler" in paths
     assert "/api/chan/scheduler/toggle" in paths
     assert "/api/chan/auto-trade/toggle" in paths
+    # 交易引擎在线探测（只读台账）+ 显式探测
+    assert "/api/chan/engine-status" in paths
+    assert "/api/chan/engine-probe" in paths
+    # 拉取账户 / 锁定账户
+    assert "/api/chan/accounts" in paths
+    assert "/api/chan/account/bind" in paths
 
 
 def test_three_step_gate_real_judgement_from_vendored_cache(_bypass_three_step_gate):
@@ -319,6 +333,93 @@ def test_holdings_endpoint_and_fill_endpoint():
     assert bad.status_code == 200 and bad.json()["code"] == 422
 
 
+def test_main_startup_starts_chan_order_worker():
+    """在途单守护必须随主服务启动。
+
+    此前只在「本进程执行过一笔单」时惰性启动：进程重启后已 submitted 的单无人
+    回填/撤单，缠论持仓不更新（止损线跟着丢）。这里做源码级守卫，避免被改回去。
+    """
+    src = (Path(__file__).resolve().parents[2] / "main.py").read_text(encoding="utf-8")
+    assert "chan_order_worker import ensure_started" in src
+
+
+def test_reconcile_status_endpoint():
+    """对账状态端点只读状态文件（不连柜台）：时间/结果/差异条数/清单可查。"""
+    from fastapi.testclient import TestClient
+    from core.main import app
+
+    r = TestClient(app).get("/api/chan/reconcile")
+    assert r.status_code == 200 and r.json()["code"] == 0
+    data = r.json()["data"]
+    assert {"last_run_at", "last_result", "n_open", "open", "rule"} <= set(data)
+    assert data["threshold"] == 100 and data["fix_min_days"] == 2
+
+
+def test_engine_status_and_probe_endpoints():
+    """引擎在线台账只读内存（不含在线判定的网络调用），探测端点校验引擎名。"""
+    from fastapi.testclient import TestClient
+    from core.main import app
+    from core.chan import chan_engine_probe as probe
+
+    c = TestClient(app)
+    # 探测台账是进程内全局：同 session 内先跑过实盘执行链的用例会留下记录，
+    # 这里清空后再断言「未探测=未知」，避免用例顺序影响结论。
+    probe.reset()
+    r = c.get("/api/chan/engine-status", params={"mode": "live"})
+    assert r.status_code == 200 and r.json()["code"] == 0
+    data = r.json()["data"]
+    assert data["mode"] == "live"
+    assert {e["engine"] for e in data["engines"]} == {"iquant", "goldminer", "tdx_tq", "ths_ui"}
+    assert all("online" in e and "positions" in e for e in data["engines"])
+    # 台账未探测 → 未知，不是「离线」（不能把没查过当成有问题）
+    assert all(e["online"] is None for e in data["engines"])
+
+    bad = c.post("/api/chan/engine-probe", json={"engine": "no_such_engine"})
+    assert bad.status_code == 200 and bad.json()["code"] == 422
+    assert "不支持的引擎" in bad.json()["message"]
+    probe.reset()
+
+
+def test_account_endpoints_enumerate_and_bind():
+    """拉取账户只读；锁定账户必须带非空 account；引擎名都要校验。"""
+    from fastapi.testclient import TestClient
+    from core.main import app
+
+    c = TestClient(app)
+    bad = c.get("/api/chan/accounts", params={"engine": "nope"})
+    assert bad.status_code == 200 and bad.json()["code"] == 422
+
+    empty = c.post("/api/chan/account/bind", json={"engine": "tdx_tq", "account": ""})
+    assert empty.status_code == 200 and empty.json()["code"] == 422
+    assert "不能为空" in empty.json()["message"]
+
+    bad_engine = c.post("/api/chan/account/bind",
+                        json={"engine": "nope", "account": "123"})
+    assert bad_engine.json()["code"] == 422
+
+
+def test_bind_account_422_when_verify_fails(monkeypatch):
+    """校验通过才写盘：校验失败 → 422 且不写配置（API 层证据）。"""
+    from fastapi.testclient import TestClient
+    from core.main import app
+    from core.chan import chan_broker
+
+    monkeypatch.setattr(chan_broker, "verify_account",
+                        lambda engine, account, mode="live": {
+                            "ok": False, "engine": engine, "account": account,
+                            "error": "账号未通过柜台校验"})
+    called = []
+    monkeypatch.setattr(chan_broker, "_write_account_config",
+                        lambda k, v: called.append((k, v)) or True)
+
+    c = TestClient(app)
+    r = c.post("/api/chan/account/bind",
+               json={"engine": "tdx_tq", "account": "6611223344"})
+    assert r.json()["code"] == 422
+    assert "未写入配置" in r.json()["message"]
+    assert called == []                      # 一个字节都没写
+
+
 def test_no_platform_backtest_record_written(chan_db):
     from core.chan.chan_backtest_service import run_backtest
     from core.models import BacktestRecord, ChanBacktestRun
@@ -328,3 +429,207 @@ def test_no_platform_backtest_record_written(chan_db):
     assert result["status"] == "failed"
     assert db.query(BacktestRecord).count() == before
     assert db.query(ChanBacktestRun).count() == 1
+
+
+# ---------------- 删除 / 隐藏归档（2026-12-01） ----------------
+
+def _mk_run(db, **kw):
+    """造一条回测记录（不跑引擎）：用于删除/级联用例。"""
+    import json as _json
+    from datetime import date
+    from core.models import ChanBacktestRun
+
+    base = dict(name="删除用例", start_date=date(2025, 3, 1),
+                end_date=date(2025, 3, 31), status="completed")
+    base.update(kw)
+    r = ChanBacktestRun(**base)
+    r.detail_json = _json.dumps({
+        "trades": [{"code": "000001", "sell_date": "2025-03-10", "pnl_pct": 1.5}],
+        "evaluations": {"total_return": 0.015},
+    }, ensure_ascii=False)
+    db.add(r)
+    db.commit()
+    db.refresh(r)
+    return r
+
+
+def _mk_sheet(db, **kw):
+    """直接落一条命令单（绕过纪律闸）：删除/隐藏是状态机用例，不重算数值。"""
+    from datetime import date
+    from core.models import ChanOrderSheet
+
+    base = dict(trade_date=date(2025, 6, 30), code="000001",
+                signal_name="CHAN_B2", signal_type="OPEN", status="draft")
+    base.update(kw)
+    r = ChanOrderSheet(**base)
+    db.add(r)
+    db.commit()
+    db.refresh(r)
+    return r
+
+
+def test_backtest_delete_cascades_artifacts_and_audit(chan_db, tmp_path, monkeypatch):
+    """回测删除：行（含 detail_json 里的成交/指标）+ 落盘报告一起清，且落审计。"""
+    import json as _json
+    from core.chan import chan_backtest_service as bt
+    from core.models import ChanAuditLog, ChanBacktestRun
+
+    # 报告目录锚到临时目录：绝不让用例碰到仓库 data/ 下的真实报告
+    monkeypatch.setattr(bt, "_REPORT_DIR", tmp_path)
+    report = tmp_path / "chan_backtest_report.html"
+    report.write_text("<html>report</html>", encoding="utf-8")
+    run = _mk_run(chan_db, report_path=str(report))
+
+    out = bt.delete_run(run.id, chan_db, operator="tester", reason="清理旧回测")
+    assert out["ok"] is True and out["run_id"] == run.id
+    assert chan_db.get(ChanBacktestRun, run.id) is None
+    assert not report.exists(), "落盘报告必须一并删除，不能留孤儿文件"
+    assert out["deleted"]["files_removed"] == [str(report)]
+    assert out["deleted"]["n_trades"] == 1
+
+    audit = chan_db.query(ChanAuditLog).one()
+    assert audit.action == "backtest_delete"
+    assert audit.target_type == "chan_backtest_run" and audit.target_id == run.id
+    assert audit.operator == "tester" and audit.reason == "清理旧回测"
+    assert _json.loads(audit.detail)["n_trades"] == 1
+
+
+def test_backtest_delete_rejects_running_and_missing(chan_db, tmp_path, monkeypatch):
+    from core.chan import chan_backtest_service as bt
+
+    monkeypatch.setattr(bt, "_REPORT_DIR", tmp_path)
+    running = _mk_run(chan_db, status="running")
+    out = bt.delete_run(running.id, chan_db)
+    assert out["ok"] is False and out["code"] == 409
+    assert "正在运行" in out["error"]
+    assert chan_db.get(type(running), running.id) is not None
+
+    missing = bt.delete_run(999999, chan_db)
+    assert missing["ok"] is False and missing["code"] == 404
+
+
+def test_backtest_delete_keeps_row_when_artifact_undeletable(chan_db, tmp_path, monkeypatch):
+    """产物删不掉就不删库（否则留下无法定位的孤儿文件），返回可读路径。"""
+    from core.chan import chan_backtest_service as bt
+    from core.models import ChanBacktestRun
+
+    monkeypatch.setattr(bt, "_REPORT_DIR", tmp_path)
+    run = _mk_run(chan_db)
+    # 目录无法被 unlink → 模拟「报告文件被占用/占位」的产物删除失败
+    occupied = tmp_path / "chan_backtest_report.html"
+    occupied.mkdir()
+    run.report_path = str(occupied)
+    chan_db.commit()
+
+    out = bt.delete_run(run.id, chan_db)
+    assert out["ok"] is False and out["code"] == 500
+    assert "落盘报告删除失败" in out["error"]
+    assert chan_db.get(ChanBacktestRun, run.id) is not None
+
+
+def test_sheet_delete_only_draft_rejected_canceled(chan_db):
+    from core.chan.chan_execution_service import delete_sheet
+    from core.models import ChanAuditLog, ChanOrderSheet
+
+    for status in ("draft", "rejected", "canceled"):
+        r = _mk_sheet(chan_db, status=status)
+        out = delete_sheet(r.id, chan_db, operator="tester", reason="清理")
+        assert out["ok"] is True and out["status"] == status
+        assert chan_db.get(ChanOrderSheet, r.id) is None
+    assert chan_db.query(ChanOrderSheet).count() == 0
+    assert chan_db.query(ChanAuditLog).count() == 3
+
+    # 已提交柜台 / 已成交 → 409，且记录必须还在（审计链不断）
+    for status in ("submitted", "filled"):
+        r = _mk_sheet(chan_db, status=status)
+        out = delete_sheet(r.id, chan_db)
+        assert out["ok"] is False and out["code"] == 409
+        assert "隐藏" in out["error"]
+        assert chan_db.get(ChanOrderSheet, r.id) is not None
+
+
+def test_sheet_approved_in_flight_cannot_delete_or_hide(chan_db):
+    from core.chan.chan_execution_service import delete_sheet, set_sheet_hidden
+
+    r = _mk_sheet(chan_db, status="approved")
+    out = delete_sheet(r.id, chan_db)
+    assert out["ok"] is False and out["code"] == 409 and "在途" in out["error"]
+    hid = set_sheet_hidden(r.id, chan_db, True)
+    assert hid["ok"] is False and hid["code"] == 409 and "在途" in hid["error"]
+
+
+def test_sheet_hide_archive_filters_default_list(chan_db):
+    """隐藏：默认列表不显示、可切换查看、可恢复；每次动作落审计。"""
+    from core.chan.chan_execution_service import list_sheets, set_sheet_hidden
+    from core.models import ChanAuditLog
+
+    submitted = _mk_sheet(chan_db, status="submitted")
+    filled = _mk_sheet(chan_db, status="filled")
+    draft = _mk_sheet(chan_db, status="draft")
+
+    out = set_sheet_hidden(submitted.id, chan_db, True, operator="tester", reason="归档")
+    assert out["ok"] is True and out["hidden"] is True
+
+    ids = [s["id"] for s in list_sheets(chan_db)]
+    assert submitted.id not in ids
+    assert filled.id in ids and draft.id in ids
+
+    rows = list_sheets(chan_db, include_hidden=True)
+    row = [s for s in rows if s["id"] == submitted.id][0]
+    assert row["hidden"] is True and row["hidden_by"] == "tester"
+    assert row["hidden_reason"] == "归档"
+    assert row["status"] == "submitted", "隐藏不改 status，守护/持仓聚合照常消费"
+
+    # 幂等：重复隐藏不算失败，也不再写一条审计
+    again = set_sheet_hidden(submitted.id, chan_db, True)
+    assert again.get("already_hidden") is True
+    assert chan_db.query(ChanAuditLog).filter(
+        ChanAuditLog.action == "sheet_hide").count() == 1
+
+    back = set_sheet_hidden(submitted.id, chan_db, False, operator="tester")
+    assert back["ok"] is True
+    assert submitted.id in [s["id"] for s in list_sheets(chan_db)]
+    assert chan_db.query(ChanAuditLog).filter(
+        ChanAuditLog.action == "sheet_unhide").count() == 1
+
+    # 草稿应直接删除，不提供隐藏
+    bad = set_sheet_hidden(draft.id, chan_db, True)
+    assert bad["ok"] is False and bad["code"] == 409 and "可直接删除" in bad["error"]
+    # 未隐藏的单「恢复」无意义
+    noback = set_sheet_hidden(filled.id, chan_db, False)
+    assert noback["ok"] is False and noback["code"] == 409
+
+
+def test_delete_and_hide_api_envelope(chan_db):
+    """HTTP 层：状态不满足 → 业务码 409（平台 envelope 约定 HTTP 恒 200）。"""
+    from fastapi.testclient import TestClient
+    from core.main import app
+    from core.api.chan import _db as chan_db_dep
+    from core.models import ChanOrderSheet
+
+    submitted = _mk_sheet(chan_db, status="submitted")
+    draft = _mk_sheet(chan_db, status="draft")
+    app.dependency_overrides[chan_db_dep] = lambda: chan_db
+    try:
+        c = TestClient(app)
+        rejected = c.delete(f"/api/chan/sheet/{submitted.id}")
+        assert rejected.status_code == 200
+        assert rejected.json()["code"] == 409
+        assert "隐藏" in rejected.json()["message"]
+
+        ok_del = c.delete(f"/api/chan/sheet/{draft.id}")
+        assert ok_del.json()["code"] == 0
+        assert chan_db.get(ChanOrderSheet, draft.id) is None
+
+        hid = c.post(f"/api/chan/sheet/{submitted.id}/hide", json={"hidden": True})
+        assert hid.json()["code"] == 0 and hid.json()["data"]["hidden"] is True
+        listed = c.get("/api/chan/sheet").json()["data"]
+        assert all(s["id"] != submitted.id for s in listed)
+        shown = c.get("/api/chan/sheet", params={"include_hidden": True}).json()["data"]
+        assert any(s["id"] == submitted.id for s in shown)
+
+        miss = c.delete("/api/chan/backtest/999999")
+        assert miss.json()["code"] == 404
+    finally:
+        app.dependency_overrides.pop(chan_db_dep, None)
+

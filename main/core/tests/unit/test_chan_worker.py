@@ -135,6 +135,34 @@ def test_sell_requote_ticks_down(db):
     assert float(placed_order.price) == pytest.approx(9.99)
 
 
+def test_live_session_gate_covers_restart_takeover():
+    """在途单守护只在交易日交易时段动柜台；重启后由下一交易时段接手。"""
+    from core.chan.chan_order_worker import in_live_session
+    assert in_live_session(datetime(2026, 11, 30, 14, 30)) is True
+    assert in_live_session(datetime(2026, 11, 30, 9, 20)) is False
+    assert in_live_session(datetime(2026, 11, 30, 15, 6)) is False
+    assert in_live_session(datetime(2026, 11, 30, 20, 0)) is False
+    assert in_live_session(datetime(2026, 11, 29, 10, 0)) is False   # 周日
+
+
+def test_requote_chases_from_last_order_price(db):
+    """追价基准 = 上一笔实际挂价（±1 tick 递进），不是计划入场价。
+
+    分钟级交易里行情走过入场价后，按入场价重挂只会原价反复报单、永不成交。
+    """
+    from core.chan.chan_order_worker import process_sheet
+    r = _make_submitted(db, entry=10.0, qty=1000)
+    snap = json.loads(r.snapshot)
+    snap["last_order_price"] = 10.05
+    r.snapshot = json.dumps(snap)
+    db.commit()
+    d = FakeDispatcher(rows=[_row(status=54, filled=0)], place_ref="R3")
+    assert process_sheet(db, r, d) == "requote"
+    placed_order, _ = d.placed[0]
+    assert float(placed_order.price) == pytest.approx(10.06)
+    assert json.loads(r.snapshot)["last_order_price"] == pytest.approx(10.06)
+
+
 def test_requote_exhausted_converges_canceled(db):
     from core.chan.chan_order_worker import process_sheet
     r = _make_submitted(db, attempts=2)
