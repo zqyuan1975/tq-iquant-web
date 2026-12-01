@@ -738,6 +738,183 @@ def run_universe_screen(rows: List[Dict[str, Any]], query: str) -> Dict[str, Any
         return json.loads(Path(out).read_text(encoding="utf-8"))
 
 
+_CALIBER_RUNNER = """\
+import json, os, sys
+root = sys.argv[1]
+inp = sys.argv[2]
+os.chdir(root)
+sys.path.insert(0, root)
+cfg = json.load(open(inp, encoding="utf-8"))
+
+import pandas as pd
+from data.tdx_client import set_asof_date, market_name_of
+from strategy import screening as S
+
+day = str(cfg.get("day") or "")
+set_asof_date(day)
+
+codes = [str(c).zfill(6) for c in (cfg.get("codes") or [])]
+rows = pd.DataFrame(cfg.get("rows") or [])
+sc = S._screening_cfg()
+liq = sc.get("liquidity") or {}
+blue = liq.get("低换手蓝筹轨") or {}
+mf = S.market_liquidity_factor(sc)
+amt_min = mf.get("dynamic_amt_min") or float(liq.get("日均成交额", 30e8))
+hsl_lo = float(liq.get("换手率下限", 0.02)) * 100
+hsl_hi = float(liq.get("换手率上限", 0.15)) * 100
+blue_on = bool(blue.get("enabled", False))
+blue_lo = float(blue.get("换手率下限", 0.005)) * 100
+blue_hi = float(blue.get("换手率上限", 0.02)) * 100
+blue_amt = float(blue.get("日均成交额下限", 3e8))
+blue_mv = float(blue.get("市值下限", 500e8))
+
+# 只对有选股池快照行的票跑流动性闸；无快照的票如实计入 no_snapshot，不做静默兜底
+have = set(str(c).zfill(6) for c in rows["sec_code"].tolist()) if len(rows) else set()
+no_snapshot = [c for c in codes if c not in have]
+kept_df = S.liquidity_filter(rows) if len(rows) else rows
+kept = [str(c).zfill(6) for c in kept_df["sec_code"].tolist()] if len(rows) else []
+tracks = ({str(r["sec_code"]).zfill(6): r.get("_track")
+           for _, r in kept_df.iterrows()} if len(rows) else {})
+
+liquidity_failed = {}
+for _, r in rows.iterrows():
+    code = str(r.get("sec_code")).zfill(6)
+    if code in kept:
+        continue
+    try:
+        mv = float(r.get("最新总市值") or 0)
+    except (TypeError, ValueError):
+        mv = 0.0
+    try:
+        hsl = float(r.get("换手率") or 0)
+    except (TypeError, ValueError):
+        hsl = 0.0
+    board = market_name_of(code)
+    if board == "创业板":
+        mv_lim = float(liq.get("市值下限_创业板", 100e8))
+    elif board == "科创板":
+        mv_lim = float(liq.get("市值下限_科创板", 150e8))
+    else:
+        mv_lim = float(liq.get("市值下限_主板", 200e8))
+    amt = S._stock_20d_avg_amount(code)
+    amt_src = "K线20日均"
+    if amt is None:
+        try:
+            amt = float(r.get("成交额") or 0) or None
+        except (TypeError, ValueError):
+            amt = None
+        amt_src = "快照成交额(降级)"
+    reasons = []
+    if mv < mv_lim:
+        reasons.append("总市值 %.1f亿 < %.0f亿" % (mv / 1e8, mv_lim / 1e8))
+    if amt is None:
+        reasons.append("无日K缓存且无快照成交额，20日均额无法计算")
+    if not (hsl_lo <= hsl <= hsl_hi) and not (blue_on and blue_lo <= hsl < blue_hi):
+        reasons.append("换手率 %.2f%% 不在轨道区间 [%.2f%%, %.2f%%]%s"
+                       % (hsl, hsl_lo, hsl_hi,
+                          ("，蓝筹轨 [%.2f%%, %.2f%%]" % (blue_lo, blue_hi)) if blue_on else ""))
+    elif hsl >= hsl_lo:
+        if amt is not None and amt < amt_min:
+            reasons.append("近20日均额 %.1f亿 < 动态门槛 %.1f亿"
+                           % (amt / 1e8, amt_min / 1e8))
+    else:
+        if amt is not None and amt < blue_amt:
+            reasons.append("蓝筹轨日均额 %.1f亿 < %.1f亿" % (amt / 1e8, blue_amt / 1e8))
+        if mv < blue_mv:
+            reasons.append("蓝筹轨总市值 %.1f亿 < %.0f亿" % (mv / 1e8, blue_mv / 1e8))
+    liquidity_failed[code] = {"stage": "liquidity",
+                              "reason": "；".join(reasons) or "后版流动性闸未通过",
+                              "amount_source": amt_src}
+
+names = cfg.get("names") or {}
+risk_kept, rdiag = S.filter_codes_by_risk(kept, name_map=names)
+risk_detail = rdiag.get("risk_detail") or {}
+
+out = {
+    "day": day,
+    "codes": codes,
+    "no_snapshot": no_snapshot,
+    "liquidity_kept": kept,
+    "tracks": tracks,
+    "liquidity_failed": liquidity_failed,
+    "risk_kept": [str(c).zfill(6) for c in risk_kept],
+    "risk_detail": risk_detail,
+    "market_liquidity": mf,
+    "thresholds": {
+        "市值下限_主板亿": round(float(liq.get("市值下限_主板", 200e8)) / 1e8, 0),
+        "市值下限_创业板亿": round(float(liq.get("市值下限_创业板", 100e8)) / 1e8, 0),
+        "市值下限_科创板亿": round(float(liq.get("市值下限_科创板", 150e8)) / 1e8, 0),
+        "换手率区间": [hsl_lo, hsl_hi],
+        "低换手蓝筹轨": bool(blue_on),
+        "动态门槛亿": round(float(amt_min) / 1e8, 1),
+        "蓝筹轨额下限亿": round(blue_amt / 1e8, 1),
+        "蓝筹轨市值下限亿": round(blue_mv / 1e8, 0),
+    },
+}
+json.dump(out, open(cfg["out"], "w", encoding="utf-8"), ensure_ascii=False, default=str)
+"""
+
+
+def run_caliber_screen(codes: List[str], rows: List[Dict[str, Any]], day: str,
+                       names: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """后版口径对照（只读）：对给定候选跑 vendored ``liquidity_filter`` +
+    ``filter_codes_by_risk``，返回逐只剔除原因。阈值/判据全部来自 vendored 实现，
+    本函数不复制阈值；``day`` 会 ``set_asof_date`` 以保证 PIT 截断。
+    """
+    root = vendor_path()
+    with tempfile.TemporaryDirectory() as td:
+        inp = os.path.join(td, "input.json")
+        out = os.path.join(td, "output.json")
+        Path(inp).write_text(
+            json.dumps({"codes": codes, "rows": rows, "day": day, "names": names or {},
+                        "out": out}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        _run_vendor("后版口径对照", _CALIBER_RUNNER, [root, inp], root, 600)
+        return json.loads(Path(out).read_text(encoding="utf-8"))
+
+
+_RISK_RUNNER = """\
+import json, os, sys
+root = sys.argv[1]
+inp = sys.argv[2]
+os.chdir(root)
+sys.path.insert(0, root)
+cfg = json.load(open(inp, encoding="utf-8"))
+
+from data.tdx_client import set_asof_date
+from strategy.screening import filter_codes_by_risk, _screening_cfg
+
+set_asof_date(str(cfg.get("day") or ""))
+kept, diag = filter_codes_by_risk(cfg.get("codes") or [],
+                                  name_map=cfg.get("names") or {})
+rf = (_screening_cfg().get("risk_filter") or {})
+out = {"kept": [str(c).zfill(6) for c in kept],
+       "risk_detail": diag.get("risk_detail") or {},
+       "thresholds": rf}
+json.dump(out, open(cfg["out"], "w", encoding="utf-8"), ensure_ascii=False, default=str)
+"""
+
+
+def run_risk_check(codes: List[str], day: str,
+                   names: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
+    """单/多票妖股+暴雷闸（vendored ``filter_codes_by_risk``，PIT 截断到 day）。
+
+    返回 ``risk_detail`` 含逐只命中判据，供命令单硬拦与审计留痕使用。
+    """
+    root = vendor_path()
+    with tempfile.TemporaryDirectory() as td:
+        inp = os.path.join(td, "input.json")
+        out = os.path.join(td, "output.json")
+        Path(inp).write_text(
+            json.dumps({"codes": codes, "day": day, "names": names or {},
+                        "out": out}, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        _run_vendor("妖股/暴雷闸", _RISK_RUNNER, [root, inp], root, 300)
+        return json.loads(Path(out).read_text(encoding="utf-8"))
+
+
 _INTRADAY_RUNNER = """\
 import json, os, sys
 from datetime import datetime

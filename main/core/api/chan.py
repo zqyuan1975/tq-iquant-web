@@ -81,6 +81,18 @@ def review_get(date: str = Query(..., description="YYYYMMDD")):
     return ok(review.get_review(date))
 
 
+@router.get("/review/caliber")
+@_vendor_guarded
+def review_caliber(date: str = Query(..., description="YYYYMMDD")):
+    """后版口径并列视图（只读对照）：缓存池候选 vs 后版 liquidity+risk 筛后候选。
+
+    不改主线候选、不写任何缓存；差异票逐只给剔除阶段与原因。阈值全部由
+    vendored ``screening`` 读配置执行，本接口不复制阈值。
+    """
+    from core.chan import chan_caliber_service as caliber
+    return ok(caliber.compare(date))
+
+
 @router.post("/review/rebuild")
 def review_rebuild(payload: Dict[str, Any] = Body(...)):
     day = str(payload.get("date") or "")
