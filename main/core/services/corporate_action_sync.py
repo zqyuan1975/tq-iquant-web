@@ -36,6 +36,9 @@ logger = logging.getLogger(__name__)
 #: 配股标记：出现即代表「该事件存在但本批不接入账」，供报表/核对检索。
 RIGHTS_UNHANDLED = "rights_unhandled"
 
+#: 自动来源行 note 前缀（手工录入的行不带该前缀，自动同步不得覆盖）。
+AUTO_NOTE_PREFIX = "auto:"
+
 #: 覆盖清单文件名（与 dev.db 同目录）。记录每只票最近一次同步结果：
 #: covered（已取到并落库）/ no_events（取数成功但无除权事件）/ failed（取数失败）。
 #: 回测 exact 档据此区分「确实没事件」与「没回填」，缺的标 corporate_actions_missing。
@@ -102,6 +105,12 @@ def _iter_factor_rows(frame) -> Iterable[dict]:
     return out
 
 
+def _is_auto_note(note) -> bool:
+    """该事件行是否由自动同步写入（决定重同步能否覆盖它）。"""
+    text = str(note or "")
+    return text.startswith(AUTO_NOTE_PREFIX) or text.startswith(RIGHTS_UNHANDLED)
+
+
 def _upsert(db: Session, fields: dict) -> str:
     """按 (code, event_type, ex_date) 幂等写入；返回 added/updated/unchanged。"""
     from core.models import CorporateAction
@@ -114,6 +123,11 @@ def _upsert(db: Session, fields: dict) -> str:
     if row is None:
         db.add(CorporateAction(**fields))
         return "added"
+    # 手工行优先：自动同步只更新自己写过的行（note=auto:* 或配股标记行），
+    # 不覆盖人工录入/修正。2026-12-01 起覆盖清单按新鲜度重同步，若不设此闸，
+    # 人工修正会被每日同步改回。
+    if not _is_auto_note(row.note):
+        return "unchanged"
     changed = False
     for key in ("cash_per_share", "share_ratio", "rights_price", "note"):
         value = fields.get(key)
@@ -338,15 +352,123 @@ def _mark_coverage(code: str, status: str, window=("", ""),
         logger.warning("公司行为覆盖清单写入失败 %s", code, exc_info=True)
 
 
+#: 上游能力（2026-12-01 实测固化）：通达信 ``get_divid_factors`` 逐票返回**全历史**
+#: 除权除息表，含现金分红/送转/配股；不含停复牌、退市、增发。无分页、无条数上限。
+#: 页面把这段原样展示，避免把「上游没有这类事件」误读成「我们漏数」。
+UPSTREAM_CAPABILITY: dict = {
+    "provider": "tdx:get_divid_factors",
+    "event_types": ["dividend", "split", "rights"],
+    "not_provided": ["suspend", "delist", "seasoned_issue"],
+    "paged": False,
+    "per_code_call": True,
+    "per_10_share": "Bonus/ShareBonus/Allotment 为每 10 股，落库时 ÷10 换算成每股",
+}
+
+
+def _coverage_expired(item) -> bool:
+    """清单条目是否过期（早于最近一个已收盘交易日 = 需要重同步）。"""
+    checked = str((item or {}).get("checked_at") or "")
+    if not checked:
+        return True                          # 无核对时间 = 无法证明新鲜
+    try:
+        checked_day = datetime.fromisoformat(checked).date()
+    except ValueError:
+        return True
+    return checked_day < _last_settled_trade_day()
+
+
+def coverage_boundary(db: Session, scope_codes: Iterable[str]) -> dict:
+    """覆盖边界（只读、零 TQ 调用）：库内事件真实区间 + 上游能力 + 同步新鲜度。
+
+    回答「补不齐」的三类边界：
+    1. **上游边界**：TQ 能给的类型与历史深度（``upstream``，实测固化）；
+    2. **库内边界**：已落库事件的最早/最晚 ex_date、按年/按类型分布（``events``）；
+    3. **同步边界**：范围内多少票从未同步、多少票清单已过期（``sync``）。
+    """
+    from sqlalchemy import func
+
+    from core.models import CorporateAction
+
+    out: dict = {"upstream": dict(UPSTREAM_CAPABILITY)}
+    try:
+        total, first, last = db.query(
+            func.count(CorporateAction.id),
+            func.min(CorporateAction.ex_date),
+            func.max(CorporateAction.ex_date)).one()
+        by_type = {str(k): int(v) for k, v in db.query(
+            CorporateAction.event_type, func.count(CorporateAction.id)
+        ).group_by(CorporateAction.event_type).all()}
+        first_by_type = {str(k): (v.isoformat() if v else None) for k, v in db.query(
+            CorporateAction.event_type, func.min(CorporateAction.ex_date)
+        ).group_by(CorporateAction.event_type).all()}
+        by_year = [
+            {"year": str(year), "count": int(count)}
+            for year, count in db.query(
+                func.substr(CorporateAction.ex_date, 1, 4), func.count(CorporateAction.id)
+            ).group_by(func.substr(CorporateAction.ex_date, 1, 4)).order_by(
+                func.substr(CorporateAction.ex_date, 1, 4)).all()
+        ]
+        codes = db.query(CorporateAction.code).distinct().count()
+        out["events"] = {
+            "total": int(total or 0),
+            "codes": int(codes or 0),
+            "first_ex_date": first.isoformat() if hasattr(first, "isoformat") else None,
+            "last_ex_date": last.isoformat() if hasattr(last, "isoformat") else None,
+            "by_type": by_type,
+            "first_by_type": first_by_type,
+            "by_year": by_year,
+        }
+    except Exception:  # noqa: BLE001 — 边界统计失败不影响其它只读视图
+        logger.warning("公司行为覆盖边界统计失败（返回空）", exc_info=True)
+        out["events"] = None
+
+    coverage = _read_coverage()
+    window = ["", ""]
+    newer = ""
+    for item in coverage.values():
+        if not isinstance(item, dict):
+            continue
+        w = item.get("window") or ["", ""]
+        if len(w) >= 2 and (w[0] or w[1]):
+            window = [str(w[0] or ""), str(w[1] or "")]   # 任一条带窗口即视为按窗同步
+        checked = str(item.get("checked_at") or "")
+        if checked > newer:
+            newer = checked
+    scope = [str(c) for c in scope_codes or ()]
+    never = sum(1 for c in scope if c not in coverage)
+    stale = sum(1 for c in scope
+                if isinstance(coverage.get(c), dict) and _coverage_expired(coverage[c]))
+    out["sync"] = {
+        "scope": len(scope),
+        "entries": len(coverage),
+        "never_synced": never,
+        "stale": stale,
+        "fresh": len(scope) - never - stale,
+        "window": window,
+        "window_note": ("全历史（未限定 window）" if not any(window)
+                        else "按窗口 %s~%s" % (window[0] or "…", window[1] or "…")),
+        "last_checked_at": newer or None,
+    }
+    return out
+
+
 def missing_coverage_codes(db: Session, codes: Iterable[str]) -> List[str]:
-    """返回「未回填/已过期」的代码（回测 exact 档据此标 corporate_actions_missing）。
+    """返回「未回填/已过期」的代码（定时补数 + 回测 exact 档标记共用）。
 
     已覆盖 = 清单里 covered/no_events **且核对时间未过期**，或事件表里有
-    手工/自动录入的行。2026-11-28 审计修复：原实现只看 status——首次同步后
+    **手工**录入的行。2026-11-28 审计修复：原实现只看 status——首次同步后
     新公告的分红/送转永不进 corporate_actions（covered 永久冻结）。现按
     ``checked_at`` 判过期（早于最近一个已收盘交易日即视为缺失，重同步走
     upsert 幂等，代价可控）。
+
+    2026-12-01 修复：上一版把「事件表里有任意行」也算已覆盖，而自动同步写入
+    的行本就来自同步——于是任何取到过事件的票永远免检，首次同步之后就再也不
+    会重同步（实测 4420 只票的核对时间停在 11-24/11-25），新公告的 2026 年度
+    分红/送转永远补不进来。现在只有**手工行**（note 非 auto:*/配股标记）才
+    无条件算已覆盖，自动行一律按新鲜度要求重同步。
     """
+    from sqlalchemy import or_
+
     from core.models import CorporateAction
 
     wanted = [str(c or "").strip() for c in codes or []]
@@ -354,25 +476,18 @@ def missing_coverage_codes(db: Session, codes: Iterable[str]) -> List[str]:
     if not wanted:
         return []
 
-    def _expired(item: dict) -> bool:
-        checked = str(item.get("checked_at") or "")
-        if not checked:
-            return True                      # 无核对时间 = 无法证明新鲜
-        try:
-            checked_day = datetime.fromisoformat(checked).date()
-        except ValueError:
-            return True
-        return checked_day < _last_settled_trade_day()
-
     covered: Set[str] = {
         code for code, item in _read_coverage().items()
         if isinstance(item, dict) and item.get("status") in ("covered", "no_events")
-        and not _expired(item)
+        and not _coverage_expired(item)
     }
     try:
-        rows = (db.query(CorporateAction.code)
-                .filter(CorporateAction.code.in_(wanted)).distinct().all())
-        covered.update(row[0] for row in rows)
+        manual = (db.query(CorporateAction.code)
+                  .filter(CorporateAction.code.in_(wanted),
+                          or_(CorporateAction.note.is_(None),
+                              CorporateAction.note.notlike(AUTO_NOTE_PREFIX + "%")))
+                  .distinct().all())
+        covered.update(row[0] for row in manual)
     except Exception:  # noqa: BLE001 — 读事件表失败按未覆盖处理（显式标记）
         logger.warning("公司行为覆盖核对失败（按未覆盖处理）", exc_info=True)
     return sorted(code for code in wanted if code not in covered)
@@ -678,6 +793,7 @@ def coverage_summary(db: Session, pool_ids: Optional[Iterable[int]] = None) -> d
         holdings = sorted(str(row[0]) for row in rows)
     in_pools = {code for bucket in by_pool.values() for code in bucket}
     holdings_only = [code for code in holdings if code not in in_pools]
+    scope_codes = sorted(in_pools | set(holdings))
 
     totals = {"total": 0, "covered": 0, "no_events": 0, "failed": 0, "missing": 0}
     for item in pools:
@@ -713,6 +829,7 @@ def coverage_summary(db: Session, pool_ids: Optional[Iterable[int]] = None) -> d
         "pools": pools,
         "holdings": dict(holdings_counts, codes=holdings_only),
         "totals": totals,
+        "boundary": coverage_boundary(db, scope_codes),
         "last_sync": read_sync_state(),
         "scheduler": scheduler_view,
         "generated_at": datetime.now().isoformat(timespec="seconds"),

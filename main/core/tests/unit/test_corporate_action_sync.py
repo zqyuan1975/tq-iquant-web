@@ -10,6 +10,7 @@
 """
 import json
 from datetime import date, datetime
+from decimal import Decimal
 
 import pandas as pd
 import pytest
@@ -198,3 +199,70 @@ def test_coverage_summary_partitions_pools_and_holdings(db_session):
         "total": 5, "covered": 2, "no_events": 1, "failed": 1, "missing": 1,
     }
     assert "last_sync" in summary and "scheduler" in summary
+
+
+def test_missing_coverage_rechecks_auto_rows_after_expiry(db_session, monkeypatch):
+    """自动行不再豁免新鲜度：同步过的票次日必须重新列为缺失。
+
+    2026-12-01 修复前「事件表里任意一行 = 已覆盖」，导致新公告的分红/送转
+    永远补不进库（实测 4420 只票核对时间冻结在 11-24/11-25）。
+    """
+    _FakeTQ.table = {"603187.SH": _frame([
+        {"Date": "2026-06-11", "Type": "1", "Bonus": 2.5,
+         "AllotPrice": 0, "ShareBonus": 0, "Allotment": 0},
+    ])}
+    cas.sync_corporate_actions(db_session, ["603187.SH"])
+    assert cas.missing_coverage_codes(db_session, ["603187.SH"]) == []
+
+    # 跨到下一个交易日：清单过期 → 即便表里已有 auto 行也必须重同步
+    monkeypatch.setattr(cas, "_CLOCK", lambda: datetime(2026, 12, 8, 16, 0))
+    assert cas.missing_coverage_codes(db_session, ["603187.SH"]) == ["603187.SH"]
+
+
+def test_sync_does_not_overwrite_manual_rows(db_session):
+    """手工录入/修正的事件行优先：自动同步只更新自己写过的 auto 行。"""
+    db_session.add(CorporateAction(code="603187.SH", event_type="dividend",
+                                   ex_date=date(2026, 6, 11),
+                                   cash_per_share=Decimal("0.30"), note="手工核定"))
+    db_session.commit()
+    _FakeTQ.table = {"603187.SH": _frame([
+        {"Date": "2026-06-11", "Type": "1", "Bonus": 2.5,
+         "AllotPrice": 0, "ShareBonus": 0, "Allotment": 0},
+    ])}
+
+    result = cas.sync_corporate_actions(db_session, ["603187.SH"])
+
+    row = db_session.query(CorporateAction).filter_by(
+        code="603187.SH", event_type="dividend").one()
+    assert row.cash_per_share == Decimal("0.30")
+    assert row.note == "手工核定"
+    assert result["updated"] == 0
+
+
+def test_coverage_boundary_reports_db_range_and_sync_freshness(db_session):
+    db_session.add(StockPool(id=1, code="TQCS", name="成长精选"))
+    db_session.add_all([
+        StockPoolStock(pool_id=1, stock_code="603187.SH"),
+        StockPoolStock(pool_id=1, stock_code="600211.SH"),
+    ])
+    db_session.add_all([
+        CorporateAction(code="603187.SH", event_type="dividend",
+                        ex_date=date(2026, 6, 11), cash_per_share=Decimal("0.25")),
+        CorporateAction(code="603187.SH", event_type="split",
+                        ex_date=date(1991, 5, 2), share_ratio=Decimal("0.4")),
+    ])
+    db_session.commit()
+    cas._mark_coverage("603187.SH", "covered")
+
+    summary = cas.coverage_summary(db_session, pool_ids=[1])
+    boundary = summary["boundary"]
+
+    assert boundary["upstream"]["provider"] == "tdx:get_divid_factors"
+    assert boundary["events"]["total"] == 2
+    assert boundary["events"]["first_ex_date"] == "1991-05-02"
+    assert boundary["events"]["by_type"] == {"dividend": 1, "split": 1}
+    assert boundary["events"]["by_year"] == [
+        {"year": "1991", "count": 1}, {"year": "2026", "count": 1}]
+    assert boundary["sync"]["scope"] == 2
+    assert boundary["sync"]["never_synced"] == 1
+    assert boundary["sync"]["window_note"].startswith("全历史")
