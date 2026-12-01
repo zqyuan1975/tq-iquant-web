@@ -164,7 +164,9 @@ def _string_at(text: str, start: int) -> Optional[Tuple[str, int]]:
     begin = -1
     depth = 0
     i = start
-    limit = min(len(text), start + 400)
+    # 窗口要够长：泛型实参可能写十几行（如 chan.ts 的 review/intraday，一行一个字段），
+    # 400 字符会把它截断，调用被当成「没有 URL」漏掉，后端路由就误报成前端无入口。
+    limit = min(len(text), start + 2000)
     while i < limit:
         ch = text[i]
         if quote is None:
