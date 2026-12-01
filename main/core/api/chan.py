@@ -93,6 +93,34 @@ def review_caliber(date: str = Query(..., description="YYYYMMDD")):
     return ok(caliber.compare(date))
 
 
+@router.get("/review/chain")
+@_vendor_guarded
+def review_chain(date: str = Query(default="", description="YYYYMMDD（默认今日）")):
+    """链路现状：本次走 legacy 还是 market_first、池子来源与规模、各阶段耗时/失败票。
+
+    只读：market_first 的历史结果来自 ``data/chan/market_first_<day>.json``。
+    """
+    from core.chan import chan_caliber_service as caliber
+    return ok(caliber.chain_status(date or None))
+
+
+@router.post("/review/chain/run")
+@_vendor_guarded
+def review_chain_run(payload: Dict[str, Any] = Body(default={})):
+    """手动跑一次全市场链路（``chan.caliber_mode=market_first`` 才执行，否则 skipped）。
+
+    分批 + 断点续跑：中断后再次调用从 ``data/chan/*_progress.json`` 的断点继续；
+    同一时刻只允许一条链路在跑（并发调用返回上一次结果 + running=True）。
+    """
+    from core.chan import chan_caliber_service as caliber
+    if caliber.mode() != "market_first":
+        return ok({"ok": True, "skipped": True,
+                   "reason": (f"chan.caliber_mode={caliber.mode()}：未启用全市场链路，"
+                              "主线仍走缓存票池（改配置后无需重启即生效）")})
+    day = str(payload.get("date") or "") or None
+    return ok(caliber.market_first(day))
+
+
 @router.post("/review/rebuild")
 def review_rebuild(payload: Dict[str, Any] = Body(...)):
     day = str(payload.get("date") or "")
@@ -150,8 +178,12 @@ def universe_status():
     ``enabled=false``（默认）时票池 = 缓存标的集合；``source=tq_full_market``
     且盘后重建过时，返回重建选出的标的数与上一次重建的各级数量。
     """
+    from core.chan import chan_caliber_service as caliber
     from core.chan import chan_universe_service as universe
-    return ok(universe.pool_status())
+    status = universe.pool_status()
+    status["chain"] = caliber.chain_status()
+    status["caliber_mode"] = status["chain"].get("caliber_mode")
+    return ok(status)
 
 
 @router.post("/universe/rebuild")

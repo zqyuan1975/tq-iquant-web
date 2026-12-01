@@ -1,0 +1,210 @@
+"""全市场链路（``chan.caliber_mode``）与 30 分钟补齐/覆盖体检测试。
+
+覆盖：
+1. 口径默认 legacy、非法值回落 legacy（不因笔误把主线切走）；
+2. ``market_first`` 六段全跑：阶段/耗时/筛掉数/失败票逐只留原因，结果落盘；
+3. 缺 30 分钟根 → 记 stale + 候选 ``minute30_ready=False``，不当「无信号」；
+4. ``candidates_of`` 只对当日走 market_first，历史日期回落 legacy 并说明原因；
+5. 日K/30分钟补齐分批 + 断点续跑（跨批次不重复取数）；
+6. 调度器与复盘共用同一候选函数；
+7. 回测侧 30 分钟覆盖体检（缺 .lc1 / 区间未覆盖都要显式列出）。
+"""
+from __future__ import annotations
+
+import json
+import struct
+from datetime import datetime
+
+import pytest
+
+from core.chan import chan_backtest_service as backtest
+from core.chan import chan_caliber_service as caliber
+from core.chan import chan_review_service as review
+from core.chan import chan_universe_service as universe
+
+
+@pytest.fixture
+def iso(tmp_path, monkeypatch):
+    """隔离配置根 + 隔离 vendored 缓存目录（不碰真实数据）。"""
+    from core import config as core_config
+
+    monkeypatch.setattr(core_config, "app_root", lambda: tmp_path)
+    cache = tmp_path / "state" / "data_cache"
+    cache.mkdir(parents=True)
+    monkeypatch.setattr(universe, "_cache_dir", lambda: cache)
+    review._CAND_CACHE.clear()
+    yield tmp_path, cache
+    review._CAND_CACHE.clear()
+
+
+def test_mode_defaults_legacy_and_rejects_bogus(monkeypatch):
+    from core import config as core_config
+
+    monkeypatch.setattr(core_config, "load_config", lambda *a, **k: {"chan": {}})
+    assert caliber.mode() == "legacy"
+
+    monkeypatch.setattr(core_config, "load_config",
+                        lambda *a, **k: {"chan": {"caliber_mode": "market_first"}})
+    assert caliber.mode() == "market_first"
+
+    monkeypatch.setattr(core_config, "load_config",
+                        lambda *a, **k: {"chan": {"caliber_mode": "bogus"}})
+    assert caliber.mode() == "legacy"
+
+
+def test_market_first_runs_six_stages_with_observability(iso):
+    tmp, cache = iso
+    day = datetime.now().strftime("%Y-%m-%d")
+    (cache / "A_600000_day.json").write_text(
+        json.dumps({"rows": [{"date": day, "close": 10.0}]}), encoding="utf-8")
+
+    out = caliber.market_first(
+        day,
+        market_fetcher=lambda d: (["600000", "300750"],
+                                  [{"sec_code": "600000", "sec_name": "浦发银行"},
+                                   {"sec_code": "300750", "sec_name": "宁德时代"}],
+                                  {"turnover_missing": 1}),
+        screen_runner=lambda rows, q: {"pool_size": 2, "after_liquidity": 2,
+                                       "after_risk": 2, "codes": ["600000", "300750"]},
+        kline_filler=lambda codes, d: {"ok": True, "requested": len(codes),
+                                       "done": len(codes), "failed_count": 0},
+        minute_filler=lambda codes, d: {"ok": True, "requested": len(codes), "done": 1,
+                                        "failed_count": 1,
+                                        "failed": [{"code": "300750", "bars": 0,
+                                                    "last": None, "reason": "无30分钟缓存"}],
+                                        "stale": ["300750"]},
+        signal_runner=lambda codes, d: {"rows": [
+            {"code": "600000", "name": "浦发银行", "buy_action": "买入", "ma_score": 6}]},
+        gate=lambda code, d: {"ok": True, "wyckoff_score": 3, "ma_score": 6},
+    )
+
+    assert out["ok"] is True
+    assert [s["stage"] for s in out["stages"]] == [
+        "market_snapshot", "liquidity+risk", "kline", "minute30", "signals", "three_step"]
+    assert all("elapsed_s" in s for s in out["stages"])
+    assert out["pool_size"] == 2 and out["after_risk"] == 2
+    assert out["available_codes"] == 1           # 300750 无日K缓存 → 不进判定
+    assert out["candidates"][0]["code"] == "600000"
+    assert out["candidates"][0]["minute30_ready"] is True
+    # 失败票逐只留原因（日K缺失 + 30分钟缺根），且不静默
+    assert any(f["code"] == "300750" and f["stage"] == "kline" for f in out["failures"])
+    assert out["minute30"]["failed_count"] == 1
+    assert any("缺根" in n for n in out["notes"])
+    saved = json.loads((tmp / "data" / "chan" / f"market_first_{day}.json")
+                       .read_text(encoding="utf-8"))
+    assert saved["chain"] == "market_first" and saved["timings"]
+
+
+def test_candidates_of_market_first_only_for_today(monkeypatch, iso):
+    from core import config as core_config
+
+    monkeypatch.setattr(core_config, "load_config",
+                        lambda *a, **k: {"chan": {"caliber_mode": "market_first"}})
+    monkeypatch.setattr(review, "get_codes", lambda: ["600000"])
+    monkeypatch.setattr(review, "run_signals", lambda codes, day: {"rows": []})
+    monkeypatch.setattr(review, "wyckoff_window_scores", lambda codes, day: {})
+    monkeypatch.setattr(review, "three_step_gate", lambda c, d: {"ok": True})
+
+    old = review.candidates_of("2026-11-27")
+    assert old["chain"] == "legacy" and "非当日" in (old["chain_note"] or "")
+
+    today = datetime.now().strftime("%Y-%m-%d")
+    monkeypatch.setattr(review, "_candidates_market_first",
+                        lambda d, note=None: {"date": d, "chain": "market_first",
+                                              "candidates": [], "pool_stages": {}})
+    assert review.candidates_of(today)["chain"] == "market_first"
+
+
+def test_fill_daily_batches_and_resumes(iso):
+    tmp, cache = iso
+    day = "2026-11-27"
+    (cache / "A_600000_day.json").write_text(
+        json.dumps({"rows": [{"date": day}]}), encoding="utf-8")
+    calls = []
+
+    def _refresh(batch):
+        calls.append(list(batch))
+        return {"ok": True, "results": [{"code": c, "ok": True} for c in batch]}
+
+    out = universe.fill_daily(["600000", "000001", "000002", "000003"], day,
+                              batch_size=2, refresher=_refresh)
+    assert out["already_fresh"] == 1
+    assert calls == [["000001", "000002"], ["000003"]]
+    assert out["done"] == 4 and out["failed_count"] == 0
+
+    calls.clear()
+    out2 = universe.fill_daily(["000001", "000002", "000003", "000004"], day,
+                               batch_size=2, refresher=_refresh)
+    assert calls == [["000004"]]              # 断点续跑：已完成的票不再取数
+    assert out2["resume"] is True
+
+    # 单票失败要能指名道姓
+    out3 = universe.fill_daily(["000009"], day,
+                               refresher=lambda batch: {"ok": True, "results": [
+                                   {"code": "000009", "ok": False, "msg": "TQ 返回空"}]})
+    assert out3["failed"] == [{"code": "000009", "reason": "TQ 返回空"}]
+
+
+def test_fill_minute_marks_stale_instead_of_silent(iso):
+    tmp, cache = iso
+    day = "2026-11-27"
+    stale_rows = [{"date": "2026-11-26", "second": "143000"} for _ in range(40)]
+    (cache / "A_600000_min30.json").write_text(
+        json.dumps({"rows": stale_rows}), encoding="utf-8")
+    ready_rows = [{"date": day, "second": "143000"} for _ in range(40)]
+    (cache / "A_300750_min30.json").write_text(
+        json.dumps({"rows": ready_rows}), encoding="utf-8")
+
+    out = universe.fill_minute(["600000", "300750"], day,
+                               refresher=lambda batch: {"ok": True})
+    assert out["already_ready"] == 1          # 300750 已就绪，不重复取数
+    assert out["failed_count"] == 1
+    item = out["failed"][0]
+    assert item["code"] == "600000" and item["bars"] == 40
+    assert "最后根" in item["reason"]
+    assert out["stale"] == ["600000"]
+
+
+def test_scheduler_shares_candidate_function(monkeypatch):
+    from core.chan import chan_scheduler as sched
+
+    sched.state["candidates"] = []
+    sched.state["blocked_candidates"] = []
+    seen = {}
+
+    def _cand(day, signal_runner=None):
+        seen["day"] = day
+        return {"chain": "legacy", "candidates": [
+            {"code": "000333", "name": "美的集团", "wyckoff_score": 3, "ma_score": 6}],
+            "blocked_buy": ["600011"], "pool_stages": {"cache_pool": 219}}
+
+    monkeypatch.setattr(review, "candidates_of", _cand)
+    out = sched.compute_candidates(datetime(2026, 11, 30, 10, 0, 0))
+    assert [c["code"] for c in out] == ["000333"]
+    assert seen["day"] == "2026-11-30"
+    assert sched.state["candidates_chain"] == "legacy"
+    assert "600011" in sched.state["blocked_candidates"]
+
+
+def test_minute_coverage_lists_missing_and_uncovered(tmp_path, monkeypatch):
+    root = tmp_path / "vipdoc"
+    (root / "sh" / "minline").mkdir(parents=True)
+
+    def _raw(y, m, d):
+        return (y - 2004) * 2048 + m * 100 + d
+
+    def _rec(day_raw):
+        return struct.pack("<HHfffffII", day_raw, 900, 1, 1, 1, 1, 100, 100, 0)
+
+    (root / "sh" / "minline" / "sh600000.lc1").write_bytes(
+        _rec(_raw(2026, 11, 3)) + _rec(_raw(2026, 11, 27)))
+    (root / "sh" / "minline" / "sh600519.lc1").write_bytes(
+        _rec(_raw(2020, 1, 2)) + _rec(_raw(2020, 1, 3)))
+    monkeypatch.setattr(backtest, "_engine_config", lambda: {"minute_root": str(root)})
+
+    out = backtest.minute_coverage(["600000", "600519", "300750"],
+                                   "2026-11-01", "2026-11-30")
+    assert out["checked"] == 3 and out["covered"] == 1
+    reasons = {x["code"]: x["reason"] for x in out["missing"]}
+    assert "缺 .lc1" in reasons["300750"]
+    assert "区间未覆盖" in reasons["600519"]

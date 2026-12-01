@@ -336,7 +336,7 @@ def _day_bar_settled(bar_date: str, now: Optional[datetime] = None) -> bool:
 
 
 def refresh(codes: Optional[List[str]] = None, count: int = 15,
-            full: bool = False) -> Dict[str, Any]:
+            full: bool = False, minute: bool = True) -> Dict[str, Any]:
     """从平台 TDX（D:\\zd_zyb）增量更新 vendored 日线缓存。
 
     codes=None 时默认覆盖「全部已缓存 A 股 + 上证指数」；显式传 codes 只更新
@@ -346,6 +346,10 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
     30 分钟K（盘中入场确认数据源）随同一调用增量补齐（120 根，按
     ``(date, second)`` 并集合并、同键以 TQ 新数据为准——既修复占位行，也让
     「形成中」的 30 分钟根随抓取更新）。
+
+    ``minute=False``：只补日线，跳过 30 分钟取数与分钟库回退。供「全市场日K
+    补齐」（``chan_universe_service.fill_daily``）批量使用——几十只一批时再拉
+    120 根 30 分钟K会把首轮重建拖慢数倍，而选股/买点判定只用日线。
     """
     scope: List[tuple] = []          # (code, market, symbol)
     if codes:
@@ -395,7 +399,8 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
     # 替代 vendored fetch_min30.py 的 127.0.0.1:17709 端口路径（连接器红线）。
     min30_by_symbol: Dict[str, Dict[str, Any]] = {}
     min30_error: Optional[str] = None
-    a_symbols = [sym for _c, market, sym in scope if market == "A" and sym in by_symbol]
+    a_symbols = ([sym for _c, market, sym in scope if market == "A" and sym in by_symbol]
+                 if minute else [])
     if a_symbols:
         try:
             raw30 = TQData().get_history_raw(
@@ -438,7 +443,30 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
         latest_in = max((r["date"] for r in incoming), default=None)
         meta_old = _load_meta(code, market)
         if need_full:
-            merged, action = list(incoming), "全量重建"
+            # 全量重建（2026-12-01 修复）：旧实现只给 merged/action 赋值就往下走，
+            # 既不落盘又让 day_row 停为 None → 下一行 `day_row["min30_added"]`
+            # 直接 TypeError。全市场补数（full=True）因此从未成功过一次。
+            action = "全量重建"
+            merged = _recompute_pct(list(incoming))
+            target = merged[-1]["date"]
+            problems = _validate_rows(code, merged, target)
+            if problems:
+                day_row = {"code": code, "market": market, "ok": False,
+                           "msg": f"校验失败未落盘: {'; '.join(problems)}",
+                           "added": 0, "repaired": 0}
+            else:
+                payload = {
+                    "code": code, "period": "day", "market": market,
+                    "saved_at": _now_shanghai().isoformat(),
+                    "bar_date": target,
+                    "settled": _day_bar_settled(target),
+                    "rows": merged,
+                }
+                _write_cache_json(_cache_dir() / f"{market}_{code}_day.json", payload)
+                day_row = {"code": code, "market": market, "ok": True,
+                           "msg": f"{action} → {len(merged)}根, 末{target}",
+                           "added": len(merged) - len(old), "repaired": 0,
+                           "settled": payload["settled"]}
         else:
             fresh = [r for r in incoming if r["date"] > (last_date or "")]
             by_date = {r["date"]: r for r in old}
@@ -504,7 +532,9 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
         day_row["min30_added"] = None
         day_row["min30_src"] = None
         _today = _now_shanghai().strftime("%Y-%m-%d")
-        if market == "A" and sym in min30_by_symbol:
+        if not minute:
+            pass  # 全市场日K补齐：只补日线，不做 30 分钟合并（见 refresh 文档）
+        elif market == "A" and sym in min30_by_symbol:
             old30 = _load_rows(code, market, period="min30")
             fields30 = min30_by_symbol[sym]
             inc30 = _extract_bars(fields30, minute=True,

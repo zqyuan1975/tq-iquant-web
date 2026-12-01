@@ -46,7 +46,8 @@ def test_chan_routes_registered():
     # + GET /review/intraday（复盘盘中 30 分钟信号复核，2026-12-01）
     # + GET /universe、POST /universe/rebuild（候选票池披露/重建，2026-12-01）
     # + GET /review/caliber（后版口径并列视图，2026-12-01）
-    assert len(paths) == 44
+    # + GET /review/chain、POST /review/chain/run（链路披露/手动跑全市场链路，2026-12-01）
+    assert len(paths) == 46
     assert "/api/chan/backtest/{run_id}" in paths
     assert "/api/chan/sheet/{sheet_id}" in paths
     assert "/api/chan/sheet/{sheet_id}/hide" in paths

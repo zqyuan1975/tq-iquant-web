@@ -355,39 +355,91 @@ def _next_trading_day(day: str) -> Optional[str]:
     return None
 
 
-def candidates_of(day: str) -> Dict[str, Any]:
-    """某日三步选股候选池（与调度器 ``compute_candidates`` 同一套判据与顺序）。
+def _norm_day(day: str) -> str:
+    """``20261127`` / ``2026-11-27`` → ``2026-11-27``（无法识别时原样截 10 位）。"""
+    text = str(day or "").replace("-", "")
+    if len(text) == 8 and text.isdigit():
+        return f"{text[:4]}-{text[4:6]}-{text[6:]}"
+    return str(day or "")[:10]
 
-    买点成立（vendored ``analyze_buy_signals``）→ 剔除利空名单 → 威科夫 ≥2 且
-    均线 ≥5（:func:`three_step_gate`，阈值取 ``chan.three_step``）。逐日进程内缓存。
+
+def candidates_of(day: str, signal_runner=None) -> Dict[str, Any]:
+    """某日三步选股候选池（复盘与调度器共用同一函数，不各走一路）。
+
+    链路（``chan.caliber_mode``）：
+      - ``legacy``（默认）：缓存票池 → 买点 → 剔除利空 → 威科夫 ≥2 且均线 ≥5；
+      - ``market_first``：当日全市场筛选（liquidity+risk）→ 补日K → 补30分钟K →
+        买点 → 三步法闸（见 ``chan_caliber_service.market_first``）。
+
+    ``market_first`` 只对**当日**生效：全市场快照只有当日口径，历史日期回放会引入
+    未来函数 → 自动回落 legacy 并在 ``chain_note`` 里写明原因。
     """
-    hit = _CAND_CACHE.get(day)
+    d = _norm_day(day)
+    chain = "legacy"
+    try:
+        from .chan_caliber_service import mode as caliber_mode
+        chain = caliber_mode()
+    except Exception:  # noqa: BLE001 — 口径读不到按现状 legacy
+        chain = "legacy"
+    chain_note: Optional[str] = None
+    if chain == "market_first" and d != datetime.now().strftime("%Y-%m-%d"):
+        chain_note = (f"{d} 非当日：全市场快照只有当日口径，历史回放会引入未来函数，"
+                      "本次改走 legacy（缓存票池）")
+        chain = "legacy"
+    key = f"{d}|{chain}"
+    hit = _CAND_CACHE.get(key)
     if hit is not None:
         return dict(hit)
-    out: Dict[str, Any] = {"date": day, "candidates": [], "buy_count": 0,
-                           "blocked": [], "gate_failed": [], "error": None}
+    if chain == "market_first":
+        out = _candidates_market_first(d, chain_note)
+    else:
+        out = _candidates_legacy(d, chain_note, signal_runner)
+    _CAND_CACHE[key] = out
+    return dict(out)
+
+
+def _candidates_legacy(day: str, chain_note: Optional[str] = None,
+                       runner=None) -> Dict[str, Any]:
+    """缓存票池链路（默认，逐字等于历史行为 + 链路披露字段）。"""
+    timings: Dict[str, float] = {}
+    out: Dict[str, Any] = {
+        "date": day, "chain": "legacy", "pool_source": "cache_files",
+        "pool_size": 0, "pool_stages": {}, "candidates": [], "buy_count": 0,
+        "blocked": [], "blocked_buy": [], "gate_failed": [], "error": None,
+        "chain_note": chain_note, "stages": [], "timings": timings, "failures": [],
+    }
+    codes = get_codes()
+    out["pool_size"] = len(codes)
+    out["pool_stages"] = {"cache_pool": len(codes)}
+    run = runner or run_signals
+    t0 = time.perf_counter()
     try:
-        res = run_signals(get_codes(), day)
+        res = run(codes, day)
     except Exception as exc:  # noqa: BLE001
         out["error"] = f"信号计算失败：{exc}"
         return out
+    timings["signals"] = round(time.perf_counter() - t0, 3)
     rows = res.get("rows") or []
     out["buy_count"] = len(rows)
+    out["stages"].append({"stage": "signals", "in": len(codes), "out": len(rows),
+                          "elapsed_s": timings["signals"]})
     try:
         from core.chan.chan_blacklist_service import active_map
         blocked = active_map(day)
     except Exception:  # noqa: BLE001
         blocked = {}
     out["blocked"] = sorted(blocked)
-    buy = [str(r.get("code") or "").zfill(6) for r in rows
-           if str(r.get("buy_action") or "") == "买入"
-           and str(r.get("code") or "").zfill(6) not in blocked]
+    buy_all = [str(r.get("code") or "").zfill(6) for r in rows
+               if str(r.get("buy_action") or "") == "买入"]
+    out["blocked_buy"] = sorted(set(buy_all) & set(blocked))
+    buy = [c for c in buy_all if c not in blocked]
     if buy:
         try:
             # 一次批量预热窗口分数（与调度器同做法），逐票闸直接命中缓存
             wyckoff_window_scores(buy, day)
         except Exception:  # noqa: BLE001
             pass
+    t0 = time.perf_counter()
     for c in buy:
         g = three_step_gate(c, day)
         if not g.get("ok"):
@@ -399,10 +451,63 @@ def candidates_of(day: str) -> Dict[str, Any]:
         out["candidates"].append({
             "code": c, "name": rec.get("name"), "buy_signal": rec.get("buy_signal"),
             "entry_price": rec.get("entry_price"), "stop_loss": rec.get("stop_loss"),
+            "close": rec.get("close"),
             "wyckoff_score": g.get("wyckoff_score"), "ma_score": g.get("ma_score"),
+            "wyckoff_window": g.get("wyckoff_window"),
+            "wyckoff_window_dates": g.get("wyckoff_window_dates"),
+            "wyckoff_detail": g.get("wyckoff_detail"),
         })
-    _CAND_CACHE[day] = out
-    return dict(out)
+    timings["three_step"] = round(time.perf_counter() - t0, 3)
+    out["stages"].append({"stage": "three_step", "in": len(buy),
+                          "out": len(out["candidates"]),
+                          "dropped": max(0, len(buy) - len(out["candidates"])),
+                          "elapsed_s": timings["three_step"]})
+    return out
+
+
+def _candidates_market_first(day: str,
+                             chain_note: Optional[str] = None) -> Dict[str, Any]:
+    """全市场链路：直接用 ``chan_caliber_service.market_first`` 的出池结果。"""
+    out: Dict[str, Any] = {
+        "date": day, "chain": "market_first", "pool_source": "tq_full_market",
+        "pool_size": 0, "pool_stages": {}, "candidates": [], "buy_count": 0,
+        "blocked": [], "blocked_buy": [], "gate_failed": [], "error": None,
+        "chain_note": chain_note, "stages": [], "timings": {}, "failures": [],
+        "minute30": {},
+    }
+    try:
+        from . import chan_caliber_service as caliber
+        cached = caliber.last_run(day) or {}
+        # 当日已跑完的链路结果直接复用（盘后跑一次，页面/报告/调度读同一份）
+        mf = cached if cached.get("ok") else caliber.market_first(day) or {}
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = f"全市场链路失败：{exc}"
+        return out
+    gate_failed = list(mf.get("gate_failed") or [])
+    out.update({
+        "pool_size": int(mf.get("available_codes") or 0),
+        "pool_stages": {"market": mf.get("pool_size"),
+                        "after_liquidity": mf.get("after_liquidity"),
+                        "after_risk": mf.get("after_risk"),
+                        "available": mf.get("available_codes")},
+        "candidates": mf.get("candidates") or [],
+        "buy_count": int(mf.get("buy_count") or 0),
+        "blocked": mf.get("blocked") or [],
+        "blocked_buy": sorted({str(x.get("code") or "").zfill(6) for x in gate_failed
+                               if x.get("stage") == "blacklist"}),
+        "gate_failed": gate_failed,
+        "error": mf.get("error"),
+        "stages": mf.get("stages") or [],
+        "timings": mf.get("timings") or {},
+        "failures": mf.get("failures") or [],
+        "minute30": mf.get("minute30") or {},
+        "built_at": mf.get("built_at"),
+        "elapsed_s": mf.get("elapsed_s"),
+        "notes": mf.get("notes") or [],
+    })
+    if not out["candidates"] and not out["error"]:
+        out["note"] = "全市场链路当日无标的通过三步法闸（宁缺毋滥，不是故障）"
+    return out
 
 
 def _sheets_of(trade_date: str, codes: List[str]) -> Dict[str, Dict[str, Any]]:

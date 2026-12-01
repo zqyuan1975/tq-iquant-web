@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import json
+import struct
 import threading
 from datetime import date, datetime, timedelta
 from decimal import Decimal
@@ -27,6 +28,79 @@ from .chan_review_service import coverage, get_codes
 
 def _cache_dir() -> Path:
     return Path(vendor_path()) / "state" / "data_cache"
+
+
+#: 通达信 1 分钟原生文件单条记录（32 字节，小端，与 vendored minute_provider 同格式）
+_LC1_REC = struct.Struct("<HHfffffII")
+
+
+def _decode_lc1_date(raw: int) -> str:
+    year = raw // 2048 + 2004
+    month = (raw % 2048) // 100
+    day = (raw % 2048) % 100
+    return f"{year:04d}-{month:02d}-{day:02d}"
+
+
+def _lc1_path(root: Optional[Path], code: str) -> Optional[Path]:
+    if root is None:
+        return None
+    c6 = str(code).zfill(6)
+    market = "sh" if c6[0] in ("6", "9") else ("bj" if c6[0] in ("4", "8") else "sz")
+    p = root / market / "minline" / f"{market}{c6}.lc1"
+    return p if p.is_file() else None
+
+
+def minute_coverage(codes: List[str], start: str, end: str) -> Dict[str, Any]:
+    """回测区间的 30 分钟数据覆盖体检（只读 ``.lc1`` 首末记录，不解析全文件）。
+
+    回测的 30 分钟根**不落我们的缓存**：vendored ``MinuteProvider`` 直接读本地
+    通达信 ``vipdoc/<sh|sz|bj>/minline/*.lc1``（1 分钟原生）聚合而成，所以磁盘
+    增量为 0、也不需要单独目录。但「文件缺失 / 区间没覆盖到」必须显式列出——
+    缺根在引擎里会退化成「无确认→不建单」，不报告就等于把缺失当成了无信号。
+
+    单票约 1ms（只读首末 32 字节），全池 400 只约 0.4s。
+    """
+    try:
+        root = Path(str(_engine_config().get("minute_root") or ""))
+    except Exception:  # noqa: BLE001
+        root = None
+    if root is not None and not (root / "minline").is_dir() and (root / "vipdoc").is_dir():
+        root = root / "vipdoc"
+    if root is None or not root.is_dir():
+        return {"ok": False, "checked": 0, "covered": 0, "missing_count": 0,
+                "missing": [], "reason": "minute_root 不可用（回测拿不到 30 分钟/1 分钟）"}
+    s, e = str(start)[:10], str(end)[:10]
+    missing: List[Dict[str, Any]] = []
+    covered = 0
+    for code in codes:
+        c6 = str(code).zfill(6)
+        p = _lc1_path(root, c6)
+        if p is None:
+            missing.append({"code": c6, "reason": "缺 .lc1（无 1 分钟原生文件）"})
+            continue
+        try:
+            size = p.stat().st_size
+            with p.open("rb") as f:
+                head = f.read(_LC1_REC.size)
+                f.seek(max(0, size - _LC1_REC.size))
+                tail = f.read(_LC1_REC.size)
+            first = _decode_lc1_date(_LC1_REC.unpack(head)[0]) if len(head) == 32 else None
+            last = _decode_lc1_date(_LC1_REC.unpack(tail)[0]) if len(tail) == 32 else None
+        except (OSError, struct.error) as exc:
+            missing.append({"code": c6, "reason": f"读 .lc1 失败：{exc}"})
+            continue
+        if not first or not last:
+            missing.append({"code": c6, "reason": "空 .lc1"})
+            continue
+        if last < s or first > e:
+            missing.append({"code": c6, "reason": f"区间未覆盖（文件 {first}~{last}，"
+                                                  f"回测 {s}~{e}）"})
+            continue
+        covered += 1
+    return {"ok": True, "checked": len(codes), "covered": covered,
+            "missing_count": len(missing), "missing": missing[:200],
+            "note": ("回测 30 分钟根来自本地通达信 .lc1 聚合（不额外落盘）；"
+                     "缺根票在引擎里会走“无确认→不建单”，此处如实列出。")}
 
 
 #: 回测报告落盘目录（单文件 HTML）；测试可 monkeypatch 到临时目录，
@@ -490,12 +564,24 @@ def run_backtest(db, start: str, end: str, codes: Optional[List[str]] = None,
         cov = coverage()
         gates = portfolio.get("gates") or {}
         funnel = _funnel_notes(gates, len(trades), len(curve))
+        # 30 分钟覆盖体检（2026-12-01）：缺根 = 「无确认→不建单」，必须显式列出，
+        # 否则会把缺失当成无信号，回测结论看起来「正常」但样本被静默缩小。
+        minute_cov = minute_coverage(list(dfs), start, end)
+        if minute_cov.get("missing_count"):
+            funnel.append(
+                "⚠️ 30分钟数据缺根 %d/%d 只（如 %s）：引擎按「无确认→不建单」处理，"
+                "不等同于无信号；补齐本地通达信 1 分钟数据后重跑"
+                % (minute_cov["missing_count"], minute_cov.get("checked") or 0,
+                   "、".join(x["code"] for x in (minute_cov.get("missing") or [])[:5])))
+        elif not minute_cov.get("ok"):
+            funnel.append(f"⚠️ {minute_cov.get('reason')}")
         detail = _build_detail(
             run.id, run.name, start, end, stats, trades, snapshots, ev or {},
             {"engine": "vendored/chan_v12 run_portfolio_backtest（组合级 PIT）",
              "coverage_from": cov.get("coverage_from"),
              "portfolio_stats": portfolio,
              "notes": result.get("notes") or [],
+             "minute30_coverage": minute_cov,
              "funnel": funnel})
         html = build_html_report(detail)
         report_path = str(Path(_REPORT_DIR) / f"chan_backtest_{run.id}.html")

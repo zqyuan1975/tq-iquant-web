@@ -771,6 +771,11 @@ def _defaults() -> dict:
             "reconcile": {
                 "realtime_today": True,
             },
+            # 候选链路口径（2026-12-01）：legacy（默认，逐字等于现状）| market_first。
+            # legacy = 缓存票池 → 买点 → 三步法；market_first = 当日全市场快照 →
+            # liquidity+risk → 补日K → 补30分钟K → 买点 → 三步法。复盘与调度器共用
+            # 同一候选函数，切换只改本项（不改任何阈值）；market_first 仅当日生效。
+            "caliber_mode": "legacy",
         },
     }
 

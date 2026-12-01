@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import json
 import os
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -42,12 +43,14 @@ from .adapter import vendor_path
 #: 原包 screener 快照在 vendored 缓存里的文件名（``screener_{tag}.json``）
 SCREENER_TAG = "default"
 
-#: 快照里换手率的候选字段名（通达信同源字段，按顺序取第一个存在的）
-_HSL_KEYS = ("HSL", "TurnoverRate", "HSLRate", "turnover_rate")
-#: 总市值候选字段名（元）
-_MV_KEYS = ("ZSZ", "TotalMV", "total_mv")
-#: 成交额候选字段名（元）
-_AMT_KEYS = ("Amount", "amount")
+#: 个股「更多信息」里的换手率字段（百分数，如 0.59 = 0.59%）
+_HSL_KEYS = ("fHSL", "HSL", "TurnoverRate", "HSLRate", "turnover_rate")
+#: 总市值字段（``Zsz`` 单位亿元；GP16 单位万元）
+_MV_KEYS = ("Zsz", "ZSZ", "TotalMV", "total_mv")
+#: 成交额字段（``CJJEPre1`` 单位万元，为上一交易日成交额）
+_AMT_KEYS = ("CJJEPre1", "Amount", "amount")
+#: ``get_more_info_batch`` 单次批量上限（实测 100 只 0.1s，200 只一批留余量）
+_MORE_CHUNK = 200
 
 
 def _cfg() -> Dict[str, Any]:
@@ -237,10 +240,21 @@ def _name_map() -> Dict[str, str]:
 
 
 def _fetch_market(day: str) -> Tuple[List[str], List[Dict[str, Any]], Dict[str, Any]]:
-    """TQ 全市场快照 → (代码, screener 行, 缺失统计)。
+    """TQ 全市场取数 → (代码, screener 行, 缺失统计)。
 
     行字段与原包 ``screener_{tag}.json`` 对齐：``sec_code`` / ``sec_name`` /
-    ``now_price`` / ``最新总市值``（元）/ ``换手率``（百分数）/ ``成交额``（元）。
+    ``最新总市值``（元）/ ``换手率``（百分数）/ ``成交额``（元）。
+
+    **字段来源（2026-12-01 实测修正）**：``get_market_snapshot_batch`` 的默认
+    字段里**没有换手率、没有总市值**（只有 Now/Volume/Amount），旧实现按 HSL/ZSZ
+    解析会全表缺失 → 流动性闸把所有票都排除（这正是「这段链路从来没跑通」的原因）。
+    实测可用来源是 ``get_more_info_batch``：
+
+    - ``fHSL`` 换手率（百分数，0.59 = 0.59%）
+    - ``Zsz`` 总市值（**亿元** → ×1e8 转元）
+    - ``CJJEPre1`` 成交额（**万元**，上一交易日 → ×1e4 转元）
+    - 总市值缺失时才回退 GP16（万元 → 元）
+
     换手率缺失**不伪造**：留空并计入 ``turnover_missing``，由筛选侧按原口径排除。
     """
     from core.tq.data import TQData
@@ -257,57 +271,401 @@ def _fetch_market(day: str) -> Tuple[List[str], List[Dict[str, Any]], Dict[str, 
     if not codes:
         return [], [], {"universe_missing": 1}
 
-    snaps: Dict[str, Dict[str, Any]] = {}
-    try:
-        # field_list 留空 = 取 SDK 默认全字段；换手率/市值按字段名候选解析
-        snaps = tq.get_market_snapshot_batch(symbols, []) or {}
-    except Exception:  # noqa: BLE001 — 快照失败不静默：走 GP16 + 日K 降级
-        snaps = {}
-
-    gp: Dict[str, float] = {}
-    try:
-        from core.services.selection_gp import parse_gp16
-        stamp = datetime.strptime(day, "%Y-%m-%d")
-        df = tq.get_gpjy_value_by_date(symbols, stamp.year, stamp.strftime("%m%d"),
-                                       ["GP16"], priority="P2")
-        gp = {_norm_code(k): float(v) for k, v in (parse_gp16(df) or {}).items()
-              if _norm_code(k)}
-    except Exception:  # noqa: BLE001
-        gp = {}
+    more: Dict[str, Dict[str, Any]] = {}
+    more_error: Optional[str] = None
+    for i in range(0, len(symbols), _MORE_CHUNK):
+        part = symbols[i:i + _MORE_CHUNK]
+        try:
+            got = tq.get_more_info_batch(part, []) or {}
+        except Exception as exc:  # noqa: BLE001 — 单批失败不静默：计入 missing 与错误
+            more_error = f"get_more_info_batch 失败：{exc}"
+            continue
+        more.update(got)
 
     names = _name_map()
     rows: List[Dict[str, Any]] = []
     missing = {"turnover_missing": 0, "market_cap_missing": 0, "name_missing": 0}
+    need_gp: List[tuple] = []
     for code, symbol in zip(codes, symbols):
-        snap = (snaps.get(symbol) or snaps.get(code)
-                or snaps.get(f"{code}.SH") or snaps.get(f"{code}.SZ")
-                or snaps.get(f"{code}.BJ") or {})
+        info = more.get(symbol) or more.get(code) or {}
         row: Dict[str, Any] = {"sec_code": code}
-        name = names.get(code) or str(snap.get("Name") or snap.get("name") or "")
+        name = names.get(code) or ""
         if not name:
             missing["name_missing"] += 1
             continue  # 名称未知时 ST/退市闸无法判定 → fail-closed 排除
         row["sec_name"] = name
-        price = _pick(snap, ("Now", "now_price", "Close"))
-        if price is not None:
-            row["now_price"] = price
-        mv = _pick(snap, _MV_KEYS)
-        if mv is None and gp.get(code):
-            mv = gp[code] * 1e4  # GP16 单位万元 → 元
-        if mv is None or mv <= 0:
-            missing["market_cap_missing"] += 1
-        else:
-            row["最新总市值"] = mv
-        hsl = _pick(snap, _HSL_KEYS)
+        hsl = _pick(info, _HSL_KEYS)
         if hsl is None:
             missing["turnover_missing"] += 1
         else:
             row["换手率"] = hsl
-        amt = _pick(snap, _AMT_KEYS)
+        amt = _pick(info, _AMT_KEYS)
         if amt is not None:
-            row["成交额"] = amt
+            row["成交额"] = amt * 1e4      # CJJEPre1 万元 → 元
+        mv_cny = _pick(info, ("Zsz",))
+        if mv_cny is not None and mv_cny > 0:
+            row["最新总市值"] = mv_cny * 1e8   # 亿元 → 元
+        else:
+            need_gp.append((code, row))
         rows.append(row)
+
+    if need_gp:
+        gp: Dict[str, float] = {}
+        try:
+            from core.services.selection_gp import parse_gp16
+            stamp = datetime.strptime(day, "%Y-%m-%d")
+            df = tq.get_gpjy_value_by_date([s for c, s in zip(codes, symbols)
+                                            if c in {x[0] for x in need_gp}],
+                                           stamp.year, stamp.strftime("%m%d"),
+                                           ["GP16"], priority="P2")
+            gp = {_norm_code(k): float(v) for k, v in (parse_gp16(df) or {}).items()
+                  if _norm_code(k)}
+        except Exception:  # noqa: BLE001
+            gp = {}
+        for code, row in need_gp:
+            value = gp.get(code)
+            if value and value > 0:
+                row["最新总市值"] = value * 1e4   # GP16 万元 → 元
+            else:
+                missing["market_cap_missing"] += 1
+    if more_error:
+        missing["more_info_error"] = more_error
     return codes, rows, missing
+
+
+def market_snapshot(day: str
+                    ) -> Tuple[List[str], List[Dict[str, Any]], Dict[str, Any]]:
+    """全市场快照（TQ）→ (代码, screener 行, 缺失统计)；测试可整体替换本函数。"""
+    return _fetch_market(day)
+
+
+# ---------------- 全市场日K补齐（分批 + 断点续跑） ----------------
+
+def _progress_path() -> Path:
+    try:
+        from core.config import app_root
+        base = Path(app_root())
+    except Exception:  # noqa: BLE001
+        base = Path(".")
+    return base / "data" / "chan" / "universe_progress.json"
+
+
+def progress() -> Dict[str, Any]:
+    """上一次全市场日K补齐的进度（无则空字典）。"""
+    try:
+        payload = json.loads(_progress_path().read_text(encoding="utf-8"))
+        return payload if isinstance(payload, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_progress(payload: Dict[str, Any]) -> None:
+    path = _progress_path()
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass  # 进度文件写失败不影响补齐本身，只是丢了断点
+
+
+def cached_last_date(code: str) -> str:
+    """该标的日线缓存末行日期（无缓存/坏文件返回空串）。"""
+    path = _cache_dir() / f"A_{str(code).zfill(6)}_day.json"
+    try:
+        rows = json.loads(path.read_text(encoding="utf-8")).get("rows") or []
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
+    return str(rows[-1].get("date") or "")[:10] if rows else ""
+
+
+def fill_daily(codes: List[str], day: Optional[str] = None, batch_size: int = 60,
+               resume: bool = True,
+               refresher: Optional[Callable[[List[str]], Dict[str, Any]]] = None
+               ) -> Dict[str, Any]:
+    """按 60 只/批补日K，支持中断续跑（进度落 ``data/chan/universe_progress.json``）。
+
+    - 已有当日（或更晚）日线的标的直接跳过，不占用 TQ 通道；
+    - 每批结束立即落盘进度（``day`` 相同才续跑；跨日自动从头开始）；
+    - 逐批记录耗时/成功数，失败票逐只给原因（不静默）；
+    - 整批取不到数（通道闸/超时/断连）→ 记 ``stopped_reason`` 并停止，不反复
+      撞同一通道；下一轮从断点继续。
+
+    返回 ``ok`` 表示「链路跑完/按时停止」，单票失败只看 ``failed``。
+    """
+    day = str(day or datetime.now().strftime("%Y-%m-%d"))[:10]
+    norm: List[str] = []
+    for c in codes or []:
+        c6 = _norm_code(c)
+        if c6 and c6 not in norm:
+            norm.append(c6)
+    started = time.perf_counter()
+    started_iso = datetime.now().isoformat(timespec="seconds")
+
+    prev = progress() if resume else {}
+    same_day = str(prev.get("day") or "") == day
+    norm_set = set(norm)
+    # 只认「本次请求里的票」：进度文件可能混着别的批次（票池变了/上一轮另一批），
+    # 直接并进来会让 done 数大于 requested、并把旧失败票一路带到今天。
+    done_prev = ({str(c) for c in (prev.get("done") or [])} & norm_set
+                 if same_day else set())
+    failed: Dict[str, str] = {}
+    if same_day:
+        failed = {str(k): str(v) for k, v in (prev.get("failed") or {}).items()
+                  if str(k) in norm_set and str(k) not in done_prev}
+
+    fresh: List[str] = []
+    todo: List[str] = []
+    for c in norm:
+        if c in done_prev:
+            continue
+        if cached_last_date(c) >= day:
+            fresh.append(c)
+            continue
+        todo.append(c)
+
+    if refresher is None:
+        from . import chan_data_service as data_svc
+
+        def refresher(batch: List[str]) -> Dict[str, Any]:  # type: ignore[misc]
+            return data_svc.refresh(batch, full=True, minute=False)
+
+    size = max(1, int(batch_size or 60))
+    done = set(done_prev) | set(fresh)
+    batches: List[Dict[str, Any]] = []
+    stopped: Optional[str] = None
+    for index, offset in enumerate(range(0, len(todo), size)):
+        chunk = todo[offset:offset + size]
+        t0 = time.perf_counter()
+        results: List[Dict[str, Any]] = []
+        err: Optional[str] = None
+        try:
+            out = refresher(chunk) or {}
+            results = out.get("results") or []
+            if not out.get("ok"):
+                err = str(out.get("message") or out.get("reason_code") or "刷新未完成")
+        except Exception as exc:  # noqa: BLE001
+            err = f"取数异常：{exc}"
+        ok_codes: List[str] = []
+        seen = set()
+        for row in results:
+            c = _norm_code(row.get("code"))
+            if not c:
+                continue
+            seen.add(c)
+            if row.get("ok"):
+                ok_codes.append(c)
+                failed.pop(c, None)
+            else:
+                failed[c] = str(row.get("msg") or err or "未知原因")[:200]
+        for c in chunk:
+            if c not in seen:
+                failed[c] = (err or "TQ 未返回")[:200]
+        done.update(ok_codes)
+        batches.append({"index": index, "size": len(chunk), "ok": len(ok_codes),
+                        "elapsed_s": round(time.perf_counter() - t0, 3),
+                        "error": err})
+        _write_progress({
+            "day": day, "total": len(norm), "done": sorted(done),
+            "failed": failed, "batches": len(batches),
+            "started_at": (prev.get("started_at") if same_day else started_iso),
+            "updated_at": datetime.now().isoformat(timespec="seconds"),
+            "elapsed_s": round(time.perf_counter() - started, 3),
+        })
+        if err and not ok_codes:
+            # 整批零成功 → 通道级问题（闸拒绝/超时/断连），停止而不是空转
+            stopped = err
+            break
+
+    failed_list = [{"code": c, "reason": r} for c, r in sorted(failed.items())]
+    return {
+        "ok": stopped is None,
+        "day": day,
+        "requested": len(norm),
+        "already_fresh": len(fresh),
+        "fetched": len(todo),
+        "done": len(done),
+        "failed_count": len(failed_list),
+        "failed": failed_list[:200],
+        "batches": batches,
+        "batch_size": size,
+        "resume": bool(same_day and done_prev),
+        "resumed_done": len(done_prev) if same_day else 0,
+        "stopped_reason": stopped,
+        "elapsed_s": round(time.perf_counter() - started, 3),
+        "progress_file": str(_progress_path()),
+    }
+
+
+def clear_progress() -> None:
+    """清空日K断点（测试/强制全量重拉用）。"""
+    try:
+        _progress_path().unlink()
+    except OSError:
+        pass
+
+
+# ---------------- 入池标的同时段 30 分钟K补齐 ----------------
+
+def _minute_progress_path() -> Path:
+    try:
+        from core.config import app_root
+        base = Path(app_root())
+    except Exception:  # noqa: BLE001
+        base = Path(".")
+    return base / "data" / "chan" / "minute30_progress.json"
+
+
+def minute_state(code: str, day: Optional[str] = None) -> Dict[str, Any]:
+    """单票 30 分钟缓存现状：根数 / 首末日期 / 当日 14:30 根是否存在。
+
+    ``ready`` 的判据与 vendored ``min30_entry_check`` 同口径：≥30 根（MACD 预热
+    与底分型最小窗口）且最后根覆盖到 ``day``。缺根**不是**「无信号」——调用方
+    必须据此标 stale/缺失，而不是让判定静默返回空。
+    """
+    c6 = str(code).zfill(6)
+    d = str(day or datetime.now().strftime("%Y-%m-%d"))[:10]
+    try:
+        rows = json.loads((_cache_dir() / f"A_{c6}_min30.json")
+                          .read_text(encoding="utf-8")).get("rows") or []
+    except (OSError, ValueError, KeyError, TypeError):
+        rows = []
+    last = str(rows[-1].get("date") or "")[:10] if rows else ""
+    has_1430 = any(str(r.get("date") or "")[:10] == d
+                   and str(r.get("second") or "").zfill(6) == "143000"
+                   for r in rows[-16:])
+    return {"code": c6, "bars": len(rows),
+            "first": str(rows[0].get("date") or "")[:10] if rows else None,
+            "last": last or None, "has_1430": has_1430,
+            "ready": bool(len(rows) >= 30 and last >= d)}
+
+
+def fill_minute(codes: List[str], day: Optional[str] = None, count: int = 120,
+                batch_size: int = 60, resume: bool = True,
+                refresher: Optional[Callable[[List[str]], Dict[str, Any]]] = None
+                ) -> Dict[str, Any]:
+    """为入池标的补 30 分钟K（默认 120 根 = 15 个交易日），分批 + 断点续跑。
+
+    为什么 120 根：判定只需「判定日 + 当日重试窗口」的 14:30 收线根（同一天，
+    最小 30 根≈4 个交易日，MACD 12/26/9 预热与量能影子前 5 根均量都在此之内），
+    120 根留足预热并覆盖停牌复牌；这是 ``refresh`` 既有口径，不新增阈值。
+
+    逐票在补完后复核（:func:`minute_state`）：最后一根没覆盖到 ``day``、根数不足
+    30、或当日 14:30 根缺失 → 记 ``failed`` 并带 ``bars/last``，供页面与 14:30
+    判定标 stale；**不把缺根当「无信号」静默吞掉**。
+    """
+    day = str(day or datetime.now().strftime("%Y-%m-%d"))[:10]
+    norm: List[str] = []
+    for c in codes or []:
+        c6 = _norm_code(c)
+        if c6 and c6 not in norm:
+            norm.append(c6)
+    started = time.perf_counter()
+    started_iso = datetime.now().isoformat(timespec="seconds")
+    prev: Dict[str, Any] = {}
+    if resume:
+        try:
+            prev = json.loads(_minute_progress_path().read_text(encoding="utf-8"))
+            if not isinstance(prev, dict):
+                prev = {}
+        except (OSError, ValueError):
+            prev = {}
+    same_day = str(prev.get("day") or "") == day
+    done_prev = set(str(c) for c in (prev.get("done") or [])) if same_day else set()
+    done_prev &= set(norm)
+    # 进度文件说完成但缓存被删/回滚 → 必须重补，不能信进度文件
+    done_prev = {c for c in done_prev if cached_last_date(c) >= day}
+
+    fresh: List[str] = []
+    todo: List[str] = []
+    for c in norm:
+        # 以缓存实际状态为准（不信进度文件）：已就绪的不重复取数，其余全部重试
+        if minute_state(c, day).get("ready"):
+            fresh.append(c)
+            continue
+        todo.append(c)
+
+    if refresher is None:
+        from . import chan_data_service as data_svc
+
+        def refresher(batch: List[str]) -> Dict[str, Any]:  # type: ignore[misc]
+            return data_svc.refresh(batch, count=max(30, int(count)), minute=True)
+
+    size = max(1, int(batch_size or 60))
+    done = set(done_prev) | set(fresh)
+    failed: Dict[str, Dict[str, Any]] = {}
+    batches: List[Dict[str, Any]] = []
+    stopped: Optional[str] = None
+    for index, offset in enumerate(range(0, len(todo), size)):
+        chunk = todo[offset:offset + size]
+        t0 = time.perf_counter()
+        err: Optional[str] = None
+        try:
+            out = refresher(chunk) or {}
+            if not out.get("ok"):
+                err = str(out.get("message") or out.get("reason_code")
+                          or out.get("min30_error") or "刷新未完成")
+        except Exception as exc:  # noqa: BLE001
+            err = f"取数异常：{exc}"
+        ok_codes = []
+        for c in chunk:
+            st = minute_state(c, day)
+            if st.get("ready"):
+                ok_codes.append(c)
+                failed.pop(c, None)
+                continue
+            failed[c] = {
+                "code": c, "bars": st.get("bars"), "last": st.get("last"),
+                "reason": (err or ("无30分钟缓存" if not st.get("bars") else
+                                   f"最后根 {st.get('last')} < {day}（{st.get('bars')} 根）")),
+            }
+        done.update(ok_codes)
+        batches.append({"index": index, "size": len(chunk), "ok": len(ok_codes),
+                        "elapsed_s": round(time.perf_counter() - t0, 3), "error": err})
+        try:
+            path = _minute_progress_path()
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_suffix(".json.tmp")
+            tmp.write_text(json.dumps({
+                "day": day, "total": len(norm), "done": sorted(done),
+                "failed": failed, "batches": len(batches), "count": int(count),
+                "started_at": (prev.get("started_at") if same_day else started_iso),
+                "updated_at": datetime.now().isoformat(timespec="seconds"),
+            }, ensure_ascii=False), encoding="utf-8")
+            os.replace(tmp, path)
+        except OSError:
+            pass
+        if err and not ok_codes:
+            stopped = err
+            break
+
+    failed_list = [failed[c] for c in sorted(failed)]
+    return {
+        "ok": stopped is None,
+        "day": day,
+        "count": int(count),
+        "requested": len(norm),
+        "already_ready": len(fresh),
+        "fetched": len(todo),
+        "done": len(done),
+        "failed_count": len(failed_list),
+        "failed": failed_list[:200],
+        "stale": [x["code"] for x in failed_list],
+        "batches": batches,
+        "batch_size": size,
+        "resume": bool(same_day and done_prev),
+        "stopped_reason": stopped,
+        "elapsed_s": round(time.perf_counter() - started, 3),
+        "progress_file": str(_minute_progress_path()),
+    }
+
+
+def clear_minute_progress() -> None:
+    try:
+        _minute_progress_path().unlink()
+    except OSError:
+        pass
 
 
 # ---------------- 重建 ----------------
@@ -329,11 +687,17 @@ def rebuild(day: Optional[str] = None,
                 "message": "chan.universe.enabled=false：票池保持冻结缓存，未执行重建"}
     day = day or datetime.now().strftime("%Y-%m-%d")
     fetch = market_fetcher or _fetch_market
+    timings: Dict[str, float] = {}
+    stages: List[Dict[str, Any]] = []
+    t0 = time.perf_counter()
     try:
         codes, rows, missing = fetch(day)
     except Exception as exc:  # noqa: BLE001 — 取数失败如实返回，不写半成品
         return {"ok": False, "reason_code": "fetch_error", "day": day,
                 "message": f"全市场取数失败：{exc}"}
+    timings["market_snapshot"] = round(time.perf_counter() - t0, 3)
+    stages.append({"stage": "market_snapshot", "in": None, "out": len(codes),
+                   "elapsed_s": timings["market_snapshot"], "missing": missing})
     if not rows:
         return {"ok": False, "reason_code": "empty_market", "day": day,
                 "message": "全市场快照为空（TQ 不可用或当日无数据）", "missing": missing}
@@ -341,30 +705,52 @@ def rebuild(day: Optional[str] = None,
     runner = screen_runner
     if runner is None:
         from .chan_engine_runner import run_universe_screen as runner  # noqa: F811
+    t0 = time.perf_counter()
     try:
         screened = runner(rows, f"chan.universe 盘后重建 {day}")
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "reason_code": "screen_error", "day": day,
                 "message": f"vendored 筛选失败：{exc}", "missing": missing}
+    timings["screen"] = round(time.perf_counter() - t0, 3)
+    stages.append({"stage": "liquidity+risk", "in": int(screened.get("pool_size") or len(rows)),
+                   "out": int(screened.get("after_risk") or 0),
+                   "dropped": max(0, int(screened.get("pool_size") or len(rows))
+                                  - int(screened.get("after_risk") or 0)),
+                   "after_liquidity": screened.get("after_liquidity"),
+                   "elapsed_s": timings["screen"]})
 
     passed = [str(c).zfill(6) for c in (screened.get("codes") or [])]
     cached = set(cache_codes())
     added = [c for c in passed if c not in cached]
 
     refresh_out: Optional[Dict[str, Any]] = None
+    kline_failed: List[Dict[str, str]] = []
     if added and fetch_kline():
+        t0 = time.perf_counter()
         refresher = kline_refresher
-        if refresher is None:
-            from .chan_data_service import refresh as refresher  # noqa: F811
-        try:
-            out = refresher(added) or {}
-            refresh_out = {"ok": out.get("ok"),
-                           "message": out.get("message"),
-                           "requested": len(added),
-                           "updated": len(out.get("results") or [])}
-        except Exception as exc:  # noqa: BLE001
-            refresh_out = {"ok": False, "message": f"补K线失败：{exc}",
-                           "requested": len(added)}
+        if refresher is not None:
+            try:
+                out = refresher(added) or {}
+                refresh_out = {"ok": out.get("ok"),
+                               "message": out.get("message"),
+                               "requested": len(added),
+                               "updated": len(out.get("results") or [])}
+            except Exception as exc:  # noqa: BLE001
+                refresh_out = {"ok": False, "message": f"补K线失败：{exc}",
+                               "requested": len(added)}
+        else:
+            # 默认走「60 只/批 + 断点续跑」，中断不丢进度、不阻塞盘后流程
+            filled = fill_daily(added, day)
+            refresh_out = {k: filled.get(k) for k in (
+                "ok", "requested", "already_fresh", "fetched", "done",
+                "failed_count", "failed", "batch_size", "resume",
+                "stopped_reason", "elapsed_s")}
+            kline_failed = list(filled.get("failed") or [])
+        timings["kline"] = round(time.perf_counter() - t0, 3)
+        stages.append({"stage": "kline", "in": len(added),
+                       "out": int((refresh_out or {}).get("done") or 0),
+                       "failed": len(kline_failed),
+                       "elapsed_s": timings["kline"]})
 
     notes: List[str] = []
     if missing.get("turnover_missing"):
@@ -377,7 +763,13 @@ def rebuild(day: Optional[str] = None,
         notes.append("名称缺失 %d 只（无法判定 ST/退市 → fail-closed 排除）"
                      % missing["name_missing"])
     if refresh_out and not refresh_out.get("ok"):
-        notes.append("新增标的补日K失败：%s（下一轮重建再补）" % refresh_out.get("message"))
+        notes.append("新增标的补日K失败：%s（分批+断点续跑，下一轮从断点继续）"
+                     % (refresh_out.get("stopped_reason")
+                        or refresh_out.get("message") or "未跑完"))
+    if kline_failed:
+        notes.append("补日K失败 %d 只（如 %s）：本次未进入缠论判定视野"
+                     % (len(kline_failed),
+                        "、".join(f"{x['code']}({x['reason'][:40]})" for x in kline_failed[:3])))
 
     payload = {
         "built_at": datetime.now().isoformat(timespec="seconds"),
@@ -392,9 +784,12 @@ def rebuild(day: Optional[str] = None,
         "added": added,
         "missing": missing,
         "kline_refresh": refresh_out,
+        "kline_failed": kline_failed[:200],
         "liquidity_tracks": screened.get("liquidity_tracks") or {},
         "market_liquidity": screened.get("market_liquidity") or {},
         "thresholds": _thresholds(),
+        "stages": stages,
+        "timings": timings,
         "notes": notes,
     }
     path = _store_path()
@@ -412,4 +807,7 @@ def rebuild(day: Optional[str] = None,
 
 __all__ = ["enabled", "source", "max_codes", "fetch_kline",
            "cache_codes", "active_codes", "merged_codes", "last_build",
-           "pool_status", "rebuild", "SCREENER_TAG"]
+           "pool_status", "rebuild", "market_snapshot",
+           "fill_daily", "cached_last_date", "progress", "clear_progress",
+           "fill_minute", "minute_state", "clear_minute_progress",
+           "SCREENER_TAG"]

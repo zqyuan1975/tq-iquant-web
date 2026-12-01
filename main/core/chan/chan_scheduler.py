@@ -225,58 +225,46 @@ def compute_candidates(now: datetime) -> List[Dict[str, Any]]:
     """当日候选池：三步法闸通过（威科夫≥2 + 均线可操作）且缠论买点成立。
 
     = 「投研结论」的机器可执行形态（与报告核心池/备选池同标准）。
-    每交易日计算一次并缓存；判据来自 vendored run_signals（全缓存标的）。
+    **与复盘共用同一函数** ``chan_review_service.candidates_of``（2026-12-01 收口：
+    此前调度器自己再跑一遍买点/闸，容易与复盘各走一路）；链路取 ``chan.caliber_mode``
+    （legacy=缓存票池 / market_first=当日全市场筛选）。
+    每交易日计算一次并缓存。
     """
-    from core.chan.chan_review_service import three_step_gate, get_codes
+    from core.chan.chan_review_service import candidates_of
 
     if state.get("candidates"):
         return state["candidates"]
+    day = now.strftime("%Y-%m-%d")
     try:
-        result = _run_signals(get_codes(), now.strftime("%Y-%m-%d"))
+        cand = candidates_of(day, signal_runner=_run_signals)
     except Exception as exc:  # noqa: BLE001
         state["candidates_error"] = f"信号计算失败：{exc}"
         return []
-    out = []
-    # 三. 人工利空阻断（2026-12-01）：命中名单的标的不出现在候选池（出池即剔除）
-    try:
-        from core.chan.chan_blacklist_service import active_map
-        blocked = active_map(now.strftime("%Y-%m-%d"))
-    except Exception:  # noqa: BLE001  名单读取失败不得阻断调度（下面各环节仍有闸）
-        blocked = {}
-    buy_codes = [str(r.get("code") or "").zfill(6) for r in (result.get("rows") or [])
-                 if str(r.get("buy_action") or "") == "买入"
-                 and str(r.get("code") or "").zfill(6) not in blocked]
-    # 威科夫窗口口径与回测对齐：先批量算窗口并集分数，逐票闸直接命中缓存
-    try:
-        from core.chan.chan_review_service import wyckoff_window_scores
-        wyckoff_window_scores(buy_codes, now.strftime("%Y-%m-%d"))
-    except Exception:  # noqa: BLE001  窗口预计算失败不阻断，逐票闸会自行重算/报错
-        pass
-    for row in result.get("rows") or []:
+    blocked_buy = [str(c).zfill(6) for c in (cand.get("blocked_buy") or [])]
+    if blocked_buy:
+        state["blocked_candidates"] = sorted(
+            set(state.get("blocked_candidates") or []) | set(blocked_buy))
+    out: List[Dict[str, Any]] = []
+    for row in cand.get("candidates") or []:
         code = str(row.get("code") or "")
-        if str(row.get("buy_action") or "") != "买入":
-            continue
-        if str(code).zfill(6) in blocked:
-            state["blocked_candidates"] = sorted(
-                set(state.get("blocked_candidates") or []) | {str(code).zfill(6)})
-            continue
-        gate = three_step_gate(code, now.strftime("%Y-%m-%d"))
-        if not gate.get("ok"):
-            continue
         out.append({
             "code": code, "name": row.get("name"),
             "buy_signal": row.get("buy_signal"),
             "entry_price": row.get("entry_price"),
             "stop_loss": row.get("stop_loss"),
             "close": row.get("close"),
-            "wyckoff_score": gate.get("wyckoff_score", row.get("wyckoff_score")),
-            "wyckoff_window": gate.get("wyckoff_window"),
-            "wyckoff_window_dates": gate.get("wyckoff_window_dates"),
-            "wyckoff_detail": gate.get("wyckoff_detail"),
+            "wyckoff_score": row.get("wyckoff_score"),
+            "wyckoff_window": row.get("wyckoff_window"),
+            "wyckoff_window_dates": row.get("wyckoff_window_dates"),
+            "wyckoff_detail": row.get("wyckoff_detail"),
             "ma_score": row.get("ma_score"),
+            "minute30_ready": row.get("minute30_ready"),
         })
     state["candidates"] = out
-    state["candidates_error"] = None if out else "今日无满足三步法闸的买入信号（宁缺毋滥）"
+    state["candidates_chain"] = cand.get("chain")
+    state["candidates_pool"] = cand.get("pool_stages") or {}
+    state["candidates_error"] = (cand.get("error")
+                                 or (None if out else "今日无满足三步法闸的买入信号（宁缺毋滥）"))
     return out
 
 

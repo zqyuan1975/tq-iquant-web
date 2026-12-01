@@ -20,16 +20,71 @@ from __future__ import annotations
 
 import json
 import os
+import threading
+import time
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Callable, Dict, List, Optional
 
 from .adapter import vendor_path
+
+#: 候选链路口径：``legacy``（缓存池 → 三步法，默认，逐字等于现状）|
+#: ``market_first``（当日全市场筛选 → liquidity+risk → 补日K → 三步法）
+MODES = ("legacy", "market_first")
 
 RETURN_NOTE = ("后版关键词暴雷判据未接入（无 event_flags 导入入口）：暴雷仅 K 线代理 "
                "warn_only，不硬排除；妖股判据为逐日 K 线纯口径（PIT 截断到当日）。")
 
 _RISK_CACHE: Dict[str, Dict[str, Any]] = {}
+
+#: 全市场链路同一时刻只跑一条（非阻塞；见 market_first）
+_RUN_LOCK = threading.Lock()
+
+
+def mode() -> str:
+    """当前候选链路：``config.yaml: chan.caliber_mode``（默认 legacy）。
+
+    非法值/读不到 → legacy（fail-safe：不因配置笔误把主线切到全市场链路）。
+    """
+    try:
+        from core.config import load_config
+        raw = str(((load_config() or {}).get("chan") or {}).get("caliber_mode")
+                  or "legacy").strip()
+    except Exception:  # noqa: BLE001
+        return "legacy"
+    return raw if raw in MODES else "legacy"
+
+
+def _runs_dir() -> Path:
+    try:
+        from core.config import app_root
+        base = Path(app_root())
+    except Exception:  # noqa: BLE001
+        base = Path(".")
+    return base / "data" / "chan"
+
+
+def _run_path(day: str) -> Path:
+    return _runs_dir() / f"market_first_{day}.json"
+
+
+def last_run(day: Optional[str] = None) -> Optional[Dict[str, Any]]:
+    """上一次 market_first 链路的结果（无则 None，不抛异常）。"""
+    try:
+        return json.loads(_run_path(_norm(day)).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def _persist(day: str, payload: Dict[str, Any]) -> None:
+    path = _run_path(day)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as exc:  # 落盘失败不影响本次出池，但要留痕
+        payload.setdefault("notes", []).append(f"链路结果落盘失败：{exc}")
 
 
 def _state(name: str) -> Path:
@@ -140,6 +195,13 @@ def compare(day: Optional[str] = None) -> Dict[str, Any]:
         "screener": _screener_meta(),
         "no_snapshot": [], "error": None, "note": RETURN_NOTE,
         "asof_mode": "replay" if d < datetime.now().strftime("%Y-%m-%d") else "realtime",
+        # 链路披露（2026-12-01）：本次主线走哪条、池子来源与规模、全市场链路上次结果
+        "caliber_mode": mode(),
+        "chain": ("market_first" if mode() == "market_first"
+                  and d == datetime.now().strftime("%Y-%m-%d") else "legacy"),
+        "pool_source": ("tq_full_market" if mode() == "market_first"
+                        and d == datetime.now().strftime("%Y-%m-%d") else "cache_files"),
+        "market_first": chain_status(d)["market_first"],
     }
     try:
         cand = review.candidates_of(d)
@@ -147,6 +209,13 @@ def compare(day: Optional[str] = None) -> Dict[str, Any]:
     except Exception as exc:  # noqa: BLE001
         payload["error"] = f"候选计算失败：{exc}"
         return payload
+    payload["cache_chain"] = {
+        "chain": cand.get("chain"), "pool_source": cand.get("pool_source"),
+        "pool_size": cand.get("pool_size"),
+        "pool_stages": cand.get("pool_stages") or {},
+        "candidates": len(cand.get("candidates") or []),
+        "chain_note": cand.get("chain_note"),
+    }
     rows = sig.get("rows") or []
     names = _name_map()
     buy = []
@@ -235,4 +304,305 @@ def compare(day: Optional[str] = None) -> Dict[str, Any]:
     return payload
 
 
-__all__ = ["compare", "risk_gate", "screener_rows", "RETURN_NOTE"]
+def market_first(day: Optional[str] = None, **kwargs: Any) -> Dict[str, Any]:
+    """后版主线链路入口：同一时刻只允许一条链路在跑（并发调用返回上一次结果）。
+
+    全市场取数与筛选是分钟级长任务；并发重入（复盘页刷新 + 盘后调度同时触发）
+    会让两份 5000 只的取数互相抢 TQ 通道。这里用非阻塞锁：拿不到锁就返回
+    ``running=True`` + 上一次已完成结果（或明确错误），绝不排队阻塞。
+    """
+    d = _norm(day)
+    if not _RUN_LOCK.acquire(blocking=False):
+        prev = last_run(d) or {}
+        if prev:
+            out = dict(prev)
+            out["running"] = True
+            out.setdefault("notes", []).append("已有全市场链路在执行：返回上一次已完成结果")
+            return out
+        return {"day": d, "chain": "market_first", "ok": False, "running": True,
+                "error": "全市场链路正在执行中（无历史结果），请稍后重试"}
+    try:
+        return _market_first_impl(day, **kwargs)
+    finally:
+        _RUN_LOCK.release()
+
+
+def _market_first_impl(day: Optional[str] = None, *,
+                       market_fetcher: Optional[Callable[[str], Any]] = None,
+                       screen_runner: Optional[Callable[[List[Dict[str, Any]], str],
+                                                        Dict[str, Any]]] = None,
+                       kline_filler: Optional[Callable[..., Dict[str, Any]]] = None,
+                       minute_filler: Optional[Callable[..., Dict[str, Any]]] = None,
+                       signal_runner: Optional[Callable[[List[str], str], Dict[str, Any]]] = None,
+                       gate: Optional[Callable[[str, str], Dict[str, Any]]] = None,
+                       persist: bool = True) -> Dict[str, Any]:
+    """后版主线链路：当日全市场筛选 → 日K → 30分钟K → 三步法 → 出池。
+
+    阶段（每段都带耗时与筛掉数，失败逐只留原因，落
+    ``data/chan/market_first_<day>.json``）：
+
+    1. ``market_snapshot``：TQ 全市场快照（含总市值/换手率/成交额，缺失计数）
+    2. ``liquidity+risk``：vendored ``liquidity_filter`` + ``risk_filter``（阈值不复制）
+    3. ``kline``：达标票补日K（60 只/批、断点续跑，只补日线）
+    4. ``minute30``：入池票补 30 分钟K（120 根/批、断点续跑；缺根记 stale）
+    5. ``signals``：vendored 买点（PIT 截断到 day）
+    6. ``three_step``：威科夫窗口 ≥2 + 均线 ≥5（与命令单同一闸）
+
+    注意：全市场快照只有「当日」口径，历史日期调用本函数等于引入未来函数——
+    历史回放由 ``chan_review_service.candidates_of`` 拦回 legacy 并说明原因。
+    """
+    from . import chan_review_service as review
+    from . import chan_universe_service as universe
+
+    d = _norm(day)
+    t_all = time.perf_counter()
+    notes: List[str] = []
+    payload: Dict[str, Any] = {
+        "day": d, "chain": "market_first", "built_at": None, "ok": False,
+        "pool_source": "tq_full_market", "stages": [], "timings": {},
+        "failures": [], "notes": notes, "pool_size": 0, "after_liquidity": 0,
+        "after_risk": 0, "screened_codes": 0, "available_codes": 0,
+        "buy_count": 0, "candidates": [], "gate_failed": [], "blocked": [],
+        "kline": {}, "minute30": {}, "error": None,
+    }
+
+    def _stage(name: str, started: float, **fields: Any) -> None:
+        item: Dict[str, Any] = {"stage": name,
+                                "elapsed_s": round(time.perf_counter() - started, 3)}
+        item.update(fields)
+        payload["stages"].append(item)
+        payload["timings"][name] = item["elapsed_s"]
+
+    # 1) 全市场快照
+    fetch = market_fetcher or universe.market_snapshot
+    t0 = time.perf_counter()
+    try:
+        codes, rows, missing = fetch(d)
+    except Exception as exc:  # noqa: BLE001
+        payload["error"] = f"全市场快照失败：{exc}"
+        _stage("market_snapshot", t0, error=str(exc)[:200])
+        return payload
+    _stage("market_snapshot", t0, **{"in": None, "out": len(codes), "missing": missing})
+    if not rows:
+        payload["error"] = "全市场快照为空（TQ 不可用或当日无数据）"
+        return payload
+
+    # 2) liquidity_filter + risk_filter
+    runner = screen_runner
+    if runner is None:
+        from .chan_engine_runner import run_universe_screen as runner  # noqa: F811
+    t0 = time.perf_counter()
+    try:
+        screened = runner(rows, f"chan.market_first 全市场筛选 {d}") or {}
+    except Exception as exc:  # noqa: BLE001
+        payload["error"] = f"vendored 筛股失败：{exc}"
+        _stage("liquidity+risk", t0, error=str(exc)[:200])
+        return payload
+    pool = [str(c).zfill(6) for c in (screened.get("codes") or [])]
+    payload["pool_size"] = int(screened.get("pool_size") or len(rows))
+    payload["after_liquidity"] = int(screened.get("after_liquidity") or 0)
+    payload["after_risk"] = int(screened.get("after_risk") or len(pool))
+    _stage("liquidity+risk", t0,
+           **{"in": payload["pool_size"], "out": len(pool),
+              "dropped": max(0, payload["pool_size"] - len(pool))})
+    cap = universe.max_codes()
+    if cap and len(pool) > cap:
+        notes.append(f"chan.universe.max_codes={cap}：达标 {len(pool)} 只按顺序截到 {cap} 只"
+                     "（仅本次出池用，不写回票池文件）")
+        pool = pool[:cap]
+    payload["screened_codes"] = len(pool)
+    payload["screened_pool"] = list(pool)
+    if not pool:
+        payload["ok"] = True
+        notes.append("全市场筛选后达标票为 0：当日不出池（宁缺毋滥），不是故障")
+        payload["built_at"] = datetime.now().isoformat(timespec="seconds")
+        payload["elapsed_s"] = round(time.perf_counter() - t_all, 3)
+        if persist:
+            _persist(d, payload)
+        return payload
+
+    # 3) 日K补齐（只补日线）
+    filler = kline_filler or universe.fill_daily
+    t0 = time.perf_counter()
+    try:
+        k = filler(pool, d) or {}
+    except Exception as exc:  # noqa: BLE001
+        k = {"ok": False, "stopped_reason": f"补日K异常：{exc}"}
+    payload["kline"] = {key: k.get(key) for key in (
+        "ok", "requested", "already_fresh", "fetched", "done", "failed_count",
+        "failed", "batch_size", "resume", "stopped_reason", "elapsed_s")}
+    _stage("kline", t0, **{"in": len(pool), "out": int(k.get("done") or 0),
+                           "failed": int(k.get("failed_count") or 0)})
+    failures: List[Dict[str, Any]] = [dict(x, stage="kline")
+                                      for x in (k.get("failed") or [])]
+    if k.get("stopped_reason"):
+        notes.append(f"日K补齐中断：{k.get('stopped_reason')}（进度已落盘，可续跑）")
+
+    cached = set(universe.cache_codes())
+    available = [c for c in pool if c in cached]
+    for c in [c for c in pool if c not in cached]:
+        failures.append({"code": c, "stage": "kline",
+                         "reason": "无日K缓存（补齐失败/未补），未进入缠论判定"})
+    payload["available_codes"] = len(available)
+    if not available:
+        payload["error"] = "达标票均无日K缓存：本次无法出池（先补日K再重跑）"
+        payload["failures"] = failures[:200]
+        payload["ok"] = False
+        payload["built_at"] = datetime.now().isoformat(timespec="seconds")
+        payload["elapsed_s"] = round(time.perf_counter() - t_all, 3)
+        if persist:
+            _persist(d, payload)
+        return payload
+
+    # 4) 30 分钟K补齐（14:30 判定与量能影子的数据源）
+    m_filler = minute_filler or universe.fill_minute
+    t0 = time.perf_counter()
+    try:
+        mi = m_filler(available, d) or {}
+    except Exception as exc:  # noqa: BLE001
+        mi = {"ok": False, "stopped_reason": f"补30分钟K异常：{exc}",
+              "failed": [], "failed_count": 0}
+    payload["minute30"] = {key: mi.get(key) for key in (
+        "ok", "count", "requested", "already_ready", "fetched", "done",
+        "failed_count", "failed", "stale", "batch_size", "resume",
+        "stopped_reason", "elapsed_s")}
+    _stage("minute30", t0, **{"in": len(available), "out": int(mi.get("done") or 0),
+                              "failed": int(mi.get("failed_count") or 0)})
+    failures.extend(dict(x, stage="minute30") for x in (mi.get("failed") or []))
+    if mi.get("stopped_reason"):
+        notes.append(f"30分钟K补齐中断：{mi.get('stopped_reason')}（进度已落盘，可续跑）")
+    stale30 = set(str(c) for c in (mi.get("stale") or []))
+    if stale30:
+        notes.append(
+            f"30分钟K缺根 {len(stale30)} 只（{('、'.join(sorted(stale30)[:5]))}）："
+            "次日 14:30 判定会标 stale（缺根≠无信号），修好前不建单")
+
+    # 5) 买点（PIT 截断到 day）
+    sig_runner = signal_runner or (lambda cs, dd: review.get_signals(dd, cs))
+    t0 = time.perf_counter()
+    try:
+        sig = sig_runner(available, d) or {}
+    except Exception as exc:  # noqa: BLE001
+        payload["error"] = f"买点计算失败：{exc}"
+        _stage("signals", t0, **{"in": len(available), "out": 0,
+                                 "error": str(exc)[:200]})
+        payload["failures"] = failures[:200]
+        payload["built_at"] = datetime.now().isoformat(timespec="seconds")
+        payload["elapsed_s"] = round(time.perf_counter() - t_all, 3)
+        if persist:
+            _persist(d, payload)
+        return payload
+    sig_rows = sig.get("rows") or []
+    buy_rows = [r for r in sig_rows if str(r.get("buy_action") or "") == "买入"]
+    buy = [str(r.get("code") or "").zfill(6) for r in buy_rows]
+    payload["buy_count"] = len(buy)
+    payload["buy_codes"] = list(buy)
+    _stage("signals", t0, **{"in": len(available), "out": len(buy),
+                             "dropped": max(0, len(available) - len(buy))})
+    if sig.get("error"):
+        notes.append(f"买点计算异常：{sig.get('error')}")
+
+    # 6) 三步法闸（利空名单 + 威科夫窗口 + 均线）
+    try:
+        from core.chan.chan_blacklist_service import active_map
+        blocked = active_map(d)
+    except Exception:  # noqa: BLE001
+        blocked = {}
+    payload["blocked"] = sorted(blocked)
+    gate_fn = gate or review.three_step_gate
+    if gate is None:
+        try:
+            review.wyckoff_window_scores(buy, d)
+        except Exception:  # noqa: BLE001
+            pass
+    name_of = {str(r.get("code") or "").zfill(6): r.get("name") for r in buy_rows}
+    t0 = time.perf_counter()
+    for c in buy:
+        if c in blocked:
+            payload["gate_failed"].append({
+                "code": c, "name": name_of.get(c), "stage": "blacklist",
+                "reason": "人工利空名单阻断（出池即剔除）"})
+            continue
+        try:
+            g = gate_fn(c, d) or {}
+        except Exception as exc:  # noqa: BLE001
+            g = {"ok": False, "error": f"三步法闸计算失败：{exc}"}
+        if not g.get("ok"):
+            payload["gate_failed"].append({
+                "code": c, "name": name_of.get(c), "stage": "three_step",
+                "wyckoff_score": g.get("wyckoff_score"),
+                "ma_score": g.get("ma_score"), "reason": g.get("error")})
+            continue
+        rec = next((r for r in buy_rows
+                    if str(r.get("code") or "").zfill(6) == c), {})
+        payload["candidates"].append({
+            "code": c, "name": rec.get("name") or name_of.get(c),
+            "buy_signal": rec.get("buy_signal"),
+            "entry_price": rec.get("entry_price"),
+            "stop_loss": rec.get("stop_loss"),
+            "close": rec.get("close"),
+            "wyckoff_score": g.get("wyckoff_score"),
+            "wyckoff_window": g.get("wyckoff_window"),
+            "wyckoff_window_dates": g.get("wyckoff_window_dates"),
+            "wyckoff_detail": g.get("wyckoff_detail"),
+            "ma_score": g.get("ma_score"),
+            "minute30_ready": c not in stale30,
+            "minute30_last": (minute_state_of(c, d) or {}).get("last"),
+        })
+    _stage("three_step", t0, **{"in": len(buy), "out": len(payload["candidates"]),
+                                "dropped": max(0, len(buy) - len(payload["candidates"]))})
+
+    payload["failures"] = failures[:200]
+    payload["ok"] = True
+    payload["built_at"] = datetime.now().isoformat(timespec="seconds")
+    payload["elapsed_s"] = round(time.perf_counter() - t_all, 3)
+    payload["notes"] = notes + [RETURN_NOTE]
+    if persist:
+        _persist(d, payload)
+    return payload
+
+
+def minute_state_of(code: str, day: str) -> Dict[str, Any]:
+    """30 分钟缓存现状（薄封装，便于页面/候选记录复用同一判据）。"""
+    try:
+        from .chan_universe_service import minute_state
+        return minute_state(code, day)
+    except Exception:  # noqa: BLE001
+        return {}
+
+
+def chain_status(day: Optional[str] = None) -> Dict[str, Any]:
+    """链路现状（页面/接口披露：本次走哪条链路、池子来源与规模）。"""
+    d = _norm(day)
+    payload = last_run(d) or {}
+    return {
+        "caliber_mode": mode(),
+        "day": d,
+        "legacy": {"chain": "legacy", "pool_source": "cache_files",
+                   "note": "缓存票池 → 买点 → 三步法（默认，逐字等于现状）"},
+        "market_first": {
+            "chain": "market_first", "pool_source": "tq_full_market",
+            "built_at": payload.get("built_at"),
+            "ok": payload.get("ok"),
+            "pool_size": payload.get("pool_size"),
+            "after_liquidity": payload.get("after_liquidity"),
+            "after_risk": payload.get("after_risk"),
+            "available_codes": payload.get("available_codes"),
+            "buy_count": payload.get("buy_count"),
+            "candidates": len(payload.get("candidates") or []),
+            "passed": [c.get("code") for c in (payload.get("candidates") or [])],
+            "minute30": (payload.get("minute30") or {}).get("failed_count"),
+            "timings": payload.get("timings") or {},
+            "stages": payload.get("stages") or [],
+            "notes": payload.get("notes") or [],
+            "error": payload.get("error"),
+        },
+        "note": ("legacy=缓存票池（219 只冻结池）→ 三步法；market_first=当日全市场"
+                 "筛选（liquidity+risk）→ 补日K → 补30分钟K → 三步法。切换只改 "
+                 "chan.caliber_mode，不改任何阈值。"),
+    }
+
+
+__all__ = ["compare", "risk_gate", "screener_rows", "RETURN_NOTE",
+           "mode", "market_first", "last_run", "chain_status",
+           "minute_state_of", "MODES"]

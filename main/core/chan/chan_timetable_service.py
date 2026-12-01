@@ -176,7 +176,7 @@ def _reset_day(day: str) -> None:
     state.update({
         "day": day, "premarket": None, "hourly": [], "postmarket": None,
         "postmarket_attempts": [], "postmarket_running": False,
-        "core_codes": [], "missed": [], "errors": [],
+        "core_codes": [], "missed": [], "errors": [], "chain_task": None,
     })
 
 
@@ -507,6 +507,55 @@ def _operations(db, day: str) -> Dict[str, Any]:
     return {"count": len(items), "by_status": by_status, "items": items}
 
 
+def _start_chain(day: str, now: datetime) -> Dict[str, Any]:
+    """盘后启动候选链路（``chan.caliber_mode``）。
+
+    - ``legacy``（默认）：只记 skipped，候选走缓存票池（现状逐字不变）；
+    - ``market_first``：后台线程跑「全市场筛选 → 补日K → 补30分钟K → 三步法」，
+      **不阻塞**复盘主流程（分批+断点续跑，进度落 ``data/chan/*_progress.json``，
+      结果落 ``data/chan/market_first_<day>.json``；页面读同一份，不重复取数）。
+    """
+    from . import chan_caliber_service as caliber
+
+    m = caliber.mode()
+    if m != "market_first":
+        return {"mode": m, "ok": True, "skipped": True,
+                "reason": "chan.caliber_mode=legacy：候选走缓存票池 → 三步法（现状）"}
+    prev = state.get("chain_task") or {}
+    if prev.get("day") == day and prev.get("running"):
+        return {"mode": m, "ok": True, "running": True,
+                "started_at": prev.get("started_at"),
+                "note": "同一交易日的全市场链路已在后台执行，本次不重复启动"}
+    started_at = now.isoformat(timespec="seconds")
+    state["chain_task"] = {"day": day, "running": True, "started_at": started_at}
+
+    def _run() -> None:
+        try:
+            out = caliber.market_first(day)
+            state["chain_task"] = {
+                "day": day, "running": False, "started_at": started_at,
+                "finished_at": datetime.now().isoformat(timespec="seconds"),
+                "ok": out.get("ok"), "error": out.get("error"),
+                "candidates": len(out.get("candidates") or []),
+                "pool": {k: out.get(k) for k in ("pool_size", "after_liquidity",
+                                                 "after_risk", "available_codes")},
+                "minute30_failed": int((out.get("minute30") or {}).get("failed_count") or 0),
+            }
+        except Exception as exc:  # noqa: BLE001
+            state["chain_task"] = {
+                "day": day, "running": False, "started_at": started_at,
+                "finished_at": datetime.now().isoformat(timespec="seconds"),
+                "ok": False, "error": f"全市场链路异常：{exc}",
+            }
+            logger.warning("chan market_first 链路异常：%s", exc)
+
+    threading.Thread(target=_run, name="chan-market-first", daemon=True).start()
+    return {"mode": m, "ok": True, "task": "background", "started_at": started_at,
+            "note": ("全市场链路已在后台启动（分批+断点续跑，不阻塞复盘）："
+                     "全市场快照 → liquidity+risk → 补日K → 补30分钟K → 三步法；"
+                     "结果落 data/chan/market_first_<day>.json")}
+
+
 def postmarket(now: Optional[datetime] = None, day: Optional[str] = None,
                rebuild: Optional[bool] = None) -> Dict[str, Any]:
     """15:00-15:30 盘后复盘：记录操作 + 更新三步法选股 + 持仓结构复盘。
@@ -591,6 +640,13 @@ def postmarket(now: Optional[datetime] = None, day: Optional[str] = None,
     except Exception as exc:  # noqa: BLE001
         result["universe"] = {"ok": False, "error": f"候选票池重建异常：{exc}"}
         errors.append(result["universe"]["error"])
+
+    try:
+        result["chain"] = _start_chain(day, now)
+    except Exception as exc:  # noqa: BLE001
+        result["chain"] = {"mode": "legacy", "ok": False,
+                           "error": f"候选链路口径判定失败：{exc}"}
+        errors.append(result["chain"]["error"])
 
     if rebuild:
         try:
