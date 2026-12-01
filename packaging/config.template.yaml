@@ -223,6 +223,23 @@ tq_trade:
   unclaimed_retry_max: 1
   client_path: ''
   price_mode: my
+  # 涨跌停「兜底幅度」表（2026-12-01）：主路径用行情直给的当日涨停价/跌停价
+  # （TQ ZTPrice/DTPrice），只在行情缺字段/未滚动到今日时才用本表按板块兜底，
+  # 事件里会标注「使用了兜底幅度」。ST 幅度随板块与监管调整，需要兜底时显式
+  # 加 st_main/st_chinext/st_star/st_bse；不配置＝不猜（不报单并落事件）。
+  price_limit_fallback_ratios:
+    main: 0.10
+    chinext: 0.20
+    star: 0.20
+    bse: 0.30
+  # 连续竞价「有效申报价格范围」（价格笼子，2026-12-01）：09:25 之后限价申报
+  # 买价 ≤ 基准×(1+比例)、卖价 ≥ 基准×(1−比例)；基准取对手一档（买→卖一、
+  # 卖→买一），无对手价用最新成交价；集合竞价（09:15–09:25）不套笼子。
+  # 按板块可改；未配置的板块（含 ETF/转债/北交所）不套笼子（保持旧行为）。
+  price_cage_ratios:
+    main: 0.02
+    chinext: 0.02
+    star: 0.02
   # 新建实盘会话未显式选引擎时的默认交易引擎
   default_engine: tdx
   # 次日盘前（集合竞价）执行日线级信号单
@@ -329,6 +346,16 @@ selection_wide_build:
   - '16:15'
   - '16:45'
   daily_start: '2023-12-01'
+  # 估值/市值（PE、PB、总市值、流通市值、行情日期）是当日快照，默认每日刷新；
+  # 关闭后退化为「只补新票」，PE/PB 会停在首次构建日。
+  refresh_profiles_daily: true
+  # 财报增量刷新：按法定披露期限（年报/一季报 4-30、半年报 8-31、三季报 10-31）
+  # 判断库里报告期是否落后，落后才重拉，失败下次自动重试。
+  # fin_refresh_weekdays 只在定时调度触发时生效（0=周一），手工/接口触发一律刷新。
+  fin_refresh_enabled: true
+  fin_refresh_weekdays:
+  - 0
+  - 3
 
 # 缠论 v1.2 独立线（纪律数值唯一出口在 vendored FROZEN_V12，不在此处）
 chan:
@@ -351,6 +378,21 @@ chan:
   require_manual_approval: true
   auto_trade_enabled: false          # 自动交易开关（默认关；开启后调度器 draft 单自动批准+执行，纪律闸/时段/互斥仍生效）
   wyckoff_window: 5                  # 威科夫背景验证窗口（交易日，与回测同口径；1=严格同 bar）
+  # 三步法闸阈值（2026-12-01 参数化；默认值＝vendored 手册定义，改即改选股口径）
+  # 调高＝更严、出池更少；调低＝放水。回测（backtest.wyckoff_min / ma_min）须同步同参，
+  # 否则实盘出池与回测不可复现。
+  three_step:
+    wyckoff_min_score: 2             # 威科夫四要素（Spring/二次测试/努力无结果/SOS）计分下限
+    ma_min_score: 5                  # 8 条斐波那契均线站上条数下限（可操作）
+  # 30 分钟量能「影子统计」（2026-12-01）：只留档、绝不参与判定，不改出池/下单结果。
+  # 判定时另算一份「若加 30 分钟量能条件是否通过」，与 stale/底分型/金叉并列记录。
+  #   min_ratio     ：确认根量比（成交量 ÷ VOL5，含自身）下限。默认 1.0＝对齐日线端
+  #                   holdings.check_hold 的「上涨放量（量比≥1.0）」口径
+  #   require_up_bar：确认根须为阳线（收盘 ≥ 前收），默认 true
+  intraday_volume_shadow:
+    enabled: true
+    min_ratio: 1.0
+    require_up_bar: true
   holdings_closed_bar_only: true     # 止盈/止损判定价口径：true=只用已闭合 30 分钟根/日线（成型根只告警不执行，回测可复现）；false=旧行为（含成型根）
   # 回测成交口径（与实盘三步法时序对齐）：T 日盘后出池 → T+1 14:00–14:30 的 30 分钟根
   # 收线确认 → 14:31–14:50 的 1 分钟 VWAP 成交。minute_root 留空 = tdx_path/vipdoc。
