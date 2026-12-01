@@ -1617,6 +1617,33 @@ def session_decisions(session_id: int, ack_status: Optional[str] = None,
     return ok(data)
 
 
+@router.get("/sessions/{session_id}/daily-risk-judgements")
+def session_daily_risk_judgements(session_id: int,
+                                  start: Optional[str] = None,
+                                  end: Optional[str] = None,
+                                  days: int = 10,
+                                  db: Session = Depends(get_db)):
+    """日线风控两段式裁定（15:05 预判 / 16:00 终审）只读视图。
+
+    每行回填执行结果：ordered（已生成卖单）/ scope_skip（未授权代卖·仅记录）/
+    not_triggered / preliminary / pending；warnings 只给未授权跳过，供预警列表用。
+    """
+    if days < 1 or days > 120:
+        return err(400, "days 需在 1..120")
+    try:
+        end_date = date.fromisoformat(end) if end else date.today()
+        start_date = (date.fromisoformat(start) if start
+                      else end_date - timedelta(days=days - 1))
+    except ValueError:
+        return err(400, "start/end 需为 YYYY-MM-DD")
+    if start_date > end_date:
+        return err(400, "start 不能晚于 end")
+    data = svc.daily_risk_judgements(db, session_id, start=start_date, end=end_date)
+    if data is None:
+        return err(404, "资源不存在")
+    return ok(data)
+
+
 @router.get("/decision-events")
 def search_decision_events(session_id: Optional[int] = None,
                            gate: Optional[str] = None,

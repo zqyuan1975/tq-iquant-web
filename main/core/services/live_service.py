@@ -54,6 +54,7 @@ from core.models import (
     LivePortfolioDaily,
     LiveGateSnapshot,
     LivePositionPeak,
+    LiveDailyRiskJudgement,
     LiveSessionPendingChange,
     LiveGlobalSwitch,
     IncrementalBacktestCheckpoint, BacktestRecord, BacktestDailySnapshot,
@@ -8490,6 +8491,212 @@ def session_decisions(db: Session, session_id: int,
         "summary": summarize_decisions(rows),
         "ack_summary": ack_summary,
         "events": [serialize_decision(d) for d in rows],
+    }
+
+
+_RISK_CONDITION_CN = {
+    "stop_loss": "固定止损",
+    "take_profit": "固定止盈",
+    "trailing_stop": "移动止损",
+}
+
+#: 委托状态 → 判定行的「执行结果」口径（成交/被撤/顺延/被拒各自可辨）。
+_ORDER_EXECUTION = {
+    "filled": "filled",
+    "partial": "partial",
+    "deferred": "deferred",
+    "blocked_window": "deferred",
+    "canceled": "canceled",
+    "rejected": "rejected",
+    "failed": "rejected",
+    "submitted": "submitted",
+}
+
+
+def _risk_trigger_pct(condition: str, close: Optional[float],
+                      avg_cost: Optional[float],
+                      highest: Optional[float]) -> Optional[float]:
+    """按触发条件给出「离阈值还差多少」的百分比（正数=已越阈）。"""
+    try:
+        if condition == "stop_loss" and avg_cost:
+            return (float(avg_cost) - float(close)) / float(avg_cost) * 100.0
+        if condition == "take_profit" and avg_cost:
+            return (float(close) - float(avg_cost)) / float(avg_cost) * 100.0
+        if condition == "trailing_stop" and highest:
+            return (float(highest) - float(close)) / float(highest) * 100.0
+    except (TypeError, ValueError, ZeroDivisionError):
+        return None
+    return None
+
+
+def daily_risk_judgements(db: Session, session_id: int,
+                          start: Optional[date] = None,
+                          end: Optional[date] = None) -> Optional[dict]:
+    """日线风控两段式裁定（15:05 预判 / 16:00 终审）的只读视图。
+
+    每行 = 某交易日、某组合策略某只持仓的风控判定快照，并回填「这一步到底执行了
+    没有」：
+
+    - ``state``：``preliminary``（15:05 预判触发）/ ``final``（16:00 终审触发）/
+      ``not_triggered``（未触发）三态；
+    - ``execution``：``filled`` / ``partial`` / ``submitted`` / ``deferred``
+      （顺延）/ ``canceled``（被撤）/ ``rejected``（被拒）/ ``scope_skip``
+      （未授权代卖·仅记录）/ ``no_order`` / ``not_triggered`` / ``preliminary``；
+      其中 ``scope_skip`` = 卖出数量被 ``live_sell_scope=platform_only`` 夹到 0
+      （平台仓=0 且该标的未授权代卖），**只记录不下单**。
+
+    纯读：不改风控/下单语义，不新增表。session 不存在返回 None。
+    """
+    if not db.query(LiveSession.id).filter(LiveSession.id == session_id).first():
+        return None
+    end = end or date.today()
+    start = start or (end - timedelta(days=9))
+    if start > end:
+        start, end = end, start
+    rows = (
+        db.query(LiveDailyRiskJudgement)
+        .filter(
+            LiveDailyRiskJudgement.live_session_id == session_id,
+            LiveDailyRiskJudgement.trade_date >= start,
+            LiveDailyRiskJudgement.trade_date <= end,
+        )
+        .order_by(LiveDailyRiskJudgement.trade_date.desc(),
+                  LiveDailyRiskJudgement.stock_code,
+                  LiveDailyRiskJudgement.phase)
+        .all()
+    )
+    empty = {
+        "start": start.isoformat(), "end": end.isoformat(),
+        "items": [], "warnings": [],
+        "summary": {"triggered": 0, "unauthorized": 0, "ordered": 0},
+    }
+    if not rows:
+        return empty
+    codes = {r.stock_code for r in rows}
+    lo = datetime.combine(start, datetime.min.time())
+    hi = datetime.combine(end + timedelta(days=1), datetime.min.time())
+    orders = (
+        db.query(LiveOrder)
+        .filter(
+            LiveOrder.live_session_id == session_id,
+            func.lower(LiveOrder.trade_type) == "sell",
+            LiveOrder.stock_code.in_(codes),
+            LiveOrder.bar_time >= lo,
+            LiveOrder.bar_time < hi,
+        )
+        .order_by(LiveOrder.id)
+        .all()
+    )
+    skips = (
+        db.query(LiveDecisionEvent)
+        .filter(
+            LiveDecisionEvent.live_session_id == session_id,
+            LiveDecisionEvent.gate == "sell_scope",
+            LiveDecisionEvent.action == "skip",
+            LiveDecisionEvent.stock_code.in_(codes),
+            LiveDecisionEvent.bar_time >= lo,
+            LiveDecisionEvent.bar_time < hi,
+        )
+        .order_by(LiveDecisionEvent.id)
+        .all()
+    )
+    order_by_key: dict = {}
+    for o in orders:
+        order_by_key.setdefault((o.bar_time.date() if o.bar_time else None,
+                                 o.stock_code), o)
+    skip_by_key: dict = {}
+    for s in skips:
+        skip_by_key.setdefault((s.bar_time.date() if s.bar_time else None,
+                                s.stock_code), s)
+
+    items = []
+    summary = {"triggered": 0, "unauthorized": 0, "ordered": 0}
+    for r in rows:
+        close = float(r.close_price) if r.close_price is not None else None
+        avg = float(r.avg_cost) if r.avg_cost is not None else None
+        highest = float(r.highest_price) if r.highest_price is not None else None
+        threshold = float(r.threshold) if r.threshold is not None else None
+        order = order_by_key.get((r.trade_date, r.stock_code))
+        skip = skip_by_key.get((r.trade_date, r.stock_code))
+        state = ("not_triggered" if not r.triggered
+                 else ("final" if r.phase == "final" else "preliminary"))
+        if not r.triggered:
+            execution = "not_triggered"
+        elif skip is not None:
+            execution = "scope_skip"
+        elif order is not None:
+            execution = _ORDER_EXECUTION.get(str(order.status or "").lower(),
+                                             "submitted")
+        elif r.phase == "preliminary":
+            execution = "preliminary"
+        else:
+            execution = "no_order"
+        unauthorized = execution == "scope_skip"
+        # 汇总按 16:00 终审口径（预判只留档、不可执行，不重复计数）
+        if r.phase == "final":
+            if r.triggered:
+                summary["triggered"] += 1
+            if unauthorized:
+                summary["unauthorized"] += 1
+            if execution in ("filled", "partial", "submitted", "deferred",
+                             "canceled", "rejected"):
+                summary["ordered"] += 1
+        note = order_status_note(order) if order is not None else None
+        items.append({
+            "id": r.id,
+            "trade_date": r.trade_date.isoformat(),
+            "stock_code": r.stock_code,
+            "strategy_id": r.strategy_id,
+            "phase": r.phase,
+            "state": state,
+            "triggered": bool(r.triggered),
+            "condition": r.condition or "",
+            "condition_cn": _RISK_CONDITION_CN.get(r.condition or "", r.condition or "—"),
+            "close_price": close,
+            "avg_cost": avg,
+            "highest_price": highest,
+            "threshold": threshold,
+            "trigger_pct": _risk_trigger_pct(r.condition or "", close, avg, highest),
+            "execution": execution,
+            "unauthorized": unauthorized,
+            "skip_reason": (skip.message if skip is not None else None),
+            "order": ({
+                "id": order.id,
+                "status": order.status,
+                "status_note": (note or {}).get("text") if note else None,
+                "error_message": strip_status_markers(order.error_message)[0] or None,
+                "quantity": int(order.quantity or 0),
+                "filled_quantity": int(order.filled_quantity or 0),
+                "price": float(order.price) if order.price is not None else None,
+                "filled_price": (float(order.filled_price)
+                                 if order.filled_price is not None else None),
+            } if order is not None else None),
+        })
+    # 预警清单：同票同日同条件只出一条（预判+终审两行不重复刷屏）
+    warnings = []
+    seen = set()
+    for it in items:
+        if not it["unauthorized"]:
+            continue
+        key = (it["trade_date"], it["stock_code"], it["condition"])
+        if key in seen:
+            continue
+        seen.add(key)
+        warnings.append({
+            "trade_date": it["trade_date"],
+            "stock_code": it["stock_code"],
+            "condition": it["condition"],
+            "condition_cn": it["condition_cn"],
+            "close_price": it["close_price"],
+            "avg_cost": it["avg_cost"],
+            "highest_price": it["highest_price"],
+            "threshold": it["threshold"],
+            "trigger_pct": it["trigger_pct"],
+            "reason": it["skip_reason"],
+        })
+    return {
+        "start": start.isoformat(), "end": end.isoformat(),
+        "items": items, "warnings": warnings, "summary": summary,
     }
 
 

@@ -17,6 +17,7 @@ import {
 } from '../utils/liveWorkbench'
 import {
   getLiveOrders, getLiveTrades, getLivePositions, getLiveDecisions, getLiveSignals, getPortfolios,
+  getDailyRiskJudgements, type DailyRiskJudgementData,
   getLivePositionScopes, setLivePositionScope,
   adjustLivePosition, getLiveReconciliationDiffs, resolveLiveReconciliationDiff,
   getEmergencyState, pauseAllSessions, resumeAllSessions, type EmergencyState,
@@ -652,6 +653,100 @@ const decisionRowsView = computed(() => (decOnlyDeferred.value
   ? filteredDecisions.value.filter((d) => d.gate === 'signal_bar_date' && d.action === 'defer')
   : filteredDecisions.value))
 
+// ---- 风控判定（日线两段式 15:05 预判 / 16:00 终审）----
+// 未授权代卖（live_sell_scope=platform_only 且平台仓=0）只会落一行 sell_scope/skip
+// 事件，页面原本看不见 → 这里把判定行与「只记录不下单」显性化，并单列预警。
+const riskJudgements = ref<DailyRiskJudgementData | null>(null)
+const riskJudgementsLoading = ref(false)
+const riskJudgementsError = ref('')
+/** 预判阶段本身不产单，默认折叠，勾选后展开。 */
+const riskShowPreliminary = ref(false)
+const RISK_DAYS_OPTIONS = [3, 5, 10, 30]
+const riskDays = ref(10)
+/** 单日翻历史（YYYY-MM-DD）；空 = 走「最近 N 天」区间。 */
+const riskDate = ref('')
+const RISK_RESULT_OPTIONS = [
+  { value: '', label: '全部结果' },
+  { value: 'filled', label: '已成交' },
+  { value: 'partial', label: '部分成交' },
+  { value: 'submitted', label: '已报未成' },
+  { value: 'deferred', label: '顺延（等 T+1）' },
+  { value: 'canceled', label: '被撤' },
+  { value: 'rejected', label: '被拒' },
+  { value: 'scope_skip', label: '未授权代卖·仅记录' },
+  { value: 'no_order', label: '已触发·当日无单' },
+  { value: 'not_triggered', label: '未触发' },
+]
+const riskResult = ref('')
+const riskJudgementRows = computed(() => {
+  const items = riskJudgements.value?.items ?? []
+  return items.filter((it) => (
+    (riskShowPreliminary.value || it.phase === 'final')
+    && (!riskResult.value || it.execution === riskResult.value)))
+})
+const riskWarnings = computed(() => riskJudgements.value?.warnings ?? [])
+
+const RISK_EXECUTION_LABEL: Record<string, string> = {
+  filled: '已成交',
+  partial: '部分成交',
+  submitted: '已报未成',
+  deferred: '顺延（等 T+1）',
+  canceled: '被撤',
+  rejected: '被拒',
+  scope_skip: '未授权代卖·仅记录',
+  no_order: '已触发·当日无单',
+  not_triggered: '未触发',
+  preliminary: '预判（不产单）',
+}
+
+async function loadRiskJudgements(id: number | null = activeSessionId) {
+  if (id === null) {
+    riskJudgements.value = null
+    return
+  }
+  riskJudgementsLoading.value = true
+  riskJudgementsError.value = ''
+  try {
+    const params = riskDate.value
+      ? { start: riskDate.value, end: riskDate.value }
+      : { days: riskDays.value }
+    const data = await getDailyRiskJudgements(id, params)
+    if (activeSessionId !== id) return
+    riskJudgements.value = data
+  } catch (e: any) {
+    if (activeSessionId !== id) return
+    riskJudgements.value = null
+    riskJudgementsError.value = e?.response?.status === 404
+      ? '后端暂未提供该接口（旧进程需重启后端后生效）'
+      : '风控判定加载失败'
+  } finally {
+    if (activeSessionId === id) riskJudgementsLoading.value = false
+  }
+}
+
+watch(riskDays, () => { loadRiskJudgements() })
+watch(riskDate, () => { loadRiskJudgements() })
+
+/** 按天翻历史：以当前区间末（或今天）为锚点前后翻。 */
+function shiftRiskDate(deltaDays: number) {
+  const base = riskDate.value
+    ? new Date(`${riskDate.value}T00:00:00`)
+    : new Date()
+  base.setDate(base.getDate() + deltaDays)
+  const iso = `${base.getFullYear()}-${String(base.getMonth() + 1).padStart(2, '0')}-${String(base.getDate()).padStart(2, '0')}`
+  riskDate.value = iso
+}
+function resetRiskDate() {
+  riskDate.value = ''
+}
+
+/** 比率（0<|v|<1）转百分比；其余原样，供判定表阈值/幅度列。 */
+function fmtRiskPct(v: number | null | undefined) {
+  if (v === null || v === undefined || Number.isNaN(Number(v))) return '—'
+  const n = Number(v)
+  return `${(Math.abs(n) < 1 && n !== 0 ? n * 100 : n).toFixed(2)}%`
+}
+
 async function reloadDecisions() {
   const id = activeSessionId
   if (id === null) return
@@ -664,6 +759,8 @@ async function reloadDecisions() {
       ? { open: dec.ack_summary.open, acked: dec.ack_summary.acked,
           archived: dec.ack_summary.archived || 0 }
       : { open: 0, acked: 0, archived: 0 }
+    // 判定行与事件同一刷新入口：未授权代卖的执行结果要跟事件表同步
+    await loadRiskJudgements(id)
   } finally {
     decisionsLoading.value = false
   }
@@ -1022,6 +1119,8 @@ async function loadHistory(id: number) {
     loadPreOpenStats(id)
     // 按标的授权代卖清单（旧后端/未迁移 → 静默为空 = 全部按未授权展示）
     loadPositionScopes(id)
+    // 风控判定（只读）：未授权代卖的「只记录」行在此显性化（旧后端 → 静默提示）
+    loadRiskJudgements(id)
     // 账户全貌快照 + 交易日历来源/退化状态（同一详情请求，采集于 deals 节拍）——失败静默（辅助卡）
     try {
       getLiveSession(id).then(d => {
@@ -2957,15 +3056,17 @@ onUnmounted(() => {
                  'minute-source-warn': minuteSourceWarn }"
        data-test="minute-source-banner">
     <div>
-      <strong>盘中数据轮询，请确认已启用数据下载工具</strong>
+      <strong>盘中分钟数据轮询（自有库 → 快照 → 通达信本地）</strong>
       <div class="minute-source-body">
         <template v-if="!minuteSource?.enabled">
-          当前为默认快照合成：1m 由行情快照合成，5m/15m/30m/1h 由 1m 聚合，与回测原生 K 线不等价。
-          如需与回测同源，在 config.yaml 设置 <code>live.native_minute.enabled: true</code>
-          （可选 <code>stall_timeout_seconds</code>，默认 180）并<b>重启实盘会话</b>生效。
-          开启后：1m 读本地原生 <code>.lc1</code>、5m 读 <code>.lc5</code>，15m/30m/1h 走原生周期；
-          只使用已闭合 bar；判新只看 bar 标签前进；
-          原生数据超过阈值不前进会自动回落快照合成并留痕。
+          取数顺序固定为<b>自有库 → 盘快照 → 末级通达信本地</b>：自有库由内置下载器直接写
+          <code>minute_store.sqlite3</code>，<b>不需要任何外部工具</b>；快照由行情推送合成，
+          同样不依赖外部工具。只有想让「末级本地源」也有当日分钟时，才需要运行
+          「TDX数据工具.exe」把 <code>.lc1</code> 写到 <code>tdx_path</code>，并在 config.yaml
+          设置 <code>live.native_minute.enabled: true</code>（可选
+          <code>stall_timeout_seconds</code>，默认 180）后重启实盘会话；
+          此时 1m 读原生 <code>.lc1</code>、5m 读 <code>.lc5</code>，15m/30m/1h 走原生周期，
+          只使用已闭合 bar；末级源停滞只会跳过这一层，不影响自有库/快照。
         </template>
         <template v-else-if="minuteSourceStalled">
           <b>末级本地源不可用</b>：{{ minuteSourceText.noData
@@ -3811,6 +3912,133 @@ onUnmounted(() => {
 
     <!-- 决策/拦截（调参可观测性：闸门触发聚合 + 逐事件流） -->
     <div v-if="wbTab === 'decisions'" class="table-wrap">
+      <!-- 风控判定（日线两段式 15:05 预判 / 16:00 终审）：止损/止盈/移动止损触发后
+           到底执行了没有。live_sell_scope=platform_only 且平台仓=0 时不会下单，
+           只落 sell_scope/skip 事件 → 这里显性标「未授权代卖·仅记录」并单列预警。 -->
+      <div
+        data-test="risk-judgements"
+        style="border:1px solid var(--line);border-radius:8px;padding:8px 10px;margin:0 0 12px"
+      >
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span style="font-size:13px;font-weight:700">风控判定</span>
+          <button class="btn ghost" style="font-size:12px;padding:2px 8px" title="前一天" @click="shiftRiskDate(-1)">‹</button>
+          <input
+            type="date" v-model="riskDate" aria-label="风控判定日期"
+            data-test="risk-date"
+            style="font-size:12px;padding:2px 6px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink)"
+          />
+          <button class="btn ghost" style="font-size:12px;padding:2px 8px" title="后一天" @click="shiftRiskDate(1)">›</button>
+          <button v-if="riskDate" class="btn ghost" style="font-size:12px;padding:2px 8px" @click="resetRiskDate">回区间</button>
+          <select
+            v-if="!riskDate" class="field-select field-select--compact"
+            v-model.number="riskDays" aria-label="风控判定时间范围"
+          >
+            <option v-for="d in RISK_DAYS_OPTIONS" :key="d" :value="d">最近 {{ d }} 个自然日</option>
+          </select>
+          <select
+            class="field-select field-select--compact" v-model="riskResult"
+            aria-label="风控判定结果筛选" data-test="risk-result"
+          >
+            <option v-for="o in RISK_RESULT_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
+          </select>
+          <label style="font-size:12px;color:var(--ink-soft);display:flex;align-items:center;gap:4px">
+            <input type="checkbox" v-model="riskShowPreliminary" />含 15:05 预判
+          </label>
+          <button
+            class="btn ghost" style="font-size:12px;padding:2px 10px"
+            :disabled="riskJudgementsLoading" @click="loadRiskJudgements()"
+          >刷新</button>
+          <span v-if="riskJudgements" style="font-size:12px;color:var(--ink-soft)">
+            {{ riskJudgements.start }} ~ {{ riskJudgements.end }} · 终审触发 {{ riskJudgements.summary.triggered }} 行 · 已下单 {{ riskJudgements.summary.ordered }} 行<template
+              v-if="riskJudgements.summary.unauthorized > 0"
+            ><b style="color:var(--warn)"> · 未授权代卖·仅记录 {{ riskJudgements.summary.unauthorized }} 行</b></template>
+          </span>
+          <span v-if="riskJudgementsError" style="font-size:12px;color:var(--ink-faint)">{{ riskJudgementsError }}</span>
+        </div>
+
+        <!-- 预警：风控已触发但未授权代卖（只记录，不下单） -->
+        <div
+          v-if="riskWarnings.length" data-test="risk-scope-warnings"
+          style="margin-top:8px;border-left:3px solid var(--warn);padding:4px 10px"
+        >
+          <div style="font-size:12px;font-weight:700;color:var(--warn)">
+            未授权代卖·仅记录（{{ riskWarnings.length }}）：止损/止盈/移动止损已触发，但 live_sell_scope=platform_only 且平台仓=0，不下单
+          </div>
+          <ul style="margin:4px 0 0;padding-left:18px;font-size:12px">
+            <li v-for="w in riskWarnings" :key="w.trade_date + w.stock_code">
+              <b>{{ w.trade_date }}</b> · <b>{{ w.stock_code }}</b> · {{ w.condition_cn || w.condition }}
+              （幅度 {{ fmtRiskPct(w.trigger_pct) }} / 阈值 {{ fmtRiskPct(w.threshold) }}，收盘 {{ w.close_price ?? '—' }}<template
+                v-if="w.condition === 'trailing_stop'"
+              >／峰值 {{ w.highest_price ?? '—' }}</template><template v-else>／成本 {{ w.avg_cost ?? '—' }}</template>）
+              <span v-if="w.reason" style="color:var(--ink-soft)" :title="w.reason">· {{ w.reason }}</span>
+            </li>
+          </ul>
+        </div>
+
+        <table v-if="riskJudgementRows.length" data-test="risk-rows" style="margin-top:8px">
+          <thead><tr>
+            <th>交易日</th><th>代码</th><th>状态</th><th>触发条件</th><th>阈值</th>
+            <th>收盘</th><th>成本</th><th>峰值</th><th>幅度</th><th>执行结果</th><th>委托/说明</th>
+          </tr></thead>
+          <tbody>
+            <tr v-for="it in riskJudgementRows" :key="it.id" :data-execution="it.execution">
+              <td>{{ it.trade_date }}</td>
+              <td>{{ it.stock_code }}</td>
+              <td>
+                <span
+                  v-if="it.state === 'not_triggered'" class="badge badge-gray"
+                  data-test="risk-state-not-triggered"
+                >未触发</span>
+                <span
+                  v-else-if="it.state === 'preliminary'" class="badge badge-gray"
+                  title="15:05 预判：只留档，不产生可执行指令"
+                >15:05 预判</span>
+                <span
+                  v-else class="badge badge-purple"
+                  title="16:00 终审：次日集合竞价放行的唯一依据"
+                >16:00 终审</span>
+              </td>
+              <td>
+                <span v-if="it.triggered && it.condition" class="badge badge-orange">{{ it.condition_cn }}</span>
+                <span v-else style="color:var(--ink-soft);font-size:12px">—</span>
+              </td>
+              <td>{{ fmtRiskPct(it.threshold) }}</td>
+              <td>{{ it.close_price ?? '—' }}</td>
+              <td>{{ it.avg_cost ?? '—' }}</td>
+              <td>{{ it.highest_price ?? '—' }}</td>
+              <td>{{ fmtRiskPct(it.trigger_pct) }}</td>
+              <td>
+                <span
+                  v-if="it.execution === 'scope_skip'" class="badge badge-orange"
+                  data-test="risk-scope-skip"
+                  :title="it.skip_reason || '未授权代卖，只记录不下单'"
+                >未授权代卖·仅记录</span>
+                <span v-else-if="it.execution === 'filled'" class="badge badge-green">已成交</span>
+                <span v-else-if="it.execution === 'partial'" class="badge badge-green">部分成交</span>
+                <span v-else-if="it.execution === 'deferred'" class="badge badge-blue">顺延（等 T+1）</span>
+                <span v-else-if="it.execution === 'canceled'" class="badge badge-gray">被撤</span>
+                <span v-else-if="it.execution === 'rejected'" class="badge badge-red">被拒</span>
+                <span v-else-if="it.execution === 'no_order'" class="badge badge-red">已触发·当日无单</span>
+                <span v-else style="color:var(--ink-soft);font-size:12px">{{ RISK_EXECUTION_LABEL[it.execution] || it.execution }}</span>
+              </td>
+              <td style="font-size:12px;color:var(--ink-soft)">
+                <template v-if="it.order">
+                  #{{ it.order.id }} {{ it.order.status }} · {{ it.order.filled_quantity }}/{{ it.order.quantity }} 股<template
+                    v-if="it.order.filled_price"
+                  > · 成交价 {{ it.order.filled_price }}</template>
+                  <div v-if="it.order.status_note">{{ it.order.status_note }}</div>
+                  <div v-else-if="it.order.error_message" style="color:var(--red)">{{ it.order.error_message }}</div>
+                </template>
+                <template v-else>—</template>
+              </td>
+            </tr>
+          </tbody>
+        </table>
+        <p
+          v-else-if="!riskJudgementsLoading && !riskJudgementsError"
+          style="margin:6px 0 0;font-size:12px;color:var(--ink-faint)"
+        >{{ riskDate || `最近 ${riskDays} 天` }}没有符合筛选的风控判定行（判定只在 15:05 预判 / 16:00 终审两个日线轮次落库）。</p>
+      </div>
       <div style="display:flex;align-items:center;gap:8px;margin:0 0 8px">
         <span style="font-size:12px;color:var(--ink-soft)">时间范围</span>
         <select class="field-select field-select--compact" v-model="decRange" aria-label="决策时间范围">
@@ -3907,7 +4135,14 @@ onUnmounted(() => {
         <tbody>
           <tr v-for="d in decisionRowsView" :key="d.key">
             <td style="color:var(--ink-soft)">{{ d.time || '—' }}</td>
-            <td><span class="badge badge-purple">{{ gateLabel(d.gate) }}</span></td>
+            <td>
+              <span class="badge badge-purple">{{ gateLabel(d.gate) }}</span>
+              <span
+                v-if="d.gate === 'sell_scope' && d.action === 'skip'"
+                class="badge badge-orange" style="margin-left:4px"
+                title="风控已触发，但 live_sell_scope=platform_only 且平台仓=0、该标的未授权代卖 → 只记录不下单"
+              >未授权代卖·仅记录</span>
+            </td>
             <td style="color:var(--ink-soft);font-size:11px">{{ layerLabel(d.layer) }}</td>
             <td>{{ d.stock_code || '—' }}</td>
             <td>{{ d.strategy_id ? `#${d.strategy_id}` : '组合' }}</td>

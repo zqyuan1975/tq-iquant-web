@@ -79,6 +79,7 @@ vi.mock('../api', () => ({
   getLiveOrders: vi.fn(),
   getLiveTrades: vi.fn(),
   getLiveDecisions: vi.fn(),
+  getDailyRiskJudgements: vi.fn(),
   getLiveSignals: vi.fn(),
   getLiveSession: mockGetLiveSession,
   getPortfolios: vi.fn(),
@@ -111,7 +112,7 @@ class FakeEventSource {
 }
 
 import LiveSessions from '../views/LiveSessions.vue'
-import { getLiveSessions, createLiveSession, startLiveSession, stopLiveSession, getLivePositions, getLiveOrders, getLiveTrades, getLiveDecisions, getLiveSignals, getPortfolios, getLiveChannel, testLiveChannel, sendUserBlock, getFormulas, getLiveSession, getWatchdogStatus, getLiveAccountPreview, resetLiveBaseline, getLiveParamsDrift, getLiveCashFlows, createLiveCashFlow, reverseLiveCashFlow, getLiveStopAudits, generateLiveReconciliationReport, getLivePortfolioDaily, getLiveDataHealth } from '../api'
+import { getLiveSessions, createLiveSession, startLiveSession, stopLiveSession, getLivePositions, getLiveOrders, getLiveTrades, getLiveDecisions, getDailyRiskJudgements, getLiveSignals, getPortfolios, getLiveChannel, testLiveChannel, sendUserBlock, getFormulas, getLiveSession, getWatchdogStatus, getLiveAccountPreview, resetLiveBaseline, getLiveParamsDrift, getLiveCashFlows, createLiveCashFlow, reverseLiveCashFlow, getLiveStopAudits, generateLiveReconciliationReport, getLivePortfolioDaily, getLiveDataHealth } from '../api'
 import { deriveBlockCode } from '../utils/blockCode'
 
 const runningSession = { id: 7, name: '模拟盘A', mode: 'simulation', status: 'running', started_at: null, stopped_at: null, portfolio_ids: [] }
@@ -132,6 +133,10 @@ beforeEach(() => {
   ;(getLiveOrders as any).mockResolvedValue([])
   ;(getLiveTrades as any).mockResolvedValue([])
   ;(getLiveDecisions as any).mockResolvedValue({ summary: [], events: [] })
+  ;(getDailyRiskJudgements as any).mockResolvedValue({
+    start: '', end: '', items: [], warnings: [],
+    summary: { triggered: 0, unauthorized: 0, ordered: 0 },
+  })
   ;(getLiveSignals as any).mockResolvedValue({ items: [], total: 0 })
   ;(getLiveSession as any).mockResolvedValue({ account_snapshot: null, trading_calendar: null })
   ;(getWatchdogStatus as any).mockResolvedValue({ running: true, active_alarms: [] })
@@ -781,6 +786,74 @@ describe('LiveSessions.vue 工作台(B4b)', () => {
     expect(cells[6].text()).toBe('1')      // 成交 1 笔（同订单去重）
     expect(cells[7].text()).toBe('50.0%')  // 1/2
     spy.mockRestore()
+    w.unmount()
+  })
+
+  it('风控判定卡片：三态 + 执行结果 + 未授权代卖标记 + 日期/结果筛选', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([runningSession])
+    const base = {
+      strategy_id: 3, threshold: 0.05, avg_cost: 22.003, highest_price: 22.003,
+    }
+    ;(getDailyRiskJudgements as any).mockResolvedValue({
+      start: '2026-12-01', end: '2026-12-01',
+      summary: { triggered: 3, unauthorized: 1, ordered: 1 },
+      warnings: [
+        { trade_date: '2026-12-01', stock_code: '002922.SZ', condition: 'stop_loss',
+          condition_cn: '固定止损', close_price: 19.91, avg_cost: 22.003,
+          highest_price: 22.003, threshold: 0.05, trigger_pct: 9.51,
+          reason: '风控已触发但未代卖：规则=stop_loss' },
+      ],
+      items: [
+        { ...base, id: 1, trade_date: '2026-12-01', stock_code: '002922.SZ',
+          phase: 'final', state: 'final', triggered: true, condition: 'stop_loss',
+          condition_cn: '固定止损', close_price: 19.91, trigger_pct: 9.51,
+          execution: 'scope_skip', unauthorized: true,
+          skip_reason: '风控已触发但未代卖：规则=stop_loss', order: null },
+        { ...base, id: 2, trade_date: '2026-12-01', stock_code: '600000.SH',
+          phase: 'final', state: 'final', triggered: true, condition: 'trailing_stop',
+          condition_cn: '移动止损', close_price: 10, trigger_pct: 3.2,
+          execution: 'filled', unauthorized: false, skip_reason: null,
+          order: { id: 9, status: 'filled', status_note: null, error_message: null,
+                   quantity: 400, filled_quantity: 400, price: 10, filled_price: 10 } },
+        { ...base, id: 3, trade_date: '2026-12-01', stock_code: '000001.SZ',
+          phase: 'final', state: 'not_triggered', triggered: false, condition: '',
+          condition_cn: '—', close_price: 11, trigger_pct: 1.1,
+          execution: 'not_triggered', unauthorized: false, skip_reason: null, order: null },
+        { ...base, id: 4, trade_date: '2026-12-01', stock_code: '002422.SZ',
+          phase: 'preliminary', state: 'preliminary', triggered: true,
+          condition: 'trailing_stop', condition_cn: '移动止损', close_price: 44.5,
+          trigger_pct: 3.89, execution: 'preliminary', unauthorized: false,
+          skip_reason: null, order: null },
+      ],
+    })
+    const w = mount(LiveSessions)
+    await flushPromises()
+    await w.findAll('button').find((b) => b.text().includes('决策/拦截'))!.trigger('click')
+    await flushPromises()
+
+    const card = w.find('[data-test="risk-judgements"]')
+    expect(card.exists()).toBe(true)
+    // 三态：终审 / 未触发可见，15:05 预判默认折叠
+    expect(card.text()).toContain('16:00 终审')
+    expect(card.find('[data-test="risk-state-not-triggered"]').exists()).toBe(true)
+    expect(card.text()).not.toContain('002422.SZ')
+    // 三处标记一致：卡片行 + 预警清单（决策事件行另有同名标记）
+    expect(card.find('[data-test="risk-scope-skip"]').exists()).toBe(true)
+    expect(card.text()).toContain('未授权代卖·仅记录')
+    expect(w.find('[data-test="risk-scope-warnings"]').text()).toContain('002922.SZ')
+    expect(w.find('[data-test="risk-scope-warnings"]').text()).toContain('固定止损')
+    // 执行结果：成交行
+    expect(card.text()).toContain('已成交')
+
+    // 结果筛选：只看未授权代卖 → 1 行
+    await w.find('[data-test="risk-result"]').setValue('scope_skip')
+    expect(card.find('[data-test="risk-rows"]').findAll('tbody tr').length).toBe(1)
+
+    // 日期翻页 → 按 start/end 单日请求（不再用 days 区间）
+    await w.find('[data-test="risk-date"]').setValue('2026-11-28')
+    await flushPromises()
+    const last = (getDailyRiskJudgements as any).mock.calls.at(-1)
+    expect(last[1]).toEqual({ start: '2026-11-28', end: '2026-11-28' })
     w.unmount()
   })
 
@@ -3131,6 +3204,8 @@ describe('LiveSessions — 末级本地分钟源横幅（2026-12-01）', () => {
     expect(banner.text()).toContain('自有库当前只承担')
     expect(banner.text()).toContain('10%')
     expect(banner.text()).toContain('496 只')          // 实时池数，非硬编码
+    expect(banner.text()).toContain('盘中分钟数据轮询（自有库 → 快照 → 通达信本地）')
+    expect(banner.text()).not.toContain('请确认已启用数据下载工具')
     expect(banner.text()).not.toContain('已自动回落快照合成')
     w.unmount()
   })

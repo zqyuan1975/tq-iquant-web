@@ -2660,6 +2660,62 @@ export async function getLiveDecisions(
   return res.data.data
 }
 
+/** 日线风控两段式裁定行（15:05 预判 / 16:00 终审）执行结果。 */
+export interface DailyRiskJudgementItem {
+  id: number
+  trade_date: string
+  stock_code: string
+  strategy_id: number
+  phase: 'preliminary' | 'final'
+  /** preliminary（15:05 预判触发）/ final（16:00 终审触发）/ not_triggered（未触发） */
+  state: 'preliminary' | 'final' | 'not_triggered'
+  triggered: boolean
+  condition: '' | 'stop_loss' | 'take_profit' | 'trailing_stop'
+  condition_cn: string
+  close_price: number | null
+  avg_cost: number | null
+  highest_price: number | null
+  threshold: number | null
+  trigger_pct: number | null
+  /** filled/partial/submitted/deferred（顺延）/canceled（被撤）/rejected（被拒）/
+   *  scope_skip（未授权代卖·仅记录）/no_order/not_triggered/preliminary */
+  execution: 'filled' | 'partial' | 'submitted' | 'deferred' | 'canceled'
+    | 'rejected' | 'scope_skip' | 'no_order' | 'not_triggered' | 'preliminary'
+  unauthorized: boolean
+  skip_reason: string | null
+  order: {
+    id: number
+    status: string
+    status_note: string | null
+    error_message: string | null
+    quantity: number
+    filled_quantity: number
+    price: number | null
+    filled_price: number | null
+  } | null
+}
+
+export interface DailyRiskJudgementData {
+  start: string
+  end: string
+  items: DailyRiskJudgementItem[]
+  warnings: Array<Pick<DailyRiskJudgementItem,
+    'trade_date' | 'stock_code' | 'condition' | 'condition_cn' | 'close_price'
+    | 'avg_cost' | 'highest_price' | 'threshold' | 'trigger_pct'> & { reason: string | null }>
+  summary: { triggered: number; unauthorized: number; ordered: number }
+}
+
+/** 日线风控判定只读视图（未授权代卖的「只记录」行在此显性化）。
+ *  - 传 ``days``：最近 N 个自然日；
+ *  - 传 ``start``/``end``（YYYY-MM-DD）：按日期翻历史（单日翻页时两者相同）。 */
+export async function getDailyRiskJudgements(
+  sessionId: number, params: { days?: number; start?: string; end?: string } = {},
+) {
+  const res = await api.get<ApiResponse<DailyRiskJudgementData>>(
+    `/live/sessions/${sessionId}/daily-risk-judgements`, { params })
+  return res.data.data
+}
+
 /** 确认/关闭单条决策事件（幂等，可附处理备注与操作者，后端写审计）。 */
 export async function ackLiveDecision(
   sessionId: number, eventId: number, note?: string, operator?: string,
