@@ -27,6 +27,14 @@ ACTION_TRADABILITY_BLOCK = "tradability_block"
 ACTION_DEFER_NEXT_DAY = "sheet_defer_next_day"
 #: 命令单妖股/暴雷闸命中拒单（2026-12-01）：代码/判据/阈值落 detail
 ACTION_RISK_BLOCK = "risk_gate_block"
+#: 通达信弹窗填单（2026-12-01 缠论实盘）：推送待发送行 / 撤残留行 / 人工发送认领
+ACTION_POPUP_PUSH = "tdx_popup_push"
+ACTION_POPUP_CANCEL = "tdx_popup_cancel"
+ACTION_POPUP_SENT = "tdx_popup_sent"
+#: 14:50 放弃时点：在途委托未成交撤单（不留次日）
+ACTION_FILL_GIVE_UP = "fill_window_give_up"
+#: 成交价口径（2026-12-01）：基准价来源/加价档位/追价次数/放弃时点逐单落事件
+ACTION_FILL_CALIBER = "fill_caliber"
 
 TARGET_BACKTEST = "chan_backtest_run"
 TARGET_SHEET = "chan_order_sheet"

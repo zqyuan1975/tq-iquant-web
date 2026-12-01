@@ -45,6 +45,7 @@ from core.tq.utils import TDXConnectionError
 
 from .adapter import vendor_path
 from .chan_engine_runner import run_intraday
+from .chan_codes import norm_code
 
 
 def _cache_dir() -> Path:
@@ -77,7 +78,7 @@ def _suffix_of(code: str) -> str:
     s = str(code).strip()
     if "." in s:
         return s
-    c = s.zfill(6)
+    c = norm_code(s)
     if c[0] in ("6", "9") or c.startswith("68"):
         return c + ".SH"
     if c[0] in ("0", "2", "3"):
@@ -88,7 +89,7 @@ def _suffix_of(code: str) -> str:
 
 
 def _load_rows(code: str, market: str, period: str = "day") -> List[dict]:
-    path = _cache_dir() / f"{market}_{str(code).zfill(6)}_{period}.json"
+    path = _cache_dir() / f"{market}_{norm_code(code)}_{period}.json"
     if not path.is_file():
         return []
     try:
@@ -179,7 +180,7 @@ def _merge_min30_from_minutes(code: str, market: str, today: str,
             from core.services.minute_download import MinuteStore
             sec = ((load_config() or {}).get("live") or {}).get("minute_download") or {}
             store = MinuteStore(sec.get("store_path") or None)
-        bars = store.bars_between(str(code).zfill(6), "1m",
+        bars = store.bars_between(norm_code(code), "1m",
                                   f"{today} 09:30", f"{today} 15:00")
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "reason": f"分钟库读取失败: {exc}"}
@@ -221,7 +222,7 @@ def _merge_min30_from_minutes(code: str, market: str, today: str,
         "saved_at": _now_shanghai().isoformat(),
         "rows": merged,
     }
-    _write_cache_json(_cache_dir() / f"{market}_{str(code).zfill(6)}_min30.json", payload)
+    _write_cache_json(_cache_dir() / f"{market}_{norm_code(code)}_min30.json", payload)
     return {"ok": True, "added": added, "buckets": len(agg)}
 
 
@@ -284,7 +285,7 @@ def _write_cache_json(path: Path, payload: Dict[str, Any]) -> None:
 
 def _load_meta(code: str, market: str, period: str = "day") -> Dict[str, Any]:
     """读缓存文件的完整 payload（含 saved_at/settled 元信息，rows 保留）。"""
-    p = _cache_dir() / f"{market}_{str(code).zfill(6)}_{period}.json"
+    p = _cache_dir() / f"{market}_{norm_code(code)}_{period}.json"
     try:
         return json.loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -354,7 +355,7 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
     scope: List[tuple] = []          # (code, market, symbol)
     if codes:
         for c in codes:
-            scope.append((str(c).zfill(6), "A", _suffix_of(c)))
+            scope.append((norm_code(c), "A", _suffix_of(c)))
     else:
         for c in cached_codes():
             scope.append((c, "A", _suffix_of(c)))
@@ -638,7 +639,7 @@ def intraday(codes: Optional[List[str]] = None,
     ``expected_bar``（"14:30"）时要求最后一根已收线根就是它，否则逐票标
     ``stale_bar`` 不下结论（14:30 收线那一刻的判定不能用上一根顶替）。
     """
-    code_list = [str(c).strip().zfill(6) for c in (codes or []) if str(c).strip()]
+    code_list = [norm_code(c) for c in (codes or []) if str(c).strip()]
     if not code_list:
         return {"ok": False, "rows": [], "missing": [],
                 "error": "未指定 codes（当日命令单代码或候选池代码）"}
@@ -677,7 +678,7 @@ def _limit_prices(code: str, day: str, name: Optional[str] = None) -> Optional[D
         return None
     try:
         from core.engine.market_rules import limit_ratio_for
-        ratio = float(limit_ratio_for(str(code).zfill(6), name=name))
+        ratio = float(limit_ratio_for(norm_code(code), name=name))
     except Exception:  # noqa: BLE001  幅度取不到按主板 10% 估（只影响识别，不影响下单）
         ratio = 0.10
     return {"prev_close": round(prev, 3),
@@ -699,7 +700,7 @@ def tradability(code: str, day: Optional[str] = None,
     ``known=False`` = 当日数据未落库，未判定（调用方按原流程继续，由收线根
     新鲜度闸负责）；``known=True, tradable=False`` = 已确认当日不可成交。
     """
-    c6 = str(code or "").zfill(6)
+    c6 = norm_code(code or "")
     d = str(day or _now_shanghai().date().isoformat())[:10]
     bars: List[dict] = []
     try:

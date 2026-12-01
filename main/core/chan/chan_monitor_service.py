@@ -15,6 +15,7 @@ import json
 import logging
 from datetime import date, datetime
 from typing import Any, Dict, List, Optional, Tuple
+from .chan_codes import norm_code
 
 logger = logging.getLogger("core.chan.chan_monitor")
 
@@ -37,7 +38,7 @@ def _last_min30_bar(code: str) -> Optional[Dict[str, Any]]:
     """读缓存里该标的最后一根 30 分钟根（不触发 TQ）。"""
     try:
         from .chan_data_service import _load_rows
-        rows = _load_rows(str(code).zfill(6), "A", period="min30")
+        rows = _load_rows(norm_code(code), "A", period="min30")
     except Exception:  # noqa: BLE001
         return None
     if not rows:
@@ -49,7 +50,7 @@ def _last_min30_bar(code: str) -> Optional[Dict[str, Any]]:
         bar_end = datetime.strptime(f"{d} {sec[:2]}:{sec[2:4]}:00", "%Y-%m-%d %H:%M:%S")
     except (TypeError, ValueError):
         return None
-    return {"code": str(code).zfill(6), "date": d, "second": sec,
+    return {"code": norm_code(code), "date": d, "second": sec,
             "label": f"{d} {sec[:2]}:{sec[2:4]}", "close": last.get("close"),
             "bar_end": bar_end}
 
@@ -58,7 +59,7 @@ def _watched_codes(hints: List[str]) -> List[str]:
     """关注集：候选 + 持仓（去重，最多 60 只，够看新鲜度又不拖慢轮询）。"""
     out: List[str] = []
     for c in hints:
-        c6 = str(c or "").zfill(6)
+        c6 = norm_code(c or "")
         if len(c6) == 6 and c6 not in out:
             out.append(c6)
     return out[:60]
@@ -179,7 +180,8 @@ def _funnel_block(sched: Dict[str, Any], rows: List[Any],
 def _sheets_block(db, day: date, rows: List[Any]) -> Dict[str, Any]:
     from core.models import ChanOrderSheet
     all_open = (db.query(ChanOrderSheet)
-                .filter(ChanOrderSheet.status.in_(("draft", "approved", "submitted")))
+                .filter(ChanOrderSheet.status.in_(("draft", "approved",
+                                                  "pending_send", "submitted")))
                 .all())
     counts: Dict[str, int] = {}
     for r in all_open:
@@ -249,7 +251,7 @@ def _holdings_block(db, day: date) -> Dict[str, Any]:
     lines = _stop_lines()
     rows = []
     for p in positions:
-        code = str(p.get("code") or "").zfill(6)
+        code = norm_code(p.get("code") or "")
         bar = _last_min30_bar(code)
         price = float((bar or {}).get("close") or 0) or None
         stage = int(p.get("tp_stage") or 0)

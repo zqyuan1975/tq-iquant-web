@@ -14,12 +14,16 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, List
 
 from .adapter import vendor_path
+from .chan_codes import norm_code
 
 logger = logging.getLogger(__name__)
 
 #: 落盘字段（与 run_intraday 的行字段同名，复盘可直接复用）
+#: ``first_hit_bar``：any_bar 口径下「首个成立 bar」（last_bar 口径为空）——事后核对
+#: 这笔为什么入场时看它，不必重跑判据。
 _FIELDS = ("status", "entry_ok", "macd_golden_cross", "bottom_fractal",
-           "stale", "volume_shadow", "detail", "bars", "last_bar")
+           "stale", "volume_shadow", "detail", "bars", "last_bar",
+           "confirm_mode", "first_hit_bar", "hit_bars", "checked_bars")
 
 
 def _dir() -> Path:
@@ -40,7 +44,7 @@ def append(day: str, boundary: str, rows: Iterable[Dict[str, Any]]) -> int:
         store = data.setdefault("judgments", {})
         n = 0
         for r in rows or []:
-            code = str(r.get("code") or "").zfill(6)
+            code = norm_code(r.get("code") or "")
             if not code:
                 continue
             rec = {"boundary": boundary, "name": r.get("name"),

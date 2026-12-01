@@ -1,4 +1,4 @@
-﻿"""人工利空阻断名单（2026-12-01）：纯人工复核，不接任何外部数据源。
+"""人工利空阻断名单（2026-12-01）：纯人工复核，不接任何外部数据源。
 
 产品口径（与用户确认过的红线）：
   * 阻断**只禁止新建/加仓**；已持仓的止损止盈**默认继续生效**（利空时更需要保护），
@@ -20,6 +20,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from . import chan_audit
+from .chan_codes import norm_code
 
 logger = logging.getLogger("core.chan.chan_blacklist")
 
@@ -80,7 +81,7 @@ def _save(payload: Dict[str, Any]) -> None:
 
 
 def _code(code: Any) -> str:
-    return str(code or "").strip().zfill(6)
+    return norm_code(code or "")
 
 
 def _normalize_code(code: Any) -> Optional[str]:

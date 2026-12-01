@@ -1,4 +1,4 @@
-﻿"""实盘 service 层 — 业务逻辑（从 core.api.live 提取）。
+"""实盘 service 层 — 业务逻辑（从 core.api.live 提取）。
 
 与 core.services.backtest_service 同一范式：路由层仅留 HTTP 壳（参数校验 +
 守卫/调度 + 调 service + ok/err 包装），业务逻辑下沉到本模块。本模块承接：

@@ -1,4 +1,4 @@
-﻿"""持仓对账（2026-12-01）：缠论「已成交命令单聚合」 ⇄ 柜台真实持仓。
+"""持仓对账（2026-12-01）：缠论「已成交命令单聚合」 ⇄ 柜台真实持仓。
 
 两条线必须日常对齐：
   1. 缠论持仓 = ``_positions_from_filled``（只由 filled 命令单聚合，见
@@ -23,6 +23,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import chan_audit
+from .chan_codes import norm_code
 
 logger = logging.getLogger("core.chan.chan_reconcile")
 
@@ -115,14 +116,14 @@ def _diff_kind(chan_qty: int, broker_qty: int) -> Optional[str]:
 
 def _chan_positions(db, day: date) -> Dict[str, Dict[str, Any]]:
     from .chan_holdings_service import _positions_from_filled
-    return {str(p.get("code") or "").zfill(6): p
+    return {norm_code(p.get("code") or ""): p
             for p in _positions_from_filled(db, day)}
 
 
 def _broker_positions(snap: Dict[str, Any]) -> Dict[str, Dict[str, Any]]:
     out: Dict[str, Dict[str, Any]] = {}
     for row in snap.get("rows") or []:
-        code = str(row.get("code") or "").zfill(6)
+        code = norm_code(row.get("code") or "")
         if len(code) != 6:
             continue
         out[code] = {"qty": int(row.get("volume") or 0),
@@ -150,7 +151,7 @@ def _note_on_sheet(db, code: str, day: str, msg: str) -> None:
     from core.models import ChanOrderSheet
     marker = f"【对账 {day}】"
     rows = (db.query(ChanOrderSheet)
-            .filter(ChanOrderSheet.code == str(code).zfill(6))
+            .filter(ChanOrderSheet.code == norm_code(code))
             .order_by(ChanOrderSheet.id.desc()).limit(5).all())
     for r in rows:
         if marker in str(r.note or ""):
@@ -324,7 +325,7 @@ def status() -> Dict[str, Any]:
 def _latest_price(db, code: str) -> float:
     from core.models import ChanOrderSheet
     row = (db.query(ChanOrderSheet)
-           .filter(ChanOrderSheet.code == str(code).zfill(6))
+           .filter(ChanOrderSheet.code == norm_code(code))
            .filter(ChanOrderSheet.filled_price.isnot(None))
            .order_by(ChanOrderSheet.id.desc()).first())
     try:
@@ -342,7 +343,7 @@ def apply_broker_truth(db, code: str, operator: str, reason: str,
     做法：写一张 ``status=filled`` 的调整命令单（source=对账人工修正），让
     ``_positions_from_filled`` 的聚合结果与柜台对齐；**绝不下真实委托**。
     """
-    code6 = str(code or "").strip().zfill(6)
+    code6 = norm_code(code or "")
     if len(code6) != 6:
         return {"ok": False, "error": "股票代码必须是 6 位"}
     if not str(operator or "").strip():

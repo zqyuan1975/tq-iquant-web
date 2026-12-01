@@ -18,6 +18,7 @@ from typing import Any, Dict, List, Optional
 
 from .chan_engine_runner import run_holdings
 from .adapter import D
+from .chan_codes import norm_code
 
 logger = logging.getLogger("core.chan.holdings")
 
@@ -35,7 +36,7 @@ def _forming_alert_is_new(day: date, code: str, level: str) -> bool:
     key = str(day)
     if _forming_seen_day != key:
         _forming_seen_day, _forming_seen = key, set()
-    sig = f"{str(code).zfill(6)}|{level}"
+    sig = f"{norm_code(code)}|{level}"
     if sig in _forming_seen:
         return False
     _forming_seen.add(sig)
@@ -78,7 +79,7 @@ def _load_stop_lines() -> Dict[str, Dict[str, float]]:
         except (TypeError, ValueError, AttributeError):
             continue
         if line > 0:
-            out[str(code).zfill(6)] = {"stop_line": line, "entry_price": entry}
+            out[norm_code(code)] = {"stop_line": line, "entry_price": entry}
     return out
 
 
@@ -96,7 +97,7 @@ def _persist_stop_lines(rows: List[Dict[str, Any]],
         if pruned != current:
             current, changed = pruned, True
     for row in rows or []:
-        code = str(row.get("code") or "").zfill(6)
+        code = norm_code(row.get("code") or "")
         try:
             line = float(row.get("stop_line") or 0)
             entry = float(row.get("entry_price") or 0)
@@ -136,7 +137,7 @@ def run_holdings_stateful(positions: List[Dict[str, Any]],
     归属：同一代码清仓后重新建仓（均价不同）时旧线作废，不会误触发。
     """
     def _code_of(pos: Dict[str, Any]) -> str:
-        return str(pos.get("code") or "").zfill(6)
+        return norm_code(pos.get("code") or "")
 
     tail = [p for p in (positions or []) if int(p.get("tp_stage") or 0) >= 2]
     if tail:
@@ -153,7 +154,7 @@ def run_holdings_stateful(positions: List[Dict[str, Any]],
     if tail:
         codes = {_code_of(p) for p in tail}
         _persist_stop_lines([r for r in (result.get("rows") or [])
-                             if str(r.get("code") or "").zfill(6) in codes],
+                             if norm_code(r.get("code") or "") in codes],
                             keep=codes)
     return result
 
@@ -216,7 +217,7 @@ def _positions_from_filled(db, asof: date) -> List[Dict[str, Any]]:
             .order_by(ChanOrderSheet.trade_date, ChanOrderSheet.id).all())
     by_code: Dict[str, Dict[str, Any]] = {}
     for r in rows:
-        code = str(r.code).zfill(6)
+        code = norm_code(r.code)
         snap = json.loads(r.snapshot) if r.snapshot else {}
         comp = snap.get("discipline_computed") or {}
         qty = int(r.filled_qty or 0)
@@ -284,7 +285,7 @@ def _pending_tp_sheet(db, code: str, signal_name: str):
     """
     from core.models import ChanOrderSheet
     return (db.query(ChanOrderSheet)
-            .filter(ChanOrderSheet.code == str(code).zfill(6))
+            .filter(ChanOrderSheet.code == norm_code(code))
             .filter(ChanOrderSheet.signal_name == signal_name)
             .filter(ChanOrderSheet.signal_type.in_(("REDUCE", "CLOSE")))
             .filter(ChanOrderSheet.status.in_(("draft", "approved", "submitted")))
@@ -334,7 +335,7 @@ def auto_take_profit_sheets(db, asof: Optional[str] = None,
     now_str = now_iso or now_shanghai().isoformat()
     created, skipped, forming_alerts = [], [], []
     for row in rows:
-        code = str(row.get("code") or "").zfill(6)
+        code = norm_code(row.get("code") or "")
         signal = str(row.get("signal") or "")
         action = str(row.get("action") or "")
         net = int(row.get("quantity") or 0)
@@ -413,7 +414,7 @@ def auto_take_profit_sheets(db, asof: Optional[str] = None,
                         "quantity": qty, "status": sheet["status"]})
     return {"ok": True, "asof": str(day), "checked": len(rows),
             "created": created, "skipped": skipped,
-            "stale": [str(r.get("code") or "").zfill(6) for r in rows if r.get("stale")],
+            "stale": [norm_code(r.get("code") or "") for r in rows if r.get("stale")],
             "forming_alerts": forming_alerts}
 
 
@@ -466,7 +467,7 @@ def daily_curve(db, days: int = 60) -> Dict[str, Any]:
     out: List[Dict[str, Any]] = []
     for day in sorted(by_day)[-max(1, int(days or 60)):]:
         for r in by_day[day]:
-            code = str(r.code).zfill(6)
+            code = norm_code(r.code)
             qty = int(r.filled_qty or 0)
             if str(r.signal_type or "").upper() in ("OPEN", "ADD"):
                 net[code] = net.get(code, 0) + qty
