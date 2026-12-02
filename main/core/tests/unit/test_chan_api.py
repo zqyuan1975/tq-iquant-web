@@ -758,3 +758,24 @@ def test_delete_and_hide_api_envelope(chan_db):
     finally:
         app.dependency_overrides.pop(chan_db_dep, None)
 
+
+def test_review_hint_only_for_stale_archive(monkeypatch):
+    """归档已被重算覆盖时不再拼「仍为原归档内容」提示（2026-12-02 就地重算）。
+
+    旧口径归档仍要提示；新口径归档必须原样返回，否则页面顶部会把修前的
+    旧笔/中枢数字重新贴回来。
+    """
+    from core.chan import chan_recalc_service as recalc
+    monkeypatch.setattr(recalc, "info", lambda day: {
+        "date": "20261201", "url": "/api/chan/review/recalc?date=20261201",
+        "original_summary": "向上笔（3610→3585）；中枢[4068-4113]",
+        "recalc_summary": "向下笔（3702→3455，截至2026-11-26）；中枢[3574-3702]",
+        "original_bi": "向上笔（3610→3585）",
+        "original_zhongshu": "[4068-4113]",
+        "anomalies": [],
+    })
+    stale = "**缠论视角：** 日线最近一笔为向上笔（3610→3585）；最近中枢[4068-4113]；MACD无背离"
+    assert recalc.prepend_hint(stale, "20261201") != stale
+    fixed = "**缠论视角：** 日线最近一笔为向下笔（3702→3455，截至2026-11-26）；最近中枢[3574-3702]（2026-09-01~2026-11-26，现价位于中枢内）"
+    assert recalc.prepend_hint(fixed, "20261201") == fixed
+

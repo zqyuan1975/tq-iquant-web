@@ -57,6 +57,9 @@ def info(day: str) -> Optional[Dict[str, Any]]:
         "engine": meta.get("engine") or {},
         "original_summary": meta.get("original_summary"),
         "recalc_summary": meta.get("recalc_summary"),
+        # 修前片段：接口层据此判断归档是否仍是旧口径（见 prepend_hint）
+        "original_bi": meta.get("original_bi"),
+        "original_zhongshu": meta.get("original_zhongshu"),
         "anomalies": meta.get("anomalies") or [],
     }
 
@@ -75,9 +78,21 @@ def read(day: str) -> Optional[str]:
 
 
 def prepend_hint(markdown: str, day: str) -> str:
-    """在**接口返回的 markdown** 前加一行提示，不改归档文件。"""
+    """在**接口返回的 markdown** 前加一行提示，不改归档文件。
+
+    归档已被重算覆盖时（修前摘要已不在正文里）不再提示：否则页面会把已修正
+    的报告继续标成「本页仍为原归档内容」，并把修前的旧笔/中枢数字重新贴回顶部
+    （2026-12-02 就地重算归档后）。
+    """
     meta = info(day)
     if not meta or not markdown:
+        return markdown
+    # 用修前的笔/中枢片段判断归档是否仍是旧口径（报告正文写的是「最近中枢」，
+    # 比 original_summary 的「；中枢」多两个字，不能直接整串匹配）
+    stale_marks = [str(meta.get(k) or "").strip()
+                   for k in ("original_bi", "original_zhongshu")]
+    stale_marks = [m for m in stale_marks if m]
+    if stale_marks and not any(m in markdown for m in stale_marks):
         return markdown
     lines = [
         "> ♻️ **中枢口径已修正**（建笔方向校验）：本页仍为原归档内容，"
