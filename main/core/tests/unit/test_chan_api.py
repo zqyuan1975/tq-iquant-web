@@ -215,16 +215,23 @@ def test_signals_endpoint_no_core_package_collision():
         from core.chan import chan_caliber_service as caliber
         pool = caliber.last_run(dates[-1]) or {}
         expected = {str(x).zfill(6) for x in (pool.get("screened_pool") or [])}
-        assert {r["code"] for r in full_rows} == expected
+        assert expected, "主线口径下当日链路留档应给出非空 screened_pool"
     else:
         # 数据下限：池里有票但当日无日线（缓存未刷新 / 次新 / 长期停牌）不返回行，
         # 但必须显式披露（excluded_no_bar），不得静默丢弃。
-        # 2026-12-01 实测：池 372 只、当日有日线 312 只 → 312 行 + 60 只被排除。
-        miss = set((full_body.get("excluded_no_bar") or {}).get("codes") or [])
-        assert miss <= set(codes)
-        assert len(full_rows) == len(codes) - len(miss), "池 - 无当日K线票 = 返回行数"
-        assert len(full_body.get("rows") or []) + len(miss) == len(codes)
         assert source in ("cache_files", "cache_files(no_market_first_pool)")
+        expected = set(codes)
+
+    # 与「当日数据覆盖度」解耦的不变式：出行 + 被排除票 == 池大小。
+    # 具体出多少行取决于当日有多少票有日线（2026-12-02 实测池 212 只全部出行；
+    # 2026-12-01 实测池 372 只、当日有日线 312 只 → 312 行 + 60 只被排除），
+    # 因此只校验「池 = 出行 ∪ 排除」，不把任何一天的覆盖度写成固定期望。
+    row_codes = [r["code"] for r in full_rows]
+    miss = set((full_body.get("excluded_no_bar") or {}).get("codes") or [])
+    assert set(row_codes) <= expected, "返回行必须全部属于本次口径的池"
+    assert len(row_codes) == len(set(row_codes)), "返回行内 code 不得重复"
+    assert miss == expected - set(row_codes), "excluded_no_bar 必须精确等于池中无当日K线票"
+    assert len(row_codes) + len(miss) == len(expected), "池 - 无当日K线票 = 返回行数"
 
 
 def _valid_gate_payload(**overrides):

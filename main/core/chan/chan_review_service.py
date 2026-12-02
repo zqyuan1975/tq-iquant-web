@@ -1221,7 +1221,10 @@ def get_signals(day: str, codes: Optional[List[str]] = None) -> Dict[str, Any]:
     if hit is not None:
         hit["cached"] = True
         hit["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
-        hit.setdefault("pool_source", pool_source)
+        # pool_source 是本次请求的口径标签，不能沿用缓存里写死的那份：
+        # 同一批 codes 可能先被 explicit 调用写入、再被不带 codes 的请求命中，
+        # 沿用旧标签会把缓存池/全市场池误报成 explicit（2026-12-02 实测）。
+        hit["pool_source"] = pool_source
         have = {str(r.get("code") or "") for r in (hit.get("rows") or [])}
         missing = [c for c in selected if c not in have]
         hit["excluded_no_bar"] = {"count": len(missing), "codes": missing}
