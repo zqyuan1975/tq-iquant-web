@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { marked } from 'marked'
 import * as echarts from 'echarts'
 import PageHeader from '../components/PageHeader.vue'
@@ -609,20 +609,50 @@ const reviewMode = ref<'' | 'realtime' | 'replay'>('')
 const caliber = ref<ChanCaliberCompare | null>(null)
 const caliberError = ref('')
 const caliberLoading = ref(false)
+// 硬超时（2026-12-02）：后端首次复算全量信号可能 1–3 分钟，前端不能无限「计算中」。
+// 成功 / 失败 / 超时三条出口都必须让状态结束并给出可见结果或明确错误。
+const CALIBER_TIMEOUT_MS = 180_000
+const CALIBER_TIMEOUT_SEC = Math.round(CALIBER_TIMEOUT_MS / 1000)
+const caliberElapsed = ref(0)
+let caliberTimer: number | null = null
+let caliberTick: number | null = null
+function clearCaliberTimers() {
+  if (caliberTimer != null) { window.clearTimeout(caliberTimer); caliberTimer = null }
+  if (caliberTick != null) { window.clearInterval(caliberTick); caliberTick = null }
+}
 async function loadCaliber() {
   if (!selectedDate.value) return
+  clearCaliberTimers()
+  const day = selectedDate.value
   caliberLoading.value = true
   caliberError.value = ''
+  caliberElapsed.value = 0
+  caliberTimer = window.setTimeout(() => {
+    if (!caliberLoading.value) return
+    caliberLoading.value = false
+    caliberError.value =
+      `对照计算超时（已等待 ${CALIBER_TIMEOUT_SEC} 秒）：` +
+      '后端仍在复算全量信号，已停止等待。稍后点「重新对照」会复用已有缓存，通常几秒内返回；' +
+      '等待期间其余区块可正常查看。'
+  }, CALIBER_TIMEOUT_MS)
+  caliberTick = window.setInterval(() => {
+    if (caliberLoading.value) caliberElapsed.value += 1
+  }, 1000)
   try {
-    caliber.value = await getChanReviewCaliber(selectedDate.value)
-    if (caliber.value?.error) caliberError.value = caliber.value.error
+    const d = await getChanReviewCaliber(selectedDate.value)
+    if (day !== selectedDate.value) return   // 切日期后旧响应丢弃
+    caliber.value = d
+    caliberError.value = d?.error || ''
   } catch (e: any) {
+    if (day !== selectedDate.value) return
     caliber.value = null
     caliberError.value = e?.response?.data?.message || e?.message || '对照候选计算失败'
   } finally {
-    caliberLoading.value = false
+    clearCaliberTimers()
+    if (day === selectedDate.value) caliberLoading.value = false
   }
 }
+onBeforeUnmount(clearCaliberTimers)
 const caliberStageText = (s: string) => ({
   liquidity: '流动性闸', risk: '妖股/暴雷闸', no_snapshot: '无选股池快照',
   three_step: '三步法闸',
@@ -1343,10 +1373,14 @@ void renderedMarkdown
           </div>
         </div>
         <div class="frame-body">
-          <div v-if="caliberLoading" class="card empty-state">
-            对照计算中…（按流动性 + 风险判据复算，约 10~30 秒）
+          <div v-if="caliberLoading" class="card empty-state" data-test="caliber-loading">
+            对照计算中…（已等待 {{ caliberElapsed }} 秒）
+            <span class="form-hint" style="display:block;margin-top:4px">
+              首次需按流动性 + 风险判据复算全量信号，可能需要 1–3 分钟；
+              超过 {{ CALIBER_TIMEOUT_SEC }} 秒会自动停止等待并给出提示。
+            </span>
           </div>
-          <div v-else-if="caliberError" class="card chan-msg chan-msg-error">{{ caliberError }}</div>
+          <div v-else-if="caliberError" class="card chan-msg chan-msg-error" data-test="caliber-error">{{ caliberError }}</div>
           <template v-else-if="caliber">
             <p class="form-hint" style="margin:0 0 8px">
               当日买点 {{ caliber.counts.buy ?? 0 }} 只｜缓存池候选

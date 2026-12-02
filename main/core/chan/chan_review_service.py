@@ -1236,7 +1236,10 @@ def get_signals(day: str, codes: Optional[List[str]] = None) -> Dict[str, Any]:
             result = run_signals(selected, asof)
             hit = {"date": day, "rows": result.get("rows") or [], "coverage": coverage(),
                    "pool_source": pool_source}
-            _write_signals_cache(key, signature, hit)
+            # 指纹用**计算结束之后**的：run_signals 会写周线/指数等缓存，用调用前的
+            # 指纹落盘会让下一次读必然不一致 → 每次打开页面都全量重算（2026-12-02
+            # 实测 394 只约 103 秒、历史日 200 秒以上，页面长期停在「对照计算中」）。
+            _write_signals_cache(key, _cache_data_signature(), hit)
     payload = dict(hit)
     payload.setdefault("pool_source", pool_source)
     # 显式数据下限：池里有票但当日无 K 线（缓存未刷新/次新/长期停牌）不静默丢弃，

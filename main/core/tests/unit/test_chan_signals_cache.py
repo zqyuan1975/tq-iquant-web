@@ -50,6 +50,34 @@ def test_get_signals_caches_by_date_codes_and_data_fingerprint(monkeypatch, tmp_
     assert third["cached"] is False and len(calls) == 3
 
 
+def test_signature_written_after_run_avoids_self_invalidation(monkeypatch, tmp_path):
+    """计算过程自己写了周线/指数缓存时，落盘指纹取「计算结束后」的。
+
+    否则下一次读必然签名不一致 → 每次打开页面都全量重算（2026-12-02 实测
+    394 只 103 秒、历史日 200 秒以上，页面长期停在「对照计算中」）。
+    """
+    from core.chan import chan_review_service as review
+    from core.chan import chan_engine_runner
+
+    sig = {"v": "before"}
+    calls = []
+
+    def _run(codes, asof):
+        calls.append(asof)
+        sig["v"] = "after"          # 模拟 run_signals 内部写缓存
+        return {"rows": [{"code": codes[0]}]}
+
+    monkeypatch.setattr(chan_engine_runner, "run_signals", _run)
+    monkeypatch.setattr(review, "coverage", lambda: {})
+    monkeypatch.setattr(review, "_signals_cache_dir", lambda: Path(tmp_path))
+    monkeypatch.setattr(review, "_cache_data_signature", lambda: sig["v"])
+
+    first = review.get_signals("20261128", codes=["000333"])
+    assert first["cached"] is False and len(calls) == 1
+    second = review.get_signals("20261128", codes=["000333"])
+    assert second["cached"] is True and len(calls) == 1
+
+
 def test_get_signals_empty_pool_short_circuits(monkeypatch):
     from core.chan import chan_review_service as review
 

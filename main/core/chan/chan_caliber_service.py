@@ -231,8 +231,13 @@ def compare(day: Optional[str] = None) -> Dict[str, Any]:
         "market_first": chain_status(d)["market_first"],
     }
     try:
-        cand = review.candidates_of(d)
+        # 顺序调整（2026-12-02）：先取一次信号明细，再把它喂给候选计算。
+        # 两者原本各自跑一遍全量信号（394 只实测 103 秒 ×2），页面「对照计算中」
+        # 因此要等 200 秒以上；复用同一份 rows 不改变任何判定口径。
         sig = review.get_signals(d)
+        _sig_rows = sig.get("rows") or []
+        cand = review.candidates_of(
+            d, signal_runner=lambda codes, day: {"rows": _sig_rows})
     except Exception as exc:  # noqa: BLE001
         payload["error"] = f"候选计算失败：{exc}"
         return payload

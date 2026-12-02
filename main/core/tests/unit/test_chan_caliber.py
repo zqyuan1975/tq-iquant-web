@@ -67,7 +67,7 @@ def test_compare_reports_both_calibers_and_diff_reasons(monkeypatch):
         {"code": "300750", "name": "宁德时代", "buy_action": "买入"},
         {"code": "601398", "name": "工商银行", "buy_action": "观望"},
     ]})
-    monkeypatch.setattr(review, "candidates_of", lambda day: {
+    monkeypatch.setattr(review, "candidates_of", lambda day, signal_runner=None: {
         "candidates": [{"code": "600000", "wyckoff_score": 3, "ma_score": 6},
                        {"code": "300750", "wyckoff_score": 2, "ma_score": 5}],
         "gate_failed": [{"code": "300750", "wyckoff_score": 1, "ma_score": 4}],
@@ -106,8 +106,8 @@ def test_compare_marks_no_snapshot_without_inference(monkeypatch):
     monkeypatch.setattr(review, "get_signals", lambda day: {"rows": [
         {"code": "002050", "buy_action": "买入"}]})
     monkeypatch.setattr(review, "candidates_of",
-                        lambda day: {"candidates": [{"code": "002050"}],
-                                     "gate_failed": []})
+                        lambda day, signal_runner=None: {"candidates": [{"code": "002050"}],
+                                                         "gate_failed": []})
     monkeypatch.setattr(caliber, "screener_rows", lambda: [])
     monkeypatch.setattr(runner, "run_caliber_screen",
                         lambda codes, rows, day, names=None: {
