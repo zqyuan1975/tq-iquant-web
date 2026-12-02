@@ -7,17 +7,19 @@
 同步基线：`main/core/tests/unit/test_vendor_sync.py` 的 `BASELINE_SHA256`。
 本轮更新文件：
 
-| 文件 | 新 SHA256（2026-12-02 第二批后） |
+| 文件 | 新 SHA256（2026-12-02 收尾后，均按 LF 归一化） |
 |---|---|
 | strategy/discipline_config.py | 76605ee246f44e3069ae52c694b2d8b903351e419272940637fc263de957b842 |
-| strategy/buy_points.py | 59fcb7a261f762c412eb2fe394878f99eb464c4de54388439048ea6e21788493 |
-| strategy/holdings.py | c817cbf4d1a3fae84ebe37022f2dd65ef2285e871a2e3b83587e19e71cea68f2 |
+| strategy/buy_points.py | f7e9c980af51a6862bea51910126b287f8a1cc17bac5dbb6fdaf17f8aee38e5f |
+| strategy/holdings.py | 5fec5ecd0851ac5da4c9c22e9f03abd73f3e4e5f1524070b93097cba0c102989 |
 | strategy/entry_gates.py（新增） | cc809aa2008740e52ed58d2fe30992f7808f6f44029926df7c936fd8a78cff08 |
-| strategy/three_step.py | 2d5dca6dfde0bdd67c4b7c365f0e202cd29aced6069e7b48e98dd697881ef7a3 |
+| strategy/three_step.py | 11917d2247597be8c2df96726defa1c965febedaffd331c2358a61995dc2e4b9 |
+| core/chan.py（2026-12-02 复盘中枢修复） | b32a993cd5d962ebfca3395e3e1303f480feaec9430e56d5368ab3d974f33983 |
 | strategy/risk.py | e5d28123f70d24bfb83faf52268446a27d03bb1e18a45e2ec09edfa07c027585 |
-| backtest/backtest_engine.py | 9b1f7698102f051147741de4d8401623f851727cbdfeb750ba039493acb5b59c |
-| reports/report_builder.py | cb428689505384a4943efc24f00aa3c1c61034fb69ecd09bf52ec0be805b68fa |
-| config.yaml | 940f174b1056582e0d2b13c3ff005baa944c2626f3db9d914873890cb2ce9330 |
+| backtest/backtest_engine.py | cb3041d823a9cec0337fb24556ba64d9b345ac2e44acb99853b846af77d3ed37 |
+| reports/report_builder.py | cb428689505384a4943efc24f00aa3c1c61034fb69ecd09bf52ec0be805b68fa（并行未提交改动中，本轮不更新） |
+| cache_guard.py | bbeb902f26c2c10946f97f002f0d50a5571f59de9275889ac4796eb890a6ea44 |
+| config.yaml（本机忽略文件，不参与哈希锚定） | 940f174b1056582e0d2b13c3ff005baa944c2626f3db9d914873890cb2ce9330 |
 
 其它指纹断言：`test_chan_scope_guard.py` 只断言 `screening.py` 里的数据下限文本
 （60/30 根），本轮未改该文件，无需同步；`test_frozen_v12_matches_config_yaml`
@@ -257,4 +259,49 @@
     并 `continue`（不静默跳过）；池内不再出现 ATR 缺失的 pending；
   - 实盘闸文案改为「ATR 无法计算（日线不足 15 根或 ATR14 缺失），禁止开新仓」。
 - 边界：ATR 正常时公式与返回值逐字不变（回归用例断言同一夹取价、仓位 >0）。
+
+## 17. core/chan.py `find_bi` + strategy/three_step.py `analyze_index_dual`（2026-12-02）
+
+复盘报告出现「日线最近一笔为向上笔（3610→3585）；最近中枢[4068-4113]」而
+上证收 3651.68。实测根因两处：
+
+- **算法（笔）**：`find_bi` 仅在「分型类型相反且间隔 ≥min_k」时建笔，未校验
+  价格方向。上证 2026-11-24 的顶分型（3585.22）低于 11-06 底分型（3610.20），
+  仍被建成「向上笔 3610→3585」；全市场 411 只缓存票在 2026-12-01 共 1676 笔
+  方向倒挂（402 只命中）。改后：向上笔终点必须 >起点、向下笔必须 <起点；
+  反向分型不成立时保留 prev，同向更极端分型替换 prev 并**延长上一笔**终点，
+  保证笔链连续（`end_idx == 下一笔 start_idx`）。
+- **标注（中枢）**：`analyze_index_dual` 直接取 `zs_list[-1]` 当「最近中枢」，
+  未标注区间日期与现价相对位置；报告又把它当成「有效跌破」防线。因上证自
+  2026-06 后长期低于该中枢，报告连续把 5 个月前的 `[4068-4113]` 当成当前防线。
+  改后：中枢文案带 `start_date~end_date` 与「现价位于中枢内/已跌破下沿/已站上
+  上沿」；现价已跌破下沿时不再把中枢上下沿放进 `key_levels`（该位是压力而非
+  跌破线），避免「上证已跌破 4068 点」这类误报。
+- 数据/截断无关：`set_asof_date` + `_apply_asof` 截断正确（12-01 回放 405 根，
+  末根 12-01；笔/中枢末日期 ≤12-01），不存在未来数据或跨日期拼接。
+- 影响：`find_bi` 是 vendored 单一事实源，改动会改变个股买点/持仓结构低点等
+  信号（2026-12-01 抽样 411 只，47 只 `chan_status` 变化）；已归档 `.md`
+  报告是静态文件不受影响，重算历史会得到修正后的笔/中枢。上线需重启后重新
+  验证信号，不在本次只读核查内执行。
+
+## 18. 基线同步判定（2026-12-02 收尾）
+
+`test_vendor_sync.py` 的 `BASELINE_SHA256` 本轮按「逐文件确认来源」更新，并把
+哈希改为 **LF 归一化**后计算（Windows CRLF 与 Linux LF 视为同一内容，避免把
+换行符误判为漂移）。
+
+| 文件 | 判定 | 来源 |
+|---|---|---|
+| core/chan.py | 更新 | 本轮修复 `find_bi` 方向校验（未提交前生成） |
+| strategy/three_step.py | 更新 | 本轮修复中枢标注与 `key_levels` |
+| strategy/buy_points.py | 更新 | 并行已完成提交 `05a2190`（strict/loose 入场档）改过；HEAD 与工作区一致 |
+| backtest/backtest_engine.py | 更新 | 同上 `05a2190`；HEAD 与工作区一致 |
+| strategy/holdings.py | 更新 | 已提交 `ffcad22`（vendored v1.2 对齐）后基线未同步；HEAD 与工作区一致 |
+| cache_guard.py | 更新 | 已提交 `0c33a84` 后基线未同步；HEAD 与工作区一致 |
+| config.yaml | 不更新，改为不参与哈希锚定 | `.gitignore` 第 75 行忽略的本机运行时配置，内容随机器变化；其 `discipline` 段仍由 `test_frozen_v12_matches_config_yaml` 校验 |
+| reports/report_builder.py | **本轮不更新** | 工作区存在并行会话未提交改动（报告判定上下文/分节），HEAD 与基线 `cb42…` 一致；待该线提交后再同步 |
+
+因此本机 `test_vendor_sync.py` 当前仅 `reports/report_builder.py` 一项漂移；
+在本次提交的干净检出中（不含该并行改动）该项应与基线一致。`LOCAL_ONLY` 中的
+`config.yaml` 只是跳过哈希锚定，不影响 `FROZEN_V12` 阈值校验。
 

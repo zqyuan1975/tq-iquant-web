@@ -41,31 +41,37 @@ CORE_FILES = [
     "config.yaml",
 ]
 
+#: 本机运行时配置（.gitignore 忽略，内容随机器/环境变化），不做哈希锚定；
+#: 其 discipline 段由 test_frozen_v12_matches_config_yaml 单独校验。
+LOCAL_ONLY = {"config.yaml"}
+
 #: 仓库内基线（2026-12-02 更新：解冻 vendored 对齐 v1.2 纪律）。
 #: 有意更新 vendor 时必须同步改这里——否则说明「改了一个、漏了另一个」。
 #: 差异逐文件记录在 docs/缠论-vendored-差异清单.md。
 BASELINE_SHA256 = {
     "strategy/discipline_config.py": "76605ee246f44e3069ae52c694b2d8b903351e419272940637fc263de957b842",
-    "strategy/buy_points.py": "59fcb7a261f762c412eb2fe394878f99eb464c4de54388439048ea6e21788493",
+    "strategy/buy_points.py": "f7e9c980af51a6862bea51910126b287f8a1cc17bac5dbb6fdaf17f8aee38e5f",
     "strategy/screening.py": "38825575a0e177f2aa9cbedded4c29fbd54742c20ab16afcdc1bdd2f3bdf37da",
-    "strategy/holdings.py": "c817cbf4d1a3fae84ebe37022f2dd65ef2285e871a2e3b83587e19e71cea68f2",
+    "strategy/holdings.py": "5fec5ecd0851ac5da4c9c22e9f03abd73f3e4e5f1524070b93097cba0c102989",
     "strategy/entry_gates.py": "cc809aa2008740e52ed58d2fe30992f7808f6f44029926df7c936fd8a78cff08",
-    "strategy/three_step.py": "2d5dca6dfde0bdd67c4b7c365f0e202cd29aced6069e7b48e98dd697881ef7a3",
+    "strategy/three_step.py": "11917d2247597be8c2df96726defa1c965febedaffd331c2358a61995dc2e4b9",
     "strategy/risk.py": "e5d28123f70d24bfb83faf52268446a27d03bb1e18a45e2ec09edfa07c027585",
     "strategy/performance.py": "b5d8e4598c3c8e9350d59403c2caa2b8d7794aeb70a35fc197991a9c88aa303c",
-    "core/chan.py": "35d0aae065e763239cb6d6904138113e85f299905bad54ee6d115aaae44c9346",
+    "core/chan.py": "b32a993cd5d962ebfca3395e3e1303f480feaec9430e56d5368ab3d974f33983",
     "core/indicators.py": "03040873018737f9d73e1f94bacb0127a0722eb186f74cb4efa944823259927f",
     "core/wyckoff.py": "1e2e428495a535e83ffcefab91422f8940b0d0b7578ca110bca8a295598d3cea",
     "data/tdx_client.py": "89b0a5757de21164b75489d2f67e6f59e82359c1a1225586bd136990e81e48aa",
-    "backtest/backtest_engine.py": "9b1f7698102f051147741de4d8401623f851727cbdfeb750ba039493acb5b59c",
+    "backtest/backtest_engine.py": "cb3041d823a9cec0337fb24556ba64d9b345ac2e44acb99853b846af77d3ed37",
     "reports/report_builder.py": "cb428689505384a4943efc24f00aa3c1c61034fb69ecd09bf52ec0be805b68fa",
-    "cache_guard.py": "cdba8d4a6f57d9909315bcd8783966d00957032cd32bdaaf41e46399e321486f",
+    "cache_guard.py": "bbeb902f26c2c10946f97f002f0d50a5571f59de9275889ac4796eb890a6ea44",
     "config.yaml": "940f174b1056582e0d2b13c3ff005baa944c2626f3db9d914873890cb2ce9330",
 }
 
 
 def _sha(p: Path) -> str:
-    return hashlib.sha256(p.read_bytes()).hexdigest()
+    # 以 LF 归一化后取哈希：Windows 工作区 CRLF / Linux LF 属同一内容，
+    # 不应被误判为 vendored 漂移（2026-12-02 基线同步时发现）。
+    return hashlib.sha256(p.read_bytes().replace(b"\r\n", b"\n")).hexdigest()
 
 
 def test_vendor_exists():
@@ -78,7 +84,8 @@ def test_vendor_copy_matches_repo_baseline():
     missing = [rel for rel in CORE_FILES if not (VENDOR / rel).is_file()]
     assert not missing, f"vendored 副本缺文件：{'、'.join(missing)}"
     drifted = [rel for rel in CORE_FILES
-               if _sha(VENDOR / rel) != BASELINE_SHA256[rel]]
+               if rel not in LOCAL_ONLY
+               and _sha(VENDOR / rel) != BASELINE_SHA256[rel]]
     assert not drifted, (
         "vendored 副本与仓库内基线不一致（改一漏一？）："
         f"{'、'.join(drifted)}；如属有意更新，请同步更新 BASELINE_SHA256")
