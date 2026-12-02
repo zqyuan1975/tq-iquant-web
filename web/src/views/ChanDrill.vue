@@ -354,13 +354,18 @@ async function runAuto() {
               <b>{{ profile.in_flight.count }} 张单仍按旧口径</b>：这些草稿 / 已批准单继续按建单时
               的档位走完，切换不影响它们。
             </div>
+            <div v-else-if="profile?.in_flight?.known === false" class="drill-callout">
+              <b>在途单口径未能统计：</b>{{ profile.in_flight.reason || '读取失败' }}。
+              这不代表没有在途单；切换前请先在实盘页核对草稿 / 已批准单。
+            </div>
             <div v-if="profile?.note" class="drill-callout">
               <b>宽松档不是「关掉风控」：</b>{{ profile.note }}
             </div>
             <p class="drill-footnote">
               两档共用的数值口径不变：单日最多新开 2 只、同时最多持有 6 只、四档仓位、
-              单笔风险 ≤0.6%、月回撤 5% 触发暂停/清仓；严格档另外要求第一目标 ≥1.5R
-              （③档 ≥2.0R）才建仓（宽松档不拦，但目标位与实际 R 仍照常计算留档）。
+              单笔风险 ≤0.6%、月回撤 5% 触发暂停/清仓；严格档另外要求结构目标位——
+              第一目标 ≥1.5R（③档 ≥2.0R）且第二目标 ≥2.5R 才建仓
+              （宽松档不拦，但目标位与实际 R 仍照常计算留档）。
             </p>
             <p v-if="profile?.hold?.length" class="drill-footnote">
               当前两个减半开关：{{ profile.hold.map(h => `${h.label}：${h.enabled ? '开' : '关'}${h.explicit ? '（单独设置）' : '（跟随档位）'}`).join('；') }}
@@ -759,6 +764,11 @@ async function runAuto() {
                 仓位来源：缠论纪律闸（组合级仓位与风险约束）；
                 行情来自 {{ data.sizing.day }} 的 30 分钟与日线缓存。
               </p>
+              <div class="drill-callout">
+                <b>演练输入说明：</b>本次演示把月度回撤按 0、无历史成交与在途持仓计入，
+                因此组合级闸（月回撤暂停/清仓、持仓只数上限、当日新开频率）不参与本次演示；
+                真实建单会按当日净值曲线与真实持仓逐项复核。
+              </div>
               <p class="drill-footnote">
                 止损结构位：{{ data.sizing.struct_stop_source }}；本次结构位 {{ fmtNum(data.sizing.struct_stop) }}，
                 ATR14 {{ fmtNum(data.sizing.atr, 3) }}，最终由缠论纪律闸夹取为 {{ fmtNum(data.sizing.computed?.clipped_stop) }}。
