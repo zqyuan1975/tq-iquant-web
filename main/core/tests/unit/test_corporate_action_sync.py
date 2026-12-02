@@ -201,6 +201,44 @@ def test_coverage_summary_partitions_pools_and_holdings(db_session):
     assert "last_sync" in summary and "scheduler" in summary
 
 
+def test_missing_coverage_excludes_system_rights_marker_rows(db_session, monkeypatch):
+    """配股标记行是系统写入，不得再当「人工已覆盖」豁免。
+
+    2026-12-02 修复前判据是「note 不以 auto: 开头即人工」，而配股标记行
+    note=rights_unhandled…，导致有配股历史的票永久免检（实测 571 只，
+    除权数据停在 11-25/12-01）。
+    """
+    monkeypatch.setattr(cas, "_CLOCK", lambda: datetime(2026, 12, 2, 20, 0))
+    db_session.add(CorporateAction(
+        code="600211.SH", event_type="rights", ex_date=date(2019, 6, 12),
+        share_ratio=Decimal("0.3"), rights_price=Decimal("5.2"),
+        note=cas.RIGHTS_UNHANDLED + "（配股本批不接入账，仅标记）"))
+    db_session.commit()
+
+    assert cas.missing_coverage_codes(db_session, ["600211.SH"]) == ["600211.SH"]
+
+    # 同一只票在清单里且新鲜 → 仍算已覆盖（豁免来自新鲜度，不是标记行）
+    cas._write_coverage({"600211.SH": {"status": "covered", "window": ["", ""],
+                                       "checked_at": "2026-12-02T16:00:00"}})
+    assert cas.missing_coverage_codes(db_session, ["600211.SH"]) == []
+
+
+def test_missing_coverage_keeps_manual_rows_exempt(db_session):
+    """真正的人工录入行（含不带备注的历史补录）仍无条件算已覆盖。"""
+    db_session.add_all([
+        CorporateAction(code="600211.SH", event_type="dividend",
+                        ex_date=date(2026, 9, 15),
+                        cash_per_share=Decimal("1.146"), note="手工核定"),
+        CorporateAction(code="000001.SZ", event_type="dividend",
+                        ex_date=date(2026, 9, 24),
+                        cash_per_share=Decimal("0.25"), note=None),
+    ])
+    db_session.commit()
+
+    assert cas.missing_coverage_codes(
+        db_session, ["600211.SH", "000001.SZ", "300286.SZ"]) == ["300286.SZ"]
+
+
 def test_missing_coverage_rechecks_auto_rows_after_expiry(db_session, monkeypatch):
     """自动行不再豁免新鲜度：同步过的票次日必须重新列为缺失。
 

@@ -40,6 +40,10 @@ RIGHTS_UNHANDLED = "rights_unhandled"
 #: 自动来源行 note 前缀（手工录入的行不带该前缀，自动同步不得覆盖）。
 AUTO_NOTE_PREFIX = "auto:"
 
+#: 系统写入行的 note 前缀（不区分「自动同步」与「配股标记」）：
+#: 这些行不是人工核定，既允许被重同步覆盖，也不构成覆盖豁免。
+SYSTEM_NOTE_PREFIXES = (AUTO_NOTE_PREFIX, RIGHTS_UNHANDLED)
+
 #: 覆盖清单文件名（与 dev.db 同目录）。记录每只票最近一次同步结果：
 #: covered（已取到并落库）/ no_events（取数成功但无除权事件）/ failed（取数失败）。
 #: 回测 exact 档据此区分「确实没事件」与「没回填」，缺的标 corporate_actions_missing。
@@ -107,9 +111,14 @@ def _iter_factor_rows(frame) -> Iterable[dict]:
 
 
 def _is_auto_note(note) -> bool:
-    """该事件行是否由自动同步写入（决定重同步能否覆盖它）。"""
+    """该事件行是否由系统写入（自动同步的 ``auto:*`` 或配股标记行）。
+
+    决定两件事：重同步能否覆盖它；以及它是否构成「手工已覆盖」豁免。
+    2026-12-02 修复：配股标记行原先不在判定内，被 ``missing_coverage_codes``
+    误当人工录入（实测 571 只票因此永久免检）。
+    """
     text = str(note or "")
-    return text.startswith(AUTO_NOTE_PREFIX) or text.startswith(RIGHTS_UNHANDLED)
+    return any(text.startswith(prefix) for prefix in SYSTEM_NOTE_PREFIXES)
 
 
 def _upsert(db: Session, fields: dict) -> str:
@@ -460,6 +469,25 @@ def coverage_boundary(db: Session, scope_codes: Iterable[str]) -> dict:
     return out
 
 
+def _manual_row_clause():
+    """SQL 条件：该行属于「人工录入/修正」，即非系统写入行。
+
+    与 :func:`_is_auto_note` 同源（共用 ``SYSTEM_NOTE_PREFIXES``），避免 SQL
+    与内存两套口径再次分叉。``note`` 为空同样视为人工录入（早期手工补录与
+    手工 API 建单都可能不带备注）。
+    """
+    from sqlalchemy import and_, or_
+
+    from core.models import CorporateAction
+
+    column = CorporateAction.note
+    return or_(
+        column.is_(None),
+        and_(*[~column.startswith(prefix, autoescape=True)
+               for prefix in SYSTEM_NOTE_PREFIXES]),
+    )
+
+
 def missing_coverage_codes(db: Session, codes: Iterable[str]) -> List[str]:
     """返回「未回填/已过期」的代码（定时补数 + 回测 exact 档标记共用）。
 
@@ -474,9 +502,12 @@ def missing_coverage_codes(db: Session, codes: Iterable[str]) -> List[str]:
     会重同步（实测 4420 只票的核对时间停在 11-24/11-25），新公告的 2026 年度
     分红/送转永远补不进来。现在只有**手工行**（note 非 auto:*/配股标记）才
     无条件算已覆盖，自动行一律按新鲜度要求重同步。
-    """
-    from sqlalchemy import or_
 
+    2026-12-02 修复：上一版只排除了 ``auto:`` 前缀，而配股标记行 note 是
+    ``rights_unhandled…``（不以 ``auto:`` 开头），于是有配股历史的票被当成
+    人工录入永久免检（实测 571 只、清单核对时间停在 11-25/12-01）。现在
+    系统写入行统一按 ``SYSTEM_NOTE_PREFIXES`` 排除，仅真正的人工行豁免。
+    """
     from core.models import CorporateAction
 
     wanted = [str(c or "").strip() for c in codes or []]
@@ -492,8 +523,7 @@ def missing_coverage_codes(db: Session, codes: Iterable[str]) -> List[str]:
     try:
         manual = (db.query(CorporateAction.code)
                   .filter(CorporateAction.code.in_(wanted),
-                          or_(CorporateAction.note.is_(None),
-                              CorporateAction.note.notlike(AUTO_NOTE_PREFIX + "%")))
+                          _manual_row_clause())
                   .distinct().all())
         covered.update(row[0] for row in manual)
     except Exception:  # noqa: BLE001 — 读事件表失败按未覆盖处理（显式标记）
