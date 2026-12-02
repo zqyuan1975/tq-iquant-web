@@ -401,6 +401,15 @@ chan:
   three_step:
     wyckoff_min_score: 2             # 威科夫四要素（Spring/二次测试/努力无结果/SOS）计分下限
     ma_min_score: 5                  # 8 条斐波那契均线站上条数下限（可操作）
+  # 入场口径档位（2026-12-02）：strict（默认，文档口径全闸生效）| loose（关闭六道
+  # 入场闸，复现 11 月上线版出票行为）。与 caliber_mode 互不相干；热读，切档不重启。
+  # 两档都保留 ATR 止损夹取/四档仓位/单笔风险/组合约束/三类熔断/三步法前置闸。
+  entry_profile: strict
+  # 持仓期两个独立减半开关：null = 跟随档位默认（strict true / loose false），
+  # true/false = 显式覆盖；页面显示当前生效值。
+  holdings:
+    time_stop_enabled: null
+    fake_breakdown_reduce_enabled: null
   # 30 分钟量能「影子统计」（2026-12-01）：只留档、绝不参与判定，不改出池/下单结果。
   # 判定时另算一份「若加 30 分钟量能条件是否通过」，与 stale/底分型/金叉并列记录。
   #   min_ratio     ：确认根量比（成交量 ÷ VOL5，含自身）下限。默认 1.0＝对齐日线端

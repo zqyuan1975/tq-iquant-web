@@ -400,7 +400,11 @@ def auto_build_sheets(db, triggered: List[Dict[str, Any]], now: datetime) -> Lis
     """
     from core.chan.chan_execution_service import create_sheet
     from core.chan.chan_review_service import truncate_live
+    from core.chan import chan_entry_profile as entry_profile
     from core.models import ChanOrderSheet
+
+    _ep = entry_profile.snapshot()
+    _ep_sw = _ep["entry_gates"]
 
     live = truncate_live(list(triggered or []))
     if live["dropped_count"]:
@@ -443,31 +447,33 @@ def auto_build_sheets(db, triggered: List[Dict[str, Any]], now: datetime) -> Lis
             continue
         # 同板块 ≤2（文档 4.4）：行业映射取投资看板 board_stock_snapshots（PIT），
         # 早于最早快照或无映射 → 单独计数，不误拦也不静默放行。
-        try:
-            from . import chan_holdings_service as _hs
-            from .chan_sector_service import gate_for_day
-            _held = [norm_code(p.get("code") or "")
-                     for p in _hs.positions_for_risk(db, now.date())]
-            _sg = gate_for_day(db, code, _held, now.date())
-        except Exception as exc:  # noqa: BLE001 判据失败不改拦截语义（其它闸仍在）
-            _sg = {"ok": True, "known": False, "detail": f"同板块判据计算失败：{exc}"}
-        if not _sg.get("known"):
-            state["sector_unknown"] = int(state.get("sector_unknown") or 0) + 1
-        elif not _sg.get("ok"):
-            msg = f"同板块上限拦截：{_sg.get('detail')}，不自动建单"
-            state["errors"].append({"boundary": "14:30", "code": code, "error": msg})
+        # 口径档位 loose 时该闸关闭（只对新信号生效，在途单按建单时口径）。
+        if _ep_sw["same_sector"]:
             try:
-                chan_audit.record(
-                    db, chan_audit.ACTION_RISK_BLOCK, chan_audit.TARGET_SHEET, 0,
-                    label=code, operator="chan_scheduler", reason=msg[:500],
-                    detail={"stage": "auto_build_sheets:sector", "code": code,
-                            "sector": _sg.get("sector"),
-                            "held_same": _sg.get("held_same"),
-                            "mapping": _sg.get("mapping")})
-                db.commit()
-            except Exception:  # noqa: BLE001
-                db.rollback()
-            continue
+                from . import chan_holdings_service as _hs
+                from .chan_sector_service import gate_for_day
+                _held = [norm_code(p.get("code") or "")
+                         for p in _hs.positions_for_risk(db, now.date())]
+                _sg = gate_for_day(db, code, _held, now.date())
+            except Exception as exc:  # noqa: BLE001 判据失败不改拦截语义（其它闸仍在）
+                _sg = {"ok": True, "known": False, "detail": f"同板块判据计算失败：{exc}"}
+            if not _sg.get("known"):
+                state["sector_unknown"] = int(state.get("sector_unknown") or 0) + 1
+            elif not _sg.get("ok"):
+                msg = f"同板块上限拦截：{_sg.get('detail')}，不自动建单"
+                state["errors"].append({"boundary": "14:30", "code": code, "error": msg})
+                try:
+                    chan_audit.record(
+                        db, chan_audit.ACTION_RISK_BLOCK, chan_audit.TARGET_SHEET, 0,
+                        label=code, operator="chan_scheduler", reason=msg[:500],
+                        detail={"stage": "auto_build_sheets:sector", "code": code,
+                                "sector": _sg.get("sector"),
+                                "held_same": _sg.get("held_same"),
+                                "mapping": _sg.get("mapping")})
+                    db.commit()
+                except Exception:  # noqa: BLE001
+                    db.rollback()
+                continue
         entry = float(t.get("entry_price") or t.get("close") or 0)
         stop = float(t.get("stop_loss") or 0)
         if entry <= 0:
@@ -498,6 +504,11 @@ def auto_build_sheets(db, triggered: List[Dict[str, Any]], now: datetime) -> Lis
                                      "score": t.get("wyckoff_score"),
                                      "dates": t.get("wyckoff_window_dates"),
                                      "detail": t.get("wyckoff_detail")},
+                         # 口径留痕：本次建单所用档位与六道入场闸的生效值
+                         "entry_profile": _ep["entry_profile"],
+                         "entry_profile_label": _ep["entry_profile_label"],
+                         "entry_gates": _ep_sw,
+                         "hold_switches": _ep["hold_switches"],
                          # 结构低点 + 利空标记：持仓端两条止损判据的真实输入
                          "buy_low": buy_low,
                          "buy_low_source": (t.get("buy_low_source")

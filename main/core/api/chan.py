@@ -274,6 +274,44 @@ def auto_trade_toggle(payload: Dict[str, Any] = Body(...)):
     return ok(chan_scheduler.status())
 
 
+# ---------------- 入场口径档位（strict / loose，2026-12-02） ----------------
+
+@router.get("/entry-profile")
+def entry_profile_get(db=Depends(_db)):
+    """当前入场口径档位：六道入场闸 + 两个持仓减半开关 + 在途旧口径单数量。
+
+    热读配置（切档不重启生效）；``in_flight`` 只统计 draft/approved，
+    已成交/已作废的单不再提示。
+    """
+    from core.chan import chan_entry_profile as entry_profile
+    out = entry_profile.describe()
+    out["in_flight"] = entry_profile.in_flight(db)
+    return ok(out)
+
+
+@router.post("/entry-profile")
+def entry_profile_set(payload: Dict[str, Any] = Body(...), db=Depends(_db)):
+    """切换入场口径档位（只影响新信号；在途单按建单时口径继续执行）。
+
+    必须填操作人与切换原因：两者连同 from→to 一并写审计台账。
+    """
+    from core.chan import chan_audit
+    from core.chan import chan_entry_profile as entry_profile
+    operator = str(payload.get("operator") or "").strip()
+    bad = chan_audit.text_len_error(operator, "操作人", 2, 40)
+    if bad:
+        return err(400, bad)
+    reason = str(payload.get("reason") or "").strip()
+    if not reason:
+        return err(400, "必须填写切换原因（审计留痕用）")
+    try:
+        out = entry_profile.set_profile(
+            db, payload.get("entry_profile"), operator, reason)
+    except ValueError as exc:
+        return err(400, str(exc))
+    return ok(out)
+
+
 # ---------------- 交易引擎在线与账户持仓（下单前 fail-closed 校验） ----------------
 
 @router.get("/engine-status")

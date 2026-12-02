@@ -77,7 +77,9 @@ def test_chan_routes_registered():
     # + GET /drill（演练模式只读数据，2026-12-02）
     # + GET /holdings/account、GET /holdings/scope、POST /holdings/scope
     #   （复盘第七节结构化持仓 / 外部持仓授权，2026-12-02）
-    assert len(paths) == 52
+    # + GET /entry-profile、POST /entry-profile（入场口径档位，2026-12-02）
+    assert len(paths) == 53
+    assert "/api/chan/entry-profile" in paths
     assert "/api/chan/drill" in paths
     assert "/api/chan/sheet/{sheet_id}/retry" in paths
     assert "/api/chan/holdings/account" in paths

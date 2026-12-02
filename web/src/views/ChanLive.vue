@@ -22,6 +22,7 @@ import {
   type ChanBlacklistStatus, type ChanBlacklistEntry,
   getChanMonitor, type ChanMonitorSnapshot,
   getChanUniverse, rebuildChanUniverse, type ChanUniverseStatus,
+  getChanEntryProfile, setChanEntryProfile, type ChanEntryProfile,
 } from '../api/chan'
 
 // ---- 自动调度器（30 分钟根收盘） ----
@@ -58,6 +59,47 @@ async function toggleAutoTrade() {
   } catch (e: any) {
     errorMsg.value = e?.message || '自动交易开关失败'
   } finally { schedBusy.value = false }
+}
+
+// ---- 入场口径档位（strict / loose，2026-12-02）：常驻显示，切换只影响新信号 ----
+const entryProfile = ref<ChanEntryProfile | null>(null)
+const profileBusy = ref(false)
+const profileTitle = computed(() => {
+  const p = entryProfile.value
+  if (!p) return '口径档位未读取'
+  const on = p.gates.filter(g => g.enabled).map(g => g.label)
+  return `${p.entry_profile_label}：参与筛选的闸 ${on.length}/${p.gates.length}` +
+    (on.length ? `（${on.join('、')}）` : '（六道入场闸全部关闭）') +
+    '\n宽松档仍保留：ATR 止损夹取、四档仓位、单笔风险 0.6%、组合约束、' +
+    '连亏/周止损/月回撤熔断、三步法前置闸、ATR 不可用不开仓。'
+})
+async function loadEntryProfile() {
+  try { entryProfile.value = await getChanEntryProfile() }
+  catch { entryProfile.value = null }
+}
+async function toggleEntryProfile() {
+  const cur = entryProfile.value
+  if (!cur) return
+  const next: 'strict' | 'loose' = cur.entry_profile === 'strict' ? 'loose' : 'strict'
+  const label = next === 'loose' ? '宽松口径' : '严格口径'
+  const msg = next === 'loose'
+    ? '切到宽松口径：关闭周线↑、成交额门槛、结构目标位+R、市场宽度、成长股禁买线、' +
+      '同板块≤2 六道入场闸，并关闭时间止损与假突破减半（复现 11 月上线版出票行为）。\n' +
+      '止损/仓位/熔断/三步法前置闸仍全部生效；在途单继续按建单时口径执行。\n确认切换？'
+    : '切回严格口径：六道入场闸全部恢复（文档口径），时间止损与假突破减半随之恢复。\n' +
+      '在途单继续按建单时口径执行。\n确认切换？'
+  if (!window.confirm(msg)) return
+  const operator = (window.prompt('操作人（审计留痕，2–40 字）') || '').trim()
+  if (!operator) return
+  const reason = (window.prompt('切换原因（审计留痕）') || '').trim()
+  if (!reason) return
+  profileBusy.value = true
+  try {
+    entryProfile.value = await setChanEntryProfile({ entry_profile: next, operator, reason })
+    notice.value = `口径已切到${label}：只对新信号生效，在途单仍按原口径执行`
+  } catch (e: any) {
+    errorMsg.value = e?.response?.data?.message || e?.message || '口径切换失败'
+  } finally { profileBusy.value = false }
 }
 
 // ---- 盘中 30 分钟入场确认（30分MACD金叉+底分型，vendored 判据） ----
@@ -866,7 +908,7 @@ async function doRetrySend(s: ChanSheet) {
   }
 }
 
-onMounted(() => { load(); loadHealth(); loadScheduler(); loadEngineStatus(); loadReconcile(); loadBlacklist(); loadUniverse(); startMonitorPolling() })
+onMounted(() => { load(); loadHealth(); loadScheduler(); loadEngineStatus(); loadReconcile(); loadBlacklist(); loadUniverse(); loadEntryProfile(); startMonitorPolling() })
 onBeforeUnmount(() => {
   if (monitorTimer != null) { window.clearInterval(monitorTimer); monitorTimer = null }
 })
@@ -877,6 +919,19 @@ onBeforeUnmount(() => {
     <PageHeader title="缠论实盘" :crumbs="['交易', '缠论实盘']">
       <button class="btn btn-sm" data-test="chan-drill-open" title="流程演示 + 使用教程（不产生真实交易）"
         @click="openDrill">▷ 演练/教程</button>
+      <span class="status-chip" data-test="chan-entry-profile"
+        :class="{ 'chan-warn-chip': entryProfile?.entry_profile === 'loose' }"
+        :title="profileTitle">
+        口径 {{ entryProfile?.entry_profile_label || '—' }}
+        <template v-if="entryProfile">
+          · 时间止损{{ entryProfile.switches.time_stop ? '开' : '关' }}
+          · 假突破减半{{ entryProfile.switches.fake_breakdown_reduce ? '开' : '关' }}
+        </template>
+      </span>
+      <button class="btn btn-sm" data-test="chan-entry-profile-toggle"
+        :disabled="profileBusy || !entryProfile" @click="toggleEntryProfile">
+        {{ profileBusy ? '切换中…' : '切换口径' }}
+      </button>
       <span class="status-chip" :title="health?.message || ''">
         <span class="status-dot" :class="health?.stale === false ? 'online' : 'offline'" />
         缓存截至 {{ health?.target_date || '—' }}
@@ -896,6 +951,15 @@ onBeforeUnmount(() => {
 
     <div v-if="errorMsg" class="card chan-msg chan-msg-error">{{ errorMsg }}</div>
     <div v-if="notice" class="card chan-msg chan-msg-ok">{{ notice }}</div>
+    <div v-if="entryProfile?.in_flight?.count" class="card chan-msg chan-msg-error"
+      data-test="chan-entry-profile-inflight">
+      <b>{{ entryProfile.in_flight.count }} 张单仍按旧口径（建单时档位）执行</b>：
+      本次口径切换只对新信号生效；已存在的草稿/已批准单继续按建单时口径走完。
+      <template v-if="entryProfile.in_flight.items?.length">
+        （{{ entryProfile.in_flight.items.slice(0, 5).map(x => `${x.code} ${x.entry_profile_label}`).join('、') }}
+        <template v-if="entryProfile.in_flight.count > 5"> 等</template>）
+      </template>
+    </div>
 
     <div class="frame" data-test="chan-engine-panel">
       <div class="frame-head">

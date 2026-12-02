@@ -41,9 +41,12 @@ ACTION_FILL_GIVE_UP = "fill_window_give_up"
 ACTION_FILL_CALIBER = "fill_caliber"
 #: 月度回撤清仓（2026-12-02）：触发汇总 + 逐只未执行/未授权原因
 ACTION_MONTH_LIQUIDATE = "month_drawdown_liquidate"
+#: 入场口径档位切换（2026-12-02）：操作人 / 时间 / 从哪档到哪档
+ACTION_ENTRY_PROFILE = "entry_profile_change"
 
 TARGET_BACKTEST = "chan_backtest_run"
 TARGET_SHEET = "chan_order_sheet"
+TARGET_CONFIG = "chan_config"
 
 
 def text_len_error(value: Any, label: str, lo: int = 2, hi: int = 200) -> Optional[str]:

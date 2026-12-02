@@ -387,7 +387,8 @@ def check_buy_1st_spring(df: pd.DataFrame, df_week: Optional[pd.DataFrame] = Non
 # ============================================================
 
 def analyze_buy_signals(df: pd.DataFrame, df_week: Optional[pd.DataFrame] = None,
-                        df_30m: Optional[pd.DataFrame] = None) -> Dict[str, Any]:
+                        df_30m: Optional[pd.DataFrame] = None,
+                        entry_gates: Optional[Dict[str, bool]] = None) -> Dict[str, Any]:
     """综合三类买点检测（含 2026-12-02 文档缺口：周线↑ / 0.8亿 / 结构目标位+1.5R）。
 
     买点成立只是「结构候选」；还必须同时满足：
@@ -396,6 +397,11 @@ def analyze_buy_signals(df: pd.DataFrame, df_week: Optional[pd.DataFrame] = None
       - 第一目标取结构位且 ≥1.5R（③档 ≥2.0R）；第二目标取更高结构位，
         达不到 2.5R 时不阻断建仓（只不做第二批减仓，余仓走移动止盈）
     任一不满足 → ``recommendation.action`` 改为「观望」并在 reason 写明缺口。
+
+    ``entry_gates``（2026-12-02 口径档位）：``{"week": bool, "amount": bool,
+    "targets": bool}``。传 None = 三道全开（历史行为不变）；显式 false 的闸
+    **只留痕不拦截**——目标位/R 倍数照常计算写入 recommendation，供页面与
+    命令单快照留档。
     """
     signals = {
         "buy_2nd_lps": check_buy_2nd_lps(df),
@@ -406,7 +412,7 @@ def analyze_buy_signals(df: pd.DataFrame, df_week: Optional[pd.DataFrame] = None
 
     detected = [s for s in signals.values() if s.get("detected")]
     rec = _pick_best(detected)
-    rec = _apply_entry_gates(rec, df, df_week)
+    rec = _apply_entry_gates(rec, df, df_week, entry_gates)
     return {
         "signals": signals,
         "entry_30m": entry_30m,
@@ -416,11 +422,20 @@ def analyze_buy_signals(df: pd.DataFrame, df_week: Optional[pd.DataFrame] = None
 
 
 def _apply_entry_gates(rec: Dict[str, Any], df: pd.DataFrame,
-                       df_week: Optional[pd.DataFrame]) -> Dict[str, Any]:
-    """把「文档写了但引擎没做」的三道入场条件接进买点结论（回测/实盘共用）。"""
+                       df_week: Optional[pd.DataFrame],
+                       entry_gates: Optional[Dict[str, bool]] = None) -> Dict[str, Any]:
+    """把「文档写了但引擎没做」的三道入场条件接进买点结论（回测/实盘共用）。
+
+    ``entry_gates`` 为 None 时三道全开（严格口径历史行为）；显式 false 的闸
+    只计算并在 ``entry_gates_skipped`` 留痕，不把 action 改观望。
+    """
     if str(rec.get("action") or "") != "买入":
         return rec
     from strategy.entry_gates import week_trend_gate, amount_gate, structure_targets
+    enabled = {"week": True, "amount": True, "targets": True}
+    if entry_gates is not None:
+        for k in enabled:
+            enabled[k] = bool(entry_gates.get(k, True))
     entry = float(rec.get("entry_price") or 0)
     stop = float(rec.get("initial_stop") or rec.get("stop_loss") or 0)
     atr_pct = float(rec.get("atr_pct") or 0)
@@ -443,10 +458,15 @@ def _apply_entry_gates(rec: Dict[str, Any], df: pd.DataFrame,
     rec["r2"] = gates["targets"].get("r2")
     rec["target_source"] = gates["targets"].get("target_source")
     rec["target_invalid_below"] = zg
-    failed = [g.get("detail") for g in gates.values() if not g.get("ok")]
+    skipped = [k for k, on in enabled.items() if not on]
+    if skipped:
+        rec["entry_gates_skipped"] = skipped
+    failed = [g.get("detail") for k, g in gates.items()
+              if enabled.get(k, True) and not g.get("ok")]
     if failed:
         rec["action"] = "观望"
-        rec["gates_failed"] = [k for k, g in gates.items() if not g.get("ok")]
+        rec["gates_failed"] = [k for k, g in gates.items()
+                               if enabled.get(k, True) and not g.get("ok")]
         rec["reason"] = "；".join(str(x) for x in failed if x)
     return rec
 

@@ -523,6 +523,18 @@ def _engine_config() -> Dict[str, Any]:
     # 避免回测/实盘各配一份出现「一边买一边不买」。默认 last_bar = 现状。
     from .chan_engine_runner import confirm_mode_cfg
     out["confirm_mode"] = confirm_mode_cfg()
+    # 入场口径档位（2026-12-02）：与实盘同源（热读同一出口），回测必须同参，
+    # 否则「实盘出票、回测不出」不可复现。
+    from . import chan_entry_profile as entry_profile
+    sw = entry_profile.switches()
+    out["entry_profile"] = entry_profile.profile()
+    out["entry_gates"] = {
+        "week": sw["weekly_trend"], "amount": sw["amount_min"],
+        "targets": sw["structure_target_r"], "breadth": sw["market_breadth"],
+        "growth": sw["growth_line"], "sector": sw["same_sector"],
+    }
+    out["time_stop_enabled"] = sw["time_stop"]
+    out["fake_breakdown_reduce_enabled"] = sw["fake_breakdown_reduce"]
     return out
 
 
@@ -595,6 +607,19 @@ def run_backtest(db, start: str, end: str, codes: Optional[List[str]] = None,
         cov = coverage()
         gates = portfolio.get("gates") or {}
         funnel = _funnel_notes(gates, len(trades), len(curve))
+        _ep_sw = engine_cfg.get("entry_gates") or {}
+        funnel.insert(0, (
+            "入场口径档位：%s（周线%s / 成交额%s / 目标位R%s / 宽度%s / 成长线%s / 同板块%s；"
+            "时间止损%s / 假突破减半%s）"
+            % (engine_cfg.get("entry_profile"),
+               "开" if _ep_sw.get("week", True) else "关",
+               "开" if _ep_sw.get("amount", True) else "关",
+               "开" if _ep_sw.get("targets", True) else "关",
+               "开" if _ep_sw.get("breadth", True) else "关",
+               "开" if _ep_sw.get("growth", True) else "关",
+               "开" if _ep_sw.get("sector", True) else "关",
+               "开" if engine_cfg.get("time_stop_enabled", True) else "关",
+               "开" if engine_cfg.get("fake_breakdown_reduce_enabled", True) else "关")))
         # 30 分钟覆盖体检（2026-12-01）：缺根 = 「无确认→不建单」，必须显式列出，
         # 否则会把缺失当成无信号，回测结论看起来「正常」但样本被静默缩小。
         minute_cov = minute_coverage(list(dfs), start, end)
@@ -639,6 +664,12 @@ def run_backtest(db, start: str, end: str, codes: Optional[List[str]] = None,
             "caliber_notes": result.get("notes") or [],
             "fill_mode": (engine_cfg.get("fill") or {}).get("mode") or "vwap",
             "caliber": "v1.2 组合级 PIT + 平台 Evaluator 补充指标",
+            # 口径留痕（2026-12-02）：本次回测所用档位、各闸生效值与目标位 R 分布
+            "entry_profile": engine_cfg.get("entry_profile"),
+            "entry_gates": engine_cfg.get("entry_gates"),
+            "time_stop_enabled": engine_cfg.get("time_stop_enabled"),
+            "fake_breakdown_reduce_enabled": engine_cfg.get("fake_breakdown_reduce_enabled"),
+            "r_bins": (gates or {}).get("r_bins"),
         }, ensure_ascii=False)
         run.coverage_from = date.fromisoformat(cov["coverage_from"]) if cov.get("coverage_from") else None
         run.mode = cov.get("mode")

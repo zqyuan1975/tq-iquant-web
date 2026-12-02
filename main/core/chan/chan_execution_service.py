@@ -439,6 +439,43 @@ def create_sheet(db, payload: Dict[str, Any]) -> Dict[str, Any]:
             snapshot["risk_flags"] = []
             snapshot["risk_flags_source"] = f"人工利空名单读取失败：{exc}"
     snapshot["three_step"] = three_step
+    # 口径留痕（2026-12-02）：本次建单所用档位 + 六道入场闸生效值 + 目标位实际 R。
+    # 在途单快照不再改写，因此切换档位只影响之后的新单。
+    try:
+        from . import chan_entry_profile as entry_profile
+        _ep = entry_profile.snapshot()
+    except Exception:  # noqa: BLE001 档位读不到不得阻断建单（其它闸仍在）
+        _ep = {}
+    snapshot["entry_profile"] = ((three_step or {}).get("entry_profile")
+                                 or _ep.get("entry_profile") or "strict")
+    snapshot["entry_gates"] = ((three_step or {}).get("entry_gates")
+                               or _ep.get("entry_gates") or {})
+    snapshot["hold_switches"] = _ep.get("hold_switches") or {}
+    # 确认口径留痕（2026-12-02）：建单时 30 分钟确认用的口径与真正确认的那一根，
+    # 事后不必翻判定留档反推。缺省 last_bar / 14:30（历史单语义不变）。
+    try:
+        from .chan_engine_runner import confirm_mode_cfg
+        _cm = str(payload.get("confirm_mode") or confirm_mode_cfg()).strip()
+    except Exception:  # noqa: BLE001
+        _cm = "last_bar"
+    if _cm not in ("last_bar", "any_bar"):
+        _cm = "last_bar"
+    snapshot["confirm_mode"] = _cm
+    snapshot["confirm_bar"] = (payload.get("confirm_bar")
+                               or (payload.get("first_hit_bar") if _cm == "any_bar"
+                                   else None)
+                               or "14:30")
+    if three_step:
+        snapshot["targets"] = {
+            "target1": three_step.get("target1"),
+            "target2": three_step.get("target2"),
+            "r1": three_step.get("r1"),
+            "r2": three_step.get("r2"),
+            "r1_min": three_step.get("r1_min"),
+            "target_ok": three_step.get("target_ok"),
+            "gates_skipped": three_step.get("gates_skipped") or [],
+            "target_source": three_step.get("target_source"),
+        }
     snapshot["risk_gate"] = risk_gate
     snapshot["discipline_input"] = gate["input"]
     snapshot["discipline_computed"] = computed

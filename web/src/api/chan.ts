@@ -1341,6 +1341,7 @@ export interface ChanDrillData {
   selection_day: string
   preferred_trade_day: string
   samples_note: string
+  entry_profile: ChanEntryProfile
   pool: ChanDrillPool
   judgment: {
     hit: ChanDrillJudgment
@@ -1375,5 +1376,60 @@ export async function getChanDrill(params: {
     params,
     timeout: 120000,   // 首次要读链路留档 + 逐根判定，给足时间
   })
+  return res.data.data
+}
+
+// ---------------- 入场口径档位（strict / loose，2026-12-02） ----------------
+
+export interface ChanEntryProfileGate {
+  key: string
+  label: string
+  enabled: boolean
+  explicit?: boolean
+}
+
+export interface ChanEntryProfileInFlight {
+  known: boolean
+  count: number
+  items: Array<{
+    sheet_id: number
+    code: string
+    name: string | null
+    trade_date: string
+    status: string
+    signal_type: string
+    entry_profile: string
+    entry_profile_label: string
+  }>
+  current?: string
+  note?: string
+  reason?: string
+}
+
+export interface ChanEntryProfile {
+  entry_profile: 'strict' | 'loose'
+  entry_profile_label: string
+  switches: Record<string, boolean>
+  gates: ChanEntryProfileGate[]
+  hold: ChanEntryProfileGate[]
+  modes?: Array<{ key: string; label: string; defaults: Record<string, boolean> }>
+  cache_tag?: string
+  note?: string
+  in_flight: ChanEntryProfileInFlight
+}
+
+export async function getChanEntryProfile() {
+  const res = await api.get<ApiResponse<ChanEntryProfile>>('/chan/entry-profile')
+  return res.data.data
+}
+
+export async function setChanEntryProfile(payload: {
+  entry_profile: 'strict' | 'loose'
+  operator: string
+  reason: string
+}) {
+  const res = await api.post<ApiResponse<ChanEntryProfile & { changed: boolean; from: string; to: string }>>(
+    '/chan/entry-profile', payload,
+  )
   return res.data.data
 }

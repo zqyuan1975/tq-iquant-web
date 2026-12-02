@@ -625,6 +625,22 @@ def _sheet_reference(db) -> Optional[Dict[str, Any]]:
     return None
 
 
+def _profile_block(db) -> Dict[str, Any]:
+    """演练页第一块：当前口径档位 + 生效闸 + 在途单口径（全部只读）。"""
+    try:
+        from . import chan_entry_profile as entry_profile
+        info = entry_profile.describe()
+        info["in_flight"] = entry_profile.in_flight(db) if db is not None else {
+            "known": False, "count": 0, "items": [], "current": entry_profile.profile(),
+            "reason": "无数据库会话（演练页只读）"}
+        return info
+    except Exception as exc:  # noqa: BLE001 档位信息取不到不影响演练其余步骤
+        return {"entry_profile": "strict", "entry_profile_label": "严格口径",
+                "gates": [], "hold": [], "switches": {},
+                "in_flight": {"known": False, "count": 0, "items": [],
+                              "reason": f"档位信息读取失败：{exc}"}}
+
+
 def build_drill(db=None, date: Optional[str] = None,
                 total_asset: Optional[float] = None,
                 hit_code: str = "000596",
@@ -681,6 +697,8 @@ def build_drill(db=None, date: Optional[str] = None,
             "行情与 vendored 纪律计算。命中示例票可能并未通过当日三步法（真实系统不会"
             "为它建单），页面逐步标注来源，仅用于讲清「如果命中会发生什么」。"),
         "pool": pool,
+        # 口径档位（2026-12-02）：放在最前面——理解其余步骤的前提。
+        "entry_profile": _profile_block(db),
         "judgment": {
             "hit": hit_example,
             "miss": miss_example,

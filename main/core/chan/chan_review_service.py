@@ -60,10 +60,12 @@ def _cache_data_signature() -> str:
 
 
 def _signals_cache_key(asof: str, codes: List[str]) -> str:
-    """信号缓存键。``v2`` 版本前缀（2026-12-01）：行内新增妖股判据展示字段，
-    旧缓存 payload 没有这些键，换前缀让磁盘缓存自然失效，避免页面长期显示「—」。"""
+    """信号缓存键。``v3`` 版本前缀（2026-12-02）：口径档位进入 key，切档后
+    不再命中旧档结论；同时让旧 payload 自然失效（行内新增档位字段）。"""
+    from . import chan_entry_profile as entry_profile
     digest = hashlib.sha1(",".join(sorted(codes)).encode("utf-8")).hexdigest()[:16]
-    return f"v2_{asof}_{digest}"
+    tag = entry_profile.cache_tag().replace(":", "")
+    return f"v3_{asof}_{digest}_{tag}"
 
 
 def _read_signals_cache(key: str, signature: str) -> Optional[Dict[str, Any]]:
@@ -167,7 +169,9 @@ def wyckoff_window_scores(codes: List[str], trade_date: str,
     """
     w = max(1, int(window or wyckoff_window()))
     norm = [norm_code(c) for c in codes]
-    key = (str(trade_date)[:10], w, hash(tuple(sorted(norm))))
+    from . import chan_entry_profile as entry_profile
+    tag = entry_profile.cache_tag()
+    key = (str(trade_date)[:10], w, hash(tuple(sorted(norm))), tag)
     hit = _WY_WINDOW_CACHE.get(key)
     if hit and time.time() - float(hit[0]) < _WY_WINDOW_TTL:
         return {k: dict(v) for k, v in (hit[1] or {}).items()}
@@ -200,7 +204,8 @@ def wyckoff_window_scores(codes: List[str], trade_date: str,
     _WY_WINDOW_CACHE[key] = (time.time(), payload)
     # 逐票再落一份，three_step_gate 的单票查询可直接命中，避免重复子进程
     for c, v in payload.items():
-        _WY_WINDOW_CACHE[(str(trade_date)[:10], w, hash((c,)))] = (time.time(), {c: dict(v)})
+        _WY_WINDOW_CACHE[(str(trade_date)[:10], w, hash((c,)), tag)] = (
+            time.time(), {c: dict(v)})
     return {k: dict(v) for k, v in payload.items()}
 
 
@@ -276,7 +281,11 @@ def three_step_gate(code: str, trade_date: str) -> Dict[str, Any]:
     w = wyckoff_window()
     th = three_step_thresholds()
     wy_min, ma_min = th["wyckoff_min_score"], th["ma_min_score"]
-    key = (norm_code(code), str(trade_date)[:10], w, wy_min, ma_min)
+    # 口径档位热读（2026-12-02）：六道入场闸是否参与拦截；三步法本身永不放宽。
+    from . import chan_entry_profile as entry_profile
+    sw = entry_profile.switches()
+    tag = entry_profile.cache_tag()
+    key = (norm_code(code), str(trade_date)[:10], w, wy_min, ma_min, tag)
     hit = _GATE_CACHE.get(key)
     if hit is not None:
         return dict(hit)
@@ -334,20 +343,33 @@ def three_step_gate(code: str, trade_date: str) -> Dict[str, Any]:
         growth = {"ok": True, "known": False, "applicable": True,
                   "detail": f"growth_line 判据计算失败：{exc}"}
     fails = []
+    skipped = []
     if wy < wy_min or ma < ma_min:
         fails.append(f"三步法：威科夫 {wy}/4（窗口 {w} 个交易日 {span}，须≥{wy_min}）、"
                      f"均线评分 {ma}（须≥{ma_min} 可操作）")
-    if not week_ok:
+    if not sw["weekly_trend"]:
+        skipped.append("weekly_trend")
+    elif not week_ok:
         fails.append(week_detail)
-    if not amt_ok:
+    if not sw["amount_min"]:
+        skipped.append("amount_min")
+    elif not amt_ok:
         fails.append(amt_detail)
-    if not target_ok:
+    if not sw["structure_target_r"]:
+        skipped.append("structure_target_r")
+    elif not target_ok:
         fails.append(target_detail)
-    if growth.get("applicable") and growth.get("known") and not growth.get("ok"):
+    if not sw["growth_line"]:
+        skipped.append("growth_line")
+    elif growth.get("applicable") and growth.get("known") and not growth.get("ok"):
         fails.append(str(growth.get("detail")))
     ok = not fails
     out = {
         "ok": ok, "code": key[0], "trade_date": key[1],
+        "entry_profile": entry_profile.profile(),
+        "entry_profile_label": entry_profile.profile_label(),
+        "entry_gates": sw,
+        "gates_skipped": skipped,
         "wyckoff_score": wy, "ma_score": ma,
         "wyckoff_window": w, "wyckoff_window_actual": int(info.get("window_actual") or 0),
         "wyckoff_window_dates": dates, "wyckoff_detail": info.get("detail") or {},
@@ -546,7 +568,8 @@ def candidates_of(day: str, signal_runner=None) -> Dict[str, Any]:
             chain = "legacy"
             chain_note = (f"历史回放无当日全市场快照（{d} 无链路留档）：本次走缓存池口径，"
                           "非当日全市场筛选")
-    key = f"{d}|{chain}"
+    from . import chan_entry_profile as entry_profile
+    key = f"{d}|{chain}|{entry_profile.cache_tag()}"
     hit = _CAND_CACHE.get(key)
     if hit is not None:
         return dict(hit)
@@ -562,11 +585,16 @@ def _candidates_legacy(day: str, chain_note: Optional[str] = None,
                        runner=None) -> Dict[str, Any]:
     """缓存票池链路（默认，逐字等于历史行为 + 链路披露字段）。"""
     timings: Dict[str, float] = {}
+    from . import chan_entry_profile as entry_profile
+    sw = entry_profile.switches()
     out: Dict[str, Any] = {
         "date": day, "chain": "legacy", "pool_source": "cache_files",
         "pool_size": 0, "pool_stages": {}, "candidates": [], "buy_count": 0,
         "blocked": [], "blocked_buy": [], "gate_failed": [], "error": None,
         "chain_note": chain_note, "stages": [], "timings": timings, "failures": [],
+        "entry_profile": entry_profile.profile(),
+        "entry_profile_label": entry_profile.profile_label(),
+        "entry_gates": sw,
     }
     codes = get_codes()
     out["pool_size"] = len(codes)
@@ -614,7 +642,8 @@ def _candidates_legacy(day: str, chain_note: Optional[str] = None,
                                        "reason": g.get("error")})
             continue
         is_breakout = "类二买" in str(rec.get("buy_signal") or "")
-        if ((is_breakout and not bg.get("allow_breakout"))
+        if sw["market_breadth"] and (
+                (is_breakout and not bg.get("allow_breakout"))
                 or (not is_breakout and not bg.get("allow_pullback"))):
             out["gate_failed"].append({"code": c, "name": rec.get("name"),
                                        "stage": "breadth", "reason": bg.get("detail")})

@@ -669,6 +669,7 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
              "gate_week": 0, "gate_amount": 0, "gate_targets": 0,
              "breadth_block": 0, "growth_block": 0, "growth_unknown": 0,
              "sector_block": 0, "sector_unknown": 0, "sector_known": 0,
+             "breadth_skipped": 0, "sector_skipped": 0,
              "sector_held_unknown": 0, "tier3_disabled": 0,             "tier3_cap": 0, "time_stop": 0, "false_breakout": 0,
              "stop_raise": 0, "target_invalid": 0,
              # 入场门槛通过数 + 被目标位挡下的买点 R 倍数分布（诊断门槛 vs 结构位取法）
@@ -705,6 +706,19 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
     breadth_notes: List[str] = []
     sector_history = list(cfg.get("sector_history") or [])
     sector_meta = dict(cfg.get("sector_meta") or {})
+    # 入场口径档位（2026-12-02）：回测与实盘同一开关（平台热读后经 config 传入）。
+    # 缺省 = 全开（严格口径历史行为）；显式 false 的闸只计数不拦截。
+    entry_profile_name = str(cfg.get("entry_profile") or "strict")
+    _gates_cfg = cfg.get("entry_gates")
+
+    def _gate_on(key: str) -> bool:
+        if _gates_cfg is None:
+            return True
+        return bool(dict(_gates_cfg).get(key, True))
+
+    # 两个持仓期减半开关同样跟随档位（缺省 true = 历史行为）
+    time_stop_on = bool(cfg.get("time_stop_enabled", True))
+    fake_breakout_on = bool(cfg.get("fake_breakdown_reduce_enabled", True))
 
     def _fees(amount: float, side: str) -> float:
         """佣金（万 2.5，最低 5 元）+ 过户费（双向）+ 印花税（仅卖出）。"""
@@ -941,20 +955,24 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
                     market_value += pos["shares"] * mark
                     continue
             # 时间止损（文档七 / 4.3-1）与假突破减半（文档二）：收盘判定 → 次日开盘减半
-            if not pos.get("pending_reduce") and not pos.get("pending_exit") \
-                    and int(pos.get("tp_stage") or 0) == 0:
-                ts = check_time_stop(item, prefix)
-                if ts.get("executed") and not pos.get("ts_half_done"):
-                    gates["time_stop"] += 1
-                    pos["ts_half_done"] = True
-                    pos["pending_reduce"] = ("half", 0.5,
-                                             f"时间止损({ts.get('days')}日)")
-                elif not pos.get("fb_half_done"):
-                    fb = check_false_breakout(item, prefix)
-                    if fb.get("executed"):
-                        gates["false_breakout"] += 1
-                        pos["fb_half_done"] = True
-                        pos["pending_reduce"] = ("half", 0.5, "假突破减半")
+            # 两个开关跟随档位（loose 默认关闭）；关掉时只跳过减半动作，
+            # 止损/止盈/目标失效等铁律判据不受影响。
+            if time_stop_on or fake_breakout_on:
+                if not pos.get("pending_reduce") and not pos.get("pending_exit") \
+                        and int(pos.get("tp_stage") or 0) == 0:
+                    ts = (check_time_stop(item, prefix) if time_stop_on
+                          else {"executed": False})
+                    if ts.get("executed") and not pos.get("ts_half_done"):
+                        gates["time_stop"] += 1
+                        pos["ts_half_done"] = True
+                        pos["pending_reduce"] = ("half", 0.5,
+                                                 f"时间止损({ts.get('days')}日)")
+                    elif fake_breakout_on and not pos.get("fb_half_done"):
+                        fb = check_false_breakout(item, prefix)
+                        if fb.get("executed"):
+                            gates["false_breakout"] += 1
+                            pos["fb_half_done"] = True
+                            pos["pending_reduce"] = ("half", 0.5, "假突破减半")
             if pos["tp_stage"] >= 2:
                 pos["stop_line"] = update_stop_line(item, prefix)
             market_value += pos["shares"] * pos.get("last_close", close)
@@ -1135,7 +1153,10 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
                 if ma_score < ma_min:
                     gates["ma"] += 1
                     continue
-                buy = analyze_buy_signals(prefix, resample_week(prefix), None)
+                buy = analyze_buy_signals(
+                    prefix, resample_week(prefix), None,
+                    {"week": _gate_on("week"), "amount": _gate_on("amount"),
+                     "targets": _gate_on("targets")})
                 rec = buy.get("recommendation", {}) or {}
                 if rec.get("action") != "买入" or not rec.get("entry_price"):
                     failed = rec.get("gates_failed") or []
@@ -1154,39 +1175,48 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
                     else:
                         gates["no_signal"] += 1
                     continue
+                for f in (rec.get("entry_gates_skipped") or []):
+                    gates["gate_%s_skipped" % f] = gates.get("gate_%s_skipped" % f, 0) + 1
                 # ATR 不可用（缺失/0/NaN）：不出池，单独计数；不 fallback 结构止损
                 if not _atr_available(rec):
                     gates["atr_unavailable"] += 1
                     continue
                 # 市场宽度（文档五）：>60% 强势（回踩+突破）；30–60% 只做回踩；
                 # <30% 不开新仓；样本不足 → 未知按保守档（禁突破、允许回踩）并标注。
-                bg = breadth_of(dfs, day, breadth_by_day)
-                is_breakout = "类二买" in str(rec.get("type") or "")
-                if ((is_breakout and not bg.get("allow_breakout"))
-                        or (not is_breakout and not bg.get("allow_pullback"))):
-                    gates["breadth_block"] += 1
-                    if len(breadth_notes) < 10 and not bg.get("known"):
-                        breadth_notes.append(f"{day} {bg.get('detail')}")
-                    continue
-                # 成长股禁买线 growth_line（创业板指缓存缺失 → 显式未知，不伪造）
-                gg = growth_gate(code, _last_le(growth_close, day))
-                if gg.get("applicable"):
-                    if not gg.get("known"):
-                        gates["growth_unknown"] += 1
-                    elif not gg.get("ok"):
-                        gates["growth_block"] += 1
+                if _gate_on("breadth"):
+                    bg = breadth_of(dfs, day, breadth_by_day)
+                    is_breakout = "类二买" in str(rec.get("type") or "")
+                    if ((is_breakout and not bg.get("allow_breakout"))
+                            or (not is_breakout and not bg.get("allow_pullback"))):
+                        gates["breadth_block"] += 1
+                        if len(breadth_notes) < 10 and not bg.get("known"):
+                            breadth_notes.append(f"{day} {bg.get('detail')}")
                         continue
-                # 同板块 ≤2（投资看板 PIT 行业映射；早于最早快照 → 未知计数不误拦）
-                _sm = _sector_map_on(sector_history, day)
-                sg = sector_gate(code, list(positions.keys()), _sm)
-                if not sg.get("known"):
-                    gates["sector_unknown"] += 1
                 else:
-                    gates["sector_known"] += 1
-                    gates["sector_held_unknown"] += int(sg.get("held_unknown") or 0)
-                    if not sg.get("ok"):
-                        gates["sector_block"] += 1
-                        continue
+                    gates["breadth_skipped"] += 1
+                # 成长股禁买线 growth_line（创业板指缓存缺失 → 显式未知，不伪造）
+                if _gate_on("growth"):
+                    gg = growth_gate(code, _last_le(growth_close, day))
+                    if gg.get("applicable"):
+                        if not gg.get("known"):
+                            gates["growth_unknown"] += 1
+                        elif not gg.get("ok"):
+                            gates["growth_block"] += 1
+                            continue
+                # 同板块 ≤2（投资看板 PIT 行业映射；早于最早快照 → 未知计数不误拦）
+                if _gate_on("sector"):
+                    _sm = _sector_map_on(sector_history, day)
+                    sg = sector_gate(code, list(positions.keys()), _sm)
+                    if not sg.get("known"):
+                        gates["sector_unknown"] += 1
+                    else:
+                        gates["sector_known"] += 1
+                        gates["sector_held_unknown"] += int(sg.get("held_unknown") or 0)
+                        if not sg.get("ok"):
+                            gates["sector_block"] += 1
+                            continue
+                else:
+                    gates["sector_skipped"] += 1
                 # 档③ 启用前提：上证站上 MA20（文档 4.3 / 4.4）
                 if str(D.tier_of(float(rec.get("atr_pct") or 0)).get("name")) == "③" \
                         and not D.tier3_enabled(idx_close_today, idx_ma20_today):
@@ -1338,6 +1368,15 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
             "max_positions": max_positions,
             "n_days": len(days),
             "gates": gates,
+            "entry_profile": entry_profile_name,
+            "entry_gates": {"weekly_trend": _gate_on("week"),
+                            "amount_min": _gate_on("amount"),
+                            "structure_target_r": _gate_on("targets"),
+                            "market_breadth": _gate_on("breadth"),
+                            "growth_line": _gate_on("growth"),
+                            "same_sector": _gate_on("sector")},
+            "hold_switches": {"time_stop": time_stop_on,
+                              "fake_breakdown_reduce": fake_breakout_on},
             "fill": {"window": win, "confirm_label": confirm_label,
                      "confirm_mode": confirm_mode,
                      "slippage_bps": float(cost_cfg.get("slippage_bps", 0.0)),

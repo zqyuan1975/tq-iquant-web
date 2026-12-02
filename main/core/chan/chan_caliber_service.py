@@ -390,6 +390,8 @@ def _market_first_impl(day: Optional[str] = None, *,
     t_all = time.perf_counter()
     notes: List[str] = []
     failures: List[Dict[str, Any]] = []
+    from . import chan_entry_profile as entry_profile
+    _ep_sw = entry_profile.switches()
     payload: Dict[str, Any] = {
         "day": d, "chain": "market_first", "built_at": None, "ok": False,
         "pool_source": "tq_full_market", "stages": [], "timings": {},
@@ -397,6 +399,9 @@ def _market_first_impl(day: Optional[str] = None, *,
         "after_risk": 0, "screened_codes": 0, "available_codes": 0,
         "buy_count": 0, "candidates": [], "gate_failed": [], "blocked": [],
         "kline": {}, "minute30": {}, "error": None,
+        "entry_profile": entry_profile.profile(),
+        "entry_profile_label": entry_profile.profile_label(),
+        "entry_gates": _ep_sw,
     }
 
     def _stage(name: str, started: float, **fields: Any) -> None:
@@ -678,7 +683,8 @@ def _market_first_impl(day: Optional[str] = None, *,
         rec = next((r for r in buy_rows
                     if norm_code(r.get("code") or "") == c), {})
         is_breakout = "类二买" in str(rec.get("buy_signal") or "")
-        if ((is_breakout and not breadth.get("allow_breakout"))
+        if _ep_sw["market_breadth"] and (
+                (is_breakout and not breadth.get("allow_breakout"))
                 or (not is_breakout and not breadth.get("allow_pullback"))):
             payload["gate_failed"].append({
                 "code": c, "name": name_of.get(c), "stage": "breadth",

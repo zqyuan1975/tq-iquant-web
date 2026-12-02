@@ -27,12 +27,73 @@ const activeJudge = ref<'hit' | 'miss'>('hit')
 const expandedBar = ref('14:30')
 
 const STEPS = [
-  { n: 0, title: '总览', sub: '三步流程' },
+  { n: 0, title: '总览', sub: '口径 + 三步流程' },
   { n: 1, title: '选票', sub: '全市场 → 出池' },
   { n: 2, title: '逐根判定', sub: '8 根 30 分钟' },
   { n: 3, title: '仓位与价格', sub: '14:30 命中后' },
   { n: 4, title: '下单两条路', sub: '人工 / 自动' },
 ]
+
+//: 规则速查（业务语言；数值与当前代码一致：1.5R / 0.6% / 5% / 2 只/日 / 6 只持仓）
+const RULES = [
+  {
+    title: '月度回撤：先暂停，再谈清仓',
+    lines: [
+      '看什么：当月净值曲线的峰值到最近一日的回撤。',
+      '数据不足（当月不足 2 个交易日、缺收盘价、还没有成交）→ 只暂停新开仓，不清仓，并明确标注「未知」，不当作 0。',
+      '实测回撤 ≥5% → 触发清仓；清仓要走授权，卖不掉的（停牌、跌停、未授权）逐只列出原因，不静默跳过。',
+    ],
+  },
+  {
+    title: '卖出豁免：卖单不被买入纪律拦',
+    lines: [
+      '看什么：止损、止盈、减仓三类处置单。',
+      '不受连亏熔断、每日买入频率、仓位上限、大盘 0% 仓、单笔风险这些买入类闸限制，也不受买入时段限制。',
+      '不满足也不会被拦：原因写进命令单快照（卖出豁免），事后能看到「为什么卖得出去」。',
+    ],
+  },
+  {
+    title: '止损：按夹取后的真实幅度算',
+    lines: [
+      '看什么：结构止损先被 ATR 与档位上限夹取，得到真实止损价。',
+      '单笔风险 0.6% 用的就是这条真实止损，与实盘真正触发止损时同一口径，不存在「算一套、触发另一套」。',
+      'ATR 无法计算（缺数据或为 0）→ 不出池、不开新仓，绝不拿结构价硬顶。',
+    ],
+  },
+  {
+    title: '建单快照：把持仓要用的信息存下来',
+    lines: [
+      '看什么：建单时写入的买入结构低点、人工利空标记、本次口径档位与目标位实际 R 倍数。',
+      '满足：这些字段随单冻结，持仓判定直接读快照，不再回查当天行情。',
+      '不满足：结构低点取不到会写明原因，持仓端「结构低点破位」这条止损不参与，其余止损照常。',
+    ],
+  },
+  {
+    title: '弹窗三态：未就绪 / 空壳 / 正常',
+    lines: [
+      '窗口未就绪（进程在、交易信号窗口还没打开）→ 不推送，命令单保持「已批准」并回报原因，避免留下看不见的待发送行。',
+      '窗口是空壳（找不到「交易信号」列表）→ 拒绝推送并写审计，不猜测坐标。',
+      '正常 → 填单后停在「待发送」，等人点『发送』（默认不自动点）；推送后等窗口超时或点不到，记一条失败审计，命令单仍待发送，14:50 撤掉残留行。',
+    ],
+  },
+  {
+    title: '复盘第 07 节：看的是真实账户持仓',
+    lines: [
+      '看什么：当前接入账户的真实持仓，不是台账推测。',
+      '空仓时显示账号本身，避免被误读成「读取失败」。',
+      '读到的外部持仓要先授权，才纳入风控与卖出处置；未授权只展示、不参与。',
+    ],
+  },
+  {
+    title: '阶段表：进 / 出 / 剔除 / 失败 / 耗时',
+    lines: [
+      '进：进入该阶段的只数；出：通过该阶段的只数；剔除：两者之差。',
+      '失败：该阶段逐只失败数（补日 K、补 30 分钟 K 最容易出现），失败票逐只留原因。',
+      '耗时：该阶段真实秒数；出池为 0 通常是三步法没票，不等于故障。',
+    ],
+  },
+]
+
 
 async function load() {
   loading.value = true
@@ -89,6 +150,22 @@ function boolText(v: boolean | null | undefined, yes = '成立', no = '未成立
 }
 
 const pool = computed(() => data.value?.pool)
+const profile = computed(() => data.value?.entry_profile || null)
+// 确认口径（2026-12-02）：any_bar 时「任一根成立即算数」，文案必须跟着变，
+// 不允许演练固定 14:30、而实盘按 any_bar 判。
+const confirmMode = computed(() => data.value?.judgment?.hit?.confirm_mode || 'last_bar')
+const isAnyBar = computed(() => confirmMode.value === 'any_bar')
+const gateCompare = computed(() => {
+  const p = profile.value
+  if (!p) return []
+  const strict = p.modes?.find(m => m.key === 'strict')?.defaults || {}
+  const loose = p.modes?.find(m => m.key === 'loose')?.defaults || {}
+  return p.gates.map(g => ({
+    label: g.label,
+    strict: strict[g.key] !== false,
+    loose: loose[g.key] === true,
+  }))
+})
 const judge = computed<ChanDrillJudgment | null>(() =>
   data.value ? data.value.judgment[activeJudge.value] : null)
 
@@ -238,6 +315,67 @@ async function runAuto() {
         <template v-else-if="data">
           <!-- 00 总览 -->
           <section v-if="step === 0" class="drill-section">
+            <!-- 口径档位：放在最前面——它是理解其它步骤的前提 -->
+            <div class="drill-section-head">
+              <div>
+                <h3>先看口径：严格 / 宽松两档</h3>
+                <p>
+                  同一套判据，区别只在「哪些条件参与筛选」。当前生效：
+                  <b>{{ profile?.entry_profile_label || '—' }}</b>。
+                  切换只影响新信号；已在途的草稿 / 已批准单仍按建单时口径执行。
+                </p>
+              </div>
+              <span class="badge" :class="profile?.entry_profile === 'loose' ? 'badge-red' : 'badge-green'">
+                {{ profile?.entry_profile_label || '—' }}
+              </span>
+            </div>
+
+            <div v-if="profile" class="table-wrap">
+              <table>
+                <thead>
+                  <tr><th>筛选条件</th><th>严格口径</th><th>宽松口径</th></tr>
+                </thead>
+                <tbody>
+                  <tr v-for="g in gateCompare" :key="g.label">
+                    <td>{{ g.label }}</td>
+                    <td>{{ g.strict ? '参与（不满足不买）' : '不参与' }}</td>
+                    <td>{{ g.loose ? '参与（不满足不买）' : '不参与' }}</td>
+                  </tr>
+                  <tr>
+                    <td>时间止损 / 假突破减半</td>
+                    <td>开启</td>
+                    <td>关闭（可在配置里单独打开）</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+
+            <div v-if="profile?.in_flight?.count" class="drill-callout drill-callout-warn">
+              <b>{{ profile.in_flight.count }} 张单仍按旧口径</b>：这些草稿 / 已批准单继续按建单时
+              的档位走完，切换不影响它们。
+            </div>
+            <div v-if="profile?.note" class="drill-callout">
+              <b>宽松档不是「关掉风控」：</b>{{ profile.note }}
+            </div>
+            <p class="drill-footnote">
+              两档共用的数值口径不变：单日最多新开 2 只、同时最多持有 6 只、四档仓位、
+              单笔风险 ≤0.6%、月回撤 5% 触发暂停/清仓；严格档另外要求第一目标 ≥1.5R
+              （③档 ≥2.0R）才建仓（宽松档不拦，但目标位与实际 R 仍照常计算留档）。
+            </p>
+            <p v-if="profile?.hold?.length" class="drill-footnote">
+              当前两个减半开关：{{ profile.hold.map(h => `${h.label}：${h.enabled ? '开' : '关'}${h.explicit ? '（单独设置）' : '（跟随档位）'}`).join('；') }}
+            </p>
+
+            <h4 class="drill-subtitle">规则速查：每一步看什么、怎样才往下走、不满足会怎样</h4>
+            <div class="drill-excluded-grid">
+              <div v-for="r in RULES" :key="r.title" class="drill-card">
+                <div class="drill-card-head"><b>{{ r.title }}</b></div>
+                <ul class="drill-rule-list">
+                  <li v-for="(l, i) in r.lines" :key="i">{{ l }}</li>
+                </ul>
+              </div>
+            </div>
+
             <div class="drill-hero">
               <div>
                 <span class="badge badge-gray">流程演示 + 使用教程</span>
@@ -333,6 +471,11 @@ async function runAuto() {
                   <p v-if="s.error" class="drill-inline-error">{{ s.error }}</p>
                 </div>
               </div>
+              <p class="drill-footnote">
+                进 = 进入该阶段的只数，出 = 通过只数，剔除 = 两者之差；失败 = 该阶段逐只失败数
+                （补日 K / 补 30 分钟 K 最常见），耗时 = 该阶段真实秒数。
+                出池为 0 通常是三步法没票，不是故障。
+              </p>
 
               <h4 class="drill-subtitle">被剔除的票与原因</h4>
               <div class="drill-excluded-grid">
@@ -594,6 +737,11 @@ async function runAuto() {
                 止损结构位：{{ data.sizing.struct_stop_source }}；本次结构位 {{ fmtNum(data.sizing.struct_stop) }}，
                 ATR14 {{ fmtNum(data.sizing.atr, 3) }}，最终由缠论纪律闸夹取为 {{ fmtNum(data.sizing.computed?.clipped_stop) }}。
               </p>
+              <div class="drill-callout">
+                <b>止损与 0.6% 单笔风险同一口径：</b>止损价先被 ATR 与档位上限夹取，
+                单笔风险上限 0.6% 用的就是这条夹取后的真实幅度，与实盘真正触发止损时完全一致。
+                ATR 无法计算时不出池、不开新仓。
+              </div>
 
               <h4 class="drill-subtitle">委托价怎么来</h4>
               <div v-if="!data.pricing.available" class="drill-empty">
@@ -734,6 +882,14 @@ async function runAuto() {
                   点『发送』只推进前端状态：待发送 → 已发送 → 认领 → 成交回填。
                 </span>
               </div>
+            </div>
+
+            <div class="drill-callout">
+              <b>弹窗三种情况分别怎么处理：</b>
+              窗口未就绪（进程在、交易信号窗口没打开）→ 不推送，命令单保持「已批准」并回报原因；
+              窗口是空壳（找不到「交易信号」列表）→ 拒绝推送并写审计，不猜坐标；
+              正常 → 填单后停在「待发送」，等人点『发送』（默认不自动点）。
+              推送后等窗口超时或点不到 → 记一条失败审计，命令单仍为「待发送」，14:50 撤掉残留行。
             </div>
 
             <div class="drill-log">
@@ -904,6 +1060,8 @@ async function runAuto() {
 .drill-card { background: var(--card-bg); border: 1px solid var(--border); border-radius: var(--radius); padding: 11px 12px; overflow: hidden; }
 .drill-card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .drill-card-hint { margin: 4px 0 8px; font-size: 11px; color: var(--ink-soft); line-height: 1.5; }
+.drill-rule-list { margin: 4px 0 0; padding-left: 16px; font-size: 12px; line-height: 1.65; color: var(--ink-soft); }
+.drill-rule-list li { margin: 2px 0; }
 .drill-reason { max-width: 360px; font-size: 11px; color: var(--ink-soft); line-height: 1.5; }
 .drill-footnote { margin: 8px 0 0; font-size: 11px; color: var(--ink-soft); line-height: 1.6; }
 .drill-seg { display: inline-flex; border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }

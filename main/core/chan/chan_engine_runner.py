@@ -138,7 +138,8 @@ for code in cfg["codes"]:
         df = load_kline_cache(code, "day")
         if df is None or len(df) < 30:
             continue
-        buy = analyze_buy_signals(df, _week_of(code), None) or {}
+        buy = analyze_buy_signals(df, _week_of(code), None,
+                                  cfg.get("entry_gates")) or {}
         rec = buy.get("recommendation") or {}
         sp = bool(spring_signal(df).get("detected"))
         st = bool(st_signal(df).get("detected"))
@@ -207,6 +208,9 @@ for code in cfg["codes"]:
                             > float(_pd.to_numeric(df["close"], errors="coerce")
                                     .tail(20).mean()))),
             "entry_gates": rec.get("entry_gates"),
+            # 口径留痕：本次判定所用档位 + 被档位关掉、只算不拦的闸
+            "entry_profile": cfg.get("entry_profile"),
+            "entry_gates_skipped": rec.get("entry_gates_skipped"),
             "target1": rec.get("target1"), "target2": rec.get("target2"),
             "r1": rec.get("r1"), "r2": rec.get("r2"),
             "target_source": rec.get("target_source"),
@@ -612,6 +616,10 @@ set_asof_date(cfg.get("asof"))
 # False＝旧行为（判定价含当日成型日线/未收盘 30 分钟根）。
 CLOSED_ONLY = bool(cfg.get("closed_bar_only", True))
 EXPECTED = str(cfg.get("expected_bar") or "").strip()   # 例如 "14:30"（收线根新鲜度闸）
+# 持仓期两个减半开关（2026-12-02 口径档位）：缺省 true = 历史行为；
+# loose 档由主进程热读后传 false。止损/止盈/目标失效等铁律不在此开关内。
+TIME_STOP_ON = bool(cfg.get("time_stop_enabled", True))
+FAKE_BREAKOUT_ON = bool(cfg.get("fake_breakdown_reduce_enabled", True))
 
 def _now():
     # 判定时刻由主进程注入（PIT 可复现、可测）；缺省回退本机当前时间
@@ -783,14 +791,14 @@ for pos in cfg["positions"]:
         continue
 
     # 时间止损（文档七 / 4.3-1）：买入 N 日未创新高且破 MA5 → 减半
-    _ts = check_time_stop(item, dfd)
+    _ts = check_time_stop(item, dfd) if TIME_STOP_ON else {"executed": False}
     if _ts.get("executed"):
         rows.append({**pos, "price": cur, "pnl": pnl, "signal": "时间止损",
                      "action": "减半", "detail": _ts["detail"],
                      "judge_bar": judge_bar})
         continue
     # 假突破减半（文档二）：触及前高但未放量 → 触及即减半
-    _fb = check_false_breakout(item, dfd)
+    _fb = check_false_breakout(item, dfd) if FAKE_BREAKOUT_ON else {"executed": False}
     if _fb.get("executed"):
         rows.append({**pos, "price": cur, "pnl": pnl, "signal": "假突破",
                      "action": "减半", "detail": _fb["detail"],
@@ -905,6 +913,16 @@ def run_holdings(positions: List[Dict[str, Any]], asof: Optional[str] = None,
         payload = {"positions": positions, "asof": asof, "now_iso": now_iso,
                    "closed_bar_only": only_closed, "out": out,
                    "expected_bar": expected_bar}
+        # 口径档位热读（每次判定都读；切档不重启）
+        try:
+            from . import chan_entry_profile as entry_profile
+            sw = entry_profile.switches()
+            payload["time_stop_enabled"] = sw["time_stop"]
+            payload["fake_breakdown_reduce_enabled"] = sw["fake_breakdown_reduce"]
+            payload["entry_profile"] = entry_profile.profile()
+        except Exception:  # noqa: BLE001 读不到按历史全开，不改变止损/止盈铁律
+            payload["time_stop_enabled"] = True
+            payload["fake_breakdown_reduce_enabled"] = True
         Path(inp).write_text(
             json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8")
         _run_vendor("持仓判定", _HOLDINGS_RUNNER, [root, inp], root, 600)
@@ -932,11 +950,17 @@ def run_signals(codes: List[str], asof: str) -> Dict[str, Any]:
     威科夫四项（Spring/ST/努力无结果/SOS）各 1 分、≥2 通过，均线取 8 条斐波那契评分。
     """
     root = vendor_path()
+    # 口径档位热读（每次调用都读配置；不在进程启动时缓存）
+    from . import chan_entry_profile as entry_profile
+    gates = entry_profile.engine_gates()
+    profile_name = entry_profile.profile()
     with tempfile.TemporaryDirectory() as td:
         inp = os.path.join(td, "input.json")
         out = os.path.join(td, "output.json")
         Path(inp).write_text(
-            json.dumps({"codes": codes, "asof": asof, "out": out}, ensure_ascii=False),
+            json.dumps({"codes": codes, "asof": asof, "out": out,
+                        "entry_gates": gates, "entry_profile": profile_name},
+                       ensure_ascii=False),
             encoding="utf-8",
         )
         _run_vendor("信号计算", _SIGNAL_RUNNER, [root, inp], root, 600)

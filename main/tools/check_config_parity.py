@@ -78,6 +78,7 @@ ENUM_PATHS: Tuple[str, ...] = (
     "chan.default_engine",
     "chan.execution_mode",
     "chan.confirm_mode",
+    "chan.entry_profile",
     "chan.caliber_mode",
     "chan.universe.source",
     "chan.live_fill.basis",

@@ -298,7 +298,7 @@ be._precompute_gates = lambda code, df, lo, hi, w, rf, thr=None: {
     "mask": {i: 15 for i in range(max(0, lo), hi + 1)}, "demon": None}
 be._ma_score_of = lambda df: (9, "强")
 
-def fake_buy(df, df_week=None, df_30m=None):
+def fake_buy(df, df_week=None, df_30m=None, entry_gates=None):
     last = str(df["date"].iloc[-1])[:10]
     if last == SIGNAL_DAY:
         return {"any_detected": True, "recommendation": {
@@ -470,7 +470,7 @@ be._precompute_gates = lambda code, df, lo, hi, w, rf, thr=None: {
     "mask": {i: 15 for i in range(max(0, lo), hi + 1)}, "demon": None}
 be._ma_score_of = lambda df: (9, "强")
 
-def fake_buy(df, df_week=None, df_30m=None):
+def fake_buy(df, df_week=None, df_30m=None, entry_gates=None):
     if str(df["date"].iloc[-1])[:10] == SIGNAL_DAY:
         return {"any_detected": True, "recommendation": {
             "action": "买入", "type": "测试买点", "entry_price": 10.2,

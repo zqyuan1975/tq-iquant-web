@@ -729,6 +729,18 @@ def _defaults() -> dict:
                 "wyckoff_min_score": 2,
                 "ma_min_score": 5,
             },
+            # 入场口径档位（2026-12-02）：strict（默认，文档口径全闸生效）|
+            # loose（关闭六道入场闸，复现 11 月上线版出票行为）。与
+            # caliber_mode（候选链路口径）互不相干；热读，切档不重启生效。
+            # 两档都保留 ATR 止损夹取/四档仓位/单笔风险/组合约束/三类熔断/
+            # 三步法前置闸/ATR 不可用 fail-closed。
+            "entry_profile": "strict",
+            # 持仓期两个独立减半开关：None = 跟随档位默认（strict true / loose false），
+            # true/false = 显式覆盖。每次判定热读，页面显示生效值。
+            "holdings": {
+                "time_stop_enabled": None,
+                "fake_breakdown_reduce_enabled": None,
+            },
             # 30 分钟量能影子统计（2026-12-01）：只留档、不参与判定、不改变出池与下单。
             # 判定时按日线端「上涨放量（量比 ≥1.0）」同一口径，另算一份「若加量能条件
             # 是否通过」，与 stale/底分型/金叉并列写进判定记录。
