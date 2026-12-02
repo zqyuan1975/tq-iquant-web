@@ -17,7 +17,7 @@
 | core/chan.py（2026-12-02 复盘中枢修复） | b32a993cd5d962ebfca3395e3e1303f480feaec9430e56d5368ab3d974f33983 |
 | strategy/risk.py | e5d28123f70d24bfb83faf52268446a27d03bb1e18a45e2ec09edfa07c027585 |
 | backtest/backtest_engine.py | cb3041d823a9cec0337fb24556ba64d9b345ac2e44acb99853b846af77d3ed37 |
-| reports/report_builder.py | cb428689505384a4943efc24f00aa3c1c61034fb69ecd09bf52ec0be805b68fa（并行未提交改动中，本轮不更新） |
+| reports/report_builder.py | 3b1c4bbb38964fa7352a92eef8e10eb2c6a07b918e695a877b4517392e1cc94e |
 | cache_guard.py | bbeb902f26c2c10946f97f002f0d50a5571f59de9275889ac4796eb890a6ea44 |
 | config.yaml（本机忽略文件，不参与哈希锚定） | 940f174b1056582e0d2b13c3ff005baa944c2626f3db9d914873890cb2ce9330 |
 
@@ -299,9 +299,28 @@
 | strategy/holdings.py | 更新 | 已提交 `ffcad22`（vendored v1.2 对齐）后基线未同步；HEAD 与工作区一致 |
 | cache_guard.py | 更新 | 已提交 `0c33a84` 后基线未同步；HEAD 与工作区一致 |
 | config.yaml | 不更新，改为不参与哈希锚定 | `.gitignore` 第 75 行忽略的本机运行时配置，内容随机器变化；其 `discipline` 段仍由 `test_frozen_v12_matches_config_yaml` 校验 |
-| reports/report_builder.py | **本轮不更新** | 工作区存在并行会话未提交改动（报告判定上下文/分节），HEAD 与基线 `cb42…` 一致；待该线提交后再同步 |
+| reports/report_builder.py | 更新（2026-12-02 收尾） | 09/10 节改渲染平台判定上下文，见第 19 节 |
 
-因此本机 `test_vendor_sync.py` 当前仅 `reports/report_builder.py` 一项漂移；
-在本次提交的干净检出中（不含该并行改动）该项应与基线一致。`LOCAL_ONLY` 中的
-`config.yaml` 只是跳过哈希锚定，不影响 `FROZEN_V12` 阈值校验。
+因此本机 `test_vendor_sync.py` 现已全量对齐（第 19 节的 `report_builder.py`
+改动提交时同步更新了基线）。`LOCAL_ONLY` 中的 `config.yaml` 只是跳过哈希锚定，
+不影响 `FROZEN_V12` 阈值校验。
+
+## 19. reports/report_builder.py 09/10 节改渲染平台判定（2026-12-02 收尾）
+
+- 背景：报告由 vendored `main.py reconcile` 子进程生成，子进程读不到平台库，
+  第九/十节过去只能写死「待检」与通用流程表，等于没有判定。
+- 改后：新增 `_load_report_context(tag)`，读 `CHAN_REPORT_CONTEXT` 环境变量，
+  缺省读 `state/report_context_<YYYYMMDD>.json`（平台侧
+  `core/chan/chan_report_judge_service.py` 原子写）；`report_builder` 只渲染，
+  不自己算结论。
+- 第九节：八条铁律结构化输出（状态图标 + 说明 + 细项 + 证据表，证据首列保持
+  6 位代码、单号以 `#id` 展示）。读不到上下文或 `ok=false` 时**八条统一显示
+  「⏳ 无法判定」**并写明原因，绝不回退静态「待检」或默认通过。
+- 第十节：由「明日操盘流程」改为「当日操盘流程执行核对（报告日 YYYY-MM-DD）」，
+  四个时段（09:15-09:30 / 09:30-14:30 / 14:30-14:50 / 15:00-15:30）逐段给
+  状态、实际时间戳/指标与证据表；无上下文时四段统一「无法判定」。
+- `tag` 提前到函数前部计算（原先在写文件处），供上下文读取与报告命名共用，
+  避免两处口径不一致。
+- 状态口径与 `chan_report_judge_service` 保持一致：只允许
+  `pass/violate/unknown/not_applicable` 四态，`unknown` 不冒充通过。
 

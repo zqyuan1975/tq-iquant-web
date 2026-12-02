@@ -62,7 +62,7 @@ BASELINE_SHA256 = {
     "core/wyckoff.py": "1e2e428495a535e83ffcefab91422f8940b0d0b7578ca110bca8a295598d3cea",
     "data/tdx_client.py": "89b0a5757de21164b75489d2f67e6f59e82359c1a1225586bd136990e81e48aa",
     "backtest/backtest_engine.py": "cb3041d823a9cec0337fb24556ba64d9b345ac2e44acb99853b846af77d3ed37",
-    "reports/report_builder.py": "cb428689505384a4943efc24f00aa3c1c61034fb69ecd09bf52ec0be805b68fa",
+    "reports/report_builder.py": "3b1c4bbb38964fa7352a92eef8e10eb2c6a07b918e695a877b4517392e1cc94e",
     "cache_guard.py": "bbeb902f26c2c10946f97f002f0d50a5571f59de9275889ac4796eb890a6ea44",
     "config.yaml": "940f174b1056582e0d2b13c3ff005baa944c2626f3db9d914873890cb2ce9330",
 }
