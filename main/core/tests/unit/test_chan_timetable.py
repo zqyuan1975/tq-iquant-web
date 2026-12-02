@@ -100,7 +100,8 @@ def test_premarket_collects_market_events_structure(monkeypatch):
     monkeypatch.setattr(svc, "load_events", lambda codes, asof: {
         "ok": True, "count": 0, "events": [], "note": "无事件"})
     monkeypatch.setattr(chan_engine_runner, "run_intraday",
-                        lambda codes, include_forming=False, expected_bar=None: {
+                        lambda codes, include_forming=False, expected_bar=None,
+                        confirm_mode=None: {
         "rows": [{"code": "000333", "entry_ok": False,
                   "detail": "30分MACD未金叉"}]})
 
@@ -253,7 +254,7 @@ def test_postmarket_records_operations_and_three_step(monkeypatch, tmp_path):
     monkeypatch.setattr(chan_data_service, "health", lambda: {
         "target_date": "2026-11-30", "expected_date": "2026-11-30"})
     monkeypatch.setattr(chan_review_service, "rebuild_review",
-                        lambda day: {"date": day, "status": "ok"})
+                        lambda day, postmarket=None: {"date": day, "status": "ok"})
     monkeypatch.setattr(chan_holdings_service, "evaluate",
                         lambda db, asof=None: {"asof": asof, "rows": [{"code": "000333",
                                                                      "signal": "持有"}]})

@@ -8,10 +8,11 @@
   四、核心标的详细操作策略
   五、次日盘中操作指南（入场触发/仓位/止损/大盘风控底线）
   六、补充自选池（备选观察）
-  七、持仓信号监控 / 八、风控状态与绩效 / 九、铁律检查 / 十、明日流程
+  七、持仓信号监控 / 八、风控状态与绩效 / 九、体系铁律检查 / 十、当日操盘流程执行核对
   核心心法
 """
 import os
+import json
 from datetime import datetime
 from typing import Dict, List, Any, Optional
 
@@ -21,6 +22,62 @@ from strategy.risk import position_limit, IRON_RULES
 from strategy.discipline_config import D  # v1.2 单一权威源
 
 REPORT_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "reports")
+
+#: 报告 09/10 节结构化上下文（平台进程写，见 core.chan.chan_report_judge_service）
+_STATUS_ICON = {"pass": "✅", "violate": "❌", "unknown": "⏳", "not_applicable": "➖"}
+_STATUS_TEXT = {"pass": "通过", "violate": "违反", "unknown": "无法判定",
+                "not_applicable": "不适用"}
+
+
+def _load_report_context(tag: str) -> Optional[Dict[str, Any]]:
+    """读平台判定上下文：优先环境变量，缺省 state/report_context_<tag>.json。
+
+    读不到返回 None → 09/10 节统一显示「无法判定（缺少平台判定上下文）」，
+    绝不回退到静态「待检」或默认全部通过。
+    """
+    path = str(os.environ.get("CHAN_REPORT_CONTEXT") or "").strip()
+    if not path:
+        path = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                            "state", "report_context_%s.json" % tag)
+    try:
+        with open(path, encoding="utf-8") as f:
+            data = json.load(f) or {}
+        return data if isinstance(data, dict) else None
+    except (OSError, ValueError):
+        return None
+
+
+def _status_cell(item: Dict[str, Any]) -> str:
+    status = str(item.get("status") or "unknown")
+    return "%s %s" % (_STATUS_ICON.get(status, "⏳"),
+                      item.get("label") or _STATUS_TEXT.get(status, "无法判定"))
+
+
+def _sub_status_cell(item: Dict[str, Any]) -> str:
+    status = str(item.get("status") or "unknown")
+    return "%s %s" % (_STATUS_ICON.get(status, "⏳"),
+                      _STATUS_TEXT.get(status, "无法判定"))
+
+
+def _cell(value: Any, dash: str = "—") -> str:
+    text = str(value if value not in (None, "") else dash)
+    return text.replace("|", "/").replace("\n", " ")
+
+
+def _evidence_table(lines: List[str], items: List[Dict[str, Any]]) -> None:
+    """证据表：首列保持 6 位代码，前端可点击跳信号明细（单号以 #id 展示）。"""
+    items = [e for e in items or [] if isinstance(e, dict)]
+    if not items:
+        return
+    lines.append("")
+    lines.append("| 代码 | 时间 | 单号 | 数值/依据 | 来源 |")
+    lines.append("|---|---|---|---|---|")
+    for e in items[:30]:
+        code = str(e.get("code") or "").strip() or "—"
+        sheet = e.get("sheet_id")
+        lines.append("| %s | %s | %s | %s | %s |" % (
+            _cell(code), _cell(e.get("at")), "#%s" % sheet if sheet else "—",
+            _cell(e.get("value")), _cell(e.get("source"))))
 
 
 def _ensure_dir():
@@ -88,6 +145,7 @@ def build_report(
     screen_notes = meta.get("screen_notes", [])
     filter_diag = meta.get("filter_diag") or {}  # 流动性/风险过滤诊断（2026-11-24）
     asof = meta.get("asof") or ""  # 历史回放截止日（YYYY-MM-DD）；空=实时复盘
+    tag = asof.replace("-", "") if asof else datetime.now().strftime("%Y%m%d")
 
     lines.append(f"# A股实战量化交易体系 · 每日复盘报告")
     lines.append("")
@@ -463,31 +521,98 @@ def build_report(
         lines.append("")
 
     # ============================================================
-    # 九、体系铁律检查
+    # 九、体系铁律检查（结构化：平台侧算好，子进程只渲染）
     # ============================================================
-    rules = (risk_check or {}).get("iron_rules", {}).get("items", [])
-    if rules:
-        lines.append("## 九、体系铁律检查")
+    lines.append("## 九、体系铁律检查")
+    lines.append("")
+    ctx = _load_report_context(tag) or {}
+    review_rules = ctx.get("rules") or []
+    if not ctx.get("ok") or not review_rules:
+        reason = ctx.get("error") or "缺少平台判定上下文"
+        lines.append(f"> ⚠️ 无法判定（{reason}）：本报告未读到平台侧判定结果，"
+                     "八条铁律不显示为通过。")
         lines.append("")
         lines.append("| # | 铁律 | 状态 |")
         lines.append("|---|------|------|")
-        for r in rules:
-            icon = "✅" if r["status"] == "通过" else ("❌" if r["status"] == "违反!" else "⏳")
-            lines.append(f"| {r['idx']} | {r['rule']} | {icon} {r['status']} |")
+        for idx, rule in enumerate(IRON_RULES, 1):
+            lines.append(f"| {idx} | {rule} | ⏳ 无法判定 |")
         lines.append("")
+    else:
+        lines.append("| # | 铁律 | 状态 | 说明 |")
+        lines.append("|---|------|------|------|")
+        for r in review_rules:
+            lines.append("| %s | %s | %s | %s |" % (
+                r.get("idx"), _cell(r.get("rule")), _status_cell(r),
+                _cell(r.get("summary"))))
+        lines.append("")
+        for r in review_rules:
+            subs = r.get("subchecks") or []
+            if not subs:
+                continue
+            lines.append("**%s. %s · 细项**" % (r.get("idx"), _cell(r.get("rule"))))
+            lines.append("")
+            for s in subs:
+                lines.append("- %s %s：%s — %s" % (
+                    s.get("key"), _cell(s.get("label")), _sub_status_cell(s),
+                    _cell(s.get("detail"), "")))
+            lines.append("")
+        for r in review_rules:
+            if r.get("evidence"):
+                lines.append("**%s. 证据**" % r.get("idx"))
+                _evidence_table(lines, r.get("evidence") or [])
+                lines.append("")
+        if ctx.get("data_gaps"):
+            lines.append("> 口径缺口（不判通过）：" + "；".join(
+                str(x) for x in ctx.get("data_gaps")[:6]))
+            lines.append("")
 
     # ============================================================
-    # 十、明日操盘流程
+    # 十、当日操盘流程执行核对（报告日）
     # ============================================================
-    lines.append("## 十、明日操盘流程")
+    day_label = ctx.get("day") or (
+        f"{tag[:4]}-{tag[4:6]}-{tag[6:]}" if len(tag) == 8 else tag)
+    lines.append(f"## 十、当日操盘流程执行核对（报告日 {day_label}）")
     lines.append("")
-    lines.append("| 时间 | 事项 |")
-    lines.append("|------|------|")
-    lines.append("| 9:15-9:30 | 查大盘系统性风险、核心池隔夜消息、确认结构 |")
-    lines.append("| 9:30-14:30 | 不操作、不盯盘，每小时查看一次量能/K线，等待30分钟入场信号 |")
-    lines.append("| 14:30-14:50 | 唯一操作窗口：核对买入条件→现价买入；核对止盈/止损/警惕信号 |")
-    lines.append("| 15:00-15:30 | 盘后复盘：记录操作、更新三步法选股、复盘持仓结构 |")
-    lines.append("")
+    sessions = ctx.get("sessions") or []
+    if not sessions:
+        lines.append("> ⚠️ 无法判定（缺少平台判定上下文）：四个时段均未读取到真实数据。")
+        lines.append("")
+        lines.append("| 时段 | 状态 | 实际时间戳/指标 | 说明 |")
+        lines.append("|---|---|---|---|")
+        for window, title in (("09:15-09:30", "盘前体检"),
+                              ("09:30-14:30", "盘中 30 分钟边界"),
+                              ("14:30-14:50", "唯一操作窗口"),
+                              ("15:00-15:30", "盘后复盘")):
+            lines.append(f"| {window} | ⏳ 无法判定 | — | {title}：无平台数据 |")
+        lines.append("")
+    else:
+        lines.append("| 时段 | 状态 | 实际时间戳/指标 | 说明 |")
+        lines.append("|---|---|---|---|")
+        for s in sessions:
+            metrics = s.get("metrics") or {}
+            metric_bits = []
+            if s.get("at"):
+                metric_bits.append(f"时间 {s.get('at')}")
+            for key in ("runs", "n_recorded", "expected", "n_created",
+                        "n_executed", "n_filled", "operations", "holdings",
+                        "report_mtime"):
+                if metrics.get(key) is not None:
+                    metric_bits.append(f"{key}={metrics[key]}")
+            lines.append("| %s %s | %s | %s | %s |" % (
+                s.get("window"), _cell(s.get("title")),
+                _status_cell(s), _cell("；".join(metric_bits)),
+                _cell(s.get("summary"))))
+        lines.append("")
+        for s in sessions:
+            if s.get("evidence"):
+                lines.append("**%s 证据**" % s.get("window"))
+                _evidence_table(lines, s.get("evidence") or [])
+                lines.append("")
+        if any(s.get("unknown_reason") for s in sessions):
+            lines.append("> 无法判定原因：" + "；".join(
+                f"{s.get('window')}：{s.get('unknown_reason')}"
+                for s in sessions if s.get("unknown_reason")))
+            lines.append("")
 
     # ============================================================
     # 核心心法
@@ -508,8 +633,7 @@ def build_report(
     lines.append("> 交易纪律执行比分析方法更重要：无信号不交易、信号不共振不交易、止损不执行不交易。")
 
     report = "\n".join(lines)
-    # 历史回放用截止日命名单独归档，不覆盖当天实时报告
-    tag = asof.replace("-", "") if asof else datetime.now().strftime("%Y%m%d")
+    # 历史回放用截止日命名单独归档，不覆盖当天实时报告（tag 在函数前部已算）
     path = os.path.join(REPORT_DIR, f"report_{tag}.md")
     with open(path, "w", encoding="utf-8") as f:
         f.write(report)

@@ -760,6 +760,14 @@ def run_boundary(now: Optional[datetime] = None,
                     out["sheets_auto"] = auto_execute_sheets(db2, out["sheets"], now)
                 finally:
                     db2.close()
+    else:
+        # 空池日也写边界标记（2026-12-02）：复盘要能区分「调度器没跑」与
+        # 「跑了但核心池为空」，否则空池日会被误判成未执行流程。
+        try:
+            from .chan_judge_archive import append as _archive_judgment
+            _archive_judgment(day, boundary, [])
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("判定记录留档失败(%s %s)：%s", day, boundary, exc)
     if boundary not in state["boundaries_done"]:
         state["boundaries_done"].append(boundary)
     state["last_run"] = now.isoformat(timespec="seconds")

@@ -164,6 +164,28 @@ def _read_json(path: Path) -> Dict[str, Any]:
         return {}
 
 
+def _append_run(name: str, payload: Dict[str, Any]) -> None:
+    """给当日结果追加一条运行记录（2026-12-02）。
+
+    此前 ``premarket_<day>.json`` / ``postmarket_<day>.json`` 每次覆盖，复盘
+    只能看到最后一次，无法回答「跑了几次」。这里保留最近 20 次的
+    ``at/ok/skipped/errors`` 摘要，旧字段逐字不变。
+    """
+    prev = _read_json(_out_dir() / name)
+    runs = list(prev.get("runs") or [])
+    runs.append({
+        "at": payload.get("at"),
+        "ok": payload.get("ok"),
+        "data_ready": payload.get("data_ready"),
+        "data_settled": payload.get("data_settled"),
+        "skipped": payload.get("skipped"),
+        "errors": list(payload.get("errors") or [])[:10],
+    })
+    payload["runs"] = runs[-20:]
+    payload["n_runs"] = len(runs)
+    payload["first_run_at"] = runs[0].get("at") if runs else None
+
+
 def _load_rows(code: str, period: str = "day", market: str = "A") -> List[dict]:
     path = _cache_dir() / f"{market}_{norm_code(code)}_{period}.json"
     if not path.is_file():
@@ -408,6 +430,7 @@ def premarket(now: Optional[datetime] = None, day: Optional[str] = None) -> Dict
     result["ok"] = bool(result.get("market", {}).get("ok")
                         and result.get("signals", {}).get("ok"))
     state["premarket"] = result
+    _append_run(f"premarket_{day}.json", result)
     _write_json(f"premarket_{day}.json", result)
     return result
 
@@ -639,6 +662,7 @@ def postmarket(now: Optional[datetime] = None, day: Optional[str] = None,
                              f"应落定 {health.get('expected_date')}）：盘后复盘留待重试槽")
         result["ok"] = False
         state["postmarket"] = result
+        _append_run(f"postmarket_{day}.json", result)
         _write_json(f"postmarket_{day}.json", result)
         return result
 
@@ -671,18 +695,8 @@ def postmarket(now: Optional[datetime] = None, day: Optional[str] = None,
                            "error": f"候选链路口径判定失败：{exc}"}
         errors.append(result["chain"]["error"])
 
-    if rebuild:
-        try:
-            rb = review.rebuild_review(day)
-            result["rebuild"] = {k: rb.get(k) for k in ("date", "status", "error")}
-            if rb.get("status") != "ok":
-                errors.append(f"复盘报告重算失败：{rb.get('error')}")
-        except Exception as exc:  # noqa: BLE001
-            result["rebuild"] = {"status": "failed", "error": str(exc)}
-            errors.append(f"复盘报告重算异常：{exc}")
-    else:
-        result["rebuild"] = {"status": "skipped", "reason": "配置关闭"}
-
+    # 操作与持仓复盘先算（2026-12-02）：报告 10 节的「盘后复盘」要带真实
+    # 时间戳/笔数/持仓数；这些在报告生成时必须已就绪，否则只能写「运行中」。
     db = SessionLocal()
     try:
         result["operations"] = _operations(db, day)
@@ -694,6 +708,25 @@ def postmarket(now: Optional[datetime] = None, day: Optional[str] = None,
             errors.append(result["holdings"]["error"])
     finally:
         db.close()
+
+    if rebuild:
+        try:
+            rb = review.rebuild_review(day, postmarket={
+                "at": result["at"], "window": result["window"],
+                "data_ready": data_ready, "data_settled": settled_ok,
+                "operations": result.get("operations"),
+                "holdings": result.get("holdings"),
+                "ok_so_far": not errors,
+                "report_pending": True,
+            })
+            result["rebuild"] = {k: rb.get(k) for k in ("date", "status", "error")}
+            if rb.get("status") != "ok":
+                errors.append(f"复盘报告重算失败：{rb.get('error')}")
+        except Exception as exc:  # noqa: BLE001
+            result["rebuild"] = {"status": "failed", "error": str(exc)}
+            errors.append(f"复盘报告重算异常：{exc}")
+    else:
+        result["rebuild"] = {"status": "skipped", "reason": "配置关闭"}
 
     try:
         sig = _signals(day)
@@ -708,6 +741,7 @@ def postmarket(now: Optional[datetime] = None, day: Optional[str] = None,
 
     result["ok"] = bool(not errors)
     state["postmarket"] = result
+    _append_run(f"postmarket_{day}.json", result)
     _write_json(f"postmarket_{day}.json", result)
     return result
 

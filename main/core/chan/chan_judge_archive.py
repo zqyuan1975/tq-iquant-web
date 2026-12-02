@@ -36,7 +36,11 @@ def day_path(day: str) -> Path:
 
 
 def append(day: str, boundary: str, rows: Iterable[Dict[str, Any]]) -> int:
-    """把某边界的逐票判定并入当日记录文件，返回写入条数（失败返回 0）。"""
+    """把某边界的逐票判定并入当日记录文件，返回写入条数（失败返回 0）。
+
+    空池日也写 ``boundaries[boundary]`` 标记（2026-12-02）：此前无候选票时
+    直接返回 0 且不落盘，复盘无法区分「调度器没跑」与「跑了但核心池为空」。
+    """
     try:
         p = day_path(day)
         data: Dict[str, Any] = {"date": str(day)[:10], "judgments": {}}
@@ -53,6 +57,10 @@ def append(day: str, boundary: str, rows: Iterable[Dict[str, Any]]) -> int:
             rec.update({k: r.get(k) for k in _FIELDS})
             store[f"{boundary}|{code}"] = rec
             n += 1
+        # 边界标记：无论有无候选票都记录本轮确实跑过（empty_pool 区分空池）
+        marks = data.setdefault("boundaries", {})
+        marks[boundary] = {"saved_at": datetime.now().isoformat(),
+                           "n_rows": n, "empty_pool": n == 0}
         p.parent.mkdir(parents=True, exist_ok=True)
         tmp = p.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
@@ -89,7 +97,10 @@ def load_day(day: str) -> Dict[str, Dict[str, Any]]:
 
 
 def boundaries_of(day: str) -> List[str]:
-    """该日已落盘的边界列表（复盘用于标注「记录」覆盖到哪些时点）。"""
+    """该日已落盘的边界列表（复盘用于标注「记录」覆盖到哪些时点）。
+
+    包含 ``boundaries`` 标记：空池日没有逐票记录，但调度器确实跑过该边界。
+    """
     try:
         p = day_path(day)
         if not p.is_file():
@@ -100,4 +111,19 @@ def boundaries_of(day: str) -> List[str]:
     found = set()
     for key in (data.get("judgments") or {}):
         found.add(str(key).split("|", 1)[0])
+    for key in (data.get("boundaries") or {}):
+        found.add(str(key))
     return sorted(found)
+
+
+def boundary_marks(day: str) -> Dict[str, Dict[str, Any]]:
+    """该日各边界的标记（含空池标记）；无文件/坏文件返回空。"""
+    try:
+        p = day_path(day)
+        if not p.is_file():
+            return {}
+        data = json.loads(p.read_text(encoding="utf-8")) or {}
+    except (OSError, ValueError):
+        return {}
+    return {str(k): dict(v) for k, v in (data.get("boundaries") or {}).items()
+            if isinstance(v, dict)}

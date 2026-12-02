@@ -1336,7 +1336,8 @@ def _realtime_today_enabled() -> bool:
         return True
 
 
-def rebuild_review(day: str) -> Dict[str, Any]:
+def rebuild_review(day: str,
+                   postmarket: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """显式 PIT 重算（同步执行，长任务由路由层决定异步化）。
 
     缺口②收口（2026-11-27）：必须以**子进程**运行 vendored ``main.py reconcile``
@@ -1347,25 +1348,52 @@ def rebuild_review(day: str) -> Dict[str, Any]:
     回放边界（2026-12-01）：当日盘后默认走实时模式（不传 ``--date``），让后版的
     「当日全市场选股」链路（双轨换手率/动态量能/20日均额）真正执行；只有历史日期
     才传 ``--date`` 进入回放（回放时 vendored 会禁用选股池，防未来函数）。
+
+    报告 09/10 节（2026-12-02）：子进程读不到平台库，因此先在平台进程算好
+    ``state/report_context_<YYYYMMDD>.json``，再通过 ``CHAN_REPORT_CONTEXT``
+    传给子进程；``report_builder`` 只渲染。算不出来也写 ``ok=False`` 的上下文，
+    报告显示「无法判定」，绝不退回静态「待检」。
     """
     normalized = day.replace("-", "")
     if len(normalized) != 8 or not normalized.isdigit():
         return {"date": day, "status": "failed", "error": "日期格式应为 YYYYMMDD"}
     root = Path(vendor_path())
     from .chan_engine_runner import SUBPROCESS_ENV
+    from . import chan_report_judge_service as judge
     from .subproc import failure_message, vendor_command
 
     formatted = f"{normalized[:4]}-{normalized[4:6]}-{normalized[6:]}"
     realtime = (formatted == datetime.now().strftime("%Y-%m-%d")
                 and _realtime_today_enabled())
     mode = "realtime" if realtime else "replay"
+
+    # 平台侧判定上下文（DB 只在父进程可见）
+    try:
+        from core.db import SessionLocal
+        db = SessionLocal()
+        try:
+            judge.build_and_write(db, formatted,
+                                  in_postmarket=postmarket is not None,
+                                  postmarket=postmarket)
+        finally:
+            db.close()
+    except Exception as exc:  # noqa: BLE001 — 上下文失败不阻断报告生成
+        judge.write_context(formatted, {
+            "ok": False, "version": 1, "day": formatted,
+            "generated_at": datetime.now().isoformat(timespec="seconds"),
+            "error": f"平台判定上下文生成失败：{exc}",
+            "rules": [], "sessions": [], "data_gaps": [],
+        })
+
     argv = ["reconcile"] if realtime else ["reconcile", "--date", normalized]
     cmd = vendor_command(root, "main.py", argv)
+    env = dict(SUBPROCESS_ENV)
+    env["CHAN_REPORT_CONTEXT"] = str(judge.context_path(formatted))
     try:
         proc = subprocess.run(
             cmd,
             cwd=root, capture_output=True, text=True, timeout=900,
-            env=SUBPROCESS_ENV, encoding="utf-8", errors="replace",
+            env=env, encoding="utf-8", errors="replace",
         )
     except subprocess.TimeoutExpired:
         return {"date": day, "status": "failed", "mode": mode,
