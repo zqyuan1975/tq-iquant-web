@@ -4631,8 +4631,8 @@ def record_reconciliation_diff(
 ) -> Optional[dict]:
     """C1 差异台账写入（默认关闭，由 `tq_trade.reconciliation_ledger_enabled` 控制）。
 
-    同一 `(session, diff_type, stock_code)` 的 pending 行复用（更新 actual/delta/
-    detail），不为每次账户刷新新起一行——差异未处理期间值会来回变，逐次追加会
+    同一 `(session, diff_type, stock_code)` 的 pending 行复用（更新 expected/actual/
+    delta/detail），不为每次账户刷新新起一行——差异未处理期间值会来回变，逐次追加会
     把台账刷成噪声。写库失败只告警（差异告警本身已经发出，台账是补强不是主链）。
     """
     try:
@@ -4663,6 +4663,11 @@ def record_reconciliation_diff(
             )
             db.add(row)
         else:
+            # expected 也要随每次核对更新：pending 行被复用时，首见值留在台账里
+            # 会与 detail 里最新的 expected= 打架（同一行两个数）。delta 一直按
+            # 本次 expected/actual 计算，因此这次修正不改变已有行的 delta。
+            if expected is not None:
+                row.expected = expected
             row.actual = actual
             row.delta = delta
             row.detail = (detail or row.detail)

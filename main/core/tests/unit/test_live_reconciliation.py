@@ -74,6 +74,38 @@ def test_diff_ledger_upserts_pending_and_computes_delta():
         db.close()
 
 
+def test_diff_ledger_refreshes_expected_column_on_reuse():
+    """pending 行复用时 expected 也要更新，不能与 detail 里的口径打架。
+
+    首见值 91,615.10 留在台账、detail 里写 73,095.30 会让同一行出现两个数；
+    delta 一直按本次 expected/actual 计算，因此修正 expected 不改变已有 delta。
+    """
+    db = _db()
+    try:
+        _seed(db)
+        first = live_service.record_reconciliation_diff(
+            db, 1, "cash", expected=Decimal("91615.10"),
+            actual=Decimal("90000.00"),
+            detail="virtual=1;expected=91615.10;real=90000.00;diff=-1615.10")
+        assert Decimal(first["expected"]) == Decimal("91615.10")
+
+        second = live_service.record_reconciliation_diff(
+            db, 1, "cash", expected=Decimal("73095.30"),
+            actual=Decimal("73500.00"),
+            detail="virtual=1;expected=73095.30;real=73500.00;diff=404.70")
+        assert second["id"] == first["id"]
+        assert Decimal(second["expected"]) == Decimal("73095.30")   # 与 detail 一致
+        assert Decimal(second["actual"]) == Decimal("73500.00")
+        assert Decimal(second["delta"]) == Decimal("404.70")        # 仍按本次口径
+
+        row = db.query(LiveReconciliationDiff).one()
+        assert Decimal(row.expected) == Decimal("73095.30")         # 历史行已纠正
+        assert "expected=73095.30" in row.detail
+        assert db.query(LiveReconciliationDiff).count() == 1
+    finally:
+        db.close()
+
+
 def test_diff_resolve_state_machine_rejects_second_action():
     db = _db()
     try:
