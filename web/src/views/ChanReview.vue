@@ -929,6 +929,12 @@ function _cells(line: string): string[] {
 function _esc(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
 }
+/** 单元格内联标记：先转义再还原 **粗体**。
+    表格是前端先转成 HTML 再交给 marked 的，不处理的话 `**3574点**` 会带着星号原样显示，
+    风控底线的阈值也就失去强调（实测 2026-12-02 报告）。*/
+function _inline(s: string): string {
+  return _esc(s).replace(/\*\*(.+?)\*\*/g, '<strong>$1</strong>')
+}
 function tablesToPlatformHtml(body: string): string {
   return body.replace(MD_TABLE_RE, (seg) => {
     const lines = seg.trim().split('\n').filter(l => l.trim())
@@ -942,7 +948,7 @@ function tablesToPlatformHtml(body: string): string {
         const num = NUM_CELL_RE.test(c.replace(/,/g, '').replace('，', '.'))
         const cls = num ? ' class="num"' : ''
         const badge = (headers[j] || '').includes('买点') && c && c !== '—' && c !== '-'
-          ? `<span class="badge badge-red">${_esc(c)}</span>` : _esc(c)
+          ? `<span class="badge badge-red">${_esc(c)}</span>` : _inline(c)
         return `<td${cls}>${badge}</td>`
       }).join('')
       return `<tr${codeAttr}>${tds}</tr>`
@@ -968,7 +974,9 @@ function parseReview(md: string) {
   const headLines = lines.slice(0, h2Idx[0])
   const metaText = productNote(headLines.filter(l => l.startsWith('>'))
     .map(l => stripDecor(l.replace(/^>\s?/, ''))).join('\n'))
-  reviewMeta.value = metaText.split(/\n|\||｜/).map(s => s.trim()).filter(Boolean)
+  // 顶部元信息是纯文本 chip（不走 markdown 渲染），去掉 ** 粗体标记，避免露出星号
+  reviewMeta.value = metaText.split(/\n|\||｜/)
+    .map(s => s.trim().replace(/\*\*/g, '')).filter(Boolean)
   reviewMeta.value = reviewMeta.value.filter(s => !s.startsWith('#'))
 
   const bounds = [...h2Idx, lines.length]
@@ -998,6 +1006,145 @@ const mdBodyRef = ref<HTMLElement | null>(null)
 function slugify(text: string): string {
   return text.trim().toLowerCase().replace(/[^\p{L}\p{N}\s_-]/gu, '').trim().replace(/\s+/g, '-')
 }
+
+// ---- 报告正文「关键信息」语义标记 ----
+// 报告正文来自后端 markdown，标签不可改，强调只能靠 CSS 选择器；这里按**文本特征**
+// （three_step.py 的 chan_view 固定文案、报告九/十节的固定表头与状态文案）补一层语义
+// class，颜色全部在 CSS 里走主题变量，亮/暗成对生效。
+// 1) 中枢区间 [a-b] 与「现价位于中枢内/已跌破/已站上」三态；
+// 2) 大盘风控底线表：按行标签分档（上沿/下沿/20日线），点位数字加重；
+// 3) 铁律检查 / 当日流程核对：✅通过 / ❌违反 / ⏳无法判定 / ➖不适用 四态。
+const MD_KEY_RE = /中枢\[(\d+(?:\.\d+)?)-(\d+(?:\.\d+)?)\]|现价已跌破中枢下沿|现价已站上中枢上沿|现价位于中枢内/g
+// 状态格固定是「图标 + 状态词」（report_builder 的 _STATUS_ICON/_STATUS_TEXT），
+// 图标字符集可能随编辑变动，这里剥掉前导非文字符号后按状态词精确匹配。
+const MD_STATUS_CLASS: Record<string, string> = {
+  '通过': 'md-st--pass', '违反': 'md-st--fail', '无法判定': 'md-st--unknown', '不适用': 'md-st--na',
+}
+function statusClassOf(text: string): string {
+  return MD_STATUS_CLASS[text.trim().replace(/^[^\p{L}\p{N}]+/u, '')] || ''
+}
+const MD_KEYLEVEL_LABEL_RE = /中枢下沿|中枢上沿|20日线|上证生命线/g
+const MD_KEYLEVEL_NUM_RE = /(?<==)\d+(?:\.\d+)?/g
+
+/** 按正则把文本节点切成「文本 + 语义 span」，make 返回 null 时保留原文 */
+function wrapTextNode(node: Text, re: RegExp, make: (m: RegExpMatchArray) => HTMLElement | null): boolean {
+  const text = node.nodeValue || ''
+  re.lastIndex = 0
+  if (!re.test(text)) return false
+  re.lastIndex = 0
+  const frag = document.createDocumentFragment()
+  let last = 0
+  for (const m of text.matchAll(re)) {
+    const i = m.index ?? 0
+    if (i > last) frag.appendChild(document.createTextNode(text.slice(last, i)))
+    frag.appendChild(make(m) ?? document.createTextNode(m[0]))
+    last = i + m[0].length
+  }
+  if (last < text.length) frag.appendChild(document.createTextNode(text.slice(last)))
+  node.replaceWith(frag)
+  return true
+}
+
+function collectTextNodes(root: HTMLElement, skip: string): Text[] {
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+  const out: Text[] = []
+  for (let n = walker.nextNode(); n; n = walker.nextNode()) {
+    const p = (n as Text).parentElement
+    if (p && !p.closest(skip)) out.push(n as Text)
+  }
+  return out
+}
+
+function emphasizeKeyInfo(root: HTMLElement) {
+  // 中枢区间 / 现价相对位置
+  collectTextNodes(root, 'pre, code, th, .md-central, .md-pos').forEach((node) => {
+    wrapTextNode(node, MD_KEY_RE, (m) => {
+      if (m[1] !== undefined) {
+        const span = document.createElement('span')
+        span.className = 'md-central'
+        const lo = document.createElement('b')
+        lo.textContent = m[1]
+        const hi = document.createElement('b')
+        hi.textContent = m[2]
+        span.append('中枢[', lo, '-', hi, ']')
+        return span
+      }
+      const span = document.createElement('span')
+      span.className = 'md-pos ' + (m[0].includes('跌破') ? 'md-pos--below'
+        : m[0].includes('站上') ? 'md-pos--above' : 'md-pos--in')
+      span.textContent = m[0]
+      return span
+    })
+  })
+
+  // 关键位参考条：防线名称与点位分别加语义色（下沿=红线、上沿=强势线）
+  root.querySelectorAll<HTMLElement>('blockquote').forEach((bq) => {
+    if (bq.dataset.mdNote === '1') return
+    const text = bq.textContent || ''
+    if (text.includes('关键位参考')) {
+      bq.dataset.mdNote = '1'
+      bq.classList.add('md-keylevels')
+      collectTextNodes(bq, 'pre, code, .md-level-label, .md-level-num').forEach((node) => {
+        wrapTextNode(node, MD_KEYLEVEL_LABEL_RE, (m) => {
+          const span = document.createElement('span')
+          span.className = 'md-level-label'
+            + (m[0].includes('下沿') ? ' md-level-label--lower'
+              : m[0].includes('上沿') ? ' md-level-label--upper' : '')
+          span.textContent = m[0]
+          return span
+        })
+      })
+      collectTextNodes(bq, 'pre, code, .md-level-num').forEach((node) => {
+        wrapTextNode(node, MD_KEYLEVEL_NUM_RE, (m) => {
+          const span = document.createElement('span')
+          span.className = 'md-level-num'
+          span.textContent = m[0]
+          return span
+        })
+      })
+    } else if (text.includes('无法判定')) {
+      bq.dataset.mdNote = '1'
+      bq.classList.add('md-unknown-note')
+    }
+  })
+
+  // 风控底线表 / 状态表
+  root.querySelectorAll<HTMLTableElement>('table').forEach((table) => {
+    if (table.dataset.mdTable === '1') return
+    const heads = Array.from(table.querySelectorAll('thead th'))
+      .map(th => (th.textContent || '').trim())
+    const risk = heads.includes('风险信号') && heads.includes('应对措施')
+    const status = heads.includes('状态') && (heads.includes('铁律') || heads.includes('时段'))
+    if (!risk && !status) return
+    table.dataset.mdTable = '1'
+    if (risk) {
+      table.classList.add('md-table--risk')
+      table.querySelectorAll('tbody tr').forEach((tr) => {
+        const label = tr.querySelector('td')?.textContent || ''
+        tr.classList.add(label.includes('中枢上沿') ? 'md-lvl--upper'
+          : label.includes('中枢下沿') ? 'md-lvl--lower'
+          : label.includes('20日线') ? 'md-lvl--ma' : 'md-lvl--other')
+        tr.querySelectorAll('strong').forEach((s) => {
+          if (/\d/.test(s.textContent || '')) s.classList.add('md-threshold')
+        })
+      })
+    }
+    if (status) {
+      table.classList.add('md-table--status')
+      table.querySelectorAll('tbody td').forEach((td) => {
+        const text = (td.textContent || '').trim()
+        const cls = statusClassOf(text)
+        if (!cls) return
+        td.classList.add('md-st-cell')
+        const span = document.createElement('span')
+        span.className = 'md-st ' + cls
+        span.textContent = text
+        td.textContent = ''
+        td.appendChild(span)
+      })
+    }
+  })
+}
 async function decorateMarkdown() {
   await nextTick()
   const root = mdBodyRef.value
@@ -1026,6 +1173,9 @@ async function decorateMarkdown() {
     table.replaceWith(wrap)
     wrap.appendChild(table)
   })
+  // 关键信息语义标记（中枢/相对位置/风控阈值/铁律四态）：必须在表格折叠前完成，
+  // 折叠会把表格搬进 <details>，之后再查 DOM 仍可行但顺序更绕。
+  emphasizeKeyInfo(root)
   // 报告↔信号明细联动：行首格 6 位代码的表格行点击 → 跳信号明细并筛选
   root.querySelectorAll('tr[data-chan-code]').forEach((tr) => {
     const code = tr.getAttribute('data-chan-code') || ''
@@ -1523,9 +1673,8 @@ void renderedMarkdown
             </span>
           </div>
           <template v-else-if="caliber">
-            <div v-if="caliber.vendor_available === false" class="card chan-msg"
-                 data-test="caliber-vendor-unavailable"
-                 style="border-color:var(--amber);color:var(--orange);margin-bottom:10px">
+            <div v-if="caliber.vendor_available === false" class="card chan-msg caliber-warn"
+                 data-test="caliber-vendor-unavailable" style="margin-bottom:10px">
               对照组无数据（历史日期取不到当时的选股池快照），本次不做差异对比。
               <span class="form-hint" style="display:block;margin-top:4px">
                 {{ caliber.vendor_unavailable_reason || '选股池快照不可用' }}；
@@ -1559,7 +1708,7 @@ void renderedMarkdown
                 <b>对照候选</b>
                 <p class="form-hint" style="margin:4px 0">
                   流动性筛选（双轨换手率 / 动态量能 / 20日均额）＋ 风险筛选（妖股 / 暴雷）</p>
-                <p v-if="caliber.vendor_available === false" class="form-hint"
+                <p v-if="caliber.vendor_available === false" class="form-hint caliber-empty"
                    data-test="caliber-vendor-empty">
                   对照组无数据（历史日期取不到当时的选股池快照），本次不做差异对比</p>
                 <p v-else-if="!caliber.vendor_candidates.length" class="form-hint">当日无候选</p>
@@ -2023,14 +2172,19 @@ void renderedMarkdown
 .flow-step { display:flex; gap:12px; align-items:flex-start; padding:12px 14px; }
 .flow-step-num { font-family:var(--font-serif); color:var(--red); font-size:15px;
   font-variant-numeric:tabular-nums; line-height:1.4; }
-.flow-step-title { font-size:13.5px; font-weight:700; color:var(--ink); margin-bottom:4px; }
+.flow-step-title { font-size:14px; font-weight:700; color:var(--ink); margin-bottom:4px; }
 .flow-step-desc { font-size:12.5px; color:var(--ink-soft); line-height:1.7; }
 .frozen-grid { display:grid; grid-template-columns:repeat(auto-fill, minmax(200px, 1fr)); gap:10px; }
 .frozen-item { display:flex; flex-direction:column; gap:4px; padding:10px 12px;
   border:1px solid var(--line); border-radius:var(--radius); background:var(--hover-bg); }
 .frozen-label { font-size:11.5px; color:var(--ink-soft); }
-.frozen-value { font-size:15px; font-weight:700; color:var(--ink); }
-.form-hint { color:var(--ink-soft); font-size:12px; margin-top:10px; line-height:1.7; }
+.frozen-value { font-size:15px; font-weight:700; color:var(--ink); font-variant-numeric:tabular-nums; }
+/* .form-hint 不在此处覆盖字号：平台统一 11px（style.css），缠论页跟随平台规范，
+   避免同一提示样式在不同页面出现 11/12px 两套。 */
+/* 候选对照：对照组无数据是「不能下结论」的告警，不是普通说明文字 */
+.caliber-warn { border:1px solid var(--amber); background:var(--warn-wash); color:var(--ink); font-weight:600; }
+.caliber-warn .form-hint { color:var(--ink-soft); font-weight:400; }
+.caliber-empty { color:var(--warn); font-weight:600; }
 /* 历史回读：与上方「查询日期」同一排布（标题 + 控件 + 右侧按钮），提示语另起一行。
    日期用原生 type=date（自带日历选择器），不套 .field-select——那条规则带
    appearance:none，会把日历按钮一并抹掉，只剩一个看不出能点的空框。 */
@@ -2173,6 +2327,58 @@ void renderedMarkdown
 .guide-md tr:last-child td { border-bottom: 0; }
 .guide-md th { background: var(--hover-bg); font-weight: 700; white-space: nowrap; }
 .guide-md img { max-width: 100%; height: auto; }
+
+/* ===== 报告关键信息强调 =====
+   正文由后端 markdown 生成（标签不可改），语义 class 由 decorateMarkdown 里的
+   emphasizeKeyInfo 按文本特征打上；颜色全部取主题变量，亮/暗成对生效。 */
+.guide-md .md-central {
+  display: inline-block; padding: 0 5px; border-radius: 3px;
+  background: var(--bg-soft); border: 1px solid var(--line);
+  color: var(--ink); font-weight: 700; font-variant-numeric: tabular-nums;
+}
+.guide-md .md-central b { font-weight: 800; font-variant-numeric: tabular-nums; }
+/* 现价相对中枢三态：震荡=金 / 破位=红 / 走强=绿（沿用平台 badge 的语义色，非涨跌色） */
+.guide-md .md-pos {
+  display: inline-block; padding: 0 7px; border-radius: 999px;
+  border: 1px solid currentColor; font-size: .92em; font-weight: 700; line-height: 1.55;
+}
+.guide-md .md-pos--in { color: var(--orange); background: var(--warn-wash); }
+.guide-md .md-pos--below { color: var(--red); background: var(--red-wash); }
+.guide-md .md-pos--above { color: var(--green); background: var(--green-wash); }
+
+/* 大盘风控底线表：触发点位是决策阈值，最重一档；行首色条标防线档位 */
+.guide-md .md-table--risk td { font-variant-numeric: tabular-nums; }
+.guide-md .md-table--risk .md-threshold {
+  display: inline-block; padding: 0 5px; border-radius: 3px;
+  font-size: 1.05em; font-weight: 800; font-variant-numeric: tabular-nums;
+}
+.guide-md tr.md-lvl--upper .md-threshold { color: var(--orange); background: var(--warn-wash); }
+.guide-md tr.md-lvl--lower .md-threshold { color: var(--red); background: var(--red-wash); }
+.guide-md tr.md-lvl--ma .md-threshold { color: var(--red); background: var(--red-wash); }
+.guide-md tr.md-lvl--upper td:first-child { box-shadow: inset 3px 0 0 var(--orange); }
+.guide-md tr.md-lvl--lower td:first-child { box-shadow: inset 3px 0 0 var(--red); }
+/* 20 日线（上证生命线）是最后一道防线：色条加宽一档，与「降仓」区分 */
+.guide-md tr.md-lvl--ma td:first-child { box-shadow: inset 4px 0 0 var(--red); }
+
+/* 铁律检查 / 当日流程核对四态：违反最重，无法判定次之，不适用最轻 */
+.guide-md .md-st {
+  display: inline-block; padding: 0 8px; border-radius: 999px;
+  border: 1px solid currentColor; font-size: .92em; font-weight: 700; white-space: nowrap;
+}
+.guide-md .md-st--pass { color: var(--green); background: var(--green-wash); }
+.guide-md .md-st--fail { color: var(--red); background: var(--red-wash); font-weight: 800; }
+.guide-md .md-st--unknown { color: var(--orange); background: var(--warn-wash); }
+.guide-md .md-st--na { color: var(--ink-soft); background: transparent; border-style: dashed; }
+
+/* 关键位参考条（防线名 + 点位）与「无法判定」提示条 */
+.guide-md blockquote.md-keylevels { color: var(--ink); font-variant-numeric: tabular-nums; }
+.guide-md blockquote.md-keylevels .md-level-label { font-weight: 700; }
+.guide-md blockquote.md-keylevels .md-level-label--lower { color: var(--red); }
+.guide-md blockquote.md-keylevels .md-level-label--upper { color: var(--green); }
+.guide-md blockquote.md-keylevels .md-level-num { font-weight: 800; color: var(--ink); }
+.guide-md blockquote.md-unknown-note {
+  border-left-color: var(--amber); background: var(--warn-wash); color: var(--ink);
+}
 @media (max-width: 760px) {
   .guide-md { padding: 18px 14px 28px; font-size: 14px; }
   .guide-md h1 { font-size: 22px; }

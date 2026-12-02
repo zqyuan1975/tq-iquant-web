@@ -50,8 +50,9 @@ function summary(p: ChanPoolView | undefined) {
               {{ pools[key].trades ? '参与 14:30 建单' : '仅观察 · 不建单' }}
             </span>
           </div>
-          <div style="font-size:20px;font-weight:700;margin:4px 0">
-            {{ pools[key].count }} <span style="font-size:12px;font-weight:400">只</span>
+          <div style="font-family:var(--font-serif);font-size:20px;font-weight:800;line-height:1.25;
+                      margin:4px 0;font-variant-numeric:tabular-nums">
+            {{ pools[key].count }} <span style="font-family:var(--sans);font-size:12px;font-weight:400">只</span>
           </div>
           <p class="form-hint" style="margin:0 0 4px">规则来源：{{ pools[key].source }}</p>
           <p class="form-hint" style="margin:0 0 4px">判据：{{ pools[key].rule }}</p>

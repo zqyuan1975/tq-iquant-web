@@ -603,6 +603,40 @@ describe('ChanReview.vue — 缠论投研页', () => {
     expect((w.vm as any).$.setupState.searchText).toBe('000333')
   })
 
+  it('报告关键信息强调：中枢区间/相对位置/风控阈值/铁律四态（且表格粗体不再露星号）', async () => {
+    const md = [
+      '## 一、大盘环境判断', '',
+      '**缠论视角：** 最近中枢[3574-3702]（2026-09-01~2026-11-26，现价已跌破中枢下沿）', '',
+      '### 大盘风控底线', '',
+      '| 风险信号 | 应对措施 |', '|---|---|',
+      '| 上证指数有效跌破 **3608点**（20日线） | 上证生命线 3574.27 破位则清仓观望 |', '',
+      '## 九、体系铁律检查', '',
+      '| # | 铁律 | 状态 | 说明 |', '|---|---|---|---|',
+      '| 1 | 无量化信号不交易 | ❌ 违反 | 当日成交 1 笔 |',
+      '| 2 | 买入只在14:30-14:50 | ✅ 通过 | 窗口内建单 |',
+      '| 3 | 止损无条件执行 | ⏳ 无法判定 | 缺数据 |',
+      '| 4 | 不做ST股 | ➖ 不适用 | 无买入 |',
+      '',   // 表格尾部留空行：MD_TABLE_RE 按「以换行结尾的行」匹配
+    ].join('\n')
+    vi.mocked(getChanReview).mockResolvedValue({ date: '2026-11-25', markdown: md })
+    const w = mount(ChanReview)
+    await flushPromises()
+    await vi.waitFor(() => expect(w.find('.md-st--fail').exists()).toBe(true))
+
+    // 中枢区间与现价相对位置（三种状态各一色，这里验破位态）
+    expect(w.find('.md-central').text()).toContain('3574')
+    expect(w.find('.md-pos--below').text()).toContain('已跌破中枢下沿')
+    // 风控底线表：阈值数字可定位，且不与星号一起显示
+    expect(w.find('.md-table--risk').exists()).toBe(true)
+    expect(w.find('.md-threshold').text()).toBe('3608点')
+    expect(w.text()).not.toContain('**3608点**')
+    // 铁律四态
+    expect(w.find('.md-st--fail').text()).toContain('违反')
+    expect(w.find('.md-st--pass').text()).toContain('通过')
+    expect(w.find('.md-st--unknown').text()).toContain('无法判定')
+    expect(w.find('.md-st--na').text()).toContain('不适用')
+  })
+
   it('信号明细行「图」→ 内嵌缠论结构图查看器', async () => {
     const w = mount(ChanReview)
     await flushPromises()

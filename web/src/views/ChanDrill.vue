@@ -1130,7 +1130,7 @@ async function runAuto() {
 .drill-bar-row.is-hit td { box-shadow: inset 0 -2px 0 var(--green); }
 .drill-bar-row.is-archive td { color: var(--ink-faint); }
 .drill-bar-row.is-open td { background: var(--hover-bg); }
-.drill-tag { display: inline-block; margin-left: 6px; font-size: 9.5px; color: var(--ink-faint); }
+.drill-tag { display: inline-block; margin-left: 6px; font-size: 10px; color: var(--ink-faint); }
 .drill-source { font-size: 10.5px; color: var(--ink-faint); white-space: nowrap; }
 .drill-bar-detail td { background: var(--bg-soft); font-size: 11.5px; color: var(--ink-soft); line-height: 1.7; }
 .drill-detail-sep { margin: 0 6px; color: var(--line-strong); }

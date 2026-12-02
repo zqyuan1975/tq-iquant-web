@@ -782,6 +782,10 @@ function onOffText(v: boolean | null | undefined, on = '开', off = '关'): stri
 function stageText(stage: number): string {
   return stage >= 2 ? '余仓（移动止损）' : stage === 1 ? '一档止盈后' : '首档'
 }
+/** 买点类信号（CHAN_B1/B2/…）：命令单列表里用红色徽章标出买点类型 */
+function isBuySignal(name: string | null | undefined): boolean {
+  return /CHAN_B/i.test(String(name || ''))
+}
 function pnlColor(v: number | null | undefined): string | undefined {
   if (v == null || v === 0) return undefined
   return v > 0 ? 'var(--red)' : 'var(--green)'
@@ -1294,10 +1298,14 @@ onBeforeUnmount(() => {
               <tr v-for="r in pagedRows" :key="r.id">
                 <td class="num">{{ r.id }}</td><td class="num">{{ r.trade_date }}</td>
                 <td class="num">{{ r.code }}</td><td>{{ r.name }}</td>
-                <td>{{ r.signal_name }}</td><td>{{ r.signal_type }}</td>
+                <td><span v-if="r.signal_name" class="badge"
+                          :class="isBuySignal(r.signal_name) ? 'badge-red sig-buy' : 'badge-gray'"
+                          :title="`信号类型 ${r.signal_type || '—'}`">{{ r.signal_name }}</span>
+                  <span v-else>—</span></td>
+                <td>{{ r.signal_type }}</td>
                 <td class="num">{{ r.target_ratio != null ? (Number(r.target_ratio) * 100).toFixed(1) + '%' : '—' }}</td>
                 <td class="num">{{ orderQuantity(r) ?? '—' }}</td>
-                <td class="num">{{ r.stop_price ?? '—' }}</td>
+                <td class="num stop-price">{{ r.stop_price ?? '—' }}</td>
                 <td><span class="badge" :class="statusBadge(r.status)">{{ r.status }}</span>
                   <span v-if="r.hidden" class="badge badge-gray" style="margin-left:4px"
                         :title="`隐藏于 ${r.hidden_at || ''}${r.hidden_reason ? '：' + r.hidden_reason : ''}`">已隐藏</span>
@@ -1370,7 +1378,7 @@ onBeforeUnmount(() => {
                 <td class="num">{{ h.quantity }}</td>
                 <td class="num">{{ h.entry_price?.toFixed(2) }}</td>
                 <td class="num">{{ h.price?.toFixed(2) }}</td>
-                <td class="num" :style="{color: Number(h.pnl) >= 0 ? 'var(--red)' : 'var(--green)'}">
+                <td class="num" :class="Number(h.pnl) >= 0 ? 'pnl-up' : 'pnl-down'">
                   {{ (Number(h.pnl) * 100).toFixed(2) }}%</td>
                 <td><span class="badge" :class="h.signal === '止损' ? 'badge-red' : h.signal === '止盈' ? 'badge-green' : h.signal === '成型根告警' ? 'badge-orange' : 'badge-blue'">{{ h.signal }}</span></td>
                 <td>{{ h.action }}</td><td class="detail-cell" :title="h.detail">{{ h.detail }}</td>
@@ -1732,11 +1740,11 @@ onBeforeUnmount(() => {
                     <td>{{ h.name || '—' }}</td>
                     <td class="num">{{ h.quantity }}</td>
                     <td class="num">{{ h.available ?? '—' }}</td>
-                    <td>{{ stageText(h.tp_stage) }}</td>
+                    <td><span class="tp-stage" :class="{ 'tp-stage--moved': h.tp_stage >= 1 }">{{ stageText(h.tp_stage) }}</span></td>
                     <td class="num">{{ h.entry_price?.toFixed(2) ?? '—' }}</td>
                     <td class="num">{{ h.price?.toFixed(2) ?? '—' }}</td>
-                    <td class="num">{{ h.stop_line?.toFixed(3) ?? '—' }}</td>
-                    <td class="num">{{ pctText(h.distance_to_stop_pct) }}</td>
+                    <td class="num stop-line">{{ h.stop_line?.toFixed(3) ?? '—' }}</td>
+                    <td class="num dist-stop" :class="{ 'is-breach': h.distance_to_stop_pct != null && h.distance_to_stop_pct <= 0 }">{{ pctText(h.distance_to_stop_pct) }}</td>
                     <td class="num">{{ h.next_tp_price?.toFixed(2) ?? '—' }}</td>
                     <td class="num">{{ pctText(h.distance_to_tp_pct) }}</td>
                   </tr>
@@ -1938,7 +1946,7 @@ onBeforeUnmount(() => {
 .form-line { display:flex; flex-wrap:wrap; gap:10px 16px; align-items:center; margin-bottom:10px; }
 .form-line label { display:inline-flex; align-items:center; gap:6px; color:var(--ink-soft); font-size:12px; }
 .form-line .field-select { width:auto; min-width:88px; }
-.form-hint { color:var(--ink-soft); font-size:12px; margin-top:10px; line-height:1.6; }
+/* .form-hint 不覆盖字号：跟随平台 11px（style.css），避免缠论页与其它页面两套提示字号 */
 .chan-warn-chip { color:var(--red); border-color:var(--red); background:var(--red-wash); }
 .gate-ok { color:var(--green); font-size:12px; margin-top:8px; }
 .detail-cell { max-width:340px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; color:var(--ink-soft); }
@@ -1955,16 +1963,30 @@ onBeforeUnmount(() => {
   font-size:13px; font-weight:600; margin-bottom:8px; }
 .monitor-row { display:flex; justify-content:space-between; gap:10px; padding:2px 0;
   color:var(--ink-soft); }
-.monitor-row b { color:var(--ink); font-weight:500; text-align:right; }
+.monitor-row b { color:var(--ink); font-weight:500; text-align:right; font-variant-numeric:tabular-nums; }
 .monitor-note { margin-top:6px; color:var(--ink-soft); font-size:11.5px; line-height:1.5; }
 .monitor-list { margin:6px 0 0; padding-left:16px; color:var(--ink-soft); font-size:11.5px;
   line-height:1.6; max-height:96px; overflow:auto; }
 .monitor-list li { overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .monitor-steps { display:flex; flex-wrap:wrap; gap:4px 10px; align-items:flex-start; margin:4px 0; }
 .monitor-steps span { display:inline-flex; flex-direction:column; align-items:center; min-width:52px; }
-.monitor-steps b { font-size:15px; color:var(--ink); }
+/* 漏斗关键数字走平台「指标大数」规范：衬线体 + 800 + 等宽数字（同投资看板 hero 数字） */
+.monitor-steps b { font-family:var(--font-serif); font-size:16px; font-weight:800; color:var(--ink);
+  font-variant-numeric:tabular-nums; line-height:1.25; }
 .monitor-steps i { font-style:normal; font-size:11px; color:var(--ink-soft); }
 .monitor-steps em { font-style:normal; color:var(--ink-soft); align-self:center; }
+
+/* 持仓监控（06）：浮盈亏 / 止损线 / 档位 / 距止损 的关键值强调 */
+.pnl-up { color:var(--red); font-weight:700; }
+.pnl-down { color:var(--green); font-weight:700; }
+.stop-line { color:var(--orange); font-weight:700; }
+.dist-stop.is-breach { color:var(--red); font-weight:800; }
+.tp-stage { display:inline-block; padding:0 7px; border-radius:999px; font-size:11px;
+  border:1px solid var(--line); color:var(--ink-soft); white-space:nowrap; }
+.tp-stage--moved { color:var(--gold); border-color:var(--gold); background:var(--gold-wash); font-weight:700; }
+/* 命令单（05）：买点类型与止损价 */
+.sig-buy { font-weight:700; }
+.stop-price { color:var(--amber); font-weight:700; }
 .chan-sev-ok { color:var(--ink-soft); border-color:var(--line); background:transparent; }
 .chan-sev-warn { color:var(--orange); border-color:var(--orange); background:transparent; }
 .chan-sev-error { color:var(--red); border-color:var(--red); background:var(--red-wash); }

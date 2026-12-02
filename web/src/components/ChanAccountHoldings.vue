@@ -136,10 +136,10 @@ const STAGE_TEXT: Record<number, string> = {
               <td class="num">{{ p.available ?? '—' }}</td>
               <td class="num">{{ fmtPrice(p.cost) }}</td>
               <td class="num">{{ fmtPrice(p.price) }}</td>
-              <td class="num" :class="pnlClass(p.pnl_pct)">{{ fmtPct(p.pnl_pct) }}</td>
+              <td class="num pnl" :class="pnlClass(p.pnl_pct)">{{ fmtPct(p.pnl_pct) }}</td>
               <td class="num" :title="p.peak_basis">{{ fmtPrice(p.peak) }}</td>
-              <td>{{ STAGE_TEXT[p.tp_stage] || p.tp_stage }}</td>
-              <td class="num">{{ fmtPrice(p.stop_line, 3) }}</td>
+              <td><span class="tp-stage" :class="{ 'tp-stage--moved': p.tp_stage >= 1 }">{{ STAGE_TEXT[p.tp_stage] || p.tp_stage }}</span></td>
+              <td class="num stop-line">{{ fmtPrice(p.stop_line, 3) }}</td>
               <td>
                 <template v-if="p.judged">
                   {{ p.signal }} → <b>{{ p.action }}</b>
@@ -211,6 +211,12 @@ const STAGE_TEXT: Record<number, string> = {
 </template>
 
 <style scoped>
-.up { color: var(--red); }
-.down { color: var(--green); }
+/* 浮盈亏：红涨绿跌（平台 A 股口径），加重一档让盈亏从数字列里跳出来 */
+.up { color: var(--red); font-weight: 700; }
+.down { color: var(--green); font-weight: 700; }
+/* 移动止盈线（= 当前止损线）是决策阈值，走预警色而不是正文色 */
+.stop-line { color: var(--orange); font-weight: 700; }
+.tp-stage { display: inline-block; padding: 0 7px; border-radius: 999px; font-size: 11px;
+  border: 1px solid var(--line); color: var(--ink-soft); white-space: nowrap; }
+.tp-stage--moved { color: var(--gold); border-color: var(--gold); background: var(--gold-wash); font-weight: 700; }
 </style>
