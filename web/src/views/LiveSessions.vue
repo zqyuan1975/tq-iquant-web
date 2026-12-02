@@ -611,8 +611,8 @@ const sessionChannelBadgeTitle = computed(() => {
   const channels = [...new Set(watchdogAlarms.value.map((a) => a.channel).filter(Boolean))]
   return channels.length > 0 ? `${base}。活跃告警通道：${channels.join(' / ')}` : base
 })
-// 原生分钟数据源（会话详情 minute_source）：默认关闭时展示启用说明；开启后
-// 常驻展示最后前进时刻，停顿时按滞后秒数升级为醒目告警。
+// 原生分钟数据源（会话详情 minute_source）：默认开启；未启用（开关关或会话未运行）时
+// 展示启用说明，启用后常驻展示最后前进时刻，停顿时按滞后秒数升级为醒目告警。
 const minuteSource = ref<any>(null)
 // 分钟下载观测（只读）：取数路由 / 下载线程 / 覆盖缺口；缺字段时组件自行兜底
 const minuteRoute = ref<any>(null)
@@ -3181,7 +3181,7 @@ onUnmounted(() => {
     <button @click="openCreate" class="btn btn-primary">+ 新建实盘</button>
   </PageHeader>
 
-  <!-- 盘中数据轮询常驻提示（不可关闭）：默认关闭原生源时给出启用方式与差异；
+  <!-- 盘中数据轮询常驻提示（不可关闭）：默认开启；本层未启用时给出启用方式与差异，
        开启后展示最后前进时刻，minute_source.stalled 时升级为醒目告警。 -->
   <div class="card minute-source-banner"
        :class="{ 'minute-source-alert': minuteSourceAlert,
@@ -3193,9 +3193,10 @@ onUnmounted(() => {
         <template v-if="!minuteSource?.enabled">
           取数顺序固定为<b>自有库 → 盘快照 → 末级通达信本地</b>：自有库由内置下载器直接写
           <code>minute_store.sqlite3</code>，<b>不需要任何外部工具</b>；快照由行情推送合成，
-          同样不依赖外部工具。只有想让「末级本地源」也有当日分钟时，才需要运行
-          「TDX数据工具.exe」把 <code>.lc1</code> 写到 <code>tdx_path</code>，并在 config.yaml
-          设置 <code>live.native_minute.enabled: true</code>（可选
+          同样不依赖外部工具。这两层默认开启，且内置下载器<b>只在实盘会话运行时</b>才拉数写库，
+          未运行会话不联网、不写库。当前未看到末级本地源启用（开关为 false 或会话未运行）：
+          如需恢复末级兜底，请运行「TDX数据工具.exe」把 <code>.lc1</code> 写到 <code>tdx_path</code>，
+          并把 config.yaml 的 <code>live.native_minute.enabled</code> 设为 <code>true</code>（可选
           <code>stall_timeout_seconds</code>，默认 180）后重启实盘会话；
           此时 1m 读原生 <code>.lc1</code>、5m 读 <code>.lc5</code>，15m/30m/1h 走原生周期，
           只使用已闭合 bar；末级源停滞只会跳过这一层，不影响自有库/快照。
@@ -3243,9 +3244,10 @@ onUnmounted(() => {
       <div class="minute-live-body">
         <p>分钟级回测与实盘存在差异，主要有三处：</p>
         <ol>
-          <li><b>数据源</b>：回测取 TQ 原生分钟线；实盘默认由行情快照合成（5–30s 采样、60s 发布），
-            可能丢 bar、首根不完整、成交量跨分钟串位。开启原生分钟源后与回测同源，但依赖外部 TDX
-            数据工具持续写盘，停写超过 180 秒会自动回落快照并留痕。</li>
+          <li><b>数据源</b>：回测取 TQ 原生分钟线；实盘按「自有库 → 行情快照 → 通达信本地原生」
+            三级取数且默认全部开启：自有库由内置下载器写入并优先读取（与回测同源），末级原生依赖
+            外部 TDX 数据工具持续写盘，停写超过 180 秒自动回落快照并留痕，快照可能丢 bar、首根
+            不完整、成交量跨分钟串位。内置下载器只在实盘会话运行时才拉数写库，未运行会话不联网。</li>
           <li><b>成交</b>：回测按下一根开盘必成交；实盘按信号 bar 收盘价挂限价、默认不追价、
             180 秒未成交撤单，实测约 7.2% 买单、7.9% 卖单在信号价未成交，成交均价偏劣。</li>
           <li><b>部署绑定</b>：只建立绑定关系，实盘按当前策略行重建，不继承策略、周期、risk_timing、
@@ -6168,7 +6170,7 @@ onUnmounted(() => {
         </div>
 
         <div class="form-group">
-          <label class="group-label">七、本轮新增能力与开关（2026-11-18，默认全部关闭）</label>
+          <label class="group-label">七、本轮新增能力与开关（2026-11-18 起；除分钟数据链外默认关闭）</label>
           <div class="guide-block">
             <p class="guide-step"><b>告警外发（notify）</b>：总开关 notify.enabled 默认 false；飞书
               notify.channel=feishu + webhook_url/secret，企微 notify.wecom.webhook_url，邮件
@@ -6187,12 +6189,15 @@ onUnmounted(() => {
               live.cross_check.enabled 默认 false、sample_size=5、max_dev_pct=1.0（次日生效，关闭＝不校验）；
               backtest.kline_cache.enabled 默认 false、dir=data/kline_cache、today_ttl_seconds=300
               （每次回测即时读取，关闭＝每次直连数据源）。</p>
-            <p class="guide-step"><b>原生分钟数据源（可选，默认关）</b>：live.native_minute.enabled
-              默认 false、stall_timeout_seconds=180（<b>需重启会话</b>）。开启＝盘中 1m 读本地原生
-              .lc1、5m 读 .lc5、15m/30m/1h 走原生周期（与回测同源），只取标签 ≤ 墙钟的已闭合 bar，
-              判新只看 bar 标签前进；依赖外部「TDX数据工具.exe」持续写入 D:\zd_zyb 且清单已更新，
-              超过 stall_timeout_seconds 不前进 → 自动回落快照合成并留痕（WARNING + risk 事件），
-              恢复前进自动切回。关闭＝行为与接入前一致（快照合成）。
+            <p class="guide-step"><b>分钟数据链（默认开启）</b>：live.native_minute.enabled 默认 true、
+              stall_timeout_seconds=180；live.minute_download.enabled 默认 true、store_first 默认 true
+              （<b>需重启会话</b>）。取数顺序＝自有库（内置下载器写 minute_store.sqlite3）→ 盘中快照
+              → 末级通达信本地原生（1m 读 .lc1、5m 读 .lc5、15m/30m/1h 走原生周期，与回测同源，
+              只取标签 ≤ 墙钟的已闭合 bar，判新只看 bar 标签前进）。
+              <b>「默认开启」不等于进程启动就联网</b>：内置下载线程只在实盘会话运行时才启动，
+              会话运行才拉数写库，未运行会话不联网、不写库。末级原生依赖外部「TDX数据工具.exe」
+              持续写入 D:\zd_zyb 且清单已更新，超过 stall_timeout_seconds 不前进 → 自动回落快照
+              并留痕（WARNING + risk 事件），恢复前进自动切回。两者都关闭＝行为与接入前一致（仅快照合成）。
               注意：原生源只统一 bar 来源，<b>不会自动开启逐 1m 风控</b>；风控评估时机由策略周期与
               会话三态开关决定，两者彼此独立。</p>
             <p class="guide-step"><b>会话级默认（重启会话生效）</b>：execution_mode 新建默认 alert（历史会话
