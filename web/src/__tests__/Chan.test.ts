@@ -291,7 +291,7 @@ import ChanReview from '../views/ChanReview.vue'
 import ChanLive from '../views/ChanLive.vue'
 import ChanApprovalPanel from '../views/ChanApprovalPanel.vue'
 import ChanDrill from '../views/ChanDrill.vue'
-import { getChanReview, getChanDrill, getChanAccountHoldings, setChanPositionScope } from '../api/chan'
+import { getChanReview, getChanReviewCaliber, getChanDrill, getChanAccountHoldings, setChanPositionScope } from '../api/chan'
 
 describe('ChanReview.vue — 缠论投研页', () => {
   beforeEach(() => vi.clearAllMocks())
@@ -358,6 +358,61 @@ describe('ChanReview.vue — 缠论投研页', () => {
     expect(text).toContain('蓝筹轨日均额 2.5亿')
     // 第 4 条边界：暴雷判据的边界必须写在页面上
     expect(text).toContain('暴雷判据目前只有行情形态代理')
+  })
+
+  it('复盘第二节三步法三张表默认展开，行尾「图」打开结构图（行本身仍跳明细）', async () => {
+    const rows = Array.from({ length: 11 }, (_, i) =>
+      `| ${String(600000 + i)} | 初筛 | 通过 |`).join('\n')
+    const table = `| 代码 | 阶段 | 结论 |\n|---|---|---|\n${rows}\n`
+    vi.mocked(getChanReview).mockResolvedValue({
+      date: '2026-11-25',
+      markdown: `# 复盘\n\n## 二、选股系统三步法执行过程\n\n${table}\n\n## 五、候选池\n\n${table}\n`,
+    } as never)
+    const w = mount(ChanReview)
+    await flushPromises()
+    await flushPromises()
+    await vi.waitFor(() => {
+      expect(w.findAll('details.md-table-fold').length).toBeGreaterThan(0)
+    })
+
+    const folds = w.findAll('details.md-table-fold')
+    const openFolds = folds.filter(d => (d.element as HTMLDetailsElement).open)
+    expect(openFolds.length).toBeGreaterThan(0)
+    expect(folds.length - openFolds.length).toBeGreaterThan(0)
+    const btn = openFolds[0].find('button')
+    expect(btn.text()).toBe('图')
+
+    await btn.trigger('click')            // 不应触发行跳转
+    await new Promise(r => setTimeout(r, 260))
+    await flushPromises()
+    expect(w.find('[data-test="chan-chart"]').exists()).toBe(true)
+    expect(w.find('[data-test="chan-chart"] iframe').attributes('src'))
+      .toContain('code=600000')
+  })
+
+  it('候选对照失败时结束「计算中」并显示明确错误', async () => {
+    vi.mocked(getChanReviewCaliber).mockRejectedValue(new Error('对照接口 500'))
+    const w = mount(ChanReview)
+    await flushPromises()
+    const panel = w.find('[data-test="caliber-compare"]')
+    expect(panel.find('[data-test="caliber-loading"]').exists()).toBe(false)
+    expect(panel.find('[data-test="caliber-error"]').text()).toContain('对照接口 500')
+  })
+
+  it('候选对照超过硬超时会停止等待并提示（不无限计算中）', async () => {
+    vi.useFakeTimers()
+    try {
+      vi.mocked(getChanReviewCaliber).mockReturnValue(new Promise(() => {}) as never)
+      const w = mount(ChanReview)
+      await vi.advanceTimersByTimeAsync(2_000)
+      expect(w.find('[data-test="caliber-loading"]').exists()).toBe(true)
+      await vi.advanceTimersByTimeAsync(181_000)
+      expect(w.find('[data-test="caliber-loading"]').exists()).toBe(false)
+      expect(w.find('[data-test="caliber-error"]').text()).toContain('超时')
+      w.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 
   it('信号明细显示缠论买点与威科夫评分', async () => {
@@ -503,6 +558,8 @@ describe('ChanReview.vue — 缠论投研页', () => {
     const btn = w.findAll('button').find(b => b.text() === '图')
     expect(btn).toBeTruthy()
     await btn!.trigger('click')
+    await new Promise(r => setTimeout(r, 260))   // 开图去抖 180ms（连点只渲染最后一次）
+    await flushPromises()
     const iframe = w.find('iframe')
     expect(iframe.exists()).toBe(true)
     expect(iframe.attributes('src')).toBe('/api/chan/chart?code=000001&date=2026-11-25')

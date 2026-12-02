@@ -750,7 +750,9 @@ def chart(code: str = Query(...), date: Optional[str] = Query(default=None)):
     result = review.chart_html(code, date)
     if result.get("error") or not result.get("html"):
         return err(422, result.get("error") or "图表生成失败")
-    return HTMLResponse(content=result["html"])
+    # 历史日期图不变，允许浏览器缓存；当日图不缓存（盘中会变）。
+    cache = "public, max-age=3600" if date else "no-store"
+    return HTMLResponse(content=result["html"], headers={"Cache-Control": cache})
 
 
 @router.post("/sheet/{sheet_id}/fill")

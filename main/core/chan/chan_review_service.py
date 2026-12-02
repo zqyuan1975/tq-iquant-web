@@ -13,6 +13,7 @@ import os
 import subprocess
 import threading
 import time
+from collections import OrderedDict
 from datetime import date, datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -1268,6 +1269,9 @@ def chart_html(code: str, day: Optional[str] = None) -> Dict[str, Any]:
     """单票缠论结构 HTML 图（K线+笔+中枢+买卖点+上证指数，PIT 截断到 day）。
 
     vendored ``build_html_report`` 子进程生成（与技能 ``main.py html`` 同口径）。
+
+    历史日期（PIT 固定）加进程内 LRU 缓存：报告表格里连续点「图」不必每次
+    重跑子进程（2026-12-02）。当日（``day`` 为空或当天）不缓存，避免盘中陈旧。
     """
     from .chan_engine_runner import run_chart
 
@@ -1280,13 +1284,42 @@ def chart_html(code: str, day: Optional[str] = None) -> Dict[str, Any]:
         n = day.replace("-", "")
         if len(n) == 8 and n.isdigit():
             asof = f"{n[:4]}-{n[4:6]}-{n[6:]}"
+    cache_key = (normalized, asof)
+    if asof:
+        cached = _chart_cache_get(cache_key)
+        if cached is not None:
+            return dict(cached)
     try:
         result = run_chart(normalized, asof=asof)
     except RuntimeError as exc:
         return {"code": normalized, "error": str(exc)[-400:]}
     if result.get("error"):
         return {"code": normalized, "error": result["error"]}
-    return {"code": normalized, "asof": asof, "html": result.get("html")}
+    payload = {"code": normalized, "asof": asof, "html": result.get("html")}
+    if asof:
+        _chart_cache_put(cache_key, payload)
+    return payload
+
+
+_CHART_CACHE: "OrderedDict[tuple, Dict[str, Any]]" = OrderedDict()
+_CHART_CACHE_LOCK = threading.Lock()
+_CHART_CACHE_MAX = 8
+
+
+def _chart_cache_get(key: tuple) -> Optional[Dict[str, Any]]:
+    with _CHART_CACHE_LOCK:
+        if key not in _CHART_CACHE:
+            return None
+        _CHART_CACHE.move_to_end(key)
+        return _CHART_CACHE[key]
+
+
+def _chart_cache_put(key: tuple, value: Dict[str, Any]) -> None:
+    with _CHART_CACHE_LOCK:
+        _CHART_CACHE[key] = value
+        _CHART_CACHE.move_to_end(key)
+        while len(_CHART_CACHE) > _CHART_CACHE_MAX:
+            _CHART_CACHE.popitem(last=False)
 
 
 def _realtime_today_enabled() -> bool:

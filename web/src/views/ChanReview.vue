@@ -1008,6 +1008,41 @@ async function decorateMarkdown() {
     tr.classList.add('chan-link-row')
     tr.addEventListener('click', () => gotoSignals(code))
   })
+  // 第二节「三步法执行过程」的三张表（2026-12-02）：
+  // 1) 行尾加「图」按钮 → 复用单票缠论结构查看器（点行本身仍跳信号明细）；
+  // 2) 这三张表默认展开，其它长表保持折叠（只影响该节，避免整页展开）。
+  const isStepSection = (title: string) => title.includes('三步法执行过程')
+  root.querySelectorAll('.md-table-wrap > table').forEach((table) => {
+    const title = sectionTitleOf(table)
+    if (!isStepSection(title)) return
+    const headRow = table.querySelector('thead tr')
+    if (headRow && !headRow.querySelector('th[data-chan-chart-col]')) {
+      const th = document.createElement('th')
+      th.textContent = '结构图'
+      th.setAttribute('data-chan-chart-col', '1')
+      headRow.appendChild(th)
+    }
+    table.querySelectorAll('tbody tr').forEach((tr) => {
+      const code = tr.getAttribute('data-chan-code') || ''
+      const td = document.createElement('td')
+      if (code) {
+        const btn = document.createElement('button')
+        btn.type = 'button'
+        btn.className = 'btn btn-sm'
+        btn.textContent = '图'
+        btn.title = `查看 ${code} 缠论结构图`
+        btn.addEventListener('click', (e) => {
+          e.stopPropagation()   // 行点击仍走「跳信号明细」，两个入口并存
+          openChart(code)
+        })
+        td.appendChild(btn)
+      } else {
+        td.textContent = '—'
+      }
+      tr.appendChild(td)
+    })
+  })
+
   // 长表格折叠（≥10 行）：复盘报告里候选池/信号表动辄上百行，默认收起，
   // summary 显示行数与前几列表头，点击展开；折叠态内仍可纵向滚动、表头吸顶。
   root.querySelectorAll('.md-table-wrap > table').forEach((table) => {
@@ -1031,6 +1066,8 @@ async function decorateMarkdown() {
     details.appendChild(summary)
     wrap.replaceWith(details)
     details.appendChild(wrap)
+    // 三步法执行过程的三张表默认展开；其余长表保持折叠
+    if (isStepSection(sectionTitleOf(table))) details.open = true
     // 显式接管开合（原生 details 在部分表格滚动容器内点击 summary 不回卷——
     // preventDefault 后手动翻转，保证「展开/收起」双向确定）
     summary.addEventListener('click', (e) => {
@@ -1038,6 +1075,12 @@ async function decorateMarkdown() {
       details.open = !details.open
     })
   })
+}
+
+function sectionTitleOf(el: Element): string {
+  const frame = el.closest('.frame')
+  const t = frame?.querySelector('.frame-title')?.textContent || ''
+  return t.trim()
 }
 watch(reviewSections, decorateMarkdown)
 
@@ -1050,10 +1093,23 @@ function gotoSignals(code: string) {
   }
 }
 
-// ---- 单票缠论结构图（信号明细行 → 内嵌查看器） ----
+// ---- 单票缠论结构图（信号明细行 / 报告表格行 → 内嵌查看器） ----
+// 开图是 vendored 子进程渲染：连续点击只保留最后一次（180ms 去抖），
+// 同一只不重复加载；后端另有历史日期 HTML 缓存（按 code+date）。
 const chartCode = ref('')
-function openChart(code: string) { chartCode.value = code }
-function closeChart() { chartCode.value = '' }
+let chartTimer: number | null = null
+function openChart(code: string) {
+  if (chartTimer != null) window.clearTimeout(chartTimer)
+  if (code === chartCode.value) return
+  chartTimer = window.setTimeout(() => {
+    chartCode.value = code
+    chartTimer = null
+  }, 180)
+}
+function closeChart() {
+  if (chartTimer != null) { window.clearTimeout(chartTimer); chartTimer = null }
+  chartCode.value = ''
+}
 
 // ---- 独立线持仓市值曲线（历史仓位复现小图） ----
 const curveRef = ref<HTMLElement | null>(null)
@@ -1686,16 +1742,6 @@ void renderedMarkdown
       <TablePager :page="page" :page-size="pageSize" :total-pages="totalPages"
         :displayed-count="displayedCount" :total-count="totalCount"
         @update:page="setPage" @update:page-size="setPageSize" />
-      <!-- 单票缠论结构图（vendored build_html_report，PIT 截断到所选日期） -->
-      <div v-if="chartCode" class="card" style="padding:10px;margin-top:12px">
-        <div class="form-line" style="justify-content:space-between;margin-bottom:8px">
-          <b>缠论结构图 · {{ chartCode }}（截至 {{ selectedDate }}）</b>
-          <button class="btn btn-sm" @click="closeChart">收起</button>
-        </div>
-        <iframe :src="`/api/chan/chart?code=${chartCode}&date=${selectedDate}`"
-                style="width:100%;height:760px;border:1px solid var(--line);border-radius:var(--radius);background:var(--card-bg)"
-                :title="`缠论结构图 ${chartCode}`" />
-      </div>
     </div>
 
     <!-- 策略回测 -->
@@ -1833,6 +1879,17 @@ void renderedMarkdown
             平台侧不设可改入口；「同步一致」＝副本与配置镜像逐项相等（漂移时校验会报错）。</p>
         </div>
       </div>
+    </div>
+
+    <!-- 单票缠论结构图（任意 Tab 共用：信号明细行 / 复盘第二节表格行「图」） -->
+    <div v-if="chartCode" class="card" style="padding:10px;margin-top:12px" data-test="chan-chart">
+      <div class="form-line" style="justify-content:space-between;margin-bottom:8px">
+        <b>缠论结构图 · {{ chartCode }}（截至 {{ selectedDate }}）</b>
+        <button class="btn btn-sm" @click="closeChart">收起</button>
+      </div>
+      <iframe :src="`/api/chan/chart?code=${chartCode}&date=${selectedDate}`"
+              style="width:100%;height:760px;border:1px solid var(--line);border-radius:var(--radius);background:var(--card-bg)"
+              :title="`缠论结构图 ${chartCode}`" />
     </div>
   </div>
 </template>
