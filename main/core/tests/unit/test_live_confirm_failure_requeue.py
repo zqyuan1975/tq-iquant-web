@@ -219,3 +219,53 @@ def test_requeued_order_not_picked_up_again(monkeypatch):
     assert row.status == "deferred"
     assert len(eng._signal_bar_deferred) == 1
     db.close()
+
+
+def test_claimed_refs_include_chan_sheet_and_other_sessions():
+    """已认领柜台委托号必须跨入口汇总（平台各会话 + 缠论命令单）。
+
+    旧实现只查本会话 LiveOrder.order_ref：别的会话或缠论已绑定的同一张柜台单
+    仍会被「迟到认领」再绑一次，虚拟账本重复记一笔成交（卖出=重复减仓）。
+    """
+    from core.models import ChanOrderSheet
+
+    db = _db()
+    eng = _engine(db, period="1m")
+    # 平台其它会话已认领的 ref
+    other = LiveOrder(
+        live_session_id=99, portfolio_strategy_id=2, strategy_id=2,
+        stock_code="300019.SZ", trade_type="buy", order_type="limit",
+        price=Decimal("12.51"), quantity=1500, filled_quantity=0,
+        status="submitted", signal_type="OPEN", signal_name="sig",
+        bar_time=datetime(2026, 12, 1, 9, 32), created_at=datetime.now(),
+        order_ref="P-OTHER")
+    db.add(other)
+    # 缠论命令单已认领的 ref（当日 submitted）
+    db.add(ChanOrderSheet(
+        trade_date=datetime(2026, 12, 1).date(), code="300019",
+        signal_name="CHAN_B1", signal_type="OPEN", status="submitted",
+        order_ref="C001", engine="tdx_tq"))
+    db.commit()
+
+    refs = eng._claimed_broker_refs(db)
+    assert {"P-OTHER", "C001"} <= refs
+
+    # 平台自己的未认领单不得再认领这两张柜台单
+    lo = SimpleNamespace(
+        order_ref=None, stock_code="300019.SZ", quantity=1500, trade_type="buy",
+        error_message="order match timeout: no bridge order_ref within 18",
+        **{"id": 1},
+    )
+    orders = [
+        {"direction": 48, "instrument": "300019", "exchange": "SZ",
+         "volume": 1500, "status": 51, "order_ref": "C001"},
+        {"direction": 48, "instrument": "300019", "exchange": "SZ",
+         "volume": 1500, "status": 51, "order_ref": "P-OTHER"},
+    ]
+    assert LiveEngine._adopt_late_broker_order(eng, lo, orders, set(refs)) is False
+    assert lo.order_ref is None
+    # 对照：同一个柜台单若未被任何入口认领，仍可正常认领（不误杀）
+    assert LiveEngine._adopt_late_broker_order(
+        eng, lo, orders[:1], set()) is True
+    assert lo.order_ref == "C001"
+    db.close()

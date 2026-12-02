@@ -5460,6 +5460,55 @@ class LiveEngine:
         except Exception:  # noqa: BLE001 — 配置异常不得打断主循环
             return 1
 
+    #: 「迟到认领」的排除窗口（小时）：只排除最近这段时间内已认领的柜台委托号。
+    _CLAIMED_REF_LOOKBACK_HOURS = 36
+
+    def _claimed_broker_refs(self, db: Session) -> set:
+        """已被**任一入口**认领的柜台委托号集合（平台各会话 + 缠论命令单）。
+
+        「迟到认领」（`_adopt_late_broker_order`）只按「代码 + 方向 + 数量 + 柜台
+        活单状态」匹配，不认入口；若不先排除别处已认领的 ref，平台会把缠论
+        （或其它会话）已经绑定的同一张柜台单再次绑到自己的未认领单上——虚拟账本
+        因此多记一笔成交（卖出场景是重复减仓），而真正的未报出单反而没有足迹。
+
+        只读辅助查询，复用调用方会话（两个调用点都在写入之前）；查询失败回滚并
+        按空集合处理（退化为旧行为：仍可能认领别处的单，但不会中断交易主链路）。
+        """
+        cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(
+            hours=self._CLAIMED_REF_LOOKBACK_HOURS)
+        refs: set = set()
+        try:
+            for (ref,) in (db.query(LiveOrder.order_ref)
+                           .filter(LiveOrder.order_ref.isnot(None),
+                                   LiveOrder.created_at >= cutoff)
+                           .all()):
+                text = str(ref or "").strip()
+                if text:
+                    refs.add(text)
+            # 缠论命令单：当日（含仍在途的跨日 pending_send/submitted）拿到委托号
+            # 即视为它自己的单，平台侧不得再认领。
+            from core.models import ChanOrderSheet
+            today = now_shanghai().date()
+            rows = (db.query(ChanOrderSheet.order_ref)
+                    .filter(
+                        ChanOrderSheet.order_ref.isnot(None),
+                        or_(ChanOrderSheet.trade_date == today,
+                            ChanOrderSheet.status.in_(("submitted", "pending_send"))))
+                    .all())
+            for (ref,) in rows:
+                text = str(ref or "").strip()
+                if text:
+                    refs.add(text)
+        except Exception:  # noqa: BLE001 — 辅助查询失败不得影响交易
+            logger.warning("读取已认领柜台委托号失败，按空集合处理（session %s）",
+                           self.session_id, exc_info=True)
+            try:
+                db.rollback()
+            except Exception:  # noqa: BLE001
+                pass
+            refs = set()
+        return refs
+
     def _retry_unclaimed_rejections(self, db: Session) -> int:
         """TDX「已点击发送但委托表未出现」判 expired/rejected 后补报一次（2026-11-26）。
 
@@ -5506,17 +5555,11 @@ class LiveEngine:
                 "unclaimed-retry: 委托表查询失败（%s），本轮不补报（session %s）",
                 exc, self.session_id)
             return 0
-        # 已被平台任何单认领的柜台 ref：用于区分「本单迟到成交」与「其他单/手工单」
-        try:
-            claimed_refs = set(
-                r[0] for r in db.query(LiveOrder.order_ref).filter(
-                    LiveOrder.live_session_id == self.session_id,
-                    LiveOrder.order_ref.isnot(None),
-                ).all()
-            )
-        except Exception:  # noqa: BLE001 — 查询失败按「无认领」处理（宁拦勿卖）
-            claimed_refs = set()
-        taken_refs: set = set()
+        # 已被平台任一单认领的柜台 ref：用于区分「本单迟到成交」与「其他单/手工单」
+        # 2026-12-02：扩到**跨入口**（其它平台会话 + 缠论命令单）——一张柜台单只能
+        # 属于一个入口，重复认领会把别处的成交算到本单头上（虚拟账本重复记卖出）。
+        claimed_refs = self._claimed_broker_refs(db)
+        taken_refs: set = set(claimed_refs)
         retried = 0
         for lo in rows:
             if lo.id in self._unclaimed_retried:
@@ -17108,7 +17151,9 @@ class LiveEngine:
             broker_orders = self._dispatcher.query_orders()
         except Exception:  # noqa: BLE001
             broker_orders = []
-        taken_refs: set = set()
+        # 已认领 ref 跨入口排除（平台其它会话 + 缠论命令单）：懒加载，只有真的要
+        # 认领时才查一次，避免每个 tick 都多一次辅助查询。
+        taken_refs: Optional[set] = None
         now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
         ports = {p.portfolio_id: p for p in self.portfolios}
         for lo in rows:
@@ -17126,6 +17171,8 @@ class LiveEngine:
                              if created_at.tzinfo else created_at)
             if (now_utc - created_naive) < _ORDER_REF_MATCH_TIMEOUT:
                 continue
+            if taken_refs is None:
+                taken_refs = self._claimed_broker_refs(db)
             if self._adopt_late_broker_order(lo, broker_orders, taken_refs):
                 taken_refs.add(str(lo.order_ref))
                 continue
