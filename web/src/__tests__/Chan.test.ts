@@ -383,7 +383,10 @@ describe('ChanReview.vue — 缠论投研页', () => {
     const ready = JSON.parse(JSON.stringify(chainCoveragePayload))
     ready.market_first.minute30 = 0
     ready.market_first.minute30_coverage = {
-      pool_total: 411, ready: 411, not_ready: 0, by_reason: {}, by_reason_labels: {},
+      pool_total: 411, ready: 411, not_ready: 0,
+      // 故意带一个空档：not_ready==0 时前端必须过滤，不得渲染空分档
+      by_reason: { placeholder: { count: 0, codes: [] } },
+      by_reason_labels: { placeholder: '占位行（当日 8 根 OHLCV 全同）' },
       text: '当日 30 分钟覆盖：池 411 只全部就绪',
     }
     vi.mocked(getChanChain).mockResolvedValueOnce(ready as never)
@@ -392,6 +395,7 @@ describe('ChanReview.vue — 缠论投研页', () => {
     expect(w.find('[data-test="chan-min30-coverage-text"]').text())
       .toBe('当日 30 分钟覆盖：池 411 只全部就绪')
     expect(w.find('[data-test="chan-min30-groups"]').exists()).toBe(false)
+    expect(w.find('[data-test^="chan-min30-group-"]').exists()).toBe(false)
     expect(w.find('[data-test="chan-min30-target-tag"]').exists()).toBe(false)
   })
 

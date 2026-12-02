@@ -130,13 +130,16 @@ const min30Coverage = computed<ChanMinute30Coverage | null>(
 )
 const min30Groups = computed(() => {
   const cov = min30Coverage.value
-  if (!cov) return []
-  return Object.entries(cov.by_reason || {}).map(([key, g]) => ({
-    key,
-    label: cov.by_reason_labels?.[key] || key,
-    count: g?.count ?? (g?.codes?.length || 0),
-    codes: g?.codes || [],
-  }))
+  // not_ready==0 时一律不渲染分档（即使后端异常给了空档），避免空列表
+  if (!cov || !cov.not_ready) return []
+  return Object.entries(cov.by_reason || {})
+    .map(([key, g]) => ({
+      key,
+      label: cov.by_reason_labels?.[key] || key,
+      count: g?.count ?? (g?.codes?.length || 0),
+      codes: g?.codes || [],
+    }))
+    .filter(g => g.count > 0 && g.codes.length > 0)
 })
 // 「达标票缺根」降级成覆盖条里的子标签，不再单独成条
 const min30TargetFailed = computed(() => chain.value?.market_first?.minute30 ?? 0)

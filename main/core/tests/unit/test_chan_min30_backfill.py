@@ -113,6 +113,62 @@ def test_backfill_groups_failures_by_reason(env):
                                       "tq_not_ready": 1}
 
 
+def test_minute30_coverage_invariants(env, monkeypatch):
+    """覆盖口径不变量：分档与 not_ready 同源，任意构造都不得各算各的。
+
+    - ``sum(by_reason[*].count) == not_ready`` 恒成立；
+    - ``ready + not_ready == pool_total``；
+    - ``not_ready == 0`` → ``by_reason`` 必须为空、文案必须是「全部就绪」；
+    - 有未就绪时每档 ``count == len(codes)``，各档名单互不重叠且都属于票池。
+    """
+    _tmp, _cache, uni, _data = env
+    day = "2026-12-01"
+    pool = ["600001", "600002", "600003", "600004",
+            "600005", "600006", "600007"]
+    cases = [
+        {},                                                   # 全就绪
+        {"600002": "placeholder"},                            # 单档单只
+        {"600002": "placeholder", "600003": "no_day_bar",
+         "600004": "day_close_mismatch", "600005": "tq_not_ready",
+         "600006": "day_bars_lt_8", "600007": "bars_lt_30"},  # 五档 + 历史不足
+        {"600002": "placeholder", "600003": "placeholder"},   # 同档多只
+    ]
+    for reasons in cases:
+        def fake_state(code, d=None, _r=reasons):
+            c = str(code).zfill(6)
+            return ({"ready": False, "reason": _r[c]} if c in _r
+                    else {"ready": True})
+
+        monkeypatch.setattr(uni, "minute_state", fake_state)
+        cov = uni.minute30_coverage(pool, day)
+        assert cov["pool_total"] == len(pool)
+        assert cov["ready"] + cov["not_ready"] == cov["pool_total"]
+        assert sum(v["count"] for v in cov["by_reason"].values()) == cov["not_ready"]
+        assert all(v["count"] == len(v["codes"]) for v in cov["by_reason"].values())
+        assert all(len(set(v["codes"])) == len(v["codes"])
+                   for v in cov["by_reason"].values())
+        flat = [c for v in cov["by_reason"].values() for c in v["codes"]]
+        assert len(flat) == len(set(flat)) == cov["not_ready"]
+        assert set(flat) <= set(pool)
+        if cov["not_ready"] == 0:
+            assert cov["by_reason"] == {} and cov["by_reason_labels"] == {}
+            assert cov["text"] == f"当日 30 分钟覆盖：池 {len(pool)} 只全部就绪"
+        else:
+            assert cov["text"] == (f"当日 30 分钟覆盖：池 {len(pool)} 只中"
+                                   f"未就绪 {cov['not_ready']} 只")
+            for key in cov["by_reason"]:
+                assert cov["by_reason_labels"][key]
+
+    # 取数失败原因优先于结构判定（同一只票不能同时计进两档）
+    monkeypatch.setattr(uni, "minute_state",
+                        lambda c, d=None: ({"ready": False, "reason": "placeholder"}
+                                           if str(c).zfill(6) == "600002"
+                                           else {"ready": True}))
+    cov = uni.minute30_coverage(pool, day, {"600002": "tq_not_ready"})
+    assert cov["not_ready"] == 1
+    assert cov["by_reason"] == {"tq_not_ready": {"count": 1, "codes": ["600002"]}}
+
+
 def test_backfill_is_idempotent_when_ready(env):
     _tmp, cache, uni, _data = env
     day = "2026-12-01"
