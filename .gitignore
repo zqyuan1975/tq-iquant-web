@@ -128,3 +128,6 @@ scripts/
 
 # ²øÂÛ½á¹¹Í¼ÔËÐÐ²úÎï£¨vendored build_html_report Êä³ö£¬°´´ÎÉú³É²»Èë¿â£©
 main/vendor/chan_v12/reports/report_*_2*.html
+
+# 本地备份产物（1.38GB，每日一份，仅本机留存，不入库）
+/backup/
