@@ -8018,19 +8018,19 @@ watch(theme, () => {
   cursor: help;
 }
 .caliber-tag.caliber-new {
-  color: #1a7f37;
-  background: rgba(26,127,55,.10);
-  border-color: rgba(26,127,55,.35);
+  color: var(--green);
+  background: var(--green-wash);
+  border-color: var(--green);
 }
 .caliber-tag.caliber-old {
-  color: #9a6700;
-  background: rgba(154,103,0,.10);
-  border-color: rgba(154,103,0,.35);
+  color: var(--gold);
+  background: var(--gold-wash);
+  border-color: var(--gold);
 }
 .caliber-warn {
   margin-left: 8px;
   font-size: 12px;
-  color: #9a6700;
+  color: var(--gold);
 }
 
 /* 区块标题 */

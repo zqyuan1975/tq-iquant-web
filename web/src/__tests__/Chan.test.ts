@@ -7,6 +7,25 @@ vi.mock('vue-router', () => ({
   RouterLink: { props: ['to'], template: '<a><slot /></a>' },
 }))
 
+// 候选对照结果（异步任务 done 状态下挂在 result 上）
+const caliberPayload = vi.hoisted(() => ({
+  day: '2026-11-25',
+  cache_candidates: [{ code: '600000', name: '浦发银行', wyckoff_score: 3, ma_score: 6 }],
+  vendor_candidates: [{ code: '601939', name: '建设银行', track: '低换手蓝筹' }],
+  diff: {
+    cache_only: [],
+    vendor_only: [{ code: '601939', name: '建设银行', stage: 'three_step',
+      reason: '三步法闸未通过（威科夫 0/4、均线 7）' }],
+    vendor_dropped: [{ code: '688187', name: '时代电气', stage: 'liquidity',
+      reason: '蓝筹轨日均额 2.5亿 < 3.0亿' }],
+  },
+  counts: { buy: 13, cache_candidates: 1, vendor_candidates: 1, liquidity_kept: 1,
+    diff_vendor_only: 1, diff_cache_only: 0, diff_vendor_dropped: 1 },
+  thresholds: {}, market_liquidity: {}, screener: {}, no_snapshot: [],
+  vendor_available: true, diff_available: true,
+  note: '暴雷判据目前只有行情形态代理（仅提示，不硬排除）；妖股判据按当日行情逐日判定。',
+}))
+
 vi.mock('../api/chan', () => ({
   getChanReviewDates: vi.fn().mockResolvedValue({
     dates: ['2026-11-18', '2026-11-24', '2026-11-25'],
@@ -41,20 +60,17 @@ vi.mock('../api/chan', () => ({
     candidates: [], rows: [], note: '该日无三步选股候选',
   }),
   getChanReview: vi.fn().mockResolvedValue({ date: '2026-11-25', markdown: '# 复盘\n测试内容' }),  rebuildChanReview: vi.fn(),
-  getChanReviewCaliber: vi.fn().mockResolvedValue({
-    day: '2026-11-25',
-    cache_candidates: [{ code: '600000', name: '浦发银行', wyckoff_score: 3, ma_score: 6 }],
-    vendor_candidates: [{ code: '601939', name: '建设银行', track: '低换手蓝筹' }],
-    diff: {
-      cache_only: [],
-      vendor_only: [{ code: '601939', name: '建设银行', stage: 'three_step',
-        reason: '三步法闸未通过（威科夫 0/4、均线 7）' }],
-      vendor_dropped: [{ code: '688187', name: '时代电气', stage: 'liquidity',
-        reason: '蓝筹轨日均额 2.5亿 < 3.0亿' }],
-    },
-    counts: { buy: 13, cache_candidates: 1, vendor_candidates: 1, liquidity_kept: 1 },
-    thresholds: {}, market_liquidity: {}, screener: {}, no_snapshot: [],
-    note: '暴雷判据目前只有行情形态代理（仅提示，不硬排除）；妖股判据按当日行情逐日判定。',
+  getChanReviewCaliber: vi.fn().mockResolvedValue(caliberPayload),
+  // 异步任务化（2026-12-02）：页面提交任务后轮询状态，不再同步等待完整结果
+  submitChanReviewCaliber: vi.fn().mockResolvedValue({
+    job_id: '2026-11-25', day: '2026-11-25', status: 'done',
+    stage: 'done', stage_label: '完成', elapsed_s: 0.2, cached: true, reused: false,
+    result: caliberPayload,
+  }),
+  getChanReviewCaliberJob: vi.fn().mockResolvedValue({
+    job_id: '2026-11-25', day: '2026-11-25', status: 'done',
+    stage: 'done', stage_label: '完成', elapsed_s: 0.2, cached: true,
+    result: caliberPayload,
   }),
   getChanSignals: vi.fn().mockResolvedValue({
     date: '2026-11-25',
@@ -291,7 +307,8 @@ import ChanReview from '../views/ChanReview.vue'
 import ChanLive from '../views/ChanLive.vue'
 import ChanApprovalPanel from '../views/ChanApprovalPanel.vue'
 import ChanDrill from '../views/ChanDrill.vue'
-import { getChanReview, getChanReviewCaliber, getChanDrill, getChanAccountHoldings, setChanPositionScope } from '../api/chan'
+import { getChanReview, getChanDrill, getChanAccountHoldings, setChanPositionScope,
+  submitChanReviewCaliber, getChanReviewCaliberJob } from '../api/chan'
 
 describe('ChanReview.vue — 缠论投研页', () => {
   beforeEach(() => vi.clearAllMocks())
@@ -390,29 +407,66 @@ describe('ChanReview.vue — 缠论投研页', () => {
       .toContain('code=600000')
   })
 
-  it('候选对照失败时结束「计算中」并显示明确错误', async () => {
-    vi.mocked(getChanReviewCaliber).mockRejectedValue(new Error('对照接口 500'))
+  it('候选对照任务失败时结束「计算中」并显示明确错误与重试入口', async () => {
+    vi.mocked(submitChanReviewCaliber).mockRejectedValue(new Error('对照接口 500'))
     const w = mount(ChanReview)
     await flushPromises()
     const panel = w.find('[data-test="caliber-compare"]')
     expect(panel.find('[data-test="caliber-loading"]').exists()).toBe(false)
     expect(panel.find('[data-test="caliber-error"]').text()).toContain('对照接口 500')
+    expect(panel.find('[data-test="caliber-retry"]').exists()).toBe(true)
   })
 
-  it('候选对照超过硬超时会停止等待并提示（不无限计算中）', async () => {
+  it('候选对照任务长时间未完成时停止轮询并提示（阶段 + 已等待 + 不重复计算）', async () => {
     vi.useFakeTimers()
     try {
-      vi.mocked(getChanReviewCaliber).mockReturnValue(new Promise(() => {}) as never)
+      const running = {
+        job_id: '2026-11-25', day: '2026-11-25', status: 'running' as const,
+        stage: 'signals', stage_label: '计算全量信号（首次 1–3 分钟）',
+        elapsed_s: 5, cached: false, reused: false,
+      }
+      vi.mocked(submitChanReviewCaliber).mockResolvedValue(running as never)
+      vi.mocked(getChanReviewCaliberJob).mockResolvedValue(running as never)
       const w = mount(ChanReview)
       await vi.advanceTimersByTimeAsync(2_000)
-      expect(w.find('[data-test="caliber-loading"]').exists()).toBe(true)
-      await vi.advanceTimersByTimeAsync(181_000)
+      const loading = w.find('[data-test="caliber-loading"]')
+      expect(loading.exists()).toBe(true)
+      expect(loading.text()).toContain('当前阶段：计算全量信号')
+      await vi.advanceTimersByTimeAsync(16 * 60_000)
       expect(w.find('[data-test="caliber-loading"]').exists()).toBe(false)
-      expect(w.find('[data-test="caliber-error"]').text()).toContain('超时')
+      const err = w.find('[data-test="caliber-error"]').text()
+      expect(err).toContain('超时')
+      expect(err).toContain('不会重复计算')
       w.unmount()
     } finally {
       vi.useRealTimers()
     }
+  })
+
+  it('对照组无数据（历史日期取不到快照）时不显示 0 差异结论', async () => {
+    vi.mocked(submitChanReviewCaliber).mockResolvedValue({
+      job_id: '2026-11-25', day: '2026-11-25', status: 'done',
+      stage: 'done', stage_label: '完成', elapsed_s: 1, cached: false, reused: false,
+      result: {
+        ...caliberPayload,
+        vendor_candidates: [],
+        diff: { cache_only: [], vendor_only: [], vendor_dropped: [] },
+        counts: { buy: 13, cache_candidates: 1, vendor_candidates: null, liquidity_kept: null,
+          diff_vendor_only: null, diff_cache_only: null, diff_vendor_dropped: null },
+        vendor_available: false,
+        vendor_unavailable_reason: '选股池快照日期 2026-12-02 ≠ 目标日 2026-11-25',
+        diff_available: false,
+      },
+    } as never)
+    const w = mount(ChanReview)
+    await flushPromises()
+    const panel = w.find('[data-test="caliber-compare"]')
+    expect(panel.find('[data-test="caliber-vendor-unavailable"]').text())
+      .toContain('对照组无数据（历史日期取不到当时的选股池快照），本次不做差异对比')
+    expect(panel.find('[data-test="caliber-vendor-empty"]').exists()).toBe(true)
+    // 不出现「差异 0 只」这类结论性文案
+    expect(panel.find('[data-test="caliber-diff-summary"]').exists()).toBe(false)
+    expect(panel.text()).not.toContain('差异：对照可入池但平台未选出 0 只')
   })
 
   it('信号明细显示缠论买点与威科夫评分', async () => {

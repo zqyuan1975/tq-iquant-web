@@ -127,7 +127,7 @@ const STAGE_TEXT: Record<number, string> = {
             <tr v-for="p in data.positions" :key="p.code" :data-test="'acct-row-' + p.code">
               <td>{{ p.code }} {{ p.name || '' }}</td>
               <td>
-                <span class="status-chip" :style="{ color: p.source === 'chan' ? '#1a7f37' : '#8a6d3b' }">
+                <span class="status-chip" :style="{ color: p.source === 'chan' ? 'var(--green)' : 'var(--gold)' }">
                   {{ p.source === 'chan' ? '缠论' : '外部' }}
                 </span>
                 <div class="form-hint" style="margin:2px 0 0">{{ p.source_text }}</div>
@@ -154,7 +154,7 @@ const STAGE_TEXT: Record<number, string> = {
                   <span class="status-chip">随命令单纳入风控</span>
                 </template>
                 <template v-else>
-                  <span class="status-chip" :style="{ color: p.scope?.authorized ? '#1a7f37' : '#8a6d3b' }"
+                  <span class="status-chip" :style="{ color: p.scope?.authorized ? 'var(--green)' : 'var(--gold)' }"
                         :data-test="'acct-scope-state-' + p.code">
                     {{ p.scope?.authorized ? '已授权·纳入风控' : '未授权·只展示' }}
                   </span>
@@ -211,6 +211,6 @@ const STAGE_TEXT: Record<number, string> = {
 </template>
 
 <style scoped>
-.up { color: #c0392b; }
-.down { color: #1a7f37; }
+.up { color: var(--red); }
+.down { color: var(--green); }
 </style>

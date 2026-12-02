@@ -680,7 +680,7 @@ onUnmounted(stopSummaryPolling)
 
 /* F 抽屉 */
 .board-drawer-overlay {
-  position: fixed; inset: 0; z-index: 40; background: rgba(0, 0, 0, .28);
+  position: fixed; inset: 0; z-index: 40; background: var(--overlay);
   display: flex; justify-content: flex-end;
 }
 .board-drawer {

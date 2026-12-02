@@ -1358,7 +1358,7 @@ onBeforeUnmount(() => {
             </tr></thead>
             <tbody>
               <tr v-for="h in holdings" :key="h.code"
-                  :style="h.reconcile ? { background: 'rgba(196,30,58,0.06)' } : undefined">
+                  :style="h.reconcile ? { background: 'var(--red-wash)' } : undefined">
                 <td class="num">{{ h.code }}</td>
                 <td>
                   {{ h.name || '—' }}
@@ -1727,7 +1727,7 @@ onBeforeUnmount(() => {
                 </tr></thead>
                 <tbody>
                   <tr v-for="h in monitor?.holdings?.rows || []" :key="h.code"
-                      :style="h.stop_broken ? { background: 'rgba(196,30,58,0.06)' } : undefined">
+                      :style="h.stop_broken ? { background: 'var(--red-wash)' } : undefined">
                     <td class="num">{{ h.code }}</td>
                     <td>{{ h.name || '—' }}</td>
                     <td class="num">{{ h.quantity }}</td>
@@ -1944,7 +1944,7 @@ onBeforeUnmount(() => {
 .detail-cell { max-width:340px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; font-size:12px; color:var(--ink-soft); }
 .chan-codes { min-width:260px; }
 .form-check { cursor:pointer; }
-.modal-mask { position:fixed; inset:0; background:rgba(0,0,0,.4); display:flex;
+.modal-mask { position:fixed; inset:0; background:var(--overlay); display:flex;
   align-items:center; justify-content:center; z-index:1000; }
 .modal-box { padding:18px; min-width:420px; }
 /* 运行监控：七块栅格 + 红/黄/中性三档（中性灰，不用红） */

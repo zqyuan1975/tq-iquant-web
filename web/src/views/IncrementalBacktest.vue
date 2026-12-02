@@ -192,7 +192,7 @@ onMounted(async () => {
 
     <div v-if="summary?.latest_validation" class="card" style="padding:12px; margin-bottom:12px">
       <strong>最近一次双跑校验：</strong>
-      <span :style="{ color: summary.latest_validation.status === 'pass' ? '#2f9e44' : '#e5484d' }">
+      <span :style="{ color: summary.latest_validation.status === 'pass' ? 'var(--green)' : 'var(--red)' }">
         {{ summary.latest_validation.status === 'pass' ? '通过' : (summary.latest_validation.status === 'fail' ? '未通过' : '异常') }}
       </span>
       <span class="muted" style="margin-left:12px">
@@ -230,7 +230,7 @@ onMounted(async () => {
             <td>{{ row.trade_date }}</td>
             <td>{{ fmtNum(row.inc_total_value) }}</td>
             <td>{{ fmtNum(row.live_total_value) }}</td>
-            <td :style="{ color: (row.net_dev_pct ?? 0) > (summary?.config.tolerances.max_net_dev_pct ?? 0.5) ? '#e5484d' : undefined }">
+            <td :style="{ color: (row.net_dev_pct ?? 0) > (summary?.config.tolerances.max_net_dev_pct ?? 0.5) ? 'var(--red)' : undefined }">
               {{ fmtPct(row.net_dev_pct) }}
             </td>
             <td>{{ row.inc_trades_count ?? '-' }} / {{ row.live_trades_count ?? '-' }}</td>

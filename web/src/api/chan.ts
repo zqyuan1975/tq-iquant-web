@@ -256,13 +256,22 @@ export interface ChanCaliberCompare {
   vendor_candidates: { code: string; name?: string | null; track?: string | null }[]
   diff: { cache_only: ChanCaliberDiffItem[]; vendor_only: ChanCaliberDiffItem[]
     vendor_dropped: ChanCaliberDiffItem[] }
-  counts: Record<string, number>
+  /** 对照组不可用时差异计数为 null（空集 ≠ 无差异） */
+  counts: Record<string, number | null>
   thresholds: Record<string, unknown>
   market_liquidity: Record<string, unknown>
   screener: Record<string, unknown>
   no_snapshot: string[]
   note: string
   error?: string | null
+  /** 对照组（选股池快照）是否可用；false 时页面不得展示「差异 0 只」结论 */
+  vendor_available?: boolean | null
+  /** 不可用原因（历史日期取不到当时的选股池快照等） */
+  vendor_unavailable_reason?: string | null
+  /** 差异对比是否成立（对照组确实有数据） */
+  diff_available?: boolean
+  /** 选股池快照的落盘时间 */
+  screener_saved_at?: string | null
   /** 链路披露：本次主线走哪条链路、池子来源与规模 */
   caliber_mode?: string
   chain?: string
@@ -271,9 +280,40 @@ export interface ChanCaliberCompare {
   market_first?: ChanChainStatus['market_first']
 }
 
+/** 对照异步任务状态：冷算 1–3 分钟，前端轮询此接口而不是同步等待 */
+export interface ChanCaliberJob {
+  job_id: string
+  day: string
+  status: 'queued' | 'running' | 'done' | 'failed'
+  stage: string
+  stage_label: string
+  /** 已等待秒数（含排队） */
+  elapsed_s: number
+  /** true = 命中了已有结果缓存，未重新计算 */
+  cached: boolean
+  /** 同日期已有任务在跑时复用同一任务，不会重复计算 */
+  reused?: boolean
+  error?: string | null
+  result?: ChanCaliberCompare | null
+}
+
 export async function getChanReviewCaliber(date: string) {
   const res = await api.get<ApiResponse<ChanCaliberCompare>>(
     '/chan/review/caliber', { params: { date }, timeout: 300000 })
+  return res.data.data
+}
+
+/** 提交对照计算任务（同日期并发只跑一份；refresh=true 强制重算） */
+export async function submitChanReviewCaliber(date: string, refresh = false) {
+  const res = await api.post<ApiResponse<ChanCaliberJob>>(
+    '/chan/review/caliber/job', { date, refresh }, { timeout: 20000 })
+  return res.data.data
+}
+
+/** 查询对照任务状态（排队/计算中/完成/失败 + 当前阶段 + 已等待秒数） */
+export async function getChanReviewCaliberJob(jobId: string) {
+  const res = await api.get<ApiResponse<ChanCaliberJob>>(
+    `/chan/review/caliber/job/${encodeURIComponent(jobId)}`, { timeout: 20000 })
   return res.data.data
 }
 

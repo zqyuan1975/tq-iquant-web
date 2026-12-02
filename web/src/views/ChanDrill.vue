@@ -1165,7 +1165,7 @@ async function runAuto() {
 [data-theme="dark"] .drill-tdx-row { border-bottom-color: rgba(255,255,255,.14); }
 .drill-tdx-row label { color: inherit; opacity: .68; }
 .drill-tdx-row b { font-variant-numeric: tabular-nums; }
-.drill-tdx-status { color: #b45309; }
+.drill-tdx-status { color: var(--orange); }
 .drill-tdx-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 8px 12px; border-top: 1px solid rgba(0,0,0,.12); }
 [data-theme="dark"] .drill-tdx-actions { border-top-color: rgba(255,255,255,.12); }
 .drill-send { min-width: 92px; }

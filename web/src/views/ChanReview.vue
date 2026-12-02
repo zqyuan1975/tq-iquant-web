@@ -8,7 +8,7 @@ import TablePager from '../components/TablePager.vue'
 import FieldLabel from '../components/FieldLabel.vue'
 import { useTable } from '../composables/useTable'
 import { useTheme } from '../composables/useTheme'
-import { applyBase, setThemed } from '../utils/chanChartTheme'
+import { applyBase, setThemed, cssVar } from '../utils/chanChartTheme'
 import {
   getChanReviewDates, getChanReview, rebuildChanReview, getChanSignals,
   getChanReviewIntraday,
@@ -16,7 +16,7 @@ import {
   getChanUniverse, rebuildChanUniverse,
   getChanChain, runChanChain,
   type ChanChainStatus, type ChanChainStage,
-  getChanReviewCaliber,
+  submitChanReviewCaliber, getChanReviewCaliberJob,
   getChanDiscipline, getChanBacktestRuns, runChanBacktest, getChanBacktestReportUrl,
   getChanBacktestDetail, deleteChanBacktest,
   getChanDataHealth, refreshChanData,
@@ -609,50 +609,75 @@ const reviewMode = ref<'' | 'realtime' | 'replay'>('')
 const caliber = ref<ChanCaliberCompare | null>(null)
 const caliberError = ref('')
 const caliberLoading = ref(false)
-// 硬超时（2026-12-02）：后端首次复算全量信号可能 1–3 分钟，前端不能无限「计算中」。
-// 成功 / 失败 / 超时三条出口都必须让状态结束并给出可见结果或明确错误。
-const CALIBER_TIMEOUT_MS = 180_000
-const CALIBER_TIMEOUT_SEC = Math.round(CALIBER_TIMEOUT_MS / 1000)
+// 异步任务（2026-12-02）：冷算首次 100 秒以上，同步 HTTP 会把浏览器硬超时顶穿。
+// 改为「提交任务 → 轮询状态」：页面显示已等待秒数与当前阶段；任务在后台执行，
+// 停止轮询（超时/离开）不会中断计算，再点「重新对照」会复用同一任务而不是重跑。
+const CALIBER_POLL_MS = 2_000
+const CALIBER_POLL_MAX_MS = 15 * 60_000
 const caliberElapsed = ref(0)
-let caliberTimer: number | null = null
-let caliberTick: number | null = null
+const caliberStage = ref('')
+const caliberStatus = ref('')
+const caliberCached = ref(false)
+let caliberPollTimer: number | null = null
+let caliberTickTimer: number | null = null
+let caliberSeq = 0
 function clearCaliberTimers() {
-  if (caliberTimer != null) { window.clearTimeout(caliberTimer); caliberTimer = null }
-  if (caliberTick != null) { window.clearInterval(caliberTick); caliberTick = null }
+  if (caliberPollTimer != null) { window.clearTimeout(caliberPollTimer); caliberPollTimer = null }
+  if (caliberTickTimer != null) { window.clearInterval(caliberTickTimer); caliberTickTimer = null }
 }
-async function loadCaliber() {
+const sleep = (ms: number) => new Promise(resolve => window.setTimeout(resolve, ms))
+function applyCaliberJob(job: Awaited<ReturnType<typeof submitChanReviewCaliber>>) {
+  caliberStatus.value = job.status
+  caliberStage.value = job.stage_label || job.stage
+  caliberElapsed.value = Math.max(caliberElapsed.value, Math.round(job.elapsed_s || 0))
+  caliberCached.value = Boolean(job.cached)
+}
+async function loadCaliber(refresh = false) {
   if (!selectedDate.value) return
   clearCaliberTimers()
   const day = selectedDate.value
+  const seq = ++caliberSeq
   caliberLoading.value = true
   caliberError.value = ''
   caliberElapsed.value = 0
-  caliberTimer = window.setTimeout(() => {
-    if (!caliberLoading.value) return
-    caliberLoading.value = false
-    caliberError.value =
-      `对照计算超时（已等待 ${CALIBER_TIMEOUT_SEC} 秒）：` +
-      '后端仍在复算全量信号，已停止等待。稍后点「重新对照」会复用已有缓存，通常几秒内返回；' +
-      '等待期间其余区块可正常查看。'
-  }, CALIBER_TIMEOUT_MS)
-  caliberTick = window.setInterval(() => {
-    if (caliberLoading.value) caliberElapsed.value += 1
+  caliberStage.value = '排队中'
+  caliberStatus.value = 'queued'
+  caliberCached.value = false
+  const startedAt = Date.now()
+  const stale = () => seq !== caliberSeq || day !== selectedDate.value
+  caliberTickTimer = window.setInterval(() => {
+    if (caliberLoading.value) caliberElapsed.value = Math.round((Date.now() - startedAt) / 1000)
   }, 1000)
   try {
-    const d = await getChanReviewCaliber(selectedDate.value)
-    if (day !== selectedDate.value) return   // 切日期后旧响应丢弃
-    caliber.value = d
-    caliberError.value = d?.error || ''
+    let job = await submitChanReviewCaliber(day, refresh)
+    if (stale()) return
+    applyCaliberJob(job)
+    while (job.status === 'queued' || job.status === 'running') {
+      if (Date.now() - startedAt > CALIBER_POLL_MAX_MS) {
+        throw new Error(
+          `对照计算超时（已等待 ${caliberElapsed.value} 秒，当前阶段：${caliberStage.value}）：` +
+          '任务仍在后台执行，已暂停轮询。稍后点「重新对照」会继续等待同一任务，不会重复计算；' +
+          '等待期间其余区块可正常查看。')
+      }
+      await sleep(CALIBER_POLL_MS)
+      if (stale()) return
+      job = await getChanReviewCaliberJob(job.job_id)
+      if (stale()) return
+      applyCaliberJob(job)
+    }
+    if (job.status === 'failed') throw new Error(job.error || '对照计算失败')
+    caliber.value = job.result || null
+    caliberError.value = job.result?.error || ''
   } catch (e: any) {
-    if (day !== selectedDate.value) return
+    if (stale()) return
     caliber.value = null
     caliberError.value = e?.response?.data?.message || e?.message || '对照候选计算失败'
   } finally {
     clearCaliberTimers()
-    if (day === selectedDate.value) caliberLoading.value = false
+    if (!stale()) caliberLoading.value = false
   }
 }
-onBeforeUnmount(clearCaliberTimers)
+onBeforeUnmount(() => { caliberSeq += 1; clearCaliberTimers() })
 const caliberStageText = (s: string) => ({
   liquidity: '流动性闸', risk: '妖股/暴雷闸', no_snapshot: '无选股池快照',
   three_step: '三步法闸',
@@ -855,8 +880,8 @@ function fmtPct(v: number | null | undefined): string {
   return Number.isFinite(n) ? n.toFixed(2) : '—'
 }
 
-// 主题跟随全局 useTheme：页面只用 CSS 变量，无内联画布需重建。
-void theme
+// 主题跟随全局 useTheme：页面只用 CSS 变量，无内联画布需重建；
+// 结构图 iframe 例外（后端产出的是亮色自包含 HTML），暗色下按需注入样式覆盖。
 
 // ---- 复盘报告平台化分段 ----
 // vendored 报告按「## 标题」分节，逐节装进平台 frame 卡片；
@@ -1111,6 +1136,61 @@ function closeChart() {
   chartCode.value = ''
 }
 
+// 浮层开合：Esc 关闭 + 锁背景滚动（关闭/卸载时还原，避免整页滚不动）
+let prevBodyOverflow = ''
+function onChartKeydown(e: KeyboardEvent) {
+  if (e.key === 'Escape') closeChart()
+}
+watch(chartCode, (code) => {
+  if (code) {
+    prevBodyOverflow = document.body.style.overflow
+    document.body.style.overflow = 'hidden'
+    document.addEventListener('keydown', onChartKeydown)
+  } else {
+    document.body.style.overflow = prevBodyOverflow
+    document.removeEventListener('keydown', onChartKeydown)
+  }
+})
+onBeforeUnmount(() => {
+  document.removeEventListener('keydown', onChartKeydown)
+  document.body.style.overflow = prevBodyOverflow
+})
+
+// 结构图 HTML 由后端 vendored 生成，自带亮色内联样式（body/#333、svg 底 #fff）。
+// 暗色下往同源 iframe 文档补一层覆盖，不侵入 vendored 产物；切主题时重注入。
+// 颜色全部取自当前主题变量，避免另维护一套深色常量。
+const chartFrameRef = ref<HTMLIFrameElement | null>(null)
+function chartDarkCss(): string {
+  const bg = cssVar('--bg'), card = cssVar('--card-bg'), ink = cssVar('--ink')
+  const soft = cssVar('--ink-soft'), faint = cssVar('--ink-faint')
+  const line = cssVar('--line'), link = cssVar('--link')
+  return [
+    `html,body{background:${bg} !important;color:${ink} !important}`,
+    `h1{color:${ink} !important}`,
+    `h2{color:${link} !important}`,
+    `p{color:${soft} !important}`,
+    `p b{color:${ink} !important}`,
+    `svg{background:${card} !important;border-color:${line} !important}`,
+    `[fill="#333"],[fill="#666"]{fill:${ink} !important}`,
+    `[fill="#999"]{fill:${faint} !important}`,
+    `[stroke="#333"]{stroke:${ink} !important}`,
+    `[stroke="#eee"]{stroke:${line} !important}`,
+  ].join('\n')
+}
+function applyChartFrameTheme() {
+  const doc = chartFrameRef.value?.contentDocument
+  if (!doc) return
+  const existing = doc.getElementById('chan-chart-dark-theme')
+  if (theme.value !== 'dark') { existing?.remove(); return }
+  const css = chartDarkCss()
+  if (existing) { existing.textContent = css; return }
+  const style = doc.createElement('style')
+  style.id = 'chan-chart-dark-theme'
+  style.textContent = css
+  doc.head.appendChild(style)
+}
+watch(theme, () => nextTick(applyChartFrameTheme))
+
 // ---- 独立线持仓市值曲线（历史仓位复现小图） ----
 const curveRef = ref<HTMLElement | null>(null)
 const curveRows = ref<Array<{ date: string; market_value: number; n_positions: number }>>([])
@@ -1321,7 +1401,7 @@ void renderedMarkdown
           <button class="btn btn-sm" :disabled="!freeDateInfo.rebuildable"
                   data-test="review-date-rebuild" @click="jumpFreeDate(true)">重算该日</button>
           <span class="form-hint" style="margin:0"
-                :style="{ color: freeDateInfo.jumpable ? '' : '#c0392b' }"
+                :style="{ color: freeDateInfo.jumpable ? '' : 'var(--red)' }"
                 data-test="review-date-status">{{ freeDateInfo.text }}</span>
         </div>
         <div v-if="errorMsg" class="card chan-msg chan-msg-error">{{ errorMsg }}</div>
@@ -1423,7 +1503,7 @@ void renderedMarkdown
               {{ reviewMode === 'replay' ? '本次报告：历史回放' : '本次报告：实时盘后' }}
             </span>
             <button class="btn btn-sm" :disabled="caliberLoading" data-test="caliber-reload"
-                    @click="loadCaliber">
+                    @click="loadCaliber()">
               {{ caliberLoading ? '计算中…' : '↻ 重新对照' }}
             </button>
           </div>
@@ -1432,20 +1512,37 @@ void renderedMarkdown
           <div v-if="caliberLoading" class="card empty-state" data-test="caliber-loading">
             对照计算中…（已等待 {{ caliberElapsed }} 秒）
             <span class="form-hint" style="display:block;margin-top:4px">
-              首次需按流动性 + 风险判据复算全量信号，可能需要 1–3 分钟；
-              超过 {{ CALIBER_TIMEOUT_SEC }} 秒会自动停止等待并给出提示。
+              当前阶段：{{ caliberStage }}。任务在后台执行，离开本页不会中断；
+              再次点击「重新对照」会继续等待同一任务，不会重复计算。
             </span>
           </div>
-          <div v-else-if="caliberError" class="card chan-msg chan-msg-error" data-test="caliber-error">{{ caliberError }}</div>
+          <div v-else-if="caliberError" class="card chan-msg chan-msg-error" data-test="caliber-error">
+            {{ caliberError }}
+            <span style="display:block;margin-top:6px">
+              <button class="btn btn-sm" data-test="caliber-retry" @click="loadCaliber()">重试</button>
+            </span>
+          </div>
           <template v-else-if="caliber">
-            <p class="form-hint" style="margin:0 0 8px">
+            <div v-if="caliber.vendor_available === false" class="card chan-msg"
+                 data-test="caliber-vendor-unavailable"
+                 style="border-color:var(--amber);color:var(--orange);margin-bottom:10px">
+              对照组无数据（历史日期取不到当时的选股池快照），本次不做差异对比。
+              <span class="form-hint" style="display:block;margin-top:4px">
+                {{ caliber.vendor_unavailable_reason || '选股池快照不可用' }}；
+                空集不等于无差异，因此不显示差异数结论。
+              </span>
+            </div>
+            <p class="form-hint" style="margin:0 0 8px" data-test="caliber-counts">
               当日买点 {{ caliber.counts.buy ?? 0 }} 只｜缓存池候选
-              {{ caliber.counts.cache_candidates ?? 0 }} 只｜对照候选
-              {{ caliber.counts.vendor_candidates ?? 0 }} 只
-              <span v-if="caliber.counts.liquidity_kept != null">
-                （流动性闸后 {{ caliber.counts.liquidity_kept }} 只）</span>
+              {{ caliber.counts.cache_candidates ?? 0 }} 只
+              <template v-if="caliber.vendor_available !== false">
+                ｜对照候选 {{ caliber.counts.vendor_candidates ?? 0 }} 只
+                <span v-if="caliber.counts.liquidity_kept != null">
+                  （流动性闸后 {{ caliber.counts.liquidity_kept }} 只）</span>
+              </template>
+              <span v-if="caliberCached" class="form-hint">｜命中缓存</span>
             </p>
-            <p class="form-hint" style="margin:0 0 10px;color:#b45309">{{ caliber.note }}</p>
+            <p class="form-hint" style="margin:0 0 10px;color:var(--orange)">{{ caliber.note }}</p>
             <div style="display:grid;grid-template-columns:1fr 1fr;gap:12px">
               <div class="card" style="padding:10px">
                 <b>缓存池候选（平台主线）</b>
@@ -1462,7 +1559,10 @@ void renderedMarkdown
                 <b>对照候选</b>
                 <p class="form-hint" style="margin:4px 0">
                   流动性筛选（双轨换手率 / 动态量能 / 20日均额）＋ 风险筛选（妖股 / 暴雷）</p>
-                <p v-if="!caliber.vendor_candidates.length" class="form-hint">当日无候选</p>
+                <p v-if="caliber.vendor_available === false" class="form-hint"
+                   data-test="caliber-vendor-empty">
+                  对照组无数据（历史日期取不到当时的选股池快照），本次不做差异对比</p>
+                <p v-else-if="!caliber.vendor_candidates.length" class="form-hint">当日无候选</p>
                 <p v-for="x in caliber.vendor_candidates" :key="'vc' + x.code"
                    style="margin:4px 0;font-size:12.5px">
                   {{ x.code }} {{ x.name || '' }}
@@ -1470,7 +1570,13 @@ void renderedMarkdown
                 </p>
               </div>
             </div>
-            <table v-if="caliber.diff.vendor_only.length" class="data-table"
+            <p v-if="caliber.diff_available" class="form-hint"
+               style="margin:10px 0 0;font-weight:600" data-test="caliber-diff-summary">
+              差异：对照可入池但平台未选出 {{ caliber.counts.diff_vendor_only ?? 0 }} 只｜
+              平台候选被对照前置闸剔除 {{ caliber.counts.diff_cache_only ?? 0 }} 只｜
+              买点票被对照前置闸剔除 {{ caliber.counts.diff_vendor_dropped ?? 0 }} 只
+            </p>
+            <table v-if="caliber.diff_available && caliber.diff.vendor_only.length" class="data-table"
                    style="width:100%;font-size:12.5px;margin-top:10px">
               <thead><tr>
                 <th style="width:180px">差异票（对照可入池 · 平台未选出）</th>
@@ -1483,7 +1589,7 @@ void renderedMarkdown
                 </tr>
               </tbody>
             </table>
-            <table v-if="caliber.diff.vendor_dropped.length" class="data-table"
+            <table v-if="caliber.diff_available && caliber.diff.vendor_dropped.length" class="data-table"
                    style="width:100%;font-size:12.5px;margin-top:10px">
               <thead><tr>
                 <th style="width:180px">差异票（买点成立但被对照前置闸剔除）</th>
@@ -1610,7 +1716,7 @@ void renderedMarkdown
                   <th style="width:150px">代码 / 名称</th>
                   <th v-for="b in (intraday.bar_closes || [])" :key="'h' + b"
                       style="text-align:center"
-                      :style="{ color: b === '15:00' ? '#999' : '' }">
+                      :style="{ color: b === '15:00' ? 'var(--ink-faint)' : '' }">
                     {{ b }}<template v-if="b === '15:00'"><br />（不可交易）</template>
                   </th>
                   <th style="width:110px">首个成立 bar</th>
@@ -1621,7 +1727,7 @@ void renderedMarkdown
                     <td v-for="cell in (r.sequence || [])" :key="'c' + r.code + cell.bar"
                         style="text-align:center;font-weight:600"
                         :title="cell.reason || '触发（判据成立）'"
-                        :style="{ color: cell.entry_ok ? '#1a7f37' : '#c0392b',
+                        :style="{ color: cell.entry_ok ? 'var(--green)' : 'var(--red)',
                                   opacity: cell.tradable ? 1 : 0.45 }">
                       {{ cell.entry_ok ? '✓' : (cell.stale ? '∅' : '✗') }}
                     </td>
@@ -1881,15 +1987,22 @@ void renderedMarkdown
       </div>
     </div>
 
-    <!-- 单票缠论结构图（任意 Tab 共用：信号明细行 / 复盘第二节表格行「图」） -->
-    <div v-if="chartCode" class="card" style="padding:10px;margin-top:12px" data-test="chan-chart">
-      <div class="form-line" style="justify-content:space-between;margin-bottom:8px">
-        <b>缠论结构图 · {{ chartCode }}（截至 {{ selectedDate }}）</b>
-        <button class="btn btn-sm" @click="closeChart">收起</button>
+    <!-- 单票缠论结构图（任意 Tab 共用：信号明细行 / 复盘第二节表格行「图」）。
+         必须是覆盖层：此前放在 tabs 之后的内容流里，点「图」后面板出现在整页最底部、
+         视口外，看起来像「点了没反应」。改为固定浮层后点击即可见，无需滚动。 -->
+    <div v-if="chartCode" class="modal-overlay chan-chart-overlay"
+         role="dialog" aria-modal="true" :aria-label="`缠论结构图 ${chartCode}`"
+         @click.self="closeChart">
+      <div class="modal-content chan-chart-modal" data-test="chan-chart">
+        <div class="chan-chart-head">
+          <b>缠论结构图 · {{ chartCode }}（截至 {{ selectedDate }}）</b>
+          <button class="btn btn-sm" data-test="chan-chart-close" @click="closeChart">关闭（Esc）</button>
+        </div>
+        <div class="chan-chart-body">
+          <iframe ref="chartFrameRef" :src="`/api/chan/chart?code=${chartCode}&date=${selectedDate}`"
+                  :title="`缠论结构图 ${chartCode}`" @load="applyChartFrameTheme" />
+        </div>
       </div>
-      <iframe :src="`/api/chan/chart?code=${chartCode}&date=${selectedDate}`"
-              style="width:100%;height:760px;border:1px solid var(--line);border-radius:var(--radius);background:var(--card-bg)"
-              :title="`缠论结构图 ${chartCode}`" />
     </div>
   </div>
 </template>
@@ -1930,6 +2043,28 @@ void renderedMarkdown
 }
 .chan-history-date:hover { border-color:var(--line-strong); }
 .chan-history-date:focus { outline:none; border-color:var(--accent); box-shadow:0 0 0 2px var(--accent-light); }
+/* 单票结构图浮层：固定覆盖当前视图，不受页面滚动位置影响 */
+.chan-chart-overlay { z-index:120; padding:12px; }
+.chan-chart-modal {
+  width:min(1180px, 96vw); max-width:96vw; height:calc(100vh - 24px); max-height:calc(100vh - 24px);
+  padding:12px; display:flex; flex-direction:column; overflow:hidden;
+}
+.chan-chart-head {
+  display:flex; align-items:center; justify-content:space-between; gap:12px;
+  margin-bottom:8px; flex:0 0 auto; font-size:13px;
+}
+.chan-chart-body { flex:1 1 auto; min-height:0; }
+.chan-chart-body iframe {
+  display:block; width:100%; height:100%;
+  border:1px solid var(--line); border-radius:var(--radius); background:var(--card-bg);
+}
+@media (max-width:720px) {
+  .chan-chart-overlay { padding:0; }
+  .chan-chart-modal {
+    width:100vw; max-width:100vw; height:100vh; max-height:100vh; border-radius:0; padding:8px;
+  }
+  .chan-chart-head { font-size:12px; }
+}
 </style>
 
 <!-- 复盘报告正文：与平台「使用说明」页的 .guide-md 逐条一致（分节内嵌紧凑版）。

@@ -42,11 +42,11 @@ function summary(p: ChanPoolView | undefined) {
       <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px">
         <div v-for="key in (['report_core', 'report_backup', 'live_pool'] as const)"
              :key="key" class="card" :data-test="'pool-' + key"
-             :style="{ borderColor: key === 'live_pool' ? '#1a7f37' : '#d0d7de' }">
+             :style="{ borderColor: key === 'live_pool' ? 'var(--green)' : 'var(--line)' }">
           <div style="display:flex;justify-content:space-between;align-items:baseline">
             <b>{{ pools[key].label }}</b>
             <span class="status-chip"
-                  :style="{ color: pools[key].trades ? '#1a7f37' : '#8a6d3b' }">
+                  :style="{ color: pools[key].trades ? 'var(--green)' : 'var(--gold)' }">
               {{ pools[key].trades ? '参与 14:30 建单' : '仅观察 · 不建单' }}
             </span>
           </div>

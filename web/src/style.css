@@ -164,6 +164,10 @@ tbody tr:last-child td{border-bottom:none}
 .btn-primary{background:var(--accent);color:var(--card-bg);border-color:var(--accent)}
 .btn-primary:hover{background:var(--accent);color:var(--card-bg)}
 .btn-sm{padding:4px 10px;font-size:12px}
+/* 禁用态统一弱化：此前没有全局规则，暗色下禁用按钮与可点按钮几乎无差别 */
+.btn:disabled,.btn[disabled]{opacity:.45;cursor:not-allowed}
+.btn:disabled:hover,.btn[disabled]:hover{background:transparent;color:var(--ink);border-color:var(--line-strong)}
+.btn-primary:disabled:hover,.btn-primary.btn[disabled]:hover{background:var(--accent);color:var(--card-bg);border-color:var(--accent)}
 .btn-danger{color:var(--red)}.btn-danger:hover{background:var(--red);border-color:var(--red);color:var(--card-bg)}
 .modal-overlay{position:fixed;inset:0;background:var(--overlay);display:flex;align-items:center;justify-content:center;z-index:100;padding:16px}
 /* 普通弹窗：限高 + 内部滚动，操作栏 sticky 常驻底部（小高度屏不被裁掉按钮） */
