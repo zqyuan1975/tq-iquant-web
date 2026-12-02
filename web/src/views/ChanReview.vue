@@ -15,7 +15,7 @@ import {
   getChanPools,
   getChanUniverse, rebuildChanUniverse,
   getChanChain, runChanChain,
-  type ChanChainStatus, type ChanChainStage,
+  type ChanChainStatus, type ChanChainStage, type ChanMinute30Coverage,
   submitChanReviewCaliber, getChanReviewCaliberJob,
   getChanDiscipline, getChanBacktestRuns, runChanBacktest, getChanBacktestReportUrl,
   getChanBacktestDetail, deleteChanBacktest,
@@ -120,9 +120,26 @@ const chainText = computed(() => {
   const pieces = [`全市场 ${mf.pool_size ?? '—'}`, `过流动性 ${mf.after_liquidity ?? '—'}`,
     `过风险 ${mf.after_risk ?? '—'}`, `可判定 ${mf.available_codes ?? '—'}`,
     `出池 ${mf.candidates ?? 0}`]
-  if (mf.minute30) pieces.push(`30分钟缺根 ${mf.minute30}`)
+  // 30 分钟缺口不再并进这一行：统一由下面的 minute30_coverage 一条口径渲染
   return `本次链路：${CHAIN_LABEL.market_first}（${pieces.join(' · ')}）`
 })
+
+// 30 分钟覆盖：后端产出的池口径一条（minute30.coverage），前端只渲染不拼算
+const min30Coverage = computed<ChanMinute30Coverage | null>(
+  () => chain.value?.market_first?.minute30_coverage ?? null,
+)
+const min30Groups = computed(() => {
+  const cov = min30Coverage.value
+  if (!cov) return []
+  return Object.entries(cov.by_reason || {}).map(([key, g]) => ({
+    key,
+    label: cov.by_reason_labels?.[key] || key,
+    count: g?.count ?? (g?.codes?.length || 0),
+    codes: g?.codes || [],
+  }))
+})
+// 「达标票缺根」降级成覆盖条里的子标签，不再单独成条
+const min30TargetFailed = computed(() => chain.value?.market_first?.minute30 ?? 0)
 
 async function rebuildUniverse() {
   const u = universe.value
@@ -225,7 +242,7 @@ const chainStages = computed<ChanChainStage[]>(() => {
       let note: string | null = null
       if (s.error) note = `失败：${s.error}`
       else if (s.turnover_unavailable) note = `换手率不可用 ${s.turnover_unavailable} 只`
-      else if (s.still_stale) note = `仍缺 30 分钟 ${s.still_stale} 只`
+      else if (s.still_stale) note = `兜底后仍未就绪 ${s.still_stale} 只（见 30 分钟覆盖分档）`
       else if (s.missing && Object.keys(s.missing).length) note = `缺失：${JSON.stringify(s.missing)}`
       return { name, label: CHAIN_STAGE_LABEL[name] ?? null, count: outN, dropped, elapsed_ms: elapsedMs, note }
     })
@@ -1490,11 +1507,32 @@ void renderedMarkdown
             可判定 {{ chain.market_first.available_codes ?? '—' }} ·
             出池 {{ chain.market_first.buy_count ?? '—' }}
             <span v-if="chain.market_first.candidates != null">（候选 {{ chain.market_first.candidates }}）</span>
-            <span v-if="chain.market_first.minute30 != null"> · 30 分钟判失败 {{ chain.market_first.minute30 }}</span>
           </template>
           <template v-else>
             缓存票池 · {{ chain.legacy?.note }}
           </template>
+        </div>
+
+        <!-- 30 分钟覆盖：池口径一条，取代旧的「30分钟K缺根 N 只」「池内仍有 N 只」两条 -->
+        <div v-if="min30Coverage" data-test="chan-min30-coverage"
+             style="margin-top:8px;font-size:12px;color:var(--ink-soft)">
+          <span data-test="chan-min30-coverage-text">{{ min30Coverage.text }}</span>
+          <span v-if="min30TargetFailed > 0" class="status-chip"
+                data-test="chan-min30-target-tag" style="margin-left:8px">
+            达标票口径缺根 {{ min30TargetFailed }}
+          </span>
+          <details v-if="min30Groups.length" data-test="chan-min30-groups"
+                   style="margin-top:6px">
+            <summary style="cursor:pointer">
+              原因分档 {{ min30Groups.length }} 档 / {{ min30Coverage.not_ready }} 只
+            </summary>
+            <ul style="margin:6px 0 0 16px">
+              <li v-for="g in min30Groups" :key="g.key"
+                  :data-test="`chan-min30-group-${g.key}`">
+                <b>{{ g.label }}</b> {{ g.count }} 只：{{ g.codes.join('、') }}
+              </li>
+            </ul>
+          </details>
         </div>
 
         <div v-if="chainFallbackText" data-test="chan-chain-fallback"

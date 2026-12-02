@@ -26,6 +26,36 @@ const caliberPayload = vi.hoisted(() => ({
   note: '暴雷判据目前只有行情形态代理（仅提示，不硬排除）；妖股判据按当日行情逐日判定。',
 }))
 
+// 链路现状：30 分钟覆盖已合并成一条池口径（分档计数 + 完整名单）
+const chainCoveragePayload = vi.hoisted(() => ({
+  caliber_mode: 'market_first',
+  day: '2026-12-02',
+  legacy: { chain: 'legacy', pool_source: 'cache_files', note: '缓存票池' },
+  market_first: {
+    chain: 'market_first', pool_source: 'tq_full_market',
+    built_at: '2026-12-02T22:04:36', ok: true,
+    pool_size: 5582, after_liquidity: 228, after_risk: 212,
+    available_codes: 212, buy_count: 0, candidates: 0, passed: [],
+    minute30: 2,
+    minute30_coverage: {
+      pool_total: 411, ready: 407, not_ready: 4,
+      by_reason: {
+        placeholder: { count: 2, codes: ['600415', '600438'] },
+        no_day_bar: { count: 1, codes: ['688018'] },
+        day_close_mismatch: { count: 1, codes: ['688019'] },
+      },
+      by_reason_labels: {
+        placeholder: '占位行（当日 8 根 OHLCV 全同）',
+        no_day_bar: '无当日根',
+        day_close_mismatch: '与日线收盘不符',
+      },
+      text: '当日 30 分钟覆盖：池 411 只中未就绪 4 只',
+    },
+    timings: {}, stages: [], notes: [], error: null,
+  },
+  note: '默认主线＝当日全市场筛选',
+}))
+
 vi.mock('../api/chan', () => ({
   getChanReviewDates: vi.fn().mockResolvedValue({
     dates: ['2026-11-18', '2026-11-24', '2026-11-25'],
@@ -114,6 +144,9 @@ vi.mock('../api/chan', () => ({
       + '近 20 日均额×量能系数、妖股/暴雷判据，不设次新剔除。',
   }),
   rebuildChanUniverse: vi.fn(),
+  // 30 分钟覆盖：默认返回部分未就绪的池口径（旧的两条 note 已合并成这一条）
+  getChanChain: vi.fn().mockResolvedValue(chainCoveragePayload),
+  runChanChain: vi.fn(),
   getChanBacktestRuns: vi.fn().mockResolvedValue([]),
   runChanBacktest: vi.fn(),
   getChanBacktestReportUrl: (id: number) => `/api/chan/backtest/${id}/report`,
@@ -308,7 +341,7 @@ import ChanLive from '../views/ChanLive.vue'
 import ChanApprovalPanel from '../views/ChanApprovalPanel.vue'
 import ChanDrill from '../views/ChanDrill.vue'
 import { getChanReview, getChanDrill, getChanAccountHoldings, setChanPositionScope,
-  submitChanReviewCaliber, getChanReviewCaliberJob } from '../api/chan'
+  submitChanReviewCaliber, getChanReviewCaliberJob, getChanChain } from '../api/chan'
 
 describe('ChanReview.vue — 缠论投研页', () => {
   beforeEach(() => vi.clearAllMocks())
@@ -324,6 +357,42 @@ describe('ChanReview.vue — 缠论投研页', () => {
     await w.findAll('.tabs .btn')[2].trigger('click')
     expect(w.text()).toContain('纪律冻结参数')
     expect(w.text()).toContain('单笔风险上限')
+  })
+
+  it('30 分钟覆盖合并成一条口径：分档展开、达标票降为子标签', async () => {
+    const w = mount(ChanReview)
+    await flushPromises()
+    expect(w.find('[data-test="chan-min30-coverage"]').exists()).toBe(true)
+    expect(w.find('[data-test="chan-min30-coverage-text"]').text())
+      .toBe('当日 30 分钟覆盖：池 411 只中未就绪 4 只')
+    // 旧的两条 note 文案不再出现
+    expect(w.text()).not.toContain('30分钟K缺根')
+    expect(w.text()).not.toContain('池内仍有')
+    // 「达标票缺根」降级成覆盖条里的子标签
+    expect(w.find('[data-test="chan-min30-target-tag"]').text()).toContain('达标票口径缺根 2')
+    // 分档：计数与完整名单一致，前端不拼算
+    expect(w.find('[data-test="chan-min30-groups"]').exists()).toBe(true)
+    expect(w.find('[data-test="chan-min30-group-placeholder"]').text())
+      .toContain('占位行（当日 8 根 OHLCV 全同） 2 只：600415、600438')
+    expect(w.find('[data-test="chan-min30-group-no_day_bar"]').text()).toContain('无当日根 1 只：688018')
+    expect(w.find('[data-test="chan-min30-group-day_close_mismatch"]').text())
+      .toContain('与日线收盘不符 1 只：688019')
+  })
+
+  it('30 分钟全就绪：只显示一行「全部就绪」，无分档与达标票标签', async () => {
+    const ready = JSON.parse(JSON.stringify(chainCoveragePayload))
+    ready.market_first.minute30 = 0
+    ready.market_first.minute30_coverage = {
+      pool_total: 411, ready: 411, not_ready: 0, by_reason: {}, by_reason_labels: {},
+      text: '当日 30 分钟覆盖：池 411 只全部就绪',
+    }
+    vi.mocked(getChanChain).mockResolvedValueOnce(ready as never)
+    const w = mount(ChanReview)
+    await flushPromises()
+    expect(w.find('[data-test="chan-min30-coverage-text"]').text())
+      .toBe('当日 30 分钟覆盖：池 411 只全部就绪')
+    expect(w.find('[data-test="chan-min30-groups"]').exists()).toBe(false)
+    expect(w.find('[data-test="chan-min30-target-tag"]').exists()).toBe(false)
   })
 
   it('workbuddy 时代 CLI 操作提示不进前端（工作流已自动化）', async () => {

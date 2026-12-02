@@ -797,11 +797,8 @@ def _market_first_impl(day: Optional[str] = None, *,
     if mi.get("min30_batch_failed"):
         notes.append(f"30分钟K整批取数失败 {int(mi['min30_batch_failed'])} 批"
                      "（已降级逐票重取；失败票见 minute30.failed 的原因分档）")
+    # 候选的 30 分钟就绪标记（页面/建单用）；旧「缺根 N 只」note 已并入 coverage
     stale30 = set(str(c) for c in (mi.get("stale") or []))
-    if stale30:
-        notes.append(
-            f"30分钟K缺根 {len(stale30)} 只（{('、'.join(sorted(stale30)[:5]))}）："
-            "次日 14:30 判定会标 stale（缺根≠无信号），修好前不建单")
 
     # 4b) 池内 30 分钟「只差一天」兜底（2026-12-01 实测教训）：上面只覆盖当日达标票，
     #     缓存池里其余票依赖 15:00 边界刷新；进程启动晚于收盘时这条链不会跑，票就会
@@ -810,14 +807,14 @@ def _market_first_impl(day: Optional[str] = None, *,
     sweep: Dict[str, Any] = {"checked": 0, "stale": 0, "filled": 0,
                              "failed_count": 0, "retried": False,
                              "still_stale_count": 0, "still_stale": []}
+    try:
+        from . import chan_review_service as _rv
+        from .chan_codes import norm_code as _nc
+        pool_codes = [_nc(c) for c in (_rv.get_codes() or [])]
+    except Exception:  # noqa: BLE001 — 票池读不到则跳过兜底，不影响主链
+        pool_codes = []
     if minute_filler is None:
         t_sweep = time.perf_counter()
-        try:
-            from . import chan_review_service as _rv
-            from .chan_codes import norm_code as _nc
-            pool_codes = [_nc(c) for c in (_rv.get_codes() or [])]
-        except Exception:  # noqa: BLE001 — 票池读不到则跳过兜底，不影响主链
-            pool_codes = []
         has_day = set(universe.cache_codes())
         stale_pool = [c for c in pool_codes
                       if c in has_day and not universe.minute_state(c, d).get("ready")]
@@ -851,15 +848,19 @@ def _market_first_impl(day: Optional[str] = None, *,
                 "in": len(stale_pool), "out": sweep["filled"],
                 "failed": sweep["failed_count"], "retried": sweep["retried"],
                 "still_stale": len(still)})
-            if sweep["filled"]:
-                notes.append(
-                    f"池内 30 分钟兜底补齐 {sweep['filled']} 只"
-                    f"（此前停在上一交易日，上限外票不在达标补数范围）")
-            if still:
-                notes.append(
-                    f"池内仍有 {len(still)} 只 30 分钟未覆盖 {d}："
-                    f"{('、'.join(still[:5]))}；14:30 判定会标 stale，修好前不建单")
+            # 旧的「池内 30 分钟兜底补齐 N 只」「池内仍有 N 只」两条 note 由下面
+            # 统一的 coverage 取代（2026-12-02），不再生成。
     payload["minute30_sweep"] = sweep
+
+    # 4c) 统一覆盖口径（池口径一条）：旧的「30分钟K缺根 N 只（达标票 212 只口径）」
+    #     与「池内仍有 N 只（缓存池 411 只口径）」分母/时点不同，读者会当成两类问题。
+    #     这里合并成 coverage，前端只渲染、不拼算。
+    failure_keys = {str(x.get("code")): str(x.get("reason_key"))
+                    for x in failures
+                    if str(x.get("stage") or "").startswith("minute30")
+                    and x.get("reason_key")}
+    coverage = universe.minute30_coverage(pool_codes, d, failure_keys)
+    payload["minute30"]["coverage"] = coverage
 
     # 5) 买点（PIT 截断到 day）
     sig_runner = signal_runner or (lambda cs, dd: review.get_signals(dd, cs))
@@ -997,6 +998,8 @@ def chain_status(day: Optional[str] = None) -> Dict[str, Any]:
             "candidates": len(payload.get("candidates") or []),
             "passed": [c.get("code") for c in (payload.get("candidates") or [])],
             "minute30": (payload.get("minute30") or {}).get("failed_count"),
+            # 统一覆盖口径（池 411 口径一条，前端直接渲染，不拼算）
+            "minute30_coverage": (payload.get("minute30") or {}).get("coverage"),
             "timings": payload.get("timings") or {},
             "stages": payload.get("stages") or [],
             "notes": payload.get("notes") or [],

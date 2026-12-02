@@ -918,6 +918,44 @@ def _minute_reason_text(st: Dict[str, Any], day: str) -> str:
     return f"未就绪（{MIN30_REASONS.get(key, key or '未知')}）"
 
 
+def minute30_coverage(codes: List[str], day: Optional[str] = None,
+                      failure_keys: Optional[Dict[str, str]] = None
+                      ) -> Dict[str, Any]:
+    """池口径 30 分钟覆盖（页面只渲染这一条，不再分「达标票 / 缓存池」两条）。
+
+    ``failure_keys``：本轮取数失败的原因（code → reason_key，如 ``tq_not_ready``），
+    优先于缓存结构判定——取数都没成功，不能算成「无当日根」。
+
+    返回 ``{pool_total, ready, not_ready, by_reason: {reason: {count, codes}},
+    by_reason_labels, text}``；``text`` 是整句文案，前端直接显示、不再拼算。
+    """
+    d = str(day or datetime.now().strftime("%Y-%m-%d"))[:10]
+    fk = failure_keys or {}
+    norm: List[str] = []
+    for c in codes or []:
+        c6 = _norm_code(c)
+        if c6 and c6 not in norm:
+            norm.append(c6)
+    buckets: Dict[str, List[str]] = {}
+    ready = 0
+    for c in norm:
+        st = minute_state(c, d)
+        if st.get("ready"):
+            ready += 1
+            continue
+        key = fk.get(c) or st.get("reason") or "no_day_bar"
+        buckets.setdefault(str(key), []).append(c)
+    by_reason = {k: {"count": len(v), "codes": sorted(v)}
+                 for k, v in sorted(buckets.items())}
+    not_ready = sum(item["count"] for item in by_reason.values())
+    text = (f"当日 30 分钟覆盖：池 {len(norm)} 只全部就绪" if not_ready == 0 else
+            f"当日 30 分钟覆盖：池 {len(norm)} 只中未就绪 {not_ready} 只")
+    return {"pool_total": len(norm), "ready": ready, "not_ready": not_ready,
+            "by_reason": by_reason,
+            "by_reason_labels": {k: MIN30_REASONS.get(k, k) for k in by_reason},
+            "text": text}
+
+
 def _group_min30_failed(items: List[Dict[str, Any]]) -> Dict[str, List[str]]:
     """按原因分档聚合成「原因 → 代码列表」（完整名单，不截断）。"""
     out: Dict[str, List[str]] = {}
@@ -1175,4 +1213,4 @@ __all__ = ["enabled", "source", "max_codes", "fetch_kline",
            "pool_status", "rebuild", "market_snapshot",
            "fill_daily", "cached_last_date", "progress", "clear_progress",
            "fill_minute", "minute_state", "clear_minute_progress",
-           "backfill_minutes", "MIN30_REASONS", "SCREENER_TAG"]
+           "backfill_minutes", "minute30_coverage", "MIN30_REASONS", "SCREENER_TAG"]

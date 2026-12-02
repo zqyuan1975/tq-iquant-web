@@ -62,6 +62,22 @@ export interface ChanChainStage {
   note?: string | null
 }
 
+/** 30 分钟覆盖（池口径一条）：分档计数 + 完整代码名单，前端只渲染不拼算 */
+export interface ChanMinute30CoverageGroup {
+  count: number
+  codes: string[]
+}
+
+export interface ChanMinute30Coverage {
+  pool_total: number
+  ready: number
+  not_ready: number
+  by_reason: Record<string, ChanMinute30CoverageGroup>
+  by_reason_labels?: Record<string, string>
+  /** 后端产出的整句文案（全就绪 / 未就绪 N 只） */
+  text: string
+}
+
 export interface ChanChainStatus {
   caliber_mode: 'legacy' | 'market_first' | string
   day: string
@@ -79,6 +95,8 @@ export interface ChanChainStatus {
     candidates?: number
     passed?: string[]
     minute30?: number | null
+    /** 统一 30 分钟覆盖口径（池 411 一条，取代旧的两条 note） */
+    minute30_coverage?: ChanMinute30Coverage | null
     timings?: Record<string, number>
     stages?: ChanChainStage[]
     notes?: string[]

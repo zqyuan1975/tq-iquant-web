@@ -167,7 +167,11 @@ def test_market_first_runs_six_stages_with_observability(iso):
     # 失败票逐只留原因（日K缺失 + 30分钟缺根），且不静默
     assert any(f["code"] == "300750" and f["stage"] == "kline" for f in out["failures"])
     assert out["minute30"]["failed_count"] == 1
-    assert any("缺根" in n for n in out["notes"])
+    # 旧的两条 note（「30分钟K缺根 N 只」「池内仍有 N 只」）不再生成，
+    # 统一改由 minute30.coverage 一条口径承载
+    assert not any("30分钟K缺根" in n for n in out["notes"])
+    assert not any("池内仍有" in n for n in out["notes"])
+    assert "coverage" in out["minute30"]
     saved = json.loads((tmp / "data" / "chan" / f"market_first_{day}.json")
                        .read_text(encoding="utf-8"))
     assert saved["chain"] == "market_first" and saved["timings"]
@@ -319,7 +323,70 @@ def test_minute30_pool_sweep_fills_only_stale_and_retries(monkeypatch, iso):
     assert sweep["retried"] is True and sweep["retry_done"] == 1
     assert sweep["still_stale_count"] == 0
     assert calls[0] == ["600000"] and calls[1] == ["600011"] and calls[2] == ["600011"]
-    assert any("兜底补齐" in n for n in out["notes"])
+    # 旧的「兜底补齐」note 不再生成；统一 coverage 显示全就绪
+    assert not any("兜底补齐" in n for n in out["notes"])
+    cov = out["minute30"]["coverage"]
+    assert cov["pool_total"] == 3 and cov["not_ready"] == 0
+    assert cov["by_reason"] == {}
+    assert cov["text"] == "当日 30 分钟覆盖：池 3 只全部就绪"
+    saved_ok = json.loads((tmp / "data" / "chan" / f"market_first_{day}.json")
+                          .read_text(encoding="utf-8"))
+    assert saved_ok["minute30"]["coverage"]["text"] == "当日 30 分钟覆盖：池 3 只全部就绪"
+
+
+def test_minute30_coverage_partial_written_into_archive(monkeypatch, iso):
+    """统一 30 分钟覆盖口径：留档 minute30.coverage 结构正确（部分未就绪）。
+
+    旧的「缺根 N 只（达标票口径）」与「池内仍有 N 只（缓存池口径）」两条 note
+    不再生成；分档 count 与 codes 名单必须一致，chain_status 也要透出。
+    """
+    from core.chan import chan_universe_service as uni
+
+    tmp, cache = iso
+    day = datetime.now().strftime("%Y-%m-%d")
+    (cache / "A_600001_day.json").write_text(
+        json.dumps({"rows": [{"date": day, "close": 10.0}]}), encoding="utf-8")
+
+    states = {
+        "600001": {"ready": True},
+        "600002": {"ready": False, "reason": "placeholder", "bars": 40, "day_bars": 8},
+        "600003": {"ready": False, "reason": "no_day_bar", "bars": 0, "day_bars": 0},
+        "600004": {"ready": False, "reason": "day_bars_lt_8", "bars": 40, "day_bars": 5},
+    }
+    monkeypatch.setattr(review, "get_codes", lambda: list(states))
+    monkeypatch.setattr(uni, "minute_state", lambda c, d=None: states[str(c).zfill(6)])
+    monkeypatch.setattr(uni, "cache_codes", lambda: ["600001"])
+
+    out = caliber.market_first(
+        day,
+        market_fetcher=lambda d: (["600001"], [{"sec_code": "600001",
+                                                "sec_name": "浦发银行"}], {}),
+        screen_runner=lambda rows, q: {"pool_size": 1, "after_liquidity": 1,
+                                       "after_risk": 1, "codes": ["600001"]},
+        kline_filler=lambda codes, d: {"ok": True, "requested": len(codes),
+                                       "done": len(codes), "failed_count": 0},
+        minute_filler=lambda codes, d: {"ok": True, "requested": len(codes),
+                                        "done": len(codes), "failed_count": 0,
+                                        "failed": [], "stale": []},
+        signal_runner=lambda codes, d: {"rows": []},
+        gate=lambda c, d: {"ok": False},
+    )
+
+    cov = out["minute30"]["coverage"]
+    assert cov["pool_total"] == 4 and cov["ready"] == 1 and cov["not_ready"] == 3
+    assert cov["by_reason"]["placeholder"] == {"count": 1, "codes": ["600002"]}
+    assert cov["by_reason"]["no_day_bar"] == {"count": 1, "codes": ["600003"]}
+    assert cov["by_reason"]["day_bars_lt_8"] == {"count": 1, "codes": ["600004"]}
+    assert cov["by_reason_labels"]["placeholder"] == "占位行（当日 8 根 OHLCV 全同）"
+    assert sum(v["count"] for v in cov["by_reason"].values()) == cov["not_ready"]
+    assert all(v["count"] == len(v["codes"]) for v in cov["by_reason"].values())
+    assert cov["text"] == "当日 30 分钟覆盖：池 4 只中未就绪 3 只"
+    assert not any("30分钟K缺根" in n or "池内仍有" in n for n in out["notes"])
+
+    saved = json.loads((tmp / "data" / "chan" / f"market_first_{day}.json")
+                       .read_text(encoding="utf-8"))
+    assert saved["minute30"]["coverage"]["not_ready"] == 3
+    assert caliber.chain_status(day)["market_first"]["minute30_coverage"]["not_ready"] == 3
 
 
 def test_turnover_zero_falls_back_to_amount_ratio():
