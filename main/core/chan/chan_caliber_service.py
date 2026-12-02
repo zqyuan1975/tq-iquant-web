@@ -786,13 +786,17 @@ def _market_first_impl(day: Optional[str] = None, *,
               "failed": [], "failed_count": 0}
     payload["minute30"] = {key: mi.get(key) for key in (
         "ok", "count", "requested", "already_ready", "fetched", "done",
-        "failed_count", "failed", "stale", "batch_size", "resume",
-        "stopped_reason", "elapsed_s")}
+        "failed_count", "failed", "stale", "by_reason", "min30_src",
+        "min30_batch_failed", "min30_offgrid_dropped", "min30_placeholder_dropped",
+        "batch_size", "resume", "stopped_reason", "elapsed_s")}
     _stage("minute30", t0, **{"in": len(available), "out": int(mi.get("done") or 0),
                               "failed": int(mi.get("failed_count") or 0)})
     failures.extend(dict(x, stage="minute30") for x in (mi.get("failed") or []))
     if mi.get("stopped_reason"):
         notes.append(f"30分钟K补齐中断：{mi.get('stopped_reason')}（进度已落盘，可续跑）")
+    if mi.get("min30_batch_failed"):
+        notes.append(f"30分钟K整批取数失败 {int(mi['min30_batch_failed'])} 批"
+                     "（已降级逐票重取；失败票见 minute30.failed 的原因分档）")
     stale30 = set(str(c) for c in (mi.get("stale") or []))
     if stale30:
         notes.append(
@@ -821,12 +825,13 @@ def _market_first_impl(day: Optional[str] = None, *,
         sweep["stale"] = len(stale_pool)
         if stale_pool:
             try:
-                sres = m_filler(stale_pool, d) or {}
+                sres = m_filler(stale_pool, d, progress="pool") or {}
             except Exception as exc:  # noqa: BLE001
                 sres = {"done": 0, "failed_count": 0, "failed": [],
                         "stopped_reason": f"兜底补30分钟K异常：{exc}"}
             sweep["filled"] = int(sres.get("done") or 0)
             sweep["failed_count"] = int(sres.get("failed_count") or 0)
+            sweep["by_reason"] = sres.get("by_reason") or {}
             failures.extend(dict(x, stage="minute30_pool")
                             for x in (sres.get("failed") or []))
             still = [c for c in stale_pool
@@ -834,7 +839,7 @@ def _market_first_impl(day: Optional[str] = None, *,
             if still:
                 sweep["retried"] = True
                 try:
-                    rres = m_filler(still, d) or {}
+                    rres = m_filler(still, d, progress="pool") or {}
                 except Exception:  # noqa: BLE001
                     rres = {}
                 sweep["retry_done"] = int(rres.get("done") or 0)

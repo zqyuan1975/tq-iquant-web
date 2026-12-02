@@ -258,6 +258,7 @@ def _reset_day_if_needed(now: datetime) -> None:
         state["auto_errors"] = []
         state["errors"] = []
         state["blocked_candidates"] = []
+        state["refresh"] = None
 
 
 def compute_candidates(now: datetime) -> List[Dict[str, Any]]:
@@ -585,8 +586,24 @@ def run_boundary(now: Optional[datetime] = None,
     # a) 数据增量刷新（候选 + 全市场日线；被闸拒绝时跳过本轮判定——陈旧数据不触发）
     refresh_out = refresh(count=15)
     out["refresh"] = {"ok": refresh_out.get("ok"),
+                      # 30 分钟结果显性化（2026-12-02）：整批失败不能只藏进 message
+                      "min30_ok": refresh_out.get("min30_ok"),
+                      "min30_error": refresh_out.get("min30_error"),
+                      "min30_src": refresh_out.get("min30_src"),
+                      "min30_written": refresh_out.get("min30_written"),
+                      "min30_offgrid_dropped": refresh_out.get("min30_offgrid_dropped"),
+                      "min30_placeholder_dropped": refresh_out.get(
+                          "min30_placeholder_dropped"),
                       "message": refresh_out.get("message"),
                       "reason_code": refresh_out.get("reason_code")}
+    state["refresh"] = out["refresh"]
+    if refresh_out.get("min30_ok") is False:
+        msg = ("30分钟K整批取数失败：%s（本边界 30 分钟根不可用，"
+               "入场判定会逐票标 stale，不建单）"
+               % (refresh_out.get("min30_error") or refresh_out.get("message") or "-"))
+        logger.error("chan scheduler %s %s", boundary, msg)
+        _error_once({"boundary": boundary, "error": msg,
+                     "reason_code": "min30_unavailable"})
     if not refresh_out.get("ok"):
         state["errors"].append({**out["refresh"], "boundary": boundary})
         state["last_run"] = now.isoformat(timespec="seconds")
@@ -969,7 +986,7 @@ def status() -> Dict[str, Any]:
                   ("candidates", "candidates_error", "boundaries_done",
                    "triggers", "sheets_created", "tp_created", "forming_alerts",
                    "auto_executed", "auto_errors", "errors", "last_run",
-                   "blocked_candidates", "volume_shadow")},
+                   "blocked_candidates", "volume_shadow", "refresh")},
         # 14:30 轮次是否还挂在窗口内重试（"YYYY-MM-DD|14:30"）；None=无待重试
         "pending_buy_retry": _pending_buy_key,
         # 14:50 窗口收口可见状态（未提交作废 / 在途冻结 / 收盘冻结）

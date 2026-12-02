@@ -140,6 +140,47 @@ def _validate_min30_rows(rows: List[dict]) -> List[str]:
     return problems
 
 
+#: 30 分钟「占位行」判据（等价日线 ``no_trade_bar_mask``）：fill_data 会把同一
+#: 交易日写成 8 根完全相同的 (open, high, low, close, volume)。真一字板 8 根 OHLC
+#: 相同但 volume 各不相同 → 五元组不同，不误杀。
+MIN30_PLACEHOLDER_TOL = 0.005
+_MIN30_OHLCV = ("open", "high", "low", "close", "volume")
+
+
+def min30_five_tuple(row: dict) -> Optional[tuple]:
+    """行 → (open, high, low, close, volume) 五元组；字段缺失返回 None（无法判定）。"""
+    vals = []
+    for key in _MIN30_OHLCV:
+        v = row.get(key)
+        if v in (None, ""):
+            return None
+        try:
+            vals.append(round(float(v), 6))
+        except (TypeError, ValueError):
+            return None
+    return tuple(vals)
+
+
+def is_placeholder_group(rows: List[dict]) -> bool:
+    """同一交易日的行是否全为同一五元组（≥8 根且五元组全同 = 占位行）。"""
+    if len(rows) < 8:
+        return False
+    tuples = [min30_five_tuple(r) for r in rows[-8:]]
+    if any(t is None for t in tuples):
+        return False
+    return len(set(tuples)) == 1
+
+
+def placeholder_dates(rows: List[dict]) -> List[str]:
+    """按 date 分组返回被判为占位行的日期（写入侧拒写 / 合并剔除用）。"""
+    by_date: Dict[str, List[dict]] = {}
+    for r in rows or []:
+        d = str(r.get("date") or "")[:10]
+        if d:
+            by_date.setdefault(d, []).append(r)
+    return sorted(d for d, grp in by_date.items() if is_placeholder_group(grp))
+
+
 def _bucket_for_label(label: str) -> Optional[str]:
     """1m 分钟标签（bar_time ``YYYY-MM-DD HH:MM``）→ 30 分钟桶结束时刻 HHMMSS。
 
@@ -214,6 +255,10 @@ def _merge_min30_from_minutes(code: str, market: str, today: str,
     for k, r in agg.items():
         by_key[k] = r          # 当日根以分钟聚合为准（同键覆盖）
     merged = _recompute_pct([by_key[k] for k in sorted(by_key)])
+    # 占位行拒写：fill_data 产物（同日 8 根 OHLCV 全同）绝不能冒充「已覆盖」
+    ph_days = set(placeholder_dates(merged))
+    if ph_days:
+        merged = [r for r in merged if str(r.get("date"))[:10] not in ph_days]
     problems = _validate_min30_rows(merged)
     if problems:
         return {"ok": False, "reason": f"校验未落盘: {'; '.join(problems)}"}
@@ -223,7 +268,8 @@ def _merge_min30_from_minutes(code: str, market: str, today: str,
         "rows": merged,
     }
     _write_cache_json(_cache_dir() / f"{market}_{norm_code(code)}_min30.json", payload)
-    return {"ok": True, "added": added, "buckets": len(agg)}
+    return {"ok": True, "added": added, "buckets": len(agg),
+            "placeholder_dropped": len(ph_days)}
 
 
 def _extract_bars(fields: Dict[str, Any], minute: bool,
@@ -544,19 +590,28 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
             dropped30 = max(0, len(getattr(fields30["Close"], "index", [])) - len(inc30))
             if dropped30:
                 day_row["min30_offgrid_dropped"] = dropped30
-            merged30 = list(old30)
+            # 占位行拒写（fill_data 产物：同日 8 根 OHLCV 全同 → 不能写成已覆盖）
+            new_ph = set(placeholder_dates(inc30))
+            if new_ph:
+                inc30 = [r for r in inc30
+                         if str(r.get("date"))[:10] not in new_ph]
+            # 存量占位行一并剔除（历史已落盘的占位行不能继续冒充「已覆盖」）
+            old_ph = set(placeholder_dates(old30))
+            ph_days = new_ph | old_ph
+            if ph_days:
+                day_row["min30_placeholder_dropped"] = len(ph_days)
+            merged30 = [r for r in old30
+                        if str(r.get("date"))[:10] not in old_ph
+                        and str(r.get("second", "")).zfill(6) in M30_SECONDS]
             if inc30:
-                by_key = {}
-                for r in old30:
-                    sk = str(r.get("second", "")).zfill(6)
-                    # 存量伪行（历史遗留的非整 30 分钟刻度）在本次合并中一并剔除
-                    if sk in M30_SECONDS:
-                        by_key[(r.get("date", ""), sk)] = r
+                by_key = {(r.get("date", ""),
+                           str(r.get("second", "")).zfill(6)): r for r in merged30}
                 added30 = sum(1 for r in inc30
                               if (r["date"], str(r["second"]).zfill(6)) not in by_key)
                 for r in inc30:
                     by_key[(r["date"], str(r["second"]).zfill(6))] = r
                 merged30 = [by_key[k] for k in sorted(by_key)]
+            if inc30 or old_ph:
                 merged30 = _recompute_pct(merged30)
                 problems30 = _validate_min30_rows(merged30)
                 if problems30:
@@ -570,8 +625,12 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
                     }
                     _write_cache_json(_cache_dir() / f"{market}_{code}_min30.json",
                                       payload30)
-                    day_row["min30_added"] = added30
-                    day_row["min30_src"] = "tq"
+                    if inc30:
+                        day_row["min30_added"] = added30
+                        day_row["min30_src"] = "tq"
+                    else:
+                        # 仅清洗存量占位行：没有新增根，但缓存内容已变（覆盖被撤销）
+                        day_row["min30_added"] = 0
             # TQ 30 分钟无当日根（tqcenter 分钟级盘中只到上一交易日）→ 分钟库回退
             if merged30 and merged30[-1]["date"] != _today:
                 m30 = _merge_min30_from_minutes(code, market, _today)
@@ -580,6 +639,10 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
                     day_row["min30_src"] = f"{day_row['min30_src']}+minutes"
                 elif not day_row.get("min30_msg"):
                     day_row["min30_msg"] = f"当日30分钟根缺失，分钟库回退未命中: {m30.get('reason')}"
+                if m30.get("placeholder_dropped"):
+                    day_row["min30_placeholder_dropped"] = (
+                        int(day_row.get("min30_placeholder_dropped") or 0)
+                        + int(m30["placeholder_dropped"]))
         elif market == "A":
             m30 = _merge_min30_from_minutes(code, market, _today)
             if m30.get("ok"):
@@ -587,14 +650,49 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
                 day_row["min30_src"] = "minutes"
             else:
                 day_row["min30_msg"] = f"30分钟K分钟库回退未命中: {m30.get('reason')}"
+            if m30.get("placeholder_dropped"):
+                day_row["min30_placeholder_dropped"] = int(m30["placeholder_dropped"])
         results.append(day_row)
         if day_row["ok"]:
             n_ok += 1
 
+    # 30 分钟结果汇总（2026-12-02）：整批失败/伪行丢弃/占位丢弃不能只散落在
+    # 逐票 results 里——调度与复盘要能在一个字段上判定，并写进日志与留档。
+    min30_src_count: Dict[str, int] = {}
+    offgrid_total = 0
+    placeholder_total = 0
+    min30_written = 0
+    for row in results:
+        if row.get("market") != "A":
+            continue
+        src = row.get("min30_src")
+        min30_src_count[str(src)] = min30_src_count.get(str(src), 0) + 1
+        offgrid_total += int(row.get("min30_offgrid_dropped") or 0)
+        placeholder_total += int(row.get("min30_placeholder_dropped") or 0)
+        if src:
+            min30_written += 1
+
     out = {"ok": n_ok == len(scope) and n_ok > 0, "reason_code": None,
            "message": f"完成 {n_ok}/{len(scope)}" + (
                f"（30分钟K失败：{min30_error}）" if min30_error else ""),
+           "minute": bool(minute),
+           "min30_ok": (min30_error is None) if minute else None,
            "results": results}
+    if minute:
+        out.update({
+            "min30_src": min30_src_count,
+            "min30_written": min30_written,
+            "min30_offgrid_dropped": offgrid_total,
+            "min30_placeholder_dropped": placeholder_total,
+        })
+        detail = [f"30分钟K写入{min30_written}只"]
+        if min30_error:
+            detail.append(f"整批失败({min30_error})")
+        if offgrid_total:
+            detail.append(f"丢弃非整刻度{offgrid_total}行")
+        if placeholder_total:
+            detail.append(f"丢弃占位{placeholder_total}日")
+        out["message"] += "；" + "，".join(detail)
     if min30_error:
         out["min30_error"] = min30_error
 

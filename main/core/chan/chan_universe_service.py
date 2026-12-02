@@ -575,24 +575,32 @@ def clear_progress() -> None:
 
 # ---------------- 入池标的同时段 30 分钟K补齐 ----------------
 
-def _minute_progress_path() -> Path:
+#: 30 分钟未就绪原因（backfill / fill_minute 按此分档返回，页面不得笼统说「失败」）
+MIN30_REASONS: Dict[str, str] = {
+    "no_day_bar": "无当日根",
+    "day_bars_lt_8": "当日少于 8 根",
+    "placeholder": "占位行（当日 8 根 OHLCV 全同）",
+    "day_close_mismatch": "与日线收盘不符",
+    "bars_lt_30": "历史根数不足 30",
+    "tq_not_ready": "TQ 未就绪",
+}
+
+
+def _minute_progress_path(progress: str = "minute") -> Path:
+    """30 分钟断点文件：主链（``minute``）与池内兜底（``pool``）分开，互不覆盖。"""
     try:
         from core.config import app_root
         base = Path(app_root())
     except Exception:  # noqa: BLE001
         base = Path(".")
-    return base / "data" / "chan" / "minute30_progress.json"
+    name = ("minute30_pool_progress.json" if str(progress) == "pool"
+            else "minute30_progress.json")
+    return base / "data" / "chan" / name
 
 
-def minute_state(code: str, day: Optional[str] = None) -> Dict[str, Any]:
-    """单票 30 分钟缓存现状：根数 / 首末日期 / 当日 14:30 根是否存在。
-
-    ``ready`` 的判据与 vendored ``min30_entry_check`` 同口径：≥30 根（MACD 预热
-    与底分型最小窗口）且最后根覆盖到 ``day``。缺根**不是**「无信号」——调用方
-    必须据此标 stale/缺失，而不是让判定静默返回空。
-    """
+def _minute_rows(code: str) -> List[dict]:
+    """读 min30 缓存行（容忍历史带市场后缀的文件名）。"""
     c6 = norm_code(code)
-    d = str(day or datetime.now().strftime("%Y-%m-%d"))[:10]
     path = _cache_dir() / f"A_{c6}_min30.json"
     if not path.exists():
         # 历史后缀名文件（A_000002.SZ_min30.json）不该让该票被当成「无 30 分钟数据」
@@ -601,22 +609,129 @@ def minute_state(code: str, day: Optional[str] = None) -> Dict[str, Any]:
             path = legacy[0]
             stem_code(legacy[0].stem)  # 触发一次命名告警
     try:
-        rows = json.loads(path.read_text(encoding="utf-8")).get("rows") or []
+        return json.loads(path.read_text(encoding="utf-8")).get("rows") or []
     except (OSError, ValueError, KeyError, TypeError):
-        rows = []
+        return []
+
+
+def _day_bar_close(code: str, day: str) -> Tuple[Optional[float], bool]:
+    """同日日线收盘价与「是否已落定」（未落定的盘中快照不参与收盘一致性比对）。"""
+    c6 = norm_code(code)
+    path = _cache_dir() / f"A_{c6}_day.json"
+    if not path.exists():
+        legacy = sorted(_cache_dir().glob(f"A_{c6}.*_day.json"))
+        if legacy:
+            path = legacy[0]
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None, False
+    rows = [r for r in (payload.get("rows") or [])
+            if str(r.get("date") or "")[:10] == day]
+    if not rows:
+        return None, False
+    try:
+        close = float(rows[-1].get("close"))
+    except (TypeError, ValueError):
+        return None, False
+    try:
+        from .chan_data_service import _row_settled
+        return close, bool(_row_settled(payload, day))
+    except Exception:  # noqa: BLE001 — 落定判据取不到时按 saved_at 同口径推断
+        saved = str(payload.get("saved_at") or "")
+        flag = payload.get("settled")
+        if isinstance(flag, bool):
+            return close, flag
+        return close, saved[:10] != day or saved[11:16] >= "15:00"
+
+
+def _expect_full_day(day: str) -> bool:
+    """该交易日是否应已有完整 8 根 30 分钟K。
+
+    今天且未到 15:00 时只会有 7 根（14:30 判定正是此刻），不能按 8 根要求，
+    否则 14:30 全池都会被误标 stale。
+    """
+    try:
+        from core.engine.live.timing import now_shanghai
+        now = now_shanghai()
+    except Exception:  # noqa: BLE001
+        now = datetime.now()
+    today = now.strftime("%Y-%m-%d")
+    return day < today or now.strftime("%H:%M") >= "15:00"
+
+
+def minute_state(code: str, day: Optional[str] = None) -> Dict[str, Any]:
+    """单票 30 分钟缓存现状：根数 / 当日根数 / 14:30 根 / 占位与收盘一致性。
+
+    ``ready`` 判据（与 vendored ``min30_entry_check`` 同口径 + 防呆）：
+
+    - ≥30 根（MACD 预热与底分型最小窗口）；
+    - 当日有根（末根覆盖到 ``day``）；交易日已收盘时当日应为完整 8 根；
+    - 当日 8 根不是「(open,high,low,close,volume) 五元组全同」的占位行
+      （真一字板 8 根 OHLC 相同但 volume 各不相同 → 不误杀）；
+    - 当日末根 close 与同日**已落定**日线 close 偏离 ≤ 0.005。
+
+    缺根/占位**不是**「无信号」——调用方必须据此标 stale/缺失，
+    并且 ``reason`` 给出可分类的原因（见 :data:`MIN30_REASONS`）。
+    """
+    c6 = norm_code(code)
+    d = str(day or datetime.now().strftime("%Y-%m-%d"))[:10]
+    rows = _minute_rows(c6)
+    day_rows = [r for r in rows if str(r.get("date") or "")[:10] == d]
     last = str(rows[-1].get("date") or "")[:10] if rows else ""
     has_1430 = any(str(r.get("date") or "")[:10] == d
                    and str(r.get("second") or "").zfill(6) == "143000"
                    for r in rows[-16:])
-    return {"code": c6, "bars": len(rows),
+
+    try:
+        from .chan_data_service import MIN30_PLACEHOLDER_TOL as _tol
+        from .chan_data_service import is_placeholder_group
+        tol = float(_tol)
+        placeholder = bool(is_placeholder_group(day_rows))
+    except Exception:  # noqa: BLE001 — 判据模块不可用时宁可漏判，不误杀
+        tol, placeholder = 0.005, False
+
+    last_close: Optional[float] = None
+    if day_rows:
+        try:
+            last_close = float(day_rows[-1].get("close"))
+        except (TypeError, ValueError):
+            last_close = None
+    day_close, day_settled = _day_bar_close(c6, d)
+    close_diff: Optional[float] = None
+    if last_close is not None and day_close is not None and day_settled:
+        close_diff = round(abs(last_close - day_close), 6)
+    mismatch = bool(close_diff is not None and close_diff > tol)
+
+    bars = len(rows)
+    if not day_rows:
+        reason = "no_day_bar"
+    elif bars < 30:
+        reason = "bars_lt_30"
+    elif placeholder:
+        reason = "placeholder"
+    elif len(day_rows) < 8 and _expect_full_day(d):
+        reason = "day_bars_lt_8"
+    elif mismatch:
+        reason = "day_close_mismatch"
+    else:
+        reason = ""
+    return {"code": c6, "bars": bars,
             "first": str(rows[0].get("date") or "")[:10] if rows else None,
             "last": last or None, "has_1430": has_1430,
-            "ready": bool(len(rows) >= 30 and last >= d)}
+            "day_bars": len(day_rows),
+            "placeholder": placeholder,
+            "day_close": day_close if day_settled else None,
+            "close_diff": close_diff,
+            "reason": reason,
+            "reason_text": MIN30_REASONS.get(reason, ""),
+            "ready": not reason}
 
 
 def fill_minute(codes: List[str], day: Optional[str] = None, count: int = 120,
                 batch_size: int = 60, resume: bool = True,
-                refresher: Optional[Callable[[List[str]], Dict[str, Any]]] = None
+                refresher: Optional[Callable[[List[str]], Dict[str, Any]]] = None,
+                progress: str = "minute"
                 ) -> Dict[str, Any]:
     """为入池标的补 30 分钟K（默认 120 根 = 15 个交易日），分批 + 断点续跑。
 
@@ -624,9 +739,15 @@ def fill_minute(codes: List[str], day: Optional[str] = None, count: int = 120,
     最小 30 根≈4 个交易日，MACD 12/26/9 预热与量能影子前 5 根均量都在此之内），
     120 根留足预热并覆盖停牌复牌；这是 ``refresh`` 既有口径，不新增阈值。
 
-    逐票在补完后复核（:func:`minute_state`）：最后一根没覆盖到 ``day``、根数不足
-    30、或当日 14:30 根缺失 → 记 ``failed`` 并带 ``bars/last``，供页面与 14:30
-    判定标 stale；**不把缺根当「无信号」静默吞掉**。
+    ``progress``：断点文件分档（``minute`` 主链 / ``pool`` 池内兜底 / 其余按主链），
+    两处共用同一文件会互相覆盖断点，2026-12-02 起拆开。
+
+    逐票在补完后复核（:func:`minute_state`）：无当日根 / 少于 8 根 / 占位行 /
+    与日线收盘不符 / 根数不足 30 → 记 ``failed`` 并带 ``reason_key``，供页面与
+    14:30 判定标 stale；**不把缺根当「无信号」静默吞掉**。
+
+    整批取数失败（通道闸/超时/30 分钟整批失败）时降级为**逐票重取**（参照
+    ``core/tq/data.py::_fetch_per_stock``），单点异常不再拖累整批。
     """
     day = str(day or datetime.now().strftime("%Y-%m-%d"))[:10]
     norm: List[str] = []
@@ -636,10 +757,11 @@ def fill_minute(codes: List[str], day: Optional[str] = None, count: int = 120,
             norm.append(c6)
     started = time.perf_counter()
     started_iso = datetime.now().isoformat(timespec="seconds")
+    progress_path = _minute_progress_path(progress)
     prev: Dict[str, Any] = {}
     if resume:
         try:
-            prev = json.loads(_minute_progress_path().read_text(encoding="utf-8"))
+            prev = json.loads(progress_path.read_text(encoding="utf-8"))
             if not isinstance(prev, dict):
                 prev = {}
         except (OSError, ValueError):
@@ -670,17 +792,44 @@ def fill_minute(codes: List[str], day: Optional[str] = None, count: int = 120,
     failed: Dict[str, Dict[str, Any]] = {}
     batches: List[Dict[str, Any]] = []
     stopped: Optional[str] = None
+    src_total: Dict[str, int] = {}
+    offgrid_total = 0
+    placeholder_total = 0
+    min30_batch_failed = 0
     for index, offset in enumerate(range(0, len(todo), size)):
         chunk = todo[offset:offset + size]
         t0 = time.perf_counter()
         err: Optional[str] = None
+        per_err: Dict[str, str] = {}
+        degraded = 0
+        out: Dict[str, Any] = {}
         try:
             out = refresher(chunk) or {}
             if not out.get("ok"):
                 err = str(out.get("message") or out.get("reason_code")
                           or out.get("min30_error") or "刷新未完成")
+            elif out.get("min30_ok") is False:
+                # 日线成功、30 分钟整批失败：同样是本阶段的失败，必须降级逐票
+                err = str(out.get("min30_error") or "30分钟K整批取数失败")
         except Exception as exc:  # noqa: BLE001
             err = f"取数异常：{exc}"
+        if out.get("min30_ok") is False:
+            min30_batch_failed += 1
+        for k, v in (out.get("min30_src") or {}).items():
+            src_total[str(k)] = src_total.get(str(k), 0) + int(v)
+        offgrid_total += int(out.get("min30_offgrid_dropped") or 0)
+        placeholder_total += int(out.get("min30_placeholder_dropped") or 0)
+        if err:
+            # 整批失败 → 逐票重取（单点异常/单票限流不拖累整批）
+            degraded = len(chunk)
+            for c in chunk:
+                try:
+                    one = refresher([c]) or {}
+                except Exception as exc:  # noqa: BLE001
+                    one = {"ok": False, "message": f"取数异常：{exc}"}
+                if not one.get("ok") or one.get("min30_ok") is False:
+                    per_err[c] = str(one.get("message") or one.get("min30_error")
+                                     or one.get("reason_code") or err)
         ok_codes = []
         for c in chunk:
             st = minute_state(c, day)
@@ -688,25 +837,37 @@ def fill_minute(codes: List[str], day: Optional[str] = None, count: int = 120,
                 ok_codes.append(c)
                 failed.pop(c, None)
                 continue
+            reason_key = st.get("reason") or ""
+            reason_text = _minute_reason_text(st, day) if reason_key else ""
+            if c in per_err:
+                reason_key, reason_text = "tq_not_ready", f"TQ 未就绪：{per_err[c]}"
+            elif err and not reason_key:
+                reason_key = "tq_not_ready"
+            if not reason_text:
+                reason_text = (f"TQ 未就绪：{err}"
+                               if reason_key == "tq_not_ready" and err
+                               else _minute_reason_text(st, day))
             failed[c] = {
-                "code": c, "bars": st.get("bars"), "last": st.get("last"),
-                "reason": (err or ("无30分钟缓存" if not st.get("bars") else
-                                   f"最后根 {st.get('last')} < {day}（{st.get('bars')} 根）")),
+                "code": c, "reason_key": reason_key or "no_day_bar",
+                "reason": reason_text, "bars": st.get("bars"),
+                "day_bars": st.get("day_bars"), "last": st.get("last"),
+                "placeholder": bool(st.get("placeholder")),
+                "close_diff": st.get("close_diff"),
             }
         done.update(ok_codes)
         batches.append({"index": index, "size": len(chunk), "ok": len(ok_codes),
+                        "degraded": degraded,
                         "elapsed_s": round(time.perf_counter() - t0, 3), "error": err})
         try:
-            path = _minute_progress_path()
-            path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = path.with_suffix(".json.tmp")
+            progress_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = progress_path.with_suffix(".json.tmp")
             tmp.write_text(json.dumps({
                 "day": day, "total": len(norm), "done": sorted(done),
                 "failed": failed, "batches": len(batches), "count": int(count),
                 "started_at": (prev.get("started_at") if same_day else started_iso),
                 "updated_at": datetime.now().isoformat(timespec="seconds"),
             }, ensure_ascii=False), encoding="utf-8")
-            os.replace(tmp, path)
+            os.replace(tmp, progress_path)
         except OSError:
             pass
         if err and not ok_codes:
@@ -725,20 +886,58 @@ def fill_minute(codes: List[str], day: Optional[str] = None, count: int = 120,
         "failed_count": len(failed_list),
         "failed": failed_list[:200],
         "stale": [x["code"] for x in failed_list],
+        "by_reason": _group_min30_failed(failed_list),
+        "min30_src": src_total,
+        "min30_batch_failed": min30_batch_failed,
+        "min30_offgrid_dropped": offgrid_total,
+        "min30_placeholder_dropped": placeholder_total,
         "batches": batches,
         "batch_size": size,
         "resume": bool(same_day and done_prev),
         "stopped_reason": stopped,
         "elapsed_s": round(time.perf_counter() - started, 3),
-        "progress_file": str(_minute_progress_path()),
+        "progress_file": str(progress_path),
     }
 
 
-def clear_minute_progress() -> None:
-    try:
-        _minute_progress_path().unlink()
-    except OSError:
-        pass
+def _minute_reason_text(st: Dict[str, Any], day: str) -> str:
+    """未就绪原因的完整文案（含根数/末根/偏离值，便于逐只排查）。"""
+    key = str(st.get("reason") or "")
+    last = st.get("last")
+    if key == "no_day_bar":
+        return (f"无当日根（最后根 {last or '无'}，{st.get('bars') or 0} 根）")
+    if key == "day_bars_lt_8":
+        return f"当日仅 {st.get('day_bars')} 根（<8）"
+    if key == "placeholder":
+        return f"占位行：当日 {st.get('day_bars')} 根 OHLCV 全同"
+    if key == "day_close_mismatch":
+        return (f"与日线收盘不符：30分钟末根 {st.get('last')} 收盘 vs 日线"
+                f"（偏离 {st.get('close_diff')} > 0.005）")
+    if key == "bars_lt_30":
+        return f"历史根数 {st.get('bars') or 0} < 30（MACD 预热不足）"
+    return f"未就绪（{MIN30_REASONS.get(key, key or '未知')}）"
+
+
+def _group_min30_failed(items: List[Dict[str, Any]]) -> Dict[str, List[str]]:
+    """按原因分档聚合成「原因 → 代码列表」（完整名单，不截断）。"""
+    out: Dict[str, List[str]] = {}
+    for item in items:
+        out.setdefault(str(item.get("reason_key") or "unknown"), []).append(
+            str(item.get("code")))
+    return {k: sorted(v) for k, v in sorted(out.items())}
+
+
+def clear_minute_progress(progress: str = "") -> None:
+    """清空 30 分钟断点（``progress`` 为空时主链与池内兜底一起清）。"""
+    tags = ("minute", "pool") if not progress else (str(progress),)
+    for tag in tags:
+        try:
+            _minute_progress_path(tag).unlink()
+        except OSError:
+            pass
+
+
+# ---------------- 重建 ----------------
 
 
 # ---------------- 重建 ----------------
@@ -883,4 +1082,4 @@ __all__ = ["enabled", "source", "max_codes", "fetch_kline",
            "pool_status", "rebuild", "market_snapshot",
            "fill_daily", "cached_last_date", "progress", "clear_progress",
            "fill_minute", "minute_state", "clear_minute_progress",
-           "SCREENER_TAG"]
+           "MIN30_REASONS", "SCREENER_TAG"]
