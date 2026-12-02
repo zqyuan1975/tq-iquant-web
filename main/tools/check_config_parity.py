@@ -8,6 +8,8 @@
   1) ``REQUIRED_OFF``：7 项故意留关，两侧都必须为 false（红线 2 项 + 执行语义 5 项）；
   2) ``MUST_BE_EMPTY``：6 项凭据/路径，封装侧必须为空（不得把构建机账号带进安装包）。
 其余任何差异一律失败，并打印三列（键 / 源码 / 封装）。
+另含键名归属校验：价格笼子只读 ``tq_trade.price_cage_ratios``，任一侧写出
+``live.price_cage_*`` 之类挂错位置的键即失败（该键不会生效，属于静默失效）。
 
 用法（仓库根）：
   main\\.venv\\Scripts\\python.exe main\\tools\\check_config_parity.py
@@ -123,6 +125,15 @@ def check_parity(template_path: Path, source_path: Path = DEFAULT_SOURCE) -> Lis
 
     problems: List[str] = []
     compared = 0
+
+    # 键名归属校验：价格笼子只读 tq_trade.price_cage_ratios，挂到别处会静默不生效。
+    from core.config import misplaced_price_cage_keys
+
+    for label, path in (("源码", source_path), ("封装", template_path)):
+        for key in misplaced_price_cage_keys(_load_yaml(path)):
+            problems.append(
+                "价格笼子键挂错位置（%s）：%s（正确键：tq_trade.price_cage_ratios）"
+                % (label, key))
 
     for key, reason in REQUIRED_OFF.items():
         a, b = src.get(key, _MISSING), tmpl.get(key, _MISSING)

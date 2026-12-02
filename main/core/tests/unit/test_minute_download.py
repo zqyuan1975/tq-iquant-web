@@ -1496,6 +1496,26 @@ def test_supervise_noop_when_thread_alive(monkeypatch):
     assert svc.starts == 0
 
 
+def test_maybe_start_skips_without_running_session(monkeypatch, caplog):
+    """下载器只在实盘会话运行时启动：未注册进 ENGINES 一律不组装、不联网。"""
+    import core.services.live_service as ls
+    import core.services.minute_download as md
+
+    called = []
+
+    def _fail_build(*args, **kwargs):
+        called.append((args, kwargs))
+        raise AssertionError("未运行实盘会话时不得组装下载器")
+
+    monkeypatch.setattr(md, "build_service", _fail_build)
+    monkeypatch.delitem(ls.ENGINES, 999, raising=False)
+    caplog.set_level(logging.INFO, logger="core.services.live_service")
+    ls.maybe_start_minute_download(999, engine=object())
+    assert called == []
+    assert any("未运行实盘会话，分钟下载不启动" in r.getMessage()
+               for r in caplog.records)
+
+
 def test_download_config_preserves_zero_backoff_and_isolation():
     """回归：0 = 不等待退避 / 不隔离，必须有明确语义并原样保留。"""
     cfg = DownloadConfig.from_section(

@@ -5,7 +5,7 @@ import os
 import sys
 import threading
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 from urllib.parse import urlparse
 
 import yaml
@@ -15,6 +15,12 @@ logger = logging.getLogger(__name__)
 #: QMT 桥现网端口（股票账户）：config.yaml 与 packaging/config.template.yaml
 #: 的 simulation / live 两条腿均指向 8790；8791 为信用账户腿（不使用）。
 IQUANT_BRIDGE_EXPECTED_PORT = 8790
+
+#: 连续竞价价格笼子比例表的**正确挂载点**：引擎侧只读这里的比例
+#: （core/engine/live_engine.py + core/engine/tdx_tq_dispatcher.py）。
+PRICE_CAGE_RATIOS_KEY = "tq_trade.price_cage_ratios"
+#: 误挂到其它段落（最典型是 ``live.price_cage_ratios``）时的键前缀。
+_MISPLACED_PRICE_CAGE_PREFIX = "price_cage"
 
 
 def is_frozen_app() -> bool:
@@ -438,24 +444,29 @@ def _defaults() -> dict:
                 "enabled": False,
                 "chain": ["tq", "iquant", "goldminer"],
             },
-            # 原生分钟数据源（2026-11-20，默认关闭）：开启后实盘盘中 1m 读
-            # 本地原生 .lc1、5m 读 .lc5，15m/30m/1h 走原生周期（与回测同源），
-            # 只取标签 <= 当前墙钟的已闭合 bar（未完成桶丢弃）；判新只看 bar
-            # 标签前进。原生数据超过 stall_timeout_seconds 未前进（下载工具
-            # 未开/被关）→ 自动回落快照合成并留痕（回落/恢复都有 WARNING 日志
-            # 与 risk 事件）。关闭 → 行为与接入前逐字一致（快照合成）。
+            # 原生分钟数据源（2026-11-20，**默认开启**，与生产 config.yaml 及
+            # packaging/config.template.yaml 一致）：开启后实盘盘中 1m 读本地原生
+            # .lc1、5m 读 .lc5，15m/30m/1h 走原生周期（与回测同源），只取标签
+            # <= 当前墙钟的已闭合 bar（未完成桶丢弃）；判新只看 bar 标签前进。
+            # 原生数据超过 stall_timeout_seconds 未前进（下载工具未开/被关）→
+            # 自动回落快照合成并留痕（回落/恢复都有 WARNING 日志与 risk 事件）。
+            # 关闭 → 行为与接入前逐字一致（快照合成）。只在实盘会话运行期间取数。
             "native_minute": {
-                "enabled": False,
+                "enabled": True,
                 "stall_timeout_seconds": 180,
             },
-            # 内置分钟数据下载（2026-11-24，默认关闭）：通达信 7709 主站直连，
-            # 只下「会话组合 + 备选股池」的标的，落平台自有 SQLite（不写 vipdoc）。
+            # 内置分钟数据下载（2026-11-24，**默认开启**，与生产 config.yaml 及
+            # packaging/config.template.yaml 一致）：通达信 7709 主站直连，只下
+            # 「会话组合 + 备选股池」的标的，落平台自有 SQLite（不写 vipdoc）。
             # store_first 打开后作为实盘 1m 的优先读层包在 native/快照外层，
             # 落后/空/非 1m/异常一律原样委托内层。两个开关都置 false 即完全回到
             # 接入前行为。hosts 为空 → 用内置公开主站列表（可配置覆盖）。
+            # **下载线程只在实盘会话运行时启动**（services/live_service.py 的
+            # maybe_start_minute_download 以会话注册为前置条件）：默认开启不等于
+            # 进程启动就联网拉数，纯净源码实例空跑不会写分钟库。
             "minute_download": {
-                "enabled": False,
-                "store_first": False,
+                "enabled": True,
+                "store_first": True,
                 "store_path": "data/minute_store.sqlite3",
                 "period": "1m",
                 "lookback_trading_days": 15,
@@ -592,10 +603,14 @@ def _defaults() -> dict:
                 "star": 0.20,
                 "bse": 0.30,
             },
-            # 连续竞价「有效申报价格范围」（价格笼子，2026-12-01）：09:25 之后
+            # 连续竞价「有效申报价格范围」（价格笼子，2026-12-01）：09:25–14:57
             # 限价申报买价 ≤ 基准×(1+比例)、卖价 ≥ 基准×(1−比例)；基准取对手
             # 一档（买→卖一、卖→买一），无对手价用最新成交价。集合竞价不套。
             # 按板块可改；未配置的板块（含 ETF/转债）不套笼子（保持旧行为）。
+            # **没有总开关**：本表非空即恒生效；要关只能把各板块比例显式置 0
+            # （删键或写成空表会被本默认值重新填回；非法/非正值按忽略处理），
+            # 注意关闭后挂价超有效申报范围会被交易所拒单。chan.live_fill.cage_enabled
+            # 是缠论执行侧自己的开关，与引擎侧无关。
             # 2026-12-01 实证：002011/601100/002130/002422 挂价虽在涨跌停内，
             # 但较开盘价高 9–11%，超出 2% 有效申报范围被柜台拒单。
             "price_cage_ratios": {
@@ -907,6 +922,10 @@ def load_config(config_path: Optional[str] = None) -> dict:
         return _defaults()
     with open(path, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f) or {}
+    # 键名归属校验（2026-12-02）：价格笼子只读 tq_trade.price_cage_ratios。
+    # 若写成 live.price_cage_ratios 之类会静默不生效，这里在加载时显式告警
+    # （同键只告警一次），不自动迁移、不静默忽略。
+    _warn_misplaced_price_cage(cfg, path)
     return _deep_merge(_defaults(), cfg)
 
 
@@ -950,6 +969,77 @@ def iquant_live_port_mismatch(cfg: Optional[dict] = None) -> Optional[str]:
 
 
 _CONFIG_WRITE_LOCK = threading.Lock()
+
+#: 已告警过的「价格笼子键挂错位置」=(配置文件, 键路径)。同一进程内同键只告警一次，
+#: 避免 load_config 被高频调用时刷屏；换配置文件/改键仍会重新告警。
+_WARNED_MISPLACED_CAGE_KEYS: set = set()
+_WARN_LOCK = threading.Lock()
+
+
+def misplaced_price_cage_keys(cfg: Optional[dict]) -> List[str]:
+    """找出挂错位置的价格笼子键（如 ``live.price_cage_ratios``）。
+
+    引擎只读 :data:`PRICE_CAGE_RATIOS_KEY`（``tq_trade.price_cage_ratios``）；写在
+    其它段落（最典型是 ``live.``）不会生效，也不允许静默忽略。返回完整键路径列表
+    （正确位置与无关键不计）；只报告，不自动迁移、不改写配置。
+    """
+    found: List[str] = []
+
+    def _walk(node, prefix: str) -> None:
+        if not isinstance(node, dict):
+            return
+        for key, value in node.items():
+            path = f"{prefix}{key}"
+            if (str(key).startswith(_MISPLACED_PRICE_CAGE_PREFIX)
+                    and path != PRICE_CAGE_RATIOS_KEY):
+                found.append(path)
+            if isinstance(value, dict):
+                _walk(value, path + ".")
+
+    _walk(cfg, "")
+    return sorted(found)
+
+
+def _price_cage_misplacement_message(keys: List[str]) -> str:
+    return (
+        "配置键位置错误：%s 不会生效——价格笼子只读 %s（按板块给比例，如 "
+        "main/chinext/star 各 0.02）。引擎侧没有总开关，交易日 09:25–14:57 "
+        "恒生效（比例表非空即夹价）；确需关闭只能把各板块比例显式置 0，注意这会让"
+        "超出有效申报范围的挂价被交易所拒单。"
+        % ("、".join(keys), PRICE_CAGE_RATIOS_KEY)
+    )
+
+
+def price_cage_misplacement_warning(cfg: Optional[dict] = None) -> Optional[str]:
+    """价格笼子键挂错位置时的告警文案（无问题返回 None）。
+
+    只返回文案、不抛异常、不阻断启动；``cfg`` 缺省时读当前默认配置文件。
+    """
+    try:
+        data = load_config() if cfg is None else cfg
+        keys = misplaced_price_cage_keys(data)
+    except Exception:  # noqa: BLE001 — 校验自身异常不得影响启动
+        return None
+    if not keys:
+        return None
+    return _price_cage_misplacement_message(keys)
+
+
+def _warn_misplaced_price_cage(cfg: dict, path: Path) -> None:
+    """配置加载时对挂错位置的价格笼子键记一条启动告警（同键只告警一次）。"""
+    keys = misplaced_price_cage_keys(cfg)
+    if not keys:
+        return
+    fresh: List[str] = []
+    with _WARN_LOCK:
+        for key in keys:
+            tag = (str(path), key)
+            if tag in _WARNED_MISPLACED_CAGE_KEYS:
+                continue
+            _WARNED_MISPLACED_CAGE_KEYS.add(tag)
+            fresh.append(key)
+    if fresh:
+        logger.warning("%s", _price_cage_misplacement_message(fresh))
 
 
 def save_config(cfg: dict, config_path: Optional[str] = None) -> None:

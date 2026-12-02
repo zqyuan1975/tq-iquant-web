@@ -116,8 +116,9 @@ logger = logging.getLogger(__name__)
 ENGINES: Dict[int, LiveEngine] = {}
 
 # 会话级内置分钟下载器：session_id -> MinuteDownloadService。
-# 会话启动成功即启动（开关 live.minute_download.enabled，默认 false），
-# 停止会话时弹出并停止；daemon 线程，进程退出不阻塞。
+# **只在实盘会话运行期间存在**：会话在路由侧注册进 ENGINES 并置 running 后启动，
+# 停止会话时弹出并停止；daemon 线程，进程退出不阻塞。开关默认开启
+# （live.minute_download.enabled=true），但「默认开」不等于「进程启动就联网」。
 MINUTE_DOWNLOADERS: Dict[int, object] = {}
 
 
@@ -229,7 +230,15 @@ def session_minute_codes_provider(session_id: int, engine):
 
 
 def maybe_start_minute_download(session_id: int, engine) -> None:
-    """会话启动成功时启动分钟下载 daemon（失败只告警，不阻断会话）。"""
+    """实盘会话运行中启动分钟下载 daemon（失败只告警，不阻断会话）。
+
+    前置条件：``session_id`` 已注册进 :data:`ENGINES`（路由在「置 running 并
+    commit」之后调用本函数）。未运行实盘会话时绝不启动——这是「纯净源码实例
+    （不带 config.yaml）默认开启分钟链」与「不得自动联网拉数写库」之间的闸。
+    """
+    if session_id not in ENGINES:
+        logger.info("未运行实盘会话，分钟下载不启动 (session %s)", session_id)
+        return
     section = minute_download_section()
     try:
         from core.services.minute_download import build_service, is_enabled
@@ -6393,8 +6402,9 @@ def _start_session_locked(
         logger.warning(
             "daily portfolio snapshot backfill on start failed (session %s)",
             session_id, exc_info=True)
-    # 内置分钟下载：会话启动成功后启动 daemon（开关默认关；失败只告警）。
-    maybe_start_minute_download(session_id, engine)
+    # 内置分钟下载**不在这里启动**：此时会话尚未注册进 ENGINES、DB 也还没置
+    # running。由路由在「注册 + 置 running + commit」之后调用
+    # maybe_start_minute_download（未运行实盘会话一律不启动）。
     return engine, session, None
 
 

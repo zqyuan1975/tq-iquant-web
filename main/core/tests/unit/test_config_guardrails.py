@@ -1,0 +1,90 @@
+"""配置口径守卫（2026-12-02）。
+
+覆盖两处配置一致性问题：
+
+1. 价格笼子的键名归属：引擎只读 ``tq_trade.price_cage_ratios``；写成
+   ``live.price_cage_*`` 会静默不生效 → 配置加载告警 + 出包校验失败；
+2. 分钟链默认值三处对齐：代码默认值改为开启，但下载线程只在实盘会话运行时启动
+   （启动前置判断见 ``live_service.maybe_start_minute_download``）。
+"""
+import importlib.util
+import logging
+from pathlib import Path
+
+from core import config as cfg_mod
+
+
+def _write(tmp_path: Path, text: str, name: str = "config.yaml") -> Path:
+    path = tmp_path / name
+    path.write_text(text, encoding="utf-8")
+    return path
+
+
+def test_minute_chain_defaults_are_enabled():
+    """代码默认值与生产 config.yaml / 封装模板口径一致：分钟链开启。"""
+    live = cfg_mod._defaults()["live"]
+    assert live["native_minute"]["enabled"] is True
+    assert live["minute_download"]["enabled"] is True
+    assert live["minute_download"]["store_first"] is True
+
+
+def test_misplaced_price_cage_keys_detected():
+    cfg = {
+        "live": {"price_cage_ratios": {"main": 0.02}},
+        "tq_trade": {"price_cage_ratios": {"main": 0.02}},
+        "price_cage_enabled": True,
+    }
+    keys = cfg_mod.misplaced_price_cage_keys(cfg)
+    assert keys == ["live.price_cage_ratios", "price_cage_enabled"]
+
+
+def test_load_config_warns_misplaced_cage_key(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(cfg_mod, "_WARNED_MISPLACED_CAGE_KEYS", set())
+    path = _write(tmp_path, "live:\n  price_cage_ratios:\n    main: 0.02\n")
+    caplog.set_level(logging.WARNING, logger="core.config")
+    cfg = cfg_mod.load_config(str(path))
+    # 不自动迁移：原键仍在，正确键仍取默认值
+    assert cfg["live"]["price_cage_ratios"] == {"main": 0.02}
+    assert cfg["tq_trade"]["price_cage_ratios"]["main"] == 0.02
+    messages = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("live.price_cage_ratios" in m and "tq_trade.price_cage_ratios" in m
+               for m in messages)
+    assert any("09:25–14:57" in m and "没有总开关" in m for m in messages)
+
+
+def test_load_config_warns_only_once_per_key(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(cfg_mod, "_WARNED_MISPLACED_CAGE_KEYS", set())
+    path = _write(tmp_path, "live:\n  price_cage_ratios:\n    main: 0.02\n")
+    caplog.set_level(logging.WARNING, logger="core.config")
+    cfg_mod.load_config(str(path))
+    cfg_mod.load_config(str(path))
+    hits = [r for r in caplog.records
+            if "live.price_cage_ratios" in r.getMessage()]
+    assert len(hits) == 1
+
+
+def test_load_config_no_warn_on_correct_placement(tmp_path, monkeypatch, caplog):
+    monkeypatch.setattr(cfg_mod, "_WARNED_MISPLACED_CAGE_KEYS", set())
+    path = _write(tmp_path, "tq_trade:\n  price_cage_ratios:\n    main: 0.02\n")
+    caplog.set_level(logging.WARNING, logger="core.config")
+    cfg_mod.load_config(str(path))
+    assert not [r for r in caplog.records if "price_cage" in r.getMessage()]
+
+
+def _load_parity_module():
+    root = Path(__file__).resolve().parents[3]  # main/
+    spec = importlib.util.spec_from_file_location(
+        "check_config_parity", root / "tools" / "check_config_parity.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_check_parity_rejects_misplaced_cage_key(tmp_path):
+    parity = _load_parity_module()
+    source = _write(tmp_path, "live:\n  price_cage_ratios:\n    main: 0.02\n",
+                    "source.yaml")
+    template = _write(tmp_path, "tq_trade:\n  price_cage_ratios:\n    main: 0.02\n",
+                      "template.yaml")
+    problems = parity.check_parity(template, source)
+    assert any("live.price_cage_ratios" in p for p in problems)

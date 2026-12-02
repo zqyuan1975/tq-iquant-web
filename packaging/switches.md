@@ -47,6 +47,14 @@
 | `tq_trade.params_drift_block` | 参数漂移从告警升级为 409 阻断（默认只告警） |
 | `upgrade.enabled` | 升级校验（默认关；`require_backup=true` 保留） |
 
+## 3.1 默认开启、但口径需知晓的项（不是封装擅自打开）
+
+| 项 | 默认 | 口径 |
+|---|---|---|
+| `live.native_minute.enabled` | `true`（代码默认 / 源码 `config.yaml` / 封装模板三处一致） | 实盘盘中读通达信本地 `.lc1/.lc5`，只取已闭合 bar；历史数据超过 `stall_timeout_seconds` 未前进自动回落快照合成并留痕。只在实盘会话运行期间取数 |
+| `live.minute_download.enabled` / `store_first` | `true` / `true`（三处一致） | 7709 直连下载「会话组合 + 备选池」1m 入库，`store_first` 让自有库作为实盘 1m 的最外层优先读层。**默认开启 ≠ 进程启动就联网**：下载线程只在实盘会话启动（注册并置 `running`）后创建，会话停止即停止；纯净源码实例（不带 `config.yaml`）空跑不会拉数写库。两个都置 `false` 才回到接入前行为（只快照合成） |
+| `tq_trade.price_cage_ratios` | `main/chinext/star` 各 `0.02` | **键名归属 `tq_trade`**，引擎（`live_engine` 放行价闸 + `tdx_tq_dispatcher`）只读这一处；写 `live.price_cage_ratios` 之类**不会生效**，启动日志会告警，`check_config_parity.py` 出包前也会失败。生效时段 **09:25–14:57**，**没有总开关**（比例表非空即夹价）；确需关闭只能把各板块比例显式置 `0`（删键/空表会被代码默认值填回）——注意这会让超出交易所有效申报范围的挂价被**拒单**。缠论执行侧的 `chan.live_fill.cage_enabled` 是另一个开关，不要混用 |
+
 ## 4. 凭据与路径（随包一律留空，装机后填写）
 
 | 配置项 | 不填的后果 | 在哪里填 |

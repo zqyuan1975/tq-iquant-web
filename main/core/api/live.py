@@ -475,6 +475,9 @@ async def _start_session_impl(session_id: int, data: dict, db: Session):
             # 统一处理 running/started_at/清空上一轮 stopped_at + 启动序号留痕
             svc.mark_session_started(session)
             db.commit()
+            # 内置分钟下载：会话已注册进 ENGINES 且 DB 已 running，才允许起下载
+            # daemon（开关默认开启，但只在实盘会话运行期间真正联网下载）。
+            svc.maybe_start_minute_download(session_id, engine)
             return True, {
                 "id": session.id,
                 "status": "running",

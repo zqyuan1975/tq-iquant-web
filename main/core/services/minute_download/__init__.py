@@ -5,7 +5,7 @@
 - :class:`StoreFirstMinuteDispatcher`：实盘优先读层（包装
   ``NativeMinuteDispatcher``，不改其语义）；
 - :func:`build_service` / :func:`is_enabled` / :func:`store_first_enabled`：
-  接线用的组装与开关读取（开关默认关闭）。
+  接线用的组装与开关读取（默认开启，但下载线程只在实盘会话运行时启动）。
 
 设计见 ``docs/plans/0022-内置分钟数据下载-设计.md``。
 """
@@ -22,18 +22,19 @@ from .protocol import BarRecord, TdxClient, normalize_code
 from .store import MinuteStore, default_store_path
 from .store_source import StoreFirstMinuteDispatcher
 
-#: 默认关闭：任一开关开启才会改变现网行为。
-DEFAULT_ENABLED = False
-DEFAULT_STORE_FIRST = False
+#: 默认开启（与 core.config._defaults() / packaging/config.template.yaml 一致）。
+#: 注意：开启只代表「会话运行时可下载」，下载线程仅在实盘会话启动后创建。
+DEFAULT_ENABLED = True
+DEFAULT_STORE_FIRST = True
 
 
 def is_enabled(section: Optional[dict]) -> bool:
-    """下载器总开关 ``live.minute_download.enabled``（默认 false）。"""
+    """下载器总开关 ``live.minute_download.enabled``（默认 true）。"""
     return bool((section or {}).get("enabled", DEFAULT_ENABLED))
 
 
 def store_first_enabled(section: Optional[dict]) -> bool:
-    """优先读层开关 ``live.minute_download.store_first``（默认 false）。"""
+    """优先读层开关 ``live.minute_download.store_first``（默认 true）。"""
     return bool((section or {}).get("store_first", DEFAULT_STORE_FIRST))
 
 
