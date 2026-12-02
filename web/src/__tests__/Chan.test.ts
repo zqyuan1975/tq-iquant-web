@@ -21,27 +21,20 @@ vi.mock('../api/chan', () => ({
     date: '2026-11-25',
     thresholds: { wyckoff_min_score: 2, ma_min_score: 5 },
     report_core: {
-      label: '报告核心池', source: 'three_step.py::run_three_step（_v1.2 原包）',
-      rule: '双达标 + top_n=3', trades: false, count: 1, codes: ['600027'], items: [],
+      label: '报告核心池', source: '三步法（缠论核心规则）',
+      rule: '双达标（威科夫≥2 且 均线≥5）＋ 核心池上限 3 只', trades: false, count: 1, codes: ['600027'], items: [],
     },
     report_backup: {
-      label: '报告补充自选池', source: 'three_step.py::run_three_step（_v1.2 原包）',
+      label: '报告补充自选池', source: '三步法（缠论核心规则）',
       rule: '半达标补位', trades: false, count: 2, codes: ['600028', '600029'],
       items: [], kind: '半达标补位',
     },
     live_pool: {
-      label: '实盘出池', source: 'chan_review_service.candidates_of（逐票过闸，无容量上限）',
+      label: '实盘出池', source: '缠论实盘出池（逐票过闸）',
       rule: '威科夫≥2 且 均线≥5；无上限', trades: true, count: 3,
       codes: ['600027', '600030', '600031'], items: [],
     },
-    v12: {
-      file: 'strategy/three_step.py', function: 'run_three_step', lines: 'L179-233',
-      bytes: 14398, sha256_prefix: '8f6dec37d263c766',
-      external_path: 'D:\\project\\chan-woolfolk-quant_v1.2\\scripts\\strategy\\three_step.py',
-      byte_identical: true, quotes: ['L205  core_pool = passed[:top_n]'],
-      notes: ['top_n 默认 3（run_three_step(top_n=3)）'],
-    },
-    note: '报告两池仅观察、不建单；实盘只认 live_pool。',
+    note: '报告两池仅观察、不建单；实盘只认实盘出池。',
   }),
   getChanReviewIntraday: vi.fn().mockResolvedValue({
     date: '2026-11-25', trade_date: '2026-11-26',
@@ -61,7 +54,7 @@ vi.mock('../api/chan', () => ({
     },
     counts: { buy: 13, cache_candidates: 1, vendor_candidates: 1, liquidity_kept: 1 },
     thresholds: {}, market_liquidity: {}, screener: {}, no_snapshot: [],
-    note: '后版关键词暴雷判据未接入（无 event_flags 导入入口）：暴雷仅 K 线代理 warn_only，不硬排除。',
+    note: '暴雷判据目前只有行情形态代理（仅提示，不硬排除）；妖股判据按当日行情逐日判定。',
   }),
   getChanSignals: vi.fn().mockResolvedValue({
     date: '2026-11-25',
@@ -99,9 +92,10 @@ vi.mock('../api/chan', () => ({
       市值口径: '总市值', 市值下限_主板亿: 200, 市值下限_创业板亿: 100,
       市值下限_科创板亿: 150, 换手率区间: [0.02, 0.15], 日均成交额亿: 30,
       剔除次新: false, 剔除ST: true, 剔除退市: true,
+      妖股判据: true, 暴雷判据: true,
     },
-    selection_thresholds: { 市值口径: '流通市值', 流通市值下限亿: 20, 次新天数: 365 },
-    note: '缠论票池 ≠ 条件选股池：缠论按总市值分档，条件选股按流通市值 20 亿。',
+    note: '缠论票池按缠论自有口径筛选：总市值分档、换手率区间、'
+      + '近 20 日均额×量能系数、妖股/暴雷判据，不设次新剔除。',
   }),
   rebuildChanUniverse: vi.fn(),
   getChanBacktestRuns: vi.fn().mockResolvedValue([]),
@@ -129,6 +123,19 @@ vi.mock('../api/chan', () => ({
    }),
    refreshChanData: vi.fn().mockResolvedValue({ ok: true, reason_code: null, message: '完成 0/0', results: [] }),
    getChanHoldingsCurve: vi.fn().mockResolvedValue({ rows: [] }),
+   // 复盘第七节：当前接入账户持仓（默认历史口径，避免影响既有用例）
+   getChanAccountHoldings: vi.fn().mockResolvedValue({
+     date: '2026-11-25', today: '2026-12-02', is_current: false, mode: 'archive',
+     source: '柜台持仓只读探测（chan_engine_probe）',
+     account: { engine: 'tdx_tq', mode: 'live', label: '****7321' },
+     snapshot: null, positions: [],
+     summary: { n_positions: 0, n_chan: 0, n_external: 0, n_authorized: 0,
+                n_unauthorized: 0, market_value: null },
+     note: '历史日期：第七节保持归档快照（非当前账户）', warnings: [],
+   }),
+   setChanPositionScope: vi.fn().mockResolvedValue({
+     ok: true, code: '300286', enabled: true, changed: true,
+   }),
    getChanEngineStatus: vi.fn().mockResolvedValue({
      mode: 'live', default_engine: 'tdx_tq',
      preflight: { enabled: true, position_check: true },
@@ -145,15 +152,21 @@ vi.mock('../api/chan', () => ({
          rows: [{ code: '000001', volume: 1000, available: 800, cost: 10.5 }],
          error: null,
        },
+       assets: {
+         ok: true, at: '2026-12-01T10:31:05+08:00',
+         last_ok_at: '2026-12-01T10:31:05+08:00', age_seconds: 12,
+         total_asset: 1000000, available: 250000, market_value: 750000,
+         balance: 1000000, frozen: 0, error: null,
+       },
        account: {
          engine: 'tdx_tq', channel: 'tdx', account: '8899001234',
          label: '******1234', source: 'platform', shared_with_platform: null,
          platform_scope: {
            state: 'unknown', label: '无法判定是否共用', shared: null,
-           platform_field: 'tq_trade.account', chan_field: 'chan.account.tdx',
+           platform_field: '平台账户', chan_field: '缠论账户',
            platform_configured: true, chan_configured: false,
            platform_value: '******1234', chan_value: '',
-           basis: 'chan.account.tdx 为空；TQ 不提供账号枚举，读不出客户端当前登录账号',
+           basis: '缠论账户 为空；TQ 不提供账号枚举，读不出客户端当前登录账号',
            consequence: '判定依据不足：交易互斥只防同时下单，不隔离资金与持仓',
          },
          key: 'tdx:8899001234',
@@ -179,10 +192,10 @@ vi.mock('../api/chan', () => ({
      source: 'chan', shared_with_platform: false, locked: true, key: 'tdx:6611223344',
      platform_scope: {
        state: 'different', label: '已与平台隔离', shared: false,
-       platform_field: 'tq_trade.account', chan_field: 'chan.account.tdx',
+       platform_field: '平台账户', chan_field: '缠论账户',
        platform_configured: true, chan_configured: true,
        platform_value: '******1234', chan_value: '******3344',
-       basis: '平台 tq_trade.account 为 ******1234、缠论 chan.account.tdx 为 ******3344',
+       basis: '平台账户 为 ******1234、缠论账户 为 ******3344',
        consequence: '两套系统读写不同账户，资金与持仓互不影响',
      },
    }),
@@ -278,7 +291,7 @@ import ChanReview from '../views/ChanReview.vue'
 import ChanLive from '../views/ChanLive.vue'
 import ChanApprovalPanel from '../views/ChanApprovalPanel.vue'
 import ChanDrill from '../views/ChanDrill.vue'
-import { getChanReview, getChanDrill } from '../api/chan'
+import { getChanReview, getChanDrill, getChanAccountHoldings, setChanPositionScope } from '../api/chan'
 
 describe('ChanReview.vue — 缠论投研页', () => {
   beforeEach(() => vi.clearAllMocks())
@@ -308,6 +321,18 @@ describe('ChanReview.vue — 缠论投研页', () => {
     expect(w.text()).toContain('正文保留内容')
   })
 
+  it('报告底部免责句换成平台风险提示（不再出现「仅供学习研究」）', async () => {
+    const md = '## 一、结论\n\n正文保留内容。\n\n> 数据来源：通达信行情　|　仅供学习研究，不构成投资建议\n'
+    vi.mocked(getChanReview).mockResolvedValueOnce({ date: '2026-11-25', markdown: md })
+    vi.mocked(getChanReview).mockResolvedValueOnce({ date: '2026-11-25', markdown: md })
+    const w = mount(ChanReview)
+    await flushPromises()
+    await flushPromises()
+    expect(w.text()).not.toContain('仅供学习研究')
+    expect(w.text()).toContain('据此操作风险自负')
+    expect(w.text()).toContain('正文保留内容')
+  })
+
   it('标注受限回放与覆盖起点，不把缓存当全市场历史', async () => {
     const w = mount(ChanReview)
     await flushPromises()
@@ -315,23 +340,27 @@ describe('ChanReview.vue — 缠论投研页', () => {
     expect(w.text()).toContain('2025-02-27')
   })
 
-  it('后版口径对照面板并列两套候选并披露暴雷判据边界', async () => {
+  it('候选对照面板并列两套候选并披露暴雷判据边界', async () => {
     const w = mount(ChanReview)
     await flushPromises()
     const panel = w.find('[data-test="caliber-compare"]')
     expect(panel.exists()).toBe(true)
     const text = panel.text()
-    // 两套口径同时可见（缓存池候选 / 后版口径候选）
+    // 两套候选同时可见（缓存池候选 / 对照候选）
     expect(text).toContain('缓存池候选')
-    expect(text).toContain('后版口径候选')
+    expect(text).toContain('对照候选')
+    // 页面不出现开发期内部词汇
+    expect(text).not.toContain('后版')
+    expect(text).not.toContain('liquidity_filter')
+    expect(text).not.toContain('filter_codes_by_risk')
     // 差异票与剔除原因
     expect(text).toContain('三步法闸')
     expect(text).toContain('蓝筹轨日均额 2.5亿')
-    // 第 4 条边界：关键词暴雷判据未接入必须写在页面上
-    expect(text).toContain('关键词暴雷判据未接入')
+    // 第 4 条边界：暴雷判据的边界必须写在页面上
+    expect(text).toContain('暴雷判据目前只有行情形态代理')
   })
 
-  it('信号明细显示 vendored 买点与威科夫评分', async () => {
+  it('信号明细显示缠论买点与威科夫评分', async () => {
     const w = mount(ChanReview)
     await flushPromises()
     await w.findAll('.tabs .btn')[1].trigger('click')
@@ -390,7 +419,7 @@ describe('ChanReview.vue — 缠论投研页', () => {
     expect(w.findAll('article table').length).toBe(2)
   })
 
-  it('三套口径并列：报告两池标「仅观察」，实盘出池标「参与建单」并给 _v1.2 指纹', async () => {
+  it('三套口径并列：报告两池标「仅观察」，实盘出池标「参与建单」，不展示内部指纹', async () => {
     const w = mount(ChanReview)
     await flushPromises()
     expect(w.find('[data-test="pools-compare"]').exists()).toBe(true)
@@ -400,7 +429,12 @@ describe('ChanReview.vue — 缠论投研页', () => {
     const live = w.find('[data-test="pool-live_pool"]').text()
     expect(live).toContain('参与 14:30 建单')
     expect(live).toContain('3')
-    expect(w.find('[data-test="pools-compare"]').text()).toContain('8f6dec37d263c766')
+    // 内部实现细节（文件/函数/哈希/外部路径）不再上页面
+    const poolsText = w.find('[data-test="pools-compare"]').text()
+    expect(poolsText).not.toContain('three_step')
+    expect(poolsText).not.toContain('sha256')
+    expect(poolsText).not.toContain('8f6dec37d263c766')
+    expect(w.find('[data-test="v12-definition"]').exists()).toBe(false)
   })
 
   it('数据下限显式展示：日线 60 根写在复核区，排除 0 也写 0', async () => {
@@ -628,17 +662,21 @@ describe('ChanLive.vue — 缠论实盘页', () => {
     expect(panel.text()).toContain('800')
   })
 
-  it('候选票池面板明示「缠论票池 ≠ 条件选股池」与两套市值口径', async () => {
+  it('候选票池面板只披露缠论自有筛选口径（不并列其他选股闸门）', async () => {
     const w = mount(ChanLive)
     await flushPromises()
     const panel = w.find('[data-test="chan-universe-panel"]')
     expect(panel.exists()).toBe(true)
     // 默认关闭：票池 = 冻结缓存，不能让人以为已经在跑全市场重建
     expect(panel.text()).toContain('冻结缓存')
-    // 两套口径必须在页面上同时可见，避免两边打架时被当成故障排查
-    expect(panel.text()).toContain('缠论票池 ≠ 条件选股池')
+    // 只讲缠论自己怎么筛：总市值分档、换手率、量能系数、妖股/暴雷、不剔次新
     expect(panel.text()).toContain('总市值')
-    expect(panel.text()).toContain('流通市值')
+    expect(panel.text()).toContain('量能系数')
+    expect(panel.text()).toContain('次新不剔除')
+    // 不再出现与其他选股模块的对比口径
+    expect(panel.text()).not.toContain('条件选股')
+    expect(panel.text()).not.toContain('流通市值')
+    expect(panel.text()).not.toContain('原包')
   })
 
   it('探测按钮触发显式探测（探活 + 持仓快照）', async () => {
@@ -650,6 +688,16 @@ describe('ChanLive.vue — 缠论实盘页', () => {
     await btn!.trigger('click')
     await flushPromises()
     expect(probeChanEngine).toHaveBeenCalledWith({ engine: 'tdx_tq', mode: 'live' })
+  })
+
+  it('探活成功后显示账户总资产与可用资金（不再空白未探测）', async () => {
+    const w = mount(ChanLive)
+    await flushPromises()
+    const chip = w.find('[data-test="chan-engine-assets"]')
+    expect(chip.exists()).toBe(true)
+    expect(chip.text()).toContain('总资产')
+    expect(chip.text()).toContain('可用')
+    expect(chip.text()).not.toContain('未探测')
   })
 
   it('账户未锁定：chip 明示未锁定且提示会被拦下', async () => {
@@ -689,7 +737,7 @@ describe('ChanLive.vue — 缠论实盘页', () => {
             ...e.account.platform_scope,
             state: 'same', label: '与平台同一账户', shared: true,
             chan_configured: true, chan_value: '******1234',
-            basis: '平台 tq_trade.account 与缠论 chan.account.tdx 相同（******1234）',
+            basis: '平台账户 与 缠论账户 相同（******1234）',
             consequence: '交易互斥只防两套系统同时下单，不隔离资金与持仓',
           },
         },
@@ -704,8 +752,10 @@ describe('ChanLive.vue — 缠论实盘页', () => {
     expect(warn.attributes('data-scope')).toBe('same')
     expect(warn.text()).toContain('资金与持仓共用')
     expect(warn.text()).toContain('不隔离资金与持仓')
-    // 根治方法必须可操作：改平台侧账号，不是只锁 chan.account
-    expect(warn.text()).toContain('tq_trade.account')
+    // 根治方法必须可操作：改平台侧账户，不是只锁缠论账户
+    expect(warn.text()).toContain('平台账户')
+    expect(warn.text()).toContain('缠论账户')
+    expect(warn.text()).not.toContain('tq_trade')
     expect(warn.text()).toContain('不能把两个系统分家')
   })
 
@@ -722,7 +772,7 @@ describe('ChanLive.vue — 缠论实盘页', () => {
             ...e.account.platform_scope,
             state: 'different', label: '已与平台隔离', shared: false,
             chan_configured: true, chan_value: '******3344',
-            basis: '平台 tq_trade.account 为 ******1234、缠论 chan.account.tdx 为 ******3344',
+            basis: '平台账户 为 ******1234、缠论账户 为 ******3344',
             consequence: '两套系统读写不同账户，资金与持仓互不影响',
           },
         },
@@ -894,5 +944,130 @@ describe('ChanDrill.vue — 演练模式', () => {
 
     // 整个发送/认领/回填过程没有再调用后端
     expect(vi.mocked(getChanDrill).mock.calls.length).toBe(callsAfterLoad)
+  })
+})
+
+describe('ChanReview.vue — 第七节持仓信号监控（当前接入账户）', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    // mockResolvedValue 会跨用例残留，这里显式恢复「历史口径」默认值
+    vi.mocked(getChanAccountHoldings).mockReset()
+    vi.mocked(getChanAccountHoldings).mockResolvedValue(acctView({
+      is_current: false, mode: 'archive', snapshot: null,
+      note: '历史日期：第七节保持归档快照（非当前账户）',
+    }))
+  })
+
+  const mdWithHoldings = '## 七、持仓信号监控\n\n> 当前无持仓（归档口径）。\n'
+
+  function acctView(over: Record<string, any> = {}): any {
+    return {
+      date: '2026-11-25', today: '2026-12-02', is_current: true, mode: 'live',
+      source: '柜台持仓只读探测（chan_engine_probe）',
+      account: { engine: 'tdx_tq', mode: 'live', label: '****7321' },
+      snapshot: { ok: true, at: '2026-12-02T10:04:30+08:00', age_seconds: 30,
+                  count: 0, error: null },
+      positions: [],
+      summary: { n_positions: 0, n_chan: 0, n_external: 0, n_authorized: 0,
+                 n_unauthorized: 0, market_value: null },
+      note: '当前账户（****7321）无持仓',
+      warnings: [],
+      ...over,
+    }
+  }
+
+  function externalPos(over: Record<string, any> = {}) {
+    return {
+      code: '300286', name: '安科瑞', source: 'external',
+      source_text: '外部持仓（账户原有，非缠论买入）',
+      quantity: 2900, available: 2900, cost: 10, price: 11,
+      market_value: 31900, pnl_pct: 0.1, entry_price: 10, entry_date: null,
+      initial_stop: null, peak: null, peak_basis: '不计算（外部持仓无建仓日期，不用历史任意高点代替）',
+      tp_stage: 0, stop_line: null, r_mult: null, judged: false,
+      signal: null, action: null, detail: null, stop_type: null,
+      forming: false, stale: false,
+      scope: { authorized: false, required: true, updated_at: null,
+               updated_by: null, reason: null },
+      risk: 'display_only',
+      judge_note: '未授权：只展示，不执行止盈止损（不生成任何命令单）',
+      ...over,
+    }
+  }
+
+  it('当日空仓：显示账户号与快照来源，替换掉归档的「当前无持仓」', async () => {
+    vi.mocked(getChanReview).mockResolvedValue({ date: '2026-11-25', markdown: mdWithHoldings })
+    vi.mocked(getChanAccountHoldings).mockResolvedValue(acctView())
+    const w = mount(ChanReview)
+    await flushPromises()
+    await flushPromises()
+
+    const panel = w.find('[data-test="acct-holdings"]')
+    expect(panel.exists()).toBe(true)
+    expect(w.find('[data-test="acct-note"]').text()).toContain('当前账户（****7321）无持仓')
+    expect(w.find('[data-test="acct-label"]').text()).toContain('****7321')
+    expect(w.find('[data-test="acct-snapshot"]').text()).toContain('2026-12-02T10:04:30')
+    expect(panel.text()).toContain('柜台持仓只读探测')
+    // 归档 markdown 的第七节正文被结构化面板替代
+    expect(w.text()).not.toContain('当前无持仓（归档口径）')
+    expect(w.find('[data-test="acct-archive-badge"]').exists()).toBe(false)
+  })
+
+  it('外部持仓：标注外部来源与数量可用量，未授权不判定；授权后提交并复核', async () => {
+    vi.mocked(getChanReview).mockResolvedValue({ date: '2026-11-25', markdown: mdWithHoldings })
+    vi.mocked(getChanAccountHoldings).mockResolvedValue(acctView({
+      positions: [externalPos()],
+      summary: { n_positions: 1, n_chan: 0, n_external: 1, n_authorized: 0,
+                 n_unauthorized: 1, market_value: 31900 },
+      note: null,
+    }))
+    const w = mount(ChanReview)
+    await flushPromises()
+    await flushPromises()
+
+    const row = w.find('[data-test="acct-row-300286"]')
+    expect(row.exists()).toBe(true)
+    expect(row.text()).toContain('外部')
+    expect(row.text()).toContain('外部持仓（账户原有，非缠论买入）')
+    expect(row.text()).toContain('2900')
+    expect(row.text()).toContain('未授权·只展示')
+    expect(row.text()).toContain('未授权：只展示，不执行止盈止损')
+    expect(w.find('[data-test="acct-scope-state-300286"]').text()).toContain('未授权')
+
+    // 授权表单校验 + 提交
+    await w.find('[data-test="acct-authorize-300286"]').trigger('click')
+    await w.find('[data-test="acct-scope-operator"]').setValue('tester')
+    await w.find('[data-test="acct-scope-reason"]').setValue('账户原有持仓，纳入止损保护')
+    await w.find('[data-test="acct-scope-submit"]').trigger('click')
+    await flushPromises()
+    expect(vi.mocked(setChanPositionScope)).toHaveBeenCalledWith({
+      code: '300286', enabled: true, operator: 'tester',
+      reason: '账户原有持仓，纳入止损保护',
+    })
+    // 提交后重新拉取账户持仓（授权状态以服务端为准）
+    expect(vi.mocked(getChanAccountHoldings).mock.calls.length).toBeGreaterThan(1)
+  })
+
+  it('历史日期：保留归档 markdown 并标注「归档快照，非当前账户」', async () => {
+    vi.mocked(getChanReview).mockResolvedValue({ date: '2026-11-25', markdown: mdWithHoldings })
+    const w = mount(ChanReview)
+    await flushPromises()
+    await flushPromises()
+
+    expect(w.text()).toContain('当前无持仓（归档口径）')
+    expect(w.find('[data-test="acct-holdings"]').exists()).toBe(false)
+    const badge = w.find('[data-test="acct-archive-badge"]')
+    expect(badge.exists()).toBe(true)
+    expect(badge.text()).toContain('归档快照，非当前账户')
+  })
+
+  it('当日报告缺第七节时，仍单独展示当前账户持仓', async () => {
+    vi.mocked(getChanReview).mockResolvedValue({ date: '2026-11-25', markdown: '## 一、结论\n\n正文。' })
+    vi.mocked(getChanAccountHoldings).mockResolvedValue(acctView())
+    const w = mount(ChanReview)
+    await flushPromises()
+    await flushPromises()
+
+    expect(w.find('[data-test="acct-standalone"]').exists()).toBe(true)
+    expect(w.find('[data-test="acct-note"]').text()).toContain('当前账户（****7321）无持仓')
   })
 })

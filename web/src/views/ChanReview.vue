@@ -21,6 +21,8 @@ import {
   getChanBacktestDetail, deleteChanBacktest,
   getChanDataHealth, refreshChanData,
   getChanHoldingsCurve,
+  getChanAccountHoldings, setChanPositionScope,
+  type ChanAcctHoldingsView,
   type ChanSignalRow, type ChanDiscipline,
   type ChanBacktestRun, type ChanDataHealth,
   type ChanReviewDateStatus, type ChanReviewIntradayRow,
@@ -28,6 +30,7 @@ import {
   type ChanUniverseStatus, type ChanCaliberCompare,
 } from '../api/chan'
 import ChanPoolsCompare from '../components/ChanPoolsCompare.vue'
+import ChanAccountHoldingsPanel from '../components/ChanAccountHoldings.vue'
 import {
   getChanTimetable, getChanTimetableHistory, runChanPremarket, runChanHourly, runChanPostmarket,
   type ChanTimetableStatus, type ChanTimetableHistory,
@@ -55,7 +58,7 @@ const errorMsg = ref('')
 const notice = ref('')
 const loading = ref(false)
 
-// ---- 缠论票池（≠ 条件选股池）：来源/规模/阈值/口径差异 + 手动重建 ----
+// ---- 缠论票池（缠论自有筛选口径）：来源/规模/阈值 + 手动重建 ----
 const universe = ref<ChanUniverseStatus | null>(null)
 const universeError = ref('')
 const universeBusy = ref(false)
@@ -71,25 +74,18 @@ async function loadUniverse() {
 
 const SOURCE_LABEL: Record<string, string> = {
   cache_files: '已缓存 K 线标的（冻结，不做全市场重建）',
-  tq_full_market: 'TQ 全市场快照（按原包筛选口径重建）',
+  tq_full_market: '全市场快照（按缠论筛选口径重建）',
 }
 
 const universeThresholdText = computed(() => {
   const t: any = universe.value?.chan_thresholds || {}
-  if (!Object.keys(t).length) return '阈值未披露（vendored config.yaml 读取失败）'
+  if (!Object.keys(t).length) return '阈值未披露（读取筛选配置失败）'
   const range = Array.isArray(t['换手率区间']) && t['换手率区间'].length >= 2
     ? `${(Number(t['换手率区间'][0]) * 100).toFixed(1)}%–${(Number(t['换手率区间'][1]) * 100).toFixed(1)}%`
     : '—'
   return `总市值下限 主板 ${t['市值下限_主板亿'] ?? '—'} 亿 / 创业板 ${t['市值下限_创业板亿'] ?? '—'} 亿`
-    + ` / 科创板 ${t['市值下限_科创板亿'] ?? '—'} 亿；近 20 日均额 ${t['日均成交额亿'] ?? '—'} 亿；`
-    + `换手率 ${range}；次新不剔除`
-})
-
-const selectionContrastText = computed(() => {
-  const t: any = universe.value?.selection_thresholds || {}
-  if (!Object.keys(t).length) return '条件选股口径：流通市值 ≥20 亿（默认）'
-  return `条件选股口径：${t['市值口径'] || '流通市值'} ≥${t['流通市值下限亿'] ?? '—'} 亿；`
-    + `剔 ST/退市；次新 ${t['次新天数'] ?? '—'} 天内剔除`
+    + ` / 科创板 ${t['市值下限_科创板亿'] ?? '—'} 亿；近 20 日均额 ${t['日均成交额亿'] ?? '—'} 亿×量能系数；`
+    + `换手率 ${range}；风险闸 剔 ST/退市、妖股/暴雷判据；次新不剔除`
 })
 
 const universeBuildText = computed(() => {
@@ -108,7 +104,7 @@ const universeBuildNotes = computed(() => (universe.value?.last_build?.notes || 
 
 // 链路披露：本次走 legacy（缓存票池）还是 market_first（当日全市场筛选），池子来源与规模
 const CHAIN_LABEL: Record<string, string> = {
-  legacy: '缓存池口径 → 三步法（非当日全市场筛选）',
+  legacy: '缓存票池 → 三步法（非当日全市场筛选）',
   market_first: '全市场筛选 → 补日K/30分钟K → 三步法',
 }
 const chainText = computed(() => {
@@ -116,7 +112,7 @@ const chainText = computed(() => {
   const mode = c?.caliber_mode || universe.value?.caliber_mode || 'market_first'
   const mf = c?.market_first
   if (mode !== 'market_first') {
-    return `本次链路：${CHAIN_LABEL.legacy}（chan.caliber_mode=legacy，仅历史回放/应急）`
+    return `本次链路：${CHAIN_LABEL.legacy}（当前为缓存票池模式，仅历史回放/应急）`
   }
   if (!mf?.built_at) {
     return `本次链路：${CHAIN_LABEL.market_first}（尚未跑出当日结果：盘后自动跑或手动触发；失败不出池，不回落缓存池）`
@@ -136,13 +132,13 @@ async function rebuildUniverse() {
       '确认重建缠论候选票池？',
       '',
       '会做什么：',
-      '· 拉 TQ 全市场快照 → 覆盖 vendored screener_default.json；',
-      '· 按原包流动性/风险口径筛选 → 达标票补日 K；',
-      '· 覆盖 data/chan/universe.json（来源/规模/阈值/缺失统计全量披露）。',
+      '· 拉全市场快照 → 更新本地候选池快照；',
+      '· 按缠论流动性/风险判据筛选 → 达标票补日 K；',
+      '· 更新本地票池留档（来源/规模/阈值/缺失统计全量披露）。',
       '',
       '耗时：全市场取数 + 筛选约 1–3 分钟；新增标的补日 K 按数量叠加，可能更久。',
       '',
-      '影响：只改缠论票池与后续 30 分钟调度候选；不改条件选股池、不改持仓、不下单。',
+      '影响：只改缠论票池与后续 30 分钟调度候选；不改持仓、不下单。',
       '重建期间请勿重复触发。',
     ].join('\n')
     : [
@@ -192,7 +188,7 @@ async function loadChain() {
 const chainModeLabel = computed(() => {
   const m = chain.value?.caliber_mode
   if (!m) return '—'
-  return m === 'market_first' ? 'market_first（全市场筛选）' : 'legacy（缓存票池）'
+  return m === 'market_first' ? '全市场筛选' : '缓存票池'
 })
 
 const chainToday = computed(() => {
@@ -206,30 +202,52 @@ const chainFallbackText = computed(() => {
   const mf = chain.value?.market_first
   if (!chain.value) return ''
   if (chain.value.day && chain.value.day !== chainToday.value) {
-    return `按 ${chain.value.day} 历史回放：没有当日全市场链路产物时，主线自动回落 legacy 缓存票池。`
+    return `按 ${chain.value.day} 历史回放：没有当日全市场筛选结果时，主线自动回落缓存票池。`
   }
   if (!mf?.built_at) {
-    return '今日尚无全市场链路产物：主线走 legacy 缓存票池（冻结池），不是筛选失败。'
+    return '今日尚无全市场筛选结果：主线走缓存票池（冻结池），不是筛选失败。'
   }
   return ''
 })
 
 const chainStages = computed<ChanChainStage[]>(() => {
-  const mf = chain.value?.market_first
-  if (mf?.stages?.length) return mf.stages
+  const mf: any = chain.value?.market_first
+  const raw: any[] = Array.isArray(mf?.stages) ? mf.stages : []
+  if (raw.length) {
+    // 后端字段：{stage, elapsed_s, in, out, dropped, missing, turnover_unavailable, error}
+    return raw.map((s, i) => {
+      const name = String(s.stage ?? s.name ?? `step_${i}`)
+      const inN = s.in ?? null
+      const outN = s.out ?? s.count ?? null
+      const dropped = s.dropped ?? (inN != null && outN != null ? Math.max(0, inN - outN) : null)
+      const elapsedMs = s.elapsed_ms
+        ?? (s.elapsed_s != null ? Math.round(Number(s.elapsed_s) * 1000) : null)
+      let note: string | null = null
+      if (s.error) note = `失败：${s.error}`
+      else if (s.turnover_unavailable) note = `换手率不可用 ${s.turnover_unavailable} 只`
+      else if (s.still_stale) note = `仍缺 30 分钟 ${s.still_stale} 只`
+      else if (s.missing && Object.keys(s.missing).length) note = `缺失：${JSON.stringify(s.missing)}`
+      return { name, label: CHAIN_STAGE_LABEL[name] ?? null, count: outN, dropped, elapsed_ms: elapsedMs, note }
+    })
+  }
   const t = mf?.timings || {}
   return Object.entries(t).map(([name, ms]) => ({
-    name, label: null, count: null, dropped: null, elapsed_ms: ms as number | null, note: null,
+    name, label: CHAIN_STAGE_LABEL[name] ?? null, count: null, dropped: null,
+    elapsed_ms: ms as number | null, note: null,
   }))
 })
 
 const CHAIN_STAGE_LABEL: Record<string, string> = {
+  market_snapshot: '全市场快照',
   snapshot: '全市场快照',
   liquidity: '过流动性',
+  'liquidity+risk': '过流动性+风险',
   risk: '过风险',
   kline: '补日K',
   minute30: '补30分钟K',
+  minute30_pool: '池内30分钟兜底',
   three_step: '三步法判定',
+  snapshot_blocked: '快照口径拦截',
   signals: '出池',
 }
 
@@ -241,17 +259,16 @@ async function runChainOnce() {
       '确认手动跑一次全市场链路？',
       '',
       '会做什么：拉全市场快照 → 过流动性 → 过风险 → 补日K/30分钟K → 三步法 → 出池，',
-      '结果写入 data/chan/market_first_<day>.json（分批 + 断点续跑，中断可再点继续）。',
+      '结果写入本地全市场链路留档（分批 + 断点续跑，中断可再点继续）。',
       '',
       '耗时：30 秒级（全市场取数占大头）。',
       '',
       '影响：只重建候选链；不改持仓、不建单、不下单，不改任何阈值。',
     ].join('\n')
     : [
-      `当前 chan.caliber_mode=${mode || 'legacy'}：未启用全市场链路。`,
-      '点确认只会返回 skipped，不会取数、不改缓存、不改实盘票池。',
+      '当前未启用全市场筛选：点确认只会返回 skipped，不会取数、不改缓存、不改实盘票池。',
       '',
-      '要改口径请改配置 chan.caliber_mode=market_first（写盘即生效，无需重启），',
+      '要启用请把候选链路切换为「全市场筛选」（写盘即生效，无需重启），',
       '再回到这里执行。仍要发起一次确认请求吗？',
     ].join('\n')
   if (!window.confirm(text)) return
@@ -262,7 +279,7 @@ async function runChainOnce() {
   try {
     const r: any = await runChanChain(selectedDate.value || undefined)
     if (r?.skipped) {
-      notice.value = `链路未执行：${r?.reason || '当前口径不是 market_first'}`
+      notice.value = `链路未执行：${r?.reason || '当前未启用全市场筛选'}`
     } else if (r?.running) {
       notice.value = '已有链路在跑：本次返回的是上一次结果，请稍后刷新查看进度。'
     } else if (r?.error) {
@@ -547,6 +564,46 @@ async function loadReview() {
   }
 }
 
+// ---- 第七节：当前接入账户的真实持仓（柜台只读探测，不读 vendored 手工持仓/平台快照）----
+const acctHoldings = ref<ChanAcctHoldingsView | null>(null)
+const acctLoading = ref(false)
+const acctError = ref('')
+const acctBusyCode = ref('')
+async function loadAccountHoldings(refresh = false) {
+  const day = selectedDate.value
+  acctLoading.value = true
+  acctError.value = ''
+  try {
+    const d = await getChanAccountHoldings(day || undefined, refresh)
+    if (day !== selectedDate.value) return   // 切日期后旧响应丢弃
+    acctHoldings.value = d
+  } catch (e: any) {
+    if (day !== selectedDate.value) return
+    acctHoldings.value = null
+    acctError.value = e?.response?.data?.message || e?.message || '账户持仓读取失败'
+  } finally {
+    if (day === selectedDate.value) acctLoading.value = false
+  }
+}
+
+async function submitScope(payload: { code: string; enabled: boolean; operator: string; reason: string }) {
+  acctBusyCode.value = payload.code
+  try {
+    await setChanPositionScope(payload)
+    await loadAccountHoldings(false)
+  } catch (e: any) {
+    acctError.value = e?.response?.data?.message || e?.message || '授权提交失败'
+  } finally {
+    acctBusyCode.value = ''
+  }
+}
+
+/** 报告第七节（持仓信号监控）由平台结构化渲染，不再用归档 markdown 的持仓段 */
+function isHoldingsSection(s: ReviewSection) {
+  return s.title.includes('持仓信号监控')
+}
+const hasHoldingsSection = computed(() => reviewSections.value.some(isHoldingsSection))
+
 // ---- 后版口径对照（只读）：缓存池候选 vs 后版 liquidity+risk 筛后候选 ----
 const reviewMode = ref<'' | 'realtime' | 'replay'>('')
 const caliber = ref<ChanCaliberCompare | null>(null)
@@ -561,7 +618,7 @@ async function loadCaliber() {
     if (caliber.value?.error) caliberError.value = caliber.value.error
   } catch (e: any) {
     caliber.value = null
-    caliberError.value = e?.response?.data?.message || e?.message || '后版口径对照计算失败'
+    caliberError.value = e?.response?.data?.message || e?.message || '对照候选计算失败'
   } finally {
     caliberLoading.value = false
   }
@@ -577,7 +634,7 @@ async function rebuild() {
   notice.value = ''
   try {
     const d = await rebuildChanReview(selectedDate.value)
-    notice.value = d.status === 'ok' ? 'PIT 重算完成' : `重算失败：${d.error || ''}`
+    notice.value = d.status === 'ok' ? '按所选日期重算完成' : `重算失败：${d.error || ''}`
     await loadReview()
     await loadDates()
   } catch (e: any) {
@@ -589,7 +646,9 @@ async function rebuild() {
 
 watch(tab, (t) => { if (t === 'signals') loadSignals() })
 watch(selectedDate, () => {
-  if (tab.value === 'review') { loadReview(); loadIntraday(); loadCaliber(); loadPools() }
+  if (tab.value === 'review') {
+    loadReview(); loadIntraday(); loadCaliber(); loadPools(); loadAccountHoldings()
+  }
   if (tab.value === 'signals') loadSignals()
 })
 
@@ -787,6 +846,14 @@ function stripDecor(text: string): string {
   return text.replace(DECOR_EMOJI, '')
 }
 
+// 报告底部的「仅供学习研究」免责句是外部模板遗留，与实盘平台定位不符：
+// 展示前统一换成平台风险提示（只改文案，不动报告结论与数据）。
+const LEGACY_DISCLAIMER_RE = /仅供学习研究[，,]\s*不构成投资建议。?/g
+const PRODUCT_RISK_NOTE = '数据基于本地行情缓存计算，可能存在延迟或缺失；据此操作风险自负。'
+function productNote(text: string): string {
+  return text.replace(LEGACY_DISCLAIMER_RE, PRODUCT_RISK_NOTE)
+}
+
 function strip_cli_blocks(text: string): string {
   return text
     .replace(CLI_BLOCK, (block) =>
@@ -836,15 +903,16 @@ function parseReview(md: string) {
   if (!h2Idx.length) {
     // 无分节结构的短文档（测试桩/异常报告）：整体作为单节渲染
     reviewMeta.value = []
-    const body = lines.filter(l => !l.startsWith('# ')).join('\n').trim()
+    const body = productNote(
+      lines.filter(l => !l.startsWith('# ')).join('\n').trim())
     reviewSections.value = body
       ? [{ num: '01', title: '复盘报告', html: marked.parse(body) as string }]
       : []
     return
   }
   const headLines = lines.slice(0, h2Idx[0])
-  const metaText = headLines.filter(l => l.startsWith('>'))
-    .map(l => stripDecor(l.replace(/^>\s?/, ''))).join('\n')
+  const metaText = productNote(headLines.filter(l => l.startsWith('>'))
+    .map(l => stripDecor(l.replace(/^>\s?/, ''))).join('\n'))
   reviewMeta.value = metaText.split(/\n|\||｜/).map(s => s.trim()).filter(Boolean)
   reviewMeta.value = reviewMeta.value.filter(s => !s.startsWith('#'))
 
@@ -856,7 +924,7 @@ function parseReview(md: string) {
     const bodyLines = lines.slice(h2Idx[k] + 1, bounds[k + 1])
       .filter(l => !/^---+\s*$/.test(l))
     const body = tablesToPlatformHtml(
-      stripDecor(strip_cli_blocks(bodyLines.join('\n')))).trim()
+      productNote(stripDecor(strip_cli_blocks(bodyLines.join('\n'))))).trim()
     if (!body) continue
     sections.push({
       num: String(sections.length + 1).padStart(2, '0'),
@@ -998,6 +1066,7 @@ onMounted(async () => {
   await loadDates()
   await Promise.all([loadReview(), loadDiscipline(), loadRuns(), loadCurve()])
   void loadCaliber()
+  void loadAccountHoldings()
   await loadTimetable()
 })
 
@@ -1026,7 +1095,7 @@ void renderedMarkdown
       </button>
     </PageHeader>
 
-    <!-- 缠论票池：来源/规模/阈值 + 与条件选股的口径差异（底部可手动重建） -->
+    <!-- 缠论票池：来源/规模/缠论自有筛选阈值（底部可手动重建） -->
     <div class="card" style="padding:12px 14px;margin-bottom:12px" data-test="chan-universe">
       <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
         <strong style="font-size:13px">缠论票池</strong>
@@ -1060,11 +1129,8 @@ void renderedMarkdown
       <div style="margin-top:4px;font-size:12px;color:var(--ink-soft)" data-test="chan-universe-chain">
         {{ chainText }}
       </div>
-      <div style="margin-top:4px;font-size:12px;color:var(--ink-faint)" data-test="chan-universe-contrast">
-        {{ selectionContrastText }}
-      </div>
       <div style="margin-top:4px;font-size:12px;color:var(--ink-faint)" data-test="chan-universe-note">
-        {{ universe?.note || '缠论票池 ≠ 条件选股池（选股用流通市值 20 亿）' }}
+        {{ universe?.note || '缠论票池按缠论自有口径筛选：总市值分档、换手率区间、近 20 日均额×量能系数、妖股/暴雷判据，不设次新剔除。' }}
       </div>
       <div style="margin-top:6px;font-size:12px;color:var(--ink-soft)" data-test="chan-universe-build">
         上次重建：{{ universeBuildText }}
@@ -1101,7 +1167,7 @@ void renderedMarkdown
         <div style="margin-top:8px;font-size:12px;color:var(--ink-soft)" data-test="chan-chain-summary">
           本次链路：
           <template v-if="chain.market_first?.built_at">
-            market_first（{{ chain.market_first.pool_source }}）→
+            全市场筛选 →
             全市场 {{ chain.market_first.pool_size ?? '—' }} ·
             过流动性 {{ chain.market_first.after_liquidity ?? '—' }} ·
             过风险 {{ chain.market_first.after_risk ?? '—' }} ·
@@ -1111,7 +1177,7 @@ void renderedMarkdown
             <span v-if="chain.market_first.minute30 != null"> · 30 分钟判失败 {{ chain.market_first.minute30 }}</span>
           </template>
           <template v-else>
-            legacy（{{ chain.legacy?.pool_source }}）· {{ chain.legacy?.note }}
+            缓存票池 · {{ chain.legacy?.note }}
           </template>
         </div>
 
@@ -1156,7 +1222,7 @@ void renderedMarkdown
           <select v-model="selectedDate" class="field-select">
             <option v-for="d in dates" :key="d" :value="d">{{ dateLabel(d) }}</option>
           </select>
-          <button class="btn btn-sm" :disabled="loading" @click="rebuild">PIT 重算该日</button>
+          <button class="btn btn-sm" :disabled="loading" @click="rebuild">重算该日</button>
         </div>
       </div>
       <div class="frame-body">
@@ -1167,7 +1233,7 @@ void renderedMarkdown
           <button class="btn btn-sm" :disabled="!freeDateInfo.jumpable"
                   data-test="review-date-jump" @click="jumpFreeDate()">确认跳转</button>
           <button class="btn btn-sm" :disabled="!freeDateInfo.rebuildable"
-                  data-test="review-date-rebuild" @click="jumpFreeDate(true)">PIT 重算该日</button>
+                  data-test="review-date-rebuild" @click="jumpFreeDate(true)">重算该日</button>
           <span class="form-hint" style="margin:0"
                 :style="{ color: freeDateInfo.jumpable ? '' : '#c0392b' }"
                 data-test="review-date-status">{{ freeDateInfo.text }}</span>
@@ -1175,7 +1241,7 @@ void renderedMarkdown
         <div v-if="errorMsg" class="card chan-msg chan-msg-error">{{ errorMsg }}</div>
         <div v-if="notice" class="card chan-msg chan-msg-ok">{{ notice }}</div>
         <p v-if="selectedDateStatus && !selectedDateStatus.has_report" class="form-hint" style="margin:0">
-          该日无归档复盘{{ selectedDateStatus.rebuildable ? '；缓存有当日 K 线，可直接点「PIT 重算该日」生成' : '，且缓存未覆盖该日' }}。
+          该日无归档复盘{{ selectedDateStatus.rebuildable ? '；缓存有当日 K 线，可直接点「重算该日」生成' : '，且缓存未覆盖该日' }}。
         </p>
       </div>
     </div>
@@ -1197,7 +1263,7 @@ void renderedMarkdown
         </div>
       </div>
       <div class="frame-body">
-        <div v-if="!timetable" class="form-hint">时间表状态不可用（缠论 vendored 依赖缺失，或后端尚未重启到新版本）</div>
+        <div v-if="!timetable" class="form-hint">时间表状态不可用（缠论计算依赖缺失，或后端尚未重启到新版本）</div>
         <template v-else>
           <div class="chan-meta-row">
             <span class="status-chip">{{ timetable.phase }}</span>
@@ -1265,7 +1331,7 @@ void renderedMarkdown
       <div class="frame" data-test="caliber-compare">
         <div class="frame-head">
           <span class="frame-num">≠</span>
-          <span class="frame-title">后版口径对照（只读，不参与建单）</span>
+          <span class="frame-title">候选对照（只读，不参与建单）</span>
           <div class="frame-actions">
             <span class="status-chip" v-if="reviewMode" data-test="review-mode">
               {{ reviewMode === 'replay' ? '本次报告：历史回放' : '本次报告：实时盘后' }}
@@ -1278,13 +1344,13 @@ void renderedMarkdown
         </div>
         <div class="frame-body">
           <div v-if="caliberLoading" class="card empty-state">
-            对照计算中…（子进程按后版 liquidity + risk 判据复算，约 10~30 秒）
+            对照计算中…（按流动性 + 风险判据复算，约 10~30 秒）
           </div>
           <div v-else-if="caliberError" class="card chan-msg chan-msg-error">{{ caliberError }}</div>
           <template v-else-if="caliber">
             <p class="form-hint" style="margin:0 0 8px">
               当日买点 {{ caliber.counts.buy ?? 0 }} 只｜缓存池候选
-              {{ caliber.counts.cache_candidates ?? 0 }} 只｜后版口径候选
+              {{ caliber.counts.cache_candidates ?? 0 }} 只｜对照候选
               {{ caliber.counts.vendor_candidates ?? 0 }} 只
               <span v-if="caliber.counts.liquidity_kept != null">
                 （流动性闸后 {{ caliber.counts.liquidity_kept }} 只）</span>
@@ -1303,9 +1369,9 @@ void renderedMarkdown
                 </p>
               </div>
               <div class="card" style="padding:10px">
-                <b>后版口径候选</b>
+                <b>对照候选</b>
                 <p class="form-hint" style="margin:4px 0">
-                  liquidity_filter（双轨/动态量能/20日均额）＋ filter_codes_by_risk（妖股/暴雷）</p>
+                  流动性筛选（双轨换手率 / 动态量能 / 20日均额）＋ 风险筛选（妖股 / 暴雷）</p>
                 <p v-if="!caliber.vendor_candidates.length" class="form-hint">当日无候选</p>
                 <p v-for="x in caliber.vendor_candidates" :key="'vc' + x.code"
                    style="margin:4px 0;font-size:12.5px">
@@ -1317,7 +1383,7 @@ void renderedMarkdown
             <table v-if="caliber.diff.vendor_only.length" class="data-table"
                    style="width:100%;font-size:12.5px;margin-top:10px">
               <thead><tr>
-                <th style="width:180px">差异票（后版可入池 · 平台未选出）</th>
+                <th style="width:180px">差异票（对照可入池 · 平台未选出）</th>
                 <th>卡在哪一条</th>
               </tr></thead>
               <tbody>
@@ -1330,7 +1396,7 @@ void renderedMarkdown
             <table v-if="caliber.diff.vendor_dropped.length" class="data-table"
                    style="width:100%;font-size:12.5px;margin-top:10px">
               <thead><tr>
-                <th style="width:180px">差异票（买点成立但被后版前置闸剔除）</th>
+                <th style="width:180px">差异票（买点成立但被对照前置闸剔除）</th>
                 <th>剔除原因</th>
               </tr></thead>
               <tbody>
@@ -1479,7 +1545,8 @@ void renderedMarkdown
       </div>
 
       <div v-if="loading" class="card empty-state">加载中…</div>
-      <div v-else-if="!reviewSections.length" class="card empty-state">该日暂无归档报告，可点上方「PIT 重算该日」生成</div>
+      <div v-else-if="!reviewSections.length && !acctHoldings?.is_current"
+           class="card empty-state">该日暂无归档报告，可点上方「重算该日」生成</div>
       <template v-else>
         <div v-if="reviewMeta.length" class="card chan-meta-row">
           <span v-for="(m, i) in reviewMeta" :key="i" class="status-chip">{{ m }}</span>
@@ -1489,9 +1556,31 @@ void renderedMarkdown
             <div class="frame-head">
               <span class="frame-num">{{ s.num }}</span>
               <span class="frame-title">{{ s.title }}</span>
+              <span v-if="isHoldingsSection(s) && !acctHoldings?.is_current"
+                    class="status-chip" data-test="acct-archive-badge">归档快照，非当前账户</span>
             </div>
             <div class="frame-body">
-              <article class="guide-md guide-md-embed" v-html="s.html" />
+              <!-- 第七节：当日（或最近交易日）用当前接入账户的实时持仓，历史日期保留归档 markdown -->
+              <ChanAccountHoldingsPanel
+                v-if="isHoldingsSection(s) && acctHoldings?.is_current"
+                :data="acctHoldings" :loading="acctLoading" :error="acctError"
+                :busy-code="acctBusyCode"
+                @refresh="loadAccountHoldings(true)" @authorize="submitScope" />
+              <article v-else class="guide-md guide-md-embed" v-html="s.html" />
+            </div>
+          </div>
+          <!-- 当日无归档报告（或报告未含第七节）时仍展示当前账户持仓 -->
+          <div v-if="acctHoldings?.is_current && !hasHoldingsSection" class="frame"
+               data-test="acct-standalone">
+            <div class="frame-head">
+              <span class="frame-num">07</span>
+              <span class="frame-title">持仓信号监控（当前接入账户实时持仓）</span>
+            </div>
+            <div class="frame-body">
+              <ChanAccountHoldingsPanel
+                :data="acctHoldings" :loading="acctLoading" :error="acctError"
+                :busy-code="acctBusyCode"
+                @refresh="loadAccountHoldings(true)" @authorize="submitScope" />
             </div>
           </div>
         </div>
@@ -1513,8 +1602,8 @@ void renderedMarkdown
     <!-- 信号明细 -->
     <div v-else-if="tab === 'signals'">
       <div v-if="loading" class="card" style="padding:12px;margin-bottom:12px;color:var(--ink-soft)">
-        正在按 vendored v1.2 判据计算全缓存标的（首次约 30 秒，之后命中缓存秒开）…
-        <span v-if="signalsSlow"> 仍在计算（全市场 PIT 复算，请稍候）…</span>
+        正在按缠论判据计算全缓存标的（首次约 30 秒，之后命中缓存秒开）…
+        <span v-if="signalsSlow"> 仍在计算（全市场复算，请稍候）…</span>
       </div>
       <div v-else-if="signalCacheHit" class="form-hint" style="margin-bottom:8px">
         本次命中信号缓存（同一日期/标的/数据指纹，30 分钟内复用）
@@ -1588,7 +1677,7 @@ void renderedMarkdown
             <div class="field-row field-span-2"><FieldLabel text="名称（可选）" />
               <input v-model="btName" placeholder="默认：缠论v1.2回测" /></div>
           </div>
-          <p class="form-hint">引擎来自 vendored v1.2 纪律（组合级 PIT：三步法闸/档位仓位/大盘总仓/频率闸/熔断，
+          <p class="form-hint">纪律判据来自缠论纪律规则（组合级、按所选日期截断：三步法闸/档位仓位/大盘总仓/频率闸/熔断，
             历史仓位复现）。区间外的历史缓存只作判据预热，任意区间长度均可回测；
             0 成交＝三步法闸全拦（闸门计数见报告），属「宁缺毋滥」的正常结论。默认使用全部缓存标的。</p>
           <button class="btn btn-primary btn-sm" :disabled="btBusy" @click="startBacktest">
@@ -1706,8 +1795,8 @@ void renderedMarkdown
           <div v-if="discipline?.warnings?.length" class="card" style="padding:10px 12px;color:var(--warn);margin-top:10px">
             <div v-for="w in discipline.warnings" :key="w">{{ w }}</div>
           </div>
-          <p class="form-hint">纪律数值唯一出口为 vendored <code>strategy/discipline_config.py::FROZEN_V12</code>，
-            平台侧不设可改入口；「同步一致」＝副本与 config.yaml 镜像逐键相等（漂移时测试守卫会变红）。</p>
+          <p class="form-hint">纪律数值以缠论纪律规则副本为准（冻结版本 v1.2），
+            平台侧不设可改入口；「同步一致」＝副本与配置镜像逐项相等（漂移时校验会报错）。</p>
         </div>
       </div>
     </div>

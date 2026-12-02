@@ -587,12 +587,12 @@ async function runAuto() {
 
               <div class="drill-formula">{{ data.sizing.formula }}</div>
               <p class="drill-footnote">
-                仓位来源：vendored v1.2 纪律闸（chan_discipline_service.evaluate）；
+                仓位来源：缠论纪律闸（组合级仓位与风险约束）；
                 行情来自 {{ data.sizing.day }} 的 30 分钟与日线缓存。
               </p>
               <p class="drill-footnote">
                 止损结构位：{{ data.sizing.struct_stop_source }}；本次结构位 {{ fmtNum(data.sizing.struct_stop) }}，
-                ATR14 {{ fmtNum(data.sizing.atr, 3) }}，最终由 vendored 纪律闸夹取为 {{ fmtNum(data.sizing.computed?.clipped_stop) }}。
+                ATR14 {{ fmtNum(data.sizing.atr, 3) }}，最终由缠论纪律闸夹取为 {{ fmtNum(data.sizing.computed?.clipped_stop) }}。
               </p>
 
               <h4 class="drill-subtitle">委托价怎么来</h4>

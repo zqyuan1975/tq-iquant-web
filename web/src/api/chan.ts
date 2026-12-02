@@ -24,7 +24,7 @@ export interface ChanReviewDateInfo extends ChanCoverage {
   items?: ChanReviewDateStatus[]
 }
 
-/** 候选票池披露（缠论票池 ≠ 条件选股池：总市值分档 vs 流通市值 20 亿） */
+/** 候选票池披露（缠论自有筛选口径：总市值分档/换手率/近20日均额×量能系数/妖股暴雷） */
 export interface ChanUniverseStatus {
   enabled: boolean
   source: 'cache_files' | 'tq_full_market' | string
@@ -46,7 +46,6 @@ export interface ChanUniverseStatus {
     notes?: string[]
   }
   chan_thresholds: Record<string, unknown>
-  selection_thresholds: Record<string, unknown>
   note: string
   /** 候选链路口径（legacy 缓存票池 | market_first 当日全市场筛选） */
   caliber_mode?: 'legacy' | 'market_first' | string
@@ -308,17 +307,6 @@ export interface ChanPoolsView {
   report_core: ChanPoolView
   report_backup: ChanPoolView
   live_pool: ChanPoolView
-  v12?: {
-    file: string
-    function: string
-    lines: string
-    bytes: number
-    sha256_prefix: string
-    external_path: string
-    byte_identical: boolean
-    quotes: string[]
-    notes: string[]
-  }
   note?: string
   error?: string
 }
@@ -363,7 +351,7 @@ export async function getChanDiscipline() {
   return res.data.data
 }
 
-/** 候选票池现状：来源/规模/阈值 + 与条件选股的口径差异（只读） */
+/** 候选票池现状：来源/规模 + 缠论自有筛选阈值（只读） */
 export async function getChanUniverse() {
   const res = await api.get<ApiResponse<ChanUniverseStatus>>('/chan/universe')
   return res.data.data
@@ -738,6 +726,104 @@ export async function getChanHoldingsCurve(days = 60) {
   return res.data.data
 }
 
+// ---------------- 复盘第七节：当前接入账户的持仓（结构化） ----------------
+
+export interface ChanAcctPosition {
+  code: string
+  name: string
+  source: 'chan' | 'external'
+  source_text: string
+  quantity: number
+  available: number | null
+  cost: number | null
+  price: number | null
+  market_value: number | null
+  pnl_pct: number | null
+  entry_price: number | null
+  entry_date: string | null
+  initial_stop: number | null
+  /** 建仓以来峰值（外部持仓无建仓日期时为 null，原因见 peak_basis） */
+  peak: number | null
+  peak_basis: string
+  tp_stage: number
+  stop_line: number | null
+  r_mult: number | null
+  judged: boolean
+  signal: string | null
+  action: string | null
+  detail: string | null
+  stop_type: string | null
+  forming: boolean
+  stale: boolean
+  /** 外部持仓的风控授权状态（缠论持仓恒为 null） */
+  scope: {
+    authorized: boolean
+    required: boolean
+    updated_at?: string | null
+    updated_by?: string | null
+    reason?: string | null
+  } | null
+  risk: 'in' | 'display_only'
+  judge_note: string | null
+}
+
+export interface ChanAcctHoldingsView {
+  date: string
+  today: string
+  is_current: boolean
+  mode: 'live' | 'archive'
+  source: string
+  account: {
+    engine: string
+    mode: string
+    label: string
+    channel?: string | null
+    account_type?: string
+    source?: string
+    locked?: boolean
+    platform_scope?: Record<string, unknown> | null
+  } | null
+  snapshot: {
+    ok: boolean
+    at: string | null
+    age_seconds: number | null
+    count: number | null
+    error: string | null
+    from_cache?: boolean
+  } | null
+  positions: ChanAcctPosition[]
+  summary: {
+    n_positions: number
+    n_chan: number
+    n_external: number
+    n_authorized: number
+    n_unauthorized: number
+    market_value: number | null
+  }
+  note: string | null
+  warnings: string[]
+  eval_error?: string
+}
+
+/** 第七节持仓：当前接入账户真实持仓（refresh=true 显式刷新柜台，只读） */
+export async function getChanAccountHoldings(date?: string, refresh = false) {
+  const params: Record<string, unknown> = { refresh }
+  if (date) params.date = date
+  const res = await api.get<ApiResponse<ChanAcctHoldingsView>>(
+    '/chan/holdings/account', { params })
+  return res.data.data
+}
+
+/** 外部持仓逐个授权/撤回纳入缠论实盘风控（未授权只展示，不执行止盈止损） */
+export async function setChanPositionScope(req: {
+  code: string; enabled: boolean; operator: string; reason: string
+}) {
+  const res = await api.post<ApiResponse<{
+    ok: boolean; code: string; enabled: boolean; changed: boolean
+  }>>('/chan/holdings/scope', req)
+  return res.data.data
+}
+
 // ---------------- 自动调度器（30 分钟根收盘） ----------------
 
 export interface ChanSchedulerStatus {
@@ -878,6 +964,21 @@ export async function bindChanAccount(req: { engine: string; account: string; mo
   return res.data.data
 }
 
+export interface ChanAssetSnapshot {
+  ok: boolean
+  at: string | null
+  last_ok_at: string | null
+  age_seconds: number | null
+  /** 账户总资产（元）；null = 通道未返回，绝不用 0 冒充 */
+  total_asset: number | null
+  /** 可用资金（元） */
+  available: number | null
+  market_value: number | null
+  balance: number | null
+  frozen: number | null
+  error: string | null
+}
+
 export interface ChanEngineState {
   engine: string
   mode: string
@@ -891,6 +992,7 @@ export interface ChanEngineState {
   latency_ms: number | null
   age_seconds: number | null
   positions: ChanPositionSnapshot
+  assets?: ChanAssetSnapshot
   account?: ChanAccountBinding | null
 }
 

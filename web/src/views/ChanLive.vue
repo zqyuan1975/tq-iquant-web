@@ -94,7 +94,7 @@ async function doIntraday() {
   }
 }
 
-// ---- 候选票池（缠论票池 ≠ 条件选股池） ----
+// ---- 候选票池（缠论自有筛选口径） ----
 const universe = ref<ChanUniverseStatus | null>(null)
 const universeBusy = ref(false)
 async function loadUniverse() {
@@ -103,7 +103,7 @@ async function loadUniverse() {
 }
 async function refreshUniverse() {
   if (!universe.value?.enabled) {
-    errorMsg.value = '票池重建默认关闭（config.chan.universe.enabled=false）：'
+    errorMsg.value = '票池重建默认关闭（配置未启用）：'
       + '当前票池 = 已缓存 K 线标的集合，未做全市场重建'
     return
   }
@@ -125,15 +125,17 @@ const universeText = computed(() => {
   if (!u.enabled) return '票池：冻结缓存（重建未启用）'
   return `票池：${u.effective_codes} 只（缓存 ${u.cache_codes} + 重建 ${u.selected_codes}）`
 })
+const UNIVERSE_SOURCE_LABEL: Record<string, string> = {
+  cache_files: '已缓存 K 线标的（冻结）',
+  tq_full_market: '全市场重建',
+}
+const universeSourceText = computed(() =>
+  UNIVERSE_SOURCE_LABEL[universe.value?.source || ''] || '—')
 const chanThresholdText = computed(() => {
   const t: any = universe.value?.chan_thresholds || {}
   return `总市值 主板${t['市值下限_主板亿'] ?? '—'}亿/创业板${t['市值下限_创业板亿'] ?? '—'}亿/`
     + `科创板${t['市值下限_科创板亿'] ?? '—'}亿；换手率 ${fmtRange(t['换手率区间'])}；`
-    + `近20日均额 ${t['日均成交额亿'] ?? '—'}亿×量能系数；次新不剔除`
-})
-const selectionThresholdText = computed(() => {
-  const t: any = universe.value?.selection_thresholds || {}
-  return `流通市值 ≥${t['流通市值下限亿'] ?? '—'}亿；剔 ST/退市；次新 ${t['次新天数'] ?? '—'} 天内剔除`
+    + `近20日均额 ${t['日均成交额亿'] ?? '—'}亿×量能系数；风险闸 剔 ST/退市、妖股/暴雷判据；次新不剔除`
 })
 // 实盘出池容量（chan.pool.max_live_codes，默认 3，0=不限）：只约束参与建单的 live_pool
 const liveCapText = computed(() => {
@@ -244,6 +246,7 @@ const probing = ref(false)
 const ENGINE_LABEL: Record<string, string> = {
   iquant: 'QMT', goldminer: '掘金', tdx_tq: '通达信 TQ', ths_ui: '同花顺 UI',
 }
+const MODE_LABEL: Record<string, string> = { live: '实盘', simulation: '仿真' }
 const engineState = computed<ChanEngineState | null>(() => {
   const st = engineStatus.value
   if (!st) return null
@@ -258,6 +261,23 @@ const positionsText = computed(() => {
   if (!p || (!p.at && !p.last_ok_at)) return '账户持仓 未探测'
   if (!p.ok) return `账户持仓 读取失败${p.count != null ? `（上次 ${p.count} 只）` : ''}`
   return `账户持仓 ${p.count ?? 0} 只`
+})
+function fmtMoney(v: number | null | undefined): string {
+  if (v == null || Number.isNaN(Number(v))) return '—'
+  return `¥${Number(v).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`
+}
+// 资产与持仓同一台账：探活成功后显示总资产/可用资金；失败显示原因（不空白）。
+const assetsText = computed(() => {
+  const a = engineState.value?.assets
+  if (!a || (!a.at && !a.last_ok_at)) return '账户资产 未探测'
+  if (!a.ok) {
+    const last = a.total_asset != null ? `（上次 ${fmtMoney(a.total_asset)}）` : ''
+    return `账户资产 读取失败${last}`
+  }
+  const parts: string[] = []
+  if (a.total_asset != null) parts.push(`总资产 ${fmtMoney(a.total_asset)}`)
+  if (a.available != null) parts.push(`可用 ${fmtMoney(a.available)}`)
+  return parts.length ? parts.join('｜') : '账户资产 读取失败（通道无资产字段）'
 })
 const accountScope = computed(() => engineState.value?.account?.platform_scope || null)
 // 三态：same=与平台同一账户 / different=已隔离 / unknown=无法判定（按可能共用）
@@ -298,17 +318,31 @@ function ageText(seconds: number | null | undefined): string {
   return `${(seconds / 3600).toFixed(1)} 小时前`
 }
 
+const autoProbed = new Set<string>()
+
 async function loadEngineStatus() {
-  try { engineStatus.value = await getChanEngineStatus(mode.value) }
-  catch { engineStatus.value = null }
+  try {
+    engineStatus.value = await getChanEngineStatus(mode.value)
+    // 首次打开页面（本进程台账为空）自动探一次：对齐平台引擎卡的实时资产展示。
+    // 只对默认引擎做一次，避免页面加载把其它通道全部拉起来。
+    const st = engineState.value
+    const key = `${engine.value}:${mode.value}`
+    if (st && st.online == null && !autoProbed.has(key)
+        && engine.value === (engineStatus.value.default_engine || 'tdx_tq')) {
+      autoProbed.add(key)
+      await probeNow(true)
+    }
+  } catch { engineStatus.value = null }
 }
 
-async function probeNow() {
+async function probeNow(silent = false) {
   probing.value = true
   errorMsg.value = ''
   try {
     await probeChanEngine({ engine: engine.value, mode: mode.value })
-    notice.value = `已探测 ${ENGINE_LABEL[engine.value] || engine.value}（${mode.value}）`
+    if (!silent) {
+      notice.value = `已探测 ${ENGINE_LABEL[engine.value] || engine.value}（${MODE_LABEL[mode.value] || mode.value}）`
+    }
     await loadEngineStatus()
   } catch (e: any) {
     errorMsg.value = e?.response?.data?.message || e?.message || '引擎探测失败'
@@ -804,7 +838,7 @@ async function doExecute(s: ChanSheet) {
   notice.value = ''
   try {
     const r = await executeChanSheet(s.id, { engine: engine.value, mode: mode.value })
-    notice.value = r.ok ? `命令单 #${s.id} 已提交（${engine.value} / ${mode.value}）` : `失败：${r.error}`
+    notice.value = r.ok ? `命令单 #${s.id} 已提交（${ENGINE_LABEL[engine.value] || engine.value} / ${MODE_LABEL[mode.value] || mode.value}）` : `失败：${r.error}`
     await load()
     await loadEngineStatus()   // 执行即探活，台账顺带刷新（只读内存）
   } catch (e: any) {
@@ -866,7 +900,7 @@ onBeforeUnmount(() => {
     <div class="frame" data-test="chan-engine-panel">
       <div class="frame-head">
         <span class="frame-num">00</span>
-        <span class="frame-title">交易引擎在线与账户绑定（实盘执行前 fail-closed 校验）</span>
+        <span class="frame-title">交易引擎在线与账户绑定（实盘执行前强校验）</span>
         <div class="frame-actions">
           <span class="status-chip" :title="engineState?.last_error || ''">
             <span class="status-dot" :class="engineState?.online === true ? 'online'
@@ -880,12 +914,17 @@ onBeforeUnmount(() => {
           </span>
           <button class="btn btn-sm" data-test="chan-account-fetch" :disabled="bindingBusy"
             @click="openAccounts">拉取账户</button>
+          <span class="status-chip" data-test="chan-engine-assets" :title="engineState?.assets?.error || ''">
+            <span class="status-dot" :class="engineState?.assets?.ok ? 'online'
+              : (engineState?.assets?.at || engineState?.assets?.error) ? 'offline' : ''" />
+            {{ assetsText }}
+          </span>
           <span class="status-chip" data-test="chan-engine-positions" :title="engineState?.positions?.error || ''">
             <span class="status-dot" :class="engineState?.positions?.ok ? 'online'
               : (engineState?.positions?.at || engineState?.positions?.error) ? 'offline' : ''" />
             {{ positionsText }}
           </span>
-          <button class="btn btn-sm" :disabled="probing" @click="probeNow">
+          <button class="btn btn-sm" :disabled="probing" @click="probeNow()">
             {{ probing ? '探测中…' : '探测引擎' }}</button>
         </div>
       </div>
@@ -918,7 +957,7 @@ onBeforeUnmount(() => {
             <b>无法判定缠论账户是否与平台共用</b>。
             判定依据：{{ accountScope?.basis }}。{{ accountScope?.consequence }}。
             请把 <code>{{ accountScope?.platform_field || '平台账户' }}</code> 与
-            <code>{{ accountScope?.chan_field || 'chan.account' }}</code>
+            <code>{{ accountScope?.chan_field || '缠论账户' }}</code>
             都显式填成资金账号（TQ 读不出客户端当前登录账号），否则只能按「可能共用」对待。
           </template>
         </div>
@@ -933,6 +972,16 @@ onBeforeUnmount(() => {
         </div>
         <div class="form-line" style="margin-bottom:6px">
           <span class="form-hint" style="margin:0">
+            账户资产：{{ engineState?.assets?.ok ? '正常' : (engineState?.assets?.at ? '读取失败（资产未知）' : '未探测') }}
+            ｜探测时刻：{{ fmtTs(engineState?.checked_at) }}
+            <template v-if="engineState?.age_seconds != null">（{{ ageText(engineState?.age_seconds) }}）</template>
+            <template v-if="engineState?.assets?.error">｜{{ engineState.assets.error }}</template>
+            <template v-if="engineState?.assets?.ok === false && engineState?.assets?.total_asset != null">
+              ｜上次总资产 {{ fmtMoney(engineState.assets.total_asset) }}（非当前值，勿据此下单）</template>
+          </span>
+        </div>
+        <div class="form-line" style="margin-bottom:6px">
+          <span class="form-hint" style="margin:0">
             账户持仓同步：{{ engineState?.positions?.ok ? '正常' : (engineState?.positions?.at ? '读取失败（持仓未知）' : '未探测') }}
             ｜上次成功读取：{{ fmtTs(engineState?.positions?.last_ok_at) }}
             <template v-if="engineState?.positions?.error">｜{{ engineState.positions.error }}</template>
@@ -942,7 +991,7 @@ onBeforeUnmount(() => {
         </div>
         <span class="form-hint" style="margin:0">
           实盘执行前会再做一次同样的校验：账户未锁定 / 引擎离线 / 持仓状态未知一律拒绝下单
-          （fail-closed），并在命令单「说明」列写明原因；仿真（simulation）不查真账户、不受影响。
+          （不做任何猜测），并在命令单「说明」列写明原因；仿真模式不查真账户、不受影响。
           交易互斥按<b>引擎分档</b>：通达信、同花顺同属鼠键档（共用同一个桌面）必须互斥；
           QMT/掘金属桥档、只与同引擎互斥——所以「缠论走通达信 + 平台走 QMT」这类跨档组合
           允许并行。本卡片只读探活（心跳 + 持仓快照），不下单、不改账；不做后台定时探测——
@@ -968,7 +1017,7 @@ onBeforeUnmount(() => {
     <div class="frame" data-test="chan-universe-panel">
       <div class="frame-head">
         <span class="frame-num">池</span>
-        <span class="frame-title">候选票池（缠论票池 ≠ 条件选股池）</span>
+        <span class="frame-title">候选票池（缠论自有筛选口径）</span>
         <div class="frame-actions">
           <span class="status-chip" data-test="chan-universe-summary">{{ universeText }}</span>
           <button class="btn btn-sm" data-test="chan-universe-refresh"
@@ -980,25 +1029,22 @@ onBeforeUnmount(() => {
       <div class="frame-body">
         <div class="chan-msg" :class="universe?.enabled ? 'chan-msg-ok' : ''">
           <p class="chan-line">
-            <b>口径差异：</b>{{ universe?.note
-              || '缠论票池与条件选股是两套独立闸门：市值口径、次新与风控判据都不同，'
-                 + '同一只票一边过一边不过属正常，不是数据错误。' }}
+            <b>筛选口径：</b>{{ universe?.note
+              || '缠论票池按缠论自有口径筛选：总市值分档、换手率区间、'
+                 + '近20日均额×量能系数、妖股/暴雷判据，不设次新剔除。' }}
           </p>
           <p class="chan-line">
-            <span>来源 <b>{{ universe?.source || '—' }}</b></span>
+            <span>来源 <b>{{ universeSourceText }}</b></span>
             <span>缓存标的 <b>{{ universe?.cache_codes ?? '—' }}</b></span>
             <span>重建选出 <b>{{ universe?.selected_codes ?? '—' }}</b></span>
             <span>当前生效 <b>{{ universe?.effective_codes ?? '—' }}</b></span>
             <span>上限 <b>{{ universe?.max_codes ? universe.max_codes : '不限' }}</b></span>
           </p>
           <p class="chan-line" v-if="universe">
-            <span>缠论筛选口径（仅 source=tq_full_market 重建时生效；默认关闭＝票池不设市值闸，就是已有缓存标的）：{{ chanThresholdText }}</span>
-          </p>
-          <p class="chan-line" v-if="universe">
-            <span>条件选股口径：{{ selectionThresholdText }}</span>
+            <span>缠论筛选口径（仅开启全市场重建时生效；默认关闭＝票池不设市值闸，就是已有缓存标的）：{{ chanThresholdText }}</span>
           </p>
           <p class="chan-line" v-if="universe" data-test="live-cap">
-            <span>{{ liveCapText }}（只约束实盘出池；报告核心池仍按原包 top_n=3）</span>
+            <span>{{ liveCapText }}（只约束实盘出池；报告核心池仍按上限 3 只）</span>
           </p>
           <p class="chan-line" v-if="universe?.last_build">
             上次重建 {{ universe.last_build.built_at || '—' }}：全市场
@@ -1044,14 +1090,14 @@ onBeforeUnmount(() => {
           <div v-if="gateInfo" class="gate-ok">{{ gateInfo }}</div>
           <div class="form-hint">数量按 v1.2 单票仓位 × 账户总资产 ÷ 入场价计算并取整到 100 股；
             不足 100 股、④档、空头 0 仓、频率/回撤闸触发时会被直接拒绝，调用方传值一律不采信。
-            大盘状态留空时按交易日从 vendored 上证缓存自动取数（PIT）；下单时刻仅买入（OPEN/ADD）
+            大盘状态留空时按交易日从本地上证缓存自动取数（不使用未来数据）；下单时刻仅买入（OPEN/ADD）
             受铁律时段约束，卖出/止损不受限；执行时会按当前上海时间再次复核买入时段。</div>
         </div>
       </div>
     </div>
 
     <div class="frame">
-      <div class="frame-head"><span class="frame-num">02</span><span class="frame-title">盘中入场确认（30分MACD金叉+底分型，vendored 判据）</span></div>
+      <div class="frame-head"><span class="frame-num">02</span><span class="frame-title">盘中入场确认（30分钟MACD金叉＋底分型）</span></div>
       <div class="frame-body">
         <div class="form-line">
           <label>确认代码 <input v-model="intraCodes" class="field-select chan-codes"
@@ -1082,7 +1128,7 @@ onBeforeUnmount(() => {
         </div>
         <p class="form-hint">核心池（=实盘出池，逐票过闸、无容量上限）与「未过闸观察名单」（买点成立但未同时满足
           威科夫≥2 与 均线≥5，展示截断 10 只）同一 30 分钟判定标准，不因「观察」降标准；两者都**不**等同
-          报告里的「补充自选池（_v1.2，仅观察）」。触发仅代表 30 分钟入场信号成立，
+          报告里的「补充自选池（仅观察）」。触发仅代表 30 分钟入场信号成立，
           仍须按纪律复核大盘仓位上限 / ATR 档位反推仓位 / 单笔风险 ≤0.6%，入场即设止损只上不下。
           数据来自「同步最新K线」补齐的 30 分钟K（平台 TQ 通道）。</p>
       </div>
@@ -1147,8 +1193,8 @@ onBeforeUnmount(() => {
           自动交易失败：{{ (sched!.today.auto_errors as any[]).map(s => `#${s.sheet_id} ${s.code || ''} ${s.error}`).join('；') }}</div>
         <p class="form-hint">候选池 = 当日「三步法闸通过（威科夫≥2 + 均线可操作）且缠论买点成立」的标的；
           0 触发不建单（宁可空仓等待）；默认命令单停留在 draft，人工确认后窗口内执行。
-          调度默认开（config chan.scheduler_enabled；只产草稿，不自动下单），此处开关仅本进程生效。
-          自动交易默认关（config chan.auto_trade_enabled）；开启后调度单自动批准+执行，
+          调度默认开（只产草稿，不自动下单），此处开关仅本进程生效。
+          自动交易默认关；开启后调度单自动批准+执行，
           但纪律闸、14:30-14:50 买入窗口、栏目互斥（主链实盘运行中禁止缠论实盘下单）仍生效。</p>
       </div>
     </div>
@@ -1193,7 +1239,7 @@ onBeforeUnmount(() => {
                         :title="`隐藏于 ${r.hidden_at || ''}${r.hidden_reason ? '：' + r.hidden_reason : ''}`">已隐藏</span>
                   <span v-if="r.blocked" class="badge badge-red" style="margin-left:4px"
                         title="人工利空阻断：该标的禁止新建/加仓（已持仓的止损止盈继续生效）">利空阻断</span></td>
-                <td>{{ r.engine || '—' }}</td>
+                <td>{{ ENGINE_LABEL[r.engine || ''] || r.engine || '—' }}</td>
                 <td class="detail-cell" :title="r.note || ''">{{ r.note || '—' }}</td>
                 <td>
                   <button class="btn btn-sm" :disabled="r.status !== 'approved' || busyId === r.id"
@@ -1230,7 +1276,7 @@ onBeforeUnmount(() => {
     </div>
 
     <div class="frame">
-      <div class="frame-head"><span class="frame-num">06</span><span class="frame-title">持仓监控（vendored 止盈止损判定，仅独立线成交单）</span></div>
+      <div class="frame-head"><span class="frame-num">06</span><span class="frame-title">持仓监控（止盈止损判定，仅独立线成交单）</span></div>
       <div class="frame-body">
         <div class="form-line" style="margin-bottom:10px">
           <label>判定日 <input v-model="holdingsAsOf" type="date" class="field-select" /></label>
@@ -1767,7 +1813,7 @@ onBeforeUnmount(() => {
         <div class="form-hint" style="margin:0 0 10px">{{ accountList.note }}</div>
         <div class="form-hint" style="margin:0 0 10px">
           锁定前会先<b>校验</b>该账号（真连一次柜台/桥），<b>校验通过才写盘</b>；
-          写盘即生效、无需重启 Core（执行链每次执行都重新解析同一份 config.chan.account）。
+          写盘即生效、无需重启 Core（执行链每次执行都会重新读取已锁定的账户配置）。
         </div>
         <div class="form-hint" style="margin:0 0 10px">
           注意：锁定只解决「缠论该连哪个号」，<b>不等于与平台分家</b>。锁定后页面顶部会按三态
