@@ -937,7 +937,100 @@ def clear_minute_progress(progress: str = "") -> None:
             pass
 
 
-# ---------------- 重建 ----------------
+def _latest_trading_day() -> str:
+    """默认补数日 = 应已落定完整日线的最近交易日（与市场门控同口径）。"""
+    try:
+        from .chan_data_service import expected_latest_trading_day
+        return expected_latest_trading_day().isoformat()
+    except Exception:  # noqa: BLE001
+        return datetime.now().strftime("%Y-%m-%d")
+
+
+def backfill_minutes(day: Optional[str] = None, codes: Optional[List[str]] = None,
+                     retries: int = 1, batch_size: int = 60,
+                     refresher: Optional[Callable[[List[str]], Dict[str, Any]]] = None
+                     ) -> Dict[str, Any]:
+    """只补 30 分钟缓存（**不动日线**）：就绪复核 + 可配置重试 + 按原因分档返回。
+
+    与 ``fill_minute`` 的区别：这是显式补数入口（幂等），只扫「未就绪」的票，
+    多轮重试后把仍失败的票**按原因分档**返回完整名单：
+
+    - ``no_day_bar`` 无当日根 / ``day_bars_lt_8`` 少于 8 根 /
+      ``placeholder`` 占位行 / ``day_close_mismatch`` 与日线不符 /
+      ``bars_lt_30`` 历史根数不足 / ``tq_not_ready`` TQ 未就绪。
+
+    ``codes`` 为空时取票池（``chan_review_service.get_codes()``，与页面口径一致）。
+    """
+    day = str(day or _latest_trading_day())[:10]
+    if codes:
+        norm: List[str] = []
+        for c in codes:
+            c6 = _norm_code(c)
+            if c6 and c6 not in norm:
+                norm.append(c6)
+    else:
+        try:
+            from .chan_review_service import get_codes as _pool_codes
+            norm = [_norm_code(c) for c in (_pool_codes() or [])]
+            norm = [c for c in dict.fromkeys(norm) if c]
+        except Exception:  # noqa: BLE001 — 票池不可读时退回缓存标的
+            norm = [_norm_code(c) for c in cache_codes()]
+            norm = [c for c in dict.fromkeys(norm) if c]
+
+    started = time.perf_counter()
+    before = {c: minute_state(c, day) for c in norm}
+    already_ready = sum(1 for st in before.values() if st.get("ready"))
+    attempts: List[Dict[str, Any]] = []
+    failure_keys: Dict[str, str] = {}
+    rounds = max(0, int(retries)) + 1
+    for index in range(rounds):
+        pending = [c for c in norm if not minute_state(c, day).get("ready")]
+        if not pending:
+            break
+        res = fill_minute(pending, day, batch_size=batch_size,
+                          refresher=refresher) or {}
+        for item in res.get("failed") or []:
+            failure_keys[str(item.get("code"))] = str(item.get("reason_key") or "")
+        attempts.append({
+            "attempt": index + 1, "pending": len(pending),
+            "ok": bool(res.get("ok")),
+            "done": int(res.get("done") or 0),
+            "failed_count": int(res.get("failed_count") or 0),
+            "stopped_reason": res.get("stopped_reason"),
+        })
+        if not res.get("ok"):
+            break       # 通道级失败：不再空转，把断点与原因留给下一次
+
+    failed: List[Dict[str, Any]] = []
+    for c in norm:
+        st = minute_state(c, day)
+        if st.get("ready"):
+            continue
+        key = failure_keys.get(c) or st.get("reason") or "no_day_bar"
+        text = ("TQ 未就绪" if key == "tq_not_ready"
+                else _minute_reason_text(dict(st, reason=key), day))
+        failed.append({
+            "code": c, "reason_key": key, "reason": text,
+            "bars": st.get("bars"), "day_bars": st.get("day_bars"),
+            "last": st.get("last"), "placeholder": bool(st.get("placeholder")),
+            "close_diff": st.get("close_diff"),
+        })
+    by_reason = _group_min30_failed(failed)
+    return {
+        "ok": not failed,
+        "day": day,
+        "requested": len(norm),
+        "already_ready": already_ready,
+        "done": len(norm) - len(failed),
+        "failed_count": len(failed),
+        "failed": failed,
+        "by_reason": by_reason,
+        "by_reason_count": {k: len(v) for k, v in by_reason.items()},
+        "by_reason_text": {k: MIN30_REASONS.get(k, k) for k in by_reason},
+        "attempts": attempts,
+        "retries": max(0, int(retries)),
+        "elapsed_s": round(time.perf_counter() - started, 3),
+    }
 
 
 # ---------------- 重建 ----------------
@@ -1082,4 +1175,4 @@ __all__ = ["enabled", "source", "max_codes", "fetch_kline",
            "pool_status", "rebuild", "market_snapshot",
            "fill_daily", "cached_last_date", "progress", "clear_progress",
            "fill_minute", "minute_state", "clear_minute_progress",
-           "MIN30_REASONS", "SCREENER_TAG"]
+           "backfill_minutes", "MIN30_REASONS", "SCREENER_TAG"]

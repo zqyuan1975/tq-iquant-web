@@ -255,6 +255,40 @@ def data_health():
     return ok(data_svc.health())
 
 
+@router.post("/data/min30/backfill")
+def data_min30_backfill(payload: Dict[str, Any] = Body(default={})):
+    """显式补 30 分钟K（**只动 30 分钟缓存，不碰日线/命令单/业务表**）。
+
+    幂等：只扫未就绪的票，``retries`` 可配置重试轮数（0–3，默认 1），
+    返回按原因分档的完整名单（无当日根 / 少于 8 根 / 占位 / 与日线不符 /
+    TQ 未就绪 / 历史根数不足），不笼统说「失败」。
+    """
+    from core.chan import chan_universe_service as universe
+
+    day = str(payload.get("date") or "").replace("-", "")
+    if day:
+        if len(day) != 8 or not day.isdigit():
+            return err(422, "date 须为 YYYYMMDD")
+        day = f"{day[:4]}-{day[4:6]}-{day[6:]}"
+    else:
+        day = None
+    codes = payload.get("codes")
+    if isinstance(codes, str):
+        codes = [c.strip() for c in codes.split(",") if c.strip()]
+    elif codes is not None and not isinstance(codes, list):
+        return err(422, "codes 须为字符串或数组")
+    try:
+        retries = max(0, min(int(payload.get("retries", 1)), 3))
+    except (TypeError, ValueError):
+        retries = 1
+    try:
+        batch_size = max(1, min(int(payload.get("batch_size", 60)), 200))
+    except (TypeError, ValueError):
+        batch_size = 60
+    return ok(universe.backfill_minutes(day=day, codes=codes, retries=retries,
+                                        batch_size=batch_size))
+
+
 # ---------------- 候选票池（缠论自有筛选口径） ----------------
 
 @router.get("/universe")

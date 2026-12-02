@@ -81,7 +81,7 @@ def test_chan_routes_registered():
     # + GET /holdings/account、GET /holdings/scope、POST /holdings/scope
     #   （复盘第七节结构化持仓 / 外部持仓授权，2026-12-02）
     # + GET /entry-profile、POST /entry-profile（入场口径档位，2026-12-02）
-    assert len(paths) == 56
+    assert len(paths) == 57
     assert "/api/chan/review/caliber/job" in paths
     assert "/api/chan/review/caliber/job/{job_id}" in paths
     assert "/api/chan/review/recalc" in paths

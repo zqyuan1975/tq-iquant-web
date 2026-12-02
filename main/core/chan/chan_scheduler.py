@@ -41,6 +41,10 @@ BAR_CLOSES: Tuple[Tuple[int, int], ...] = (
     (13, 30), (14, 0), (14, 30), (15, 0),
 )
 
+#: 盘后 30 分钟补数幂等重试时点（2026-12-02）：只在未就绪时才取数，
+#: 不建单、不执行、不动日线；同一时点每天只跑一次。
+MIN30_RETRY_TIMES: Tuple[Tuple[int, int], ...] = ((15, 20), (20, 30))
+
 _BUY_SIGNAL_MAP = (("一买", "CHAN_B1"), ("二买", "CHAN_B2"),
                    ("类二买", "CHAN_B2C"), ("三买", "CHAN_B3"))
 
@@ -51,6 +55,7 @@ _runtime_enabled: Optional[bool] = None       # None=跟随 config
 _auto_trade_runtime: Optional[bool] = None    # None=跟随 config chan.auto_trade_enabled
 _last_boundary_key: Optional[str] = None      # "YYYY-MM-DD|HH:MM"
 _pending_buy_key: Optional[str] = None        # 14:30 轮次未完成 → 窗口内重试的日键
+_min30_retry_done: "set[str]" = set()         # "YYYY-MM-DD|HH:MM"（盘后补数幂等）
 
 #: v1.2 铁律买入窗口 [14:30, 14:50)（与纪律闸 vendored 铁律 `lo <= t < hi` 同口径）
 _BUY_WINDOW = ((14, 30), (14, 50))
@@ -259,6 +264,8 @@ def _reset_day_if_needed(now: datetime) -> None:
         state["errors"] = []
         state["blocked_candidates"] = []
         state["refresh"] = None
+        state["min30_retry"] = []
+        _min30_retry_done.clear()
 
 
 def compute_candidates(now: datetime) -> List[Dict[str, Any]]:
@@ -834,6 +841,53 @@ def _error_once(entry: Dict[str, Any]) -> None:
     state["errors"].append(entry)
 
 
+def _min30_retry_slot(now: datetime) -> Optional[str]:
+    """当前时刻是否命中盘后补数时点（15:20 / 20:30）。"""
+    for h, m in MIN30_RETRY_TIMES:
+        if (now.hour, now.minute) == (h, m):
+            return f"{h:02d}:{m:02d}"
+    return None
+
+
+def run_min30_retry(now: Optional[datetime] = None,
+                    backfiller=None) -> Optional[Dict[str, Any]]:
+    """盘后 30 分钟幂等补数（15:20 / 20:30）：**只在未就绪时才取数**。
+
+    只补 30 分钟缓存，不建单、不执行、不动日线；同一时点每天只跑一次。
+    结果写 ``state["min30_retry"]`` 并进日志；仍有未就绪 → 进 ``state["errors"]``。
+    """
+    now = now or _now()
+    slot = _min30_retry_slot(now)
+    if not slot:
+        return None
+    key = f"{now.date().isoformat()}|{slot}"
+    if key in _min30_retry_done:
+        return None
+    _min30_retry_done.add(key)
+    if backfiller is None:
+        from .chan_universe_service import backfill_minutes as backfiller
+    try:
+        res = backfiller(day=now.date().isoformat(), retries=1) or {}
+    except Exception as exc:  # noqa: BLE001 — 补数异常不能打死调度线程
+        logger.exception("盘后30分钟补数异常 %s", slot)
+        res = {"ok": False, "failed_count": 0, "error": str(exc)}
+    item = {"at": now.isoformat(timespec="seconds"), "slot": slot,
+            "day": res.get("day"), "ok": res.get("ok"),
+            "requested": res.get("requested"), "already_ready": res.get("already_ready"),
+            "done": res.get("done"), "failed_count": res.get("failed_count"),
+            "by_reason_count": res.get("by_reason_count") or {},
+            "error": res.get("error")}
+    state.setdefault("min30_retry", []).append(item)
+    if not res.get("ok"):
+        codes = [str(x.get("code")) for x in (res.get("failed") or [])][:5]
+        msg = (f"盘后30分钟补数（{slot}）仍有 {res.get('failed_count') or 0} 只未就绪"
+               + (f"：{'、'.join(codes)}…" if codes else "")
+               + (f"（{res.get('error')}）" if res.get("error") else ""))
+        logger.warning("chan scheduler %s", msg)
+        _error_once({"boundary": slot, "error": msg, "reason_code": "min30_unready"})
+    return item
+
+
 def _run_once(now: datetime, boundary: Optional[str] = None,
               session_factory=None) -> Tuple[Dict[str, Any], bool]:
     """跑一轮并返回 (输出, 判定数据是否就绪)。异常不抛出（调度线程不能死）。"""
@@ -862,6 +916,11 @@ def _tick(now: Optional[datetime] = None, session_factory=None) -> Optional[Dict
 
     day = now.date().isoformat()
     buy_key = f"{day}|14:30"
+
+    # 盘后 15:20 / 20:30 幂等补 30 分钟（只在未就绪时取数；不参与建单判定）
+    if _min30_retry_slot(now):
+        run_min30_retry(now)
+
     b = _boundary_of(now)
     key = f"{day}|{b}" if b else None
 
@@ -981,12 +1040,15 @@ def status() -> Dict[str, Any]:
                    "account_total_asset": account_total_asset(),
                    "intraday_volume_shadow": volume_shadow_cfg(),
                    "confirm_mode": confirm_mode_cfg(),
-                   "bar_closes": [f"{h:02d}:{m:02d}" for h, m in BAR_CLOSES]},
+                   "bar_closes": [f"{h:02d}:{m:02d}" for h, m in BAR_CLOSES],
+                   "min30_retry_times": [f"{h:02d}:{m:02d}"
+                                         for h, m in MIN30_RETRY_TIMES]},
         "today": {k: state.get(k) for k in
                   ("candidates", "candidates_error", "boundaries_done",
                    "triggers", "sheets_created", "tp_created", "forming_alerts",
                    "auto_executed", "auto_errors", "errors", "last_run",
-                   "blocked_candidates", "volume_shadow", "refresh")},
+                   "blocked_candidates", "volume_shadow",
+                   "refresh", "min30_retry")},
         # 14:30 轮次是否还挂在窗口内重试（"YYYY-MM-DD|14:30"）；None=无待重试
         "pending_buy_retry": _pending_buy_key,
         # 14:50 窗口收口可见状态（未提交作废 / 在途冻结 / 收盘冻结）
