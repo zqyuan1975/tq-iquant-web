@@ -354,7 +354,7 @@ def test_unlocked_account_blocks_live_execution(db, monkeypatch):
     monkeypatch.setattr(exec_svc, "make_dispatcher",
                         lambda *a, **k: pytest.fail("未锁定账户不得建连下单"))
     monkeypatch.setattr(discipline, "evaluate",
-                        lambda db, payload, exclude_id=None:
+                        lambda db, payload, exclude_id=None, **_kwargs:
                         {"ok": True, "computed": {"quantity": 500}})
     r = ChanOrderSheet(
         trade_date=date(2026, 12, 1), code="000001", name="平安银行",
@@ -532,7 +532,7 @@ def test_locked_account_allows_execution(db, monkeypatch):
 
     _cfg(monkeypatch, {"tdx": "6611223344"})
     monkeypatch.setattr(discipline, "evaluate",
-                        lambda db, payload, exclude_id=None:
+                        lambda db, payload, exclude_id=None, **_kwargs:
                         {"ok": True, "computed": {"quantity": 500}})
     stub = _TdxStub()
     monkeypatch.setattr(exec_svc, "make_dispatcher", lambda *a, **k: stub)
