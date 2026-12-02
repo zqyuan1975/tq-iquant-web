@@ -8637,7 +8637,9 @@ def daily_risk_judgements(db: Session, session_id: int,
                  else ("final" if r.phase == "final" else "preliminary"))
         if not r.triggered:
             execution = "not_triggered"
-        elif skip is not None:
+        elif skip is not None or (r.unauthorized and order is None):
+            # 裁定行自带的 unauthorized 标记优先：15:05 预判不产单、不写
+            # sell_scope 事件，靠事件判定会漏标；终审表必须以裁定为准。
             execution = "scope_skip"
         elif order is not None:
             execution = _ORDER_EXECUTION.get(str(order.status or "").lower(),

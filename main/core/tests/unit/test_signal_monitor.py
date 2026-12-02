@@ -325,6 +325,97 @@ def test_retry_blocked_keeps_same_day_blocked_window():
     db.close()
 
 
+def test_retry_blocked_retries_transient_failure_until_budget():
+    """15:10 后补推遇到瞬时失败：不当天丢弃，按预算重试，成功即转 sent。"""
+    Session, _ = _factory()
+    _seed(Session)
+    db = Session()
+    db.add(LiveSignal(
+        live_session_id=1, portfolio_strategy_id=1, strategy_id=1,
+        stock_code="000001.SZ", period="1d",
+        bar_time=datetime(2026, 10, 26, 0, 0), formula_name="momentum",
+        signal_name="buy", signal_type="OPEN", trigger_value=1,
+        execution_mode="alert", status="blocked_window",
+        alert_status="blocked_window", alert_error="保护窗暂缓（15:10 后自动补推）",
+    ))
+    db.commit()
+    mon = SignalMonitor(1, Session, FakeAlert(ok=False), lambda t, p: None,
+                        "alert", clock=lambda: datetime(2026, 10, 26, 15, 12))
+    stats = mon.retry_blocked()
+    assert stats == {"pending": 1, "sent": 0, "blocked": 0, "failed": 0}
+    assert mon.blocked_pending is True
+    db.expire_all()
+    row = db.query(LiveSignal).one()
+    assert row.status == "failed"
+    assert row.alert_status == "retry_pending"
+    assert row.alert_retry_count == 1
+
+    mon._alert = FakeAlert(ok=True)
+    assert mon.retry_blocked()["sent"] == 1
+    db.expire_all()
+    assert db.query(LiveSignal).one().alert_status == "sent"
+    assert mon.blocked_pending is False
+    db.close()
+
+
+def test_retry_blocked_stops_after_two_failures_with_risk_event():
+    """补推连续失败 2 次后停止重试，落 risk 事件留痕（不再无限重试）。"""
+    Session, _ = _factory()
+    _seed(Session)
+    db = Session()
+    db.add(LiveSignal(
+        live_session_id=1, portfolio_strategy_id=1, strategy_id=1,
+        stock_code="000001.SZ", period="1d",
+        bar_time=datetime(2026, 10, 26, 0, 0), formula_name="momentum",
+        signal_name="buy", signal_type="OPEN", trigger_value=1,
+        execution_mode="alert", status="blocked_window",
+        alert_status="blocked_window", alert_error="保护窗暂缓（15:10 后自动补推）",
+    ))
+    db.commit()
+    events = []
+    mon = SignalMonitor(1, Session, FakeAlert(ok=False),
+                        lambda t, p: events.append((t, p)), "alert",
+                        clock=lambda: datetime(2026, 10, 26, 15, 12))
+    assert mon.retry_blocked()["pending"] == 1
+    stats = mon.retry_blocked()
+    assert stats == {"pending": 0, "sent": 0, "blocked": 0, "failed": 1}
+    db.expire_all()
+    row = db.query(LiveSignal).one()
+    assert row.alert_retry_count == SignalMonitor.MAX_ALERT_RETRIES
+    assert row.alert_status == "failed"
+    assert mon.blocked_pending is False
+    assert [p["action"] for t, p in events if t == "risk"] == [
+        "alert_retry_exhausted"]
+    # 用尽后不再被扫出：不会无限重试
+    assert mon.retry_blocked() == {"pending": 0, "sent": 0,
+                                   "blocked": 0, "failed": 0}
+    db.expire_all()
+    assert db.query(LiveSignal).one().alert_retry_count == 2
+    db.close()
+
+
+def test_retry_blocked_never_retries_plain_signal_failure():
+    """普通信号推送失败（非保护窗路径）不进入补推重试，避免重推过期信号。"""
+    Session, _ = _factory()
+    _seed(Session)
+    db = Session()
+    db.add(LiveSignal(
+        live_session_id=1, portfolio_strategy_id=1, strategy_id=1,
+        stock_code="000001.SZ", period="1m",
+        bar_time=datetime(2026, 10, 26, 9, 32), formula_name="momentum",
+        signal_name="buy", signal_type="OPEN", trigger_value=1,
+        execution_mode="alert", status="failed", alert_status="failed",
+        alert_error="桥接不可用: connection refused",
+        alerted_at=datetime(2026, 10, 26, 9, 32),
+    ))
+    db.commit()
+    mon = SignalMonitor(1, Session, FakeAlert(ok=True), lambda t, p: None,
+                        "alert", clock=lambda: datetime(2026, 10, 26, 15, 12))
+    assert mon.retry_blocked() == {"pending": 0, "sent": 0,
+                                   "blocked": 0, "failed": 0}
+    db.close()
+
+
 def test_retry_blocked_ignores_cross_day_legacy_failed():
     """跨日的旧 failed 行不重发（避免次日推送过期信号），但保持可读状态。"""
     Session, _ = _factory()

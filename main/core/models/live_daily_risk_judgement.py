@@ -35,6 +35,11 @@ class LiveDailyRiskJudgement(Base):
     # preliminary / final
     phase = Column(String(12), nullable=False)
     triggered = Column(Boolean, nullable=False, default=False)
+    # 触发卖出但被卖出口径收窄为 0（platform_only + 未授权 + 平台自购仓 0）：
+    # 只记录不下单，终审表据此标「未授权代卖·仅记录」，与决策事件 gate=sell_scope
+    # 及页面标记保持一致，避免终审表显示「已触发」而实际不产单。
+    unauthorized = Column(Boolean, nullable=False, default=False,
+                          server_default="0")
     # stop_loss / take_profit / trailing_stop；未触发为 ""
     condition = Column(String(20), nullable=False, default="")
     close_price = Column(Numeric(18, 3), nullable=True)

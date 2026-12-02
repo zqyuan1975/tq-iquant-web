@@ -21,6 +21,11 @@ BLOCKED_STATUS = "blocked_window"
 
 
 class SignalMonitor:
+    #: 保护窗暂缓信号在窗口结束后的补推上限（失败最多再试 2 次，限当日）。
+    MAX_ALERT_RETRIES = 2
+    #: 补推失败但仍有重试预算时的 alert_status（区别于普通发送失败）。
+    RETRY_PENDING = "retry_pending"
+
     def __init__(
         self, session_id: int, db_session_factory: Callable[[], Session],
         alert, emit: Callable[[str, dict], None], execution_mode: str,
@@ -209,11 +214,24 @@ class SignalMonitor:
                 r.alert_status = BLOCKED_STATUS
                 r.alert_error = error[:500]
             else:
+                # 只有「保护窗暂缓 → 补推失败」才计入重试预算：普通信号推送失败
+                # 保持旧行为（不计次、不进补推），避免把上午的过期信号在 15:10 重推。
+                prev = str(r.alert_status or "").lower()
+                if prev in (BLOCKED_STATUS, self.RETRY_PENDING):
+                    count = int(getattr(r, "alert_retry_count", 0) or 0) + 1
+                    r.alert_retry_count = count
+                    r.alert_status = (self.RETRY_PENDING
+                                      if count < self.MAX_ALERT_RETRIES
+                                      else "failed")
+                else:
+                    r.alert_status = "failed"
                 r.alerted_at = self.clock()
                 r.status = "failed"
-                r.alert_status = "failed"
                 r.alert_error = error[:500]
-        self.blocked_pending = blocked
+        if blocked:
+            # 只置位不清位：清位由 retry_blocked 按实际剩余预算回写，避免一次
+            # 普通推送成功就把仍在重试预算内的暂缓行清掉。
+            self.blocked_pending = True
 
     def _emit_signals(self, rows) -> None:
         for r in rows:
@@ -236,11 +254,15 @@ class SignalMonitor:
     def retry_blocked(self, limit: int = 200) -> Dict[str, int]:
         """补推保护窗暂缓的信号（15:10 后由引擎 tick 调用；可重复调用）。
 
-        口径覆盖两类行，**两者都限当日**（``bar_time`` 不早于今天零点）：
+        口径覆盖三类行，**都限当日**（``bar_time`` 不早于今天零点）：
         * 新版本 ``status=blocked_window``。暂缓态**不写** ``alerted_at``（未发出），
           所以不能按 ``alerted_at`` 限当日，必须按信号 bar 所属交易日筛——否则
           进程在 15:05 保护窗内退出、次日重启后，昨天的暂缓信号会被当成今天的
           补推，把过期信号重新推进通达信「交易信号」窗口；
+        * 补推失败但仍有预算的行（``status=failed`` + ``alert_status=retry_pending``
+          + ``alert_retry_count < MAX_ALERT_RETRIES``）：15:10 后瞬时发送失败不再
+          当天丢弃，最多再试 2 次；用尽后落 ``alert_status=failed`` 并记一条
+          risk 事件（``action=alert_retry_exhausted``），需人工补发；
         * 旧版本把同一保护窗拒绝落成 ``status=failed``（错误文案含保护窗特征），
           限当日（``alerted_at`` 不早于今天零点）——只补当天的暂缓，绝不把
           往日过期信号在次日重发。跨日的旧 failed 行保持原样，仅在展示层按
@@ -270,6 +292,10 @@ class SignalMonitor:
                         and_(LiveSignal.status == BLOCKED_STATUS,
                              LiveSignal.bar_time >= day_start),
                         and_(LiveSignal.status == "failed",
+                             LiveSignal.alert_status == self.RETRY_PENDING,
+                             LiveSignal.bar_time >= day_start,
+                             LiveSignal.alert_retry_count < self.MAX_ALERT_RETRIES),
+                        and_(LiveSignal.status == "failed",
                              LiveSignal.alerted_at >= day_start,
                              or_(*legacy_text_filters)),
                     ),
@@ -294,7 +320,8 @@ class SignalMonitor:
                 r for r in rows
                 if str(r.status or "").lower() == BLOCKED_STATUS
                 or (str(r.status or "").lower() == "failed"
-                    and is_protected_window_error(r.alert_error))
+                    and (str(r.alert_status or "").lower() == self.RETRY_PENDING
+                         or is_protected_window_error(r.alert_error)))
             ]
             if not rows:
                 self.blocked_pending = False
@@ -307,13 +334,40 @@ class SignalMonitor:
                 logger.info(
                     "保护窗暂缓信号补推完成：%d 条（session %s）",
                     len(rows), self.session_id)
-            pending = 0 if bool(result.get("ok")) else len(rows)
+                self.blocked_pending = False
+                return {"pending": 0, "sent": len(rows),
+                        "blocked": 0, "failed": 0}
+            windows = [r for r in rows
+                       if str(r.alert_status or "").lower() == BLOCKED_STATUS]
+            retryable = [r for r in rows
+                         if str(r.alert_status or "").lower() == self.RETRY_PENDING]
+            dead = [r for r in rows
+                    if str(r.alert_status or "").lower() == "failed"]
+            if dead:
+                logger.warning(
+                    "保护窗暂缓信号补推重试用尽：%d 条（session %s，code=%s）",
+                    len(dead), self.session_id,
+                    ",".join(sorted({r.stock_code for r in dead}))[:200])
+                self._emit("risk", {
+                    "session_id": self.session_id,
+                    "gate": "signal",
+                    "action": "alert_retry_exhausted",
+                    "rule": "signal_alert_retry_max",
+                    "message": (
+                        "保护窗暂缓信号补推 %d 次仍失败，已停止重试，需人工补发：%s"
+                        % (self.MAX_ALERT_RETRIES,
+                           "、".join(sorted({r.stock_code for r in dead}))[:200])
+                    ),
+                    "stock_code": None,
+                    "bar_time": None,
+                })
+            pending = len(windows) + len(retryable)
+            self.blocked_pending = pending > 0
             return {
                 "pending": pending,
-                "sent": len(rows) if result.get("ok") else 0,
-                "blocked": 0 if result.get("ok") else len(rows),
-                "failed": 0 if (result.get("ok") or result.get("blocked"))
-                else len(rows),
+                "sent": 0,
+                "blocked": len(windows),
+                "failed": len(dead),
             }
         except Exception:
             db.rollback()

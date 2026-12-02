@@ -124,6 +124,70 @@ def test_judgements_tristate_and_execution_mapping(db_session):
     assert warning["trigger_pct"] == pytest.approx(9.51, abs=0.01)
 
 
+def test_judgements_unauthorized_flag_without_scope_event(db_session):
+    """裁定行自带 unauthorized 标记即视为未授权代卖（不依赖 sell_scope 事件）。
+
+    15:05 预判不产单、不写 sell_scope 决策事件，只靠事件判定会漏标，终审表会
+    显示「已触发」而实际不会下单——现在以裁定行持久化的 unauthorized 为准。
+    """
+    db = db_session
+    _seed_session(db)
+    day = date(2026, 12, 1)
+    _judgement(db, code="002922.SZ", phase="final", condition="stop_loss")
+    db.query(LiveDailyRiskJudgement).filter(
+        LiveDailyRiskJudgement.stock_code == "002922.SZ").update(
+        {"unauthorized": True})
+    _judgement(db, code="600000.SH", phase="final",
+               condition="trailing_stop", close=Decimal("10.000"),
+               avg=Decimal("9.500"), highest=Decimal("10.350"),
+               threshold=Decimal("0.030000"))
+    db.commit()
+
+    data = svc.daily_risk_judgements(db, 1, start=day, end=day)
+    flagged = _item(data, "002922.SZ")
+    assert flagged["execution"] == "scope_skip"
+    assert flagged["unauthorized"] is True
+    assert flagged["order"] is None
+    assert data["summary"]["unauthorized"] == 1
+    assert [w["stock_code"] for w in data["warnings"]] == ["002922.SZ"]
+    # 未标记的行不受影响：无单的终审仍按 no_order 呈现
+    assert _item(data, "600000.SH")["unauthorized"] is False
+    assert _item(data, "600000.SH")["execution"] == "no_order"
+
+
+def test_sink_persists_unauthorized_flag(db_session):
+    """裁定 sink 必须落 unauthorized（终审表据此标「未授权代卖·仅记录」）。"""
+    from types import SimpleNamespace as NS
+
+    from core.engine.live_engine import LiveEngine
+
+    db = db_session
+    _seed_session(db)
+    engine = NS(session_id=1, _db_session_factory=lambda: db)
+    portfolio = NS(portfolio_id=3)
+    ctx = NS(strategy_id=3)
+    pos = NS(avg_cost=Decimal("22.003"), highest_price=Decimal("22.003"))
+    bar = NS(bar_time=datetime(2026, 12, 1, 0, 0))
+
+    LiveEngine._on_daily_risk_judgement(
+        engine, portfolio, "final", ctx, "002922.SZ", pos,
+        Decimal("19.910"), "stop_loss", Decimal("0.05"), bar,
+        unauthorized=True)
+    row = db.query(LiveDailyRiskJudgement).one()
+    assert row.triggered is True
+    assert row.unauthorized is True
+
+    # 幂等：同一唯一键再来一次（已授权）只更新，不新增行
+    LiveEngine._on_daily_risk_judgement(
+        engine, portfolio, "final", ctx, "002922.SZ", pos,
+        Decimal("19.910"), "stop_loss", Decimal("0.05"), bar,
+        unauthorized=False)
+    db.expire_all()
+    rows = db.query(LiveDailyRiskJudgement).all()
+    assert len(rows) == 1
+    assert rows[0].unauthorized is False
+
+
 def test_judgements_order_status_maps_to_execution(db_session):
     db = db_session
     _seed_session(db)

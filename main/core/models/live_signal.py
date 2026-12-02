@@ -34,6 +34,10 @@ class LiveSignal(Base):
     status = Column(String(15), nullable=False, server_default="new", default="new")
     alert_status = Column(String(15), nullable=True)
     alert_error = Column(String(500), nullable=True)
+    # 保护窗暂缓信号在窗口结束后的补推失败次数（上限见
+    # SignalMonitor.MAX_ALERT_RETRIES=2）；普通信号推送失败不计入，也不会被补推。
+    alert_retry_count = Column(Integer, nullable=False, default=0,
+                               server_default="0")
     tdx_run_id = Column(String(30), nullable=True)
     alerted_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, server_default=func.now())

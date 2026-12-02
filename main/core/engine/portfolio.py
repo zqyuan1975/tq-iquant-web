@@ -671,6 +671,19 @@ class Portfolio:
             stock_code=sig.stock_code, bar_time=bar.bar_time, **kw,
         )
 
+    def sell_unauthorized(self, stock_code: str, pos) -> bool:
+        """该持仓的卖出是否会被「未授权代卖」收窄为 0（只记录不下单）。
+
+        与 ``_scope_sell_quantity`` 的判定条件保持一致，供风控裁定留档使用：终审
+        表必须能看出「触发了但按口径不卖」，否则 16:00 终审显示「已触发」而实际
+        没有委托，运维无法区分「漏单」与「未授权只记录」。
+        """
+        if self.sell_scope != "platform_only":
+            return False
+        if stock_code in self.sell_scope_authorized:
+            return False
+        return max(0, int(getattr(pos, "platform_quantity", 0) or 0)) <= 0
+
     def _scope_sell_quantity(
         self, ctx: StrategyContext, sig: SignalEvent, bar: BarEvent,
         pos: Position, intent: int,
@@ -1378,6 +1391,7 @@ class Portfolio:
                     self.risk_judgement_sink(
                         judgement_phase, ctx, stock_code, pos, close,
                         condition, threshold, bar,
+                        unauthorized=self.sell_unauthorized(stock_code, pos),
                     )
                 except Exception:  # noqa: BLE001 — 留档失败绝不影响实盘主链路
                     logger.warning(

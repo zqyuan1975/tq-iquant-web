@@ -9370,7 +9370,8 @@ class LiveEngine:
 
     # ---------------- 日线风控两段式裁定（15:05 预判 / 16:00 终审） ----------------
     def _on_daily_risk_judgement(self, portfolio, phase, ctx, stock_code, pos,
-                                 close, condition, threshold, bar) -> None:
+                                 close, condition, threshold, bar,
+                                 unauthorized: bool = False) -> None:
         """风控判定留档：preliminary（15:05，只留档）/ final（16:00，唯一可执行依据）。
 
         唯一键 (session, strategy, code, trade_date, phase) 幂等 upsert：同一交易日
@@ -9403,6 +9404,7 @@ class LiveEngine:
                 )
                 db.add(row)
             row.triggered = bool(condition)
+            row.unauthorized = bool(unauthorized)
             row.condition = condition or ""
             row.close_price = close
             row.avg_cost = pos.avg_cost

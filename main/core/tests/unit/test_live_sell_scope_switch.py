@@ -67,6 +67,36 @@ def _engine(scopes=("platform_only",), row=None, exc=None,
 
 
 # ---------------------------------------------------------------------------
+# 组合侧：未授权标记（供日线风控裁定留档，与 _scope_sell_quantity 同口径）
+# ---------------------------------------------------------------------------
+def test_sell_unauthorized_matches_scope_rule():
+    from decimal import Decimal
+
+    from core.engine.portfolio import Portfolio
+    from core.engine.risk_manager import PortfolioRiskManager
+
+    port = Portfolio(portfolio_id=1, initial_capital=Decimal("100000"),
+                     risk_manager=PortfolioRiskManager(
+                         max_drawdown=Decimal("0.2"),
+                         daily_loss_limit=Decimal("0.05")))
+    pos = SimpleNamespace(platform_quantity=0)
+
+    port.sell_scope = "full"
+    assert port.sell_unauthorized("600000.SH", pos) is False
+
+    port.sell_scope = "platform_only"
+    # 平台仓 0 且未授权 → 会收窄为 0（只记录不下单）
+    assert port.sell_unauthorized("600000.SH", pos) is True
+    # 已授权代卖 → 放行
+    port.sell_scope_authorized = {"600000.SH"}
+    assert port.sell_unauthorized("600000.SH", pos) is False
+    # 平台自购仓 > 0 → 照常夹量卖出，不算未授权
+    port.sell_scope_authorized = set()
+    assert port.sell_unauthorized(
+        "600000.SH", SimpleNamespace(platform_quantity=500)) is False
+
+
+# ---------------------------------------------------------------------------
 # 引擎侧：tick 刷新 + 即时应用
 # ---------------------------------------------------------------------------
 def test_apply_sell_scope_syncs_all_portfolios_and_ignores_invalid():
