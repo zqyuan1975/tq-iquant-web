@@ -53,6 +53,22 @@ FROZEN_V12: Dict[str, Any] = {
         "stop_streak_pause": 3, "stop_streak_days": 3,
         "week_stop_pause": 2,
     },
+    # 入场/持仓纪律补口（投资纪律 二/三/四.3/五/七；2026-12-02 文档缺口对齐）
+    # 口径全部来自文档正文，不在各引擎里另写数字。
+    "entry": {
+        "week_trend_required": True,      # 周线↑ 为入场必要条件（文档六 校验1）
+        "amount_min": 0.8e8,              # 校验环节个股当日成交额 >0.8 亿（文档六 校验1）
+        "same_sector_max": 2,             # 同板块 ≤2 只（文档 4.4 / 六 校验4）
+        "time_stop_days": 5,              # 买入后 5 个交易日未创新高且破 MA5 → 减半（文档七）
+        "time_stop_days_tier3": 3,        # 档③ 3 日（文档 4.3-1）
+        "false_breakout_vol_ratio": 1.2,  # 假突破：量比 <1.2 或额<5日均额（文档二）
+        "false_breakout_amount_window": 5,
+        "long_shadow_ratio": 1.5,         # 长上影：上影 > 实体 1.5 倍（文档一④）
+        "tier3_ratio_cap": 0.04,          # 档③ 同档合计 ≤4%（文档 4.3-3）
+        "breadth_strong": 0.60,           # 宽度 >60% 才算强势（文档五）
+        "breadth_range_min": 0.30,        # 震荡 30–60%；回踩单前置 ≥30%
+        "breadth_min_sample": 30,         # 宽度样本下限，低于此判「未知」
+    },
     "drawdown": {"month_pause": 0.05, "year_pause": 0.10},
     "iron_rules": [                       # 铁律（投资纪律 十一，v1.2 口径）
         "无量化信号不交易，信号不共振不交易，量能不确认不交易",
@@ -126,14 +142,39 @@ class _Discipline:
 
     def position_cap_by_price(self, index_close: float, index_ma20: Optional[float] = None,
                               week_up: Optional[bool] = None, chg: Optional[float] = None) -> tuple:
-        """纯数值判定仓位（不依赖文字状态），返回 (state, cap)。破位线优先。"""
+        """纯数值判定仓位（不依赖文字状态），返回 (state, cap)。破位线优先。
+
+        ``chg`` 口径（2026-12-02 统一）：**比例**（-0.032 = 跌 3.2%），
+        不再接受百分点，调用方必须自行换算后再传入。
+        触发语义严格为「上证单日跌幅 > 3%」：
+          * -3.20% → 触发（chg=-0.032 < -0.03）
+          * -3.00% → **不触发**（边界值不算「超过」，按震荡处理）
+          * -0.50% / -1.50% → 不触发（单调：跌幅越大越容易触发）
+        """
         if index_close < self._cfg["breakdown_line"]:
             return "破位", float(self._cfg["position_cap"]["破位"])
-        if chg is not None and chg <= -0.03:
+        if chg is not None and chg < -0.03:
             return "空头", float(self._cfg["position_cap"]["空头"])
         if index_ma20 is not None and index_close > index_ma20:
             return "强势", float(self._cfg["position_cap"]["强势"])
         return "震荡", float(self._cfg["position_cap"]["震荡"])
+
+    def max_positions(self) -> int:
+        """持仓数量上限（config.yaml risk.持仓数量上限，v1.2 文档值 6）。
+
+        只作组合级约束的唯一出口：回测 ``_portfolio_max_positions`` 与实盘
+        组合闸共用，不在引擎里另写数字。
+        """
+        try:
+            import os
+            import yaml
+            p = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                             "config.yaml")
+            with open(p, encoding="utf-8") as f:
+                cfg = (yaml.safe_load(f) or {}).get("risk") or {}
+            return max(1, int(cfg.get("持仓数量上限") or 6))
+        except Exception:
+            return 6
 
     def tier_of(self, atr_pct: float) -> Dict[str, Any]:
         """按 ATR14/价格 判档，返回该档参数副本。>8% 为④不做。"""
@@ -147,22 +188,41 @@ class _Discipline:
         return float(t["stop_cap"]) if t["stop_cap"] is not None else 0.0
 
     def position_by_tier(self, atr_pct: float, capital_ratio: float = 1.0) -> float:
-        """仓位 = min(档位上限, 0.6% ÷ 止损幅度)，再按档位区间收敛。"""
-        t = self.tier_of(atr_pct)
+        """仓位 = min(档位上限, 0.6% ÷ 止损幅度)，再按档位区间收敛。
+
+        ATR 缺失/为 0/NaN → 返回 0（fail-closed）：不再落到①档给 5% 仓位。
+        """
+        try:
+            v = float(atr_pct)
+        except (TypeError, ValueError):
+            return 0.0
+        if not (v > 0) or v != v:      # NaN / 0 / 负数一律不可用
+            return 0.0
+        t = self.tier_of(v)
         if t["stop_cap"] is None or t["pos_max"] <= 0:
             return 0.0
         risk_capped = self.risk_per_trade / max(float(t["stop_cap"]), 1e-9)
         pos = min(float(t["pos_max"]), risk_capped) * max(0.0, min(1.0, capital_ratio))
         return max(float(t["pos_min"]), pos) if pos > 0 else 0.0
 
-    def clip_stop(self, cur: float, struct_stop: float, atr: float) -> float:
-        """v1.2 止损夹取：d = clamp(近端结构位距离, 1.5×ATR, 档位上限)。"""
-        if not cur or not atr or atr <= 0:
-            return float(struct_stop)
-        d = float(cur) - float(struct_stop)
-        d = max(d, float(self._cfg["stop_atr_mult"]) * atr)
-        d = min(d, self.stop_cap(atr / float(cur)) * float(cur))
-        return round(float(cur) - d, 4)
+    def clip_stop(self, cur: float, struct_stop: float, atr: float) -> Optional[float]:
+        """v1.2 止损夹取：d = clamp(近端结构位距离, 1.5×ATR, 档位上限)。
+
+        ATR 缺失/为 0/NaN（或价格无效）→ 返回 ``None``（不可用标记），
+        由调用方拒单/不出池；**不再**返回未夹取的结构止损（fail-closed）。
+        """
+        try:
+            c, s, a = float(cur or 0), float(struct_stop or 0), float(atr or 0)
+        except (TypeError, ValueError):
+            return None
+        if not (c > 0) or not (s > 0) or not (a > 0):
+            return None
+        if c != c or s != s or a != a:     # NaN
+            return None
+        d = c - s
+        d = max(d, float(self._cfg["stop_atr_mult"]) * a)
+        d = min(d, self.stop_cap(a / c) * c)
+        return round(c - d, 4)
 
     def take_profit_plan(self, entry: float, stop: float, cur: float) -> Dict[str, Any]:
         """返回 R 倍数止盈计划：目标价、减仓比例、是否已触发。R = 入场 − 止损。"""
@@ -191,6 +251,32 @@ class _Discipline:
     @property
     def frequency(self) -> Dict[str, Any]:
         return dict(self._cfg["frequency"])
+
+    @property
+    def entry(self) -> Dict[str, Any]:
+        """入场补口参数（周线↑/0.8亿/同板块/时间止损/假突破/长上影/宽度）。"""
+        return dict(self._cfg.get("entry") or {})
+
+    def time_stop_days(self, tier_name: Optional[str] = None) -> int:
+        """时间止损天数：档③ 3 日，其余档 5 日（文档 4.3-1 / 七）。"""
+        e = self.entry
+        return int(e.get("time_stop_days_tier3", 3) if str(tier_name or "") == "③"
+                   else e.get("time_stop_days", 5))
+
+    def r1_min(self, atr_pct: float) -> float:
+        """第一目标 R 门槛（①/② 1.5R，③ 2.0R，④ None）。"""
+        t = self.tier_of(atr_pct)
+        return float(t["r1_min"]) if t.get("r1_min") is not None else 0.0
+
+    def tier3_enabled(self, index_close: Optional[float],
+                      index_ma20: Optional[float]) -> bool:
+        """档③ 启用前提：上证站上 MA20（数据缺失一律不启用，保守）。"""
+        try:
+            if index_close is None or index_ma20 is None:
+                return False
+            return float(index_close) > float(index_ma20)
+        except (TypeError, ValueError):
+            return False
 
     @property
     def drawdown(self) -> Dict[str, Any]:

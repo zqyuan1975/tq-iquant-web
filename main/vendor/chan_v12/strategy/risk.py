@@ -70,18 +70,19 @@ def check_trade_frequency(trades: List[Dict[str, Any]]) -> Dict[str, Any]:
     # 本周买入次数（周一起算）
     week_start = today - pd.Timedelta(days=today.weekday())
     week_buys = [t for t in buys if _parse_date(t.get("date", "")) >= week_start.date()] if week_buys_has_dates(buys) else []
-    if len(week_buys) > F["max_per_week"]:
-        out["violations"].append(f"本周买入{len(week_buys)}次>{F['max_per_week']}次")
+    if len(week_buys) >= F["max_per_week"]:
+        out["violations"].append(f"本周买入{len(week_buys)}次≥{F['max_per_week']}次上限")
 
     # 本月买入
     month_buys = [t for t in buys if t.get("date") and _parse_date(t.get("date", "")).month == today.month]
-    if len(month_buys) > F["max_per_month"]:
-        out["violations"].append(f"本月买入{len(month_buys)}次>{F['max_per_month']}次")
+    if len(month_buys) >= F["max_per_month"]:
+        out["violations"].append(f"本月买入{len(month_buys)}次≥{F['max_per_month']}次上限")
 
-    # 当日买入（v1.2：≤2只）
+    # 当日买入（v1.2：≤2只；达到上限即拦，不许多出第 3 只）
     today_buys = [t for t in buys if _parse_date(t.get("date", "")) == today]
-    if len(today_buys) > F["max_new_per_day"]:
-        out["violations"].append(f"今日买入{len(today_buys)}只>{F['max_new_per_day']}只（合计≤{F['max_new_per_day_pct']*100:.0f}%）")
+    if len(today_buys) >= F["max_new_per_day"]:
+        out["violations"].append(f"今日买入{len(today_buys)}只≥{F['max_new_per_day']}只上限"
+                                 f"（合计≤{F['max_new_per_day_pct']*100:.0f}%）")
 
     # 连续 N 笔止损暂停
     need = F["stop_streak_pause"]
@@ -118,11 +119,24 @@ def _parse_date(s: str) -> date:
 # 3. 最大回撤控制（文档八(三)）
 # ============================================================
 
-def check_drawdown(equity_curve: List[float], monthly_dd: float = 0.0, yearly_dd: float = 0.0) -> Dict[str, Any]:
-    """回撤检查（阈值读 D.drawdown）。"""
+def check_drawdown(equity_curve: List[float], monthly_dd: float = 0.0, yearly_dd: float = 0.0,
+                   monthly_known: Optional[bool] = None) -> Dict[str, Any]:
+    """回撤检查（阈值读 D.drawdown）。
+
+    ``monthly_known=False``（净值数据不足）时按 **fail-closed** 处理：
+    标注「月度回撤未知」并暂停开新仓——未知不等于 0，不能放行；但也不得
+    据此清仓（清仓只在实测 ≥ 阈值时执行，由引擎侧单独动作）。
+    """
     out = {"ok": True, "level": "正常", "violations": []}
     DD = D.drawdown
-    if monthly_dd >= DD["month_pause"]:
+    if monthly_known is False:
+        out["violations"].append(
+            f"月度回撤未知（独立线净值样本不足）：暂停开新仓，待净值曲线恢复后复核"
+            f"（阈值{DD['month_pause']*100:.0f}%）")
+        out["level"] = "月度未知"
+        out["monthly_unknown"] = True
+        out["ok"] = False
+    elif monthly_dd >= DD["month_pause"]:
         out["violations"].append(f"月度回撤≥{DD['month_pause']*100:.0f}%，清仓所有标的，空仓观望")
         out["level"] = "月度警戒"
     if yearly_dd >= DD["year_pause"]:
@@ -135,6 +149,53 @@ def check_drawdown(equity_curve: List[float], monthly_dd: float = 0.0, yearly_dd
         if cur_dd >= DD["month_pause"]:
             out["violations"].append(f"当前回撤{cur_dd*100:.1f}%≥{DD['month_pause']*100:.0f}%")
     out["ok"] = len(out["violations"]) == 0
+    return out
+
+
+# ============================================================
+# 3.5 组合级约束（文档八(四)：总仓 / 持仓数 / 单日新开）
+# ============================================================
+
+def check_portfolio_limits(held_ratio: float, new_ratio: float,
+                           n_positions: int, max_positions: int,
+                           day_new_ratio: float, market_cap: float) -> Dict[str, Any]:
+    """组合级约束（实盘建单闸与回测共用同一函数，口径唯一）。
+
+    参数均为**比例**：
+      held_ratio     当前持仓市值 / 总资产（已含浮盈，调用方按当日价估）
+      new_ratio      本单拟建仓位 / 总资产
+      n_positions    当前持仓只数
+      max_positions  config.yaml risk.持仓数量上限（v1.2 文档值 6）
+      day_new_ratio  今日已新开（买入成交）金额 / 总资产
+      market_cap     大盘状态对应的总仓位上限（D.position_cap_by_price）
+
+    规则：总仓 合计 ≤ 上限；持仓数 ≤ 上限（本单会新增一只时校验）；
+    单日新开 合计 ≤ D.frequency.max_new_per_day_pct（默认 7%，恰好等于上限允许）。
+    """
+    F = D.frequency
+    out: Dict[str, Any] = {"ok": True, "violations": [], "details": {}}
+    total_after = float(held_ratio) + float(new_ratio)
+    out["details"].update({
+        "held_ratio": round(float(held_ratio), 6),
+        "new_ratio": round(float(new_ratio), 6),
+        "total_ratio_after": round(total_after, 6),
+        "market_cap": round(float(market_cap), 6),
+        "n_positions": int(n_positions),
+        "max_positions": int(max_positions),
+        "day_new_ratio_after": round(float(day_new_ratio) + float(new_ratio), 6),
+        "day_new_pct_cap": float(F["max_new_per_day_pct"]),
+    })
+    if market_cap >= 0 and total_after > float(market_cap) + 1e-9:
+        out["violations"].append(
+            f"组合总仓{total_after*100:.2f}%（含本单）> 大盘上限{float(market_cap)*100:.0f}%")
+    if int(n_positions) >= int(max_positions):
+        out["violations"].append(
+            f"持仓{int(n_positions)}只已达上限{int(max_positions)}只，不再新开")
+    if float(day_new_ratio) + float(new_ratio) > float(F["max_new_per_day_pct"]) + 1e-9:
+        out["violations"].append(
+            f"今日新开合计{(float(day_new_ratio)+float(new_ratio))*100:.2f}% > "
+            f"{float(F['max_new_per_day_pct'])*100:.0f}%")
+    out["ok"] = not out["violations"]
     return out
 
 

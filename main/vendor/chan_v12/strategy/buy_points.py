@@ -388,7 +388,15 @@ def check_buy_1st_spring(df: pd.DataFrame, df_week: Optional[pd.DataFrame] = Non
 
 def analyze_buy_signals(df: pd.DataFrame, df_week: Optional[pd.DataFrame] = None,
                         df_30m: Optional[pd.DataFrame] = None) -> Dict[str, Any]:
-    """综合三类买点检测"""
+    """综合三类买点检测（含 2026-12-02 文档缺口：周线↑ / 0.8亿 / 结构目标位+1.5R）。
+
+    买点成立只是「结构候选」；还必须同时满足：
+      - 周线↑（入场必要条件，数据不足即拒）
+      - 当日成交额 >0.8 亿（入场校验，不替代池筛 30亿×k）
+      - 第一目标取结构位且 ≥1.5R（③档 ≥2.0R）；第二目标取更高结构位，
+        达不到 2.5R 时不阻断建仓（只不做第二批减仓，余仓走移动止盈）
+    任一不满足 → ``recommendation.action`` 改为「观望」并在 reason 写明缺口。
+    """
     signals = {
         "buy_2nd_lps": check_buy_2nd_lps(df),
         "buy_2ndclass_sos": check_buy_2ndclass_sos(df),
@@ -397,12 +405,51 @@ def analyze_buy_signals(df: pd.DataFrame, df_week: Optional[pd.DataFrame] = None
     entry_30m = min30_entry_check(df_30m) if df_30m is not None and len(df_30m) else {"entry_ok": False, "detail": "无30分钟数据"}
 
     detected = [s for s in signals.values() if s.get("detected")]
+    rec = _pick_best(detected)
+    rec = _apply_entry_gates(rec, df, df_week)
     return {
         "signals": signals,
         "entry_30m": entry_30m,
         "any_detected": len(detected) > 0,
-        "recommendation": _pick_best(detected),
+        "recommendation": rec,
     }
+
+
+def _apply_entry_gates(rec: Dict[str, Any], df: pd.DataFrame,
+                       df_week: Optional[pd.DataFrame]) -> Dict[str, Any]:
+    """把「文档写了但引擎没做」的三道入场条件接进买点结论（回测/实盘共用）。"""
+    if str(rec.get("action") or "") != "买入":
+        return rec
+    from strategy.entry_gates import week_trend_gate, amount_gate, structure_targets
+    entry = float(rec.get("entry_price") or 0)
+    stop = float(rec.get("initial_stop") or rec.get("stop_loss") or 0)
+    atr_pct = float(rec.get("atr_pct") or 0)
+    zg: Optional[float] = None
+    try:
+        zs = find_zhongshu(find_bi(df))
+        if zs and float(zs[-1].get("zg") or 0) > 0:
+            zg = float(zs[-1]["zg"])
+    except Exception:  # noqa: BLE001 结构取不到不影响其它判据，目标位会如实报缺
+        zg = None
+    gates = {
+        "week": week_trend_gate(df_week),
+        "amount": amount_gate(df),
+        "targets": structure_targets(df, entry, stop, atr_pct, zg),
+    }
+    rec["entry_gates"] = gates
+    rec["target1"] = gates["targets"].get("target1")
+    rec["target2"] = gates["targets"].get("target2")
+    rec["r1"] = gates["targets"].get("r1")
+    rec["r2"] = gates["targets"].get("r2")
+    rec["target_source"] = gates["targets"].get("target_source")
+    rec["target_invalid_below"] = zg
+    failed = [g.get("detail") for g in gates.values() if not g.get("ok")]
+    if failed:
+        rec["action"] = "观望"
+        rec["gates_failed"] = [k for k, g in gates.items() if not g.get("ok")]
+        rec["reason"] = "；".join(str(x) for x in failed if x)
+    return rec
+
 
 
 def _pick_best(detected: List[Dict]) -> Dict[str, Any]:

@@ -79,6 +79,26 @@ def step1_chan_screen(codes: List[str], min_bars: int = 60) -> Dict[str, Dict[st
             continue
         try:
             r = _classify_one(code, df)
+            # R 倍数校验表（文档六）：补入场价/ATR/止损/结构目标位/R 倍数，
+            # 与买点端同一份 clamp 与结构目标判据（不另算一套口径）。
+            if r.get("buy_type"):
+                from strategy.buy_points import analyze_buy_signals
+                dfw = load_kline_cache(code, "week")
+                if dfw is None or len(dfw) < 15:
+                    dfw = ensure_week_from_day(code)
+                rec = (analyze_buy_signals(df, dfw, None) or {}).get("recommendation") or {}
+                r.update({
+                    "entry_price": rec.get("entry_price"),
+                    "atr": rec.get("atr"), "atr_pct": rec.get("atr_pct"),
+                    "stop_loss": rec.get("initial_stop") or rec.get("stop_loss"),
+                    "stop_cap": rec.get("stop_cap"),
+                    "target1": rec.get("target1"), "target2": rec.get("target2"),
+                    "r1": rec.get("r1"), "r2": rec.get("r2"),
+                    "target_source": rec.get("target_source"),
+                    "target_invalid_below": rec.get("target_invalid_below"),
+                    "target_ok": not bool(rec.get("gates_failed") or []),
+                    "target_reason": rec.get("reason") if rec.get("action") != "买入" else "",
+                })
             result[code] = r
         except Exception:
             continue
@@ -194,6 +214,16 @@ def run_three_step(codes: List[str], name_map: Optional[Dict[str, str]] = None,
                 "ma_score": ma.get("score", 0),
                 "ma_level": ma.get("level", ""),
                 "total_score": wy.get("score", 0) * 2 + ma.get("score", 0),  # 综合推荐度
+                # R 倍数校验表所需字段（文档六，缺项不发布）
+                "entry_price": chan.get("entry_price"), "atr": chan.get("atr"),
+                "atr_pct": chan.get("atr_pct"), "stop_loss": chan.get("stop_loss"),
+                "stop_cap": chan.get("stop_cap"),
+                "target1": chan.get("target1"), "target2": chan.get("target2"),
+                "r1": chan.get("r1"), "r2": chan.get("r2"),
+                "target_source": chan.get("target_source"),
+                "target_invalid_below": chan.get("target_invalid_below"),
+                "target_ok": chan.get("target_ok"),
+                "target_reason": chan.get("target_reason"),
                 "wyckoff_detail": {
                     "spring": wy.get("spring"), "st": wy.get("st"),
                     "effort": wy.get("effort"), "sos": wy.get("sos"),

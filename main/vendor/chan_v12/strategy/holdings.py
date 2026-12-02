@@ -189,7 +189,19 @@ def check_take_profit(portfolio_item: Dict[str, Any], df: pd.DataFrame) -> Dict[
         return out
 
     stop = _resolve_stop(portfolio_item, cur)
-    plan = D.take_profit_plan(entry, stop, cur)
+    R = entry - stop
+    # 目标位改用结构位（文档三，2026-12-02）：禁止再用 entry + R 整数当目标价。
+    # 结构目标在入场时已由 structure_targets 校验 ≥1.5R；此处只负责分批执行。
+    t1 = float(portfolio_item.get("target1") or 0)
+    t2 = float(portfolio_item.get("target2") or 0)
+    if t1 > 0:
+        plan = {"valid": True, "t1_price": t1,
+                "t2_price": t2 if t2 > 0 else 0.0,
+                "r_mult": round((cur - entry) / R, 3) if R > 0 else None}
+    else:
+        plan = {"valid": False, "t1_price": 0.0, "t2_price": 0.0,
+                "r_mult": round((cur - entry) / R, 3) if R > 0 else None,
+                "reason": "未记录结构目标位（禁止用 +R 整数代替），暂不执行分批止盈"}
     out["r_mult"] = plan.get("r_mult")
     stage = int(portfolio_item.get("tp_stage", 0) or 0)  # 0未减/1已减半/2已再减30%/3余仓移动
     out["stage"] = stage
@@ -231,21 +243,24 @@ def check_take_profit(portfolio_item: Dict[str, Any], df: pd.DataFrame) -> Dict[
 
     # ---------- R 倍数分批（需有效 stop） ----------
     if not plan.get("valid"):
-        out["detail"] = "缺少有效初始止损价，无法计算 R，暂不执行分批止盈（保留清仓信号）"
+        out["detail"] = (plan.get("reason")
+                         or "缺少结构目标位/有效初始止损价，暂不执行分批止盈（保留清仓信号）")
         return out
 
     # 跳空处理：一次越过两个目标时直接推进到 stage=2（两批合并执行），避免漏卖
-    if stage <= 1 and cur >= plan["t2_price"]:
+    if stage <= 1 and plan.get("t2_price") and cur >= plan["t2_price"]:
         out.update(action="partial_2", executed=True, stage=2,
-                   detail=f"跳空触及第二目标{cur:.2f}≥{TP['second_r']}R({plan['t2_price']:.2f})，合并卖出至仅余{TP['tail_fraction']*100:.0f}%")
+                   detail=f"跳空触及第二目标{plan['t2_price']:.2f}，"
+                          f"合并卖出至仅余{TP['tail_fraction']*100:.0f}%")
         return out
     if stage == 0 and cur >= plan["t1_price"]:
         out.update(action="partial", executed=True, stage=1,
-                   detail=f"触及第一目标{cur:.2f}≥{TP['first_r']}R({plan['t1_price']:.2f})，卖出{TP['first_fraction']*100:.0f}%")
+                   detail=f"触及第一目标{plan['t1_price']:.2f}（结构位），"
+                          f"卖出{TP['first_fraction']*100:.0f}%")
         return out
 
-    out["detail"] = (f"当前{plan['r_mult']}R，未达第一目标{TP['first_r']}R({plan['t1_price']:.2f})；"
-                     f"止损{stop:.2f}")
+    out["detail"] = (f"当前{plan['r_mult']}R，未达第一目标"
+                     f"{plan['t1_price']:.2f}（结构位）；止损{stop:.2f}")
     return out
 
 
@@ -267,6 +282,163 @@ def update_stop_line(item: Dict[str, Any], df: pd.DataFrame) -> float:
     new_line = max(ma5, trail_line)
     old = float(item.get("stop_line", 0) or 0)
     return max(new_line, old) if old > 0 else new_line
+
+
+# ============================================================
+# 3.5 文档缺口：时间止损 / 假突破减半 / 止损只上不下 / 目标失效
+# ============================================================
+
+def _entry_slice(item: Dict[str, Any], df: pd.DataFrame):
+    """买入日及之后的子序列（无买入日返回 None）。"""
+    ed = str(item.get("entry_date") or "")[:10]
+    if not ed or "date" not in df.columns:
+        return None
+    dates = df["date"].astype(str).str[:10]
+    sub = df[dates >= ed]
+    return sub if len(sub) else None
+
+
+def update_initial_stop(item: Dict[str, Any], df: pd.DataFrame) -> float:
+    """止损「只上不下」+ 长上影收紧（文档一③④）+ 档③ 浮盈 1R 移成本（文档 4.3-2）。
+
+    与余仓移动止盈线（``update_stop_line``）分开：
+      * 上移条件：收盘创买点后新高 → 止损抬到近 6 日低点（近端结构）；
+      * 长上影：上影 > 实体 1.5 倍 → 当日收紧（取更高者，仍在现价下方）；
+      * 永不下调：返回 max(旧止损, 候选)。
+    """
+    old = float(item.get("initial_stop") or item.get("stop_loss") or 0)
+    if old <= 0 or df is None or len(df) < 6:
+        return old
+    entry = float(item.get("entry_price") or 0)
+    cur = float(df["close"].iloc[-1])
+    new = old
+
+    # 档③：浮盈达 1R 即将止损移至成本（保本优先，只上不下）
+    R = entry - old
+    tier = str(item.get("tier") or "")
+    if tier == "③" and entry > 0 and R > 0 and (cur - entry) >= R and new < entry:
+        new = entry
+
+    sub = _entry_slice(item, df)
+    prev = sub.iloc[:-1] if sub is not None and len(sub) > 1 else None
+    new_high = bool(prev is None or len(prev) == 0
+                    or cur >= float(prev["close"].max()))
+    if new_high and entry > 0:
+        cand = float(df["low"].tail(6).min())
+        if cand > new and cand < cur:
+            new = cand
+
+    # 长上影收紧：上影 > 实体 1.5 倍（文档一④）
+    try:
+        o, h, l, c = (float(df["open"].iloc[-1]), float(df["high"].iloc[-1]),
+                      float(df["low"].iloc[-1]), cur)
+        body = abs(c - o)
+        upper = h - c
+        ratio = float(D.entry.get("long_shadow_ratio", 1.5))
+        if body > 0 and upper > ratio * body:
+            shadow_stop = c - max(upper * 0.5, (c - l) * 0.5)
+            if new < shadow_stop < c:
+                new = shadow_stop
+    except (KeyError, IndexError, TypeError, ValueError):
+        pass
+    return round(min(max(new, old), cur * 0.999), 4)
+
+
+def check_time_stop(item: Dict[str, Any], df: pd.DataFrame) -> Dict[str, Any]:
+    """时间止损（文档七 / 4.3-1）：买入后 N 日未创新高且收盘破 MA5 → 减半。
+
+    N = 5（①/②档），档③ = 3。判断用已收盘日线（调用方保证不含成型根）。
+    """
+    out = {"executed": False, "action": "hold", "days": None, "limit": None,
+           "detail": ""}
+    entry = float(item.get("entry_price") or 0)
+    if entry <= 0 or df is None or len(df) < 6:
+        out["detail"] = "买入价/日线不足，时间止损未判定"
+        return out
+    tier = str(item.get("tier") or "")
+    limit = D.time_stop_days(tier)
+    out["limit"] = limit
+    sub = _entry_slice(item, df)
+    if sub is not None:
+        days = len(sub) - 1
+    else:
+        try:
+            days = int(item.get("hold_days") or 0)
+        except (TypeError, ValueError):
+            days = 0
+        sub = df.tail(days + 1) if days > 0 else None
+    out["days"] = days
+    if days < limit or sub is None:
+        out["detail"] = f"买入第{days}个交易日 < 时间止损窗口{limit}日"
+        return out
+    after = sub.iloc[1:]
+    made_high = bool(len(after) and (after["close"] > entry).any())
+    ma5 = float(ma(df["close"], 5).iloc[-1])
+    cur = float(df["close"].iloc[-1])
+    if not made_high and cur < ma5:
+        out.update(executed=True, action="half", ma5=round(ma5, 3), close=cur,
+                   detail=(f"买入第{days}个交易日（窗口{limit}日）未创新高且收盘"
+                           f"{cur:.2f}<MA5 {ma5:.2f} → 减半"))
+        return out
+    out["detail"] = (f"买入第{days}个交易日：{'已创新高' if made_high else '未创新高'}"
+                     f"，收盘{cur:.2f} vs MA5 {ma5:.2f}，未触发")
+    return out
+
+
+def check_false_breakout(item: Dict[str, Any], df: pd.DataFrame) -> Dict[str, Any]:
+    """假突破减半（文档二）：触及前高但**不放量**（量比<1.2 或额<5日均额）。
+
+    「触及即减半，不等到回落」——以当日最高价触及前高为触发。
+    """
+    out = {"executed": False, "action": "hold", "detail": ""}
+    if df is None or len(df) < 25:
+        out["detail"] = "日线不足，假突破判据未参与"
+        return out
+    prior = df.iloc[:-1].tail(60)
+    prior_high = float(prior["high"].max())
+    last = df.iloc[-1]
+    if float(last["high"]) < prior_high:
+        out["detail"] = f"最高{float(last['high']):.2f}未触及前高{prior_high:.2f}"
+        return out
+    v5 = vol_ma(df["volume"], 5)
+    vr = volume_ratio_vs(df["volume"], v5, -1)
+    ratio = float(D.entry.get("false_breakout_vol_ratio", 1.2))
+    win = int(D.entry.get("false_breakout_amount_window", 5))
+    amt_low = None
+    amt_today = None
+    if "amount" in df.columns:
+        amt = pd.to_numeric(df["amount"], errors="coerce")
+        amt_today = float(amt.iloc[-1])
+        prev_amt = float(amt.iloc[-(win + 1):-1].mean())
+        if prev_amt > 0:
+            amt_low = amt_today < prev_amt
+    no_vol = (vr < ratio) or bool(amt_low)
+    if no_vol:
+        out.update(executed=True, action="half", prior_high=prior_high,
+                   volume_ratio=round(vr, 3), amount_low=amt_low,
+                   detail=(f"触及前高{prior_high:.2f}但未放量（量比{vr:.2f}"
+                           f"{'，且额<5日均额' if amt_low else ''}）→ 触及即减半"))
+        return out
+    out["detail"] = f"触及前高{prior_high:.2f}且放量（量比{vr:.2f}），不按假突破处理"
+    return out
+
+
+def check_target_invalid(item: Dict[str, Any], df: pd.DataFrame) -> Dict[str, Any]:
+    """目标失效（文档二）：跌破中枢上沿 → 目标作废、按止损处理。"""
+    zg = item.get("target_invalid_below") or item.get("zhongshu_zg")
+    close = float(df["close"].iloc[-1]) if df is not None and len(df) else 0.0
+    try:
+        zg = float(zg) if zg not in (None, "") else 0.0
+    except (TypeError, ValueError):
+        zg = 0.0
+    if zg <= 0:
+        return {"invalid": False, "known": False,
+                "detail": "未记录中枢上沿，目标失效判据不可用（不臆断作废）"}
+    invalid = close < zg
+    return {"invalid": invalid, "known": True, "zg": zg, "close": close,
+            "detail": (f"收盘{close:.2f}{'<' if invalid else '≥'}中枢上沿{zg:.2f}："
+                       f"目标{'作废（按止损处理）' if invalid else '有效'}")}
+
 
 
 # ============================================================

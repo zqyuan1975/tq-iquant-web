@@ -27,6 +27,8 @@ CORE_FILES = [
     "strategy/buy_points.py",
     "strategy/screening.py",
     "strategy/holdings.py",
+    "strategy/entry_gates.py",
+    "strategy/three_step.py",
     "strategy/risk.py",
     "strategy/performance.py",
     "core/chan.py",
@@ -39,23 +41,26 @@ CORE_FILES = [
     "config.yaml",
 ]
 
-#: 仓库内基线（2026-12-01 封存）：vendored 副本自身的 SHA256。
+#: 仓库内基线（2026-12-02 更新：解冻 vendored 对齐 v1.2 纪律）。
 #: 有意更新 vendor 时必须同步改这里——否则说明「改了一个、漏了另一个」。
+#: 差异逐文件记录在 docs/缠论-vendored-差异清单.md。
 BASELINE_SHA256 = {
-    "strategy/discipline_config.py": "c2a73e19bb1caef9a9d12772cc5c82ab14ed571af5156174bc8bea4e90ab6212",
-    "strategy/buy_points.py": "fe4fea7c90824b7ceb3b1c997c38c0534e835b0e84676c756cd4909baa160d57",
+    "strategy/discipline_config.py": "76605ee246f44e3069ae52c694b2d8b903351e419272940637fc263de957b842",
+    "strategy/buy_points.py": "59fcb7a261f762c412eb2fe394878f99eb464c4de54388439048ea6e21788493",
     "strategy/screening.py": "38825575a0e177f2aa9cbedded4c29fbd54742c20ab16afcdc1bdd2f3bdf37da",
-    "strategy/holdings.py": "d5de8d0c7c63af5de00d89365accb881015937ec44b3d25861acdfa89ef67096",
-    "strategy/risk.py": "7cea020ab878778e79041c512aff0d165fc1e43c725f86fdbbc1b24a916c7eff",
+    "strategy/holdings.py": "c817cbf4d1a3fae84ebe37022f2dd65ef2285e871a2e3b83587e19e71cea68f2",
+    "strategy/entry_gates.py": "cc809aa2008740e52ed58d2fe30992f7808f6f44029926df7c936fd8a78cff08",
+    "strategy/three_step.py": "2d5dca6dfde0bdd67c4b7c365f0e202cd29aced6069e7b48e98dd697881ef7a3",
+    "strategy/risk.py": "e5d28123f70d24bfb83faf52268446a27d03bb1e18a45e2ec09edfa07c027585",
     "strategy/performance.py": "b5d8e4598c3c8e9350d59403c2caa2b8d7794aeb70a35fc197991a9c88aa303c",
     "core/chan.py": "35d0aae065e763239cb6d6904138113e85f299905bad54ee6d115aaae44c9346",
     "core/indicators.py": "03040873018737f9d73e1f94bacb0127a0722eb186f74cb4efa944823259927f",
     "core/wyckoff.py": "1e2e428495a535e83ffcefab91422f8940b0d0b7578ca110bca8a295598d3cea",
     "data/tdx_client.py": "89b0a5757de21164b75489d2f67e6f59e82359c1a1225586bd136990e81e48aa",
-    "backtest/backtest_engine.py": "7b1543007d7c4e59c6b997c09a6043253982a1f2acbcd5f627c58c06d62ac55f",
-    "reports/report_builder.py": "035508835da5f275192cb50f6748601d156d0ae8a1d84894682371ed3b2e5073",
+    "backtest/backtest_engine.py": "9b1f7698102f051147741de4d8401623f851727cbdfeb750ba039493acb5b59c",
+    "reports/report_builder.py": "cb428689505384a4943efc24f00aa3c1c61034fb69ecd09bf52ec0be805b68fa",
     "cache_guard.py": "cdba8d4a6f57d9909315bcd8783966d00957032cd32bdaaf41e46399e321486f",
-    "config.yaml": "293661e1221b5e84f09feab5944c2571628cc49e74d486adefc896735342c921",
+    "config.yaml": "940f174b1056582e0d2b13c3ff005baa944c2626f3db9d914873890cb2ce9330",
 }
 
 

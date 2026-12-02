@@ -296,6 +296,42 @@ def build_report(
             pos = D.position_by_tier(float(p.get("atr_pct", 0.02)))
             lines.append(f"- **入场策略：** 次日若出现**{entry_hint}**则入场；止损=clamp(近端结构位,1.5ATR,档位{tier['name']}上限{_fmt_pct(tier['stop_cap'])})；仓位≤{_fmt_pct(pos)}（单笔风险≤{_fmt_pct(D.risk_per_trade)}）")
             lines.append("")
+
+        # ---- R 倍数校验表（文档六）：缺项不发布 ----
+        lines.append("### R 倍数校验表（文档六 · 缺项不发布）")
+        lines.append("")
+        required = ("entry_price", "atr_pct", "stop_loss", "target1", "r1",
+                    "target2", "r2")
+        missing = []
+        table_rows = []
+        for p in core_pool:
+            gap = [k for k in required if p.get(k) in (None, "")]
+            if gap:
+                missing.append(f"{p.get('code')}:{'/'.join(gap)}")
+                continue
+            entry = float(p.get("entry_price") or 0)
+            stop = float(p.get("stop_loss") or 0)
+            atr_pct = float(p.get("atr_pct") or 0)
+            stop_pct = (entry - stop) / entry if entry > 0 else 0.0
+            tier = D.tier_of(atr_pct)
+            pos_ratio = D.position_by_tier(atr_pct)
+            risk = pos_ratio * stop_pct
+            table_rows.append(
+                f"| {p.get('name')}（{p.get('code')}） | {_fmt_price(entry)} | "
+                f"{_fmt_pct(atr_pct)} | {tier['name']} | {_fmt_price(stop)} | "
+                f"{_fmt_pct(-stop_pct)} | {_fmt_price(p.get('target1'))} | "
+                f"{p.get('r1')}R | {_fmt_price(p.get('target2'))} | {p.get('r2')}R | "
+                f"{_fmt_pct(pos_ratio)} | {_fmt_pct(risk)} |")
+        if missing:
+            raise ValueError("R 倍数校验表缺项，报告不发布：" + "；".join(missing))
+        lines.append("| 标的 | 买点区间 | ATR14 | 档位 | 止损 | 止损幅度 | 第一目标 | R 倍数 | 第二目标 | R 倍数 | 仓位 | 单笔风险 |")
+        lines.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
+        lines.extend(table_rows)
+        lines.append("")
+        lines.append("> 校验口径：目标位取结构位（20日高/前高/中枢上沿/250日高），"
+                     "禁止 +R 整数；第一目标 ≥1.5R（③档 ≥2.0R）、第二目标 ≥2.5R；"
+                     "单笔风险 = 仓位 × 止损幅度，须 ≤0.6%。")
+        lines.append("")
     lines.append("---")
     lines.append("")
 
