@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import functools
+import html
 import json
 from datetime import datetime
 from typing import Any, Dict, List, Optional
@@ -103,7 +104,39 @@ def drill(date: Optional[str] = Query(default=None, description="选票日 YYYYM
 
 @router.get("/review")
 def review_get(date: str = Query(..., description="YYYYMMDD")):
-    return ok(review.get_review(date))
+    data = review.get_review(date)
+    # 2026-12-02 建笔口径修正：原归档不改写，旁路重算只加一行提示（接口层拼接，
+    # 不落盘、不影响归档文件）；前端沿用现有 markdown 渲染即可看到。
+    from core.chan import chan_recalc_service as recalc
+
+    rec = recalc.info(date)
+    if rec:
+        data["recalc"] = rec
+        if data.get("markdown"):
+            data["markdown"] = recalc.prepend_hint(data["markdown"], date)
+    return ok(data)
+
+
+@router.get("/review/recalc")
+def review_recalc(date: str = Query(..., description="YYYYMMDD")):
+    """旁路重算报告（只读）：返回纯文本预览，便于从复盘页一行提示点开。"""
+    from core.chan import chan_recalc_service as recalc
+
+    text = recalc.read(date)
+    if text is None:
+        return err(404, "该日没有旁路重算报告")
+    escaped = html.escape(text)
+    return HTMLResponse(
+        status_code=200,
+        content=(
+            "<!doctype html><meta charset='utf-8'><title>旁路重算报告</title>"
+            "<body style='margin:0;background:#111;color:#ddd;"
+            "font:13px/1.6 ui-monospace,Consolas,monospace'>"
+            "<pre style='white-space:pre-wrap;word-break:break-word;padding:16px'>"
+            f"{escaped}</pre>"
+        ),
+        headers={"Cache-Control": "no-store"},
+    )
 
 
 @router.get("/review/caliber")
@@ -113,9 +146,37 @@ def review_caliber(date: str = Query(..., description="YYYYMMDD")):
 
     不改主线候选、不写任何缓存；差异票逐只给剔除阶段与原因。阈值全部由
     vendored ``screening`` 读配置执行，本接口不复制阈值。
+
+    冷算可能 1–3 分钟：页面已改用异步任务（``POST /review/caliber/job`` +
+    ``GET /review/caliber/job/{job_id}``），本同步接口保留给脚本/兼容调用。
     """
     from core.chan import chan_caliber_service as caliber
     return ok(caliber.compare(date))
+
+
+@router.post("/review/caliber/job")
+@_vendor_guarded
+def review_caliber_job(payload: Dict[str, Any] = Body(default={})):
+    """提交对照计算任务（异步）：同一日期并发只跑一份，命中结果缓存立即返回。
+
+    返回 ``job_id``（= 归一化日期）、``status``（queued/running/done/failed）、
+    当前阶段与已等待秒数；前端按 2 秒轮询状态接口。
+    """
+    from core.chan import chan_caliber_service as caliber
+    day = str(payload.get("date") or "")
+    if len(day.replace("-", "")) != 8:
+        return err(422, "date 须为 YYYYMMDD")
+    return ok(caliber.submit_compare(day, refresh=bool(payload.get("refresh"))))
+
+
+@router.get("/review/caliber/job/{job_id}")
+def review_caliber_job_status(job_id: str):
+    """对照任务状态：排队/计算中/完成/失败 + 当前阶段 + 已等待秒数。"""
+    from core.chan import chan_caliber_service as caliber
+    out = caliber.job_status(job_id)
+    if out is None:
+        return err(404, "对照任务不存在或已过期：重新提交会复用结果缓存，通常秒级返回")
+    return ok(out)
 
 
 @router.get("/review/chain")

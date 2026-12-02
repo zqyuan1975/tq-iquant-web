@@ -1,0 +1,25 @@
+{
+  "date": "20260702",
+  "original_generated_at": "2026-12-01 21:26",
+  "original_close": 4028.9,
+  "original_bi": "向上笔（3928→4175）",
+  "original_zhongshu": "[4068-4113]",
+  "original_key_levels": "中枢上沿=4113.0 | 中枢下沿=4067.8 | 20日线=4064.5",
+  "original_summary": "向上笔（3928→4175）；中枢[4068-4113]",
+  "recalc_at": "2026-12-02 16:51:01",
+  "recalc_close": 4028.9,
+  "recalc_bi": "向上笔（3928→4175，截至2026-06-23）",
+  "recalc_zhongshu": "[3928-4093]（2026-03-27~2026-06-23，现价位于中枢内）",
+  "recalc_key_levels": "中枢下沿=3927.8 | 20日线=4064.5",
+  "recalc_summary": "向上笔（3928→4175，截至2026-06-23）；中枢[3928-4093]（2026-03-27~2026-06-23，现价位于中枢内）",
+  "engine": {
+    "name": "chan_v12",
+    "fix_commit": "695af43",
+    "fix": "find_bi 方向校验 + 同向延长上一笔；最近中枢标注区间与现价位置",
+    "report_builder_note": "使用当前工作区 report_builder（含并行未提交的报告判定分节）；重算未注入平台判定上下文"
+  },
+  "notes": [],
+  "anomalies": [],
+  "source_archive": "d:\\project\\tq-iquant-web\\main\\vendor\\chan_v12\\reports\\report_20260702.md",
+  "recalc_source": "C:\\Users\\ouy1\\AppData\\Local\\Temp\\chan_recalc_vendor\\reports\\report_20260702.md"
+}

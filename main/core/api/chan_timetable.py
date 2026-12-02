@@ -36,11 +36,25 @@ def _day(payload: Dict[str, Any]) -> Optional[str]:
     return f"{normalized[:4]}-{normalized[4:6]}-{normalized[6:]}"
 
 
+def _attach_impact(payload: Optional[Dict[str, Any]]) -> Optional[Dict[str, Any]]:
+    """把「结构口径修正影响 N 只」挂到盘前体检结果（只读提示，不阻断交易）。"""
+    if not payload:
+        return payload
+    from core.chan import chan_structure_impact as impact
+
+    return impact.attach(payload)
+
+
 @router.get("/status")
 def timetable_status():
     """今日时间表状态：各窗口是否已完成/错过/待执行 + 盘前/盘后结果摘要。"""
     from core.chan import chan_timetable_service as svc
-    return ok(svc.status())
+
+    data = svc.status()
+    today = data.get("today") if isinstance(data, dict) else None
+    if isinstance(today, dict):
+        today["premarket"] = _attach_impact(today.get("premarket"))
+    return ok(data)
 
 
 @router.post("/premarket/run")
@@ -51,7 +65,7 @@ def run_premarket(payload: Dict[str, Any] = Body(default={})):
     day = _day(payload)
     if payload.get("date") and day is None:
         return err(422, "date 须为 YYYYMMDD")
-    return ok(svc.premarket(day=day))
+    return ok(_attach_impact(svc.premarket(day=day)))
 
 
 @router.post("/hourly/run")
@@ -93,7 +107,7 @@ def timetable_history(date: Optional[str] = Query(default=None)):
     base = svc._out_dir()
     return ok({
         "date": day,
-        "premarket": svc._read_json(base / f"premarket_{day}.json") or None,
+        "premarket": _attach_impact(svc._read_json(base / f"premarket_{day}.json") or None),
         "hourly": svc._read_json(base / f"hourly_{day}.json") or None,
         "postmarket": svc._read_json(base / f"postmarket_{day}.json") or None,
     })
