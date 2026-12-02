@@ -215,8 +215,23 @@ async def lifespan(app: FastAPI):
         except Exception:  # noqa: BLE001 — 调度失败不得阻断交易主服务
             logger.exception("增量回测调度启动失败（主服务继续运行）")
             incr_scheduler = None
-    # 公司行为自动同步（daemon 线程，交易日 15:20 后 P2 窗内只补缺失票）：
+    # 公司行为启动只读核对（2026-12-02）：只统计缺口/新鲜度并写独立状态文件
+    # 与日志，零 TQ 调用、零业务写库。真正的补数在交易日 16:30 定时执行；
+    # 启动补数由默认关闭的 corporate_action_sync.on_startup 显式开启。
+    if os.environ.get("TQ_CORPORATE_ACTION_STARTUP_CHECK_DISABLED") == "1":
+        logger.info("公司行为启动只读核对已禁用"
+                    "（TQ_CORPORATE_ACTION_STARTUP_CHECK_DISABLED=1）")
+    else:
+        try:
+            from core.services.corporate_action_sync import startup_readonly_check
+            startup_readonly_check()
+        except Exception:  # noqa: BLE001 — 核对失败不得阻断启动
+            logger.warning("公司行为启动只读核对异常（已忽略，不影响启动）",
+                           exc_info=True)
+    # 公司行为自动同步（daemon 线程，交易日 16:30 后 P2 窗内只补缺失票）：
     # 复用覆盖清单做幂等，单票失败下一轮自然重试；被 TQ 闸拒绝只退避不突破。
+    # 启动时不回补当日已过的时点（避免「重启=一次全量写库」），如需启动补数
+    # 显式开启 corporate_action_sync.on_startup（延迟 + 限速 + 交易时段禁写）。
     ca_sync_scheduler = None
     if os.environ.get("TQ_CORPORATE_ACTION_SYNC_SCHEDULER_DISABLED") == "1":
         logger.info("公司行为同步调度已禁用"
@@ -225,7 +240,7 @@ async def lifespan(app: FastAPI):
         try:
             ca_sync_scheduler = CorporateActionSyncScheduler()
             ca_sync_scheduler.start()
-            logger.info("公司行为同步调度已启动（进程内，交易日 15:20 后补缺失）")
+            logger.info("公司行为同步调度已启动（进程内，交易日 16:30 后补缺失）")
         except Exception:  # noqa: BLE001 — 调度失败不得阻断交易主服务
             logger.exception("公司行为同步调度启动失败（主服务继续运行）")
             ca_sync_scheduler = None

@@ -175,3 +175,113 @@ def test_failed_code_retried_after_cooldown(scheduler):
     assert result["status"] == "success"
     assert _FakeTQ.calls == ["600211.SH", "600211.SH"]
     assert cas.read_sync_state()["last_success_date"] == "2026-11-24"
+
+
+# ---------------------------------------------------------------- 启动/定时拆分
+
+def test_started_after_daily_at_skips_scheduled_backfill(scheduler):
+    """启动时已过当日补数时点 → 定时补数当日不再执行（重启不再变成写库入口）。"""
+    make, clock = scheduler
+    clock["now"] = datetime(2026, 11, 24, 16, 31)
+    sched = make(daily_at="16:30")
+    sched.note_process_start()
+
+    assert sched.maybe_run() is None
+    assert _FakeTQ.calls == []
+    assert cas.read_sync_state() == {}
+
+
+def test_started_before_daily_at_runs_when_time_crosses(scheduler):
+    make, clock = scheduler
+    clock["now"] = datetime(2026, 11, 24, 16, 0)
+    sched = make(daily_at="16:30")
+    sched.note_process_start()
+    assert sched.maybe_run() is None  # 未到点
+
+    _FakeTQ.table = {"600211.SH": _frame([
+        {"Date": "2026-06-11", "Type": "1", "Bonus": 2.5,
+         "AllotPrice": 0, "ShareBonus": 0, "Allotment": 0},
+    ])}
+    clock["now"] = datetime(2026, 11, 24, 16, 31)
+    result = sched.maybe_run()
+
+    assert result["status"] == "success"
+    assert _FakeTQ.calls == ["000001.SZ", "300286.SZ", "600211.SH"]
+    state = cas.read_sync_state()
+    assert state["trigger"] == "scheduled"
+    assert state["duration_seconds"] is not None
+
+
+def test_failed_today_still_retries_after_restart(scheduler):
+    make, clock = scheduler
+    cas.record_sync_state(
+        "scheduled", "failed", result={"requested": 1, "failed": ["600211.SH"]},
+        now=datetime(2026, 11, 24, 16, 20))
+    clock["now"] = datetime(2026, 11, 24, 16, 40)
+    sched = make(daily_at="16:30")
+    sched.note_process_start()
+
+    _FakeTQ.table = {"600211.SH": _frame([
+        {"Date": "2026-09-15", "Type": "1", "Bonus": 11.46,
+         "AllotPrice": 0, "ShareBonus": 0, "Allotment": 0},
+    ])}
+    result = sched.maybe_run()
+
+    assert result["status"] == "success"
+    assert "600211.SH" in _FakeTQ.calls
+
+
+def test_startup_backfill_disabled_by_default(scheduler):
+    make, clock = scheduler
+    clock["now"] = datetime(2026, 11, 24, 16, 35)
+    assert make().run_startup_backfill() is None
+    assert _FakeTQ.calls == []
+    assert cas.read_sync_state() == {}
+
+
+def test_startup_backfill_skips_trading_blackout(scheduler):
+    make, clock = scheduler
+    clock["now"] = datetime(2026, 11, 24, 10, 0)  # 交易时段 + 交易日
+    result = make(on_startup=True, startup_delay_minutes=0).run_startup_backfill()
+
+    assert result["reason"] == "trading_blackout"
+    assert _FakeTQ.calls == []
+    assert cas.read_sync_state() == {}
+
+
+def test_startup_backfill_only_missing_and_leaves_audit(scheduler):
+    make, clock = scheduler
+    _mark("000001.SZ", "covered")
+    _mark("300286.SZ", "no_events")
+    _FakeTQ.table = {"600211.SH": _frame([
+        {"Date": "2026-09-15", "Type": "1", "Bonus": 11.46,
+         "AllotPrice": 0, "ShareBonus": 0, "Allotment": 0},
+    ])}
+    clock["now"] = datetime(2026, 11, 24, 16, 35)
+
+    result = make(on_startup=True, startup_delay_minutes=0,
+                  startup_throttle_ms=0).run_startup_backfill()
+
+    assert result["status"] == "success"
+    assert _FakeTQ.calls == ["600211.SH"]
+    state = cas.read_sync_state()
+    assert state["trigger"] == "startup"
+    assert state["result"]["added"] == 1
+    assert state["duration_seconds"] is not None
+    history = cas.read_sync_history()
+    assert history and history[0]["trigger"] == "startup"
+    assert history[0]["duration_seconds"] is not None
+
+
+def test_startup_backfill_yields_when_sync_running(scheduler):
+    make, clock = scheduler
+    clock["now"] = datetime(2026, 11, 24, 16, 35)
+    assert cas.try_acquire_sync("other") is True
+    try:
+        result = make(on_startup=True, startup_delay_minutes=0).run_startup_backfill()
+    finally:
+        cas.release_sync()
+
+    assert result["reason"] == "busy"
+    assert _FakeTQ.calls == []
+

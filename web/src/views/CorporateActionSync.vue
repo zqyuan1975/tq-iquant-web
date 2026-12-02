@@ -49,6 +49,44 @@ interface SyncState {
     rights: number
   }
   message?: string
+  reason?: string | null
+  duration_seconds?: number | null
+}
+
+/** 启动只读核对：只统计缺口/新鲜度，不写业务表 */
+interface StartupCheck {
+  checked_at?: string
+  status?: string
+  scope?: { codes: number; pools: number; holdings: number }
+  gap?: {
+    missing: number
+    never_synced: number
+    stale: number
+    failed_last_run: number
+  }
+  pending?: { codes: number }
+  freshness?: {
+    scope: number
+    entries: number
+    fresh: number
+    last_checked_at: string | null
+    last_sync_at: string | null
+    last_success_date: string | null
+  }
+  error?: string | null
+}
+
+/** 写入审计（启动/定时/手工） */
+interface SyncHistoryItem {
+  at: string
+  trigger: string
+  status: string
+  requested?: number
+  added?: number
+  updated?: number
+  failed?: number
+  duration_seconds?: number | null
+  reason?: string | null
 }
 
 /** 覆盖边界：上游能给什么、库里到哪、还有多少票待刷新（后端只读统计） */
@@ -88,9 +126,14 @@ interface CoverageResp {
   totals: CoverageTotals
   boundary?: CoverageBoundary | null
   last_sync: SyncState
+  startup_check?: StartupCheck | null
+  history?: SyncHistoryItem[]
   scheduler: {
     enabled: boolean
     daily_at: string
+    on_startup?: boolean
+    startup_delay_minutes?: number
+    startup_throttle_ms?: number
     p2_allowed: boolean | null
     next_p2_open_at: string | null
   }
@@ -108,6 +151,7 @@ const lastResult = ref<SyncResult | null>(null)
 
 const scopeOptions = computed(() => coverage.value?.pools ?? [])
 const boundary = computed(() => coverage.value?.boundary ?? null)
+const startupCheck = computed(() => coverage.value?.startup_check ?? null)
 
 const EVENT_TYPE_TEXT: Record<string, string> = {
   dividend: '现金分红',
@@ -134,10 +178,16 @@ function statusBadge(status?: string): string {
 }
 
 function triggerText(trigger?: string): string {
+  if (trigger === 'startup') return '启动补数'
   if (trigger === 'scheduled') return '定时'
   if (trigger === 'manual') return '手工'
   if (trigger === 'cli') return '命令行'
   return trigger || '—'
+}
+
+function fmtDuration(raw?: number | null): string {
+  if (raw === null || raw === undefined) return '—'
+  return `${Number(raw).toFixed(1)}s`
 }
 
 async function loadCoverage() {
@@ -308,6 +358,37 @@ async function doBatch() {
             <div>取数窗口：{{ boundary.sync.window_note }}</div>
             <div class="ca-dim">最近核对：{{ fmtTime(boundary.sync.last_checked_at) }}</div>
           </div>
+          <div class="ca-boundary-item" data-test="ca-startup-check">
+            <div class="ca-boundary-label">启动只读核对（不写库）</div>
+            <div v-if="!startupCheck" class="ca-dim">本次启动暂无核对记录</div>
+            <template v-else>
+              <div>
+                核对时间 {{ fmtTime(startupCheck.checked_at) }} ·
+                <span class="badge" :class="startupCheck.status === 'ok' ? 'badge-green' : 'badge-red'">
+                  {{ startupCheck.status === 'ok' ? '完成' : '失败' }}
+                </span>
+              </div>
+              <template v-if="startupCheck.status === 'ok'">
+                <div>
+                  范围 {{ startupCheck.scope?.codes ?? '—' }} 只 · 本次核对缺口
+                  <b :class="{ 'ca-warn': (startupCheck.gap?.missing ?? 0) > 0 }">
+                    {{ startupCheck.gap?.missing ?? '—' }}
+                  </b>
+                </div>
+                <div class="ca-dim">
+                  从未同步 {{ startupCheck.gap?.never_synced ?? '—' }} ·
+                  已过期 {{ startupCheck.gap?.stale ?? '—' }} ·
+                  上次失败 {{ startupCheck.gap?.failed_last_run ?? '—' }}
+                </div>
+                <div class="ca-dim">
+                  上次同步 {{ fmtTime(startupCheck.freshness?.last_sync_at) }} ·
+                  最近成功日 {{ startupCheck.freshness?.last_success_date || '—' }} ·
+                  新鲜 {{ startupCheck.freshness?.fresh ?? '—' }}/{{ startupCheck.freshness?.scope ?? '—' }}
+                </div>
+              </template>
+              <div v-else class="ca-warn">{{ startupCheck.error || '核对失败' }}</div>
+            </template>
+          </div>
         </div>
         <div v-if="boundary.events?.by_year?.length" class="ca-years">
           <span class="ca-dim">按年条数</span>
@@ -468,6 +549,10 @@ async function doBatch() {
       <div class="ca-scheduler" v-if="coverage">
         自动同步：{{ coverage.scheduler.enabled ? '已启用' : '已关闭' }}
         · 交易日 {{ coverage.scheduler.daily_at }} 后
+        · 启动补数
+        {{ coverage.scheduler.on_startup
+          ? `开启（延迟 ${coverage.scheduler.startup_delay_minutes ?? 0} 分钟）`
+          : '关闭（启动只读核对）' }}
         · TQ 闸 P2
         {{ coverage.scheduler.p2_allowed === true ? '放行中' : coverage.scheduler.p2_allowed === false ? '未放行' : '状态未知' }}
         <template v-if="coverage.scheduler.next_p2_open_at">
@@ -523,6 +608,17 @@ async function doBatch() {
           · updated {{ lastResult.updated }} · failed {{ lastResult.failed.length }}
         </div>
       </template>
+      <div v-if="coverage?.history?.length" class="ca-history" data-test="ca-history">
+        <div class="ca-dim" style="margin:10px 0 4px">写入审计（最近 {{ coverage.history.length }} 次，启动/定时/手工）</div>
+        <div v-for="(h, i) in coverage.history" :key="`${h.at}-${h.trigger}-${i}`" class="ca-history-row">
+          <span>{{ fmtTime(h.at) }}</span>
+          <span>{{ triggerText(h.trigger) }}</span>
+          <span class="badge" :class="statusBadge(h.status)">{{ h.status }}</span>
+          <span>新增 {{ h.added ?? 0 }} · 更新 {{ h.updated ?? 0 }} · 失败 {{ h.failed ?? 0 }}</span>
+          <span class="ca-dim">耗时 {{ fmtDuration(h.duration_seconds) }}</span>
+          <span v-if="h.reason" class="ca-warn">{{ h.reason }}</span>
+        </div>
+      </div>
       <p class="form-hint" style="margin:8px 0 0">
         requested = 本次实际打 TQ 的票数（只补缺失时已过滤）；covered / no_events = 取到事件 /
         取数成功但无事件；added / updated = 新增 / 变更的事件行数；rights = 其中的配股行数（只标记不接入账）。
@@ -650,5 +746,19 @@ async function doBatch() {
   font-size: 12px;
   color: var(--red);
   word-break: break-all;
+}
+.ca-history {
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+}
+.ca-history-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  font-size: 12px;
+  color: var(--ink-soft);
+  padding: 3px 0;
 }
 </style>

@@ -346,6 +346,19 @@ corporate_action_audit:
   match_tolerance_days: 5
   max_codes: 0
 
+# 公司行为自动同步（TQ get_divid_factors → corporate_actions）
+# 启动只做只读核对（统计缺口/新鲜度，不写库）；真正补数在交易日 daily_at
+# （16:30，收盘后上游数据已落地）定时执行，非交易日不跑。
+corporate_action_sync:
+  enabled: true
+  daily_at: '16:30'
+  retry_cooldown_minutes: 30
+  # 启动补数（默认关闭）：开启后延迟 startup_delay_minutes 再只补缺口，
+  # 逐票限速 startup_throttle_ms，交易时段 09:15–15:05 禁止写库。
+  on_startup: false
+  startup_delay_minutes: 5
+  startup_throttle_ms: 200
+
 # 资金池：enabled / cash_outlet_enabled 与源码一致为 true；
 # pairing_enabled / loan_model_enabled 源码本为 false（配对与贷款模型未上线），
 # 不得为了「全开」把它们打开。

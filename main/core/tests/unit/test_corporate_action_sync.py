@@ -266,3 +266,86 @@ def test_coverage_boundary_reports_db_range_and_sync_freshness(db_session):
     assert boundary["sync"]["scope"] == 2
     assert boundary["sync"]["never_synced"] == 1
     assert boundary["sync"]["window_note"].startswith("全历史")
+
+
+# ---------------------------------------------------------------- 启动只读核对
+
+class _NoWriteSession:
+    """只读守卫：任何写库动作直接失败，用于证明启动核对零业务写库。"""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def __getattr__(self, name):
+        if name in ("add", "add_all", "commit", "flush", "delete", "merge"):
+            raise AssertionError("启动只读核对不得写库：%s" % name)
+        return getattr(self._inner, name)
+
+
+def test_startup_readonly_check_records_gap_without_writes(db_session, monkeypatch,
+                                                           tmp_path):
+    monkeypatch.setattr(cas, "sync_state_path", lambda: tmp_path / "state.json")
+    db_session.add(StockPool(id=1, code="TQCS", name="成长精选"))
+    db_session.add_all([
+        StockPoolStock(pool_id=1, stock_code="000001.SZ"),
+        StockPoolStock(pool_id=1, stock_code="600211.SH"),
+    ])
+    db_session.commit()
+    cas._mark_coverage("000001.SZ", "covered")
+
+    result = cas.startup_readonly_check(
+        session_factory=lambda: _NoWriteSession(db_session),
+        now=datetime(2026, 12, 2, 16, 31))
+
+    assert result["status"] == "ok"
+    assert result["scope"]["codes"] == 2
+    assert result["gap"]["missing"] == 1
+    assert result["pending"]["codes"] == 1
+    assert result["freshness"]["last_sync_at"] is None
+    saved = cas.read_startup_check()
+    assert saved["checked_at"] == "2026-12-02T16:31:00"
+    assert saved["status"] == "ok"
+
+
+def test_startup_readonly_check_never_blocks_startup(db_session, monkeypatch,
+                                                     tmp_path):
+    monkeypatch.setattr(cas, "sync_state_path", lambda: tmp_path / "state.json")
+
+    def _boom():
+        raise RuntimeError("db down")
+
+    result = cas.startup_readonly_check(session_factory=_boom,
+                                        now=datetime(2026, 12, 2, 16, 31))
+
+    assert result["status"] == "failed"
+    assert "db down" in result["error"]
+    assert cas.read_startup_check()["status"] == "failed"
+
+
+def test_sync_lock_is_exclusive_and_releases(monkeypatch, tmp_path):
+    monkeypatch.setattr(cas, "sync_state_path", lambda: tmp_path / "state.json")
+
+    assert cas.try_acquire_sync("t1") is True
+    try:
+        assert cas.try_acquire_sync("t2") is False
+    finally:
+        cas.release_sync()
+    assert cas.try_acquire_sync("t3") is True
+    cas.release_sync()
+
+
+def test_trading_blackout_window(monkeypatch):
+    monkeypatch.setattr("core.tq.gate.is_trading_day", lambda d: True)
+    assert cas.in_trading_blackout(datetime(2026, 11, 24, 9, 15)) is True
+    assert cas.in_trading_blackout(datetime(2026, 11, 24, 15, 5)) is True
+    assert cas.in_trading_blackout(datetime(2026, 11, 24, 15, 6)) is False
+    assert cas.in_trading_blackout(datetime(2026, 11, 24, 9, 14)) is False
+    monkeypatch.setattr("core.tq.gate.is_trading_day", lambda d: False)
+    assert cas.in_trading_blackout(datetime(2026, 11, 24, 10, 0)) is False
+

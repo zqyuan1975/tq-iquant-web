@@ -7,6 +7,7 @@ HTTP 语义对齐但 HTTP 仍 200，与全仓其它路由一致）。
 （返回 ``data.errors[]`` 带行号与原因，整批回滚）。
 """
 from datetime import date
+import time
 from typing import List, Optional
 
 from fastapi import APIRouter, Depends
@@ -143,9 +144,10 @@ def sync_from_tdx(req: SyncReq, db: Session = Depends(get_db)):
     if not codes:
         return err(400, "回填范围为空：请显式传 codes 或先导入股票池")
 
-    if not try_acquire_sync():
+    if not try_acquire_sync("manual"):
         return err(409, "公司行为同步正在进行中，请稍后刷新结果")
 
+    started = time.monotonic()
     try:
         with tdx_priority(P2):
             result = sync_corporate_actions(db, codes, start=req.start, end=req.end)
@@ -156,7 +158,10 @@ def sync_from_tdx(req: SyncReq, db: Session = Depends(get_db)):
     record_sync_state(
         "manual", "failed" if result["failed"] else "success",
         result=result, scope=scope_view,
-        message="only_missing" if req.only_missing else None)
+        message="only_missing" if req.only_missing else None,
+        duration_seconds=time.monotonic() - started,
+        reason=("failed_codes=%d" % len(result["failed"])
+                if result["failed"] else None))
     if scope_view is not None:
         result["scope"] = scope_view
     elif missing_filtered is not None:

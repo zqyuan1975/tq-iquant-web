@@ -694,6 +694,19 @@ def _defaults() -> dict:
             "match_tolerance_days": 5,
             "max_codes": 0,
         },
+        # 公司行为自动同步（core/services/corporate_action_sync.py）。
+        # 启动只做只读核对、不写库；真正补数在交易日 daily_at（默认 16:30，
+        # 收盘后上游数据已落地）定时执行，非交易日不跑。on_startup 默认关闭：
+        # 开启后延迟 startup_delay_minutes 再只补缺口，逐票限速
+        # startup_throttle_ms，交易时段 09:15–15:05 禁止写库。
+        "corporate_action_sync": {
+            "enabled": True,
+            "daily_at": "16:30",
+            "retry_cooldown_minutes": 30,
+            "on_startup": False,
+            "startup_delay_minutes": 5,
+            "startup_throttle_ms": 200,
+        },
         # 资金池（docs/plans/0019 / 0020 / 0021）：四个开关默认全关。
         # 关闭时额度推导器不计算、不落库、不影响任何既有回测/实盘结果；
         # A 阶段只提供纯计算（A4 的只读接口与 UI 另行接入）。

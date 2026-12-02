@@ -24,6 +24,7 @@ import json
 import logging
 import os
 import threading
+import time
 from datetime import date, datetime, timedelta
 from decimal import Decimal, InvalidOperation
 from pathlib import Path
@@ -138,8 +139,12 @@ def _upsert(db: Session, fields: dict) -> str:
 
 
 def sync_corporate_actions(db: Session, codes: Iterable[str],
-                           start: str = "", end: str = "") -> dict:
+                           start: str = "", end: str = "",
+                           throttle_ms: int = 0) -> dict:
     """批量回填公司行为（只读 TQ、写 ``corporate_actions``）。
+
+    ``throttle_ms`` > 0 时逐票之间休眠（启动补数用，限制对 TQ 的瞬时压力）；
+    定时/手工补数保持 0，行为与接入前一致。
 
     返回::
 
@@ -157,6 +162,7 @@ def sync_corporate_actions(db: Session, codes: Iterable[str],
     failed: List[str] = []
     no_events: List[str] = []
     added = updated = rights = 0
+    gap_ms = max(int(throttle_ms or 0), 0)
 
     for raw_code in codes or []:
         code = str(raw_code or "").strip()
@@ -231,6 +237,8 @@ def sync_corporate_actions(db: Session, codes: Iterable[str],
         _mark_coverage(code, "covered" if wrote else "no_events", window=(start, end))
         if not wrote:
             no_events.append(code)
+        if gap_ms:
+            time.sleep(gap_ms / 1000.0)
 
     return {"requested": requested, "covered": covered, "failed": failed,
             "no_events": no_events, "added": added, "updated": updated,
@@ -572,26 +580,260 @@ def resolve_backfill_codes(db: Session, pool_ids: Iterable[int] = (1,)) -> dict:
             "pool_ids": sorted(pools)}
 
 
-# ---------------------------------------------------------------- 同步状态
+# ---------------------------------------------------------------- 启动只读核对
+# 2026-12-02：后端重启不再隐式触发全量补数写库。启动只做零 TQ、零业务写库的
+# 缺口统计（写日志 + 独立状态文件，供页面展示）；真正的补数在交易日 daily_at
+# （默认 16:30）定时执行，或由默认关闭的 on_startup 开关延迟补缺口。
+
+#: 启动核对结果（只读状态，不是业务数据表）
+STARTUP_CHECK_FILE_NAME = "corporate_actions_startup_check.json"
+#: 写入审计（最近若干次触发：启动/定时/手工）
+HISTORY_FILE_NAME = "corporate_actions_sync_history.json"
+#: 跨进程同步互斥（进程内还有 SYNC_LOCK；两个后端实例并发启动时靠它让路）
+LOCK_FILE_NAME = "corporate_actions_sync.lock"
+LOCK_STALE_SECONDS = 3600
+HISTORY_LIMIT = 100
+
+#: 交易时段禁止写库：09:15–15:05（左闭右闭，按分钟判定）
+TRADING_BLACKOUT_START_MIN = 9 * 60 + 15
+TRADING_BLACKOUT_END_MIN = 15 * 60 + 5
+
+
+def startup_check_path() -> Path:
+    return sync_state_path().parent / STARTUP_CHECK_FILE_NAME
+
+
+def history_path() -> Path:
+    return sync_state_path().parent / HISTORY_FILE_NAME
+
+
+def _sync_lock_path() -> Path:
+    return sync_state_path().parent / LOCK_FILE_NAME
+
+
+def _write_json_atomic(target: Path, data) -> None:
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_name(target.name + ".tmp")
+    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=1, sort_keys=True),
+                   encoding="utf-8")
+    os.replace(tmp, target)
+
+
+def read_startup_check(path: Optional[Path] = None) -> dict:
+    target = Path(path) if path else startup_check_path()
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def read_sync_history(path: Optional[Path] = None, limit: Optional[int] = None) -> list:
+    """读取写入审计（最新在前）。坏文件按空处理，不影响同步与页面。"""
+    target = Path(path) if path else history_path()
+    try:
+        data = json.loads(target.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return []
+    items = data if isinstance(data, list) else []
+    items = [x for x in items if isinstance(x, dict)]
+    if limit is not None:
+        items = items[-max(int(limit), 0):]
+    return list(reversed(items))
+
+
+def append_sync_history(entry: dict, path: Optional[Path] = None) -> None:
+    """追加一条写入审计（保留最近 HISTORY_LIMIT 条）；失败只告警。"""
+    target = Path(path) if path else history_path()
+    try:
+        try:
+            data = json.loads(target.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            data = []
+        items = data if isinstance(data, list) else []
+        items.append(dict(entry))
+        _write_json_atomic(target, items[-HISTORY_LIMIT:])
+    except OSError:
+        logger.warning("公司行为同步审计写入失败（忽略，不影响同步结果）",
+                       exc_info=True)
+
+
+def in_trading_blackout(now: Optional[datetime] = None) -> bool:
+    """当前是否处于「交易时段禁止写库」窗口（09:15–15:05 且为交易日）。
+
+    非交易日没有实盘交易，允许补数；交易日判定失败时按交易时段处理（保守）。
+    """
+    now = now or datetime.now()
+    cur = now.hour * 60 + now.minute
+    if not (TRADING_BLACKOUT_START_MIN <= cur <= TRADING_BLACKOUT_END_MIN):
+        return False
+    try:
+        from core.tq.gate import is_trading_day
+        return bool(is_trading_day(now.date()))
+    except Exception:  # noqa: BLE001 — 判定不了就不写，避免打扰实盘
+        logger.warning("交易日判定失败，按交易时段处理（禁止写库）", exc_info=True)
+        return True
+
+
+def startup_readonly_check(session_factory=None,
+                           now: Optional[datetime] = None) -> dict:
+    """启动只读核对：统计缺口 / 新鲜度，零 TQ 调用、零业务写库。
+
+    只读 ``corporate_actions`` / 覆盖清单，结果写 ``corporate_actions_startup_check.json``
+    并打一条 INFO 日志；失败也只写状态文件，绝不阻断启动。
+    """
+    now = now or datetime.now()
+    factory = session_factory
+    if factory is None:
+        from core.db import SessionLocal
+        factory = SessionLocal
+    payload: dict
+    try:
+        with factory() as db:
+            scope = resolve_backfill_codes(db, pool_ids=all_pool_ids(db))
+            missing = missing_coverage_codes(db, scope["codes"])
+            boundary = coverage_boundary(db, scope["codes"])
+        last_sync = read_sync_state()
+        sync_view = (boundary or {}).get("sync") or {}
+        failed_last = (last_sync.get("result") or {}).get("failed") or []
+        payload = {
+            "checked_at": now.isoformat(timespec="seconds"),
+            "status": "ok",
+            "scope": {
+                "codes": len(scope["codes"]),
+                "pools": len(scope["pool_ids"]),
+                "holdings": len(scope["holdings"]),
+            },
+            "gap": {
+                "missing": len(missing),
+                "never_synced": int(sync_view.get("never_synced") or 0),
+                "stale": int(sync_view.get("stale") or 0),
+                "failed_last_run": len(failed_last),
+            },
+            "pending": {"codes": len(missing)},
+            "freshness": {
+                "scope": int(sync_view.get("scope") or 0),
+                "entries": int(sync_view.get("entries") or 0),
+                "fresh": int(sync_view.get("fresh") or 0),
+                "last_checked_at": sync_view.get("last_checked_at"),
+                "last_sync_at": last_sync.get("last_run_at"),
+                "last_success_date": last_sync.get("last_success_date"),
+            },
+            "error": None,
+        }
+        logger.info(
+            "公司行为启动只读核对：范围 %d 只（池 %d / 持仓 %d），未核对 %d "
+            "（从未同步 %d / 过期 %d / 上次失败 %d），上次同步 %s，最近核对 %s；"
+            "本次不写库",
+            payload["scope"]["codes"], payload["scope"]["pools"],
+            payload["scope"]["holdings"], payload["gap"]["missing"],
+            payload["gap"]["never_synced"], payload["gap"]["stale"],
+            payload["gap"]["failed_last_run"],
+            payload["freshness"]["last_sync_at"] or "—",
+            payload["freshness"]["last_checked_at"] or "—")
+    except Exception as exc:  # noqa: BLE001 — 核对失败不得阻断启动
+        payload = {
+            "checked_at": now.isoformat(timespec="seconds"),
+            "status": "failed",
+            "error": str(exc),
+        }
+        logger.warning("公司行为启动只读核对失败（不影响启动）：%s", exc, exc_info=True)
+    try:
+        _write_json_atomic(startup_check_path(), payload)
+    except OSError:
+        logger.warning("公司行为启动核对状态写入失败（忽略）", exc_info=True)
+    return payload
+
+
+# ---------------------------------------------------------------- 同步状态与互斥
 # 定时/手工/CLI 共用一份「最近一次同步」状态，供运维页展示与跨重启当日判重。
 # 与覆盖清单同目录、同样纯 JSON 原子写：不新增表/迁移，避免多进程写库风险。
 STATE_FILE_NAME = "corporate_actions_sync_state.json"
 DEFAULT_SYNC_ENABLED = True
-DEFAULT_SYNC_DAILY_AT = "15:20"
+DEFAULT_SYNC_DAILY_AT = "16:30"
 DEFAULT_SYNC_RETRY_MINUTES = 30
+#: 启动补数（默认关闭）：开启后延迟若干分钟，只补缺口；交易时段禁止写库。
+DEFAULT_SYNC_ON_STARTUP = False
+DEFAULT_STARTUP_DELAY_MINUTES = 5
+DEFAULT_STARTUP_THROTTLE_MS = 200
 #: 被 TQ 闸（P0/交易窗口）拒绝时的短退避：不记失败，几分钟后自动再试。
 GATE_RETRY_MINUTES = 5
 
-#: 进程内同步互斥：定时与手工同时触发时后来者直接让路（不排队、不重复打 TQ）。
+#: 进程内同步互斥：定时/启动/手工同时触发时后来者直接让路（不排队、不重复打 TQ）。
 SYNC_LOCK = threading.Lock()
+#: 跨进程锁文件句柄与令牌（两个后端实例并发启动时只允许一个真正补数）。
+_file_lock_fd: Optional[int] = None
+_file_lock_token: Optional[str] = None
 
 
-def try_acquire_sync() -> bool:
-    """非阻塞抢同步锁；返回 False 表示已有同步在跑。"""
-    return SYNC_LOCK.acquire(blocking=False)
+def _try_file_lock(owner: str) -> bool:
+    """抢跨进程锁（O_EXCL 原子创建）；陈旧锁（>1 小时）回收一次后重试。"""
+    global _file_lock_fd, _file_lock_token
+    path = _sync_lock_path()
+    token = "%d-%d" % (os.getpid(), int(time.time() * 1000))
+    body = json.dumps({
+        "pid": os.getpid(), "token": token, "owner": owner,
+        "at": datetime.now().isoformat(timespec="seconds"),
+    }, ensure_ascii=False)
+    for attempt in range(2):
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(path), os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        except FileExistsError:
+            try:
+                age = time.time() - path.stat().st_mtime
+            except OSError:
+                age = 0
+            if age >= LOCK_STALE_SECONDS and attempt == 0:
+                logger.warning("公司行为同步锁已陈旧（%.0f 分钟），强制回收",
+                               age / 60.0)
+                try:
+                    path.unlink()
+                except OSError:
+                    pass
+                continue
+            return False
+        try:
+            os.write(fd, body.encode("utf-8"))
+        finally:
+            _file_lock_fd = fd
+        _file_lock_token = token
+        return True
+    return False
+
+
+def _release_file_lock() -> None:
+    global _file_lock_fd, _file_lock_token
+    fd, token = _file_lock_fd, _file_lock_token
+    _file_lock_fd = _file_lock_token = None
+    if fd is not None:
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+    if not token:
+        return
+    path = _sync_lock_path()
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if isinstance(data, dict) and data.get("token") == token:
+            path.unlink()
+    except (OSError, ValueError):
+        pass
+
+
+def try_acquire_sync(owner: str = "sync") -> bool:
+    """非阻塞抢同步锁（进程内 + 跨进程）；False 表示已有同步在跑。"""
+    if not SYNC_LOCK.acquire(blocking=False):
+        return False
+    if not _try_file_lock(owner):
+        SYNC_LOCK.release()
+        return False
+    return True
 
 
 def release_sync() -> None:
+    _release_file_lock()
     try:
         SYNC_LOCK.release()
     except RuntimeError:
@@ -625,11 +867,16 @@ def record_sync_state(trigger: str, status: str, result: Optional[dict] = None,
                       scope: Optional[dict] = None,
                       message: Optional[str] = None,
                       path: Optional[Path] = None,
-                      now: Optional[datetime] = None) -> dict:
-    """记录一次同步结果（失败只告警，不影响同步本身）。
+                      now: Optional[datetime] = None,
+                      duration_seconds: Optional[float] = None,
+                      reason: Optional[str] = None) -> dict:
+    """记录一次同步结果（失败只告警，不影响同步本身），并追加审计历史。
 
     ``last_success_date`` 仅在「无 failed」的成功/跳过时推进，定时调度据此
     做当日判重；部分失败留待下一轮只补失败票。
+
+    ``trigger``：startup（启动补数）/ scheduled（定时）/ manual（手工）；
+    ``duration_seconds`` 与 ``reason`` 一并落状态与历史，满足「写入动作留审计」。
     """
     now = now or datetime.now()
     prev = read_sync_state(path)
@@ -651,6 +898,9 @@ def record_sync_state(trigger: str, status: str, result: Optional[dict] = None,
         },
         "scope": scope or {},
         "message": message,
+        "reason": reason,
+        "duration_seconds": (round(float(duration_seconds), 2)
+                             if duration_seconds is not None else None),
     }
     if status in ("success", "skipped") and not failed:
         payload["last_success_date"] = now.date().isoformat()
@@ -659,6 +909,17 @@ def record_sync_state(trigger: str, status: str, result: Optional[dict] = None,
     except OSError:
         logger.warning("公司行为同步状态写入失败（忽略，不影响同步结果）",
                        exc_info=True)
+    append_sync_history({
+        "at": payload["last_run_at"],
+        "trigger": trigger,
+        "status": status,
+        "requested": payload["result"]["requested"],
+        "added": payload["result"]["added"],
+        "updated": payload["result"]["updated"],
+        "failed": len(failed),
+        "duration_seconds": payload["duration_seconds"],
+        "reason": reason or message,
+    })
     return payload
 
 
@@ -666,6 +927,9 @@ DEFAULT_SYNC_CONFIG: dict = {
     "enabled": DEFAULT_SYNC_ENABLED,
     "daily_at": DEFAULT_SYNC_DAILY_AT,
     "retry_cooldown_minutes": DEFAULT_SYNC_RETRY_MINUTES,
+    "on_startup": DEFAULT_SYNC_ON_STARTUP,
+    "startup_delay_minutes": DEFAULT_STARTUP_DELAY_MINUTES,
+    "startup_throttle_ms": DEFAULT_STARTUP_THROTTLE_MS,
 }
 
 
@@ -701,6 +965,19 @@ def sync_settings(overrides: Optional[dict] = None) -> dict:
     except (TypeError, ValueError):
         cooldown = DEFAULT_SYNC_RETRY_MINUTES
     cfg["retry_cooldown_minutes"] = cooldown if cooldown > 0 else DEFAULT_SYNC_RETRY_MINUTES
+    cfg["on_startup"] = bool(overrides.get("on_startup", DEFAULT_SYNC_ON_STARTUP))
+    try:
+        delay = int(overrides.get(
+            "startup_delay_minutes", DEFAULT_STARTUP_DELAY_MINUTES))
+    except (TypeError, ValueError):
+        delay = DEFAULT_STARTUP_DELAY_MINUTES
+    cfg["startup_delay_minutes"] = max(delay, 0)
+    try:
+        throttle = int(overrides.get(
+            "startup_throttle_ms", DEFAULT_STARTUP_THROTTLE_MS))
+    except (TypeError, ValueError):
+        throttle = DEFAULT_STARTUP_THROTTLE_MS
+    cfg["startup_throttle_ms"] = max(throttle, 0)
     return cfg
 
 
@@ -812,6 +1089,9 @@ def coverage_summary(db: Session, pool_ids: Optional[Iterable[int]] = None) -> d
         scheduler_view = {
             "enabled": bool(scheduler["enabled"]),
             "daily_at": scheduler["daily_at"],
+            "on_startup": bool(scheduler["on_startup"]),
+            "startup_delay_minutes": int(scheduler["startup_delay_minutes"]),
+            "startup_throttle_ms": int(scheduler["startup_throttle_ms"]),
             "p2_allowed": bool(policy.get("p2_allowed")),
             "next_p2_open_at": (next_open.isoformat()
                                 if hasattr(next_open, "isoformat") else None),
@@ -821,6 +1101,9 @@ def coverage_summary(db: Session, pool_ids: Optional[Iterable[int]] = None) -> d
         scheduler_view = {
             "enabled": bool(scheduler["enabled"]),
             "daily_at": scheduler["daily_at"],
+            "on_startup": bool(scheduler["on_startup"]),
+            "startup_delay_minutes": int(scheduler["startup_delay_minutes"]),
+            "startup_throttle_ms": int(scheduler["startup_throttle_ms"]),
             "p2_allowed": None,
             "next_p2_open_at": None,
         }
@@ -831,19 +1114,29 @@ def coverage_summary(db: Session, pool_ids: Optional[Iterable[int]] = None) -> d
         "totals": totals,
         "boundary": coverage_boundary(db, scope_codes),
         "last_sync": read_sync_state(),
+        "startup_check": read_startup_check(),
+        "history": read_sync_history(limit=10),
         "scheduler": scheduler_view,
         "generated_at": datetime.now().isoformat(timespec="seconds"),
     }
 
 
 class CorporateActionSyncScheduler:
-    """进程内每交易日自动补公司行为（daemon 线程，60s 轮询）。
+    """进程内每交易日定时补公司行为（daemon 线程，60s 轮询）。
 
-    只在 P2 放行窗内跑（默认 15:20，晚于收盘放行 15:15）；范围 = 全部股票池
-    ∪ 回测涉及池 ∪ 最新快照持仓，再过滤 ``missing_coverage_codes``，因此
-    「已覆盖的票跳过、只补缺失」天然幂等。单票失败已在
-    ``sync_corporate_actions`` 内记 ``failed`` 且当次不重试，下一轮自然重试；
-    被 TQ 闸拒绝按短退避等待，不突破闸门。
+    2026-12-02 起职责拆分：
+
+    * **启动**：只做只读核对（``startup_readonly_check``，由 lifespan 调用），
+      不再因「重启时已过补数时点」自动写库；启动即错过当日时点时，定时补数
+      当日不再执行（日志留痕），需要立即补可手工触发或开启 ``on_startup``。
+    * **定时**：交易日 ``daily_at``（默认 16:30，收盘后上游数据已落地）只补
+      ``missing_coverage_codes``；非交易日不跑；失败按冷却重试并留痕。
+    * **启动补数**（默认关闭）：``on_startup=true`` 时延迟
+      ``startup_delay_minutes`` 后只补缺口，逐票按 ``startup_throttle_ms``
+      限速；交易时段（09:15–15:05）禁止写库。
+
+    三种触发共用 ``try_acquire_sync``（进程内锁 + 跨进程锁文件），并发触发时
+    只有一个实例真正跑，其余让路。
     """
 
     def __init__(self, *, cfg_provider: Optional[Callable[[], dict]] = None,
@@ -862,27 +1155,70 @@ class CorporateActionSyncScheduler:
         self._interval = max(float(interval_seconds), 5.0)
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
+        self._startup_thread: Optional[threading.Thread] = None
         self._lock = threading.Lock()
         self._last_attempt_at: Optional[datetime] = None
         self._last_attempt_ok = False
         self._next_attempt_at: Optional[datetime] = None
+        self._skip_scheduled_date: Optional[date] = None
+
+    # ------------------------------------------------------------ 生命周期
+    def note_process_start(self) -> None:
+        """记录进程启动时点：启动时已过当日补数时点 → 当日定时补数不补。
+
+        唯一例外：当日已经尝试过且失败（跨重启续跑失败重试），此时允许继续
+        按冷却重试，避免「失败后一重启就整天不再补」。
+        """
+        settings = sync_settings(self._cfg())
+        started = self._now()
+        if (started.hour, started.minute) < settings["daily_at_hm"]:
+            self._skip_scheduled_date = None
+            return
+        today = started.date().isoformat()
+        state = read_sync_state()
+        attempted_today = str(state.get("last_run_at") or "").startswith(today)
+        if attempted_today and state.get("status") == "failed":
+            self._skip_scheduled_date = None
+            return
+        self._skip_scheduled_date = started.date()
+        logger.info(
+            "公司行为定时补数：启动时已过当日 %s，跳过当日定时补数"
+            "（启动只做只读核对；如需补数请手工触发或开启 "
+            "corporate_action_sync.on_startup）", settings["daily_at"])
 
     def start(self) -> None:
         with self._lock:
             if self._thread is not None and self._thread.is_alive():
                 return
             self._stop.clear()
+            self.note_process_start()
             self._thread = threading.Thread(
                 target=self._loop, name="corporate-action-sync-scheduler",
                 daemon=True)
             self._thread.start()
+            settings = sync_settings(self._cfg())
+            if settings["on_startup"]:
+                self._startup_thread = threading.Thread(
+                    target=self._startup_backfill_loop,
+                    name="corporate-action-startup-backfill", daemon=True)
+                self._startup_thread.start()
+                logger.info(
+                    "公司行为启动补数已排队：启动后 %d 分钟执行（只补缺口，"
+                    "逐票限速 %d ms，交易时段 09:15–15:05 不写库）",
+                    settings["startup_delay_minutes"],
+                    settings["startup_throttle_ms"])
+            else:
+                logger.info(
+                    "公司行为启动补数关闭（corporate_action_sync.on_startup=false）："
+                    "启动只做只读核对，不写库")
 
     def stop(self, timeout: float = 2.0) -> None:
         self._stop.set()
-        thread = self._thread
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=timeout)
+        for thread in (self._thread, self._startup_thread):
+            if thread is not None and thread.is_alive():
+                thread.join(timeout=timeout)
         self._thread = None
+        self._startup_thread = None
 
     def _loop(self) -> None:
         while not self._stop.is_set():
@@ -893,12 +1229,25 @@ class CorporateActionSyncScheduler:
             if self._stop.wait(self._interval):
                 break
 
+    def _startup_backfill_loop(self) -> None:
+        settings = sync_settings(self._cfg())
+        delay_s = max(int(settings["startup_delay_minutes"]), 0) * 60
+        if delay_s and self._stop.wait(delay_s):
+            return
+        try:
+            self.run_startup_backfill()
+        except Exception:  # noqa: BLE001 — 启动补数失败不得拖垮进程
+            logger.exception("公司行为启动补数异常（不影响主服务）")
+
+    # ------------------------------------------------------------ 定时补数
     def maybe_run(self) -> Optional[dict]:
         """单次检查（测试直接调用）：未启用/未到点/非交易日/已完成 → None。"""
         settings = sync_settings(self._cfg())
         if not settings["enabled"]:
             return None
         now = self._now()
+        if self._skip_scheduled_date == now.date():
+            return None
         if (now.hour, now.minute) < settings["daily_at_hm"]:
             return None
         from core.tq.gate import is_trading_day
@@ -913,6 +1262,11 @@ class CorporateActionSyncScheduler:
             return None
         if self._next_attempt_at is not None and now < self._next_attempt_at:
             return None
+        if in_trading_blackout(now):
+            self._next_attempt_at = now + timedelta(minutes=GATE_RETRY_MINUTES)
+            logger.info("公司行为定时补数：当前处于交易时段（09:15–15:05），"
+                        "禁止写库，%d 分钟后重试", GATE_RETRY_MINUTES)
+            return {"status": "deferred", "reason": "trading_blackout"}
 
         from core.tq import gate as tq_gate
 
@@ -922,7 +1276,7 @@ class CorporateActionSyncScheduler:
                         now.strftime("%Y-%m-%d %H:%M"), GATE_RETRY_MINUTES)
             return {"status": "deferred", "reason": "p2_blocked"}
 
-        if not try_acquire_sync():
+        if not try_acquire_sync("scheduled"):
             self._next_attempt_at = now + timedelta(minutes=GATE_RETRY_MINUTES)
             logger.info("公司行为同步正在进行中，本轮让路，%d 分钟后重试",
                         GATE_RETRY_MINUTES)
@@ -930,20 +1284,17 @@ class CorporateActionSyncScheduler:
 
         from core.tq.gate import P2, TdxTaskBlocked, tdx_priority
 
+        started_mono = time.monotonic()
         try:
             with self._session_factory() as db:
                 scope = resolve_backfill_codes(db, pool_ids=all_pool_ids(db))
                 missing = missing_coverage_codes(db, scope["codes"])
-                scope_view = {
-                    "pool_ids": scope["pool_ids"],
-                    "pool_counts": {str(k): len(v)
-                                    for k, v in scope["by_pool"].items()},
-                    "holdings": len(scope["holdings"]),
-                    "missing": len(missing),
-                }
+                scope_view = _scope_view(scope, len(missing))
                 if not missing:
-                    record_sync_state("scheduled", "skipped", scope=scope_view,
-                                      message="无缺失代码", now=now)
+                    record_sync_state(
+                        "scheduled", "skipped", scope=scope_view,
+                        message="无缺失代码", now=now,
+                        duration_seconds=time.monotonic() - started_mono)
                     self._last_attempt_at = now
                     self._last_attempt_ok = True
                     return {"status": "skipped", "missing": 0}
@@ -959,8 +1310,11 @@ class CorporateActionSyncScheduler:
                                 "%d 分钟后重试", GATE_RETRY_MINUTES)
                     return {"status": "deferred", "reason": "gate_blocked"}
                 status = "failed" if result["failed"] else "success"
-                record_sync_state("scheduled", status, result=result,
-                                  scope=scope_view, now=now)
+                record_sync_state(
+                    "scheduled", status, result=result, scope=scope_view,
+                    now=now, duration_seconds=time.monotonic() - started_mono,
+                    reason=("failed_codes=%d" % len(result["failed"])
+                            if result["failed"] else None))
                 self._last_attempt_at = now
                 self._last_attempt_ok = status == "success"
                 if status == "failed":
@@ -973,6 +1327,78 @@ class CorporateActionSyncScheduler:
                 return dict(result, status=status)
         finally:
             release_sync()
+
+    # ------------------------------------------------------------ 启动补数
+    def run_startup_backfill(self) -> Optional[dict]:
+        """开关开启时的启动补数：只补缺口、限速、交易时段不写库。
+
+        与定时/手工共用同一把锁；抢不到锁直接让路（不排队）。
+        """
+        settings = sync_settings(self._cfg())
+        if not settings["enabled"] or not settings["on_startup"]:
+            return None
+        now = self._now()
+        if in_trading_blackout(now):
+            logger.info("公司行为启动补数：当前处于交易时段（09:15–15:05），"
+                        "本轮不写库，由交易日 %s 定时补数接管",
+                        settings["daily_at"])
+            return {"status": "skipped", "reason": "trading_blackout"}
+        if not try_acquire_sync("startup"):
+            logger.info("公司行为启动补数：已有同步在跑，本轮让路")
+            return {"status": "skipped", "reason": "busy"}
+
+        from core.tq.gate import P2, TdxTaskBlocked, tdx_priority
+
+        started_mono = time.monotonic()
+        try:
+            with self._session_factory() as db:
+                scope = resolve_backfill_codes(db, pool_ids=all_pool_ids(db))
+                missing = missing_coverage_codes(db, scope["codes"])
+                scope_view = _scope_view(scope, len(missing))
+                if not missing:
+                    record_sync_state(
+                        "startup", "skipped", scope=scope_view,
+                        message="无缺失代码", now=now,
+                        duration_seconds=time.monotonic() - started_mono)
+                    logger.info("公司行为启动补数：无缺失代码，不写库")
+                    return {"status": "skipped", "missing": 0}
+                logger.info("开始公司行为启动补数：缺失 %d 只（限速 %d ms/票）",
+                            len(missing), settings["startup_throttle_ms"])
+                try:
+                    with tdx_priority(P2):
+                        result = sync_corporate_actions(
+                            db, missing,
+                            throttle_ms=settings["startup_throttle_ms"])
+                except TdxTaskBlocked:
+                    logger.info("公司行为启动补数被 TQ 闸拒绝（交易时段），"
+                                "本轮放弃；等交易日 %s 定时补数",
+                                settings["daily_at"])
+                    return {"status": "deferred", "reason": "gate_blocked"}
+                status = "failed" if result["failed"] else "success"
+                duration = time.monotonic() - started_mono
+                record_sync_state(
+                    "startup", status, result=result, scope=scope_view,
+                    now=now, duration_seconds=duration,
+                    reason=("failed_codes=%d" % len(result["failed"])
+                            if result["failed"] else None))
+                logger.info(
+                    "公司行为启动补数完成：requested=%d added=%d updated=%d "
+                    "failed=%d 耗时 %.1fs", result["requested"],
+                    result["added"], result["updated"],
+                    len(result["failed"]), duration)
+                return dict(result, status=status)
+        finally:
+            release_sync()
+
+
+def _scope_view(scope: dict, missing: int) -> dict:
+    return {
+        "pool_ids": scope["pool_ids"],
+        "pool_counts": {str(k): len(v) for k, v in scope["by_pool"].items()},
+        "holdings": len(scope["holdings"]),
+        "missing": int(missing),
+    }
+
 
 
 def _load_config() -> dict:
