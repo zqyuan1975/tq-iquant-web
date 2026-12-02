@@ -153,17 +153,33 @@ def test_make_dispatcher_uses_chan_account(monkeypatch):
     assert d.kw["account"] == "6611223344"
 
 
-def test_make_dispatcher_delegates_when_shared(monkeypatch):
+def test_make_dispatcher_shared_account_keeps_popup_switch(monkeypatch):
+    """账户与平台共用时，chan.tdx_popup.auto_send=false 仍必须生效。
+
+    不能因为回退平台账户就委托平台工厂：平台工厂读
+    ``tq_trade.auto_confirm_dialog``（默认 true），会把「人工点发送」绕过成
+    程序自动点『发送』。参数仍取同一份 tq_trade 配置，不产生漂移。
+    """
     _cfg(monkeypatch)
     from core.services import live_service
     from core.chan import chan_broker
+
+    class Recorder:
+        def __init__(self, **kw):
+            self.kw = kw
+
+    monkeypatch.setattr(live_service, "TdxTqDispatcher", Recorder)
     monkeypatch.setattr(live_service, "make_dispatcher",
-                        lambda name, mode="simulation", session_id=0:
-                        ("platform", name, mode))
+                        lambda *a, **k: pytest.fail("共用账户也不得绕过弹窗开关"))
     monkeypatch.setattr(live_service, "tq_trade_config", lambda: {
-        "account": "", "account_type": "stock", "price_mode": "my",
+        "account": "8899001234", "account_type": "stock", "price_mode": "my",
         "client_path": "", "auto_confirm_dialog": True, "confirm_timeout": 12.0})
-    assert chan_broker.make_dispatcher("tdx_tq", "live") == ("platform", "tdx", "live")
+    d = chan_broker.make_dispatcher("tdx_tq", "live")
+    assert isinstance(d, Recorder)
+    assert d.kw["account"] == "8899001234"        # 账户仍取平台配置
+    assert d.kw["manual_send"] is True            # 走弹窗填单
+    assert d.kw["auto_confirm_dialog"] is False   # auto_send=false 不被绕过
+    assert d.session_id == 0
 
 
 # ---------------- ③ 账户切换防串单 ----------------

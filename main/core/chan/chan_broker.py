@@ -634,8 +634,6 @@ def make_dispatcher(engine_key: str, mode: str = "live", session_id: int = 0):
 
     b = binding(engine_key, mode)
     name = b["channel"]
-    if b["source"] == "platform":
-        return live_service.make_dispatcher(name, mode=mode, session_id=session_id)
 
     if name == "tdx":
         dis = live_service.TdxTqDispatcher
@@ -646,17 +644,30 @@ def make_dispatcher(engine_key: str, mode: str = "live", session_id: int = 0):
         live = str(mode or "").lower() == "live"
         # 弹窗填单只作用于实盘（live）：simulation 或关闭开关时保持平台原口径
         # （auto_confirm_dialog 仍取 tq_trade 配置），绝不无声改平台行为。
+        # 注意：**即使账户与平台共用**（未配置 chan.account.tdx）也必须在这里
+        # 构造，不能直接委托平台工厂——平台工厂读的是 tq_trade.auto_confirm_dialog
+        # （默认 true），会把 chan.tdx_popup.auto_send=false 的「人工点发送」绕过，
+        # 变成程序自动点『发送』。参数仍全部取自同一份 tq_trade 配置，不产生漂移。
         if live and pcfg["enabled"]:
             manual, auto_confirm = True, bool(pcfg["auto_send"])
         else:
             manual, auto_confirm = False, bool(cfg["auto_confirm_dialog"])
-        return dis(
+        dis = dis(
             account=b["account"], account_type=b["account_type"],
             price_mode=cfg["price_mode"], client_path=cfg["client_path"],
             auto_confirm_dialog=auto_confirm,
             confirm_timeout=pcfg["confirm_timeout"],
             manual_send=manual,
         )
+        # 与平台工厂同口径：确认器观测（tdx_confirm/meta.txt）记录会话号。
+        try:
+            dis.session_id = session_id
+        except Exception:  # noqa: BLE001
+            pass
+        return dis
+
+    if b["source"] == "platform":
+        return live_service.make_dispatcher(name, mode=mode, session_id=session_id)
 
     if name == "ths":
         dis = live_service.ThsUiDispatcher

@@ -225,6 +225,48 @@ def _last_output_tail() -> str:
     return str(_LAST_CALL_OUTPUT.get("text") or "").strip()
 
 
+def _mask_account(account) -> str:
+    """下单请求留痕用的账号脱敏（只保留后 4 位）。"""
+    text = str(account or "")
+    if not text:
+        return ""
+    return "***%s" % text[-4:] if len(text) > 4 else "***"
+
+
+def _order_stock_trace(request: Dict[str, object], res=None, *,
+                       called: bool = True, error: str = "",
+                       at: Optional[datetime] = None) -> Dict[str, object]:
+    """``order_stock`` 原始返回留痕（写进 ``last_pending_detail``）。
+
+    只回答一个问题：这次是「已调用但柜台未受理」还是「根本没调用」。
+    记录调用时刻、脱敏请求摘要、返回码 / ``Value`` / ``ErrorId`` / 错误文案；
+    纯诊断字段，不参与任何业务判定，也不改变对外状态语义。
+    """
+    trace: Dict[str, object] = {
+        "called": bool(called),
+        "at": (at or now_shanghai()).isoformat(timespec="seconds"),
+        "request": dict(request or {}),
+    }
+    if not called:
+        trace.update({"return_code": None, "value": None, "message": None,
+                      "error": str(error or "")[:300]})
+        return trace
+    if isinstance(res, dict):
+        trace["return_code"] = res.get("ErrorId")
+        trace["value"] = res.get("Value")
+        trace["message"] = str(res.get("Error") or res.get("Msg") or "") or None
+        trace["raw"] = repr(res)[:500]
+    else:
+        trace["return_code"] = res
+        trace["value"] = None
+        trace["message"] = None
+        if not isinstance(res, (int, float, str, bool, type(None))):
+            trace["raw"] = repr(res)[:500]
+    if error:
+        trace["error"] = str(error)[:300]
+    return trace
+
+
 def raw_to_bars(raw: dict, period: str) -> Dict[str, list]:
     """TQ ``get_history_raw`` 原始数据 → ``{code: [bar, ...]}``（模块级复用）。
 
@@ -1730,6 +1772,32 @@ class TdxTqDispatcher(OrderDispatcher):
         direction = "buy" if order.trade_type.value == "BUY" else "sell"
         self.last_submit_state = ""
         self.last_pending_detail = {}
+        #: 信号行时间匹配基准（客户端与本进程同机同时钟，±45s 内即本次信号），
+        #: 同时作为 order_stock 调用时刻留痕。
+        sent_at = now_shanghai()
+        # order_stock 请求摘要（账号脱敏）：失败/超时分支与原始返回一起落
+        # last_pending_detail，用于区分「已调用但柜台未受理」与「根本没调用」。
+        request_price_type = self._price_type(price)
+        order_stock_request = {
+            "account": _mask_account(self._account),
+            "code": code6, "direction": direction, "volume": vol,
+            "price": price, "price_type": request_price_type, "notify": 0,
+        }
+
+        def _failure_detail(reason: str, trace: Dict[str, object],
+                            state: str = "ready",
+                            window_ready: bool = False) -> Dict[str, object]:
+            return {
+                "code": code6, "direction": direction, "volume": vol,
+                "price": price,
+                "sent_at": sent_at.isoformat(timespec="seconds"),
+                "reason": reason,
+                "window_ready": window_ready,
+                "dry_run": self._dry_run_reason,
+                "popup_state": state,
+                "order_stock": trace,
+            }
+
         # 缠论「弹窗填单」模式（2026-12-02 三态）：
         #   ready  → 窗口+CEF 就绪，正常推送；
         #   absent → 窗口不存在（客户端刚重启，窗口由本次 order_stock 触发创建），
@@ -1740,13 +1808,14 @@ class TdxTqDispatcher(OrderDispatcher):
             popup_state, why = self.popup_window_state()
             if popup_state == "hollow":
                 self.last_submit_state = "popup_unavailable"
-                self.last_pending_detail = {
-                    "code": code6, "direction": direction, "volume": vol,
-                    "price": price, "reason": why,
-                    "window_ready": False, "dry_run": self._dry_run_reason,
-                    "popup_state": popup_state,
-                }
+                self.last_pending_detail = _failure_detail(
+                    why,
+                    _order_stock_trace(order_stock_request, called=False,
+                                       error=why, at=sent_at),
+                    state=popup_state)
                 self._last_error = why
+                logger.warning("tdx order_stock 失败留痕（hollow，未调用）：%s",
+                               why)
                 raise BridgeOrderRejected(why)
         # 涨跌停前置校验已上移引擎提交链（price_limit_check_enabled 门控，
         # check_price_limit 公共方法，四通道同口径）；此处不再内联校验（防双查）。
@@ -1756,8 +1825,6 @@ class TdxTqDispatcher(OrderDispatcher):
         # 只点**新增**的确认框，不误碰客户端其它对话框）
         dialog_before = (self._snapshot_dialog_hwnds()
                          if self._auto_confirm_dialog else set())
-        #: 信号行时间匹配基准（客户端与本进程同机同时钟，±45s 内即本次信号）
-        sent_at = now_shanghai()
         # 「交易信号」待发送行基线（order_stock **之前**拍）：确认流程只点基线
         # 之后新出现的行。2026-11-05 09:51 实证：新行尚未渲染时旧逻辑按时间
         # 就近误点了 09:51:08 的历史残留行（同代码/数量/价格才没出事）。
@@ -1770,14 +1837,27 @@ class TdxTqDispatcher(OrderDispatcher):
                 stock_code=symbol,
                 order_type=order_type,
                 order_volume=vol,
-                price_type=self._price_type(price),
+                price_type=request_price_type,
                 price=price,
                 notify=0,
             )
         except TDXConnectionError as e:
+            self.last_pending_detail = _failure_detail(
+                str(e),
+                _order_stock_trace(order_stock_request, called=True,
+                                   error=str(e), at=sent_at),
+                state=popup_state)
+            logger.warning("tdx order_stock 失败留痕（连接异常）：%s", e)
             raise BridgeUnavailableError(str(e))
         except Exception as e:
-            raise BridgeOrderRejected("tdx place order error: %s" % e)
+            text = "tdx place order error: %s" % e
+            self.last_pending_detail = _failure_detail(
+                text,
+                _order_stock_trace(order_stock_request, called=True,
+                                   error=text, at=sent_at),
+                state=popup_state)
+            logger.warning("tdx order_stock 失败留痕（调用异常）：%s", text)
+            raise BridgeOrderRejected(text)
 
         if res is None or res == -1:
             # P0-3（2026-11-24）：旧逻辑只报「返回 -1」，09:15 两笔 BUY 的真实原因
@@ -1788,6 +1868,12 @@ class TdxTqDispatcher(OrderDispatcher):
             err_text = "通达信下单失败，返回 %r" % (res,)
             if tail:
                 err_text += "；客户端输出：%s" % tail
+            self.last_pending_detail = _failure_detail(
+                err_text,
+                _order_stock_trace(order_stock_request, res, error=tail,
+                                   at=sent_at),
+                state=popup_state)
+            logger.warning("tdx order_stock 失败留痕（返回 %r）：%s", res, tail or "—")
             low = tail.lower()
             if any(h in low for h in _TDX_OFFLINE_HINTS):
                 if any(h in low for h in _TDX_HANDLE_HINTS):
@@ -1800,6 +1886,13 @@ class TdxTqDispatcher(OrderDispatcher):
             if err_id not in ("", "0"):
                 text = "通达信拒单：%s" % (
                     res.get("Error") or res.get("Msg") or res)
+                self.last_pending_detail = _failure_detail(
+                    text,
+                    _order_stock_trace(order_stock_request, res, error=text,
+                                       at=sent_at),
+                    state=popup_state)
+                logger.warning("tdx order_stock 失败留痕（ErrorId=%s）：%s",
+                               err_id, text)
                 # ErrorId=9 实测为「账户句柄不存在」（2026-11-26）；句柄类故障
                 # 必须重新 connect 换句柄，不能按普通业务拒单重排。
                 if err_id == "9" or any(h in text for h in _TDX_HANDLE_HINTS):
@@ -1816,16 +1909,14 @@ class TdxTqDispatcher(OrderDispatcher):
             ready, wait_why = self._wait_popup_after_push()
             if not ready:
                 self.last_submit_state = "popup_unavailable"
-                self.last_pending_detail = {
-                    "code": code6, "direction": direction, "volume": vol,
-                    "price": price,
-                    "sent_at": sent_at.isoformat(timespec="seconds"),
-                    "reason": wait_why,
-                    "window_ready": False, "dry_run": self._dry_run_reason,
-                    "popup_state": "absent",
-                    "wait_timeout_s": _POPUP_WAIT_TIMEOUT,
-                }
+                self.last_pending_detail = _failure_detail(
+                    wait_why,
+                    _order_stock_trace(order_stock_request, res, at=sent_at),
+                    state="absent")
+                self.last_pending_detail["wait_timeout_s"] = _POPUP_WAIT_TIMEOUT
                 self._last_error = wait_why
+                logger.warning("tdx order_stock 失败留痕（已调用，等窗口超时）：%s",
+                               wait_why)
                 raise BridgeUnavailableError(wait_why)
 
         # 实盘账户 order_stock 恒返回 Value=1（待用户确认），信号落到客户端
@@ -1850,6 +1941,8 @@ class TdxTqDispatcher(OrderDispatcher):
                 "sent_at": sent_at.isoformat(timespec="seconds"),
                 "window_ready": True, "dry_run": self._dry_run_reason,
                 "popup_state": popup_state,
+                "order_stock": _order_stock_trace(order_stock_request, res,
+                                                  at=sent_at),
                 "auto_send": bool(self._auto_confirm_dialog),
                 "clicked": bool(clicked),
                 "reason": confirm_detail or ("已推送「交易信号」窗口，"

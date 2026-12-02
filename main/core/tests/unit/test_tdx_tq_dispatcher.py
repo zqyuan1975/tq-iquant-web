@@ -1730,6 +1730,11 @@ def test_place_order_absent_window_waits_until_cef(fake, no_quote):
     assert d.last_pending_detail["window_ready"] is True
     assert conf.calls >= 2
     assert ("order_stock" in [c[0] for c in fake.calls])
+    # 已受理待发送：原始返回与脱敏请求摘要必须一起留痕
+    trace = d.last_pending_detail["order_stock"]
+    assert trace["called"] is True
+    assert trace["return_code"] == "0" and trace["value"] == 1
+    assert trace["request"]["account"] == "***3456"
 
 
 def test_place_order_absent_window_wait_timeout_keeps_state(fake, no_quote,
@@ -1749,6 +1754,62 @@ def test_place_order_absent_window_wait_timeout_keeps_state(fake, no_quote,
     assert d.last_pending_detail["popup_state"] == "absent"
     assert d.last_pending_detail["wait_timeout_s"] == 0.0
     assert "等待" in d.last_pending_detail["reason"]
+    # 超时分支同样要能回答「order_stock 到底调没调、返回了什么」
+    trace = d.last_pending_detail["order_stock"]
+    assert trace["called"] is True
+    assert trace["return_code"] == "0" and trace["value"] == 1
+    assert trace["request"]["code"] == "000001"
+
+
+def test_place_order_failure_records_order_stock_trace(fake, no_quote):
+    """order_stock 返回 -1：失败分支必须带原始返回与脱敏请求摘要。"""
+    fake.order_result = -1
+    d = TdxTqDispatcher(account="123456", manual_send=True,
+                        auto_confirm_dialog=False,
+                        confirmer=_PopupConfirmer(lambda n: _popup_window()))
+    with pytest.raises(BridgeOrderRejected) as ei:
+        d.place_order(_manual_order())
+    trace = d.last_pending_detail["order_stock"]
+    assert trace["called"] is True
+    assert trace["return_code"] == -1
+    assert trace["at"]
+    assert trace["request"] == {
+        "account": "***3456", "code": "000001", "direction": "buy",
+        "volume": 100, "price": 10.5, "price_type": 0, "notify": 0}
+    # 对外状态语义不变：失败不落 pending_send（命令单保持 approved）
+    assert d.last_submit_state != "pending_send"
+    assert "-1" in str(ei.value)
+
+
+def test_place_order_error_id_records_value_and_error(fake, no_quote):
+    """order_stock 返回 ErrorId 拒单：Value/错误文案要能区分拒单原因。"""
+    fake.order_result = {"ErrorId": "7", "Value": 0, "Error": "资金不足"}
+    d = TdxTqDispatcher(account="123456", manual_send=True,
+                        auto_confirm_dialog=False,
+                        confirmer=_PopupConfirmer(lambda n: _popup_window()))
+    with pytest.raises(BridgeOrderRejected):
+        d.place_order(_manual_order())
+    trace = d.last_pending_detail["order_stock"]
+    assert trace["called"] is True
+    assert trace["return_code"] == "7"
+    assert trace["value"] == 0
+    assert trace["message"] == "资金不足"
+    assert "资金不足" in trace["raw"]
+
+
+def test_place_order_hollow_trace_marks_not_called(fake, no_quote):
+    """hollow 在调用前拒绝：留痕必须明确 called=False（根本没调 order_stock）。"""
+    d = TdxTqDispatcher(account="123456", manual_send=True,
+                        auto_confirm_dialog=False,
+                        confirmer=_PopupConfirmer(
+                            lambda n: _popup_window(has_cef=False)))
+    with pytest.raises(BridgeOrderRejected):
+        d.place_order(_manual_order())
+    trace = d.last_pending_detail["order_stock"]
+    assert trace["called"] is False
+    assert trace["return_code"] is None and trace["value"] is None
+    assert "空壳" in trace["error"]
+    assert not any(c[0] == "order_stock" for c in fake.calls)
 
 
 def test_note_exec_failure_writes_note_and_audit(monkeypatch):
