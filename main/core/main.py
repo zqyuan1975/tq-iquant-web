@@ -229,9 +229,9 @@ async def lifespan(app: FastAPI):
             logger.warning("公司行为启动只读核对异常（已忽略，不影响启动）",
                            exc_info=True)
     # 公司行为自动同步（daemon 线程，交易日 16:30 后 P2 窗内只补缺失票）：
-    # 复用覆盖清单做幂等，单票失败下一轮自然重试；被 TQ 闸拒绝只退避不突破。
-    # 启动时不回补当日已过的时点（避免「重启=一次全量写库」），如需启动补数
-    # 显式开启 corporate_action_sync.on_startup（延迟 + 限速 + 交易时段禁写）。
+    # 复用覆盖清单做幂等，单票/基础设施失败都按 retry_cooldown_minutes 冷却重试；
+    # 被 TQ 闸拒绝只退避不突破。启动只读核对不写库，也不会吞掉当日定时任务
+    # （16:30 后重启且当日未成功时，定时线程下一轮仍补跑）。
     ca_sync_scheduler = None
     if os.environ.get("TQ_CORPORATE_ACTION_SYNC_SCHEDULER_DISABLED") == "1":
         logger.info("公司行为同步调度已禁用"

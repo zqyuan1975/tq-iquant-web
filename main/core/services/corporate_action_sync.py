@@ -1157,10 +1157,11 @@ class CorporateActionSyncScheduler:
     2026-12-02 起职责拆分：
 
     * **启动**：只做只读核对（``startup_readonly_check``，由 lifespan 调用），
-      不再因「重启时已过补数时点」自动写库；启动即错过当日时点时，定时补数
-      当日不再执行（日志留痕），需要立即补可手工触发或开启 ``on_startup``。
+      不写业务表；但**不会吞掉当日定时任务**——启动晚于 ``daily_at`` 且当日
+      尚未成功时，定时线程下一轮仍补跑（只补缺失/过期票）。
     * **定时**：交易日 ``daily_at``（默认 16:30，收盘后上游数据已落地）只补
-      ``missing_coverage_codes``；非交易日不跑；失败按冷却重试并留痕。
+      ``missing_coverage_codes``；非交易日不跑；任何失败（单票失败或范围解析/
+      DB 等异常）都按 ``retry_cooldown_minutes`` 冷却重试并留痕。
     * **启动补数**（默认关闭）：``on_startup=true`` 时延迟
       ``startup_delay_minutes`` 后只补缺口，逐票按 ``startup_throttle_ms``
       限速；交易时段（09:15–15:05）禁止写库。
@@ -1190,31 +1191,29 @@ class CorporateActionSyncScheduler:
         self._last_attempt_at: Optional[datetime] = None
         self._last_attempt_ok = False
         self._next_attempt_at: Optional[datetime] = None
-        self._skip_scheduled_date: Optional[date] = None
 
     # ------------------------------------------------------------ 生命周期
     def note_process_start(self) -> None:
-        """记录进程启动时点：启动时已过当日补数时点 → 当日定时补数不补。
+        """记录进程启动时点（只留日志，**不吞**当日定时任务）。
 
-        唯一例外：当日已经尝试过且失败（跨重启续跑失败重试），此时允许继续
-        按冷却重试，避免「失败后一重启就整天不再补」。
+        2026-12-02 口径修订：启动只读核对不写库，但启动晚于 ``daily_at`` 时，
+        只要当日还没有成功记录，定时线程下一轮仍要补跑当日缺口——否则「16:30
+        后重启一次」就会把当天该做的定时任务整体吞掉，数据要等次日才补。
+        同日判重仍由 ``last_success_date`` 保证（成功过就不重复执行）。
         """
         settings = sync_settings(self._cfg())
         started = self._now()
         if (started.hour, started.minute) < settings["daily_at_hm"]:
-            self._skip_scheduled_date = None
+            logger.info("公司行为定时补数：进程在 %s 前启动，将在交易日到点执行",
+                        settings["daily_at"])
             return
-        today = started.date().isoformat()
-        state = read_sync_state()
-        attempted_today = str(state.get("last_run_at") or "").startswith(today)
-        if attempted_today and state.get("status") == "failed":
-            self._skip_scheduled_date = None
+        if read_sync_state().get("last_success_date") == started.date().isoformat():
+            logger.info("公司行为定时补数：当日（%s）已成功同步，启动后不重复执行",
+                        started.date().isoformat())
             return
-        self._skip_scheduled_date = started.date()
-        logger.info(
-            "公司行为定时补数：启动时已过当日 %s，跳过当日定时补数"
-            "（启动只做只读核对；如需补数请手工触发或开启 "
-            "corporate_action_sync.on_startup）", settings["daily_at"])
+        logger.info("公司行为定时补数：启动时已过当日 %s 且当日尚未成功，"
+                    "定时线程下一轮只补缺失/过期票（不会因重启吞掉当日任务）",
+                    settings["daily_at"])
 
     def start(self) -> None:
         with self._lock:
@@ -1276,8 +1275,6 @@ class CorporateActionSyncScheduler:
         if not settings["enabled"]:
             return None
         now = self._now()
-        if self._skip_scheduled_date == now.date():
-            return None
         if (now.hour, now.minute) < settings["daily_at_hm"]:
             return None
         from core.tq.gate import is_trading_day
@@ -1355,6 +1352,25 @@ class CorporateActionSyncScheduler:
                             result["added"], result["updated"],
                             len(result["failed"]))
                 return dict(result, status=status)
+        except Exception as exc:  # noqa: BLE001 — 基础设施类失败也必须走冷却
+            # 旧实现只有 sync_corporate_actions 内部的单票失败才写状态/冷却；
+            # 范围解析、DB 读写等异常会直接冒到 _loop，下一轮 60s 后又重撞（等于
+            # 没有冷却）。这里统一按 retry_cooldown_minutes 退避并留失败状态。
+            self._next_attempt_at = now + timedelta(
+                minutes=settings["retry_cooldown_minutes"])
+            self._last_attempt_at = now
+            self._last_attempt_ok = False
+            logger.exception("公司行为定时补数异常，%d 分钟后重试：%s",
+                             settings["retry_cooldown_minutes"], exc)
+            try:
+                record_sync_state(
+                    "scheduled", "failed", message=str(exc), now=now,
+                    duration_seconds=time.monotonic() - started_mono,
+                    reason="exception")
+            except Exception:  # noqa: BLE001 — 留痕失败不得再抛
+                logger.warning("公司行为定时补数失败留痕异常（忽略）",
+                               exc_info=True)
+            return {"status": "failed", "reason": str(exc)}
         finally:
             release_sync()
 

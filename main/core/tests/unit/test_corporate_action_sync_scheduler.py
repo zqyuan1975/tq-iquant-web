@@ -179,16 +179,26 @@ def test_failed_code_retried_after_cooldown(scheduler):
 
 # ---------------------------------------------------------------- 启动/定时拆分
 
-def test_started_after_daily_at_skips_scheduled_backfill(scheduler):
-    """启动时已过当日补数时点 → 定时补数当日不再执行（重启不再变成写库入口）。"""
+def test_started_after_daily_at_still_runs_when_today_not_done(scheduler):
+    """启动时已过当日补数时点、但当日尚未成功 → 定时线程仍补跑（不吞当日任务）。"""
     make, clock = scheduler
     clock["now"] = datetime(2026, 11, 24, 16, 31)
     sched = make(daily_at="16:30")
     sched.note_process_start()
 
-    assert sched.maybe_run() is None
-    assert _FakeTQ.calls == []
-    assert cas.read_sync_state() == {}
+    _FakeTQ.table = {"600211.SH": _frame([
+        {"Date": "2026-06-11", "Type": "1", "Bonus": 2.5,
+         "AllotPrice": 0, "ShareBonus": 0, "Allotment": 0},
+    ])}
+    result = sched.maybe_run()
+    assert result["status"] == "success"
+    assert _FakeTQ.calls == ["000001.SZ", "300286.SZ", "600211.SH"]
+    assert cas.read_sync_state()["last_success_date"] == "2026-11-24"
+
+    # 当日已成功后，再重启（新实例）也不会重复补
+    clock["now"] += timedelta(minutes=5)
+    assert make(daily_at="16:30").maybe_run() is None
+    assert _FakeTQ.calls == ["000001.SZ", "300286.SZ", "600211.SH"]
 
 
 def test_started_before_daily_at_runs_when_time_crosses(scheduler):
@@ -229,6 +239,37 @@ def test_failed_today_still_retries_after_restart(scheduler):
 
     assert result["status"] == "success"
     assert "600211.SH" in _FakeTQ.calls
+
+
+def test_unexpected_error_also_backs_off_with_cooldown(scheduler, monkeypatch):
+    """范围解析/DB 等基础设施异常同样要按 retry_cooldown_minutes 退避。
+
+    旧实现这类异常直接冒到 _loop，下一轮 60s 又重撞（等于没有冷却）。
+    """
+    make, clock = scheduler
+    sched = make()
+    calls = {"n": 0}
+
+    def _boom(db, pool_ids=()):
+        calls["n"] += 1
+        raise RuntimeError("db locked")
+
+    monkeypatch.setattr(cas, "resolve_backfill_codes", _boom)
+
+    result = sched.maybe_run()
+    assert result["status"] == "failed" and "db locked" in result["reason"]
+    assert calls["n"] == 1
+    assert cas.read_sync_state()["status"] == "failed"
+
+    # 冷却内（5 分钟）不再重撞
+    clock["now"] += timedelta(minutes=5)
+    assert sched.maybe_run() is None
+    assert calls["n"] == 1
+
+    # 冷却到点后才重试
+    clock["now"] += timedelta(minutes=30)
+    assert sched.maybe_run()["status"] == "failed"
+    assert calls["n"] == 2
 
 
 def test_startup_backfill_disabled_by_default(scheduler):
