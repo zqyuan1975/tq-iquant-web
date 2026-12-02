@@ -870,12 +870,14 @@ def run_min30_retry(now: Optional[datetime] = None,
         res = backfiller(day=now.date().isoformat(), retries=1) or {}
     except Exception as exc:  # noqa: BLE001 — 补数异常不能打死调度线程
         logger.exception("盘后30分钟补数异常 %s", slot)
-        res = {"ok": False, "failed_count": 0, "error": str(exc)}
+        res = {"ok": False, "failed_count": 0, "error": str(exc), "attempts": []}
     item = {"at": now.isoformat(timespec="seconds"), "slot": slot,
             "day": res.get("day"), "ok": res.get("ok"),
             "requested": res.get("requested"), "already_ready": res.get("already_ready"),
             "done": res.get("done"), "failed_count": res.get("failed_count"),
             "by_reason_count": res.get("by_reason_count") or {},
+            # 每次重试的尝试记录（批次/耗时/结果/原因），直接读、不靠推断
+            "attempts": res.get("attempts") or [],
             "error": res.get("error")}
     state.setdefault("min30_retry", []).append(item)
     if not res.get("ok"):

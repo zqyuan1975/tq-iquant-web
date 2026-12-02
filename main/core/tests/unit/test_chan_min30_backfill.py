@@ -104,6 +104,13 @@ def test_backfill_groups_failures_by_reason(env):
     assert out["by_reason_text"]["placeholder"] == "占位行（当日 8 根 OHLCV 全同）"
     assert [x["code"] for x in out["failed"]] == codes      # 完整名单，不截断
     assert out["attempts"][0]["pending"] == 5
+    # 每次尝试要带批次/耗时/原因，供调度状态直接读「取了几次、为什么没成」
+    att = out["attempts"][0]
+    assert att["batch_size"] == 10
+    assert att["elapsed_s"] >= 0.0
+    assert att["by_reason_count"] == {"no_day_bar": 1, "day_bars_lt_8": 1,
+                                      "placeholder": 1, "day_close_mismatch": 1,
+                                      "tq_not_ready": 1}
 
 
 def test_backfill_is_idempotent_when_ready(env):
@@ -138,7 +145,12 @@ def test_scheduler_min30_retry_is_idempotent(monkeypatch):
         calls.append((day, retries))
         return {"ok": False, "day": day, "failed_count": 2,
                 "failed": [{"code": "600415"}, {"code": "600438"}],
-                "by_reason_count": {"placeholder": 2}}
+                "by_reason_count": {"placeholder": 2},
+                # 调度状态要能直接读「取了几次、每次批次/耗时/结果/原因」
+                "attempts": [{"attempt": 1, "batch_size": 411, "pending": 2,
+                              "ok": False, "done": 0, "failed_count": 2,
+                              "by_reason_count": {"placeholder": 2},
+                              "elapsed_s": 3.06, "stopped_reason": None}]}
 
     sched.state["errors"] = []
     sched.state["min30_retry"] = []
@@ -151,6 +163,10 @@ def test_scheduler_min30_retry_is_idempotent(monkeypatch):
     assert first["slot"] == "15:20" and first["ok"] is False
     assert second is None                       # 同一时点每天只跑一次
     assert calls == [("2026-12-01", 1)]
+    assert first["attempts"][0]["batch_size"] == 411
+    assert first["attempts"][0]["elapsed_s"] == 3.06
+    assert first["attempts"][0]["by_reason_count"] == {"placeholder": 2}
+    assert first["attempts"][0]["ok"] is False
     assert any(e.get("reason_code") == "min30_unready"
                for e in sched.state["errors"])
     assert sched.run_min30_retry(datetime(2026, 12, 1, 15, 21, 0),

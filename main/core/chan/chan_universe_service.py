@@ -1030,10 +1030,15 @@ def backfill_minutes(day: Optional[str] = None, codes: Optional[List[str]] = Non
         for item in res.get("failed") or []:
             failure_keys[str(item.get("code"))] = str(item.get("reason_key") or "")
         attempts.append({
-            "attempt": index + 1, "pending": len(pending),
+            "attempt": index + 1,
+            "batch_size": int(res.get("batch_size") or batch_size),
+            "pending": len(pending),
             "ok": bool(res.get("ok")),
             "done": int(res.get("done") or 0),
             "failed_count": int(res.get("failed_count") or 0),
+            "by_reason_count": {k: len(v) for k, v in
+                                (res.get("by_reason") or {}).items()},
+            "elapsed_s": float(res.get("elapsed_s") or 0.0),
             "stopped_reason": res.get("stopped_reason"),
         })
         if not res.get("ok"):
