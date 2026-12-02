@@ -1349,6 +1349,12 @@ for raw_code in cfg["codes"]:
             })
             continue
     e = min30_entry_check(use)
+    # 单根结论（2026-12-02）：本边界那一根自身的判定。any_bar 会把 entry_ok
+    # 改成「10:00…14:30 任一根成立」的聚合结论，逐 bar 序列若要画 14:30 那一格
+    # 必须用这里，不能把聚合结论画在 14:30 上。
+    bar_e = dict(e or {})
+    bar_entry_ok = bool(bar_e.get("entry_ok"))
+    bar_detail = str(bar_e.get("detail", ""))
     # 30 分钟量能「影子统计」（2026-12-01）：只算「若加量能条件是否通过」并入档，
     # **不参与 entry_ok / 不建单 / 不下单**。口径＝日线端 holdings.check_hold 的
     # 「上涨放量（量比≥1.0）」：确认根量比（成交量÷VOL5，含自身）≥ 阈值，且
@@ -1382,6 +1388,9 @@ for raw_code in cfg["codes"]:
         "macd_golden_cross": bool(e.get("macd_golden_cross")),
         "bottom_fractal": bool(e.get("bottom_fractal")),
         "detail": str(e.get("detail", "")),
+        # 单根结论：逐 bar 展示/复盘只看这个，不受 any_bar 聚合影响
+        "bar_entry_ok": bar_entry_ok,
+        "bar_detail": bar_detail,
         "volume_shadow": shadow,
         "bars": int(len(use)),
         **extra,
@@ -1394,7 +1403,8 @@ json.dump({"rows": rows, "missing": missing},
 
 def run_intraday(codes: List[str], include_forming: bool = False,
                  expected_bar: Optional[str] = None,
-                 as_of: str = "", bar: str = "") -> Dict[str, Any]:
+                 as_of: str = "", bar: str = "",
+                 confirm_mode: Optional[str] = None) -> Dict[str, Any]:
     """盘中 30 分钟入场确认：子进程跑 vendored ``min30_entry_check``。
 
     与 vendored ``main.py intraday_cmd`` 同口径（逐字复制其 ``_bar_is_forming``
@@ -1413,12 +1423,21 @@ def run_intraday(codes: List[str], include_forming: bool = False,
 
     确认口径（``chan.confirm_mode``，与回测同一开关）**只在 14:30 建单轮次生效**：
     ``any_bar`` 时逐根判 10:00…14:30、任一根成立即算数（行内 ``first_hit_bar``）；
-    其余边界与历史复核（``as_of``）仍逐根判当前那一根，判定记录逐根可核。
+    其余边界逐根判当前那一根，判定记录逐根可核。
+
+    2026-12-02 起 ``confirm_mode`` 可显式传入（复盘重算/演练用它指定口径，
+    缺省 None = 读配置）。**判定口径只由 expected_bar 决定**：``expected_bar``
+    为 14:30（含 ``as_of`` 历史复核）即跟随配置的口径，不再因为 ``as_of`` 非空
+    就静默退回 ``last_bar``——否则会出现「实盘按 any_bar 判、复盘按 last_bar 记」。
     """
     root = vendor_path()
-    mode = "last_bar"
-    if not as_of and str(expected_bar or "") == "14:30":
+    exp = str(expected_bar or ("14:30" if as_of else "")).strip()
+    if str(confirm_mode or "").strip() in ("last_bar", "any_bar"):
+        mode = str(confirm_mode).strip()
+    elif exp == "14:30":
         mode = confirm_mode_cfg()
+    else:
+        mode = "last_bar"
     with tempfile.TemporaryDirectory() as td:
         inp = os.path.join(td, "input.json")
         out = os.path.join(td, "output.json")

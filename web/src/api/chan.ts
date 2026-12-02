@@ -1237,6 +1237,9 @@ export interface ChanDrillJudgment {
   name: string | null
   hit: boolean
   hit_found: boolean
+  confirm_mode?: 'last_bar' | 'any_bar'
+  confirm_mode_label?: string
+  confirm_bar?: string | null
   first_signal_bar: string | null
   bar_1430: ChanDrillBar | null
   bars: ChanDrillBar[]

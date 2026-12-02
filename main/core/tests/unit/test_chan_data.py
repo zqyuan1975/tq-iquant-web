@@ -467,18 +467,23 @@ def test_intraday_service_routes_codes_to_runner(cache_dir, monkeypatch):
     from core.chan import chan_data_service as svc
     called = {}
 
-    def fake_run_intraday(codes, include_forming=False, expected_bar=None):
+    def fake_run_intraday(codes, include_forming=False, expected_bar=None,
+                          confirm_mode=None):
         called["codes"] = list(codes or [])
         called["forming"] = include_forming
         called["expected_bar"] = expected_bar
+        called["confirm_mode"] = confirm_mode
         return {"ok": True, "rows": [], "missing": [],
                 "n_checked": 0, "n_triggered": 0}
 
     monkeypatch.setattr(svc, "run_intraday", fake_run_intraday)
-    out = svc.intraday(codes=["000001", "600011"], include_forming=True)
+    out = svc.intraday(codes=["000001", "600011"], include_forming=True,
+                       confirm_mode="any_bar")
     assert out["ok"] is True
+    assert out["confirm_mode"] == "any_bar"
     assert called["codes"] == ["000001", "600011"]
     assert called["forming"] is True
+    assert called["confirm_mode"] == "any_bar"
 
 
 def test_refresh_never_touches_http_port_or_fetch_tools(cache_dir, fake_tq, monkeypatch):

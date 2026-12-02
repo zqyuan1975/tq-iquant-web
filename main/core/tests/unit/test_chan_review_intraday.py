@@ -61,6 +61,28 @@ def test_dates_cover_every_trading_day_not_only_boundaries(dirs):
     assert items["2026-11-27"]["rebuildable"] is True
 
 
+def test_bar_sequence_1430_uses_single_bar_result_not_any_bar_aggregate(monkeypatch):
+    """any_bar 的聚合 entry_ok 不能画在 14:30 那一格：优先用落盘的 bar_entry_ok。"""
+    from core.chan import chan_review_service as rv
+
+    monkeypatch.setattr(rv, "load_judge_boundary", lambda day, bar: {})
+
+    def fake(codes, **kw):
+        return {"rows": [{"code": c, "status": "ok", "entry_ok": False,
+                          "macd_golden_cross": False, "bottom_fractal": False,
+                          "bar_entry_ok": False, "detail": "单根未成立"}
+                         for c in codes]}
+
+    monkeypatch.setattr(rv, "run_intraday", fake)
+    seed = {"000001": {"status": "ok", "entry_ok": True, "bar_entry_ok": False,
+                       "bar_detail": "单根未成立",
+                       "detail": "any_bar 聚合命中 10:00"}}
+    seq = rv._bar_sequence("2026-11-28", ["000001"], seed)
+    bar = next(x for x in seq["000001"] if x["bar"] == "14:30")
+    assert bar["entry_ok"] is False
+    assert "聚合" not in str(bar.get("detail"))
+
+
 def _stub_pipeline(monkeypatch, rv, intraday_rows, calls=None):
     monkeypatch.setattr(rv, "get_codes", lambda: ["000001"])
     monkeypatch.setattr(rv, "run_signals", lambda codes, day: {"rows": [
@@ -71,10 +93,12 @@ def _stub_pipeline(monkeypatch, rv, intraday_rows, calls=None):
     monkeypatch.setattr(rv, "three_step_gate", lambda code, day: {
         "ok": True, "wyckoff_score": 3, "ma_score": 6})
 
-    def _run(codes, include_forming=False, expected_bar=None, as_of="", bar=""):
+    def _run(codes, include_forming=False, expected_bar=None, as_of="", bar="",
+             confirm_mode=None):
         if calls is not None:
             calls.append({"codes": list(codes), "as_of": as_of,
-                          "bar": bar or expected_bar})
+                          "bar": bar or expected_bar,
+                          "confirm_mode": confirm_mode})
         return {"rows": [dict(r) for r in intraday_rows]}
 
     monkeypatch.setattr(rv, "run_intraday", _run)

@@ -966,11 +966,21 @@ def _bar_sequence(day: str, codes: List[str],
                 rows[c], source[c] = seed[c], "记录" if c in recorded else "重算"
             elif c in recorded:
                 rows[c], source[c] = recorded[c], "记录"
+        # 逐 bar 序列的 14:30 格必须是**单根**结论：历史记录若来自 any_bar，
+        # 其 entry_ok 是 10:00…14:30 的聚合值，这里改用同一条记录里的
+        # bar_entry_ok（2026-12-02 起落盘），不把聚合结论画在 14:30 上。
+        if bar == "14:30":
+            for c, r in rows.items():
+                if r.get("bar_entry_ok") is not None:
+                    rows[c] = {**r, "entry_ok": bool(r.get("bar_entry_ok")),
+                               "detail": r.get("bar_detail") or r.get("detail")}
         miss = [c for c in codes if c not in rows]
         if miss:
             try:
+                # 逐根序列固定按「那一根本身」判，显式 last_bar（与配置无关）
                 res = run_intraday(codes=miss, include_forming=False,
-                                   as_of=day, bar=bar, expected_bar=bar)
+                                   as_of=day, bar=bar, expected_bar=bar,
+                                   confirm_mode="last_bar")
                 for r in res.get("rows") or []:
                     code = norm_code(r.get("code") or "")
                     rows[code], source[code] = r, "重算"
@@ -1037,6 +1047,11 @@ def intraday_review(day: str) -> Dict[str, Any]:
             base["rows"].append(c)
         return base
     base["trade_date"] = nxt
+    try:
+        from .chan_engine_runner import confirm_mode_cfg
+        base["confirm_mode"] = confirm_mode_cfg()
+    except Exception:  # noqa: BLE001 配置读不到不影响复核
+        base["confirm_mode"] = "last_bar"
     codes = [c["code"] for c in base["candidates"]]
     recorded = load_judge_day(nxt)
     judged: Dict[str, Dict[str, Any]] = {}
@@ -1047,7 +1062,13 @@ def intraday_review(day: str) -> Dict[str, Any]:
     miss = [c for c in codes if c not in judged]
     if miss:
         try:
-            res = run_intraday(codes=miss, include_forming=False, as_of=nxt)
+            # 复盘 14:30 重算与实盘同一口径：读当前配置（any_bar / last_bar），
+            # 不再因为 as_of 非空就静默退回 last_bar（2026-12-02）。
+            from .chan_engine_runner import confirm_mode_cfg
+            _cm = confirm_mode_cfg()
+            base["confirm_mode"] = _cm
+            res = run_intraday(codes=miss, include_forming=False, as_of=nxt,
+                               expected_bar="14:30", confirm_mode=_cm)
             for r in res.get("rows") or []:
                 code = norm_code(r.get("code") or "")
                 judged[code], src[code] = r, "重算"

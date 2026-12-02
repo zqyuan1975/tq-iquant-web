@@ -563,7 +563,8 @@ async function runAuto() {
             <div class="drill-section-head">
               <div>
                 <h3>第二步：次日 8 根 30 分钟 bar 逐根判定</h3>
-                <p>只有 14:30 这根是最终建单依据；15:00 只留档，不能拿来交易。</p>
+                <p v-if="isAnyBar">10:00–14:30 任一根成立即算确认（首个成立根决定下单时点）；15:00 只留档，不能拿来交易。</p>
+                <p v-else>只有 14:30 这根是最终建单依据；15:00 只留档，不能拿来交易。</p>
               </div>
               <div class="drill-seg">
                 <button
@@ -588,8 +589,12 @@ async function runAuto() {
                   <b class="drill-code">{{ judge.code }}</b>
                   <span>{{ judge.name || '—' }}</span>
                   <span class="badge badge-gray">{{ judge.day }}</span>
-                  <span v-if="judge.hit" class="badge badge-green">14:30 命中</span>
-                  <span v-else class="badge badge-red">14:30 未命中</span>
+                  <span v-if="judge.hit" class="badge badge-green">
+                    {{ isAnyBar ? `${judge.confirm_bar || '14:30'} 成立` : '14:30 命中' }}
+                  </span>
+                  <span v-else class="badge badge-red">
+                    {{ isAnyBar ? '10:00–14:30 均未成立' : '14:30 未命中' }}
+                  </span>
                 </div>
                 <p v-if="judge.fallback_note" class="drill-note-warn">{{ judge.fallback_note }}</p>
               </div>
@@ -660,7 +665,14 @@ async function runAuto() {
                 </table>
               </div>
 
-              <div v-if="!judge.hit && judge.first_signal_bar" class="drill-callout drill-callout-warn">
+              <div v-if="isAnyBar && judge.hit" class="drill-callout drill-callout-ok">
+                {{ judge.confirm_bar }} 这根成立（当前口径：{{ judge.confirm_mode_label }}），
+                进入 14:30–14:50 下单窗口。
+              </div>
+              <div v-else-if="isAnyBar" class="drill-callout drill-callout-warn">
+                10:00–14:30 没有一根同时满足底分型 + MACD 金叉，今天不建单。
+              </div>
+              <div v-else-if="!judge.hit && judge.first_signal_bar" class="drill-callout drill-callout-warn">
                 {{ judge.first_signal_bar }} 这根曾经触发过，但 14:30 没有再次确认。
                 按 14:30 决策口径，今天不建单——这就是「为什么不进」。
               </div>
@@ -671,6 +683,7 @@ async function runAuto() {
               <div v-else class="drill-callout">14:30 未命中，流程止步，今天不产生命令单。</div>
               <p class="drill-footnote">
                 判定来源：{{ judge.source }} · 样本日 {{ judge.day }}（{{ judge.code }}）
+                · 确认口径：{{ judge.confirm_mode_label }}
               </p>
 
               <div class="drill-actions">

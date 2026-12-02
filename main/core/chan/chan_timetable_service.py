@@ -385,10 +385,18 @@ def premarket(now: Optional[datetime] = None, day: Optional[str] = None) -> Dict
     if codes:
         try:
             from .chan_engine_runner import run_intraday
-            intra = run_intraday(codes=codes, include_forming=False)
-            result["structure"] = {"ok": True, "rows": intra.get("rows") or []}
+            # 盘前只看「最后一根已收盘 30 分钟根」，与 14:30 建单口径无关：
+            # 显式传 last_bar 并在结果里标注，避免出现第四套隐式口径。
+            intra = run_intraday(codes=codes, include_forming=False,
+                                 confirm_mode="last_bar")
+            result["structure"] = {
+                "ok": True, "confirm_mode": "last_bar",
+                "confirm_mode_note": ("盘前结构确认只判最后一根已收盘 30 分钟根，"
+                                      "不适用 14:30 建单的 any_bar 口径"),
+                "rows": intra.get("rows") or []}
         except Exception as exc:  # noqa: BLE001
-            result["structure"] = {"ok": False, "error": f"30 分钟结构确认失败：{exc}"}
+            result["structure"] = {"ok": False, "confirm_mode": "last_bar",
+                                   "error": f"30 分钟结构确认失败：{exc}"}
             errors.append(result["structure"]["error"])
     else:
         result["structure"] = {

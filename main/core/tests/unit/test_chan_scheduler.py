@@ -56,6 +56,19 @@ def db(db_factory):
 
 
 @pytest.fixture(autouse=True)
+def _isolate_judge_archive(tmp_path, monkeypatch):
+    """判定留档写到临时目录（2026-12-02）。
+
+    之前本文件的 run_boundary 测试直接写进了
+    ``vendor/chan_v12/state/intraday_judge/<日期>.json``，在生产留档里留下
+    13:30/14:30/14:40 的假记录（confirm_mode/first_hit_bar 全为 null），
+    并且掩盖了「调度器只对有候选的边界写档」这一事实。
+    """
+    from core.chan import chan_judge_archive as archive
+    monkeypatch.setattr(archive, "_dir", lambda: tmp_path / "intraday_judge")
+
+
+@pytest.fixture(autouse=True)
 def _fresh_state():
     from core.chan import chan_scheduler as sched
     sched.state["day"] = None

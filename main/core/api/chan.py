@@ -240,7 +240,9 @@ def intraday(payload: Dict[str, Any] = Body(default={})):
     if isinstance(codes, str):
         codes = [c.strip() for c in codes.split(",") if c.strip()]
     return ok(data_svc.intraday(
-        codes=codes, include_forming=bool(payload.get("include_forming"))))
+        codes=codes, include_forming=bool(payload.get("include_forming")),
+        expected_bar=payload.get("expected_bar") or None,
+        confirm_mode=payload.get("confirm_mode") or None))
 
 
 # ---------------- 自动调度器（30 分钟根收盘） ----------------

@@ -161,18 +161,33 @@ def _complete_days(code: str, not_after: str) -> List[str]:
 
 
 def _judge_1430(code: str, day: str) -> Dict[str, Any]:
-    """14:30 单根判定（结果缓存；只跑 vendored 判据，不写记录）。"""
-    key = (day, code)
+    """14:30 判定（结果缓存；只跑 vendored 判据，不写记录）。
+
+    口径跟随 ``chan.confirm_mode``（热读）：``any_bar`` 时 entry_ok 是
+    10:00…14:30 的聚合结论，``first_hit_bar`` 为首个成立根；``last_bar``
+    只认 14:30 那根。演练页与实盘必须同一口径。
+    """
+    from .chan_engine_runner import confirm_mode_cfg
+    mode = confirm_mode_cfg()
+    key = (day, code, mode)
     if key in _JUDGE_CACHE:
         return dict(_JUDGE_CACHE[key])
     try:
         from .chan_engine_runner import run_intraday
         res = run_intraday(codes=[code], include_forming=False,
-                           as_of=day, bar="14:30", expected_bar="14:30")
+                           as_of=day, bar="14:30", expected_bar="14:30",
+                           confirm_mode=mode)
         row = (res.get("rows") or [{}])[0]
     except Exception as exc:  # noqa: BLE001
         logger.warning("演练 14:30 判定失败(%s %s)：%s", day, code, exc)
         row = {"code": code, "status": "error", "error": str(exc), "entry_ok": False}
+    row = dict(row)
+    row["confirm_mode"] = mode
+    # 本次真正产生确认的那一根：any_bar 取首个成立根，last_bar 固定 14:30
+    if mode == "any_bar" and row.get("entry_ok"):
+        row["confirm_bar"] = row.get("first_hit_bar") or "14:30"
+    else:
+        row["confirm_bar"] = "14:30" if row.get("entry_ok") else None
     _JUDGE_CACHE[key] = dict(row)
     return row
 
@@ -243,9 +258,17 @@ def _judgment_example(code: str, day: str, *, pick_hit: bool,
         item["why"] = meta.get("why") or ""
     hit_bar = next((x for x in seq if x.get("entry_ok") and x.get("tradable")), None)
     bar_1430 = next((x for x in seq if x.get("bar") == "14:30"), None)
-    # 交易决策只认 14:30 这一根：前面某根就算触发，也要等 14:30 收线确认；
-    # 14:30 未成立就是「不进」，这是本教程最想讲清的一点。
-    hit = bool(bar_1430 and bar_1430.get("entry_ok") and bar_1430.get("tradable"))
+    # 交易决策只认 14:30 这一根（last_bar）；any_bar 口径下 10:00…14:30 任一根
+    # 成立即算数，首个成立根取自判定记录。演练与实盘必须同一口径。
+    judged = _judge_1430(code, actual_day)
+    confirm_mode = str(judged.get("confirm_mode") or "last_bar")
+    if confirm_mode == "any_bar":
+        hit = bool(judged.get("entry_ok"))
+        first_signal_bar = judged.get("first_hit_bar") or ("14:30" if hit else None)
+    else:
+        hit = bool(bar_1430 and bar_1430.get("entry_ok") and bar_1430.get("tradable"))
+        # last_bar：首个逐根成立根照实展示（用于解释「为何 14:30 没再确认」）
+        first_signal_bar = (hit_bar or {}).get("bar")
     available = bool(bars) and bool(seq)
     return {
         "available": available,
@@ -257,7 +280,12 @@ def _judgment_example(code: str, day: str, *, pick_hit: bool,
         "name": names.get(code),
         "hit": hit,
         "hit_found": hit_found,
-        "first_signal_bar": (hit_bar or {}).get("bar"),
+        "confirm_mode": confirm_mode,
+        "confirm_mode_label": ("任一根成立（any_bar）" if confirm_mode == "any_bar"
+                               else "只认 14:30 收线根（last_bar）"),
+        "confirm_bar": ("14:30" if confirm_mode != "any_bar" and hit
+                        else judged.get("first_hit_bar") or ("14:30" if hit else None)),
+        "first_signal_bar": first_signal_bar,
         "bar_1430": bar_1430,
         "bars": seq,
         "bar_count": len(bars),

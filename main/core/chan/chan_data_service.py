@@ -628,7 +628,8 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
 
 def intraday(codes: Optional[List[str]] = None,
              include_forming: bool = False,
-             expected_bar: Optional[str] = None) -> Dict[str, Any]:
+             expected_bar: Optional[str] = None,
+             confirm_mode: Optional[str] = None) -> Dict[str, Any]:
     """盘中 30 分钟入场确认（30分MACD金叉 + 底分型，vendored min30_entry_check）。
 
     与 vendored ``main.py intraday`` 同口径：默认排除未收盘的当前 30 分钟根
@@ -638,20 +639,32 @@ def intraday(codes: Optional[List[str]] = None,
 
     ``expected_bar``（"14:30"）时要求最后一根已收线根就是它，否则逐票标
     ``stale_bar`` 不下结论（14:30 收线那一刻的判定不能用上一根顶替）。
+
+    ``confirm_mode``（2026-12-02）：显式指定 ``last_bar`` / ``any_bar``；
+    不传时由 ``run_intraday`` 按 ``chan.confirm_mode`` 热读，并在返回体
+    ``confirm_mode`` 回显本次实际口径，避免「接口按一套、页面以为另一套」。
     """
     code_list = [norm_code(c) for c in (codes or []) if str(c).strip()]
     if not code_list:
         return {"ok": False, "rows": [], "missing": [],
                 "error": "未指定 codes（当日命令单代码或候选池代码）"}
+    mode = str(confirm_mode or "").strip()
+    if mode not in ("last_bar", "any_bar"):
+        mode = None
     try:
         result = run_intraday(codes=code_list, include_forming=include_forming,
-                              expected_bar=expected_bar)
+                              expected_bar=expected_bar,
+                              confirm_mode=mode)
     except RuntimeError as exc:
         return {"ok": False, "rows": [], "missing": [], "error": str(exc)[-400:]}
     rows = result.get("rows") or []
     stale = [r["code"] for r in rows if r.get("stale")]
     triggered = [r["code"] for r in rows if r.get("entry_ok")]
     result.setdefault("missing", [])
+    result["confirm_mode"] = (mode
+                              or next((r.get("confirm_mode") for r in rows
+                                       if r.get("confirm_mode")), None)
+                              or "last_bar")
     result["n_checked"] = len(rows)
     result["n_triggered"] = len(triggered)
     result["triggered"] = triggered
