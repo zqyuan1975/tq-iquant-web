@@ -208,6 +208,38 @@ def fill_sheet(sheet_id: int, db, filled_qty: int, filled_price: float,
             "filled_qty": qty, "filled_price": price}
 
 
+#: 命令单 signal_name（CHAN_B1…）→ vendored 买点中文口径。
+#: vendored holdings 的「幅度兜底」按 `"一买" in buy_type` 取慎用买点幅度，
+#: 直接传 CHAN_B1 会永远走主买点档（2.5pp 差），因此这里显式映射。
+_BUY_TYPE_CN = {"CHAN_B1": "一买", "CHAN_B2": "二买",
+                "CHAN_B2C": "类二买", "CHAN_B3": "三买"}
+
+
+def _buy_type_cn(signal_name: Any) -> str:
+    """signal_name → 中文买点类型（找不到时原样返回，不猜）。"""
+    raw = str(signal_name or "").strip()
+    cn = _BUY_TYPE_CN.get(raw.upper())
+    return f"{cn}({raw})" if cn else raw
+
+
+def _refresh_risk_flags(positions: List[Dict[str, Any]], asof: date) -> None:
+    """持仓期利空标记：唯一来源 = 人工利空名单当前生效条目（+ 名称 ST）。
+
+    读不到名单时如实写原因（`risk_flags_source`），不静默当作「无利空」。
+    """
+    from .chan_blacklist_service import risk_flags_of
+    day = str(asof)[:10]
+    for pos in positions:
+        try:
+            pos["risk_flags"] = risk_flags_of(pos.get("code"), day, pos.get("name"))
+            pos["risk_flags_source"] = ("chan_blacklist(active)｜未命中"
+                                        if not pos["risk_flags"]
+                                        else "chan_blacklist(active)")
+        except Exception as exc:  # noqa: BLE001 名单读不到不改变止损结论，但要留原因
+            pos["risk_flags"] = []
+            pos["risk_flags_source"] = f"人工利空名单读取失败：{exc}"
+
+
 def _positions_from_filled(db, asof: date) -> List[Dict[str, Any]]:
     """按代码聚合独立线已成交单为持仓项（净头寸 > 0 才在持）。"""
     from core.models import ChanOrderSheet
@@ -228,8 +260,17 @@ def _positions_from_filled(db, asof: date) -> List[Dict[str, Any]]:
             "entry_price": 0.0,
             "entry_date": str(r.trade_date), "initial_stop": 0.0,
             "buy_low": float(snap.get("buy_low") or 0),
-            "buy_type": str(r.signal_name or ""), "tp_stage": 0, "stop_line": 0.0,
+            "buy_type": _buy_type_cn(r.signal_name), "tp_stage": 0,
+            "stop_line": 0.0,
             "risk_flags": snap.get("risk_flags") or [], "stop_pct": None,
+            "risk_flags_source": None,
+            # 文档缺口（2026-12-02）：档位（时间止损 3/5 日、档③ 保本）与目标失效线
+            "tier": str(comp.get("tier") or ""),
+            "target_invalid_below": snap.get("target_invalid_below"),
+            "target1": snap.get("target1"), "target2": snap.get("target2"),
+            "r1": snap.get("r1"), "r2": snap.get("r2"),
+            # 持仓来源：命令单成交（外部持仓由 positions_for_risk 追加）
+            "source": "chan",
         })
         if is_buy:
             # 加权平均成本
@@ -242,6 +283,8 @@ def _positions_from_filled(db, asof: date) -> List[Dict[str, Any]]:
             pos["initial_stop"] = float(r.stop_price or comp.get("clipped_stop") or 0)
             if pos["buy_low"] <= 0:
                 pos["buy_low"] = float(snap.get("buy_low") or 0)
+            # 买点类型按「最近一次买入」的命令单口径更新（加仓可能换买点）
+            pos["buy_type"] = _buy_type_cn(r.signal_name)
         else:
             pos["quantity"] -= qty
             sig = str(r.signal_name or "").upper()
@@ -249,7 +292,88 @@ def _positions_from_filled(db, asof: date) -> List[Dict[str, Any]]:
                 pos["tp_stage"] = 1 if sig == "TP1" else 2
             if "TAIL" in sig:
                 pos["tp_stage"] = max(pos["tp_stage"], 2)
-    return [p for p in by_code.values() if p["quantity"] > 0]
+    out = [p for p in by_code.values() if p["quantity"] > 0]
+    for p in out:
+        # 止损幅度闭合（P2）：实盘用「真实止损价 / 成本」算 stop_pct，交给 vendored
+        # 幅度兜底（止盈止损触发）与「0.6% 单笔风险」用同一个幅度。
+        if p["entry_price"] > 0 and p["initial_stop"] > 0:
+            p["stop_pct"] = round(
+                (p["entry_price"] - p["initial_stop"]) / p["entry_price"], 6)
+    _refresh_risk_flags(out, asof)
+    return out
+
+
+def _acct_external_positions(db, asof: date,
+                             exclude: Optional[set] = None) -> List[Dict[str, Any]]:
+    """柜台账户里「非缠论买入 + 已逐票授权」的外部持仓 → 持仓判定输入。
+
+    口径（2026-12-02）：
+      - 只有 ``chan_position_scope`` 里对**当前账户**显式授权（enabled=true）的
+        代码才返回；未授权的只展示，绝不执行止盈止损、绝不生成命令单；
+      - 柜台读失败（ok=False）返回空并记警告——**不回落**历史留档、平台实盘快照
+        （``live_account_position_snapshots``）或任何其它来源来「补」出持仓；
+      - 成本取柜台成本；无初始止损价（不伪造），vendored 侧只剩幅度兜底/20日线/
+        量能/结构等判据，R 倍数分批止盈会如实报「缺少有效初始止损价」。
+    """
+    from . import chan_engine_probe as probe
+    from .chan_position_scope import active_codes
+    from .chan_codes import norm_code
+
+    engine, mode = probe.default_engine(), probe.default_mode()
+    try:
+        allowed = active_codes(engine, mode)
+    except Exception as exc:  # noqa: BLE001 — 授权台账读不到按「未授权」处理
+        logger.warning("外部持仓授权台账读取失败：%s", exc)
+        return []
+    if not allowed:
+        return []
+    try:
+        snap = probe.position_snapshot(engine, mode)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("外部持仓账户快照读取失败（不补历史持仓）：%s", exc)
+        return []
+    if not snap.get("ok"):
+        logger.warning("外部持仓账户快照不可用（读失败≠空仓，本次不追加外部持仓）：%s",
+                       snap.get("error"))
+        return []
+    skip = {norm_code(x) for x in (exclude or set())}
+    names: Dict[str, str] = {}
+    try:
+        from .chan_universe_service import _name_map
+        names = _name_map()
+    except Exception:  # noqa: BLE001
+        names = {}
+    out: List[Dict[str, Any]] = []
+    for r in snap.get("rows") or []:
+        code = norm_code(r.get("code") or "")
+        if len(code) != 6 or code in skip or code not in allowed:
+            continue
+        volume = int(r.get("volume") or 0)
+        if volume <= 0:
+            continue
+        cost = float(r.get("cost") or 0)
+        out.append({
+            "code": code, "name": names.get(code) or None,
+            "quantity": volume, "orig_quantity": volume,
+            "entry_price": cost, "entry_date": "", "initial_stop": 0.0,
+            "buy_low": 0.0, "buy_type": "外部持仓", "tp_stage": 0,
+            "stop_line": 0.0, "risk_flags": [], "stop_pct": None,
+            "source": "external", "external": True,
+            "scope_authorized": True,
+        })
+    return out
+
+
+def positions_for_risk(db, asof: date) -> List[Dict[str, Any]]:
+    """进入风控的持仓 = 缠论命令单成交 + 已授权的账户外部持仓。
+
+    未授权外部持仓不在其中（只展示，见 ``chan_account_holdings.view``）；
+    外部持仓的授权状态每次现查台账，撤回后下一轮判定即不再包含。
+    """
+    positions = _positions_from_filled(db, asof)
+    positions.extend(_acct_external_positions(
+        db, asof, exclude={norm_code(p.get("code") or "") for p in positions}))
+    return positions
 
 
 def evaluate(db, asof: Optional[str] = None,
@@ -301,7 +425,7 @@ def auto_take_profit_sheets(db, asof: Optional[str] = None,
                             now_iso: Optional[str] = None,
                             expected_bar: Optional[str] = None) -> Dict[str, Any]:
     """持仓期分批止盈自动化：监控输出止盈/止损动作 → 自动生成对应份额的
-    SELL 命令单（走同一确认/执行链，require_manual_approval 人工闸保留）。
+    SELL 命令单（走同一确认/执行链；人工闸由 draft→approved 状态机保证）。
 
     映射（vendored holdings 判据 → 命令单）：
       - 止盈 partial（stage1）→ REDUCE/TP1，份额 = 原建仓股数 × first_fraction
@@ -322,7 +446,7 @@ def auto_take_profit_sheets(db, asof: Optional[str] = None,
     from core.engine.live.timing import now_shanghai
 
     day = _as_date(asof) if asof else date.today()
-    positions = _positions_from_filled(db, day)
+    positions = positions_for_risk(db, day)
     if not positions:
         return {"ok": True, "asof": str(day), "created": [], "checked": 0,
                 "forming_alerts": []}
@@ -370,6 +494,10 @@ def auto_take_profit_sheets(db, asof: Optional[str] = None,
             plan = ("REDUCE", "TP2", _lot_floor(min(orig * f2, net)))
         elif signal == "止盈" and action == "清仓止盈":
             plan = ("CLOSE", "TAIL" if stage >= 2 else "TP2", net)
+        elif signal in ("时间止损", "假突破") and action == "减半":
+            # 文档缺口（2026-12-02）：时间止损/假突破 → 减半（独立批次名，避免与TP1去重冲突）
+            plan = ("REDUCE", "TS" if signal == "时间止损" else "FB",
+                    _lot_floor(min(orig * 0.5, net)))
         elif signal == "止损":
             plan = ("CLOSE", "SL", net)
         else:
@@ -387,6 +515,25 @@ def auto_take_profit_sheets(db, asof: Optional[str] = None,
                                        "同一档不重复卖"),
                             "plan": sname, "pending_sheet_id": pending.id})
             continue
+        # 时间止损/假突破减半是「一次性」动作：本持仓周期内已生成过（含已成交）即不再重复
+        if sname in ("TS", "FB"):
+            from core.models import ChanOrderSheet as _S
+            q = db.query(_S).filter(_S.code == norm_code(code),
+                                    _S.signal_name == sname)
+            ed = str(row.get("entry_date") or "")[:10]
+            if ed:
+                try:
+                    q = q.filter(_S.trade_date >= date.fromisoformat(ed))
+                except ValueError:
+                    pass
+            prior = q.order_by(_S.id.desc()).first()
+            if prior is not None:
+                skipped.append({"code": code,
+                                "reason": (f"本持仓周期已生成 {sname} 减半单 "
+                                           f"#{prior.id}（{prior.trade_date} "
+                                           f"{prior.status}），不重复减半"),
+                                "plan": sname})
+                continue
         entry = float(row.get("entry_price") or 0)
         stop = float(row.get("initial_stop") or 0)
         atr = max((entry - stop) / 1.5, entry * 0.01) if entry > 0 and stop > 0 else entry * 0.02
@@ -481,3 +628,445 @@ def daily_curve(db, days: int = 60) -> Dict[str, Any]:
         out.append({"date": day, "n_positions": len(positions),
                     "market_value": mv, "positions": positions})
     return {"rows": out, "asof": str(today)}
+
+
+# ---------------- 独立线净值曲线 / 月度回撤（纪律闸输入） ----------------
+
+def _close_lookup():
+    """日线收盘价查表（缺失回退该票最近已知收盘）；读不到返回 0（调用方判未知）。
+
+    优先读平台缓存文件（``chan_data_service._load_rows``，与 vendored 同一
+    ``state/data_cache``）；仅在平台缓存不可用时才退回 vendored 模块。
+    """
+    try:
+        from .chan_data_service import _load_rows as _platform_rows  # noqa: SLF001
+    except Exception:  # noqa: BLE001
+        _platform_rows = None
+    tdx = None
+    if _platform_rows is None:
+        from .adapter import chan_module
+        tdx = chan_module("data.tdx_client")
+    cache: Dict[str, Dict[str, float]] = {}
+
+    def close_of(code: str, day: str) -> float:
+        code = norm_code(code)
+        if code not in cache:
+            if _platform_rows is not None:
+                rows = _platform_rows(code, "A", period="day") or []
+                cache[code] = {str(r.get("date"))[:10]: float(r.get("close") or 0)
+                               for r in rows}
+            else:
+                df = tdx.load_kline_cache(code, "day")
+                cache[code] = ({str(d)[:10]: float(c)
+                                for d, c in zip(df["date"], df["close"])}
+                               if df is not None and len(df) else {})
+        m = cache[code]
+        if day in m:
+            return m[day]
+        earlier = [k for k in m if k <= day]
+        return m[max(earlier)] if earlier else 0.0
+
+    return close_of
+
+
+def _equity_series(db, asof: date) -> Dict[str, Any]:
+    """独立线逐日净值（现金 + 持仓市值），口径与回测一致：
+
+    现金 = 账户基准（chan.account_total_asset）− 累计买入金额 + 累计卖出金额；
+    净值 = 现金 + Σ(净持仓 × 当日收盘)。只输出 ``asof`` 所在月的交易日。
+    无成交 / 缺收盘价时返回 ``reason``（上层据此标「月度回撤未知」）。
+    """
+    from datetime import timedelta
+
+    from core.models import ChanOrderSheet
+    month_start = asof.replace(day=1)
+    rows = (db.query(ChanOrderSheet)
+            .filter(ChanOrderSheet.status == "filled")
+            .filter(ChanOrderSheet.trade_date <= asof)
+            .order_by(ChanOrderSheet.trade_date, ChanOrderSheet.id).all())
+    if not rows:
+        return {"rows": [], "reason": "独立线无已成交记录（净值曲线为空）"}
+
+    cash = _account_total_asset()
+    net: Dict[str, int] = {}
+    by_day: Dict[str, List[Any]] = {}
+    for r in rows:
+        by_day.setdefault(str(r.trade_date), []).append(r)
+
+    def _apply(r) -> None:
+        nonlocal cash
+        code = norm_code(r.code)
+        qty = int(r.filled_qty or 0)
+        px = float(r.filled_price or 0)
+        if str(r.signal_type or "").upper() in ("OPEN", "ADD"):
+            cash -= qty * px
+            net[code] = net.get(code, 0) + qty
+        else:
+            cash += qty * px
+            net[code] = net.get(code, 0) - qty
+
+    # 月初之前的成交先并入初始状态，否则月内净值会从「空仓」起算
+    for day in sorted(by_day):
+        if day < month_start.isoformat():
+            for r in by_day[day]:
+                _apply(r)
+
+    close_of = _close_lookup()
+    out: List[Dict[str, Any]] = []
+    d = month_start
+    while d <= asof:
+        day = d.isoformat()
+        for r in by_day.get(day, []):
+            _apply(r)
+        if d.weekday() < 5:
+            mv, missing = 0.0, []
+            for code, q in net.items():
+                if q <= 0:
+                    continue
+                px = close_of(code, day)
+                if px <= 0:
+                    missing.append(code)
+                    continue
+                mv += q * px
+            if missing:
+                return {"rows": out,
+                        "reason": (f"{'、'.join(missing[:3])} 在 {day} 无收盘价，"
+                                   "净值曲线不可用（不做 0 价假设）")}
+            out.append({"date": day, "equity": round(cash + mv, 2),
+                        "cash": round(cash, 2), "market_value": round(mv, 2)})
+        d += timedelta(days=1)
+    return {"rows": out}
+
+
+def monthly_drawdown(db, asof: Optional[str] = None) -> Dict[str, Any]:
+    """当月回撤（``YYYY-MM`` 月内峰值 → 最近一日），供 ``check_drawdown`` 使用。
+
+    阈值仍由 vendored ``D.drawdown.month_pause`` 判定，本函数只给观测值；
+    触发后只停新开仓、不强制清仓（由纪律闸语义决定，不在此处动持仓）。
+    数据不足（无成交 / 当月样本 < 2 / 缺收盘价）时 ``monthly_dd=None`` +
+    ``reason``，由隔离层标注「未知 → 按不触发处理」，绝不冒充 0。
+    """
+    day = _as_date(asof) if asof else date.today()
+    month = day.strftime("%Y-%m")
+    try:
+        series = _equity_series(db, day)
+    except Exception as exc:  # noqa: BLE001 净值算不出不阻断建单，但要留原因
+        return {"monthly_dd": None, "month": month,
+                "source": "equity_curve(独立线)", "samples": 0,
+                "reason": f"净值曲线计算失败：{exc}"}
+    rows = series.get("rows") or []
+    if series.get("reason") or len(rows) < 2:
+        return {"monthly_dd": None, "month": month,
+                "source": "equity_curve(独立线)", "samples": len(rows),
+                "reason": series.get("reason") or (
+                    f"当月净值样本不足（{len(rows)} 个交易日 < 2），月度回撤未知")}
+    peak = max(float(r["equity"]) for r in rows)
+    last = float(rows[-1]["equity"])
+    dd = (peak - last) / peak if peak > 0 else 0.0
+    return {"monthly_dd": round(dd, 6), "month": month,
+            "peak": round(peak, 2), "last": round(last, 2),
+            "samples": len(rows), "asof": day.isoformat(),
+            "source": "equity_curve(独立线)"}
+
+
+# ---------------- 组合级上下文（实盘建单闸） ----------------
+
+def _max_positions() -> int:
+    """持仓数量上限：vendored config.yaml risk.持仓数量上限（v1.2 文档值 6）。"""
+    try:
+        import yaml
+        from .adapter import vendor_path
+        p = Path(vendor_path()) / "config.yaml"
+        cfg = (yaml.safe_load(p.read_text(encoding="utf-8")) or {}).get("risk") or {}
+        return max(1, int(cfg.get("持仓数量上限") or 6))
+    except Exception:  # noqa: BLE001 读不到按文档值（不是新阈值）
+        return 6
+
+
+def portfolio_context(db, asof: date, total_asset: Optional[float] = None) -> Dict[str, Any]:
+    """组合级约束的输入（持仓市值占比 / 只数 / 当日新开金额占比）。
+
+    只读独立线自己的成交与持仓，绝不碰主链持仓。市值优先用 PIT 收盘价，
+    缺价时按成本兜底并在 ``market_value_source`` 标注（不静默当 0）。
+    """
+    from core.models import ChanOrderSheet
+    total = float(total_asset or _account_total_asset() or 0)
+    if total <= 0:
+        return {"known": False, "reason": "账户总资产缺失或≤0", "n_positions": 0,
+                "held_ratio": 0.0, "entry_cost_ratio_today": 0.0,
+                "max_positions": _max_positions()}
+    positions = _positions_from_filled(db, asof)
+    day = str(asof)
+    close_of, mv, missing, used_cost = None, 0.0, [], []
+    mv3 = 0.0
+    for p in positions:
+        px = 0.0
+        try:
+            if close_of is None:
+                close_of = _close_lookup()
+            px = float(close_of(p["code"], day) or 0)
+        except Exception:  # noqa: BLE001 读价失败按成本兜底并留痕
+            px = 0.0
+        val = 0.0
+        if px > 0:
+            val = px * int(p["quantity"])
+            mv += val
+        else:
+            missing.append(p["code"])
+            used_cost.append(p["code"])
+            val = float(p["entry_price"]) * int(p["quantity"])
+            mv += val
+        if str(p.get("tier") or "") == "③":
+            mv3 += val
+    today_rows = (db.query(ChanOrderSheet)
+                  .filter(ChanOrderSheet.status == "filled")
+                  .filter(ChanOrderSheet.trade_date == asof)
+                  .filter(ChanOrderSheet.signal_type.in_(("OPEN", "ADD")))
+                  .all())
+    entry_today = sum(float(r.filled_price or 0) * int(r.filled_qty or 0)
+                      for r in today_rows)
+    return {
+        "known": True,
+        "n_positions": len(positions),
+        "held_ratio": round(mv / total, 6),
+        "market_value": round(mv, 2),
+        "market_value_source": ("close" if not used_cost else
+                                ("cost_fallback:" + "、".join(used_cost[:5]))),
+        "missing_close": missing[:10],
+        "entry_cost_ratio_today": round(entry_today / total, 6),
+        "entry_cost_today": round(entry_today, 2),
+        # 档③ 同档合计 ≤4%（文档 4.3-3）：按档③持仓市值/总资产
+        "tier3_ratio": round(mv3 / total, 6),
+        "max_positions": _max_positions(),
+        "total_asset": total,
+        "asof": day,
+    }
+
+
+# ---------------- 月度回撤清仓（组合级动作，2026-12-02） ----------------
+
+def _sell_authorized(code: str) -> tuple:
+    """卖出授权（sell_scope）：缠论线持仓全部来自本线成交，platform_only 可卖。
+
+    只有显式配置了未知档位（既非 full 也非 platform_only）时才视为未授权，
+    逐只列出并告警；绝不静默跳过。
+    """
+    try:
+        from .chan_scheduler import _chan_cfg
+        scope = str((_chan_cfg() or {}).get("sell_scope")
+                    or "platform_only").strip()
+    except Exception:  # noqa: BLE001
+        scope = "platform_only"
+    if scope in ("full", "platform_only"):
+        return True, f"sell_scope={scope}（缠论自建仓，股数来自本线成交）"
+    return False, f"sell_scope={scope}：未授权代卖，需人工处置"
+
+
+def monthly_liquidation(db, asof: Optional[str] = None,
+                        operator: str = "month_drawdown",
+                        now_iso: Optional[str] = None) -> Dict[str, Any]:
+    """月度回撤 ≥5% 的组合级清仓：触发 → 逐票卖出 → 成交回填 → 剩余持仓核对。
+
+    口径（2026-12-02）：
+      * 只在**实测** ``monthly_dd >= D.drawdown.month_pause`` 时执行；未知不触发；
+      * 每只持仓生成 CLOSE/SL draft（卖出豁免买入类闸），走同一执行链；
+      * T+1（当日买入）、停牌/一字跌停、卖出授权不足 → **逐只列出原因 + 告警 +
+        审计**，不当成「清仓完成」；
+      * 返回值带 ``balanced``：已无净持仓才算闭合。
+    """
+    from .chan_execution_service import create_sheet
+    from .chan_audit import ACTION_MONTH_LIQUIDATE
+    from . import chan_audit
+    from core.engine.live.timing import now_shanghai
+    from .chan_data_service import tradability
+
+    day = _as_date(asof) if asof else date.today()
+    md = monthly_drawdown(db, asof=str(day))
+    out: Dict[str, Any] = {"asof": str(day), "monthly_drawdown": md,
+                           "triggered": False, "created": [], "skipped": [],
+                           "unauthorized": [], "balanced": None}
+    dd_val = md.get("monthly_dd")
+    if dd_val is None:
+        out["note"] = f"月度回撤未知，不触发清仓：{md.get('reason')}"
+        out["balanced"] = None
+        return out
+    from .adapter import chan_module
+    try:
+        D = chan_module("strategy.discipline_config").D
+        threshold = float(D.drawdown["month_pause"])
+    except Exception as exc:  # noqa: BLE001
+        out["error"] = f"读取月度回撤阈值失败：{exc}"
+        return out
+    if float(dd_val) < threshold:
+        out["note"] = f"月度回撤{float(dd_val)*100:.2f}% < {threshold*100:.0f}%，不清仓"
+        out["balanced"] = True
+        return out
+    out["triggered"] = True
+    positions = _positions_from_filled(db, day)
+    now_str = now_iso or now_shanghai().isoformat()
+    for p in positions:
+        code, net = p["code"], int(p["quantity"])
+        if str(p.get("entry_date") or "")[:10] == str(day):
+            out["skipped"].append({"code": code, "reason": "T+1：当日买入不得当日卖出"})
+            continue
+        auth, auth_reason = _sell_authorized(code)
+        if not auth:
+            out["unauthorized"].append({"code": code, "reason": auth_reason})
+            continue
+        try:
+            tr = tradability(code, str(day), p.get("name"))
+        except Exception as exc:  # noqa: BLE001
+            tr = {"known": False, "tradable": True, "reason": f"可成交性读取失败：{exc}"}
+        if tr.get("known") and not tr.get("tradable"):
+            out["skipped"].append({"code": code,
+                                   "reason": f"不可成交：{tr.get('reason') or tr.get('kind')}"})
+            continue
+        pending = _pending_tp_sheet(db, code, "MDD")
+        if pending is not None:
+            out["skipped"].append({"code": code,
+                                   "reason": f"已有未完结 MDD 清仓单 #{pending.id}",
+                                   "pending_sheet_id": pending.id})
+            continue
+        entry = float(p.get("entry_price") or 0)
+        stop = float(p.get("initial_stop") or 0)
+        atr = max((entry - stop) / 1.5, entry * 0.01) if entry > 0 and stop > 0 else 0.0
+        payload = {
+            "trade_date": str(day), "code": code, "name": p.get("name"),
+            "source": "月度回撤清仓（组合级）",
+            "signal_name": "MDD", "signal_type": "CLOSE", "quantity": net,
+            "entry_price": entry, "stop_price": stop, "atr": atr,
+            "account": {"total_asset": _account_total_asset()},
+            "snapshot": {"monthly_dd": dd_val, "monthly_dd_source": md.get("source"),
+                         "sell_scope": "platform_only"},
+            "now_iso": now_str,
+        }
+        res = create_sheet(db, payload)
+        if res.get("id") and not res.get("error"):
+            out["created"].append({"code": code, "sheet_id": res.get("id"),
+                                   "quantity": net, "authorization": auth_reason})
+        else:
+            out["skipped"].append({"code": code,
+                                   "reason": f"建单失败：{res.get('error')}"})
+    for item in out["unauthorized"]:
+        chan_audit.record(db, ACTION_MONTH_LIQUIDATE, "chan_holdings", 0,
+                          label=item["code"], operator=operator,
+                          reason=f"月度回撤清仓未授权：{item['reason']}",
+                          detail={"stage": "unauthorized", "code": item["code"]})
+    for item in out["skipped"]:
+        chan_audit.record(db, ACTION_MONTH_LIQUIDATE, "chan_holdings", 0,
+                          label=item["code"], operator=operator,
+                          reason=f"月度回撤清仓未执行：{item['reason']}",
+                          detail={"stage": "skipped", **item})
+    db.commit()
+    remaining = _positions_from_filled(db, day)
+    out["remaining"] = [{"code": p["code"], "quantity": int(p["quantity"])}
+                        for p in remaining]
+    out["balanced"] = not remaining
+    chan_audit.record(db, ACTION_MONTH_LIQUIDATE, "chan_holdings", 0,
+                      label=str(day), operator=operator,
+                      reason=(f"月度回撤{float(dd_val)*100:.2f}%≥{threshold*100:.0f}%："
+                              f"生成{len(out['created'])}张、跳过{len(out['skipped'])}只、"
+                              f"未授权{len(out['unauthorized'])}只、"
+                              f"剩余持仓{len(remaining)}只"),
+                      detail={"monthly_dd": dd_val, "created": out["created"],
+                              "skipped": out["skipped"],
+                              "unauthorized": out["unauthorized"],
+                              "remaining": out["remaining"]})
+    db.commit()
+    return out
+
+
+# ---------------- 盘中止损（30 分钟已收线价，2026-12-02） ----------------
+
+def _last_closed_min30_close(code: str, day: str,
+                             expected_bar: Optional[str]) -> Optional[float]:
+    """当日该边界之前最后一根**已收线** 30 分钟根的收盘价；取不到返回 None。"""
+    if not expected_bar:
+        return None
+    try:
+        from .chan_data_service import _load_rows
+        rows = [r for r in (_load_rows(code, "A", period="min30") or [])
+                if str(r.get("date"))[:10] == day]
+    except Exception:  # noqa: BLE001
+        return None
+    limit = str(expected_bar).replace(":", "") + "00"
+    bars = [r for r in rows if str(r.get("second") or "") <= limit]
+    if not bars:
+        return None
+    last = max(bars, key=lambda r: str(r.get("second") or ""))
+    try:
+        px = float(last.get("close"))
+    except (TypeError, ValueError):
+        return None
+    if px != px or px <= 0:       # NaN / 非正价
+        return None
+    return px
+
+
+def intraday_stop_sheets(db, asof: Optional[str] = None,
+                         now_iso: Optional[str] = None,
+                         expected_bar: Optional[str] = None) -> Dict[str, Any]:
+    """盘中止损建单（T+1 生效）：已持仓且非当日买入，30 分钟收线价 ≤ 止损价即建 CLOSE。
+
+    与「收盘判据」分离：这里只做**价格**触发（初始止损 / stage≥2 移动止盈线），
+    不改 vendored 的日线/收盘类判据；也绝不使用未收盘的日线价当收盘价。
+    """
+    from core.engine.live.timing import now_shanghai
+    day = _as_date(asof) if asof else date.today()
+    now_str = now_iso or now_shanghai().isoformat()
+    out: Dict[str, Any] = {"asof": str(day), "boundary": expected_bar,
+                           "created": [], "skipped": [], "checked": 0}
+    if not expected_bar:
+        out["note"] = "未给 30 分钟边界，盘中价止损不判定"
+        return out
+    positions = _positions_from_filled(db, day)
+    if not positions:
+        return out
+    lines = _load_stop_lines()
+    from .chan_execution_service import create_sheet
+    for p in positions:
+        code, net = p["code"], int(p["quantity"])
+        out["checked"] += 1
+        if str(p.get("entry_date") or "")[:10] == str(day):
+            out["skipped"].append({"code": code, "reason": "T+1：当日买入不得当日卖出"})
+            continue
+        px = _last_closed_min30_close(code, str(day), expected_bar)
+        if px is None:
+            out["skipped"].append({"code": code,
+                                   "reason": f"{expected_bar} 前无已收线 30 分钟根"})
+            continue
+        stop = float(p.get("initial_stop") or 0)
+        line = 0.0
+        if int(p.get("tp_stage") or 0) >= 2:
+            saved = (lines.get(code) or {}).get("stop_line") or 0.0
+            line = float(saved)
+        ref = max(stop, line)
+        if ref <= 0:
+            out["skipped"].append({"code": code, "reason": "无有效止损价（初始止损/移动线均为 0）"})
+            continue
+        if px > ref:
+            continue
+        pending = _pending_tp_sheet(db, code, "SL")
+        if pending is not None:
+            out["skipped"].append({"code": code,
+                                   "reason": f"已有未完结 SL 单 #{pending.id}"})
+            continue
+        entry = float(p.get("entry_price") or 0)
+        atr = max((entry - stop) / 1.5, entry * 0.01) if entry > 0 and stop > 0 else 0.0
+        res = create_sheet(db, {
+            "trade_date": str(day), "code": code, "name": p.get("name"),
+            "source": f"盘中止损（{expected_bar} 30分钟收线）",
+            "signal_name": "SL", "signal_type": "CLOSE", "quantity": net,
+            "entry_price": entry, "stop_price": stop, "atr": atr,
+            "account": {"total_asset": _account_total_asset()},
+            "snapshot": {"intraday_price": px, "stop_ref": ref,
+                         "boundary": expected_bar},
+            "now_iso": now_str,
+        })
+        if res.get("id") and not res.get("error"):
+            out["created"].append({"code": code, "sheet_id": res.get("id"),
+                                   "price": px, "stop_ref": ref, "quantity": net})
+        else:
+            out["skipped"].append({"code": code,
+                                   "reason": f"建单失败：{res.get('error')}"})
+    return out

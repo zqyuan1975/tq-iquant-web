@@ -53,8 +53,8 @@ def test_chan_account_endpoint_exposes_platform_scope(monkeypatch):
     d = body["data"]
     assert d["platform_scope"]["state"] == "different"
     assert d["shared_with_platform"] is False
-    assert d["platform_scope"]["platform_field"] == "tq_trade.account"
-    assert d["platform_scope"]["chan_field"] == "chan.account.tdx"
+    assert d["platform_scope"]["platform_field"] == "平台账户"
+    assert d["platform_scope"]["chan_field"] == "缠论账户"
 
 
 def test_chan_routes_registered():
@@ -75,9 +75,13 @@ def test_chan_routes_registered():
     # + GET /account（账户绑定三态判定：same/different/unknown，2026-12-01）
     # + POST /sheet/{sheet_id}/retry（pending_send 待发送重试，2026-12-01）
     # + GET /drill（演练模式只读数据，2026-12-02）
-    assert len(paths) == 50
+    # + GET /holdings/account、GET /holdings/scope、POST /holdings/scope
+    #   （复盘第七节结构化持仓 / 外部持仓授权，2026-12-02）
+    assert len(paths) == 52
     assert "/api/chan/drill" in paths
     assert "/api/chan/sheet/{sheet_id}/retry" in paths
+    assert "/api/chan/holdings/account" in paths
+    assert "/api/chan/holdings/scope" in paths
     assert "/api/chan/backtest/{run_id}" in paths
     assert "/api/chan/sheet/{sheet_id}" in paths
     assert "/api/chan/sheet/{sheet_id}/hide" in paths
@@ -120,6 +124,7 @@ def test_three_step_gate_blocks_open_sheet(chan_db, monkeypatch):
         "entry_price": 10.0, "stop_price": 9.3, "atr": 0.35,
         "account": {"total_asset": 1000000}, "market_state": "震荡",
         "now_iso": "2025-06-30T14:35:00",
+        "monthly_dd": 0.0,
     }
     out = create_sheet(chan_db, payload)
     assert out["ok"] is False and "三步法闸" in out["error"]
@@ -152,6 +157,7 @@ def test_sheet_requires_manual_approval_before_execute(chan_db):
         "entry_price": 1500.0, "stop_price": 1420.0, "atr": 30.0,
         "account": {"total_asset": 100000000}, "market_state": "震荡",
         "now_iso": "2026-11-27T14:35:00",  # 铁律买入时段内
+        "monthly_dd": 0.0,
     })
     assert sheet["status"] == "draft"
 
@@ -221,6 +227,9 @@ def _valid_gate_payload(**overrides):
         "entry_price": 10.0, "stop_price": 9.3, "atr": 0.35,
         "account": {"total_asset": 1000000}, "market_state": "震荡",
         "now_iso": "2025-06-30T14:35:00",  # 铁律买入时段内
+        # 月度回撤显式给 0（已知）：未给=未知会按 fail-closed 暂停开仓，
+        # 本文件测的是其它闸，故显式喂一个「已测算」的值。
+        "monthly_dd": 0.0,
     }
     p.update(overrides)
     return p
@@ -352,6 +361,7 @@ def test_fill_sheet_and_holdings_monitor(chan_db):
         "entry_price": 12.0, "stop_price": 11.2, "atr": 0.35,
         "account": {"total_asset": 1000000}, "market_state": "震荡",
         "now_iso": "2025-06-30T14:35:00",
+        "monthly_dd": 0.0,
     })
     assert "error" not in sheet
     approve_sheet(sheet["id"], chan_db, operator="tester")

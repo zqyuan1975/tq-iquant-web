@@ -194,11 +194,11 @@ def data_health():
     return ok(data_svc.health())
 
 
-# ---------------- 候选票池（缠论票池 ≠ 条件选股池） ----------------
+# ---------------- 候选票池（缠论自有筛选口径） ----------------
 
 @router.get("/universe")
 def universe_status():
-    """票池现状：来源/规模/阈值，以及与「条件选股」的口径差异。
+    """票池现状：来源/规模/缠论自有筛选阈值（只讲缠论自己怎么筛）。
 
     ``enabled=false``（默认）时票池 = 缓存标的集合；``source=tq_full_market``
     且盘后重建过时，返回重建选出的标的数与上一次重建的各级数量。
@@ -503,6 +503,8 @@ def sheet_execute(sheet_id: int, payload: Dict[str, Any] = Body(default={}), db=
         engine=payload.get("engine"),
         mode=str(payload.get("mode") or "simulation"),
         price=payload.get("price"),
+        test_bypass=payload.get("test_bypass"),
+        confirm=payload.get("confirm"),
     )
     return ok(result) if result.get("ok") else err(422, result.get("error", "执行失败"), result)
 
@@ -658,6 +660,48 @@ def reconcile_fix(payload: Dict[str, Any] = Body(...), db=Depends(_db)):
 def holdings_curve(days: int = Query(default=60), db=Depends(_db)):
     """独立线持仓市值曲线（逐成交日净持仓 × 当日收盘，历史仓位复现小图）。"""
     return ok(holdings.daily_curve(db, days=days))
+
+
+# ---------------- 复盘第七节：当前接入账户的持仓（结构化） ----------------
+
+@router.get("/holdings/account")
+def holdings_account(date: Optional[str] = Query(default=None, description="YYYYMMDD（缺省今天）"),
+                     refresh: bool = Query(default=False, description="true=显式刷新柜台持仓"),
+                     db=Depends(_db)):
+    """复盘报告第七节「持仓信号监控」：**当前缠论接入账户的真实持仓**。
+
+    数据源只有两条：柜台只读探测（``chan_engine_probe``）+ 缠论已成交命令单；
+    不读 vendored ``state/portfolio.json``，也不读平台实盘会话持仓快照。
+    历史日期返回 ``mode=archive`` 且不带持仓（归档 markdown 由前端展示并标注）。
+    """
+    from core.chan import chan_account_holdings as account_holdings
+    return ok(account_holdings.view(db, date, refresh=refresh))
+
+
+@router.get("/holdings/scope")
+def holdings_scope_list(engine: Optional[str] = Query(default=None),
+                        mode: Optional[str] = Query(default=None)):
+    """外部持仓授权台账（逐票 enabled/时间/操作人；撤回行保留可见）。"""
+    from core.chan import chan_position_scope as scope
+    return ok(scope.status(engine, mode))
+
+
+@router.post("/holdings/scope")
+def holdings_scope_set(payload: Dict[str, Any] = Body(...), db=Depends(_db)):
+    """外部持仓逐个授权 / 撤回（授权后才纳入缠论实盘风控，未授权只展示不执行）。"""
+    from core.chan import chan_position_scope as scope
+    if payload.get("enabled") is None:
+        return err(422, "enabled 必填（true=授权纳入风控 / false=撤回）")
+    try:
+        result = scope.set_enabled(
+            db, payload.get("code"), bool(payload.get("enabled")),
+            engine=payload.get("engine"), mode=payload.get("mode"),
+            operator=str(payload.get("operator") or ""),
+            reason=str(payload.get("reason") or ""))
+    except ValueError as exc:
+        return err(422, str(exc))
+    return ok(result)
+
 
 
 @router.get("/chart")

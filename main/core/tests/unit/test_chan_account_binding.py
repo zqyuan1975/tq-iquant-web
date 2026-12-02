@@ -355,7 +355,7 @@ def test_unlocked_account_blocks_live_execution(db, monkeypatch):
 
     out = exec_svc.execute_sheet(r.id, db, engine="tdx_tq", mode="live")
     assert out["ok"] is False and out["rule"] == "account_unlocked"
-    assert "未锁定" in out["error"] and "chan.account.tdx" in out["error"]
+    assert "未锁定" in out["error"] and "缠论账户" in out["error"]
     db.refresh(r)
     assert r.status == "approved"
     assert "账户未锁定" in str(r.note or "")
@@ -385,9 +385,9 @@ def _set_tdx_pair(monkeypatch, chan_value, plat_value):
     [
         ("6611223344", "6611223344", "same", True, "相同"),
         ("6611223344", "8899001234", "different", False, "不同"),
-        ("6611223344", "", "unknown", None, "tq_trade.account 为空"),
-        ("", "8899001234", "unknown", None, "chan.account.tdx 为空"),
-        ("", "", "unknown", None, "chan.account.tdx 为空"),
+        ("6611223344", "", "unknown", None, "平台账户 为空"),
+        ("", "8899001234", "unknown", None, "缠论账户 为空"),
+        ("", "", "unknown", None, "缠论账户 为空"),
     ],
 )
 def test_platform_scope_three_states(monkeypatch, chan_value, plat_value, state,
