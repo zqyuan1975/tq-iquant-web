@@ -11,7 +11,10 @@ DATES = ["2026-11-24", "2026-11-25", "2026-11-26", "2026-11-27", "2026-11-30"]
 def _row(code: str, day: str, detail: dict, ma: int = 6) -> dict:
     return {"code": code, "date": day, "ma_score": ma,
             "wyckoff_score": sum(1 for v in detail.values() if v),
-            "wyckoff_detail": detail, "buy_action": "买入", "buy_signal": "二买+LPS"}
+            "wyckoff_detail": detail, "buy_action": "买入", "buy_signal": "二买+LPS",
+            # 2026-12-02 入场补口：窗口口径测试只关注威科夫窗口，其余闸给足通过条件
+            "week_trend_up": True, "amount": 1.2e8, "atr_pct": 0.03,
+            "target1": 12.0, "target2": 13.0, "r1": 1.6, "r2": 2.6}
 
 
 @pytest.fixture(autouse=True)

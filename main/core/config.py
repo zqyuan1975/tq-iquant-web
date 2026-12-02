@@ -227,6 +227,34 @@ def _defaults() -> dict:
         },
         "database": {
             "sqlite_path": "data/dev.db",
+            # 连接池（2026-11-30 开盘连接池被占满、实盘 tick 超时后外置可调）。
+            # 缺键时 core/db.py 同样按下列值兜底，此处补齐只为让三列对照
+            # （代码默认 / 源码 config.yaml / 封装模板）有真实第三列。
+            "pool_size": 15,
+            "max_overflow": 25,
+            "pool_pre_ping": True,
+            # 借出追踪：/api/system/db-pool 的 oldest 会给出线程名+调用栈
+            "track_checkouts": True,
+        },
+        # 日志轮转：daily_rotate=false 走原 RotatingFileHandler（10MB×5），
+        # true 按日切分（midnight）；backup_count 为保留份数。需重启生效。
+        "logging": {
+            "daily_rotate": False,
+            "backup_count": 14,
+        },
+        # 升级校验（core/services/upgrade_service.py）：默认关闭；开启后启动校验
+        # 数据库迁移版本，require_backup=true 时要求升级前有足够新的备份。
+        "upgrade": {
+            "enabled": False,
+            "require_backup": True,
+            "max_backup_age_hours": 24,
+        },
+        # 业务心跳探针（core/services/business_health.py）：默认关闭；开启后
+        # /health 附加 business，supervisor 按业务心跳判活。
+        "health": {
+            "business_probe_enabled": False,
+            "business_stall_seconds": 180,
+            "business_grace_seconds": 120,
         },
         # 内嵌数据备份（core/services/backup_service.py，进程内 daemon 调度）。
         # 每日 daily_at（Asia/Shanghai，默认 15:10 收盘后）用 VACUUM INTO 生成
@@ -546,6 +574,13 @@ def _defaults() -> dict:
             # 与 params_snapshot 不一致，只 WARNING + 决策事件（gate=params_drift）；
             # True ＝ 升级为 409 阻断启动（需先对齐参数）。
             "params_drift_block": False,
+            # 对账差异台账（C1，默认 true）：关闭时只发既有告警/事件，不落差异行。
+            # 代码侧 fallback 即 true（live_engine._ledger_enabled），此处补齐缺键。
+            "reconciliation_ledger_enabled": True,
+            # 审批队列：卖单默认豁免审批（仅 execution_mode=manual 有意义）
+            "approval_exempt_sells": True,
+            # 同代码 + 同日 + 同方向是否只认第一条外部信号预警（默认 true）
+            "external_signal_daily_dedup": True,
             # 涨跌停「兜底幅度」表（2026-12-01）：主路径用行情直给的当日涨停价/
             # 跌停价（TQ more_info 的 ZTPrice/DTPrice），**不做百分比推导**；只有
             # 行情缺字段/未滚动到今日时才按本表兜底，并在事件里标注「使用了兜底
@@ -650,6 +685,15 @@ def _defaults() -> dict:
                 "mode": "diagnose",
             },
         },
+        # 公司行为检测（只写诊断/日志，不参与交易或记账判定）。
+        # 默认值与 core/services/corporate_action_audit.py::DEFAULT_CONFIG 一致。
+        "corporate_action_audit": {
+            "enabled": True,
+            "lookback_days": 250,
+            "min_drop_pct": 1.0,
+            "match_tolerance_days": 5,
+            "max_codes": 0,
+        },
         # 资金池（docs/plans/0019 / 0020 / 0021）：四个开关默认全关。
         # 关闭时额度推导器不计算、不落库、不影响任何既有回测/实盘结果；
         # A 阶段只提供纯计算（A4 的只读接口与 UI 另行接入）。
@@ -664,7 +708,12 @@ def _defaults() -> dict:
         "chan": {
             "enabled": True,
             "vendor_dir": "vendor/chan_v12",
-            "require_manual_approval": True,  # 命令单 draft→approved 必须人工确认
+            # 人工确认不设配置开关：draft→approved 只由人工/自动交易开关驱动，
+            # 删掉原来的 require_manual_approval（代码从不读取，属假开关）。
+            # 执行前 fail-closed 校验（2026-12-01）：实盘下单前先探活引擎，再核对
+            # 账户持仓。代码侧 fallback 即 true（chan_engine_probe），此处补齐缺键。
+            "preflight_enabled": True,
+            "preflight_position_check": True,
             # 自动交易开关（默认关）：开启后调度器生成的 draft 单自动「批准→执行」，
             # 仍走完整纪律闸/交易互斥/买入时段/生命周期守护；关闭即回到人工确认。
             "auto_trade_enabled": False,
@@ -786,11 +835,11 @@ def _defaults() -> dict:
             },
             # 候选票池来源（2026-12-01）：默认关闭——票池 = vendored 缓存里已有
             # A_*_day.json 的标的集合（冻结池），行为逐字不变。
-            # 开启 source: tq_full_market 后，盘后复盘窗口按原包条件选股口径重建：
+            # 开启 source: tq_full_market 后，盘后复盘窗口按原包自有口径重建：
             # 总市值分档（主板200/创业板100/科创板150亿）+ 换手率 2%-15%（低换手
             # 蓝筹轨 0.5%-2%）+ 近20日真实日均成交额 30亿×量能系数 + 剔 ST/退市/
-            # 妖股/暴雷；阈值唯一出口是 vendor/chan_v12/config.yaml 的 screening 段。
-            # 注意：缠论票池 ≠ 条件选股池（后者按流通市值 20 亿 + 次新 365 天）。
+            # 妖股/暴雷，不设次新剔除；阈值唯一出口是 vendor/chan_v12/config.yaml
+            # 的 screening 段。
             "universe": {
                 "enabled": False,
                 "source": "cache_files",   # cache_files=冻结缓存 | tq_full_market=盘后重建

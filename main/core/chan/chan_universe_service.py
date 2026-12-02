@@ -3,7 +3,7 @@
 ## 票池从哪来（原包实测结论）
 
 两份原包（``chan-woolfolk-quantv1.2原包`` / ``chan-woolfolk-quant_v1.2``）里，
-缠论候选票池 = **通达信条件选股**（``tdx_screener`` 自然语言查询）落盘的
+缠论候选票池 = **通达信选股器**（``tdx_screener`` 自然语言查询）落盘的
 ``state/data_cache/screener_{tag}.json``，再经 ``strategy/screening.py`` 的
 ``liquidity_filter`` + ``risk_filter`` 得到的 ``filtered_codes``：
 
@@ -18,11 +18,12 @@
 用平台 TQ 全市场快照替代 MCP 调用，筛选口径原样复用 vendored ``screening``（配置唯一
 出口，阈值默认值即原包值），不在这里重新实现任何阈值。
 
-## 与「条件选股」的口径差异（页面/接口必须明示）
+## 口径自述（页面/接口只讲缠论自己怎么筛）
 
-平台条件选股（``core/selection``）的硬闸门是 **流通市值 20 亿** + 次新 365 天 + ST/退市，
-与本票池完全独立：15 亿流通市值的票被条件选股挡住、却可能进缠论票池并建单，这是设计
-如此，不是数据错误。
+筛选口径就是下面这套**自有**规则：总市值分档（主板 200 亿 / 创业板 100 亿 /
+科创板 150 亿）、换手率区间、近 20 日真实日均成交额 × 大盘量能系数、妖股/暴雷
+判据，**不设次新剔除**。页面与接口只披露这套口径本身，不再并列其他选股模块的
+闸门做对照。
 
 ## 默认行为
 
@@ -32,6 +33,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 from datetime import datetime
@@ -109,14 +111,44 @@ def _cache_dir() -> Path:
     return Path(vendor_path()) / "state" / "data_cache"
 
 
+#: 后缀名文件告警只发一次（进程级），避免每轮刷新刷屏
+_SUFFIX_WARNED = False
+
+
+def stem_code(stem: str) -> str:
+    """从 ``A_<代码>_day`` 这类文件名 stem 取 6 位代码，容忍历史后缀名。
+
+    历史写入路径曾落 ``A_000002.SZ_day.json``（带市场后缀），而 vendored
+    ``load_kline_cache`` 只认 ``A_000002_day.json`` → 出现「池里有、永远读不到」
+    （2026-12-01 实测 60 只被静默算成 excluded_no_bar）。这里统一归一化为 6 位并
+    **只 warn 一次**，把命名不合规暴露出来而不是静默吞掉。
+    """
+    global _SUFFIX_WARNED
+    parts = stem.split("_")
+    raw = parts[1] if len(parts) >= 2 else ""
+    if not raw:
+        return ""
+    if "." in raw:
+        if not _SUFFIX_WARNED:
+            _SUFFIX_WARNED = True
+            logging.getLogger("core.chan.universe").warning(
+                "chan 缓存文件名带市场后缀（Loader 只认 A_<6位>_day.json）：示例 %s；"
+                "已按 6 位归一，建议改名以免该票读不到日K", stem)
+        return norm_code(raw)
+    return raw
+
+
 def cache_codes() -> List[str]:
-    """vendored 缓存里已有日线的标的（现状票池 = 这一集合）。"""
+    """vendored 缓存里已有日线的标的（现状票池 = 这一集合）。
+
+    文件名统一走 :func:`stem_code` 归一（带市场后缀的历史文件也能读出来并告警一次）。
+    """
     codes = []
     try:
         for p in _cache_dir().glob("A_*_day.json"):
-            parts = p.stem.split("_")
-            if len(parts) >= 2:
-                codes.append(parts[1])
+            code = stem_code(p.stem)
+            if code:
+                codes.append(code)
     except OSError:
         return []
     return sorted(set(codes))
@@ -186,19 +218,8 @@ def _thresholds() -> Dict[str, Any]:
     return out
 
 
-def _selection_thresholds() -> Dict[str, Any]:
-    """条件选股（另一套闸门）的对照阈值，仅用于页面/接口披露差异。"""
-    try:
-        from core.selection import engine as _engine
-        min_float_mv = float(getattr(_engine, "MIN_FLOAT_MV", 20.0))
-    except Exception:  # noqa: BLE001
-        min_float_mv = 20.0
-    return {"市值口径": "流通市值", "流通市值下限亿": min_float_mv,
-            "剔除ST": True, "剔除退市": True, "剔除次新": True, "次新天数": 365}
-
-
 def pool_status() -> Dict[str, Any]:
-    """票池现状（接口披露：来源、规模、阈值、与条件选股的口径差异）。"""
+    """票池现状（接口披露：来源、规模与缠论自有筛选阈值）。"""
     cache = cache_codes()
     selected = active_codes()
     merged = merged_codes(cache)
@@ -216,10 +237,10 @@ def pool_status() -> Dict[str, Any]:
             "built_at", "day", "requested", "pool_size", "after_liquidity",
             "after_risk", "added", "notes")} if payload else None,
         "chan_thresholds": _thresholds(),
-        "selection_thresholds": _selection_thresholds(),
-        "note": ("缠论票池 ≠ 条件选股池：缠论按原包条件选股口径（总市值分档、换手率、"
-                 "近20日均额、妖股/暴雷），不设次新剔除；平台条件选股按流通市值 20 亿 + "
-                 "次新 365 天。两边独立，同一只票一边过一边不过属正常。"),
+        "note": ("缠论票池按原包自有口径筛选：总市值分档（主板/创业板/科创板各自下限）、"
+                 "换手率区间、近 20 日真实日均成交额 × 大盘量能系数、妖股/暴雷判据，"
+                 "不设次新剔除。默认关闭重建时票池 = 已缓存 K 线标的，不设市值闸；"
+                 "开启后仅全市场重建结果并入。"),
     }
 
 
@@ -239,6 +260,25 @@ def _pick(row: Dict[str, Any], keys: Tuple[str, ...]) -> Optional[float]:
             except (TypeError, ValueError):
                 continue
     return None
+
+
+def _turnover_of(info: Dict[str, Any], day: str) -> Tuple[Optional[float], str]:
+    """换手率（百分数）与来源：``fHSL>0`` 直接用；0/缺 → 金额口径回退；否则不可用。
+
+    ``fHSL`` 是「今日」实时换手率：非交易时段或历史回放时全表为 0（2026-12-02
+    08:27 实测 5547/5584），**不能当真实 0 参与筛选**，否则流动性闸等于失效
+    （漏斗退化成 4→2）。回退口径仅在快照 ``HqDate`` 就是目标日时成立：
+    ``CJJEPre1``（上一交易日成交额，万元）/ ``Ltsz``（流通市值，亿元）。
+    """
+    hsl = _pick(info, _HSL_KEYS)
+    if hsl is not None and hsl > 0:
+        return hsl, "fHSL"
+    hq = str(info.get("HqDate") or "")
+    amt_prev = _pick(info, ("CJJEPre1",))
+    ltsz = _pick(info, ("Ltsz",))
+    if hq == str(day).replace("-", "") and amt_prev and ltsz and amt_prev > 0:
+        return round(amt_prev * 1e4 / (ltsz * 1e8) * 100, 4), "金额口径"
+    return None, "不可用"
 
 
 def _name_map() -> Dict[str, str]:
@@ -296,7 +336,9 @@ def _fetch_market(day: str) -> Tuple[List[str], List[Dict[str, Any]], Dict[str, 
 
     names = _name_map()
     rows: List[Dict[str, Any]] = []
-    missing = {"turnover_missing": 0, "market_cap_missing": 0, "name_missing": 0}
+    missing = {"turnover_missing": 0, "turnover_fallback": 0,
+               "turnover_unavailable": 0, "market_cap_missing": 0, "name_missing": 0}
+    hq_dates: Dict[str, int] = {}
     need_gp: List[tuple] = []
     for code, symbol in zip(codes, symbols):
         info = more.get(symbol) or more.get(code) or {}
@@ -306,11 +348,21 @@ def _fetch_market(day: str) -> Tuple[List[str], List[Dict[str, Any]], Dict[str, 
             missing["name_missing"] += 1
             continue  # 名称未知时 ST/退市闸无法判定 → fail-closed 排除
         row["sec_name"] = name
-        hsl = _pick(info, _HSL_KEYS)
-        if hsl is None:
-            missing["turnover_missing"] += 1
-        else:
+        hq = str(info.get("HqDate") or "")
+        if hq:
+            hq_dates[hq] = hq_dates.get(hq, 0) + 1
+        hsl, hsl_src = _turnover_of(info, day)
+        if hsl_src == "fHSL":
             row["换手率"] = hsl
+        elif hsl_src == "金额口径":
+            row["换手率"] = hsl
+            row["换手率来源"] = "CJJEPre1/Ltsz（fHSL=0 回退，金额口径）"
+            missing["turnover_missing"] += 1
+            missing["turnover_fallback"] += 1
+        else:
+            row["换手率不可用"] = True
+            missing["turnover_missing"] += 1
+            missing["turnover_unavailable"] += 1
         amt = _pick(info, _AMT_KEYS)
         if amt is not None:
             row["成交额"] = amt * 1e4      # CJJEPre1 万元 → 元
@@ -342,6 +394,9 @@ def _fetch_market(day: str) -> Tuple[List[str], List[Dict[str, Any]], Dict[str, 
                 missing["market_cap_missing"] += 1
     if more_error:
         missing["more_info_error"] = more_error
+    if hq_dates:
+        # 快照对应的交易日（用于判断「历史回放拿今日快照」这类口径错配）
+        missing["hq_date"] = max(hq_dates.items(), key=lambda kv: kv[1])[0]
     return codes, rows, missing
 
 
@@ -538,9 +593,15 @@ def minute_state(code: str, day: Optional[str] = None) -> Dict[str, Any]:
     """
     c6 = norm_code(code)
     d = str(day or datetime.now().strftime("%Y-%m-%d"))[:10]
+    path = _cache_dir() / f"A_{c6}_min30.json"
+    if not path.exists():
+        # 历史后缀名文件（A_000002.SZ_min30.json）不该让该票被当成「无 30 分钟数据」
+        legacy = sorted(_cache_dir().glob(f"A_{c6}.*_min30.json"))
+        if legacy:
+            path = legacy[0]
+            stem_code(legacy[0].stem)  # 触发一次命名告警
     try:
-        rows = json.loads((_cache_dir() / f"A_{c6}_min30.json")
-                          .read_text(encoding="utf-8")).get("rows") or []
+        rows = json.loads(path.read_text(encoding="utf-8")).get("rows") or []
     except (OSError, ValueError, KeyError, TypeError):
         rows = []
     last = str(rows[-1].get("date") or "")[:10] if rows else ""
@@ -772,7 +833,7 @@ def rebuild(day: Optional[str] = None,
         notes.append("总市值缺失 %d 只（GP16/快照均无值 → 无法过市值闸）"
                      % missing["market_cap_missing"])
     if missing.get("name_missing"):
-        notes.append("名称缺失 %d 只（无法判定 ST/退市 → fail-closed 排除）"
+        notes.append("名称缺失 %d 只（无法判定 ST/退市 → 按排除处理）"
                      % missing["name_missing"])
     if refresh_out and not refresh_out.get("ok"):
         notes.append("新增标的补日K失败：%s（分批+断点续跑，下一轮从断点继续）"

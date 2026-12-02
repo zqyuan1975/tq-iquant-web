@@ -48,13 +48,16 @@ class FakeChannel:
     """桩通道：heartbeat / query_positions 行为按用例给定。"""
 
     def __init__(self, online=True, positions=None, probe_error=None,
-                 hb_raises=False, pos_raises=False):
+                 hb_raises=False, pos_raises=False, assets=None,
+                 asset_raises=False):
         self._online = online
         self._positions = positions
         self.last_probe_error = probe_error
         self.last_error = ""
         self._hb_raises = hb_raises
         self._pos_raises = pos_raises
+        self._assets = assets
+        self._asset_raises = asset_raises
         self.hb_calls = 0
         self.pos_calls = 0
 
@@ -69,6 +72,11 @@ class FakeChannel:
         if self._pos_raises:
             raise RuntimeError("读取持仓失败：账户句柄不存在")
         return self._positions
+
+    def get_asset(self):
+        if self._asset_raises:
+            raise RuntimeError("资产查询失败：账户未登录")
+        return self._assets
 
 
 def _pos(code="000001", volume=1000, available=1000, cost=10.0):
@@ -177,6 +185,48 @@ def test_empty_tdx_positions_is_trusted(_isolated_probe):
     assert ch.hb_calls == 0
 
 
+# ---------------- ②b 账户资产快照（总资产/可用） ----------------
+
+def test_assets_snapshot_normalizes_fields(_isolated_probe):
+    snap = _isolated_probe.asset_snapshot("tdx_tq", "live", dispatcher=FakeChannel(
+        assets={"total_asset": 123456.78, "available": 2345.67,
+                "market_value": 121111.11}))
+    assert snap["ok"] is True
+    assert snap["total_asset"] == 123456.78 and snap["available"] == 2345.67
+    assert snap["at"] and snap["error"] is None
+
+
+def test_assets_read_failure_is_unknown_not_zero(_isolated_probe):
+    """读不到资产 ≠ 零资产：ok=False + 原因，绝不返回 0 冒充。"""
+    snap = _isolated_probe.asset_snapshot(
+        "tdx_tq", "live", dispatcher=FakeChannel(asset_raises=True))
+    assert snap["ok"] is False
+    assert snap["total_asset"] is None and snap["available"] is None
+    assert "账户未登录" in snap["error"]
+
+
+def test_assets_failure_keeps_last_success(_isolated_probe):
+    probe = _isolated_probe
+    probe.asset_snapshot("tdx_tq", "live",
+                         dispatcher=FakeChannel(assets={"total_asset": 100000.0,
+                                                        "available": 50000.0}))
+    snap = probe.asset_snapshot("tdx_tq", "live",
+                                dispatcher=FakeChannel(asset_raises=True))
+    assert snap["ok"] is False and snap["total_asset"] == 100000.0
+    assert snap["last_ok_at"] is not None and snap["error"]
+
+
+def test_status_includes_cached_assets(_isolated_probe):
+    probe = _isolated_probe
+    probe.asset_snapshot("tdx_tq", "live",
+                         dispatcher=FakeChannel(assets={"total_asset": 88888.0,
+                                                        "available": 6666.0}))
+    row = next(e for e in probe.status("live")["engines"]
+               if e["engine"] == "tdx_tq")
+    assert row["assets"]["ok"] is True and row["assets"]["total_asset"] == 88888.0
+    assert row["assets"]["available"] == 6666.0
+
+
 # ---------------- ③ 下单前 fail-closed 校验 ----------------
 
 def test_preflight_blocks_engine_offline(_isolated_probe):
@@ -268,16 +318,21 @@ def test_status_never_probes(monkeypatch, _isolated_probe):
 
 
 def test_probe_with_positions_returns_combined_state(_isolated_probe):
-    """显式探测端点：探活 + 持仓快照合并成一个状态（前端一张卡片）。"""
+    """显式探测端点：探活 + 资产/持仓快照合并成一个状态（前端一张卡片）。"""
     import core.chan.chan_engine_probe as mod
-    orig_probe, orig_pos = mod.probe, mod.position_snapshot
+    orig = (mod.probe, mod.position_snapshot, mod.asset_snapshot,
+            mod._build_dispatcher)
     try:
+        mod._build_dispatcher = lambda *a, **k: object()
         mod.probe = lambda *a, **k: {"engine": "tdx_tq", "mode": "live", "online": True}
         mod.position_snapshot = lambda *a, **k: {"ok": True, "count": 0, "rows": []}
+        mod.asset_snapshot = lambda *a, **k: {"ok": True, "total_asset": 123456.78}
         data = mod.probe_with_positions("tdx_tq", "live")
     finally:
-        mod.probe, mod.position_snapshot = orig_probe, orig_pos
+        (mod.probe, mod.position_snapshot, mod.asset_snapshot,
+         mod._build_dispatcher) = orig
     assert data["online"] is True and data["positions"]["ok"] is True
+    assert data["assets"]["total_asset"] == 123456.78
     assert data["mode"] == "live"
 
 

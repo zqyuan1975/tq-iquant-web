@@ -36,6 +36,8 @@ logger = logging.getLogger("core.chan.engine_probe")
 #: 探测台账键：(引擎, 模式)。模式影响桥 URL（live=真实资金桥 / 其余=仿真桥）。
 _STATE: Dict[Tuple[str, str], Dict[str, Any]] = {}
 _POS: Dict[Tuple[str, str], Dict[str, Any]] = {}
+#: 账户资产台账（只读）：总资产/可用/市值 + 读取时刻，供页面与失败原因展示。
+_ASSET: Dict[Tuple[str, str], Dict[str, Any]] = {}
 _LOCK = threading.Lock()
 
 #: 桥探活失败分类 → 可读原因（与 HttpBridgeDispatcher.heartbeat 的 last_probe_error 同源）。
@@ -130,6 +132,7 @@ def reset() -> None:
     with _LOCK:
         _STATE.clear()
         _POS.clear()
+        _ASSET.clear()
 
 
 # ---------------------------------------------------------------------------
@@ -375,6 +378,126 @@ def _positions_view(st: Dict[str, Any], now: Optional[datetime] = None) -> Dict[
 
 
 # ---------------------------------------------------------------------------
+# 账户资产快照（只读）
+# ---------------------------------------------------------------------------
+
+_ASSET_FIELDS = ("total_asset", "available", "market_value", "balance", "frozen")
+
+
+def _normalize_asset(dispatcher, engine: str) -> Dict[str, Any]:
+    """通道资产 → {total_asset, available, market_value, balance, frozen}。
+
+    与平台 ``account_preview_by_engine`` 同源：tdx/桥用 ``get_asset``，同花顺用
+    ``get_account``（返回行列表）。读不到资产时抛异常——**绝不返回全 0 冒充**。
+    """
+    row: Any = None
+    getter = getattr(dispatcher, "get_asset", None)
+    if callable(getter):
+        row = getter()
+    else:
+        get_acc = getattr(dispatcher, "get_account", None)
+        if callable(get_acc):
+            rows = get_acc()
+            if rows is None:
+                raise RuntimeError(str(getattr(dispatcher, "last_error", "") or "")
+                                   or "账户资产查询无返回（读失败 ≠ 零资产）")
+            row = rows[0] if isinstance(rows, list) and rows else {}
+    if not isinstance(row, dict) or not row:
+        raise RuntimeError(str(getattr(dispatcher, "last_error", "") or "")
+                           or "通道未返回账户资产（客户端未登录/桥未运行）")
+
+    def num(*keys):
+        for k in keys:
+            v = row.get(k)
+            if v is None:
+                continue
+            try:
+                return float(v)
+            except (TypeError, ValueError):
+                continue
+        return None
+
+    out = {
+        "total_asset": num("total_asset", "total_assets", "Asset", "Zzc"),
+        "available": num("available", "cash", "Cash", "Kyzj", "EnableBalance"),
+        "market_value": num("market_value", "MarketValue", "Cszsz", "Gpszsz"),
+        "balance": num("balance", "Balance", "Zye"),
+        "frozen": num("frozen", "frozen_cash", "TotalFreeze", "Djzj"),
+    }
+    if (out["market_value"] is None and out["total_asset"] is not None
+            and out["available"] is not None):
+        out["market_value"] = round(out["total_asset"] - out["available"], 2)
+    if out["total_asset"] is None and out["available"] is None:
+        raise RuntimeError("通道返回的账户资产缺少总资产/可用资金字段（字段：%s）"
+                           % ", ".join(sorted(map(str, row.keys())))[:120])
+    return out
+
+
+def record_assets(engine: str, mode: str, ok: bool,
+                  row: Optional[Dict[str, Any]] = None,
+                  error: Optional[str] = None,
+                  at: Optional[datetime] = None) -> Dict[str, Any]:
+    """写入资产台账；读失败保留上次成功的数字与时间（页面标注「上次」）。"""
+    eng, md = _key(engine, mode)
+    now = at or _now()
+    with _LOCK:
+        prev = _ASSET.get((eng, md)) or {}
+        if ok:
+            entry = {"ok": True, "at": now, "last_ok_at": now, "error": None}
+            for k in _ASSET_FIELDS:
+                entry[k] = (row or {}).get(k)
+        else:
+            entry = {"ok": False, "at": now,
+                     "last_ok_at": prev.get("last_ok_at"),
+                     "error": str(error or "账户资产读取失败")}
+            for k in _ASSET_FIELDS:
+                entry[k] = prev.get(k)
+        _ASSET[(eng, md)] = entry
+        return dict(entry)
+
+
+def cached_assets(engine: str, mode: str = "live") -> Dict[str, Any]:
+    """读已缓存的资产快照（不连柜台），供状态视图使用。"""
+    eng, md = _key(engine, mode)
+    with _LOCK:
+        entry = dict(_ASSET.get((eng, md)) or {})
+    return _assets_view(entry)
+
+
+def asset_snapshot(engine: str, mode: str = "live",
+                   dispatcher: Any = None) -> Dict[str, Any]:
+    """只读账户资产并写台账（与持仓快照同一纪律：读失败 ≠ 零资产）。"""
+    eng, md = _key(engine, mode)
+    owned = dispatcher is None
+    try:
+        if owned:
+            dispatcher = _build_dispatcher(eng, md)
+        st = record_assets(eng, md, True, row=_normalize_asset(dispatcher, eng))
+    except Exception as exc:  # noqa: BLE001 — 读失败转 ok=False，绝不冒充零资产
+        st = record_assets(eng, md, False, error=str(exc))
+    finally:
+        if owned:
+            _safe_close(eng, dispatcher)
+    return _assets_view(st)
+
+
+def _assets_view(st: Dict[str, Any], now: Optional[datetime] = None) -> Dict[str, Any]:
+    now = now or _now()
+    return {
+        "ok": bool(st.get("ok")),
+        "at": _iso(st.get("at")),
+        "last_ok_at": _iso(st.get("last_ok_at")),
+        "age_seconds": _age_seconds(st.get("last_ok_at"), now),
+        "total_asset": st.get("total_asset"),
+        "available": st.get("available"),
+        "market_value": st.get("market_value"),
+        "balance": st.get("balance"),
+        "frozen": st.get("frozen"),
+        "error": st.get("error"),
+    }
+
+
+# ---------------------------------------------------------------------------
 # 下单前校验（fail-closed）
 # ---------------------------------------------------------------------------
 
@@ -424,28 +547,21 @@ def account_gate(engine: str, mode: str = "live",
         except Exception as exc:  # noqa: BLE001
             return _block(
                 "account_unknown",
-                "缠论账户解析异常（%s / %s）：%s——无法确认下单落在哪个账户，"
-                "已拒绝下单（fail-closed）。请检查 config 后到页面「拉取账户」重新锁定"
-                % (engine, mode, exc), {"account": None})
+                "缠论账户解析异常：%s——无法确认下单落在哪个账户，"
+                "已拒绝下单。请检查账户设置后到页面「拉取账户」重新锁定"
+                % exc, {"account": None})
     if not acct:
         return _block(
             "account_unknown",
-            "缠论账户解析为空（%s / %s）：拿不到账户/通道标识就无法确认下单账户，"
-            "已拒绝下单（fail-closed，不再默认放行）——请到页面「拉取账户」选中或"
-            "手填后重试" % (engine, mode), {"account": {}})
+            "缠论账户未配置：拿不到账户/通道标识就无法确认下单账户，"
+            "已拒绝下单——请到页面「拉取账户」选中或手填后重试", {"account": {}})
     if not acct.get("locked") and not _allow_shared():
-        from .chan_broker import lock_key
-        try:
-            key = lock_key(engine, mode)
-        except Exception:  # noqa: BLE001
-            key = "account"
         return _block(
             "account_unlocked",
-            "缠论账户未锁定（config.chan.account.%s 为空）：当前会落到平台那个账户 "
-            "(%s)，按「账户由用户显式锁定、系统不猜」的口径已拒绝下单——请在页面"
-            "「拉取账户」选中或手填后重试；确认要共用平台账户则置 "
-            "chan.account.allow_shared_platform: true"
-            % (key, (acct or {}).get("label") or "未知"),
+            "缠论账户未锁定：当前会落到平台那个账户 (%s)，按「账户由用户显式锁定、"
+            "系统不猜」的规则已拒绝下单——请在页面「拉取账户」选中或手填后重试；"
+            "确认要共用平台账户请显式开启「允许共用平台账户」"
+            % ((acct or {}).get("label") or "未知"),
             {"account": acct})
     return {"ok": True, "rule": None, "error": None, "detail": {"account": acct}}
 
@@ -492,8 +608,8 @@ def preflight(engine: str, mode: str, code: str, signal_type: str, quantity: int
             str(engine), "引擎无响应")
         return _block(
             "engine_offline",
-            "引擎离线（%s / %s，%s）：%s——已拒绝下单（fail-closed），"
-            "恢复通道后重新执行" % (engine, mode, acct_text, reason), detail)
+            "引擎离线（%s）：%s——已拒绝下单，"
+            "恢复通道后重新执行" % (acct_text, reason), detail)
 
     if not position_check_enabled():
         return {"ok": True, "rule": None, "error": None,
@@ -504,7 +620,7 @@ def preflight(engine: str, mode: str, code: str, signal_type: str, quantity: int
     if not snap.get("ok"):
         return _block(
             "positions_unknown",
-            "%s 持仓状态未知：%s——无法核对持仓/可卖数量，已拒绝下单（fail-closed）"
+            "%s 持仓状态未知：%s——无法核对持仓/可卖数量，已拒绝下单"
             % (acct_text, snap.get("error") or "持仓读取失败"), detail)
 
     row = _find(snap.get("rows") or [], code6)
@@ -592,8 +708,10 @@ def status(mode: Optional[str] = None) -> Dict[str, Any]:
             st = dict(_STATE.get((eng, md)) or _blank_state(eng, md))
             pos = dict(_POS.get((eng, md)) or {"ok": False, "at": None,
                                                "rows": [], "error": None})
+            asset = dict(_ASSET.get((eng, md)) or {"ok": False, "at": None})
             view = _state_view(st, now)
             view["positions"] = _positions_view(pos, now)
+            view["assets"] = _assets_view(asset, now)
             view["account"] = binds.get(eng)
             views.append(view)
     return {
@@ -606,10 +724,24 @@ def status(mode: Optional[str] = None) -> Dict[str, Any]:
 
 
 def probe_with_positions(engine: str, mode: Optional[str] = None) -> Dict[str, Any]:
-    """显式探测（页面按钮）：探活 + 一次账户持仓快照，返回该引擎完整状态。"""
+    """显式探测（页面按钮）：探活 + 一次账户资产/持仓快照，返回该引擎完整状态。
+
+    三者复用同一个 dispatcher（一次建连，避免重复抢 TQ 锁）；构造失败时交给
+    各步骤自行记录失败原因，页面仍能看到「离线 + 原因」而不是空白。
+    """
     md = str(mode or default_mode())
     eng = str(engine or default_engine())
-    engine_state = probe(eng, md)
-    positions = position_snapshot(eng, md)
-    return dict(engine_state, positions=positions, mode=md,
+    dispatcher = None
+    try:
+        dispatcher = _build_dispatcher(eng, md)
+    except Exception:  # noqa: BLE001 — 失败由 probe/资产/持仓各自记台账
+        dispatcher = None
+    try:
+        engine_state = probe(eng, md, dispatcher=dispatcher)
+        positions = position_snapshot(eng, md, dispatcher=dispatcher)
+        assets = asset_snapshot(eng, md, dispatcher=dispatcher)
+    finally:
+        if dispatcher is not None:
+            _safe_close(eng, dispatcher)
+    return dict(engine_state, positions=positions, assets=assets, mode=md,
                 account=_bindings(md).get(eng))

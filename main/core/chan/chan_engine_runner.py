@@ -49,33 +49,6 @@ def _run_vendor(label: str, code: str, argv: List[str], cwd: str,
     if proc.returncode != 0:
         raise RuntimeError(failure_message(label, proc, cmd))
 
-_RUNNER = """\
-import json, os, sys
-root = sys.argv[1]
-inp = sys.argv[2]
-os.chdir(root)
-sys.path.insert(0, root)
-cfg = json.load(open(inp, encoding="utf-8"))
-import pandas as pd
-from data.tdx_client import set_asof_date
-from backtest.backtest_engine import run_backtest
-set_asof_date(cfg.get("asof"))
-dfs = {}
-for code, rows in cfg["dfs"].items():
-    dfs[code] = pd.DataFrame(rows)
-result = run_backtest(dfs)
-set_asof_date(None)
-out = {
-    "stats": result.get("stats") or {},
-    "trades": result.get("trades") or [],
-    "skipped": result.get("skipped") or [],
-    "notes": result.get("notes") or [],
-    "n_symbols": result.get("n_symbols", 0),
-}
-json.dump(out, open(cfg["out"], "w", encoding="utf-8"), ensure_ascii=False, default=str)
-"""
-
-
 _SIGNAL_RUNNER = """\
 import json, os, sys
 root = sys.argv[1]
@@ -84,7 +57,8 @@ os.chdir(root)
 sys.path.insert(0, root)
 cfg = json.load(open(inp, encoding="utf-8"))
 
-from data.tdx_client import set_asof_date, load_kline_cache, market_name_of
+from data.tdx_client import (set_asof_date, load_kline_cache, market_name_of,
+                             ensure_week_from_day)
 from core.indicators import calc_ma_score
 
 # 个股真实名称来自 TQ 股票列表缓存（state/name_map.json 的 names 段）；
@@ -120,6 +94,43 @@ def num(x):
     except (TypeError, ValueError):
         return None
 
+def _struct_low(df, btype, cur):
+    \"\"\"买点结构低点（近端结构位）：与 vendored buy_points 的 clamp 入参同源。
+
+    二买取最近向下笔低点×0.995、类二买取中枢上沿×0.99、一买取入场价−5%（与
+    vendored 三处 `_clip_stop` 的结构位完全同口径）。仅供持仓端「结构低点破位」
+    止损使用；取不到时返回 (None, 原因)，绝不填 0 冒充。
+    \"\"\"
+    try:
+        from core.chan import find_bi, find_zhongshu
+        bis = find_bi(df)
+        downs = [b for b in bis if b.get("type") == "down"]
+        t = str(btype or "")
+        if "类二买" in t:
+            zs = find_zhongshu(bis)
+            if zs and float(zs[-1].get("zg") or 0) > 0:
+                return round(float(zs[-1]["zg"]) * 0.99, 4), "zhongshu_zg*0.99"
+            return None, "类二买无中枢上沿（结构低点不可得）"
+        if "一买" in t:
+            if cur and float(cur) > 0:
+                return round(float(cur) * 0.95, 4), "entry*-5%(一买结构代理)"
+            return None, "一买入场价缺失"
+        if downs and float(downs[-1].get("low") or 0) > 0:
+            return round(float(downs[-1]["low"]) * 0.995, 4), "down_bi_low*0.995"
+        return None, "无向下笔（结构低点不可得）"
+    except Exception as exc:   # noqa: BLE001 结构低点算不出不影响信号本身
+        return None, "结构低点计算失败：%s" % exc
+
+# 周线数据（优先周线缓存，缺失则由日线重采样）：入场「周线↑」必要条件用。
+def _week_of(code):
+    try:
+        dfw = load_kline_cache(code, "week")
+        if dfw is None or len(dfw) < 15:
+            dfw = ensure_week_from_day(code)
+        return dfw
+    except Exception:
+        return None
+
 set_asof_date(cfg.get("asof"))
 rows = []
 for code in cfg["codes"]:
@@ -127,7 +138,7 @@ for code in cfg["codes"]:
         df = load_kline_cache(code, "day")
         if df is None or len(df) < 30:
             continue
-        buy = analyze_buy_signals(df, None, None) or {}
+        buy = analyze_buy_signals(df, _week_of(code), None) or {}
         rec = buy.get("recommendation") or {}
         sp = bool(spring_signal(df).get("detected"))
         st = bool(st_signal(df).get("detected"))
@@ -163,6 +174,8 @@ for code in cfg["codes"]:
                         bias20 = round((float(_c.iloc[-1]) / _ma20 - 1) * 100, 2)
             except Exception:
                 flags, lu_cnt, amp20, chg60, bias20 = [], 0, None, None, None
+        _cur = num(last.get("close")) or 0.0
+        _bl, _bl_src = _struct_low(df, rec.get("type"), _cur)
         rows.append({
             "code": code,
             "name": _stock_name(code),
@@ -179,7 +192,25 @@ for code in cfg["codes"]:
             "entry_price": num(rec.get("entry_price")),
             "stop_loss": num(rec.get("stop_loss")),
             "position_pct": num(rec.get("position_pct")),
+            "atr_pct": num(rec.get("atr_pct")),
             "buy_reason": rec.get("reason"),
+            # 结构低点（持仓端「结构低点破位」止损的唯一输入）：取不到时明确原因
+            "buy_low": _bl,
+            "buy_low_source": _bl_src,
+            # 文档缺口（2026-12-02）：周线↑ / 成交额 / 结构目标位 + R 门槛
+            "week_trend_up": bool(((rec.get("entry_gates") or {}).get("week") or {}).get("ok")),
+            "week_trend_detail": ((rec.get("entry_gates") or {}).get("week") or {}).get("detail"),
+            "amount": num(last.get("amount")),
+            # 市场宽度（文档五）：个股是否站上 MA20，用于按当日全样本算宽度
+            "above_ma20": (None if _pd is None or len(df) < 20 else
+                           (float(last.get("close") or 0)
+                            > float(_pd.to_numeric(df["close"], errors="coerce")
+                                    .tail(20).mean()))),
+            "entry_gates": rec.get("entry_gates"),
+            "target1": rec.get("target1"), "target2": rec.get("target2"),
+            "r1": rec.get("r1"), "r2": rec.get("r2"),
+            "target_source": rec.get("target_source"),
+            "target_invalid_below": rec.get("target_invalid_below"),
             # 妖股判据展示列（不复权口径）：仅展示，不参与三步法闸/出池/下单
             "limit_up_count_20": lu_cnt,
             "amplitude_20_pct": amp20,
@@ -218,7 +249,7 @@ def _market_snapshot(trade_date, payload):
     \"\"\"
     idx_close = payload.get("index_close")
     idx_ma20 = payload.get("index_ma20")
-    chg = payload.get("index_change_pct")
+    chg_pct = payload.get("index_change_pct")   # 百分点（-3.2 = 跌 3.2%），调用方口径
     auto = idx_close is None
     if auto:
         set_asof_date(trade_date)
@@ -234,18 +265,18 @@ def _market_snapshot(trade_date, payload):
         from core.indicators import ma
         idx_close = float(idx["close"].iloc[-1])
         idx_ma20 = float(ma(idx["close"], 20).iloc[-1]) if len(idx) >= 20 else None
-        chg = (idx_close / float(idx["close"].iloc[-2]) - 1) * 100
-    if chg is not None:
-        chg = float(chg)
-        if abs(chg) > 1.0:      # 百分点（如 -3.5）→ 比例，供 D 判定
-            chg = chg / 100.0
+        chg_pct = (idx_close / float(idx["close"].iloc[-2]) - 1) * 100
+    # 2026-12-02 口径统一：payload/自动取数一律「百分点」，这里**只**换算一次成
+    # 比例交给 D（D 只认比例）。不做任何「绝对值大于 1 才归一」的分支——
+    # 那个分支会让 -0.5% 触发、-1.5% 不触发（非单调），已删除。
+    chg = None if chg_pct is None else float(chg_pct) / 100.0
     state, cap = D.position_cap_by_price(float(idx_close), idx_ma20, None, chg)
     return {
         "ok": True, "source": "auto" if auto else "payload",
         "index_close": float(idx_close), "index_ma20": idx_ma20,
-        "index_change_pct": chg, "state": state, "cap": float(cap),
+        "index_change_pct": None if chg is None else round(chg, 6),
+        "state": state, "cap": float(cap),
     }
-
 
 def _buy_window():
     \"\"\"买入时段从 vendored 铁律文本解析（唯一事实源），不硬编码 14:30/14:50。\"\"\"
@@ -297,6 +328,15 @@ def _day(s):
     except (ValueError, TypeError):
         return None
 
+def _trading_days_between(start, end):
+    \"\"\"两个日期之间相隔的交易日数（按周一至周五近似；无节假日日历依赖）。
+
+    只用于「连亏后停 N 个交易日」的判定，口径比自然日严格（不含周末）。
+    \"\"\"
+    if start is None or end is None or end < start:
+        return 0
+    return max(0, len(pd.bdate_range(start, end)) - 1)
+
 def _check_frequency(trades, trade_date):
     out, F = {"ok": True, "violations": []}, D.frequency
     today = pd.Timestamp(trade_date).date()
@@ -305,24 +345,36 @@ def _check_frequency(trades, trade_date):
     stops = [t for t in trades if t.get("type") == "stop"]
 
     week_buys = [t for t in buys if _day(t.get("date")) and _day(t.get("date")) >= week_start]
-    if len(week_buys) > F["max_per_week"]:
-        out["violations"].append(f"本周买入{len(week_buys)}次>{F['max_per_week']}次")
+    if len(week_buys) >= F["max_per_week"]:
+        out["violations"].append(f"本周买入{len(week_buys)}次≥{F['max_per_week']}次上限")
     month_buys = [t for t in buys if _day(t.get("date")) and _day(t.get("date")).month == today.month]
-    if len(month_buys) > F["max_per_month"]:
-        out["violations"].append(f"本月买入{len(month_buys)}次>{F['max_per_month']}次")
+    if len(month_buys) >= F["max_per_month"]:
+        out["violations"].append(f"本月买入{len(month_buys)}次≥{F['max_per_month']}次上限")
     today_buys = [t for t in buys if _day(t.get("date")) == today]
-    if len(today_buys) > F["max_new_per_day"]:
+    if len(today_buys) >= F["max_new_per_day"]:
         out["violations"].append(
-            f"今日买入{len(today_buys)}只>{F['max_new_per_day']}只"
+            f"今日买入{len(today_buys)}只≥{F['max_new_per_day']}只上限"
             f"（合计≤{F['max_new_per_day_pct']*100:.0f}%）")
 
+    # 连续 N 笔止损（原包语义）：按时间正序累计，任何**止盈离场**即归零；
+    # 买入不打断也不计数（买入不代表盈利）。
+    streak, last_stop = 0, None
+    for t in sorted(trades, key=lambda x: (str(x.get("date") or ""), str(x.get("code") or ""))):
+        typ = str(t.get("type") or "")
+        if typ == "stop":
+            streak += 1
+            last_stop = _day(t.get("date"))
+        elif typ == "sell":      # 止盈/移动止盈离场 = 出现盈利 → 连亏归零
+            streak = 0
+    gap = _trading_days_between(last_stop, today) if last_stop else None
+    out["stop_streak"] = streak
+    out["stop_streak_last_date"] = last_stop.isoformat() if last_stop else None
+    out["stop_streak_trading_days"] = gap
     need = F["stop_streak_pause"]
-    if len(stops) >= need:
-        recent = sorted(stops, key=lambda t: str(t.get("date", "")), reverse=True)[:need]
-        d0 = _day(recent[0].get("date"))
-        if d0 and (today - d0).days <= F["stop_streak_days"]:
-            out["violations"].append(
-                f"连续{need}笔止损，{F['stop_streak_days']}个交易日内暂停交易")
+    if streak >= need and gap is not None and gap <= F["stop_streak_days"]:
+        out["violations"].append(
+            f"连续{streak}笔止损（最近一笔{last_stop}，距今{gap}个交易日≤"
+            f"{F['stop_streak_days']}日），暂停开新仓")
     week_stops = [t for t in stops if _day(t.get("date")) and _day(t.get("date")) >= week_start]
     if len(week_stops) >= F["week_stop_pause"]:
         out["violations"].append(
@@ -332,20 +384,44 @@ def _check_frequency(trades, trade_date):
 
 trades = cfg.get("trades") or []
 freq = _check_frequency(trades, cfg["trade_date"])
+
+# 月度回撤：调用方显式给值优先；未给 = 未知。未知**不再放行**（2026-12-02
+# 口径：fail-closed，暂停开新仓并告警；但不得凭未知清仓，清仓只在实测 ≥5%）。
+monthly_dd = cfg.get("monthly_dd")
+monthly_known = bool(cfg.get("monthly_dd_known", monthly_dd is not None))
 dd = _risk.check_drawdown(
     cfg.get("equity_curve") or [],
-    monthly_dd=float(cfg.get("monthly_dd") or 0),
+    monthly_dd=float(monthly_dd or 0),
     yearly_dd=float(cfg.get("yearly_dd") or 0),
+    monthly_known=monthly_known,
 )
+dd["monthly_dd"] = monthly_dd
+dd["monthly_dd_known"] = monthly_known
+dd["monthly_dd_source"] = str(cfg.get("monthly_dd_source") or
+                              ("payload" if monthly_dd is not None else "none"))
+if not monthly_known:
+    dd["note"] = ("月度回撤未知（独立线净值样本不足）：暂停开新仓（fail-closed），"
+                  "不视为未触发；未知不触发清仓")
+    dd["clear_positions"] = False
+elif monthly_dd is not None and float(monthly_dd) >= float(D.drawdown["month_pause"]):
+    # 实测达标 → 组合级清仓（执行端逐票落单，见 chan_holdings_service.monthly_liquidation）
+    dd["clear_positions"] = True
+else:
+    dd["clear_positions"] = False
 
-entry = float(cfg["entry_price"])
-stop = float(cfg["stop_price"])
-atr = float(cfg["atr"])
-atr_pct = atr / entry if entry > 0 else 1.0
+# 买入类纪律闸只约束开仓；REDUCE/CLOSE 属处置意图（铁律：止损无条件执行）。
+enforce = bool(cfg.get("enforce_buy_gates", True))
+
+entry = float(cfg.get("entry_price") or 0)
+stop = float(cfg.get("stop_price") or 0)
+atr = float(cfg.get("atr") or 0)
+atr_pct = (atr / entry) if entry > 0 else 1.0
 tier = D.tier_of(atr_pct)
-clipped_stop = D.clip_stop(entry, stop, atr)
-stop_pct = (entry - clipped_stop) / entry if entry > 0 else 1.0
-pos_ratio = D.position_by_tier(atr_pct)
+clipped_stop = (D.clip_stop(entry, stop, atr)
+                if entry > 0 and stop > 0 and atr > 0 else 0.0)
+stop_pct = ((entry - clipped_stop) / entry
+            if entry > 0 and clipped_stop > 0 else 0.0)
+pos_ratio = D.position_by_tier(atr_pct) if entry > 0 and atr > 0 else 0.0
 trade_risk = pos_ratio * max(stop_pct, 0.0)
 
 # 大盘仓位上限：显式数值 > 上证缓存自动取数（PIT）> 文字状态；全无则拒绝。
@@ -360,34 +436,86 @@ if not mkt["ok"] and cfg.get("market_state"):
            "cap": float(D.position_cap(cfg["market_state"])), "source": "payload_text"}
 market_state, cap = mkt["state"], float(mkt["cap"])
 
+# 档③ 启用前提（文档 4.3 / 4.4）：上证站上 MA20 才启用；数据缺失一律不启用。
+tier3_enabled = (tier["name"] != "③") or D.tier3_enabled(
+    mkt.get("index_close"), mkt.get("index_ma20"))
+tier3_ratio = float((cfg.get("portfolio") or {}).get("tier3_ratio") or 0.0)
+
 # 买入时段闸：仅 OPEN/ADD，时段从 vendored 铁律文本解析。
 time_gate = _check_time_window(cfg.get("signal_type"), cfg.get("now_iso"))
 
+# 测试旁路（2026-12-02）：只允许跳过「买入时段」与「大盘空头仓位上限 0%」两条，
+# 其余闸（频率/回撤/风险上限/单笔风险/ATR 档位/整百股）全部保留。生效条件由
+# chan_execution_service 三重校验（配置 + test_bypass + confirm），本脚本只认
+# cfg.test_bypass 这个已放行标记，不自行读取配置。
+bypass = bool(cfg.get("test_bypass"))
+skipped = []
+
+# 组合级约束（2026-12-02）：总仓 / 持仓只数 / 单日新开金额。上下文由执行端按
+# 命令单+成交聚合注入；缺失按 fail-closed 拒绝开新仓（不假设空仓放行）。
+portfolio = cfg.get("portfolio") or {}
+portfolio_known = bool(portfolio.get("known"))
+max_positions = int(portfolio.get("max_positions") or D.max_positions())
+pl = _risk.check_portfolio_limits(
+    float(portfolio.get("held_ratio") or 0.0),
+    pos_ratio,
+    int(portfolio.get("n_positions") or 0),
+    max_positions,
+    float(portfolio.get("entry_cost_ratio_today") or 0.0),
+    cap,
+)
+
 violations = []
-if not freq["ok"]:
-    violations.extend(freq["violations"])
-if not dd["ok"]:
-    violations.extend(dd["violations"])
-if not mkt["ok"]:
-    violations.append(f"大盘数据不可用：{mkt.get('error')}，禁止开新仓")
-if not time_gate["ok"]:
-    violations.append(time_gate.get("reason") or "买入时段校验未通过")
-if pos_ratio <= 0:
-    violations.append(f"ATR{atr_pct*100:.2f}% 落入{tier['name']}档（不做），仓位为 0")
-if cap <= 0:
-    violations.append(f"大盘状态 {market_state} 仓位上限 0%，禁止开新仓")
-elif pos_ratio > cap + 1e-9:
-    violations.append(f"单票仓位{pos_ratio*100:.2f}% > 大盘{market_state}上限{cap*100:.0f}%")
-if trade_risk > D.risk_per_trade + 1e-9:
-    violations.append(f"单笔风险{trade_risk*100:.3f}% > {D.risk_per_trade*100:.1f}%")
-if cfg.get("account") is None or float(cfg["account"].get("total_asset") or 0) <= 0:
-    violations.append("账户总资产缺失或≤0，无法计算数量")
+if enforce:
+    if not freq["ok"]:
+        violations.extend(freq["violations"])
+    if not dd["ok"]:
+        violations.extend(dd["violations"])
+    if not mkt["ok"]:
+        violations.append(f"大盘数据不可用：{mkt.get('error')}，禁止开新仓")
+    if not time_gate["ok"]:
+        if bypass:
+            skipped.append("time_window")
+        else:
+            violations.append(time_gate.get("reason") or "买入时段校验未通过")
+    if pos_ratio <= 0:
+        # ATR 缺失/为 0 时不能再说「落入①档」——档位与事实不符（2026-12-02 fail-closed）
+        if atr <= 0 or atr != atr:
+            violations.append("ATR 无法计算（日线不足 15 根或 ATR14 缺失），禁止开新仓")
+        else:
+            violations.append(f"ATR{atr_pct*100:.2f}% 落入{tier['name']}档（不做），仓位为 0")
+    if tier["name"] == "③" and not tier3_enabled:
+        violations.append(
+            f"ATR{atr_pct*100:.2f}% 落入③档，但上证未站上 MA20（档③启用前提不满足）")
+    if tier["name"] == "③" and (tier3_ratio + pos_ratio
+                                > float(D.entry.get("tier3_ratio_cap", 0.04)) + 1e-9):
+        violations.append(
+            f"档③ 同档合计{(tier3_ratio + pos_ratio)*100:.2f}% > "
+            f"{float(D.entry.get('tier3_ratio_cap', 0.04))*100:.0f}% 上限")
+    if cap <= 0:
+        if bypass:
+            skipped.append("market_cap_zero")
+        else:
+            violations.append(f"大盘状态 {market_state} 仓位上限 0%，禁止开新仓")
+    elif pos_ratio > cap + 1e-9:
+        violations.append(f"单票仓位{pos_ratio*100:.2f}% > 大盘{market_state}上限{cap*100:.0f}%")
+    if trade_risk > D.risk_per_trade + 1e-9:
+        violations.append(f"单笔风险{trade_risk*100:.3f}% > {D.risk_per_trade*100:.1f}%")
+    if cfg.get("account") is None or float(cfg["account"].get("total_asset") or 0) <= 0:
+        violations.append("账户总资产缺失或≤0，无法计算数量")
+    if not portfolio_known:
+        violations.append("组合上下文缺失（持仓市值/只数/当日新开无法核对），禁止开新仓")
+    else:
+        violations.extend(pl["violations"])
 
 total_asset = float((cfg.get("account") or {}).get("total_asset") or 0)
-raw_qty = total_asset * min(pos_ratio, cap) / entry if entry > 0 else 0
+# 旁路只把「空头 0%」还原为正常单票上限（pos_ratio=5%），不放大仓位；
+# 若大盘 cap>0 但低于 pos_ratio，仍按原规则拒绝（不属被跳过的两条）。
+eff_cap = pos_ratio if (bypass and cap <= 0) else cap
+raw_qty = total_asset * min(pos_ratio, eff_cap) / entry if entry > 0 else 0
 # A 股 100 股整数倍；不足 100 股直接拒绝，绝不兜底成 100 股造成超仓。
-qty = int(raw_qty // 100 * 100)
-if qty < 100:
+qty = int(raw_qty // 100 * 100) if enforce else 0
+if enforce and qty < 100:
     violations.append(
         f"按 v1.2 仓位计算可买 {raw_qty:.1f} 股，不足 100 股最小单位（拒绝兜底下单）")
 
@@ -397,14 +525,42 @@ caps_check = _risk.risk_caps_check([{
     "stop_pct": stop_pct,
 }])
 
+# 卖出豁免（P0）：REDUCE/CLOSE 是处置意图，只受执行端风控约束，不受买入类闸限制。
+# 这里把被跳过的闸与它们的观测值一起输出，便于审计「为什么这单没被拦」。
+sell_exempt = None
+if not enforce:
+    sig_label = str(cfg.get("signal_type") or "").upper()
+    sell_exempt = {
+        "exempt": True,
+        "signal_type": sig_label,
+        "skipped_gates": ["frequency", "drawdown", "market_cap", "position_cap",
+                          "trade_risk", "lot_size", "account", "portfolio"],
+        "reason": ("REDUCE/CLOSE 为卖出处置：铁律『止损无条件执行』优先于买入类"
+                   "纪律闸；卖出不设时段/频率/仓位/单笔风险/组合级闸"),
+        "observations": {
+            "frequency_ok": freq["ok"],
+            "frequency_violations": freq["violations"],
+            "drawdown_ok": dd["ok"],
+            "drawdown_violations": dd["violations"],
+            "market_cap": round(cap, 6),
+            "position_ratio": round(pos_ratio, 6),
+            "trade_risk": round(trade_risk, 6),
+        },
+    }
+
 out = {
     "ok": not violations,
     "violations": violations,
     "frequency": freq,
     "drawdown": dd,
     "risk_caps": caps_check,
+    "portfolio": {**pl, "known": portfolio_known},
     "time_window": time_gate,
     "market": mkt,
+    "sell_exempt": sell_exempt,
+    "test_bypass": ({"enabled": True, "skipped": skipped,
+                     "reason": str(cfg.get("test_bypass_reason") or "")}
+                    if bypass else None),
     "computed": {
         "discipline_version": D.version,
         "atr_pct": round(atr_pct, 6),
@@ -416,8 +572,13 @@ out = {
         "market_state": market_state,
         "market_source": mkt.get("source"),
         "market_cap": round(cap, 6),
+        "effective_market_cap": round(eff_cap, 6),
         "trade_risk": round(trade_risk, 6),
         "risk_per_trade": D.risk_per_trade,
+        "max_positions": max_positions,
+        "tier3_enabled": bool(tier3_enabled),
+        "tier3_ratio": round(tier3_ratio, 6),
+        "tier3_ratio_cap": float(D.entry.get("tier3_ratio_cap", 0.04)),
         "total_asset": total_asset,
         "entry_price": entry,
         "raw_qty": round(raw_qty, 2),
@@ -443,6 +604,7 @@ import pandas as pd
 from data.tdx_client import load_kline_cache, set_asof_date, ensure_week_from_day
 from strategy.holdings import (
     check_stop_loss, check_take_profit, check_hold, check_caution, update_stop_line,
+    update_initial_stop, check_time_stop, check_false_breakout, check_target_invalid,
 )
 
 set_asof_date(cfg.get("asof"))
@@ -573,7 +735,16 @@ for pos in cfg["positions"]:
         "stop_line": float(pos.get("stop_line") or 0),
         "risk_flags": pos.get("risk_flags") or [],
         "stop_pct": pos.get("stop_pct"),
+        # 文档缺口（2026-12-02）：档位/目标失效线/买入日，供时间止损与目标失效判定
+        "tier": pos.get("tier") or "",
+        "target_invalid_below": pos.get("target_invalid_below"),
+        "target1": pos.get("target1"), "target2": pos.get("target2"),
     }
+    # 止损「只上不下」+ 长上影收紧 + 档③ 浮盈1R移成本（文档一③④/4.3-2）
+    _raised = update_initial_stop(item, dfd)
+    stop_raised = _raised > float(item["initial_stop"] or 0)
+    if stop_raised:
+        item["initial_stop"] = _raised
     cur = float(dfd["close"].iloc[-1])
     pnl = (cur / item["entry_price"] - 1) if item["entry_price"] > 0 else 0.0
     judge_bar = str(dfd["date"].iloc[-1])[:10]
@@ -593,6 +764,15 @@ for pos in cfg["positions"]:
                      "checks": sl.get("checks") or []})
         continue
 
+    # 目标失效：跌破中枢上沿 → 目标作废、按止损处理（文档二）
+    _ti = check_target_invalid(item, dfd)
+    if _ti.get("invalid"):
+        rows.append({**pos, "price": cur, "pnl": pnl, "signal": "止损",
+                     "action": "立即清仓", "stop_type": "目标失效",
+                     "detail": _ti["detail"] + "（目标作废，按止损处理）",
+                     "judge_bar": judge_bar})
+        continue
+
     tp = check_take_profit(item, dfd)
     if tp.get("executed"):
         rows.append({**pos, "price": cur, "pnl": pnl, "signal": "止盈",
@@ -600,6 +780,21 @@ for pos in cfg["positions"]:
                      "tp_stage": tp.get("stage", item["tp_stage"]),
                      "judge_bar": judge_bar,
                      "r_mult": tp.get("r_mult")})
+        continue
+
+    # 时间止损（文档七 / 4.3-1）：买入 N 日未创新高且破 MA5 → 减半
+    _ts = check_time_stop(item, dfd)
+    if _ts.get("executed"):
+        rows.append({**pos, "price": cur, "pnl": pnl, "signal": "时间止损",
+                     "action": "减半", "detail": _ts["detail"],
+                     "judge_bar": judge_bar})
+        continue
+    # 假突破减半（文档二）：触及前高但未放量 → 触及即减半
+    _fb = check_false_breakout(item, dfd)
+    if _fb.get("executed"):
+        rows.append({**pos, "price": cur, "pnl": pnl, "signal": "假突破",
+                     "action": "减半", "detail": _fb["detail"],
+                     "judge_bar": judge_bar})
         continue
 
     # 成型根告警：闭合根未触发，但含成型根的口径会穿越阈值 → 只提醒，不建单/不下单
@@ -1349,18 +1544,12 @@ def run_chart(code: str, asof: Optional[str] = None) -> Dict[str, Any]:
 
 
 def run_engine(dfs: Dict[str, Any], asof: Optional[str] = None) -> Dict[str, Any]:
-    """在干净子进程中跑 vendored run_backtest，返回 JSON 结果。"""
-    root = vendor_path()
-    with tempfile.TemporaryDirectory() as td:
-        inp = os.path.join(td, "input.json")
-        out = os.path.join(td, "output.json")
-        payload = {
-            "asof": asof,
-            "dfs": {code: df.to_dict(orient="records") for code, df in dfs.items()},
-            "out": out,
-        }
-        # default=str 把 pandas Timestamp/date 转 ISO 字符串；子进程构造 DataFrame
-        # 后 buy_points 用 pd.to_datetime 兼容字符串日期。
-        Path(inp).write_text(json.dumps(payload, ensure_ascii=False, default=str), encoding="utf-8")
-        _run_vendor("回测引擎", _RUNNER, [root, inp], root, 600)
-        return json.loads(Path(out).read_text(encoding="utf-8"))
+    """【已停用｜历史口径】vendored ``run_backtest``（逐票独立回放）。
+
+    该口径**不含**频率闸 / 月度回撤闸 / 单笔风险 0.6% 反推，且分批止盈只推进
+    阶段不真实卖出，与 v1.2 及实盘口径不一致（平台已统一走
+    :func:`run_portfolio_engine`）。保留函数名只为显式拒绝旧调用，不再提供回退。
+    """
+    raise RuntimeError(
+        "run_engine 已停用：单票历史口径缺少频率/月回撤/0.6% 风险闸，且分批止盈"
+        "不真实卖出。请改用组合级 PIT 回测 run_portfolio_engine（与实盘同口径）。")

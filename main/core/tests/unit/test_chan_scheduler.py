@@ -41,6 +41,13 @@ def _bypass_three_step_gate(monkeypatch):
                             str(c).zfill(6): {"score": 3, "window": 5, "window_actual": 5,
                                               "dates": [], "detail": {}, "latest": {}}
                             for c in codes})
+    # 月度回撤显式「已测算 0」：本文件测调度/建单，不测净值曲线；未给=未知会
+    # 按 fail-closed 暂停开仓（专门用例在 test_chan_v12_alignment 覆盖）。
+    from core.chan import chan_discipline_service as disc
+    monkeypatch.setattr(disc, "_monthly_drawdown_of",
+                        lambda db, trade_date: {"monthly_dd": 0.0,
+                                                "month": str(trade_date)[:7],
+                                                "source": "test(stub)"})
 
 
 @pytest.fixture

@@ -147,7 +147,7 @@ def test_pool_views_three_calibers_side_by_side(dirs, monkeypatch):
     assert out["report_backup"]["kind"] == "达标溢出"
     assert out["report_backup"]["codes"] == ["000004"]
     assert out["report_backup"]["trades"] is False
-    assert out["v12"]["sha256_prefix"] == "8f6dec37d263c766"
+    assert "v12" not in out          # 内部实现细节不再随接口下发/上页面
 
     # 核心池不足 3 只 → 半达标补位（仅 wy>=2 或 ma>=5），不达标者两池都不进
     def _few(day):

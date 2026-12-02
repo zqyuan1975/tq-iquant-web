@@ -856,6 +856,11 @@ def test_pending_row_state_three_states(monkeypatch):
     assert c.pending_row_state(SPEC) == "unknown"
     monkeypatch.setattr(c, "_pick_window", lambda: None)
     assert c.pending_row_state(SPEC) == "unknown"
+    # 空壳窗口（无 CEF）：OCR 只会读到空白，绝不能当成「行已消失/已发送」
+    monkeypatch.setattr(
+        c, "_pick_window",
+        lambda: WindowRef(1, "交易信号", (0, 0, 800, 500), True, False))
+    assert c.pending_row_state(SPEC) == "unknown"
 
 
 

@@ -97,6 +97,14 @@ def _install_fakes(monkeypatch, frames, calls):
     hold.check_caution = lambda df: {"caution": False, "signal": "", "detail": ""}
     hold.check_hold = lambda df, df_week=None: {"hold": True, "warnings": []}
     hold.update_stop_line = lambda item, df: 0.0
+    # 2026-12-02 文档缺口：runner 新增持仓判据 import
+    hold.update_initial_stop = lambda item, df: float(item.get("initial_stop") or 0)
+    hold.check_time_stop = lambda item, df: {
+        "executed": False, "action": "hold", "days": 0, "limit": 5, "detail": ""}
+    hold.check_false_breakout = lambda item, df: {
+        "executed": False, "action": "hold", "detail": ""}
+    hold.check_target_invalid = lambda item, df: {
+        "invalid": False, "known": False, "detail": ""}
     strat.holdings = hold
 
     monkeypatch.setitem(sys.modules, "data", data_pkg)

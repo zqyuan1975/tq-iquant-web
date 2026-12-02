@@ -10,7 +10,7 @@
         缠论买点成立」的标的——投研结论的机器可执行形态）
   2. 14:30 bar 收盘：对当日触发过的候选自动生成 OPEN 命令单（纪律闸服务端
      算量、三步法闸复核；14:30:xx 在买入时段窗口内，生成端时段闸天然通过），
-     默认停留在 draft 等人工确认 + 人工执行（require_manual_approval 铁律保留）；
+     默认停留在 draft 等人工确认 + 人工执行（人工闸由状态机保证，不另设配置开关）；
      config chan.auto_trade_enabled=true 时改为自动「批准→执行」（默认关）。
 
 安全边界：
@@ -160,6 +160,43 @@ def auto_execute_sheets(db, created: List[dict], now: datetime) -> List[dict]:
         if not sid:
             continue
         stype = str(item.get("signal_type") or "").upper()
+        if stype in ("OPEN", "ADD"):
+            # 自动批准/执行前的利空闸（2026-12-02）：与建单端读同一份生效名单。
+            # 卖出/止损不受影响（铁律：止损无条件执行），只拦自动开新仓/加仓。
+            try:
+                from .chan_blacklist_service import is_blocked
+                hit = is_blocked(item.get("code"), now.date().isoformat())
+            except Exception as exc:  # noqa: BLE001 读不到名单不阻断，但留原因
+                hit = None
+                state["auto_errors"].append({
+                    "sheet_id": sid, "code": item.get("code"),
+                    "error": f"人工利空名单读取失败：{exc}"})
+            if hit is not None:
+                msg = (f"人工利空阻断：{item.get('code')} 在名单内"
+                       f"（{hit.get('reason')}），不自动批准/执行")
+                state["blocked_candidates"] = sorted(
+                    set(state.get("blocked_candidates") or [])
+                    | {norm_code(item.get("code") or "")})
+                state["auto_errors"].append({"sheet_id": sid,
+                                             "code": item.get("code"),
+                                             "error": msg})
+                try:
+                    from . import chan_audit
+                    chan_audit.record(
+                        db, chan_audit.ACTION_RISK_BLOCK,
+                        chan_audit.TARGET_SHEET, int(sid),
+                        label=f"{item.get('code')} {item.get('signal_name')} {stype}",
+                        operator="auto_trade", reason=msg[:500],
+                        detail={"stage": "auto_execute_sheets",
+                                "code": norm_code(item.get("code") or ""),
+                                "reason": hit.get("reason"),
+                                "until_date": hit.get("until_date")})
+                    db.commit()
+                except Exception:  # noqa: BLE001 审计失败不回滚拦截语义
+                    db.rollback()
+                results.append({"sheet_id": sid, "code": item.get("code"),
+                                "skipped": "blacklist_block", "reason": msg})
+                continue
         if stype in ("OPEN", "ADD") and not _in_buy_window(now):
             results.append({"sheet_id": sid, "code": item.get("code"),
                             "skipped": "out_of_buy_window"})
@@ -261,6 +298,9 @@ def compute_candidates(now: datetime) -> List[Dict[str, Any]]:
             "entry_price": row.get("entry_price"),
             "stop_loss": row.get("stop_loss"),
             "close": row.get("close"),
+            # 买点结构低点：建单快照的原样来源（持仓端结构破位止损的唯一输入）
+            "buy_low": row.get("buy_low"),
+            "buy_low_source": row.get("buy_low_source"),
             "wyckoff_score": row.get("wyckoff_score"),
             "wyckoff_window": row.get("wyckoff_window"),
             "wyckoff_window_dates": row.get("wyckoff_window_dates"),
@@ -370,9 +410,63 @@ def auto_build_sheets(db, triggered: List[Dict[str, Any]], now: datetime) -> Lis
             "、".join(live["dropped_codes"][:10]))
     day = now.date().isoformat()
     created = []
+    from core.chan import chan_audit
+    from core.chan.chan_blacklist_service import is_blocked, risk_flags_of
     for t in live["items"]:
         code = norm_code(t.get("code") or "")
         if _has_open_sheet_today(db, code, day):
+            continue
+        # 自动建单的利空闸（2026-12-02）：调度器侧先读同一份生效名单，命中即拒，
+        # 不依赖 create_sheet 单点拦截（自动链路同样要留 reason + 审计）。
+        try:
+            hit = is_blocked(code, day)
+        except Exception as exc:  # noqa: BLE001 名单读不到不阻断，但必须留原因
+            hit = None
+            state["errors"].append({"boundary": "14:30", "code": code,
+                                    "error": f"人工利空名单读取失败：{exc}"})
+        if hit is not None:
+            msg = (f"人工利空阻断：{code} 在名单内（{hit.get('reason')}；"
+                   f"有效期：{hit.get('until_date') or '手动解除'}），不自动建单")
+            state["blocked_candidates"] = sorted(
+                set(state.get("blocked_candidates") or []) | {code})
+            state["errors"].append({"boundary": "14:30", "code": code, "error": msg})
+            try:
+                chan_audit.record(
+                    db, chan_audit.ACTION_RISK_BLOCK, chan_audit.TARGET_SHEET, 0,
+                    label=code, operator="chan_scheduler", reason=msg[:500],
+                    detail={"stage": "auto_build_sheets", "code": code,
+                            "reason": hit.get("reason"),
+                            "until_date": hit.get("until_date")})
+                db.commit()
+            except Exception:  # noqa: BLE001 审计失败不回滚拦截语义
+                db.rollback()
+            continue
+        # 同板块 ≤2（文档 4.4）：行业映射取投资看板 board_stock_snapshots（PIT），
+        # 早于最早快照或无映射 → 单独计数，不误拦也不静默放行。
+        try:
+            from . import chan_holdings_service as _hs
+            from .chan_sector_service import gate_for_day
+            _held = [norm_code(p.get("code") or "")
+                     for p in _hs.positions_for_risk(db, now.date())]
+            _sg = gate_for_day(db, code, _held, now.date())
+        except Exception as exc:  # noqa: BLE001 判据失败不改拦截语义（其它闸仍在）
+            _sg = {"ok": True, "known": False, "detail": f"同板块判据计算失败：{exc}"}
+        if not _sg.get("known"):
+            state["sector_unknown"] = int(state.get("sector_unknown") or 0) + 1
+        elif not _sg.get("ok"):
+            msg = f"同板块上限拦截：{_sg.get('detail')}，不自动建单"
+            state["errors"].append({"boundary": "14:30", "code": code, "error": msg})
+            try:
+                chan_audit.record(
+                    db, chan_audit.ACTION_RISK_BLOCK, chan_audit.TARGET_SHEET, 0,
+                    label=code, operator="chan_scheduler", reason=msg[:500],
+                    detail={"stage": "auto_build_sheets:sector", "code": code,
+                            "sector": _sg.get("sector"),
+                            "held_same": _sg.get("held_same"),
+                            "mapping": _sg.get("mapping")})
+                db.commit()
+            except Exception:  # noqa: BLE001
+                db.rollback()
             continue
         entry = float(t.get("entry_price") or t.get("close") or 0)
         stop = float(t.get("stop_loss") or 0)
@@ -381,6 +475,17 @@ def auto_build_sheets(db, triggered: List[Dict[str, Any]], now: datetime) -> Lis
         if stop <= 0 or stop >= entry:
             stop = round(entry * 0.97, 3)
         atr = max((entry - stop) / 1.5, entry * 0.01)
+        try:
+            buy_low = float(t.get("buy_low") or 0) or None
+        except (TypeError, ValueError):
+            buy_low = None
+        try:
+            risk_flags = risk_flags_of(code, day, t.get("name"))
+        except Exception as exc:  # noqa: BLE001 如实留原因，不静默当空
+            risk_flags = []
+            risk_flags_source = f"人工利空名单读取失败：{exc}"
+        else:
+            risk_flags_source = "chan_blacklist(active)"
         payload = {
             "trade_date": day, "code": code, "name": t.get("name"),
             "source": "调度器自动生成（盘中触发）",
@@ -392,7 +497,14 @@ def auto_build_sheets(db, triggered: List[Dict[str, Any]], now: datetime) -> Lis
             "snapshot": {"wyckoff": {"window": t.get("wyckoff_window"),
                                      "score": t.get("wyckoff_score"),
                                      "dates": t.get("wyckoff_window_dates"),
-                                     "detail": t.get("wyckoff_detail")}},
+                                     "detail": t.get("wyckoff_detail")},
+                         # 结构低点 + 利空标记：持仓端两条止损判据的真实输入
+                         "buy_low": buy_low,
+                         "buy_low_source": (t.get("buy_low_source")
+                                            or ("候选 signal_runner 未给出结构低点"
+                                                if buy_low is None else "signal_runner")),
+                         "risk_flags": risk_flags,
+                         "risk_flags_source": risk_flags_source},
             "now_iso": now.isoformat(timespec="seconds"),
         }
         sheet = create_sheet(db, payload)
@@ -472,9 +584,48 @@ def run_boundary(now: Optional[datetime] = None,
     # b) 持仓期分批止盈自动化（生成 draft SELL 单，人工确认/执行）
     db = session_factory()
     try:
+        # b0) 月度回撤 ≥5%：组合级清仓（2026-12-02）。未知只暂停开仓、不触发清仓；
+        # 实测达标逐票生成 CLOSE 并走同一执行链，未授权/不可成交逐只留痕告警。
+        liq = None
+        try:
+            from core.chan.chan_holdings_service import monthly_liquidation
+            liq = monthly_liquidation(
+                db, asof=day, now_iso=now.isoformat(timespec="seconds"))
+        except Exception as exc:  # noqa: BLE001 清仓异常不能打断整轮
+            logger.exception("月度回撤清仓失败")
+            state["errors"].append({"boundary": boundary,
+                                    "error": f"月度回撤清仓异常：{exc}"})
+        if liq:
+            md = (liq.get("monthly_drawdown") or {}).get("monthly_dd")
+            out["monthly_liquidation"] = {
+                "triggered": liq.get("triggered"), "monthly_dd": md,
+                "created": liq.get("created") or [],
+                "skipped": liq.get("skipped") or [],
+                "unauthorized": liq.get("unauthorized") or [],
+                "remaining": liq.get("remaining") or [],
+                "balanced": liq.get("balanced"),
+                "note": liq.get("note"),
+            }
+            if liq.get("unauthorized") or liq.get("skipped"):
+                for item in (liq.get("unauthorized") or []) + (liq.get("skipped") or []):
+                    _error_once({"boundary": boundary,
+                                 "error": f"月度回撤清仓未完成 {item.get('code')}："
+                                          f"{item.get('reason')}"})
+            if liq.get("created"):
+                state["tp_created"].extend(liq["created"])
+                if boundary == "15:00":
+                    out["monthly_liquidation"]["deferred"] = _defer_sheets_to_next_day(
+                        db, liq["created"], "15:00 收盘边界月度清仓单：顺延次日开盘")
+                else:
+                    out["monthly_liquidation"]["auto"] = auto_execute_sheets(
+                        db, liq["created"], now)
+
         # 持仓侧收线根新鲜度闸：要求该票最后一根已收线根就是本边界的根，
         # 否则逐票 stale、不下结论（与买入侧 expected_bar 对称）。
-        tp = auto_take_profit_sheets(db, asof=day, expected_bar=boundary)
+        # 月度回撤已触发清仓时，本轮不再叠加 TP/盘中止损，避免同一票被重复卖两次。
+        mdd_triggered = bool(liq and liq.get("triggered"))
+        tp = {} if mdd_triggered else auto_take_profit_sheets(
+            db, asof=day, expected_bar=boundary)
         out["tp"] = {"created": tp.get("created") or [], "checked": tp.get("checked"),
                      "forming_alerts": tp.get("forming_alerts") or [],
                      "stale": tp.get("stale") or [],
@@ -497,6 +648,28 @@ def run_boundary(now: Optional[datetime] = None,
         if tp.get("forming_alerts"):
             # 成型根告警：只进状态/日志，永不进入 auto_execute_sheets（不建单不下单）
             state["forming_alerts"].extend(tp["forming_alerts"])
+
+        # b2) 盘中止损（T+1 生效，2026-12-02）：已持仓（非当日买入）在 30 分钟已收线
+        # 根上跌破止损价即建 CLOSE，不再等 15:00 之后。收盘类判据仍只看已收线日线根
+        #（上面 auto_take_profit_sheets），绝不拿未收盘的日线价当收盘价。
+        if boundary != "15:00" and not mdd_triggered:
+            try:
+                from core.chan.chan_holdings_service import intraday_stop_sheets
+                ist = intraday_stop_sheets(
+                    db, asof=day, now_iso=now.isoformat(timespec="seconds"),
+                    expected_bar=boundary)
+            except Exception as exc:  # noqa: BLE001 盘中判定异常不打断整轮
+                logger.exception("盘中止损判定失败")
+                state["errors"].append({"boundary": boundary,
+                                        "error": f"盘中止损判定异常：{exc}"})
+            else:
+                out["intraday_stop"] = {"created": ist.get("created") or [],
+                                        "skipped": ist.get("skipped") or [],
+                                        "checked": ist.get("checked")}
+                if ist.get("created"):
+                    state["tp_created"].extend(ist["created"])
+                    out["intraday_stop"]["auto"] = auto_execute_sheets(
+                        db, ist["created"], now)
     finally:
         db.close()
 

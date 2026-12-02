@@ -155,7 +155,8 @@ def test_wyckoff_window_controls_pool_and_funnel_invariant():
     assert gr["pending"] > 0, gr
     # 出池段：每个被扫描的 code-day 恰好落在一个出口上
     assert sum(gs[k] for k in ("demon", "wyckoff", "ma", "no_signal",
-                               "data_mismatch", "pending")) == gs["scanned"], gs
+                               "data_mismatch", "atr_unavailable",
+                               "pending")) == gs["scanned"], gs
     # 成交段：每个出池候选恰好落在一个出口上（含 30 分钟未确认）
     assert sum(gr[k] for k in ("no_confirm", "no_minute", "no_session",
                                "data_mismatch_entry", "skip_held", "max_pos", "cash",

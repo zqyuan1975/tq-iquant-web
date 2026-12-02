@@ -117,13 +117,13 @@ def platform_scope(platform_field: str, chan_field: str,
 
     if state == "same":
         label = "与平台同一账户"
-        basis = ("平台 %s 与缠论 %s 相同（%s）：两套系统读写同一个账户"
+        basis = ("%s 与 %s 相同（%s）：两套系统读写同一个账户"
                  % (platform_field, chan_field, show(p)))
         consequence = ("交易互斥只防两套系统同时下单，不隔离资金与持仓；"
                        "本页持仓/可用属于同一账户，平台侧任何委托都会改变缠论看到的持仓")
     elif state == "different":
         label = "已与平台隔离"
-        basis = ("平台 %s 为 %s、缠论 %s 为 %s：两个标识不同，账户已隔离"
+        basis = ("%s 为 %s、%s 为 %s：两个标识不同，账户已隔离"
                  % (platform_field, show(p), chan_field, show(c)))
         consequence = "两套系统读写不同账户，资金与持仓互不影响"
     else:
@@ -178,7 +178,7 @@ def binding(engine_key: str, mode: str = "live") -> Dict[str, Any]:
         plat_account = str(plat.get("account") or "")
         own = str(acc.get("tdx") or "").strip()
         account = own or plat_account
-        scope = platform_scope("tq_trade.account", "chan.account.tdx",
+        scope = platform_scope("平台账户", "缠论账户",
                                plat_account, own, mask=True)
         return {
             "engine": eng, "channel": name, "account": account,
@@ -197,7 +197,7 @@ def binding(engine_key: str, mode: str = "live") -> Dict[str, Any]:
         plat_title = str(plat.get("window_title") or "")
         own = str(acc.get("ths_window_title") or "").strip()
         title = own or plat_title
-        scope = platform_scope("ths_ui.window_title", "chan.account.ths_window_title",
+        scope = platform_scope("平台交易窗口", "缠论窗口",
                                plat_title, own)
         return {
             "engine": eng, "channel": name, "account": title, "account_type": "",

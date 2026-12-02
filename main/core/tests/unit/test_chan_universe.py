@@ -3,7 +3,8 @@
 覆盖三件事：
 1. 默认关闭时逐字不变：不取数、不写票池、缓存标的集合原样返回；
 2. 开启后按原包口径重建（TQ 全市场 → vendored 筛选），来源/规模/缺失如实披露；
-3. 「缠论票池 ≠ 条件选股池」的口径差异（总市值 vs 流通市值、无次新闸）必须出现在披露里。
+3. 披露只讲缠论自有口径（总市值分档/换手率/量能系数/妖股暴雷、不设次新剔除），
+   不并列其他选股模块的对照项。
 """
 from __future__ import annotations
 
@@ -136,7 +137,7 @@ def test_max_codes_caps_merged_pool(universe_env):
     assert merged == ["600000", "000001"]            # 上限 2 只，重建票不再追加
 
 
-def test_pool_status_discloses_caliber_gap(universe_env):
+def test_pool_status_discloses_own_caliber(universe_env):
     svc, wire, _tmp = universe_env
     wire({"enabled": True, "source": "tq_full_market"})
 
@@ -145,6 +146,8 @@ def test_pool_status_discloses_caliber_gap(universe_env):
     assert status["cache_codes"] == 2
     assert status["chan_thresholds"]["市值口径"] == "总市值"
     assert status["chan_thresholds"]["剔除次新"] is False
-    assert status["selection_thresholds"]["市值口径"] == "流通市值"
-    assert status["selection_thresholds"]["流通市值下限亿"] == 20.0
-    assert "缠论票池 ≠ 条件选股池" in status["note"]
+    # 只披露缠论自有口径，不再并列其他选股模块的对照阈值
+    assert "selection_thresholds" not in status
+    note = status["note"]
+    assert "总市值分档" in note and "不设次新剔除" in note
+    assert "条件选股" not in note and "流通市值" not in note

@@ -22,6 +22,24 @@ from typing import Dict, List
 SELECTION_PREFIX = "selection_"
 POOL_TABLES = ("stock_pools", "stock_pool_stocks", "stock_pool_memberships")
 POOL_CODE_PREFIX = "SEL_"
+#: 白名单外的必带历史/基础数据（2026-12-02）：
+#: - corporate_actions：精确复权记账依赖，缺了 exact 档会把全市场标
+#:   corporate_actions_missing；
+#: - board_*：投资看板首屏快照，重下需 5–7 分钟。
+EXTRA_TABLES = (
+    "corporate_actions",
+    "board_industry_snapshots",
+    "board_stock_snapshots",
+)
+#: 种子自描述元数据表（只存在于种子文件内，导入时读取、不写入目标库）。
+SEED_META_TABLE = "seed_meta"
+#: as_of 取值来源（种子覆盖到哪一天，导入端/装机后可核对）。
+AS_OF_SOURCES = (
+    ("selection_wh_daily", "trade_date"),
+    ("board_industry_snapshots", "as_of"),
+    ("board_stock_snapshots", "as_of"),
+    ("corporate_actions", "ex_date"),
+)
 # 导入时的父表→子表顺序（SQLite 默认不校验外键，顺序只为可读性）
 IMPORT_ORDER = (
     "selection_schemes",
@@ -43,6 +61,9 @@ IMPORT_ORDER = (
     "stock_pools",
     "stock_pool_stocks",
     "stock_pool_memberships",
+    "corporate_actions",
+    "board_industry_snapshots",
+    "board_stock_snapshots",
 )
 
 
@@ -84,6 +105,40 @@ def _counts(con: sqlite3.Connection, tables: List[str]) -> Dict[str, int]:
     return out
 
 
+def _alembic_versions(con: sqlite3.Connection) -> str:
+    """源库 Alembic 版本（迁移 head），导入端据此判断 schema 是否匹配。"""
+    try:
+        rows = con.execute("select version_num from alembic_version").fetchall()
+    except sqlite3.Error:
+        return ""
+    return ",".join(sorted({str(r[0]) for r in rows if r[0]}))
+
+
+def _as_of_map(con: sqlite3.Connection, tables: List[str]) -> Dict[str, str]:
+    """各表数据覆盖到哪一天（装机后可核对种子是否落后）。"""
+    out: Dict[str, str] = {}
+    for table, column in AS_OF_SOURCES:
+        if table not in tables:
+            continue
+        try:
+            value = con.execute(
+                f'select max("{column}") from "{table}"').fetchone()[0]
+        except sqlite3.Error:
+            continue
+        out[table] = "" if value is None else str(value)
+    return out
+
+
+def _write_seed_meta(con: sqlite3.Connection, meta: Dict[str, str]) -> None:
+    """把 schema_version / as_of 写进种子自描述表（只存在于种子文件内）。"""
+    con.execute(
+        f'CREATE TABLE IF NOT EXISTS "{SEED_META_TABLE}" '
+        "(key TEXT PRIMARY KEY, value TEXT)")
+    con.executemany(
+        f'INSERT OR REPLACE INTO "{SEED_META_TABLE}"(key, value) VALUES (?, ?)',
+        sorted(meta.items()))
+
+
 def export_seed(source: Path, out_gz: Path, *, keep_raw: bool = False,
                 compresslevel: int = 6) -> dict:
     """导出种子到 ``out_gz``（gzip 压缩的 SQLite），返回体积/行数/哈希统计。"""
@@ -100,9 +155,12 @@ def export_seed(source: Path, out_gz: Path, *, keep_raw: bool = False,
     try:
         src.backup(dst)
         src.close()
+        # 迁移版本必须在 _drop_objects 之前读（alembic_version 不在白名单内，会被删）。
+        schema_version = _alembic_versions(dst)
         dst.execute("PRAGMA foreign_keys=OFF")
         keep = {t for t in _table_names(dst) if t.startswith(SELECTION_PREFIX)}
         keep.update(t for t in POOL_TABLES if t in _table_names(dst))
+        keep.update(t for t in EXTRA_TABLES if t in _table_names(dst))
         _drop_objects(dst, keep=keep)
         # 池表按 SEL_ 前缀裁剪（选股发布生成的池；通达信导入/手工池不随包）
         if "stock_pools" in keep:
@@ -119,6 +177,15 @@ def export_seed(source: Path, out_gz: Path, *, keep_raw: bool = False,
         dst.commit()
         tables = [t for t in IMPORT_ORDER if t in keep]
         counts = _counts(dst, tables)
+        as_of = _as_of_map(dst, tables)
+        meta = {
+            "schema_version": schema_version,
+            "as_of": json.dumps(as_of, ensure_ascii=False, sort_keys=True),
+            "created_at": datetime.now().isoformat(timespec="seconds"),
+            "source": Path(source).name,
+        }
+        _write_seed_meta(dst, meta)
+        dst.commit()
         dst.close()
         with raw_path.open("rb") as f:
             digest = hashlib.sha256()
@@ -137,6 +204,8 @@ def export_seed(source: Path, out_gz: Path, *, keep_raw: bool = False,
             "tables": tables,
             "counts": counts,
             "rows": sum(counts.values()),
+            "schema_version": schema_version,
+            "as_of": as_of,
         }
         if keep_raw:
             raw_copy = out_gz.with_suffix(".sqlite3")

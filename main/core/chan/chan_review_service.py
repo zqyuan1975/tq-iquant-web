@@ -21,7 +21,7 @@ from .adapter import chan_module, vendor_path, D
 from .chan_engine_runner import run_intraday, run_signals
 from .chan_judge_archive import load_boundary as load_judge_boundary
 from .chan_judge_archive import load_day as load_judge_day
-from .chan_scope import DAILY_MIN_BARS, MIN30_MIN_BARS, SCOPE, V12_SOURCE
+from .chan_scope import DAILY_MIN_BARS, MIN30_MIN_BARS, SCOPE
 from .chan_codes import norm_code
 
 # 三步法闸判定缓存（命令单层，(code, trade_date) → 结论；进程内复用防重复子进程）
@@ -221,6 +221,47 @@ def three_step_thresholds() -> Dict[str, int]:
         return {"wyckoff_min_score": 2, "ma_min_score": 5}
 
 
+def _growth_index_close(day: str) -> Optional[float]:
+    """创业板指（399006）日线收盘（PIT ≤ day）；缓存缺失先增量补拉，再读。"""
+    try:
+        tdx = chan_module("data.tdx_client")
+        df = tdx.load_kline_cache("399006", "day", market="INDEX")
+        if df is None or len(df) == 0:
+            from datetime import date, timedelta
+            from .chan_index_cache import ensure_index_day
+            d = date.fromisoformat(str(day)[:10])
+            ensure_index_day("399006", start=str(d - timedelta(days=500)),
+                             end=str(d))
+            df = tdx.load_kline_cache("399006", "day", market="INDEX")
+        if df is None or len(df) == 0:
+            return None
+        ds = df["date"].astype(str).str[:10]
+        sub = df[ds <= str(day)[:10]]
+        return float(sub["close"].iloc[-1]) if len(sub) else None
+    except Exception:  # noqa: BLE001 缺创业板指不影响其它闸
+        return None
+
+
+def breadth_from_rows(rows: List[Dict[str, Any]]) -> Dict[str, Any]:
+    """从信号行（每只票 above_ma20）算当日市场宽度（文档五）。
+
+    样本=当日有日线的全市场/缓存标的；样本不足由 vendored ``breadth_gate``
+    判「未知」并按保守档（禁突破、允许回踩）处理，不默认强势。
+    """
+    vals = [r.get("above_ma20") for r in (rows or [])
+            if r.get("above_ma20") is not None]
+    try:
+        eg = chan_module("strategy.entry_gates")
+        out = eg.breadth_gate(sum(1 for v in vals if v), len(vals))
+    except Exception as exc:  # noqa: BLE001
+        out = {"known": False, "state": "未知(保守=震荡)", "value": None,
+               "allow_breakout": False, "allow_pullback": True,
+               "above": 0, "total": len(vals),
+               "detail": f"宽度判据计算失败：{exc}（按保守档处理）"}
+    out["sample"] = len(vals)
+    return out
+
+
 def three_step_gate(code: str, trade_date: str) -> Dict[str, Any]:
     """命令单层三步法闸（OPEN/ADD 强制）：威科夫评分 ≥2 且均线评分可操作（≥5）。
 
@@ -258,7 +299,53 @@ def three_step_gate(code: str, trade_date: str) -> Dict[str, Any]:
     ma = int(row.get("ma_score") or 0)
     dates = info.get("dates") or []
     span = f"{dates[0]}~{dates[-1]}" if dates else "无"
-    ok = wy >= wy_min and ma >= ma_min
+    # ---- 文档缺口（2026-12-02）：周线↑ / 0.8亿 / 结构目标位+1.5R / growth_line ----
+    week_ok = row.get("week_trend_up") is True
+    week_detail = row.get("week_trend_detail") or "周线↑ 未通过（入场必要条件）"
+    amt = row.get("amount")
+    try:
+        amt_ok = amt is not None and float(amt) > float(D.entry.get("amount_min", 0.8e8))
+        amt_detail = ("成交额 %s 亿%s门槛 %.1f 亿" %
+                      (f"{float(amt)/1e8:.2f}" if amt is not None else "—",
+                       ">" if amt_ok else "≤",
+                       float(D.entry.get("amount_min", 0.8e8)) / 1e8))
+    except (TypeError, ValueError):
+        amt_ok, amt_detail = False, "成交额不可得"
+    buy_action = str(row.get("buy_action") or "")
+    need1 = 1.5
+    try:
+        need1 = float(D.r1_min(float(row.get("atr_pct") or 0)))
+    except (TypeError, ValueError):
+        need1 = 1.5
+    if buy_action == "买入":
+        try:
+            target_ok = (row.get("r1") is not None and float(row["r1"]) >= need1
+                         and row.get("r2") is not None and float(row["r2"]) >= 2.5)
+        except (TypeError, ValueError):
+            target_ok = False
+        target_detail = (f"结构目标位 R：第一目标 {row.get('r1')}R（须≥{need1:.1f}R）、"
+                         f"第二目标 {row.get('r2')}R（须≥2.5R）")
+    else:
+        target_ok, target_detail = True, "买点未成立，结构目标门槛不适用"
+    try:
+        eg = chan_module("strategy.entry_gates")
+        growth = eg.growth_gate(key[0], _growth_index_close(key[1]))
+    except Exception as exc:  # noqa: BLE001
+        growth = {"ok": True, "known": False, "applicable": True,
+                  "detail": f"growth_line 判据计算失败：{exc}"}
+    fails = []
+    if wy < wy_min or ma < ma_min:
+        fails.append(f"三步法：威科夫 {wy}/4（窗口 {w} 个交易日 {span}，须≥{wy_min}）、"
+                     f"均线评分 {ma}（须≥{ma_min} 可操作）")
+    if not week_ok:
+        fails.append(week_detail)
+    if not amt_ok:
+        fails.append(amt_detail)
+    if not target_ok:
+        fails.append(target_detail)
+    if growth.get("applicable") and growth.get("known") and not growth.get("ok"):
+        fails.append(str(growth.get("detail")))
+    ok = not fails
     out = {
         "ok": ok, "code": key[0], "trade_date": key[1],
         "wyckoff_score": wy, "ma_score": ma,
@@ -266,10 +353,16 @@ def three_step_gate(code: str, trade_date: str) -> Dict[str, Any]:
         "wyckoff_window_dates": dates, "wyckoff_detail": info.get("detail") or {},
         "thresholds": th,
         "buy_action": row.get("buy_action"), "buy_signal": row.get("buy_signal"),
-        "error": None if ok else (
-            f"三步法闸未通过：威科夫 {wy}/4（窗口 {w} 个交易日 {span}，须≥{wy_min}）、"
-            f"均线评分 {ma}（须≥{ma_min} 可操作）——"
-            "缠论定位置，威科夫定真假；宁可空仓等待，不因备选降标准"),
+        "week_trend_up": week_ok, "week_trend_detail": week_detail,
+        "amount": amt, "amount_ok": amt_ok,
+        "target1": row.get("target1"), "target2": row.get("target2"),
+        "r1": row.get("r1"), "r2": row.get("r2"),
+        "r1_min": need1, "target_ok": target_ok,
+        "target_source": row.get("target_source"),
+        "target_invalid_below": row.get("target_invalid_below"),
+        "growth": growth,
+        "error": None if ok else ("入场校验未通过：" + "；".join(fails)
+                                  + "——缠论定位置，威科夫定真假；宁可空仓等待"),
     }
     _GATE_CACHE[key] = out
     return dict(out)
@@ -487,6 +580,9 @@ def _candidates_legacy(day: str, chain_note: Optional[str] = None,
         return out
     timings["signals"] = round(time.perf_counter() - t0, 3)
     rows = res.get("rows") or []
+    # 市场宽度（文档五）：按当日全样本 MA20 上方占比；未知按保守档（禁突破）
+    bg = breadth_from_rows(rows)
+    out["breadth"] = bg
     out["buy_count"] = len(rows)
     out["stages"].append({"stage": "signals", "in": len(codes), "out": len(rows),
                           "elapsed_s": timings["signals"]})
@@ -513,12 +609,23 @@ def _candidates_legacy(day: str, chain_note: Optional[str] = None,
         if not g.get("ok"):
             out["gate_failed"].append({"code": c, "name": rec.get("name"),
                                        "wyckoff_score": g.get("wyckoff_score"),
-                                       "ma_score": g.get("ma_score")})
+                                       "ma_score": g.get("ma_score"),
+                                       "stage": "three_step",
+                                       "reason": g.get("error")})
+            continue
+        is_breakout = "类二买" in str(rec.get("buy_signal") or "")
+        if ((is_breakout and not bg.get("allow_breakout"))
+                or (not is_breakout and not bg.get("allow_pullback"))):
+            out["gate_failed"].append({"code": c, "name": rec.get("name"),
+                                       "stage": "breadth", "reason": bg.get("detail")})
             continue
         out["candidates"].append({
             "code": c, "name": rec.get("name"), "buy_signal": rec.get("buy_signal"),
             "entry_price": rec.get("entry_price"), "stop_loss": rec.get("stop_loss"),
             "close": rec.get("close"),
+            # 买点结构低点（信号 runner 同源输出）：建单快照 → 持仓端结构破位止损
+            "buy_low": rec.get("buy_low"),
+            "buy_low_source": rec.get("buy_low_source"),
             "wyckoff_score": g.get("wyckoff_score"), "ma_score": g.get("ma_score"),
             "wyckoff_window": g.get("wyckoff_window"),
             "wyckoff_window_dates": g.get("wyckoff_window_dates"),
@@ -572,12 +679,12 @@ def _candidates_market_first(day: str,
             out["fallback"] = True
             out["chain_date"] = prev.get("day")
             out["chain_note"] = (
-                f"当日全市场链路失败（{reason}）：沿用 {prev.get('day')} 的成功留档，"
-                "未回落 legacy（fail-closed，候选为历史日期口径，需人工确认时效）")
+                f"当日全市场筛选失败（{reason}）：沿用 {prev.get('day')} 的成功留档，"
+                "未回落缓存票池（候选为历史日期结果，需人工确认时效）")
         else:
-            out["error"] = (f"fail-closed：{reason}；无可用历史留档 → 本次不出池"
-                            "（不回落 legacy 冒充当日结果）")
-            out["chain_note"] = "fail-closed：当日全市场链路失败且无留档，候选为空"
+            out["error"] = (f"当日全市场筛选失败：{reason}；无可用历史留档 → 本次不出池"
+                            "（不回落缓存票池冒充当日结果）")
+            out["chain_note"] = "当日全市场筛选失败且无留档，候选为空"
             out["pool_size"] = 0
             return out
     out["chain_date"] = out.get("chain_date") or day
@@ -708,7 +815,7 @@ def pool_views(day: str) -> Dict[str, Any]:
         "dropped_codes": live["dropped_codes"],
         "live_pool": _view(
             "实盘出池",
-            "chan_review_service.candidates_of（逐票过闸 + chan.pool.max_live_codes 截断）",
+            "缠论实盘出池（逐票过闸 + 实盘出池上限截断）",
             (f"威科夫≥{wy_min} 且 均线≥{ma_min}；按「威科夫×2+均线」降序，"
              f"上限 {live['max_live_codes']}（0=不限）；参与 14:30 建单"),
             True, live["items"],
@@ -716,16 +823,16 @@ def pool_views(day: str) -> Dict[str, Any]:
             dropped_count=live["dropped_count"], dropped_codes=live["dropped_codes"],
             pool_size=live["pool_size"]),
         "report_core": _view(
-            "报告核心池", "three_step.py::run_three_step（_v1.2 原包）",
-            "双达标（威科夫≥2 且 均线≥5）+ top_n=3，按「威科夫×2+均线」降序；仅观察、不建单",
+            "报告核心池", "三步法（缠论核心规则）",
+            "双达标（威科夫≥2 且 均线≥5）＋ 核心池上限 3 只，按「威科夫×2＋均线」降序；仅观察、不建单",
             False, core),
         "report_backup": _view(
-            "报告补充自选池", "three_step.py::run_three_step（_v1.2 原包）",
-            "达标溢出 passed[3:] 或（核心池<3 时）威科夫≥2 或 均线≥5 的半达标补位；不限量；仅观察、不建单",
+            "报告补充自选池", "三步法（缠论核心规则）",
+            "达标溢出（超出核心池 3 只的部分）或核心池不足 3 只时的半达标补位"
+            "（威科夫≥2 或 均线≥5）；不限量；仅观察、不建单",
             False, backup, kind=kind),
-        "v12": dict(V12_SOURCE),
-        "note": "报告两池仅观察、不建单；实盘只认 live_pool。三者由同一次 PIT 信号计算得出；"
-                "归档报告由独立子进程生成，候选集可能不同，数字以本页同一次计算为准。",
+        "note": "报告两池仅观察、不建单；实盘只认实盘出池。三者由同一次信号计算得出；"
+                "归档报告由独立进程生成，候选集可能不同，数字以本页同一次计算为准。",
         "candidates_error": cand.get("error"),
     }
 
@@ -991,7 +1098,7 @@ def get_review(day: str) -> Dict[str, Any]:
     if not path.is_file():
         return {
             "date": day, "markdown": None,
-            "error": "该日无归档报告；如缓存有当日 K 线，可调用 rebuild 走 PIT 重算",
+            "error": "该日无归档报告；如缓存有当日 K 线，可点「重算该日」生成",
         }
     text = path.read_text(encoding="utf-8")
     return {"date": day, "markdown": text, "source": "archive",
@@ -1006,10 +1113,15 @@ def get_codes() -> List[str]:
     候选票池（``chan_universe_service.merged_codes``）；默认关闭时逐字不变。
     """
     codes = []
+    try:
+        from .chan_universe_service import stem_code
+    except Exception:  # noqa: BLE001 — 极端情况下退回原解析
+        stem_code = None
     for p in _cache_dir().glob("A_*_day.json"):
         parts = p.stem.split("_")
-        if len(parts) >= 2:
-            codes.append(parts[1])
+        if len(parts) < 2:
+            continue
+        codes.append(stem_code(p.stem) if stem_code else parts[1])
     base = sorted(set(codes))
     try:
         from .chan_universe_service import merged_codes

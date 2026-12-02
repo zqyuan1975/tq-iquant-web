@@ -34,6 +34,7 @@ from core.engine.event import OrderEvent, SignalType, TradeType
 from core.engine.market_rules import tick_size
 from .chan_broker import make_dispatcher
 
+from . import chan_audit
 from .chan_execution_service import ALLOWED_ENGINES
 
 logger = logging.getLogger("core.chan.chan_order_worker")
@@ -236,6 +237,23 @@ def _tradability_of(r) -> Dict[str, Any]:
         return tradability(str(r.code), str(r.trade_date), getattr(r, "name", None))
     except Exception:  # noqa: BLE001
         return {"known": False, "tradable": True, "kind": "unknown", "reason": ""}
+
+
+def _blacklist_block_of(r) -> Optional[Dict[str, Any]]:
+    """买方单的人工利空阻断（追价 / 重推 / 待发送三条自动动作前都读同一份名单）。
+
+    卖出/减仓永不拦（止损止盈无条件执行）；名单读取失败按「未命中」放行，
+    但调用方必须留 warning（不静默）。
+    """
+    if str(getattr(r, "signal_type", "") or "").upper() not in ("OPEN", "ADD"):
+        return None
+    try:
+        from .chan_blacklist_service import is_blocked
+        return is_blocked(str(r.code or ""), str(r.trade_date or "")[:10] or None)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("chan worker 读取利空名单失败 sheet#%s: %s",
+                       getattr(r, "id", "?"), exc)
+        return None
 
 
 def sweep_buy_window(db, now: Optional[datetime] = None) -> Dict[str, Any]:
@@ -513,6 +531,32 @@ def process_pending_send(db, r, dispatcher, now: Optional[datetime] = None) -> s
             state = "unknown"
     give_up = _give_up_due(now, snap, r)
 
+    # 人工利空阻断（2026-12-02）：仍在「交易信号」窗口等人工点『发送』的买单，
+    # 命中名单即撤掉该行并收敛 canceled。已点过发送（柜台已有委托）不在此时拦，
+    # 交给在途处置（正式报单前由 _execute_reserved 拦截，登记入口负责撤在途单）。
+    hit = _blacklist_block_of(r)
+    if hit is not None and state != "absent" and str(r.status) == "pending_send":
+        cancel = getattr(dispatcher, "cancel_pending_popup", None)
+        c_out = (cancel(popup) if callable(cancel)
+                 else {"ok": False, "detail": "通道不支持撤待发送行"})
+        msg = (f"人工利空阻断：撤掉待发送买单（{hit.get('reason')}；"
+               f"撤行：{'成功' if c_out.get('ok') else (c_out.get('detail') or '失败')}）")
+        if _transition(db, r, "canceled"):
+            snap["popup_state"] = "canceled_blacklist"
+            snap["blacklist_block"] = {"reason": hit.get("reason"),
+                                       "until_date": hit.get("until_date")}
+            r.snapshot = json.dumps(snap, ensure_ascii=False)
+            _append_note(r, msg)
+            _audit(db, r, chan_audit.ACTION_RISK_BLOCK, msg,
+                   {"stage": "pending_send", "code": str(r.code),
+                    "reason": hit.get("reason"),
+                    "until_date": hit.get("until_date"),
+                    "cancel_ok": bool(c_out.get("ok")),
+                    "cancel_detail": c_out.get("detail")})
+            db.commit()
+            return "canceled_blacklist"
+        return "waiting_blacklist"
+
     if state == "absent":
         find = getattr(dispatcher, "find_submitted_ref", None)
         ref = ""
@@ -607,6 +651,25 @@ def _requote_or_cancel(db, r, dispatcher, snap: Dict[str, Any],
     from core.models import ChanOrderSheet
 
     is_buy = str(r.signal_type or "").upper() in ("OPEN", "ADD")
+
+    # 人工利空阻断（2026-12-02）：追价/重下是自动链路里的「再次报单」，
+    # 必须与建单/下单前读同一份名单；命中即收敛 canceled 并留痕。
+    hit = _blacklist_block_of(r)
+    if hit is not None:
+        msg = (f"人工利空阻断：不再追价（{hit.get('reason')}；"
+               f"有效期：{hit.get('until_date') or '手动解除'}）")
+        if _transition(db, r, "canceled"):
+            snap["blacklist_block"] = {"reason": hit.get("reason"),
+                                       "until_date": hit.get("until_date")}
+            r.snapshot = json.dumps(snap, ensure_ascii=False)
+            _append_note(r, msg)
+            _audit(db, r, chan_audit.ACTION_RISK_BLOCK, msg,
+                   {"stage": "requote", "code": str(r.code),
+                    "reason": hit.get("reason"),
+                    "until_date": hit.get("until_date")})
+            db.commit()
+            return "canceled_blacklist"
+        return "waiting_blacklist"
 
     # 14:50 窗口收口（sweep_buy_window 打的标记）：禁止跨窗口继续追价。
     if is_buy and snap.get("window_closed"):

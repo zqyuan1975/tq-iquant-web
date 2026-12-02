@@ -466,6 +466,7 @@ def _funnel_notes(gates: Dict[str, Any], n_trades: int, n_days: int) -> List[str
         f"威科夫<2 {int(gates.get('wyckoff', 0))}",
         f"均线<5 {int(gates.get('ma', 0))}",
         f"无买点 {int(gates.get('no_signal', 0))}",
+        f"ATR 不可用 {int(gates.get('atr_unavailable', 0))}",
         f"日线数据不一致 {int(gates.get('data_mismatch', 0))}",
         f"出池 {int(gates.get('pending', 0))}",
     ]
@@ -558,6 +559,19 @@ def run_backtest(db, start: str, end: str, codes: Optional[List[str]] = None,
         from .chan_engine_runner import run_portfolio_engine
         index_rows = _load_index_rows(end)
         engine_cfg = _engine_config()
+        # 同板块 ≤2：行业映射取投资看板的 PIT 快照（board_stock_snapshots），
+        # 与实盘 chan_sector_service 同源；早于最早快照的日期在引擎内记为未知。
+        from .chan_sector_service import history as _sector_history, coverage as _sector_cov
+        engine_cfg["sector_history"] = _sector_history(db)["history"]
+        sector_cov = _sector_cov(db, end, list(dfs))
+        # 指数判据（growth_line / 大盘）：确保 399006 与上证日线覆盖本区间；
+        # 指数缓存 INDEX_* 不进入选股池（池构建只 glob A_*_day.json）。
+        try:
+            from .chan_index_cache import ensure_index_range
+            engine_cfg["index_refresh"] = ensure_index_range(
+                ("399006", "000001"), start, end)
+        except Exception as exc:  # noqa: BLE001 TQ 不可用时沿用既有缓存
+            engine_cfg["index_refresh"] = {"error": str(exc)}
         mode = str(fill_mode or "").strip().lower()
         if mode in ("vwap", "first_tick"):
             engine_cfg["fill"] = dict(engine_cfg.get("fill") or {}, mode=mode)
@@ -592,6 +606,16 @@ def run_backtest(db, start: str, end: str, codes: Optional[List[str]] = None,
                    "、".join(x["code"] for x in (minute_cov.get("missing") or [])[:5])))
         elif not minute_cov.get("ok"):
             funnel.append(f"⚠️ {minute_cov.get('reason')}")
+        if sector_cov.get("known"):
+            funnel.append(
+                "同板块映射（投资看板 board_stock_snapshots，PIT）：截止 %s 覆盖 %d/%d 只，"
+                "缺失 %d 只；多板块归属 %d 只（任一行业相同即视为同板块）"
+                % (end, sector_cov.get("covered", 0), sector_cov.get("total", 0),
+                   sector_cov.get("missing", 0), sector_cov.get("multi_sector", 0)))
+        else:
+            funnel.append(
+                "⚠️ 同板块映射不可用：%s；本区间按「未知」计数、不参与拦截"
+                % (sector_cov.get("mapping", {}).get("reason") or "无快照"))
         detail = _build_detail(
             run.id, run.name, start, end, stats, trades, snapshots, ev or {},
             {"engine": "vendored/chan_v12 run_portfolio_backtest（组合级 PIT）",

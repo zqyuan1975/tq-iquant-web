@@ -146,6 +146,25 @@ def is_blocked(code: Any, day: Optional[str] = None) -> Optional[Dict[str, Any]]
     return active_map(day).get(code6)
 
 
+def risk_flags_of(code: Any, day: Optional[str] = None,
+                  name: Any = None) -> List[str]:
+    """持仓期「个股突发利空」判据输入（供 vendored ``check_stop_loss`` 使用）。
+
+    vendored 该条按关键词命中（暴雷/退市/立案/违规/造假/诉讼/失联/ST），因此这里
+    只做两件事：①名称带 ST 直接标记；②人工利空名单命中时把**原文原因**作为标记
+    （原因本身含上述关键词才会触发该条——这是规则本来的判据，不在此另造类别）。
+    """
+    flags: List[str] = []
+    nm = str(name or "")
+    if "ST" in nm.upper():
+        flags.append(f"ST/退市风险：{nm}")
+    hit = is_blocked(code, day)
+    if hit:
+        reason = str(hit.get("reason") or "").strip()
+        flags.append(reason or "人工利空名单")
+    return flags
+
+
 def _expires_at(entry: Dict[str, Any]) -> Optional[str]:
     """到期日（today=当日收盘、date=指定日、forever=None 长期手动解除）。
 

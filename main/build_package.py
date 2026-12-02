@@ -70,66 +70,20 @@ def read_version() -> str:
 
 VERSION = read_version()
 
-#: 封装版功能开关：能力/观测/入口类默认开启；执行类（真实委托、资金动作、
-#: 破坏性恢复）与依赖凭据的通道保持源码安全默认，避免封装改变实盘语义。
-#: 键为 config.yaml 的路径（嵌套 dict 用元组表示）。
-PACKAGED_FEATURE_OVERRIDES = {
-    ("capital_pool", "enabled"): True,
-    ("capital_pool", "pairing_enabled"): True,
-    ("capital_pool", "loan_model_enabled"): True,
-    ("capital_pool", "cash_outlet_enabled"): True,
-    ("backtest", "kline_cache", "enabled"): True,
-    ("backtest", "kline_ledger", "enabled"): True,
-    ("live", "cross_check", "enabled"): True,
-    ("tq_trade", "reconciliation_ledger_enabled"): True,
-    ("health", "business_probe_enabled"): True,
-    ("logging", "daily_rotate"): True,
-}
-
-#: 构建机 config.yaml 的 tdx_path 自动注入封装版模板（非硬编码——读取本机配置）。
-#: 用户安装后可在 config.yaml 或系统配置页自行修改。
-def _build_machine_tdx_path() -> str:
-    """读取构建机 config.yaml 的 tdx_path（注入安装包模板用）。"""
-    src = REPO / "config.yaml"
-    try:
-        import yaml
-        cfg = yaml.safe_load(src.read_text(encoding="utf-8")) or {}
-        return str(cfg.get("tdx_path") or "")
-    except Exception:
-        return ""
+#: 配置一致性校验脚本（出包断言阶段调用；对 dist 真产物再跑一次）。
+#: 封装口径（2026-12-02 定稿）：模板与源码 config.yaml 逐项一致，出包原样复制、
+#: 不做任何开关覆盖；7 项故意留关 + 6 项凭据留空由脚本内白名单断言。
+CONFIG_PARITY_SCRIPT = ROOT / "tools" / "check_config_parity.py"
 
 
-def _get_path(data, path):
-    cur = data
-    for key in path:
-        if not isinstance(cur, dict) or key not in cur:
-            return None
-        cur = cur[key]
-    return cur
-
-
-def render_packaged_template(text: str) -> str:
-    """把源码安全默认的模板渲染成封装版模板：只改 PACKAGED_FEATURE_OVERRIDES
-    命中的布尔行，保留全部注释与其它键值。"""
-    stack = []
-    out = []
-    for line in text.splitlines():
-        m = re.match(r"^(\s*)([A-Za-z0-9_\-]+):\s*(.*?)\s*$", line)
-        if m and not line.lstrip().startswith("#"):
-            indent = len(m.group(1))
-            key = m.group(2)
-            while stack and stack[-1][0] >= indent:
-                stack.pop()
-            stack.append((indent, key))
-            path = tuple(k for _, k in stack)
-            value = m.group(3)
-            if path in PACKAGED_FEATURE_OVERRIDES and value in ("true", "false"):
-                line = "%s%s: %s" % (
-                    m.group(1), key,
-                    "true" if PACKAGED_FEATURE_OVERRIDES[path] else "false",
-                )
-        out.append(line)
-    return "\n".join(out) + ("\n" if text.endswith("\n") else "")
+def run_config_parity(template_path: Path) -> None:
+    """校验「封装模板生效值 == 源码运行值」，不一致直接中止出包。"""
+    cmd = [sys.executable, str(CONFIG_PARITY_SCRIPT),
+           "--template", str(template_path)]
+    print(f"\n>>> {' '.join(cmd)}", flush=True)
+    result = subprocess.run(cmd, cwd=str(REPO))
+    if result.returncode != 0:
+        sys.exit("出包断言失败：配置一致性校验未通过（%s）" % template_path)
 
 
 def sha256_file(path: Path) -> str:
@@ -155,7 +109,7 @@ def _forbidden_artifacts(dist_dir: Path) -> list[str]:
 
 
 def assert_distribution(dist_dir: Path):
-    """出包断言：前端入口一致、无用户数据、版本档案一致、封装开关已开启。"""
+    """出包断言：前端入口一致、无用户数据、版本档案一致、配置与源码逐项一致。"""
     print("\n=== 出包断言 ===")
 
     # 第一道闸：运行期产物 / 测试临时库一律不许进包（dev.db、minute_store.sqlite3、
@@ -239,16 +193,12 @@ def assert_distribution(dist_dir: Path):
     template_path = dist_dir / "config.template.yaml"
     if not template_path.exists():
         sys.exit("出包断言失败：缺少 config.template.yaml")
-    import yaml
-    template = yaml.safe_load(template_path.read_text(encoding="utf-8")) or {}
-    wrong = []
-    for path, expected in PACKAGED_FEATURE_OVERRIDES.items():
-        actual = _get_path(template, path)
-        if actual is not expected:
-            wrong.append("%s=%r(期望 %r)" % (".".join(path), actual, expected))
-    if wrong:
-        sys.exit("出包断言失败：封装版模板开关未按约定开启：\n  " + "\n  ".join(wrong))
-    print(f"  封装版功能开关：{len(PACKAGED_FEATURE_OVERRIDES)} 项已开启")
+    # 对 dist 真产物复跑一致性校验：比的是「装到目标机的模板」，不是内存里的渲染结果。
+    run_config_parity(template_path)
+    switches_doc = dist_dir / "switches.md"
+    if not switches_doc.exists():
+        sys.exit("出包断言失败：缺少开关对照表 switches.md（随包给用户看哪几项故意留关）")
+    print(f"  开关对照表随包：switches.md（{switches_doc.stat().st_size / 1024:.1f} KB）")
 
 
 
@@ -382,23 +332,21 @@ def copy_assets(dist_dir: Path):
         print("  WARNING: 未找到 echarts.min.js，离线报告导出将失败")
 
     if CONFIG_TEMPLATE.exists():
-        # 源码模板保持安全默认；封装版按「能力/入口全开」渲染后随包分发。
-        rendered = render_packaged_template(CONFIG_TEMPLATE.read_text(encoding="utf-8"))
-        # 构建机 tdx_path 注入（2026-11-28：用户要求安装后 tdx_path 即可用）
-        _tdx = _build_machine_tdx_path()
-        if _tdx:
-            # 用函数作替换体：Windows 路径含反斜杠（D:\zd_zyb），
-            # 直接当 re.sub 的替换模板会触发 bad escape \z。
-            rendered = re.sub(
-                r"^tdx_path:\s*['\"]?[^\n]*",
-                lambda _m: f"tdx_path: '{_tdx}'",
-                rendered, count=1, flags=re.MULTILINE)
-            print(f"  tdx_path 已注入封装版模板: {_tdx}")
-        (dist_dir / "config.template.yaml").write_text(rendered, encoding="utf-8")
-        print(f"  config.template.yaml（封装版功能开关已开启：{len(PACKAGED_FEATURE_OVERRIDES)} 项）")
-        # 同步写一份 config.yaml（安装器据此部署，用户免手动配置 tdx_path）
-        (dist_dir / "config.yaml").write_text(rendered, encoding="utf-8")
-        print(f"  config.yaml（含 tdx_path={_tdx}）")
+        # 模板与源码运行配置逐项一致（2026-12-02 定稿）：**原样复制**，不渲染、不注入。
+        # 凭据/路径（tdx_path、ths_ui.client_exe_path、goldminer.token/account_id、
+        # notify.webhook_url/secret）必须留空，由 check_config_parity 断言；装机后
+        # 在「系统设置」里选择通达信路径，否则 TQ 通道不可用。
+        text = CONFIG_TEMPLATE.read_text(encoding="utf-8")
+        (dist_dir / "config.template.yaml").write_text(text, encoding="utf-8")
+        # 同步写一份 config.yaml（安装器 onlyifdoesntexist 部署，升级不覆盖用户改动）
+        (dist_dir / "config.yaml").write_text(text, encoding="utf-8")
+        print("  config.template.yaml / config.yaml（与源码口径一致，凭据与路径留空）")
+
+    switches_src = REPO / "packaging" / "switches.md"
+    if not switches_src.exists():
+        sys.exit(f"缺少开关对照表：{switches_src}")
+    shutil.copy2(switches_src, dist_dir / "switches.md")
+    print("  switches.md（开关对照表：全开项 / 7 项故意留关 / 开启方法与后果）")
 
     alembic_src = ROOT / "alembic"
     if not alembic_src.exists():
@@ -447,12 +395,17 @@ def copy_assets(dist_dir: Path):
     print("  bridge/（两个生产桥明文 + 部署说明）")
 
     # 条件选股种子：仅当构建前已导出才随包（dist/selection_seed/*.gz）。
-    # 只含选股方案/宽库/快照/回放产物，不含实盘、回测与分钟数据。
+    # 只含选股方案/宽库/快照/回放产物/公司行为/看板快照，不含实盘、回测与分钟数据。
     seed_src = REPO / "dist" / "selection_seed" / "selection_seed.sqlite3.gz"
     if seed_src.exists():
         seed_dir = dist_dir / "_internal" / "selection_seed"
         seed_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(seed_src, seed_dir / seed_src.name)
+        # 公司行为覆盖清单与种子同批：seed_import 在导入成功后复制到 <数据根>/data/
+        # （目标不存在时）。缺了它，exact 档会把「已同步但无事件」误判为未回填。
+        coverage = ROOT / "data" / "corporate_actions_coverage.json"
+        if coverage.exists():
+            shutil.copy2(coverage, seed_dir / coverage.name)
         print(f"  selection_seed/（条件选股种子 {seed_src.stat().st_size / 1048576:.1f} MB，"
               f"首次启动空库导入）")
     else:
@@ -585,11 +538,6 @@ def write_build_info(dist_dir: Path, mode: str):
             if prev.get(key) is not None:
                 info[key] = prev[key]
         info["frontend_patch_time"] = now
-    else:
-        # 记录本次封装开启的功能开关，装到目标机后可直接核对
-        info["packaged_features"] = {
-            ".".join(path): bool(value) for path, value in PACKAGED_FEATURE_OVERRIDES.items()
-        }
     (dist_dir / "build-info.json").write_text(
         json.dumps(info, ensure_ascii=False, indent=2) + "\n", encoding="utf-8"
     )
@@ -624,6 +572,8 @@ def main():
         return
 
     preflight_release_check(require_dist_info=False)
+    # 先校验源码模板与运行配置一致，再花半小时编译；出包后还会对 dist 真产物复跑一次。
+    run_config_parity(CONFIG_TEMPLATE)
 
     if not ENTRY.exists():
         sys.exit(f"缺少桌面入口：{ENTRY}")

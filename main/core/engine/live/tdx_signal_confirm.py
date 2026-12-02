@@ -1744,6 +1744,13 @@ class TdxSignalConfirmer:
                 window = self._pick_window()
                 if window is None:
                     return "unknown"
+                if not window.has_cef:
+                    # 空壳窗口（只剩 #32770 外壳，无 SubWebView/CEF）：OCR 只会
+                    # 读到空白，绝不能把「读不到行」当成「行已消失/已发送」。
+                    logger.warning(
+                        "tdx 待发送复核：窗口 hwnd=%s 无 CEF 渲染子窗口（空壳），"
+                        "按 unknown 处理（不重排、不认领）", window.hwnd)
+                    return "unknown"
                 rows = self._read_rows(window)
                 if not rows:
                     return "unknown"
@@ -1775,6 +1782,10 @@ class TdxSignalConfirmer:
     def _snapshot_rows_impl(self) -> Tuple[tuple, ...]:
         window = self._pick_window()
         if window is None:
+            return ()
+        if not window.has_cef:
+            # 空壳窗口没有可读内容，基线按「没拍到」处理（调用方退化到时间窗
+            # 匹配，宁失败不错点）。
             return ()
         if not window.visible:
             self._force_show(window)

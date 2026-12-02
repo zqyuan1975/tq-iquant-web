@@ -67,6 +67,13 @@ _STATUS_MAP = {0: 57, 1: 50, 2: 55, 3: 56, 4: 53, 5: 54}
 #: 仅用于「认领价差不符」风险事件的倒计时说明，不参与任何判定。
 _CLAIM_EXPIRE_SECONDS = 180
 
+#: 「交易信号」窗口推送后等待窗口出现 / CEF 就绪的上限与轮询间隔（2026-12-02）。
+#: 客户端刚重启时该窗口尚不存在，由 order_stock 触发生成；不能因为「窗口不在」
+#: 就拒绝推送（鸡生蛋死结）。只对“窗口不存在”放行，出现后再等 CEF，超时则
+#: 显式失败并留痕，绝不静默当成功。
+_POPUP_WAIT_TIMEOUT = 10.0
+_POPUP_WAIT_INTERVAL = 0.5
+
 # 涨跌停价：**行情直给优先**（2026-12-01 用户口径）。
 # 只读探测实测（TQ get_more_info_batch）：ZTPrice=涨停价、DTPrice=跌停价、
 # HqDate=行情日期(YYYYMMDD)；get_pricevol 的 LastClose=交易所前收。
@@ -1723,17 +1730,21 @@ class TdxTqDispatcher(OrderDispatcher):
         direction = "buy" if order.trade_type.value == "BUY" else "sell"
         self.last_submit_state = ""
         self.last_pending_detail = {}
-        # 缠论「弹窗填单」模式：推送前先确认「交易信号」窗口在不在——
-        # 窗口不在时 order_stock 仍会建行，但人看不到也点不到，等于留下
-        # 不可见的残留待发送行。这里 fail-closed：不推送、不回执成功。
+        # 缠论「弹窗填单」模式（2026-12-02 三态）：
+        #   ready  → 窗口+CEF 就绪，正常推送；
+        #   absent → 窗口不存在（客户端刚重启，窗口由本次 order_stock 触发创建），
+        #            **允许推送**，推送后轮询等待窗口与 CEF 就绪；
+        #   hollow → 窗口存在但无 CEF（空壳），fail-closed 拒绝推送。
+        popup_state = "ready"
         if self._manual_send:
-            ready, why = self.popup_window_ready()
-            if not ready:
+            popup_state, why = self.popup_window_state()
+            if popup_state == "hollow":
                 self.last_submit_state = "popup_unavailable"
                 self.last_pending_detail = {
                     "code": code6, "direction": direction, "volume": vol,
                     "price": price, "reason": why,
                     "window_ready": False, "dry_run": self._dry_run_reason,
+                    "popup_state": popup_state,
                 }
                 self._last_error = why
                 raise BridgeOrderRejected(why)
@@ -1799,6 +1810,24 @@ class TdxTqDispatcher(OrderDispatcher):
         else:
             msg = str(res)
 
+        # 窗口推送前不存在（absent）：order_stock 已受理，等待客户端创建窗口并
+        # 完成 CEF 渲染。超时 → 显式失败 + 留痕，绝不当作 pending_send 成功。
+        if self._manual_send and popup_state == "absent":
+            ready, wait_why = self._wait_popup_after_push()
+            if not ready:
+                self.last_submit_state = "popup_unavailable"
+                self.last_pending_detail = {
+                    "code": code6, "direction": direction, "volume": vol,
+                    "price": price,
+                    "sent_at": sent_at.isoformat(timespec="seconds"),
+                    "reason": wait_why,
+                    "window_ready": False, "dry_run": self._dry_run_reason,
+                    "popup_state": "absent",
+                    "wait_timeout_s": _POPUP_WAIT_TIMEOUT,
+                }
+                self._last_error = wait_why
+                raise BridgeUnavailableError(wait_why)
+
         # 实盘账户 order_stock 恒返回 Value=1（待用户确认），信号落到客户端
         # 「交易信号」窗口：每行「发送」才真正报柜台（2026-11-04 真机实证，
         # 该窗口为 CEF 渲染，无 Win32 按钮可 BM_CLICK，必须 OCR 定位后真实点击）。
@@ -1820,6 +1849,7 @@ class TdxTqDispatcher(OrderDispatcher):
                 "price": price,
                 "sent_at": sent_at.isoformat(timespec="seconds"),
                 "window_ready": True, "dry_run": self._dry_run_reason,
+                "popup_state": popup_state,
                 "auto_send": bool(self._auto_confirm_dialog),
                 "clicked": bool(clicked),
                 "reason": confirm_detail or ("已推送「交易信号」窗口，"
@@ -1969,30 +1999,78 @@ class TdxTqDispatcher(OrderDispatcher):
             logger.exception("tdx pending_row_state_of 异常，按不可判处理")
             return "unknown"
 
-    def popup_window_ready(self) -> Tuple[bool, str]:
-        """「交易信号」窗口是否可用于弹窗填单（可见即尝试提出来）。
+    def popup_window_state(self) -> Tuple[str, str]:
+        """「交易信号」窗口三态（2026-12-02）：``ready`` / ``absent`` / ``hollow``。
 
-        返回 ``(ready, reason)``；reason 只在使用侧记录，不弹窗、不点击。
-        dry-run（pytest / TDX_DRY_RUN=1）一律视为就绪且不碰真实 UI。
+        - ``ready``：窗口存在且 CEF 渲染子窗口就绪 → 正常推送；
+        - ``absent``：窗口不存在 → **允许推送**（窗口由 order_stock 触发创建），
+          推送后由 :meth:`_wait_popup_after_push` 轮询等待；
+        - ``hollow``：窗口存在但无 CEF（空壳）→ fail-closed 拒绝推送。
+
+        reason 只在失败/留痕时使用，不弹窗、不点击。dry-run（pytest /
+        TDX_DRY_RUN=1）且未注入确认器时一律 ``ready``，不碰真实 UI。
         """
         if self._dry_run_reason and self._confirmer is None:
-            return True, ""
+            return "ready", ""
         try:
             conf = self._get_confirmer()
             window = conf.probe_window()
             if window is None:
-                return False, (
-                    "未找到标题含「交易信号」的 tdxw.exe 窗口：客户端未打开该窗口时"
-                    "推送会留下看不见也点不到的待发送行，已拒绝推送；"
-                    "请先打开通达信「交易信号」窗口后重试")
+                return "absent", ""
             if not window.visible:
                 try:
                     conf.force_show(window)
                 except Exception as exc:  # noqa: BLE001
-                    return False, "「交易信号」窗口不可见且无法提取到前台：%s" % exc
-            return True, ""
+                    return "hollow", "「交易信号」窗口不可见且无法提取到前台：%s" % exc
+            if not getattr(window, "has_cef", False):
+                # 2026-12-02 真机取证：客户端可能残留只有 #32770 外壳、没有
+                # SubWebView/CefBrowserWindow 的「交易信号」窗口（本机 hwnd
+                # 2427166 即此形态）。这种空壳可见但渲染不出任何委托行，
+                # 推送后行既看不到也点不到——必须 fail-closed，不能只看「窗口在」。
+                return "hollow", (
+                    "「交易信号」窗口存在但没有网页渲染子窗口（CEF），当前是空壳："
+                    "推送后看不到也点不到本行，已拒绝推送；请关闭该窗口后从通达信"
+                    "交易界面重新打开「交易信号」（或重启交易模块）再重试")
+            return "ready", ""
         except Exception as exc:  # noqa: BLE001
-            return False, "检测「交易信号」窗口失败：%s" % exc
+            return "hollow", "检测「交易信号」窗口失败：%s" % exc
+
+    def popup_window_ready(self) -> Tuple[bool, str]:
+        """兼容旧接口：``hollow`` 之外均视为可推送（absent 推后等待）。"""
+        state, why = self.popup_window_state()
+        return state != "hollow", why
+
+    def _wait_popup_after_push(self) -> Tuple[bool, str]:
+        """推送后等待「交易信号」窗口出现并等 CEF 就绪（上限 ``_POPUP_WAIT_TIMEOUT``）。
+
+        返回 ``(ok, reason)``。超时返回 False，调用方必须把原因写进
+        ``last_submit_state``/``last_pending_detail`` 并向上报失败，不得静默。
+        """
+        deadline = time.monotonic() + _POPUP_WAIT_TIMEOUT
+        last = "窗口未出现"
+        while True:
+            try:
+                conf = self._get_confirmer()
+                window = conf.probe_window()
+            except Exception as exc:  # noqa: BLE001
+                window = None
+                last = "检测窗口异常：%s" % exc
+            if window is not None:
+                if not window.visible:
+                    try:
+                        conf.force_show(window)
+                    except Exception as exc:  # noqa: BLE001
+                        last = "窗口已出现但无法提取到前台：%s" % exc
+                if getattr(window, "has_cef", False):
+                    return True, ""
+                last = "窗口已出现但渲染子窗口（CEF）未就绪"
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False, (
+                    "推送后等待 %.0fs，「交易信号」窗口仍%s；本单可能已进入客户端"
+                    "待发送队列但无法确认，请人工检查窗口/委托表后处理"
+                    % (_POPUP_WAIT_TIMEOUT, last))
+            time.sleep(min(_POPUP_WAIT_INTERVAL, remaining))
 
     def find_submitted_ref(self, detail: Dict[str, object]) -> str:
         """按弹窗明细回查委托表：本单是否已被人工点过『发送』（返回委托号）。"""

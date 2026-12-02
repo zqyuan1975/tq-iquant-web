@@ -31,10 +31,16 @@ ACTION_RISK_BLOCK = "risk_gate_block"
 ACTION_POPUP_PUSH = "tdx_popup_push"
 ACTION_POPUP_CANCEL = "tdx_popup_cancel"
 ACTION_POPUP_SENT = "tdx_popup_sent"
+#: 弹窗链路失败（2026-12-02）：窗口空壳拒绝 / 推送后等窗口超时，留痕供事后核对
+ACTION_POPUP_FAIL = "tdx_popup_fail"
+#: 测试旁路执行（2026-12-02）：仅跳买入时段 + 空头 0%，记录放行原因与跳过闸
+ACTION_TEST_BYPASS = "test_bypass_execute"
 #: 14:50 放弃时点：在途委托未成交撤单（不留次日）
 ACTION_FILL_GIVE_UP = "fill_window_give_up"
 #: 成交价口径（2026-12-01）：基准价来源/加价档位/追价次数/放弃时点逐单落事件
 ACTION_FILL_CALIBER = "fill_caliber"
+#: 月度回撤清仓（2026-12-02）：触发汇总 + 逐只未执行/未授权原因
+ACTION_MONTH_LIQUIDATE = "month_drawdown_liquidate"
 
 TARGET_BACKTEST = "chan_backtest_run"
 TARGET_SHEET = "chan_order_sheet"

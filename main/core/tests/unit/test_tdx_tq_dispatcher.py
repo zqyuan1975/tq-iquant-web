@@ -12,7 +12,10 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 
-from core.engine.http_bridge_dispatcher import BridgeOrderRejected
+from core.engine.http_bridge_dispatcher import (
+    BridgeOrderRejected,
+    BridgeUnavailableError,
+)
 from core.engine.live.order_machine import OrderStateMachine
 from core.engine.live.timing import now_shanghai
 from core.engine.tdx_tq_dispatcher import TdxTqDispatcher, normalize_symbol
@@ -1651,4 +1654,123 @@ def test_daily_close_series_keeps_front_caliber_for_limit_base(monkeypatch):
     series = TdxTqDispatcher(auto_confirm_dialog=False)._daily_close_series("603187.SH", 10)
     assert list(series) == [10.0, 10.2]
     assert fq.history_calls[0][2]["dividend_type"] == "front"
+
+
+# ---------------- 「交易信号」窗口三态 + 推后等待（2026-12-02） ----------------
+
+class _PopupConfirmer:
+    """假窗口确认器：probe_window 按调用次数返回（None=窗口不存在）。"""
+
+    def __init__(self, probe):
+        self._probe = probe
+        self.calls = 0
+        self.forced = 0
+
+    def probe_window(self):
+        self.calls += 1
+        return self._probe(self.calls)
+
+    def force_show(self, window):
+        self.forced += 1
+
+
+def _popup_window(has_cef=True, visible=True):
+    from core.engine.live.tdx_signal_confirm import WindowRef
+    return WindowRef(hwnd=1, title="交易信号", rect=(0, 0, 100, 100),
+                     visible=visible, has_cef=has_cef)
+
+
+def _manual_order():
+    return SimpleNamespace(
+        strategy_id=1, portfolio_id=2, stock_code="000001",
+        trade_type=TradeType.BUY, signal_type=SignalType.OPEN, signal_name="open_sig",
+        quantity=100, price=Decimal("10.5"), bar_time=None,
+    )
+
+
+def _pending_result():
+    return {"Value": 1, "ErrorId": "0",
+            "Msg": "已发送信号至客户端，待用户确认！"}
+
+
+def test_popup_state_absent_allows_push():
+    """窗口不存在 → absent（允许推送），不再形成鸡生蛋死结。"""
+    d = TdxTqDispatcher(manual_send=True, auto_confirm_dialog=False,
+                        confirmer=_PopupConfirmer(lambda n: None))
+    assert d.popup_window_state() == ("absent", "")
+    assert d.popup_window_ready() == (True, "")
+
+
+def test_popup_state_hollow_rejects():
+    """窗口存在但无 CEF → hollow，继续 fail-closed。"""
+    d = TdxTqDispatcher(manual_send=True, auto_confirm_dialog=False,
+                        confirmer=_PopupConfirmer(
+                            lambda n: _popup_window(has_cef=False)))
+    state, why = d.popup_window_state()
+    assert state == "hollow" and "空壳" in why
+    assert d.popup_window_ready() == (False, why)
+
+
+def test_popup_state_ready():
+    d = TdxTqDispatcher(manual_send=True, auto_confirm_dialog=False,
+                        confirmer=_PopupConfirmer(lambda n: _popup_window()))
+    assert d.popup_window_state() == ("ready", "")
+
+
+def test_place_order_absent_window_waits_until_cef(fake, no_quote):
+    """窗口不存在：先推送，再等到窗口+CEF 就绪 → pending_send。"""
+    fake.order_result = _pending_result()
+    # 第 1 次（推前）无窗口 → absent；第 2 次（推后）窗口+CEF 就绪
+    conf = _PopupConfirmer(lambda n: None if n == 1 else _popup_window())
+    d = TdxTqDispatcher(account="123456", manual_send=True,
+                        auto_confirm_dialog=False, confirmer=conf)
+    assert d.place_order(_manual_order()) is None
+    assert d.last_submit_state == "pending_send"
+    assert d.last_pending_detail["popup_state"] == "absent"
+    assert d.last_pending_detail["window_ready"] is True
+    assert conf.calls >= 2
+    assert ("order_stock" in [c[0] for c in fake.calls])
+
+
+def test_place_order_absent_window_wait_timeout_keeps_state(fake, no_quote,
+                                                            monkeypatch):
+    """推后等窗口超时：必须报失败且保留 last_submit_state/原因，不静默。"""
+    import core.engine.tdx_tq_dispatcher as mod
+    monkeypatch.setattr(mod, "_POPUP_WAIT_TIMEOUT", 0.0)
+    monkeypatch.setattr(mod, "_POPUP_WAIT_INTERVAL", 0.0)
+    fake.order_result = _pending_result()
+    d = TdxTqDispatcher(account="123456", manual_send=True,
+                        auto_confirm_dialog=False,
+                        confirmer=_PopupConfirmer(lambda n: None))
+    with pytest.raises(BridgeUnavailableError) as ei:
+        d.place_order(_manual_order())
+    assert "窗口" in str(ei.value)
+    assert d.last_submit_state == "popup_unavailable"
+    assert d.last_pending_detail["popup_state"] == "absent"
+    assert d.last_pending_detail["wait_timeout_s"] == 0.0
+    assert "等待" in d.last_pending_detail["reason"]
+
+
+def test_note_exec_failure_writes_note_and_audit(monkeypatch):
+    """弹窗不可用/超时的原因必须写进命令单 note + 审计。"""
+    from core.chan import chan_audit
+    from core.chan import chan_execution_service as svc
+
+    events = []
+    monkeypatch.setattr(chan_audit, "record",
+                        lambda *a, **k: events.append((a, k)))
+
+    class _DB:
+        committed = False
+
+        def commit(self):
+            self.committed = True
+
+    db = _DB()
+    r = SimpleNamespace(id=7, code="000333", signal_name="sig",
+                        signal_type="OPEN", note="old-note")
+    svc._note_exec_failure(db, r, "推送后等待 10s，窗口仍未出现")
+    assert "执行失败：" in r.note and "窗口仍未出现" in r.note
+    assert events and events[0][1]["reason"].startswith("执行失败：")
+    assert db.committed
 

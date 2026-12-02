@@ -38,6 +38,18 @@ def _bypass_three_step_gate(monkeypatch):
                                                   "ma_score": 6})
 
 
+@pytest.fixture(autouse=True)
+def _clear_candidate_cache():
+    """候选池/闸门缓存是进程级：本模块换掉信号源后必须前后都清，
+    否则同批跑 test_chan_scheduler 会读到本模块构造的假候选。"""
+    from core.chan import chan_review_service as review
+    review._CAND_CACHE.clear()
+    review._GATE_CACHE.clear()
+    yield
+    review._CAND_CACHE.clear()
+    review._GATE_CACHE.clear()
+
+
 def _sheet(db, code="000333", sig="CHAN_B2", stype="OPEN", status="draft",
            qty=1000, day=date(2026, 11, 30), price=10.0, name="美的集团"):
     from core.models import ChanOrderSheet
@@ -145,6 +157,9 @@ def test_expiry_by_date_and_today(db):
 def test_candidate_pool_excludes_blocked(db, monkeypatch):
     from core.chan import chan_blacklist_service as bl
     from core.chan import chan_scheduler as sched
+    from core.chan import chan_review_service as review
+    # 候选池按 日|链路 进程内缓存：先清掉其它用例留下的同一天结果，避免串味
+    review._CAND_CACHE.clear()
     bl.block(db, "000333", "利空", "tester")
     monkeypatch.setattr(
         sched, "_run_signals",
@@ -201,6 +216,8 @@ def test_create_sheet_rejects_buy_but_allows_sell(db):
     buy = {"trade_date": "2026-11-30", "code": "000333", "signal_name": "CHAN_B2",
            "signal_type": "OPEN", "entry_price": 10.0, "stop_price": 9.5, "atr": 0.3,
            "account": {"total_asset": 1000000}, "now_iso": "2026-11-30T14:31:00",
+           # P0 月度回撤 fail-closed：显式喂「已知且未触发」，与其它用例同口径
+           "monthly_dd": 0.0, "monthly_known": True,
            "market_state": "震荡"}
     out = ex.create_sheet(db, buy)
     assert out["ok"] is False and "阻断名单" in out["error"]
@@ -386,6 +403,8 @@ def test_release_restores_and_logs(db):
     buy = {"trade_date": "2026-11-30", "code": "000333", "signal_name": "CHAN_B2",
            "signal_type": "OPEN", "entry_price": 10.0, "stop_price": 9.5, "atr": 0.3,
            "account": {"total_asset": 1000000}, "now_iso": "2026-11-30T14:31:00",
+           # P0 月度回撤 fail-closed：显式喂「已知且未触发」，与其它用例同口径
+           "monthly_dd": 0.0, "monthly_known": True,
            "market_state": "震荡"}
     after = ex.create_sheet(db, buy)
     assert "id" in after and "error" not in after, after   # 解除后恢复建单

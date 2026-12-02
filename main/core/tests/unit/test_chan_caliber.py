@@ -95,7 +95,7 @@ def test_compare_reports_both_calibers_and_diff_reasons(monkeypatch):
     assert len(diff) == 1 and diff[0]["code"] == "300750"
     assert diff[0]["stage"] == "liquidity" and "市值" in diff[0]["reason"]
     # 边界必须随接口一起披露
-    assert "关键词暴雷判据未接入" in out["note"]
+    assert "暴雷判据目前只有行情形态代理" in out["note"]
 
 
 def test_compare_marks_no_snapshot_without_inference(monkeypatch):

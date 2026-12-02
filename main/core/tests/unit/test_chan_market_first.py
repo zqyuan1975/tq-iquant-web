@@ -76,7 +76,8 @@ def test_fail_closed_never_falls_back_to_legacy(monkeypatch, iso):
     out = review.candidates_of(today)
     assert out["chain"] == "market_first"
     assert out["candidates"] == [] and out["pool_size"] == 0
-    assert "fail-closed" in (out["error"] or "")
+    assert "无可用历史留档" in (out["error"] or "")
+    assert "不回落" in (out["error"] or "")
     assert called["legacy"] == 0
 
 
@@ -265,3 +266,114 @@ def test_minute_coverage_lists_missing_and_uncovered(tmp_path, monkeypatch):
     reasons = {x["code"]: x["reason"] for x in out["missing"]}
     assert "缺 .lc1" in reasons["300750"]
     assert "区间未覆盖" in reasons["600519"]
+
+
+def test_minute30_pool_sweep_fills_only_stale_and_retries(monkeypatch, iso):
+    """池内 30 分钟「只差一天」兜底：只补 stale 票、缺一天的重试一次即补齐。
+
+    2026-12-01 实测：44 只缓存票的 30 分钟停在 11-30（20:27 取数时 TQ 对个别
+    symbol 尚未落当日 30 分钟），而 minute30 阶段只覆盖当日达标票，没人再补。
+    """
+    from core.chan import chan_universe_service as uni
+
+    tmp, cache = iso
+    day = datetime.now().strftime("%Y-%m-%d")
+    (cache / "A_600000_day.json").write_text(
+        json.dumps({"rows": [{"date": day, "close": 10.0}]}), encoding="utf-8")
+
+    ready = {"600000": False, "600011": False}
+    attempts = {}
+    calls = []
+
+    def fake_fill(codes, d=None, **kw):
+        calls.append(list(codes))
+        for c in codes:
+            attempts[c] = attempts.get(c, 0) + 1
+            # 600011 第一次补完仍只到上一交易日（TQ 落库滞后），重试后到位
+            ready[c] = attempts[c] >= 2 if c == "600011" else True
+        return {"ok": True, "requested": len(codes), "done": len(codes),
+                "failed_count": 0, "failed": [], "stale": []}
+
+    monkeypatch.setattr(uni, "cache_codes", lambda: ["600000", "600011"])
+    monkeypatch.setattr(uni, "minute_state",
+                        lambda c, d=None: {"ready": ready.get(str(c).zfill(6), True)})
+    monkeypatch.setattr(uni, "fill_minute", fake_fill)
+    monkeypatch.setattr(review, "get_codes",
+                        lambda: ["600000", "600011", "999999"])  # 999999 无日K
+
+    out = caliber.market_first(
+        day,
+        market_fetcher=lambda d: (["600000"], [{"sec_code": "600000", "sec_name": "浦发银行"}], {}),
+        screen_runner=lambda rows, q: {"pool_size": 1, "after_liquidity": 1,
+                                       "after_risk": 1, "codes": ["600000"]},
+        kline_filler=lambda codes, d: {"ok": True, "requested": len(codes),
+                                       "done": len(codes), "failed_count": 0},
+        signal_runner=lambda codes, d: {"rows": []},
+        gate=lambda c, d: {"ok": False},
+    )
+
+    stages = [s["stage"] for s in out["stages"]]
+    assert "minute30_pool" in stages, "兜底阶段必须可见"
+    sweep = out["minute30_sweep"]
+    assert sweep["stale"] == 1 and sweep["filled"] == 1, "只补未覆盖当日的票"
+    assert sweep["retried"] is True and sweep["retry_done"] == 1
+    assert sweep["still_stale_count"] == 0
+    assert calls[0] == ["600000"] and calls[1] == ["600011"] and calls[2] == ["600011"]
+    assert any("兜底补齐" in n for n in out["notes"])
+
+
+def test_turnover_zero_falls_back_to_amount_ratio():
+    """fHSL=0（非交易时段/回放）→ 回退「上一交易日成交额/流通市值」，不按 0 筛。"""
+    from core.chan import chan_universe_service as uni
+
+    val, src = uni._turnover_of(
+        {"fHSL": "0", "HqDate": "20261201", "CJJEPre1": "207784.29", "Ltsz": "2371.37"},
+        "2026-12-01")
+    assert src == "金额口径" and 0.8 < val < 0.95, (val, src)
+    assert uni._turnover_of({"fHSL": "0.59", "HqDate": "20261201"}, "2026-12-01") == (0.59, "fHSL")
+    # 快照不是目标日 → 不可用（不得用别的日子的数据顶）
+    val2, src2 = uni._turnover_of(
+        {"fHSL": "0", "HqDate": "20261202", "CJJEPre1": "207784.29", "Ltsz": "2371.37"},
+        "2026-12-01")
+    assert val2 is None and src2 == "不可用"
+
+
+def test_market_first_fails_closed_when_turnover_unavailable(monkeypatch):
+    """换手率大面积不可用（>30%）→ 拒绝出漏斗，且不进流动性筛选。"""
+    called = {"screen": 0}
+
+    def _screen(rows, q):
+        called["screen"] += 1
+        return {"codes": []}
+
+    rows = [{"sec_code": f"{i:06d}", "sec_name": "x", "换手率不可用": True} for i in range(10)]
+    out = caliber.market_first(
+        "2026-12-01",
+        market_fetcher=lambda d: ([r["sec_code"] for r in rows], rows,
+                                  {"turnover_unavailable": 10, "hq_date": "20261201"}),
+        screen_runner=_screen,
+    )
+    assert called["screen"] == 0
+    assert "换手率不可用" in (out["error"] or "")
+    assert "不出池" in (out["error"] or "")
+    assert out["pool_size"] == 0 and out["candidates"] == []
+
+
+def test_market_first_rejects_snapshot_of_other_day(monkeypatch):
+    """快照交易日 ≠ 目标日且无合格留档 → fail-closed（不许用今日快照倒推历史）。"""
+    monkeypatch.setattr(caliber, "last_run", lambda day=None: None)
+    called = {"screen": 0}
+
+    def _screen(rows, q):
+        called["screen"] += 1
+        return {"codes": []}
+
+    out = caliber.market_first(
+        "2026-11-28",
+        market_fetcher=lambda d: (["600000"], [{"sec_code": "600000", "sec_name": "浦发银行",
+                                                "换手率": 1.0}], {"hq_date": "20261201"}),
+        screen_runner=_screen,
+    )
+    assert called["screen"] == 0
+    assert "快照交易日" in (out["error"] or "")
+    assert out["candidates"] == []

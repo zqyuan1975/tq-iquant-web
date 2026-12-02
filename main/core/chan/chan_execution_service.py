@@ -8,9 +8,10 @@
 from __future__ import annotations
 
 import json
+import logging
 from datetime import datetime
 from decimal import Decimal
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 from core.engine.event import OrderEvent, TradeType, SignalType
 
@@ -18,6 +19,8 @@ from . import chan_broker
 from . import chan_engine_probe as probe
 from .chan_broker import ENGINES as ALLOWED_ENGINES
 from .chan_codes import norm_code
+
+logger = logging.getLogger("core.chan.execution")
 
 
 #: 缠论引擎键 → 平台通道名（唯一定义在 chan_broker.ENGINES，此处沿用旧名兼容）。
@@ -260,6 +263,30 @@ def set_sheet_hidden(sheet_id: int, db, hidden: bool, operator: str = "",
     return {"ok": True, "sheet_id": sheet_id, "hidden": True, "status": status}
 
 
+def test_bypass_status(test_bypass: Any, confirm: Any) -> Tuple[bool, str]:
+    """测试旁路三重校验（2026-12-02）：配置热读 + test_bypass + confirm。
+
+    只对显式请求旁路的调用生效；未请求时返回 ``(False, "")`` 走正常纪律闸。
+    缺项必须写明缺哪一项，不允许静默降级。
+    """
+    if not test_bypass:
+        return False, ""
+    try:
+        from core.config import load_config
+        enabled = bool((((load_config() or {}).get("chan") or {})
+                        .get("test_bypass") or {}).get("enabled", False))
+    except Exception:  # noqa: BLE001 — 读配置失败一律视为未开启
+        enabled = False
+    missing = []
+    if not enabled:
+        missing.append("配置 chan.test_bypass.enabled=true")
+    if not confirm:
+        missing.append("请求体 confirm=true")
+    if missing:
+        return False, "测试旁路未生效：缺少 " + "、".join(missing)
+    return True, ""
+
+
 def create_sheet(db, payload: Dict[str, Any]) -> Dict[str, Any]:
     """从信号 + v1.2 纪律闸生成命令单草稿（不下单）。
 
@@ -269,15 +296,21 @@ def create_sheet(db, payload: Dict[str, Any]) -> Dict[str, Any]:
     from core.models import ChanOrderSheet
     from . import chan_discipline_service as discipline
 
-    gate = discipline.evaluate(db, payload)
+    bypass_active, bypass_error = test_bypass_status(
+        payload.get("test_bypass"), payload.get("confirm"))
+    if payload.get("test_bypass") and not bypass_active:
+        return {"ok": False, "code": 403, "error": bypass_error}
+
+    gate = discipline.evaluate(db, payload, test_bypass=bypass_active)
     if not gate.get("ok"):
         reason = gate.get("error") or "；".join(gate.get("violations") or []) or "纪律闸未通过"
         return {"ok": False, "error": reason, "detail": discipline.risk_checks_payload(gate)}
 
     sig_type = str(payload.get("signal_type") or "").upper()
+    is_buy = sig_type in ("OPEN", "ADD")
     # 人工利空阻断（2026-12-01）：名单内标的一律不建买入单（建单是最后一道闸）。
     # 卖出/减仓不拦：已持仓的止损止盈默认继续生效，清仓走显式二次确认入口。
-    if sig_type in ("OPEN", "ADD"):
+    if is_buy:
         try:
             from .chan_blacklist_service import is_blocked
             hit = is_blocked(str(payload.get("code") or ""),
@@ -285,9 +318,24 @@ def create_sheet(db, payload: Dict[str, Any]) -> Dict[str, Any]:
         except Exception:  # noqa: BLE001  名单读取失败不阻断建单（其它闸仍在）
             hit = None
         if hit is not None:
-            return {"ok": False,
-                    "error": (f"{norm_code(payload.get('code'))} 在人工利空阻断名单内："
-                              f"{hit.get('reason')}（有效期：{hit.get('until_date') or '手动解除'}）"),
+            msg = (f"{norm_code(payload.get('code'))} 在人工利空阻断名单内："
+                   f"{hit.get('reason')}（有效期：{hit.get('until_date') or '手动解除'}）")
+            try:
+                from . import chan_audit
+                chan_audit.record(
+                    db, chan_audit.ACTION_RISK_BLOCK, chan_audit.TARGET_SHEET, 0,
+                    label=norm_code(payload.get("code")),
+                    operator=str(payload.get("source") or "engine"),
+                    reason=msg[:500],
+                    detail={"stage": "create_sheet",
+                            "code": norm_code(payload.get("code")),
+                            "reason": hit.get("reason"),
+                            "until_date": hit.get("until_date"),
+                            "signal_type": sig_type})
+                db.commit()
+            except Exception:  # noqa: BLE001  审计失败不回滚拦截语义
+                db.rollback()
+            return {"ok": False, "error": msg,
                     "detail": {"blacklist": {"code": hit.get("code"),
                                              "reason": hit.get("reason"),
                                              "until_date": hit.get("until_date")}}}
@@ -297,7 +345,7 @@ def create_sheet(db, payload: Dict[str, Any]) -> Dict[str, Any]:
     # 暴雷关键词判据未接入（见 chan_caliber_service 边界说明），本闸实际硬拦
     # 妖股判据 + K 线代理命中；命中写一条审计（代码/判据/阈值）。
     risk_gate = None
-    if sig_type in ("OPEN", "ADD"):
+    if is_buy:
         from . import chan_caliber_service as caliber
         from . import chan_audit
         risk_gate = caliber.risk_gate(str(payload["code"]),
@@ -328,7 +376,7 @@ def create_sheet(db, payload: Dict[str, Any]) -> Dict[str, Any]:
     # 服务端按当日缓存复算（不采信调用方）；REDUCE/CLOSE 豁免（止损/止盈
     # 无条件执行铁律，不设选股闸）。
     three_step = None
-    if sig_type in ("OPEN", "ADD"):
+    if is_buy:
         from . import chan_review_service as review
         three_step = review.three_step_gate(str(payload["code"]), str(payload["trade_date"]))
         if not three_step.get("ok"):
@@ -351,13 +399,66 @@ def create_sheet(db, payload: Dict[str, Any]) -> Dict[str, Any]:
         snapshot["quantity"] = sell_qty
         snapshot["sell_amount_source"] = "payload"
         target_ratio = None
+        # 卖出豁免（P0）：REDUCE/CLOSE 不受买入类纪律闸约束（频率/回撤/大盘
+        # 0% 仓/单笔风险/时段）。把「为什么没被拦」写进快照与日志，便于审计。
+        exempt = dict(gate.get("sell_exempt") or {})
+        exempt.setdefault("exempt", True)
+        exempt.setdefault("signal_type", sig_type)
+        exempt["reason"] = exempt.get("reason") or (
+            "REDUCE/CLOSE 为卖出处置：铁律『止损无条件执行』优先于买入类纪律闸")
+        snapshot["sell_exempt"] = exempt
+        logger.info(
+            "缠论卖出豁免 建单 %s %s/%s：%s（跳过 %s）",
+            norm_code(payload.get("code")), payload.get("signal_name"), sig_type,
+            exempt["reason"], "、".join(exempt.get("skipped_gates") or []))
     else:
         snapshot["quantity"] = computed["quantity"]
         target_ratio = computed["position_ratio"]
+        # buy_low（买点结构低点）/ risk_flags（人工利空名单）写入快照（P1）：
+        # 持仓端「结构低点破位」「个股突发利空」两条止损此前拿不到输入，等于摆设。
+        _bl = snapshot.get("buy_low", payload.get("buy_low"))
+        try:
+            _bl = float(_bl) if _bl not in (None, "") else None
+        except (TypeError, ValueError):
+            _bl = None
+        if _bl is not None and _bl > 0:
+            snapshot["buy_low"] = _bl
+            snapshot.setdefault("buy_low_source", "signal_runner(买点判定)")
+        else:
+            snapshot["buy_low"] = None
+            snapshot["buy_low_source"] = (
+                snapshot.get("buy_low_source")
+                or "建单未提供结构低点（buy_low 不可得，持仓端结构破位止损不参与）")
+        try:
+            from .chan_blacklist_service import risk_flags_of
+            snapshot["risk_flags"] = risk_flags_of(
+                payload.get("code"), str(payload.get("trade_date") or "")[:10] or None,
+                payload.get("name"))
+            snapshot["risk_flags_source"] = "chan_blacklist(active)"
+        except Exception as exc:  # noqa: BLE001 读取失败如实留原因，不静默当空
+            snapshot["risk_flags"] = []
+            snapshot["risk_flags_source"] = f"人工利空名单读取失败：{exc}"
     snapshot["three_step"] = three_step
     snapshot["risk_gate"] = risk_gate
     snapshot["discipline_input"] = gate["input"]
     snapshot["discipline_computed"] = computed
+    if bypass_active:
+        snapshot["test_bypass"] = {
+            "enabled": True,
+            "entry": "POST /api/chan/sheet/build",
+            "reason": str(payload.get("test_bypass_reason")
+                          or payload.get("note") or "test_bypass"),
+            "skipped": (gate.get("test_bypass") or {}).get("skipped") or [],
+        }
+
+    # 卖出单的止损价仅作展示/参考：纪律夹取结果取不到时用调用方给的止损价，
+    # 绝不落 0（0 会被下游当成「无止损」）。
+    stop_price_value = computed.get("clipped_stop")
+    if not is_buy and not stop_price_value:
+        try:
+            stop_price_value = float(payload.get("stop_price") or 0) or None
+        except (TypeError, ValueError):
+            stop_price_value = None
 
     r = ChanOrderSheet(
         trade_date=datetime.strptime(payload["trade_date"], "%Y-%m-%d").date()
@@ -365,7 +466,7 @@ def create_sheet(db, payload: Dict[str, Any]) -> Dict[str, Any]:
         code=str(payload["code"]), name=payload.get("name"),
         source=payload.get("source"),
         signal_name=payload["signal_name"], signal_type=payload["signal_type"],
-        target_ratio=target_ratio, stop_price=computed["clipped_stop"],
+        target_ratio=target_ratio, stop_price=stop_price_value,
         tier=computed["tier"],
         risk_checks=json.dumps(discipline.risk_checks_payload(gate),
                               ensure_ascii=False, default=str),
@@ -477,8 +578,14 @@ def approve_sheet(sheet_id: int, db, operator: str = "", approved: bool = True,
 
 
 def execute_sheet(sheet_id: int, db, engine: Optional[str] = None,
-                  mode: str = "simulation", price: Optional[float] = None) -> Dict[str, Any]:
-    """按指定引擎下单并回执。mode=simulation 默认，绝不默认实盘。"""
+                  mode: str = "simulation", price: Optional[float] = None,
+                  test_bypass: Any = False,
+                  confirm: Any = False) -> Dict[str, Any]:
+    """按指定引擎下单并回执。mode=simulation 默认，绝不默认实盘。
+
+    ``test_bypass`` 仅在配置 + confirm 三重显式同时满足时生效，只跳时段与
+    空头 0% 两条闸；其余纪律/风控/预检全部保留。
+    """
     from core.models import ChanOrderSheet
 
     r = db.get(ChanOrderSheet, sheet_id)
@@ -505,6 +612,10 @@ def execute_sheet(sheet_id: int, db, engine: Optional[str] = None,
         snap, qty = {}, 0
     if qty < 100 or qty % 100 != 0:
         return {"ok": False, "error": "命令单缺少合法的 v1.2 计算数量（须为 100 股整数倍且≥100 股）"}
+
+    bypass_active, bypass_error = test_bypass_status(test_bypass, confirm)
+    if test_bypass and not bypass_active:
+        return {"ok": False, "error": bypass_error}
 
     # 交易互斥（2026-11-30，用户决策：按「是否占用鼠键桌面」分档，双向闭环）：
     # 键鼠档（tdx_tq/ths_ui）与任何正在运行的键鼠实盘会话互斥；桥档
@@ -539,10 +650,12 @@ def execute_sheet(sheet_id: int, db, engine: Optional[str] = None,
             except (TypeError, ValueError):
                 explicit = None
             return _execute_reserved(db, r, code, eng, mode, explicit, qty, snap,
-                                     price_source="explicit" if explicit else "")
+                                     price_source="explicit" if explicit else "",
+                                     test_bypass=bypass_active)
         price, price_source = _resolve_price(eng, code, price, snap)
         return _execute_reserved(db, r, code, eng, mode, price, qty, snap,
-                                 price_source=price_source)
+                                 price_source=price_source,
+                                 test_bypass=bypass_active)
     finally:
         # 释放交易互斥占位：成功路径已把 submitted（live）落库，主链启动侧读 DB
         # 即可看到在途真单；失败路径释放，避免长时间占住键鼠档。
@@ -551,7 +664,8 @@ def execute_sheet(sheet_id: int, db, engine: Optional[str] = None,
 
 def _execute_reserved(db, r, code: str, eng: str, mode: str,
                       price, qty: int, snap: Dict[str, Any],
-                      price_source: str = "explicit") -> Dict[str, Any]:
+                      price_source: str = "explicit",
+                      test_bypass: bool = False) -> Dict[str, Any]:
     """互斥占位已登记后的执行体（纪律复核 → 下单 → 落 submitted 回执）。"""
     # 执行前按当前独立线历史复核一次纪律闸，防止审批期间新增成交导致超频/超仓。
     from . import chan_discipline_service as discipline
@@ -566,13 +680,71 @@ def _execute_reserved(db, r, code: str, eng: str, mode: str,
     if str(r.signal_type or "").upper() in ("OPEN", "ADD"):
         from core.engine.live.timing import now_shanghai
         gate_input["now_iso"] = now_shanghai().isoformat()
-    gate = discipline.evaluate(db, gate_input, exclude_id=r.id)
+    gate = discipline.evaluate(db, gate_input, exclude_id=r.id,
+                               test_bypass=test_bypass)
     if not gate.get("ok"):
         reason = gate.get("error") or "；".join(gate.get("violations") or [])
         return {"ok": False, "error": f"执行前纪律复核未通过：{reason}"}
-    if int(gate["computed"]["quantity"]) != qty:
+    is_buy = str(r.signal_type or "").upper() in ("OPEN", "ADD")
+    # 数量复核只对买入：卖出数量是处置意图（payload 给定），纪律闸不计算数量。
+    if is_buy and int(gate["computed"]["quantity"]) != qty:
         return {"ok": False, "error": (
             f"执行前复核数量由 {qty} 变为 {gate['computed']['quantity']}，拒绝执行")}
+
+    # 下单前利空复核（2026-12-02）：建单后名单可能已登记，此处是报单前最后一道闸。
+    # 卖出/止损不拦（铁律：止损无条件执行），只拦 OPEN/ADD。
+    if is_buy:
+        try:
+            from .chan_blacklist_service import is_blocked
+            hit = is_blocked(code, str(r.trade_date))
+        except Exception as exc:  # noqa: BLE001 读不到名单不阻断，但必须留原因
+            hit = None
+            logger.warning("缠论下单前利空复核读取名单失败 %s：%s", code, exc)
+        if hit is not None:
+            msg = (f"人工利空阻断：{code} 在名单内（{hit.get('reason')}；"
+                   f"有效期：{hit.get('until_date') or '手动解除'}），拒绝报单")
+            try:
+                from . import chan_audit
+                chan_audit.record(
+                    db, chan_audit.ACTION_RISK_BLOCK, chan_audit.TARGET_SHEET,
+                    int(r.id), label=f"{r.code} {r.signal_name} {r.signal_type}",
+                    operator="chan_execution", reason=msg[:500],
+                    detail={"stage": "execute_pre_order", "code": code,
+                            "reason": hit.get("reason"),
+                            "until_date": hit.get("until_date")})
+                db.commit()
+            except Exception:  # noqa: BLE001 审计失败不回滚拦截语义
+                db.rollback()
+            return {"ok": False, "rule": "blacklist_block", "error": msg,
+                    "detail": {"stage": "execute_pre_order", "code": code,
+                               "reason": hit.get("reason"),
+                               "until_date": hit.get("until_date")}}
+
+    if test_bypass:
+        # 独立审计（2026-12-02）：只记录放行事实，不放宽任何其它闸。
+        from . import chan_audit
+        bp = gate.get("test_bypass") or {}
+        detail = {
+            "entry": f"POST /api/chan/sheet/{int(r.id)}/execute",
+            "reason": str((snap.get("test_bypass") or {}).get("reason")
+                          or r.note or "test_bypass"),
+            "skipped": bp.get("skipped") or [],
+            "code": code, "quantity": qty, "price": price,
+            "time_window": gate.get("time_window"),
+            "market": {"state": (gate.get("market") or {}).get("state"),
+                       "cap": (gate.get("market") or {}).get("cap")},
+            "computed": {"market_cap": gate["computed"].get("market_cap"),
+                         "effective_market_cap": gate["computed"].get("effective_market_cap"),
+                         "quantity": gate["computed"].get("quantity")},
+        }
+        chan_audit.record(
+            db, action=chan_audit.ACTION_TEST_BYPASS,
+            target_type=chan_audit.TARGET_SHEET, target_id=int(r.id),
+            label=f"{r.code} {r.signal_name} {r.signal_type}",
+            operator="chan_execution", reason=str(detail["reason"])[:500],
+            detail=detail)
+        snap["test_bypass"] = dict(detail, enabled=True)
+        db.commit()
 
     try:
         # 账户绑定在构造前解析：下单、探测、守护必须落在同一个账户上
@@ -723,11 +895,45 @@ def _execute_reserved(db, r, code: str, eng: str, mode: str,
         return {"ok": True, "status": "filled" if filled else "submitted",
                 "engine": eng, "result": str(result)}
     except Exception as exc:  # noqa: BLE001
-        return {"ok": False, "error": f"执行失败：{exc}"}
+        dispatcher = locals().get("dispatcher")
+        popup_detail = dict(getattr(dispatcher, "last_pending_detail", {}) or {})
+        if str(getattr(dispatcher, "last_submit_state", "") or "") == "popup_unavailable":
+            # 弹窗不可用（空壳拒绝 / 推后等窗口超时）：必须把原因写进 note+审计，
+            # 不允许只回一句泛化错误——否则页面与事后核对都看不到真实原因。
+            _note_exec_failure(
+                db, r, str(getattr(dispatcher, "last_error", "") or exc))
+        return {"ok": False, "error": f"执行失败：{exc}",
+                "popup": popup_detail}
 
 
 _MUTEX_NOTE_TAG = "交易互斥拦截"
 _PREFLIGHT_NOTE_TAG = "执行前校验拦截"
+
+
+def _note_exec_failure(db, r, msg: str) -> None:
+    """执行失败留痕：原因写命令单 note + 审计（同因去重，不静默）。
+
+    主要覆盖弹窗链路失败（窗口空壳拒绝 / 推送后等窗口超时）：order_stock 可能
+    已被客户端受理，此时既不能当 pending_send 成功，也不能只回泛化错误。
+    """
+    text = str(msg or "").strip()
+    if not text:
+        return
+    line = "执行失败：%s" % text
+    try:
+        if line[:120] in str(r.note or ""):
+            return
+        r.note = (f"{line}｜{r.note}" if r.note else line)[:1000]
+        from . import chan_audit
+        chan_audit.record(
+            db, action=chan_audit.ACTION_POPUP_FAIL,
+            target_type=chan_audit.TARGET_SHEET, target_id=int(r.id),
+            label=f"{r.code} {r.signal_name} {r.signal_type}",
+            operator="chan_execution", reason=line,
+            detail={"error": text, "stage": "execute"})
+        db.commit()
+    except Exception:  # noqa: BLE001 — 留痕失败不得改变执行结论
+        pass
 
 
 def _record_pending_send(db, r, eng: str, mode: str, code: str, direction: str,

@@ -65,15 +65,43 @@ def history_trades(db, before: date, exclude_id: Optional[int] = None) -> List[D
     return out
 
 
-def evaluate(db, payload: Dict[str, Any], exclude_id: Optional[int] = None) -> Dict[str, Any]:
-    """服务端强制计算纪律闸 + 数量。失败时 ok=False，调用方必须拒绝落单。"""
-    required = ("entry_price", "stop_price", "atr")
-    missing = [k for k in required if payload.get(k) is None]
+def _monthly_drawdown_of(db, trade_date: date) -> Dict[str, Any]:
+    """月度回撤取值（PIT 到命令单交易日）：来自独立线自己的净值曲线。
+
+    数据不足时返回 ``monthly_dd=None``（未知），绝不冒充 0；隔离层按
+    **fail-closed** 处理（暂停开新仓并标注），未知不触发清仓。
+    """
+    from .chan_holdings_service import monthly_drawdown
+    try:
+        return monthly_drawdown(db, asof=str(trade_date))
+    except Exception as exc:  # noqa: BLE001 净值算不出不阻断，但必须留原因
+        return {"monthly_dd": None, "month": str(trade_date)[:7],
+                "reason": f"月度回撤计算失败：{exc}"}
+
+
+def evaluate(db, payload: Dict[str, Any], exclude_id: Optional[int] = None,
+             test_bypass: bool = False) -> Dict[str, Any]:
+    """服务端强制计算纪律闸 + 数量。失败时 ok=False，调用方必须拒绝落单。
+
+    ``test_bypass`` 由上层三重校验（配置 + test_bypass + confirm）通过后传入；
+    只让 vendored 闸跳过「买入时段」与「大盘空头 0%」两条，其余闸全部保留。
+    """
+    sig_type = str(payload.get("signal_type") or "").upper()
+    is_buy = sig_type in ("OPEN", "ADD")
+
     account = payload.get("account") or {}
-    if not account.get("total_asset"):
-        missing.append("account.total_asset")
+    # 卖出/减仓不采信仓位公式，也不要求入场价/止损/ATR/账户（处置数量由调用方给）。
+    missing = []
+    if is_buy:
+        for key in ("entry_price", "stop_price", "atr"):
+            if payload.get(key) is None:
+                missing.append(key)
+        if not account.get("total_asset"):
+            missing.append("account.total_asset")
     # 大盘数据不再必填：子进程按 trade_date 从 vendored 上证缓存 PIT 自动取数。
     # 下单时刻用于买入时段闸（铁律：买入只在 vendored IRON_RULES 解析出的时段）。
+    if not is_buy and not payload.get("code"):
+        missing.append("code")
     if missing:
         return {
             "ok": False,
@@ -82,28 +110,67 @@ def evaluate(db, payload: Dict[str, Any], exclude_id: Optional[int] = None) -> D
         }
 
     trade_date = _as_date(payload.get("trade_date"))
+    # 月度回撤：显式给值优先；OPEN/ADD 未给则从独立线净值曲线 PIT 取，取不到即未知。
+    if payload.get("monthly_dd") is not None:
+        monthly: Dict[str, Any] = {"monthly_dd": float(payload["monthly_dd"]),
+                                   "source": "payload",
+                                   "month": str(trade_date)[:7]}
+    elif is_buy:
+        monthly = _monthly_drawdown_of(db, trade_date)
+        monthly.setdefault("source", "equity_curve(独立线)")
+    else:
+        monthly = {"monthly_dd": None, "source": "skipped(卖出)",
+                   "month": str(trade_date)[:7],
+                   "reason": "卖出单不评估月度回撤闸"}
+
+    # 组合级约束输入（2026-12-02）：持仓市值占比 / 只数 / 当日新开金额占比。
+    # 买入单未显式给时从独立线命令单聚合（PIT）；取不到即 known=False →
+    # vendored 侧 fail-closed 拒绝开新仓（不假设空仓放行）。
+    if payload.get("portfolio") is not None:
+        portfolio = dict(payload["portfolio"])
+    elif is_buy:
+        from .chan_holdings_service import portfolio_context
+        try:
+            portfolio = portfolio_context(db, trade_date, account.get("total_asset"))
+        except Exception as exc:  # noqa: BLE001 组合上下文算不出即不 known
+            portfolio = {"known": False, "reason": f"组合上下文计算失败：{exc}"}
+    else:
+        portfolio = {"known": False, "reason": "卖出单不评估组合级约束"}
+
     cfg: Dict[str, Any] = {
         "trade_date": trade_date.isoformat(),
-        "code": str(payload["code"]),
-        "entry_price": float(payload["entry_price"]),
-        "stop_price": float(payload["stop_price"]),
-        "atr": float(payload["atr"]),
+        "code": str(payload.get("code") or ""),
+        "entry_price": float(payload.get("entry_price") or 0),
+        "stop_price": float(payload.get("stop_price") or 0),
+        "atr": float(payload.get("atr") or 0),
         "account": {
-            "total_asset": float(account["total_asset"]),
+            "total_asset": float(account.get("total_asset") or 0),
             "available_cash": float(account.get("available_cash") or 0),
         },
-        "signal_type": str(payload.get("signal_type") or "").upper(),
+        "signal_type": sig_type,
         # 未显式给下单时刻时按当前上海时间（真实交易语义）；显式值用于历史回放/测试。
         "now_iso": payload.get("now_iso") or _default_now_iso(),
         "trades": payload.get("trades") if payload.get("trades") is not None
                   else history_trades(db, trade_date, exclude_id=exclude_id),
         "equity_curve": payload.get("equity_curve") or [],
-        "monthly_dd": payload.get("monthly_dd") or 0,
+        "monthly_dd": monthly.get("monthly_dd"),
+        "monthly_dd_known": monthly.get("monthly_dd") is not None,
+        "monthly_dd_source": monthly.get("source"),
         "yearly_dd": payload.get("yearly_dd") or 0,
+        "portfolio": portfolio,
+        # 只有开仓单吃买入类纪律闸；卖出/减仓一律放行（见 docstring）。
+        "enforce_buy_gates": is_buy,
     }
+    if monthly.get("reason"):
+        cfg["monthly_dd_reason"] = monthly["reason"]
     for key in ("index_close", "index_ma20", "index_change_pct", "market_state"):
         if payload.get(key) is not None:
             cfg[key] = payload[key]
+    if test_bypass and is_buy:
+        cfg["test_bypass"] = True
+    if test_bypass:
+        cfg["test_bypass"] = True
+        cfg["test_bypass_reason"] = str(payload.get("test_bypass_reason") or "")
 
     try:
         result = run_discipline(cfg)
@@ -113,6 +180,7 @@ def evaluate(db, payload: Dict[str, Any], exclude_id: Optional[int] = None) -> D
     result["input"] = {k: v for k, v in cfg.items() if k != "trades"}
     result["trade_source"] = ("payload" if payload.get("trades") is not None
                               else "chan_order_sheet(filled)")
+    result["monthly_drawdown"] = monthly
     return result
 
 
@@ -125,9 +193,12 @@ def risk_checks_payload(result: Dict[str, Any]) -> Dict[str, Any]:
         "violations": result.get("violations") or [],
         "frequency": result.get("frequency") or {},
         "drawdown": result.get("drawdown") or {},
+        "monthly_drawdown": result.get("monthly_drawdown") or {},
         "risk_caps": result.get("risk_caps") or {},
+        "portfolio": result.get("portfolio") or {},
         "market": result.get("market") or {},
         "time_window": result.get("time_window") or {},
+        "sell_exempt": result.get("sell_exempt"),
         "computed": result.get("computed") or {},
         "trade_source": result.get("trade_source"),
         "error": result.get("error"),

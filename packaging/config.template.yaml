@@ -4,10 +4,13 @@
 #
 # 本文件与 main/core/config.py 的 _defaults() 对齐：缺键时运行时取代码默认值，
 # 但模板显式列全所有键，便于用户查看/修改，也避免升级后新旧配置口径不一致。
-# 注意：封装版出包时会按「能力/入口全开、执行类安全默认」再渲染一份模板
-# （见 main/build_package.py 的 PACKAGED_FEATURE_OVERRIDES）。例外：分钟数据链
-# （live.native_minute / live.minute_download）按「与生产一致」直接在本模板置 true，
-# 使新装的封装版实盘走「自有库 → 盘中快照 → 通达信本地」，而不是只靠快照合成。
+#
+# 封装口径（2026-12-02 定稿）：本模板 = 源码版运行配置（config.yaml ⊕ _defaults()）
+# 逐项一致，出包时**原样复制**、不再做任何开关覆盖。唯一例外是 7 项故意留关的
+# 安全闸（2 项红线 + 5 项执行语义保护），逐项理由与开启方法见随包的 switches.md；
+# 一致性由 main/tools/check_config_parity.py 在出包断言阶段强制校验。
+# 凭据/路径（tdx_path、ths_ui.client_exe_path、goldminer.token/account_id、
+# notify.webhook_url/secret）一律留空：不得把构建机的账号与会话带进安装包。
 
 tdx_path: ''
 # QMT/iQuant 客户端安装路径（留空则在界面里选择）
@@ -36,6 +39,12 @@ tq_gate:
 
 database:
   sqlite_path: data/dev.db
+  # 连接池（与源码 config.yaml 一致）：开盘池占满/实盘 tick 超时后按需可调。
+  pool_size: 15
+  max_overflow: 25
+  pool_pre_ping: true
+  # 借出追踪：/api/system/db-pool 的 oldest 给出线程名 + 调用栈
+  track_checkouts: true
 
 # 日志：daily_rotate=true 按日切割，backup_count 为保留份数（需重启进程生效）。
 logging:
@@ -50,7 +59,7 @@ backup:
   keep: 10
   min_free_mb: 500
   dir: data/backup
-  restore_enabled: false
+  restore_enabled: false      # 【故意留关 1/7】破坏性恢复入口，见 switches.md
 
 # 升级校验（默认关闭）：enabled=true 时启动校验版本并支持升级前备份。
 upgrade:
@@ -66,8 +75,10 @@ health:
 
 # 告警外发（飞书自定义机器人 Webhook）：不填 webhook_url 等于关闭。
 # 只做既有事件旁路再发一条，不参与交易闸门、不改落库。
+# enabled=true 与源码一致；webhook_url/secret 随包留空 → 整条链路空转
+# （notify_service 判据是 enabled and webhook_url），装机后填地址才真正外发。
 notify:
-  enabled: false
+  enabled: true
   channel: feishu
   webhook_url: ''
   # 机器人开启「签名校验」时才需要填；无签名机器人留空
@@ -115,7 +126,9 @@ goldminer:
   slow_warn_interval_seconds: 300
 
 ths_ui:
-  enabled: false
+  # enabled=true 与源码一致；client_exe_path 随包留空 → 选不到下单程序即失败关闭，
+  # 不会静默用错误窗口下单。装机后在同花顺通道设置里选 xiadan.exe。
+  enabled: true
   captcha_ocr: true
   # 同花顺下单程序 xiadan.exe 的完整路径（留空则在界面里选择）
   client_exe_path: ''
@@ -143,7 +156,7 @@ live:
   # 真实总资产，峰值取 max(旧峰值, 当前净值) 不回撤，用于每天归零真实-虚拟偏差；
   # 仅当当日账户快照存在且日期=今天才执行，同一交易日同一组合只成功一次。
   baseline_auto_reset:
-    enabled: false
+    enabled: false            # 【故意留关 6/7】盘后重锚会在实盘改基准，见 switches.md
     time: "15:05"
     retry_offsets_minutes: [5, 15]
   # 行情轮询窗口（Asia/Shanghai，左闭右开）：窗口外停 BarPoller 行情拉取。
@@ -151,7 +164,7 @@ live:
     enabled: true
     resume_time: "09:15"
     pause_time: "15:05"
-  # 行情取数降级链（默认关闭）。
+  # 行情取数降级链（【故意留关 5/7】见 switches.md）。
   quote_fallback:
     enabled: false
     chain: ["tq", "iquant", "goldminer"]
@@ -265,8 +278,9 @@ tq_trade:
   # false 退回软拦（未带 ack_keyboard_risk 的启动 409 要求确认，带 ack 放行并留痕）
   keyboard_conflict_hard_block: true
   params_drift_block: false
-  # 对账差异台账（默认关闭；关闭时只发既有告警/事件）
-  reconciliation_ledger_enabled: false
+  # 对账差异台账（与源码一致：统一 true；旧模板写 false 与代码默认 true 冲突，
+  # 2026-12-02 定稿以代码默认为准，差异台账始终落库；关闭时才只发既有告警/事件）
+  reconciliation_ledger_enabled: true
   # 审批队列：卖单默认豁免审批（仅 execution_mode=manual 有意义）
   approval_exempt_sells: true
   # 人工单单笔金额上限（<=0 不限）与同名操作防连点间隔（毫秒）
@@ -332,14 +346,17 @@ corporate_action_audit:
   match_tolerance_days: 5
   max_codes: 0
 
-# 资金池：四个开关默认全关；关闭时额度推导器不计算、不落库、不影响既有结果。
+# 资金池：enabled / cash_outlet_enabled 与源码一致为 true；
+# pairing_enabled / loan_model_enabled 源码本为 false（配对与贷款模型未上线），
+# 不得为了「全开」把它们打开。
 capital_pool:
-  enabled: false
+  enabled: true
   pairing_enabled: false
   loan_model_enabled: false
-  cash_outlet_enabled: false
+  cash_outlet_enabled: true
 selection_wide_build:
-  enabled: false
+  # 与源码一致为 true：交易日 15:30 增量构建宽库（种子导入后增量实测 55–97s）
+  enabled: true
   daily_at: '15:30'
   retry_slots:
   - '15:45'
@@ -374,9 +391,9 @@ chan:
     # false（默认）＝账户必须显式锁定：未填即「未锁定」，实盘执行会被 preflight
     # 以 account_unlocked 拦下（不静默用平台默认账号下单）。确认要共用平台账户
     # 才改 true。
-    allow_shared_platform: false
-  require_manual_approval: true
-  auto_trade_enabled: false          # 自动交易开关（默认关；开启后调度器 draft 单自动批准+执行，纪律闸/时段/互斥仍生效）
+    allow_shared_platform: false   # 【故意留关 7/7】账户隔离闸，见 switches.md
+  # 人工确认不设开关：draft→approved 只由人工或 auto_trade_enabled 驱动。
+  auto_trade_enabled: false          # 【故意留关 2/7】自动批单+执行，见 switches.md
   wyckoff_window: 5                  # 威科夫背景验证窗口（交易日，与回测同口径；1=严格同 bar）
   # 三步法闸阈值（2026-12-01 参数化；默认值＝vendored 手册定义，改即改选股口径）
   # 调高＝更严、出池更少；调低＝放水。回测（backtest.wyckoff_min / ma_min）须同步同参，
@@ -436,7 +453,7 @@ chan:
   #   confirm_timeout：自动点发送/人工确认等待时限（秒）
   tdx_popup:
     enabled: true
-    auto_send: false
+    auto_send: false                 # 【故意留关 3/7】自动点『发送』，见 switches.md
     confirm_timeout: 12.0
   # 14:31–14:50 自动成交价口径（2026-12-01 定稿）：基准价 = 14:30 那根 30 分钟 bar
   # 收盘（等价 14:31 首分钟开盘）；买 +1 最小价位 / 卖 −1；未成交 ±1 tick 追价，
@@ -451,14 +468,12 @@ chan:
     cage_enabled: true
   scheduler_enabled: true           # 30 分钟根收盘自动调度（刷新+止盈建单+触发检测+14:30 自动生成 OPEN 单）；只产 draft，不自动下单
   # 候选票池来源（2026-12-01）：默认关闭，票池 = vendored 缓存已有 A_*_day.json 标的集合。
-  # 开启 tq_full_market 后，盘后复盘窗口按**原包条件选股口径**重建候选池：
+  # 开启 tq_full_market 后，盘后复盘窗口按**原包自有口径**重建候选池：
   #   总市值分档（主板200/创业板100/科创板150亿）+ 换手率 2%-15%（低换手蓝筹轨 0.5%-2%）
-  #   + 近20日真实日均成交额 30亿×大盘量能系数 + 剔 ST/退市/妖股/暴雷；
+  #   + 近20日真实日均成交额 30亿×大盘量能系数 + 剔 ST/退市/妖股/暴雷；不设次新剔除；
   #   阈值唯一出口是 vendor/chan_v12/config.yaml 的 screening 段（默认值 = 原包值）。
-  # 与平台「条件选股」是两套独立闸门：条件选股用流通市值 20 亿 + 次新 365 天剔除，
-  # 缠论不设次新闸、不设固定市值下限之外的规模条件 → 同一只票可能一边过一边不过。
   universe:
-    enabled: false
+    enabled: false                   # 【故意留关 4/7】票池来源切换，见 switches.md
     source: cache_files            # cache_files=冻结缓存（默认）| tq_full_market=盘后重建
     max_codes: 0                   # 0 = 不限；>0 按「缓存池 + 重建池」顺序截断
     fetch_kline: true              # 重建后为新增标的补日K（补了才会进入缠论判定）

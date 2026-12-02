@@ -63,6 +63,24 @@ def _count(con: sqlite3.Connection, table: str) -> int:
     return con.execute(f'select count(*) from "{table}"').fetchone()[0]
 
 
+def _alembic_versions(con: sqlite3.Connection) -> str:
+    """迁移版本（多 head 时逗号连接）；读不到返回空串。"""
+    try:
+        rows = con.execute("select version_num from alembic_version").fetchall()
+    except sqlite3.Error:
+        return ""
+    return ",".join(sorted({str(r[0]) for r in rows if r[0]}))
+
+
+def _read_seed_meta(con: sqlite3.Connection) -> Dict[str, str]:
+    """种子自描述表（schema_version / as_of）；老种子没有该表则返回空。"""
+    try:
+        rows = con.execute("select key, value from seed_meta").fetchall()
+    except sqlite3.Error:
+        return {}
+    return {str(k): "" if v is None else str(v) for k, v in rows}
+
+
 def selection_data_empty(db_path: Path) -> bool:
     """条件选股相关数据是否全空；任一表不存在或计数>0 都视为已有数据。"""
     con = sqlite3.connect(str(db_path), timeout=10)
@@ -83,6 +101,24 @@ def selection_data_empty(db_path: Path) -> bool:
         con.close()
 
 
+def _copy_coverage(db_path: Path, seed_gz: Path) -> bool:
+    """公司行为覆盖台账随种子落到 <数据根>/（目标已存在则不覆盖）。
+
+    清单与 dev.db 同目录（corporate_action_sync.coverage_path），记录每只票最近一次
+    同步结果；缺了它，exact 档会把「已同步但无事件」误判为未回填。
+    """
+    from core.services.corporate_action_sync import COVERAGE_FILE_NAME
+
+    src = Path(seed_gz).parent / COVERAGE_FILE_NAME
+    if not src.exists():
+        return False
+    dst = Path(db_path).parent / COVERAGE_FILE_NAME
+    if dst.exists():
+        return False
+    shutil.copy2(src, dst)
+    return True
+
+
 def import_seed(db_path: Path, seed_gz: Path) -> Dict[str, object]:
     """把种子导入目标库；单事务，失败回滚。返回导入行数/耗时。"""
     db_path = Path(db_path)
@@ -101,11 +137,27 @@ def import_seed(db_path: Path, seed_gz: Path) -> Dict[str, object]:
                 raise SeedImportError("种子缺少 selection_wh_meta")
             seed_counts = {t: _count(probe, t) for t in IMPORT_ORDER
                            if t in seed_tables}
+            seed_meta = _read_seed_meta(probe)
         finally:
             probe.close()
 
         con = sqlite3.connect(str(db_path), timeout=30)
         try:
+            # schema 版本闸：种子导出后若库结构已迁移，整表列可能对不上，宁可跳过
+            # （本地重算/重下）也不要把半截数据写进目标库。
+            seed_schema = seed_meta.get("schema_version", "")
+            target_schema = _alembic_versions(con)
+            if seed_schema and target_schema and seed_schema != target_schema:
+                logger.warning(
+                    "条件选股种子跳过：schema_version 不一致（种子 %s / 目标 %s）。"
+                    "请重导种子，或让本地按当日重算。", seed_schema, target_schema)
+                return {
+                    "status": "skipped",
+                    "reason": "schema_version_mismatch",
+                    "seed_schema_version": seed_schema,
+                    "target_schema_version": target_schema,
+                    "seed": str(seed_gz),
+                }
             con.execute("PRAGMA foreign_keys=OFF")
             con.execute("PRAGMA synchronous=OFF")
             con.execute("PRAGMA temp_store=MEMORY")
@@ -140,12 +192,16 @@ def import_seed(db_path: Path, seed_gz: Path) -> Dict[str, object]:
                     raise SeedImportError(
                         f"{table} 行数不一致：导入 {imported.get(table)} / 种子 {expected}")
             con.commit()
+            coverage_copied = _copy_coverage(db_path, seed_gz)
             result = {
                 "status": "imported",
                 "rows": sum(imported.values()),
                 "tables": imported,
                 "seconds": round(time.monotonic() - started, 1),
                 "seed": str(seed_gz),
+                "schema_version": seed_schema,
+                "as_of": seed_meta.get("as_of", ""),
+                "coverage_copied": coverage_copied,
             }
             con.execute("DETACH DATABASE seed")
             return result

@@ -635,7 +635,7 @@ def postmarket(now: Optional[datetime] = None, day: Optional[str] = None,
         return result
 
     # 候选票池盘后重建（2026-12-01）：chan.universe.enabled=false（默认）时只记
-    # skipped，票池仍等于缓存文件集合；开启后按原包条件选股口径重建，并在同一次
+    # skipped，票池仍等于缓存文件集合；开启后按原包票池筛选口径重建，并在同一次
     # 盘后流程里让下面的 reconcile / 三步法直接吃到新池。
     try:
         from . import chan_universe_service as universe
