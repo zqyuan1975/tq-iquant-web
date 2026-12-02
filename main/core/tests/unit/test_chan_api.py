@@ -70,6 +70,9 @@ def test_chan_routes_registered():
     # + GET /review/intraday（复盘盘中 30 分钟信号复核，2026-12-01）
     # + GET /universe、POST /universe/rebuild（候选票池披露/重建，2026-12-01）
     # + GET /review/caliber（后版口径并列视图，2026-12-01）
+    # + POST /review/caliber/job、GET /review/caliber/job/{job_id}
+    #   （对照异步任务：提交返回 job_id，轮询排队/计算中/完成/失败，2026-12-02）
+    # + GET /review/recalc（报告旁路重算，不改写原报告，2026-12-02）
     # + GET /review/chain、POST /review/chain/run（链路披露/手动跑全市场链路，2026-12-01）
     # + GET /pools（三套口径并列展示，2026-12-01）
     # + GET /account（账户绑定三态判定：same/different/unknown，2026-12-01）
@@ -78,7 +81,10 @@ def test_chan_routes_registered():
     # + GET /holdings/account、GET /holdings/scope、POST /holdings/scope
     #   （复盘第七节结构化持仓 / 外部持仓授权，2026-12-02）
     # + GET /entry-profile、POST /entry-profile（入场口径档位，2026-12-02）
-    assert len(paths) == 53
+    assert len(paths) == 56
+    assert "/api/chan/review/caliber/job" in paths
+    assert "/api/chan/review/caliber/job/{job_id}" in paths
+    assert "/api/chan/review/recalc" in paths
     assert "/api/chan/entry-profile" in paths
     assert "/api/chan/drill" in paths
     assert "/api/chan/sheet/{sheet_id}/retry" in paths

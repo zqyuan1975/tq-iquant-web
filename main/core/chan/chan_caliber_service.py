@@ -118,6 +118,209 @@ def _state(name: str) -> Path:
     return Path(vendor_path()) / "state" / name
 
 
+# ---------------- 对照组可用性（快照是否为目标日） ----------------
+
+def _snapshot_availability(rows: List[Dict[str, Any]], saved_day: str,
+                           day: str) -> tuple:
+    """选股池快照能否代表目标日：返回 ``(available, reason)``。
+
+    空集 / 快照日期与目标日不一致都算「无数据」，不能算成「无差异」——
+    历史回放只有最近一次快照，拿它对比会把「取不到」伪装成「差异为 0」。
+    """
+    if not rows:
+        return False, ("选股池快照 screener_default.json 缺失或为空，"
+                       "对照组链路无法执行")
+    if saved_day and saved_day != day:
+        return False, (f"选股池快照日期 {saved_day} ≠ 目标日 {day}"
+                       "（历史日期取不到当时的快照，只有最近一次）")
+    return True, None
+
+
+# ---------------- 对照任务（异步 + 结果缓存） ----------------
+# 冷算（首次）实测 100 秒以上，同步 HTTP 会把浏览器硬超时顶穿。改为：
+# 提交任务立即返回 job_id → 前端轮询状态（排队/计算中/完成/失败）；
+# 同一日期只允许一个任务（并发点击复用同一 job，不会重复跑全量信号）；
+# 结果按「日期 + 数据指纹」落盘缓存，命中时提交即返回。
+
+_STAGE_LABELS: Dict[str, str] = {
+    "queued": "排队中",
+    "signals": "计算全量信号（首次 1–3 分钟）",
+    "candidates": "计算平台候选链路",
+    "vendor": "跑对照流动性 / 风险闸",
+    "summarize": "汇总差异",
+    "done": "完成",
+    "failed": "失败",
+}
+
+_CALIBER_JOBS: Dict[str, Dict[str, Any]] = {}
+_CALIBER_JOBS_LOCK = threading.RLock()
+_CALIBER_RESULTS: Dict[str, Dict[str, Any]] = {}
+_CALIBER_RESULT_TTL = 1800          # 当日结果缓存 30 分钟（与信号缓存同口径）
+_CALIBER_RESULT_TTL_HISTORY = 7 * 86400   # 历史日 PIT 结果 7 天（数据指纹变化即失效）
+_CALIBER_JOB_KEEP = 2 * 3600        # 任务记录保留 2 小时
+
+
+def _notify(progress: Optional[Callable[[str, str], None]], stage: str) -> None:
+    if progress is None:
+        return
+    try:
+        progress(stage, _STAGE_LABELS.get(stage, stage))
+    except Exception:  # noqa: BLE001 — 进度回调失败不得影响计算
+        pass
+
+
+def _result_path(day: str) -> Path:
+    return _runs_dir() / f"caliber_{day}.json"
+
+
+def _result_signature() -> str:
+    """数据指纹（与信号缓存同源）：缓存刷新后旧对照结果自动失效。"""
+    try:
+        from .chan_review_service import _cache_data_signature
+        return _cache_data_signature()
+    except Exception:  # noqa: BLE001
+        return "0:0:0"
+
+
+def _result_ttl(day: str) -> float:
+    return (_CALIBER_RESULT_TTL
+            if day == datetime.now().strftime("%Y-%m-%d")
+            else _CALIBER_RESULT_TTL_HISTORY)
+
+
+def _read_result(day: str) -> Optional[Dict[str, Any]]:
+    now = time.time()
+    sig = _result_signature()
+    hit = _CALIBER_RESULTS.get(day)
+    if (hit and hit.get("signature") == sig
+            and now - float(hit.get("built_at") or 0) < _result_ttl(day)):
+        return dict(hit.get("payload") or {})
+    try:
+        data = json.loads(_result_path(day).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    built = float(data.get("built_at") or 0)
+    if data.get("signature") != sig or now - built >= _result_ttl(day):
+        return None
+    payload = data.get("payload") or {}
+    _CALIBER_RESULTS[day] = {"built_at": built, "signature": sig, "payload": payload}
+    return dict(payload)
+
+
+def _write_result(day: str, payload: Dict[str, Any]) -> None:
+    built = time.time()
+    sig = _result_signature()
+    _CALIBER_RESULTS[day] = {"built_at": built, "signature": sig, "payload": payload}
+    try:
+        path = _result_path(day)
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps({"signature": sig, "built_at": built,
+                                   "payload": payload}, ensure_ascii=False),
+                       encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError:
+        pass  # 落盘失败不影响本次结果；内存缓存仍然有效
+
+
+def _job_snapshot(job: Dict[str, Any]) -> Dict[str, Any]:
+    out = {key: job.get(key) for key in (
+        "job_id", "day", "status", "stage", "stage_label", "cached", "error")}
+    if job.get("status") in ("queued", "running"):
+        base = float(job.get("queued_at") or time.time())
+        out["elapsed_s"] = round(max(0.0, time.time() - base), 1)
+    else:
+        out["elapsed_s"] = round(float(job.get("elapsed_s") or 0), 1)
+    if job.get("result") is not None:
+        out["result"] = job["result"]
+    return out
+
+
+def submit_compare(day: Optional[str] = None, refresh: bool = False) -> Dict[str, Any]:
+    """提交一次对照计算：同日期并发只跑一份，返回可轮询的任务快照。
+
+    - 该日期已有排队/执行中的任务：直接复用（``reused=True``），不重复跑全量信号；
+    - 否则命中「日期 + 数据指纹」结果缓存：立即返回完成态（``cached=True``）；
+    - 都没有才真正起后台线程计算。
+    """
+    d = _norm(day)
+    now = time.time()
+    with _CALIBER_JOBS_LOCK:
+        for key in [k for k, v in _CALIBER_JOBS.items()
+                    if now - float(v.get("queued_at") or now) > _CALIBER_JOB_KEEP]:
+            _CALIBER_JOBS.pop(key, None)
+        job = _CALIBER_JOBS.get(d)
+        if job and job.get("status") in ("queued", "running"):
+            out = _job_snapshot(job)
+            out["reused"] = True
+            return out
+        if not refresh:
+            cached = _read_result(d)
+            if cached is not None:
+                job = {"job_id": d, "day": d, "status": "done", "stage": "done",
+                       "stage_label": _STAGE_LABELS["done"], "queued_at": now,
+                       "started_at": now, "finished_at": now, "elapsed_s": 0.0,
+                       "cached": True, "error": None, "result": cached}
+                _CALIBER_JOBS[d] = job
+                out = _job_snapshot(job)
+                out["reused"] = False
+                return out
+        job = {"job_id": d, "day": d, "status": "queued", "stage": "queued",
+               "stage_label": _STAGE_LABELS["queued"], "queued_at": now,
+               "started_at": None, "finished_at": None, "elapsed_s": 0.0,
+               "cached": False, "error": None, "result": None}
+        _CALIBER_JOBS[d] = job
+    threading.Thread(target=_run_compare_job, args=(d,), daemon=True,
+                     name=f"chan-caliber-{d}").start()
+    out = _job_snapshot(job)
+    out["reused"] = False
+    return out
+
+
+def _run_compare_job(day: str) -> None:
+    with _CALIBER_JOBS_LOCK:
+        job = _CALIBER_JOBS.get(day)
+        if not job or job.get("status") != "queued":
+            return  # 已被更新的任务替换
+        job.update(status="running", started_at=time.time(),
+                   stage="signals", stage_label=_STAGE_LABELS["signals"])
+
+    def _progress(stage: str, label: Optional[str] = None) -> None:
+        with _CALIBER_JOBS_LOCK:
+            cur = _CALIBER_JOBS.get(day)
+            if cur is job and cur.get("status") == "running":
+                cur["stage"] = stage
+                cur["stage_label"] = label or _STAGE_LABELS.get(stage, stage)
+
+    result: Optional[Dict[str, Any]] = None
+    error: Optional[str] = None
+    try:
+        result = compare(day, progress=_progress)
+        error = result.get("error")
+    except Exception as exc:  # noqa: BLE001 — 任务失败必须落到任务状态里
+        error = f"对照计算失败：{exc}"
+    finished = time.time()
+    with _CALIBER_JOBS_LOCK:
+        cur = _CALIBER_JOBS.get(day)
+        if cur is job:
+            job.update(status=("failed" if error else "done"),
+                       stage=("failed" if error else "done"),
+                       stage_label=_STAGE_LABELS["failed" if error else "done"],
+                       finished_at=finished,
+                       elapsed_s=round(finished - float(job.get("queued_at") or finished), 1),
+                       error=error, result=result)
+    if result is not None and not error:
+        _write_result(day, result)
+
+
+def job_status(job_id: Optional[str]) -> Optional[Dict[str, Any]]:
+    """任务快照（任务不存在/已过期返回 None，由接口给 404）。"""
+    key = _norm(job_id) if job_id else ""
+    with _CALIBER_JOBS_LOCK:
+        job = _CALIBER_JOBS.get(key)
+        return _job_snapshot(job) if job else None
+
+
 def screener_rows() -> List[Dict[str, Any]]:
     """vendored 选股池快照（``screener_default.json``）的原始行。"""
     try:
@@ -204,16 +407,20 @@ def _gate_reason(code: str, gate_failed: Dict[str, Dict[str, Any]]) -> str:
     return "未进入三步法候选（买点/利空/缓存判据）"
 
 
-def compare(day: Optional[str] = None) -> Dict[str, Any]:
+def compare(day: Optional[str] = None,
+            progress: Optional[Callable[[str, str], None]] = None) -> Dict[str, Any]:
     """同一交易日的两套口径并列：缓存池候选 vs 后版 liquidity+risk 筛后候选。
 
     输入两侧都是「当日买点成立」的同一批票，差异只来自前置闸：
     - 缓存池候选：平台主线（三步法闸 威科夫≥2 + 均线≥5 + 利空名单）
     - 后版口径候选：``liquidity_filter`` + ``filter_codes_by_risk``（不做三步法）
+
+    ``progress(stage, label)`` 供异步任务上报当前阶段（同步调用可不传）。
     """
     d = _norm(day)
     from . import chan_review_service as review
 
+    _notify(progress, "signals")
     payload: Dict[str, Any] = {
         "day": d,
         "cache_candidates": [], "vendor_candidates": [],
@@ -221,6 +428,9 @@ def compare(day: Optional[str] = None) -> Dict[str, Any]:
         "counts": {}, "thresholds": {}, "market_liquidity": {},
         "screener": _screener_meta(),
         "no_snapshot": [], "error": None, "note": RETURN_NOTE,
+        # 对照组可用性：空集/快照非目标日时是「没数据」，不是「没差异」
+        "vendor_available": None, "vendor_unavailable_reason": None,
+        "diff_available": False, "screener_saved_at": None,
         "asof_mode": "replay" if d < datetime.now().strftime("%Y-%m-%d") else "realtime",
         # 链路披露（2026-12-01）：本次主线走哪条、池子来源与规模、全市场链路上次结果
         "caliber_mode": mode(),
@@ -236,6 +446,7 @@ def compare(day: Optional[str] = None) -> Dict[str, Any]:
         # 因此要等 200 秒以上；复用同一份 rows 不改变任何判定口径。
         sig = review.get_signals(d)
         _sig_rows = sig.get("rows") or []
+        _notify(progress, "candidates")
         cand = review.candidates_of(
             d, signal_runner=lambda codes, day: {"rows": _sig_rows})
     except Exception as exc:  # noqa: BLE001
@@ -275,9 +486,32 @@ def compare(day: Optional[str] = None) -> Dict[str, Any]:
         for c in cache_cand
     ]
 
-    snap = {norm_code(r.get("sec_code")): r for r in screener_rows()
+    snap_rows = screener_rows()
+    snap_meta = _screener_meta()
+    saved_at = str(snap_meta.get("saved_at") or "")
+    saved_day = saved_at[:10].replace("/", "-")
+    payload["screener"] = snap_meta or payload["screener"]
+    payload["screener_saved_at"] = saved_at or None
+    vendor_available, unavailable_reason = _snapshot_availability(snap_rows, saved_day, d)
+    payload["vendor_available"] = vendor_available
+    payload["vendor_unavailable_reason"] = unavailable_reason
+    if not vendor_available:
+        # 取不到对照组数据 ≠ 没差异：不出任何 0 差异结论，也不用空集跑闸
+        payload["counts"] = {
+            "buy": len(buy), "cache_candidates": len(cache_cand),
+            "vendor_candidates": None, "liquidity_kept": None,
+            "diff_cache_only": None, "diff_vendor_only": None,
+            "diff_vendor_dropped": None,
+        }
+        payload["note"] += (f" 对照组无数据（{unavailable_reason}），"
+                            "本次不做差异对比：空集不等于无差异。")
+        _notify(progress, "done")
+        return payload
+
+    snap = {norm_code(r.get("sec_code")): r for r in snap_rows
             if r.get("sec_code")}
     vendor_rows = [snap[c] for c in buy if c in snap]
+    _notify(progress, "vendor")
     try:
         from .chan_engine_runner import run_caliber_screen
         v = run_caliber_screen(buy, vendor_rows, d, names)
@@ -335,9 +569,11 @@ def compare(day: Optional[str] = None) -> Dict[str, Any]:
         "diff_vendor_only": len(payload["diff"]["vendor_only"]),
         "diff_vendor_dropped": len(payload["diff"]["vendor_dropped"]),
     }
+    payload["diff_available"] = True
     if payload["no_snapshot"]:
         payload["note"] += (f" 另有 {len(payload['no_snapshot'])} 只买点票无选股池快照，"
                             "未参与流动性闸（如实列出，不做推断）。")
+    _notify(progress, "done")
     return payload
 
 
@@ -769,4 +1005,4 @@ def chain_status(day: Optional[str] = None) -> Dict[str, Any]:
 
 __all__ = ["compare", "risk_gate", "screener_rows", "RETURN_NOTE",
            "mode", "market_first", "last_run", "last_success", "chain_status",
-           "minute_state_of", "MODES"]
+           "minute_state_of", "MODES", "submit_compare", "job_status"]
