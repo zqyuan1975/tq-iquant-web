@@ -62,26 +62,58 @@ def find_bi(df: pd.DataFrame, min_k: int = 5) -> List[Dict]:
         if prev is None:
             prev = p
             continue
-        gap = p["idx"] - prev["idx"]
-        if p["type"] != prev["type"] and gap >= min_k:
-            bi = {
-                "type": "up" if (prev["type"] == "bottom" and p["type"] == "top") else "down",
-                "start_idx": prev["idx"],
-                "end_idx": p["idx"],
-                "start_price": prev["price"],
-                "end_price": p["price"],
-                "start_date": str(fd["date"].iloc[prev["idx"]]) if "date" in fd.columns else prev["idx"],
-                "end_date": str(fd["date"].iloc[p["idx"]]) if "date" in fd.columns else p["idx"],
-            }
-            if bi["type"] == "up":
-                bi["high"] = p["price"]
-                bi["low"] = prev["price"]
-            else:
-                bi["high"] = prev["price"]
-                bi["low"] = p["price"]
-            bi["amplitude_pct"] = abs(bi["high"] - bi["low"]) / bi["low"] * 100 if bi["low"] > 0 else 0
-            bi_list.append(bi)
+        # 同向分型：只保留更极端者；若 prev 是上一笔终点，同步延长该笔。
+        # 否则跳过一个反向分型后 prev 会落后于 merged 序列，导致笔终点与下一笔
+        # 起点不连续（2026-12-02：上证报告出现「向上笔 3610→3585」即此因）。
+        if p["type"] == prev["type"]:
+            more_extreme = (
+                (p["type"] == "top" and p["price"] > prev["price"])
+                or (p["type"] == "bottom" and p["price"] < prev["price"])
+            )
+            if not more_extreme:
+                continue
+            if bi_list and bi_list[-1]["end_idx"] == prev["idx"]:
+                bi = bi_list[-1]
+                bi["end_idx"] = p["idx"]
+                bi["end_price"] = p["price"]
+                bi["end_date"] = str(fd["date"].iloc[p["idx"]]) if "date" in fd.columns else p["idx"]
+                if bi["type"] == "down":
+                    bi["low"] = p["price"]
+                    bi["high"] = bi["start_price"]
+                else:
+                    bi["high"] = p["price"]
+                    bi["low"] = bi["start_price"]
+                bi["amplitude_pct"] = (abs(bi["high"] - bi["low"]) / bi["low"] * 100
+                                       if bi["low"] > 0 else 0)
             prev = p
+            continue
+        gap = p["idx"] - prev["idx"]
+        # 方向校验：向上笔终点必须高于起点，向下笔终点必须低于起点。
+        # 仅靠「分型类型相反」建笔会把「低于前低的顶」当成向上笔终点。
+        direction_ok = (p["price"] > prev["price"] if prev["type"] == "bottom"
+                        else p["price"] < prev["price"])
+        if not direction_ok or gap < min_k:
+            # 反向分型未走出有效空间/间隔不足：不成立笔，保留 prev；
+            # 后续更极端的同向分型会替换 prev 并延长上一笔。
+            continue
+        bi = {
+            "type": "up" if prev["type"] == "bottom" else "down",
+            "start_idx": prev["idx"],
+            "end_idx": p["idx"],
+            "start_price": prev["price"],
+            "end_price": p["price"],
+            "start_date": str(fd["date"].iloc[prev["idx"]]) if "date" in fd.columns else prev["idx"],
+            "end_date": str(fd["date"].iloc[p["idx"]]) if "date" in fd.columns else p["idx"],
+        }
+        if bi["type"] == "up":
+            bi["high"] = p["price"]
+            bi["low"] = prev["price"]
+        else:
+            bi["high"] = prev["price"]
+            bi["low"] = p["price"]
+        bi["amplitude_pct"] = abs(bi["high"] - bi["low"]) / bi["low"] * 100 if bi["low"] > 0 else 0
+        bi_list.append(bi)
+        prev = p
     return bi_list
 
 

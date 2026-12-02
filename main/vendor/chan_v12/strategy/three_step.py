@@ -302,18 +302,37 @@ def analyze_index_dual(index_df: pd.DataFrame, index_week: Optional[pd.DataFrame
     bi_list = find_bi(index_df)
     last_bi = bi_list[-1] if bi_list else None
     if last_bi:
-        bi_desc = f"日线最近一笔为{'向上' if last_bi['type'] == 'up' else '向下'}笔（{last_bi['start_price']:.0f}→{last_bi['end_price']:.0f}）"
+        bi_desc = (f"日线最近一笔为{'向上' if last_bi['type'] == 'up' else '向下'}笔"
+                   f"（{last_bi['start_price']:.0f}→{last_bi['end_price']:.0f}，"
+                   f"截至{last_bi['end_date']}）")
     else:
         bi_desc = "日线笔结构未确认"
     zs_list = find_zhongshu(bi_list)
-    zs_desc = f"；最近中枢[{zs_list[-1]['zd']:.0f}-{zs_list[-1]['zg']:.0f}]" if zs_list else ""
+    zs_last = zs_list[-1] if zs_list else None
+    zs_desc = ""
+    if zs_last:
+        zd, zg = float(zs_last["zd"]), float(zs_last["zg"])
+        # 「最近中枢」= 最近一个已确认中枢，不等于现价附近的中枢。必须标注区间
+        # 日期与现价相对位置，否则会把数月前的高位中枢当成当前防线（2026-12-02）。
+        if cur < zd:
+            rel = "现价已跌破中枢下沿"
+        elif cur > zg:
+            rel = "现价已站上中枢上沿"
+        else:
+            rel = "现价位于中枢内"
+        zs_desc = (f"；最近中枢[{zd:.0f}-{zg:.0f}]"
+                   f"（{zs_last.get('start_date')}~{zs_last.get('end_date')}，{rel}）")
     div = {"bottom": macd_bottom_divergence(close, m), "top": macd_top_divergence(close, m)}
     div_desc = "；MACD底背驰" if div["bottom"] else ("；MACD顶背驰" if div["top"] else "；MACD无背离")
     out["chan_view"] = f"{bi_desc}{zs_desc}{div_desc}"
-    # 关键位：最近中枢上下沿 + 20日线
-    if zs_list:
-        out["key_levels"]["中枢上沿"] = round(zs_list[-1]["zg"], 1)
-        out["key_levels"]["中枢下沿"] = round(zs_list[-1]["zd"], 1)
+    # 关键位：报告把这些位当「有效跌破」防线，只应放**现价下方**的位。
+    # 现价已跌破中枢下沿时上下沿都是上方压力位，纳入会误报「已跌破 4068 点」；
+    # 现价在中枢内时只有下沿是有效跌破线，上沿是回抽压力位。
+    if zs_last and cur > float(zs_last["zg"]):
+        out["key_levels"]["中枢上沿"] = round(zs_last["zg"], 1)
+        out["key_levels"]["中枢下沿"] = round(zs_last["zd"], 1)
+    elif zs_last and cur > float(zs_last["zd"]):
+        out["key_levels"]["中枢下沿"] = round(zs_last["zd"], 1)
     ma20 = float(ma(close, 20).iloc[-1]) if len(close) >= 20 else cur
     out["key_levels"]["20日线"] = round(ma20, 1)
 
