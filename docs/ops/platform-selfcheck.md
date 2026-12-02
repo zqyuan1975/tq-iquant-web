@@ -73,9 +73,9 @@ logs/selfcheck/<YYYYmmdd-HHMMSS>/
   接口、HTTP 方法不匹配、`/api/{path:path}` 兜底缺失、配置或模板 YAML 不可解析、
   alembic 多头或库版本无法对齐。
 - **风控或资金失效**：能跑但账不清。对账差异仍 pending、账户快照 `created_at` 与
-  `captured_at` 语义错乱、日线与 1m 收盘大面积偏离、日志出现 `database is locked` /
-  `QueuePool limit` / `CRITICAL`、命令单已提交长时间未回报、连接池占满、桥不可达、
-  封装产物来自脏工作区或前端入口哈希与源码不一致。
+  `captured_at` 语义错乱、日线与 1m 收盘大面积偏离、近 24 小时窗口内日志出现
+  `database is locked` / `QueuePool limit` / `CRITICAL`、命令单已提交长时间未回报、
+  连接池占满、桥不可达、封装产物来自脏工作区或前端入口哈希与源码不一致。
 - **仅提示不一致**：口径漂移或待办。后端有路由前端无入口、配置/模板/代码默认值三方
   差集、分钟缺口台账缺行或仍有影响判定条目、分钟库陈旧、对账报告陈旧、延迟委托滞留、
   封装版本/提交漂移。
@@ -117,10 +117,13 @@ logs/selfcheck/<YYYYmmdd-HHMMSS>/
 | --- | --- |
 | `alembic_heads` | 解析 `main/alembic/versions/*.py` 的 `revision` / `down_revision` 构图；head 数 ≠ 1 → 阻断；库内 `alembic_version` 不在脚本集合 → 阻断；落后于 head → 风险；无 `alembic_version` 表 → 阻断 |
 | `config_drift` | `config.yaml` / `packaging/config.template.yaml` / 代码 `_defaults()` 三方键集比较（缺失/多余/漂移均为提示）；`iquant_bridge.live|simulation.base_url` 端口不是 8790 → 提示 |
-| `log_scan` | `logs/core.log` 与 `core.log.1` 尾部 512KB：`database is locked` / `QueuePool limit` / `CRITICAL` → 风险；`Traceback` ≥ 20 次 → 提示，≥ 100 次 → 风险 |
+| `log_scan` | `logs/core.log` 与 `core.log.1` 尾部 512KB，按行首时间戳分窗口：近 24 小时内 `database is locked` / `QueuePool limit` / `CRITICAL` → 风险；`Traceback` 近 24 小时内 ≥ 20 次 → 提示，≥ 100 次 → 风险。**窗口外的历史命中降为提示**，detail 保留「共命中 N 次 + 最近一次时间」，不删日志 |
 | `db_pool` | 仅 `--probe`：`/api/system/db-pool` 的 `in_use >= pool_size` → 风险；有 overflow → 提示 |
 | `liveness` | 仅 `--probe`：后端 `/health` 不可达 → 提示；桥 `/ping` 不可达 → 风险 |
 | `build_parity` | `dist/tq-iquant` 存在时：缺 `build-info.json` → 风险；`git_dirty != false` → 风险；包内 `_internal/web/dist/index.html` 与 `web/dist/index.html` 哈希不同 → 风险；`app_version` 与 `packaging/app-version.iss` 不一致、`git_commit` 与当前 HEAD 不同 → 提示。产物目录不存在则跳过 |
+
+`log_scan` 的窗口长度由 `config.yaml` 的 `selfcheck.log_scan_window_hours` 控制（默认
+`24`，单位小时；非法值或 `<=0` 回落 24）。行首没有时间戳的行无法排除，按窗口内处理。
 
 ## 6. 接进出包流程
 

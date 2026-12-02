@@ -51,6 +51,11 @@ logging:
   daily_rotate: false
   backup_count: 14
 
+# 平台自检（python -m core.selfcheck，只读）：log_scan 的关键字命中按时间窗口判风险，
+# 窗口内命中才算风险，窗口外历史命中只作提示（保留计数与最近一次时间，不删日志）。
+selfcheck:
+  log_scan_window_hours: 24
+
 # 内嵌数据备份：每日 daily_at（Asia/Shanghai）自动备份当前库，只保留最近 keep 份。
 # restore_enabled（默认 false）为破坏性恢复入口，需前端显式确认。
 backup:

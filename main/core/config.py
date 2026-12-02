@@ -248,6 +248,12 @@ def _defaults() -> dict:
             "daily_rotate": False,
             "backup_count": 14,
         },
+        # 平台自检（core/selfcheck，只读工具）：log_scan 的关键字命中按时间窗口
+        # 判风险——窗口内命中才算风险，窗口外历史命中降为提示（保留计数与最近
+        # 一次时间，不删日志）。<=0 或非法值回落 24。
+        "selfcheck": {
+            "log_scan_window_hours": 24,
+        },
         # 升级校验（core/services/upgrade_service.py）：默认关闭；开启后启动校验
         # 数据库迁移版本，require_backup=true 时要求升级前有足够新的备份。
         "upgrade": {

@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+from datetime import datetime
 
 import pytest
 
@@ -156,12 +157,89 @@ def test_log_scan_flags_locked_database(tmp_path):
     logs = tmp_path / "logs"
     logs.mkdir(parents=True)
     (logs / "core.log").write_text(
-        "2026-12-01 10:00:00 ERROR sqlite3.OperationalError: database is locked\n"
-        "2026-12-01 10:00:01 INFO 正常\n",
+        "2026-12-02 09:59:00 ERROR sqlite3.OperationalError: database is locked\n"
+        "2026-12-02 09:59:01 INFO 正常\n",
         encoding="utf-8")
-    findings = sc.check_logs(paths)
+    findings = sc.check_logs(paths, now=datetime(2026, 12, 2, 10, 0))
     assert [f.code for f in findings] == ["log_database"]
     assert findings[0].severity == RISK
+    assert findings[0].count == 1
+
+
+def test_log_scan_out_of_window_hits_downgraded_to_hint(tmp_path):
+    """窗口外的历史命中（如 2026-12-01 的 23 条库锁）不再长期挂红。"""
+    paths = _paths(tmp_path)
+    logs = tmp_path / "logs"
+    logs.mkdir(parents=True)
+    (logs / "core.log").write_text(
+        "2026-12-01 15:46:00 ERROR sqlite3.OperationalError: database is locked\n"
+        "2026-12-01 16:13:00 ERROR sqlite3.OperationalError: database is locked\n"
+        "2026-12-02 09:59:00 INFO 正常\n",
+        encoding="utf-8")
+    findings = sc.check_logs(paths, now=datetime(2026, 12, 2, 18, 0))  # 超 24h
+    assert [f.code for f in findings] == ["log_database"]
+    finding = findings[0]
+    assert finding.severity == HINT
+    assert finding.count == 2           # 计数保留
+    assert "2026-12-01 16:13" in finding.detail  # 最近一次时间保留
+    assert "超出" in finding.detail
+    assert finding.key == "system.log_database:database is locked"  # 指纹不变
+
+
+def test_log_scan_continuation_line_uses_header_timestamp(tmp_path):
+    """堆栈续行（`sqlite3.OperationalError: database is locked`）按所属日志行计时。"""
+    paths = _paths(tmp_path)
+    logs = tmp_path / "logs"
+    logs.mkdir(parents=True)
+    (logs / "core.log.1").write_text(
+        "2026-12-01 15:46:00 [ERROR] core.db: 查询失败\n"
+        "Traceback (most recent call last):\n"
+        "  File \"x.py\", line 1, in f\n"
+        "sqlite3.OperationalError: database is locked\n",
+        encoding="utf-8")
+    (logs / "core.log").write_text(
+        "2026-12-02 22:00:00 [INFO] core.main: 启动完成\n", encoding="utf-8")
+
+    findings = sc.check_logs(paths, now=datetime(2026, 12, 2, 22, 48))
+    assert [f.code for f in findings] == ["log_database"]
+    assert findings[0].severity == HINT
+    assert "2026-12-01 15:46" in findings[0].detail
+    assert findings[0].count == 1
+
+
+def test_log_scan_window_hours_configurable(tmp_path):
+    """窗口长度由 selfcheck.log_scan_window_hours 控制（默认 24 小时）。"""
+    paths = _paths(tmp_path)
+    logs = tmp_path / "logs"
+    logs.mkdir(parents=True)
+    (logs / "core.log").write_text(
+        "2026-12-02 05:00:00 ERROR sqlite3.OperationalError: database is locked\n",
+        encoding="utf-8")
+    now = datetime(2026, 12, 2, 10, 0)  # 命中在 5 小时前
+
+    assert sc.check_logs(paths, now=now)[0].severity == RISK  # 默认窗口内
+
+    paths.config_path.write_text(
+        "selfcheck:\n  log_scan_window_hours: 1\n", encoding="utf-8")
+    outside = sc.check_logs(paths, now=now)
+    assert [f.severity for f in outside] == [HINT]
+
+    paths.config_path.write_text(
+        "selfcheck:\n  log_scan_window_hours: 12\n", encoding="utf-8")
+    assert [f.severity for f in sc.check_logs(paths, now=now)] == [RISK]
+
+
+def test_log_scan_invalid_window_falls_back_to_default(tmp_path):
+    paths = _paths(tmp_path)
+    logs = tmp_path / "logs"
+    logs.mkdir(parents=True)
+    (logs / "core.log").write_text(
+        "2026-12-02 09:00:00 ERROR sqlite3.OperationalError: database is locked\n",
+        encoding="utf-8")
+    paths.config_path.write_text(
+        "selfcheck:\n  log_scan_window_hours: 0\n", encoding="utf-8")
+    findings = sc.check_logs(paths, now=datetime(2026, 12, 2, 10, 0))
+    assert [f.severity for f in findings] == [RISK]  # 0 → 回落 24 小时
 
 
 def test_log_scan_missing_dir_is_skipped(tmp_path):

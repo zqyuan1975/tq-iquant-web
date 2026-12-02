@@ -52,6 +52,8 @@ DEFAULT_POOL_SIZE = 15
 #: 日志扫描窗口
 LOG_TAIL_BYTES = 512 * 1024
 LOG_TRACEBACK_HINT = 20
+#: 日志命中的判定时间窗口（小时），可用 `selfcheck.log_scan_window_hours` 覆盖
+LOG_SCAN_WINDOW_HOURS = 24
 #: 封装产物内前端入口
 PACKAGED_INDEX = Path("_internal") / "web" / "dist" / "index.html"
 
@@ -64,6 +66,9 @@ _LOG_PATTERNS = (
     ("CRITICAL", RISK, "CRITICAL 级日志"),
     ("Traceback (most recent call last)", HINT, "异常堆栈（Traceback）"),
 )
+
+#: 日志行首时间戳（logging 的 asctime：``%Y-%m-%d %H:%M:%S``，本地墙钟）
+_LOG_TS_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})")
 
 
 def _finding(code: str, severity: str, title: str, detail: str = "",
@@ -318,33 +323,117 @@ def _port_of(url: str) -> Optional[int]:
 # 日志异常扫描
 # ----------------------------------------------------------------------
 
-def check_logs(paths) -> List[Finding]:
+def _line_time(line: str) -> Optional[dt.datetime]:
+    match = _LOG_TS_RE.match(line)
+    if not match:
+        return None
+    try:
+        return dt.datetime.strptime(
+            f"{match.group(1)} {match.group(2)}", "%Y-%m-%d %H:%M:%S")
+    except ValueError:
+        return None
+
+
+def _log_scan_window_hours(paths) -> float:
+    """日志命中的判定窗口（小时）：``selfcheck.log_scan_window_hours``，缺省 24。
+
+    只读解析 config.yaml；文件缺失/非法/非正数一律回落默认值（自检不能因为
+    读配置失败而报错，也不能退化成「全部算风险」）。
+    """
+    text = read_text(Path(paths.config_path))
+    if not text:
+        return LOG_SCAN_WINDOW_HOURS
+    try:
+        data = yaml.safe_load(text)
+    except yaml.YAMLError:
+        return LOG_SCAN_WINDOW_HOURS
+    section = data.get("selfcheck") if isinstance(data, dict) else None
+    raw = section.get("log_scan_window_hours") if isinstance(section, dict) else None
+    try:
+        hours = float(raw)
+    except (TypeError, ValueError):
+        return LOG_SCAN_WINDOW_HOURS
+    return hours if hours > 0 else LOG_SCAN_WINDOW_HOURS
+
+
+def _fmt_hours(hours: float) -> str:
+    return str(int(hours)) if float(hours).is_integer() else str(hours)
+
+
+def check_logs(paths, now: Optional[dt.datetime] = None) -> List[Finding]:
+    """尾部日志关键字扫描（按时间窗口判定严重级）。
+
+    只有窗口内的命中才计入风险；窗口外的历史命中降为提示，保留「共命中 N 次 +
+    最近一次时间」——库锁/池满确实发生过，不删日志也不假装没有，但不再长期挂红。
+
+    命中行常常是堆栈的续行（``sqlite3.OperationalError: database is locked``），
+    本身没有时间戳，因此按「最近一条带时间戳的日志行」归属时间；整段都取不到
+    时间戳时按窗口内处理（宁严不松）。
+    """
     logs_dir = Path(paths.logs_dir)
     if not logs_dir.is_dir():
         raise CheckSkipped(f"日志目录不存在：{logs_dir}")
-    targets = [logs_dir / "core.log", logs_dir / "core.log.1"]
+    # core.log.1 是轮转出来的旧文件，必须先读，时间戳才能顺序推进
+    targets = [logs_dir / "core.log.1", logs_dir / "core.log"]
     lines: List[str] = []
     for target in targets:
         lines.extend(tail_lines(target, max_bytes=LOG_TAIL_BYTES))
     if not lines:
         raise CheckSkipped("core.log 无内容或不存在")
 
+    stamped: List[Tuple[str, Optional[dt.datetime]]] = []
+    last_ts: Optional[dt.datetime] = None
+    for line in lines:
+        ts = _line_time(line)
+        if ts is not None:
+            last_ts = ts
+        stamped.append((line, last_ts))
+
+    window_hours = _log_scan_window_hours(paths)
+    cutoff = (now or dt.datetime.now()) - dt.timedelta(hours=window_hours)
+    window_text = f"{_fmt_hours(window_hours)} 小时"
+
     findings: List[Finding] = []
     for needle, severity, title in _LOG_PATTERNS:
-        matched = [line for line in lines if needle in line]
+        matched = [(line, ts) for line, ts in stamped if needle in line]
         if not matched:
             continue
-        count = len(matched)
+        total = len(matched)
+        recent = [(line, ts) for line, ts in matched if ts is None or ts >= cutoff]
+        count = len(recent)
+        code = f"log_{needle.split()[0].lower().strip('(')}"
+
+        if not count:
+            # 窗口外历史命中：降为提示，只留计数与最近一次时间
+            if needle.startswith("Traceback") and total < LOG_TRACEBACK_HINT:
+                continue  # 少量历史堆栈仍属正常业务异常，不单列
+            latest = max((ts for _, ts in matched if ts is not None), default=None)
+            ordered = sorted((p for p in matched if p[1] is not None),
+                             key=lambda p: p[1], reverse=True)
+            findings.append(_finding(
+                code=code, severity=HINT,
+                title=f"{title}（近 {window_text}无新增）",
+                detail=f"日志尾部（{LOG_TAIL_BYTES // 1024}KB × 2 文件）共命中 "
+                       f"{total} 次，最近一次 "
+                       f"{latest.strftime('%Y-%m-%d %H:%M:%S') if latest else '未知'}"
+                       f"，均超出近 {window_text}窗口；保留计数、不删日志。",
+                subject=needle, count=total,
+                samples=truncate((line.strip()[:180] for line, _ in ordered),
+                                 limit=5),
+            ))
+            continue
+
         if needle.startswith("Traceback") and count < LOG_TRACEBACK_HINT:
             continue  # 少量堆栈属正常业务异常
         if needle.startswith("Traceback") and count >= LOG_TRACEBACK_HINT * 5:
             severity = RISK
+        detail = (f"日志尾部（{LOG_TAIL_BYTES // 1024}KB × 2 文件）近 {window_text}"
+                  f"内命中 {count} 次")
+        detail += f"（共 {total} 次）。" if total > count else "。"
         findings.append(_finding(
-            code=f"log_{needle.split()[0].lower().strip('(')}",
-            severity=severity, title=title,
-            detail=f"日志尾部（{LOG_TAIL_BYTES // 1024}KB × 2 文件）命中 {count} 次。",
+            code=code, severity=severity, title=title, detail=detail,
             subject=needle, count=count,
-            samples=truncate((line.strip()[:180] for line in matched), limit=5),
+            samples=truncate((line.strip()[:180] for line, _ in recent), limit=5),
         ))
     return findings
 
