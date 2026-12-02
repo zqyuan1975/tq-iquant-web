@@ -69,11 +69,11 @@ const RULES = [
     ],
   },
   {
-    title: '弹窗三态：未就绪 / 空壳 / 正常',
+    title: '弹窗三态：窗口不存在 / 空壳 / 就绪',
     lines: [
-      '窗口未就绪（进程在、交易信号窗口还没打开）→ 不推送，命令单保持「已批准」并回报原因，避免留下看不见的待发送行。',
-      '窗口是空壳（找不到「交易信号」列表）→ 拒绝推送并写审计，不猜测坐标。',
-      '正常 → 填单后停在「待发送」，等人点『发送』（默认不自动点）；推送后等窗口超时或点不到，记一条失败审计，命令单仍待发送，14:50 撤掉残留行。',
+      '窗口不存在（客户端刚重启、还没打开「交易信号」）→ 允许推送，由本次下单触发创建窗口，再等窗口与 CEF 渲染就绪；等待超时不猜坐标，命令单保持「已批准」并回报原因。',
+      '窗口是空壳（找不到「交易信号」列表或没有 CEF 渲染）→ 拒绝推送并写审计，不猜测坐标。',
+      '窗口就绪 → 填单后停在「待发送」，等人点『发送』（默认不自动点）；推送后等窗口超时或点不到，记一条失败审计，14:50 撤掉未发送的残留行。',
     ],
   },
   {
@@ -177,7 +177,7 @@ const funnel = computed(() => {
     { label: '风险剔除后', value: c.after_risk, hint: '妖股 / 暴雷' },
     { label: '有日 K', value: c.available, hint: '能算缠论结构' },
     { label: '缠论买点', value: c.buy, hint: '一买 / 二买 / 类二买' },
-    { label: '三步法出池', value: c.candidates, hint: '威科夫≥2 且均线≥5' },
+    { label: '三步法出池', value: c.candidates, hint: '威科夫≥2 · 均线≥5 · 六道入场闸' },
   ]
 })
 
@@ -452,6 +452,15 @@ async function runAuto() {
               </div>
 
               <div v-if="pool.note" class="drill-callout">{{ pool.note }}</div>
+              <div v-if="pool.notes?.length" class="drill-callout drill-callout-warn">
+                <b>数据缺口与口径提示：</b>
+                <ul class="drill-notes">
+                  <li v-for="(n, i) in pool.notes" :key="i">{{ n }}</li>
+                </ul>
+                <p class="drill-notes-foot">
+                  30 分钟缺根 / 池内未覆盖的票在 14:30 会标 stale（缺根≠无信号），修好前不建单。
+                </p>
+              </div>
 
               <h4 class="drill-subtitle">链路每一段做了什么</h4>
               <div class="drill-stage-list">
@@ -484,7 +493,11 @@ async function runAuto() {
                     <b>三步法剔除</b>
                     <span class="badge badge-gray">{{ fmtInt(excluded?.counts.gate_failed) }} 只</span>
                   </div>
-                  <p class="drill-card-hint">买点成立，但威科夫或均线不达标；宁缺毋滥。</p>
+                  <p class="drill-card-hint">
+                    买点成立，但未过三步法闸：威科夫≥2、均线≥5，以及六道入场闸
+                    （周线↑ / 成交额&gt;0.8 亿 / 结构目标 R / 市场宽度 / 成长股禁买线 / 同板块≤2）；
+                    具体原因以表格逐票为准。
+                  </p>
                   <div v-if="excluded?.gate.length" class="table-wrap">
                     <table>
                       <thead><tr><th>代码</th><th>名称</th><th>原因</th></tr></thead>
@@ -563,7 +576,7 @@ async function runAuto() {
             <div class="drill-section-head">
               <div>
                 <h3>第二步：次日 8 根 30 分钟 bar 逐根判定</h3>
-                <p v-if="isAnyBar">10:00–14:30 任一根成立即算确认（首个成立根决定下单时点）；15:00 只留档，不能拿来交易。</p>
+                <p v-if="isAnyBar">10:00–14:30 任一根成立即算确认（首根只留档；成交仍在 14:31–14:50）；15:00 只留档，不能拿来交易。</p>
                 <p v-else>只有 14:30 这根是最终建单依据；15:00 只留档，不能拿来交易。</p>
               </div>
               <div class="drill-seg">
@@ -854,7 +867,9 @@ async function runAuto() {
                   <b>两条路的区别：</b>{{ data.routing.difference }}
                 </div>
                 <div class="drill-callout">
-                  <b>时间窗口：</b>{{ data.routing.window }}。14:50 仍未成交就撤单，不留次日。
+                  <b>时间窗口：</b>{{ data.routing.window }}。
+                  14:50 起：草稿 / 已批准单作废，待发送残留行撤掉；
+                  已报在途只停止追价，15:00 后冻结为「窗口外待次日处理」，不等同于撤单。
                 </div>
 
                 <div v-if="routeMode === 'manual'" class="drill-action-row">
@@ -899,10 +914,11 @@ async function runAuto() {
 
             <div class="drill-callout">
               <b>弹窗三种情况分别怎么处理：</b>
-              窗口未就绪（进程在、交易信号窗口没打开）→ 不推送，命令单保持「已批准」并回报原因；
-              窗口是空壳（找不到「交易信号」列表）→ 拒绝推送并写审计，不猜坐标；
-              正常 → 填单后停在「待发送」，等人点『发送』（默认不自动点）。
-              推送后等窗口超时或点不到 → 记一条失败审计，命令单仍为「待发送」，14:50 撤掉残留行。
+              窗口不存在（客户端刚重启、还没打开「交易信号」）→ 允许推送，由本次下单触发创建窗口，
+              再等窗口与 CEF 渲染就绪；等待超时不猜坐标，命令单保持「已批准」并回报原因；
+              窗口是空壳（找不到「交易信号」列表或没有 CEF 渲染）→ 拒绝推送并写审计，不猜坐标；
+              窗口就绪 → 填单后停在「待发送」，等人点『发送』（默认不自动点）。
+              推送后等窗口超时或点不到 → 记一条失败审计；已填单的仍为「待发送」，14:50 撤掉未发送的残留行。
             </div>
 
             <div class="drill-log">
@@ -1075,6 +1091,9 @@ async function runAuto() {
 .drill-card-hint { margin: 4px 0 8px; font-size: 11px; color: var(--ink-soft); line-height: 1.5; }
 .drill-rule-list { margin: 4px 0 0; padding-left: 16px; font-size: 12px; line-height: 1.65; color: var(--ink-soft); }
 .drill-rule-list li { margin: 2px 0; }
+.drill-notes { margin: 4px 0 0; padding-left: 16px; font-size: 11.5px; line-height: 1.6; }
+.drill-notes li { margin: 2px 0; }
+.drill-notes-foot { margin: 6px 0 0; color: var(--warn); }
 .drill-reason { max-width: 360px; font-size: 11px; color: var(--ink-soft); line-height: 1.5; }
 .drill-footnote { margin: 8px 0 0; font-size: 11px; color: var(--ink-soft); line-height: 1.6; }
 .drill-seg { display: inline-flex; border: 1px solid var(--line); border-radius: var(--radius); overflow: hidden; }
