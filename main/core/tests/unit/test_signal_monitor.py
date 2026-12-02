@@ -201,7 +201,8 @@ def test_retry_blocked_pushes_after_window():
     """15:10 后补推：同一行原地变 sent，不新建行、不改 bar_time。"""
     Session, _ = _factory()
     _seed(Session)
-    mon = SignalMonitor(1, Session, FakeBlockedAlert(), lambda t, p: None, "alert")
+    mon = SignalMonitor(1, Session, FakeBlockedAlert(), lambda t, p: None, "alert",
+                        clock=lambda: datetime(2026, 10, 26, 15, 5))
     ctx = _ctx()
     t1 = datetime(2026, 10, 26, 15, 5)
     cache = {(1, "000001.SZ", t1): [{"name": "buy", "value": 1}]}
@@ -227,7 +228,8 @@ def test_retry_blocked_stays_pending_when_still_in_window():
     """仍在保护窗（通道仍拒）时保持暂缓，下轮再试，不误判失败。"""
     Session, _ = _factory()
     _seed(Session)
-    mon = SignalMonitor(1, Session, FakeBlockedAlert(), lambda t, p: None, "alert")
+    mon = SignalMonitor(1, Session, FakeBlockedAlert(), lambda t, p: None, "alert",
+                        clock=lambda: datetime(2026, 10, 26, 15, 7))
     ctx = _ctx()
     t1 = datetime(2026, 10, 26, 15, 5)
     cache = {(1, "000001.SZ", t1): [{"name": "buy", "value": 1}]}
@@ -267,6 +269,59 @@ def test_retry_blocked_includes_legacy_failed_rows_same_day():
     row = db.query(LiveSignal).one()
     assert row.status == "alerted" and row.alert_status == "sent"
     assert row.alert_error is None
+    db.close()
+
+
+def test_retry_blocked_ignores_cross_day_blocked_window():
+    """跨日的 blocked_window 行不补推（次日重启不会把昨天的暂缓信号再推一遍）。
+
+    暂缓态不写 alerted_at（未发出），所以「限当日」只能按信号 bar 所属交易日
+    判定；旧实现只对 legacy failed 限当日，blocked_window 分支没有日期条件，
+    进程在保护窗内退出、次日重启会重推过期信号。
+    """
+    Session, _ = _factory()
+    _seed(Session)
+    db = Session()
+    db.add(LiveSignal(
+        live_session_id=1, portfolio_strategy_id=1, strategy_id=1,
+        stock_code="000001.SZ", period="1d",
+        bar_time=datetime(2026, 10, 24, 0, 0), formula_name="momentum",
+        signal_name="buy", signal_type="OPEN", trigger_value=1,
+        execution_mode="alert", status="blocked_window",
+        alert_status="blocked_window",
+        alert_error="保护窗暂缓（15:10 后自动补推）：实盘收盘保护窗口",
+    ))
+    db.commit()
+    ok = FakeAlert()
+    mon = SignalMonitor(1, Session, ok, lambda t, p: None, "alert",
+                        clock=lambda: datetime(2026, 10, 26, 15, 12))
+    assert mon.retry_blocked()["pending"] == 0
+    assert ok.items == []
+    db.expire_all()
+    assert db.query(LiveSignal).one().status == "blocked_window"
+    db.close()
+
+
+def test_retry_blocked_keeps_same_day_blocked_window():
+    """当日（bar_time=今日零点）的暂缓行仍要补推——日期筛选不能把它排除。"""
+    Session, _ = _factory()
+    _seed(Session)
+    db = Session()
+    db.add(LiveSignal(
+        live_session_id=1, portfolio_strategy_id=1, strategy_id=1,
+        stock_code="000001.SZ", period="1d",
+        bar_time=datetime(2026, 10, 26, 0, 0), formula_name="momentum",
+        signal_name="buy", signal_type="OPEN", trigger_value=1,
+        execution_mode="alert", status="blocked_window",
+        alert_status="blocked_window",
+        alert_error="保护窗暂缓（15:10 后自动补推）：实盘收盘保护窗口",
+    ))
+    db.commit()
+    ok = FakeAlert()
+    mon = SignalMonitor(1, Session, ok, lambda t, p: None, "alert",
+                        clock=lambda: datetime(2026, 10, 26, 15, 12))
+    assert mon.retry_blocked()["sent"] == 1
+    assert len(ok.items) == 1
     db.close()
 
 

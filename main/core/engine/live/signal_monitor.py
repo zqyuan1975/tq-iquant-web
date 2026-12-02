@@ -236,12 +236,18 @@ class SignalMonitor:
     def retry_blocked(self, limit: int = 200) -> Dict[str, int]:
         """补推保护窗暂缓的信号（15:10 后由引擎 tick 调用；可重复调用）。
 
-        口径覆盖两类行：
-        * 新版本 ``status=blocked_window``；
+        口径覆盖两类行，**两者都限当日**（``bar_time`` 不早于今天零点）：
+        * 新版本 ``status=blocked_window``。暂缓态**不写** ``alerted_at``（未发出），
+          所以不能按 ``alerted_at`` 限当日，必须按信号 bar 所属交易日筛——否则
+          进程在 15:05 保护窗内退出、次日重启后，昨天的暂缓信号会被当成今天的
+          补推，把过期信号重新推进通达信「交易信号」窗口；
         * 旧版本把同一保护窗拒绝落成 ``status=failed``（错误文案含保护窗特征），
-          **限当日**（``alerted_at`` 不早于今天零点）——只补当天的暂缓，绝不把
+          限当日（``alerted_at`` 不早于今天零点）——只补当天的暂缓，绝不把
           往日过期信号在次日重发。跨日的旧 failed 行保持原样，仅在展示层按
           「保护窗暂缓（旧版记录）」灰字呈现（见 ``order_status.signal_status_note``）。
+
+        日线信号的 ``bar_time`` 是当日 00:00（等于 ``day_start``），``>=`` 不会把
+        当日 15:05 的日线暂缓行排除在外。
 
         返回 ``{"pending": n, "sent": n, "blocked": n, "failed": n}``；仍被闸
         拒绝时保持暂缓状态下一轮再试，绝不清空队列。DB 行已是权威足迹——
@@ -261,7 +267,8 @@ class SignalMonitor:
                 .filter(
                     LiveSignal.live_session_id == self.session_id,
                     or_(
-                        LiveSignal.status == BLOCKED_STATUS,
+                        and_(LiveSignal.status == BLOCKED_STATUS,
+                             LiveSignal.bar_time >= day_start),
                         and_(LiveSignal.status == "failed",
                              LiveSignal.alerted_at >= day_start,
                              or_(*legacy_text_filters)),
