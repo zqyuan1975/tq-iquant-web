@@ -9,6 +9,7 @@ import hashlib
 import bisect
 import json
 import logging
+import math
 import os
 import subprocess
 import threading
@@ -36,6 +37,27 @@ _SIGNALS_KEY_LOCKS: Dict[str, threading.Lock] = {}
 _SIGNALS_MEM_LOCK = threading.Lock()
 
 
+def sanitize_json_floats(value: Any) -> Any:
+    """递归把非有限浮点（NaN/±Inf）净化为 None。
+
+    NaN 不是合法 JSON：一旦进入响应，FastAPI/Starlette 序列化会直接抛
+    ``ValueError: Out of range float values are not JSON compliant``，整页 500
+    （2026-12-02：chg_60_pct 因日线缓存 close=NaN）。子进程输出、缓存读写与
+    响应返回前都做一次，任何一层漏掉都不会再打穿接口。
+    """
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, float):
+        return value if math.isfinite(value) else None
+    if isinstance(value, dict):
+        return {k: sanitize_json_floats(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [sanitize_json_floats(v) for v in value]
+    return value
+
+
 def _signals_cache_dir() -> Path:
     try:
         from core.config import app_root
@@ -61,12 +83,12 @@ def _cache_data_signature() -> str:
 
 
 def _signals_cache_key(asof: str, codes: List[str]) -> str:
-    """信号缓存键。``v3`` 版本前缀（2026-12-02）：口径档位进入 key，切档后
-    不再命中旧档结论；同时让旧 payload 自然失效（行内新增档位字段）。"""
+    """信号缓存键。``v4`` 版本前缀（2026-12-02）：v3 及更早的 payload 可能含
+    NaN（chg_60_pct 等），升版本让旧缓存自然失效，无需手工删用户数据。"""
     from . import chan_entry_profile as entry_profile
     digest = hashlib.sha1(",".join(sorted(codes)).encode("utf-8")).hexdigest()[:16]
     tag = entry_profile.cache_tag().replace(":", "")
-    return f"v3_{asof}_{digest}_{tag}"
+    return f"v4_{asof}_{digest}_{tag}"
 
 
 def _read_signals_cache(key: str, signature: str) -> Optional[Dict[str, Any]]:
@@ -74,7 +96,7 @@ def _read_signals_cache(key: str, signature: str) -> Optional[Dict[str, Any]]:
     hit = _SIGNALS_MEM.get(key)
     if (hit and hit.get("signature") == signature
             and now - float(hit.get("built_at") or 0) < _SIGNALS_CACHE_TTL):
-        return dict(hit.get("payload") or {})
+        return sanitize_json_floats(dict(hit.get("payload") or {}))
     path = _signals_cache_dir() / f"{key}.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -83,21 +105,23 @@ def _read_signals_cache(key: str, signature: str) -> Optional[Dict[str, Any]]:
     built_at = float(data.get("built_at") or 0)
     if data.get("signature") != signature or now - built_at >= _SIGNALS_CACHE_TTL:
         return None
-    payload = data.get("payload") or {}
+    payload = sanitize_json_floats(data.get("payload") or {})
     _SIGNALS_MEM[key] = {"built_at": built_at, "signature": signature, "payload": payload}
     return dict(payload)
 
 
 def _write_signals_cache(key: str, signature: str, payload: Dict[str, Any]) -> None:
     built_at = time.time()
-    _SIGNALS_MEM[key] = {"built_at": built_at, "signature": signature, "payload": payload}
+    clean = sanitize_json_floats(payload)
+    _SIGNALS_MEM[key] = {"built_at": built_at, "signature": signature, "payload": clean}
     try:
         directory = _signals_cache_dir()
         directory.mkdir(parents=True, exist_ok=True)
         path = directory / f"{key}.json"
         tmp = path.with_suffix(path.suffix + ".tmp")
         tmp.write_text(json.dumps({"signature": signature, "built_at": built_at,
-                                   "payload": payload}, ensure_ascii=False),
+                                   "payload": clean}, ensure_ascii=False,
+                                  allow_nan=False),
                        encoding="utf-8")
         os.replace(tmp, path)
         cutoff = built_at - 2 * 86400
@@ -1228,7 +1252,7 @@ def get_signals(day: str, codes: Optional[List[str]] = None) -> Dict[str, Any]:
         have = {str(r.get("code") or "") for r in (hit.get("rows") or [])}
         missing = [c for c in selected if c not in have]
         hit["excluded_no_bar"] = {"count": len(missing), "codes": missing}
-        return hit
+        return sanitize_json_floats(hit)
 
     with _SIGNALS_MEM_LOCK:
         lock = _SIGNALS_KEY_LOCKS.setdefault(key, threading.Lock())
@@ -1253,7 +1277,8 @@ def get_signals(day: str, codes: Optional[List[str]] = None) -> Dict[str, Any]:
     payload["excluded_no_bar"] = {"count": len(missing), "codes": missing}
     payload["cached"] = not computed
     payload["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
-    return payload
+    # 响应序列化前最后一道净化：任何来源（缓存/子进程/后续拼装）的 NaN 都变 null。
+    return sanitize_json_floats(payload)
 
 
 def get_discipline() -> Dict[str, Any]:

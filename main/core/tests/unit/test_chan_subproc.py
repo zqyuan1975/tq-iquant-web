@@ -12,7 +12,9 @@
 from __future__ import annotations
 
 import importlib.util
+import os
 import sys
+import threading
 
 import pytest
 
@@ -90,6 +92,27 @@ def test_bootstrap_script_is_reused():
     from core.chan import subproc
 
     assert subproc.bootstrap_script() == subproc.bootstrap_script()
+
+
+def test_bootstrap_script_created_once_under_concurrency(monkeypatch):
+    """并发调用只生成一个引导脚本（曾出现 1ms 内落两个 chan_vendor_boot_*.py）。"""
+    from core.chan import subproc
+
+    monkeypatch.setattr(subproc, "_BOOTSTRAP_PATH", None)
+    results = []
+
+    def worker():
+        results.append(subproc.bootstrap_script())
+
+    threads = [threading.Thread(target=worker) for _ in range(8)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+
+    assert len(results) == 8
+    assert len(set(results)) == 1
+    assert os.path.isfile(results[0])
 
 
 def _load_bootstrap():
@@ -186,3 +209,81 @@ def test_looks_like_python_argv():
     assert not desktop._looks_like_python_argv(["--no-open"])
     assert not desktop._looks_like_python_argv(["--serve", "--port", "8899"])
     assert not desktop._looks_like_python_argv([])
+
+
+# ---------------- vendor 子进程：内存/OpenBLAS 失败重试与留痕（2026-12-02） ----------------
+
+class _FakeProc:
+    def __init__(self, returncode, stderr=""):
+        self.returncode = returncode
+        self.stdout = ""
+        self.stderr = stderr
+
+
+def test_subprocess_env_pins_blas_threads():
+    from core.chan import chan_engine_runner as runner
+
+    for key in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS",
+                "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+        assert runner.SUBPROCESS_ENV[key] == "1"
+
+
+def test_run_vendor_retries_commit_limit_and_logs(monkeypatch, caplog):
+    from core.chan import chan_engine_runner as runner
+
+    seq = [_FakeProc(3221225773, "OpenBLAS: memory allocation failed"),
+           _FakeProc(0)]
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return seq.pop(0)
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    monkeypatch.setattr(runner, "_available_memory_bytes", lambda: 4 * 1024 ** 3)
+    monkeypatch.setattr(runner.time, "sleep", lambda _s: None)
+
+    with caplog.at_level("WARNING", logger="core.chan.engine_runner"):
+        runner._run_vendor("信号计算", "print('x')", ["root", "inp"],
+                           os.getcwd(), timeout=10)
+
+    assert len(calls) == 2, "可重试失败应重试一次后成功"
+    warnings = [r.message for r in caplog.records if r.levelname == "WARNING"]
+    assert any("信号计算" in m and "3221225773" in m for m in warnings)
+    # 日志必须带命令前 4 段，便于定位是哪一类子进程
+    assert any("命令前 4 段" in m for m in warnings)
+
+
+def test_run_vendor_retry_stops_when_memory_low(monkeypatch):
+    from core.chan import chan_engine_runner as runner
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return _FakeProc(-1073741523)
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+    monkeypatch.setattr(runner, "_available_memory_bytes", lambda: 10 * 1024 ** 2)
+
+    with pytest.raises(RuntimeError):
+        runner._run_vendor("信号计算", "print('x')", ["root", "inp"],
+                           os.getcwd(), timeout=10)
+    assert len(calls) == 1, "可用内存不足时不应继续重试"
+
+
+def test_run_vendor_non_retryable_failure_raises_immediately(monkeypatch):
+    from core.chan import chan_engine_runner as runner
+
+    calls = []
+
+    def fake_run(cmd, **kwargs):
+        calls.append(list(cmd))
+        return _FakeProc(2, "ModuleNotFoundError: no module named core")
+
+    monkeypatch.setattr(runner.subprocess, "run", fake_run)
+
+    with pytest.raises(RuntimeError):
+        runner._run_vendor("信号计算", "print('x')", ["root", "inp"],
+                           os.getcwd(), timeout=10)
+    assert len(calls) == 1

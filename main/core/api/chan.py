@@ -219,7 +219,9 @@ def review_rebuild(payload: Dict[str, Any] = Body(...)):
 @_vendor_guarded
 def signals(date: str = Query(...), codes: Optional[str] = Query(default=None)):
     code_list = [c.strip() for c in codes.split(",") if c.strip()] if codes else None
-    return ok(review.get_signals(date, code_list))
+    from core.chan.chan_review_service import sanitize_json_floats
+    # 响应序列化前再净化一次：NaN 不是合法 JSON，漏出去就是整页 500。
+    return ok(sanitize_json_floats(review.get_signals(date, code_list)))
 
 
 @router.get("/discipline")

@@ -89,6 +89,70 @@ def test_get_signals_empty_pool_short_circuits(monkeypatch):
     assert out["rows"] == [] and out["cached"] is False and called["n"] == 0
 
 
+def test_nan_rows_sanitized_on_write_and_cache_hit(monkeypatch, tmp_path):
+    """2026-12-02：chg_60_pct=NaN 让整个 /api/chan/signals 序列化 500。
+
+    子进程输出、缓存落盘与缓存命中都必须把 NaN/Inf 净化为 null。
+    """
+    from core.chan import chan_review_service as review
+    from core.chan import chan_engine_runner
+
+    def _run(codes, asof):
+        return {"rows": [{
+            "code": codes[0], "close": float("inf"),
+            "chg_60_pct": float("nan"),
+            "ma20_bias_pct": float("-inf"),
+            "entry_gates": {"week": {"ok": True, "score": float("nan")}},
+        }]}
+
+    monkeypatch.setattr(chan_engine_runner, "run_signals", _run)
+    monkeypatch.setattr(review, "coverage", lambda: {})
+    monkeypatch.setattr(review, "_signals_cache_dir", lambda: Path(tmp_path))
+    monkeypatch.setattr(review, "_cache_data_signature", lambda: "sig-nan")
+
+    first = review.get_signals("20261202", codes=["301660"])
+    row = first["rows"][0]
+    assert first["cached"] is False
+    assert row["close"] is None and row["chg_60_pct"] is None
+    assert row["ma20_bias_pct"] is None
+    assert row["entry_gates"]["week"]["score"] is None
+
+    # 落盘文件必须是合法 JSON：不能出现 NaN/Infinity 字面量
+    files = list(Path(tmp_path).glob("v4_*.json"))
+    assert files, "缓存 key 应升到 v4（旧 v3 的 NaN 缓存自然失效）"
+    text = files[0].read_text(encoding="utf-8")
+    assert "NaN" not in text and "Infinity" not in text
+
+    # 缓存命中路径同样净化（内存缓存返回的 payload 也不能带 NaN）
+    second = review.get_signals("20261202", codes=["301660"])
+    assert second["cached"] is True
+    assert second["rows"][0]["chg_60_pct"] is None
+    assert second["rows"][0]["entry_gates"]["week"]["score"] is None
+
+
+def test_signal_runner_chg_60_pct_requires_finite_positive_closes():
+    """子进程侧 60 日涨幅保护：前 61 根收盘须全部有限且为正，否则留空。"""
+    import math
+    import numbers
+
+    from core.chan import chan_engine_runner as runner
+
+    src = runner._SIGNAL_RUNNER
+    block = src[src.index("def _clean(value):"):src.index("from data.tdx_client import")]
+    ns = {"math": math, "numbers": numbers}
+    exec(block, ns)  # noqa: S102 — 直接校验随子进程下发的真实代码块
+    chg = ns["_chg_60_pct"]
+    clean = ns["_clean"]
+
+    assert chg([10.0] * 60 + [12.0]) == 20.0
+    assert chg([10.0] * 60) is None                 # 不足 61 根
+    assert chg([float("nan")] + [10.0] * 60) is None
+    assert chg([float("inf")] + [10.0] * 60) is None
+    assert chg([0.0] + [10.0] * 60) is None         # 非正数
+    assert clean({"a": float("nan"), "b": [float("inf"), 1]}) == {
+        "a": None, "b": [None, 1]}
+
+
 def test_sheet_events_is_bounded_async_heartbeat():
     from core.api import chan
 

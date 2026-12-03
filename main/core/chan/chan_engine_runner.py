@@ -10,9 +10,11 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import subprocess
 import tempfile
+import time
 from datetime import datetime
 from pathlib import Path
 from typing import Any, Dict, List, Optional
@@ -20,14 +22,83 @@ from typing import Any, Dict, List, Optional
 from .adapter import vendor_path
 from .subproc import failure_message, inline_script, vendor_command
 
+logger = logging.getLogger("core.chan.engine_runner")
+
 # Windows 控制台默认 GBK，vendored CLI（main.py / cache_guard.py）会打印 emoji
 # 与中文——子进程不强制 UTF-8 就会在任何判据运行前死于 UnicodeEncodeError
 #（2026-11-27 实证：reconcile 在首个 print 即崩）。所有 chan 子进程统一用此环境。
+# 线程数必须钉死为 1：OpenBLAS/OpenMP 默认按 CPU 核数开线程，多个 vendored
+# 子进程并发时提交内存陡增，Windows 会以 0xC000012D（STATUS_COMMITMENT_LIMIT）
+# 直接退出（2026-12-02 实机：错误信息里带 OpenBLAS 内存分配失败）。
 SUBPROCESS_ENV = {
     **os.environ,
     "PYTHONIOENCODING": "utf-8",
     "PYTHONUTF8": "1",
+    "OPENBLAS_NUM_THREADS": "1",
+    "OMP_NUM_THREADS": "1",
+    "MKL_NUM_THREADS": "1",
+    "NUMEXPR_NUM_THREADS": "1",
 }
+
+#: 0xC000012D（STATUS_COMMITMENT_LIMIT）在 Windows 上可能以无符号/有符号两种形式出现
+_RETRYABLE_EXIT_CODES = {3221225773, -1073741523}
+_VENDOR_MAX_RETRIES = 2                 # 有上限：最多重试 2 次
+_VENDOR_RETRY_BACKOFF_S = 0.5           # 短退避：0.5s、1.0s
+_VENDOR_RETRY_MIN_MEMORY = 256 * 1024 * 1024
+
+
+def _available_memory_bytes() -> Optional[int]:
+    """当前可用内存（字节）：取物理内存与提交余量的较小者；读不到返回 None。"""
+    try:
+        if os.name == "nt":
+            import ctypes
+
+            class _MemoryStatusEx(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+
+            status = _MemoryStatusEx()
+            status.dwLength = ctypes.sizeof(status)
+            if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+                return None
+            values = [int(status.ullAvailPhys), int(status.ullAvailPageFile)]
+            values = [v for v in values if v > 0]
+            return min(values) if values else None
+        return int(os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"))
+    except Exception:  # noqa: BLE001 — 读不到内存不影响原有失败路径
+        return None
+
+
+def _is_openblas_oom(proc) -> bool:
+    """子进程输出是否指向 OpenBLAS/系统内存分配失败。"""
+    text = f"{getattr(proc, 'stderr', '')}\n{getattr(proc, 'stdout', '')}".lower()
+    if "openblas" in text:
+        return any(k in text for k in ("memory", "alloc", "out of memory"))
+    return any(k in text for k in ("memory allocation failed", "out of memory",
+                                   "unable to allocate", "cannot allocate memory"))
+
+
+def _is_retryable_failure(proc) -> bool:
+    return (getattr(proc, "returncode", None) in _RETRYABLE_EXIT_CODES
+            or _is_openblas_oom(proc))
+
+
+def _log_vendor_failure(label: str, proc, cmd: Optional[List[str]]) -> None:
+    """失败留痕：label + 退出码 + 命令前 4 段（不带完整临时路径/长参数）。"""
+    logger.warning(
+        "vendored %s 失败：退出码=%s，命令前 4 段=%s",
+        label, getattr(proc, "returncode", "?"),
+        " ".join(str(c) for c in (cmd or [])[:4]) or "（无）",
+    )
 
 
 def _run_vendor(label: str, code: str, argv: List[str], cwd: str,
@@ -39,23 +110,77 @@ def _run_vendor(label: str, code: str, argv: List[str], cwd: str,
     我们的 Python 代码之前就拦下 ``-c`` 并 exit 2（``--py-subproc`` 没机会执行）。
     因此内联代码必须先落成临时 ``.py`` 文件，再以脚本路径 + argv 传入；参数语义
     不变（脚本内仍按 ``sys.argv[1:]`` 取值）。
+
+    可重试失败（0xC000012D / OpenBLAS 内存分配失败）做有上限的短退避重试，
+    重试前先看可用内存，避免在内存已经耗尽时把失败拖成更长的页面等待。
     """
     with inline_script(code) as script:
         cmd = vendor_command(cwd, script, argv)
-        proc = subprocess.run(
-            cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout,
-            env=SUBPROCESS_ENV, encoding="utf-8", errors="replace",
-        )
-    if proc.returncode != 0:
-        raise RuntimeError(failure_message(label, proc, cmd))
+        attempt = 0
+        while True:
+            proc = subprocess.run(
+                cmd, cwd=cwd, capture_output=True, text=True, timeout=timeout,
+                env=SUBPROCESS_ENV, encoding="utf-8", errors="replace",
+            )
+            if proc.returncode == 0:
+                return
+            _log_vendor_failure(label, proc, cmd)
+            if not _is_retryable_failure(proc) or attempt >= _VENDOR_MAX_RETRIES:
+                raise RuntimeError(failure_message(label, proc, cmd))
+            available = _available_memory_bytes()
+            if available is not None and available < _VENDOR_RETRY_MIN_MEMORY:
+                logger.warning(
+                    "vendored %s 失败可重试，但可用内存仅 %.0f MB（阈值 %.0f MB），"
+                    "不再重试", label, available / 1024 / 1024,
+                    _VENDOR_RETRY_MIN_MEMORY / 1024 / 1024)
+                raise RuntimeError(failure_message(label, proc, cmd))
+            attempt += 1
+            delay = _VENDOR_RETRY_BACKOFF_S * attempt
+            logger.warning("vendored %s 可重试失败，%.1fs 后进行第 %s/%s 次重试",
+                           label, delay, attempt, _VENDOR_MAX_RETRIES)
+            time.sleep(delay)
 
 _SIGNAL_RUNNER = """\
-import json, os, sys
+import json, math, numbers, os, sys
 root = sys.argv[1]
 inp = sys.argv[2]
 os.chdir(root)
 sys.path.insert(0, root)
 cfg = json.load(open(inp, encoding="utf-8"))
+
+
+def _clean(value):
+    \"\"\"递归把非有限浮点（NaN/±Inf）净化为 None：NaN 进 JSON 会让 FastAPI
+    序列化整页 500（2026-12-02：chg_60_pct 因日线缓存 close=NaN 变成 NaN）。\"\"\"
+    if isinstance(value, dict):
+        return {k: _clean(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_clean(v) for v in value]
+    if isinstance(value, bool) or value is None:
+        return value
+    if isinstance(value, int):
+        return value
+    if isinstance(value, numbers.Real):
+        try:
+            num = float(value)
+        except (TypeError, ValueError, OverflowError):
+            return None
+        return num if math.isfinite(num) else None
+    return value
+
+
+def _chg_60_pct(closes):
+    \"\"\"60 日涨幅：前 61 根收盘必须全部是有限正数，否则留空（不输出 NaN）。\"\"\"
+    if len(closes) < 61:
+        return None
+    try:
+        window = [float(v) for v in closes[-61:]]
+    except (TypeError, ValueError):
+        return None
+    if not all(math.isfinite(v) and v > 0 for v in window):
+        return None
+    return round((window[-1] / window[0] - 1) * 100, 2)
+
 
 from data.tdx_client import (set_asof_date, load_kline_cache, market_name_of,
                              ensure_week_from_day)
@@ -168,7 +293,7 @@ for code in cfg["codes"]:
                     if _lo > 0:
                         amp20 = round((float(_h.tail(20).max()) - _lo) / _lo * 100, 2)
                 if len(_c) >= 61:
-                    chg60 = round((float(_c.iloc[-1]) / float(_c.iloc[-61]) - 1) * 100, 2)
+                    chg60 = _chg_60_pct(_c.tail(61).tolist())
                 if len(_c) >= 20:
                     _ma20 = float(_c.tail(20).mean())
                     if _ma20 > 0:
@@ -225,8 +350,10 @@ for code in cfg["codes"]:
     except Exception:
         continue
 set_asof_date(None)
+# 输出前统一净化：NaN/Inf 一律变 null，且禁用 allow_nan，保证落盘 JSON 合法。
+rows = [_clean(r) for r in rows]
 json.dump({"rows": rows}, open(cfg["out"], "w", encoding="utf-8"),
-          ensure_ascii=False, default=str)
+          ensure_ascii=False, default=str, allow_nan=False)
 """
 
 

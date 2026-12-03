@@ -36,6 +36,7 @@ import contextlib
 import os
 import sys
 import tempfile
+import threading
 from typing import Iterator, Optional, Sequence
 
 from core.config import is_frozen_app
@@ -135,26 +136,32 @@ if __name__ == "__main__":
 '''
 
 _BOOTSTRAP_PATH: Optional[str] = None
+_BOOTSTRAP_LOCK = threading.Lock()
 
 
 def bootstrap_script() -> str:
-    """封装态引导脚本的落盘路径（进程内复用一份，退出时删除）。"""
+    """封装态引导脚本的落盘路径（进程内复用一份，退出时删除）。
+
+    创建过程加锁：并发调用曾出现同一瞬间生成两个
+    ``chan_vendor_boot_*.py``（随后一个被 atexit 删掉、另一个残留在 %TEMP%）。
+    """
     global _BOOTSTRAP_PATH
-    if _BOOTSTRAP_PATH and os.path.isfile(_BOOTSTRAP_PATH):
-        return _BOOTSTRAP_PATH
-    fd, path = tempfile.mkstemp(prefix="chan_vendor_boot_", suffix=".py", text=True)
-    with os.fdopen(fd, "w", encoding="utf-8") as fh:
-        fh.write(_BOOTSTRAP_CODE)
+    with _BOOTSTRAP_LOCK:
+        if _BOOTSTRAP_PATH and os.path.isfile(_BOOTSTRAP_PATH):
+            return _BOOTSTRAP_PATH
+        fd, path = tempfile.mkstemp(prefix="chan_vendor_boot_", suffix=".py", text=True)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(_BOOTSTRAP_CODE)
 
-    def _cleanup() -> None:
-        try:
-            os.unlink(path)
-        except OSError:
-            pass
+        def _cleanup() -> None:
+            try:
+                os.unlink(path)
+            except OSError:
+                pass
 
-    atexit.register(_cleanup)
-    _BOOTSTRAP_PATH = path
-    return path
+        atexit.register(_cleanup)
+        _BOOTSTRAP_PATH = path
+        return path
 
 
 def vendor_command(root: str, target: str, args: Sequence[str] = ()) -> list:

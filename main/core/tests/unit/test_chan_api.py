@@ -234,6 +234,27 @@ def test_signals_endpoint_no_core_package_collision():
     assert len(row_codes) + len(miss) == len(expected), "池 - 无当日K线票 = 返回行数"
 
 
+def test_signals_endpoint_sanitizes_nan(monkeypatch):
+    """接口序列化前净化：服务层漏出 NaN 也不能再整页 500（2026-12-02）。"""
+    from fastapi.testclient import TestClient
+    from core.main import app
+    from core.chan import chan_review_service as review
+
+    monkeypatch.setattr(review, "get_signals", lambda day, codes=None: {
+        "date": day, "cached": False,
+        "rows": [{"code": "301660", "close": float("inf"),
+                  "chg_60_pct": float("nan")}],
+    })
+
+    r = TestClient(app).get("/api/chan/signals",
+                            params={"date": "2026-12-02", "codes": "301660"})
+    assert r.status_code == 200, r.text[:300]
+    body = r.json()
+    assert body["code"] == 0
+    row = body["data"]["rows"][0]
+    assert row["close"] is None and row["chg_60_pct"] is None
+
+
 def _valid_gate_payload(**overrides):
     """一份按 v1.2 应通过纪律闸的命令单输入。"""
     p = {
