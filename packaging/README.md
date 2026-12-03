@@ -35,6 +35,8 @@ main\.venv\Scripts\python.exe main\build_package.py --clean
 > 构建机需装 Visual Studio Build Tools 的 C++ 生成工具（`Microsoft.VisualStudio.Component.VC.Tools.x86.x64`
 > + Windows SDK）。不再使用 MinGW64/zig 后端：本机 16 GB 内存下 zig 的 LLVM 后端在生成阶段反复 OOM
 > （如 `module.colorama.winterm.o`、`module.PIL.ImageDraw.o` 崩溃），MSVC 后端稳定。
+> 同时固定带 `--disable-ccache`：Nuitka 内置 clcache 用 `mbcs` 解码 cl 输出，
+> 本机全量构建曾在 `module.asyncpg.exceptions.obj` 触发 `UnicodeDecodeError` 直接失败。
 >
 > **Nuitka 缓存的真实边界（本机实测）**：`dist\build\nuitka-build\module-cache` 只缓存「导入分析」
 > （依赖扫描结果），**不缓存 C 代码生成与编译**。实测同一模块、同一构建目录连续编译两次：

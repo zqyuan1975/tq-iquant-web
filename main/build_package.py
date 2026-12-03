@@ -252,6 +252,10 @@ def nuitka_cmd(python_exe: str):
         # C 后端固定 MSVC：正式包统一用 MSVC 编译（cl.exe），不再回落到 MinGW64/zig。
         # 同机 16GB 内存下 zig 后端在 LLVM 生成阶段反复 OOM（2026-12-03），MSVC 稳定。
         "--msvc=latest",
+        # 关闭 Nuitka 内置 clcache：它用 mbcs 解码 cl 输出（clcache CL_DEFAULT_CODEC），
+        # 本机 2026-12-03 全量构建在 module.asyncpg.exceptions.obj 触发
+        # UnicodeDecodeError: 'mbcs' codec can't decode ...，导致 scons 直接失败。
+        "--disable-ccache",
         "--enable-plugin=anti-bloat",
         "--include-package=core",
         "--include-package-data=core",   # tdx_formula 等包内数据
