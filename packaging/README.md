@@ -31,6 +31,11 @@ main\.venv\Scripts\python.exe main\build_package.py --clean
 & "C:\Users\<用户名>\AppData\Local\Programs\Inno Setup 6\ISCC.exe" packaging\installer.iss
 ```
 
+> **C 后端：正式包统一用 MSVC。** `build_package.py` 的 Nuitka 命令固定带 `--msvc=latest`，
+> 构建机需装 Visual Studio Build Tools 的 C++ 生成工具（`Microsoft.VisualStudio.Component.VC.Tools.x86.x64`
+> + Windows SDK）。不再使用 MinGW64/zig 后端：本机 16 GB 内存下 zig 的 LLVM 后端在生成阶段反复 OOM
+> （如 `module.colorama.winterm.o`、`module.PIL.ImageDraw.o` 崩溃），MSVC 后端稳定。
+>
 > **Nuitka 缓存的真实边界（本机实测）**：`dist\build\nuitka-build\module-cache` 只缓存「导入分析」
 > （依赖扫描结果），**不缓存 C 代码生成与编译**。实测同一模块、同一构建目录连续编译两次：
 > 首次 19.7s → 再编 15.0s → 15.0s / 14.3s，基本无差别；Nuitka 4.2.2 官方也明确没有增量编译

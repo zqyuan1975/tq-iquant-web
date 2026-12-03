@@ -249,6 +249,9 @@ def nuitka_cmd(python_exe: str):
         python_exe, "-m", "nuitka",
         "--standalone",
         "--low-memory",
+        # C 后端固定 MSVC：正式包统一用 MSVC 编译（cl.exe），不再回落到 MinGW64/zig。
+        # 同机 16GB 内存下 zig 后端在 LLVM 生成阶段反复 OOM（2026-12-03），MSVC 稳定。
+        "--msvc=latest",
         "--enable-plugin=anti-bloat",
         "--include-package=core",
         "--include-package-data=core",   # tdx_formula 等包内数据
