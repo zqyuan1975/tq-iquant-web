@@ -314,6 +314,11 @@ def main() -> int:
         return _run_ui(url, None)
 
     try:
+        # 首启前置门禁：数据库版本不兼容 / 升级快照校验失败时在这里直接报错退出，
+        # 不用等 uvicorn 60 秒超时（打包版无控制台，back-end 失败只留日志）。
+        code = _run_db_preflight()
+        if code != 0:
+            return code
         port = runtime.pick_port()
         url = f"http://127.0.0.1:{port}"
         server, _thread = _start_server(port)
@@ -328,6 +333,29 @@ def main() -> int:
             server.should_exit = True
         runtime.clear_server_info(os.getpid())
         lock.release()
+
+
+def _run_db_preflight() -> int:
+    """起 uvicorn 前先跑数据库门禁 + 迁移（失败立即报错，不白等 60 秒）。
+
+    返回 0 表示可继续；``EXIT_DB_INCOMPATIBLE``（4）表示数据库版本/升级校验
+    明确拒绝启动，其余异常照旧抛出（由顶层写 startup_error.log）。
+    """
+    from core.db import init_db
+    from core.db_upgrade import (
+        EXIT_DB_INCOMPATIBLE, DatabaseVersionError, UpgradeVerificationError,
+    )
+
+    try:
+        init_db()
+    except (DatabaseVersionError, UpgradeVerificationError) as exc:
+        path = _write_startup_error(exc)
+        sys.stderr.write(f"数据库版本/升级校验未通过：{exc}\n")
+        if path:
+            sys.stderr.write(f"详情见 {path}\n")
+            logger.error("数据库版本/升级校验未通过，详情见 %s", path)
+        return EXIT_DB_INCOMPATIBLE
+    return 0
 
 
 def _startup_error_paths() -> list:

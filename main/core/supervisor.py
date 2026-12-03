@@ -61,6 +61,8 @@ PARENT_CHECK_INTERVAL_SECONDS = 5.0
 _LOG_CONFIGURED = False
 
 _CREATE_NO_WINDOW = 0x08000000  # Windows: 子进程不弹控制台
+#: 服务子进程因数据库版本/升级校验拒绝启动的退出码（core.db_upgrade.EXIT_DB_INCOMPATIBLE）
+_FATAL_DB_EXIT_CODE = 4
 
 
 # ---------------------------------------------------------------- 运行目录 / 日志
@@ -254,6 +256,14 @@ class Supervisor:
                 return 0
             if not ready:
                 code = child.poll()
+                if code == _FATAL_DB_EXIT_CODE:
+                    logger.error(
+                        "服务子进程因数据库版本/升级校验未通过退出（退出码=%s），"
+                        "已停止自动重试：请安装与数据库匹配的新版程序，或按 "
+                        "data\\snapshots\\pre-upgrade\\ 的升级前快照恢复后重试。", code)
+                    self._clear_child_info(child)
+                    self._terminate(child)
+                    return 1
                 logger.error(
                     "服务子进程未就绪（pid=%s，退出码=%s，启动超时 %.0f 秒）；准备第 %d 次重启",
                     getattr(child, "pid", "?"), code, self._startup_timeout, failures + 1)
@@ -510,6 +520,26 @@ def serve(port: Optional[int] = None) -> int:
             "避免两个后端同时连同一个数据库",
             runtime.read_lock_owner_pid(runtime.server_lock_path()))
         return 3
+
+    # 首启前置门禁：必须在拿到 server.lock 之后执行，避免两个进程同时迁移同一个库。
+    # 数据库版本不兼容 / 升级快照校验失败时用固定退出码 EXIT_DB_INCOMPATIBLE 退出，
+    # 监督进程据此停止自动重试（升级程序才能解决）。
+    from core.db import init_db
+    from core.db_upgrade import (
+        EXIT_DB_INCOMPATIBLE, DatabaseVersionError, UpgradeVerificationError,
+    )
+
+    try:
+        init_db()
+    except (DatabaseVersionError, UpgradeVerificationError) as exc:
+        logger.error("数据库版本/升级校验未通过，拒绝启动：%s", exc)
+        lock.release()
+        return EXIT_DB_INCOMPATIBLE
+    except Exception:
+        logger.exception("数据库初始化失败，拒绝启动")
+        lock.release()
+        return 5
+
     try:
         chosen = int(port) if port else runtime.pick_port()
         os.environ["TQ_BOUND_PORT"] = str(chosen)

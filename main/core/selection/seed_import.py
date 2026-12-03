@@ -229,6 +229,10 @@ def ensure_seed_imported(seed_path: Optional[Path] = None) -> Dict[str, object]:
     if path is None or not path.exists():
         return {"status": "no_seed"}
     db_path = _db_path()
+    from core.base_data import seed_import_suppressed
+    if seed_import_suppressed(db_path):
+        logger.warning("条件选股种子跳过：安装时未勾选「条件选股历史」数据组")
+        return {"status": "skipped", "reason": "group_unchecked_at_install"}
     if not selection_data_empty(db_path):
         logger.info("条件选股种子跳过：本地已有选股数据（不覆盖）")
         return {"status": "skipped", "reason": "existing_data"}

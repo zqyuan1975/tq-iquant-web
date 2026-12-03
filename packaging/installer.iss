@@ -26,8 +26,12 @@ DefaultDirName=D:\{#AppName}
 DisableDirPage=auto
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
-; 安装到 D:\ 根目录需要管理员权限；程序日常运行不提权
-PrivilegesRequired=admin
+; 安装到 D:\ 根目录需要管理员权限；程序日常运行不提权。
+; 仅隔离安装验证时可用 ISCC /DPrivilegesMode=lowest 编译测试包（正式包保持 admin）。
+#ifndef PrivilegesMode
+  #define PrivilegesMode "admin"
+#endif
+PrivilegesRequired={#PrivilegesMode}
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 OutputDir=..\dist\installer
@@ -58,6 +62,9 @@ Name: "autostart"; Description: "登录后自动启动并保持运行（内建�
 Name: "{app}\data"
 Name: "{app}\logs"
 Name: "{app}\bridge"
+Name: "{app}\data\snapshots\pre-upgrade"
+Name: "{app}\data\upgrade"
+Name: "{app}\data\backup"
 
 [InstallDelete]
 ; 覆盖安装时清掉上一版内部模块/前端/迁移的残留文件。
@@ -81,6 +88,11 @@ Source: "{#DistDir}\vendor\chan_v12\config.yaml"; DestDir: "{app}\vendor\chan_v1
 Source: "..\live\bridge\iquant_bridge.py"; DestDir: "{app}\bridge"; Flags: ignoreversion
 Source: "..\live\bridge\goldminer_bridge.py"; DestDir: "{app}\bridge"; Flags: ignoreversion
 Source: "bridge-deploy.txt"; DestDir: "{app}\bridge"; Flags: ignoreversion
+; 数据处置页离线探针：只在安装期解压到临时目录，由旧版 exe 的 --py-subproc 执行，
+; 不随程序安装、不落入安装目录。
+Source: "db_probe.py"; DestDir: "{tmp}"; Flags: dontcopy
+; 随包基础数据覆盖区间清单：数据处置页展示「包内覆盖到 Y」用，不安装到目标目录。
+Source: "{#DistDir}\_internal\selection_seed\selection_seed.sqlite3.manifest.json"; DestDir: "{tmp}"; Flags: dontcopy
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"
@@ -96,9 +108,35 @@ Filename: "{app}\{#AppExe}"; Description: "立即启动 {#AppName}"; Flags: nowa
 const
   { 登录自启计划任务名（安装/升级/卸载都按这个名字增删） }
   SupervisorTaskName = 'TQ-IQuant-Supervisor';
+  { 本程序卸载注册表项（AppId 固定，版本号从 DisplayVersion 读） }
+  UninstallKey = 'Software\Microsoft\Windows\CurrentVersion\Uninstall\{3B0F4A52-9C61-4C7A-8E1D-2F5B7A9C0D31}_is1';
+  { 数据组 id 必须与 main\core\data_groups.py / packaging\db_probe.py 一致 }
+  MaxStat = 255;
 
 var
   RemoveData: Boolean;
+  DataPage: TWizardPage;
+  InfoLabel: TNewStaticText;
+  GroupList: TNewCheckListBox;
+  LayoutDone: Boolean;
+  GroupsBuilt: Boolean;
+
+  InstallRoot: String;
+  OldDataRoot: String;
+  OldDbPath: String;
+  OldExePath: String;
+  OldVersion: String;
+  OldDbBytes: Integer;
+  TableCount: Integer;
+  ProbePath: String;
+  ManifestPath: String;
+  ProbeReady: Boolean;
+  StatsLoaded: Boolean;
+  MismatchConfirmed: Boolean;
+
+  StatKeys: array[0..MaxStat] of String;
+  StatVals: array[0..MaxStat] of String;
+  StatCount: Integer;
 
 function LocalAppDataDir(): String;
 begin
@@ -160,11 +198,674 @@ begin
   end;
 end;
 
-{ 升级安装：已有 data 目录时提示会保留（不删除、不覆盖） }
-function PrepareToInstall(var NeedsRestart: Boolean): String;
+{ ---------------------------------------------------------------- 数据根探测 }
+procedure SetOldRoot(const Root: String);
+begin
+  OldDataRoot := Root;
+  OldDbPath := Root + '\data\dev.db';
+  OldExePath := Root + '\tq-iquant.exe';
+end;
+
+{ 旧程序是否存在：安装目录里的 exe / build-info.json / data\dev.db 任一命中 }
+function OldProgramPresent(): Boolean;
+begin
+  Result := FileExists(InstallRoot + '\{#AppExe}')
+    or FileExists(InstallRoot + '\build-info.json')
+    or FileExists(InstallRoot + '\data\dev.db');
+end;
+
+{ 依次探测三个候选数据根：TQ_APP_ROOT → 安装目录 → LOCALAPPDATA 下的本程序目录。
+  只认确实存在 data\dev.db 的目录，绝不取空目录。 }
+function DetectOldInstall(): Boolean;
+var
+  EnvRoot: String;
+begin
+  Result := False;
+  OldDataRoot := '';
+  OldDbPath := '';
+  OldExePath := '';
+  InstallRoot := ExpandConstant('{app}');
+
+  EnvRoot := GetEnv('TQ_APP_ROOT');
+  if (EnvRoot <> '') and FileExists(AddBackslash(EnvRoot) + 'data\dev.db') then
+  begin
+    SetOldRoot(RemoveBackslashUnlessRoot(EnvRoot));
+    Result := True;
+    Exit;
+  end;
+
+  if FileExists(InstallRoot + '\data\dev.db') then
+  begin
+    SetOldRoot(RemoveBackslashUnlessRoot(InstallRoot));
+    Result := True;
+    Exit;
+  end;
+
+  if FileExists(LocalAppDataDir() + '\data\dev.db') then
+  begin
+    SetOldRoot(LocalAppDataDir());
+    Result := True;
+    Exit;
+  end;
+end;
+
+function ReadBuildInfoVersion(const Root: String): String;
+var
+  Content: AnsiString;
+  S: String;
+  P1, P2, P3: Integer;
 begin
   Result := '';
-  if DirExists(ExpandConstant('{app}\data')) then
+  if not FileExists(Root + '\build-info.json') then
+    Exit;
+  if not LoadStringFromFile(Root + '\build-info.json', Content) then
+    Exit;
+  S := String(Content);
+  P1 := Pos('"app_version"', S);
+  if P1 = 0 then
+    Exit;
+  P2 := P1 + Length('"app_version"');
+  while (P2 <= Length(S)) and (S[P2] <> '"') do
+    Inc(P2);
+  Inc(P2);
+  P3 := P2;
+  while (P3 <= Length(S)) and (S[P3] <> '"') do
+    Inc(P3);
+  Result := Copy(S, P2, P3 - P2);
+end;
+
+function ReadOldVersion(const Root: String): String;
+var
+  V: String;
+begin
+  Result := '';
+  if RegQueryStringValue(HKLM, UninstallKey, 'DisplayVersion', V) then
+    Result := V
+  else if RegQueryStringValue(HKCU, UninstallKey, 'DisplayVersion', V) then
+    Result := V;
+  if Result = '' then
+    Result := ReadBuildInfoVersion(Root);
+  if Result = '' then
+    Result := '未知';
+end;
+
+{ ---------------------------------------------------------------- 探针执行 }
+function PrepareProbe(): Boolean;
+begin
+  Result := ProbeReady;
+  if Result then
+    Exit;
+  try
+    ExtractTemporaryFile('db_probe.py');
+    ProbePath := ExpandConstant('{tmp}\db_probe.py');
+    ProbeReady := FileExists(ProbePath);
+    try
+      ExtractTemporaryFile('selection_seed.sqlite3.manifest.json');
+      ManifestPath := ExpandConstant('{tmp}\selection_seed.sqlite3.manifest.json');
+    except
+      ManifestPath := '';
+    end;
+  except
+    ProbeReady := False;
+  end;
+  Result := ProbeReady;
+end;
+
+function RunDbProbe(const Args, OutFile: String): Boolean;
+var
+  ResultCode: Integer;
+begin
+  Result := False;
+  if not PrepareProbe() then
+  begin
+    Log('数据处置：探针解压失败，无法读取旧库');
+    Exit;
+  end;
+  if not FileExists(OldExePath) then
+  begin
+    Log('数据处置：旧版 exe 不存在，无法读取旧库：' + OldExePath);
+    Exit;
+  end;
+  DeleteFile(OutFile);
+  if Exec(OldExePath, '--py-subproc "' + ProbePath + '" ' + Args, OldDataRoot,
+          SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+    Result := (ResultCode = 0) and FileExists(OutFile)
+  else
+    Result := False;
+  if not Result then
+    Log('数据处置：探针执行失败（退出码 ' + IntToStr(ResultCode) + '）');
+end;
+
+procedure ResetStats();
+begin
+  StatCount := 0;
+end;
+
+procedure ParseStatsText(const Text: String);
+var
+  Rest, Line, Key, Value: String;
+  P: Integer;
+begin
+  Rest := Text;
+  while Rest <> '' do
+  begin
+    P := Pos(#10, Rest);
+    if P = 0 then
+    begin
+      Line := Rest;
+      Rest := '';
+    end
+    else
+    begin
+      Line := Copy(Rest, 1, P - 1);
+      Rest := Copy(Rest, P + 1, Length(Rest));
+    end;
+    while (Length(Line) > 0) and ((Line[Length(Line)] = #13) or (Line[Length(Line)] = ' ')) do
+      SetLength(Line, Length(Line) - 1);
+    P := Pos('=', Line);
+    if (P > 1) and (StatCount <= MaxStat) then
+    begin
+      Key := Copy(Line, 1, P - 1);
+      Value := Copy(Line, P + 1, Length(Line));
+      StatKeys[StatCount] := Key;
+      StatVals[StatCount] := Value;
+      StatCount := StatCount + 1;
+    end;
+  end;
+end;
+
+function Stat(const Key: String): String;
+var
+  I: Integer;
+begin
+  Result := '';
+  for I := 0 to StatCount - 1 do
+    if StatKeys[I] = Key then
+    begin
+      Result := StatVals[I];
+      Exit;
+    end;
+end;
+
+function StatInt(const Key: String; Default: Integer): Integer;
+begin
+  Result := StrToIntDef(Stat(Key), Default);
+end;
+
+function HumanSize(Bytes: Integer): String;
+begin
+  if Bytes <= 0 then
+    Result := '未知'
+  else if Bytes >= 1073741824 then
+    Result := IntToStr(Bytes div 1073741824) + '.' +
+      IntToStr((Bytes mod 1073741824) div 107374182) + ' GB'
+  else if Bytes >= 1048576 then
+    Result := IntToStr(Bytes div 1048576) + '.' +
+      IntToStr((Bytes mod 1048576) div 104858) + ' MB'
+  else
+    Result := IntToStr(Bytes div 1024) + ' KB';
+end;
+
+function RowText(const Gid, TableName, Caption: String): String;
+begin
+  Result := Caption + ' ' + Stat('group.' + Gid + '.' + TableName);
+end;
+
+function OldAsOf(const Gid: String): String;
+begin
+  Result := Stat('old.' + Gid + '.as_of');
+end;
+
+function PkgAsOf(const Gid: String): String;
+begin
+  Result := Stat('package.' + Gid + '.as_of');
+end;
+
+function Covered(const Value: String): String;
+begin
+  if Value = '' then
+    Result := '无'
+  else
+    Result := Value;
+end;
+
+function GroupIndex(const Gid: String): Integer;
+begin
+  if Gid = 'live' then Result := 0
+  else if Gid = 'live_deps' then Result := 1
+  else if Gid = 'backtest' then Result := 2
+  else if Gid = 'selection' then Result := 3
+  else if Gid = 'chan' then Result := 4
+  else if Gid = 'market' then Result := 5
+  else Result := 6;
+end;
+
+function GroupIsChecked(const Gid: String): Boolean;
+begin
+  Result := (GroupList <> nil) and GroupList.Checked[GroupIndex(Gid)];
+end;
+
+function DecisionText(const Gid: String): String;
+var
+  OldA, PkgA: String;
+begin
+  if not GroupIsChecked(Gid) then
+  begin
+    if Gid = 'config' then
+      Result := '未勾选：旧配置归档，部署模板'
+    else
+      Result := '未勾选：不保留（首启清空对应表；包内数据不覆盖）';
+    Exit;
+  end;
+  if Gid = 'config' then
+  begin
+    Result := '本次使用：旧配置（敏感项留空待重填）';
+    Exit;
+  end;
+  OldA := OldAsOf(Gid);
+  PkgA := PkgAsOf(Gid);
+  if PkgA = '' then
+    Result := '本次使用：旧安装（包内无该组数据）'
+  else if OldA = '' then
+    Result := '本次使用：包内数据'
+  else if CompareText(OldA, PkgA) >= 0 then
+    Result := '本次使用：旧安装（不早于包内，跳过复制）'
+  else
+    Result := '本次使用：包内补缺口（仅补 ' + OldA + ' 之后）';
+end;
+
+function CoverageText(const Gid: String): String;
+begin
+  Result := '旧安装覆盖到 ' + Covered(OldAsOf(Gid))
+    + ' / 包内覆盖到 ' + Covered(PkgAsOf(Gid)) + '｜' + DecisionText(Gid);
+end;
+
+function GroupSubItem(const Gid: String): String;
+var
+  SizeText: String;
+begin
+  SizeText := HumanSize(StatInt('group.' + Gid + '.size', 0));
+  if Gid = 'live' then
+    Result := '实盘会话/委托/成交/账户快照/对账/信号/风控｜'
+      + RowText('live', 'live_sessions', '会话') + ' · '
+      + RowText('live', 'live_orders', '委托') + ' · '
+      + RowText('live', 'live_trades', '成交') + ' · '
+      + RowText('live', 'live_account_snapshots', '快照') + ' · '
+      + RowText('live', 'live_reconciliation_reports', '对账') + '｜' + SizeText
+  else if Gid = 'live_deps' then
+    Result := '组合策略/策略/公式/股票池（实盘恢复依赖）｜'
+      + RowText('live_deps', 'portfolio_strategies', '组合策略') + ' · '
+      + RowText('live_deps', 'strategies', '策略') + ' · '
+      + RowText('live_deps', 'stock_pools', '池') + ' · '
+      + RowText('live_deps', 'stock_pool_stocks', '成分') + '｜' + SizeText
+  else if Gid = 'backtest' then
+    Result := '回测记录与成交/净值/增量回测/参数扰动｜'
+      + RowText('backtest', 'backtest_records', '回测') + ' · '
+      + RowText('backtest', 'backtest_trades', '成交') + '｜' + SizeText
+  else if Gid = 'selection' then
+    Result := 'selection_* 表、宽库构建状态｜'
+      + RowText('selection', 'selection_schemes', '方案') + ' · '
+      + RowText('selection', 'selection_snapshots', '快照') + ' · '
+      + RowText('selection', 'selection_wh_daily', '宽表日线') + '｜' + SizeText
+  else if Gid = 'chan' then
+    Result := 'chan_*、board_* 表 + data\chan、data\chan_reports｜'
+      + RowText('chan', 'chan_order_sheet', '命令单') + ' · '
+      + RowText('chan', 'board_industries', '行业') + '｜' + SizeText
+  else if Gid = 'market' then
+    Result := 'minute_store.sqlite3、kline_ledger.sqlite3、kline_cache\｜' + SizeText
+  else
+    Result := 'config.yaml（敏感项留空待重填）';
+end;
+
+function SourceLabel(const Gid: String): String;
+var
+  OldA, PkgA: String;
+begin
+  if not GroupIsChecked(Gid) then
+  begin
+    if Gid = 'config' then
+      Result := '不保留（旧配置归档，部署模板）'
+    else
+      Result := '不保留（首启清空对应表；包内不覆盖）';
+    Exit;
+  end;
+  if Gid = 'config' then
+  begin
+    Result := '保留旧配置（敏感项留空待重填）';
+    Exit;
+  end;
+  OldA := OldAsOf(Gid);
+  PkgA := PkgAsOf(Gid);
+  if PkgA = '' then
+    Result := '用旧安装（包内无该组数据）'
+  else if OldA = '' then
+    Result := '用包内数据'
+  else if CompareText(OldA, PkgA) >= 0 then
+    Result := '用旧安装（不早于包内，跳过复制）'
+  else
+    Result := '用包内补缺口（仅补 ' + OldA + ' 之后）';
+end;
+
+function CoverageLine(const Gid, Caption: String): String;
+begin
+  if Gid = 'config' then
+    Result := Caption + '：— / — → ' + SourceLabel(Gid)
+  else
+    Result := Caption + '：旧 ' + Covered(OldAsOf(Gid))
+      + ' / 包 ' + Covered(PkgAsOf(Gid)) + ' → ' + SourceLabel(Gid);
+end;
+
+procedure LayoutDataPage();
+begin
+  if DataPage = nil then
+    Exit;
+  if LayoutDone then
+    Exit;
+  LayoutDone := True;
+  InfoLabel.Parent := DataPage.Surface;
+  InfoLabel.Left := 0;
+  InfoLabel.Top := 0;
+  InfoLabel.Width := DataPage.SurfaceWidth;
+  InfoLabel.Height := 168;
+  InfoLabel.Font.Size := 8;
+  InfoLabel.WordWrap := True;
+  InfoLabel.AutoSize := False;
+
+  GroupList.Parent := DataPage.Surface;
+  GroupList.Left := 0;
+  GroupList.Top := InfoLabel.Height + 6;
+  GroupList.Width := DataPage.SurfaceWidth;
+  if DataPage.SurfaceHeight - GroupList.Top > 110 then
+    GroupList.Height := DataPage.SurfaceHeight - GroupList.Top
+  else
+    GroupList.Height := 130;
+end;
+
+procedure GroupListClick(Sender: TObject);
+begin
+  { 勾选实盘交易数据时，依赖组必须保留：用户试图取消则恢复并说明原因 }
+  if GroupList.Checked[0] and (not GroupList.Checked[1]) then
+  begin
+    GroupList.Checked[1] := True;
+    MsgBox('「实盘依赖基础配置」包含组合策略、策略、公式与股票池，'
+      + '实盘恢复依赖这些数据，已自动保留。', mbInformation, MB_OK);
+  end;
+end;
+
+procedure BuildGroupList();
+begin
+  if GroupsBuilt then
+    Exit;
+  GroupList.AddCheckBox('实盘交易数据', GroupSubItem('live'), 0, True, True, False, False, nil);
+  GroupList.AddCheckBox('实盘依赖基础配置', GroupSubItem('live_deps'), 0, True, True, False, False, nil);
+  GroupList.AddCheckBox('回测与策略', GroupSubItem('backtest'), 0, False, True, False, False, nil);
+  GroupList.AddCheckBox('条件选股历史', GroupSubItem('selection'), 0, False, True, False, False, nil);
+  GroupList.AddCheckBox('缠论与行业指数', GroupSubItem('chan'), 0, False, True, False, False, nil);
+  GroupList.AddCheckBox('行情数据', GroupSubItem('market'), 0, False, True, False, False, nil);
+  GroupList.AddCheckBox('配置', GroupSubItem('config'), 0, True, True, False, False, nil);
+  GroupsBuilt := True;
+end;
+
+procedure LoadDbStats();
+var
+  OutFile: String;
+  Content: AnsiString;
+begin
+  StatsLoaded := False;
+  OldDbBytes := 0;
+  TableCount := 0;
+  ResetStats();
+  OutFile := ExpandConstant('{tmp}\tq-db-stats.txt');
+  if RunDbProbe('stats "' + OldDbPath + '" "' + OldDataRoot + '" "' + ManifestPath + '" "' + OutFile + '"', OutFile) then
+  begin
+    if LoadStringFromFile(OutFile, Content) then
+    begin
+      ParseStatsText(String(Content));
+      StatsLoaded := True;
+      OldDbBytes := StatInt('db_bytes', 0);
+      TableCount := StatInt('table_count', 0);
+    end;
+  end;
+end;
+
+procedure RefreshDataPage();
+var
+  Info: String;
+begin
+  LayoutDataPage();
+  if not DetectOldInstall() then
+    Exit;
+  OldVersion := ReadOldVersion(OldDataRoot);
+  LoadDbStats();
+  BuildGroupList();
+
+  Info := '检测到旧版程序与数据，请选择需要保留的数据组。' + #13#10
+    + '安装目录：' + InstallRoot + #13#10
+    + '旧版本号：' + OldVersion + #13#10
+    + '旧数据根：' + OldDataRoot + #13#10
+    + '数据库：' + OldDbPath + '（' + HumanSize(OldDbBytes) + '，' + IntToStr(TableCount) + ' 张表）';
+  if not StatsLoaded then
+    Info := Info + #13#10 + '提示：旧版 exe 无法离线读取数据库，行数/体积显示为空，但快照与迁移仍会执行。';
+  if Lowercase(RemoveBackslashUnlessRoot(OldDataRoot)) <> Lowercase(RemoveBackslashUnlessRoot(InstallRoot)) then
+  begin
+    Info := Info + #13#10#13#10
+      + '注意：旧数据实际不在安装目录下。点「下一步」时会再次确认；'
+      + '确认后安装器会把该目录的 data\ 与 config.yaml 复制到安装目录，'
+      + '程序从安装目录使用这批数据（不会静默新建空库）。';
+    MismatchConfirmed := False;
+  end
+  else
+    MismatchConfirmed := True;
+
+  Info := Info + #13#10 + '各数据组（旧安装覆盖 / 包内覆盖 → 本次使用）：'
+    + #13#10 + CoverageLine('live', '实盘')
+    + #13#10 + CoverageLine('live_deps', '实盘依赖')
+    + #13#10 + CoverageLine('backtest', '回测')
+    + #13#10 + CoverageLine('selection', '选股')
+    + #13#10 + CoverageLine('chan', '缠论')
+    + #13#10 + CoverageLine('market', '行情')
+    + #13#10 + CoverageLine('config', '配置');
+
+  InfoLabel.Caption := Info;
+end;
+
+{ ---------------------------------------------------------------- 向导事件 }
+procedure InitializeWizard();
+begin
+  DataPage := CreateCustomPage(wpSelectDir, '数据处置', '检测到旧版数据，请勾选需要保留的数据组；未勾选的组在首启迁移后清空（不删表、不删库）。');
+  InfoLabel := TNewStaticText.Create(DataPage);
+  GroupList := TNewCheckListBox.Create(DataPage);
+  GroupList.OnClickCheck := @GroupListClick;
+  LayoutDone := False;
+  ProbeReady := False;
+  StatsLoaded := False;
+  MismatchConfirmed := True;
+  InstallRoot := ExpandConstant('{app}');
+  { 清单在读到旧库统计后再建（静默安装走 PrepareToInstall 里补建），
+    这样每组能显示体积与关键表行数。 }
+  if DetectOldInstall() then
+    OldVersion := ReadOldVersion(OldDataRoot);
+end;
+
+function ShouldSkipPage(PageID: Integer): Boolean;
+begin
+  Result := False;
+  if (DataPage <> nil) and (PageID = DataPage.ID) then
+    Result := not DetectOldInstall();
+end;
+
+procedure CurPageChanged(CurPageID: Integer);
+begin
+  if (DataPage <> nil) and (CurPageID = DataPage.ID) then
+    RefreshDataPage();
+end;
+
+function NextButtonClick(CurPageID: Integer): Boolean;
+begin
+  Result := True;
+  if (DataPage <> nil) and (CurPageID = DataPage.ID) and DetectOldInstall() then
+  begin
+    if (Lowercase(RemoveBackslashUnlessRoot(OldDataRoot)) <> Lowercase(RemoveBackslashUnlessRoot(InstallRoot)))
+       and (not MismatchConfirmed) then
+    begin
+      Result := False;
+      if MsgBox('旧数据实际位于：' + #13#10 + OldDataRoot + #13#10#13#10
+        + '安装目录：' + #13#10 + InstallRoot + #13#10#13#10
+        + '确认使用上述旧数据继续安装吗？' + #13#10
+        + '（安装器会把该目录的 data\ 与 config.yaml 复制到安装目录，程序从安装目录使用这批数据；'
+        + '若取消，请先手工核对旧版实际数据根。）',
+        mbConfirmation, MB_YESNO or MB_DEFBUTTON1) = IDYES then
+      begin
+        MismatchConfirmed := True;
+        Result := True;
+      end;
+    end;
+  end;
+end;
+
+{ 复制旧数据根的 data\ 到安装目录（排除 runtime 锁文件），robocopy 退出码 <8 视为成功 }
+function CopyOldDataRoot(const SourceRoot: String): Boolean;
+var
+  ResultCode: Integer;
+  Cmd: String;
+begin
+  Result := False;
+  Cmd := '/c robocopy "' + SourceRoot + '\data" "' + InstallRoot + '\data" /E /R:2 /W:2'
+    + ' /XD "' + SourceRoot + '\data\runtime" > nul';
+  if Exec(ExpandConstant('{cmd}'), Cmd, '', SW_HIDE, ewWaitUntilTerminated, ResultCode) then
+  begin
+    Log('复制旧数据根：robocopy 退出码 ' + IntToStr(ResultCode));
+    Result := ResultCode < 8;
+  end;
+end;
+
+function SelectedGroups(): String;
+var
+  I: Integer;
+  Ids: array[0..6] of String;
+begin
+  Ids[0] := 'live';
+  Ids[1] := 'live_deps';
+  Ids[2] := 'backtest';
+  Ids[3] := 'selection';
+  Ids[4] := 'chan';
+  Ids[5] := 'market';
+  Ids[6] := 'config';
+  Result := '';
+  for I := 0 to 6 do
+    if GroupList.Checked[I] then
+    begin
+      if Result <> '' then
+        Result := Result + ',';
+      Result := Result + Ids[I];
+    end;
+  { 双保险：勾选实盘但依赖组意外未勾时，后端 normalize_groups 也会补齐 }
+  if GroupList.Checked[0] and (Pos('live_deps', Result) = 0) then
+  begin
+    if Result <> '' then
+      Result := Result + ',';
+    Result := Result + 'live_deps';
+  end;
+end;
+
+function CheckedConfig(): Boolean;
+begin
+  Result := (GroupList <> nil) and GroupList.Checked[6];
+end;
+
+function JsonEsc(const S: String): String;
+begin
+  Result := S;
+  StringChangeEx(Result, '\', '\\', True);
+  StringChangeEx(Result, '"', '\"', True);
+end;
+
+function SourceCode(const Gid: String): String;
+var
+  OldA, PkgA: String;
+begin
+  if not GroupIsChecked(Gid) then
+  begin
+    Result := 'not_selected';
+    Exit;
+  end;
+  if Gid = 'config' then
+  begin
+    Result := 'old_install';
+    Exit;
+  end;
+  OldA := OldAsOf(Gid);
+  PkgA := PkgAsOf(Gid);
+  if PkgA = '' then
+    Result := 'old_install'
+  else if OldA = '' then
+    Result := 'package'
+  else if CompareText(OldA, PkgA) >= 0 then
+    Result := 'old_install'
+  else
+    Result := 'package_gap';
+end;
+
+function BoolStr(const Value: Boolean): String;
+begin
+  if Value then Result := 'true' else Result := 'false';
+end;
+
+procedure WriteInstallManifest(const Stamp, SnapDir, OldRoot: String);
+var
+  Lines: String;
+  I: Integer;
+  Ids: array[0..6] of String;
+  Labels: array[0..6] of String;
+begin
+  Ids[0] := 'live'; Ids[1] := 'live_deps'; Ids[2] := 'backtest';
+  Ids[3] := 'selection'; Ids[4] := 'chan'; Ids[5] := 'market'; Ids[6] := 'config';
+  Labels[0] := 'live_trading'; Labels[1] := 'live_dependencies';
+  Labels[2] := 'backtest_strategy'; Labels[3] := 'selection_history';
+  Labels[4] := 'chan_board'; Labels[5] := 'market_data'; Labels[6] := 'config';
+  Lines := '{' + #13#10
+    + '  "app_version": "' + JsonEsc(OldVersion) + '",' + #13#10
+    + '  "installed_at": "' + JsonEsc(Stamp) + '",' + #13#10
+    + '  "install_root": "' + JsonEsc(InstallRoot) + '",' + #13#10
+    + '  "data_root": "' + JsonEsc(InstallRoot) + '",' + #13#10
+    + '  "old_data_root": "' + JsonEsc(OldRoot) + '",' + #13#10
+    + '  "dev_db": {"path": "' + JsonEsc(OldDbPath) + '", "bytes": '
+    + IntToStr(OldDbBytes) + '},' + #13#10
+    + '  "snapshot_dir": "' + JsonEsc(SnapDir) + '",' + #13#10
+    + '  "package_seed": {"file": "' + JsonEsc(Stat('package.source'))
+    + '", "bytes": ' + IntToStr(StatInt('package.bytes', 0))
+    + ', "tables": ' + IntToStr(StatInt('package.tables', 0))
+    + ', "as_of": "' + JsonEsc(Stat('package.selection.as_of')) + '"},' + #13#10
+    + '  "groups": [' + #13#10;
+  for I := 0 to 6 do
+  begin
+    Lines := Lines + '    {"id": "' + Ids[I] + '", "label": "' + Labels[I]
+      + '", "checked": ' + BoolStr(GroupIsChecked(Ids[I]))
+      + ', "old_as_of": "' + JsonEsc(OldAsOf(Ids[I]))
+      + '", "package_as_of": "' + JsonEsc(PkgAsOf(Ids[I]))
+      + '", "source": "' + SourceCode(Ids[I]) + '"}';
+    if I < 6 then
+      Lines := Lines + ',';
+    Lines := Lines + #13#10;
+  end;
+  Lines := Lines + '  ]' + #13#10 + '}' + #13#10;
+  if SaveStringToFile(InstallRoot + '\install-manifest.json', Lines, False) then
+    Log('已写入 install-manifest.json（数据组来源与覆盖区间）')
+  else
+    Log('写入 install-manifest.json 失败');
+end;
+
+{ 升级安装：已有 data 目录时提示会保留（不删除、不覆盖） }
+function PrepareToInstall(var NeedsRestart: Boolean): String;
+var
+  SourceRoot, SnapDir, MarkerPath, OutFile, BackupDir, Stamp: String;
+  Suffix: String;
+  I, ResultCode: Integer;
+  Groups: String;
+begin
+  Result := '';
+  InstallRoot := ExpandConstant('{app}');
+  if DirExists(InstallRoot + '\data') then
     Log('检测到已有数据目录，升级安装将保留用户数据');
   { 先停自愈监督进程：旧 exe 被占用会导致文件替换失败；等子进程随父退出释放端口 }
   if AppProcessesRunning() then
@@ -172,6 +873,72 @@ begin
     StopSupervisorTask();
     Sleep(6000);
   end;
+
+  if not DetectOldInstall() then
+  begin
+    Log('数据处置：未检测到旧数据库，按全新安装处理');
+    Exit;
+  end;
+
+  { 静默安装跳过自定义页，这里补读版本与覆盖统计，保证 install-manifest.json 完整 }
+  if OldVersion = '' then
+    OldVersion := ReadOldVersion(OldDataRoot);
+  if not StatsLoaded then
+    LoadDbStats();
+  BuildGroupList();
+
+  Stamp := GetDateTimeString('yyyymmdd-hhnnss', '', '');
+  SourceRoot := OldDataRoot;
+
+  { 数据根与安装目录不一致：先复制到安装目录，新版才不会对着空数据根建库 }
+  if Lowercase(RemoveBackslashUnlessRoot(SourceRoot)) <> Lowercase(RemoveBackslashUnlessRoot(InstallRoot)) then
+  begin
+    Log('数据处置：旧数据根 ' + SourceRoot + ' 与安装目录不一致，先复制 data\');
+    if not CopyOldDataRoot(SourceRoot) then
+    begin
+      Result := '复制旧数据根失败（robocopy 退出码 >= 8）：' + SourceRoot
+        + #13#10 + '安装已中止，未修改旧数据。';
+      Exit;
+    end;
+    if CheckedConfig() and (not FileExists(InstallRoot + '\config.yaml'))
+       and FileExists(SourceRoot + '\config.yaml') then
+      FileCopy(SourceRoot + '\config.yaml', InstallRoot + '\config.yaml', False);
+    SetOldRoot(RemoveBackslashUnlessRoot(InstallRoot));
+  end;
+
+  BackupDir := InstallRoot + '\data\backup\install-' + Stamp;
+  if not CheckedConfig() then
+  begin
+    { 未勾选配置：旧 config.yaml 归档（不删除），[Files] 随后部署模板 }
+    ForceDirectories(BackupDir);
+    if FileExists(InstallRoot + '\config.yaml') then
+    begin
+      if not RenameFile(InstallRoot + '\config.yaml', BackupDir + '\config.yaml') then
+      begin
+        Result := '无法归档旧配置文件：' + InstallRoot + '\config.yaml'
+          + #13#10 + '安装已中止。';
+        Exit;
+      end;
+    end;
+  end;
+
+  Groups := SelectedGroups();
+  SnapDir := InstallRoot + '\data\snapshots\pre-upgrade';
+  MarkerPath := InstallRoot + '\data\upgrade\pending.json';
+  ForceDirectories(SnapDir);
+  ForceDirectories(InstallRoot + '\data\upgrade');
+  OutFile := ExpandConstant('{tmp}\tq-db-preserve.txt');
+  Log('数据处置：保留组=[' + Groups + '] 快照=' + SnapDir);
+  if not RunDbProbe('preserve "' + OldDbPath + '" "' + InstallRoot + '" "'
+       + SnapDir + '" "' + MarkerPath + '" 5 "' + OldVersion + '" "'
+       + Groups + '" "' + Stamp + '" "' + OutFile + '"', OutFile) then
+  begin
+    Result := '无法创建升级前数据库快照（VACUUM INTO）。' + #13#10
+      + '为避免在无法回滚的情况下覆盖程序文件，安装已中止，旧数据未被修改。' + #13#10
+      + '请确认程序已完全退出、磁盘有足够空间后重试。';
+    Exit;
+  end;
+  WriteInstallManifest(Stamp, SnapDir, SourceRoot);
 end;
 
 { 卸载时询问是否删除数据目录；默认保留 }

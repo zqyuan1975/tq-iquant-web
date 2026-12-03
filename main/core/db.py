@@ -223,22 +223,34 @@ def pool_status(top: int = 5) -> dict:
     }
 
 
-def _alembic_revisions() -> str:
-    """只读读取当前 alembic 版本（多 head 用逗号拼接），供启动迁移日志取证。"""
+def _current_revisions() -> list:
+    """只读读取当前 alembic 版本集合（空库返回空列表）。"""
     from alembic.runtime.migration import MigrationContext
 
     with engine.connect() as conn:
-        current = sorted(MigrationContext.configure(conn).get_current_heads())
+        return sorted(MigrationContext.configure(conn).get_current_heads())
+
+
+def _alembic_revisions() -> str:
+    """只读读取当前 alembic 版本（多 head 用逗号拼接），供启动迁移日志取证。"""
+    current = _current_revisions()
     return ",".join(current) if current else "空"
 
 
 def init_db():
-    """应用数据库迁移（Alembic upgrade head），替代原 Base.metadata.create_all。
+    """启动期数据库门禁 + 迁移（Alembic upgrade head），替代原 create_all。
+
+    - **版本门禁**：库版本是本地迁移图祖先 → 迁移；等于 head → 直接启动；
+      不属于本地迁移图（更新版本迁移过）→ 抛 ``DatabaseVersionError`` 拒绝启动，
+      绝不自动 downgrade（见 ``core.db_upgrade``）。
+    - **升级快照校验**：安装器数据处置页勾选数据组后会写
+      ``data/upgrade/pending.json``（整库快照）。迁移前从快照读基线（用户表数 +
+      五张实盘表行数），勾选实盘组时迁移后行数必须与安装前一致，否则原子还原
+      快照并报错；迁移后再按勾选清理未保留的数据组（不删表、不删库）。
 
     审计 #22：schema 变更必须全部走迁移链而非旁路建表，避免 create_all 与迁移链漂移。
     已迁移到 head 的库是 no-op；迁移失败则抛异常阻止应用启动（fail fast）。
 
-    **真实行为：应用每次启动都会自动迁移到 head**（`core.main` lifespan 调用本函数）。
     测试进程必须设置 ``TQ_INIT_DB_DISABLED=1`` 跳过——否则 ``with TestClient(app)``
     的 lifespan 会把真实 dev.db 静默升级（2026-11-20 12:35 实证：测试进程把生产库
     从 g4a5b6c7d8e9 迁到 h5b6c7d8e9f0）。
@@ -256,6 +268,9 @@ def init_db():
 
     from alembic import command
     from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    from core import db_upgrade
 
     # 手动把 main/ 加入 sys.path：不依赖 alembic 的 prepend_sys_path（无 ini 时其
     # legacy 分割会把 Windows 盘符 D: 误切，见 alembic DeprecationWarning）。
@@ -270,15 +285,79 @@ def init_db():
         if (packaged / "env.py").exists():
             script_dir = packaged
     cfg.set_main_option("script_location", str(script_dir))
-    before = _alembic_revisions()
-    command.upgrade(cfg, "head")
-    after = _alembic_revisions()
-    if after != before:
+
+    # 安装器标记必须先处理：目标数据根为空时用旧库快照接入，绝不能静默建空库。
+    marker = db_upgrade.read_pending_marker()
+    if marker is not None:
+        db_upgrade.prepare_target_database(_db_file, marker)
+
+    current = _current_revisions()
+    script = ScriptDirectory.from_config(cfg)
+    status = db_upgrade.classify_revisions(script, current)
+    if status == "newer":
+        message = db_upgrade.version_mismatch_message(current, script.get_heads())
+        logger.error("init_db：%s", message)
+        raise db_upgrade.DatabaseVersionError(message)
+
+    baseline = None
+    if marker is not None:
+        baseline = db_upgrade.baseline_from_marker(marker)
+        logger.warning(
+            "init_db：检测到安装器升级快照 %s（用户表 %s，实盘行数 %s）；"
+            "迁移后将按勾选组校验/清理",
+            marker.get("snapshot"), baseline.get("table_count"),
+            baseline.get("rows"))
+
+    before = ",".join(current) if current else "空"
+    if status == "ancestor":
+        try:
+            command.upgrade(cfg, "head")
+        except Exception:
+            if marker is not None:
+                db_upgrade.restore_snapshot(_db_file, str(marker.get("snapshot") or ""))
+                logger.error(
+                    "init_db：迁移失败，已原子还原升级前快照 %s",
+                    marker.get("snapshot"))
+            raise
+        after = _alembic_revisions()
         # 自动迁移必须留痕：否则「库怎么变了」只能靠 alembic 的 console 日志
         # （pytest 下没有 FileHandler，真实迁移会完全无痕）。
         logger.warning("init_db：启动自动迁移 %s → %s（已对齐 head）", before, after)
     else:
-        logger.info("init_db：数据库已在 head（%s）", after)
+        logger.info("init_db：数据库已在 head（%s），直接启动", before)
+
+    if marker is not None and baseline is not None:
+        db_upgrade.verify_and_restore(_db_file, marker, baseline)
+        logger.info(
+            "init_db：升级后校验通过（用户表 %s；实盘五表 %s）",
+            baseline.get("table_count"), baseline.get("rows"))
+        from core import base_data, data_groups
+
+        checked = data_groups.normalize_groups(marker.get("groups"))
+        try:
+            source = base_data.apply_seed_priority(
+                _db_file, Path(_db_file).parent.parent, "selection" in checked)
+            logger.warning("init_db：随包基础数据处置：%s", source)
+            base_data.record_applied(Path(_db_file).parent.parent, source)
+        except Exception:  # noqa: BLE001 — 基础数据补齐失败不阻断启动（本地会重算）
+            logger.exception("init_db：随包基础数据处置失败，继续启动")
+        try:
+            summary = db_upgrade.apply_group_selection(_db_file, marker)
+            logger.warning(
+                "init_db：数据组处置完成（保留 %s；清空表 %s；归档 %d 项）",
+                summary.get("checked"),
+                {k: len(v) for k, v in (summary.get("deleted_tables") or {}).items()},
+                len(summary.get("archived") or []))
+        except db_upgrade.UpgradeVerificationError:
+            # 依赖缺失已还原快照：保留标记，拒绝启动（不能清标记继续跑）
+            logger.exception("init_db：数据组依赖校验失败，已还原升级前快照")
+            raise
+        except Exception:  # noqa: BLE001 — 清理失败保留标记，下次启动重试
+            logger.exception(
+                "init_db：数据组清理失败，保留升级标记 %s 待下次启动重试",
+                marker.get("_marker_path"))
+        else:
+            db_upgrade.clear_pending_marker(marker)
 
 
 def get_db():

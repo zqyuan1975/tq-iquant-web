@@ -174,6 +174,9 @@ def assert_distribution(dist_dir: Path):
     if seed_src.exists():
         if not seed_dst.exists() or seed_dst.stat().st_size != seed_src.stat().st_size:
             sys.exit("出包断言失败：条件选股种子未随包或体积不一致")
+        manifest_dst = dist_dir / "_internal" / "selection_seed" / "selection_seed.sqlite3.manifest.json"
+        if not manifest_dst.exists():
+            sys.exit("出包断言失败：缺少 selection_seed 覆盖区间清单（安装器/首启优先级依赖）")
         print(f"  条件选股种子随包：{seed_dst.stat().st_size / 1048576:.1f} MB")
 
     info_path = dist_dir / "build-info.json"
@@ -401,6 +404,11 @@ def copy_assets(dist_dir: Path):
         seed_dir = dist_dir / "_internal" / "selection_seed"
         seed_dir.mkdir(parents=True, exist_ok=True)
         shutil.copy2(seed_src, seed_dir / seed_src.name)
+        # 覆盖区间清单：安装器数据处置页与首启优先级都要读（旧/包内 as_of 对比），
+        # 必须随包；缺了它只能退化为「包内覆盖未知」。
+        manifest = seed_src.with_name("selection_seed.sqlite3.manifest.json")
+        if manifest.exists():
+            shutil.copy2(manifest, seed_dir / manifest.name)
         # 公司行为覆盖清单与种子同批：seed_import 在导入成功后复制到 <数据根>/data/
         # （目标不存在时）。缺了它，exact 档会把「已同步但无事件」误判为未回填。
         coverage = ROOT / "data" / "corporate_actions_coverage.json"
