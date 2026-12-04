@@ -171,6 +171,10 @@ vi.mock('../api/chan', () => ({
      n_files: 441, guard_ok: true, guard_output: 'OK',
    }),
    refreshChanData: vi.fn().mockResolvedValue({ ok: true, reason_code: null, message: '完成 0/0', results: [] }),
+   backfillChanMin30: vi.fn().mockResolvedValue({
+     ok: true, day: '2026-11-27', requested: 3, already_ready: 3, done: 0,
+     failed_count: 0, by_reason_text: {}, elapsed_s: 0.1,
+   }),
    getChanHoldingsCurve: vi.fn().mockResolvedValue({ rows: [] }),
    // 复盘第七节：当前接入账户持仓（默认历史口径，避免影响既有用例）
    getChanAccountHoldings: vi.fn().mockResolvedValue({

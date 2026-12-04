@@ -124,6 +124,39 @@ M30_SECONDS = {"100000", "103000", "110000", "113000",
                "133000", "140000", "143000", "150000"}
 
 
+def _closed_m30_expected(now: Optional[datetime] = None) -> int:
+    """当日**已收线**的 30 分钟根数（0..8）。
+
+    判定用「标签时刻 ≤ 当前时刻」：10:00 的根到 10:00 即收线可得，14:30 的根
+    到 14:30 即收线可得。开盘前/非交易时段（含周末）返回 0 —— 调用方据此跳过
+    分钟库回退，避免收盘后对已满 8 根的票反复读分钟库做空转。
+    """
+    now = now or _now_shanghai()
+    minutes = now.hour * 60 + now.minute
+    n = 0
+    for sec in sorted(M30_SECONDS):
+        if int(sec[:2]) * 60 + int(sec[2:4]) <= minutes:
+            n += 1
+    return n
+
+
+def _need_min30_fallback(rows: List[dict], today: str,
+                         now: Optional[datetime] = None) -> bool:
+    """当日 30 分钟根是否不足已收线根数（不足 → 需要借分钟库聚合一版）。
+
+    2026-12-04 修复：原判据是「最后一行日期 != 今天」，盘中 10:00 写入首根后该
+    条件永久为假，10:30–14:30 的根再也不会补，当日 30m 永远停在 1 根 —— 当日
+    14:30 的确认随之恒为「无确认」，出池看不到任何可执行信号。改为按根数比对。
+    """
+    expected = _closed_m30_expected(now)
+    if expected <= 0:
+        return False
+    got = sum(1 for r in rows
+              if str(r.get("date"))[:10] == today
+              and str(r.get("second", "")).zfill(6) in M30_SECONDS)
+    return got < expected
+
+
 def _validate_min30_rows(rows: List[dict]) -> List[str]:
     """30 分钟K落盘前校验：≥30 根（min30_entry_check 门槛）、(date,second) 唯一且有序。"""
     problems: List[str] = []
@@ -270,6 +303,51 @@ def _merge_min30_from_minutes(code: str, market: str, today: str,
     _write_cache_json(_cache_dir() / f"{market}_{norm_code(code)}_min30.json", payload)
     return {"ok": True, "added": added, "buckets": len(agg),
             "placeholder_dropped": len(ph_days)}
+
+
+def pull_minutes(codes: Iterable[str], day: Optional[str] = None,
+                 section: Optional[dict] = None, cap: int = 600) -> Dict[str, Any]:
+    """把指定标的的当日 1 分钟数据拉进平台分钟库（补 30 分钟前的「扩面」一步）。
+
+    背景（2026-12-04 体检）：缠论当日 14:30 确认依赖「分钟库聚合」这一条路
+    （TQ 30m 盘中只到上一交易日），而分钟库此前只覆盖实盘会话订阅的标的
+    （实测当日 496 只），与缠论候选池 435 只只有 127 只交集 —— 另外 300 多只
+    在物理上造不出当日 30m 根。
+
+    这里复用平台既有的 7709 直连下载器（``minute_download.build_service``），
+    以「本次补数清单」作为 codes_provider 跑**一轮**，不做常驻订阅：
+    - 交易时段外由下载器自身门控（``run_once`` 返回空轮），不会偷跑联网；
+    - 失败只返回原因，不影响既有回退链（缺就还是缺，行为不比现状差）。
+    """
+    day = str(day or _now_shanghai().strftime("%Y-%m-%d"))[:10]
+    norm: List[str] = []
+    for c in codes or []:
+        c6 = norm_code(c)
+        if c6 and c6 not in norm:
+            norm.append(c6)
+    if not norm:
+        return {"ok": False, "reason": "no_codes", "day": day, "requested": 0}
+    if cap and len(norm) > cap:
+        norm = norm[:int(cap)]
+    try:
+        from core.config import load_config
+        from core.services.minute_download import build_service
+        sec = section if isinstance(section, dict) else (
+            ((load_config() or {}).get("live") or {}).get("minute_download") or {})
+        service = build_service(codes_provider=lambda: list(norm), section=sec)
+        try:
+            summary = service.run_once() or {}
+        finally:
+            try:
+                service.stop(timeout=2.0)
+            except Exception:  # noqa: BLE001 — 停止失败不影响本轮结果
+                pass
+        return {"ok": True, "day": day, "requested": len(norm),
+                "codes": summary.get("codes"), "bars": summary.get("bars"),
+                "failures": summary.get("failures"), "mode": summary.get("mode")}
+    except Exception as exc:  # noqa: BLE001 — 扩面失败不得打断补数主链
+        return {"ok": False, "reason": f"分钟库下载失败: {exc}",
+                "day": day, "requested": len(norm)}
 
 
 def _extract_bars(fields: Dict[str, Any], minute: bool,
@@ -631,8 +709,10 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
                     else:
                         # 仅清洗存量占位行：没有新增根，但缓存内容已变（覆盖被撤销）
                         day_row["min30_added"] = 0
-            # TQ 30 分钟无当日根（tqcenter 分钟级盘中只到上一交易日）→ 分钟库回退
-            if merged30 and merged30[-1]["date"] != _today:
+            # TQ 30 分钟无当日根（tqcenter 分钟级盘中只到上一交易日）→ 分钟库回退。
+            # 判据见 ``_need_min30_fallback``：按「当日已收线根数」比对，缺就往
+            # 分钟库借一版，不再只看「最后一行是不是今天」。
+            if _need_min30_fallback(merged30, _today):
                 m30 = _merge_min30_from_minutes(code, market, _today)
                 if m30.get("ok"):
                     day_row["min30_added"] = (day_row["min30_added"] or 0) + m30.get("added", 0)

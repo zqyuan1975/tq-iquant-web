@@ -1018,6 +1018,18 @@ def backfill_minutes(day: Optional[str] = None, codes: Optional[List[str]] = Non
     started = time.perf_counter()
     before = {c: minute_state(c, day) for c in norm}
     already_ready = sum(1 for st in before.values() if st.get("ready"))
+    # 扩面（2026-12-04）：补 30 分钟之前先把本批标的的当日 1m 拉进平台分钟库。
+    # 分钟库此前只覆盖实盘会话订阅的票（当日 496 只 vs 候选池 435 只，交集仅
+    # 127 只），交集外的票在「TQ 30m 盘中只到上一交易日」时无路可合成当日根。
+    # 下载器自带交易时段门控：非盘中返回空轮，不会偷跑联网。
+    pulled: Dict[str, Any] = {"ok": False, "reason": "skipped", "requested": 0}
+    if norm:
+        try:
+            from .chan_data_service import pull_minutes as _pull_minutes
+            pulled = _pull_minutes(norm, day)
+        except Exception as exc:  # noqa: BLE001 — 扩面失败不打断补数主链
+            pulled = {"ok": False, "reason": f"扩面异常: {exc}",
+                      "requested": len(norm)}
     attempts: List[Dict[str, Any]] = []
     failure_keys: Dict[str, str] = {}
     rounds = max(0, int(retries)) + 1
@@ -1072,6 +1084,7 @@ def backfill_minutes(day: Optional[str] = None, codes: Optional[List[str]] = Non
         "by_reason_text": {k: MIN30_REASONS.get(k, k) for k in by_reason},
         "attempts": attempts,
         "retries": max(0, int(retries)),
+        "minute_pull": pulled,
         "elapsed_s": round(time.perf_counter() - started, 3),
     }
 

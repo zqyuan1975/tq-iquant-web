@@ -45,6 +45,11 @@ BAR_CLOSES: Tuple[Tuple[int, int], ...] = (
 #: 不建单、不执行、不动日线；同一时点每天只跑一次。
 MIN30_RETRY_TIMES: Tuple[Tuple[int, int], ...] = ((15, 20), (20, 30))
 
+#: 盘中 30 分钟预热时点（2026-12-04）：14:15 把候选池当日 1m 拉进分钟库并合成
+#: 30m，供 14:30 的唯一建单边界使用。TQ 30m 盘中只到上一交易日，分钟库此前只
+#: 覆盖实盘订阅标的，不预热 → 当日无 30m 根 → 永远「无确认」。
+MIN30_PREWARM_TIMES: Tuple[Tuple[int, int], ...] = ((14, 15),)
+
 _BUY_SIGNAL_MAP = (("一买", "CHAN_B1"), ("二买", "CHAN_B2"),
                    ("类二买", "CHAN_B2C"), ("三买", "CHAN_B3"))
 
@@ -56,6 +61,7 @@ _auto_trade_runtime: Optional[bool] = None    # None=跟随 config chan.auto_tra
 _last_boundary_key: Optional[str] = None      # "YYYY-MM-DD|HH:MM"
 _pending_buy_key: Optional[str] = None        # 14:30 轮次未完成 → 窗口内重试的日键
 _min30_retry_done: "set[str]" = set()         # "YYYY-MM-DD|HH:MM"（盘后补数幂等）
+_min30_prewarm_done: "set[str]" = set()       # "YYYY-MM-DD"（盘中预热每天一次）
 
 #: v1.2 铁律买入窗口 [14:30, 14:50)（与纪律闸 vendored 铁律 `lo <= t < hi` 同口径）
 _BUY_WINDOW = ((14, 30), (14, 50))
@@ -265,7 +271,9 @@ def _reset_day_if_needed(now: datetime) -> None:
         state["blocked_candidates"] = []
         state["refresh"] = None
         state["min30_retry"] = []
+        state["min30_prewarm"] = []
         _min30_retry_done.clear()
+        _min30_prewarm_done.clear()
 
 
 def compute_candidates(now: datetime) -> List[Dict[str, Any]]:
@@ -890,6 +898,54 @@ def run_min30_retry(now: Optional[datetime] = None,
     return item
 
 
+def _min30_prewarm_slot(now: datetime) -> Optional[str]:
+    """当前时刻是否命中盘中预热时点（14:15）。"""
+    for h, m in MIN30_PREWARM_TIMES:
+        if (now.hour, now.minute) == (h, m):
+            return f"{h:02d}:{m:02d}"
+    return None
+
+
+def run_min30_prewarm(now: Optional[datetime] = None,
+                      backfiller=None) -> Optional[Dict[str, Any]]:
+    """盘中 14:15 预热：把候选池当日 1m 拉进分钟库并合成 30m。
+
+    为什么要预热：14:30 是唯一建单边界，而 TQ 30m 盘中只到上一交易日，当日 30m
+    只能靠「分钟库 1m 聚合」；分钟库此前只覆盖实盘会话订阅的标的，与缠论候选池
+    交集很小 → 当日无根 → 无确认 → 一封单都出不来（2026-12-04 体检实证）。
+
+    只补 30 分钟缓存与分钟库，不建单、不执行、不动日线；每天只跑一次。
+    """
+    now = now or _now()
+    slot = _min30_prewarm_slot(now)
+    if not slot:
+        return None
+    key = now.date().isoformat()
+    if key in _min30_prewarm_done:
+        return None
+    _min30_prewarm_done.add(key)
+    if backfiller is None:
+        from .chan_universe_service import backfill_minutes as backfiller
+    try:
+        res = backfiller(day=key, retries=0) or {}
+    except Exception as exc:  # noqa: BLE001 — 预热异常不能打死调度线程
+        logger.exception("盘中30分钟预热异常 %s", slot)
+        res = {"ok": False, "error": str(exc)}
+    item = {"at": now.isoformat(timespec="seconds"), "slot": slot, "day": key,
+            "ok": res.get("ok"), "requested": res.get("requested"),
+            "already_ready": res.get("already_ready"), "done": res.get("done"),
+            "failed_count": res.get("failed_count"),
+            # 扩面结果：本批从 7709 直连拉进分钟库的标的数/根数
+            "minute_pull": res.get("minute_pull"),
+            "by_reason_count": res.get("by_reason_count") or {},
+            "error": res.get("error")}
+    state.setdefault("min30_prewarm", []).append(item)
+    if not res.get("ok") and res.get("failed_count"):
+        logger.warning("chan scheduler 盘中预热（%s）仍有 %s 只 30 分钟未就绪",
+                       slot, res.get("failed_count"))
+    return item
+
+
 def _run_once(now: datetime, boundary: Optional[str] = None,
               session_factory=None) -> Tuple[Dict[str, Any], bool]:
     """跑一轮并返回 (输出, 判定数据是否就绪)。异常不抛出（调度线程不能死）。"""
@@ -922,6 +978,9 @@ def _tick(now: Optional[datetime] = None, session_factory=None) -> Optional[Dict
     # 盘后 15:20 / 20:30 幂等补 30 分钟（只在未就绪时取数；不参与建单判定）
     if _min30_retry_slot(now):
         run_min30_retry(now)
+    # 盘中 14:15 预热（扩面 + 合成当日 30m），必须在 14:30 建单边界之前完成
+    if _min30_prewarm_slot(now):
+        run_min30_prewarm(now)
 
     b = _boundary_of(now)
     key = f"{day}|{b}" if b else None

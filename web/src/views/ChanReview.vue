@@ -19,7 +19,7 @@ import {
   submitChanReviewCaliber, getChanReviewCaliberJob,
   getChanDiscipline, getChanBacktestRuns, runChanBacktest, getChanBacktestReportUrl,
   getChanBacktestDetail, deleteChanBacktest,
-  getChanDataHealth, refreshChanData,
+  getChanDataHealth, refreshChanData, backfillChanMin30,
   getChanHoldingsCurve,
   getChanAccountHoldings, setChanPositionScope,
   getChanEntryProfile, setChanEntryProfile,
@@ -343,6 +343,33 @@ async function refreshData() {
     errorMsg.value = e?.response?.data?.message || e?.message || '数据刷新失败'
   } finally {
     refreshing.value = false
+  }
+}
+
+// ---- 补 30 分钟K（只动 30 分钟缓存；先扩面拉当日 1m，再按已收线根数补齐） ----
+const min30Busy = ref(false)
+async function backfillMin30() {
+  min30Busy.value = true
+  notice.value = ''
+  errorMsg.value = ''
+  try {
+    const r = await backfillChanMin30({ date: selectedDate.value || undefined, retries: 1 })
+    const pull = r?.minute_pull
+    const pullText = pull
+      ? `｜扩面：${pull.ok ? `请求 ${pull.requested ?? 0} 只 / 入库 ${pull.bars ?? 0} 根` : (pull.reason || '未执行')}`
+      : ''
+    if (r?.ok) {
+      notice.value = `30 分钟K 已就绪（${r.day}）：共 ${r.requested} 只，本次补齐 ${r.done} 只，耗时 ${r.elapsed_s}s${pullText}`
+    } else {
+      const reasons = Object.entries(r?.by_reason_text || {})
+        .map(([k, v]) => `${v} ${k}`).join('、')
+      errorMsg.value = `30 分钟K 仍有 ${r?.failed_count ?? 0} 只未就绪${reasons ? `（${reasons}）` : ''}${pullText}`
+    }
+    await loadHealth()
+  } catch (e: any) {
+    errorMsg.value = e?.response?.data?.message || e?.message || '补 30 分钟K 失败'
+  } finally {
+    min30Busy.value = false
   }
 }
 
@@ -1526,6 +1553,11 @@ void renderedMarkdown
       </span>
       <button class="btn btn-sm" :disabled="refreshing" @click="refreshData">
         {{ refreshing ? '同步中…' : '↻ 同步最新K线' }}
+      </button>
+      <button class="btn btn-sm" :disabled="min30Busy" data-test="chan-min30-backfill"
+              title="只补 30 分钟K：先拉当日 1 分钟数据入库，再按已收线根数补齐（14:30 确认依赖它）"
+              @click="backfillMin30">
+        {{ min30Busy ? '补数中…' : '⤓ 补 30 分钟K' }}
       </button>
     </PageHeader>
 

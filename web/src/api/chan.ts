@@ -742,8 +742,22 @@ export async function refreshChanData(req?: { codes?: string[]; count?: number; 
   return res.data.data
 }
 
-// ---------------- 盘中 30 分钟入场确认 ----------------
+/** 显式补 30 分钟K（只动 30 分钟缓存；幂等，只扫未就绪的票）。
+ *
+ * 复盘页「补 30 分钟」按钮用它：TQ 30m 盘中只到上一交易日，当日 30m 只能靠
+ * 分钟库 1m 聚合；该入口会先扩面拉当日 1m，再按「已收线根数」补齐。 */
+export async function backfillChanMin30(req?: { date?: string; codes?: string[]; retries?: number }) {
+  const res = await api.post<ApiResponse<{
+    ok: boolean; day: string; requested: number; already_ready: number
+    done: number; failed_count: number
+    by_reason_text: Record<string, string>
+    minute_pull?: { ok: boolean; requested?: number; bars?: number; reason?: string }
+    elapsed_s: number
+  }>>('/chan/data/min30/backfill', req || {})
+  return res.data.data
+}
 
+// ---------------- 盘中 30 分钟入场确认 ----------------
 export interface ChanIntradayRow {
   code: string
   name: string
