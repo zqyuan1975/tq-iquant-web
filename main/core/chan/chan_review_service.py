@@ -1029,17 +1029,25 @@ def _bar_sequence(day: str, codes: List[str],
     return out
 
 
-def intraday_review(day: str) -> Dict[str, Any]:
+def intraday_review(day: str, mode: Optional[str] = None) -> Dict[str, Any]:
     """「盘中 30 分钟信号复核」：该日候选池在**次日 14:30 收线根**的判定结果。
 
     口径与实盘判定完全同一份代码：``run_intraday`` → vendored
-    ``min30_entry_check``（MACD 金叉 + 底分型）＋ 同一 stale 闸（缺该日 14:30
+    ``min30_entry_check`` / ``min30_state_check`` ＋ 同一 stale 闸（缺该日 14:30
     收线根即判 stale，不拿上一根顶替）＋ 同一量能影子口径。
+
+    ``mode``（2026-12-04）＝**只读对照预览**：传 ``last_bar/any_bar/state_bar/
+    alive_bar`` 时按该口径重算（忽略已落盘的判定记录，因为记录是当时全局口径下
+    的结论），不写配置、不影响实盘；不传＝跟随全局（与实盘同源）。
+    返回值里 ``confirm_mode_from`` 标明来源：``config``（跟随全局）或 ``preview``。
 
     数据来源优先级：**已有判定记录**（``state/intraday_judge/<date>.json``，
     由调度器每次边界落盘）→ 缺失时用 30 分钟缓存按同一判据重算；每行标
     ``source``（记录/重算）。建单与成交来自 ``chan_order_sheet``（事实记录）。
     """
+    from .chan_engine_runner import valid_confirm_mode
+
+    preview = valid_confirm_mode(mode)
     norm = str(day).replace("-", "")
     if len(norm) != 8 or not norm.isdigit():
         return {"date": day, "rows": [], "error": "日期格式应为 YYYYMMDD"}
@@ -1072,13 +1080,15 @@ def intraday_review(day: str) -> Dict[str, Any]:
             base["rows"].append(c)
         return base
     base["trade_date"] = nxt
+    base["confirm_mode_from"] = "preview" if preview else "config"
     try:
         from .chan_engine_runner import confirm_mode_cfg
-        base["confirm_mode"] = confirm_mode_cfg()
+        base["confirm_mode"] = preview or confirm_mode_cfg()
     except Exception:  # noqa: BLE001 配置读不到不影响复核
-        base["confirm_mode"] = "last_bar"
+        base["confirm_mode"] = preview or "last_bar"
     codes = [c["code"] for c in base["candidates"]]
-    recorded = load_judge_day(nxt)
+    # 对照预览时不能沿用已落盘记录：那是当时全局口径下的结论，口径不同不可比。
+    recorded = {} if preview else load_judge_day(nxt)
     judged: Dict[str, Dict[str, Any]] = {}
     src: Dict[str, str] = {}
     for c in codes:
@@ -1087,16 +1097,17 @@ def intraday_review(day: str) -> Dict[str, Any]:
     miss = [c for c in codes if c not in judged]
     if miss:
         try:
-            # 复盘 14:30 重算与实盘同一口径：读当前配置（any_bar / last_bar），
-            # 不再因为 as_of 非空就静默退回 last_bar（2026-12-02）。
+            # 复盘 14:30 重算与实盘同一口径：默认读当前全局配置（last_bar/any_bar/
+            # state_bar/alive_bar），不因为 as_of 非空就静默退回 last_bar（2026-12-02）；
+            # 传了 mode 则为只读对照预览（2026-12-04），同样走同一份判据代码。
             from .chan_engine_runner import confirm_mode_cfg
-            _cm = confirm_mode_cfg()
+            _cm = preview or confirm_mode_cfg()
             base["confirm_mode"] = _cm
             res = run_intraday(codes=miss, include_forming=False, as_of=nxt,
                                expected_bar="14:30", confirm_mode=_cm)
             for r in res.get("rows") or []:
                 code = norm_code(r.get("code") or "")
-                judged[code], src[code] = r, "重算"
+                judged[code], src[code] = r, ("预览重算" if preview else "重算")
         except Exception as exc:  # noqa: BLE001
             base["error"] = f"次日 14:30 判定重算失败：{exc}"
     sheets = _sheets_of(nxt, codes)
@@ -1116,6 +1127,13 @@ def intraday_review(day: str) -> Dict[str, Any]:
             "volume_pass": shadow.get("pass"),
             "volume_threshold": shadow.get("threshold"),
             "judge_detail": j.get("detail"),
+            # 口径留痕（2026-12-04）：该行判定所用口径 + 状态/事件附加字段
+            "confirm_mode": j.get("confirm_mode") or base.get("confirm_mode"),
+            "golden_state": j.get("golden_state"),
+            "just_crossed": j.get("just_crossed"),
+            "end_state_ok": j.get("end_state_ok"),
+            "hit_bars": j.get("hit_bars"),
+            "checked_bars": j.get("checked_bars"),
             "ordered": bool(sh),
             "filled": bool(sh.get("filled_qty")),
             "order": sh or None,

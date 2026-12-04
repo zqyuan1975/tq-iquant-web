@@ -80,9 +80,46 @@ def chan_pools(date: str = Query(..., description="YYYYMMDD")):
 
 @router.get("/review/intraday")
 @_vendor_guarded
-def review_intraday(date: str = Query(..., description="YYYYMMDD")):
-    """盘中 30 分钟信号复核：该日候选池在次日 14:30 收线根的判定/建单/成交。"""
-    return ok(review.intraday_review(date))
+def review_intraday(date: str = Query(..., description="YYYYMMDD"),
+                    mode: Optional[str] = Query(
+                        default=None,
+                        description="确认口径对照预览：last_bar/any_bar/state_bar/alive_bar；"
+                                    "不传＝跟随全局（与实盘同源）")):
+    """盘中 30 分钟信号复核：该日候选池在次日 14:30 收线根的判定/建单/成交。
+
+    ``mode`` 只做**只读对照**（不写配置、不影响实盘）；不传时与实盘同源。
+    """
+    return ok(review.intraday_review(date, mode=mode))
+
+
+@router.get("/confirm-mode")
+def confirm_mode_get():
+    """30 分钟确认口径（全局开关）：当前值 + 四种口径说明 + 与实盘同源标记。"""
+    from core.chan import chan_confirm_mode as cm
+    return ok(cm.describe())
+
+
+@router.post("/confirm-mode")
+def confirm_mode_set(payload: Dict[str, Any] = Body(...), db=Depends(_db)):
+    """切换 30 分钟确认口径（复盘/实盘共用同一份配置，切换即继承）。
+
+    必须填操作人与原因：连同 from→to 写入审计台账。只影响之后的判定，
+    已有命令单按建单时口径执行。
+    """
+    from core.chan import chan_audit
+    from core.chan import chan_confirm_mode as cm
+    operator = str(payload.get("operator") or "").strip()
+    bad = chan_audit.text_len_error(operator, "操作人", 2, 40)
+    if bad:
+        return err(400, bad)
+    reason = str(payload.get("reason") or "").strip()
+    if not reason:
+        return err(400, "必须填写切换原因（审计留痕用）")
+    try:
+        out = cm.set_mode(db, payload.get("confirm_mode"), operator, reason)
+    except ValueError as exc:
+        return err(400, str(exc))
+    return ok(out)
 
 
 @router.get("/drill")
@@ -504,7 +541,8 @@ def backtest_run(payload: Dict[str, Any] = Body(...), db=Depends(_db)):
         codes = [c.strip() for c in codes.split(",") if c.strip()]
     return ok(backtest.run_backtest(
         db, start, end, codes, payload.get("name"),
-        fill_mode=payload.get("fill_mode")))
+        fill_mode=payload.get("fill_mode"),
+        confirm_mode=payload.get("confirm_mode")))
 
 
 @router.get("/backtest/runs")

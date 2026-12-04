@@ -1494,3 +1494,39 @@ export async function setChanEntryProfile(payload: {
   )
   return res.data.data
 }
+
+// ---- 30 分钟确认口径（第二级，全局开关，复盘=实盘同源） ----
+
+export type ChanConfirmModeKey = 'last_bar' | 'any_bar' | 'state_bar' | 'alive_bar'
+
+export interface ChanConfirmModeOption {
+  key: ChanConfirmModeKey
+  label: string
+  description: string
+  current: boolean
+}
+
+export interface ChanConfirmMode {
+  confirm_mode: ChanConfirmModeKey
+  confirm_mode_label: string
+  modes: ChanConfirmModeOption[]
+  options: string[]
+  scope_note: string
+  inherited_by_live: boolean
+}
+
+export async function getChanConfirmMode() {
+  const res = await api.get<ApiResponse<ChanConfirmMode>>('/chan/confirm-mode')
+  return res.data.data
+}
+
+export async function setChanConfirmMode(payload: {
+  confirm_mode: ChanConfirmModeKey
+  operator: string
+  reason: string
+}) {
+  const res = await api.post<ApiResponse<ChanConfirmMode & { changed: boolean; from: string; to: string }>>(
+    '/chan/confirm-mode', payload,
+  )
+  return res.data.data
+}

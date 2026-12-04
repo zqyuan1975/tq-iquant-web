@@ -125,11 +125,21 @@ class CodeMinute:
         引入未来根）；0 = 全历史（默认，口径最严格）。
 
         ``mode``（与实盘同一开关 ``chan.confirm_mode``）：
-          * ``last_bar``（默认，现状）：只看 ``label`` 那一根（14:00–14:30 收线）；
+          * ``last_bar``（默认，现状）：只看 ``label`` 那一根（14:00–14:30 收线），
+            金叉取「当根事件」（``dif[-2]<=dea[-2] and dif[-1]>dea[-1]``）；
           * ``any_bar``：``10:00…label`` 逐根判，任一根成立即算数，首个成立的根
             记在 ``hit_bar``；该根缺失（停牌/半天/无数据）就跳过，不拿上一根顶替。
-        两种口径都只用 ≤ ``label`` 的根，15:00 根永不参与。
+          * ``state_bar``（2026-12-04）：只看 ``label`` 那一根，但金叉取「状态」
+            （``dif[-1] > dea[-1]``，即金叉后未死叉），底分型仍要求为底；
+          * ``alive_bar``（2026-12-04）：当日曾出现一次「事件成立」（金叉当根 +
+            底分型），且 ``label`` 那一根仍是金叉状态 + 底分型——对应「盘中成立过、
+            中间死叉过、14:30 又恢复成立」也算数，只要 14:30 收线时状态在。
+        四种口径都只用 ≤ ``label`` 的根，15:00 根永不参与。
         """
+        if str(mode) == "state_bar":
+            return self._confirm_state(day, label, tail)
+        if str(mode) == "alive_bar":
+            return self._confirm_alive(day, label, tail)
         if str(mode) != "any_bar":
             from core.chan import min30_entry_check
 
@@ -143,6 +153,82 @@ class CodeMinute:
             out["last_label"] = str(frame["date"].iloc[-1])
             return out
         return self._confirm_any(day, label, tail)
+
+    def _frame_at(self, day: str, label: str, tail: int = 0):
+        """取「标签 ≤ day label」那一根收盘时的 30 分钟帧（该根必须真实存在）。"""
+        cut = f"{str(day)[:10]} {label}"
+        frame = self.bars30[self.bars30["date"] <= cut]
+        if len(frame) == 0 or str(frame["date"].iloc[-1]) != cut or len(frame) < 30:
+            return None
+        if tail and tail > 0:
+            frame = frame.iloc[-int(tail):]
+        return frame
+
+    def _confirm_state(self, day: str, label: str = "14:30",
+                       tail: int = 0) -> Dict[str, Any]:
+        """``state_bar``：只认 ``label`` 那一根，金叉按**状态**（未死叉）判。"""
+        from core.chan import min30_state_check
+
+        frame = self._frame_at(day, label, tail)
+        if frame is None:
+            return {"entry_ok": False, "detail": "30分钟数据不足或该根缺失",
+                    "mode": "state_bar", "hit_bar": None, "checked_bars": [],
+                    "hits": []}
+        out = dict(min30_state_check(frame))
+        out.update({"mode": "state_bar", "hit_bar": str(label) if out.get("entry_ok") else None,
+                    "checked_bars": [str(label)], "hits": [str(label)] if out.get("entry_ok") else [],
+                    "bars": int(len(frame)), "last_label": str(frame["date"].iloc[-1])})
+        out["detail"] = "state_bar：%s 收线 %s" % (label, out.get("detail", ""))
+        return out
+
+    def _confirm_alive(self, day: str, label: str = "14:30",
+                       tail: int = 0) -> Dict[str, Any]:
+        """``alive_bar``：盘中曾「事件成立」+ ``label`` 根仍是金叉状态 + 底分型。
+
+        对应口径：「10:00 起逐根判，成立→消失→又成立都允许，只要 14:30 收线时
+        仍处于成立状态就成交」。与 ``any_bar`` 的区别是**不锁定首个命中根**，
+        与 ``state_bar`` 的区别是**要求当日盘中确实出现过一次金叉当根**。
+        """
+        from core.chan import min30_entry_check, min30_state_check
+
+        day = str(day)[:10]
+        bars = [b for b in CONFIRM_BARS if b <= str(label)]
+        checked: List[str] = []
+        hits: List[str] = []
+        for b in bars:
+            frame = self._frame_at(day, b, tail)
+            if frame is None:
+                continue
+            checked.append(b)
+            if min30_entry_check(frame).get("entry_ok"):
+                hits.append(b)
+        last = self._frame_at(day, str(label), tail)
+        end_state = dict(min30_state_check(last)) if last is not None else {
+            "entry_ok": False, "detail": "该根缺失", "golden_state": False,
+            "bottom_fractal": False}
+        alive = bool(hits) and bool(end_state.get("entry_ok"))
+        out = dict(end_state)
+        out.update({
+            "entry_ok": alive,
+            "mode": "alive_bar",
+            "hit_bar": hits[0] if hits else None,
+            "hit_bars": hits,
+            "checked_bars": checked,
+            "crossed_bars": hits,
+            "end_state_ok": bool(end_state.get("entry_ok")),
+            "end_golden_state": bool(end_state.get("golden_state")),
+            "end_bottom_fractal": bool(end_state.get("bottom_fractal")),
+        })
+        if alive:
+            out["detail"] = ("alive_bar：盘中 %s 曾成立，%s 收线仍成立（%s）"
+                             % ("/".join(hits), label, end_state.get("detail", "")))
+        elif not hits:
+            out["detail"] = ("alive_bar：%s 盘中均无「金叉当根+底分型」（共 %d 根）"
+                             % ("/".join(checked) or "—", len(checked)))
+        else:
+            out["detail"] = ("alive_bar：盘中 %s 曾成立，但 %s 收线已不成立（%s）"
+                             % ("/".join(hits), label, end_state.get("detail", "")))
+        return out
 
     def _confirm_any(self, day: str, label: str = "14:30",
                      tail: int = 0) -> Dict[str, Any]:

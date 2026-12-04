@@ -22,12 +22,15 @@ import {
   getChanDataHealth, refreshChanData,
   getChanHoldingsCurve,
   getChanAccountHoldings, setChanPositionScope,
+  getChanEntryProfile, setChanEntryProfile,
+  getChanConfirmMode, setChanConfirmMode,
   type ChanAcctHoldingsView,
   type ChanSignalRow, type ChanDiscipline,
   type ChanBacktestRun, type ChanDataHealth,
   type ChanReviewDateStatus, type ChanReviewIntradayRow,
   type ChanReviewDataLimit, type ChanPoolsView,
   type ChanUniverseStatus, type ChanCaliberCompare,
+  type ChanEntryProfile, type ChanConfirmMode,
 } from '../api/chan'
 import ChanPoolsCompare from '../components/ChanPoolsCompare.vue'
 import ChanAccountHoldingsPanel from '../components/ChanAccountHoldings.vue'
@@ -1395,9 +1398,104 @@ function renderCurve() {
 }
 watch(tab, (t) => { if (t === 'review') nextTick(renderCurve) })
 
+// ---- 两级判定口径（顺序固定：① 出池口径 → ② 30 分钟确认）----
+// 两级都是**全局开关**：复盘与实盘读同一份配置，在复盘页切换＝实盘下一轮继承；
+// 已有命令单按建单时口径执行。第一级决定「有没有候选」，第二级只对第一级的候选生效。
+const entryProfile = ref<ChanEntryProfile | null>(null)
+const confirmMode = ref<ChanConfirmMode | null>(null)
+const profileBusy = ref(false)
+/** b/c/d 是本次沟通对三种新确认口径的简称，a 为原默认档 */
+const MODE_BADGE: Record<string, string> = {
+  last_bar: 'a', any_bar: 'b', state_bar: 'c', alive_bar: 'd',
+}
+const ENTRY_GATE_KEYS_UI = ['weekly_trend', 'amount_min', 'structure_target_r',
+                            'market_breadth', 'growth_line', 'same_sector']
+
+const entryProfileText = computed(() => {
+  const p = entryProfile.value
+  if (!p) return '读取中…'
+  const sw = p.switches || {}
+  const on = ENTRY_GATE_KEYS_UI.filter(k => sw[k]).length
+  return on === 0
+    ? '六道入场闸全关（仅三步法前置闸 + 风控生效）'
+    : `六道入场闸 ${on}/${ENTRY_GATE_KEYS_UI.length} 开`
+})
+
+async function loadProfiles() {
+  // 逐级独立取数：任一级失败（含测试桩缺方法）都只是该级显示为空，不牵连另一级。
+  try { entryProfile.value = await getChanEntryProfile() }
+  catch { entryProfile.value = null }
+  try { confirmMode.value = await getChanConfirmMode() }
+  catch { confirmMode.value = null }
+}
+
+/** 两级串联的实际数字：① 的产出就是 ② 的输入（① 为 0 时 ② 必然无信号） */
+const cascade = computed(() => {
+  const d = intraday.value
+  if (!d) return null
+  const rows = d.rows || []
+  const okRows = rows.filter(r => r.entry_ok)
+  return {
+    pool: (d.candidates || []).length,
+    judged: rows.length,
+    ok: okRows.length,
+    hitBars: okRows.map(r => r.first_signal_bar).filter(Boolean).slice(0, 6) as string[],
+  }
+})
+
+/** 切换口径统一走审计：先确认影响面，再收操作人与原因 */
+function askAudit(title: string): { operator: string; reason: string } | null {
+  if (!window.confirm(title)) return null
+  const operator = (window.prompt('操作人（审计留痕，2–40 字）') || '').trim()
+  if (!operator) return null
+  const reason = (window.prompt('切换原因（审计留痕）') || '').trim()
+  if (!reason) return null
+  return { operator, reason }
+}
+
+async function switchEntryProfile() {
+  const cur = entryProfile.value
+  if (!cur || profileBusy.value) return
+  const next: 'strict' | 'loose' = cur.entry_profile === 'strict' ? 'loose' : 'strict'
+  const label = next === 'loose' ? '宽松口径（关闭六道入场闸）' : '严格口径（六道入场闸全开）'
+  const audit = askAudit(
+    `第一级「出池口径」切换到：${label}？\n\n`
+    + '这是全局开关：实盘 14:30 建单轮次立即继承；已有命令单按建单时口径执行。\n'
+    + '三步法前置闸（妖股 / 威科夫≥2 / 均线≥5）与风控不受影响。')
+  if (!audit) return
+  profileBusy.value = true
+  try {
+    entryProfile.value = await setChanEntryProfile({ entry_profile: next, ...audit })
+    notice.value = `出池口径已切到${entryProfile.value.entry_profile_label}，候选池将按新口径重算`
+    await Promise.all([loadReview(), loadIntraday()])
+    if (tab.value === 'signals') await loadSignals()
+  } catch (e: any) {
+    errorMsg.value = e?.response?.data?.message || e?.message || '出池口径切换失败'
+  } finally { profileBusy.value = false }
+}
+
+async function switchConfirmMode(key: string, label: string) {
+  if (!confirmMode.value || profileBusy.value) return
+  if (confirmMode.value.confirm_mode === key) return
+  const audit = askAudit(
+    `第二级「30 分钟确认」切换到：${label}？\n\n`
+    + '这是全局开关：复盘（含历史复核重算）与实盘 14:30 建单轮次读同一份配置，切换即继承。\n'
+    + '只改「入场确认」，不改出池、仓位、止损止盈与熔断。')
+  if (!audit) return
+  profileBusy.value = true
+  try {
+    confirmMode.value = await setChanConfirmMode({ confirm_mode: key as any, ...audit })
+    notice.value = `30 分钟确认已切到「${confirmMode.value.confirm_mode_label}」`
+    await loadIntraday()
+  } catch (e: any) {
+    errorMsg.value = e?.response?.data?.message || e?.message || '确认口径切换失败'
+  } finally { profileBusy.value = false }
+}
+
 onMounted(async () => {
   void loadUniverse()
   void loadChain()
+  void loadProfiles()
   await loadHealth()
   await loadDates()
   await Promise.all([loadReview(), loadDiscipline(), loadRuns(), loadCurve()])
@@ -1430,6 +1528,89 @@ void renderedMarkdown
         {{ refreshing ? '同步中…' : '↻ 同步最新K线' }}
       </button>
     </PageHeader>
+
+    <!-- 两级判定口径（顺序固定：① 出池口径 → ② 30 分钟确认｜两级均为全局开关，实盘继承） -->
+    <div class="card" style="padding:12px 14px;margin-bottom:12px" data-test="chan-profile-cascade">
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <strong style="font-size:13px">判定口径</strong>
+        <span style="font-size:12px;color:var(--ink-faint)">
+          先定①出池（有没有候选），再定②确认（候选能不能成交）；两级都是全局开关，实盘同步继承
+        </span>
+        <span style="flex:1" />
+        <button class="btn btn-sm" :disabled="profileBusy" @click="loadProfiles">刷新</button>
+      </div>
+
+      <!-- ① 出池口径：六道入场闸开 / 关 -->
+      <div style="display:flex;align-items:flex-start;gap:10px;margin-top:12px">
+        <span class="status-chip" style="font-weight:600;flex:0 0 auto">① 出池口径</span>
+        <div style="flex:1;min-width:0">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span class="status-chip" data-test="chan-entry-profile-chip">
+              <span class="status-dot" :class="entryProfile?.entry_profile === 'loose' ? 'offline' : 'online'" />
+              {{ entryProfile?.entry_profile_label || '读取中…' }}
+            </span>
+            <span style="font-size:12px;color:var(--ink-soft)">{{ entryProfileText }}</span>
+            <button class="btn btn-sm" :disabled="profileBusy || !entryProfile" @click="switchEntryProfile">
+              切换到{{ entryProfile?.entry_profile === 'strict' ? '宽松' : '严格' }}
+            </button>
+          </div>
+          <div style="margin-top:4px;font-size:12px;color:var(--ink-faint)">
+            六道入场闸：周线↑ / 成交额 &gt;0.8 亿 / 结构目标位+R / 市场宽度 / 成长股禁买线 / 同板块≤2。
+            宽松档关闭这六道，复现「任一买点成立即出票」；三步法前置闸（妖股 / 威科夫≥2 / 均线≥5）与风控永不放宽。
+          </div>
+        </div>
+      </div>
+
+      <div style="margin:8px 0 8px 30px;font-size:12px;color:var(--ink-faint);border-left:2px solid var(--line);padding-left:10px">
+        ↓ ① 决定候选池规模；① 无候选时 ② 没有输入（确认模式不产生信号）
+      </div>
+
+      <!-- ② 30 分钟确认：a / b / c / d -->
+      <div style="display:flex;align-items:flex-start;gap:10px">
+        <span class="status-chip" style="font-weight:600;flex:0 0 auto">② 30分钟确认</span>
+        <div style="flex:1;min-width:0">
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+            <span class="status-chip" data-test="chan-confirm-mode-chip">
+              {{ confirmMode?.confirm_mode_label || '读取中…' }}
+            </span>
+            <button v-for="m in (confirmMode?.modes || [])" :key="m.key"
+                    class="btn btn-sm"
+                    :class="{ 'btn-primary': m.current }"
+                    :title="m.description"
+                    :disabled="profileBusy || m.current"
+                    :data-test="`chan-confirm-mode-${m.key}`"
+                    @click="switchConfirmMode(m.key, m.label)">
+              {{ MODE_BADGE[m.key] || '' }} · {{ m.label }}
+            </button>
+          </div>
+          <div style="margin-top:4px;font-size:12px;color:var(--ink-soft)">
+            {{ (confirmMode?.modes || []).find(m => m.current)?.description }}
+          </div>
+          <div style="margin-top:4px;font-size:12px;color:var(--ink-faint)">
+            {{ confirmMode?.scope_note }}
+          </div>
+          <!-- 两级串联的实际数字：① 的产出就是 ② 的输入 -->
+          <div v-if="cascade" style="margin-top:8px;font-size:12px;line-height:1.6"
+               :style="cascade.pool === 0 ? 'color:var(--warn)' : 'color:var(--ink-soft)'"
+               data-test="chan-cascade-chain">
+            <template v-if="cascade.pool === 0">
+              ① 出池 <strong>0</strong> 只 → ② 没有候选可确认：此时无论选哪个确认模式都不会产生信号，
+              应先放宽①（出池口径）或检查买点 / 30 分钟数据，而不是调②。
+            </template>
+            <template v-else>
+              ① 出池 <strong>{{ cascade.pool }}</strong> 只 → ② 判定 {{ cascade.judged }} 只，
+              确认成立 <strong>{{ cascade.ok }}</strong> 只
+              <span v-if="cascade.hitBars.length">（首个成立根：{{ cascade.hitBars.join('、') }}）</span>
+            </template>
+          </div>
+        </div>
+      </div>
+
+      <div v-if="(entryProfile?.in_flight?.count || 0) > 0"
+           style="margin-top:8px;font-size:12px;color:var(--warn)">
+        在途命令单 {{ entryProfile?.in_flight?.count }} 张：按建单时口径继续执行，不受本次切换影响。
+      </div>
+    </div>
 
     <!-- 缠论票池：来源/规模/缠论自有筛选阈值（底部可手动重建） -->
     <div class="card" style="padding:12px 14px;margin-bottom:12px" data-test="chan-universe">

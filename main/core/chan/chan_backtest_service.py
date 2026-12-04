@@ -502,7 +502,7 @@ def _funnel_notes(gates: Dict[str, Any], n_trades: int, n_days: int) -> List[str
     return out
 
 
-def _engine_config() -> Dict[str, Any]:
+def _engine_config(confirm_mode: Optional[str] = None) -> Dict[str, Any]:
     """回测引擎口径覆盖（平台配置 chan.backtest → vendored 引擎 config）。
 
     默认值即实盘口径：T+1 14:30 的 30 分钟根确认、14:31–14:50 的 1 分钟 VWAP、
@@ -521,8 +521,10 @@ def _engine_config() -> Dict[str, Any]:
             out[key] = bt[key]
     # 30 分钟确认口径：与实盘同一个开关（chan.confirm_mode），不放在 backtest 段，
     # 避免回测/实盘各配一份出现「一边买一边不买」。默认 last_bar = 现状。
-    from .chan_engine_runner import confirm_mode_cfg
-    out["confirm_mode"] = confirm_mode_cfg()
+    # 2026-12-04：``confirm_mode`` 可单次覆盖（只落 params_snapshot，不改全局），
+    # 用于 b/c/d 三种口径的对照回测。
+    from .chan_engine_runner import confirm_mode_cfg, valid_confirm_mode
+    out["confirm_mode"] = valid_confirm_mode(confirm_mode) or confirm_mode_cfg()
     # 入场口径档位（2026-12-02）：与实盘同源（热读同一出口），回测必须同参，
     # 否则「实盘出票、回测不出」不可复现。
     from . import chan_entry_profile as entry_profile
@@ -540,12 +542,18 @@ def _engine_config() -> Dict[str, Any]:
 
 def run_backtest(db, start: str, end: str, codes: Optional[List[str]] = None,
                  name: Optional[str] = None,
-                 fill_mode: Optional[str] = None) -> Dict[str, Any]:
+                 fill_mode: Optional[str] = None,
+                 confirm_mode: Optional[str] = None) -> Dict[str, Any]:
     """同步执行回测并落 chan_backtest_run。
 
     ``fill_mode``（2026-12-01）：单次覆盖成交价口径——``vwap``（默认）或
     ``first_tick``（14:31 首分钟开盘价 + 滑点）。不传即用
     ``chan.backtest.fill.mode``（默认 vwap，行为不变）。
+
+    ``confirm_mode``（2026-12-04）：单次覆盖 30 分钟确认口径——``last_bar`` /
+    ``any_bar`` / ``state_bar`` / ``alive_bar``。不传即用全局
+    ``chan.confirm_mode``（与实盘同源）；覆盖值只写进本次
+    ``params_snapshot``，**不改配置、不影响实盘**。
     """
     from core.models import ChanBacktestRun
     from core.engine.evaluator import Evaluator
@@ -570,7 +578,7 @@ def run_backtest(db, start: str, end: str, codes: Optional[List[str]] = None,
         # 组合级 PIT 回测（2026-11-27）：投研结论逐日复现 + 历史仓位/净值重建。
         from .chan_engine_runner import run_portfolio_engine
         index_rows = _load_index_rows(end)
-        engine_cfg = _engine_config()
+        engine_cfg = _engine_config(confirm_mode=confirm_mode)
         # 同板块 ≤2：行业映射取投资看板的 PIT 快照（board_stock_snapshots），
         # 与实盘 chan_sector_service 同源；早于最早快照的日期在引擎内记为未知。
         from .chan_sector_service import history as _sector_history, coverage as _sector_cov

@@ -43,6 +43,9 @@ ACTION_FILL_CALIBER = "fill_caliber"
 ACTION_MONTH_LIQUIDATE = "month_drawdown_liquidate"
 #: 入场口径档位切换（2026-12-02）：操作人 / 时间 / 从哪档到哪档
 ACTION_ENTRY_PROFILE = "entry_profile_change"
+#: 30分钟确认口径切换（2026-12-04）：全局开关，复盘与实盘同源
+ACTION_CONFIRM_MODE = "confirm_mode_change"
+
 
 TARGET_BACKTEST = "chan_backtest_run"
 TARGET_SHEET = "chan_order_sheet"

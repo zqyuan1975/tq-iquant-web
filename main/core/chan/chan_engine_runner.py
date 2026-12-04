@@ -999,20 +999,31 @@ def holdings_closed_bar_only() -> bool:
 CONFIRM_BARS = ("10:00", "10:30", "11:00", "11:30", "13:30", "14:00", "14:30")
 
 
+def valid_confirm_mode(value) -> Optional[str]:
+    """把外部传入的口径规范化：合法返回原值，非法/空返回 None（＝跟随全局）。"""
+    try:
+        from core.chan.chan_confirm_mode import MODES
+    except Exception:  # noqa: BLE001
+        MODES = ("last_bar", "any_bar", "state_bar", "alive_bar")
+    v = str(value or "").strip()
+    return v if v in MODES else None
+
+
 def confirm_mode_cfg() -> str:
-    """30 分钟确认口径（config ``chan.confirm_mode``）：last_bar（默认）| any_bar。
+    """30 分钟确认口径（config ``chan.confirm_mode``）：
+
+    ``last_bar``（默认）| ``any_bar`` | ``state_bar`` | ``alive_bar``。
 
     实盘（调度器 14:30 轮次）与回测（``chan_backtest_service`` → 引擎
-    ``confirm_mode``）都通过本函数取值 → 只有一个开关，不存在各配一份。
-    非法/缺失一律回落 ``last_bar``（现状），保证不改默认语义。
+    ``confirm_mode``）**都经** ``core.chan.chan_confirm_mode`` 取值 → 只有一个
+    开关，不存在各配一份（复盘切换即实盘继承）。非法/缺失一律回落
+    ``last_bar``（现状），保证不改默认语义。
     """
     try:
-        from core.config import load_config
-        ch = (load_config() or {}).get("chan") or {}
-        mode = str(ch.get("confirm_mode") or "last_bar").strip()
+        from core.chan import chan_confirm_mode
+        return chan_confirm_mode.mode()
     except Exception:  # noqa: BLE001
         return "last_bar"
-    return mode if mode in ("last_bar", "any_bar") else "last_bar"
 
 
 def run_holdings(positions: List[Dict[str, Any]], asof: Optional[str] = None,
@@ -1342,6 +1353,14 @@ cfg = json.load(open(inp, encoding="utf-8"))
 from data.tdx_client import load_kline_cache
 from core.chan import min30_entry_check
 
+
+def _state_check(df):
+    # 延迟导入：state_bar / alive_bar 才用；其它口径不需要该函数存在
+    # （测试用桩 vendored 根只提供 min30_entry_check）。
+    from core.chan import min30_state_check
+    return min30_state_check(df)
+
+
 # 个股名称来自 TQ 股票列表缓存（state/name_map.json）
 try:
     _NAME_MAP = (json.load(open(os.path.join(root, "state", "name_map.json"),
@@ -1488,6 +1507,45 @@ for raw_code in cfg["codes"]:
     # （可关）确认根为阳线。阈值来自平台 config chan.intraday_volume_shadow。
     shadow = _volume_shadow(use)
     extra = {}
+    if mode == "state_bar" and expected:
+        # state_bar（2026-12-04）：只认 14:30 那一根，金叉按「状态」判
+        # （DIF>DEA 未死叉即算，不要求当根上穿）。成交窗口仍是 14:31–14:50。
+        st = _state_check(use)
+        e = {"entry_ok": bool(st.get("entry_ok")),
+             "macd_golden_cross": bool(st.get("golden_state")),
+             "bottom_fractal": bool(st.get("bottom_fractal")),
+             "detail": "state_bar：%s 收线 %s" % (expected, st.get("detail", ""))}
+        extra = {"confirm_mode": "state_bar",
+                 "golden_state": bool(st.get("golden_state")),
+                 "just_crossed": bool(st.get("just_crossed")),
+                 "checked_bars": [expected],
+                 "hit_bars": [expected] if st.get("entry_ok") else [],
+                 "first_hit_bar": expected if st.get("entry_ok") else None}
+    elif mode == "alive_bar" and expected:
+        # alive_bar（2026-12-04）：盘中 10:00…14:30 出现过「金叉当根+底分型」，
+        # 且 14:30 收线仍是 DIF>DEA + 底分型。允许「成立→消失→又成立」。
+        scan = _scan_any_bars(use, ref_date)
+        st = _state_check(use)
+        alive = bool(scan["hits"]) and bool(st.get("entry_ok"))
+        e = {"entry_ok": alive,
+             "macd_golden_cross": bool(st.get("golden_state")),
+             "bottom_fractal": bool(st.get("bottom_fractal")),
+             "detail": ""}
+        if alive:
+            e["detail"] = "alive_bar：盘中 %s 曾成立，%s 收线仍成立（%s）" % (
+                "/".join(scan["hits"]), expected, st.get("detail", ""))
+        elif not scan["hits"]:
+            e["detail"] = "alive_bar：%s 盘中均无「金叉当根+底分型」（共 %d 根）" % (
+                "/".join(scan["checked"]) or "—", len(scan["checked"]))
+        else:
+            e["detail"] = "alive_bar：盘中 %s 曾成立，但 %s 收线已不成立（%s）" % (
+                "/".join(scan["hits"]), expected, st.get("detail", ""))
+        extra = {"confirm_mode": "alive_bar",
+                 "first_hit_bar": scan["hits"][0] if scan["hits"] else None,
+                 "hit_bars": scan["hits"], "checked_bars": scan["checked"],
+                 "end_state_ok": bool(st.get("entry_ok")),
+                 "end_golden_state": bool(st.get("golden_state")),
+                 "end_bottom_fractal": bool(st.get("bottom_fractal"))}
     if mode == "any_bar" and expected:
         # any_bar（2026-12-01，可选口径）：当日 10:00…14:30 任一根成立即算数；
         # 成交窗口仍是 14:31–14:50，15:00 根不参与。首个成立的根留档 first_hit_bar。
@@ -1559,7 +1617,7 @@ def run_intraday(codes: List[str], include_forming: bool = False,
     """
     root = vendor_path()
     exp = str(expected_bar or ("14:30" if as_of else "")).strip()
-    if str(confirm_mode or "").strip() in ("last_bar", "any_bar"):
+    if str(confirm_mode or "").strip() in ("last_bar", "any_bar", "state_bar", "alive_bar"):
         mode = str(confirm_mode).strip()
     elif exp == "14:30":
         mode = confirm_mode_cfg()

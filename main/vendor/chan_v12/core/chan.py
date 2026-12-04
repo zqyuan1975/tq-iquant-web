@@ -416,6 +416,49 @@ def min30_entry_check(df_30m: pd.DataFrame) -> Dict[str, Any]:
     return out
 
 
+def min30_state_check(df_30m: pd.DataFrame) -> Dict[str, Any]:
+    """30分钟级别买入确认（**状态**口径，2026-12-04 新增，平台专用）。
+
+    与 ``min30_entry_check`` 的唯一区别：金叉判的是**状态**而不是**当根事件**。
+
+      * ``min30_entry_check``：``dif[-1] > dea[-1] and dif[-2] <= dea[-2]``
+        —— 金叉必须**恰好发生在最后一根**（事件定义），所以只认 14:30 那根时
+        命中率仅约 1.8%（金叉落点平均 1/15 撞上指定根）。
+      * 本函数：``dif[-1] > dea[-1]`` —— 只要最后一根**仍处于金叉状态**
+        （未死叉），底分型为底即算成立（状态定义），全市场命中率约 26.7%。
+
+    只改「金叉」的语义，底分型仍是 ``last_fractal(df)["type"] == "bottom"``；
+    数据不足 30 根同样 fail-closed。**不改 ``min30_entry_check``**，保证与来源
+    项目 ``chan-woolfolk-quant_v1.2`` 的判据逐字一致。
+    """
+    from core.indicators import last_fractal, macd
+
+    out = {"entry_ok": False, "detail": ""}
+    if df_30m is None or len(df_30m) < 30:
+        out["detail"] = "30分钟数据不足"
+        return out
+
+    m = macd(df_30m["close"])
+    lf = last_fractal(df_30m)
+    dif_last = float(m["dif"].iloc[-1])
+    dea_last = float(m["dea"].iloc[-1])
+    dif_prev = float(m["dif"].iloc[-2])
+    dea_prev = float(m["dea"].iloc[-2])
+    golden_state = dif_last > dea_last
+    just_crossed = golden_state and dif_prev <= dea_prev
+    has_bottom = lf["type"] == "bottom"
+
+    out["macd_golden_cross"] = bool(golden_state)
+    out["golden_state"] = bool(golden_state)
+    out["just_crossed"] = bool(just_crossed)
+    out["bottom_fractal"] = bool(has_bottom)
+    out["entry_ok"] = bool(golden_state and has_bottom)
+    out["detail"] = (f"30分MACD{'多头（金叉状态）' if golden_state else '空头（未金叉）'}"
+                     f"{'·当根金叉' if just_crossed else ''}；"
+                     f"底分型{'有' if has_bottom else '无'}")
+    return out
+
+
 # ============================================================
 # 7. 月线趋势判断（V1.0手册：选股初筛参考）
 # ============================================================

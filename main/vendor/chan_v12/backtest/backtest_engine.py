@@ -610,10 +610,12 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
     confirm_label = str(fill_cfg.get("confirm_label") or "14:30")
     confirm_tail = int(cfg.get("confirm_tail_bars") or 0)
     #: 30 分钟确认口径：last_bar（默认，现状）| any_bar（10:00…14:30 任一根成立）
-    #: 与实盘同一开关（平台 config.yaml chan.confirm_mode），判据同一份
-    #: ``min30_entry_check``；两种口径的成交窗口都是 14:31–14:50。
+    #: | state_bar（14:30 那根按「金叉状态」判）| alive_bar（盘中曾成立且 14:30
+    #: 仍是金叉状态）。与实盘同一开关（平台 config.yaml chan.confirm_mode），
+    #: 判据同一份 ``min30_entry_check`` / ``min30_state_check``；成交窗口都是
+    #: 14:31–14:50。
     confirm_mode = str(cfg.get("confirm_mode") or "last_bar")
-    if confirm_mode not in ("last_bar", "any_bar"):
+    if confirm_mode not in ("last_bar", "any_bar", "state_bar", "alive_bar"):
         confirm_mode = "last_bar"
     allow_30m_open = bool(fill_cfg.get("allow_30m_open_fallback", True))
     allow_daily_close = bool(fill_cfg.get("allow_daily_close_fallback", True))
@@ -1072,7 +1074,10 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
                             "detail": conf.get("detail"), "mode": confirm_mode,
                             "hit_bar": conf.get("hit_bar"),
                             "hits": conf.get("hits"),
-                            "checked_bars": conf.get("checked_bars")},
+                            "checked_bars": conf.get("checked_bars"),
+                            "end_state_ok": conf.get("end_state_ok"),
+                            "end_golden_state": conf.get("end_golden_state"),
+                            "end_bottom_fractal": conf.get("end_bottom_fractal")},
             }
             held_value += cost_in
 
@@ -1288,9 +1293,14 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
          + ("（默认 VWAP）" if fill_mode == "vwap" else
             "（first_tick：14:31 首分钟开盘价 + 滑点，用于对照实盘「基准价+1 tick」）")),
         (f"30分钟确认口径：{confirm_mode}"
-         + ("（默认：只认 14:30 那根收线根）" if confirm_mode == "last_bar" else
-            "（10:00…14:30 任一根成立即算数，首个成立的根记在 confirm_bar；"
-            "15:00 根不参与）")),
+         + {"last_bar": "（默认：只认 14:30 那根收线根，金叉须在该根当根上穿）",
+            "any_bar": "（10:00…14:30 任一根成立即算数，首个成立的根记在 confirm_bar；"
+                       "15:00 根不参与）",
+            "state_bar": "（只认 14:30 收线根，金叉按「状态」判：DIF>DEA 未死叉即算，"
+                         "不要求当根上穿）",
+            "alive_bar": "（盘中 10:00…14:30 出现过「金叉当根+底分型」，且 14:30 收线"
+                         "仍是 DIF>DEA + 底分型即算数）",
+            }.get(confirm_mode, "（未知口径已回落默认）")),
         f"降级链：缺 1 分钟 → 30 分钟下一根开盘（{'启用' if allow_30m_open else '关闭'}）"
         f" → 日线收盘并打 fill_fallback 标（{'启用' if allow_daily_close else '关闭'}）",
         f"成本：佣金{float(cost_cfg['commission_rate']) * 10000:.1f}‱（最低"

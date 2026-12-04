@@ -185,6 +185,40 @@ vi.mock('../api/chan', () => ({
    setChanPositionScope: vi.fn().mockResolvedValue({
      ok: true, code: '300286', enabled: true, changed: true,
    }),
+   // 两级判定口径：① 出池口径（六道闸开/关）→ ② 30 分钟确认（a/b/c/d）
+   getChanEntryProfile: vi.fn().mockResolvedValue({
+     entry_profile: 'strict', entry_profile_label: '严格口径',
+     switches: { weekly_trend: true, amount_min: true, structure_target_r: true,
+                 market_breadth: true, growth_line: true, same_sector: true,
+                 time_stop: true, fake_breakdown_reduce: true },
+     gates: [], hold: [], cache_tag: 'strict:11111111',
+     in_flight: { known: true, count: 0, items: [] },
+   }),
+   setChanEntryProfile: vi.fn().mockResolvedValue({
+     entry_profile: 'loose', entry_profile_label: '宽松口径',
+     switches: { weekly_trend: false, amount_min: false, structure_target_r: false,
+                 market_breadth: false, growth_line: false, same_sector: false,
+                 time_stop: false, fake_breakdown_reduce: false },
+     gates: [], hold: [], cache_tag: 'loose:00000000',
+     in_flight: { known: true, count: 0, items: [] },
+     changed: true, from: 'strict', to: 'loose',
+   }),
+   getChanConfirmMode: vi.fn().mockResolvedValue({
+     confirm_mode: 'last_bar', confirm_mode_label: '只认 14:30 单根（严格）',
+     modes: [
+       { key: 'last_bar', label: '只认 14:30 单根（严格）', description: '只看 14:30 那根', current: true },
+       { key: 'any_bar', label: '盘中任一根成立', description: '10:00–14:30 逐根判', current: false },
+       { key: 'state_bar', label: '14:30 状态确认', description: '14:30 时 DIF 仍在 DEA 上方', current: false },
+       { key: 'alive_bar', label: '盘中成立 + 14:30 仍在', description: '允许成立→消失→又成立', current: false },
+     ],
+     options: ['last_bar', 'any_bar', 'state_bar', 'alive_bar'],
+     scope_note: '全局开关：复盘与实盘同源', inherited_by_live: true,
+   }),
+   setChanConfirmMode: vi.fn().mockResolvedValue({
+     confirm_mode: 'state_bar', confirm_mode_label: '14:30 状态确认',
+     modes: [], options: [], scope_note: '', inherited_by_live: true,
+     changed: true, from: 'last_bar', to: 'state_bar',
+   }),
    getChanEngineStatus: vi.fn().mockResolvedValue({
      mode: 'live', default_engine: 'tdx_tq',
      preflight: { enabled: true, position_check: true },
@@ -341,7 +375,8 @@ import ChanLive from '../views/ChanLive.vue'
 import ChanApprovalPanel from '../views/ChanApprovalPanel.vue'
 import ChanDrill from '../views/ChanDrill.vue'
 import { getChanReview, getChanDrill, getChanAccountHoldings, setChanPositionScope,
-  submitChanReviewCaliber, getChanReviewCaliberJob, getChanChain } from '../api/chan'
+  submitChanReviewCaliber, getChanReviewCaliberJob, getChanChain,
+  getChanReviewIntraday } from '../api/chan'
 
 describe('ChanReview.vue — 缠论投研页', () => {
   beforeEach(() => vi.clearAllMocks())
@@ -357,6 +392,48 @@ describe('ChanReview.vue — 缠论投研页', () => {
     await w.findAll('.tabs .btn')[2].trigger('click')
     expect(w.text()).toContain('纪律冻结参数')
     expect(w.text()).toContain('单笔风险上限')
+  })
+
+  it('两级判定口径按顺序渲染：①出池 → ②确认；① 为 0 时显式提示 ② 无输入', async () => {
+    const w = mount(ChanReview)
+    await flushPromises()
+    const card = w.find('[data-test="chan-profile-cascade"]')
+    expect(card.exists()).toBe(true)
+    expect(card.text()).toContain('① 出池口径')
+    expect(card.text()).toContain('② 30分钟确认')
+    // 第一级：默认严格口径 + 六道闸全开
+    expect(w.find('[data-test="chan-entry-profile-chip"]').text()).toContain('严格口径')
+    expect(card.text()).toContain('六道入场闸 6/6 开')
+    // 第二级：a/b/c/d 四个模式按钮（b/c/d 即本次沟通的三种新口径）
+    expect(w.find('[data-test="chan-confirm-mode-any_bar"]').text()).toContain('b')
+    expect(w.find('[data-test="chan-confirm-mode-state_bar"]').text()).toContain('c')
+    expect(w.find('[data-test="chan-confirm-mode-alive_bar"]').text()).toContain('d')
+    // 默认 mock 出池 0 → 第二级没有输入，必须直说「调②无用」
+    expect(w.find('[data-test="chan-cascade-chain"]').text()).toContain('没有候选可确认')
+    expect(w.find('[data-test="chan-cascade-chain"]').text()).toContain('应先放宽①')
+  })
+
+  it('两级串联数字链：① 出池 3 只 → ② 确认成立 1 只（同一份判定的产出与输入）', async () => {
+    const mkRow = (code: string, ok: boolean, bar: string | null) => ({
+      code, name: code, buy_signal: '一买', entry_price: 10, stop_loss: 9,
+      wyckoff_score: 2, ma_score: 5, judge_date: '2026-11-26', judge_status: 'ok',
+      entry_ok: ok, bottom_fractal: ok, macd_golden_cross: ok, stale: false,
+      volume_ratio: 1.2, volume_pass: true, volume_threshold: 1,
+      judge_detail: null, ordered: false, filled: false, order: null,
+      blocked_at: null, source: '重算', first_signal_bar: bar,
+    })
+    const rows = [mkRow('600000', true, '10:30'), mkRow('600001', false, null),
+                  mkRow('600002', false, null)]
+    vi.mocked(getChanReviewIntraday).mockResolvedValueOnce({
+      date: '2026-11-25', trade_date: '2026-11-26',
+      candidates: rows, rows, note: null,
+    } as never)
+    const w = mount(ChanReview)
+    await flushPromises()
+    const chain = w.find('[data-test="chan-cascade-chain"]').text()
+    expect(chain).toContain('出池 3 只')
+    expect(chain).toContain('确认成立 1 只')
+    expect(chain).toContain('10:30')
   })
 
   it('30 分钟覆盖合并成一条口径：分档展开、达标票降为子标签', async () => {
