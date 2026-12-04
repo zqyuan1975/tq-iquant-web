@@ -157,6 +157,20 @@ def _need_min30_fallback(rows: List[dict], today: str,
     return got < expected
 
 
+def _should_merge_min30(rows: List[dict], today: str, force: bool = False,
+                        now: Optional[datetime] = None) -> bool:
+    """是否从分钟库重聚当日 30 分钟根（``force`` 优先于根数判据）。
+
+    ``force`` 的存在原因（2026-12-05）：预热在 14:15 落盘时，14:30 那根会把
+    「14:01–14:15 的部分桶」写成一个标 ``143000`` 的行，根数因此「刚好够」7 根，
+    14:30 边界按根数判据再看会认为已齐 → 不再重聚，当日最后一根永远停在 14:1x
+    的价。建单边界（14:30）必须无视根数、先补拉 1m 再强制重聚一次。
+    """
+    if force:
+        return True
+    return _need_min30_fallback(rows, today, now)
+
+
 def _validate_min30_rows(rows: List[dict]) -> List[str]:
     """30 分钟K落盘前校验：≥30 根（min30_entry_check 门槛）、(date,second) 唯一且有序。"""
     problems: List[str] = []
@@ -461,7 +475,8 @@ def _day_bar_settled(bar_date: str, now: Optional[datetime] = None) -> bool:
 
 
 def refresh(codes: Optional[List[str]] = None, count: int = 15,
-            full: bool = False, minute: bool = True) -> Dict[str, Any]:
+            full: bool = False, minute: bool = True,
+            force_min30: bool = False) -> Dict[str, Any]:
     """从平台 TDX（D:\\zd_zyb）增量更新 vendored 日线缓存。
 
     codes=None 时默认覆盖「全部已缓存 A 股 + 上证指数」；显式传 codes 只更新
@@ -475,6 +490,11 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
     ``minute=False``：只补日线，跳过 30 分钟取数与分钟库回退。供「全市场日K
     补齐」（``chan_universe_service.fill_daily``）批量使用——几十只一批时再拉
     120 根 30 分钟K会把首轮重建拖慢数倍，而选股/买点判定只用日线。
+
+    ``force_min30=True``：无视「当日根数是否已够」判据，一律从分钟库重聚当日
+    30 分钟根。仅供 14:30 建单边界使用（此前必须先 ``pull_minutes`` 补拉 1m，
+    否则重聚到的还是旧数据）：14:15 预热写下的 ``143000`` 只是 14:0x–14:15 的
+    部分桶，根数上「算齐」，按判据不会再重聚，当日最后一根会一直停在 14:1x。
     """
     scope: List[tuple] = []          # (code, market, symbol)
     if codes:
@@ -712,7 +732,7 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
             # TQ 30 分钟无当日根（tqcenter 分钟级盘中只到上一交易日）→ 分钟库回退。
             # 判据见 ``_need_min30_fallback``：按「当日已收线根数」比对，缺就往
             # 分钟库借一版，不再只看「最后一行是不是今天」。
-            if _need_min30_fallback(merged30, _today):
+            if _should_merge_min30(merged30, _today, force=force_min30):
                 m30 = _merge_min30_from_minutes(code, market, _today)
                 if m30.get("ok"):
                     day_row["min30_added"] = (day_row["min30_added"] or 0) + m30.get("added", 0)

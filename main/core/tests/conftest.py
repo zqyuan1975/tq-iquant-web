@@ -40,6 +40,9 @@ os.environ.setdefault("TQ_INIT_DB_DISABLED", "1")
 # 缠论命令单妖股/暴雷闸（2026-12-01）：真实实现要起 vendored 子进程读缓存，
 # 测试进程统一旁路（专项用例先 delenv 再 monkeypatch）。
 os.environ.setdefault("TQ_CHAN_RISK_GATE_DISABLED", "1")
+# 14:30 建单边界前的「补拉当日 1m」（2026-12-05）：真实实现要连 7709 行情端口。
+# 测试进程一律不联网；验证该链路的用例显式 monkeypatch 对应函数。
+os.environ.setdefault("TQ_CHAN_MIN30_PULL_DISABLED", "1")
 # 安全防护守卫测试禁用（2026-11-28）：vendor 完整性/单实例锁等在测试环境不适用
 os.environ.setdefault("TQ_SECURITY_CHECK_DISABLED", "1")
 # 双保险：库路径重定向到临时文件。即便闸被人关掉，lifespan 的初始化也不会落到

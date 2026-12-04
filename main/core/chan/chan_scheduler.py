@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import logging
+import os
 import threading
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Tuple
@@ -62,6 +63,7 @@ _last_boundary_key: Optional[str] = None      # "YYYY-MM-DD|HH:MM"
 _pending_buy_key: Optional[str] = None        # 14:30 轮次未完成 → 窗口内重试的日键
 _min30_retry_done: "set[str]" = set()         # "YYYY-MM-DD|HH:MM"（盘后补数幂等）
 _min30_prewarm_done: "set[str]" = set()       # "YYYY-MM-DD"（盘中预热每天一次）
+_min30_pull_at: Optional[datetime] = None     # 14:30 边界补拉 1m 的节流锚点
 
 #: v1.2 铁律买入窗口 [14:30, 14:50)（与纪律闸 vendored 铁律 `lo <= t < hi` 同口径）
 _BUY_WINDOW = ((14, 30), (14, 50))
@@ -254,6 +256,7 @@ def _boundary_of(now: datetime) -> Optional[str]:
 
 
 def _reset_day_if_needed(now: datetime) -> None:
+    global _min30_pull_at
     day = now.date().isoformat()
     if state.get("day") != day:
         state["day"] = day
@@ -272,8 +275,10 @@ def _reset_day_if_needed(now: datetime) -> None:
         state["refresh"] = None
         state["min30_retry"] = []
         state["min30_prewarm"] = []
+        state["min30_pull"] = None
         _min30_retry_done.clear()
         _min30_prewarm_done.clear()
+        _min30_pull_at = None
 
 
 def compute_candidates(now: datetime) -> List[Dict[str, Any]]:
@@ -574,6 +579,57 @@ def auto_build_sheets(db, triggered: List[Dict[str, Any]], now: datetime) -> Lis
     return created
 
 
+def _pull_pool_minutes(now: datetime) -> Dict[str, Any]:
+    """14:30 建单边界前，把票池当日 1m 补拉进平台分钟库（只动分钟库）。
+
+    为什么必须在这里再拉一次（2026-12-05）：14:15 预热的 ``pull_minutes`` 只能
+    把 1m 拉到 14:15，写下的 ``143000`` 是「14:01–14:15 的部分桶」；到 14:30
+    根数判据认为 7 根已齐 → 不会重聚，当日最后一根确认价停在 14:1x。建单边界
+    必须用 14:30 的收盘价，所以这里补拉、随后 ``refresh(force_min30=True)``。
+
+    失败只返回原因，不打断本轮（调仓判定另有 stale 闸，不会拿旧价冒充）。
+    """
+    day = now.date().isoformat()
+    # 测试进程禁止联网：与 conftest 的其余「真实副作用开关」同一直觉
+    # （TQ_LIVE_AUTOSTART_DISABLED / TQ_NOTIFY_DISABLED ...）。
+    if str(os.environ.get("TQ_CHAN_MIN30_PULL_DISABLED") or "") == "1":
+        return {"ok": False, "reason": "disabled_by_env", "day": day}
+    try:
+        from .chan_review_service import get_codes as _pool_codes
+        codes = [norm_code(c) for c in (_pool_codes() or [])]
+        codes = [c for c in dict.fromkeys(codes) if c]
+    except Exception as exc:  # noqa: BLE001 — 票池读不到不打断边界
+        return {"ok": False, "reason": f"票池不可读: {exc}", "day": day}
+    if not codes:
+        return {"ok": False, "reason": "no_codes", "day": day}
+    try:
+        from .chan_data_service import pull_minutes
+        return pull_minutes(codes, day) or {"ok": False, "reason": "empty", "day": day}
+    except Exception as exc:  # noqa: BLE001 — 补拉失败不打断边界
+        return {"ok": False, "reason": f"补拉异常: {exc}", "day": day}
+
+
+def _maybe_pull_pool_minutes(now: datetime, min_interval: float = 60.0) -> Dict[str, Any]:
+    """``_pull_pool_minutes`` 的节流包装：同一 60 秒内不重复拉数。
+
+    14:30 判定未就绪时调度会每轮重试（间隔数十秒），不带节流会变成「每轮全池
+    重拉 442 只 1m」，把 14:30–14:48 的窗口预算耗在拉数上。
+    """
+    global _min30_pull_at
+    if _min30_pull_at is not None:
+        try:
+            gap = (now - _min30_pull_at).total_seconds()
+        except TypeError:
+            gap = None
+        if gap is not None and 0 <= gap < min_interval:
+            return {"ok": False, "reason": "throttled",
+                    "day": now.date().isoformat(), "since_s": round(gap, 1)}
+    res = _pull_pool_minutes(now)
+    # 失败也记锚点：通道抖动时不能每轮重试都全池重拉（14:30–14:48 的预算有限）
+    _min30_pull_at = now
+    return res
+
+
 def run_boundary(now: Optional[datetime] = None,
                  session_factory=None,
                  boundary: Optional[str] = None) -> Dict[str, Any]:
@@ -599,7 +655,15 @@ def run_boundary(now: Optional[datetime] = None,
     codes = [c["code"] for c in candidates]
 
     # a) 数据增量刷新（候选 + 全市场日线；被闸拒绝时跳过本轮判定——陈旧数据不触发）
-    refresh_out = refresh(count=15)
+    # 14:30 是唯一建单边界：先把票池当日 1m 补拉到分钟库（14:15 预热后已停滞
+    # 15 分钟），再强制重聚当日 30 分钟根，确认价才是 14:30 的收盘价。
+    if boundary == "14:30":
+        out["min30_pull"] = _maybe_pull_pool_minutes(now)
+        state["min30_pull"] = out["min30_pull"]
+        if not out["min30_pull"].get("ok"):
+            logger.warning("chan scheduler 14:30 补拉 1m 未成功：%s",
+                           out["min30_pull"].get("reason"))
+    refresh_out = refresh(count=15, force_min30=(boundary == "14:30"))
     out["refresh"] = {"ok": refresh_out.get("ok"),
                       # 30 分钟结果显性化（2026-12-02）：整批失败不能只藏进 message
                       "min30_ok": refresh_out.get("min30_ok"),
@@ -1109,7 +1173,7 @@ def status() -> Dict[str, Any]:
                    "triggers", "sheets_created", "tp_created", "forming_alerts",
                    "auto_executed", "auto_errors", "errors", "last_run",
                    "blocked_candidates", "volume_shadow",
-                   "refresh", "min30_retry")},
+                   "refresh", "min30_retry", "min30_prewarm", "min30_pull")},
         # 14:30 轮次是否还挂在窗口内重试（"YYYY-MM-DD|14:30"）；None=无待重试
         "pending_buy_retry": _pending_buy_key,
         # 14:50 窗口收口可见状态（未提交作废 / 在途冻结 / 收盘冻结）

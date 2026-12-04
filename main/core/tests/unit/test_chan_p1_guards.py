@@ -353,7 +353,7 @@ def test_scheduler_forwards_boundary_to_holdings_judgement(monkeypatch, db_facto
     db.close()
     monkeypatch.setattr(sched, "compute_candidates", lambda now: [])
     monkeypatch.setattr("core.chan.chan_data_service.refresh",
-                        lambda codes=None, count=15, full=False: {"ok": True})
+                        lambda codes=None, count=15, full=False, **kw: {"ok": True})
     seen = {}
 
     def _fake(positions, asof=None, expected_bar=None):
@@ -378,7 +378,7 @@ def test_1500_boundary_defers_sheet_to_next_day(monkeypatch, db_factory):
 
     monkeypatch.setattr(sched, "compute_candidates", lambda now: [])
     monkeypatch.setattr("core.chan.chan_data_service.refresh",
-                        lambda codes=None, count=15, full=False: {"ok": True})
+                        lambda codes=None, count=15, full=False, **kw: {"ok": True})
     monkeypatch.setattr(hs, "run_holdings",
                         lambda positions, asof=None, expected_bar=None: {"rows": [{
                             "code": "000333", "name": "美的集团", "quantity": 2000,

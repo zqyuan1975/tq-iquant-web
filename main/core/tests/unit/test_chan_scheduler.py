@@ -127,7 +127,7 @@ def test_boundary_refresh_blocked_skips_detection(monkeypatch, db_factory):
     """TQ 通道闸拒绝刷新 → 本轮不做触发判定（陈旧数据不触发，宁可漏不误）。"""
     from core.chan import chan_scheduler as sched
 
-    def _blocked(codes=None, count=15, full=False):
+    def _blocked(codes=None, count=15, full=False, **kw):
         return {"ok": False, "reason_code": "gate_blocked", "message": "实盘优先"}
 
     monkeypatch.setattr(sched, "compute_candidates", lambda now: [])
@@ -147,7 +147,7 @@ def test_boundary_1430_auto_builds_open_sheet(monkeypatch, db_factory):
     monkeypatch.setattr(sched, "_run_signals",
                         lambda codes, day: {"rows": [_sig_row()]})
     monkeypatch.setattr("core.chan.chan_data_service.refresh",
-                        lambda codes=None, count=15, full=False: {"ok": True})
+                        lambda codes=None, count=15, full=False, **kw: {"ok": True})
     hit_row = {"code": "000333", "name": "美的集团", "status": "ok",
                "entry_ok": True, "detail": "30分MACD金叉；底分型有"}
     monkeypatch.setattr(sched, "run_intraday",
@@ -180,7 +180,7 @@ def test_boundary_other_bars_do_not_build(monkeypatch, db_factory):
     monkeypatch.setattr(sched, "_run_signals",
                         lambda codes, day: {"rows": [_sig_row()]})
     monkeypatch.setattr("core.chan.chan_data_service.refresh",
-                        lambda codes=None, count=15, full=False: {"ok": True})
+                        lambda codes=None, count=15, full=False, **kw: {"ok": True})
     monkeypatch.setattr(sched, "run_intraday",
                         lambda codes, include_forming=False, expected_bar=None: {"rows": [
                             {"code": "000333", "status": "ok", "entry_ok": True}]})
@@ -197,7 +197,7 @@ def test_no_trigger_no_sheet(monkeypatch, db_factory):
     monkeypatch.setattr(sched, "_run_signals",
                         lambda codes, day: {"rows": [_sig_row()]})
     monkeypatch.setattr("core.chan.chan_data_service.refresh",
-                        lambda codes=None, count=15, full=False: {"ok": True})
+                        lambda codes=None, count=15, full=False, **kw: {"ok": True})
     monkeypatch.setattr(sched, "run_intraday",
                         lambda codes, include_forming=False, expected_bar=None: {"rows": [
                             {"code": "000333", "status": "ok", "entry_ok": False,
@@ -427,7 +427,7 @@ def test_1430_refresh_blocked_retries_inside_window(monkeypatch, db_factory):
     from core.chan import chan_scheduler as sched
     calls = []
 
-    def _refresh(codes=None, count=15, full=False):
+    def _refresh(codes=None, count=15, full=False, **kw):
         calls.append(1)
         if len(calls) == 1:
             return {"ok": False, "reason_code": "gate_blocked", "message": "实盘优先"}
@@ -449,7 +449,7 @@ def test_1430_stale_bar_does_not_judge_and_retries(monkeypatch, db_factory):
     """14:30 收线根还没落（缓存最后一根仍是 14:00）→ 不判定不建单，窗口内重试。"""
     from core.chan import chan_scheduler as sched
     monkeypatch.setattr("core.chan.chan_data_service.refresh",
-                        lambda codes=None, count=15, full=False: {"ok": True})
+                        lambda codes=None, count=15, full=False, **kw: {"ok": True})
     calls = {"n": 0}
 
     def _intra(codes, include_forming=False, expected_bar=None):
@@ -478,7 +478,7 @@ def test_1432_catch_up_when_boundary_tick_skipped(monkeypatch, db_factory):
     """整点轮次被跳过（线程忙 / 进程 14:32 才起来）→ 窗口内补跑一次并建单。"""
     from core.chan import chan_scheduler as sched
     monkeypatch.setattr("core.chan.chan_data_service.refresh",
-                        lambda codes=None, count=15, full=False: {"ok": True})
+                        lambda codes=None, count=15, full=False, **kw: {"ok": True})
     _stub_window_chain(monkeypatch)
 
     out = sched._tick(datetime(2026, 11, 30, 14, 32, 0), session_factory=db_factory)
@@ -492,7 +492,7 @@ def test_retry_gives_up_at_1448_and_records_reason(monkeypatch, db_factory):
     """到补跑时限（14:48）仍未完成 → 停止重试并显式记「当日放弃」。"""
     from core.chan import chan_scheduler as sched
     monkeypatch.setattr("core.chan.chan_data_service.refresh",
-                        lambda codes=None, count=15, full=False:
+                        lambda codes=None, count=15, full=False, **kw:
                         {"ok": False, "reason_code": "gate_blocked", "message": "实盘优先"})
     _stub_window_chain(monkeypatch)
 

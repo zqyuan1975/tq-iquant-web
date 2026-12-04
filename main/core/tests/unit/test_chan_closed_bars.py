@@ -341,7 +341,7 @@ def test_scheduler_forming_alert_in_buy_window_no_order(monkeypatch, db_factory)
 
     monkeypatch.setattr(sched, "compute_candidates", lambda now: [])
     monkeypatch.setattr("core.chan.chan_data_service.refresh",
-                        lambda codes=None, count=15, full=False: {"ok": True})
+                        lambda codes=None, count=15, full=False, **kw: {"ok": True})
     monkeypatch.setattr(hs, "run_holdings",
                         lambda positions, asof=None, **kw: {"rows": [_forming_row()]})
     sched.state["forming_alerts"] = []
@@ -376,7 +376,7 @@ def test_scheduler_close_boundary_creates_sheet(monkeypatch, db_factory):
 
     monkeypatch.setattr(sched, "compute_candidates", lambda now: [])
     monkeypatch.setattr("core.chan.chan_data_service.refresh",
-                        lambda codes=None, count=15, full=False: {"ok": True})
+                        lambda codes=None, count=15, full=False, **kw: {"ok": True})
     monkeypatch.setattr(hs, "run_holdings",
                         lambda positions, asof=None, **kw: {"rows": [_closed_stop_row()]})
     monkeypatch.setattr("core.chan.chan_execution_service.create_sheet",

@@ -266,7 +266,7 @@ def test_scheduler_records_min30_batch_failure(monkeypatch):
     monkeypatch.setattr(sched, "compute_candidates", lambda now: [])
     monkeypatch.setattr(
         "core.chan.chan_data_service.refresh",
-        lambda codes=None, count=15, full=False: {
+        lambda codes=None, count=15, full=False, **kw: {
             "ok": False, "reason_code": "gate_blocked", "message": "实盘优先",
             "min30_ok": False, "min30_error": "30m 通道断开",
             "min30_src": {"None": 411}})

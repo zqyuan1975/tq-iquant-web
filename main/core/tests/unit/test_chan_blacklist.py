@@ -194,7 +194,7 @@ def test_boundary_skips_confirm_and_does_not_build_sheet(db, monkeypatch):
 
     monkeypatch.setattr(sched, "_run_signals", lambda codes, day: {"rows": []})
     monkeypatch.setattr("core.chan.chan_data_service.refresh",
-                        lambda codes=None, count=15, full=False: {"ok": True})
+                        lambda codes=None, count=15, full=False, **kw: {"ok": True})
     monkeypatch.setattr(sched, "run_intraday",
                         lambda codes, include_forming=False, expected_bar=None:
                         called["intraday"].append(list(codes)) or {"rows": [
