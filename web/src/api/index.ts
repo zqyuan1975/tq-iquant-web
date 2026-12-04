@@ -1476,6 +1476,7 @@ export interface StrategyDetail {
   market_gate_mode: string
   exposure_cap_enabled: boolean
   max_order_amount?: number | null  // 单笔最大买入金额（元），null=不限
+  max_order_pct_equity?: number | null  // 单笔权益比例上限（0~1），与上者取小
   requote_enabled: boolean
   requote_max_attempts: number
   requote_price_mode: string  // tick|adaptive（H4）
@@ -1526,6 +1527,7 @@ export interface StrategyRequest {
   market_gate_mode?: string | null
   exposure_cap_enabled?: boolean
   max_order_amount?: number | null  // 单笔最大买入金额（元），null=不限
+  max_order_pct_equity?: number | null  // 单笔权益比例上限（0~1），与上者取小
   requote_enabled?: boolean
   requote_max_attempts?: number
   requote_price_mode?: string  // tick|adaptive（H4）

@@ -16300,6 +16300,18 @@ class LiveEngine:
                 ctx.capital_ratio * portfolio.account.initial_capital
             )
         _moa = getattr(ctx, "max_order_amount", None)
+        if _moa is not None:
+            _moa = Decimal(str(_moa))
+        # 单笔权益比例上限（2026-12-05，与回测同式）：比例 × 策略资金，与绝对金额取小
+        _pct = getattr(ctx, "max_order_pct_equity", None)
+        if _pct is not None:
+            try:
+                _pct_d = Decimal(str(_pct))
+            except (InvalidOperation, TypeError, ValueError):
+                _pct_d = None
+            if _pct_d is not None and _pct_d > 0:
+                _eq_cap = _pct_d * portfolio._strategy_fund(ctx)
+                _moa = _eq_cap if _moa is None else min(_moa, _eq_cap)
         kwargs["max_order_amount"] = (
             Decimal(str(_moa)) if _moa is not None else None
         )

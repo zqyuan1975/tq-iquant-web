@@ -113,6 +113,7 @@ const STRATEGY_RATIO_FIELDS = new Set([
   'stop_loss_ratio', 'take_profit_ratio', 'trailing_stop_ratio',
   'add_position_threshold', 'add_position_ratio', 'reduce_position_ratio',
   'rotation_hysteresis', 'trend_trailing_stop_ratio',
+  'max_order_pct_equity',
 ])
 
 // 后端声明为 `X | None` 的可空数值字段：输入框清空后值为 ''，必须归一为 null，
@@ -123,6 +124,7 @@ const NULLABLE_NUMERIC_FIELDS = new Set([
   'max_single_position_pct', 'min_cash_reserve_pct',
   'target_utilization',
   'max_order_amount',
+  'max_order_pct_equity',
   // H3 切片增强：笔数/子单最小量/间隔/量占比均可留空，由后端按阈值或成交量推导
   'split_order_count', 'split_order_min_qty',
   'split_order_interval_seconds', 'split_order_volume_pct',
@@ -260,7 +262,8 @@ const STRATEGY_GROUPS: { title: string; hint?: string; fields: FieldMeta[] }[] =
     { key: 'signal_data_end', label: '数据口径', span: 1, type: 'select', options: 'signalDataEnds' },
   ]},
   { title: '执行控制', hint: '单笔最大金额=回测/实盘双端生效；重下/拆单/风控时点=仅实盘生效（回测忽略）。重下=撤单后有限追价重下；拆单=TDX 大额拆单。', fields: [
-    { key: 'max_order_amount', label: '单笔最大金额（元）', span: 1, type: 'number', placeholder: '留空=不限', hint: 'BUY 审批金额超此值缩量到整手股数（回测/实盘双端生效）' },
+    { key: 'max_order_amount', label: '单笔最大金额（元）', span: 1, type: 'number', placeholder: '留空=不限', hint: 'BUY 审批金额超此值缩量到整手股数（回测/实盘双端生效）。绝对金额，不随净值变化' },
+    { key: 'max_order_pct_equity', label: '单笔权益比例上限', span: 1, type: 'percent', placeholder: '留空=不限', hint: '单笔 ≤ 本比例 × 策略资金（capital_ratio × 动态净值，受组合 equity_cap 封顶），与左项取小 → 让单笔上限随净值等比伸缩' },
     { key: 'requote_enabled', label: '撤单追价重下', span: 1, type: 'switch', hint: '超时撤单成功后剩余量按 1 个最小报价单位追价重下（买 +1 tick / 卖 −1 tick）。仅当引擎按 cancel_unfilled_minutes 主动超时撤单、且该单收敛为 canceled 才触发；GUI 手动撤单、收盘自动撤单不触发' },
     { key: 'requote_max_attempts', label: '追价重下次数', span: 1, type: 'number', placeholder: '2', hint: '对应 requote_max_attempts（0–10，默认 2）。与「撤单追价重下」是同一套参数的两个字段（开关 + 次数上限），不是「撤单重试次数」' },
     { key: 'requote_price_mode', label: '追价价源', span: 1, type: 'select', options: 'requotePriceModes', hint: 'tick=固定追 1 个最小变动价（原行为）；adaptive=按最新 1m 收盘价追，但不超过「最大追价档数」' },
@@ -292,6 +295,7 @@ function emptyStrategyForm(): Record<string, any> {
     market_gate_mode: 'inherit',
     exposure_cap_enabled: false,
     max_order_amount: null,
+    max_order_pct_equity: null,
     requote_enabled: false, requote_max_attempts: 2,
     requote_price_mode: 'tick', requote_max_slippage_ticks: 5,
     risk_chase_ticks: 0, risk_chase_max_attempts: 0,
@@ -587,6 +591,8 @@ function validateStrategyPayload(p: Record<string, unknown>): string | null {
   if (rma !== null && !(rma >= 0 && rma <= 10)) return '追价重下次数须在 [0,10]（requote_max_attempts）'
   const moa = num(p.max_order_amount)
   if (moa !== null && moa <= 0) return '单笔最大金额须大于 0'
+  const mope = num(p.max_order_pct_equity)
+  if (mope !== null && !(mope > 0 && mope <= 100)) return '单笔权益比例上限须在 (0,100]'
   const sot = num(p.split_order_threshold)
   if (sot !== null && sot < 0) return '拆单阈值不能为负'
   // H3/H4：切片与自适应追价（与后端 _validate_execution_config 同口径）
@@ -782,6 +788,7 @@ function openEditStrategy(pid: number, s: StrategyDetail) {
     market_gate_mode: s.market_gate_mode || 'inherit',
     exposure_cap_enabled: s.exposure_cap_enabled,
     max_order_amount: s.max_order_amount ?? null,
+    max_order_pct_equity: s.max_order_pct_equity ?? null,
     requote_enabled: s.requote_enabled ?? false,
     requote_max_attempts: s.requote_max_attempts ?? 2,
     requote_price_mode: s.requote_price_mode ?? 'tick',

@@ -91,6 +91,9 @@ class StrategyItem(BaseModel):
     # 策略级单笔最大买入金额（元，None=不限）：BUY 审批金额超此值缩量到整手股数
     # （回测/实盘双端生效）
     max_order_amount: float | None = None
+    # 单笔权益比例上限（0~1，None=不限）：单笔 ≤ 比例 × 策略资金（capital_ratio ×
+    # 动态净值，受 equity_cap 封顶），与 max_order_amount 取小 → 「随净值等比」档
+    max_order_pct_equity: float | None = None
     # 实盘执行配置（批次1，默认关/保守默认）
     requote_enabled: bool = False
     requote_max_attempts: int = 2
@@ -287,6 +290,10 @@ def _validate_strategy_numerics(req, label: str = "") -> str | None:
     _moa = getattr(req, "max_order_amount", None)
     if _moa is not None and _moa <= 0:
         return f"{label}单笔最大金额须大于 0，收到 {_moa}"
+    # 单笔权益比例上限（可选，None=不限）：须在 (0,1]
+    _pct = getattr(req, "max_order_pct_equity", None)
+    if _pct is not None and not (0 < _pct <= 1):
+        return f"{label}单笔权益比例上限须在 (0,1]，收到 {_pct}"
     _rd = getattr(req, "reversal_disposition", None)
     if _rd is not None and _rd not in VALID_REVERSAL_DISPOSITIONS:
         return (
@@ -631,6 +638,9 @@ class StrategyCreate(BaseModel):
     # 策略级单笔最大买入金额（元，None=不限）：BUY 审批金额超此值缩量到整手股数
     # （回测/实盘双端生效）
     max_order_amount: float | None = None
+    # 单笔权益比例上限（0~1，None=不限）：单笔 ≤ 比例 × 策略资金（capital_ratio ×
+    # 动态净值，受 equity_cap 封顶），与 max_order_amount 取小 → 「随净值等比」档
+    max_order_pct_equity: float | None = None
     # 实盘执行配置（批次1，默认关/保守默认）
     requote_enabled: bool = False
     requote_max_attempts: int = 2

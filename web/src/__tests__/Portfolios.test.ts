@@ -1020,6 +1020,32 @@ describe('Portfolios.vue — 单笔最大金额（max_order_amount）', () => {
     const arg = (updateStrategy as any).mock.calls[0][2]
     expect(arg.max_order_amount).toBe(300000)
   })
+
+  // 单笔权益比例上限（2026-12-05）：与绝对金额取小，随净值等比
+  it('填 2% → payload 转小数 0.02；留空 → null', async () => {
+    ;(createStrategy as any).mockResolvedValue({ id: 42 })
+    const w = mount(Portfolios)
+    await flushPromises()
+    await openNewStrategy(w)
+    expect(w.find('input[data-field="max_order_pct_equity"]').exists()).toBe(true)
+    await w.find('input[data-field="max_order_pct_equity"]').setValue('2')
+    await w.find('input[data-field="name"]').setValue('PCT_SET')
+    await w.find('select[data-field="formula_id"]').setValue('1')
+    await w.find('.modal-actions button.btn-primary').trigger('click')
+    await flushPromises()
+
+    const arg = (createStrategy as any).mock.calls[0][1]
+    expect(arg.max_order_pct_equity).toBeCloseTo(0.02, 10)
+  })
+
+  it('占位符与提示写明「与绝对金额取小、随净值等比」', async () => {
+    const w = mount(Portfolios)
+    await flushPromises()
+    await openNewStrategy(w)
+    const input = w.find('input[data-field="max_order_pct_equity"]')
+    expect(input.attributes('placeholder')).toBe('留空=不限')
+    expect(w.text()).toContain('单笔权益比例上限')
+  })
 })
 
 describe('Portfolios.vue — 实盘预警调度（提交校验）', () => {

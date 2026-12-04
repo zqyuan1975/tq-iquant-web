@@ -281,3 +281,105 @@ def test_api_accepts_none_and_positive_max_order_amount():
     ok_pos = StrategyCreate(max_order_amount=200000.0, **_strategy_base(formula_id))
     assert _validate_strategy(ok_pos, db, pool_id) is None
     db.close()
+
+
+# ---------------------------------------------------------------------------
+# 单笔权益比例上限（max_order_pct_equity，2026-12-05）
+#   背景：绝对金额不随净值变化 → 净值超「金额/单仓比例」后单笔被永久锁死；
+#   取消金额又会按单仓比例随复利无限放大。比例档让单笔上限等比伸缩。
+# ---------------------------------------------------------------------------
+def _portfolio_with_pct(db, *, pct=0.02, amount=None,
+                        initial="1000000", equity_cap=None, capital_ratio=1.0):
+    pool_id, formula_id = _seed(db)
+    ps = PortfolioStrategy(
+        name="ps", stock_pool_id=pool_id, initial_capital=Decimal(initial),
+        position_sizing="dynamic", equity_cap=equity_cap,
+    )
+    db.add(ps)
+    db.flush()
+    s = Strategy(
+        portfolio_id=ps.id, name="S", formula_id=formula_id, period="1d",
+        role="independent", capital_ratio=capital_ratio, single_open_ratio=0.1,
+        max_order_amount=amount, max_order_pct_equity=pct,
+    )
+    db.add(s)
+    db.commit()
+    return assemble_portfolio(ps, [s], db), formula_id
+
+
+def test_context_and_builder_carry_pct():
+    db = _db()
+    ctx = StrategyContext(strategy_id=1, period="1d",
+                          capital_ratio=Decimal("0.6"), max_positions=5)
+    assert ctx.max_order_pct_equity is None      # 默认不限
+    port, _ = _portfolio_with_pct(db)
+    assert port.strategies[0].max_order_pct_equity == Decimal("0.02")
+    db.close()
+
+
+def test_exposure_kwargs_pct_scales_with_equity():
+    """比例档 = 比例 × 策略资金（capital_ratio × 动态净值）→ 净值翻倍，上限同步翻倍。"""
+    db = _db()
+    port, _ = _portfolio_with_pct(db, pct=0.02, capital_ratio=1.0)
+    ctx = port.strategies[0]
+    from core.engine.backtest_engine import BacktestEngine
+    eng = BacktestEngine()
+
+    port._bar_equity = Decimal("1000000")
+    assert eng._exposure_kwargs(port, ctx)["max_order_amount"] == Decimal("20000")
+    port._bar_equity = Decimal("3000000")      # 复利后净值 3 倍
+    assert eng._exposure_kwargs(port, ctx)["max_order_amount"] == Decimal("60000")
+    db.close()
+
+
+def test_exposure_kwargs_pct_takes_min_with_absolute_amount():
+    """比例档与绝对金额共存 → 取小：净值小时绝对额 binding，净值大时比例档 binding。"""
+    db = _db()
+    port, _ = _portfolio_with_pct(db, pct=0.02, amount=30000.0)
+    ctx = port.strategies[0]
+    from core.engine.backtest_engine import BacktestEngine
+    eng = BacktestEngine()
+
+    port._bar_equity = Decimal("1000000")      # 比例档 2 万 < 3 万 → 2 万
+    assert eng._exposure_kwargs(port, ctx)["max_order_amount"] == Decimal("20000")
+    port._bar_equity = Decimal("5000000")      # 比例档 10 万 > 3 万 → 3 万
+    assert eng._exposure_kwargs(port, ctx)["max_order_amount"] == Decimal("30000")
+    db.close()
+
+
+def test_exposure_kwargs_pct_respects_equity_cap():
+    """equity_cap 是比例档的基数封顶：净值超过 cap 后不再放大。"""
+    db = _db()
+    port, _ = _portfolio_with_pct(db, pct=0.02, equity_cap=Decimal("500000"))
+    ctx = port.strategies[0]
+    from core.engine.backtest_engine import BacktestEngine
+    eng = BacktestEngine()
+    port._bar_equity = Decimal("8000000")
+    assert eng._exposure_kwargs(port, ctx)["max_order_amount"] == Decimal("10000")
+    db.close()
+
+
+def test_api_rejects_out_of_range_pct():
+    db = _db()
+    pool_id, formula_id = _seed(db)
+    for bad in (0, -0.01, 1.5):
+        req = StrategyCreate(max_order_pct_equity=bad, **_strategy_base(formula_id))
+        msg = _validate_strategy(req, db, pool_id)
+        assert msg is not None and "单笔权益比例上限须在 (0,1]" in msg, (bad, msg)
+    ok = StrategyCreate(max_order_pct_equity=0.05, **_strategy_base(formula_id))
+    assert _validate_strategy(ok, db, pool_id) is None
+    db.close()
+
+
+def test_service_roundtrip_pct():
+    db = _db()
+    pool_id, formula_id = _seed(db)
+    req = StrategyCreate(max_order_pct_equity=0.05, **dict(
+        name="S", formula_id=formula_id, period="1d", role="independent"))
+    data = create_strategy(db, pool_id, req)
+    assert data["max_order_pct_equity"] == 0.05
+    sid = data["id"]
+    upd = StrategyCreate(**dict(
+        name="S", formula_id=formula_id, period="1d", role="independent"))
+    assert update_strategy(db, pool_id, sid, upd)["max_order_pct_equity"] is None
+    db.close()

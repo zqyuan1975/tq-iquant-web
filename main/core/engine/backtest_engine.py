@@ -1,6 +1,6 @@
 from typing import Callable, Dict, List, Optional
 from datetime import datetime, date, timedelta
-from decimal import Decimal, ROUND_HALF_UP
+from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from dataclasses import replace
 import json
 import logging
@@ -2502,6 +2502,20 @@ class BacktestEngine:
                 ctx.capital_ratio * portfolio.account.initial_capital
             )
         _moa = getattr(ctx, "max_order_amount", None)
+        if _moa is not None:
+            _moa = Decimal(str(_moa))
+        # 单笔权益比例上限（2026-12-05，可选 None=不限）：比例 × 策略资金
+        # （capital_ratio × 动态净值，受 equity_cap 封顶）→ 与绝对金额取小。
+        # 语义是「让单笔上限随净值等比伸缩」，而不是固定一个金额被永久锁死。
+        _pct = getattr(ctx, "max_order_pct_equity", None)
+        if _pct is not None:
+            try:
+                _pct_d = Decimal(str(_pct))
+            except (InvalidOperation, ValueError):
+                _pct_d = None
+            if _pct_d is not None and _pct_d > 0:
+                _eq_cap = _pct_d * portfolio._strategy_fund(ctx)
+                _moa = _eq_cap if _moa is None else min(_moa, _eq_cap)
         # 层 1：sqrt 容量模型下，未显式配置单笔上限时按「20 × 单仓目标」兜底，
         # 语义为异常保护（正常单仓目标 = single_open_ratio × 策略资金），不再
         # 充当固定 50 万级别的硬闸门；显式配置仍以配置为准。

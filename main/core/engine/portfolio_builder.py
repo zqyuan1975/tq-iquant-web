@@ -184,6 +184,12 @@ def assemble_portfolio(
                 if getattr(strat, "max_order_amount", None) is not None
                 else None
             ),
+            # 单笔权益比例上限（0~1，可选 None=不限）：与上者取小，随净值等比
+            max_order_pct_equity=(
+                Decimal(str(getattr(strat, "max_order_pct_equity", None)))
+                if getattr(strat, "max_order_pct_equity", None) is not None
+                else None
+            ),
             # 实盘执行配置（批次1，默认关/保守默认；关闭时行为与原逻辑一致）
             requote_enabled=bool(getattr(strat, "requote_enabled", False)),
             requote_max_attempts=getattr(strat, "requote_max_attempts", None) or 2,

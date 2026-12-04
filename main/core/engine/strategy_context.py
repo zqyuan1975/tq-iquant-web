@@ -44,6 +44,10 @@ class StrategyContext:
         # 策略级单笔最大买入金额（元，可选，None=不限）：BUY 审批金额封顶，
         # 超限缩量到该金额能买的整手股数（回测/实盘双端 cap_quantity 生效）
         max_order_amount: Optional[Decimal] = None,
+        # 单笔权益比例上限（0~1，可选，None=不限）：单笔 ≤ 比例 × 策略资金
+        # （capital_ratio × 动态净值，受 equity_cap 封顶），与 max_order_amount
+        # 取小；用于「随净值等比伸缩」的单笔上限（2026-12-05）
+        max_order_pct_equity: Optional[Decimal] = None,
         # 资金池策略额度（0021 B2，默认 None=未接入）：本窗口可持有的策略总市值
         # 上限（0019 §1.2 Entitlement_j）。None 时不改变任何现有行为；由资金池
         # 侧显式注入后才生效，不写回 capital_ratio。
@@ -112,6 +116,8 @@ class StrategyContext:
         self.exposure_cap_enabled = exposure_cap_enabled
         # 单笔最大买入金额（None=不限，关闭时审批行为与原逻辑一致）
         self.max_order_amount = max_order_amount
+        # 单笔权益比例上限（None=不限）：与 max_order_amount 取小的「等比」档
+        self.max_order_pct_equity = max_order_pct_equity
         # 资金池策略额度（None=未接入，默认路径不加任何约束）
         self.capital_budget = capital_budget
         # 实盘执行配置（批次1）：撤单追价重下 / TDX 大额拆单（批次2接线）/ 风控时点

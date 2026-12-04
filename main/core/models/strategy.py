@@ -59,6 +59,10 @@ class Strategy(Base):
     # 实盘执行配置（批次1，全部向后兼容：默认关/保守默认）
     # 单笔最大买入金额（元）：BUY 审批时金额超此值→缩量到该金额能买的整手股数
     max_order_amount = Column(Float, nullable=True)
+    # 单笔权益比例上限（0~1，None=不限）：单笔 ≤ 比例 × 策略资金（=capital_ratio ×
+    # 动态净值，受 equity_cap 封顶），与 max_order_amount 取小；用于「随净值等比的
+    # 单笔上限」（2026-12-05，此前仅 capital_quota 内部有该口径，表/接口/UI 均未接）
+    max_order_pct_equity = Column(Float, nullable=True)
     # 撤单后有限追价重下：超时撤单成功且未超次数 → 剩余量按 tick 追价重下
     requote_enabled = Column(Boolean, default=False, server_default=text("0"), nullable=False)
     requote_max_attempts = Column(Integer, default=2, server_default="2", nullable=False)

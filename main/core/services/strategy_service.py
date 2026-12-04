@@ -61,6 +61,8 @@ def serialize_strategy(s: Strategy) -> dict:
         "exposure_cap_enabled": bool(s.exposure_cap_enabled) if s.exposure_cap_enabled is not None else False,
         # 策略级单笔最大买入金额（元，None=不限）
         "max_order_amount": s.max_order_amount,
+        # 单笔权益比例上限（0~1，None=不限）：与上者取小，随净值等比
+        "max_order_pct_equity": getattr(s, "max_order_pct_equity", None),
         # 实盘执行配置（批次1，默认关/保守默认；NULL 兜底默认值）
         "requote_enabled": bool(s.requote_enabled) if s.requote_enabled is not None else False,
         "requote_max_attempts": s.requote_max_attempts if s.requote_max_attempts is not None else 2,
@@ -348,6 +350,7 @@ def _create_strategies_two_step(db: Session, pid: int, strategies: list) -> None
             market_gate_mode=getattr(s, "market_gate_mode", "inherit") or "inherit",
             exposure_cap_enabled=getattr(s, "exposure_cap_enabled", False),
             max_order_amount=getattr(s, "max_order_amount", None),
+            max_order_pct_equity=getattr(s, "max_order_pct_equity", None),
             requote_enabled=getattr(s, "requote_enabled", False),
             requote_max_attempts=getattr(s, "requote_max_attempts", 2),
             requote_price_mode=getattr(s, "requote_price_mode", None) or "tick",
@@ -536,6 +539,8 @@ def _apply_strategy_fields(s: Strategy, req, is_update: bool = False) -> None:
     s.exposure_cap_enabled = getattr(req, "exposure_cap_enabled", False)
     # 单笔最大买入金额（None=不限；缺省字段回落 None，保持旧请求行为不变）
     s.max_order_amount = getattr(req, "max_order_amount", None)
+    # 单笔权益比例上限（None=不限；缺省字段回落 None，保持旧请求行为不变）
+    s.max_order_pct_equity = getattr(req, "max_order_pct_equity", None)
     # 实盘执行配置（批次1；缺省字段回落默认，保持旧请求行为不变）
     s.requote_enabled = getattr(req, "requote_enabled", False)
     s.requote_max_attempts = getattr(req, "requote_max_attempts", 2)
