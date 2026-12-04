@@ -395,7 +395,7 @@ end;
 function HumanSize(Bytes: Integer): String;
 begin
   if Bytes <= 0 then
-    Result := '未知'
+    Result := '—'
   else if Bytes >= 1073741824 then
     Result := IntToStr(Bytes div 1073741824) + '.' +
       IntToStr((Bytes mod 1073741824) div 107374182) + ' GB'
@@ -480,70 +480,69 @@ begin
     + ' / 包内覆盖到 ' + Covered(PkgAsOf(Gid)) + '｜' + DecisionText(Gid);
 end;
 
-function GroupSubItem(const Gid: String): String;
-var
-  SizeText: String;
-begin
-  SizeText := HumanSize(StatInt('group.' + Gid + '.size', 0));
-  if Gid = 'live' then
-    Result := '实盘会话/委托/成交/账户快照/对账/信号/风控｜'
-      + RowText('live', 'live_sessions', '会话') + ' · '
-      + RowText('live', 'live_orders', '委托') + ' · '
-      + RowText('live', 'live_trades', '成交') + ' · '
-      + RowText('live', 'live_account_snapshots', '快照') + ' · '
-      + RowText('live', 'live_reconciliation_reports', '对账') + '｜' + SizeText
-  else if Gid = 'live_deps' then
-    Result := '组合策略/策略/公式/股票池（实盘恢复依赖）｜'
-      + RowText('live_deps', 'portfolio_strategies', '组合策略') + ' · '
-      + RowText('live_deps', 'strategies', '策略') + ' · '
-      + RowText('live_deps', 'stock_pools', '池') + ' · '
-      + RowText('live_deps', 'stock_pool_stocks', '成分') + '｜' + SizeText
-  else if Gid = 'backtest' then
-    Result := '回测记录与成交/净值/增量回测/参数扰动｜'
-      + RowText('backtest', 'backtest_records', '回测') + ' · '
-      + RowText('backtest', 'backtest_trades', '成交') + '｜' + SizeText
-  else if Gid = 'selection' then
-    Result := 'selection_* 表、宽库构建状态｜'
-      + RowText('selection', 'selection_schemes', '方案') + ' · '
-      + RowText('selection', 'selection_snapshots', '快照') + ' · '
-      + RowText('selection', 'selection_wh_daily', '宽表日线') + '｜' + SizeText
-  else if Gid = 'chan' then
-    Result := 'chan_*、board_* 表 + data\chan、data\chan_reports｜'
-      + RowText('chan', 'chan_order_sheet', '命令单') + ' · '
-      + RowText('chan', 'board_industries', '行业') + '｜' + SizeText
-  else if Gid = 'market' then
-    Result := 'minute_store.sqlite3、kline_ledger.sqlite3、kline_cache\｜' + SizeText
-  else
-    Result := 'config.yaml（敏感项留空待重填）';
-end;
-
 function SourceLabel(const Gid: String): String;
 var
   OldA, PkgA: String;
 begin
-  if not GroupIsChecked(Gid) then
-  begin
-    if Gid = 'config' then
-      Result := '不保留（旧配置归档，部署模板）'
-    else
-      Result := '不保留（首启清空对应表；包内不覆盖）';
-    Exit;
-  end;
+  { 这里不能读 GroupList.Checked：子项在 AddCheckBox 求值时该行还没进列表，
+    读 Checked[i] 会抛 "List index out of bounds / TList is empty"。
+    子项是静态文本，描述「若保留这组，数据来自哪」；是否保留由勾选框本身体现。
+    文案刻意压缩：列表单行宽度有限，用长句会被右侧裁掉。 }
   if Gid = 'config' then
   begin
-    Result := '保留旧配置（敏感项留空待重填）';
+    Result := '旧配置';
     Exit;
   end;
   OldA := OldAsOf(Gid);
   PkgA := PkgAsOf(Gid);
   if PkgA = '' then
-    Result := '用旧安装（包内无该组数据）'
+    Result := '旧安装'
   else if OldA = '' then
-    Result := '用包内数据'
+    Result := '包内'
   else if CompareText(OldA, PkgA) >= 0 then
-    Result := '用旧安装（不早于包内，跳过复制）'
+    Result := '旧安装'
   else
-    Result := '用包内补缺口（仅补 ' + OldA + ' 之后）';
+    Result := '包内补缺';
+end;
+
+function GroupSubItem(const Gid: String): String;
+var
+  Counts, SizeText, Src: String;
+begin
+  { 子项只放一行紧凑信息：关键表行数 · 体积 · 保留时数据来源。
+    注意：TNewCheckListBox 的子项列偏移很小（会把组名截断成两个字），所以这里
+    返回的文本由调用方拼进主文本，不再放进 SubItem 列。 }
+  if Gid = 'live' then
+    Counts := '会话' + Stat('group.live.live_sessions')
+      + ' 成交' + Stat('group.live.live_trades')
+      + ' 快照' + Stat('group.live.live_account_snapshots')
+      + ' 对账' + Stat('group.live.live_reconciliation_reports')
+  else if Gid = 'live_deps' then
+    Counts := '组合策略' + Stat('group.live_deps.portfolio_strategies')
+      + ' 策略' + Stat('group.live_deps.strategies')
+      + ' 股票池' + Stat('group.live_deps.stock_pools')
+      + ' 成分' + Stat('group.live_deps.stock_pool_stocks')
+  else if Gid = 'backtest' then
+    Counts := '回测' + Stat('group.backtest.backtest_records')
+      + ' 成交' + Stat('group.backtest.backtest_trades')
+  else if Gid = 'selection' then
+    Counts := '方案' + Stat('group.selection.selection_schemes')
+      + ' 快照' + Stat('group.selection.selection_snapshots')
+      + ' 宽表' + Stat('group.selection.selection_wh_daily')
+  else if Gid = 'chan' then
+    Counts := '命令单' + Stat('group.chan.chan_order_sheet')
+      + ' 行业' + Stat('group.chan.board_industries')
+  else
+    Counts := '';
+
+  SizeText := HumanSize(StatInt('group.' + Gid + '.size', 0));
+  Src := SourceLabel(Gid);
+  if Gid = 'config' then
+    Result := Src
+  else if Counts <> '' then
+    Result := Counts + ' ｜ ' + SizeText + ' ｜ ' + Src
+  else
+    Result := SizeText + ' ｜ ' + Src;
 end;
 
 function CoverageLine(const Gid, Caption: String): String;
@@ -566,8 +565,10 @@ begin
   InfoLabel.Left := 0;
   InfoLabel.Top := 0;
   InfoLabel.Width := DataPage.SurfaceWidth;
-  InfoLabel.Height := 168;
-  InfoLabel.Font.Size := 8;
+  { 说明区最多 3 行（版本/体积/表数 + 可选提示）；固定 140 会被折行文字撑破、
+    压到下面的勾选列表上。这里按行数给高度，列表从其后 6px 起排。 }
+  InfoLabel.Height := 62;
+  InfoLabel.Font.Size := 9;
   InfoLabel.WordWrap := True;
   InfoLabel.AutoSize := False;
 
@@ -575,10 +576,11 @@ begin
   GroupList.Left := 0;
   GroupList.Top := InfoLabel.Height + 6;
   GroupList.Width := DataPage.SurfaceWidth;
-  if DataPage.SurfaceHeight - GroupList.Top > 110 then
+  GroupList.Font.Size := 8;
+  if DataPage.SurfaceHeight - GroupList.Top > 120 then
     GroupList.Height := DataPage.SurfaceHeight - GroupList.Top
   else
-    GroupList.Height := 130;
+    GroupList.Height := 140;
 end;
 
 procedure GroupListClick(Sender: TObject);
@@ -596,13 +598,15 @@ procedure BuildGroupList();
 begin
   if GroupsBuilt then
     Exit;
-  GroupList.AddCheckBox('实盘交易数据', GroupSubItem('live'), 0, True, True, False, False, nil);
-  GroupList.AddCheckBox('实盘依赖基础配置', GroupSubItem('live_deps'), 0, True, True, False, False, nil);
-  GroupList.AddCheckBox('回测与策略', GroupSubItem('backtest'), 0, False, True, False, False, nil);
-  GroupList.AddCheckBox('条件选股历史', GroupSubItem('selection'), 0, False, True, False, False, nil);
-  GroupList.AddCheckBox('缠论与行业指数', GroupSubItem('chan'), 0, False, True, False, False, nil);
-  GroupList.AddCheckBox('行情数据', GroupSubItem('market'), 0, False, True, False, False, nil);
-  GroupList.AddCheckBox('配置', GroupSubItem('config'), 0, True, True, False, False, nil);
+  { 组名与明细拼成一条主文本：TNewCheckListBox 的子项列偏移极小，会把组名
+    截断成前两个字（2026-12-04 实机截图证实），所以 SubItem 一律留空。 }
+  GroupList.AddCheckBox('实盘交易数据     ' + GroupSubItem('live'), '', 0, True, True, False, False, nil);
+  GroupList.AddCheckBox('实盘依赖基础配置  ' + GroupSubItem('live_deps'), '', 0, True, True, False, False, nil);
+  GroupList.AddCheckBox('回测与策略       ' + GroupSubItem('backtest'), '', 0, False, True, False, False, nil);
+  GroupList.AddCheckBox('条件选股历史     ' + GroupSubItem('selection'), '', 0, False, True, False, False, nil);
+  GroupList.AddCheckBox('缠论与行业指数   ' + GroupSubItem('chan'), '', 0, False, True, False, False, nil);
+  GroupList.AddCheckBox('行情数据         ' + GroupSubItem('market'), '', 0, False, True, False, False, nil);
+  GroupList.AddCheckBox('配置             ' + GroupSubItem('config'), '', 0, True, True, False, False, nil);
   GroupsBuilt := True;
 end;
 
@@ -639,32 +643,22 @@ begin
   LoadDbStats();
   BuildGroupList();
 
-  Info := '检测到旧版程序与数据，请选择需要保留的数据组。' + #13#10
-    + '安装目录：' + InstallRoot + #13#10
-    + '旧版本号：' + OldVersion + #13#10
-    + '旧数据根：' + OldDataRoot + #13#10
-    + '数据库：' + OldDbPath + '（' + HumanSize(OldDbBytes) + '，' + IntToStr(TableCount) + ' 张表）';
+  { 说明区只放两行短句：长路径会折行、把文字顶到勾选列表上（实机截图证实）。
+    具体路径写在安装日志里，页面上只给版本、库体积、表数这类短信息。 }
+  Info := '旧版本 ' + OldVersion + '　旧库 ' + HumanSize(OldDbBytes)
+    + '　' + IntToStr(TableCount) + ' 张表';
   if not StatsLoaded then
-    Info := Info + #13#10 + '提示：旧版 exe 无法离线读取数据库，行数/体积显示为空，但快照与迁移仍会执行。';
+    Info := Info + #13#10 + '提示：旧版 exe 无法离线读取数据库，行数与体积显示为 —，快照与迁移仍会执行。'
+  else
+    Info := Info + '　（保留的组会先做升级前快照）';
   if Lowercase(RemoveBackslashUnlessRoot(OldDataRoot)) <> Lowercase(RemoveBackslashUnlessRoot(InstallRoot)) then
   begin
-    Info := Info + #13#10#13#10
-      + '注意：旧数据实际不在安装目录下。点「下一步」时会再次确认；'
-      + '确认后安装器会把该目录的 data\ 与 config.yaml 复制到安装目录，'
-      + '程序从安装目录使用这批数据（不会静默新建空库）。';
+    Info := Info + #13#10
+      + '注意：旧数据不在安装目录下，确认后会先把 data\ 复制到安装目录。';
     MismatchConfirmed := False;
   end
   else
     MismatchConfirmed := True;
-
-  Info := Info + #13#10 + '各数据组（旧安装覆盖 / 包内覆盖 → 本次使用）：'
-    + #13#10 + CoverageLine('live', '实盘')
-    + #13#10 + CoverageLine('live_deps', '实盘依赖')
-    + #13#10 + CoverageLine('backtest', '回测')
-    + #13#10 + CoverageLine('selection', '选股')
-    + #13#10 + CoverageLine('chan', '缠论')
-    + #13#10 + CoverageLine('market', '行情')
-    + #13#10 + CoverageLine('config', '配置');
 
   InfoLabel.Caption := Info;
 end;
@@ -680,11 +674,12 @@ begin
   ProbeReady := False;
   StatsLoaded := False;
   MismatchConfirmed := True;
-  InstallRoot := ExpandConstant('{app}');
-  { 清单在读到旧库统计后再建（静默安装走 PrepareToInstall 里补建），
-    这样每组能显示体积与关键表行数。 }
-  if DetectOldInstall() then
-    OldVersion := ReadOldVersion(OldDataRoot);
+  { 此处绝不能展开 app 常量：Inno 的 app 常量在 InitializeWizard 阶段尚未初始化
+    （DisableDirPage=auto 命中跳过目录页时必然报 "An attempt was made to expand
+    the 'app' constant before it was initialized" 并中止安装，2026-12-03 实机事故）。
+    旧安装探测统一延后到 ShouldSkipPage / CurPageChanged / PrepareToInstall：
+    这三个阶段 app 已可用。清单也照旧在读到旧库统计后再建
+    （静默安装走 PrepareToInstall 里补建），这样每组能显示体积与关键表行数。 }
 end;
 
 function ShouldSkipPage(PageID: Integer): Boolean;
@@ -773,11 +768,39 @@ begin
   Result := (GroupList <> nil) and GroupList.Checked[6];
 end;
 
-function JsonEsc(const S: String): String;
+function Hex4(Value: Integer): String;
+var
+  Digits: String;
 begin
-  Result := S;
-  StringChangeEx(Result, '\', '\\', True);
-  StringChangeEx(Result, '"', '\"', True);
+  Digits := '0123456789abcdef';
+  Result := Copy(Digits, ((Value shr 12) and 15) + 1, 1)
+    + Copy(Digits, ((Value shr 8) and 15) + 1, 1)
+    + Copy(Digits, ((Value shr 4) and 15) + 1, 1)
+    + Copy(Digits, (Value and 15) + 1, 1);
+end;
+
+function JsonEsc(const S: String): String;
+var
+  I, Code: Integer;
+begin
+  { Inno 6 的 SaveStringToFile 只收 AnsiString（会按系统代码页落盘），
+    写中文路径会变成 GBK 字节，而后端 base_data.py 按 UTF-8 读，
+    UnicodeDecodeError 被静默吞掉后整份清单会被覆盖掉（2026-12-04 实测）。
+    Inno 没有 UTF-8 写入 API，所以这里把非 ASCII 字符全部转成 \uXXXX：
+    落盘字节纯 ASCII，无论按哪种编码读都一致。 }
+  Result := '';
+  for I := 1 to Length(S) do
+  begin
+    Code := Ord(S[I]);
+    if S[I] = '\' then
+      Result := Result + '\\'
+    else if S[I] = '"' then
+      Result := Result + '\"'
+    else if (Code < 32) or (Code > 126) then
+      Result := Result + '\u' + Hex4(Code)
+    else
+      Result := Result + S[I];
+  end;
 end;
 
 function SourceCode(const Gid: String): String;
@@ -887,7 +910,7 @@ begin
     LoadDbStats();
   BuildGroupList();
 
-  Stamp := GetDateTimeString('yyyymmdd-hhnnss', '', '');
+  Stamp := GetDateTimeString('yyyymmdd-hhnnss', '-', ':');
   SourceRoot := OldDataRoot;
 
   { 数据根与安装目录不一致：先复制到安装目录，新版才不会对着空数据根建库 }
