@@ -18,6 +18,8 @@ from __future__ import annotations
 from datetime import datetime
 from typing import Any, Dict, Iterable, List, Optional, Tuple
 
+from core.chan.chan_codes import norm_code
+
 from sqlalchemy import func
 
 from core.models import BoardStockSnapshot
@@ -28,11 +30,8 @@ _CACHE: Dict[str, Any] = {"sig": None, "built_at": None, "history": [], "meta": 
 
 
 def _norm(code: Any) -> str:
-    """统一成 6 位代码：去掉 .SZ/.SH 后缀后 zfill(6)。"""
-    s = str(code or "").strip().upper()
-    if "." in s:
-        s = s.split(".", 1)[0]
-    return s.zfill(6)
+    """统一成 6 位代码：去掉 .SZ/.SH 后缀后 zfill(6)，统一走 chan_codes.norm_code。"""
+    return norm_code(code) or "000000"
 
 
 def _signature(db) -> Tuple[Any, ...]:

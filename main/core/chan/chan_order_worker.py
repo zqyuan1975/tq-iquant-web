@@ -24,7 +24,7 @@ from __future__ import annotations
 import json
 import logging
 import threading
-from datetime import datetime
+from datetime import datetime, timedelta
 from decimal import Decimal
 from typing import Any, Dict, List, Optional
 
@@ -111,7 +111,15 @@ def _give_up_due(now_sh: datetime, snap: Dict[str, Any], r) -> bool:
     return (now_sh.hour, now_sh.minute) >= give_up_hm()
 
 
-def _now_sh() -> datetime:
+def _now_sh(now: Optional[datetime] = None) -> datetime:
+    """当前上海时间；传入注入时间（UTC）时按其换算，保证可测、可回放。
+
+    process_sheet 的时间参数是 UTC（与库内 submitted_at 同口径），而 14:50
+    放弃时点按上海时钟判定；若这里无视注入值直接读墙钟，单测与回放会在
+    14:50 之后全部走「撤单」分支，且同一用例的结果随运行时刻漂移。
+    """
+    if now is not None:
+        return now + timedelta(hours=8)
     from .chan_scheduler import _now as _chan_now
     return _chan_now()
 
@@ -450,7 +458,7 @@ def process_sheet(db, r, dispatcher, now: Optional[datetime] = None) -> str:
     # ---- 14:50 放弃时点：未成交撤单（不留次日）----
     # 口径（2026-12-01 定稿）：14:50 只作放弃时点、不作定价依据；当日单在此时点
     # 仍活跃就撤单，撤单受理后由下一轮 53/54 收敛为 canceled，余量不追价。
-    if _give_up_due(_now_sh(), snap, r):
+    if _give_up_due(_now_sh(now), snap, r):
         ref = str(r.order_ref or row.get("order_ref") or "")
         ok = False
         if ref:

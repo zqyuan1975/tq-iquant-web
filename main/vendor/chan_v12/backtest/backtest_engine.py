@@ -882,13 +882,9 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
                     "tier": pos.get("tier"), "entry_date": pos.get("buy_date"),
                     "target_invalid_below": pos.get("target_invalid_below"),
                     "risk_flags": pos.get("risk_flags") or []}
-            # 止损「只上不下」+ 长上影收紧 + 档③ 浮盈1R移成本（文档一③④/4.3-2）
-            if not bought_today and not pos.get("pending_exit"):
-                raised = update_initial_stop(item, prefix)
-                if raised > float(item["initial_stop"] or 0):
-                    pos["initial_stop"] = raised
-                    item["initial_stop"] = raised
-                    gates["stop_raise"] += 1
+            # 止损判定必须用「上一交易日收盘后」确定的止损位：移动止损/长上影收紧
+            # 是收盘信号，只能在收盘后对次日生效。若先上移再判定，就会用当日收盘
+            # （甚至当日最低）证明当日该以更高价止损，构成前视偏差。
             sl = check_stop_loss(item, prefix)
             if sl.get("stop") and not bought_today:
                 cat = str(sl.get("type") or "")
@@ -912,6 +908,14 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
                     pos["pending_kind"] = "stop"
                     market_value += pos["shares"] * mark
                     continue
+            # 止损「只上不下」+ 长上影收紧 + 档③ 浮盈1R移成本（文档一③④/4.3-2）
+            # 收盘后更新，次日判定生效（仓位已在本轮止损分支 continue 掉的不再更新）。
+            if not bought_today and not pos.get("pending_exit"):
+                raised = update_initial_stop(item, prefix)
+                if raised > float(item["initial_stop"] or 0):
+                    pos["initial_stop"] = raised
+                    item["initial_stop"] = raised
+                    gates["stop_raise"] += 1
             if bought_today:
                 market_value += pos["shares"] * mark
                 continue

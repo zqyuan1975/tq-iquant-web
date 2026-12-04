@@ -234,7 +234,7 @@ def test_preflight_blocks_engine_offline(_isolated_probe):
                                    dispatcher=FakeChannel(online=False,
                                                           probe_error="refused"))
     assert pf["ok"] is False and pf["rule"] == "engine_offline"
-    assert "桥端口无监听" in pf["error"] and "fail-closed" in pf["error"]
+    assert "桥端口无监听" in pf["error"] and "已拒绝下单" in pf["error"]
 
 
 def test_preflight_blocks_unknown_positions(_isolated_probe):
@@ -362,7 +362,7 @@ def _gate_ok(monkeypatch):
     from core.chan import chan_discipline_service as discipline
 
     monkeypatch.setattr(discipline, "evaluate",
-                        lambda db, payload, exclude_id=None: {
+                        lambda db, payload, exclude_id=None, test_bypass=False: {
                             "ok": True, "computed": {"quantity": 500}})
 
 
@@ -439,7 +439,7 @@ def test_quantity_comes_from_discipline_not_available_cash(db, monkeypatch):
 
     r = _seed_approved(db, qty=5000)
     monkeypatch.setattr(discipline, "evaluate",
-                        lambda db, payload, exclude_id=None:
+                        lambda db, payload, exclude_id=None, test_bypass=False:
                         {"ok": True, "computed": {"quantity": 5000}})
     ch = _PlacingChannel(positions=[])
     assert not hasattr(ch, "query_asset") and not hasattr(ch, "query_cash")

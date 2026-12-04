@@ -30,6 +30,7 @@ def _make_submitted(db, *, order_ref="BRIDGE123", code="000001",
                     attempts=0, submitted_min_ago=0, engine="tdx_tq"):
     from core.models import ChanOrderSheet
     from datetime import datetime as dt
+    base = NOW_UTC
     snap = {
         "quantity": qty,
         "entry_price": entry,
@@ -37,17 +38,29 @@ def _make_submitted(db, *, order_ref="BRIDGE123", code="000001",
         "discipline_computed": {"entry_price": entry},
     }
     r = ChanOrderSheet(
-        trade_date=dt.utcnow().date(), code=code, name="平安银行",
+        trade_date=base.date(), code=code, name="平安银行",
         signal_name="CHAN_B2", signal_type=signal_type,
         status="submitted", engine=engine,
         snapshot=json.dumps(snap, ensure_ascii=False),
         order_ref=order_ref,
-        submitted_at=dt.utcnow() - timedelta(minutes=submitted_min_ago),
+        submitted_at=base - timedelta(minutes=submitted_min_ago),
         requote_attempts=attempts,
     )
     db.add(r)
     db.commit()
     return r
+
+
+# 所有用例注入同一 UTC 时刻（上海 10:30）：14:50 放弃时点是墙钟判据，
+# 若不注入，用例结果会随运行时刻漂移（收盘后跑必然走撤单分支）。
+NOW_UTC = datetime(2026, 5, 18, 2, 30)
+
+
+def _run(db, r, d):
+    """以固定上海时间推进订单生命周期（等价于盘中 10:30 的一次轮询）。"""
+    from core.chan.chan_order_worker import process_sheet
+
+    return process_sheet(db, r, d, now=NOW_UTC)
 
 
 class FakeDispatcher:
@@ -84,22 +97,20 @@ def _row(status=50, ref="BRIDGE123", code="000001", direction=48,
 
 
 def test_full_fill_backfills_sheet(db):
-    from core.chan.chan_order_worker import process_sheet
     r = _make_submitted(db)
     d = FakeDispatcher(rows=[_row(status=56, filled=1000, price=10.05)],
                        deals=[{"volume": 600, "price": 10.04},
                               {"volume": 400, "price": 10.06}])
-    action = process_sheet(db, r, d)
+    action = _run(db, r, d)
     assert action == "filled"
     assert r.status == "filled" and int(r.filled_qty) == 1000
     assert abs(float(r.filled_price) - 10.048) < 1e-6   # 600×10.04+400×10.06 加权
 
 
 def test_partial_cancel_backfills_filled_part_only(db):
-    from core.chan.chan_order_worker import process_sheet
     r = _make_submitted(db, qty=1000)
     d = FakeDispatcher(rows=[_row(status=53, filled=500, price=10.0)])
-    action = process_sheet(db, r, d)
+    action = _run(db, r, d)
     assert action == "filled_partial"
     assert r.status == "filled" and int(r.filled_qty) == 500
     assert "余量 500 股未自动追价" in (r.note or "")
@@ -108,11 +119,10 @@ def test_partial_cancel_backfills_filled_part_only(db):
 
 
 def test_cancel_then_requote_updates_ref_and_price(db):
-    from core.chan.chan_order_worker import process_sheet
     r = _make_submitted(db, entry=10.0, qty=1000)
     d = FakeDispatcher(rows=[_row(status=54, filled=0, price=10.0)],
                        place_ref="REQUOTE1")
-    action = process_sheet(db, r, d)
+    action = _run(db, r, d)
     assert action == "requote"
     assert r.status == "submitted"
     assert int(r.requote_attempts) == 1
@@ -125,11 +135,10 @@ def test_cancel_then_requote_updates_ref_and_price(db):
 
 
 def test_sell_requote_ticks_down(db):
-    from core.chan.chan_order_worker import process_sheet
     r = _make_submitted(db, signal_type="CLOSE", entry=10.0)
     d = FakeDispatcher(rows=[_row(status=54, direction=49, filled=0)],
                        place_ref="R2")
-    action = process_sheet(db, r, d)
+    action = _run(db, r, d)
     assert action == "requote"
     placed_order, _ = d.placed[0]
     assert float(placed_order.price) == pytest.approx(9.99)
@@ -150,53 +159,48 @@ def test_requote_chases_from_last_order_price(db):
 
     分钟级交易里行情走过入场价后，按入场价重挂只会原价反复报单、永不成交。
     """
-    from core.chan.chan_order_worker import process_sheet
     r = _make_submitted(db, entry=10.0, qty=1000)
     snap = json.loads(r.snapshot)
     snap["last_order_price"] = 10.05
     r.snapshot = json.dumps(snap)
     db.commit()
     d = FakeDispatcher(rows=[_row(status=54, filled=0)], place_ref="R3")
-    assert process_sheet(db, r, d) == "requote"
+    assert _run(db, r, d) == "requote"
     placed_order, _ = d.placed[0]
     assert float(placed_order.price) == pytest.approx(10.06)
     assert json.loads(r.snapshot)["last_order_price"] == pytest.approx(10.06)
 
 
 def test_requote_exhausted_converges_canceled(db):
-    from core.chan.chan_order_worker import process_sheet
     r = _make_submitted(db, attempts=2)
     d = FakeDispatcher(rows=[_row(status=54, filled=0)])
-    action = process_sheet(db, r, d)
+    action = _run(db, r, d)
     assert action == "canceled_exhausted"
     assert r.status == "canceled"
     assert not d.placed
 
 
 def test_active_past_timeout_sends_cancel(db):
-    from core.chan.chan_order_worker import process_sheet
     r = _make_submitted(db, submitted_min_ago=5)   # > 180s
     d = FakeDispatcher(rows=[_row(status=50)], cancel_ok=True)
-    action = process_sheet(db, r, d)
+    action = _run(db, r, d)
     assert action == "cancel_sent"
     assert d.cancelled and d.cancelled[0] == ("BRIDGE123", "000001")
     assert r.status == "submitted"
 
 
 def test_active_within_timeout_waits(db):
-    from core.chan.chan_order_worker import process_sheet
     r = _make_submitted(db, submitted_min_ago=1)
     d = FakeDispatcher(rows=[_row(status=50)])
-    assert process_sheet(db, r, d) == "waiting"
+    assert _run(db, r, d) == "waiting"
     assert r.status == "submitted"
     assert not d.cancelled
 
 
 def test_unmatched_row_past_timeout_converges_canceled(db):
-    from core.chan.chan_order_worker import process_sheet
     r = _make_submitted(db, submitted_min_ago=5)
     d = FakeDispatcher(rows=[])                    # 柜台查无此单
-    action = process_sheet(db, r, d)
+    action = _run(db, r, d)
     assert action == "canceled_unmatched"
     assert r.status == "canceled"
     assert "人工核对" in (r.note or "")
@@ -204,17 +208,15 @@ def test_unmatched_row_past_timeout_converges_canceled(db):
 
 
 def test_counter_rejected_status(db):
-    from core.chan.chan_order_worker import process_sheet
     r = _make_submitted(db)
     d = FakeDispatcher(rows=[_row(status=57, filled=0)])
-    action = process_sheet(db, r, d)
+    action = _run(db, r, d)
     assert action == "rejected"
     assert r.status == "rejected"
     assert "废单" in (r.note or "")
 
 
 def test_ths_receipt_rejected_consumed_immediately(db):
-    from core.chan.chan_order_worker import process_sheet
 
     class FakeThs(FakeDispatcher):
         execute_mode = "file_builtin"
@@ -229,14 +231,13 @@ def test_ths_receipt_rejected_consumed_immediately(db):
 
     r = _make_submitted(db, order_ref="ENQ1", engine="ths_ui")
     d = FakeThs(rows=[])
-    action = process_sheet(db, r, d)
+    action = _run(db, r, d)
     assert action == "rejected"
     assert r.status == "rejected"
     assert "模拟执行器拒单" in (r.note or "")
 
 
 def test_ths_receipt_accepted_stamps_broker_ref(db):
-    from core.chan.chan_order_worker import process_sheet
 
     class FakeThs(FakeDispatcher):
         execute_mode = "file_builtin"
@@ -251,6 +252,6 @@ def test_ths_receipt_accepted_stamps_broker_ref(db):
 
     r = _make_submitted(db, order_ref="ENQ1", engine="ths_ui")
     d = FakeThs(rows=[_row(status=56, ref="ENQ1", filled=1000, price=10.02)])
-    action = process_sheet(db, r, d)
+    action = _run(db, r, d)
     assert action == "filled"
     assert str(r.broker_order_id) == "C12345"

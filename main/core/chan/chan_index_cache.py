@@ -26,6 +26,8 @@ import os
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, Iterable, List, Optional
 
+from core.chan.chan_codes import norm_code
+
 CACHE_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
     "vendor", "chan_v12", "state", "data_cache")
@@ -42,7 +44,7 @@ _INDEX_SYMBOL = {
 
 
 def _path(code: str, market: str = "INDEX") -> str:
-    return os.path.join(CACHE_DIR, f"{market}_{str(code).zfill(6)}_day.json")
+    return os.path.join(CACHE_DIR, f"{market}_{norm_code(code) or '000000'}_day.json")
 
 
 def _read(code: str, market: str = "INDEX") -> Dict[str, Any]:
@@ -57,7 +59,7 @@ def _read(code: str, market: str = "INDEX") -> Dict[str, Any]:
 
 
 def _symbol(code: str) -> str:
-    c = str(code).zfill(6)
+    c = norm_code(code) or "000000"
     return _INDEX_SYMBOL.get(c, f"{c}.SZ")
 
 
@@ -70,7 +72,7 @@ def ensure_index_day(code: str = "399006", start: Optional[str] = None,
     """
     from core.tq.data import TQData
 
-    code = str(code).zfill(6)
+    code = norm_code(code) or "000000"
     end_d = date.fromisoformat(end) if end else date.today()
     payload = {} if force else _read(code, market)
     rows_old: List[Dict[str, Any]] = list(payload.get("rows") or [])

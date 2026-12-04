@@ -2218,6 +2218,47 @@ def _seed_trailing_position(ctx, stock, quantity, cost="10", high="40"):
     return pos
 
 
+def test_trailing_stop_triggers_on_close_and_fills_next_open():
+    """移动止损时点：D 日**收盘**较峰值回撤≥阈值即触发，D+1 **开盘**成交。
+
+    禁止用 D 日收盘（更不能用由 D 日收盘推导出的止损价）在 D 日成交——那是
+    前视：当日收盘才知道「该以更高价卖出」，却把成交价放回当日。回归锁定：
+    触发日收盘 38、次日开盘 36 → 成交价必须是 36。
+    """
+    stock = "000001.SZ"
+    klines = _klines(stock, [
+        (datetime(2026, 7, 27), Decimal("40"), Decimal("40"),
+         Decimal("40"), Decimal("40"), 100000),
+        (datetime(2026, 7, 28), Decimal("40"), Decimal("40"),
+         Decimal("40"), Decimal("40"), 100000),
+        # 收盘 38 = 相对峰值 40 回撤 5% → 触发（盘中最低 37 不参与判定）
+        (datetime(2026, 7, 29), Decimal("39"), Decimal("39"),
+         Decimal("37"), Decimal("38"), 100000),
+        # 次日开盘 36 → 成交价只能是 36
+        (datetime(2026, 7, 30), Decimal("36"), Decimal("36.5"),
+         Decimal("35.5"), Decimal("36"), 100000),
+        (datetime(2026, 7, 31), Decimal("36"), Decimal("36"),
+         Decimal("36"), Decimal("36"), 100000),
+    ])
+    port, ctx = _portfolio_with_strategy(stop_loss=Decimal("0.9"),
+                                         trailing=Decimal("0.05"))
+    _seed_trailing_position(ctx, stock, 1000, cost="40", high="40")
+    port.account.cash = Decimal("50000")
+
+    result = BacktestEngine().run(port, klines=klines, signal_cache={})
+
+    sells = [t for t in result["trades"] if t.trade_type == TradeType.SELL]
+    assert len(sells) == 1
+    assert sells[0].signal_type == SignalType.TRAILING_STOP
+    # 触发日（7/29）收盘 38 不成交；成交发生在 7/30 开盘 36
+    assert sells[0].trade_time.date().isoformat() == "2026-07-30"
+    assert sells[0].price == Decimal("36")
+    triggers = [d for d in result["decisions"]
+                if d.get("gate") == "trailing_stop" and d.get("action") == "trigger"]
+    assert len(triggers) == 1
+    assert triggers[0]["bar_time"].date().isoformat() == "2026-07-29"
+
+
 def test_risk_sell_shrink_carries_residual_without_retrigger():
     """成交量上限缩量跨 3 日成交：风控只触发 1 次，成交 3 笔，最终清仓。
 

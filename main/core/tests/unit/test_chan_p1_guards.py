@@ -56,6 +56,19 @@ def _bypass_three_step_gate(monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _known_drawdown(monkeypatch):
+    """月度回撤给已知 0：本文件考的是时段/可成交/账户闸，回撤值不该由空库决定。
+
+    空库没有独立线净值样本 → 回撤恒「未知」→ fail-closed 拒绝建单，会把
+    建单链路的断言全部带偏（2026-12-02 新增该闸后出现的既有失败）。
+    """
+    from core.chan import chan_discipline_service as discipline
+    monkeypatch.setattr(discipline, "_monthly_drawdown_of",
+                        lambda db, trade_date: {"monthly_dd": 0.0,
+                                                "month": str(trade_date)[:7]})
+
+
+@pytest.fixture(autouse=True)
 def _fresh_state():
     """调度器/守护的进程内状态复位（跨用例不串味）。"""
     from core.chan import chan_order_worker as worker
@@ -107,7 +120,8 @@ def test_account_gate_blocks_when_binding_empty(monkeypatch):
     monkeypatch.setattr("core.chan.chan_broker.binding", lambda eng, mode="live": {})
     gate = probe.account_gate("tdx_tq", "live")
     assert gate["ok"] is False and gate["rule"] == "account_unknown"
-    assert "解析为空" in gate["error"] and "fail-closed" in gate["error"]
+    # 文案面向用户（不再出现 fail-closed 这类内部术语），但仍须说清「拿不到账户 → 已拒绝」
+    assert "未配置" in gate["error"] and "已拒绝下单" in gate["error"]
 
 
 def test_account_gate_blocks_when_binding_raises(monkeypatch):
