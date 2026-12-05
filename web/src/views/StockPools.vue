@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, computed, onMounted } from 'vue'
 import {
   getTdxPools, getTdxPoolStocks, syncStockPool, getStockPools, deleteStockPool,
   pushSelectionPoolsToTdx,
@@ -30,6 +30,26 @@ function isSeriesPool(code: string) {
   const tail = code.split('_').pop() || ''
   return !/^\d{8}$/.test(tail)
 }
+
+// 平台内部池（origin=internal / SEL_ 前缀）默认折叠：条件选股每跑一次就多一个版本池，
+// 与其它通达信板块同表会让页面越来越长。折叠只影响展示，不改动任何行操作与后端数据。
+const showInternalPools = ref(false)
+const tdxPools = computed(() => pools.value.filter(p => p.origin !== 'internal'))
+const internalPools = computed(() => pools.value.filter(p => p.origin === 'internal'))
+
+// 单一 tbody、单一行模板：仅在存在内部池时插入一行「展开/收起」分组头。
+// 这样未来改按钮/列只需改一处，避免表格复制粘贴导致的「改一漏一」。
+type PoolRow = { kind: 'pool'; pool: TdxPoolItem } | { kind: 'header'; count: number }
+const displayRows = computed<PoolRow[]>(() => {
+  const rows: PoolRow[] = tdxPools.value.map((pool): PoolRow => ({ kind: 'pool', pool }))
+  const n = internalPools.value.length
+  if (!n) return rows
+  rows.push({ kind: 'header', count: n })
+  if (showInternalPools.value) {
+    rows.push(...internalPools.value.map((pool): PoolRow => ({ kind: 'pool', pool })))
+  }
+  return rows
+})
 
 // 从 axios 错误里提取后端错误消息（统一响应 {code,message} 或 Pydantic 422 detail）
 function errMsg(e: any): string {
@@ -149,7 +169,7 @@ onMounted(() => {
   <p class="hint" style="margin:-4px 0 12px">
     「同步」只把通达信用户板块<b>导入</b>到本平台，不会反向写入通达信；
     「已同步 / 未同步 / 通达信已删除」为本地与通达信板块的实时比对结果。
-    SEL_ 前缀为条件选股生成的<b>平台内部池</b>，不参与通达信同步；
+    SEL_ 前缀为条件选股生成的<b>平台内部池</b>，不参与通达信同步，默认<b>折叠</b>（点表格中的「展开平台内部池」查看）；
     需要看盘/手工下单时点该行「推送到通达信」，只写平台自己的 SEL_ 板块（写入前自动备份，
     不动你原有的自选与板块）。
   </p>
@@ -169,27 +189,37 @@ onMounted(() => {
     <table>
       <thead><tr><th>名称</th><th>代码</th><th>状态</th><th>股票数</th><th>操作</th></tr></thead>
       <tbody>
-        <tr v-for="p in pools" :key="p.code">
-          <td>{{ p.name }}</td>
-          <td style="color:var(--ink-soft)">{{ p.code }}</td>
-          <td>
-            <span v-if="p.origin === 'internal'" class="badge badge-blue" title="条件选股生成的平台内部池，可点「推送到通达信」写入自定义板块">平台内部池</span>
-            <span v-else-if="!p.exists_in_tdx" class="badge" style="background:var(--line);color:var(--ink-soft)">通达信已删除</span>
-            <span v-else-if="p.synced" class="badge badge-green">已同步</span>
-            <span v-else class="badge badge-gray">未同步</span>
-          </td>
-          <td>{{ p.synced ? p.stock_count + ' 只' : '-' }}</td>
-          <td>
-            <button v-if="p.exists_in_tdx" @click="viewStocks(p)" class="btn btn-sm">查看</button>
-            <button v-if="p.exists_in_tdx" @click="syncPool(p)" class="btn btn-sm btn-primary" style="margin-left:6px" title="从通达信导入到本平台（不反向写入）">
-              {{ p.synced ? '同步' : '同步' }}
-            </button>
-            <button v-if="p.origin === 'internal' && isSeriesPool(p.code)" @click="pushTdx(p)" class="btn btn-sm" :disabled="!!pushingCode" title="写入通达信自定义板块，看盘/手工下单可直接调用">
-              {{ pushingCode === p.code ? '推送中…' : '推送到通达信' }}
-            </button>
-            <button v-if="p.synced" @click="remove(p)" class="btn btn-sm btn-danger" style="margin-left:6px">删除</button>
-          </td>
-        </tr>
+        <template v-for="row in displayRows" :key="row.kind === 'header' ? '__internal_header__' : row.pool.code">
+          <!-- 平台内部池分组头：默认折叠，点击展开/收起；数量随每次选股动态变化 -->
+          <tr v-if="row.kind === 'header'" class="pool-group-header" data-test="internal-pool-toggle">
+            <td colspan="5">
+              <button type="button" class="pool-fold-toggle" :aria-expanded="showInternalPools"
+                      @click="showInternalPools = !showInternalPools">
+                <span class="pool-fold-arrow">{{ showInternalPools ? '▾' : '▸' }}</span>
+                {{ showInternalPools ? '收起' : '展开' }}平台内部池（{{ row.count }} 个）
+              </button>
+            </td>
+          </tr>
+          <tr v-else :key="row.pool.code">
+            <td>{{ row.pool.name }}</td>
+            <td style="color:var(--ink-soft)">{{ row.pool.code }}</td>
+            <td>
+              <span v-if="row.pool.origin === 'internal'" class="badge badge-blue" title="条件选股生成的平台内部池，可点「推送到通达信」写入自定义板块">平台内部池</span>
+              <span v-else-if="!row.pool.exists_in_tdx" class="badge" style="background:var(--line);color:var(--ink-soft)">通达信已删除</span>
+              <span v-else-if="row.pool.synced" class="badge badge-green">已同步</span>
+              <span v-else class="badge badge-gray">未同步</span>
+            </td>
+            <td>{{ row.pool.synced ? row.pool.stock_count + ' 只' : '-' }}</td>
+            <td>
+              <button v-if="row.pool.exists_in_tdx" @click="viewStocks(row.pool)" class="btn btn-sm">查看</button>
+              <button v-if="row.pool.exists_in_tdx" @click="syncPool(row.pool)" class="btn btn-sm btn-primary" style="margin-left:6px" title="从通达信导入到本平台（不反向写入）">同步</button>
+              <button v-if="row.pool.origin === 'internal' && isSeriesPool(row.pool.code)" @click="pushTdx(row.pool)" class="btn btn-sm" :disabled="!!pushingCode" title="写入通达信自定义板块，看盘/手工下单可直接调用">
+                {{ pushingCode === row.pool.code ? '推送中…' : '推送到通达信' }}
+              </button>
+              <button v-if="row.pool.synced" @click="remove(row.pool)" class="btn btn-sm btn-danger" style="margin-left:6px">删除</button>
+            </td>
+          </tr>
+        </template>
       </tbody>
     </table>
     <div v-if="pools.length === 0 && !errorMsg && !pausedMsg" class="empty-state"><p>暂无股票池</p></div>
@@ -219,4 +249,20 @@ onMounted(() => {
     </div>
   </div>
 </template>
+
+<style scoped>
+/* 平台内部池分组头：占满整行、与表行同高，点击展开/收起（默认折叠） */
+.pool-group-header td { padding: 0; background: var(--hover-bg); }
+.pool-group-header:hover td { background: var(--hover-bg); }
+.pool-fold-toggle {
+  display: block; width: 100%; text-align: left; padding: 8px 14px; border: 0;
+  background: transparent; color: var(--ink-soft); cursor: pointer;
+  font-size: 12px; letter-spacing: .03em;
+}
+.pool-fold-toggle:hover { color: var(--ink); }
+.pool-fold-arrow {
+  display: inline-block; width: 14px; color: var(--ink-faint);
+  font-size: 11px; transition: transform .15s ease;
+}
+</style>
 

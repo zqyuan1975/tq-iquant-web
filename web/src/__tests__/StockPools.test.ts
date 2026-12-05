@@ -177,6 +177,47 @@ describe('StockPools.vue', () => {
     w.unmount()
   })
 
+  it('平台内部池默认折叠：显分组头与数量，内部池行不渲染；点开后显示、再点收起', async () => {
+    ;(getTdxPools as any).mockResolvedValue([
+      ...mockTdxPools,
+      { code: 'SEL_INDUSTRY_AGRICULTURE', name: '行业_农业选股', synced: false,
+        exists_in_tdx: false, stock_count: 68, origin: 'internal' },
+      { code: 'SEL_GROWTH_20240430', name: '成长选股 2024-04-30', synced: false,
+        exists_in_tdx: false, stock_count: 100, origin: 'internal' },
+    ])
+    const w = mount(StockPools)
+    await flushPromises()
+
+    // 默认折叠：只有通达信 3 行 + 1 个分组头，内部池 2 行不渲染
+    expect(w.findAll('tbody tr').length).toBe(4)
+    const toggle = w.find('[data-test="internal-pool-toggle"] button')
+    expect(toggle.exists()).toBe(true)
+    expect(toggle.text()).toContain('展开平台内部池（2 个）')
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+    expect(w.text()).not.toContain('SEL_INDUSTRY_AGRICULTURE')
+    expect(w.text()).not.toContain('成长选股 2024-04-30')
+
+    // 展开：内部池行出现，按钮变「收起」
+    await toggle.trigger('click')
+    expect(w.findAll('tbody tr').length).toBe(6)
+    expect(w.text()).toContain('SEL_INDUSTRY_AGRICULTURE')
+    expect(w.text()).toContain('成长选股 2024-04-30')
+    expect(w.text()).toContain('平台内部池')
+    expect(w.find('[data-test="internal-pool-toggle"] button').text()).toContain('收起平台内部池（2 个）')
+
+    // 收起：恢复 4 行
+    await w.find('[data-test="internal-pool-toggle"] button').trigger('click')
+    expect(w.findAll('tbody tr').length).toBe(4)
+    expect(w.text()).not.toContain('SEL_GROWTH_20240430')
+  })
+
+  it('无内部池时不渲染分组头（向后兼容：仅通达信 3 行）', async () => {
+    const w = mount(StockPools)
+    await flushPromises()
+    expect(w.find('[data-test="internal-pool-toggle"]').exists()).toBe(false)
+    expect(w.findAll('tbody tr').length).toBe(3)
+  })
+
   it('删除失败 → alert 提示，不崩', async () => {
     ;(deleteStockPool as any).mockRejectedValue({ response: { data: { message: '被引用，无法删除' } } })
     const alertMock = vi.fn()
