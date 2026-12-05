@@ -1683,9 +1683,11 @@ async function load() {
     const q = new URLSearchParams(window.location.search).get('tab')
     const validTabs: WbTab[] = ['positions', 'decisions', 'orders',
                                'approvals', 'trades', 'gate', 'signals', 'diffs',
-                               'manual', 'risk', 'reports', 'netvalue']
+                               'pending', 'manual', 'risk', 'reports', 'netvalue',
+                               'extsignal']
     if (q && (validTabs as string[]).includes(q)) {
       wbTab.value = q as WbTab
+      if (q === 'pending') void loadPendingChanges()
       if (q === 'decisions') void reloadDecisions()
       if (q === 'gate') void reloadGateSnapshots()
       if (q === 'diffs') void loadDiffs()

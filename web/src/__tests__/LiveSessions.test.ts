@@ -84,6 +84,8 @@ vi.mock('../api', () => ({
   getLiveSession: mockGetLiveSession,
   getPortfolios: vi.fn(),
   getFormulas: vi.fn(),
+  listPendingChanges: vi.fn(),
+  discardPendingChange: vi.fn(),
   sendUserBlock: vi.fn(),
 }))
 
@@ -3240,6 +3242,45 @@ describe('LiveSessions — 末级本地分钟源横幅（2026-12-01）', () => {
     const banner = w.find('[data-test="minute-source-banner"]')
     expect(banner.text()).toContain('本时段无数据')
     expect(banner.text()).not.toContain('已滞后')
+    w.unmount()
+  })
+})
+
+describe('LiveSessions.vue 工作台深链页签', () => {
+  const originalSearch = window.location.search
+
+  afterEach(() => {
+    window.history.replaceState({}, '', '/live' + originalSearch)
+  })
+
+  /** 挂载后当前高亮的工作台页签（btn-primary 的按钮文本）。 */
+  function activeTab(w: any): string {
+    const tabs = ['持仓', '委托', '待审批', '成交', '决策/拦截', '预警信号', '门控快照',
+      '差异核销', '待生效', '人工操作', '桥/风控', '对账日报', '净值曲线', '外部信号单']
+    return w.findAll('button.btn-primary.btn-sm')
+      .map((b: any) => b.text().trim())
+      .find((t: string) => tabs.includes(t)) || ''
+  }
+
+  it.each([
+    ['pending', '待生效'],
+    ['extsignal', '外部信号单'],
+    ['approvals', '待审批'],
+    ['decisions', '决策/拦截'],
+    ['netvalue', '净值曲线'],
+  ])('?tab=%s 深链落到「%s」页签', async (tab, label) => {
+    window.history.replaceState({}, '', `/live?tab=${tab}`)
+    const w = mount(LiveSessions)
+    await flushPromises()
+    expect(activeTab(w)).toBe(label)
+    w.unmount()
+  })
+
+  it('非法 tab 回落默认持仓页签', async () => {
+    window.history.replaceState({}, '', '/live?tab=not_a_tab')
+    const w = mount(LiveSessions)
+    await flushPromises()
+    expect(activeTab(w)).toBe('持仓')
     w.unmount()
   })
 })
