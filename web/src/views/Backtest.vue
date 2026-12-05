@@ -4763,29 +4763,33 @@ watch(theme, () => {
             </div>
 
             <h4 style="margin:8px 0">回放摘要</h4>
-            <div class="table-container">
+            <div class="table-container replay-summary">
               <table>
                 <tbody>
-                  <tr><td>组合</td><td>{{ replayResult.portfolio_name }}（#{{ replayResult.portfolio_strategy_id }}）</td></tr>
-                  <tr><td>区间</td><td>{{ replayResult.start_date }} ~ {{ replayResult.end_date }}（{{ replayResult.dividend_mode }}）</td></tr>
-                  <tr><td>信号 bar 数</td><td>{{ replayResult.summary.signal_bars }}</td></tr>
-                  <tr><td>信号条数</td><td>{{ replayResult.summary.signals }}</td></tr>
+                  <tr><td class="rs-label">组合</td><td>{{ replayResult.portfolio_name }}（#{{ replayResult.portfolio_strategy_id }}）</td></tr>
+                  <tr><td class="rs-label">区间</td><td>{{ replayResult.start_date }} ~ {{ replayResult.end_date }}（{{ replayResult.dividend_mode }}）</td></tr>
+                  <tr><td class="rs-label">信号 bar 数</td><td class="rs-num">{{ replayResult.summary.signal_bars }}</td></tr>
+                  <tr><td class="rs-label">信号条数</td><td class="rs-num">{{ replayResult.summary.signals }}</td></tr>
                   <tr>
-                    <td>按日分布</td>
+                    <td class="rs-label">按日分布</td>
                     <td>
-                      <span v-for="(d, i) in replayResult.summary.by_date" :key="i" style="margin-right:10px">
-                        {{ d.date }}：{{ d.count }}
-                      </span>
-                      <span v-if="!replayResult.summary.by_date.length">—</span>
+                      <div class="rs-chips">
+                        <span v-for="(d, i) in replayResult.summary.by_date" :key="i" class="rs-chip">
+                          <span class="rs-key">{{ d.date }}</span><span class="rs-val">{{ d.count }}</span>
+                        </span>
+                        <span v-if="!replayResult.summary.by_date.length" class="rs-empty">—</span>
+                      </div>
                     </td>
                   </tr>
                   <tr>
-                    <td>按股票（前 20）</td>
+                    <td class="rs-label">按股票（前 20）</td>
                     <td>
-                      <span v-for="(s, i) in replayResult.summary.by_stock" :key="i" style="margin-right:10px">
-                        {{ s.stock_code }}：{{ s.count }}
-                      </span>
-                      <span v-if="!replayResult.summary.by_stock.length">—</span>
+                      <div class="rs-chips">
+                        <span v-for="(s, i) in replayResult.summary.by_stock" :key="i" class="rs-chip">
+                          <span class="rs-key rs-code">{{ s.stock_code }}</span><span class="rs-val">{{ s.count }}</span>
+                        </span>
+                        <span v-if="!replayResult.summary.by_stock.length" class="rs-empty">—</span>
+                      </div>
                     </td>
                   </tr>
                 </tbody>
@@ -8593,4 +8597,22 @@ watch(theme, () => {
   .report-header { margin-bottom: 16px; }
   .section-title { margin: 18px 0 10px; }
 }
+/* N3 信号回放摘要：标签列定宽右对齐，分布项用等宽统计块，避免裸 span 文本粘连。
+   键（日期/代码）与值（条数）分列对齐，前 20 项按固定间距换行。 */
+.replay-summary table td { vertical-align: top; padding: 6px 10px; }
+.replay-summary .rs-label {
+  width: 118px; min-width: 118px; text-align: right;
+  color: var(--ink-soft); font-weight: 600; white-space: nowrap;
+}
+.replay-summary .rs-num { font-variant-numeric: tabular-nums; font-weight: 600; }
+.replay-summary .rs-chips { display: flex; flex-wrap: wrap; gap: 6px 8px; }
+.replay-summary .rs-chip {
+  display: inline-flex; align-items: center; gap: 10px;
+  padding: 3px 9px; border: 1px solid var(--line); border-radius: 5px;
+  font-size: 12px; font-variant-numeric: tabular-nums; white-space: nowrap;
+}
+.replay-summary .rs-key { color: var(--ink-soft); }
+.replay-summary .rs-code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
+.replay-summary .rs-val { min-width: 22px; text-align: right; font-weight: 700; color: var(--ink); }
+.replay-summary .rs-empty { color: var(--ink-soft); }
 </style>

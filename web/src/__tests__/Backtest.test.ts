@@ -60,6 +60,7 @@ vi.mock('../api', () => ({
   compareBacktestPools: vi.fn(),
   compareBacktestRecords: vi.fn(),
   sendUserBlock: vi.fn(),
+  replaySignals: vi.fn(),
 }))
 
 // echarts 在 jsdom 下无真实 canvas，init 会失败 → mock 成最小桩
@@ -82,7 +83,7 @@ import {
   getBacktestRecords, getBacktestDetail, runBacktest, getPortfolios,
   deleteBacktestRecord, recomputeCrisisAlpha, recomputeMarketRegime,
   recomputePersistenceAnalysis, getStockPools, compareBacktestPools,
-  compareBacktestRecords, sendUserBlock,
+  compareBacktestRecords, sendUserBlock, replaySignals,
 } from '../api'
 
 const scrollTargets: any[] = []
@@ -3294,6 +3295,83 @@ describe('Backtest.vue — 成本与容量滑点口径', () => {
     expect(text).not.toContain('成交价 vs 滑点前开盘价')
     expect(text).toContain('-26.12 bps')
     expect(text).toContain('历史记录无参考价，不可与配置滑点比较')
+    w.unmount()
+  })
+})
+
+describe('Backtest.vue — N3 信号回放摘要排版', () => {
+  const replayPayload = (overrides: Record<string, any> = {}) => ({
+    portfolio_strategy_id: 3,
+    portfolio_name: '创懿全量股池',
+    start_date: '2026-11-05',
+    end_date: '2026-12-05',
+    dividend_mode: 'exact',
+    session_id: null,
+    rows: [],
+    summary: {
+      signal_bars: 63,
+      signals: 63,
+      by_date: [
+        { date: '2026-11-09', count: 16 },
+        { date: '2026-11-16', count: 10 },
+      ],
+      by_strategy: {},
+      by_stock: [
+        { stock_code: '002050.SZ', count: 2 },
+        { stock_code: '300286.SZ', count: 2 },
+      ],
+    },
+    comparison: null,
+    warnings: [],
+    ...overrides,
+  })
+
+  async function openAndRun(w: any) {
+    const replayBtn = w.findAll('button').find((b: any) => b.text() === '信号回放')!
+    await replayBtn.trigger('click')
+    await flushPromises()
+    const combo = w.findAll('select').find(
+      (s: any) => s.findAll('option').some((o: any) => o.text() === '稳健组合'))!
+    await combo.setValue('1')
+    const runBtn = w.findAll('button').find((b: any) => b.text() === '开始回放')!
+    await runBtn.trigger('click')
+    await flushPromises()
+  }
+
+  it('按日分布/按股票渲染为对齐统计块，键与值分列不粘连', async () => {
+    ;(replaySignals as any).mockResolvedValue(replayPayload())
+    const w = mount(Backtest)
+    await flushPromises()
+    await openAndRun(w)
+
+    const summary = w.find('.replay-summary')
+    expect(summary.exists()).toBe(true)
+    expect(summary.findAll('.rs-label').length).toBe(6)
+    expect(summary.findAll('.rs-chip').length).toBe(4)
+    const firstChip = summary.findAll('.rs-chip')[0]
+    expect(firstChip.find('.rs-key').text()).toBe('2026-11-09')
+    expect(firstChip.find('.rs-val').text()).toBe('16')
+    const stockChip = summary.findAll('.rs-chip')[2]
+    expect(stockChip.find('.rs-code').text()).toBe('002050.SZ')
+    expect(stockChip.find('.rs-val').text()).toBe('2')
+    expect(summary.text()).toContain('63')
+    w.unmount()
+  })
+
+  it('分布为空时显示占位符，不渲染统计块', async () => {
+    ;(replaySignals as any).mockResolvedValue(replayPayload({
+      summary: {
+        signal_bars: 0, signals: 0,
+        by_date: [], by_strategy: {}, by_stock: [],
+      },
+    }))
+    const w = mount(Backtest)
+    await flushPromises()
+    await openAndRun(w)
+
+    const summary = w.find('.replay-summary')
+    expect(summary.findAll('.rs-chip').length).toBe(0)
+    expect(summary.findAll('.rs-empty').length).toBe(2)
     w.unmount()
   })
 })
