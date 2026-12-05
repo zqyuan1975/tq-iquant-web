@@ -444,7 +444,8 @@ def status(db) -> dict:
     for row in rows:
         item = phases.setdefault(row.phase, {
             "as_of": row.phase, "batches": 0, "done": 0, "failed": 0,
-            "running": 0, "pending": 0, "errors": [], "counts": None})
+            "running": 0, "pending": 0, "errors": [], "counts": None,
+            "warnings": []})
         item["batches"] += 1
         if row.status in ("done", "skipped"):
             item["done"] += 1
@@ -456,7 +457,14 @@ def status(db) -> dict:
             item[row.status] = item.get(row.status, 0) + 1
         if row.batch_key == "PIT" and row.payload_json:
             try:
-                item["counts"] = json.loads(row.payload_json)
+                payload = json.loads(row.payload_json)
+                # 新回放 warnings 嵌在 payload；旧行只有 counts，保持兼容。
+                # 同 phase 可能有多批 PIT 行，警告累加去重而非相互覆盖。
+                for msg in (payload.get("warnings") or []):
+                    if msg not in item["warnings"]:
+                        item["warnings"].append(msg)
+                item["counts"] = {k: v for k, v in payload.items()
+                                  if k != "warnings"}
             except Exception:
                 pass
     return {"run_id": PROGRESS_RUN_ID,
@@ -517,10 +525,13 @@ def run_as_of(db, as_of: date, *, publish_version: bool = True,
         ctx = context(db, as_of)
         summary["pit"] = ctx["quality"]["counts"] | {
             "warnings": ctx["quality"]["warnings"]}
+        # warnings 随 payload 落库：此前只写 counts，导致 /replay/status 看不到
+        # 「历史 ST 不参与筛选」「K 线缺失」等质量警告（2026-12-05 修复）。
         _record_progress(db, phase, "PIT", "done",
                          total=ctx["quality"]["counts"]["universe"],
                          done=len(ctx["records"]),
-                         payload=ctx["quality"]["counts"])
+                         payload=ctx["quality"]["counts"] | {
+                             "warnings": ctx["quality"]["warnings"]})
     except Exception as exc:
         _record_progress(db, phase, "PIT", "failed", error=str(exc))
         summary["errors"].append("PIT: %s" % exc)

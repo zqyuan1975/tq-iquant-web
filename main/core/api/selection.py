@@ -6,9 +6,11 @@
 字段留空并在 quality 披露，不用今日值冒充。
 """
 
-from datetime import date
+from datetime import date, datetime, timezone
 from typing import Dict, List, Optional
+import os
 import threading
+import uuid
 
 from fastapi import APIRouter, Depends, Query
 from pydantic import BaseModel
@@ -479,6 +481,38 @@ def factor_validation(db: Session = Depends(get_db)):
     return ok(run_svc.factor_validation(db))
 
 
+class ValidationRecomputeReq(BaseModel):
+    as_of: Optional[date] = None  # 缺省取宽库成分最完整的快照日
+
+
+@router.post("/factor-validation/recompute")
+def factor_validation_recompute(req: ValidationRecomputeReq,
+                                db: Session = Depends(get_db)):
+    """用当前宽库重算验证摘要，只读预览、不替换冻结行。
+
+    冻结摘要属于导入期证据，直接覆盖会抹掉历史；这里只把重算结果返回
+    供对照。真正要更新须走宽库重新导入（会同步刷新冻结行与口径）。
+    """
+    from core.selection import validation, warehouse, wide_db
+
+    src = wide_db.resolve_wide_db_path()
+    if not os.path.exists(src):
+        return err(400, "宽库文件不存在：%s" % src)
+    try:
+        with wide_db.open_wide_db(src) as conn:
+            day = (req.as_of.strftime("%Y%m%d") if req.as_of
+                   else warehouse._common_asof(conn))
+            as_of = date(int(day[:4]), int(day[4:6]), int(day[6:8]))
+            payload = validation.compute(conn, as_of)
+    except Exception as exc:  # pragma: no cover - 依赖外部宽库
+        return err(400, "因子回验重算失败：%s" % exc)
+    payload.setdefault("available", False)
+    payload["as_of"] = as_of.isoformat()
+    payload["recomputed_at"] = datetime.now(timezone.utc).isoformat()
+    payload["persisted"] = False
+    return ok(payload)
+
+
 # --- 池子有效性（召回）：池是候选域，最终由公式择时决定买什么 ---------------
 
 @router.get("/formulas")
@@ -571,6 +605,9 @@ class ReplayReq(BaseModel):
     as_ofs: Optional[List[date]] = None
     force: bool = False
     publish_version: bool = True
+    # 仅补 GP16/GP20/GP21 缓存（CLI --gp-only 的 API 等价）；不重建快照/版本池。
+    # 旧版本该字段被 Pydantic 静默忽略 → 复选框无效，2026-12-05 修复。
+    gp_only: bool = False
 
 
 class ReplayGpReq(BaseModel):
@@ -579,32 +616,120 @@ class ReplayGpReq(BaseModel):
 
 
 _REPLAY_LOCK = threading.Lock()
+# 进程内任务状态：/replay/run 启动的是后台线程，/replay/job 按 job_id 返回本次
+# 任务进度。重启后清空；与 /replay/status（DB 里的历史批次）职责不同，二者不混用。
+_REPLAY_JOBS: Dict[str, dict] = {}
+
+
+def _replay_job_view(job_id: str) -> Optional[dict]:
+    job = _REPLAY_JOBS.get(job_id)
+    if job is None:
+        return None
+    return dict(job)
 
 
 @router.post("/replay/run")
 def replay_run(req: ReplayReq):
-    """批量回放（后台线程）；断点续跑，进度看 /selection/replay/status。"""
+    """批量回放（后台线程）；断点续跑，进度看 /selection/replay/job?job_id=…。
+
+    gp_only=true 时只补 GP16/GP20/GP21 缓存，与 CLI --gp-only 同语义；
+    不重建历史快照/版本池。
+    """
     if not _REPLAY_LOCK.acquire(blocking=False):
         return err(409, "回放任务已在运行")
     as_ofs = req.as_ofs or list(replay_svc.REPLAY_AS_OFS)
+    job_id = uuid.uuid4().hex
+    job = {
+        "job_id": job_id,
+        "kind": "gp_only" if req.gp_only else "full",
+        "status": "running",
+        "finished": False,
+        "total": len(as_ofs),
+        "done": 0,
+        "failed": 0,
+        "errors": [],
+        "as_ofs": [day.isoformat() for day in as_ofs],
+        "started_at": datetime.now(timezone.utc).isoformat(),
+        "finished_at": None,
+    }
+    _REPLAY_JOBS[job_id] = job
 
     def worker():
         try:
-            replay_svc.run_batch(as_ofs,
-                                 publish_version=req.publish_version,
-                                 force=req.force)
+            if req.gp_only:
+                # 每个 as_of 独立 session；ensure_gp 走 P2 队列，抢不到锁抛
+                # ReplayError，按批次记失败但不中断其余 as_of（与 run_batch 一致）。
+                from core.db import SessionLocal
+                for as_of in as_ofs:
+                    db = SessionLocal()
+                    try:
+                        result = replay_svc.ensure_gp(db, as_of, force=req.force)
+                        job["done"] += 1
+                        if result.get("status") == "failed":
+                            job["failed"] += 1
+                            job["errors"].append("%s: %s" % (
+                                as_of.isoformat(), result.get("error", "GP 补数失败")))
+                    except Exception as exc:
+                        job["done"] += 1
+                        job["failed"] += 1
+                        job["errors"].append("%s: %s: %s" % (
+                            as_of.isoformat(), type(exc).__name__, exc))
+                    finally:
+                        db.close()
+            else:
+                results = replay_svc.run_batch(as_ofs,
+                                               publish_version=req.publish_version,
+                                               force=req.force)
+                job["done"] = len(results)
+                for result in results:
+                    if result.get("errors"):
+                        job["failed"] += 1
+                        job["errors"].extend(
+                            "%s: %s" % (result.get("as_of"), msg)
+                            for msg in result["errors"])
+        except Exception as exc:  # pragma: no cover - 防御性
+            job["failed"] += 1
+            job["errors"].append("%s: %s" % (type(exc).__name__, exc))
         finally:
+            job["status"] = "failed" if job["failed"] else "finished"
+            job["finished"] = True
+            job["finished_at"] = datetime.now(timezone.utc).isoformat()
             _REPLAY_LOCK.release()
 
     threading.Thread(target=worker, name="selection-replay", daemon=True).start()
     return ok({"started": True,
-               "as_ofs": [day.isoformat() for day in as_ofs],
-               "note": "后台执行；重复提交会续跑未完成的 as_of"})
+               "job_id": job_id,
+               "kind": job["kind"],
+               "as_ofs": job["as_ofs"],
+               "note": "后台执行；用 job_id 轮询 /selection/replay/job 判断完成"})
+
+
+@router.get("/replay/job")
+def replay_job(job_id: str = Query(..., description="/replay/run 返回的 job_id")):
+    """本次回放任务进度（进程内，重启后失效）。"""
+    job = _replay_job_view(job_id)
+    if job is None:
+        return err(404, "回放任务不存在或服务已重启，请重新提交")
+    return ok(job)
 
 
 @router.get("/replay/status")
 def replay_status(db: Session = Depends(get_db)):
     return ok(replay_svc.status(db))
+
+
+@router.get("/replay/quality")
+def replay_quality(as_of: date = Query(...), db: Session = Depends(get_db)):
+    """按需核对某历史决策日的 PIT 质量警告（只读，不写快照/进度表）。
+
+    历史回放的 warnings 未必落库；此端点现场重建 context 取 quality，
+    让旧 as_of 的「ST 不参与历史筛选」「K 线缺失」也能上屏。
+    """
+    try:
+        ctx = replay_svc.context(db, as_of)
+    except Exception as exc:  # pragma: no cover - 防御性
+        return err(500, "质量核对失败：%s" % exc)
+    return ok({"as_of": as_of.isoformat(), **ctx["quality"]})
 
 
 @router.post("/replay/gp")

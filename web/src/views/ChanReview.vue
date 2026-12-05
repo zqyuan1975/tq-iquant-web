@@ -1195,6 +1195,104 @@ function emphasizeKeyInfo(root: HTMLElement) {
     }
   })
 }
+// ---- 第九节「体系铁律检查」细项：精选 + 折叠 + 对齐 ----
+// 后端 report_builder 把每条铁律的子判据渲染为「**N. xxx · 细项**」+ <ul>；
+// 归档 markdown 保持原样，只在展示层处理：全「不适用」组压成一句并默认收起，
+// 有「违反/无法判定/通过」的组在摘要上显示计数，展开后按四列表格对齐。
+const SUBCHECK_LI_RE = /^(\d+[a-z])\s+(.+?)：\s*(.+?)\s*[—–]\s*(.*)$/
+type SubcheckItem = { key: string; label: string; status: string; detail: string }
+function compactSubchecks(root: HTMLElement) {
+  const frames = Array.from(root.querySelectorAll<HTMLElement>('.frame'))
+    .filter(f => (f.querySelector('.frame-title')?.textContent || '').includes('铁律检查'))
+  frames.forEach((frame) => {
+    frame.querySelectorAll<HTMLElement>('p > strong').forEach((strong) => {
+      const title = (strong.textContent || '').trim()
+      if (!/·\s*细项$/.test(title)) return
+      const p = strong.parentElement as HTMLElement | null
+      const ul = p?.nextElementSibling
+      if (!p || !ul || ul.tagName !== 'UL') return
+      const items: SubcheckItem[] = []
+      Array.from(ul.querySelectorAll('li')).forEach((li) => {
+        const raw = (li.textContent || '').trim()
+        const m = raw.match(SUBCHECK_LI_RE)
+        if (m) items.push({ key: m[1], label: m[2].trim(), status: m[3].trim(), detail: m[4].trim() })
+      })
+      if (!items.length) return
+      const hit = (word: string) => items.filter(x => x.status.includes(word)).length
+      const nFail = hit('违反'), nUnknown = hit('无法判定'), nPass = hit('通过'), nNa = hit('不适用')
+      const actionable = nFail + nUnknown + nPass
+      const bits = [`细项 ${items.length} 项`]
+      if (nFail) bits.push(`违反 ${nFail}`)
+      if (nUnknown) bits.push(`无法判定 ${nUnknown}`)
+      if (nPass) bits.push(`通过 ${nPass}`)
+      if (nNa) bits.push(`不适用 ${nNa}`)
+      const focus = actionable === 0 ? items
+        : items.filter(x => x.status.includes('违反') || x.status.includes('无法判定'))
+      const detailText = Array.from(new Set(focus.map(x => x.detail).filter(Boolean))).join('；')
+      const prefix = actionable === 0
+        ? items.length === 1 ? `${items[0].key} 不适用`
+          : `${items[0].key}–${items[items.length - 1].key} 均不适用`
+        : focus.length ? focus.map(x => x.key).join('/') : ''
+
+      const details = document.createElement('details')
+      details.className = 'md-subcheck-fold'
+        + (nFail ? ' md-subcheck-fold--fail' : nUnknown ? ' md-subcheck-fold--warn' : '')
+      details.setAttribute('data-test', 'md-subcheck-fold')
+      const summary = document.createElement('summary')
+      const titleSpan = document.createElement('span')
+      titleSpan.className = 'md-subcheck-title'
+      titleSpan.textContent = title
+      const countSpan = document.createElement('span')
+      countSpan.className = 'md-subcheck-count'
+      countSpan.textContent = bits.join(' · ')
+      const detailSpan = document.createElement('span')
+      detailSpan.className = 'md-subcheck-detail'
+      detailSpan.textContent = prefix + (detailText ? `：${detailText}` : '')
+      summary.append(titleSpan, countSpan, detailSpan)
+      details.appendChild(summary)
+
+      const wrap = document.createElement('div')
+      wrap.className = 'md-table-wrap md-subcheck-wrap'
+      const table = document.createElement('table')
+      table.className = 'md-subcheck-table'
+      const thead = document.createElement('thead')
+      const htr = document.createElement('tr')
+      for (const h of ['编号', '子判据', '状态', '说明']) {
+        const th = document.createElement('th')
+        th.textContent = h
+        htr.appendChild(th)
+      }
+      thead.appendChild(htr)
+      table.appendChild(thead)
+      const tbody = document.createElement('tbody')
+      items.forEach((it) => {
+        const tr = document.createElement('tr')
+        const c1 = document.createElement('td')
+        c1.textContent = it.key
+        const c2 = document.createElement('td')
+        c2.className = 'md-subcheck-label-cell'
+        c2.textContent = it.label
+        const c3 = document.createElement('td')
+        c3.className = 'md-subcheck-status-cell'
+        const st = document.createElement('span')
+        st.className = 'md-st ' + (statusClassOf(it.status) || 'md-st--na')
+        st.textContent = it.status
+        c3.appendChild(st)
+        const c4 = document.createElement('td')
+        c4.className = 'md-subcheck-detail-cell'
+        c4.textContent = it.detail
+        tr.append(c1, c2, c3, c4)
+        tbody.appendChild(tr)
+      })
+      table.appendChild(tbody)
+      wrap.appendChild(table)
+      details.appendChild(wrap)
+      p.replaceWith(details)
+      ul.remove()
+    })
+  })
+}
+
 async function decorateMarkdown() {
   await nextTick()
   const root = mdBodyRef.value
@@ -1226,6 +1324,8 @@ async function decorateMarkdown() {
   // 关键信息语义标记（中枢/相对位置/风控阈值/铁律四态）：必须在表格折叠前完成，
   // 折叠会把表格搬进 <details>，之后再查 DOM 仍可行但顺序更绕。
   emphasizeKeyInfo(root)
+  // 铁律细项：全不适用默认压成一句收起，有违反的摘要上屏；放在长表折叠之前
+  compactSubchecks(root)
   // 报告↔信号明细联动：行首格 6 位代码的表格行点击 → 跳信号明细并筛选
   root.querySelectorAll('tr[data-chan-code]').forEach((tr) => {
     const code = tr.getAttribute('data-chan-code') || ''
@@ -1307,7 +1407,11 @@ function sectionTitleOf(el: Element): string {
   const t = frame?.querySelector('.frame-title')?.textContent || ''
   return t.trim()
 }
-watch(reviewSections, decorateMarkdown)
+// 报告正文要等 loading 收起后才进 DOM：只监听 reviewSections 会在加载态拿到空 ref，
+// 导致语义标记/细项折叠偶发不生效（生产包实测）。loading 翻起时补跑一次。
+watch([reviewSections, loading], () => {
+  if (!loading.value) void decorateMarkdown()
+})
 
 function gotoSignals(code: string) {
   searchText.value = code
@@ -2041,25 +2145,31 @@ void renderedMarkdown
           <div v-if="intradayLoading" class="card empty-state">判定中…（无判定记录的标的需按 30 分钟缓存复算，首票约 10~30 秒）</div>
           <div v-else-if="intradayError" class="card chan-msg chan-msg-error">{{ intradayError }}</div>
           <template v-else-if="intraday">
-            <p class="form-hint" style="margin:0 0 8px">
+            <div class="intraday-notes">
+            <p class="form-hint">
               候选池 {{ intraday.candidates?.length || 0 }} 只（该日买点成立 ＋ 威科夫≥2 ＋ 均线≥5）
               <span v-if="intraday.gate_failed?.length">｜三步法闸未过 {{ intraday.gate_failed.length }} 只</span>
               <span v-if="intraday.trade_date">｜判定日 {{ intraday.trade_date }} 14:30</span>
               <span v-if="intraday.note">｜{{ intraday.note }}</span>
             </p>
-            <p class="form-hint" style="margin:0 0 8px" data-test="data-limit">
+            <p class="form-hint" data-test="data-limit">
               数据下限：日线 ≥{{ intraday.data_limit?.daily_min_bars ?? 60 }} 根
               （上市/缓存不足 {{ intraday.data_limit?.daily_min_bars ?? 60 }} 个交易日不判买点）｜
               30 分钟 ≥{{ intraday.data_limit?.min30_min_bars ?? 30 }} 根｜
               当日因日线根数不足被排除：<b data-test="excluded-count">{{ intraday.data_limit?.excluded_count ?? 0 }}</b> 只
             </p>
-            <table v-if="(intraday.data_limit?.excluded || []).length" class="data-table"
-                   style="width:100%;font-size:12px;margin:0 0 10px" data-test="excluded-table">
+            </div>
+            <div v-if="(intraday.data_limit?.excluded || []).length" class="intraday-table-wrap">
+            <table class="data-table intraday-table intraday-excluded-table" data-test="excluded-table">
+              <colgroup>
+                <col style="width:140px"><col style="width:150px"><col style="width:120px">
+                <col style="width:120px"><col>
+              </colgroup>
               <thead><tr>
-                <th style="width:120px">代码</th>
-                <th style="width:130px">首根日期</th>
-                <th style="width:100px">实际根数</th>
-                <th style="width:100px">需要根数</th>
+                <th>代码</th>
+                <th>首根日期</th>
+                <th>实际根数</th>
+                <th>需要根数</th>
                 <th>原因</th>
               </tr></thead>
               <tbody>
@@ -2072,18 +2182,25 @@ void renderedMarkdown
                 </tr>
               </tbody>
             </table>
-            <table v-if="intraday.rows.length" class="data-table" style="width:100%;font-size:12.5px">
+            </div>
+            <div v-if="intraday.rows.length" class="intraday-table-wrap">
+            <table class="data-table intraday-table intraday-main-table">
+              <colgroup>
+                <col style="width:136px"><col style="width:88px"><col style="width:92px">
+                <col style="width:66px"><col style="width:84px"><col style="width:112px">
+                <col style="width:68px"><col style="width:100px"><col><col style="width:80px">
+              </colgroup>
               <thead><tr>
-                <th style="width:150px">代码 / 名称</th>
-                <th style="width:90px">买点</th>
-                <th style="width:90px">威科夫/均线</th>
-                <th style="width:70px">底分型</th>
-                <th style="width:90px">MACD金叉</th>
-                <th style="width:130px">量能影子</th>
-                <th style="width:70px">判定</th>
-                <th style="width:110px">建单/成交</th>
+                <th>代码 / 名称</th>
+                <th>买点</th>
+                <th>威科夫/均线</th>
+                <th>底分型</th>
+                <th>MACD金叉</th>
+                <th>量能影子</th>
+                <th>判定</th>
+                <th>建单/成交</th>
                 <th>卡在哪一条</th>
-                <th style="width:60px">来源</th>
+                <th>来源</th>
               </tr></thead>
               <tbody>
                 <tr v-for="r in intraday.rows" :key="r.code" :data-code="r.code">
@@ -2108,27 +2225,36 @@ void renderedMarkdown
                 </tr>
               </tbody>
             </table>
+            </div>
             <div v-else class="card empty-state">该日无候选，无需复核</div>
-            <div v-if="intraday.rows.length" style="margin-top:12px" data-test="intraday-sequence">
+            <div v-if="intraday.rows.length" class="intraday-sequence" data-test="intraday-sequence">
               <p class="form-hint" style="margin:0 0 6px">
                 逐 bar 判定序列（次日每根 30 分钟 bar 收盘后判一次；<b>14:30 是最后一个可交易判定点</b>，
                 成交窗口 14:30–14:50；15:00 根只留档、不作交易依据；悬停看未触发原因）
               </p>
-              <table class="data-table" style="width:100%;font-size:12px">
+              <div v-if="!(intraday.bar_closes || []).length" class="card empty-state">
+                该日无可用 30 分钟 bar，未生成逐 bar 序列（判定仍以 14:30 收线根为准）
+              </div>
+              <div v-else class="intraday-table-wrap">
+              <table class="data-table intraday-table intraday-seq-table">
+                <colgroup>
+                  <col style="width:136px">
+                  <col v-for="b in (intraday.bar_closes || [])" :key="'cs' + b">
+                  <col style="width:110px">
+                </colgroup>
                 <thead><tr>
-                  <th style="width:150px">代码 / 名称</th>
+                  <th>代码 / 名称</th>
                   <th v-for="b in (intraday.bar_closes || [])" :key="'h' + b"
-                      style="text-align:center"
-                      :style="{ color: b === '15:00' ? 'var(--ink-faint)' : '' }">
+                      class="it-center" :class="{ 'it-faint': b === '15:00' }">
                     {{ b }}<template v-if="b === '15:00'"><br />（不可交易）</template>
                   </th>
-                  <th style="width:110px">首个成立 bar</th>
+                  <th>首个成立 bar</th>
                 </tr></thead>
                 <tbody>
                   <tr v-for="r in intraday.rows" :key="'seq-' + r.code" :data-code="r.code">
                     <td>{{ r.code }} {{ r.name || '' }}</td>
                     <td v-for="cell in (r.sequence || [])" :key="'c' + r.code + cell.bar"
-                        style="text-align:center;font-weight:600"
+                        class="it-center it-cell"
                         :title="cell.reason || '触发（判据成立）'"
                         :style="{ color: cell.entry_ok ? 'var(--green)' : 'var(--red)',
                                   opacity: cell.tradable ? 1 : 0.45 }">
@@ -2138,6 +2264,7 @@ void renderedMarkdown
                   </tr>
                 </tbody>
               </table>
+              </div>
             </div>
           </template>
         </div>
@@ -2466,6 +2593,25 @@ void renderedMarkdown
   display:block; width:100%; height:100%;
   border:1px solid var(--line); border-radius:var(--radius); background:var(--card-bg);
 }
+/* 盘中 30 分钟复核：固定列宽 + 容器横向滚动。原实现把宽度写在 <th> 上且
+   「来源」仅 60px，长文本列会把窄列挤到竖排；改为 colgroup 定宽、表格定版，
+   窄列不参与压缩，超宽时整表滚动而不是破坏行列对齐。 */
+.intraday-notes { display:grid; gap:6px; margin-bottom:12px; }
+.intraday-notes p { margin:0; line-height:1.65; }
+.intraday-table-wrap { overflow-x:auto; margin-bottom:12px; }
+.intraday-table { width:100%; table-layout:fixed; border-collapse:collapse; font-size:12.5px; }
+.intraday-table th, .intraday-table td {
+  padding:8px 10px; vertical-align:middle; overflow-wrap:anywhere;
+}
+.intraday-table th { text-align:left; white-space:nowrap; }
+.intraday-main-table { min-width:1060px; }
+.intraday-excluded-table { min-width:640px; margin-bottom:0; font-size:12px; }
+.intraday-seq-table { min-width:860px; font-size:12px; }
+.intraday-sequence { margin-top:12px; }
+.intraday-table .status-chip { white-space:nowrap; }
+.intraday-table .it-center { text-align:center; }
+.intraday-table .it-cell { font-weight:600; font-variant-numeric:tabular-nums; }
+.intraday-table .it-faint { color:var(--ink-faint); }
 @media (max-width:720px) {
   .chan-chart-overlay { padding:0; }
   .chan-chart-modal {
@@ -2581,6 +2727,43 @@ void renderedMarkdown
 .guide-md tr:last-child td { border-bottom: 0; }
 .guide-md th { background: var(--hover-bg); font-weight: 700; white-space: nowrap; }
 .guide-md img { max-width: 100%; height: auto; }
+
+/* ===== 铁律细项：精选摘要 + 默认折叠 + 展开四列对齐 ===== */
+.md-subcheck-fold {
+  margin: 10px 0; border: 1px solid var(--line); border-radius: var(--radius);
+  background: var(--card-bg); overflow: hidden;
+}
+.md-subcheck-fold > summary {
+  display: flex; align-items: baseline; gap: 8px; flex-wrap: wrap;
+  padding: 8px 12px; cursor: pointer; list-style: none;
+  font-size: 12.5px; line-height: 1.55; background: var(--hover-bg);
+}
+.md-subcheck-fold > summary::-webkit-details-marker { display: none; }
+.md-subcheck-fold > summary::before {
+  content: '▸'; color: var(--ink-faint); flex: 0 0 auto; transition: transform .15s ease;
+}
+.md-subcheck-fold[open] > summary::before { transform: rotate(90deg); }
+.md-subcheck-title { color: var(--ink); font-weight: 600; }
+.md-subcheck-count {
+  color: var(--ink-soft); font-size: 11.5px; white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.md-subcheck-detail {
+  color: var(--ink-faint); font-size: 11.5px; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.md-subcheck-fold--fail > summary .md-subcheck-count,
+.md-subcheck-fold--fail > summary .md-subcheck-detail { color: var(--red); }
+.md-subcheck-fold--warn > summary .md-subcheck-detail { color: var(--orange); }
+.md-subcheck-wrap {
+  margin: 0; border: 0; border-top: 1px solid var(--line); border-radius: 0;
+  overflow-x: auto;
+}
+.md-subcheck-table { min-width: 620px; }
+.md-subcheck-table td.md-subcheck-label-cell,
+.md-subcheck-table td.md-subcheck-detail-cell { white-space: normal; }
+.md-subcheck-table td:first-child,
+.md-subcheck-table td.md-subcheck-status-cell { white-space: nowrap; font-variant-numeric: tabular-nums; }
 
 /* ===== 报告关键信息强调 =====
    正文由后端 markdown 生成（标签不可改），语义 class 由 decorateMarkdown 里的

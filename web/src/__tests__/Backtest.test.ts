@@ -3375,3 +3375,80 @@ describe('Backtest.vue — N3 信号回放摘要排版', () => {
     w.unmount()
   })
 })
+
+describe('Backtest.vue — 口径标记与资金池折叠', () => {
+  async function openDetail(w: any) {
+    await flushPromises()
+    const btn = w.findAll('button').find((b: any) => b.text().includes('查看'))!
+    await btn.trigger('click')
+    await flushPromises()
+  }
+
+  it('旧口径三维度任一为旧即提示，并写明哪几项旧', async () => {
+    ;(getBacktestDetail as any).mockResolvedValue({
+      ...mockDetail,
+      capacity_model_version: 'v1',
+      liquidity_caliber: 'same_day_bar',
+      slippage_caliber: 'prev5d_avg',
+    })
+    const w = mount(Backtest)
+    await openDetail(w)
+    const warn = w.find('[data-test="caliber-mix-warn"]')
+    expect(warn.exists()).toBe(true)
+    expect(warn.text()).toContain('容量模型 v1')
+    expect(warn.text()).toContain('流动性旧')
+    expect(warn.text()).not.toContain('滑点旧')
+    expect(warn.text()).toContain('需可比请用 prev5d_avg 重跑')
+    w.unmount()
+  })
+
+  it('三维度全为新时不显示混比警告', async () => {
+    ;(getBacktestDetail as any).mockResolvedValue({
+      ...mockDetail,
+      capacity_model_version: 'v2-sqrt-p0.5%-k0.10',
+      liquidity_caliber: 'prev5d_avg',
+      slippage_caliber: 'prev5d_avg',
+    })
+    const w = mount(Backtest)
+    await openDetail(w)
+    expect(w.find('[data-test="caliber-mix-warn"]').exists()).toBe(false)
+    expect(w.text()).not.toContain('固定单笔上限')
+    w.unmount()
+  })
+
+  it('资金池专题默认折叠，点击展开后显示三块只读内容', async () => {
+    const w = mount(Backtest)
+    await openDetail(w)
+    const toggle = w.find('[data-test="capital-pool-toggle"]')
+    expect(toggle.exists()).toBe(true)
+    expect(w.text()).not.toContain('💰 资金池额度推导（只读）')
+    await toggle.trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('💰 资金池额度推导（只读）')
+    expect(w.text()).toContain('🧮 资金池评估补充（只读）')
+    expect(w.text()).toContain('🔁 门控释放/召回时间轴（只读）')
+    w.unmount()
+  })
+
+  it('分钟级提示仅在存在分钟周期策略时显示', async () => {
+    ;(getPortfolios as any).mockResolvedValue([
+      { id: 1, name: '分钟组合', strategies: [{ id: 1, name: 's', period: '30m' }] },
+    ])
+    const w = mount(Backtest)
+    await flushPromises()
+    expect(w.find('[data-test="minute-parity-note"]').exists()).toBe(true)
+    expect(w.text()).toContain('回测 ≠ 实盘')
+    expect(w.text()).toContain('离线实测')
+    w.unmount()
+  })
+
+  it('纯日线策略不显示分钟级提示', async () => {
+    ;(getPortfolios as any).mockResolvedValue([
+      { id: 1, name: '日线组合', strategies: [{ id: 1, name: 's', period: '1d' }] },
+    ])
+    const w = mount(Backtest)
+    await flushPromises()
+    expect(w.find('[data-test="minute-parity-note"]').exists()).toBe(false)
+    w.unmount()
+  })
+})

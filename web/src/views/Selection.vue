@@ -18,8 +18,13 @@ import {
   getSelectionGpAudit,
   getSelectionMeta,
   getSelectionPools,
+  getSelectionRecalls,
+  getSelectionReplayQuality,
+  getSelectionAsOf,
+  getSelectionGpSnapshots,
   getSelectionRun,
   getSelectionRuns,
+  getReplayStatus,
   getSelectionScheme,
   getSelectionSchemeVersions,
   getSelectionSchemes,
@@ -30,6 +35,11 @@ import {
   importSelectionWarehouse,
   publishSelectionSnapshot,
   pushSelectionPoolsToTdx,
+  recomputeSelectionFactorValidation,
+  recomputeSelectionSchemes,
+  rebuildSelectionIntervals,
+  runReplay,
+  waitReplayJob,
   resolveSelectionPool,
   seedSelectionSchemes,
   startSelectionBuild,
@@ -340,6 +350,18 @@ const visibleStocks = computed<SelectionStockRow[]>(() => {
 const runValidation = computed(() => runDetail.value?.quality?.factor_validation || null)
 const validationRows = computed(() =>
   Object.entries(factorValidation.value?.factors || {}))
+// 证据强度：IC 为负的因子只作参考，不据此调权（2026-12-05 上屏）。
+const validationRecomputed = ref<Record<string, any> | null>(null)
+const validationBusy = ref(false)
+const negativeIcCount = computed(() => validationRows.value.filter(
+  ([, v]: [string, any]) => typeof v?.mean_ic === 'number' && v.mean_ic < 0).length)
+async function doRecomputeValidation() {
+  validationBusy.value = true
+  try {
+    validationRecomputed.value = await recomputeSelectionFactorValidation()
+  } catch (e: any) { alert(`回验重算失败: ${errMsg(e)}`) }
+  finally { validationBusy.value = false }
+}
 
 function errMsg(e: any): string {
   const d = e?.response?.data
@@ -945,6 +967,7 @@ onMounted(() => {
   loadAll()
   loadStockPools()
   loadBuildStatus()
+  loadReplayWarnings()
 })
 onUnmounted(() => {
   if (buildTimer !== undefined) window.clearInterval(buildTimer)
@@ -962,21 +985,92 @@ async function doRefreshIndustry() {
   finally { indRefreshing.value = false }
 }
 
-// ---- 选股历史回放（2026-11-28 前端接通） ----
+// ---- 选股历史回放（2026-11-28 前端接通；2026-12-05 修正完成判定） ----
+// /replay/run 只启动后台线程并返回 job_id；原来的「启动后立即读 /replay/status
+// 并报完成」会把历史累计批次当成本次结果。改为按 job_id 轮询本次任务。
 const replayBusy = ref(false)
+const replayProgress = ref('')
 const replayAsofs = ref('')
 const replayGpOnly = ref(false)
+
 async function doReplay() {
   const asofs = replayAsofs.value.trim().split(',').map(s => s.trim()).filter(Boolean)
   if (!asofs.length) { alert('请填写 as_of 日期（逗号分隔，如 2024-04-30,2025-06-30）'); return }
   replayBusy.value = true
+  replayProgress.value = '正在启动…'
   try {
-    const { runReplay, getReplayStatus } = await import('../api/index')
-    await runReplay({ as_ofs: asofs, gp_only: replayGpOnly.value })
+    const started = await runReplay({ as_ofs: asofs, gp_only: replayGpOnly.value })
+    if (!started.job_id) throw new Error('后端未返回 job_id，请确认服务已重启到新版本')
+
+    await waitReplayJob(started.job_id, {
+      intervalMs: 2000,
+      onProgress: (job) => {
+        replayProgress.value = `${job.done}/${job.total} 批完成`
+        if (job.failed) replayProgress.value += `（${job.failed} 批失败）`
+      },
+    })
+    alert(`${started.kind === 'gp_only' ? 'GP 缓存补齐' : '回放'}完成：${started.as_ofs.length} 个 as_of`)
+  } catch (e: any) {
+    alert(`${replayGpOnly.value ? 'GP 补数' : '回放'}失败: ${e?.message || e}`)
+  } finally {
+    replayBusy.value = false
+    replayProgress.value = ''
+  }
+}
+
+// ---- 回放质量警告与运维补数（2026-12-05 上屏） ----
+const replayWarnings = ref<Array<{ as_of: string; warnings: string[] }>>([])
+const qualityDay = ref('')
+const qualityResult = ref<Record<string, unknown> | null>(null)
+const qualityBusy = ref(false)
+
+async function loadReplayWarnings() {
+  try {
     const st = await getReplayStatus()
-    alert(`回放完成: ${JSON.stringify(st)}`)
-  } catch (e: any) { alert(`回放失败: ${e?.message || e}`) }
-  finally { replayBusy.value = false }
+    replayWarnings.value = (st?.phases || [])
+      .filter((p) => (p.warnings || []).length)
+      .map((p) => ({ as_of: p.as_of, warnings: p.warnings }))
+  } catch { replayWarnings.value = [] }
+}
+async function checkReplayQuality() {
+  const day = qualityDay.value.trim()
+  if (!day) { alert('请填写 as_of 日期'); return }
+  qualityBusy.value = true
+  try {
+    qualityResult.value = await getSelectionReplayQuality(day)
+  } catch (e: any) { alert(`质量核对失败: ${errMsg(e)}`) }
+  finally { qualityBusy.value = false }
+}
+
+const opsDay = ref('')
+const opsAsOf = ref<unknown>(null)
+const opsGp = ref<unknown>(null)
+const opsRecall = ref<unknown>(null)
+const opsBusy = ref(false)
+const opsConfirm = ref(false)
+
+async function doOps(kind: 'asof' | 'gp' | 'recall' | 'recompute' | 'intervals') {
+  if ((kind === 'recompute' || kind === 'intervals') && !opsConfirm.value) {
+    alert('写操作需先勾选「我确认执行」')
+    return
+  }
+  opsBusy.value = true
+  try {
+    if (kind === 'asof') {
+      opsAsOf.value = await getSelectionAsOf(opsDay.value.trim())
+    } else if (kind === 'gp') {
+      opsGp.value = await getSelectionGpSnapshots()
+    } else if (kind === 'recall') {
+      opsRecall.value = await getSelectionRecalls()
+    } else if (kind === 'recompute') {
+      const r = await recomputeSelectionSchemes(opsDay.value.trim())
+      alert(`按 ${opsDay.value.trim()} 重算完成：${JSON.stringify(r).slice(0, 300)}`)
+    } else {
+      const r = await rebuildSelectionIntervals()
+      alert(`成员区间已重算：${JSON.stringify(r).slice(0, 300)}`)
+    }
+  } catch (e: any) { alert(`操作失败: ${errMsg(e)}`) }
+  finally { opsBusy.value = false }
 }
 
 // ---- PIT 股池成员编辑（2026-11-28 前端接通） ----
@@ -2045,6 +2139,19 @@ async function delMember(mid: number) {
             前向 {{ factorValidation.horizon_days }} 个交易日 · 步长 {{ factorValidation.step_days }} ·
             计算于 {{ factorValidation.computed_at || '—' }}
           </p>
+          <div class="form-row" style="margin-bottom:8px">
+            <button class="btn btn-sm" :disabled="validationBusy"
+                    data-test="validation-recompute" @click="doRecomputeValidation">
+              {{ validationBusy ? '重算中…' : '按当前宽库重算（只读预览）' }}</button>
+            <span v-if="negativeIcCount" class="hint" style="color:var(--red)"
+                  data-test="weak-ic-warning">
+              {{ negativeIcCount }} 个已回验因子均值 IC 为负：证据不足，权重未据此校准，勿视作「已验证有效」。
+            </span>
+          </div>
+          <p v-if="validationRecomputed" class="hint" data-test="validation-recomputed">
+            重算预览 as_of {{ validationRecomputed.as_of }} · 期数 {{ validationRecomputed.n_periods ?? '—' }} ·
+            {{ validationRecomputed.available ? '可用' : (validationRecomputed.reason || '不可用') }}（不替换冻结行）
+          </p>
           <div class="card table-wrap" style="margin-bottom:10px">
             <table>
               <thead>
@@ -2144,8 +2251,22 @@ async function delMember(mid: number) {
           </label>
           <button class="btn btn-primary btn-sm" :disabled="replayBusy" @click="doReplay">
             {{ replayBusy ? '回放中…' : '运行回放' }}</button>
+          <span v-if="replayProgress" class="hint" data-test="replay-progress">{{ replayProgress }}</span>
         </div>
-        <p class="hint">回放重建历史 as_of 快照 + 因子缓存（禁止未来数据）。选择策略面板回放用。</p>
+        <p class="hint">回放重建历史 as_of 快照 + 因子缓存（禁止未来数据）。选择策略面板回放用。勾选「仅 GP」只补 GP16/GP20/GP21 缓存，不重建快照。</p>
+      </div>
+      <div class="card" style="padding:12px;margin-bottom:12px" data-test="replay-quality">
+        <h3 style="margin-top:0">回放质量警告（PIT）</h3>
+        <div class="form-row">
+          <input v-model="qualityDay" placeholder="核对历史 as_of，如 2024-04-30" style="max-width:220px" />
+          <button class="btn btn-sm" :disabled="qualityBusy" @click="checkReplayQuality">核对历史日</button>
+          <button class="btn btn-sm" @click="loadReplayWarnings">刷新已落库警告</button>
+        </div>
+        <p v-if="!replayWarnings.length" class="hint">已落库回放暂无质量警告（历史 as_of 可用「核对历史日」现场重建）。</p>
+        <ul v-else class="hint" style="margin:6px 0;padding-left:18px">
+          <li v-for="w in replayWarnings" :key="w.as_of">{{ w.as_of }}：{{ w.warnings.join('；') }}</li>
+        </ul>
+        <pre v-if="qualityResult" class="hint" style="white-space:pre-wrap">{{ JSON.stringify(qualityResult, null, 2) }}</pre>
       </div>
       <div class="card" style="padding:12px;margin-bottom:12px">
         <h3 style="margin-top:0">PIT 股池成员编辑</h3>
@@ -2176,6 +2297,27 @@ async function delMember(mid: number) {
           <button class="btn btn-sm btn-primary" @click="addMember">添加成员</button>
         </div>
       </div>
+      <details class="card" style="padding:12px;margin-bottom:12px" data-test="selection-ops">
+        <summary style="cursor:pointer">
+          <b>运维与补数（手动触发）</b>
+          <span class="hint">只读查询 + 需确认的写操作</span>
+        </summary>
+        <div style="margin-top:8px">
+          <div class="form-row">
+            <input v-model="opsDay" placeholder="决策日 2024-04-30" style="max-width:200px" />
+            <button class="btn btn-sm" :disabled="opsBusy" @click="doOps('asof')">查当日成分</button>
+            <button class="btn btn-sm" :disabled="opsBusy" @click="doOps('gp')">查 GP 快照</button>
+            <button class="btn btn-sm" :disabled="opsBusy" @click="doOps('recall')">召回汇总</button>
+          </div>
+          <div class="form-row" style="margin-top:6px">
+            <label class="hint"><input type="checkbox" v-model="opsConfirm" /> 我确认执行写操作</label>
+            <button class="btn btn-sm btn-danger" :disabled="opsBusy" @click="doOps('recompute')">按日重算选股</button>
+            <button class="btn btn-sm btn-danger" :disabled="opsBusy" @click="doOps('intervals')">重算成员区间</button>
+          </div>
+          <p class="hint">写操作会落库：重算选股生成快照、重算区间改写成分区间；GP16 取数仍走 API/CLI，避免盘中占用 TQ 通道。</p>
+          <pre v-if="opsAsOf || opsGp || opsRecall" class="hint" style="white-space:pre-wrap">{{ JSON.stringify({ asof: opsAsOf, gp: opsGp, recall: opsRecall }, null, 2).slice(0, 4000) }}</pre>
+        </div>
+      </details>
     </div>
 
     <div v-show="tab === 'guide'">

@@ -141,6 +141,8 @@ interface CoverageResp {
 }
 
 const coverage = ref<CoverageResp | null>(null)
+/** 覆盖状态默认折叠：表格较长，需要时再展开（不改变任何取数与口径） */
+const coverageCollapsed = ref(true)
 const loading = ref(false)
 const syncing = ref(false)
 const errorMsg = ref('')
@@ -390,11 +392,16 @@ async function doBatch() {
             </template>
           </div>
         </div>
-        <div v-if="boundary.events?.by_year?.length" class="ca-years">
-          <span class="ca-dim">按年条数</span>
-          <span v-for="item in boundary.events.by_year" :key="item.year" class="ca-chip">
-            {{ item.year }} {{ item.count }}
-          </span>
+        <div v-if="boundary.events?.by_year?.length" class="ca-years" data-test="ca-years">
+          <div class="ca-years-head">
+            <span class="ca-dim">按年条数</span>
+            <span class="ca-dim">共 {{ boundary.events.by_year.length }} 个年度 · 单位：条</span>
+          </div>
+          <div class="ca-years-grid">
+            <span v-for="item in boundary.events.by_year" :key="item.year" class="ca-year-cell">
+              <b>{{ item.year }}</b><span>{{ item.count }}</span>
+            </span>
+          </div>
         </div>
         <p class="form-hint" style="margin:8px 0 0">
           「待刷新」= 上次核对早于最近一个收盘交易日，只有重同步才能把新公告的分红/送转补进来；
@@ -455,16 +462,21 @@ async function doBatch() {
     </div>
   </div>
 
-  <!-- 02 覆盖状态 -->
-  <div class="frame">
-    <div class="frame-head">
+  <!-- 02 覆盖状态（默认折叠：表格较高，按需展开） -->
+  <div class="frame" data-test="ca-coverage">
+    <div class="frame-head coverage-head" data-test="coverage-toggle"
+         @click="coverageCollapsed = !coverageCollapsed">
       <span class="frame-num">02</span>
       <span class="frame-title">覆盖状态</span>
       <span class="frame-caption" v-if="coverage">
         统计时间 {{ fmtTime(coverage.generated_at) }}
       </span>
+      <span class="frame-actions ca-cov-toggle">
+        <span class="ca-cov-caret" :class="{ open: !coverageCollapsed }">▶</span>
+        <span>{{ coverageCollapsed ? '展开' : '收起' }}</span>
+      </span>
     </div>
-    <div class="frame-body">
+    <div class="frame-body" v-if="!coverageCollapsed" data-test="ca-coverage-body">
       <div v-if="loading && !coverage">加载中…</div>
       <div v-else-if="!coverage || !coverage.pools.length" class="empty-state">
         暂无股票池数据
@@ -705,13 +717,41 @@ async function doBatch() {
   font-size: 11px;
   color: var(--ink-soft);
 }
-.ca-years {
-  margin-top: 10px;
+/* 按年条数：标题行 + 自适应网格，避免年份多时挤成一行 */
+.ca-years { margin-top: 10px; }
+.ca-years-head {
   display: flex;
-  flex-wrap: wrap;
-  gap: 4px 6px;
-  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 6px;
 }
+.ca-years-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(88px, 1fr));
+  gap: 6px;
+}
+.ca-year-cell {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 6px;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 4px;
+  font-size: 11px;
+  color: var(--ink-soft);
+  font-variant-numeric: tabular-nums;
+}
+.ca-year-cell b { color: var(--ink); font-weight: 600; }
+/* 覆盖状态折叠头 */
+.coverage-head { cursor: pointer; user-select: none; }
+.ca-cov-toggle { font-size: 11px; font-weight: 400; color: var(--ink-soft); }
+.ca-cov-caret {
+  display: inline-block;
+  font-size: 9px;
+  transition: transform 0.15s ease;
+}
+.ca-cov-caret.open { transform: rotate(90deg); }
 .ca-toolbar {
   display: flex;
   align-items: center;

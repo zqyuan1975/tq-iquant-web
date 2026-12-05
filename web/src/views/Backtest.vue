@@ -133,6 +133,11 @@ function refreshThemeColors() {
 const records = ref<BacktestRecordItem[]>([])
 const portfolios = ref<PortfolioItem[]>([])
 const loading = ref(true)
+// 分钟级口径提示只在存在分钟周期策略时显示（与 Portfolios/LiveSessions 口径一致）
+const MINUTE_PERIODS = ['1m', '5m', '15m', '30m', '1h']
+const hasMinutePeriod = computed(() =>
+  portfolios.value.some(p => (p.strategies || []).some(s => MINUTE_PERIODS.includes(s.period))),
+)
 
 // ===== 发起弹窗 =====
 const showForm = ref(false)
@@ -198,6 +203,20 @@ const errorMsg = ref('')
 const acceptanceProfile = ref<'absolute' | 'relative'>('absolute')
 const acceptance = computed<AcceptanceResult | null>(() => detail.value?.acceptance ?? null)
 const showAcceptance = ref(false)
+// 资金池只读专题（额度推导 / 评估补充 / 门控时间轴）默认折叠
+const capitalPoolCollapsed = ref(true)
+
+// 报告头口径标记：容量模型 / 流动性 / 滑点三维度，任一为旧即提示不可混比
+const caliberV1 = computed(() => (detail.value?.capacity_model_version || 'v1') === 'v1')
+const caliberOldDims = computed<string[]>(() => {
+  const d = detail.value
+  if (!d) return []
+  const dims: string[] = []
+  if (caliberV1.value) dims.push('容量模型 v1')
+  if (d.liquidity_caliber !== 'prev5d_avg') dims.push('流动性旧')
+  if (d.slippage_caliber !== 'prev5d_avg') dims.push('滑点旧')
+  return dims
+})
 
 // ===== 门控释放/召回时间轴（0021 D4，只读）=====
 const gateRelease = computed<GateReleaseResult | null>(
@@ -4424,22 +4443,17 @@ watch(theme, () => {
       {{ errorMsg }}
     </div>
 
-    <!-- 分钟级口径提示：回测用 TQ 原生 1m；实盘按 自有库 → 快照 → 原生 三级取数（默认开启） -->
-    <div class="card minute-parity-note" data-test="minute-parity-note">
-      <strong>分钟级（日线以下周期）回测结果不能直接等同于实盘</strong>
+    <!-- 分钟级口径提示：仅存在分钟策略时显示；回测用 TQ 原生，实盘按 自有库 → 快照 → 原生 三级取数（默认开启） -->
+    <div v-if="hasMinutePeriod" class="card minute-parity-note" data-test="minute-parity-note">
+      <strong>分钟级（日线以下）回测 ≠ 实盘：三类结构性差异</strong>
       <div>
-        <p>分钟级回测与实盘存在差异，主要有三处：</p>
+        <p>回测按「完整分钟 bar + 下一根开盘必成交」算，实盘受取数、限价成交、参数不继承影响，收益/回撤不能线性外推。</p>
         <ol>
-          <li><b>数据源</b>：回测取 TQ 原生分钟线；实盘按「自有库 → 行情快照 → 通达信本地原生」
-            三级取数且默认全部开启：自有库由内置下载器写入并优先读取（与回测同源），末级原生依赖
-            外部 TDX 数据工具持续写盘，停写超过 180 秒自动回落快照并留痕，快照可能丢 bar、首根
-            不完整、成交量跨分钟串位。内置下载器只在实盘会话运行时才拉数写库，未运行会话不联网。</li>
-          <li><b>成交</b>：回测按下一根开盘必成交；实盘按信号 bar 收盘价挂限价、默认不追价、
-            180 秒未成交撤单，实测约 7.2% 买单、7.9% 卖单在信号价未成交，成交均价偏劣。</li>
-          <li><b>部署绑定</b>：只建立绑定关系，实盘按当前策略行重建，不继承策略、周期、risk_timing、
-            追价开关、单笔上限、复权口径；分钟策略的「次日执行」不生效。</li>
+          <li><b>取数</b>：回测 TQ 原生分钟线；实盘三级取数（自有库→快照→原生，默认全开，自有库与回测同源）。原生依赖外部 TDX 工具持续写盘，停写 &gt;180s 自动回落快照并留痕；快照可能丢 bar、首根不全、成交量串位。下载器仅在实盘会话运行时拉数。</li>
+          <li><b>成交</b>：回测下一根开盘必成交；实盘信号 bar 收盘挂限价、默认不追价、180s 未成交撤单。<b>离线实测</b>约 7.2% 买单 / 7.9% 卖单在信号价无成交，均价偏劣。</li>
+          <li><b>绑定</b>：只绑定不继承，实盘按当前策略行重建，不继承策略、周期、risk_timing、追价、单笔上限、复权；分钟策略「次日执行」不生效。</li>
         </ol>
-        <p>另外：风控何时评估由策略周期和会话「盘中逐 1m 风控」开关决定，与数据源无关。</p>
+        <p>注：风控评估时点由策略周期 + 会话「盘中逐 1m 风控」开关决定，与数据源无关。</p>
       </div>
     </div>
 
@@ -5569,9 +5583,9 @@ watch(theme, () => {
         该记录 {{ currentRecord.caliber_stale_reason }}，不可与新口径结果直接比较。
       </p>
       <p class="subtitle">{{ currentRecord.start_date }} ~ {{ currentRecord.end_date }} · {{ subtitle }}</p>
-      <p class="subtitle" v-if="detail">
+      <p class="subtitle" v-if="detail" data-test="caliber-summary">
         容量模型版本 <code>{{ detail.capacity_model_version || 'v1' }}</code>
-        <span v-if="(detail.capacity_model_version || 'v1') === 'v1'">（4% 成交量闸门 / 固定单笔上限旧口径）</span>
+        <span v-if="caliberV1">（线性闸门 + 固定单笔上限，旧）</span>
         <span v-else>（参与率 + sqrt 冲击 + 残量顺延）</span>
         <span class="caliber-tag" :class="detail.liquidity_caliber === 'prev5d_avg' ? 'caliber-new' : 'caliber-old'"
               :title="detail.liquidity_caliber === 'prev5d_avg'
@@ -5579,13 +5593,16 @@ watch(theme, () => {
                 : '成交量分母 = 成交当根 bar 的成交量（日线含当日未来信息），旧口径'">
           流动性口径 {{ detail.liquidity_caliber === 'prev5d_avg' ? 'prev5d_avg（前5日均量）' : 'same_day_bar（当日 bar 量，旧）' }}
         </span>
-        <span v-if="detail.liquidity_caliber !== 'prev5d_avg'" class="caliber-warn">不可与新口径结果混比</span>
         <span class="caliber-tag" :class="detail.slippage_caliber === 'prev5d_avg' ? 'caliber-new' : 'caliber-old'"
               :title="detail.slippage_caliber === 'prev5d_avg'
                 ? '滑点分母 = 成交日之前 5 个有效交易日日均量（无前视），与实盘同口径'
                 : '滑点分母 = 成交当根 bar 全天量（日线含当日），旧口径'">
           滑点口径 {{ detail.slippage_caliber === 'prev5d_avg' ? 'prev5d_avg（前5日均量）' : 'same_day_bar（当日 bar 量，旧）' }}
         </span>
+      </p>
+      <p class="subtitle caliber-warn" v-if="detail && caliberOldDims.length" data-test="caliber-mix-warn"
+         style="margin-left:0">
+        口径待更新：{{ caliberOldDims.join(' / ') }}，不可与新口径结果混比；需可比请用 prev5d_avg 重跑。
       </p>
       <a v-if="currentRecord.id"
          :href="`/api/backtest/records/${currentRecord.id}/export/html`"
@@ -5620,6 +5637,17 @@ watch(theme, () => {
         🔗 同步持仓股到通达信自选
       </button>
     </div>
+
+    <!-- 资金池只读专题（A4 额度推导 / C6 评估补充 / D4 门控时间轴）：统一折叠，默认收起 -->
+    <div class="capital-pool-section">
+      <div class="section-title capital-pool-header" @click="capitalPoolCollapsed = !capitalPoolCollapsed"
+           data-test="capital-pool-toggle">
+        <span>💼 资金池与门控专题（只读）</span>
+        <span class="capital-pool-caret" :class="{ open: !capitalPoolCollapsed }"
+              @click.stop="capitalPoolCollapsed = !capitalPoolCollapsed">▶</span>
+        <span class="capital-pool-hint">额度推导 · 评估补充 · 门控时间轴；查看不参与交易，默认收起</span>
+      </div>
+      <template v-if="!capitalPoolCollapsed">
 
     <!-- 资金池额度推导（0021 A4）：只读，默认关闭，仅展示不参与交易 -->
     <div class="card" style="margin-top:12px;padding:14px">
@@ -5860,6 +5888,9 @@ watch(theme, () => {
           口径：T+1 确认关闭 → T+2 释放闲置额度；恢复确认后立即召回并冻结对方额度；
           已持仓不强制卖出，只禁止新增。本卡片只读，不改变既有回测结果。
         </p>
+      </template>
+    </div>
+
       </template>
     </div>
 
@@ -8367,6 +8398,18 @@ watch(theme, () => {
 }
 .ca-caret:hover { color: var(--accent); }
 .ca-caret.open { transform: rotate(90deg); }
+/* 资金池只读专题折叠头：标题+箭头靠左，说明靠右（独立类名，避免与危机Alpha 的 .ca-header 测试/样式串） */
+.capital-pool-section { margin-top: 20px; }
+.capital-pool-header { cursor: pointer; user-select: none; justify-content: flex-start; flex-wrap: wrap; gap: 0; }
+.capital-pool-header:hover { color: var(--accent); }
+.capital-pool-caret {
+  font-size: 11px; color: var(--ink-soft); transition: transform .2s ease;
+  margin-left: 8px; display: inline-flex; align-items: center; justify-content: center;
+  width: 22px; height: 22px; border-radius: 4px; cursor: pointer;
+  position: relative; z-index: 1; flex: 0 0 auto;
+}
+.capital-pool-caret.open { transform: rotate(90deg); }
+.capital-pool-hint { margin-left: auto; font-size: 12px; font-weight: 400; color: var(--ink-soft); }
 /* 摘要横幅：浅色卡 + 蓝色左边条，与持续性检验判定卡同族。原深黑横幅（#0b0b0b）
    在浅色主题下对比突兀、12px/85% 透明度让关键数字发糊，废弃深色方案后
    按钮/状态/告警直接沿用全局 .btn/.ca-status/.ca-msg/.ca-warn 主题色。 */

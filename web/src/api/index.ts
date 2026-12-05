@@ -5972,6 +5972,12 @@ export async function getSelectionFactorValidation() {
     '/selection/factor-validation')
   return res.data.data
 }
+/** 只读重算预览：不覆盖导入期冻结的验证行。 */
+export async function recomputeSelectionFactorValidation(asOf?: string) {
+  const res = await api.post<ApiResponse<Record<string, unknown>>>(
+    '/selection/factor-validation/recompute', { as_of: asOf || null })
+  return res.data.data
+}
 
 export interface SelectionFormulaSignal {
   signal_name: string
@@ -6064,6 +6070,30 @@ export async function getSelectionRecalls(snapshotId?: number) {
   return res.data.data
 }
 
+// ---- 选股：运维/补数入口（2026-12-05；只读查询 + 需确认的写操作）----
+export async function getSelectionAsOf(day: string, poolKey?: string, includeCodes = true) {
+  const res = await api.get<ApiResponse<Record<string, unknown>>>('/selection/asof', {
+    params: { day, pool_key: poolKey || undefined, include_codes: includeCodes },
+  })
+  return res.data.data
+}
+export async function getSelectionGpSnapshots(start?: string, end?: string, codes?: string) {
+  const res = await api.get<ApiResponse<unknown[]>>('/selection/gp/snapshots', {
+    params: { start: start || undefined, end: end || undefined, codes: codes || undefined },
+  })
+  return res.data.data
+}
+export async function recomputeSelectionSchemes(day: string, force = false) {
+  const res = await api.post<ApiResponse<Record<string, unknown>>>('/selection/recompute', {
+    as_of: day, force,
+  })
+  return res.data.data
+}
+export async function rebuildSelectionIntervals() {
+  const res = await api.post<ApiResponse<Record<string, unknown>>>('/selection/replay/intervals')
+  return res.data.data
+}
+
 // ==================== 全平台审计补齐（2026-11-28） ====================
 
 // ---- D3 风控参数待生效队列 ----
@@ -6131,12 +6161,85 @@ export async function refreshIndustry() {
 }
 
 // ---- 选股：历史回放 ----
-export async function runReplay(req: { as_ofs: string[]; gp_only?: boolean }) {
-  const res = await api.post<ApiResponse<{ status: string }>>('/selection/replay/run', req)
+export interface ReplayStartResp {
+  started: boolean
+  job_id: string
+  kind: 'gp_only' | 'full'
+  as_ofs: string[]
+  note: string
+}
+export interface ReplayJob {
+  job_id: string
+  kind: 'gp_only' | 'full'
+  status: 'running' | 'finished' | 'failed'
+  finished: boolean
+  total: number
+  done: number
+  failed: number
+  errors: string[]
+  as_ofs: string[]
+  started_at: string
+  finished_at: string | null
+}
+export async function runReplay(req: {
+  as_ofs: string[]; gp_only?: boolean; force?: boolean; publish_version?: boolean
+}) {
+  const res = await api.post<ApiResponse<ReplayStartResp>>('/selection/replay/run', req)
   return res.data.data
 }
+/** 按 job_id 轮询本次回放进度（/replay/status 是历史累计批次，不能判断本次是否完成）。 */
+export async function getReplayJob(jobId: string) {
+  const res = await api.get<ApiResponse<ReplayJob>>('/selection/replay/job', {
+    params: { job_id: jobId },
+  })
+  return res.data.data
+}
+/** 等本次回放结束：按 job_id 轮询，失败批次或超时抛错。sleep 可注入以便测试。 */
+export async function waitReplayJob(
+  jobId: string,
+  opts: {
+    intervalMs?: number
+    maxTicks?: number
+    onProgress?: (job: ReplayJob) => void
+    sleep?: (ms: number) => Promise<void>
+  } = {},
+): Promise<ReplayJob> {
+  const intervalMs = opts.intervalMs ?? 2000
+  const maxTicks = opts.maxTicks ?? 600
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>(r => setTimeout(r, ms)))
+  for (let i = 0; i < maxTicks; i++) {
+    const job = await getReplayJob(jobId)
+    opts.onProgress?.(job)
+    if (job.finished) {
+      if (job.status === 'failed' || job.failed > 0) {
+        throw new Error(job.errors.join('; ') || '存在失败批次')
+      }
+      return job
+    }
+    await sleep(intervalMs)
+  }
+  throw new Error('轮询超时，回放可能仍在后台运行，请稍后重试')
+}
+
 export async function getReplayStatus() {
-  const res = await api.get<ApiResponse<Record<string, unknown>>>('/selection/replay/status')
+  const res = await api.get<ApiResponse<{
+    run_id: string
+    phases: Array<{
+      as_of: string
+      batches: number
+      done: number
+      failed: number
+      warnings: string[]
+      counts: Record<string, unknown> | null
+    }>
+    finished: string[]
+  }>>('/selection/replay/status')
+  return res.data.data
+}
+/** 历史 as_of 的 PIT 质量警告按需核对（只读重建 context）。 */
+export async function getSelectionReplayQuality(asOf: string) {
+  const res = await api.get<ApiResponse<Record<string, unknown>>>(
+    '/selection/replay/quality', { params: { as_of: asOf } })
   return res.data.data
 }
 

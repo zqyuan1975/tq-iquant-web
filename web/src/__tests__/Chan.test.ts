@@ -791,6 +791,45 @@ describe('ChanReview.vue — 缠论投研页', () => {
     expect(w.find('.md-st--na').text()).toContain('不适用')
   })
 
+  it('铁律细项：全不适用默认折叠压成一句，违反项摘要上屏且展开为对齐表', async () => {
+    const md = [
+      '## 九、体系铁律检查', '',
+      '| # | 铁律 | 状态 | 说明 |', '|---|---|---|---|',
+      '| 1 | 无量化信号不交易 | ➖ 不适用 | 成交买入 0 笔 |',
+      '| 5 | 每日每周每月必须复盘 | ❌ 违反 | 近20交易日缺11份 |',
+      '',
+      '**1. 无量化信号不交易，信号不共振不交易 · 细项**', '',
+      '- 1a 无量化信号不交易：➖ 不适用 — 当日无成交买入',
+      '- 1b 信号不共振不交易：➖ 不适用 — 当日无成交买入',
+      '- 1c 量能不确认不交易：➖ 不适用 — 当日无成交买入',
+      '',
+      '**5. 每日每周每月必须复盘，不复盘不交易 · 细项**', '',
+      '- 5a 每日复盘：❌ 违反 — 近20个交易日缺 11 份',
+      '- 5d 不复盘不交易：➖ 不适用 — 缺 0 笔',
+      '',
+    ].join('\n')
+    vi.mocked(getChanReview).mockResolvedValue({ date: '2026-11-25', markdown: md })
+    const w = mount(ChanReview)
+    await flushPromises()
+    await vi.waitFor(() => expect(w.findAll('[data-test="md-subcheck-fold"]').length).toBe(2))
+
+    const folds = w.findAll('[data-test="md-subcheck-fold"]')
+    // 全不适用组：摘要一句 + 默认收起，原 bullet 已换成对齐表（展开才可见）
+    expect(folds[0].attributes('open')).toBeUndefined()
+    expect(folds[0].find('.md-subcheck-detail').text()).toContain('1a–1c 均不适用')
+    expect(folds[0].find('.md-subcheck-detail').text()).toContain('当日无成交买入')
+    expect(folds[0].find('.md-subcheck-detail').text().match(/当日无成交买入/g)).toHaveLength(1)
+    // 有违反组：计数与违反项标红上屏，展开后四列对齐、原文保留
+    expect(folds[1].classes()).toContain('md-subcheck-fold--fail')
+    expect(folds[1].find('.md-subcheck-count').text()).toContain('违反 1')
+    expect(folds[1].find('.md-subcheck-detail').text()).toContain('5a')
+    expect(folds[1].find('.md-subcheck-detail').text()).toContain('近20个交易日缺 11 份')
+    expect(folds[1].findAll('.md-subcheck-table th').map(th => th.text()))
+      .toEqual(['编号', '子判据', '状态', '说明'])
+    expect(folds[1].find('.md-subcheck-table .md-st--fail').text()).toContain('违反')
+    expect(folds[1].text()).toContain('5d')
+  })
+
   it('信号明细行「图」→ 内嵌缠论结构图查看器', async () => {
     const w = mount(ChanReview)
     await flushPromises()
