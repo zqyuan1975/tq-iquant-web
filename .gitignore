@@ -16,6 +16,7 @@ packaging/icon/preview_*.png
 # Node
 node_modules/
 web/dist/
+web/dist_new/
 
 # IDE
 .vscode/

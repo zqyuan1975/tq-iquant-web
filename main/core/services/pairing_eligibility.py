@@ -162,6 +162,7 @@ def _frozen_snapshot_args(frozen: dict) -> dict:
         equity_cap_mode=frozen.get("equity_cap_mode", "cap"),
         capacity_model_version=frozen.get("capacity_model_version"),
         liquidity_caliber=frozen.get("liquidity_caliber", "same_day_bar"),
+        slippage_caliber=frozen.get("slippage_caliber", "same_day_bar"),
         daily_close_peak_enabled=bool(frozen.get("daily_close_peak_enabled", False)),
         daily_loss_basis=frozen.get("daily_loss_basis", "equity"),
         data_start=frozen.get("data_start_date"),

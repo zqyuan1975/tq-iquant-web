@@ -144,7 +144,7 @@ const submitting = ref(false)
 const { p2Blocked: tqP2Blocked, p2Reason: tqP2Reason, refresh: refreshTqGate } = useTdxGate()
 // 高级选项（评估口径 / IS-OOS 采纳门槛 / 费用预留 / 自适应滑点）默认折叠：发起回测默认走增强前的基础方式
 const showAdvanced = ref(false)
-const form = ref({ portfolio_strategy_id: 0, name: '', start_date: '', end_date: '', dividend_mode: 'exact', evaluation_profile: 'absolute', is_oos_gate_enabled: false, oos_gate_min_ratio: 0.5, fee_reserve_enabled: false, bond_t0_enabled: false, bond_lot_enabled: false, adaptive_slippage_enabled: undefined as boolean | undefined, slippage_impact_coef: undefined as string | undefined, volume_limit_enabled: undefined as boolean | undefined, volume_limit_ratio: undefined as string | undefined, equity_cap: undefined as string | undefined, capacity_model: '' as '' | 'linear' | 'sqrt', capacity_impact_k: '0.1' as string, liquidity_caliber: '' as '' | 'same_day_bar' | 'prev5d_avg', max_order_amount: undefined as string | undefined, daily_close_peak_enabled: false, limit_fill_enabled: false, daily_loss_basis: '' as '' | 'equity' | 'initial', market_gate_enabled: '' as '' | 'true' | 'false', industry_override: '' as '' | 'ab' | 'off' | 'all_relief' | 'all_strict', loan_model_plan: undefined as Record<string, unknown> | undefined, pairing_plan_id: undefined as number | undefined })
+const form = ref({ portfolio_strategy_id: 0, name: '', start_date: '', end_date: '', dividend_mode: 'exact', evaluation_profile: 'absolute', is_oos_gate_enabled: false, oos_gate_min_ratio: 0.5, fee_reserve_enabled: false, bond_t0_enabled: false, bond_lot_enabled: false, adaptive_slippage_enabled: undefined as boolean | undefined, slippage_impact_coef: undefined as string | undefined, volume_limit_enabled: undefined as boolean | undefined, volume_limit_ratio: undefined as string | undefined, equity_cap: undefined as string | undefined, capacity_model: '' as '' | 'linear' | 'sqrt', capacity_impact_k: '0.1' as string, liquidity_caliber: '' as '' | 'same_day_bar' | 'prev5d_avg', slippage_caliber: '' as '' | 'same_day_bar' | 'prev5d_avg', max_order_amount: undefined as string | undefined, daily_close_peak_enabled: false, limit_fill_enabled: false, daily_loss_basis: '' as '' | 'equity' | 'initial', market_gate_enabled: '' as '' | 'true' | 'false', industry_override: '' as '' | 'ab' | 'off' | 'all_relief' | 'all_strict', loan_model_plan: undefined as Record<string, unknown> | undefined, pairing_plan_id: undefined as number | undefined })
 
 // 行业门控 run 级覆盖预设（2026-11-22）：仅本次回测生效，不写组合配置。
 // 组合级长期开关在「组合策略 → 编辑 → 行业门控」里配置。
@@ -2027,6 +2027,7 @@ function openForm() {
     capacity_model: '',
     capacity_impact_k: '0.1',
     liquidity_caliber: '',
+    slippage_caliber: '',
     limit_fill_enabled: false,
     equity_cap: undefined,
     max_order_amount: undefined,
@@ -2131,6 +2132,12 @@ async function submit() {
           ...(form.value.liquidity_caliber
             ? {
                 liquidity_caliber: form.value.liquidity_caliber as
+                  'same_day_bar' | 'prev5d_avg',
+              }
+            : {}),
+          ...(form.value.slippage_caliber
+            ? {
+                slippage_caliber: form.value.slippage_caliber as
                   'same_day_bar' | 'prev5d_avg',
               }
             : {}),
@@ -5086,6 +5093,16 @@ watch(theme, () => {
                 </div>
               </div>
               <div class="field-row field-span-2">
+                <span class="field-label">滑点分母口径</span>
+                <div class="field-control">
+                  <select v-model="form.slippage_caliber" data-field="slippage_caliber">
+                    <option value="">默认（当日 bar 量，旧口径）</option>
+                    <option value="prev5d_avg">前 5 日均量（新口径，需显式选择）</option>
+                  </select>
+                  <span class="field-hint">仅自适应滑点冲击生效；不改成交量闸门。日线当日全天量分母偏大、冲击偏低；新旧结果不可混比</span>
+                </div>
+              </div>
+              <div class="field-row field-span-2">
                 <span class="field-label"></span>
                 <label class="switch-row">
                   <input type="checkbox" v-model="form.limit_fill_enabled"
@@ -5497,8 +5514,12 @@ watch(theme, () => {
                       <td>双端继承；run 级覆盖不落库</td></tr>
                   <tr><td><code>liquidity_caliber</code>（流动性口径）</td>
                       <td>成交量分母：same_day_bar=成交当根 bar 量；prev5d_avg=成交日前 5 个有效交易日日均量</td>
-                      <td>默认（same_day_bar）/ prev5d_avg</td><td>回测 same_day_bar；实盘固定前 5 日均量</td>
-                      <td>仅 run 级、不落库；口径写入快照，新旧结果不可混比</td></tr>
+                      <td>默认（same_day_bar）/ prev5d_avg</td><td>组合级可保存默认；回测弹窗 run 级覆盖</td>
+                      <td>口径写入快照，新旧结果不可混比</td></tr>
+                  <tr><td><code>slippage_caliber</code>（滑点分母口径）</td>
+                      <td>自适应滑点冲击参与率的分母：same_day_bar=成交当根 bar 量（日线含当日，分母偏大、冲击偏低）；prev5d_avg=成交日前 5 个有效交易日日均量（不含当日）</td>
+                      <td>默认（same_day_bar）/ prev5d_avg</td><td>组合级可保存默认；回测弹窗 run 级覆盖</td>
+                      <td>只影响自适应滑点（不改成交量闸门）；口径写入快照，新旧结果不可混比</td></tr>
                 </tbody>
               </table>
               <p class="guide-note"><b>已知口径差异</b>：回测流动性默认「当日 bar 量」，实盘按「前 5 日均量」。
@@ -5555,6 +5576,12 @@ watch(theme, () => {
           流动性口径 {{ detail.liquidity_caliber === 'prev5d_avg' ? 'prev5d_avg（前5日均量）' : 'same_day_bar（当日 bar 量，旧）' }}
         </span>
         <span v-if="detail.liquidity_caliber !== 'prev5d_avg'" class="caliber-warn">不可与新口径结果混比</span>
+        <span class="caliber-tag" :class="detail.slippage_caliber === 'prev5d_avg' ? 'caliber-new' : 'caliber-old'"
+              :title="detail.slippage_caliber === 'prev5d_avg'
+                ? '滑点分母 = 成交日之前 5 个有效交易日日均量（无前视），与实盘同口径'
+                : '滑点分母 = 成交当根 bar 全天量（日线含当日），旧口径'">
+          滑点口径 {{ detail.slippage_caliber === 'prev5d_avg' ? 'prev5d_avg（前5日均量）' : 'same_day_bar（当日 bar 量，旧）' }}
+        </span>
       </p>
       <a v-if="currentRecord.id"
          :href="`/api/backtest/records/${currentRecord.id}/export/html`"

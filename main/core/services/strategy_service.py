@@ -143,6 +143,9 @@ def serialize_portfolio(db: Session, p: PortfolioStrategy) -> dict:
         # 回测流动性口径（组合级默认）：NULL → 展示 same_day_bar（旧行为）
         "liquidity_caliber": (
             getattr(p, "liquidity_caliber", None) or "same_day_bar"),
+        # 自适应滑点分母口径（组合级默认）：NULL → same_day_bar（旧行为）
+        "slippage_caliber": (
+            getattr(p, "slippage_caliber", None) or "same_day_bar"),
         # 行业门控（组合 JSON 侧配置，缺省全关=旧行为）
         "industry_settings": portfolio_settings.get_industry_settings(p.id),
         # 实盘单票上限 / 现金下限：NULL=不限制，原样回给前端（百分比由前端换算）
@@ -241,6 +244,9 @@ def _apply_portfolio_fields(p: PortfolioStrategy, req) -> None:
     if getattr(req, "liquidity_caliber", None) is not None:
         _lc = req.liquidity_caliber or None
         p.liquidity_caliber = _lc
+    # 自适应滑点分母口径：None=未携带 → 不动已有值；显式值才落库。
+    if getattr(req, "slippage_caliber", None) is not None:
+        p.slippage_caliber = req.slippage_caliber or None
     # W2 仓位模型 + 现金管理（请求携带默认值，按值落库）
     if getattr(req, "position_sizing", None) is not None:
         p.position_sizing = req.position_sizing

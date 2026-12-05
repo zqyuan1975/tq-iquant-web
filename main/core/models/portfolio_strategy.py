@@ -83,11 +83,18 @@ class PortfolioStrategy(Base):
     # 组合级默认值；回测弹窗显式选择时以 run 级为准（run 级 > 组合级 > 默认）。
     liquidity_caliber = Column(String(16), nullable=True)
     # #4 自适应滑点（回测成交步，可选默认关）：开启后有效滑点 =
-    # slippage + slippage_impact_coef × 订单股数/(bar成交量×100)，封顶 0.10，
-    # 模拟市场冲击成本（订单量占当日成交量比例越大滑点越高）；与 volume_limit
-    # 天然协同（先缩量后按缩量后 quantity 算冲击）。默认关行为与原逻辑一致。
+    # slippage + slippage_impact_coef × 订单股数/bar成交量(股)，封顶 0.10，
+    # 模拟市场冲击成本（订单量占成交量比例越大滑点越高）。TQ Volume 单位=股
+    # （Amount 单位=万元），与执行引擎同量纲，不再乘 100（早年按「手」计量的
+    # 遗留口径已废止）。与 volume_limit 天然协同（先缩量后按缩量后 quantity
+    # 算冲击）。默认关行为与原逻辑一致。
     adaptive_slippage_enabled = Column(Boolean, default=False, server_default="0", nullable=False)
     slippage_impact_coef = Column(Numeric(6, 4), default=0.10, server_default="0.1000", nullable=False)
+    # 自适应滑点的分母口径（2026-12-05）：same_day_bar=成交当根 bar 全天量
+    # （旧行为，日线含当日、参与率偏低）；prev5d_avg=成交日之前 5 个交易日
+    # 日均量（严格不含当日、无前视，与实盘同口径）。NULL=未配置 → 回落
+    # same_day_bar，旧行为逐字不变。run 级显式选择优先于本字段。
+    slippage_caliber = Column(String(16), nullable=True)
     # W2 仓位模型：dynamic=按组合当前总净值分配策略资金（默认，随盈亏伸缩）；
     # fixed=按 initial_capital 固定名义（旧行为，风险调整指标被系统性低估）。
     position_sizing = Column(String(10), default="dynamic", server_default="dynamic", nullable=False)

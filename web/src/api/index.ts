@@ -111,6 +111,7 @@ export interface PortfolioItem {
   volume_limit_ratio: number          // 日线流动性目标：单笔 ≤ 前5日均量 × 本比例（默认 0.10）
   minute_volume_limit_ratio: number | null  // 实盘单次可下单量：≤ 最近完成 1m bar 量 × 本比例（NULL=跟随 volume_limit_ratio，默认 4%；0=关闭分钟闸门；仅实盘读）
   liquidity_caliber?: 'same_day_bar' | 'prev5d_avg'  // 组合级回测流动性口径（NULL/缺省=旧行为 same_day_bar）；回测弹窗 run 级覆盖
+  slippage_caliber?: 'same_day_bar' | 'prev5d_avg'  // 组合级滑点分母口径（NULL/缺省=旧行为 same_day_bar）；回测弹窗 run 级覆盖
   adaptive_slippage_enabled: boolean  // #4 自适应滑点（回测，默认关）：冲击随订单量占成交量比例上浮
   slippage_impact_coef: number        // 滑点冲击系数（默认 0.10，封顶滑点 10%）
   position_sizing: string             // W2 仓位模型：dynamic（默认）|fixed
@@ -621,6 +622,8 @@ export interface BacktestDetailItem {
   record: BacktestRecordItem
   capacity_model_version: string  // 容量模型版本：v1=旧口径，v2-sqrt-…=参与率+冲击+残量顺延
   liquidity_caliber: string       // 流动性口径：same_day_bar=旧口径（当日 bar 量），prev5d_avg=前 5 日均量
+  slippage_caliber: string        // 滑点冲击分母口径：same_day_bar=旧口径（当日 bar 量），prev5d_avg=前 5 日均量
+  slippage_caliber_source: string // run / portfolio / default
   snapshots: BacktestSnapshotItem[]
   trades: BacktestTradeItem[]
   evaluations: BacktestEvaluationItem | null
@@ -1398,6 +1401,7 @@ export interface PortfolioRequest {
   slippage_impact_coef?: number  // (0,1]，冲击系数，默认 0.10
   position_sizing?: string  // W2: dynamic（默认）|fixed
   liquidity_caliber?: 'same_day_bar' | 'prev5d_avg' | null  // 组合级回测流动性口径（None=不改）
+  slippage_caliber?: 'same_day_bar' | 'prev5d_avg' | null  // 组合级滑点分母口径（None=不改）
   daily_loss_basis?: string  // 日内亏损分母：equity（默认，昨收净值）|initial（初始资金）
   cash_enhance_enabled?: boolean
   cash_enhance_equity_threshold?: number | null
@@ -1595,6 +1599,7 @@ export interface BacktestRequest {
   capacity_model?: 'linear' | 'sqrt'            // 容量模型 run 级覆盖（undefined=linear 旧口径）
   capacity_impact_k?: number                    // sqrt 冲击系数（0,1]，0.05/0.10/0.20 敏感性对照
   liquidity_caliber?: 'same_day_bar' | 'prev5d_avg'  // 成交量闸门分母（undefined=same_day_bar 旧口径）
+  slippage_caliber?: 'same_day_bar' | 'prev5d_avg'  // 滑点冲击分母（undefined=same_day_bar 旧口径）
   equity_cap?: number                           // 容量上限 run 级覆盖，>0（undefined=用组合默认）
   daily_close_peak_enabled?: boolean            // 日末 peak 保护（默认关）：仅当日最后一根 bar 更新峰值/回撤
   daily_loss_basis?: 'equity' | 'initial' | null   // 日内亏损分母 run 级覆盖（null/undefined=跟随组合）

@@ -190,6 +190,10 @@ class PortfolioCreate(BaseModel):
     # 含当日）；prev5d_avg=前 5 个交易日日均量（严格不含当日）。回测弹窗 run 级
     # 显式选择优先于本字段。
     liquidity_caliber: str | None = None
+    # 自适应滑点的分母口径（组合级默认，2026-12-05）：None=同旧行为
+    # same_day_bar（成交当根 bar 全天量，日线含当日）；prev5d_avg=前 5 个
+    # 交易日日均量（严格不含当日）。回测弹窗 run 级显式选择优先于本字段。
+    slippage_caliber: str | None = None
     # W2 仓位模型：dynamic=动态净资产（默认）/ fixed=固定名义
     position_sizing: str = "dynamic"
     # 日内亏损熔断分母：equity=上一交易日收盘净值（默认）/ initial=初始资金（旧口径）
@@ -444,6 +448,10 @@ def _validate_portfolio(req: PortfolioCreate, db: Session) -> str | None:
             None, "same_day_bar", "prev5d_avg"):
         return (f"liquidity_caliber 仅支持 same_day_bar/prev5d_avg（None=不改），"
                 f"收到 {getattr(req, 'liquidity_caliber', None)!r}")
+    if getattr(req, "slippage_caliber", None) not in (
+            None, "same_day_bar", "prev5d_avg"):
+        return (f"slippage_caliber 仅支持 same_day_bar/prev5d_avg（None=不改），"
+                f"收到 {getattr(req, 'slippage_caliber', None)!r}")
     # 行业门控（组合 JSON 侧）：模式三态；比例 0~1；同行业上限 0~100
     if req.industry_gate_mode not in (None, "off", *INDUSTRY_MODES):
         return (f"industry_gate_mode 仅支持 off/{'/'.join(INDUSTRY_MODES)}"

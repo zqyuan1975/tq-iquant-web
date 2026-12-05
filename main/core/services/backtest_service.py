@@ -256,6 +256,30 @@ LIQUIDITY_CALIBER_DEFAULT = "same_day_bar"
 LIQUIDITY_CALIBER_PREV5D = "prev5d_avg"
 LIQUIDITY_CALIBERS = (LIQUIDITY_CALIBER_DEFAULT, LIQUIDITY_CALIBER_PREV5D)
 LIQUIDITY_CALIBER_VERSION = LIQUIDITY_CALIBER_PREV5D
+# 自适应滑点分母口径（2026-12-05）：默认 same_day_bar = 成交当根 bar 全天量，
+# 日线含当日 → 参与率分母偏大、冲击偏低（旧行为）；prev5d_avg = 成交日之前
+# 5 个有效交易日日均量（严格不含当日、无前视）。仅影响自适应滑点的冲击，
+# 不改成交量闸门（后者由 liquidity_caliber 独立控制）。旧快照缺该键一律按
+# same_day_bar 解释，禁止与新结果混看。
+SLIPPAGE_CALIBER_DEFAULT = "same_day_bar"
+SLIPPAGE_CALIBER_PREV5D = "prev5d_avg"
+SLIPPAGE_CALIBERS = (SLIPPAGE_CALIBER_DEFAULT, SLIPPAGE_CALIBER_PREV5D)
+SLIPPAGE_CALIBER_VERSION = SLIPPAGE_CALIBER_PREV5D
+
+
+def resolve_slippage_caliber(req, ps=None) -> tuple[str, str]:
+    """滑点分母口径优先级：run 级显式 > 组合级默认 > 旧行为默认。
+
+    返回 ``(生效口径, 来源)``，来源 ∈ run / portfolio / default，写进快照
+    便于审计。组合级字段是 2026-12-05 新增，NULL 的旧组合回落 same_day_bar。
+    """
+    raw_run = getattr(req, "slippage_caliber", None)
+    if raw_run in SLIPPAGE_CALIBERS:
+        return raw_run, "run"
+    raw_ps = getattr(ps, "slippage_caliber", None) if ps is not None else None
+    if raw_ps in SLIPPAGE_CALIBERS:
+        return raw_ps, "portfolio"
+    return SLIPPAGE_CALIBER_DEFAULT, "default"
 
 
 def resolve_liquidity_caliber(req, ps=None) -> tuple[str, str]:
@@ -1212,6 +1236,8 @@ def build_params_snapshot(ps, dividend_mode: str = "exact",
                           capacity_model_version: str | None = None,
                           liquidity_caliber: str = "same_day_bar",
                           liquidity_caliber_source: str = "default",
+                          slippage_caliber: str = "same_day_bar",
+                          slippage_caliber_source: str = "default",
                           daily_close_peak_enabled: bool = False,
                           daily_loss_basis: str = "equity",
                           data_start: str | None = None,
@@ -1247,6 +1273,14 @@ def build_params_snapshot(ps, dividend_mode: str = "exact",
     # default=旧行为兜底。老记录缺键一律按 default 解释，不改历史结果。
     payload["liquidity_caliber_source"] = (
         liquidity_caliber_source if liquidity_caliber_source in
+        ("run", "portfolio", "default") else "default")
+    # 自适应滑点分母口径（2026-12-05）：与流动性口径独立，旧记录缺键视为
+    # same_day_bar（成交当根 bar 全天量）。详情页据此标注，禁止混比。
+    payload["slippage_caliber"] = (
+        slippage_caliber if slippage_caliber in SLIPPAGE_CALIBERS
+        else "same_day_bar")
+    payload["slippage_caliber_source"] = (
+        slippage_caliber_source if slippage_caliber_source in
         ("run", "portfolio", "default") else "default")
     # 费用阈值币种口径（2026-11-16 B3，已知限制）：min_commission（最低 5 元）/
     # max_order_amount / equity_cap 都以「元」为单位，而成交额 = 价格×数量；back/
@@ -4558,6 +4592,11 @@ def get_record_detail(
         # 新记录 prev5d_avg（前 5 日均量，无前视）。详情页据此打口径标记。
         "liquidity_caliber": (
             (_snapshot_data or {}).get("liquidity_caliber") or "same_day_bar"),
+        # 自适应滑点分母口径：老记录缺键即 same_day_bar（旧行为）
+        "slippage_caliber": (
+            (_snapshot_data or {}).get("slippage_caliber") or "same_day_bar"),
+        "slippage_caliber_source": (
+            (_snapshot_data or {}).get("slippage_caliber_source") or "default"),
         # P1-5 数据指纹（每票首根/最后一根/行数 + 区间 hash）：只读快照元数据，
         # 不参与计算；老记录缺该键 → None（前端隐藏对比视图），不改历史行。
         "data_fingerprint": (_snapshot_data or {}).get("data") or None,
@@ -5580,6 +5619,10 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
     liquidity_caliber, liquidity_caliber_source = resolve_liquidity_caliber(req, ps)
     exec_flags["liquidity_caliber"] = liquidity_caliber
     exec_flags["liquidity_caliber_source"] = liquidity_caliber_source
+    # 滑点分母口径（2026-12-05）：与流动性口径独立，run 级显式 > 组合级 > 旧行为。
+    slippage_caliber, slippage_caliber_source = resolve_slippage_caliber(req, ps)
+    exec_flags["slippage_caliber"] = slippage_caliber
+    exec_flags["slippage_caliber_source"] = slippage_caliber_source
     # 限价成交模型（2026-11-25）：默认不写入 → run_options 与改动前逐字一致；
     # 显式开启才让下一根 bar 的 low/high 穿越委托价才成交，否则顺延。
     if bool(getattr(req, "limit_fill_enabled", False)):
@@ -5614,6 +5657,8 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
             capacity_model_version=capacity_version,
             liquidity_caliber=liquidity_caliber,
             liquidity_caliber_source=liquidity_caliber_source,
+            slippage_caliber=slippage_caliber,
+            slippage_caliber_source=slippage_caliber_source,
             daily_close_peak_enabled=daily_close_peak_enabled,
             daily_loss_basis=daily_loss_basis,
             data_start=req.start_date,
@@ -6121,6 +6166,19 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
                 liquidity_caliber, liquidity_caliber_source = _only, "portfolio"
     exec_flags["liquidity_caliber"] = liquidity_caliber
     exec_flags["liquidity_caliber_source"] = liquidity_caliber_source
+    # 滑点分母口径：与流动性同规则——run 级显式优先；否则仅当所有组合一致
+    # 才用组合级默认，避免某个组合的选择静默改变其他组合的冲击成本。
+    slippage_caliber, slippage_caliber_source = resolve_slippage_caliber(req)
+    if slippage_caliber_source != "run":
+        _ps_slip_calibers = {
+            getattr(ps, "slippage_caliber", None) for ps in portfolios
+        } - {None}
+        if len(_ps_slip_calibers) == 1:
+            _only = next(iter(_ps_slip_calibers))
+            if _only in SLIPPAGE_CALIBERS:
+                slippage_caliber, slippage_caliber_source = _only, "portfolio"
+    exec_flags["slippage_caliber"] = slippage_caliber
+    exec_flags["slippage_caliber_source"] = slippage_caliber_source
     # 限价成交模型（2026-11-25）：默认不写入 → run_options 与改动前逐字一致；
     # 显式开启才让下一根 bar 的 low/high 穿越委托价才成交，否则顺延。
     if bool(getattr(req, "limit_fill_enabled", False)):
@@ -6303,6 +6361,9 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
             "multi_portfolio_version": MULTI_PORTFOLIO_VERSION,
             # 流动性口径（2026-11-19）：组内各记录同口径，缺键=旧口径 same_day_bar。
             "liquidity_caliber": liquidity_caliber,
+            # 滑点分母口径（2026-12-05）：同上，缺键=旧口径 same_day_bar。
+            "slippage_caliber": slippage_caliber,
+            "slippage_caliber_source": slippage_caliber_source,
             # 0021 E2：会话池动态额度（缺键/None=旧行为）。
             "capital_pool_plan": getattr(req, "capital_pool_plan", None),
         }, ensure_ascii=False, sort_keys=True),
@@ -6329,6 +6390,8 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
                     capacity_model_version=capacity_version,
                     liquidity_caliber=liquidity_caliber,
                     liquidity_caliber_source=liquidity_caliber_source,
+                    slippage_caliber=slippage_caliber,
+                    slippage_caliber_source=slippage_caliber_source,
                     daily_loss_basis=(daily_loss_basis if daily_loss_basis in
                                       ("equity", "initial") else
                                       (getattr(ps, "daily_loss_basis", None) or "equity")),

@@ -545,6 +545,22 @@ def build_volume_ref_by_day(klines: dict, lookback: int = 5) -> Dict[tuple, int]
     return result
 
 
+def _slippage_volume_basis(t, code_rows, current_volumes, volume_ref_by_day,
+                           caliber):
+    """自适应滑点冲击的分母（默认=当根 bar 全天量，旧行为逐字不变）。
+
+    ``prev5d_avg`` 时换成成交日之前 5 个有效交易日日均量（不含当日、无前视），
+    与 ``build_volume_ref_by_day`` 同源；无历史不给键，dispatcher 自动回落基础
+    滑点。成交量闸门口径与此处独立，互不影响。
+    """
+    if caliber != "prev5d_avg":
+        return current_volumes
+    return {
+        code: volume_ref_by_day.get((code, t.date()))
+        for code in code_rows
+    }
+
+
 class BacktestEngine:
     def run(
         self,
@@ -600,6 +616,9 @@ class BacktestEngine:
         ``partial_fill_enabled``（成交量上限缩量后残量回队续成交）/
         ``liquidity_caliber``（成交量闸门分母：默认/缺失=``same_day_bar``
         成交当根 bar 量，``prev5d_avg``=前 5 个交易日日均量，显式选择才生效）/
+        ``slippage_caliber``（自适应滑点冲击的分母：默认/缺失=``same_day_bar``
+        成交当根 bar 量，``prev5d_avg``=前 5 个交易日日均量、不含当日；与流动性
+        口径独立，只改冲击参与率）/
         ``limit_fill_enabled``（限价成交模型，默认 False=旧行为：下一根 bar open
         直接成交；True=只有该 bar 的 low/high 真的穿过委托价才成交，否则顺延并记
         ``gate=limit_not_filled``）。
@@ -627,6 +646,10 @@ class BacktestEngine:
         # prev5d_avg 才启用「前 5 日日均量」分母并预计算索引。
         _liquidity_caliber = (
             run_options.get("liquidity_caliber") or "same_day_bar")
+        # 自适应滑点分母口径（默认 same_day_bar=改动前行为）：显式 prev5d_avg
+        # 才换用前 5 日均量（不含当日）。与流动性口径各自独立。
+        _slippage_caliber = (
+            run_options.get("slippage_caliber") or "same_day_bar")
         klines = klines or {}
         signal_cache = signal_cache if signal_cache is not None else {}
 
@@ -680,7 +703,8 @@ class BacktestEngine:
         # （与实盘同口径，无前视）。默认口径不预计算，保持旧行为与耗时。
         volume_ref_by_day = (
             build_volume_ref_by_day(klines)
-            if _liquidity_caliber == "prev5d_avg" else {})
+            if ("prev5d_avg" in (_liquidity_caliber, _slippage_caliber))
+            else {})
         pending_orders: List[OrderEvent] = list(initial_pending_orders or [])
         # 续跑带入的在途单：checkpoint 序列化了 pending_since 时沿用（跨段累计
         # 交易日，寿命上限不被分段重置）；旧 checkpoint 无该字段 → 以本段首根
@@ -879,8 +903,10 @@ class BacktestEngine:
                                 Decimal("0.01"), rounding=ROUND_HALF_UP),
                         )
                 # #4 自适应滑点（可选，默认关）：开启时透传本 bar 各票成交量
-                # （手）与冲击系数，dispatcher 按订单量占比动态加滑点；
-                # 关闭时不传（dispatcher 走固定滑点，原行为）。
+                # （TQ Volume，单位=股；不是手，不乘 100）与冲击系数，dispatcher
+                # 按「订单股数 ÷ 分母量」占比动态加滑点；关闭时不传（dispatcher
+                # 走固定滑点，原行为）。分母可显式切 prev5d_avg（前 5 日均量、
+                # 不含当日），默认 same_day_bar 即本 bar 全天量。
                 # 层 1：容量模型 sqrt 时同样需要成交量与 sqrt 冲击参数（k 取
                 # capacity_impact_k），并为超限大单提供「不可成交」兜底。
                 _use_impact = (
@@ -888,8 +914,16 @@ class BacktestEngine:
                 dispatcher = SimulatedDispatcher(
                     bar_open_prices,
                     bar_volumes=(
-                        {code: ohlcv.get("volume")
-                         for code, ohlcv in price_index.get((t, period), {}).items()}
+                        _slippage_volume_basis(
+                            t, price_index.get((t, period), {}),
+                            {code: ohlcv.get("volume")
+                             for code, ohlcv
+                             in price_index.get((t, period), {}).items()},
+                            volume_ref_by_day,
+                            # 层 1 容量模型有自己的冲击口径，不随滑点口径变化
+                            (_slippage_caliber if capacity is None
+                             else "same_day_bar"),
+                        )
                         if _use_impact else None
                     ),
                     slippage_impact_coef=(
@@ -1613,6 +1647,9 @@ class BacktestEngine:
         # 流动性口径：默认 same_day_bar（改动前行为），prev5d_avg 需显式选择
         _liquidity_caliber = (
             run_options.get("liquidity_caliber") or "same_day_bar")
+        # 自适应滑点分母口径：默认 same_day_bar；显式 prev5d_avg 才用前 5 日均量。
+        _slippage_caliber = (
+            run_options.get("slippage_caliber") or "same_day_bar")
         if not portfolios:
             return {}
         klines = klines or {}
@@ -1647,7 +1684,8 @@ class BacktestEngine:
         # （与实盘同口径，无前视）。默认口径不预计算，保持旧行为与耗时。
         volume_ref_by_day = (
             build_volume_ref_by_day(klines)
-            if _liquidity_caliber == "prev5d_avg" else {})
+            if ("prev5d_avg" in (_liquidity_caliber, _slippage_caliber))
+            else {})
         first_bar_date: Dict[str, date] = {}
         for _code, _periods in klines.items():
             _dates = [
@@ -1988,7 +2026,12 @@ class BacktestEngine:
                 dispatcher = SimulatedDispatcher(
                     bar_open_prices,
                     bar_volumes=(
-                        bar_volumes
+                        _slippage_volume_basis(
+                            t, bar_volumes, bar_volumes, volume_ref_by_day,
+                            # 层 1 容量模型有自己的冲击口径，不随滑点口径变化
+                            (_slippage_caliber if _pf_capacity is None
+                             else "same_day_bar"),
+                        )
                         if (portfolio.adaptive_slippage_enabled
                             or _pf_capacity is not None) else None),
                     slippage_impact_coef=(

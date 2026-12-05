@@ -84,6 +84,12 @@ const LIQUIDITY_CALIBERS = [
   { value: 'same_day_bar', label: '成交当日 bar（旧口径，含当日）' },
   { value: 'prev5d_avg', label: '前 5 日均量（严格不含当日，推荐）' },
 ]
+// 自适应滑点分母口径（组合级默认）：与流动性口径独立；默认当日 bar 量
+// （日线含当日 → 参与率偏大、冲击偏低），前 5 日均量严格不含当日。
+const SLIPPAGE_CALIBERS = [
+  { value: 'same_day_bar', label: '成交当日 bar（旧口径，含当日）' },
+  { value: 'prev5d_avg', label: '前 5 日均量（严格不含当日，推荐）' },
+]
 // 行业门控放行模式（默认 off=完全不读取行业数据，行为与旧版逐位一致）
 const INDUSTRY_GATE_MODES = [
   { value: 'off', label: '关闭（默认，不读取行业数据）' },
@@ -193,6 +199,7 @@ const PORTFOLIO_GROUPS: { title: string; hint?: string; fields: FieldMeta[] }[] 
     { key: 'liquidity_caliber', label: '回测流动性口径', span: 2, type: 'select', options: 'liquidityCalibers', hintBelow: true, showIf: { key: 'volume_limit_enabled', equals: true }, hint: '决定回测成交量闸门的分母：旧口径=成交当根 bar 量（含当日，可能与实盘偏差较大）；前 5 日均量=严格不含当日、无前视，与实盘同口径。留旧口径=不启用新口径（改动前行为）。回测弹窗里若显式选择口径，以那次选择为准（run 级覆盖组合默认）。' },
     { key: 'minute_volume_limit_ratio', label: '分钟单次可下单量', span: 1, type: 'percent', placeholder: '4', showIf: { key: 'volume_limit_enabled', equals: true }, hint: '实盘专用：单次提交 ≤ 最近完成 1m bar 成交量 × 本比例。缩掉的差额进当日补单队列，随新 bar 续发。0=关闭分钟闸门（只按日线口径）；留空=跟随日线占比（默认 4%，10% 需显式填写）。' },
     { key: 'slippage_impact_coef', label: '滑点冲击系数', span: 1, type: 'percent', placeholder: '10', showIf: { key: 'adaptive_slippage_enabled', equals: true }, hint: '订单吞掉整根 bar 成交量时冲击 10%，封顶' },
+    { key: 'slippage_caliber', label: '滑点分母口径', span: 2, type: 'select', options: 'slippageCalibers', hintBelow: true, showIf: { key: 'adaptive_slippage_enabled', equals: true }, hint: '仅影响自适应滑点的冲击参与率分母，不改成交量闸门。旧口径=成交当根 bar 全天量（日线含当日，分母偏大、冲击偏低）；前 5 日均量=严格不含当日、无前视，与实盘同口径。留旧口径=不启用新口径（改动前行为）。回测弹窗显式选择时以那次为准（run 级覆盖）。' },
   ]},
   { title: '仓位与现金管理', fields: [
     { key: 'position_sizing', label: '仓位模型', span: 2, type: 'select', options: 'positionSizings', hint: '动态=按组合当前总净值分配资金；固定=按初始资金（旧行为）' },
@@ -329,6 +336,7 @@ function emptyPortfolioForm(): Record<string, any> {
     price_limit_check_enabled: true, volume_limit_enabled: false, volume_limit_ratio: 0.1,
     minute_volume_limit_ratio: 0.04,
     liquidity_caliber: 'same_day_bar',
+    slippage_caliber: 'same_day_bar',
     adaptive_slippage_enabled: false, slippage_impact_coef: 0.1,
     position_sizing: 'dynamic', daily_loss_basis: 'equity', cash_enhance_enabled: false,
     cash_enhance_equity_threshold: null, cash_enhance_position_ratio_threshold: null,
@@ -687,6 +695,7 @@ async function openEditPortfolio(p: PortfolioItem) {
     // 分钟级单次可下单量：NULL=回落到日线占比（现存组合 4%），表单按回落值展示
     minute_volume_limit_ratio: detail.minute_volume_limit_ratio ?? detail.volume_limit_ratio ?? 0.04,
     liquidity_caliber: detail.liquidity_caliber || 'same_day_bar',
+    slippage_caliber: detail.slippage_caliber || 'same_day_bar',
     adaptive_slippage_enabled: detail.adaptive_slippage_enabled ?? false,
     slippage_impact_coef: detail.slippage_impact_coef ?? 0.1,
     position_sizing: detail.position_sizing || 'dynamic',
@@ -895,6 +904,7 @@ function optionsOf(src: string | undefined, pid?: number) {
   if (src === 'dailyLossBases') return DAILY_LOSS_BASES.map(s => ({ value: s.value, label: s.label }))
   if (src === 'equityCapModes') return EQUITY_CAP_MODES.map(s => ({ value: s.value, label: s.label }))
   if (src === 'liquidityCalibers') return LIQUIDITY_CALIBERS.map(s => ({ value: s.value, label: s.label }))
+  if (src === 'slippageCalibers') return SLIPPAGE_CALIBERS.map(s => ({ value: s.value, label: s.label }))
   if (src === 'industryGateModes') return INDUSTRY_GATE_MODES.map(s => ({ value: s.value, label: s.label }))
   if (src === 'riskTimings') return RISK_TIMINGS.map(t => ({ value: t.value, label: t.label }))
   if (src === 'requotePriceModes') return [

@@ -3021,3 +3021,61 @@ def test_gate_release_due_loan_is_recalled():
                for d in result["decisions"])
     assert all(x["status"] == "recall_pending"
                for x in release["loan_book"]["lots"])
+
+
+# ===========================================================================
+# #4 自适应滑点分母口径（2026-12-05）：默认当根 bar 全天量；显式前 5 日均量
+# ===========================================================================
+def _slippage_portfolio():
+    port, ctx = _portfolio_with_strategy()
+    port.adaptive_slippage_enabled = True
+    port.slippage_impact_coef = Decimal("0.10")
+    return port, ctx
+
+
+def _slippage_klines():
+    # 7/29 量 1000（前 5 日均量基准）；7/30 量 100000（成交当日全天量）。
+    return _klines("000001.SZ", [
+        (datetime(2026, 7, 29), Decimal("10"), Decimal("10.3"), Decimal("9.9"), Decimal("10"), 1000),
+        (datetime(2026, 7, 30), Decimal("10"), Decimal("10.3"), Decimal("9.9"), Decimal("10"), 100000),
+    ])
+
+
+def _slippage_cache():
+    return {(1, "000001.SZ", datetime(2026, 7, 29)): [
+        {"name": "open_sig", "value": 1}]}
+
+
+def test_slippage_caliber_default_uses_current_bar_volume():
+    """默认（不传口径）：参与率 = 订单股数 / 成交当根 bar 量，旧行为逐字不变。"""
+    port, _ = _slippage_portfolio()
+    result = BacktestEngine().run(
+        port, klines=_slippage_klines(), signal_cache=_slippage_cache())
+    trade = result["trades"][0]
+    expected = Decimal("10") * (
+        Decimal("1") + Decimal("0.10") * Decimal(trade.quantity) / Decimal(100000))
+    assert abs(float(trade.price) - float(expected)) < 1e-9
+
+
+def test_slippage_caliber_prev5d_uses_history_without_current_day():
+    """显式 prev5d_avg：分母换成成交日前 5 日均量（严格不含当日），冲击显著变大。"""
+    port, _ = _slippage_portfolio()
+    result = BacktestEngine().run(
+        port, klines=_slippage_klines(), signal_cache=_slippage_cache(),
+        run_options={"slippage_caliber": "prev5d_avg"})
+    trade = result["trades"][0]
+    expected = Decimal("10") * (
+        Decimal("1") + Decimal("0.10") * Decimal(trade.quantity) / Decimal(1000))
+    assert abs(float(trade.price) - float(expected)) < 1e-9
+
+
+def test_slippage_caliber_prev5d_also_works_in_multi_engine():
+    """多组合共享现金引擎同样读取 run 级滑点口径（第二处 dispatcher）。"""
+    port, _ = _slippage_portfolio()
+    result = BacktestEngine().run_multi(
+        [port], klines=_slippage_klines(), signal_cache=_slippage_cache(),
+        run_options={"slippage_caliber": "prev5d_avg"})
+    trade = result[1]["trades"][0]
+    expected = Decimal("10") * (
+        Decimal("1") + Decimal("0.10") * Decimal(trade.quantity) / Decimal(1000))
+    assert abs(float(trade.price) - float(expected)) < 1e-9

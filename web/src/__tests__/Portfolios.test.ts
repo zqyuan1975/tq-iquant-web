@@ -708,6 +708,27 @@ describe('Portfolios.vue — 门控条件输入留空归一为 null（不再 422
     expect((createPortfolio as any).mock.calls[0][0].liquidity_caliber).toBe('prev5d_avg')
   })
 
+  it('组合级滑点分母口径默认旧口径，可切前 5 日均量并随创建提交', async () => {
+    ;(createPortfolio as any).mockResolvedValue({ id: 99 })
+    const w = mount(Portfolios)
+    await flushPromises()
+    await w.find('button.btn-primary').trigger('click')
+    await w.find('input[data-field="name"]').setValue('SC')
+    await w.find('select[data-field="stock_pool_id"]').setValue('1')
+    await w.find('input[data-field="adaptive_slippage_enabled"]').setValue(true)
+    await flushPromises()
+
+    const sel = w.find('select[data-field="slippage_caliber"]')
+    expect(sel.exists()).toBe(true)
+    expect((sel.element as HTMLSelectElement).value).toBe('same_day_bar')
+    await sel.setValue('prev5d_avg')
+    expect(w.text()).toContain('仅影响自适应滑点的冲击参与率分母')
+
+    await w.find('.modal-actions button.btn-primary').trigger('click')
+    await flushPromises()
+    expect((createPortfolio as any).mock.calls[0][0].slippage_caliber).toBe('prev5d_avg')
+  })
+
   it('开市场状态闸、趋势字段清空 → payload 为 null', async () => {
     ;(createStrategy as any).mockResolvedValue({ id: 77 })
     const w = mount(Portfolios)

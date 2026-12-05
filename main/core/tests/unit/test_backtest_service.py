@@ -111,7 +111,7 @@ class _Req:
                  adaptive_slippage_enabled=None, slippage_impact_coef=None,
                  bond_t0_enabled=False, bond_lot_enabled=False,
                  daily_close_peak_enabled=False, liquidity_caliber=None,
-                 max_order_amount=None):
+                 slippage_caliber=None, max_order_amount=None):
         self.name = name
         self.start_date = start
         self.end_date = end
@@ -123,6 +123,7 @@ class _Req:
         self.bond_lot_enabled = bond_lot_enabled
         self.daily_close_peak_enabled = daily_close_peak_enabled
         self.liquidity_caliber = liquidity_caliber
+        self.slippage_caliber = slippage_caliber
         self.max_order_amount = max_order_amount
 
 
@@ -2204,6 +2205,8 @@ _SNAPSHOT_KEYS = {
     # 流动性口径（2026-11-19）：prev5d_avg=前 5 日均量（无前视）；旧记录缺键=same_day_bar
     # 来源（2026-12-05）：run/portfolio/default，审计口径来自哪里
     "liquidity_caliber", "liquidity_caliber_source",
+    # 自适应滑点分母口径（2026-12-05）与来源；旧记录缺键=same_day_bar
+    "slippage_caliber", "slippage_caliber_source",
     # 回测/实盘桥复权口径冻结（J3，21c011d）：始终写块，含版本与 aligned_with_live
     "price_caliber",
 }
@@ -2270,6 +2273,8 @@ def test_params_snapshot_round_trips_source_attributes(db_session, monkeypatch):
     # 默认不选新口径：写入 same_day_bar（与改动前一致，禁止默认走 prev5d）
     assert data["liquidity_caliber"] == "same_day_bar"
     assert data["liquidity_caliber_source"] == "default"
+    assert data["slippage_caliber"] == "same_day_bar"
+    assert data["slippage_caliber_source"] == "default"
     assert data["benchmark_index"] == ps.benchmark_index
     assert data["trading_session"] == ps.trading_session
     assert int(data["max_holdings"]) == ps.max_holdings
@@ -3999,3 +4004,58 @@ def test_snapshot_records_caliber_source(db_session, monkeypatch):
     data = json.loads(rec.params_snapshot)
     assert data["liquidity_caliber"] == "prev5d_avg"
     assert data["liquidity_caliber_source"] == "portfolio"
+
+
+# ---------------------------------------------------------------------------
+# 组合级滑点分母口径（2026-12-05）：run 级 > 组合级 > 旧行为默认
+# ---------------------------------------------------------------------------
+def test_resolve_slippage_caliber_priority():
+    class _Ps:
+        def __init__(self, sc):
+            self.slippage_caliber = sc
+
+    assert svc.resolve_slippage_caliber(_Req()) == ("same_day_bar", "default")
+    assert svc.resolve_slippage_caliber(_Req(), _Ps("prev5d_avg")) == (
+        "prev5d_avg", "portfolio")
+    assert svc.resolve_slippage_caliber(_Req(), _Ps(None)) == (
+        "same_day_bar", "default")
+    assert svc.resolve_slippage_caliber(_Req(), _Ps("bad")) == (
+        "same_day_bar", "default")
+    assert svc.resolve_slippage_caliber(
+        _Req(slippage_caliber="same_day_bar"), _Ps("prev5d_avg")) == (
+        "same_day_bar", "run")
+    assert svc.resolve_slippage_caliber(
+        _Req(slippage_caliber="bad"), _Ps("prev5d_avg")) == (
+        "prev5d_avg", "portfolio")
+
+
+def test_slippage_caliber_opt_in_reaches_engine_and_snapshot(db_session, monkeypatch):
+    ps, _ = _seed(db_session)
+    captured = {}
+
+    def _fake_run(self, portfolio, **kw):
+        captured.update(kw)
+        return dict(_NO_TRADES_RESULT)
+
+    _patch_data_layer(monkeypatch)
+    monkeypatch.setattr(svc.BacktestEngine, "run", _fake_run)
+    rid = svc.run_backtest(
+        db_session, ps, _req(name="snap_slip_prev5d",
+                             slippage_caliber="prev5d_avg"))["record_id"]
+    data = json.loads(db_session.get(BacktestRecord, rid).params_snapshot)
+    assert data["slippage_caliber"] == "prev5d_avg"
+    assert data["slippage_caliber_source"] == "run"
+    assert (captured.get("run_options") or {}).get("slippage_caliber") == "prev5d_avg"
+    # 与流动性口径彼此独立：显式滑点口径不改动成交量闸门口径
+    assert data["liquidity_caliber"] == "same_day_bar"
+
+
+def test_slippage_caliber_from_portfolio_reaches_snapshot(db_session, monkeypatch):
+    ps, _ = _seed(db_session)
+    ps.slippage_caliber = "prev5d_avg"
+    db_session.commit()
+    _patch_data_layer(monkeypatch, _NO_TRADES_RESULT)
+    rid = svc.run_backtest(db_session, ps, _req(name="snap_slip_portfolio"))["record_id"]
+    data = json.loads(db_session.get(BacktestRecord, rid).params_snapshot)
+    assert data["slippage_caliber"] == "prev5d_avg"
+    assert data["slippage_caliber_source"] == "portfolio"
