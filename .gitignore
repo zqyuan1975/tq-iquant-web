@@ -17,6 +17,9 @@ packaging/icon/preview_*.png
 node_modules/
 web/dist/
 web/dist_new/
+# 前端构建调试备份（dist_new2~N / dist_old2~N / dist_old_backup），不入库，避免 git_dirty 恒为 true
+web/dist_new*/
+web/dist_old*/
 
 # IDE
 .vscode/
@@ -113,6 +116,7 @@ main/core/tests/unit/_tmp_chan_worker/
 # Editor / agent session state
 .trae/
 .superpowers/
+.workbuddy/
 
 # Local ops scripts at repo root (not part of the platform)
 scripts/
