@@ -133,6 +133,13 @@ export interface PortfolioItem {
   market_gate_vote_mode: string        // any（默认）| majority | all
   market_gate_strength_threshold: number  // 空头强度门槛 0-100；0=不设门槛
   market_gate_bear_reduce_ratio: number   // 空头减仓比例 0-1；0=关闭
+  // 公司行为（2026-11-18，J1/J2）：总开关 + 分红再投 + 停牌处置 + 退市强平
+  corporate_actions_enabled: boolean
+  dividend_reinvest_enabled: boolean
+  suspension_dispose_days: number
+  delist_force_close_enabled: boolean
+  pool_pit_enabled: boolean               // 时点股票池（按成员生效区间判定成分）
+  breaker_action: string                  // notify|halt（默认）|half|liquidate
   industry_settings: IndustrySettings     // 行业门控（默认全关）
   status: string  // active|archived
   created_at: string | null
@@ -1393,10 +1400,12 @@ export interface PortfolioRequest {
   stamp_duty_rate: number
   transfer_fee_rate?: number  // 过户费率（买卖双向，默认 0.00001=0.001%）
   slippage: number
+  risk_cooldown_days?: number | null  // 风控冷静期（交易日；None=新建默认1/编辑不动；0=关）
   trading_session: string  // full|am|pm
   price_limit_check_enabled?: boolean  // #1 涨跌停校验；None=新建默认开启（实盘仅 TDX/THS 生效，QMT/掘金桥恒放行）/编辑不动
   volume_limit_enabled?: boolean
   volume_limit_ratio?: number  // (0,1]
+  minute_volume_limit_ratio?: number | null  // 实盘单次可下单量；(0,1] / null=跟随日线 / 0=关分钟闸门
   adaptive_slippage_enabled?: boolean  // #4 自适应滑点（默认关）
   slippage_impact_coef?: number  // (0,1]，冲击系数，默认 0.10
   position_sizing?: string  // W2: dynamic（默认）|fixed
@@ -1407,6 +1416,7 @@ export interface PortfolioRequest {
   cash_enhance_equity_threshold?: number | null
   cash_enhance_position_ratio_threshold?: number | null
   equity_cap?: number | null  // W3 容量上限（dynamic 仓位资金封顶，None=不设上限）
+  equity_cap_mode?: 'cap' | 'distribute' | null  // cap=只封顶新开仓定量（默认）；distribute=回测日终出金（None=不改）
   max_single_position_pct?: number | null  // 单票上限（0~1 比例，null=不限制；仅实盘生效）
   min_cash_reserve_pct?: number | null     // 现金下限（0~1 比例，null=不限制；仅实盘生效）
   target_utilization?: number | null       // 资金池目标仓位上限（0~1 比例，null=默认 0.95）
@@ -1428,6 +1438,14 @@ export interface PortfolioRequest {
   industry_trail_tighten_ratio?: number | null
   industry_bear_reduce_ratio?: number | null
   industry_divergence_hint?: boolean | null
+  // 公司行为（总开关开启才生效；null=请求未携带，编辑不动）
+  corporate_actions_enabled?: boolean | null
+  dividend_reinvest_enabled?: boolean | null
+  suspension_dispose_days?: number | null
+  delist_force_close_enabled?: boolean | null
+  // 时点股票池 / 熔断处置动作（null=请求未携带，编辑不动）
+  pool_pit_enabled?: boolean | null
+  breaker_action?: 'notify' | 'halt' | 'half' | 'liquidate' | null
   status: string  // active|archived
   strategies?: StrategyItem[]  // 创建时携带；更新组合时后端忽略（策略单独 CRUD）
 }

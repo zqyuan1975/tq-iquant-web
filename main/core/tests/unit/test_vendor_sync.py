@@ -45,7 +45,9 @@ CORE_FILES = [
 #: 其 discipline 段由 test_frozen_v12_matches_config_yaml 单独校验。
 LOCAL_ONLY = {"config.yaml"}
 
-#: 仓库内基线（2026-12-02 更新：解冻 vendored 对齐 v1.2 纪律）。
+#: 仓库内基线（2026-12-02 更新：解冻 vendored 对齐 v1.2 纪律；
+#: 2026-12-05 同步：core/chan.py = f5a58a7 的 30 分钟确认口径、
+#: backtest/backtest_engine.py = d22577f 的移动止损无前视修复）。
 #: 有意更新 vendor 时必须同步改这里——否则说明「改了一个、漏了另一个」。
 #: 差异逐文件记录在 docs/缠论-vendored-差异清单.md。
 BASELINE_SHA256 = {
@@ -57,11 +59,11 @@ BASELINE_SHA256 = {
     "strategy/three_step.py": "11917d2247597be8c2df96726defa1c965febedaffd331c2358a61995dc2e4b9",
     "strategy/risk.py": "e5d28123f70d24bfb83faf52268446a27d03bb1e18a45e2ec09edfa07c027585",
     "strategy/performance.py": "b5d8e4598c3c8e9350d59403c2caa2b8d7794aeb70a35fc197991a9c88aa303c",
-    "core/chan.py": "b32a993cd5d962ebfca3395e3e1303f480feaec9430e56d5368ab3d974f33983",
+    "core/chan.py": "84c012c86094d144856989ec231b7f497e1b8023466f9d77f57f83f7dc1ffabe",
     "core/indicators.py": "03040873018737f9d73e1f94bacb0127a0722eb186f74cb4efa944823259927f",
     "core/wyckoff.py": "1e2e428495a535e83ffcefab91422f8940b0d0b7578ca110bca8a295598d3cea",
     "data/tdx_client.py": "89b0a5757de21164b75489d2f67e6f59e82359c1a1225586bd136990e81e48aa",
-    "backtest/backtest_engine.py": "cb3041d823a9cec0337fb24556ba64d9b345ac2e44acb99853b846af77d3ed37",
+    "backtest/backtest_engine.py": "e07684cc31fdfb00479350831dec1dc620ac27f70f546b1644fc1cf97f8ab645",
     "reports/report_builder.py": "3b1c4bbb38964fa7352a92eef8e10eb2c6a07b918e695a877b4517392e1cc94e",
     "cache_guard.py": "bbeb902f26c2c10946f97f002f0d50a5571f59de9275889ac4796eb890a6ea44",
     "config.yaml": "940f174b1056582e0d2b13c3ff005baa944c2626f3db9d914873890cb2ce9330",
