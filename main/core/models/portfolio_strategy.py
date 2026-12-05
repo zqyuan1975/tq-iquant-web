@@ -77,6 +77,11 @@ class PortfolioStrategy(Base):
     # 与 volume_limit_ratio 分离，避免把日线 4% 直接套到分钟单上。
     # NULL=未配置（引擎回落 0.10）；0=关闭分钟闸门（只保留日线口径）。
     minute_volume_limit_ratio = Column(Numeric(5, 4), nullable=True)
+    # 回测成交量闸门的流动性口径（2026-12-05）：same_day_bar=成交当根 bar 量
+    # （改动前行为，含当日）；prev5d_avg=成交日之前 5 个交易日日均量（不含当日、
+    # 无前视，与实盘同口径）。NULL=未配置 → 回落 same_day_bar，旧行为逐字不变。
+    # 组合级默认值；回测弹窗显式选择时以 run 级为准（run 级 > 组合级 > 默认）。
+    liquidity_caliber = Column(String(16), nullable=True)
     # #4 自适应滑点（回测成交步，可选默认关）：开启后有效滑点 =
     # slippage + slippage_impact_coef × 订单股数/(bar成交量×100)，封顶 0.10，
     # 模拟市场冲击成本（订单量占当日成交量比例越大滑点越高）；与 volume_limit

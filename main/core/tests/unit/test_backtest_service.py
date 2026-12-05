@@ -2202,7 +2202,8 @@ _SNAPSHOT_KEYS = {
     # 时点股票池（J7）+ 执行档位（N1，2026-11-18）：未启用/legacy 时同样写块
     "pool_timeline", "execution",
     # 流动性口径（2026-11-19）：prev5d_avg=前 5 日均量（无前视）；旧记录缺键=same_day_bar
-    "liquidity_caliber",
+    # 来源（2026-12-05）：run/portfolio/default，审计口径来自哪里
+    "liquidity_caliber", "liquidity_caliber_source",
     # 回测/实盘桥复权口径冻结（J3，21c011d）：始终写块，含版本与 aligned_with_live
     "price_caliber",
 }
@@ -2268,6 +2269,7 @@ def test_params_snapshot_round_trips_source_attributes(db_session, monkeypatch):
     assert set(data) == expected_keys
     # 默认不选新口径：写入 same_day_bar（与改动前一致，禁止默认走 prev5d）
     assert data["liquidity_caliber"] == "same_day_bar"
+    assert data["liquidity_caliber_source"] == "default"
     assert data["benchmark_index"] == ps.benchmark_index
     assert data["trading_session"] == ps.trading_session
     assert int(data["max_holdings"]) == ps.max_holdings
@@ -3948,3 +3950,52 @@ def test_cost_capacity_mixed_records_exclude_missing_ref():
     # 只算有参考价的那笔：+1% = 100bps，未被无参考价样本稀释
     assert sl["realized_slippage_bps"] == pytest.approx(100.0)
 
+
+
+# ---------------------------------------------------------------------------
+# 组合级流动性口径（2026-12-05）：run 级 > 组合级 > 旧行为默认
+# ---------------------------------------------------------------------------
+def test_resolve_liquidity_caliber_priority():
+    """run 显式覆盖组合默认；组合默认优先于旧行为；缺失/非法一律回落默认。"""
+    class _Ps:
+        def __init__(self, lc):
+            self.liquidity_caliber = lc
+
+    # 无组合、无 run → 旧行为默认
+    assert svc.resolve_liquidity_caliber(_Req()) == ("same_day_bar", "default")
+    # 组合级默认（NULL/空串/非法都当未配置）
+    assert svc.resolve_liquidity_caliber(_Req(), _Ps("prev5d_avg")) == (
+        "prev5d_avg", "portfolio")
+    assert svc.resolve_liquidity_caliber(_Req(), _Ps(None)) == (
+        "same_day_bar", "default")
+    assert svc.resolve_liquidity_caliber(_Req(), _Ps("bad")) == (
+        "same_day_bar", "default")
+    # run 级显式优先于组合级
+    assert svc.resolve_liquidity_caliber(
+        _Req(liquidity_caliber="same_day_bar"), _Ps("prev5d_avg")) == (
+        "same_day_bar", "run")
+    assert svc.resolve_liquidity_caliber(
+        _Req(liquidity_caliber="prev5d_avg"), _Ps("same_day_bar")) == (
+        "prev5d_avg", "run")
+    # run 非法值不算显式，回落组合级
+    assert svc.resolve_liquidity_caliber(
+        _Req(liquidity_caliber="bad"), _Ps("prev5d_avg")) == (
+        "prev5d_avg", "portfolio")
+
+
+def test_snapshot_records_caliber_source(db_session, monkeypatch):
+    """组合级口径生效时，快照里的口径与来源都要反映组合配置。"""
+    ps, _ = _seed(db_session)
+    ps.liquidity_caliber = "prev5d_avg"
+    db_session.commit()
+    monkeypatch.setattr(svc, "build_klines", lambda ps, start, end, db=None, dividend_mode="front", **kw: _mock_klines())
+    monkeypatch.setattr(svc, "build_signal_cache", lambda *a, **kw: {})
+    monkeypatch.setattr(svc, "build_benchmark_data", lambda *a, **kw: {})
+    monkeypatch.setattr(svc, "safe_compute_crisis_alpha", lambda *a, **kw: None)
+    monkeypatch.setattr(svc.BacktestEngine, "run", lambda self, portfolio, **kw: dict(_NO_TRADES_RESULT))
+    svc.run_backtest(db_session, ps, _Req())
+    rec = db_session.query(svc.BacktestRecord).order_by(
+        svc.BacktestRecord.id.desc()).first()
+    data = json.loads(rec.params_snapshot)
+    assert data["liquidity_caliber"] == "prev5d_avg"
+    assert data["liquidity_caliber_source"] == "portfolio"

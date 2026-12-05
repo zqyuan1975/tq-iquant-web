@@ -140,6 +140,9 @@ def serialize_portfolio(db: Session, p: PortfolioStrategy) -> dict:
         "equity_cap": (float(p.equity_cap) if p.equity_cap is not None else None),
         # 上限处理模式（组合 JSON 侧配置，缺省 cap=旧行为）
         "equity_cap_mode": portfolio_settings.get_equity_cap_mode(p.id),
+        # 回测流动性口径（组合级默认）：NULL → 展示 same_day_bar（旧行为）
+        "liquidity_caliber": (
+            getattr(p, "liquidity_caliber", None) or "same_day_bar"),
         # 行业门控（组合 JSON 侧配置，缺省全关=旧行为）
         "industry_settings": portfolio_settings.get_industry_settings(p.id),
         # 实盘单票上限 / 现金下限：NULL=不限制，原样回给前端（百分比由前端换算）
@@ -233,6 +236,11 @@ def _apply_portfolio_fields(p: PortfolioStrategy, req) -> None:
         p.adaptive_slippage_enabled = req.adaptive_slippage_enabled
     if getattr(req, "slippage_impact_coef", None) is not None:
         p.slippage_impact_coef = req.slippage_impact_coef
+    # 回测流动性口径（组合级默认）：None=未携带 → 不动已有值；显式值才落库。
+    # 空串按「未配置」归一为 NULL（=回落 same_day_bar）。
+    if getattr(req, "liquidity_caliber", None) is not None:
+        _lc = req.liquidity_caliber or None
+        p.liquidity_caliber = _lc
     # W2 仓位模型 + 现金管理（请求携带默认值，按值落库）
     if getattr(req, "position_sizing", None) is not None:
         p.position_sizing = req.position_sizing

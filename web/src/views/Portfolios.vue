@@ -77,6 +77,13 @@ const EQUITY_CAP_MODES = [
   { value: 'cap', label: '封顶（只限制新开仓定量，默认）' },
   { value: 'distribute', label: '日终出金（仅回测，超上限部分扣现）' },
 ]
+// 回测流动性口径（组合级默认）：same_day_bar=旧行为（成交当根 bar 量，含当日）；
+// prev5d_avg=前 5 个交易日日均量（严格不含当日、无前视，与实盘同口径）。
+// 回测弹窗里的同名选项为 run 级覆盖，优先于这里的组合默认。
+const LIQUIDITY_CALIBERS = [
+  { value: 'same_day_bar', label: '成交当日 bar（旧口径，含当日）' },
+  { value: 'prev5d_avg', label: '前 5 日均量（严格不含当日，推荐）' },
+]
 // 行业门控放行模式（默认 off=完全不读取行业数据，行为与旧版逐位一致）
 const INDUSTRY_GATE_MODES = [
   { value: 'off', label: '关闭（默认，不读取行业数据）' },
@@ -182,14 +189,15 @@ const PORTFOLIO_GROUPS: { title: string; hint?: string; fields: FieldMeta[] }[] 
     { key: 'price_limit_check_enabled', label: '涨跌停校验', span: 1, type: 'switch', hint: '默认开启。回测：涨停买不进/跌停卖不出，延后重试；实盘：下单前拦截并落拒单事件（通达信 TQ / 同花顺生效，QMT/掘金桥无前收数据恒放行）' },
     { key: 'volume_limit_enabled', label: '成交量约束', span: 1, type: 'switch', hint: '按 bar 成交量占比封顶' },
     { key: 'adaptive_slippage_enabled', label: '自适应滑点', span: 1, type: 'switch', hint: '滑点随订单量占 bar 成交量比例上浮（市场冲击成本）' },
-    { key: 'volume_limit_ratio', label: '日线流动性占比', span: 1, type: 'percent', placeholder: '10', showIf: { key: 'volume_limit_enabled', equals: true }, hint: '单笔 ≤ 前 5 个交易日日均成交量 × 本比例（回测/实盘同口径，严格不含当日）。回测与实盘的首笔报单都按此封顶。' },
+    { key: 'volume_limit_ratio', label: '日线流动性占比', span: 1, type: 'percent', placeholder: '10', showIf: { key: 'volume_limit_enabled', equals: true }, hint: '单笔 ≤ 流动性口径分母 × 本比例。分母口径见下方「回测流动性口径」；实盘固定用前 5 日均量（不含当日）。' },
+    { key: 'liquidity_caliber', label: '回测流动性口径', span: 2, type: 'select', options: 'liquidityCalibers', hintBelow: true, showIf: { key: 'volume_limit_enabled', equals: true }, hint: '决定回测成交量闸门的分母：旧口径=成交当根 bar 量（含当日，可能与实盘偏差较大）；前 5 日均量=严格不含当日、无前视，与实盘同口径。留旧口径=不启用新口径（改动前行为）。回测弹窗里若显式选择口径，以那次选择为准（run 级覆盖组合默认）。' },
     { key: 'minute_volume_limit_ratio', label: '分钟单次可下单量', span: 1, type: 'percent', placeholder: '4', showIf: { key: 'volume_limit_enabled', equals: true }, hint: '实盘专用：单次提交 ≤ 最近完成 1m bar 成交量 × 本比例。缩掉的差额进当日补单队列，随新 bar 续发。0=关闭分钟闸门（只按日线口径）；留空=跟随日线占比（默认 4%，10% 需显式填写）。' },
     { key: 'slippage_impact_coef', label: '滑点冲击系数', span: 1, type: 'percent', placeholder: '10', showIf: { key: 'adaptive_slippage_enabled', equals: true }, hint: '订单吞掉整根 bar 成交量时冲击 10%，封顶' },
   ]},
   { title: '仓位与现金管理', fields: [
     { key: 'position_sizing', label: '仓位模型', span: 2, type: 'select', options: 'positionSizings', hint: '动态=按组合当前总净值分配资金；固定=按初始资金（旧行为）' },
     { key: 'equity_cap', label: '容量上限（元）', span: 2, type: 'number', placeholder: '不设上限', hintBelow: true, showIf: { key: 'position_sizing', equals: 'dynamic' }, hint: '动态仓位的资金封顶：净值超上限后新开仓按 min(总资产, 上限) 定量。只影响新开仓定量，不会强制减仓；可随时改或清空（清空=不设上限）。实盘会话启动时读取一次（内存快照），改完需重启会话才生效。' },
-    { key: 'equity_cap_mode', label: '上限处理模式', span: 2, type: 'select', options: 'equityCapModes', hintBelow: true, showIf: { key: 'position_sizing', equals: 'dynamic' }, hint: '封顶=只限制新开仓定量（默认，与旧行为一致）；日终出金=回测每天收盘把「总资产−上限」作为外部流出扣出现金（仅回测模拟，不卖存量持仓）。同样只影响新开仓定量、不会强制减仓；实盘会话启动时读取一次，改完需重启会话才生效（与 sell_scope 的即时切换不同）。' },
+    { key: 'equity_cap_mode', label: '上限处理模式', span: 2, type: 'select', options: 'equityCapModes', hintBelow: true, showIf: { key: 'position_sizing', equals: 'dynamic' }, hint: '封顶=只限制新开仓定量（默认，与旧行为一致）；日终出金=回测每天收盘把「总资产−上限」作为外部流出扣出现金（仅回测模拟，不卖存量持仓，不会强制减仓）。注意：本项仅在回测生效，实盘不读取。' },
     { key: 'max_single_position_pct', label: '单票上限', span: 1, type: 'percent', placeholder: '留空=不限制', hint: '按「买入后该票市值 ÷ 组合总资产」判定，留空或 0 表示不限制。仅实盘生效，回测不读。' },
     { key: 'min_cash_reserve_pct', label: '现金下限', span: 1, type: 'percent', placeholder: '留空=不限制', hint: '按「买入后剩余现金 ÷ 组合总资产」判定，留空或 0 表示不限制。仅实盘生效，回测不读。' },
     { key: 'target_utilization', label: '目标仓位上限', span: 1, type: 'percent', placeholder: '留空=默认 95', hint: '资金池额度推导的目标仓位上限（0–100%，留空=默认 95%）。只用于额度推导上限，不影响下单/回测。' },
@@ -320,6 +328,7 @@ function emptyPortfolioForm(): Record<string, any> {
     trading_session: 'full', status: 'active',
     price_limit_check_enabled: true, volume_limit_enabled: false, volume_limit_ratio: 0.1,
     minute_volume_limit_ratio: 0.04,
+    liquidity_caliber: 'same_day_bar',
     adaptive_slippage_enabled: false, slippage_impact_coef: 0.1,
     position_sizing: 'dynamic', daily_loss_basis: 'equity', cash_enhance_enabled: false,
     cash_enhance_equity_threshold: null, cash_enhance_position_ratio_threshold: null,
@@ -677,6 +686,7 @@ async function openEditPortfolio(p: PortfolioItem) {
     volume_limit_ratio: detail.volume_limit_ratio,
     // 分钟级单次可下单量：NULL=回落到日线占比（现存组合 4%），表单按回落值展示
     minute_volume_limit_ratio: detail.minute_volume_limit_ratio ?? detail.volume_limit_ratio ?? 0.04,
+    liquidity_caliber: detail.liquidity_caliber || 'same_day_bar',
     adaptive_slippage_enabled: detail.adaptive_slippage_enabled ?? false,
     slippage_impact_coef: detail.slippage_impact_coef ?? 0.1,
     position_sizing: detail.position_sizing || 'dynamic',
@@ -884,6 +894,7 @@ function optionsOf(src: string | undefined, pid?: number) {
   if (src === 'positionSizings') return POSITION_SIZINGS.map(s => ({ value: s.value, label: s.label }))
   if (src === 'dailyLossBases') return DAILY_LOSS_BASES.map(s => ({ value: s.value, label: s.label }))
   if (src === 'equityCapModes') return EQUITY_CAP_MODES.map(s => ({ value: s.value, label: s.label }))
+  if (src === 'liquidityCalibers') return LIQUIDITY_CALIBERS.map(s => ({ value: s.value, label: s.label }))
   if (src === 'industryGateModes') return INDUSTRY_GATE_MODES.map(s => ({ value: s.value, label: s.label }))
   if (src === 'riskTimings') return RISK_TIMINGS.map(t => ({ value: t.value, label: t.label }))
   if (src === 'requotePriceModes') return [

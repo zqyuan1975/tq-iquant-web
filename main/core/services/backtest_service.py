@@ -256,6 +256,22 @@ LIQUIDITY_CALIBER_DEFAULT = "same_day_bar"
 LIQUIDITY_CALIBER_PREV5D = "prev5d_avg"
 LIQUIDITY_CALIBERS = (LIQUIDITY_CALIBER_DEFAULT, LIQUIDITY_CALIBER_PREV5D)
 LIQUIDITY_CALIBER_VERSION = LIQUIDITY_CALIBER_PREV5D
+
+
+def resolve_liquidity_caliber(req, ps=None) -> tuple[str, str]:
+    """流动性口径优先级：run 级显式 > 组合级默认 > 旧行为默认。
+
+    返回 ``(生效口径, 来源)``：来源 ∈ ``run`` / ``portfolio`` / ``default``，
+    写进快照便于审计「为什么这次用这个口径」。组合级字段是 2026-12-05 新增，
+    NULL 的旧组合一律回落 same_day_bar，旧结果逐字不变。
+    """
+    raw_run = getattr(req, "liquidity_caliber", None)
+    if raw_run in LIQUIDITY_CALIBERS:
+        return raw_run, "run"
+    raw_ps = getattr(ps, "liquidity_caliber", None) if ps is not None else None
+    if raw_ps in LIQUIDITY_CALIBERS:
+        return raw_ps, "portfolio"
+    return LIQUIDITY_CALIBER_DEFAULT, "default"
 # N1 多组合回测口径版本：共用「资金审批内核」（cash_allocator，80% 门槛、不做等比
 # 缩量），各组合虚拟现金独立、不跨组合划转。分配语义一变必须改版本号并判废旧结果。
 MULTI_PORTFOLIO_VERSION = "shared_cash_allocator_v1"
@@ -1195,6 +1211,7 @@ def build_params_snapshot(ps, dividend_mode: str = "exact",
                           equity_cap_mode: str = "cap",
                           capacity_model_version: str | None = None,
                           liquidity_caliber: str = "same_day_bar",
+                          liquidity_caliber_source: str = "default",
                           daily_close_peak_enabled: bool = False,
                           daily_loss_basis: str = "equity",
                           data_start: str | None = None,
@@ -1226,6 +1243,11 @@ def build_params_snapshot(ps, dividend_mode: str = "exact",
     payload["liquidity_caliber"] = (
         liquidity_caliber if liquidity_caliber in LIQUIDITY_CALIBERS
         else "same_day_bar")
+    # 口径来源（2026-12-05）：run=回测弹窗显式覆盖 / portfolio=组合级默认 /
+    # default=旧行为兜底。老记录缺键一律按 default 解释，不改历史结果。
+    payload["liquidity_caliber_source"] = (
+        liquidity_caliber_source if liquidity_caliber_source in
+        ("run", "portfolio", "default") else "default")
     # 费用阈值币种口径（2026-11-16 B3，已知限制）：min_commission（最低 5 元）/
     # max_order_amount / equity_cap 都以「元」为单位，而成交额 = 价格×数量；back/
     # dual 模式下记账价是**后复权价**，长区间可把价格放大数倍 → 按缩放后的金额
@@ -5553,13 +5575,11 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
     }
     exec_flags = expand_profile(
         getattr(req, "execution_profile", None), _exec_overrides)
-    # 流动性口径（2026-11-19）：默认 same_day_bar=改动前行为；只有显式选择
-    # prev5d_avg 才启用「前 5 日日均量」分母。展开进 run_options 与快照同口径。
-    liquidity_caliber = (
-        getattr(req, "liquidity_caliber", None) or LIQUIDITY_CALIBER_DEFAULT)
-    if liquidity_caliber not in LIQUIDITY_CALIBERS:
-        liquidity_caliber = LIQUIDITY_CALIBER_DEFAULT
+    # 流动性口径（2026-12-05）：run 级显式 > 组合级默认 > same_day_bar（旧行为）。
+    # 展开进 run_options 与快照同口径，来源写快照便于审计。
+    liquidity_caliber, liquidity_caliber_source = resolve_liquidity_caliber(req, ps)
     exec_flags["liquidity_caliber"] = liquidity_caliber
+    exec_flags["liquidity_caliber_source"] = liquidity_caliber_source
     # 限价成交模型（2026-11-25）：默认不写入 → run_options 与改动前逐字一致；
     # 显式开启才让下一根 bar 的 low/high 穿越委托价才成交，否则顺延。
     if bool(getattr(req, "limit_fill_enabled", False)):
@@ -5593,6 +5613,7 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
             equity_cap_mode=equity_cap_mode,
             capacity_model_version=capacity_version,
             liquidity_caliber=liquidity_caliber,
+            liquidity_caliber_source=liquidity_caliber_source,
             daily_close_peak_enabled=daily_close_peak_enabled,
             daily_loss_basis=daily_loss_basis,
             data_start=req.start_date,
@@ -6086,12 +6107,20 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
     }
     exec_flags = expand_profile(
         getattr(req, "execution_profile", None), _exec_overrides)
-    # 流动性口径（2026-11-19）：默认 same_day_bar=改动前行为；显式选择才启用新口径
-    liquidity_caliber = (
-        getattr(req, "liquidity_caliber", None) or LIQUIDITY_CALIBER_DEFAULT)
-    if liquidity_caliber not in LIQUIDITY_CALIBERS:
-        liquidity_caliber = LIQUIDITY_CALIBER_DEFAULT
+    # 流动性口径（2026-12-05）：run 级显式 > 组合级默认 > same_day_bar（旧行为）。
+    # 多组合共享一份 run_options：仅当所有组合口径一致时才用组合口径，否则回退
+    # 默认（避免某个组合的 prev5d_avg 静默改变其他组合的成交）。
+    liquidity_caliber, liquidity_caliber_source = resolve_liquidity_caliber(req)
+    if liquidity_caliber_source != "run":
+        _ps_calibers = {
+            getattr(ps, "liquidity_caliber", None) for ps in portfolios
+        } - {None}
+        if len(_ps_calibers) == 1:
+            _only = next(iter(_ps_calibers))
+            if _only in LIQUIDITY_CALIBERS:
+                liquidity_caliber, liquidity_caliber_source = _only, "portfolio"
     exec_flags["liquidity_caliber"] = liquidity_caliber
+    exec_flags["liquidity_caliber_source"] = liquidity_caliber_source
     # 限价成交模型（2026-11-25）：默认不写入 → run_options 与改动前逐字一致；
     # 显式开启才让下一根 bar 的 low/high 穿越委托价才成交，否则顺延。
     if bool(getattr(req, "limit_fill_enabled", False)):
@@ -6298,6 +6327,8 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
                     ps, dividend_mode=dividend_mode,
                     equity_cap_mode=portfolio_settings.get_equity_cap_mode(ps.id),
                     capacity_model_version=capacity_version,
+                    liquidity_caliber=liquidity_caliber,
+                    liquidity_caliber_source=liquidity_caliber_source,
                     daily_loss_basis=(daily_loss_basis if daily_loss_basis in
                                       ("equity", "initial") else
                                       (getattr(ps, "daily_loss_basis", None) or "equity")),

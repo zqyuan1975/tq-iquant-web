@@ -677,11 +677,35 @@ describe('Portfolios.vue — 门控条件输入留空归一为 null（不再 422
     // 说明文案：只影响新开仓定量 / 不强制减仓 / 重启会话生效
     expect(w.text()).toContain('只影响新开仓定量')
     expect(w.text()).toContain('不会强制减仓')
-    expect(w.text()).toContain('重启会话才生效')
+    // 文案修正：上限处理模式只在回测生效，不再暗示实盘会读取
+    expect(w.text()).toContain('本项仅在回测生效，实盘不读取')
 
     await w.find('.modal-actions button.btn-primary').trigger('click')
     await flushPromises()
     expect((createPortfolio as any).mock.calls[0][0].equity_cap_mode).toBe('distribute')
+  })
+
+  it('组合级回测流动性口径默认旧口径，可切前 5 日均量并随创建提交', async () => {
+    ;(createPortfolio as any).mockResolvedValue({ id: 99 })
+    const w = mount(Portfolios)
+    await flushPromises()
+    await w.find('button.btn-primary').trigger('click')
+    await w.find('input[data-field="name"]').setValue('LC')
+    await w.find('select[data-field="stock_pool_id"]').setValue('1')
+    // 该字段在成交量约束开启时才显示
+    await w.find('input[data-field="volume_limit_enabled"]').setValue(true)
+    await flushPromises()
+
+    const sel = w.find('select[data-field="liquidity_caliber"]')
+    expect(sel.exists()).toBe(true)
+    expect((sel.element as HTMLSelectElement).value).toBe('same_day_bar')
+    await sel.setValue('prev5d_avg')
+    expect(w.text()).toContain('严格不含当日')
+    expect(w.text()).toContain('run 级覆盖组合默认')
+
+    await w.find('.modal-actions button.btn-primary').trigger('click')
+    await flushPromises()
+    expect((createPortfolio as any).mock.calls[0][0].liquidity_caliber).toBe('prev5d_avg')
   })
 
   it('开市场状态闸、趋势字段清空 → payload 为 null', async () => {
