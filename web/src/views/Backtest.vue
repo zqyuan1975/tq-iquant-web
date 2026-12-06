@@ -151,6 +151,12 @@ const { p2Blocked: tqP2Blocked, p2Reason: tqP2Reason, refresh: refreshTqGate } =
 const showAdvanced = ref(false)
 const form = ref({ portfolio_strategy_id: 0, name: '', start_date: '', end_date: '', dividend_mode: 'exact', evaluation_profile: 'absolute', is_oos_gate_enabled: false, oos_gate_min_ratio: 0.5, fee_reserve_enabled: false, bond_t0_enabled: false, bond_lot_enabled: false, adaptive_slippage_enabled: undefined as boolean | undefined, slippage_impact_coef: undefined as string | undefined, volume_limit_enabled: undefined as boolean | undefined, volume_limit_ratio: undefined as string | undefined, equity_cap: undefined as string | undefined, capacity_model: '' as '' | 'linear' | 'sqrt', capacity_impact_k: '0.1' as string, liquidity_caliber: '' as '' | 'same_day_bar' | 'prev5d_avg', slippage_caliber: '' as '' | 'same_day_bar' | 'prev5d_avg', max_order_amount: undefined as string | undefined, daily_close_peak_enabled: false, limit_fill_enabled: false, daily_loss_basis: '' as '' | 'equity' | 'initial', market_gate_enabled: '' as '' | 'true' | 'false', industry_override: '' as '' | 'ab' | 'off' | 'all_relief' | 'all_strict', loan_model_plan: undefined as Record<string, unknown> | undefined, pairing_plan_id: undefined as number | undefined })
 
+// 发起弹窗内的同口径提示：只按「本次所选组合」判定，避免弹窗里看到与所选无关的告警
+const formHasMinutePeriod = computed(() => {
+  const p = portfolios.value.find(x => x.id === form.value.portfolio_strategy_id)
+  return (p?.strategies || []).some(s => MINUTE_PERIODS.includes(s.period))
+})
+
 // 行业门控 run 级覆盖预设（2026-11-22）：仅本次回测生效，不写组合配置。
 // 组合级长期开关在「组合策略 → 编辑 → 行业门控」里配置。
 const INDUSTRY_OVERRIDES = [
@@ -4955,6 +4961,16 @@ watch(theme, () => {
             </div>
           </div>
 
+          <!-- 分钟级口径提示（弹窗内）：仅当本次所选组合含日线以下周期策略时显示 -->
+          <div v-if="formHasMinutePeriod" class="minute-parity-note minute-parity-note--form"
+               data-test="minute-parity-note-form">
+            <strong>所选组合含分钟级（日线以下）策略：本次回测结果 ≠ 实盘</strong>
+            <p>取数：回测用 TQ 原生分钟线，实盘按「自有库 → 快照 → 原生」三级取数，快照可能丢 bar。
+              成交：回测下一根开盘必成交，实盘信号收盘挂限价、默认不追价、180s 未成交撤单（离线实测约
+              7.2% 买单 / 7.9% 卖单无成交）。绑定：只绑定不继承，实盘按当前策略行重建，分钟策略
+              「次日执行」不生效。详见「配置指南」第五节。</p>
+          </div>
+
           <!-- 高级选项（默认折叠）：增强前只填上面基础项即可发起 -->
           <div class="adv-toggle-row">
             <div
@@ -5543,6 +5559,24 @@ watch(theme, () => {
               <p class="guide-note"><b>已知口径差异</b>：回测流动性默认「当日 bar 量」，实盘按「前 5 日均量」。
                 同一标的同一天可成交量因此不同：回测分母含当日成交、更宽松；实盘分母只含此前 5 日，缩量/放量日差异可达数倍。
                 需要贴近实盘时，本次回测显式选 prev5d_avg；新旧口径结果不要混比。</p>
+            </div>
+          </div>
+          <div class="form-group">
+            <label class="group-label">五、分钟级（日线以下）周期口径</label>
+            <div class="guide-block">
+              <p class="guide-step"><b>结论</b>：所选组合含 1m/5m/15m/30m/1h 子策略时，本次回测结果<b>不能线性外推到实盘</b>。
+                收益、回撤、胜率在两端不是同一件事，只作方向参考。</p>
+              <p class="guide-step"><b>取数</b>：回测用 TQ 原生分钟线，一次取全；实盘按「自有库 → 快照 → 原生」三级取数
+                （默认全开，自有库与回测同源）。原生依赖外部 TDX 工具持续写盘，停写 &gt;180s 自动回落快照并留痕；
+                快照可能丢 bar、首根不全、成交量串位。下载器仅在实盘会话运行时拉数。</p>
+              <p class="guide-step"><b>成交</b>：回测「完整分钟 bar + 下一根开盘必成交」；实盘信号 bar 收盘挂限价、
+                默认不追价、180s 未成交撤单。<b>离线实测</b>约 7.2% 买单 / 7.9% 卖单在信号价无成交，均价偏劣。</p>
+              <p class="guide-step"><b>绑定</b>：只绑定不继承。实盘按当前策略行重建，不继承策略、周期、risk_timing、
+                追价、单笔上限、复权；分钟策略的「次日执行」在实盘不生效。</p>
+              <p class="guide-note">· 风控评估时点由「策略周期 + 会话盘中逐 1m 风控开关」决定，与数据源无关；
+                回测的日末峰值保护（daily_close_peak_enabled）只在混合周期场景有意义，纯 1d 无影响。</p>
+              <p class="guide-note">· 想验证分钟策略的真实滑点与不成交率，先用小资金实盘跑一段，对比同一区间的
+                回测成交均价，不要用回测收益直接定资金规模。</p>
             </div>
           </div>
         </div>
@@ -8020,6 +8054,14 @@ watch(theme, () => {
   background: rgba(212, 136, 6, 0.08);
 }
 .minute-parity-note strong { display: block; margin-bottom: 4px; color: var(--ink); }
+/* 弹窗内版本：更紧凑，与表单栅格留白一致 */
+.minute-parity-note--form {
+  margin: 2px 0 10px;
+  padding: 8px 12px;
+  font-size: 11.5px;
+  line-height: 1.55;
+}
+.minute-parity-note--form p { margin: 0; }
 .report-page {
   max-width: 1400px;
   margin: 0 auto;

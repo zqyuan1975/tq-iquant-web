@@ -3451,4 +3451,40 @@ describe('Backtest.vue — 口径标记与资金池折叠', () => {
     expect(w.find('[data-test="minute-parity-note"]').exists()).toBe(false)
     w.unmount()
   })
+
+  it('发起弹窗内：所选组合含分钟策略时显示口径提示', async () => {
+    ;(getPortfolios as any).mockResolvedValue([
+      { id: 1, name: '分钟组合', strategies: [{ id: 1, name: 's', period: '30m' }] },
+    ])
+    const w = mount(Backtest)
+    await flushPromises()
+    expect(w.find('[data-test="minute-parity-note-form"]').exists()).toBe(false)
+    await w.find('button.btn-primary').trigger('click')  // +发起回测
+    const note = w.find('[data-test="minute-parity-note-form"]')
+    expect(note.exists()).toBe(true)
+    expect(note.text()).toContain('本次回测结果 ≠ 实盘')
+    expect(note.text()).toContain('180s')
+    w.unmount()
+  })
+
+  it('发起弹窗内：所选组合为日线周期时不显示口径提示', async () => {
+    ;(getPortfolios as any).mockResolvedValue([
+      { id: 1, name: '日线组合', strategies: [{ id: 1, name: 's', period: '1d' }] },
+    ])
+    const w = mount(Backtest)
+    await flushPromises()
+    await w.find('button.btn-primary').trigger('click')
+    expect(w.find('[data-test="minute-parity-note-form"]').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('配置指南含「五、分钟级周期口径」章节', async () => {
+    const w = mount(Backtest)
+    await flushPromises()
+    await w.find('button.btn-primary').trigger('click')
+    await w.find('[data-field="backtest-guide-toggle"]').trigger('click')
+    expect(w.text()).toContain('五、分钟级（日线以下）周期口径')
+    expect(w.text()).toContain('7.2% 买单')
+    w.unmount()
+  })
 })
