@@ -30,7 +30,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 SCRIPTS = os.path.dirname(HERE)
 sys.path.insert(0, SCRIPTS)
 
-from data.tdx_client import CACHE_DIR, save_kline_cache
+from data.tdx_client import CACHE_DIR, save_kline_cache, valid_ohlcv_row
 from cache_guard import check_one, WATCH
 
 TQ_URL = "http://127.0.0.1:17709/"
@@ -77,7 +77,7 @@ def fetch_kline(code: str, count: int) -> list:
         if len(d) == 8 and d.isdigit():
             d = f"{d[:4]}-{d[4:6]}-{d[6:]}"
         try:
-            rows.append({
+            row = {
                 "date": d,
                 "second": 0,
                 "open": round(float(v["Open"][i]), 3),
@@ -86,7 +86,9 @@ def fetch_kline(code: str, count: int) -> list:
                 "close": round(float(v["Close"][i]), 3),
                 "volume": round(float(v["Volume"][i]) / 100.0, 2),        # 股→手
                 "amount": round(float(v["Amount"][i]) * 10000.0, 2),      # 万元→元
-            })
+            }
+            if valid_ohlcv_row(row):
+                rows.append(row)
         except (ValueError, IndexError, TypeError):
             continue
     return rows
@@ -106,7 +108,8 @@ def load_rows(code: str, market: str = "A") -> list:
     if not os.path.exists(p):
         return []
     try:
-        return json.load(open(p, encoding="utf-8")).get("rows") or []
+        rows = json.load(open(p, encoding="utf-8")).get("rows") or []
+        return [r for r in rows if isinstance(r, dict) and valid_ohlcv_row(r)]
     except Exception:
         return []
 
@@ -162,6 +165,9 @@ def _check_rows(code, rows, target):
         problems.append(f"行数 {len(rows)} < 60")
     if not rows:
         return problems or ["空数据"]
+    invalid = [r for r in rows if not isinstance(r, dict) or not valid_ohlcv_row(r)]
+    if invalid:
+        problems.append(f"非法 OHLCV/amount {len(invalid)} 行")
     dates = [r["date"] for r in rows]
     if target and dates[-1] != target:
         problems.append(f"末行 {dates[-1]} ≠ 目标 {target}")

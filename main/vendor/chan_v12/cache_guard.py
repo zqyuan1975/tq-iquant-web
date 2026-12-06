@@ -18,6 +18,8 @@ import json
 import os
 import sys
 
+from data.tdx_client import valid_ohlcv_row
+
 CACHE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "state", "data_cache")
 # 持仓 + 常备观察，默认只扫这些
 WATCH = ["600406", "601328", "600380", "600901", "600027",
@@ -37,6 +39,9 @@ def check_one(code, target=None):
         problems.append(f"行数 {len(rows)} < 60")
     if not rows:
         return problems or ["空数据"]
+    invalid = [r for r in rows if not isinstance(r, dict) or not valid_ohlcv_row(r)]
+    if invalid:
+        problems.append(f"非法 OHLCV/amount {len(invalid)} 行")
     dates = [r["date"] for r in rows]
     if target and dates[-1] != target:
         problems.append(f"末行 {dates[-1]} ≠ 目标 {target}")

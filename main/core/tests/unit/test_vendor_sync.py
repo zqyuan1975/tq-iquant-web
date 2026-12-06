@@ -62,10 +62,10 @@ BASELINE_SHA256 = {
     "core/chan.py": "84c012c86094d144856989ec231b7f497e1b8023466f9d77f57f83f7dc1ffabe",
     "core/indicators.py": "03040873018737f9d73e1f94bacb0127a0722eb186f74cb4efa944823259927f",
     "core/wyckoff.py": "1e2e428495a535e83ffcefab91422f8940b0d0b7578ca110bca8a295598d3cea",
-    "data/tdx_client.py": "89b0a5757de21164b75489d2f67e6f59e82359c1a1225586bd136990e81e48aa",
+    "data/tdx_client.py": "44ca0c4847c180892660ac4cb999470045430e8b05108c957142914d07ac51f3",
     "backtest/backtest_engine.py": "e07684cc31fdfb00479350831dec1dc620ac27f70f546b1644fc1cf97f8ab645",
     "reports/report_builder.py": "3b1c4bbb38964fa7352a92eef8e10eb2c6a07b918e695a877b4517392e1cc94e",
-    "cache_guard.py": "bbeb902f26c2c10946f97f002f0d50a5571f59de9275889ac4796eb890a6ea44",
+    "cache_guard.py": "628a494918dc6f2eded777bd06a6c200dabb0557d80507e05fd80c692724165b",
     "config.yaml": "940f174b1056582e0d2b13c3ff005baa944c2626f3db9d914873890cb2ce9330",
 }
 

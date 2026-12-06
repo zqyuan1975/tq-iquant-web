@@ -134,29 +134,60 @@ def kline_to_df(raw: Dict[str, Any]) -> pd.DataFrame:
     return df
 
 
+def valid_ohlcv_row(row: Dict[str, Any]) -> bool:
+    """OHLC 为有限正数、量额有限且非负，且高低价包络开收盘。"""
+    try:
+        o, h, l, c, v, a = (float(row[k]) for k in
+                            ("open", "high", "low", "close", "volume", "amount"))
+    except (KeyError, TypeError, ValueError):
+        return False
+    values = (o, h, l, c, v, a)
+    if not all(np.isfinite(x) for x in values):
+        return False
+    if min(o, h, l, c) <= 0 or v < 0 or a < 0:
+        return False
+    return h >= max(o, l, c) and l <= min(o, h, c)
+
+
 def save_kline_cache(code: str, period: str, df: pd.DataFrame, market: str = "A") -> str:
-    """保存 K 线缓存，文件名: {market}_{code}_{period}.json"""
+    """保存 K 线缓存；任一非法 OHLCV 行都拒绝落盘，避免污染既有文件。"""
+    records = df.to_dict(orient="records")
+    invalid = [i for i, row in enumerate(records) if not valid_ohlcv_row(row)]
+    if invalid:
+        raise ValueError(
+            f"{market}_{code}_{period} 含非法 OHLCV/amount {len(invalid)} 行，"
+            f"首处行索引 {invalid[0]}，未落盘"
+        )
+    for row in records:
+        pct = row.get("pct_change")
+        if isinstance(pct, (float, np.floating)) and not np.isfinite(pct):
+            row["pct_change"] = None
     ensure_cache_dir()
     path = _cache_path(f"{market}_{code}_{period}.json")
     payload = {
         "code": code, "period": period, "market": market,
         "saved_at": datetime.now().isoformat(),
-        "rows": df.to_dict(orient="records"),
+        "rows": records,
     }
+    text = json.dumps(payload, ensure_ascii=False, allow_nan=False)
     with open(path, "w", encoding="utf-8") as f:
-        json.dump(payload, f, ensure_ascii=False)
+        f.write(text)
     return path
 
 
 def load_kline_cache(code: str, period: str, market: str = "A") -> pd.DataFrame:
-    """读取 K 线缓存，不存在返回空 DataFrame"""
+    """读取 K 线缓存；不存在返回空表，历史遗留非法行不得进入分析引擎。"""
     path = _cache_path(f"{market}_{code}_{period}.json")
     if not os.path.exists(path):
         return pd.DataFrame()
     try:
         with open(path, "r", encoding="utf-8") as f:
             payload = json.load(f)
-        return _apply_asof(pd.DataFrame(payload["rows"]))
+        df = pd.DataFrame(payload["rows"])
+        if not df.empty:
+            valid = [valid_ohlcv_row(row) for row in df.to_dict(orient="records")]
+            df = df.loc[valid].reset_index(drop=True)
+        return _apply_asof(df)
     except (json.JSONDecodeError, KeyError, TypeError):
         return pd.DataFrame()
 

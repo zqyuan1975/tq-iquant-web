@@ -31,6 +31,7 @@ carry-forward 行照实落缓存（与既有 vendored 缓存约定一致，2026-
 from __future__ import annotations
 
 import json
+import math
 import os
 import subprocess
 from datetime import date, datetime
@@ -88,12 +89,27 @@ def _suffix_of(code: str) -> str:
     return c + ".SH"
 
 
+def _valid_ohlcv_row(row: dict) -> bool:
+    """OHLC 为有限正数、量额有限且非负，且高低价包络开收盘。"""
+    try:
+        o, h, l, c, v, a = (float(row[k]) for k in
+                            ("open", "high", "low", "close", "volume", "amount"))
+    except (KeyError, TypeError, ValueError):
+        return False
+    if not all(math.isfinite(x) for x in (o, h, l, c, v, a)):
+        return False
+    if min(o, h, l, c) <= 0 or v < 0 or a < 0:
+        return False
+    return h >= max(o, l, c) and l <= min(o, h, c)
+
+
 def _load_rows(code: str, market: str, period: str = "day") -> List[dict]:
     path = _cache_dir() / f"{market}_{norm_code(code)}_{period}.json"
     if not path.is_file():
         return []
     try:
-        return json.loads(path.read_text(encoding="utf-8")).get("rows") or []
+        rows = json.loads(path.read_text(encoding="utf-8")).get("rows") or []
+        return [r for r in rows if isinstance(r, dict) and _valid_ohlcv_row(r)]
     except (OSError, ValueError, KeyError, TypeError):
         return []
 
@@ -105,6 +121,9 @@ def _validate_rows(code: str, rows: List[dict], target: str) -> List[str]:
         problems.append(f"行数 {len(rows)} < 60")
     if not rows:
         return problems or ["空数据"]
+    invalid = [r for r in rows if not isinstance(r, dict) or not _valid_ohlcv_row(r)]
+    if invalid:
+        problems.append(f"非法 OHLCV/amount {len(invalid)} 行")
     dates = [r["date"] for r in rows]
     if dates[-1] != target:
         problems.append(f"末行 {dates[-1]} ≠ 目标 {target}")
@@ -381,12 +400,10 @@ def _extract_bars(fields: Dict[str, Any], minute: bool,
     for i, ts in enumerate(idx):
         try:
             close = float(fields["Close"].iloc[i])
-            if close <= 0:
-                continue
             sec = ts.strftime("%H%M%S") if minute else 0
             if expected_seconds is not None and sec not in expected_seconds:
                 continue
-            out.append({
+            row = {
                 "date": ts.strftime("%Y-%m-%d"),
                 "second": sec,
                 "open": round(float(fields["Open"].iloc[i]), 3),
@@ -395,7 +412,9 @@ def _extract_bars(fields: Dict[str, Any], minute: bool,
                 "close": round(close, 3),
                 "volume": round(float(fields["Volume"].iloc[i]) / 100.0, 2),
                 "amount": round(float(fields["Amount"].iloc[i]) * 10000.0, 2),
-            })
+            }
+            if _valid_ohlcv_row(row):
+                out.append(row)
         except (TypeError, ValueError, IndexError, KeyError):
             continue
     return out

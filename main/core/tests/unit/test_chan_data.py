@@ -707,3 +707,73 @@ def test_week_resample_labels_friday():
     assert list(wk["date"]) == ["2026-11-27"], wk["date"].tolist()
     assert wk["close"].iloc[0] == 5.0
 
+
+# ---------------- OHLCV 完整性：NaN 前缀不得进入引擎（2026-12-06） ----------------
+
+def test_platform_kline_extract_and_load_drop_invalid_rows(cache_dir):
+    from core.chan import chan_data_service as svc
+
+    idx = pd.to_datetime(["2026-11-25", "2026-11-26", "2026-11-27"])
+    values = {
+        "Open": [float("nan"), 10.0, 10.5],
+        "High": [float("nan"), 10.2, 10.8],
+        "Low": [float("nan"), 9.9, 10.4],
+        "Close": [float("nan"), 10.6, 10.6],  # 第二行 high < close，亦属非法
+        "Volume": [float("nan"), 1_000_000.0, 0.0],
+        "Amount": [float("nan"), 10_000.0, 0.0],
+    }
+    fields = {k: pd.Series(v, index=idx) for k, v in values.items()}
+    bars = svc._extract_bars(fields, minute=False)
+    assert [r["date"] for r in bars] == ["2026-11-27"]
+    assert bars[0]["volume"] == 0 and bars[0]["amount"] == 0  # 合法停牌行保留
+
+    nan_row = {"date": "2026-11-25", "second": 0, "open": float("nan"),
+               "high": float("nan"), "low": float("nan"), "close": float("nan"),
+               "volume": float("nan"), "amount": float("nan")}
+    rows = [nan_row] + bars
+    (cache_dir / "A_000001_day.json").write_text(
+        json.dumps({"rows": rows}, ensure_ascii=False), encoding="utf-8")
+    assert svc._load_rows("000001", "A") == bars
+    problems = svc._validate_rows("000001", rows, "2026-11-27")
+    assert any("非法 OHLCV/amount 1 行" in p for p in problems)
+
+
+def test_vendored_kline_cache_filters_and_rejects_invalid_rows(tmp_path, monkeypatch):
+    from core.chan.adapter import chan_module
+
+    tdx = chan_module("data.tdx_client")
+    monkeypatch.setattr(tdx, "CACHE_DIR", str(tmp_path))
+    valid = {"date": "2026-12-04", "second": 0, "open": 10.0, "high": 10.8,
+             "low": 9.9, "close": 10.5, "volume": 100.0, "amount": 100000.0}
+    invalid = dict(valid, date="2026-12-03", close=float("nan"))
+    path = tmp_path / "A_000001_day.json"
+    path.write_text(json.dumps({"rows": [invalid, valid]}), encoding="utf-8")
+
+    loaded = tdx.load_kline_cache("000001", "day")
+    assert loaded["date"].tolist() == ["2026-12-04"]
+
+    before = path.read_bytes()
+    with pytest.raises(ValueError, match="非法 OHLCV/amount 1 行"):
+        tdx.save_kline_cache("000001", "day", pd.DataFrame([valid, invalid]))
+    assert path.read_bytes() == before, "校验失败不得覆盖旧缓存"
+
+    tdx.save_kline_cache("000002", "day",
+                         pd.DataFrame([dict(valid, pct_change=float("nan"))]))
+    saved = json.loads((tmp_path / "A_000002_day.json").read_text(encoding="utf-8"))
+    assert saved["rows"][0]["pct_change"] is None, "首行 pct_change 应标准化为 null"
+
+
+def test_cache_guard_flags_nonfinite_ohlcv(tmp_path):
+    from core.chan.adapter import chan_file_module
+
+    _seed(tmp_path, "000001", end_date="2026-12-04")
+    path = tmp_path / "A_000001_day.json"
+    payload = json.loads(path.read_text(encoding="utf-8"))
+    payload["rows"][0]["close"] = float("nan")
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+    guard = chan_file_module("cache_guard.py", "test_cache_guard_nonfinite")
+    guard.CACHE = str(tmp_path)
+    problems = guard.check_one("000001")
+    assert any("非法 OHLCV/amount 1 行" in p for p in problems)
+
