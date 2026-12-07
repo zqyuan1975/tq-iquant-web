@@ -80,6 +80,18 @@ def _load_parity_module():
     return module
 
 
+def test_check_parity_entry_profile_uses_code_default_not_runtime_switch(tmp_path):
+    """热切换值不随包：运行时 loose + 模板 strict（代码默认）通过；模板 loose 失败。"""
+    parity = _load_parity_module()
+    source = _write(tmp_path, "chan:\n  entry_profile: loose\n", "source.yaml")
+    strict = _write(tmp_path, "chan:\n  entry_profile: strict\n", "template-strict.yaml")
+    loose = _write(tmp_path, "chan:\n  entry_profile: loose\n", "template-loose.yaml")
+    assert not [p for p in parity.check_parity(strict, source)
+                if "entry_profile" in p]
+    assert any("发布口径不符" in p and "entry_profile" in p
+               for p in parity.check_parity(loose, source))
+
+
 def test_check_parity_rejects_misplaced_cage_key(tmp_path):
     parity = _load_parity_module()
     source = _write(tmp_path, "live:\n  price_cage_ratios:\n    main: 0.02\n",

@@ -4,9 +4,11 @@
 - 源码运行值 = ``_defaults() ⊕ config.yaml``（这台机器实际生效值）；
 - 封装版值   = ``_defaults() ⊕ packaging/config.template.yaml``（装到目标机的生效值）；
 - 两者**逐项一致**：全部布尔开关 + ENUM_PATHS 里的短枚举；
-- 例外只有两类：
+- 例外只有三类：
   1) ``REQUIRED_OFF``：7 项故意留关，两侧都必须为 false（红线 2 项 + 执行语义 5 项）；
-  2) ``MUST_BE_EMPTY``：6 项凭据/路径，封装侧必须为空（不得把构建机账号带进安装包）。
+  2) ``MUST_BE_EMPTY``：6 项凭据/路径，封装侧必须为空（不得把构建机账号带进安装包）；
+  3) ``RELEASE_DEFAULT_ONLY``：运行时热切换键，模板必须等于代码默认值，
+     不跟随 config.yaml 里的临时对比值（如 entry_profile）。
 其余任何差异一律失败，并打印三列（键 / 源码 / 封装）。
 另含键名归属校验：价格笼子只读 ``tq_trade.price_cage_ratios``，任一侧写出
 ``live.price_cage_*`` 之类挂错位置的键即失败（该键不会生效，属于静默失效）。
@@ -56,6 +58,14 @@ MUST_BE_EMPTY: Tuple[str, ...] = (
     "goldminer.account_id",
     "tdx_path",
     "ths_ui.client_exe_path",
+)
+
+#: 发布口径固定为代码默认值的键（运行时热切换键）。
+#: config.yaml 里的值可能是操作员为「对比数据」临时切的（2026-12-07 14:26
+#: entry_profile strict→loose，审计 operator=yzq），不能作为发布口径随包；
+#: 模板必须等于 ``_defaults()`` 的默认值，但仍校验模板取值合法。
+RELEASE_DEFAULT_ONLY: Tuple[str, ...] = (
+    "chan.entry_profile",
 )
 
 #: 参与比对的短枚举（值短、语义敏感；时间/URL/路径/列表不在此列）。
@@ -152,8 +162,22 @@ def check_parity(template_path: Path, source_path: Path = DEFAULT_SOURCE) -> Lis
         compared += 1
 
     skip = set(REQUIRED_OFF) | set(MUST_BE_EMPTY)
+    from core.config import _defaults as _code_defaults
+
+    release_defaults = _flatten(_code_defaults())
     for path in sorted(set(src) | set(tmpl)):
         if path in skip:
+            continue
+        if path in RELEASE_DEFAULT_ONLY:
+            expected = release_defaults.get(path, _MISSING)
+            b = tmpl.get(path, _MISSING)
+            compared += 1
+            if b is _MISSING or (expected is not _MISSING and b != expected):
+                problems.append(
+                    "发布口径不符：%s 封装=%r 代码默认=%r（运行时热切换值不作为发布口径）"
+                    % (path,
+                       "缺失" if b is _MISSING else b,
+                       "缺失" if expected is _MISSING else expected))
             continue
         a, b = src.get(path, _MISSING), tmpl.get(path, _MISSING)
         is_bool = isinstance(a, bool) or isinstance(b, bool)
