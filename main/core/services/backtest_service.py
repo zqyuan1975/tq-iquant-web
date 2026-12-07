@@ -2079,16 +2079,59 @@ def recompute_validation(db: Session, record_id: int) -> Optional[dict]:
             "overall_pass": (json.loads(wf.summary_json or "{}")
                              .get("overall_pass")),
         }
-    payload = {
+    payload: dict = {}
+    try:
+        loaded = json.loads(rec.validation_json) if rec.validation_json else None
+    except (TypeError, ValueError):
+        loaded = None
+    if isinstance(loaded, dict):
+        payload = dict(loaded)
+    payload.update({
         "capacity": capacity,
         "capacity_metrics": capacity_profile,
         "crisis": crisis,
         "oos": oos,
-    }
+    })
+    # P2/P3 诊断块不在本次重算范围：已有冻结结果原样保留；老记录
+    # （validation=null 或早期版本）缺块时用落库决策/成交重建，避免重算把
+    # signal_funnel / execution_audit 抹掉（2026-12-07 修复）。
+    need_funnel = not isinstance(payload.get("signal_funnel"), dict)
+    need_audit = not isinstance(payload.get("execution_audit"), dict)
+    if need_funnel or need_audit:
+        decisions = (
+            db.query(BacktestDecisionEvent)
+            .filter_by(backtest_record_id=record_id)
+            .order_by(BacktestDecisionEvent.bar_time, BacktestDecisionEvent.id)
+            .all()
+        )
+        trades = (
+            db.query(BacktestTrade)
+            .filter_by(backtest_record_id=record_id)
+            .order_by(BacktestTrade.bar_time, BacktestTrade.id)
+            .all()
+        )
+        decision_payload = [_serialize_decision(d) for d in decisions]
+        trade_payload = [_serialize_trade(t) for t in trades]
+        if need_funnel:
+            payload["signal_funnel"] = build_signal_funnel(
+                decision_payload, trade_payload)
+        if need_audit:
+            # 与详情页同口径：老记录 prev_close 不可得 → 跳空样本 0。
+            buy_orders = sum(
+                1 for t in trade_payload
+                if str(t.get("trade_type")).upper() == "BUY")
+            amount_cap_hits = sum(
+                1 for d in decision_payload
+                if d.get("gate") == "order_amount_cap")
+            payload["execution_audit"] = build_execution_audit(
+                decision_payload, trade_payload,
+                {"buy_orders": buy_orders, "amount_cap_hits": amount_cap_hits}, {})
     rec.validation_json = json.dumps(payload, ensure_ascii=False, default=str)
     db.commit()
     return {"status": "ok", "capacity": capacity, "capacity_metrics": capacity_profile,
-            "crisis": crisis, "oos": oos}
+            "crisis": crisis, "oos": oos,
+            "signal_funnel": payload.get("signal_funnel"),
+            "execution_audit": payload.get("execution_audit")}
 
 
 # ---------------------------------------------------------------------------

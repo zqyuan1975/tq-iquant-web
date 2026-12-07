@@ -2869,6 +2869,69 @@ def test_recompute_validation_rebuilds_all_blocks(db_session):
     assert payload["oos"] is None
 
 
+def test_recompute_validation_preserves_p2_p3_blocks(db_session):
+    """重算只更新 capacity/crisis/oos，不得抹掉 signal_funnel / execution_audit。"""
+    rec, ps = _seed_record(db_session)
+    rec.validation_json = json.dumps({
+        "capacity": ["旧告警"],
+        "capacity_metrics": {"old": True},
+        "crisis": [],
+        "oos": None,
+        "signal_funnel": {"version": "signal_funnel_v2", "scope": "all_open_bars",
+                          "candidates": 3, "allocated": 2},
+        "execution_audit": {"version": "execution_audit_v2", "buy_orders": 4},
+        "keep_me": {"x": 1},
+    }, ensure_ascii=False)
+    for d, tv, mv, bv in (
+        (date(2024, 1, 2), 1_000_000, 500_000, 3400),
+        (date(2024, 1, 31), 950_000, 475_000, 3200),
+        (date(2024, 2, 8), 920_000, 460_000, 3150),
+        (date(2024, 2, 29), 2_500_000, 1_250_000, 3300),
+    ):
+        db_session.add(BacktestDailySnapshot(
+            backtest_record_id=rec.id, target_type="portfolio", target_id=ps.id,
+            snap_date=d, total_value=Decimal(str(tv)), cash=Decimal(str(tv - mv)),
+            market_value=Decimal(str(mv)), benchmark_value=Decimal(str(bv)),
+        ))
+    db_session.commit()
+
+    out = svc.recompute_validation(db_session, rec.id)
+    assert out["status"] == "ok"
+    payload = json.loads(rec.validation_json)
+    assert payload["signal_funnel"]["candidates"] == 3
+    assert payload["execution_audit"]["buy_orders"] == 4
+    assert payload["keep_me"] == {"x": 1}
+    # capacity/crisis/oos 仍按本次重算覆盖
+    assert payload["capacity_metrics"] != {"old": True}
+    assert not any("旧告警" in w for w in payload["capacity"])
+    assert out["signal_funnel"]["candidates"] == 3
+    assert out["execution_audit"]["buy_orders"] == 4
+
+
+def test_recompute_validation_rebuilds_missing_diagnostics(db_session):
+    """老记录 validation=null：重算后仍要补齐 signal_funnel / execution_audit。"""
+    rec, ps = _seed_record(db_session)
+    rec.validation_json = None
+    for d, tv, mv, bv in (
+        (date(2024, 1, 2), 1_000_000, 500_000, 3400),
+        (date(2024, 1, 31), 950_000, 475_000, 3200),
+    ):
+        db_session.add(BacktestDailySnapshot(
+            backtest_record_id=rec.id, target_type="portfolio", target_id=ps.id,
+            snap_date=d, total_value=Decimal(str(tv)), cash=Decimal(str(tv - mv)),
+            market_value=Decimal(str(mv)), benchmark_value=Decimal(str(bv)),
+        ))
+    db_session.commit()
+
+    out = svc.recompute_validation(db_session, rec.id)
+    assert out["status"] == "ok"
+    payload = json.loads(rec.validation_json)
+    assert payload["signal_funnel"]["version"] == "signal_funnel_v2"
+    assert payload["execution_audit"]["version"] == "execution_audit_v2"
+    assert out["signal_funnel"]["version"] == "signal_funnel_v2"
+    assert out["execution_audit"]["version"] == "execution_audit_v2"
+
+
 def test_recompute_validation_missing_record_returns_none(db_session):
     assert svc.recompute_validation(db_session, 9999) is None
 
