@@ -7,6 +7,7 @@ import {
   deleteBacktestRecord, recomputeCrisisAlpha, recomputeMarketRegime,
   cancelBacktestRecord,
   recomputeRobustness, recomputePersistenceAnalysis, getStockPools, compareBacktestPools,
+  recomputeValidation,
   compareBacktestRecords,
   replaySignals,
   sendUserBlock,
@@ -433,6 +434,9 @@ const recomputing = ref(false)
 const recomputeMsg = ref('')
 const recomputeWarn = ref(false)
 const recomputeMsgClass = computed(() => (recomputeWarn.value ? 'ca-msg ca-warn' : 'ca-msg'))
+const valRecomputing = ref(false)
+const valMsg = ref('')
+const valWarn = ref(false)
 
 function crisisColors(): Record<string, string> {
   return {
@@ -838,6 +842,27 @@ async function recomputeCa() {
     recomputeMsg.value = `重新计算失败：${errMsg(e)}`
   } finally {
     recomputing.value = false
+  }
+}
+
+async function onRecomputeValidation() {
+  const id = currentRecord.value?.id
+  if (!id || valRecomputing.value) return
+  valRecomputing.value = true
+  valMsg.value = ''
+  valWarn.value = false
+  try {
+    const res = await recomputeValidation(id)
+    valWarn.value = res.status !== 'ok'
+    valMsg.value = res.status === 'ok'
+      ? '验证结论已重算'
+      : `重算未完成：${res.error || res.status}`
+    detail.value = await getBacktestDetail(id, acceptanceProfile.value)
+  } catch (e) {
+    valWarn.value = true
+    valMsg.value = `重算失败：${errMsg(e)}`
+  } finally {
+    valRecomputing.value = false
   }
 }
 
@@ -6156,14 +6181,19 @@ watch(theme, () => {
     </div>
 
     <!-- 验证结论：容量健康 + 危机防御 + 样本外引用（自动流程化） -->
-    <div v-if="validation" class="card" style="margin-top:12px;padding:14px">
+    <div class="card" style="margin-top:12px;padding:14px">
       <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">
         <span style="font-weight:600;font-size:14px">🧪 验证结论</span>
         <span style="font-size:12px;color:var(--ink-soft)">
           判断与建议 · 容量数值统一在「成本与容量 → 规模约束」
         </span>
+        <button class="btn btn-sm" style="margin-left:auto" :disabled="valRecomputing"
+                @click="onRecomputeValidation">
+          {{ valRecomputing ? '重算中…' : '重算验证结论' }}
+        </button>
+        <span v-if="valMsg" class="ca-msg" :class="{ 'ca-warn': valWarn }">{{ valMsg }}</span>
       </div>
-      <div class="metric-grid">
+      <div v-if="validation" class="metric-grid">
         <!-- 容量健康：只保留判断/建议 + 交叉引用 -->
         <div class="metric-card metric-card--wide" v-if="capacityVerdict">
           <span class="metric-kicker">容量健康</span>
@@ -6256,6 +6286,9 @@ watch(theme, () => {
           <p v-else class="metric-conclusion">回测区间未覆盖任何固定危机窗口。</p>
         </div>
       </div>
+      <p v-else class="metric-conclusion" style="color:var(--ink-soft)">
+        该记录暂无验证结论，可点击「重算验证结论」按落库快照重建（容量 / 危机 / 样本外）。
+      </p>
     </div>
 
     <!-- 采纳验收 -->

@@ -2329,6 +2329,22 @@ export async function recomputeRobustness(id: number) {
   return res.data.data
 }
 
+export interface ValidationRecomputeResult {
+  status: string
+  error?: string | null
+  capacity: string[]
+  capacity_metrics: Record<string, unknown>
+  crisis: Array<Record<string, unknown>>
+  oos: Record<string, unknown> | null
+}
+
+// 离线重算验证结论（容量/危机/样本外），保留 signal_funnel / execution_audit
+export async function recomputeValidation(id: number) {
+  const res = await api.post<ApiResponse<ValidationRecomputeResult>>(
+    `/backtest/records/${id}/validation/recompute`)
+  return res.data.data
+}
+
 export interface PoolCompareRequest {
   portfolio_strategy_id: number
   pool_ids: number[]
