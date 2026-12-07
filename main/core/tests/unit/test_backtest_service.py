@@ -980,6 +980,8 @@ def test_run_multi_backtest_shares_post_analyses_chain():
 
     src = inspect.getsource(svc.run_multi_backtest)
     assert "compute_post_backtest_analyses" in src
+    # P2/P3 成员聚合也必须随 validation_json 冻结，不能只靠旧记录 fallback。
+    assert "build_validation_verdict" in src
 
 
 # ---------------------------------------------------------------------------
@@ -2209,6 +2211,8 @@ _SNAPSHOT_KEYS = {
     "slippage_caliber", "slippage_caliber_source",
     # 回测/实盘桥复权口径冻结（J3，21c011d）：始终写块，含版本与 aligned_with_live
     "price_caliber",
+    # 名额分配口径（P0，2026-12-07）：mode+seed+版本，旧记录缺键=旧口径
+    "open_rank",
 }
 
 _NO_TRADES_RESULT = {
@@ -2716,7 +2720,7 @@ def test_recompute_validation_crisis_failed_without_snapshots(db_session):
 
 
 def test_build_validation_verdict_includes_all_blocks():
-    """验证结论聚合三块：capacity + crisis + oos。"""
+    """验证结论聚合容量、危机、样本外及 P2/P3 诊断块。"""
     from core.models import WalkForwardRun as _WF
     db = next(iter([])) if False else None
     # 用无 db 调用（oos=None），crisis 用 2018 快照
@@ -2728,7 +2732,10 @@ def test_build_validation_verdict_includes_all_blocks():
     }
     ps = SimpleNamespace(position_sizing="dynamic", equity_cap=None, id=1)
     v = svc.build_validation_verdict(result, _mock_klines(), ps, None)
-    assert set(v) == {"capacity", "crisis", "oos", "capacity_metrics"}
+    assert set(v) == {
+        "capacity", "crisis", "oos", "capacity_metrics",
+        "signal_funnel", "execution_audit",
+    }
     assert isinstance(v["capacity"], list)
     # K7：结构化容量画像与文案同源，随验证结论一并返回/落库
     assert set(v["capacity_metrics"]) == {"adv", "concentration", "exposure", "advice"}
@@ -3955,6 +3962,252 @@ def test_cost_capacity_mixed_records_exclude_missing_ref():
     # 只算有参考价的那笔：+1% = 100bps，未被无参考价样本稀释
     assert sl["realized_slippage_bps"] == pytest.approx(100.0)
 
+
+def test_capital_caliber_caps_denominator_after_nav_reaches_capacity():
+    """P1：有效名额取双闸严格值；封顶后按固定 C 计算日收益与回撤。"""
+    days = [date(2025, 1, 2), date(2025, 1, 3), date(2025, 1, 6),
+            date(2025, 1, 7), date(2025, 1, 8)]
+    values = [8_000_000, 10_000_000, 14_000_000, 7_000_000, 16_000_000]
+    snaps = [SimpleNamespace(snap_date=d, total_value=v, market_value=v / 2)
+             for d, v in zip(days, values)]
+    params = {"max_holdings": 30,
+              "strategies": [{"max_positions": 20, "max_order_amount": 600000}]}
+    out = svc.build_capital_caliber(snaps, [], params)
+    assert out["portfolio_max_holdings"] == 30
+    assert out["max_holdings"] == 20
+    assert out["capacity"] == 12_000_000
+    assert out["seg_start"] == "2025-01-06"
+    assert [p["capacity_nav"] for p in out["series"]] == [
+        8_000_000, 10_000_000, 12_000_000, 5_000_000, 14_000_000]
+    # NAV 从 14M 回撤到 7M = 50%；固定 12M 的峰谷差 7M = 58.33%。
+    assert out["nav"]["max_drawdown"] == pytest.approx(0.5, abs=1e-4)
+    assert out["capacity_metrics"]["max_drawdown"] == pytest.approx(
+        7 / 12, abs=1e-4)
+    # 封顶段日收益 = -7/12、+9/12；年化是算术日均×243，不是 CAGR。
+    assert out["capacity_metrics"]["annual_return"] == pytest.approx(20.25)
+    assert out["capacity_metrics"]["total_return"] == pytest.approx(2 / 12, abs=1e-6)
+    assert out["capacity_metrics"]["absolute_pnl"] == 2_000_000
+    assert out["yearly"][0]["capacity_pnl"] == 2_000_000
+    assert out["yearly"][0]["capacity_return"] == pytest.approx(2 / 12)
+
+
+def test_signal_funnel_aggregates_competition_and_keeps_counterfactuals():
+    decisions = [
+        {"gate": "open_slot_allocation", "requested_qty": 6, "final_qty": 4},
+        {"gate": "open_slot_allocation", "requested_qty": 3, "final_qty": 1},
+        {"gate": "max_holdings", "action": "block"},
+        {"gate": "max_positions_full", "action": "block"},
+        {"gate": "open_qty_too_small", "action": "block"},
+    ]
+    trades = [SimpleNamespace(trade_type="BUY", signal_type="OPEN")] * 4
+    cf = {"overall": {"5": {"n": 2, "mean": 0.03}}}
+    out = svc.build_signal_funnel(decisions, trades, cf)
+    assert out["candidates"] == 9
+    assert out["allocated"] == 5
+    assert out["slot_rejected"] == 2
+    assert out["open_fills"] == 4
+    assert out["allocation_rate"] == pytest.approx(5 / 9)
+    assert out["fill_rate"] == pytest.approx(0.8)
+    assert out["counterfactuals"] is cf
+    assert out["blocked_by_gate"][0]["count"] == 1
+
+
+def test_fixed_capital_drawdown_uses_capacity_after_equity_grows():
+    """E 从 12M 增至 18M 后跌回 12M：固定本金回撤 50%，不是 6/18。"""
+    days = [date(2025, 1, 2), date(2025, 1, 3), date(2025, 1, 6)]
+    snaps = [SimpleNamespace(snap_date=d, total_value=v, market_value=0)
+             for d, v in zip(days, [14_000_000, 20_000_000, 14_000_000])]
+    params = {"max_holdings": 20,
+              "strategies": [{"max_positions": 20, "max_order_amount": 600000}]}
+    out = svc.build_capital_caliber(snaps, [], params)
+    assert [p["capacity_nav"] for p in out["series"]] == [
+        12_000_000, 18_000_000, 12_000_000]
+    assert out["capacity_metrics"]["max_drawdown"] == pytest.approx(0.5)
+    assert out["yearly"][0]["capacity_max_drawdown"] == pytest.approx(0.5)
+
+
+def test_capital_caliber_requires_frozen_position_and_amount_caps():
+    snap = SimpleNamespace(snap_date=date(2025, 1, 2), total_value=1,
+                           market_value=0)
+    assert svc.build_capital_caliber([snap, snap], [], {}) is None
+    assert svc.build_capital_caliber(
+        [snap, snap], [], {"max_holdings": 20, "strategies": []}) is None
+
+
+def test_capital_caliber_multi_strategy_capacity_sums_per_strategy_caps():
+    """多策略容量 = Σ(仓位上限×该策略单仓上限)，不是「名额×最小单仓」。
+
+    A 10 仓×60 万 + B 10 仓×30 万：真实可部署 900 万；旧口径给 600 万，
+    会把容量年化虚高 50%。
+    """
+    days = [date(2025, 1, 2), date(2025, 1, 3), date(2025, 1, 6)]
+    snaps = [SimpleNamespace(snap_date=d, total_value=v, market_value=0)
+             for d, v in zip(days, [10_000_000, 12_000_000, 13_000_000])]
+    params = {"max_holdings": 30, "strategies": [
+        {"max_positions": 10, "max_order_amount": 600_000},
+        {"max_positions": 10, "max_order_amount": 300_000},
+    ]}
+    out = svc.build_capital_caliber(snaps, [], params)
+    assert out["max_holdings"] == 20
+    assert out["strategy_capacity"] == 9_000_000
+    assert out["capacity"] == 9_000_000
+    assert "策略级可部署" in out["capacity_note"]
+
+    # 组合名额上限小于策略合计时，用「名额 × 最大单仓」封顶
+    params["max_holdings"] = 10
+    out2 = svc.build_capital_caliber(snaps, [], params)
+    assert out2["capacity"] == 6_000_000
+
+
+def test_capital_caliber_nav_column_uses_same_window_as_capacity():
+    """净值口径必须取切换日之后：全期与同区间的年化差距不能被抹平。"""
+    days = [date(2024, 1, 2), date(2024, 1, 3),
+            date(2025, 1, 2), date(2025, 1, 3), date(2025, 1, 6)]
+    values = [1_000_000, 2_000_000, 12_000_000, 13_000_000, 24_000_000]
+    snaps = [SimpleNamespace(snap_date=d, total_value=v, market_value=0)
+             for d, v in zip(days, values)]
+    params = {"max_holdings": 20,
+              "strategies": [{"max_positions": 20, "max_order_amount": 600_000}]}
+    out = svc.build_capital_caliber(snaps, [], params)
+    assert out["seg_start"] == "2025-01-02"
+    # 全期：100 万 → 2400 万 = +2300%
+    assert out["nav_full"]["total_return"] == pytest.approx(23.0, abs=1e-6)
+    # 同区间：1200 万 → 2400 万 = +100%
+    assert out["nav"]["total_return"] == pytest.approx(1.0, abs=1e-6)
+    assert out["nav_scope"] == "since_seg_start"
+    assert out["version"] == "capital_caliber_v3"
+
+
+def test_capital_caliber_yearly_utilization_null_before_cap_active():
+    """封顶前不计算容量利用率：此前资金随净值缩放，除以固定容量是伪低值。"""
+    days = [date(2024, 12, 30), date(2024, 12, 31),
+            date(2025, 1, 2), date(2025, 1, 3)]
+    values = [1_000_000, 1_100_000, 12_000_000, 12_500_000]
+    snaps = [SimpleNamespace(snap_date=d, total_value=v, market_value=v / 4)
+             for d, v in zip(days, values)]
+    params = {"max_holdings": 20,
+              "strategies": [{"max_positions": 20, "max_order_amount": 600_000}]}
+    out = svc.build_capital_caliber(snaps, [], params)
+    by_year = {row["year"]: row for row in out["yearly"]}
+    assert by_year[2024]["avg_capacity_utilization"] is None
+    assert by_year[2024]["capacity_return"] is None
+    assert by_year[2025]["avg_capacity_utilization"] is not None
+    # 2025 不是跨切换日的年份（切换日就是 2025-01-02），不标部分
+    assert by_year[2025]["capacity_partial"] is False
+
+
+def test_signal_funnel_counts_single_candidate_bars_so_fill_rate_stays_below_one():
+    """单候选 bar 也落事件后，allocated 与 open_fills 同口径，比率不再 >100%。"""
+    decisions = [
+        {"gate": "open_slot_allocation", "requested_qty": 6, "final_qty": 4,
+         "param_name": "open_rank_mode"},
+        {"gate": "open_slot_allocation", "requested_qty": 3, "final_qty": 1,
+         "param_name": "open_rank_mode"},
+        {"gate": "open_slot_allocation", "requested_qty": 1, "final_qty": 1,
+         "param_name": "open_rank_mode"},
+    ]
+    trades = [SimpleNamespace(trade_type="BUY", signal_type="OPEN")] * 4
+    out = svc.build_signal_funnel(decisions, trades, None)
+    assert out["scope"] == "all_open_bars"
+    assert out["candidates"] == 10
+    assert out["allocated"] == 6
+    assert out["open_fills"] == 4
+    assert out["fill_rate"] == pytest.approx(4 / 6)
+    assert out["fill_rate_scope_mismatch"] is False
+    assert out["version"] == "signal_funnel_v2"
+
+
+def test_execution_audit_does_not_count_price_limit_allow_as_defer():
+    from core.engine.backtest_engine import build_execution_audit
+    decisions = [
+        {"gate": "price_limit", "action": "allow"},
+        {"gate": "price_limit", "action": "defer"},
+        {"gate": "no_market_data", "action": "defer"},
+    ]
+    out = build_execution_audit(decisions, [], {"buy_orders": 2}, {})
+    assert out["price_limit_defer"] == 1
+    assert out["price_limit_allow"] == 1
+    assert out["defer_events"] == 2
+    assert out["version"] == "execution_audit_v2"
+
+def test_drawdown_episode_has_recovery_and_fifo_realized_attribution():
+    days = [datetime(2025, 1, i) for i in (2, 3, 6, 7)]
+    snaps = [SimpleNamespace(snap_date=d.date(), total_value=v)
+             for d, v in zip(days, [100, 120, 90, 120])]
+    trades = [
+        SimpleNamespace(bar_time=days[0], stock_code="600000.SH", strategy_id=1,
+                        trade_type="BUY", quantity=100, amount=10000,
+                        commission=0, stamp_duty=0, transfer_fee=0),
+        SimpleNamespace(bar_time=days[2], stock_code="600000.SH", strategy_id=1,
+                        trade_type="SELL", quantity=100, amount=9000,
+                        commission=0, stamp_duty=0, transfer_fee=0),
+    ]
+    out = svc.build_drawdown_episodes(snaps, trades)
+    assert len(out) == 1
+    assert out[0]["depth"] == pytest.approx(0.25)
+    assert out[0]["recovery_date"] == "2025-01-07"
+    assert out[0]["contributors"][0]["key"] == "600000.SH"
+    assert out[0]["contributors"][0]["realized_pnl"] == -1000
+    assert out[0]["attribution_basis"] == "trade_fifo_realized_only"
+    assert out[0]["attribution_applicable"] is True
+
+
+def test_drawdown_episode_marks_attribution_not_applicable_without_sells():
+    """2~3 天的急跌回撤里没有卖出成交，不给 −26 元的伪贡献。"""
+    days = [date(2025, 1, 2), date(2025, 1, 3), date(2025, 1, 6)]
+    snaps = [SimpleNamespace(snap_date=d, total_value=v)
+             for d, v in zip(days, [10_000_000, 9_500_000, 10_100_000])]
+    trades = [SimpleNamespace(bar_time=datetime(2024, 12, 20),
+                              stock_code="600000.SH", strategy_id=1,
+                              trade_type="BUY", quantity=100, amount=10000,
+                              commission=0, stamp_duty=0, transfer_fee=0)]
+    out = svc.build_drawdown_episodes(snaps, trades)
+    assert len(out) == 1
+    assert out[0]["attribution_applicable"] is False
+    assert out[0]["sell_count"] == 0
+    assert out[0]["contributors"] == []
+    assert out[0]["strategy_contributors"] == []
+
+
+def test_reconciliation_passes_and_flags_nav_identity_error():
+    days = [date(2025, 1, 2), date(2025, 1, 3)]
+    snaps = [
+        SimpleNamespace(snap_date=days[0], total_value=10000, cash=9000,
+                        market_value=1000, daily_return=None, cumulative_return=0),
+        SimpleNamespace(snap_date=days[1], total_value=10100, cash=9000,
+                        market_value=1100, daily_return=0.01, cumulative_return=0.01),
+    ]
+    trades = [SimpleNamespace(
+        bar_time=datetime(2025, 1, 2), trade_type="BUY", quantity=100,
+        price=10, amount=1000, commission=0, stamp_duty=0, transfer_fee=0)]
+    params = {"initial_capital": 10000, "corporate_actions": {"enabled": False}}
+    evaluations = {"total_return": 0.01, "max_drawdown": 0}
+    out = svc.build_reconciliation(snaps, trades, params, evaluations)
+    assert out["status"] == "ok"
+    assert all(c["passed"] is not False for c in out["checks"])
+    snaps[1].total_value = 10101
+    bad = svc.build_reconciliation(snaps, trades, params, evaluations)
+    assert bad["status"] == "error"
+    assert next(c for c in bad["checks"] if c["key"] == "nav_identity")["passed"] is False
+
+
+def test_reconciliation_trade_amount_allows_price_storage_rounding():
+    """Numeric(10,3) 价格与未舍入成交额之间的末位差异不是错账。"""
+    days = [date(2025, 1, 2), date(2025, 1, 3)]
+    snaps = [SimpleNamespace(snap_date=d, total_value=1000000, cash=1000000,
+                             market_value=0, daily_return=None, cumulative_return=0)
+             for d in days]
+    trade = SimpleNamespace(
+        bar_time=datetime(2025, 1, 2), trade_type="BUY", quantity=257500,
+        price=Decimal("2.336"), amount=Decimal("601641.11"),
+        commission=0, stamp_duty=0, transfer_fee=0)
+    out = svc.build_reconciliation(snaps, [trade], {"initial_capital": 1000000})
+    check = next(c for c in out["checks"] if c["key"] == "trade_amount")
+    assert check["max_error"] == pytest.approx(121.11)
+    assert check["passed"] is True
+    trade.amount = Decimal("601741.11")
+    bad = svc.build_reconciliation(snaps, [trade], {"initial_capital": 1000000})
+    assert next(c for c in bad["checks"] if c["key"] == "trade_amount")["passed"] is False
 
 
 # ---------------------------------------------------------------------------

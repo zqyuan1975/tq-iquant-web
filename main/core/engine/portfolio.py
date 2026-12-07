@@ -2,6 +2,7 @@ from typing import Callable, List, Dict, Optional, Set
 from decimal import Decimal
 from datetime import date, datetime, time
 from contextlib import nullcontext
+import hashlib
 import logging
 
 from .account import Account
@@ -38,6 +39,17 @@ _FULL_CLOSE_TYPES = {
 # 日线及以上周期：日线 bar 的 bar_time 为当日 00:00，close 在收盘后才确认。
 # 此类 bar 触发的信号订单须延迟到 t.date() > signal_bar_date 的下一交易日成交，避免未来函数。
 _DAILY_PERIODS: set = {"1d", "1w", "1mon"}
+
+# 开仓名额分配口径（P0，2026-12-07；见 ``_allocate_open_slots``）：
+#   code_order = 保持信号到达顺序（= 池内代码升序，默认，旧行为可复现）
+#   random     = 固定种子哈希打散（可复现的随机对照臂）
+#   industry   = 行业领先天数↓ → 行业强度↓ → 个股信号持续天数↓ → 信号时间↑ → 代码↑
+OPEN_RANK_CODE = "code_order"
+OPEN_RANK_RANDOM = "random"
+OPEN_RANK_INDUSTRY = "industry"
+OPEN_RANK_MODES = (OPEN_RANK_CODE, OPEN_RANK_RANDOM, OPEN_RANK_INDUSTRY)
+#: random 档默认种子（固定值 → 同池同信号每次得到同一组股票，可复现对照）
+DEFAULT_OPEN_RANK_SEED = 20261207
 
 
 def _signal_bar_date_for(period: str, bar: BarEvent) -> Optional[date]:
@@ -190,6 +202,14 @@ class Portfolio:
         self.current_industry_gate = None
         self.industry_gate_mode: str = "off"   # off | industry_relief | industry_strict
         self.industry_rank_enabled: bool = False
+        # 开仓名额分配口径（P0，2026-12-07）：code_order=保持到达顺序（默认，
+        # 旧行为可复现）；random=固定种子打散（对照臂）；industry=按行业强弱排序。
+        # 与 industry_rank_enabled 解耦：后者现在只控制「同行业持仓上限」。
+        self.open_rank_mode: str = OPEN_RANK_CODE
+        self.open_rank_seed: int = DEFAULT_OPEN_RANK_SEED
+        # 名额分配事件是否逐 bar 记录（含单候选）：回测开启（P2 漏斗需要完整分母），
+        # 实盘默认关闭——实盘决策事件要落库，逐 bar 记单候选会灌表。
+        self.record_all_allocations: bool = False
         self.industry_max_per_industry: int = 0  # 0=不限（仅排序开启时生效）
         self.industry_weight_enabled: bool = False
         self.industry_overbought_block: bool = False
@@ -505,6 +525,16 @@ class Portfolio:
         mode = str(cfg.get("industry_gate_mode") or "off").strip().lower()
         self.industry_gate_mode = mode if mode in INDUSTRY_MODES else "off"
         self.industry_rank_enabled = bool(cfg.get("industry_rank_enabled", False))
+        # 名额分配口径（P0，2026-12-07）：缺省 code_order（= 旧行为可复现）；
+        # 非法值一律回落默认，杜绝拼写错误静默变成别的分配口径。
+        _rank_mode = str(cfg.get("open_rank_mode") or OPEN_RANK_CODE).strip().lower()
+        self.open_rank_mode = (
+            _rank_mode if _rank_mode in OPEN_RANK_MODES else OPEN_RANK_CODE)
+        try:
+            self.open_rank_seed = int(
+                cfg.get("open_rank_seed", DEFAULT_OPEN_RANK_SEED))
+        except (TypeError, ValueError):
+            self.open_rank_seed = DEFAULT_OPEN_RANK_SEED
         try:
             self.industry_max_per_industry = max(
                 0, int(cfg.get("industry_max_per_industry", 0) or 0))
@@ -828,11 +858,11 @@ class Portfolio:
         # 终审重算（risk_only）不重复消费熔断处置单：15:05 轮次已消费，重算只补风控
         orders: List[OrderEvent] = (
             [] if risk_only else self._breaker_disposal_orders(bar))
-        # B 跨策略 OPEN 排序（默认关）：仅在开关打开且行业轴可用时收集延迟下单；
-        # 否则 open_sink=None，走原逐策略路径（行为逐位不变）。
-        rank_opens = bool(self.industry_rank_enabled
-                          and self.current_industry_gate is not None)
-        deferred_opens: Optional[list] = [] if rank_opens else None
+        # P0（2026-12-07）：开仓名额分配统一入口。所有策略的 OPEN 先收集，全部
+        # 策略处理完后按 open_rank_mode 统一排序并分配名额；不再依赖
+        # industry_rank_enabled 才收集（该开关现在只控制「同行业持仓上限」）。
+        deferred_opens: list = []
+        processed_ids: set = set()
         for ctx in self.strategies:
             skip_risk = (inflight_risk_sells or {}).get(ctx.strategy_id) or set()
             if period is not None and ctx.period != period:
@@ -851,6 +881,8 @@ class Portfolio:
                 open_sink=deferred_opens, include_signals=not risk_only,
                 include_risks=not skip_external_risk)
             orders.extend(strat_orders)
+            if not risk_only:
+                processed_ids.add(ctx.strategy_id)
             # follow_master 状态镜像：slave 处理完自身信号后，对"master 已不再持有"的
             # 持仓股全平（本 bar 已自行卖出的股票去重）。以 master 的已成交持仓为准，
             # 故重启安全、跨周期闭环、REDUCE 不触发（master 仍持仓）。
@@ -863,13 +895,14 @@ class Portfolio:
                     if o.trade_type == TradeType.SELL
                 }
                 orders.extend(self._follow_master_state(ctx, bar, already_sold))
-        # B 跨策略排序：全部策略收集完成后统一排序下单（行业领先天数 → 强度 →
-        # 个股信号持续天数 → 信号时间），再交给原有 max_holdings/max_positions 闸门
-        # 截断。关闭时 deferred_opens=None，本段不执行。
+        # P0：全部策略收集完成后统一排序 + 分配名额（max_holdings/max_positions/
+        # 数量/额度闸门仍在 _signal_to_order 内逐条生效，失败不占位、自动回补）。
         if deferred_opens:
-            orders.extend(self._execute_ranked_opens(deferred_opens, bar, inflight))
-        if rank_opens:
-            self._prune_open_signals()
+            orders.extend(self._allocate_open_slots(deferred_opens, bar, inflight))
+        # 信号持续天数轴每 bar 滚动：本 bar 未再出现的 OPEN 记录即失效
+        # （只清理本 bar 实际处理过的策略：实盘按 period 过滤时，未处理的策略
+        #  信号天数不得被清零）
+        self._prune_open_signals(processed_ids)
         # 主从同 bar 时序守卫：slave 的 OPEN 门禁查的是 master 的"已成交"持仓
         # （_has_position），当 master 在本 bar 也决定清仓某股时（其 SELL 尚未成交，
         # 门禁误判 master 仍持有）→ slave 会买入 master 正卖出的同一只股票，违背
@@ -1021,10 +1054,16 @@ class Portfolio:
         first = self._open_signal_first_seen.get((strategy_id, code))
         return max(0, (day - first).days) if first is not None else 0
 
-    def _prune_open_signals(self) -> None:
-        """清理本 bar 未再出现的信号持续天数，避免旧记录把天数虚高。"""
+    def _prune_open_signals(self, strategy_ids: Optional[set] = None) -> None:
+        """清理本 bar 未再出现的信号持续天数，避免旧记录把天数虚高。
+
+        ``strategy_ids``：本 bar 实际处理过的策略集合（实盘按 period 过滤时，
+        未处理的策略不许被清空——否则日线策略的信号天数会被每根 1m bar 重置为 0）。
+        None=全部（回测/旧调用）。
+        """
         stale = [k for k in self._open_signal_first_seen
-                 if k not in self._open_signal_seen]
+                 if (strategy_ids is None or k[0] in strategy_ids)
+                 and k not in self._open_signal_seen]
         for key in stale:
             self._open_signal_first_seen.pop(key, None)
         self._open_signal_seen.clear()
@@ -1045,50 +1084,145 @@ class Portfolio:
                 counts[industry] = counts.get(industry, 0) + 1
         return counts
 
-    def _execute_ranked_opens(self, candidates: list, bar: BarEvent,
-                              inflight: Dict[int, set]) -> List[OrderEvent]:
-        """B：跨策略 OPEN 统一排序后下单（仅 industry_rank_enabled 且行业轴可用时）。
+    def _portfolio_held_codes(self) -> set:
+        """组合口径已持仓代码（跨策略按代码去重，主从同票只计一次）。"""
+        return {
+            code for c in self.strategies
+            for code, pos in self._iter_positions(c) if pos.quantity > 0
+        }
 
-        排序键：行业领先天数↓ → 行业强度↓ → 个股信号持续天数↓ → 信号时间↑。
-        同行业持仓上限（含已有持仓与在途）在此处按排序结果逐个占用额度；
-        原 max_holdings/max_positions 闸门仍在 ``_signal_to_order`` 内生效。
+    def _open_rank_key(self, ctx: StrategyContext, sig: SignalEvent,
+                       bar: BarEvent, day: date, ind, mode: str):
+        """名额分配排序键。
+
+        - code_order：保持信号到达顺序（= 池内代码升序，旧行为）；
+        - random    ：固定种子哈希打散（可复现的「随机」对照臂，无前视）；
+        - industry  ：行业领先天数↓ → 行业强度↓ → 个股信号持续天数↓ →
+                      信号时间↑ → 代码↑（最后两级保证全序、结果确定）。
         """
-        ind = self.current_industry_gate
-        day = bar.bar_time.date()
-        cap = int(self.industry_max_per_industry or 0)
-        counts = self._industry_exposure(ind, inflight) if cap > 0 else {}
-
-        def _key(item):
-            ctx, sig = item
+        if mode == OPEN_RANK_CODE:
+            return 0
+        if mode == OPEN_RANK_RANDOM:
+            seed = self.open_rank_seed
+            raw = ("%s:%s" % (seed, sig.stock_code)).encode("utf-8")
+            return hashlib.sha256(raw).hexdigest()
+        lead, strength = 0, 0.0
+        if ind is not None:
             try:
                 lead = ind.bull_dur_for_stock(sig.stock_code, day)
                 strength = ind.strength_for_stock(sig.stock_code, day)
             except Exception:  # noqa: BLE001
                 lead, strength = 0, 0.0
+        age = self._open_signal_age(ctx.strategy_id, sig.stock_code, day)
+        return (-lead, -strength, -age,
+                getattr(sig, "bar_time", bar.bar_time), sig.stock_code)
+
+    def _rec_open_slots(self, ordered: list, bar: BarEvent, allocated: int,
+                        capacity: Optional[int], ind, day: date,
+                        taken: Optional[list] = None,
+                        rank_of: Optional[dict] = None) -> None:
+        """名额分配汇总事件（每 bar 至多一条）。
+
+        携带 rank/candidates/slot_capacity/allocated 四要素：actual_value=已分配数，
+        param_value=组合剩余容量，message 内含候选数、排序前 3 名及其排序键，以及
+        落选者的位次（回答「n 选 k，这只排第 r」）。
+
+        只在「本 bar 至少 1 个候选」时记录（回测）：单候选 bar 也要计入漏斗分母，
+        否则 ``allocated``（只统计竞争 bar）与 ``open_fills``（统计全部成交）跨口径，
+        会算出 >100% 的「名额→成交率」。实盘（``record_all_allocations`` 默认关）
+        仍只在 ≥2 个候选时记录，避免逐 bar 单候选事件灌库。逐 bar 一条而非逐候选。
+        """
+        if not ordered:
+            return
+        if len(ordered) < 2 and not self.record_all_allocations:
+            return
+        top = []
+        for ctx, sig in ordered[:3]:
             age = self._open_signal_age(ctx.strategy_id, sig.stock_code, day)
-            return (-lead, -strength, -age,
-                    getattr(sig, "bar_time", bar.bar_time), sig.stock_code)
+            lead, strength = 0, 0.0
+            if ind is not None:
+                try:
+                    lead = ind.bull_dur_for_stock(sig.stock_code, day)
+                    strength = ind.strength_for_stock(sig.stock_code, day)
+                except Exception:  # noqa: BLE001
+                    lead, strength = 0, 0.0
+            top.append("%s(领先%sd/强度%.0f/信号%sd)"
+                       % (sig.stock_code, lead, strength, age))
+        missed = ""
+        if taken is not None and rank_of:
+            rejected = [("%s#%d" % (sig.stock_code, rank_of.get(id(sig), 0)))
+                        for ctx, sig in ordered
+                        if sig.stock_code not in taken][:6]
+            if rejected:
+                missed = "；落选 " + "、".join(rejected)
+        self.recorder.record(
+            gate="open_slot_allocation", layer="signal_gate", action="allocate",
+            portfolio_id=self.portfolio_id, bar_time=bar.bar_time,
+            param_name="open_rank_mode",
+            param_value=None if capacity is None else float(capacity),
+            actual_value=float(allocated),
+            # 本事件的两个 qty 字段表示「候选数/分配数」（不是股数），供 P2 漏斗
+            # 直接聚合；其他 gate 仍保持股数语义（summarize_decisions 已排除该
+            # gate 的数量汇总，避免污染调参统计表）。
+            requested_qty=len(ordered), final_qty=allocated,
+            message="名额分配[%s]：候选 %d / 组合剩余容量 %s / 实得 %d；排序前 %d：%s%s"
+                    % (self.open_rank_mode, len(ordered),
+                       "不限" if capacity is None else capacity,
+                       allocated, len(top), "、".join(top), missed),
+        )
+
+    def _allocate_open_slots(self, candidates: list, bar: BarEvent,
+                             inflight: Dict[int, set]) -> List[OrderEvent]:
+        """开仓名额分配的**唯一入口**（P0，2026-12-07；普通/行业排序两路径合并）。
+
+        旧实现有两条互不一致的路径：默认按池内代码升序逐条转单（max_holdings
+        只数已成交持仓、不数同 bar 已分配 → 可超开），开启 industry_rank 时另走
+        ``_execute_ranked_opens`` 又自己维护一套持仓集合（与 max_positions 闸口径
+        不一致）。且「名额先于可成交性」：量不足/额度不足的单占位后不回补。
+
+        本入口统一为：先按 open_rank_mode 排序，再逐条交给 ``_signal_to_order``
+        （max_holdings/max_positions/数量/额度闸门都在其内，且只有真正产出订单
+        才登记 inflight）→ 失败不占位、后续候选自动回补名额。
+
+        open_rank_mode：
+        - code_order（默认）：保持到达顺序 = 池内代码升序（旧行为可复现）；
+        - random：固定种子哈希打散（可复现的随机对照臂）；
+        - industry：行业领先天数↓ → 行业强度↓ → 个股信号持续天数↓ → 信号时间↑
+          → 代码↑。行业数据不可用时前三项恒为 0，退化为后两级 —— 确定性，
+          不是随机。
+        同行业持仓上限仍由 ``industry_rank_enabled`` 显式开启（该开关原有语义）。
+        """
+        if not candidates:
+            return []
+        ind = self.current_industry_gate
+        day = bar.bar_time.date()
+        mode = self.open_rank_mode
+        cap = (int(self.industry_max_per_industry or 0)
+               if self.industry_rank_enabled and ind is not None else 0)
+        counts = self._industry_exposure(ind, inflight) if cap > 0 else {}
+
+        if mode == OPEN_RANK_INDUSTRY:
+            ordered = sorted(
+                candidates,
+                key=lambda item: self._open_rank_key(
+                    item[0], item[1], bar, day, ind, mode))
+        else:
+            ordered = sorted(
+                enumerate(candidates),
+                key=lambda pair: (self._open_rank_key(
+                    pair[1][0], pair[1][1], bar, day, ind, mode), pair[0]))
+            ordered = [item for _, item in ordered]
+
+        held_codes = self._portfolio_held_codes()
+        capacity = (max(0, int(self.max_holdings) - len(held_codes))
+                    if self.max_holdings else None)
 
         orders: List[OrderEvent] = []
-        # 组合级名额：已成交持仓 + 本 bar 已排序下单的股票（排序后才截断，
-        # 即「6 选 5」的 5）。轮动换出全平则释放名额。
-        held_codes = {
-            code for c in self.strategies
-            for code, pos in self._iter_positions(c) if pos.quantity > 0
-        }
-        for ctx, sig in sorted(candidates, key=_key):
-            industry = ind.industry_of(sig.stock_code)
-            if (self.max_holdings and len(held_codes) >= self.max_holdings
-                    and sig.stock_code not in held_codes):
-                self._rec(
-                    "max_holdings", "portfolio", "block", ctx, sig, bar,
-                    param_name="max_holdings",
-                    param_value=float(self.max_holdings),
-                    actual_value=float(len(held_codes)),
-                    message="组合持仓数 %d/%d 已达上限，排序后 %s 不开新仓"
-                            % (len(held_codes), self.max_holdings, sig.stock_code),
-                )
-                continue
+        allocated = 0
+        taken: List[str] = []
+        rank_of = {id(sig): idx + 1 for idx, (ctx, sig) in enumerate(ordered)}
+        for ctx, sig in ordered:
+            industry = ind.industry_of(sig.stock_code) if ind is not None else None
             if cap > 0 and industry and counts.get(industry, 0) >= cap:
                 self._rec(
                     "industry_cap", "signal_gate", "block", ctx, sig, bar,
@@ -1101,16 +1235,15 @@ class Portfolio:
                 continue
             new_orders = self._signal_to_order(ctx, sig, bar, inflight, set())
             if not new_orders:
+                # 未产出订单（持仓/名额/数量/额度任一闸拒绝）→ 不占名额，后续候选回补
                 continue
             orders.extend(new_orders)
-            for order in new_orders:
-                if order.trade_type == TradeType.BUY:
-                    held_codes.add(order.stock_code)
-                elif (order.trade_type == TradeType.SELL
-                      and order.signal_type in _FULL_CLOSE_TYPES):
-                    held_codes.discard(order.stock_code)
+            allocated += 1
+            taken.append(sig.stock_code)
             if industry:
                 counts[industry] = counts.get(industry, 0) + 1
+        self._rec_open_slots(ordered, bar, allocated, capacity, ind, day,
+                             taken=taken, rank_of=rank_of)
         return orders
 
     def forced_close_orders(
@@ -1683,20 +1816,26 @@ class Portfolio:
                     )
                     return []
             # 组合级 max_holdings 闸（回测/实盘共用 on_bar，一处接线两端生效）：
-            # 组合当前去重股票数（跨策略按 stock_code 去重，主从同票合并计数）
-            # ≥ max_holdings → 拒绝新开仓。ADD/减仓/清仓类不受影响；
+            # 组合去重股票数（跨策略按 stock_code 去重，主从同票合并计数）+ 本 bar
+            # 已分配/在途 ≥ max_holdings → 拒绝新开仓。ADD/减仓/清仓类不受影响；
             # max_holdings<=0 视为未启用（直接构造 Portfolio 默认不限）。
-            port_codes = {
-                code for c in self.strategies
-                for code, p in self._iter_positions(c) if p.quantity > 0
-            }
-            if self.max_holdings and len(port_codes) >= self.max_holdings:
+            # P0（2026-12-07）修复：旧实现只数已成交持仓，同 bar 齐发的 OPEN 不占位
+            # → 20 只候选 / 上限 10 时可开出 20 只（与 max_positions 闸口径不一致）。
+            port_codes = self._portfolio_held_codes()
+            queued_port: set = set()
+            for pending in (inflight or {}).values():
+                queued_port.update(pending)
+            queued_new = queued_port - port_codes
+            port_occupied = len(port_codes) + len(queued_new)
+            if self.max_holdings and port_occupied >= self.max_holdings:
                 self._rec("max_holdings", "portfolio", "block", ctx, sig, bar,
                           param_name="max_holdings",
                           param_value=float(self.max_holdings),
-                          actual_value=float(len(port_codes)),
-                          message="组合持仓数 %d/%d 已达上限，%s 不开新仓"
-                                  % (len(port_codes), self.max_holdings, sig.stock_code))
+                          actual_value=float(port_occupied),
+                          message="组合名额已满：持仓 %d + 本 bar 已分配/在途 %d = %d"
+                                  " ≥ 上限 %d，%s 不开新仓"
+                                  % (len(port_codes), len(queued_new), port_occupied,
+                                     self.max_holdings, sig.stock_code))
                 return []
             # 在途单计入（max_positions 超开修复，回测 id7 实测根因）：held 只数已成交
             # 持仓，同 bar 齐发的 OPEN / 实盘 submitted 未成交单不占位 → 超开后闸门
@@ -1744,9 +1883,6 @@ class Portfolio:
                                      "未知" if counter is None else "%d 只" % counter,
                                      queued, sig.stock_code))
                 return []
-            # 本 bar 排队登记：同 bar 后续 OPEN 信号按已占用空位计数
-            if inflight is not None:
-                inflight.setdefault(ctx.strategy_id, set()).add(sig.stock_code)
             lot = self._lot(sig.stock_code)
             # C 行业强度作仓位权重（默认关，weight=1 与改动前逐位一致）
             weight = self._industry_open_weight(sig.stock_code, bar)
@@ -1771,6 +1907,10 @@ class Portfolio:
                 ctx, sig, bar, quantity, close, lot)
             if quantity <= 0:
                 return []
+            # 本 bar 排队登记：放到所有闸门之后——只有真正产出订单才占名额，
+            # 量不足/额度不足被拒的候选不占位（P0：名额回补给后续候选）。
+            if inflight is not None:
+                inflight.setdefault(ctx.strategy_id, set()).add(sig.stock_code)
             trade_type = TradeType.BUY
         elif sig.signal_type == SignalType.ADD:
             # ADD：需有持仓，且未超 max_add_count。

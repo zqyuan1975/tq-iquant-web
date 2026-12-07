@@ -791,3 +791,102 @@ def test_decision_drilldown_non_exit_gate_has_no_trade_columns():
     section = html.split("逐笔下钻明细", 1)[1].split("</details>")[0]
     assert "成交时间" in section
     assert "4.271" not in section
+
+
+def test_capital_caliber_report_uses_frozen_detail_values():
+    """P1：双口径指标、年度对照、利用率和持仓图均直接取详情数据。"""
+    detail = _detail()
+    detail["capital_caliber"] = {
+        "max_holdings": 20, "per_order_cap": 600000.0, "capacity": 12000000.0,
+        "seg_start": "2024-01-03",
+        "capacity_note": "有效名额 20 × 单仓 60.00 万 = 1200.00 万",
+        "nav": {"total_return": 1.2, "annual_return": 0.31,
+                "max_drawdown": 0.04, "sharpe_ratio": 1.5, "calmar_ratio": 2.0,
+                "absolute_pnl": 200000.0, "annual_absolute_pnl": 50000.0},
+        "nav_full": {"total_return": 26.1, "annual_return": 0.4922,
+                     "max_drawdown": 0.0632, "sharpe_ratio": 4.34,
+                     "calmar_ratio": 7.0, "absolute_pnl": 900000.0,
+                     "annual_absolute_pnl": 70000.0},
+        "capacity_metrics": {"total_return": 2.1, "annual_return": 0.5963,
+                             "max_drawdown": 0.0928, "sharpe_ratio": 1.4,
+                             "calmar_ratio": 3.0, "absolute_pnl": 200000.0,
+                             "annual_absolute_pnl": 50000.0},
+        "series": [
+            {"date": "2024-01-02", "nav": 10000000.0, "capacity_nav": 10000000.0,
+             "capacity_utilization": 0.5, "holdings": 10},
+            {"date": "2024-01-03", "nav": 12000000.0, "capacity_nav": 12000000.0,
+             "capacity_utilization": 0.4, "holdings": 12},
+        ],
+        "yearly": [{"year": 2024, "trading_days": 2, "nav_return": 0.2,
+                    "capacity_return": 0.2, "nav_max_drawdown": 0.01,
+                    "capacity_max_drawdown": 0.02, "capacity_pnl": 2000000.0,
+                    "avg_capacity_utilization": 0.45, "avg_holdings": 11.0,
+                    "capacity_partial": False}],
+    }
+    html = build_html_report(detail)
+    for token in ["资金效率双口径", "12,000,000.00", "+59.63%", "9.28%",
+                  "分年度双口径", "45.00%", "11.0 / 20",
+                  "chart-capital-caliber", "固定容量口径累计收益",
+                  # 三列口径：全期 / 同区间 / 固定容量；全期值来自 nav_full
+                  "净值口径（全期）", "净值口径（同区间）", "+2610.00%",
+                  "有效名额 20 × 单仓 60.00 万"]:
+        assert token in html, f"报告缺少 {token!r}"
+
+
+def test_signal_and_execution_audit_report_include_p2_p3():
+    """P2/P3：漏斗、反事实、延期/缩量/跳空与旧记录滑点警示同源输出。"""
+    detail = _detail()
+    detail["signal_funnel"] = {
+        "candidates": 18, "allocated": 10, "slot_rejected": 8, "open_fills": 9,
+        "allocation_rate": 10 / 18, "fill_rate": 0.9,
+        "blocked_by_gate": [{"gate": "max_positions_full", "count": 8}],
+        "counterfactuals": {
+            "rejected_samples": 8,
+            "overall": {"5": {"n": 8, "mean": 0.012, "median": 0.01,
+                              "win_rate": 0.625}},
+            "by_gate": {"max_holdings": {"10": {"n": 6, "mean": -0.02,
+                                                "median": -0.01, "win_rate": 0.25}}},
+        },
+    }
+    detail["execution_audit"] = {
+        "fills": 20, "defer_events": 4, "defer_rate": 1 / 6,
+        "price_limit_defer": 1, "no_market_data_defer": 1,
+        "volume_cap_defer": 1, "limit_not_filled": 1,
+        "volume_cap_shrink": 2, "volume_reduction_ratio": 0.25,
+        "amount_cap_hits": 3, "amount_cap_hit_rate": 0.3,
+        "pending_order_expired": 2, "partial_fill_carry": 1, "capacity_slice": 1,
+        "open_gap_histogram": {"labels": ["≤-5%", "-5~-2%", "-2~0%", "0~2%",
+                                           "2~5%", "≥5%"],
+                               "counts": [1, 0, 2, 10, 5, 2], "samples": 20,
+                               "mean": 0.0123},
+    }
+    detail["cost_capacity"] = {"slippage": {"comparable_to_configured": False}}
+    html = build_html_report(detail)
+    for token in ["OPEN 名额漏斗与反事实", "55.56%", "+1.20%", "62.50%",
+                  "成交假设审计", "16.67%", "25.00%", "30.00%", "+1.23%",
+                  "不可用于检验配置滑点"]:
+        assert token in html, f"报告缺少 {token!r}"
+
+
+def test_drawdown_and_reconciliation_report_marks_hard_failure_red():
+    """P4：回撤段带 FIFO 归因，硬性勾稽失败显式标红。"""
+    detail = _detail()
+    detail["drawdown_episodes"] = [{
+        "peak_date": "2024-01-02", "trough_date": "2024-01-04",
+        "recovery_date": None, "depth": 0.0928, "absolute_pnl": -92000.0,
+        "duration_days": 2, "recovery_days": None,
+        "contributors": [{"key": "000001.SZ", "realized_pnl": -12000.0,
+                          "sell_count": 2}],
+        "strategy_contributors": [{"key": 7, "realized_pnl": -12000.0}],
+    }]
+    detail["reconciliation"] = {
+        "status": "error",
+        "checks": [{"label": "净值 = 现金 + 持仓市值", "passed": False,
+                    "max_error": 12.5, "tolerance": 0.05, "samples": 3,
+                    "severity": "error", "note": "测试硬失败"}],
+    }
+    html = build_html_report(detail)
+    for token in ["主要回撤段与归因", "FIFO 已实现盈亏", "000001.SZ",
+                  "-12,000.00", "勾稽自检", "1.250e+01", "测试硬失败",
+                  '<td class="error">失败</td>']:
+        assert token in html, f"报告缺少 {token!r}"

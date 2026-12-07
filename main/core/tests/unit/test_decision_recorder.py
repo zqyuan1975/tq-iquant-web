@@ -126,6 +126,21 @@ class TestSummarize:
     def test_empty(self):
         assert summarize_decisions([]) == []
 
+    def test_open_slot_allocation_qty_not_aggregated_as_shares(self):
+        """名额分配事件用 qty 字段存「候选数/分配数」，不得污染调参统计表数量列。"""
+        summary = summarize_decisions([
+            DecisionEvent(gate="open_slot_allocation", layer="signal_gate",
+                          action="allocate", portfolio_id=1, strategy_id=3,
+                          bar_time=_bar(10), param_name="open_rank_mode",
+                          param_value=5.0, actual_value=2.0,
+                          requested_qty=18, final_qty=2),
+        ])
+        row = summary[0]
+        assert row["count"] == 1
+        assert row["param_value"] == 5.0
+        assert row["requested_qty_sum"] is None
+        assert row["final_qty_sum"] is None
+
     def test_accepts_dicts(self):
         # 回测 result["decisions"] 是 dict 列表（asdict），聚合也应能吃 dict
         evs = [{

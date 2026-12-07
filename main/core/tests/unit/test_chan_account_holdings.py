@@ -110,13 +110,14 @@ def test_account_read_failure_is_unknown_not_empty(db):
 
 # ---------------- ② 外部持仓：未授权只展示 ----------------
 
-def test_external_position_display_only_without_authorization(db):
+def test_external_position_display_only_without_authorization(db, monkeypatch):
     from core.chan import chan_account_holdings as ah
     from core.chan import chan_holdings_service as hs
     from core.chan import chan_engine_probe as probe
 
     snap = _snap([_pos("300286", 2900, 2900, 10.0)])
-    probe.position_snapshot = lambda eng, md: snap  # 供 positions_for_risk
+    # monkeypatch：直接赋值会污染模块级函数，后续用例拿到签名不符的 lambda
+    monkeypatch.setattr(probe, "position_snapshot", lambda eng, md: snap)
     out = ah.view(db, TODAY.isoformat(), snapshot=snap, now=NOW)
     assert len(out["positions"]) == 1
     row = out["positions"][0]
@@ -170,7 +171,7 @@ def test_authorized_external_position_enters_risk_control(db, monkeypatch):
     assert sent[0]["entry_price"] == 10.0 and sent[0]["initial_stop"] == 0.0
 
 
-def test_revoke_authorization_removes_from_risk(db):
+def test_revoke_authorization_removes_from_risk(db, monkeypatch):
     from core.chan import chan_position_scope as scope
     from core.chan import chan_engine_probe as probe
     from core.chan import chan_holdings_service as hs
@@ -182,7 +183,10 @@ def test_revoke_authorization_removes_from_risk(db):
     # 撤回行保留（可见可追溯），但不再生效
     rows = scope.status("tdx_tq", "live")["entries"]
     assert len(rows) == 1 and rows[0]["enabled"] is False
-    probe.position_snapshot = lambda eng, md: _snap([_pos("300286")])
+    # 必须用 monkeypatch：直接赋值会永久污染模块级函数，后续用例（如
+    # test_chan_engine_probe）拿到签名不符的 lambda 而整片失败。
+    monkeypatch.setattr(probe, "position_snapshot",
+                        lambda eng, md: _snap([_pos("300286")]))
     assert hs.positions_for_risk(db, TODAY) == []
 
 

@@ -171,6 +171,9 @@ def _frozen_snapshot_args(frozen: dict) -> dict:
         corporate_actions=frozen.get("corporate_actions"),
         pool_timeline=frozen.get("pool_timeline"),
         execution=frozen.get("execution"),
+        # 名额分配口径（P0）：旧记录缺该键 → 重建快照含默认值、baseline 无 →
+        # 进 missing_fields，显式暴露「旧记录口径未知」，不静默当成同配置。
+        open_rank=frozen.get("open_rank"),
     )
 
 

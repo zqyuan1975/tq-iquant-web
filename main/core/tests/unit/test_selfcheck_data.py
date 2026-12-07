@@ -4,9 +4,9 @@
 """
 from __future__ import annotations
 
+import datetime
 import sqlite3
 import struct
-
 import pytest
 
 from core.selfcheck import runner
@@ -179,12 +179,17 @@ def test_snapshot_time_semantics_flags_skew(tmp_path):
     dev = tmp_path / "data" / "dev.db"
     _make_devdb(dev)
     conn = sqlite3.connect(dev)
+    # 自检只看近 7 天，写死日期会随运行日漂移成「刚好第 7 天」而失效
+    recent = (datetime.datetime.now() - datetime.timedelta(hours=2)).strftime(
+        "%Y-%m-%d %H:%M:%S")
+    skewed = (datetime.datetime.now() - datetime.timedelta(hours=10)).strftime(
+        "%Y-%m-%d %H:%M:%S")
     conn.execute("insert into live_account_snapshots(id, live_session_id, engine,"
                  " captured_at, created_at) values(1, 1, 'tdx', ?, ?)",
-                 ("2026-11-30 10:00:00", "2026-11-30 10:00:05"))
+                 (recent, recent))
     conn.execute("insert into live_account_snapshots(id, live_session_id, engine,"
                  " captured_at, created_at) values(2, 1, 'tdx', ?, ?)",
-                 ("2026-11-30 10:00:00", "2026-11-30 02:00:00"))
+                 (recent, skewed))
     conn.commit()
     conn.close()
     findings = db.check_snapshot_time_semantics(_paths(tmp_path))

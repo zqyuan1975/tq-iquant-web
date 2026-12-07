@@ -307,8 +307,30 @@ describe('Portfolios.vue — 组合列表（树状）', () => {
     expect(arg.benchmark_index).toBe('000300.SH')
   })
 
-  it('点某行[删除] → 调 deletePortfolio(id)', async () => {
-    ;(deletePortfolio as any).mockResolvedValue(null)
+  it('编辑回填名额分配口径（industry_settings.open_rank_mode）并原样提交', async () => {
+    ;(updatePortfolio as any).mockResolvedValue({ id: 1 })
+    ;(getPortfolioDetail as any).mockResolvedValue({
+      ...mockPortfolios[0],
+      industry_settings: { open_rank_mode: 'industry' },
+    })
+    const w = mount(Portfolios)
+    await flushPromises()
+
+    await w.findAll('button').find(b => b.text() === '编辑')!.trigger('click')
+    await flushPromises()
+
+    const sel = w.find('select[data-field="open_rank_mode"]')
+    expect(sel.exists()).toBe(true)
+    // 修复前表单没铺该字段 → 下拉空白，即使已保存也看不见
+    expect((sel.element as HTMLSelectElement).value).toBe('industry')
+
+    await w.find('.modal-actions button.btn-primary').trigger('click')
+    await flushPromises()
+    const arg = (updatePortfolio as any).mock.calls[0][1]
+    expect(arg.open_rank_mode).toBe('industry')
+  })
+
+  it('点某行[删除] → 调 deletePortfolio(id)', async () => {    ;(deletePortfolio as any).mockResolvedValue(null)
     vi.stubGlobal('confirm', () => true)
     const w = mount(Portfolios)
     await flushPromises()

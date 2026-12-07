@@ -136,14 +136,17 @@ def summarize_decisions(
         code = _get(ev, "stock_code")
         if code is not None:
             g["_stocks"].add(code)
-        rq = _get(ev, "requested_qty")
-        if rq is not None:
-            g["requested_qty_sum"] += rq
-            g["_has_req"] = True
-        fq = _get(ev, "final_qty")
-        if fq is not None:
-            g["final_qty_sum"] += fq
-            g["_has_fin"] = True
+        # open_slot_allocation 借用 qty 字段存「候选数 / 分配数」（股数语义之外
+        # 的唯一例外），不能计入调参统计表的数量汇总；具体数量由 P2 漏斗消费。
+        if gate != "open_slot_allocation":
+            rq = _get(ev, "requested_qty")
+            if rq is not None:
+                g["requested_qty_sum"] += rq
+                g["_has_req"] = True
+            fq = _get(ev, "final_qty")
+            if fq is not None:
+                g["final_qty_sum"] += fq
+                g["_has_fin"] = True
 
     result: List[Dict[str, Any]] = []
     for key in order:

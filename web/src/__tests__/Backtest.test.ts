@@ -3488,3 +3488,143 @@ describe('Backtest.vue — 口径标记与资金池折叠', () => {
     w.unmount()
   })
 })
+
+describe('Backtest.vue — P1-P4 风险收益诊断', () => {
+  it('渲染双口径、回撤归因、勾稽、名额漏斗与成交审计', async () => {
+    const w = await mountDetail({
+      ...mockDetail,
+      capital_caliber: {
+        max_holdings: 20, per_order_cap: 600000, capacity: 12000000,
+        seg_start: '2026-07-02', capacity_active: true,
+        nav: { total_return: 0.1, annual_return: 0.2, max_drawdown: 0.02,
+          sharpe_ratio: 1.2, calmar_ratio: 2, absolute_pnl: 10000,
+          annual_absolute_pnl: 20000 },
+        capacity_metrics: { total_return: 0.3, annual_return: 0.5963,
+          max_drawdown: 0.0928, sharpe_ratio: 1.1, calmar_ratio: 3,
+          absolute_pnl: 10000, annual_absolute_pnl: 20000 },
+        series: [
+          { date: '2026-07-01', nav: 100000, capacity_nav: 100000,
+            capacity_utilization: 0.5, holdings: 10 },
+          { date: '2026-07-02', nav: 101000, capacity_nav: 101000,
+            capacity_utilization: 0.4, holdings: 12 },
+        ],
+        yearly: [{ year: 2026, trading_days: 2, nav_return: 0.01,
+          capacity_return: 0.01, nav_max_drawdown: 0.01,
+          capacity_max_drawdown: 0.02, capacity_pnl: 1000,
+          avg_capacity_utilization: 0.45, avg_holdings: 11 }],
+      },
+      drawdown_episodes: [{
+        peak_date: '2026-07-02', trough_date: '2026-07-03', recovery_date: null,
+        depth: 0.02, absolute_pnl: -2000, duration_days: 1, recovery_days: null,
+        contributors: [{ key: '000001.SZ', realized_pnl: -500, sell_count: 1 }],
+        strategy_contributors: [{ key: 1, realized_pnl: -500 }],
+      }],
+      reconciliation: {
+        status: 'error',
+        checks: [{ key: 'nav_identity', label: '净值 = 现金 + 持仓市值',
+          passed: false, max_error: 0.1, tolerance: 0.05, samples: 3,
+          severity: 'error', note: '测试异常' }],
+      },
+      signal_funnel: {
+        candidates: 18, allocated: 10, slot_rejected: 8, open_fills: 9,
+        allocation_rate: 10 / 18, fill_rate: 0.9, blocked_by_gate: [],
+        counterfactuals: {
+          rejected_samples: 8,
+          overall: { 5: { n: 8, mean: 0.01, median: 0.008, win_rate: 0.625 } },
+          by_gate: {},
+        },
+      },
+      execution_audit: {
+        fills: 2, defer_events: 1, defer_rate: 1 / 3,
+        price_limit_defer: 1, no_market_data_defer: 0, volume_cap_defer: 0,
+        limit_not_filled: 0, volume_cap_shrink: 1, volume_reduction_ratio: 0.25,
+        amount_cap_hits: 1, amount_cap_hit_rate: 0.5, pending_order_expired: 0,
+        open_gap_histogram: { labels: ['≤-5%', '-5~-2%', '-2~0%', '0~2%', '2~5%', '≥5%'],
+          counts: [0, 0, 0, 2, 0, 0], samples: 2, mean: 0.01 },
+      },
+      cost_capacity: {
+        explicit: { total_cost: 0 }, capacity: {},
+        slippage: { comparable_to_configured: false },
+      },
+    })
+
+    for (const testId of ['capital-caliber-title', 'capital-caliber-chart',
+      'drawdown-episodes-title', 'reconciliation-title',
+      'signal-funnel-title', 'execution-audit-title']) {
+      expect(w.find(`[data-test="${testId}"]`).exists()).toBe(true)
+    }
+    expect(w.text()).toContain('59.63%')
+    expect(w.text()).toContain('1,200 万')
+    expect(w.text()).toContain('FIFO 已实现盈亏')
+    expect(w.text()).toContain('55.56%')
+    expect(w.text()).toContain('62.50%')
+    expect(w.text()).toContain('不可用于检验配置滑点')
+    expect(w.html()).toContain('color: var(--red)')
+    w.unmount()
+  })
+
+  it('双口径表同区间列 + 容量公式文案 + 封顶前利用率留空', async () => {
+    const w = await mountDetail({
+      ...mockDetail,
+      capital_caliber: {
+        max_holdings: 20, portfolio_max_holdings: 30, per_order_cap: 600000,
+        capacity: 12000000, seg_start: '2026-07-02', capacity_active: true,
+        capacity_note: '有效名额 20（组合上限 30 只与策略 20 仓取严）× 单仓 60.00 万 = 1200.00 万',
+        nav: { total_return: 0.3324, annual_return: 0.2987, max_drawdown: 0.0255,
+          sharpe_ratio: 4.23, calmar_ratio: 11.7, absolute_pnl: 3988000,
+          annual_absolute_pnl: 900000 },
+        nav_full: { total_return: 261.2, annual_return: 0.4922, max_drawdown: 0.0632,
+          sharpe_ratio: 4.34, calmar_ratio: 5.78, absolute_pnl: 31000000,
+          annual_absolute_pnl: 2400000 },
+        capacity_metrics: { total_return: 3.359, annual_return: 0.6011,
+          max_drawdown: 0.0805, sharpe_ratio: 3.7, calmar_ratio: 7.4,
+          absolute_pnl: 4000000, annual_absolute_pnl: 950000 },
+        series: [
+          { date: '2026-07-01', nav: 12000000, capacity_nav: 12000000,
+            capacity_utilization: 1, holdings: 20 },
+          { date: '2026-07-02', nav: 12100000, capacity_nav: 12100000,
+            capacity_utilization: 0.9, holdings: 19 },
+        ],
+        yearly: [
+          { year: 2025, trading_days: 2, nav_return: 0.01, capacity_return: null,
+            nav_max_drawdown: 0.01, capacity_max_drawdown: null,
+            capacity_pnl: null, avg_capacity_utilization: null, avg_holdings: 11 },
+          { year: 2026, trading_days: 2, nav_return: 0.02, capacity_return: 0.05,
+            nav_max_drawdown: 0.01, capacity_max_drawdown: 0.02,
+            capacity_pnl: 1000, avg_capacity_utilization: 0.45,
+            avg_holdings: 19, capacity_partial: true },
+        ],
+      },
+    })
+    expect(w.text()).toContain('净值口径（全期）')
+    expect(w.text()).toContain('净值口径（同区间）')
+    expect(w.text()).toContain('组合上限 30 只与策略 20 仓取严')
+    // 封顶未生效的年份利用率留空，不给伪低值
+    expect(w.text()).toContain('（部分）')
+    const rows = w.findAll('table').find(t => t.text().includes('容量利用率'))!
+    const cells = rows.findAll('tbody tr')[0].findAll('td')
+    expect(cells[cells.length - 2].text()).toBe('—')
+    w.unmount()
+  })
+
+  it('漏斗跨口径时停用名额→成交率并提示', async () => {
+    const w = await mountDetail({
+      ...mockDetail,
+      signal_funnel: {
+        candidates: 9, allocated: 5, slot_rejected: 2, open_fills: 6,
+        allocation_rate: 5 / 9, fill_rate: null, fill_rate_scope_mismatch: true,
+        blocked_by_gate: [],
+        counterfactuals: {
+          rejected_samples: 40, effective_samples: 12, overlap_skipped: 28,
+          baseline: 'next_open',
+          overall: { 5: { n: 12, mean: 0.01, median: 0.008, win_rate: 0.5 } },
+          by_gate: {},
+        },
+      },
+    })
+    expect(w.text()).toContain('已停用')
+    expect(w.text()).toContain('去重后有效 12 条')
+    expect(w.text()).toContain('决策日之后第一个交易日的开盘价')
+    w.unmount()
+  })
+})

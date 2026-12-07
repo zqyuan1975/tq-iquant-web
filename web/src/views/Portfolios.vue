@@ -224,7 +224,8 @@ const PORTFOLIO_GROUPS: { title: string; hint?: string; fields: FieldMeta[] }[] 
   ]},
   { title: '行业门控（默认关闭）', hint: '基于通达信 881 二级行业日线，回测与实盘同一套内核。全部关闭时不读取行业数据，决策/委托/成交与旧版逐位一致。放行门控与上方「市场多空门控」配合：relief 只在大盘空头时生效；strict 常开。行业数据缺失（不足 300 根/取数失败）自动放行并记 WARNING 与决策事件。', fields: [
     { key: 'industry_gate_mode', label: '行业放行模式', span: 2, type: 'select', options: 'industryGateModes', tag: { text: '推荐', tone: 'good' }, hint: '关闭=不读行业数据（默认）。relief=仅大盘空头时：个股行业多头→放行多头信号，行业非多头→继续封堵；大盘多头时不影响。strict=常开：行业非多头一律拦 OPEN/ADD（大盘空头仍拦）。', evidence: '消融：相对仅大盘门控，总收益 +799.8pp、最大回撤 −3.0pp（R1 vs R0）。' },
-    { key: 'industry_rank_enabled', label: '跨策略 OPEN 排序', span: 1, type: 'switch', tag: { text: '推荐', tone: 'good' }, hint: '同一 bar 全部 OPEN 按「行业领先天数→行业强度→个股信号天数→信号时间」统一排序后，再按组合最大持仓数截断。关闭时按原顺序处理。', evidence: '消融：在 A 之上再 +323.1pp、最大回撤 −4.2pp（R2 vs R1）。' },
+    { key: 'open_rank_mode', label: '名额分配口径', span: 2, type: 'select', options: 'openRankModes', tag: { text: 'P0 新增', tone: 'neutral' }, hint: '同一 bar 多个 OPEN 抢有限名额时按什么顺序发：到达顺序=池内代码升序（确定性，不是真随机）；随机=固定种子打散（可复现对照臂）；行业强弱=行业领先天数→强度→信号持续天数→信号时间→代码（行业数据缺失时退化为后两级）。本项只决定顺序；「名额不超开」「被拒回补」对三档都生效，但三档产出的成交集合不同，跨口径结果不可直接比较。', evidence: '修复前：20 只候选、上限 10 时可开出 20 只（max_holdings 不数同 bar 已分配）；量不足/额度不足的单也占名额不回补。' },
+    { key: 'industry_rank_enabled', label: '同行业持仓上限生效', span: 1, type: 'switch', tag: { text: '推荐', tone: 'good' }, hint: '开启后启用下方「同行业持仓上限」（含已有持仓与同 bar 在途单）。名额排序本身已由上方「名额分配口径」决定，不再依赖本开关。', evidence: '消融：在 A 之上再 +323.1pp、最大回撤 −4.2pp（R2 vs R1）。' },
     { key: 'industry_max_per_industry', label: '同行业持仓上限', span: 1, type: 'number', placeholder: '2', showIf: (f: Record<string, any>) => !!f.industry_rank_enabled, tag: { text: '维持 2', tone: 'neutral' }, hint: '含已有持仓与同 bar 在途单；0=不限制。默认 2。', evidence: '消融：上限 1 → 收益 −61.7pp；上限 3 → −84.1pp；2 最优（R9 / R8 vs R2）。' },
     { key: 'industry_weight_enabled', label: '行业强度作仓位权重', span: 1, type: 'switch', tag: { text: '中性偏负', tone: 'warn' }, hint: '多头行业开仓量 ×(0.5+强度/100)，夹取 0.5~1.5；非多头/数据缺失=1（等值）。仅影响 OPEN 定量。', evidence: '消融：−40.9pp；且开 C 前已有 40.5% 买单触 30 万单笔上限（开 C 后 43.4%），当前参数下难评估真实效果（R3 vs R2）。' },
     { key: 'industry_overbought_block', label: '行业超买停开仓', span: 1, type: 'switch', tag: { text: '中性偏负', tone: 'warn' }, hint: '行业 bias_z≥2.5 时不接受该行业新 OPEN；已有持仓不强平，止损止盈照常。', evidence: '消融：−31.4pp，最大回撤仅 −0.1pp（R6 vs R3）。' },
@@ -724,6 +725,9 @@ async function openEditPortfolio(p: PortfolioItem) {
     industry_trail_tighten_enabled: detail.industry_settings?.industry_trail_tighten_enabled ?? false,
     industry_trail_tighten_ratio: detail.industry_settings?.industry_trail_tighten_ratio ?? 0.015,
     industry_bear_reduce_ratio: detail.industry_settings?.industry_bear_reduce_ratio ?? 0,
+    // 名额分配口径（P0）：接口返回 code_order/random/industry，表单缺失会让下拉
+    // 显示空白——即使已保存也看不见，只能在发起回测时临时覆盖。
+    open_rank_mode: detail.industry_settings?.open_rank_mode || 'code_order',
     strategies: [],
   }
   // 比例字段转百分比显示
@@ -906,6 +910,11 @@ function optionsOf(src: string | undefined, pid?: number) {
   if (src === 'liquidityCalibers') return LIQUIDITY_CALIBERS.map(s => ({ value: s.value, label: s.label }))
   if (src === 'slippageCalibers') return SLIPPAGE_CALIBERS.map(s => ({ value: s.value, label: s.label }))
   if (src === 'industryGateModes') return INDUSTRY_GATE_MODES.map(s => ({ value: s.value, label: s.label }))
+  if (src === 'openRankModes') return [
+    { value: 'code_order', label: '到达顺序（池内代码升序，确定性）' },
+    { value: 'random', label: '随机（固定种子，可复现）' },
+    { value: 'industry', label: '行业强弱排序（新）' },
+  ]
   if (src === 'riskTimings') return RISK_TIMINGS.map(t => ({ value: t.value, label: t.label }))
   if (src === 'requotePriceModes') return [
     { value: 'tick', label: '固定 1 档（原行为）' },

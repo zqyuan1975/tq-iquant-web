@@ -4,6 +4,8 @@ from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from dataclasses import replace
 import json
 import logging
+import bisect
+from statistics import median
 
 from .portfolio import Portfolio
 from .position import Position, is_convertible_bond, lot_size_for
@@ -656,6 +658,9 @@ class BacktestEngine:
         # 决策闸门采集（调参可观测性）：注入组合与执行引擎，run 结束随结果返回
         recorder = DecisionRecorder()
         portfolio.set_recorder(recorder)
+        # P2 漏斗需要「全部 OPEN 候选 bar」作分母（含单候选），回测逐 bar 落事件；
+        # 实盘保持只在竞争 bar 记录，避免决策事件灌库。
+        portfolio.record_all_allocations = True
         # B5：默认无市场状态（effective_* 全部回落原参数，行为不变）
         portfolio.current_regime = None
         # 市场多空门控：默认不启用（None → _gate_blocks 恒 False，行为不变）
@@ -1579,6 +1584,11 @@ class BacktestEngine:
             "risk_sell_fill_attempts": risk_fill_attempts,
             # 层 1：BUY 单数 / 单笔金额上限缩量数（服务层 >5% 告警）
             "execution_stats": run_stats,
+            # P2：名额拒绝 OPEN 的前向收益聚合；P3：成交假设审计（均不逐样本落库）
+            "open_reject_counterfactuals": build_open_reject_counterfactuals(
+                decision_dicts, klines),
+            "execution_audit": build_execution_audit(
+                decision_dicts, trades, run_stats, prev_close_by_day),
             # 资金池 L2 借据（0021 B3）：None=未启用/未成立，不影响任何旧消费方
             "loan_model": loan_state,
             # 门控释放/召回（0021 D3）：None=未启用；只含上限变化与借据时间线
@@ -1720,6 +1730,7 @@ class BacktestEngine:
             states.append({
                 "portfolio": portfolio,
                 "trades": [],
+                "execution_stats": {},
                 "snapshots": [],
                 "strategy_snapshots": {
                     ctx.strategy_id: [] for ctx in portfolio.strategies},
@@ -2048,7 +2059,7 @@ class BacktestEngine:
                     dispatcher, SimulatedT1Checker(), recorder=recorder,
                     lot_size_of=lambda code: lot_size_for(
                         code, portfolio.bond_lot_enabled),
-                    stats=run_stats,
+                    stats=s["execution_stats"],
                 )
                 for order in s["pending"]:
                     if (pending_order_max_days and pending_order_max_days > 0
@@ -2524,7 +2535,28 @@ class BacktestEngine:
                 for ctx in portfolio.strategies:
                     ctx.capital_budget = None
         results["_decisions"] = [ev.to_dict() for ev in recorder.drain()]
+        # 组级统计仍为各成员之和；成员审计使用自己的买单/金额封顶计数，避免串组。
+        stats_by_portfolio = {}
+        for s in states:
+            stats = s["execution_stats"]
+            stats_by_portfolio[s["portfolio"].portfolio_id] = stats
+            for key, value in stats.items():
+                run_stats[key] = run_stats.get(key, 0) + value
         results["execution_stats"] = run_stats
+        # 多组合同样保留成员级 P2/P3 聚合；全局 execution_stats 仅供组级告警。
+        for portfolio in portfolios:
+            member = results.get(portfolio.portfolio_id)
+            if not isinstance(member, dict):
+                continue
+            member_decisions = [
+                d for d in results["_decisions"]
+                if d.get("portfolio_id") in (None, portfolio.portfolio_id)]
+            member["open_reject_counterfactuals"] = build_open_reject_counterfactuals(
+                member_decisions, klines)
+            member["execution_audit"] = build_execution_audit(
+                member_decisions, member.get("trades") or [],
+                stats_by_portfolio.get(portfolio.portfolio_id) or {},
+                prev_close_by_day)
         return results
 
     def _exposure_kwargs(self, portfolio: Portfolio, ctx) -> dict:
@@ -2940,3 +2972,219 @@ class BacktestEngine:
                 "positions": portfolio.positions_detail(snap_date, ctx=ctx),
             })
         return snaps
+
+
+def _daily_close_series(klines: dict) -> Dict[str, tuple]:
+    """每股票 → (交易日列表, 收盘列表, 开盘列表)。
+
+    优先 1d，否则取样本最多周期并按日聚合（同日内只保留最后一条）。
+    开盘价用于「名额被拒」反事实的建仓基准：信号在 T 日收盘成立，真实成交在
+    T+1 开盘，用收盘价当基准会系统性高估错过的收益。
+    """
+    out = {}
+    for code, periods in (klines or {}).items():
+        if not periods:
+            continue
+        df = periods.get("1d")
+        if df is None or len(df) == 0:
+            candidates = [x for x in periods.values() if x is not None and len(x)]
+            if not candidates:
+                continue
+            df = max(candidates, key=len)
+        close_col = next((c for c in df.columns if str(c).lower() == "close"), None)
+        open_col = next((c for c in df.columns if str(c).lower() == "open"), None)
+        if "datetime" not in df.columns or close_col is None:
+            continue
+        by_day = {}
+        for idx, (stamp, close) in enumerate(zip(df["datetime"].to_list(),
+                                                 df[close_col].to_list())):
+            try:
+                ts = stamp.to_pydatetime() if hasattr(stamp, "to_pydatetime") else stamp
+                value = float(close)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(ts, datetime) or value <= 0:
+                continue
+            open_value = value
+            if open_col is not None:
+                try:
+                    raw_open = float(df[open_col].to_list()[idx])
+                    if raw_open > 0:
+                        open_value = raw_open
+                except (TypeError, ValueError, IndexError):
+                    open_value = value
+            by_day[ts.date()] = (value, open_value)
+        days = sorted(by_day)
+        if days:
+            out[code] = (days,
+                         [by_day[d][0] for d in days],
+                         [by_day[d][1] for d in days])
+    return out
+
+
+def _forward_stats(samples: List[float]) -> dict:
+    if not samples:
+        return {"n": 0, "mean": None, "median": None, "win_rate": None}
+    return {
+        "n": len(samples),
+        "mean": round(sum(samples) / len(samples), 6),
+        "median": round(float(median(samples)), 6),
+        "win_rate": round(sum(1 for x in samples if x > 0) / len(samples), 6),
+    }
+
+
+def build_open_reject_counterfactuals(decisions: list, klines: dict) -> dict:
+    """P2：名额拒绝 OPEN 的 5/10/20 交易日前向收益聚合（不逐样本落库）。
+
+    仅含 max_holdings / max_positions_full。基准价=**决策日之后第一个交易日的
+    开盘价**（信号 T 日成立、T+1 开盘才是真实可成交点），终点=基准日之后第 N 个
+    交易日收盘。旧实现拿决策日收盘当基准，会把「当日已经涨完的那一段」算成错过
+    的收益，系统性偏高。
+
+    同一个 (策略, 代码) 在 20 个交易日内被连续拒绝属于同一段信号，前向窗口高度
+    重叠、不能当独立样本：只保留首条，``effective_samples`` 为去重后的有效样本，
+    ``rejected_samples`` 保留原始条数以便看清重叠程度。
+
+    这是事后诊断，不回写历史决策，也不参与回测成交。
+    """
+    series = _daily_close_series(klines)
+    rejected = [d for d in decisions or []
+                if d.get("gate") in ("max_holdings", "max_positions_full")
+                and d.get("action") == "block" and d.get("stock_code")]
+    samples: Dict[str, Dict[int, List[float]]] = {
+        "overall": {5: [], 10: [], 20: []}}
+    dedupe_window = 20          # 与最长 horizon 对齐：窗口不重叠才算独立样本
+    last_kept: Dict[tuple, int] = {}
+    effective = 0
+    skipped_overlap = 0
+    for d in sorted(rejected, key=lambda x: (x.get("bar_time") or datetime.min)):
+        code = d["stock_code"]
+        pair = series.get(code)
+        bar_time = d.get("bar_time")
+        if pair is None or bar_time is None:
+            continue
+        day = bar_time.date() if isinstance(bar_time, datetime) else date.fromisoformat(str(bar_time)[:10])
+        days, closes, opens = pair
+        # 建仓基准 = 决策日之后第一个交易日（该 bar 开盘成交）
+        base_idx = bisect.bisect_right(days, day)
+        if base_idx >= len(days):
+            continue
+        key = (d.get("gate"), d.get("strategy_id"), code)
+        prev_kept = last_kept.get(key)
+        if prev_kept is not None and base_idx - prev_kept < dedupe_window:
+            skipped_overlap += 1
+            continue
+        last_kept[key] = base_idx
+        effective += 1
+        base_close = closes[base_idx]
+        base_open = opens[base_idx]
+        if base_open <= 0 or base_close <= 0:
+            continue
+        gate_samples = samples.setdefault(d["gate"], {5: [], 10: [], 20: []})
+        for horizon in (5, 10, 20):
+            end_idx = base_idx + horizon
+            if end_idx >= len(days):
+                continue
+            value = closes[end_idx] / base_open - 1.0
+            samples["overall"][horizon].append(value)
+            gate_samples[horizon].append(value)
+    return {
+        "version": "open_reject_counterfactual_v2",
+        "rejected_samples": len(rejected),
+        "effective_samples": effective,
+        "overlap_skipped": skipped_overlap,
+        "baseline": "next_open",
+        "dedupe_window": dedupe_window,
+        "horizons": [5, 10, 20],
+        "overall": {str(h): _forward_stats(samples["overall"][h]) for h in (5, 10, 20)},
+        "by_gate": {
+            gate: {str(h): _forward_stats(rows[h]) for h in (5, 10, 20)}
+            for gate, rows in samples.items() if gate != "overall"
+        },
+    }
+
+
+def build_execution_audit(decisions: list, trades: list, run_stats: dict,
+                          prev_close_by_day: dict) -> dict:
+    """P3：成交假设审计（事件/成交聚合，不改执行行为）。
+
+    延期类只统计 ``action=defer``：``price_limit`` 还会记 ``allow``（新股 fail-open
+    放行），把放行算成延期会平白抬高延期率。
+    """
+    counts: Dict[str, int] = {}
+    defer_by_gate: Dict[str, int] = {}
+    for d in decisions or []:
+        gate = d.get("gate")
+        if not gate:
+            continue
+        counts[gate] = counts.get(gate, 0) + 1
+        if d.get("action") == "defer":
+            defer_by_gate[gate] = defer_by_gate.get(gate, 0) + 1
+    defer_gates = ("price_limit", "no_market_data", "volume_cap_defer",
+                   "limit_not_filled")
+    defer_count = sum(defer_by_gate.get(g, 0) for g in defer_gates)
+    fills = len(trades or [])
+    volume_requested = sum(float(d.get("requested_qty") or 0) for d in decisions or []
+                           if d.get("gate") == "volume_cap_shrink")
+    volume_final = sum(float(d.get("final_qty") or 0) for d in decisions or []
+                       if d.get("gate") == "volume_cap_shrink")
+    buy_orders = int((run_stats or {}).get("buy_orders", 0) or 0)
+    amount_cap_hits = int((run_stats or {}).get("amount_cap_hits", 0) or 0)
+
+    gap_bins = [0, 0, 0, 0, 0, 0]
+    gap_values = []
+    for trade in trades or []:
+        ref = getattr(trade, "ref_price", None)
+        trade_time = getattr(trade, "trade_time", None)
+        code = getattr(trade, "stock_code", None)
+        if ref is None or trade_time is None:
+            continue
+        prev = (prev_close_by_day or {}).get((code, trade_time.date()))
+        if prev is None or float(prev) <= 0:
+            continue
+        gap = float(ref) / float(prev) - 1.0
+        gap_values.append(gap)
+        if gap <= -0.05:
+            gap_bins[0] += 1
+        elif gap <= -0.02:
+            gap_bins[1] += 1
+        elif gap < 0:
+            gap_bins[2] += 1
+        elif gap < 0.02:
+            gap_bins[3] += 1
+        elif gap < 0.05:
+            gap_bins[4] += 1
+        else:
+            gap_bins[5] += 1
+
+    return {
+        "version": "execution_audit_v2",
+        "fills": fills,
+        "defer_events": defer_count,
+        "defer_rate": round(defer_count / (fills + defer_count), 6)
+                      if fills + defer_count else None,
+        "price_limit_defer": defer_by_gate.get("price_limit", 0),
+        "price_limit_allow": counts.get("price_limit", 0)
+                             - defer_by_gate.get("price_limit", 0),
+        "no_market_data_defer": defer_by_gate.get("no_market_data", 0),
+        "volume_cap_defer": defer_by_gate.get("volume_cap_defer", 0),
+        "limit_not_filled": defer_by_gate.get("limit_not_filled", 0),
+        "volume_cap_shrink": counts.get("volume_cap_shrink", 0),
+        "volume_reduction_ratio": (
+            round(1 - volume_final / volume_requested, 6)
+            if volume_requested > 0 else None),
+        "partial_fill_carry": counts.get("partial_fill", 0),
+        "capacity_slice": counts.get("capacity_slice", 0),
+        "pending_order_expired": counts.get("pending_order_expired", 0),
+        "buy_orders": buy_orders,
+        "amount_cap_hits": amount_cap_hits,
+        "amount_cap_hit_rate": round(amount_cap_hits / buy_orders, 6)
+                               if buy_orders else None,
+        "open_gap_histogram": {
+            "labels": ["≤-5%", "-5~-2%", "-2~0%", "0~2%", "2~5%", "≥5%"],
+            "counts": gap_bins,
+            "samples": len(gap_values),
+            "mean": round(sum(gap_values) / len(gap_values), 6) if gap_values else None,
+            "source": "ref_price / prev_close",
+        },
+    }

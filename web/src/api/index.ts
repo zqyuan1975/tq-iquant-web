@@ -85,6 +85,7 @@ export interface IndustrySettings {
   industry_trail_tighten_ratio: number
   industry_bear_reduce_ratio: number
   industry_divergence_hint: boolean
+  open_rank_mode?: 'code_order' | 'random' | 'industry'  // 名额分配口径（P0）
 }
 
 // 组合策略（GET/POST/PUT /portfolios）— 对齐 strategies._serialize_portfolio
@@ -173,6 +174,11 @@ export interface BacktestRecordItem {
   // 口径已过期（派生，不改历史数据）：非 exact 或参数快照缺 price_caliber_version
   caliber_stale?: boolean
   caliber_stale_reason?: string
+  // 名额分配口径（P0，2026-12-07，派生自 params_snapshot.open_rank）：
+  // code_order/random/industry；旧记录缺该块 → stale=true（与修复后结果不可混比）
+  open_rank_version?: string | null
+  open_rank_mode?: string | null
+  open_rank_stale?: boolean
 }
 
 // K2 多记录横向对比（对齐 backtest_service.compare_records）
@@ -625,18 +631,170 @@ export interface BacktestCrisisAlphaItem {
 }
 
 // 回测详情（GET /backtest/records/{id}）— 对齐 backtest.get_record
+export interface DrawdownContributor {
+  key: string | number
+  realized_pnl: number
+  turnover: number
+  buy_count: number
+  sell_count: number
+}
+export interface DrawdownEpisode {
+  peak_date: string
+  trough_date: string
+  recovery_date: string | null
+  depth: number
+  absolute_pnl: number
+  duration_days: number
+  recovery_days: number | null
+  attribution_basis: string
+  attribution_applicable?: boolean  // false = 区间内无卖出成交，已实现归因不适用
+  sell_count?: number
+  contributors: DrawdownContributor[]
+  strategy_contributors: DrawdownContributor[]
+}
+export interface ReconciliationCheck {
+  key: string
+  label: string
+  passed: boolean | null
+  max_error: number | null
+  tolerance: number
+  samples: number
+  severity: 'error' | 'info'
+  note: string
+}
+export interface ReconciliationResult {
+  version: string
+  status: 'ok' | 'warning' | 'error'
+  checks: ReconciliationCheck[]
+}
+
+export interface ForwardStat {
+  n: number
+  mean: number | null
+  median: number | null
+  win_rate: number | null
+}
+export interface OpenRejectCounterfactuals {
+  version: string
+  rejected_samples: number
+  effective_samples?: number  // 去重后有效样本（同一信号段 20 交易日内只留首条）
+  overlap_skipped?: number
+  baseline?: string           // next_open = 决策日之后首个交易日开盘价
+  dedupe_window?: number
+  horizons: number[]
+  overall: Record<string, ForwardStat>
+  by_gate: Record<string, Record<string, ForwardStat>>
+}
+export interface SignalFunnelResult {
+  version: string
+  scope: string
+  candidates: number | null
+  allocated: number | null
+  slot_rejected: number
+  open_fills: number
+  allocation_rate: number | null
+  fill_rate: number | null
+  fill_rate_scope_mismatch?: boolean  // 旧口径记录：分母只含竞争 bar，比率不可用
+  blocked_by_gate: { gate: string; count: number }[]
+  counterfactuals: OpenRejectCounterfactuals | null
+}
+export interface ExecutionAuditResult {
+  version: string
+  fills: number
+  defer_events: number
+  defer_rate: number | null
+  price_limit_defer: number
+  price_limit_allow?: number
+  no_market_data_defer: number
+  volume_cap_defer: number
+  limit_not_filled: number
+  volume_cap_shrink: number
+  volume_reduction_ratio: number | null
+  partial_fill_carry: number
+  capacity_slice: number
+  pending_order_expired: number
+  buy_orders: number
+  amount_cap_hits: number
+  amount_cap_hit_rate: number | null
+  open_gap_histogram: {
+    labels: string[]
+    counts: number[]
+    samples: number
+    mean: number | null
+    source: string
+  }
+}
+
+export interface CapitalCaliberMetric {
+  total_return: number | null
+  annual_return: number | null
+  max_drawdown: number | null
+  volatility: number | null
+  sharpe_ratio: number | null
+  calmar_ratio: number | null
+  absolute_pnl: number | null
+  annual_absolute_pnl: number | null
+}
+export interface CapitalCaliberPoint {
+  date: string
+  nav: number
+  capacity_nav: number
+  nav_utilization: number | null
+  capacity_utilization: number | null
+  capacity_return: number | null
+  holdings: number
+}
+export interface CapitalCaliberYear {
+  year: number
+  trading_days: number
+  nav_return: number | null
+  capacity_return: number | null
+  nav_max_drawdown: number | null
+  capacity_max_drawdown: number | null
+  capacity_pnl: number | null
+  avg_capacity_utilization: number | null
+  avg_holdings: number | null
+  capacity_partial?: boolean   // 该年跨封顶切换日：容量项只覆盖切换日之后
+}
+export interface CapitalCaliberResult {
+  version: string
+  max_holdings: number
+  portfolio_max_holdings?: number
+  per_order_cap: number
+  strategy_capacity?: number | null  // Σ(策略仓位上限 × 该策略单仓上限)
+  portfolio_bound?: number | null    // 组合名额上限 × 最大单仓
+  capacity: number
+  capacity_rule: string
+  capacity_note?: string     // 容量公式的人话说明（多策略时避免「N 只 × 单仓 X」误导）
+  seg_start: string | null
+  capacity_active: boolean
+  holdings_source: string
+  nav: CapitalCaliberMetric        // 同区间（切换日起）净值口径
+  nav_scope?: 'since_seg_start' | 'full_period'
+  nav_full?: CapitalCaliberMetric  // 全期记账口径
+  capacity_metrics: CapitalCaliberMetric
+  yearly: CapitalCaliberYear[]
+  series: CapitalCaliberPoint[]
+}
+
 export interface BacktestDetailItem {
   record: BacktestRecordItem
   capacity_model_version: string  // 容量模型版本：v1=旧口径，v2-sqrt-…=参与率+冲击+残量顺延
   liquidity_caliber: string       // 流动性口径：same_day_bar=旧口径（当日 bar 量），prev5d_avg=前 5 日均量
   slippage_caliber: string        // 滑点冲击分母口径：same_day_bar=旧口径（当日 bar 量），prev5d_avg=前 5 日均量
   slippage_caliber_source: string // run / portfolio / default
+  // 名额分配口径（P0，2026-12-07）：code_order/random/industry；旧记录 null+stale
+  open_rank_version: string | null
+  open_rank_mode: string | null
+  open_rank_stale: boolean
   snapshots: BacktestSnapshotItem[]
   trades: BacktestTradeItem[]
   evaluations: BacktestEvaluationItem | null
   strategy_evaluations: BacktestStrategyEvaluationItem[]
   strategy_snapshots: BacktestStrategySnapshotItem[]
   decision_summary: DecisionSummaryItem[]  // 风控与拦截统计（调参可观测性）
+  signal_funnel: SignalFunnelResult | null  // P2 OPEN 名额漏斗与反事实
+  execution_audit: ExecutionAuditResult | null  // P3 成交假设审计
   decisions: DecisionEventItem[]           // 逐闸门事件（下钻）
   returns_buckets: BacktestReturnsBucket | null  // 收益分布（无快照时 null）
   crisis_alpha: BacktestCrisisAlphaItem | null
@@ -645,6 +803,9 @@ export interface BacktestDetailItem {
   persistence: PersistenceAnalysis | null  // 持续性检验（阿尔法衰减 vs 风格钟摆）
   acceptance: AcceptanceResult              // B6 考核口径验收（absolute/relative）
   cost_capacity: BacktestCostCapacity | null  // K5 成本与容量（详情现算，不落库）
+  capital_caliber: CapitalCaliberResult | null  // P1 净值/固定实盘容量双口径
+  drawdown_episodes: DrawdownEpisode[]  // P4 峰谷回撤与已实现盈亏归因
+  reconciliation: ReconciliationResult | null  // P4 净值/现金/指标勾稽
   gate_release?: GateReleaseResult | null     // 0021 D4：门控释放/召回时间轴（只读）
   // P1-5 数据指纹（params_snapshot["data"] 序列化）：老记录为 null
   data_fingerprint: DataFingerprint | null

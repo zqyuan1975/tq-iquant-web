@@ -20,6 +20,7 @@ from core.api.response import err, ok
 from core.db import get_db
 from core.engine import period_semantics as period_sem
 from core.engine.industry_gate import INDUSTRY_MODES
+from core.engine.portfolio import OPEN_RANK_MODES
 from core.models import PortfolioStrategy, Strategy, StockPool, StockPoolStock, Formula
 from core.services.strategy_service import (
     list_portfolios as _svc_list_portfolios,
@@ -147,6 +148,11 @@ class PortfolioCreate(BaseModel):
     industry_trail_tighten_ratio: float | None = None
     industry_bear_reduce_ratio: float | None = None
     industry_divergence_hint: bool | None = None
+    # 开仓名额分配口径（P0，2026-12-07，组合 JSON 侧配置）：
+    # code_order=代码升序（默认，旧行为）/ random=固定种子打散 / industry=行业强弱。
+    # None=请求未携带（编辑不动已有值）。
+    open_rank_mode: str | None = None
+    open_rank_seed: int | None = None
     # 公司行为（2026-11-18，J1/J2）：手工事件表总开关与处置档位，全部默认关。
     # None=请求未携带（编辑不动已有值 / 新建落默认 False/0）。
     corporate_actions_enabled: bool | None = None
@@ -456,6 +462,13 @@ def _validate_portfolio(req: PortfolioCreate, db: Session) -> str | None:
     if req.industry_gate_mode not in (None, "off", *INDUSTRY_MODES):
         return (f"industry_gate_mode 仅支持 off/{'/'.join(INDUSTRY_MODES)}"
                 f"（None=不改），收到 {req.industry_gate_mode!r}")
+    # 名额分配口径（P0，2026-12-07）：三档枚举；种子 0~2^31-1
+    if getattr(req, "open_rank_mode", None) not in (None, *OPEN_RANK_MODES):
+        return (f"open_rank_mode 仅支持 {'/'.join(OPEN_RANK_MODES)}（None=不改），"
+                f"收到 {getattr(req, 'open_rank_mode', None)!r}")
+    if (getattr(req, "open_rank_seed", None) is not None
+            and not (0 <= req.open_rank_seed <= 2 ** 31 - 1)):
+        return (f"open_rank_seed 须在 [0, 2^31-1]，收到 {req.open_rank_seed}")
     if (req.industry_max_per_industry is not None
             and not (0 <= req.industry_max_per_industry <= 100)):
         return (f"industry_max_per_industry 须在 [0,100]（0=不限制），"

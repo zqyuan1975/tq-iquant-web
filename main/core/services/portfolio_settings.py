@@ -17,6 +17,8 @@ from pathlib import Path
 from typing import Dict, Optional
 
 from core.engine.industry_gate import INDUSTRY_MODES
+from core.engine.portfolio import (
+    DEFAULT_OPEN_RANK_SEED, OPEN_RANK_CODE, OPEN_RANK_MODES)
 
 # 统一运行期数据目录（源码=main/data，打包=app_root/data），见 core.runtime.data_dir
 _LOCK = threading.Lock()
@@ -40,6 +42,14 @@ INDUSTRY_DEFAULTS: Dict[str, object] = {
     "industry_bear_reduce_ratio": 0.0,
     # G 大盘-行业背离看板提示（仅展示，不进决策）
     "industry_divergence_hint": False,
+    # H 开仓名额分配口径（P0，2026-12-07）：
+    #   code_order=保持到达顺序（= 池内代码升序，默认，旧行为可复现）；
+    #   random=固定种子打散（可复现的随机对照臂）；
+    #   industry=行业领先天数→行业强度→信号持续天数→信号时间→代码。
+    # 与 industry_rank_enabled 解耦：后者只控制「同行业持仓上限」。
+    "open_rank_mode": "code_order",
+    # random 档种子（固定值 → 同池同信号每次抽到同一组股票，可复现对照）
+    "open_rank_seed": 20261207,
 }
 
 
@@ -129,6 +139,15 @@ def _coerce_industry_value(key: str, value) -> object:
     if key == "industry_gate_mode":
         mode = str(value or "off").strip().lower()
         return mode if mode in INDUSTRY_MODES else "off"
+    if key == "open_rank_mode":
+        # 非法值回落默认 code_order（不静默变成别的分配口径）
+        mode = str(value or OPEN_RANK_CODE).strip().lower()
+        return mode if mode in OPEN_RANK_MODES else OPEN_RANK_CODE
+    if key == "open_rank_seed":
+        try:
+            return max(0, min(2 ** 31 - 1, int(value)))
+        except (TypeError, ValueError):
+            return DEFAULT_OPEN_RANK_SEED
     if isinstance(default, bool):
         if isinstance(value, str):
             return value.strip().lower() in ("1", "true", "yes", "on")
@@ -145,8 +164,14 @@ def _coerce_industry_value(key: str, value) -> object:
 
 
 def industry_data_needed(settings: Dict[str, object]) -> bool:
-    """任一需要行业日线数据的开关打开时返回 True（全关 → 不取数、零开销）。"""
+    """任一需要行业日线数据的开关打开时返回 True（全关 → 不取数、零开销）。
+
+    含名额分配口径：``open_rank_mode=industry`` 依赖行业状态轴，必须取数，
+    否则排序会静默退化为「信号天数→代码」（用户以为在按行业排，实际没有）。
+    """
     cfg = dict(settings or {})
+    if str(cfg.get("open_rank_mode") or OPEN_RANK_CODE) == "industry":
+        return True
     if str(cfg.get("industry_gate_mode") or "off") != "off":
         return True
     for key in ("industry_rank_enabled", "industry_weight_enabled",

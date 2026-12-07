@@ -1,10 +1,12 @@
 from datetime import datetime, date, timedelta
 from decimal import Decimal
 import json
+from types import SimpleNamespace
 
 import polars as pl
 
-from core.engine.backtest_engine import BacktestEngine
+from core.engine.backtest_engine import (
+    BacktestEngine, build_execution_audit, build_open_reject_counterfactuals)
 from core.engine.portfolio import Portfolio
 from core.engine.strategy_context import StrategyContext
 from core.engine.risk_manager import StrategyRiskManager, PortfolioRiskManager
@@ -1199,7 +1201,7 @@ def test_price_limit_data_start_at_range_begin_not_treated_as_new_listing(caplog
 # ===========================================================================
 def test_max_holdings_rejects_open_when_portfolio_full():
     """组合已持 3 只（去重计数，跨策略合并）、max_holdings=3 → 第 4 只 OPEN 被拒
-    + 决策事件（gate=max_holdings、layer=portfolio、message 含「组合持仓数 3/3」）。"""
+    + 决策事件（gate=max_holdings、layer=portfolio、message 含「组合名额已满」）。"""
     stock = "600000.SH"  # 第 4 只：仅它有行情与信号
     klines = _klines(stock, [
         (datetime(2026, 7, 29), Decimal("10"), Decimal("10.3"), Decimal("9.9"), Decimal("10"), 1000),
@@ -1222,7 +1224,8 @@ def test_max_holdings_rejects_open_when_portfolio_full():
     assert events[0]["layer"] == "portfolio"
     assert events[0]["action"] == "block"
     assert events[0]["stock_code"] == stock
-    assert "组合持仓数 3/3" in events[0]["message"]
+    assert "组合名额已满" in events[0]["message"]
+    assert "持仓 3" in events[0]["message"]
 
 
 def test_max_holdings_unset_keeps_old_behavior():
@@ -1244,6 +1247,78 @@ def test_max_holdings_unset_keeps_old_behavior():
 
     assert len(result["trades"]) == 1
     assert not any(d["gate"] == "max_holdings" for d in result["decisions"])
+
+
+def test_open_reject_counterfactual_forward_returns():
+    """P2：名额拒绝样本以「决策日之后首个交易日开盘价」为基准，向后数 5/10/20 日。"""
+    stock = "600000.SH"
+    days = [datetime(2026, 1, 1) + timedelta(days=i) for i in range(22)]
+    klines = _klines(stock, [
+        (d, Decimal(10 + i), Decimal(10 + i), Decimal(10 + i),
+         Decimal(10 + i), 1000) for i, d in enumerate(days)])
+    decisions = [
+        {"gate": "max_holdings", "action": "block", "stock_code": stock,
+         "bar_time": days[0]},
+        {"gate": "max_positions_full", "action": "block", "stock_code": stock,
+         "bar_time": days[0]},
+        {"gate": "market_gate", "action": "block", "stock_code": stock,
+         "bar_time": days[0]},
+    ]
+    out = build_open_reject_counterfactuals(decisions, klines)
+    assert out["rejected_samples"] == 2
+    assert out["baseline"] == "next_open"
+    # 基准 = days[1] 开盘 11；5 日后 days[6] 收盘 16 → 16/11-1
+    assert round(out["overall"]["5"]["mean"], 6) == round(16 / 11 - 1, 6)
+    assert round(out["overall"]["10"]["mean"], 6) == round(21 / 11 - 1, 6)
+    assert round(out["overall"]["20"]["mean"], 6) == round(31 / 11 - 1, 6)
+    assert out["overall"]["5"]["n"] == 2
+    assert out["by_gate"]["max_holdings"]["20"]["n"] == 1
+
+
+def test_open_reject_counterfactual_dedupes_overlapping_signal_runs():
+    """同一 (闸门, 策略, 代码) 20 交易日内连续被拒只留首条，窗口不重叠。"""
+    stock = "600000.SH"
+    days = [datetime(2026, 1, 1) + timedelta(days=i) for i in range(40)]
+    klines = _klines(stock, [
+        (d, Decimal(10 + i), Decimal(10 + i), Decimal(10 + i),
+         Decimal(10 + i), 1000) for i, d in enumerate(days)])
+    decisions = [
+        {"gate": "max_holdings", "action": "block", "stock_code": stock,
+         "strategy_id": 1, "bar_time": days[i]} for i in (0, 1, 2, 3)
+    ] + [
+        # 隔开 20 个交易日以上属于新信号段，重新计入
+        {"gate": "max_holdings", "action": "block", "stock_code": stock,
+         "strategy_id": 1, "bar_time": days[30]},
+        # 不同策略是独立样本
+        {"gate": "max_holdings", "action": "block", "stock_code": stock,
+         "strategy_id": 2, "bar_time": days[1]},
+    ]
+    out = build_open_reject_counterfactuals(decisions, klines)
+    assert out["rejected_samples"] == 6
+    assert out["effective_samples"] == 3
+    assert out["overlap_skipped"] == 3
+    assert out["overall"]["5"]["n"] == 3
+
+
+def test_execution_audit_defers_shrink_cap_and_gap_histogram():
+    decisions = [
+        {"gate": "price_limit", "action": "defer"},
+        {"gate": "volume_cap_defer", "action": "defer"},
+        {"gate": "volume_cap_shrink", "requested_qty": 1000, "final_qty": 400},
+        {"gate": "limit_not_filled", "action": "defer"},
+    ]
+    trade = SimpleNamespace(
+        stock_code="600000.SH", trade_time=datetime(2026, 1, 2, 9, 30),
+        ref_price=Decimal("10.4"))
+    out = build_execution_audit(
+        decisions, [trade], {"buy_orders": 4, "amount_cap_hits": 1},
+        {("600000.SH", date(2026, 1, 2)): Decimal("10")})
+    assert out["fills"] == 1
+    assert out["defer_events"] == 3
+    assert out["defer_rate"] == 0.75
+    assert out["volume_reduction_ratio"] == 0.6
+    assert out["amount_cap_hit_rate"] == 0.25
+    assert out["open_gap_histogram"]["counts"] == [0, 0, 0, 0, 1, 0]
 
 
 # ===========================================================================

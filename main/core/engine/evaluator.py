@@ -1,7 +1,33 @@
 import math
 from collections import deque
-from decimal import Decimal
+from decimal import Decimal, InvalidOperation, localcontext
 from typing import List, Optional, Tuple
+
+
+def _q(value) -> Optional[Decimal]:
+    """量化到 4 位小数；None / NaN / Inf 一律返回 None，不抛异常。
+
+    极短回测窗口（几个交易日翻倍）的 CAGR 可超过 1e27，零波动区间的下行偏差
+    可能是 NaN——默认精度下 ``quantize`` 会抛 InvalidOperation，把整条评估和
+    详情页一起打断。这里加宽精度并过滤非有限值。
+    """
+    if value is None:
+        return None
+    try:
+        dec = Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    if not dec.is_finite():
+        return None
+    digits = len(dec.as_tuple().digits)
+    with localcontext() as ctx:
+        ctx.prec = max(50, digits + 6)
+        try:
+            return dec.quantize(Decimal("0.0001"))
+        except InvalidOperation:
+            # 位数仍超出上下文容量（如 4 个交易日涨 1100 倍的年化）→ 该指标没有
+            # 经济含义，返回 None 而不是让整条评估失败。
+            return None
 
 # 无风险年化利率，Sharpe/Sortino 计算用。提为常量消除魔法数字（审计 #33）。
 RISK_FREE_RATE = 0.02
@@ -254,40 +280,31 @@ class Evaluator:
         # ---- 路径 / 分布（FR-3）----
         path_metrics = self._compute_path_metrics(daily_rows, daily_returns)
 
+        # 极短窗口（3 个交易日翻倍）CAGR 可超 1e27，零波动时下行偏差又可能是 NaN：
+        # 默认 quantize 会抛 InvalidOperation 把整条评估打断。统一走 _q（NaN/Inf
+        # 返回 None，宽度放大到 50 位）。
         result = {
             "total_return": total_return,
-            "annual_return": Decimal(str(annual_return)).quantize(Decimal("0.0001")),
+            "annual_return": _q(annual_return),
             "max_drawdown": max_dd,
-            "volatility": Decimal(str(volatility)).quantize(Decimal("0.0001")),
-            "sharpe_ratio": (
-                Decimal(str(sharpe)).quantize(Decimal("0.0001"))
-                if sharpe is not None else None
-            ),
-            "sortino_ratio": (
-                Decimal(str(sortino)).quantize(Decimal("0.0001"))
-                if sortino is not None else None
-            ),
+            "volatility": _q(volatility),
+            "sharpe_ratio": _q(sharpe),
+            "sortino_ratio": _q(sortino),
             # 年化下行波动率：与索提诺分母同口径（负收益日均方根 × √年化因子）
-            "downside_volatility": Decimal(str(downside_dev)).quantize(Decimal("0.0001")),
-            "calmar_ratio": Decimal(str(calmar)).quantize(Decimal("0.0001")) if calmar is not None else None,
+            "downside_volatility": _q(downside_dev),
+            "calmar_ratio": _q(calmar),
             "win_rate": trade_metrics["win_rate"],
             "profit_factor": trade_metrics["profit_factor"],
             "total_trades": trade_metrics["total_trades"],
             "closed_trades": trade_metrics["closed_trades"],
             "benchmark_return": benchmark_return,
             "avg_holding_days": trade_metrics["avg_holding_days"],
-            "var_95": (
-                Decimal(str(var_95)).quantize(Decimal("0.0001"))
-                if var_95 is not None else None
-            ),
-            "cvar_95": (
-                Decimal(str(cvar)).quantize(Decimal("0.0001"))
-                if cvar is not None else None
-            ),
+            "var_95": _q(var_95),
+            "cvar_95": _q(cvar),
             "avg_recovery_days": recovery["avg_recovery_days"],
             "max_recovery_days": recovery["max_recovery_days"],
-            "ulcer_index": Decimal(str(ulcer)).quantize(Decimal("0.0001")),
-            "return_stability": Decimal(str(r2)).quantize(Decimal("0.0001")),
+            "ulcer_index": _q(ulcer),
+            "return_stability": _q(r2),
             **relative,
             **cost_metrics,
             **utilization,

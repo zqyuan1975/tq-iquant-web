@@ -16,7 +16,7 @@ A, B, C = "600019.SH", "600028.SH", "601857.SH"
 I1, I2 = "881002.SH", "881005.SH"
 
 
-def _mk(max_holdings=5, rank=True, cap=2, ind=None):
+def _mk(max_holdings=5, rank=True, cap=2, ind=None, mode=None):
     pm = PortfolioRiskManager(max_drawdown=Decimal("0.2"),
                               daily_loss_limit=Decimal("0.05"))
     port = Portfolio(portfolio_id=1, initial_capital=Decimal("100000"),
@@ -30,10 +30,13 @@ def _mk(max_holdings=5, rank=True, cap=2, ind=None):
     port.strategies.append(ctx)
     port.max_holdings = max_holdings
     port.current_industry_gate = ind
-    port.configure_industry({
+    settings = {
         "industry_rank_enabled": rank,
         "industry_max_per_industry": cap,
-    })
+    }
+    if mode is not None:
+        settings["open_rank_mode"] = mode
+    port.configure_industry(settings)
     return port, ctx
 
 
@@ -67,17 +70,21 @@ def _run(port, ctx, codes):
     return port.on_bar(_bar(*codes))
 
 
-def test_rank_disabled_keeps_original_path():
+def test_code_order_keeps_arrival_order_but_caps_slots():
+    """P0：code_order 档保持到达顺序（= 旧「先到先得」），但名额不再超开。
+
+    旧实现在此场景（max_holdings=1、同 bar 两只 OPEN）会开出 2 只：max_holdings
+    只数已成交持仓、不数同 bar 已分配。修复后第 2 只必须被拦。
+    """
     ind = _ind({A: (I1, 30, 80.0), B: (I2, 5, 50.0)})
     port, ctx = _mk(max_holdings=1, rank=False, ind=ind)
     orders = _run(port, ctx, [A, B])
-    # 原路径：max_holdings 只数已成交持仓（同 bar 两只都会过闸），且不做行业排序
-    assert [o.stock_code for o in orders] == [A, B]
+    assert [o.stock_code for o in orders] == [A]
 
 
 def test_rank_prefers_industry_lead_days():
     ind = _ind({A: (I1, 30, 80.0), B: (I2, 5, 50.0)})
-    port, ctx = _mk(max_holdings=1, rank=True, ind=ind)
+    port, ctx = _mk(max_holdings=1, rank=True, ind=ind, mode="industry")
     orders = _run(port, ctx, [B, A])   # 顺序故意反过来
     assert len(orders) == 1
     assert orders[0].stock_code == A

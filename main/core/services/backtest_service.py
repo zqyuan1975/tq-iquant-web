@@ -35,7 +35,7 @@ from core.models import (
     BacktestRobustnessAnalysis, BacktestPersistenceAnalysis, WalkForwardRun,
     ParamPerturbRun, CorporateAction,
 )
-from core.engine.backtest_engine import BacktestEngine
+from core.engine.backtest_engine import BacktestEngine, build_execution_audit
 from core.engine.corporate_actions import (
     CORPORATE_ACTION_VERSION, build_timeline_from_rows,
 )
@@ -1058,6 +1058,10 @@ LIVE_BRIDGE_ADJUST_MODE = "none"
 #: v2（2026-11-22）：默认档由 front 改为 exact，公式信号统一不复权。
 #: 版本号进 params_snapshot → 旧记录与新记录天然不可混比（显式可见）。
 PRICE_CALIBER_VERSION = "price_caliber_v2"
+#: 开仓名额分配口径版本（P0，2026-12-07）：max_holdings 计入同 bar 已分配/在途、
+#: 名额被拒可回补、普通路径与行业排序合并为单一分配入口。以上都改变「哪几只
+#: 股票拿到名额」→ 结果数值变化；旧记录缺该键即口径未知，不得与新结果混比。
+OPEN_RANK_VERSION = "open_rank_v1"
 
 
 def _fetch_adjust_mode(dividend_mode: str) -> str:
@@ -1247,7 +1251,8 @@ def build_params_snapshot(ps, dividend_mode: str = "exact",
                           gate_summary: dict | None = None,
                           corporate_actions: dict | None = None,
                           pool_timeline: dict | None = None,
-                          execution: dict | None = None) -> str:
+                          execution: dict | None = None,
+                          open_rank: dict | None = None) -> str:
     # 门控开关未显式传入时跟随组合配置（指纹/快照共用同一口径）
     if market_gate_enabled is None:
         market_gate_enabled = bool(getattr(ps, "market_gate_enabled", False))
@@ -1389,6 +1394,15 @@ def build_params_snapshot(ps, dividend_mode: str = "exact",
         "volume_limit_enabled": False,
         "adaptive_slippage_enabled": False,
         "daily_close_peak_enabled": False,
+    }
+    # 开仓名额分配口径（P0，2026-12-07）：mode=code_order/random/industry，
+    # 决定同一 bar 多个 OPEN 候选里「谁拿名额」→ 直接改变成交明细与收益曲线。
+    # 版本号恒定写入（旧记录缺该键 = 旧口径，口径未知 → 不可混比）。
+    _open_rank = dict(open_rank or {})
+    payload["open_rank"] = {
+        "version": OPEN_RANK_VERSION,
+        "mode": str(_open_rank.get("mode") or "code_order"),
+        "seed": _open_rank.get("seed"),
     }
     # 资金池（0021 A5）：开关开启才冻结版本口径；关闭（默认）不写该键，
     # 保证旧快照逐位一致。额度快照 entitlement_json 由 B3 接入后随快照写入。
@@ -3620,6 +3634,32 @@ def _caliber_stale(record) -> Tuple[bool, Optional[str]]:
     return caliber_stale_from_snapshot(getattr(record, "params_snapshot", None))
 
 
+def open_rank_from_snapshot(raw) -> Tuple[Optional[str], Optional[str], bool]:
+    """(version, mode, 是否旧口径)：名额分配口径只读解析。
+
+    旧记录没有 ``open_rank`` 键（P0 之前的名额分配是「代码升序先到先得 +
+    max_holdings 不数同 bar 已分配」）→ version/mode 为 None 且 stale=True，
+    供前端标注「与修复后结果不可混比」。不写库、不抛异常。
+    """
+    if not raw:
+        return None, None, True
+    snap = raw
+    if isinstance(raw, str):
+        try:
+            snap = json.loads(raw)
+        except (TypeError, ValueError):
+            return None, None, True
+    if not isinstance(snap, dict):
+        return None, None, True
+    block = snap.get("open_rank")
+    if not isinstance(block, dict):
+        return None, None, True
+    version = block.get("version") or None
+    mode = block.get("mode") or None
+    stale = version != OPEN_RANK_VERSION
+    return version, mode, stale
+
+
 def _serialize_record(r: BacktestRecord) -> dict:
     out = {
         "id": r.id,
@@ -3655,6 +3695,12 @@ def _serialize_record(r: BacktestRecord) -> dict:
     stale, stale_reason = _caliber_stale(r)
     out["caliber_stale"] = stale
     out["caliber_stale_reason"] = stale_reason
+    # 名额分配口径（P0，2026-12-07）：旧记录缺键 → stale=True，不参与混比
+    rank_version, rank_mode, rank_stale = open_rank_from_snapshot(
+        getattr(r, "params_snapshot", None))
+    out["open_rank_version"] = rank_version
+    out["open_rank_mode"] = rank_mode
+    out["open_rank_stale"] = rank_stale
     return out
 
 
@@ -4399,6 +4445,554 @@ def build_cost_capacity(
     }
 
 
+def _capital_metric_row(snaps: list, values: List[float]) -> dict:
+    """用统一 Evaluator 计算一组净值的风险收益指标（只取本面板需要的字段）。"""
+    if len(values) < 2:
+        return {}
+    ev = Evaluator().evaluate([
+        {"snap_date": s.snap_date, "total_value": v, "market_value": 0}
+        for s, v in zip(snaps, values)
+    ])
+    days = max((snaps[-1].snap_date - snaps[0].snap_date).days, 1)
+    years = max(days / 365.25, 1 / 365.25)
+    return {
+        "total_return": _f(ev.get("total_return")),
+        "annual_return": _f(ev.get("annual_return")),
+        "max_drawdown": _f(ev.get("max_drawdown")),
+        "volatility": _f(ev.get("volatility")),
+        "sharpe_ratio": _f(ev.get("sharpe_ratio")),
+        "calmar_ratio": _f(ev.get("calmar_ratio")),
+        "absolute_pnl": round(values[-1] - values[0], 2),
+        "annual_absolute_pnl": round((values[-1] - values[0]) / years, 2),
+    }
+
+
+def _fixed_capital_drawdown(values: List[float], capacity: float) -> Optional[float]:
+    """固定本金风险口径：权益峰谷绝对差始终除以固定容量 C。"""
+    if not values or capacity <= 0:
+        return None
+    peak = values[0]
+    worst = 0.0
+    for value in values:
+        peak = max(peak, value)
+        worst = max(worst, (peak - value) / capacity)
+    return worst
+
+
+def _fixed_capital_metric_row(snaps: list, nav: List[float], capacity: float,
+                              seg_start: Optional[int]) -> dict:
+    """封顶生效后的固定本金指标，不将改造净值误交给 CAGR 评估器。"""
+    if seg_start is None:
+        return {key: None for key in (
+            "total_return", "annual_return", "max_drawdown", "volatility",
+            "sharpe_ratio", "calmar_ratio", "absolute_pnl", "annual_absolute_pnl")}
+    nav_ref = nav[seg_start]
+    values = [capacity + (value - nav_ref) for value in nav[seg_start:]]
+    returns = [(nav[i] - nav[i - 1]) / capacity
+               for i in range(seg_start + 1, len(nav))]
+    days = max((snaps[-1].snap_date - snaps[seg_start].snap_date).days, 1)
+    years = max(days / 365.25, 1 / 365.25)
+    total_return = (values[-1] - capacity) / capacity
+    annual_return = sum(returns) / len(returns) * 243 if returns else None
+    volatility = None
+    if len(returns) >= 2:
+        mean = sum(returns) / len(returns)
+        volatility = math.sqrt(
+            sum((value - mean) ** 2 for value in returns) / (len(returns) - 1)
+        ) * math.sqrt(243)
+    max_drawdown = _fixed_capital_drawdown(values, capacity)
+    absolute_pnl = values[-1] - capacity
+    return {
+        "total_return": round(total_return, 6),
+        "annual_return": round(annual_return, 6) if annual_return is not None else None,
+        "max_drawdown": round(max_drawdown, 6) if max_drawdown is not None else None,
+        "volatility": round(volatility, 6) if volatility is not None else None,
+        "sharpe_ratio": (round(annual_return / volatility, 4)
+                         if annual_return is not None and volatility else None),
+        "calmar_ratio": (round(annual_return / max_drawdown, 4)
+                         if annual_return is not None and max_drawdown else None),
+        "absolute_pnl": round(absolute_pnl, 2),
+        "annual_absolute_pnl": round(absolute_pnl / years, 2),
+    }
+
+
+def _max_drawdown_of(values: List[float]) -> Optional[float]:
+    if not values:
+        return None
+    peak = values[0]
+    worst = 0.0
+    for value in values:
+        peak = max(peak, value)
+        if peak > 0:
+            worst = max(worst, (peak - value) / peak)
+    return worst
+
+
+def _rebuild_daily_holdings(snaps: list, trades: list) -> List[int]:
+    """按成交数量重建每日持仓代码数（旧记录没有 positions_json 的只读近似）。
+
+    只用于「持仓数 vs 上限」展示，不参与任何回测/成交决策。送转不改变代码是否
+    仍持有；极端的公司行为数量缺口由 ``source`` 字段显式标注，避免冒充实盘持仓。
+    """
+    by_day: Dict[date, list] = {}
+    for t in trades or []:
+        if t.bar_time is not None:
+            by_day.setdefault(t.bar_time.date(), []).append(t)
+    quantities: Dict[str, float] = {}
+    result = []
+    for snap in snaps:
+        day = snap.snap_date
+        for t in by_day.get(day, []):
+            qty = float(t.quantity or 0)
+            sign = 1.0 if t.trade_type == "BUY" else -1.0
+            quantities[t.stock_code] = quantities.get(t.stock_code, 0.0) + sign * qty
+            if abs(quantities[t.stock_code]) < 1e-8:
+                quantities.pop(t.stock_code, None)
+        result.append(sum(1 for qty in quantities.values() if qty > 1e-8))
+    return result
+
+
+def _wan_text(value) -> str:
+    """容量文案用的 万元 缩写（保持两位小数，不引入千分位以避免与前端格式冲突）。"""
+    try:
+        amount = float(value or 0)
+    except (TypeError, ValueError):
+        return "—"
+    if abs(amount) >= 1e8:
+        return "%.2f 亿" % (amount / 1e8)
+    return "%.2f 万" % (amount / 1e4)
+
+
+def _capacity_note(max_holdings: int, portfolio_max_holdings: int,
+                   per_order_cap: float, capacity: float,
+                   strategy_capacity: Optional[float],
+                   portfolio_bound: float, strategy_slots: list) -> str:
+    """把容量公式写成一句人话，避免多策略时「N 只 × 单仓 X」误导。"""
+    if strategy_capacity is not None and len(strategy_slots) > 1:
+        parts = " + ".join("%d 仓 × %s" % (positions, _wan_text(cap))
+                           for positions, cap in strategy_slots)
+        return ("策略级可部署 %s（%s），组合名额上界 %d 只 × %s = %s，取严 = %s"
+                % (_wan_text(strategy_capacity), parts, portfolio_max_holdings,
+                   _wan_text(max(cap for _, cap in strategy_slots)),
+                   _wan_text(portfolio_bound), _wan_text(capacity)))
+    if strategy_slots:
+        positions, cap = strategy_slots[0]
+        return ("有效名额 %d（组合上限 %d 只与策略 %d 仓取严）× 单仓 %s = %s"
+                % (max_holdings, portfolio_max_holdings, positions,
+                   _wan_text(cap), _wan_text(capacity)))
+    return ("有效名额 %d（组合上限 %d 只）× 最小单仓 %s = %s；策略未配置仓位上限时"
+            "按最保守口径估算"
+            % (max_holdings, portfolio_max_holdings, _wan_text(per_order_cap),
+               _wan_text(capacity)))
+
+
+def build_capital_caliber(snaps: list, trades: list, params_snapshot) -> Optional[dict]:
+    """P1：净值口径 vs 固定实盘容量口径（只读分析，不改回测结果）。
+
+    有效名额取组合 max_holdings 与策略 max_positions 合计的严格上限；容量 C =
+    min(Σ 策略仓位上限×该策略单仓上限, 组合名额上限×最大单仓)，多策略不再用
+    最小单仓一刀切。净值首次达到 C 的日记为 seg_start：此前不计算固定本金收益；
+    此后 E=C+(NAV-NAV_ref)，日收益=日盈亏/C，年化=日均收益×243，回撤=权益峰谷
+    差/C。单仓上限固定是刻意的实盘约束。
+
+    两个口径必须同区间才可比：``nav`` 指 seg_start 起的净值口径（与容量口径同
+    窗口），``nav_full`` 保留全期记账口径。混用会把「稀释」说小。
+    """
+    if len(snaps or []) < 2:
+        return None
+    try:
+        params = (json.loads(params_snapshot)
+                  if isinstance(params_snapshot, str) else (params_snapshot or {}))
+    except (TypeError, ValueError):
+        params = {}
+    portfolio_max_holdings = int(params.get("max_holdings") or 0)
+    strategy_rows = params.get("strategies") or []
+    caps = []
+    position_limits = []
+    strategy_slots = []          # [(max_positions, max_order_amount)] 两者均 >0 才计入
+    for row in strategy_rows:
+        try:
+            cap = float(row.get("max_order_amount") or 0)
+            positions = int(row.get("max_positions") or 0)
+        except (TypeError, ValueError, AttributeError):
+            cap, positions = 0.0, 0
+        if cap > 0:
+            caps.append(cap)
+            if positions > 0:
+                strategy_slots.append((positions, cap))
+        position_limits.append(positions)
+    if portfolio_max_holdings <= 0 or not caps:
+        return None
+    max_holdings = portfolio_max_holdings
+    if position_limits and all(value > 0 for value in position_limits):
+        max_holdings = min(max_holdings, sum(position_limits))
+    per_order_cap = min(caps)
+    # 容量口径：策略级可部署资金 Σ(仓位上限 × 该策略单仓上限)，再与组合名额上界
+    # (组合持仓上限 × 最大单仓) 取严。旧实现用「有效名额 × 最小单仓」：单策略时
+    # 与 Σ 等价，多策略（A 10仓×60万 + B 10仓×30万）会少算 33%，年化被虚高。
+    strategy_capacity = (sum(positions * cap for positions, cap in strategy_slots)
+                         or None)
+    portfolio_bound = float(portfolio_max_holdings * max(caps))
+    if strategy_capacity is not None:
+        capacity = float(min(strategy_capacity, portfolio_bound))
+        capacity_rule = ("min(Σ strategy.max_positions×max_order_amount, "
+                         "portfolio.max_holdings×max(max_order_amount))")
+    else:
+        # 无 max_positions 配置时无法做策略级加总，退回旧口径（偏保守）
+        capacity = float(max_holdings * per_order_cap)
+        capacity_rule = "effective_max_holdings × min(strategy.max_order_amount)"
+    if capacity <= 0:
+        return None
+
+    snaps = sorted(snaps, key=lambda s: s.snap_date)
+    nav = [float(s.total_value or 0) for s in snaps]
+    seg_start = next((i for i, value in enumerate(nav) if value >= capacity), None)
+    capacity_nav = list(nav)
+    if seg_start is not None:
+        nav_ref = nav[seg_start]
+        capacity_nav[seg_start:] = [capacity + (v - nav_ref) for v in nav[seg_start:]]
+
+    holdings = _rebuild_daily_holdings(snaps, trades)
+    series = []
+    for i, snap in enumerate(snaps):
+        mv = float(snap.market_value or 0)
+        series.append({
+            "date": snap.snap_date.isoformat(),
+            "nav": round(nav[i], 2),
+            "capacity_nav": round(capacity_nav[i], 2),
+            "nav_utilization": round(mv / nav[i], 6) if nav[i] > 0 else None,
+            "capacity_utilization": round(mv / capacity, 6),
+            "capacity_return": (
+                round((capacity_nav[i] - capacity) / capacity, 6)
+                if seg_start is not None and i >= seg_start else None),
+            "holdings": holdings[i],
+        })
+
+    yearly = []
+    years = sorted({s.snap_date.year for s in snaps})
+    for year in years:
+        indices = [i for i, s in enumerate(snaps) if s.snap_date.year == year]
+        if not indices:
+            continue
+        first, last = indices[0], indices[-1]
+        prev = max(0, first - 1)
+        nav_window = nav[prev:last + 1]
+        cap_active = seg_start is not None and last >= seg_start
+        cap_prev = max(first - 1, seg_start) if cap_active else prev
+        cap_window = capacity_nav[cap_prev:last + 1]
+        cap_pnl = (capacity_nav[last] - capacity_nav[cap_prev]
+                   if cap_active else None)
+        # 容量利用率只在封顶生效后有意义：封顶前资金随净值缩放，除以固定容量
+        # 会得到一个「0.7%」的伪低值，容易被读成「利用率极低」。
+        active_indices = [i for i in indices
+                          if seg_start is not None and i >= seg_start]
+        yearly.append({
+            "year": year,
+            "trading_days": len(indices),
+            "nav_return": (nav[last] / nav[prev] - 1) if nav[prev] > 0 else None,
+            "capacity_return": cap_pnl / capacity if cap_pnl is not None else None,
+            "nav_max_drawdown": _max_drawdown_of(nav_window),
+            "capacity_max_drawdown": (
+                _fixed_capital_drawdown(cap_window, capacity) if cap_active else None),
+            "capacity_pnl": round(cap_pnl, 2) if cap_pnl is not None else None,
+            "avg_capacity_utilization": (
+                sum(series[i]["capacity_utilization"] for i in active_indices)
+                / len(active_indices) if active_indices else None),
+            "avg_holdings": sum(holdings[i] for i in indices) / len(indices),
+            "capacity_partial": bool(cap_active and first < seg_start),
+        })
+
+    seg_snaps = snaps[seg_start:] if seg_start is not None else snaps
+    seg_nav = nav[seg_start:] if seg_start is not None else nav
+    return _json_safe({
+        "version": "capital_caliber_v3",
+        "max_holdings": max_holdings,
+        "portfolio_max_holdings": portfolio_max_holdings,
+        "per_order_cap": per_order_cap,
+        "strategy_capacity": strategy_capacity,
+        "portfolio_bound": portfolio_bound,
+        "capacity": capacity,
+        "capacity_rule": capacity_rule,
+        "capacity_note": _capacity_note(
+            max_holdings, portfolio_max_holdings, per_order_cap, capacity,
+            strategy_capacity, portfolio_bound, strategy_slots),
+        "annualization_days": 243,
+        "return_method": "arithmetic_mean_daily_pnl_over_capacity",
+        "drawdown_method": "peak_to_trough_over_fixed_capacity",
+        "seg_start": snaps[seg_start].snap_date.isoformat() if seg_start is not None else None,
+        "capacity_active": seg_start is not None,
+        "holdings_source": "rebuilt_from_trades",
+        # 同区间（seg_start 起）净值口径：与容量列可比
+        "nav": _capital_metric_row(seg_snaps, seg_nav),
+        "nav_scope": "since_seg_start" if seg_start is not None else "full_period",
+        # 全期记账口径：仍保留，供报告头与「稀释」对照
+        "nav_full": _capital_metric_row(snaps, nav),
+        "capacity_metrics": _fixed_capital_metric_row(
+            snaps, nav, capacity, seg_start),
+        "yearly": yearly,
+        "series": series,
+    })
+
+
+def _trade_number(trade, key) -> float:
+    value = _event_field(trade, key)
+    try:
+        return float(value or 0)
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def _realized_contributions(trades: list, start: date, end: date) -> dict:
+    """区间内卖出成交的 FIFO 已实现盈亏，按股票/策略归因。
+
+    不是个股浮动盈亏归因：历史快照没有逐日持仓价格，不能把现金流当贡献。
+    """
+    lots: Dict[str, List[List[float]]] = {}
+    by_stock: Dict[str, dict] = {}
+    by_strategy: Dict[int, dict] = {}
+
+    def bucket(table, key):
+        return table.setdefault(key, {"realized_pnl": 0.0, "turnover": 0.0,
+                                      "buy_count": 0, "sell_count": 0})
+    ordered = sorted(trades or [], key=lambda t: (_event_field(t, "bar_time")
+                                                or datetime.min))
+    for t in ordered:
+        trade_day = _event_field(t, "bar_time")
+        trade_day = trade_day.date() if isinstance(trade_day, datetime) else trade_day
+        code = _event_field(t, "stock_code")
+        kind = str(getattr(_event_field(t, "trade_type"), "value",
+                           _event_field(t, "trade_type"))).upper()
+        qty = max(0.0, _trade_number(t, "quantity"))
+        amount = abs(_trade_number(t, "amount"))
+        fees = (_trade_number(t, "commission") + _trade_number(t, "stamp_duty")
+                + _trade_number(t, "transfer_fee"))
+        in_window = trade_day is not None and start <= trade_day <= end
+        strategy_id = _event_field(t, "strategy_id")
+        if kind == "BUY":
+            if qty > 0:
+                lots.setdefault(code, []).append([qty, (amount + fees) / qty])
+            if in_window:
+                for table, key in ((by_stock, code), (by_strategy, strategy_id)):
+                    row = bucket(table, key)
+                    row["buy_count"] += 1
+                    row["turnover"] += amount
+            continue
+        if kind != "SELL" or qty <= 0:
+            continue
+        remaining = qty
+        realized = 0.0
+        matched_qty = 0.0
+        code_lots = lots.setdefault(code, [])
+        while remaining > 1e-8 and code_lots:
+            lot = code_lots[0]
+            take = min(remaining, lot[0])
+            # 卖出净收入按本次实际卖出占比分摊；成本按 FIFO 单位成本
+            realized += (amount - fees) * (take / qty) - take * lot[1]
+            matched_qty += take
+            lot[0] -= take
+            remaining -= take
+            if lot[0] <= 1e-8:
+                code_lots.pop(0)
+        if in_window:
+            for table, key in ((by_stock, code), (by_strategy, strategy_id)):
+                row = bucket(table, key)
+                row["sell_count"] += 1
+                row["turnover"] += amount
+                if matched_qty > 0:
+                    row["realized_pnl"] += realized
+    def rows(table):
+        return [
+            {"key": key, **{k: round(v, 4) if isinstance(v, float) else v
+                           for k, v in row.items()}}
+            for key, row in sorted(table.items(),
+                                   key=lambda item: item[1]["realized_pnl"])
+            if row["buy_count"] or row["sell_count"]
+        ]
+    return {"by_stock": rows(by_stock)[:10], "by_strategy": rows(by_strategy)[:10]}
+
+
+def build_drawdown_episodes(snaps: list, trades: list, limit: int = 5) -> list:
+    """P4：完整峰谷回撤段 + 成交 FIFO 实现盈亏归因（只读）。"""
+    snaps = sorted(snaps or [], key=lambda s: s.snap_date)
+    if len(snaps) < 2:
+        return []
+    values = [float(s.total_value or 0) for s in snaps]
+    episodes = []
+    peak_idx = 0
+    active = None
+    for i, value in enumerate(values[1:], start=1):
+        if value >= values[peak_idx]:
+            if active is not None:
+                active["recovery_index"] = i
+                episodes.append(active)
+                active = None
+            peak_idx = i
+            continue
+        if active is None:
+            active = {"peak_index": peak_idx, "trough_index": i,
+                      "recovery_index": None}
+        elif value < values[active["trough_index"]]:
+            active["trough_index"] = i
+    if active is not None:
+        episodes.append(active)
+
+    result = []
+    for ep in episodes:
+        p, t = ep["peak_index"], ep["trough_index"]
+        peak_value, trough_value = values[p], values[t]
+        if peak_value <= 0 or trough_value >= peak_value:
+            continue
+        peak_day, trough_day = snaps[p].snap_date, snaps[t].snap_date
+        recovery_idx = ep["recovery_index"]
+        contrib = _realized_contributions(trades, peak_day, trough_day)
+        sell_count = sum(int(x.get("sell_count") or 0)
+                         for x in contrib["by_stock"])
+        # 区间内几乎没有卖出成交时（2~3 天的急跌回撤），FIFO 已实现盈亏解释不了
+        # 净值下跌，显式标注「不适用」而不是给出 −26 元的伪贡献。
+        explainable = sell_count > 0
+        result.append({
+            "peak_date": peak_day.isoformat(),
+            "trough_date": trough_day.isoformat(),
+            "recovery_date": (snaps[recovery_idx].snap_date.isoformat()
+                              if recovery_idx is not None else None),
+            "depth": (peak_value - trough_value) / peak_value,
+            "absolute_pnl": round(trough_value - peak_value, 2),
+            "duration_days": (trough_day - peak_day).days,
+            "recovery_days": ((snaps[recovery_idx].snap_date - trough_day).days
+                              if recovery_idx is not None else None),
+            "attribution_basis": "trade_fifo_realized_only",
+            "attribution_applicable": explainable,
+            "sell_count": sell_count,
+            "contributors": contrib["by_stock"] if explainable else [],
+            "strategy_contributors": contrib["by_strategy"] if explainable else [],
+        })
+    result.sort(key=lambda x: x["depth"], reverse=True)
+    return _json_safe(result[:limit])
+
+
+def build_reconciliation(snaps: list, trades: list, params_snapshot,
+                         evaluations: Optional[dict] = None,
+                         strategy_snapshots: Optional[list] = None) -> dict:
+    """P4：净值/收益/成交/现金勾稽自检；异常由前端标红。
+
+    已知外部现金流（分红、equity_cap distribute、资金池）存在时，现金勾稽只作
+    提示，不把无法从成交明细解释的分红/出金误判成引擎错账。
+    """
+    snaps = sorted(snaps or [], key=lambda s: s.snap_date)
+    try:
+        params = (json.loads(params_snapshot)
+                  if isinstance(params_snapshot, str) else (params_snapshot or {}))
+    except (TypeError, ValueError):
+        params = {}
+    checks = []
+
+    def add(key, label, max_error, tolerance, samples, note="", severity="error",
+            result: Optional[bool] = None):
+        passed = (None if not samples else max_error <= tolerance) if result is None else result
+        checks.append({"key": key, "label": label, "passed": passed,
+                       "max_error": max_error if samples else None,
+                       "tolerance": tolerance, "samples": samples,
+                       "severity": severity, "note": note})
+
+    identity_errors = [abs(float(s.total_value or 0) - float(s.cash or 0)
+                           - float(s.market_value or 0)) for s in snaps]
+    add("nav_identity", "净值 = 现金 + 持仓市值",
+        max(identity_errors, default=0.0), 0.05, len(identity_errors))
+
+    daily_errors = []
+    cumulative_errors = []
+    initial = float(params.get("initial_capital") or 0)
+    for i, snap in enumerate(snaps):
+        current = float(snap.total_value or 0)
+        if i > 0 and _f(snap.daily_return) is not None:
+            prev = float(snaps[i - 1].total_value or 0)
+            if prev > 0:
+                daily_errors.append(abs(float(snap.daily_return) - (current / prev - 1)))
+        if initial > 0 and _f(snap.cumulative_return) is not None:
+            cumulative_errors.append(abs(float(snap.cumulative_return) - (current / initial - 1)))
+    add("daily_return", "日收益与相邻净值一致", max(daily_errors, default=0.0),
+        1e-5, len(daily_errors))
+    add("cumulative_return", "累计收益与初始本金一致",
+        max(cumulative_errors, default=0.0), 1e-5, len(cumulative_errors))
+
+    amount_errors = []
+    amount_within_precision = []
+    for t in trades or []:
+        quantity = _trade_number(t, "quantity")
+        expected = _trade_number(t, "price") * quantity
+        error = abs(abs(_trade_number(t, "amount")) - expected)
+        amount_errors.append(error)
+        # price 落库为 Numeric(10,3)，amount 为 Numeric(15,2)；成交额由未舍入
+        # 价格计算时，价格末位最多带来 0.0005 × 数量 的合理差异。
+        amount_within_precision.append(error <= 0.055 + 0.0005 * quantity)
+    add("trade_amount", "成交额 = 成交价 × 数量", max(amount_errors, default=0.0),
+        0.05, len(amount_errors),
+        note="另计入价格 3 位小数与金额 2 位小数的逐笔舍入容差",
+        result=all(amount_within_precision) if amount_errors else None)
+
+    cash_errors = []
+    by_day: Dict[date, list] = {}
+    for t in trades or []:
+        if t.bar_time is not None:
+            by_day.setdefault(t.bar_time.date(), []).append(t)
+    for i in range(1, len(snaps)):
+        flow = 0.0
+        for t in by_day.get(snaps[i].snap_date, []):
+            kind = str(getattr(t.trade_type, "value", t.trade_type)).upper()
+            amount = abs(_trade_number(t, "amount"))
+            fees = (_trade_number(t, "commission") + _trade_number(t, "stamp_duty")
+                    + _trade_number(t, "transfer_fee"))
+            flow += (amount - fees) if kind == "SELL" else -(amount + fees)
+        expected_cash = float(snaps[i - 1].cash or 0) + flow
+        cash_errors.append(abs(float(snaps[i].cash or 0) - expected_cash))
+    if snaps and initial > 0:
+        flow = 0.0
+        for t in by_day.get(snaps[0].snap_date, []):
+            kind = str(getattr(t.trade_type, "value", t.trade_type)).upper()
+            amount = abs(_trade_number(t, "amount"))
+            fees = (_trade_number(t, "commission") + _trade_number(t, "stamp_duty")
+                    + _trade_number(t, "transfer_fee"))
+            flow += (amount - fees) if kind == "SELL" else -(amount + fees)
+        cash_errors.append(abs(float(snaps[0].cash or 0) - (initial + flow)))
+    external_flows = bool((params.get("corporate_actions") or {}).get("enabled")) or \
+        params.get("equity_cap_mode") == "distribute" or bool(params.get("capital_pool"))
+    add("cash_flow", "现金变化 = 成交净现金流", max(cash_errors, default=0.0),
+        0.05, len(cash_errors),
+        note="存在公司行为/出金/资金池时，差异可能来自未逐笔落库的外部现金流" if external_flows else "",
+        severity="info" if external_flows else "error")
+
+    if evaluations:
+        nav_metrics = _capital_metric_row(snaps, [float(s.total_value or 0) for s in snaps])
+        for key, label in (("total_return", "评估总收益 vs 净值重算"),
+                           ("max_drawdown", "评估最大回撤 vs 净值重算")):
+            actual = evaluations.get(key)
+            expected = nav_metrics.get(key)
+            errors = [abs(float(actual) - float(expected))] if actual is not None and expected is not None else []
+            add("evaluation_" + key, label, max(errors, default=0.0), 2e-4, len(errors))
+
+    strategy_errors = []
+    if strategy_snapshots:
+        by_date: Dict[str, float] = {}
+        for strategy in strategy_snapshots:
+            for point in strategy.get("curve") or []:
+                if point.get("snap_date") and point.get("total_value") is not None:
+                    by_date[point["snap_date"]] = by_date.get(point["snap_date"], 0.0) + float(point["total_value"])
+        for snap in snaps:
+            key = snap.snap_date.isoformat()
+            if key in by_date:
+                strategy_errors.append(abs(by_date[key] - float(snap.total_value or 0)))
+    add("strategy_sum", "策略净值之和 = 组合净值", max(strategy_errors, default=0.0),
+        0.05, len(strategy_errors))
+
+    hard_failed = any(c["passed"] is False and c["severity"] == "error" for c in checks)
+    info_failed = any(c["passed"] is False and c["severity"] == "info" for c in checks)
+    return _json_safe({
+        "version": "reconciliation_v1",
+        "status": "error" if hard_failed else "warning" if info_failed else "ok",
+        "checks": checks,
+    })
+
+
 def get_record_detail(
     db: Session, record_id: int, profile_override: Optional[str] = None,
 ) -> Optional[dict]:
@@ -4583,6 +5177,20 @@ def get_record_detail(
         _snapshot_data = json.loads(rec.params_snapshot or "{}")
     except (TypeError, ValueError):
         _snapshot_data = {}
+    _rank_triple = open_rank_from_snapshot(_snapshot_data)
+    decision_payload = [_serialize_decision(d) for d in decision_rows]
+    _validation_payload = record_payload.get("validation") or {}
+    signal_funnel = _validation_payload.get("signal_funnel") or build_signal_funnel(
+        decision_payload, trades)
+    execution_audit = _validation_payload.get("execution_audit")
+    if execution_audit is None:
+        # 老记录/多组合成员无冻结块：仍给出事件审计；prev_close 不可得 → 跳空样本 0
+        buy_orders = sum(1 for t in trades if str(t.trade_type).upper() == "BUY")
+        amount_cap_hits = sum(
+            1 for d in decision_payload if d["gate"] == "order_amount_cap")
+        execution_audit = build_execution_audit(
+            decision_payload, trades,
+            {"buy_orders": buy_orders, "amount_cap_hits": amount_cap_hits}, {})
     return {
         "record": record_payload,
         # 层 1 容量模型版本：老记录缺键即 v1（4% 闸门/固定单笔上限口径）
@@ -4597,6 +5205,10 @@ def get_record_detail(
             (_snapshot_data or {}).get("slippage_caliber") or "same_day_bar"),
         "slippage_caliber_source": (
             (_snapshot_data or {}).get("slippage_caliber_source") or "default"),
+        # 名额分配口径（P0，2026-12-07）：详情页报告头打标；老记录缺块 → None+stale
+        "open_rank_version": _rank_triple[0],
+        "open_rank_mode": _rank_triple[1],
+        "open_rank_stale": _rank_triple[2],
         # P1-5 数据指纹（每票首根/最后一根/行数 + 区间 hash）：只读快照元数据，
         # 不参与计算；老记录缺该键 → None（前端隐藏对比视图），不改历史行。
         "data_fingerprint": (_snapshot_data or {}).get("data") or None,
@@ -4607,7 +5219,9 @@ def get_record_detail(
         "strategy_snapshots": strategy_snapshots,
         "decision_summary": decision_summary,
         "decision_yearly": decision_yearly,
-        "decisions": [_serialize_decision(d) for d in decision_rows],
+        "decisions": decision_payload,
+        "signal_funnel": signal_funnel,
+        "execution_audit": execution_audit,
         "returns_buckets": returns_buckets,
         "crisis_alpha": crisis_alpha,
         "market_regime": market_regime,
@@ -4616,6 +5230,13 @@ def get_record_detail(
         "acceptance": acceptance,
         # K5 成本与容量：按 trades+snapshots 现算，不改落库结构
         "cost_capacity": cost_capacity,
+        # P1 资金效率双口径：净值百分比 vs 固定实盘容量（12M 等）对照
+        "capital_caliber": build_capital_caliber(
+            snaps, trades, rec.params_snapshot),
+        # P4 回撤段归因与资金/指标勾稽（现算，只读）
+        "drawdown_episodes": build_drawdown_episodes(snaps, trades),
+        "reconciliation": build_reconciliation(
+            snaps, trades, rec.params_snapshot, evals_dict, strategy_snapshots),
         # 0021 D4：门控释放/召回时间轴（None=未启用），只读
         "gate_release": (
             json.loads(rec.gate_release_json) if rec.gate_release_json else None
@@ -4860,6 +5481,73 @@ def build_crisis_verification(snapshots: list) -> list:
     return result
 
 
+def _event_field(event, key):
+    return event.get(key) if isinstance(event, dict) else getattr(event, key, None)
+
+
+def build_signal_funnel(decisions: list, trades: list,
+                        counterfactuals: Optional[dict] = None) -> dict:
+    """P2：OPEN 名额竞争漏斗 + 闸门分布（只读聚合）。
+
+    candidates/allocated 来自 P0 的 open_slot_allocation 事件，覆盖「本 bar 至少
+    一个 OPEN 候选」的全部 bar（含单候选），因此 candidates ≥ allocated ≥ 成交，
+    两个比率同口径。旧记录（v1 只在竞争 bar 落事件）会因 ``allocated`` 只含竞争
+    样本而与全量 ``open_fills`` 跨口径，此时用 ``scope`` 标出并停用 fill_rate。
+    """
+    allocation = [d for d in decisions or []
+                  if _event_field(d, "gate") == "open_slot_allocation"]
+    candidates = (sum(int(_event_field(d, "requested_qty") or 0) for d in allocation)
+                  if allocation else None)
+    allocated = (sum(int(_event_field(d, "final_qty") or 0) for d in allocation)
+                 if allocation else None)
+    open_block_gates = {
+        "max_holdings", "max_positions_full", "industry_cap", "industry_gate",
+        "industry_overbought", "market_gate", "daily_loss", "open_qty_too_small",
+        "min_cash_reserve", "capital_budget", "exposure_cap", "insufficient_funds",
+        "order_amount_cap", "open_already_holding", "risk_cooldown", "pool_pit",
+        "slave_master_selling", "master_not_holding",
+    }
+    gate_counts: Dict[str, int] = {}
+    for d in decisions or []:
+        gate = _event_field(d, "gate")
+        action = _event_field(d, "action")
+        if gate in open_block_gates and action in ("block", "reject"):
+            gate_counts[gate] = gate_counts.get(gate, 0) + 1
+    slot_rejected = gate_counts.get("max_holdings", 0) + gate_counts.get(
+        "max_positions_full", 0)
+    open_fills = 0
+    for t in trades or []:
+        trade_type = _event_field(t, "trade_type")
+        signal_type = _event_field(t, "signal_type")
+        trade_type = getattr(trade_type, "value", trade_type)
+        signal_type = getattr(signal_type, "value", signal_type)
+        if str(trade_type).upper() == "BUY" and str(signal_type).upper() == "OPEN":
+            open_fills += 1
+    # 单候选 bar 没有名额竞争，旧口径（v1）不落事件；只有全部 bar 都落事件时，
+    # allocated 才能和全量 open_fills 相除。
+    scope = ("all_open_bars" if allocation else "legacy_decisions_only")
+    same_scope = scope == "all_open_bars"
+    return {
+        "version": "signal_funnel_v2",
+        "scope": scope,
+        "candidates": candidates,
+        "allocated": allocated,
+        "slot_rejected": slot_rejected,
+        "open_fills": open_fills,
+        "allocation_rate": (allocated / candidates if candidates else None),
+        # 名额→成交：分子是「全部 OPEN 买入成交」，分母必须是「全部 OPEN 订单」；
+        # 旧记录分母只含竞争 bar，会让该比率 >100%（#5 曾出现 2335/2330）。
+        "fill_rate": (open_fills / allocated
+                      if allocated and same_scope else None),
+        "fill_rate_scope_mismatch": bool(allocated and not same_scope),
+        "blocked_by_gate": [
+            {"gate": gate, "count": count}
+            for gate, count in sorted(gate_counts.items(), key=lambda x: (-x[1], x[0]))
+        ],
+        "counterfactuals": counterfactuals,
+    }
+
+
 def build_validation_verdict(result: dict, klines: dict, ps, db: Session) -> dict:
     """回测"验证结论"聚合：容量健康 + 危机防御 + 样本外引用，随结果冻结落库。
 
@@ -4903,6 +5591,11 @@ def build_validation_verdict(result: dict, klines: dict, ps, db: Session) -> dic
         "capacity_metrics": capacity_profile,
         "crisis": crisis,
         "oos": oos,
+        # P2/P3：随记录冻结，详情页不必重取全量 K 线
+        "signal_funnel": build_signal_funnel(
+            result.get("decisions") or [], trades,
+            result.get("open_reject_counterfactuals")),
+        "execution_audit": result.get("execution_audit"),
     }
 
 
@@ -5671,6 +6364,10 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
             corporate_actions=ca_snapshot,
             pool_timeline=pit_snapshot,
             execution=exec_snapshot,
+            open_rank={
+                "mode": _industry_settings.get("open_rank_mode"),
+                "seed": _industry_settings.get("open_rank_seed"),
+            },
         ),
         evaluation_profile=evaluation_profile,
         is_oos_gate_enabled=is_oos_gate_enabled,
@@ -6287,6 +6984,11 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
             "gate_enabled": gate_enabled, "gate_summary": gate_summary(tracker, ps),
             "ca_missing": ca_missing,
             "pit_enabled": pit_enabled,
+            # 名额分配口径（P0）：整批各组合可能不同（组合 JSON 各自配置）
+            "open_rank": {
+                "mode": _industry_settings.get("open_rank_mode"),
+                "seed": _industry_settings.get("open_rank_seed"),
+            },
             "pit_snapshot": {
                 "version": POOL_TIMELINE_VERSION,
                 "enabled": pit_enabled,
@@ -6424,6 +7126,7 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
                     },
                     pool_timeline=e["pit_snapshot"],
                     execution=exec_snapshot,
+                    open_rank=e.get("open_rank"),
                 ),
                 evaluation_profile=evaluation_profile,
             )
@@ -6522,6 +7225,12 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
                 rec.warnings_json = (
                     json.dumps(_rec_warnings, ensure_ascii=False)
                     if _rec_warnings else None)
+                # 与单组合同源冻结 P2/P3，成员详情无需重取 K 线重建反事实。
+                rec.validation_json = json.dumps(
+                    build_validation_verdict(
+                        res, klines_by_ps.get(ps.id) or {}, ps, db),
+                    ensure_ascii=False, default=str,
+                )
                 rec.completed_at = datetime.now(timezone.utc).replace(tzinfo=None)
             db.commit()
 
