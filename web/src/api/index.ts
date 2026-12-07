@@ -2345,6 +2345,19 @@ export async function recomputeValidation(id: number) {
   return res.data.data
 }
 
+export interface EvaluationRecomputeResult {
+  status: string
+  error?: string | null
+  evaluations?: Record<string, unknown>
+}
+
+// 离线重算组合级绩效评估（老记录补算基准相对等指标）
+export async function recomputeEvaluation(id: number) {
+  const res = await api.post<ApiResponse<EvaluationRecomputeResult>>(
+    `/backtest/records/${id}/evaluations/recompute`)
+  return res.data.data
+}
+
 export interface PoolCompareRequest {
   portfolio_strategy_id: number
   pool_ids: number[]

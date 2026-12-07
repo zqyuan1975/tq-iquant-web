@@ -7,7 +7,7 @@ import {
   deleteBacktestRecord, recomputeCrisisAlpha, recomputeMarketRegime,
   cancelBacktestRecord,
   recomputeRobustness, recomputePersistenceAnalysis, getStockPools, compareBacktestPools,
-  recomputeValidation,
+  recomputeValidation, recomputeEvaluation,
   compareBacktestRecords,
   replaySignals,
   sendUserBlock,
@@ -437,6 +437,9 @@ const recomputeMsgClass = computed(() => (recomputeWarn.value ? 'ca-msg ca-warn'
 const valRecomputing = ref(false)
 const valMsg = ref('')
 const valWarn = ref(false)
+const evalRecomputing = ref(false)
+const evalMsg = ref('')
+const evalWarn = ref(false)
 
 function crisisColors(): Record<string, string> {
   return {
@@ -863,6 +866,27 @@ async function onRecomputeValidation() {
     valMsg.value = `重算失败：${errMsg(e)}`
   } finally {
     valRecomputing.value = false
+  }
+}
+
+async function onRecomputeEvaluation() {
+  const id = currentRecord.value?.id
+  if (!id || evalRecomputing.value) return
+  evalRecomputing.value = true
+  evalMsg.value = ''
+  evalWarn.value = false
+  try {
+    const res = await recomputeEvaluation(id)
+    evalWarn.value = res.status !== 'ok'
+    evalMsg.value = res.status === 'ok'
+      ? '评估已重算'
+      : `重算未完成：${res.error || res.status}`
+    detail.value = await getBacktestDetail(id, acceptanceProfile.value)
+  } catch (e) {
+    evalWarn.value = true
+    evalMsg.value = `重算失败：${errMsg(e)}`
+  } finally {
+    evalRecomputing.value = false
   }
 }
 
@@ -7844,8 +7868,17 @@ watch(theme, () => {
     </div>
 
     <!-- 策略绩效评估 -->
+    <div class="section-title" style="display:flex;align-items:center;gap:10px">
+      <span>策略绩效评估</span>
+      <button class="btn btn-sm" :disabled="evalRecomputing" @click="onRecomputeEvaluation">
+        {{ evalRecomputing ? '重算中…' : '重算评估' }}
+      </button>
+      <span v-if="evalMsg" class="ca-msg" :class="{ 'ca-warn': evalWarn }">{{ evalMsg }}</span>
+    </div>
+    <div v-if="strategyCards.length === 0" class="card" style="padding:12px;color:var(--ink-soft)">
+      该记录暂无绩效评估数据，可点击「重算评估」按落库快照重建。
+    </div>
     <template v-if="strategyCards.length > 0">
-      <div class="section-title">策略绩效评估</div>
 
       <!-- 综合评分卡 -->
       <div v-if="portfolioScore" class="score-card">
