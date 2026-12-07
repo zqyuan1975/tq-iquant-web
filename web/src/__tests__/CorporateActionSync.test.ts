@@ -2,13 +2,15 @@ import { mount, flushPromises } from '@vue/test-utils'
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import CorporateActionSync from '../views/CorporateActionSync.vue'
 
-const { mockApiGet, mockDiagnostics } = vi.hoisted(() => ({
+const { mockApiGet, mockApiPut, mockApiDelete, mockDiagnostics } = vi.hoisted(() => ({
   mockApiGet: vi.fn(),
+  mockApiPut: vi.fn(),
+  mockApiDelete: vi.fn(),
   mockDiagnostics: vi.fn(),
 }))
 
 vi.mock('../api', () => ({
-  api: { get: mockApiGet, post: vi.fn(), put: vi.fn(), delete: vi.fn() },
+  api: { get: mockApiGet, post: vi.fn(), put: mockApiPut, delete: mockApiDelete },
   getCorporateActionDiagnostics: mockDiagnostics,
 }))
 
@@ -94,6 +96,74 @@ describe('CorporateActionSync — 除权事件诊断入口（2026-11-30 体检�
     expect(w.find('[data-test="ca-coverage-body"]').text()).toContain('成长精选')
     expect(w.find('[data-test="coverage-toggle"]').text()).toContain('收起')
     w.unmount()
+  })
+
+  it('事件台账渲染已录事件，行内编辑走 PUT', async () => {
+    const ledger = {
+      total: 1,
+      page: 1,
+      items: [{
+        id: 7, code: '600011', event_type: 'dividend', ex_date: '2026-06-15',
+        end_date: null, cash_per_share: 0.35, cash_pct: null, share_ratio: null,
+        rights_price: null, note: '年度分红', created_at: null,
+      }],
+    }
+    mockApiGet.mockImplementation((url: string) => Promise.resolve({
+      data: { data: url.includes('/corporate-actions') ? ledger : coverage },
+    }))
+    mockApiPut.mockResolvedValue({ data: { data: {} } })
+
+    const w = mount(CorporateActionSync)
+    await flushPromises()
+    const card = w.find('[data-test="ca-ledger"]')
+    expect(card.text()).toContain('600011')
+    expect(card.text()).toContain('年度分红')
+
+    const row = w.findAll('[data-test="ledger-row"]')[0]
+    const editBtn = row.findAll('button').find(b => b.text() === '编辑')
+    expect(editBtn).toBeTruthy()
+    await editBtn!.trigger('click')
+    const saveBtn = row.findAll('button').find(b => b.text() === '保存')
+    expect(saveBtn).toBeTruthy()
+    await saveBtn!.trigger('click')
+    await flushPromises()
+
+    expect(mockApiPut).toHaveBeenCalledTimes(1)
+    expect(mockApiPut.mock.calls[0][0]).toBe('/corporate-actions/7')
+    expect((mockApiPut.mock.calls[0][1] as Record<string, unknown>).cash_per_share).toBe(0.35)
+    expect(w.find('[data-test="ca-ledger"]').text()).toContain('已保存')
+  })
+
+  it('删除需二次确认，取消则不调用 DELETE', async () => {
+    const ledger = {
+      total: 1,
+      page: 1,
+      items: [{
+        id: 9, code: '600011', event_type: 'split', ex_date: '2026-06-15',
+        end_date: null, cash_per_share: null, cash_pct: null, share_ratio: 0.3,
+        rights_price: null, note: '', created_at: null,
+      }],
+    }
+    mockApiGet.mockImplementation((url: string) => Promise.resolve({
+      data: { data: url.includes('/corporate-actions') ? ledger : coverage },
+    }))
+    mockApiDelete.mockResolvedValue({ data: { data: {} } })
+    const confirmSpy = vi.fn(() => false)
+    vi.stubGlobal('confirm', confirmSpy)
+
+    const w = mount(CorporateActionSync)
+    await flushPromises()
+    const row = w.findAll('[data-test="ledger-row"]')[0]
+    const delBtn = row.findAll('button').find(b => b.text() === '删除')
+    await delBtn!.trigger('click')
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    expect(mockApiDelete).not.toHaveBeenCalled()
+
+    confirmSpy.mockReturnValue(true)
+    await delBtn!.trigger('click')
+    await flushPromises()
+    expect(mockApiDelete).toHaveBeenCalledWith('/corporate-actions/9')
+    vi.unstubAllGlobals()
   })
 
   it('覆盖边界按年条数改为网格展示', async () => {

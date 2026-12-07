@@ -235,7 +235,143 @@ async function syncMissing() {
 onMounted(() => {
   loadCoverage()
   loadDiagnostics()
+  loadLedger(1)
 })
+
+// ---- 事件台账：列表 / 筛选 / 行内编辑 / 删除（二次确认）----
+interface LedgerItem {
+  id: number
+  code: string
+  event_type: string
+  ex_date: string | null
+  end_date: string | null
+  cash_per_share: number | null
+  cash_pct: number | null
+  share_ratio: number | null
+  rights_price: number | null
+  note: string | null
+  created_at: string | null
+}
+
+interface EditDraft {
+  event_type: string
+  ex_date: string
+  end_date: string
+  cash_per_share: string
+  cash_pct: string
+  share_ratio: string
+  rights_price: string
+  note: string
+}
+
+const LEDGER_PAGE_SIZE = 20
+const ledgerItems = ref<LedgerItem[]>([])
+const ledgerTotal = ref(0)
+const ledgerPage = ref(1)
+const ledgerBusy = ref(false)
+const ledgerError = ref('')
+const ledgerNotice = ref('')
+const ledgerCode = ref('')
+const ledgerType = ref('')
+const ledgerStart = ref('')
+const ledgerEnd = ref('')
+const editingId = ref<number | null>(null)
+const emptyDraft = (): EditDraft => ({
+  event_type: 'dividend', ex_date: '', end_date: '', cash_per_share: '',
+  cash_pct: '', share_ratio: '', rights_price: '', note: '',
+})
+const editDraft = ref<EditDraft>(emptyDraft())
+const ledgerPages = computed(() => Math.max(1, Math.ceil(ledgerTotal.value / LEDGER_PAGE_SIZE)))
+
+async function loadLedger(page = 1) {
+  ledgerBusy.value = true
+  ledgerError.value = ''
+  try {
+    const params: Record<string, unknown> = { page, page_size: LEDGER_PAGE_SIZE }
+    if (ledgerCode.value.trim()) params.code = ledgerCode.value.trim()
+    if (ledgerType.value) params.event_type = ledgerType.value
+    if (ledgerStart.value) params.start = ledgerStart.value
+    if (ledgerEnd.value) params.end = ledgerEnd.value
+    const res = await api.get('/corporate-actions', { params })
+    const data = res.data.data as { total: number; page: number; items: LedgerItem[] }
+    ledgerItems.value = data.items || []
+    ledgerTotal.value = data.total || 0
+    ledgerPage.value = data.page || page
+    if (editingId.value !== null && !ledgerItems.value.some(r => r.id === editingId.value)) {
+      cancelEdit()
+    }
+  } catch (e: any) {
+    ledgerError.value = e?.response?.data?.message || e?.message || '台账加载失败'
+  } finally {
+    ledgerBusy.value = false
+  }
+}
+
+function startEdit(row: LedgerItem) {
+  ledgerNotice.value = ''
+  ledgerError.value = ''
+  editingId.value = row.id
+  editDraft.value = {
+    event_type: row.event_type,
+    ex_date: row.ex_date || '',
+    end_date: row.end_date || '',
+    cash_per_share: row.cash_per_share === null ? '' : String(row.cash_per_share),
+    cash_pct: row.cash_pct === null ? '' : String(row.cash_pct),
+    share_ratio: row.share_ratio === null ? '' : String(row.share_ratio),
+    rights_price: row.rights_price === null ? '' : String(row.rights_price),
+    note: row.note || '',
+  }
+}
+
+function cancelEdit() {
+  editingId.value = null
+  editDraft.value = emptyDraft()
+}
+
+async function saveEdit(row: LedgerItem) {
+  const d = editDraft.value
+  const num = (v: string) => (v.trim() === '' ? null : Number(v))
+  ledgerBusy.value = true
+  ledgerError.value = ''
+  ledgerNotice.value = ''
+  try {
+    await api.put(`/corporate-actions/${row.id}`, {
+      event_type: d.event_type,
+      ex_date: d.ex_date || null,
+      end_date: d.end_date || null,
+      cash_per_share: num(d.cash_per_share),
+      cash_pct: num(d.cash_pct),
+      share_ratio: num(d.share_ratio),
+      rights_price: num(d.rights_price),
+      note: d.note.trim() || null,
+    })
+    cancelEdit()
+    ledgerNotice.value = `#${row.id} 已保存`
+    await loadLedger(ledgerPage.value)
+  } catch (e: any) {
+    ledgerError.value = e?.response?.data?.message || e?.response?.data?.detail || e?.message || '保存失败'
+  } finally {
+    ledgerBusy.value = false
+  }
+}
+
+async function removeRow(row: LedgerItem) {
+  const label = `${row.code} ${EVENT_TYPE_TEXT[row.event_type] || row.event_type} ${row.ex_date || ''}`
+  if (!window.confirm(`确认删除事件 #${row.id}（${label}）？删除后不可恢复。`)) return
+  ledgerBusy.value = true
+  ledgerError.value = ''
+  ledgerNotice.value = ''
+  try {
+    await api.delete(`/corporate-actions/${row.id}`)
+    if (editingId.value === row.id) cancelEdit()
+    ledgerNotice.value = `#${row.id} 已删除`
+    await loadLedger(ledgerPage.value)
+  } catch (e: any) {
+    ledgerError.value = e?.response?.data?.message || e?.response?.data?.detail || e?.message || '删除失败'
+  } finally {
+    ledgerBusy.value = false
+  }
+}
 
 // ---- 除权事件诊断（未登记的公司行为，按「复权/原始收盘比值跳变」推测）----
 const diagnostics = ref<CorporateActionDiagnostic[]>([])
@@ -678,6 +814,97 @@ async function doBatch() {
       </div>
     </div>
   </div>
+
+  <!-- 06 事件台账：已录事件可筛选、行内编辑、删除（二次确认） -->
+  <div class="frame" data-test="ca-ledger">
+    <div class="frame-head">
+      <span class="frame-num">06</span>
+      <span class="frame-title">事件台账</span>
+      <span class="frame-caption">共 {{ ledgerTotal }} 条 · 删除需二次确认</span>
+      <button class="btn btn-sm" style="margin-left:auto" :disabled="ledgerBusy"
+              data-test="ledger-refresh" @click="loadLedger(ledgerPage)">
+        {{ ledgerBusy ? '加载中…' : '↻ 刷新台账' }}
+      </button>
+    </div>
+    <div class="frame-body">
+      <div class="ca-toolbar ca-toolbar--plain">
+        <label class="ca-label">代码</label>
+        <input v-model="ledgerCode" class="ca-input" style="width:110px" placeholder="如 600011"
+               @keyup.enter="loadLedger(1)" />
+        <label class="ca-label">类型</label>
+        <select v-model="ledgerType" class="field-select" @change="loadLedger(1)">
+          <option value="">全部</option>
+          <option v-for="(text, kind) in EVENT_TYPE_TEXT" :key="kind" :value="kind">{{ text }}</option>
+        </select>
+        <label class="ca-label">除权日</label>
+        <input v-model="ledgerStart" type="date" class="ca-input" @change="loadLedger(1)" />
+        <span class="ca-dim">至</span>
+        <input v-model="ledgerEnd" type="date" class="ca-input" @change="loadLedger(1)" />
+        <button class="btn btn-sm" :disabled="ledgerBusy" @click="loadLedger(1)">查询</button>
+        <button class="btn btn-sm" :disabled="ledgerBusy"
+                @click="ledgerCode = ''; ledgerType = ''; ledgerStart = ''; ledgerEnd = ''; loadLedger(1)">
+          清空筛选
+        </button>
+      </div>
+      <div v-if="ledgerError" style="color:var(--red);font-size:12px;margin-bottom:8px">{{ ledgerError }}</div>
+      <div v-if="ledgerNotice" style="color:var(--green);font-size:12px;margin-bottom:8px">{{ ledgerNotice }}</div>
+      <div v-if="ledgerBusy && !ledgerItems.length">加载中…</div>
+      <div v-else-if="!ledgerItems.length" class="empty-state">暂无公司行为事件</div>
+      <div v-else class="table-wrap">
+        <table>
+          <thead><tr>
+            <th>#</th><th>代码</th><th>类型</th><th>除权日</th><th>结束日</th>
+            <th>每股现金</th><th>现金比例</th><th>送转比例</th><th>配股价</th><th>备注</th><th>操作</th>
+          </tr></thead>
+          <tbody>
+            <tr v-for="row in ledgerItems" :key="row.id" data-test="ledger-row">
+              <td>{{ row.id }}</td>
+              <td>{{ row.code }}</td>
+              <template v-if="editingId === row.id">
+                <td>
+                  <select v-model="editDraft.event_type" class="field-select">
+                    <option v-for="(text, kind) in EVENT_TYPE_TEXT" :key="kind" :value="kind">{{ text }}</option>
+                  </select>
+                </td>
+                <td><input v-model="editDraft.ex_date" type="date" class="ca-input" /></td>
+                <td><input v-model="editDraft.end_date" type="date" class="ca-input" /></td>
+                <td><input v-model="editDraft.cash_per_share" type="number" step="0.001" class="ca-input" style="width:88px" /></td>
+                <td><input v-model="editDraft.cash_pct" type="number" step="0.01" class="ca-input" style="width:88px" /></td>
+                <td><input v-model="editDraft.share_ratio" type="number" step="0.01" class="ca-input" style="width:88px" /></td>
+                <td><input v-model="editDraft.rights_price" type="number" step="0.01" class="ca-input" style="width:88px" /></td>
+                <td><input v-model="editDraft.note" class="ca-input" style="min-width:140px" /></td>
+                <td>
+                  <button class="btn btn-sm btn-primary" :disabled="ledgerBusy" @click="saveEdit(row)">保存</button>
+                  <button class="btn btn-sm" style="margin-left:4px" @click="cancelEdit">取消</button>
+                </td>
+              </template>
+              <template v-else>
+                <td>{{ EVENT_TYPE_TEXT[row.event_type] || row.event_type }}</td>
+                <td>{{ row.ex_date || '—' }}</td>
+                <td>{{ row.end_date || '—' }}</td>
+                <td>{{ row.cash_per_share ?? '—' }}</td>
+                <td>{{ row.cash_pct ?? '—' }}</td>
+                <td>{{ row.share_ratio ?? '—' }}</td>
+                <td>{{ row.rights_price ?? '—' }}</td>
+                <td :title="row.note || ''">{{ row.note || '—' }}</td>
+                <td>
+                  <button class="btn btn-sm" @click="startEdit(row)">编辑</button>
+                  <button class="btn btn-sm" style="margin-left:4px;color:var(--red)" @click="removeRow(row)">删除</button>
+                </td>
+              </template>
+            </tr>
+          </tbody>
+        </table>
+      </div>
+      <div class="ca-toolbar" v-if="ledgerTotal > LEDGER_PAGE_SIZE">
+        <button class="btn btn-sm" :disabled="ledgerBusy || ledgerPage <= 1"
+                @click="loadLedger(ledgerPage - 1)">上一页</button>
+        <span class="ca-dim">第 {{ ledgerPage }} / {{ ledgerPages }} 页</span>
+        <button class="btn btn-sm" :disabled="ledgerBusy || ledgerPage >= ledgerPages"
+                @click="loadLedger(ledgerPage + 1)">下一页</button>
+      </div>
+    </div>
+  </div>
 </template>
 
 <style scoped>
@@ -764,6 +991,26 @@ async function doBatch() {
 .ca-label {
   font-size: 12px;
   color: var(--ink-soft);
+}
+.ca-toolbar--plain {
+  margin-top: 0;
+  padding-top: 0;
+  border-top: none;
+  margin-bottom: 10px;
+}
+.ca-input {
+  height: 25px;
+  padding: 0 6px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--card-bg);
+  color: var(--ink);
+  font-size: 12px;
+}
+.ca-input:focus {
+  outline: none;
+  border-color: var(--accent);
+  box-shadow: 0 0 0 2px var(--accent-light);
 }
 .ca-hint {
   font-size: 11px;
