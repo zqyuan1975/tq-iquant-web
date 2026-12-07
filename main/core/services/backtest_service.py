@@ -1981,44 +1981,6 @@ def recompute_robustness(db: Session, record_id: int, oos_ratio: float = 0.25) -
     }
 
 
-def recompute_validation_crisis(db: Session, record_id: int) -> Optional[dict]:
-    """离线刷新验证结论的 crisis 块（不重跑回测）。
-
-    危机防御判定仅依赖组合日快照（snap_date/total_value/cash/benchmark_value），
-    从落库快照按当前 CRISIS_WINDOWS/判定规则重算后，原位更新 validation_json
-    的 crisis 键；capacity/oos 等其余块保持冻结结果不动。
-    记录不存在返回 None（路由 404）。
-    """
-    rec = db.get(BacktestRecord, record_id)
-    if rec is None:
-        return None
-    snaps = (
-        db.query(BacktestDailySnapshot)
-        .filter_by(backtest_record_id=record_id, target_type="portfolio")
-        .order_by(BacktestDailySnapshot.snap_date)
-        .all()
-    )
-    if not snaps:
-        return {"status": "failed", "error": "该回测无组合日快照，无法计算"}
-    crisis = build_crisis_verification([
-        {"snap_date": s.snap_date, "total_value": s.total_value,
-         "cash": s.cash, "benchmark_value": s.benchmark_value}
-        for s in snaps
-    ])
-    try:
-        payload = json.loads(rec.validation_json) if rec.validation_json else None
-    except (TypeError, ValueError):
-        payload = None
-    if not isinstance(payload, dict):
-        payload = {}
-    payload.setdefault("capacity", [])
-    payload.setdefault("oos", None)
-    payload["crisis"] = crisis
-    rec.validation_json = json.dumps(payload, ensure_ascii=False, default=str)
-    db.commit()
-    return {"status": "ok", "crisis": crisis}
-
-
 def recompute_validation(db: Session, record_id: int) -> Optional[dict]:
     """离线重算验证结论全量（capacity + crisis + oos，不重跑回测）。
 

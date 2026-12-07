@@ -219,7 +219,7 @@ _ISOLATION_RESET_HOOKS = (
 #: 需要「模块内函数/类方法被替换后还原」的模块。用例里 `obj.fn = 替身`（直接赋值、
 #: 不走 monkeypatch）不会自动还原，后面读到的是替身：例如某个用例把
 #: `TdxTqDispatcher.check_price_limit` 换成恒返回 None，后续用例的涨跌停校验就
-#: 静默失效；把 `core.api.chan.sheet_events` 换成别处的函数，源码断言读到的就是
+#: 静默失效；把 `core.api.chan.sheet_fill` 换成别处的函数，源码断言读到的就是
 #: 另一个函数的源码。
 _ISOLATION_ATTR_MODULES = _ISOLATION_MODULES + (
     "core.api.chan", "core.api.live", "core.api.backtest",
