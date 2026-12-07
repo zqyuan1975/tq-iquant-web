@@ -448,37 +448,69 @@ def _capital_caliber_chart(cc: dict) -> Optional[Tuple[str, dict]]:
         return [round((float(p[key]) / base - 1) * 100, 4) if base > 0 else None
                 for p in points]
 
+    has_capacity = any(p.get("capacity_return") is not None for p in points)
+    has_util = any(p.get("capacity_utilization") is not None for p in points)
+    # 三条序列量纲差两个数量级（收益可到数千 %、利用率 0~100%、持仓数 0~N 只）。
+    # 收益与利用率共用左轴会把利用率压成贴底平线，只有 tooltip 能读数；改为各自独立轴。
+    y_axis = [
+        {"type": "value", "name": "累计收益(%)", "scale": True,
+         "axisLabel": {"formatter": "{value}%"}},
+        {"type": "value", "name": "持仓数(只)", "min": 0,
+         "max": max(int(cc.get("max_holdings") or 0), 1),
+         "minInterval": 1, "position": "right", "splitLine": {"show": False}},
+    ]
+    if has_util:
+        y_axis.append({
+            "type": "value", "name": "利用率%", "min": 0, "max": 100,
+            "position": "right", "offset": 74, "splitLine": {"show": False},
+            "nameTextStyle": {"color": _GREEN},
+            "axisLabel": {"formatter": "{value}%", "color": _GREEN},
+            "axisLine": {"show": True, "lineStyle": {"color": _GREEN}},
+            "axisTick": {"lineStyle": {"color": _GREEN}},
+        })
+
+    series = [
+        {"name": "净值口径累计收益", "type": "line", "showSymbol": False,
+         "smooth": True, "data": cumulative("nav", nav_base),
+         "itemStyle": {"color": _RED},
+         "lineStyle": {"width": 2, "color": _RED},
+         "areaStyle": {"color": "rgba(192,57,43,0.10)"}, "z": 3},
+    ]
+    if has_capacity:
+        series.append({
+            "name": "固定容量口径累计收益", "type": "line", "showSymbol": False,
+            "smooth": True, "itemStyle": {"color": "#8a6d1c"},
+            "lineStyle": {"width": 2, "color": "#8a6d1c"}, "z": 4,
+            "data": [round(float(p["capacity_return"]) * 100, 4)
+                     if p.get("capacity_return") is not None else None
+                     for p in points]})
+    if has_util:
+        series.append({
+            "name": "固定容量利用率", "type": "line", "showSymbol": False,
+            "yAxisIndex": 2, "itemStyle": {"color": _GREEN},
+            "lineStyle": {"type": "dashed", "width": 1.4, "color": _GREEN},
+            "areaStyle": {"color": "rgba(30,126,79,0.08)"}, "z": 2,
+            "data": [round(float(p["capacity_utilization"]) * 100, 2)
+                     if p.get("capacity_utilization") is not None else None
+                     for p in points]})
+    series.append({
+        "name": "持仓数", "type": "line", "showSymbol": False,
+        "yAxisIndex": 1, "step": "end", "z": 1,
+        "itemStyle": {"color": _GREY},
+        "lineStyle": {"width": 1, "color": _GREY, "opacity": 0.35},
+        "data": [p.get("holdings") for p in points]})
+
     return "chart-capital-caliber", {
         "tooltip": {"trigger": "axis"},
-        "legend": {"bottom": 0},
-        "grid": {"left": "4%", "right": "5%", "top": "12%", "bottom": "16%",
-                 "containLabel": True},
+        "legend": {"bottom": 0, "icon": "roundRect",
+                   "itemWidth": 12, "itemHeight": 4, "itemGap": 14},
+        "grid": {"left": 8, "right": 132 if has_util else 64, "top": 40,
+                 "bottom": 48, "containLabel": True},
         "xAxis": {"type": "category", "boundaryGap": False,
                   "data": [p["date"] for p in points],
                   "axisLabel": {"formatter": "__DATEFMT__"}},
-        "yAxis": [
-            {"type": "value", "name": "收益 / 容量利用率(%)", "scale": True,
-             "axisLabel": {"formatter": "{value}%"}},
-            {"type": "value", "name": "持仓数", "min": 0,
-             "max": max(int(cc.get("max_holdings") or 0), 1),
-             "minInterval": 1, "splitLine": {"show": False}},
-        ],
-        "series": [
-            {"name": "净值口径累计收益", "type": "line", "showSymbol": False,
-             "data": cumulative("nav", nav_base)},
-            {"name": "固定容量口径累计收益", "type": "line", "showSymbol": False,
-             "data": [round(float(p["capacity_return"]) * 100, 4)
-                      if p.get("capacity_return") is not None else None
-                      for p in points]},
-            {"name": "固定容量利用率", "type": "line", "showSymbol": False,
-             "lineStyle": {"type": "dashed", "width": 1},
-             "data": [round(float(p["capacity_utilization"]) * 100, 4)
-                      if p.get("capacity_utilization") is not None else None
-                      for p in points]},
-            {"name": "持仓数", "type": "line", "showSymbol": False,
-             "yAxisIndex": 1, "step": "end", "lineStyle": {"width": 1},
-             "data": [p.get("holdings") for p in points]},
-        ],
+        "yAxis": y_axis,
+        "series": series,
     }
 
 
@@ -530,7 +562,7 @@ def _capital_caliber_section(detail: dict,
     chart = _capital_caliber_chart(cc)
     if chart:
         charts.append(chart)
-        body.append(_chart(chart[0], 340))
+        body.append(_chart(chart[0], 360))
     year_rows = []
     year_classes = []
     for row in cc.get("yearly") or []:
@@ -739,13 +771,47 @@ def _overview(detail: dict) -> str:
         ca_data.get("strategy_name")
         or ((mr.get("data") or {}).get("meta") or {}).get("strategy_name")
         or "")
+    # P0 名额分配口径：与详情页报告头同一标记；旧记录缺指纹则标不可比
+    rank_version = detail.get("open_rank_version")
+    rank_mode = detail.get("open_rank_mode")
+    rank_stale = detail.get("open_rank_stale")
+    rank_text = ""
+    if rank_version or rank_stale:
+        mode_label = {
+            "code_order": "到达顺序（池内代码升序）",
+            "random": "随机（固定种子）",
+            "industry": "行业强弱排序",
+        }.get(rank_mode or "", str(rank_mode or "未记录"))
+        rank_text = (
+            f"　名额口径：{esc(mode_label)}"
+            + (f"（{esc(rank_version)}）" if rank_version else "（口径未记录）")
+            + ("，旧记录不可比" if rank_stale else ""))
+    caliber_bits = []
+    liq = detail.get("liquidity_caliber")
+    if liq:
+        caliber_bits.append(
+            "流动性 " + ("prev5d_avg（前5日均量）" if liq == "prev5d_avg"
+                       else "same_day_bar（当日 bar，旧）"))
+    slip = detail.get("slippage_caliber")
+    if slip:
+        caliber_bits.append(
+            "滑点 " + ("prev5d_avg（前5日均量）" if slip == "prev5d_avg"
+                     else "same_day_bar（当日 bar，旧）"))
+    cap_ver = detail.get("capacity_model_version")
+    if cap_ver:
+        caliber_bits.append(f"容量模型 {esc(cap_ver)}")
+    if rec.get("caliber_stale"):
+        caliber_bits.append("口径待更新（旧记录，不可混比）")
     meta = (
         f'<div class="meta"><b>{esc(rec.get("name"))}</b>'
         f'（记录 #{rec.get("id")}）　{esc(rec.get("start_date"))} ~ '
         f'{esc(rec.get("end_date"))}'
         + (f'　策略：{esc(strategy_name)}' if strategy_name else "")
         + f'　基准：{esc(ca.get("benchmark_name") or mr.get("benchmark_name") or "—")}'
-        f'<div class="gen">报告生成时间：{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}'
+        + rank_text
+        + (f'<div class="gen">口径：{esc(" ｜ ".join(caliber_bits))}</div>'
+           if caliber_bits else "")
+        + f'<div class="gen">报告生成时间：{datetime.now().strftime("%Y-%m-%d %H:%M:%S")}'
         "（离线单文件，数字与平台详情接口同源）</div></div>"
     )
     # 回测告警（行情跳过/公式报错/输出线缺失/区间零信号）——置顶，解释"为什么没有交易"

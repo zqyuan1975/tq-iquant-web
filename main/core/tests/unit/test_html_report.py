@@ -813,8 +813,10 @@ def test_capital_caliber_report_uses_frozen_detail_values():
                              "annual_absolute_pnl": 50000.0},
         "series": [
             {"date": "2024-01-02", "nav": 10000000.0, "capacity_nav": 10000000.0,
+             "capacity_return": 0.05,
              "capacity_utilization": 0.5, "holdings": 10},
             {"date": "2024-01-03", "nav": 12000000.0, "capacity_nav": 12000000.0,
+             "capacity_return": 0.08,
              "capacity_utilization": 0.4, "holdings": 12},
         ],
         "yearly": [{"year": 2024, "trading_days": 2, "nav_return": 0.2,
@@ -831,6 +833,29 @@ def test_capital_caliber_report_uses_frozen_detail_values():
                   "净值口径（全期）", "净值口径（同区间）", "+2610.00%",
                   "有效名额 20 × 单仓 60.00 万"]:
         assert token in html, f"报告缺少 {token!r}"
+
+
+def test_report_header_shows_open_rank_caliber():
+    """P0 名额口径标记与详情页报告头同源：新版标版本，旧记录标不可比。"""
+    detail = _detail()
+    detail["open_rank_version"] = "open_rank_v1"
+    detail["open_rank_mode"] = "random"
+    detail["open_rank_stale"] = False
+    detail["liquidity_caliber"] = "prev5d_avg"
+    detail["slippage_caliber"] = "same_day_bar"
+    detail["capacity_model_version"] = "v2"
+    html = build_html_report(detail)
+    assert "名额口径：随机（固定种子）" in html
+    assert "open_rank_v1" in html
+    assert "流动性 prev5d_avg" in html
+    assert "滑点 same_day_bar" in html
+    assert "容量模型 v2" in html
+
+    detail["open_rank_version"] = None
+    detail["open_rank_stale"] = True
+    html = build_html_report(detail)
+    assert "口径未记录" in html
+    assert "旧记录不可比" in html
 
 
 def test_signal_and_execution_audit_report_include_p2_p3():

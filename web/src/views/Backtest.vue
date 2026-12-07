@@ -4208,31 +4208,100 @@ function initCapitalCaliberChart() {
   }
   const navBase = points[0].nav
   const ret = (v: number, base: number) => base > 0 ? Number(((v / base - 1) * 100).toFixed(4)) : null
+  const accent = cssVar('--accent')
+  const gold = cssVar('--gold')
+  const green = cssVar('--green')
+  const faint = cssVar('--ink-faint')
+  const hasCapacity = points.some(p => p.capacity_return != null)
+  const hasUtilization = points.some(p => p.capacity_utilization != null)
+  const maxHold = Math.max(cc.max_holdings || 0, 1)
+
+  // 三条序列量纲差两个数量级：累计收益可到数千 %，利用率只有 0~100%，持仓数 0~N 只。
+  // 原先收益与利用率共用左轴，利用率被压成贴底平线、只能靠 tooltip 读数；现各自独立轴。
+  const yAxis: any[] = [
+    {
+      type: 'value', name: '累计收益(%)', scale: true,
+      axisLabel: { formatter: '{value}%' },
+      splitLine: { lineStyle: { type: 'dashed' } },
+    },
+    {
+      type: 'value', name: '持仓数(只)', min: 0, max: maxHold, minInterval: 1,
+      position: 'right', splitLine: { show: false },
+      axisLabel: { formatter: '{value}' },
+    },
+  ]
+  if (hasUtilization) {
+    yAxis.push({
+      type: 'value', name: '利用率%', min: 0, max: 100,
+      position: 'right', offset: 74, splitLine: { show: false },
+      nameTextStyle: { color: green },
+      axisLabel: { formatter: '{value}%', color: green },
+      axisLine: { show: true, lineStyle: { color: green } },
+      axisTick: { lineStyle: { color: green } },
+    })
+  }
+
+  const series: any[] = [{
+    name: '净值口径累计收益（同区间）', type: 'line', showSymbol: false, smooth: true,
+    data: points.map(p => ret(p.nav, navBase)),
+    itemStyle: { color: accent },
+    lineStyle: { width: 2, color: accent },
+    areaStyle: {
+      color: new echarts.graphic.LinearGradient(0, 0, 0, 1, [
+        { offset: 0, color: hexToRgba(accent, 0.16) },
+        { offset: 1, color: hexToRgba(accent, 0.01) },
+      ]),
+    },
+    z: 3,
+  }]
+  if (hasCapacity) {
+    series.push({
+      name: '固定容量口径累计收益', type: 'line', showSymbol: false, smooth: true,
+      data: points.map(p => p.capacity_return == null ? null : Number((p.capacity_return * 100).toFixed(4))),
+      itemStyle: { color: gold }, lineStyle: { width: 2, color: gold }, z: 4,
+    })
+  }
+  if (hasUtilization) {
+    series.push({
+      name: '固定容量利用率', type: 'line', showSymbol: false, yAxisIndex: 2,
+      data: points.map(p => p.capacity_utilization == null ? null : Number((p.capacity_utilization * 100).toFixed(2))),
+      itemStyle: { color: green },
+      lineStyle: { width: 1.4, color: green, type: 'dashed' },
+      areaStyle: { color: hexToRgba(green, 0.08) },
+      z: 2,
+    })
+  }
+  series.push({
+    name: '持仓数', type: 'line', showSymbol: false, yAxisIndex: 1, step: 'end',
+    data: points.map(p => p.holdings),
+    itemStyle: { color: faint },
+    lineStyle: { width: 1, color: faint, opacity: 0.3 },
+    z: 1,
+  })
+
   setThemed(capitalCaliberChart, {
     tooltip: {
       trigger: 'axis',
       formatter: (params: any[]) => {
         let out = `${params[0]?.axisValue ?? ''}<br/>`
         for (const p of params) {
-          const suffix = p.seriesName === '持仓数' ? ' 只' : '%'
-          out += `${p.marker}${p.seriesName}: ${p.value == null ? '—' : Number(p.value).toFixed(2) + suffix}<br/>`
+          const isHold = p.seriesName === '持仓数'
+          const val = p.value == null
+            ? '—'
+            : (isHold ? Number(p.value).toFixed(0) : Number(p.value).toFixed(2))
+          out += `${p.marker}${p.seriesName}: ${val}${isHold ? ' 只' : '%'}<br/>`
         }
         return out
       },
     },
-    legend: { bottom: 0 },
-    grid: { left: '4%', right: '5%', top: '12%', bottom: '16%', containLabel: true },
+    legend: { bottom: 0, icon: 'roundRect', itemWidth: 12, itemHeight: 4, itemGap: 14 },
+    grid: {
+      left: '2%', right: hasUtilization ? '17%' : '7%',
+      top: '14%', bottom: '16%', containLabel: true,
+    },
     xAxis: { type: 'category', data: points.map(p => p.date), boundaryGap: false },
-    yAxis: [
-      { type: 'value', name: '收益 / 容量利用率(%)', scale: true, axisLabel: { formatter: '{value}%' } },
-      { type: 'value', name: '持仓数', min: 0, max: Math.max(cc.max_holdings, 1), minInterval: 1, splitLine: { show: false } },
-    ],
-    series: [
-      { name: '净值口径累计收益（同区间）', type: 'line', showSymbol: false, data: points.map(p => ret(p.nav, navBase)), itemStyle: { color: cssVar('--accent') } },
-      { name: '固定容量口径累计收益', type: 'line', showSymbol: false, data: points.map(p => p.capacity_return == null ? null : Number((p.capacity_return * 100).toFixed(4))), itemStyle: { color: cssVar('--gold') } },
-      { name: '固定容量利用率', type: 'line', showSymbol: false, lineStyle: { type: 'dashed', width: 1 }, data: points.map(p => p.capacity_utilization == null ? null : Number((p.capacity_utilization * 100).toFixed(4))), itemStyle: { color: cssVar('--green') } },
-      { name: '持仓数', type: 'line', showSymbol: false, yAxisIndex: 1, step: 'end', lineStyle: { width: 1 }, data: points.map(p => p.holdings), itemStyle: { color: cssVar('--ink-faint') } },
-    ],
+    yAxis,
+    series,
   })
 }
 
