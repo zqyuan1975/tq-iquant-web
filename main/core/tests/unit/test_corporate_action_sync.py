@@ -9,7 +9,7 @@
 - 回填范围 = 池 1 ∪ 回测记录涉及池 ∪ 各会话最新快照持仓。
 """
 import json
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 
 import pandas as pd
@@ -252,8 +252,14 @@ def test_missing_coverage_rechecks_auto_rows_after_expiry(db_session, monkeypatc
     cas.sync_corporate_actions(db_session, ["603187.SH"])
     assert cas.missing_coverage_codes(db_session, ["603187.SH"]) == []
 
-    # 跨到下一个交易日：清单过期 → 即便表里已有 auto 行也必须重同步
-    monkeypatch.setattr(cas, "_CLOCK", lambda: datetime(2026, 12, 8, 16, 0))
+    # 跨到下一个交易日：清单过期 → 即便表里已有 auto 行也必须重同步。
+    # 日期必须相对「同步发生的当天」动态推算，写死 2026-12-08 会在当天及之后
+    # 变成「同一天」（_last_settled_trade_day 15:05 后含今天）而误判为未过期。
+    next_day = datetime.now() + timedelta(days=1)
+    while next_day.weekday() >= 5:  # 跳过周末，落到下一交易日
+        next_day += timedelta(days=1)
+    clock = next_day.replace(hour=16, minute=0, second=0, microsecond=0)
+    monkeypatch.setattr(cas, "_CLOCK", lambda: clock)
     assert cas.missing_coverage_codes(db_session, ["603187.SH"]) == ["603187.SH"]
 
 

@@ -204,8 +204,10 @@ def test_reconciliation_pending_is_risk(tmp_path):
     conn = sqlite3.connect(dev)
     conn.execute("insert into live_reconciliation_diffs(diff_type, status)"
                  " values('cash', 'pending')")
+    # 用当天日期：report_stale 判定按 age > RECON_REPORT_STALE_DAYS，
+    # 写死 2026-11-30 会随时间推移多出一条无关 HINT，污染本用例断言。
     conn.execute("insert into live_reconciliation_reports(report_date)"
-                 " values('2026-11-30')")
+                 " values(?)", (datetime.date.today().isoformat(),))
     conn.commit()
     conn.close()
     findings = db.check_reconciliation(_paths(tmp_path))

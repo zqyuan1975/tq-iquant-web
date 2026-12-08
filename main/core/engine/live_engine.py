@@ -258,6 +258,14 @@ _PRE_OPEN_OPEN_CHECK_DEADLINE = (10, 0)
 # 09:30 起集合竞价已结束、开盘价可得；09:35 后交给既有首根 bar 路径兜底。
 _OPEN_RELEASE_START = (9, 30)
 _OPEN_RELEASE_END = (9, 35)
+# 卖出释放资金后的买单补放（2026-12-07）：收盘后同一轮 16 个开仓信号，按当时可用
+# 现金只有 2 只能进 deferred；风控卖单成交回款后应当继续放行其余信号单。本机制只在
+# 开盘后连续竞价段生效，每 30s 复核一次可用资金，资金冗余 5%（目标 5 万 → 需 5.25 万），
+# 09:40 硬截止——再晚买入价与回测「次日开盘价」执行假设脱钩。
+_FUND_RELEASE_START = (9, 30)
+_FUND_RELEASE_DEADLINE = (9, 40)
+_FUND_RELEASE_INTERVAL = 30
+_FUND_RELEASE_BUFFER = Decimal("1.05")
 # P2-6：桥离线恢复补派的拉取根数区间。断线 3 分钟 → ~8 根；30 分钟 → ~35 根；
 # 上午断到下午（跨午休）按墙钟分钟放大但超过 240 根（约一个交易日）就封顶，
 # 更早的 bar 不再尝试（跨日缺口直接不做补派，见 _plan_gap_recovery）。
@@ -1015,6 +1023,21 @@ class LiveEngine:
         self._engine_key = engine_key
         self._acct_snap_interval = account_snapshot_interval
         self._last_acct_capture = 0.0
+        # 资金释放补放：deals 短节拍里按 30s 节流复核；截止日只处理一次。
+        # 三项均可在 config.yaml 的 tq_trade 覆盖（改 09:35 即严格继承回测 next-open）：
+        #   fund_release_deadline / fund_release_buffer_pct / fund_release_check_seconds
+        self._last_fund_release_check = 0.0
+        self._fund_release_deadline_done_date = None
+        self._fund_release_deadline = _parse_hhmm(
+            _trade_cfg.get("fund_release_deadline"), _FUND_RELEASE_DEADLINE)
+        self._fund_release_interval = max(
+            5, int(_trade_cfg.get("fund_release_check_seconds",
+                                  _FUND_RELEASE_INTERVAL) or _FUND_RELEASE_INTERVAL))
+        try:
+            self._fund_release_buffer = Decimal("1") + (
+                Decimal(str(_trade_cfg.get("fund_release_buffer_pct", 5))) / 100)
+        except Exception:  # noqa: BLE001 — 非法配置退回默认 5%
+            self._fund_release_buffer = _FUND_RELEASE_BUFFER
         # 账户读取不可信导致的「快照跳过」日志节流：连续跳过只在首次打 WARNING，
         # 之后降为 DEBUG，成功采集一轮后重置（详见 _capture_account_snapshot）。
         self._acct_snapshot_skip_logged = False
@@ -3648,6 +3671,10 @@ class LiveEngine:
                     continue
                 if getattr(order, "_deferred_extended", False):
                     continue
+                # 待资金释放的买单不参与盘前/开盘档首批放行：它们只等卖出回款，
+                # 由 09:30–09:40 的 30s 轮询按信号顺序逐只补放。
+                if getattr(order, "_awaiting_fund_release", False):
+                    continue
                 if self._next_trading_day(order.signal_bar_date) != today:
                     continue
                 op = (self._order_period(portfolio, order) or "").lower()
@@ -3687,6 +3714,101 @@ class LiveEngine:
             logger.exception("discard deferred order failed: id=%s", rid)
         finally:
             db.close()
+
+    def _supersede_stale_risk_deferred(
+        self, portfolio: Portfolio, order: OrderEvent, db: Session,
+    ) -> int:
+        """跨信号日风控卖单去重：同(组合,策略,代码,SELL)只保留最新信号日一条。
+
+        场景（2026-12-07 早盘网络故障实证）：前一交易日风控卖单因通道故障未报出，
+        仍滞留 deferred；下一交易日风控再次触发同一票 → 两批并存。放行时两批会
+        被各自重定价并重复卖出同 6 只票。旧单此时仍在 deferred（未报出、未成交），
+        可安全撤销；**价格不在此处决定**，仍由放行路径按当日涨跌停重定价。
+
+        strategy_id 必须进键：同组合内不同策略可各自持有同一只票并各自触发风控，
+        那是两笔合法卖单，不能跨策略合并。
+        """
+        if order.trade_type != TradeType.SELL:
+            return 0
+        if getattr(order, "signal_type", None) not in _RISK_SELL_SIGNAL_TYPES:
+            return 0
+        new_date = order.signal_bar_date or (
+            order.bar_time.date() if order.bar_time is not None else None)
+        if new_date is None:
+            return 0
+
+        stale: List[OrderEvent] = []
+        with self._book_lock:
+            for old in list(self._signal_bar_deferred):
+                if old is order:
+                    continue
+                if (old.portfolio_id != portfolio.portfolio_id
+                        or old.strategy_id != order.strategy_id
+                        or old.stock_code != order.stock_code
+                        or old.trade_type != TradeType.SELL
+                        or getattr(old, "signal_type", None)
+                        not in _RISK_SELL_SIGNAL_TYPES):
+                    continue
+                old_date = old.signal_bar_date or (
+                    old.bar_time.date() if old.bar_time is not None else None)
+                if old_date is not None and old_date < new_date:
+                    stale.append((old, old_date))
+
+        superseded = 0
+        for old, old_date in stale:
+            rid = getattr(old, "_deferred_row_id", None)
+            try:
+                self._signal_bar_deferred.remove(old)
+            except ValueError:
+                pass
+            if rid is not None:
+                row = db.get(LiveOrder, rid)
+                if row is not None and row.status == "deferred":
+                    row.status = _ORDER_STATUS_CANCELED
+                    row.error_message = (
+                        "跨信号日风控单去重：保留 %s 信号日单，撤销 %s 滞留单"
+                        % (new_date.isoformat(), old_date.isoformat()))
+            self._rec_live(
+                "risk_duplicate_superseded", "cancel", portfolio, old,
+                message=("同代码风控卖单去重：信号日 %s 的新单取代 %s 滞留单，"
+                         "避免次日集合竞价重复报单"
+                         % (new_date.isoformat(), old_date.isoformat())),
+            )
+            logger.warning(
+                "[session %s] risk dup superseded: %s %s old=%s new=%s row=%s",
+                self.session_id, order.strategy_id, order.stock_code,
+                old_date, new_date, rid)
+            superseded += 1
+
+        # DB 权威兜底：重启后内存队列未恢复、但旧 deferred 行仍在 → 同样撤销，
+        # 否则工作台「待放行委托」仍会显示同代码两批单。
+        try:
+            rows = (
+                db.query(LiveOrder)
+                .filter(
+                    LiveOrder.live_session_id == self.session_id,
+                    LiveOrder.status == "deferred",
+                    LiveOrder.portfolio_strategy_id == portfolio.portfolio_id,
+                    LiveOrder.strategy_id == order.strategy_id,
+                    LiveOrder.stock_code == order.stock_code,
+                    func.lower(LiveOrder.trade_type) == "sell",
+                )
+                .all()
+            )
+            for row in rows:
+                row_date = row.bar_time.date() if row.bar_time else None
+                if row_date is None or row_date >= new_date:
+                    continue
+                row.status = _ORDER_STATUS_CANCELED
+                row.error_message = (
+                    "跨信号日风控单去重：保留 %s 信号日单，撤销 %s 滞留单"
+                    % (new_date.isoformat(), row_date.isoformat()))
+                superseded += 1
+        except Exception:  # noqa: BLE001 — 兜底清理失败不阻断新单入队
+            db.rollback()
+            logger.exception("risk duplicate DB sweep failed (session %s)",
+                             self.session_id)
+        return superseded
 
     def _maybe_daily_open_release(self, now: datetime) -> None:
         """日线级 deferred 单「开盘档」**补报**（09:30–09:35，非主档）。
@@ -3898,6 +4020,10 @@ class LiveEngine:
                     continue
                 # 已顺延一次的单（due 已后移）不参与本日盘前
                 if getattr(order, "_deferred_extended", False):
+                    continue
+                # 待资金释放的买单不参与盘前/开盘档首批放行：它们只等卖出回款，
+                # 由 09:30–09:40 的 30s 轮询按信号顺序逐只补放。
+                if getattr(order, "_awaiting_fund_release", False):
                     continue
                 # 只处理「当日 due」：signal_bar_date 的下一交易日 == 今天
                 if self._next_trading_day(order.signal_bar_date) != today:
@@ -5363,6 +5489,17 @@ class LiveEngine:
             )
             attempts = self._requote_attempts.get(key, 0)
             if is_risk_sell:
+                # 2026-12-08：与买单「资金释放补放」同截止（09:40）。风控卖单撤单
+                # 重下原本只受次数上限约束、无时间窗，可能拖到收盘才释放资金；
+                # 买单补放一旦 09:40 截止就会出现「卖单还在重下、买单已不放」的
+                # 继承关系脱钩。到点后不再重下，写审计交回常规 deferred 机制。
+                hm_now = (now_shanghai().hour, now_shanghai().minute)
+                if hm_now >= self._fund_release_deadline:
+                    self._rec_live(
+                        "risk_chase_deadline", "skip", portfolio, lo,
+                        message=("已过 09:40：风控卖单不再撤单重下，与资金释放"
+                                 "补放同截止，避免回款时点不确定"))
+                    continue
                 max_attempts = int(
                     getattr(ctx, "risk_chase_max_attempts", 0) or 0)
             else:
@@ -6096,6 +6233,119 @@ class LiveEngine:
             return floor
         return min(ceiling, max(floor, elapsed))
 
+    def _release_fund_waiting_orders(self) -> None:
+        """卖出回款后按信号顺序补放买单（09:30–09:40，每 30s 一轮，一次一只）。
+
+        只处理 ``_awaiting_fund_release`` 的 deferred 买单：可用资金 ≥ 目标份额
+        × 1.05 才报出，不缩量（保持实盘单仓与回测一致）。价格优先取当日开盘价
+        （与回测 next-open 同口径），取不到则本轮不报、下一轮再试。每轮最多放行
+        一只，避免一次性吃满回款又导致后续撤单。
+
+        09:40 硬截止后清标记交回**原有** deferred 过期/顺延机制（P1 的一日顺延
+        仍生效，不符合条件则原有逻辑取消），不在这里另造过期规则，只写审计。
+        """
+        if self.execution_mode != "auto":
+            return
+        now = now_shanghai()
+        day = now.date()
+        hm = (now.hour, now.minute)
+        if hm < _FUND_RELEASE_START:
+            return
+        if (hm >= self._fund_release_deadline
+                and self._fund_release_deadline_done_date == day):
+            return
+        try:
+            if not self._calendar.is_trading_day(day):
+                return
+        except Exception:  # noqa: BLE001
+            logger.exception("fund release calendar check failed (session %s)",
+                             self.session_id)
+            return
+
+        db = None
+        try:
+            with self._book_lock:
+                waiting = [
+                    o for o in self._signal_bar_deferred
+                    if getattr(o, "_awaiting_fund_release", False)]
+                if not waiting:
+                    return
+                if hm >= self._fund_release_deadline:
+                    db = self._db_session_factory()
+                    for order in waiting:
+                        order._awaiting_fund_release = False
+                        order._submit_reason = (
+                            "09:40 前未等到足额资金，交回常规 deferred 过期/顺延路径")
+                        port = self._approval_portfolio(order.portfolio_id)
+                        if port is not None:
+                            self._rec_live(
+                                "fund_release_deadline", "skip", port, order,
+                                message=("资金释放补放已过 09:40：买入价将偏离回测"
+                                         "次日开盘假设，不再补报，交回常规机制"))
+                    self._fund_release_deadline_done_date = day
+                    logger.warning(
+                        "[session %s] fund release deadline 09:40: %d order(s) "
+                        "handed back to regular deferred path",
+                        self.session_id, len(waiting))
+                else:
+                    waiting.sort(key=lambda o: (
+                        o.bar_time or datetime.min, self._bar_mark_seq(o)))
+                    db = self._db_session_factory()
+                    picked = None
+                    for order in waiting:
+                        port = self._approval_portfolio(order.portfolio_id)
+                        if port is None:
+                            continue
+                        target = self._order_target_share(port, order)
+                        need = target if target is not None else (
+                            Decimal(str(order.price))
+                            * Decimal(int(order.quantity or 0)))
+                        avail = self._buy_available_cash(port)
+                        if avail >= need * self._fund_release_buffer:
+                            picked = (order, port, need, avail)
+                            break
+                    if picked is not None:
+                        order, port, need, avail = picked
+                        price = self._day_open_price(order.stock_code)
+                        if price is None:
+                            self._rec_live(
+                                "fund_release", "skip", port, order,
+                                message="当日开盘价不可得，本轮不放行，下一轮再试")
+                        else:
+                            original_bar_time = order.bar_time
+                            self._signal_bar_deferred.remove(order)
+                            order._awaiting_fund_release = False
+                            order.bar_time = now
+                            order.price = Decimal(str(price))
+                            order._submit_reason = None
+                            self._rec_live(
+                                "fund_release", "release", port, order,
+                                message=("卖出回款后补放：可用 %s ≥ 目标 %s×%s，"
+                                         "委托价 %s（当日开盘价，对齐回测 next open）"
+                                         % (fmt_money(avail), fmt_money(need),
+                                            self._fund_release_buffer, fmt_price(price))))
+                            try:
+                                self._submit_one_order(
+                                    db, port, order,
+                                    self._order_period(port, order) or "1d",
+                                    emit_signal=False)
+                            except Exception:  # noqa: BLE001
+                                db.rollback()
+                                order.bar_time = original_bar_time
+                                order._awaiting_fund_release = True
+                                self._signal_bar_deferred.append(order)
+                                logger.exception(
+                                    "fund release submit failed, requeued "
+                                    "(session %s) %s",
+                                    self.session_id, order.stock_code)
+            if db is not None:
+                for port in self.portfolios:
+                    self._drain_decisions(db, port)
+                db.commit()
+        finally:
+            if db is not None:
+                db.close()
+
     def _tick_deals(self) -> None:
         """_deals_loop 单轮同步体（在 worker 线程执行）：查未完结单 → 回填 /deals。
 
@@ -6153,6 +6403,16 @@ class LiveEngine:
                 # 方案 E：成交回填可能已清仓 → 峰值表按「当前持仓」收敛（删已归零行）
                 # 此处持仓账本已按成交更新、集合完整，允许清仓删行。
                 self._flush_position_peaks(allow_delete=True)
+            # 资金释放补放：成交回填已更新持仓/现金，按 30s 节流复核一次
+            # 待资金释放买单；异常由本函数内部兜底，绝不打断成交回填主职责。
+            nowm = time.monotonic()
+            if nowm - self._last_fund_release_check >= self._fund_release_interval:
+                self._last_fund_release_check = nowm
+                try:
+                    self._release_fund_waiting_orders()
+                except Exception:  # noqa: BLE001
+                    logger.exception("fund release tick error (session %s)",
+                                     self.session_id)
         except Exception:  # noqa: BLE001
             logger.exception("deals loop unexpected error")
 
@@ -12538,6 +12798,12 @@ class LiveEngine:
         # 与 live_service.serialize_order 同口径（共用 core.engine.live.order_status）：
         # 运行中会话的「待放行委托」走本方法（不走 svc.session_deferred_orders），
         # 等待提示必须走 status_note，历史 marker 不得再出现在 error 列。
+        fund_waiting = (
+            "awaiting_fund_release:" in str(row.error_message or "")
+            or bool(in_memory and any(
+                getattr(o, "_deferred_row_id", None) == row.id
+                and getattr(o, "_awaiting_fund_release", False)
+                for o in self._signal_bar_deferred)))
         return {
             "id": row.id,
             "portfolio_strategy_id": row.portfolio_strategy_id,
@@ -12566,6 +12832,12 @@ class LiveEngine:
             "cash_available": None,
             "shortfall": 0.0,
             "reachable": bool(in_memory),
+            # 资金释放补放（2026-12-07）：等待卖出回款的买单单独标记，前端把它
+            # 与「可达」区分开，操作列不再提供人工放行按钮（避免绕过资金闸）。
+            "fund_release_waiting": bool(fund_waiting),
+            "release_state": (
+                "待资金释放后放行" if fund_waiting else
+                "可达" if in_memory else "待恢复"),
         }
 
     def list_deferred_orders(self) -> list:
@@ -12603,6 +12875,14 @@ class LiveEngine:
                         need = Decimal(str(item["required_amount"]))
                         avail = remaining[pid]
                         item["cash_available"] = float(avail)
+                        if item["fund_release_waiting"]:
+                            # 等回款的单不占额度，也不参与「按列表顺序扣减」——
+                            # 否则 14 只互相把可用压到 0，shortfall 失去意义。
+                            item["shortfall"] = float(
+                                max(need - avail, Decimal("0")).quantize(
+                                    Decimal("0.01")))
+                            item["reachable"] = False
+                            continue
                         if need <= avail:
                             remaining[pid] = avail - need
                             item["shortfall"] = 0.0
@@ -13709,6 +13989,10 @@ class LiveEngine:
                     continue
                 if getattr(o, "trade_type", None) != TradeType.BUY:
                     continue
+                # 待资金释放的单尚未报出，不占真实可用现金；若也计入占用，
+                # 后面 14 只会互相把额度压到 0，永远等不到卖出回款。
+                if getattr(o, "_awaiting_fund_release", False):
+                    continue
                 price = getattr(o, "price", None)
                 qty = int(getattr(o, "quantity", 0) or 0)
                 if price is None or price <= 0 or qty <= 0:
@@ -13728,9 +14012,11 @@ class LiveEngine:
         """顺延买单的资金闸（建单时逐笔扣减，True=可入队）。
 
         口径与 ``_allocate_batch_buys`` 一致：目标份额 = ``single_open_ratio ×
-        策略资金``（未取整）；可用 < 目标 × 80% → 整笔不排队并记 ``insufficient_cash``；
-        否则按可用额缩到整手。顺延单次日放行时还会再按「当时的可用现金」复核一次
-        （``release_deferred_order`` / 批量分配），两处都不放宽。
+        策略资金``（未取整）。资金足够则正常入队；不足则**不再丢弃、也不缩量**，
+        全部入队并标 ``_awaiting_fund_release``，由开盘后的资金释放补放机制按
+        信号顺序逐只等待（可用 ≥ 目标 × 1.05 才报单），09:40 硬截止。这样卖出
+        回款后能继续买入；不缩量是为了保持实盘每只仓位与回测一致。
+        顺延单放行时仍会按「当时的可用现金」再复核一次，两处都不放宽。
         """
         if order.trade_type != TradeType.BUY:
             return True
@@ -13745,45 +14031,23 @@ class LiveEngine:
         if need <= avail:
             return True
         target = self._order_target_share(portfolio, order) or need
-        min_accept = (target * _MIN_FILL_RATIO).quantize(Decimal("0.01"))
         shortfall = (need - avail).quantize(Decimal("0.01"))
-        if avail < min_accept:
-            msg = ("顺延买单资金不足：目标份额 %s（%d 股 @%s），顺延可用现金 %s，"
-                   "差 %s（低于目标 %d%% 门槛），本笔不排队"
-                   % (fmt_money(target), qty, fmt_price(price), fmt_money(avail),
-                      fmt_money(shortfall), int(_MIN_FILL_RATIO * 100)))
-            self._rec_live(
-                "insufficient_cash", "skip", portfolio, order,
-                message=msg, requested_qty=qty, final_qty=0,
-                param_name="cash", param_value=float(avail),
-            )
-            order._submit_reason = "顺延买单资金不足（差 %s）" % fmt_money(shortfall)
-            order._submit_outcome = _SUBMIT_BLOCKED
-            logger.info("%s（session %s）", msg, self.session_id)
-            return False
-        lot = self._engine._lot(order.stock_code)
-        new_qty = int(avail / price / lot) * lot
-        if new_qty < lot:
-            self._rec_live(
-                "insufficient_cash", "skip", portfolio, order,
-                message=("顺延买单按可用现金 %s 缩量后不足 1 手（价 %s × %d 股），"
-                         "本笔不排队" % (fmt_money(avail), fmt_price(price), qty)),
-                requested_qty=qty, final_qty=0,
-                param_name="cash", param_value=float(avail),
-            )
-            order._submit_reason = "顺延买单资金不足（不足 1 手）"
-            order._submit_outcome = _SUBMIT_BLOCKED
-            return False
+        # 资金不足：整笔进队列但标「待资金释放后放行」，不缩量、不丢弃。
+        # 不占顺延资金额度（_deferred_buy_committed 跳过该标记），因此后面的单
+        # 都能留在队列；卖出回款后由 30s 轮询按信号顺序逐只补放。
+        order._awaiting_fund_release = True
+        msg = ("待资金释放后放行：目标份额 %s（%d 股 @%s），当前顺延可用 %s，"
+               "差 %s；卖出回款且可用 ≥ 目标×%s 后于 09:40 前补报"
+               % (fmt_money(target), qty, fmt_price(price), fmt_money(avail),
+                  fmt_money(shortfall), self._fund_release_buffer))
         self._rec_live(
-            "insufficient_cash", "shrink", portfolio, order,
-            message=("顺延买单按可用现金缩量：请求 %d 股（目标份额 %s），可用 %s，"
-                     "缩至 %d 股 @%s，差 %s"
-                     % (qty, fmt_money(target), fmt_money(avail), new_qty,
-                        fmt_price(price), fmt_money(shortfall))),
-            requested_qty=qty, final_qty=new_qty,
+            "awaiting_fund_release", "defer", portfolio, order,
+            message=msg, requested_qty=qty, final_qty=0,
             param_name="cash", param_value=float(avail),
         )
-        order.quantity = new_qty
+        order._submit_reason = "待资金释放后放行（差 %s）" % fmt_money(shortfall)
+        order._submit_outcome = _SUBMIT_DEFERRED
+        logger.info("%s（session %s）", msg, self.session_id)
         return True
 
     def _order_target_share(
@@ -14378,6 +14642,9 @@ class LiveEngine:
             # 位置在幂等去重之后：已存在的同键行不重复占用额度。
             if not self._gate_deferred_buy_cash(portfolio, order):
                 return
+            # 跨信号日风控卖单去重：同(组合,策略,代码)的旧风控单若仍滞留 deferred，
+            # 撤销并写审计，避免次日集合竞价重复卖出同一批票。价格仍走放行档重定价。
+            self._supersede_stale_risk_deferred(portfolio, order, db)
             self._signal_bar_deferred.append(order)
             # P2 持久化：deferred 落库（status=deferred），重启 recover 重建
             # 内存队列——否则日线级止损/信号单随重启消失、永不执行
@@ -14385,6 +14652,10 @@ class LiveEngine:
             # 放行转 submitted 时删除旧行（防同一逻辑单双行）。
             try:
                 lo = self._persist_order_submitted(db, order, status="deferred")
+                if getattr(order, "_awaiting_fund_release", False):
+                    # 持久化标记：重启 recover 读回，工作台也能从 error_message
+                    # 看出该单在等卖出回款（strip_status_markers 会保留中文说明）
+                    lo.error_message = "awaiting_fund_release:待资金释放后放行"
                 db.commit()
                 order._deferred_row_id = lo.id
             except Exception:  # noqa: BLE001
@@ -15633,6 +15904,10 @@ class LiveEngine:
         remaining: List[OrderEvent] = []
         drop: List[OrderEvent] = []
         for order in self._signal_bar_deferred:
+            # 待资金释放买单只在专门的补放路径处理，首根 bar 兜底不抢报
+            if getattr(order, "_awaiting_fund_release", False):
+                remaining.append(order)
+                continue
             # 跨日判定以入队时固化的 signal_bar_date 为准：bar_time 可能被人工放行
             # 等路径临时改写为当日，若只看 bar_time.date() 会让该单当天及以后永远
             # 不满足严格小于而被静默跳过（2026-11-24）。缺失时回退 bar_time。
@@ -18297,6 +18572,9 @@ class LiveEngine:
             # 阻止第二次顺延；第二个到期日正常取消）。
             if "deferred_extended:" in str(lo.error_message or ""):
                 order._deferred_extended = True
+            # 资金释放补放标记（重启后仍需等卖出回款，不能按常规路径抢报）
+            if "awaiting_fund_release:" in str(lo.error_message or ""):
+                order._awaiting_fund_release = True
             # P1-3：读回重排次数（写在同一 error_message 标记里），重启后仍受上限约束。
             retry_count = _retry_count_from_message(lo.error_message)
             if retry_count:

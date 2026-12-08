@@ -2502,6 +2502,9 @@ export interface LiveDeferredOrderItem {
   cash_available?: number | null
   shortfall?: number
   reachable?: boolean
+  // 资金释放补放（2026-12-08）：等卖出回款后自动补报的买单
+  fund_release_waiting?: boolean
+  release_state?: string | null
 }
 
 export async function getLiveDeferredOrders(sessionId: number) {

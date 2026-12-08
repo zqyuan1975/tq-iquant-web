@@ -82,7 +82,10 @@ def test_chan_routes_registered():
     #   （复盘第七节结构化持仓 / 外部持仓授权，2026-12-02）
     # + GET /entry-profile、POST /entry-profile（入场口径档位，2026-12-02）
     # + GET /confirm-mode、POST /confirm-mode（30 分钟确认口径，2026-12-04）
-    assert len(paths) == 58
+    # 2026-12-08：GET /sheet/{sheet_id}/events 死代码已下线（commit a6ac01d），
+    # 路由总数由 58 调整为 57；该端点不应再出现在 paths 中。
+    assert len(paths) == 57
+    assert "/api/chan/sheet/{sheet_id}/events" not in paths
     assert "/api/chan/review/caliber/job" in paths
     assert "/api/chan/review/caliber/job/{job_id}" in paths
     assert "/api/chan/review/recalc" in paths

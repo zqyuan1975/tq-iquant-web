@@ -7301,6 +7301,16 @@ def test_emit_from_worker_thread_lands_on_sse_queue():
     async def drive():
         engine._stream_subscribers.append(asyncio.Queue(maxsize=200))
         await engine.start()
+        # 信号 SSE 现已由 SignalMonitor 统一发（_submit_one_order 在 monitor 存在时
+        # 不再 emit signal）；本用例只验证「worker 线程 _emit 经 call_soon_threadsafe
+        # 回到事件线程」这一传输语义，因此显式从线程池发一条 signal。order 仍由
+        # 上方 bar 链路自然产生，保留端到端覆盖。
+        loop = asyncio.get_running_loop()
+        await loop.run_in_executor(None, lambda: engine._emit("signal", {
+            "portfolio_id": 1, "strategy_id": 1, "stock_code": stock,
+            "signal_name": "open_sig", "signal_type": "OPEN",
+            "bar_time": bar_time.isoformat(),
+        }))
         # 多等几轮：建基线(轮1) → 完成bar触发(轮2+) → call_soon_threadsafe 调度落地
         await asyncio.sleep(0.15)
         await engine.stop()
@@ -11112,6 +11122,9 @@ def test_risk_sell_requote_without_requote_enabled(monkeypatch):
     pos.buy(600, Decimal("9.0"), datetime(2026, 8, 4, 9, 30))
     ctx.positions["600000.SH"] = pos
     engine = _make_engine(disp, factory, port)
+    # 本用例验证「与 requote_enabled 解耦的重下」本身，不受 09:40 双截止影响；
+    # 墙钟到点后 risk_chase 会按 2026-12-08 新规则停重下（另有专门用例覆盖）。
+    engine._fund_release_deadline = (23, 59)
     db = factory()
     _risk_sell_pending(db)
     db.commit()

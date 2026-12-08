@@ -1303,10 +1303,12 @@ async function loadDeferredOrders(id: number | null = activeSessionId) {
 /** 待放行委托的队列态：内存可达 + 现金可达（旧接口无 reachable 字段时按可达）。 */
 function deferredQueueLabel(o: LiveDeferredOrderItem): string {
   if (!o.in_memory) return '不在队列'
+  if (o.fund_release_waiting) return '待资金释放后放行'
   return o.reachable === false ? '现金不足' : '可达'
 }
 function deferredQueueClass(o: LiveDeferredOrderItem): string {
   if (!o.in_memory) return 'badge-gray'
+  if (o.fund_release_waiting) return 'badge-orange'
   return o.reachable === false ? 'badge-orange' : 'badge-green'
 }
 
@@ -3960,15 +3962,20 @@ onUnmounted(() => {
                   data-test="deferred-status-note"
                 >{{ o.status_note.text }}</span>
                 <span v-if="o.error_message" :style="{ color: 'var(--red)', marginLeft: o.status_note ? '6px' : '0' }">{{ o.error_message }}</span>
-                <span v-if="(o.shortfall ?? 0) > 0" style="color:var(--red);margin-left:6px">
+                <span v-if="o.fund_release_waiting" style="color:var(--ink-soft);margin-left:6px">
+                  待卖出回款：可用 ≥ 目标×1.05 且 09:40 前自动补报，无需人工放行
+                </span>
+                <span v-else-if="(o.shortfall ?? 0) > 0" style="color:var(--red);margin-left:6px">
                   现金不足：需 {{ fmtMoney(o.required_amount) }} / 可用 {{ fmtMoney(o.cash_available) }}，差 {{ fmtMoney(o.shortfall) }}
                 </span>
-                <span v-if="!o.status_note && !o.error_message && !((o.shortfall ?? 0) > 0)">—</span>
+                <span v-if="!o.status_note && !o.error_message && !o.fund_release_waiting && !((o.shortfall ?? 0) > 0)">—</span>
               </td>
               <td style="white-space:nowrap">
                 <button
                   class="btn btn-sm" type="button"
-                  :disabled="!deferredRunning || !o.in_memory || deferredBusy === o.id"
+                  :disabled="!deferredRunning || !o.in_memory || o.fund_release_waiting || deferredBusy === o.id"
+                  :title="o.fund_release_waiting ? '该单等卖出回款后自动补报，人工放行会绕过资金闸，暂不开放' : ''"
+                  data-test="deferred-release-btn"
                   @click="onReleaseDeferred(o)"
                 >放行</button>
                 <button

@@ -10,6 +10,7 @@ from sqlalchemy.pool import StaticPool
 from core.engine.bar_poller import BarPoller
 from core.engine.event import BarEvent, OrderEvent
 from core.engine.live_engine import LiveEngine
+from core.engine.live.order_machine import _ORDER_STATUS_CANCELED
 from core.engine.portfolio import Portfolio
 from core.engine.risk_manager import PortfolioRiskManager, StrategyRiskManager
 from core.engine.strategy_context import StrategyContext
@@ -422,27 +423,32 @@ def _cash_events(db, action=None):
     return q.all()
 
 
-def test_deferred_buy_skipped_when_cash_below_target_share():
-    """顺延单建单即过资金闸：可用 < 目标份额 80% → 整笔不排队 + 可读事件。"""
+def test_deferred_buy_queued_as_fund_waiting_when_cash_short():
+    """资金不足不再丢弃：整笔入队标「待资金释放后放行」+ 可读事件。"""
     factory, _ = _db_factory()
     port, _ = _portfolio()
     engine = _engine(factory, port, _StubDispatcher())
     engine._buy_available_cash = lambda *_a, **_k: Decimal("2000")
     db = factory()
 
-    _submit_deferred(engine, db, port, _buy_order(600))
+    order = _buy_order(600)
+    _submit_deferred(engine, db, port, order)
 
-    assert engine._signal_bar_deferred == []
-    assert db.query(LiveOrder).count() == 0
-    events = _cash_events(db, "skip")
+    assert len(engine._signal_bar_deferred) == 1
+    assert order._awaiting_fund_release is True
+    row = db.query(LiveOrder).one()
+    assert row.status == "deferred" and row.quantity == 600
+    assert "awaiting_fund_release:" in (row.error_message or "")
+    events = db.query(LiveDecisionEvent).filter(
+        LiveDecisionEvent.gate == "awaiting_fund_release").all()
     assert len(events) == 1
-    assert "资金不足" in (events[0].message or "")
+    assert "待资金释放后放行" in (events[0].message or "")
     assert "差" in (events[0].message or "")
     db.close()
 
 
-def test_deferred_buy_shrinks_to_available_cash():
-    """可用够 80% 门槛但不足目标 → 按可用现金缩到整手后排队。"""
+def test_deferred_buy_waits_instead_of_shrink():
+    """可用不足目标时不再缩量（保持与回测单仓一致），整笔等回款。"""
     factory, _ = _db_factory()
     port, _ = _portfolio()
     engine = _engine(factory, port, _StubDispatcher())
@@ -452,29 +458,36 @@ def test_deferred_buy_shrinks_to_available_cash():
     order = _buy_order(600)
     _submit_deferred(engine, db, port, order)
 
-    assert order.quantity == 500
+    assert order.quantity == 600
     assert order.target_quantity == 600
+    assert order._awaiting_fund_release is True
     row = db.query(LiveOrder).one()
-    assert row.status == "deferred" and row.quantity == 500
-    assert len(_cash_events(db, "shrink")) == 1
+    assert row.status == "deferred" and row.quantity == 600
     db.close()
 
 
-def test_deferred_buys_deduct_cash_sequentially():
-    """同轮多笔顺延买单逐笔扣减：前一笔占用后，后一笔不足门槛即跳过。"""
+def test_deferred_buys_all_queue_with_fund_waiting():
+    """同轮多笔买单资金不足时全部入队（等回款），不互相挤掉、不缩量。"""
     factory, _ = _db_factory()
     port, _ = _portfolio()
     engine = _engine(factory, port, _StubDispatcher())
     engine._buy_available_cash = lambda *_a, **_k: Decimal("5500")
     db = factory()
 
-    _submit_deferred(engine, db, port, _buy_order(600))
-    _submit_deferred(engine, db, port, _buy_order(600))
+    first = _buy_order(600)
+    second = _buy_order(600)
+    # 同键幂等去重只针对完全相同的逻辑单；这里用不同代码代表两只不同信号票
+    second.stock_code = "600001.SH"
+    _submit_deferred(engine, db, port, first)
+    _submit_deferred(engine, db, port, second)
 
     rows = db.query(LiveOrder).all()
-    assert len(rows) == 1 and rows[0].quantity == 500
-    assert len(engine._signal_bar_deferred) == 1
-    assert len(_cash_events(db, "skip")) == 1
+    assert len(rows) == 2 and all(r.quantity == 600 for r in rows)
+    assert len(engine._signal_bar_deferred) == 2
+    assert first._awaiting_fund_release and second._awaiting_fund_release
+    evs = db.query(LiveDecisionEvent).filter(
+        LiveDecisionEvent.gate == "awaiting_fund_release").all()
+    assert len(evs) == 2
     db.close()
 
 
@@ -527,4 +540,185 @@ def test_list_deferred_orders_reports_cash_shortfall_in_release_order():
     assert items[row2.id]["cash_available"] == pytest.approx(70.0)
     assert items[row2.id]["shortfall"] == pytest.approx(860.0)
     assert items[row2.id]["reachable"] is False
+    db.close()
+
+
+# ---- 跨信号日风控卖单去重（2026-12-07 网络故障滞留单）----
+
+def _risk_sell_order(code, day, strategy_id=1, signal_type=SignalType.TRAILING_STOP):
+    return OrderEvent(
+        strategy_id=strategy_id, portfolio_id=1, stock_code=code,
+        trade_type=TradeType.SELL, signal_type=signal_type,
+        quantity=100, price=Decimal("10"),
+        bar_time=datetime.combine(day, datetime.min.time()),
+        signal_name="trailing_stop",
+    )
+
+
+def _risk_deferred_row(db, code, day, strategy_id=1,
+                       signal_type="trailing_stop"):
+    row = LiveOrder(
+        live_session_id=1, portfolio_strategy_id=1, strategy_id=strategy_id,
+        stock_code=code, trade_type="sell", order_type="limit",
+        price=Decimal("10"), quantity=100, status="deferred",
+        bar_time=datetime.combine(day, datetime.min.time()),
+        signal_type=signal_type, signal_name=signal_type,
+    )
+    db.add(row)
+    db.commit()
+    return row
+
+
+def test_risk_duplicate_supersedes_older_signal_day():
+    """同(组合,策略,代码)风控卖单跨日重复：旧单撤销并写审计，新单保留。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio()
+    engine = _engine(factory, port, _StubDispatcher())
+    db = factory()
+    day_old, day_new = date(2026, 12, 4), date(2026, 12, 7)
+
+    old_row = _risk_deferred_row(db, "600000.SH", day_old)
+    old = _risk_sell_order("600000.SH", day_old)
+    old.signal_bar_date = day_old
+    old._deferred_row_id = old_row.id
+    engine._signal_bar_deferred.append(old)
+    new = _risk_sell_order("600000.SH", day_new)
+    new.signal_bar_date = day_new
+
+    assert engine._supersede_stale_risk_deferred(port, new, db) == 1
+    engine._drain_decisions(db, port)
+    db.commit()
+
+    assert old not in engine._signal_bar_deferred
+    row = db.get(LiveOrder, old_row.id)
+    assert row.status == _ORDER_STATUS_CANCELED
+    assert "跨信号日风控单去重" in (row.error_message or "")
+    evs = db.query(LiveDecisionEvent).filter(
+        LiveDecisionEvent.gate == "risk_duplicate_superseded").all()
+    assert len(evs) == 1
+    assert "重复报单" in (evs[0].message or "")
+    db.close()
+
+
+def test_risk_duplicate_keeps_other_strategy_and_non_risk_sells():
+    """不同策略各自持仓、非风控 CLOSE 卖单都是合法单，不得跨日合并。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio()
+    engine = _engine(factory, port, _StubDispatcher())
+    db = factory()
+    day_old, day_new = date(2026, 12, 4), date(2026, 12, 7)
+
+    other = _risk_sell_order("600000.SH", day_old, strategy_id=2)
+    other.signal_bar_date = day_old
+    engine._signal_bar_deferred.append(other)
+    close = _risk_sell_order("600001.SH", day_old,
+                             signal_type=SignalType.CLOSE)
+    close.signal_bar_date = day_old
+    engine._signal_bar_deferred.append(close)
+    new = _risk_sell_order("600000.SH", day_new)
+    new.signal_bar_date = day_new
+
+    assert engine._supersede_stale_risk_deferred(port, new, db) == 0
+    assert other in engine._signal_bar_deferred
+    assert close in engine._signal_bar_deferred
+    db.close()
+
+
+def test_risk_duplicate_sweeps_db_row_without_memory_queue():
+    """重启/recover 场景：旧 deferred 行在库但内存队列未恢复，也要撤销。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio()
+    engine = _engine(factory, port, _StubDispatcher())
+    db = factory()
+    old_row = _risk_deferred_row(db, "600000.SH", date(2026, 12, 4))
+    new = _risk_sell_order("600000.SH", date(2026, 12, 7))
+    new.signal_bar_date = date(2026, 12, 7)
+
+    assert engine._supersede_stale_risk_deferred(port, new, db) == 1
+    db.commit()
+    assert db.get(LiveOrder, old_row.id).status == _ORDER_STATUS_CANCELED
+    db.close()
+
+
+# ---- 卖出回款后买单补放（2026-12-08）----
+
+def _waiting_buy(engine, db, code, qty=600):
+    order = _buy_order(qty)
+    order.stock_code = code
+    order.signal_bar_date = date(2026, 8, 4)
+    order._awaiting_fund_release = True
+    engine._signal_bar_deferred.append(order)
+    return order
+
+
+def _stub_release_clock(monkeypatch, engine, hm=(9, 35), cash=Decimal("7000")):
+    monkeypatch.setattr(
+        "core.engine.live_engine.now_shanghai",
+        lambda: datetime(2026, 8, 5, hm[0], hm[1]))
+    engine._calendar.is_trading_day = lambda _d: True
+    engine._buy_available_cash = lambda *_a, **_k: cash
+    engine._day_open_price = lambda _code: Decimal("9.3")
+    engine._submit_one_order = lambda *_a, **_k: None
+
+
+def test_fund_release_releases_one_by_signal_order(monkeypatch):
+    """每轮只补一只：按信号顺序（bar_time + seq）放行，其余继续等回款。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio()
+    engine = _engine(factory, port, _StubDispatcher())
+    db = factory()
+    _stub_release_clock(monkeypatch, engine)
+    first = _waiting_buy(engine, db, "600000.SH")
+    second = _waiting_buy(engine, db, "600001.SH")
+    second.bar_time = first.bar_time + timedelta(minutes=1)
+
+    engine._release_fund_waiting_orders()
+
+    assert first not in engine._signal_bar_deferred
+    assert first._awaiting_fund_release is False
+    assert second in engine._signal_bar_deferred
+    assert second._awaiting_fund_release is True
+    ev = db.query(LiveDecisionEvent).filter(
+        LiveDecisionEvent.gate == "fund_release").one()
+    assert ev.action == "release" and "卖出回款后补放" in (ev.message or "")
+    db.close()
+
+
+def test_fund_release_requires_five_percent_buffer(monkeypatch):
+    """目标份额 6000：可用 6300（+5%）放行，6299 不放行。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio()
+    engine = _engine(factory, port, _StubDispatcher())
+    db = factory()
+    _stub_release_clock(monkeypatch, engine, cash=Decimal("6299"))
+    order = _waiting_buy(engine, db, "600000.SH")
+
+    engine._release_fund_waiting_orders()
+    assert order in engine._signal_bar_deferred
+
+    engine._buy_available_cash = lambda *_a, **_k: Decimal("6300")
+    engine._release_fund_waiting_orders()
+    assert order not in engine._signal_bar_deferred
+    db.close()
+
+
+def test_fund_release_deadline_hands_back_to_regular_path(monkeypatch):
+    """09:40 后不再补报：清标记 + 写审计，交回原有过期/顺延机制。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio()
+    engine = _engine(factory, port, _StubDispatcher())
+    db = factory()
+    _stub_release_clock(monkeypatch, engine, hm=(9, 41))
+    first = _waiting_buy(engine, db, "600000.SH")
+    second = _waiting_buy(engine, db, "600001.SH")
+
+    engine._release_fund_waiting_orders()
+
+    assert first._awaiting_fund_release is False
+    assert second._awaiting_fund_release is False
+    assert len(engine._signal_bar_deferred) == 2
+    evs = db.query(LiveDecisionEvent).filter(
+        LiveDecisionEvent.gate == "fund_release_deadline").all()
+    assert len(evs) == 2
+    assert engine._fund_release_deadline_done_date == date(2026, 8, 5)
     db.close()
