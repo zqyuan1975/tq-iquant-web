@@ -266,6 +266,12 @@ _FUND_RELEASE_START = (9, 30)
 _FUND_RELEASE_DEADLINE = (9, 40)
 _FUND_RELEASE_INTERVAL = 30
 _FUND_RELEASE_BUFFER = Decimal("1.05")
+# 尾段缩量兜底（2026-12-08）：09:30–09:35 只等全尺寸回款；09:35 起若仍无单能达到
+# 1.05 全尺寸，才按信号顺序对「可用 ≥ 目标×80%」的单缩量到整手提交（沿用旧资金闸
+# 的 80% 门槛与向下取整手）；09:40 终局再扫一次，仍不足 80% 的才交回常规过期/顺延。
+# 缩量只影响仓位大小，委托价仍是当日开盘价，不破坏回测 next-open 的成交价口径。
+_FUND_RELEASE_SHRINK_START = (9, 35)
+_FUND_RELEASE_MIN_FILL_RATIO = Decimal("0.8")
 # P2-6：桥离线恢复补派的拉取根数区间。断线 3 分钟 → ~8 根；30 分钟 → ~35 根；
 # 上午断到下午（跨午休）按墙钟分钟放大但超过 240 根（约一个交易日）就封顶，
 # 更早的 bar 不再尝试（跨日缺口直接不做补派，见 _plan_gap_recovery）。
@@ -1024,12 +1030,17 @@ class LiveEngine:
         self._acct_snap_interval = account_snapshot_interval
         self._last_acct_capture = 0.0
         # 资金释放补放：deals 短节拍里按 30s 节流复核；截止日只处理一次。
-        # 三项均可在 config.yaml 的 tq_trade 覆盖（改 09:35 即严格继承回测 next-open）：
+        # 均可在 config.yaml 的 tq_trade 覆盖（改 09:35 即严格继承回测 next-open）：
         #   fund_release_deadline / fund_release_buffer_pct / fund_release_check_seconds
+        #   fund_release_shrink_start / fund_release_min_fill_ratio /
+        #   fund_release_shrink_enabled（关掉即「宁可不买也不缩量」的严格口径）
         self._last_fund_release_check = 0.0
         self._fund_release_deadline_done_date = None
         self._fund_release_deadline = _parse_hhmm(
             _trade_cfg.get("fund_release_deadline"), _FUND_RELEASE_DEADLINE)
+        self._fund_release_shrink_start = _parse_hhmm(
+            _trade_cfg.get("fund_release_shrink_start"),
+            _FUND_RELEASE_SHRINK_START)
         self._fund_release_interval = max(
             5, int(_trade_cfg.get("fund_release_check_seconds",
                                   _FUND_RELEASE_INTERVAL) or _FUND_RELEASE_INTERVAL))
@@ -1038,6 +1049,34 @@ class LiveEngine:
                 Decimal(str(_trade_cfg.get("fund_release_buffer_pct", 5))) / 100)
         except Exception:  # noqa: BLE001 — 非法配置退回默认 5%
             self._fund_release_buffer = _FUND_RELEASE_BUFFER
+        raw_shrink = _trade_cfg.get("fund_release_shrink_enabled", True)
+        if isinstance(raw_shrink, str):
+            self._fund_release_shrink_enabled = (
+                raw_shrink.strip().lower() not in ("", "0", "false", "no", "off"))
+        else:
+            self._fund_release_shrink_enabled = bool(raw_shrink)
+        try:
+            ratio = Decimal(str(_trade_cfg.get(
+                "fund_release_min_fill_ratio", _MIN_FILL_RATIO)))
+            if not (Decimal("0") < ratio <= Decimal("1")):
+                ratio = _FUND_RELEASE_MIN_FILL_RATIO
+        except Exception:  # noqa: BLE001 — 非法配置退回默认 80%
+            ratio = _FUND_RELEASE_MIN_FILL_RATIO
+        self._fund_release_min_fill_ratio = ratio
+        # 价格口径（2026-12-08）：连续竞价段用「报单时最新价 + 显式限价」，并给
+        # 相对当日开盘价的滑点帽；mode=open 可退回旧的开盘价限价口径。
+        mode = str(_trade_cfg.get("fund_release_price_mode", "latest")
+                   or "latest").strip().lower()
+        self._fund_release_price_mode = (
+            mode if mode in ("latest", "open") else "latest")
+        try:
+            slippage = Decimal(str(_trade_cfg.get(
+                "fund_release_max_slippage_pct", 5)))
+            if slippage < 0:
+                slippage = Decimal("5")
+        except Exception:  # noqa: BLE001 — 非法配置退回默认 5%
+            slippage = Decimal("5")
+        self._fund_release_max_slippage_pct = slippage
         # 账户读取不可信导致的「快照跳过」日志节流：连续跳过只在首次打 WARNING，
         # 之后降为 DEBUG，成功采集一轮后重置（详见 _capture_account_snapshot）。
         self._acct_snapshot_skip_logged = False
@@ -6233,16 +6272,143 @@ class LiveEngine:
             return floor
         return min(ceiling, max(floor, elapsed))
 
+    def _fund_release_need(self, portfolio: Portfolio, order: OrderEvent) -> Decimal:
+        """该单的目标份额金额：比例×策略资金；取不到时退回本单目标金额。"""
+        target = self._order_target_share(portfolio, order)
+        if target is not None:
+            return target
+        return (Decimal(str(order.price))
+                * Decimal(int(order.quantity or 0)))
+
+    def _submit_fund_release(
+        self, db: Session, portfolio: Portfolio, order: OrderEvent,
+        now: datetime, need: Decimal, avail: Decimal, shrink: bool,
+    ) -> Optional[Decimal]:
+        """放行一只待资金释放买单；成功返回占用金额（价×股），失败返回 None。
+
+        shrink=False：可用 ≥ 目标×1.05 才报，数量不变；
+        shrink=True ：可用 ≥ 目标×80% 时按可用额向下取整手缩量（沿用旧资金闸
+        的 80% 门槛）。
+
+        价格（2026-12-08）：连续竞价段默认取**报单时最新价**（当日 1m close /
+        新鲜快照，走既有时效校验），买单 +1 跳后夹进涨跌停；相对当日开盘价涨幅
+        超过 ``fund_release_max_slippage_pct`` 则不追（下一轮再看）；无新鲜盘口
+        直接跳过本轮，不退回开盘价。``fund_release_price_mode=open`` 可退回旧的
+        开盘价限价口径。最新价模式显式指定 ``price_type=limit``（通道支持时），
+        不再依赖桥默认对手价。提交异常时恢复条数并重新入队，绝不丢单。
+        """
+        original = (order.bar_time, order.price, order.quantity)
+        open_price = self._day_open_price(order.stock_code)
+        price_source = "当日开盘价"
+        if self._fund_release_price_mode == "latest":
+            source = self._refresh_submit_price(order)
+            latest = order.price
+            order.price = original[1]
+            if source not in ("quote", "snapshot"):
+                self._rec_live(
+                    "fund_release", "skip", portfolio, order,
+                    message=("无当日新鲜盘口（price_source=%s），本轮不补报，"
+                             "下一轮再试" % source))
+                return None
+            if latest is None or Decimal(str(latest)) <= 0:
+                return None
+            tick = tick_size(order.stock_code) or Decimal("0.01")
+            price = Decimal(str(latest)) + tick
+            if open_price is not None and open_price > 0:
+                cap = (open_price * (
+                    Decimal("1") + self._fund_release_max_slippage_pct
+                    / Decimal("100")))
+                if price > cap:
+                    self._rec_live(
+                        "fund_release_price_cap", "skip", portfolio, order,
+                        message=("最新价 %s 较当日开盘 %s 涨幅超 %s%%，"
+                                 "不追价，下一轮再看"
+                                 % (fmt_price(price), fmt_price(open_price),
+                                    self._fund_release_max_slippage_pct)))
+                    return None
+                price = min(price, cap)
+            price = self._clamp_release_price(order, price)
+            price_source = "报单时最新价(%s)" % source
+            order._price_type_override = self._pre_open_price_type()
+            order._release_priced = True
+        else:
+            if open_price is None or open_price <= 0:
+                self._rec_live(
+                    "fund_release", "skip", portfolio, order,
+                    message="当日开盘价不可得，本轮不放行，下一轮再试")
+                return None
+            price = Decimal(str(open_price))
+        qty = int(order.quantity or 0)
+        if shrink:
+            if avail < need * self._fund_release_min_fill_ratio:
+                return None
+            lot = self._engine._lot(order.stock_code)
+            qty = int(avail / price / lot) * lot
+            if qty < lot:
+                return None
+        else:
+            if avail < need * self._fund_release_buffer:
+                return None
+            # 最新价可能高于开盘价：再按实际价×目标股数兜一层，避免超买
+            if avail < price * qty:
+                self._rec_live(
+                    "fund_release", "skip", portfolio, order,
+                    message=("可用 %s 不足以覆盖最新价 %s×%d 股，本轮不报，"
+                             "等下一笔回款" % (fmt_money(avail), fmt_price(price),
+                                              qty)))
+                return None
+        self._signal_bar_deferred.remove(order)
+        order._awaiting_fund_release = False
+        order.bar_time = now
+        order.price = Decimal(str(price))
+        order.quantity = qty
+        order._submit_reason = None
+        if shrink:
+            self._rec_live(
+                "fund_release_shrink", "release", portfolio, order,
+                message=("尾段缩量补放：可用 %s ≥ 目标 %s×%s，按可用额取整手 %d 股"
+                         "（原目标 %d 股），委托价 %s（%s）"
+                         % (fmt_money(avail), fmt_money(need),
+                            self._fund_release_min_fill_ratio, qty,
+                            int(original[2] or 0), fmt_price(price),
+                            price_source)),
+                requested_qty=int(original[2] or 0), final_qty=qty,
+                param_name="cash", param_value=float(avail))
+        else:
+            self._rec_live(
+                "fund_release", "release", portfolio, order,
+                message=("卖出回款后补放：可用 %s ≥ 目标 %s×%s，委托价 %s（%s）"
+                         % (fmt_money(avail), fmt_money(need),
+                            self._fund_release_buffer, fmt_price(price),
+                            price_source)))
+        try:
+            self._submit_one_order(
+                db, portfolio, order,
+                self._order_period(portfolio, order) or "1d",
+                emit_signal=False)
+        except Exception:  # noqa: BLE001
+            db.rollback()
+            order.bar_time, order.price, order.quantity = original
+            order._awaiting_fund_release = True
+            self._signal_bar_deferred.append(order)
+            logger.exception(
+                "fund release submit failed, requeued (session %s) %s",
+                self.session_id, order.stock_code)
+            return None
+        return Decimal(str(price)) * qty
+
     def _release_fund_waiting_orders(self) -> None:
-        """卖出回款后按信号顺序补放买单（09:30–09:40，每 30s 一轮，一次一只）。
+        """卖出回款后按信号顺序补放买单（09:30–09:40，每 30s 一轮）。
 
-        只处理 ``_awaiting_fund_release`` 的 deferred 买单：可用资金 ≥ 目标份额
-        × 1.05 才报出，不缩量（保持实盘单仓与回测一致）。价格优先取当日开盘价
-        （与回测 next-open 同口径），取不到则本轮不报、下一轮再试。每轮最多放行
-        一只，避免一次性吃满回款又导致后续撤单。
-
-        09:40 硬截止后清标记交回**原有** deferred 过期/顺延机制（P1 的一日顺延
-        仍生效，不符合条件则原有逻辑取消），不在这里另造过期规则，只写审计。
+        分三段（2026-12-08 兼顾「仓位对齐」与「资金利用率」）：
+          1) 09:30–09:35 全尺寸档：可用 ≥ 目标×1.05 才报，不缩量；
+          2) 09:35 起尾段：先扫全尺寸；整轮无人能全尺寸时，才对信号顺序最早
+             且可用 ≥ 目标×80% 的单缩量到整手提交（每轮一只）；
+          3) 09:40 终局：先按信号顺序补全尺寸，再对剩余缩量，仍不足 80% 的才清
+             标记交回**原有** deferred 过期/顺延机制，并写审计。
+        缩量只改数量；价格默认取**报单时最新价**（+1 跳、显式限价、相对当日
+        开盘价最多 +5% 滑点帽），``fund_release_price_mode=open`` 可退回开盘价
+        口径；终局用本地 spent 逐笔扣减，避免一轮内多单重复占用同一笔回款。
         """
         if self.execution_mode != "auto":
             return
@@ -6270,74 +6436,73 @@ class LiveEngine:
                     if getattr(o, "_awaiting_fund_release", False)]
                 if not waiting:
                     return
-                if hm >= self._fund_release_deadline:
-                    db = self._db_session_factory()
+                waiting.sort(key=lambda o: (
+                    o.bar_time or datetime.min, self._bar_mark_seq(o)))
+                db = self._db_session_factory()
+                final = hm >= self._fund_release_deadline
+                shrink_allowed = (
+                    self._fund_release_shrink_enabled
+                    and (final or hm >= self._fund_release_shrink_start))
+                spent = {}
+
+                def _budget(portfolio: Portfolio) -> Decimal:
+                    left = (self._buy_available_cash(portfolio)
+                            - spent.get(portfolio.portfolio_id, Decimal("0")))
+                    return left if left > 0 else Decimal("0")
+
+                def _try(order: OrderEvent, shrink: bool) -> bool:
+                    portfolio = self._approval_portfolio(order.portfolio_id)
+                    if portfolio is None:
+                        return False
+                    need = self._fund_release_need(portfolio, order)
+                    used = self._submit_fund_release(
+                        db, portfolio, order, now, need,
+                        _budget(portfolio), shrink=shrink)
+                    if used is None:
+                        return False
+                    pid = portfolio.portfolio_id
+                    spent[pid] = spent.get(pid, Decimal("0")) + used
+                    return True
+
+                if final:
+                    # 终局：全尺寸优先扫一遍，再缩量扫一遍（每单各试一次）
+                    for order in list(waiting):
+                        if getattr(order, "_awaiting_fund_release", False):
+                            _try(order, shrink=False)
+                    if shrink_allowed:
+                        for order in list(waiting):
+                            if getattr(order, "_awaiting_fund_release", False):
+                                _try(order, shrink=True)
+                    handed_back = 0
                     for order in waiting:
+                        if not getattr(order, "_awaiting_fund_release", False):
+                            continue
                         order._awaiting_fund_release = False
                         order._submit_reason = (
                             "09:40 前未等到足额资金，交回常规 deferred 过期/顺延路径")
-                        port = self._approval_portfolio(order.portfolio_id)
-                        if port is not None:
+                        portfolio = self._approval_portfolio(order.portfolio_id)
+                        if portfolio is not None:
                             self._rec_live(
-                                "fund_release_deadline", "skip", port, order,
-                                message=("资金释放补放已过 09:40：买入价将偏离回测"
-                                         "次日开盘假设，不再补报，交回常规机制"))
+                                "fund_release_deadline", "skip", portfolio, order,
+                                message=("资金释放补放已过 09:40：可用仍低于目标"
+                                         "%d%%，不再补报，交回常规机制"
+                                         % int(self._fund_release_min_fill_ratio * 100)))
+                        handed_back += 1
                     self._fund_release_deadline_done_date = day
                     logger.warning(
                         "[session %s] fund release deadline 09:40: %d order(s) "
                         "handed back to regular deferred path",
-                        self.session_id, len(waiting))
+                        self.session_id, handed_back)
                 else:
-                    waiting.sort(key=lambda o: (
-                        o.bar_time or datetime.min, self._bar_mark_seq(o)))
-                    db = self._db_session_factory()
-                    picked = None
+                    released = False
                     for order in waiting:
-                        port = self._approval_portfolio(order.portfolio_id)
-                        if port is None:
-                            continue
-                        target = self._order_target_share(port, order)
-                        need = target if target is not None else (
-                            Decimal(str(order.price))
-                            * Decimal(int(order.quantity or 0)))
-                        avail = self._buy_available_cash(port)
-                        if avail >= need * self._fund_release_buffer:
-                            picked = (order, port, need, avail)
+                        if _try(order, shrink=False):
+                            released = True
                             break
-                    if picked is not None:
-                        order, port, need, avail = picked
-                        price = self._day_open_price(order.stock_code)
-                        if price is None:
-                            self._rec_live(
-                                "fund_release", "skip", port, order,
-                                message="当日开盘价不可得，本轮不放行，下一轮再试")
-                        else:
-                            original_bar_time = order.bar_time
-                            self._signal_bar_deferred.remove(order)
-                            order._awaiting_fund_release = False
-                            order.bar_time = now
-                            order.price = Decimal(str(price))
-                            order._submit_reason = None
-                            self._rec_live(
-                                "fund_release", "release", port, order,
-                                message=("卖出回款后补放：可用 %s ≥ 目标 %s×%s，"
-                                         "委托价 %s（当日开盘价，对齐回测 next open）"
-                                         % (fmt_money(avail), fmt_money(need),
-                                            self._fund_release_buffer, fmt_price(price))))
-                            try:
-                                self._submit_one_order(
-                                    db, port, order,
-                                    self._order_period(port, order) or "1d",
-                                    emit_signal=False)
-                            except Exception:  # noqa: BLE001
-                                db.rollback()
-                                order.bar_time = original_bar_time
-                                order._awaiting_fund_release = True
-                                self._signal_bar_deferred.append(order)
-                                logger.exception(
-                                    "fund release submit failed, requeued "
-                                    "(session %s) %s",
-                                    self.session_id, order.stock_code)
+                    if not released and shrink_allowed:
+                        for order in waiting:
+                            if _try(order, shrink=True):
+                                break
             if db is not None:
                 for port in self.portfolios:
                     self._drain_decisions(db, port)
@@ -14014,8 +14179,9 @@ class LiveEngine:
         口径与 ``_allocate_batch_buys`` 一致：目标份额 = ``single_open_ratio ×
         策略资金``（未取整）。资金足够则正常入队；不足则**不再丢弃、也不缩量**，
         全部入队并标 ``_awaiting_fund_release``，由开盘后的资金释放补放机制按
-        信号顺序逐只等待（可用 ≥ 目标 × 1.05 才报单），09:40 硬截止。这样卖出
-        回款后能继续买入；不缩量是为了保持实盘每只仓位与回测一致。
+        信号顺序逐只等待（可用 ≥ 目标 × 1.05 才报全尺寸）；09:35 起尾段若仍无
+        单能全尺寸，才按 80% 门槛缩量到整手兜底，09:40 硬截止。这样卖出回款后
+        能继续买入，优先保持实盘每只仓位与回测一致，尾段再兼顾资金利用率。
         顺延单放行时仍会按「当时的可用现金」再复核一次，两处都不放宽。
         """
         if order.trade_type != TradeType.BUY:

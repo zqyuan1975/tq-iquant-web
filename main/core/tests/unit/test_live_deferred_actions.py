@@ -658,6 +658,12 @@ def _stub_release_clock(monkeypatch, engine, hm=(9, 35), cash=Decimal("7000")):
     engine._calendar.is_trading_day = lambda _d: True
     engine._buy_available_cash = lambda *_a, **_k: cash
     engine._day_open_price = lambda _code: Decimal("9.3")
+
+    def _fresh(order):
+        order.price = Decimal("9.3")
+        return "quote"
+
+    engine._refresh_submit_price = _fresh
     engine._submit_one_order = lambda *_a, **_k: None
 
 
@@ -685,12 +691,12 @@ def test_fund_release_releases_one_by_signal_order(monkeypatch):
 
 
 def test_fund_release_requires_five_percent_buffer(monkeypatch):
-    """目标份额 6000：可用 6300（+5%）放行，6299 不放行。"""
+    """全尺寸档（09:35 前）：目标份额 6000，可用 6299 不放行，6300（+5%）放行。"""
     factory, _ = _db_factory()
     port, _ = _portfolio()
     engine = _engine(factory, port, _StubDispatcher())
     db = factory()
-    _stub_release_clock(monkeypatch, engine, cash=Decimal("6299"))
+    _stub_release_clock(monkeypatch, engine, hm=(9, 34), cash=Decimal("6299"))
     order = _waiting_buy(engine, db, "600000.SH")
 
     engine._release_fund_waiting_orders()
@@ -703,12 +709,12 @@ def test_fund_release_requires_five_percent_buffer(monkeypatch):
 
 
 def test_fund_release_deadline_hands_back_to_regular_path(monkeypatch):
-    """09:40 后不再补报：清标记 + 写审计，交回原有过期/顺延机制。"""
+    """09:40 后：可用不足 80% 目标的单清标记 + 写审计，交回原有过期/顺延机制。"""
     factory, _ = _db_factory()
     port, _ = _portfolio()
     engine = _engine(factory, port, _StubDispatcher())
     db = factory()
-    _stub_release_clock(monkeypatch, engine, hm=(9, 41))
+    _stub_release_clock(monkeypatch, engine, hm=(9, 41), cash=Decimal("100"))
     first = _waiting_buy(engine, db, "600000.SH")
     second = _waiting_buy(engine, db, "600001.SH")
 
@@ -721,4 +727,179 @@ def test_fund_release_deadline_hands_back_to_regular_path(monkeypatch):
         LiveDecisionEvent.gate == "fund_release_deadline").all()
     assert len(evs) == 2
     assert engine._fund_release_deadline_done_date == date(2026, 8, 5)
+    db.close()
+
+
+def test_fund_release_shrinks_only_after_0935(monkeypatch):
+    """09:35 前只等全尺寸；进入尾段后可用 ≥80% 目标才缩量到整手。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio()
+    engine = _engine(factory, port, _StubDispatcher())
+    db = factory()
+    _stub_release_clock(monkeypatch, engine, hm=(9, 34), cash=Decimal("5000"))
+    order = _waiting_buy(engine, db, "600000.SH")
+
+    engine._release_fund_waiting_orders()
+    assert order in engine._signal_bar_deferred
+    assert order._awaiting_fund_release is True
+
+    _stub_release_clock(monkeypatch, engine, hm=(9, 36), cash=Decimal("5000"))
+    engine._release_fund_waiting_orders()
+
+    assert order not in engine._signal_bar_deferred
+    assert order._awaiting_fund_release is False
+    # 5000 / 9.3 = 537.6 → 整手 500 股（目标 600 股）
+    assert order.quantity == 500
+    ev = db.query(LiveDecisionEvent).filter(
+        LiveDecisionEvent.gate == "fund_release_shrink").one()
+    assert ev.action == "release"
+    assert ev.requested_qty == 600 and ev.final_qty == 500
+    db.close()
+
+
+def test_fund_release_deadline_prefers_full_then_shrink(monkeypatch):
+    """09:40 终局：先按信号顺序放全尺寸，剩余资金再对后续单缩量，不重复占用。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio()
+    engine = _engine(factory, port, _StubDispatcher())
+    db = factory()
+    _stub_release_clock(monkeypatch, engine, hm=(9, 41), cash=Decimal("11000"))
+    first = _waiting_buy(engine, db, "600000.SH")
+    second = _waiting_buy(engine, db, "600001.SH")
+    second.bar_time = first.bar_time + timedelta(minutes=1)
+
+    engine._release_fund_waiting_orders()
+
+    assert first not in engine._signal_bar_deferred
+    assert second not in engine._signal_bar_deferred
+    assert first.quantity == 600          # 11000 ≥ 6000×1.05，全尺寸
+    assert second.quantity == 500         # 余 5420 ≥ 4800，缩量到整手
+    deadline_evs = db.query(LiveDecisionEvent).filter(
+        LiveDecisionEvent.gate == "fund_release_deadline").all()
+    assert deadline_evs == []
+    assert engine._fund_release_deadline_done_date == date(2026, 8, 5)
+    db.close()
+
+
+def test_fund_release_shrink_can_be_disabled(monkeypatch):
+    """严格口径：关掉缩量后，尾段仍只认 1.05 全尺寸，不足则继续等。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio()
+    engine = _engine(factory, port, _StubDispatcher())
+    engine._fund_release_shrink_enabled = False
+    db = factory()
+    _stub_release_clock(monkeypatch, engine, hm=(9, 36), cash=Decimal("5000"))
+    order = _waiting_buy(engine, db, "600000.SH")
+
+    engine._release_fund_waiting_orders()
+
+    assert order in engine._signal_bar_deferred
+    assert order._awaiting_fund_release is True
+    assert db.query(LiveDecisionEvent).filter(
+        LiveDecisionEvent.gate == "fund_release_shrink").all() == []
+    db.close()
+
+
+def test_fund_release_uses_latest_price_with_slippage_cap(monkeypatch):
+    """默认最新价口径：报单价 = 最新价 +1 跳，且不高于开盘价×1.05。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio()
+    engine = _engine(factory, port, _StubDispatcher())
+    db = factory()
+    _stub_release_clock(monkeypatch, engine)
+
+    def _latest(order):
+        order.price = Decimal("9.5")
+        return "quote"
+
+    engine._refresh_submit_price = _latest
+    captured = {}
+
+    def _submit(_db, _port, order, *_a, **_k):
+        captured["price"] = order.price
+        captured["qty"] = order.quantity
+
+    engine._submit_one_order = _submit
+    order = _waiting_buy(engine, db, "600000.SH")
+
+    engine._release_fund_waiting_orders()
+
+    assert order not in engine._signal_bar_deferred
+    assert captured["price"] == Decimal("9.51")   # 9.50 + 1 跳
+    assert captured["qty"] == 600
+    ev = db.query(LiveDecisionEvent).filter(
+        LiveDecisionEvent.gate == "fund_release").one()
+    assert "最新价" in (ev.message or "")
+    db.close()
+
+
+def test_fund_release_skips_when_latest_exceeds_slippage_cap(monkeypatch):
+    """最新价较开盘涨幅超 5%：不追价，保持待放行，写触帽审计。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio()
+    engine = _engine(factory, port, _StubDispatcher())
+    db = factory()
+    _stub_release_clock(monkeypatch, engine)
+
+    def _latest(order):
+        order.price = Decimal("9.9")     # 开盘 9.3 × 1.05 = 9.765
+        return "quote"
+
+    engine._refresh_submit_price = _latest
+    order = _waiting_buy(engine, db, "600000.SH")
+
+    engine._release_fund_waiting_orders()
+
+    assert order in engine._signal_bar_deferred
+    assert order._awaiting_fund_release is True
+    evs = db.query(LiveDecisionEvent).filter(
+        LiveDecisionEvent.gate == "fund_release_price_cap").all()
+    assert len(evs) == 1 and "不追价" in (evs[0].message or "")
+    db.close()
+
+
+def test_fund_release_skips_without_fresh_quote(monkeypatch):
+    """无当日新鲜盘口：本轮跳过，不退回开盘价。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio()
+    engine = _engine(factory, port, _StubDispatcher())
+    db = factory()
+    _stub_release_clock(monkeypatch, engine)
+    engine._refresh_submit_price = lambda _order: "signal"
+    order = _waiting_buy(engine, db, "600000.SH")
+
+    engine._release_fund_waiting_orders()
+
+    assert order in engine._signal_bar_deferred
+    evs = db.query(LiveDecisionEvent).filter(
+        LiveDecisionEvent.gate == "fund_release",
+        LiveDecisionEvent.action == "skip").all()
+    assert len(evs) == 1 and "新鲜盘口" in (evs[0].message or "")
+    db.close()
+
+
+def test_fund_release_price_mode_open_keeps_old_behavior(monkeypatch):
+    """mode=open：退回开盘价限价口径，不调用实时价刷新。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio()
+    engine = _engine(factory, port, _StubDispatcher())
+    engine._fund_release_price_mode = "open"
+    db = factory()
+    _stub_release_clock(monkeypatch, engine)
+
+    def _boom(_order):
+        raise AssertionError("open 模式不得调用实时价刷新")
+
+    engine._refresh_submit_price = _boom
+    captured = {}
+
+    def _submit(_db, _port, order, *_a, **_k):
+        captured["price"] = order.price
+
+    engine._submit_one_order = _submit
+    _waiting_buy(engine, db, "600000.SH")
+
+    engine._release_fund_waiting_orders()
+
+    assert captured["price"] == Decimal("9.3")
     db.close()
