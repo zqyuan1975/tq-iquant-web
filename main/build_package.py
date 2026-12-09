@@ -295,6 +295,13 @@ def nuitka_cmd(python_exe: str):
         "--nofollow-import-to=*.tests",
         "--nofollow-import-to=*.testing",
         "--nofollow-import-to=alembic.testing",
+        # 运行期不使用的巨型依赖：asyncpg 仅被 sqlalchemy 的 postgresql 方言静态引用
+        # （本项目用 SQLite，无 postgres 引擎），pygments 仅被 httpx/mako/pytest 路径引用。
+        # 二者各自生成 6MB+ 的单 C 文件（module.asyncpg.exceptions.c 等），cl.exe 编译时
+        # 触发 C1002 编译器堆溢出（16GB 机器在 --clean 全量重编下必现）。已用屏蔽导入
+        # 验证 core.main 可正常加载，剔除不影响运行时，同时显著降低编译内存峰值。
+        "--nofollow-import-to=asyncpg",
+        "--nofollow-import-to=pygments",
         "--update-check=never",
         "--assume-yes-for-downloads",
         "--windows-console-mode=disable",
