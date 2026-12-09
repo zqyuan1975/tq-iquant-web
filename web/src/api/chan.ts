@@ -514,6 +514,8 @@ export interface ChanFrozenReconcileResult {
   error?: string
   filled_qty?: number
   filled_price?: number
+  /** still_active 分支回传柜台委托状态码（如 55=在途），供提示与审计核对 */
+  status_code?: number
 }
 
 /** 冻结单核销（人工触发）：先查柜台再分流；无成交需 confirm=true 二次确认。 */

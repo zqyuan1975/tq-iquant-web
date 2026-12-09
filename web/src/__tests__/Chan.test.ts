@@ -1212,7 +1212,7 @@ describe('ChanLive.vue — 缠论实盘页', () => {
     vi.mocked(getChanSheets).mockResolvedValue([{
       id: 21, trade_date: '2026-12-08', code: '000333', name: '美的集团',
       signal_name: 'CHAN_B2', signal_type: 'OPEN', target_ratio: 0.05,
-      stop_price: 9.5, status: 'frozen', engine: 'tdx_tq',
+      stop_price: 9.5, tier: null, risk_checks: null, status: 'frozen', engine: 'tdx_tq',
       note: '收盘仍为在途：冻结为「窗口外待次日处理」', snapshot: { quantity: 1000 },
     }])
     vi.mocked(reconcileFrozenChanSheet).mockResolvedValue({
@@ -1238,7 +1238,7 @@ describe('ChanLive.vue — 缠论实盘页', () => {
     vi.mocked(getChanSheets).mockResolvedValue([{
       id: 22, trade_date: '2026-12-08', code: '600519', name: '贵州茅台',
       signal_name: 'CHAN_B2', signal_type: 'OPEN', target_ratio: 0.05,
-      stop_price: 1400, status: 'frozen', engine: 'tdx_tq',
+      stop_price: 1400, tier: null, risk_checks: null, status: 'frozen', engine: 'tdx_tq',
       snapshot: { quantity: 100 },
     }])
     vi.mocked(reconcileFrozenChanSheet)
@@ -1269,7 +1269,7 @@ describe('ChanLive.vue — 缠论实盘页', () => {
     vi.mocked(getChanSheets).mockResolvedValue([{
       id: 23, trade_date: '2026-12-08', code: '601318', name: '中国平安',
       signal_name: 'CHAN_B2', signal_type: 'OPEN', target_ratio: 0.05,
-      stop_price: 50, status: 'frozen', engine: 'tdx_tq',
+      stop_price: 50, tier: null, risk_checks: null, status: 'frozen', engine: 'tdx_tq',
       snapshot: { quantity: 1000 },
     }])
     vi.mocked(reconcileFrozenChanSheet).mockResolvedValue({
