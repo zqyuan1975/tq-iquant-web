@@ -652,6 +652,11 @@ class BacktestEngine:
         # 才换用前 5 日均量（不含当日）。与流动性口径各自独立。
         _slippage_caliber = (
             run_options.get("slippage_caliber") or "same_day_bar")
+        # 随机滑点（可选压力测试增量）：run_options 由 service 层从 config 装配一次，
+        # 这里只读局部变量，避免逐 bar 读盘。缺省 0/None = 关闭，撮合逐字原路径。
+        _stoch_bps_raw = run_options.get("stochastic_slippage_bps", 0) or 0
+        _stoch_bps = Decimal(str(_stoch_bps_raw)) if _stoch_bps_raw else Decimal("0")
+        _stoch_seed = int(run_options.get("stochastic_seed", 20261209) or 20261209)
         klines = klines or {}
         signal_cache = signal_cache if signal_cache is not None else {}
 
@@ -941,6 +946,9 @@ class BacktestEngine:
                     impact_base=portfolio.capacity_impact_base,
                     impact_cap=portfolio.capacity_impact_cap,
                     **portfolio.cost_params,
+                    # 随机滑点（可选增量）：0=关闭时 dispatcher 不抽样，逐字原路径
+                    stochastic_slippage_bps=_stoch_bps,
+                    stochastic_seed=_stoch_seed,
                 )
                 engine = ExecutionEngine(
                     dispatcher, SimulatedT1Checker(), recorder=recorder,
@@ -1661,6 +1669,11 @@ class BacktestEngine:
         # 自适应滑点分母口径：默认 same_day_bar；显式 prev5d_avg 才用前 5 日均量。
         _slippage_caliber = (
             run_options.get("slippage_caliber") or "same_day_bar")
+        # 随机滑点（可选压力测试增量）：run_options 由 service 层从 config 装配一次，
+        # 这里只读局部变量，避免逐 bar 读盘。缺省 0/None = 关闭，撮合逐字原路径。
+        _stoch_bps_raw = run_options.get("stochastic_slippage_bps", 0) or 0
+        _stoch_bps = Decimal(str(_stoch_bps_raw)) if _stoch_bps_raw else Decimal("0")
+        _stoch_seed = int(run_options.get("stochastic_seed", 20261209) or 20261209)
         if not portfolios:
             return {}
         klines = klines or {}
@@ -2055,6 +2068,9 @@ class BacktestEngine:
                     impact_base=portfolio.capacity_impact_base,
                     impact_cap=portfolio.capacity_impact_cap,
                     **portfolio.cost_params,
+                    # 随机滑点（可选增量）：0=关闭时 dispatcher 不抽样，逐字原路径
+                    stochastic_slippage_bps=_stoch_bps,
+                    stochastic_seed=_stoch_seed,
                 )
                 engine = ExecutionEngine(
                     dispatcher, SimulatedT1Checker(), recorder=recorder,

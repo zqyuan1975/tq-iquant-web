@@ -2,6 +2,7 @@ from abc import ABC, abstractmethod
 from datetime import date
 from decimal import Decimal
 from typing import Optional
+import hashlib
 import math
 
 from .event import OrderEvent, TradeEvent
@@ -31,6 +32,17 @@ _CURRENT_STAMP_DUTY_RATE = Decimal("0.0005")
 # 版本号写入 params_snapshot（fill_amount_cap_version），新旧结果不可混比。
 FILL_AMOUNT_CAP_VERSION = "fill_price_amount_cap_v1"
 FILL_AMOUNT_BUDGET_TOLERANCE = Decimal("1.5")
+
+# 随机滑点（可选增量，2026-12-09）：确定性伪随机，只对压力测试显式开启。
+# 与确定性滑点（固定/linear/sqrt）并存：默认 stochastic_slippage_bps=None，
+# 撮合逐字走原路径；开启后抖动量由 seed + 订单身份（bar_time/code/策略/数量）
+# 经 blake2b 派生 —— 同 seed 同输入必得同序列，回测可复现；换 seed 即换一条
+# 压力路径。抖动为**单边不利**（BUY 上浮、SELL 下浮），不制造有利成交假象。
+# 版本号随该口径写入 params_snapshot，避免与确定性滑点结果混比。
+STOCHASTIC_SLIPPAGE_VERSION = "stochastic_slippage_v1"
+# 随机滑点下金额守卫缩量后重撮合的收敛复核上限：抖动随重撮合重新抽样，
+# 成交价可能二次上移，故必须再验一次；3 轮内仍越界则宁可拒单也不越硬顶。
+_STOCHASTIC_FILL_CONVERGE_ROUNDS = 3
 
 
 def stamp_duty_rate_on(day, configured_rate: Decimal = _CURRENT_STAMP_DUTY_RATE) -> Decimal:
@@ -89,6 +101,8 @@ class SimulatedDispatcher(OrderDispatcher):
         impact_model: str = "linear",
         impact_base: Decimal = Decimal("0.002"),
         impact_cap: Decimal = Decimal("0.05"),
+        stochastic_slippage_bps: Optional[Decimal] = None,
+        stochastic_seed: int = 20261209,
     ):
         """成本参数来自组合表，默认值 = 历史硬编码值，老调用不破。
 
@@ -117,6 +131,34 @@ class SimulatedDispatcher(OrderDispatcher):
         self.impact_model = impact_model if impact_model in ("linear", "sqrt") else "linear"
         self.impact_base = impact_base
         self.impact_cap = impact_cap
+        # 随机滑点（可选）：None/0 = 关闭，撮合逐字走原路径；正数 = 单边不利抖动的
+        # 上界（bps）。抖动量 U[0, bound) 由 seed + 订单身份哈希派生，回测可复现。
+        self.stochastic_slippage_bps = (
+            Decimal(str(stochastic_slippage_bps))
+            if stochastic_slippage_bps is not None else None)
+        self.stochastic_seed = int(stochastic_seed)
+        # 同一 (bar_time, code, strategy, 数量) 订单在一次撮合里可能被多次重撮合
+        # （金额守卫缩量后），序号按订单身份计数，保证同一笔的两次撮合抖动独立
+        # 但确定性可复现；不同订单互不干扰。
+        self._stochastic_seq: dict = {}
+
+    def _stochastic_draw(self, order: OrderEvent) -> Decimal:
+        """返回 [0,1) 的确定性伪随机数；按 seed + 订单身份 + 该身份调用序号派生。
+
+        非加密用途，blake2b 取 8 字节即可。同一 seed、同一订单、同一调用次序
+        必得同一序列（回测可复现）；换 seed 得到独立的压力路径。数量为 key 的
+        一部分：缩量重撮合时是新数量 → 新抽样，这正是「随机滑点下缩量后必须
+        收敛复核」的原因。
+        """
+        key = (
+            f"{self.stochastic_seed}|{order.strategy_id}|{order.stock_code}|"
+            f"{order.bar_time}|{order.quantity}"
+        ).encode("utf-8")
+        # 同一 key 的重复调用（如同一笔先审批后重撮合）用序号区分
+        seq = self._stochastic_seq.get(key, 0)
+        self._stochastic_seq[key] = seq + 1
+        digest = hashlib.blake2b(key + b"|" + str(seq).encode("utf-8"), digest_size=8).digest()
+        return Decimal(int.from_bytes(digest, "big")) / Decimal(2 ** 64)
 
     def _effective_slippage(self, order: OrderEvent) -> Optional[Decimal]:
         """#4 自适应滑点：线性（旧口径）/ sqrt（层 1）两档。
@@ -155,6 +197,13 @@ class SimulatedDispatcher(OrderDispatcher):
         # sqrt 冲击超过上限 → 判不可成交（异常大单兜底，容量切片正常情况下已拦下）
         if slippage is None:
             return None
+        # 随机滑点（可选）：在确定性滑点之上叠加单边不利抖动 U[0,bps)。关闭时
+        # 这段完全不执行（None），撮合逐字等于原路径。抖动作用于滑点而非直接
+        # 改价，故买卖两侧都是不利方向：BUY 上浮、SELL 下浮；随后同样受涨跌停
+        # 夹取约束，不会产生越板成交价。
+        if self.stochastic_slippage_bps is not None and self.stochastic_slippage_bps > 0:
+            jitter = (self.stochastic_slippage_bps / Decimal("10000")) * self._stochastic_draw(order)
+            slippage = slippage + jitter
         if order.trade_type.value == "BUY":
             fill_price = price * (Decimal("1") + slippage)
         else:
@@ -585,12 +634,57 @@ class ExecutionEngine:
                        fmt_money(cap), max_qty),
         )
         order.quantity = max_qty
-        # 重撮合不再二次复核上限：SimulatedDispatcher 成交价 = open × (1+滑点)；
-        # 固定滑点是确定性的，自适应冲击 = coef × qty/bar_vol 随 qty 单调不减。
-        # 缩量用首次（较高）成交价算 max_qty = cap/fill_price，重撮合时 qty↓ → 冲击↓
-        # → 新 fill_price ≤ 原值 → 新 amount ≤ cap，故不会二次越界（仅随机滑点模型才
-        # 可能，当前无此模型）。
-        return self._place(order, price_type)
+        # 重撮合上限复核：
+        # - 确定性滑点（默认）：成交价 = open × (1+固定/linear/sqrt 冲击)，冲击随
+        #   qty 单调不减；缩量用首次（较高）价算 max_qty = cap/fill_price，重撮合
+        #   qty↓ → 冲击↓ → 新价 ≤ 原价 → 新 amount ≤ cap，不会二次越界。保持原
+        #   路径逐字不变（不额外调用 _place、不改审计）。
+        # - 随机滑点（可选增量）：抖动按新数量重新抽样，新价可能高于首次价导致
+        #   二次越界，故循环复核，收敛上限 _STOCHASTIC_FILL_CONVERGE_ROUNDS；
+        #   仍不收敛则拒单，宁可不成交也不越硬顶。
+        _stochastic = getattr(self._dispatcher, "stochastic_slippage_bps", None)
+        if _stochastic is None or _stochastic <= 0:
+            return self._place(order, price_type)
+        lot = self._lot(order.stock_code)
+        rechecks = 0
+        while True:
+            retried = self._place(order, price_type)
+            if retried is None:
+                return None
+            if retried.amount <= cap:
+                return retried
+            if rechecks >= _STOCHASTIC_FILL_CONVERGE_ROUNDS:
+                self._rec_gate(
+                    gate, "reject", order, "capital_gate",
+                    requested=order.quantity, final=0,
+                    param_name=param_name, param_value=param_value,
+                    actual_value=float(retried.amount),
+                    message="随机滑点金额复核不收敛（%d 轮仍越上限 %s），拒单"
+                            % (rechecks, fmt_money(cap)),
+                )
+                return None
+            rechecks += 1
+            next_qty = int(cap / retried.price / lot) * lot
+            if next_qty < lot:
+                self._rec_gate(
+                    gate, "reject", order, "capital_gate",
+                    requested=order.quantity, final=0,
+                    param_name=param_name, param_value=param_value,
+                    actual_value=float(retried.amount),
+                    message="随机滑点金额复核缩量后不足 1 手，拒单",
+                )
+                return None
+            self._rec_gate(
+                gate, "shrink", order, "capital_gate",
+                requested=order.quantity, final=next_qty,
+                param_name=param_name, param_value=param_value,
+                actual_value=float(retried.amount),
+                message="随机滑点金额复核第 %d 轮：重撮合价 %s 成交额 %s 仍越上限，"
+                        "再缩至 %d 股"
+                        % (rechecks, fmt_price(retried.price),
+                           fmt_money(retried.amount), next_qty),
+            )
+            order.quantity = next_qty
 
     def _place(self, order: OrderEvent,
                price_type: Optional[str] = None) -> Optional[TradeEvent]:

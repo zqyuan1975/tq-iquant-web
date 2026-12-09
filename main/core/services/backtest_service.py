@@ -49,6 +49,7 @@ from core.engine.execution_profile import (
 from core.engine.execution_engine import (
     FILL_AMOUNT_CAP_VERSION,
     STAMP_DUTY_SEGMENTS_VERSION,
+    STOCHASTIC_SLIPPAGE_VERSION,
 )
 from core.engine.capacity import capacity_model_version as capacity_version_of
 from core.engine.evaluator import Evaluator
@@ -283,6 +284,31 @@ def resolve_slippage_caliber(req, ps=None) -> tuple[str, str]:
     if raw_ps in SLIPPAGE_CALIBERS:
         return raw_ps, "portfolio"
     return SLIPPAGE_CALIBER_DEFAULT, "default"
+
+
+def resolve_stochastic_slippage(bt_cfg: dict, req=None) -> tuple[Decimal, int]:
+    """随机滑点（可选压力测试增量）：从 config.yaml backtest.cost 读一次。
+
+    默认 0bps = 关闭，撮合逐字走原确定性路径；run 级 ``stochastic_slippage_bps``
+    显式值 > config（便于单次压力测试不改配置）。seed 同理，默认 20261209。
+    非法值一律回落关闭，绝不因压力测试配置写错而污染正常回测。
+    """
+    cost = (bt_cfg or {}).get("cost") or {}
+    try:
+        bps = Decimal(str(getattr(req, "stochastic_slippage_bps", None)
+                          if getattr(req, "stochastic_slippage_bps", None) is not None
+                          else cost.get("stochastic_slippage_bps", 0) or 0))
+        if bps < 0 or bps > 10000:
+            bps = Decimal("0")
+    except (ValueError, TypeError, ArithmeticError):
+        bps = Decimal("0")
+    try:
+        seed = int(getattr(req, "stochastic_seed", None)
+                   if getattr(req, "stochastic_seed", None) is not None
+                   else cost.get("stochastic_seed", 20261209) or 20261209)
+    except (ValueError, TypeError):
+        seed = 20261209
+    return bps, seed
 
 
 def resolve_liquidity_caliber(req, ps=None) -> tuple[str, str]:
@@ -1255,7 +1281,9 @@ def build_params_snapshot(ps, dividend_mode: str = "exact",
                           corporate_actions: dict | None = None,
                           pool_timeline: dict | None = None,
                           execution: dict | None = None,
-                          open_rank: dict | None = None) -> str:
+                          open_rank: dict | None = None,
+                          stochastic_slippage_bps=None,
+                          stochastic_seed: int = 20261209) -> str:
     # 门控开关未显式传入时跟随组合配置（指纹/快照共用同一口径）
     if market_gate_enabled is None:
         market_gate_enabled = bool(getattr(ps, "market_gate_enabled", False))
@@ -1274,6 +1302,13 @@ def build_params_snapshot(ps, dividend_mode: str = "exact",
     # 整手股数（此前只按信号 bar 价审批）。会改变跳空/顺延单的成交股数，
     # 旧快照缺该键即旧口径（成交额可越上限），禁止与新结果混比。
     payload["fill_amount_cap_version"] = FILL_AMOUNT_CAP_VERSION
+    # 随机滑点（可选压力测试增量，2026-12-09）：写入口径版本与 bps/seed。
+    # 0bps=关闭（默认，旧行为）；正数=单边不利抖动 + 金额收敛复核，结果不可与
+    # 确定性滑点混比。快照始终写键，旧记录缺键按 0bps 解释。
+    payload["stochastic_slippage_version"] = STOCHASTIC_SLIPPAGE_VERSION
+    payload["stochastic_slippage_bps"] = float(
+        stochastic_slippage_bps if stochastic_slippage_bps is not None else 0)
+    payload["stochastic_seed"] = int(stochastic_seed or 20261209)
     # 成交量闸门流动性口径（2026-11-19，默认关闭不改历史结果）：
     #   same_day_bar=成交当根 bar 量（旧口径，缺省/不选新选项即此值）；
     #   prev5d_avg=前 5 个交易日日均量（显式选择才生效）。
@@ -6370,6 +6405,12 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
     slippage_caliber, slippage_caliber_source = resolve_slippage_caliber(req, ps)
     exec_flags["slippage_caliber"] = slippage_caliber
     exec_flags["slippage_caliber_source"] = slippage_caliber_source
+    # 随机滑点（可选压力测试增量，2026-12-09）：默认 0bps=关闭，写入 0 不改变
+    # 撮合行为；显式正数才启用单边不利抖动 + 金额收敛复核。
+    _stoch_bps, _stoch_seed = resolve_stochastic_slippage(
+        (load_config() or {}).get("backtest") or {}, req)
+    exec_flags["stochastic_slippage_bps"] = float(_stoch_bps)
+    exec_flags["stochastic_seed"] = _stoch_seed
     # 限价成交模型（2026-11-25）：默认不写入 → run_options 与改动前逐字一致；
     # 显式开启才让下一根 bar 的 low/high 穿越委托价才成交，否则顺延。
     if bool(getattr(req, "limit_fill_enabled", False)):
@@ -6408,6 +6449,8 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
             slippage_caliber_source=slippage_caliber_source,
             daily_close_peak_enabled=daily_close_peak_enabled,
             daily_loss_basis=daily_loss_basis,
+            stochastic_slippage_bps=_stoch_bps,
+            stochastic_seed=_stoch_seed,
             data_start=req.start_date,
             # 策略级参数（含 param_overrides 微扰后的实际生效值）与池成分一并冻结：
             # 仅凭组合级字段无法复现/解释本记录。
@@ -6930,6 +6973,12 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
                 slippage_caliber, slippage_caliber_source = _only, "portfolio"
     exec_flags["slippage_caliber"] = slippage_caliber
     exec_flags["slippage_caliber_source"] = slippage_caliber_source
+    # 随机滑点（可选压力测试增量，2026-12-09）：默认 0bps=关闭，写入 0 不改变
+    # 撮合行为；显式正数才启用单边不利抖动 + 金额收敛复核。
+    _stoch_bps, _stoch_seed = resolve_stochastic_slippage(
+        (load_config() or {}).get("backtest") or {}, req)
+    exec_flags["stochastic_slippage_bps"] = float(_stoch_bps)
+    exec_flags["stochastic_seed"] = _stoch_seed
     # 限价成交模型（2026-11-25）：默认不写入 → run_options 与改动前逐字一致；
     # 显式开启才让下一根 bar 的 low/high 穿越委托价才成交，否则顺延。
     if bool(getattr(req, "limit_fill_enabled", False)):
@@ -7151,6 +7200,8 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
                     daily_loss_basis=(daily_loss_basis if daily_loss_basis in
                                       ("equity", "initial") else
                                       (getattr(ps, "daily_loss_basis", None) or "equity")),
+                    stochastic_slippage_bps=_stoch_bps,
+                    stochastic_seed=_stoch_seed,
                     data_start=start_date,
                     strategies=e["strategies"],
                     stock_pool_codes=pool_composition(ps, db),

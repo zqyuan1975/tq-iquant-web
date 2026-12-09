@@ -2215,6 +2215,8 @@ _SNAPSHOT_KEYS = {
     "open_rank",
     # 成交端金额复核口径（2026-12-08）：单笔上限/单仓预算改按成交价重算整手股数
     "fill_amount_cap_version",
+    # 随机滑点（可选压力测试增量，2026-12-09）：0bps=关闭，旧记录缺键按关闭解释
+    "stochastic_slippage_version", "stochastic_slippage_bps", "stochastic_seed",
 }
 
 _NO_TRADES_RESULT = {
