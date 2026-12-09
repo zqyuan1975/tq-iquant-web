@@ -55,6 +55,8 @@ def test_decide_style_pendulum():
          "sharpe": 2.0, "calmar": 4.9, "win_rate": 0.55, "profit_factor": 1.7,
          "turnover": 2.0, "cost_ratio": 0.001, "excess": {"000300.SH": 0.22}, "bench_returns": {}},
     ]
+    years[0]["bench_returns"] = {"000300.SH": 0.20}
+    years[1]["bench_returns"] = {"000300.SH": 0.10}
     assert decide_verdict(years, "000300.SH")["level"] == "style_pendulum"
 
 
@@ -71,12 +73,13 @@ def test_decide_stable():
 
 
 def test_partial_year_marked_and_excluded():
-    nav = dict(_mk_year(2024, [1.002] * 200))          # 满年
-    nav.update(_mk_year(2026, [1.001] * 30))           # 部分年（<60 日）
+    nav = dict(_mk_year(2024, [1.002] * 262))          # 完整自然年且样本足够
+    nav.update(_mk_year(2026, [1.001] * 30))           # 非完整年且样本不足
     closes = {"000300.SH": _mk_closes(2024, 0.2)}
     out = compute_persistence(nav, [], closes, "000300.SH", "沪深300")
     years = out["years"]
     assert any(y["year"] == 2024 and not y["is_partial"] for y in years)
+    assert any(y["year"] == 2024 and y["is_calendar_year_complete"] and y["has_enough_sample"] for y in years)
     assert any(y["year"] == 2026 and y["is_partial"] for y in years)
     assert out["verdict"]["level"] == "insufficient"   # 仅 1 个满年
 
@@ -155,6 +158,8 @@ def test_risk_within_noise_band_is_not_worsening():
         _row(2024, nav_return=0.50, excess=0.10, sharpe=2.0, calmar=5.0, mdd=0.10),
         _row(2025, nav_return=0.40, excess=0.11, sharpe=1.9, calmar=4.9, mdd=0.105),
     ]
+    years[0]["bench_returns"] = {"000300.SH": 0.20}
+    years[1]["bench_returns"] = {"000300.SH": 0.10}
     v = decide_verdict(years, "000300.SH")
     assert v["signals"][1]["status"] == "good"
     assert v["level"] == "style_pendulum"
@@ -189,3 +194,90 @@ def test_per_year_utilization_partial_days_skipped():
     y = out["years"][0]
     assert y["avg_position_utilization"] is not None
     assert abs(y["avg_position_utilization"] - 0.25) < 1e-6
+
+
+def test_225_day_ytd_has_sample_but_is_not_complete_calendar_year():
+    nav = dict(_mk_year(2024, [1.0] * 262))
+    nav.update(_mk_year(2025, [1.0] * 261))
+    nav.update(_mk_year(2026, [1.0] * 225))
+    out = compute_persistence(nav, [], {}, "000300.SH", "沪深300")
+    ytd = next(y for y in out["years"] if y["year"] == 2026)
+    assert ytd["trading_days"] == 225
+    assert ytd["has_enough_sample"] is True
+    assert ytd["is_calendar_year_complete"] is False
+    assert ytd["is_partial"] is True
+
+
+def test_decide_excludes_ytd_even_if_legacy_partial_flag_is_false():
+    years = [_row(2024), _row(2025), _row(2026)]
+    for y in years:
+        y["is_calendar_year_complete"] = y["year"] != 2026
+        y["has_enough_sample"] = True
+        y["is_partial"] = False  # 模拟旧计算误标；新完整性字段必须优先
+    v = decide_verdict(years, "000300.SH")
+    assert v["window_years"] == [2024, 2025]
+
+
+def test_all_missing_risk_and_trade_metrics_are_unknown_not_stable():
+    years = [_row(2024), _row(2025)]
+    for y in years:
+        for key in ("sharpe", "calmar", "max_drawdown", "win_rate",
+                    "profit_factor", "turnover", "cost_ratio"):
+            y[key] = None
+    v = decide_verdict(years, "000300.SH")
+    assert v["level"] == "insufficient"
+    assert [(s["status"], s["word"]) for s in v["signals"][1:]] == [
+        ("na", "不可评估"), ("na", "不可评估")]
+
+
+def test_style_pendulum_requires_benchmark_evidence():
+    years = [_row(2024, nav_return=0.6, excess=0.20),
+             _row(2025, nav_return=0.3, excess=0.22)]
+    v = decide_verdict(years, "000300.SH")
+    assert v["level"] == "mixed"
+    assert "不作因果归因" in v["summary"]
+
+
+def test_style_pendulum_rejects_risk_or_structure_deterioration():
+    years = [
+        _row(2024, nav_return=0.6, excess=0.20, sharpe=2.0, calmar=5.0,
+             win=0.60, pf=1.8, turnover=2.0),
+        _row(2025, nav_return=0.3, excess=0.22, sharpe=1.6, calmar=4.9,
+             win=0.45, pf=1.2, turnover=3.0),
+    ]
+    years[0]["bench_returns"] = {"000300.SH": 0.20}
+    years[1]["bench_returns"] = {"000300.SH": 0.10}
+    v = decide_verdict(years, "000300.SH")
+    assert v["signals"][2]["word"] == "退化"
+    assert v["level"] == "mixed"
+
+
+def test_capacity_dilution_blocks_causal_alpha_decay_verdict():
+    years = [
+        _row(2024, nav_return=0.6, excess=0.30, sharpe=2.5, calmar=7.0,
+             mdd=0.08, win=0.60, pf=1.9, turnover=2.0),
+        _row(2025, nav_return=0.3, excess=0.05, sharpe=1.0, calmar=1.5,
+             mdd=0.20, win=0.45, pf=1.2, turnover=3.5, cost=0.002),
+    ]
+    years[0]["avg_position_utilization"] = 0.80
+    years[1]["avg_position_utilization"] = 0.60
+    v = decide_verdict(years, "000300.SH")
+    assert v["level"] == "mixed"
+    assert v["capacity_dilution"] is True
+    assert "原始净值口径" in v["summary"] and "不作 Alpha 衰减" in v["summary"]
+
+
+def test_annual_metrics_include_previous_year_end_anchor():
+    nav = {
+        datetime.date(2024, 12, 31): Decimal("120"),
+        datetime.date(2025, 1, 2): Decimal("108"),
+        datetime.date(2025, 12, 31): Decimal("145.2"),
+    }
+    closes = {d: Decimal("100") for d in nav}
+    out = compute_persistence(nav, [], {"000300.SH": closes}, "000300.SH", "沪深300")
+    y = next(row for row in out["years"] if row["year"] == 2025)
+    assert y["nav_return"] == 0.21
+    assert y["max_drawdown"] == 0.1
+    assert y["calmar"] == 2.1
+    assert y["excess"]["000300.SH"] == 0.21
+    assert y["anchor_date"] == "2024-12-31"

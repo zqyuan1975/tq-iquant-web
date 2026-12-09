@@ -741,7 +741,7 @@ class BacktestEngine:
         # 层 1 容量模型（sqrt）：参与率 + 5 日累计 + 同日同票跨策略聚合。
         # 单组合路径一个实例；多组合路径共享同一实例以聚合各策略订单。
         capacity = self._build_capacity_budget(portfolio, klines)
-        # 执行统计（BUY 单数 / 单笔金额上限缩量数）→ 服务层 >5% 告警
+        # 执行统计（唯一买单 / 金额上限与预算守卫命中订单）→ 服务层告警与审计
         run_stats: dict = {}
         # 策略层快照：strategy_id → 快照序列。共享现金按 capital_ratio 归一化分摊。
         strategy_snapshots: Dict[int, List[dict]] = {
@@ -1582,8 +1582,9 @@ class BacktestEngine:
             # 修复 10 汇总：风控触发次数 vs 风控卖单成交笔数（缩量分批可见）
             "risk_sell_trigger_count": risk_trigger_count,
             "risk_sell_fill_attempts": risk_fill_attempts,
-            # 层 1：BUY 单数 / 单笔金额上限缩量数（服务层 >5% 告警）
-            "execution_stats": run_stats,
+            # 只输出公开计数；订单去重集合/对象引用不得进入结果或 JSON。
+            "execution_stats": {k: v for k, v in run_stats.items()
+                                if not k.startswith("_")},
             # P2：名额拒绝 OPEN 的前向收益聚合；P3：成交假设审计（均不逐样本落库）
             "open_reject_counterfactuals": build_open_reject_counterfactuals(
                 decision_dicts, klines),
@@ -2538,7 +2539,8 @@ class BacktestEngine:
         # 组级统计仍为各成员之和；成员审计使用自己的买单/金额封顶计数，避免串组。
         stats_by_portfolio = {}
         for s in states:
-            stats = s["execution_stats"]
+            stats = {k: v for k, v in s["execution_stats"].items()
+                     if not k.startswith("_")}
             stats_by_portfolio[s["portfolio"].portfolio_id] = stats
             for key, value in stats.items():
                 run_stats[key] = run_stats.get(key, 0) + value
@@ -2599,6 +2601,14 @@ class BacktestEngine:
             _moa = _target * Decimal("20")
         kwargs["max_order_amount"] = (
             Decimal(str(_moa)) if _moa is not None else None
+        )
+        # 单仓预算（2026-12-08 核查修复）：single_open_ratio × 策略资金，与
+        # portfolio 建仓定量同式。执行层在**成交价**上复核：成交额超 1.5 × 预算
+        # 即按预算重定股数（防「信号价定量 + 成交价大幅上移」造成的单票超配，
+        # 实证 2023-02-14 单笔占净值 14.71%、为 4% 预算的 3.68 倍）。
+        kwargs["single_open_budget"] = (
+            Decimal(str(ctx.single_open_ratio))
+            * Decimal(str(portfolio._strategy_fund(ctx)))
         )
         return kwargs
 
@@ -2726,10 +2736,15 @@ class BacktestEngine:
                     strategy_id=act.strategy_id, stock_code=act.code, bar_time=t,
                     message="送转调整股数 +%d（%s）" % (act.qty, act.reason))
             elif act.kind == "dividend_cash":
+                # 现金分红是「不走成交」的外部现金流：金额必须落在事件数值字段上，
+                # 否则勾稽自检（现金变化 = 成交净现金流）无法把分红从差异里剔除
+                # （2026-12-08 核查：164 次公司行为导致 5.73 万无法解释的差额）。
                 recorder.record(
                     gate="corporate_action", layer="execution", action="apply",
                     portfolio_id=portfolio.portfolio_id,
                     strategy_id=act.strategy_id, stock_code=act.code, bar_time=t,
+                    param_name="cash_dividend", param_value=float(act.cash),
+                    actual_value=float(act.cash),
                     message="现金分红入账 %s 元（%s）" % (act.cash, act.reason))
             elif act.kind == "notice":
                 recorder.record(
@@ -3129,7 +3144,21 @@ def build_execution_audit(decisions: list, trades: list, run_stats: dict,
     volume_final = sum(float(d.get("final_qty") or 0) for d in decisions or []
                        if d.get("gate") == "volume_cap_shrink")
     buy_orders = int((run_stats or {}).get("buy_orders", 0) or 0)
-    amount_cap_hits = int((run_stats or {}).get("amount_cap_hits", 0) or 0)
+
+    def decision_order_keys(gate: str) -> set:
+        """旧记录没有订单 ID 时按可得字段尽量去重；新运行以执行层唯一订单计数为准。"""
+        return {
+            (d.get("bar_time"), d.get("portfolio_id"), d.get("strategy_id"),
+             d.get("stock_code"), d.get("param_name"), d.get("param_value"))
+            for d in decisions or [] if d.get("gate") == gate
+        }
+
+    amount_cap_hits = (int(run_stats["amount_cap_hits"])
+                       if "amount_cap_hits" in (run_stats or {})
+                       else len(decision_order_keys("order_amount_cap")))
+    budget_hits = (int(run_stats["single_open_budget_hits"])
+                   if "single_open_budget_hits" in (run_stats or {})
+                   else len(decision_order_keys("single_open_budget_guard")))
 
     gap_bins = [0, 0, 0, 0, 0, 0]
     gap_values = []
@@ -3158,7 +3187,7 @@ def build_execution_audit(decisions: list, trades: list, run_stats: dict,
             gap_bins[5] += 1
 
     return {
-        "version": "execution_audit_v2",
+        "version": "execution_audit_v3",
         "fills": fills,
         "defer_events": defer_count,
         "defer_rate": round(defer_count / (fills + defer_count), 6)
@@ -3180,6 +3209,22 @@ def build_execution_audit(decisions: list, trades: list, run_stats: dict,
         "amount_cap_hits": amount_cap_hits,
         "amount_cap_hit_rate": round(amount_cap_hits / buy_orders, 6)
                                if buy_orders else None,
+        "single_open_budget_hits": budget_hits,
+        "single_open_budget_hit_rate": round(budget_hits / buy_orders, 6)
+                                       if buy_orders else None,
+        # 两上限命中可重叠（同一订单计入两个去重集合），但成交端只按更严上限缩量一次；
+        # 两者并列展示时加注，避免被误读成两次独立缩量。
+        "cap_hit_overlap_note": (
+            "金额上限与单仓预算守卫命中可重叠（同一订单计入两个去重集合），"
+            "成交端只按更严上限缩量一次"
+            if amount_cap_hits > 0 and budget_hits > 0 else None
+        ),
+        # 回测/实盘成交口径标注（展示用，不改变数值）：回测缩量后按同一委托价重撮合，
+        # 实盘在发单前以保护限价截断，双端不成对。
+        "backtest_fill_caliber_note": (
+            "回测口径：缩量后按同一委托价（开盘价×(1+滑点)）重撮合、不改价；"
+            "实盘在发单前以保护限价截断（仅新鲜盘口），双端口径不成对。"
+        ),
         "open_gap_histogram": {
             "labels": ["≤-5%", "-5~-2%", "-2~0%", "0~2%", "2~5%", "≥5%"],
             "counts": gap_bins,

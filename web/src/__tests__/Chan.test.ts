@@ -161,6 +161,10 @@ vi.mock('../api/chan', () => ({
   hideChanSheet: vi.fn().mockResolvedValue({
     ok: true, sheet_id: 12, hidden: true, status: 'submitted',
   }),
+  reconcileFrozenChanSheet: vi.fn().mockResolvedValue({
+    ok: true, outcome: 'filled', status: 'filled', filled_qty: 1000,
+    filled_price: 10.2, message: '柜台全成，已回填 1000 股',
+  }),
    getChanSheets: vi.fn().mockResolvedValue([]),
    executeChanSheet: vi.fn(),
    approveChanSheet: vi.fn(),
@@ -1200,6 +1204,87 @@ describe('ChanLive.vue — 缠论实盘页', () => {
     await undo.trigger('click')
     await flushPromises()
     expect(hideChanSheet).toHaveBeenLastCalledWith(12, { hidden: false, operator: '页面操作' })
+    vi.unstubAllGlobals()
+  })
+
+  it('冻结单提供「核对柜台」按钮：有成交直接回填并提示持仓已纳入', async () => {
+    const { getChanSheets, reconcileFrozenChanSheet } = await import('../api/chan')
+    vi.mocked(getChanSheets).mockResolvedValue([{
+      id: 21, trade_date: '2026-12-08', code: '000333', name: '美的集团',
+      signal_name: 'CHAN_B2', signal_type: 'OPEN', target_ratio: 0.05,
+      stop_price: 9.5, status: 'frozen', engine: 'tdx_tq',
+      note: '收盘仍为在途：冻结为「窗口外待次日处理」', snapshot: { quantity: 1000 },
+    }])
+    vi.mocked(reconcileFrozenChanSheet).mockResolvedValue({
+      ok: true, outcome: 'filled', status: 'filled', filled_qty: 1000,
+      filled_price: 10.2, message: '柜台全成，已回填 1000 股',
+    })
+    const w = mount(ChanLive)
+    await flushPromises()
+    expect(w.text()).toContain('窗口外待次日处理')
+    const btn = w.find('[data-test="chan-sheet-reconcile-frozen"]')
+    expect(btn.exists()).toBe(true)
+    await btn.trigger('click')
+    await flushPromises()
+    expect(reconcileFrozenChanSheet).toHaveBeenCalledWith(21, {
+      operator: '页面核对柜台', confirm: false,
+    })
+    expect(w.text()).toContain('已回填 1000 股')
+    expect(w.text()).toContain('持仓已按实际成交纳入')
+  })
+
+  it('冻结单无成交须二次确认：首次只给结论，确认后才带 confirm=true 撤销', async () => {
+    const { getChanSheets, reconcileFrozenChanSheet } = await import('../api/chan')
+    vi.mocked(getChanSheets).mockResolvedValue([{
+      id: 22, trade_date: '2026-12-08', code: '600519', name: '贵州茅台',
+      signal_name: 'CHAN_B2', signal_type: 'OPEN', target_ratio: 0.05,
+      stop_price: 1400, status: 'frozen', engine: 'tdx_tq',
+      snapshot: { quantity: 100 },
+    }])
+    vi.mocked(reconcileFrozenChanSheet)
+      .mockResolvedValueOnce({ ok: true, outcome: 'needs_confirm', status: 'frozen',
+        reason: '柜台查无此单（委托已失效）' })
+      .mockResolvedValueOnce({ ok: true, outcome: 'canceled', status: 'canceled',
+        message: '已撤销冻结单（无成交，不补记持仓）' })
+    const confirmMock = vi.fn((_msg?: string) => true)
+    vi.stubGlobal('confirm', confirmMock)
+    const w = mount(ChanLive)
+    await flushPromises()
+    await w.find('[data-test="chan-sheet-reconcile-frozen"]').trigger('click')
+    await flushPromises()
+    expect(reconcileFrozenChanSheet).toHaveBeenNthCalledWith(1, 22, {
+      operator: '页面核对柜台', confirm: false,
+    })
+    expect(String(confirmMock.mock.calls[0][0])).toContain('柜台核对结论')
+    expect(String(confirmMock.mock.calls[0][0])).toContain('不补记持仓')
+    expect(reconcileFrozenChanSheet).toHaveBeenNthCalledWith(2, 22, {
+      operator: '页面核对柜台', confirm: true,
+    })
+    expect(w.text()).toContain('不补记持仓')
+    vi.unstubAllGlobals()
+  })
+
+  it('冻结单柜台仍在途：只提示保持冻结，不二次确认、不撤销', async () => {
+    const { getChanSheets, reconcileFrozenChanSheet } = await import('../api/chan')
+    vi.mocked(getChanSheets).mockResolvedValue([{
+      id: 23, trade_date: '2026-12-08', code: '601318', name: '中国平安',
+      signal_name: 'CHAN_B2', signal_type: 'OPEN', target_ratio: 0.05,
+      stop_price: 50, status: 'frozen', engine: 'tdx_tq',
+      snapshot: { quantity: 1000 },
+    }])
+    vi.mocked(reconcileFrozenChanSheet).mockResolvedValue({
+      ok: true, outcome: 'still_active', status: 'frozen', status_code: 55,
+      message: '柜台委托仍在途（status=55），已保持冻结并留审计',
+    })
+    const confirmMock = vi.fn((_msg?: string) => true)
+    vi.stubGlobal('confirm', confirmMock)
+    const w = mount(ChanLive)
+    await flushPromises()
+    await w.find('[data-test="chan-sheet-reconcile-frozen"]').trigger('click')
+    await flushPromises()
+    expect(reconcileFrozenChanSheet).toHaveBeenCalledTimes(1)
+    expect(confirmMock).not.toHaveBeenCalled()
+    expect(w.text()).toContain('保持冻结并留审计')
     vi.unstubAllGlobals()
   })
 

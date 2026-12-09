@@ -53,24 +53,29 @@ def _max_drawdown(series) -> float:
 
 
 def _yearly_returns(snaps) -> Dict[str, dict]:
-    """{year: {"return", "max_drawdown", "first_value", "last_value", "first_date", "last_date"}}"""
+    """年度收益/回撤包含「上年最后快照 → 本年最后快照」的跨年首日。"""
     by_year = defaultdict(list)
-    for s in snaps:
+    for s in sorted(snaps, key=lambda x: x["snap_date"]):
         by_year[s["snap_date"].year].append(s)
     out = {}
+    previous_last = None
     for y, pts in sorted(by_year.items()):
-        vals = [_f(s["total_value"]) for s in pts]
-        vals = [v for v in vals if v is not None]
-        if not vals:
+        period = ([previous_last] if previous_last is not None else []) + pts
+        valued = [(s, _f(s["total_value"])) for s in period]
+        valued = [(s, v) for s, v in valued if v is not None]
+        if not valued:
+            previous_last = pts[-1]
             continue
+        vals = [v for _, v in valued]
         out[str(y)] = {
             "return": _return_ratio(vals[0], vals[-1]),
             "max_drawdown": _max_drawdown(vals),
             "first_value": vals[0],
             "last_value": vals[-1],
-            "first_date": pts[0]["snap_date"],
-            "last_date": pts[-1]["snap_date"],
+            "first_date": valued[0][0]["snap_date"],
+            "last_date": valued[-1][0]["snap_date"],
         }
+        previous_last = pts[-1]
     return out
 
 
@@ -81,18 +86,23 @@ def _rolling_cagr(snaps, yearly, years, width=3) -> List[dict]:
     for i in range(len(years) - width + 1):
         w = years[i:i + width]
         start_v = yearly[w[0]]["first_value"]
-        end_v = yearly[w[2]]["last_value"]
-        # W5-O3：按窗口实际首末日期跨度年化（自然日/365.25），对齐 _segment。
+        end_v = yearly[w[-1]]["last_value"]
+        # 同时校验实际跨度，不能仅凭三个日历年标签把约一年数据称为三年窗口。
         start_d = yearly[w[0]]["first_date"]
-        end_d = yearly[w[2]]["last_date"]
+        end_d = yearly[w[-1]]["last_date"]
         span_years = (end_d - start_d).days / 365.25
+        if span_years < width - 0.1:
+            continue
         cagr = _return_ratio(start_v, end_v)
         if cagr is not None and cagr > -1 and span_years > 0:
             cagr = (1 + cagr) ** (1 / span_years) - 1
-        inw = [s for s in snaps if int(w[0]) <= s["snap_date"].year <= int(w[2])]
+        inw = [s for s in snaps if start_d <= s["snap_date"] <= end_d]
         out.append({
             "start": w[0],
-            "end": w[2],
+            "end": w[-1],
+            "start_date": start_d.isoformat(),
+            "end_date": end_d.isoformat(),
+            "span_years": round(span_years, 4),
             "cagr": round(cagr, 4) if cagr is not None else None,
             "max_drawdown": round(_max_drawdown([_f(s["total_value"]) for s in inw]), 4),
         })
@@ -263,14 +273,27 @@ def _concentration(trades, last_positions=None) -> dict:
 
 
 def _segment(snaps, lo, hi):
-    sub = [s for s in snaps if lo <= s["snap_date"].year <= hi]
-    if not sub:
+    ordered = sorted(snaps, key=lambda s: s["snap_date"])
+    indices = [i for i, s in enumerate(ordered) if lo <= s["snap_date"].year <= hi]
+    if not indices:
         return None
+    # 非首个区间以上年最后快照为收益、CAGR 和回撤的共同锚点。
+    start_idx = max(0, indices[0] - 1)
+    sub = ordered[start_idx:indices[-1] + 1]
     vals = [_f(s["total_value"]) for s in sub]
-    bench = [_f(s.get("benchmark_value")) for s in sub]
-    bench = [b for b in bench if b is not None]
-    # W5-O3：CAGR 年化用实际首末日期跨度（自然日/365.25），而非 hi-lo+1 整年。
-    # 子区间可能不足/超过整年（如 1 月~12 月仅 11 个月），整年计会低估年化。
+    # 基准只在策略区间首末都有同日期取值时计算，禁止用自身剩余首末值拼接。
+    bench_points = [(s["snap_date"], _f(s.get("benchmark_value"))) for s in sub]
+    bench_points = [(d, b) for d, b in bench_points if b is not None]
+    bench_aligned = (
+        len(bench_points) > 1
+        and bench_points[0][0] == sub[0]["snap_date"]
+        and bench_points[-1][0] == sub[-1]["snap_date"]
+    )
+    bench_ret = (
+        _round_ret(_return_ratio(bench_points[0][1], bench_points[-1][1]))
+        if bench_aligned else None
+    )
+    # CAGR 年化用实际首末日期跨度（自然日/365.25），而非 hi-lo+1 整年。
     span_years = (sub[-1]["snap_date"] - sub[0]["snap_date"]).days / 365.25
     ret = _return_ratio(vals[0], vals[-1])
     cagr = None
@@ -282,7 +305,8 @@ def _segment(snaps, lo, hi):
         "return": round(ret, 4) if ret is not None else None,
         "cagr": round(cagr, 4) if cagr is not None else None,
         "max_drawdown": round(_max_drawdown(vals), 4),
-        "benchmark_return": _round_ret(_return_ratio(bench[0], bench[-1])) if len(bench) > 1 else None,
+        "benchmark_return": bench_ret,
+        "benchmark_coverage": "aligned" if bench_aligned else "missing_endpoint",
     }
 
 
@@ -329,18 +353,29 @@ def analyze_robustness(
         }
     yearly = _yearly_returns(snaps)
     years = sorted(yearly)
-    bench = [_f(s.get("benchmark_value")) for s in snaps]
-    bench = [b for b in bench if b is not None]
+    bench_points = [(s["snap_date"], _f(s.get("benchmark_value"))) for s in snaps]
+    bench_points = [(d, b) for d, b in bench_points if b is not None]
+    bench_aligned = (
+        len(bench_points) > 1
+        and bench_points[0][0] == snaps[0]["snap_date"]
+        and bench_points[-1][0] == snaps[-1]["snap_date"]
+    )
+    benchmark_return = (
+        _round_ret(_return_ratio(bench_points[0][1], bench_points[-1][1]))
+        if bench_aligned else None
+    )
     pos_years = sum(1 for y in years if (yearly[y]["return"] or 0) > 0)
     return {
         "total_return": _round_ret(_return_ratio(vals[0], vals[-1])),
-        "benchmark_return": _round_ret(_return_ratio(bench[0], bench[-1])) if len(bench) > 1 else None,
+        "benchmark_return": benchmark_return,
         "years_positive": f"{pos_years}/{len(years)}",
         "annual": [
             {
                 "year": y,
                 "return": round(yearly[y]["return"], 4) if yearly[y]["return"] is not None else None,
                 "max_drawdown": round(yearly[y]["max_drawdown"], 4),
+                "start_date": yearly[y]["first_date"].isoformat(),
+                "end_date": yearly[y]["last_date"].isoformat(),
             }
             for y in years
         ],

@@ -149,6 +149,34 @@ def test_cap_quantity_below_one_lot_rejects():
     assert "单笔最大金额" in ev.message
 
 
+def test_cap_quantity_single_open_budget_allows_tolerance_boundary():
+    """成交额恰为预算1.5倍时不缩量，避免正常跳空/整手误差被误伤。"""
+    r = DecisionRecorder()
+    acc = Account(initial_capital=Decimal("1000000"))
+    eng = ExecutionEngine(None, LiveT1Checker(), recorder=r)
+    out = eng.cap_quantity(
+        _order(TradeType.BUY, 150, price="100"), acc, None,
+        single_open_budget=Decimal("10000"),
+    )
+    assert out == 150
+    assert r.drain() == []
+
+
+def test_cap_quantity_single_open_budget_rejects_below_one_lot():
+    """预算容差内不足1手时，在发单前拒单并记录独立预算事件。"""
+    r = DecisionRecorder()
+    acc = Account(initial_capital=Decimal("1000000"))
+    eng = ExecutionEngine(None, LiveT1Checker(), recorder=r)
+    out = eng.cap_quantity(
+        _order(TradeType.BUY, 300, price="100"), acc, None,
+        single_open_budget=Decimal("5000"),
+    )
+    assert out is None
+    ev = _find(r.drain(), "single_open_budget_guard")
+    assert ev is not None and ev.action == "reject"
+    assert ev.param_value == 5000.0 and ev.final_qty == 0
+
+
 def test_cap_quantity_sell_path_ignores_amount_cap():
     """仅 BUY 生效：SELL 不受金额上限约束。"""
     r = DecisionRecorder()
@@ -178,6 +206,109 @@ def test_execute_forwards_amount_cap_to_cap_quantity():
     assert trade is not None
     assert trade.quantity == 200
     assert order.quantity == 200
+
+
+# ---------------------------------------------------------------------------
+# 成交端金额复核（2026-12-08）：单笔上限 / 单仓预算按**实际成交价**重算
+#   背景：审批段用信号 bar 价定量，T+1 开盘跳空或顺延后成交价上移即可越上限
+#   （实证：4007 笔买入中 345 笔 >60 万，最大 69.41 万；单笔占净值 14.71% 的
+#   异常大单是 4% 预算的 3.68 倍）。
+# ---------------------------------------------------------------------------
+def test_execute_fill_price_cap_shrinks_when_open_gaps_up():
+    """信号价 10 定量 3000 股（=3 万上限），开盘 13 成交额 3.9 万 → 缩至 2300 股。"""
+    acc = Account(initial_capital=Decimal("1000000"))
+    r = DecisionRecorder()
+    dispatcher = SimulatedDispatcher(open_prices={"000001.SZ": Decimal("13")})
+    eng = ExecutionEngine(dispatcher, LiveT1Checker(), recorder=r)
+    order = _order(TradeType.BUY, 3000, price="10")
+    trade = eng.execute(order, acc, None, max_order_amount=Decimal("30000"))
+    assert trade is not None
+    assert trade.quantity == 2300
+    assert order.quantity == 2300
+    assert trade.amount <= Decimal("30000")
+    ev = _find(r.drain(), "order_amount_cap")
+    assert ev is not None and ev.action == "shrink"
+    assert ev.param_name == "max_order_amount" and ev.final_qty == 2300
+    assert "成交端" in ev.message
+
+
+def test_same_order_shrunk_at_approval_and_fill_counts_once():
+    """审批 4000→3000、成交 3000→2300：两条事件，但唯一命中订单数只能是 1。"""
+    acc = Account(initial_capital=Decimal("1000000"))
+    r = DecisionRecorder()
+    dispatcher = SimulatedDispatcher(open_prices={"000001.SZ": Decimal("13")})
+    eng = ExecutionEngine(dispatcher, LiveT1Checker(), recorder=r)
+    order = _order(TradeType.BUY, 4000, price="10")
+    trade = eng.execute(order, acc, None, max_order_amount=Decimal("30000"))
+    assert trade is not None and trade.quantity == 2300
+    events = [e for e in r.drain() if e.gate == "order_amount_cap"]
+    assert len(events) == 2
+    assert eng.stats["buy_orders"] == 1
+    assert eng.stats["amount_cap_hits"] == 1
+    assert eng.stats.get("single_open_budget_hits", 0) == 0
+
+
+def test_fill_reject_and_budget_guard_have_separate_unique_counters():
+    acc = Account(initial_capital=Decimal("1000000"))
+    r = DecisionRecorder()
+    dispatcher = SimulatedDispatcher(open_prices={"000001.SZ": Decimal("13")})
+    eng = ExecutionEngine(dispatcher, LiveT1Checker(), recorder=r)
+    order = _order(TradeType.BUY, 3000, price="10")
+    assert eng.execute(order, acc, None, max_order_amount=Decimal("1000")) is None
+    assert eng.stats["amount_cap_hits"] == 1
+
+    budget_dispatcher = SimulatedDispatcher(open_prices={"000001.SZ": Decimal("20")})
+    budget_engine = ExecutionEngine(budget_dispatcher, LiveT1Checker(), recorder=DecisionRecorder())
+    budget_order = _order(TradeType.BUY, 2000, price="10")
+    trade = budget_engine.execute(
+        budget_order, acc, None, single_open_budget=Decimal("20000"))
+    # 触发线 1.5×预算=3万，成交额4万触发；缩量目标=预算2万 → 20000/20=1000 股
+    assert trade is not None and trade.quantity == 1000
+    assert budget_engine.stats.get("amount_cap_hits", 0) == 0
+    assert budget_engine.stats["single_open_budget_hits"] == 1
+
+
+def test_execute_fill_price_cap_rejects_when_cap_buys_below_one_lot():
+    """上限 1000 元、开盘 13 → 上限内不足 1 手，成交端拒单（返回 None）。"""
+    acc = Account(initial_capital=Decimal("1000000"))
+    r = DecisionRecorder()
+    dispatcher = SimulatedDispatcher(open_prices={"000001.SZ": Decimal("13")})
+    eng = ExecutionEngine(dispatcher, LiveT1Checker(), recorder=r)
+    order = _order(TradeType.BUY, 3000, price="10")
+    trade = eng.execute(order, acc, None, max_order_amount=Decimal("1000"))
+    assert trade is None
+    ev = [e for e in r.drain()
+          if e.gate == "order_amount_cap" and e.action == "reject"]
+    assert ev and ev[0].final_qty == 0 and "成交端" in ev[0].message
+
+
+def test_execute_single_open_budget_guard_resizes_stale_price_basis():
+    """单仓预算 2 万：触发线 1.5×预算=3万；成交价 20 成交额 4 万>3万触发，按预算 2 万重定 → 1000 股。"""
+    acc = Account(initial_capital=Decimal("1000000"))
+    r = DecisionRecorder()
+    dispatcher = SimulatedDispatcher(open_prices={"000001.SZ": Decimal("20")})
+    eng = ExecutionEngine(dispatcher, LiveT1Checker(), recorder=r)
+    order = _order(TradeType.BUY, 2000, price="10")
+    trade = eng.execute(order, acc, None, single_open_budget=Decimal("20000"))
+    assert trade is not None
+    assert trade.quantity == 1000
+    assert order.quantity == 1000
+    ev = _find(r.drain(), "single_open_budget_guard")
+    assert ev is not None and ev.action == "shrink"
+    assert ev.param_name == "single_open_budget" and ev.param_value == 20000.0
+    assert ev.final_qty == 1000
+
+
+def test_execute_single_open_budget_guard_ignores_normal_gap():
+    """容差内的小跳空不缩量：预算 2 万、开盘 10.5 → 2.1 万 ≤ 3 万，原样成交。"""
+    acc = Account(initial_capital=Decimal("1000000"))
+    r = DecisionRecorder()
+    dispatcher = SimulatedDispatcher(open_prices={"000001.SZ": Decimal("10.5")})
+    eng = ExecutionEngine(dispatcher, LiveT1Checker(), recorder=r)
+    order = _order(TradeType.BUY, 2000, price="10")
+    trade = eng.execute(order, acc, None, single_open_budget=Decimal("20000"))
+    assert trade is not None and trade.quantity == 2000
+    assert r.drain() == []
 
 
 # ---------------------------------------------------------------------------
@@ -356,6 +487,19 @@ def test_exposure_kwargs_pct_respects_equity_cap():
     eng = BacktestEngine()
     port._bar_equity = Decimal("8000000")
     assert eng._exposure_kwargs(port, ctx)["max_order_amount"] == Decimal("10000")
+    db.close()
+
+
+def test_exposure_kwargs_carries_single_open_budget():
+    """单仓预算随 _exposure_kwargs 透传：single_open_ratio × 策略资金（2026-12-08）。"""
+    db = _db()
+    port, _ = _portfolio_with_pct(db, pct=0.02, capital_ratio=1.0)
+    ctx = port.strategies[0]
+    from core.engine.backtest_engine import BacktestEngine
+    eng = BacktestEngine()
+    port._bar_equity = Decimal("1000000")
+    kwargs = eng._exposure_kwargs(port, ctx)
+    assert kwargs["single_open_budget"] == Decimal("0.1") * Decimal("1000000")
     db.close()
 
 

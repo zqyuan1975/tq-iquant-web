@@ -84,8 +84,10 @@ def test_chan_routes_registered():
     # + GET /confirm-mode、POST /confirm-mode（30 分钟确认口径，2026-12-04）
     # 2026-12-08：GET /sheet/{sheet_id}/events 死代码已下线（commit a6ac01d），
     # 路由总数由 58 调整为 57；该端点不应再出现在 paths 中。
-    assert len(paths) == 57
+    # 2026-12-09：+POST /sheet/{sheet_id}/reconcile-frozen（冻结单核销），总数 58。
+    assert len(paths) == 58
     assert "/api/chan/sheet/{sheet_id}/events" not in paths
+    assert "/api/chan/sheet/{sheet_id}/reconcile-frozen" in paths
     assert "/api/chan/review/caliber/job" in paths
     assert "/api/chan/review/caliber/job/{job_id}" in paths
     assert "/api/chan/review/recalc" in paths

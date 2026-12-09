@@ -185,6 +185,18 @@ def test_tr19_2_core_numbers_match_detail_payload():
     assert "热点精选" in html
 
 
+def test_annual_crisis_alpha_without_down_weeks_shows_no_sample():
+    detail = _detail()
+    detail["crisis_alpha"]["data"]["annual"] = [{
+        "年份": 2026, "下跌周": 0, "危机Alpha": None,
+        "策略收益": 0.05, "基准收益": 0.08, "完整": False,
+    }]
+    html = build_html_report(detail)
+    assert "无样本" in html
+    _, option = _hr._ca_annual_bar(detail["crisis_alpha"]["data"])
+    assert option["series"][0]["data"][0]["value"] is None
+
+
 def test_report_contains_all_modules_and_gate_states():
     html = build_html_report(_detail())
     # 老记录门禁与稳健性不足原样呈现
@@ -206,7 +218,7 @@ def test_uncomputed_modules_show_specific_reason():
     assert "本模块需要组合日快照 + 基准/宽基指数日线" in html
     assert "≥210 个共同交易日" in html
     assert "组合日快照（≥2 条）+ 成交明细" in html
-    assert "每满年 ≥200 交易日" in html
+    assert "完整自然年且样本 ≥200 交易日" in html
     assert "可在回测详情页点「重新计算」" in html
 
 
@@ -301,7 +313,8 @@ def test_robustness_check_section_renders():
     html = build_html_report(detail)
     for token in ["稳健性检验", "年度收益与年内最大回撤", "3年滚动窗口",
                   "盈利贡献分布（已实现 / 未实现 / 单笔）", "样本内 / 样本外对比",
-                  "000408.SZ", "断点年份", "13/13", "2024 ~ 2026"]:
+                  "000408.SZ", "断点年份", "13/13", "2014 → 2016",
+                  "2024-01-02 → 2026-10-09"]:
         assert token in html, f"报告缺少 {token!r}"
 
 
@@ -617,7 +630,7 @@ def test_box_chart_drops_sparse_year_without_axis_misalignment():
 
 
 def test_cost_capacity_section_renders_numbers():
-    """K5：成本与容量章节随详情 cost_capacity 块渲染（历史记录同样可用）。"""
+    """K5：成本与单笔仓位章节随详情 cost_capacity 块渲染（历史记录同样可用）。"""
     detail = _detail()
     detail["trades"] = []
     detail["cost_capacity"] = {
@@ -641,7 +654,7 @@ def test_cost_capacity_section_renders_numbers():
         },
     }
     html = build_html_report(detail)
-    assert "成本与容量" in html
+    assert "成本与单笔仓位" in html
     assert "1,234.50" in html
     assert "12.50 bps" in html
     assert "12 / 50" not in html  # 匹配笔数是 40/50
@@ -650,7 +663,7 @@ def test_cost_capacity_section_renders_numbers():
     # 误导性口径已移除：不再展示「固定滑点无法解释」与其折算金额
     assert "固定滑点无法解释" not in html
     assert "500.00" not in html
-    assert "容量压力等级" in html
+    assert "单笔仓位集中度等级" in html
 
 
 def test_cost_capacity_section_renders_realized_slippage_form():
@@ -719,7 +732,7 @@ def test_cost_capacity_section_empty_when_absent():
     detail = _detail()
     assert "cost_capacity" not in detail
     html = build_html_report(detail)
-    assert "无法计算成本与容量" in html
+    assert "无法计算成本与单笔仓位" in html
 
 
 def test_decision_drilldown_lists_realized_trade_for_exit_gates():

@@ -13,8 +13,8 @@ dict），``analyze()`` 输出四块 JSON 安全 payload：
 - ``rebound``       反弹弹性：反弹段列表（自近端低点的段内基准/策略反弹
   幅、弹性=策略反弹幅/基准反弹幅、基准与策略各自收复前高的自然日数，
   未收复 recovered=False）
-- ``neutral``       中性Alpha（震荡）：震荡周数/占比/累计/年化/胜率、
-  月均交易笔数与年化换手、成本/毛利比、假突破磨损次数、趋势 vs 震荡
+- ``neutral``       中性Alpha（震荡）：震荡周数/占比/累计/筛选周拼接等效年化
+  （按 52/n 外推，非自然日历年化）/胜率、月均交易笔数与年化换手、成本/毛利比、假突破磨损次数、趋势 vs 震荡
   平均单笔盈亏
 
 口径约定（固化，TR-7.2 交叉断言依据，勿随手感改）
@@ -595,6 +595,7 @@ class RegimeAlphaAnalyzer:
             "range_ratio": 0.0,
             "cumulative_return": None,
             "annualized_return": None,
+            "annualized_return_note": "筛选周拼接等效年化（按 52/n 外推），非自然日历年化",
             "win_rate": None,
             "n_range_days": 0,
             "monthly_trades": None,

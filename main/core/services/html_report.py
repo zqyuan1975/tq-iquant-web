@@ -319,19 +319,19 @@ def _analysis_unavailable(title: str, block: Optional[dict], requires: str) -> s
 _ROBUSTNESS_REQUIRES = "组合日快照（≥2 条）+ 成交明细（年度收益、3 年滚动、集中度、样本内外均按快照现算）"
 _PERSISTENCE_REQUIRES = (
     "组合日快照 + 主基准指数日线；分年度超额/风险/交易结构按年给出，"
-    "判定阿尔法衰减还要求 ≥2 个满年（每满年 ≥200 交易日）")
+    "正式判定仅使用完整自然年且样本 ≥200 交易日的年度，YTD 仅展示")
 
 
 def _cost_capacity_section(detail: dict) -> str:
-    """二、成本与容量：显性成本拖累 / 相对收盘偏离 / 容量与冲击成本。
+    """二、成本与单笔仓位：显性成本拖累 / 相对收盘偏离 / 单笔仓位集中度。
 
     数据来自详情序列化时的 cost_capacity 块（按 trades + snapshots 现算，
     不新增落库列），因此历史记录同样可直接出报告。
     """
-    title = "二、成本与容量"
+    title = "二、成本与单笔仓位"
     cc = detail.get("cost_capacity")
     if not cc:
-        return _section(title, _empty("本次回测无成交与快照，无法计算成本与容量"))
+        return _section(title, _empty("本次回测无成交与快照，无法计算成本与单笔仓位"))
     ex = cc.get("explicit") or {}
     sl = cc.get("slippage") or {}
     cap = cc.get("capacity") or {}
@@ -352,7 +352,7 @@ def _cost_capacity_section(detail: dict) -> str:
              f"{num(slip_value)} bps",
              sub=("成交价 vs 滑点前开盘价（买卖同源）" if is_realized
                   else "成交价 vs 持仓快照隐含收盘价")),
-        _kpi("容量压力", esc(cap.get("pressure_level") or "—"),
+        _kpi("单笔仓位集中度", esc(cap.get("pressure_level") or "—"),
              sub=f"最大单笔占净值 {pct(cap.get('max_trade_pct_equity'))}"),
     ]
 
@@ -396,7 +396,7 @@ def _cost_capacity_section(detail: dict) -> str:
             [f"大额成交笔数（≥{pct(cap.get('large_trade_threshold_pct'))} 净值）",
              str(cap.get("large_trade_count") or 0)],
             ["大额成交额占比", pct(cap.get("large_trade_amount_ratio"))],
-            ["容量压力等级", esc(cap.get("pressure_level") or "—")],
+            ["单笔仓位集中度等级", esc(cap.get("pressure_level") or "—")],
         ],
     )
     if is_realized:
@@ -417,7 +417,7 @@ def _cost_capacity_section(detail: dict) -> str:
         )
     note = (
         '<div class="meta"><div class="gen">' + slip_note
-        + "容量按单笔成交额占当日净值比例衡量，"
+        + "单笔仓位集中度仅按单笔成交额占当日净值比例衡量，不含成交量、盘口、参与率或冲击成本；"
         f"≥{pct(cap.get('large_trade_threshold_pct'))} 记为大额。"
         "</div></div>"
     )
@@ -425,7 +425,7 @@ def _cost_capacity_section(detail: dict) -> str:
         '<div class="kpi-grid">' + "".join(cards) + "</div>"
         + "<h3>2.1 显性成本</h3>" + cost_tbl
         + f"<h3>{slip_title}</h3>" + slip_tbl
-        + "<h3>2.3 容量与冲击成本</h3>" + cap_tbl
+        + "<h3>2.3 单笔仓位集中度</h3>" + cap_tbl
         + note
     )
     return _section(title, body)
@@ -728,13 +728,21 @@ def _execution_audit_section(detail: dict) -> str:
         ["限价未成交", str(audit.get("limit_not_filled") or 0)],
         ["成交量缩量 / 缩量率",
          f"{audit.get('volume_cap_shrink') or 0} / {pct(audit.get('volume_reduction_ratio'))}"],
-        ["金额封顶 / 命中买单率",
+        ["金额上限命中订单 / 占唯一买单",
          f"{audit.get('amount_cap_hits') or 0} / {pct(audit.get('amount_cap_hit_rate'))}"],
+        ["单仓预算守卫命中订单 / 占唯一买单",
+         f"{audit.get('single_open_budget_hits') or 0} / {pct(audit.get('single_open_budget_hit_rate'))}"],
         ["在途过期", str(audit.get("pending_order_expired") or 0)],
         ["部分成交续跑 / 容量切片",
          f"{audit.get('partial_fill_carry') or 0} / {audit.get('capacity_slice') or 0}"],
     ]
     body.append(_table(["审计项", "次数 / 比率"], rows))
+    overlap = audit.get("cap_hit_overlap_note")
+    if overlap:
+        body.append(f'<p class="note">{esc(overlap)}</p>')
+    caliber = audit.get("backtest_fill_caliber_note")
+    if caliber:
+        body.append(f'<p class="note">{esc(caliber)}</p>')
     gap = audit.get("open_gap_histogram") or {}
     if gap.get("samples"):
         body.append("<h3>成交日开盘跳空（ref_price / 昨收）</h3>")
@@ -787,16 +795,28 @@ def _overview(detail: dict) -> str:
             + (f"（{esc(rank_version)}）" if rank_version else "（口径未记录）")
             + ("，旧记录不可比" if rank_stale else ""))
     caliber_bits = []
+    _legacy_calibers = []
     liq = detail.get("liquidity_caliber")
     if liq:
-        caliber_bits.append(
-            "流动性 " + ("prev5d_avg（前5日均量）" if liq == "prev5d_avg"
-                       else "same_day_bar（当日 bar，旧）"))
+        if liq == "prev5d_avg":
+            caliber_bits.append("流动性 prev5d_avg（前5日均量，严格不含成交日）")
+        else:
+            caliber_bits.append("流动性 same_day_bar（成交当根 bar 全天量）")
+            _legacy_calibers.append("流动性")
     slip = detail.get("slippage_caliber")
     if slip:
+        if slip == "prev5d_avg":
+            caliber_bits.append("滑点 prev5d_avg（前5日均量，严格不含成交日）")
+        else:
+            caliber_bits.append("滑点 same_day_bar（成交当根 bar 全天量）")
+            _legacy_calibers.append("滑点")
+    if _legacy_calibers:
+        # 口径释义（2026-12-08 核查）：same_day_bar 的分母含成交日全天量，对
+        # 「开盘成交」而言是轻度未来信息；但它只喂成交量闸门与自适应滑点，
+        # 对应开关关闭时对结果零影响，故必须写清「是否真正生效」。
         caliber_bits.append(
-            "滑点 " + ("prev5d_avg（前5日均量）" if slip == "prev5d_avg"
-                     else "same_day_bar（当日 bar，旧）"))
+            "／".join(_legacy_calibers) + "为旧口径（分母含成交日全天量）："
+            "仅当成交量闸门/自适应滑点开启时才影响结果，且方向偏乐观")
     cap_ver = detail.get("capacity_model_version")
     if cap_ver:
         caliber_bits.append(f"容量模型 {esc(cap_ver)}")
@@ -975,8 +995,10 @@ def _ca_annual_bar(d: dict) -> Optional[Tuple[str, dict]]:
                   "nameTextStyle": {"fontSize": 12},
                   "splitLine": {"lineStyle": {"type": "dashed"}}},
         "series": [{"type": "bar", "barMaxWidth": 34,
-                    "data": [{"value": round(r.get("危机Alpha", 0) * 100, 2),
-                              "itemStyle": {"color": _RED if r.get("危机Alpha", 0) * 100 >= 85 else "#f0a429"}}
+                    "data": [{"value": (round(r["危机Alpha"] * 100, 2)
+                                         if r.get("危机Alpha") is not None else None),
+                              "itemStyle": {"color": ("#9ca3af" if r.get("危机Alpha") is None
+                                                      else _RED if r["危机Alpha"] * 100 >= 85 else "#f0a429")}}
                              for r in rows]}],
     }
     return "chart-ca-annual", option
@@ -996,7 +1018,7 @@ def _crisis_section(detail: dict, charts: List[Tuple[str, dict]]) -> str:
     # 一、核心结论
     cards = "".join([
         _kpi("危机评级", esc(d.get("alpha_rating") or "—"), "基准下跌周中的综合表现"),
-        _kpi("危机Alpha占比", pct(q.get("alpha_ratio")), "下跌周上涨占比 − 同步下跌占比",
+        _kpi("危机Alpha占比", pct(q.get("alpha_ratio")), "（逆势上涨 + 跌得少）/ 基准下跌周",
              cls(q.get("alpha_ratio"))),
         _kpi("危机周胜率", pct(q.get("hit_rate", q.get("up_rate"))),
              f"样本 {q.get('n_crisis', 0)} 周"),
@@ -1104,7 +1126,7 @@ def _crisis_section(detail: dict, charts: List[Tuple[str, dict]]) -> str:
         ms_cls.append([None, None, cls(st.get("b_avg")), cls(st.get("s_avg")), None])
     big_down = monthly.get("big_down") or []
     body.append("<h3>1.8 月度视角</h3>")
-    body.append(_table(["市场状态", "月数", "股票月均", "策略月均", "正收益比例"],
+    body.append(_table(["市场状态", "月数", "基准月均", "策略月均", "正收益比例"],
                        ms_rows, ms_cls) if ms_rows else "")
     if big_down:
         bd_rows, bd_cls = [], []
@@ -1112,7 +1134,7 @@ def _crisis_section(detail: dict, charts: List[Tuple[str, dict]]) -> str:
             bd_rows.append([esc(r.get("日期")), pct_signed(r.get("基准")),
                             pct_signed(r.get("策略"))])
             bd_cls.append([None, cls(r.get("基准")), cls(r.get("策略"))])
-        body.append('<p class="note">大跌月明细（股票月跌 &gt;5%）</p>')
+        body.append('<p class="note">大跌月明细（基准月跌 ≥5%）</p>')
         body.append(_table(["月份", "基准", "策略"], bd_rows, bd_cls))
     body.append(f'<p class="note">下跌月份共 {pct1(monthly.get("hedge_ratio"))} 实现危机对冲（月度口径）。</p>')
 
@@ -1126,7 +1148,8 @@ def _crisis_section(detail: dict, charts: List[Tuple[str, dict]]) -> str:
         an_rows, an_cls = [], []
         for r in annual:
             an_rows.append([f"{r.get('年份')}{'*' if not r.get('完整') else ''}",
-                            str(r.get("下跌周", 0)), pct(r.get("危机Alpha")),
+                            str(r.get("下跌周", 0)),
+                            "无样本" if r.get("危机Alpha") is None else pct(r.get("危机Alpha")),
                             pct_signed(r.get("策略收益")), pct_signed(r.get("基准收益"))])
             an_cls.append([None, None, cls(r.get("危机Alpha")),
                            cls(r.get("策略收益")), cls(r.get("基准收益"))])
@@ -1160,7 +1183,7 @@ def _crisis_section(detail: dict, charts: List[Tuple[str, dict]]) -> str:
         for dim in dims:
             dim_rows.append([esc(dim.get("维度")), esc(dim.get("类型")),
                              pct(dim.get("权重")), num(dim.get("得分")),
-                             esc(dim.get("评级")), pct(dim.get("贡献"))])
+                             esc(dim.get("评级")), num(dim.get("贡献"))])
             dim_cls.append([None, None, None, cls(dim.get("得分")), None, cls(dim.get("贡献"))])
         dim_rows.append(["综合评分", "", "", num(score.get("total_score")),
                          esc(score.get("rating")), ""])
@@ -1206,7 +1229,7 @@ def _regime_states(d: dict) -> str:
                         None, None])
     return _table(
         ["市场状态", "周数", "占比", "策略收益", "基准收益", "超额",
-         "日胜率", "最大回撤", "换手（双边）", "成本/日均净值"], rows, row_cls)
+         "周胜率", "最大回撤", "换手（双边）", "成本/日均净值"], rows, row_cls)
 
 
 def _opportunity(d: dict) -> str:
@@ -1268,7 +1291,8 @@ def _neutral(d: dict) -> str:
         _kpi("震荡周占比", pct(n.get("range_ratio"))),
         _kpi("区间累计收益", pct_signed(n.get("cumulative_return")),
              value_cls=cls(n.get("cumulative_return"))),
-        _kpi("年化收益", pct_signed(n.get("annualized_return"))),
+        _kpi("筛选周拼接等效年化", pct_signed(n.get("annualized_return")),
+             sub="按 52/n 外推，非自然日历年化"),
         _kpi("周胜率", pct1(n.get("win_rate"))),
         _kpi("月均交易", num(n.get("monthly_trades"), 1)),
         _kpi("年化换手（双边）", "-" if n.get("annual_turnover") is None
@@ -1562,7 +1586,7 @@ def _robustness_section(detail: dict) -> str:
     r3 = d.get("rolling_3y") or []
     r3_rows, r3_cls = [], []
     for w in r3:
-        r3_rows.append([f"{esc(w.get('start'))} ~ {esc(w.get('end'))}",
+        r3_rows.append([f"{esc(w.get('start_date') or w.get('start'))} → {esc(w.get('end_date') or w.get('end'))}",
                         pct_signed(w.get("cagr")), pct(w.get("max_drawdown"))])
         r3_cls.append([None, cls(w.get("cagr")), "neg"])
     body.append("<h3>4.2 3年滚动窗口（CAGR / 窗口内最大回撤）</h3>")
@@ -1623,7 +1647,7 @@ def _robustness_section(detail: dict) -> str:
                      f"盈利 {lots.get('winners', 0)} 笔）")
         if hhi is not None:
             lots_note += (f"　盈利集中度 HHI {num(hhi, 4)}"
-                          f"　等效独立盈利来源 ≈ {num(lots.get('effective_sources'), 1)} 笔")
+                          f"　等效盈利贡献批次 ≈ {num(lots.get('effective_sources'), 1)} 笔")
         body.append(f'<p class="note">{esc(lots_note)}</p>')
         cum_rows = []
         for k in (lots.get("cumulative") or []):
@@ -1653,7 +1677,7 @@ def _robustness_section(detail: dict) -> str:
     else:
         def _seg(label: str, seg: dict) -> list:
             return [
-                f"{label}（{esc(str(seg.get('start'))[:4])} ~ {esc(str(seg.get('end'))[:4])}）",
+                f"{label}（{esc(seg.get('start') or '—')} → {esc(seg.get('end') or '—')}）",
                 pct_signed(seg.get("return")), pct_signed(seg.get("cagr")),
                 pct(seg.get("max_drawdown")), pct(seg.get("benchmark_return")),
             ]
@@ -1664,8 +1688,11 @@ def _robustness_section(detail: dict) -> str:
             [None, cls(in_seg.get("return")), cls(in_seg.get("cagr")), "neg", cls(in_seg.get("benchmark_return"))],
             [None, cls(out_seg.get("return")), cls(out_seg.get("cagr")), "neg", cls(out_seg.get("benchmark_return"))],
         ]
-        body.append(f'<p class="note">断点年份：{esc(oos.get("split_year"))}（样本外年化显著低于样本内'
-                    " → alpha 随时间衰减；两者接近 → 较稳健）</p>")
+        body.append(f'<p class="note">断点年份：{esc(oos.get("split_year"))}。样本内外年化仅作阈值化比较；'
+                    "低于配置门槛可触发采纳结论，但不表示统计显著，也不直接证明 Alpha 衰减。</p>")
+        body.append(f'<p class="note">{esc(oos.get("caveat") or "OOS 仅防时段崩塌，不防全样本调参")}</p>')
+        if out_seg.get("benchmark_return") is None:
+            body.append('<p class="note">基准未覆盖 OOS 段首和段末的共同交易日，相对表现及采纳门槛未评估。</p>')
         body.append(_table(["区间", "累计收益", "年化", "最大回撤", "基准"],
                            oos_rows, oos_cls))
     return _section(title, "".join(body))
@@ -1931,10 +1958,10 @@ def _persistence_section(detail: dict, charts: List[Tuple[str, dict]]) -> str:
     v = d.get("verdict") or {}
     level_label = {
         "alpha_decay": "疑似阿尔法衰减",
-        "style_pendulum": "风格钟摆（市场温度周期）",
-        "stable": "稳定",
+        "style_pendulum": "风格钟摆（观察特征）",
+        "stable": "原始净值未见三重共振",
         "mixed": "信号混合",
-        "insufficient": "样本不足",
+        "insufficient": "未评估（数据不足）",
     }.get(v.get("level"), v.get("level") or "—")
     main_name = ""
     for b in d.get("benchmarks") or []:
@@ -1942,7 +1969,7 @@ def _persistence_section(detail: dict, charts: List[Tuple[str, dict]]) -> str:
             main_name = b.get("name") or b.get("code") or ""
             break
     window = v.get("window_years") or []
-    window_text = f"{window[0]}–{window[-1]}（{len(window)} 个满年）" if window else "—"
+    window_text = f"{window[0]}–{window[-1]}（{len(window)} 个完整自然年）" if window else "—"
     cards = "".join([
         _kpi("判定", level_label, value_cls="lv-" + str(v.get("level") or "")),
         _kpi("主基准", esc(main_name) if main_name else "—"),
@@ -1959,7 +1986,7 @@ def _persistence_section(detail: dict, charts: List[Tuple[str, dict]]) -> str:
             s_rows.append([
                 f"<b>{esc(s.get('label') or '')}</b>",
                 esc(s.get("detail") or "—"),
-                f'<span class="sig-{st}">{esc(s.get("word") or "")}</span>' if st in ("bad", "mixed", "good")
+                f'<span class="sig-{st}">{esc(s.get("word") or "")}</span>' if st in ("bad", "mixed", "good", "na")
                 else f'<span>{esc(s.get("word") or "")}</span>',
             ])
             s_cls.append([None, None, None])
@@ -1970,22 +1997,36 @@ def _persistence_section(detail: dict, charts: List[Tuple[str, dict]]) -> str:
         body += [f'<li>{esc(r)}</li>' for r in v["reasons"]]
         body.append('</ul>')
     body.append(f'<p class="note">{esc(v.get("caveat") or "")}</p>')
+    if v.get("capacity_note"):
+        body.append(f'<p class="note">容量观察：{esc(v.get("capacity_note"))}；该观察不替代固定容量口径指标。</p>')
 
     years = d.get("years") or []
     m_rows, m_cls = [], []
     for y in years:
+        calendar_complete = y.get("is_calendar_year_complete")
+        if calendar_complete is None:
+            calendar_complete = not y.get("is_partial")
+        enough_sample = y.get("has_enough_sample")
+        if enough_sample is None:
+            enough_sample = not y.get("is_partial")
+        year_label = (esc(str(y.get("year"))) + (" *" if not calendar_complete else "")
+                      + (" †" if not enough_sample else ""))
+        period_start = y.get("anchor_date") or y.get("first_date")
+        period = (f"{esc(period_start)} → {esc(y.get('last_date'))}"
+                  if period_start and y.get("last_date") else "—")
         m_rows.append([
-            f"{esc(str(y.get('year')))}" + (" *" if y.get("is_partial") else ""),
+            year_label, period,
             pct_signed(y.get("nav_return")), pct(y.get("max_drawdown")),
             num(y.get("sharpe")), num(y.get("calmar")),
             pct(y.get("win_rate")), num(y.get("profit_factor")),
             ("-" if y.get("turnover") is None else f"{num(y.get('turnover'))}×"),
-            pct(y.get("cost_ratio")),
+            pct(y.get("cost_ratio")), pct(y.get("avg_position_utilization")),
         ])
-        m_cls.append([None, cls(y.get("nav_return")), "neg", None, None, None, None, None, None])
-    body.append("<h3>5.1 分年度指标矩阵（* 未满 200 交易日，不参与判定）</h3>")
-    body.append(_table(["年份", "收益", "最大回撤", "夏普", "卡玛", "胜率", "盈亏比", "换手×（双边）", "成本/日均净值"],
+        m_cls.append([None, None, cls(y.get("nav_return")), "neg"] + [None] * 7)
+    body.append("<h3>5.1 分年度指标矩阵（* 非完整自然年/YTD；† 样本不足 200 日；均不参与判定）</h3>")
+    body.append(_table(["年份", "收益区间", "收益（YTD不年化）", "最大回撤", "夏普", "卡玛", "胜率", "盈亏比", "换手×（双边）", "成本/日均净值", "仓位利用率"],
                        m_rows, m_cls) if m_rows else _empty("无年度数据"))
+    body.append('<p class="note">收益、回撤与夏普从上年最后快照起算，包含跨年首个交易日；首个年度无更早快照时从本年首个快照起算。YTD 收益不年化。</p>')
 
     benchs = d.get("benchmarks") or []
     head = ["年份"] + [b.get("name") + ("（主）" if b.get("is_main") else "")
@@ -2008,7 +2049,7 @@ def _persistence_section(detail: dict, charts: List[Tuple[str, dict]]) -> str:
         charts.append(roll_opt)
         body.append("<h3>5.3 滚动年化收益（策略 6M/12M vs 基准 12M）</h3>")
         body.append(_chart(roll_opt[0], 340))
-        body.append('<p class="note">解读：策略 12M 与基准 12M 同步回落→风格钟摆；策略 12M 单独下坠而基准平稳→疑似阿尔法衰减；6M 波动大于 12M 属正常，连续下行段才是关注点。</p>')
+        body.append('<p class="note">观察线索（非判定规则）：策略与基准 12M 同步回落只提示检查风格/贝塔；策略单独下坠只提示进一步排查。正式结论统一由上方三条件判定，并受完整自然年、数据可得性与固定容量稀释限制；6M 波动大于 12M 属正常。</p>')
     return _section(title, "".join(body))
 
 
@@ -2409,11 +2450,11 @@ th,td{border:1px solid #e5e7eb;padding:6px 8px;text-align:right;white-space:nowr
 th:first-child,td:first-child{text-align:left}th{background:#f3f4f6;color:#374151}
 .pos{color:#c0392b}.neg{color:#1e7e4f}.error{color:#c0392b;font-weight:700}
 /* 持续性检验判定色（与涨跌红绿解耦，与前端 Backtest.vue 同口径）：
-   蓝=良性(稳定/风格钟摆)、金=关注(信号混合)、红=恶化(疑似衰减)、灰=样本不足 */
+   蓝=原始净值未见恶化/风格观察特征、金=关注(信号混合)、红=疑似衰减、灰=未评估 */
 .kpi-value.lv-alpha_decay{color:#c0392b}.kpi-value.lv-style_pendulum{color:#2b5c8a}
 .kpi-value.lv-mixed{color:#8a6d1c}.kpi-value.lv-stable{color:#2b5c8a}
 .kpi-value.lv-insufficient{color:#9ca3af}
-.sig-bad{color:#c0392b;font-weight:700}.sig-mixed{color:#8a6d1c;font-weight:700}.sig-good{color:#2b5c8a;font-weight:700}
+.sig-bad{color:#c0392b;font-weight:700}.sig-mixed{color:#8a6d1c;font-weight:700}.sig-good{color:#2b5c8a;font-weight:700}.sig-na{color:#9ca3af;font-weight:700}
 .empty{background:#f9fafb;border:1px dashed #d1d5db;border-radius:6px;padding:18px;text-align:center;color:#6b7280;font-size:13px}
 .note{font-size:12px;color:#9ca3af;margin:6px 0}
 .spb{background:rgba(180,83,9,.10);border:1px solid #e29b4f;border-left:4px solid #b45309;border-radius:6px;padding:12px 16px;margin:12px 0}

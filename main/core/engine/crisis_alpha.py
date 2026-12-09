@@ -459,7 +459,7 @@ class CrisisAlphaAnalyzer:
                 ]
                 alpha = _mean(flags)
             else:
-                alpha = 1.0
+                alpha = None
             rows.append(
                 {
                     "年份": int(yr),

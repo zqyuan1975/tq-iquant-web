@@ -8,7 +8,8 @@ import ChanDrill from './ChanDrill.vue'
 import { useTable } from '../composables/useTable'
 import {
   getChanSheets, buildChanSheet, executeChanSheet, retryChanSheet, getChanHoldings, fillChanSheet,
-  deleteChanSheet, hideChanSheet, voidChanSheet,
+  deleteChanSheet, hideChanSheet, voidChanSheet, reconcileFrozenChanSheet,
+  type ChanFrozenReconcileResult,
   getChanDataHealth, refreshChanData, runChanIntraday,
   getChanScheduler, toggleChanScheduler, toggleChanAutoTrade,
   getChanEngineStatus, probeChanEngine, listChanAccounts, bindChanAccount,
@@ -862,7 +863,7 @@ const { columns, filterSpecs, filterState, searchText, page, pageSize, totalPage
     ],
     filters: [
       { kind: 'select', key: 'status', label: '状态', get: r => r.status,
-        options: ['draft', 'approved', 'pending_send', 'submitted', 'filled', 'rejected'].map(v => ({ value: v, label: v })) },
+        options: ['draft', 'approved', 'pending_send', 'submitted', 'frozen', 'filled', 'rejected', 'canceled'].map(v => ({ value: v, label: v })) },
     ],
     keyword: { label: '代码/信号', placeholder: '搜索代码或信号' },
     pageSize: 20,
@@ -875,7 +876,7 @@ function orderQuantity(s: ChanSheet): number | null {
 
 function statusBadge(status: string): string {
   return ({ draft: 'badge-gray', approved: 'badge-blue', submitted: 'badge-orange',
-            pending_send: 'badge-orange',
+            pending_send: 'badge-orange', frozen: 'badge-orange',
             filled: 'badge-green', rejected: 'badge-red', canceled: 'badge-red' } as Record<string, string>)[status] || 'badge-gray'
 }
 
@@ -909,6 +910,47 @@ async function doRetrySend(s: ChanSheet) {
     errorMsg.value = e?.message || '重试失败'
   } finally {
     busyId.value = null
+  }
+}
+
+// ---- 冻结单核销（人工触发：先查柜台事实再分流，绝不一律撤销） ----
+async function doReconcileFrozen(s: ChanSheet, confirm = false) {
+  sheetBusyId.value = s.id
+  errorMsg.value = ''
+  notice.value = ''
+  try {
+    const r: ChanFrozenReconcileResult = await reconcileFrozenChanSheet(s.id, {
+      operator: '页面核对柜台', confirm,
+    })
+    if (!r.ok) {
+      errorMsg.value = r.error || r.message || '冻结单核销失败'
+      return
+    }
+    if (r.outcome === 'needs_confirm') {
+      const tip = `柜台核对结论：${r.reason || '无成交'}。\n\n` +
+        '确认撤销后该单转 canceled、不补记持仓。\n' +
+        '请先在柜台确认该委托确实无成交（含当日成交明细），再点「确定」。'
+      if (!window.confirm(tip)) {
+        notice.value = `命令单 #${s.id} 保持冻结（已取消撤销确认）`
+        return
+      }
+      await doReconcileFrozen(s, true)
+      return
+    }
+    if (r.outcome === 'still_active') {
+      notice.value = `命令单 #${s.id}：${r.message || '柜台仍有在途委托，保持冻结'}`
+    } else if (r.outcome === 'filled') {
+      const msg = r.message || `柜台已成交，回填 ${r.filled_qty} 股`
+      notice.value = `命令单 #${s.id}：${msg}` +
+        (msg.includes('持仓') ? '' : '（持仓已按实际成交纳入）')
+    } else {
+      notice.value = `命令单 #${s.id}：${r.message || `已核销（${r.outcome}）`}`
+    }
+    await load()
+  } catch (e: any) {
+    errorMsg.value = e?.response?.data?.message || e?.message || '冻结单核销失败'
+  } finally {
+    sheetBusyId.value = null
   }
 }
 
@@ -1321,6 +1363,10 @@ onBeforeUnmount(() => {
                   <button v-if="r.status === 'pending_send'" class="btn btn-sm"
                           style="margin-left:6px" data-test="chan-sheet-retry"
                           :disabled="busyId === r.id" @click="doRetrySend(r)">重试发送</button>
+                  <button v-if="r.status === 'frozen'" class="btn btn-sm"
+                          style="margin-left:6px" data-test="chan-sheet-reconcile-frozen"
+                          title="先查柜台事实：有成交→回填持仓；无成交→二次确认后撤销；仍在途→保持冻结"
+                          :disabled="sheetBusyId === r.id" @click="doReconcileFrozen(r)">核对柜台</button>
                   <button v-if="r.status === 'approved'" class="btn btn-sm"
                           style="margin-left:6px" data-test="chan-sheet-void"
                           :disabled="sheetBusyId === r.id" @click="openVoid(r)">作废</button>

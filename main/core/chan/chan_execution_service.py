@@ -37,7 +37,10 @@ VALID_TRANSITIONS = {
     # submitted → pending_send：追价重下时旧单已撤、新单只推到「交易信号」窗口
     #   等人工点『发送』（弹窗填单口径，2026-12-01），不能继续按在途算。
     "submitted": {"filled", "canceled", "rejected", "frozen", "pending_send"},
-    "frozen": set(),
+    # frozen：收盘冻结的买单（窗口外待次日处理）。核销必须先查柜台事实再分流：
+    #   柜台有成交 → filled（持仓正常纳入）；查无此单/已撤/废单 → canceled（人工确认）；
+    #   柜台仍有在途 → 保持 frozen。绝不开放 frozen → submitted（柜台可能仍在途，会重复挂单）。
+    "frozen": {"filled", "canceled"},
 }
 
 #: 建连入口：套用缠论专属账户绑定（execute / probe / worker 必须同一工厂）。
@@ -1268,3 +1271,181 @@ def _note_mutex_block(db, r, message: str) -> None:
             db.rollback()
         except Exception:  # noqa: BLE001
             pass
+
+
+# ---------------------------------------------------------------------------
+# frozen 核销（2026-12-09）：人工触发，先查柜台事实再分流，绝不一律撤销。
+#
+# 死链背景：frozen 原为终态（无出边、不可删、不可归档），收盘冻结的买单永久滞留，
+# 注释写「次日人工核对柜台」但系统内没有对应操作。修复只开放两条有事实依据的出边，
+# 且不开放 frozen → submitted（柜台可能仍在途，自动复活会重复报单）。
+# ---------------------------------------------------------------------------
+
+#: 冻结核销审计动作（沿用 chan_audit 的字符串常量风格，无需改审计模块）
+ACTION_FROZEN_RECONCILE = "frozen_reconcile"
+_FROZEN_NOTE_TAG = "冻结单核销"
+
+
+def _frozen_note(db, r, msg: str) -> None:
+    text = f"{_FROZEN_NOTE_TAG}：{msg}"
+    if _FROZEN_NOTE_TAG in str(r.note or "") and text[:100] in str(r.note or ""):
+        return
+    r.note = (((str(r.note) + "｜") if r.note else "") + text)[:600]
+
+
+def _frozen_audit(db, r, operator: str, outcome: str, reason: str,
+                  detail: Dict[str, Any]) -> None:
+    from . import chan_audit
+    try:
+        chan_audit.record(
+            db, action=ACTION_FROZEN_RECONCILE,
+            target_type=chan_audit.TARGET_SHEET, target_id=int(r.id),
+            label=f"{r.code} {r.signal_name} {r.signal_type}",
+            operator=operator or "chan_reconcile",
+            reason=f"冻结单核销[{outcome}]：{reason}", detail=detail)
+    except Exception:  # noqa: BLE001 — 审计失败不得改变核销结论
+        logger.warning("冻结核销审计写入失败 sheet#%s outcome=%s",
+                       getattr(r, "id", "?"), outcome)
+
+
+def reconcile_frozen_sheet(sheet_id: int, db, dispatcher=None,
+                           operator: str = "", confirm: bool = False,
+                           now: Optional[datetime] = None) -> Dict[str, Any]:
+    """冻结单核销：先查柜台事实，再按事实分流（人工触发，安全优先）。
+
+    三条分流（绝不折叠成「一律撤销」）：
+      1. 柜台有成交（全成 / 部成后撤带成交）→ 回填写 ``filled``，
+         ``_positions_from_filled`` 正常纳入持仓；
+      2. 柜台查无此单 / 已撤 / 废单 → 须 ``confirm=True``（前端二次确认）
+         才转 ``canceled``，不补记持仓；
+      3. 柜台仍有在途委托 → **保持 frozen**，只写审计+备注提示人工处理，
+         不自动撤单、不改状态。
+
+    交叉校验：委托表查不到本单时，仍查 ``/deals`` 成交明细；若有成交则走分支 1，
+    防止「orders 已清但成交已发生」被误撤导致持仓漏计。
+
+    非交易时段不建 dispatcher、不动柜台（沿用 worker ``in_live_session`` 约束），
+    只返回提示；这样收市后误点不会抢占 TQ/同花顺终端。
+    """
+    from core.models import ChanOrderSheet
+    from .chan_order_worker import (
+        ST_CANCELED, ST_FILLED, ST_PARTIAL_CANCELED, ST_REJECTED,
+        ST_ACTIVE, _deals_avg_price, _match_row, in_live_session,
+    )
+    from .chan_holdings_service import fill_sheet
+
+    r = db.get(ChanOrderSheet, sheet_id)
+    if r is None:
+        return {"ok": False, "code": 404, "error": f"命令单 #{sheet_id} 不存在"}
+    if str(r.status or "") != "frozen":
+        return {"ok": False, "code": 409, "status": str(r.status or ""),
+                "error": f"状态 {r.status} 不是冻结单（frozen），无需核销"}
+
+    # 非交易时段不建 dispatcher、不碰柜台（避免半夜抢占 TQ/终端）
+    if not in_live_session(now):
+        return {"ok": False, "code": 409, "outcome": "outside_session",
+                "status": "frozen",
+                "error": ("非交易时段不核对柜台（避免占用 TQ/终端）："
+                          "请在 09:25-11:35 或 12:55-15:05 操作")}
+
+    try:
+        snap = json.loads(r.snapshot) if r.snapshot else {}
+    except (ValueError, TypeError):
+        snap = {}
+    qty_expected = int(snap.get("quantity") or 0)
+    lock_price = float(snap.get("entry_price") or snap.get("price") or 0)
+    eng = str(r.engine or "") or "tdx_tq"
+    mode = str(snap.get("execution_mode") or "live")
+    try:
+        d = dispatcher or make_dispatcher(eng, mode=mode, session_id=0)
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "code": 503, "error": f"通道不可用，无法核对柜台：{exc}"}
+
+    try:
+        rows = d.query_orders()
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "code": 502, "error": f"柜台委托查询失败：{exc}"}
+
+    row = _match_row(rows, r, qty_expected)
+    status = int(row.get("status") or 255) if row else 255
+    order_px = float(row.get("price") or 0) if row else 0.0
+    filled_vol = int((row.get("filled_volume") or row.get("traded_volume") or 0)) if row else 0
+    ref = str(r.order_ref or (row or {}).get("order_ref") or "")
+
+    def _do_fill(qty: int, px: float, reason: str, src_status: int) -> Dict[str, Any]:
+        qty = min(int(qty or 0), qty_expected) if qty_expected > 0 else int(qty or 0)
+        if qty <= 0 or px <= 0:
+            return {"ok": False, "code": 500, "outcome": "fill_invalid",
+                    "status": "frozen",
+                    "error": f"柜台成交数据不完整（qty={qty}, price={px}），需人工核对"}
+        fr = fill_sheet(sheet_id, db, qty, px, ref or None)
+        if not fr.get("ok"):
+            return {"ok": False, "code": 409, "outcome": "fill_failed",
+                    "status": "frozen", "error": fr.get("error") or "成交回填失败"}
+        _frozen_note(db, r, f"{reason}，回填 {qty} 股 @ {px}（持仓按实际成交纳入）")
+        _frozen_audit(db, r, operator, "filled", reason,
+                      {"order_ref": ref, "status": src_status,
+                       "filled_qty": qty, "filled_price": px})
+        db.commit()
+        return {"ok": True, "outcome": "filled", "status": "filled",
+                "filled_qty": qty, "filled_price": px, "reason": reason,
+                "message": (f"柜台{reason}，已回填 {qty} 股 @ {px}；"
+                            f"持仓已按实际成交纳入")}
+
+    # ---- 分流 1：委托表有成交（全成 / 部成后撤带成交）----
+    if status == ST_FILLED or (status in (ST_PARTIAL_CANCELED, ST_CANCELED) and filled_vol > 0):
+        px = _deals_avg_price(d, r, order_px or lock_price)
+        reason = "柜台全成" if status == ST_FILLED else "柜台部成后撤（余量不追价）"
+        return _do_fill(filled_vol or qty_expected, px, reason, status)
+
+    # ---- 分流 3：柜台仍在途 → 保持冻结 ----
+    if row is not None and status in ST_ACTIVE:
+        _frozen_note(db, r, f"柜台仍有在途委托（status={status}），保持冻结、不自动撤单")
+        _frozen_audit(db, r, operator, "still_active",
+                      "柜台仍有在途委托，保持冻结",
+                      {"order_ref": ref, "status": status})
+        db.commit()
+        return {"ok": True, "outcome": "still_active", "status": "frozen",
+                "status_code": status, "reason": "柜台仍有在途委托",
+                "message": ("柜台委托仍在途（status=%s），已保持冻结并留审计；"
+                            "请人工到柜台处理，系统不自动撤单" % status)}
+
+    # ---- 分流 2：委托表无单/已撤/废单 → 先交叉查成交明细，防持仓漏计 ----
+    try:
+        deals = (d.query_deals(ref) if ref else d.query_deals()) or []
+    except Exception:  # noqa: BLE001
+        deals = []
+    deal_qty = 0
+    for item in deals:
+        try:
+            deal_qty += int(item.get("volume") or item.get("traded_volume") or 0)
+        except (TypeError, ValueError):
+            continue
+    if deal_qty > 0:
+        px = _deals_avg_price(d, r, order_px or lock_price)
+        return _do_fill(deal_qty, px, "委托表无单但成交明细有成交", status)
+
+    if row is None:
+        reason = "柜台查无此单（委托已失效）"
+    elif status == ST_REJECTED:
+        reason = "柜台废单（status=57）"
+    else:
+        reason = f"柜台已撤且无成交（status={status}）"
+
+    if not confirm:
+        # 未确认为正常结论（不是失败），outcome 必须随 data 回前端供二次确认
+        return {"ok": True, "outcome": "needs_confirm", "status": "frozen",
+                "reason": reason,
+                "message": (f"{reason}；确认撤销后转 canceled、不补记持仓。"
+                            "请人工核对柜台后二次确认")}
+
+    if not _transition(r, "canceled"):
+        return {"ok": False, "code": 409, "status": str(r.status or ""),
+                "error": f"状态 {r.status} 不允许转 canceled"}
+    _frozen_note(db, r, f"{reason}，经人工确认撤销（无成交，不补记持仓）")
+    _frozen_audit(db, r, operator, "canceled", reason,
+                  {"order_ref": ref, "status": status, "confirmed": True})
+    db.commit()
+    return {"ok": True, "outcome": "canceled", "status": "canceled",
+            "reason": reason,
+            "message": f"{reason}，已撤销冻结单（无成交，不补记持仓）"}

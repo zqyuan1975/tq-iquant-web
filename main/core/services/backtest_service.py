@@ -46,7 +46,10 @@ from core.engine.execution_profile import (
     DEFAULT_VOLUME_LIMIT_RATIO, PROFILE_REALISTIC, expand_profile,
     snapshot_payload,
 )
-from core.engine.execution_engine import STAMP_DUTY_SEGMENTS_VERSION
+from core.engine.execution_engine import (
+    FILL_AMOUNT_CAP_VERSION,
+    STAMP_DUTY_SEGMENTS_VERSION,
+)
 from core.engine.capacity import capacity_model_version as capacity_version_of
 from core.engine.evaluator import Evaluator
 from core.engine.crisis_alpha import (
@@ -1267,6 +1270,10 @@ def build_params_snapshot(ps, dividend_mode: str = "exact",
     # 两者都会改变历史回测的成本/成交结果，旧快照缺这两项即不可与新结果混比。
     payload["no_trade_bar_policy"] = NO_TRADE_BAR_POLICY
     payload["stamp_duty_segments"] = STAMP_DUTY_SEGMENTS_VERSION
+    # 成交端金额复核口径（2026-12-08）：单笔上限/单仓预算改按**实际成交价**重算
+    # 整手股数（此前只按信号 bar 价审批）。会改变跳空/顺延单的成交股数，
+    # 旧快照缺该键即旧口径（成交额可越上限），禁止与新结果混比。
+    payload["fill_amount_cap_version"] = FILL_AMOUNT_CAP_VERSION
     # 成交量闸门流动性口径（2026-11-19，默认关闭不改历史结果）：
     #   same_day_bar=成交当根 bar 量（旧口径，缺省/不选新选项即此值）；
     #   prev5d_avg=前 5 个交易日日均量（显式选择才生效）。
@@ -2082,12 +2089,8 @@ def recompute_validation(db: Session, record_id: int) -> Optional[dict]:
             buy_orders = sum(
                 1 for t in trade_payload
                 if str(t.get("trade_type")).upper() == "BUY")
-            amount_cap_hits = sum(
-                1 for d in decision_payload
-                if d.get("gate") == "order_amount_cap")
             payload["execution_audit"] = build_execution_audit(
-                decision_payload, trade_payload,
-                {"buy_orders": buy_orders, "amount_cap_hits": amount_cap_hits}, {})
+                decision_payload, trade_payload, {"buy_orders": buy_orders}, {})
     rec.validation_json = json.dumps(payload, ensure_ascii=False, default=str)
     db.commit()
     return {"status": "ok", "capacity": capacity, "capacity_metrics": capacity_profile,
@@ -3981,7 +3984,7 @@ _COMPARE_MAX_STOCK_ROWS = 50
 
 
 def _compare_scalar_params(raw: Optional[str]) -> dict:
-    """params_snapshot → 标量键值（dict/list 值跳过，供成本与容量等只读取标量的场景）。"""
+    """params_snapshot → 标量键值（dict/list 值跳过，供成本与单笔仓位等只读取标量的场景）。"""
     try:
         params = json.loads(raw) if raw else {}
     except (TypeError, ValueError):
@@ -4230,10 +4233,10 @@ def _refresh_oos_from_latest_wf(db: Session, record: dict) -> None:
 
 
 # ---------------------------------------------------------------------------
-# K5 成本与容量（详情序列化时按 trades + snapshots 现算，不新增 DB 列）
+# K5 成本与单笔仓位（详情序列化时按 trades + snapshots 现算，不新增 DB 列）
 # ---------------------------------------------------------------------------
-_COST_CAPACITY_LARGE_PCT = 0.02   # 单笔成交额 ≥ 当日净值 2% 视为大额（容量压力）
-_COST_CAPACITY_HIGH_PCT = 0.05    # 单笔最大 ≥ 5% 净值 → 容量压力「高」
+_COST_CAPACITY_LARGE_PCT = 0.02   # 单笔成交额 ≥ 当日净值 2%：单笔仓位集中度「中」
+_COST_CAPACITY_HIGH_PCT = 0.05    # 单笔最大 ≥ 5% 净值：单笔仓位集中度「高」
 
 
 def _implied_close_prices(snaps: list) -> Dict[str, list]:
@@ -4269,7 +4272,7 @@ def _implied_close_prices(snaps: list) -> Dict[str, list]:
 def build_cost_capacity(
     snaps: list, trades: list, params: Optional[dict] = None,
 ) -> Optional[dict]:
-    """K5 成本与容量分析：显性成本拖累 / 相对收盘偏离 / 容量与冲击。
+    """K5 成本与单笔仓位分析：显性成本拖累 / 相对收盘偏离 / 单笔仓位集中度。
 
     - 显性成本：佣金 + 印花税 + 过户费（成本拖累占比 = 成本 / 毛利，
       毛利 = 净收益 + 成本；毛利 ≤ 0 时占比无意义，返回 None）
@@ -4280,7 +4283,8 @@ def build_cost_capacity(
       卖出当日已清仓→回退前一交易日收盘），负值只表示成交价低于参考价，
       **不是真实滑点**。该形态标记 comparable_to_configured=false。
     - 混合记录（部分有 ref_price）不混算：只用有参考价的样本，缺失笔数单列。
-    - 容量：单笔成交额占当日净值比例的分位数/大额占比，给出压力等级
+    - 单笔仓位集中度：仅统计单笔成交额占当日净值比例的分位数/大额占比；
+      不含成交量、盘口、参与率或冲击成本，不据此声称容量与冲击已评估。
 
     无 trades 且无 snapshots 时返回 None（前端/报告整块隐藏）。
     """
@@ -4841,14 +4845,30 @@ def build_drawdown_episodes(snaps: list, trades: list, limit: int = 5) -> list:
     if active is not None:
         episodes.append(active)
 
-    result = []
+    # 第一遍：只算深度/日期等廉价字段，过滤无效段，按深度取前 limit 名。
+    # 归因 _realized_contributions 要对全量成交排序 + FIFO 扫描，单段成本不低；
+    # 长区间（十年级）会产生上百个候选段，逐段归因再丢弃是「查看」卡顿的主因。
+    # 只对最终展示的前 limit 段计算归因，结果与逐段算完再截断完全一致。
+    candidates = []
     for ep in episodes:
         p, t = ep["peak_index"], ep["trough_index"]
         peak_value, trough_value = values[p], values[t]
         if peak_value <= 0 or trough_value >= peak_value:
             continue
+        candidates.append({
+            "peak_index": p, "trough_index": t,
+            "recovery_index": ep["recovery_index"],
+            "peak_value": peak_value, "trough_value": trough_value,
+            "depth": (peak_value - trough_value) / peak_value,
+        })
+    candidates.sort(key=lambda x: x["depth"], reverse=True)
+
+    result = []
+    for c in candidates[:limit]:
+        p, t = c["peak_index"], c["trough_index"]
+        peak_value, trough_value = c["peak_value"], c["trough_value"]
         peak_day, trough_day = snaps[p].snap_date, snaps[t].snap_date
-        recovery_idx = ep["recovery_index"]
+        recovery_idx = c["recovery_index"]
         contrib = _realized_contributions(trades, peak_day, trough_day)
         sell_count = sum(int(x.get("sell_count") or 0)
                          for x in contrib["by_stock"])
@@ -4860,7 +4880,7 @@ def build_drawdown_episodes(snaps: list, trades: list, limit: int = 5) -> list:
             "trough_date": trough_day.isoformat(),
             "recovery_date": (snaps[recovery_idx].snap_date.isoformat()
                               if recovery_idx is not None else None),
-            "depth": (peak_value - trough_value) / peak_value,
+            "depth": c["depth"],
             "absolute_pnl": round(trough_value - peak_value, 2),
             "duration_days": (trough_day - peak_day).days,
             "recovery_days": ((snaps[recovery_idx].snap_date - trough_day).days
@@ -4871,17 +4891,23 @@ def build_drawdown_episodes(snaps: list, trades: list, limit: int = 5) -> list:
             "contributors": contrib["by_stock"] if explainable else [],
             "strategy_contributors": contrib["by_strategy"] if explainable else [],
         })
+    # candidates 已按深度降序，这里再排一次保持原语义（稳定排序不改变同深度的段序）
     result.sort(key=lambda x: x["depth"], reverse=True)
-    return _json_safe(result[:limit])
+    return _json_safe(result)
 
 
 def build_reconciliation(snaps: list, trades: list, params_snapshot,
                          evaluations: Optional[dict] = None,
-                         strategy_snapshots: Optional[list] = None) -> dict:
+                         strategy_snapshots: Optional[list] = None,
+                         decisions: Optional[list] = None) -> dict:
     """P4：净值/收益/成交/现金勾稽自检；异常由前端标红。
 
     已知外部现金流（分红、equity_cap distribute、资金池）存在时，现金勾稽只作
     提示，不把无法从成交明细解释的分红/出金误判成引擎错账。
+
+    ``decisions``（决策事件，可选）：现金分红不走成交明细、直接改账户现金，金额
+    落在 ``corporate_action / cash_dividend`` 事件的 param_value 上（2026-12-08
+    补齐）。传入后按日汇总并从期望现金里剔除，避免把分红永久算成错账。
     """
     snaps = sorted(snaps or [], key=lambda s: s.snap_date)
     try:
@@ -4940,6 +4966,22 @@ def build_reconciliation(snaps: list, trades: list, params_snapshot,
     for t in trades or []:
         if t.bar_time is not None:
             by_day.setdefault(t.bar_time.date(), []).append(t)
+    # 公司行为现金流（2026-12-08）：分红现金直接进账户、不产生成交明细；逐笔金额
+    # 落在 corporate_action/cash_dividend 事件上，按日汇总后并入期望现金。
+    corporate_cash: Dict[date, float] = {}
+    for d in decisions or []:
+        if (d.get("gate") != "corporate_action"
+                or d.get("action") != "apply"
+                or d.get("param_name") != "cash_dividend"):
+            continue
+        raw_day = d.get("bar_time")
+        try:
+            day = date.fromisoformat(str(raw_day)[:10]) if raw_day else None
+        except ValueError:
+            day = None
+        cash = _f(d.get("param_value"))
+        if day is not None and cash:
+            corporate_cash[day] = corporate_cash.get(day, 0.0) + float(cash)
     for i in range(1, len(snaps)):
         flow = 0.0
         for t in by_day.get(snaps[i].snap_date, []):
@@ -4948,7 +4990,8 @@ def build_reconciliation(snaps: list, trades: list, params_snapshot,
             fees = (_trade_number(t, "commission") + _trade_number(t, "stamp_duty")
                     + _trade_number(t, "transfer_fee"))
             flow += (amount - fees) if kind == "SELL" else -(amount + fees)
-        expected_cash = float(snaps[i - 1].cash or 0) + flow
+        expected_cash = (float(snaps[i - 1].cash or 0) + flow
+                         + corporate_cash.get(snaps[i].snap_date, 0.0))
         cash_errors.append(abs(float(snaps[i].cash or 0) - expected_cash))
     if snaps and initial > 0:
         flow = 0.0
@@ -4958,12 +5001,20 @@ def build_reconciliation(snaps: list, trades: list, params_snapshot,
             fees = (_trade_number(t, "commission") + _trade_number(t, "stamp_duty")
                     + _trade_number(t, "transfer_fee"))
             flow += (amount - fees) if kind == "SELL" else -(amount + fees)
-        cash_errors.append(abs(float(snaps[0].cash or 0) - (initial + flow)))
+        cash_errors.append(abs(
+            float(snaps[0].cash or 0)
+            - (initial + flow + corporate_cash.get(snaps[0].snap_date, 0.0))))
     external_flows = bool((params.get("corporate_actions") or {}).get("enabled")) or \
         params.get("equity_cap_mode") == "distribute" or bool(params.get("capital_pool"))
+    _ca_total = sum(corporate_cash.values())
+    _ca_note = (
+        ("；已按 corporate_action 事件逐笔抵扣现金分红 %s 元（%d 天）"
+         % (f"{_ca_total:,.2f}", len(corporate_cash)))
+        if corporate_cash else "")
     add("cash_flow", "现金变化 = 成交净现金流", max(cash_errors, default=0.0),
         0.05, len(cash_errors),
-        note="存在公司行为/出金/资金池时，差异可能来自未逐笔落库的外部现金流" if external_flows else "",
+        note=("存在公司行为/出金/资金池时，差异可能来自未逐笔落库的外部现金流"
+              if external_flows else "") + _ca_note,
         severity="info" if external_flows else "error")
 
     if evaluations:
@@ -5191,11 +5242,8 @@ def get_record_detail(
     if execution_audit is None:
         # 老记录/多组合成员无冻结块：仍给出事件审计；prev_close 不可得 → 跳空样本 0
         buy_orders = sum(1 for t in trades if str(t.trade_type).upper() == "BUY")
-        amount_cap_hits = sum(
-            1 for d in decision_payload if d["gate"] == "order_amount_cap")
         execution_audit = build_execution_audit(
-            decision_payload, trades,
-            {"buy_orders": buy_orders, "amount_cap_hits": amount_cap_hits}, {})
+            decision_payload, trades, {"buy_orders": buy_orders}, {})
     return {
         "record": record_payload,
         # 层 1 容量模型版本：老记录缺键即 v1（4% 闸门/固定单笔上限口径）
@@ -5233,7 +5281,7 @@ def get_record_detail(
         "robustness": robustness,
         "persistence": persistence,
         "acceptance": acceptance,
-        # K5 成本与容量：按 trades+snapshots 现算，不改落库结构
+        # K5 成本与单笔仓位：按 trades+snapshots 现算，不改落库结构
         "cost_capacity": cost_capacity,
         # P1 资金效率双口径：净值百分比 vs 固定实盘容量（12M 等）对照
         "capital_caliber": build_capital_caliber(
@@ -5241,7 +5289,8 @@ def get_record_detail(
         # P4 回撤段归因与资金/指标勾稽（现算，只读）
         "drawdown_episodes": build_drawdown_episodes(snaps, trades),
         "reconciliation": build_reconciliation(
-            snaps, trades, rec.params_snapshot, evals_dict, strategy_snapshots),
+            snaps, trades, rec.params_snapshot, evals_dict, strategy_snapshots,
+            decision_payload),
         # 0021 D4：门控释放/召回时间轴（None=未启用），只读
         "gate_release": (
             json.loads(rec.gate_release_json) if rec.gate_release_json else None
@@ -5636,7 +5685,7 @@ def build_capacity_profile(
     snapshots: Optional[list] = None,
     exposure_ceiling=None,
 ) -> dict:
-    """容量健康结构化画像（验证结论与成本与容量共用同一口径）。
+    """容量健康结构化画像（验证结论与成本与单笔仓位共用同一口径）。
 
     原先 build_capacity_warnings 只产出文案，前端无法把关键数值前置。
     这里把同一套判定拆成可展示指标 + 建议，文案层仍由

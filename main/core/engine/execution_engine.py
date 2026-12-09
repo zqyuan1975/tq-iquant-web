@@ -22,6 +22,16 @@ STAMP_DUTY_SEGMENTS = (
 )
 _CURRENT_STAMP_DUTY_RATE = Decimal("0.0005")
 
+# 成交端金额复核口径（2026-12-08 核查修复）：max_order_amount 此前只在审批段按
+# **信号 bar 价**校验，T+1 开盘跳空 / 顺延多日后成交价上移即可越过上限；单仓预算
+# （single_open_ratio × 策略资金）同样只在信号价上定量。两者都在成交价上重算。
+# 单仓预算守卫：1.5 倍是「信号价失效触发线」（成交额 > 1.5×预算 → 判定信号价
+# 定量基准失效），不是仓位上限；触发后按成交价把仓位重定回**预算本身(B)**，
+# 正常跳空（成交额 ≤ 1.5×预算）不缩量。1.5 只负责触发，不参与放宽仓位。
+# 版本号写入 params_snapshot（fill_amount_cap_version），新旧结果不可混比。
+FILL_AMOUNT_CAP_VERSION = "fill_price_amount_cap_v1"
+FILL_AMOUNT_BUDGET_TOLERANCE = Decimal("1.5")
+
 
 def stamp_duty_rate_on(day, configured_rate: Decimal = _CURRENT_STAMP_DUTY_RATE) -> Decimal:
     """按成交日返回卖出印花税率。
@@ -240,9 +250,18 @@ class ExecutionEngine:
         # 交易手数回调（可选，默认 None=恒 100 股，原行为）。
         # 可转债 10 张取整开启时由回测引擎注入 lot_size_for(code, bond_lot_enabled)。
         self._lot_size_of = lot_size_of
-        # 执行统计（层 1，可选共享 dict）：回测每 bar 重建 ExecutionEngine 时传入
-        # 同一引用，累计「BUY 订单数 / 被单笔金额上限缩量或拒单数」，用于 >5% 告警。
+        # 执行统计（回测每 bar 重建引擎时共享同一 dict）：按订单对象去重，
+        # 金额上限与单仓预算分别计数；保留对象引用避免 id 在运行期内复用。
         self.stats: dict = stats if stats is not None else {}
+
+    def _count_order_once(self, order: OrderEvent, counter: str) -> None:
+        refs = self.stats.setdefault("_order_refs", {})
+        refs[id(order)] = order
+        seen = self.stats.setdefault(f"_{counter}_order_ids", set())
+        if id(order) in seen:
+            return
+        seen.add(id(order))
+        self.stats[counter] = int(self.stats.get(counter, 0)) + 1
 
     def _lot(self, stock_code: str) -> int:
         if self._lot_size_of is None:
@@ -271,6 +290,7 @@ class ExecutionEngine:
         strategy_position_value: Optional[Decimal] = None,
         strategy_capital_limit: Optional[Decimal] = None,
         max_order_amount: Optional[Decimal] = None,
+        single_open_budget: Optional[Decimal] = None,
         available_cash_cap: Optional[Decimal] = None,
     ) -> Optional[int]:
         """审批/T+1 量上限：返回最终下单量（None=不通过不下单）。
@@ -289,7 +309,7 @@ class ExecutionEngine:
         现金上限取 min(账本现金, 该值)——真实账户可用资金（快照表 × 0.98 缓冲）
         透传 approve_order.cash_override，防虚拟虚高导致柜台拒单。"""
         if order.trade_type.value == "BUY":
-            self.stats["buy_orders"] = int(self.stats.get("buy_orders", 0)) + 1
+            self._count_order_once(order, "buy_orders")
             lot = self._lot(order.stock_code)
             use_exposure = strategy_capital_limit is not None
             pos_value = (
@@ -365,8 +385,7 @@ class ExecutionEngine:
                     and order.price and order.price > 0):
                 max_qty = int(float(max_order_amount) / float(order.price) / lot) * lot
                 if max_qty < qty:
-                    self.stats["amount_cap_hits"] = int(
-                        self.stats.get("amount_cap_hits", 0)) + 1
+                    self._count_order_once(order, "amount_cap_hits")
                     if max_qty < lot:
                         self._rec_gate(
                             "order_amount_cap", "reject", order, "capital_gate",
@@ -388,6 +407,41 @@ class ExecutionEngine:
                                    fmt_price(order.price), max_qty),
                     )
                     qty = max_qty
+            # 单仓预算守卫（信号价失效保护）：
+            #   触发线 = 1.5 × 预算 -> 成交额相对信号价定量偏离 >50%，判定信号价基准失效
+            #   缩量目标 = 预算本身(B) -> 按成交价把仓位拉回目标仓位，不放宽到 1.5 倍
+            # 1.5 是「异常触发器」而非仓位上限；与成交后 _enforce_buy_fill_cap 同口径；
+            # 实盘在发单前截断，绝不事后重下。
+            if (single_open_budget is not None and single_open_budget > 0
+                    and order.price and order.price > 0):
+                budget = Decimal(single_open_budget)
+                budget_trigger = budget * FILL_AMOUNT_BUDGET_TOLERANCE
+                if order.price * qty > budget_trigger:
+                    max_qty = int(budget / order.price / lot) * lot
+                    if max_qty < qty:
+                        self._count_order_once(order, "single_open_budget_hits")
+                        if max_qty < lot:
+                            self._rec_gate(
+                                "single_open_budget_guard", "reject", order, "capital_gate",
+                                requested=order.quantity, final=0,
+                                param_name="single_open_budget",
+                                param_value=float(single_open_budget),
+                                actual_value=float(order.price * qty),
+                                message="信号价偏离>50%%拒单：预算 %s，按成交价 %s 重定不足 1 手"
+                                        % (fmt_money(single_open_budget), fmt_price(order.price)),
+                            )
+                            return None
+                        self._rec_gate(
+                            "single_open_budget_guard", "shrink", order, "capital_gate",
+                            requested=order.quantity, final=max_qty,
+                            param_name="single_open_budget",
+                            param_value=float(single_open_budget),
+                            actual_value=float(order.price * qty),
+                            message="信号价偏离>50%%缩量：请求 %d 股，预算 %s，按成交价 %s 重定至 %d 股"
+                                    % (order.quantity, fmt_money(single_open_budget),
+                                       fmt_price(order.price), max_qty),
+                        )
+                        qty = max_qty
             return qty
         if position is None or order.bar_time is None:
             return None
@@ -462,6 +516,82 @@ class ExecutionEngine:
                 return q
         return 0
 
+    def _enforce_buy_fill_cap(self, order: OrderEvent, trade: TradeEvent, *,
+                              max_order_amount: Optional[Decimal],
+                              single_open_budget: Optional[Decimal],
+                              price_type: Optional[str]) -> Optional[TradeEvent]:
+        """成交端金额复核：按**实际成交价**重算上限内的整手股数（BUY）。
+
+        修两个只在成交价上才暴露的越界（2026-12-08 核查）：
+
+        1. ``max_order_amount`` 硬顶：审批段用信号 bar 价定量，T+1 开盘跳空或顺延
+           多日后成交价上移，成交额可越过上限（实证：4007 笔买入中 345 笔 >60 万，
+           最大 69.41 万）；
+        2. 单仓预算守卫（信号价失效保护）：成交额 > 1.5 × 预算 -> 判定信号价定量
+           基准失效（实证：2023-02-14 单笔占净值 14.71%，为 4% 预算的 3.68 倍），
+           触发后按成交价把仓位**重定回预算本身**，防止单票权重被动放大；1.5 只是
+           触发线，不是放宽后的仓位上限。
+
+        缩量后按新数量重下一单；不足 1 手不予成交（返回 None）。两者都未命中时
+        原样返回 trade（正常路径零改动）。
+        """
+        price = getattr(trade, "price", None)
+        if price is None or price <= 0:
+            return trade
+        cap = None
+        gate = "order_amount_cap"
+        param_name = "max_order_amount"
+        param_value = None
+        if max_order_amount is not None and max_order_amount > 0:
+            cap = Decimal(max_order_amount)
+            param_value = float(max_order_amount)
+            if trade.amount > cap:
+                self._count_order_once(order, "amount_cap_hits")
+        if single_open_budget is not None and single_open_budget > 0:
+            budget = Decimal(single_open_budget)
+            budget_trigger = budget * FILL_AMOUNT_BUDGET_TOLERANCE
+            if trade.amount > budget_trigger:
+                self._count_order_once(order, "single_open_budget_hits")
+                # 触发后缩量目标 = 预算 B（不是 1.5×B），与 max_order_amount 取严
+                if cap is None or budget < cap:
+                    cap = budget
+                    gate = "single_open_budget_guard"
+                    param_name = "single_open_budget"
+                    param_value = float(single_open_budget)
+        if cap is None or trade.amount <= cap:
+            return trade
+        lot = self._lot(order.stock_code)
+        max_qty = int(cap / price / lot) * lot
+        if max_qty < lot:
+            self._rec_gate(
+                gate, "reject", order, "capital_gate",
+                requested=order.quantity, final=0,
+                param_name=param_name, param_value=param_value,
+                actual_value=float(trade.amount),
+                message="成交端金额拒单：成交价 %s × %d 股 = %s 超上限 %s，"
+                        "按上限只能买 %d 股（不足 1 手）"
+                        % (fmt_price(price), order.quantity, fmt_money(trade.amount),
+                           fmt_money(cap), max_qty),
+            )
+            return None
+        self._rec_gate(
+            gate, "shrink", order, "capital_gate",
+            requested=order.quantity, final=max_qty,
+            param_name=param_name, param_value=param_value,
+            actual_value=float(trade.amount),
+            message="成交端金额缩量：成交价 %s 高于信号价，%d 股成交额 %s 超上限 %s，"
+                    "缩至 %d 股（整手）"
+                    % (fmt_price(price), order.quantity, fmt_money(trade.amount),
+                       fmt_money(cap), max_qty),
+        )
+        order.quantity = max_qty
+        # 重撮合不再二次复核上限：SimulatedDispatcher 成交价 = open × (1+滑点)；
+        # 固定滑点是确定性的，自适应冲击 = coef × qty/bar_vol 随 qty 单调不减。
+        # 缩量用首次（较高）成交价算 max_qty = cap/fill_price，重撮合时 qty↓ → 冲击↓
+        # → 新 fill_price ≤ 原值 → 新 amount ≤ cap，故不会二次越界（仅随机滑点模型才
+        # 可能，当前无此模型）。
+        return self._place(order, price_type)
+
     def _place(self, order: OrderEvent,
                price_type: Optional[str] = None) -> Optional[TradeEvent]:
         """调通道下单；price_type 仅在盘前路径非空时透传（按单覆盖委托价类型）。
@@ -484,6 +614,7 @@ class ExecutionEngine:
         strategy_position_value: Optional[Decimal] = None,
         strategy_capital_limit: Optional[Decimal] = None,
         max_order_amount: Optional[Decimal] = None,
+        single_open_budget: Optional[Decimal] = None,
         buy_fee_cfg: Optional[tuple] = None,
         price_type: Optional[str] = None,
     ) -> Optional[TradeEvent]:
@@ -501,6 +632,11 @@ class ExecutionEngine:
         max_order_amount（可选，None=不限）：策略级单笔最大买入金额，透传
         cap_quantity（回测/实盘双端同一闸门）。
 
+        single_open_budget（可选，None=不校验）：单仓预算 B = single_open_ratio ×
+        策略资金。提交审批与回测成交后均复核：成交额 > 1.5×B 判定信号价基准失效
+        并触发保护，触发后按成交价把仓位重定回 B（不放宽到 1.5 倍），防止旧信号价
+        定量、新价格成交造成异常大单；实盘 apply=False 只在发单前缩量，不做事后重下。
+
         buy_fee_cfg（可选，(最低佣金, 买入费率)，实盘从组合 cost_params 传入）：
         实盘 BUY 费用感知前置钳制口径——approve_order 只卡价×量，尾款不足佣金
         会透支虚拟现金（与回测 apply 段的费用兜底同一审批正确性语义）。桥通道
@@ -508,15 +644,16 @@ class ExecutionEngine:
         完成；回测（apply=True）不传，维持成交后按实际成交价（含滑点+费用）的
         最终兜底，行为不变。
 
-        price_type（可选，仅盘前集合竞价路径传 "limit"）：按单覆盖桥的委托价类型
-        （QMT 桥 prType=11、审批价原样下发）；None = 通道按配置默认。仅在有值时
-        透传给 place_order，回测/其它通道（不接受该参数）行为不变。
+        price_type（可选，盘前集合竞价或实盘金额硬顶保护传 "limit"）：按单覆盖
+        桥的委托价类型（QMT 桥 prType=11、审批价原样下发）；None = 通道按配置默认。
+        仅在有值时透传给 place_order，回测/其它通道（不接受该参数）行为不变。
         """
         capped = self.cap_quantity(
             order, account, position,
             strategy_position_value=strategy_position_value,
             strategy_capital_limit=strategy_capital_limit,
             max_order_amount=max_order_amount,
+            single_open_budget=single_open_budget,
         )
         if capped is None:
             return None
@@ -556,6 +693,20 @@ class ExecutionEngine:
         trade = self._place(order, price_type)
         if not trade:
             return None
+
+        # 成交端金额复核（2026-12-08 核查修复）：单笔上限 / 单仓预算一律以**实际
+        # 成交价**再验一次——审批段用的是信号 bar 价，跳空或顺延后成交价上移即可
+        # 让成交额越过上限。缩量后按新数量重下一单，不足 1 手不予成交。
+        if (apply and order.trade_type == TradeType.BUY
+                and (max_order_amount is not None or single_open_budget is not None)):
+            trade = self._enforce_buy_fill_cap(
+                order, trade,
+                max_order_amount=max_order_amount,
+                single_open_budget=single_open_budget,
+                price_type=price_type,
+            )
+            if trade is None:
+                return None
 
         # 跳空高开保护：BUY 实际成交成本（含滑点+佣金+印花税）超可用现金 →
         # 用实际成交价 trade.price（已含滑点）重新审批，缩量到整手或拒单。

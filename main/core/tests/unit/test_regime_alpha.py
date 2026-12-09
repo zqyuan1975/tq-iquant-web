@@ -246,6 +246,7 @@ def test_tr71_neutral(market):
     assert neu["range_ratio"] == pytest.approx(15 / 50)
     assert neu["cumulative_return"] == pytest.approx(0.0, abs=1e-12)
     assert neu["annualized_return"] == pytest.approx(0.0, abs=1e-12)
+    assert "非自然日历年化" in neu["annualized_return_note"]
     assert neu["win_rate"] == 0.0
     assert neu["whipsaw_count"] == 6             # 高频磨损
     assert neu["whipsaw_days"] == WHIPSAW_DAYS

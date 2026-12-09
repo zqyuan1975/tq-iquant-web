@@ -1080,8 +1080,120 @@ def test_handle_bar_amount_cap_shrinks_buy_before_submit():
     assert orders[0].quantity == 100  # 默认请求 600 → 金额封顶 100
     evs = db.query(LiveDecisionEvent).filter_by(gate="order_amount_cap").all()
     assert len(evs) == 1 and evs[0].action == "shrink"
+    price_evs = db.query(LiveDecisionEvent).filter_by(
+        gate="order_amount_cap_price").all()
+    assert len(price_evs) == 1 and price_evs[0].action == "approval_only"
     db.close()
     assert any(r.url.path == "/order" for r in rec.requests)  # 缩量后照常发桥
+
+
+def test_handle_bar_amount_cap_uses_protected_limit_when_supported(monkeypatch):
+    """桥支持按单限价：最新价+1跳下发 limit，限价×数量不得超过金额上限。"""
+    factory, _ = _db_factory()
+    port, ctx = _portfolio_single(period="1m")
+    ctx.max_order_amount = Decimal("1000")
+    stock = "600000.SH"
+    bar_time = datetime(2026, 8, 5, 10, 0)
+
+    def respond(request):
+        path = request.url.path
+        if path == "/ping":
+            return httpx.Response(200, json={
+                "ok": True, "endpoints": ["/price_limit"]})
+        if path == "/order":
+            return httpx.Response(200, json={"ok": True, "price_type": "limit"})
+        if path == "/positions":
+            return httpx.Response(200, json={"ok": True, "data": []})
+        return httpx.Response(404, json={"ok": False})
+
+    rec = _Recorder(respond=respond)
+    disp, _ = _make_dispatcher(rec)
+    engine = _make_engine(disp, factory, port)
+
+    def fresh_price(order):
+        order.price = Decimal("9.30")
+        return "snapshot"
+
+    monkeypatch.setattr(engine, "_refresh_submit_price", fresh_price)
+    engine.signal_cache = {(1, stock, bar_time): [
+        {"name": "open_sig", "value": 1}]}
+    bar = _bar(stock, "9.3", bar_time)
+    bar.period = "1m"
+
+    engine._handle_bar(port, bar)
+
+    db = factory()
+    row = db.query(LiveOrder).one()
+    assert row.price == Decimal("9.31")
+    assert row.quantity == 100
+    assert row.price * row.quantity <= ctx.max_order_amount
+    ev = db.query(LiveDecisionEvent).filter_by(
+        gate="order_amount_cap_price", action="protect_limit").one()
+    assert "实际买价不高于限价" in ev.message
+    db.close()
+    payload = json.loads(next(
+        r for r in rec.requests if r.url.path == "/order").content)
+    assert payload["price_type"] == "limit"
+    assert payload["price"] == 9.31
+    assert payload["volume"] == 100
+
+
+def test_handle_bar_amount_cap_stale_price_falls_back_to_approval_only(monkeypatch):
+    """桥支持限价但提交价来源陈旧（snapshot_stale 等）→ 不设保护限价，退回 approval_only。
+
+    陈旧价作限价会与回测开盘成交口径脱钩（限价偏低挂不上、偏高则基准失效），故仅
+    quote/snapshot 新鲜价才 +1 跳设限价；陈旧/信号价按信号价审批金额，不冒充硬顶。
+    """
+    factory, _ = _db_factory()
+    port, ctx = _portfolio_single(period="1m")
+    ctx.max_order_amount = Decimal("1000")
+    stock = "600000.SH"
+    bar_time = datetime(2026, 8, 5, 10, 0)
+
+    def respond(request):
+        path = request.url.path
+        if path == "/ping":
+            return httpx.Response(200, json={
+                "ok": True, "endpoints": ["/price_limit"]})
+        if path == "/order":
+            return httpx.Response(200, json={"ok": True, "price_type": "limit"})
+        if path == "/positions":
+            return httpx.Response(200, json={"ok": True, "data": []})
+        return httpx.Response(404, json={"ok": False})
+
+    rec = _Recorder(respond=respond)
+    disp, _ = _make_dispatcher(rec)
+    engine = _make_engine(disp, factory, port)
+
+    # 模拟提交价来源陈旧：保留信号价，不刷新为当日新鲜盘口
+    def stale_price(order):
+        order.price = Decimal("9.30")
+        return "snapshot_stale"
+
+    monkeypatch.setattr(engine, "_refresh_submit_price", stale_price)
+    engine.signal_cache = {(1, stock, bar_time): [
+        {"name": "open_sig", "value": 1}]}
+    bar = _bar(stock, "9.3", bar_time)
+    bar.period = "1m"
+
+    engine._handle_bar(port, bar)
+
+    db = factory()
+    evs = db.query(LiveDecisionEvent).filter_by(
+        gate="order_amount_cap_price").all()
+    # 不设保护限价：无 protect_limit，仅 approval_only 并标注 price_source
+    assert not any(e.action == "protect_limit" for e in evs)
+    approval = [e for e in evs if e.action == "approval_only"]
+    assert len(approval) == 1
+    assert "price_source=snapshot_stale" in approval[0].message
+    assert "陈旧" in approval[0].message
+    # 委托价未 +1 跳（新鲜路径会是 9.31），且未按限价下发
+    row = db.query(LiveOrder).one()
+    assert row.price == Decimal("9.30")
+    db.close()
+    payload = json.loads(next(
+        r for r in rec.requests if r.url.path == "/order").content)
+    assert payload["price_type"] != "limit"
 
 
 def test_handle_bar_amount_cap_none_keeps_old_behavior():
@@ -1107,6 +1219,38 @@ def test_handle_bar_amount_cap_none_keeps_old_behavior():
         d.gate == "order_amount_cap" for d in db.query(LiveDecisionEvent).all()
     )
     db.close()
+
+
+def test_submit_single_open_budget_shrinks_stale_quantity_before_send():
+    """预算6000：触发线1.5×预算=9000；3000股@10成交额3万>9000触发，按预算6000重定→缩至600股后才发桥。"""
+    factory, _ = _db_factory()
+    port, ctx = _portfolio_single(period="1m")
+    assert ctx.single_open_ratio == Decimal("0.1")
+    rec = _Recorder()
+    disp, _ = _make_dispatcher(rec)
+    engine = _make_engine(disp, factory, port)
+    order = OrderEvent(
+        strategy_id=1, portfolio_id=1, stock_code="600000.SH",
+        trade_type=TradeType.BUY, signal_type=SignalType.OPEN,
+        quantity=3000, price=Decimal("10"),
+        bar_time=datetime(2026, 8, 5, 10, 0), signal_name="open_sig",
+    )
+
+    db = factory()
+    engine._submit_one_order(db, port, order, "1m")
+    engine._drain_decisions(db, port)
+    db.commit()
+    row = db.query(LiveOrder).one()
+    assert row.quantity == 600
+    assert row.price * row.quantity == Decimal("6000")
+    ev = db.query(LiveDecisionEvent).filter_by(
+        gate="single_open_budget_guard", action="shrink").one()
+    assert ev.param_value == 6000.0
+    db.close()
+    payload = json.loads(next(
+        r for r in rec.requests if r.url.path == "/order").content)
+    assert payload["volume"] == 600
+    assert payload["price_type"] == "opponent"  # 无绝对金额上限时不改默认价型
 
 
 # ---- 同批买单资金分配 + 在途预留（避免 FIFO 饿死/最后一笔资金不足）----

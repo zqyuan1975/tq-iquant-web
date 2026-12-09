@@ -503,6 +503,28 @@ export async function voidChanSheet(id: number, req: {
   return res.data.data
 }
 
+/** 冻结单核销结果：按柜台事实分流，绝非一律撤销。 */
+export interface ChanFrozenReconcileResult {
+  ok: boolean
+  outcome: 'filled' | 'canceled' | 'still_active' | 'needs_confirm' | 'outside_session'
+    | 'fill_failed' | 'fill_invalid' | string
+  status: string
+  reason?: string
+  message?: string
+  error?: string
+  filled_qty?: number
+  filled_price?: number
+}
+
+/** 冻结单核销（人工触发）：先查柜台再分流；无成交需 confirm=true 二次确认。 */
+export async function reconcileFrozenChanSheet(id: number, req: {
+  operator?: string; confirm?: boolean
+} = {}) {
+  const res = await api.post<ApiResponse<ChanFrozenReconcileResult>>(
+    `/chan/sheet/${id}/reconcile-frozen`, req)
+  return res.data.data
+}
+
 /** 隐藏/恢复命令单（只允许已提交/已成交的单；hidden=false 即恢复）。 */
 export async function hideChanSheet(id: number, req: {
   hidden: boolean; operator?: string; reason?: string

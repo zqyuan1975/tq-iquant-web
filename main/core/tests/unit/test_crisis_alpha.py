@@ -357,6 +357,13 @@ def test_annual_stats_single_partial_year():
     assert row["基准收益"] == pytest.approx(math.prod(1 + r for r in WEEKS_B) - 1)
 
 
+def test_annual_stats_without_down_weeks_has_no_alpha_sample():
+    an = _analyzer([0.01] * 12, [0.02] * 12)
+    row = an.annual_stats()[0]
+    assert row["下跌周"] == 0
+    assert row["危机Alpha"] is None
+
+
 def test_annual_stats_marks_full_year_when_40_plus_weeks():
     weeks = 41
     b = ([-0.01] * (weeks // 2)) + ([0.01] * (weeks - weeks // 2))

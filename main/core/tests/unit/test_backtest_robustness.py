@@ -60,7 +60,9 @@ def test_rolling_3y_cagr():
     # W5-O3：CAGR 按窗口实际首末日期跨度年化（2014-01-02→2016-12-31 ≈ 2.995 年）
     assert round(r3[0]["cagr"], 4) == round(0.06571055110497115, 4)
     assert r3[1]["start"] == "2015" and r3[1]["end"] == "2017"
-    assert round(r3[1]["cagr"], 4) == 0.1002                          # 100->133.1
+    assert round(r3[1]["cagr"], 4) == 0.1                             # 2014 年末锚点 100->133.1
+    assert r3[1]["start_date"] == "2014-12-31"
+    assert r3[1]["end_date"] == "2017-12-31"
 
 
 def test_oos_split_75_25():
@@ -76,8 +78,8 @@ def test_oos_split_75_25():
     assert oos["split_year"] == "2023"
     assert oos["in_sample"]["start"][:4] == "2020"
     assert oos["in_sample"]["end"][:4] == "2022"
-    assert oos["out_of_sample"]["start"][:4] == "2023"
-    assert oos["out_of_sample"]["end"][:4] == "2023"
+    assert oos["out_of_sample"]["start"] == "2022-12-30"  # 上年末锚点
+    assert oos["out_of_sample"]["end"] == "2023-12-29"
     # 样本内 100->133.1 = +33.1%，CAGR 按实际跨度年化（2020-01-02→2022-12-30）
     assert round(oos["in_sample"]["cagr"], 4) == 0.1003
     # 样本外 133.1->146.41 = +10%
@@ -94,7 +96,8 @@ def test_oos_split_min_one_year():
     oos = r["oos"]
     assert oos["split_year"] == "2025"
     assert oos["in_sample"]["start"][:4] == oos["in_sample"]["end"][:4] == "2024"
-    assert oos["out_of_sample"]["start"][:4] == oos["out_of_sample"]["end"][:4] == "2025"
+    assert oos["out_of_sample"]["start"] == "2024-12-31"
+    assert oos["out_of_sample"]["end"] == "2025-12-31"
 
 
 def test_concentration_from_trades():
@@ -210,3 +213,38 @@ def test_insufficient_snapshots_returns_minimal():
     assert r["annual"] == []
     assert r["rolling_3y"] == []
     assert r["oos"] is None
+
+
+def test_annual_return_and_drawdown_include_previous_year_end():
+    """120→首个快照 108 的跨年跌幅必须进入年度收益和回撤。"""
+    snaps = _curve([
+        (date(2024, 1, 2), 100), (date(2024, 12, 31), 120),
+        (date(2025, 1, 2), 108), (date(2025, 12, 31), 145.2),
+    ])
+    annual = {a["year"]: a for a in analyze_robustness(snaps, [])["annual"]}
+    assert annual["2025"]["return"] == 0.21       # 145.2 / 120 - 1，不是 145.2 / 108 - 1
+    assert annual["2025"]["max_drawdown"] == 0.1  # 120 -> 108
+    assert annual["2025"]["start_date"] == "2024-12-31"
+
+
+def test_oos_benchmark_missing_segment_endpoint_is_not_evaluated():
+    snaps = [
+        {"snap_date": date(2024, 1, 2), "total_value": 100, "benchmark_value": 100},
+        {"snap_date": date(2024, 12, 31), "total_value": 100, "benchmark_value": 100},
+        {"snap_date": date(2025, 1, 2), "total_value": 100, "benchmark_value": 100},
+        {"snap_date": date(2025, 6, 30), "total_value": 105, "benchmark_value": 200},
+        {"snap_date": date(2025, 12, 31), "total_value": 110, "benchmark_value": None},
+    ]
+    out = analyze_robustness(snaps, [])["oos"]["out_of_sample"]
+    assert out["return"] == 0.1
+    assert out["benchmark_return"] is None
+    assert out["benchmark_coverage"] == "missing_endpoint"
+
+
+def test_three_calendar_labels_do_not_make_a_three_year_rolling_window():
+    snaps = _curve([
+        (date(2023, 12, 29), 100),
+        (date(2024, 6, 28), 110),
+        (date(2025, 1, 2), 121),
+    ])
+    assert analyze_robustness(snaps, [])["rolling_3y"] == []

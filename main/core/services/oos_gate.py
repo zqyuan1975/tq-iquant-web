@@ -35,9 +35,18 @@ def evaluate_oos_gate(oos: Optional[dict], min_ratio: float = 0.5) -> dict:
     if in_cagr is None or out_cagr is None:
         return {"status": None, "reasons": ["样本内/外年化收益缺失，未评估"]}
 
-    # W5-O4b：样本内年化 ≤0 → 不采纳（无论 OOS 如何，无参照意义）
+    out_ret = out_seg.get("return")
+    bench = out_seg.get("benchmark_return")
+
+    # W5-O4b：样本内年化 ≤0 → 不采纳（无论 OOS 如何，无参照意义）。
+    # 这是不依赖基准的独立否决条件，必须先于「基准缺失→未评估」判定，
+    # 否则 in_cagr≤0 且基准缺失会被误放行为「未评估」而非拒绝。
     if in_cagr <= 0:
         return {"status": "rejected", "reasons": ["样本内年化为负，不采纳"]}
+
+    # 基准缺失：仅影响需要基准的子项（子项 2），此时 OOS 相对表现未评估。
+    if bench is None:
+        return {"status": None, "reasons": ["基准未覆盖 OOS 段首和段末的共同交易日，无法验证相对表现，未评估"]}
 
     reasons = []
     # 子项 1：OOS CAGR ≥ min_ratio × IS CAGR
@@ -47,11 +56,7 @@ def evaluate_oos_gate(oos: Optional[dict], min_ratio: float = 0.5) -> dict:
             f"OOS 年化 {_pct(out_cagr)} < {_pct(min_ratio)} × "
             f"IS 年化 {_pct(in_cagr)}（门槛 {_pct(threshold)}）"
         )
-    # 子项 2：OOS 不跑输基准。基准缺失 → 无法验证，未评估（不算通过）。
-    out_ret = out_seg.get("return")
-    bench = out_seg.get("benchmark_return")
-    if bench is None:
-        return {"status": None, "reasons": ["基准数据缺失，无法验证 OOS 相对表现，未评估"]}
+    # 子项 2：OOS 不跑输基准；上方已确认基准覆盖完整 OOS 边界。
     if out_ret is not None and out_ret < bench:
         reasons.append(f"OOS 收益 {_pct(out_ret)} 跑输基准 {_pct(bench)}")
 

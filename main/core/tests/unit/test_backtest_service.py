@@ -2213,6 +2213,8 @@ _SNAPSHOT_KEYS = {
     "price_caliber",
     # 名额分配口径（P0，2026-12-07）：mode+seed+版本，旧记录缺键=旧口径
     "open_rank",
+    # 成交端金额复核口径（2026-12-08）：单笔上限/单仓预算改按成交价重算整手股数
+    "fill_amount_cap_version",
 }
 
 _NO_TRADES_RESULT = {
@@ -2812,7 +2814,7 @@ def test_recompute_validation_preserves_p2_p3_blocks(db_session):
         "oos": None,
         "signal_funnel": {"version": "signal_funnel_v2", "scope": "all_open_bars",
                           "candidates": 3, "allocated": 2},
-        "execution_audit": {"version": "execution_audit_v2", "buy_orders": 4},
+        "execution_audit": {"version": "execution_audit_v3", "buy_orders": 4},
         "keep_me": {"x": 1},
     }, ensure_ascii=False)
     for d, tv, mv, bv in (
@@ -2860,9 +2862,9 @@ def test_recompute_validation_rebuilds_missing_diagnostics(db_session):
     assert out["status"] == "ok"
     payload = json.loads(rec.validation_json)
     assert payload["signal_funnel"]["version"] == "signal_funnel_v2"
-    assert payload["execution_audit"]["version"] == "execution_audit_v2"
+    assert payload["execution_audit"]["version"] == "execution_audit_v3"
     assert out["signal_funnel"]["version"] == "signal_funnel_v2"
-    assert out["execution_audit"]["version"] == "execution_audit_v2"
+    assert out["execution_audit"]["version"] == "execution_audit_v3"
 
 
 def test_recompute_validation_missing_record_returns_none(db_session):
@@ -3731,7 +3733,7 @@ def test_compare_records_validates_ids(db_session):
 
 
 # ---------------------------------------------------------------------------
-# K5 成本与容量
+# K5 成本与单笔仓位
 # ---------------------------------------------------------------------------
 def _cc_snap(day, value, positions=None):
     return SimpleNamespace(
@@ -3751,7 +3753,7 @@ def _cc_trade(ttype, price, qty, *, cost=5.0, day=date(2026, 7, 29), ref_price=N
 
 
 def test_cost_capacity_explicit_cost_drag_and_capacity():
-    """K5：显性成本、成本拖累占比、容量压力按 trades+snapshots 现算。"""
+    """K5：显性成本、成本拖累占比、单笔仓位集中度按 trades+snapshots 现算。"""
     snaps = [
         _cc_snap(date(2026, 7, 29), 100000,
                  [{"stock_code": "000001.SZ", "quantity": 1000, "market_value": "10000"}]),
@@ -4124,7 +4126,30 @@ def test_execution_audit_does_not_count_price_limit_allow_as_defer():
     assert out["price_limit_defer"] == 1
     assert out["price_limit_allow"] == 1
     assert out["defer_events"] == 2
-    assert out["version"] == "execution_audit_v2"
+    assert out["version"] == "execution_audit_v3"
+
+
+def test_execution_audit_deduplicates_approval_and_fill_cap_events():
+    from core.engine.backtest_engine import build_execution_audit
+    base = {"bar_time": "2026-01-02 09:30", "portfolio_id": 1,
+            "strategy_id": 2, "stock_code": "000001.SZ",
+            "param_name": "max_order_amount", "param_value": 30000}
+    decisions = [
+        {**base, "gate": "order_amount_cap", "action": "shrink",
+         "requested_qty": 4000, "final_qty": 3000},
+        {**base, "gate": "order_amount_cap", "action": "shrink",
+         "requested_qty": 3000, "final_qty": 2300},
+        {**base, "gate": "single_open_budget_guard", "action": "reject",
+         "param_name": "single_open_budget", "param_value": 20000},
+        {**base, "gate": "single_open_budget_guard", "action": "shrink",
+         "param_name": "single_open_budget", "param_value": 20000},
+    ]
+    out = build_execution_audit(decisions, [], {"buy_orders": 1}, {})
+    assert out["amount_cap_hits"] == 1
+    assert out["amount_cap_hit_rate"] == 1.0
+    assert out["single_open_budget_hits"] == 1
+    assert out["single_open_budget_hit_rate"] == 1.0
+
 
 def test_drawdown_episode_has_recovery_and_fifo_realized_attribution():
     days = [datetime(2025, 1, i) for i in (2, 3, 6, 7)]
@@ -4185,6 +4210,33 @@ def test_reconciliation_passes_and_flags_nav_identity_error():
     bad = svc.build_reconciliation(snaps, trades, params, evaluations)
     assert bad["status"] == "error"
     assert next(c for c in bad["checks"] if c["key"] == "nav_identity")["passed"] is False
+
+
+def test_reconciliation_deducts_corporate_dividend_cash():
+    """分红现金不走成交明细（2026-12-08）：按 corporate_action 事件逐笔抵扣后无差额。"""
+    days = [date(2025, 1, 2), date(2025, 1, 3)]
+    snaps = [
+        SimpleNamespace(snap_date=days[0], total_value=100000.0, cash=100000.0,
+                        market_value=0.0, daily_return=None, cumulative_return=0.0),
+        SimpleNamespace(snap_date=days[1], total_value=100573.0, cash=100573.0,
+                        market_value=0.0, daily_return=0.00573,
+                        cumulative_return=0.00573),
+    ]
+    decisions = [{
+        "gate": "corporate_action", "action": "apply",
+        "param_name": "cash_dividend", "param_value": 573.0,
+        "bar_time": "2025-01-03T00:00:00",
+    }]
+    out = svc.build_reconciliation(
+        snaps, [], {"initial_capital": 100000.0}, None, None, decisions)
+    check = next(c for c in out["checks"] if c["key"] == "cash_flow")
+    assert check["max_error"] == pytest.approx(0.0)
+    assert check["passed"] is True
+    assert "逐笔抵扣现金分红 573.00 元" in check["note"]
+    # 旧记录形态（无事件数值）仍如实报差额，不被静默吞掉
+    legacy = svc.build_reconciliation(snaps, [], {"initial_capital": 100000.0})
+    legacy_check = next(c for c in legacy["checks"] if c["key"] == "cash_flow")
+    assert legacy_check["max_error"] == pytest.approx(573.0)
 
 
 def test_reconciliation_trade_amount_allows_price_storage_rounding():

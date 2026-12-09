@@ -14635,9 +14635,8 @@ class LiveEngine:
         在途单门（F7）→ 落 submitted → 发桥（桥离线/拒单收口）。
         闸门拦截时静默返回（决策事件已记录）；异常向上抛由调用方回滚。
 
-        price_type：仅盘前集合竞价路径传 ``"limit"``（按单覆盖桥的委托价类型，
-        prType=11、审批价原样下发）；None = 通道按配置默认（盘中 opponent），
-        其它调用点一律不传，行为不变。
+        price_type：盘前集合竞价路径显式传 ``"limit"``；盘中金额硬顶买单也可由
+        `_protect_buy_amount_cap` 改为保护限价。None = 通道按配置默认（盘中 opponent）。
         """
         # 三态默认「被拦」：任何未显式改写 outcome 的提前 return 都按拦截上报，
         # 顺延/受理点各自覆盖 reason（一键全平按此统计，不再靠事后数订单表）。
@@ -15105,6 +15104,11 @@ class LiveEngine:
             self._enqueue_approval(db, portfolio, order, period)
             order._submit_reason = "已转入人工审批队列"
             return
+        # ① 金额硬顶价格保护必须在最终审批/拆单前完成：保护限价变更后，
+        # cap_quantity 与单仓预算守卫都按同一委托价定量；父单先封顶再拆单，
+        # 子单总额不会突破本单上限。人工审批队列在批准回放时也会重新走到这里。
+        price_type = self._protect_buy_amount_cap(
+            portfolio, order, ctx, price_type)
         # ① 审批 + 拆单 + submitted 落库注册：整段在 _book_lock 内完成
         # （P1#5，2026-11-16）。旧实现 BUY 资金上限（读 _pending_orders 预留）在锁外
         # 算、pending 注册在锁内做；deals 池的 requote 重下与主池新单并发时会同时
@@ -16723,6 +16727,92 @@ class LiveEngine:
             db.close()
         return kept
 
+    def _protect_buy_amount_cap(self, portfolio: Portfolio, order: OrderEvent,
+                                ctx, price_type: Optional[str]) -> Optional[str]:
+        """BUY 金额上限的实盘价格保护（最终审批/拆单前调用）。
+
+        HTTP 桥默认对手价会忽略 ``order.price``，只做价×量审批不能保证实际成交
+        金额不越界。桥明确支持按单限价时，取当日最新价、买方让 1 跳并夹涨跌停，
+        以 ``price_type=limit`` 下发；后续 cap_quantity 按该保护限价缩量，因此
+        实际买价不高于限价，成交金额不会超过 max_order_amount。
+
+        老桥或 TDX/THS 市价模式无法提供该保证：保留原执行语义，但显式落
+        ``order_amount_cap_price/approval_only``，不得把它当作实际成交硬顶。
+        """
+        if not _is_buy_trade_type(order.trade_type):
+            return price_type
+        max_amount = self._exposure_kwargs(portfolio, ctx).get("max_order_amount")
+        if max_amount is None or max_amount <= 0:
+            return price_type
+        dispatcher = self._dispatcher
+        supports = getattr(dispatcher, "supports_price_type", None)
+        if callable(supports):
+            resolved = price_type or getattr(order, "_price_type_override", None)
+            if resolved is None:
+                try:
+                    resolved = dispatcher.resolved_price_type()
+                except Exception:  # noqa: BLE001 — 能力探测失败按非限价处理
+                    resolved = None
+            if resolved == "limit":
+                return price_type
+            try:
+                capable = supports("limit") is True
+            except Exception:  # noqa: BLE001
+                capable = False
+            if capable:
+                source = self._refresh_submit_price(order)
+                # 仅新鲜盘口（quote/snapshot）才设保护限价：陈旧价
+                # （snapshot_stale / quote_stale_fallback / signal）作限价会与回测
+                # 开盘成交价脱钩（限价偏低挂不上、偏高则基准失效），退回 approval_only
+                # 并显式标注 price_source，由 cap_quantity 按信号价审批，不冒充硬顶。
+                if source in ("quote", "snapshot"):
+                    price = order.price
+                    if price is not None and price > 0:
+                        price = Decimal(str(price)) + (
+                            tick_size(order.stock_code) or Decimal("0.01"))
+                        order.price = self._clamp_release_price(
+                            order, Decimal(str(price)))
+                    order._price_type_override = "limit"
+                    self._rec_live(
+                        "order_amount_cap_price", "protect_limit", portfolio, order,
+                        param_name="max_order_amount", param_value=float(max_amount),
+                        message=("单笔金额硬顶使用保护限价：%s（price_source=%s），"
+                                 "按该价审批数量，实际买价不高于限价"
+                                 % (fmt_price(order.price), source)),
+                    )
+                    return "limit"
+                self._rec_live(
+                    "order_amount_cap_price", "approval_only", portfolio, order,
+                    param_name="max_order_amount", param_value=float(max_amount),
+                    message=("提交价来源陈旧（price_source=%s），不设保护限价以免与"
+                             "回测开盘成交口径脱钩；仅按信号价审批金额，对手价实际"
+                             "成交可能超限，未标为实际成交硬顶" % source),
+                )
+                return price_type
+            self._rec_live(
+                "order_amount_cap_price", "approval_only", portfolio, order,
+                param_name="max_order_amount", param_value=float(max_amount),
+                message=("桥未确认支持按单保护限价：当前仅保证审批价×数量不超限；"
+                         "对手价实际成交仍可能超限，未标为实际成交硬顶"),
+            )
+            return price_type
+
+        channel = getattr(dispatcher, "channel", None)
+        tdx_mode = getattr(dispatcher, "_price_mode", None)
+        ths_mode = getattr(dispatcher, "ths_price_mode", None)
+        approval_only = (
+            (channel == "tdx_tq" and tdx_mode not in (None, "my", "cage"))
+            or (ths_mode is not None and ths_mode != "approval")
+        )
+        if approval_only:
+            self._rec_live(
+                "order_amount_cap_price", "approval_only", portfolio, order,
+                param_name="max_order_amount", param_value=float(max_amount),
+                message=("当前市价/跟价模式不受审批价约束：仅保证委托审批金额，"
+                         "实际成交可能超限；改用自填价/approval 才形成价格硬顶"),
+            )
+        return price_type
+
     def _exposure_kwargs(self, portfolio: Portfolio, ctx) -> dict:
         """B-2 策略级敞口上限（#3，与 BacktestEngine._exposure_kwargs 完全同式）。
 
@@ -16756,6 +16846,17 @@ class LiveEngine:
         kwargs["max_order_amount"] = (
             Decimal(str(_moa)) if _moa is not None else None
         )
+        # 单仓预算守卫（信号价失效保护）：与回测同式，按 single_open_ratio × 策略资金。
+        # 这是单笔开仓预算，不等同于组合级 max_single_position_pct 累计仓位上限。
+        _open_ratio = getattr(ctx, "single_open_ratio", None)
+        if _open_ratio is not None:
+            try:
+                _open_ratio = Decimal(str(_open_ratio))
+            except (InvalidOperation, TypeError, ValueError):
+                _open_ratio = None
+            if _open_ratio is not None and _open_ratio > 0:
+                kwargs["single_open_budget"] = (
+                    _open_ratio * portfolio._strategy_fund(ctx))
         return kwargs
 
     @staticmethod

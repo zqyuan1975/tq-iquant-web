@@ -44,7 +44,19 @@ class TestEvaluateOosGate:
         # W5-O4b：基准缺失 → 无法验证相对表现，未评估（不再静默通过）
         v = evaluate_oos_gate(_oos(0.248, 0.20, bench=None), 0.5)
         assert v["status"] is None
-        assert any("基准数据缺失" in r for r in v["reasons"])
+        assert any("基准未覆盖 OOS 段首和段末" in r for r in v["reasons"])
+
+    def test_negative_is_cagr_rejected_even_when_benchmark_missing(self):
+        """in_cagr ≤ 0 是不依赖基准的独立否决：即使基准缺失也应 rejected，
+        不能被「基准缺失→未评估」前置拦截（本轮 diff 曾误放行为 None）。"""
+        v = evaluate_oos_gate(_oos(-0.10, -0.03, bench=None), 0.5)
+        assert v["status"] == "rejected"
+        assert any("样本内年化为负" in r for r in v["reasons"])
+
+    def test_positive_is_cagr_with_missing_benchmark_not_evaluated(self):
+        """in_cagr > 0 时基准缺失才 → None（未评估），顺序修正无回归。"""
+        v = evaluate_oos_gate(_oos(0.248, 0.20, bench=None), 0.5)
+        assert v["status"] is None
 
     def test_oos_none_not_evaluated(self):
         v = evaluate_oos_gate(None, 0.5)

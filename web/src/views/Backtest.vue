@@ -681,7 +681,7 @@ const caMonthRows = computed(() => {
     return {
       市场状态: s,
       月数: st?.n ?? 0,
-      股票月均: pctSigned(st?.b_avg ?? 0, 1),
+      基准月均: pctSigned(st?.b_avg ?? 0, 1),
       策略月均: pctSigned(st?.s_avg ?? 0),
       正收益比例: pct1(st?.win_rate ?? 0),
     }
@@ -725,18 +725,18 @@ const caCorrRows = computed(() => {
 const caAnnualRows = computed(() => (ca.value?.annual ?? []).map((r) => ({
   年度: `${r.年份}${r.完整 ? '' : '*'}`,
   下跌周: r.下跌周,
-  危机Alpha: pct1(r.危机Alpha),
+  危机Alpha: r.危机Alpha == null ? '无样本' : pct1(r.危机Alpha),
   策略收益: pctSigned(r.策略收益, 1),
   基准收益: pctSigned(r.基准收益, 1),
   完整: r.完整,
 })))
 const caAnnualSeries = computed(() => {
-  const rows = ca.value?.annual ?? []
+  const rows = (ca.value?.annual ?? []).filter(r => r.危机Alpha != null)
   if (!rows.length) return null
   return {
     labels: rows.map((r) => `${r.年份}${r.完整 ? '' : '*'}`),
-    values: rows.map((r) => +(r.危机Alpha * 100).toFixed(4)),
-    colors: rows.map((r) => (r.危机Alpha * 100 >= 85 ? cssVar('--red') : cssVar('--gold'))),
+    values: rows.map((r) => +(r.危机Alpha! * 100).toFixed(4)),
+    colors: rows.map((r) => (r.危机Alpha! * 100 >= 85 ? cssVar('--red') : cssVar('--gold'))),
     main: +(((ca.value?.quadrant.alpha_ratio ?? 0)) * 100).toFixed(4),
   }
 })
@@ -1454,7 +1454,7 @@ function replayDirectionText(d: string): string {
   return d === 'BUY' ? '买入' : d === 'SELL' ? '卖出' : d
 }
 
-// ---- K5 成本与容量（详情接口现算块）----
+// ---- K5 成本与单笔仓位（详情接口现算块）----
 const costCapacity = computed(() => detail.value?.cost_capacity ?? null)
 const bpsText = (v: number | null | undefined) => (v === null || v === undefined ? '—' : `${v.toFixed(2)} bps`)
 const clampPct = (v: number) => Math.max(0, Math.min(100, v))
@@ -1490,7 +1490,7 @@ const slippageView = computed(() => {
   return { tone, isRealized, missing: s.ref_price_missing ?? 0 }
 })
 
-/** 容量压力：以「大额阈值 ×2」与当前最大单笔占净值的较大值为刻度上限。 */
+/** 单笔仓位集中度：仅用单笔成交额/净值，不代表容量或冲击成本。 */
 const capacityView = computed(() => {
   const c = costCapacity.value?.capacity
   if (!c) return null
@@ -2282,15 +2282,27 @@ async function submit() {
 }
 
 async function openDetail(id: number) {
+  // 列表行已带 evaluation_profile，直接按正确口径取一次，避免 relative 记录
+  // 先取 absolute 再取 relative 的双倍往返（长区间详情单次也要 1s+）。
+  const listRec = records.value.find((r) => r.id === id)
+  const profile = listRec?.evaluation_profile === 'relative' ? 'relative' : 'absolute'
+  acceptanceProfile.value = profile
   try {
-    detail.value = await getBacktestDetail(id)
+    detail.value = await getBacktestDetail(id, profile)
   } catch (e) {
     alert(`加载详情失败：${errMsg(e)}`)
     return
   }
-  acceptanceProfile.value = detail.value?.record.evaluation_profile === 'relative' ? 'relative' : 'absolute'
-  if (acceptanceProfile.value === 'relative') {
-    detail.value = await getBacktestDetail(id, 'relative')
+  // 兜底：列表口径标记缺失/不一致时，以详情返回的实际口径为准补取一次
+  const actual = detail.value?.record.evaluation_profile === 'relative' ? 'relative' : 'absolute'
+  if (actual !== profile) {
+    acceptanceProfile.value = actual
+    try {
+      detail.value = await getBacktestDetail(id, actual)
+    } catch (e) {
+      alert(`加载详情失败：${errMsg(e)}`)
+      return
+    }
   }
   currentRecord.value = detail.value?.record || null
   capitalDerive.value = null
@@ -2397,10 +2409,13 @@ const pExcessNote = computed(() => {
   const d = pData.value
   const main = pMainBench.value
   if (!d || !main) return ''
-  const full = (d.years ?? []).filter(y => !y.is_partial)
-  if (full.length < 2) return '有效满年不足 2 年，暂无法给出主基准超额趋势结论'
-  // 判定窗口与后端 decide_verdict 同源：优先取 verdict.window_years（最近 3 个满年，
-  // 不足 3 年回退 2 年），老 payload 无该字段时按最近两个满年展示。
+  const full = (d.years ?? []).filter(y => (
+    y.is_calendar_year_complete !== undefined || y.has_enough_sample !== undefined
+      ? y.is_calendar_year_complete === true && y.has_enough_sample === true
+      : !y.is_partial
+  ))
+  if (full.length < 2) return '完整自然年且样本量足够的年度不足 2 年；YTD/非完整年仅展示，不参与趋势判定'
+  // 判定窗口与后端 decide_verdict 同源；这里只呈现描述性数值，不附加因果结论。
   const winYears = d.verdict?.window_years?.length
     ? d.verdict.window_years
     : full.slice(-2).map(y => y.year)
@@ -2412,11 +2427,10 @@ const pExcessNote = computed(() => {
   const eNow = last.excess?.[code]
   if (eNow == null || eFirst == null) return '主基准在判定窗口内无数据，无法对比超额趋势'
   const drop = eNow - eFirst
-  const trend = drop < 0 ? '收敛（走低）' : '未收敛（走高/走平）'
   const benches = d.benchmarks ?? []
   const beat = benches.filter((b) => { const ex = b.available ? last.excess?.[b.code] : null; return ex != null && ex > 0 }).length
   const avail = benches.filter((b) => { const ex = b.available ? last.excess?.[b.code] : null; return ex != null }).length
-  return `主基准（${main.name}）为判定口径：判定窗口 ${winYears[0]}–${winYears[winYears.length - 1]}（${winYears.length} 个满年）超额${trend}（${first.year} ${pctSigned(eFirst)} → ${last.year} ${pctSigned(eNow)}，累计 ${(drop * 100).toFixed(2)}pp）；最近满年跑赢 ${beat}/${avail} 只可用宽基 → 收益回落主要随风格/宽基贝塔（市场温度周期），非策略能力衰减。`
+  return `主基准（${main.name}）为判定口径：判定窗口 ${winYears[0]}–${winYears[winYears.length - 1]}（${winYears.length} 个完整自然年）超额 ${pctSigned(eFirst)}（${first.year}）→ ${pctSigned(eNow)}（${last.year}），累计 ${(drop * 100).toFixed(2)}pp；最近完整自然年跑赢 ${beat}/${avail} 只可用宽基。以上仅为窗口与数值描述，归因结论统一以上方判定为准。`
 })
 type PSignal = {
   key: string
@@ -2471,7 +2485,7 @@ watch(
 )
 
 function verdictLabel(level: string): string {
-  return { alpha_decay: '疑似阿尔法衰减', style_pendulum: '风格钟摆（市场温度周期）', stable: '稳定', mixed: '信号混合', insufficient: '样本不足' }[level] || level
+  return { alpha_decay: '疑似阿尔法衰减', style_pendulum: '风格钟摆（观察特征）', stable: '原始净值未见三重共振', mixed: '信号混合', insufficient: '未评估（数据不足）' }[level] || level
 }
 
 async function recomputePersistence() {
@@ -2967,7 +2981,7 @@ const mrNeutralRows = computed(() => {
   return [
     { k: '震荡周占比', v: n.range_ratio === null ? '—' : pct1(n.range_ratio), raw: 0 },
     { k: '震荡周累计收益', v: n.cumulative_return === null ? '—' : pctSigned(n.cumulative_return), raw: n.cumulative_return ?? 0 },
-    { k: '震荡周年化收益', v: n.annualized_return === null ? '—' : pctSigned(n.annualized_return), raw: n.annualized_return ?? 0 },
+    { k: '震荡周拼接等效年化（52/n，非自然日历年化）', v: n.annualized_return === null ? '—' : pctSigned(n.annualized_return), raw: n.annualized_return ?? 0 },
     { k: '震荡周胜率', v: n.win_rate === null ? '—' : pct1(n.win_rate), raw: 0 },
     { k: '震荡交易日数', v: `${n.n_range_days} 天`, raw: 0 },
     { k: '月均交易次数', v: n.monthly_trades === null ? '—' : num(n.monthly_trades, 1), raw: 0 },
@@ -6209,7 +6223,7 @@ watch(theme, () => {
       <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">
         <span style="font-weight:600;font-size:14px">🧪 验证结论</span>
         <span style="font-size:12px;color:var(--ink-soft)">
-          判断与建议 · 容量数值统一在「成本与容量 → 规模约束」
+          判断与建议 · 容量数值统一在「成本与单笔仓位 → 规模约束」
         </span>
         <button class="btn btn-sm" style="margin-left:auto" :disabled="valRecomputing"
                 @click="onRecomputeValidation">
@@ -6238,7 +6252,7 @@ watch(theme, () => {
             </ul>
           </template>
           <button class="btn btn-sm" style="align-self:flex-start;margin-top:auto" @click="scrollToCapacityStructure">
-            查看成本与容量 · 规模约束 ↓
+            查看成本与单笔仓位 · 规模约束 ↓
           </button>
         </div>
 
@@ -6593,19 +6607,19 @@ watch(theme, () => {
         </div>
         <div class="table-container">
           <table>
-            <thead><tr><th>市场状态</th><th>月数</th><th>股票月均</th><th>策略月均</th><th>正收益比例</th></tr></thead>
+            <thead><tr><th>市场状态</th><th>月数</th><th>基准月均</th><th>策略月均</th><th>正收益比例</th></tr></thead>
             <tbody>
               <tr v-for="r in caMonthRows" :key="r.市场状态">
                 <td>{{ r.市场状态 }}</td>
                 <td>{{ r.月数 }}</td>
-                <td class="text-green">{{ r.股票月均 }}</td>
+                <td class="text-green">{{ r.基准月均 }}</td>
                 <td :class="valueClass(Number(r.策略月均))">{{ r.策略月均 }}</td>
                 <td>{{ r.正收益比例 }}</td>
               </tr>
             </tbody>
           </table>
         </div>
-        <div class="ca-sub">大跌月明细（股票月跌 &gt;5%）</div>
+        <div class="ca-sub">大跌月明细（基准月跌 ≥5%）</div>
         <div v-if="caBigDownRows.length === 0" class="table-container">
           <div class="empty-state"><p>分析区间内无大跌月。</p></div>
         </div>
@@ -7432,7 +7446,7 @@ watch(theme, () => {
             <thead><tr><th>窗口</th><th>CAGR</th><th>窗口内最大回撤</th></tr></thead>
             <tbody>
               <tr v-for="w in rbData.rolling_3y" :key="w.start">
-                <td>{{ w.start }} ~ {{ w.end }}</td>
+                <td>{{ w.start_date || w.start }} → {{ w.end_date || w.end }}</td>
                 <td :class="valueClass(w.cagr)">{{ pct(w.cagr) }}</td>
                 <td class="text-green">{{ pct(w.max_drawdown) }}</td>
               </tr>
@@ -7499,7 +7513,7 @@ watch(theme, () => {
             平仓批次 {{ rbData.concentration.lots.count }} 笔（盈利 {{ rbData.concentration.lots.winners }} 笔）
             <template v-if="rbData.concentration.lots.hhi != null">
               ｜ 盈利集中度 HHI {{ rbData.concentration.lots.hhi }}
-              ｜ 等效独立盈利来源 ≈ {{ rbData.concentration.lots.effective_sources }} 笔
+              ｜ 等效盈利贡献批次 ≈ {{ rbData.concentration.lots.effective_sources }} 笔
             </template>
           </div>
           <div class="table-container">
@@ -7559,7 +7573,10 @@ watch(theme, () => {
             </table>
           </div>
           <p class="ca-note">
-            样本外年化显著低于样本内 → 策略 alpha 随时间衰减；两者接近 → 较稳健（结论供参考，非自动判定）。
+            样本外年化低于样本内仅作阈值化比较；低于配置门槛可触发采纳结论，但不表示统计显著，也不直接证明 Alpha 衰减。
+          </p>
+          <p v-if="rbData.oos.out_of_sample.benchmark_return == null" class="ca-note" style="color:var(--gold)">
+            基准未覆盖 OOS 段首和段末的共同交易日，相对表现及采纳门槛未评估。
           </p>
           <p class="ca-note" style="color:var(--gold)">
             {{ rbData.oos.caveat || 'OOS 仅防时段崩塌，不防全样本调参' }}
@@ -7572,9 +7589,9 @@ watch(theme, () => {
       </template>
     </div>
 
-    <!-- K5 成本与容量（详情接口现算：显性成本 / 相对收盘偏离 / 容量与冲击） -->
+    <!-- K5 成本与单笔仓位（详情接口现算：显性成本 / 相对收盘偏离 / 单笔仓位集中度） -->
     <div class="ca-section" v-if="costCapacity">
-      <div class="section-title ca-header"><span>成本与容量</span></div>
+      <div class="section-title ca-header"><span>成本与单笔仓位</span></div>
       <div class="metric-grid">
         <div class="metric-card metric-card--wide">
           <div class="metric-head">
@@ -7633,7 +7650,7 @@ watch(theme, () => {
         </div>
 
         <div class="metric-card" v-if="capacityView">
-          <span class="metric-kicker">容量压力</span>
+          <span class="metric-kicker">单笔仓位集中度</span>
           <div class="metric-headline">
             <span class="metric-pill" :class="'metric-tone--' + capacityView.tone">{{ costCapacity.capacity.pressure_level || '—' }}</span>
             <span class="metric-sub">最大单笔占净值 {{ fmtPct(costCapacity.capacity.max_trade_pct_equity) }}</span>
@@ -7654,9 +7671,10 @@ watch(theme, () => {
             <div><span>大额成交额占比</span><b>{{ fmtPct(costCapacity.capacity.large_trade_amount_ratio) }}</b></div>
             <div><span>成交笔数</span><b>{{ costCapacity.capacity.trades_count }}</b></div>
           </div>
+          <p class="metric-note">仅衡量单笔成交额占净值，不含成交量、盘口、参与率或冲击成本。</p>
         </div>
 
-        <!-- 规模约束：与容量压力并列，区分「单笔冲击」与「规模上限」 -->
+        <!-- 规模约束：与单笔仓位集中度并列，敞口/ADV 另行评估 -->
         <div class="metric-card metric-card--full" id="capacity-structure" v-if="structureView">
           <span class="metric-kicker">规模约束</span>
           <div class="metric-headline">
@@ -7779,10 +7797,11 @@ watch(theme, () => {
             <ul v-else-if="pData.verdict.reasons?.length" class="p-reasons">
               <li v-for="r in pData.verdict.reasons" :key="r">{{ r }}</li>
             </ul>
+            <div v-if="pData.verdict.capacity_note" class="p-verdict-caveat">容量观察：{{ pData.verdict.capacity_note }}；该观察不替代固定容量口径指标。</div>
             <div class="p-verdict-caveat">{{ pData.verdict.caveat }}</div>
             <div class="p-verdict-foot">
               <span v-if="pData.verdict.window_years?.length">
-                判定窗口 {{ pData.verdict.window_years[0] }}–{{ pData.verdict.window_years[pData.verdict.window_years.length - 1] }}（{{ pData.verdict.window_years.length }} 个满年）
+                判定窗口 {{ pData.verdict.window_years[0] }}–{{ pData.verdict.window_years[pData.verdict.window_years.length - 1] }}（{{ pData.verdict.window_years.length }} 个完整自然年）
               </span>
               <label class="p-bench-pick">
                 判定基准
@@ -7805,16 +7824,17 @@ watch(theme, () => {
             </div>
           </div>
 
-          <div class="section-title" style="font-size:13px">分年度指标矩阵（* 未满 200 交易日，不参与判定）</div>
+          <div class="section-title" style="font-size:13px">分年度指标矩阵（非完整自然年/YTD、样本不足 200 日均不参与判定）</div>
           <div class="table-wrap">
             <table>
               <thead><tr>
-                <th>年份</th><th>交易日</th><th>收益</th><th>最大回撤</th><th>夏普</th><th>卡玛</th>
+                <th>年份</th><th>收益区间</th><th>交易日</th><th>收益（YTD不年化）</th><th>最大回撤</th><th>夏普</th><th>卡玛</th>
                 <th>胜率</th><th>盈亏比</th><th>换手×（双边）</th><th>成本/日均净值</th><th>仓位利用率</th>
               </tr></thead>
               <tbody>
                 <tr v-for="y in (pData.years ?? [])" :key="y.year">
-                  <td>{{ y.year }}<span v-if="y.is_partial" class="badge badge-gray" style="margin-left:4px">*</span></td>
+                  <td>{{ y.year }}<span v-if="y.is_calendar_year_complete === false || (y.is_calendar_year_complete === undefined && y.is_partial)" class="badge badge-gray" style="margin-left:4px">YTD/非完整</span><span v-if="y.has_enough_sample === false" class="badge badge-gray" style="margin-left:4px">样本不足</span></td>
+                  <td>{{ y.anchor_date || y.first_date || '—' }} → {{ y.last_date || '—' }}</td>
                   <td>{{ y.trading_days ?? '-' }}</td>
                   <td :class="valueClass(y.nav_return)">{{ pctSigned(y.nav_return) }}</td>
                   <td>{{ pct1(y.max_drawdown) }}</td>
@@ -7830,8 +7850,9 @@ watch(theme, () => {
             </table>
           </div>
           <p class="ca-note" style="margin-top:6px;color:var(--ink-soft)">
-            仓位利用率 = 持仓市值/总净值（年均）。逐年走低 = 敞口上限（持仓数×单仓上限）随净值膨胀收紧，
-            绝对收益的规模摊薄主要来自这里；低利用率同时是回撤保护的来源。
+            收益、回撤与夏普从上年最后快照起算，包含跨年首个交易日；首个年度无更早快照时从本年首个快照起算。
+            仓位利用率 = 持仓市值/总净值（年均）。逐年走低可能提示固定金额上限或现金占比上升造成机械稀释，
+            需用固定容量口径复核，不能仅据此认定或排除真实 Alpha 衰减。
           </p>
 
           <div class="section-title" style="font-size:13px">分年度超额收益（vs 组合基准 + 宽基）</div>
@@ -7860,8 +7881,8 @@ watch(theme, () => {
           <div class="section-title" style="font-size:13px">滚动年化收益（策略 6M/12M vs 基准 12M）</div>
           <div class="chart-box"><div ref="pRollingEl" class="ca-chart" style="height:340px"></div></div>
           <p class="ca-note" style="margin-top:6px;color:var(--ink-soft)">
-            解读：策略 12M 与基准 12M <b>同步回落</b> → 风格钟摆（收益随风格贝塔）；策略 12M <b>单独下坠而基准平稳</b> → 疑似阿尔法衰减；
-            策略 6M 波动大于 12M 属正常（短窗口对单段行情更敏感），连续下行段才是关注点。
+            观察线索（非判定规则）：策略与基准 12M <b>同步回落</b>只提示检查风格/贝塔；策略 12M <b>单独下坠</b>只提示进一步排查。
+            正式结论统一由上方三条件判定，并受完整自然年、数据可得性与固定容量稀释限制；6M 波动大于 12M 属正常。
           </p>
         </template>
       </template>
@@ -8150,7 +8171,7 @@ watch(theme, () => {
       </p>
       <p v-else-if="slippageComparable === true" class="ca-note" style="color:var(--ink-soft)">实现滑点使用同源的滑点前开盘价，可与配置滑点比较。</p>
       <div class="table-wrap">
-        <table><thead><tr><th>成交笔数</th><th>延期事件 / 延期率</th><th>涨跌停延期</th><th>无行情延期</th><th>成交量延期</th><th>限价未成交</th><th>成交量缩量 / 缩量率</th><th>金额封顶 / 命中买单率</th><th>在途过期</th></tr></thead>
+        <table><thead><tr><th>成交笔数</th><th>延期事件 / 延期率</th><th>涨跌停延期</th><th>无行情延期</th><th>成交量延期</th><th>限价未成交</th><th>成交量缩量 / 缩量率</th><th>金额上限命中订单 / 唯一买单率</th><th>预算守卫命中订单 / 唯一买单率</th><th>在途过期</th></tr></thead>
           <tbody><tr>
             <td>{{ executionAudit.fills }}</td>
             <td>{{ executionAudit.defer_events }} / {{ executionAudit.defer_rate == null ? '—' : pct(executionAudit.defer_rate) }}</td>
@@ -8158,10 +8179,13 @@ watch(theme, () => {
             <td>{{ executionAudit.volume_cap_defer }}</td><td>{{ executionAudit.limit_not_filled }}</td>
             <td>{{ executionAudit.volume_cap_shrink }} / {{ executionAudit.volume_reduction_ratio == null ? '—' : pct(executionAudit.volume_reduction_ratio) }}</td>
             <td>{{ executionAudit.amount_cap_hits }} / {{ executionAudit.amount_cap_hit_rate == null ? '—' : pct(executionAudit.amount_cap_hit_rate) }}</td>
+            <td>{{ executionAudit.single_open_budget_hits ?? 0 }} / {{ executionAudit.single_open_budget_hit_rate == null ? '—' : pct(executionAudit.single_open_budget_hit_rate) }}</td>
             <td>{{ executionAudit.pending_order_expired }}</td>
           </tr></tbody>
         </table>
       </div>
+      <p v-if="executionAudit.cap_hit_overlap_note" class="ca-note" style="color:var(--ink-soft)">{{ executionAudit.cap_hit_overlap_note }}</p>
+      <p v-if="executionAudit.backtest_fill_caliber_note" class="ca-note" style="color:var(--ink-soft)">{{ executionAudit.backtest_fill_caliber_note }}</p>
       <div class="table-wrap" v-if="executionAudit.open_gap_histogram.samples">
         <table><thead><tr><th>成交日开盘跳空（ref_price / 昨收）</th><th v-for="label in executionAudit.open_gap_histogram.labels" :key="label">{{ label }}</th><th>均值</th></tr></thead>
           <tbody><tr><td>样本 {{ executionAudit.open_gap_histogram.samples }}</td>
@@ -8853,8 +8877,7 @@ watch(theme, () => {
   margin-bottom: 10px;
 }
 /* 持续性检验判定卡：浅底 + 分信号着色。判定色与涨跌红绿解耦（全站涨跌=正红负绿），
-   语义四级：蓝=良性（稳定/风格钟摆：非策略衰减）、金=关注（信号混合）、
-   红=恶化（疑似衰减）、灰=样本不足；信号词 st-good/st-mixed/st-bad 同口径。 */
+   蓝=原始净值未见三重共振/风格观察特征、金=信号混合、红=疑似衰减、灰=未评估。 */
 .p-verdict {
   background: var(--card-bg);
   border: 1px solid var(--line);
@@ -8916,6 +8939,7 @@ watch(theme, () => {
 .p-signal.st-mixed .p-signal-word { color: var(--gold); background: var(--gold-wash); }
 .p-signal.st-good .p-signal-dot { background: var(--accent); }
 .p-signal.st-good .p-signal-word { color: var(--accent); background: var(--accent-light); }
+.p-signal.st-na .p-signal-word { color: var(--ink-faint); background: var(--hover-bg); }
 .p-reasons { margin: 10px 0 0 18px; font-size: 12.5px; color: var(--ink-soft); line-height: 1.6; }
 .p-verdict-caveat { margin-top: 10px; font-size: 12px; color: var(--ink-faint); line-height: 1.6; }
 .p-verdict-foot {

@@ -530,7 +530,7 @@ export interface CrisisAlphaMonthState {
 export interface CrisisAlphaAnnual {
   年份: number
   下跌周: number
-  危机Alpha: number
+  危机Alpha: number | null
   策略收益: number
   基准收益: number
   完整: boolean
@@ -716,6 +716,10 @@ export interface ExecutionAuditResult {
   buy_orders: number
   amount_cap_hits: number
   amount_cap_hit_rate: number | null
+  single_open_budget_hits?: number
+  single_open_budget_hit_rate?: number | null
+  cap_hit_overlap_note?: string | null
+  backtest_fill_caliber_note?: string | null
   open_gap_histogram: {
     labels: string[]
     counts: number[]
@@ -802,7 +806,7 @@ export interface BacktestDetailItem {
   robustness: BacktestRobustnessItem | null  // 稳健性检验（年度/3年滚动/集中度/样本内外）
   persistence: PersistenceAnalysis | null  // 持续性检验（阿尔法衰减 vs 风格钟摆）
   acceptance: AcceptanceResult              // B6 考核口径验收（absolute/relative）
-  cost_capacity: BacktestCostCapacity | null  // K5 成本与容量（详情现算，不落库）
+  cost_capacity: BacktestCostCapacity | null  // K5 成本与单笔仓位（详情现算，不落库）
   capital_caliber: CapitalCaliberResult | null  // P1 净值/固定实盘容量双口径
   drawdown_episodes: DrawdownEpisode[]  // P4 峰谷回撤与已实现盈亏归因
   reconciliation: ReconciliationResult | null  // P4 净值/现金/指标勾稽
@@ -825,7 +829,7 @@ export interface DataFingerprint {
   }>>
 }
 
-// K5 成本与容量（对齐 backtest_service.build_cost_capacity）
+// K5 成本与单笔仓位（对齐 backtest_service.build_cost_capacity）
 export interface BacktestCostCapacity {
   explicit: {
     total_cost: number | null
@@ -890,8 +894,10 @@ export interface BacktestRobustnessItem {
     total_return: number | null
     benchmark_return: number | null
     years_positive: string
-    annual: { year: string; return: number | null; max_drawdown: number | null }[]
-    rolling_3y: { start: string; end: string; cagr: number | null; max_drawdown: number | null }[]
+    annual: { year: string; return: number | null; max_drawdown: number | null;
+              start_date?: string; end_date?: string }[]
+    rolling_3y: { start: string; end: string; cagr: number | null; max_drawdown: number | null;
+                  start_date?: string; end_date?: string; span_years?: number }[]
     concentration: {
       total_realized_pnl: number
       // 占比字段在毛利/净利 <= 0 时为 null（避免负占比误导）；旧 payload 缺这些键
@@ -937,6 +943,11 @@ export interface BacktestRobustnessItem {
 export interface PersistenceYearRow {
   year: number
   is_partial: boolean
+  is_calendar_year_complete?: boolean
+  has_enough_sample?: boolean
+  first_date?: string
+  last_date?: string
+  anchor_date?: string | null
   trading_days?: number
   nav_return: number | null
   max_drawdown: number | null
@@ -970,6 +981,9 @@ export interface PersistenceVerdict {
   summary: string
   signals?: PersistenceSignal[]
   window_years?: number[]
+  scope?: 'raw_nav'
+  capacity_dilution?: boolean
+  capacity_note?: string
   caveat: string
 }
 export interface PersistenceAnalysis {
@@ -2089,6 +2103,7 @@ export interface MarketRegimeData {
     range_ratio: number | null
     cumulative_return: number | null
     annualized_return: number | null
+    annualized_return_note?: string
     win_rate: number | null
     n_range_days: number
     monthly_trades: number | null

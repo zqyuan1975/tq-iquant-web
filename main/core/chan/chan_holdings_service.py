@@ -182,12 +182,17 @@ def _handoff_write_result(sheet) -> None:
 
 def fill_sheet(sheet_id: int, db, filled_qty: int, filled_price: float,
                broker_order_id: Optional[str] = None) -> Dict[str, Any]:
-    """成交回执：submitted → filled，写入成交字段并落 FileHandoff 回执。"""
+    """成交回执：submitted → filled，写入成交字段并落 FileHandoff 回执。
+
+    2026-12-09：``frozen``（收盘冻结单）经柜台核销确认有成交后也走本入口
+    （由 ``chan_execution_service.reconcile_frozen_sheet`` 调用），避免持仓漏计。
+    手工回执仍只允许 submitted（见 API ``/sheet/{id}/fill`` 的状态校验）。
+    """
     from core.models import ChanOrderSheet
     r = db.get(ChanOrderSheet, sheet_id)
     if r is None:
         return {"ok": False, "error": "命令单不存在"}
-    if r.status != "submitted":
+    if r.status not in ("submitted", "frozen"):
         return {"ok": False, "error": f"状态 {r.status} 不可回执，须先执行（approved→submitted）"}
     qty, price = int(filled_qty or 0), float(filled_price or 0)
     if qty <= 0 or price <= 0:

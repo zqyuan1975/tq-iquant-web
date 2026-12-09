@@ -150,7 +150,9 @@ def _portfolio_split(threshold=Decimal("10000"), enabled=True, strategy_id=1):
     ctx = StrategyContext(
         strategy_id=strategy_id, period="1m",
         capital_ratio=Decimal("0.6"), max_positions=5,
-        single_open_ratio=Decimal("0.1"),
+        # 拆单专项使用充足预算，避免单仓异常单守卫先于拆单缩量；
+        # 预算与拆单的交互由 test_budget_guard_applies_before_parent_split 覆盖。
+        single_open_ratio=Decimal("0.5"),
         split_order_enabled=enabled,
         split_order_threshold=threshold,
     )
@@ -232,6 +234,24 @@ def test_split_eligible_creates_fill_driven_queue():
     splits = [e for e in events if e.gate == "split_order" and e.action == "split"]
     assert len(splits) == 1
     assert "2 笔子单" in (splits[0].message or "")
+
+
+def test_budget_guard_applies_before_parent_split():
+    """父单先按预算缩至600股再拆2笔，子单合计不得回到原请求1001股。"""
+    factory, _ = _db_factory()
+    port, ctx = _portfolio_split(threshold=Decimal("4000"))
+    ctx.single_open_ratio = Decimal("0.1")  # 预算6000，触发线1.5×预算=9000；缩量目标=预算6000
+    disp = _FakeTdxDispatcher()
+    engine = _make_engine(disp, factory, port)
+
+    _submit(engine, port, _order(1001))
+
+    rows = _rows(factory)
+    assert len(rows) == 1 and rows[0].quantity == 300
+    entry = engine._split_children[(1, STOCK)]
+    children = [entry["inflight"]] + entry["pending"]
+    assert [c.quantity for c in children] == [300, 300]
+    assert sum(c.quantity for c in children) == 600
 
 
 def test_remainder_distributed_to_first_children():

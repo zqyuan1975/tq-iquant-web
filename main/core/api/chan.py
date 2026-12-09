@@ -889,9 +889,39 @@ def chart(code: str = Query(...), date: Optional[str] = Query(default=None)):
     return HTMLResponse(content=result["html"], headers={"Cache-Control": cache})
 
 
+@router.post("/sheet/{sheet_id}/reconcile-frozen")
+def sheet_reconcile_frozen(sheet_id: int,
+                           payload: Dict[str, Any] = Body(default={}),
+                           db=Depends(_db)):
+    """冻结单核销（人工触发）：先查柜台事实再分流。
+
+    柜台有成交 → filled（持仓纳入）；无成交且 confirm=true → canceled；
+    柜台仍在途 → 保持 frozen；非交易时段不碰柜台、返回提示。
+    """
+    result = execution.reconcile_frozen_sheet(
+        sheet_id, db,
+        operator=str(payload.get("operator") or ""),
+        confirm=bool(payload.get("confirm")))
+    if result.get("ok"):
+        return ok(result)
+    return err(int(result.get("code") or 422),
+               result.get("error") or "核销失败", result)
+
+
 @router.post("/sheet/{sheet_id}/fill")
 def sheet_fill(sheet_id: int, payload: Dict[str, Any] = Body(...), db=Depends(_db)):
-    """成交回执：submitted → filled，写回成交数量/价格/券商单号。"""
+    """成交回执：submitted → filled，写回成交数量/价格/券商单号。
+
+    frozen 单**不许**走本手工回执入口：必须经 ``reconcile-frozen`` 先查柜台，
+    否则可绕过柜台核对直接改库，造成持仓漏计。
+    """
+    from core.models import ChanOrderSheet
+    row = db.get(ChanOrderSheet, sheet_id)
+    if row is None:
+        return err(422, f"命令单 #{sheet_id} 不存在")
+    if str(row.status or "") != "submitted":
+        return err(409, (f"状态 {row.status} 不可手工回执：冻结单(frozen)"
+                         "请走「核对柜台」核销，先查柜台事实再分流"))
     try:
         qty = int(payload.get("filled_qty") or 0)
         price = float(payload.get("filled_price") or 0)

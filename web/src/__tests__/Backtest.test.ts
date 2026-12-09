@@ -710,6 +710,17 @@ describe('Backtest.vue — 详情视图', () => {
     expect(alphaCell(0)).toContain('20.0%')
   })
 
+  it('危机Alpha 年度无下跌周显示无样本', async () => {
+    const ca: any = JSON.parse(JSON.stringify(crisisAlphaCompleted))
+    ca.data.annual = [
+      { 年份: 2026, 下跌周: 0, 危机Alpha: null, 策略收益: 0.05, 基准收益: 0.08, 完整: false },
+    ]
+    const w = await mountDetail({ ...mockDetail, crisis_alpha: ca })
+    const row = w.find('table.ca-annual-table tbody tr')
+    expect(row.findAll('td')[2].text()).toBe('无样本')
+    expect(row.text()).not.toContain('100.0%')
+  })
+
   it('决策事件下钻明细支持关键词过滤', async () => {
     ;(getBacktestDetail as any).mockResolvedValueOnce({
       ...mockDetail,
@@ -1869,7 +1880,7 @@ describe('Backtest.vue — 稳健性检验 section', () => {
     expect(text).toContain('单笔贡献分布（FIFO 平仓批次）')
     expect(text).toContain('前 5 笔')
     expect(text).toContain('002843.SZ')
-    expect(text).toContain('等效独立盈利来源')
+    expect(text).toContain('等效盈利贡献批次')
     expect(text).toContain('68.9')
   })
 
@@ -2339,7 +2350,7 @@ describe('Backtest.vue — 危机Alpha 模块七~十二', () => {
     const w = await mountDetail({ ...mockDetail, crisis_alpha: crisisAlphaCompleted })
     const text = w.text()
     for (const t of ['大涨', '小涨', '小跌', '大跌']) expect(text).toContain(t)
-    expect(text).toContain('大跌月明细（股票月跌 >5%）')
+    expect(text).toContain('大跌月明细（基准月跌 ≥5%）')
     expect(w.findAll('.ca-bigdown-table tbody tr').length).toBe(1)
     expect(text).toContain('下跌月份共 50.0% 实现危机对冲（月度口径）')
   })
@@ -2963,7 +2974,7 @@ describe('Backtest.vue — 持续性检验 section', () => {
     expect(w.text()).toContain('仓位利用率')
     expect(w.text()).toContain('63.3%')
     expect(w.text()).toContain('35.6%')
-    expect(w.text()).toContain('敞口上限（持仓数×单仓上限）')
+    expect(w.text()).toContain('固定金额上限或现金占比上升')
 
     // 箭头本身必须是可点热区（历史 bug：只有点标题文字才能折叠/展开）
     const pCaret = pHeader!.find('.ca-caret')
@@ -3061,6 +3072,8 @@ describe('Backtest.vue — 持续性检验 section', () => {
     expect(sel.exists()).toBe(true)
     expect((sel.element as HTMLSelectElement).value).toBe('000300.SH')
     expect(w.text()).toContain('创业板指')
+    expect(w.text()).toContain('以上仅为窗口与数值描述')
+    expect(w.text()).not.toContain('收益回落主要随风格')
 
     await sel.setValue('399006.SZ')
     await flushPromises()
@@ -3237,7 +3250,7 @@ describe('Backtest.vue — 详情页同步自选（1.3.1）', () => {
   })
 })
 
-describe('Backtest.vue — 成本与容量滑点口径', () => {
+describe('Backtest.vue — 成本与单笔仓位滑点口径', () => {
   const ccBase = {
     explicit: {
       total_cost: 1234.5, commission: 1000, stamp_duty: 200, transfer_fee: 34.5,
