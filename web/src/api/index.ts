@@ -1344,6 +1344,31 @@ export async function syncStockPool(req: { code: string }) {
   return res.data.data
 }
 
+// 指数成分股池（source=tq_index）：清单 / 同步 / 已落库成分。
+// 同步会独占 TQ 全市场扫描约 2–4 分钟，须手动触发，前端需明确提示。
+export interface IndexPoolItem {
+  id: number
+  code: string
+  name: string
+  index_code: string
+  stock_count: number
+  synced_at: string | null
+  dynamic_membership: boolean
+  block_name: string
+}
+export async function getIndexPools() {
+  const res = await api.get<ApiResponse<IndexPoolItem[]>>('/stock-pools/index')
+  return res.data.data
+}
+export async function getIndexPoolStocks(poolId: number) {
+  const res = await api.get<ApiResponse<TdxPoolStockItem[]>>(`/stock-pools/index/${poolId}/stocks`)
+  return res.data.data
+}
+export async function syncIndexPools(req: { codes?: string[] }) {
+  const res = await api.post<ApiResponse<IndexPoolItem[]>>('/stock-pools/index/sync', req)
+  return res.data.data
+}
+
 export async function deleteStockPool(id: number) {
   const res = await api.delete<ApiResponse<null>>(`/stock-pools/${id}`)
   return res.data.data

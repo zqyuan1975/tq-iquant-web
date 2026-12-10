@@ -8,11 +8,16 @@ vi.mock('../api', () => ({
   syncStockPool: vi.fn(),
   getStockPools: vi.fn(),
   deleteStockPool: vi.fn(),
+  pushSelectionPoolsToTdx: vi.fn(),
+  getIndexPools: vi.fn(),
+  getIndexPoolStocks: vi.fn(),
+  syncIndexPools: vi.fn(),
 }))
 
 import StockPools from '../views/StockPools.vue'
 import {
   getTdxPools, getTdxPoolStocks, syncStockPool, getStockPools, deleteStockPool,
+  getIndexPools, getIndexPoolStocks, syncIndexPools,
 } from '../api'
 
 // 通达信板块 + 本地残留合并的 mock 数据
@@ -40,7 +45,17 @@ beforeEach(() => {
   ;(syncStockPool as any).mockResolvedValue({ id: 99, code: 'TQCS', name: 'tq自选' })
   ;(getStockPools as any).mockResolvedValue(mockLocalPools)
   ;(deleteStockPool as any).mockResolvedValue(null)
+  ;(getIndexPools as any).mockResolvedValue([])  // 默认无指数池，保持既有测试行数不变
+  ;(getIndexPoolStocks as any).mockResolvedValue(mockStocks)
+  ;(syncIndexPools as any).mockResolvedValue([])
 })
+
+const mockIndexPools = [
+  { id: 101, code: '000300', name: '沪深300成分股', index_code: '000300',
+    stock_count: 300, synced_at: '2026-12-10T11:20:00', dynamic_membership: true, block_name: '沪深300' },
+  { id: 102, code: '000016', name: '上证50成分股', index_code: '000016',
+    stock_count: 0, synced_at: null, dynamic_membership: true, block_name: '上证50' },
+]
 
 describe('StockPools.vue', () => {
   it('挂载后渲染通达信板块列表，显名称/code/同步状态/股票数', async () => {
@@ -233,6 +248,80 @@ describe('StockPools.vue', () => {
 
     expect(alertMock).toHaveBeenCalled()
     expect(alertMock.mock.calls[0][0]).toContain('被引用，无法删除')
+    vi.unstubAllGlobals()
+  })
+})
+
+describe('StockPools.vue — 指数成分股池折叠分组', () => {
+  it('默认折叠：只显示分组头与数量，指数池行不渲染', async () => {
+    ;(getIndexPools as any).mockResolvedValue(mockIndexPools)
+    const w = mount(StockPools)
+    await flushPromises()
+    const header = w.find('[data-test="index-pool-toggle"]')
+    expect(header.exists()).toBe(true)
+    expect(header.text()).toContain('指数成分股池（2 个）')
+    expect(header.text()).toContain('展开')
+    expect(w.text()).not.toContain('沪深300成分股')
+  })
+
+  it('点分组头展开 → 显示指数池名称/代码/成分数/同步状态，再点收起', async () => {
+    ;(getIndexPools as any).mockResolvedValue(mockIndexPools)
+    const w = mount(StockPools)
+    await flushPromises()
+    await w.find('[data-test="index-pool-toggle"] button').trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('沪深300成分股')
+    expect(w.text()).toContain('000300')
+    expect(w.text()).toContain('300 只')
+    expect(w.text()).toContain('上证50成分股')
+    expect(w.text()).toContain('未同步')
+    await w.find('[data-test="index-pool-toggle"] button').trigger('click')
+    await flushPromises()
+    expect(w.text()).not.toContain('沪深300成分股')
+  })
+
+  it('点指数池[查看] → 调 getIndexPoolStocks 并弹已落库成分清单', async () => {
+    ;(getIndexPools as any).mockResolvedValue(mockIndexPools)
+    const w = mount(StockPools)
+    await flushPromises()
+    await w.find('[data-test="index-pool-toggle"] button').trigger('click')
+    await flushPromises()
+    const idxRow = w.findAll('tbody tr').find(r => r.text().includes('沪深300成分股'))!
+    await idxRow.findAll('button').find(b => b.text() === '查看')!.trigger('click')
+    await flushPromises()
+    expect(getIndexPoolStocks).toHaveBeenCalledWith(101)
+    expect(w.text()).toContain('600000.SH')
+  })
+
+  it('点指数池[同步] → 确认后调 syncIndexPools({codes:[index_code]})', async () => {
+    ;(getIndexPools as any).mockResolvedValue(mockIndexPools)
+    ;(syncIndexPools as any).mockResolvedValue([
+      { ...mockIndexPools[1], stock_count: 50 },
+    ])
+    vi.stubGlobal('confirm', () => true)
+    const w = mount(StockPools)
+    await flushPromises()
+    await w.find('[data-test="index-pool-toggle"] button').trigger('click')
+    await flushPromises()
+    const idxRow = w.findAll('tbody tr').find(r => r.text().includes('上证50成分股'))!
+    await idxRow.findAll('button').find(b => b.text() === '同步')!.trigger('click')
+    await flushPromises()
+    expect(syncIndexPools).toHaveBeenCalledWith({ codes: ['000016'] })
+    expect(w.text()).toContain('已同步 上证50成分股：50 只成分股')
+    vi.unstubAllGlobals()
+  })
+
+  it('取消确认 → 不触发同步', async () => {
+    ;(getIndexPools as any).mockResolvedValue(mockIndexPools)
+    vi.stubGlobal('confirm', () => false)
+    const w = mount(StockPools)
+    await flushPromises()
+    await w.find('[data-test="index-pool-toggle"] button').trigger('click')
+    await flushPromises()
+    const idxRow = w.findAll('tbody tr').find(r => r.text().includes('上证50成分股'))!
+    await idxRow.findAll('button').find(b => b.text() === '同步')!.trigger('click')
+    await flushPromises()
+    expect(syncIndexPools).not.toHaveBeenCalled()
     vi.unstubAllGlobals()
   })
 })

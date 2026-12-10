@@ -3,7 +3,8 @@ import { ref, computed, onMounted } from 'vue'
 import {
   getTdxPools, getTdxPoolStocks, syncStockPool, getStockPools, deleteStockPool,
   pushSelectionPoolsToTdx,
-  type TdxPoolItem, type TdxPoolStockItem,
+  getIndexPools, getIndexPoolStocks, syncIndexPools,
+  type TdxPoolItem, type TdxPoolStockItem, type IndexPoolItem,
 } from '../api'
 import PageHeader from '../components/PageHeader.vue'
 import { gatePauseText } from '../utils/tqGatePause'
@@ -37,16 +38,34 @@ const showInternalPools = ref(false)
 const tdxPools = computed(() => pools.value.filter(p => p.origin !== 'internal'))
 const internalPools = computed(() => pools.value.filter(p => p.origin === 'internal'))
 
-// 单一 tbody、单一行模板：仅在存在内部池时插入一行「展开/收起」分组头。
-// 这样未来改按钮/列只需改一处，避免表格复制粘贴导致的「改一漏一」。
-type PoolRow = { kind: 'pool'; pool: TdxPoolItem } | { kind: 'header'; count: number }
+// 指数成分股池（source=tq_index）：11 只宽基/主题指数，默认折叠。
+// 成分来自 TQ 全市场扫描并落库，查看不触发扫描；同步需手动确认（独占 TQ 约 2–4 分钟）。
+const indexPools = ref<IndexPoolItem[]>([])
+const showIndexPools = ref(false)
+const syncingIndexCode = ref('')
+const indexSyncMsg = ref('')
+const indexSyncErr = ref('')
+
+// 单一 tbody、单一行模板：通达信池展开在先，指数池/平台内部池两个分组头默认折叠。
+type PoolRow =
+  | { kind: 'pool'; pool: TdxPoolItem }
+  | { kind: 'index-pool'; pool: IndexPoolItem }
+  | { kind: 'header'; count: number }
+  | { kind: 'index-header'; count: number }
 const displayRows = computed<PoolRow[]>(() => {
   const rows: PoolRow[] = tdxPools.value.map((pool): PoolRow => ({ kind: 'pool', pool }))
+  if (indexPools.value.length) {
+    rows.push({ kind: 'index-header', count: indexPools.value.length })
+    if (showIndexPools.value) {
+      rows.push(...indexPools.value.map((pool): PoolRow => ({ kind: 'index-pool', pool })))
+    }
+  }
   const n = internalPools.value.length
-  if (!n) return rows
-  rows.push({ kind: 'header', count: n })
-  if (showInternalPools.value) {
-    rows.push(...internalPools.value.map((pool): PoolRow => ({ kind: 'pool', pool })))
+  if (n) {
+    rows.push({ kind: 'header', count: n })
+    if (showInternalPools.value) {
+      rows.push(...internalPools.value.map((pool): PoolRow => ({ kind: 'pool', pool })))
+    }
   }
   return rows
 })
@@ -65,11 +84,13 @@ async function load() {
   pausedMsg.value = ''
   try {
     // 并行拉通达信板块 + 本地已同步池（取 id 供删除）
-    const [tdxRes, localRes] = await Promise.all([
+    const [tdxRes, localRes, indexRes] = await Promise.all([
       getTdxPools(),
       getStockPools().catch(() => []),  // 本地列表失败不阻塞
+      getIndexPools().catch(() => []),  // 指数池失败不阻塞通达信板块展示
     ])
     pools.value = tdxRes
+    indexPools.value = indexRes
     localIdByCode.value = {}
     for (const p of localRes) {
       localIdByCode.value[p.code] = p.id
@@ -102,6 +123,37 @@ async function viewStocks(p: TdxPoolItem) {
       return
     }
     alert(`查看成分股失败：${errMsg(e)}`)
+  }
+}
+
+async function viewIndexStocks(p: IndexPoolItem) {
+  try {
+    stocksPoolName.value = p.name
+    stocksList.value = await getIndexPoolStocks(p.id)
+    showStocks.value = true
+    pausedMsg.value = ''
+  } catch (e) {
+    alert(`查看成分股失败：${errMsg(e)}`)
+  }
+}
+
+async function syncOneIndexPool(p: IndexPoolItem) {
+  const msg = `确认同步「${p.name}」成分股？\n`
+    + `将独占 TQ 做一次全市场扫描（约 2–4 分钟），期间回测/实盘取数会等待；`
+    + `只更新这一个池，其他 10 个池不受影响。`
+  if (!confirm(msg)) return
+  syncingIndexCode.value = p.index_code
+  indexSyncMsg.value = ''
+  indexSyncErr.value = ''
+  try {
+    const rows = await syncIndexPools({ codes: [p.index_code] })
+    const hit = rows.find(r => r.index_code === p.index_code)
+    indexSyncMsg.value = `已同步 ${p.name}：${hit?.stock_count ?? p.stock_count} 只成分股`
+    await load()
+  } catch (e) {
+    indexSyncErr.value = `同步失败：${errMsg(e)}`
+  } finally {
+    syncingIndexCode.value = ''
   }
 }
 
@@ -172,6 +224,8 @@ onMounted(() => {
     SEL_ 前缀为条件选股生成的<b>平台内部池</b>，不参与通达信同步，默认<b>折叠</b>（点表格中的「展开平台内部池」查看）；
     需要看盘/手工下单时点该行「推送到通达信」，只写平台自己的 SEL_ 板块（写入前自动备份，
     不动你原有的自选与板块）。
+    <b>指数成分股池</b>默认折叠：11 只宽基/主题指数的成分来自通达信指数块（首次同步需全市场扫描约 2–4 分钟），
+    查看只读已落库清单，不触发扫描。
   </p>
 
   <div v-if="errorMsg" class="card" style="padding:12px;color:var(--red);margin-bottom:12px">
@@ -180,6 +234,8 @@ onMounted(() => {
 
   <div v-if="tdxPushMsg" class="card" style="padding:12px;color:var(--green);margin-bottom:12px">{{ tdxPushMsg }}</div>
   <div v-if="tdxPushErr" class="card" style="padding:12px;color:var(--red);margin-bottom:12px">{{ tdxPushErr }}</div>
+  <div v-if="indexSyncMsg" class="card" style="padding:12px;color:var(--green);margin-bottom:12px">{{ indexSyncMsg }}</div>
+  <div v-if="indexSyncErr" class="card" style="padding:12px;color:var(--red);margin-bottom:12px">{{ indexSyncErr }}</div>
 
   <!-- 闸门暂停：中性提示（不是失败），带上恢复时点 -->
   <div v-if="pausedMsg" class="tq-gate-notice">{{ pausedMsg }}</div>
@@ -189,14 +245,42 @@ onMounted(() => {
     <table>
       <thead><tr><th>名称</th><th>代码</th><th>状态</th><th>股票数</th><th>操作</th></tr></thead>
       <tbody>
-        <template v-for="row in displayRows" :key="row.kind === 'header' ? '__internal_header__' : row.pool.code">
+        <template v-for="row in displayRows" :key="row.kind === 'header' ? '__internal_header__' : row.kind === 'index-header' ? '__index_header__' : row.kind === 'index-pool' ? 'IDX_' + row.pool.code : row.pool.code">
+          <!-- 指数成分股池分组头：默认折叠，放在通达信池与平台内部池之间 -->
+          <tr v-if="row.kind === 'index-header'" class="pool-group-header" data-test="index-pool-toggle">
+            <td colspan="5">
+              <button type="button" class="pool-fold-toggle" :aria-expanded="showIndexPools"
+                      @click="showIndexPools = !showIndexPools">
+                <span class="pool-fold-arrow">{{ showIndexPools ? '▾' : '▸' }}</span>
+                {{ showIndexPools ? '收起' : '展开' }}指数成分股池（{{ row.count }} 个）
+              </button>
+            </td>
+          </tr>
           <!-- 平台内部池分组头：默认折叠，点击展开/收起；数量随每次选股动态变化 -->
-          <tr v-if="row.kind === 'header'" class="pool-group-header" data-test="internal-pool-toggle">
+          <tr v-else-if="row.kind === 'header'" class="pool-group-header" data-test="internal-pool-toggle">
             <td colspan="5">
               <button type="button" class="pool-fold-toggle" :aria-expanded="showInternalPools"
                       @click="showInternalPools = !showInternalPools">
                 <span class="pool-fold-arrow">{{ showInternalPools ? '▾' : '▸' }}</span>
                 {{ showInternalPools ? '收起' : '展开' }}平台内部池（{{ row.count }} 个）
+              </button>
+            </td>
+          </tr>
+          <!-- 指数池行：成分只读落库清单；同步需确认（独占 TQ 全市场扫描） -->
+          <tr v-else-if="row.kind === 'index-pool'" :key="'IDX_' + row.pool.code">
+            <td>{{ row.pool.name }}</td>
+            <td style="color:var(--ink-soft)">{{ row.pool.code }}<span style="margin-left:4px;font-size:11px">{{ row.pool.block_name }}</span></td>
+            <td>
+              <span v-if="row.pool.stock_count" class="badge badge-green">已同步</span>
+              <span v-else class="badge badge-gray">未同步</span>
+            </td>
+            <td>{{ row.pool.stock_count ? row.pool.stock_count + ' 只' : '-' }}</td>
+            <td>
+              <button @click="viewIndexStocks(row.pool)" class="btn btn-sm" :disabled="!row.pool.stock_count">查看</button>
+              <button @click="syncOneIndexPool(row.pool)" class="btn btn-sm btn-primary" style="margin-left:6px"
+                      :disabled="!!syncingIndexCode"
+                      title="TQ 全市场扫描归类指数成分，约 2–4 分钟，期间独占 TQ">
+                {{ syncingIndexCode === row.pool.index_code ? '同步中（约2–4分钟）…' : '同步' }}
               </button>
             </td>
           </tr>
@@ -222,7 +306,7 @@ onMounted(() => {
         </template>
       </tbody>
     </table>
-    <div v-if="pools.length === 0 && !errorMsg && !pausedMsg" class="empty-state"><p>暂无股票池</p></div>
+    <div v-if="pools.length === 0 && indexPools.length === 0 && !errorMsg && !pausedMsg" class="empty-state"><p>暂无股票池</p></div>
   </div>
 
   <!-- 成分股清单 Modal -->

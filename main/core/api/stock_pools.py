@@ -16,6 +16,12 @@ from core.services.stock_pool_service import (
     update_membership as _svc_update_membership,
     delete_membership as _svc_delete_membership,
 )
+from core.services.index_pool_providers import ProviderError
+from core.services.index_pool_service import (
+    list_index_pools as _svc_list_index_pools,
+    sync_index_pools as _svc_sync_index_pools,
+    get_index_pool_stocks as _svc_get_index_pool_stocks,
+)
 from core.tq.utils import TDXConnectionError, TdxTaskBlocked
 
 router = APIRouter(prefix="/api/stock-pools", tags=["stock_pools"])
@@ -23,6 +29,11 @@ router = APIRouter(prefix="/api/stock-pools", tags=["stock_pools"])
 
 class SyncReq(BaseModel):
     code: str
+
+
+class IndexSyncReq(BaseModel):
+    # codes 为空 = 同步全部 11 个池；一次全市场扫描归类，约 150s 独占 TQ
+    codes: list[str] | None = None
 
 
 class MembershipReq(BaseModel):
@@ -100,6 +111,41 @@ def sync_pool(req: SyncReq, db: Session = Depends(get_db)):
         return err(500, "通达信未启动或连接失败")
     except LookupError:
         return err(404, "板块不存在")
+    return ok(data)
+
+
+# ---------------------------------------------------------------------------
+# 指数成分股池（source=tq_index）：独立分组，不参与通达信同步/SEL_ 推送
+# ---------------------------------------------------------------------------
+@router.get("/index")
+def list_index_pools(db: Session = Depends(get_db)):
+    """11 个指数池清单（成分数/同步时间），未同步时 stock_count=0。"""
+    return ok(_svc_list_index_pools(db))
+
+
+@router.get("/index/{pool_id}/stocks")
+def list_index_stocks(pool_id: int, db: Session = Depends(get_db)):
+    """已落库成分股，不触发 TQ 扫描。"""
+    try:
+        return ok(_svc_get_index_pool_stocks(db, pool_id))
+    except LookupError:
+        return err(404, "指数股池不存在")
+
+
+@router.post("/index/sync")
+def sync_index_pools(req: IndexSyncReq, db: Session = Depends(get_db)):
+    """同步指数成分：一次全市场扫描归类全部池（~150s，独占 TQ，手动触发）。
+
+    codes 为空同步全部；执行期间 TQ 锁被独占，前端需提示「可能耗时 2–3 分钟」。
+    """
+    try:
+        data = _svc_sync_index_pools(db, req.codes)
+    except TdxTaskBlocked:
+        raise  # 保护窗口/实盘优先 → 全局处理器 409
+    except ProviderError as e:
+        return err(500, f"指数成分抓取失败：{e}")
+    except LookupError as e:
+        return err(404, str(e))
     return ok(data)
 
 

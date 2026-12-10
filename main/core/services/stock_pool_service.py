@@ -97,6 +97,10 @@ def list_tdx_pools(db: Session) -> list[dict]:
         })
     # 本地残留（通达信侧已不存在）
     for p in local_pools:
+        # 指数成分股池由 TQ 指数块取数、在前端独立分组展示，
+        # 不能混进通达信板块比对（否则会显示成「通达信已删除」且带删除按钮）
+        if getattr(p, "source", None) == "tq_index":
+            continue
         if p.code not in tdx_codes:
             count = db.query(StockPoolStock).filter(StockPoolStock.pool_id == p.id).count()
             internal = p.code.startswith(internal_prefix)
