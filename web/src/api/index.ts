@@ -1355,6 +1355,7 @@ export interface IndexPoolItem {
   synced_at: string | null
   dynamic_membership: boolean
   block_name: string
+  category: 'broad' | 'guozheng'
 }
 export async function getIndexPools() {
   const res = await api.get<ApiResponse<IndexPoolItem[]>>('/stock-pools/index')

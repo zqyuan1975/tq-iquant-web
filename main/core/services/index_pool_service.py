@@ -11,12 +11,12 @@ from sqlalchemy.orm import Session
 
 from core.models import StockPool, StockPoolSnapshot, StockPoolStock
 from core.services.index_pool_providers import (
-    INDEX_POOLS, ProviderError, fetch_tq_index_constituents,
+    GUOZHENG_CODES, INDEX_POOLS, ProviderError, fetch_tq_index_constituents,
 )
 
 
 def ensure_index_pools(db: Session) -> None:
-    """运行时兜底补种 11 个指数池（迁移已种过则零操作，幂等）。"""
+    """运行时兜底补种 19 个指数池（11 宽基 + 8 国证，迁移已种则零操作，幂等）。"""
     existing = {p.code for p in db.query(StockPool).filter(
         StockPool.source == "tq_index").all()}
     added = False
@@ -53,6 +53,7 @@ def list_index_pools(db: Session) -> List[dict]:
             "synced_at": p.synced_at, "dynamic_membership": bool(p.dynamic_membership),
             "block_name": next((m["block_name"] for m in INDEX_POOLS
                                 if m["index_code"] == code), code),
+            "category": "guozheng" if code in GUOZHENG_CODES else "broad",
         })
     return out
 

@@ -38,26 +38,38 @@ const showInternalPools = ref(false)
 const tdxPools = computed(() => pools.value.filter(p => p.origin !== 'internal'))
 const internalPools = computed(() => pools.value.filter(p => p.origin === 'internal'))
 
-// 指数成分股池（source=tq_index）：11 只宽基/主题指数，默认折叠。
-// 成分来自 TQ 全市场扫描并落库，查看不触发扫描；同步需手动确认（独占 TQ 约 2–4 分钟）。
+// 指数成分股池（source=tq_index）：11 只宽基/主题 + 8 只国证风格指数，各自独立默认折叠。
+// 成分来自 TQ 全市场扫描并落库（一次扫描同时归类 19 池），查看不触发扫描；
+// 同步需手动确认（独占 TQ 约 2–4 分钟）。
 const indexPools = ref<IndexPoolItem[]>([])
 const showIndexPools = ref(false)
+const showGuozhengPools = ref(false)
 const syncingIndexCode = ref('')
 const indexSyncMsg = ref('')
 const indexSyncErr = ref('')
 
-// 单一 tbody、单一行模板：通达信池展开在先，指数池/平台内部池两个分组头默认折叠。
+const broadIndexPools = computed(() => indexPools.value.filter(p => p.category !== 'guozheng'))
+const guozhengIndexPools = computed(() => indexPools.value.filter(p => p.category === 'guozheng'))
+
+// 单一 tbody、单一行模板：通达信池展开在先，宽基池/国证池/平台内部池三个分组头默认折叠。
 type PoolRow =
   | { kind: 'pool'; pool: TdxPoolItem }
   | { kind: 'index-pool'; pool: IndexPoolItem }
   | { kind: 'header'; count: number }
   | { kind: 'index-header'; count: number }
+  | { kind: 'guozheng-header'; count: number }
 const displayRows = computed<PoolRow[]>(() => {
   const rows: PoolRow[] = tdxPools.value.map((pool): PoolRow => ({ kind: 'pool', pool }))
-  if (indexPools.value.length) {
-    rows.push({ kind: 'index-header', count: indexPools.value.length })
+  if (broadIndexPools.value.length) {
+    rows.push({ kind: 'index-header', count: broadIndexPools.value.length })
     if (showIndexPools.value) {
-      rows.push(...indexPools.value.map((pool): PoolRow => ({ kind: 'index-pool', pool })))
+      rows.push(...broadIndexPools.value.map((pool): PoolRow => ({ kind: 'index-pool', pool })))
+    }
+  }
+  if (guozhengIndexPools.value.length) {
+    rows.push({ kind: 'guozheng-header', count: guozhengIndexPools.value.length })
+    if (showGuozhengPools.value) {
+      rows.push(...guozhengIndexPools.value.map((pool): PoolRow => ({ kind: 'index-pool', pool })))
     }
   }
   const n = internalPools.value.length
@@ -140,7 +152,7 @@ async function viewIndexStocks(p: IndexPoolItem) {
 async function syncOneIndexPool(p: IndexPoolItem) {
   const msg = `确认同步「${p.name}」成分股？\n`
     + `将独占 TQ 做一次全市场扫描（约 2–4 分钟），期间回测/实盘取数会等待；`
-    + `只更新这一个池，其他 10 个池不受影响。`
+    + `只更新这一个池，其他 18 个池不受影响。`
   if (!confirm(msg)) return
   syncingIndexCode.value = p.index_code
   indexSyncMsg.value = ''
@@ -224,8 +236,8 @@ onMounted(() => {
     SEL_ 前缀为条件选股生成的<b>平台内部池</b>，不参与通达信同步，默认<b>折叠</b>（点表格中的「展开平台内部池」查看）；
     需要看盘/手工下单时点该行「推送到通达信」，只写平台自己的 SEL_ 板块（写入前自动备份，
     不动你原有的自选与板块）。
-    <b>指数成分股池</b>默认折叠：11 只宽基/主题指数的成分来自通达信指数块（首次同步需全市场扫描约 2–4 分钟），
-    查看只读已落库清单，不触发扫描。
+    <b>指数成分股池</b>与<b>国证系列组合</b>均默认折叠：11 只宽基/主题 + 8 只国证风格指数（399370~399377）的成分来自通达信指数块，
+    一次全市场扫描同时归类 19 池（首次同步约 2–4 分钟），查看只读已落库清单，不触发扫描。
   </p>
 
   <div v-if="errorMsg" class="card" style="padding:12px;color:var(--red);margin-bottom:12px">
@@ -245,14 +257,24 @@ onMounted(() => {
     <table>
       <thead><tr><th>名称</th><th>代码</th><th>状态</th><th>股票数</th><th>操作</th></tr></thead>
       <tbody>
-        <template v-for="row in displayRows" :key="row.kind === 'header' ? '__internal_header__' : row.kind === 'index-header' ? '__index_header__' : row.kind === 'index-pool' ? 'IDX_' + row.pool.code : row.pool.code">
-          <!-- 指数成分股池分组头：默认折叠，放在通达信池与平台内部池之间 -->
+        <template v-for="row in displayRows" :key="row.kind === 'header' ? '__internal_header__' : row.kind === 'index-header' ? '__index_header__' : row.kind === 'guozheng-header' ? '__guozheng_header__' : row.kind === 'index-pool' ? 'IDX_' + row.pool.code : row.pool.code">
+          <!-- 宽基/主题指数池分组头：默认折叠，放在通达信池之后 -->
           <tr v-if="row.kind === 'index-header'" class="pool-group-header" data-test="index-pool-toggle">
             <td colspan="5">
               <button type="button" class="pool-fold-toggle" :aria-expanded="showIndexPools"
                       @click="showIndexPools = !showIndexPools">
                 <span class="pool-fold-arrow">{{ showIndexPools ? '▾' : '▸' }}</span>
                 {{ showIndexPools ? '收起' : '展开' }}指数成分股池（{{ row.count }} 个）
+              </button>
+            </td>
+          </tr>
+          <!-- 国证风格指数池分组头：默认折叠，独立一行，与宽基池并列 -->
+          <tr v-else-if="row.kind === 'guozheng-header'" class="pool-group-header" data-test="guozheng-pool-toggle">
+            <td colspan="5">
+              <button type="button" class="pool-fold-toggle" :aria-expanded="showGuozhengPools"
+                      @click="showGuozhengPools = !showGuozhengPools">
+                <span class="pool-fold-arrow">{{ showGuozhengPools ? '▾' : '▸' }}</span>
+                {{ showGuozhengPools ? '收起' : '展开' }}国证系列组合（{{ row.count }} 个）
               </button>
             </td>
           </tr>

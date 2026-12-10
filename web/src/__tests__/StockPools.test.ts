@@ -52,9 +52,16 @@ beforeEach(() => {
 
 const mockIndexPools = [
   { id: 101, code: '000300', name: '沪深300成分股', index_code: '000300',
-    stock_count: 300, synced_at: '2026-12-10T11:20:00', dynamic_membership: true, block_name: '沪深300' },
+    stock_count: 300, synced_at: '2026-12-10T11:20:00', dynamic_membership: true, block_name: '沪深300', category: 'broad' },
   { id: 102, code: '000016', name: '上证50成分股', index_code: '000016',
-    stock_count: 0, synced_at: null, dynamic_membership: true, block_name: '上证50' },
+    stock_count: 0, synced_at: null, dynamic_membership: true, block_name: '上证50', category: 'broad' },
+]
+
+const mockGuozhengPools = [
+  { id: 201, code: '399370', name: '国证成长成分股', index_code: '399370',
+    stock_count: 100, synced_at: '2026-12-10T11:20:00', dynamic_membership: true, block_name: '国证成长', category: 'guozheng' },
+  { id: 202, code: '399371', name: '国证价值成分股', index_code: '399371',
+    stock_count: 0, synced_at: null, dynamic_membership: true, block_name: '国证价值', category: 'guozheng' },
 ]
 
 describe('StockPools.vue', () => {
@@ -323,5 +330,67 @@ describe('StockPools.vue — 指数成分股池折叠分组', () => {
     await flushPromises()
     expect(syncIndexPools).not.toHaveBeenCalled()
     vi.unstubAllGlobals()
+  })
+})
+
+describe('StockPools.vue — 国证系列组合折叠分组', () => {
+  it('默认折叠：国证分组头单独显示，国证池行不渲染，且与宽基分组头并列', async () => {
+    ;(getIndexPools as any).mockResolvedValue([...mockIndexPools, ...mockGuozhengPools])
+    const w = mount(StockPools)
+    await flushPromises()
+    const broadHeader = w.find('[data-test="index-pool-toggle"]')
+    const gzHeader = w.find('[data-test="guozheng-pool-toggle"]')
+    expect(broadHeader.exists()).toBe(true)
+    expect(broadHeader.text()).toContain('指数成分股池（2 个）')
+    expect(gzHeader.exists()).toBe(true)
+    expect(gzHeader.text()).toContain('国证系列组合（2 个）')
+    expect(gzHeader.text()).toContain('展开')
+    expect(w.text()).not.toContain('国证成长成分股')
+  })
+
+  it('点国证分组头展开 → 显示国证池名称/代码/成分数，宽基池仍不显示；再点收起', async () => {
+    ;(getIndexPools as any).mockResolvedValue([...mockIndexPools, ...mockGuozhengPools])
+    const w = mount(StockPools)
+    await flushPromises()
+    await w.find('[data-test="guozheng-pool-toggle"] button').trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('国证成长成分股')
+    expect(w.text()).toContain('399370')
+    expect(w.text()).toContain('100 只')
+    expect(w.text()).toContain('国证价值成分股')
+    expect(w.text()).not.toContain('沪深300成分股')
+    await w.find('[data-test="guozheng-pool-toggle"] button').trigger('click')
+    await flushPromises()
+    expect(w.text()).not.toContain('国证成长成分股')
+  })
+
+  it('点国证池[查看] → 调 getIndexPoolStocks 并弹已落库成分清单', async () => {
+    ;(getIndexPools as any).mockResolvedValue([...mockIndexPools, ...mockGuozhengPools])
+    const w = mount(StockPools)
+    await flushPromises()
+    await w.find('[data-test="guozheng-pool-toggle"] button').trigger('click')
+    await flushPromises()
+    const gzRow = w.findAll('tbody tr').find(r => r.text().includes('国证成长成分股'))!
+    await gzRow.findAll('button').find(b => b.text() === '查看')!.trigger('click')
+    await flushPromises()
+    expect(getIndexPoolStocks).toHaveBeenCalledWith(201)
+    expect(w.text()).toContain('600000.SH')
+  })
+
+  it('点国证池[同步] → 确认后调 syncIndexPools({codes:[399370]})', async () => {
+    ;(getIndexPools as any).mockResolvedValue([...mockIndexPools, ...mockGuozhengPools])
+    ;(syncIndexPools as any).mockResolvedValue([
+      { ...mockGuozhengPools[0], stock_count: 120 },
+    ])
+    vi.stubGlobal('confirm', () => true)
+    const w = mount(StockPools)
+    await flushPromises()
+    await w.find('[data-test="guozheng-pool-toggle"] button').trigger('click')
+    await flushPromises()
+    const gzRow = w.findAll('tbody tr').find(r => r.text().includes('国证成长成分股'))!
+    await gzRow.findAll('button').find(b => b.text() === '同步')!.trigger('click')
+    await flushPromises()
+    expect(syncIndexPools).toHaveBeenCalledWith({ codes: ['399370'] })
+    expect(w.text()).toContain('已同步 国证成长成分股：120 只成分股')
   })
 })

@@ -10,20 +10,32 @@ get_tdx_lock，只允许手动/盘后触发；API 层负责把长任务语义告
 from datetime import date
 from typing import Dict, List, Optional
 
-# (指数代码, 池名, TQ get_relation 的「指数」块名) —— 2026-12-10 真机逐一验证存在
+# (指数代码, 池名, TQ get_relation 的「指数」块名, 前端分组) —— 2026-12-10 真机逐一验证存在
+# category=broad 为宽基/主题指数，guozheng 为国证风格指数（399370~399377）；
+# 两者都在同一轮全市场扫描内归类，不增加耗时。
 INDEX_POOLS = [
-    {"index_code": "000300", "name": "沪深300成分股", "block_name": "沪深300"},
-    {"index_code": "000016", "name": "上证50成分股", "block_name": "上证50"},
-    {"index_code": "000688", "name": "科创50成分股", "block_name": "科创50"},
-    {"index_code": "000698", "name": "科创100成分股", "block_name": "科创100"},
-    {"index_code": "000905", "name": "中证500成分股", "block_name": "中证500"},
-    {"index_code": "000906", "name": "中证800成分股", "block_name": "中证800"},
-    {"index_code": "000852", "name": "中证1000成分股", "block_name": "中证1000"},
-    {"index_code": "000510", "name": "中证A500成分股", "block_name": "中证A500"},
-    {"index_code": "000922", "name": "中证红利成分股", "block_name": "中证红利"},
-    {"index_code": "000926", "name": "中证央企成分股", "block_name": "中证央企"},
-    {"index_code": "399673", "name": "创业板50成分股", "block_name": "创业板50"},
+    {"index_code": "000300", "name": "沪深300成分股", "block_name": "沪深300", "category": "broad"},
+    {"index_code": "000016", "name": "上证50成分股", "block_name": "上证50", "category": "broad"},
+    {"index_code": "000688", "name": "科创50成分股", "block_name": "科创50", "category": "broad"},
+    {"index_code": "000698", "name": "科创100成分股", "block_name": "科创100", "category": "broad"},
+    {"index_code": "000905", "name": "中证500成分股", "block_name": "中证500", "category": "broad"},
+    {"index_code": "000906", "name": "中证800成分股", "block_name": "中证800", "category": "broad"},
+    {"index_code": "000852", "name": "中证1000成分股", "block_name": "中证1000", "category": "broad"},
+    {"index_code": "000510", "name": "中证A500成分股", "block_name": "中证A500", "category": "broad"},
+    {"index_code": "000922", "name": "中证红利成分股", "block_name": "中证红利", "category": "broad"},
+    {"index_code": "000926", "name": "中证央企成分股", "block_name": "中证央企", "category": "broad"},
+    {"index_code": "399673", "name": "创业板50成分股", "block_name": "创业板50", "category": "broad"},
+    {"index_code": "399370", "name": "国证成长成分股", "block_name": "国证成长", "category": "guozheng"},
+    {"index_code": "399371", "name": "国证价值成分股", "block_name": "国证价值", "category": "guozheng"},
+    {"index_code": "399372", "name": "大盘成长成分股", "block_name": "大盘成长", "category": "guozheng"},
+    {"index_code": "399373", "name": "大盘价值成分股", "block_name": "大盘价值", "category": "guozheng"},
+    {"index_code": "399374", "name": "中盘成长成分股", "block_name": "中盘成长", "category": "guozheng"},
+    {"index_code": "399375", "name": "中盘价值成分股", "block_name": "中盘价值", "category": "guozheng"},
+    {"index_code": "399376", "name": "小盘成长成分股", "block_name": "小盘成长", "category": "guozheng"},
+    {"index_code": "399377", "name": "小盘价值成分股", "block_name": "小盘价值", "category": "guozheng"},
 ]
+
+GUOZHENG_CODES = {p["index_code"] for p in INDEX_POOLS if p["category"] == "guozheng"}
 
 
 class ProviderError(Exception):

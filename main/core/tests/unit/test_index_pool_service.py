@@ -36,13 +36,14 @@ def _fake_fetch(codes=None):
     return fetch
 
 
-def test_ensure_index_pools_seeds_11_and_is_idempotent(db, monkeypatch):
+def test_ensure_index_pools_seeds_19_and_is_idempotent(db, monkeypatch):
     monkeypatch.setattr(svc, "fetch_tq_index_constituents", _fake_fetch())
+    n = len(INDEX_POOLS)
     svc.ensure_index_pools(db)
     first = db.query(StockPool).filter_by(source="tq_index").count()
-    assert first == 11
+    assert first == n == 19, "11 宽基 + 8 国证风格"
     svc.ensure_index_pools(db)
-    assert db.query(StockPool).filter_by(source="tq_index").count() == 11
+    assert db.query(StockPool).filter_by(source="tq_index").count() == n
 
 
 def test_list_index_pools_keeps_definition_order(db, monkeypatch):
@@ -51,25 +52,28 @@ def test_list_index_pools_keeps_definition_order(db, monkeypatch):
     assert [r["index_code"] for r in rows] == [m["index_code"] for m in INDEX_POOLS]
     assert rows[0]["block_name"] == "沪深300"
     assert all(r["stock_count"] == 0 for r in rows)  # 未同步前为空
+    cats = {r["index_code"]: r["category"] for r in rows}
+    assert cats["000300"] == "broad" and cats["399370"] == "guozheng"
 
 
 def test_sync_fetches_once_for_all_pools(db, monkeypatch):
     fake = _fake_fetch()
     monkeypatch.setattr(svc, "fetch_tq_index_constituents", fake)
     result = svc.sync_index_pools(db)
-    assert fake.calls == 1, "11 个池必须共用一轮全市场扫描，不能每个池扫一遍"
-    assert len(result) == 11
+    n = len(INDEX_POOLS)
+    assert fake.calls == 1, "19 个池必须共用一轮全市场扫描，不能每个池扫一遍"
+    assert len(result) == n
     assert all(r["stock_count"] == 2 for r in result)
-    assert db.query(StockPoolStock).count() == 22
-    assert db.query(StockPoolSnapshot).count() == 11
+    assert db.query(StockPoolStock).count() == n * 2
+    assert db.query(StockPoolSnapshot).count() == n
 
 
 def test_sync_resync_same_day_overwrites_snapshot(db, monkeypatch):
     monkeypatch.setattr(svc, "fetch_tq_index_constituents", _fake_fetch())
     svc.sync_index_pools(db)
     svc.sync_index_pools(db)
-    assert db.query(StockPoolSnapshot).count() == 11  # 同日不重复插快照
-    assert db.query(StockPoolStock).count() == 22
+    assert db.query(StockPoolSnapshot).count() == len(INDEX_POOLS)  # 同日不重复插快照
+    assert db.query(StockPoolStock).count() == len(INDEX_POOLS) * 2
 
 
 def test_sync_failure_keeps_old_members(db, monkeypatch):

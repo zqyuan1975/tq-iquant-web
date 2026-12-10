@@ -119,7 +119,7 @@ def sync_pool(req: SyncReq, db: Session = Depends(get_db)):
 # ---------------------------------------------------------------------------
 @router.get("/index")
 def list_index_pools(db: Session = Depends(get_db)):
-    """11 个指数池清单（成分数/同步时间），未同步时 stock_count=0。"""
+    """19 个指数池清单（11 宽基 + 8 国证风格；成分数/同步时间），未同步时 stock_count=0。"""
     return ok(_svc_list_index_pools(db))
 
 

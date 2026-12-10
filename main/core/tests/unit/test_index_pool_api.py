@@ -41,9 +41,11 @@ def test_index_pools_list_seeded(client, db):
     assert resp.status_code == 200
     body = resp.json()
     assert body["code"] == 0
-    assert len(body["data"]) == 11
+    assert len(body["data"]) == 19  # 11 宽基 + 8 国证风格
     assert body["data"][0]["name"] == "沪深300成分股"
     assert all(r["stock_count"] == 0 for r in body["data"])
+    cats = {r["index_code"]: r["category"] for r in body["data"]}
+    assert cats["000300"] == "broad" and cats["399377"] == "guozheng"
 
 
 @patch("core.services.index_pool_service.fetch_tq_index_constituents")
