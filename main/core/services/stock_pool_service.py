@@ -10,6 +10,7 @@
 
 路由层仅剩 HTTP 入口 + 资源校验(404) + 异常翻译 + ok/err 包装。
 """
+import logging
 from datetime import date
 
 from sqlalchemy.exc import IntegrityError
@@ -19,6 +20,8 @@ from sqlalchemy.sql import func
 from core.models import StockPool, StockPoolMembership, StockPoolStock
 from core.tq.data import TQData
 from core.tq.utils import TDXConnectionError
+
+logger = logging.getLogger(__name__)
 
 
 def _today() -> date:
@@ -46,6 +49,10 @@ def serialize_pool(db: Session, p: StockPool) -> dict:
         "name": p.name,
         "synced_at": p.synced_at,
         "stock_count": count,
+        # 成分变更检测（pool_change_v1）：供前端展示池版本/最近变更
+        "member_version": int(getattr(p, "member_version", 0) or 0),
+        "member_digest": getattr(p, "member_digest", None),
+        "last_change_at": getattr(p, "last_change_at", None),
     }
 
 
@@ -94,6 +101,10 @@ def list_tdx_pools(db: Session) -> list[dict]:
             "exists_in_tdx": True,
             "stock_count": count,
             "origin": "tdx",
+            # 成分变更检测（pool_change_v1）：未同步的池 id 为 None
+            "pool_id": p.id if p else None,
+            "member_version": int(getattr(p, "member_version", 0) or 0) if p else 0,
+            "last_change_at": getattr(p, "last_change_at", None) if p else None,
         })
     # 本地残留（通达信侧已不存在）
     for p in local_pools:
@@ -111,6 +122,9 @@ def list_tdx_pools(db: Session) -> list[dict]:
                 "exists_in_tdx": False,
                 "stock_count": count,
                 "origin": "internal" if internal else "tdx",
+                "pool_id": p.id,
+                "member_version": int(getattr(p, "member_version", 0) or 0),
+                "last_change_at": getattr(p, "last_change_at", None),
             })
     return result
 
@@ -148,6 +162,15 @@ def sync_pool(db: Session, code: str) -> dict:
         db.flush()
     else:
         p.name = sector["name"]
+
+    tdx_codes = [s.get("stock_code") for s in tdx_stocks if s.get("stock_code")]
+    # 成分变更检测（pool_change_v1）：替换前算 diff，变了写版本+变更日志；
+    # 无变化零写入。失败只告警不影响同步主链路。
+    try:
+        from core.services.pool_change_service import record_change
+        record_change(db, p.id, tdx_codes, source="sync")
+    except Exception:  # noqa: BLE001 — 观测链路，不动同步结果
+        logger.warning("股票池 %s 变更检测失败（不影响同步）", code, exc_info=True)
 
     # 全量替换成分股
     db.query(StockPoolStock).filter(StockPoolStock.pool_id == p.id).delete()

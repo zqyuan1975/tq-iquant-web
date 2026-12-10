@@ -45,6 +45,55 @@ export interface TdxPoolItem {
   stock_count: number
   // tdx=通达信板块/本地残留；internal=平台内部池（SEL_ 前缀，不参与通达信同步）
   origin?: 'tdx' | 'internal'
+  // 成分变更检测（pool_change_v1）：未同步池 pool_id=null
+  pool_id?: number | null
+  member_version?: number
+  last_change_at?: string | null
+}
+
+// 股票池成分变更历史条目（GET /stock-pools/{pool_id}/changes）
+export interface PoolChangeItem {
+  id: number
+  version: number
+  digest: string | null
+  added: string[]
+  removed: string[]
+  count_before: number
+  count_after: number
+  source: string | null
+  changed_at: string
+}
+export async function getPoolChanges(poolId: number, limit = 20) {
+  const res = await api.get<ApiResponse<PoolChangeItem[]>>(`/stock-pools/${poolId}/changes`, { params: { limit } })
+  return res.data.data
+}
+
+// 定时探测发现的待确认成分差异（GET /stock-pools/alerts）
+export interface PoolChangeAlert {
+  id: number
+  pool_id: number
+  pool_code: string
+  pool_name: string
+  source: string | null
+  status: 'pending' | 'resolved'
+  digest: string | null
+  added: string[]
+  removed: string[]
+  detected_at: string
+  resolved_at: string | null
+}
+export async function getPoolAlerts(status?: string, limit = 50) {
+  const res = await api.get<ApiResponse<PoolChangeAlert[]>>(`/stock-pools/alerts`, { params: { status, limit } })
+  return res.data.data
+}
+export async function resolvePoolAlert(id: number) {
+  const res = await api.post<ApiResponse<{ id: number; status: string }>>(`/stock-pools/alerts/${id}/resolve`)
+  return res.data.data
+}
+export async function runPoolDetect(kind: 'tdx' | 'index' = 'tdx') {
+  const res = await api.post<ApiResponse<{ probed?: number; alerts?: number; synced?: number; resolved?: number }>>(
+    `/stock-pools/detect/run`, { kind })
+  return res.data.data
 }
 
 // 通达信板块实时成分股（GET /stock-pools/tdx/{code}/stocks）— 对齐 tq.data.get_pool_stocks
@@ -1356,6 +1405,9 @@ export interface IndexPoolItem {
   dynamic_membership: boolean
   block_name: string
   category: 'broad' | 'guozheng'
+  member_version?: number
+  member_digest?: string | null
+  last_change_at?: string | null
 }
 export async function getIndexPools() {
   const res = await api.get<ApiResponse<IndexPoolItem[]>>('/stock-pools/index')

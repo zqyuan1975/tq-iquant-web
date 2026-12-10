@@ -22,6 +22,13 @@ from core.services.index_pool_service import (
     sync_index_pools as _svc_sync_index_pools,
     get_index_pool_stocks as _svc_get_index_pool_stocks,
 )
+from core.services.pool_change_service import get_change_history as _svc_get_changes
+from core.services.pool_change_detect import (
+    list_alerts as _svc_list_alerts,
+    resolve_alert as _svc_resolve_alert,
+    probe_tdx_pools as _svc_probe_tdx,
+    probe_index_pools as _svc_probe_index,
+)
 from core.tq.utils import TDXConnectionError, TdxTaskBlocked
 
 router = APIRouter(prefix="/api/stock-pools", tags=["stock_pools"])
@@ -34,6 +41,10 @@ class SyncReq(BaseModel):
 class IndexSyncReq(BaseModel):
     # codes 为空 = 同步全部 11 个池；一次全市场扫描归类，约 150s 独占 TQ
     codes: list[str] | None = None
+
+
+class DetectRunReq(BaseModel):
+    kind: str = "tdx"  # tdx=只读探测通达信池源头；index=客观调样自动落地
 
 
 class MembershipReq(BaseModel):
@@ -117,6 +128,40 @@ def sync_pool(req: SyncReq, db: Session = Depends(get_db)):
 # ---------------------------------------------------------------------------
 # 指数成分股池（source=tq_index）：独立分组，不参与通达信同步/SEL_ 推送
 # ---------------------------------------------------------------------------
+@router.get("/alerts")
+def list_pool_alerts(status: str | None = None, limit: int = 50,
+                     db: Session = Depends(get_db)):
+    """定时探测发现的待确认成分差异（默认 pending），带池名/code。"""
+    rows = _svc_list_alerts(db, status=status, limit=min(max(limit, 1), 200))
+    return ok(rows)
+
+
+@router.post("/alerts/{alert_id}/resolve")
+def resolve_pool_alert(alert_id: int, db: Session = Depends(get_db)):
+    """消解一条告警（用户点同步落地后，或人工忽略）。"""
+    if not _svc_resolve_alert(db, alert_id):
+        return err(404, "告警不存在或已消解")
+    db.commit()
+    return ok({"id": alert_id, "status": "resolved"})
+
+
+@router.post("/detect/run")
+def run_pool_detect(req: DetectRunReq, db: Session = Depends(get_db)):
+    """手动触发一次探测（便于验证/按需检查，不受 enabled 开关限制）。
+
+    kind=tdx：只读探测源头，有差异写 pending 告警（不落地，~读若干板块）；
+    kind=index：调指数同步客观调样自动落地（一次全市场扫描，~150s 独占 TQ）。
+    """
+    try:
+        if req.kind == "index":
+            return ok(_svc_probe_index(db))
+        return ok(_svc_probe_tdx(db))
+    except TdxTaskBlocked:
+        raise  # 保护窗口/实盘优先 → 全局处理器 409
+    except Exception as e:  # noqa: BLE001 — TQ 不可达等翻译为 500
+        return err(500, f"池成分探测失败：{e}")
+
+
 @router.get("/index")
 def list_index_pools(db: Session = Depends(get_db)):
     """19 个指数池清单（11 宽基 + 8 国证风格；成分数/同步时间），未同步时 stock_count=0。"""
@@ -130,6 +175,13 @@ def list_index_stocks(pool_id: int, db: Session = Depends(get_db)):
         return ok(_svc_get_index_pool_stocks(db, pool_id))
     except LookupError:
         return err(404, "指数股池不存在")
+
+
+@router.get("/{pool_id}/changes")
+def pool_changes(pool_id: int, limit: int = 20, db: Session = Depends(get_db)):
+    """股票池成分变更历史（新→旧）：版本、added/removed、来源、时间。"""
+    rows = _svc_get_changes(db, pool_id, limit=min(max(limit, 1), 100))
+    return ok(rows)
 
 
 @router.post("/index/sync")

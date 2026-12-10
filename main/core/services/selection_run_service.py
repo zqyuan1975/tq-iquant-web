@@ -474,14 +474,22 @@ def publish(db, snapshot_id: int, code: Optional[str] = None,
         db.flush()
     else:
         pool.name = pool_name
-        # fetch：把已删除的旧成分从 identity map 里同步移除，避免重新插入
-        # 同 PK 行时触发 identity map 冲突（SQLite 会复用自增 id）。
-        db.query(StockPoolStock).filter_by(pool_id=pool.id).delete(
-            synchronize_session="fetch")
-        db.flush()
-    pool.synced_at = _now()
 
     codes = [row.code for row in selected]
+    # 成分变更检测（pool_change_v1）：必须在删除旧成分「之前」算 diff，
+    # 否则 old_codes 已被清空、added/removed 全错。失败只告警不影响发布。
+    try:
+        from core.services.pool_change_service import record_change
+        record_change(db, pool.id, codes, source="selection")
+        db.flush()
+    except Exception:  # noqa: BLE001 — 观测链路，不改发布结果
+        pass
+    # fetch：把已删除的旧成分从 identity map 里同步移除，避免重新插入
+    # 同 PK 行时触发 identity map 冲突（SQLite 会复用自增 id）。
+    db.query(StockPoolStock).filter_by(pool_id=pool.id).delete(
+        synchronize_session="fetch")
+    db.flush()
+    pool.synced_at = _now()
     for row in selected:
         try:
             detail = json.loads(row.factor_json) if row.factor_json else {}

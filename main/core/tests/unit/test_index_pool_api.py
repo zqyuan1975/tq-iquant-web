@@ -107,3 +107,84 @@ def test_index_pools_not_returned_by_stock_pools_list(client, db):
     rows = resp.json()["data"]
     assert [r["code"] for r in rows] == ["TQCS"]
     assert all(r["name"] != "沪深300成分股" for r in rows)
+
+
+def test_pool_changes_route_returns_history(client, db):
+    from core.models import StockPool, StockPoolStock
+    from core.services.pool_change_service import record_change
+    p = StockPool(code="TQCS", name="成长精选")
+    db.add(p)
+    db.flush()
+    for codes in (["600000.SH"], ["600000.SH", "000001.SZ"]):
+        record_change(db, p.id, codes, source="sync")
+        db.query(StockPoolStock).filter_by(pool_id=p.id).delete()
+        for c in codes:
+            db.add(StockPoolStock(pool_id=p.id, stock_code=c))
+        db.commit()
+    resp = client.get("/api/stock-pools/%d/changes" % p.id)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["code"] == 0
+    assert len(body["data"]) == 2
+    assert body["data"][0]["version"] == 2
+    assert body["data"][0]["added"] == ["000001.SZ"]
+
+
+def test_pool_list_includes_version_fields(client, db):
+    db.add(StockPool(code="TQCS", name="成长精选"))
+    db.commit()
+    resp = client.get("/api/stock-pools")
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert data and "member_version" in data[0]
+    assert "member_digest" in data[0]
+
+
+def test_pool_alerts_route_lists_pending(client, db):
+    from core.services.pool_change_detect import record_alert
+    p = StockPool(code="TQCS", name="成长精选")
+    db.add(p); db.flush()
+    record_alert(db, p.id, "tdx_detect", ["000001.SZ"], [], "d1")
+    db.commit()
+    resp = client.get("/api/stock-pools/alerts")
+    assert resp.status_code == 200
+    data = resp.json()["data"]
+    assert len(data) == 1
+    assert data[0]["pool_code"] == "TQCS"
+    assert data[0]["status"] == "pending"
+    assert data[0]["added"] == ["000001.SZ"]
+    # status 过滤
+    assert client.get("/api/stock-pools/alerts?status=resolved").json()["data"] == []
+
+
+def test_pool_alert_resolve_route(client, db):
+    from core.services.pool_change_detect import record_alert
+    p = StockPool(code="TQCS", name="成长精选")
+    db.add(p); db.flush()
+    record_alert(db, p.id, "tdx_detect", ["000001.SZ"], [], "d1")
+    db.commit()
+    aid = client.get("/api/stock-pools/alerts").json()["data"][0]["id"]
+    resp = client.post("/api/stock-pools/alerts/%d/resolve" % aid)
+    assert resp.status_code == 200
+    assert resp.json()["data"]["status"] == "resolved"
+    assert client.get("/api/stock-pools/alerts?status=pending").json()["data"] == []
+    # 落库持久化确认（跨线程共享 session 下不重复走 HTTP）
+    db.expire_all()
+    from core.models import PoolChangeAlert
+    assert db.get(PoolChangeAlert, aid).status == "resolved"
+
+
+def test_detect_run_route_uses_probe(client, db):
+    """手动探测走注入的 probe，不连真实 TQ。"""
+    import core.api.stock_pools as api
+    p = StockPool(code="TQCS", name="成长精选",
+                  synced_at=__import__("datetime").datetime.now())
+    db.add(p); db.flush()
+    from core.services.pool_change_service import record_change
+    record_change(db, p.id, ["600000.SH"], source="baseline", baseline=True)
+    db.commit()
+    with patch.object(api, "_svc_probe_tdx", return_value={"probed": 1, "alerts": 1}) as m:
+        resp = client.post("/api/stock-pools/detect/run", json={"kind": "tdx"})
+        assert resp.status_code == 200
+        assert resp.json()["data"]["alerts"] == 1
+        assert m.called

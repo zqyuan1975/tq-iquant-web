@@ -731,6 +731,17 @@ def _defaults() -> dict:
         # 资金池（docs/plans/0019 / 0020 / 0021）：四个开关默认全关。
         # 关闭时额度推导器不计算、不落库、不影响任何既有回测/实盘结果；
         # A 阶段只提供纯计算（A4 的只读接口与 UI 另行接入）。
+        # 股票池成分变更定时探测（core/services/pool_change_detect.py）。
+        # 默认全关：enabled=false 时 daemon 线程空转、零副作用。开启后按池源分
+        # 两种语义：通达信池（用户主观调整）交易日 daily_at 后只读探源头差异，
+        # 只写 pending 告警不落地，等用户点「同步」确认；指数池（客观调样）
+        # index_enabled=true 时每周 index_weekday（0=周一…6=周日）自动落地。
+        "pool_change_detect": {
+            "enabled": False,
+            "daily_at": "16:30",
+            "index_enabled": False,
+            "index_weekday": 6,
+        },
         "capital_pool": {
             "enabled": False,
             "pairing_enabled": False,

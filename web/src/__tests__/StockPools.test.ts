@@ -12,17 +12,22 @@ vi.mock('../api', () => ({
   getIndexPools: vi.fn(),
   getIndexPoolStocks: vi.fn(),
   syncIndexPools: vi.fn(),
+  getPoolChanges: vi.fn(),
+  getPoolAlerts: vi.fn(),
+  resolvePoolAlert: vi.fn(),
+  runPoolDetect: vi.fn(),
 }))
 
 import StockPools from '../views/StockPools.vue'
 import {
   getTdxPools, getTdxPoolStocks, syncStockPool, getStockPools, deleteStockPool,
-  getIndexPools, getIndexPoolStocks, syncIndexPools,
+  getIndexPools, getIndexPoolStocks, syncIndexPools, getPoolChanges,
+  getPoolAlerts, resolvePoolAlert, runPoolDetect,
 } from '../api'
 
 // 通达信板块 + 本地残留合并的 mock 数据
 const mockTdxPools = [
-  { code: 'TQCS', name: 'tq自选', synced: true, exists_in_tdx: true, stock_count: 50 },
+  { code: 'TQCS', name: 'tq自选', synced: true, exists_in_tdx: true, stock_count: 50, pool_id: 1, member_version: 3, last_change_at: '2026-12-10T10:00:00' },
   { code: 'DEGP', name: '第二股票', synced: false, exists_in_tdx: true, stock_count: 0 },
   { code: 'OLDBLK', name: '旧板块', synced: true, exists_in_tdx: false, stock_count: 12 },
 ]
@@ -48,6 +53,10 @@ beforeEach(() => {
   ;(getIndexPools as any).mockResolvedValue([])  // 默认无指数池，保持既有测试行数不变
   ;(getIndexPoolStocks as any).mockResolvedValue(mockStocks)
   ;(syncIndexPools as any).mockResolvedValue([])
+  ;(getPoolChanges as any).mockResolvedValue([])
+  ;(getPoolAlerts as any).mockResolvedValue([])  // 默认无待确认告警
+  ;(resolvePoolAlert as any).mockResolvedValue({ id: 1, status: 'resolved' })
+  ;(runPoolDetect as any).mockResolvedValue({ probed: 0, alerts: 0 })
 })
 
 const mockIndexPools = [
@@ -392,5 +401,77 @@ describe('StockPools.vue — 国证系列组合折叠分组', () => {
     await flushPromises()
     expect(syncIndexPools).toHaveBeenCalledWith({ codes: ['399370'] })
     expect(w.text()).toContain('已同步 国证成长成分股：120 只成分股')
+  })
+})
+
+describe('StockPools.vue — 成分变更历史', () => {
+  it('已同步池行显示版本徽标与[变更]按钮，点开弹历史（新增红/剔除绿）', async () => {
+    ;(getPoolChanges as any).mockResolvedValue([
+      { id: 1, version: 3, digest: 'abc', added: ['600000.SH'], removed: ['000001.SZ'],
+        count_before: 50, count_after: 50, source: 'sync', changed_at: '2026-12-10T10:00:00' },
+    ])
+    const w = mount(StockPools)
+    await flushPromises()
+    expect(w.text()).toContain('v3')
+    const tqRow = w.findAll('tbody tr').find(r => r.text().includes('tq自选'))!
+    const changeBtn = tqRow.findAll('button').find(b => b.text() === '变更')!
+    await changeBtn.trigger('click')
+    await flushPromises()
+    expect(getPoolChanges).toHaveBeenCalledWith(1)
+    expect(w.text()).toContain('成分变更历史')
+    expect(w.text()).toContain('600000.SH')
+    expect(w.text()).toContain('000001.SZ')
+  })
+
+  it('未同步池（无 pool_id）无[变更]按钮', async () => {
+    const w = mount(StockPools)
+    await flushPromises()
+    const degpRow = w.findAll('tbody tr').find(r => r.text().includes('第二股票'))!
+    expect(degpRow.findAll('button').some(b => b.text() === '变更')).toBe(false)
+  })
+})
+
+describe('StockPools.vue — 待确认成分变更提示（pool_change_detect）', () => {
+  it('显示待确认告警条数，展开列出新增/剔除并提供同步落地与忽略', async () => {
+    ;(getPoolAlerts as any).mockResolvedValue([
+      { id: 5, pool_id: 1, pool_code: 'TQCS', pool_name: 'tq自选', source: 'tdx_detect',
+        status: 'pending', digest: 'abc', added: ['600000.SH'], removed: ['000001.SZ'],
+        detected_at: '2026-12-10T09:00:00', resolved_at: null },
+    ])
+    const w = mount(StockPools)
+    await flushPromises()
+    expect(getPoolAlerts).toHaveBeenCalledWith('pending')
+    expect(w.text()).toContain('1 条待确认')
+    // 展开
+    const expandBtn = w.findAll('button').find(b => b.text() === '展开')!
+    await expandBtn.trigger('click')
+    expect(w.text()).toContain('tq自选')
+    expect(w.text()).toContain('新增 1')
+    expect(w.text()).toContain('剔除 1')
+    expect(w.text()).toContain('600000.SH')
+    // 忽略消解
+    ;(resolvePoolAlert as any).mockResolvedValue({ id: 5, status: 'resolved' })
+    const dismissBtn = w.findAll('button').find(b => b.text() === '忽略')!
+    await dismissBtn.trigger('click')
+    await flushPromises()
+    expect(resolvePoolAlert).toHaveBeenCalledWith(5)
+    expect(w.text()).toContain('已忽略')
+  })
+
+  it('探测通达信池按钮触发 runDetect(tdx) 并展示结果', async () => {
+    ;(runPoolDetect as any).mockResolvedValue({ probed: 2, alerts: 1 })
+    const w = mount(StockPools)
+    await flushPromises()
+    const btn = w.findAll('button').find(b => b.text() === '探测通达信池')!
+    await btn.trigger('click')
+    await flushPromises()
+    expect(runPoolDetect).toHaveBeenCalledWith('tdx')
+    expect(w.text()).toContain('新增 1 条待确认提示')
+  })
+
+  it('无告警时不显示待确认徽标', async () => {
+    const w = mount(StockPools)
+    await flushPromises()
+    expect(w.text()).not.toContain('条待确认')
   })
 })

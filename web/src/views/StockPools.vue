@@ -3,8 +3,10 @@ import { ref, computed, onMounted } from 'vue'
 import {
   getTdxPools, getTdxPoolStocks, syncStockPool, getStockPools, deleteStockPool,
   pushSelectionPoolsToTdx,
-  getIndexPools, getIndexPoolStocks, syncIndexPools,
-  type TdxPoolItem, type TdxPoolStockItem, type IndexPoolItem,
+  getIndexPools, getIndexPoolStocks, syncIndexPools, getPoolChanges,
+  getPoolAlerts, resolvePoolAlert, runPoolDetect,
+  type TdxPoolItem, type TdxPoolStockItem, type IndexPoolItem, type PoolChangeItem,
+  type PoolChangeAlert,
 } from '../api'
 import PageHeader from '../components/PageHeader.vue'
 import { gatePauseText } from '../utils/tqGatePause'
@@ -18,6 +20,16 @@ const pausedMsg = ref('')
 const showStocks = ref(false)
 const stocksList = ref<TdxPoolStockItem[]>([])
 const stocksPoolName = ref('')
+// 成分变更历史弹窗（pool_change_v1）
+const showChanges = ref(false)
+const changeList = ref<PoolChangeItem[]>([])
+const changesPoolName = ref('')
+// 定时探测发现的待确认差异（pool_change_detect）
+const alerts = ref<PoolChangeAlert[]>([])
+const showAlerts = ref(false)
+const detecting = ref(false)
+const detectMsg = ref('')
+const detectErr = ref('')
 // 推送到通达信：结果面板（板块数 / 股票数 / 落盘文件 / 备份目录）
 const tdxPushMsg = ref('')
 const tdxPushErr = ref('')
@@ -96,13 +108,15 @@ async function load() {
   pausedMsg.value = ''
   try {
     // 并行拉通达信板块 + 本地已同步池（取 id 供删除）
-    const [tdxRes, localRes, indexRes] = await Promise.all([
+    const [tdxRes, localRes, indexRes, alertRes] = await Promise.all([
       getTdxPools(),
       getStockPools().catch(() => []),  // 本地列表失败不阻塞
       getIndexPools().catch(() => []),  // 指数池失败不阻塞通达信板块展示
+      getPoolAlerts('pending').catch(() => []),  // 探测告警失败不阻塞
     ])
     pools.value = tdxRes
     indexPools.value = indexRes
+    alerts.value = alertRes
     localIdByCode.value = {}
     for (const p of localRes) {
       localIdByCode.value[p.code] = p.id
@@ -147,6 +161,66 @@ async function viewIndexStocks(p: IndexPoolItem) {
   } catch (e) {
     alert(`查看成分股失败：${errMsg(e)}`)
   }
+}
+
+async function viewChanges(poolId: number | null | undefined, poolName: string) {
+  if (!poolId) {
+    alert('该池尚未同步到本地，没有变更历史')
+    return
+  }
+  try {
+    changesPoolName.value = poolName
+    changeList.value = await getPoolChanges(poolId)
+    showChanges.value = true
+    pausedMsg.value = ''
+  } catch (e) {
+    alert(`查看变更历史失败：${errMsg(e)}`)
+  }
+}
+
+async function runDetect(kind: 'tdx' | 'index') {
+  if (kind === 'index' && !confirm('确认探测指数池成分？将做一次全市场扫描（约 2–4 分钟，独占 TQ），发现调样自动落地。')) return
+  detecting.value = true
+  detectMsg.value = ''
+  detectErr.value = ''
+  try {
+    const r = await runPoolDetect(kind)
+    if (kind === 'tdx') {
+      detectMsg.value = r.alerts
+        ? `探测完成：${r.probed} 个池源头有变化，新增 ${r.alerts} 条待确认提示。`
+        : '探测完成：未发现源头成分变化。'
+    } else {
+      detectMsg.value = `指数池探测完成：同步 ${r.synced ?? 0} 个池，消解 ${r.resolved ?? 0} 条提示。`
+    }
+    await load()
+  } catch (e) {
+    const paused = gatePauseText(e)
+    detectErr.value = paused || `探测失败：${errMsg(e)}`
+  } finally {
+    detecting.value = false
+  }
+}
+
+async function dismissAlert(a: PoolChangeAlert) {
+  try {
+    await resolvePoolAlert(a.id)
+    alerts.value = alerts.value.filter(x => x.id !== a.id)
+    detectMsg.value = `已忽略「${a.pool_name}」的变更提示（成分未改动）。`
+  } catch (e) {
+    detectErr.value = `忽略失败：${errMsg(e)}`
+  }
+}
+
+async function syncFromAlert(a: PoolChangeAlert) {
+  const p = pools.value.find(x => x.code === a.pool_code)
+  if (!p) {
+    detectErr.value = `本地找不到池「${a.pool_name}」，请刷新后再试。`
+    return
+  }
+  await syncPool(p)
+  // 同步成功后消解该池告警
+  try { await resolvePoolAlert(a.id) } catch { /* 消解失败不影响同步结果 */ }
+  alerts.value = alerts.value.filter(x => x.id !== a.id)
 }
 
 async function syncOneIndexPool(p: IndexPoolItem) {
@@ -249,6 +323,33 @@ onMounted(() => {
   <div v-if="indexSyncMsg" class="card" style="padding:12px;color:var(--green);margin-bottom:12px">{{ indexSyncMsg }}</div>
   <div v-if="indexSyncErr" class="card" style="padding:12px;color:var(--red);margin-bottom:12px">{{ indexSyncErr }}</div>
 
+  <!-- 定时探测发现的待确认成分差异（pool_change_detect）：只提示不落地 -->
+  <div class="card" style="padding:12px;margin-bottom:12px;border-left:3px solid var(--amber,#d98600)">
+    <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+      <b>成分变更提示</b>
+      <span v-if="alerts.length" class="badge badge-orange">{{ alerts.length }} 条待确认</span>
+      <span v-else class="hint" style="margin:0">源头（通达信手工调整/指数调样）成分与平台不一致时会在此提示；需点「探测」后才会发现。</span>
+      <button @click="runDetect('tdx')" class="btn btn-sm" :disabled="detecting" style="margin-left:auto">探测通达信池</button>
+      <button @click="runDetect('index')" class="btn btn-sm" :disabled="detecting" title="全市场扫描约 2–4 分钟，发现调样自动落地">探测指数池</button>
+      <button v-if="alerts.length" @click="showAlerts = !showAlerts" class="btn btn-sm">{{ showAlerts ? '收起' : '展开' }}</button>
+    </div>
+    <div v-if="detectMsg" class="hint" style="color:var(--green);margin:8px 0 0">{{ detectMsg }}</div>
+    <div v-if="detectErr" class="hint" style="color:var(--red);margin:8px 0 0">{{ detectErr }}</div>
+    <div v-if="showAlerts && alerts.length" style="margin-top:10px">
+      <div v-for="a in alerts" :key="a.id" style="padding:8px 0;border-top:1px solid var(--line)">
+        <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <b>{{ a.pool_name }}</b>
+          <code class="hint" style="margin:0">{{ a.pool_code }}</code>
+          <span v-if="a.added.length" style="color:var(--red)">新增 {{ a.added.length }}：{{ a.added.join('、') }}</span>
+          <span v-if="a.removed.length" style="color:var(--green)">剔除 {{ a.removed.length }}：{{ a.removed.join('、') }}</span>
+          <span class="hint" style="margin:0">{{ new Date(a.detected_at).toLocaleString() }}</span>
+          <button @click="syncFromAlert(a)" class="btn btn-sm btn-primary" style="margin-left:auto" title="从通达信同步该池，落地新成分并消解提示">同步落地</button>
+          <button @click="dismissAlert(a)" class="btn btn-sm">忽略</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- 闸门暂停：中性提示（不是失败），带上恢复时点 -->
   <div v-if="pausedMsg" class="tq-gate-notice">{{ pausedMsg }}</div>
 
@@ -295,10 +396,12 @@ onMounted(() => {
             <td>
               <span v-if="row.pool.stock_count" class="badge badge-green">已同步</span>
               <span v-else class="badge badge-gray">未同步</span>
+              <span v-if="row.pool.member_version" class="badge badge-gray" style="margin-left:4px" :title="'成分版本 v' + row.pool.member_version">v{{ row.pool.member_version }}</span>
             </td>
             <td>{{ row.pool.stock_count ? row.pool.stock_count + ' 只' : '-' }}</td>
             <td>
               <button @click="viewIndexStocks(row.pool)" class="btn btn-sm" :disabled="!row.pool.stock_count">查看</button>
+              <button @click="viewChanges(row.pool.id, row.pool.name)" class="btn btn-sm" style="margin-left:6px" title="查看成分变更历史（新增/剔除）">变更</button>
               <button @click="syncOneIndexPool(row.pool)" class="btn btn-sm btn-primary" style="margin-left:6px"
                       :disabled="!!syncingIndexCode"
                       title="TQ 全市场扫描归类指数成分，约 2–4 分钟，期间独占 TQ">
@@ -314,11 +417,13 @@ onMounted(() => {
               <span v-else-if="!row.pool.exists_in_tdx" class="badge" style="background:var(--line);color:var(--ink-soft)">通达信已删除</span>
               <span v-else-if="row.pool.synced" class="badge badge-green">已同步</span>
               <span v-else class="badge badge-gray">未同步</span>
+              <span v-if="row.pool.member_version" class="badge badge-gray" style="margin-left:4px" :title="'成分版本 v' + row.pool.member_version">v{{ row.pool.member_version }}</span>
             </td>
             <td>{{ row.pool.synced ? row.pool.stock_count + ' 只' : '-' }}</td>
             <td>
               <button v-if="row.pool.exists_in_tdx" @click="viewStocks(row.pool)" class="btn btn-sm">查看</button>
               <button v-if="row.pool.exists_in_tdx" @click="syncPool(row.pool)" class="btn btn-sm btn-primary" style="margin-left:6px" title="从通达信导入到本平台（不反向写入）">同步</button>
+              <button v-if="row.pool.pool_id" @click="viewChanges(row.pool.pool_id, row.pool.name)" class="btn btn-sm" style="margin-left:6px" title="查看成分变更历史（新增/剔除）">变更</button>
               <button v-if="row.pool.origin === 'internal' && isSeriesPool(row.pool.code)" @click="pushTdx(row.pool)" class="btn btn-sm" :disabled="!!pushingCode" title="写入通达信自定义板块，看盘/手工下单可直接调用">
                 {{ pushingCode === row.pool.code ? '推送中…' : '推送到通达信' }}
               </button>
@@ -351,6 +456,35 @@ onMounted(() => {
       </div>
       <div class="modal-actions">
         <button @click="showStocks = false" class="btn">关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 成分变更历史 Modal（pool_change_v1） -->
+  <div v-if="showChanges" class="modal-overlay modal-lg" @click.self="showChanges = false">
+    <div class="modal-content">
+      <h3>{{ changesPoolName }} 成分变更历史</h3>
+      <p class="hint" style="margin:4px 0 12px">实盘会话运行中每轮比对成分指纹，变更后下一轮自动按新成分判定信号（新增可买、剔除只拦新开仓，已持仓卖出不受影响）。</p>
+      <div class="modal-body">
+        <div class="card table-wrap" style="margin-bottom:12px">
+          <table>
+            <thead><tr><th>版本</th><th>时间</th><th>来源</th><th>新增</th><th>剔除</th><th>成分数</th></tr></thead>
+            <tbody>
+              <tr v-for="c in changeList" :key="c.id">
+                <td>v{{ c.version }}</td>
+                <td style="color:var(--ink-soft)">{{ c.changed_at }}</td>
+                <td style="color:var(--ink-soft)">{{ c.source || '-' }}</td>
+                <td :style="c.added?.length ? 'color:var(--red)' : 'color:var(--ink-soft)'">{{ c.added?.length ? c.added.join('、') : '-' }}</td>
+                <td :style="c.removed?.length ? 'color:var(--green)' : 'color:var(--ink-soft)'">{{ c.removed?.length ? c.removed.join('、') : '-' }}</td>
+                <td>{{ c.count_before }} → {{ c.count_after }}</td>
+              </tr>
+            </tbody>
+          </table>
+          <div v-if="changeList.length === 0" class="empty-state"><p>暂无变更记录</p></div>
+        </div>
+      </div>
+      <div class="modal-actions">
+        <button @click="showChanges = false" class="btn">关闭</button>
       </div>
     </div>
   </div>

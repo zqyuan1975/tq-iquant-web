@@ -1,0 +1,138 @@
+"""实盘运行中成分热更新（pool_change_v1）聚焦用例。
+
+覆盖：
+- digest 未变 → 零操作（不重查成分、不写事件）；
+- digest 变了 → 更新组合内存池 + 策略 ctx.stock_pool + bar_poller.add_codes + 落事件；
+- 剔除票：只从 stock_pool 移除（拦新开仓），不涉及持仓（卖出侧语义不变）；
+- 读库异常 → 保持上一轮内存池（fail-safe）。
+"""
+from types import SimpleNamespace
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from core.engine import live_engine as le
+from core.models import Base, StockPool, StockPoolStock
+from core.services.pool_change_service import compute_digest
+
+
+@pytest.fixture
+def db():
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    s = sessionmaker(bind=engine)()
+    yield s
+    s.close()
+
+
+def _mk_pool(db, code="P1", codes=("600000.SH",)):
+    p = StockPool(code=code, name=code, member_digest=compute_digest(codes))
+    db.add(p)
+    db.flush()
+    for c in codes:
+        db.add(StockPoolStock(pool_id=p.id, stock_code=c))
+    db.commit()
+    return p
+
+
+class _FakePoller:
+    def __init__(self):
+        self.added = []
+    def add_codes(self, codes):
+        self.added.extend(codes)
+
+
+def _engine(db, port_pool_ids, strategy_pool_ids, digests, poller,
+            portfolios, written=None):
+    """构造最小引擎替身：digest provider 可注入，避免真实 query 链。"""
+    eng = SimpleNamespace(
+        session_id=7,
+        _db_session_factory=lambda: db,
+        _pool_codes_by_portfolio={1: {"600000.SH"}},
+        _pool_digest_snapshot=(dict(digests) if digests is not None else None),
+        _bar_poller=poller,
+        ctx=SimpleNamespace(portfolios=portfolios),
+        _emit=(lambda event_type, payload: written.append((event_type, payload))) if written is not None else (lambda event_type, payload: None),
+        _port_pool_ids=port_pool_ids,
+        _strategy_pool_ids=strategy_pool_ids,
+    )
+    return eng
+
+
+def test_no_change_is_noop(db):
+    pool = _mk_pool(db, codes=("600000.SH",))
+    poller = _FakePoller()
+    strat_ctx = SimpleNamespace(strategy_id=11, stock_pool={"600000.SH"})
+    port = SimpleNamespace(portfolio_id=1, strategies=[strat_ctx])
+    eng = _engine(db, {1: pool.id}, {11: pool.id},
+                  {pool.id: compute_digest(["600000.SH"])}, poller, [port])
+    le.LiveEngine._refresh_pool_codes(eng)
+    assert poller.added == []
+    assert strat_ctx.stock_pool == {"600000.SH"}
+
+
+def test_digest_change_updates_pool_ctx_and_subscription(db):
+    old_codes = ("600000.SH",)
+    new_codes = ("600000.SH", "000001.SZ")
+    pool = _mk_pool(db, codes=new_codes)  # DB 已是新成分+新 digest
+    poller = _FakePoller()
+    strat_ctx = SimpleNamespace(strategy_id=11, stock_pool=set(old_codes))
+    port = SimpleNamespace(portfolio_id=1, strategies=[strat_ctx])
+    written = []
+    eng = _engine(
+        db, {1: pool.id}, {11: pool.id},
+        {pool.id: compute_digest(old_codes)}, poller, [port], written)
+    le.LiveEngine._refresh_pool_codes(eng)
+    assert strat_ctx.stock_pool == set(new_codes)
+    assert eng._pool_codes_by_portfolio[1] == set(new_codes)
+    assert "000001.SZ" in poller.added
+    assert any(ev == "risk" and p.get("rule") == "pool_change" for ev, p in written)
+    # 快照更新为最新 digest，下一轮不再触发
+    assert eng._pool_digest_snapshot[pool.id] == compute_digest(new_codes)
+
+
+def test_removed_stock_dropped_from_pool_not_from_positions(db):
+    """剔除票：从 stock_pool 移除（不再新开仓），持仓本身不受影响。"""
+    old_codes = ("600000.SH", "000001.SZ")
+    new_codes = ("600000.SH",)
+    pool = _mk_pool(db, codes=new_codes)
+    pos = SimpleNamespace(quantity=500)
+    strat_ctx = SimpleNamespace(
+        strategy_id=11, stock_pool=set(old_codes),
+        positions={"000001.SZ": pos})
+    port = SimpleNamespace(portfolio_id=1, strategies=[strat_ctx])
+    eng = _engine(db, {1: pool.id}, {11: pool.id},
+                  {pool.id: compute_digest(old_codes)}, _FakePoller(), [port])
+    le.LiveEngine._refresh_pool_codes(eng)
+    assert "000001.SZ" not in strat_ctx.stock_pool
+    assert strat_ctx.positions["000001.SZ"] is pos  # 持仓未被动
+
+
+def test_db_error_keeps_last_pool(db):
+    pool = _mk_pool(db, codes=("600000.SH",))
+    poller = _FakePoller()
+    strat_ctx = SimpleNamespace(strategy_id=11, stock_pool={"600000.SH"})
+    port = SimpleNamespace(portfolio_id=1, strategies=[strat_ctx])
+    eng = _engine(db, {1: pool.id}, {11: pool.id},
+                  {pool.id: compute_digest(["600000.SH"])}, poller, [port])
+    eng._db_session_factory = lambda: (_ for _ in ()).throw(RuntimeError("db down"))
+    le.LiveEngine._refresh_pool_codes(eng)
+    assert strat_ctx.stock_pool == {"600000.SH"}
+    assert poller.added == []
+
+
+def test_first_tick_establishes_baseline_without_false_change(db):
+    """首轮只建基线：启动时已有的成分不算变更，不误报、不 emit。"""
+    pool = _mk_pool(db, codes=("600000.SH",))
+    poller = _FakePoller()
+    strat_ctx = SimpleNamespace(strategy_id=11, stock_pool={"600000.SH"})
+    port = SimpleNamespace(portfolio_id=1, strategies=[strat_ctx])
+    written = []
+    eng = _engine(db, {1: pool.id}, {11: pool.id}, None, poller, [port], written)
+    le.LiveEngine._refresh_pool_codes(eng)
+    assert written == []
+    assert eng._pool_digest_snapshot[pool.id] == compute_digest(["600000.SH"])
+    assert strat_ctx.stock_pool == {"600000.SH"}

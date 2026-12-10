@@ -43,6 +43,7 @@ from core.engine.live.engine_watchdog import (
 )
 from core.services.backup_service import BackupScheduler
 from core.services.corporate_action_sync import CorporateActionSyncScheduler
+from core.services.pool_change_detect import PoolChangeDetectScheduler
 from core.services.board_auto_refresh import BoardAutoRefreshScheduler
 from core.services.baseline_auto_reset import BaselineAutoResetScheduler
 from core.services.incremental_backtest import IncrementalBacktestScheduler
@@ -244,6 +245,23 @@ async def lifespan(app: FastAPI):
         except Exception:  # noqa: BLE001 — 调度失败不得阻断交易主服务
             logger.exception("公司行为同步调度启动失败（主服务继续运行）")
             ca_sync_scheduler = None
+    # 股票池成分变更定时探测（daemon 线程，60s 轮询）：默认关闭，须在
+    # config.yaml 的 pool_change_detect.enabled=true 才动作。开启后交易日 16:30
+    # 只读探通达信池源头差异写 pending 告警（不落地，等用户确认）；指定星期
+    # 探指数池客观调样自动落地。enabled=false 时线程空转、零副作用。
+    pool_detect_scheduler = None
+    if os.environ.get("TQ_POOL_CHANGE_DETECT_DISABLED") == "1":
+        logger.info("股票池变更探测调度已禁用"
+                    "（TQ_POOL_CHANGE_DETECT_DISABLED=1）")
+    else:
+        try:
+            pool_detect_scheduler = PoolChangeDetectScheduler()
+            pool_detect_scheduler.start()
+            logger.info("股票池变更探测调度已挂载（默认关闭，"
+                        "pool_change_detect.enabled=true 才动作）")
+        except Exception:  # noqa: BLE001 — 调度失败不得阻断交易主服务
+            logger.exception("股票池变更探测调度启动失败（主服务继续运行）")
+            pool_detect_scheduler = None
     # 决策事件过期归档调度（daemon 线程，每小时）：把超过
     # live.decision_archive_days（默认 7 天）仍 open 的非高危事件标为 archived，
     # 只移出「未处理」计数，不删除；<=0 时调度自身空转（maybe_run 直接返回）。
@@ -361,6 +379,8 @@ async def lifespan(app: FastAPI):
         board_scheduler.stop()
     if ca_sync_scheduler is not None:
         ca_sync_scheduler.stop()
+    if pool_detect_scheduler is not None:
+        pool_detect_scheduler.stop()
     if archive_scheduler is not None:
         archive_scheduler.stop()
     if incr_scheduler is not None:

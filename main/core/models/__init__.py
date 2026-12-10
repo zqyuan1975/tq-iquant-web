@@ -1,5 +1,5 @@
 ﻿from .base import Base
-from .stock_pool import StockPool, StockPoolSnapshot
+from .stock_pool import StockPool, StockPoolSnapshot, PoolChangeLog, PoolChangeAlert
 from .stock_pool_stock import StockPoolStock
 from .stock_pool_membership import StockPoolMembership
 from .formula import Formula
@@ -90,6 +90,8 @@ __all__ = [
     "Base",
     "StockPool",
     "StockPoolSnapshot",
+    "PoolChangeLog",
+    "PoolChangeAlert",
     "StockPoolStock",
     "StockPoolMembership",
     "Formula",
