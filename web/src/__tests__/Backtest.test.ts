@@ -3641,3 +3641,38 @@ describe('Backtest.vue — P1-P4 风险收益诊断', () => {
     w.unmount()
   })
 })
+
+describe('Backtest.vue — 持续性检验基准名称兜底', () => {
+  it('payload 里 name 存成代码时，判定基准与超额收益表头都显示上证50', async () => {
+    ;(getBacktestDetail as any).mockResolvedValueOnce({
+      ...mockDetail,
+      persistence: {
+        status: 'completed',
+        computed_at: '2026-12-10T10:00:00',
+        skipped_benchmarks: [],
+        data: {
+          benchmarks: [
+            { code: '000016.SH', name: '000016.SH', is_main: true, available: true },
+            { code: '000300.SH', name: '沪深300', is_main: false, available: true },
+            { code: '000688.SH', name: '科创50', is_main: false, available: true },
+          ],
+          years: [],
+          verdict: { level: 'insufficient', reasons: ['样本不足'], signals: [], window_years: [], caveat: '' },
+          rolling: { dates: [], strat_6m: [], strat_12m: [], bench_12m: [] },
+        },
+      },
+    })
+    const w = mount(Backtest)
+    await flushPromises()
+    await w.findAll('button').find(b => b.text().includes('查看'))!.trigger('click')
+    await flushPromises()
+    const header = w.findAll('.ca-header').find(el => el.text().includes('持续性检验'))!
+    await header.trigger('click')
+    await flushPromises()
+    const text = w.text()
+    expect(text).toContain('上证50（000016.SH）')
+    expect(text).toContain('上证50')
+    expect(text).not.toContain('000016.SH（000016.SH）')
+    w.unmount()
+  })
+})

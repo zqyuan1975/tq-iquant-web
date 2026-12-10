@@ -2,6 +2,7 @@
 import { ref, reactive, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import * as echarts from 'echarts'
 import { useTdxGate } from '../composables/useTdxGate'
+import { BENCHMARKS } from '../utils/benchmarks'
 import {
   getBacktestRecords, getBacktestDetail, runBacktest, getPortfolios,
   deleteBacktestRecord, recomputeCrisisAlpha, recomputeMarketRegime,
@@ -2405,6 +2406,12 @@ const pBusy = computed(() => pRecomputing.value || (pRunning.value && !pRefreshG
 // 老 payload 可能没有 benchmarks 字段（该字段是后续版本才加入 payload 的），
 // 这里必须双重可选链，否则渲染期直接 TypeError 导致整块白屏。
 const pMainBench = computed(() => pData.value?.benchmarks?.find(b => b.is_main) ?? null)
+// 老 payload 的 name 可能存的是代码本身（如 000016.SH），前端按同一份基准字典兜底，
+// 避免「上证50」在判定基准下拉与超额收益表头显示成 000016.SH。
+function pBenchName(code: string, name?: string): string {
+  if (name && name !== code) return name
+  return BENCHMARKS.find(b => b.code === code)?.name || name || code
+}
 const pExcessNote = computed(() => {
   const d = pData.value
   const main = pMainBench.value
@@ -2430,7 +2437,7 @@ const pExcessNote = computed(() => {
   const benches = d.benchmarks ?? []
   const beat = benches.filter((b) => { const ex = b.available ? last.excess?.[b.code] : null; return ex != null && ex > 0 }).length
   const avail = benches.filter((b) => { const ex = b.available ? last.excess?.[b.code] : null; return ex != null }).length
-  return `主基准（${main.name}）为判定口径：判定窗口 ${winYears[0]}–${winYears[winYears.length - 1]}（${winYears.length} 个完整自然年）超额 ${pctSigned(eFirst)}（${first.year}）→ ${pctSigned(eNow)}（${last.year}），累计 ${(drop * 100).toFixed(2)}pp；最近完整自然年跑赢 ${beat}/${avail} 只可用宽基。以上仅为窗口与数值描述，归因结论统一以上方判定为准。`
+  return `主基准（${pBenchName(main.code, main.name)}）为判定口径：判定窗口 ${winYears[0]}–${winYears[winYears.length - 1]}（${winYears.length} 个完整自然年）超额 ${pctSigned(eFirst)}（${first.year}）→ ${pctSigned(eNow)}（${last.year}），累计 ${(drop * 100).toFixed(2)}pp；最近完整自然年跑赢 ${beat}/${avail} 只可用宽基。以上仅为窗口与数值描述，归因结论统一以上方判定为准。`
 })
 type PSignal = {
   key: string
@@ -7807,7 +7814,7 @@ watch(theme, () => {
                 判定基准
                 <select class="field-select" v-model="pBenchSel" :disabled="pBusy" @change="recomputePersistence">
                   <option v-for="b in pBenchOptions" :key="b.code" :value="b.code">
-                    {{ b.name }}（{{ b.code }}）
+                    {{ pBenchName(b.code, b.name) }}（{{ b.code }}）
                   </option>
                 </select>
               </label>
@@ -7861,7 +7868,7 @@ watch(theme, () => {
               <thead><tr>
                 <th>年份</th>
                 <th v-for="b in (pData.benchmarks ?? [])" :key="b.code">
-                  <span :class="b.is_main ? 'p-main-label' : ''">{{ b.name }}</span><span v-if="b.is_main" class="badge badge-blue" style="margin-left:4px">主</span>
+                  <span :class="b.is_main ? 'p-main-label' : ''">{{ pBenchName(b.code, b.name) }}</span><span v-if="b.is_main" class="badge badge-blue" style="margin-left:4px">主</span>
                   <span v-if="!b.available" class="badge badge-gray" style="margin-left:4px">无数据</span>
                 </th>
               </tr></thead>

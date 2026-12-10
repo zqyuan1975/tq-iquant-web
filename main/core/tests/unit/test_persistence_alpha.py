@@ -1,6 +1,7 @@
 import datetime
 from decimal import Decimal
 from core.engine.persistence_alpha import compute_persistence, decide_verdict
+from core.services.backtest_service import _crisis_benchmark_name
 
 
 def _mk_year(year, factors, base=Decimal("1.0")):
@@ -281,3 +282,30 @@ def test_annual_metrics_include_previous_year_end_anchor():
     assert y["calmar"] == 2.1
     assert y["excess"]["000300.SH"] == 0.21
     assert y["anchor_date"] == "2024-12-31"
+
+
+def test_sse50_name_as_main_benchmark():
+    """上证50 000016.SH 不在宽基对比集，作为组合主基准仍要显示中文名（截图两处之一）。"""
+    nav = dict(_mk_year(2024, [1.0025] * 240))
+    closes = {"000016.SH": _mk_closes(2024, 0.3)}
+    out = compute_persistence(nav, [], closes, "000016.SH", "上证50")
+    bench = out["benchmarks"][0]
+    assert bench["code"] == "000016.SH"
+    assert bench["name"] == "上证50"
+
+
+def test_sse50_name_as_compare_benchmark():
+    """上证50 作为对比列（非主基准）也不能回退成代码（截图另一处）。"""
+    nav = dict(_mk_year(2024, [1.0025] * 240))
+    closes = {"000300.SH": _mk_closes(2024, 0.3), "000016.SH": _mk_closes(2024, 0.2)}
+    out = compute_persistence(nav, [], closes, "000300.SH", "沪深300")
+    names = {b["code"]: b["name"] for b in out["benchmarks"]}
+    assert names["000016.SH"] == "上证50"
+    assert names["000300.SH"] == "沪深300"
+
+
+def test_crisis_benchmark_name_maps_sse50_not_sz():
+    """名称映射必须按完整代码匹配，不能把 000016.SH 误配到 000016.SZ（深康佳A）。"""
+    assert _crisis_benchmark_name("000016.SH") == "上证50"
+    assert _crisis_benchmark_name("000016.SZ") == "000016.SZ"
+    assert _crisis_benchmark_name("000001.SH") == "上证指数"

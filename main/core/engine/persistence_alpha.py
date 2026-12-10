@@ -11,7 +11,7 @@ import math
 from decimal import Decimal
 from typing import Dict, List, Optional, Tuple
 
-from core.engine.crisis_alpha import CRISIS_BENCHMARKS
+from core.engine.crisis_alpha import BENCHMARK_EXTRA_NAMES, CRISIS_BENCHMARKS
 
 FULL_YEAR_MIN_DAYS = 200          # 样本量门槛；是否完整自然年由起止日期另行判断
 ROLLING_6M_DAYS = 183
@@ -210,7 +210,9 @@ def _bench_name(code: str, main_name: str, main_code: str) -> str:
     for spec in CRISIS_BENCHMARKS:
         if spec["code"] == code:
             return spec["name"]
-    return code
+    # 组合主基准可能是宽基对比集之外的指数（如上证50 000016.SH），
+    # 这里与 _crisis_benchmark_name 同源补全显示名，避免表头回退成代码。
+    return BENCHMARK_EXTRA_NAMES.get(code, code)
 
 
 def _signal(key: str, label: str, detail: str, status: str, word: str) -> dict:

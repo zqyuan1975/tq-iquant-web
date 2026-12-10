@@ -2235,10 +2235,8 @@ def recompute_persistence(
         if benchmark_code not in allowed:
             raise ValueError(f"判定基准 {benchmark_code} 不受支持，可选：{'、'.join(sorted(allowed))}")
         if benchmark_code != resolution["benchmark_code"]:
-            benchmark_name = next(
-                (spec["name"] for spec in CRISIS_BENCHMARKS if spec["code"] == benchmark_code),
-                benchmark_code,
-            )
+            # 与解析主基准同源：宽基集之外的组合基准（如上证50 000016.SH）也要有中文名
+            benchmark_name = _crisis_benchmark_name(benchmark_code)
         else:
             benchmark_name = resolution["benchmark_name"]
     else:

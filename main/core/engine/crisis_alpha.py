@@ -40,6 +40,7 @@ CRISIS_BENCHMARKS = (
 # 不进入 CRISIS_BENCHMARKS —— 宽基对比集保持 6 只不变（regime/persistence 等口径不受影响）。
 BENCHMARK_EXTRA_NAMES = {
     "000001.SH": "上证指数",
+    "000016.SH": "上证50",   # 组合可设为主基准；与深康佳A 000016.SZ 仅差后缀，勿写成 .SZ
     "399001.SZ": "深证成指",
 }
 
