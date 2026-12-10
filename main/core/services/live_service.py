@@ -5015,6 +5015,13 @@ def record_out_of_pool_decision(
             .first()
         )
         if exists is None:
+            # 必须在 add 之前记 diff：record_change 从当前成分表取旧集合，
+            # 先 add 会被 autoflush 算进「旧集合」而丢失 added 明细。
+            from core.services.pool_change_service import record_change
+            current = [r[0] for r in db.query(StockPoolStock.stock_code)
+                       .filter(StockPoolStock.pool_id == pool_id).all()]
+            record_change(db, pool_id, sorted(set(current) | {code}),
+                          source="manual_include")
             db.add(StockPoolStock(pool_id=pool_id, stock_code=code))
         if bool(getattr(ps, "pool_pit_enabled", False)):
             open_row = (

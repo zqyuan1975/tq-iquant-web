@@ -5,9 +5,10 @@ import {
   getStockPools, getFormulas,
   getStrategies, createStrategy, updateStrategy, deleteStrategy,
   type PortfolioRequest, type StrategyRequest, type StrategyDetail,
-  type PortfolioItem, type StockPoolItem, type FormulaItem,
+  type PortfolioItem, type StockPoolItem, type FormulaItem, type PoolSelectOption,
 } from '../api'
 import PageHeader from '../components/PageHeader.vue'
+import PoolSelect from '../components/PoolSelect.vue'
 import FieldLabel from '../components/FieldLabel.vue'
 import ParameterGuide from '../components/ParameterGuide.vue'
 import { BENCHMARKS, DEFAULT_BENCHMARK } from '../utils/benchmarks'
@@ -171,7 +172,7 @@ interface FieldMeta {
 const PORTFOLIO_GROUPS: { title: string; hint?: string; fields: FieldMeta[] }[] = [
   { title: '基本信息', fields: [
     { key: 'name', label: '名称', span: 2, type: 'text', placeholder: '例如：稳健组合' },
-    { key: 'stock_pool_id', label: '股票池', span: 1, type: 'select', options: 'pools' },
+    { key: 'stock_pool_id', label: '股票池', span: 1, type: 'pool-select', options: 'pools' },
     { key: 'benchmark_index', label: '基准指数', span: 2, type: 'select', options: 'benchmarks', hint: '用于回测超额与 crisis alpha 对比，同时作为市场多空门控判别基准；默认上证指数（000001.SH），通达信可自动下载日线' },
     { key: 'initial_capital', label: '初始资金（元）', span: 1, type: 'number' },
     { key: 'priority', label: '下单优先级', span: 1, type: 'number', placeholder: '0', hint: '同一 bar 多组合并发时数值越大越先分配资金并下单；0=默认顺序' },
@@ -242,7 +243,7 @@ const STRATEGY_GROUPS: { title: string; hint?: string; fields: FieldMeta[] }[] =
     { key: 'period', label: '周期', span: 1, type: 'select', options: 'periods' },
     { key: 'role', label: '角色', span: 1, type: 'select', options: 'roles' },
     { key: 'master_strategy_id', label: '主策略', span: 1, type: 'select', options: 'masters', showIf: 'slave' },
-    { key: 'stock_pool_id', label: '股票池', span: 1, type: 'select', options: 'strategyPools' },
+    { key: 'stock_pool_id', label: '股票池', span: 1, type: 'pool-select', options: 'strategyPools' },
     { key: 'slave_exit_mode', label: '卖出模式', span: 1, type: 'select', options: 'slaveExitModes', showIf: 'slave' },
   ]},
   { title: '资金参数', fields: [
@@ -890,14 +891,35 @@ function fieldVisible(
   return form[fld.showIf.key] === fld.showIf.equals
 }
 
+// 股票池选择器行数据：来源/版本标记由后端字段给出，老接口无字段时按 code 兜底
+function poolOptions(): PoolSelectOption[] {
+  return stockPools.value.map(p => ({
+    value: p.id,
+    label: p.name,
+    code: p.code,
+    stockCount: p.stock_count || 0,
+    memberVersion: p.member_version || 0,
+    origin: p.origin || (p.source === 'tq_index' ? 'index'
+      : p.code.startsWith('SEL_') ? 'internal'
+        : /^\d{6}$/.test(p.code) ? 'index' : 'tdx'),
+    isVersion: p.code.startsWith('SEL_') && /_\d{8}$/.test(p.code),
+  }))
+}
+
+// pool-select 专用选项源（保证类型与组件 props 一致）
+function poolSelectOptions(src: string | undefined): PoolSelectOption[] {
+  if (src === 'strategyPools') return [{ value: null, label: '继承组合级' }, ...poolOptions()]
+  return poolOptions()
+}
+
 // 下拉选项源
 function optionsOf(src: string | undefined, pid?: number) {
   if (!src) return []
   if (src === 'benchmarks') return BENCHMARK_OPTIONS.map(b => ({ value: b.code, label: `${b.name}（${b.code}）` }))
-  if (src === 'pools') return stockPools.value.map(p => ({ value: p.id, label: `${p.name}（${p.code}）` }))
+  if (src === 'pools') return poolOptions()
   if (src === 'strategyPools') return [
     { value: null, label: '继承组合级' },
-    ...stockPools.value.map(p => ({ value: p.id, label: `${p.name}（${p.code}）` })),
+    ...poolOptions(),
   ]
   if (src === 'sessions') return TRADING_SESSIONS.map(t => ({ value: t.value, label: `${t.label}（${t.value}）` }))
   if (src === 'formulas') return formulas.value.map(f => ({ value: f.id, label: f.name }))
@@ -1057,6 +1079,8 @@ onMounted(loadPortfolios)
                   :placeholder="fld.placeholder"
                   @input="clearPortfolioFieldError(fld.key)"
                 />
+                <PoolSelect v-else-if="fld.type === 'pool-select'" :field="fld.key"
+                            :options="poolSelectOptions(fld.options)" v-model="portfolioForm[fld.key]" />
                 <select v-else class="field-select" :data-field="fld.key" v-model="portfolioForm[fld.key]">
                   <option v-for="o in optionsOf(fld.options)" :key="o.value ?? 'null'" :value="o.value">{{ o.label }}</option>
                 </select>
@@ -1268,6 +1292,9 @@ onMounted(loadPortfolios)
                   v-model="strategyForm[fld.key]"
                   :placeholder="fld.placeholder"
                 />
+                <PoolSelect v-else-if="fld.type === 'pool-select'" :field="fld.key"
+                            :options="poolSelectOptions(fld.options)"
+                            v-model="strategyForm[fld.key]" />
                 <select v-else class="field-select" :data-field="fld.key" v-model="strategyForm[fld.key]">
                   <option v-for="o in optionsOf(fld.options, strategyPortfolioId!)" :key="o.value ?? 'null'" :value="o.value">{{ o.label }}</option>
                 </select>

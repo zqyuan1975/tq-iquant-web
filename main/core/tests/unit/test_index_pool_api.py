@@ -188,3 +188,34 @@ def test_detect_run_route_uses_probe(client, db):
         assert resp.status_code == 200
         assert resp.json()["data"]["alerts"] == 1
         assert m.called
+
+
+def test_sync_pool_lock_timeout_message_differs_from_offline(client, db):
+    """锁超时必须提示「通道被占用」，不能误译成「通达信不在线」。"""
+    import core.api.stock_pools as api
+    from core.tq.utils import TDXLockTimeout, TDXConnectionError
+    req = {"code": "TQCS"}
+    # 锁超时 → 503 + 占用文案
+    with patch.object(api, "_svc_sync_pool", side_effect=TDXLockTimeout("等待通达信锁超时（30.0s）")):
+        r = client.post("/api/stock-pools/sync", json=req)
+        assert r.status_code == 200
+        body = r.json()
+        assert body["code"] == 503
+        assert "占用" in body["message"]
+        assert "未启动" not in body["message"]
+    # 真连接失败 → 500 + 不在线文案
+    with patch.object(api, "_svc_sync_pool", side_effect=TDXConnectionError("连接失败")):
+        r = client.post("/api/stock-pools/sync", json=req)
+        body = r.json()
+        assert body["code"] == 500
+        assert "未启动或连接失败" in body["message"]
+
+
+def test_tdx_pools_list_lock_timeout_message(client, db):
+    """列表接口同样区分锁超时。"""
+    import core.api.stock_pools as api
+    from core.tq.utils import TDXLockTimeout
+    with patch.object(api, "_svc_list_tdx_pools", side_effect=TDXLockTimeout("超时")):
+        body = client.get("/api/stock-pools/tdx").json()
+        assert body["code"] == 503
+        assert "占用" in body["message"]

@@ -43,12 +43,25 @@ def _norm_day(value):
 def serialize_pool(db: Session, p: StockPool) -> dict:
     """本地 StockPool → dict，含 stock_count（显式二次查询，模型无 relationship）。"""
     count = db.query(StockPoolStock).filter(StockPoolStock.pool_id == p.id).count()
+    source = getattr(p, "source", None)
+    # origin 供前端分组展示：指数池 / 条件选股内部池(SEL_) / 通达信用户板块。
+    # 与 list_tdx_pools 的 origin 口径一致（那边 SEL_ 固定为 internal）。
+    if source == "tq_index":
+        origin = "index"
+    elif str(p.code or "").startswith("SEL_"):
+        origin = "internal"
+    else:
+        origin = "tdx"
     return {
         "id": p.id,
         "code": p.code,
         "name": p.name,
         "synced_at": p.synced_at,
         "stock_count": count,
+        # 来源分组（pool-select 选择器用；老前端忽略新字段即可）
+        "source": source,
+        "origin": origin,
+        "index_code": getattr(p, "index_code", None),
         # 成分变更检测（pool_change_v1）：供前端展示池版本/最近变更
         "member_version": int(getattr(p, "member_version", 0) or 0),
         "member_digest": getattr(p, "member_digest", None),

@@ -6,6 +6,7 @@
 - 剔除票：只从 stock_pool 移除（拦新开仓），不涉及持仓（卖出侧语义不变）；
 - 读库异常 → 保持上一轮内存池（fail-safe）。
 """
+from datetime import date
 from types import SimpleNamespace
 
 import pytest
@@ -14,7 +15,8 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from core.engine import live_engine as le
-from core.models import Base, StockPool, StockPoolStock
+from core.engine.pool_timeline import build_pool_timeline
+from core.models import Base, StockPool, StockPoolMembership, StockPoolStock
 from core.services.pool_change_service import compute_digest
 
 
@@ -109,6 +111,72 @@ def test_removed_stock_dropped_from_pool_not_from_positions(db):
     le.LiveEngine._refresh_pool_codes(eng)
     assert "000001.SZ" not in strat_ctx.stock_pool
     assert strat_ctx.positions["000001.SZ"] is pos  # 持仓未被动
+
+
+def test_pit_timeline_rebuilt_and_history_union_kept_for_attribution(db):
+    """PIT 组合热更新：新区间放行新票；历史成分仍归本组合但不可买入。"""
+    old_codes = ("600000.SH",)
+    new_codes = ("600000.SH", "000001.SZ")
+    pool = _mk_pool(db, codes=new_codes)  # DB 已是新成分+新 digest
+    today = date(2026, 12, 10)
+    db.add(StockPoolMembership(pool_id=pool.id, stock_code="600000.SH",
+                               effective_from=date(2026, 1, 1), source="sync"))
+    db.add(StockPoolMembership(pool_id=pool.id, stock_code="000001.SZ",
+                               effective_from=today, source="index_sync"))
+    # 历史区间已关闭：只用于归属/订阅，不得进入 ctx.stock_pool
+    db.add(StockPoolMembership(pool_id=pool.id, stock_code="300001.SZ",
+                               effective_from=date(2025, 1, 1),
+                               effective_to=date(2026, 6, 1), source="sync"))
+    db.commit()
+    old_timeline = build_pool_timeline([{
+        "stock_code": "600000.SH", "effective_from": date(2026, 1, 1),
+        "effective_to": None,
+    }])
+    assert not old_timeline.contains("000001.SZ", today)
+
+    poller = _FakePoller()
+    strat_ctx = SimpleNamespace(strategy_id=11, stock_pool=set(old_codes))
+    port = SimpleNamespace(portfolio_id=1, strategies=[strat_ctx],
+                           pool_pit_enabled=True, pool_timeline=old_timeline)
+    eng = _engine(db, {1: pool.id}, {11: pool.id},
+                  {pool.id: compute_digest(old_codes)}, poller, [port])
+    le.LiveEngine._refresh_pool_codes(eng)
+
+    assert port.pool_timeline is not old_timeline
+    assert port.pool_timeline.contains("000001.SZ", today)
+    assert port.pool_timeline.contains("600000.SH", today)
+    # 归属口径保留历史并集，信号口径只有当前成分
+    assert eng._pool_codes_by_portfolio[1] == set(new_codes) | {"300001.SZ"}
+    assert strat_ctx.stock_pool == set(new_codes)
+    assert "300001.SZ" not in strat_ctx.stock_pool
+    assert "000001.SZ" in poller.added and "300001.SZ" in poller.added
+
+
+def test_pit_timeline_failure_keeps_last_timeline(db, monkeypatch):
+    """重建失败沿用旧时间线，不影响本轮池判定。"""
+    old_codes = ("600000.SH",)
+    new_codes = ("600000.SH", "000001.SZ")
+    pool = _mk_pool(db, codes=new_codes)
+    db.commit()
+    old_timeline = build_pool_timeline([{
+        "stock_code": "600000.SH", "effective_from": date(2026, 1, 1),
+        "effective_to": None,
+    }])
+
+    import core.engine.pool_timeline as pt
+
+    def _boom(_rows):
+        raise RuntimeError("membership db broken")
+
+    monkeypatch.setattr(pt, "build_pool_timeline", _boom)
+    strat_ctx = SimpleNamespace(strategy_id=11, stock_pool=set(old_codes))
+    port = SimpleNamespace(portfolio_id=1, strategies=[strat_ctx],
+                           pool_pit_enabled=True, pool_timeline=old_timeline)
+    eng = _engine(db, {1: pool.id}, {11: pool.id},
+                  {pool.id: compute_digest(old_codes)}, _FakePoller(), [port])
+    le.LiveEngine._refresh_pool_codes(eng)
+    assert port.pool_timeline is old_timeline
+    assert strat_ctx.stock_pool == set(new_codes)
 
 
 def test_db_error_keeps_last_pool(db):

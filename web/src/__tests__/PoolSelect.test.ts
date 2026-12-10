@@ -1,0 +1,99 @@
+import { describe, it, expect, beforeEach } from 'vitest'
+import { mount } from '@vue/test-utils'
+import PoolSelect from '../components/PoolSelect.vue'
+import type { PoolSelectOption } from '../api'
+
+const options: PoolSelectOption[] = [
+  { value: 1, label: 'tq自选', code: 'TQCS', stockCount: 12, origin: 'tdx' },
+  { value: 2, label: '沪深300成分股', code: '000300', stockCount: 300, origin: 'index', memberVersion: 1 },
+  { value: 3, label: '成长选股序列', code: 'SEL_GROWTH', stockCount: 35, origin: 'internal' },
+  { value: 4, label: '成长选股 2026-11-13', code: 'SEL_GROWTH_20261113', stockCount: 30, origin: 'internal' },
+]
+
+function mountSelect(opts = options, modelValue: number | null = null) {
+  return mount(PoolSelect, { props: { options: opts, modelValue, field: 'stock_pool_id' } })
+}
+
+describe('PoolSelect.vue — 可搜索分组股票池选择器', () => {
+  beforeEach(() => localStorage.clear())
+
+  it('收起时只显示当前选中项，不铺开全部池', () => {
+    const w = mountSelect()
+    expect(w.find('[data-test="pool-select"]').exists()).toBe(true)
+    expect(w.text()).toContain('请选择股票池')
+    expect(w.findAll('[data-test="pool-option"]').length).toBe(0)
+  })
+
+  it('点开后按来源分组：指数 / 通达信 / 选股序列；历史版本默认折叠', async () => {
+    const w = mountSelect()
+    await w.find('.pool-select-trigger').trigger('click')
+    const text = w.text()
+    expect(text).toContain('指数成分池')
+    expect(text).toContain('通达信用户板块')
+    expect(text).toContain('条件选股 · 序列池')
+    expect(text).toContain('条件选股 · 历史版本')
+    expect(w.find('[data-test="pool-option"][data-value="3"]').exists()).toBe(true)
+    expect(w.find('[data-test="pool-option"][data-value="4"]').exists()).toBe(false)
+    expect(w.text()).toContain('300 只')
+    expect(w.text()).toContain('v1')
+  })
+
+  it('点展开后显示历史版本；收起后隐藏', async () => {
+    const w = mountSelect()
+    await w.find('.pool-select-trigger').trigger('click')
+    const toggle = w.find('[data-test="pool-history-toggle"]')
+    await toggle.trigger('click')
+    expect(w.find('[data-test="pool-option"][data-value="4"]').exists()).toBe(true)
+    await toggle.trigger('click')
+    expect(w.find('[data-test="pool-option"][data-value="4"]').exists()).toBe(false)
+  })
+
+  it('搜索名称或代码即时过滤，并自动展开历史版本', async () => {
+    const w = mountSelect()
+    await w.find('.pool-select-trigger').trigger('click')
+    await w.find('[data-test="pool-search"]').setValue('SEL_GROWTH')
+    const shown = w.findAll('[data-test="pool-option"]')
+    expect(shown.length).toBe(2)
+    expect(shown.map(o => o.attributes('data-value'))).toEqual(['3', '4'])
+    expect(w.text()).not.toContain('通达信用户板块')
+  })
+
+  it('选中后回传值并写入最近使用，再次打开置顶', async () => {
+    const w = mountSelect()
+    await w.find('.pool-select-trigger').trigger('click')
+    await w.find('[data-test="pool-option"][data-value="1"]').trigger('click')
+    expect(w.emitted('update:modelValue')?.[0]).toEqual([1])
+    expect(localStorage.getItem('iquant.pool-select.recent')).toContain('1')
+
+    const again = mountSelect()
+    await again.find('.pool-select-trigger').trigger('click')
+    const firstGroup = again.text().indexOf('最近使用')
+    const indexGroup = again.text().indexOf('指数成分池')
+    expect(firstGroup).toBeGreaterThan(-1)
+    expect(firstGroup).toBeLessThan(indexGroup)
+  })
+
+  it('后端未返回 origin 时按代码兜底：6 位数字归指数池', async () => {
+    const w = mountSelect([{ value: 1, label: '沪深300成分股', code: '000300' }])
+    await w.find('.pool-select-trigger').trigger('click')
+    expect(w.text()).toContain('指数成分池')
+    expect(w.text()).not.toContain('通达信用户板块')
+  })
+
+  it('弹层宽度不受窄字段列限制，名称完整展示', async () => {
+    const w = mountSelect()
+    await w.find('.pool-select-trigger').trigger('click')
+    const style = w.find('.pool-select-pop').attributes('style') || ''
+    expect(style).toMatch(/\d{3}px/)
+    expect(parseInt(style.match(/(\d+)px/)![1], 10)).toBeGreaterThan(300)
+    expect(w.text()).toContain('沪深300成分股')
+  })
+
+  it('子策略层包含「继承组合级」空值选项', async () => {
+    const w = mountSelect([{ value: null, label: '继承组合级' }, ...options])
+    await w.find('.pool-select-trigger').trigger('click')
+    expect(w.find('[data-test="pool-option"][data-value="null"]').exists()).toBe(true)
+    await w.find('[data-test="pool-option"][data-value="null"]').trigger('click')
+    expect(w.emitted('update:modelValue')?.[0]).toEqual([null])
+  })
+})

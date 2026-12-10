@@ -19,8 +19,8 @@ from sqlalchemy.pool import StaticPool
 
 from core.models import (
     Base, LiveCashFlow, LiveOutOfPoolDecision, LiveReconciliationDiff,
-    LiveSession, LiveSessionPortfolio, LiveTrade, PortfolioStrategy,
-    StockPool, StockPoolMembership, StockPoolStock, Strategy,
+    LiveSession, LiveSessionPortfolio, LiveTrade, PoolChangeLog,
+    PortfolioStrategy, StockPool, StockPoolMembership, StockPoolStock, Strategy,
 )
 from core.services import live_service
 from core.engine.live_engine import LiveEngine
@@ -299,6 +299,10 @@ def test_out_of_pool_include_adds_pool_member_and_pit_range():
         ms = db.query(StockPoolMembership).filter_by(
             pool_id=1, stock_code=STOCK).one()
         assert ms.effective_to is None and ms.source == "manual"
+        # 纳入也记成分变更：版本升级 + added 明细可追溯
+        change = db.query(PoolChangeLog).filter_by(pool_id=1).one()
+        assert change.source == "manual_include" and change.added == [STOCK]
+        assert db.get(StockPool, 1).member_version == 1
 
         again, err2 = live_service.record_out_of_pool_decision(
             db, 1, STOCK, "include", portfolio_id=1)
@@ -306,6 +310,7 @@ def test_out_of_pool_include_adds_pool_member_and_pit_range():
         assert db.query(LiveOutOfPoolDecision).count() == 1
         assert db.query(StockPoolStock).count() == 1
         assert db.query(StockPoolMembership).count() == 1
+        assert db.query(PoolChangeLog).count() == 1  # 重复纳入零写入
     finally:
         db.close()
 

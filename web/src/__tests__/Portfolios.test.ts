@@ -68,6 +68,17 @@ beforeEach(() => {
   ;(getStrategies as any).mockResolvedValue(mockStrategies)
 })
 
+// 新股票池选择器：点触发器 → 点目标选项（替代旧 select.setValue）
+async function selectPool(w: any, value = 1) {
+  const trigger = w.find('[data-field="stock_pool_id"]')
+  if (!trigger.exists()) throw new Error('pool trigger not found')
+  await trigger.trigger('click')
+  const options = w.findAll(`[data-test="pool-option"][data-value="${value}"]`)
+  const option = options[options.length - 1]
+  if (!option) throw new Error(`pool option ${value} not found`)
+  await option.trigger('click')
+}
+
 describe('Portfolios.vue — 组合列表（树状）', () => {
   it('挂载后渲染组合列表，显名称/子策略数/状态', async () => {
     const w = mount(Portfolios)
@@ -130,8 +141,9 @@ describe('Portfolios.vue — 组合列表（树状）', () => {
     await w.find('button.btn-primary').trigger('click')  // +新建组合
     expect(w.find('.modal-overlay').exists()).toBe(true)
     expect(w.text()).toContain('新建组合')
-    const poolSelect = w.findAll('select').find(s => s.html().includes('tq自选'))
-    expect(poolSelect).toBeTruthy()
+    expect(w.find('[data-field="stock_pool_id"]').exists()).toBe(true)
+    // 股票池改用可搜索选择器，不再把全部池平铺进原生 select
+    expect(w.findAll('select').some(s => s.html().includes('tq自选'))).toBe(false)
     expect(w.text()).not.toContain('添加子策略')
     expect(w.findAll('.strategy-card').length).toBe(0)
   })
@@ -174,7 +186,7 @@ describe('Portfolios.vue — 组合列表（树状）', () => {
     expect(Number((transferInput.element as HTMLInputElement).value)).toBeCloseTo(0.001, 6)
 
     await w.find('input[data-field="name"]').setValue('ROUND_TRIP')
-    await w.find('select[data-field="stock_pool_id"]').setValue('1')
+    await selectPool(w, 1)
     await w.find('.modal-actions button.btn-primary').trigger('click')
     await flushPromises()
 
@@ -202,7 +214,7 @@ describe('Portfolios.vue — 组合列表（树状）', () => {
     await w.find('button.btn-primary').trigger('click')
 
     await w.find('input[data-field="name"]').setValue('NEW_PS')
-    await w.find('select[data-field="stock_pool_id"]').setValue('1')
+    await selectPool(w, 1)
     await w.find('.modal-actions button.btn-primary').trigger('click')
     await flushPromises()
 
@@ -222,7 +234,7 @@ describe('Portfolios.vue — 组合列表（树状）', () => {
     await w.find('button.btn-primary').trigger('click')
 
     await w.find('input[data-field="name"]').setValue('NEW_PS')
-    await w.find('select[data-field="stock_pool_id"]').setValue('1')
+    await selectPool(w, 1)
     await w.find('input[data-field="adaptive_slippage_enabled"]').setValue(true)
     await w.find('input[data-field="slippage_impact_coef"]').setValue('25')
     await w.find('.modal-actions button.btn-primary').trigger('click')
@@ -269,7 +281,7 @@ describe('Portfolios.vue — 组合列表（树状）', () => {
     await flushPromises()
     await w.find('button.btn-primary').trigger('click')  // 新建组合
     await w.find('input[data-field="name"]').setValue('X')
-    await w.find('select[data-field="stock_pool_id"]').setValue('1')
+    await selectPool(w, 1)
     await w.find('.modal-actions button.btn-primary').trigger('click')  // 确定
     await flushPromises()
 
@@ -524,7 +536,7 @@ describe('Portfolios.vue — 执行真实感与策略增强', () => {
     await w.find('input[data-field="volume_limit_enabled"]').setValue(true)
     await flushPromises()
     await w.find('input[data-field="name"]').setValue('NEW_PS')
-    await w.find('select[data-field="stock_pool_id"]').setValue('1')
+    await selectPool(w, 1)
     await w.find('.modal-actions button.btn-primary').trigger('click')
     await flushPromises()
 
@@ -567,7 +579,7 @@ describe('Portfolios.vue — 执行真实感与策略增强', () => {
     expect(eqRow.style.display).not.toBe('none')
 
     await w.find('input[data-field="name"]').setValue('NEW_PS')
-    await w.find('select[data-field="stock_pool_id"]').setValue('1')
+    await selectPool(w, 1)
     await w.find('input[data-field="cash_enhance_equity_threshold"]').setValue('2000000')
     await w.find('input[data-field="cash_enhance_position_ratio_threshold"]').setValue('30')
     await w.find('.modal-actions button.btn-primary').trigger('click')
@@ -661,7 +673,7 @@ describe('Portfolios.vue — 门控条件输入留空归一为 null（不再 422
     await w.find('input[data-field="cash_enhance_enabled"]').setValue(true)
     await flushPromises()
     await w.find('input[data-field="name"]').setValue('CASH_BLANK')
-    await w.find('select[data-field="stock_pool_id"]').setValue('1')
+    await selectPool(w, 1)
     await w.find('.modal-actions button.btn-primary').trigger('click')
     await flushPromises()
 
@@ -678,7 +690,7 @@ describe('Portfolios.vue — 门控条件输入留空归一为 null（不再 422
     await flushPromises()
     await w.find('button.btn-primary').trigger('click')
     await w.find('input[data-field="name"]').setValue('CAP_BLANK')
-    await w.find('select[data-field="stock_pool_id"]').setValue('1')
+    await selectPool(w, 1)
     await w.find('.modal-actions button.btn-primary').trigger('click')
     await flushPromises()
 
@@ -691,7 +703,7 @@ describe('Portfolios.vue — 门控条件输入留空归一为 null（不再 422
     await flushPromises()
     await w.find('button.btn-primary').trigger('click')
     await w.find('input[data-field="name"]').setValue('CAP_MODE')
-    await w.find('select[data-field="stock_pool_id"]').setValue('1')
+    await selectPool(w, 1)
 
     const sel = w.find('select[data-field="equity_cap_mode"]')
     expect((sel.element as HTMLSelectElement).value).toBe('cap')
@@ -713,7 +725,7 @@ describe('Portfolios.vue — 门控条件输入留空归一为 null（不再 422
     await flushPromises()
     await w.find('button.btn-primary').trigger('click')
     await w.find('input[data-field="name"]').setValue('LC')
-    await w.find('select[data-field="stock_pool_id"]').setValue('1')
+    await selectPool(w, 1)
     // 该字段在成交量约束开启时才显示
     await w.find('input[data-field="volume_limit_enabled"]').setValue(true)
     await flushPromises()
@@ -736,7 +748,7 @@ describe('Portfolios.vue — 门控条件输入留空归一为 null（不再 422
     await flushPromises()
     await w.find('button.btn-primary').trigger('click')
     await w.find('input[data-field="name"]').setValue('SC')
-    await w.find('select[data-field="stock_pool_id"]').setValue('1')
+    await selectPool(w, 1)
     await w.find('input[data-field="adaptive_slippage_enabled"]').setValue(true)
     await flushPromises()
 
@@ -1250,7 +1262,7 @@ describe('Portfolios.vue — 单票上限 / 现金下限（仅实盘，默认不
     expect(w.text()).toContain('仅实盘生效，回测不读')
 
     await w.find('input[data-field="name"]').setValue('PS_NOLIMIT')
-    await w.find('select[data-field="stock_pool_id"]').setValue('1')
+    await selectPool(w, 1)
     await w.find('.modal-actions button.btn-primary').trigger('click')
     await flushPromises()
 
@@ -1267,7 +1279,7 @@ describe('Portfolios.vue — 单票上限 / 现金下限（仅实盘，默认不
     await w.find('button.btn-primary').trigger('click')
 
     await w.find('input[data-field="name"]').setValue('PS_LIMIT')
-    await w.find('select[data-field="stock_pool_id"]').setValue('1')
+    await selectPool(w, 1)
     await w.find('input[data-field="max_single_position_pct"]').setValue('30')
     await w.find('input[data-field="min_cash_reserve_pct"]').setValue('0')
     await w.find('.modal-actions button.btn-primary').trigger('click')
@@ -1287,7 +1299,7 @@ describe('Portfolios.vue — 单票上限 / 现金下限（仅实盘，默认不
     await w.find('button.btn-primary').trigger('click')
 
     await w.find('input[data-field="name"]').setValue('PS_BAD')
-    await w.find('select[data-field="stock_pool_id"]').setValue('1')
+    await selectPool(w, 1)
     await w.find('input[data-field="max_single_position_pct"]').setValue('101')
     await w.find('input[data-field="min_cash_reserve_pct"]').setValue('-1')
     await w.find('.modal-actions button.btn-primary').trigger('click')
@@ -1338,7 +1350,7 @@ describe('Portfolios.vue — 目标仓位上限（target_utilization）', () => 
     expect((input.element as HTMLInputElement).value).toBe('')
 
     await w.find('input[data-field="name"]').setValue('TARGET_80')
-    await w.find('select[data-field="stock_pool_id"]').setValue('1')
+    await selectPool(w, 1)
     await input.setValue('80')
     await w.find('.modal-actions button.btn-primary').trigger('click')
     await flushPromises()
@@ -1356,7 +1368,7 @@ describe('Portfolios.vue — 目标仓位上限（target_utilization）', () => 
     await w.find('button.btn-primary').trigger('click')
 
     await w.find('input[data-field="name"]').setValue('TARGET_BLANK')
-    await w.find('select[data-field="stock_pool_id"]').setValue('1')
+    await selectPool(w, 1)
     await w.find('.modal-actions button.btn-primary').trigger('click')
     await flushPromises()
 
@@ -1391,7 +1403,7 @@ describe('Portfolios.vue — 目标仓位上限（target_utilization）', () => 
     await w.find('button.btn-primary').trigger('click')
 
     await w.find('input[data-field="name"]').setValue('TARGET_BAD')
-    await w.find('select[data-field="stock_pool_id"]').setValue('1')
+    await selectPool(w, 1)
     await w.find('input[data-field="target_utilization"]').setValue('101')
     await w.find('.modal-actions button.btn-primary').trigger('click')
     await flushPromises()

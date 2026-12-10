@@ -59,6 +59,12 @@ const showGuozhengPools = ref(false)
 const syncingIndexCode = ref('')
 const indexSyncMsg = ref('')
 const indexSyncErr = ref('')
+// 通达信池同步中标记：与指数同步/探测/推送共用一把「前端互斥闸」，
+// 避免任一 TQ 长任务进行中又发起另一个 → 后端锁超时（错译成连接失败）。
+const syncingPoolCode = ref('')
+// 任意同步类任务进行中（TQ 单通道，同一时刻只允许一个）
+const anySyncing = computed(() => !!syncingIndexCode.value || !!syncingPoolCode.value
+  || detecting.value || !!pushingCode.value)
 
 const broadIndexPools = computed(() => indexPools.value.filter(p => p.category !== 'guozheng'))
 const guozhengIndexPools = computed(() => indexPools.value.filter(p => p.category === 'guozheng'))
@@ -179,6 +185,10 @@ async function viewChanges(poolId: number | null | undefined, poolName: string) 
 }
 
 async function runDetect(kind: 'tdx' | 'index') {
+  if (anySyncing.value) {
+    detectErr.value = '已有同步/探测任务在进行中（TQ 单通道），请等它完成后再试。'
+    return
+  }
   if (kind === 'index' && !confirm('确认探测指数池成分？将做一次全市场扫描（约 2–4 分钟，独占 TQ），发现调样自动落地。')) return
   detecting.value = true
   detectMsg.value = ''
@@ -224,6 +234,10 @@ async function syncFromAlert(a: PoolChangeAlert) {
 }
 
 async function syncOneIndexPool(p: IndexPoolItem) {
+  if (anySyncing.value) {
+    indexSyncErr.value = '已有同步/探测任务在进行中（TQ 单通道），请等它完成后再试。'
+    return
+  }
   const msg = `确认同步「${p.name}」成分股？\n`
     + `将独占 TQ 做一次全市场扫描（约 2–4 分钟），期间回测/实盘取数会等待；`
     + `只更新这一个池，其他 18 个池不受影响。`
@@ -244,7 +258,12 @@ async function syncOneIndexPool(p: IndexPoolItem) {
 }
 
 async function syncPool(p: TdxPoolItem) {
+  if (anySyncing.value) {
+    alert('已有同步/探测任务在进行中（TQ 单通道），请等它完成后再试。')
+    return
+  }
   if (!confirm(`确认从通达信同步「${p.name}」的股票清单？将全量替换现有股票。`)) return
+  syncingPoolCode.value = p.code
   try {
     await syncStockPool({ code: p.code })
   } catch (e) {
@@ -255,11 +274,17 @@ async function syncPool(p: TdxPoolItem) {
     }
     alert(`同步失败：${errMsg(e)}`)
     return
+  } finally {
+    syncingPoolCode.value = ''
   }
   load()
 }
 
 async function pushTdx(p: TdxPoolItem) {
+  if (anySyncing.value) {
+    tdxPushErr.value = '已有同步/探测任务在进行中（TQ 单通道），请等它完成后再试。'
+    return
+  }
   if (!confirm(`确认把「${p.name}」（${p.stock_count} 只）写入通达信自定义板块？\n只会创建/覆盖平台自己的 SEL_ 板块，不动你的其他板块。`)) return
   pushingCode.value = p.code
   tdxPushMsg.value = ''
@@ -323,14 +348,19 @@ onMounted(() => {
   <div v-if="indexSyncMsg" class="card" style="padding:12px;color:var(--green);margin-bottom:12px">{{ indexSyncMsg }}</div>
   <div v-if="indexSyncErr" class="card" style="padding:12px;color:var(--red);margin-bottom:12px">{{ indexSyncErr }}</div>
 
+  <!-- TQ 单通道互斥：任一同步/探测进行中，所有同步入口禁用并给出说明 -->
+  <div v-if="anySyncing" class="tq-gate-notice" style="margin-bottom:12px">
+    同步/探测任务进行中（TQ 单通道，约 2–4 分钟）：其余同步按钮已暂停，请等当前任务完成后再操作，避免通道占用失败。
+  </div>
+
   <!-- 定时探测发现的待确认成分差异（pool_change_detect）：只提示不落地 -->
   <div class="card" style="padding:12px;margin-bottom:12px;border-left:3px solid var(--amber,#d98600)">
     <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
       <b>成分变更提示</b>
       <span v-if="alerts.length" class="badge badge-orange">{{ alerts.length }} 条待确认</span>
       <span v-else class="hint" style="margin:0">源头（通达信手工调整/指数调样）成分与平台不一致时会在此提示；需点「探测」后才会发现。</span>
-      <button @click="runDetect('tdx')" class="btn btn-sm" :disabled="detecting" style="margin-left:auto">探测通达信池</button>
-      <button @click="runDetect('index')" class="btn btn-sm" :disabled="detecting" title="全市场扫描约 2–4 分钟，发现调样自动落地">探测指数池</button>
+      <button @click="runDetect('tdx')" class="btn btn-sm" :disabled="anySyncing" style="margin-left:auto">探测通达信池</button>
+      <button @click="runDetect('index')" class="btn btn-sm" :disabled="anySyncing" title="全市场扫描约 2–4 分钟，发现调样自动落地">探测指数池</button>
       <button v-if="alerts.length" @click="showAlerts = !showAlerts" class="btn btn-sm">{{ showAlerts ? '收起' : '展开' }}</button>
     </div>
     <div v-if="detectMsg" class="hint" style="color:var(--green);margin:8px 0 0">{{ detectMsg }}</div>
@@ -343,7 +373,7 @@ onMounted(() => {
           <span v-if="a.added.length" style="color:var(--red)">新增 {{ a.added.length }}：{{ a.added.join('、') }}</span>
           <span v-if="a.removed.length" style="color:var(--green)">剔除 {{ a.removed.length }}：{{ a.removed.join('、') }}</span>
           <span class="hint" style="margin:0">{{ new Date(a.detected_at).toLocaleString() }}</span>
-          <button @click="syncFromAlert(a)" class="btn btn-sm btn-primary" style="margin-left:auto" title="从通达信同步该池，落地新成分并消解提示">同步落地</button>
+          <button @click="syncFromAlert(a)" class="btn btn-sm btn-primary" :disabled="anySyncing" style="margin-left:auto" title="从通达信同步该池，落地新成分并消解提示">同步落地</button>
           <button @click="dismissAlert(a)" class="btn btn-sm">忽略</button>
         </div>
       </div>
@@ -403,7 +433,7 @@ onMounted(() => {
               <button @click="viewIndexStocks(row.pool)" class="btn btn-sm" :disabled="!row.pool.stock_count">查看</button>
               <button @click="viewChanges(row.pool.id, row.pool.name)" class="btn btn-sm" style="margin-left:6px" title="查看成分变更历史（新增/剔除）">变更</button>
               <button @click="syncOneIndexPool(row.pool)" class="btn btn-sm btn-primary" style="margin-left:6px"
-                      :disabled="!!syncingIndexCode"
+                      :disabled="anySyncing"
                       title="TQ 全市场扫描归类指数成分，约 2–4 分钟，期间独占 TQ">
                 {{ syncingIndexCode === row.pool.index_code ? '同步中（约2–4分钟）…' : '同步' }}
               </button>
@@ -422,9 +452,12 @@ onMounted(() => {
             <td>{{ row.pool.synced ? row.pool.stock_count + ' 只' : '-' }}</td>
             <td>
               <button v-if="row.pool.exists_in_tdx" @click="viewStocks(row.pool)" class="btn btn-sm">查看</button>
-              <button v-if="row.pool.exists_in_tdx" @click="syncPool(row.pool)" class="btn btn-sm btn-primary" style="margin-left:6px" title="从通达信导入到本平台（不反向写入）">同步</button>
+              <button v-if="row.pool.exists_in_tdx" @click="syncPool(row.pool)" class="btn btn-sm btn-primary" style="margin-left:6px"
+                      :disabled="anySyncing"
+                      :title="syncingPoolCode === row.pool.code ? '同步中…' : '从通达信导入到本平台（不反向写入）'"
+                      >{{ syncingPoolCode === row.pool.code ? '同步中…' : '同步' }}</button>
               <button v-if="row.pool.pool_id" @click="viewChanges(row.pool.pool_id, row.pool.name)" class="btn btn-sm" style="margin-left:6px" title="查看成分变更历史（新增/剔除）">变更</button>
-              <button v-if="row.pool.origin === 'internal' && isSeriesPool(row.pool.code)" @click="pushTdx(row.pool)" class="btn btn-sm" :disabled="!!pushingCode" title="写入通达信自定义板块，看盘/手工下单可直接调用">
+              <button v-if="row.pool.origin === 'internal' && isSeriesPool(row.pool.code)" @click="pushTdx(row.pool)" class="btn btn-sm" :disabled="anySyncing" title="写入通达信自定义板块，看盘/手工下单可直接调用">
                 {{ pushingCode === row.pool.code ? '推送中…' : '推送到通达信' }}
               </button>
               <button v-if="row.pool.synced" @click="remove(row.pool)" class="btn btn-sm btn-danger" style="margin-left:6px">删除</button>

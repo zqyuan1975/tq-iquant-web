@@ -475,3 +475,54 @@ describe('StockPools.vue — 待确认成分变更提示（pool_change_detect）
     expect(w.text()).not.toContain('条待确认')
   })
 })
+
+describe('StockPools.vue — TQ 单通道同步互斥', () => {
+  it('通达信池同步进行中：互斥横幅出现，其它同步/探测按钮均禁用', async () => {
+    vi.stubGlobal('confirm', () => true)
+    let release!: () => void
+    ;(syncStockPool as any).mockReturnValue(new Promise<void>(r => { release = r }))
+    const w = mount(StockPools)
+    await flushPromises()
+    const rows = w.findAll('tbody tr')
+    const tdxRow = rows.find(r => r.text().includes('第二股票'))!
+    const syncBtn = tdxRow.findAll('button').find(b => b.text().includes('同步'))!
+    await syncBtn.trigger('click')  // 发起同步，Promise 挂起
+    await flushPromises()
+    // 互斥横幅
+    expect(w.text()).toContain('同步/探测任务进行中')
+    // 该行按钮变「同步中…」，且 disabled
+    const busyBtn = w.findAll('tbody tr').find(r => r.text().includes('第二股票'))!
+      .findAll('button').find(b => b.text().includes('同步中'))!
+    expect(busyBtn.attributes('disabled')).toBeDefined()
+    // 探测按钮也禁用
+    const detectBtn = w.findAll('button').find(b => b.text() === '探测通达信池')!
+    expect(detectBtn.attributes('disabled')).toBeDefined()
+    // 释放同步完成
+    release()
+    await flushPromises()
+    expect(w.text()).not.toContain('同步/探测任务进行中')
+  })
+
+  it('已有同步进行时再点其它池同步会被函数守卫拦截（不发第二次请求）', async () => {
+    vi.stubGlobal('confirm', () => true)
+    const alertMock = vi.fn()
+    vi.stubGlobal('alert', alertMock)
+    let release!: () => void
+    ;(syncStockPool as any).mockReturnValue(new Promise<void>(r => { release = r }))
+    const w = mount(StockPools)
+    await flushPromises()
+    const rows = w.findAll('tbody tr')
+    const first = rows.find(r => r.text().includes('第二股票'))!
+      .findAll('button').find(b => b.text().includes('同步'))!
+    await first.trigger('click')
+    await flushPromises()
+    expect(syncStockPool).toHaveBeenCalledTimes(1)
+    // 强行再次调用组件内 syncPool（按钮 disabled 时 Vue 不触发，这里测函数守卫兜底）
+    const vm = w.vm as any
+    await vm.syncPool({ code: 'TQCS', name: 'tq自选' })
+    expect(syncStockPool).toHaveBeenCalledTimes(1)
+    expect(alertMock).toHaveBeenCalled()
+    release()
+    await flushPromises()
+  })
+})

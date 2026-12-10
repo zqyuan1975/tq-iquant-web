@@ -34,6 +34,24 @@ export interface StockPoolItem {
   name: string
   synced_at: string | null
   stock_count: number
+  // 来源分组（pool-select 用）：index=指数池 / internal=SEL_ 条件选股池 / tdx=通达信用户板块
+  source?: string | null
+  origin?: 'index' | 'internal' | 'tdx'
+  index_code?: string | null
+  member_version?: number
+  member_digest?: string | null
+  last_change_at?: string | null
+}
+
+// 可搜索股票池选择器的行数据（由 StockPoolItem 映射而来）
+export interface PoolSelectOption {
+  value: number | null
+  label: string
+  code?: string
+  stockCount?: number
+  memberVersion?: number
+  origin?: string
+  isVersion?: boolean
 }
 
 // 通达信用户板块 + 本地残留合并（GET /stock-pools/tdx）

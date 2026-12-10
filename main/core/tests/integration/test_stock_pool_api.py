@@ -114,7 +114,10 @@ def test_tdx_list_returns_user_sectors_with_synced_flag(client, monkeypatch):
     data = body["data"]
     assert len(data) == 3
     by_code = {d["code"]: d for d in data}
-    assert by_code["TQCS"] == {"code": "TQCS", "name": "tq自选", "synced": True, "exists_in_tdx": True, "stock_count": 2, "origin": "tdx"}
+    assert {k: by_code["TQCS"][k] for k in
+            ("code", "name", "synced", "exists_in_tdx", "stock_count", "origin")} == {
+                "code": "TQCS", "name": "tq自选", "synced": True,
+                "exists_in_tdx": True, "stock_count": 2, "origin": "tdx"}
     assert by_code["DEGP"]["synced"] is False
     assert by_code["DEGP"]["stock_count"] == 0
     assert by_code["DEGP"]["exists_in_tdx"] is True
@@ -312,7 +315,31 @@ def test_list_local_pools(client):
     codes = {d["code"] for d in data}
     assert codes == {"TQCS", "ETF"}
     for d in data:
-        assert {"id", "code", "name", "synced_at", "stock_count"} <= set(d.keys())
+        assert {"id", "code", "name", "synced_at", "stock_count",
+                "source", "origin", "index_code"} <= set(d.keys())
+        assert d["origin"] == "tdx"
+        assert d["source"] is None
+        assert d["index_code"] is None
+
+
+def test_list_local_pools_origin_grouping(client):
+    """本地列表带 source/origin/index_code，供前端按来源分组（指数/内部/通达信）。"""
+    c, Session = client
+    db = Session()
+    db.add(StockPool(code="TQCS", name="tq自选"))
+    db.add(StockPool(code="SEL_GROWTH", name="成长选股序列"))
+    db.add(StockPool(code="000300", name="沪深300成分股",
+                     source="tq_index", index_code="000300"))
+    db.commit()
+    db.close()
+
+    data = c.get("/api/stock-pools").json()["data"]
+    by_code = {d["code"]: d for d in data}
+    assert by_code["TQCS"]["origin"] == "tdx"
+    assert by_code["SEL_GROWTH"]["origin"] == "internal"
+    assert by_code["000300"]["origin"] == "index"
+    assert by_code["000300"]["source"] == "tq_index"
+    assert by_code["000300"]["index_code"] == "000300"
 
 
 def test_list_local_pools_empty(client):

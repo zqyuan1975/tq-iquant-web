@@ -787,6 +787,10 @@ def ensure_series_pools(db, pool_keys: Optional[Sequence[str]] = None) -> List[d
                    db.query(SelectionSnapshotStock.code)
                    .filter_by(snapshot_id=snap.id, selected=True)
                    .order_by(SelectionSnapshotStock.rank.asc()).all()]
+        # 与通达信/指数同步同一口径：全量替换前记 diff，版本徽标、变更历史、
+        # 探测告警与实盘 digest 热更新都能感知序列池成分变化。
+        from core.services.pool_change_service import record_change
+        record_change(db, pool.id, current, source="selection_replay")
         db.query(StockPoolStock).filter_by(pool_id=pool.id).delete(
             synchronize_session=False)
         for stock_code in current:

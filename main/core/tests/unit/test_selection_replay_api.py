@@ -227,3 +227,60 @@ def test_factor_validation_recompute_is_preview_only(monkeypatch):
     assert data["persisted"] is False
     assert data["available"] is True
     assert "recomputed_at" in data
+
+
+def test_ensure_series_pools_records_change_before_replace():
+    """序列池全量替换也走 record_change，版本/历史与实盘 digest 同源。"""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from core.models import (
+        Base, PoolChangeLog, SelectionRun, SelectionScheme,
+        SelectionSchemeVersion, SelectionSnapshot, SelectionSnapshotStock,
+        StockPool, StockPoolStock,
+    )
+    from core.selection.replay import REPLAY_AS_OFS, ensure_series_pools
+
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    db = sessionmaker(bind=engine)()
+    try:
+        scheme = SelectionScheme(code="growth", name="成长", pool_key="growth")
+        db.add(scheme)
+        db.flush()
+        ver = SelectionSchemeVersion(
+            scheme_id=scheme.id, version=1, spec_json="{}", spec_hash="h",
+            field_set_version="v1", field_fingerprint="f", status="active")
+        db.add(ver)
+        db.flush()
+        run = SelectionRun(scheme_version_id=ver.id,
+                           as_of=REPLAY_AS_OFS[0], status="succeeded")
+        db.add(run)
+        db.flush()
+        snap = SelectionSnapshot(
+            run_id=run.id, scheme_version_id=ver.id, as_of=REPLAY_AS_OFS[0],
+            fingerprint="h", field_set_version="v1", spec_hash="h",
+            config_fingerprint="h", frozen=True)
+        db.add(snap)
+        db.flush()
+        db.add(SelectionSnapshotStock(
+            snapshot_id=snap.id, code="600000.SH", rank=1,
+            selected=True, pool_key="growth"))
+        db.commit()
+
+        out = ensure_series_pools(db, pool_keys=["growth"])
+        assert out[0]["status"] == "ok" and out[0]["members"] == 1
+        pool_id = out[0]["pool_id"]
+        assert db.query(StockPoolStock).filter_by(pool_id=pool_id).count() == 1
+        change = db.query(PoolChangeLog).filter_by(pool_id=pool_id).one()
+        assert change.source == "selection_replay"
+        assert change.added == ["600000.SH"] and change.removed == []
+        assert db.get(StockPool, pool_id).member_version == 1
+
+        # 幂等：同成分重跑不追加变更日志
+        ensure_series_pools(db, pool_keys=["growth"])
+        assert db.query(PoolChangeLog).filter_by(pool_id=pool_id).count() == 1
+    finally:
+        db.close()

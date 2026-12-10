@@ -29,9 +29,21 @@ from core.services.pool_change_detect import (
     probe_tdx_pools as _svc_probe_tdx,
     probe_index_pools as _svc_probe_index,
 )
-from core.tq.utils import TDXConnectionError, TdxTaskBlocked
+from core.tq.utils import TDXConnectionError, TdxTaskBlocked, TDXLockTimeout
 
 router = APIRouter(prefix="/api/stock-pools", tags=["stock_pools"])
+
+
+def _tdx_conn_err(e: TDXConnectionError):
+    """TQ 通道异常的面向用户文案：锁超时 ≠ 通达信不在线。
+
+    TDXLockTimeout 继承 TDXConnectionError（引擎按「本轮取数失败」跳过，
+    继承关系不能动），但在这里必须区分：等锁超时是「通道正被同步/回测占用」，
+    不是「通达信软件没启动」。误导文案会让用户去重启通达信而白费功夫。
+    """
+    if isinstance(e, TDXLockTimeout):
+        return err(503, "TQ 通道正被其它任务（指数/回测等）占用，请等其完成后重试")
+    return err(500, "通达信未启动或连接失败")
 
 
 class SyncReq(BaseModel):
@@ -86,8 +98,8 @@ def list_tdx_pools(db: Session = Depends(get_db)):
         data = _svc_list_tdx_pools(db)
     except TdxTaskBlocked:
         raise  # 保护窗口内 P1 被闸拒绝 → 全局处理器返回 409
-    except TDXConnectionError:
-        return err(500, "通达信未启动或连接失败")
+    except TDXConnectionError as e:
+        return _tdx_conn_err(e)
     return ok(data)
 
 
@@ -101,8 +113,8 @@ def list_tdx_stocks(code: str):
         stocks = _svc_list_tdx_stocks(code)
     except TdxTaskBlocked:
         raise  # 保护窗口内 P1 被闸拒绝 → 全局处理器返回 409
-    except TDXConnectionError:
-        return err(500, "通达信未启动或连接失败")
+    except TDXConnectionError as e:
+        return _tdx_conn_err(e)
     except LookupError:
         return err(404, "板块不存在")
     return ok(stocks)
@@ -118,8 +130,8 @@ def sync_pool(req: SyncReq, db: Session = Depends(get_db)):
         data = _svc_sync_pool(db, req.code)
     except TdxTaskBlocked:
         raise  # 保护窗口 14:55–15:10 内 P1 被闸拒绝 → 全局处理器返回 409
-    except TDXConnectionError:
-        return err(500, "通达信未启动或连接失败")
+    except TDXConnectionError as e:
+        return _tdx_conn_err(e)
     except LookupError:
         return err(404, "板块不存在")
     return ok(data)

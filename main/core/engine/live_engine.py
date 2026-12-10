@@ -3014,9 +3014,12 @@ class LiveEngine:
         感知层与变更源解耦：写入层（通达信同步/指数调样/选股发布）只要把
         ``stock_pools.member_digest`` 升级，本方法下一轮即发现。只做只读比对，
         digest 未变零操作；变了才重查成分并更新三处：
-          1. ``_pool_codes_by_portfolio``（行情订阅/池外仓判定口径）；
+          1. ``_pool_codes_by_portfolio``（行情订阅/池外仓判定口径；PIT 组合
+             保留历史成员并集，与启动口径一致）；
           2. 每个策略 ctx 的 ``stock_pool``（信号归属：买入必须池内）；
-          3. ``bar_poller.add_codes``（新调入票补进轮询范围，否则无 bar 可用）。
+          3. PIT 组合的 ``port.pool_timeline``（从 memberships 重建，避免
+             新调入票被旧区间继续拦截）；
+          4. ``bar_poller.add_codes``（新调入票补进轮询范围，否则无 bar 可用）。
         安全边界：只动 stock_pool 集合，绝不碰持仓——剔除票停止新开仓，但
         已持有的卖出/风控不受影响（与 _signal_to_order 的卖出侧语义一致）。
         读库失败保持上一轮快照（fail-safe，不因抖动清空池）。
@@ -3080,17 +3083,75 @@ class LiveEngine:
                 touched_codes: set = set()
                 self._pool_codes_by_portfolio = getattr(
                     self, "_pool_codes_by_portfolio", {}) or {}
+                # PIT 组合启动时用「当前成分 ∪ 历史时点成员」做外部持仓归属与
+                # 池外仓判定；热更新必须保持同一口径，否则被调出的历史持仓会
+                # 突然被误判为池外。历史成员只进归属/订阅集合，绝不进
+                # ctx.stock_pool —— 信号闸门仍只允许当前成分买入。
+                from core.models import StockPoolMembership
+                pit_codes_by_pool: Dict[int, set] = {}
+                pit_ports: list = []
+                for port in getattr(self.ctx, "portfolios", None) or []:
+                    if not getattr(port, "pool_pit_enabled", False):
+                        continue
+                    pid = getattr(port, "portfolio_id", None)
+                    own_pool_ids = set()
+                    own_pool_id = port_pool_ids.get(pid)
+                    if own_pool_id is not None:
+                        own_pool_ids.add(own_pool_id)
+                    for ctx in getattr(port, "strategies", None) or []:
+                        sid = strategy_pool_ids.get(ctx.strategy_id)
+                        if sid is not None:
+                            own_pool_ids.add(sid)
+                    for _pid_ in own_pool_ids:
+                        pit_codes_by_pool.setdefault(_pid_, set())
+                    if own_pool_ids & changed_pools:
+                        pit_ports.append((port, own_pool_ids))
+                if pit_codes_by_pool:
+                    for _pid_, _code in (
+                        db.query(StockPoolMembership.pool_id,
+                                 StockPoolMembership.stock_code)
+                        .filter(StockPoolMembership.pool_id.in_(pit_codes_by_pool))
+                        .distinct().all()
+                    ):
+                        if _pid_ in pit_codes_by_pool and _code:
+                            pit_codes_by_pool[_pid_].add(_code)
+
                 for port in getattr(self.ctx, "portfolios", None) or []:
                     pid = getattr(port, "portfolio_id", None)
                     pool_id = port_pool_ids.get(pid)
                     if pool_id is not None:
-                        self._pool_codes_by_portfolio[pid] = set(codes_by_pool[pool_id])
-                        touched_codes |= codes_by_pool[pool_id]
+                        current = set(codes_by_pool[pool_id])
+                        if getattr(port, "pool_pit_enabled", False):
+                            current |= pit_codes_by_pool.get(pool_id, set())
+                        self._pool_codes_by_portfolio[pid] = current
+                        touched_codes |= current
                     for ctx in getattr(port, "strategies", None) or []:
                         ctx_pool_id = strategy_pool_ids.get(ctx.strategy_id)
                         if ctx_pool_id in codes_by_pool:
                             ctx.stock_pool = set(codes_by_pool[ctx_pool_id])
                             touched_codes |= codes_by_pool[ctx_pool_id]
+
+                # PIT 时间线热重建：只换区间索引，不改持仓；新调入票从 memberships
+                # 的新区间起可被 Portfolio 的 PIT 闸放行，不再被旧区间拦住。
+                # 构建失败沿用上一轮 timeline（fail-safe，与启动取数失败一致）。
+                if pit_ports:
+                    from core.engine.pool_timeline import (
+                        build_pool_timeline as build_timeline_from_rows)
+                    for port, own_pool_ids in pit_ports:
+                        try:
+                            rows = (
+                                db.query(StockPoolMembership)
+                                .filter(StockPoolMembership.pool_id.in_(own_pool_ids))
+                                .order_by(StockPoolMembership.stock_code,
+                                          StockPoolMembership.effective_from).all())
+                            timeline = build_timeline_from_rows(rows)
+                            if len(timeline):
+                                port.pool_timeline = timeline
+                        except Exception:  # noqa: BLE001 — 重建失败不影响本轮信号
+                            logger.warning(
+                                "refresh pool_timeline failed (session %s, portfolio %s)",
+                                self.session_id, getattr(port, "portfolio_id", None),
+                                exc_info=True)
 
                 # 新调入票补进行情轮询范围（不缩容：旧票可能仍有持仓需 bar 风控）
                 poller = getattr(self, "_bar_poller", None)
