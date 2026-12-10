@@ -23,15 +23,27 @@ from core.chan import chan_review_service as review
 from core.chan import chan_universe_service as universe
 
 
+def _seed_daily(cache, code: str, n: int = 60, year: int = 2026) -> None:
+    """写合法 OHLCV 日线（_load_rows 会剔除缺字段的行）。"""
+    dates = [f"{year}-{(i // 20) + 1:02d}-{(i % 20) + 1:02d}" for i in range(n)]
+    rows = [{"date": d, "second": 0, "open": 10.0, "high": 10.1, "low": 9.9,
+             "close": 10.0, "volume": 100.0, "amount": 100000.0,
+             "pct_change": 0.0} for d in dates]
+    (cache / f"A_{code}_day.json").write_text(
+        json.dumps({"rows": rows}, ensure_ascii=False), encoding="utf-8")
+
+
 @pytest.fixture
 def iso(tmp_path, monkeypatch):
     """隔离配置根 + 隔离 vendored 缓存目录（不碰真实数据）。"""
     from core import config as core_config
+    from core.chan import chan_data_service as data
 
     monkeypatch.setattr(core_config, "app_root", lambda: tmp_path)
     cache = tmp_path / "state" / "data_cache"
     cache.mkdir(parents=True)
     monkeypatch.setattr(universe, "_cache_dir", lambda: cache)
+    monkeypatch.setattr(data, "_cache_dir", lambda: cache)
     review._CAND_CACHE.clear()
     yield tmp_path, cache
     review._CAND_CACHE.clear()
@@ -133,8 +145,7 @@ def test_historical_uses_artifact_or_marks_legacy(monkeypatch, iso):
 def test_market_first_runs_six_stages_with_observability(iso):
     tmp, cache = iso
     day = datetime.now().strftime("%Y-%m-%d")
-    (cache / "A_600000_day.json").write_text(
-        json.dumps({"rows": [{"date": day, "close": 10.0}]}), encoding="utf-8")
+    _seed_daily(cache, "600000")
 
     out = caliber.market_first(
         day,
@@ -175,6 +186,45 @@ def test_market_first_runs_six_stages_with_observability(iso):
     saved = json.loads((tmp / "data" / "chan" / f"market_first_{day}.json")
                        .read_text(encoding="utf-8"))
     assert saved["chain"] == "market_first" and saved["timings"]
+
+
+def test_market_first_excludes_short_daily_history(iso):
+    """次新股日线不足 60 根：不进买点判定，逐只留原因，不虚增 available。"""
+    tmp, cache = iso
+    day = datetime.now().strftime("%Y-%m-%d")
+    for code, n in (("600000", 60), ("301660", 10)):
+        _seed_daily(cache, code, n)
+
+    seen = {}
+
+    def _signals(codes, d):
+        seen["codes"] = list(codes)
+        return {"rows": []}
+
+    out = caliber.market_first(
+        day,
+        market_fetcher=lambda d: (["600000", "301660"],
+                                  [{"sec_code": "600000", "sec_name": "浦发银行"},
+                                   {"sec_code": "301660", "sec_name": "N新材"}], {}),
+        screen_runner=lambda rows, q: {"pool_size": 2, "after_liquidity": 2,
+                                       "after_risk": 2,
+                                       "codes": ["600000", "301660"]},
+        kline_filler=lambda codes, d: {"ok": True, "done": len(codes),
+                                       "failed_count": 0},
+        minute_filler=lambda codes, d: {"ok": True, "done": len(codes),
+                                        "failed_count": 0},
+        signal_runner=_signals,
+        gate=lambda c, d: {"ok": False},
+    )
+    assert out["ok"] is True
+    assert out["available_codes"] == 1 and seen["codes"] == ["600000"]
+    short = out["daily_insufficient"]
+    assert len(short) == 1
+    assert short[0]["code"] == "301660" and short[0]["bars"] == 10
+    assert short[0]["reason_key"] == "day_bars_lt_60"
+    assert "日线数据不足" in short[0]["reason"]
+    assert any(f.get("code") == "301660" and f.get("stage") == "kline"
+               for f in out["failures"])
 
 
 def test_fill_daily_batches_and_resumes(iso):
@@ -282,8 +332,7 @@ def test_minute30_pool_sweep_fills_only_stale_and_retries(monkeypatch, iso):
 
     tmp, cache = iso
     day = datetime.now().strftime("%Y-%m-%d")
-    (cache / "A_600000_day.json").write_text(
-        json.dumps({"rows": [{"date": day, "close": 10.0}]}), encoding="utf-8")
+    _seed_daily(cache, "600000")
 
     ready = {"600000": False, "600011": False}
     attempts = {}
@@ -344,8 +393,7 @@ def test_minute30_coverage_partial_written_into_archive(monkeypatch, iso):
 
     tmp, cache = iso
     day = datetime.now().strftime("%Y-%m-%d")
-    (cache / "A_600001_day.json").write_text(
-        json.dumps({"rows": [{"date": day, "close": 10.0}]}), encoding="utf-8")
+    _seed_daily(cache, "600001")
 
     states = {
         "600001": {"ready": True},

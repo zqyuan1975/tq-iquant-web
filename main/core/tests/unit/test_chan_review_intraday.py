@@ -142,6 +142,25 @@ def test_intraday_review_recomputes_and_reports_blocking_reason(dirs, monkeypatc
     assert row["first_signal_bar"] is None
 
 
+def test_data_limit_only_lists_codes_touched_by_that_day(dirs, monkeypatch):
+    """缓存里其他次新股不得冒充「当日因日线不足被排除」。"""
+    rv = dirs["review"]
+    dates = ["2026-11-27", "2026-11-28"]
+    _seed_day(dirs["cache"], "000001", dates)
+    _seed_day(dirs["cache"], "000002", dates)  # 同属次新，但当日链路未触及
+    monkeypatch.setattr(rv, "candidates_of", lambda day: {
+        "candidates": [], "gate_failed": [], "buy_codes": [],
+        "screened_pool": ["000001"], "daily_insufficient": [],
+        "failures": [], "error": None,
+    })
+
+    out = rv.intraday_review("20261127")
+    lim = out["data_limit"]
+    assert lim["excluded_count"] == 1
+    assert [x["code"] for x in lim["excluded"]] == ["000001"]
+    assert lim["excluded"][0]["bars"] == 1 and lim["excluded"][0]["first_bar"] == dates[0]
+
+
 def test_pool_views_three_calibers_side_by_side(dirs, monkeypatch):
     """三套口径并列：报告核心池/补充池（_v1.2）与实盘出池，数字与来源标注正确。"""
     rv = dirs["review"]

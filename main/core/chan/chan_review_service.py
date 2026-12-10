@@ -476,16 +476,42 @@ def _trading_calendar() -> List[str]:
     return _calendar_data()[0]
 
 
-def _data_limit_report(day: str) -> Dict[str, Any]:
-    """显式数据下限：日线 <60 根不判买点，并**逐票列出**被排除的票（不静默）。
+def _data_limit_report(day: str, cand: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+    """显式数据下限：日线 <60 根不判买点，并**逐票列出**当日被排除的票。
 
     根数口径：该票日线缓存里 ``date <= day`` 的行数（= 截至该日可用日线根数）。
-    停牌日无 K 线，因此长期停牌票也可能落进 <60；这同样属于"数据不足以判买点"，
-    照实列出（含首根日期，便于区分"次新"与"长期停牌"）。
+    停牌日无 K 线，因此长期停牌票也可能落进 <60；这同样属于"数据不足以判买点"。
+
+    只统计**当日链路实际触及**的票（screened_pool / 买点 / 闸未过 / 日K失败
+    / 候选），而不是缓存目录里所有历史票。否则一只旧次新股即使当天根本没进
+    筛选，也会被列进"当日因日线根数不足被排除"，误导使用者以为链路漏了它。
+    ``cand=None`` 时保留旧的全缓存口径（供直接调用/兼容旧测试）。
     """
     _, by_code = _calendar_data()
+    relevant: Optional[set] = None
+    if cand is not None:
+        relevant = set()
+
+        def _add(raw: Any) -> None:
+            code = norm_code(raw if isinstance(raw, str) else (raw or {}).get("code"))
+            if code:
+                relevant.add(code)  # type: ignore[union-attr]
+
+        for key in ("candidates", "gate_failed", "buy_codes", "screened_pool",
+                    "daily_insufficient"):
+            for item in cand.get(key) or []:
+                _add(item)
+        for f in cand.get("failures") or []:
+            reason = str(f.get("reason") or "")
+            if (str(f.get("stage") or "") == "kline"
+                    and (f.get("reason_key") == "day_bars_lt_60"
+                         or "行数" in reason or "日线数据不足" in reason)):
+                _add(f)
+
     excluded = []
-    for code, ds in by_code.items():
+    scope_codes = sorted(relevant) if relevant is not None else sorted(by_code)
+    for code in scope_codes:
+        ds = by_code.get(code) or []
         n = bisect.bisect_right(ds, day)
         if n < DAILY_MIN_BARS:
             excluded.append({
@@ -1059,8 +1085,8 @@ def intraday_review(day: str, mode: Optional[str] = None) -> Dict[str, Any]:
         "buy_count": cand.get("buy_count"), "blocked": cand.get("blocked") or [],
         "gate_failed": cand.get("gate_failed") or [], "rows": [],
         "error": cand.get("error"),
-        # 显式数据下限：日线 <60 根不判买点，被排除的票逐条列出（0 也要写 0）
-        "data_limit": _data_limit_report(d),
+        # 显式数据下限：日线 <60 根不判买点，只列当日链路实际触及且被排除的票
+        "data_limit": _data_limit_report(d, cand),
     }
     if cand.get("error"):
         return base

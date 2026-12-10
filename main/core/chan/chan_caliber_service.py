@@ -600,6 +600,20 @@ def market_first(day: Optional[str] = None, **kwargs: Any) -> Dict[str, Any]:
         _RUN_LOCK.release()
 
 
+def daily_bars_asof(code: str, day: str) -> tuple[int, str | None]:
+    """截至 ``day`` 的可用日线根数 + 首根日期（PIT，不读未来数据）。
+
+    与 ``min30_entry_check`` 的 30 根下限同源：日线不足 60 根的次新/长期停牌票
+    不进入买点与三步法判定，避免「缓存里有文件就算可用」造成的口径虚高。
+    """
+    from . import chan_data_service as data
+
+    rows = data._load_rows(norm_code(code), "A", period="day")  # noqa: SLF001
+    dates = sorted(str(r.get("date"))[:10] for r in rows
+                   if str(r.get("date") or "")[:10] <= day)
+    return len(dates), (dates[0] if dates else None)
+
+
 def _market_first_impl(day: Optional[str] = None, *,
                        market_fetcher: Optional[Callable[[str], Any]] = None,
                        screen_runner: Optional[Callable[[List[Dict[str, Any]], str],
@@ -760,11 +774,26 @@ def _market_first_impl(day: Optional[str] = None, *,
     if k.get("stopped_reason"):
         notes.append(f"日K补齐中断：{k.get('stopped_reason')}（进度已落盘，可续跑）")
 
+    from .chan_scope import DAILY_MIN_BARS
     cached = set(universe.cache_codes())
-    available = [c for c in pool if c in cached]
-    for c in [c for c in pool if c not in cached]:
-        failures.append({"code": c, "stage": "kline",
-                         "reason": "无日K缓存（补齐失败/未补），未进入缠论判定"})
+    available: List[str] = []
+    daily_short: List[Dict[str, Any]] = []
+    for c in pool:
+        if c not in cached:
+            failures.append({"code": c, "stage": "kline",
+                             "reason": "无日K缓存（补齐失败/未补），未进入缠论判定"})
+            continue
+        bars, first = daily_bars_asof(c, d)
+        if bars < DAILY_MIN_BARS:
+            item = {"code": c, "stage": "kline", "reason_key": "day_bars_lt_60",
+                    "reason": f"日线数据不足（{bars} 根 < {DAILY_MIN_BARS} 根，"
+                              f"首根 {first or '—'}），不判买点",
+                    "bars": bars, "first_bar": first}
+            daily_short.append(item)
+            failures.append(item)
+            continue
+        available.append(c)
+    payload["daily_insufficient"] = daily_short
     payload["available_codes"] = len(available)
     if not available:
         payload["error"] = "达标票均无日K缓存：本次无法出池（先补日K再重跑）"
