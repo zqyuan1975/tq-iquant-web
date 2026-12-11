@@ -84,14 +84,31 @@ def list_tdx_pools(db: Session) -> list[dict]:
     - origin: tdx=通达信板块/残留；internal=平台内部池（SEL_ 前缀，选股发布生成，
       可经「推送到通达信」写入自定义板块；镜像板块不重复列出）
 
-    抛 TDXConnectionError：通达信不可达。
+    抛 TDXConnectionError：通达信不可达，或**连通但未取到板块列表**（≠ 板块被删）。
     """
     tdx_pools = TQData().get_stock_pools()  # 抛 TDXConnectionError
 
     local_pools = db.query(StockPool).all()
+    internal_prefix = "SEL_"
+    # 通达信连通但返回空列表时，**不能当成「板块全被删」**：get_user_sector 在
+    # TQ 抖动/重连窗口里会「打印型失败」返回 []（SDK 不抛异常），而下面的口径会把
+    # 每个本地池判成 exists_in_tdx=False——前端显示「通达信已删除」并带删除按钮，
+    # 用户照做就真删了。2026-12-10 实证：7 个池（含 500 只的 JYBX）同时显示已删除，
+    # 刷新后全部恢复。因此：本地存在「通达信来源」的池却取到空列表 → 明确报
+    # 「未取到、本次不做删除判定」，交由路由层返回可重试的通道错误。
+    # 只统计来源为通达信的池（SEL_ 内部池/指数池本来就不一定在用户板块里）。
+    tdx_origin_pools = [
+        p for p in local_pools
+        if getattr(p, "source", None) != "tq_index"
+        and not str(p.code or "").startswith(internal_prefix)
+    ]
+    if not tdx_pools and tdx_origin_pools:
+        raise TDXConnectionError(
+            "通达信已连通，但未返回任何用户板块列表（可能是取数抖动或 TQ 重连中）。"
+            "本次不做删除判定，请稍后刷新重试。")
+
     local_by_code = {p.code: p for p in local_pools}
     tdx_codes = {t["code"] for t in tdx_pools}
-    internal_prefix = "SEL_"
     # 平台推送产生的通达信板块（镜像）：由本地池行代表，不在通达信列表里重复出现
     from core.services.tdx_sector_sync import _block_code
     mirrored = {_block_code(p.code) for p in local_pools

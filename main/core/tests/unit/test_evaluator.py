@@ -1,7 +1,9 @@
 from datetime import date, datetime
 from decimal import Decimal
 
-from core.engine.evaluator import Evaluator
+import pytest
+
+from core.engine.evaluator import Evaluator, compute_relative_metrics_core
 from core.engine.event import TradeEvent
 from tq_iquant_shared.constants import TradeType, SignalType
 
@@ -263,6 +265,34 @@ def test_benchmark_return():
     assert result["benchmark_return"] == Decimal("0.1")  # (1100-1000)/1000
 
 
+def test_initial_capital_includes_first_day_profit():
+    snaps = [
+        _snap(110, date(2024, 1, 2)),
+        _snap(121, date(2024, 1, 3)),
+    ]
+    result = Evaluator().evaluate(snaps, initial_capital=100)
+    assert result["total_return"] == Decimal("0.21")
+    assert result["max_drawdown"] == Decimal("0")
+    assert result["worst_daily_return"] == Decimal("0.1000")
+
+
+def test_initial_capital_is_first_drawdown_peak():
+    snaps = [
+        _snap(80, date(2024, 1, 2)),
+        _snap(90, date(2024, 1, 3)),
+    ]
+    result = Evaluator().evaluate(snaps, initial_capital=100)
+    assert result["total_return"] == Decimal("-0.1")
+    assert result["max_drawdown"] == Decimal("0.2")
+    assert result["worst_daily_return"] == Decimal("-0.2000")
+
+
+def test_no_benchmark_data_is_none_not_zero():
+    snaps = [_snap(100000, date(2024, 1, i + 2)) for i in range(3)]
+    result = Evaluator().evaluate(snaps, benchmark_data=[])
+    assert result["benchmark_return"] is None
+
+
 def test_recovery_days_from_snapshots():
     """快照回撤到恢复 → 计算 avg_recovery_days 和 max_recovery_days。
     序列：100→120→90→110→85→105
@@ -438,6 +468,22 @@ def test_relative_metrics_linear_series():
         float(result["excess_calmar_ratio"])
         - 0.0756 / float(result["excess_max_drawdown"])
     ) < 0.01
+
+
+def test_excess_drawdown_uses_geometric_relative_nav():
+    """active=-10%、-10% 的算术回撤为 19%，几何相对净值回撤为 16.67%。"""
+    rs = [0.0] * 18 + [0.10, 0.0]
+    rb = [0.0] * 18 + [0.20, 0.10]
+    result = compute_relative_metrics_core(
+        rs, rb, 1.0, 1.10, 1.0, 1.32, 19)
+    assert result["excess_max_drawdown"] == pytest.approx(1 / 6)
+    assert result["excess_max_drawdown"] != pytest.approx(0.19)
+
+
+def test_excess_drawdown_none_when_benchmark_loses_all():
+    result = compute_relative_metrics_core(
+        [0.0] * 20, [0.0] * 19 + [-1.0], 1.0, 1.0, 1.0, 0.0, 19)
+    assert result["excess_max_drawdown"] is None
 
 
 def test_downside_volatility_matches_sortino_denominator():

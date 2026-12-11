@@ -1,7 +1,7 @@
 from datetime import date, datetime
 from decimal import Decimal
 
-from core.engine.backtest_robustness import analyze_robustness
+from core.engine.backtest_robustness import _return_ratio, analyze_robustness
 
 
 def _curve(days_values):
@@ -42,6 +42,11 @@ def test_zero_net_value_returns_none_instead_of_crashing():
     r = analyze_robustness(snaps, [], oos_ratio=0.25)
     assert r["total_return"] is None
     assert r["benchmark_return"] is None
+
+
+def test_zero_final_value_is_valid_total_loss():
+    assert _return_ratio(100, 0) == -1.0
+    assert _return_ratio(0, 0) is None
 
 
 def test_rolling_3y_cagr():

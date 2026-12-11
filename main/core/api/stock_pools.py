@@ -43,6 +43,11 @@ def _tdx_conn_err(e: TDXConnectionError):
     """
     if isinstance(e, TDXLockTimeout):
         return err(503, "TQ 通道正被其它任务（指数/回测等）占用，请等其完成后重试")
+    # 连通但取不到板块列表（SDK 打印型失败返回空）：可重试，不能说成「没启动」，
+    # 更不能让前端把本地池标成「通达信已删除」（2026-12-10：7 个池同时误标）。
+    message = str(e or "")
+    if message.startswith("通达信已连通"):
+        return err(503, message)
     return err(500, "通达信未启动或连接失败")
 
 

@@ -300,6 +300,16 @@ def compute_candidates(now: datetime) -> List[Dict[str, Any]]:
     except Exception as exc:  # noqa: BLE001
         state["candidates_error"] = f"信号计算失败：{exc}"
         return []
+    chain_date = str(cand.get("chain_date") or day)[:10]
+    if cand.get("fallback") or chain_date != day:
+        state["candidates"] = []
+        state["candidates_chain"] = cand.get("chain")
+        state["candidates_chain_date"] = chain_date
+        state["candidates_fallback"] = bool(cand.get("fallback"))
+        state["candidates_error"] = (
+            f"候选池产出日期 {chain_date} 非当日 {day}，已阻止自动建单与执行；"
+            "请先恢复当日全市场筛选。历史候选仍可在复盘页查看。")
+        return []
     blocked_buy = [norm_code(c) for c in (cand.get("blocked_buy") or [])]
     if blocked_buy:
         state["blocked_candidates"] = sorted(
@@ -498,9 +508,22 @@ def auto_build_sheets(db, triggered: List[Dict[str, Any]], now: datetime) -> Lis
         entry = float(t.get("entry_price") or t.get("close") or 0)
         stop = float(t.get("stop_loss") or 0)
         if entry <= 0:
+            state["errors"].append({"boundary": "14:30", "code": code,
+                                    "error": "候选缺入场价（entry_price/close 均不可用），不建单"})
             continue
+        # fail-closed（2026-12-10 审计）：止损缺失/方向不对时**不建单**。
+        # 旧实现会兜底 `entry×0.97`（固定 3%）并要求 atr=(entry-stop)/1.5，
+        # 等于用编造的止损与 ATR 去算仓位——纪律闸拿到的单笔风险是假数，
+        # 与「ATR 缺失 → 禁止开新仓」的既有口径自相矛盾。
         if stop <= 0 or stop >= entry:
-            stop = round(entry * 0.97, 3)
+            msg = (f"买点止损位缺失/异常（entry={entry:.3f} stop={stop:.3f}）："
+                   "不建单（拒绝用固定 3% 止损兜底，仓位与风险口径会失真）")
+            state["errors"].append({"boundary": "14:30", "code": code, "error": msg})
+            state.setdefault("auto_errors", []).append(
+                {"boundary": "14:30", "code": code, "error": msg})
+            continue
+        # ATR 由买点止损距离反推（vendored 纪律口径止损 ≈ 1.5 ATR）；
+        # 这是「由真实止损距离换算」，与上面的兜底止损不是一回事。
         atr = max((entry - stop) / 1.5, entry * 0.01)
         try:
             buy_low = float(t.get("buy_low") or 0) or None

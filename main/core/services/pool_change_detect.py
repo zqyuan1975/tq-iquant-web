@@ -174,13 +174,19 @@ def probe_tdx_pools(
             src_codes = sorted({str(s.get("stock_code")).strip()
                                 for s in source_rows if s.get("stock_code")})
             src_digest = compute_digest(src_codes)
-            if src_digest == (p.member_digest or ""):
-                continue
-            probed += 1
             old_codes = {
                 r[0] for r in db.query(StockPoolStock.stock_code)
                 .filter(StockPoolStock.pool_id == p.id).all()
             }
+            if not str(p.member_digest or "").strip():
+                # 老库没有指纹时，以当前已落库成分建立基线。不能拿空字符串
+                # 与源头指纹比较，否则成分完全没变也会生成 added/removed
+                # 都为空的 pending 告警。
+                p.member_digest = compute_digest(sorted(old_codes))
+                db.flush()
+            if src_digest == p.member_digest:
+                continue
+            probed += 1
             added = sorted(set(src_codes) - old_codes)
             removed = sorted(old_codes - set(src_codes))
             if record_alert(db, p.id, "tdx_detect", added, removed, src_digest):

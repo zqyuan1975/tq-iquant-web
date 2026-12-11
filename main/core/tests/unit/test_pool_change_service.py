@@ -90,6 +90,21 @@ def test_version_increments_monotonically(db):
     assert [x.version for x in logs] == [1, 2, 3, 4]
 
 
+def test_legacy_null_digest_same_members_only_initializes_baseline(db):
+    """已有成分但缺指纹的老池，同成分重同步不得制造空版本和空日志。"""
+    p = _mk_pool(db)
+    _set_stocks(db, p.id, ["A", "B"])
+    result = svc.record_change(db, p.id, ["B", "A"], source="sync")
+    db.commit()
+    db.refresh(p)
+    assert result["changed"] is False and result["version"] == 0
+    assert result["added"] == [] and result["removed"] == []
+    assert result["count_before"] == result["count_after"] == 2
+    assert p.member_digest == svc.compute_digest(["A", "B"])
+    assert p.member_version == 0
+    assert db.query(PoolChangeLog).count() == 0
+
+
 def test_get_change_history_newest_first_and_source(db):
     p = _mk_pool(db)
     _sync(db, p.id, ["A"], source="sync")

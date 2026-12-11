@@ -18,6 +18,7 @@ import json
 import logging
 import math
 import threading
+import time
 from datetime import datetime, date, timedelta, timezone
 from decimal import Decimal
 from typing import Dict, List, Optional, Tuple, Union
@@ -52,7 +53,7 @@ from core.engine.execution_engine import (
     STOCHASTIC_SLIPPAGE_VERSION,
 )
 from core.engine.capacity import capacity_model_version as capacity_version_of
-from core.engine.evaluator import Evaluator
+from core.engine.evaluator import Evaluator, RISK_FREE_RATE
 from core.engine.crisis_alpha import (
     BENCHMARK_EXTRA_NAMES, CRISIS_BENCHMARKS, DEFAULT_BENCHMARK_CODE,
     build_crisis_alpha_payload,
@@ -96,7 +97,7 @@ from core.engine.portfolio_builder import (
 from core.tq.data import TQData, no_trade_bar_mask
 from core.tq.kline_cache import KlineCache
 from core.tq.formula import TQFormula
-from core.tq.utils import TDXConnectionError
+from core.tq.utils import TDXConnectionError, TDXLockTimeout
 from core.engine.tdx_formula import (
     FormulaEvalError,
     cross_periods_of,
@@ -926,6 +927,48 @@ def build_gate_ohlcv(code: str, start: date, end: date,
     return df.drop_nulls().sort("datetime")
 
 
+def _gate_ohlcv_with_retry(code: str, start: date, end: date, *,
+                           raise_gate_errors: bool = False,
+                           attempts: int = 2,
+                           backoff: float = 1.5) -> pl.DataFrame:
+    """门控基准取数：区分「通道忙 / 通道不可用 / 真无 K 线」，并对抖动重试一次。
+
+    2026-12-10 实证：通达信抖动/重连窗口里 ``get_history_raw`` 返回空，原实现把
+    空表一律翻译成「无 K 线，请确认该指数已在通达信中下载」——同一时刻
+    ``/market-gate/status`` 却能取到 550 根，用户被误导去下载数据。因此：
+
+    - ``TDXLockTimeout``：通道被其它任务占用，重试只会在同一把锁上再等一个超时
+      周期，直接按「通道忙」报错，文案点明**不是数据缺失**；
+    - 其它 ``TDXConnectionError``：连接抖动（进程重启/DLL 重连，通常 1–2s 完成），
+      退避 1.5s 重试一次；
+    - 重试仍失败：按「通道不可用」报错并附原因；
+    - 返回空表（取数成功但无数据）：调用方按「真无 K 线」提示下载。
+
+    ``raise_gate_errors=True``（实盘/看板）保持原有语义：TDX 异常原样上抛，不重试
+    ——P0 轮询有自己的下一轮节奏，上层要按闸拒绝/超时/不可用分别处理。
+    """
+    if raise_gate_errors:
+        return build_gate_ohlcv(code, start, end, raise_gate_errors=True)
+    rounds = max(int(attempts), 1)
+    last_exc: Optional[BaseException] = None
+    for attempt in range(rounds):
+        try:
+            return build_gate_ohlcv(code, start, end, raise_gate_errors=True)
+        except TDXLockTimeout:
+            raise MarketGateUnavailableError(
+                f"门控基准 {code} 取数失败：TQ 通道正被其它任务占用。"
+                f"这是通道占用，不是指数数据缺失，请稍后重试。"
+            ) from None
+        except TDXConnectionError as exc:
+            last_exc = exc
+            if attempt + 1 < rounds:
+                time.sleep(max(float(backoff), 0.0))
+    raise MarketGateUnavailableError(
+        f"门控基准 {code} 取数失败：TQ 通道不可用（{last_exc}）。"
+        f"请确认通达信已启动并登录行情后重试。"
+    ) from last_exc
+
+
 def build_single_gate_tracker(code: str, engine: str, formula_name: str | None,
                               start: date, end: date, *,
                               raise_gate_errors: bool = False):
@@ -945,11 +988,11 @@ def build_single_gate_tracker(code: str, engine: str, formula_name: str | None,
         )
         states, strengths = parse_tdx_gate_outputs(raw or {}, code)
     else:
-        ohlcv = build_gate_ohlcv(
+        ohlcv = _gate_ohlcv_with_retry(
             code, fetch_start, end, raise_gate_errors=raise_gate_errors)
         if ohlcv.is_empty():
             raise MarketGateUnavailableError(
-                f"门控基准 {code} 无法取数（无 K 线）。请确认该指数在通达信中已下载，"
+                f"门控基准 {code} 取数成功但无 K 线。请确认该指数在通达信中已下载，"
                 f"或在组合配置中改用其它基准指数。"
             )
         states, strengths = compute_gate_states(ohlcv)
@@ -2562,15 +2605,30 @@ def recompute_evaluation(db: Session, record_id: int) -> Union[None, str, dict]:
         for t in trades
     ]
     # 基准序列：口径与回测运行期一致（backtest_engine 用快照 benchmark_value
-    # 组成 [{"value": ...}]）；不传则 _compute_benchmark_return 恒返回 0，
-    # 重算后会把原记录的基准收益覆盖成 0。
+    # 组成 [{"value": ...}]）；不传则 _compute_benchmark_return 返回 None，
+    # 重算后会把原记录的无基准状态保留为 NULL，而不是误写成收益 0。
     bench_series = (
         [{"value": s.benchmark_value} for s in snaps if s.benchmark_value is not None]
         or None
     )
-    ev = Evaluator().evaluate(snap_dicts, benchmark_data=bench_series, trades=trade_objs)
+    try:
+        rec_params = (json.loads(rec.params_snapshot)
+                      if isinstance(rec.params_snapshot, str) else (rec.params_snapshot or {}))
+    except (TypeError, ValueError):
+        rec_params = {}
+    ps = db.get(PortfolioStrategy, rec.portfolio_strategy_id)
+    initial_capital = rec_params.get("initial_capital") or getattr(ps, "initial_capital", None)
+    strategy_initials = _strategy_initial_capitals(
+        getattr(ps, "strategies", []) if ps is not None else [], initial_capital)
+    ev = Evaluator().evaluate(
+        snap_dicts, benchmark_data=bench_series, trades=trade_objs,
+        initial_capital=initial_capital)
     if not ev:
         return {"status": "failed", "error": "快照序列无法产出评估结果"}
+    # 显式重算同时迁移旧快照的首日收益/累计收益，避免评估已切换而落库仍旧口径。
+    for stored, valued in zip(snaps, _with_returns(snap_dicts, initial_capital)):
+        stored.daily_return = valued["daily_return"]
+        stored.cumulative_return = valued["cumulative_return"]
 
     row = (
         db.query(BacktestEvaluation)
@@ -2613,10 +2671,16 @@ def recompute_evaluation(db: Session, record_id: int) -> Union[None, str, dict]:
             for s in srows
         ]
         s_trades = [t for t in trade_objs if t.strategy_id == sid]
-        # 策略层同样注入组合基准序列（与运行期一致），否则基准收益被重算为 0
-        sev = Evaluator().evaluate(s_dicts, benchmark_data=bench_series, trades=s_trades)
+        # 策略层注入组合基准及按 capital_ratio 分摊的初始权益，与运行期一致。
+        sev = Evaluator().evaluate(
+            s_dicts, benchmark_data=bench_series, trades=s_trades,
+            initial_capital=strategy_initials.get(sid))
         if not sev:
             continue
+        for stored, valued in zip(
+                srows, _with_returns(s_dicts, strategy_initials.get(sid))):
+            stored.daily_return = valued["daily_return"]
+            stored.cumulative_return = valued["cumulative_return"]
         ser = (
             db.query(BacktestEvaluation)
             .filter_by(backtest_record_id=record_id, target_type="strategy", target_id=sid)
@@ -3489,20 +3553,40 @@ def _dedup_daily_by_date(snaps: list) -> list:
     return list(by_date.values())
 
 
-def _with_returns(snaps: list) -> list:
-    """按 total_value 差分回填 daily_return / cumulative_return（首日 0/0）。
+def _strategy_initial_capitals(strategies: list, initial_capital) -> dict:
+    """与引擎共享现金分摊一致，计算每个策略的初始权益。"""
+    if initial_capital is None:
+        return {}
+    rows = list(strategies or [])
+    total = Decimal(str(initial_capital))
+    ratios = {
+        getattr(s, "id", getattr(s, "strategy_id", None)): Decimal(str(
+            getattr(s, "capital_ratio", 0) or 0))
+        for s in rows
+    }
+    sum_ratio = sum(ratios.values(), Decimal("0"))
+    n = max(len(rows), 1)
+    return {
+        sid: total * (ratio / sum_ratio) if sum_ratio > 0 else total / n
+        for sid, ratio in ratios.items()
+    }
 
-    引擎快照字典不含这两个键，落库前补齐；口径与 Evaluator._daily_returns
-    一致（基于日收盘 total_value）。prev/base 为 0 时防御为 0，不产生除零。
+
+def _with_returns(snaps: list, initial_capital=None) -> list:
+    """按初始权益回填 daily_return / cumulative_return，包含首日盈亏。
+
+    未提供初始权益的独立调用保留首个日末为基期；生产落库与重算必须显式传入。
+    prev/base 为 0 时防御为 0，不产生除零。
     """
     out = []
-    base = None
-    prev = None
+    base = Decimal(str(initial_capital)) if initial_capital is not None else None
+    prev = base
     for snap in snaps:
         v = snap["total_value"]
         if base is None:
-            dr, cum = 0.0, 0.0
             base = v
+            prev = v
+            dr, cum = 0.0, 0.0
         else:
             dr = float((v - prev) / prev) if prev else 0.0
             cum = float(v / base - 1) if base else 0.0
@@ -3512,8 +3596,10 @@ def _with_returns(snaps: list) -> list:
 
 
 def _persist_result(
-    db: Session, record_id: int, ps_id: int, result: dict, strategies: list
+    db: Session, record_id: int, ps_id: int, result: dict, strategies: list,
+    initial_capital=None,
 ) -> None:
+    strategy_initials = _strategy_initial_capitals(strategies, initial_capital)
     for trade in result["trades"]:
         db.add(BacktestTrade(
             backtest_record_id=record_id,
@@ -3532,7 +3618,8 @@ def _persist_result(
             transfer_fee=trade.transfer_fee,
             bar_time=trade.trade_time,
         ))
-    for snap in _with_returns(_dedup_daily_by_date(result["snapshots"])):
+    for snap in _with_returns(
+            _dedup_daily_by_date(result["snapshots"]), initial_capital):
         db.add(BacktestDailySnapshot(
             backtest_record_id=record_id,
             target_type="portfolio",
@@ -3570,7 +3657,8 @@ def _persist_result(
     strategy_snaps = result.get("strategy_snapshots") or {}
     strategy_evals = result.get("strategy_evaluations") or {}
     for sid, snaps in strategy_snaps.items():
-        for snap in _with_returns(_dedup_daily_by_date(snaps)):
+        for snap in _with_returns(
+                _dedup_daily_by_date(snaps), strategy_initials.get(sid)):
             db.add(BacktestDailySnapshot(
                 backtest_record_id=record_id,
                 target_type="strategy",
@@ -4487,16 +4575,18 @@ def build_cost_capacity(
     }
 
 
-def _capital_metric_row(snaps: list, values: List[float]) -> dict:
-    """用统一 Evaluator 计算一组净值的风险收益指标（只取本面板需要的字段）。"""
+def _capital_metric_row(snaps: list, values: List[float], initial_capital=None) -> dict:
+    """统一走 Evaluator；全期传初始权益，区间窗口由其首个净值自行起算。"""
     if len(values) < 2:
         return {}
     ev = Evaluator().evaluate([
         {"snap_date": s.snap_date, "total_value": v, "market_value": 0}
         for s, v in zip(snaps, values)
-    ])
+    ], initial_capital=initial_capital)
     days = max((snaps[-1].snap_date - snaps[0].snap_date).days, 1)
     years = max(days / 365.25, 1 / 365.25)
+    absolute_base = float(initial_capital) if initial_capital is not None else values[0]
+    absolute_pnl = values[-1] - absolute_base
     return {
         "total_return": _f(ev.get("total_return")),
         "annual_return": _f(ev.get("annual_return")),
@@ -4504,8 +4594,8 @@ def _capital_metric_row(snaps: list, values: List[float]) -> dict:
         "volatility": _f(ev.get("volatility")),
         "sharpe_ratio": _f(ev.get("sharpe_ratio")),
         "calmar_ratio": _f(ev.get("calmar_ratio")),
-        "absolute_pnl": round(values[-1] - values[0], 2),
-        "annual_absolute_pnl": round((values[-1] - values[0]) / years, 2),
+        "absolute_pnl": round(absolute_pnl, 2),
+        "annual_absolute_pnl": round(absolute_pnl / years, 2),
     }
 
 
@@ -4535,13 +4625,14 @@ def _fixed_capital_metric_row(snaps: list, nav: List[float], capacity: float,
     days = max((snaps[-1].snap_date - snaps[seg_start].snap_date).days, 1)
     years = max(days / 365.25, 1 / 365.25)
     total_return = (values[-1] - capacity) / capacity
-    annual_return = sum(returns) / len(returns) * 243 if returns else None
+    # 固定本金不复利，不能用 CAGR；按实际日历跨度做简单年化。
+    annual_return = total_return / years
     volatility = None
     if len(returns) >= 2:
         mean = sum(returns) / len(returns)
         volatility = math.sqrt(
             sum((value - mean) ** 2 for value in returns) / (len(returns) - 1)
-        ) * math.sqrt(243)
+        ) * math.sqrt(252)
     max_drawdown = _fixed_capital_drawdown(values, capacity)
     absolute_pnl = values[-1] - capacity
     return {
@@ -4549,8 +4640,8 @@ def _fixed_capital_metric_row(snaps: list, nav: List[float], capacity: float,
         "annual_return": round(annual_return, 6) if annual_return is not None else None,
         "max_drawdown": round(max_drawdown, 6) if max_drawdown is not None else None,
         "volatility": round(volatility, 6) if volatility is not None else None,
-        "sharpe_ratio": (round(annual_return / volatility, 4)
-                         if annual_return is not None and volatility else None),
+        "sharpe_ratio": (round((annual_return - RISK_FREE_RATE) / volatility, 4)
+                         if volatility and volatility > 0 else None),
         "calmar_ratio": (round(annual_return / max_drawdown, 4)
                          if annual_return is not None and max_drawdown else None),
         "absolute_pnl": round(absolute_pnl, 2),
@@ -4634,8 +4725,9 @@ def build_capital_caliber(snaps: list, trades: list, params_snapshot) -> Optiona
     有效名额取组合 max_holdings 与策略 max_positions 合计的严格上限；容量 C =
     min(Σ 策略仓位上限×该策略单仓上限, 组合名额上限×最大单仓)，多策略不再用
     最小单仓一刀切。净值首次达到 C 的日记为 seg_start：此前不计算固定本金收益；
-    此后 E=C+(NAV-NAV_ref)，日收益=日盈亏/C，年化=日均收益×243，回撤=权益峰谷
-    差/C。单仓上限固定是刻意的实盘约束。
+    此后 E=C+(NAV-NAV_ref)，日收益=日盈亏/C，年化=区间收益×365.25/日历天数
+    （固定本金不复利），波动率=日收益样本标准差×√252，回撤=权益峰谷差/C。
+    夏普与净值口径同样扣除 2% 无风险利率。单仓上限固定是刻意的实盘约束。
 
     两个口径必须同区间才可比：``nav`` 指 seg_start 起的净值口径（与容量口径同
     窗口），``nav_full`` 保留全期记账口径。混用会把「稀释」说小。
@@ -4768,7 +4860,7 @@ def build_capital_caliber(snaps: list, trades: list, params_snapshot) -> Optiona
         "nav": _capital_metric_row(seg_snaps, seg_nav),
         "nav_scope": "since_seg_start" if seg_start is not None else "full_period",
         # 全期记账口径：仍保留，供报告头与「稀释」对照
-        "nav_full": _capital_metric_row(snaps, nav),
+        "nav_full": _capital_metric_row(snaps, nav, params.get("initial_capital")),
         "capacity_metrics": _fixed_capital_metric_row(
             snaps, nav, capacity, seg_start),
         "yearly": yearly,
@@ -4935,8 +5027,9 @@ def build_reconciliation(snaps: list, trades: list, params_snapshot,
                          decisions: Optional[list] = None) -> dict:
     """P4：净值/收益/成交/现金勾稽自检；异常由前端标红。
 
-    已知外部现金流（分红、equity_cap distribute、资金池）存在时，现金勾稽只作
-    提示，不把无法从成交明细解释的分红/出金误判成引擎错账。
+    外部现金流（分红、equity_cap distribute、资金池）存在时，小额残差为“需复核”，
+    超过 max(1 元, 初始本金百万分之一) 为“重点复核”；无法仅凭差额断言合法出金
+    就是引擎错账。另做累计现金勾稽，避免逐日滚动基准吞掉同向小额漂移。
 
     ``decisions``（决策事件，可选）：现金分红不走成交明细、直接改账户现金，金额
     落在 ``corporate_action / cash_dividend`` 事件的 param_value 上（2026-12-08
@@ -4951,29 +5044,33 @@ def build_reconciliation(snaps: list, trades: list, params_snapshot,
     checks = []
 
     def add(key, label, max_error, tolerance, samples, note="", severity="error",
-            result: Optional[bool] = None):
+            result: Optional[bool] = None, tolerance_label: str = ""):
         passed = (None if not samples else max_error <= tolerance) if result is None else result
         checks.append({"key": key, "label": label, "passed": passed,
                        "max_error": max_error if samples else None,
-                       "tolerance": tolerance, "samples": samples,
-                       "severity": severity, "note": note})
+                       "tolerance": tolerance, "tolerance_label": tolerance_label or None,
+                       "samples": samples, "severity": severity, "note": note})
 
     identity_errors = [abs(float(s.total_value or 0) - float(s.cash or 0)
                            - float(s.market_value or 0)) for s in snaps]
+    # total_value/cash/market_value 均落库为两位小数，三项舍入误差上界为 0.015。
     add("nav_identity", "净值 = 现金 + 持仓市值",
-        max(identity_errors, default=0.0), 0.05, len(identity_errors))
+        max(identity_errors, default=0.0), 0.02, len(identity_errors))
 
     daily_errors = []
     cumulative_errors = []
     initial = float(params.get("initial_capital") or 0)
+    # 与 _with_returns / Evaluator 一致：生产回测从初始权益起算，包含首日盈亏。
+    # 老记录若仍按首个日末落库，重算/重新回测后才会切换到新口径。
+    cumulative_base = initial
     for i, snap in enumerate(snaps):
         current = float(snap.total_value or 0)
         if i > 0 and _f(snap.daily_return) is not None:
             prev = float(snaps[i - 1].total_value or 0)
             if prev > 0:
                 daily_errors.append(abs(float(snap.daily_return) - (current / prev - 1)))
-        if initial > 0 and _f(snap.cumulative_return) is not None:
-            cumulative_errors.append(abs(float(snap.cumulative_return) - (current / initial - 1)))
+        if cumulative_base > 0 and _f(snap.cumulative_return) is not None:
+            cumulative_errors.append(abs(float(snap.cumulative_return) - (current / cumulative_base - 1)))
     add("daily_return", "日收益与相邻净值一致", max(daily_errors, default=0.0),
         1e-5, len(daily_errors))
     add("cumulative_return", "累计收益与初始本金一致",
@@ -4986,12 +5083,16 @@ def build_reconciliation(snaps: list, trades: list, params_snapshot,
         expected = _trade_number(t, "price") * quantity
         error = abs(abs(_trade_number(t, "amount")) - expected)
         amount_errors.append(error)
-        # price 落库为 Numeric(10,3)，amount 为 Numeric(15,2)；成交额由未舍入
-        # 价格计算时，价格末位最多带来 0.0005 × 数量 的合理差异。
-        amount_within_precision.append(error <= 0.055 + 0.0005 * quantity)
+        # price 落库为 Numeric(10,3)，amount 为 Numeric(15,2)：价格末位最多带来
+        # 0.0005 × 数量，金额自身最多舍入 0.005；判定必须使用各笔自身阈值。
+        tolerance = 0.005 + 0.0005 * quantity
+        amount_within_precision.append(error <= tolerance)
+    amount_failures = amount_within_precision.count(False)
     add("trade_amount", "成交额 = 成交价 × 数量", max(amount_errors, default=0.0),
-        0.05, len(amount_errors),
-        note="另计入价格 3 位小数与金额 2 位小数的逐笔舍入容差",
+        0.005, len(amount_errors),
+        tolerance_label="逐笔：0.005 + 0.0005 × 数量",
+        note=("最大误差列为逐笔绝对误差最大值，结果按各笔自身阈值判定"
+              + (f"；超阈 {amount_failures} 笔" if amount_failures else "")),
         result=all(amount_within_precision) if amount_errors else None)
 
     cash_errors = []
@@ -5015,43 +5116,63 @@ def build_reconciliation(snaps: list, trades: list, params_snapshot,
         cash = _f(d.get("param_value"))
         if day is not None and cash:
             corporate_cash[day] = corporate_cash.get(day, 0.0) + float(cash)
-    for i in range(1, len(snaps)):
+    flow_by_day: Dict[date, float] = {}
+    for day, day_trades in by_day.items():
         flow = 0.0
-        for t in by_day.get(snaps[i].snap_date, []):
+        for t in day_trades:
             kind = str(getattr(t.trade_type, "value", t.trade_type)).upper()
             amount = abs(_trade_number(t, "amount"))
             fees = (_trade_number(t, "commission") + _trade_number(t, "stamp_duty")
                     + _trade_number(t, "transfer_fee"))
             flow += (amount - fees) if kind == "SELL" else -(amount + fees)
-        expected_cash = (float(snaps[i - 1].cash or 0) + flow
-                         + corporate_cash.get(snaps[i].snap_date, 0.0))
+        flow_by_day[day] = flow
+    for i in range(1, len(snaps)):
+        day = snaps[i].snap_date
+        expected_cash = (float(snaps[i - 1].cash or 0) + flow_by_day.get(day, 0.0)
+                         + corporate_cash.get(day, 0.0))
         cash_errors.append(abs(float(snaps[i].cash or 0) - expected_cash))
     if snaps and initial > 0:
-        flow = 0.0
-        for t in by_day.get(snaps[0].snap_date, []):
-            kind = str(getattr(t.trade_type, "value", t.trade_type)).upper()
-            amount = abs(_trade_number(t, "amount"))
-            fees = (_trade_number(t, "commission") + _trade_number(t, "stamp_duty")
-                    + _trade_number(t, "transfer_fee"))
-            flow += (amount - fees) if kind == "SELL" else -(amount + fees)
+        day = snaps[0].snap_date
         cash_errors.append(abs(
             float(snaps[0].cash or 0)
-            - (initial + flow + corporate_cash.get(snaps[0].snap_date, 0.0))))
+            - (initial + flow_by_day.get(day, 0.0) + corporate_cash.get(day, 0.0))))
     external_flows = bool((params.get("corporate_actions") or {}).get("enabled")) or \
         params.get("equity_cap_mode") == "distribute" or bool(params.get("capital_pool"))
+    # 外部现金流可能未逐笔落库：小额残差为“需复核”，大额为“重点复核”。
+    # 合法出金与错账仅凭净值差无法区分，不能直接把大额外部现金流判为 error。
+    cash_review_threshold = max(1.0, initial * 1e-6)
+
+    def cash_severity(error: float) -> str:
+        if not external_flows:
+            return "error"
+        return "info" if error <= cash_review_threshold else "warning"
+
     _ca_total = sum(corporate_cash.values())
     _ca_note = (
         ("；已按 corporate_action 事件逐笔抵扣现金分红 %s 元（%d 天）"
          % (f"{_ca_total:,.2f}", len(corporate_cash)))
         if corporate_cash else "")
-    add("cash_flow", "现金变化 = 成交净现金流", max(cash_errors, default=0.0),
+    cash_max_error = max(cash_errors, default=0.0)
+    add("cash_flow", "现金变化 = 成交净现金流", cash_max_error,
         0.05, len(cash_errors),
-        note=("存在公司行为/出金/资金池时，差异可能来自未逐笔落库的外部现金流"
+        note=(f"外部现金流残差不超过 {cash_review_threshold:.2f} 元时需复核，超过时重点复核"
               if external_flows else "") + _ca_note,
-        severity="info" if external_flows else "error")
+        severity=cash_severity(cash_max_error))
+    if snaps and initial > 0:
+        total_flow = sum(flow_by_day.get(s.snap_date, 0.0) for s in snaps)
+        total_corporate = sum(corporate_cash.get(s.snap_date, 0.0) for s in snaps)
+        cumulative_cash_error = abs(
+            float(snaps[-1].cash or 0) - (initial + total_flow + total_corporate))
+        add("cash_cumulative", "累计现金变化 = 累计成交净现金流",
+            cumulative_cash_error, 0.05, 1,
+            note="捕捉逐日低于容差但同向累计的现金漂移",
+            severity=cash_severity(cumulative_cash_error))
+    else:
+        add("cash_cumulative", "累计现金变化 = 累计成交净现金流", 0.0, 0.05, 0)
 
     if evaluations:
-        nav_metrics = _capital_metric_row(snaps, [float(s.total_value or 0) for s in snaps])
+        nav_metrics = _capital_metric_row(
+            snaps, [float(s.total_value or 0) for s in snaps], initial)
         for key, label in (("total_return", "评估总收益 vs 净值重算"),
                            ("max_drawdown", "评估最大回撤 vs 净值重算")):
             actual = evaluations.get(key)
@@ -5060,21 +5181,33 @@ def build_reconciliation(snaps: list, trades: list, params_snapshot,
             add("evaluation_" + key, label, max(errors, default=0.0), 2e-4, len(errors))
 
     strategy_errors = []
+    duplicate_strategy_points = 0
     if strategy_snapshots:
         by_date: Dict[str, float] = {}
+        seen_points = set()
         for strategy in strategy_snapshots:
             for point in strategy.get("curve") or []:
                 if point.get("snap_date") and point.get("total_value") is not None:
-                    by_date[point["snap_date"]] = by_date.get(point["snap_date"], 0.0) + float(point["total_value"])
+                    point_key = (strategy.get("strategy_id"), point["snap_date"])
+                    if point_key in seen_points:
+                        duplicate_strategy_points += 1
+                        continue
+                    seen_points.add(point_key)
+                    day = point["snap_date"]
+                    by_date[day] = by_date.get(day, 0.0) + float(point["total_value"])
         for snap in snaps:
             key = snap.snap_date.isoformat()
             if key in by_date:
                 strategy_errors.append(abs(by_date[key] - float(snap.total_value or 0)))
     add("strategy_sum", "策略净值之和 = 组合净值", max(strategy_errors, default=0.0),
-        0.05, len(strategy_errors))
+        0.05, len(strategy_errors),
+        note=(f"同一策略同日存在 {duplicate_strategy_points} 条重复快照，已去重"
+              if duplicate_strategy_points else ""),
+        result=False if duplicate_strategy_points else None)
 
     hard_failed = any(c["passed"] is False and c["severity"] == "error" for c in checks)
-    info_failed = any(c["passed"] is False and c["severity"] == "info" for c in checks)
+    info_failed = any(
+        c["passed"] is False and c["severity"] in ("info", "warning") for c in checks)
     return _json_safe({
         "version": "reconciliation_v1",
         "status": "error" if hard_failed else "warning" if info_failed else "ok",
@@ -5510,17 +5643,13 @@ def build_crisis_verification(snapshots: list) -> list:
         # 首日（原实现只在窗口内取，两侧相差一个交易日收益，窗口首日大涨/大跌
         # 时会系统性偏移超额，足以翻转 5pp 阈值的 defensive/exposed 判定）。
         base_bv = by_date[base_day].get("benchmark_value")
-        bench_vals = []
-        if base_bv is not None:
-            bench_vals.append(float(base_bv))
-        for d in in_window:
-            bv = by_date[d].get("benchmark_value")
-            if bv is not None:
-                bench_vals.append(float(bv))
-        if len(bench_vals) >= 2:
-            benchmark_return = bench_vals[-1] / bench_vals[0] - 1.0
-        else:
-            benchmark_return = None
+        end_bv = by_date[in_window[-1]].get("benchmark_value")
+        # 任一侧端点缺基准都不能用“剩余首末值”拼接，否则与策略窗口错位。
+        benchmark_return = (
+            float(end_bv) / float(base_bv) - 1.0
+            if base_bv is not None and end_bv is not None and float(base_bv) != 0
+            else None
+        )
         # 窗口内最大回撤（total_value 峰谷）
         peak = None
         max_dd = None
@@ -6763,7 +6892,7 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         if _cap_warning:
             warnings.append(_cap_warning)
 
-        _persist_result(db, record_id, ps.id, result, strategies)
+        _persist_result(db, record_id, ps.id, result, strategies, ps.initial_capital)
         t8 = datetime.now()
         _log_timing(f"[回测#{record_id}] 结果持久化: {(t8-t7).total_seconds():.1f}s")
         _log_timing(f"[回测#{record_id}] 总耗时: {(t8-t0).total_seconds():.1f}s")
@@ -6872,23 +7001,31 @@ def aggregate_run_group(per_portfolio: dict, initial_total: Decimal) -> dict:
     「若把这些组合放在同一个账户里跑」的净值形状。仅作展示/对照，不落
     backtest_daily_snapshots（逐组合记录里已有原始快照）。
     """
-    by_date: Dict[date, Decimal] = {}
-    for res in per_portfolio.values():
-        for snap in _dedup_daily_by_date(res.get("snapshots") or []):
-            d = snap["snap_date"]
-            by_date[d] = by_date.get(d, Decimal("0")) + Decimal(
-                str(snap.get("total_value") or 0))
-    dates = sorted(by_date)
+    # 先保留每个组合自己的日序列，再在全局日期轴上逐组合前值携带。
+    # 直接汇总“当天恰好有快照的成员”会在成员缺口日凭空丢掉其全部市值。
+    by_portfolio: Dict[int, Dict[date, Decimal]] = {}
+    all_dates = set()
+    for portfolio_id, res in per_portfolio.items():
+        curve = {
+            snap["snap_date"]: Decimal(str(snap.get("total_value") or 0))
+            for snap in _dedup_daily_by_date(res.get("snapshots") or [])
+        }
+        by_portfolio[portfolio_id] = curve
+        all_dates.update(curve)
     series: List[dict] = []
-    last = Decimal("0")
-    for d in dates:
-        last = by_date.get(d, last)
-        series.append({"date": d.isoformat(), "total_value": str(last)})
-    first_value = series[0]["total_value"] if series else "0"
+    last_by_portfolio: Dict[int, Decimal] = {}
+    for d in sorted(all_dates):
+        total = Decimal("0")
+        for portfolio_id, curve in by_portfolio.items():
+            if d in curve:
+                last_by_portfolio[portfolio_id] = curve[d]
+            total += last_by_portfolio.get(portfolio_id, Decimal("0"))
+        series.append({"date": d.isoformat(), "total_value": str(total)})
     final = Decimal(series[-1]["total_value"]) if series else Decimal("0")
     try:
+        # 组合级合计收益直接对初始总资金负责，包含首日盈亏。
         total_return = (
-            float(final / Decimal(first_value) - 1) if Decimal(first_value) else None
+            float(final / initial_total - 1) if initial_total and initial_total > 0 else None
         )
     except (ArithmeticError, ValueError):
         total_return = None
@@ -7294,7 +7431,7 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
                 if d.get("portfolio_id") in (None, ps.id)
             ]
             per_portfolio[ps.id] = res
-            _persist_result(db, records[ps.id], ps.id, res, e["strategies"])
+            _persist_result(db, records[ps.id], ps.id, res, e["strategies"], ps.initial_capital)
             rec = db.get(BacktestRecord, records[ps.id])
             if rec is not None:
                 rec.status = "completed"

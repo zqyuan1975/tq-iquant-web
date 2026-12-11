@@ -410,7 +410,7 @@ def test_benchmark_filled_into_snapshots_and_evaluated():
 
 
 def test_no_benchmark_data_no_curve():
-    """不传 benchmark_data → 快照 benchmark_value 全 None，benchmark_return 退化为 0。"""
+    """不传 benchmark_data → 快照和收益均为 None，不伪装成基准收益 0%。"""
     stock = "000001.SZ"
     klines = _klines(stock, [
         (datetime(2026, 7, 29), Decimal("10"), Decimal("10.3"), Decimal("9.9"), Decimal("10.2"), 1000),
@@ -429,7 +429,7 @@ def test_no_benchmark_data_no_curve():
 
     snaps = result["snapshots"]
     assert all(s["benchmark_value"] is None for s in snaps)
-    assert result["evaluations"]["benchmark_return"] == Decimal("0")
+    assert result["evaluations"]["benchmark_return"] is None
 
 
 

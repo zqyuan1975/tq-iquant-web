@@ -474,6 +474,30 @@ describe('StockPools.vue — 待确认成分变更提示（pool_change_detect）
     await flushPromises()
     expect(w.text()).not.toContain('条待确认')
   })
+
+  it('同步落地取消或失败时保留告警，只有成功才消解', async () => {
+    const pending = { id: 5, pool_id: 1, pool_code: 'TQCS', pool_name: 'tq自选', source: 'tdx_detect',
+      status: 'pending', digest: 'abc', added: ['600000.SH'], removed: [], detected_at: '2026-12-10T09:00:00', resolved_at: null }
+    ;(getPoolAlerts as any).mockResolvedValue([pending])
+    vi.stubGlobal('confirm', () => false)
+    const w = mount(StockPools)
+    await flushPromises()
+    const vm = w.vm as any
+
+    await vm.syncFromAlert(pending)
+    expect(syncStockPool).not.toHaveBeenCalled()
+    expect(resolvePoolAlert).not.toHaveBeenCalled()
+
+    vi.stubGlobal('confirm', () => true)
+    vi.stubGlobal('alert', vi.fn())
+    ;(syncStockPool as any).mockRejectedValueOnce(new Error('TQ 断线'))
+    await vm.syncFromAlert(pending)
+    expect(resolvePoolAlert).not.toHaveBeenCalled()
+
+    ;(syncStockPool as any).mockResolvedValueOnce({ id: 1, code: 'TQCS' })
+    await vm.syncFromAlert(pending)
+    expect(resolvePoolAlert).toHaveBeenCalledWith(5)
+  })
 })
 
 describe('StockPools.vue — TQ 单通道同步互斥', () => {

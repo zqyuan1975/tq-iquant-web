@@ -725,8 +725,11 @@ export interface ReconciliationCheck {
   passed: boolean | null
   max_error: number | null
   tolerance: number
+  // 逐笔阈值类检查（成交额）的容差不是单一数字，给可读的阈值表达式；
+  // 为空时前端回落到 tolerance 的指数表示。
+  tolerance_label?: string | null
   samples: number
-  severity: 'error' | 'info'
+  severity: 'error' | 'warning' | 'info'
   note: string
 }
 export interface ReconciliationResult {
@@ -1435,8 +1438,19 @@ export async function getIndexPoolStocks(poolId: number) {
   const res = await api.get<ApiResponse<TdxPoolStockItem[]>>(`/stock-pools/index/${poolId}/stocks`)
   return res.data.data
 }
+export interface IndexPoolSyncResult {
+  id: number
+  code: string
+  name: string
+  index_code: string
+  stock_count: number
+  version: number
+  changed: boolean
+  added: string[]
+  removed: string[]
+}
 export async function syncIndexPools(req: { codes?: string[] }) {
-  const res = await api.post<ApiResponse<IndexPoolItem[]>>('/stock-pools/index/sync', req)
+  const res = await api.post<ApiResponse<IndexPoolSyncResult[]>>('/stock-pools/index/sync', req)
   return res.data.data
 }
 

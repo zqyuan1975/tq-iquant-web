@@ -96,15 +96,41 @@ def _row(status=50, ref="BRIDGE123", code="000001", direction=48,
             "price": price, "status": status, "insert_fabricated": False}
 
 
+def test_existing_ref_miss_never_falls_back_to_same_shape_order(db):
+    """有委托号时精确未命中即未匹配，不得误绑同代码/方向/数量的其他单。"""
+    from core.chan.chan_order_worker import _match_row
+
+    r = _make_submitted(db, order_ref="BRIDGE123", qty=1000)
+    other = _row(status=56, ref="OTHER", filled=1000)
+    assert _match_row([other], r, qty_expected=1000) is None
+
+
 def test_full_fill_backfills_sheet(db):
     r = _make_submitted(db)
     d = FakeDispatcher(rows=[_row(status=56, filled=1000, price=10.05)],
-                       deals=[{"volume": 600, "price": 10.04},
-                              {"volume": 400, "price": 10.06}])
+                       deals=[{"order_ref": "BRIDGE123", "volume": 600, "price": 10.04},
+                              {"order_ref": "OTHER", "volume": 5000, "price": 88.8},
+                              {"order_id": "BRIDGE123", "volume": 400, "price": 10.06}])
     action = _run(db, r, d)
     assert action == "filled"
     assert r.status == "filled" and int(r.filled_qty) == 1000
     assert abs(float(r.filled_price) - 10.048) < 1e-6   # 600×10.04+400×10.06 加权
+
+
+def test_legacy_sheet_without_ref_uses_limit_price_not_book_average(db):
+    """无委托号（legacy 通达信）→ 用委托价回填，不拿全账户成交换算均价。
+
+    回归（2026-12-10 审计）：旧实现 `query_deals()` 不带参返回当日所有成交，
+    600股别的票 + 本单成交会被一起加权，污染持仓成本与止盈止损基准。
+    """
+    r = _make_submitted(db, order_ref="", qty=1000, entry=10.0)
+    d = FakeDispatcher(rows=[_row(status=56, filled=1000, price=10.0)],
+                       deals=[{"volume": 5000, "price": 88.8},   # 其它标的的成交
+                              {"volume": 1000, "price": 10.02}])
+    action = _run(db, r, d)
+    assert action == "filled"
+    assert int(r.filled_qty) == 1000
+    assert float(r.filled_price) == pytest.approx(10.0), "混算全账户成交价"
 
 
 def test_partial_cancel_backfills_filled_part_only(db):

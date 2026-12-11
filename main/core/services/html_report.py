@@ -639,12 +639,13 @@ def _reconciliation_section(detail: dict) -> str:
     for check in reconciliation.get("checks") or []:
         passed = check.get("passed")
         result = ("无样本" if passed is None else "通过" if passed else
-                  "需复核" if check.get("severity") == "info" else "失败")
+                  "需复核" if check.get("severity") == "info" else
+                  "重点复核" if check.get("severity") == "warning" else "失败")
         max_error = check.get("max_error")
         rows.append([
             esc(check.get("label")), result,
             "—" if max_error is None else f"{float(max_error):.3e}",
-            f"{float(check.get('tolerance') or 0):.1e}",
+            esc(check.get("tolerance_label") or f"{float(check.get('tolerance') or 0):.1e}"),
             str(check.get("samples") or 0), esc(check.get("note") or "—"),
         ])
         failed = passed is False and check.get("severity") == "error"
@@ -2378,7 +2379,10 @@ def _strategy_eval_section(detail: dict) -> str:
     if not ev and not sevs:
         return ""
     title = "六、策略绩效评估"
-    body = []
+    body = [
+        '<p class="note">总收益、累计收益与回撤从回测初始权益起算，包含首日盈亏；'
+        '超额最大回撤采用几何相对净值 (1+策略日收益)/(1+基准日收益) 累乘。</p>'
+    ]
     if ev:
         cards = "".join([
             _kpi("总收益", pct(ev.get("total_return")), value_cls=cls(ev.get("total_return"))),

@@ -86,7 +86,7 @@ def compute_relative_metrics_core(
     - Jensen α：对齐窗口 CAGR 口径，α = CAGR_s − rf − β(CAGR_b − rf)
     - 年化超额/跟踪误差/IR：active 日收益算术口径，IR = 年化超额 / TE
     - 上/下行捕获率：基准上涨/下跌日中双方日均收益之比；无对应日样本 → None
-    - 超额回撤：cumprod(1+active) 曲线的最大回撤（≥0）
+    - 超额回撤：几何相对净值 cumprod((1+rs)/(1+rb)) 的最大回撤（≥0）
     """
     none_result = {k: None for k in REL_METRIC_KEYS}
     n = len(rs)
@@ -128,11 +128,19 @@ def compute_relative_metrics_core(
         if down_b and down_mean_b != 0 else None
     )
 
+    # 只有最大超额回撤切换到几何相对净值；active 仍用于年化超额/TE/IR。
+    # 基准单日 <= -100% 时相对净值无定义，整项返回 None，不能跳过该日续接。
+    relative = []
+    for s, b in zip(rs, rb):
+        if b <= -1:
+            relative = []
+            break
+        relative.append((1 + s) / (1 + b) - 1)
     equity = 1.0
     peak = 1.0
-    excess_dd = 0.0
-    for a in active:
-        equity *= 1 + a
+    excess_dd = 0.0 if len(relative) == n else None
+    for r in relative:
+        equity *= 1 + r
         if equity > peak:
             peak = equity
         dd = (peak - equity) / peak
@@ -157,23 +165,31 @@ class Evaluator:
         snapshots: List[dict],
         benchmark_data: Optional[List[dict]] = None,
         trades: Optional[List] = None,
+        initial_capital=None,
     ) -> dict:
         if len(snapshots) < 2:
             return {}
 
-        # 日频聚合行（每日最后一根 bar）：日收益/仓位/持仓结构/路径指标统一从这里出
+        # 日频聚合行（每日最后一根 bar）。生产调用传入初始权益后，在它前面
+        # 增加回测开始锚点：首日交易盈亏进入收益、波动率、回撤与路径指标。
         daily_rows = self._daily_rows(snapshots)
-        daily_returns = self._returns_from_rows(daily_rows)
-        # #6: 路径指标（max_drawdown/ulcer/r2/recovery_days）也走日聚合序列，
-        # 避免分钟回测日内多 bar 的中间值污染（与 sharpe/sortino 口径一致）。
         daily_values = [r["total_value"] for r in daily_rows]
-        daily_n = len(daily_values)
+        if initial_capital is not None:
+            start_val = Decimal(str(initial_capital))
+            metric_rows = [{
+                "date": daily_rows[0]["date"], "total_value": start_val,
+                "market_value": Decimal("0"), "positions": None,
+            }] + daily_rows
+        else:
+            # 独立调用未提供初始权益时保持原“首个日末净值”口径。
+            start_val = daily_values[0]
+            metric_rows = daily_rows
+        daily_returns = self._returns_from_rows(metric_rows)
+        path_values = [r["total_value"] for r in metric_rows]
+        daily_n = len(path_values)
 
-        # total_return 同走日聚合首尾（与落库日快照口径一致）：分钟级回测首日
-        # 第一根 bar（尚未成交，恒等于初始资金）不作起点，消除引擎值与按落库
-        # 日快照重算值的偏差（审计实测 #4：0.8911 vs 0.8879，差=首日日内盈亏），
-        # annual_return 及其派生 sharpe/sortino/calmar 随之对齐。
-        start_val = daily_values[0]
+        # total_return 从回测初始权益到期末；annual_return 及 sharpe/sortino/calmar
+        # 同步使用该全期口径。分钟级回测仍先聚合到每日最后一个 bar。
         end_val = daily_values[-1]
         # 分母保护（2026-11-16）：首日净值为 0（极端参数/外部改动）时不得抛
         # Decimal DivisionByZero 中断整条评估，与逐日收益处 prev<=0 跳过同口径。
@@ -185,9 +201,9 @@ class Evaluator:
         years = max(days / 365.25, 1 / 365.25)
         annual_return = (1 + float(total_return)) ** (1 / years) - 1 if total_return > -1 else -1
 
-        peak = daily_values[0]
+        peak = path_values[0]
         max_dd = Decimal("0")
-        for v in daily_values:
+        for v in path_values:
             if v > peak:
                 peak = v
             # 分母保护：峰值 <=0 时回撤无定义，跳过该点（同 total_return 口径）。
@@ -234,9 +250,9 @@ class Evaluator:
         else:
             cvar = None
 
-        peak_u = daily_values[0]
+        peak_u = path_values[0]
         dd_sq_sum = Decimal("0")
-        for v in daily_values:
+        for v in path_values:
             if v > peak_u:
                 peak_u = v
             # 分母保护（同 total_return/max_drawdown）：峰值 <=0 时回撤无定义，
@@ -247,7 +263,7 @@ class Evaluator:
 
         if daily_n > 2:
             xs = list(range(daily_n))
-            ys = [float(v) for v in daily_values]
+            ys = [float(v) for v in path_values]
             mean_x = sum(xs) / daily_n
             mean_y = sum(ys) / daily_n
             num = sum((x - mean_x) * (y - mean_y) for x, y in zip(xs, ys))
@@ -263,11 +279,11 @@ class Evaluator:
         benchmark_return = self._compute_benchmark_return(benchmark_data)
 
         # ---- 回撤恢复天数（#6: 按日聚合序列算，不被日内多 bar 污染）----
-        daily_snaps = [
+        path_snaps = [
             {"snap_date": r["date"], "total_value": r["total_value"]}
-            for r in daily_rows
+            for r in metric_rows
         ]
-        recovery = self._compute_recovery_days(daily_snaps, daily_values)
+        recovery = self._compute_recovery_days(path_snaps, path_values)
 
         # ---- 基准相对指标（基于快照内 benchmark_value 按日对齐）----
         relative = self._compute_relative_metrics(snapshots)
@@ -278,7 +294,7 @@ class Evaluator:
         position_structure = self._compute_position_structure(daily_rows)
 
         # ---- 路径 / 分布（FR-3）----
-        path_metrics = self._compute_path_metrics(daily_rows, daily_returns)
+        path_metrics = self._compute_path_metrics(metric_rows, daily_returns)
 
         # 极短窗口（3 个交易日翻倍）CAGR 可超 1e27，零波动时下行偏差又可能是 NaN：
         # 默认 quantize 会抛 InvalidOperation 把整条评估打断。统一走 _q（NaN/Inf
@@ -462,13 +478,14 @@ class Evaluator:
     # 基准收益
     # ========================================================================
     @staticmethod
-    def _compute_benchmark_return(benchmark_data: Optional[List[dict]]) -> Decimal:
+    def _compute_benchmark_return(benchmark_data: Optional[List[dict]]) -> Optional[Decimal]:
+        # 无基准/样本不足与基准真实收益 0 必须区分；前端对 None 显示“—”。
         if not benchmark_data or len(benchmark_data) < 2:
-            return Decimal("0")
+            return None
         start_val = Decimal(str(benchmark_data[0]["value"]))
         end_val = Decimal(str(benchmark_data[-1]["value"]))
-        if start_val == 0:
-            return Decimal("0")
+        if start_val <= 0:
+            return None
         result = (end_val - start_val) / start_val
         return result.quantize(Decimal("0.0001"))
 

@@ -342,10 +342,10 @@ def test_run_backtest_backfills_daily_and_cumulative_return(db_session, monkeypa
     ]
     strategy_snapshots = {
         strat_id: [
-            {"snap_date": date(2026, 7, 29), "total_value": Decimal("50000"),
-             "cash": Decimal("50000"), "market_value": Decimal("0"), "positions": []},
-            {"snap_date": date(2026, 7, 30), "total_value": Decimal("50500"),
-             "cash": Decimal("50200"), "market_value": Decimal("300"), "positions": []},
+            {"snap_date": date(2026, 7, 29), "total_value": Decimal("100000"),
+             "cash": Decimal("100000"), "market_value": Decimal("0"), "positions": []},
+            {"snap_date": date(2026, 7, 30), "total_value": Decimal("100500"),
+             "cash": Decimal("100200"), "market_value": Decimal("300"), "positions": []},
         ]
     }
     fake_result = {
@@ -377,8 +377,8 @@ def test_run_backtest_backfills_daily_and_cumulative_return(db_session, monkeypa
     assert len(s_rows) == 2
     assert float(s_rows[0].daily_return) == 0.0
     assert float(s_rows[0].cumulative_return) == 0.0
-    assert abs(float(s_rows[1].daily_return) - 0.01) < 1e-6
-    assert abs(float(s_rows[1].cumulative_return) - 0.01) < 1e-6
+    assert abs(float(s_rows[1].daily_return) - 0.005) < 1e-6
+    assert abs(float(s_rows[1].cumulative_return) - 0.005) < 1e-6
 
 
 def test_run_backtest_empty_klines_marks_failed_not_completed(db_session, monkeypatch):
@@ -1987,6 +1987,29 @@ def test_recompute_evaluation_updates_existing_row_in_place(db_session):
     assert rows[0].beta == Decimal("0.5000")
 
 
+def test_recompute_evaluation_migrates_first_day_returns(db_session):
+    """旧快照首日 0/0 在显式重算后迁移到初始本金口径。"""
+    rec, ps = _seed_record(db_session)
+    for day, value in ((date(2024, 1, 2), 110000), (date(2024, 1, 3), 121000)):
+        db_session.add(BacktestDailySnapshot(
+            backtest_record_id=rec.id, target_type="portfolio", target_id=ps.id,
+            snap_date=day, total_value=Decimal(str(value)),
+            cash=Decimal("100000"), market_value=Decimal(str(value - 100000)),
+            daily_return=Decimal("0"), cumulative_return=Decimal("0"),
+        ))
+    db_session.commit()
+
+    out = svc.recompute_evaluation(db_session, rec.id)
+    assert out["status"] == "ok"
+    rows = db_session.query(BacktestDailySnapshot).filter_by(
+        backtest_record_id=rec.id, target_type="portfolio",
+    ).order_by(BacktestDailySnapshot.snap_date).all()
+    assert float(rows[0].daily_return) == pytest.approx(0.1)
+    assert float(rows[0].cumulative_return) == pytest.approx(0.1)
+    assert float(rows[1].cumulative_return) == pytest.approx(0.21)
+    assert out["evaluations"]["total_return"] == pytest.approx(0.21)
+
+
 def test_recompute_evaluation_none_for_missing_record(db_session):
     assert svc.recompute_evaluation(db_session, 9999) is None
 
@@ -2611,6 +2634,18 @@ def test_crisis_outperform_benchmark_counts_as_defensive():
     assert w["min_cash_ratio"] < 0.70
     assert w["verdict"] == "defensive"
     assert "跑赢" in w["reason"]
+
+
+def test_crisis_benchmark_requires_matching_endpoints():
+    """危机窗口首日缺基准时，不能用剩余首末值拼出基准收益。"""
+    snaps = [
+        _snap(date(2023, 12, 29), 100, 20, None),  # 实际基期缺基准
+        _snap(date(2024, 1, 2), 90, 20, 900),
+        _snap(date(2024, 1, 31), 80, 20, 990),
+    ]
+    row = next(r for r in svc.build_crisis_verification(snaps) if r["key"] == "2024_liquidity")
+    assert row["strategy_return"] == pytest.approx(-0.2)
+    assert row["benchmark_return"] is None
 
 
 def test_crisis_windows_supplemented_from_2008():
@@ -3983,8 +4018,11 @@ def test_capital_caliber_caps_denominator_after_nav_reaches_capacity():
     assert out["nav"]["max_drawdown"] == pytest.approx(0.5, abs=1e-4)
     assert out["capacity_metrics"]["max_drawdown"] == pytest.approx(
         7 / 12, abs=1e-4)
-    # 封顶段日收益 = -7/12、+9/12；年化是算术日均×243，不是 CAGR。
-    assert out["capacity_metrics"]["annual_return"] == pytest.approx(20.25)
+    # 固定本金不复利：2 天收益 2/12，按实际日历跨度简单年化。
+    assert out["capacity_metrics"]["annual_return"] == pytest.approx(30.4375)
+    metrics = out["capacity_metrics"]
+    assert metrics["sharpe_ratio"] == pytest.approx(
+        (metrics["annual_return"] - 0.02) / metrics["volatility"], abs=0.001)
     assert out["capacity_metrics"]["total_return"] == pytest.approx(2 / 12, abs=1e-6)
     assert out["capacity_metrics"]["absolute_pnl"] == 2_000_000
     assert out["yearly"][0]["capacity_pnl"] == 2_000_000
@@ -4214,6 +4252,42 @@ def test_reconciliation_passes_and_flags_nav_identity_error():
     assert next(c for c in bad["checks"] if c["key"] == "nav_identity")["passed"] is False
 
 
+def test_reconciliation_cumulative_uses_initial_capital_including_first_day():
+    """首日有盈亏时，落库与勾稽均从初始本金起算。"""
+    raw = [
+        {"snap_date": date(2024, 1, 2), "total_value": 110, "cash": 100, "market_value": 10},
+        {"snap_date": date(2024, 1, 3), "total_value": 121, "cash": 100, "market_value": 21},
+    ]
+    valued = svc._with_returns(raw, 100)
+    assert valued[0]["daily_return"] == pytest.approx(0.1)
+    assert valued[0]["cumulative_return"] == pytest.approx(0.1)
+    assert valued[1]["cumulative_return"] == pytest.approx(0.21)
+    stored = [SimpleNamespace(**s) for s in valued]
+    out = svc.build_reconciliation(stored, [], {"initial_capital": 100})
+    check = next(c for c in out["checks"] if c["key"] == "cumulative_return")
+    assert check["passed"] is True
+    assert check["max_error"] <= check["tolerance"]
+    assert out["status"] == "ok"
+
+
+def test_aggregate_run_group_carries_each_portfolio_forward():
+    """成员缺口日前值携带，合计收益按初始总资金而不是首个合计日末。"""
+    per = {
+        1: {"snapshots": [
+            {"snap_date": date(2024, 1, 2), "total_value": 80},
+            {"snap_date": date(2024, 1, 3), "total_value": 90},
+        ]},
+        2: {"snapshots": [
+            {"snap_date": date(2024, 1, 2), "total_value": 100},
+            # 次日缺快照：必须携带 100，不能把组合净值从 180 错降到 90。
+        ]},
+    }
+    out = svc.aggregate_run_group(per, Decimal("200"))
+    assert [Decimal(r["total_value"]) for r in out["series"]] == [Decimal("180"), Decimal("190")]
+    assert out["final_value"] == "190"
+    assert out["total_return"] == -0.05
+
+
 def test_reconciliation_deducts_corporate_dividend_cash():
     """分红现金不走成交明细（2026-12-08）：按 corporate_action 事件逐笔抵扣后无差额。"""
     days = [date(2025, 1, 2), date(2025, 1, 3)]
@@ -4258,6 +4332,95 @@ def test_reconciliation_trade_amount_allows_price_storage_rounding():
     trade.amount = Decimal("601741.11")
     bad = svc.build_reconciliation(snaps, [trade], {"initial_capital": 1000000})
     assert next(c for c in bad["checks"] if c["key"] == "trade_amount")["passed"] is False
+
+
+def test_reconciliation_trade_amount_checks_each_trade_threshold():
+    """大单误差在自身阈值内，也不能掩盖小单超过自身阈值。"""
+    snaps = [
+        SimpleNamespace(snap_date=date(2026, 1, 5), total_value=10000, cash=10000,
+                        market_value=0, daily_return=None, cumulative_return=None),
+        SimpleNamespace(snap_date=date(2026, 1, 6), total_value=10000, cash=10000,
+                        market_value=0, daily_return=None, cumulative_return=None),
+    ]
+    large = SimpleNamespace(
+        bar_time=datetime(2026, 1, 5), trade_type="BUY", quantity=257500,
+        price=10, amount=Decimal("2575121.11"), commission=0, stamp_duty=0, transfer_fee=0)
+    small = SimpleNamespace(
+        bar_time=datetime(2026, 1, 5), trade_type="BUY", quantity=100,
+        price=10, amount=Decimal("1000.06"), commission=0, stamp_duty=0, transfer_fee=0)
+
+    out = svc.build_reconciliation(snaps, [large, small], {"initial_capital": 10000})
+    check = next(c for c in out["checks"] if c["key"] == "trade_amount")
+    assert check["max_error"] == pytest.approx(121.11)
+    assert check["tolerance_label"] == "逐笔：0.005 + 0.0005 × 数量"
+    assert check["passed"] is False
+    assert "超阈 1 笔" in check["note"]
+
+
+def test_reconciliation_cumulative_cash_catches_repeated_small_drift():
+    """逐日误差均低于 0.05 时，累计现金检查仍须发现同向漂移。"""
+    snaps = [
+        SimpleNamespace(
+            snap_date=date(2026, 1, 1) + timedelta(days=i),
+            total_value=10000 - 0.01 * i, cash=10000 - 0.01 * i,
+            market_value=0, daily_return=None, cumulative_return=None)
+        for i in range(101)
+    ]
+    out = svc.build_reconciliation(snaps, [], {"initial_capital": 10000})
+    daily = next(c for c in out["checks"] if c["key"] == "cash_flow")
+    cumulative = next(c for c in out["checks"] if c["key"] == "cash_cumulative")
+    assert daily["passed"] is True
+    assert cumulative["passed"] is False
+    assert cumulative["max_error"] == pytest.approx(1.0)
+    assert out["status"] == "error"
+
+
+def test_reconciliation_external_cash_gap_marks_material_review():
+    def run(last_cash):
+        snaps = [
+            SimpleNamespace(snap_date=date(2026, 1, 5), total_value=2000000,
+                            cash=2000000, market_value=0, daily_return=None,
+                            cumulative_return=None),
+            SimpleNamespace(snap_date=date(2026, 1, 6), total_value=last_cash,
+                            cash=last_cash, market_value=0, daily_return=None,
+                            cumulative_return=None),
+        ]
+        return svc.build_reconciliation(
+            snaps, [], {"initial_capital": 2000000,
+                        "corporate_actions": {"enabled": True}})
+
+    small = run(1999999.91)
+    small_cash = next(c for c in small["checks"] if c["key"] == "cash_flow")
+    assert small_cash["passed"] is False
+    assert small_cash["severity"] == "info"
+    assert small["status"] == "warning"
+
+    large = run(1973721.70)
+    for key in ("cash_flow", "cash_cumulative"):
+        check = next(c for c in large["checks"] if c["key"] == key)
+        assert check["max_error"] == pytest.approx(26278.30)
+        assert check["passed"] is False
+        assert check["severity"] == "warning"
+    assert large["status"] == "warning"
+
+
+def test_reconciliation_duplicate_strategy_day_is_not_double_counted():
+    snaps = [SimpleNamespace(
+        snap_date=date(2026, 1, 5), total_value=500, cash=500, market_value=0,
+        daily_return=None, cumulative_return=None)]
+    strategies = [{
+        "strategy_id": 1,
+        "curve": [
+            {"snap_date": "2026-01-05", "total_value": 500},
+            {"snap_date": "2026-01-05", "total_value": 500},
+        ],
+    }]
+    out = svc.build_reconciliation(
+        snaps, [], {"initial_capital": 500}, strategy_snapshots=strategies)
+    check = next(c for c in out["checks"] if c["key"] == "strategy_sum")
+    assert check["max_error"] == 0
+    assert check["passed"] is False
+    assert "1 条重复快照" in check["note"]
 
 
 # ---------------------------------------------------------------------------

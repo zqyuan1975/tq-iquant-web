@@ -29,7 +29,8 @@ def _f(v) -> Optional[float]:
 
 
 def _return_ratio(first_v, last_v) -> Optional[float]:
-    if not first_v or not last_v:
+    # 期末为 0 是有效的 -100%，不是数据缺失；仅起点为 0 时无法计算。
+    if first_v in (None, 0) or last_v is None:
         return None
     return last_v / first_v - 1
 

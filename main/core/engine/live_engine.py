@@ -3160,6 +3160,9 @@ class LiveEngine:
                         poller.add_codes(sorted(touched_codes))
                     except Exception:  # noqa: BLE001 — 订阅扩展失败不影响池判定
                         logger.warning("pool refresh add_codes failed", exc_info=True)
+                        # 不推进 digest：下一轮重新执行本轮热更新并重试订阅。
+                        # 否则内存池已换、行情轮询却没新票，且永远不会再补订阅。
+                        return
 
                 # 快照推进 + 变更事件（SSE 通知，观测链路不阻断交易；
                 # added/removed 明细由 pool_change_logs 提供，前端可查）

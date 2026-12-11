@@ -70,9 +70,13 @@ def fetch_tq_index_constituents(
         for code in stocks:
             try:
                 rel = tq.get_relation(code) or []
-            except Exception:
-                # 单票 relation 异常跳过，不让整批扫描失败
-                continue
+            except Exception as exc:
+                # 部分扫描不是完整事实：若接受它并全量替换成分，失败票会被
+                # 误当成“已调出”而从所有指数池删除。任一单票失败即整批中止，
+                # 由 service 保证旧成分原样保留。
+                raise ProviderError(
+                    f"TQ 个股 {code} 所属指数读取失败：{exc}；"
+                    "为避免部分扫描覆盖有效成分，本次同步已中止") from exc
             scanned += 1
             hit = set()
             for b in rel:

@@ -107,8 +107,25 @@ def test_stale_flag_and_days(monkeypatch):
 
 def test_empty_ohlcv_raises(monkeypatch):
     monkeypatch.setattr(svc, "build_gate_ohlcv", lambda *a, **k: pl.DataFrame())
+    monkeypatch.setattr(svc.time, "sleep", lambda s: None)   # 空表重试不真等
     with pytest.raises(MarketGateUnavailableError):
         svc.fetch_gate_status(force=True)
+
+
+def test_empty_then_ok_retries_instead_of_reporting_no_data(monkeypatch):
+    """抖动窗口返回空表 → 退避重试一次；第二次有数据就正常出卡（2026-12-10 误诊回归）。"""
+    calls = {"n": 0}
+    df = _ohlcv()
+
+    def flaky(*a, **k):
+        calls["n"] += 1
+        return pl.DataFrame() if calls["n"] == 1 else df
+
+    monkeypatch.setattr(svc, "build_gate_ohlcv", flaky)
+    monkeypatch.setattr(svc.time, "sleep", lambda s: None)
+    data = svc.fetch_gate_status(force=True)
+    assert calls["n"] == 2
+    assert data["bars"] == len(df)
 
 
 def test_short_history_yields_undetermined(monkeypatch):

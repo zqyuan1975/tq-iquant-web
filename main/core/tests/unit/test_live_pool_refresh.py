@@ -96,6 +96,41 @@ def test_digest_change_updates_pool_ctx_and_subscription(db):
     assert eng._pool_digest_snapshot[pool.id] == compute_digest(new_codes)
 
 
+def test_subscription_failure_keeps_digest_for_next_tick_retry(db):
+    """add_codes 失败不得推进指纹；下一轮必须重试，避免新票无行情。"""
+    class FlakyPoller(_FakePoller):
+        def __init__(self):
+            super().__init__()
+            self.calls = 0
+
+        def add_codes(self, codes):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("subscription busy")
+            super().add_codes(codes)
+
+    old_codes = ("600000.SH",)
+    new_codes = ("600000.SH", "000001.SZ")
+    pool = _mk_pool(db, codes=new_codes)
+    poller = FlakyPoller()
+    strat_ctx = SimpleNamespace(strategy_id=11, stock_pool=set(old_codes))
+    port = SimpleNamespace(portfolio_id=1, strategies=[strat_ctx])
+    written = []
+    old_digest = compute_digest(old_codes)
+    eng = _engine(db, {1: pool.id}, {11: pool.id},
+                  {pool.id: old_digest}, poller, [port], written)
+
+    le.LiveEngine._refresh_pool_codes(eng)
+    assert poller.calls == 1
+    assert eng._pool_digest_snapshot[pool.id] == old_digest
+    assert written == []
+
+    le.LiveEngine._refresh_pool_codes(eng)
+    assert poller.calls == 2 and "000001.SZ" in poller.added
+    assert eng._pool_digest_snapshot[pool.id] == compute_digest(new_codes)
+    assert len(written) == 1
+
+
 def test_removed_stock_dropped_from_pool_not_from_positions(db):
     """剔除票：从 stock_pool 移除（不再新开仓），持仓本身不受影响。"""
     old_codes = ("600000.SH", "000001.SZ")

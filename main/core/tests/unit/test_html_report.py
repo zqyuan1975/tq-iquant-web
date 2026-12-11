@@ -921,10 +921,13 @@ def test_drawdown_and_reconciliation_report_marks_hard_failure_red():
         "status": "error",
         "checks": [{"label": "净值 = 现金 + 持仓市值", "passed": False,
                     "max_error": 12.5, "tolerance": 0.05, "samples": 3,
-                    "severity": "error", "note": "测试硬失败"}],
+                    "severity": "error", "note": "测试硬失败"},
+                   {"label": "现金变化 = 成交净现金流", "passed": False,
+                    "max_error": 26278.3, "tolerance": 0.05, "samples": 2,
+                    "severity": "warning", "note": "外部现金流重点复核"}],
     }
     html = build_html_report(detail)
     for token in ["主要回撤段与归因", "FIFO 已实现盈亏", "000001.SZ",
                   "-12,000.00", "勾稽自检", "1.250e+01", "测试硬失败",
-                  '<td class="error">失败</td>']:
+                  "重点复核", '<td class="error">失败</td>']:
         assert token in html, f"报告缺少 {token!r}"

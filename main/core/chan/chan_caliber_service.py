@@ -29,6 +29,21 @@ from typing import Any, Callable, Dict, List, Optional
 from .adapter import vendor_path
 from .chan_codes import norm_code
 
+
+def sh_today() -> str:
+    """上海时区的「今日」``YYYY-MM-DD``（与 ``chan_review_service.sh_today`` 同口径）。
+
+    本模块用它区分 replay / realtime、决定链路披露走 market_first 还是 legacy。
+    主机时区非 +8 时 ``datetime.now()`` 会整体偏移一天，把历史日期判成当日并触发
+    全市场重跑；只取日期字符串，不参与 aware/naive 算术。
+    """
+    try:
+        from core.engine.live.timing import now_shanghai
+        return now_shanghai().strftime("%Y-%m-%d")
+    except Exception:  # noqa: BLE001 — 时钟不可用不能拖垮链路
+        return datetime.now().strftime("%Y-%m-%d")
+
+
 #: 候选链路口径：``legacy``（缓存池 → 三步法，默认，逐字等于现状）|
 #: ``market_first``（当日全市场筛选 → liquidity+risk → 补日K → 三步法）
 MODES = ("legacy", "market_first")
@@ -184,7 +199,7 @@ def _result_signature() -> str:
 
 def _result_ttl(day: str) -> float:
     return (_CALIBER_RESULT_TTL
-            if day == datetime.now().strftime("%Y-%m-%d")
+            if day == sh_today()
             else _CALIBER_RESULT_TTL_HISTORY)
 
 
@@ -352,7 +367,7 @@ def _name_map() -> Dict[str, str]:
 
 def _norm(day: Optional[str]) -> str:
     if not day:
-        return datetime.now().strftime("%Y-%m-%d")
+        return sh_today()
     text = str(day).replace("-", "")
     if len(text) == 8 and text.isdigit():
         return f"{text[:4]}-{text[4:6]}-{text[6:]}"
@@ -431,13 +446,13 @@ def compare(day: Optional[str] = None,
         # 对照组可用性：空集/快照非目标日时是「没数据」，不是「没差异」
         "vendor_available": None, "vendor_unavailable_reason": None,
         "diff_available": False, "screener_saved_at": None,
-        "asof_mode": "replay" if d < datetime.now().strftime("%Y-%m-%d") else "realtime",
+        "asof_mode": "replay" if d < sh_today() else "realtime",
         # 链路披露（2026-12-01）：本次主线走哪条、池子来源与规模、全市场链路上次结果
         "caliber_mode": mode(),
         "chain": ("market_first" if mode() == "market_first"
-                  and d == datetime.now().strftime("%Y-%m-%d") else "legacy"),
+                  and d == sh_today() else "legacy"),
         "pool_source": ("tq_full_market" if mode() == "market_first"
-                        and d == datetime.now().strftime("%Y-%m-%d") else "cache_files"),
+                        and d == sh_today() else "cache_files"),
         "market_first": chain_status(d)["market_first"],
     }
     try:
@@ -600,18 +615,31 @@ def market_first(day: Optional[str] = None, **kwargs: Any) -> Dict[str, Any]:
         _RUN_LOCK.release()
 
 
-def daily_bars_asof(code: str, day: str) -> tuple[int, str | None]:
-    """截至 ``day`` 的可用日线根数 + 首根日期（PIT，不读未来数据）。
+def daily_coverage_asof(code: str, day: str) -> Dict[str, Any]:
+    """截至 ``day`` 的日线覆盖：可用根数 / 首根 / 末根（PIT，不读未来数据）。
 
-    与 ``min30_entry_check`` 的 30 根下限同源：日线不足 60 根的次新/长期停牌票
-    不进入买点与三步法判定，避免「缓存里有文件就算可用」造成的口径虚高。
+    根数用于 60 根下限；末根用于**新鲜度**判定——末根早于目标日说明该票当日
+    日K没补上（TQ 通道占用/停牌/补数中断），此时它的"买点"是用几天前的旧
+    K 线算出来的，不能进判定（见 ``_market_first_impl`` 的 ``day_stale``）。
     """
     from . import chan_data_service as data
 
     rows = data._load_rows(norm_code(code), "A", period="day")  # noqa: SLF001
     dates = sorted(str(r.get("date"))[:10] for r in rows
                    if str(r.get("date") or "")[:10] <= day)
-    return len(dates), (dates[0] if dates else None)
+    return {"bars": len(dates),
+            "first": dates[0] if dates else None,
+            "last": dates[-1] if dates else None}
+
+
+def daily_bars_asof(code: str, day: str) -> tuple[int, str | None]:
+    """截至 ``day`` 的可用日线根数 + 首根日期（PIT，不读未来数据）。
+
+    与 ``min30_entry_check`` 的 30 根下限同源：日线不足 60 根的次新/长期停牌票
+    不进入买点与三步法判定，避免「缓存里有文件就算可用」造成的口径虚高。
+    """
+    cov = daily_coverage_asof(code, day)
+    return cov["bars"], cov["first"]
 
 
 def _market_first_impl(day: Optional[str] = None, *,
@@ -652,6 +680,7 @@ def _market_first_impl(day: Optional[str] = None, *,
         "pool_source": "tq_full_market", "stages": [], "timings": {},
         "failures": [], "notes": notes, "pool_size": 0, "after_liquidity": 0,
         "after_risk": 0, "screened_codes": 0, "available_codes": 0,
+        "daily_insufficient": [], "daily_stale": [],
         "buy_count": 0, "candidates": [], "gate_failed": [], "blocked": [],
         "kline": {}, "minute30": {}, "error": None,
         "entry_profile": entry_profile.profile(),
@@ -778,12 +807,14 @@ def _market_first_impl(day: Optional[str] = None, *,
     cached = set(universe.cache_codes())
     available: List[str] = []
     daily_short: List[Dict[str, Any]] = []
+    daily_stale: List[Dict[str, Any]] = []
     for c in pool:
         if c not in cached:
             failures.append({"code": c, "stage": "kline",
                              "reason": "无日K缓存（补齐失败/未补），未进入缠论判定"})
             continue
-        bars, first = daily_bars_asof(c, d)
+        cov = daily_coverage_asof(c, d)
+        bars, first, last = cov["bars"], cov["first"], cov["last"]
         if bars < DAILY_MIN_BARS:
             item = {"code": c, "stage": "kline", "reason_key": "day_bars_lt_60",
                     "reason": f"日线数据不足（{bars} 根 < {DAILY_MIN_BARS} 根，"
@@ -792,11 +823,30 @@ def _market_first_impl(day: Optional[str] = None, *,
             daily_short.append(item)
             failures.append(item)
             continue
+        # 新鲜度：末根必须到目标日。末根更早 = 该票当日日K没补上（TQ 通道被占/
+        # 补数中断/停牌），此时买点是用几天前的旧K线算的。只卡"有没有文件"和
+        # "够不够 60 根"会让这类票静默进判定，出池就带着过期信号去建单。
+        if (last or "") < d:
+            item = {"code": c, "stage": "kline", "reason_key": "day_stale",
+                    "reason": (f"日线未更新到目标日（末根 {last or '—'} < {d}），"
+                              "不判买点（需先补当日日K）"),
+                    "bars": bars, "first_bar": first, "last_bar": last,
+                    "target": d}
+            daily_stale.append(item)
+            failures.append(item)
+            continue
         available.append(c)
     payload["daily_insufficient"] = daily_short
+    payload["daily_stale"] = daily_stale
     payload["available_codes"] = len(available)
     if not available:
-        payload["error"] = "达标票均无日K缓存：本次无法出池（先补日K再重跑）"
+        # 两类"没票可判"要分开说：缓存里有历史 K 线但末根不到目标日 ≠ 没有缓存
+        if daily_stale and not daily_short:
+            payload["error"] = (
+                f"达标票日线均未更新到 {d}（{len(daily_stale)} 只）：本次无法出池"
+                "（先补当日日K再重跑）")
+        else:
+            payload["error"] = "达标票均无日K缓存：本次无法出池（先补日K再重跑）"
         payload["failures"] = failures[:200]
         payload["ok"] = False
         payload["built_at"] = datetime.now().isoformat(timespec="seconds")

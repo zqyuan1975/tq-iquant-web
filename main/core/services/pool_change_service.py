@@ -64,6 +64,16 @@ def record_change(
     added = sorted(new_set - old_codes)
     removed = sorted(old_codes - new_set)
     count_before = len(old_codes)
+    if not old_digest and old_codes and new_set == old_codes:
+        # 迁移前已有的池可能只有成分行、没有 member_digest。首次重同步同一
+        # 成分时只补基线指纹，不制造 added=removed=[] 的空版本/空日志。
+        pool.member_digest = new_digest
+        return {
+            "changed": False, "version": int(pool.member_version or 0),
+            "added": [], "removed": [],
+            "count_before": count_before, "count_after": len(wanted),
+            "digest": new_digest,
+        }
     version = int(pool.member_version or 0) + 1
 
     if not baseline:

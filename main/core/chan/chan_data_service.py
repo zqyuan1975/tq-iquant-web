@@ -147,10 +147,14 @@ def _closed_m30_expected(now: Optional[datetime] = None) -> int:
     """当日**已收线**的 30 分钟根数（0..8）。
 
     判定用「标签时刻 ≤ 当前时刻」：10:00 的根到 10:00 即收线可得，14:30 的根
-    到 14:30 即收线可得。开盘前/非交易时段（含周末）返回 0 —— 调用方据此跳过
-    分钟库回退，避免收盘后对已满 8 根的票反复读分钟库做空转。
+    到 14:30 即收线可得。开盘前/非交易时段返回 0；周末同样返回 0（2026-12-10
+    修订：原实现只看时分，周六 20:00 会算出 8 根「已收线」，于是每只票都去
+    分钟库回退一次、每次空转取数；节假日不在本判据内，由调用方的交易日门控
+    负责）——调用方据此跳过分钟库回退，避免收盘后对已满 8 根的票反复空转。
     """
     now = now or _now_shanghai()
+    if now.weekday() >= 5:
+        return 0
     minutes = now.hour * 60 + now.minute
     n = 0
     for sec in sorted(M30_SECONDS):
@@ -999,6 +1003,12 @@ def health() -> Dict[str, Any]:
                 "target_date": None, "expected_date": expected.isoformat(),
                 "stale": True, "stale_days": None, "n_files": 0,
                 "guard_ok": False, "guard_output": ""}
+    # 末行分布（2026-12-10）：`target` 取**最新**一份文件，因此只要有 1 只票补到目标日，
+    # 全局就会显示"不陈旧"——而其余票可能整批没补上。停牌/退市票天然滞后，不能据此
+    # 让健康闸失败，但必须把"多少只没到 target / 差在哪"报出来，避免被单只新文件掩盖。
+    at_target = sum(1 for x in last_dates if x == target)
+    behind = sorted((d for d in last_dates if d != target), reverse=True)
+    stale_files = len(behind)
 
     try:
         from .chan_engine_runner import SUBPROCESS_ENV
@@ -1049,6 +1059,9 @@ def health() -> Dict[str, Any]:
         "stale": stale,
         "stale_days": stale_days,
         "n_files": n_files,
+        "files_at_target": at_target,
+        "files_stale": stale_files,
+        "files_stale_sample": behind[:5],
         "guard_ok": guard_ok,
         "guard_output": guard_output,
         "settled": settled,

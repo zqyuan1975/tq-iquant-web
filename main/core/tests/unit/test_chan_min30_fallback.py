@@ -58,6 +58,18 @@ def test_fallback_skipped_before_open():
     assert _need_min30_fallback([], DAY, datetime(2026, 12, 4, 9, 20)) is False
 
 
+def test_expected_closed_bars_zero_on_weekend():
+    """周末 20:00 不该算出 8 根「已收线」（2026-12-10 修订）。
+
+    旧实现只看时分：周六 20:00 → expected=8 → 每只票都去分钟库回退一次，
+    整批空转取数（节假日同样靠调用方的交易日门控兜住）。
+    """
+    assert _closed_m30_expected(datetime(2026, 12, 5, 20, 0)) == 0   # 周六
+    assert _closed_m30_expected(datetime(2026, 12, 6, 15, 30)) == 0  # 周日
+    assert _need_min30_fallback([], "2026-12-05",
+                                datetime(2026, 12, 5, 20, 0)) is False
+
+
 def test_fallback_ignores_offgrid_rows():
     """非 30 分钟刻度的伪行不计入已覆盖根数（否则缺根会被掩盖）。"""
     rows = _rows(["100000", "100500"])

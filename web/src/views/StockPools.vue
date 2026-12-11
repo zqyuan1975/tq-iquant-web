@@ -227,8 +227,9 @@ async function syncFromAlert(a: PoolChangeAlert) {
     detectErr.value = `本地找不到池「${a.pool_name}」，请刷新后再试。`
     return
   }
-  await syncPool(p)
-  // 同步成功后消解该池告警
+  const synced = await syncPool(p)
+  if (!synced) return
+  // 只有同步真正成功才消解告警；取消、互斥或失败都保留待处理状态。
   try { await resolvePoolAlert(a.id) } catch { /* 消解失败不影响同步结果 */ }
   alerts.value = alerts.value.filter(x => x.id !== a.id)
 }
@@ -257,12 +258,12 @@ async function syncOneIndexPool(p: IndexPoolItem) {
   }
 }
 
-async function syncPool(p: TdxPoolItem) {
+async function syncPool(p: TdxPoolItem): Promise<boolean> {
   if (anySyncing.value) {
     alert('已有同步/探测任务在进行中（TQ 单通道），请等它完成后再试。')
-    return
+    return false
   }
-  if (!confirm(`确认从通达信同步「${p.name}」的股票清单？将全量替换现有股票。`)) return
+  if (!confirm(`确认从通达信同步「${p.name}」的股票清单？将全量替换现有股票。`)) return false
   syncingPoolCode.value = p.code
   try {
     await syncStockPool({ code: p.code })
@@ -270,14 +271,15 @@ async function syncPool(p: TdxPoolItem) {
     const paused = gatePauseText(e)
     if (paused) {
       pausedMsg.value = paused
-      return
+      return false
     }
     alert(`同步失败：${errMsg(e)}`)
-    return
+    return false
   } finally {
     syncingPoolCode.value = ''
   }
-  load()
+  await load()
+  return true
 }
 
 async function pushTdx(p: TdxPoolItem) {

@@ -3399,6 +3399,7 @@ interface MetricRow {
 function _group(name: string): MetricRow { return { group: name } }
 // 夏普口径标注（P3，与后端 evaluator.py 一致）：日频收益、年化×√252、rf=2%、分子 CAGR
 const SHARPE_HINT = '口径：日收益按日聚合（每日收盘快照），年化波动×√252，无风险利率 2%，分子为年化收益（CAGR）'
+const INITIAL_EQUITY_HINT = '从回测初始权益起算，包含首日交易盈亏；分钟快照先聚合到每日收盘'
 function buildMetrics(m: BacktestEvaluationItem | null | undefined): MetricRow[] {
   if (!m) return []
   const retVolRatio = m.annual_return != null && m.volatility
@@ -3408,9 +3409,9 @@ function buildMetrics(m: BacktestEvaluationItem | null | undefined): MetricRow[]
   const upPerBeta = m.beta != null && m.beta > 0 && m.up_capture_ratio != null
     ? m.up_capture_ratio / m.beta : null
   return [
-    { label: '总收益', value: pct(m.total_return), cls: valueClass(m.total_return) },
-    { label: '年化收益', value: pct(m.annual_return), cls: valueClass(m.annual_return) },
-    { label: '最大回撤', value: pct(m.max_drawdown), cls: 'text-red' },
+    { label: '总收益', value: pct(m.total_return), cls: valueClass(m.total_return), hint: INITIAL_EQUITY_HINT },
+    { label: '年化收益', value: pct(m.annual_return), cls: valueClass(m.annual_return), hint: INITIAL_EQUITY_HINT },
+    { label: '最大回撤', value: pct(m.max_drawdown), cls: 'text-red', hint: INITIAL_EQUITY_HINT },
     { label: '年化波动率', value: pct(m.volatility), cls: 'text-orange' },
     { label: '夏普比率', value: num(m.sharpe_ratio, 2), cls: 'text-blue', hint: SHARPE_HINT },
     { label: '卡玛比率', value: num(m.calmar_ratio, 2), cls: 'text-blue' },
@@ -3449,7 +3450,7 @@ function buildMetrics(m: BacktestEvaluationItem | null | undefined): MetricRow[]
       cls: 'text-blue',
       hint: '上行捕获率 ÷ Beta：每 1 份市场敞口捕获的上涨幅度倍数。>1 表示持仓个股平均强于指数（超额来自选股）；<1 表示弹性弱于指数',
     },
-    { label: '超额最大回撤', value: pct(m.excess_max_drawdown), cls: valueClass(m.excess_max_drawdown) },
+    { label: '超额最大回撤', value: pct(m.excess_max_drawdown), cls: valueClass(m.excess_max_drawdown), hint: '几何相对净值口径：逐日 (1+策略收益)/(1+基准收益)-1 累乘后计算最大回撤' },
     {
       label: '超额卡玛比率',
       value: num(m.excess_calmar_ratio, 2),
@@ -8051,9 +8052,9 @@ watch(theme, () => {
       </div>
       <div class="table-wrap"><table>
         <thead><tr><th>检查</th><th>结果</th><th>最大误差</th><th>容差</th><th>样本</th><th>说明</th></tr></thead>
-        <tbody><tr v-for="c in reconciliation.checks" :key="c.key" :style="c.passed === false && c.severity === 'error' ? 'color:var(--red)' : ''">
-          <td>{{ c.label }}</td><td>{{ c.passed == null ? '无样本' : c.passed ? '通过' : c.severity === 'info' ? '需复核' : '失败' }}</td>
-          <td>{{ c.max_error == null ? '—' : c.max_error.toExponential(3) }}</td><td>{{ c.tolerance.toExponential(1) }}</td><td>{{ c.samples }}</td><td>{{ c.note || '—' }}</td>
+        <tbody><tr v-for="c in reconciliation.checks" :key="c.key" :style="c.passed === false && c.severity === 'error' ? 'color:var(--red)' : c.passed === false && c.severity === 'warning' ? 'color:var(--gold)' : ''">
+          <td>{{ c.label }}</td><td>{{ c.passed == null ? '无样本' : c.passed ? '通过' : c.severity === 'info' ? '需复核' : c.severity === 'warning' ? '重点复核' : '失败' }}</td>
+          <td>{{ c.max_error == null ? '—' : c.max_error.toExponential(3) }}</td><td>{{ c.tolerance_label || c.tolerance.toExponential(1) }}</td><td>{{ c.samples }}</td><td>{{ c.note || '—' }}</td>
         </tr></tbody>
       </table></div>
     </template>

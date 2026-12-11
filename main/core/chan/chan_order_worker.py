@@ -156,6 +156,9 @@ def _match_row(rows: Optional[list], r, qty_expected: int = 0) -> Optional[dict]
         for row in rows or []:
             if str(row.get("order_ref") or "").strip() == ref:
                 return row
+        # 已有桥通道认领键时，查无此单就是未匹配；不得退化为同代码/方向/
+        # 数量的模糊匹配，否则会把遗留单或手工单误认为本单。
+        return None
     for row in rows or []:
         if row.get("insert_fabricated"):
             continue
@@ -168,13 +171,27 @@ def _match_row(rows: Optional[list], r, qty_expected: int = 0) -> Optional[dict]
 
 
 def _deals_avg_price(dispatcher, r, fallback: float) -> float:
-    """/deals 按 order_ref 聚合均价；取不到回退委托价（fail-safe，不反推 0 价）。"""
+    """/deals 按 order_ref 聚合均价；取不到回退委托价（fail-safe，不反推 0 价）。
+
+    **无委托号时直接回退委托价**（2026-12-10 审计）：``query_deals()`` 不带参
+    返回的是**当日全账户**成交，legacy 通达信（无备注列）单子如果拿它算均价，
+    会把其它标的、其它单子的成交混进本单成本价，再经 ``fill_sheet`` 写进持仓
+    成本 → 止盈止损/绩效全被污染。宁可用委托价近似，也不能混算。
+    """
+    ref = str(r.order_ref or "").strip()
+    if not ref:
+        return fallback
     try:
-        deals = dispatcher.query_deals(r.order_ref) if r.order_ref else dispatcher.query_deals()
+        deals = dispatcher.query_deals(ref)
     except Exception:  # noqa: BLE001
         return fallback
     total_qty, total_amt = 0, 0.0
     for d in deals or []:
+        # dispatcher 可能忽略查询参数并返回全账户成交；本地再按委托号过滤，
+        # 缺少委托号的行也无法证明属于本单，一律不纳入成本价。
+        deal_ref = str(d.get("order_ref") or d.get("order_id") or "").strip()
+        if deal_ref != ref:
+            continue
         try:
             q = int(d.get("volume") or d.get("traded_volume") or 0)
             p = float(d.get("price") or d.get("fill_price") or 0)

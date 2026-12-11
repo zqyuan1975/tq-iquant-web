@@ -1453,7 +1453,7 @@ class BacktestEngine:
                     )
                 # 填基准值：benchmark_data 是 {date: Decimal}，按当前 bar 日期取值；
                 # 缺失（基准停牌/非交易日/区间外）直接为 None（不做 carry-forward），
-                # Evaluator 喂基准序列时会过滤 None 值，全无则 benchmark_return 退化为 0。
+                # Evaluator 喂基准序列时会过滤 None 值，全无则 benchmark_return 为 None。
                 snap["benchmark_value"] = benchmark_data.get(t.date()) if benchmark_data else None
                 # 市场多空门控：快照追加当日门控状态/强度（右移语义由 tracker 处理）；
                 # tracker=None 不写键——与「门控关闭不渲染」的前端契约一致。
@@ -1521,22 +1521,26 @@ class BacktestEngine:
         portfolio.risk_manager.finalize_last_day(portfolio.account.initial_capital)
 
         # 基准序列喂 Evaluator
-        # 形如 [{"value": Decimal}]。无任何基准值 → 传 None，benchmark_return 退化为 0。
+        # 形如 [{"value": Decimal}]。无任何基准值 → 传 None，benchmark_return 同样为 None。
         bench_series = (
             [{"value": s["benchmark_value"]} for s in snapshots if s.get("benchmark_value") is not None]
             or None
         )
-        evaluations = Evaluator().evaluate(snapshots, benchmark_data=bench_series, trades=trades)
+        evaluations = Evaluator().evaluate(
+            snapshots, benchmark_data=bench_series, trades=trades,
+            initial_capital=portfolio.account.initial_capital)
         # 策略层评估：复用 Evaluator，喂入该策略快照 + 该策略 trades（按 strategy_id 过滤）。
         # 传入 bench_series 使策略层也能计算基准相对指标（beta/alpha/IR/捕获率等）。
         strategy_evaluations: Dict[int, dict] = {}
+        strategy_initials = self._strategy_initial_capitals(portfolio)
         for ctx in portfolio.strategies:
             s_snaps = strategy_snapshots.get(ctx.strategy_id, [])
             if len(s_snaps) < 2:
                 continue
             s_trades = [t for t in trades if t.strategy_id == ctx.strategy_id]
             strategy_evaluations[ctx.strategy_id] = Evaluator().evaluate(
-                s_snaps, benchmark_data=bench_series, trades=s_trades
+                s_snaps, benchmark_data=bench_series, trades=s_trades,
+                initial_capital=strategy_initials.get(ctx.strategy_id)
             )
         # D9：回测结束仍有未成交信号（1w/1mon 等长周期信号需后续同周期 bar 才能
         # 成交，短区间内可能永不触发）。计数随结果返回，服务层追加到 warnings 便于
@@ -2523,8 +2527,10 @@ class BacktestEngine:
                 [{"value": x["benchmark_value"]} for x in s["snapshots"]
                  if x.get("benchmark_value") is not None] or None)
             evaluations = Evaluator().evaluate(
-                s["snapshots"], benchmark_data=bench_series, trades=s["trades"])
+                s["snapshots"], benchmark_data=bench_series, trades=s["trades"],
+                initial_capital=portfolio.account.initial_capital)
             strategy_evaluations: Dict[int, dict] = {}
+            strategy_initials = self._strategy_initial_capitals(portfolio)
             for ctx in portfolio.strategies:
                 s_snaps = s["strategy_snapshots"].get(ctx.strategy_id, [])
                 if len(s_snaps) < 2:
@@ -2532,7 +2538,8 @@ class BacktestEngine:
                 strategy_evaluations[ctx.strategy_id] = Evaluator().evaluate(
                     s_snaps, benchmark_data=bench_series,
                     trades=[t for t in s["trades"]
-                            if t.strategy_id == ctx.strategy_id])
+                            if t.strategy_id == ctx.strategy_id],
+                    initial_capital=strategy_initials.get(ctx.strategy_id))
             results[portfolio.portfolio_id] = {
                 "trades": s["trades"],
                 "snapshots": s["snapshots"],
@@ -2969,6 +2976,19 @@ class BacktestEngine:
     def _build_bar(self, price_index: dict, t: datetime, period: str) -> BarEvent:
         """O(1) 查表取 (t, period) 的 OHLCV 构造 BarEvent（含周期标注）。"""
         return BarEvent(stocks=price_index.get((t, period), {}), bar_time=t, period=period)
+
+    @staticmethod
+    def _strategy_initial_capitals(portfolio: Portfolio) -> Dict[int, Decimal]:
+        """策略初始权益与 _strategy_snapshots 的现金分摊权重完全一致。"""
+        total = portfolio.account.initial_capital
+        sum_ratio = sum((ctx.capital_ratio for ctx in portfolio.strategies), Decimal("0"))
+        n = max(len(portfolio.strategies), 1)
+        return {
+            ctx.strategy_id: (
+                total * (ctx.capital_ratio / sum_ratio) if sum_ratio > 0 else total / n
+            )
+            for ctx in portfolio.strategies
+        }
 
     def _strategy_snapshots(
         self, portfolio: Portfolio, bar: BarEvent, snap_date: date

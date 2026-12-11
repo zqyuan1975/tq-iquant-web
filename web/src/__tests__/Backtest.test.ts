@@ -3536,7 +3536,10 @@ describe('Backtest.vue — P1-P4 风险收益诊断', () => {
         status: 'error',
         checks: [{ key: 'nav_identity', label: '净值 = 现金 + 持仓市值',
           passed: false, max_error: 0.1, tolerance: 0.05, samples: 3,
-          severity: 'error', note: '测试异常' }],
+          severity: 'error', note: '测试异常' },
+        { key: 'cash_flow', label: '现金变化 = 成交净现金流',
+          passed: false, max_error: 26278.3, tolerance: 0.05, samples: 2,
+          severity: 'warning', note: '外部现金流重点复核' }],
       },
       signal_funnel: {
         candidates: 18, allocated: 10, slot_rejected: 8, open_fills: 9,
@@ -3572,7 +3575,9 @@ describe('Backtest.vue — P1-P4 风险收益诊断', () => {
     expect(w.text()).toContain('55.56%')
     expect(w.text()).toContain('62.50%')
     expect(w.text()).toContain('不可用于检验配置滑点')
+    expect(w.text()).toContain('重点复核')
     expect(w.html()).toContain('color: var(--red)')
+    expect(w.html()).toContain('color: var(--gold)')
     w.unmount()
   })
 

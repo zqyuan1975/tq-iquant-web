@@ -375,24 +375,44 @@ export async function getChanPools(date: string) {
   return res.data.data
 }
 
+export interface ChanReviewIntradayResponse {
+  date: string
+  trade_date: string | null
+  candidates: ChanReviewIntradayRow[]
+  rows: ChanReviewIntradayRow[]
+  bar_closes?: string[]
+  tradable_bars?: string[]
+  /** 显式数据下限：日线 ≥N 根不满足即不判买点，并逐票列出（0 也返回 0） */
+  data_limit?: ChanReviewDataLimit
+  buy_count?: number | null
+  blocked?: string[]
+  gate_failed?: Array<{ code: string; wyckoff_score?: number; ma_score?: number }>
+  daily_stale?: Array<{
+    code: string
+    last_bar?: string | null
+    target?: string
+    bars?: number
+    reason?: string
+  }>
+  chain?: 'market_first' | 'legacy' | null
+  chain_date?: string | null
+  fallback?: boolean
+  running?: boolean
+  built_at?: string | null
+  chain_note?: string | null
+  confirm_mode?: string
+  confirm_mode_from?: 'config' | 'preview'
+  sequence_errors?: Array<{ bar: string; day: string; codes: string[]; count: number; error: string }>
+  sequence_error_bars?: string[]
+  sources?: string[]
+  note?: string | null
+  error?: string | null
+}
+
 /** 盘中 30 分钟信号复核：候选池 → 次日 14:30 判定 → 建单/成交 */
 export async function getChanReviewIntraday(date: string) {
-  const res = await api.get<ApiResponse<{
-    date: string
-    trade_date: string | null
-    candidates: ChanReviewIntradayRow[]
-    rows: ChanReviewIntradayRow[]
-    bar_closes?: string[]
-    tradable_bars?: string[]
-    /** 显式数据下限：日线 ≥N 根不满足即不判买点，并逐票列出（0 也返回 0） */
-    data_limit?: ChanReviewDataLimit
-    buy_count?: number
-    blocked?: string[]
-    gate_failed?: Array<{ code: string; wyckoff_score?: number; ma_score?: number }>
-    sources?: string[]
-    note?: string | null
-    error?: string | null
-  }>>('/chan/review/intraday', { params: { date }, timeout: 180000 })
+  const res = await api.get<ApiResponse<ChanReviewIntradayResponse>>(
+    '/chan/review/intraday', { params: { date }, timeout: 180000 })
   return res.data.data
 }
 export async function getChanSignals(date: string, codes?: string[]) {

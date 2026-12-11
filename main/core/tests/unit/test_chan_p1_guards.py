@@ -229,6 +229,39 @@ def test_scheduler_builds_when_tradable(monkeypatch, db_factory):
     assert len(created) == 1 and created[0]["status"] == "draft"
 
 
+def test_scheduler_rejects_candidate_without_stop(monkeypatch, db_factory):
+    """止损缺失/方向不对 → 不建单（拒绝 entry×0.97 兜底造出假止损与假 ATR）。
+
+    回归（2026-12-10 审计）：旧实现把 `stop<=0` 或 `stop>=entry` 静默改成
+    `entry×0.97`，再据此推 `atr=(entry-stop)/1.5`，纪律闸算出的单笔风险是编的。
+    """
+    from core.chan import chan_scheduler as sched
+    from core.models import ChanOrderSheet
+
+    monkeypatch.setattr(sched, "_tradability",
+                        lambda code, day, name=None: {"known": True, "tradable": True})
+    sched.state["errors"] = []
+    triggered = [
+        {"code": "000333", "name": "美的集团", "entry_price": 92.99,
+         "stop_loss": None, "close": 92.99, "buy_signal": "二买"},
+        {"code": "000555", "name": "神州数码", "entry_price": 20.0,
+         "stop_loss": 21.0, "close": 20.0, "buy_signal": "二买"},
+    ]
+    db = db_factory()
+    try:
+        created = sched.auto_build_sheets(db, triggered, datetime(2026, 11, 30, 14, 30, 5))
+    finally:
+        db.close()
+    assert created == []
+    db2 = db_factory()
+    try:
+        assert db2.query(ChanOrderSheet).count() == 0
+    finally:
+        db2.close()
+    errs = [str(e.get("error")) for e in sched.state["errors"]]
+    assert any("止损位缺失" in e for e in errs) and len(errs) >= 2
+
+
 # ---------------- ① 14:50 窗口收口 ----------------
 
 def test_sweep_buy_window_cancel_freeze_and_sell_untouched(db):

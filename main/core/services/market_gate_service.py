@@ -90,18 +90,10 @@ def _unavailable(message: str, reason: str) -> MarketGateUnavailableError:
     return exc
 
 
-def _compute(code: str, period: str, count: int, history: int) -> dict:
-    """实算一次状态卡（不走缓存）。取数失败抛 MarketGateUnavailableError。
-
-    取数层区分三种失败原因（闸拒绝 / 超时 / 真无数据），对外文案随原因变化，
-    不再把「通道闸挡住了」误报成「请在通达信下载指数日线」。
-    """
-    # 日历天数按「根数 × 1.6 + 预热」估算，保证 MA288 有足够前置样本
-    span_days = max(GATE_WARMUP_DAYS + 60, int(count * 1.6) + 30)
-    end = date.today()
-    start = end - timedelta(days=span_days)
+def _fetch_gate_ohlcv(code: str, start: date, end: date, period: str):
+    """取一次门控基准 K 线；TQ 异常按「闸拒绝 / 超时 / 不可用」翻译成可读原因。"""
     try:
-        ohlcv = build_gate_ohlcv(
+        return build_gate_ohlcv(
             code, start, end, period=period, raise_gate_errors=True)
     except TdxTaskBlocked as exc:
         raise _unavailable(
@@ -110,15 +102,37 @@ def _compute(code: str, period: str, count: int, history: int) -> dict:
             "gate_blocked") from exc
     except TDXLockTimeout as exc:
         raise _unavailable(
-            f"门控基准 {code} 取数等待 TQ 通道超时：{exc}", "timeout") from exc
+            f"门控基准 {code} 取数等待 TQ 通道超时：{exc}"
+            f"（通道正被其它任务占用，不是指数数据缺失）", "timeout") from exc
     except TDXConnectionError as exc:
         raise _unavailable(
             f"门控基准 {code} 取数失败：TQ 通道不可用（{exc}）",
             "channel_unavailable") from exc
+
+
+def _compute(code: str, period: str, count: int, history: int) -> dict:
+    """实算一次状态卡（不走缓存）。取数失败抛 MarketGateUnavailableError。
+
+    取数层区分三种失败原因（闸拒绝 / 超时 / 真无数据），对外文案随原因变化，
+    不再把「通道闸挡住了」误报成「请在通达信下载指数日线」。
+
+    空表额外短重试一次：TQ 抖动/重连窗口里 SDK 可能「打印型失败」直接返回空
+    而不抛异常，与「该指数真没数据」无法区分。2026-12-10 实证：状态卡报
+    「无 1d K 线」，同一时刻本接口重试却能取到 550 根、as_of 为当日——用户被
+    误导去通达信下载数据。故空表先退避 1.5s 再取一次，仍空才提示下载。
+    """
+    # 日历天数按「根数 × 1.6 + 预热」估算，保证 MA288 有足够前置样本
+    span_days = max(GATE_WARMUP_DAYS + 60, int(count * 1.6) + 30)
+    end = date.today()
+    start = end - timedelta(days=span_days)
+    ohlcv = _fetch_gate_ohlcv(code, start, end, period)
+    if ohlcv.is_empty():
+        time.sleep(1.5)
+        ohlcv = _fetch_gate_ohlcv(code, start, end, period)
     if ohlcv.is_empty():
         raise _unavailable(
             f"门控基准 {code} 无法取数（无 {period} K 线）。"
-            f"请确认该指数已在通达信中下载。",
+            f"若行情通道刚有抖动，请稍后刷新重试；仍为空再确认该指数已在通达信中下载。",
             "no_data")
     states, strengths = compute_gate_states(ohlcv)
     if not states:

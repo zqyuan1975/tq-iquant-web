@@ -26,6 +26,25 @@ from .chan_judge_archive import load_day as load_judge_day
 from .chan_scope import DAILY_MIN_BARS, MIN30_MIN_BARS, SCOPE
 from .chan_codes import norm_code
 
+
+def sh_today() -> str:
+    """上海时区的「今日」``YYYY-MM-DD``。
+
+    本模块用它判断「是否当日」：是不是当日决定**现场重跑全市场**还是走历史留档
+    （``candidates_of``）、报告走实时还是回放（``rebuild_review``）。``datetime.now()``
+    取的是主机本地时区，容器（UTC）或海外机器在 00:00–08:00 之间会把「昨天」当成
+    今日，直接把回放判成实时、并触发一次全市场扫描。``chan_scheduler`` 等模块早已
+    统一走 ``now_shanghai()``，这里对齐同一口径。
+
+    只取日期字符串，不参与 aware/naive 算术，故不会与模块内其余 naive 时间相减。
+    """
+    try:
+        from core.engine.live.timing import now_shanghai
+        return now_shanghai().strftime("%Y-%m-%d")
+    except Exception:  # noqa: BLE001 — 时钟不可用不能拖垮复盘
+        return datetime.now().strftime("%Y-%m-%d")
+
+
 # 三步法闸判定缓存（命令单层，(code, trade_date) → 结论；进程内复用防重复子进程）
 _GATE_CACHE: Dict[tuple, Dict[str, Any]] = {}
 
@@ -498,7 +517,7 @@ def _data_limit_report(day: str, cand: Optional[Dict[str, Any]] = None) -> Dict[
                 relevant.add(code)  # type: ignore[union-attr]
 
         for key in ("candidates", "gate_failed", "buy_codes", "screened_pool",
-                    "daily_insufficient"):
+                    "daily_insufficient", "daily_stale"):
             for item in cand.get(key) or []:
                 _add(item)
         for f in cand.get("failures") or []:
@@ -595,7 +614,7 @@ def candidates_of(day: str, signal_runner=None) -> Dict[str, Any]:
     ``error`` 说明）。历史日期优先用该日留档；无留档才走 legacy 并写明原因。
     """
     d = _norm_day(day)
-    today = datetime.now().strftime("%Y-%m-%d")
+    today = sh_today()
     chain = "market_first"
     chain_note: Optional[str] = None
     try:
@@ -622,13 +641,18 @@ def candidates_of(day: str, signal_runner=None) -> Dict[str, Any]:
     from . import chan_entry_profile as entry_profile
     key = f"{d}|{chain}|{entry_profile.cache_tag()}"
     hit = _CAND_CACHE.get(key)
-    if hit is not None:
+    if hit is not None and not hit.get("running"):
         return dict(hit)
     if chain == "market_first":
         out = _candidates_market_first(d, chain_note)
     else:
         out = _candidates_legacy(d, chain_note, signal_runner)
-    _CAND_CACHE[key] = out
+    # 只缓存"当日真结果"（2026-12-10 审计）：缓存里没有任何失效机制，把失败结果
+    # 或"沿用上一份历史留档"也存进去，会让当天剩下的所有调用（复盘页、14:30 建单
+    # 链）都拿到同一条错误/隔日候选，直到进程重启——早盘一次快照未就绪就能把
+    # 一整天锁死成"无候选"。错误与 fallback 一律不缓存，下次调用重新计算。
+    if not out.get("error") and not out.get("fallback") and not out.get("running"):
+        _CAND_CACHE[key] = out
     return dict(out)
 
 
@@ -643,27 +667,52 @@ def _candidates_legacy(day: str, chain_note: Optional[str] = None,
         "pool_size": 0, "pool_stages": {}, "candidates": [], "buy_count": 0,
         "blocked": [], "blocked_buy": [], "gate_failed": [], "error": None,
         "chain_note": chain_note, "stages": [], "timings": timings, "failures": [],
+        "screened_pool": [], "daily_insufficient": [], "daily_stale": [],
         "entry_profile": entry_profile.profile(),
         "entry_profile_label": entry_profile.profile_label(),
         "entry_gates": sw,
     }
     codes = get_codes()
     out["pool_size"] = len(codes)
+    out["screened_pool"] = list(codes)
     out["pool_stages"] = {"cache_pool": len(codes)}
     run = runner or run_signals
+
+    # legacy 仅降低票池来源口径，不能降低数据有效性门槛。与 market_first
+    # 使用同一 PIT 覆盖函数，日线不足 60 根的票不进入买点与三步法判定。
+    from .chan_caliber_service import daily_coverage_asof
+    available: List[str] = []
+    for code in codes:
+        cov = daily_coverage_asof(code, day)
+        bars, first = cov["bars"], cov["first"]
+        if bars < DAILY_MIN_BARS:
+            item = {"code": code, "stage": "kline", "reason_key": "day_bars_lt_60",
+                    "reason": f"日线数据不足（{bars} 根 < {DAILY_MIN_BARS} 根，"
+                              f"首根 {first or '—'}），不判买点",
+                    "bars": bars, "first_bar": first}
+            out["daily_insufficient"].append(item)
+            out["failures"].append(item)
+            continue
+        available.append(code)
+    out["pool_stages"]["after_daily_gate"] = len(available)
+    out["stages"].append({"stage": "daily_gate", "in": len(codes),
+                          "out": len(available),
+                          "dropped": len(codes) - len(available)})
     t0 = time.perf_counter()
-    try:
-        res = run(codes, day)
-    except Exception as exc:  # noqa: BLE001
-        out["error"] = f"信号计算失败：{exc}"
-        return out
+    rows: List[Dict[str, Any]] = []
+    if available:
+        try:
+            res = run(available, day)
+        except Exception as exc:  # noqa: BLE001
+            out["error"] = f"信号计算失败：{exc}"
+            return out
+        rows = res.get("rows") or []
     timings["signals"] = round(time.perf_counter() - t0, 3)
-    rows = res.get("rows") or []
     # 市场宽度（文档五）：按当日全样本 MA20 上方占比；未知按保守档（禁突破）
     bg = breadth_from_rows(rows)
     out["breadth"] = bg
     out["buy_count"] = len(rows)
-    out["stages"].append({"stage": "signals", "in": len(codes), "out": len(rows),
+    out["stages"].append({"stage": "signals", "in": len(available), "out": len(rows),
                           "elapsed_s": timings["signals"]})
     try:
         from core.chan.chan_blacklist_service import active_map
@@ -727,11 +776,12 @@ def _candidates_market_first(day: str,
         "pool_size": 0, "pool_stages": {}, "candidates": [], "buy_count": 0,
         "blocked": [], "blocked_buy": [], "gate_failed": [], "error": None,
         "chain_note": chain_note, "stages": [], "timings": {}, "failures": [],
+        "screened_pool": [], "daily_insufficient": [], "daily_stale": [],
         "minute30": {},
     }
     try:
         from . import chan_caliber_service as caliber
-        today = datetime.now().strftime("%Y-%m-%d")
+        today = sh_today()
         cached = caliber.last_run(day) or {}
         if cached.get("ok"):
             # 当日已跑完的链路结果直接复用（盘后跑一次，页面/报告/调度读同一份）
@@ -750,7 +800,7 @@ def _candidates_market_first(day: str,
         prev = None
         try:
             from . import chan_caliber_service as caliber
-            prev = caliber.last_success(day) if day == datetime.now().strftime("%Y-%m-%d") \
+            prev = caliber.last_success(day) if day == sh_today() \
                 else None
         except Exception:  # noqa: BLE001
             prev = None
@@ -765,8 +815,10 @@ def _candidates_market_first(day: str,
             out["error"] = (f"当日全市场筛选失败：{reason}；无可用历史留档 → 本次不出池"
                             "（不回落缓存票池冒充当日结果）")
             out["chain_note"] = "当日全市场筛选失败且无留档，候选为空"
-            out["pool_size"] = 0
-            return out
+            # 继续走统一汇总，保留失败链路已经产出的筛选池、日线不足/过期
+            # 与 failures 诊断；提前 return 会把这些字段静默丢成空列表。
+            mf = dict(mf)
+            mf["error"] = out["error"]
     out["chain_date"] = out.get("chain_date") or day
     gate_failed = list(mf.get("gate_failed") or [])
     out.update({
@@ -785,9 +837,17 @@ def _candidates_market_first(day: str,
         "stages": mf.get("stages") or [],
         "timings": mf.get("timings") or {},
         "failures": mf.get("failures") or [],
+        "screened_pool": mf.get("screened_pool") or [],
+        # 数据下限/新鲜度明细：复盘「数据不足」面板与口径核对直接读它们
+        "daily_insufficient": mf.get("daily_insufficient") or [],
+        "daily_stale": mf.get("daily_stale") or [],
         "minute30": mf.get("minute30") or {},
         "built_at": mf.get("built_at"),
         "elapsed_s": mf.get("elapsed_s"),
+        # ``market_first`` 拿不到运行锁时返回同日留档 + running=True（不排队、不重跑）。
+        # 沿用结果本身是设计，但**不标注**会让 14:30 建单/复盘看着像刚刚算出来的：
+        # 这里的 built_at 才是真实产出时刻，running 表示「此刻另有链路在执行」。
+        "running": bool(mf.get("running")),
         "notes": mf.get("notes") or [],
     })
     if not out["candidates"] and not out["error"]:
@@ -998,7 +1058,8 @@ def _bar_reason(j: Dict[str, Any]) -> Optional[str]:
 
 
 def _bar_sequence(day: str, codes: List[str],
-                  seed: Optional[Dict[str, Dict[str, Any]]] = None
+                  seed: Optional[Dict[str, Dict[str, Any]]] = None,
+                  errors_out: Optional[List[Dict[str, Any]]] = None
                   ) -> Dict[str, List[Dict[str, Any]]]:
     """次日**每根 30 分钟 bar**的判定序列（记录优先，缺失按同一判据重算）。
 
@@ -1035,8 +1096,16 @@ def _bar_sequence(day: str, codes: List[str],
                 for r in res.get("rows") or []:
                     code = norm_code(r.get("code") or "")
                     rows[code], source[code] = r, "重算"
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as exc:  # noqa: BLE001
+                # 单根重算失败（子进程崩溃/缓存缺根/通道被占）不再静默：吞掉后前端只会
+                # 看到「无数据」，与「该根确实不成立」无法区分。错误往 errors_out 归集，
+                # 由 intraday_review 透出到页面（errors_out 为 None = 调用方不要诊断）。
+                if errors_out is not None:
+                    errors_out.append({
+                        "bar": bar, "day": day,
+                        "codes": list(miss), "count": len(miss),
+                        "error": f"{type(exc).__name__}: {exc}",
+                    })
         for c in codes:
             j = rows.get(c) or {}
             sh = j.get("volume_shadow") or {}
@@ -1084,7 +1153,18 @@ def intraday_review(day: str, mode: Optional[str] = None) -> Dict[str, Any]:
         "candidates": cand.get("candidates") or [],
         "buy_count": cand.get("buy_count"), "blocked": cand.get("blocked") or [],
         "gate_failed": cand.get("gate_failed") or [], "rows": [],
+        # 候选池溯源：这批候选是哪条链路、哪一天产出、是否在为「沿用留档/计时中」。
+        # 复盘页只展示 rows，不展示来源时，看的人无法判断候选是否当日口径。
+        "chain": cand.get("chain"),
+        "chain_date": cand.get("chain_date") or d,
+        "fallback": bool(cand.get("fallback")),
+        "running": bool(cand.get("running")),
+        "built_at": cand.get("built_at"),
+        "chain_note": cand.get("chain_note"),
         "error": cand.get("error"),
+        # 当日日线未更新到目标日（补数中断/TQ 通道被占）被排除的票：与「根数不足」
+        # 分开展示，避免把"没补上"看成"次新股数据不足"。
+        "daily_stale": cand.get("daily_stale") or [],
         # 显式数据下限：日线 <60 根不判买点，只列当日链路实际触及且被排除的票
         "data_limit": _data_limit_report(d, cand),
     }
@@ -1168,7 +1248,8 @@ def intraday_review(day: str, mode: Optional[str] = None) -> Dict[str, Any]:
         })
         base["rows"].append(c)
     # 次日逐 bar 判定序列（10:00 → 15:00；15:00 只留档、标 tradable=False）
-    seq = _bar_sequence(nxt, codes, seed={"14:30": judged})
+    seq_errors: List[Dict[str, Any]] = []
+    seq = _bar_sequence(nxt, codes, seed={"14:30": judged}, errors_out=seq_errors)
     for c in base["rows"]:
         c["sequence"] = seq.get(c["code"], [])
         c["first_signal_bar"] = next((b["bar"] for b in c["sequence"]
@@ -1176,6 +1257,9 @@ def intraday_review(day: str, mode: Optional[str] = None) -> Dict[str, Any]:
     base["bar_closes"] = list(BAR_CLOSES)
     base["tradable_bars"] = sorted(TRADABLE_BARS)
     base["sources"] = sorted({r["source"] for r in base["rows"]})
+    # 逐根重算失败：页面据此提示「哪几根没算出来」，而不是把失败当「该根不成立」
+    base["sequence_errors"] = seq_errors
+    base["sequence_error_bars"] = sorted({e["bar"] for e in seq_errors})
     return base
 
 
@@ -1269,7 +1353,7 @@ def get_signals(day: str, codes: Optional[List[str]] = None) -> Dict[str, Any]:
         # 有当日链路留档就直接用其 screened_pool（只读，不重跑），否则如实标 pool_source。
         try:
             from . import chan_caliber_service as caliber
-            if caliber.mode() == "market_first" and asof == datetime.now().strftime("%Y-%m-%d"):
+            if caliber.mode() == "market_first" and asof == sh_today():
                 run = caliber.last_run(asof) or {}
                 pool = [norm_code(c) for c in (run.get("screened_pool") or [])]
                 if run.get("ok") and pool:
@@ -1435,7 +1519,7 @@ def rebuild_review(day: str,
     from .subproc import failure_message, vendor_command
 
     formatted = f"{normalized[:4]}-{normalized[4:6]}-{normalized[6:]}"
-    realtime = (formatted == datetime.now().strftime("%Y-%m-%d")
+    realtime = (formatted == sh_today()
                 and _realtime_today_enabled())
     mode = "realtime" if realtime else "replay"
 

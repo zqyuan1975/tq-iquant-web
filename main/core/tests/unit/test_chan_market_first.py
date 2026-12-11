@@ -23,9 +23,19 @@ from core.chan import chan_review_service as review
 from core.chan import chan_universe_service as universe
 
 
-def _seed_daily(cache, code: str, n: int = 60, year: int = 2026) -> None:
-    """写合法 OHLCV 日线（_load_rows 会剔除缺字段的行）。"""
-    dates = [f"{year}-{(i // 20) + 1:02d}-{(i % 20) + 1:02d}" for i in range(n)]
+def _seed_daily(cache, code: str, n: int = 60, end=None) -> None:
+    """写合法 OHLCV 日线，**末根 = ``end``（默认今天）**。
+
+    末根必须是目标日：``market_first`` 会把「末根早于目标日」的票记 ``day_stale``
+    并剔除（当日日K没补上就不能判买点）。用固定历史日期造样例会让所有样例票
+    都被判成未更新。
+    """
+    from datetime import date, timedelta
+
+    end_d = end or datetime.now().date()
+    if not isinstance(end_d, date):
+        end_d = datetime.strptime(str(end_d)[:10], "%Y-%m-%d").date()
+    dates = [(end_d - timedelta(days=i)).isoformat() for i in range(max(0, n - 1), -1, -1)]
     rows = [{"date": d, "second": 0, "open": 10.0, "high": 10.1, "low": 9.9,
              "close": 10.0, "volume": 100.0, "amount": 100000.0,
              "pct_change": 0.0} for d in dates]
@@ -227,6 +237,144 @@ def test_market_first_excludes_short_daily_history(iso):
                for f in out["failures"])
 
 
+def test_market_first_excludes_stale_daily_history(iso):
+    """日线末根早于目标日（当日没补上）→ 不进买点判定，逐只留原因。
+
+    回归：旧实现只查「有没有缓存文件」+「够不够 60 根」，补数中断/TQ 通道被占
+    导致当日日K没到位的票照样进判定，用几天前的旧K线算出来的买点会直接进池。
+    """
+    from datetime import date, timedelta
+
+    tmp, cache = iso
+    today = datetime.now().date()
+    day = today.isoformat()
+    _seed_daily(cache, "600000")                      # 末根=今天
+    _seed_daily(cache, "600002", end=today - timedelta(days=3))  # 末根=3天前
+
+    seen = {}
+
+    def _signals(codes, d):
+        seen["codes"] = list(codes)
+        return {"rows": [{"code": c, "buy_action": "买入"} for c in codes]}
+
+    out = caliber.market_first(
+        day,
+        market_fetcher=lambda d: (["600000", "600002"],
+                                  [{"sec_code": "600000", "sec_name": "浦发银行"},
+                                   {"sec_code": "600002", "sec_name": "齐鲁石化"}], {}),
+        screen_runner=lambda rows, q: {"pool_size": 2, "after_liquidity": 2,
+                                       "after_risk": 2,
+                                       "codes": ["600000", "600002"]},
+        kline_filler=lambda codes, d: {"ok": True, "done": len(codes),
+                                       "failed_count": 0},
+        minute_filler=lambda codes, d: {"ok": True, "done": len(codes),
+                                        "failed_count": 0},
+        signal_runner=_signals,
+        gate=lambda c, d: {"ok": True, "wyckoff_score": 3, "ma_score": 6},
+    )
+    assert seen["codes"] == ["600000"], "末根过期的票不得进信号计算"
+    assert out["available_codes"] == 1
+    stale = out["daily_stale"]
+    assert len(stale) == 1 and stale[0]["code"] == "600002"
+    assert stale[0]["reason_key"] == "day_stale"
+    assert stale[0]["last_bar"] == (today - timedelta(days=3)).isoformat()
+    assert "日线未更新到目标日" in stale[0]["reason"]
+    assert [c["code"] for c in out["candidates"]] == ["600000"]
+    assert any(f.get("code") == "600002" and f.get("stage") == "kline"
+               for f in out["failures"])
+
+
+def test_candidates_error_not_cached_so_next_call_retries(monkeypatch, iso):
+    """失败/隔日回退结果不得进当日缓存：早盘一次失败不能把一整天锁成"无候选"。
+
+    回归（2026-12-10 审计）：``_CAND_CACHE`` 没有任何失效机制，失败也照存，
+    于是复盘页与 14:30 建单链当天全部拿到同一条错误直到进程重启。
+    """
+    calls = {"n": 0}
+
+    def _mf(day=None, **kw):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return {"ok": False, "error": "快照换手率不可用 999/1000"}
+        return {"ok": True, "pool_size": 10, "after_liquidity": 2, "after_risk": 1,
+                "available_codes": 1, "buy_count": 1, "gate_failed": [],
+                "blocked": [], "failures": [],
+                "candidates": [{"code": "600000", "name": "浦发银行",
+                                "wyckoff_score": 3, "ma_score": 6}]}
+
+    monkeypatch.setattr(caliber, "mode", lambda: "market_first")
+    monkeypatch.setattr(caliber, "market_first", _mf)
+    monkeypatch.setattr(caliber, "last_run", lambda day=None: None)
+    monkeypatch.setattr(caliber, "last_success", lambda day=None: None)
+    today = datetime.now().strftime("%Y-%m-%d")
+
+    first = review.candidates_of(today)
+    assert first["candidates"] == [] and first["error"]
+    second = review.candidates_of(today)
+    assert calls["n"] == 2, "失败结果被缓存了，第二次没有重算"
+    assert [c["code"] for c in second["candidates"]] == ["600000"]
+    assert not second["error"]
+
+
+def test_legacy_applies_same_daily_minimum_before_signals(monkeypatch):
+    """legacy 只改变票池来源，不允许次新股绕过 60 根日线下限。"""
+    seen = {}
+    monkeypatch.setattr(review, "get_codes", lambda: ["600000", "301660"])
+    monkeypatch.setattr(caliber, "daily_coverage_asof", lambda code, day: {
+        "600000": {"bars": 60, "first": "2026-09-01", "last": day},
+        "301660": {"bars": 10, "first": "2026-11-14", "last": day},
+    }[code])
+
+    def _signals(codes, day):
+        seen["codes"] = list(codes)
+        return {"rows": []}
+
+    out = review._candidates_legacy("2026-11-27", runner=_signals)
+    assert seen["codes"] == ["600000"]
+    assert out["pool_stages"] == {"cache_pool": 2, "after_daily_gate": 1}
+    assert [x["code"] for x in out["daily_insufficient"]] == ["301660"]
+    assert out["daily_insufficient"][0]["bars"] == 10
+
+
+def test_market_first_failure_preserves_data_diagnostics(monkeypatch, iso):
+    """无历史留档的失败结果也要带出已算出的筛选池与日线失败明细。"""
+    stale = [{"code": "600002", "stage": "kline", "reason_key": "day_stale",
+              "last_bar": "2026-12-09", "bars": 80}]
+    monkeypatch.setattr(caliber, "mode", lambda: "market_first")
+    monkeypatch.setattr(caliber, "last_run", lambda day=None: None)
+    monkeypatch.setattr(caliber, "last_success", lambda day=None: None)
+    monkeypatch.setattr(caliber, "market_first", lambda day=None, **kw: {
+        "ok": False, "error": "达标票日线均未更新", "available_codes": 0,
+        "screened_pool": ["600002"], "daily_insufficient": [],
+        "daily_stale": stale, "failures": stale, "gate_failed": [],
+    })
+    out = review.candidates_of(datetime.now().strftime("%Y-%m-%d"))
+    assert out["error"] and out["candidates"] == []
+    assert out["screened_pool"] == ["600002"]
+    assert out["daily_stale"] == stale and out["failures"] == stale
+
+
+def test_running_candidate_result_is_not_cached(monkeypatch, iso):
+    """链路运行中复用的旧快照不能锁死进程内缓存，下次必须重新取结果。"""
+    calls = {"n": 0}
+
+    def _mf(day=None, **kw):
+        calls["n"] += 1
+        return {"ok": True, "running": calls["n"] == 1,
+                "available_codes": 1, "gate_failed": [],
+                "candidates": [{"code": f"60000{calls['n']}"}]}
+
+    monkeypatch.setattr(caliber, "mode", lambda: "market_first")
+    monkeypatch.setattr(caliber, "last_run", lambda day=None: None)
+    monkeypatch.setattr(caliber, "market_first", _mf)
+    today = datetime.now().strftime("%Y-%m-%d")
+    first = review.candidates_of(today)
+    second = review.candidates_of(today)
+    assert first["running"] is True
+    assert calls["n"] == 2
+    assert [x["code"] for x in second["candidates"]] == ["600002"]
+
+
 def test_fill_daily_batches_and_resumes(iso):
     tmp, cache = iso
     day = "2026-11-27"
@@ -296,6 +444,21 @@ def test_scheduler_shares_candidate_function(monkeypatch):
     assert seen["day"] == "2026-11-30"
     assert sched.state["candidates_chain"] == "legacy"
     assert "600011" in sched.state["blocked_candidates"]
+
+
+def test_scheduler_blocks_fallback_candidates_from_auto_trading(monkeypatch):
+    """历史留档只供复盘展示，调度器不得把它送入建单/自动执行链。"""
+    from core.chan import chan_scheduler as sched
+
+    sched.state["candidates"] = []
+    monkeypatch.setattr(review, "candidates_of", lambda day, signal_runner=None: {
+        "chain": "market_first", "chain_date": "2026-12-10", "fallback": True,
+        "candidates": [{"code": "600111", "name": "北方稀土"}],
+    })
+    out = sched.compute_candidates(datetime(2026, 12, 11, 14, 30))
+    assert out == [] and sched.state["candidates"] == []
+    assert "已阻止自动建单与执行" in sched.state["candidates_error"]
+    assert sched.state["candidates_chain_date"] == "2026-12-10"
 
 
 def test_minute_coverage_lists_missing_and_uncovered(tmp_path, monkeypatch):

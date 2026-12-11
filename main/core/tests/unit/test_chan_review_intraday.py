@@ -161,6 +161,29 @@ def test_data_limit_only_lists_codes_touched_by_that_day(dirs, monkeypatch):
     assert lim["excluded"][0]["bars"] == 1 and lim["excluded"][0]["first_bar"] == dates[0]
 
 
+def test_intraday_review_surfaces_daily_stale_separately(dirs, monkeypatch):
+    """日线末根过期的票要与「根数不足」分开报（不是次新数据不足，是没补上）。"""
+    rv = dirs["review"]
+    # 真的有 80 根缓存，只是末根停在 11-25（当日没补上）
+    from datetime import date, timedelta
+    end = date(2026, 11, 25)
+    _seed_day(dirs["cache"], "000009",
+              [(end - timedelta(days=i)).isoformat() for i in range(79, -1, -1)])
+    stale = [{"code": "000009", "stage": "kline", "reason_key": "day_stale",
+              "reason": "日线未更新到目标日（末根 2026-11-25 < 2026-11-27），不判买点",
+              "last_bar": "2026-11-25", "target": "2026-11-27", "bars": 80}]
+    monkeypatch.setattr(rv, "candidates_of", lambda day: {
+        "candidates": [], "gate_failed": [], "buy_codes": [], "screened_pool": [],
+        "daily_insufficient": [], "daily_stale": stale,
+        "failures": list(stale), "error": None,
+    })
+
+    out = rv.intraday_review("20261127")
+    assert [x["code"] for x in out["daily_stale"]] == ["000009"]
+    # 根数足够（80 根）→ 不进"根数不足"清单
+    assert out["data_limit"]["excluded_count"] == 0
+
+
 def test_pool_views_three_calibers_side_by_side(dirs, monkeypatch):
     """三套口径并列：报告核心池/补充池（_v1.2）与实盘出池，数字与来源标注正确。"""
     rv = dirs["review"]
@@ -320,3 +343,111 @@ def test_auto_build_sheets_cannot_bypass_live_cap(monkeypatch):
                                   triggered, datetime(2026, 12, 1, 14, 31))
     assert len(created) == 3 and len(out) == 3
     assert created == ["000001", "000002", "000003"]
+
+
+# ---------------------------------------------------------------------------
+# 2026-12-10 审计：逐根重算失败必须留痕；候选池来源必须可溯源；日期口径走上海时区
+# ---------------------------------------------------------------------------
+
+def test_bar_sequence_collects_errors_instead_of_silent_pass(monkeypatch):
+    """单根重算异常不得被 ``except: pass`` 吞成「无数据」。"""
+    from core.chan import chan_review_service as rv
+
+    monkeypatch.setattr(rv, "load_judge_boundary", lambda day, bar: {})
+
+    def boom(codes, **kw):
+        raise RuntimeError("子进程崩溃")
+
+    monkeypatch.setattr(rv, "run_intraday", boom)
+    errors = []
+    seq = rv._bar_sequence("2026-11-28", ["000001"], errors_out=errors)
+
+    assert len(errors) == len(rv.BAR_CLOSES)   # 8 根全部失败，逐根留痕
+    assert errors[0]["bar"] == "10:00" and errors[0]["day"] == "2026-11-28"
+    assert errors[0]["count"] == 1 and errors[0]["codes"] == ["000001"]
+    assert "子进程崩溃" in errors[0]["error"]
+    # 结果仍是「无数据」（该根确实没算出来），但调用方现在能区分失败与不成立
+    assert all(x["source"] == "无数据" for x in seq["000001"])
+
+
+def test_bar_sequence_errors_out_optional_keeps_signature_compatible(monkeypatch):
+    """不传 errors_out 时行为不变（drill 单票钻取等旧调用点零改动）。"""
+    from core.chan import chan_review_service as rv
+
+    monkeypatch.setattr(rv, "load_judge_boundary", lambda day, bar: {})
+    monkeypatch.setattr(rv, "run_intraday",
+                        lambda codes, **kw: (_ for _ in ()).throw(RuntimeError("x")))
+    seq = rv._bar_sequence("2026-11-28", ["000001"])   # 不传 errors_out 也不抛
+    assert len(seq["000001"]) == len(rv.BAR_CLOSES)
+
+
+def test_intraday_review_exposes_candidate_source(dirs, monkeypatch):
+    """候选池来自哪条链路/哪一天/是否沿用留档，必须透出到前端。"""
+    rv = dirs["review"]
+    _seed_day(dirs["cache"], "000001", ["2026-11-27", "2026-11-28"])
+    monkeypatch.setattr(rv, "candidates_of", lambda day: {
+        "candidates": [], "gate_failed": [], "error": None,
+        "chain": "market_first", "chain_date": "2026-11-26",
+        "fallback": True, "running": True, "built_at": "2026-11-26T15:05:00",
+        "chain_note": "当日筛选失败，沿用 2026-11-26 留档",
+    })
+
+    out = rv.intraday_review("20261127")
+    assert out["chain"] == "market_first"
+    assert out["chain_date"] == "2026-11-26"       # 不是回填成本次请求日
+    assert out["fallback"] is True and out["running"] is True
+    assert out["built_at"] == "2026-11-26T15:05:00"
+    assert "2026-11-26" in out["chain_note"]
+
+
+def test_intraday_review_reports_sequence_errors(dirs, monkeypatch):
+    """次日逐根重算失败要出现在响应里，而不是只显示「无数据」。"""
+    rv = dirs["review"]
+    _seed_day(dirs["cache"], "000001", ["2026-11-27", "2026-11-28"])
+    _stub_pipeline(monkeypatch, rv, [{
+        "code": "000001", "status": "ok", "entry_ok": False,
+        "macd_golden_cross": False, "bottom_fractal": False, "detail": "未成立",
+    }])
+    calls = {"n": 0}
+
+    def flaky(codes, include_forming=False, expected_bar=None, as_of="", bar="",
+              confirm_mode=None):
+        calls["n"] += 1
+        if bar == "11:00":
+            raise RuntimeError("缓存缺根")
+        return {"rows": [{"code": c, "status": "ok", "entry_ok": False,
+                          "macd_golden_cross": False, "bottom_fractal": False}
+                         for c in codes]}
+
+    monkeypatch.setattr(rv, "run_intraday", flaky)
+    out = rv.intraday_review("20261127")
+    assert out["sequence_error_bars"] == ["11:00"]
+    assert len(out["sequence_errors"]) == 1
+    assert out["sequence_errors"][0]["bar"] == "11:00"
+
+
+def test_sh_today_follows_shanghai_clock_not_host_clock(monkeypatch):
+    """主机时区非 +8 时仍按上海日期判定（决定「是否当日」= 是否重跑全市场）。"""
+    from datetime import datetime as real_dt
+
+    from core.chan import chan_review_service as rv
+    from core.chan import chan_caliber_service as cal
+    import core.engine.live.timing as timing
+
+    # 上海已是 12-11 凌晨，主机（UTC）还停在 12-10
+    monkeypatch.setattr(timing, "now_shanghai", lambda: real_dt(2026, 12, 11, 1, 30))
+    assert rv.sh_today() == "2026-12-11"
+    assert cal.sh_today() == "2026-12-11"
+
+
+def test_sh_today_falls_back_when_clock_unavailable(monkeypatch):
+    """时钟模块异常不能让复盘接口整体失败（退回本机日期）。"""
+    from core.chan import chan_review_service as rv
+    import core.engine.live.timing as timing
+
+    def boom():
+        raise RuntimeError("clock down")
+
+    monkeypatch.setattr(timing, "now_shanghai", boom)
+    value = rv.sh_today()
+    assert len(value) == 10 and value[4] == "-" and value[7] == "-"

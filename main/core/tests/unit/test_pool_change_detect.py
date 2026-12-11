@@ -116,6 +116,21 @@ def test_probe_tdx_no_change_writes_nothing(db):
     assert pcd.list_alerts(db) == []
 
 
+def test_probe_tdx_initializes_legacy_digest_without_empty_alert(db):
+    """老池 member_digest=NULL 且源头未变：只补基线，不产生空差异告警。"""
+    p = _mk_pool(db, codes=("600000.SH",))
+    p.member_digest = None
+    p.member_version = 0
+    db.commit()
+    result = pcd.probe_tdx_pools(
+        db, probe=lambda code: [{"stock_code": "600000.SH", "stock_name": "浦发"}])
+    assert result["alerts"] == 0
+    assert pcd.list_alerts(db) == []
+    db.refresh(p)
+    assert p.member_digest == compute_digest(["600000.SH"])
+    assert p.member_version == 0
+
+
 def test_scheduler_maybe_run_respects_enabled_and_time(db):
     """未启用/未到点/非交易日都不探测；启用且到点才跑。"""
     sched = pcd.PoolChangeDetectScheduler(

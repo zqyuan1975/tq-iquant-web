@@ -1,4 +1,6 @@
 """指数成分股池：种子幂等、一次扫描批量落库、失败不污染旧数据。"""
+from contextlib import nullcontext
+
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
@@ -87,6 +89,26 @@ def test_sync_failure_keeps_old_members(db, monkeypatch):
     with pytest.raises(ProviderError):
         svc.sync_index_pools(db)
     assert db.query(StockPoolStock).count() == before, "抓取失败不得清空旧成分"
+
+
+def test_provider_aborts_partial_scan_on_any_relation_error(monkeypatch):
+    """单票 relation 失败必须整批失败，不能把缺失票误判为指数调出。"""
+    from core.services import index_pool_providers as providers
+    from core.tq import utils as tq_utils
+
+    class FakeTQ:
+        def get_stock_list(self, market="5"):
+            return ["600000.SH", "000001.SZ"]
+
+        def get_relation(self, code):
+            if code == "000001.SZ":
+                raise RuntimeError("relation timeout")
+            return [{"BlockType": "指数", "BlockName": "沪深300"}]
+
+    monkeypatch.setattr(tq_utils, "get_tq", lambda: FakeTQ())
+    monkeypatch.setattr(tq_utils, "get_tdx_lock", lambda timeout=30: nullcontext())
+    with pytest.raises(ProviderError, match="000001.SZ.*本次同步已中止"):
+        providers.fetch_tq_index_constituents(["000300"])
 
 
 def test_get_index_pool_stocks(db, monkeypatch):

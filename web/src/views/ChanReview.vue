@@ -27,8 +27,7 @@ import {
   type ChanAcctHoldingsView,
   type ChanSignalRow, type ChanDiscipline,
   type ChanBacktestRun, type ChanDataHealth,
-  type ChanReviewDateStatus, type ChanReviewIntradayRow,
-  type ChanReviewDataLimit, type ChanPoolsView,
+  type ChanReviewDateStatus, type ChanReviewIntradayResponse, type ChanPoolsView,
   type ChanUniverseStatus, type ChanCaliberCompare,
   type ChanEntryProfile, type ChanConfirmMode,
 } from '../api/chan'
@@ -539,21 +538,23 @@ function jumpFreeDate(rebuildAfter = false) {
 }
 
 // ---- 盘中 30 分钟信号复核（该日候选池 → 次日 14:30 收线根判定）----
-const intraday = ref<{
-  date: string
-  trade_date: string | null
-  candidates: ChanReviewIntradayRow[]
-  rows: ChanReviewIntradayRow[]
-  gate_failed?: Array<{ code: string; wyckoff_score?: number; ma_score?: number }>
-  bar_closes?: string[]
-  tradable_bars?: string[]
-  data_limit?: ChanReviewDataLimit
-  note?: string | null
-  error?: string | null
-  sources?: string[]
-} | null>(null)
+const intraday = ref<ChanReviewIntradayResponse | null>(null)
 const intradayLoading = ref(false)
 const intradayError = ref('')
+
+// 候选池来源说明：链路 + 产出日期 + 两种「不是刚算的」状态（沿用留档 / 此刻计时中）。
+// 复盘页原先只展示 rows，看的人无法判断这批候选是不是当日口径、是不是几小时前的。
+const intradayChainText = computed(() => {
+  const d = intraday.value
+  if (!d) return ''
+  const chainLabel = d.chain === 'legacy' ? '缓存票池（legacy）'
+    : d.chain === 'market_first' ? '全市场筛选（market_first）' : '来源未标注'
+  const parts: string[] = [`${chainLabel} · ${d.chain_date || d.date}`]
+  if (d.running) parts.push('此刻另有链路在执行，此处显示的是最近一次已完成结果')
+  else if (d.fallback) parts.push('当日筛选失败，沿用最近一次成功留档，需人工确认时效')
+  if (d.built_at) parts.push(`产出 ${d.built_at}`)
+  return parts.join(' ｜ ')
+})
 
 // ---- 三套口径并列：报告核心池 / 报告补充自选池 / 实盘出池（只读展示）----
 const pools = ref<ChanPoolsView | null>(null)
@@ -2152,11 +2153,28 @@ void renderedMarkdown
               <span v-if="intraday.trade_date">｜判定日 {{ intraday.trade_date }} 14:30</span>
               <span v-if="intraday.note">｜{{ intraday.note }}</span>
             </p>
+            <p v-if="intradayChainText" class="form-hint" data-test="intraday-chain">
+              候选来源：{{ intradayChainText }}
+            </p>
+            <p v-if="(intraday.sequence_errors || []).length"
+               class="chan-msg chan-msg-error" data-test="intraday-sequence-errors">
+              次日逐根重算失败 {{ intraday.sequence_errors!.length }} 次
+              （{{ (intraday.sequence_error_bars || []).join('、') }} 根）：
+              {{ intraday.sequence_errors![0].error }}
+              <span v-if="intraday.sequence_errors!.length > 1">
+                等 {{ intraday.sequence_errors!.length }} 条，详见接口返回
+              </span>
+              —— 这些根的结果缺失，不代表该根判定不成立
+            </p>
             <p class="form-hint" data-test="data-limit">
               数据下限：日线 ≥{{ intraday.data_limit?.daily_min_bars ?? 60 }} 根
               （上市/缓存不足 {{ intraday.data_limit?.daily_min_bars ?? 60 }} 个交易日不判买点）｜
               30 分钟 ≥{{ intraday.data_limit?.min30_min_bars ?? 30 }} 根｜
               当日因日线根数不足被排除：<b data-test="excluded-count">{{ intraday.data_limit?.excluded_count ?? 0 }}</b> 只
+              <span v-if="(intraday.daily_stale || []).length" data-test="stale-count">
+                ｜当日日线未更新到目标日被排除：<b>{{ intraday.daily_stale!.length }}</b> 只
+                （{{ (intraday.daily_stale || []).slice(0, 5).map(x => x.code).join('、') }}{{ intraday.daily_stale!.length > 5 ? ' 等' : '' }}）
+              </span>
             </p>
             </div>
             <div v-if="(intraday.data_limit?.excluded || []).length" class="intraday-table-wrap">
