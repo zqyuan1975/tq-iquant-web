@@ -102,6 +102,8 @@ export const GATE_LABEL: Record<string, string> = {
   slave_master_selling: '主策略清仓禁开仓',
   cash_enhance_trigger: '现金增强触发',
   follow_master_sell: '跟随主策略平仓',
+  // 时点股票池（PIT）：持仓被调出当日成分只留痕、不强平（卖出/风控照旧）
+  pool_exit_holding: '持仓调出成分（只留痕）',
   // 人工干预（柜台被人手动动了平台账内仓，只打标不阻断）
   manual_intervention: '人工干预',
   // 盘前 / 顺延 / 价格（live_engine、order_machine）

@@ -2538,8 +2538,57 @@ describe('Backtest.vue — 危机Alpha 模块七~十二', () => {
     }
   })
 
-  it('重算后重新初始化 9 个危机Alpha 图表', async () => {
-    const w = await mountDetail({ ...mockDetail, crisis_alpha: crisisAlphaCompleted })
+  it('第二章/第九章图表 tooltip 数值保留四位小数，第九章带对冲区且图例与线同色', async () => {
+    const { init } = await import('echarts')
+    await mountDetail({ ...mockDetail, crisis_alpha: crisisAlphaCompleted })
+    const options = (init as any).mock.results.map((r: any) => r.value.setOption.mock.calls[0][0])
+    const corr = options.find((o: any) =>
+      (o.series || []).some((s: any) => String(s.name).includes('滚动52周相关')))
+    expect(corr).toBeTruthy()
+    // 原始浮点 0.8175423021818369 → 0.8175（用户反馈的 16 位小数）
+    const corrTip = corr.tooltip.formatter([
+      { axisValueLabel: '2025-08-15', marker: '●', seriesName: '滚动52周相关', value: 0.8175423021818369 },
+    ])
+    expect(corrTip).toContain('0.8175')
+    expect(corrTip).not.toContain('0.8175423021818369')
+    const roll = (corr.series || []).find((s: any) => String(s.name).includes('滚动52周相关'))
+    expect(roll.itemStyle.color).toBe(roll.lineStyle.color)   // 图例色与线一致
+    expect(roll.markArea.data.length).toBe(1)                 // 0 轴以下「反向对冲区」
+    expect(roll.areaStyle.color).toBeTruthy()
+    expect(roll.endLabel.formatter({ value: 0.8175423021818369 })).toBe('0.8175')
+    const nav = options.find((o: any) =>
+      ([] as any[]).concat(o.yAxis || [])
+        .some((y: any) => String(y.name || '').includes('累计净值')))
+    const navTip = nav.tooltip.formatter([
+      { axisValueLabel: '2024-06-17', marker: '●', seriesName: '中证500', value: 48.386529704151656 },
+    ])
+    expect(navTip).toContain('48.3865')
+  })
+
+  it('第一章净值图：组合名与基准名同名时两条曲线补角色后缀，tooltip 不再同名', async () => {
+    const { init } = await import('echarts')
+    const same = {
+      ...crisisAlphaCompleted,
+      data: {
+        ...crisisAlphaCompleted.data,
+        strategy_name: '中证500', benchmark_name: '中证500',
+      },
+    }
+    await mountDetail({ ...mockDetail, crisis_alpha: same })
+    const options = (init as any).mock.results.map((r: any) => r.value.setOption.mock.calls[0][0])
+    const nav = options.find((o: any) =>
+      ([] as any[]).concat(o.yAxis || [])
+        .some((y: any) => String(y.name || '').includes('累计净值')))
+    expect(nav.legend.data).toEqual(['中证500（策略）', '中证500（基准）'])
+    const tip = nav.tooltip.formatter([
+      { axisValueLabel: '2024-06-17', marker: '●', seriesName: '中证500（策略）', value: 1.4839 },
+      { axisValueLabel: '2024-06-17', marker: '●', seriesName: '中证500（基准）', value: 0.7456 },
+    ])
+    expect(tip).toContain('中证500（策略）')
+    expect(tip).toContain('中证500（基准）')
+  })
+
+  it('重算后重新初始化 9 个危机Alpha 图表', async () => {    const w = await mountDetail({ ...mockDetail, crisis_alpha: crisisAlphaCompleted })
     const before = w.findAll('.ca-chart').length
     expect(before).toBe(9)
     ;(recomputeCrisisAlpha as any).mockResolvedValue({
@@ -3248,6 +3297,86 @@ describe('Backtest.vue — 详情页同步自选（1.3.1）', () => {
     const btn = w.findAll('button').find(b => b.text().includes('同步持仓股到通达信自选'))!
     expect((btn.element as HTMLButtonElement).disabled).toBe(true)
   })
+
+  it('末期快照带 positions → 同步用期末真实持仓（剔除已清仓），不再用成交去重', async () => {
+    ;(sendUserBlock as any).mockResolvedValue({ block_code: '创懿回测', count: 2 })
+    vi.stubGlobal('prompt', vi.fn(() => '创懿回测'))
+    vi.stubGlobal('alert', vi.fn())
+    const snaps = [
+      { snap_date: '2026-07-01', total_value: 100 },
+      {
+        snap_date: '2026-07-31', total_value: 110,
+        positions: [
+          { stock_code: '600000.SH', quantity: 100 },
+          { stock_code: '000001.SZ', quantity: 0 },   // 已清仓，必须剔除
+          { stock_code: '300750.SZ', quantity: 200 },
+        ],
+      },
+    ]
+    ;(getBacktestDetail as any).mockResolvedValueOnce({ ...mockDetail, snapshots: snaps })
+    const w = mount(Backtest)
+    await flushPromises()
+    await w.findAll('button').find(b => b.text().includes('查看'))!.trigger('click')
+    await flushPromises()
+
+    await w.findAll('button').find(b => b.text().includes('同步持仓股到通达信自选'))!.trigger('click')
+    await flushPromises()
+
+    expect(sendUserBlock).toHaveBeenCalledWith({
+      block_code: deriveBlockCode('创懿回测'), block_name: '创懿回测',
+      stock_codes: ['600000.SH', '300750.SZ'], mode: 'replace',
+    })
+    vi.unstubAllGlobals()
+  })
+
+  it('详情页显示时点股票池口径（开 + 段数；PIT 之前的记录显示未记录）', async () => {
+    ;(getBacktestDetail as any).mockResolvedValueOnce({
+      ...mockDetail,
+      pool_timeline: {
+        version: 'pool_timeline_v1', enabled: true,
+        digest: 'abcdef1234567890', interval_count: 12,
+        source: 'run_override',
+      },
+    })
+    const w = mount(Backtest)
+    await flushPromises()
+    await w.findAll('button').find(b => b.text().includes('查看'))!.trigger('click')
+    await flushPromises()
+
+    const tag = w.find('[data-test="pool-pit-tag"]')
+    expect(tag.exists()).toBe(true)
+    expect(tag.text()).toContain('时点股票池 开（12 段）')
+  })
+
+  it('列表显示 PIT 标记（开/关/未记录三态）', async () => {
+    ;(getBacktestRecords as any).mockResolvedValue([
+      { ...mockRecords[0], id: 9001, pool_pit: { enabled: true, interval_count: 12, source: 'run_override' } },
+      { ...mockRecords[0], id: 9002, pool_pit: { enabled: false, interval_count: 0, source: null } },
+      { ...mockRecords[0], id: 9003, pool_pit: null },
+    ])
+    const w = mount(Backtest)
+    await flushPromises()
+
+    const rowOf = (id: number) =>
+      w.findAll('tbody tr').find((r) => r.text().includes(`#${id}`))!
+    expect(rowOf(9001).text()).toContain('PIT 开')
+    expect(rowOf(9002).text()).toContain('PIT 关')
+    expect(rowOf(9003).text()).toContain('—')
+  })
+
+  it('回测未完成 → 导出入口禁用并提示（不生成空壳报告）', async () => {
+    ;(getBacktestDetail as any).mockResolvedValueOnce({
+      ...mockDetail,
+      record: { ...mockDetail.record, status: 'running' },
+    })
+    const w = mount(Backtest)
+    await flushPromises()
+    await w.findAll('button').find(b => b.text().includes('查看'))!.trigger('click')
+    await flushPromises()
+
+    expect(w.text()).toContain('导出不可用（回测进行中）')
+    expect(w.findAll('a').some((a) => a.text().includes('导出 HTML 报告'))).toBe(false)
+  })
 })
 
 describe('Backtest.vue — 成本与单笔仓位滑点口径', () => {
@@ -3260,6 +3389,7 @@ describe('Backtest.vue — 成本与单笔仓位滑点口径', () => {
     },
     capacity: {
       trades_count: 50, max_trade_amount: 120_000, max_trade_pct_equity: 0.12,
+      max_amount_trade_pct_equity: 0.044,
       avg_trade_pct_equity: 0.02, large_trade_threshold_pct: 0.02,
       large_trade_count: 12, large_trade_amount_ratio: 0.45, pressure_level: '高',
     },

@@ -929,5 +929,72 @@ def test_drawdown_and_reconciliation_report_marks_hard_failure_red():
     html = build_html_report(detail)
     for token in ["主要回撤段与归因", "FIFO 已实现盈亏", "000001.SZ",
                   "-12,000.00", "勾稽自检", "1.250e+01", "测试硬失败",
-                  "重点复核", '<td class="error">失败</td>']:
+                  "重点复核", '<span class="fail">失败</span>',
+                  '<span class="fail">重点复核</span>']:
         assert token in html, f"报告缺少 {token!r}"
+
+
+def test_report_includes_pit_caliber_and_params_appendix():
+    """PIT 口径行 + 参数附录：离线报告要能自证「按历史成分回测、用了哪些参数」。"""
+    detail = _detail()
+    detail["capacity_model_version"] = "v2"
+    detail["liquidity_caliber"] = "prev5d_avg"
+    detail["slippage_caliber"] = "prev5d_avg"
+    detail["pool_timeline"] = {
+        "version": "pool_timeline_v1", "enabled": True,
+        "digest": "abcdef1234567890", "interval_count": 12,
+        "source": "run_override",
+    }
+    detail["params_snapshot"] = {
+        "benchmark_index": "000905.SH", "initial_capital": 1_000_000,
+        "dividend_mode": "exact",
+        "execution": {"profile": "realistic"},
+        "open_rank": {"version": "open_rank_v1", "mode": "random"},
+        "market_gate_enabled": True,
+        "corporate_actions": {"enabled": True, "event_count": 3},
+        "pool_timeline": {"enabled": True, "interval_count": 12},
+        "capacity_model_version": "v2",
+        "liquidity_caliber": "prev5d_avg",
+        "slippage_caliber": "prev5d_avg",
+        "strategies": [{
+            "id": 7, "name": "主策略", "formula_id": 3, "period": "1d",
+            "max_positions": 5, "stop_loss_ratio": 0.08,
+            "take_profit_ratio": 0.2, "trailing_stop_ratio": 0.1,
+            "capital_ratio": 1.0,
+        }],
+        "stock_pool_codes": {"7": ["000001.SZ", "600000.SH"]},
+    }
+    html = build_html_report(detail)
+    assert "时点股票池：开（12 段成分区间" in html
+    assert "abcdef12" in html
+    assert "本次回测覆盖" in html
+    assert "附录：参数与口径快照" in html
+    assert "主策略" in html
+    assert "0.08" in html
+    assert "成分数量" in html
+
+
+def test_report_pool_exit_gate_label_is_chinese():
+    """持仓被调出成分的留痕事件必须有中文名，不能直接露出英文闸门码。"""
+    detail = _detail()
+    detail["decision_summary"] = [{
+        "gate": "pool_exit_holding", "layer": "signal_gate", "action": "notice",
+        "param_name": "pool_pit_enabled", "param_value": 1.0, "count": 2,
+        "first_bar_time": "2024-01-02 09:30:00",
+        "last_bar_time": "2024-01-03 09:30:00", "stock_count": 1,
+    }]
+    detail["decisions"] = []
+    html = build_html_report(detail)
+    assert "持仓调出成分（只留痕）" in html
+
+
+def test_report_corr_chart_uses_four_decimal_tooltip():
+    """第九章相关性图与页面同口径：四位小数占位符 + 图例名 + 0 轴以下对冲区。"""
+    detail = _detail()
+    ca = detail["crisis_alpha"]
+    ca["data"]["rolling_corr"] = [{"date": "2024-01-05", "value": 0.8175423021818369}]
+    ca["data"]["expanding_corr"] = [{"date": "2024-01-04", "value": 0.6}]
+    html = build_html_report(detail)
+    assert "__FMT4__" in html
+    assert "滚动52周相关" in html
+    assert "0 轴以下：反向对冲区" in html

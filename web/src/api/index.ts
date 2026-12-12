@@ -246,6 +246,13 @@ export interface BacktestRecordItem {
   open_rank_version?: string | null
   open_rank_mode?: string | null
   open_rank_stale?: boolean
+  // 时点股票池（PIT，派生自 params_snapshot.pool_timeline）：null=PIT 之前的记录
+  pool_pit?: {
+    enabled: boolean
+    interval_count: number
+    source?: string | null
+    digest?: string | null
+  } | null
 }
 
 // K2 多记录横向对比（对齐 backtest_service.compare_records）
@@ -365,7 +372,7 @@ export interface BacktestTradeItem {
   signal_name: string | null
   signal_type: string | null
   stock_code: string
-  trade_type: string  // BUY|SELL
+  trade_type: string  // BUY|SELL|SPLIT（SPLIT=送转零成本批次，0 价/0 金额，只增加股数）
   price: number | null
   quantity: number
   amount: number | null
@@ -765,6 +772,7 @@ export interface SignalFunnelResult {
   allocation_rate: number | null
   fill_rate: number | null
   fill_rate_scope_mismatch?: boolean  // 旧口径记录：分母只含竞争 bar，比率不可用
+  fill_rate_over_one?: boolean  // 部分成交续跑/容量切片使同一名额产生多笔成交，比率可 >100%
   blocked_by_gate: { gate: string; count: number }[]
   counterfactuals: OpenRejectCounterfactuals | null
 }
@@ -883,6 +891,16 @@ export interface BacktestDetailItem {
   gate_release?: GateReleaseResult | null     // 0021 D4：门控释放/召回时间轴（只读）
   // P1-5 数据指纹（params_snapshot["data"] 序列化）：老记录为 null
   data_fingerprint: DataFingerprint | null
+  // 时点股票池（PIT）：enabled/source(run_override|portfolio)/digest/interval_count；PIT 之前的记录为 null
+  pool_timeline: {
+    version?: string
+    enabled?: boolean
+    digest?: string
+    interval_count?: number
+    source?: string
+  } | null
+  // 参数与口径快照（离线报告附录用；详情页不渲染）
+  params_snapshot?: Record<string, any> | null
 }
 
 /** 数据指纹：区间窗口 + 每票每周期首根/最后一根/行数 + 区间 hash。 */
@@ -932,6 +950,7 @@ export interface BacktestCostCapacity {
     trades_count: number
     max_trade_amount: number | null
     max_trade_pct_equity: number | null
+    max_amount_trade_pct_equity: number | null
     avg_trade_pct_equity: number | null
     large_trade_threshold_pct: number
     large_trade_count: number
@@ -1909,6 +1928,7 @@ export interface BacktestRequest {
   market_gate_enabled?: boolean | null             // 市场多空门控 run 级三态覆盖（null/undefined=跟随组合）
   industry_settings?: Partial<IndustrySettings>     // 行业门控 run 级临时覆盖（undefined=跟随组合，不改配置）
   limit_fill_enabled?: boolean                  // 限价成交模型（默认关=旧行为；开启才按 low/high 穿越判成交并顺延）
+  pool_pit_enabled?: boolean | null             // 时点股票池 run 级三态覆盖（null/undefined=跟随组合；true=按成分调整表区间判当日成分）
   max_order_amount?: number                        // 策略单笔上限 run 级覆盖（undefined=跟随组合；0=本次不限额）
   loan_model_plan?: Record<string, unknown>        // 资金池 B3：L2 拼盘借贷计划（默认不带）
   gate_release_plan?: Record<string, unknown>      // 资金池 D3/D4：门控释放/召回（默认不带）

@@ -19,7 +19,7 @@ from typing import Optional
 
 CSV_KINDS = ("trades", "snapshots", "metrics")
 
-_TRADE_TYPE_LABEL = {"BUY": "买入", "SELL": "卖出"}
+_TRADE_TYPE_LABEL = {"BUY": "买入", "SELL": "卖出", "SPLIT": "送转"}
 
 
 def _as_pct(v):
@@ -86,6 +86,12 @@ def build_csv(detail: dict, kind: str) -> str:
         rec = detail.get("record") or {}
         cc = detail.get("cost_capacity") or {}
         ex = cc.get("explicit") or {}
+        sl = cc.get("slippage") or {}
+        cap = cc.get("capacity") or {}
+        # 实现滑点与「相对收盘偏离」口径不同：有参考价才可与配置滑点相减（报告同口径）
+        is_realized = sl.get("comparable_to_configured") is True
+        slip_value = (sl.get("realized_slippage_bps") if is_realized
+                      else sl.get("realized_deviation_bps"))
         rows = [
             ("记录 ID", rec.get("id")),
             ("记录名称", rec.get("name")),
@@ -105,6 +111,18 @@ def build_csv(detail: dict, kind: str) -> str:
             ("交易成本/日均净值(%)", _as_pct(ev.get("total_cost_ratio"))),
             ("交易成本合计(元)", ex.get("total_cost")),
             ("成本拖累占比(%)", _as_pct(ex.get("cost_drag_ratio"))),
+            ("成本/成交额(bps)", ex.get("cost_bps")),
+            # 成本与单笔仓位（与报告第二章同源字段，2026-12 补齐）
+            ("配置滑点(bps)", sl.get("configured_bps")),
+            ("实现滑点(bps)" if is_realized else "相对收盘偏离(bps)", slip_value),
+            ("最大单笔成交额(元)", cap.get("max_trade_amount")),
+            ("最大单笔成交额/当日净值(%)",
+             _as_pct(cap.get("max_amount_trade_pct_equity"))),
+            ("单笔占净值峰值(%)", _as_pct(cap.get("max_trade_pct_equity"))),
+            ("平均单笔/当日净值(%)", _as_pct(cap.get("avg_trade_pct_equity"))),
+            ("大额成交笔数", cap.get("large_trade_count")),
+            ("大额成交额占比(%)", _as_pct(cap.get("large_trade_amount_ratio"))),
+            ("单笔仓位集中度", cap.get("pressure_level")),
         ]
         writer.writerow(["指标", "数值"])
         for label, value in rows:

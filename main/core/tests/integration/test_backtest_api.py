@@ -1630,3 +1630,31 @@ def test_export_html_and_pdf_share_sections_and_columns(client, monkeypatch):
     for token in ("本次回测未计算市场状态分析", "本次回测未计算稳健性检验",
                   "本次回测未计算持续性检验"):
         assert token not in html
+
+
+def test_build_csv_split_label_and_metrics_capacity_fields():
+    """成交 CSV 的送转要中文化；指标 CSV 要带成本/单笔仓位（与报告第二章同源）。"""
+    from core.services.backtest_export import build_csv
+
+    trades_csv = build_csv({"trades": [{
+        "bar_time": "2024-01-02T09:30:00", "stock_code": "000001.SZ",
+        "trade_type": "SPLIT", "price": 0.0, "quantity": 100,
+    }]}, "trades")
+    assert "送转" in trades_csv
+    assert "SPLIT" not in trades_csv
+
+    metrics_csv = build_csv({
+        "record": {"id": 1, "name": "r"},
+        "evaluations": {},
+        "cost_capacity": {
+            "explicit": {"cost_bps": 12.5},
+            "slippage": {"configured_bps": 10, "comparable_to_configured": True,
+                         "realized_slippage_bps": 12},
+            "capacity": {"max_amount_trade_pct_equity": 0.05,
+                         "max_trade_pct_equity": 0.04,
+                         "large_trade_count": 3},
+        },
+    }, "metrics")
+    assert "最大单笔成交额/当日净值(%)" in metrics_csv
+    assert "5.0" in metrics_csv
+    assert "实现滑点(bps)" in metrics_csv

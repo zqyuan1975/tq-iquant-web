@@ -9,8 +9,10 @@
 
 import html as _html
 import json
+import math
 import sys
-from datetime import datetime
+from bisect import bisect_right
+from datetime import date, datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -391,7 +393,9 @@ def _cost_capacity_section(detail: dict) -> str:
         [
             ["成交笔数", str(cap.get("trades_count") or 0)],
             ["最大单笔成交额", money(cap.get("max_trade_amount"))],
-            ["最大单笔 / 当日净值", pct(cap.get("max_trade_pct_equity"))],
+            ["最大单笔成交额 / 当日净值",
+             pct(cap.get("max_amount_trade_pct_equity"))],
+            ["单笔占净值峰值", pct(cap.get("max_trade_pct_equity"))],
             ["平均单笔 / 当日净值", pct(cap.get("avg_trade_pct_equity"))],
             [f"大额成交笔数（≥{pct(cap.get('large_trade_threshold_pct'))} 净值）",
              str(cap.get("large_trade_count") or 0)],
@@ -418,6 +422,7 @@ def _cost_capacity_section(detail: dict) -> str:
     note = (
         '<div class="meta"><div class="gen">' + slip_note
         + "单笔仓位集中度仅按单笔成交额占当日净值比例衡量，不含成交量、盘口、参与率或冲击成本；"
+        "占比峰值与最大单笔成交额通常不是同一笔；"
         f"≥{pct(cap.get('large_trade_threshold_pct'))} 记为大额。"
         "</div></div>"
     )
@@ -429,6 +434,22 @@ def _cost_capacity_section(detail: dict) -> str:
         + note
     )
     return _section(title, body)
+
+
+def _rolling_mean(values: List[Optional[float]],
+                  window: int = 20) -> List[Optional[float]]:
+    """滚动均值（跳过空值），把逐日利用率/持仓数的高频锯齿压成可读趋势线。"""
+    out: List[Optional[float]] = []
+    buf: List[float] = []
+    for value in values:
+        if value is None:
+            out.append(None)
+            continue
+        buf.append(float(value))
+        if len(buf) > window:
+            buf.pop(0)
+        out.append(round(sum(buf) / len(buf), 2))
+    return out
 
 
 def _capital_caliber_chart(cc: dict) -> Optional[Tuple[str, dict]]:
@@ -450,66 +471,167 @@ def _capital_caliber_chart(cc: dict) -> Optional[Tuple[str, dict]]:
 
     has_capacity = any(p.get("capacity_return") is not None for p in points)
     has_util = any(p.get("capacity_utilization") is not None for p in points)
-    # 三条序列量纲差两个数量级（收益可到数千 %、利用率 0~100%、持仓数 0~N 只）。
-    # 收益与利用率共用左轴会把利用率压成贴底平线，只有 tooltip 能读数；改为各自独立轴。
-    y_axis = [
-        {"type": "value", "name": "累计收益(%)", "scale": True,
-         "axisLabel": {"formatter": "{value}%"}},
-        {"type": "value", "name": "持仓数(只)", "min": 0,
-         "max": max(int(cc.get("max_holdings") or 0), 1),
-         "minInterval": 1, "position": "right", "splitLine": {"show": False}},
-    ]
-    if has_util:
+    max_hold = max(int(cc.get("max_holdings") or 0), 1)
+
+    nav_ret = cumulative("nav", nav_base)
+    cap_ret = [round(float(p["capacity_return"]) * 100, 4)
+               if p.get("capacity_return") is not None else None for p in points]
+    # 主图纵轴按实际数据收紧：默认 nice 刻度会把 -3%~210% 铺成 -50%~250%。
+    ret_vals = [v for v in nav_ret + (cap_ret if has_capacity else []) if v is not None]
+    lo = min([0.0] + ret_vals)
+    hi = max([0.0] + ret_vals)
+    pad = max((hi - lo) * 0.06, 1.0)
+    # 利用率/持仓数逐日跳动是 0~100%/0~N 的密集竖线；统一改 20 日均值，
+    # 主图只留两条收益线，副图放「持仓数 + 利用率」。
+    util = _rolling_mean(
+        [float(p["capacity_utilization"]) * 100
+         if p.get("capacity_utilization") is not None else None
+         for p in points], 20)
+    holdings = _rolling_mean([p.get("holdings") for p in points], 20)
+
+    y_axis: List[dict] = [{
+        "type": "value", "name": "累计收益(%)", "gridIndex": 0,
+        "min": math.floor(lo - pad), "max": math.ceil(hi + pad),
+        "axisLabel": {"formatter": "{value}%"},
+    }]
+    if not has_util:
         y_axis.append({
-            "type": "value", "name": "利用率%", "min": 0, "max": 100,
-            "position": "right", "offset": 74, "splitLine": {"show": False},
-            "nameTextStyle": {"color": _GREEN},
+            "type": "value", "gridIndex": 0, "min": 0, "max": max_hold,
+            "minInterval": 1, "position": "right", "splitLine": {"show": False},
+            "axisLabel": {"formatter": "{value}", "color": _GREY},
+        })
+    else:
+        y_axis.append({
+            "type": "value", "gridIndex": 1, "min": 0, "max": max_hold,
+            "minInterval": 1, "splitNumber": 2, "position": "left",
+            "splitLine": {"show": False},
+            "axisLabel": {"formatter": "{value}", "color": _GREY},
+        })
+        y_axis.append({
+            "type": "value", "gridIndex": 1, "min": 0, "max": 100,
+            "splitNumber": 2, "position": "right", "splitLine": {"show": False},
             "axisLabel": {"formatter": "{value}%", "color": _GREEN},
             "axisLine": {"show": True, "lineStyle": {"color": _GREEN}},
             "axisTick": {"lineStyle": {"color": _GREEN}},
         })
 
+    x_axis: List[dict] = [{
+        "type": "category", "gridIndex": 0, "boundaryGap": False,
+        "data": [p["date"] for p in points],
+        "axisLabel": {"show": not has_util, "formatter": "__DATEFMT__"},
+    }]
+    if has_util:
+        x_axis.append({
+            "type": "category", "gridIndex": 1, "boundaryGap": False,
+            "data": [p["date"] for p in points],
+            "axisLabel": {"formatter": "__DATEFMT__", "fontSize": 10},
+        })
+
+    # 图面信息：净值在水下的连续区间（只保留深度 ≥3% 且持续 ≥5 日的回撤，否则
+    # 日内小回撤会铺成满屏灰条）+ 年度分隔线。
+    underwater: List[list] = []
+    peak = float("-inf")
+    open_at: Optional[int] = None
+    low = float("inf")
+
+    def close_range(end_at: int) -> None:
+        nonlocal open_at, low
+        if open_at is None:
+            return
+        depth = (1 - low / peak) if peak > 0 else 0
+        if depth >= 0.03 and end_at - open_at >= 5:
+            underwater.append([{"xAxis": points[open_at]["date"]},
+                               {"xAxis": points[end_at]["date"]}])
+        open_at = None
+        low = float("inf")
+
+    for idx, point in enumerate(points):
+        nav_val = float(point["nav"])
+        if nav_val >= peak:
+            close_range(idx)
+            peak = nav_val
+        else:
+            if open_at is None:
+                open_at = idx
+            low = min(low, nav_val)
+    close_range(len(points) - 1)
+    year_lines: List[dict] = []
+    last_year = ""
+    for idx, point in enumerate(points):
+        year = str(point["date"])[:4]
+        if year != last_year:
+            last_year = year
+            # 首年不画分隔线：左边缘那条线会和纵轴名「累计收益(%)」叠在一起。
+            if idx > 0:
+                year_lines.append({"xAxis": point["date"],
+                                   "label": {"formatter": year}})
+    util_vals = [v for v in util if v is not None]
+    util_mean = round(sum(util_vals) / len(util_vals), 2) if util_vals else None
+
     series = [
         {"name": "净值口径累计收益", "type": "line", "showSymbol": False,
-         "smooth": True, "data": cumulative("nav", nav_base),
+         "smooth": True, "xAxisIndex": 0, "yAxisIndex": 0, "data": nav_ret,
          "itemStyle": {"color": _RED},
          "lineStyle": {"width": 2, "color": _RED},
-         "areaStyle": {"color": "rgba(192,57,43,0.10)"}, "z": 3},
+         "areaStyle": {"color": "rgba(192,57,43,0.10)"},
+         "markArea": {"silent": True,
+                      "itemStyle": {"color": "rgba(120,120,120,0.10)"},
+                      "data": underwater},
+         "markLine": {"silent": True, "symbol": "none",
+                      "lineStyle": {"color": _GREY, "type": "dashed",
+                                    "width": 1, "opacity": 0.55},
+                      "label": {"position": "insideEndTop", "rotate": 0,
+                                "distance": 4, "fontSize": 10, "color": _GREY},
+                      "data": year_lines},
+         "z": 3},
     ]
     if has_capacity:
         series.append({
             "name": "固定容量口径累计收益", "type": "line", "showSymbol": False,
-            "smooth": True, "itemStyle": {"color": "#8a6d1c"},
+            "smooth": True, "xAxisIndex": 0, "yAxisIndex": 0,
+            "itemStyle": {"color": "#8a6d1c"},
             "lineStyle": {"width": 2, "color": "#8a6d1c"}, "z": 4,
-            "data": [round(float(p["capacity_return"]) * 100, 4)
-                     if p.get("capacity_return") is not None else None
-                     for p in points]})
+            "data": cap_ret})
+    series.append({
+        "name": "持仓数(20日均)", "type": "line", "showSymbol": False,
+        "smooth": True, "xAxisIndex": 1 if has_util else 0, "yAxisIndex": 1,
+        "itemStyle": {"color": _GREY},
+        "lineStyle": {"width": 1.2, "color": _GREY, "opacity": 0.6}, "z": 1,
+        "data": holdings})
     if has_util:
         series.append({
-            "name": "固定容量利用率", "type": "line", "showSymbol": False,
-            "yAxisIndex": 2, "itemStyle": {"color": _GREEN},
-            "lineStyle": {"type": "dashed", "width": 1.4, "color": _GREEN},
-            "areaStyle": {"color": "rgba(30,126,79,0.08)"}, "z": 2,
-            "data": [round(float(p["capacity_utilization"]) * 100, 2)
-                     if p.get("capacity_utilization") is not None else None
-                     for p in points]})
-    series.append({
-        "name": "持仓数", "type": "line", "showSymbol": False,
-        "yAxisIndex": 1, "step": "end", "z": 1,
-        "itemStyle": {"color": _GREY},
-        "lineStyle": {"width": 1, "color": _GREY, "opacity": 0.35},
-        "data": [p.get("holdings") for p in points]})
+            "name": "固定容量利用率(20日均)", "type": "line", "showSymbol": False,
+            "smooth": True, "xAxisIndex": 1, "yAxisIndex": 2,
+            "itemStyle": {"color": _GREEN},
+            "lineStyle": {"width": 1.6, "color": _GREEN},
+            "areaStyle": {"color": "rgba(30,126,79,0.18)"}, "z": 2,
+            "markLine": {"silent": True, "symbol": "none",
+                         "lineStyle": {"color": _GREEN, "type": "dotted",
+                                       "width": 1, "opacity": 0.8},
+                         "label": {"position": "insideEndTop", "fontSize": 10,
+                                   "color": _GREEN,
+                                   "formatter": (f"均值 {util_mean}%"
+                                                 if util_mean is not None else "")},
+                         "data": ([{"yAxis": util_mean}]
+                                  if util_mean is not None else [])},
+            "data": util})
 
     return "chart-capital-caliber", {
         "tooltip": {"trigger": "axis"},
-        "legend": {"bottom": 0, "icon": "roundRect",
+        "axisPointer": {"link": [{"xAxisIndex": "all"}]},
+        "legend": {"top": 4, "right": 8, "icon": "roundRect",
                    "itemWidth": 12, "itemHeight": 4, "itemGap": 14},
-        "grid": {"left": 8, "right": 132 if has_util else 64, "top": 40,
-                 "bottom": 48, "containLabel": True},
-        "xAxis": {"type": "category", "boundaryGap": False,
-                  "data": [p["date"] for p in points],
-                  "axisLabel": {"formatter": "__DATEFMT__"}},
+        "grid": ([{"left": 8, "right": 64, "top": 32, "bottom": "31%",
+                   "containLabel": True},
+                  {"left": 8, "right": 64, "top": "72.5%", "bottom": 26,
+                   "containLabel": True}]
+                 if has_util else
+                 [{"left": 8, "right": 64, "top": 32, "bottom": 40,
+                   "containLabel": True}]),
+        "xAxis": x_axis,
         "yAxis": y_axis,
+        "dataZoom": [{"type": "inside",
+                      "xAxisIndex": [0, 1] if has_util else [0]}],
         "series": series,
     }
 
@@ -531,8 +653,9 @@ def _capital_caliber_section(detail: dict,
         '<p class="note">'
         f"{esc(cc.get('capacity_note') or '')}；本金达到容量后固定，仅累计绝对盈亏。"
         f"切换日：{esc(cc.get('seg_start') or '全期未达到容量（按原净值）')}。"
-        "单仓上限固定是刻意的实盘约束，不按净值膨胀。容量年化 = 日盈亏 / 固定容量的"
-        "均值 × 243；回撤 = 权益峰谷差 / 固定容量；封顶生效前不计算容量收益。"
+        "单仓上限固定，不随净值放大。容量年化 = 区间绝对盈亏 /"
+        " 固定容量 ÷ 日历年数（固定本金不复利）；回撤 = 权益峰谷差 / 固定容量；"
+        "封顶生效前不计算容量收益。"
         + (f"<br/>{seg_note}" if seg_note else "")
         + "</p>",
     ]
@@ -555,14 +678,34 @@ def _capital_caliber_section(detail: dict,
          money(nav.get("annual_absolute_pnl")),
          money(cap.get("annual_absolute_pnl"))],
     ]
+    # 强调色：收益/盈亏/夏普/卡玛按正红负绿；回撤是风险项，统一用金色关注。
+    metric_classes = [
+        [None, cls(nav_full.get("total_return")), cls(nav.get("total_return")),
+         cls(cap.get("total_return"))],
+        [None, cls(nav_full.get("annual_return")), cls(nav.get("annual_return")),
+         cls(cap.get("annual_return"))],
+        [None, "warn", "warn", "warn"],
+        [None, cls(nav_full.get("sharpe_ratio")), cls(nav.get("sharpe_ratio")),
+         cls(cap.get("sharpe_ratio"))],
+        [None, cls(nav_full.get("calmar_ratio")), cls(nav.get("calmar_ratio")),
+         cls(cap.get("calmar_ratio"))],
+        [None, cls(nav_full.get("absolute_pnl")), cls(nav.get("absolute_pnl")),
+         cls(cap.get("absolute_pnl"))],
+        [None, cls(nav_full.get("annual_absolute_pnl")),
+         cls(nav.get("annual_absolute_pnl")),
+         cls(cap.get("annual_absolute_pnl"))],
+    ]
     body.append(_table(
         ["指标", "净值口径（全期）", "净值口径（同区间）",
          f"固定容量口径（{money(cc.get('capacity'))}）"],
-        metric_rows))
+        metric_rows, metric_classes))
     chart = _capital_caliber_chart(cc)
     if chart:
         charts.append(chart)
-        body.append(_chart(chart[0], 360))
+        body.append(_chart(chart[0], 420))
+        body.append('<p class="note">图注：累计收益自封顶生效日起算，两条曲线同基期'
+                    "可比；灰色为回撤区间，竖虚线为年度分隔；副图为持仓数与容量"
+                    "利用率（20 日均值），绿色虚线为区间均值。</p>")
     year_rows = []
     year_classes = []
     for row in cc.get("yearly") or []:
@@ -579,15 +722,17 @@ def _capital_caliber_section(detail: dict,
         ])
         year_classes.append([
             None, None, cls(row.get("nav_return")), cls(row.get("capacity_return")),
-            "neg", "neg", cls(row.get("capacity_pnl")), None, None,
+            "warn", "warn", cls(row.get("capacity_pnl")), None, None,
         ])
     body.append("<h3>分年度双口径</h3>")
     body.append(_table(
         ["年份", "交易日", "净值收益", "容量收益", "净值回撤", "容量回撤",
          "容量绝对盈亏", "容量利用率", "平均持仓/上限"], year_rows, year_classes))
-    body.append('<p class="note">容量利用率 = 当日持仓市值 / 固定容量；封顶生效前不计算'
-                "（显示 —），跨段的年份标注「部分」。持仓数由成交明细重建，仅用于"
-                "历史只读分析。</p>")
+    body.append('<p class="note">配色：收益/盈亏为正红负绿，回撤为金色风险项。'
+                "年度收益起点为上一交易日快照（首年用初始本金），年度回撤为年内"
+                "峰谷（含上一年末净值）。容量利用率 = 当日持仓市值 / 固定容量；"
+                "封顶生效前不计算（显示 —），跨段的年份标注「部分」。持仓数由成交"
+                "明细重建，仅用于历史只读分析。</p>")
     return _section(title, "".join(body))
 
 
@@ -600,11 +745,15 @@ def _drawdown_episode_section(detail: dict) -> str:
     for ep in episodes:
         applicable = ep.get("attribution_applicable", True)
         contributors = "<br>".join(
-            f"{esc(c.get('key'))}：{money(c.get('realized_pnl'))}"
+            f"{esc(c.get('key'))}："
+            f'<span class="{cls(c.get("realized_pnl"))}">'
+            f"{money(c.get('realized_pnl'))}</span>"
             f"（卖 {int(c.get('sell_count') or 0)} 笔）"
             for c in (ep.get("contributors") or [])[:3])
         strategies = "<br>".join(
-            f"策略 {esc(c.get('key'))}：{money(c.get('realized_pnl'))}"
+            f"策略 {esc(c.get('key'))}："
+            f'<span class="{cls(c.get("realized_pnl"))}">'
+            f"{money(c.get('realized_pnl'))}</span>"
             for c in (ep.get("strategy_contributors") or [])[:3])
         if not applicable:
             contributors = strategies = "区间内无卖出成交，已实现归因不适用"
@@ -616,10 +765,11 @@ def _drawdown_episode_section(detail: dict) -> str:
             f"{esc(ep.get('duration_days'))} 天 / {recovery}",
             contributors or "—", strategies or "—",
         ])
-        row_classes.append([None, "neg", None, None, None])
-    body = ('<p class="note">按净值峰谷识别完整回撤段；个股/策略贡献仅为区间内'
-            "卖出成交的 FIFO 已实现盈亏，不是浮动盈亏分解；短促回撤（无卖出成交）"
-            "标注「不适用」，不给伪贡献。</p>")
+        row_classes.append([None, "warn", None, None, None])
+    body = ('<p class="note">按净值峰谷识别完整回撤段（持续/修复按自然日计）；个股/策略'
+            "贡献仅为区间内卖出成交的 FIFO 已实现盈亏，不是浮动盈亏分解；短促回撤"
+            "（无卖出成交）标注「不适用」，不给伪贡献。深度/绝对回撤为金色风险项，"
+            "贡献为正红负绿。</p>")
     body += _table(
         ["峰值日 → 谷底日", "深度 / 绝对回撤", "持续 / 修复",
          "个股已实现贡献（前 3）", "策略已实现贡献"], rows, row_classes)
@@ -638,9 +788,11 @@ def _reconciliation_section(detail: dict) -> str:
     row_classes = []
     for check in reconciliation.get("checks") or []:
         passed = check.get("passed")
-        result = ("无样本" if passed is None else "通过" if passed else
-                  "需复核" if check.get("severity") == "info" else
-                  "重点复核" if check.get("severity") == "warning" else "失败")
+        result = ("无样本" if passed is None else
+                  '<span class="pass">通过</span>' if passed else
+                  '<span class="warn">需复核</span>' if check.get("severity") == "info" else
+                  '<span class="fail">重点复核</span>' if check.get("severity") == "warning" else
+                  '<span class="fail">失败</span>')
         max_error = check.get("max_error")
         rows.append([
             esc(check.get("label")), result,
@@ -666,14 +818,23 @@ def _signal_funnel_section(detail: dict) -> str:
             "因此两个比率同口径；名额→成交率 = 成交笔数 / 已分配订单数。")
     if funnel.get("fill_rate_scope_mismatch"):
         note += "本记录按旧口径落事件（仅竞争 bar），名额→成交率跨口径，已停用。"
+    if funnel.get("fill_rate_over_one"):
+        note += ("名额→成交率 >100%：同一名额因部分成交续跑/容量切片产生多笔成交，"
+                 "分母是名额数、分子是成交笔数。")
     body = [f'<p class="note">{note}</p>']
+    _alloc = funnel.get("allocation_rate")
+    _fill = funnel.get("fill_rate")
     body.append(_table(
         ["竞争候选", "获得订单名额", "被名额闸门拒绝", "OPEN 买入成交",
          "分配率", "名额→成交率"],
         [[str(funnel.get("candidates") if funnel.get("candidates") is not None else "—"),
           str(funnel.get("allocated") if funnel.get("allocated") is not None else "—"),
           str(funnel.get("slot_rejected") or 0), str(funnel.get("open_fills") or 0),
-          pct(funnel.get("allocation_rate")), pct(funnel.get("fill_rate"))]]))
+          pct(_alloc), pct(_fill)]],
+        [[None, None, "warn" if funnel.get("slot_rejected") else None, None,
+          "warn" if _alloc is not None and _alloc < 0.999999 else None,
+          ("error" if _fill is not None and _fill > 1.000001 else
+           "warn" if _fill is not None and _fill < 0.999999 else None)]]))
     gate_rows = [
         [f"{esc(_gate_label(row.get('gate')))}"
          f'<span class="gate-code">{esc(row.get("gate"))}</span>',
@@ -700,8 +861,12 @@ def _signal_funnel_section(detail: dict) -> str:
             for horizon in ("5", "10", "20"):
                 stat = horizons.get(horizon) or {}
                 cells.append(
-                    f"{int(stat.get('n') or 0)} / {pct_signed(stat.get('mean'))} / "
-                    f"{pct_signed(stat.get('median'))} / {pct(stat.get('win_rate'))}")
+                    f"{int(stat.get('n') or 0)} / "
+                    f'<span class="{cls(stat.get("mean"))}">'
+                    f"{pct_signed(stat.get('mean'))}</span> / "
+                    f'<span class="{cls(stat.get("median"))}">'
+                    f"{pct_signed(stat.get('median'))}</span> / "
+                    f"{pct(stat.get('win_rate'))}")
             forward_rows.append(cells)
         body.append(_table(
             ["范围", "5 日：样本 / 均值 / 中位 / 胜率",
@@ -737,7 +902,18 @@ def _execution_audit_section(detail: dict) -> str:
         ["部分成交续跑 / 容量切片",
          f"{audit.get('partial_fill_carry') or 0} / {audit.get('capacity_slice') or 0}"],
     ]
-    body.append(_table(["审计项", "次数 / 比率"], rows))
+    # 审计强调：偏离「按委托价全额即时成交」假设的项用金色，0 次不染色。
+    audit_flags = {
+        "涨跌停放行（新股 fail-open）": audit.get("price_limit_allow"),
+        "无行情延期": audit.get("no_market_data_defer"),
+        "成交量缩量 / 缩量率": audit.get("volume_cap_shrink"),
+        "金额上限命中订单 / 占唯一买单": audit.get("amount_cap_hits"),
+        "单仓预算守卫命中订单 / 占唯一买单": audit.get("single_open_budget_hits"),
+        "在途过期": audit.get("pending_order_expired"),
+    }
+    row_classes = [[None, "warn" if audit_flags.get(row[0]) else None]
+                   for row in rows]
+    body.append(_table(["审计项", "次数 / 比率"], rows, row_classes))
     overlap = audit.get("cap_hit_overlap_note")
     if overlap:
         body.append(f'<p class="note">{esc(overlap)}</p>')
@@ -751,7 +927,8 @@ def _execution_audit_section(detail: dict) -> str:
             ["样本"] + [esc(label) for label in gap.get("labels") or []] + ["均值"],
             [[str(gap.get("samples"))]
              + [str(value) for value in gap.get("counts") or []]
-             + [pct_signed(gap.get("mean"))]]))
+             + [f'<span class="{cls(gap.get("mean"))}">'
+                f"{pct_signed(gap.get('mean'))}</span>"]]))
     else:
         body.append(_empty("无 ref_price 与昨收配对样本，跳空分布不可计算"))
     return _section("成交假设审计", "".join(body))
@@ -821,7 +998,34 @@ def _overview(detail: dict) -> str:
     cap_ver = detail.get("capacity_model_version")
     if cap_ver:
         caliber_bits.append(f"容量模型 {esc(cap_ver)}")
-    if rec.get("caliber_stale"):
+    # 时点股票池（PIT，J7）：报告需自证「是否按历史成分回测」，否则跨口径记录无法识别
+    pit = detail.get("pool_timeline") or {}
+    if pit:
+        if pit.get("enabled"):
+            src = {"run_override": "本次回测覆盖",
+                   "portfolio": "跟随组合"}.get(pit.get("source") or "")
+            digest = str(pit.get("digest") or "")[:8]
+            caliber_bits.append(
+                "时点股票池：开（%d 段成分区间%s%s）" % (
+                    int(pit.get("interval_count") or 0),
+                    (f"，digest {esc(digest)}" if digest else ""),
+                    (f"，{esc(src)}" if src else "")))
+        else:
+            caliber_bits.append("时点股票池：关（按当前成分）")
+    # 口径待更新：与详情页同一判定（容量模型 v1 / 流动性 / 滑点 三维），
+    # 并给出重跑建议——只写「不可混比」用户不知道下一步该做什么。
+    old_dims = []
+    if (detail.get("capacity_model_version") or "v1") == "v1":
+        old_dims.append("容量模型 v1")
+    if (detail.get("liquidity_caliber") or "same_day_bar") != "prev5d_avg":
+        old_dims.append("流动性 same_day_bar")
+    if (detail.get("slippage_caliber") or "same_day_bar") != "prev5d_avg":
+        old_dims.append("滑点 same_day_bar")
+    if old_dims:
+        caliber_bits.append(
+            "口径待更新：" + esc(" / ".join(old_dims))
+            + "（不可与新口径结果混比；需可比请用 prev5d_avg 重跑）")
+    elif rec.get("caliber_stale"):
         caliber_bits.append("口径待更新（旧记录，不可混比）")
     meta = (
         f'<div class="meta"><b>{esc(rec.get("name"))}</b>'
@@ -935,23 +1139,45 @@ def _ca_corr_chart(d: dict) -> Optional[Tuple[str, dict]]:
     for p in rc:
         roll[pos[p["date"]]] = p.get("value")
     option = {
-        "tooltip": {"trigger": "axis"},
-        "legend": {"bottom": 0, "data": ["52周滚动相关", "扩展窗口相关"]},
-        "grid": {"left": 72, "right": 34, "top": 34, "bottom": 46},
+        # 四位小数：JSON 不能放函数，boot 里把 '__FMT4__' 替换成数值格式化函数
+        "tooltip": {"trigger": "axis", "valueFormatter": "__FMT4__"},
+        "legend": {"bottom": 0, "itemGap": 18,
+                   "data": ["扩展窗口相关（不足52周）", "滚动52周相关"]},
+        "grid": {"left": 72, "right": 64, "top": 34, "bottom": 46},
         "xAxis": {"type": "category", "data": dates, "boundaryGap": False,
                   "axisLabel": {"formatter": "__DATEFMT__", "fontSize": 11}},
         # 轴名放轴中点并竖排：默认 nameLocation='end' 会把「相关系数」挤到左上角被裁切
         "yAxis": {"type": "value", "name": "相关系数",
                   "nameLocation": "middle", "nameRotate": 90, "nameGap": 52,
-                  "nameTextStyle": {"fontSize": 12},
+                  "nameTextStyle": {"fontSize": 12}, "min": -1, "max": 1,
+                  "interval": 0.25,
                   "axisLabel": {"fontSize": 11},
                   "splitLine": {"lineStyle": {"type": "dashed"}}},
         "series": [
-            {"name": "52周滚动相关", "type": "line", "data": roll,
-             "showSymbol": False, "color": "#7c3aed", "connectNulls": False},
-            {"name": "扩展窗口相关", "type": "line", "data": early,
-             "showSymbol": False, "color": "#9ca3af", "lineStyle": {"type": "dashed"},
-             "connectNulls": False},
+            {"name": "扩展窗口相关（不足52周）", "type": "line", "data": early,
+             "showSymbol": False, "connectNulls": True,
+             "lineStyle": {"color": "#9ca3af", "width": 1.4, "type": "dashed"},
+             "itemStyle": {"color": "#9ca3af"}},
+            {"name": "滚动52周相关", "type": "line", "data": roll,
+             "showSymbol": False, "connectNulls": False, "z": 3,
+             "lineStyle": {"color": "#4a7ec4", "width": 2.2},
+             "itemStyle": {"color": "#4a7ec4"},
+             # 与详情页一致：面积渐变 + 末端标注（四位小数）+ 0 轴以下对冲区
+             "areaStyle": {"origin": 0, "color": {
+                 "type": "linear", "x": 0, "y": 0, "x2": 0, "y2": 1,
+                 "colorStops": [
+                     {"offset": 0, "color": "rgba(74,126,196,0.30)"},
+                     {"offset": 1, "color": "rgba(74,126,196,0.02)"},
+                 ]}},
+             "endLabel": {"show": True, "color": "#4a7ec4", "fontSize": 11,
+                          "distance": 6, "formatter": "__FMT4P__"},
+             "markArea": {
+                 "silent": True,
+                 "itemStyle": {"color": "rgba(30,126,79,0.06)"},
+                 "label": {"show": True, "position": "insideBottomLeft",
+                           "color": "rgba(30,126,79,0.85)", "fontSize": 11,
+                           "formatter": "0 轴以下：反向对冲区"},
+                 "data": [[{"yAxis": -1}, {"yAxis": 0}]]}},
         ],
     }
     return "chart-ca-corr", option
@@ -2095,6 +2321,8 @@ _GATE_LABELS = {
     "bridge_rejected": "桥拒单", "risk_recover": "熔断恢复",
     "missing_strategy_risk": "风控未注入", "after_close_block": "收盘后拦单",
     "inflight_skip": "在途跳单",
+    # 时点股票池（PIT）：持仓被调出成分只留痕、不强平（pool_exit_policy=risk_only）
+    "pool_exit_holding": "持仓调出成分（只留痕）",
 }
 
 
@@ -2118,9 +2346,58 @@ def _gate_val(v) -> str:
 
 #: 会真实出货的闸门：只有它们能对应到一笔卖出成交（其余为拦截/跳过类）。
 _EXIT_GATES = ("stop_loss", "take_profit", "trailing_stop")
-#: 触发 → 成交的匹配上限（自然日）。风控在 T 日收盘触发、T+1 开盘成交；
-#: 超过该窗口视为未成交（T+1 可卖不足、停牌、桥拒单等），不强行配对。
-_FILL_MATCH_DAYS = 7
+_EXIT_GATE_LABEL = {"stop_loss": "止损", "take_profit": "止盈",
+                    "trailing_stop": "移动止损"}
+#: 触发 → 成交的匹配上限（**交易日**，2026-12-12）。风控在 T 日收盘触发、T+1
+#: 开盘成交；按交易日计数而不是自然日，避免春节/国庆长假把「隔日成交」误判成
+#: 「未成交」。语义 = 触发后的第 1~5 个交易日内出现的第一笔同代码同策略卖出。
+_FILL_MATCH_TRADE_DAYS = 5
+
+
+def _as_date(v: Any) -> Optional[date]:
+    """``date``/``datetime``/ISO 字符串 → date（取不到返回 None）。"""
+    if v is None:
+        return None
+    if isinstance(v, datetime):
+        return v.date()
+    if isinstance(v, date):
+        return v
+    parsed = _as_datetime(v)
+    return parsed.date() if parsed else None
+
+
+def _as_datetime(v: Any) -> Optional[datetime]:
+    try:
+        return datetime.fromisoformat(str(v))
+    except (TypeError, ValueError):
+        return None
+
+
+def _trading_calendar(detail: dict) -> List[date]:
+    """交易日序：快照日期 ∪ 成交日期 ∪ 闸门事件日期。
+
+    报告里的「5 个交易日」必须按这条序列数，否则跨长假（如春节 9 天休市）
+    会把 T+1 的正常成交算成「未成交」。
+    """
+    days = set()
+    for src, key in ((detail.get("snapshots") or [], "snap_date"),
+                     (detail.get("trades") or [], "bar_time"),
+                     (detail.get("decisions") or [], "bar_time")):
+        for row in src:
+            d = _as_date(row.get(key))
+            if d is not None:
+                days.add(d)
+    return sorted(days)
+
+
+def _trading_days_between(calendar: List[date], start: date,
+                          end: date) -> int:
+    """``end`` 距 ``start`` 的第几个交易日（不含 start、含 end；start 之前为 0）。"""
+    if not calendar or end <= start:
+        return 0
+    i0 = bisect_right(calendar, start)
+    i1 = bisect_right(calendar, end)
+    return max(0, i1 - i0)
 
 
 def _exit_fills(trades: List[dict]) -> Dict[tuple, dict]:
@@ -2128,6 +2405,11 @@ def _exit_fills(trades: List[dict]) -> Dict[tuple, dict]:
 
     口径与「4.3 已实现净利」一致：佣金/印花税/过户费按股分摊到买卖两端。
     同一卖出跨多批买入时合并为该次卖出的合计（报告按「一次卖出」展示）。
+
+    送转（``trade_type=SPLIT``）按**零成本批次**入队：股数与摊薄后均价已在内核
+    改好，成交明细里补的这条 0 价/0 金额成交只用来让 FIFO 看到「调整后股数」，
+    从而把「触发成本」和「净盈亏成本」并成一套口径；``split_pnl`` 单独记录这部分
+    批次贡献的已实现盈亏（第八章「送转股未归因收益」用）。
     """
     def _f(v) -> float:
         try:
@@ -2140,22 +2422,29 @@ def _exit_fills(trades: List[dict]) -> Dict[tuple, dict]:
     for t in sorted(trades or [], key=lambda x: str(x.get("bar_time") or "")):
         code = str(t.get("stock_code") or "")
         qty = _f(t.get("quantity"))
+        ttype = t.get("trade_type")
+        if ttype == "SPLIT":
+            if code and qty > 0:
+                fifo.setdefault(code, []).append([0.0, qty, 0.0, True])
+            continue
         price = _f(t.get("price"))
         if not code or qty <= 0 or price <= 0:
             continue
         fee_ps = ((_f(t.get("commission")) + _f(t.get("stamp_duty"))
                    + _f(t.get("transfer_fee"))) / qty)
-        ttype = t.get("trade_type")
         if ttype == "BUY":
-            fifo.setdefault(code, []).append([price, qty, fee_ps])
+            fifo.setdefault(code, []).append([price, qty, fee_ps, False])
             continue
         if ttype != "SELL":
             continue
-        remaining, pnl, cost = qty, 0.0, 0.0
+        remaining, pnl, cost, split_pnl = qty, 0.0, 0.0, 0.0
         while remaining > 0 and fifo.get(code):
-            bp, bq, bcp = fifo[code][0]
+            bp, bq, bcp, from_split = fifo[code][0]
             taken = min(remaining, bq)
-            pnl += (price - bp - bcp - fee_ps) * taken
+            lot_pnl = (price - bp - bcp - fee_ps) * taken
+            pnl += lot_pnl
+            if from_split:
+                split_pnl += lot_pnl
             cost += (bp + bcp) * taken
             remaining -= taken
             if taken >= bq:
@@ -2164,25 +2453,28 @@ def _exit_fills(trades: List[dict]) -> Dict[tuple, dict]:
                 fifo[code][0][1] = bq - taken
         key = (code, str(t.get("bar_time") or ""))
         agg = out.setdefault(
-            key, {"qty": 0, "pnl": 0.0, "cost": 0.0, "price": price,
-                  "strategy_id": t.get("strategy_id")})
+            key, {"qty": 0, "pnl": 0.0, "cost": 0.0, "split_pnl": 0.0,
+                  "price": price, "strategy_id": t.get("strategy_id")})
         agg["qty"] += qty
         agg["pnl"] += pnl
+        agg["split_pnl"] += split_pnl
         agg["cost"] += cost
     return out
 
 
-def _match_exit_fill(event: dict, sells_by_code: Dict[str, list]):
-    """风控触发 → 其后最近一笔同标的卖出（``(时间, 汇总)`` 或 None）。"""
+def _match_exit_fill(event: dict, sells_by_code: Dict[str, list],
+                     calendar: List[date]):
+    """风控触发 → 其后最近一笔同标的卖出（``(时间, 汇总)`` 或 None）。
+
+    匹配窗口 = 触发后 **5 个交易日**（交易日序见 ``_trading_calendar``）。
+    """
     code = str(event.get("stock_code") or "")
-    try:
-        t0 = datetime.fromisoformat(str(event.get("bar_time") or ""))
-    except (TypeError, ValueError):
+    t0 = _as_datetime(event.get("bar_time"))
+    if t0 is None:
         return None
     for ts, info in sells_by_code.get(code, []):
-        try:
-            t1 = datetime.fromisoformat(ts)
-        except (TypeError, ValueError):
+        t1 = _as_datetime(ts)
+        if t1 is None:
             continue
         if t1 <= t0:
             continue
@@ -2190,10 +2482,115 @@ def _match_exit_fill(event: dict, sells_by_code: Dict[str, list]):
         sid, tsid = event.get("strategy_id"), info.get("strategy_id")
         if sid is not None and tsid is not None and sid != tsid:
             continue
-        if (t1 - t0).days > _FILL_MATCH_DAYS:
+        if _trading_days_between(calendar, t0.date(), t1.date()) > \
+                _FILL_MATCH_TRADE_DAYS:
             return None
         return ts, info
     return None
+
+
+def _exit_gate_summary(detail: dict, fills: Dict[tuple, dict],
+                       sells_by_code: Dict[str, list],
+                       calendar: List[date]) -> str:
+    """三方向汇总：**按已实现净利聚合**（不是明细表求和）+ 送转未归因 + 勾稽。
+
+    勾稽关系：三方向小计 + 其他卖出（开仓/加仓/减仓/清仓/退市强平）
+    = 合计 = 第九章逐笔 FIFO 的已实现净利 = 4.3 已实现净利（同源同口径）。
+    「送转股零成本批次收益」是其中项（memo 行），不再加总，否则重复计。
+    """
+    total_pnl = sum(float(i.get("pnl") or 0.0) for i in fills.values())
+    total_sells = len(fills)
+    split_batches = [t for t in (detail.get("trades") or [])
+                     if t.get("trade_type") == "SPLIT"]
+    split_pnl = sum(float(i.get("split_pnl") or 0.0) for i in fills.values())
+
+    agg = {g: {"events": 0, "sells": 0, "pnl": 0.0} for g in _EXIT_GATES}
+    events = [e for e in (detail.get("decisions") or [])
+              if e.get("gate") in agg]
+    # **全局**按触发时间归因：一笔卖出只归给最早命中的那个触发（跨闸门也不重复
+    # 计利润），否则「止损」和「移动止损」同一天各命中一次会把同一笔卖出算两遍，
+    # 三方向小计反而超过合计、勾稽出负数。
+    claimed = set()
+    for e in sorted(events, key=lambda x: str(x.get("bar_time") or "")):
+        gate = e.get("gate")
+        agg[gate]["events"] += 1
+        fill = _match_exit_fill(e, sells_by_code, calendar)
+        if fill is None:
+            continue
+        ts, info = fill
+        # 归因粒度 = FIFO 的「一次卖出」键（代码 + 卖出时间）：同一笔卖出即便被
+        # 多个策略/多个闸门的触发同时命中，也只算一次，否则三方向小计会超过合计。
+        key = (str(e.get("stock_code") or ""), ts)
+        if key in claimed:
+            continue
+        claimed.add(key)
+        agg[gate]["sells"] += 1
+        agg[gate]["pnl"] += float(info.get("pnl") or 0.0)
+
+    def _share(v: float) -> str:
+        return f"{v / total_pnl * 100:.2f}%" if total_pnl else "—"
+
+    rows, row_cls = [], []
+    sub_pnl = sub_events = sub_sells = 0
+    for gate in _EXIT_GATES:
+        r = agg[gate]
+        sub_pnl += r["pnl"]
+        sub_events += r["events"]
+        sub_sells += r["sells"]
+        rows.append([_EXIT_GATE_LABEL[gate], str(r["events"]), str(r["sells"]),
+                     money(r["pnl"]), _share(r["pnl"])])
+        row_cls.append([None, None, None, cls(r["pnl"]), None])
+    other_pnl = total_pnl - sub_pnl
+    rows.append(["<b>三方向小计</b>", f"<b>{sub_events}</b>", f"<b>{sub_sells}</b>",
+                 f"<b>{money(sub_pnl)}</b>", f"<b>{_share(sub_pnl)}</b>"])
+    row_cls.append([None, None, None, cls(sub_pnl), None])
+    rows.append(["其他卖出（开仓/加仓/减仓/清仓/退市强平，非三方向）", "—",
+                 str(max(0, total_sells - sub_sells)), money(other_pnl),
+                 _share(other_pnl)])
+    row_cls.append([None, None, None, cls(other_pnl), None])
+    rows.append(["<b>合计 = 4.3 已实现净利</b>", "—", f"<b>{total_sells}</b>",
+                 f"<b>{money(total_pnl)}</b>", "<b>100.00%</b>"])
+    row_cls.append([None, None, None, cls(total_pnl), None])
+    # 送转行：有零成本批次就报收益；老回测（明细分不清送转）必须显式标注，
+    # 否则「0 笔 / 0.00」会被误读成「本次没有送转」，勾稽也就无从对上。
+    split_events = sum(
+        1 for e in (detail.get("decisions") or [])
+        if e.get("gate") == "corporate_action"
+        and "送转" in str(e.get("message") or ""))
+    if split_batches:
+        rows.append(["<i>其中：送转股零成本批次收益（已含在上方归因中，不再加总）</i>",
+                     "—", f"<i>{len(split_batches)}</i>",
+                     f"<i>{money(split_pnl)}</i>", f"<i>{_share(split_pnl)}</i>"])
+        row_cls.append([None, None, None, cls(split_pnl), None])
+    elif split_events:
+        rows.append(["<i>其中：送转股（本回测跑在新口径之前，明细未写入零成本批次）</i>",
+                     "—", f"<i>{split_events} 次送转</i>", "<i>—</i>", "<i>—</i>"])
+        row_cls.append([None, None, None, None, None])
+    else:
+        rows.append(["<i>其中：送转股零成本批次收益（本次回测无送转事件）</i>",
+                     "—", "<i>0</i>", "<i>0.00</i>", "<i>0.00%</i>"])
+        row_cls.append([None, None, None, None, None])
+    table = _table(["出货方向", "触发次数", "归因成交笔数", "已实现净利",
+                    "占已实现净利"], rows, row_cls)
+    note = (
+        '<p class="note">口径：<b>已实现净利</b>按 FIFO 逐笔匹配（佣金/印花税/过户费'
+        '按股分摊到买卖两端），与 4.3 已实现净利、第九章逐笔明细同源；'
+        '<b>不是把明细表各行相加</b>（明细按成交展示，一笔卖出可能对应多条触发，'
+        '相加会重复计利润）。勾稽：<b>三方向小计 + 其他卖出 = 合计 = 100.00%</b>；'
+        '「其他卖出」是净亏损时其占比为负，因此三方向小计占比会略高于 100%'
+        '——这是勾稽成立的结果，不是错账。</p>')
+    if not split_batches and split_events:
+        note += (
+            '<p class="note" style="color:#c0392b">注意：本回测记录产生于「送转写入'
+            f'零成本成交批次」之前，{split_events} 次送转只改了持仓股数、没有进成交'
+            '明细，因此送转收益无法单列，已按旧口径混在上方各方向的卖出盈亏里；'
+            '<b>用它替换历史结论前请先重跑回测</b>（重跑后这一行会显示具体收益）。</p>')
+    elif split_batches:
+        note += (
+            f'<p class="note">送转股按「零成本批次」写入成交明细，因此这部分收益'
+            f'（{len(split_batches)} 笔送转）已随卖出归因到对应方向，'
+            '单列一行只为勾稽，不再重复加总。</p>')
+    return ('<h3>三方向汇总（按已实现净利勾稽）</h3>' + table + note)
 
 
 def _decision_section(detail: dict) -> str:
@@ -2220,7 +2617,6 @@ def _decision_section(detail: dict) -> str:
     for e in decisions:
         by_gate.setdefault((e.get("gate"), e.get("param_name")), []).append(e)
     if by_gate:
-        body.append("<h3>逐笔下钻明细</h3>")
         # 出货闸门（止损/止盈/移动止损）追加「实际成交 + 本笔已实现盈亏」，
         # 避免「触发值」被误读成收益（P1-7）。
         fills = _exit_fills(detail.get("trades") or [])
@@ -2229,10 +2625,13 @@ def _decision_section(detail: dict) -> str:
             sells_by_code.setdefault(code, []).append((ts, info))
         for v in sells_by_code.values():
             v.sort()
+        calendar = _trading_calendar(detail)
+        body.append(_exit_gate_summary(detail, fills, sells_by_code, calendar))
+        body.append("<h3>逐笔下钻明细</h3>")
         for (gate, pname), evs in sorted(by_gate.items(), key=lambda kv: -len(kv[1]))[:20]:
             ev_rows, ev_cls = [], []
             for e in evs:
-                fill = (_match_exit_fill(e, sells_by_code)
+                fill = (_match_exit_fill(e, sells_by_code, calendar)
                         if e.get("gate") in _EXIT_GATES else None)
                 if fill:
                     sell_ts, info = fill
@@ -2266,7 +2665,9 @@ def _decision_section(detail: dict) -> str:
             '止盈=相对成本的盈利比例、移动止损=相对持仓峰值的回撤比例，'
             '<b>不是交易收益</b>；右侧「成交时间/成交价/净盈亏/收益率」才是对应出货卖出的'
             '已实现结果（费用含佣金、印花税、过户费；成交为信号次日开盘，滑点已计入成交价）。'
-            '触发后未在一周内成交的（停牌、T+1 可卖不足、桥拒单等）显示「—」。</p>')
+            f'触发后 {_FILL_MATCH_TRADE_DAYS} 个交易日内没有对应卖出的'
+            '（停牌、T+1 可卖不足、桥拒单等）显示「—」；窗口按交易日计，'
+            '跨长假不会被误判。</p>')
     return _section(title, "".join(body))
 
 
@@ -2279,11 +2680,14 @@ _SIGNAL_TYPE_LABEL = {
 }
 # 风控触发的卖出（signal_name 只是内部规则名，来源就是风控规则本身）
 _RISK_SIGNAL_TYPES = ("STOP_LOSS", "TAKE_PROFIT", "TRAILING_STOP")
+_TRADE_TYPE_LABEL = {"BUY": "买入", "SELL": "卖出", "SPLIT": "送转"}
 
 
 def _signal_source(t: dict) -> str:
     """成交的「信号来源」：公式信号 → 开仓·动量1号；风控 → 风控·止损；
-    取不到信号名 → 未知（表格下方统一说明原因，不留空）。"""
+    送转批次 → 公司行为·送转；取不到信号名 → 未知（表格下方统一说明原因）。"""
+    if t.get("trade_type") == "SPLIT":
+        return "公司行为 · 送转"
     name = str(t.get("signal_name") or "").strip()
     stype = str(t.get("signal_type") or "").strip()
     label = _SIGNAL_TYPE_LABEL.get(stype, stype)
@@ -2309,7 +2713,8 @@ def _trades_section(detail: dict) -> str:
             esc(str(t.get("bar_time") or "")[:16]),
             esc(t.get("strategy_name") or f"#{t.get('strategy_id')}"),
             esc(source),
-            esc(t.get("stock_code")), esc(t.get("trade_type")),
+            esc(t.get("stock_code")), esc(_TRADE_TYPE_LABEL.get(
+                str(t.get("trade_type") or ""), t.get("trade_type"))),
             f"{t['price']:.3f}" if t.get("price") is not None else "—",
             str(t.get("quantity", 0)),
             f"{t['amount']:,.2f}" if t.get("amount") is not None else "—",
@@ -2317,16 +2722,93 @@ def _trades_section(detail: dict) -> str:
             f"{t['stamp_duty']:,.2f}" if t.get("stamp_duty") is not None else "—",
             f"{t['transfer_fee']:,.2f}" if t.get("transfer_fee") is not None else "—",
         ])
+        ttype = str(t.get("trade_type") or "")
         row_cls.append([None, None, None, None,
-                        "pos" if t.get("trade_type") == "BUY" else "neg",
+                        {"BUY": "pos", "SELL": "neg"}.get(ttype),
                         None, None, None, None, None, None])
+    split_count = sum(1 for t in trades if t.get("trade_type") == "SPLIT")
     body = [f'<div class="scroll-tbl">{_table(["时间", "策略", "信号来源", "代码", "类型", "价格", "数量", "金额", "佣金", "印花税", "过户费"], rows, row_cls)}</div>']
-    body.append(f'<p class="note">共 {len(trades)} 笔成交。费用含佣金、印花税、过户费；买卖红涨绿跌为 A 股口径（买入红、卖出绿）。</p>')
+    body.append(
+        f'<p class="note">共 {len(trades)} 笔成交'
+        + (f'（含 {split_count} 笔送转零成本批次，价格为 0、金额/费用为 0，'
+           '股数已按摊薄后均价口径计入持仓）' if split_count else '')
+        + '。费用含佣金、印花税、过户费；买卖红涨绿跌为 A 股口径（买入红、卖出绿）。</p>')
     body.append('<p class="note">信号来源 = 触发该笔成交的信号：公式信号显示「信号类型 · 公式名」'
                 '（开仓/加仓/减仓/清仓），风控卖出显示「风控 · 止损/止盈/移动止损」。'
                 + (f'其中 {unknown} 笔未记录信号名，标为「未知」（旧记录或非信号来源的成交，'
                    '如强平/人工干预，无法追溯到具体信号）。' if unknown else '')
                 + '</p>')
+    return _section(title, "".join(body))
+
+
+# ---------------------------------------------------------------------------
+# 附录：参数与口径快照（离线归档 / 复现）
+# ---------------------------------------------------------------------------
+def _num_money(v: Any) -> str:
+    try:
+        return money(float(v))
+    except (TypeError, ValueError):
+        return "—"
+
+
+def _params_snapshot_section(detail: dict) -> str:
+    """只读 params_snapshot，列出本次回测的全局参数 / 策略参数 / 股票池规模。
+
+    报告此前完全没有参数区：拿一份 PDF 无法确认公式、风控阈值、执行档位与
+    时点股票池口径，也就无法复现。这里只展示快照里已冻结的值，缺键写「—」。
+    """
+    title = "附录：参数与口径快照"
+    snap = detail.get("params_snapshot") or {}
+    if not snap:
+        return _section(title, _empty("该记录无参数快照（旧记录），无法列出参数明细"))
+
+    def _txt(v, default: str = "—") -> str:
+        return esc(v) if v is not None and v != "" else default
+
+    pit = snap.get("pool_timeline") or {}
+    rank = snap.get("open_rank") or {}
+    exe = snap.get("execution") or {}
+    ca = snap.get("corporate_actions") or {}
+    rows = [
+        ["基准指数", _txt(snap.get("benchmark_index"))],
+        ["初始资金", _num_money(snap.get("initial_capital"))],
+        ["复权模式", _txt(snap.get("dividend_mode"))],
+        ["执行档位", _txt(exe.get("profile"))],
+        ["名额分配", (f"{esc(rank.get('mode'))}（{esc(rank.get('version'))}）"
+                  if rank.get("mode") else "—")],
+        ["市场门控", "开" if snap.get("market_gate_enabled") else "关"],
+        ["公司行为", (f"开（{esc(ca.get('event_count'))} 个事件）"
+                  if ca.get("enabled") else "关")],
+        ["时点股票池", (f"开（{esc(pit.get('interval_count'))} 段成分区间）"
+                    if pit.get("enabled") else "关")],
+        ["容量模型", _txt(snap.get("capacity_model_version"), "v1")],
+        ["流动性口径", _txt(snap.get("liquidity_caliber"), "same_day_bar")],
+        ["滑点口径", _txt(snap.get("slippage_caliber"), "same_day_bar")],
+    ]
+    body = ["<h3>全局参数</h3>", _table(["项目", "取值"], rows)]
+    strat_rows = []
+    for s in (snap.get("strategies") or []):
+        strat_rows.append([
+            f"#{esc(s.get('id'))} {esc(s.get('name') or '')}",
+            _txt(s.get("formula_id")), _txt(s.get("period")),
+            _txt(s.get("max_positions")),
+            _txt(s.get("stop_loss_ratio")), _txt(s.get("take_profit_ratio")),
+            _txt(s.get("trailing_stop_ratio")), _txt(s.get("capital_ratio")),
+        ])
+    if strat_rows:
+        body.append("<h3>策略参数</h3>")
+        body.append(_table(
+            ["策略", "公式", "周期", "最大持仓", "止损", "止盈", "移动止损", "资金占比"],
+            strat_rows))
+    pools = snap.get("stock_pool_codes") or {}
+    if pools:
+        body.append("<h3>股票池成分规模</h3>")
+        body.append(_table(
+            ["策略 ID", "成分数量"],
+            [[esc(str(k)), str(len(v or []))] for k, v in sorted(pools.items())]))
+    body.append(
+        '<p class="note">本附录只读回测开始时冻结的参数快照（只读展示，不参与计算）；'
+        '「—」表示该记录生成时尚未冻结该维度——口径未知，不可与新记录混比。</p>')
     return _section(title, "".join(body))
 
 
@@ -2453,6 +2935,8 @@ table{border-collapse:collapse;width:100%;font-size:12.5px;margin:8px 0 12px}
 th,td{border:1px solid #e5e7eb;padding:6px 8px;text-align:right;white-space:nowrap}
 th:first-child,td:first-child{text-align:left}th{background:#f3f4f6;color:#374151}
 .pos{color:#c0392b}.neg{color:#1e7e4f}.error{color:#c0392b;font-weight:700}
+/* 勾稽自检「结果」列强调：通过=绿、需复核=琥珀、重点复核/失败=红 */
+.pass{color:inherit}.warn{color:#b45309;font-weight:700}.fail{color:#c0392b;font-weight:700}
 /* 持续性检验判定色（与涨跌红绿解耦，与前端 Backtest.vue 同口径）：
    蓝=原始净值未见恶化/风格观察特征、金=关注(信号混合)、红=疑似衰减、灰=未评估 */
 .kpi-value.lv-alpha_decay{color:#c0392b}.kpi-value.lv-style_pendulum{color:#2b5c8a}
@@ -2570,6 +3054,7 @@ def build_html_report(detail: dict) -> str:
         + _execution_audit_section(detail)
         + _decision_section(detail)
         + _trades_section(detail)
+        + _params_snapshot_section(detail)
     )
     options = {cid: opt for cid, opt in charts}
     options_json = json.dumps(options, ensure_ascii=False).replace("</", "<\\/")
@@ -2578,10 +3063,25 @@ def build_html_report(detail: dict) -> str:
 var __CHARTS__ = __OPTIONS__;
 // 日期轴标签只显示月-日，避免拥挤
 function __datefmt(v){ return v ? String(v).slice(5) : v; }
+// JSON 无法携带函数：option 里写 '__FMT4__'/'__FMT4P__' 的占位符，
+// 这里递归替换成四位小数格式化函数（与详情页 tooltip/endLabel 同口径）。
+function __fmt4(v){ return typeof v === 'number' ? v.toFixed(4) : v; }
+function __fmt4p(p){ var v = p && p.value; return typeof v === 'number' ? v.toFixed(4) : (v == null ? '' : v); }
+function __fixFmt(node){
+  if (!node || typeof node !== 'object') return node;
+  Object.keys(node).forEach(function(k){
+    var v = node[k];
+    if (v === '__FMT4__') node[k] = __fmt4;
+    else if (v === '__FMT4P__') node[k] = __fmt4p;
+    else if (v && typeof v === 'object') __fixFmt(v);
+  });
+  return node;
+}
 var __INSTANCES__ = [];
 document.querySelectorAll('.chart').forEach(function(el){
   var opt = __CHARTS__[el.id];
   if(!opt) return;
+  opt = __fixFmt(opt);
   // 离线报告是静态快照：关闭入场动画，避免打印瞬间截到画到一半的图表
   opt.animation = false;
   [opt.xAxis].flat().forEach(function(ax){
