@@ -143,6 +143,11 @@ class BacktestRequest(BaseModel):
     # {"enabled": bool, "portfolio_gate_enabled": bool?, "release_delay_days": int?,
     #  "reopen_confirm_days": int?, "due_days": int?}。只读时间轴落 gate_release_json。
     gate_release_plan: dict | None = None
+    # 时点股票池 run 级覆盖（None=跟随组合 pool_pit_enabled）：
+    # True=本次回测按「成分股调整表」的生效区间判定当日成分（历史成分可取行情、
+    # 当日不在池禁止开仓/加仓，已持仓的卖出与风控不受影响）；False=强制用当前
+    # 成分（旧口径，可做对照）。只作用于本次回测，不改组合配置。
+    pool_pit_enabled: bool | None = None
     # 资金池拼盘（0021 B6）：由 L2 拼盘向导带出；回测成功后把记录绑到拼盘头。
     pairing_plan_id: int | None = None
 

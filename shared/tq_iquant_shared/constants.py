@@ -14,6 +14,9 @@ class SignalType(str, Enum):
 class TradeType(str, Enum):
     BUY = "BUY"
     SELL = "SELL"
+    # 送转/转增所得股票：零成本批次（只在回测成交明细里登记股数，不产生现金流）。
+    # 用于把「触发成本=摊薄后均价」与「盈亏=调整后股数」两套口径并成一套。
+    SPLIT = "SPLIT"
 
 
 class OrderStatus(str, Enum):

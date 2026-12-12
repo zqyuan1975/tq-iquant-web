@@ -3116,13 +3116,26 @@ class LiveEngine:
                         if _pid_ in pit_codes_by_pool and _code:
                             pit_codes_by_pool[_pid_].add(_code)
 
+                removed_held: Dict[int, List[str]] = {}
                 for port in getattr(self.ctx, "portfolios", None) or []:
                     pid = getattr(port, "portfolio_id", None)
                     pool_id = port_pool_ids.get(pid)
                     if pool_id is not None:
+                        prev = set(self._pool_codes_by_portfolio.get(pid) or ())
                         current = set(codes_by_pool[pool_id])
                         if getattr(port, "pool_pit_enabled", False):
                             current |= pit_codes_by_pool.get(pool_id, set())
+                        # 本次被调出（且已不在历史成员并集内）的代码：若仍有持仓，
+                        # 只发提醒、绝不代卖——退出交给既有卖出与风控（risk_only）。
+                        gone = prev - current
+                        if gone:
+                            for ctx in getattr(port, "strategies", None) or []:
+                                held = sorted(
+                                    code for code, pos in (ctx.positions or {}).items()
+                                    if int(getattr(pos, "quantity", 0) or 0) > 0
+                                    and code in gone)
+                                if held:
+                                    removed_held.setdefault(pid, []).extend(held)
                         self._pool_codes_by_portfolio[pid] = current
                         touched_codes |= current
                     for ctx in getattr(port, "strategies", None) or []:
@@ -3176,6 +3189,23 @@ class LiveEngine:
                     "param_name": "pool_ids",
                     "param_value": len(changed_pools),
                 })
+                if removed_held:
+                    # 被调出但仍持有：只提醒，不代卖（risk_only，退出交给风控/公式卖出）
+                    detail = "；".join(
+                        "组合%s：%s" % (pid, "、".join(codes[:8]))
+                        for pid, codes in removed_held.items())
+                    total = sum(len(v) for v in removed_held.values())
+                    logger.warning("成分调出但仍持有 %d 只（session %s）：%s",
+                                   total, self.session_id, detail)
+                    self._emit("risk", {
+                        "rule": "pool_exit_holding",
+                        "layer": "signal_gate",
+                        "action": "notice",
+                        "message": "成分已调出但仍持有 %d 只（%s）：此后禁止加仓，"
+                                   "卖出/风控照旧执行，平台不强平" % (total, detail),
+                        "param_name": "pool_exit_holding",
+                        "param_value": total,
+                    })
             finally:
                 db.close()
         except Exception:  # noqa: BLE001 — 读库失败保持上一轮内存池

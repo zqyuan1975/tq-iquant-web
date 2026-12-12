@@ -2758,6 +2758,21 @@ class BacktestEngine:
                     portfolio_id=portfolio.portfolio_id,
                     strategy_id=act.strategy_id, stock_code=act.code, bar_time=t,
                     message="送转调整股数 +%d（%s）" % (act.qty, act.reason))
+                # 送转所得股票按「零成本批次」写入成交明细（2026-12-12）：
+                # 股数与摊薄后均价已由内核改好，这里只补一条 0 价/0 金额/0 费用的
+                # 成交记录，让 FIFO（已实现盈亏、三方向归因）用「调整后股数 +
+                # 摊薄后均价」一套口径，而不是「触发成本用调整后、盈亏用原始股数」
+                # 两套口径各算一半。不落现金、不再改持仓（避免二次记账）。
+                if int(act.qty or 0) > 0:
+                    trades.append(TradeEvent(
+                        strategy_id=act.strategy_id,
+                        portfolio_id=portfolio.portfolio_id,
+                        stock_code=act.code, trade_type=TradeType.SPLIT,
+                        price=Decimal("0"), quantity=int(act.qty),
+                        amount=Decimal("0"), commission=Decimal("0"),
+                        stamp_duty=Decimal("0"), transfer_fee=Decimal("0"),
+                        trade_time=t, signal_name="corporate_action",
+                    ))
             elif act.kind == "dividend_cash":
                 # 现金分红是「不走成交」的外部现金流：金额必须落在事件数值字段上，
                 # 否则勾稽自检（现金变化 = 成交净现金流）无法把分红从差异里剔除
@@ -3126,11 +3141,13 @@ def build_open_reject_counterfactuals(decisions: list, klines: dict) -> dict:
             skipped_overlap += 1
             continue
         last_kept[key] = base_idx
-        effective += 1
         base_close = closes[base_idx]
         base_open = opens[base_idx]
         if base_open <= 0 or base_close <= 0:
             continue
+        # 有效样本只统计真正进入前向收益的样本（基准价缺失不计入，
+        # 否则 effective_samples 会高于实际进入均值的样本数）。
+        effective += 1
         gate_samples = samples.setdefault(d["gate"], {5: [], 10: [], 20: []})
         for horizon in (5, 10, 20):
             end_idx = base_idx + horizon
@@ -3174,7 +3191,9 @@ def build_execution_audit(decisions: list, trades: list, run_stats: dict,
     defer_gates = ("price_limit", "no_market_data", "volume_cap_defer",
                    "limit_not_filled")
     defer_count = sum(defer_by_gate.get(g, 0) for g in defer_gates)
-    fills = len(trades or [])
+    fills = sum(1 for t in trades or []
+                if getattr(getattr(t, "trade_type", None), "value",
+                           getattr(t, "trade_type", None)) != "SPLIT")
     volume_requested = sum(float(d.get("requested_qty") or 0) for d in decisions or []
                            if d.get("gate") == "volume_cap_shrink")
     volume_final = sum(float(d.get("final_qty") or 0) for d in decisions or []

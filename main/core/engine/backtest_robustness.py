@@ -175,6 +175,10 @@ def _concentration(trades, last_positions=None) -> dict:
         if ttype == "BUY":
             fifo[code].append([price, qty, fee_ps, t.get("bar_time")])
             continue
+        if ttype == "SPLIT":
+            # 送转零成本批次：0 成本、0 费用入队，卖出时全额计入已实现盈亏。
+            fifo[code].append([0.0, qty, 0.0, t.get("bar_time")])
+            continue
         if ttype != "SELL":
             continue
         remaining = qty

@@ -173,3 +173,73 @@ def test_gate_disabled_when_no_timeline():
     day = date(2026, 2, 3)
     assert port._signal_to_order(ctx, _sig(SignalType.OPEN, day), _bar(day))
     assert not [e for e in rec.drain() if str(e.gate).startswith("pool_pit")]
+
+
+# ----------------------------------------------------------------- 调出留痕（risk_only）
+def test_note_pool_exits_records_once_and_emits_no_order():
+    """持仓被调出：只留痕、不下单（走完风控），每策略每票只记一次。"""
+    tl = PoolTimeline({
+        CODE: [(date(2026, 1, 1), date(2026, 1, 31))],
+        "000001.SZ": [(date(2026, 1, 1), None)],   # 保证 covered=True
+    })
+    port, ctx, rec = _portfolio(tl)
+    _hold(ctx)
+    day = date(2026, 2, 3)  # 已出池
+    bar = _bar(day)
+    port.note_pool_exits(bar)
+    events = [e for e in rec.drain() if e.gate == "pool_exit_holding"]
+    assert len(events) == 1
+    assert events[0].action == "notice"
+    assert events[0].stock_code == CODE
+    # 再跑同一天 / 次日：不重复记
+    port.note_pool_exits(bar)
+    port.note_pool_exits(_bar(date(2026, 2, 4)))
+    assert [e for e in rec.drain() if e.gate == "pool_exit_holding"] == []
+
+
+def test_note_pool_exits_skips_held_in_pool_and_flat_positions():
+    tl = PoolTimeline({CODE: [(date(2026, 1, 1), None)]})
+    port, ctx, rec = _portfolio(tl)
+    _hold(ctx)
+    port.note_pool_exits(_bar(date(2026, 2, 3)))   # 仍在池内
+    assert [e for e in rec.drain() if e.gate == "pool_exit_holding"] == []
+    ctx.positions[CODE].quantity = 0               # 已清仓不判
+    port.pool_timeline = PoolTimeline({
+        CODE: [(date(2026, 1, 1), date(2026, 1, 31))],
+        "000001.SZ": [(date(2026, 1, 1), None)],
+    })
+    port.note_pool_exits(_bar(date(2026, 2, 3)))
+    assert [e for e in rec.drain() if e.gate == "pool_exit_holding"] == []
+
+
+def test_note_pool_exits_fail_open_on_uncovered_day_and_disabled():
+    tl = PoolTimeline({CODE: [(date(2026, 5, 1), None)]})
+    port, ctx, rec = _portfolio(tl)
+    _hold(ctx)
+    port.note_pool_exits(_bar(date(2026, 2, 3)))   # 该日无任何区间 → 不判
+    assert [e for e in rec.drain() if e.gate == "pool_exit_holding"] == []
+    port.pool_timeline = None
+    port.pool_pit_enabled = False
+    port.note_pool_exits(_bar(date(2026, 2, 3)))
+    assert [e for e in rec.drain() if e.gate == "pool_exit_holding"] == []
+
+
+def test_resolve_pool_pit_enabled_precedence():
+    """run 级覆盖优先于组合默认；未携带（None）时跟随组合。"""
+    from core.services.backtest_service import resolve_pool_pit_enabled
+
+    class _Req:
+        pool_pit_enabled = None
+
+    class _Ps:
+        pool_pit_enabled = False
+
+    ps, req = _Ps(), _Req()
+    assert resolve_pool_pit_enabled(ps, req) is False
+    req.pool_pit_enabled = True
+    assert resolve_pool_pit_enabled(ps, req) is True
+    ps.pool_pit_enabled = True
+    req.pool_pit_enabled = False
+    assert resolve_pool_pit_enabled(ps, req) is False
+    # 无 req（增量/实盘路径）→ 组合默认
+    assert resolve_pool_pit_enabled(ps) is True

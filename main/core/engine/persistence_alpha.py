@@ -129,6 +129,9 @@ def _fifo_lots(trades: List[dict]) -> List[Tuple[float, int]]:
             cost_ps = _f((tr["commission"] + tr["stamp_duty"]
                           + tr.get("transfer_fee", 0)) / max(tr["quantity"], 1))
             fifo.setdefault(key, []).append([_f(tr["price"]), int(tr["quantity"]), cost_ps])
+        elif tr["trade_type"] == "SPLIT":
+            # 送转零成本批次：0 价、0 费用入队（与已实现净利 FIFO 同口径）。
+            fifo.setdefault(key, []).append([0.0, int(tr["quantity"]), 0.0])
         elif tr["trade_type"] == "SELL":
             sell_cost_ps = _f((tr["commission"] + tr["stamp_duty"]
                                + tr.get("transfer_fee", 0)) / max(tr["quantity"], 1))

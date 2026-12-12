@@ -253,6 +253,9 @@ class Portfolio:
         self.pool_timeline = None
         self.pool_pit_enabled: bool = False
         self._pool_pit_noted_days: set = set()
+        # 持仓被调出成分（2026-12-12，pool_exit_policy=risk_only）：只留痕、
+        # 不强平。键 = (strategy_id, stock_code)，每票只记一次。
+        self._pool_exit_noted: set = set()
         # B4 择优轮动：收盘价历史（code → 最近 N 根有效 close）与去重时间戳
         self._price_history: Dict[str, List[Decimal]] = {}
         self._price_hist_last_t: Dict[str, datetime] = {}
@@ -847,6 +850,8 @@ class Portfolio:
         # W2 动态仓位：本 bar 组合总净值（现金 + 持仓按最近已知价市值），
         # _strategy_fund 据此按 capital_ratio 分配策略资金（fixed 模式不使用）。
         self._bar_equity = self.total_value(bar)
+        # 时点池：持仓被调出只留痕（每票一次），退出交给风控/公式卖出，不强平。
+        self.note_pool_exits(bar)
         # B4：任一策略开启择优轮动时，逐股票积累收盘价历史供动量计算（未开启零开销
         # 跳过）。close<=0 为停牌/无数据伪影，不采用。cap 取各策略窗口最大值 +2。
         rot_cap = max(
@@ -1649,6 +1654,41 @@ class Portfolio:
             self._budget_committed.get(ctx.strategy_id, Decimal(0))
             + close * cap_qty)
         return cap_qty
+
+    def note_pool_exits(self, bar: BarEvent) -> None:
+        """持仓被调出时点成分：留痕，不强平（pool_exit_policy=risk_only）。
+
+        逐 bar 扫持仓做「当日已覆盖、但本票不在成分内」的翻转检测（持仓数受
+        max_positions 约束，基本零开销），每策略每票只记一条 ``pool_exit_holding``
+        notice：**此后禁止开仓/加仓（PIT 闸），已持仓的卖出、止损、止盈、移动
+        止损照旧执行**——退出完全交给风控与公式卖出，引擎不产生任何额外订单。
+        未覆盖的交易日不判（fail-open，与 ``_signal_to_order`` 的 PIT 闸同口径）。
+        """
+        timeline = self.pool_timeline
+        if timeline is None or not self.pool_pit_enabled:
+            return
+        bar_day = getattr(bar, "bar_time", None)
+        bar_day = bar_day.date() if bar_day is not None else None
+        if bar_day is None or not timeline.covered(bar_day):
+            return
+        for ctx in self.strategies:
+            for code, pos in ctx.positions.items():
+                if int(getattr(pos, "quantity", 0) or 0) <= 0:
+                    continue
+                key = (ctx.strategy_id, code)
+                if key in self._pool_exit_noted:
+                    continue
+                if timeline.contains(code, bar_day):
+                    continue
+                self._pool_exit_noted.add(key)
+                self.recorder.record(
+                    gate="pool_exit_holding", layer="signal_gate", action="notice",
+                    portfolio_id=self.portfolio_id, strategy_id=ctx.strategy_id,
+                    stock_code=code, bar_time=bar.bar_time,
+                    param_name="pool_pit_enabled", param_value=float(1),
+                    message="持仓已调出指数成分（%s）：此后禁止加仓，卖出/风控照旧"
+                            "执行（risk_only，不强平）" % bar_day.isoformat(),
+                )
 
     def _signal_to_order(
         self, ctx: StrategyContext, sig: SignalEvent, bar: BarEvent,

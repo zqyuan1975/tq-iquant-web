@@ -524,9 +524,19 @@ class MarketDataService:
             period = ctx.period
             # #27→#28：注入 count 来自 Formula.formula_count（公式级），非全局 200
             count = self._formula_count_by_name.get(formula_name, self._formula_count)
+            # 已持仓但已被调出股票池的代码仍要算公式（2026-12-12）：池过滤只用于
+            # 「能不能买」，不能顺带把持仓的公式卖出信号一起掐掉——否则被调出的
+            # 持仓只剩止损/止盈/移动止损，与回测口径不一致。买入侧仍由
+            # _signal_to_order 的池闸/PIT 闸拦截（in_pool 判定）。
+            held_out_of_pool = {
+                code for code, pos in (getattr(ctx, "positions", None) or {}).items()
+                if int(getattr(pos, "quantity", 0) or 0) > 0
+                and (ctx.stock_pool is not None and code not in ctx.stock_pool)
+            }
             for code in bar.stocks:
                 # 股票池过滤：池外股票不拉公式（多组合共享行情 bar，各策略只算自己池内）
-                if ctx.stock_pool is not None and code not in ctx.stock_pool:
+                if (ctx.stock_pool is not None and code not in ctx.stock_pool
+                        and code not in held_out_of_pool):
                     continue
                 raw_key = (code, period, formula_name)
                 signal_targets.append((ctx.strategy_id, raw_key))

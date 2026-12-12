@@ -987,9 +987,13 @@ def test_run_multi_backtest_shares_post_analyses_chain():
 # ---------------------------------------------------------------------------
 # 持续性检验：回测完成自动计算（与稳健性同点）+ 手动重算（同一实现）
 # ---------------------------------------------------------------------------
-def _fake_index_closes(codes, start, end):
+def _fake_index_closes(codes, start, end, **kwargs):
     """覆盖种子快照日期的基准日线（收益 0.05%，便于断言超额口径）。"""
     days = [date(2024, 1, 2), date(2024, 12, 31)]
+    diag = kwargs.get("diag")
+    if isinstance(diag, dict):
+        diag.update({"errors": [], "empty_batches": 0,
+                     "got": sorted(codes), "missing_columns": []})
     return {c: {d: Decimal("2000") + Decimal(i) for i, d in enumerate(days)}
             for c in codes}
 
@@ -1013,11 +1017,11 @@ def test_recompute_persistence_marks_running_while_fetching(db_session, monkeypa
     rec, _ = _seed_robustness_record(db_session)
     seen = {}
 
-    def _spy(codes, start, end):
+    def _spy(codes, start, end, **kw):
         row = (db_session.query(BacktestPersistenceAnalysis)
                .filter_by(backtest_record_id=rec.id).one_or_none())
         seen["status"] = row.status if row is not None else None
-        return _fake_index_closes(codes, start, end)
+        return _fake_index_closes(codes, start, end, **kw)
 
     monkeypatch.setattr(svc, "build_index_close_series", _spy)
     svc.recompute_persistence(db_session, rec.id)
@@ -1048,7 +1052,7 @@ def test_recompute_persistence_overwrites_previous_result(db_session, monkeypatc
     first = svc.recompute_persistence(db_session, rec.id)
     assert first["status"] == "completed"
 
-    def _flat(codes, start, end):
+    def _flat(codes, start, end, **kw):
         days = [date(2024, 1, 2), date(2024, 12, 31)]
         return {c: {d: Decimal("2000") for d in days} for c in codes}
 
@@ -1067,7 +1071,8 @@ def test_recompute_persistence_skips_when_already_running(db_session, monkeypatc
     calls = []
     monkeypatch.setattr(
         svc, "build_index_close_series",
-        lambda codes, start, end: calls.append(1) or _fake_index_closes(codes, start, end))
+        lambda codes, start, end, **kw: calls.append(1)
+        or _fake_index_closes(codes, start, end, **kw))
     assert svc._persistence_try_begin(rec.id) is True
     try:
         r = svc.recompute_persistence(db_session, rec.id)
@@ -3599,7 +3604,7 @@ def test_recompute_persistence_benchmark_override(db_session, monkeypatch):
             cash=v, market_value=Decimal("0"), benchmark_value=v))
     db_session.commit()
 
-    def _idx(codes, start, end):
+    def _idx(codes, start, end, **kw):
         base = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4), date(2024, 1, 5)]
         return {
             "000300.SH": {d: Decimal("100") + i * 2 for i, d in enumerate(base)},
@@ -3637,6 +3642,81 @@ def test_upsert_persistence_failed_keeps_last_payload(db_session):
     assert row2.error == "TQ 取数失败"
     assert json.loads(row2.payload_json)["verdict"]["level"] == "stable"
     assert row2.computed_at > old
+
+
+def test_upsert_crisis_alpha_failed_keeps_last_payload(db_session):
+    """一次取数抖动（failed）不得清空已算好的整章分析，前端回退展示旧结果。"""
+    rec, _ = _seed_record(db_session)
+    row = svc._upsert_crisis_alpha(
+        db_session, rec.id, "000905.SH", "中证500", "completed",
+        payload={"quadrant": {"alpha_ratio": 0.4}},
+    )
+    old = datetime(2026, 1, 1)
+    row.computed_at = old
+    db_session.commit()
+
+    row2 = svc._upsert_crisis_alpha(
+        db_session, rec.id, "000905.SH", "中证500", "failed",
+        error="主基准指数无数据：TQ 返回空数据")
+
+    assert row2.status == "failed"
+    assert json.loads(row2.payload_json)["quadrant"]["alpha_ratio"] == 0.4
+    assert row2.computed_at > old
+
+
+def test_upsert_market_regime_failed_keeps_last_payload(db_session):
+    """市场状态块同口径：failed 未带 payload 时保留上次成功结果。"""
+    rec, _ = _seed_record(db_session)
+    svc._upsert_market_regime(
+        db_session, rec.id, "000905.SH", "中证500", "completed",
+        payload={"meta": {"n_weeks_labeled": 12}})
+
+    row2 = svc._upsert_market_regime(
+        db_session, rec.id, "000905.SH", "中证500", "failed", error="boom")
+
+    assert row2.status == "failed"
+    assert json.loads(row2.payload_json)["meta"]["n_weeks_labeled"] == 12
+
+
+def test_pool_pit_marker_from_snapshot():
+    """列表页 PIT 标记：开/关/未记录三态，不能把老记录误标成「关」。"""
+    assert svc.pool_pit_from_snapshot(None) is None
+    assert svc.pool_pit_from_snapshot(json.dumps({})) is None
+    on = svc.pool_pit_from_snapshot(json.dumps({
+        "pool_timeline": {"enabled": True, "interval_count": 12,
+                          "source": "run_override", "digest": "abcdef"},
+    }))
+    assert on == {"enabled": True, "interval_count": 12,
+                  "source": "run_override", "digest": "abcdef"}
+    off = svc.pool_pit_from_snapshot({"pool_timeline": {"enabled": False}})
+    assert off["enabled"] is False
+    assert off["interval_count"] == 0
+
+
+def test_serialize_record_includes_pool_pit(db_session):
+    """记录列表序列化要带 PIT 标记（派生自 params_snapshot）。"""
+    rec, _ = _seed_record(db_session)
+    rec.params_snapshot = json.dumps({
+        "pool_timeline": {"enabled": True, "interval_count": 3,
+                          "source": "portfolio"},
+    })
+    db_session.commit()
+
+    out = svc._serialize_record(rec)
+
+    assert out["pool_pit"]["enabled"] is True
+    assert out["pool_pit"]["interval_count"] == 3
+    assert out["pool_pit"]["source"] == "portfolio"
+
+
+def test_index_fetch_error_hint_distinguishes_channel_and_code():
+    """错误文案必须区分「通道异常 / 返回空 / 代码不支持」，否则排查会被误导。"""
+    assert "取数异常" in svc.index_fetch_error_hint(
+        "000905.SH", {"errors": ["TimeoutError: gate timeout"], "got": []})
+    assert "不含 000905.SH" in svc.index_fetch_error_hint(
+        "000905.SH", {"errors": [], "got": ["000300.SH"]})
+    assert "返回空数据" in svc.index_fetch_error_hint(
+        "000905.SH", {"errors": [], "got": []})
 
 
 # ---------------------------------------------------------------------------

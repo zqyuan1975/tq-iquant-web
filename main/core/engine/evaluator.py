@@ -400,7 +400,9 @@ class Evaluator:
         净 P&L = (卖价 − 买价 − 买入费用/股 − 卖出费用/股) × 成交股数。
         未扣费旧口径会系统性高估胜率与盈亏比（边际盈利单被记为盈利）。
         """
-        total_trades = len(trades)
+        # SPLIT 是送转零成本批次，不是一笔真实成交，不计入交易次数（否则笔数虚增）。
+        total_trades = sum(1 for t in trades
+                           if getattr(t.trade_type, "value", t.trade_type) != "SPLIT")
         if not trades:
             return {
                 "total_trades": 0,
@@ -422,6 +424,11 @@ class Evaluator:
             if tr.trade_type.value == "BUY":
                 buy_cost_ps = Evaluator._cost_per_share(tr)
                 fifo[key].append((tr.price, tr.quantity, tr.trade_time, buy_cost_ps))
+            elif tr.trade_type.value == "SPLIT":
+                # 送转零成本批次：0 成本入队，卖出时按调整后股数全额计入 P&L，
+                # 与已实现净利的 FIFO 口径一致（旧实现整批丢失 → 胜率/盈亏比失真）。
+                fifo[key].append((Decimal("0"), tr.quantity, tr.trade_time,
+                                  Decimal("0")))
             elif tr.trade_type.value == "SELL":
                 sell_cost_ps = Evaluator._cost_per_share(tr)
                 remaining = tr.quantity

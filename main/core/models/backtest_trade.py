@@ -14,7 +14,7 @@ class BacktestTrade(Base):
     signal_name = Column(String(50), nullable=False)
     signal_type = Column(String(15), nullable=False)
     stock_code = Column(String(20), nullable=False)
-    trade_type = Column(String(4), nullable=False)
+    trade_type = Column(String(8), nullable=False)
     price = Column(Numeric(10, 3), nullable=False)
     # 滑点前参考价（应用 1±滑点 之前的开盘价，买卖同源）；历史行为 NULL。
     # 仅用于成本容量「实现滑点」口径，不参与净值/成交计算。

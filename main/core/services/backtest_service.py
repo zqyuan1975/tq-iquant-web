@@ -822,9 +822,19 @@ def _record_kline_ledger(raw_by_period: dict, stocks: list, periods: list,
 
 def build_index_close_series(
     codes: List[str], start: date, end: date, batch_size: int = 0,
-    dividend_mode: str = "exact",
+    dividend_mode: str = "exact", diag: Optional[dict] = None,
 ) -> Dict[str, Dict[date, Decimal]]:
-    """取指数日线收盘价。batch_size>0 时分批取数（行业指数 128 个用）。"""
+    """取指数日线收盘价。batch_size>0 时分批取数（行业指数 128 个用）。
+
+    ``diag``（可选）：诊断出口。本函数为避免整批失败拖垮调用方，异常与空返回
+    都是 ``continue``；不传 diag 时行为逐字不变，传了则回填：
+
+    - ``errors``：TQ 调用异常摘要（通道不可用/超时/桥拒绝等真实原因）；
+    - ``empty_batches``：TQ 返回空结构（无 raw / 无 1d / 无 Close）的批次数；
+    - ``got``：实际取到的代码；``missing_columns``：入参里没取到的代码。
+
+    调用方据此区分「通道不可用」与「代码不被支持」，不再统一报同一句话。
+    """
     wanted = [c for c in dict.fromkeys(codes) if c]
     if not wanted:
         return {}
@@ -836,6 +846,8 @@ def build_index_close_series(
                for i in range(0, len(wanted), batch_size)]
               if batch_size else [wanted])
     out: Dict[str, Dict[date, Decimal]] = {}
+    errors: List[str] = []
+    empty_batches = 0
     for chunk in chunks:
         try:
             raw = TQData().get_history_raw(
@@ -846,15 +858,19 @@ def build_index_close_series(
                 dividend_type=fetch_mode,
                 count=-1,
             )
-        except Exception:
+        except Exception as exc:
+            errors.append(f"{type(exc).__name__}: {exc}")
             continue
         if not isinstance(raw, dict) or not raw:
+            empty_batches += 1
             continue
         period = raw.get("1d")
         if not isinstance(period, dict):
+            empty_batches += 1
             continue
         close_df = period.get("Close")
         if close_df is None:
+            empty_batches += 1
             continue
         columns = getattr(close_df, "columns", [])
         for code in chunk:
@@ -871,7 +887,30 @@ def build_index_close_series(
                 series[d] = _to_decimal(val)
             if series:
                 out[code] = series
+    if diag is not None:
+        diag["errors"] = errors
+        diag["empty_batches"] = empty_batches
+        diag["got"] = sorted(out)
+        diag["missing_columns"] = [c for c in wanted if c not in out]
     return out
+
+
+def index_fetch_error_hint(code: str, diag: Optional[dict] = None) -> str:
+    """指数取数失败原因的人话描述（区分通道故障 / 返回空 / 代码不支持）。
+
+    此前三处分析块（危机Alpha/市场状态/持续性）把取数异常吞成同一句
+    「TQ 取数失败或代码不被支持」，真实原因（闸拒绝/超时/连接断开）看不到，
+    排查时容易跑偏；这里按 diag 给出可执行的判断。
+    """
+    d = diag or {}
+    errors = d.get("errors") or []
+    got = d.get("got") or []
+    if errors:
+        return (f"TQ 取数异常（{errors[0]}），行情通道可能不可用；"
+                "通道恢复后点「重新计算」即可，无需重跑回测")
+    if not got:
+        return "TQ 返回空数据（行情通道无响应），通道恢复后点「重新计算」即可"
+    return f"TQ 返回数据中不含 {code}，该指数代码可能不被支持"
 
 
 def build_benchmark_data(
@@ -1579,11 +1618,14 @@ def _upsert_crisis_alpha(
     row.status = status
     row.error = error
     row.skipped_benchmarks_json = json.dumps(skipped or [], ensure_ascii=False)
-    row.payload_json = (
-        json.dumps(_json_safe(payload), ensure_ascii=False, allow_nan=False)
-        if payload is not None
-        else None
-    )
+    if payload is not None:
+        row.payload_json = json.dumps(
+            _json_safe(payload), ensure_ascii=False, allow_nan=False)
+    elif status == "completed":
+        # 成功但无 payload：异常路径，显式清空，避免旧结果冒充新结果
+        row.payload_json = None
+    # status=failed/insufficient 且未传 payload（TQ 取数失败/样本不足）：
+    # 保留上次成功结果，前端回退展示并标注「本次失败」，用户可稍后重算。
     row.computed_at = datetime.now()
     db.commit()
     return row
@@ -1609,7 +1651,8 @@ def compute_and_store_crisis_alpha(
     benchmark_code = benchmark_code or _crisis_benchmark_code(ps)
     benchmark_name = _crisis_benchmark_name(benchmark_code)
     codes = [benchmark_code] + [spec["code"] for spec in CRISIS_BENCHMARKS]
-    closes = build_index_close_series(codes, start, end)
+    diag: dict = {}
+    closes = build_index_close_series(codes, start, end, diag=diag)
     skipped = [
         spec["name"] for spec in CRISIS_BENCHMARKS if spec["code"] not in closes
     ]
@@ -1619,7 +1662,7 @@ def compute_and_store_crisis_alpha(
         return _upsert_crisis_alpha(
             db, record_id, benchmark_code, benchmark_name,
             status="failed",
-            error="主基准指数无数据（TQ 取数失败或代码不被支持）",
+            error="主基准指数无数据：" + index_fetch_error_hint(benchmark_code, diag),
             skipped=_merge_crisis_skipped(skipped, payload_skipped),
         )
     benchmark_closes = {}
@@ -1743,11 +1786,13 @@ def _upsert_market_regime(
     row.status = status
     row.error = error
     row.skipped_benchmarks_json = json.dumps(skipped or [], ensure_ascii=False)
-    row.payload_json = (
-        json.dumps(_json_safe(payload), ensure_ascii=False, allow_nan=False)
-        if payload is not None
-        else None
-    )
+    if payload is not None:
+        row.payload_json = json.dumps(
+            _json_safe(payload), ensure_ascii=False, allow_nan=False)
+    elif status == "completed":
+        # 成功但无 payload：异常路径，显式清空
+        row.payload_json = None
+    # status=failed/insufficient 且未传 payload：保留上次成功结果（同危机Alpha口径）
     row.computed_at = datetime.now()
     db.commit()
     return row
@@ -1825,13 +1870,14 @@ def compute_and_store_market_regime(
     # 回测前 30 周市场状态全部失真。向前多取 40 周只用于打标，标签再裁回区间；
     # 净值/成交仍只用 [start, end]（nav 索引），不影响指标口径。
     warm_start = start - timedelta(days=_MARKET_REGIME_WARMUP_DAYS)
-    closes = build_index_close_series(codes, warm_start, end)
+    diag: dict = {}
+    closes = build_index_close_series(codes, warm_start, end, diag=diag)
     main_closes = closes.get(benchmark_code) or {}
     if not main_closes:
         return _upsert_market_regime(
             db, record_id, benchmark_code, benchmark_name,
             status="failed",
-            error="主基准指数无数据（TQ 取数失败或代码不被支持）",
+            error="主基准指数无数据：" + index_fetch_error_hint(benchmark_code, diag),
         )
     benchmark = _to_close_series(main_closes)
     benchmark_closes: Dict[str, pd.Series] = {}
@@ -1980,7 +2026,12 @@ def _upsert_robustness(
         db.add(row)
     row.status = status
     row.error = error
-    row.payload_json = json.dumps(payload, ensure_ascii=False, allow_nan=False) if payload else None
+    if payload is not None:
+        row.payload_json = json.dumps(payload, ensure_ascii=False, allow_nan=False)
+    elif status == "completed":
+        # 成功但无 payload：异常路径，显式清空
+        row.payload_json = None
+    # failed/insufficient 且未传 payload：保留上次成功结果（前端回退展示）
     # 重算要刷新「计算于」：server_default 只在 INSERT 生效，复用旧行会显示过时时间
     row.computed_at = datetime.now(timezone.utc).replace(tzinfo=None)
     db.commit()
@@ -2286,6 +2337,7 @@ def recompute_persistence(
         benchmark_code = resolution["benchmark_code"]
         benchmark_name = resolution["benchmark_name"]
     codes = [benchmark_code] + [spec["code"] for spec in CRISIS_BENCHMARKS]
+    diag: dict = {}
     if not _persistence_try_begin(record_id):
         # 已有计算在跑（回测刚完成自动触发 / 另一端点了重算）：不重复取数、不重复算
         row = (
@@ -2296,13 +2348,14 @@ def recompute_persistence(
     try:
         # 状态先行落库：取指数日线是最耗时的环节，详情页/离线报告应能看到「计算中」
         _upsert_persistence(db, record_id, "running")
-        closes = build_index_close_series(codes, rec.start_date, rec.end_date)
+        closes = build_index_close_series(codes, rec.start_date, rec.end_date, diag=diag)
         skipped = [spec["name"] for spec in CRISIS_BENCHMARKS if spec["code"] not in closes]
         main_closes = closes.get(benchmark_code)
         if not main_closes:
             row = _upsert_persistence(
                 db, record_id, "failed",
-                error="主基准指数无数据（TQ 取数失败或代码不被支持）", skipped=skipped,
+                error="主基准指数无数据：" + index_fetch_error_hint(benchmark_code, diag),
+                skipped=skipped,
             )
             return _serialize_persistence(row)
         nav_series = {s.snap_date: s.total_value for s in snaps}
@@ -3411,6 +3464,20 @@ def _pool_stocks(ps, db: Session, include_historical: bool = False) -> list:
     return seen
 
 
+def resolve_pool_pit_enabled(ps, req=None) -> bool:
+    """回测时点股票池开关：run 级显式 > 组合默认。
+
+    ``req.pool_pit_enabled`` 为 None（默认）时跟随组合 ``pool_pit_enabled``，
+    行为与改动前逐字一致；显式 True/False 只作用于本次回测，不改组合配置
+    ——实盘与增量续跑仍按组合默认（它们拿不到 req），避免一次对照回测把
+    实盘切成 PIT 口径。
+    """
+    override = getattr(req, "pool_pit_enabled", None)
+    if override is not None:
+        return bool(override)
+    return bool(getattr(ps, "pool_pit_enabled", False))
+
+
 def build_pool_timeline(db: Session, ps, end: Optional[date] = None):
     """读取时点成分区间 → ``PoolTimeline``（开关关闭时调用方不调用本函数）。
 
@@ -3606,7 +3673,9 @@ def _persist_result(
             strategy_id=trade.strategy_id,
             formula_signal_id=None,
             signal_name=trade.signal_name or "",
-            signal_type=trade.signal_type.value,
+            # 送转零成本批次没有信号类型（SPLIT 不是信号成交），落空串；
+            # 其余成交照旧写枚举值。
+            signal_type=(trade.signal_type.value if trade.signal_type else ""),
             stock_code=trade.stock_code,
             trade_type=trade.trade_type.value,
             price=trade.price,
@@ -3789,6 +3858,33 @@ def open_rank_from_snapshot(raw) -> Tuple[Optional[str], Optional[str], bool]:
     return version, mode, stale
 
 
+def pool_pit_from_snapshot(raw) -> Optional[dict]:
+    """时点股票池（PIT）标记：从 params_snapshot 只读提取，列表页用。
+
+    ``raw`` 可为 JSON 字符串或已解析 dict；缺 ``pool_timeline`` 键 → None
+    （PIT 功能之前的老记录，前端显示「—」而不是「关」，避免误读为主动关闭）。
+    """
+    if not raw:
+        return None
+    snap = raw
+    if isinstance(raw, str):
+        try:
+            snap = json.loads(raw)
+        except (TypeError, ValueError):
+            return None
+    if not isinstance(snap, dict):
+        return None
+    block = snap.get("pool_timeline")
+    if not isinstance(block, dict):
+        return None
+    return {
+        "enabled": bool(block.get("enabled")),
+        "interval_count": int(block.get("interval_count") or 0),
+        "source": block.get("source"),
+        "digest": block.get("digest"),
+    }
+
+
 def _serialize_record(r: BacktestRecord) -> dict:
     out = {
         "id": r.id,
@@ -3825,11 +3921,20 @@ def _serialize_record(r: BacktestRecord) -> dict:
     out["caliber_stale"] = stale
     out["caliber_stale_reason"] = stale_reason
     # 名额分配口径（P0，2026-12-07）：旧记录缺键 → stale=True，不参与混比
-    rank_version, rank_mode, rank_stale = open_rank_from_snapshot(
-        getattr(r, "params_snapshot", None))
+    # 快照只解析一次，open_rank 与 PIT 共用（params_snapshot 含数据指纹，体积较大）
+    snap_obj = None
+    if getattr(r, "params_snapshot", None):
+        try:
+            parsed = json.loads(r.params_snapshot)
+            snap_obj = parsed if isinstance(parsed, dict) else None
+        except (TypeError, ValueError):
+            snap_obj = None
+    rank_version, rank_mode, rank_stale = open_rank_from_snapshot(snap_obj)
     out["open_rank_version"] = rank_version
     out["open_rank_mode"] = rank_mode
     out["open_rank_stale"] = rank_stale
+    # 时点股票池（PIT）：列表页标记，None/PIT 之前的记录前端显示「—」
+    out["pool_pit"] = pool_pit_from_snapshot(snap_obj)
     return out
 
 
@@ -3838,8 +3943,8 @@ def _f(v) -> float | None:
     return float(v) if v is not None else None
 
 
-def _serialize_snapshot(s: BacktestDailySnapshot) -> dict:
-    return {
+def _serialize_snapshot(s: BacktestDailySnapshot, include_positions: bool = False) -> dict:
+    d = {
         "snap_date": s.snap_date.isoformat() if s.snap_date else None,
         "total_value": _f(s.total_value),
         "cash": _f(s.cash),
@@ -3850,6 +3955,14 @@ def _serialize_snapshot(s: BacktestDailySnapshot) -> dict:
         "gate_state": s.gate_state,
         "gate_strength": s.gate_strength,
     }
+    if include_positions:
+        # 仅末期快照带持仓明细（供「同步持仓股到通达信自选」等期末用途）：
+        # 全量快照都带会让详情 payload 暴涨（数千条 × 持仓数）。
+        try:
+            d["positions"] = json.loads(s.positions_json) if s.positions_json else []
+        except (TypeError, ValueError):
+            d["positions"] = []
+    return d
 
 
 def _serialize_trade(t: BacktestTrade) -> dict:
@@ -4179,6 +4292,9 @@ def _compare_trade_summary(trades: list) -> dict:
     for t in trades:
         amt = float(t.amount or 0)
         code = t.stock_code
+        if t.trade_type == "SPLIT":
+            # 送转零成本批次：不产生买卖金额，不参与买卖笔数对账。
+            continue
         if t.trade_type == "BUY":
             buy_count += 1
             buy_amount += amt
@@ -4411,6 +4527,10 @@ def build_cost_capacity(
     """
     if not snaps and not trades:
         return None
+    # 送转（SPLIT）是零成本记账批次，不是真实成交：计入会让「成交笔数」比成交
+    # 审计（只算 BUY/SELL）多出送转笔数、覆盖率被误算成 8385/8400。
+    trades = [t for t in trades
+              if str(getattr(t, "trade_type", "") or "").upper() in ("BUY", "SELL")]
     params = params or {}
     eq_by_date = {}
     for s in snaps:
@@ -4500,6 +4620,7 @@ def build_cost_capacity(
 
     # ---- 容量 ----
     max_amount = 0.0
+    max_amount_pct = None   # 最大成交额那一笔自己的占比（与「占比峰值」常不是同一笔）
     max_pct = None
     pct_sum = 0.0
     pct_n = 0
@@ -4507,14 +4628,18 @@ def build_cost_capacity(
     large_count = 0
     for t in trades:
         amt = abs(float(t.amount or 0))
-        max_amount = max(max_amount, amt)
         trade_date = t.bar_time.date() if t.bar_time else None
         equity = eq_by_date.get(trade_date) if trade_date else None
         if equity is None:
             equity = avg_equity
-        if not equity or equity <= 0:
+        pct = (amt / equity) if equity and equity > 0 else None
+        if amt > max_amount:
+            max_amount = amt
+            max_amount_pct = pct
+        elif amt == max_amount and max_amount_pct is None:
+            max_amount_pct = pct
+        if pct is None:
             continue
-        pct = amt / equity
         pct_sum += pct
         pct_n += 1
         max_pct = pct if max_pct is None else max(max_pct, pct)
@@ -4565,6 +4690,9 @@ def build_cost_capacity(
             "trades_count": len(trades),
             "max_trade_amount": _r(max_amount),
             "max_trade_pct_equity": _r(max_pct, 4),
+            # 最大成交额那一笔的占比：与「占比峰值」通常不是同一笔（峰值多发生在
+            # 早期低净值阶段），单列避免把两个数读成同一笔。
+            "max_amount_trade_pct_equity": _r(max_amount_pct, 4),
             "avg_trade_pct_equity": _r(pct_sum / pct_n if pct_n else None, 4),
             "large_trade_threshold_pct": _COST_CAPACITY_LARGE_PCT,
             "large_trade_count": large_count,
@@ -4677,6 +4805,10 @@ def _rebuild_daily_holdings(snaps: list, trades: list) -> List[int]:
         day = snap.snap_date
         for t in by_day.get(day, []):
             qty = float(t.quantity or 0)
+            # 送转批次是「加股」而不是卖出，否则持仓数会被抹掉。
+            if t.trade_type == "SPLIT":
+                quantities[t.stock_code] = quantities.get(t.stock_code, 0.0) + qty
+                continue
             sign = 1.0 if t.trade_type == "BUY" else -1.0
             quantities[t.stock_code] = quantities.get(t.stock_code, 0.0) + sign * qty
             if abs(quantities[t.stock_code]) < 1e-8:
@@ -4804,13 +4936,21 @@ def build_capital_caliber(snaps: list, trades: list, params_snapshot) -> Optiona
 
     yearly = []
     years = sorted({s.snap_date.year for s in snaps})
+    initial_capital = float(params.get("initial_capital") or 0)
     for year in years:
         indices = [i for i, s in enumerate(snaps) if s.snap_date.year == year]
         if not indices:
             continue
         first, last = indices[0], indices[-1]
         prev = max(0, first - 1)
-        nav_window = nav[prev:last + 1]
+        # 首年若首快照就是全期第一个点，收益基数必须用初始本金：快照是「日末」，
+        # 用 nav[0] 起算会吞掉首日盈亏，与全期/累计收益（基准=初始本金）不一致。
+        if first == 0 and initial_capital > 0:
+            nav_base = initial_capital
+            nav_window = [initial_capital] + nav[0:last + 1]
+        else:
+            nav_base = nav[prev]
+            nav_window = nav[prev:last + 1]
         cap_active = seg_start is not None and last >= seg_start
         cap_prev = max(first - 1, seg_start) if cap_active else prev
         cap_window = capacity_nav[cap_prev:last + 1]
@@ -4823,7 +4963,7 @@ def build_capital_caliber(snaps: list, trades: list, params_snapshot) -> Optiona
         yearly.append({
             "year": year,
             "trading_days": len(indices),
-            "nav_return": (nav[last] / nav[prev] - 1) if nav[prev] > 0 else None,
+            "nav_return": (nav[last] / nav_base - 1) if nav_base > 0 else None,
             "capacity_return": cap_pnl / capacity if cap_pnl is not None else None,
             "nav_max_drawdown": _max_drawdown_of(nav_window),
             "capacity_max_drawdown": (
@@ -4850,8 +4990,8 @@ def build_capital_caliber(snaps: list, trades: list, params_snapshot) -> Optiona
         "capacity_note": _capacity_note(
             max_holdings, portfolio_max_holdings, per_order_cap, capacity,
             strategy_capacity, portfolio_bound, strategy_slots),
-        "annualization_days": 243,
-        "return_method": "arithmetic_mean_daily_pnl_over_capacity",
+        "annualization_days": 365.25,
+        "return_method": "total_pnl_over_fixed_capacity_annualized_by_calendar_span",
         "drawdown_method": "peak_to_trough_over_fixed_capacity",
         "seg_start": snaps[seg_start].snap_date.isoformat() if seg_start is not None else None,
         "capacity_active": seg_start is not None,
@@ -4884,6 +5024,7 @@ def _realized_contributions(trades: list, start: date, end: date) -> dict:
     lots: Dict[str, List[List[float]]] = {}
     by_stock: Dict[str, dict] = {}
     by_strategy: Dict[int, dict] = {}
+    total_sells = 0
 
     def bucket(table, key):
         return table.setdefault(key, {"realized_pnl": 0.0, "turnover": 0.0,
@@ -4911,6 +5052,12 @@ def _realized_contributions(trades: list, start: date, end: date) -> dict:
                     row["buy_count"] += 1
                     row["turnover"] += amount
             continue
+        if kind == "SPLIT":
+            # 送转零成本批次：单位成本 0，卖出时这部分收入全额计入已实现盈亏
+            # （与「成本按摊薄后均价、股数按调整后」一套口径一致）。
+            if qty > 0:
+                lots.setdefault(code, []).append([qty, 0.0])
+            continue
         if kind != "SELL" or qty <= 0:
             continue
         remaining = qty
@@ -4928,6 +5075,7 @@ def _realized_contributions(trades: list, start: date, end: date) -> dict:
             if lot[0] <= 1e-8:
                 code_lots.pop(0)
         if in_window:
+            total_sells += 1
             for table, key in ((by_stock, code), (by_strategy, strategy_id)):
                 row = bucket(table, key)
                 row["sell_count"] += 1
@@ -4942,7 +5090,8 @@ def _realized_contributions(trades: list, start: date, end: date) -> dict:
                                    key=lambda item: item[1]["realized_pnl"])
             if row["buy_count"] or row["sell_count"]
         ]
-    return {"by_stock": rows(by_stock)[:10], "by_strategy": rows(by_strategy)[:10]}
+    return {"by_stock": rows(by_stock)[:10], "by_strategy": rows(by_strategy)[:10],
+            "sell_count": total_sells}
 
 
 def build_drawdown_episodes(snaps: list, trades: list, limit: int = 5) -> list:
@@ -4995,8 +5144,8 @@ def build_drawdown_episodes(snaps: list, trades: list, limit: int = 5) -> list:
         peak_day, trough_day = snaps[p].snap_date, snaps[t].snap_date
         recovery_idx = c["recovery_index"]
         contrib = _realized_contributions(trades, peak_day, trough_day)
-        sell_count = sum(int(x.get("sell_count") or 0)
-                         for x in contrib["by_stock"])
+        # 用真实卖出笔数判定可解释性：by_stock 只保留前 10 名，求和会截断。
+        sell_count = int(contrib.get("sell_count") or 0)
         # 区间内几乎没有卖出成交时（2~3 天的急跌回撤），FIFO 已实现盈亏解释不了
         # 净值下跌，显式标注「不适用」而不是给出 −26 元的伪贡献。
         explainable = sell_count > 0
@@ -5431,7 +5580,15 @@ def get_record_detail(
         # P1-5 数据指纹（每票首根/最后一根/行数 + 区间 hash）：只读快照元数据，
         # 不参与计算；老记录缺该键 → None（前端隐藏对比视图），不改历史行。
         "data_fingerprint": (_snapshot_data or {}).get("data") or None,
-        "snapshots": [_serialize_snapshot(s) for s in snaps],
+        # 时点股票池（PIT）：报告/详情口径行需要（老记录缺键 → None=未记录）
+        "pool_timeline": (_snapshot_data or {}).get("pool_timeline") or None,
+        # 完整参数快照（离线报告「参数与口径」附录用，只读）
+        "params_snapshot": _snapshot_data or None,
+        # 仅末期快照带 positions（期末真实持仓，供通达信自选同步）
+        "snapshots": [
+            _serialize_snapshot(s, include_positions=(i == len(snaps) - 1))
+            for i, s in enumerate(snaps)
+        ],
         "trades": [_serialize_trade_with_name(t, strat_name_map) for t in trades],
         "evaluations": evals_dict,
         "strategy_evaluations": strategy_evaluations,
@@ -5743,6 +5900,7 @@ def build_signal_funnel(decisions: list, trades: list,
     # allocated 才能和全量 open_fills 相除。
     scope = ("all_open_bars" if allocation else "legacy_decisions_only")
     same_scope = scope == "all_open_bars"
+    fill_rate = (open_fills / allocated if allocated and same_scope else None)
     return {
         "version": "signal_funnel_v2",
         "scope": scope,
@@ -5753,8 +5911,10 @@ def build_signal_funnel(decisions: list, trades: list,
         "allocation_rate": (allocated / candidates if candidates else None),
         # 名额→成交：分子是「全部 OPEN 买入成交」，分母必须是「全部 OPEN 订单」；
         # 旧记录分母只含竞争 bar，会让该比率 >100%（#5 曾出现 2335/2330）。
-        "fill_rate": (open_fills / allocated
-                      if allocated and same_scope else None),
+        "fill_rate": fill_rate,
+        # 一个名额可因部分成交续跑/容量切片产生多笔成交，比率理论上可 >100%。
+        # 显式标注，避免被读成「分配多于名额」。
+        "fill_rate_over_one": bool(fill_rate is not None and fill_rate > 1.0000001),
         "fill_rate_scope_mismatch": bool(allocated and not same_scope),
         "blocked_by_gate": [
             {"gate": gate, "count": count}
@@ -6507,11 +6667,14 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
 
     # 时点股票池（J7，默认关）：关闭时 timeline=None、选股范围仍是当前成分，
     # 引擎侧 portfolio.pool_timeline 不注入 → 闸门第一行返回，行为逐字不变。
-    pit_enabled = bool(getattr(ps, "pool_pit_enabled", False))
+    # run 级显式覆盖优先（None=跟随组合），快照记来源便于对照。
+    pit_enabled = resolve_pool_pit_enabled(ps, req)
+    _pit_override = getattr(req, "pool_pit_enabled", None)
     pit_timeline = build_pool_timeline(db, ps, req.end_date) if pit_enabled else None
     pit_snapshot = {
         "version": POOL_TIMELINE_VERSION,
         "enabled": pit_enabled,
+        "source": "run_override" if _pit_override is not None else "portfolio",
         "digest": (pit_timeline.digest() if pit_enabled and len(pit_timeline) else None),
         "interval_count": len(pit_timeline) if pit_timeline is not None else 0,
     }
@@ -7184,7 +7347,7 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
                 getattr(ps, "delist_force_close_enabled", False))
             if exact_mode:
                 portfolio.corporate_action_mode = "backtest_raw"
-        pit_enabled = bool(getattr(ps, "pool_pit_enabled", False))
+        pit_enabled = resolve_pool_pit_enabled(ps, req)
         pit_timeline = build_pool_timeline(db, ps, end_date) if pit_enabled else None
         if pit_timeline is not None and len(pit_timeline):
             portfolio.pool_timeline = pit_timeline
