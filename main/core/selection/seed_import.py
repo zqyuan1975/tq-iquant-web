@@ -21,6 +21,20 @@ from core.selection.seed_export import IMPORT_ORDER, POOL_CODE_PREFIX
 
 logger = logging.getLogger(__name__)
 
+#: 种子里的池 id 取自导出源库（dev.db），与目标库无关；而迁移建库会预置一批同
+#: ``code`` 的指数池（id 从 1 起），带 id 直插必然 ``UNIQUE constraint failed:
+#: stock_pools.id`` 并整批回滚。因此导入时按 ``code`` 重建 id 映射，并同步改写
+#: 下列软引用列（无数据库级外键，靠代码约定指向 ``stock_pools.id``）。
+POOL_REF_COLUMNS = {
+    "stock_pool_stocks": "pool_id",
+    "stock_pool_memberships": "pool_id",
+    "selection_snapshots": "published_pool_id",
+}
+#: 这两张引用表的主键无人引用，重映射时交给目标库重新分配，避免与残留行主键冲突；
+#: ``selection_snapshots`` 的 id 被 ``selection_snapshot_stocks.snapshot_id`` 引用，必须保留。
+POOL_REF_REASSIGN_ID = ("stock_pool_stocks", "stock_pool_memberships")
+POOL_MAP_TABLE = "seed_pool_map"
+
 
 class SeedImportError(RuntimeError):
     pass
@@ -119,6 +133,46 @@ def _copy_coverage(db_path: Path, seed_gz: Path) -> bool:
     return True
 
 
+def _import_stock_pools_with_map(con: sqlite3.Connection, seed_tables: set) -> None:
+    """按 ``code`` 重建种子池 id → 目标库 id 的映射，并先导入 stock_pools。
+
+    目标库由迁移建库时可能已存在同 ``code`` 的指数池（id 与源库不同）。这里以种子
+    为准：先清掉目标库同 code 的池及其引用行，再插入种子池（不写 id，由目标库分配），
+    最后按 code 回填映射表 ``temp.seed_pool_map``。
+    """
+    con.execute(f"DROP TABLE IF EXISTS temp.{POOL_MAP_TABLE}")
+    con.execute(
+        f"CREATE TEMP TABLE {POOL_MAP_TABLE} "
+        "(seed_id INTEGER PRIMARY KEY, target_id INTEGER NOT NULL)")
+    # 目标库已有的同 code 池：种子版本为准，先删依赖行（外键已关，不会级联）
+    for table, column in POOL_REF_COLUMNS.items():
+        if table not in seed_tables:
+            continue
+        con.execute(
+            f'DELETE FROM main."{table}" WHERE "{column}" IN ('
+            f'SELECT m.id FROM main."stock_pools" m '
+            f'JOIN seed."stock_pools" s ON s.code = m.code)')
+    con.execute(
+        'DELETE FROM main."stock_pools" WHERE code IN (SELECT code FROM seed."stock_pools")')
+    target_cols = _columns(con, "stock_pools")
+    cols = [c for c in _columns(con, "stock_pools", "seed")
+            if c != "id" and c in target_cols]
+    if not cols:
+        raise SeedImportError("种子表 stock_pools 与目标库无共同列")
+    col_sql = ", ".join(f'"{c}"' for c in cols)
+    con.execute(
+        f'INSERT INTO main."stock_pools" ({col_sql}) '
+        f'SELECT {col_sql} FROM seed."stock_pools"')
+    con.execute(
+        f'INSERT INTO temp.{POOL_MAP_TABLE} (seed_id, target_id) '
+        f'SELECT s.id, m.id FROM seed."stock_pools" s '
+        f'JOIN main."stock_pools" m ON m.code = s.code')
+    mapped = con.execute(f"SELECT COUNT(*) FROM temp.{POOL_MAP_TABLE}").fetchone()[0]
+    expected = con.execute('SELECT COUNT(*) FROM seed."stock_pools"').fetchone()[0]
+    if mapped != expected:
+        raise SeedImportError(f"股票池 id 映射不完整：{mapped} / {expected}（code 冲突）")
+
+
 def import_seed(db_path: Path, seed_gz: Path) -> Dict[str, object]:
     """把种子导入目标库；单事务，失败回滚。返回导入行数/耗时。"""
     db_path = Path(db_path)
@@ -172,18 +226,35 @@ def import_seed(db_path: Path, seed_gz: Path) -> Dict[str, object]:
             for ddl in index_ddl:
                 con.execute(f"DROP INDEX IF EXISTS {_index_name(ddl)}")
             imported: Dict[str, int] = {}
+            if "stock_pools" in seed_tables:
+                # 池 id 与目标库无关：先按 code 建映射并导入池表（见函数说明）
+                _import_stock_pools_with_map(con, seed_tables)
+                imported["stock_pools"] = _count(con, "stock_pools")
             for table in IMPORT_ORDER:
-                if table not in seed_tables:
+                if table not in seed_tables or table == "stock_pools":
                     continue
                 cols = _columns(con, table, "seed")
                 target = _columns(con, table)
                 common = [c for c in cols if c in target]
                 if not common:
                     raise SeedImportError(f"种子表 {table} 与目标库无共同列")
-                col_sql = ", ".join(f'"{c}"' for c in common)
-                con.execute(
-                    f'INSERT INTO main."{table}" ({col_sql}) '
-                    f'SELECT {col_sql} FROM seed."{table}"')
+                ref_col = POOL_REF_COLUMNS.get(table)
+                if ref_col and ref_col in common and "stock_pools" in seed_tables:
+                    # 引用池的列按映射改写；主键按需交给目标库分配
+                    others = [c for c in common
+                              if c != ref_col and not (c == "id" and table in POOL_REF_REASSIGN_ID)]
+                    ins_cols = ", ".join(f'"{c}"' for c in [ref_col] + others)
+                    sel_cols = ", ".join(f't."{c}"' for c in others)
+                    con.execute(
+                        f'INSERT INTO main."{table}" ({ins_cols}) '
+                        f'SELECT m.target_id{", " + sel_cols if sel_cols else ""} '
+                        f'FROM seed."{table}" t '
+                        f'JOIN temp.{POOL_MAP_TABLE} m ON m.seed_id = t."{ref_col}"')
+                else:
+                    col_sql = ", ".join(f'"{c}"' for c in common)
+                    con.execute(
+                        f'INSERT INTO main."{table}" ({col_sql}) '
+                        f'SELECT {col_sql} FROM seed."{table}"')
                 imported[table] = _count(con, table)
             for ddl in index_ddl:
                 con.execute(ddl)

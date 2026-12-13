@@ -167,6 +167,44 @@ def test_import_into_empty_db(tmp_path: Path):
     con.close()
 
 
+def test_import_remaps_pool_ids_by_code(tmp_path: Path):
+    """目标库自带同 code 不同 id 的池（迁移预置指数池）时，按 code 重映射而非主键冲突。"""
+    src = tmp_path / "src.db"
+    _seed_source(src)
+    seed = tmp_path / "seed.sqlite3.gz"
+    export_seed(src, seed)
+
+    dst = tmp_path / "dst.db"
+    con = _make_db(dst)
+    # 模拟新库由迁移预置的池：code 与种子相同，id 却占用 1（种子源库里是 5）
+    con.execute("insert into stock_pools values(1,'成长选股序列','SEL_GROWTH')")
+    con.execute("insert into stock_pool_stocks values(1,1,'000001.SZ')")
+    con.commit()
+    con.close()
+
+    result = import_seed(dst, seed)
+    assert result["status"] == "imported"
+
+    con = sqlite3.connect(str(dst))
+    try:
+        assert con.execute(
+            "select count(*) from stock_pools where code='SEL_GROWTH'").fetchone()[0] == 1
+        stocks = con.execute(
+            "select p.code, s.stock_code from stock_pool_stocks s "
+            "join stock_pools p on p.id = s.pool_id").fetchall()
+        assert stocks == [("SEL_GROWTH", "000001.SZ")]
+        members = con.execute(
+            "select p.code, m.stock_code, m.source from stock_pool_memberships m "
+            "join stock_pools p on p.id = m.pool_id").fetchall()
+        assert members == [("SEL_GROWTH", "000001.SZ", "sync")]
+        # 无孤儿引用：所有依赖行的 pool_id 都能在 stock_pools 命中
+        assert con.execute(
+            "select count(*) from stock_pool_stocks where pool_id not in "
+            "(select id from stock_pools)").fetchone()[0] == 0
+    finally:
+        con.close()
+
+
 def test_skip_when_data_exists(tmp_path: Path):
     src = tmp_path / "src.db"
     _seed_source(src)
