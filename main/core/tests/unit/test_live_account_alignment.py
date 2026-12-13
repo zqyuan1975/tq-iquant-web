@@ -1309,7 +1309,7 @@ def _mk_engine_full(disp, factory, port, **kw):
         account_snapshot_interval=0.0, **kw)
 
 
-def test_defer_persists_row_and_recover_restores_queue():
+def test_defer_persists_row_and_recover_restores_queue(monkeypatch):
     """B-1 defer 落库（status=deferred）；recover 重建队列并**保留**行（行 id 挂单）。"""
     from core.engine.event import OrderEvent
     from tq_iquant_shared.constants import SignalType
@@ -1317,8 +1317,12 @@ def test_defer_persists_row_and_recover_restores_queue():
     port, _ = _portfolio_single()
     disp = _AcctDispatcher()
     engine = _mk_engine_full(disp, factory, port)
-    from core.engine.live.timing import now_shanghai as _now
-    bt = datetime.combine(_now().date(), datetime.min.time())
+    # 固定「现在」与信号日（2026-11-20 周五）：recover 用 now_shanghai() 判陈旧，
+    # 用真实时钟跑会在周末/节假日变成「非交易日 BLOCKED」或「跨多日陈旧丢弃」
+    fixed_now = datetime(2026, 11, 20, 9, 0)
+    monkeypatch.setattr("core.engine.live_engine.now_shanghai", lambda: fixed_now)
+    bt = datetime(2026, 11, 20, 0, 0)
+    engine.ctx.clock = lambda: fixed_now
     order = OrderEvent(
         strategy_id=1, portfolio_id=1, stock_code="600888.SH",
         trade_type=TradeType.SELL, signal_type=SignalType.STOP_LOSS,
@@ -1343,6 +1347,7 @@ def test_defer_persists_row_and_recover_restores_queue():
     # 重启：新引擎 recover → 队列重建；行保留（不再转移删除），行 id 挂单
     port2, _ = _portfolio_single()
     engine2 = _mk_engine_full(disp, factory, port2)
+    engine2.ctx.clock = lambda: fixed_now
     db2 = factory()
     engine2.recover(db2)
     db2.close()
@@ -1359,7 +1364,8 @@ def test_defer_persists_row_and_recover_restores_queue():
     # 放行：内存单带行 id，bar_time 更新为放行 bar（提交后删旧行建 submitted 的
     # 完整路径由 test_handle_bar_deferred_daily_signal_released_next_day 覆盖）
     bar = SimpleNamespace(
-        bar_time=datetime.combine(bt.date() + timedelta(days=1), time(9, 31)),
+        # 下一交易日（11-20 周五 → 11-23 周一）
+        bar_time=datetime.combine(bt.date() + timedelta(days=3), time(9, 31)),
     )
     released = engine2._release_signal_bar_deferred(engine2.ctx.portfolios[0], bar)
     assert len(released) == 1
