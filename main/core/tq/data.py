@@ -4,9 +4,32 @@ import logging
 import pandas as pd
 import polars as pl
 from typing import Any, Dict, List, Callable, Optional
-from .utils import get_tdx_lock, get_tq, P2, current_priority, gate_config, parse_priority
+from .utils import (
+    get_tdx_lock, get_tq, P2, current_priority, gate_config, parse_priority,
+    TDXConnectionError, TDXLockTimeout,
+)
 
 logger = logging.getLogger(__name__)
+
+
+def _is_connection_error(exc: BaseException) -> bool:
+    """识别「通达信通道不可用/未就绪」类错误（含 SDK 裸异常的文本特征）。
+
+    tqcenter SDK 在通达信未启动/重启窗口里抛的是裸 ``Exception('初始化错误：
+    请确认是否打开通达信客户端')``，不是平台的 ``TDXConnectionError``。这类错误
+    必须与「个别坏数据的非法日期」区分：后者可逐股兜底跳过，前者逐股重试只会
+    空转数百秒且最终空表，被上层误判「请检查日期区间与股票池成分」。
+
+    2026-12-13 实证：通达信重启窗口 500 只逐只报「初始化错误」，耗时数百秒后
+    空表 → 回测 failed 文案把用户误导去查股票池/日期。
+    """
+    if isinstance(exc, (TDXConnectionError, TDXLockTimeout)):
+        return True
+    text = str(exc)
+    return any(kw in text for kw in (
+        "初始化错误", "请确认是否打开通达信客户端", "请确认通达信已启动",
+        "通达信已关闭", "未启动通达信", "tqcenter", "连接通达信失败",
+    ))
 
 _FIELDS = ["Open", "High", "Low", "Close", "Volume", "Amount"]
 
@@ -557,6 +580,16 @@ class TQData:
                     fill_data=True,
                 )
             except Exception as e:
+                # 连接/初始化失败必须原样上抛：逐股兜底对通道故障无意义，只会
+                # 让 500 只逐只 sleep 重试空转数百秒，最终空表被上层误译成
+                # 「请检查股票池/日期」。只有个别坏数据（非法日期等）才逐股兜底。
+                if _is_connection_error(e):
+                    if isinstance(e, TDXConnectionError):
+                        raise
+                    raise TDXConnectionError(
+                        f"通达信行情通道不可用（{e}）。请确认通达信已启动并登录"
+                        f"行情后重试；这不是股票池或日期问题。"
+                    ) from e
                 logger.warning(
                     "get_market_data 批量拉取失败(period=%s)，逐股兜底：%s", period, e)
                 df = self._fetch_per_stock(
@@ -586,6 +619,14 @@ class TQData:
                     fill_data=True,
                 )
             except Exception as e:
+                # 通道中途故障（如通达信重启）：不能逐只吞掉继续空转，立即上抛。
+                if _is_connection_error(e):
+                    if isinstance(e, TDXConnectionError):
+                        raise
+                    raise TDXConnectionError(
+                        f"通达信行情通道不可用（{e}）。请确认通达信已启动并登录"
+                        f"行情后重试；这不是股票池或日期问题。"
+                    ) from e
                 self.skipped_stocks.append(code)
                 logger.warning("跳过行情异常股票 %s(period=%s)：%s", code, period, e)
                 continue

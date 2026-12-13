@@ -111,6 +111,19 @@ logger = logging.getLogger(__name__)
 logger = logging.getLogger(__name__)
 
 
+def tdx_connection_failed_message(exc: BaseException) -> str:
+    """通达信通道故障的回测失败文案：明确指向通道，不误导用户查股票池/日期。
+
+    2026-12-13 实证：通达信重启窗口取数失败被误译成「未取到任何行情数据，
+    请检查日期区间与股票池成分」，用户被引导去核对正确的股票池和日期。
+    """
+    detail = str(exc) or exc.__class__.__name__
+    return (
+        f"通达信行情通道不可用/正在重启，本次回测未能取数（{detail}）。"
+        f"这不是股票池或日期区间问题：请确认通达信已启动并登录行情后重试。"
+    )
+
+
 # ---------------------------------------------------------------------------
 # 数据获取层 — TQ 对接
 # 拆为「TQ 调用（依赖通达信进程，不可单测）」+「纯转换（可单测）」两层。
@@ -7123,6 +7136,15 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         )
         rec.completed_at = datetime.now(timezone.utc).replace(tzinfo=None)  # naive UTC，与原 utcnow() 语义一致（Python 3.13 已弃用 utcnow）
         db.commit()
+    except TDXConnectionError as e:
+        # 通道故障单独文案：明确告诉用户是通达信通道问题，不是股票池/日期。
+        db.rollback()
+        rec = db.get(BacktestRecord, record_id)
+        if rec is not None:
+            rec.status = "failed"
+            rec.error_message = tdx_connection_failed_message(e)
+            db.commit()
+        raise
     except Exception as e:
         # 异常时把 record 标 failed 并落库。session 可能因异常处于脏状态，
         # 先 rollback 再改字段重提交，确保状态写进去（否则前端会看到永久 running）。
@@ -7707,6 +7729,21 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
             ],
             "aggregate": aggregate,
         }
+    except TDXConnectionError as exc:
+        # 通道故障单独文案：组与所有成员记录都点明是通达信通道问题。
+        db.rollback()
+        msg = tdx_connection_failed_message(exc)
+        g = db.get(BacktestRunGroup, group_id)
+        if g is not None:
+            g.status = "failed"
+            g.error_message = msg
+        for rid in records.values():
+            rec = db.get(BacktestRecord, rid)
+            if rec is not None and rec.status == "running":
+                rec.status = "failed"
+                rec.error_message = msg
+        db.commit()
+        raise
     except Exception as exc:
         db.rollback()
         g = db.get(BacktestRunGroup, group_id)

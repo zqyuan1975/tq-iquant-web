@@ -37,6 +37,7 @@ from core.models import (
 )
 from core.models.selection import SelectionScheme, SelectionPoolInterval
 from core.services import backtest_service as svc
+from core.tq.utils import TDXConnectionError, TDXLockTimeout
 
 
 @pytest.fixture
@@ -425,6 +426,40 @@ def test_run_backtest_exception_marks_failed_and_reraises(db_session, monkeypatc
     assert rec is not None
     assert rec.status == "failed"
     assert "polars panic" in (rec.error_message or "")
+
+
+@pytest.mark.parametrize("exc,expect_kw", [
+    (TDXConnectionError("连接通达信失败，请确认通达信已启动并登录"),
+     "通达信"),
+    (TDXLockTimeout("等待 TQ 通道超时"), "通道"),
+])
+def test_run_backtest_tdx_connection_failed_message(db_session, monkeypatch,
+                                                     exc, expect_kw):
+    """通道类异常 → failed 文案点明「通达信通道不可用/正在重启，非股票池或日期问题」。
+
+    2026-12-13 实证：通达信重启窗口取数失败被误译成「未取到任何行情数据，
+    请检查日期区间与股票池成分」，把用户误导去查股票池。这里要求文案明确指向通道。
+    """
+    ps, _ = _seed(db_session)
+
+    def _boom(ps, start, end, db=None, dividend_mode="front", **kw):
+        raise exc
+
+    monkeypatch.setattr(svc, "build_klines", _boom)
+    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front": {})
+
+    with pytest.raises(type(exc)):
+        svc.run_backtest(db_session, ps, _req(name="conn_err"))
+
+    rec = db_session.query(BacktestRecord).order_by(
+        BacktestRecord.id.desc()).first()
+    assert rec is not None
+    assert rec.status == "failed"
+    msg = rec.error_message or ""
+    assert expect_kw in msg
+    # 关键：不能再把通道故障误译成让用户去查股票池/日期
+    assert "请检查日期区间与股票池成分" not in msg
+    assert "非股票池" in msg or "非日期" in msg or "不是股票池" in msg
 
 
 # ---------------------------------------------------------------------------

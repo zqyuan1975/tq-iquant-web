@@ -14,6 +14,7 @@ import pytest
 
 from core.tq.data import TQData
 import core.tq.data as tq_data
+from core.tq.utils import TDXConnectionError, TDXLockTimeout
 
 
 class FakeTq:
@@ -255,6 +256,47 @@ def test_get_history_raw_all_bad_returns_empty_period(monkeypatch):
 
     assert res == {}
     assert set(td.skipped_stocks) == {"920000.BJ", "920001.BJ"}
+
+
+# ---------------------------------------------------------------------------
+# 连接类错误必须原样上抛，不能退化成逐股兜底（否则 500 只逐只 sleep 空转、
+# 最终空表被上层误判「请检查股票池/日期」）——2026-12-13 通达信重启实证。
+# ---------------------------------------------------------------------------
+class _ConnErrTq:
+    """get_market_data 抛连接类异常的假 tq（批量/逐股都抛）。"""
+
+    def __init__(self, exc):
+        self._exc = exc
+        self.batch_calls = 0
+        self.single_calls = 0
+
+    def get_market_data(self, **kw):
+        stocks = kw.get("stock_list") or []
+        if len(stocks) > 1:
+            self.batch_calls += 1
+        else:
+            self.single_calls += 1
+        raise self._exc
+
+
+@pytest.mark.parametrize("exc", [
+    TDXConnectionError("连接通达信失败，请确认通达信已启动并登录"),
+    TDXLockTimeout("等待 TQ 通道超时"),
+    RuntimeError("初始化错误：请确认是否打开通达信客户端"),
+])
+def test_get_history_raw_connection_error_raises_not_fallback(monkeypatch, exc):
+    """连接/初始化失败 → 原样（或转 TDXConnectionError）上抛，绝不逐股兜底空转。"""
+    fake = _ConnErrTq(exc)
+    monkeypatch.setattr(tq_data, "get_tq", lambda: fake)
+
+    td = TQData()
+    with pytest.raises(TDXConnectionError):
+        td.get_history_raw(["000001.SZ", "600519.SH"], ["1d"],
+                           start="20260101", end="20261010", count=-1)
+
+    # 关键：批量一旦判定为连接错误，不再逐股重试（否则 500 只逐只失败空转数百秒）
+    assert fake.batch_calls == 1
+    assert fake.single_calls == 0
 
 
 # ---------------------------------------------------------------------------
