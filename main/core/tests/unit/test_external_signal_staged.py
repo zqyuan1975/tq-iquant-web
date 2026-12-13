@@ -350,13 +350,19 @@ def test_service_preview_and_import_guards(tmp_path):
         db.close()
 
 
-def test_board_service_exposes_rows_and_reasons(tmp_path):
+def test_board_service_exposes_rows_and_reasons(tmp_path, monkeypatch):
+    # 固定到交易日 2026-11-20（周五）09:50：真实日期落在周末/节假日时，
+    # 注入闸门会判「非交易日」直接 gate_blocked；看板又按 now_shanghai()
+    # 取「今日」过滤台账——两处都要固定，才能消除环境依赖。
+    fixed_now = datetime(2026, 11, 20, 9, 50)
+    monkeypatch.setattr("core.engine.live_engine.now_shanghai", lambda: fixed_now)
+    monkeypatch.setattr("core.services.live_service.now_shanghai", lambda: fixed_now)
     factory, _ = _db_factory()
     port, _ = _portfolio(pool={"600000.SH"})
-    today = datetime.now().replace(hour=9, minute=50, second=0, microsecond=0)
-    eng, path = _engine(tmp_path, factory, port, now=today)
+    eng, path = _engine(tmp_path, factory, port, now=fixed_now)
+    eng.ctx.clock = lambda: fixed_now
     _append(path, _row("600000", "浦发银行",
-                       today.strftime("%Y-%m-%d %H:%M"), "9.30"))
+                       fixed_now.strftime("%Y-%m-%d %H:%M"), "9.30"))
     eng._tick_external_signals()
     db = factory()
     try:
