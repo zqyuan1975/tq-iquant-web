@@ -1197,6 +1197,13 @@ onMounted(loadPortfolios)
                 dividend_reinvest_enabled、suspension_dispose_days、delist_force_close_enabled、pool_pit_enabled
                 均默认 0；关闭＝不应用公司行为、不处置长期停牌/退市（退市只记 notice）、按静态股票池判定。
                 改后<b>需重启实盘会话</b>（回测按次生效）。</p>
+              <p class="guide-step"><b>PIT 默认策略</b>：挂指数成分池（19 个指数池，含国证系列）的组合在<b>新建或换池时
+                自动开启</b>；挂选股版本池时<b>挂接即开</b>；你显式关闭后不会被再次自动打开。</p>
+              <p class="guide-step"><b>pool_pit_enabled 开启后</b>：按成分调整表（stock_pool_memberships）的区间
+                判当日成分；当日不在池只禁开仓/加仓，<b>已持仓被调出只留痕、不强制卖出</b>（卖出与风控照旧，
+                决策事件记 pool_exit_holding）。该指数未导入成分表时按当前成分 fail-open，此时不能当 PIT 结果用。
+                回测发起时可用「时点股票池」三档临时覆盖（默认跟随组合 / 开 / 关），覆盖值写入
+                params_snapshot.pool_timeline 并在详情页与导出报告标注。</p>
               <p class="guide-note">· 资金池模式（capital_pool_mode=off、capital_pool_rebalance_enabled=0）
                 属于会话级开关，见实盘页「配置指南」；组合级不重复配置。</p>
             </div>

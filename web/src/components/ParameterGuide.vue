@@ -9,6 +9,11 @@
       <code>dev-before-bt-clean-20261122-153738.db</code>（删除前 56 条完整）；文中收益/回撤结论
       以数字为准，不依赖记录实体。
     </p>
+    <p class="param-guide-intro">
+      口径提醒：容量模型、流动性口径、滑点口径、名额分配、时点股票池（PIT）五项决定结果能否横向比较。
+      发起回测时这五项都是 run 级覆盖、不影响组合与实盘；详情页口径标签与导出报告会记录实际取值，
+      标「口径待更新」的旧记录需用新口径重跑后才可比。
+    </p>
     <details v-for="grp in GROUPS" :key="grp.key" class="param-guide-group">
       <summary>
         <span class="param-guide-group-title">{{ grp.title }}</span>
@@ -202,6 +207,53 @@ const GROUPS: GuideGroup[] = [
         why: '与单笔 100 万、单仓 20% 对齐（500 万 × 20% = 100 万），避免复利后单仓超过实盘可成交量。',
         avoid: '放开上限后单仓随净值放大，单笔上限要按 ADV 重推；实盘会话启动时只读一次，改完需重启会话才生效。',
         inherit: '双端继承；max_single_position_pct / min_cash_reserve_pct 仅实盘、回测不读。',
+      },
+    ],
+  },
+  {
+    key: 'caliber',
+    title: '回测口径（run 级）',
+    hint: '时点股票池 / 流动性口径 / 滑点口径 / 限价成交 / 名额分配',
+    items: [
+      {
+        key: 'pool_pit_enabled',
+        name: '时点股票池（PIT）',
+        value: '长期回测建议开；做新旧对照时只改这一项。',
+        why: '按成分调整表区间判当日成分，避免用今天的成分回看历史（成分调整带来的前视偏差）。开关、段数、digest 会写进 params_snapshot.pool_timeline，详情页与报告都能追溯。',
+        avoid: '该指数尚未导入成分调整表时会 fail-open 按当前成分回测（快照标来源）；此时不要把它当 PIT 结果。已持仓被调出只留痕、不强制卖出，卖出仍走风控。',
+        inherit: 'run 级覆盖，不落库；默认跟随组合的 pool_pit_enabled。',
+      },
+      {
+        key: 'liquidity_caliber',
+        name: '流动性口径',
+        value: '要贴近实盘时显式选 prev5d_avg；否则保持默认 same_day_bar。',
+        why: '实盘成交量分母按前 5 个有效交易日均量；same_day_bar 用成交当根 bar 全天量，日线场景分母偏大、可成交量偏宽松，方向偏乐观。',
+        avoid: '同一记录内部不要中途切换；新旧口径的结果不可混比，需整段重跑。',
+        inherit: '组合级可保存默认，回测弹窗 run 级覆盖；口径写入快照。',
+      },
+      {
+        key: 'slippage_caliber',
+        name: '滑点分母口径',
+        value: '与流动性口径保持一致（同选 prev5d_avg 或同留默认）。',
+        why: '只影响自适应滑点的冲击参与率分母，不改成交量闸门；当日 bar 量作分母会把冲击算低。',
+        avoid: '只改其中一个会造成「闸门用新口径、滑点用旧口径」的混合结果，解释成本很高。',
+        inherit: 'run 级覆盖；口径写入快照，新旧不可混比。',
+      },
+      {
+        key: 'limit_fill_enabled',
+        name: '限价成交模型',
+        value: '默认关；需要更保守的成交假设时再开。',
+        why: '开启后仅当下一根 bar 的 low（买）/high（卖）穿越委托价才成交，否则顺延并记 limit_not_filled，更接近实盘挂限价的真实成交率。',
+        avoid: '开启后与历史记录（开盘直接成交）不可直接比较；短线高频策略会因顺延产生较大差异。',
+        inherit: 'run 级，仅本次回测生效。',
+      },
+      {
+        key: 'open_rank_mode',
+        name: '名额分配口径',
+        value: '保持「代码升序（原口径）」，除非专门做排序消融。',
+        why: '同一根 bar 多个信号争抢名额时的排序依据，会改变谁先成交；原口径与既有记录可比。',
+        avoid: '切换后成交明细与净值都会变，不能与代码升序结果混比。',
+        inherit: 'run 级覆盖，不改组合配置；详情页与报告标注实际口径。',
       },
     ],
   },

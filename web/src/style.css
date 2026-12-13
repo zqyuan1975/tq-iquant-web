@@ -281,6 +281,24 @@ tbody tr:last-child td{border-bottom:none}
 .modal-dense .modal-actions{margin-top:10px;padding-top:10px}
 .modal-dense--3col .field-grid{grid-template-columns:repeat(3,minmax(0,1fr))}
 .modal-dense--3col .field-span-2{grid-column:span 2}
+/* 发起回测弹窗（紧凑双列）：保留原两列网格与行距，只做对齐修正——
+   控件撑满所在列（此前 select 宽度随内容，右缘参差），说明文字落到控件下方并与控件左缘对齐。 */
+.bt-form .field-grid{grid-template-columns:repeat(2,minmax(0,1fr));column-gap:20px;row-gap:8px;align-items:start}
+.bt-form .field-row{display:flex;flex-wrap:wrap;align-items:flex-start;gap:6px;margin-bottom:0}
+.bt-form .field-label{flex:0 0 96px;min-width:96px;padding-top:5px;line-height:1.3}
+.bt-form .field-row > select,
+.bt-form .field-row > input:not([type="checkbox"]),
+.bt-form .field-row > .field-control{flex:1 1 120px;min-width:0}
+.bt-form .field-row > .field-control{display:flex;flex-direction:column;gap:2px}
+.bt-form .field-control > select,
+.bt-form .field-control > input{width:100%}
+.bt-form .field-row > .field-suffix,
+.bt-form .field-row > .field-hint,
+.bt-form .field-row > .form-hint{order:3;flex:1 1 100%;margin-left:102px;margin-top:0;
+  font-size:11px;line-height:1.3;color:var(--ink-faint)}
+.bt-form .field-row:has(> .field-label:empty) > .field-hint,
+.bt-form .field-row:has(> .field-label:empty) > .form-hint{margin-left:0}
+.bt-form .switch-row{display:flex;align-items:flex-start;gap:6px;flex:1 1 auto}
 /* 单列表单弹窗（新建/编辑实盘等）：直接子级标签与控件的间距 */
 .modal-dense .modal-body > label{margin-top:8px;margin-bottom:3px}
 .modal-dense .modal-body > input,.modal-dense .modal-body > select{margin-bottom:8px}

@@ -3348,6 +3348,41 @@ describe('Backtest.vue — 详情页同步自选（1.3.1）', () => {
     expect(tag.text()).toContain('时点股票池 开（12 段）')
   })
 
+  it('PIT 开但无历史成分区间时标注「等同旧口径」', async () => {
+    ;(getBacktestDetail as any).mockResolvedValueOnce({
+      ...mockDetail,
+      pool_timeline: {
+        version: 'pool_timeline_v1', enabled: true, digest: null,
+        interval_count: 0, source: 'run_override', coverage_from: null,
+      },
+    })
+    const w = mount(Backtest)
+    await flushPromises()
+    await w.findAll('button').find(b => b.text().includes('查看'))!.trigger('click')
+    await flushPromises()
+
+    const tag = w.find('[data-test="pool-pit-tag"]')
+    expect(tag.text()).toContain('无历史成分，等同旧口径')
+    expect(tag.classes()).toContain('caliber-old')
+  })
+
+  it('PIT 仅纳入日口径时在标签上标注', async () => {
+    ;(getBacktestDetail as any).mockResolvedValueOnce({
+      ...mockDetail,
+      pool_timeline: {
+        version: 'pool_timeline_v1', enabled: true, digest: 'abcdef12',
+        interval_count: 332, source: 'portfolio', quality: 'in_date_only',
+        coverage_from: null,
+      },
+    })
+    const w = mount(Backtest)
+    await flushPromises()
+    await w.findAll('button').find(b => b.text().includes('查看'))!.trigger('click')
+    await flushPromises()
+
+    expect(w.find('[data-test="pool-pit-tag"]').text()).toContain('仅纳入日')
+  })
+
   it('列表显示 PIT 标记（开/关/未记录三态）', async () => {
     ;(getBacktestRecords as any).mockResolvedValue([
       { ...mockRecords[0], id: 9001, pool_pit: { enabled: true, interval_count: 12, source: 'run_override' } },
@@ -3362,6 +3397,29 @@ describe('Backtest.vue — 详情页同步自选（1.3.1）', () => {
     expect(rowOf(9001).text()).toContain('PIT 开')
     expect(rowOf(9002).text()).toContain('PIT 关')
     expect(rowOf(9003).text()).toContain('—')
+  })
+
+  it('PDF 接口返回 JSON 错误体时提示原因，不把错误体当 PDF 下载', async () => {
+    const fetchMock = vi.fn().mockResolvedValue({
+      ok: true,
+      status: 200,
+      headers: { get: () => 'application/json' },
+      json: async () => ({ code: 503, message: '未找到 Microsoft Edge / Google Chrome' }),
+    })
+    vi.stubGlobal('fetch', fetchMock)
+    const alertFn = vi.fn()
+    vi.stubGlobal('alert', alertFn)
+    ;(getBacktestDetail as any).mockResolvedValueOnce({ ...mockDetail })
+    const w = mount(Backtest)
+    await flushPromises()
+    await w.findAll('button').find(b => b.text().includes('查看'))!.trigger('click')
+    await flushPromises()
+
+    await w.findAll('button').find(b => b.text().includes('导出 PDF'))!.trigger('click')
+    await flushPromises()
+
+    expect(alertFn).toHaveBeenCalledWith('未找到 Microsoft Edge / Google Chrome')
+    vi.unstubAllGlobals()
   })
 
   it('回测未完成 → 导出入口禁用并提示（不生成空壳报告）', async () => {

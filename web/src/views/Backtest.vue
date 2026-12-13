@@ -277,6 +277,22 @@ const caliberOldDims = computed<string[]>(() => {
   return dims
 })
 
+// 时点股票池标签：开了但没历史区间 = 引擎全程 fail-open，结果等同旧口径；
+// 覆盖起点晚于回测开始日 = 起点到覆盖日之间同样回落当前成分，必须显式提示。
+const pitTimelineText = computed<string>(() => {
+  const pit = detail.value?.pool_timeline
+  if (!pit) return '未记录'
+  if (!pit.enabled) return '关'
+  const n = pit.interval_count || 0
+  if (!n) return '开（无历史成分，等同旧口径）'
+  const start = detail.value?.record?.start_date
+  const cov = pit.coverage_from
+  // 国证等池只有「纳入日」没有「调出日」：历史段会包含已调出的老成分，偏宽松
+  const q = pit.quality === 'in_date_only' ? '，仅纳入日' : ''
+  if (cov && start && cov > start) return `开（${n} 段${q}，覆盖自 ${cov}）`
+  return `开（${n} 段${q}）`
+})
+
 // ===== 门控释放/召回时间轴（0021 D4，只读）=====
 const gateRelease = computed<GateReleaseResult | null>(
   () => detail.value?.gate_release ?? null,
@@ -2490,7 +2506,10 @@ async function downloadPdf() {
   pdfBusy.value = true
   try {
     const res = await fetch(`/api/backtest/records/${id}/export/pdf`)
-    if (!res.ok) {
+    // 后端失败时可能返回 JSON 错误体：必须校验 content-type，否则会把
+    // 196 字节的 {"code":503,...} 当成 PDF 下载（打开即报文件损坏）。
+    const contentType = res.headers.get('content-type') || ''
+    if (!res.ok || !contentType.includes('application/pdf')) {
       let msg = `导出失败（HTTP ${res.status}）`
       try {
         const j = await res.json()
@@ -5545,7 +5564,7 @@ watch(theme, () => {
 
     <!-- 发起回测 Modal -->
     <div v-if="showForm" class="modal-overlay modal-lg modal-dense" @click.self="showForm = false">
-      <div class="modal-content">
+      <div class="modal-content bt-form">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
           <h3 style="margin:0">发起回测</h3>
           <button class="btn btn-sm" @click="showBacktestGuide = true" data-field="backtest-guide-toggle">📖 配置指南</button>
@@ -5734,7 +5753,7 @@ watch(theme, () => {
                 <input type="number" step="10000" min="1000" v-model="form.equity_cap" placeholder="用组合默认" data-field="equity_cap" />
                 <span class="field-suffix">元（留空=用组合默认）</span>
               </div>
-              <div class="field-row field-span-2">
+              <div class="field-row">
                 <span class="field-label">单笔上限</span>
                 <input type="number" step="10000" min="0" v-model="form.max_order_amount" placeholder="跟随组合" data-field="max_order_amount" />
                 <span class="field-suffix">元（仅本次回测生效，不改组合与实盘；留空=跟随组合，0=本次不限额）</span>
@@ -6169,6 +6188,17 @@ watch(theme, () => {
                 当日数据超过 TTL 会刷新。</p>
               <p class="guide-step"><b>风控规则</b>：信号优先级 风控（止损/止盈/移动止损）&gt; 公式信号；
                 移动止损跟踪持仓最高价回撤≥阈值触发，是核心出场机制（实测贡献约 70% 利润）。</p>
+              <p class="guide-step"><b>时点股票池（PIT）</b>：三档——默认（跟随组合）/ 开启（按成分调整表区间判当日成分）/
+                关闭（全程用当前成分，旧口径）。开启后按期取历史成分，已调出的票仍能取到行情；当日不在池只禁开仓、加仓，
+                <b>已持仓被调出只留痕（决策事件 pool_exit_holding），卖出与风控照旧，不强制清仓</b>。
+                需要先导入该指数的成分调整表，缺表时按当前成分 fail-open 并在快照标注来源。
+                开关、段数、digest、来源会写进 params_snapshot.pool_timeline，详情页口径行与导出报告都会显示；
+                PIT 与旧口径结果不可混比。</p>
+              <p class="guide-step"><b>限价成交模型</b>：勾选后仅当下一根 bar 的 low（买）/ high（卖）穿越委托价才成交，
+                否则顺延并记 limit_not_filled；默认关＝开盘直接成交，与既有结果逐字一致。</p>
+              <p class="guide-step"><b>日内亏损口径 / 市场多空门控 / 行业门控 / 名额分配口径</b>：均为 run 级覆盖，
+                只影响本次回测、不改组合配置。名额分配决定同一根 bar 多信号抢名额的顺序；行业门控与市场门控的
+                覆盖值会在详情页与报告中留痕，便于 A/B 对照。</p>
             </div>
           </div>
           <div class="form-group">
@@ -6180,6 +6210,10 @@ watch(theme, () => {
               <p class="guide-note">· 成交量占比建议 1%~3%（实盘机构≤1-2%），10% 仅适合超大盘股。</p>
               <p class="guide-note">· 回测完成后详情页自动给出「🧪 验证结论」，先看容量/危机防御/样本外再判断结果可信度。</p>
               <p class="guide-note">· 收益衰减是正常的：加约束后收益下降但更真实；若收益暴跌，检查约束是否过严。</p>
+              <p class="guide-note">· 做 PIT 对照时只改「时点股票池」一项，其余参数、区间、复权保持一致；
+                两条记录的期末净值差异才是成分调整本身的影响。</p>
+              <p class="guide-note">· 需要与他人/历史记录横向比较时，先看详情页口径标签是否一致（容量模型、流动性、滑点、
+                名额分配、PIT）；标「口径待更新」的旧记录不可直接混比。</p>
             </div>
           </div>
           <div class="form-group">
@@ -6212,8 +6246,24 @@ watch(theme, () => {
                       <td>自适应滑点冲击参与率的分母：same_day_bar=成交当根 bar 量（日线含当日，分母偏大、冲击偏低）；prev5d_avg=成交日前 5 个有效交易日日均量（不含当日）</td>
                       <td>默认（same_day_bar）/ prev5d_avg</td><td>组合级可保存默认；回测弹窗 run 级覆盖</td>
                       <td>只影响自适应滑点（不改成交量闸门）；口径写入快照，新旧结果不可混比</td></tr>
+                  <tr><td><code>pool_pit_enabled</code>（时点股票池）</td>
+                      <td>按成分调整表区间判当日成分；持仓被调出只留痕、不强制卖出</td>
+                      <td>默认（跟随组合）/ 开 / 关</td><td>跟随组合</td>
+                      <td>run 级覆盖不落库；写入 params_snapshot.pool_timeline（含段数与 digest）</td></tr>
+                  <tr><td><code>limit_fill_enabled</code>（限价成交模型）</td>
+                      <td>下一根 bar 的 low/high 穿越委托价才成交，否则顺延并记 limit_not_filled</td>
+                      <td>开 / 关</td><td>关（开盘直接成交）</td>
+                      <td>仅 run 级；关＝与既有结果逐字一致</td></tr>
+                  <tr><td><code>open_rank_mode</code>（名额分配口径）</td>
+                      <td>同一 bar 多信号争抢名额时的排序依据</td>
+                      <td>跟随组合 / 代码升序 / 其它（随配置）</td><td>跟随组合</td>
+                      <td>run 级覆盖不落库；详情页与报告标注实际口径</td></tr>
                 </tbody>
               </table>
+              <p class="guide-note"><b>送转零成本批次</b>：公司行为产生的送转股按 <code>SPLIT</code> 类型单独记录，
+                不产生佣金/印花税，也不计入成本卡的成交笔数；成交表、报告与成交 CSV 均显示为「送转」。</p>
+              <p class="guide-note"><b>成交匹配窗口</b>：决策事件与成交的匹配窗口为 5 个交易日（触发值 ≠ 交易收益，
+                以成交时间/成交价/净盈亏为准）。</p>
               <p class="guide-note"><b>已知口径差异</b>：回测流动性默认「当日 bar 量」，实盘按「前 5 日均量」。
                 同一标的同一天可成交量因此不同：回测分母含当日成交、更宽松；实盘分母只含此前 5 日，缩量/放量日差异可达数倍。
                 需要贴近实盘时，本次回测显式选 prev5d_avg；新旧口径结果不要混比。</p>
@@ -6235,6 +6285,25 @@ watch(theme, () => {
                 回测的日末峰值保护（daily_close_peak_enabled）只在混合周期场景有意义，纯 1d 无影响。</p>
               <p class="guide-note">· 想验证分钟策略的真实滑点与不成交率，先用小资金实盘跑一段，对比同一区间的
                 回测成交均价，不要用回测收益直接定资金规模。</p>
+            </div>
+          </div>
+          <div class="form-group">
+            <label class="group-label">六、导出与报告</label>
+            <div class="guide-block">
+              <p class="guide-step"><b>HTML 报告</b>：离线单文件、数字与详情接口同源，包含概览、采纳验收、净值/回撤、
+                资金效率双口径、主要回撤段、勾稽、成本与单笔仓位、市场状态、稳健性、持续性、策略绩效、收益分布、
+                信号漏斗、执行审计、风控拦截、门控释放/召回时间轴、交易明细与参数附录；头部口径行含时点股票池
+                （段数/digest/来源）与旧口径提示。</p>
+              <p class="guide-step"><b>PDF</b>：与 HTML 同源，但属<b>印刷版</b>——成交明细只列最近 300 笔、
+                逐闸门下钻每类前 40 条（最多 8 类），完整数据请看 HTML 或 CSV。依赖本机 Edge/Chrome
+                （自动发现，含 EdgeCore 安装形态），找不到时页面会直接给出原因而不是下载一个坏文件。</p>
+              <p class="guide-step"><b>CSV</b>：成交 CSV 的送转记为「送转」（不是 SPLIT）；快照 CSV 的比例列已换算成百分数；
+                指标 CSV 含成本/成交额 bps、配置滑点、实现滑点、最大单笔成交额、最大单笔与平均单笔占当日净值、
+                大额成交笔数与占比、集中度。</p>
+              <p class="guide-step"><b>同步持仓股到通达信自选</b>：优先取期末快照的真实持仓（数量&gt;0），
+                没有快照时才回退为本次成交涉及的股票去重；按钮提示会写明当前口径。</p>
+              <p class="guide-note">· 回测未完成（运行中/失败）时导出入口禁用，避免生成空壳报告。
+                旧记录若显示「口径待更新」，导出报告会同样标注，不要把新旧口径混在一张表里比。</p>
             </div>
           </div>
         </div>
@@ -6299,12 +6368,12 @@ watch(theme, () => {
           名额分配 {{ openRankLabel }}
         </span>
         <span v-if="detail.pool_timeline" class="caliber-tag"
-              :class="detail.pool_timeline.enabled ? 'caliber-new' : 'caliber-old'"
+              :class="detail.pool_timeline.enabled && detail.pool_timeline.interval_count ? 'caliber-new' : 'caliber-old'"
               data-test="pool-pit-tag"
               :title="detail.pool_timeline.enabled
-                ? `按成分调整表区间判定当日成分（${detail.pool_timeline.interval_count || 0} 段；source=${detail.pool_timeline.source === 'run_override' ? '本次回测覆盖' : '跟随组合'}；digest ${(detail.pool_timeline.digest || '').slice(0, 8) || '—'}）：持仓被调出只留痕、不强制卖出`
+                ? `按成分调整表区间判定当日成分（${detail.pool_timeline.interval_count || 0} 段${detail.pool_timeline.coverage_from ? `，覆盖自 ${detail.pool_timeline.coverage_from}` : ''}；source=${detail.pool_timeline.source === 'run_override' ? '本次回测覆盖' : '跟随组合'}；digest ${(detail.pool_timeline.digest || '').slice(0, 8) || '—'}）：持仓被调出只留痕、不强制卖出；无区间覆盖的日期回落到当前成分`
                 : '按当前成分回测（未启用时点股票池，存在前视）'">
-          时点股票池 {{ detail.pool_timeline.enabled ? `开（${detail.pool_timeline.interval_count || 0} 段）` : '关' }}
+          时点股票池 {{ pitTimelineText }}
         </span>
         <span v-else class="caliber-tag caliber-old" data-test="pool-pit-tag"
               title="该记录生成时尚未记录时点股票池口径（PIT 功能之前）">
