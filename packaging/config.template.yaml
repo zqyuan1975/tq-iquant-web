@@ -371,12 +371,13 @@ corporate_action_sync:
   startup_throttle_ms: 200
 
 # 股票池成分变更定时探测：默认关闭（通达信池是用户主观调整，自动探测只提示
-# 不落地；指数池客观调样可 index_enabled=true 每周自动落地）。开启 enabled 后
+# 不落地；指数池客观调样 index_enabled=true 每周自动落地）。开启 enabled 后
 # 交易日 daily_at 只读探已同步通达信池的源头差异，写 pending 告警等用户确认。
+# index_enabled 与源码默认一致：指数调样周度落地，避免 PIT/实盘 fail-open。
 pool_change_detect:
   enabled: false
   daily_at: '16:30'
-  index_enabled: false
+  index_enabled: true
   index_weekday: 6
 
 # 资金池：enabled / cash_outlet_enabled 与源码一致为 true；
