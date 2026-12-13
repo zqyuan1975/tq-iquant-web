@@ -3882,6 +3882,9 @@ def pool_pit_from_snapshot(raw) -> Optional[dict]:
         "interval_count": int(block.get("interval_count") or 0),
         "source": block.get("source"),
         "digest": block.get("digest"),
+        "coverage_from": block.get("coverage_from"),
+        "coverage_open": bool(block.get("coverage_open")),
+        "quality": block.get("quality"),
     }
 
 
@@ -6671,12 +6674,30 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
     pit_enabled = resolve_pool_pit_enabled(ps, req)
     _pit_override = getattr(req, "pool_pit_enabled", None)
     pit_timeline = build_pool_timeline(db, ps, req.end_date) if pit_enabled else None
+    # 成分区间完整度：'in_date_only' = 该池历史只有纳入日、没有调出日（已调出的
+    # 老成分仍按在池处理），历史回测偏宽松；写进快照让详情页/报告显式提示。
+    pit_quality = None
+    if pit_enabled and pit_timeline is not None and len(pit_timeline):
+        _notes = {str(n) for (n,) in db.query(StockPoolMembership.note)
+                  .filter(StockPoolMembership.pool_id == getattr(ps, "stock_pool_id", None))
+                  .distinct().all() if n}
+        if "in_date_only" in _notes:
+            pit_quality = "in_date_only"
+        elif "pit_complete" in _notes:
+            pit_quality = "complete"
     pit_snapshot = {
         "version": POOL_TIMELINE_VERSION,
         "enabled": pit_enabled,
         "source": "run_override" if _pit_override is not None else "portfolio",
         "digest": (pit_timeline.digest() if pit_enabled and len(pit_timeline) else None),
         "interval_count": len(pit_timeline) if pit_timeline is not None else 0,
+        # 覆盖起点：晚于回测开始日说明「此前段无历史成分」，引擎会 fail-open
+        # （回落当前成分），结果等同旧口径——详情页/报告据此给出提示。
+        "coverage_from": (pit_timeline.coverage_from.isoformat()
+                          if pit_timeline is not None and pit_timeline.coverage_from
+                          else None),
+        "coverage_open": bool(pit_timeline is not None and pit_timeline.coverage_open),
+        "quality": pit_quality,
     }
 
     # 执行档位（N1，默认 legacy = 旧成交口径）：展开为逐开关并写入快照/指纹。

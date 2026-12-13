@@ -1005,11 +1005,22 @@ def _overview(detail: dict) -> str:
             src = {"run_override": "本次回测覆盖",
                    "portfolio": "跟随组合"}.get(pit.get("source") or "")
             digest = str(pit.get("digest") or "")[:8]
-            caliber_bits.append(
-                "时点股票池：开（%d 段成分区间%s%s）" % (
-                    int(pit.get("interval_count") or 0),
-                    (f"，digest {esc(digest)}" if digest else ""),
-                    (f"，{esc(src)}" if src else "")))
+            count = int(pit.get("interval_count") or 0)
+            if count <= 0:
+                # 开了但没有历史区间 = 全程 fail-open，结果等同旧口径，必须写明
+                caliber_bits.append(
+                    "时点股票池：开但无历史成分区间（等同旧口径，需先导入成分表）")
+            else:
+                cov = pit.get("coverage_from")
+                quality = ("，仅纳入日口径（已调出的老成分仍按在池处理）"
+                           if pit.get("quality") == "in_date_only" else "")
+                caliber_bits.append(
+                    "时点股票池：开（%d 段成分区间%s%s%s%s）" % (
+                        count,
+                        (f"，覆盖自 {esc(cov)}" if cov else ""),
+                        (f"，digest {esc(digest)}" if digest else ""),
+                        (f"，{esc(src)}" if src else ""),
+                        quality))
         else:
             caliber_bits.append("时点股票池：关（按当前成分）")
     # 口径待更新：与详情页同一判定（容量模型 v1 / 流动性 / 滑点 三维），
@@ -2593,7 +2604,7 @@ def _exit_gate_summary(detail: dict, fills: Dict[tuple, dict],
     return ('<h3>三方向汇总（按已实现净利勾稽）</h3>' + table + note)
 
 
-def _decision_section(detail: dict) -> str:
+def _decision_section(detail: dict, for_pdf: bool = False) -> str:
     summary = detail.get("decision_summary") or []
     decisions = detail.get("decisions") or []
     title = "八、风控与拦截统计（调参可观测性）"
@@ -2628,9 +2639,16 @@ def _decision_section(detail: dict) -> str:
         calendar = _trading_calendar(detail)
         body.append(_exit_gate_summary(detail, fills, sells_by_code, calendar))
         body.append("<h3>逐笔下钻明细</h3>")
-        for (gate, pname), evs in sorted(by_gate.items(), key=lambda kv: -len(kv[1]))[:20]:
+        gates_sorted = sorted(by_gate.items(), key=lambda kv: -len(kv[1]))
+        if for_pdf:
+            body.append(
+                f'<p class="note">印刷版仅列前 {_PDF_GATE_GROUPS} 类闸门、'
+                f'每类前 {_PDF_GATE_ROWS} 条；完整明细请导出 HTML 报告。</p>')
+        for (gate, pname), evs in gates_sorted[:(
+                _PDF_GATE_GROUPS if for_pdf else 20)]:
+            shown = evs[:_PDF_GATE_ROWS] if for_pdf else evs
             ev_rows, ev_cls = [], []
-            for e in evs:
+            for e in shown:
                 fill = (_match_exit_fill(e, sells_by_code, calendar)
                         if e.get("gate") in _EXIT_GATES else None)
                 if fill:
@@ -2654,7 +2672,9 @@ def _decision_section(detail: dict) -> str:
                 ev_cls.append([None] * 5 + colors + [None])
             body.append(
                 f"<details><summary>{esc(_gate_label(gate))}"
-                f"{(' · ' + esc(str(pname))) if pname else ''} — {len(evs)} 条</summary>"
+                f"{(' · ' + esc(str(pname))) if pname else ''} — {len(evs)} 条"
+                + (f"（印刷版显示前 {len(shown)} 条）" if for_pdf and len(shown) < len(evs) else "")
+                + "</summary>"
                 f'<div class="scroll-tbl">'
                 + _table(["时间", "策略", "代码", "阈值", "触发值",
                           "成交时间", "成交价", "净盈亏", "收益率", "原因"],
@@ -2682,6 +2702,11 @@ _SIGNAL_TYPE_LABEL = {
 _RISK_SIGNAL_TYPES = ("STOP_LOSS", "TAKE_PROFIT", "TRAILING_STOP")
 _TRADE_TYPE_LABEL = {"BUY": "买入", "SELL": "卖出", "SPLIT": "送转"}
 
+# 印刷版（PDF）明细行上限：避免 6000+ 成交 / 13000+ 事件打出数百页
+_PDF_TRADE_ROWS = 300
+_PDF_GATE_ROWS = 40
+_PDF_GATE_GROUPS = 8
+
 
 def _signal_source(t: dict) -> str:
     """成交的「信号来源」：公式信号 → 开仓·动量1号；风控 → 风控·止损；
@@ -2698,14 +2723,18 @@ def _signal_source(t: dict) -> str:
     return f"{label or '信号'} · {name}"
 
 
-def _trades_section(detail: dict) -> str:
+def _trades_section(detail: dict, for_pdf: bool = False) -> str:
     trades = detail.get("trades") or []
     title = "九、交易明细"
     if not trades:
         return _section(title, _empty("本次回测无成交记录"))
+    ordered = sorted(trades, key=lambda x: str(x.get("bar_time") or ""))
+    # 印刷版只保留最近 N 笔（长周期回测 6000+ 笔会打出数百页，完整明细走成交 CSV）
+    if for_pdf and len(ordered) > _PDF_TRADE_ROWS:
+        ordered = ordered[-_PDF_TRADE_ROWS:]
     rows, row_cls = [], []
     unknown = 0
-    for t in sorted(trades, key=lambda x: str(x.get("bar_time") or "")):
+    for t in ordered:
         source = _signal_source(t)
         if source == "未知":
             unknown += 1
@@ -2727,7 +2756,12 @@ def _trades_section(detail: dict) -> str:
                         {"BUY": "pos", "SELL": "neg"}.get(ttype),
                         None, None, None, None, None, None])
     split_count = sum(1 for t in trades if t.get("trade_type") == "SPLIT")
-    body = [f'<div class="scroll-tbl">{_table(["时间", "策略", "信号来源", "代码", "类型", "价格", "数量", "金额", "佣金", "印花税", "过户费"], rows, row_cls)}</div>']
+    body = []
+    if for_pdf and len(ordered) < len(trades):
+        body.append(
+            f'<p class="note">印刷版仅列最近 {len(ordered)} 笔成交'
+            f'（本次共 {len(trades)} 笔）；完整明细请导出「成交 CSV」。</p>')
+    body.append(f'<div class="scroll-tbl">{_table(["时间", "策略", "信号来源", "代码", "类型", "价格", "数量", "金额", "佣金", "印花税", "过户费"], rows, row_cls)}</div>')
     body.append(
         f'<p class="note">共 {len(trades)} 笔成交'
         + (f'（含 {split_count} 笔送转零成本批次，价格为 0、金额/费用为 0，'
@@ -2738,6 +2772,93 @@ def _trades_section(detail: dict) -> str:
                 + (f'其中 {unknown} 笔未记录信号名，标为「未知」（旧记录或非信号来源的成交，'
                    '如强平/人工干预，无法追溯到具体信号）。' if unknown else '')
                 + '</p>')
+    return _section(title, "".join(body))
+
+
+# ---------------------------------------------------------------------------
+# 采纳验收（B6）与门控释放/召回时间轴
+# ---------------------------------------------------------------------------
+_GATE_RELEASE_STATUS_TEXT = {
+    "IDLE": "空闲", "PENDING_RELEASE": "待释放（延迟期）",
+    "RELEASED": "已释放", "REOPENING": "召回中",
+}
+
+
+def _acceptance_section(detail: dict) -> str:
+    """B6 采纳验收：与详情页「采纳验收」同表（绝对/相对收益口径）。
+
+    报告此前缺这块——详情页有「通过/未通过」的逐项检查，离线报告里看不到，
+    等于考核结论无法归档。
+    """
+    title = "采纳验收（B6 考核口径）"
+    acc = detail.get("acceptance") or {}
+    checks = acc.get("checks") or []
+    if not checks:
+        return _section(title, _empty("该记录无验收结论（旧记录未计算）"))
+    profile = "相对收益" if acc.get("profile") == "relative" else "绝对收益"
+    verdict = {True: "通过", False: "未通过", None: "数据不足"}.get(acc.get("pass"))
+    rows, row_cls = [], []
+    for c in checks:
+        v = c.get("value")
+        th = c.get("threshold")
+        passed = c.get("pass")
+        rows.append([
+            esc(c.get("label") or c.get("metric")),
+            esc(f"{c.get('op') or ''}{float(th):.4f}" if th is not None else "—"),
+            "—" if v is None else f"{float(v):.4f}",
+            {True: "通过", False: "未通过", None: "数据不足"}.get(passed),
+        ])
+        row_cls.append([None, None,
+                        (cls(1) if passed else cls(-1)) if passed is not None else None,
+                        None])
+    body = [
+        f"<p>口径：<b>{profile}</b>；总体结论：<b>{verdict}</b>"
+        "（与详情页「采纳验收」同一套检查；切换口径结论可能不同）。</p>",
+        _table(["检查项", "门槛", "实际值", "结论"], rows, row_cls),
+    ]
+    return _section(title, "".join(body))
+
+
+def _gate_release_section(detail: dict, for_pdf: bool = False) -> str:
+    """资金池门控释放/召回时间轴（只读）：详情页有、报告此前缺失。"""
+    title = "门控释放/召回时间轴（只读）"
+    gr = detail.get("gate_release") or {}
+    if not gr:
+        return _section(title, _empty(
+            "本次回测未启用门控释放/召回建模（gate_release_plan）"))
+    events = gr.get("events") or []
+    budgets = "、".join(f"#{esc(k)} {esc(v)}"
+                       for k, v in (gr.get("final_budgets") or {}).items())
+    head = (f"版本 {esc(gr.get('version') or '—')}；"
+            f"出借方 #{esc(gr.get('lender_strategy_id'))} → "
+            f"借款方 #{esc(gr.get('borrower_strategy_id'))}"
+            + (f"；最终额度 {budgets}" if budgets else ""))
+    if not events:
+        return _section(title, f"<p>{head}</p>"
+                        + _empty("区间内没有释放/召回动作（门控未关闭或资金池未启用）"))
+    shown = events[:_PDF_GATE_ROWS * 5] if for_pdf else events
+    rows = []
+    for e in shown:
+        recalled = e.get("recalled") or []
+        due = e.get("due_recalled") or []
+        shortfall = e.get("shortfall")
+        rows.append([
+            esc(str(e.get("day") or "")[:10]),
+            esc(e.get("gate")),
+            esc(_GATE_RELEASE_STATUS_TEXT.get(str(e.get("status")), e.get("status"))),
+            esc("、".join(e.get("reasons") or []) or "—"),
+            esc(e.get("release_amount") or "—"),
+            (f"{len(recalled)} 笔" + ("（含到期）" if due else "")) if recalled else "—",
+            esc(shortfall) if shortfall and str(shortfall) not in ("0", "0.00") else "—",
+        ])
+    body = [f"<p>{head}</p>"]
+    if for_pdf and len(shown) < len(events):
+        body.append(f'<p class="note">印刷版仅列前 {len(shown)} 条'
+                    f'（共 {len(events)} 条）；完整内容请导出 HTML 报告。</p>')
+    body.append(_table(["日期", "门控", "状态", "原因码", "释放额", "召回", "缺口"], rows))
+    body.append(
+        '<p class="note">口径：T+1 确认关闭 → T+2 释放闲置额度；恢复确认后立即召回并'
+        '冻结对方额度；已持仓不强制卖出，只禁止新增。本区块只读，不改变既有回测结果。</p>')
     return _section(title, "".join(body))
 
 
@@ -2952,7 +3073,7 @@ th:first-child,td:first-child{text-align:left}th{background:#f3f4f6;color:#37415
 .chart{width:100%;min-width:760px;margin:8px 0}
 .chart-box{width:100%;overflow-x:auto;overflow-y:hidden}
 details{margin:8px 0}summary{cursor:pointer;font-size:13px;color:#4b5563}
-.scroll-tbl{max-height:520px;overflow:auto}
+.scroll-tbl{max-height:72vh;overflow:auto}
 .gate-code{color:#9ca3af;font-size:10px;margin-left:4px}
 pre.json-dump{background:#0f172a;color:#e2e8f0;border-radius:6px;padding:12px;font-size:11px;line-height:1.5;max-height:480px;overflow:auto;white-space:pre-wrap;word-break:break-all}
 
@@ -3029,7 +3150,13 @@ def _print_page_css(rec: dict) -> str:
     )
 
 
-def build_html_report(detail: dict) -> str:
+def build_html_report(detail: dict, for_pdf: bool = False) -> str:
+    """离线单文件报告。
+
+    ``for_pdf=True`` 时裁剪明细表（成交/逐闸门下钻）：记录 4 这类长周期回测有
+    6000+ 成交、13000+ 决策事件，全量进 PDF 会打出 700+ 页、80MB+，实际不可用。
+    印刷版只保留最近成交与每个闸门前若干条，完整数据仍走 HTML / CSV。
+    """
     charts: List[Tuple[str, dict]] = []
     nav = _nav_chart(detail.get("snapshots") or [])
     nav_html = ""
@@ -3039,6 +3166,7 @@ def build_html_report(detail: dict) -> str:
 
     body = (
         _overview(detail)
+        + _acceptance_section(detail)
         + nav_html
         + _capital_caliber_section(detail, charts)
         + _drawdown_episode_section(detail)
@@ -3052,8 +3180,9 @@ def build_html_report(detail: dict) -> str:
         + _returns_bucket_section(detail, charts)
         + _signal_funnel_section(detail)
         + _execution_audit_section(detail)
-        + _decision_section(detail)
-        + _trades_section(detail)
+        + _decision_section(detail, for_pdf=for_pdf)
+        + _gate_release_section(detail, for_pdf=for_pdf)
+        + _trades_section(detail, for_pdf=for_pdf)
         + _params_snapshot_section(detail)
     )
     options = {cid: opt for cid, opt in charts}

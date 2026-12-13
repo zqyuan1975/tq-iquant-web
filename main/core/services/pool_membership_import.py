@@ -1,0 +1,157 @@
+"""股票池成分区间导入（幂等，可重复执行）。
+
+把外部历史成分（CSV）落到 ``stock_pool_memberships``，供 PIT 回测与实盘按日判定
+成分。CSV 至少包含 ``code`` + ``in_date``，常用列：
+
+    index_code,pool_name,code,name,in_date,out_date,source,quality
+
+- ``out_date`` 为空或 2099-12-31 → 开放区间（延续至今）
+- ``quality`` 写入 note：``pit_complete``（纳入日 + 调出日齐全）/
+  ``in_date_only``（只有纳入日，已调出的老成分仍按在池处理，历史回测偏宽松）
+- 导入某池历史前先清掉该池的快照段（source=index_snapshot/index_sync），避免与
+  历史区间重叠；历史段按 (code, in_date) 幂等 upsert
+- 非法行（缺 code/in_date、out_date 早于 in_date、同一区间重复）跳过并计数
+
+用法见 ``scripts/import_pool_memberships.py``。
+"""
+
+from __future__ import annotations
+
+import csv
+from datetime import date
+from pathlib import Path
+from typing import Any, Dict, Iterable, List, Optional, Sequence
+
+from sqlalchemy.orm import Session
+
+from core.models import StockPool, StockPoolMembership
+
+OPEN_SENTINELS = {"", "2099-12-31", "9999-12-31", "null", "none"}
+SNAPSHOT_SOURCES = ("index_snapshot", "index_sync")
+
+
+def _parse_day(raw: Any) -> Optional[date]:
+    text = str(raw or "").strip()
+    if not text:
+        return None
+    try:
+        return date.fromisoformat(text[:10])
+    except ValueError:
+        return None
+
+
+def parse_membership_rows(
+    rows: Iterable[Dict[str, Any]], *, index_code: Optional[str] = None
+) -> Dict[str, List[Dict[str, Any]]]:
+    """把 CSV 行解析成待入库区间；返回 ``{"rows": [...], "skipped": [...]}``。"""
+    parsed: List[Dict[str, Any]] = []
+    skipped: List[Dict[str, Any]] = []
+    seen = set()
+    for row in rows:
+        idx = str(row.get("index_code") or index_code or "").strip()
+        code = str(row.get("code") or row.get("stock_code") or "").strip()
+        frm = _parse_day(row.get("in_date") or row.get("effective_from"))
+        out_raw = str(row.get("out_date") or row.get("effective_to") or "").strip()
+        if not idx or not code or frm is None:
+            skipped.append({"row": row, "reason": "缺少 index_code/code/in_date"})
+            continue
+        if out_raw.lower() in OPEN_SENTINELS:
+            end = None
+        else:
+            end = _parse_day(out_raw)
+            if end is None:
+                skipped.append({"row": row, "reason": "out_date 无法解析"})
+                continue
+        if end is not None and end < frm:
+            skipped.append({"row": row, "reason": "调出日早于纳入日"})
+            continue
+        key = (idx, code, frm)
+        if key in seen:
+            skipped.append({"row": row, "reason": "重复区间"})
+            continue
+        seen.add(key)
+        parsed.append({
+            "index_code": idx,
+            "code": code,
+            "from": frm,
+            "to": end,
+            "quality": (str(row.get("quality") or "").strip() or None),
+        })
+    return {"rows": parsed, "skipped": skipped}
+
+
+def import_memberships(
+    db: Session,
+    rows: Sequence[Dict[str, Any]],
+    *,
+    replace_snapshot: bool = True,
+) -> Dict[str, Dict[str, Any]]:
+    """按指数代码定位股票池并写库；返回每个池的导入统计。"""
+    pools = {
+        p.index_code: p
+        for p in db.query(StockPool).filter(StockPool.source == "tq_index").all()
+    }
+    by_index: Dict[str, List[Dict[str, Any]]] = {}
+    for item in rows:
+        by_index.setdefault(item["index_code"], []).append(item)
+
+    stats: Dict[str, Dict[str, Any]] = {}
+    for idx, items in by_index.items():
+        pool = pools.get(idx)
+        if pool is None:
+            stats[idx] = {"imported": 0, "updated": 0, "error": "无可对应的指数池"}
+            continue
+        if replace_snapshot:
+            db.query(StockPoolMembership).filter(
+                StockPoolMembership.pool_id == pool.id,
+                StockPoolMembership.source.in_(SNAPSHOT_SOURCES),
+            ).delete(synchronize_session=False)
+        existing = {
+            (m.stock_code, m.effective_from): m
+            for m in db.query(StockPoolMembership)
+            .filter(StockPoolMembership.pool_id == pool.id)
+            .all()
+        }
+        added = updated = 0
+        for item in items:
+            row = existing.get((item["code"], item["from"]))
+            if row is None:
+                db.add(StockPoolMembership(
+                    pool_id=pool.id,
+                    stock_code=item["code"],
+                    effective_from=item["from"],
+                    effective_to=item["to"],
+                    source="index_history",
+                    note=item["quality"],
+                ))
+                added += 1
+            else:
+                row.effective_to = item["to"]
+                if item["quality"]:
+                    row.note = item["quality"]
+                updated += 1
+        db.commit()
+        stats[idx] = {"pool_id": pool.id, "imported": added, "updated": updated}
+    return stats
+
+
+def import_membership_csv(
+    db: Session, path: str, *, index_code: Optional[str] = None
+) -> Dict[str, Any]:
+    with open(path, encoding="utf-8-sig", newline="") as f:
+        rows = list(csv.DictReader(f))
+    parsed = parse_membership_rows(rows, index_code=index_code)
+    stats = import_memberships(db, parsed["rows"])
+    return {
+        "file": str(path),
+        "parsed": len(parsed["rows"]),
+        "skipped": len(parsed["skipped"]),
+        "pools": stats,
+    }
+
+
+def import_membership_dir(db: Session, dir_path: str) -> List[Dict[str, Any]]:
+    results = []
+    for path in sorted(Path(dir_path).glob("*_members.csv")):
+        results.append(import_membership_csv(db, str(path)))
+    return results

@@ -23,6 +23,30 @@ CODE = "600000.SH"
 
 
 # --------------------------------------------------------------------------- 内核
+def test_coverage_from_and_open_flag():
+    """覆盖起点晚于回测起点即可判定「此前无历史成分」（fail-open 段）。"""
+    tl = build_pool_timeline([
+        {"stock_code": "000001.SZ", "effective_from": "2024-01-02",
+         "effective_to": None},
+        {"stock_code": "000002.SZ", "effective_from": "2023-06-01",
+         "effective_to": "2023-12-31"},
+    ])
+    assert tl.coverage_from == date(2023, 6, 1)
+    assert tl.coverage_open is True
+
+
+def test_coverage_closed_and_empty():
+    tl = build_pool_timeline([
+        {"stock_code": "000001.SZ", "effective_from": "2024-01-02",
+         "effective_to": "2024-06-30"},
+    ])
+    assert tl.coverage_from == date(2024, 1, 2)
+    assert tl.coverage_open is False
+    empty = build_pool_timeline([])
+    assert empty.coverage_from is None
+    assert empty.coverage_open is False
+
+
 def test_interval_endpoints_inclusive_and_open_ended():
     tl = PoolTimeline({CODE: [(date(2026, 1, 1), date(2026, 6, 30))]})
     assert tl.contains(CODE, date(2026, 1, 1)) is True     # 起始日含

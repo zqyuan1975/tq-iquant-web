@@ -63,6 +63,17 @@ class PoolTimeline:
     def codes(self) -> Tuple[str, ...]:
         return tuple(sorted(self._intervals))
 
+    @property
+    def coverage_from(self) -> Optional[date]:
+        """最早一条区间的起始日；用于判断「PIT 从哪天起才真正生效」。"""
+        starts = [p[0] for items in self._intervals.values() for p in items]
+        return min(starts) if starts else None
+
+    @property
+    def coverage_open(self) -> bool:
+        """是否存在开放区间（effective_to=None，表示延续至今）。"""
+        return any(p[1] is None for items in self._intervals.values() for p in items)
+
     def contains(self, code: str, day: date) -> bool:
         if day is None:
             return False

@@ -20,7 +20,7 @@ from core.services import portfolio_settings
 import json
 import re
 
-from core.models import PortfolioStrategy, Strategy
+from core.models import PortfolioStrategy, StockPool, Strategy
 from core.engine.market_gate import parse_gate_indices
 
 _GATE_INDEX_RE = re.compile(r"^[0-9A-Za-z]{6}\.[A-Za-z]{2,4}$")
@@ -443,10 +443,26 @@ def _apply_industry_settings(pid: int, req) -> None:
         portfolio_settings.set_industry_settings(pid, values)
 
 
+def _is_index_pool(db: Session, pool_id) -> bool:
+    """组合挂的是否指数成分池（tq_index）。
+
+    这类池有成分调整表（stock_pool_memberships），新建/换池时默认开启 PIT；
+    自选池、选股池没有历史成分，保持关闭。
+    """
+    if not pool_id:
+        return False
+    return db.query(StockPool.id).filter(
+        StockPool.id == pool_id, StockPool.source == "tq_index").first() is not None
+
+
 def create_portfolio(db: Session, req) -> dict:
     """建组合 + 子策略（两步 commit）。req 已校验合法。"""
     p = PortfolioStrategy()
     _apply_portfolio_fields(p, req)
+    # 指数成分池（含国证系列）默认开启时点股票池：按成分调整表判当日成分，
+    # 回测与实盘都不会用「当前成分」回看历史。请求显式传值时以请求为准。
+    if getattr(req, "pool_pit_enabled", None) is None and _is_index_pool(db, p.stock_pool_id):
+        p.pool_pit_enabled = True
     # 新组合默认开启涨跌停约束（旧组合迁移后 server_default '0' 保持关闭）
     if getattr(req, "price_limit_check_enabled", None) is None:
         p.price_limit_check_enabled = True
@@ -476,6 +492,11 @@ def update_portfolio(db: Session, pid: int, req) -> dict | None:
     if p is None:
         return None
     _apply_portfolio_fields(p, req)
+    # 换到指数成分池且未显式设置 PIT 时自动打开（与新建组合同规则）
+    if (getattr(req, "pool_pit_enabled", None) is None
+            and "stock_pool_id" in (getattr(req, "model_fields_set", ()) or ())
+            and _is_index_pool(db, p.stock_pool_id)):
+        p.pool_pit_enabled = True
     db.commit()
     db.refresh(p)
     _apply_equity_cap_mode(pid, req)

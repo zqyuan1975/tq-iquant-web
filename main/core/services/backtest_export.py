@@ -11,6 +11,7 @@
 import csv
 import io
 import os
+import re
 import shutil
 import subprocess
 import tempfile
@@ -38,6 +39,58 @@ _BROWSER_CANDIDATES = (
     r"C:\Program Files\Google\Chrome\Application\chrome.exe",
     r"C:\Program Files (x86)\Google\Chrome\Application\chrome.exe",
 )
+
+# Edge 的 EdgeCore 安装形态：...\Microsoft\EdgeCore\<版本号>\msedge.exe，
+# 目录名随版本变化且不写 PATH / App Paths，必须动态发现。
+_EDGECORE_DIRS = (
+    r"C:\Program Files (x86)\Microsoft\EdgeCore",
+    r"C:\Program Files\Microsoft\EdgeCore",
+)
+
+
+def _version_key(p: Path) -> list:
+    return [int(x) if x.isdigit() else 0 for x in re.split(r"[.\-]", p.name)]
+
+
+def _latest_edgecore_exe(base: str) -> Optional[str]:
+    root = Path(base)
+    if not root.is_dir():
+        return None
+    try:
+        dirs = sorted((d for d in root.iterdir() if d.is_dir()),
+                      key=_version_key, reverse=True)
+    except OSError:
+        return None
+    for d in dirs:
+        exe = d / "msedge.exe"
+        if exe.is_file():
+            return str(exe)
+    return None
+
+
+def _registry_browser_paths() -> list:
+    """注册表 App Paths 登记的 msedge/chrome（用户级安装常不在 PATH 里）。"""
+    try:
+        import winreg
+    except ImportError:
+        return []
+    out: list = []
+    tails = ("msedge.exe", "chrome.exe")
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        for name in tails:
+            for sub in (
+                rf"SOFTWARE\Microsoft\Windows\CurrentVersion\App Paths\{name}",
+                rf"SOFTWARE\WOW6432Node\Microsoft\Windows\CurrentVersion\App Paths\{name}",
+            ):
+                try:
+                    with winreg.OpenKey(hive, sub) as key:
+                        raw, _ = winreg.QueryValueEx(key, None)
+                except OSError:
+                    continue
+                exe = str(raw).strip().strip('"')
+                if exe and Path(exe).is_file() and exe not in out:
+                    out.append(exe)
+    return out
 
 
 class PdfExportUnavailable(RuntimeError):
@@ -132,13 +185,23 @@ def build_csv(detail: dict, kind: str) -> str:
 
 
 def find_pdf_browser() -> Optional[str]:
-    """定位可用浏览器：环境变量 TQ_PDF_BROWSER 优先，其次常见安装路径/PATH。"""
+    """定位可用浏览器：环境变量 TQ_PDF_BROWSER 优先，其次常见路径/EdgeCore/注册表/PATH。
+
+    本机曾出现「装了 Edge 但报未找到」：Edge 以 EdgeCore\\<版本>\\msedge.exe
+    形式存在且不写 PATH，因此不能只查固定路径。
+    """
     env = os.environ.get("TQ_PDF_BROWSER")
     if env and Path(env).is_file():
         return env
     for path in _BROWSER_CANDIDATES:
         if Path(path).is_file():
             return path
+    for base in _EDGECORE_DIRS:
+        exe = _latest_edgecore_exe(base)
+        if exe:
+            return exe
+    for path in _registry_browser_paths():
+        return path
     for name in ("msedge.exe", "chrome.exe"):
         found = shutil.which(name)
         if found:

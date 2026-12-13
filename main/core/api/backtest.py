@@ -6,7 +6,7 @@ from urllib.parse import quote
 import logging
 
 from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import HTMLResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
@@ -543,9 +543,14 @@ def export_record_pdf(record_id: int, db: Session = Depends(get_db)):
     if detail is None:
         return err(404, "回测记录不存在")
     try:
-        pdf = html_to_pdf(build_html_report(detail))
+        pdf = html_to_pdf(build_html_report(detail, for_pdf=True))
     except PdfExportUnavailable as exc:
-        return err(503, str(exc))
+        # 必须用真实 503：前端 fetch 只按 res.ok 判断，返回 200+业务码会把
+        # JSON 错误体当 PDF 下载（此前导出「PDF 打不开」即由此产生）。
+        return JSONResponse(
+            status_code=503,
+            content={"code": 503, "message": str(exc), "data": None},
+        )
     rec = detail.get("record") or {}
     fname = quote(f"回测报告-{rec.get('name') or record_id}.pdf")
     return Response(

@@ -998,3 +998,84 @@ def test_report_corr_chart_uses_four_decimal_tooltip():
     assert "__FMT4__" in html
     assert "滚动52周相关" in html
     assert "0 轴以下：反向对冲区" in html
+
+
+def test_report_includes_acceptance_and_gate_release():
+    """详情页有的「采纳验收」「门控释放/召回时间轴」，报告不能缺。"""
+    detail = _detail()
+    detail["acceptance"] = {
+        "profile": "absolute", "pass": True,
+        "checks": [{"metric": "cagr", "op": ">=", "threshold": 0.08,
+                    "value": 0.1234, "pass": True, "label": "年化收益"}],
+    }
+    detail["gate_release"] = {
+        "version": "gate_release_v1", "lender_strategy_id": 1,
+        "borrower_strategy_id": 2, "final_budgets": {"1": "100000"},
+        "events": [{"day": "2024-01-05", "gate": "CLOSED", "status": "RELEASED",
+                    "release_amount": "5000", "recalled": [], "shortfall": "0",
+                    "reasons": ["release_done"]}],
+    }
+    html = build_html_report(detail)
+    assert "采纳验收（B6 考核口径）" in html
+    assert "年化收益" in html
+    assert "0.1234" in html
+    assert "门控释放/召回时间轴（只读）" in html
+    assert "已释放" in html
+    assert "release_done" in html
+
+
+def test_report_acceptance_and_gate_release_placeholders():
+    """老记录缺这两块时给出明确占位，而不是整段消失。"""
+    detail = _detail()
+    detail.pop("acceptance", None)
+    detail.pop("gate_release", None)
+    html = build_html_report(detail)
+    assert "该记录无验收结论" in html
+    assert "未启用门控释放/召回建模" in html
+
+
+def test_report_pit_enabled_but_no_intervals_warns():
+    """开了 PIT 但 0 段 = 全程 fail-open（等同旧口径），报告必须写明。"""
+    detail = _detail()
+    detail["pool_timeline"] = {"enabled": True, "interval_count": 0,
+                               "source": "run_override", "digest": None}
+    html = build_html_report(detail)
+    assert "开但无历史成分区间" in html
+
+
+def test_report_pit_shows_coverage_from():
+    detail = _detail()
+    detail["pool_timeline"] = {"enabled": True, "interval_count": 300,
+                               "coverage_from": "2026-12-10",
+                               "source": "portfolio"}
+    html = build_html_report(detail)
+    assert "覆盖自 2026-12-10" in html
+
+
+def test_report_pit_in_date_only_quality():
+    """只有纳入日的池（国证等）必须标注口径，否则会被当成完整 PIT 结果。"""
+    detail = _detail()
+    detail["pool_timeline"] = {"enabled": True, "interval_count": 332,
+                               "coverage_from": "2010-01-04",
+                               "quality": "in_date_only", "source": "portfolio"}
+    html = build_html_report(detail)
+    assert "仅纳入日口径" in html
+
+
+def test_report_pdf_trims_detail_tables():
+    """印刷版必须裁剪明细：记录 4 全量 6744 笔成交会打出 736 页、82MB。"""
+    detail = _detail()
+    detail["trades"] = [
+        {"bar_time": f"2024-01-{i % 28 + 1:02d}T09:30:00",
+         "stock_code": "000001.SZ", "strategy_id": 1, "strategy_name": "动量1号",
+         "trade_type": "BUY", "price": 10.0, "quantity": 100, "amount": 1000.0,
+         "commission": 0.5, "stamp_duty": 0.0, "transfer_fee": 0.01,
+         "signal_name": "mom", "signal_type": "OPEN"}
+        for i in range(400)
+    ]
+    full = build_html_report(detail)
+    pdf = build_html_report(detail, for_pdf=True)
+
+    assert "印刷版仅列最近" not in full
+    assert "印刷版仅列最近 300 笔" in pdf
+    assert pdf.count("000001.SZ") < full.count("000001.SZ")
