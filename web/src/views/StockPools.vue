@@ -44,11 +44,28 @@ function isSeriesPool(code: string) {
   return !/^\d{8}$/.test(tail)
 }
 
-// 平台内部池（origin=internal / SEL_ 前缀）默认折叠：条件选股每跑一次就多一个版本池，
-// 与其它通达信板块同表会让页面越来越长。折叠只影响展示，不改动任何行操作与后端数据。
+// 平台内部池（origin=internal / SEL_ 前缀）默认折叠：条件选股每跑一期就多一个
+// 版本池（SEL_风格_YYYYMMDD），后端只返回每个风格的序列池一行并带最近一期日期，
+// 历史期留在库里供回测按日取用。折叠只影响展示，不改动任何行操作与后端数据。
 const showInternalPools = ref(false)
 const tdxPools = computed(() => pools.value.filter(p => p.origin !== 'internal'))
 const internalPools = computed(() => pools.value.filter(p => p.origin === 'internal'))
+
+// 20261210 → 2026-12-10（版本池日期后缀，仅展示用）
+function fmtVersionDate(day?: string | null): string {
+  if (!day || day.length !== 8) return ''
+  return `${day.slice(0, 4)}-${day.slice(4, 6)}-${day.slice(6, 8)}`
+}
+// 内部池分组头口径：风格数 / 最近一期日期 / 不铺开的历史期数
+const internalLatest = computed(() => {
+  const days = internalPools.value
+    .map(p => p.latest_version_date || '')
+    .filter(Boolean)
+    .sort()
+  return days.length ? fmtVersionDate(days[days.length - 1]) : ''
+})
+const internalHistoryCount = computed(() => internalPools.value
+  .reduce((sum, p) => sum + Math.max(0, (p.version_count || 0) - 1), 0))
 
 // 指数成分股池（source=tq_index）：11 只宽基/主题 + 8 只国证风格指数，各自独立默认折叠。
 // 成分来自 TQ 全市场扫描并落库（一次扫描同时归类 19 池），查看不触发扫描；
@@ -335,6 +352,8 @@ onMounted(() => {
     「同步」只把通达信用户板块<b>导入</b>到本平台，不会反向写入通达信；
     「已同步 / 未同步 / 通达信已删除」为本地与通达信板块的实时比对结果。
     SEL_ 前缀为条件选股生成的<b>平台内部池</b>，不参与通达信同步，默认<b>折叠</b>（点表格中的「展开平台内部池」查看）；
+    每个选股风格<b>只列最近一期</b>（带「最新一期」日期），历史期数不铺开——回测时按日期自动取用对应的历史成分（PIT），
+    保证历史信号用的是当时的股池而不是今天的成分；
     需要看盘/手工下单时点该行「推送到通达信」，只写平台自己的 SEL_ 板块（写入前自动备份，
     不动你原有的自选与板块）。
     <b>指数成分股池</b>与<b>国证系列组合</b>均默认折叠：11 只宽基/主题 + 8 只国证风格指数（399370~399377）的成分来自通达信指数块，
@@ -411,13 +430,15 @@ onMounted(() => {
               </button>
             </td>
           </tr>
-          <!-- 平台内部池分组头：默认折叠，点击展开/收起；数量随每次选股动态变化 -->
+          <!-- 平台内部池分组头：默认折叠；每个风格只列最近一期，历史期不在列表铺开 -->
           <tr v-else-if="row.kind === 'header'" class="pool-group-header" data-test="internal-pool-toggle">
             <td colspan="5">
               <button type="button" class="pool-fold-toggle" :aria-expanded="showInternalPools"
                       @click="showInternalPools = !showInternalPools">
                 <span class="pool-fold-arrow">{{ showInternalPools ? '▾' : '▸' }}</span>
-                {{ showInternalPools ? '收起' : '展开' }}平台内部池（{{ row.count }} 个）
+                {{ showInternalPools ? '收起' : '展开' }}平台内部池（{{ row.count }} 个风格<span
+                  v-if="internalLatest"> · 最新一期 {{ internalLatest }}</span><span
+                  v-if="internalHistoryCount">；历史 {{ internalHistoryCount }} 期仅供回测按日取用</span>）
               </button>
             </td>
           </tr>
@@ -445,7 +466,13 @@ onMounted(() => {
             <td>{{ row.pool.name }}</td>
             <td style="color:var(--ink-soft)">{{ row.pool.code }}</td>
             <td>
-              <span v-if="row.pool.origin === 'internal'" class="badge badge-blue" title="条件选股生成的平台内部池，可点「推送到通达信」写入自定义板块">平台内部池</span>
+              <template v-if="row.pool.origin === 'internal'">
+                <span class="badge badge-blue" title="条件选股生成的平台内部池，可点「推送到通达信」写入自定义板块">平台内部池</span>
+                <span v-if="row.pool.latest_version_date" class="badge badge-gray" style="margin-left:4px"
+                      :title="'该风格当前最新一期成分（历史 ' + Math.max(0, (row.pool.version_count || 0) - 1) + ' 期不在列表展示，回测按日期自动取用对应历史成分）'">
+                  最新一期 {{ fmtVersionDate(row.pool.latest_version_date) }}
+                </span>
+              </template>
               <span v-else-if="!row.pool.exists_in_tdx" class="badge" style="background:var(--line);color:var(--ink-soft)">通达信已删除</span>
               <span v-else-if="row.pool.synced" class="badge badge-green">已同步</span>
               <span v-else class="badge badge-gray">未同步</span>

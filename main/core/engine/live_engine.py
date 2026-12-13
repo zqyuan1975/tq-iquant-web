@@ -3029,15 +3029,16 @@ class LiveEngine:
         try:
             db = self._db_session_factory()
             try:
-                # 池 → 成分：优先用注入映射（测试/已缓存），否则按 session 查 links
-                port_pool_ids = getattr(self, "_port_pool_ids", None)
-                strategy_pool_ids = getattr(self, "_strategy_pool_ids", None)
-                if port_pool_ids is None or strategy_pool_ids is None:
-                    from core.models import LiveSessionPortfolio, PortfolioStrategy, Strategy
+                # 池 → 成分：每轮重读会话绑定。运行中换池（选股挂接改写组合
+                # stock_pool_id、或组合页改池）不需要重启会话——与
+                # _refresh_sell_scope 同口径，下一轮 tick 自动生效。
+                # 库里没有关联组合时保留注入/上一轮映射（测试注入与退化态）。
+                from core.models import LiveSessionPortfolio, PortfolioStrategy, Strategy
+                links = (db.query(LiveSessionPortfolio)
+                         .filter(LiveSessionPortfolio.session_id == self.session_id)
+                         .all())
+                if links:
                     port_pool_ids, strategy_pool_ids = {}, {}
-                    links = (db.query(LiveSessionPortfolio)
-                             .filter(LiveSessionPortfolio.session_id == self.session_id)
-                             .all())
                     for link in links:
                         ps = db.query(PortfolioStrategy).filter_by(
                             id=link.portfolio_strategy_id).first()
@@ -3053,6 +3054,8 @@ class LiveEngine:
                                 strategy_pool_ids[st.id] = sid
                     self._port_pool_ids = port_pool_ids
                     self._strategy_pool_ids = strategy_pool_ids
+                port_pool_ids = getattr(self, "_port_pool_ids", None) or {}
+                strategy_pool_ids = getattr(self, "_strategy_pool_ids", None) or {}
 
                 all_pool_ids = set(port_pool_ids.values()) | set(strategy_pool_ids.values())
                 if not all_pool_ids:
@@ -3076,6 +3079,9 @@ class LiveEngine:
                     return
                 changed_pools = {pid for pid, d in digests.items()
                                  if pid in snapshot and snapshot[pid] != d}
+                # 运行中换池：新绑定的池还没有基线，必须按「变更」处理，否则
+                # 内存池/时间线/订阅会一直停在旧池上（改池不生效，只能重启）。
+                changed_pools |= {pid for pid in all_pool_ids if pid not in snapshot}
                 if not changed_pools:
                     return  # digest 未变：零操作、零写入
 

@@ -148,6 +148,50 @@ def test_removed_stock_dropped_from_pool_not_from_positions(db):
     assert strat_ctx.positions["000001.SZ"] is pos  # 持仓未被动
 
 
+def test_rebind_pool_hot_switch_without_restart(db):
+    """运行中换池（挂接改写组合 stock_pool_id）→ 下一轮 tick 自动切到新池。
+
+    实盘挂的是固定版本池，新一期 = 新池行。若只缓存启动时的池映射、且新池
+    不在 digest 基线里，换池就得重启会话才生效（等于链路断开）。
+    """
+    from core.models import Formula, LiveSessionPortfolio, PortfolioStrategy, Strategy
+
+    old_pool = _mk_pool(db, code="SEL_GROWTH_20261210", codes=("600000.SH",))
+    new_pool = _mk_pool(db, code="SEL_GROWTH_20261211", codes=("000001.SZ",))
+    ps = PortfolioStrategy(name="ps", stock_pool_id=old_pool.id)
+    db.add(ps)
+    db.flush()
+    formula = Formula(name="open_formula", content="REF(CLOSE,1)")
+    db.add(formula)
+    db.flush()
+    st = Strategy(portfolio_id=ps.id, name="s1", formula_id=formula.id,
+                  period="1d", role="master")
+    db.add(st)
+    db.flush()
+    db.add(LiveSessionPortfolio(session_id=7, portfolio_strategy_id=ps.id))
+    db.commit()
+
+    poller = _FakePoller()
+    ps_id, new_id, sid = ps.id, new_pool.id, st.id
+    strat_ctx = SimpleNamespace(strategy_id=sid, stock_pool={"600000.SH"}, positions={})
+    port = SimpleNamespace(portfolio_id=ps_id, strategies=[strat_ctx])
+    eng = _engine(db, {ps_id: old_pool.id}, {sid: old_pool.id},
+                  {old_pool.id: compute_digest(["600000.SH"])}, poller, [port])
+    eng._pool_codes_by_portfolio = {ps_id: {"600000.SH"}}
+
+    # 换池：bind_session 只改组合绑定，不重启会话
+    ps.stock_pool_id = new_id
+    db.commit()
+
+    le.LiveEngine._refresh_pool_codes(eng)
+
+    assert eng._port_pool_ids == {ps_id: new_id}
+    assert eng._strategy_pool_ids == {sid: new_id}
+    assert strat_ctx.stock_pool == {"000001.SZ"}
+    assert eng._pool_codes_by_portfolio[ps_id] == {"000001.SZ"}
+    assert "000001.SZ" in poller.added
+
+
 def test_pit_timeline_rebuilt_and_history_union_kept_for_attribution(db):
     """PIT 组合热更新：新区间放行新票；历史成分仍归本组合但不可买入。"""
     old_codes = ("600000.SH",)

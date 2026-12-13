@@ -379,6 +379,17 @@ def test_bind_session_to_version_pool_and_rollback(imported):
     assert binding["items"][0]["pool_kind"] == "version"
     assert binding["items"][0]["frozen"] is True
     assert binding["items"][0]["as_of"] == "2026-11-13"
+    # 当前就是最新一期 → 不提示换池
+    assert binding["items"][0]["latest_version_code"] == "SEL_VALUE_20261113"
+    assert binding["items"][0]["latest_version_stale"] is False
+
+    # 新一期发布（只多一行版本池，不改旧池）→ 挂接面板提示「有新一期可换」
+    db.add(StockPool(code="SEL_VALUE_20261120", name="价值选股 2026-11-20"))
+    db.commit()
+    binding = pool_svc.session_binding(db, session.id)
+    assert binding["items"][0]["latest_version_code"] == "SEL_VALUE_20261120"
+    assert binding["items"][0]["latest_version_as_of"] == "2026-11-20"
+    assert binding["items"][0]["latest_version_stale"] is True
 
     # 序列池禁止挂实盘（会随新快照漂移）
     with pytest.raises(pool_svc.PoolBindError, match="版本池"):

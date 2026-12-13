@@ -3461,6 +3461,12 @@ def _pool_stocks(ps, db: Session, include_historical: bool = False) -> list:
         for (code,) in hist:
             if code and code not in seen:
                 seen.append(code)
+        # 序列池的历史期（回放补建在 selection_pool_intervals）：当时在池、现已
+        # 剔除的票也必须取到行情，否则按日取成分后它们仍然产不出信号。
+        from core.services.selection_pool_service import pit_interval_codes
+        for code in pit_interval_codes(db, sorted(pool_ids)):
+            if code not in seen:
+                seen.append(code)
     return seen
 
 
@@ -3498,6 +3504,11 @@ def build_pool_timeline(db: Session, ps, end: Optional[date] = None):
     rows = query.order_by(
         StockPoolMembership.stock_code,
         StockPoolMembership.effective_from).all()
+    # 序列池的历史期（2024-04-30 起，由回放补建在 selection_pool_intervals）也并入
+    # 时间轴：memberships 只累积最近几期，缺了这段就会「无覆盖 → fail-open 回落
+    # 当前成分」，历史回测于是用今天的股池判定信号。
+    from core.services.selection_pool_service import pit_interval_rows
+    rows = list(rows) + pit_interval_rows(db, sorted(pool_ids), end)
     return build_pool_timeline_from_rows(rows)
 
 

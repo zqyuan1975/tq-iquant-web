@@ -17,7 +17,7 @@
 from __future__ import annotations
 
 import re
-from datetime import date
+from datetime import date, timedelta
 from typing import Any, Dict, List, Optional
 
 from sqlalchemy import func
@@ -136,6 +136,89 @@ def _selection_interval_counts(db: Session,
     return {pool_id: by_key.get(key, 0) for (pool_id, key) in pairs}
 
 
+def _selection_key_map(db: Session, pools: List[StockPool]) -> Dict[str, str]:
+    """序列池 code → 方案 pool_key（只映射 active 方案；版本池/其它池不映射）。"""
+    from core.models.selection import SelectionScheme
+    from core.selection.replay import series_pool_code
+
+    keys = [key for (key,) in (db.query(SelectionScheme.pool_key)
+                               .filter(SelectionScheme.status == "active")
+                               .distinct().all())]
+    key_by_code = {series_pool_code(key): key for key in keys}
+    return {pool.code: key_by_code[pool.code]
+            for pool in pools if pool.code in key_by_code}
+
+
+def pit_interval_rows(db: Session, pool_ids: List[int],
+                      end: Optional[date] = None) -> List[Dict[str, Any]]:
+    """序列池历史成分区间（selection_pool_intervals）→ 回测 PIT 行。
+
+    交付/发布只往 ``stock_pool_memberships`` 累积「最近几期」；2024-04-30 起的
+    历史期由回放写进 ``selection_pool_intervals``。回测引擎若只读前者，早于最近
+    一批交付的日期就没有区间 → fail-open 回落当前成分，历史信号用的是今天的股池。
+
+    重叠窗口以 memberships 为准：区间行截到该池最早一条 membership 之前（回放
+    留下的开口区间若继续生效，会把「已交付后剔除」的票一直当成在池）。
+    """
+    if not pool_ids:
+        return []
+    from core.models.selection import SelectionPoolInterval
+
+    pools = db.query(StockPool).filter(StockPool.id.in_(pool_ids)).all()
+    key_by_code = _selection_key_map(db, pools)
+    code_by_id = {pool.id: pool.code for pool in pools}
+    keys = sorted(set(key_by_code.values()))
+    if not keys:
+        return []
+    first_member_day: Dict[str, date] = {}
+    for pool_id, day in (db.query(StockPoolMembership.pool_id,
+                                  func.min(StockPoolMembership.effective_from))
+                         .filter(StockPoolMembership.pool_id.in_(
+                             [p.id for p in pools]))
+                         .group_by(StockPoolMembership.pool_id).all()):
+        key = key_by_code.get(code_by_id.get(pool_id))
+        if key and day and (key not in first_member_day or day < first_member_day[key]):
+            first_member_day[key] = day
+    query = (db.query(SelectionPoolInterval)
+             .filter(SelectionPoolInterval.pool_key.in_(keys)))
+    if end is not None:
+        query = query.filter(SelectionPoolInterval.effective_from <= end)
+    rows: List[Dict[str, Any]] = []
+    for row in query.order_by(SelectionPoolInterval.code,
+                              SelectionPoolInterval.effective_from).all():
+        cut = first_member_day.get(row.pool_key)
+        if row.effective_from is None:
+            continue
+        if cut is not None:
+            if row.effective_from >= cut:
+                continue        # 落在 memberships 覆盖窗内：以交付数据为准
+            if row.effective_to is None or row.effective_to >= cut:
+                rows.append({"stock_code": row.code,
+                             "effective_from": row.effective_from,
+                             "effective_to": cut - timedelta(days=1)})
+                continue
+        rows.append({"stock_code": row.code,
+                     "effective_from": row.effective_from,
+                     "effective_to": row.effective_to})
+    return rows
+
+
+def pit_interval_codes(db: Session, pool_ids: List[int]) -> List[str]:
+    """序列池历史区间出现过的全部代码（回测取行情用：当时在池、现已剔除的票）。"""
+    if not pool_ids:
+        return []
+    from core.models.selection import SelectionPoolInterval
+
+    pools = db.query(StockPool).filter(StockPool.id.in_(pool_ids)).all()
+    keys = sorted(set(_selection_key_map(db, pools).values()))
+    if not keys:
+        return []
+    return sorted({code for (code,) in
+                   db.query(SelectionPoolInterval.code)
+                   .filter(SelectionPoolInterval.pool_key.in_(keys))
+                   .distinct().all() if code})
+
+
 def resolve_pool(db: Session, pool_id: int,
                  day: Optional[date] = None) -> Dict[str, Any]:
     """按日期解析池成分（PIT）。
@@ -220,6 +303,24 @@ def _linked_portfolios(db: Session, session_id: int) -> List[PortfolioStrategy]:
     return out
 
 
+def _latest_version_pool(db: Session, pool_code: str) -> Optional[StockPool]:
+    """同风格最近一期版本池（当前已是最近一期时返回自身）。
+
+    实盘挂的是固定版本池：新一期发布只会多一行池记录，不会改旧池。挂接面板
+    靠这里判断「是不是还挂着旧一期、要不要换」。
+    """
+    if _kind(pool_code) != "version":
+        return None
+    base = pool_code[:-9]
+    rows = (db.query(StockPool).filter(StockPool.code.like(base + "_%"))
+            .order_by(StockPool.code.desc()).all())
+    for row in rows:
+        code = str(row.code or "")
+        if _VERSION_SUFFIX.search(code) and code[:-9] == base:
+            return row
+    return None
+
+
 def session_binding(db: Session, session_id: int) -> Dict[str, Any]:
     session = db.get(LiveSession, session_id)
     if session is None:
@@ -232,6 +333,7 @@ def session_binding(db: Session, session_id: int) -> Dict[str, Any]:
             snap = (db.query(SelectionSnapshot)
                     .filter_by(published_pool_id=pool.id)
                     .order_by(SelectionSnapshot.id.desc()).first())
+        latest = _latest_version_pool(db, pool.code) if pool else None
         items.append({
             "portfolio_strategy_id": ps.id,
             "portfolio_name": ps.name,
@@ -242,6 +344,13 @@ def session_binding(db: Session, session_id: int) -> Dict[str, Any]:
             "as_of": snap.as_of.isoformat() if snap and snap.as_of else None,
             "frozen": bool(snap.frozen) if snap else None,
             "pool_pit_enabled": bool(ps.pool_pit_enabled),
+            # 同风格最新一期：stale=True 表示还挂着旧一期，可换池
+            "latest_version_pool_id": latest.id if latest else None,
+            "latest_version_code": latest.code if latest else None,
+            "latest_version_as_of": (
+                "%s-%s-%s" % (latest.code[-8:-4], latest.code[-4:-2], latest.code[-2:])
+                if latest else None),
+            "latest_version_stale": bool(latest and pool and latest.id != pool.id),
         })
     return {"session_id": session.id, "session_name": session.name,
             "items": items}

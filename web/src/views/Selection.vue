@@ -1930,10 +1930,16 @@ async function delMember(mid: number) {
             {{ it.portfolio_name }} → {{ it.pool_code || '（未设置）' }}
             <span v-if="it.pool_kind">[{{ it.pool_kind === 'version' ? '条件池版本' : it.pool_kind === 'series' ? '条件池序列' : '既有池' }}]</span>
             · PIT {{ it.pool_pit_enabled ? '开' : '关' }}
+            <span v-if="it.latest_version_stale" class="badge badge-orange" style="margin-left:4px"
+                  :title="'同风格最新一期 ' + (it.latest_version_as_of || '') + ' 已发布：选中该版本池后点「挂所选池」即可换池'">
+              有新一期 {{ it.latest_version_as_of }} 可换
+            </span>
           </span>
         </p>
         <p class="hint">
           只能挂版本池（frozen 快照），挂接后组合的 pool_pit_enabled 自动打开；
+          换池只改组合绑定，<b>运行中的会话下一轮 tick 自动按新池判定信号，不用重启</b>
+          （新一期先出可用「有新一期可换」提示）；
           「回退」按挂接前的池恢复，避免影响既有四池配置。
         </p>
       </div>

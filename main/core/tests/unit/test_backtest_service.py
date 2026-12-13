@@ -27,7 +27,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from core.models import (
-    Base, StockPool, StockPoolStock, Formula, FormulaSignal,
+    Base, StockPool, StockPoolStock, StockPoolMembership, Formula, FormulaSignal,
     PortfolioStrategy, Strategy, BacktestRecord,
     BacktestTrade, BacktestDailySnapshot, BacktestEvaluation,
     BacktestDecisionEvent,
@@ -35,6 +35,7 @@ from core.models import (
     BacktestMarketRegimeAnalysis,
     BacktestPersistenceAnalysis,
 )
+from core.models.selection import SelectionScheme, SelectionPoolInterval
 from core.services import backtest_service as svc
 
 
@@ -1267,6 +1268,40 @@ def test_pool_stocks_and_composition_are_stable_sorted(db_session):
         "000001.SZ", "000002.SZ", "600000.SH"]
     assert svc.pool_composition(ps, db_session) == {
         str(pool_id): ["000001.SZ", "000002.SZ", "600000.SH"]}
+
+
+def test_build_pool_timeline_merges_selection_intervals(db_session):
+    """序列池历史期（selection_pool_intervals）并入回测 PIT 时间轴。
+
+    交付只往 memberships 累积最近几期；2024-04-30 起的历史期在选股区间表里。
+    只读 memberships 时，早于最近交付的日期没有区间 → 引擎 fail-open 回落当前
+    成分（历史信号用的其实是今天的股池），回测失真。
+    """
+    ps, _ = _seed(db_session)
+    series = StockPool(code="SEL_GROWTH", name="成长选股序列")
+    db_session.add(series)
+    db_session.add(SelectionScheme(code="growth", name="成长", pool_key="growth"))
+    db_session.flush()
+    db_session.add_all([
+        # 最近一期交付：memberships 有区间（开口）
+        StockPoolMembership(pool_id=series.id, stock_code="000001.SZ",
+                            effective_from=date(2026, 12, 2), effective_to=None),
+        # 历史期：只落在 selection_pool_intervals（回放补建，末条常是开口区间）
+        SelectionPoolInterval(pool_key="growth", code="600000.SH",
+                              effective_from=date(2024, 4, 30),
+                              effective_to=None, source="backfill"),
+    ])
+    ps.stock_pool_id = series.id
+    db_session.commit()
+
+    tl = svc.build_pool_timeline(db_session, ps, date(2026, 12, 10))
+
+    assert tl.coverage_from == date(2024, 4, 30)
+    assert tl.codes_on(date(2025, 6, 30)) == ("600000.SH",)
+    # 进入交付窗口后以 memberships 为准：回放的开口区间不能把老成分续到最新日
+    assert tl.codes_on(date(2026, 12, 5)) == ("000001.SZ",)
+    # 历史成分必须进入候选股票：当时在池、现已剔除的票也要取行情，否则无信号
+    assert "600000.SH" in svc._pool_stocks(ps, db_session, include_historical=True)
 
 
 def test_build_index_close_series_batches_codes_and_skips_missing(monkeypatch):
@@ -3687,7 +3722,15 @@ def test_pool_pit_marker_from_snapshot():
                           "source": "run_override", "digest": "abcdef"},
     }))
     assert on == {"enabled": True, "interval_count": 12,
-                  "source": "run_override", "digest": "abcdef"}
+                  "source": "run_override", "digest": "abcdef",
+                  "coverage_from": None, "coverage_open": False, "quality": None}
+    # 覆盖区间口径（快照里带了就透出，列表页/详情页据此提示「从哪天起才真正生效」）
+    covered = svc.pool_pit_from_snapshot({"pool_timeline": {
+        "enabled": True, "coverage_from": "2024-04-30",
+        "coverage_open": True, "quality": "in_date_only"}})
+    assert covered["coverage_from"] == "2024-04-30"
+    assert covered["coverage_open"] is True
+    assert covered["quality"] == "in_date_only"
     off = svc.pool_pit_from_snapshot({"pool_timeline": {"enabled": False}})
     assert off["enabled"] is False
     assert off["interval_count"] == 0

@@ -11,6 +11,7 @@
 路由层仅剩 HTTP 入口 + 资源校验(404) + 异常翻译 + ok/err 包装。
 """
 import logging
+import re
 from datetime import date
 
 from sqlalchemy.exc import IntegrityError
@@ -22,6 +23,26 @@ from core.tq.data import TQData
 from core.tq.utils import TDXConnectionError
 
 logger = logging.getLogger(__name__)
+
+# 平台内部池的版本池（SEL_风格_YYYYMMDD）与序列池（SEL_风格）共用 stock_pools 表：
+# 条件选股每跑一期生成一个版本池，历史期只供回测按日取用（PIT），列表不铺开。
+INTERNAL_PREFIX = "SEL_"
+_VERSION_SUFFIX = re.compile(r"_\d{8}$")
+
+
+def _internal_versions(pools) -> dict[str, dict]:
+    """内部池 code → {latest: 最近一期 YYYYMMDD, count: 版本池总期数}。"""
+    out: dict[str, dict] = {}
+    for p in pools:
+        code = str(getattr(p, "code", "") or "")
+        if not code.startswith(INTERNAL_PREFIX) or not _VERSION_SUFFIX.search(code):
+            continue
+        base, day = code[:-9], code[-8:]
+        info = out.setdefault(base, {"latest": "", "count": 0})
+        info["count"] += 1
+        if day > info["latest"]:
+            info["latest"] = day
+    return out
 
 
 def _today() -> date:
@@ -84,12 +105,17 @@ def list_tdx_pools(db: Session) -> list[dict]:
     - origin: tdx=通达信板块/残留；internal=平台内部池（SEL_ 前缀，选股发布生成，
       可经「推送到通达信」写入自定义板块；镜像板块不重复列出）
 
+    平台内部池只列**每个风格的序列池**（SEL_风格）一行，并带 latest_version_date /
+    version_count：条件选股每跑一期会多一个版本池（SEL_风格_YYYYMMDD），历史期
+    只在回测中按日期取用，不在列表铺开（否则一次全量发布就是几百行）。
+
     抛 TDXConnectionError：通达信不可达，或**连通但未取到板块列表**（≠ 板块被删）。
     """
     tdx_pools = TQData().get_stock_pools()  # 抛 TDXConnectionError
 
     local_pools = db.query(StockPool).all()
-    internal_prefix = "SEL_"
+    internal_prefix = INTERNAL_PREFIX
+    internal_versions = _internal_versions(local_pools)
     # 通达信连通但返回空列表时，**不能当成「板块全被删」**：get_user_sector 在
     # TQ 抖动/重连窗口里会「打印型失败」返回 []（SDK 不抛异常），而下面的口径会把
     # 每个本地池判成 exists_in_tdx=False——前端显示「通达信已删除」并带删除按钮，
@@ -145,6 +171,11 @@ def list_tdx_pools(db: Session) -> list[dict]:
         if p.code not in tdx_codes:
             count = db.query(StockPoolStock).filter(StockPoolStock.pool_id == p.id).count()
             internal = p.code.startswith(internal_prefix)
+            # 版本池（SEL_风格_YYYYMMDD）是历史期快照，只在回测中按日取用，
+            # 列表里由所属风格的序列池一行代表（带最新一期日期），此处跳过。
+            if internal and _VERSION_SUFFIX.search(p.code):
+                continue
+            version_info = internal_versions.get(p.code) if internal else None
             result.append({
                 "code": p.code,
                 "name": p.name,
@@ -155,6 +186,10 @@ def list_tdx_pools(db: Session) -> list[dict]:
                 "pool_id": p.id,
                 "member_version": int(getattr(p, "member_version", 0) or 0),
                 "last_change_at": getattr(p, "last_change_at", None),
+                # 最近一期版本池日期（YYYYMMDD）与历史期数：仅供前端展示口径，
+                # 历史期本身仍留在库里供回测按日取成分。
+                "latest_version_date": version_info["latest"] if version_info else None,
+                "version_count": version_info["count"] if version_info else 0,
             })
     return result
 

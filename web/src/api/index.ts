@@ -67,6 +67,10 @@ export interface TdxPoolItem {
   pool_id?: number | null
   member_version?: number
   last_change_at?: string | null
+  // 平台内部池：列表只列序列池一行，历史版本池（SEL_风格_YYYYMMDD）不铺开，
+  // 仅供回测按日取用；latest_version_date=最近一期（YYYYMMDD），version_count=总期数
+  latest_version_date?: string | null
+  version_count?: number
 }
 
 // 股票池成分变更历史条目（GET /stock-pools/{pool_id}/changes）
@@ -6205,6 +6209,11 @@ export interface SelectionSessionBindingItem {
   as_of: string | null
   frozen: boolean | null
   pool_pit_enabled: boolean
+  // 同风格最新一期版本池：stale=true 表示会话还挂着旧一期，可换池
+  latest_version_pool_id?: number | null
+  latest_version_code?: string | null
+  latest_version_as_of?: string | null
+  latest_version_stale?: boolean
 }
 
 export interface SelectionSessionBinding {

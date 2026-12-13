@@ -78,3 +78,24 @@ def test_real_residue_still_flagged_when_tdx_has_other_pools(db, monkeypatch):
     gone = next(r for r in rows if r["code"] == "GONE_POOL")
     assert gone["exists_in_tdx"] is False
     assert gone["synced"] is True
+
+
+def test_internal_version_pools_collapsed_to_latest(db, monkeypatch):
+    """平台内部池每个风格只列一行：历史版本池不铺开，只带最近一期日期与期数。
+
+    594 行（27 风格 × 21 期 + 27 序列池）全部展示会把页面撑爆；历史期留在库里
+    供回测按日期取成分（PIT），列表只给「最近一期」口径。
+    """
+    _pool(db, "SEL_GROWTH", "成长选股序列")
+    _pool(db, "SEL_GROWTH_20240430", "成长选股 2024-04-30")
+    _pool(db, "SEL_GROWTH_20261210", "成长选股 2026-12-10")
+    monkeypatch.setattr(svc.TQData, "get_stock_pools", lambda self: [])
+
+    rows = svc.list_tdx_pools(db)
+
+    codes = [r["code"] for r in rows]
+    assert codes == ["SEL_GROWTH"]          # 版本池两期都不在列表
+    row = rows[0]
+    assert row["origin"] == "internal"
+    assert row["latest_version_date"] == "20261210"
+    assert row["version_count"] == 2

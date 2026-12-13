@@ -208,38 +208,59 @@ describe('StockPools.vue', () => {
     w.unmount()
   })
 
-  it('平台内部池默认折叠：显分组头与数量，内部池行不渲染；点开后显示、再点收起', async () => {
-    ;(getTdxPools as any).mockResolvedValue([
+  it('平台内部池默认折叠：每风格只列最近一期，分组头带最新一期与历史期数；点开显示、再点收起', async () => {
+    ; (getTdxPools as any).mockResolvedValue([
       ...mockTdxPools,
+      // 后端已按风格收敛：只返回序列池一行，并带最近一期日期与版本总期数
       { code: 'SEL_INDUSTRY_AGRICULTURE', name: '行业_农业选股', synced: false,
-        exists_in_tdx: false, stock_count: 68, origin: 'internal' },
-      { code: 'SEL_GROWTH_20240430', name: '成长选股 2024-04-30', synced: false,
-        exists_in_tdx: false, stock_count: 100, origin: 'internal' },
+        exists_in_tdx: false, stock_count: 68, origin: 'internal',
+        latest_version_date: '20261210', version_count: 21 },
+      { code: 'SEL_GROWTH', name: '成长选股序列', synced: false,
+        exists_in_tdx: false, stock_count: 100, origin: 'internal',
+        latest_version_date: '20261210', version_count: 21 },
     ])
     const w = mount(StockPools)
     await flushPromises()
 
-    // 默认折叠：只有通达信 3 行 + 1 个分组头，内部池 2 行不渲染
+    // 默认折叠：只有通达信 3 行 + 1 个分组头，内部池行不渲染
     expect(w.findAll('tbody tr').length).toBe(4)
     const toggle = w.find('[data-test="internal-pool-toggle"] button')
     expect(toggle.exists()).toBe(true)
-    expect(toggle.text()).toContain('展开平台内部池（2 个）')
+    const headerText = toggle.text()
+    expect(headerText).toContain('展开平台内部池（2 个风格')
+    expect(headerText).toContain('最新一期 2026-12-10')
+    expect(headerText).toContain('历史 40 期仅供回测按日取用')
     expect(toggle.attributes('aria-expanded')).toBe('false')
     expect(w.text()).not.toContain('SEL_INDUSTRY_AGRICULTURE')
-    expect(w.text()).not.toContain('成长选股 2024-04-30')
 
-    // 展开：内部池行出现，按钮变「收起」
+    // 展开：内部池行出现（每风格一行），带「最新一期」标记，按钮变「收起」
     await toggle.trigger('click')
     expect(w.findAll('tbody tr').length).toBe(6)
     expect(w.text()).toContain('SEL_INDUSTRY_AGRICULTURE')
-    expect(w.text()).toContain('成长选股 2024-04-30')
     expect(w.text()).toContain('平台内部池')
-    expect(w.find('[data-test="internal-pool-toggle"] button').text()).toContain('收起平台内部池（2 个）')
+    expect(w.text()).toContain('最新一期 2026-12-10')
+    expect(w.find('[data-test="internal-pool-toggle"] button').text()).toContain('收起平台内部池（2 个风格')
 
     // 收起：恢复 4 行
     await w.find('[data-test="internal-pool-toggle"] button').trigger('click')
     expect(w.findAll('tbody tr').length).toBe(4)
-    expect(w.text()).not.toContain('SEL_GROWTH_20240430')
+    expect(w.text()).not.toContain('SEL_INDUSTRY_AGRICULTURE')
+  })
+
+  it('平台内部池尚无版本池时只标「平台内部池」，不误标「通达信已删除」', async () => {
+    ; (getTdxPools as any).mockResolvedValue([
+      ...mockTdxPools,
+      { code: 'SEL_EMPTY', name: '空风格选股序列', synced: true, exists_in_tdx: false,
+        stock_count: 0, origin: 'internal', latest_version_date: null, version_count: 0 },
+    ])
+    const w = mount(StockPools)
+    await flushPromises()
+    await w.find('[data-test="internal-pool-toggle"] button').trigger('click')
+
+    const row = w.findAll('tbody tr').find(r => r.text().includes('SEL_EMPTY'))!
+    expect(row.text()).toContain('平台内部池')
+    expect(row.text()).not.toContain('通达信已删除')
+    expect(w.find('[data-test="internal-pool-toggle"] button').text()).toContain('平台内部池（1 个风格）')
   })
 
   it('无内部池时不渲染分组头（向后兼容：仅通达信 3 行）', async () => {
