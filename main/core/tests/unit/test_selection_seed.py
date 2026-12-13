@@ -92,6 +92,60 @@ def test_export_only_selection_scope(tmp_path: Path):
     assert stats["gz_bytes"] > 0
 
 
+def test_export_includes_index_pool_history(tmp_path: Path):
+    ddl = list(DDL)
+    ddl[9] = ("create table stock_pools(id integer primary key, name text, "
+              "code text unique, source text, index_code text)")
+    src = tmp_path / "src.db"
+    con = _make_db(src, ddl)
+    con.executemany("insert into selection_schemes values(?,?,?,?)", [
+        (1, "growth", "成长", 1), (2, "value", "价值", 1)])
+    con.execute("insert into selection_scheme_versions values(1,1,1)")
+    con.execute("insert into selection_wh_meta values(1,'2026-11-24',2)")
+    con.executemany("insert into selection_wh_stocks values(?,?)",
+                    [("000001.SZ", "平安银行"), ("600000.SH", "浦发银行")])
+    con.executemany("insert into selection_wh_daily values(?,?,?)",
+                    [("000001.SZ", "2026-11-24", 10.0),
+                     ("600000.SH", "2026-11-24", 9.0)])
+    con.execute("insert into selection_snapshots values(1,'2026-11-24')")
+    con.execute("insert into selection_snapshot_stocks values(1,1,'000001.SZ')")
+    con.execute("insert into selection_pool_intervals values(1,'growth','000001.SZ')")
+    con.executemany("insert into stock_pools values(?,?,?,?,?)", [
+        (5, "成长选股序列", "SEL_GROWTH", None, None),
+        (1, "成长精选", "CCJX", None, None),
+        (6, "沪深300成分股", "000300", "tq_index", "000300"),
+        (7, "手工板块", "CCJX2", "tdx", None),
+    ])
+    con.executemany("insert into stock_pool_stocks values(?,?,?)", [
+        (1, 5, "000001.SZ"), (2, 1, "600000.SH"), (3, 6, "600000.SH")])
+    con.executemany("insert into stock_pool_memberships values(?,?,?,?)", [
+        (1, 5, "000001.SZ", "sync"), (2, 1, "600000.SH", "manual"),
+        (3, 6, "600000.SH", "index_history"), (4, 7, "000002.SZ", "manual")])
+    con.execute("insert into accounts values(1,'实盘账户密钥')")
+    con.commit()
+    con.close()
+
+    out = tmp_path / "seed.sqlite3.gz"
+    export_seed(src, out)
+    raw = tmp_path / "seed.sqlite3"
+    with gzip.open(out, "rb") as fin, raw.open("wb") as fout:
+        fout.write(fin.read())
+    con = sqlite3.connect(str(raw))
+    codes = {r[0] for r in con.execute("select code from stock_pools")}
+    sources = {r[0] for r in con.execute(
+        "select distinct source from stock_pool_memberships")}
+    assert {"SEL_GROWTH", "000300"} <= codes
+    assert "CCJX" not in codes
+    assert "index_history" in sources
+    assert con.execute(
+        "select count(*) from stock_pools where source='tq_index'"
+    ).fetchone()[0] == 1
+    assert con.execute(
+        "select count(*) from stock_pool_memberships where source='index_history'"
+    ).fetchone()[0] == 1
+    con.close()
+
+
 def test_import_into_empty_db(tmp_path: Path):
     src = tmp_path / "src.db"
     _seed_source(src)

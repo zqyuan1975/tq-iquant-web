@@ -3,7 +3,9 @@
 从生产库**只读**导出一份仅含条件选股数据的 SQLite 种子文件，供封装版首次启动导入。
 范围白名单：
 - 全部 ``selection_*`` 表（方案/版本/行业成员/宽库/快照/回放产物/历史池区间）；
-- ``stock_pools`` 中 ``SEL_`` 前缀（选股发布生成）的池，及其成分与成员关系。
+- ``stock_pools`` 中 ``SEL_`` 前缀（选股发布生成）的池，及其成分与成员关系；
+- ``source='tq_index'`` 的指数成分股池，及其当前成分与 ``index_history`` 历史调仓区间，
+  供 PIT 回测与实盘热换池在新装版开箱可用。
 
 实盘账户、持仓、订单、决策事件、成交、回测、分钟库、日志一律不进入种子。
 """
@@ -22,6 +24,7 @@ from typing import Dict, List
 SELECTION_PREFIX = "selection_"
 POOL_TABLES = ("stock_pools", "stock_pool_stocks", "stock_pool_memberships")
 POOL_CODE_PREFIX = "SEL_"
+INDEX_POOL_SOURCE = "tq_index"
 #: 白名单外的必带历史/基础数据（2026-12-02）：
 #: - corporate_actions：精确复权记账依赖，缺了 exact 档会把全市场标
 #:   corporate_actions_missing；
@@ -39,6 +42,7 @@ AS_OF_SOURCES = (
     ("board_industry_snapshots", "as_of"),
     ("board_stock_snapshots", "as_of"),
     ("corporate_actions", "ex_date"),
+    ("stock_pool_memberships", "effective_from"),
 )
 # 导入时的父表→子表顺序（SQLite 默认不校验外键，顺序只为可读性）
 IMPORT_ORDER = (
@@ -162,10 +166,19 @@ def export_seed(source: Path, out_gz: Path, *, keep_raw: bool = False,
         keep.update(t for t in POOL_TABLES if t in _table_names(dst))
         keep.update(t for t in EXTRA_TABLES if t in _table_names(dst))
         _drop_objects(dst, keep=keep)
-        # 池表按 SEL_ 前缀裁剪（选股发布生成的池；通达信导入/手工池不随包）
+        # 池表裁剪：保留 SEL_ 内部池 + tq_index 指数池；通达信导入/手工池不随包。
+        # 老种子测试表可能没有 source 列，此时按前缀兼容。
         if "stock_pools" in keep:
-            dst.execute("DELETE FROM stock_pools WHERE code NOT LIKE ?",
-                        (POOL_CODE_PREFIX + "%",))
+            pool_columns = {
+                r[1] for r in dst.execute('PRAGMA table_info("stock_pools")')}
+            if "source" in pool_columns:
+                dst.execute(
+                    "DELETE FROM stock_pools WHERE code NOT LIKE ? "
+                    "AND coalesce(source, '') <> ?",
+                    (POOL_CODE_PREFIX + "%", INDEX_POOL_SOURCE))
+            else:
+                dst.execute("DELETE FROM stock_pools WHERE code NOT LIKE ?",
+                            (POOL_CODE_PREFIX + "%",))
             if "stock_pool_stocks" in keep:
                 dst.execute("DELETE FROM stock_pool_stocks WHERE pool_id NOT IN "
                             "(SELECT id FROM stock_pools)")
