@@ -5,6 +5,7 @@ from dataclasses import replace
 import json
 import logging
 import bisect
+import time
 from statistics import median
 
 from .portfolio import Portfolio
@@ -1511,6 +1512,10 @@ class BacktestEngine:
                 on_progress(int((i + 1) * 100 / total_bars))
 
         # 6. flush 最后一日的 pending 快照（无后续跨日触发）
+        # 收尾分段计时（2026-12-14）：进度到 100% 只代表**逐 bar 循环**结束，
+        # 之后还有快照收尾/评估/审计等收尾段（实测 229 交易日回测里占 ~28s，
+        # 但此前无日志，无法判断归属）。此处只加计时日志，不改任何行为。
+        _t_tail = time.perf_counter()
         if pending_snap is not None:
             snapshots.append(pending_snap)
             for s_snap in pending_strategy_snaps:
@@ -1519,6 +1524,9 @@ class BacktestEngine:
         # 7. 补算最后一日 daily_loss（#8 对齐实盘 14:30 时点：循环内 update 只在
         #    跨日时补算上一日，最后一日无后续跨日触发，需显式收尾）
         portfolio.risk_manager.finalize_last_day(portfolio.account.initial_capital)
+        logger.info("[回测引擎] 收尾-快照与冷静期: %.2fs",
+                    time.perf_counter() - _t_tail)
+        _t_eval = time.perf_counter()
 
         # 基准序列喂 Evaluator
         # 形如 [{"value": Decimal}]。无任何基准值 → 传 None，benchmark_return 同样为 None。
@@ -1529,6 +1537,8 @@ class BacktestEngine:
         evaluations = Evaluator().evaluate(
             snapshots, benchmark_data=bench_series, trades=trades,
             initial_capital=portfolio.account.initial_capital)
+        logger.info("[回测引擎] 收尾-组合评估: %.2fs", time.perf_counter() - _t_eval)
+        _t_steval = time.perf_counter()
         # 策略层评估：复用 Evaluator，喂入该策略快照 + 该策略 trades（按 strategy_id 过滤）。
         # 传入 bench_series 使策略层也能计算基准相对指标（beta/alpha/IR/捕获率等）。
         strategy_evaluations: Dict[int, dict] = {}
@@ -1545,6 +1555,9 @@ class BacktestEngine:
         # D9：回测结束仍有未成交信号（1w/1mon 等长周期信号需后续同周期 bar 才能
         # 成交，短区间内可能永不触发）。计数随结果返回，服务层追加到 warnings 便于
         # 用户识别「策略信号没做进去」而不是误以为策略没出信号。
+        logger.info("[回测引擎] 收尾-策略层评估: %.2fs",
+                    time.perf_counter() - _t_steval)
+        _t_audit = time.perf_counter()
         pending_summary = [
             {
                 "stock_code": o.stock_code,
@@ -1578,6 +1591,8 @@ class BacktestEngine:
                     "enabled": False, "status": "invalid",
                     "reason": str(exc),
                 }
+        logger.info("[回测引擎] 收尾-审计与上报聚合: %.2fs",
+                    time.perf_counter() - _t_audit)
         return {
             "trades": trades,
             "snapshots": snapshots,
@@ -3071,8 +3086,14 @@ def _daily_close_series(klines: dict) -> Dict[str, tuple]:
         if "datetime" not in df.columns or close_col is None:
             continue
         by_day = {}
-        for idx, (stamp, close) in enumerate(zip(df["datetime"].to_list(),
-                                                 df[close_col].to_list())):
+        # 2026-12-14 性能修复：旧实现在**逐行循环里**调用 ``df[open_col].to_list()``，
+        # 相当于每行都把整列复制一遍 → O(bars² × codes)。实测 667 根 × 1228 只 =
+        # 5.5 亿次元素转换 ≈ 12–32s（回测「收尾」段的真实大头）；十年 × 5000 只
+        # 会放大到小时级（这正是长区间回测慢到 8.5h 的元凶之一）。列只取一次。
+        stamps = df["datetime"].to_list()
+        closes_col = df[close_col].to_list()
+        opens_col = df[open_col].to_list() if open_col is not None else None
+        for idx, (stamp, close) in enumerate(zip(stamps, closes_col)):
             try:
                 ts = stamp.to_pydatetime() if hasattr(stamp, "to_pydatetime") else stamp
                 value = float(close)
@@ -3081,9 +3102,9 @@ def _daily_close_series(klines: dict) -> Dict[str, tuple]:
             if not isinstance(ts, datetime) or value <= 0:
                 continue
             open_value = value
-            if open_col is not None:
+            if opens_col is not None:
                 try:
-                    raw_open = float(df[open_col].to_list()[idx])
+                    raw_open = float(opens_col[idx])
                     if raw_open > 0:
                         open_value = raw_open
                 except (TypeError, ValueError, IndexError):
