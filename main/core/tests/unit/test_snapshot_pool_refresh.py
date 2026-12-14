@@ -1,0 +1,129 @@
+"""权重快照池增量刷新：digest 驱动、本地文件、不占 TQ 通道。"""
+from datetime import date
+
+import polars as pl
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from core.models import (
+    Base, PoolChangeLog, StockPool, StockPoolMembership, StockPoolSnapshot,
+    StockPoolStock,
+)
+from core.services.pool_change_service import compute_digest
+from core.services.snapshot_pool_refresh import (
+    SNAPSHOT_CODES, SnapshotRefreshError, refresh_snapshot_pools,
+)
+
+
+@pytest.fixture
+def db():
+    engine = create_engine(
+        "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
+    Base.metadata.create_all(engine)
+    session = sessionmaker(bind=engine)()
+    yield session
+    session.close()
+
+
+def _write(path, snap_day, codes_by_index):
+    rows = []
+    for idx, codes in codes_by_index.items():
+        dataset = idx if "." in idx else f"{idx}.CSI"
+        for code in codes:
+            rows.append((dataset, snap_day, code))
+    # 混一条非 A 股成分，验证只保留 SH/SZ/BJ
+    rows.append(("930955.CSI", snap_day, "00700.HK"))
+    pl.DataFrame(rows, schema=["index_code", "trade_date", "con_code"],
+                 orient="row").write_parquet(str(path))
+
+
+def _base_fixture(path):
+    _write(path, "20261130", {
+        "930955": ["600000.SH", "000001.SZ"],
+        "000824": ["601398.SH"],
+        "000925": ["600519.SH"],
+    })
+
+
+def test_refresh_seeds_three_pools_with_snapshot_day(db, tmp_path):
+    path = tmp_path / "index_weight_all.parquet"
+    _base_fixture(path)
+
+    results = refresh_snapshot_pools(db, parquet_path=str(path))
+
+    assert len(results) == 3
+    assert {r["index_code"] for r in results} == set(SNAPSHOT_CODES)
+    assert all(r["changed"] and r["version"] == 1 for r in results)
+    assert all(r["snapshot_day"] == "2026-11-30" for r in results)
+    assert all(r["effective_day"] == "2026-11-30" for r in results)
+    assert db.query(StockPool).filter_by(source="tq_index").count() == 3
+    assert db.query(StockPoolStock).count() == 4
+    assert db.query(StockPoolSnapshot).count() == 3
+    assert db.query(PoolChangeLog).count() == 3
+    membership = db.query(StockPoolMembership).filter_by(stock_code="600000.SH").one()
+    assert membership.effective_from == date(2026, 11, 30)
+    assert membership.effective_to is None
+    assert membership.source == "index_snapshot"
+
+
+def test_same_file_does_not_bump_version(db, tmp_path):
+    path = tmp_path / "index_weight_all.parquet"
+    _base_fixture(path)
+    refresh_snapshot_pools(db, parquet_path=str(path))
+
+    again = refresh_snapshot_pools(db, parquet_path=str(path))
+
+    assert all(not r["changed"] and r["version"] == 1 for r in again)
+    assert db.query(PoolChangeLog).count() == 3  # 重复刷新不写空日志
+    assert db.query(StockPoolStock).count() == 4
+
+
+def test_changed_snapshot_closes_membership_and_bumps_digest(db, tmp_path):
+    path = tmp_path / "index_weight_all.parquet"
+    _base_fixture(path)
+    refresh_snapshot_pools(db, parquet_path=str(path))
+    pool = db.query(StockPool).filter_by(code="930955").one()
+    old_digest = pool.member_digest
+
+    _write(path, "20261231", {
+        "930955": ["600000.SH", "000002.SZ"],
+        "000824": ["601398.SH"],
+        "000925": ["600519.SH"],
+    })
+    result = refresh_snapshot_pools(
+        db, codes=["930955"], parquet_path=str(path))
+
+    assert len(result) == 1
+    assert result[0]["changed"] is True
+    assert result[0]["version"] == 2
+    assert result[0]["added"] == ["000002.SZ"]
+    assert result[0]["removed"] == ["000001.SZ"]
+    assert result[0]["snapshot_day"] == "2026-12-31"
+    db.refresh(pool)
+    assert pool.member_digest == compute_digest(["000002.SZ", "600000.SH"])
+    assert pool.member_digest != old_digest
+
+    removed = db.query(StockPoolMembership).filter_by(
+        pool_id=pool.id, stock_code="000001.SZ").one()
+    assert removed.effective_to == date(2026, 12, 31)
+    added = db.query(StockPoolMembership).filter_by(
+        pool_id=pool.id, stock_code="000002.SZ").one()
+    assert added.effective_from == date(2026, 12, 31)
+    stayed = db.query(StockPoolMembership).filter_by(
+        pool_id=pool.id, stock_code="600000.SH").one()
+    assert stayed.effective_from == date(2026, 11, 30)  # 继续在池不重开区间
+
+
+def test_missing_file_keeps_existing_members(db, tmp_path):
+    path = tmp_path / "index_weight_all.parquet"
+    _base_fixture(path)
+    refresh_snapshot_pools(db, parquet_path=str(path))
+    before = db.query(StockPoolStock).count()
+    path.unlink()
+
+    with pytest.raises(SnapshotRefreshError, match="不存在"):
+        refresh_snapshot_pools(db, parquet_path=str(path))
+
+    assert db.query(StockPoolStock).count() == before

@@ -17,16 +17,18 @@ from core.services.index_pool_providers import (
 from core.services.pool_change_service import record_change
 from core.services.stock_pool_service import sync_memberships
 
-#: TQ 全市场扫描 / 健康观测只覆盖源码定义的 19 个指数池。
-#: 权重快照（parquet）回填的池虽同为 ``source='tq_index'``（进备选池、管理页
-#: 只读展示、建组合默认开 PIT、随种子导出），但通达信没有对应的「指数」块，
-#: 绝不能进入扫描路径——否则「同步全部指数池」会因取不到成分而整批
-#: ProviderError，拖垮原有池。管理列表本身展示全部池，靠 syncable 字段区分。
+#: TQ 全市场扫描 / 健康观测只覆盖源码定义的 26 个指数池（18 宽基/主题/策略 + 8 国证）。
+#: 其中 7 个池（含 H30269 红利低波）2026-12-14 实测有免费 TQ「指数」块，
+#: 直接复用同一轮扫描；另 3 个快照池（930955/000824/000925）无对应块，
+#: 仍由 ``snapshot_pool_refresh.refresh_snapshot_pools`` 从本地权重文件增量刷新。
+#: 无块池虽同为 ``source='tq_index'``（进备选池、管理页只读展示、建组合默认开
+#: PIT），绝不能进入 TQ 扫描路径——否则「同步全部」会因取不到成分而整批
+#: ProviderError。管理列表展示全部池，靠 syncable 字段区分。
 TQ_MANAGED_CODES = frozenset(m["index_code"] for m in INDEX_POOLS)
 
 
 def ensure_index_pools(db: Session) -> None:
-    """运行时兜底补种 19 个指数池（11 宽基 + 8 国证，迁移已种则零操作，幂等）。"""
+    """运行时兜底补种 26 个指数池（18 宽基/主题/策略 + 8 国证，幂等）。"""
     existing = {p.code for p in db.query(StockPool).filter(
         StockPool.source == "tq_index").all()}
     added = False
@@ -49,9 +51,9 @@ def is_index_pool(pool: StockPool) -> bool:
 def list_index_pools(db: Session) -> List[dict]:
     """指数池清单（含成分数/最近同步时间）。
 
-    展示全部 ``source='tq_index'`` 池：源码定义的 19 个 TQ 扫描池 + 权重快照
-    回填池。后者用 ``managed_by='snapshot'`` / ``syncable=False`` 标记，供前端
-    只读展示；同步与健康观测仍受 TQ_MANAGED_CODES 白名单约束，不会扫到它们。
+    展示全部 ``source='tq_index'`` 池：源码定义的 26 个 TQ 扫描池 + 3 个权重
+    快照增量池。后者用 ``managed_by='snapshot'`` / ``syncable=False`` 标记，
+    由本地权重文件刷新；同步与健康观测仍受 TQ_MANAGED_CODES 白名单约束。
     """
     ensure_index_pools(db)
     rows = (db.query(StockPool)

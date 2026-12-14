@@ -41,7 +41,7 @@ def test_index_pools_list_seeded(client, db):
     assert resp.status_code == 200
     body = resp.json()
     assert body["code"] == 0
-    assert len(body["data"]) == 19  # 11 宽基 + 8 国证风格
+    assert len(body["data"]) == 26  # 18 宽基/主题/策略 + 8 国证风格
     assert body["data"][0]["name"] == "沪深300成分股"
     assert all(r["stock_count"] == 0 for r in body["data"])
     cats = {r["index_code"]: r["category"] for r in body["data"]}
@@ -62,6 +62,17 @@ def test_index_sync_route(mock_fetch, client, db):
     assert mock_fetch.call_count == 1
     pool = db.query(StockPool).filter_by(index_code="000300").one()
     assert db.query(StockPoolStock).filter_by(pool_id=pool.id).count() == 1
+
+
+@patch("core.api.stock_pools._svc_refresh_snapshot_pools")
+def test_snapshot_refresh_route(mock_refresh, client):
+    mock_refresh.return_value = [{"index_code": "930955", "stock_count": 2,
+                                  "changed": True, "version": 2}]
+    resp = client.post("/api/stock-pools/snapshot/refresh",
+                       json={"codes": ["930955"]})
+    assert resp.status_code == 200
+    assert resp.json()["data"][0]["changed"] is True
+    assert mock_refresh.call_args.kwargs["codes"] == ["930955"]
 
 
 @patch("core.services.index_pool_service.fetch_tq_index_constituents")

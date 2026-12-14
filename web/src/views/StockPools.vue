@@ -3,8 +3,8 @@ import { ref, computed, onMounted } from 'vue'
 import {
   getTdxPools, getTdxPoolStocks, syncStockPool, getStockPools, deleteStockPool,
   pushSelectionPoolsToTdx,
-  getIndexPools, getIndexPoolStocks, syncIndexPools, getPoolChanges,
-  getPoolAlerts, resolvePoolAlert, runPoolDetect,
+  getIndexPools, getIndexPoolStocks, syncIndexPools, refreshSnapshotPools,
+  getPoolChanges, getPoolAlerts, resolvePoolAlert, runPoolDetect,
   type TdxPoolItem, type TdxPoolStockItem, type IndexPoolItem, type PoolChangeItem,
   type PoolChangeAlert,
 } from '../api'
@@ -67,10 +67,10 @@ const internalLatest = computed(() => {
 const internalHistoryCount = computed(() => internalPools.value
   .reduce((sum, p) => sum + Math.max(0, (p.version_count || 0) - 1), 0))
 
-// 指数成分股池（source=tq_index）：11 只宽基/主题 + 8 只国证风格指数 + 10 只权重快照池，各自独立默认折叠。
-// 成分来自 TQ 全市场扫描并落库（一次扫描同时归类 19 池），查看不触发扫描；
+// 指数成分股池（source=tq_index）：18 只宽基/主题/策略 + 8 只国证风格指数 + 3 只权重快照池，各自独立默认折叠。
+// 前 26 池成分来自 TQ 免费指数块（一次扫描同时归类），查看不触发扫描；
 // 同步需手动确认（独占 TQ 约 2–4 分钟）。
-// 另有 10 只权重快照池（本地 parquet 月末快照回填）：只读展示，不进 TQ 扫描。
+// 另 3 只权重快照池（本地 parquet 月末快照）：无 TQ 指数块，按 digest 增量刷新。
 const indexPools = ref<IndexPoolItem[]>([])
 const showIndexPools = ref(false)
 const showGuozhengPools = ref(false)
@@ -78,6 +78,10 @@ const showSnapshotPools = ref(false)  // 与指数池/国证池一致，默认�
 const syncingIndexCode = ref('')
 const indexSyncMsg = ref('')
 const indexSyncErr = ref('')
+// 快照池刷新只读本地权重文件，不占 TQ 通道，单独管理状态
+const refreshingSnapshot = ref(false)
+const snapshotRefreshMsg = ref('')
+const snapshotRefreshErr = ref('')
 // 成分区间生效日（空缺=今天）：调样公告先于生效时填真正生效日，
 // 后端按该日写快照与 stock_pool_memberships，PIT 回测/实盘才不会提前用上新成分。
 const indexEffectiveDay = ref('')
@@ -321,6 +325,24 @@ async function syncAllIndexPools() {
   }
 }
 
+async function refreshSnapshotPoolAll() {
+  if (refreshingSnapshot.value) return
+  refreshingSnapshot.value = true
+  snapshotRefreshMsg.value = ''
+  snapshotRefreshErr.value = ''
+  try {
+    const rows = await refreshSnapshotPools()
+    const changed = rows.filter(r => r.changed).length
+    snapshotRefreshMsg.value = `已刷新 ${rows.length} 个权重快照池`
+      + `（${changed} 个成分变更；快照日 ${rows[0]?.snapshot_day || '-'}）`
+    await load()
+  } catch (e) {
+    snapshotRefreshErr.value = `刷新失败：${errMsg(e)}`
+  } finally {
+    refreshingSnapshot.value = false
+  }
+}
+
 async function syncPool(p: TdxPoolItem): Promise<boolean> {
   if (anySyncing.value) {
     alert('已有同步/探测任务在进行中（TQ 单通道），请等它完成后再试。')
@@ -403,10 +425,11 @@ onMounted(() => {
     需要看盘/手工下单时点该行「推送到通达信」，只写平台自己的 SEL_ 板块（写入前自动备份，
     不动你原有的自选与板块）。
     <b>指数成分股池</b>、<b>国证系列组合</b>与<b>权重快照指数池</b>均默认折叠，各自独立展开：
-    11 只宽基/主题 + 8 只国证风格指数（399370~399377）的成分来自通达信指数块，
-    一次全市场扫描同时归类 19 池（首次同步约 2–4 分钟），查看只读已落库清单，不触发扫描；
-    <b>权重快照指数池</b>（10 只，上证180/380、中证A100、深证成指、创业板指、国证2000、红利低波等）由本地权重月末快照回填，
-    历史成分支持 PIT 回测，但通达信无对应指数块，故只读展示、不参与 TQ 同步。
+    18 只宽基/主题/策略 + 8 只国证风格指数（399370~399377）的成分来自通达信免费指数块，
+    其中上证180/380、中证A100、深证成指、创业板指、国证2000、红利低波已于 2026-12-14 接入，
+    一次全市场扫描同时归类 26 池（首次同步约 2–4 分钟），查看只读已落库清单，不触发扫描；
+    <b>权重快照指数池</b>（3 只：红利低波100、中证国企红利、基本面50）因通达信无对应指数块，
+    由本地权重月末快照回填并支持 digest 增量刷新，历史成分支持 PIT 回测，不参与 TQ 扫描。
   </p>
 
   <div v-if="errorMsg" class="card" style="padding:12px;color:var(--red);margin-bottom:12px">
@@ -417,6 +440,8 @@ onMounted(() => {
   <div v-if="tdxPushErr" class="card" style="padding:12px;color:var(--red);margin-bottom:12px">{{ tdxPushErr }}</div>
   <div v-if="indexSyncMsg" class="card" style="padding:12px;color:var(--green);margin-bottom:12px">{{ indexSyncMsg }}</div>
   <div v-if="indexSyncErr" class="card" style="padding:12px;color:var(--red);margin-bottom:12px">{{ indexSyncErr }}</div>
+  <div v-if="snapshotRefreshMsg" class="card" style="padding:12px;color:var(--green);margin-bottom:12px">{{ snapshotRefreshMsg }}</div>
+  <div v-if="snapshotRefreshErr" class="card" style="padding:12px;color:var(--red);margin-bottom:12px">{{ snapshotRefreshErr }}</div>
 
   <!-- TQ 单通道互斥：任一同步/探测进行中，所有同步入口禁用并给出说明 -->
   <div v-if="anySyncing" class="tq-gate-notice" style="margin-bottom:12px">
@@ -473,7 +498,7 @@ onMounted(() => {
                        :disabled="anySyncing"
                        title="调样公告后提前同步时填真正生效日（默认今天）：快照与成员区间都按该日写，PIT 回测/实盘不会提前用上新成分" />
                 <button class="btn btn-sm" :disabled="anySyncing" data-test="index-sync-all"
-                        title="按上方生效日一次性同步全部 TQ 指数池（19 个，约 2–4 分钟，独占 TQ）；权重快照池不参与"
+                        title="按上方生效日一次性同步全部 TQ 指数池（26 个，约 2–4 分钟，独占 TQ）；3 个权重快照池不参与"
                         @click="syncAllIndexPools">
                   {{ syncingIndexCode === '__all__' ? '同步中（约2–4分钟）…' : '↻ 同步全部指数池' }}
                 </button>
@@ -490,7 +515,7 @@ onMounted(() => {
               </button>
             </td>
           </tr>
-          <!-- 权重快照指数池分组头：本地 parquet 月末快照回填，只读、不进 TQ 扫描 -->
+          <!-- 权重快照指数池分组头：本地 parquet 月末快照，digest 增量刷新、不进 TQ 扫描 -->
           <tr v-else-if="row.kind === 'snapshot-header'" class="pool-group-header" data-test="snapshot-pool-toggle">
             <td colspan="5">
               <button type="button" class="pool-fold-toggle" :aria-expanded="showSnapshotPools"
@@ -500,7 +525,12 @@ onMounted(() => {
               </button>
               <div class="pool-tool-row pool-snapshot-note">
                 <span class="pool-tool-label">来源</span>
-                <span class="pool-note-text">本地权重月末快照回填，可在备选池选用；不参与 TQ 同步</span>
+                <span class="pool-note-text">本地权重月末快照，按 digest 增量刷新；无 TQ 指数块，不参与 TQ 同步</span>
+                <button class="btn btn-sm" :disabled="refreshingSnapshot" data-test="snapshot-refresh"
+                        title="只读本地权重文件，按最新月末截面刷新成分；不占 TQ 通道"
+                        @click="refreshSnapshotPoolAll">
+                  {{ refreshingSnapshot ? '刷新中…' : '↻ 刷新快照池' }}
+                </button>
               </div>
             </td>
           </tr>

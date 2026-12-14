@@ -23,6 +23,9 @@ from core.services.index_pool_service import (
     get_index_pool_stocks as _svc_get_index_pool_stocks,
 )
 from core.services.pool_change_service import get_change_history as _svc_get_changes
+from core.services.snapshot_pool_refresh import (
+    SnapshotRefreshError, refresh_snapshot_pools as _svc_refresh_snapshot_pools,
+)
 from core.services.pool_change_detect import (
     list_alerts as _svc_list_alerts,
     resolve_alert as _svc_resolve_alert,
@@ -65,6 +68,11 @@ class IndexSyncReq(BaseModel):
 
 class DetectRunReq(BaseModel):
     kind: str = "tdx"  # tdx=只读探测通达信池源头；index=客观调样自动落地
+
+
+class SnapshotRefreshReq(BaseModel):
+    # codes 为空 = 刷新全部 3 个权重快照池；本地文件读，不占 TQ 通道
+    codes: list[str] | None = None
 
 
 class MembershipReq(BaseModel):
@@ -184,7 +192,7 @@ def run_pool_detect(req: DetectRunReq, db: Session = Depends(get_db)):
 
 @router.get("/index")
 def list_index_pools(db: Session = Depends(get_db)):
-    """19 个指数池清单（11 宽基 + 8 国证风格；成分数/同步时间），未同步时 stock_count=0。"""
+    """指数池清单（18 宽基/主题/策略 + 8 国证 + 3 快照；成分数/同步时间）。"""
     return ok(_svc_list_index_pools(db))
 
 
@@ -222,6 +230,21 @@ def sync_index_pools(req: IndexSyncReq, db: Session = Depends(get_db)):
         return err(500, f"指数成分抓取失败：{e}")
     except LookupError as e:
         return err(404, str(e))
+    return ok(data)
+
+
+@router.post("/snapshot/refresh")
+def refresh_snapshot_pools(req: SnapshotRefreshReq | None = None,
+                           db: Session = Depends(get_db)):
+    """从本地权重文件刷新快照池（digest 驱动，无 TQ 全市场扫描）。"""
+    try:
+        data = _svc_refresh_snapshot_pools(db, codes=req.codes if req else None)
+    except LookupError as e:
+        return err(404, str(e))
+    except SnapshotRefreshError as e:
+        return err(500, f"权重快照刷新失败：{e}")
+    except Exception as e:  # noqa: BLE001 — DB/文件异常统一翻译
+        return err(500, f"权重快照刷新失败：{e}")
     return ok(data)
 
 

@@ -1492,6 +1492,16 @@ export async function syncIndexPools(req: { codes?: string[]; effective_day?: st
   const res = await api.post<ApiResponse<IndexPoolSyncResult[]>>('/stock-pools/index/sync', req)
   return res.data.data
 }
+export interface SnapshotPoolRefreshResult extends IndexPoolSyncResult {
+  /** 权重文件自身的月末截面日期 */
+  snapshot_day?: string
+  parquet?: string
+}
+export async function refreshSnapshotPools(req?: { codes?: string[] }) {
+  const res = await api.post<ApiResponse<SnapshotPoolRefreshResult[]>>(
+    '/stock-pools/snapshot/refresh', req ?? {})
+  return res.data.data
+}
 
 export async function deleteStockPool(id: number) {
   const res = await api.delete<ApiResponse<null>>(`/stock-pools/${id}`)

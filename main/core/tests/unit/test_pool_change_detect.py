@@ -50,6 +50,8 @@ def test_default_config_is_disabled():
     assert cfg["daily_at"] == "16:30"
     assert cfg["index_enabled"] is False
     assert cfg["index_weekday"] == 6
+    assert cfg["snapshot_enabled"] is False
+    assert cfg["snapshot_parquet"] == ""
 
 
 def test_config_override_and_parse_hm():
@@ -158,3 +160,24 @@ def test_scheduler_maybe_run_respects_enabled_and_time(db):
     assert out["tdx"]["probed"] >= 0
     # 同日再次调用被判重跳过
     assert sched2.maybe_run() is None
+
+
+def test_scheduler_refreshes_snapshot_pools_when_enabled(db):
+    """快照刷新按交易日 daily_at 触发一次，失败/开关关闭不影响 tdx 探测。"""
+    pcd.reset_probe_state()
+    called = []
+    sched = pcd.PoolChangeDetectScheduler(
+        cfg_provider=lambda: {"enabled": True, "daily_at": "16:30",
+                              "index_enabled": False, "snapshot_enabled": True},
+        session_factory=lambda: db,
+        now_fn=lambda: datetime(2026, 12, 14, 17, 0),
+        is_trading_day_fn=lambda d: True,
+        probe=lambda code: [],
+        snapshot_refresh_fn=lambda sess: called.append(sess) or [],
+    )
+    out = sched.maybe_run()
+
+    assert "snapshot" in out
+    assert len(called) == 1
+    assert sched.maybe_run() is None  # 当日判重
+

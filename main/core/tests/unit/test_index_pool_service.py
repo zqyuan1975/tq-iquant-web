@@ -41,12 +41,12 @@ def _fake_fetch(codes=None):
     return fetch
 
 
-def test_ensure_index_pools_seeds_19_and_is_idempotent(db, monkeypatch):
+def test_ensure_index_pools_seeds_26_and_is_idempotent(db, monkeypatch):
     monkeypatch.setattr(svc, "fetch_tq_index_constituents", _fake_fetch())
     n = len(INDEX_POOLS)
     svc.ensure_index_pools(db)
     first = db.query(StockPool).filter_by(source="tq_index").count()
-    assert first == n == 19, "11 宽基 + 8 国证风格"
+    assert first == n == 26, "18 宽基/主题/策略 + 8 国证风格"
     svc.ensure_index_pools(db)
     assert db.query(StockPool).filter_by(source="tq_index").count() == n
 
@@ -66,7 +66,7 @@ def test_sync_fetches_once_for_all_pools(db, monkeypatch):
     monkeypatch.setattr(svc, "fetch_tq_index_constituents", fake)
     result = svc.sync_index_pools(db)
     n = len(INDEX_POOLS)
-    assert fake.calls == 1, "19 个池必须共用一轮全市场扫描，不能每个池扫一遍"
+    assert fake.calls == 1, "26 个池必须共用一轮全市场扫描，不能每个池扫一遍"
     assert len(result) == n
     assert all(r["stock_count"] == 2 for r in result)
     assert db.query(StockPoolStock).count() == n * 2
@@ -128,41 +128,46 @@ def test_get_index_pool_stocks(db, monkeypatch):
 
 
 def test_snapshot_backfilled_pools_are_isolated_from_tq_scan(db, monkeypatch):
-    """parquet 回填池（source=tq_index 但无 TQ 块）不得进入扫描/健康观测。
+    """无 TQ 块的快照池（930955/000824/000925）不得进入扫描/健康观测。
 
     管理列表要**展示**它们（syncable=False / category=snapshot，前端只读），
-    但「同步全部」不能把它们当目标、取不到成分而整批失败，拖垮原有 19 池。
+    但「同步全部」不能把它们当目标、取不到成分而整批失败。
+    有 TQ 块的 7 个新池（含 000010/H30269）则已进入统一扫描白名单。
     """
     fake = _fake_fetch()
     monkeypatch.setattr(svc, "fetch_tq_index_constituents", fake)
     svc.ensure_index_pools(db)
-    # 模拟两个回填池：与现有池同 source，但 code 不在 INDEX_POOLS 定义里
-    for code in ("000010", "H30269"):
+    # 模拟 3 个无块池：与现有池同 source，但 code 不在 INDEX_POOLS 定义里
+    for code in ("930955", "000824", "000925"):
         db.add(StockPool(code=code, name=f"{code}成分股", source="tq_index",
                          index_code=code, dynamic_membership=True))
     db.commit()
 
-    # 全量同步：仍只扫 19 个定义池，回填池不被当成目标
+    # 全量同步：仍只扫 26 个定义池，无块池不被当成目标
     rows = svc.sync_index_pools(db)
     assert len(rows) == len(INDEX_POOLS)
     assert {r["index_code"] for r in rows} == set(svc.TQ_MANAGED_CODES)
-    assert "000010" not in {r["index_code"] for r in rows}
+    assert "930955" not in {r["index_code"] for r in rows}
+    assert {"000010", "H30269"} <= {r["index_code"] for r in rows}
 
-    # 管理列表：回填池可见但只读，TQ 扫描池仍标 syncable=True
+    # 管理列表：无块池可见但只读，TQ 扫描池（含 7 个新池）标 syncable=True
     listed = svc.list_index_pools(db)
-    assert {r["code"] for r in listed} == set(svc.TQ_MANAGED_CODES) | {"000010", "H30269"}
+    assert {r["code"] for r in listed} == set(svc.TQ_MANAGED_CODES) | {
+        "930955", "000824", "000925"}
     by_code = {r["code"]: r for r in listed}
-    assert by_code["000010"]["managed_by"] == "snapshot"
-    assert by_code["000010"]["category"] == "snapshot"
-    assert by_code["000010"]["syncable"] is False
+    assert by_code["930955"]["managed_by"] == "snapshot"
+    assert by_code["930955"]["category"] == "snapshot"
+    assert by_code["930955"]["syncable"] is False
     assert by_code["000300"]["managed_by"] == "tq_scan"
     assert by_code["000300"]["syncable"] is True
+    assert by_code["000010"]["syncable"] is True
+    assert by_code["H30269"]["syncable"] is True
 
-    # 健康观测：只统计定义池，回填池（无 synced_at）不算 never_synced
+    # 健康观测：只统计定义池，无块池（无 synced_at）不算 never_synced
     _patch_session(db, monkeypatch)
     payload = svc.health_snapshot(use_cache=False)
     assert payload["pools"] == len(INDEX_POOLS)
-    assert payload["never_synced"] == 0  # 上面全量同步已覆盖 19 池
+    assert payload["never_synced"] == 0  # 上面全量同步已覆盖 26 池
 
 
 # ---------------------------------------------------------------------------

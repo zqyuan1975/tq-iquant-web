@@ -7,12 +7,17 @@
   **不改成分表、不改 stock_pools.digest**），由用户点「同步」确认落地后消解。
 * **指数池**（客观调样）：每周 ``index_weekday`` 探测，调 ``sync_index_pools``
   自动落地（客观事件无需人工确认），落地成功即消解对应 pending 告警。
+* **权重快照池**（无 TQ 指数块的 3 个池）：交易日 ``daily_at`` 后重读本地
+  ``index_weight_all.parquet`` 最新截面，digest 变了才升级版本/写成员区间；
+  不占 TQ 通道、不触发全市场扫描。
 
 配置段 ``pool_change_detect``（默认全关，需显式打开才探测）：
 - enabled: false
 - daily_at: "16:30"
 - index_enabled: false
 - index_weekday: 6（0=周一…6=周日）
+- snapshot_enabled: false
+- snapshot_parquet: ""（空 = 自动发现桌面最新 指数权重数据_* 目录）
 
 本模块默认不写任何业务表，只有显式 enable 且到点才动作；daemon 线程由
 lifespan 挂载，任何异常都不阻断主服务。
@@ -36,6 +41,9 @@ DEFAULT_DETECT_CONFIG = {
     # 指数池 synced_at 陈旧阈值（自然日）：周度同步下 10 天足够宽；
     # /health 与自检共用这一口径（同时给「从未同步」留独立告警）。
     "index_stale_days": 10,
+    # 权重快照池：默认关，配置显式打开后按交易日 daily_at 增量刷新。
+    "snapshot_enabled": False,
+    "snapshot_parquet": "",
 }
 
 # 进程内当日判重（daemon 单实例）；单测用 reset_probe_state 清理。
@@ -84,6 +92,8 @@ def detect_settings(overrides: Optional[dict] = None) -> dict:
             "index_stale_days", DEFAULT_DETECT_CONFIG["index_stale_days"])))
     except (TypeError, ValueError):
         cfg["index_stale_days"] = DEFAULT_DETECT_CONFIG["index_stale_days"]
+    cfg["snapshot_enabled"] = bool(overrides.get("snapshot_enabled", False))
+    cfg["snapshot_parquet"] = str(overrides.get("snapshot_parquet") or "")
     return cfg
 
 
@@ -225,11 +235,11 @@ def probe_index_pools(
 # ------------------------------------------------------------------ 调度器
 
 class PoolChangeDetectScheduler:
-    """进程内 daemon（60s 轮询）：交易日 16:30 后探通达信池，周日探指数池。"""
+    """进程内 daemon（60s 轮询）：交易日 16:30 后探通达信池/刷新快照池，周日探指数池。"""
 
     def __init__(self, *, cfg_provider=None, session_factory=None, now_fn=None,
                  is_trading_day_fn=None, probe=None, index_sync_fn=None,
-                 interval_seconds: float = 60.0):
+                 snapshot_refresh_fn=None, interval_seconds: float = 60.0):
         import threading
         self._cfg = cfg_provider or detect_settings
         if session_factory is None:
@@ -246,6 +256,7 @@ class PoolChangeDetectScheduler:
         self._is_trading_day = is_trading_day_fn
         self._probe = probe
         self._index_sync_fn = index_sync_fn
+        self._snapshot_refresh_fn = snapshot_refresh_fn
         self._interval = max(float(interval_seconds), 5.0)
         self._stop = __import__("threading").Event()
         self._thread = None
@@ -262,8 +273,9 @@ class PoolChangeDetectScheduler:
             self._thread.start()
             cfg = self._cfg()
             logger.info("股票池变更探测调度已启动（enabled=%s, daily_at=%s, "
-                        "index_enabled=%s）", cfg["enabled"], cfg["daily_at"],
-                        cfg["index_enabled"])
+                        "index_enabled=%s, snapshot_enabled=%s）",
+                        cfg["enabled"], cfg["daily_at"], cfg["index_enabled"],
+                        cfg["snapshot_enabled"])
 
     def stop(self, timeout: float = 2.0) -> None:
         self._stop.set()
@@ -290,12 +302,26 @@ class PoolChangeDetectScheduler:
         today = now.date().isoformat()
 
         # 通达信池：交易日 daily_at 后探测
+        trading_day = self._is_trading_day(now.date())
         if ((now.hour, now.minute) >= cfg["daily_at_hm"]
-                and self._is_trading_day(now.date())
+                and trading_day
                 and _probe_state.get("tdx") != today):
             with self._session_factory() as db:
                 out["tdx"] = probe_tdx_pools(db, probe=self._probe)
             _probe_state["tdx"] = today
+
+        # 权重快照池：本地文件增量刷新（无 TQ 块，不占 TQ 通道）
+        if (cfg["snapshot_enabled"]
+                and (now.hour, now.minute) >= cfg["daily_at_hm"]
+                and trading_day
+                and _probe_state.get("snapshot") != today):
+            refresh_fn = self._snapshot_refresh_fn
+            if refresh_fn is None:
+                from core.services.snapshot_pool_refresh import refresh_snapshot_pools
+                refresh_fn = refresh_snapshot_pools
+            with self._session_factory() as db:
+                out["snapshot"] = refresh_fn(db)
+            _probe_state["snapshot"] = today
 
         # 指数池：指定星期几探测（客观调样自动落地）
         if (cfg["index_enabled"]

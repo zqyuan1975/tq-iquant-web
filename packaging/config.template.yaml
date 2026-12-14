@@ -399,6 +399,9 @@ pool_change_detect:
   index_enabled: true
   index_weekday: 6
   index_stale_days: 10
+  # 无 TQ 指数块的 3 个权重快照池：按交易日读本地权重文件增量刷新（不占 TQ）
+  snapshot_enabled: false
+  snapshot_parquet: ''
 
 # 资金池：enabled / cash_outlet_enabled 与源码一致为 true；
 # pairing_enabled / loan_model_enabled 源码本为 false（配对与贷款模型未上线），
