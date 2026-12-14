@@ -331,3 +331,14 @@ Web 前端 (Vue 3 + Vite + Pinia) ←HTTP/SSE→ Core (FastAPI)
 - **AI 汇报格式**：改动文件清单 + 冒烟测试结果 + 「需要重启生效」标注；用户重启后如有验证需求，只做只读 API/日志检查。
 - **全量测试**（`uv run pytest core/tests/unit/`，~80s，部分用例触真实 TQ）同样会卡通达信——仅在用户明确要求或停会话窗口执行。
 - **文档与代码同一轮收口**：修复任务凡涉及配置项、参数、接口或库结构变更，必须同步更新 [docs/用户使用说明.md](docs/用户使用说明.md)（配置指南：键名、默认值、取值范围、实盘/回测生效范围、界面入口）与本文件对应规则，不得只改代码；迁移 revision 与新增库列要写进该文档「九、系统配置」。
+
+## 封装种子导入规则（2026-12-14 固化，之后封装均照此执行）
+
+**背景事故**：种子导出沿用源库 `dev.db` 的 `stock_pools.id`，而新装库由 alembic 迁移建库时已预置一批同 `code` 的指数池（id 从 1 起，与源库 id 空间无关），按 id 直插触发 `UNIQUE constraint failed: stock_pools.id` → 整批回滚，新装用户拿不到任何股票池数据（封装冒烟才暴露）。
+
+**强制规则**：
+- **池 id 一律按自然键 `stock_pools.code` 重映射，绝不按源库 id 直插**。种子里的池 id 只反映导出源库，与目标库无关；目标库迁移预置池与种子 id 必然错位。导入入口 `core/selection/seed_import.py::import_seed` 先经 `_import_stock_pools_with_map` 建「种子 id → 目标 id」映射（同 `code` 预置池以种子内容为准先清再建、池不写死 id 由目标库分配），再导入。
+- **软引用列必须同步改写**：`stock_pool_stocks.pool_id`、`stock_pool_memberships.pool_id`、`selection_snapshots.published_pool_id` 三处指向 `stock_pools.id` 的软引用（无数据库级外键），随映射改写。引用表主键无人引用的（成分/成员）交给目标库重新分配；`selection_snapshots.id` 被 `selection_snapshot_stocks.snapshot_id` 引用，必须保留。
+- **导入结果硬校验**：事务内逐表行数比对种子计数，不一致即 `SeedImportError` 整体回滚；导入后不得有孤儿引用（成分/成员/`published_pool_id` 均能命中 `stock_pools.id`）。
+- **封装必做隔离冒烟**：每次出包后用独立临时数据根 + 独立端口（禁实盘/通知、凭据置空）启动封装版，确认首启种子导入成功（日志「条件选股种子导入完成 … 行」非回滚），并核验新库落库 19 个 `tq_index` 池、7881 条 `index_history`、11723 条 `selection_pool_intervals`，且孤儿引用为 0。**不得只看构建成功就交付**——种子导入在运行期才触发，构建断言（`build_package.py::assert_distribution`）只查文件存在与体积，查不出主键冲突。
+- **种子与 manifest 必须配对刷新**：重导出种子用规范工具 `main/tools/export_selection_seed.py`（同时写 `.gz` 与 `.manifest.json`）。临时脚本只调 `export_seed` 会漏写 manifest，导致 `apply_seed_priority` 用过期 `as_of` 误判「旧库不早于包内」而跳过升级导入。
