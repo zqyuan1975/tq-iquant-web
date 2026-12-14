@@ -7,6 +7,12 @@ vi.mock('vue-router', () => ({
   RouterLink: { props: ['to'], template: '<a><slot /></a>' },
 }))
 
+// 按需补 1m 缺口：只替换这一个导出，其余 ../api 导出保持真实（避免影响同文件其他页面）
+vi.mock('../api', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../api')>()),
+  backfillLiveMinute: vi.fn(),
+}))
+
 // 候选对照结果（异步任务 done 状态下挂在 result 上）
 const caliberPayload = vi.hoisted(() => ({
   day: '2026-11-25',
@@ -385,6 +391,7 @@ import ChanDrill from '../views/ChanDrill.vue'
 import { getChanReview, getChanDrill, getChanAccountHoldings, setChanPositionScope,
   submitChanReviewCaliber, getChanReviewCaliberJob, getChanChain,
   getChanReviewIntraday } from '../api/chan'
+import { backfillLiveMinute } from '../api'
 
 describe('ChanReview.vue — 缠论投研页', () => {
   beforeEach(() => vi.clearAllMocks())
@@ -962,6 +969,27 @@ describe('ChanReview.vue — 缠论投研页', () => {
     await flushPromises()
     expect(deleteChanBacktest).not.toHaveBeenCalled()
     vi.unstubAllGlobals()
+  })
+})
+
+describe('ChanReview.vue — 按需补 1m 缺口（票池口径）', () => {
+  it('点[补 1m 缺口] → 用票池代码调 backfillLiveMinute({date,codes})', async () => {
+    vi.mocked(backfillLiveMinute).mockResolvedValue({
+      ok: true, date: '2026-11-25', codes: 1, bars: 240,
+      truncated: false, throttled: false, still_missing: 2,
+    } as never)
+    const w = mount(ChanReview)
+    await flushPromises()
+
+    await w.find('[data-test="chan-minute-backfill"]').trigger('click')
+    await flushPromises()
+
+    expect(backfillLiveMinute).toHaveBeenCalledWith({
+      date: '2026-11-25', codes: ['600027'], limit: 500,
+    })
+    const msg = w.find('[data-test="chan-minute-backfill-result"]').text()
+    expect(msg).toContain('补 240 根')
+    expect(msg).toContain('仍缺 2 个标签')
   })
 })
 

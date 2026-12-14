@@ -187,6 +187,11 @@ const importing = ref(false)
 const importResult = ref<SelectionImportResult | null>(null)
 const gpAuditDay = ref(new Date().toISOString().slice(0, 10))
 const gpAudit = ref<Record<string, unknown> | null>(null)
+// 宽库字段级完整性：某关键列缺失率 > 20% 就显式标出（整列为空 = 该因子已失效）
+const weakColumns = computed(() =>
+  Object.entries(dataStatus.value?.column_null_rates || {})
+    .filter(([, v]) => (v?.rate ?? 0) > 0.2)
+    .map(([key, v]) => ({ key, nulls: v?.null ?? 0, rate: v?.rate ?? 0 })))
 
 // 交付 / 池接入
 const delivering = ref(false)
@@ -2097,6 +2102,24 @@ async function delMember(mid: number) {
               <div><span class="hint">财报</span><b>{{ dataStatus.fin_count ?? '—' }}</b></div>
               <div><span class="hint">分红</span><b>{{ dataStatus.dividend_count ?? '—' }}</b></div>
               <div><span class="hint">导入时间</span><b>{{ dataStatus.imported_at || '—' }}</b></div>
+              <div><span class="hint">财报期次</span><b>{{ dataStatus.fin_max_tag || '—' }}</b></div>
+            </div>
+            <div v-if="dataStatus.stale_risk || dataStatus.needs_recalc || weakColumns.length"
+                 class="card" style="padding:10px 12px;margin-bottom:10px">
+              <h4 style="margin:0 0 6px">数据闭环告警</h4>
+              <ul class="hint" style="margin:0;padding-left:18px;color:var(--red)">
+                <li v-if="dataStatus.stale_risk">
+                  宽库已 {{ dataStatus.stale_days }} 天未更新（阈值 {{ dataStatus.stale_threshold_days ?? 7 }} 天）：
+                  选股仍会「正常」跑完，但用的是旧快照，结果与当前市场脱节。
+                </li>
+                <li v-if="dataStatus.needs_recalc">
+                  导入时标记「待重算」：派生指标（波动率/回撤等）可能缺失，建议重建宽库。
+                </li>
+                <li v-for="c in weakColumns" :key="c.key">
+                  关键列 {{ c.key }} 缺失 {{ c.nulls }} 行（{{ (c.rate * 100).toFixed(1) }}%）：
+                  依赖该列的因子实际已不可用，但选股照常出结果。
+                </li>
+              </ul>
             </div>
             <p class="hint">来源：{{ dataStatus.source_path }}（{{ dataStatus.source_size_mb ?? '—' }} MB）</p>
 

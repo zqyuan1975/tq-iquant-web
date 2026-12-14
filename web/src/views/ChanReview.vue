@@ -31,6 +31,7 @@ import {
   type ChanUniverseStatus, type ChanCaliberCompare,
   type ChanEntryProfile, type ChanConfirmMode,
 } from '../api/chan'
+import { backfillLiveMinute } from '../api'
 import ChanPoolsCompare from '../components/ChanPoolsCompare.vue'
 import ChanAccountHoldingsPanel from '../components/ChanAccountHoldings.vue'
 import {
@@ -345,6 +346,35 @@ async function refreshData() {
   }
 }
 
+// ---- 补 1m 缺口（票池口径：缠论候选池不在实盘会话池内，需显式传 codes） ----
+const minuteFixBusy = ref(false)
+const minuteFixMsg = ref('')
+async function fixMinuteGaps() {
+  if (minuteFixBusy.value) return
+  const day = selectedDate.value
+  const codes = pools.value?.report_core?.codes || []
+  if (!day) return
+  if (!codes.length) {
+    errorMsg.value = '票池代码未加载：先刷新票池再补 1m 缺口'
+    return
+  }
+  minuteFixBusy.value = true
+  minuteFixMsg.value = ''
+  errorMsg.value = ''
+  try {
+    const r = await backfillLiveMinute({ date: day, codes, limit: 500 })
+    const parts = [`补 ${Number(r.bars || 0)} 根`, `${Number(r.codes || 0)} 只`]
+    if (r.truncated) parts.push('已截断')
+    if (r.throttled) parts.push('已让行实盘')
+    if (Number(r.still_missing || 0) > 0) parts.push(`仍缺 ${r.still_missing} 个标签`)
+    minuteFixMsg.value = parts.join(' · ')
+  } catch (e: any) {
+    errorMsg.value = `1m 缺口补数失败：${e?.response?.data?.message || e?.message || '未知错误'}`
+  } finally {
+    minuteFixBusy.value = false
+  }
+}
+
 // ---- 补 30 分钟K（只动 30 分钟缓存；先扩面拉当日 1m，再按已收线根数补齐） ----
 const min30Busy = ref(false)
 async function backfillMin30() {
@@ -354,8 +384,15 @@ async function backfillMin30() {
   try {
     const r = await backfillChanMin30({ date: selectedDate.value || undefined, retries: 1 })
     const pull = r?.minute_pull
+    const capText = pull?.truncated
+      ? `（另有 ${pull.truncated} 只超出 cap=${pull.cap ?? '?'} 本轮未拉）`
+      : ''
+    const label = pull?.label_backfill
+    const labelText = label?.ok
+      ? `｜1m 缺口：补 ${label.repaired ?? 0} 根，仍缺 ${label.still_missing ?? 0} 标签`
+      : (label?.reason ? `｜1m 缺口未补：${label.reason}` : '')
     const pullText = pull
-      ? `｜扩面：${pull.ok ? `请求 ${pull.requested ?? 0} 只 / 入库 ${pull.bars ?? 0} 根` : (pull.reason || '未执行')}`
+      ? `｜扩面：${pull.ok ? `请求 ${pull.requested ?? 0} 只 / 入库 ${pull.bars ?? 0} 根` : (pull.reason || '未执行')}${capText}${labelText}`
       : ''
     if (r?.ok) {
       notice.value = `30 分钟K 已就绪（${r.day}）：共 ${r.requested} 只，本次补齐 ${r.done} 只，耗时 ${r.elapsed_s}s${pullText}`
@@ -1664,6 +1701,12 @@ void renderedMarkdown
               @click="backfillMin30">
         {{ min30Busy ? '补数中…' : '⤓ 补 30 分钟K' }}
       </button>
+      <button class="btn btn-sm" :disabled="minuteFixBusy" data-test="chan-minute-backfill"
+              title="按需补票池当日 1m 缺口（只补已闭合、早于当前分钟的标签；收盘后才写入缺口台账）"
+              @click="fixMinuteGaps">
+        {{ minuteFixBusy ? '补 1m 中…' : '⤓ 补 1m 缺口' }}
+      </button>
+      <span v-if="minuteFixMsg" class="hint" data-test="chan-minute-backfill-result">{{ minuteFixMsg }}</span>
     </PageHeader>
 
     <!-- 两级判定口径（顺序固定：① 出池口径 → ② 30 分钟确认｜两级均为全局开关，实盘继承） -->

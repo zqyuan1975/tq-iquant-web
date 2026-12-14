@@ -257,6 +257,13 @@ export interface BacktestRecordItem {
     source?: string | null
     digest?: string | null
   } | null
+  // 运行中进度（仅 status=running 时有值；引擎逐 bar 上报，前端轮询展示）
+  progress?: {
+    pct: number
+    elapsed_seconds: number
+    eta_seconds: number | null
+    updated_at: string
+  } | null
 }
 
 // K2 多记录横向对比（对齐 backtest_service.compare_records）
@@ -1472,12 +1479,14 @@ export interface IndexPoolSyncResult {
   name: string
   index_code: string
   stock_count: number
+  /** 本次写入成员区间/快照所用的生效日（YYYY-MM-DD） */
+  effective_day?: string
   version: number
   changed: boolean
   added: string[]
   removed: string[]
 }
-export async function syncIndexPools(req: { codes?: string[] }) {
+export async function syncIndexPools(req: { codes?: string[]; effective_day?: string }) {
   const res = await api.post<ApiResponse<IndexPoolSyncResult[]>>('/stock-pools/index/sync', req)
   return res.data.data
 }
@@ -3079,6 +3088,55 @@ export async function getLivePreOpenStats(
   return res.data.data
 }
 
+/** 分钟数据按需补数（缺日 + 同日缺标签）。全部参数可选：
+ *  - date：YYYY-MM-DD，默认今天（历史日整日可补，当日只补已闭合且早于当前分钟的标签）；
+ *  - portfolio_ids / codes：二选一覆盖标的；都不传则按目标日解析「当天在用的会话」
+ *    绑定的组合股票池（历史日优先当日会话，都没有才退回最近会话并返回 fallback）；
+ *  - limit：本次最多处理多少只（默认 200）；dry_run：只返回计划不联网。 */
+export interface MinuteBackfillPool {
+  source: string
+  date: string
+  session_id?: number | null
+  session_name?: string | null
+  pool_size?: number
+  used?: number
+  /** true = 目标日没有匹配到当日会话，池退回了「最近会话」（补数范围可能不是当时那只）。 */
+  fallback?: boolean
+}
+
+export interface MinuteBackfillResult {
+  date: string
+  source: string
+  pool?: MinuteBackfillPool
+  hint?: string | null
+  codes: number
+  days: string[]
+  requests: number
+  bars: number
+  repaired: number
+  still_missing: number
+  failures: number
+  throttled?: boolean
+  truncated?: boolean
+  cutoff?: string | null
+  dry_run?: boolean
+  planned_codes?: number
+}
+
+export async function backfillLiveMinute(
+  payload: {
+    date?: string
+    portfolio_ids?: number[]
+    codes?: string[]
+    limit?: number
+    dry_run?: boolean
+  } = {},
+) {
+  const res = await api.post<ApiResponse<MinuteBackfillResult>>(
+    '/live/minute/backfill', payload)
+  return res.data.data
+}
+
 /** 成交历史。可选 start_date/end_date（YYYY-MM-DD，北京自然日闭区间）服务端预筛；
  *  不传=全量（与旧行为一致，向后兼容）。 */
 export async function getLiveTrades(
@@ -4505,6 +4563,43 @@ export interface SystemStatus {
 
 export async function getSystemStatus() {
   const res = await api.get<ApiResponse<SystemStatus>>('/status')
+  return res.data.data
+}
+
+// ---------------------------------------------------------------------------
+// 通达信链路自愈状态（GET /system/tdx-status，只读内存态）
+// ---------------------------------------------------------------------------
+export type TdxLinkState = 'idle' | 'connected' | 'reconnecting' | 'offline'
+
+export interface TdxLinkStatus {
+  enabled: boolean
+  /** idle=本进程还没连过；connected=在线；reconnecting=重连中；offline=断开 */
+  state: TdxLinkState
+  connected: boolean
+  initialized: boolean
+  pid: number | null
+  generation: number
+  tdx_path: string
+  last_ok_at: string | null
+  last_error: string
+  reconnect_count: number
+  consecutive_failures: number
+  fail_threshold: number
+  interval_seconds: number
+  premarket_interval_seconds: number
+  premarket_window: string[]
+  in_premarket: boolean
+  watchdog: {
+    running: boolean
+    scans?: number
+    last_scan_at?: string | null
+    last_result?: string
+    backoff_seconds?: number
+  }
+}
+
+export async function getTdxLinkStatus() {
+  const res = await api.get<ApiResponse<TdxLinkStatus>>('/system/tdx-status')
   return res.data.data
 }
 
@@ -5999,6 +6094,13 @@ export interface SelectionDataStatus {
   source_path?: string
   source_size_mb?: number | null
   stale_days?: number
+  /** 是否超过陈旧阈值（后端 WAREHOUSE_STALE_DAYS），进 /health 与自检同一口径 */
+  stale_risk?: boolean
+  stale_threshold_days?: number
+  needs_recalc?: boolean
+  fin_max_tag?: string | null
+  /** 关键列空值率（0~1）：整列为空时选股照跑但因子已失效 */
+  column_null_rates?: Record<string, { null: number; rate: number }>
   stock_count?: number
   fin_count?: number
   dividend_count?: number

@@ -82,6 +82,7 @@ vi.mock('../api', () => ({
   getDailyRiskJudgements: vi.fn(),
   getLiveSignals: vi.fn(),
   getLiveSession: mockGetLiveSession,
+  backfillLiveMinute: vi.fn(),
   getPortfolios: vi.fn(),
   getFormulas: vi.fn(),
   listPendingChanges: vi.fn(),
@@ -114,7 +115,7 @@ class FakeEventSource {
 }
 
 import LiveSessions from '../views/LiveSessions.vue'
-import { getLiveSessions, createLiveSession, startLiveSession, stopLiveSession, getLivePositions, getLiveOrders, getLiveTrades, getLiveDecisions, getDailyRiskJudgements, getLiveSignals, getPortfolios, getLiveChannel, testLiveChannel, sendUserBlock, getFormulas, getLiveSession, getWatchdogStatus, getLiveAccountPreview, resetLiveBaseline, getLiveParamsDrift, getLiveCashFlows, createLiveCashFlow, reverseLiveCashFlow, getLiveStopAudits, generateLiveReconciliationReport, getLivePortfolioDaily, getLiveDataHealth } from '../api'
+import { getLiveSessions, createLiveSession, startLiveSession, stopLiveSession, getLivePositions, getLiveOrders, getLiveTrades, getLiveDecisions, getDailyRiskJudgements, getLiveSignals, getPortfolios, getLiveChannel, testLiveChannel, sendUserBlock, getFormulas, getLiveSession, getWatchdogStatus, getLiveAccountPreview, resetLiveBaseline, getLiveParamsDrift, getLiveCashFlows, createLiveCashFlow, reverseLiveCashFlow, getLiveStopAudits, generateLiveReconciliationReport, getLivePortfolioDaily, getLiveDataHealth, backfillLiveMinute } from '../api'
 import { deriveBlockCode } from '../utils/blockCode'
 
 const runningSession = { id: 7, name: '模拟盘A', mode: 'simulation', status: 'running', started_at: null, stopped_at: null, portfolio_ids: [] }
@@ -3281,6 +3282,153 @@ describe('LiveSessions.vue 工作台深链页签', () => {
     const w = mount(LiveSessions)
     await flushPromises()
     expect(activeTab(w)).toBe('持仓')
+    w.unmount()
+  })
+})
+
+describe('LiveSessions — 分钟缺口台账与按需补数', () => {
+  async function mountWithGaps(gaps: Record<string, unknown> | null) {
+    ;(getLiveSessions as any).mockResolvedValue([runningSession])
+    ;(getLiveSession as any).mockResolvedValue({
+      account_snapshot: null,
+      trading_calendar: null,
+      minute_download: {
+        enabled: true, alive: true, codes: 496, judgement_gaps: gaps,
+      },
+    })
+    vi.useFakeTimers()
+    const w = mount(LiveSessions)
+    await vi.advanceTimersByTimeAsync(15000)
+    await flushPromises()
+    return w
+  }
+
+  afterEach(() => {
+    vi.useRealTimers()
+  })
+
+  it('影响判定的缺口用黄色徽标展示，并给出样例', async () => {
+    const w = await mountWithGaps({
+      trade_date: '2026-12-11', rows: 3, flagged: 3, affects_judgment: 2,
+      missing_labels: 12, repaired_at: null,
+      sample: [
+        { code: '600000', missing_count: 10 },
+        { code: '000001', missing_count: 2 },
+      ],
+    })
+
+    const badge = w.find('[data-test="gap-badge"]')
+    expect(badge.classes()).toContain('badge-orange')
+    expect(badge.text()).toContain('2 只影响判定')
+    expect(w.find('[data-test="gap-detail"]').text()).toContain('600000(10)')
+    w.unmount()
+  })
+
+  it('无缺口时保持中性灰，不误报红色', async () => {
+    const w = await mountWithGaps({
+      trade_date: '2026-12-14', rows: 0, flagged: 0, affects_judgment: 0,
+      missing_labels: 0, sample: [],
+    })
+
+    const badge = w.find('[data-test="gap-badge"]')
+    expect(badge.classes()).toContain('badge-gray')
+    expect(badge.text()).toContain('无影响判定的缺口')
+    w.unmount()
+  })
+
+  it('点击「补数」调用按需补数接口并显示结果', async () => {
+    ;(backfillLiveMinute as any).mockResolvedValue({
+      date: '2026-12-11', source: 'running_sessions', codes: 2,
+      days: ['2026-12-11'], requests: 2, bars: 5, repaired: 5,
+      still_missing: 1, failures: 0, throttled: true, truncated: false,
+    })
+    const w = await mountWithGaps({
+      trade_date: '2026-12-11', affects_judgment: 1, missing_labels: 6,
+      sample: [],
+    })
+
+    await w.find('[data-test="gap-backfill"]').trigger('click')
+    await flushPromises()
+
+    expect(backfillLiveMinute).toHaveBeenCalled()
+    const text = w.find('[data-test="gap-backfill-result"]').text()
+    expect(text).toContain('补 5 根')
+    expect(text).toContain('已让行实盘')
+    expect(text).toContain('仍缺 1 个标签')
+    w.unmount()
+  })
+
+  it('补数结果披露实际池；退回最近会话时给出 ⚠ 提示（避免以为缺口已修完）', async () => {
+    ;(backfillLiveMinute as any).mockResolvedValue({
+      date: '2026-12-11', source: 'session_latest:3', codes: 2,
+      pool: { source: 'session_latest:3', date: '2026-12-11', session_id: 3,
+        session_name: '中证500', pool_size: 577, used: 2, fallback: true },
+      hint: '2026-12-11 没有匹配到当日会话，已退回最近会话 #3 的组合池（577 只）；要补当时的池请显式传 portfolio_ids / codes',
+      days: ['2026-12-11'], requests: 2, bars: 5, repaired: 5,
+      still_missing: 1, failures: 0, throttled: false, truncated: false,
+    })
+    const w = await mountWithGaps({
+      trade_date: '2026-12-11', affects_judgment: 1, missing_labels: 6,
+      sample: [],
+    })
+
+    await w.find('[data-test="gap-backfill"]').trigger('click')
+    await flushPromises()
+
+    const text = w.find('[data-test="gap-backfill-result"]').text()
+    expect(text).toContain('⚠')
+    expect(text).toContain('已退回最近会话')
+    expect(text).toContain('池 中证500 577 只')
+    w.unmount()
+  })
+
+  it('没有运行中会话时仍能从实盘页发起补数（standalone 入口）', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([])
+    ;(backfillLiveMinute as any).mockResolvedValue({
+      date: '2026-12-11', source: 'latest_session', codes: 1,
+      days: ['2026-12-11'], requests: 1, bars: 2, repaired: 2,
+      still_missing: 0, failures: 0,
+    })
+    vi.useFakeTimers()
+    const w = mount(LiveSessions)
+    await vi.advanceTimersByTimeAsync(15000)
+    await flushPromises()
+
+    // 无会话详情：观测区退回 standalone，但补数入口必须在
+    expect(w.find('[data-test="minute-obs-empty"]').exists()).toBe(false)
+    expect(w.find('[data-test="minute-obs-standalone"]').exists()).toBe(true)
+    const btn = w.find('[data-test="gap-backfill"]')
+    expect(btn.exists()).toBe(true)
+    await btn.trigger('click')
+    await flushPromises()
+    expect(backfillLiveMinute).toHaveBeenCalled()
+    expect(w.find('[data-test="gap-backfill-result"]').text()).toContain('补 2 根')
+    w.unmount()
+  })
+
+  it('本地 .lc1 落后时给出黄色提示（P2 字段前端可见）', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([runningSession])
+    ;(getLiveSession as any).mockResolvedValue({
+      account_snapshot: null,
+      trading_calendar: null,
+      minute_download: { enabled: true, alive: true, codes: 496 },
+      minute_source: {
+        enabled: true, participating: true, stalled: false,
+        local_files: {
+          enabled: true, checked: 12, newest_at: '2026-12-03 15:00',
+          age_days: 11, stale: true,
+        },
+      },
+    })
+    vi.useFakeTimers()
+    const w = mount(LiveSessions)
+    await vi.advanceTimersByTimeAsync(15000)
+    await flushPromises()
+
+    const line = w.find('[data-test="local-minute-files"]')
+    expect(line.exists()).toBe(true)
+    expect(line.text()).toContain('落后 11 天')
+    expect(w.find('[data-test="local-minute-stale"]').exists()).toBe(true)
     w.unmount()
   })
 })

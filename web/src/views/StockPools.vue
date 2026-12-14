@@ -76,6 +76,9 @@ const showGuozhengPools = ref(false)
 const syncingIndexCode = ref('')
 const indexSyncMsg = ref('')
 const indexSyncErr = ref('')
+// 成分区间生效日（空缺=今天）：调样公告先于生效时填真正生效日，
+// 后端按该日写快照与 stock_pool_memberships，PIT 回测/实盘才不会提前用上新成分。
+const indexEffectiveDay = ref('')
 // 通达信池同步中标记：与指数同步/探测/推送共用一把「前端互斥闸」，
 // 避免任一 TQ 长任务进行中又发起另一个 → 后端锁超时（错译成连接失败）。
 const syncingPoolCode = ref('')
@@ -257,6 +260,7 @@ async function syncOneIndexPool(p: IndexPoolItem) {
     return
   }
   const msg = `确认同步「${p.name}」成分股？\n`
+    + `生效日：${indexEffectiveDay.value || '今天'}（成员区间按该日写）\n`
     + `将独占 TQ 做一次全市场扫描（约 2–4 分钟），期间回测/实盘取数会等待；`
     + `只更新这一个池，其他 18 个池不受影响。`
   if (!confirm(msg)) return
@@ -264,9 +268,38 @@ async function syncOneIndexPool(p: IndexPoolItem) {
   indexSyncMsg.value = ''
   indexSyncErr.value = ''
   try {
-    const rows = await syncIndexPools({ codes: [p.index_code] })
+    const rows = await syncIndexPools({
+      codes: [p.index_code],
+      effective_day: indexEffectiveDay.value || undefined,
+    })
     const hit = rows.find(r => r.index_code === p.index_code)
     indexSyncMsg.value = `已同步 ${p.name}：${hit?.stock_count ?? p.stock_count} 只成分股`
+      + `（生效日 ${hit?.effective_day || indexEffectiveDay.value || '今天'}）`
+    await load()
+  } catch (e) {
+    indexSyncErr.value = `同步失败：${errMsg(e)}`
+  } finally {
+    syncingIndexCode.value = ''
+  }
+}
+
+async function syncAllIndexPools() {
+  if (anySyncing.value) {
+    indexSyncErr.value = '已有同步/探测任务在进行中（TQ 单通道），请等它完成后再试。'
+    return
+  }
+  const day = indexEffectiveDay.value || ''
+  if (!confirm(`确认按生效日 ${day || '今天'} 同步全部指数池？\n`
+    + `将独占 TQ 做一次全市场扫描（约 2–4 分钟），期间回测/实盘取数会等待。`)) return
+  syncingIndexCode.value = '__all__'
+  indexSyncMsg.value = ''
+  indexSyncErr.value = ''
+  try {
+    const rows = await syncIndexPools({
+      effective_day: day || undefined,
+    })
+    indexSyncMsg.value = `已同步 ${rows.length} 个指数池`
+      + `（生效日 ${rows[0]?.effective_day || day || '今天'}）`
     await load()
   } catch (e) {
     indexSyncErr.value = `同步失败：${errMsg(e)}`
@@ -417,6 +450,15 @@ onMounted(() => {
                       @click="showIndexPools = !showIndexPools">
                 <span class="pool-fold-arrow">{{ showIndexPools ? '▾' : '▸' }}</span>
                 {{ showIndexPools ? '收起' : '展开' }}指数成分股池（{{ row.count }} 个）
+              </button>
+              <span style="margin-left:12px;font-size:12px;color:var(--ink-soft)">生效日</span>
+              <input v-model="indexEffectiveDay" type="date" :disabled="anySyncing"
+                     style="width:150px;margin:0 6px"
+                     title="调样公告后提前同步时填真正生效日（默认今天）：快照与成员区间都按该日写，PIT 回测/实盘不会提前用上新成分" />
+              <button class="btn btn-sm" :disabled="anySyncing" data-test="index-sync-all"
+                      title="按上方生效日一次性同步全部指数池（约 2–4 分钟，独占 TQ）"
+                      @click="syncAllIndexPools">
+                {{ syncingIndexCode === '__all__' ? '同步中（约2–4分钟）…' : '↻ 同步全部指数池' }}
               </button>
             </td>
           </tr>

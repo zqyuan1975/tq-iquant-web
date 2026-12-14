@@ -39,6 +39,26 @@
       </template>
       <span v-else style="color:var(--ink-soft)">暂无覆盖采样</span>
 
+      <span class="minute-obs-label">缺口台账</span>
+      <template v-if="gapKnown">
+        <span class="badge" :class="gapClass" data-test="gap-badge">{{ gapText }}</span>
+        <span style="color:var(--ink-soft)" data-test="gap-detail">{{ gapDetailText }}</span>
+        <button
+          class="btn btn-sm"
+          :disabled="backfilling"
+          data-test="gap-backfill"
+          title="按需补数：只补缺日与同日缺标签（盘中只补已闭合、早于当前分钟的标签）"
+          @click="runBackfill"
+        >{{ backfilling ? '补数中…' : '补数' }}</button>
+        <span v-if="backfillText" style="color:var(--ink-soft)" data-test="gap-backfill-result">
+          {{ backfillText }}
+        </span>
+        <span v-if="repairText" style="color:var(--ink-soft)" data-test="gap-repairs">
+          {{ repairText }}
+        </span>
+      </template>
+      <span v-else style="color:var(--ink-soft)" data-test="gap-na">暂无缺口台账</span>
+
       <span class="minute-obs-label" title="分钟下载兜底窗（14:55–14:57）：自有库失败/落后且原生停滞时的 P3 只读兜底，与 TQ 收盘保护窗（14:55–15:10）不是一回事">分钟下载兜底窗</span>
       <template v-if="fallbackEnabled">
         <span
@@ -110,6 +130,20 @@
         </table>
       </div>
     </template>
+    <span v-else-if="standalone" data-test="minute-obs-standalone">
+      <span class="minute-obs-label">缺口台账</span>
+      <span style="color:var(--ink-soft)" data-test="gap-na">暂无连通会话的观测数据</span>
+      <button
+        class="btn btn-sm"
+        :disabled="backfilling"
+        data-test="gap-backfill"
+        title="按需补数：默认按目标日解析「当天在用的会话」组合池（当日无会话才退回最近会话并显式提示）；只补缺日与同日缺标签"
+        @click="runBackfill"
+      >{{ backfilling ? '补数中…' : '补数' }}</button>
+      <span v-if="backfillText" style="color:var(--ink-soft)" data-test="gap-backfill-result">
+        {{ backfillText }}
+      </span>
+    </span>
     <span v-else style="color:var(--ink-soft)" data-test="minute-obs-empty">
       暂无分钟下载观测数据（会话启动后可见）
     </span>
@@ -120,6 +154,8 @@
 // 分钟下载观测（只读展示）：取数路由 / 下载线程 / 覆盖缺口。
 // 口径是观测信息，不是故障：只有线程已死或监督 gave_up 才用警示色。
 import { computed, ref } from 'vue'
+
+import { backfillLiveMinute } from '../api'
 
 interface RouteLike { requests?: number; store?: number; inner?: number }
 interface CoverageLike {
@@ -166,7 +202,24 @@ interface SizingLike {
   tier_index?: number | null
   tier?: string
   table?: SizingRowLike[]
-}interface DownloadLike {
+}
+interface GapRowLike {
+  code?: string
+  missing_count?: number
+  missing?: string[]
+  affects_judgment?: boolean
+}
+interface GapLike {
+  trade_date?: string | null
+  rows?: number
+  flagged?: number
+  affects_judgment?: number
+  missing_labels?: number
+  repaired_at?: string | null
+  fallback?: boolean
+  sample?: GapRowLike[]
+}
+interface DownloadLike {
   enabled?: boolean
   alive?: boolean
   stalled?: boolean
@@ -176,12 +229,21 @@ interface SizingLike {
   fallback?: FallbackLike | null
   utilization?: UtilizationLike | null
   sizing?: SizingLike | null
+  judgement_gaps?: GapLike | null
+  label_repairs?: {
+    repaired?: number
+    pending?: number
+    planned?: number
+    gap_scan_day?: string | null
+  } | null
 }
 
 const props = defineProps<{
   route?: RouteLike | null
   coverage?: CoverageLike | null
   download?: DownloadLike | null
+  /** 无会话详情时也渲染「补数」入口（实盘页常驻，用于无 running 会话补历史缺口）。 */
+  standalone?: boolean
 }>()
 
 const showCodes = ref(false)
@@ -319,9 +381,73 @@ const sizingRows = computed<SizingRowLike[]>(() => {
 })
 const currentTier = computed(() => download.value.sizing?.tier_index ?? null)
 
+// --- 缺口台账（P1）：影响判定的缺口必须可见，且可一键按需补数 ---
+const gaps = computed<GapLike | null>(() => download.value.judgement_gaps || null)
+const gapKnown = computed(() => gaps.value != null && gaps.value.trade_date != null)
+const gapAffects = computed(() => Number(gaps.value?.affects_judgment ?? 0))
+const gapText = computed(() => {
+  const g = gaps.value
+  if (!g) return ''
+  const day = g.fallback ? `${g.trade_date}（最近）` : String(g.trade_date)
+  if (gapAffects.value > 0) return `${day} · ${gapAffects.value} 只影响判定`
+  return `${day} · 无影响判定的缺口`
+})
+// 有真缺 → 黄色（业务侧数据问题）；否则中性灰，不当故障报红。
+const gapClass = computed(() => (gapAffects.value > 0 ? 'badge-orange' : 'badge-gray'))
+const gapDetailText = computed(() => {
+  const g = gaps.value
+  if (!g) return ''
+  const parts = [`缺标签 ${Number(g.missing_labels ?? 0)} 个`]
+  const sample = (g.sample || [])
+    .slice(0, 3)
+    .map((s) => `${s.code ?? ''}(${Number(s.missing_count ?? 0)})`)
+    .filter(Boolean)
+  if (sample.length) parts.push(`样例 ${sample.join('、')}`)
+  if (g.repaired_at) parts.push(`上次补数 ${g.repaired_at}`)
+  return parts.join(' · ')
+})
+
+const backfilling = ref(false)
+const backfillText = ref('')
+
+// 标签级回补统计（后端 status().label_repairs）：已补 / 待补 / 本轮计划。
+const repairText = computed(() => {
+  const r = download.value.label_repairs
+  if (!r) return ''
+  const parts = [`已补标签 ${Number(r.repaired ?? 0)}`]
+  if (Number(r.pending ?? 0) > 0) parts.push(`待补 ${r.pending} 只`)
+  if (Number(r.planned ?? 0) > 0) parts.push(`计划 ${r.planned} 票日`)
+  return parts.join(' · ')
+})
+async function runBackfill() {
+  if (backfilling.value) return
+  backfilling.value = true
+  backfillText.value = ''
+  try {
+    const res = await backfillLiveMinute({})
+    const pool = res.pool
+    const parts = [`补 ${Number(res.bars || 0)} 根`, `${Number(res.codes || 0)} 只`]
+    if (pool?.session_id) {
+      const who = pool.session_name || `会话#${pool.session_id}`
+      parts.push(`池 ${who} ${Number(pool.pool_size ?? 0)} 只`)
+    }
+    if (res.truncated) parts.push('已截断')
+    if (res.throttled) parts.push('已让行实盘')
+    if (Number(res.still_missing || 0) > 0) parts.push(`仍缺 ${res.still_missing} 个标签`)
+    backfillText.value = pool?.fallback && res.hint
+      ? `⚠ ${res.hint}｜${parts.join(' · ')}`
+      : parts.join(' · ')
+  } catch (e) {
+    backfillText.value = `补数失败：${(e as Error)?.message || '未知错误'}`
+  } finally {
+    backfilling.value = false
+  }
+}
+
 const hasAny = computed(
   () => routeTotal.value > 0 || downloadKnown.value || outside.value !== null
-    || fallbackKnown.value || utilKnown.value || sizingRows.value.length > 0,
+    || fallbackKnown.value || utilKnown.value || sizingRows.value.length > 0
+    || gapKnown.value,
 )
 </script>
 

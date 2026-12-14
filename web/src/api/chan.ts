@@ -795,7 +795,15 @@ export async function backfillChanMin30(req?: { date?: string; codes?: string[];
     ok: boolean; day: string; requested: number; already_ready: number
     done: number; failed_count: number
     by_reason_text: Record<string, string>
-    minute_pull?: { ok: boolean; requested?: number; bars?: number; reason?: string }
+    minute_pull?: {
+      ok: boolean; requested?: number; bars?: number; reason?: string
+      /** 超出 cap 未拉的标的数（不再静默丢弃） */
+      truncated?: number; cap?: number
+      /** 1m 标签级回补：补了多少根、仍缺多少标签（盘后/历史日才写缺口台账） */
+      label_backfill?: {
+        ok: boolean; repaired?: number; still_missing?: number; reason?: string
+      }
+    }
     elapsed_s: number
   }>>('/chan/data/min30/backfill', req || {})
   return res.data.data

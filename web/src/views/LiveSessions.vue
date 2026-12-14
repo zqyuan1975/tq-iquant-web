@@ -652,6 +652,8 @@ const minuteSourceText = computed(() => {
   const lag = typeof s.lag_seconds === 'number' ? `${s.lag_seconds} 秒` : ''
   return { last, lag, noData }
 })
+// 本地 .lc1 新鲜度（P2）：只 stat 不解析，用于判断外部「数据下载工具」是否还开着。
+const minuteLocalFiles = computed(() => minuteSource.value?.local_files || null)
 // 清单提示里的池规模走实时值（旧版把 251 写死在文案里，2026-12-01）。
 const minutePoolText = computed(() => {
   const n = Number(minuteDownload.value?.codes)
@@ -3226,10 +3228,22 @@ onUnmounted(() => {
           当前 1m/5m 读本地原生文件；停滞后仅跳过末级本地源，自有库/快照不受影响。
         </template>
       </div>
+      <div
+        v-if="minuteLocalFiles && minuteLocalFiles.checked > 0"
+        class="minute-local-files"
+        data-test="local-minute-files"
+      >
+        本地分钟文件最后写入 {{ minuteLocalFiles.newest_at || '—' }}
+        （采样 {{ minuteLocalFiles.checked }} 只，落后 {{ minuteLocalFiles.age_days ?? '—' }} 天）
+        <span v-if="minuteLocalFiles.stale" class="badge badge-orange" data-test="local-minute-stale">
+          数据下载工具疑似未开启
+        </span>
+      </div>
       <MinuteObservability
         :route="minuteRoute"
         :coverage="minuteCoverage"
         :download="minuteDownload"
+        standalone
       />
     </div>
   </div>

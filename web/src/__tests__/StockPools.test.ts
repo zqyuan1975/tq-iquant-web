@@ -361,6 +361,49 @@ describe('StockPools.vue — 指数成分股池折叠分组', () => {
     expect(syncIndexPools).not.toHaveBeenCalled()
     vi.unstubAllGlobals()
   })
+
+  it('填生效日后单池同步 → 传 effective_day（成员区间按生效日写）', async () => {
+    ;(getIndexPools as any).mockResolvedValue(mockIndexPools)
+    ;(syncIndexPools as any).mockResolvedValue([
+      { ...mockIndexPools[1], stock_count: 50, effective_day: '2026-06-16' },
+    ])
+    vi.stubGlobal('confirm', () => true)
+    const w = mount(StockPools)
+    await flushPromises()
+    await w.find('[data-test="index-pool-toggle"] button').trigger('click')
+    await flushPromises()
+    await w.find('[data-test="index-pool-toggle"] input[type="date"]').setValue('2026-06-16')
+    const idxRow = w.findAll('tbody tr').find(r => r.text().includes('上证50成分股'))!
+    await idxRow.findAll('button').find(b => b.text() === '同步')!.trigger('click')
+    await flushPromises()
+
+    expect(syncIndexPools).toHaveBeenCalledWith({
+      codes: ['000016'], effective_day: '2026-06-16',
+    })
+    expect(w.text()).toContain('生效日 2026-06-16')
+    vi.unstubAllGlobals()
+  })
+
+  it('点[同步全部指数池] → 不传 codes，一次按生效日同步全部', async () => {
+    ;(getIndexPools as any).mockResolvedValue(mockIndexPools)
+    ;(syncIndexPools as any).mockResolvedValue([
+      { ...mockIndexPools[0], effective_day: '2026-06-16' },
+      { ...mockIndexPools[1], effective_day: '2026-06-16' },
+    ])
+    vi.stubGlobal('confirm', () => true)
+    const w = mount(StockPools)
+    await flushPromises()
+    await w.find('[data-test="index-pool-toggle"] button').trigger('click')
+    await flushPromises()
+    await w.find('[data-test="index-pool-toggle"] input[type="date"]').setValue('2026-06-16')
+    await w.find('[data-test="index-sync-all"]').trigger('click')
+    await flushPromises()
+
+    expect(syncIndexPools).toHaveBeenCalledWith({ effective_day: '2026-06-16' })
+    expect(syncIndexPools).toHaveBeenCalledTimes(1)
+    expect(w.text()).toContain('已同步 2 个指数池')
+    vi.unstubAllGlobals()
+  })
 })
 
 describe('StockPools.vue — 国证系列组合折叠分组', () => {
