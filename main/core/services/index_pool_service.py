@@ -3,8 +3,9 @@
 池以 source='tq_index' 标识，与通达信用户板块（source NULL/tdx）完全隔离：
 既不会被「推送到通达信」当作 SEL_ 板块处理，也不参与 getTdxPools 的板块比对。
 """
-from datetime import date
-from typing import Dict, List, Optional
+from datetime import date, datetime
+import time
+from typing import Any, Dict, List, Optional
 
 from sqlalchemy import func
 from sqlalchemy.orm import Session
@@ -63,13 +64,41 @@ def list_index_pools(db: Session) -> List[dict]:
     return out
 
 
+def _effective_day(value) -> date:
+    """解析生效日：``None``/空 = 今天；接受 ``date`` 或 ``YYYY-MM-DD``/``YYYYMMDD``。
+
+    为什么需要它：指数调样是**公告先于生效**的客观事件（如 12 月公告、次月首个
+    交易日生效）。同步日≠生效日时，成员区间必须按生效日写，否则 PIT 回测会把
+    新成分提前用上、把旧成分提前剔除。这里只做解析与校验，不做业务裁剪。
+    """
+    if value is None or value == "":
+        return date.today()
+    if isinstance(value, datetime):
+        return value.date()
+    if isinstance(value, date):
+        return value
+    text = str(value).strip().replace("/", "-")
+    digits = text.replace("-", "")
+    try:
+        if len(digits) == 8 and digits.isdigit():
+            return date(int(digits[:4]), int(digits[4:6]), int(digits[6:]))
+        return date.fromisoformat(text[:10])
+    except ValueError as exc:
+        raise ValueError(f"effective_day 须为 YYYY-MM-DD：{value!r}") from exc
+
+
 def sync_index_pools(
     db: Session, index_codes: Optional[List[str]] = None,
+    effective_day=None,
 ) -> List[dict]:
     """一次 TQ 全市场扫描 → 按池落快照 + 全量替换成分，返回各池结果。
 
     先抓后写：抓取阶段任何池为空或 TQ 异常 → 抛 ProviderError，不动任何库数据
     （避免把已有有效成分清空）。扫描一次供全部目标池使用，不重复遍历全市场。
+
+    ``effective_day``（默认今天）：成分**区间**的生效日，同时用于当日快照日期
+    与 ``stock_pool_memberships``。公告后提前同步时传真正的生效日即可补一条
+    生效区间；不传则与旧行为逐字一致（今天）。
     """
     ensure_index_pools(db)
     pools = db.query(StockPool).filter(StockPool.source == "tq_index").all()
@@ -77,21 +106,22 @@ def sync_index_pools(
         pools = [p for p in pools if p.index_code in index_codes]
     if not pools:
         raise LookupError("没有匹配的指数股池")
+    # 生效日先校验再取数：非法参数不该先花 ~150s 扫一遍全市场才报错
+    day = _effective_day(effective_day)
     fetched = fetch_tq_index_constituents(
         [p.index_code for p in pools] if index_codes else None)
-    today = date.today()
     results = []
     for p in pools:
         rows = fetched.get(p.index_code)
         if not rows:
             raise ProviderError(f"{p.name} 扫描结果为空，已放弃本次全部同步")
-        # 快照：同日重复同步覆盖当日行，避免快照表无限膨胀
+        # 快照：同一生效日重复同步覆盖当日行，避免快照表无限膨胀
         snap = (db.query(StockPoolSnapshot)
-                .filter_by(pool_id=p.id, snapshot_date=today).one_or_none())
+                .filter_by(pool_id=p.id, snapshot_date=day).one_or_none())
         payload = [{"stock_code": r["stock_code"],
                     "stock_name": r.get("stock_name") or ""} for r in rows]
         if snap is None:
-            db.add(StockPoolSnapshot(pool_id=p.id, snapshot_date=today,
+            db.add(StockPoolSnapshot(pool_id=p.id, snapshot_date=day,
                                      stock_codes=payload))
         else:
             snap.stock_codes = payload
@@ -104,11 +134,12 @@ def sync_index_pools(
                                   stock_name=r["stock_name"] or None))
         # J7 时点成员区间：指数调样也进 memberships（原来只有通达信同步写），
         # 组合开 pool_pit_enabled 才能按调样日切成分，PIT 回测/实盘不前视。
-        sync_memberships(db, p.id, wanted_codes, source="index_sync", day=today)
+        sync_memberships(db, p.id, wanted_codes, source="index_sync", day=day)
         p.synced_at = func.now()
         results.append({
             "id": p.id, "code": p.code, "name": p.name,
             "index_code": p.index_code, "stock_count": len(payload),
+            "effective_day": day.isoformat(),
             "version": change["version"], "changed": change["changed"],
             "added": change["added"], "removed": change["removed"],
         })
@@ -124,3 +155,87 @@ def get_index_pool_stocks(db: Session, pool_id: int) -> List[dict]:
     rows = (db.query(StockPoolStock)
             .filter_by(pool_id=pool_id).order_by(StockPoolStock.stock_code).all())
     return [{"stock_code": r.stock_code, "stock_name": r.stock_name or ""} for r in rows]
+
+
+# ---------------------------------------------------------------------------
+# /health 观测（指数池同步新鲜度）
+# ---------------------------------------------------------------------------
+
+#: /health 轮询频繁：按 TTL 复用，避免每次探活都扫 19 行池表
+_HEALTH_TTL_SECONDS = 10.0
+_health_cache: Dict[str, Any] = {"at": 0.0, "payload": None}
+
+
+def health_snapshot(use_cache: bool = True,
+                    now: Optional[datetime] = None) -> Dict[str, Any]:
+    """``/health`` 的 ``index_pools`` 段（只读、带 TTL、不改 ok 语义）。
+
+    指数池「同步过没有、多久没同步」此前只在手动点「同步」时才知道：每周自动
+    落地一旦失败（TQ 不可用/调度关闭），成分会静默停在旧快照上，而 PIT 回测与
+    实盘都按旧成分切区间。这里给出可判定字段：``stale``（超阈值只数）、
+    ``never_synced``、``max_synced_days`` 与 ``warnings``。
+
+    阈值与自检同源：``pool_change_detect.index_stale_days``（默认 10 天）。
+    """
+    if use_cache:
+        age = time.monotonic() - float(_health_cache.get("at") or 0.0)
+        if _health_cache.get("payload") is not None and age < _HEALTH_TTL_SECONDS:
+            return dict(_health_cache["payload"])
+    payload: Dict[str, Any] = {"ok": False}
+    db = None
+    try:
+        from core.config import load_config
+        from core.services.pool_change_detect import detect_settings
+
+        settings = detect_settings(
+            ((load_config() or {}).get("pool_change_detect") or {}))
+        from core.db import SessionLocal
+
+        db = SessionLocal()
+        rows = (db.query(StockPool)
+                .filter(StockPool.source == "tq_index").all())
+        today = (now or datetime.now()).date()
+        threshold = int(settings["index_stale_days"])
+        never_synced = [p.code for p in rows if p.synced_at is None]
+        aged = []
+        for p in rows:
+            if p.synced_at is None:
+                continue
+            aged.append(((today - p.synced_at.date()).days, p.code,
+                         p.synced_at))
+        aged.sort(reverse=True)
+        stale = [x for x in aged if x[0] > threshold]
+        warnings: List[str] = []
+        if rows and len(never_synced) == len(rows):
+            warnings.append("index_pool_never_synced")
+        elif never_synced:
+            warnings.append("index_pool_partially_unsynced")
+        if stale:
+            warnings.append("index_pool_stale")
+        payload = {
+            "ok": True,
+            "enabled": bool(settings["enabled"]),
+            "index_enabled": bool(settings["index_enabled"]),
+            "index_weekday": int(settings["index_weekday"]),
+            "stale_threshold_days": threshold,
+            "pools": len(rows),
+            "synced": len(aged),
+            "never_synced": len(never_synced),
+            "stale": len(stale),
+            "max_synced_days": aged[0][0] if aged else None,
+            "oldest": ({"code": aged[0][1],
+                        "synced_at": aged[0][2].isoformat(timespec="seconds")}
+                       if aged else None),
+            "warnings": warnings,
+        }
+    except Exception:  # noqa: BLE001 — 观测失败不得让 /health 500
+        payload = {"ok": False}
+    finally:
+        if db is not None:
+            try:
+                db.close()
+            except Exception:  # noqa: BLE001
+                pass
+    _health_cache["at"] = time.monotonic()
+    _health_cache["payload"] = payload
+    return dict(payload)

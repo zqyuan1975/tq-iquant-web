@@ -1,12 +1,15 @@
 """指数成分股池：种子幂等、一次扫描批量落库、失败不污染旧数据。"""
 from contextlib import nullcontext
+from datetime import date, datetime, timedelta
 
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from core.models import Base, StockPool, StockPoolSnapshot, StockPoolStock
+from core.models import (
+    Base, StockPool, StockPoolMembership, StockPoolSnapshot, StockPoolStock,
+)
 from core.services import index_pool_service as svc
 from core.services.index_pool_providers import INDEX_POOLS, ProviderError
 
@@ -122,3 +125,93 @@ def test_get_index_pool_stocks(db, monkeypatch):
     db.commit()
     with pytest.raises(LookupError):
         svc.get_index_pool_stocks(db, tdx.id)
+
+
+# ---------------------------------------------------------------------------
+# 调样生效日（公告先于生效：快照 + 成员区间按 effective_day 写）
+# ---------------------------------------------------------------------------
+
+def test_sync_uses_effective_day_for_snapshot_and_memberships(db, monkeypatch):
+    monkeypatch.setattr(svc, "fetch_tq_index_constituents", _fake_fetch())
+    target = date(2026, 6, 15)
+
+    results = svc.sync_index_pools(db, ["000300"], effective_day="2026-06-15")
+
+    assert results[0]["effective_day"] == "2026-06-15"
+    snap = db.query(StockPoolSnapshot).one()
+    assert snap.snapshot_date == target
+    membership = db.query(StockPoolMembership).first()
+    assert membership.effective_from == target
+    assert membership.effective_to is None
+
+
+def test_sync_defaults_effective_day_to_today(db, monkeypatch):
+    monkeypatch.setattr(svc, "fetch_tq_index_constituents", _fake_fetch())
+
+    results = svc.sync_index_pools(db, ["000300"])
+
+    assert results[0]["effective_day"] == date.today().isoformat()
+
+
+def test_sync_rejects_bad_effective_day_before_scan(db, monkeypatch):
+    fake = _fake_fetch()
+    monkeypatch.setattr(svc, "fetch_tq_index_constituents", fake)
+
+    with pytest.raises(ValueError, match="effective_day"):
+        svc.sync_index_pools(db, ["000300"], effective_day="2026-13-40")
+    assert fake.calls == 0, "参数非法不该先花一轮全市场扫描"
+
+
+# ---------------------------------------------------------------------------
+# /health index_pools 段（synced_at 陈旧观测）
+# ---------------------------------------------------------------------------
+
+def _patch_session(db, monkeypatch):
+    from core import db as core_db
+    monkeypatch.setattr(
+        core_db, "SessionLocal", sessionmaker(bind=db.get_bind()))
+
+
+def test_health_snapshot_flags_never_synced(db, monkeypatch):
+    monkeypatch.setattr(svc, "fetch_tq_index_constituents", _fake_fetch())
+    svc.ensure_index_pools(db)
+    db.commit()
+    _patch_session(db, monkeypatch)
+
+    payload = svc.health_snapshot(use_cache=False)
+
+    assert payload["ok"] is True
+    assert payload["pools"] == len(INDEX_POOLS)
+    assert payload["never_synced"] == len(INDEX_POOLS)
+    assert payload["synced"] == 0
+    assert "index_pool_never_synced" in payload["warnings"]
+
+
+def test_health_snapshot_flags_stale_by_threshold(db, monkeypatch):
+    monkeypatch.setattr(svc, "fetch_tq_index_constituents", _fake_fetch())
+    svc.sync_index_pools(db, ["000300"])
+    pool = db.query(StockPool).filter_by(index_code="000300").one()
+    pool.synced_at = datetime.now() - timedelta(days=30)
+    db.commit()
+    _patch_session(db, monkeypatch)
+
+    payload = svc.health_snapshot(use_cache=False)
+
+    assert payload["stale"] == 1
+    assert payload["max_synced_days"] >= 30
+    assert payload["oldest"]["code"] == "000300"
+    assert "index_pool_stale" in payload["warnings"]
+    assert payload["stale_threshold_days"] >= 1
+
+
+def test_health_snapshot_fresh_has_no_warning(db, monkeypatch):
+    monkeypatch.setattr(svc, "fetch_tq_index_constituents", _fake_fetch())
+    svc.sync_index_pools(db, ["000300"])
+    _patch_session(db, monkeypatch)
+
+    payload = svc.health_snapshot(use_cache=False)
+
+    assert payload["ok"] is True
+    assert payload["stale"] == 0
+    assert payload["never_synced"] == len(INDEX_POOLS) - 1  # 其余池未种成分
+    assert "index_pool_stale" not in payload["warnings"]

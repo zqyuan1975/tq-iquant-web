@@ -58,6 +58,9 @@ class SyncReq(BaseModel):
 class IndexSyncReq(BaseModel):
     # codes 为空 = 同步全部 11 个池；一次全市场扫描归类，约 150s 独占 TQ
     codes: list[str] | None = None
+    # 成分区间生效日（YYYY-MM-DD，缺省=今天）：公告后提前同步时按真正生效日
+    # 补一条区间，避免 PIT 回测/实盘把新成分提前用上、把旧成分提前剔除。
+    effective_day: str | None = None
 
 
 class DetectRunReq(BaseModel):
@@ -206,11 +209,15 @@ def sync_index_pools(req: IndexSyncReq, db: Session = Depends(get_db)):
     """同步指数成分：一次全市场扫描归类全部池（~150s，独占 TQ，手动触发）。
 
     codes 为空同步全部；执行期间 TQ 锁被独占，前端需提示「可能耗时 2–3 分钟」。
+    ``effective_day`` 缺省=今天；调样公告后提前同步时传真正生效日
+    （快照日期与成员区间同时按该日写）。
     """
     try:
-        data = _svc_sync_index_pools(db, req.codes)
+        data = _svc_sync_index_pools(db, req.codes, req.effective_day)
     except TdxTaskBlocked:
         raise  # 保护窗口/实盘优先 → 全局处理器 409
+    except ValueError as e:  # effective_day 非法
+        return err(422, str(e))
     except ProviderError as e:
         return err(500, f"指数成分抓取失败：{e}")
     except LookupError as e:

@@ -33,6 +33,9 @@ DEFAULT_DETECT_CONFIG = {
     "daily_at": "16:30",
     "index_enabled": False,
     "index_weekday": 6,
+    # 指数池 synced_at 陈旧阈值（自然日）：周度同步下 10 天足够宽；
+    # /health 与自检共用这一口径（同时给「从未同步」留独立告警）。
+    "index_stale_days": 10,
 }
 
 # 进程内当日判重（daemon 单实例）；单测用 reset_probe_state 清理。
@@ -76,6 +79,11 @@ def detect_settings(overrides: Optional[dict] = None) -> dict:
         cfg["index_weekday"] = 6
     if not 0 <= cfg["index_weekday"] <= 6:
         cfg["index_weekday"] = 6
+    try:
+        cfg["index_stale_days"] = max(1, int(overrides.get(
+            "index_stale_days", DEFAULT_DETECT_CONFIG["index_stale_days"])))
+    except (TypeError, ValueError):
+        cfg["index_stale_days"] = DEFAULT_DETECT_CONFIG["index_stale_days"]
     return cfg
 
 
