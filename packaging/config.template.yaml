@@ -387,20 +387,19 @@ corporate_action_sync:
   startup_delay_minutes: 5
   startup_throttle_ms: 200
 
-# 股票池成分变更定时探测：默认关闭（通达信池是用户主观调整，自动探测只提示
-# 不落地；指数池客观调样 index_enabled=true 每周自动落地）。开启 enabled 后
-# 交易日 daily_at 只读探已同步通达信池的源头差异，写 pending 告警等用户确认。
-# index_enabled 与源码默认一致：指数调样周度落地，避免 PIT/实盘 fail-open。
+# 股票池成分变更定时探测（与源码运行值一致，2026-12 起默认开启）：交易日 daily_at
+# 只读探已同步通达信池的源头差异，写 pending 告警等用户确认；指数池客观调样
+# index_enabled=true 每周自动落地，避免 PIT/实盘 fail-open。
 # index_stale_days：指数池 synced_at 超该天数即进 /health（index_pools.stale）
 # 与数据层自检 RISK；关闭 enabled 时只能靠这条提示发现「成分停更」。
 pool_change_detect:
-  enabled: false
+  enabled: true
   daily_at: '16:30'
   index_enabled: true
   index_weekday: 6
   index_stale_days: 10
   # 无 TQ 指数块的 3 个权重快照池：按交易日读本地权重文件增量刷新（不占 TQ）
-  snapshot_enabled: false
+  snapshot_enabled: true
   snapshot_parquet: ''
 
 # 资金池：enabled / cash_outlet_enabled 与源码一致为 true；
@@ -452,6 +451,9 @@ chan:
   # 人工确认不设开关：draft→approved 只由人工或 auto_trade_enabled 驱动。
   auto_trade_enabled: false          # 【故意留关 2/7】自动批单+执行，见 switches.md
   wyckoff_window: 5                  # 威科夫背景验证窗口（交易日，与回测同口径；1=严格同 bar）
+  # 测试旁路：仅本地复现/对比用，封装默认关闭（与源码一致）。
+  test_bypass:
+    enabled: false
   # 三步法闸阈值（2026-12-01 参数化；默认值＝vendored 手册定义，改即改选股口径）
   # 调高＝更严、出池更少；调低＝放水。回测（backtest.wyckoff_min / ma_min）须同步同参，
   # 否则实盘出池与回测不可复现。

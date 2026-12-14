@@ -83,10 +83,12 @@ def test_export_only_selection_scope(tmp_path: Path):
     assert "accounts" not in tables
     assert {"selection_schemes", "selection_wh_daily", "stock_pools"} <= tables
     assert con.execute("select count(*) from selection_schemes").fetchone()[0] == 2
-    assert con.execute("select count(*) from stock_pools").fetchone()[0] == 1
-    assert con.execute("select code from stock_pools").fetchone()[0] == "SEL_GROWTH"
-    assert con.execute("select count(*) from stock_pool_stocks").fetchone()[0] == 1
-    assert con.execute("select count(*) from stock_pool_memberships").fetchone()[0] == 1
+    # 全量股票池随包：SEL_ 选股发布池与手工/通达信导入池都保留（不再按 source/前缀过滤）
+    assert con.execute("select count(*) from stock_pools").fetchone()[0] == 2
+    codes = {r[0] for r in con.execute("select code from stock_pools")}
+    assert codes == {"SEL_GROWTH", "CCJX"}
+    assert con.execute("select count(*) from stock_pool_stocks").fetchone()[0] == 2
+    assert con.execute("select count(*) from stock_pool_memberships").fetchone()[0] == 2
     con.close()
     assert stats["counts"]["selection_wh_daily"] == 2
     assert stats["gz_bytes"] > 0
@@ -134,9 +136,11 @@ def test_export_includes_index_pool_history(tmp_path: Path):
     codes = {r[0] for r in con.execute("select code from stock_pools")}
     sources = {r[0] for r in con.execute(
         "select distinct source from stock_pool_memberships")}
-    assert {"SEL_GROWTH", "000300"} <= codes
-    assert "CCJX" not in codes
+    # 全量股票池随包：SEL_ 选股池、tq_index 指数池以及手工/通达信导入池全部保留
+    assert {"SEL_GROWTH", "CCJX", "000300", "CCJX2"} <= codes
+    assert con.execute("select count(*) from stock_pools").fetchone()[0] == 4
     assert "index_history" in sources
+    assert "manual" in sources
     assert con.execute(
         "select count(*) from stock_pools where source='tq_index'"
     ).fetchone()[0] == 1
@@ -162,7 +166,7 @@ def test_import_into_empty_db(tmp_path: Path):
     con = sqlite3.connect(str(dst))
     assert con.execute("select count(*) from selection_schemes").fetchone()[0] == 2
     assert con.execute("select count(*) from selection_pool_intervals").fetchone()[0] == 1
-    assert con.execute("select count(*) from stock_pool_stocks").fetchone()[0] == 1
+    assert con.execute("select count(*) from stock_pool_stocks").fetchone()[0] == 2
     assert con.execute("select count(*) from accounts").fetchone()[0] == 0
     con.close()
 
@@ -189,14 +193,15 @@ def test_import_remaps_pool_ids_by_code(tmp_path: Path):
     try:
         assert con.execute(
             "select count(*) from stock_pools where code='SEL_GROWTH'").fetchone()[0] == 1
-        stocks = con.execute(
+        stocks = set(con.execute(
             "select p.code, s.stock_code from stock_pool_stocks s "
-            "join stock_pools p on p.id = s.pool_id").fetchall()
-        assert stocks == [("SEL_GROWTH", "000001.SZ")]
-        members = con.execute(
+            "join stock_pools p on p.id = s.pool_id").fetchall())
+        assert stocks == {("SEL_GROWTH", "000001.SZ"), ("CCJX", "600000.SH")}
+        members = set(con.execute(
             "select p.code, m.stock_code, m.source from stock_pool_memberships m "
-            "join stock_pools p on p.id = m.pool_id").fetchall()
-        assert members == [("SEL_GROWTH", "000001.SZ", "sync")]
+            "join stock_pools p on p.id = m.pool_id").fetchall())
+        assert members == {("SEL_GROWTH", "000001.SZ", "sync"),
+                           ("CCJX", "600000.SH", "manual")}
         # 无孤儿引用：所有依赖行的 pool_id 都能在 stock_pools 命中
         assert con.execute(
             "select count(*) from stock_pool_stocks where pool_id not in "

@@ -202,7 +202,8 @@ def record_applied(data_root: Path, source: dict) -> None:
 
 def apply_seed_priority(db_path: Path, data_root: Path, selection_checked: bool) -> dict:
     """首启按勾选与覆盖区间应用随包基础数据，返回决策摘要。"""
-    from core.selection.seed_import import default_seed_path
+    from core.selection.seed_import import (
+        copy_packaged_sidecar_files, default_seed_path)
 
     seed_gz = default_seed_path()
     if seed_gz is None or not seed_gz.is_file():
@@ -235,7 +236,7 @@ def apply_seed_priority(db_path: Path, data_root: Path, selection_checked: bool)
         return summary
     if old and old >= pkg:
         logger.info("基础数据：旧安装覆盖 %s 不早于包内 %s，使用旧数据并跳过复制", old, pkg)
-        _copy_coverage(Path(db_path), seed_gz)
+        copy_packaged_sidecar_files(Path(db_path), seed_gz)
         return summary
     if not old:
         summary["source"] = "package"
@@ -255,7 +256,7 @@ def apply_seed_priority(db_path: Path, data_root: Path, selection_checked: bool)
         return summary
 
     result = merge_seed_gap(Path(db_path), seed_gz, old)
-    _copy_coverage(Path(db_path), seed_gz)
+    copy_packaged_sidecar_files(Path(db_path), seed_gz)
     summary.update({
         "source": "package_gap",
         "added_rows": result.get("rows", 0),

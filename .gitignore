@@ -17,9 +17,10 @@ packaging/icon/preview_*.png
 node_modules/
 web/dist/
 web/dist_new/
-# 前端构建调试备份（dist_new2~N / dist_old2~N / dist_old_backup），不入库，避免 git_dirty 恒为 true
+# 前端构建调试备份（dist_new2~N / dist_old2~N / dist_old_backup / dist.bak*），不入库，避免 git_dirty 恒为 true
 web/dist_new*/
 web/dist_old*/
+web/dist.bak*/
 
 # IDE
 .vscode/
@@ -88,6 +89,7 @@ main/data/*.sqlite3
 
 # Draft docs (local working notes, not for commit)
 docs/draft/
+docs/_tmp_*.json
 
 # æœ¬åœ°æŠ¥å‘Šäº§ç‰©ï¼ˆç”Ÿæˆç‰©ï¼Œæœªè¢«æ–‡æ¡£å¼•ç”¨ï¼Œä»…æœ¬æœºç•™å­˜ï¼›æŒ‰å…·ä½“è·¯å¾„å¿½ç•¥ï¼Œé¿å…è¯¯ä¼¤æ–‡æ¡£å¼•ç”¨å›¾ï¼‰
 docs/reports/backtest_report_01_A4_2026-11-19.pdf
@@ -117,6 +119,7 @@ main/core/tests/unit/_tmp_chan_worker/
 .trae/
 .superpowers/
 .workbuddy/
+.playwright-cli/
 
 # Local ops scripts at repo root (not part of the platform)
 scripts/

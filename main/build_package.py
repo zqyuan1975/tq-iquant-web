@@ -411,8 +411,9 @@ def copy_assets(dist_dir: Path):
         shutil.copy2(deploy, bridge_dir / "bridge-deploy.txt")
     print("  bridge/（两个生产桥明文 + 部署说明）")
 
-    # 条件选股种子：仅当构建前已导出才随包（dist/selection_seed/*.gz）。
-    # 只含选股方案/宽库/快照/回放产物/公司行为/看板快照，不含实盘、回测与分钟数据。
+    # 随包基础数据种子：仅当构建前已导出才随包（dist/selection_seed/*.gz）。
+    # 范围：全量股票池 + PIT 历史成员 / 条件选股 / 公司行为 / 缠论与行业指数；
+    # 不含实盘账户、持仓、订单、成交、回测结果与分钟数据。
     seed_src = REPO / "dist" / "selection_seed" / "selection_seed.sqlite3.gz"
     if seed_src.exists():
         seed_dir = dist_dir / "_internal" / "selection_seed"
@@ -428,8 +429,18 @@ def copy_assets(dist_dir: Path):
         coverage = ROOT / "data" / "corporate_actions_coverage.json"
         if coverage.exists():
             shutil.copy2(coverage, seed_dir / coverage.name)
+        # 缠论文件型资源：data/chan、data/chan_reports（运行结果/回测报告）随种子目录
+        # 打包，首启由 seed_import.copy_packaged_sidecar_files 复制到 <数据根>/data/。
+        for chan_sub in ("chan", "chan_reports"):
+            src = ROOT / "data" / chan_sub
+            if not src.exists():
+                continue
+            dst = seed_dir / chan_sub
+            if dst.exists():
+                shutil.rmtree(dst)
+            shutil.copytree(src, dst)
         print(f"  selection_seed/（条件选股种子 {seed_src.stat().st_size / 1048576:.1f} MB，"
-              f"首次启动空库导入）")
+              f"首次启动空库导入；含缠论文件资源）")
     else:
         print("  WARNING: 未找到 dist/selection_seed/selection_seed.sqlite3.gz，"
               "本次安装包不带选股历史种子")

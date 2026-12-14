@@ -1,13 +1,16 @@
-"""条件选股种子导出。
+"""随包基础数据种子导出（只读源库）。
 
-从生产库**只读**导出一份仅含条件选股数据的 SQLite 种子文件，供封装版首次启动导入。
-范围白名单：
+从生产库**只读**导出一份 SQLite 种子文件，供封装版首次启动导入。范围白名单
+（实盘账户、持仓、订单、决策事件、成交、回测、分钟库、日志一律不进入种子）：
 - 全部 ``selection_*`` 表（方案/版本/行业成员/宽库/快照/回放产物/历史池区间）；
-- ``stock_pools`` 中 ``SEL_`` 前缀（选股发布生成）的池，及其成分与成员关系；
-- ``source='tq_index'`` 的指数成分股池，及其当前成分与 ``index_history`` 历史调仓区间，
-  供 PIT 回测与实盘热换池在新装版开箱可用。
+- **全部** ``stock_pools`` 及其成分 ``stock_pool_stocks`` 与 PIT 历史成员关系
+  ``stock_pool_memberships``（含 SEL_ 选股发布池、tq_index 指数成分池，以及手工/
+  通达信导入池），让新装版开箱即有与构建机一致的票池与历史调仓区间；
+- ``corporate_actions`` / ``corporate_action_diagnostics``（精确复权记账依赖）；
+- ``CHAN_TABLES``：缠论命令单/回测/审计 + 行业指数定义与看板快照。
 
-实盘账户、持仓、订单、决策事件、成交、回测、分钟库、日志一律不进入种子。
+缠论文件型资源（``data/chan``、``data/chan_reports``）由 build_package.py 随种子
+目录一并打包，首启由 seed_import 复制到数据根。
 """
 from __future__ import annotations
 
@@ -23,17 +26,28 @@ from typing import Dict, List
 
 SELECTION_PREFIX = "selection_"
 POOL_TABLES = ("stock_pools", "stock_pool_stocks", "stock_pool_memberships")
+#: 条件选股发布池前缀（selection_data_empty 用它判定本地是否已有选股池数据）。
 POOL_CODE_PREFIX = "SEL_"
 INDEX_POOL_SOURCE = "tq_index"
-#: 白名单外的必带历史/基础数据（2026-12-02）：
-#: - corporate_actions：精确复权记账依赖，缺了 exact 档会把全市场标
-#:   corporate_actions_missing；
-#: - board_*：投资看板首屏快照，重下需 5–7 分钟。
-EXTRA_TABLES = (
-    "corporate_actions",
+#: 缠论与行业指数表（2026-12-15 起随最新封装规则一并随包）：行业指数定义 + 运行记录 +
+#: 看板快照 + 缠论命令单/回测/审计。重下需数分钟，新装版开箱即用。
+CHAN_TABLES = (
+    "board_industries",
+    "board_runs",
     "board_industry_snapshots",
     "board_stock_snapshots",
+    "chan_order_sheet",
+    "chan_backtest_run",
+    "chan_audit_log",
 )
+#: 白名单外的必带基础数据：
+#: - corporate_actions / corporate_action_diagnostics：精确复权记账依赖，缺了 exact
+#:   档会把全市场标 corporate_actions_missing；
+#: - CHAN_TABLES：缠论与行业指数（见上）。
+EXTRA_TABLES = (
+    "corporate_actions",
+    "corporate_action_diagnostics",
+) + CHAN_TABLES
 #: 种子自描述元数据表（只存在于种子文件内，导入时读取、不写入目标库）。
 SEED_META_TABLE = "seed_meta"
 #: as_of 取值来源（种子覆盖到哪一天，导入端/装机后可核对）。
@@ -41,6 +55,8 @@ AS_OF_SOURCES = (
     ("selection_wh_daily", "trade_date"),
     ("board_industry_snapshots", "as_of"),
     ("board_stock_snapshots", "as_of"),
+    ("board_industries", "last_seen"),
+    ("board_runs", "as_of"),
     ("corporate_actions", "ex_date"),
     ("stock_pool_memberships", "effective_from"),
 )
@@ -66,8 +82,14 @@ IMPORT_ORDER = (
     "stock_pool_stocks",
     "stock_pool_memberships",
     "corporate_actions",
+    "corporate_action_diagnostics",
+    "board_industries",
+    "board_runs",
     "board_industry_snapshots",
     "board_stock_snapshots",
+    "chan_order_sheet",
+    "chan_backtest_run",
+    "chan_audit_log",
 )
 
 
@@ -166,19 +188,11 @@ def export_seed(source: Path, out_gz: Path, *, keep_raw: bool = False,
         keep.update(t for t in POOL_TABLES if t in _table_names(dst))
         keep.update(t for t in EXTRA_TABLES if t in _table_names(dst))
         _drop_objects(dst, keep=keep)
-        # 池表裁剪：保留 SEL_ 内部池 + tq_index 指数池；通达信导入/手工池不随包。
-        # 老种子测试表可能没有 source 列，此时按前缀兼容。
+        # 全量随包（2026-12-15 起按最新封装规则）：不再按 source/前缀过滤股票池，
+        # SEL_ 选股发布池、tq_index 指数成分池以及手工/通达信导入池及其 PIT 历史
+        # 成员关系全部随包，新装版开箱即有与构建机一致的票池与历史调仓区间。
+        # 仅清理源库中可能存在的孤儿引用行（pool_id 指向不存在的池），保证无悬空引用。
         if "stock_pools" in keep:
-            pool_columns = {
-                r[1] for r in dst.execute('PRAGMA table_info("stock_pools")')}
-            if "source" in pool_columns:
-                dst.execute(
-                    "DELETE FROM stock_pools WHERE code NOT LIKE ? "
-                    "AND coalesce(source, '') <> ?",
-                    (POOL_CODE_PREFIX + "%", INDEX_POOL_SOURCE))
-            else:
-                dst.execute("DELETE FROM stock_pools WHERE code NOT LIKE ?",
-                            (POOL_CODE_PREFIX + "%",))
             if "stock_pool_stocks" in keep:
                 dst.execute("DELETE FROM stock_pool_stocks WHERE pool_id NOT IN "
                             "(SELECT id FROM stock_pools)")

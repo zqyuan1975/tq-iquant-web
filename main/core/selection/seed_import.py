@@ -133,6 +133,35 @@ def _copy_coverage(db_path: Path, seed_gz: Path) -> bool:
     return True
 
 
+#: 随包的缠论文件型资源目录（与种子同目录），首启复制到数据根 data/ 下（目标已存在则不覆盖）。
+CHAN_PACKAGED_DIRS = ("chan", "chan_reports")
+
+
+def copy_packaged_sidecar_files(db_path: Path, seed_gz: Path) -> Dict[str, object]:
+    """把随包的文件型资源（公司行为覆盖台账 + 缠论文件）落到数据根；目标已存在则跳过。
+
+    供首启全量导入（import_seed）与升级缺口补齐（base_data.apply_seed_priority）共用，
+    保证两条路径下文件型资源都能开箱就位。
+    """
+    result: Dict[str, object] = {
+        "coverage_copied": _copy_coverage(db_path, seed_gz),
+        "chan_dirs": [],
+    }
+    seed_dir = Path(seed_gz).parent
+    data_dir = Path(db_path).parent
+    for name in CHAN_PACKAGED_DIRS:
+        src = seed_dir / name
+        dst = data_dir / name
+        if not src.exists() or dst.exists():
+            continue
+        try:
+            shutil.copytree(src, dst)
+            result["chan_dirs"].append(name)
+        except OSError:
+            logger.warning("缠论文件资源复制失败：%s → %s（忽略）", src, dst)
+    return result
+
+
 def _import_stock_pools_with_map(con: sqlite3.Connection, seed_tables: set) -> None:
     """按 ``code`` 重建种子池 id → 目标库 id 的映射，并先导入 stock_pools。
 
@@ -263,7 +292,7 @@ def import_seed(db_path: Path, seed_gz: Path) -> Dict[str, object]:
                     raise SeedImportError(
                         f"{table} 行数不一致：导入 {imported.get(table)} / 种子 {expected}")
             con.commit()
-            coverage_copied = _copy_coverage(db_path, seed_gz)
+            sidecar = copy_packaged_sidecar_files(db_path, seed_gz)
             result = {
                 "status": "imported",
                 "rows": sum(imported.values()),
@@ -272,7 +301,8 @@ def import_seed(db_path: Path, seed_gz: Path) -> Dict[str, object]:
                 "seed": str(seed_gz),
                 "schema_version": seed_schema,
                 "as_of": seed_meta.get("as_of", ""),
-                "coverage_copied": coverage_copied,
+                "coverage_copied": sidecar["coverage_copied"],
+                "chan_dirs": sidecar["chan_dirs"],
             }
             con.execute("DETACH DATABASE seed")
             return result
