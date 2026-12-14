@@ -7455,14 +7455,24 @@ def test_emit_from_worker_thread_lands_on_sse_queue():
             "signal_name": "open_sig", "signal_type": "OPEN",
             "bar_time": bar_time.isoformat(),
         }))
-        # 多等几轮：建基线(轮1) → 完成bar触发(轮2+) → call_soon_threadsafe 调度落地
-        await asyncio.sleep(0.15)
-        await engine.stop()
+        # 订单链路是异步多轮：建基线(轮1) → 完成bar触发(轮2+) → 除权/新鲜度/
+        # 交易日历(退化时打真实 HTTP /calendar，耗时不定)等闸门 → call_soon_threadsafe
+        # 调度落地。固定 sleep 在高负载/桥超时下不够，曾导致偶发「signal 到了 order
+        # 没到」的假失败（signal 是显式直发、order 要走过整条闸门链）。改为条件轮询：
+        # 等到两类事件都到齐或超时；真缺陷（order 永不产生）仍会在超时后如实的失败。
         q = engine._stream_subscribers[0]
-        events = []
+        collected = []
+        deadline = loop.time() + 3.0
+        while loop.time() < deadline:
+            await asyncio.sleep(0.02)
+            while not q.empty():
+                collected.append(q.get_nowait())
+            if {"signal", "order"} <= {e.get("type") for e in collected}:
+                break
+        await engine.stop()
         while not q.empty():
-            events.append(q.get_nowait())
-        return events
+            collected.append(q.get_nowait())
+        return collected
 
     events = asyncio.run(drive())
     types = [e["type"] for e in events]
