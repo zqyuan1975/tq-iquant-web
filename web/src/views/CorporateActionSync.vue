@@ -1,6 +1,6 @@
 ﻿<script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
-import { api, getCorporateActionDiagnostics, type CorporateActionDiagnostic } from '../api'
+import { api, getCorporateActionDiagnostics, type CAAuditResult, type CorporateActionDiagnostic } from '../api'
 
 interface PoolCoverage {
   pool_id: number
@@ -394,14 +394,33 @@ async function loadDiagnostics() {
   }
 }
 
-// 审计诊断
+// 审计诊断：可按代码 / 股票池 / 日期窗口手动跑（后端 /corporate-actions/audit）
 const diagBusy = ref(false)
-const diagResult = ref<{ codes_checked?: number; issues?: Array<Record<string, unknown>> } | null>(null)
+const diagResult = ref<CAAuditResult | null>(null)
+const auditCodes = ref('')            // 逗号分隔；留空 = 按池（后端自动范围）
+const auditPool = ref<'all' | number>('all')
+const auditStart = ref('')
+const auditEnd = ref('')
+const auditDry = ref(true)            // 默认试跑：只算不写诊断
+const auditScopeText = computed(() => {
+  if (auditCodes.value.trim()) return `代码 ${auditCodes.value.trim()}`
+  if (auditPool.value === 'all') return '全部池（自动范围）'
+  const p = scopeOptions.value.find(x => x.pool_id === auditPool.value)
+  return p ? p.pool_name : `池 #${auditPool.value}`
+})
 async function runDiagnostics() {
   diagBusy.value = true
   try {
+    const codes = auditCodes.value.split(/[,，\s]+/).map(s => s.trim()).filter(Boolean)
     const { getCADiagnostics } = await import('../api/index')
-    diagResult.value = await getCADiagnostics(true)
+    diagResult.value = await getCADiagnostics({
+      ...(codes.length ? { codes } : {}),
+      ...(codes.length || auditPool.value === 'all'
+        ? {} : { pool_ids: [auditPool.value as number] }),
+      ...(auditStart.value ? { start: auditStart.value } : {}),
+      ...(auditEnd.value ? { end: auditEnd.value } : {}),
+      dry_run: auditDry.value,
+    })
   } catch (e: any) { alert(`诊断失败: ${e?.message || e}`) }
   finally { diagBusy.value = false }
 }
@@ -781,15 +800,56 @@ async function doBatch() {
       <span class="frame-title">审计诊断</span>
     </div>
     <div class="frame-body">
-      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap">
-        <button class="btn btn-sm" :disabled="diagBusy" @click="runDiagnostics">
-          {{ diagBusy ? '诊断中…' : '运行诊断（dry-run）' }}
+      <div class="ca-toolbar ca-toolbar--plain" data-test="ca-audit-scope">
+        <label class="ca-label">代码</label>
+        <input v-model="auditCodes" class="ca-audit-input" data-test="audit-codes"
+               placeholder="留空=按股票池；可逗号分隔" :disabled="diagBusy" />
+        <label class="ca-label">股票池</label>
+        <select v-model="auditPool" class="field-select" data-test="audit-pool"
+                :disabled="diagBusy || !!auditCodes.trim()">
+          <option value="all">全部池（自动范围）</option>
+          <option v-for="p in scopeOptions" :key="p.pool_id" :value="p.pool_id">
+            {{ p.pool_name }}（{{ p.total }} 只）
+          </option>
+        </select>
+        <label class="ca-label">窗口</label>
+        <input type="date" v-model="auditStart" class="ca-audit-date" data-test="audit-start"
+               :disabled="diagBusy" />
+        <span class="ca-label">至</span>
+        <input type="date" v-model="auditEnd" class="ca-audit-date" data-test="audit-end"
+               :disabled="diagBusy" />
+        <label class="ca-check" title="默认试跑：只算不落库">
+          <input type="checkbox" v-model="auditDry" data-test="audit-dry" :disabled="diagBusy" />
+          只检测（不写诊断）
+        </label>
+        <button class="btn btn-sm" :disabled="diagBusy" @click="runDiagnostics" data-test="audit-run">
+          {{ diagBusy ? '诊断中…' : '运行诊断' }}
         </button>
       </div>
-      <div v-if="diagResult" style="margin-top:8px;font-size:12px">
-        核对票数: {{ diagResult.codes_checked ?? '—' }} | 发现问题: {{ (diagResult.issues ?? []).length }} 项
-        <div v-for="(iss, i) in (diagResult.issues || []).slice(0, 10)" :key="i"
-             style="color:var(--warn);margin-top:4px">
+      <p class="form-hint" style="margin:6px 0 0">
+        范围＝{{ auditScopeText }}<template v-if="auditStart || auditEnd"> · 窗口
+        {{ auditStart || '最早' }} ~ {{ auditEnd || '最新' }}</template>。
+        按「复权/原始收盘比值跳变」推测未登记事件；写诊断只在<code>corporate_action_audit.enabled</code>
+        开启且关闭「只检测」时生效，交易时段（P2 未放行）会拒绝。
+      </p>
+      <div v-if="diagResult" class="ca-audit-result" data-test="audit-result">
+        <template v-if="diagResult.enabled === false || diagResult.skipped">
+          <span class="ca-warn">检测已关闭：{{ diagResult.reason || 'corporate_action_audit.enabled=false' }}</span>
+        </template>
+        <template v-else>
+          <span>核对票数: {{ diagResult.scanned ?? diagResult.requested ?? diagResult.codes_checked ?? '—' }}</span>
+          <span>发现问题: {{ (diagResult.diagnostics ?? diagResult.issues ?? []).length }} 项</span>
+          <span v-if="diagResult.matched != null" class="ca-dim">已登记匹配 {{ diagResult.matched }}</span>
+          <span v-if="!auditDry && diagResult.written != null" class="ca-dim">
+            写诊断 {{ diagResult.written }}
+          </span>
+          <span v-if="diagResult.scope" class="ca-dim">
+            范围 {{ diagResult.scope.pool_ids?.length ?? 0 }} 个池
+            <template v-if="diagResult.scope.holdings"> + 持仓 {{ diagResult.scope.holdings }} 只</template>
+          </span>
+        </template>
+        <div v-for="(iss, i) in (diagResult.diagnostics ?? diagResult.issues ?? []).slice(0, 10)" :key="i"
+             class="ca-warn" style="margin-top:4px">
           {{ JSON.stringify(iss) }}
         </div>
       </div>
@@ -1047,5 +1107,40 @@ async function doBatch() {
   font-size: 12px;
   color: var(--ink-soft);
   padding: 3px 0;
+}
+/* 审计诊断范围控件：与 .field-select 同高，避免行内控件高低不齐 */
+.ca-audit-input,
+.ca-audit-date {
+  height: 25px;
+  padding: 0 8px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--card-bg);
+  color: var(--ink);
+  font-size: 12px;
+}
+.ca-audit-input { width: 200px; }
+.ca-audit-date { width: 130px; }
+.ca-audit-input:disabled,
+.ca-audit-date:disabled { opacity: .55; cursor: not-allowed; }
+.ca-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 12px;
+  color: var(--ink-soft);
+}
+.ca-check input[type="checkbox"] {
+  width: auto;
+  flex: 0 0 auto;
+  margin: 0;
+}
+.ca-audit-result {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 14px;
+  margin-top: 8px;
+  font-size: 12px;
 }
 </style>

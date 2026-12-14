@@ -6651,9 +6651,42 @@ export async function getRunGroup(groupId: number) {
 }
 
 // ---- 公司行为诊断 + 批量 ----
-export async function getCADiagnostics(dryRun = true) {
-  const res = await api.post<ApiResponse<{ codes_checked?: number; issues?: Array<Record<string, unknown>> }>>(
-    '/corporate-actions/audit', { dry_run: dryRun })
+/** 审计诊断范围：留空 = 后端自动范围（同同步：池1 ∪ 回测池 ∪ 会话最新持仓）。 */
+export interface CAAuditScope {
+  codes?: string[]
+  pool_ids?: number[]
+  start?: string
+  end?: string
+  lookback_days?: number
+  dry_run?: boolean
+}
+export interface CAAuditResult {
+  enabled?: boolean
+  skipped?: boolean
+  reason?: string
+  /** 本次请求/实际扫描票数（后端字段：requested / scanned） */
+  requested?: number
+  scanned?: number
+  breakpoints?: number
+  matched?: number
+  unverified?: number
+  written?: number
+  resolved?: number
+  /** 发现的问题清单（后端字段 diagnostics；旧口径 issues） */
+  diagnostics?: Array<Record<string, unknown>>
+  codes_checked?: number
+  issues?: Array<Record<string, unknown>>
+  scope?: {
+    pool_ids?: number[]
+    pool_counts?: Record<string, number>
+    holdings?: number
+  }
+}
+export async function getCADiagnostics(scope: CAAuditScope = {}) {
+  const { dry_run, ...rest } = scope
+  const body: Record<string, unknown> = { ...rest, dry_run: dry_run !== false }
+  const res = await api.post<ApiResponse<CAAuditResult>>(
+    '/corporate-actions/audit', body)
   return res.data.data
 }
 export async function batchCorporateActions(rows: Array<Record<string, unknown>>) {

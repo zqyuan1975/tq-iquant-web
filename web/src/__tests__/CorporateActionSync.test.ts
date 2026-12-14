@@ -2,16 +2,18 @@ import { mount, flushPromises } from '@vue/test-utils'
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import CorporateActionSync from '../views/CorporateActionSync.vue'
 
-const { mockApiGet, mockApiPut, mockApiDelete, mockDiagnostics } = vi.hoisted(() => ({
+const { mockApiGet, mockApiPut, mockApiDelete, mockDiagnostics, mockAudit } = vi.hoisted(() => ({
   mockApiGet: vi.fn(),
   mockApiPut: vi.fn(),
   mockApiDelete: vi.fn(),
   mockDiagnostics: vi.fn(),
+  mockAudit: vi.fn(),
 }))
 
 vi.mock('../api', () => ({
   api: { get: mockApiGet, post: vi.fn(), put: mockApiPut, delete: mockApiDelete },
   getCorporateActionDiagnostics: mockDiagnostics,
+  getCADiagnostics: mockAudit,
 }))
 
 const coverage = {
@@ -32,6 +34,8 @@ describe('CorporateActionSync — 除权事件诊断入口（2026-11-30 体检�
   beforeEach(() => {
     mockApiGet.mockReset()
     mockDiagnostics.mockReset()
+    mockAudit.mockReset()
+    mockAudit.mockResolvedValue({ enabled: true, scanned: 12, matched: 12, written: 0, diagnostics: [] })
     mockApiGet.mockResolvedValue({ data: { data: coverage } })
     mockDiagnostics.mockResolvedValue({
       total: 1,
@@ -69,6 +73,37 @@ describe('CorporateActionSync — 除权事件诊断入口（2026-11-30 体检�
     await w.find('[data-test="diagnostics-refresh"]').trigger('click')
     await flushPromises()
     expect(mockDiagnostics).toHaveBeenCalledTimes(2)
+  })
+
+  it('审计诊断可按代码 / 股票池 / 窗口手动跑', async () => {
+    const w = mount(CorporateActionSync)
+    await flushPromises()
+
+    // 默认：全部池（不传 pool_ids → 后端自动范围）+ 试跑
+    await w.find('[data-test="audit-run"]').trigger('click')
+    await flushPromises()
+    expect(mockAudit.mock.calls[0][0]).toEqual({ dry_run: true })
+    expect(w.find('[data-test="audit-result"]').text()).toContain('12')
+
+    // 指定代码 + 日期窗口 + 关掉试跑（写诊断）
+    await w.find('[data-test="audit-codes"]').setValue('600011.SH, 600012.SH')
+    await w.find('[data-test="audit-start"]').setValue('2026-01-01')
+    await w.find('[data-test="audit-end"]').setValue('2026-06-30')
+    await w.find('[data-test="audit-dry"]').setValue(false)
+    await w.find('[data-test="audit-run"]').trigger('click')
+    await flushPromises()
+    expect(mockAudit.mock.calls[1][0]).toEqual({
+      codes: ['600011.SH', '600012.SH'],
+      start: '2026-01-01', end: '2026-06-30', dry_run: false,
+    })
+
+    // 指定单个池（清空代码后按 pool_ids 传）；select 的 DOM value 是字符串
+    await w.find('[data-test="audit-codes"]').setValue('')
+    await w.find('[data-test="audit-pool"]').setValue('1')
+    await w.find('[data-test="audit-run"]').trigger('click')
+    await flushPromises()
+    expect(mockAudit.mock.calls[2][0]).toMatchObject({ pool_ids: [1] })
+    w.unmount()
   })
 
   it('诊断接口失败时展示错误且不崩溃', async () => {
