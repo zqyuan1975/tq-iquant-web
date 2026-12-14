@@ -20,6 +20,7 @@
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
@@ -927,6 +928,10 @@ def record_sync_state(trigger: str, status: str, result: Optional[dict] = None,
             "rights": int(result.get("rights") or 0),
         },
         "scope": scope or {},
+        # 当日成功判重不能只看日期：同日之后新增池/成分要能触发补数。
+        # 显式传 codes 的手工同步没有 scope digest，保留上一次的范围摘要。
+        "scope_digest": ((scope or {}).get("digest")
+                         or prev.get("scope_digest")),
         "message": message,
         "reason": reason,
         "duration_seconds": (round(float(duration_seconds), 2)
@@ -1296,9 +1301,30 @@ class CorporateActionSyncScheduler:
         except Exception:  # noqa: BLE001 — 启动补数失败不得拖垮进程
             logger.exception("公司行为启动补数异常（不影响主服务）")
 
+    def _scope_changed(self, stored_digest: Optional[str]) -> bool:
+        """同日成功后的范围变更检查：新增池/成分→digest 变化→允许再跑一轮。
+
+        只查本地池成员（零 TQ），失败按「未变更」处理，避免异常时反复取数。
+        旧状态没有 digest 时返回 True，让升级后的首轮补上历史遗漏。
+        """
+        if not stored_digest:
+            return True
+        try:
+            with self._session_factory() as db:
+                scope = resolve_backfill_codes(db, pool_ids=all_pool_ids(db))
+            return _scope_digest(scope.get("codes") or ()) != stored_digest
+        except Exception:  # noqa: BLE001 — 判重失败不得阻断定时链路
+            logger.warning("公司行为范围变更检查失败（按未变更处理）",
+                           exc_info=True)
+            return False
+
     # ------------------------------------------------------------ 定时补数
     def maybe_run(self) -> Optional[dict]:
-        """单次检查（测试直接调用）：未启用/未到点/非交易日/已完成 → None。"""
+        """单次检查（测试直接调用）：未启用/未到点/非交易日/已完成 → None。
+
+        同日判重不能只看 ``last_success_date``：当天手工/启动补数成功后又导入
+        新池成员时，必须允许再补一轮，否则新增成分要等下一交易日才有覆盖。
+        """
         settings = sync_settings(self._cfg())
         if not settings["enabled"]:
             return None
@@ -1310,11 +1336,14 @@ class CorporateActionSyncScheduler:
         if not is_trading_day(now.date()):
             return None
         today = now.date().isoformat()
-        if read_sync_state().get("last_success_date") == today:
-            return None
-        if (self._last_attempt_ok and self._last_attempt_at is not None
-                and self._last_attempt_at.date() == now.date()):
-            return None
+        state = read_sync_state()
+        same_day_success = state.get("last_success_date") == today
+        same_day_attempt_ok = (self._last_attempt_ok
+                               and self._last_attempt_at is not None
+                               and self._last_attempt_at.date() == now.date())
+        if same_day_success or same_day_attempt_ok:
+            if not self._scope_changed(state.get("scope_digest")):
+                return None
         if self._next_attempt_at is not None and now < self._next_attempt_at:
             return None
         if in_trading_blackout(now):
@@ -1465,12 +1494,20 @@ class CorporateActionSyncScheduler:
             release_sync()
 
 
+def _scope_digest(codes: Iterable[str]) -> str:
+    """范围摘要：代码集合（已排序去重）→ sha1，用于同日范围变更判重。"""
+    return hashlib.sha1(
+        "\n".join(sorted({str(c) for c in codes or () if c})).encode("utf-8")
+    ).hexdigest()
+
+
 def _scope_view(scope: dict, missing: int) -> dict:
     return {
         "pool_ids": scope["pool_ids"],
         "pool_counts": {str(k): len(v) for k, v in scope["by_pool"].items()},
         "holdings": len(scope["holdings"]),
         "missing": int(missing),
+        "digest": _scope_digest(scope.get("codes") or ()),
     }
 
 

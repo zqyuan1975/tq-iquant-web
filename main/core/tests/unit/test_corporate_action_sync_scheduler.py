@@ -145,6 +145,31 @@ def test_only_missing_codes_are_synced_and_same_day_dedup(scheduler):
     assert _FakeTQ.calls == ["600211.SH"]
 
 
+def test_same_day_new_member_triggers_second_pass(scheduler, db_session):
+    """同日手工/启动成功后新增池成员：定时任务不能因「当日已成功」漏掉。"""
+    make, clock = scheduler
+    _mark("000001.SZ", "covered")
+    _mark("300286.SZ", "no_events")
+    _FakeTQ.table = {"600211.SH": _frame([
+        {"Date": "2026-06-11", "Type": "1", "Bonus": 2.5,
+         "AllotPrice": 0, "ShareBonus": 0, "Allotment": 0},
+    ])}
+    sched = make()
+    assert sched.maybe_run()["status"] == "success"
+    first = cas.read_sync_state()
+    assert first.get("scope_digest")
+
+    # 同一交易日随后新增一只成分（模拟指数池同步/快照刷新新增成员）
+    db_session.add(StockPoolStock(pool_id=1, stock_code="600000.SH"))
+    db_session.commit()
+    clock["now"] += timedelta(minutes=30)
+
+    second = sched.maybe_run()
+    assert second["status"] == "success"
+    assert "600000.SH" in _FakeTQ.calls
+    assert cas.read_sync_state()["scope_digest"] != first["scope_digest"]
+
+
 def test_failed_code_retried_after_cooldown(scheduler):
     make, clock = scheduler
     _mark("000001.SZ", "covered")
