@@ -6780,6 +6780,94 @@ def _baseline_reset_window_allowed(
     return True, ""
 
 
+def _sync_running_ledger_to_baseline(
+    db: Session,
+    session_id: int,
+    portfolio_id: int,
+    engine,
+    new_base: Decimal,
+) -> Optional[dict]:
+    """把运行中组合的内存账本对齐到新资金基准（2026-12-14 P0 修复）。
+
+    根因：``reset_baseline`` 旧实现只写 DB 的 ``session.baseline_value`` 与风控
+    锚点，未同步运行中引擎的 ``port.account.cash`` / ``initial_capital``；而仓位
+    分配（``capital_base`` / ``_strategy_fund`` / ``_bar_equity``）读的正是这两个
+    内存值。表现：盘中按 30 万起账 → 收盘重置 100 万 → 收盘后新信号仍按 30 万。
+
+    口径（与 ``build_engine`` 启动切分完全同款）：
+    - 权重 = 会话下各组合 ``ps.initial_capital``，用 ``split_baseline_amount``
+      把 ``new_base`` 切分；多组合逐个调用本函数时各自只取自己那一份，
+      不会每个组合都被写满 ``new_base``。
+    - ``initial_capital = 本组合份额``；``cash = 份额 − 当前持仓市值``，
+      使组合总净值（cash + 持仓）恰等于新基准份额。
+    - 只改内存账本：不写 ``live_cash_flows``、不动 ``external_net_inflow``
+      （否则污染风控分母）、不回写 DB 的 ``portfolio_strategies.initial_capital``。
+    - 立即刷新 ``_bar_equity``，使下一批信号不等下一根 bar 即按新基准算。
+    """
+    links = (
+        db.query(LiveSessionPortfolio)
+        .filter(LiveSessionPortfolio.session_id == session_id)
+        .all()
+    )
+    if not links:
+        return None
+    weights: List[float] = []
+    pid_list: List[int] = []
+    for link in links:
+        ps = (
+            db.query(PortfolioStrategy)
+            .filter(PortfolioStrategy.id == link.portfolio_strategy_id)
+            .first()
+        )
+        try:
+            weight = float(getattr(ps, "initial_capital", 0) or 0)
+        except (TypeError, ValueError):
+            weight = 0.0
+        pid_list.append(int(link.portfolio_strategy_id))
+        weights.append(weight)
+
+    amounts = split_baseline_amount(new_base, weights)
+    share_by_pid = dict(zip(pid_list, amounts))
+    if portfolio_id not in share_by_pid:
+        return None
+
+    ports = getattr(engine, "portfolios", None) or []
+    port = next((p for p in ports
+                 if getattr(p, "portfolio_id", None) == portfolio_id), None)
+    if port is None:
+        return None
+
+    account = getattr(port, "account", None)
+    if account is None:
+        return None
+
+    share = share_by_pid[portfolio_id]
+    old_initial = Decimal(str(getattr(account, "initial_capital", 0) or 0)).quantize(Decimal("0.01"))
+    old_cash = Decimal(str(getattr(account, "cash", 0) or 0)).quantize(Decimal("0.01"))
+    try:
+        holdings_value = Decimal(str(port._holdings_value())).quantize(Decimal("0.01"))
+    except Exception:  # noqa: BLE001 — 桩/异常时按零持仓处理
+        holdings_value = Decimal("0")
+
+    account.initial_capital = share
+    account.cash = (share - holdings_value).quantize(Decimal("0.01"))
+    # 下一根 bar 会重算 _bar_equity；这里同步刷新让收盘后信号立即用新基数。
+    try:
+        port._bar_equity = Decimal(str(port.current_value())).quantize(Decimal("0.01"))
+    except Exception:  # noqa: BLE001
+        port._bar_equity = account.cash + holdings_value
+
+    return {
+        "portfolio_id": portfolio_id,
+        "share": share,
+        "holdings_value": holdings_value,
+        "old_initial_capital": old_initial,
+        "new_initial_capital": share,
+        "old_cash": old_cash,
+        "new_cash": account.cash,
+    }
+
+
 def reset_baseline(
     db: Session,
     session_id: int,
@@ -6907,6 +6995,23 @@ def reset_baseline(
             engine._equity_deviation_warned = False
         except Exception:  # noqa: BLE001
             pass
+
+        # 运行中账本对齐新基准（2026-12-14 P0）：上面的 cur_equity/锚点刻意用
+        # 重置前的实际净值，这里再把内存 cash/initial_capital 平移到新基准份额，
+        # 使收盘后的新信号按柜台总资产分配，而不再沿用启动时的旧基准。
+        # 逐组合调用（reset_baseline_from_account）各自只同步自己那一份。
+        ledger_sync = _sync_running_ledger_to_baseline(
+            db, session_id, portfolio_id, engine, new_base)
+        if ledger_sync is not None:
+            logger.info(
+                "运行中账本对齐新基准：会话 #%s 组合 #%s 份额 %s → cash %s/%s，"
+                "起账 %s/%s（持仓 %s）",
+                session_id, portfolio_id, ledger_sync["share"],
+                ledger_sync["old_cash"], ledger_sync["new_cash"],
+                ledger_sync["old_initial_capital"],
+                ledger_sync["new_initial_capital"],
+                ledger_sync["holdings_value"],
+            )
 
     # 会话基准（live_capital 兼容列同步写，语义 = 实盘资金基准）。
     session.baseline_value = new_base
