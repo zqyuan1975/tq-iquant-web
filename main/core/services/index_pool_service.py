@@ -17,6 +17,12 @@ from core.services.index_pool_providers import (
 from core.services.pool_change_service import record_change
 from core.services.stock_pool_service import sync_memberships
 
+#: TQ 全市场扫描 / 管理列表 / 健康观测只覆盖源码定义的指数池。
+#: 权重快照（parquet）回填的池虽同为 ``source='tq_index'``（进备选池、建组合默认
+#: 开 PIT、随种子导出），但通达信没有对应的「指数」块，绝不能进入扫描路径——
+#: 否则「同步全部指数池」会因取不到成分而整批 ProviderError，拖垮原有池。
+TQ_MANAGED_CODES = frozenset(m["index_code"] for m in INDEX_POOLS)
+
 
 def ensure_index_pools(db: Session) -> None:
     """运行时兜底补种 19 个指数池（11 宽基 + 8 国证，迁移已种则零操作，幂等）。"""
@@ -42,7 +48,9 @@ def is_index_pool(pool: StockPool) -> bool:
 def list_index_pools(db: Session) -> List[dict]:
     """指数池清单（含成分数/最近同步时间），按 INDEX_POOLS 定义顺序。"""
     ensure_index_pools(db)
-    rows = db.query(StockPool).filter(StockPool.source == "tq_index").all()
+    rows = (db.query(StockPool)
+            .filter(StockPool.source == "tq_index",
+                    StockPool.code.in_(TQ_MANAGED_CODES)).all())
     by_code = {p.code: p for p in rows}
     order = {m["index_code"]: i for i, m in enumerate(INDEX_POOLS)}
     out = []
@@ -101,7 +109,9 @@ def sync_index_pools(
     生效区间；不传则与旧行为逐字一致（今天）。
     """
     ensure_index_pools(db)
-    pools = db.query(StockPool).filter(StockPool.source == "tq_index").all()
+    pools = (db.query(StockPool)
+             .filter(StockPool.source == "tq_index",
+                     StockPool.code.in_(TQ_MANAGED_CODES)).all())
     if index_codes:
         pools = [p for p in pools if p.index_code in index_codes]
     if not pools:
@@ -193,7 +203,8 @@ def health_snapshot(use_cache: bool = True,
 
         db = SessionLocal()
         rows = (db.query(StockPool)
-                .filter(StockPool.source == "tq_index").all())
+                .filter(StockPool.source == "tq_index",
+                        StockPool.code.in_(TQ_MANAGED_CODES)).all())
         today = (now or datetime.now()).date()
         threshold = int(settings["index_stale_days"])
         never_synced = [p.code for p in rows if p.synced_at is None]

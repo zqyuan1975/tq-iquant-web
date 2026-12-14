@@ -127,6 +127,37 @@ def test_get_index_pool_stocks(db, monkeypatch):
         svc.get_index_pool_stocks(db, tdx.id)
 
 
+def test_snapshot_backfilled_pools_are_isolated_from_tq_scan(db, monkeypatch):
+    """parquet 回填池（source=tq_index 但无 TQ 块）不得进入扫描/管理/健康观测。
+
+    否则「同步全部」会把它们当目标、取不到成分而整批失败，拖垮原有 19 池。
+    """
+    fake = _fake_fetch()
+    monkeypatch.setattr(svc, "fetch_tq_index_constituents", fake)
+    svc.ensure_index_pools(db)
+    # 模拟两个回填池：与现有池同 source，但 code 不在 INDEX_POOLS 定义里
+    for code in ("000010", "H30269"):
+        db.add(StockPool(code=code, name=f"{code}成分股", source="tq_index",
+                         index_code=code, dynamic_membership=True))
+    db.commit()
+
+    # 全量同步：仍只扫 19 个定义池，回填池不被当成目标
+    rows = svc.sync_index_pools(db)
+    assert len(rows) == len(INDEX_POOLS)
+    assert {r["index_code"] for r in rows} == set(svc.TQ_MANAGED_CODES)
+    assert "000010" not in {r["index_code"] for r in rows}
+
+    # 管理列表：不出现回填池
+    listed = svc.list_index_pools(db)
+    assert {r["code"] for r in listed} == set(svc.TQ_MANAGED_CODES)
+
+    # 健康观测：只统计定义池，回填池（无 synced_at）不算 never_synced
+    _patch_session(db, monkeypatch)
+    payload = svc.health_snapshot(use_cache=False)
+    assert payload["pools"] == len(INDEX_POOLS)
+    assert payload["never_synced"] == 0  # 上面全量同步已覆盖 19 池
+
+
 # ---------------------------------------------------------------------------
 # 调样生效日（公告先于生效：快照 + 成员区间按 effective_day 写）
 # ---------------------------------------------------------------------------
