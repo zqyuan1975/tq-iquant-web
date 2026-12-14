@@ -269,16 +269,20 @@ def import_seed(db_path: Path, seed_gz: Path) -> Dict[str, object]:
                     raise SeedImportError(f"种子表 {table} 与目标库无共同列")
                 ref_col = POOL_REF_COLUMNS.get(table)
                 if ref_col and ref_col in common and "stock_pools" in seed_tables:
-                    # 引用池的列按映射改写；主键按需交给目标库分配
+                    # 引用池的列按映射改写；主键按需交给目标库分配。
+                    # LEFT JOIN + COALESCE：ref 为 NULL（如未发布到池的选股快照）或
+                    # 引用的池不在映射内时，保留原值而非丢行——INNER JOIN 会静默丢弃
+                    # 这些行，导致「导入行数 < 种子行数」而整批回滚。
                     others = [c for c in common
                               if c != ref_col and not (c == "id" and table in POOL_REF_REASSIGN_ID)]
                     ins_cols = ", ".join(f'"{c}"' for c in [ref_col] + others)
                     sel_cols = ", ".join(f't."{c}"' for c in others)
                     con.execute(
                         f'INSERT INTO main."{table}" ({ins_cols}) '
-                        f'SELECT m.target_id{", " + sel_cols if sel_cols else ""} '
+                        f'SELECT COALESCE(m.target_id, t."{ref_col}")'
+                        f'{", " + sel_cols if sel_cols else ""} '
                         f'FROM seed."{table}" t '
-                        f'JOIN temp.{POOL_MAP_TABLE} m ON m.seed_id = t."{ref_col}"')
+                        f'LEFT JOIN temp.{POOL_MAP_TABLE} m ON m.seed_id = t."{ref_col}"')
                 else:
                     col_sql = ", ".join(f'"{c}"' for c in common)
                     con.execute(

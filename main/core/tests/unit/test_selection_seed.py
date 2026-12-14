@@ -254,3 +254,62 @@ def test_midway_failure_rolls_back(tmp_path: Path):
     assert con.execute("select count(*) from selection_schemes").fetchone()[0] == 0
     assert con.execute("select count(*) from selection_wh_meta").fetchone()[0] == 0
     con.close()
+
+
+def test_import_preserves_null_pool_refs(tmp_path: Path):
+    """回归：池软引用列（如 selection_snapshots.published_pool_id）为 NULL 的行，
+    导入后必须原样保留。
+
+    旧实现重映射引用列时用 INNER JOIN 连 temp.seed_pool_map，ref 为 NULL 的行（未
+    发布到池的选股快照）被静默丢弃，导致「导入行数 < 种子行数」而整批回滚——真实
+    dev.db 的 selection_snapshots 首次触发此 latent bug。改用 LEFT JOIN + COALESCE
+    后 NULL 行保留原值，本用例锁定该行为。
+    """
+    ddl = list(DDL)
+    # selection_snapshots 增加 published_pool_id（指向 stock_pools.id 的软引用，可为 NULL）
+    ddl[6] = ("create table selection_snapshots(id integer primary key, trade_date text, "
+              "published_pool_id integer)")
+
+    src = tmp_path / "src.db"
+    con = _make_db(src, ddl)
+    con.execute("insert into selection_schemes values(1,'growth','成长',1)")
+    con.execute("insert into selection_wh_meta values(1,'2026-11-24',1)")
+    con.execute("insert into selection_wh_stocks values(?,?)", ("000001.SZ", "平安银行"))
+    con.executemany("insert into stock_pools values(?,?,?)", [
+        (5, "成长选股序列", "SEL_GROWTH"), (1, "成长精选", "CCJX")])
+    con.execute("insert into stock_pool_memberships values(1,5,'000001.SZ','sync')")
+    # 一行引用种子池（id=5），一行未发布到池（published_pool_id 为 NULL）
+    con.executemany(
+        "insert into selection_snapshots(id, trade_date, published_pool_id) values(?,?,?)",
+        [(1, "2026-11-24", 5), (2, "2026-11-24", None)])
+    con.commit()
+    con.close()
+
+    seed = tmp_path / "seed.sqlite3.gz"
+    export_seed(src, seed)
+
+    dst = tmp_path / "dst.db"
+    _make_db(dst, ddl).close()
+    result = import_seed(dst, seed)
+    assert result["status"] == "imported"
+
+    con = sqlite3.connect(str(dst))
+    try:
+        # 两行都保留：NULL 行不被 JOIN 丢弃
+        assert con.execute("select count(*) from selection_snapshots").fetchone()[0] == 2
+        assert con.execute(
+            "select count(*) from selection_snapshots where published_pool_id is null"
+        ).fetchone()[0] == 1
+        # 引用行被重映射到目标库 SEL_GROWTH 的新 id（而非种子里的 5）
+        target_pool_id = con.execute(
+            "select id from stock_pools where code='SEL_GROWTH'").fetchone()[0]
+        assert target_pool_id != 5
+        assert con.execute(
+            "select count(*) from selection_snapshots where published_pool_id = ?",
+            (target_pool_id,)).fetchone()[0] == 1
+        # 不存在指向种子原 id 的悬空引用
+        assert con.execute(
+            "select count(*) from selection_snapshots where published_pool_id = 5"
+        ).fetchone()[0] == 0
+    finally:
+        con.close()
