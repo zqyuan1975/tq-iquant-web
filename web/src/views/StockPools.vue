@@ -70,9 +70,11 @@ const internalHistoryCount = computed(() => internalPools.value
 // 指数成分股池（source=tq_index）：11 只宽基/主题 + 8 只国证风格指数，各自独立默认折叠。
 // 成分来自 TQ 全市场扫描并落库（一次扫描同时归类 19 池），查看不触发扫描；
 // 同步需手动确认（独占 TQ 约 2–4 分钟）。
+// 另有 10 只权重快照池（本地 parquet 月末快照回填）：只读展示，不进 TQ 扫描。
 const indexPools = ref<IndexPoolItem[]>([])
 const showIndexPools = ref(false)
 const showGuozhengPools = ref(false)
+const showSnapshotPools = ref(true)  // 新池默认展开，避免用户以为没加进来
 const syncingIndexCode = ref('')
 const indexSyncMsg = ref('')
 const indexSyncErr = ref('')
@@ -86,16 +88,21 @@ const syncingPoolCode = ref('')
 const anySyncing = computed(() => !!syncingIndexCode.value || !!syncingPoolCode.value
   || detecting.value || !!pushingCode.value)
 
-const broadIndexPools = computed(() => indexPools.value.filter(p => p.category !== 'guozheng'))
+const broadIndexPools = computed(() => indexPools.value.filter(
+  p => p.category !== 'guozheng' && p.category !== 'snapshot'))
 const guozhengIndexPools = computed(() => indexPools.value.filter(p => p.category === 'guozheng'))
+const snapshotIndexPools = computed(() => indexPools.value.filter(
+  p => p.category === 'snapshot' || p.managed_by === 'snapshot'))
 
-// 单一 tbody、单一行模板：通达信池展开在先，宽基池/国证池/平台内部池三个分组头默认折叠。
+// 单一 tbody、单一行模板：通达信池展开在先，宽基/国证/权重快照/平台内部池分组头。
 type PoolRow =
   | { kind: 'pool'; pool: TdxPoolItem }
   | { kind: 'index-pool'; pool: IndexPoolItem }
+  | { kind: 'snapshot-pool'; pool: IndexPoolItem }
   | { kind: 'header'; count: number }
   | { kind: 'index-header'; count: number }
   | { kind: 'guozheng-header'; count: number }
+  | { kind: 'snapshot-header'; count: number }
 const displayRows = computed<PoolRow[]>(() => {
   const rows: PoolRow[] = tdxPools.value.map((pool): PoolRow => ({ kind: 'pool', pool }))
   if (broadIndexPools.value.length) {
@@ -108,6 +115,12 @@ const displayRows = computed<PoolRow[]>(() => {
     rows.push({ kind: 'guozheng-header', count: guozhengIndexPools.value.length })
     if (showGuozhengPools.value) {
       rows.push(...guozhengIndexPools.value.map((pool): PoolRow => ({ kind: 'index-pool', pool })))
+    }
+  }
+  if (snapshotIndexPools.value.length) {
+    rows.push({ kind: 'snapshot-header', count: snapshotIndexPools.value.length })
+    if (showSnapshotPools.value) {
+      rows.push(...snapshotIndexPools.value.map((pool): PoolRow => ({ kind: 'snapshot-pool', pool })))
     }
   }
   const n = internalPools.value.length
@@ -390,7 +403,9 @@ onMounted(() => {
     需要看盘/手工下单时点该行「推送到通达信」，只写平台自己的 SEL_ 板块（写入前自动备份，
     不动你原有的自选与板块）。
     <b>指数成分股池</b>与<b>国证系列组合</b>均默认折叠：11 只宽基/主题 + 8 只国证风格指数（399370~399377）的成分来自通达信指数块，
-    一次全市场扫描同时归类 19 池（首次同步约 2–4 分钟），查看只读已落库清单，不触发扫描。
+    一次全市场扫描同时归类 19 池（首次同步约 2–4 分钟），查看只读已落库清单，不触发扫描；
+    <b>权重快照指数池</b>（10 只，上证180/380、中证A100、深证成指、创业板指、国证2000、红利低波等）由本地权重月末快照回填并默认展开，
+    历史成分支持 PIT 回测，但通达信无对应指数块，故只读展示、不参与 TQ 同步。
   </p>
 
   <div v-if="errorMsg" class="card" style="padding:12px;color:var(--red);margin-bottom:12px">
@@ -442,7 +457,7 @@ onMounted(() => {
     <table>
       <thead><tr><th>名称</th><th>代码</th><th>状态</th><th>股票数</th><th>操作</th></tr></thead>
       <tbody>
-        <template v-for="row in displayRows" :key="row.kind === 'header' ? '__internal_header__' : row.kind === 'index-header' ? '__index_header__' : row.kind === 'guozheng-header' ? '__guozheng_header__' : row.kind === 'index-pool' ? 'IDX_' + row.pool.code : row.pool.code">
+        <template v-for="row in displayRows" :key="row.kind === 'header' ? '__internal_header__' : row.kind === 'index-header' ? '__index_header__' : row.kind === 'guozheng-header' ? '__guozheng_header__' : row.kind === 'snapshot-header' ? '__snapshot_header__' : row.kind === 'index-pool' ? 'IDX_' + row.pool.code : row.kind === 'snapshot-pool' ? 'SNAP_' + row.pool.code : row.pool.code">
           <!-- 宽基/主题指数池分组头：默认折叠，放在通达信池之后 -->
           <tr v-if="row.kind === 'index-header'" class="pool-group-header" data-test="index-pool-toggle">
             <td colspan="5">
@@ -451,15 +466,17 @@ onMounted(() => {
                 <span class="pool-fold-arrow">{{ showIndexPools ? '▾' : '▸' }}</span>
                 {{ showIndexPools ? '收起' : '展开' }}指数成分股池（{{ row.count }} 个）
               </button>
-              <span style="margin-left:12px;font-size:12px;color:var(--ink-soft)">生效日</span>
-              <input v-model="indexEffectiveDay" type="date" :disabled="anySyncing"
-                     style="width:150px;margin:0 6px"
-                     title="调样公告后提前同步时填真正生效日（默认今天）：快照与成员区间都按该日写，PIT 回测/实盘不会提前用上新成分" />
-              <button class="btn btn-sm" :disabled="anySyncing" data-test="index-sync-all"
-                      title="按上方生效日一次性同步全部指数池（约 2–4 分钟，独占 TQ）"
-                      @click="syncAllIndexPools">
-                {{ syncingIndexCode === '__all__' ? '同步中（约2–4分钟）…' : '↻ 同步全部指数池' }}
-              </button>
+              <div class="pool-tool-row">
+                <span class="pool-tool-label">生效日</span>
+                <input v-model="indexEffectiveDay" type="date" class="field-select pool-date-input"
+                       :disabled="anySyncing"
+                       title="调样公告后提前同步时填真正生效日（默认今天）：快照与成员区间都按该日写，PIT 回测/实盘不会提前用上新成分" />
+                <button class="btn btn-sm" :disabled="anySyncing" data-test="index-sync-all"
+                        title="按上方生效日一次性同步全部 TQ 指数池（19 个，约 2–4 分钟，独占 TQ）；权重快照池不参与"
+                        @click="syncAllIndexPools">
+                  {{ syncingIndexCode === '__all__' ? '同步中（约2–4分钟）…' : '↻ 同步全部指数池' }}
+                </button>
+              </div>
             </td>
           </tr>
           <!-- 国证风格指数池分组头：默认折叠，独立一行，与宽基池并列 -->
@@ -470,6 +487,17 @@ onMounted(() => {
                 <span class="pool-fold-arrow">{{ showGuozhengPools ? '▾' : '▸' }}</span>
                 {{ showGuozhengPools ? '收起' : '展开' }}国证系列组合（{{ row.count }} 个）
               </button>
+            </td>
+          </tr>
+          <!-- 权重快照指数池分组头：本地 parquet 月末快照回填，只读、不进 TQ 扫描 -->
+          <tr v-else-if="row.kind === 'snapshot-header'" class="pool-group-header" data-test="snapshot-pool-toggle">
+            <td colspan="5">
+              <button type="button" class="pool-fold-toggle" :aria-expanded="showSnapshotPools"
+                      @click="showSnapshotPools = !showSnapshotPools">
+                <span class="pool-fold-arrow">{{ showSnapshotPools ? '▾' : '▸' }}</span>
+                {{ showSnapshotPools ? '收起' : '展开' }}权重快照指数池（{{ row.count }} 个）
+              </button>
+              <span class="pool-tool-label">本地权重月末快照回填，可在备选池选用；不参与 TQ 同步</span>
             </td>
           </tr>
           <!-- 平台内部池分组头：默认折叠；每个风格只列最近一期，历史期不在列表铺开 -->
@@ -502,6 +530,20 @@ onMounted(() => {
                       title="TQ 全市场扫描归类指数成分，约 2–4 分钟，期间独占 TQ">
                 {{ syncingIndexCode === row.pool.index_code ? '同步中（约2–4分钟）…' : '同步' }}
               </button>
+            </td>
+          </tr>
+          <!-- 权重快照池行：历史成分已回填，只读查看/变更，无 TQ 同步按钮 -->
+          <tr v-else-if="row.kind === 'snapshot-pool'">
+            <td>{{ row.pool.name }}</td>
+            <td style="color:var(--ink-soft)">{{ row.pool.code }}<span style="margin-left:4px;font-size:11px">权重快照</span></td>
+            <td>
+              <span class="badge badge-blue">快照池</span>
+              <span v-if="row.pool.member_version" class="badge badge-gray" style="margin-left:4px" :title="'成分版本 v' + row.pool.member_version">v{{ row.pool.member_version }}</span>
+            </td>
+            <td>{{ row.pool.stock_count ? row.pool.stock_count + ' 只' : '-' }}</td>
+            <td>
+              <button @click="viewIndexStocks(row.pool)" class="btn btn-sm" :disabled="!row.pool.stock_count">查看</button>
+              <button @click="viewChanges(row.pool.id, row.pool.name)" class="btn btn-sm" style="margin-left:6px" title="查看成分变更历史（新增/剔除）">变更</button>
             </td>
           </tr>
           <tr v-else :key="row.pool.code">
@@ -608,5 +650,9 @@ onMounted(() => {
   display: inline-block; width: 14px; color: var(--ink-faint);
   font-size: 11px; transition: transform .15s ease;
 }
+/* 指数池分组头里的工具行：生效日 + 同步按钮，与其他表单控件同规格同间距 */
+.pool-tool-row { display: inline-flex; align-items: center; gap: 8px; vertical-align: middle; padding: 0 14px 8px; }
+.pool-tool-label { font-size: 12px; color: var(--ink-soft); white-space: nowrap; }
+.pool-date-input { width: 150px; flex: 0 0 150px; }
 </style>
 

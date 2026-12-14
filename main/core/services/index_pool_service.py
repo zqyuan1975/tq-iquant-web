@@ -17,10 +17,11 @@ from core.services.index_pool_providers import (
 from core.services.pool_change_service import record_change
 from core.services.stock_pool_service import sync_memberships
 
-#: TQ 全市场扫描 / 管理列表 / 健康观测只覆盖源码定义的指数池。
-#: 权重快照（parquet）回填的池虽同为 ``source='tq_index'``（进备选池、建组合默认
-#: 开 PIT、随种子导出），但通达信没有对应的「指数」块，绝不能进入扫描路径——
-#: 否则「同步全部指数池」会因取不到成分而整批 ProviderError，拖垮原有池。
+#: TQ 全市场扫描 / 健康观测只覆盖源码定义的 19 个指数池。
+#: 权重快照（parquet）回填的池虽同为 ``source='tq_index'``（进备选池、管理页
+#: 只读展示、建组合默认开 PIT、随种子导出），但通达信没有对应的「指数」块，
+#: 绝不能进入扫描路径——否则「同步全部指数池」会因取不到成分而整批
+#: ProviderError，拖垮原有池。管理列表本身展示全部池，靠 syncable 字段区分。
 TQ_MANAGED_CODES = frozenset(m["index_code"] for m in INDEX_POOLS)
 
 
@@ -46,25 +47,33 @@ def is_index_pool(pool: StockPool) -> bool:
 
 
 def list_index_pools(db: Session) -> List[dict]:
-    """指数池清单（含成分数/最近同步时间），按 INDEX_POOLS 定义顺序。"""
+    """指数池清单（含成分数/最近同步时间）。
+
+    展示全部 ``source='tq_index'`` 池：源码定义的 19 个 TQ 扫描池 + 权重快照
+    回填池。后者用 ``managed_by='snapshot'`` / ``syncable=False`` 标记，供前端
+    只读展示；同步与健康观测仍受 TQ_MANAGED_CODES 白名单约束，不会扫到它们。
+    """
     ensure_index_pools(db)
     rows = (db.query(StockPool)
-            .filter(StockPool.source == "tq_index",
-                    StockPool.code.in_(TQ_MANAGED_CODES)).all())
+            .filter(StockPool.source == "tq_index").all())
     by_code = {p.code: p for p in rows}
     order = {m["index_code"]: i for i, m in enumerate(INDEX_POOLS)}
     out = []
-    for code in sorted(by_code, key=lambda c: order.get(c, 999)):
+    for code in sorted(by_code, key=lambda c: (order.get(c, 1000), c)):
         p = by_code[code]
         count = db.query(StockPoolStock).filter(
             StockPoolStock.pool_id == p.id).count()
+        syncable = code in TQ_MANAGED_CODES
         out.append({
             "id": p.id, "code": p.code, "name": p.name,
             "index_code": p.index_code, "stock_count": count,
             "synced_at": p.synced_at, "dynamic_membership": bool(p.dynamic_membership),
             "block_name": next((m["block_name"] for m in INDEX_POOLS
-                                if m["index_code"] == code), code),
-            "category": "guozheng" if code in GUOZHENG_CODES else "broad",
+                                if m["index_code"] == code), "权重快照"),
+            "category": ("guozheng" if code in GUOZHENG_CODES
+                         else "broad" if syncable else "snapshot"),
+            "managed_by": "tq_scan" if syncable else "snapshot",
+            "syncable": syncable,
             "member_version": int(getattr(p, "member_version", 0) or 0),
             "member_digest": getattr(p, "member_digest", None),
             "last_change_at": getattr(p, "last_change_at", None),

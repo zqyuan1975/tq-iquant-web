@@ -1460,7 +1460,9 @@ export interface IndexPoolItem {
   synced_at: string | null
   dynamic_membership: boolean
   block_name: string
-  category: 'broad' | 'guozheng'
+  category: 'broad' | 'guozheng' | 'snapshot'
+  managed_by?: 'tq_scan' | 'snapshot'
+  syncable?: boolean
   member_version?: number
   member_digest?: string | null
   last_change_at?: string | null
