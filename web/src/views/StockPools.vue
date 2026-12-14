@@ -497,7 +497,10 @@ onMounted(() => {
                 <span class="pool-fold-arrow">{{ showSnapshotPools ? '▾' : '▸' }}</span>
                 {{ showSnapshotPools ? '收起' : '展开' }}权重快照指数池（{{ row.count }} 个）
               </button>
-              <span class="pool-tool-label">本地权重月末快照回填，可在备选池选用；不参与 TQ 同步</span>
+              <div class="pool-tool-row pool-snapshot-note">
+                <span class="pool-tool-label">来源</span>
+                <span class="pool-note-text">本地权重月末快照回填，可在备选池选用；不参与 TQ 同步</span>
+              </div>
             </td>
           </tr>
           <!-- 平台内部池分组头：默认折叠；每个风格只列最近一期，历史期不在列表铺开 -->
@@ -654,5 +657,8 @@ onMounted(() => {
 .pool-tool-row { display: inline-flex; align-items: center; gap: 8px; vertical-align: middle; padding: 0 14px 8px; }
 .pool-tool-label { font-size: 12px; color: var(--ink-soft); white-space: nowrap; }
 .pool-date-input { width: 150px; flex: 0 0 150px; }
+/* 快照分组头说明：与工具行同规格，长文案允许换行、避免窄屏溢出 */
+.pool-snapshot-note { align-items: flex-start; }
+.pool-note-text { font-size: 12px; color: var(--ink-soft); white-space: normal; line-height: 1.5; }
 </style>
 
