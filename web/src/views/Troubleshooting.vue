@@ -226,6 +226,28 @@ const PLAYBOOK: PlaybookItem[] = [
     ],
   },
   {
+    key: 'corporate_action',
+    title: '公司行为未补数 / 除权未登记',
+    symptom: '回测提示 corporate_actions_missing，或持仓分红/送转/配股未被账务识别。',
+    checks: [
+      { label: '同步新鲜度', detail: '健康总览「公司行为同步」与公司行为页「覆盖边界」同口径：上次成功日早于最近收盘交易日即「待重同步」；从未同步/待刷新为 0 且诊断为空，才说明补齐了。', to: '/corporate-action', linkText: '查看覆盖边界' },
+      { label: '定时补数', detail: '交易日 16:30 后自动只补缺失/过期票；交易时段 09:15–15:05 走 TQ 闸 P2 暂停写库，失败按冷却时间重试。健康总览显示最近成功日、失败数与计划时间。', to: '/corporate-action', linkText: '查看调度状态' },
+      { label: '手工补数', detail: '在覆盖状态区选「全部池/指定池」后点「同步公司行为」，只补缺失、幂等 upsert；单票失败记 failed，下轮自动重试。', to: '/corporate-action', linkText: '立即补数' },
+      { label: '除权诊断', detail: '「除权事件诊断」按相邻交易日价格跳变推测未登记事件；确认后到台账新增/批量导入。诊断只提示，不改账。', to: '/corporate-action', linkText: '查看诊断' },
+      { label: '上游没有的事件', detail: '停复牌/退市/增发不在 TQ get_divid_factors 返回内，只能在台账手工登记；这类缺口不是同步失败。', to: '/corporate-action', linkText: '手工登记' },
+    ],
+  },
+  {
+    key: 'pool_refresh',
+    title: '指数池陈旧 / 快照池未刷新',
+    symptom: '实盘仍买入已剔除个股，或权重快照池成分长期不变、新增池未出现在备选池。',
+    checks: [
+      { label: 'TQ 指数池', detail: '26 个有 TQ 免费指数块的池共用一轮全市场扫描（约 2–4 分钟，独占 TQ）；股池管理页「同步全部指数池」后成分与调样告警才更新，查看不会触发扫描。', to: '/stock-pools', linkText: '查看指数池' },
+      { label: '权重快照池', detail: '红利低波100 / 中证国企红利 / 基本面50 无 TQ 指数块，由本地 parquet 最新月末截面按 digest 刷新；交易日 16:30 自动执行，也可在管理页点「刷新快照池」。', to: '/stock-pools', linkText: '刷新快照池' },
+      { label: '实盘剔除拦截', detail: '成分 digest 变化会在运行中会话下一轮热更新内存池：已持仓被剔除后不再开仓/加仓，卖出/止损/止盈照常。不要与 out_of_pool_position 混读——后者指柜台有仓但不在任何组合池的池外仓。', to: '/live', linkText: '查看持仓与告警' },
+    ],
+  },
+  {
     key: 'backup',
     title: '备份失败 / 磁盘不足',
     symptom: '今日自动备份未完成，或备份记录显示 failed / skipped。',

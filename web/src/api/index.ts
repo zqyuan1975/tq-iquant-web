@@ -4438,6 +4438,18 @@ export interface SystemConfig {
   ths_ui: ThsUiConfig
   tq_trade: TqTradeConfig
   incremental_backtest?: IncrementalBacktestConfig
+  // 数据任务（config.yaml 同名字段；页面只暴露这几项，其余键深合并保留）
+  corporate_action_sync: {
+    enabled: boolean
+    daily_at: string
+    on_startup: boolean
+  }
+  corporate_action_audit: { enabled: boolean }
+  pool_change_detect: {
+    enabled: boolean
+    snapshot_enabled: boolean
+    daily_at?: string
+  }
 }
 
 export interface BackupRecord {
@@ -4717,6 +4729,28 @@ export interface DataObservabilityAudit {
   resolved?: number | null
 }
 
+export interface DataObservabilityCaSync {
+  enabled: boolean
+  daily_at: string
+  on_startup: boolean
+  last_run_at: string | null
+  last_success_date: string | null
+  trigger: string | null
+  status: string | null
+  requested: number
+  failed: number
+  never_synced: boolean
+  stale: boolean
+  last_settled_trade_day: string
+}
+
+export interface DataObservabilitySnapshotPool {
+  code: string
+  name: string
+  stock_count: number
+  synced_at: string | null
+}
+
 export interface DataObservabilitySummary {
   generated_at: string
   corporate_actions: {
@@ -4724,6 +4758,13 @@ export interface DataObservabilitySummary {
     unverified: number
     codes: string[]
     last_audit: DataObservabilityAudit | null
+    sync?: DataObservabilityCaSync
+  }
+  snapshot_pools?: {
+    enabled: boolean
+    daily_at: string | null
+    pools: DataObservabilitySnapshotPool[]
+    latest_synced_at: string | null
   }
   caliber: { records: number; stale: number; reasons: Record<string, number> }
   kline_coverage: {

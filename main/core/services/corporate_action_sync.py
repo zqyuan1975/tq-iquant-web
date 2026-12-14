@@ -1011,6 +1011,34 @@ def sync_settings(overrides: Optional[dict] = None) -> dict:
     return cfg
 
 
+def sync_freshness(now_fn=None) -> dict:
+    """只读同步新鲜度（零 TQ、零业务写库）：供健康总览/系统页展示。
+
+    ``stale`` 与 ``missing_coverage_codes`` 同口径：上次成功日早于最近一个
+    已收盘交易日即视为需要重同步；从未成功同样算 stale，但单独给
+    ``never_synced``，避免把「从未跑过」误读成「跑过但过期」。
+    """
+    settings = sync_settings()
+    state = read_sync_state()
+    result = state.get("result") or {}
+    last_success = state.get("last_success_date") or None
+    settled = _last_settled_trade_day(now_fn).isoformat()
+    return {
+        "enabled": bool(settings["enabled"]),
+        "daily_at": settings["daily_at"],
+        "on_startup": bool(settings["on_startup"]),
+        "last_run_at": state.get("last_run_at"),
+        "last_success_date": last_success,
+        "trigger": state.get("trigger"),
+        "status": state.get("status"),
+        "requested": int(result.get("requested") or 0),
+        "failed": len(result.get("failed") or []),
+        "never_synced": not bool(last_success),
+        "stale": (not last_success) or last_success < settled,
+        "last_settled_trade_day": settled,
+    }
+
+
 def all_pool_ids(db: Session) -> List[int]:
     from core.models import StockPool
 

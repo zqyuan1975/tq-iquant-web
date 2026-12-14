@@ -189,6 +189,33 @@ describe('SystemConfig.vue', () => {
     w.unmount()
   })
 
+  it('数据任务分组：暴露公司行为同步与快照池刷新开关，并随保存提交', async () => {
+    const w = mount(SystemConfig)
+    await flushPromises()
+
+    expect(w.text()).toContain('公司行为自动同步')
+    expect(w.text()).toContain('权重快照池每日刷新')
+    // 默认值来自 DEFAULTS（mock 未提供时）
+    const enabled = w.findAll('input').find(
+      i => i.attributes('type') === 'checkbox'
+        && ((i.element as HTMLInputElement).closest('label')?.textContent || '')
+          .includes('启用每日自动同步'))
+    expect(enabled).toBeTruthy()
+    expect((enabled!.element as HTMLInputElement).checked).toBe(true)
+
+    await w.findAll('button').find(b => b.text().includes('保存'))!.trigger('click')
+    await flushPromises()
+    expect(updateSystemConfigs).toHaveBeenCalledWith(expect.objectContaining({
+      corporate_action_sync: expect.objectContaining({
+        enabled: true, daily_at: '16:30', on_startup: false,
+      }),
+      pool_change_detect: expect.objectContaining({
+        enabled: false, snapshot_enabled: false,
+      }),
+    }))
+    w.unmount()
+  })
+
   it('保存 → PUT 提交与 config.yaml 一致的完整配置并提示已保存', async () => {
     const w = mount(SystemConfig)
     await flushPromises()

@@ -66,6 +66,51 @@ def test_summary_empty_db(db_session):
     assert out["caliber"] == {"records": 0, "stale": 0, "reasons": {}}
 
 
+def test_summary_includes_ca_sync_and_snapshot_state(db_session, monkeypatch):
+    """公司行为同步新鲜度与快照池状态必须随观测汇总返回（只读）。"""
+    from core.services import corporate_action_sync as cas
+
+    monkeypatch.setattr(cas, "read_sync_state", lambda path=None: {
+        "last_run_at": "2026-12-14T16:30:05",
+        "last_success_date": "2026-12-14",
+        "trigger": "scheduled",
+        "status": "success",
+        "result": {"requested": 12, "failed": []},
+    })
+    monkeypatch.setattr(cas, "sync_settings", lambda overrides=None: {
+        "enabled": True, "daily_at": "16:30", "on_startup": False,
+        "startup_delay_minutes": 5, "startup_throttle_ms": 200,
+        "retry_cooldown_minutes": 30, "daily_at_hm": (16, 30),
+    })
+    monkeypatch.setattr(
+        cas, "_last_settled_trade_day",
+        lambda now_fn=None: date(2026, 12, 14))
+
+    out = obs.observability_summary(db_session)
+
+    assert out["corporate_actions"]["sync"]["status"] == "success"
+    assert out["corporate_actions"]["sync"]["stale"] is False
+    assert out["corporate_actions"]["sync"]["failed"] == 0
+    assert out["corporate_actions"]["sync"]["daily_at"] == "16:30"
+    assert out["snapshot_pools"]["enabled"] in (True, False)
+    assert isinstance(out["snapshot_pools"]["pools"], list)
+
+
+def test_summary_marks_ca_sync_stale_and_never(db_session, monkeypatch):
+    from core.services import corporate_action_sync as cas
+
+    monkeypatch.setattr(cas, "read_sync_state",
+                        lambda path=None: {"last_success_date": "2026-12-11"})
+    monkeypatch.setattr(cas, "_last_settled_trade_day",
+                        lambda now_fn=None: date(2026, 12, 14))
+
+    out = obs.observability_summary(db_session)
+
+    sync = out["corporate_actions"]["sync"]
+    assert sync["stale"] is True
+    assert sync["never_synced"] is False
+
+
 def test_auto_audit_disabled_by_env(monkeypatch):
     monkeypatch.setenv("TQ_AUTO_CA_AUDIT_DISABLED", "1")
 

@@ -126,13 +126,52 @@ def trigger_auto_audit(codes: Iterable[str], *, start: Optional[date] = None,
     return True
 
 
+def _snapshot_pool_status(db: Session) -> dict:
+    """权重快照池只读状态：3 个池的当前成分数/最近刷新时间。
+
+    只查本地库，不读 parquet、不调用刷新函数，避免健康页打开就触发文件扫描。
+    """
+    from sqlalchemy import func
+
+    from core.models import StockPool, StockPoolStock
+    from core.services.pool_change_detect import detect_settings
+    from core.services.snapshot_pool_refresh import SNAPSHOT_CODES
+
+    cfg = detect_settings()
+    rows = (db.query(StockPool)
+            .filter(StockPool.code.in_(sorted(SNAPSHOT_CODES)))
+            .order_by(StockPool.code).all())
+    ids = [p.id for p in rows]
+    counts = {}
+    if ids:
+        counts = dict(
+            db.query(StockPoolStock.pool_id, func.count(StockPoolStock.id))
+            .filter(StockPoolStock.pool_id.in_(ids))
+            .group_by(StockPoolStock.pool_id).all())
+    pools = [{
+        "code": p.code,
+        "name": p.name,
+        "stock_count": int(counts.get(p.id) or 0),
+        "synced_at": (p.synced_at.isoformat()
+                      if getattr(p, "synced_at", None) else None),
+    } for p in rows]
+    latest = max((x["synced_at"] for x in pools if x["synced_at"]), default=None)
+    return {
+        "enabled": bool(cfg.get("snapshot_enabled")),
+        "daily_at": cfg.get("daily_at"),
+        "pools": pools,
+        "latest_synced_at": latest,
+    }
+
+
 def observability_summary(db: Session) -> dict:
-    """只读汇总：公司行为未验证数 + 口径过期标记数 + K 线覆盖摘要。"""
+    """只读汇总：公司行为未验证数 + 口径过期标记数 + K 线覆盖摘要 + 数据任务。"""
     from core.models import (
         DIAG_UNVERIFIED_EVENT, BacktestRecord, CorporateActionDiagnostic,
     )
     from core.services import kline_coverage_ledger as ledger
     from core.services.backtest_service import caliber_stale_from_snapshot
+    from core.services.corporate_action_sync import sync_freshness
 
     rows = (db.query(CorporateActionDiagnostic)
             .filter(CorporateActionDiagnostic.diagnostic_type == DIAG_UNVERIFIED_EVENT)
@@ -158,7 +197,9 @@ def observability_summary(db: Session) -> dict:
             "unverified": len(rows),
             "codes": ca_codes,
             "last_audit": dict(_LAST_AUDIT) if _LAST_AUDIT else None,
+            "sync": sync_freshness(),
         },
+        "snapshot_pools": _snapshot_pool_status(db),
         "caliber": {
             "records": total_records,
             "stale": stale,

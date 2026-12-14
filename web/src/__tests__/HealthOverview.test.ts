@@ -185,6 +185,50 @@ describe('HealthOverview 数据新鲜度与通道结论', () => {
     w.unmount()
   })
 
+  it('展示公司行为同步新鲜度与快照池刷新时间（只读）', async () => {
+    mockGetHealthOverview.mockResolvedValue(_overview([_session()]))
+    mockGetObsSummary.mockResolvedValue({
+      generated_at: '2026-12-15T00:10:00+08:00',
+      corporate_actions: {
+        enabled: true, unverified: 0, codes: [], last_audit: null,
+        sync: {
+          enabled: true, daily_at: '16:30', on_startup: false,
+          last_run_at: '2026-12-14T16:30:05', last_success_date: '2026-12-14',
+          trigger: 'scheduled', status: 'success', requested: 4562, failed: 0,
+          never_synced: false, stale: false,
+          last_settled_trade_day: '2026-12-14',
+        },
+      },
+      snapshot_pools: {
+        enabled: true, daily_at: '16:30',
+        pools: [
+          { code: '930955', name: '红利低波100成分股', stock_count: 100,
+            synced_at: '2026-12-14T16:31:00' },
+          { code: '000824', name: '中证国企红利成分股', stock_count: 100,
+            synced_at: '2026-11-30T16:31:00' },
+          { code: '000925', name: '基本面50成分股', stock_count: 50,
+            synced_at: '2026-11-30T16:31:00' },
+        ],
+        latest_synced_at: '2026-12-14T16:31:00',
+      },
+      caliber: { records: 0, stale: 0, reasons: {} },
+      kline_coverage: { enabled: false, ledger_path: '', exists: false,
+                        coverage: 0, empty_days: 0, stamps: 0,
+                        latest_updated_at: null },
+    })
+    const w = mount(HealthOverview)
+    await flushPromises()
+
+    const ca = w.find('[data-test="ca-sync-health"]')
+    expect(ca.text()).toContain('已同步')
+    expect(ca.text()).toContain('2026-12-14')
+    const snap = w.find('[data-test="snapshot-pool-health"]')
+    expect(snap.text()).toContain('已开启')
+    expect(snap.text()).toContain('3 池 · 250 只')
+    expect(snap.text()).toContain('2026-12-14 16:31:00')
+    w.unmount()
+  })
+
   it('指纹对比：按代码+周期给出 一致/不一致/仅一侧', async () => {
     mockGetHealthOverview.mockResolvedValue(_overview([_session()]))
     const w = mount(HealthOverview)

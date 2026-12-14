@@ -34,6 +34,30 @@ const alertTotal = computed(() => {
   return t ? t.open_decisions + t.deferred_orders + t.pending_approvals : 0
 })
 
+// 公司行为同步：stale/never 只代表需要重同步，不等于数据错误；失败单独标红。
+const caSync = computed(() => obs.value?.corporate_actions?.sync ?? null)
+const caSyncText = computed(() => {
+  const s = caSync.value
+  if (!s) return '未获取'
+  if (!s.enabled) return '已关闭'
+  if (s.status === 'failed' || s.failed > 0) return '有失败'
+  if (s.never_synced) return '从未同步'
+  if (s.stale) return '待重同步'
+  return '已同步'
+})
+const caSyncBadge = computed(() => {
+  const s = caSync.value
+  if (!s || !s.enabled) return 'badge-gray'
+  if (s.status === 'failed' || s.failed > 0) return 'badge-red'
+  if (s.never_synced || s.stale) return 'badge-orange'
+  return 'badge-green'
+})
+
+const snapPools = computed(() => obs.value?.snapshot_pools ?? null)
+const snapTotal = computed(
+  () => (snapPools.value?.pools ?? []).reduce((n, p) => n + p.stock_count, 0),
+)
+
 function badgeLevel(level: string): string {
   return LEVEL_BADGE[level] || 'badge-gray'
 }
@@ -654,6 +678,28 @@ onUnmounted(() => {
               <b>{{ fmtTime(obs.kline_coverage.latest_updated_at) }}</b>
             </div>
             <i class="hs-sub" :title="`生成于 ${fmtTime(obs.generated_at)}`">只读汇总 · 不改计算</i>
+          </div>
+          <div class="health-stat" data-test="ca-sync-health">
+            <div class="hs-head">
+              <span class="hs-label">公司行为同步</span>
+              <span class="badge" :class="caSyncBadge">{{ caSyncText }}</span>
+            </div>
+            <i class="hs-sub"
+               :title="caSync ? `最近运行 ${fmtTime(caSync.last_run_at)} · 上次成功日 ${caSync.last_success_date || '—'} · 最近收盘交易日 ${caSync.last_settled_trade_day}` : ''">
+              成功 {{ caSync?.last_success_date || '—' }} · 失败 {{ caSync?.failed ?? 0 }}
+              · 计划 {{ caSync?.daily_at || '—' }}
+            </i>
+          </div>
+          <div class="health-stat" data-test="snapshot-pool-health">
+            <div class="hs-head">
+              <span class="hs-label">快照池刷新</span>
+              <b>{{ snapPools?.enabled ? '已开启' : '已关闭' }}</b>
+            </div>
+            <i class="hs-sub"
+               :title="snapPools?.pools.map((p) => `${p.name}：${p.synced_at || '未刷新'}`).join(' / ') || ''">
+              {{ snapPools?.pools.length ?? 0 }} 池 · {{ snapTotal }} 只
+              · 最新 {{ fmtTime(snapPools?.latest_synced_at || null) }}
+            </i>
           </div>
         </div>
         <div style="margin-top:10px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">

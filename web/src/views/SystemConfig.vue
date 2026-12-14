@@ -55,6 +55,9 @@ const DEFAULTS: SystemConfig = {
     token: '',
     account_id: '',
   },
+  corporate_action_sync: { enabled: true, daily_at: '16:30', on_startup: false },
+  corporate_action_audit: { enabled: true },
+  pool_change_detect: { enabled: false, snapshot_enabled: false, daily_at: '16:30' },
 }
 
 const config = ref<SystemConfig>(JSON.parse(JSON.stringify(DEFAULTS)))
@@ -70,6 +73,7 @@ const GROUPS = [
   { key: 'tq', label: '通达信 TQ 通道' },
   { key: 'preopen', label: '盘前集合竞价' },
   { key: 'misc', label: '回测与数据' },
+  { key: 'tasks', label: '数据任务' },
   { key: 'backup', label: '数据备份' },
   { key: 'upgrade', label: '升级与回滚' },
 ] as const
@@ -128,6 +132,33 @@ onMounted(async () => {
         pre_open_auction_price_bias_pct:
           data.tq_trade?.pre_open_auction_price_bias_pct
           ?? DEFAULTS.tq_trade!.pre_open_auction_price_bias_pct,
+      },
+      corporate_action_sync: {
+        enabled:
+          data.corporate_action_sync?.enabled
+          ?? DEFAULTS.corporate_action_sync!.enabled,
+        daily_at:
+          data.corporate_action_sync?.daily_at
+          ?? DEFAULTS.corporate_action_sync!.daily_at,
+        on_startup:
+          data.corporate_action_sync?.on_startup
+          ?? DEFAULTS.corporate_action_sync!.on_startup,
+      },
+      corporate_action_audit: {
+        enabled:
+          data.corporate_action_audit?.enabled
+          ?? DEFAULTS.corporate_action_audit!.enabled,
+      },
+      pool_change_detect: {
+        enabled:
+          data.pool_change_detect?.enabled
+          ?? DEFAULTS.pool_change_detect!.enabled,
+        snapshot_enabled:
+          data.pool_change_detect?.snapshot_enabled
+          ?? DEFAULTS.pool_change_detect!.snapshot_enabled,
+        daily_at:
+          data.pool_change_detect?.daily_at
+          ?? DEFAULTS.pool_change_detect!.daily_at,
       },
     }
   } catch (e) {
@@ -582,6 +613,74 @@ function testTdx() { return testChannel('tdx_tq') }
               <input v-model="config.database.sqlite_path" placeholder="data/dev.db" />
               <p class="cfg-hint">修改后需重启后端进程生效（数据库连接在进程启动时建立）</p>
             </div>
+          </section>
+
+          <section v-show="activeGroup === 'tasks'">
+            <h3 class="cfg-h">公司行为自动同步</h3>
+            <p class="cfg-desc">
+              交易日收盘后只补「缺失/已过期」票，幂等 upsert；交易时段 09:15–15:05
+              走 TQ 闸 P2 暂停写库，失败按冷却时间重试。修改后调度线程下一轮即读取新配置，无需重启。
+            </p>
+            <div class="field">
+              <label class="cfg-check">
+                <input v-model="config.corporate_action_sync.enabled" type="checkbox" />
+                启用每日自动同步（交易日）
+              </label>
+            </div>
+            <div class="field">
+              <label>每日同步时间</label>
+              <input v-model="config.corporate_action_sync.daily_at"
+                     placeholder="16:30" style="max-width:180px" />
+              <p class="cfg-hint">
+                24 小时制 HH:MM（Asia/Shanghai）。收盘后上游分红/送转数据已落地，默认 16:30。
+              </p>
+            </div>
+            <div class="field">
+              <label class="cfg-check">
+                <input v-model="config.corporate_action_sync.on_startup" type="checkbox" />
+                启动后补缺口（默认关闭）
+              </label>
+              <p class="cfg-hint">
+                开启后延迟启动补数并逐票限速；启动仍先做只读核对，交易时段不写库。
+                缺口较大时会占用一段启动时间，通常无需开启。
+              </p>
+            </div>
+
+            <h3 class="cfg-h">公司行为异常检测</h3>
+            <p class="cfg-desc">
+              按相邻交易日价格跳变推测「有除权但未登记」的事件，只写诊断、绝不入账；
+              每个交易日收盘后与回测启动时自动触发。
+            </p>
+            <div class="field">
+              <label class="cfg-check">
+                <input v-model="config.corporate_action_audit.enabled" type="checkbox" />
+                启用自动异常检测
+              </label>
+            </div>
+
+            <h3 class="cfg-h">股票池成分刷新</h3>
+            <p class="cfg-desc">
+              <b>总开关</b>控制交易日 16:30 后的池探测与快照刷新；关闭后两者都不动作。
+              「权重快照池」开关只控制本地 parquet 月末截面刷新（不调用 TQ、不占通道），
+              作用于没有 TQ 指数块的快照池；其余指数池仍按周度 TQ 探测策略执行。
+            </p>
+            <div class="field">
+              <label class="cfg-check">
+                <input v-model="config.pool_change_detect.enabled" type="checkbox" />
+                启用股票池定时任务（总开关）
+              </label>
+            </div>
+            <div class="field">
+              <label class="cfg-check">
+                <input v-model="config.pool_change_detect.snapshot_enabled" type="checkbox" />
+                启用权重快照池每日刷新
+              </label>
+              <p class="cfg-hint">
+                关闭时快照池只在管理页手动「刷新快照池」；指数池同步仍需在管理页手动确认，
+                不会因本开关自动写入。
+              </p>
+            </div>
+            <p class="cfg-hint">以上配置随下方「保存」生效；调度线程每轮重新读取配置。</p>
           </section>
 
           <section v-show="activeGroup === 'backup'">
