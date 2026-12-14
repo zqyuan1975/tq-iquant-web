@@ -132,6 +132,37 @@ def test_trading_days_between_skips_weekends_and_holidays():
     assert trading_days_between(date(2026, 9, 30), date(2026, 10, 8)) == 1
 
 
+def test_trading_days_between_long_range_matches_naive_and_caches():
+    """10 年区间结果与逐日朴素实现一致；且改为「缓存交易日序列 + bisect」后
+    重复查询不再逐日遍历（回测涨跌停档位按 每票×每交易日 调用此函数）。
+    """
+    import time
+    from datetime import date, timedelta
+    from core.engine.market_rules import reset_trading_day_cache, trading_days_between
+    from core.engine.live.calendar import BUILTIN_CLOSURES
+
+    def naive(start, end):
+        n, day = 0, start + timedelta(days=1)
+        while day <= end:
+            if day.weekday() < 5 and day not in BUILTIN_CLOSURES.get(day.year, frozenset()):
+                n += 1
+            day += timedelta(days=1)
+        return n
+
+    reset_trading_day_cache()
+    start, end = date(2016, 1, 4), date(2026, 1, 4)
+    assert trading_days_between(start, end) == naive(start, end)
+    # 落在已建缓存区间内的子区间（含首日/末日边界）同样与朴素实现一致
+    assert trading_days_between(date(2020, 3, 2), date(2020, 12, 31)) == naive(
+        date(2020, 3, 2), date(2020, 12, 31))
+    # 缓存命中：2 万次查询应远快于一次朴素遍历的 2 万倍
+    t0 = time.perf_counter()
+    for _ in range(20000):
+        trading_days_between(end, start)  # 反向=0，仍走同一缓存路径
+        trading_days_between(date(2019, 6, 3), date(2021, 6, 3))
+    assert time.perf_counter() - t0 < 2.0
+
+
 # ---------------- 修复 7：名称缺失 → 幅度按默认推断的可观测性 ----------------
 
 def test_limit_rule_for_name_missing_warns_once_per_code(caplog):

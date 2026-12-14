@@ -3944,6 +3944,12 @@ def _serialize_record(r: BacktestRecord) -> dict:
         # 0021 E5：拼盘/多组合批成员标记，供前端折叠与对比默认排除
         "run_group_id": getattr(r, "run_group_id", None),
     }
+    # 运行中进度（2026-12-14）：引擎逐 bar 上报 → 进程内表；仅 running 时输出，
+    # 供前端显示「运行中 42%」。无进度（刚启动/非本进程发起的运行）时不出该键。
+    if r.status == "running":
+        _prog = run_progress(r.id)
+        if _prog:
+            out["progress"] = _prog
     stale, stale_reason = _caliber_stale(r)
     out["caliber_stale"] = stale
     out["caliber_stale_reason"] = stale_reason
@@ -5723,9 +5729,12 @@ def recover_stale_running_batch_runs(db: Session) -> int:
 # 主链路
 # ---------------------------------------------------------------------------
 def _log_timing(msg: str) -> None:
-    """打印耗时日志，带时间戳。同步端点（uvicorn 单线程），print 安全。"""
-    ts = datetime.now().strftime("%H:%M:%S")
-    print(f"{ts} {msg}", flush=True)
+    """打印耗时日志（2026-12-14：改走 logger.info，落 core.log 可事后核查）。
+
+    旧实现用 ``print`` 只到 stdout：源码版/打包版的控制台一关就永久丢失，
+    回测慢时无法回溯「数据准备各阶段各花多久」，只能靠猜。
+    """
+    logger.info("%s", msg)
 
 
 def _log_kline_summary(record_id: int, klines: dict) -> None:
@@ -6474,6 +6483,41 @@ def build_amount_cap_warning(strategies, execution_stats, snapshots=None,
     return params + "；" + cause + cap_note + "。" + tail
 
 
+#: 运行中回测的进度表（record_id → {pct, elapsed_seconds, eta_seconds, updated_at}）。
+#: 只服务「进行中」展示：``_serialize_record`` 仅在 status=running 时输出该字段，
+#: 回测结束即不再可见，因此不落库（旧 progress 列已随迁移 f7a8b9c0d1e2 删除）。
+_RUN_PROGRESS: dict = {}
+_RUN_PROGRESS_LOCK = threading.Lock()
+
+
+def _set_run_progress(record_id, pct: int, started: float) -> None:
+    """更新进程内进度（引擎 on_progress 回调，约 100 次/回测）。"""
+    elapsed = time.monotonic() - started
+    now = datetime.now()
+    payload = {
+        "pct": int(pct),
+        "elapsed_seconds": round(elapsed, 1),
+        "eta_seconds": (
+            round(elapsed / pct * (100 - pct), 1) if pct > 0 and pct < 100 else 0.0
+        ),
+        "updated_at": now.isoformat(timespec="seconds"),
+    }
+    with _RUN_PROGRESS_LOCK:
+        _RUN_PROGRESS[int(record_id)] = payload
+
+
+def run_progress(record_id) -> Optional[dict]:
+    """取运行中回测的进度快照（无记录返回 None）。"""
+    with _RUN_PROGRESS_LOCK:
+        payload = _RUN_PROGRESS.get(int(record_id))
+        return dict(payload) if payload else None
+
+
+def clear_run_progress(record_id) -> None:
+    with _RUN_PROGRESS_LOCK:
+        _RUN_PROGRESS.pop(int(record_id), None)
+
+
 def run_backtest(db: Session, ps: PortfolioStrategy, req,
                  param_overrides: Optional[dict] = None,
                  walk_forward_run_id: Optional[int] = None,
@@ -7008,11 +7052,24 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         # 防止 deferred 单无限顺延、几个月后按恢复日开盘价补做早已过期的决策。
         _bt_cfg = (load_config() or {}).get("backtest") or {}
 
+        # 进度可见（2026-12-14）：旧 progress 列已随迁移删除（无读者），改为
+        # ① INFO 日志（每 ≥10% 一条，含已用/预计剩余，节流不刷屏）；
+        # ② 进程内进度表 → GET /api/backtest/records[/{id}] 的 progress 字段，
+        #    前端据此显示「运行中 42%」。两者都零 commit、零 DB 写。
+        _prog_started = time.monotonic()
+        _prog_last = {"pct": -10}
+
         def _on_progress(pct):
-            # 引擎节流回调仅作观测日志（2026-11-28 审计修复）：progress 列已随
-            # 迁移 f7a8b9c0d1e2 删除（无读者/无 API/前端零轮询），原实现写已删
-            # 列是静默 no-op 却伴随 ≤100 次 commit（ORM 全过期 + WAL fsync）纯开销
-            logger.debug("backtest #%s 进度 %s%%", getattr(rec, "id", "?"), pct)
+            _set_run_progress(record_id, pct, _prog_started)
+            if pct >= 100 or pct - _prog_last["pct"] >= 10:
+                _prog_last["pct"] = pct
+                elapsed = time.monotonic() - _prog_started
+                if pct > 0 and pct < 100:
+                    eta = "，预计剩余 %.0fs" % (elapsed / pct * (100 - pct))
+                else:
+                    eta = ""
+                logger.info("[回测#%s] 进度 %s%%（已用 %.0fs%s）",
+                            record_id, pct, elapsed, eta)
 
         result = engine.run(
             portfolio,

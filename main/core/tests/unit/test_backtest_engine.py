@@ -1175,7 +1175,11 @@ def test_new_listing_window_ends_after_five_sessions_enforced():
 
 
 def test_price_limit_data_start_at_range_begin_not_treated_as_new_listing(caplog):
-    """数据起点=区间起点 → 无法判断是否新股：不套宽松判定，仍按板块幅度拦，留 WARNING。"""
+    """数据起点=区间起点 → 无法判断是否新股：不套宽松判定，仍按板块幅度拦。
+
+    2026-12-14 降噪：该提示改为「首票 INFO + 其余 DEBUG」（原为逐票 WARNING，
+    10 年区间数百只票会刷出数百行），此处断言首票仍有 INFO 留痕。
+    """
     import logging
     stock = "000001.SZ"
     klines = _klines(stock, [
@@ -1185,10 +1189,11 @@ def test_price_limit_data_start_at_range_begin_not_treated_as_new_listing(caplog
     ])
     port, _ctx = _limit_portfolio(enabled=True)
     cache = {(1, stock, datetime(2026, 7, 1)): [{"name": "open_sig", "value": 1}]}
-    with caplog.at_level(logging.WARNING, logger="core.engine.backtest_engine"):
+    with caplog.at_level(logging.INFO, logger="core.engine.backtest_engine"):
         result = BacktestEngine().run(port, klines=klines, signal_cache=cache)
 
-    assert any("无法判断是否新股" in r.getMessage() for r in caplog.records)
+    notices = [r for r in caplog.records if "无法判断是否新股" in r.getMessage()]
+    assert notices and notices[0].levelno == logging.INFO
     trades = result["trades"]
     assert len(trades) == 1 and trades[0].trade_time == datetime(2026, 7, 3)
     defer = [d for d in result["decisions"]

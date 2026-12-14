@@ -1371,6 +1371,23 @@ async function load() {
   }
 }
 
+// 运行中进度轮询（2026-12-14）：引擎逐 bar 上报 progress，后端只在 status=running
+// 时下发 → 有运行中记录时每 5s 拉一次列表，用户能看到「运行中 42% / 剩余约 90s」，
+// 也能一眼分辨「在推进」还是「卡住不动」。全部结束即自动停表。
+let runPollTimer: ReturnType<typeof setInterval> | null = null
+function syncRunPoll() {
+  const running = records.value.some(r => r.status === 'running')
+  if (running && !runPollTimer) {
+    runPollTimer = setInterval(() => {
+      getBacktestRecords().then(r => { records.value = r }).catch(() => {})
+    }, 5000)
+  } else if (!running && runPollTimer) {
+    clearInterval(runPollTimer)
+    runPollTimer = null
+  }
+}
+watch(records, syncRunPoll)
+
 // ---- K2 多记录横向对比 ----
 const recordCompareSelected = ref<number[]>([])
 // 0021 E5：拼盘/多组合批成员默认不参与单记录对比，避免成员与聚合重复计数
@@ -4995,6 +5012,7 @@ onUnmounted(() => {
   disposeNavReselect?.()
   disposeNavReselect = null
   stopPRefresh()
+  if (runPollTimer) { clearInterval(runPollTimer); runPollTimer = null }
   disposeAllCharts()
 })
 
@@ -5218,7 +5236,13 @@ watch(theme, () => {
             </td>
             <td>{{ poolName(r.portfolio_strategy_id) }}</td>
             <td style="color:var(--ink-soft);font-size:12px">{{ r.start_date }} ~ {{ r.end_date }}</td>
-            <td><span class="badge" :class="r.status === 'completed' ? 'badge-green' : r.status === 'running' ? 'badge-blue' : 'badge-gray'">{{ STATUS_LABEL[r.status] || r.status }}</span></td>
+            <td>
+              <span class="badge" :class="r.status === 'completed' ? 'badge-green' : r.status === 'running' ? 'badge-blue' : 'badge-gray'">{{ r.status === 'running' && r.progress ? `运行中 ${r.progress.pct}%` : (STATUS_LABEL[r.status] || r.status) }}</span>
+              <span v-if="r.status === 'running' && r.progress" style="margin-left:6px;color:var(--ink-soft);font-size:12px"
+                    :title="`已用 ${Math.round(r.progress.elapsed_seconds)}s${r.progress.eta_seconds ? `，预计剩余 ${Math.round(r.progress.eta_seconds)}s` : ''}（进度更新于 ${r.progress.updated_at}）`">
+                {{ r.progress.eta_seconds ? `剩余约 ${Math.round(r.progress.eta_seconds)}s` : '' }}
+              </span>
+            </td>
             <td>
               <span v-if="r.pool_pit && r.pool_pit.enabled" class="badge badge-green"
                     :title="`按成分调整表区间判定当日成分（${r.pool_pit.interval_count} 段；${r.pool_pit.source === 'run_override' ? '本次回测覆盖' : '跟随组合'}）；持仓被调出只留痕、不强制卖出`">

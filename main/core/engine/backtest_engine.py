@@ -2963,12 +2963,21 @@ class BacktestEngine:
         )
         if _truncated:
             if code not in truncation_warned:
+                # 2026-12-14 降噪：这是**口径提示**而非异常（取数区间从首根 bar 起算，
+                # 每票都会命中一次；10 年区间 × 数百只票曾刷出数百行 WARNING 掩盖
+                # 真正的进度信息）。首票记一条 INFO，其余降为 DEBUG 留档。
+                _first_notice = not truncation_warned
                 truncation_warned.add(code)
-                logger.warning(
+                _msg = (
                     "涨跌停校验按板块幅度执行：%s 的数据起点 %s 与回测区间起点"
                     "重合，无法判断是否新股（不套前 5 日无限制的宽松判定）；"
-                    "首个 bar 无前收，涨跌停校验天然跳过（保守放行一次）",
-                    code, _first_d)
+                    "首个 bar 无前收，涨跌停校验天然跳过（保守放行一次）"
+                )
+                if _first_notice:
+                    logger.info(_msg + "（同区间内其余标的口径相同，逐票明细见 DEBUG）",
+                                code, _first_d)
+                else:
+                    logger.debug(_msg, code, _first_d)
             return limit_rule_for(code, name=_name)
         # 从该 code 自身首根 bar 起算已过交易日（首发日=0），
         # 交由 resolve_limit_rule 判「前 5 个交易日无涨跌幅」。

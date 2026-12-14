@@ -6,6 +6,7 @@ TdxTqDispatcher 的下单前置校验共用同一函数，避免两处口径漂�
 组合交易时段（trading_session）闸同属两端口径：回测按 bar 时间、实盘按
 墙钟判定，允许窗口在此统一定义（market_rules 与涨跌停幅度同级的共享规则）。
 """
+from bisect import bisect_right
 from datetime import date, time as dtime, timedelta
 from decimal import Decimal
 from typing import Optional
@@ -187,6 +188,40 @@ def lot_size_for_board(stock_code: str) -> int:
     return 100
 
 
+#: 交易日序列缓存（2026-12-14 性能修复）：``trading_days_between`` 旧实现每次从
+#: start 逐自然日走到 end，而回测的涨跌停档位解析按「每票 × 每个交易日」调用它
+#: （start 取该票首根 bar）→ 10 年 × 数百只票 = 亿级 date 迭代，单次回测即可慢到
+#: 数小时。改为「有序交易日数组 + bisect」，单次 O(log n)，口径逐字不变。
+_DAY_GRID: dict = {"start": None, "end": None, "days": []}
+_DAY_GRID_LOCK = threading.Lock()
+
+
+def _trading_days_grid(start: date, end: date) -> list:
+    """返回覆盖 ``[start, end]`` 的有序交易日列表（缺失区间自动向外扩建一次）。"""
+    with _DAY_GRID_LOCK:
+        days = _DAY_GRID["days"]
+        if days and _DAY_GRID["start"] <= start and _DAY_GRID["end"] >= end:
+            return days
+        lo = start if _DAY_GRID["start"] is None else min(start, _DAY_GRID["start"])
+        hi = end if _DAY_GRID["end"] is None else max(end, _DAY_GRID["end"])
+        # 惰性导入：BUILTIN_CLOSURES 是纯数据表，不触发 live 模块的运行时依赖。
+        from .live.calendar import BUILTIN_CLOSURES
+        built = []
+        day = lo
+        while day <= hi:
+            if day.weekday() < 5 and day not in BUILTIN_CLOSURES.get(day.year, frozenset()):
+                built.append(day)
+            day += timedelta(days=1)
+        _DAY_GRID.update(start=lo, end=hi, days=built)
+        return built
+
+
+def reset_trading_day_cache() -> None:
+    """清空交易日缓存（仅供测试在替换休市表后调用）。"""
+    with _DAY_GRID_LOCK:
+        _DAY_GRID.update(start=None, end=None, days=[])
+
+
 def trading_days_between(start: Optional[date], end: Optional[date]) -> int:
     """交易日天数差（区间 ``(start, end]``），用内置休市表而非自然日。
 
@@ -197,16 +232,11 @@ def trading_days_between(start: Optional[date], end: Optional[date]) -> int:
 
     ``start``/``end`` 任一缺失或 ``end <= start`` → 0（当日卖出当日 = 0 个已过
     交易日，冷静期 N=1 时正好拦当日、次日放行）。
+
+    实现：交易日序列按需构建一次并缓存，之后每次查询两次 ``bisect``（O(log n)）。
     """
     if start is None or end is None or end <= start:
         return 0
-    # 惰性导入：BUILTIN_CLOSURES 是纯数据表，不触发 live 模块的运行时依赖。
-    from .live.calendar import BUILTIN_CLOSURES
-    n = 0
-    day = start + timedelta(days=1)
-    while day <= end:
-        if day.weekday() < 5 and day not in BUILTIN_CLOSURES.get(day.year, frozenset()):
-            n += 1
-        day += timedelta(days=1)
-    return n
+    days = _trading_days_grid(start, end)
+    return bisect_right(days, end) - bisect_right(days, start)
 
