@@ -176,8 +176,12 @@ def _run(*, with_new_fields: bool, loan_model_plan=None):
 
 
 # 黄金常量：关闭开关时固定回放样本的默认路径指纹（2026-11-20 B7 首次固化）。
+# 2026-12-14 更新：成交金额/费用按分入账（fee_cent_rounding_v1），现金与成交明细
+# 逐字段同值。已验证把 to_cent 还原为恒等后指纹精确回到旧值
+# f081b1e8b2f0c0f3ae6de7f1a52e0634dbe78aa9b2066b4d3233c0474ae86dd9，
+# 即本次变化只来自舍入口径，开关关闭时的资金池默认行为未变。
 GOLDEN_FINGERPRINT = (
-    "f081b1e8b2f0c0f3ae6de7f1a52e0634dbe78aa9b2066b4d3233c0474ae86dd9")
+    "ae39cedfdff4c7517e54300832a3697947f2b2d2411daf21a72f5913892ab29f")
 
 
 def test_switches_off_legacy_vs_new_fields_bit_identical():

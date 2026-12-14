@@ -48,6 +48,7 @@ from core.engine.execution_profile import (
     snapshot_payload,
 )
 from core.engine.execution_engine import (
+    FEE_ROUNDING_VERSION,
     FILL_AMOUNT_CAP_VERSION,
     STAMP_DUTY_SEGMENTS_VERSION,
     STOCHASTIC_SLIPPAGE_VERSION,
@@ -1404,6 +1405,10 @@ def build_params_snapshot(ps, dividend_mode: str = "exact",
     payload["stochastic_slippage_bps"] = float(
         stochastic_slippage_bps if stochastic_slippage_bps is not None else 0)
     payload["stochastic_seed"] = int(stochastic_seed or 20261209)
+    # 成交金额/费用按分入账（2026-12-14）：引擎现金扣减与交易明细落库逐字段同值，
+    # 消除 cash_flow / cash_cumulative 的分以下残差。旧记录缺键=未舍入口径，
+    # 两者数值不可混比（会影响现金边界单与净值末位）。
+    payload["fee_rounding_version"] = FEE_ROUNDING_VERSION
     # 成交量闸门流动性口径（2026-11-19，默认关闭不改历史结果）：
     #   same_day_bar=成交当根 bar 量（旧口径，缺省/不选新选项即此值）；
     #   prev5d_avg=前 5 个交易日日均量（显式选择才生效）。
@@ -3206,6 +3211,7 @@ def _formula_diagnostics(raw, stocks: list):
 def build_signal_cache(
     ps, klines: dict, db: Session = None, start: date = None,
     diagnostics: Optional[dict] = None, dividend_mode: str = "front",
+    signal_universe: Optional[set] = None,
 ) -> dict:
     """预计算公式信号：{(strategy_id, stock_code, bar_time): [{name, value}]}。
 
@@ -3223,6 +3229,11 @@ def build_signal_cache(
     diagnostics（可选，调用方传入的 dict）：回填每策略公式执行诊断——
     {"errors": {strategy_id: msg}, "output_lines": {strategy_id: set(线名)}}，
     供 build_signal_warnings 做回测前信号预检（零信号/线名错误/公式报错）。
+
+    signal_universe（可选，PIT 时点池开启时传入）：策略信号域覆盖的历史全量成分
+    （当前成分 ∪ 成员表历史成分 ∪ 序列池历史期）。默认 None 时仍按各策略当前池
+    成分算公式（PIT 关闭路径逐字不变）。PIT 开启若不传此参数，「当日历史成分但
+    当前已调出」的票有行情却永不产生信号，可交易域退化为「当前∩当日」小交集。
     """
     if db is None:
         return {}
@@ -3251,7 +3262,11 @@ def build_signal_cache(
             continue
         period = strat.period
         # 策略级股票池：非空 → 仅本池股票跑公式；空 → 全部 klines 股票（继承组合级）
-        if strat.stock_pool_id is not None:
+        # PIT 开启时 signal_universe 覆盖历史全域，让「当日历史成分但当前已调出」的
+        # 票也能产生信号（PIT 闸门在下单层按当日成分精确拦截，不会前视）。
+        if signal_universe is not None:
+            strat_stocks = [code for code in stocks if code in signal_universe]
+        elif strat.stock_pool_id is not None:
             strat_stocks = [
                 code for code in stocks
                 if code in _pool_stock_set(db, strat.stock_pool_id)
@@ -6742,6 +6757,12 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
     pit_enabled = resolve_pool_pit_enabled(ps, req)
     _pit_override = getattr(req, "pool_pit_enabled", None)
     pit_timeline = build_pool_timeline(db, ps, req.end_date) if pit_enabled else None
+    # PIT 信号域：历史全域（当前成分 ∪ 成员表历史 ∪ 序列池历史期）。装配层用它
+    # 放宽 ctx.stock_pool、信号层用它算公式、取数层用它拉行情，三处同口径。
+    # 默认 None（PIT 关闭）时三处行为逐字不变。
+    _signal_universe = (
+        set(_pool_stocks(ps, db, include_historical=True))
+        if pit_enabled else None)
     # 成分区间完整度：'in_date_only' = 该池历史只有纳入日、没有调出日（已调出的
     # 老成分仍按在池处理），历史回测偏宽松；写进快照让详情页/报告显式提示。
     pit_quality = None
@@ -6766,6 +6787,10 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
                           else None),
         "coverage_open": bool(pit_timeline is not None and pit_timeline.coverage_open),
         "quality": pit_quality,
+        # 信号域口径（2026-12-14 修复）：PIT 开启时信号/取数/闸门统一用历史全域，
+        # 旧记录缺此键=旧口径（只按当前成分算信号，可交易域退化为交集），不可混比。
+        "signal_universe_count": (len(_signal_universe)
+                                  if _signal_universe is not None else 0),
     }
 
     # 执行档位（N1，默认 legacy = 旧成交口径）：展开为逐开关并写入快照/指纹。
@@ -6873,7 +6898,8 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
     try:
         t0 = datetime.now()
         portfolio = _assemble_portfolio(
-            ps, strategies, db, enable_manual_recovery=False)
+            ps, strategies, db, enable_manual_recovery=False,
+            signal_universe=_signal_universe)
         # 公司行为（J1/J2，默认关）：timeline=None 时引擎整段跳过，行为不变。
         if ca_timeline is not None and len(ca_timeline):
             portfolio.corporate_timeline = ca_timeline
@@ -6934,8 +6960,7 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         # 时点池关闭（默认）时不传 pool_codes：取数口径与改动前逐字一致
         _kl_kwargs = {}
         if pit_enabled:
-            _kl_kwargs["pool_codes"] = _pool_stocks(
-                ps, db, include_historical=True)
+            _kl_kwargs["pool_codes"] = sorted(_signal_universe)
         # F1 数据质量：取数/转换阶段累计，最终写入 data_quality_json（只观测）
         dq_stats: dict = {}
         klines_full = build_klines(
@@ -6961,7 +6986,7 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         signal_diagnostics: dict = {}
         signal_cache = build_signal_cache(
             ps, klines_full, db, start=req.start_date, diagnostics=signal_diagnostics,
-            dividend_mode=signal_mode,
+            dividend_mode=signal_mode, signal_universe=_signal_universe,
         )
         signal_warnings = build_signal_warnings(
             db, strategies, signal_cache, signal_diagnostics,
@@ -7437,8 +7462,15 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
                 logger.warning("[回测组合#%s] %s", ps.id, _cap_precheck)
         except Exception:  # noqa: BLE001 — 预检失败不得影响回测
             logger.debug("单笔金额上限预检失败（忽略，不影响回测）", exc_info=True)
+        # PIT 信号域先于装配计算：装配层要用它放宽 ctx.stock_pool，让当日历史成分
+        # （当前已调出）也能产生信号；PIT 闸门仍在下单层按当日成分精确拦截。
+        _entry_pit_enabled = resolve_pool_pit_enabled(ps, req)
+        _entry_signal_universe = (
+            set(_pool_stocks(ps, db, include_historical=True))
+            if _entry_pit_enabled else None)
         portfolio = _assemble_portfolio(
-            ps, strategies, db, enable_manual_recovery=False)
+            ps, strategies, db, enable_manual_recovery=False,
+            signal_universe=_entry_signal_universe)
         exact_mode = dividend_mode == "exact"
         ca_enabled = (
             bool(getattr(ps, "corporate_actions_enabled", False)) or exact_mode)
@@ -7458,7 +7490,8 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
                 getattr(ps, "delist_force_close_enabled", False))
             if exact_mode:
                 portfolio.corporate_action_mode = "backtest_raw"
-        pit_enabled = resolve_pool_pit_enabled(ps, req)
+        # 复用装配前已算出的 PIT 判定（同一 ps/req，避免重复解析）
+        pit_enabled = _entry_pit_enabled
         pit_timeline = build_pool_timeline(db, ps, end_date) if pit_enabled else None
         if pit_timeline is not None and len(pit_timeline):
             portfolio.pool_timeline = pit_timeline
@@ -7496,6 +7529,7 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
             "gate_enabled": gate_enabled, "gate_summary": gate_summary(tracker, ps),
             "ca_missing": ca_missing,
             "pit_enabled": pit_enabled,
+            "signal_universe": _entry_signal_universe,
             # 名额分配口径（P0）：整批各组合可能不同（组合 JSON 各自配置）
             "open_rank": {
                 "mode": _industry_settings.get("open_rank_mode"),
@@ -7507,6 +7541,8 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
                 "digest": (pit_timeline.digest()
                            if pit_timeline is not None and len(pit_timeline) else None),
                 "interval_count": len(pit_timeline) if pit_timeline is not None else 0,
+                "signal_universe_count": (len(_entry_signal_universe)
+                                          if _entry_signal_universe is not None else 0),
             },
         })
 
@@ -7521,7 +7557,9 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
     names: Dict[str, str] = {}
     for e in entries:
         ps = e["ps"]
-        pool_for_kl = _pool_stocks(ps, db, include_historical=e["pit_enabled"])
+        # 与装配层共用同一历史全域集合（PIT 开启时），保证取数/信号/闸门三处同口径
+        _universe = e.get("signal_universe")
+        pool_for_kl = sorted(_universe) if _universe is not None else _pool_stocks(ps, db)
         # F1 数据质量：每个成员组合独立统计（池/口径可能不同）
         dq_stats: dict = {}
         full = build_klines(
@@ -7534,7 +7572,8 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
         # B1：逐成员复核 1w/1mon 末根周期完整性（只打标 + 告警）
         period_warnings_by_ps[ps.id] = _mark_partial_period_tails(full)
         signal_by_ps[ps.id] = build_signal_cache(
-            ps, full, db, start=start_date, dividend_mode=signal_mode)
+            ps, full, db, start=start_date, dividend_mode=signal_mode,
+            signal_universe=_universe)
         names.update(_pool_stock_names(ps, db))
 
     # 共享时间轴：各组合行情按 code 合并（同一 code 复权口径相同，先到先得）

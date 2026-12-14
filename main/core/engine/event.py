@@ -142,10 +142,16 @@ class TradeEvent:
         def _scale(value) -> Decimal:
             return ((value or Decimal("0")) * ratio).quantize(Decimal("0.01"))
 
+        def _cent(value) -> Decimal:
+            """金额按实际数量重算后到分（不再乘比例，与成交端同精度）。"""
+            return (value or Decimal("0")).quantize(Decimal("0.01"))
+
         return replace(
             self,
             quantity=qty,
-            amount=self.price * qty,
+            # 金额同样到分：与成交生成端 / 交易明细 Numeric(15,2) 同精度，
+            # 缩量后的现金入账才不会重新引入舍入残差（2026-12-14）。
+            amount=_cent(self.price * qty),
             commission=_scale(self.commission),
             stamp_duty=_scale(self.stamp_duty),
             transfer_fee=_scale(self.transfer_fee),

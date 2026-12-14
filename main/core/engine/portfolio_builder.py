@@ -4,7 +4,7 @@
 回测（BacktestEngine）与实盘（LiveEngine）共用此逻辑，保证两路持仓/风控/信号配置一致。
 """
 from decimal import Decimal
-from typing import List
+from typing import List, Optional
 
 from sqlalchemy.orm import Session
 
@@ -32,6 +32,7 @@ def assemble_portfolio(
     initial_capital_override=None,
     sell_scope: str = "full",
     enable_manual_recovery: bool = True,
+    signal_universe: Optional[set] = None,
 ) -> Portfolio:
     """组装 Portfolio + 各 StrategyContext（信号配置 + 策略风控）。
 
@@ -141,8 +142,13 @@ def assemble_portfolio(
         for row in db.query(StockPoolStock).filter_by(pool_id=ps.stock_pool_id).all()
     }
     for strat in strategies:
-        # 策略级股票池：strat.stock_pool_id 非空 → 查独立池；空 → 继承组合级
-        if strat.stock_pool_id is not None:
+        # PIT 开启时 signal_universe=历史全域，放宽 ctx.stock_pool：当日历史成分
+        # （当前已调出）也能通过 get_signal 产生信号；「当日是否在池」由 Portfolio
+        # 的 pool_timeline 闸门在下单层精确判定（负向拦截），不构成前视。
+        # 默认 None 时行为逐字不变（仍只用当前成分）。
+        if signal_universe is not None:
+            strategy_pool_codes = set(signal_universe)
+        elif strat.stock_pool_id is not None:
             strategy_pool_codes = {
                 row.stock_code
                 for row in db.query(StockPoolStock).filter_by(pool_id=strat.stock_pool_id).all()

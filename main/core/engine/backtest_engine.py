@@ -10,7 +10,9 @@ from statistics import median
 
 from .portfolio import Portfolio
 from .position import Position, is_convertible_bond, lot_size_for
-from .execution_engine import ExecutionEngine, SimulatedDispatcher, SimulatedT1Checker
+from .execution_engine import (
+    ExecutionEngine, SimulatedDispatcher, SimulatedT1Checker, to_cent,
+)
 from .cash_allocator import MIN_FILL_RATIO, allocate_batch_buys
 from .capacity import CapacityBudget
 from .session_pool import PoolMember, allocate_session_pool
@@ -2830,7 +2832,7 @@ class BacktestEngine:
                 stock_code=act.code, bar_time=t,
                 message="强制了结跳过：无可用的成交价（%s）" % act.reason)
             return
-        amount = price * qty
+        amount = to_cent(price * qty)
         commission, stamp, transfer = self._ca_fees(portfolio, amount, True, t.date())
         trade = TradeEvent(
             strategy_id=act.strategy_id,
@@ -2914,7 +2916,7 @@ class BacktestEngine:
             cash = act.cash
             qty = int(cash / price / lot) * lot
             while qty >= lot:
-                amount = price * qty
+                amount = to_cent(price * qty)
                 commission, _stamp, transfer = self._ca_fees(
                     portfolio, amount, False, t.date())
                 if amount + commission + transfer <= cash:
@@ -2928,7 +2930,7 @@ class BacktestEngine:
                     message="分红再投资跳过：现金 %s 不足一手（价 %s ×%d）"
                             % (cash, price, lot))
                 continue
-            amount = price * qty
+            amount = to_cent(price * qty)
             commission, _stamp, transfer = self._ca_fees(
                 portfolio, amount, False, t.date())
             pos = ctx.positions.get(act.code)

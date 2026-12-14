@@ -144,7 +144,7 @@ def test_run_backtest_happy_path_marks_completed_and_persists(db_session, monkey
 
     # patch 数据获取层（避开真实 TQ/TDX）
     monkeypatch.setattr(svc, "build_klines", lambda ps, start, end, db=None, dividend_mode="front", **kw: _mock_klines())
-    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front": {})
+    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc, "build_benchmark_data", lambda ps, start, end, db=None, dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc, "safe_compute_crisis_alpha", lambda *a, **kw: None)
 
@@ -201,7 +201,7 @@ def test_run_backtest_max_order_amount_override_is_run_scoped(db_session, monkey
     """
     ps, strat_id = _seed(db_session)
     monkeypatch.setattr(svc, "build_klines", lambda ps, start, end, db=None, dividend_mode="front", **kw: _mock_klines())
-    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front": {})
+    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc, "build_benchmark_data", lambda ps, start, end, db=None, dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc, "safe_compute_crisis_alpha", lambda *a, **kw: None)
     fake_result = {"trades": [], "snapshots": [], "evaluations": {},
@@ -232,7 +232,7 @@ def test_run_backtest_persists_positions_json(db_session, monkeypatch):
     """新回测：快照 positions 明细落 positions_json；空仓日落 "[]" 而非 NULL。"""
     ps, _ = _seed(db_session)
     monkeypatch.setattr(svc, "build_klines", lambda ps, s, e, db=None, dividend_mode="front", **kw: _mock_klines())
-    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, k, db=None, start=None, diagnostics=None, dividend_mode="front": {})
+    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, k, db=None, start=None, diagnostics=None, dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc, "build_benchmark_data", lambda ps, s, e, db=None, dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc, "safe_compute_crisis_alpha", lambda *a, **kw: None)
 
@@ -270,7 +270,7 @@ def test_run_backtest_persists_daily_dedup_last_bar(db_session, monkeypatch):
     与 Evaluator._daily_rows / build_return_buckets 口径一致；snapshots_count 返回日级行数。"""
     ps, strat_id = _seed(db_session)
     monkeypatch.setattr(svc, "build_klines", lambda ps, s, e, db=None, dividend_mode="front", **kw: _mock_klines())
-    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, k, db=None, start=None, diagnostics=None, dividend_mode="front": {})
+    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, k, db=None, start=None, diagnostics=None, dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc, "build_benchmark_data", lambda ps, s, e, db=None, dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc, "safe_compute_crisis_alpha", lambda *a, **kw: None)
 
@@ -330,7 +330,7 @@ def test_run_backtest_backfills_daily_and_cumulative_return(db_session, monkeypa
     组合层与策略层一致。"""
     ps, strat_id = _seed(db_session)
     monkeypatch.setattr(svc, "build_klines", lambda ps, s, e, db=None, dividend_mode="front", **kw: _mock_klines())
-    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, k, db=None, start=None, diagnostics=None, dividend_mode="front": {})
+    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, k, db=None, start=None, diagnostics=None, dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc, "build_benchmark_data", lambda ps, s, e, db=None, dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc, "safe_compute_crisis_alpha", lambda *a, **kw: None)
 
@@ -388,7 +388,7 @@ def test_run_backtest_empty_klines_marks_failed_not_completed(db_session, monkey
     ps, _ = _seed(db_session)
 
     monkeypatch.setattr(svc, "build_klines", lambda ps, start, end, db=None, dividend_mode="front", **kw: {})
-    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front": {})
+    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc, "build_benchmark_data", lambda ps, start, end, db=None, dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc, "safe_compute_crisis_alpha", lambda *a, **kw: None)
 
@@ -413,7 +413,7 @@ def test_run_backtest_exception_marks_failed_and_reraises(db_session, monkeypatc
         raise RuntimeError("polars panic: str cannot be int")
 
     monkeypatch.setattr(svc, "build_klines", _boom)
-    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front": {})
+    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc, "build_benchmark_data", lambda ps, start, end, db=None, dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc, "safe_compute_crisis_alpha", lambda *a, **kw: None)
 
@@ -446,7 +446,7 @@ def test_run_backtest_tdx_connection_failed_message(db_session, monkeypatch,
         raise exc
 
     monkeypatch.setattr(svc, "build_klines", _boom)
-    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front": {})
+    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front", **kw: {})
 
     with pytest.raises(type(exc)):
         svc.run_backtest(db_session, ps, _req(name="conn_err"))
@@ -473,7 +473,7 @@ def test_get_record_detail_returns_full_payload(db_session, monkeypatch):
     """完整详情：record + snapshots + trades + evaluations + 策略层四件套齐全。"""
     ps, strat_id = _seed(db_session)
     monkeypatch.setattr(svc, "build_klines", lambda ps, start, end, db=None, dividend_mode="front", **kw: _mock_klines())
-    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front": {})
+    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc, "build_benchmark_data", lambda ps, start, end, db=None, dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc, "safe_compute_crisis_alpha", lambda *a, **kw: None)
     trade = SimpleNamespace(
@@ -520,7 +520,7 @@ def test_delete_record_removes_record_and_children(db_session, monkeypatch):
     """存在返回 True；record + trades/snapshots/evaluations 全清。"""
     ps, strat_id = _seed(db_session)
     monkeypatch.setattr(svc, "build_klines", lambda ps, start, end, db=None, dividend_mode="front", **kw: _mock_klines())
-    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front": {})
+    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc, "build_benchmark_data", lambda ps, start, end, db=None, dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc, "safe_compute_crisis_alpha", lambda *a, **kw: None)
     trade = SimpleNamespace(
@@ -581,7 +581,7 @@ def test_decisions_persisted_and_detail_returns_summary(db_session, monkeypatch)
     """result["decisions"] 逐行落 backtest_decision_events；详情带聚合统计 + 明细。"""
     ps, strat_id = _seed(db_session)
     monkeypatch.setattr(svc, "build_klines", lambda ps, start, end, db=None, dividend_mode="front", **kw: _mock_klines())
-    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front": {})
+    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc, "build_benchmark_data", lambda ps, start, end, db=None, dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc, "safe_compute_crisis_alpha", lambda *a, **kw: None)
     fake_result = {
@@ -630,7 +630,7 @@ def test_delete_record_cascades_decisions(db_session, monkeypatch):
     """删除回测记录时 decision 事件一并清空。"""
     ps, strat_id = _seed(db_session)
     monkeypatch.setattr(svc, "build_klines", lambda ps, start, end, db=None, dividend_mode="front", **kw: _mock_klines())
-    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front": {})
+    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc, "build_benchmark_data", lambda ps, start, end, db=None, dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc, "safe_compute_crisis_alpha", lambda *a, **kw: None)
     fake_result = {
@@ -765,7 +765,7 @@ def test_list_records_returns_newest_first(db_session, monkeypatch):
     created_at 相等，故断言非递增而非严格递减——避免对亚秒分辨率过约束）。"""
     ps, _ = _seed(db_session)
     monkeypatch.setattr(svc, "build_klines", lambda ps, start, end, db=None, dividend_mode="front", **kw: {})
-    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front": {})
+    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc, "build_benchmark_data", lambda ps, start, end, db=None, dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc, "safe_compute_crisis_alpha", lambda *a, **kw: None)
     svc.run_backtest(db_session, ps, _req(name="r1"))
@@ -1520,7 +1520,7 @@ def test_safe_compute_crisis_alpha_swallows_and_marks_failed(db_session, monkeyp
 def test_run_backtest_still_completed_when_crisis_alpha_fails(db_session, monkeypatch):
     ps, _ = _seed(db_session)
     monkeypatch.setattr(svc, "build_klines", lambda ps, start, end, db=None, dividend_mode="front", **kw: _mock_klines())
-    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front": {})
+    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc, "build_benchmark_data", lambda ps, start, end, db=None, dividend_mode="front", **kw: {})
 
     def _boom(*a, **kw):
@@ -1555,7 +1555,7 @@ def test_run_backtest_still_completed_when_crisis_alpha_fails(db_session, monkey
 def test_run_backtest_calls_crisis_alpha_after_main_commit(db_session, monkeypatch):
     ps, _ = _seed(db_session)
     monkeypatch.setattr(svc, "build_klines", lambda ps, start, end, db=None, dividend_mode="front", **kw: _mock_klines())
-    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front": {})
+    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc, "build_benchmark_data", lambda ps, start, end, db=None, dividend_mode="front", **kw: {})
     snapshots = [
         {"snap_date": date(2026, 7, 29), "total_value": Decimal("100000"),
@@ -1592,7 +1592,7 @@ def test_run_backtest_calls_market_regime_with_persisted_trades(db_session, monk
     safe_compute_market_regime，传入持久化的 backtest_trades（与离线重算同路径）。"""
     ps, _ = _seed(db_session)
     monkeypatch.setattr(svc, "build_klines", lambda ps, start, end, db=None, dividend_mode="front", **kw: _mock_klines())
-    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front": {})
+    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc, "build_benchmark_data", lambda ps, start, end, db=None, dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc, "safe_compute_crisis_alpha", lambda *a, **kw: None)
     snapshots = [
@@ -2315,6 +2315,8 @@ _SNAPSHOT_KEYS = {
     "fill_amount_cap_version",
     # 随机滑点（可选压力测试增量，2026-12-09）：0bps=关闭，旧记录缺键按关闭解释
     "stochastic_slippage_version", "stochastic_slippage_bps", "stochastic_seed",
+    # 成交金额/费用到分入账（2026-12-14）：旧记录缺键=未舍入口径
+    "fee_rounding_version",
 }
 
 _NO_TRADES_RESULT = {
@@ -2325,7 +2327,7 @@ _NO_TRADES_RESULT = {
 
 def _patch_data_layer(monkeypatch, result=None):
     monkeypatch.setattr(svc, "build_klines", lambda ps, start, end, db=None, dividend_mode="front", **kw: _mock_klines())
-    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front": {})
+    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc, "build_benchmark_data", lambda ps, start, end, db=None, dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc, "safe_compute_crisis_alpha", lambda *a, **kw: None)
     monkeypatch.setattr(svc, "safe_compute_market_regime", lambda *a, **kw: None)
@@ -3002,7 +3004,7 @@ def test_evaluation_reproducible_from_stored_snapshots(db_session, monkeypatch):
         (strat_id, "000001.SZ", datetime(2026, 7, 29)): [{"name": "open_sig", "value": 1}],
     }
     monkeypatch.setattr(svc, "build_signal_cache",
-                        lambda ps, k, db=None, start=None, diagnostics=None, dividend_mode="front": cache)
+                        lambda ps, k, db=None, start=None, diagnostics=None, dividend_mode="front", **kw: cache)
 
     rid = svc.run_backtest(db_session, ps, _req(name="roundtrip"))["record_id"]
     stored = db_session.query(BacktestEvaluation).filter_by(
@@ -3029,7 +3031,7 @@ def test_run_backtest_dual_mode_resolves_signal_none_accounting_back(db_session,
         seen["klines"] = dividend_mode
         return _mock_klines()
 
-    def _cache(ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front"):
+    def _cache(ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front", **kw):
         seen["cache"] = dividend_mode
         return {}
 
@@ -3384,7 +3386,7 @@ def test_run_backtest_zero_signal_persists_warning(db_session, monkeypatch):
     ps, strat = _seed_strat(db_session, trigger=2, sig_name="最终强交易买")
     _patch_common_backtest_deps(monkeypatch)
 
-    def _fake_cache(ps_, klines, db=None, start=None, diagnostics=None, dividend_mode="front"):
+    def _fake_cache(ps_, klines, db=None, start=None, diagnostics=None, dividend_mode="front", **kw):
         if diagnostics is not None:
             diagnostics["errors"] = {}
             diagnostics["output_lines"] = {strat.id: {"最终强交易买"}}
@@ -3410,7 +3412,7 @@ def test_run_backtest_triggered_signal_has_no_warning(db_session, monkeypatch):
     ps, strat = _seed_strat(db_session, trigger=2)
     _patch_common_backtest_deps(monkeypatch)
 
-    def _fake_cache(ps_, klines, db=None, start=None, diagnostics=None, dividend_mode="front"):
+    def _fake_cache(ps_, klines, db=None, start=None, diagnostics=None, dividend_mode="front", **kw):
         if diagnostics is not None:
             diagnostics["errors"] = {}
             diagnostics["output_lines"] = {strat.id: {"open_sig"}}
@@ -3455,7 +3457,7 @@ def test_run_backtest_missing_pool_stock_persists_data_warning(db_session, monke
     db_session.commit()
     _patch_common_backtest_deps(monkeypatch)  # build_klines 只返回 000001.SZ
 
-    def _fake_cache(ps_, klines, db=None, start=None, diagnostics=None, dividend_mode="front"):
+    def _fake_cache(ps_, klines, db=None, start=None, diagnostics=None, dividend_mode="front", **kw):
         if diagnostics is not None:
             diagnostics["errors"] = {}
             diagnostics["output_lines"] = {strat.id: {"open_sig"}}
@@ -3555,7 +3557,7 @@ def test_run_backtest_regime_reuses_benchmark_series(db_session, monkeypatch):
     # 信号缓存走桩：否则 build_signal_cache 走真实 TQ 公式 → TDXConnectionError
     monkeypatch.setattr(svc, "build_signal_cache",
                         lambda ps, klines, db=None, start=None, diagnostics=None,
-                        dividend_mode="front": {})
+                        dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc.BacktestEngine, "run",
                         lambda self, portfolio, **kw: _fake_engine_result())
 
@@ -3591,7 +3593,7 @@ def test_run_backtest_no_regime_still_calls_benchmark(db_session, monkeypatch):
     # 信号缓存走桩：否则 build_signal_cache 走真实 TQ 公式 → TDXConnectionError
     monkeypatch.setattr(svc, "build_signal_cache",
                         lambda ps, klines, db=None, start=None, diagnostics=None,
-                        dividend_mode="front": {})
+                        dividend_mode="front", **kw: {})
     monkeypatch.setattr(svc.BacktestEngine, "run",
                         lambda self, portfolio, **kw: _fake_engine_result())
 

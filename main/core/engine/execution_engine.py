@@ -44,6 +44,20 @@ STOCHASTIC_SLIPPAGE_VERSION = "stochastic_slippage_v1"
 # 成交价可能二次上移，故必须再验一次；3 轮内仍越界则宁可拒单也不越硬顶。
 _STOCHASTIC_FILL_CONVERGE_ROUNDS = 3
 
+# 成交金额/费用的入账精度（2026-12-14）：backtest_trades 的 amount /
+# commission / stamp_duty / transfer_fee 全部是 Numeric(...,2)，此前引擎按
+# 未舍入 Decimal 扣现金、落库才到分，勾稽自检的 cash_flow / cash_cumulative
+# 因此留下逐日 + 累计残差（实测净 +2.28 元）。现在在成交生成端就按同一精度
+# 落值，现金扣减与交易明细逐字段同值。ROUND_HALF_EVEN 与 SQLAlchemy Numeric
+# 绑值默认舍入一致；版本串写进 params_snapshot，旧结果不可与新结果混比。
+CENT = Decimal("0.01")
+FEE_ROUNDING_VERSION = "fee_cent_rounding_v1"
+
+
+def to_cent(value: Decimal) -> Decimal:
+    """按交易明细列精度（分）舍入金额/费用，保证引擎记账与落库同值。"""
+    return Decimal(value or Decimal("0")).quantize(CENT)
+
 
 def stamp_duty_rate_on(day, configured_rate: Decimal = _CURRENT_STAMP_DUTY_RATE) -> Decimal:
     """按成交日返回卖出印花税率。
@@ -221,17 +235,19 @@ class SimulatedDispatcher(OrderDispatcher):
             else:
                 if _low is not None and fill_price < _low:
                     fill_price = _low
-        amount = fill_price * order.quantity
+        # 入账金额先到分：交易明细 amount 列为 Numeric(15,2)，费用按同一成交额
+        # 计算后再各自到分——引擎现金扣减与落库值逐字段相同（2026-12-14）。
+        amount = to_cent(fill_price * order.quantity)
         is_sell = order.trade_type.value == "SELL"
         rate = self.sell_commission_rate if is_sell else self.buy_commission_rate
-        commission = max(self.min_commission, amount * rate)
+        commission = to_cent(max(self.min_commission, amount * rate))
         # 印花税按成交日分段（2023-08-28 前 0.1%，之后 0.05%），见 stamp_duty_rate_on
         stamp_duty = (
-            amount * stamp_duty_rate_on(order.bar_time, self.stamp_duty_rate)
+            to_cent(amount * stamp_duty_rate_on(order.bar_time, self.stamp_duty_rate))
             if is_sell else Decimal("0")
         )
         # 过户费：买卖双向按成交额计（组合 transfer_fee_rate，默认 0.001%）
-        transfer_fee = amount * self.transfer_fee_rate
+        transfer_fee = to_cent(amount * self.transfer_fee_rate)
         return TradeEvent(
             strategy_id=order.strategy_id,
             portfolio_id=order.portfolio_id,
@@ -559,9 +575,11 @@ class ExecutionEngine:
         for q in (quantity, quantity - lot_size):
             if q < lot_size:
                 continue
-            amount = price * q
-            commission = max(min_commission, amount * buy_rate)
-            if amount + commission + amount * transfer_rate <= cash:
+            # 与 SimulatedDispatcher.place_order 同口径：各金额先到分再判现金，
+            # 避免「守卫按未舍入值判通过、记账按舍入值扣款」产生边界透支/误缩量。
+            amount = to_cent(price * q)
+            commission = to_cent(max(min_commission, amount * buy_rate))
+            if amount + commission + to_cent(amount * transfer_rate) <= cash:
                 return q
         return 0
 
@@ -971,14 +989,14 @@ class ShadowDispatcher(OrderDispatcher):
         if not price or price <= 0:
             return None
         fill_price = Decimal(str(price))
-        amount = fill_price * order.quantity
+        amount = to_cent(fill_price * order.quantity)
         is_sell = order.trade_type.value == "SELL"
-        commission = max(Decimal("5"), amount * Decimal("0.00025"))
+        commission = to_cent(max(Decimal("5"), amount * Decimal("0.00025")))
         stamp_duty = (
-            amount * stamp_duty_rate_on(order.bar_time, Decimal("0.0005"))
+            to_cent(amount * stamp_duty_rate_on(order.bar_time, Decimal("0.0005")))
             if is_sell else Decimal("0")
         )
-        transfer_fee = amount * Decimal("0.00001")
+        transfer_fee = to_cent(amount * Decimal("0.00001"))
         return TradeEvent(
             strategy_id=order.strategy_id,
             portfolio_id=order.portfolio_id,

@@ -167,6 +167,9 @@ def test_tdx_deal_marks_fill_price_source():
 def test_tdx_zero_price_semantics_are_explicit():
     d = object.__new__(TdxTqDispatcher)
     d._ensure = lambda: None
+    # 通道就绪闸门已改为 _ensure_link_ready（TQ 异常快速失败修复），
+    # 旧的 _ensure mock 不再被 place_order 调用，这里同步补上。
+    d._ensure_link_ready = lambda: None
     with pytest.raises(BridgeOrderRejected) as exc:
         TdxTqDispatcher.place_order(d, _order(Decimal("0")))
     assert "invalid order price" in str(exc.value)
