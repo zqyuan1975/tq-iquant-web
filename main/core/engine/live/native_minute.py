@@ -32,6 +32,7 @@ from __future__ import annotations
 import logging
 import re
 from datetime import datetime, time
+from pathlib import Path
 from typing import Callable, Dict, List, Optional
 
 from ..bar_poller import parse_bar_time
@@ -53,6 +54,9 @@ _PM_FIRST_LABEL = time(13, 1)
 
 #: 停滞判定的最短阈值：外部工具 15–30s 一轮，阈值过小会在正常写入间隙误报。
 _MIN_STALL_SECONDS = 60.0
+
+#: 本地分钟文件 mtime 落后超过该自然日数 → 视为「数据下载工具疑似未开启」。
+LOCAL_MINUTE_STALE_DAYS = 3
 
 
 def closed_bars(bars: List[dict], now: datetime) -> List[dict]:
@@ -142,6 +146,114 @@ def fetch_native_bars(
         count=max(int(count or 10), 2), priority="P0")
     converted = raw_to_bars(raw, period)
     return {orig: converted.get(tq, []) for orig, tq in pairs}
+
+
+def _tdx_root(tdx_root=None) -> Optional[str]:
+    """通达信安装目录（显式入参 > config.tdx_path > D:\\zd_zyb）。"""
+    if tdx_root:
+        return str(tdx_root)
+    try:
+        from core.config import load_config
+
+        cfg = load_config() or {}
+        value = str(cfg.get("tdx_path") or "").strip()
+        if value:
+            return value
+    except Exception:  # pragma: no cover - 配置异常回退默认目录
+        pass
+    return "D:\\zd_zyb"
+
+
+def _exchange_dir(code6: str) -> Optional[str]:
+    """6 位代码 → vipdoc 交易所目录名（sh/sz/bj）。"""
+    if not code6:
+        return None
+    head = str(code6)[0]
+    if head in "69":
+        return "sh"
+    if head in "03":
+        return "sz"
+    if head in "48":
+        return "bj"
+    return None
+
+
+def local_minute_file_status(
+    codes: Optional[List[str]] = None,
+    *,
+    period: str = "1m",
+    tdx_root=None,
+    max_files: int = 20,
+    now: Optional[datetime] = None,
+    stale_days: Optional[int] = None,
+) -> dict:
+    """本地分钟文件（``.lc1``/``.lc5``）的「最后写入时刻」——只 stat，不解析。
+
+    为什么只 stat：``.lc1`` 二进制格式不在本平台解析范围内（统一经 TQ 读取），
+    但「文件多久没被写过」足以判断外部「数据下载工具」是否还开着——这是平台
+    唯一能在不读文件内容的前提下拿到的第三方新鲜度信号。
+
+    ``codes`` 为空时不做任何 stat（目录下动辄上千个文件，逐个 stat 会拖慢
+    会话详情轮询），返回 ``checked=0`` 并说明原因。
+    """
+    now = now or now_shanghai()
+    limit_stale = LOCAL_MINUTE_STALE_DAYS if stale_days is None else int(stale_days)
+    root = _tdx_root(tdx_root)
+    if not root:
+        return {"enabled": False, "reason": "tdx_root_missing"}
+    ext = "lc5" if str(period) == "5m" else "lc1"
+    wanted: List[str] = []
+    seen = set()
+    for raw in codes or []:
+        code6 = re.sub(r"\D", "", str(raw or ""))[:6]
+        if len(code6) != 6 or code6 in seen:
+            continue
+        seen.add(code6)
+        wanted.append(code6)
+        if len(wanted) >= max(int(max_files), 1):
+            break
+    if not wanted:
+        return {"enabled": True, "period": str(period), "checked": 0,
+                "reason": "no_codes", "stale": None}
+    newest_mtime: Optional[float] = None
+    newest_code: Optional[str] = None
+    checked = 0
+    missing = 0
+    for code6 in wanted:
+        exchange = _exchange_dir(code6)
+        if exchange is None:
+            continue
+        path = (Path(root) / "vipdoc" / exchange / "minline"
+                / ("%s%s.%s" % (exchange, code6, ext)))
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            missing += 1
+            continue
+        checked += 1
+        if newest_mtime is None or mtime > newest_mtime:
+            newest_mtime = mtime
+            newest_code = code6
+    if newest_mtime is None:
+        return {"enabled": True, "period": str(period), "checked": 0,
+                "missing": missing, "newest_at": None, "newest_code": None,
+                "age_days": None, "age_minutes": None, "stale": None}
+    newest_dt = datetime.fromtimestamp(newest_mtime)
+    delta = now - newest_dt
+    age_minutes = max(int(delta.total_seconds() // 60), 0)
+    age_days = max((now.date() - newest_dt.date()).days, 0)
+    return {
+        "enabled": True,
+        "period": str(period),
+        "checked": checked,
+        "missing": missing,
+        "newest_at": newest_dt.strftime("%Y-%m-%d %H:%M:%S"),
+        "newest_code": newest_code,
+        "age_days": age_days,
+        "age_minutes": age_minutes,
+        "stale": bool(age_days > limit_stale),
+        "stale_days": limit_stale,
+    }
 
 
 class MinuteSourceHealth:

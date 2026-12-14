@@ -364,6 +364,20 @@ async def lifespan(app: FastAPI):
             logger.info("缠论时间表调度线程已拉起（盘前/每小时量能/盘后复盘）")
         except Exception:  # noqa: BLE001 — 调度失败不得阻断交易主服务
             logger.exception("缠论时间表调度启动失败（主服务继续运行）")
+    # 通达信链路守护（daemon 线程）：09:00 前后客户端初始化/重启、盘中断网重连后
+    # tqcenter 会静默断连（返回 None/空而不抛异常）→ 前端表现为「通达信未登录」。
+    # 本线程常态 15s、早盘 08:45–09:15 加密到 5s 探活（只读、校验返回值），连续
+    # 失败达阈值即失效单例并自动重连；不重启任何进程、不驱动客户端 UI。
+    tdx_link_watchdog = None
+    if os.environ.get("TQ_TDX_LINK_WATCHDOG_DISABLED") == "1":
+        logger.info("通达信链路守护已禁用（TQ_TDX_LINK_WATCHDOG_DISABLED=1）")
+    else:
+        try:
+            from core.tq import link_watchdog as _link_watchdog
+            tdx_link_watchdog = _link_watchdog.start()
+        except Exception:  # noqa: BLE001 — 守护失败不得阻断交易主服务
+            logger.exception("通达信链路守护启动失败（主服务继续运行）")
+            tdx_link_watchdog = None
     # 开机自启（2026-11-25）：只拉起用户显式勾选「随系统一起启动」的会话（默认关）。
     # 后台任务、串行启动、单个失败只告警；TQ_LIVE_AUTOSTART_DISABLED=1 可整体关闭。
     # 与上方僵尸清理的顺序：先置 stopped（冷启动），再由本任务按勾选重新拉起。
@@ -394,6 +408,8 @@ async def lifespan(app: FastAPI):
         backup_scheduler.stop()
     if watchdog is not None:
         watchdog.stop()
+    if tdx_link_watchdog is not None:
+        tdx_link_watchdog.stop()
     # 正常退出清理 server.json（只删属于本进程的那份）；被强杀时由父进程/下次启动覆盖
     runtime.mark_stopped()
 
@@ -460,6 +476,40 @@ def _health_payload() -> dict:
             payload["business"] = business_health.snapshot()
     except Exception:  # noqa: BLE001 — 业务探针失败不得让 /health 500
         logger.warning("业务级心跳采集失败（已忽略）", exc_info=True)
+    # 通达信链路自愈观测（只读内存态，零 TQ 调用）：**不改 ok 语义**——
+    # supervisor 只看 ok/端口判活，通达信断线属于业务侧事件，不能让父进程误杀
+    # 整个后端（那会把回测/选股一起重启）。
+    try:
+        from core.tq import link_watchdog
+
+        payload["tdx"] = link_watchdog.snapshot()
+    except Exception:  # noqa: BLE001 — 观测失败不得让 /health 500
+        logger.debug("通达信链路状态采集失败（已忽略）", exc_info=True)
+    # 分钟数据链（自有库当日行数 / 缺口台账 / 下载器线程）：只读、秒级缓存、
+    # 失败只降级为 {"ok": false}。同样**不改 ok 语义**——缺数据是业务侧问题。
+    try:
+        from core.services.minute_download import observability as minute_obs
+
+        payload["minute_data"] = minute_obs.health_snapshot()
+    except Exception:  # noqa: BLE001 — 观测失败不得让 /health 500
+        logger.debug("分钟数据链状态采集失败（已忽略）", exc_info=True)
+    # 条件选股宽库（外部产物）：只给 ready/as_of/stale_days/needs_recalc 这类
+    # 可判定字段，带 10s TTL、单行主键查询。**不改 ok 语义**——宽库停更是业务侧
+    # 问题，不能让外部探针把整个后端判死（那会连回测/实盘一起重启）。
+    try:
+        from core.services import selection_run_service
+
+        payload["selection_warehouse"] = selection_run_service.warehouse_health()
+    except Exception:  # noqa: BLE001 — 观测失败不得让 /health 500
+        logger.debug("选股宽库状态采集失败（已忽略）", exc_info=True)
+    # 指数成分池同步新鲜度（只读、10s TTL、19 行）：每周自动落地一旦失败，
+    # 成分会静默停在旧快照上，PIT 回测/实盘按旧成分切区间。不改 ok 语义。
+    try:
+        from core.services import index_pool_service
+
+        payload["index_pools"] = index_pool_service.health_snapshot()
+    except Exception:  # noqa: BLE001 — 观测失败不得让 /health 500
+        logger.debug("指数池同步状态采集失败（已忽略）", exc_info=True)
     return payload
 
 

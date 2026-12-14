@@ -342,13 +342,43 @@ class StoreFirstMinuteDispatcher:
         with self._coverage_lock:
             return dict(self._routes)
 
+    def local_file_status(self) -> Optional[dict]:
+        """本地 ``.lc1`` 新鲜度（只 stat 不解析）；取不到下载池则返回 None。
+
+        末级源是否有当日数据完全取决于外部「数据下载工具」是否在跑；这里给
+        会话详情/工作台一个「文件多久没写入」的信号，与 ``minute_health``
+        （按标签前进判停滞）互补：前者看第三方有没有在写，后者看我们读到的
+        数据有没有在前进。
+        """
+        provider = self._pool_codes_provider
+        if provider is None:
+            return None
+        try:
+            codes = list(provider() or [])
+        except Exception:  # noqa: BLE001 — 池读取失败不影响观测
+            return None
+        if not codes:
+            return None
+        try:
+            from core.engine.live.native_minute import local_minute_file_status
+
+            return local_minute_file_status(codes, now=self._clock())
+        except Exception:  # noqa: BLE001
+            return None
+
     def status(self) -> dict:
         """优先读层运行态：健康沿用 inner + 覆盖缺口 + 生效层级计数。"""
+        health = (self.minute_health.status()
+                  if hasattr(self.minute_health, "status") else None)
+        if isinstance(health, dict):
+            health = dict(health)
+            local = self.local_file_status()
+            if local is not None:
+                health["local_files"] = local
         return {
             "store": str(self._store.path),
             "frontier_max_lag": self.frontier_max_lag,
-            "health": (self.minute_health.status()
-                       if hasattr(self.minute_health, "status") else None),
+            "health": health,
             "coverage": self.coverage_status(),
             "routes": self.route_status(),
             "freshness": self.store_state(),

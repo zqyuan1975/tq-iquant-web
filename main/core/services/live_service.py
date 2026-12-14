@@ -356,6 +356,17 @@ def _minute_download_status(session_id: int) -> dict:
         "window_seconds": int(_MINUTE_SUPERVISE_WINDOW_SECONDS),
         "max_attempts": _MINUTE_SUPERVISE_MAX_ATTEMPTS,
     }
+    # 当日缺根台账摘要（只读）：前端按 affects_judgment 给黄色提示。
+    # 缺口此前只落库不闭环（既不自动补、也不可见），这里把它带到会话详情。
+    try:
+        from core.services.minute_download.observability import (
+            session_gap_status,
+        )
+
+        data["judgement_gaps"] = session_gap_status(
+            data.get("pool_codes") or None)
+    except Exception:  # noqa: BLE001 — 观测字段异常不影响会话详情
+        data["judgement_gaps"] = None
     return data
 
 
@@ -386,6 +397,242 @@ def _minute_store_layers(engine) -> Optional[dict]:
         }
     except Exception:  # noqa: BLE001
         return None
+
+
+#: 按需补数单次默认/上限标的数（同步接口：不常驻、不无限拉长一次请求）。
+BACKFILL_DEFAULT_LIMIT = 200
+BACKFILL_MAX_LIMIT = 2000
+
+
+def _dedupe_codes(codes) -> List[str]:
+    """代码去重成 6 位数字（保留原始顺序）。"""
+    out: List[str] = []
+    seen = set()
+    for item in codes or []:
+        digits = re.sub(r"\D", "", str(item or ""))[:6]
+        if len(digits) != 6 or digits in seen:
+            continue
+        seen.add(digits)
+        out.append(digits)
+    return out
+
+
+def _sessions_active_on(db: Session, day: date) -> List[int]:
+    """目标日「在用」的会话 id（id 倒序）。
+
+    判据是会话存在区间与当日相交：开始取 ``started_at``（空则 ``created_at``），
+    结束取 ``stopped_at``；状态已不是 running 但 ``stopped_at`` 仍为空的历史数据
+    用 ``updated_at`` 兜底（停用流程只保证 status 落库）。开始时间无法判定时按
+    「一直存在」处理——宁可多匹配一个会话，也不要把当日会话漏成空池。
+    """
+    day_start = datetime.combine(day, datetime.min.time())
+    day_end = datetime.combine(day, datetime.max.time())
+    hits: List[int] = []
+    for row in db.query(LiveSession).all():
+        begin = row.started_at or row.created_at
+        end = row.stopped_at
+        if end is None and row.status != "running":
+            end = row.updated_at
+        if begin is not None and begin > day_end:
+            continue
+        if end is not None and end < day_start:
+            continue
+        hits.append(row.id)
+    return sorted(hits, reverse=True)
+
+
+def _minute_pool_session_order(db: Session, day: Optional[date],
+                               today: date) -> List[tuple]:
+    """默认池的会话优先级：``[(session_id, label)]``。
+
+    - 目标日 = 今天：运行中会话优先（正在用的就是它）；
+    - 目标日 < 今天：**当日会话优先**。补历史日要补「当时在用的池」，否则会补成
+      最新会话的池（例如补 12-11，却补了今天中证500 的两个组合），真正有缺口的
+      票一条都没补到，而接口照样返回成功；
+    - 都没命中才退「最近会话」，label=``latest``，调用方据此给出显式提示。
+    """
+    running = sorted(ENGINES)
+    day_ids: List[int] = []
+    if day is not None:
+        day_ids = [sid for sid in _sessions_active_on(db, day) if sid not in running]
+    if day is not None and day >= today:
+        ordered = [(sid, "running") for sid in running]
+        ordered += [(sid, "day") for sid in day_ids]
+    else:
+        ordered = [(sid, "day") for sid in day_ids]
+        ordered += [(sid, "running") for sid in running]
+    if not ordered:
+        latest = db.query(LiveSession).order_by(LiveSession.id.desc()).first()
+        if latest is not None:
+            ordered = [(latest.id, "latest")]
+    return ordered
+
+
+def _resolve_minute_backfill_codes(db: Session, payload: dict,
+                                   day: Optional[date] = None,
+                                   today: Optional[date] = None):
+    """解析补数标的：codes > portfolio_ids > 当日/运行中会话组合 > 最近会话组合。
+
+    默认池与下载器同源（会话绑定组合的股票池，见 ``resolve_stock_codes``），
+    避免「补数用的池」和「平时下载的池」不是一套。返回 ``(codes, source, meta)``，
+    ``meta`` 里带命中的会话 id/名称与 ``fallback`` 标记（供接口/页面披露）。
+    """
+    raw_codes = payload.get("codes")
+    if isinstance(raw_codes, str):
+        raw_codes = [raw_codes]
+    if raw_codes:
+        return _dedupe_codes(raw_codes), "codes", {"fallback": False}
+
+    ids = payload.get("portfolio_ids")
+    if isinstance(ids, (int, str)):
+        ids = [ids]
+    if ids:
+        resolved: List[str] = []
+        for pid in ids:
+            try:
+                resolved.extend(resolve_stock_codes(db, int(pid)))
+            except (TypeError, ValueError):
+                continue
+        return _dedupe_codes(resolved), "portfolio_ids", {"fallback": False}
+
+    for sid, label in _minute_pool_session_order(db, day, today or date.today()):
+        links = (
+            db.query(LiveSessionPortfolio)
+            .filter(LiveSessionPortfolio.session_id == sid)
+            .all()
+        )
+        resolved = []
+        for link in links:
+            resolved.extend(resolve_stock_codes(db, link.portfolio_strategy_id))
+        codes = _dedupe_codes(resolved)
+        if not codes:
+            continue
+        row = db.query(LiveSession).filter(LiveSession.id == sid).first()
+        return codes, "session_%s:%s" % (label, sid), {
+            "fallback": label == "latest",
+            "session_id": sid,
+            "session_name": getattr(row, "name", None),
+        }
+    return [], "none", {"fallback": True}
+
+
+def backfill_minute_data(db: Session, payload: dict):
+    """按需补数（``POST /api/live/minute/backfill``）：缺日 + 同日缺标签。
+
+    口径（用户已确认）：
+
+    - 池子默认 = 会话绑定的组合股票池（与下载器同源），``portfolio_ids`` /
+      ``codes`` 可覆盖；
+    - 盘中允许回补，但只补「已闭合且早于当前分钟」的标签，绝不碰正在形成的
+      那一分钟；历史日整日可补；
+    - 只在被调用时联网（不做常驻离线采集），走下载器同一套主站池/限频；
+      有实盘下载器在跑时收敛成单连接低速率让行（P2 语义——7709 直连本身不进
+      TQ 通道，``tdx_priority(P2)`` 只对嵌套的 TQ 调用生效）。
+    """
+    try:
+        section = minute_download_section()
+        from core.services.minute_download import build_service, is_enabled
+        from core.tq.gate import P2, is_trading_day, tdx_priority
+    except Exception:  # pragma: no cover - 模块缺失时明确报错
+        logger.exception("分钟补数模块不可用")
+        return False, (500, "分钟补数模块不可用")
+    if not is_enabled(section):
+        return False, (400, "分钟下载已关闭（live.minute_download.enabled=false）")
+
+    now = now_shanghai()
+    raw_day = str(payload.get("date") or "").strip()
+    if raw_day:
+        try:
+            day = date.fromisoformat(raw_day[:10])
+        except ValueError:
+            return False, (400, "date 需要 YYYY-MM-DD 格式")
+    else:
+        day = now.date()
+    if day > now.date():
+        return False, (400, "不能补未来日期")
+    if not is_trading_day(day):
+        return False, (400, "%s 不是交易日，没有分钟数据可补" % day)
+
+    codes, source, pool_meta = _resolve_minute_backfill_codes(
+        db, payload or {}, day, now.date())
+    if not codes:
+        return False, (400, "未解析到标的：请指定 portfolio_ids / codes，"
+                            "或先运行一个实盘会话")
+    pool_size = len(codes)
+    try:
+        limit = int(payload.get("limit") or BACKFILL_DEFAULT_LIMIT)
+    except (TypeError, ValueError):
+        limit = BACKFILL_DEFAULT_LIMIT
+    limit = min(max(limit, 1), BACKFILL_MAX_LIMIT)
+    truncated = len(codes) > limit
+    codes = codes[:limit]
+
+    # 池披露：池来源 + 命中会话 + 是否退回最近会话（退回时补数范围可能不是当日
+    # 那只池，必须在返回里说清楚，否则用户会以为「缺口已修完」）。
+    pool = dict(pool_meta)
+    pool.update({"source": source, "date": day.isoformat(),
+                 "pool_size": pool_size, "used": len(codes)})
+    hint = None
+    if pool_meta.get("fallback"):
+        hint = ("%s 没有匹配到当日会话，已退回最近会话 #%s 的组合池"
+                "（%d 只）；要补当时的池请显式传 portfolio_ids / codes"
+                % (day.isoformat(), pool_meta.get("session_id"), pool_size))
+
+    # 当日只补已经闭合、且早于「当前分钟」的标签（标签=分钟终点）。
+    cutoff = now.replace(second=0, microsecond=0) if day == now.date() else None
+    try:
+        service = build_service(section=section)
+    except Exception:
+        logger.exception("分钟补数服务构建失败")
+        return False, (500, "分钟补数服务构建失败")
+
+    if payload.get("dry_run"):
+        planned = []
+        for code in codes:
+            missing = service.planned_missing_labels(
+                code, day, up_to=cutoff, include_empty_day=True)
+            if missing:
+                planned.append({"code": code, "missing": len(missing),
+                                "labels": missing[:5]})
+        return True, {
+            "dry_run": True,
+            "date": day.isoformat(),
+            "source": source,
+            "pool": pool,
+            "hint": hint,
+            "codes": len(codes),
+            "truncated": truncated,
+            "cutoff": cutoff.strftime("%H:%M") if cutoff else None,
+            "planned_codes": len(planned),
+            "planned": planned[:50],
+        }
+
+    live_busy = any(
+        getattr(item, "running", False)
+        for item in list(MINUTE_DOWNLOADERS.values()))
+    if live_busy:
+        service.throttle_for_live()
+    try:
+        with tdx_priority(P2):
+            result = service.backfill_on_demand(codes, [day], up_to=cutoff)
+    except Exception as exc:  # noqa: BLE001 — 对外返回明确失败原因
+        logger.exception("分钟按需补数失败")
+        return False, (500, "分钟按需补数失败：%s" % exc)
+    result.update({
+        "date": day.isoformat(),
+        "source": source,
+        "pool": pool,
+        "hint": hint,
+        "truncated": truncated,
+        "throttled": bool(live_busy),
+        "cutoff": cutoff.strftime("%H:%M") if cutoff else None,
+    })
+    logger.info(
+        "分钟按需补数完成：date=%s 标的=%d 请求=%d 写入=%d 仍缺=%d"
+        "（池来源 %s，让行=%s）",
+        day, result["codes"], result["requests"], result["bars"],
+        result["still_missing"], source, "yes" if live_busy else "no")
+    return True, result
 
 
 # ---------------------------------------------------------------------------
@@ -1348,7 +1595,18 @@ def _native_minute_status(engine) -> dict:
         health = getattr(dispatcher, "minute_health", None)
         if health is None:
             return {"enabled": False}
-        return health.status()
+        data = dict(health.status())
+        # 本地 .lc1 新鲜度（只 stat）：末级源有没有当日数据取决于外部下载工具，
+        # 平台只能给「文件多久没写入」这个第三方信号（与标签停滞判定互补）。
+        status_fn = getattr(dispatcher, "local_file_status", None)
+        if callable(status_fn):
+            try:
+                local = status_fn()
+            except Exception:  # noqa: BLE001
+                local = None
+            if local is not None:
+                data["local_files"] = local
+        return data
     except Exception:  # noqa: BLE001 — 观测字段异常不影响会话详情
         return {"enabled": False}
 

@@ -31,7 +31,7 @@ from .hosts import HostPool, load_host_pool
 from .protocol import (
     MAX_PAGE, BarRecord, normalize_code, records_to_bars,
 )
-from .store import MinuteStore
+from .store import MinuteStore, normalize_bar_time
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +53,10 @@ DEFAULT_WINDOW_END = "15:05"
 DEFAULT_PRE_OPEN_BACKFILL_START = "09:05"
 #: 每轮最多复测的主站数（避免少数死站拖慢盘中轮次）。
 _PROBE_BATCH_PER_ROUND = 2
+#: 标签级回补时单票最多向前翻页数（800 根/页 ≈ 3.3 个交易日/页）。
+_MAX_REPAIR_PAGES = 8
+#: 缺口/回补事件统一 gate 名（判决库/前端按此聚合「分钟数据」类告警）。
+GATE = "minute_data"
 
 
 class DownloadError(Exception):
@@ -340,6 +344,18 @@ class MinuteDownloadService:
         self._backfill_day: Optional[date] = None
         # 当日 1m 缺根台账是否已扫描（收盘后一次）。
         self._gap_scan_day: Optional[date] = None
+        # 标签级回补（P0-a）：待处理队列 + 台账驱动的计划 + 观测计数。
+        #   ``_pending_repairs`` 由缺根扫描产出（含盘中停会话前补扫的结果）；
+        #   ``_gap_repair_plan`` 由台账里近 lookback 的缺口行生成（票 → 日期）；
+        # 两者都只决定「值得去补」的 (票, 日)，真实缺失标签一律按库内数据重算。
+        self._repair_lock = threading.Lock()
+        self._pending_repairs: Set[Tuple[str, date]] = set()
+        self._gap_repair_plan: Dict[str, List[date]] = {}
+        self._gap_plan_day: Optional[date] = None
+        self._repair_stats: dict = {
+            "attempted": 0, "repaired": 0, "failed": 0,
+            "last_at": None, "last_error": "", "last_labels": 0,
+        }
         # 当日是否已做过「全量站点探活」（每日首个 active 轮一次）。
         self._probe_day: Optional[date] = None
         self._last_round_at: Optional[str] = None
@@ -440,6 +456,17 @@ class MinuteDownloadService:
         thread = self._thread
         if thread is not None:
             thread.join(timeout=max(float(timeout), 0.0))
+        # 停会话前补扫一次缺根台账（P0-a）：会话在收盘前停止时，主循环不会走到
+        # 15:05 的收盘扫描，当日尾部缺口（实测 2026-12-11 停在 14:49）连台账都
+        # 没有 → 事后既不可见也不可回补。强制扫描只落库、不联网。
+        # 只在「真的作为常驻线程跑过（start）时」补扫：缠论扩面等一次性
+        # ``run_once`` + ``stop`` 的用法不产生当日缺口行（否则盘中每次扩面都会
+        # 把「当日未收盘」误记成影响判定的缺口）。
+        if thread is not None:
+            try:
+                self._maybe_scan_label_gaps(self._now(), force=True)
+            except Exception:  # noqa: BLE001 — 停止路径不得因台账失败而抛错
+                logger.warning("停止前缺根台账扫描失败", exc_info=True)
         self._shutdown_pool()
         self._close_clients()
         self._thread = None
@@ -531,6 +558,11 @@ class MinuteDownloadService:
                 "failures": 0, "empty_days": 0, "mode": mode,
             }
             if codes:
+                if mode == "backfill":
+                    # 当日首轮回填：顺带把台账里「有真缺标签」的 (票, 日) 排进
+                    # 计划——整天缺日由 planned_missing_days 负责，同日缺口只能
+                    # 靠标签级回补闭环（12-11 14:50–15:00 那类永不回补的尾部）。
+                    self._load_gap_repair_plan(now)
                 self._apply_adaptive(len(codes))
                 started = time.monotonic()
                 if self._connections() <= 1:
@@ -820,7 +852,7 @@ class MinuteDownloadService:
                ("自动抬一档" if can_raise else "已达上限，仅告警")))
         logger.warning("%s", message)
         self._emit_event({
-            "gate": "minute_download",
+            "gate": GATE,
             "rule": "adaptive_utilization",
             "message": message,
             "reason": reason,
@@ -876,7 +908,7 @@ class MinuteDownloadService:
                self._raise_bonus))
         logger.info("%s", message)
         self._emit_event({
-            "gate": "minute_download",
+            "gate": GATE,
             "rule": "adaptive_relax",
             "message": message,
             "round_seconds": round(elapsed, 3),
@@ -979,8 +1011,12 @@ class MinuteDownloadService:
 
     def _download_code(self, code: str, mode: str = "backfill") -> dict:
         if mode == "intraday" and self.config.intraday_count:
-            return self._download_intraday(code)
+            result = self._download_intraday(code)
+            result["repaired"] = self._repair_for_code(code)
+            return result
         market, code6 = normalize_code(code)
+        # 标签级回补先做（P0-a 闭环）：与缺日回填共用主站池/限频/停止信号。
+        repaired = self._repair_for_code(code6)
         now = self._now()
         today = now.date()
         window_start = today - timedelta(
@@ -992,7 +1028,8 @@ class MinuteDownloadService:
             # 昨日及回看区间已齐全：不请求、不写库（2026-11-26）。
             # 旧实现即使无缺口也会取整页并 upsert 一遍已存在行（20 万行/轮），
             # 盘前回填窗口引入后属于纯浪费；覆盖台账本就无缺口，跳过不影响语义。
-            return {"bars": 0, "requests": 0, "empty_days": 0}
+            return {"bars": 0, "requests": 0, "empty_days": 0,
+                    "repaired": repaired}
         pages = self._pages_needed(missing)
 
         written = 0
@@ -1028,7 +1065,8 @@ class MinuteDownloadService:
             covered = self._coverable_days(fetched_days, today, now)
             self._record_coverage(code6, covered)
             empty = self._record_empty(code6, missing, covered, reached_end)
-        return {"bars": written, "requests": requests, "empty_days": empty}
+        return {"bars": written, "requests": requests, "empty_days": empty,
+                "repaired": repaired}
 
     def _download_intraday(self, code: str) -> dict:
         """盘中轻量轮：单请求取最新 ``intraday_count`` 根，不查缺日台账。
@@ -1103,15 +1141,19 @@ class MinuteDownloadService:
     # 缺根台账（收盘后一次：源级可解释缺口）
     # ------------------------------------------------------------------
 
-    def _maybe_scan_label_gaps(self, now: datetime) -> None:
-        """收盘后把当日 1m 标签缺口写入台账（每交易日一次，只观测）。
+    def _maybe_scan_label_gaps(self, now: datetime, force: bool = False) -> None:
+        """把当日 1m 标签缺口写入台账（每交易日一次，只观测）。
 
         台账行按「源 + 交易日 + 代码」唯一：``missing`` 是确实缺席的有效标签，
         ``known_lunch_mapping`` 表示缺失的 11:30 由 13:00 跨午休承载（不算真缺），
         ``affects_judgment`` 表示该票当日判定次数与「240 根」不一致（回放按此对齐）。
         干净日不落行（避免每天 251 行噪声）；扫描失败不置标记，下一轮重试。
+
+        ``force=True``（停止会话前）跳过「收盘后 15:05」的时间门，但保留
+        「每交易日只扫一次」的幂等：会话在收盘前停止时，末尾那段缺口必须留档，
+        否则永远不会被回补计划看到（2026-12-11 14:50–15:00 事故）。
         """
-        if now.time() < _GAP_SCAN_TIME:
+        if not force and now.time() < _GAP_SCAN_TIME:
             return
         today = now.date()
         if self._gap_scan_day == today or not self._is_trading_day(today):
@@ -1127,6 +1169,8 @@ class MinuteDownloadService:
             logger.warning("分钟缺根台账扫描失败（下一轮重试）", exc_info=True)
             return
         self._gap_scan_day = today
+        # 扫出的真缺直接进下一轮回补队列（会话仍在线时可当场闭环）。
+        self._queue_label_repairs(flagged, today)
         summary = (
             "分钟缺根台账：%s 扫描 %d 只，落行 %d，影响判定 %d"
             % (today, len(codes), len(rows), len(flagged)))
@@ -1135,7 +1179,7 @@ class MinuteDownloadService:
                 {"code": r["code"], "missing": r["missing"],
                  "lunch": r["known_lunch_mapping"]} for r in flagged[:5]])
             self._emit_event({
-                "gate": "minute_download",
+                "gate": GATE,
                 "rule": "label_gap_ledger",
                 "message": summary,
                 "trade_date": today.isoformat(),
@@ -1180,6 +1224,327 @@ class MinuteDownloadService:
             audit["period"] = PERIOD
             rows.append(audit)
         return rows, [r for r in rows if r["affects_judgment"]]
+
+    # ------------------------------------------------------------------
+    # 标签级回补（缺口闭环：按缺标签拉取 + 只写缺失行 + 台账同步）
+    # ------------------------------------------------------------------
+
+    def planned_missing_labels(self, code: str, day: date, *,
+                               up_to: Optional[datetime] = None,
+                               include_empty_day: bool = False) -> List[str]:
+        """该票该日缺失的 1m 标签（``HH:MM`` 升序）。
+
+        口径与审计一致：先按源约定折叠 13:00（有 11:30 孪生则丢，只有 13:00
+        则改标 11:30 保留），再与「240 个标准标签」求差；跨午休映射承载的
+        11:30 属「源级可解释缺口」，不算真缺、不参与回补。
+
+        - ``include_empty_day=False``：库内该日无数据 → 返回空（整天缺失交给
+          ``planned_missing_days`` 的整日回填，不在这里逐标签拉）；
+        - ``up_to``：只保留严格早于该时刻的标签（盘中只补已闭合分钟）。
+        """
+        try:
+            _market, code6 = normalize_code(code)
+        except ValueError:
+            return []
+        try:
+            bars = self.store.bars_between(
+                code6, PERIOD, day.isoformat(), day.isoformat())
+        except Exception:  # noqa: BLE001 — 单票读失败按无缺口处理
+            logger.warning("缺标签计划读取失败 code=%s day=%s", code6, day,
+                           exc_info=True)
+            return []
+        if not bars and not include_empty_day:
+            return []
+        folded, info = fold_lunch_labels(bars)
+        audit = audit_day(SOURCE, day, folded, fold_info=info)
+        missing = list(audit.get("unexplained") or [])
+        if up_to is not None:
+            missing = [m for m in missing if _hhmm_dt(day, m) < up_to]
+        return missing
+
+    def _queue_label_repairs(self, flagged: Sequence[dict], day: date) -> None:
+        """把扫描出的「影响判定」缺口排进下一轮回补队列。"""
+        if not flagged:
+            return
+        with self._repair_lock:
+            for row in flagged:
+                code = str(row.get("code") or "")[:6]
+                if code:
+                    self._pending_repairs.add((code, day))
+
+    def _load_gap_repair_plan(self, now: datetime) -> None:
+        """按缺口台账生成「票 → 待补日期」计划（每个交易日一次）。
+
+        台账只用来决定「值得去补」的 (票, 日)；真实缺失标签一律按库内数据
+        重算（``planned_missing_labels``），避免台账与库内数据分叉时误补。
+        """
+        today = now.date()
+        if self._gap_plan_day == today:
+            return
+        start = today - timedelta(
+            days=max(self.config.lookback_trading_days, 1) * 2)
+        try:
+            rows = self.store.label_gaps(
+                since=start.isoformat(), until=today.isoformat(),
+                source=SOURCE, period=PERIOD)
+        except Exception:  # noqa: BLE001 — 台账读失败只跳过本轮计划
+            logger.warning("缺口台账读取失败，本轮不做标签回补", exc_info=True)
+            self._gap_plan_day = today
+            self._gap_repair_plan = {}
+            return
+        plan: Dict[str, List[date]] = {}
+        for row in rows:
+            if not row.get("missing"):
+                continue
+            try:
+                day = date.fromisoformat(str(row.get("trade_date"))[:10])
+            except ValueError:
+                continue
+            if day < start:
+                continue
+            plan.setdefault(str(row.get("code") or "")[:6], []).append(day)
+        self._gap_repair_plan = plan
+        self._gap_plan_day = today
+        if plan:
+            logger.info(
+                "分钟标签回补计划：%d 只票有历史缺口（回看 %d 交易日），"
+                "本轮按票补标签", len(plan), self.config.lookback_trading_days)
+
+    def _repair_for_code(self, code: str) -> int:
+        """处理该票的待补 (票, 日)：返回本次实际写入的标签行数。
+
+        待补来源只有两处：台账计划（近 lookback 内「有真缺标签」的票日）与缺口
+        扫描产出的待处理队列（含停会话前补扫）。**不主动扫「今天是否缺早段」**：
+        盘中缺口由运行中的下载器逐分钟写、停会话后的缺口进台账，
+        由「按需补数」接口显式触发，避免每次开会话都额外发一轮请求。
+        """
+        try:
+            _market, code6 = normalize_code(code)
+        except ValueError:
+            return 0
+        now = self._now()
+        today = now.date()
+        from_plan: Set[date] = set()
+        with self._repair_lock:
+            for day in self._gap_repair_plan.get(code6) or []:
+                from_plan.add(day)
+            for item in [p for p in self._pending_repairs if p[0] == code6]:
+                from_plan.add(item[1])
+                self._pending_repairs.discard(item)
+        if not from_plan:
+            return 0
+        cutoff_today = _minute_floor(now)
+        repaired = 0
+        for day in sorted(from_plan):
+            if day > today:
+                continue
+            up_to = cutoff_today if day == today else None
+            try:
+                result = self._backfill_day_labels(
+                    code6, day, up_to=up_to, sync_ledger=True)
+            except DownloadCancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001 — 单票补标签失败不拖垮整轮
+                self._note_repair_failure(code6, day, exc)
+                continue
+            repaired += int(result.get("repaired") or 0)
+        return repaired
+
+    def _backfill_day_labels(self, code6: str, day: date, *,
+                             up_to: Optional[datetime] = None,
+                             sync_ledger: bool = True,
+                             record_gaps: Optional[bool] = None) -> dict:
+        """回补某票某日缺失的 1m 标签（整页按天拉取，只写缺失标签）。
+
+        幂等：存储按 ``(code, period, bar_time)`` 覆盖，重复执行不会产生重复行；
+        拉不到该日数据（停牌/未上市/超出主站保留窗口）时不动库、不改台账。
+
+        ``record_gaps``：是否把审计结果写进 ``minute_label_gaps``。``None`` 按
+        自动口径判定——历史日或收盘后（>=15:00）才写；盘中（当日未收盘）只补
+        数据、不落缺口台账，否则「14:15 补完、15:00 之后那半小时」会被当成
+        真缺口永久留在台账里。
+        """
+        if record_gaps is None:
+            now = self._now()
+            record_gaps = day < now.date() or now.time() >= _CLOSE_TIME
+        sync_ledger = bool(sync_ledger and record_gaps)
+        missing = self.planned_missing_labels(
+            code6, day, up_to=up_to, include_empty_day=True)
+        if not missing:
+            if sync_ledger:
+                self._refresh_gap_row(code6, day)
+            return {"repaired": 0, "requests": 0, "missing": [],
+                    "found": True}
+        market, _code = normalize_code(code6)
+        records, requests = self._fetch_day_records(market, code6, day)
+        if not records:
+            if sync_ledger:
+                self._refresh_gap_row(code6, day)
+            self._note_repair_failure(code6, day, "day_not_found")
+            return {"repaired": 0, "requests": requests, "missing": missing,
+                    "found": False}
+        prefix = day.isoformat()
+        wanted = {"%s %s" % (prefix, hhmm) for hhmm in missing}
+        bars = [bar for bar in records_to_bars(records)
+                if normalize_bar_time(bar) in wanted]
+        written = self.store.upsert_bars(code6, PERIOD, bars) if bars else 0
+        with self._stats_lock:
+            self._stats["bars_written"] += written
+        with self._repair_lock:
+            self._repair_stats["attempted"] += len(missing)
+            self._repair_stats["repaired"] += written
+            self._repair_stats["last_labels"] = len(missing)
+            self._repair_stats["last_at"] = self._now().strftime(
+                "%Y-%m-%d %H:%M:%S")
+            self._repair_stats["last_error"] = ""
+        if sync_ledger:
+            self._refresh_gap_row(code6, day, repaired=missing)
+        if written:
+            logger.info(
+                "分钟标签已回补：code=%s day=%s 缺失 %d 根，写入 %d 根",
+                code6, day, len(missing), written)
+        return {"repaired": written, "requests": requests, "missing": missing,
+                "found": True}
+
+    def _fetch_day_records(self, market: int, code6: str, day: date
+                           ) -> Tuple[List[BarRecord], int]:
+        """从最新一页起向前翻页，直到页内最早日 <= ``day``（最多 N 页）。"""
+        collected: List[BarRecord] = []
+        requests = 0
+        offset = 0
+        page_size = self.config.page_size
+        for _ in range(max(1, _MAX_REPAIR_PAGES)):
+            if self._stop.is_set():
+                raise DownloadCancelled()
+            page = self._query(market, code6, offset, page_size)
+            requests += 1
+            if not page:
+                break
+            collected.extend(rec for rec in page if rec.day == day)
+            if min(rec.day for rec in page) <= day:
+                break
+            if len(page) < page_size:
+                break
+            offset += page_size
+        return collected, requests
+
+    def _refresh_gap_row(self, code6: str, day: date, *,
+                         repaired: Optional[Sequence[str]] = None) -> None:
+        """回补后重审计并同步台账：仍缺 → 更新 + 记 repaired_at；已齐 → 删行。"""
+        now = self._now()
+        try:
+            rows, _flagged = self.scan_label_gaps(day, [code6])
+            if rows:
+                self.store.upsert_label_gaps(rows)
+                for row in rows:
+                    self.store.mark_label_gap_repaired(
+                        day.isoformat(), code6,
+                        source=str(row.get("source") or SOURCE),
+                        period=PERIOD,
+                        labels=list(repaired or row.get("unexplained") or []),
+                        at=now.strftime("%Y-%m-%d %H:%M:%S"))
+                return
+            bars = self.store.bars_between(
+                code6, PERIOD, day.isoformat(), day.isoformat())
+            if not bars:
+                # 上游该日确实没有数据（停牌/未上市）：保留台账行，不登记覆盖。
+                return
+            self.store.delete_label_gaps(
+                day.isoformat(), code=code6, source=SOURCE, period=PERIOD)
+            if day < now.date() or now.time() >= _CLOSE_TIME:
+                self._record_coverage(code6, [day])
+        except Exception:  # noqa: BLE001 — 台账同步失败不影响已写入的数据
+            self._note_repair_failure(code6, day, "ledger_sync_failed")
+
+    def _note_repair_failure(self, code6: str, day: date, exc) -> None:
+        text = exc if isinstance(exc, str) else "%s: %s" % (
+            type(exc).__name__, exc)
+        with self._repair_lock:
+            self._repair_stats["failed"] += 1
+            self._repair_stats["last_error"] = "%s %s %s" % (code6, day, text)
+        logger.warning("分钟标签回补失败 code=%s day=%s：%s", code6, day, text)
+
+    # ------------------------------------------------------------------
+    # 按需补数（手动触发；不启动线程、不用轮次锁）
+    # ------------------------------------------------------------------
+
+    def throttle_for_live(self, connections: int = 1, rps: float = 2.0) -> None:
+        """给实盘让路：收敛成低连接/低速率（手动补数 = P2 语义）。
+
+        7709 直连不走 TQ 通道，``tdx_priority(P2)`` 对真实请求没有闸门作用；
+        真正「让行实盘 P0」的手段是把自己的连接数与速率压下来。
+        """
+        self.config.adaptive_enabled = False
+        self.config.connections = max(int(connections), 1)
+        self.config.max_req_per_second = max(float(rps), 0.0)
+        self._apply_adaptive(0)
+
+    def backfill_on_demand(self, codes: Sequence[str], days: Sequence[date], *,
+                           up_to: Optional[datetime] = None,
+                           record_gaps: Optional[bool] = None) -> dict:
+        """按需补数：补指定标的在指定交易日的缺日与同日缺标签。
+
+        - 历史日整日可补；当日只补「已闭合且早于 ``up_to``（默认当前整分钟）」
+          的标签，绝不动正在形成的分钟；
+        - 整天缺失（含库内完全没有该日）也走同一路径：缺标签集合 = 该日全部
+          标准标签，拉回后只写缺失行；
+        - 幂等、可重复执行；单票失败只计数，不影响其他标的；
+        - ``record_gaps`` 语义同 :meth:`_backfill_day_labels`（``None`` = 自动：
+          历史日/收盘后才写缺口台账，盘中不写以免把未收盘当成缺口）。
+        """
+        now = self._now()
+        cutoff = _minute_floor(now) if up_to is None else up_to
+        target_days = sorted({d for d in days if d <= now.date()})
+        result = {
+            "codes": 0, "days": [d.isoformat() for d in target_days],
+            "requests": 0, "bars": 0, "repaired": 0, "still_missing": 0,
+            "failures": 0, "results": [],
+        }
+        seen: Set[str] = set()
+        for raw in codes or []:
+            try:
+                _market, code6 = normalize_code(raw)
+            except ValueError:
+                continue
+            if code6 in seen:
+                continue
+            seen.add(code6)
+            result["codes"] += 1
+            item = {"code": code6, "days": [], "repaired": 0,
+                    "still_missing": 0}
+            for day in target_days:
+                day_cutoff = cutoff if day == now.date() else None
+                if day_cutoff is not None and day_cutoff <= datetime.combine(
+                        day, dt_time(9, 31)):
+                    continue  # 当日还没有任何已闭合标签
+                try:
+                    outcome = self._backfill_day_labels(
+                        code6, day, up_to=day_cutoff, sync_ledger=True,
+                        record_gaps=record_gaps)
+                except DownloadCancelled:
+                    raise
+                except Exception as exc:  # noqa: BLE001 — 单票失败不影响其他票
+                    result["failures"] += 1
+                    self._note_repair_failure(code6, day, exc)
+                    continue
+                result["requests"] += int(outcome.get("requests") or 0)
+                result["bars"] += int(outcome.get("bars") or 0)
+                result["repaired"] += int(outcome.get("repaired") or 0)
+                item["repaired"] += int(outcome.get("repaired") or 0)
+                left = self.planned_missing_labels(
+                    code6, day, up_to=day_cutoff, include_empty_day=True)
+                item["still_missing"] += len(left)
+                result["still_missing"] += len(left)
+                if outcome.get("missing"):
+                    item["days"].append({
+                        "trade_date": day.isoformat(),
+                        "missing_before": len(outcome.get("missing") or []),
+                        "missing_after": len(left),
+                        "found": bool(outcome.get("found")),
+                    })
+            if item["days"] or item["repaired"]:
+                result["results"].append(item)
+        return result
 
     # ------------------------------------------------------------------
     # 网络
@@ -1251,7 +1616,7 @@ class MinuteDownloadService:
                 logger.warning(
                     "主站已恢复并回池：%s:%d（探活 %.0fms）", host, port, latency)
                 self._emit_event({
-                    "gate": "minute_download",
+                    "gate": GATE,
                     "rule": "host_recovered",
                     "message": "分钟下载主站恢复并回池：%s:%d" % (host, port),
                     "host": "%s:%d" % (host, port),
@@ -1318,6 +1683,10 @@ class MinuteDownloadService:
             last_error = self._last_error
         with self._util_lock:
             util = dict(self._util)
+        with self._repair_lock:
+            repairs = dict(self._repair_stats)
+            pending = len(self._pending_repairs)
+            plan_days = sum(len(v) for v in self._gap_repair_plan.values())
         alive = self.running
         now = self._now()
         last_round_age = self._seconds_since_last_round(now)
@@ -1367,6 +1736,13 @@ class MinuteDownloadService:
             "failed_requests": stats["failed_requests"],
             "bars_written": stats["bars_written"],
             "last_error": last_error,
+            "label_repairs": {
+                **repairs,
+                "pending": pending,
+                "planned": plan_days,
+                "gap_scan_day": (self._gap_scan_day.isoformat()
+                                 if self._gap_scan_day else None),
+            },
             "hosts": self.host_pool.snapshot(),
             "hosts_summary": self.host_pool.summary(),
             # 交易时段门控：state 为 active/pre_open_backfill 之外时本轮不请求、不写库。
@@ -1444,12 +1820,25 @@ def _parse_hhmm(value, default: dt_time) -> dt_time:
     return default
 
 
+def _hhmm_dt(day: date, hhmm: str) -> datetime:
+    """``(day, "HH:MM")`` → datetime；非法值返回 ``datetime.min``（排序靠前）。"""
+    try:
+        hh, mm = str(hhmm).split(":")[:2]
+        return datetime.combine(day, dt_time(int(hh), int(mm)))
+    except (TypeError, ValueError):
+        return datetime.min
+
+
+def _minute_floor(now: datetime) -> datetime:
+    """当前分钟桶起点（标签严格早于它才算「已闭合且早于当前分钟」）。"""
+    return now.replace(second=0, microsecond=0)
+
+
 def _int(value, default: int) -> int:
     try:
         return int(value)
     except (TypeError, ValueError):
         return default
-
 
 def _float(value, default: float) -> float:
     try:

@@ -13,16 +13,21 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sqlite3
 import threading
+import time
 from datetime import date, datetime, timedelta
 from datetime import time as dt_time
 from pathlib import Path
-from typing import Iterable, List, Optional
+from typing import Dict, Iterable, List, Optional, Sequence
+
+logger = logging.getLogger(__name__)
 
 STORE_FILE_NAME = "minute_store.sqlite3"
-SCHEMA_VERSION = "2"
+#: 3 = 增加 ``minute_day_stats``（按票×日计数，供 /health 低成本读「今天几行」）。
+SCHEMA_VERSION = "3"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS minute_bars (
@@ -56,6 +61,16 @@ CREATE TABLE IF NOT EXISTS minute_label_gaps (
     updated_at         TEXT NOT NULL,
     PRIMARY KEY (source, trade_date, code, period)
 ) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS minute_day_stats (
+    code       TEXT NOT NULL,
+    period     TEXT NOT NULL,
+    trade_date TEXT NOT NULL,
+    bars       INTEGER NOT NULL,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (code, period, trade_date)
+) WITHOUT ROWID;
+CREATE INDEX IF NOT EXISTS idx_minute_day_stats_day
+    ON minute_day_stats(trade_date);
 """
 
 _LOCK = threading.Lock()
@@ -143,10 +158,80 @@ class MinuteStore:
                     "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
                     (SCHEMA_VERSION,),
                 )
+                self._bootstrap_day_stats(conn)
                 conn.commit()
             finally:
                 conn.close()
         self._schema_ready = True
+
+    def _bootstrap_day_stats(self, conn: sqlite3.Connection) -> None:
+        """一次性把历史数据聚合成「票×日」计数（升级后只做一次）。
+
+        ``minute_bars`` 有 700 万行量级，按 ``bar_time`` 过滤属全索引扫描，
+        不能让高频读路径（/health）承担；因此把日粒度计数物化到
+        ``minute_day_stats``，写入时增量维护。聚合本身按主键顺序流式分组，
+        不建临时 B 树，实测数秒级，仅在表为空且库内已有数据时执行。
+        """
+        try:
+            if conn.execute(
+                    "SELECT 1 FROM minute_day_stats LIMIT 1").fetchone():
+                return
+            if conn.execute(
+                    "SELECT 1 FROM minute_meta WHERE k='day_stats_bootstrapped'"
+            ).fetchone():
+                return
+            if not conn.execute("SELECT 1 FROM minute_bars LIMIT 1").fetchone():
+                return
+            started = time.monotonic()
+            now = _now_iso()
+            conn.execute(
+                "INSERT OR REPLACE INTO minute_day_stats"
+                "(code, period, trade_date, bars, updated_at) "
+                "SELECT code, period, substr(bar_time, 1, 10), COUNT(*), ? "
+                "FROM minute_bars GROUP BY code, period, substr(bar_time, 1, 10)",
+                (now,),
+            )
+            conn.execute(
+                "INSERT INTO minute_meta(k, v) "
+                "VALUES('day_stats_bootstrapped', ?) "
+                "ON CONFLICT(k) DO UPDATE SET v=excluded.v", (now,))
+            logger.info("分钟库日统计已建立（用时 %.1fs）",
+                        time.monotonic() - started)
+        except Exception:  # noqa: BLE001 — 统计失败不影响读写主链路
+            logger.warning("分钟库日统计初始化失败（下次再试）", exc_info=True)
+
+    @staticmethod
+    def _table_exists(conn: sqlite3.Connection, name: str) -> bool:
+        """表是否存在（读路径不做 ensure_schema，避免每次读都写库）。"""
+        row = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?",
+            (name,)).fetchone()
+        return row is not None
+
+    def _refresh_day_stats(self, conn: sqlite3.Connection, code: str,
+                           period: str, days: Sequence[str],
+                           now: str) -> None:
+        """按票×日重算行数（写入路径，走 ``(code, period, bar_time)`` 索引）。"""
+        for day in days:
+            try:
+                nxt = (date.fromisoformat(day) + timedelta(days=1)).isoformat()
+            except ValueError:
+                continue
+            try:
+                row = conn.execute(
+                    "SELECT COUNT(1) FROM minute_bars WHERE code=? AND period=? "
+                    "AND bar_time>=? AND bar_time<?",
+                    (code, period, day + " 00:00", nxt + " 00:00"),
+                ).fetchone()
+            except sqlite3.Error:
+                continue
+            conn.execute(
+                "INSERT INTO minute_day_stats(code, period, trade_date, bars, "
+                "updated_at) VALUES(?,?,?,?,?) "
+                "ON CONFLICT(code, period, trade_date) DO UPDATE SET "
+                "bars=excluded.bars, updated_at=excluded.updated_at",
+                (code, period, day, int(row[0] if row else 0), now),
+            )
 
     # ------------------------------------------------------------------
     # 写
@@ -194,6 +279,9 @@ class MinuteStore:
                     "updated_at=excluded.updated_at",
                     rows,
                 )
+                self._refresh_day_stats(
+                    conn, code6, period, sorted({row[2][:10] for row in rows}),
+                    now)
                 conn.commit()
             except Exception:
                 conn.rollback()
@@ -381,16 +469,27 @@ class MinuteStore:
 
     def label_gaps(self, trade_date: Optional[str] = None,
                    source: Optional[str] = None, code: Optional[str] = None,
-                   period: Optional[str] = None) -> List[dict]:
-        """读缺口台账（可按交易日/源/代码过滤，按日期与代码升序）。"""
+                   period: Optional[str] = None,
+                   since: Optional[str] = None,
+                   until: Optional[str] = None) -> List[dict]:
+        """读缺口台账（可按交易日/源/代码/区间过滤，按日期与代码升序）。
+
+        读路径不做 ``ensure_schema``：/health 与会话详情会高频读，建表/写 meta
+        属于写操作，只在写入时做。
+        """
         if not self.path.exists():
             return []
-        self.ensure_schema()
         clauses = []
         params: List[object] = []
         if trade_date:
             clauses.append("trade_date=?")
             params.append(str(trade_date)[:10])
+        if since:
+            clauses.append("trade_date>=?")
+            params.append(str(since)[:10])
+        if until:
+            clauses.append("trade_date<=?")
+            params.append(str(until)[:10])
         if source:
             clauses.append("source=?")
             params.append(str(source))
@@ -403,6 +502,8 @@ class MinuteStore:
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
         conn = self._connect()
         try:
+            if not self._table_exists(conn, "minute_label_gaps"):
+                return []
             rows = conn.execute(
                 "SELECT source, trade_date, code, period, missing_labels,"
                 " expected_total, actual_total, morning_count,"
@@ -450,6 +551,161 @@ class MinuteStore:
             "affects_judgment": sum(1 for r in rows if r["affects_judgment"]),
             "judgment_delta": sum(
                 int(r["actual_total"]) - int(r["expected_total"]) for r in rows),
+        }
+
+    def delete_label_gaps(self, trade_date: str, *, code: Optional[str] = None,
+                          source: Optional[str] = None,
+                          period: Optional[str] = None) -> int:
+        """删除已修好的缺口行（回补闭环：干净日不留噪声行）。"""
+        if not self.path.exists():
+            return 0
+        clauses = ["trade_date=?"]
+        params: List[object] = [str(trade_date)[:10]]
+        if code:
+            clauses.append("code=?")
+            params.append(str(code)[:6])
+        if source:
+            clauses.append("source=?")
+            params.append(str(source))
+        if period:
+            clauses.append("period=?")
+            params.append(str(period))
+        conn = self._connect()
+        try:
+            if not self._table_exists(conn, "minute_label_gaps"):
+                return 0
+            cur = conn.execute(
+                "DELETE FROM minute_label_gaps WHERE " + " AND ".join(clauses),
+                params)
+            conn.commit()
+            return int(cur.rowcount or 0)
+        except sqlite3.Error:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def mark_label_gap_repaired(self, trade_date: str, code: str, *,
+                                source: Optional[str] = None,
+                                period: Optional[str] = None,
+                                labels: Optional[Sequence[str]] = None,
+                                at: Optional[str] = None) -> bool:
+        """在缺口行的 ``detail`` 里记 ``repaired_at`` / ``repaired_labels``。
+
+        不新增列、不做迁移：detail 本来就是 JSON 扩展位（设计如此）。
+        """
+        if not self.path.exists():
+            return False
+        clauses = ["trade_date=?", "code=?"]
+        params: List[object] = [str(trade_date)[:10], str(code)[:6]]
+        if source:
+            clauses.append("source=?")
+            params.append(str(source))
+        if period:
+            clauses.append("period=?")
+            params.append(str(period))
+        conn = self._connect()
+        try:
+            if not self._table_exists(conn, "minute_label_gaps"):
+                return False
+            row = conn.execute(
+                "SELECT detail FROM minute_label_gaps WHERE "
+                + " AND ".join(clauses), params).fetchone()
+            if row is None:
+                return False
+            try:
+                detail = json.loads(row["detail"] or "{}")
+            except ValueError:
+                detail = {}
+            if not isinstance(detail, dict):
+                detail = {}
+            detail["repaired_at"] = at or _now_iso()
+            detail["repaired_labels"] = list(labels or [])
+            conn.execute(
+                "UPDATE minute_label_gaps SET detail=?, updated_at=? WHERE "
+                + " AND ".join(clauses),
+                [json.dumps(detail, ensure_ascii=False), _now_iso()] + params)
+            conn.commit()
+            return True
+        except sqlite3.Error:
+            conn.rollback()
+            raise
+        finally:
+            conn.close()
+
+    def latest_gap_day(self, source: Optional[str] = None) -> Optional[str]:
+        """缺口台账里最近一个交易日（无行 → None）。"""
+        if not self.path.exists():
+            return None
+        conn = self._connect()
+        try:
+            if not self._table_exists(conn, "minute_label_gaps"):
+                return None
+            if source:
+                row = conn.execute(
+                    "SELECT MAX(trade_date) FROM minute_label_gaps WHERE source=?",
+                    (str(source),)).fetchone()
+            else:
+                row = conn.execute(
+                    "SELECT MAX(trade_date) FROM minute_label_gaps").fetchone()
+            return str(row[0]) if row and row[0] else None
+        finally:
+            conn.close()
+
+    # ------------------------------------------------------------------
+    # 日统计（票×日行数，供 /health 低成本读「今天几行」）
+    # ------------------------------------------------------------------
+
+    def day_stats(self, trade_date: Optional[str] = None) -> dict:
+        """某日汇总：``bars`` 行数 / ``codes`` 票数 / ``updated_at``。
+
+        走物化表（``minute_day_stats``），不扫 ``minute_bars``：
+        ``bar_time`` 不是主键首列，按日过滤等于全表扫描（700 万行）。
+        """
+        day = str(trade_date or "")[:10] or datetime.now().strftime("%Y-%m-%d")
+        empty = {"trade_date": day, "bars": 0, "codes": 0, "updated_at": None}
+        if not self.path.exists():
+            return empty
+        conn = self._connect()
+        try:
+            if not self._table_exists(conn, "minute_day_stats"):
+                return empty
+            row = conn.execute(
+                "SELECT COALESCE(SUM(bars), 0), COUNT(1), MAX(updated_at) "
+                "FROM minute_day_stats WHERE trade_date=?", (day,)).fetchone()
+        finally:
+            conn.close()
+        if row is None:
+            return empty
+        return {
+            "trade_date": day,
+            "bars": int(row[0] or 0),
+            "codes": int(row[1] or 0),
+            "updated_at": row[2],
+        }
+
+    def latest_stats_day(self) -> Optional[Dict[str, object]]:
+        """最近一个「有日统计」的交易日（库内最新数据日的低成本代理）。"""
+        if not self.path.exists():
+            return None
+        conn = self._connect()
+        try:
+            if not self._table_exists(conn, "minute_day_stats"):
+                return None
+            row = conn.execute(
+                "SELECT trade_date, COALESCE(SUM(bars), 0), COUNT(1), "
+                "MAX(updated_at) FROM minute_day_stats "
+                "GROUP BY trade_date ORDER BY trade_date DESC LIMIT 1",
+            ).fetchone()
+        finally:
+            conn.close()
+        if row is None or not row[0]:
+            return None
+        return {
+            "trade_date": str(row[0]),
+            "bars": int(row[1] or 0),
+            "codes": int(row[2] or 0),
+            "updated_at": row[3],
         }
 
     def aggregate_5m(self, code: str, start: str, end: str,

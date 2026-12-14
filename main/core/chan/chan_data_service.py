@@ -31,6 +31,7 @@ carry-forward 行照实落缓存（与既有 vendored 缓存约定一致，2026-
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import subprocess
@@ -47,6 +48,8 @@ from core.tq.utils import TDXConnectionError
 from .adapter import vendor_path
 from .chan_engine_runner import run_intraday
 from .chan_codes import norm_code
+
+logger = logging.getLogger("core.chan.data")
 
 
 def _cache_dir() -> Path:
@@ -342,6 +345,61 @@ def _merge_min30_from_minutes(code: str, market: str, today: str,
             "placeholder_dropped": len(ph_days)}
 
 
+def _label_backfill_allowed(day_dt: date, now: datetime) -> bool:
+    """该日是否值得做「标签级 1m 回补」。
+
+    历史日恒可补；当日只在**交易日 09:31 之后**（已有闭合标签）才做，非交易日
+    直接跳过——否则周末/节假日会对着「当天」把 240 个标签全当缺口去拉，纯空转。
+    """
+    if day_dt < now.date():
+        return True
+    if day_dt > now.date():
+        return False
+    if now.weekday() >= 5:
+        return False
+    if (now.hour, now.minute) < (9, 31):
+        return False
+    try:
+        from core.tq.gate import is_trading_day
+
+        return bool(is_trading_day(day_dt))
+    except Exception:  # noqa: BLE001 — 日历不可用按工作日放行
+        return True
+
+
+def _label_backfill(service, codes: List[str], day: str) -> Dict[str, Any]:
+    """标签级回补 + 缺口台账同步（收盘后/历史日才写台账）。
+
+    ``run_once`` 只负责「拉最新一页」，它不会把缠论视角的缺口写进
+    ``minute_label_gaps``（下载器只在自身常驻线程的收盘清扫里做）。这里显式
+    调 ``backfill_on_demand``：只补已闭合且缺失的标签，并把审计结果同步进缺口
+    台账（``record_gaps=None`` → 盘中不写、收盘后/历史日才写），让缠论的 1m
+    缺口第一次进入平台台账。
+    """
+    now = _now_shanghai()
+    try:
+        day_dt = date.fromisoformat(str(day)[:10])
+    except ValueError:
+        return {"ok": False, "reason": "bad_day"}
+    if not _label_backfill_allowed(day_dt, now):
+        return {"ok": False, "reason": "not_trading_day"}
+    backfill = getattr(service, "backfill_on_demand", None)
+    if not callable(backfill):
+        return {"ok": False, "reason": "unsupported"}
+    try:
+        res = backfill(codes, [day_dt]) or {}
+    except Exception as exc:  # noqa: BLE001 — 标签回补失败不影响扩面结果
+        return {"ok": False, "reason": f"标签回补失败: {exc}"}
+    return {
+        "ok": True,
+        "codes": res.get("codes"),
+        "repaired": res.get("repaired"),
+        "still_missing": res.get("still_missing"),
+        "failures": res.get("failures"),
+        "requests": res.get("requests"),
+    }
+
+
 def pull_minutes(codes: Iterable[str], day: Optional[str] = None,
                  section: Optional[dict] = None, cap: int = 600) -> Dict[str, Any]:
     """把指定标的的当日 1 分钟数据拉进平台分钟库（补 30 分钟前的「扩面」一步）。
@@ -354,6 +412,10 @@ def pull_minutes(codes: Iterable[str], day: Optional[str] = None,
     这里复用平台既有的 7709 直连下载器（``minute_download.build_service``），
     以「本次补数清单」作为 codes_provider 跑**一轮**，不做常驻订阅：
     - 交易时段外由下载器自身门控（``run_once`` 返回空轮），不会偷跑联网；
+    - 再调 ``backfill_on_demand`` 做标签级回补并同步 ``minute_label_gaps``
+      （缠论视角的缺口从此进台账；盘后 15:20/20:30 的定时补数在窗口外也能
+      真正取到数，不再只是空轮）；
+    - 超过 ``cap`` 的部分显式记录 ``truncated`` 并告警，不再静默丢弃；
     - 失败只返回原因，不影响既有回退链（缺就还是缺，行为不比现状差）。
     """
     day = str(day or _now_shanghai().strftime("%Y-%m-%d"))[:10]
@@ -363,9 +425,20 @@ def pull_minutes(codes: Iterable[str], day: Optional[str] = None,
         if c6 and c6 not in norm:
             norm.append(c6)
     if not norm:
-        return {"ok": False, "reason": "no_codes", "day": day, "requested": 0}
-    if cap and len(norm) > cap:
+        return {"ok": False, "reason": "no_codes", "day": day, "requested": 0,
+                "truncated": 0}
+    truncated = 0
+    if cap and len(norm) > int(cap):
+        truncated = len(norm) - int(cap)
         norm = norm[:int(cap)]
+        logger.warning(
+            "缠论扩面按 cap=%s 截断：候选 %d 只，本轮只拉前 %d 只，"
+            "其余 %d 只本轮未拉（调大 cap 或分批补）",
+            cap, len(norm) + truncated, len(norm), truncated)
+    result: Dict[str, Any] = {
+        "ok": False, "day": day, "requested": len(norm),
+        "truncated": truncated, "cap": int(cap or 0),
+    }
     try:
         from core.config import load_config
         from core.services.minute_download import build_service
@@ -374,17 +447,22 @@ def pull_minutes(codes: Iterable[str], day: Optional[str] = None,
         service = build_service(codes_provider=lambda: list(norm), section=sec)
         try:
             summary = service.run_once() or {}
+            result.update({
+                "codes": summary.get("codes"), "bars": summary.get("bars"),
+                "failures": summary.get("failures"), "mode": summary.get("mode"),
+            })
+            result["label_backfill"] = _label_backfill(service, norm, day)
         finally:
             try:
                 service.stop(timeout=2.0)
             except Exception:  # noqa: BLE001 — 停止失败不影响本轮结果
                 pass
-        return {"ok": True, "day": day, "requested": len(norm),
-                "codes": summary.get("codes"), "bars": summary.get("bars"),
-                "failures": summary.get("failures"), "mode": summary.get("mode")}
+        result["ok"] = True
+        return result
     except Exception as exc:  # noqa: BLE001 — 扩面失败不得打断补数主链
-        return {"ok": False, "reason": f"分钟库下载失败: {exc}",
-                "day": day, "requested": len(norm)}
+        result["reason"] = f"分钟库下载失败: {exc}"
+        return result
+
 
 
 def _extract_bars(fields: Dict[str, Any], minute: bool,

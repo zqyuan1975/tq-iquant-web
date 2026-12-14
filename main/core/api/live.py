@@ -150,6 +150,38 @@ def _build_engine(session_id: int, db: Session, mode: str = "simulation",
 
 
 # ---------------------------------------------------------------------------
+# 路由：分钟数据按需补数
+# ---------------------------------------------------------------------------
+
+@router.post("/minute/backfill")
+def minute_backfill(data: dict, db: Session = Depends(get_db)):
+    """按需补数（手动触发）：补缺日 + 同日缺标签，不再依赖「会话常开」。
+
+    入参（全部可选）：
+
+    - ``date``：``YYYY-MM-DD``，默认今天；只允许历史/当日，不接受未来；
+    - ``portfolio_ids`` / ``codes``：二选一覆盖标的；都不传则按**目标日**解析
+      「当天在用的会话」绑定的组合股票池（与内置下载器同源）：目标日=今天时
+      运行中会话优先；目标日=历史日时优先当日会话，都没有才退回最近会话，
+      并在返回 ``pool.fallback=true`` + ``hint`` 里显式说明（补的池可能不是
+      当时那只）；
+    - ``limit``：本次最多处理多少只（默认 200，上限 2000）；
+    - ``dry_run``：只返回计划（缺多少标签），不联网、不写库。
+
+    返回里的 ``pool`` 字段披露实际使用的池：``source``（codes / portfolio_ids /
+    session_day:<id> / session_running:<id> / session_latest:<id>）、``session_id``、
+    ``session_name``、``pool_size``、``used``、``fallback``。
+
+    盘中只补「已闭合且早于当前分钟」的标签；有实盘下载器在跑时自动收敛成
+    单连接低速率让行（P2 语义）。幂等，可重复调用。
+    """
+    ok_flag, result = svc.backfill_minute_data(db, data or {})
+    if not ok_flag:
+        return err(result[0], result[1])
+    return ok(result)
+
+
+# ---------------------------------------------------------------------------
 # 路由：session CRUD
 # ---------------------------------------------------------------------------
 

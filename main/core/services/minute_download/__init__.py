@@ -18,6 +18,7 @@ from .downloader import (
     planned_missing_days,
 )
 from .hosts import HostPool, load_host_pool
+from .observability import gap_summary, health_snapshot, session_gap_status
 from .protocol import BarRecord, TdxClient, normalize_code
 from .store import MinuteStore, default_store_path
 from .store_source import StoreFirstMinuteDispatcher
@@ -65,6 +66,7 @@ __all__ = [
     "BarRecord", "DownloadConfig", "HostPool", "MinuteDownloadService",
     "MinuteStore", "PERIOD", "RateLimiter", "SOURCE",
     "StoreFirstMinuteDispatcher", "TdxClient", "build_service",
-    "default_store_path", "is_enabled", "load_host_pool", "normalize_code",
-    "planned_missing_days", "store_first_enabled",
+    "default_store_path", "gap_summary", "health_snapshot", "is_enabled",
+    "load_host_pool", "normalize_code", "planned_missing_days",
+    "session_gap_status", "store_first_enabled",
 ]
