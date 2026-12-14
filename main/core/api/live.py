@@ -1032,6 +1032,8 @@ def reset_baseline(session_id: int, portfolio_id: int,
     - 盘中（09:15–11:30 / 13:00–15:00）禁用 → 403。
     - 不清零熔断累计次数、不解锁手动恢复、不写 live_cash_flows。
     - ``preserve_peak=true``：峰值取 max(旧峰值, 当前净值)，用于盘后对账重锚（方案 B）。
+    - ``recalc_deferred=true``（默认 false）：把存量 BUY+OPEN/ADD 顺延买单按
+      「新份额/旧份额」等比重算（卖出单不动）；默认只打版本留痕、不改数量。
     """
     data = data or {}
     value = data.get("value")
@@ -1041,6 +1043,7 @@ def reset_baseline(session_id: int, portfolio_id: int,
         db, session_id, portfolio_id, value,
         engines=_ENGINES, note=data.get("note"),
         preserve_peak=bool(data.get("preserve_peak")),
+        recalc_deferred=bool(data.get("recalc_deferred")),
     )
     if not ok_flag:
         return err(error[0], error[1])
@@ -1079,12 +1082,15 @@ def reset_capital_baseline_from_account(session_id: int,
                                         db: Session = Depends(get_db)):
     """按柜台总资产重置整会话资金基准（人工确认后）。
 
-    - body: ``{confirm: true, value?: number, note?: string, preserve_peak?: bool}``
+    - body: ``{confirm: true, value?: number, note?: string, preserve_peak?: bool,
+      recalc_deferred?: bool}``
     - 未给 value → 取柜台总资产（快照优先，无快照时实时探测一次）；
       给了 value → 仍只缩不放（> 柜台总资产 400）。
     - 基准取**总资产**（可用现金 + 持仓市值），不是可用现金。
-    - 递增 baseline_version（一次操作只 +1）+ 重捕接缝；**不重算存量顺延单**，
-      响应里回显新基准与生效时间，并提示顺延单需放弃或重跑。
+    - 递增 baseline_version（一次操作只 +1）+ 重捕接缝；默认**不重算存量顺延单**，
+      响应回显新基准与生效时间，并提示顺延单需放弃或重跑。
+    - ``recalc_deferred=true``：把存量 BUY+OPEN/ADD 顺延买单按新份额等比重算，
+      响应 ``recalc_deferred`` 回显是否启用（卖出单不受影响）。
     """
     data = data or {}
     if not data.get("confirm"):
@@ -1094,6 +1100,7 @@ def reset_capital_baseline_from_account(session_id: int,
         engines=_ENGINES,
         note=data.get("note") or "reset-from-account",
         preserve_peak=bool(data.get("preserve_peak")),
+        recalc_deferred=bool(data.get("recalc_deferred")),
     )
     if not ok_flag:
         return err(result[0], result[1])

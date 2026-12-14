@@ -6868,6 +6868,93 @@ def _sync_running_ledger_to_baseline(
     }
 
 
+def _recalc_deferred_orders_to_baseline(
+    db: Session,
+    session_id: int,
+    portfolio_id: int,
+    engine,
+    new_base: Decimal,
+    share: Decimal,
+    old_share: Decimal,
+) -> dict:
+    """按资金份额比例重算存量 deferred 买单数量（2026-12-14，显式选项）。
+
+    背景：收盘后按柜台资产重置基准，但重置前已生成的 deferred 单数量锁定在
+    旧账本口径（如 30 万），与新信号/回测口径脱节。本函数在重置时按
+    ``新份额 / 旧份额`` 等比放大这些单，使存量与新信号同源。
+
+    口径（与 ``Portfolio._signal_to_order`` 定量公式同源，见 reset_baseline 注释）：
+    - 只重算 **BUY 且 signal_type ∈ {OPEN, ADD}** 的 deferred 单；卖出/止损/
+      减仓量来自持仓、与资金基准无关，绝不放大。
+    - 新量 = ``orig_quantity × share / old_share``，按 100 股整手向下取整；
+      ``orig_quantity`` 首次重算时锚定原量，重复重置始终基于它 → 幂等不连乘。
+    - 双写：DB ``LiveOrder.quantity`` + 运行中内存 ``OrderEvent.quantity``
+      （按 ``_deferred_row_id`` 匹配；放行读内存单，重启 recover 读 DB 行）。
+    - 审计：每笔写一条 ``LiveDecisionEvent``（gate=capital_baseline_recalc），
+      记 requested_qty（原始）/ final_qty（新量）/ actual_value（份额比）。
+    - 只缩不放已在 reset_baseline 保证（new_base ≤ 柜台总资产）。
+    """
+    result = {"recalced": 0, "old_qty_sum": 0, "new_qty_sum": 0, "scale": None}
+    if old_share <= 0 or share <= 0 or share == old_share:
+        return result
+    scale = share / old_share
+    result["scale"] = float(scale)
+
+    rows = (
+        db.query(LiveOrder)
+        .filter(
+            LiveOrder.live_session_id == session_id,
+            LiveOrder.portfolio_strategy_id == portfolio_id,
+            LiveOrder.status == "deferred",
+        )
+        .all()
+    )
+    # 内存单按 _deferred_row_id 建索引：放行读内存 quantity，必须同步改。
+    mem_by_id = {}
+    if engine is not None:
+        for o in (getattr(engine, "_signal_bar_deferred", None) or []):
+            rid = getattr(o, "_deferred_row_id", None)
+            if rid is not None:
+                mem_by_id[int(rid)] = o
+
+    for o in rows:
+        trade = (o.trade_type or "").upper()
+        sig = (o.signal_type or "").upper()
+        if trade != "BUY" or sig not in ("OPEN", "ADD"):
+            continue
+        orig = int(o.orig_quantity if o.orig_quantity is not None else (o.quantity or 0))
+        if orig <= 0:
+            continue
+        if o.orig_quantity is None:
+            o.orig_quantity = orig
+        new_qty = int(orig * scale // 100) * 100
+        if new_qty <= 0:
+            continue
+        old_qty = int(o.quantity or 0)
+        o.quantity = new_qty
+        mem = mem_by_id.get(int(o.id))
+        if mem is not None:
+            mem.quantity = new_qty
+        result["recalced"] += 1
+        result["old_qty_sum"] += old_qty
+        result["new_qty_sum"] += new_qty
+        db.add(LiveDecisionEvent(
+            live_session_id=session_id,
+            gate="capital_baseline_recalc", layer="capital_gate", action="recalc",
+            portfolio_id=portfolio_id, strategy_id=o.strategy_id,
+            stock_code=o.stock_code,
+            bar_time=o.bar_time,
+            param_name="baseline_share_ratio",
+            param_value=float(scale),
+            actual_value=float(scale),
+            requested_qty=orig, final_qty=new_qty,
+            message=("基准重置按份额比重算顺延买单：%s × %s = %s 股"
+                     "（原 %s，整手向下）"
+                     % (orig, round(float(scale), 4), new_qty, old_qty)),
+        ))
+    return result
+
+
 def reset_baseline(
     db: Session,
     session_id: int,
@@ -6878,6 +6965,8 @@ def reset_baseline(
     preserve_peak: bool = False,
     bump_baseline_version: bool = True,
     baseline_mode: Optional[str] = None,
+    recalc_deferred: bool = False,
+    old_base_override=None,
 ) -> Tuple[bool, Optional[Tuple]]:
     """收盘后重置资金基准 + 成套重锚风控锚点（2026-11-16）。
 
@@ -6953,7 +7042,8 @@ def reset_baseline(
     if cur_equity is None:
         cur_equity = new_base
 
-    old_base = session_baseline_value(session)
+    old_base = (old_base_override if old_base_override is not None
+                else session_baseline_value(session))
     old_state: dict = {}
     try:
         old_state = json.loads(link.risk_state) if link.risk_state else {}
@@ -6964,6 +7054,11 @@ def reset_baseline(
     old_peak = old_state.get("peak_value")
     old_prev = old_state.get("prev_close_value")
     old_seam_date = link.seam_date
+
+    # 顺延单重算（显式选项）所需的份额信息：运行中取同步前账本，未运行取 DB 切分。
+    account_initial_before = None
+    baseline_weights_for_split: List[float] = []
+    baseline_pid_list_for_split: List[int] = []
 
     # 成套锚点：只更新四个基准值，暂停/熔断标志与触发日原样保留。
     new_peak = cur_equity
@@ -7000,6 +7095,12 @@ def reset_baseline(
         # 重置前的实际净值，这里再把内存 cash/initial_capital 平移到新基准份额，
         # 使收盘后的新信号按柜台总资产分配，而不再沿用启动时的旧基准。
         # 逐组合调用（reset_baseline_from_account）各自只同步自己那一份。
+        # 捕获同步前的账本起账额，作顺延单重算的「旧份额」分母（运行中口径）。
+        try:
+            account_initial_before = Decimal(
+                str(getattr(port.account, "initial_capital", 0) or 0)).quantize(Decimal("0.01"))
+        except (ArithmeticError, TypeError, ValueError):
+            account_initial_before = None
         ledger_sync = _sync_running_ledger_to_baseline(
             db, session_id, portfolio_id, engine, new_base)
         if ledger_sync is not None:
@@ -7024,10 +7125,11 @@ def reset_baseline(
     if bump_baseline_version:
         session.baseline_version = int(session.baseline_version or 0) + 1
 
-    # 顺延单只打基准版本留痕（``live_orders.baseline_version`` 仅审计用）：
-    # **数量/价格一律不动**——基准变更只影响新信号，存量顺延单不会按新基准重算，
-    # 需人工放弃或重跑（页面同步提示）。改数量会变成「用昨天的信号按今天的钱下单」，
-    # 两端不可比，故明确不重算。
+    # 顺延单处理：先给全部单打基准版本留痕（``live_orders.baseline_version`` 审计用）。
+    # 默认（recalc_deferred=False）：数量/价格一律不动——基准变更只影响新信号，
+    # 存量单需人工放弃或重跑。显式开启 recalc_deferred=True 时，再把 BUY+OPEN/ADD
+    # 的存量单按「新份额/旧份额」等比放大（见 _recalc_deferred_orders_to_baseline），
+    # 使存量与新信号、与回测口径同源；卖出/止损/减仓量来自持仓，一律不动。
     deferred = (
         db.query(LiveOrder)
         .filter(
@@ -7041,6 +7143,56 @@ def reset_baseline(
         if order.orig_quantity is None:
             order.orig_quantity = order.quantity
         order.baseline_version = session.baseline_version
+
+    recalc_result = None
+    if recalc_deferred and deferred:
+        # 新份额：运行中由 _sync_running_ledger_to_baseline 算出并写入本组合账本；
+        # 未运行则从 DB 按会话权重切分。旧份额：运行中取同步前的账本 initial_capital
+        # （ledger_sync 已记录），未运行取重置前的会话基准切分。
+        share = None
+        old_share = None
+        if port is not None and account_initial_before is not None:
+            try:
+                share = Decimal(str(getattr(port.account, "initial_capital", 0) or 0))
+            except (ArithmeticError, TypeError, ValueError):
+                share = None
+            old_share = account_initial_before
+        if share is None or old_share is None:
+            # 未运行/无账本：按会话权重切分新基准与旧基准（与启动同款）。
+            all_links = (
+                db.query(LiveSessionPortfolio)
+                .filter(LiveSessionPortfolio.session_id == session_id).all()
+            )
+            for lnk in all_links:
+                ps = (db.query(PortfolioStrategy)
+                      .filter(PortfolioStrategy.id == lnk.portfolio_strategy_id).first())
+                try:
+                    w = float(getattr(ps, "initial_capital", 0) or 0)
+                except (TypeError, ValueError):
+                    w = 0.0
+                baseline_pid_list_for_split.append(int(lnk.portfolio_strategy_id))
+                baseline_weights_for_split.append(w)
+            new_split = split_baseline_amount(new_base, baseline_weights_for_split)
+            old_base_for_split = (
+                Decimal(str(old_base)).quantize(Decimal("0.01"))
+                if old_base else Decimal(str(sum(baseline_weights_for_split)))
+            )
+            old_split = split_baseline_amount(old_base_for_split, baseline_weights_for_split)
+            if portfolio_id in baseline_pid_list_for_split:
+                idx = baseline_pid_list_for_split.index(portfolio_id)
+                share = new_split[idx]
+                old_share = old_split[idx]
+        if share is not None and old_share is not None:
+            recalc_result = _recalc_deferred_orders_to_baseline(
+                db, session_id, portfolio_id, engine, new_base, share, old_share)
+            if recalc_result["recalced"]:
+                logger.info(
+                    "存量顺延买单按份额比重算：会话 #%s 组合 #%s 比例 %s，"
+                    "%s 笔 %s → %s 股",
+                    session_id, portfolio_id, round(float(share / old_share), 4),
+                    recalc_result["recalced"], recalc_result["old_qty_sum"],
+                    recalc_result["new_qty_sum"],
+                )
 
     # 旧 checkpoint 删除 + 接缝重设：确保增量回测不会把新基准覆盖回去。
     (
@@ -7097,6 +7249,7 @@ def reset_baseline_from_account(
     engines: Optional[Dict[int, LiveEngine]] = None,
     note: Optional[str] = None,
     preserve_peak: bool = False,
+    recalc_deferred: bool = False,
 ) -> Tuple[bool, Optional[dict]]:
     """按**柜台总资产**重置整会话资金基准（2026-12-01 新增入口）。
 
@@ -7156,12 +7309,17 @@ def reset_baseline_from_account(
                 400, "取不到柜台总资产：请先让会话采到一次账户快照，或显式填写资金基准")
         new_base = total
 
+    # 旧基准快照：多组合逐组合重置时，第一次会把 session.baseline_value 改成新值；
+    # 重算存量单的「旧份额」必须对所有组合用同一份重置前基准，故循环前固定。
+    old_base_snapshot = session_baseline_value(session)
+
     for idx, link in enumerate(links):
         ok_flag, error = reset_baseline(
             db, session_id, link.portfolio_strategy_id, new_base,
             engines=engines, note=note, preserve_peak=preserve_peak,
             bump_baseline_version=(idx == 0),
-            baseline_mode="total_asset",
+            baseline_mode="total_asset", recalc_deferred=recalc_deferred,
+            old_base_override=old_base_snapshot,
         )
         if not ok_flag:
             return False, error
@@ -7183,12 +7341,15 @@ def reset_baseline_from_account(
         "counter_total_asset_source": total_source,
         "capital_baseline": status,
         "status": "reset",
+        "recalc_deferred": bool(recalc_deferred),
         "message": (
-            "基准已按柜台总资产重置为 %s（生效时间 %s）；只影响新信号，"
-            "存量顺延单不会重算，需放弃或重跑"
+            "基准已按柜台总资产重置为 %s（生效时间 %s）；%s"
             % (_money_text(new_base),
                (session.baseline_set_at.isoformat()
-                if session is not None and session.baseline_set_at else "-"))),
+                if session is not None and session.baseline_set_at else "-"),
+               "存量 BUY 顺延买单已按新基准份额比重算（卖出单不变）"
+               if recalc_deferred else
+               "只影响新信号，存量顺延单不会重算，需放弃或重跑")),
     }
 
 

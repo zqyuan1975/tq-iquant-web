@@ -164,6 +164,8 @@ const baselineModal = ref<{ session: LiveSessionItem } | null>(null)
 const baselineValue = ref<number | string>('')
 // 2026-11-26：默认按方案 B 对账重锚（保留峰值），避免每日重置把回撤/熔断的历史锚点清零。
 const baselinePreservePeak = ref(true)
+// 显式选项（默认关）：重置时按新份额比重算存量 BUY 顺延买单（卖出单不动）
+const baselineRecalcDeferred = ref(false)
 const baselineError = ref('')
 // ---- 资金基准来源（2026-12-01）：未设置 live_capital 时回落组合 initial_capital ----
 // 后端 GET /sessions/{id}/capital-baseline 返回 source（live_capital/initial_capital）
@@ -174,6 +176,8 @@ const capitalBaselineLoading = ref(false)
 const acctBaselineModal = ref(false)
 const acctBaselineValue = ref<number | string>('')
 const acctBaselineConfirm = ref(false)
+// 显式选项（默认关）：按柜台重置时同步重算存量 BUY 顺延买单
+const acctBaselineRecalcDeferred = ref(false)
 const acctBaselineBusy = ref(false)
 const acctBaselineError = ref('')
 const acctBaselineResult = ref<{ baseline: number | null; at: string | null; version: number; message: string } | null>(null)
@@ -1885,6 +1889,7 @@ function openBaseline(s: LiveSessionItem) {
   baselineModal.value = { session: s }
   baselineValue.value = ''
   baselinePreservePeak.value = true
+  baselineRecalcDeferred.value = false
   baselineError.value = ''
 }
 
@@ -1907,6 +1912,7 @@ async function confirmBaseline() {
       await resetLiveBaseline(s.id, pid, {
         value: v,
         preserve_peak: baselinePreservePeak.value,
+        recalc_deferred: baselineRecalcDeferred.value,
       })
     }
     baselineModal.value = null
@@ -1935,6 +1941,7 @@ function openAcctBaseline() {
   acctBaselineModal.value = true
   acctBaselineValue.value = b?.suggested_value != null ? String(b.suggested_value) : ''
   acctBaselineConfirm.value = false
+  acctBaselineRecalcDeferred.value = false
   acctBaselineError.value = ''
   acctBaselineResult.value = null
   void loadCapitalBaseline(true)
@@ -1956,7 +1963,10 @@ async function confirmAcctBaseline() {
   acctBaselineBusy.value = true
   acctBaselineError.value = ''
   try {
-    const r = await resetLiveBaselineFromAccount(id, { value: v, confirm: true })
+    const r = await resetLiveBaselineFromAccount(id, {
+      value: v, confirm: true,
+      recalc_deferred: acctBaselineRecalcDeferred.value,
+    })
     acctBaselineResult.value = {
       baseline: r.baseline_value, at: r.baseline_set_at,
       version: r.baseline_version, message: r.message,
@@ -5772,11 +5782,16 @@ onUnmounted(() => {
         <input v-model="baselineValue" type="number" min="0" placeholder="留空 = 当日收盘总资产" data-field="baseline-reset-value" />
         <p style="font-size:12px;color:var(--ink-faint);margin:2px 0 12px">
           默认取当日收盘总资产，只缩不放：填写值只能小于真实总资产；重置不解除熔断、不清零熔断次数。<br />
-          基准变更只影响新信号，<b>存量顺延单不会重算，需放弃或重跑</b>。
+          默认只影响新信号，<b>存量顺延单不重算</b>；如需让存量单也对齐，请勾选下方选项。
         </p>
         <label class="checkbox-row" data-field="baseline-preserve-peak" style="display:flex;align-items:center;gap:6px;font-size:12px">
           <input v-model="baselinePreservePeak" type="checkbox" />
           保留峰值（盘后对账重锚）：峰值取 max(旧峰值, 当前净值)，不回撤，多日回撤口径不变
+        </label>
+        <label class="checkbox-row" data-field="baseline-recalc-deferred" style="display:flex;align-items:center;gap:6px;font-size:12px">
+          <input v-model="baselineRecalcDeferred" type="checkbox" />
+          <span>同步重算存量顺延买单（默认关）：把 <b>BUY 开仓/加仓</b> 单按新/旧份额比例放大（卖出单不动）；
+            仅影响尚未放行的单，已报单不变</span>
         </label>
         <p v-if="baselineError" class="form-error" data-test="baseline-reset-error">{{ baselineError }}</p>
       </div>
@@ -5810,12 +5825,16 @@ onUnmounted(() => {
           data-field="acct-baseline-value"
         />
         <p style="font-size:12px;color:var(--ink-faint);margin:2px 0 12px">
-          重置会递增基准版本并重捕接缝，只影响之后的新信号；<b>存量顺延单不会按新基准重算，需放弃或重跑</b>。
-          不解除熔断、不清零熔断次数、不写现金流台账。
+          重置会递增基准版本并重捕接缝，默认只影响之后的新信号；不解除熔断、不清零熔断次数、不写现金流台账。
         </p>
         <label class="checkbox-row" style="display:flex;align-items:center;gap:6px;font-size:12px" data-field="acct-baseline-confirm">
           <input v-model="acctBaselineConfirm" type="checkbox" />
           我确认按上述金额重置资金基准
+        </label>
+        <label class="checkbox-row" style="display:flex;align-items:center;gap:6px;font-size:12px" data-field="acct-baseline-recalc-deferred">
+          <input v-model="acctBaselineRecalcDeferred" type="checkbox" />
+          <span>同步重算存量顺延买单（默认关）：按新/旧份额比例放尚未放行的 <b>BUY 开仓/加仓</b> 单；
+            卖出单不动，已报单不变。次日若资金不足仍会被资金闸拦下，不会超买</span>
         </label>
         <p v-if="acctBaselineError" class="form-error" data-test="acct-baseline-error">{{ acctBaselineError }}</p>
         <p v-if="acctBaselineResult" class="baseline-preview" data-test="acct-baseline-result">

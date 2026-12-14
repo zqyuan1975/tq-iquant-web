@@ -4324,7 +4324,7 @@ export async function stopLiveSession(id: number) {
 export async function resetLiveBaseline(
   sessionId: number,
   portfolioId: number,
-  req: { value: number | null; note?: string; preserve_peak?: boolean },
+  req: { value: number | null; note?: string; preserve_peak?: boolean; recalc_deferred?: boolean },
 ) {
   const res = await api.post<ApiResponse<{ portfolio_id: number; baseline: number | null }>>(
     `/live/sessions/${sessionId}/portfolios/${portfolioId}/reset-baseline`, req)
@@ -4343,7 +4343,7 @@ export async function getLiveCapitalBaseline(sessionId: number, probe = false) {
  *  基准取总资产（可用现金 + 持仓市值），不是可用现金；只缩不放。 */
 export async function resetLiveBaselineFromAccount(
   sessionId: number,
-  req: { value?: number | null; confirm: true; note?: string; preserve_peak?: boolean },
+  req: { value?: number | null; confirm: true; note?: string; preserve_peak?: boolean; recalc_deferred?: boolean },
 ) {
   const res = await api.post<ApiResponse<{
     session_id: number
@@ -4354,6 +4354,7 @@ export async function resetLiveBaselineFromAccount(
     counter_total_asset_source: string | null
     capital_baseline: LiveCapitalBaseline | null
     status: string
+    recalc_deferred?: boolean
     message: string
   }>>(`/live/sessions/${sessionId}/capital-baseline/reset-from-account`, req)
   return res.data.data
