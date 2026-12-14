@@ -37,14 +37,30 @@ from core.engine.live.order_machine import (
     OrderStateMachine,
     _aggregate_deals,
 )
-from core.engine.live.timing import now_shanghai
 from core.engine.live_engine import LiveEngine
 from core.engine.portfolio import Portfolio
 from core.engine.tdx_tq_dispatcher import TdxTqDispatcher
 from core.engine.ths_ui_dispatcher import ThsUiDispatcher
 from tq_iquant_shared.constants import SignalType, TradeType
 
-_TODAY = now_shanghai().date()
+#: 固定的「今天」。本文件全部用例都走注入时钟（``_at()`` / ``ctx.clock``），
+#: 不能用 ``now_shanghai()`` 在导入期取真实日期：全量测试从 23:5x 跑到 00:0x
+#: 时，模块导入日与取价判定里的「今天」会错开一天，10:15 的快照被当成
+#: 「非当日」而判陈旧，F1 两条用例随机失败。取价判定侧由 ``fixed_day`` 一起钉住。
+_TODAY = date(2026, 12, 14)
+
+
+@pytest.fixture
+def fixed_day(monkeypatch):
+    """把引擎侧「今天」钉到 ``_TODAY``（与 ``ctx.clock`` 同一时刻）。
+
+    只覆盖需要真实「今天」的取价用例；本文件其余用例要么传显式时点，
+    要么自带 monkeypatch，互不影响。
+    """
+    monkeypatch.setattr(
+        "core.engine.live_engine.now_shanghai",
+        lambda: datetime.combine(_TODAY, dtime(10, 16)))
+    return _TODAY
 
 
 def _at(hh: int, mm: int) -> datetime:
@@ -73,7 +89,7 @@ def _price_refresh_engine(snap):
 
 
 # ---------------------------------------------------------------- F1
-def test_stale_snapshot_is_not_used_as_current_price():
+def test_stale_snapshot_is_not_used_as_current_price(fixed_day):
     """10:16 报单时，09:31 的快照样本（同日但 45 分钟前）不得当实时价。"""
     order = _order(Decimal("9.50"))
     eng, recorded = _price_refresh_engine(
@@ -85,7 +101,7 @@ def test_stale_snapshot_is_not_used_as_current_price():
                for r in recorded)
 
 
-def test_fresh_snapshot_is_still_adopted():
+def test_fresh_snapshot_is_still_adopted(fixed_day):
     """60 秒内的快照样本仍按实时价采用（不误伤正常路径）。"""
     order = _order(Decimal("9.50"))
     eng, _ = _price_refresh_engine((Decimal("9.45"), _at(10, 15)))
