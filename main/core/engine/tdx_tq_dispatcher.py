@@ -33,7 +33,10 @@ from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Any, Dict, List, Optional, Tuple
 
-from core.tq.utils import TDXConnectionError, get_tdx_lock, get_tq, inject_tqcenter_path, _tdx_path, P0
+from core.tq.utils import (
+    TDXConnectionError, ensure_tdx_ready, get_tdx_lock, get_tq,
+    inject_tqcenter_path, link_generation, _tdx_path, P0,
+)
 
 from .event import OrderEvent, TradeEvent
 from .execution_engine import OrderDispatcher
@@ -374,6 +377,10 @@ class TdxTqDispatcher(OrderDispatcher):
         self._account_id = -1
         self._connected = False
         self._last_error = ""
+        #: 已同步的 TQ 连接代数（core/tq/utils.link_generation）：每次 tqcenter
+        #: 重新 initialize（客户端重启/链路守护重连）都会 +1，说明柜面账户句柄
+        #: 已换代（ErrorId=9「账户句柄不存在」的根因），必须重取 account_id。
+        self._link_generation = -1
         #: order_ref -> (YYYYMMDD, HHMMSS)：本进程下单时记录的柜台插入时间。
         #: 通达信委托表无时间列，仅靠它让 Core 的 legacy 模糊匹配时间窗成立。
         self._submit_times: Dict[str, tuple] = {}
@@ -532,11 +539,40 @@ class TdxTqDispatcher(OrderDispatcher):
             logger.debug("退订对账失败（忽略）：%s", e)
 
     def _ensure(self) -> None:
+        self._sync_link_generation()
         if not (self._connected and self._account_id >= 0):
             if not self.connect():
                 raise BridgeUnavailableError(
                     "通达信交易未就绪：%s" % (self._last_error or "请启动客户端并登录资金账号")
                 )
+
+    def _sync_link_generation(self) -> None:
+        """TQ 连接换代 → 就地失效缓存的账户句柄（下一个入口自动重取）。
+
+        2026-12-14：客户端重启 / 断网重连后，tqcenter 会重新 initialize，旧
+        account_id 在柜面已失效（回「账户句柄不存在」）。链路守护每轮重连成功
+        都会递增 generation，这里据此判断「句柄该换了」，不再等某次查询撞错。
+        """
+        generation = link_generation()
+        if generation == self._link_generation:
+            return
+        if self._link_generation >= 0 and (self._connected or self._account_id >= 0):
+            self._invalidate_account(
+                "通达信链路已重连（generation %d → %d），账户句柄需重取"
+                % (self._link_generation, generation))
+        self._link_generation = generation
+
+    def _ensure_link_ready(self) -> None:
+        """下单前轻量就绪校验：离线时给明确文案，而不是让柜台回裸 ``-1``。
+
+        只做一次探活（校验返回值）+ 一次重连尝试；成功即返回，后续 ``_ensure``
+        仍会走正常的账户句柄换取。
+        """
+        try:
+            ensure_tdx_ready(getter=self._tq)
+        except TDXConnectionError as e:
+            self._invalidate_account(str(e))
+            raise BridgeUnavailableError("通达信交易未就绪：%s" % e) from e
 
     def _invalidate_account(self, reason: str) -> None:
         """账户句柄失效：就地置连接未就绪，下次 heartbeat/_ensure 重新 connect。
@@ -1752,6 +1788,9 @@ class TdxTqDispatcher(OrderDispatcher):
         return False
 
     def place_order(self, order: OrderEvent) -> Optional[TradeEvent]:
+        # 下单前先确认「客户端在、已登录、句柄有效」：链路断开时直接给明确原因
+        # （BridgeUnavailableError），而不是推到 order_stock 拿裸 -1 再猜。
+        self._ensure_link_ready()
         self._ensure()
         symbol = normalize_symbol(order.stock_code)
         code6 = re.sub(r"\D", "", symbol)[:6]

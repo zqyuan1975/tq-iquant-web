@@ -633,6 +633,11 @@ class TdxChannelGate:
         with self._cv:
             return self._owner is not None
 
+    def held_by_current_thread(self) -> bool:
+        """本线程是否已持有闸（链路探活复用调用方已有的持闸，避免不可重入）。"""
+        with self._cv:
+            return self._owner == threading.get_ident()
+
     def reset_state(self) -> None:
         """清空持有者/等待者/统计（仅测试用；生产不调用）。"""
         cfg = gate_config()

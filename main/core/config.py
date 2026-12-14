@@ -231,6 +231,24 @@ def _defaults() -> dict:
             "p2_chunk_size": 60,
             "override_max_minutes": 120,
         },
+        # 通达信链路自愈（core/tq/utils.py + core/tq/link_watchdog.py，2026-12-14）：
+        # 通达信交易日 08:50–09:15 会初始化/重启，盘中网络抖动也会断连；tqcenter
+        # 断连时**不抛异常而是返回 None/空**，旧实现因此「看起来永远已连接」，
+        # 前端表现为「通达信未登录」，只能重启平台。开启守护后：按 tdx_path 精确
+        # 匹配 tdxw.exe + 校验探活返回值，连续 probe_fail_threshold 次失败即
+        # close+initialize 重连；重连成功递增 generation，交易通道立即失效旧账户
+        # 句柄。premarket_window 内探活间隔加密（早盘是重启高发时段）。
+        # 改动需重启 Core（进程内缓存）。
+        "tq_link": {
+            "enabled": True,
+            "watchdog_interval_seconds": 15,
+            "premarket_interval_seconds": 5,
+            "premarket_window": ["08:45", "09:15"],
+            "probe_fail_threshold": 2,
+            "reconnect_backoff_seconds": 5,
+            "reconnect_backoff_max_seconds": 60,
+            "event_max_per_hour": 20,
+        },
         "database": {
             "sqlite_path": "data/dev.db",
             # 连接池（2026-11-30 开盘连接池被占满、实盘 tick 超时后外置可调）。

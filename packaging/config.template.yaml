@@ -37,6 +37,23 @@ tq_gate:
   p2_chunk_size: 60
   override_max_minutes: 120
 
+# 通达信链路自愈：09:00 前后客户端初始化/重启、盘中断网重连后，tqcenter 断连时
+# 不抛异常而返回空 → 平台表现为「通达信未登录」需重启。守护线程按 tdx_path 精确
+# 匹配 tdxw.exe + 校验探活返回值，连续失败达阈值即自动重连（重连后交易通道自动
+# 换账户句柄）。premarket_window 内探活加密到 premarket_interval_seconds。
+tq_link:
+  enabled: true
+  watchdog_interval_seconds: 15
+  premarket_interval_seconds: 5
+  premarket_window: ["08:45", "09:15"]
+  # 连续失败几次才判断开并重连（1 次容易被单次抖动误断）
+  probe_fail_threshold: 2
+  # 重连失败后的退避：5s 起、每次翻倍、封顶 60s
+  reconnect_backoff_seconds: 5
+  reconnect_backoff_max_seconds: 60
+  # 状态迁移落 live_decision_events（gate=tdx_link）的每小时上限，防刷库
+  event_max_per_hour: 20
+
 database:
   sqlite_path: data/dev.db
   # 连接池（与源码 config.yaml 一致）：开盘池占满/实盘 tick 超时后按需可调。
@@ -374,11 +391,14 @@ corporate_action_sync:
 # 不落地；指数池客观调样 index_enabled=true 每周自动落地）。开启 enabled 后
 # 交易日 daily_at 只读探已同步通达信池的源头差异，写 pending 告警等用户确认。
 # index_enabled 与源码默认一致：指数调样周度落地，避免 PIT/实盘 fail-open。
+# index_stale_days：指数池 synced_at 超该天数即进 /health（index_pools.stale）
+# 与数据层自检 RISK；关闭 enabled 时只能靠这条提示发现「成分停更」。
 pool_change_detect:
   enabled: false
   daily_at: '16:30'
   index_enabled: true
   index_weekday: 6
+  index_stale_days: 10
 
 # 资金池：enabled / cash_outlet_enabled 与源码一致为 true；
 # pairing_enabled / loan_model_enabled 源码本为 false（配对与贷款模型未上线），

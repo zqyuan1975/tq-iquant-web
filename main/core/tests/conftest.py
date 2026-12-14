@@ -74,6 +74,10 @@ os.environ.setdefault("TQ_DATA_DIR_MIGRATION_DISABLED", "1")
 # 账户资产而不是桩数据。需要通道的用例用替身注入（monkeypatch get_tq）；
 # 真要连真柜台的用例加 @pytest.mark.external 并显式置 0 单跑。
 os.environ["TQ_TQ_CHANNEL_DISABLED"] = "1"
+# 通达信链路守护（core/tq/link_watchdog.py，2026-12-14）：lifespan 会拉起的 daemon
+# 线程每 15s 真探活一次并可能 close/re-initialize DLL。测试进程一律禁用；
+# 需要验证守护逻辑的用例直接实例化 TdxLinkWatchdog 并注入替身。
+os.environ.setdefault("TQ_TDX_LINK_WATCHDOG_DISABLED", "1")
 
 import pytest
 from sqlalchemy import create_engine
@@ -170,6 +174,7 @@ _MISSING = object()
 _ISOLATION_MODULES = (
     "core.config", "core.runtime", "core.db", "core.main",
     "core.tq.utils", "core.tq.formula", "core.tq.data", "core.tq.alert", "core.tq.gate",
+    "core.tq.link_watchdog",
     "core.engine.live_engine", "core.engine.tdx_tq_dispatcher",
     "core.engine.http_bridge_dispatcher", "core.engine.ths_ui_dispatcher",
     "core.engine.market_rules", "core.services.live_service",
@@ -185,7 +190,11 @@ _ISOLATION_SEAMS = (
                      "ensure_config", "get_config_path")),
     ("core.runtime", ("app_root", "use_app_root", "data_dir", "data_path",
                       "legacy_data_dir")),
-    ("core.tq.utils", ("get_tq", "get_tdx_lock", "is_frozen_app", "load_config")),
+    ("core.tq.utils", ("get_tq", "get_tdx_lock", "is_frozen_app", "load_config",
+                       "probe_link", "reconnect_link", "link_state",
+                       "note_probe_failure", "ensure_tdx_ready",
+                       "_find_tdx_pid", "_list_tdx_processes", "_pid_alive",
+                       "_tdx_path")),
     ("core.tq.formula", ("get_tq", "get_tdx_lock")),
     ("core.tq.data", ("get_tq", "TQData")),
     ("core.tq.alert", ("get_tq",)),
@@ -201,7 +210,11 @@ _ISOLATION_GLOBALS = (
     ("core.config", ("_APP_ROOT",)),
     ("core.runtime", ("_BOUND_PORT", "_SERVING")),
     ("core.tq.utils", ("_tq", "_tq_initialized", "_lock_timeout_cache",
-                       "_tdx_pid", "_pid_check_at")),
+                       "_tdx_pid", "_pid_check_at",
+                       "_link_generation", "_link_state", "_link_last_ok_at",
+                       "_link_last_error", "_link_reconnect_count",
+                       "_probe_fail_streak", "_link_settings_cache")),
+    ("core.tq.link_watchdog", ("_watchdog", "_settings_cache")),
 )
 
 #: 进程级注册表（dict）：用例后清回原样。

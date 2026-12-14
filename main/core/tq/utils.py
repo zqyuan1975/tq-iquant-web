@@ -43,82 +43,475 @@ import time as _time_mod
 _tdx_pid: Optional[int] = None           # 上次成功连接的通达信进程 PID
 _pid_check_at: float = 0.0               # 上次 PID 检查的 monotonic 时间戳
 _PID_CHECK_INTERVAL = 30.0               # PID 检查间隔（秒），避免热路径开销
-_KERNEL32 = _ctypes.windll.kernel32
 _PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+_TH32CS_SNAPPROCESS = 0x00000002
+_ERROR_ACCESS_DENIED = 5
+_STILL_ACTIVE = 259
+
+# 2026-12-14 链路自愈重写：旧实现只 `except Exception` 探活，而 tqcenter 断连时
+# **不抛异常而是返回 None/空列表** → `_tq_initialized` 永真 → 全部 TQ 调用静默
+# 返回空，前端表现为「通达信未登录」，只能重启平台。现在判据改为「校验返回值」
+# + 「按 config.tdx_path 精确匹配 tdxw.exe」+ 连续失败阈值。
+try:
+    _KERNEL32 = _ctypes.WinDLL("kernel32", use_last_error=True)
+    _KERNEL32.OpenProcess.restype = _ctypes.c_void_p
+    _KERNEL32.OpenProcess.argtypes = [
+        _ctypes.c_ulong, _ctypes.c_int, _ctypes.c_ulong]
+    _KERNEL32.CloseHandle.argtypes = [_ctypes.c_void_p]
+    _KERNEL32.GetExitCodeProcess.argtypes = [
+        _ctypes.c_void_p, _ctypes.POINTER(_ctypes.c_ulong)]
+    _KERNEL32.QueryFullProcessImageNameW.argtypes = [
+        _ctypes.c_void_p, _ctypes.c_ulong, _ctypes.c_wchar_p,
+        _ctypes.POINTER(_ctypes.c_ulong)]
+    _KERNEL32.CreateToolhelp32Snapshot.restype = _ctypes.c_void_p
+    _KERNEL32.CreateToolhelp32Snapshot.argtypes = [
+        _ctypes.c_ulong, _ctypes.c_ulong]
+    _KERNEL32.Process32FirstW.argtypes = [_ctypes.c_void_p, _ctypes.c_void_p]
+    _KERNEL32.Process32NextW.argtypes = [_ctypes.c_void_p, _ctypes.c_void_p]
+except Exception:  # noqa: BLE001 — 非 Windows/受限环境：退化为纯探活
+    _KERNEL32 = None
+
+
+class _PROCESSENTRY32W(_ctypes.Structure):
+    """``PROCESSENTRY32W``（toolhelp32 进程快照条目）。"""
+
+    _fields_ = [
+        ("dwSize", _ctypes.c_ulong),
+        ("cntUsage", _ctypes.c_ulong),
+        ("th32ProcessID", _ctypes.c_ulong),
+        ("th32DefaultHeapID", _ctypes.c_size_t),
+        ("th32ModuleID", _ctypes.c_ulong),
+        ("cntThreads", _ctypes.c_ulong),
+        ("th32ParentProcessID", _ctypes.c_ulong),
+        ("pcPriClassBase", _ctypes.c_long),
+        ("dwFlags", _ctypes.c_ulong),
+        ("szExeFile", _ctypes.c_wchar * 260),
+    ]
 
 
 def _pid_alive(pid: int) -> bool:
-    """检查进程是否存活（Windows OpenProcess，零 subprocess 开销）。"""
+    """检查进程是否存活（OpenProcess + GetExitCodeProcess，零 subprocess 开销）。
+
+    2026-12-14：旧实现在 OpenProcess 失败时一律返回 False，但「拒绝访问」只说明
+    进程存在而无权打开（以管理员身份运行的通达信、受保护进程）——一律判死会让
+    TQ 每次探活都走重连。现在按 GetLastError 区分：拒绝访问 → 存活；其余无法
+    判定 → 保守视为存活；仅「进程不存在」才返回 False。
+    """
+    if not pid or _KERNEL32 is None:
+        return True  # 无法判定：不误断
     try:
         handle = _KERNEL32.OpenProcess(
-            _PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
-        if handle:
+            _PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+        if not handle:
+            return _ctypes.get_last_error() == _ERROR_ACCESS_DENIED
+        try:
+            code = _ctypes.c_ulong(0)
+            if not _KERNEL32.GetExitCodeProcess(handle, _ctypes.byref(code)):
+                return True
+            return code.value == _STILL_ACTIVE
+        finally:
             _KERNEL32.CloseHandle(handle)
-            return True
-        return False
-    except Exception:
-        return True  # 探测失败保守视为存活（宁可多等不可误断）
+    except Exception:  # noqa: BLE001
+        return True  # 探测异常保守视为存活（宁可多等不可误断）
+
+
+def _process_image_path(pid: int) -> str:
+    """进程完整镜像路径（取不到返回空串，调用方按「路径未知」处理）。"""
+    if _KERNEL32 is None:
+        return ""
+    handle = _KERNEL32.OpenProcess(
+        _PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+    if not handle:
+        return ""
+    try:
+        buf = _ctypes.create_unicode_buffer(32768)
+        size = _ctypes.c_ulong(len(buf))
+        if not _KERNEL32.QueryFullProcessImageNameW(
+                handle, 0, buf, _ctypes.byref(size)):
+            return ""
+        return buf.value or ""
+    finally:
+        _KERNEL32.CloseHandle(handle)
+
+
+def _list_tdx_processes() -> list:
+    """枚举本机 ``tdxw.exe`` → ``[(pid, 镜像完整路径)]``（失败返回 ``[]``）。
+
+    本机可能装有多套通达信（D:\\zd_zyb / D:\\iTendx / C:\\专业版 等）：只能靠
+    完整路径区分「平台配置的那一套」，否则会连到另一个实例的 DLL 上。
+    """
+    if _KERNEL32 is None:
+        return []
+    snap = _KERNEL32.CreateToolhelp32Snapshot(_TH32CS_SNAPPROCESS, 0)
+    if not snap or snap == _ctypes.c_void_p(-1).value:
+        return []
+    found = []
+    try:
+        entry = _PROCESSENTRY32W()
+        entry.dwSize = _ctypes.sizeof(_PROCESSENTRY32W)
+        ok = _KERNEL32.Process32FirstW(snap, _ctypes.byref(entry))
+        while ok:
+            if str(entry.szExeFile or "").strip().lower() == "tdxw.exe":
+                pid = int(entry.th32ProcessID)
+                found.append((pid, _process_image_path(pid)))
+            ok = _KERNEL32.Process32NextW(snap, _ctypes.byref(entry))
+    finally:
+        _KERNEL32.CloseHandle(snap)
+    return found
+
+
+def _norm_path(path: str) -> str:
+    return os.path.normcase(os.path.abspath(str(path or "").strip())).rstrip("\\/")
 
 
 def _find_tdx_pid() -> Optional[int]:
-    """通过 tasklist 查找 tdxw.exe 进程 PID（约 50ms，仅在检测到重启后调用）。"""
-    try:
-        import subprocess
-        r = subprocess.run(
-            ["tasklist", "/FI", "IMAGENAME eq tdxw.exe", "/FO", "CSV", "/NH"],
-            capture_output=True, text=True, timeout=5)
-        for line in r.stdout.strip().split("\n"):
-            parts = line.split('","')
-            if len(parts) >= 2 and "tdxw" in parts[0].lower():
-                return int(parts[1].strip('"'))
-    except Exception:
-        pass
+    """按 ``config.tdx_path`` 精确匹配通达信 PID（找不到/多实例歧义返回 None）。
+
+    匹配规则：
+    1. 镜像路径位于配置目录下 → 采用（唯一正确答案）；
+    2. 仅一个 tdxw.exe 实例（路径读不到或配置为空）→ 采用（记 WARNING，说明未按
+       配置路径匹配到）；
+    3. 多个实例且都不在配置目录下 → 返回 None（宁可纯探活，也不连错实例）。
+    """
+    procs = _list_tdx_processes()
+    if not procs:
+        return None
+    wanted = _norm_path(_tdx_path()) if _tdx_path() else ""
+    if wanted:
+        for pid, exe in procs:
+            full = _norm_path(exe) if exe else ""
+            if full and (full == wanted + "\\tdxw.exe"
+                         or full.startswith(wanted + "\\")):
+                return pid
+    if len(procs) == 1:
+        pid, exe = procs[0]
+        logger.warning(
+            "通达信实例未落在配置路径 %s 下（实际 %s，PID %s）：暂按唯一实例处理",
+            wanted or "（未配置）", exe or "路径未知", pid)
+        return pid
+    logger.warning(
+        "检测到 %d 个通达信实例且都不在配置路径 %s 下：无法确定连接实例 %s",
+        len(procs), wanted or "（未配置）",
+        [(p, e or "路径未知") for p, e in procs])
     return None
 
 
-def _check_tdx_restarted() -> None:
-    """检测通达信连接状态 → 自动重连 tqcenter DLL。
+# ---- 链路状态机（连接/重连中/断开/未启用）+ 探活 ----
+LINK_IDLE = "idle"                 # 本进程从未连上过（不主动探活，避免空转初始化）
+LINK_CONNECTED = "connected"
+LINK_RECONNECTING = "reconnecting"
+LINK_OFFLINE = "offline"
 
-    在 ``get_tq()`` 入口调用（每 30s 检查一次，非每次调用都查）。
-    通达信交易日 8:50–9:05 初始化会导致进程重启 → 本函数自动感知并重连。
-    增强（2026-11-28）：除 PID 变化检测外，还检测同 PID 下 DLL 连接失效
-    （通达信盘中可能因其他原因断开重连），通过轻量 TQ 调用探活实现。
+_PROBE_FAIL_THRESHOLD_DEFAULT = 2
+_PROBE_TIMEOUT_SECONDS = 2.0
+#: 失效连接时等闸的时长：等不到就本轮不动单例（不与在途调用并发 close/initialize）。
+_INVALIDATE_LOCK_TIMEOUT = 5.0
+_PROBE_MARKETS = (0, "5")
+
+_link_lock = threading.Lock()
+_link_generation: int = 0              # 每次成功 initialize 递增（句柄换代标识）
+_link_state: str = LINK_IDLE
+_link_last_ok_at: Optional[float] = None   # time.time()
+_link_last_error: str = ""
+_link_reconnect_count: int = 0
+_probe_fail_streak: int = 0
+_link_settings_cache: Optional[dict] = None
+
+
+def link_generation() -> int:
+    """TQ 连接代数：每次 ``initialize`` 成功后 +1。
+
+    交易通道（``tdx_tq_dispatcher``）据此识别「客户端重启/链路重连 → 账户句柄
+    已换代」，在下一个查询/下单入口强制重取 account_id（柜面 ErrorId=9 的根因）。
     """
-    global _tdx_pid, _tq, _tq_initialized, _pid_check_at
+    return _link_generation
+
+
+def _fmt_epoch(ts: Optional[float]) -> Optional[str]:
+    if not ts:
+        return None
+    return _time_mod.strftime("%Y-%m-%d %H:%M:%S", _time_mod.localtime(ts))
+
+
+def link_state() -> dict:
+    """链路状态快照（纯内存态，零 TQ 调用；供 /health、watchdog、API 复用）。"""
+    # 路径在锁外取：首次会解析 YAML，持锁做磁盘 IO 会挡住状态更新。
+    tdx_path = _link_settings()["tdx_path"] or _tdx_path()
+    with _link_lock:
+        return {
+            "state": _link_state,
+            "pid": _tdx_pid,
+            "generation": _link_generation,
+            "initialized": bool(_tq is not None and _tq_initialized),
+            "last_ok_at": _fmt_epoch(_link_last_ok_at),
+            "last_error": _link_last_error,
+            "reconnect_count": _link_reconnect_count,
+            "consecutive_failures": _probe_fail_streak,
+            "tdx_path": tdx_path,
+        }
+
+
+def _set_link_state(state: str, error: str = "") -> None:
+    """更新状态机（只改内存态，不触发任何 TQ 调用）。"""
+    global _link_state, _link_last_error, _probe_fail_streak
+    with _link_lock:
+        _link_state = state
+        _link_last_error = str(error or "")[:300]
+        if state == LINK_CONNECTED:
+            _probe_fail_streak = 0
+
+
+def _mark_connected() -> None:
+    """标记连接成功：代数 +1、状态置 connected、清失败计数。"""
+    global _link_generation, _link_last_ok_at, _link_reconnect_count
+    global _link_state, _link_last_error, _probe_fail_streak
+    with _link_lock:
+        previous = _link_state
+        _link_generation += 1
+        _link_state = LINK_CONNECTED
+        _link_last_ok_at = _time_mod.time()
+        _link_last_error = ""
+        _probe_fail_streak = 0
+        if previous in (LINK_RECONNECTING, LINK_OFFLINE):
+            _link_reconnect_count += 1
+            count = _link_reconnect_count
+        else:
+            count = None
+    if count is not None:
+        logger.warning("通达信链路已恢复（第 %d 次自动重连成功，generation=%d）",
+                       count, _link_generation)
+
+
+def mark_link_ok() -> None:
+    """记录一次成功探活（不递增代数：连接未换代，只是确认存活）。"""
+    global _link_last_ok_at, _probe_fail_streak, _link_state
+    with _link_lock:
+        _link_last_ok_at = _time_mod.time()
+        _probe_fail_streak = 0
+        if _link_state in (LINK_RECONNECTING, LINK_OFFLINE):
+            _link_state = LINK_CONNECTED
+            _link_last_error = ""
+
+
+def note_probe_failure(reason: str) -> int:
+    """记录一次失败的探活，返回连续失败次数（达到阈值才允许判断开）。"""
+    global _probe_fail_streak, _link_last_error
+    with _link_lock:
+        _probe_fail_streak += 1
+        _link_last_error = str(reason or "")[:300]
+        return _probe_fail_streak
+
+
+def _probe_value_ok(raw) -> tuple:
+    """校验探活返回值（tqcenter 断连时返回 None/空而不抛异常）。"""
+    if raw is None:
+        return False, "探活返回 None（客户端未登录或 DLL 句柄已失效）"
+    if not isinstance(raw, (list, tuple, set)):
+        return False, "探活返回结构异常：%s" % type(raw).__name__
+    if not raw:
+        return False, "探活返回空列表（行情未就绪或连接已断开）"
+    sample = next(iter(raw))
+    if isinstance(sample, dict):
+        if str(sample.get("Code") or "").strip():
+            return True, ""
+        return False, "探活返回结构异常：%r" % (sample,)
+    if str(sample).strip():
+        return True, ""
+    return False, "探活返回结构异常：%r" % (sample,)
+
+
+def probe_link(timeout: Optional[float] = None) -> dict:
+    """轻量只读探活：校验 **返回值** 而非「有没有抛异常」。
+
+    返回 ``{"ok", "skipped", "reason"}``；``skipped=True`` 表示本轮无法判定
+    （尚未初始化 / 通道被其它任务占用），调用方**不得**据此判断开。
+    """
+    tq = _tq
+    if tq is None or not _tq_initialized:
+        return {"ok": False, "skipped": True, "reason": "tqcenter 尚未初始化"}
+    limit = _PROBE_TIMEOUT_SECONDS if timeout is None else float(timeout)
+    reason = ""
+    for market in _PROBE_MARKETS:
+        try:
+            if GATE.held_by_current_thread():
+                # 调用方已持闸（如 data.py 在池查询里 get_tq）：直接调用，
+                # 重复取闸会触发闸的「不可重入」保护。
+                raw = tq.get_stock_list(market=market)
+            else:
+                with get_tdx_lock(timeout=limit, priority=P0):
+                    raw = tq.get_stock_list(market=market)
+        except (TDXLockTimeout, TdxTaskBlocked) as e:
+            return {"ok": False, "skipped": True, "reason": "通道忙：%s" % e}
+        except TDXConnectionError as e:
+            return {"ok": False, "skipped": False, "reason": str(e)}
+        except Exception as e:  # noqa: BLE001 — 异常即连接不可用
+            return {"ok": False, "skipped": False,
+                    "reason": "探活异常：%s: %s" % (type(e).__name__, e)}
+        ok, reason = _probe_value_ok(raw)
+        if ok:
+            return {"ok": True, "skipped": False, "reason": ""}
+        reason = "%s（market=%r）" % (reason, market)
+    return {"ok": False, "skipped": False, "reason": reason}
+
+
+def _link_settings() -> dict:
+    """``config.tq_link``（进程内缓存一次；缺键/非法回落默认值）。"""
+    global _link_settings_cache
+    if _link_settings_cache is None:
+        try:
+            cfg = load_config()
+            raw = cfg.get("tq_link") or {}
+        except Exception:  # noqa: BLE001 — 配置损坏按默认值（绝不阻断通道）
+            cfg, raw = {}, {}
+        raw = raw if isinstance(raw, dict) else {}
+        try:
+            threshold = int(raw.get("probe_fail_threshold",
+                                    _PROBE_FAIL_THRESHOLD_DEFAULT))
+        except (TypeError, ValueError):
+            threshold = _PROBE_FAIL_THRESHOLD_DEFAULT
+        _link_settings_cache = {
+            "probe_fail_threshold": max(1, threshold),
+            # 顺手缓存 tdx_path：link_state() 是 /health 与前端轮询的热路径，
+            # 不能每次都解析 YAML（改配置需重启 Core，与 tq_gate 同口径）。
+            "tdx_path": str((cfg or {}).get("tdx_path", "") or ""),
+        }
+    return _link_settings_cache
+
+
+def invalidate_link(reason: str) -> None:
+    """就地失效 TQ 单例：置重连中并释放连接，交由 ``get_tq()`` 重新 initialize。
+
+    ``_tq.close()`` 会作用在 DLL 句柄上，必须与在途 TQ 调用互斥——否则可能一边
+    在 close、一边还有线程用同一句柄。所以这里先拿 TQ 闸：
+    - 本线程已持闸（如 data.py 持闸期间触发探活）→ 直接关（此时不可能有别的
+      线程在调用 DLL）；
+    - 闸被长任务占着（等不到）→ 本轮**不动单例**，只标记状态，下一轮再试
+      （并发 close 或并发重新 initialize 都会和在途调用抢同一句柄）。
+    """
+    reason = str(reason or "链路探活失败")
+    if GATE.held_by_current_thread():
+        close_tq()
+    else:
+        try:
+            with get_tdx_lock(timeout=_INVALIDATE_LOCK_TIMEOUT, priority=P0):
+                close_tq()
+        except (TDXLockTimeout, TdxTaskBlocked):
+            logger.warning(
+                "通达信通道被占用（等闸 %.0fs 超时），本轮不重置连接，下一轮重试：%s",
+                _INVALIDATE_LOCK_TIMEOUT, reason)
+    _set_link_state(LINK_RECONNECTING, reason)
+    logger.warning("通达信链路失效，已重置 tqcenter 连接（下次调用自动重连）：%s",
+                   reason)
+
+
+def reconnect_link(reason: str = "") -> tuple:
+    """强制重连一次（watchdog 用）：失效 → initialize → 返回值探活。
+
+    返回 ``(ok, error)``；失败时链路状态置 ``offline``（由 watchdog 按退避重试）。
+    """
+    invalidate_link(reason or "链路探活失败")
+    try:
+        get_tq()
+    except TDXConnectionError as e:
+        _set_link_state(LINK_OFFLINE, str(e))
+        return False, str(e)
+    except Exception as e:  # noqa: BLE001
+        _set_link_state(LINK_OFFLINE, str(e))
+        return False, "%s: %s" % (type(e).__name__, e)
+    result = probe_link()
+    if result["skipped"]:
+        # initialize 成功但通道正被占用无法确认：按「已连接」处理（下一轮再验），
+        # 避免把「通道忙」误判成断线反复重连。
+        mark_link_ok()
+        return True, ""
+    if result["ok"]:
+        mark_link_ok()
+        return True, ""
+    _set_link_state(LINK_OFFLINE, result["reason"])
+    return False, result["reason"]
+
+
+def ensure_tdx_ready(timeout: Optional[float] = None, getter=None) -> None:
+    """下单/查询前的轻量就绪校验（P2）：不可用即抛 ``TDXConnectionError``。
+
+    目标是把「柜台回裸 -1 / 静默空数据」提前成一条明确文案（客户端未启动、
+    未登录、句柄失效），并就地触发一次重连，而不是让调用方拿到空结果。
+
+    ``getter``：取 TQ 单例的可调用对象，默认本模块 ``get_tq``。交易通道传入
+    ``self._tq``，确保走它自己的 client_path 注入与单例获取路径（测试替身也
+    因此只需注入通道模块的 ``get_tq``）。
+    """
+    take = getter or get_tq
+    result = probe_link(timeout=timeout)
+    if result["ok"]:
+        mark_link_ok()
+        return
+    if result["skipped"]:
+        # 尚未初始化 / 通道被占：交给调用方的单例获取与闸流程，不误判。
+        take()
+        return
+    invalidate_link(result["reason"])
+    try:
+        take()
+    except TDXConnectionError as e:
+        raise TDXConnectionError(
+            "通达信交易链路不可用（%s）。请确认通达信客户端已启动并登录资金账号：%s"
+            % (result["reason"], e)) from e
+
+
+def _check_tdx_restarted() -> None:
+    """检测通达信连接状态 → 自动重连 tqcenter DLL（``get_tq()`` 入口，30s 节流）。
+
+    交易日 08:50–09:15 初始化会重启进程（PID 变化）；盘中网络抖动也可能让 DLL
+    连接失效（PID 不变）。两条判据都要，且**按返回值判定**：
+
+    ① PID 变化：旧 PID 已退出 → 按 ``config.tdx_path`` 找新实例；找不到则置失效
+       并保留重连机会（PID 未知不再让检测永久失明）；
+    ② 返回值探活：连续 ``probe_fail_threshold`` 次失败（默认 2）才判断开，
+       避免单次抖动把正常连接断掉（重连本身有代价）。
+    """
+    global _tdx_pid, _pid_check_at
     now = _time_mod.monotonic()
     if now - _pid_check_at < _PID_CHECK_INTERVAL:
         return
     _pid_check_at = now
-    if _tdx_pid is None:
-        return  # 尚未成功连接过（首次初始化），不检查
+    if _tq is None or not _tq_initialized:
+        return  # 尚未连接（首次初始化/已判失效待重连）：由 get_tq() 负责
 
     # ---- ① PID 变化检测：通达信进程重启 ----
-    if not _pid_alive(_tdx_pid):
+    if _tdx_pid is not None and not _pid_alive(_tdx_pid):
+        stale_pid = _tdx_pid
         new_pid = _find_tdx_pid()
         if new_pid is None:
-            logger.warning("通达信进程 %s 已退出，新实例未启动——TQ 连接保持断开", _tdx_pid)
-            _tq = None
-            _tq_initialized = False
+            logger.warning(
+                "通达信进程 %s 已退出，未发现可用的 tdxw.exe 实例——连接置失效",
+                stale_pid)
+            _tdx_pid = None
+            invalidate_link("通达信进程已退出：%s" % stale_pid)
             return
-        logger.warning(
-            "通达信进程重启 PID %s → %s，自动重连 tqcenter DLL", _tdx_pid, new_pid)
-        _tq = None
-        _tq_initialized = False
+        logger.warning("通达信进程重启 PID %s → %s，自动重连 tqcenter DLL",
+                       stale_pid, new_pid)
         _tdx_pid = new_pid
+        invalidate_link("通达信进程重启：%s → %s" % (stale_pid, new_pid))
         return
 
-    # ---- ② DLL 连接探活：同 PID 但 tqcenter 连接可能断开（盘中网络抖动等） ----
-    # 探活通过 → 连接保持原状，不得重置 _tq_initialized（否则下次 get_tq() 会每
-    # 30s 重新 initialize 一次 DLL）；只有探活失败才重置，交由 get_tq() 重连。
-    if _tq is not None and _tq_initialized:
-        try:
-            _tq.get_stock_list(market=0)
-        except Exception:
-            logger.warning(
-                "tqcenter DLL 连接失效（PID %s 存活但调用异常），自动重连", _tdx_pid,
-                exc_info=True)
-            _tq = None
-            _tq_initialized = False
+    # ---- ② 返回值探活：同 PID 但 tqcenter 连接可能断开 ----
+    result = probe_link()
+    if result["skipped"]:
+        return
+    if result["ok"]:
+        mark_link_ok()
+        return
+    failures = note_probe_failure(result["reason"])
+    threshold = _link_settings()["probe_fail_threshold"]
+    if failures < threshold:
+        logger.warning("tqcenter 探活失败（第 %d/%d 次，暂不重连）：%s",
+                       failures, threshold, result["reason"])
+        return
+    logger.warning(
+        "tqcenter 连接判定失效（连续 %d 次探活失败：%s），自动重连",
+        failures, result["reason"])
+    invalidate_link(result["reason"])
 
 # P2-7：锁获取超时默认值/进程内缓存。读 config.yaml 有磁盘 IO，TQ 调用是热路径，
 # 只在首次获取时读一次；改配置需重启（config.yaml 说明同此）。
@@ -285,9 +678,15 @@ def get_tq():
                 raise TDXConnectionError(
                     f"连接通达信失败，请确认通达信已启动并登录：{e}") from e
             _tq_initialized = True
-            # 记录通达信 PID（供重启检测）
+            # 记录通达信 PID（供重启检测）：本机多套通达信时按 config.tdx_path
+            # 精确匹配；找不到也不影响检测（探活路径仍然生效，不再永久失明）。
             global _tdx_pid
             _tdx_pid = _find_tdx_pid()
+            if _tdx_pid is None:
+                logger.warning(
+                    "未能确定通达信进程 PID（config.tdx_path=%s）：重启检测退化为"
+                    "纯返回值探活，链路守护仍会按探活结果自动重连", _tdx_path())
+            _mark_connected()
     return _tq
 
 
@@ -308,6 +707,9 @@ def init_tq(tdx_path: str):
     except Exception as e:
         raise TDXConnectionError(f"连接通达信失败，请确认通达信已启动并登录：{e}") from e
     _tq_initialized = True
+    global _tdx_pid
+    _tdx_pid = _find_tdx_pid()
+    _mark_connected()
 
 
 def close_tq():

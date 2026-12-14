@@ -374,6 +374,17 @@ tbody tr:last-child td{border-bottom:none}
 .status-dot{width:6px;height:6px;border-radius:50%;flex-shrink:0;background:var(--ink-faint)}
 .status-dot.online{background:var(--ticker-down);animation:pulse 2s ease-in-out infinite}
 .status-dot.offline{background:var(--ticker-up)}
+/* 通达信链路重连中：琥珀色快闪，区别于「在线（绿）/断开（红）」 */
+.status-dot.warn{background:#d9a300;animation:pulse 1.2s ease-in-out infinite}
+/* 通达信链路徽标（侧栏页脚）：点开显示 PID / 最近成功 / 重连次数 / 最近错误 */
+.tdx-chip{font:inherit;cursor:pointer;width:100%;justify-content:center}
+.tdx-chip:hover{color:var(--ink)}
+.sidebar-footbar{position:relative}
+.tdx-detail{position:absolute;left:10px;right:10px;bottom:calc(100% + 6px);z-index:20;display:flex;flex-direction:column;gap:6px;padding:10px 12px;border:1px solid var(--border);border-radius:var(--radius);background:var(--card-bg);box-shadow:0 8px 24px rgba(0,0,0,.18);font-size:11.5px;color:var(--ink-soft);text-align:left}
+.tdx-detail-row{display:flex;justify-content:space-between;gap:10px}
+.tdx-detail-row>span:first-child{color:var(--ink-faint);flex-shrink:0}
+.tdx-detail-path{word-break:break-all;text-align:right}
+.tdx-detail-error{padding-top:6px;border-top:1px solid var(--line);color:var(--ticker-up);word-break:break-all}
 @keyframes pulse{0%,100%{opacity:1;box-shadow:0 0 0 0 var(--focus-ring)}50%{opacity:.75;box-shadow:0 0 0 3px transparent}}
 
 /* 图表画布真实底色：.chart-box 的 scoped 规则见 Task 2 Step 7（scoped 优先级高于全局，

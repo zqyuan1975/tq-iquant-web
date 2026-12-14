@@ -2,7 +2,10 @@
 import { ref, onMounted, onUnmounted, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useTheme } from './composables/useTheme'
-import { getSystemStatus, type SystemStatus } from './api'
+import {
+  getSystemStatus, getTdxLinkStatus,
+  type SystemStatus, type TdxLinkStatus,
+} from './api'
 import { ICONS } from './icons'
 import { emitNavReselect } from './utils/navReselect'
 
@@ -60,6 +63,9 @@ const NAV_GROUPS: NavGroup[] = [
 
 const status = ref<SystemStatus | null>(null)
 const statusFailed = ref(false)
+/** 通达信链路状态（守护线程探活结果；只读接口，30s 轮询与 Core 状态同频） */
+const tdx = ref<TdxLinkStatus | null>(null)
+const tdxDetailOpen = ref(false)
 /** 小屏（≤1100px）侧栏抽屉开关；宽屏下该状态不影响布局 */
 const drawerOpen = ref(false)
 let statusTimer: number | null = null
@@ -94,6 +100,11 @@ async function refreshStatus() {
   } catch {
     statusFailed.value = true
   }
+  try {
+    tdx.value = await getTdxLinkStatus()
+  } catch {
+    tdx.value = null
+  }
 }
 
 function coreLabel(): string {
@@ -104,6 +115,34 @@ function coreLabel(): string {
 function coreDotClass(): string {
   if (statusFailed.value || !status.value) return ''
   return status.value.core.online ? 'online' : 'offline'
+}
+
+/** 通达信链路徽标文案（state 由后端链路守护线程维护）。 */
+function tdxLabel(): string {
+  const state = tdx.value?.state
+  if (!state) return '通达信 未知'
+  if (state === 'connected') return '通达信 在线'
+  if (state === 'reconnecting') return '通达信 重连中'
+  if (state === 'offline') return '通达信 断开'
+  return '通达信 未连接'
+}
+
+function tdxDotClass(): string {
+  const state = tdx.value?.state
+  if (state === 'connected') return 'online'
+  if (state === 'reconnecting') return 'warn'
+  if (state === 'offline') return 'offline'
+  return ''
+}
+
+function tdxHint(): string {
+  const info = tdx.value
+  if (!info) return '链路状态不可用（后端未响应）'
+  if (info.state === 'connected') {
+    return info.last_ok_at ? `最近探活成功：${info.last_ok_at}` : '链路正常'
+  }
+  if (info.state === 'idle') return '本进程尚未使用通达信（未连接）'
+  return info.last_error || '链路断开，守护线程正在自动重连'
 }
 
 // 浏览器标题
@@ -181,6 +220,15 @@ onUnmounted(() => {
           <span>{{ coreLabel() }}</span>
           <span v-if="status">v{{ status.core.version }} · {{ status.core.uptime }}</span>
         </span>
+        <button
+          class="status-chip tdx-chip"
+          :title="tdxHint()"
+          :aria-expanded="tdxDetailOpen"
+          @click="tdxDetailOpen = !tdxDetailOpen"
+        >
+          <span class="status-dot" :class="tdxDotClass()" />
+          <span>{{ tdxLabel() }}</span>
+        </button>
         <button class="btn btn-sm theme-toggle" @click="toggleTheme" :aria-label="theme === 'dark' ? '切换到浅色模式' : '切换到暗色模式'">
           <svg class="icon" viewBox="0 0 24 24" fill="none" stroke="currentColor"
                stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -189,6 +237,20 @@ onUnmounted(() => {
           <span>{{ theme === 'dark' ? '浅色' : '暗色' }}</span>
         </button>
         <button class="btn btn-sm" @click="exitApp" title="退出：关闭后台服务并释放端口">退出</button>
+        <div v-if="tdxDetailOpen && tdx" class="tdx-detail" role="dialog" aria-label="通达信链路详情">
+          <div class="tdx-detail-row"><span>状态</span><b>{{ tdxLabel() }}</b></div>
+          <div class="tdx-detail-row"><span>进程 PID</span><span>{{ tdx.pid ?? '未识别' }}</span></div>
+          <div class="tdx-detail-row"><span>客户端路径</span><span class="tdx-detail-path">{{ tdx.tdx_path || '未配置' }}</span></div>
+          <div class="tdx-detail-row"><span>最近成功</span><span>{{ tdx.last_ok_at || '—' }}</span></div>
+          <div class="tdx-detail-row"><span>自动重连</span><span>{{ tdx.reconnect_count }} 次</span></div>
+          <div class="tdx-detail-row"><span>连续失败</span><span>{{ tdx.consecutive_failures }} / {{ tdx.fail_threshold }}</span></div>
+          <div class="tdx-detail-row">
+            <span>探活间隔</span>
+            <span>{{ tdx.interval_seconds }}s（早盘 {{ tdx.premarket_interval_seconds }}s · {{ tdx.premarket_window.join('–') }}）</span>
+          </div>
+          <div class="tdx-detail-row"><span>守护线程</span><span>{{ tdx.watchdog.running ? '运行中' : '未运行' }}</span></div>
+          <div v-if="tdx.last_error" class="tdx-detail-error">{{ tdx.last_error }}</div>
+        </div>
       </div>
     </aside>
     <div v-if="drawerOpen" class="sidebar-backdrop" @click="drawerOpen = false" />

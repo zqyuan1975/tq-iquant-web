@@ -16,6 +16,19 @@ def health_overview_route():
     return ok(health_service.overview())
 
 
+@router.get("/tdx-status")
+def tdx_status_route():
+    """通达信链路自愈状态（只读）：state / PID / 最近成功 / 重连次数 / 最近错误。
+
+    前端顶部状态徽标据此显示「在线 / 重连中 / 断开」；纯内存读取，零 TQ 调用、
+    零数据库访问，可高频轮询。真正的探活/重连在 core/tq/link_watchdog.py 线程里，
+    本接口不会触发任何连接动作。
+    """
+    from core.tq import link_watchdog
+
+    return ok(link_watchdog.snapshot())
+
+
 @router.get("/db-pool")
 def db_pool_route(top: int = 5):
     """连接池只读观测：in_use / idle / overflow / 超时次数 / 最久借出栈。
