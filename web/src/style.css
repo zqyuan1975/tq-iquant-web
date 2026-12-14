@@ -180,6 +180,8 @@ tbody tr:last-child td{border-bottom:none}
 .modal-content h3{font-size:16px;font-weight:600;margin-bottom:16px;color:var(--ink)}
 .modal-content label{display:block;font-size:13px;font-weight:500;color:var(--ink-soft);margin-bottom:4px}
 .modal-content input,.modal-content select{width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:var(--radius);margin-bottom:12px}
+/* 弹窗内的复选/单选框不能被上面的 width:100% 撑成长条，否则看起来不像勾选框 */
+.modal-content input[type=checkbox],.modal-content input[type=radio]{width:auto;flex:0 0 auto;padding:0;margin:0}
 .modal-content textarea{width:100%;padding:8px 10px;border:1px solid var(--border);border-radius:var(--radius);margin-bottom:12px;font-family:monospace;font-size:13px}
 .signal-row{display:flex;gap:6px;margin-bottom:6px;align-items:center}
 .signal-row input,.signal-row select{width:auto;margin-bottom:0;flex:1}

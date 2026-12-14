@@ -94,8 +94,83 @@ def test_fallback_reports_initial_capital_source_and_total():
                             "仓位按此计算")
     assert [p["effective_capital"] for p in data["portfolios"]] == [
         pytest.approx(263515.51), 0.0]
-    # 顺延单提示固定文案（需求 4：基准变更不重算存量顺延单）
-    assert "顺延单" in data["deferred_recalc_notice"]
+    # 无存量顺延单时给出明确文案（不再用「一律不重算」的静态说法）
+    assert data["deferred_recalc_notice"] == "当前无存量顺延单"
+    db.close()
+
+
+def _mk_deferred(db, session_id, baseline_version, *, code="600000.SH", qty=100):
+    db.add(LiveOrder(
+        live_session_id=session_id, portfolio_strategy_id=1, strategy_id=1,
+        stock_code=code, trade_type="buy", order_type="limit", quantity=qty,
+        orig_quantity=qty, status="deferred", signal_type="OPEN",
+        baseline_version=baseline_version,
+    ))
+    db.commit()
+
+
+def _set_baseline(db, session, version, set_at):
+    session.baseline_version = version
+    session.baseline_set_at = set_at
+    db.commit()
+
+
+def test_deferred_notice_flags_stale_versions():
+    db = _db_factory()()
+    session = _mk_session(db, live_cap=300000, caps=(300000.0,))
+    _set_baseline(db, session, 2, datetime(2026, 12, 14, 21, 0))
+    _mk_deferred(db, session.id, 1)
+
+    data = svc.capital_baseline_status(db, session.id, session_row=session)
+    assert data["deferred_order_count"] == 1
+    assert "旧基准版本" in data["deferred_recalc_notice"]
+    assert "需放弃或重跑" in data["deferred_recalc_notice"]
+    db.close()
+
+
+def test_deferred_notice_reports_recalc_when_audit_after_reset():
+    db = _db_factory()()
+    session = _mk_session(db, live_cap=1000000, caps=(1000000.0,))
+    _set_baseline(db, session, 2, datetime(2026, 12, 14, 21, 57, 9))
+    _mk_deferred(db, session.id, 2, qty=500)
+    db.add(LiveDecisionEvent(
+        live_session_id=session.id, gate="capital_baseline_recalc",
+        layer="capital_gate", action="recalc",
+        stock_code="600000.SH", requested_qty=100, final_qty=500,
+        created_at=datetime(2026, 12, 14, 21, 57, 9)))
+    db.commit()
+
+    data = svc.capital_baseline_status(db, session.id, session_row=session)
+    assert "已对齐基准 v2" in data["deferred_recalc_notice"]
+    assert "按份额比重算" in data["deferred_recalc_notice"]
+    db.close()
+
+
+def test_deferred_notice_reports_version_only_when_no_recalc_audit():
+    db = _db_factory()()
+    session = _mk_session(db, live_cap=1000000, caps=(1000000.0,))
+    _set_baseline(db, session, 2, datetime(2026, 12, 14, 22, 0, 13))
+    _mk_deferred(db, session.id, 2, qty=500)
+    # 旧一轮的重算事件在本次 baseline_set_at 之前，不能算作本轮已重算
+    db.add(LiveDecisionEvent(
+        live_session_id=session.id, gate="capital_baseline_recalc",
+        layer="capital_gate", action="recalc",
+        stock_code="600000.SH", requested_qty=100, final_qty=500,
+        created_at=datetime(2026, 12, 14, 21, 57, 9)))
+    db.commit()
+
+    data = svc.capital_baseline_status(db, session.id, session_row=session)
+    assert "本轮数量未变" in data["deferred_recalc_notice"]
+    assert "勾选" in data["deferred_recalc_notice"]
+    db.close()
+
+
+def test_deferred_notice_when_baseline_never_reset():
+    db = _db_factory()()
+    session = _mk_session(db, live_cap=None, caps=(200000.0,))
+    _mk_deferred(db, session.id, None)
+    data = svc.capital_baseline_status(db, session.id, session_row=session)
+    assert "尚未重置" in data["deferred_recalc_notice"]
     db.close()
 
 

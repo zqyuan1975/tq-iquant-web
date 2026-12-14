@@ -1128,9 +1128,68 @@ def split_baseline_amount(base_value, weights: List[float]) -> List[Decimal]:
 # 资金基准来源标签（会话状态接口 / 前端横幅共用，禁止各写一份字面量）。
 CAPITAL_BASELINE_SOURCE_FILLED = "live_capital"
 CAPITAL_BASELINE_SOURCE_FALLBACK = "initial_capital"
-# 基准变更的顺延单口径：顺延单数量不重算，只能放弃或重跑。
+# 基准变更的顺延单兜底文案（无存量顺延单/未重置时展示）。
+# 有存量单时由 _deferred_recalc_notice() 按订单 baseline_version 动态生成，
+# 不再用「一律不重算」的静态说法误导已勾选 recalc_deferred 的场景。
 CAPITAL_BASELINE_DEFERRED_NOTE = (
     "基准变更只影响新信号；存量顺延单不会按新基准重算，需放弃或重跑")
+
+
+def _deferred_recalc_notice(db: Session, session, baseline_version: int) -> str:
+    """按存量顺延单的 baseline_version 生成与现状一致的提示（2026-12-14）。
+
+    - 无 deferred → 明确「当前无存量顺延单」；
+    - 会话尚未重置（v0）→ 沿用启动口径的静态兜底；
+    - 所有 deferred 的 baseline_version == 会话版本 → 已对齐；再按本次重置
+      （baseline_set_at 之后）是否有 ``capital_baseline_recalc`` 审计事件区分
+      「已按份额比重算」与「仅打版本、数量未变」；
+    - 仍有旧版本订单 → 明确笔数并提示放弃或重跑。
+    """
+    sid = int(session.id)
+    rows = (
+        db.query(LiveOrder)
+        .filter(LiveOrder.live_session_id == sid,
+                LiveOrder.status == "deferred")
+        .all()
+    )
+    if not rows:
+        return "当前无存量顺延单"
+    if baseline_version <= 0:
+        return "资金基准尚未重置；存量 %d 笔顺延单沿用启动口径" % len(rows)
+
+    aligned = [
+        o for o in rows
+        if int(getattr(o, "baseline_version", 0) or 0) == baseline_version
+    ]
+    stale = len(rows) - len(aligned)
+    set_at = getattr(session, "baseline_set_at", None)
+    cutoff = str(set_at)[:19] if set_at else ""
+    recalced = 0
+    if cutoff:
+        for ev in (
+            db.query(LiveDecisionEvent)
+            .filter(LiveDecisionEvent.live_session_id == sid,
+                    LiveDecisionEvent.gate == "capital_baseline_recalc")
+            .all()
+        ):
+            if str(getattr(ev, "created_at", None) or "")[:19] >= cutoff:
+                recalced += 1
+
+    parts = []
+    if aligned:
+        if recalced:
+            parts.append(
+                "存量 %d 笔顺延单已对齐基准 v%d 并按份额比重算（卖出单不动）"
+                % (len(aligned), baseline_version))
+        else:
+            parts.append(
+                "存量 %d 笔顺延单已标记基准 v%d，本轮数量未变"
+                % (len(aligned), baseline_version))
+    if stale:
+        parts.append("另有 %d 笔仍停留在旧基准版本，需放弃或重跑" % stale)
+    if not stale and not recalced:
+        parts.append("如需同步放大，请在重置弹窗勾选「同步重算存量顺延买单」")
+    return "；".join(parts)
 
 
 def capital_baseline_status(
@@ -1239,6 +1298,11 @@ def capital_baseline_status(
             .scalar() or 0)
     except Exception:  # noqa: BLE001 — 计数失败不影响基准展示
         deferred_count = 0
+    try:
+        deferred_notice = _deferred_recalc_notice(
+            db, session, int(getattr(session, "baseline_version", 0) or 0))
+    except Exception:  # noqa: BLE001 — 提示生成失败回退旧文案，不阻断基准展示
+        deferred_notice = CAPITAL_BASELINE_DEFERRED_NOTE
 
     effective_total = effective_total.quantize(Decimal("0.01"))
     hint = ""
@@ -1263,7 +1327,7 @@ def capital_baseline_status(
         "suggested_value": counter_total,
         "hint": hint,
         "deferred_order_count": deferred_count,
-        "deferred_recalc_notice": CAPITAL_BASELINE_DEFERRED_NOTE,
+        "deferred_recalc_notice": deferred_notice,
     }
 
 
