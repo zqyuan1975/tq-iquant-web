@@ -67,14 +67,14 @@ const internalLatest = computed(() => {
 const internalHistoryCount = computed(() => internalPools.value
   .reduce((sum, p) => sum + Math.max(0, (p.version_count || 0) - 1), 0))
 
-// 指数成分股池（source=tq_index）：11 只宽基/主题 + 8 只国证风格指数，各自独立默认折叠。
+// 指数成分股池（source=tq_index）：11 只宽基/主题 + 8 只国证风格指数 + 10 只权重快照池，各自独立默认折叠。
 // 成分来自 TQ 全市场扫描并落库（一次扫描同时归类 19 池），查看不触发扫描；
 // 同步需手动确认（独占 TQ 约 2–4 分钟）。
 // 另有 10 只权重快照池（本地 parquet 月末快照回填）：只读展示，不进 TQ 扫描。
 const indexPools = ref<IndexPoolItem[]>([])
 const showIndexPools = ref(false)
 const showGuozhengPools = ref(false)
-const showSnapshotPools = ref(true)  // 新池默认展开，避免用户以为没加进来
+const showSnapshotPools = ref(false)  // 与指数池/国证池一致，默认折叠
 const syncingIndexCode = ref('')
 const indexSyncMsg = ref('')
 const indexSyncErr = ref('')
@@ -402,9 +402,10 @@ onMounted(() => {
     保证历史信号用的是当时的股池而不是今天的成分；
     需要看盘/手工下单时点该行「推送到通达信」，只写平台自己的 SEL_ 板块（写入前自动备份，
     不动你原有的自选与板块）。
-    <b>指数成分股池</b>与<b>国证系列组合</b>均默认折叠：11 只宽基/主题 + 8 只国证风格指数（399370~399377）的成分来自通达信指数块，
+    <b>指数成分股池</b>、<b>国证系列组合</b>与<b>权重快照指数池</b>均默认折叠，各自独立展开：
+    11 只宽基/主题 + 8 只国证风格指数（399370~399377）的成分来自通达信指数块，
     一次全市场扫描同时归类 19 池（首次同步约 2–4 分钟），查看只读已落库清单，不触发扫描；
-    <b>权重快照指数池</b>（10 只，上证180/380、中证A100、深证成指、创业板指、国证2000、红利低波等）由本地权重月末快照回填并默认展开，
+    <b>权重快照指数池</b>（10 只，上证180/380、中证A100、深证成指、创业板指、国证2000、红利低波等）由本地权重月末快照回填，
     历史成分支持 PIT 回测，但通达信无对应指数块，故只读展示、不参与 TQ 同步。
   </p>
 
