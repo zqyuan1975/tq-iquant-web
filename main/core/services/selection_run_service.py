@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, List, Optional
 
-from sqlalchemy import func
+from sqlalchemy import case, func
 
 from core.models.selection import (
     SelectionFactorValidation, SelectionRun, SelectionScheme,
@@ -568,6 +569,53 @@ def deliver(db, as_of: Optional[date] = None) -> Dict[str, Any]:
             "skipped": result["skipped"], "delivered": delivered}
 
 
+#: 字段级完整性抽查的关键列（整列为空时选股链路照常跑，但因子实际已失效）
+NULL_RATE_COLUMNS = ("name", "sector_name", "close", "volatility_pct",
+                     "max_drawdown_pct")
+#: 宽库陈旧阈值（自然日）：超过即视为「外部产物停更」，进自检 RISK
+WAREHOUSE_STALE_DAYS = 7
+#: /health 轮询频繁：宽库状态按 TTL 复用，避免每次探活都查库
+_HEALTH_TTL_SECONDS = 10.0
+_health_cache: Dict[str, Any] = {"at": 0.0, "payload": None}
+
+
+def column_null_rates(db, stock_rows: int = 0) -> Dict[str, Dict[str, Any]]:
+    """关键列空值率（字段级完整性）：返回 ``{列: {null, rate}}``。
+
+    只做每列一次 ``sum(case when 列 is null)``，在导入仓（每票一行）上是
+    索引级代价；``rate`` 为 0~1 的小数。财报/分红两张表按「该票有没有标签」
+    口径统计，缺标签等同于该票的财报/分红维度不可用。
+    """
+    if not stock_rows:
+        return {}
+    try:
+        row = db.query(*[
+            func.sum(case((getattr(SelectionWarehouseStock, col).is_(None), 1),
+                          else_=0))
+            for col in NULL_RATE_COLUMNS]).one()
+    except Exception:  # noqa: BLE001 — 完整性统计失败不影响 data-status
+        return {}
+    out: Dict[str, Dict[str, Any]] = {}
+    for col, nulls in zip(NULL_RATE_COLUMNS, row):
+        count = int(nulls or 0)
+        out[col] = {"null": count, "rate": round(count / stock_rows, 4)}
+    extras = (
+        ("fin_last_tag", SelectionWarehouseFin, "last_tag_time"),
+        ("dividend_last_ex_date", SelectionWarehouseDividend, "last_ex_date"),
+    )
+    for key, model, col in extras:
+        try:
+            total = db.query(func.count(model.code)).scalar() or 0
+            nulls = db.query(func.count(model.code)).filter(
+                getattr(model, col).is_(None)).scalar() or 0
+        except Exception:  # noqa: BLE001
+            continue
+        if total:
+            out[key] = {"null": int(nulls),
+                        "rate": round(int(nulls) / int(total), 4)}
+    return out
+
+
 def warehouse_status(db) -> Dict[str, Any]:
     meta = db.query(SelectionWarehouseMeta).first()
     wide = None
@@ -577,7 +625,9 @@ def warehouse_status(db) -> Dict[str, Any]:
     except Exception as exc:  # pragma: no cover - 只读探针失败不阻塞
         wide = {"ready": False, "error": str(exc)}
     if meta is None:
-        return {"ready": False, "message": "尚未导入宽库", "wide_db": wide}
+        return {"ready": False, "message": "尚未导入宽库", "wide_db": wide,
+                "stale_days": None, "stale_risk": False,
+                "column_null_rates": {}}
     counts = {}
     if meta.counts_json:
         try:
@@ -609,9 +659,15 @@ def warehouse_status(db) -> Dict[str, Any]:
         "source_size_mb": float(meta.source_size_mb) if meta.source_size_mb else None,
         # as_of 只表示「快照切换日」，看不出财报/估值是否停更，单独给出：
         "stale_days": stale_days,
+        # 停滞天数只展示不告警是不够的：超过阈值直接给布尔，供 /health 与
+        # 前端红字、自检 RISK 统一引用同一口径。
+        "stale_risk": stale_days > WAREHOUSE_STALE_DAYS,
+        "stale_threshold_days": WAREHOUSE_STALE_DAYS,
         "fin_max_tag": counts.get("fin_max_tag") or fin_bounds.get("max_tag"),
         "fin_codes_without_tag": fin_bounds.get("codes_without_tag"),
         "needs_recalc": bool(counts.get("needs_recalc", False)),
+        # 字段级完整性：某列整列为空时链路照跑，但该因子实际已失效
+        "column_null_rates": column_null_rates(db, int(stock_rows or 0)),
         "refreshed_at": refreshed,
         "stock_count": stock_rows,
         "fin_count": fin_rows,
@@ -624,6 +680,64 @@ def warehouse_status(db) -> Dict[str, Any]:
         "counts": counts,
         "wide_db": wide,
     }
+
+
+def warehouse_health(use_cache: bool = True,
+                     now: Optional[datetime] = None) -> Dict[str, Any]:
+    """``/health`` 的 ``selection_warehouse`` 段（只读、带 TTL、不改 ok 语义）。
+
+    选股宽库是**外部产物**：平台只能判断「导没导入」，此前陈旧天数只在
+    ``/selection/data-status`` 里展示、不进探活、不告警 → 宽库停更一个月也
+    没人知道。这里给出最小可判定字段（ready / as_of / stale_days / stale /
+    needs_recalc / fin_max_tag），供外部监控直接引用。
+
+    只查 ``selection_wh_meta`` 单行（主键命中），**不做**任何 count/全表扫描。
+    """
+    if use_cache:
+        age = time.monotonic() - float(_health_cache.get("at") or 0.0)
+        if _health_cache.get("payload") is not None and age < _HEALTH_TTL_SECONDS:
+            return dict(_health_cache["payload"])
+    payload: Dict[str, Any] = {"ok": False}
+    db = None
+    try:
+        from core.db import SessionLocal
+
+        db = SessionLocal()
+        meta = db.query(SelectionWarehouseMeta).first()
+        if meta is None:
+            payload = {"ok": True, "ready": False, "message": "尚未导入宽库",
+                       "stale_days": None, "stale": False,
+                       "needs_recalc": False, "fin_max_tag": None}
+        else:
+            counts: Dict[str, Any] = {}
+            if meta.counts_json:
+                try:
+                    counts = json.loads(meta.counts_json) or {}
+                except Exception:  # noqa: BLE001 — 损坏的 counts 不影响探活
+                    counts = {}
+            today = (now or datetime.now()).date()
+            stale_days = (today - meta.as_of).days
+            payload = {
+                "ok": True,
+                "ready": True,
+                "as_of": meta.as_of.isoformat(),
+                "stale_days": stale_days,
+                "stale": stale_days > WAREHOUSE_STALE_DAYS,
+                "stale_threshold_days": WAREHOUSE_STALE_DAYS,
+                "needs_recalc": bool(counts.get("needs_recalc", False)),
+                "fin_max_tag": counts.get("fin_max_tag"),
+            }
+    except Exception:  # noqa: BLE001 — 探活失败不得让 /health 500
+        payload = {"ok": False}
+    finally:
+        if db is not None:
+            try:
+                db.close()
+            except Exception:  # noqa: BLE001
+                pass
+    _health_cache["at"] = time.monotonic()
+    _health_cache["payload"] = payload
+    return dict(payload)
 
 
 def factor_validation(db) -> Dict[str, Any]:

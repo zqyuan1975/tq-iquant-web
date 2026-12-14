@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
 import struct
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
@@ -36,9 +37,13 @@ from ..model import (
 LAYER = "data"
 
 #: 分钟库 schema 版本（core/services/minute_download/store.py 的 SCHEMA_VERSION）
-MINUTE_SCHEMA_VERSION = "2"
+MINUTE_SCHEMA_VERSION = "3"
 #: 分钟库陈旧阈值（自然日）
 MINUTE_STALE_DAYS = 5
+#: 本地 .lc1 分钟文件 mtime 落后阈值（与 native_minute.LOCAL_MINUTE_STALE_DAYS 一致）
+LOCAL_MINUTE_STALE_DAYS = 3
+#: 本地 .lc1 抽样文件数（目录下动辄上千个，逐个 stat 没必要）
+LOCAL_MINUTE_SAMPLE_LIMIT = 60
 #: 日线收盘与 1m 末日收盘允许的相对偏离
 DAILY_CLOSE_TOLERANCE = 0.005
 #: 抽样只数（稳定抽样：间隔取样，避免只覆盖代码段一隅）
@@ -53,6 +58,11 @@ CHAN_SUBMITTED_MINUTES = 60
 SLOT_PENDING_HOURS = 4
 #: 对账报告陈旧阈值（自然日）
 RECON_REPORT_STALE_DAYS = 7
+#: 选股宽库（外部产物）陈旧阈值（自然日）：超过即视为停更
+WAREHOUSE_STALE_DAYS = 7
+#: 字段级完整性抽查的关键列（整列为空时选股照跑，但该因子实际已失效）
+WAREHOUSE_NULL_COLUMNS = ("name", "sector_name", "close", "volatility_pct",
+                          "max_drawdown_pct")
 
 
 def _finding(code: str, severity: str, title: str, detail: str = "",
@@ -114,6 +124,17 @@ def check_minute_schema(paths) -> List[Finding]:
     finally:
         conn.close()
     if str(version) != MINUTE_SCHEMA_VERSION:
+        # 2 → 3 只新增派生表 minute_day_stats（行/票日统计），bar 读写口径不变；
+        # 旧库在第一次分钟内写入时自动升级，这里降为 hint，避免升级前误报风险。
+        if str(version) == "2":
+            return [_finding(
+                code="minute_schema_version",
+                severity=HINT,
+                title="分钟库待升级到 schema 3（仅新增日统计表）",
+                detail="库内为 '2'，代码期望 '3'；1m 读写口径不变，"
+                       "首次分钟写入会自动升级并聚合一次日统计。",
+                subject="minute_meta.schema_version",
+            )]
         return [_finding(
             code="minute_schema_version", severity=RISK,
             title="分钟库 schema_version 与代码口径不一致",
@@ -233,6 +254,49 @@ def check_minute_freshness(paths) -> List[Finding]:
     return []
 
 
+def check_local_minute_files(paths) -> List[Finding]:
+    """本地 ``.lc1`` 最后写入时刻（只 stat，不解析二进制）。
+
+    末级本地分钟源（通达信本地原生）是否有当日数据，完全取决于外部「数据下载
+    工具」是否在跑；平台此前只能等 180s 停滞才发现。这里用文件 mtime 给出
+    「工具疑似未开启」的提前信号——它是外部约束，不是本平台能自愈的故障。
+    """
+    tdx_root = _tdx_root(paths)
+    if tdx_root is None:
+        raise CheckSkipped("未找到通达信目录（config.tdx_path / D:\\zd_zyb）")
+    files: List[Path] = []
+    for exchange in ("sh", "sz", "bj"):
+        folder = tdx_root / "vipdoc" / exchange / "minline"
+        if folder.is_dir():
+            files.extend(folder.glob("*.lc1"))
+    if not files:
+        raise CheckSkipped("未找到本地 .lc1 分钟文件（vipdoc/*/minline）")
+    step = max(1, len(files) // LOCAL_MINUTE_SAMPLE_LIMIT)
+    sample = files[::step][:LOCAL_MINUTE_SAMPLE_LIMIT]
+    newest: Optional[Tuple[float, str]] = None
+    for path in sample:
+        try:
+            mtime = path.stat().st_mtime
+        except OSError:
+            continue
+        if newest is None or mtime > newest[0]:
+            newest = (mtime, path.name)
+    if newest is None:
+        raise CheckSkipped("本地 .lc1 文件全部无法读取")
+    newest_dt = dt.datetime.fromtimestamp(newest[0])
+    age = (dt.date.today() - newest_dt.date()).days
+    if age <= LOCAL_MINUTE_STALE_DAYS:
+        return []
+    return [_finding(
+        code="local_minute_stale", severity=RISK,
+        title="本地分钟文件长时间未写入（数据下载工具疑似未开启）",
+        detail=f"抽样 {len(sample)} 个 .lc1，最新写入 {newest_dt:%Y-%m-%d %H:%M}"
+               f"（{newest[1]}，{age} 天前）。末级本地分钟源没有当日数据时，"
+               "实盘 1m 只能靠自有库与快照合成兜底。",
+        subject=str(tdx_root), count=age,
+    )]
+
+
 # ----------------------------------------------------------------------
 # 日线收盘 vs 1m 当日汇总
 # ----------------------------------------------------------------------
@@ -288,6 +352,19 @@ def _tdx_root(paths) -> Optional[Path]:
                 return candidate
     default = Path("D:\\zd_zyb")
     return default if default.exists() else None
+
+
+def _wide_build_enabled(paths) -> bool:
+    """盘后自动构建宽库是否开启（``selection_wide_build.enabled``，仅供文案）。"""
+    text = read_text(paths.config_path)
+    if not text:
+        return False
+    try:
+        cfg = yaml.safe_load(text) or {}
+    except yaml.YAMLError:
+        return False
+    section = (cfg or {}).get("selection_wide_build") or {}
+    return bool(section.get("enabled", False)) if isinstance(section, dict) else False
 
 
 def check_daily_vs_minute(paths) -> List[Finding]:
@@ -593,11 +670,247 @@ def check_deferred_orders(paths) -> List[Finding]:
         conn.close()
 
 
+def check_selection_warehouse(paths) -> List[Finding]:
+    """条件选股宽库（外部产物）：陈旧 / 待重算 / 字段级完整性。
+
+    宽库由外部工具导入，平台只能判断「导没导入」。此前陈旧天数只在
+    ``/selection/data-status`` 上展示，不进自检也不告警——停更一个月照样
+    「就绪」；字段级完整性更是零校验，某关键列整列为空也能跑出一版选股。
+
+    这里全部只读（``mode=ro``），列名走常量、表名走白名单，不做任何写操作。
+    """
+    conn = _open_devdb(paths)
+    try:
+        tables = {str(row[0]) for row in query(
+            conn, "select name from sqlite_master where type='table'")}
+        if "selection_wh_meta" not in tables:
+            raise CheckSkipped("未找到选股导入仓（selection_wh_meta）")
+        rows = query(
+            conn, "select as_of, counts_json, stock_count from selection_wh_meta "
+                  "limit 1")
+        if not rows:
+            return [_finding(
+                code="selection_warehouse_absent", severity=HINT,
+                title="选股宽库尚未导入",
+                detail="条件选股入口会直接拒绝运行（不会静默少选）；如需选股请先导入宽库。",
+                subject="selection_wh_meta",
+            )]
+        as_of_text, counts_json, stock_count = rows[0]
+        findings: List[Finding] = []
+        try:
+            counts = json.loads(counts_json) if counts_json else {}
+        except (TypeError, ValueError):
+            counts = {}
+        counts = counts if isinstance(counts, dict) else {}
+
+        as_of: Optional[dt.date] = None
+        try:
+            as_of = dt.date.fromisoformat(str(as_of_text)[:10])
+        except (TypeError, ValueError):
+            findings.append(_finding(
+                code="selection_warehouse_bad_as_of", severity=HINT,
+                title="选股宽库快照日无法解析",
+                detail=f"selection_wh_meta.as_of={as_of_text!r}，陈旧天数无法判断。",
+                subject="selection_wh_meta.as_of",
+            ))
+        if as_of is not None:
+            stale = (dt.date.today() - as_of).days
+            if stale > WAREHOUSE_STALE_DAYS:
+                auto_build = _wide_build_enabled(paths)
+                findings.append(_finding(
+                    code="selection_warehouse_stale", severity=RISK,
+                    title="选股宽库长时间未更新（外部产物停更）",
+                    detail=f"快照日 {as_of.isoformat()}（{stale} 天前，阈值 "
+                           f"{WAREHOUSE_STALE_DAYS} 天）。宽库停更后选股仍会「正常」"
+                           "跑完，但用的是旧快照，选出的票与当前市场脱节。"
+                           + ("盘后自动构建已开启，检查 15:30 那轮为何没成功。"
+                              if auto_build else
+                              "盘后自动构建未开启（selection_wide_build.enabled=false），"
+                              "只能人工点「构建宽库」。"),
+                    subject=as_of.isoformat(), count=stale,
+                ))
+        if counts.get("needs_recalc"):
+            findings.append(_finding(
+                code="selection_warehouse_needs_recalc", severity=HINT,
+                title="选股宽库标记为待重算",
+                detail="导入时检测到派生指标（波动率/回撤等）缺失，建议重新构建宽库。",
+                subject="selection_wh_meta.counts_json",
+            ))
+        if not counts.get("fin_max_tag"):
+            findings.append(_finding(
+                code="selection_warehouse_no_fin_tag", severity=HINT,
+                title="选股宽库缺少财报期次标签",
+                detail="无法判断财报是否已更新到最新披露期，财务因子可能停在旧报告期。",
+                subject="selection_wh_meta.counts_json",
+            ))
+
+        total = int(stock_count or 0)
+        if total <= 0:
+            total = int(scalar(conn, "select count(*) from selection_wh_stocks",
+                               (), 0) or 0)
+        if total <= 0:
+            findings.append(_finding(
+                code="selection_warehouse_empty", severity=RISK,
+                title="选股宽库成分表为空",
+                detail="元数据认为已导入，但 selection_wh_stocks 没有任何行。",
+                subject="selection_wh_stocks",
+            ))
+            return findings
+
+        columns = {str(row[1]) for row in query(
+            conn, "pragma table_info(selection_wh_stocks)")}
+        for col in WAREHOUSE_NULL_COLUMNS:
+            if col not in columns:
+                continue
+            nulls = int(scalar(
+                conn, f"select count(*) from selection_wh_stocks where {col} is null",
+                (), 0) or 0)
+            if not nulls:
+                continue
+            rate = nulls / total
+            if nulls >= total:
+                findings.append(_finding(
+                    code="selection_warehouse_column_empty", severity=RISK,
+                    title=f"选股宽库关键列整列为空：{col}",
+                    detail=f"{col} 全表 {total} 行为空，依赖该列的因子实际已失效，"
+                           "但选股会照常跑完（结果无区分度）。",
+                    subject=f"selection_wh_stocks.{col}", count=total,
+                ))
+            elif rate > 0.2:
+                findings.append(_finding(
+                    code="selection_warehouse_column_sparse", severity=HINT,
+                    title=f"选股宽库关键列缺失较多：{col}",
+                    detail=f"{col} 空值 {nulls}/{total}（{rate:.1%}），"
+                           "该因子在多数标的上不可用。",
+                    subject=f"selection_wh_stocks.{col}", count=nulls,
+                ))
+
+        for table, col, label in (
+            ("selection_wh_fin", "last_tag_time", "财报期次"),
+            ("selection_wh_dividend", "last_ex_date", "分红除权日"),
+        ):
+            if table not in tables:
+                continue
+            all_rows = int(scalar(conn, f"select count(*) from {table}", (), 0) or 0)
+            if not all_rows:
+                findings.append(_finding(
+                    code=f"selection_warehouse_{table}_empty", severity=HINT,
+                    title=f"选股宽库 {table} 为空",
+                    detail=f"{label}维度整表缺失，相关因子无法计算。",
+                    subject=table,
+                ))
+                continue
+            nulls = int(scalar(
+                conn, f"select count(*) from {table} where {col} is null", (), 0) or 0)
+            if nulls >= all_rows:
+                findings.append(_finding(
+                    code=f"selection_warehouse_{table}_column_empty",
+                    severity=RISK,
+                    title=f"选股宽库 {label}整列为空",
+                    detail=f"{table}.{col} 全表 {all_rows} 行为空，{label}维度不可用。",
+                    subject=f"{table}.{col}", count=all_rows,
+                ))
+        return findings
+    finally:
+        conn.close()
+
+
+def _index_stale_days(paths) -> int:
+    """指数池陈旧阈值（``pool_change_detect.index_stale_days``，默认 10 天）。"""
+    text = read_text(paths.config_path)
+    if not text:
+        return 10
+    try:
+        cfg = yaml.safe_load(text) or {}
+    except yaml.YAMLError:
+        return 10
+    section = (cfg or {}).get("pool_change_detect") or {}
+    try:
+        return max(1, int(section.get("index_stale_days", 10)))
+    except (AttributeError, TypeError, ValueError):
+        return 10
+
+
+def check_index_pool_sync(paths) -> List[Finding]:
+    """指数成分池同步新鲜度：``synced_at`` 超阈值 / 从未同步。
+
+    指数调样是客观事件（每年 6/12 月生效），成分若停在旧快照，PIT 回测与实盘
+    都按旧成分切区间且**不会报错**。这里只看 ``stock_pools.synced_at``，零联网。
+    """
+    conn = _open_devdb(paths)
+    try:
+        tables = {str(row[0]) for row in query(
+            conn, "select name from sqlite_master where type='table'")}
+        if "stock_pools" not in tables:
+            raise CheckSkipped("未找到 stock_pools 表")
+        rows = query(
+            conn,
+            "select code, name, synced_at from stock_pools "
+            "where source='tq_index' order by code")
+        if not rows:
+            return [_finding(
+                code="index_pool_missing", severity=HINT,
+                title="没有指数成分池",
+                detail="stock_pools 中没有 source='tq_index' 的池；运行时首访会补种，"
+                       "未同步时成分数为 0。",
+                subject="stock_pools",
+            )]
+        threshold = _index_stale_days(paths)
+        today = dt.date.today()
+        never: List[str] = []
+        aged: List[Tuple[int, str, str]] = []
+        for code, name, synced_at in rows:
+            if not synced_at:
+                never.append(str(code))
+                continue
+            try:
+                day = dt.date.fromisoformat(str(synced_at)[:10])
+            except ValueError:
+                never.append(str(code))
+                continue
+            aged.append(((today - day).days, str(code), str(name or "")))
+        aged.sort(reverse=True)
+        findings: List[Finding] = []
+        if never and len(never) == len(rows):
+            findings.append(_finding(
+                code="index_pool_never_synced", severity=RISK,
+                title="指数成分池从未同步",
+                detail=f"{len(rows)} 个指数池 synced_at 全为空：成分表为空/未更新，"
+                       "按指数池选股的组合与 PIT 区间都不可用。",
+                subject="stock_pools", count=len(rows),
+                samples=truncate(never),
+            ))
+            return findings
+        if never:
+            findings.append(_finding(
+                code="index_pool_partially_unsynced", severity=HINT,
+                title="部分指数池从未同步",
+                detail=f"{len(never)}/{len(rows)} 个指数池没有同步记录。",
+                subject="stock_pools", count=len(never),
+                samples=truncate(never),
+            ))
+        stale = [item for item in aged if item[0] > threshold]
+        if stale:
+            findings.append(_finding(
+                code="index_pool_stale", severity=RISK,
+                title="指数成分池长时间未同步",
+                detail=f"最久 {stale[0][0]} 天未同步（阈值 {threshold} 天），"
+                       f"共 {len(stale)} 个池超期。指数调样后成分未更新时，"
+                       "PIT 回测/实盘仍按旧成分切区间且不会报错。",
+                subject="stock_pools", count=len(stale),
+                samples=truncate(f"{code} {name} {days}天" for days, code, name in stale),
+            ))
+        return findings
+    finally:
+        conn.close()
+
+
 def run(paths, options) -> List[CheckResult]:
     return [
         _guard("minute_schema", lambda: check_minute_schema(paths)),
         _guard("minute_gap_ledger", lambda: check_minute_gap_ledger(paths)),
         _guard("minute_freshness", lambda: check_minute_freshness(paths)),
+        _guard("local_minute_files", lambda: check_local_minute_files(paths)),
         _guard("daily_vs_minute", lambda: check_daily_vs_minute(paths)),
         _guard("snapshot_time_semantics",
                lambda: check_snapshot_time_semantics(paths)),
@@ -606,4 +919,6 @@ def run(paths, options) -> List[CheckResult]:
                lambda: check_external_signal_ledger(paths)),
         _guard("order_sheet_ledger", lambda: check_order_sheet_ledger(paths)),
         _guard("deferred_orders", lambda: check_deferred_orders(paths)),
+        _guard("selection_warehouse", lambda: check_selection_warehouse(paths)),
+        _guard("index_pool_sync", lambda: check_index_pool_sync(paths)),
     ]

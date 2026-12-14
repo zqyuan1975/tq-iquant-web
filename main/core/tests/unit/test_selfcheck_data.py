@@ -95,7 +95,7 @@ def _paths(tmp_path, **overrides) -> Paths:
     return Paths.resolve(tmp_path, **base)
 
 
-def _make_minute_store(path, version="2", codes=("000001", "600000"),
+def _make_minute_store(path, version="3", codes=("000001", "600000"),
                        day="2026-11-30"):
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path)
@@ -133,6 +133,16 @@ def test_minute_schema_version_mismatch_is_risk(tmp_path):
     findings = db.check_minute_schema(_paths(tmp_path))
     assert [f.code for f in findings] == ["minute_schema_version"]
     assert findings[0].severity == RISK
+
+
+def test_minute_schema_v2_is_hint_not_risk(tmp_path):
+    """2→3 只加派生表，旧库在首次写入自动升级：不该在升级前报风险。"""
+    store = tmp_path / "data" / "minute_store.sqlite3"
+    _make_minute_store(store, version="2")
+    findings = db.check_minute_schema(_paths(tmp_path))
+    assert [f.code for f in findings] == ["minute_schema_version"]
+    assert findings[0].severity == HINT
+    assert "自动升级" in findings[0].detail
 
 
 def test_minute_schema_ok(tmp_path):
@@ -293,3 +303,62 @@ def test_run_reports_skipped_for_missing_database(tmp_path):
     assert statuses["minute_schema"] == "skipped"
     # 跳过不是失败，但也不能伪装成通过
     assert all(r.status != "error" for r in results)
+
+
+# ---------------------------------------------------------------------------
+# 指数成分池同步新鲜度
+# ---------------------------------------------------------------------------
+
+INDEX_POOL_SCHEMA = """
+CREATE TABLE stock_pools (
+    id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+    synced_at TEXT, created_at TEXT, source TEXT, index_code TEXT,
+    dynamic_membership INTEGER NOT NULL DEFAULT 0, member_digest TEXT,
+    member_version INTEGER NOT NULL DEFAULT 0, last_change_at TEXT);
+"""
+
+
+def _make_index_db(path, rows):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.executescript(INDEX_POOL_SCHEMA)
+    conn.executemany(
+        "insert into stock_pools(code, name, synced_at, source) values(?,?,?,?)",
+        [(code, name, synced_at, "tq_index") for code, name, synced_at in rows])
+    conn.commit()
+    conn.close()
+
+
+def _days_ago(days: int) -> str:
+    day = datetime.date.today() - datetime.timedelta(days=days)
+    return f"{day.isoformat()} 15:30:00"
+
+
+def test_index_pool_never_synced_is_risk(tmp_path):
+    _make_index_db(tmp_path / "data" / "dev.db",
+                   [("000300", "沪深300", None), ("399370", "国证成长", None)])
+
+    findings = db.check_index_pool_sync(_paths(tmp_path))
+
+    assert [f.code for f in findings] == ["index_pool_never_synced"]
+    assert findings[0].severity == RISK
+
+
+def test_index_pool_stale_is_risk(tmp_path):
+    _make_index_db(tmp_path / "data" / "dev.db", [
+        ("000300", "沪深300", _days_ago(3)),
+        ("399370", "国证成长", _days_ago(40)),
+    ])
+
+    findings = db.check_index_pool_sync(_paths(tmp_path))
+
+    assert [f.code for f in findings] == ["index_pool_stale"]
+    assert findings[0].severity == RISK
+    assert findings[0].count == 1
+
+
+def test_index_pool_fresh_has_no_finding(tmp_path):
+    _make_index_db(tmp_path / "data" / "dev.db",
+                   [("000300", "沪深300", _days_ago(1))])
+
+    assert db.check_index_pool_sync(_paths(tmp_path)) == []
