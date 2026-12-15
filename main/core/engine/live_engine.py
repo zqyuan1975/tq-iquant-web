@@ -1466,7 +1466,8 @@ class LiveEngine:
         # _last_backfill_time。事件发射经 self._emit 回调注入（不反向 import LiveEngine）。
         # 引擎保留全部同名方法/属性为薄委托，既有测试直连穿透。
         self._order_machine = OrderStateMachine(
-            self.ctx, self._emit, resolve_attribution=self._resolve_attribution)
+            self.ctx, self._emit, resolve_attribution=self._resolve_attribution,
+            on_external_deals=self._cancel_deferred_covered_by_external)
         # 熔断编排协作者（0010 步骤 4）：每 bar update_peak/max_drawdown、日终 daily_loss、
         # 计数持久化、3 次转手动、手动恢复、重启读回归 BreakerService。持有 _breaker_count_written。
         # 事件发射经 self._emit 回调注入（不反向 import LiveEngine）。引擎保留同名薄委托。
@@ -15206,6 +15207,26 @@ class LiveEngine:
             # 未发出、无重复成交风险；人工核对收敛后可安全重排（P0-1 2026-11-24）
             order._safe_to_retry = True
             return
+        # 外部/人工成交覆盖闸（2026-12-15）：同一逻辑单已由人工在客户端点发送成交
+        # 并记为 external_deal → 绝不再重复报同一单。deferred 重放路径因
+        # _deferred_retry_count>0 会跳过下方 bought_today 排重（同单续做语义），
+        # 导致「集合竞价手动成交 + 09:30 开盘档又报一次」。BUY/SELL 对称。
+        ext_cover = self._external_trade_cover(
+            db, order.portfolio_id, order.strategy_id, order.stock_code, op,
+            order.signal_bar_date
+            or (order.bar_time.date() if order.bar_time is not None else None))
+        if ext_cover > 0 and ext_cover >= int(order.quantity or 0):
+            logger.warning(
+                "skip duplicate %s %s %s: already covered by external/manual "
+                "trade %d shares (order qty %s, session %s)",
+                op.upper(), order.stock_code, order.signal_name, ext_cover,
+                order.quantity, self.session_id)
+            self._rec_live(
+                "external_covered", "block", portfolio, order,
+                message="人工/外部成交已覆盖本单（累计 %d 股）→ 跳过重复报单"
+                        % ext_cover)
+            order._submit_reason = "人工/外部成交已覆盖（%d 股）" % ext_cover
+            return
         # 批次1 外部信号改造：BUY 槽位/排重闸（SELL 不受限——风控卖出必须放行）。
         # ① 槽位闸：已持仓数 + 本策略在途 BUY 单数 >= max_positions → 拦截
         # （portfolio.on_bar 的 OPEN 闸用内存 _pending_orders 口径，此处用 DB
@@ -16852,6 +16873,103 @@ class LiveEngine:
             row.status = "canceled"
             row.error_message = ("released_not_submitted: %s" % reason)[:500]
             order._deferred_row_id = None
+
+    def _external_trade_cover(
+        self, db: Session, portfolio_id: int, strategy_id: int,
+        stock_code: str, trade_type: str, since_day=None,
+    ) -> int:
+        """人工/外部成交（order_type=external）对某逻辑单的累计覆盖股数。
+
+        2026-12-15 真机防重：集合竞价 4 笔日线 BUY 自动确认失败进 deferred，人工在
+        客户端「全部发送」已成交并补记为 external_deal；重启恢复 deferred 后 09:30
+        开盘档又放行 → 连续竞价重复报单（603680 再买 6000、600841 再买 6500 等）。
+        口径：同 session + 同组合 + 同策略 + 同股票 + 同方向，成交时间不早于信号日
+        00:00，且关联平台单 order_type='external'。返回累计股数（不覆盖新信号）。
+        """
+        try:
+            q = (
+                db.query(LiveTrade.quantity)
+                .join(LiveOrder, LiveTrade.live_order_id == LiveOrder.id)
+                .filter(
+                    LiveTrade.live_session_id == self.session_id,
+                    LiveTrade.portfolio_strategy_id == portfolio_id,
+                    LiveTrade.strategy_id == strategy_id,
+                    LiveTrade.stock_code == stock_code,
+                    LiveTrade.trade_type == str(trade_type or "").lower(),
+                    LiveOrder.order_type == "external",
+                )
+            )
+            if since_day is not None:
+                if isinstance(since_day, datetime):
+                    since_day = since_day.date()
+                q = q.filter(LiveTrade.trade_time >= datetime.combine(
+                    since_day, datetime.min.time()))
+            return sum(int(qty or 0) for (qty,) in q.all())
+        except Exception:  # noqa: BLE001
+            logger.exception("external trade cover query failed (session %s)",
+                             self.session_id)
+            return 0
+
+    def _cancel_deferred_covered_by_external(self, db: Session) -> int:
+        """把已由人工/外部成交覆盖的 deferred 单撤销（内存队列 + DB 行）。
+
+        由 OrderStateMachine.record_external_deals 补记完成后回调（deals 池）；
+        recover 另有逐行同口径检查。撤销后不再进入 09:30 开盘档/次日放行，避免
+        「手动已发送成交 + 平台再报一次」的双份委托。
+        """
+        try:
+            rows = db.query(LiveOrder).filter(
+                LiveOrder.live_session_id == self.session_id,
+                LiveOrder.status == "deferred",
+            ).all()
+        except Exception:  # noqa: BLE001
+            logger.exception("deferred external reconcile query failed (session %s)",
+                             self.session_id)
+            return 0
+        canceled: List[int] = []
+        with self._book_lock:
+            for lo in rows:
+                qty = int(lo.quantity or 0)
+                if qty <= 0:
+                    continue
+                since = lo.bar_time.date() if lo.bar_time else None
+                cover = self._external_trade_cover(
+                    db, lo.portfolio_strategy_id, lo.strategy_id, lo.stock_code,
+                    lo.trade_type, since)
+                if cover < qty:
+                    continue
+                lo.status = "canceled"
+                lo.error_message = (
+                    "external_covered: 人工/外部成交已覆盖（累计 %d 股），"
+                    "同一逻辑单已成交，撤销 deferred 防重复报单" % cover)[:500]
+                canceled.append(lo.id)
+                for o in list(self._signal_bar_deferred):
+                    if (getattr(o, "_deferred_row_id", None) == lo.id
+                            or (o.portfolio_id == lo.portfolio_strategy_id
+                                and o.strategy_id == lo.strategy_id
+                                and o.stock_code == lo.stock_code
+                                and o.trade_type.value.lower()
+                                == (lo.trade_type or "").lower()
+                                and int(o.quantity or 0) == qty)):
+                        try:
+                            self._signal_bar_deferred.remove(o)
+                        except ValueError:
+                            pass
+            if canceled:
+                try:
+                    db.commit()
+                except Exception:  # noqa: BLE001
+                    db.rollback()
+                    logger.exception(
+                        "deferred external reconcile commit failed (session %s)",
+                        self.session_id)
+                    return 0
+        if canceled:
+            logger.warning(
+                "deferred reconciled: %d 单已由人工/外部成交覆盖 → 撤销，不再放行报单 "
+                "(session %s, rows=%s)",
+                len(canceled), self.session_id, sorted(canceled))
+        return len(canceled)
 
     def _find_duplicate_deferred_row(
         self, db: Session, order: OrderEvent
@@ -18970,6 +19088,7 @@ class LiveEngine:
         stale_meta: List[tuple] = []
         stale_dropped = 0
         duplicate_dropped = 0
+        covered_dropped = 0
         seen_keys: Set[tuple] = set()
         for lo in deferred_rows:
             # C 陈旧 deferred 丢弃（恢复期兜底）：bar_time 早于「上一交易日」的单不再
@@ -19018,6 +19137,24 @@ class LiveEngine:
                 )
                 continue
             seen_keys.add(key)
+            # 外部/人工成交覆盖（2026-12-15）：该逻辑单已由人工点发送成交并补记为
+            # external_deal → 重启不再恢复为 deferred（否则开盘档/次日再报一次）。
+            _cov_day = lo.bar_time.date() if lo.bar_time is not None else None
+            _cov = self._external_trade_cover(
+                db, lo.portfolio_strategy_id, lo.strategy_id, lo.stock_code,
+                lo.trade_type, _cov_day)
+            if int(lo.quantity or 0) > 0 and _cov >= int(lo.quantity or 0):
+                lo.status = "canceled"
+                lo.error_message = (
+                    "external_covered: 重启恢复时发现人工/外部成交已覆盖（累计 %d 股），"
+                    "撤销 deferred 防重复报单" % _cov)[:500]
+                covered_dropped += 1
+                logger.warning(
+                    "recover: drop covered deferred id=%s %s %s qty=%s "
+                    "(external filled %d; session %s)",
+                    lo.id, lo.trade_type, lo.stock_code, lo.quantity,
+                    _cov, self.session_id)
+                continue
             # 隐式契约（P1#11，2026-11-16，刻意不新增列）：`live_orders` **没有**
             # signal_bar_date 列——deferred 单的「信号 bar 日」一律由 bar_time.date()
             # 重建（defer 定义即 signal_bar_date=bar_time 当日；_requeue_rejected_order
@@ -19070,6 +19207,11 @@ class LiveEngine:
                 "recover: %d deferred daily-signal order(s) restored, %d stale "
                 "dropped, %d duplicate dropped (session %s; rows kept in DB)",
                 len(kept_meta), stale_dropped, duplicate_dropped, self.session_id)
+            if covered_dropped:
+                logger.warning(
+                    "recover: %d deferred row(s) dropped: already covered by "
+                    "external/manual trade (session %s)",
+                    covered_dropped, self.session_id)
         # P0（2026-11-09）：陈旧 deferred 丢弃必须可见——旧实现只留 WARNING 日志，
         # 重启后单子静默消失（工作台无事件）。逐单发 risk 事件 +（可选）TQ 告警。
         for m in stale_meta:

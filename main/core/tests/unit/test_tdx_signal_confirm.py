@@ -937,3 +937,66 @@ def test_verify_clicked_row_uses_hit_profile(monkeypatch):
 
 
 
+
+
+# ---------------------------------------- 2026-12-15 时间/价格 OCR 缺失兜底
+
+
+def _strip_words(words, *, time=False, price=False, buttons=False):
+    out = []
+    for w in words:
+        text, x, y, _w, _h = w
+        if time and x < 160:
+            continue
+        if price and 615 <= x <= 655:
+            continue
+        if buttons and w[1] >= 670:
+            continue
+        out.append(w)
+    return out
+
+
+def test_match_row_allows_missing_time_when_new_row_unique():
+    """行时间 OCR 碎片（无 09:30:44）但代码+数量+价格+发送均对且唯一 → 命中。"""
+    words = _strip_words(
+        _row_words("0020S6", "300", "14", "52", "42", 220), time=True)
+    rows = _rows(words)
+    hit = _match_row(rows, SPEC)
+    assert hit is not None
+    assert hit.code == "002056" and hit.volume == "300"
+
+
+def test_match_row_allows_missing_time_and_price_when_new_row_unique():
+    """时间与价格列同时读不出，仅凭代码+数量+待发送按钮且扣除基线后唯一 → 命中。"""
+    words = _strip_words(
+        _row_words("0020S6", "300", "14", "52", "42", 220),
+        time=True, price=True)
+    rows = _rows(words)
+    assert rows[0].seconds is None and rows[0].price is None
+    hit = _match_row(rows, SPEC, baseline=())
+    assert hit is not None and hit.volume == "300"
+    # 同帧存在两条待发送同量行（时间/价格均不可读）→ 多候选不猜，拒绝点击
+    words2 = _strip_words(
+        _row_words("0020S6", "300", "14", "52", "42", 340),
+        time=True, price=True)
+    rows2 = _rows(words, words2)
+    assert len(rows2) == 2
+    assert _match_row(rows2, SPEC, baseline=()) is None
+    # 价格可读但不符的待发送行（时间缺失）→ 仍拒绝（价格冲突不放行）
+    bad = _rows(_strip_words(
+        _row_words("0020S6", "300", "14", "52", "42", 220, price="18.00"),
+        time=True))
+    assert _match_row(bad, SPEC, baseline=()) is None
+
+
+def test_verify_clicked_row_true_when_pending_buttons_removed(monkeypatch):
+    """点击后同行指纹仍在但操作列按钮消失（已发送 OCR 读不出）→ 判定已发送。"""
+    full = _rows(_row_words("0020S6", "300", "14", "52", "42", 220))
+    hit = full[0]
+    c = TdxSignalConfirmer(timeout=0.2)
+    monkeypatch.setattr(
+        c, "_read_rows",
+        lambda _w, **_kw: _rows(_strip_words(
+            _row_words("0020S6", "300", "14", "52", "42", 220), buttons=True)))
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+    assert c._verify_clicked_row(_win(), hit) is True

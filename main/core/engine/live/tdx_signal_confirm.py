@@ -747,7 +747,7 @@ def _match_row(rows: Sequence[Row], spec: SignalSpec,
         if row.code != spec.code6:
             if row.code or not spec.seconds:
                 continue
-            if row.volume != vol or row.send is None or want_price <= 0:
+            if row.volume != vol or row.send is None or row.sent or want_price <= 0:
                 continue
             if row.direction and row.direction != spec.direction:
                 continue
@@ -763,7 +763,7 @@ def _match_row(rows: Sequence[Row], spec: SignalSpec,
             continue
         if row.direction and row.direction != spec.direction:
             continue
-        if row.send is None:
+        if row.send is None or row.sent:
             continue
         t = row.seconds
         if t is None:
@@ -811,6 +811,46 @@ def _match_row(rows: Sequence[Row], spec: SignalSpec,
             "唯一命中降级匹配（行时间 %s 价格 %s 数量 %s）",
             _fmt_row_seconds(loose[0][2].seconds), loose[0][2].price, vol)
         return loose[0][2]
+    # 2026-12-15 真机加固：默认/换档 OCR 常把行时间（09:30:44 → 「30」「44」）或
+    # 价格（38.14 → 「3」「&」「14」）读丢。旧逻辑对 t=None 直接跳过（哪怕扣基线
+    # 后窗口里只有这一条带『发送』按钮的新行），委托停滞留、无人点击。
+    # 最后一道兜底 =「扣基线后的待发送新行唯一」：仍带『发送』按钮（非已发送）、
+    # 数量精确一致；代码可读才校验（必须一致，读不出放行）、方向可读才校验、价格
+    # 可读必须一致（读不出仅在 allow_price_missing 时放行）、时间可读必须在窗口
+    # 内（读不出不拦）。候选必须**恰好 1 条**，多候选/0 条一律不点（宁漏不误）。
+    relaxed: List[Row] = []
+    for row in _subtract_baseline(rows, baseline or ()):
+        if row.send is None or row.sent:
+            continue
+        if row.volume != vol:
+            continue
+        if row.code and row.code != spec.code6:
+            continue
+        if row.direction and row.direction != spec.direction:
+            continue
+        if want_price > 0:
+            row_price = row.price
+            if row_price is None:
+                if not allow_price_missing:
+                    continue
+            elif abs(row_price - want_price) > _PRICE_TOL:
+                continue
+        t = row.seconds
+        if t is not None and spec.seconds is not None:
+            if floor is not None and t < floor:
+                continue
+            if _seconds_diff(t, spec.seconds) > tol_seconds:
+                continue
+        relaxed.append(row)
+    if len(relaxed) == 1:
+        row = relaxed[0]
+        logger.warning(
+            "tdx 交易信号：按「待发送新行唯一」兜底命中（代码 %s 数量 %s 价格 %s "
+            "行时间 %s；时间/价格 OCR 缺失不参与判定）",
+            row.code or "?", row.volume,
+            row.price if row.price is not None else "?",
+            _fmt_row_seconds(row.seconds))
+        return row
     return None
 
 
@@ -832,7 +872,8 @@ def _price_unreadable_rows(rows: Sequence[Row], spec: SignalSpec,
     vol = str(int(spec.volume))
     out: List[Row] = []
     for row in _subtract_baseline(rows, baseline or ()):
-        if row.code != spec.code6 or row.volume != vol or row.send is None:
+        if row.code != spec.code6 or row.volume != vol or row.send is None \
+                or row.sent:
             continue
         if row.direction and row.direction != spec.direction:
             continue
@@ -1874,6 +1915,15 @@ class TdxSignalConfirmer:
             return True
         if any(r.sent for r in same):
             logger.info("tdx 确认：OCR 判定路径=行尾按钮已变『已发送』")
+            return True
+        # 2026-12-15：同行指纹仍在但操作列按钮全不可读（既无『发送』也无『取消』）
+        # → 客户端已把按钮区换成『已发送』/行已撤，只是 OCR 没读出文字（真机
+        # 09:31:05 603171 实证：点击实际生效、委托表已有该单，复核却误判 False →
+        # 等满超时认领失败 → 重排/再报一次）。仍能读出待发送按钮才算 False。
+        if not any(r.send is not None or r.cancel is not None for r in same):
+            logger.info(
+                "tdx 确认：OCR 判定路径=同行仍在但操作列已无待发送『发送/取消』按钮"
+                "（已发送或已取消）")
             return True
         # 预期降级：CEF 重绘后 OCR 常把按钮读回『发送』（2026-11-09 实测：
         # 点击后已报柜台 status=50、资金已冻结，OCR 仍报『发送』）。此时不

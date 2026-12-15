@@ -273,7 +273,8 @@ class OrderStateMachine:
     """
 
     def __init__(self, ctx: EngineContext, emit: Callable[[str, dict], None],
-                 resolve_attribution: Optional[Callable[[str], Optional[tuple]]] = None):
+                 resolve_attribution: Optional[Callable[[str], Optional[tuple]]] = None,
+                 on_external_deals: Optional[Callable[[object], None]] = None):
         self._ctx = ctx
         # SSE 事件发射回调（LiveEngine 注入 self._emit，走 EventBus）。
         self._emit = emit
@@ -281,6 +282,9 @@ class OrderStateMachine:
         # 与 _import_external_positions 同一口径（LiveEngine 注入 _strategy_ctx_for_code），
         # 未注入时退化为「首个组合的首个策略」，都没有则该笔成交只记 WARN 不入库。
         self._resolve_attribution = resolve_attribution
+        # 外部/人工成交落库后的回调（LiveEngine 注入：撤销同逻辑单的 deferred，
+        # 防止人工已点发送成交后平台在下一窗口重复报单）。
+        self._on_external_deals = on_external_deals
         # 切片5（I4）：Core 重启后从 DB 挂回的未完结 LiveOrder（submitted/partial），
         # 主循环 poll_deals 据此轮询 /deals 回填。key=LiveOrder.id。
         # 运行中 _handle_bar 发单也计入、拒单弹出；每轮回合重查 DB 同步（G7）。
@@ -913,6 +917,12 @@ class OrderStateMachine:
             logger.info(
                 "external deals backfilled: %d (session %s, source=bridge_unmatched)",
                 recorded, session_id)
+            if self._on_external_deals is not None:
+                try:
+                    self._on_external_deals(db)
+                except Exception:  # noqa: BLE001 — 回调失败不阻断成交补记
+                    logger.exception("on_external_deals callback failed (session %s)",
+                                     session_id)
         return recorded
 
     def _report_unknown_deal_direction(self, deal: dict, code: str, qty: int) -> None:

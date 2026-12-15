@@ -3677,6 +3677,59 @@ def test_external_deals_are_backfilled_without_pending_orders():
     assert "000001.SZ" not in ctx.positions
 
 
+def test_external_deal_cancels_matching_deferred_order():
+    """人工点发送成交补记为 external_deal 后，同逻辑单 deferred 立即撤销防重复报单。
+
+    2026-12-15 真机：集合竞价 4 笔 BUY 自动确认失败进 deferred，人工手动
+    「全部发送」成交并补记 external_deal；重启恢复的 deferred 在 09:30 开盘档
+    又被放行 → 连续竞价重复买入。这里验证补记回调把内存队列 + DB 行一起撤销。
+    """
+    factory, _ = _db_factory()
+    port, ctx = _portfolio_single()
+    ctx.positions["000001.SZ"] = Position("000001.SZ")
+    rec = _Recorder()
+    _mock_orders_deals(rec, orders=[], deals=[{
+        "order_ref": "ext-buy-1", "trade_id": "T-BUY-1",
+        "instrument": "000001", "exchange": "SZ",
+        "direction": 48, "offset_flag": 48, "side": "BUY",
+        "price": 11.83, "volume": 100, "amount": 1183.0,
+        "commission": 5.0, "trade_time": "091633", "trade_date": "20261215",
+    }])
+    disp, _ = _make_dispatcher(rec)
+    engine = _make_engine(disp, factory, port)
+
+    db = factory()
+    lo = LiveOrder(
+        live_session_id=1, portfolio_strategy_id=1, strategy_id=1,
+        stock_code="000001.SZ", trade_type="buy", order_type="limit",
+        price=Decimal("11.80"), quantity=100, filled_quantity=0,
+        status="deferred", signal_name="动量1号", signal_type="OPEN",
+        bar_time=datetime(2026, 12, 14, 0, 0),
+    )
+    db.add(lo)
+    db.flush()
+    lo_id = lo.id
+    db.commit()
+    db.close()
+    order = OrderEvent(
+        strategy_id=1, portfolio_id=1, stock_code="000001.SZ",
+        trade_type=TradeType.BUY, signal_type=SignalType.OPEN,
+        quantity=100, price=Decimal("11.80"), bar_time=datetime(2026, 12, 14, 0, 0),
+        signal_name="动量1号",
+    )
+    order._deferred_row_id = lo_id
+    engine._signal_bar_deferred.append(order)
+
+    engine._poll_deals()
+
+    db = factory()
+    lo2 = db.get(LiveOrder, lo_id)
+    assert lo2.status == "canceled"
+    assert "external_covered" in (lo2.error_message or "")
+    db.close()
+    assert engine._signal_bar_deferred == []
+
+
 def test_external_deal_updates_strategy_attribution_only():
     """外部成交只更新 strategy_cost 归因：数量不变、风控成本不被反推。"""
     factory, _ = _db_factory()
