@@ -29,9 +29,10 @@ import os
 import re
 import threading
 import time
+from collections import OrderedDict
 from datetime import datetime, timedelta
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Tuple
 
 from core.tq.utils import (
     TDXConnectionError, ensure_tdx_ready, get_tdx_lock, get_tq,
@@ -76,6 +77,29 @@ _CLAIM_EXPIRE_SECONDS = 180
 #: 显式失败并留痕，绝不静默当成功。
 _POPUP_WAIT_TIMEOUT = 10.0
 _POPUP_WAIT_INTERVAL = 0.5
+
+#: 通达信报单推送模式（2026-12-15，config.tq_trade.tdx_push_mode）：
+#: - serial     ：现状（保留）——每笔 place_order 推送后立即逐笔 OCR/点『发送』/认领；
+#: - batch_row  ：方案5（默认）——同批先全部推入「交易信号」窗口，一次截窗/OCR
+#:                批量定位后连续逐行点各行行尾『发送』（不碰底栏『全部发送』，
+#:                不连带窗口内残留待发送行）；
+#: - batch_auto ：整窗预检通过时点一次底栏『全部发送』，预检不通过/OCR 定位不到
+#:                底栏按钮则回退 batch_row 逐行点。
+TDX_PUSH_MODE_SERIAL = "serial"
+TDX_PUSH_MODE_BATCH_ROW = "batch_row"
+TDX_PUSH_MODE_BATCH_AUTO = "batch_auto"
+TDX_PUSH_MODES = (TDX_PUSH_MODE_SERIAL, TDX_PUSH_MODE_BATCH_ROW,
+                  TDX_PUSH_MODE_BATCH_AUTO)
+#: 批量确认合并窗口：末笔入批后静默 *_QUIET 秒（或首笔入批后 *_MAX_WAIT 秒）flush。
+_BATCH_QUIET_SECONDS = 0.35
+_BATCH_MAX_WAIT_SECONDS = 2.0
+_BATCH_RESULTS_MAX = 200
+
+
+def normalize_push_mode(value: Any) -> str:
+    """规范化 tq_trade.tdx_push_mode（非法/缺省 → batch_row 默认档）。"""
+    mode = str(value or "").strip().lower()
+    return mode if mode in TDX_PUSH_MODES else TDX_PUSH_MODE_BATCH_ROW
 
 # 涨跌停价：**行情直给优先**（2026-12-01 用户口径）。
 # 只读探测实测（TQ get_more_info_batch）：ZTPrice=涨停价、DTPrice=跌停价、
@@ -338,11 +362,34 @@ class TdxTqDispatcher(OrderDispatcher):
                  price_mode: str = "my", client_path: str = "",
                  auto_confirm_dialog: bool = True, confirm_timeout: float = 12.0,
                  confirmer=None, on_claim_anomaly=None,
-                 manual_send: bool = False, **_kwargs):
+                 manual_send: bool = False,
+                 push_mode: str = TDX_PUSH_MODE_SERIAL,
+                 batch_quiet: float = _BATCH_QUIET_SECONDS,
+                 batch_max_wait: float = _BATCH_MAX_WAIT_SECONDS,
+                 batch_auto_flush: bool = True,
+                 **_kwargs):
         self._account = str(account or "")
         self._account_type = str(account_type or "stock")
         self._price_mode = str(price_mode or "my")
         self._client_path = str(client_path or "")
+        # 2026-12-15：通达信报单推送三档（serial 保留 / batch_row 默认 / batch_auto）。
+        # 默认 serial 保持构造侧兼容（单测/其它调用方不传时行为不变）；平台实盘
+        # 会话由 live_service 按 config.tq_trade.tdx_push_mode（缺省 batch_row）传入。
+        self.push_mode = normalize_push_mode(push_mode)
+        self._batch_quiet = max(0.0, float(batch_quiet))
+        self._batch_max_wait = max(self._batch_quiet, float(batch_max_wait))
+        self._batch_auto_flush = bool(batch_auto_flush)
+        self._batch_cond = threading.Condition(threading.Lock())
+        self._batch_pending: List[Dict[str, Any]] = []
+        self._batch_baseline: Optional[Sequence[tuple]] = None
+        self._batch_first_ts = 0.0
+        self._batch_last_ts = 0.0
+        self._batch_flushing = False
+        self._batch_thread: Optional[threading.Thread] = None
+        self._batch_closed = False
+        self._batch_results: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        #: 本次 place_order 是否以「批量待确认」返回（引擎据此识别提交态）
+        self.last_batch_order_key: Optional[str] = None
         # 「弹窗填单 + 人点发送」（缠论实盘，2026-12-01）：order_stock 把代码/价格/
         # 数量推到客户端「交易信号」窗口后**不自动点『发送』**，只把待发送状态与
         # 口径写回调用方；是否自动点发送由 auto_confirm_dialog 决定（默认关）。
@@ -528,6 +575,13 @@ class TdxTqDispatcher(OrderDispatcher):
         查订阅/退订失败仅记日志，不影响停止流程。
         """
         self._connected = False
+        # 批量确认 flush 线程退出（daemon，进程结束自动回收；显式 close 时唤醒）
+        try:
+            with self._batch_cond:
+                self._batch_closed = True
+                self._batch_cond.notify_all()
+        except Exception:  # noqa: BLE001
+            pass
         try:
             subscribed = _call(get_tq().get_subscribe_hq_stock_list) or []
             subscribed = [str(s).strip() for s in subscribed if str(s).strip()]
@@ -1810,6 +1864,7 @@ class TdxTqDispatcher(OrderDispatcher):
 
         direction = "buy" if order.trade_type.value == "BUY" else "sell"
         self.last_submit_state = ""
+        self.last_batch_order_key = None
         self.last_pending_detail = {}
         #: 信号行时间匹配基准（客户端与本进程同机同时钟，±45s 内即本次信号），
         #: 同时作为 order_stock 调用时刻留痕。
@@ -1867,8 +1922,14 @@ class TdxTqDispatcher(OrderDispatcher):
         # 「交易信号」待发送行基线（order_stock **之前**拍）：确认流程只点基线
         # 之后新出现的行。2026-11-05 09:51 实证：新行尚未渲染时旧逻辑按时间
         # 就近误点了 09:51:08 的历史残留行（同代码/数量/价格才没出事）。
+        # 批量模式（2026-12-15）：同一批只在首笔入批前拍一次基线（后续笔复用
+        # 批基线，避免每笔都做一次整窗 OCR 拖慢推送；批内前几笔行都在基线之后）。
+        if self._auto_confirm_dialog and self._batch_enabled():
+            take_baseline = self._batch_needs_baseline()
+        else:
+            take_baseline = bool(self._auto_confirm_dialog)
         baseline = (self._get_confirmer().snapshot_rows()
-                    if self._auto_confirm_dialog else ())
+                    if take_baseline else ())
         try:
             res = _call(
                 self._tq().order_stock,
@@ -1965,6 +2026,15 @@ class TdxTqDispatcher(OrderDispatcher):
         ref = ""
         confirm_detail = ""
         clicked = False
+        # 2026-12-15：批量推送模式（batch_row / batch_auto）——本笔只入批，
+        # 由合并 flush 线程统一做一次截窗/OCR + 批量点击/认领（返回 None +
+        # last_submit_state=batch_queued，引擎保持 submitted 等批量结果）。
+        if pending and self._auto_confirm_dialog and self._batch_enabled():
+            return self._enqueue_batch_order(
+                order=order, symbol=symbol, code6=code6, direction=direction,
+                price=price, vol=vol, sent_at=sent_at, baseline=baseline,
+                dialog_before=dialog_before, popup_state=popup_state,
+                res=res, msg=msg, order_stock_request=order_stock_request)
         if pending and self._auto_confirm_dialog:
             ref, confirm_detail, clicked = self._confirm_pending_order(
                 symbol, direction, price, vol, code6, sent_at,
@@ -2052,6 +2122,272 @@ class TdxTqDispatcher(OrderDispatcher):
             signal_type=order.signal_type,
             signal_name=order.signal_name,
         )
+
+    # ---- 批量推送与确认（2026-12-15 三档 push_mode：serial / batch_row / batch_auto）
+
+    def _batch_enabled(self) -> bool:
+        """当前是否走批量确认（仅自动确认、非人工点发送、非 serial 档）。"""
+        return bool(
+            self.push_mode != TDX_PUSH_MODE_SERIAL
+            and self._auto_confirm_dialog
+            and not self._manual_send
+        )
+
+    def _batch_needs_baseline(self) -> bool:
+        """本次推送前是否需要拍基线（批内首笔拍一次，后续笔复用批基线）。"""
+        with self._batch_cond:
+            return not self._batch_pending
+
+    def _enqueue_batch_order(self, *, order, symbol, code6, direction, price,
+                             vol, sent_at, baseline, dialog_before,
+                             popup_state, res, msg, order_stock_request):
+        """把已推送到「交易信号」窗口的一笔登记进批量确认队列（返回 None）。
+
+        返回 None 与「已受理未认领」同形：引擎保持 submitted、不判拒单；批量
+        flush 线程在短静默窗口后统一做一次截窗/OCR 与批量点击（方案5 逐行点
+        / batch_auto 预检通过点底栏『全部发送』）。
+        """
+        from .live.tdx_signal_confirm import SignalSpec
+
+        limit_up = limit_down = 0.0
+        try:
+            bounds = self.price_limit_bounds(symbol)
+        except Exception as e:  # noqa: BLE001
+            logger.debug("tdx 批量确认：涨跌停取价异常，按未知处理：%s", e)
+            bounds = None
+        if bounds:
+            _prev, limit_up, limit_down = bounds
+        spec = SignalSpec(
+            code6=code6, direction=direction, volume=int(vol),
+            price=float(price), sent_at=sent_at, limit_up=float(limit_up),
+            limit_down=float(limit_down), pid=os.getpid(),
+            entry=self.entry_tag(), session_id=getattr(self, "session_id", None),
+        )
+        key = self.order_id(order)
+        nowm = time.monotonic()
+        item = {
+            "key": key, "spec": spec, "order": order, "sent_at": sent_at,
+            "dialog_before": dialog_before, "popup_state": popup_state,
+            "msg": msg, "res": res, "order_stock": order_stock_request,
+        }
+        with self._batch_cond:
+            if not self._batch_pending:
+                self._batch_baseline = baseline
+                self._batch_first_ts = nowm
+            self._batch_pending.append(item)
+            self._batch_last_ts = nowm
+            batch_n = len(self._batch_pending)
+            self._batch_cond.notify_all()
+        self._ensure_batch_thread()
+        self.last_submit_state = "batch_queued"
+        self.last_batch_order_key = key
+        self.last_unconfirmed_order_id = key
+        self._last_unconfirmed_message = (
+            "已推送「交易信号」窗口，等待批量确认（push_mode=%s，批内 %d 笔）"
+            % (self.push_mode, batch_n))
+        self.last_pending_detail = {
+            "code": code6, "direction": direction, "volume": vol,
+            "price": price, "sent_at": sent_at.isoformat(timespec="seconds"),
+            "window_ready": True, "dry_run": self._dry_run_reason,
+            "popup_state": popup_state, "push_mode": self.push_mode,
+            "batch_key": key, "batch_size": batch_n,
+            "order_stock": _order_stock_trace(order_stock_request, res,
+                                              at=sent_at),
+        }
+        logger.info(
+            "tdx 批量确认：%s %s x%s @%s 已入批待确认（key=%s 批内=%d 笔 "
+            "push_mode=%s）", direction, code6, vol, price, key[:8], batch_n,
+            self.push_mode)
+        return None
+
+    def _ensure_batch_thread(self) -> None:
+        with self._batch_cond:
+            if not self._batch_auto_flush:
+                return
+            if self._batch_thread is not None and self._batch_thread.is_alive():
+                return
+            t = threading.Thread(target=self._batch_loop,
+                                 name="tdx-batch-confirm", daemon=True)
+            self._batch_thread = t
+        t.start()
+
+    def _batch_loop(self) -> None:
+        """合并窗口 flush 线程：末笔入批静默 quiet 秒（或首笔后 max_wait 秒）执行一批。"""
+        while True:
+            items: List[Dict[str, Any]] = []
+            baseline: Optional[Sequence[tuple]] = None
+            with self._batch_cond:
+                while True:
+                    if self._batch_closed and not self._batch_pending:
+                        return
+                    if not self._batch_pending:
+                        self._batch_cond.wait(0.1)
+                        continue
+                    nowm = time.monotonic()
+                    quiet_left = self._batch_quiet - (nowm - self._batch_last_ts)
+                    hard_left = (self._batch_max_wait
+                                 - (nowm - self._batch_first_ts))
+                    if quiet_left <= 0 or hard_left <= 0:
+                        items = list(self._batch_pending)
+                        self._batch_pending.clear()
+                        baseline = self._batch_baseline
+                        self._batch_baseline = None
+                        self._batch_flushing = True
+                        break
+                    self._batch_cond.wait(
+                        max(0.01, min(quiet_left, hard_left, 0.1)))
+            try:
+                self._flush_batch_items(items, baseline)
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "tdx 批量确认 flush 异常（%d 笔，交 expire/复核路径收口）",
+                    len(items))
+                for it in items:
+                    self._record_batch_result(it["key"], {
+                        "ok": False, "ref": "", "clicks": 0,
+                        "detail": "batch flush 异常", "mode": self.push_mode,
+                    })
+            finally:
+                with self._batch_cond:
+                    self._batch_flushing = False
+                    self._batch_cond.notify_all()
+
+    def flush_batch_now(self) -> int:
+        """同步 flush 当前积压批次（测试/运维入口；返回本轮处理笔数）。"""
+        with self._batch_cond:
+            items = list(self._batch_pending)
+            self._batch_pending.clear()
+            baseline = self._batch_baseline
+            self._batch_baseline = None
+            self._batch_flushing = True
+        try:
+            if items:
+                self._flush_batch_items(items, baseline)
+            return len(items)
+        finally:
+            with self._batch_cond:
+                self._batch_flushing = False
+                self._batch_cond.notify_all()
+
+    def _flush_batch_items(self, items: List[Dict[str, Any]],
+                           baseline: Optional[Sequence[tuple]]) -> None:
+        """对一批已推送委托执行一次批量确认，并逐笔记录结果供引擎消费。"""
+        if not items:
+            return
+        confirmer = self._get_confirmer()
+        specs = [it["spec"] for it in items]
+        #: 逐 item 认领到的委托号：_resolve_order_id 命中即记 _claimed_refs（防重复
+        #: 认领），二次调用会把已认领 ref 跳过返回 ""——必须复用回调里拿到的 ref。
+        resolved: Dict[int, str] = {}
+
+        def _mk_submitted(idx, sp):
+            def _sub():
+                try:
+                    ref = self._resolve_order_id(
+                        normalize_symbol(sp.code6), sp.direction, sp.price,
+                        sp.volume, attempts=1)
+                except Exception:  # noqa: BLE001
+                    ref = ""
+                if ref:
+                    resolved[idx] = ref
+                return bool(ref)
+            return _sub
+
+        subs = [_mk_submitted(k, it["spec"]) for k, it in enumerate(items)]
+
+        def _on_clicked() -> None:
+            try:
+                self._handle_legacy_confirm_dialog(
+                    items[0].get("dialog_before") or set())
+            except Exception:  # noqa: BLE001
+                logger.exception("tdx 批量确认后旧式确认面板处置异常")
+
+        mode = ("auto" if self.push_mode == TDX_PUSH_MODE_BATCH_AUTO
+                else "row")
+        batch_detail = ""
+        if len(items) == 1:
+            it = items[0]
+            state = {"ref": ""}
+
+            def _sub_one():
+                ref = self._resolve_order_id(
+                    normalize_symbol(it["spec"].code6), it["spec"].direction,
+                    it["spec"].price, it["spec"].volume, attempts=1)
+                if ref:
+                    state["ref"] = ref
+                    resolved[0] = ref
+                return bool(ref)
+
+            outcome = confirmer.confirm(
+                specs[0], is_submitted=_sub_one, on_clicked=_on_clicked,
+                baseline=baseline)
+            per: List[Any] = [outcome]
+            used = "single"
+        elif hasattr(confirmer, "confirm_batch"):
+            bout = confirmer.confirm_batch(
+                specs, is_submitted_list=subs, baseline=baseline,
+                mode=mode, on_clicked=_on_clicked)
+            per = list(getattr(bout, "per_spec", []) or [])
+            used = str(getattr(bout, "mode_used", mode) or mode)
+            batch_detail = str(getattr(bout, "detail", "") or "")
+            while len(per) < len(items):
+                per.append(None)
+        else:
+            # 兼容只实现 confirm 的注入桩/旧确认器：退回逐笔同步确认
+            per = []
+            for sp, sub in zip(specs, subs):
+                per.append(confirmer.confirm(sp, is_submitted=sub,
+                                             baseline=baseline))
+            used = "serial_fallback"
+
+        ok_n = 0
+        clicked_n = 0
+        for idx, (it, sp, out) in enumerate(zip(items, specs, per)):
+            clicked = int(getattr(out, "clicks", 0) or 0)
+            ok = bool(getattr(out, "ok", False))
+            detail = (str(getattr(out, "detail", "") or "")
+                      if out is not None else "批量确认未返回本笔结果")
+            ref = resolved.get(idx, "")
+            if not ref and (ok or clicked):
+                try:
+                    ref = self._resolve_order_id(
+                        normalize_symbol(sp.code6), sp.direction, sp.price,
+                        sp.volume, attempts=2) or ""
+                except Exception:  # noqa: BLE001
+                    ref = ""
+            if ref:
+                nowt = now_shanghai()
+                self._submit_times[ref] = (nowt.strftime("%Y%m%d"),
+                                           nowt.strftime("%H%M%S"))
+                self._fabricated_refs.discard(ref)
+            self._record_batch_result(it["key"], {
+                "ok": ok, "ref": ref, "clicks": clicked,
+                "detail": detail, "mode": used,
+            })
+            if ok:
+                ok_n += 1
+            if clicked > 0:
+                clicked_n += 1
+            logger.info(
+                "tdx 批量确认结果：%s %s x%s @%s → %s%s ref=%s clicks=%d %s",
+                sp.direction, sp.code6, sp.volume, sp.price,
+                "ok" if ok else "FAIL", ("（已认领）" if ref else ""),
+                ref or "-", clicked, detail)
+        logger.info(
+            "tdx 批量确认完成：%d 笔 mode=%s 成功=%d 已点击=%d %s",
+            len(items), used, ok_n, clicked_n, batch_detail)
+
+    def _record_batch_result(self, key: str, rec: Dict[str, Any]) -> None:
+        with self._batch_cond:
+            self._batch_results[key] = rec
+            self._batch_results.move_to_end(key)
+            while len(self._batch_results) > _BATCH_RESULTS_MAX:
+                self._batch_results.popitem(last=False)
+
+    def pop_batch_result(self, key: str) -> Optional[Dict[str, Any]]:
+        """取走并移除一笔批量确认结果（引擎消费一次即清，防重复处理）。"""
+        with self._batch_cond:
+            return self._batch_results.pop(key, None)
 
     # ---- 「交易信号」待确认自动处置 ----
 

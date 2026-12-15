@@ -739,6 +739,12 @@ def tq_trade_config() -> dict:
     cfg = load_config()
     tq = cfg.get("tq_trade", {}) if isinstance(cfg, dict) else {}
     tq = tq if isinstance(tq, dict) else {}
+    # 通达信报单推送模式（2026-12-15，config.tq_trade.tdx_push_mode）：
+    #   serial（保留现状）/ batch_row（默认：同批一次 OCR 批量定位+逐行点发送）
+    #   / batch_auto（预检通过点底栏『全部发送』，否则回退逐行）。非法值回落默认。
+    push_mode = str(tq.get("tdx_push_mode") or "batch_row").strip().lower()
+    if push_mode not in ("serial", "batch_row", "batch_auto"):
+        push_mode = "batch_row"
     return {
         "available": TdxTqDispatcher is not None,
         "account": tq.get("account") or "",
@@ -746,6 +752,8 @@ def tq_trade_config() -> dict:
         "price_mode": tq.get("price_mode") or "my",
         "client_path": tq.get("client_path") or "",
         "auto_confirm_dialog": bool(tq.get("auto_confirm_dialog", True)),
+        # 通达信报单推送模式（serial / batch_row / batch_auto，见上注释）。
+        "tdx_push_mode": push_mode,
         # 「交易信号」自动确认单笔总时限（秒）：定位窗口+OCR+点击+等委托表认领。
         "confirm_timeout": float(tq.get("confirm_timeout") or 12.0),
     }
@@ -1370,6 +1378,7 @@ def make_dispatcher(engine: str, mode: str = "simulation", session_id: int = 0):
             price_mode=cfg["price_mode"], client_path=cfg["client_path"],
             auto_confirm_dialog=cfg["auto_confirm_dialog"],
             confirm_timeout=cfg["confirm_timeout"],
+            push_mode=cfg.get("tdx_push_mode", "batch_row"),
         )
         # 确认器观测（2026-12-01）：tdx_confirm/meta.txt 记录会话号，便于定位
         # 「哪个会话/哪个入口在下单」。属性缺失时忽略（不影响下单）。
@@ -2030,6 +2039,7 @@ def test_channel(channel: str = "ths_ui", mode: str = "simulation") -> dict:
             price_mode=cfg["price_mode"], client_path=cfg["client_path"],
             auto_confirm_dialog=cfg["auto_confirm_dialog"],
             confirm_timeout=cfg["confirm_timeout"],
+            push_mode=cfg.get("tdx_push_mode", "batch_row"),
         )
         try:
             if not dispatcher.heartbeat():
@@ -2343,6 +2353,7 @@ def build_engine(
             account=cfg["account"], account_type=cfg["account_type"],
             price_mode=cfg["price_mode"], client_path=cfg["client_path"],
             auto_confirm_dialog=cfg["auto_confirm_dialog"],
+            push_mode=cfg.get("tdx_push_mode", "batch_row"),
         )
     else:
         br = bridge_config()

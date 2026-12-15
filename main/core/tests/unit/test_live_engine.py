@@ -10,6 +10,7 @@ import logging
 import threading
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -15339,3 +15340,109 @@ def test_daily_risk_minute_strategy_unaffected_by_gate():
     assert engine._daily_risk_release_gate(_risk_sell_order(stock, day)) == "allow"
 
 
+
+
+# ===========================================================================
+# 2026-12-15 TDX 批量推送模式（batch_row / batch_auto）：引擎消费批量确认结果
+# ===========================================================================
+
+
+def _batch_watch_engine(dispatcher):
+    from types import SimpleNamespace
+    eng = object.__new__(LiveEngine)
+    portfolio = SimpleNamespace(portfolio_id=3)
+    eng.ctx = SimpleNamespace(session_id=7, portfolios=[portfolio],
+                              dispatcher=dispatcher)
+    eng._engine_key = "tdx"
+    eng._book_lock = threading.RLock()
+    eng._dispatcher = dispatcher
+    eng._batch_confirm_watch = {}
+    calls = []
+    eng._requeue_rejected_order = (
+        lambda db, p, order, lo, reason, **kw:
+        calls.append((p, order, lo, reason, kw)) or True)
+    return eng, portfolio, calls
+
+
+def _add_batch_live_order(factory, **kw):
+    base = dict(
+        live_session_id=7, portfolio_strategy_id=3, strategy_id=5,
+        stock_code="603171.SH", trade_type="BUY", order_type="limit",
+        price=Decimal("38.14"), quantity=2500, status="submitted",
+        error_message=None, signal_name="open_sig", signal_type="OPEN",
+        bar_time=datetime(2026, 12, 15, 9, 35, 44),
+        bridge_order_id="key-abc", order_ref=None,
+    )
+    base.update(kw)
+    db = factory()
+    lo = LiveOrder(**base)
+    db.add(lo)
+    db.commit()
+    lo_id = lo.id
+    db.close()
+    return lo_id
+
+
+def test_batch_confirm_failure_requeues_deferred_immediately():
+    """批量确认未点击任何『发送』（clicks=0）→ 立即回 deferred（不等 180s）。"""
+    import time as _t
+    factory, _ = _db_factory()
+    lo_id = _add_batch_live_order(factory)
+    pop_calls = []
+
+    def _pop(key):
+        pop_calls.append(key)
+        return {"ok": False, "ref": "", "clicks": 0,
+                "detail": "未定位到本单唯一待发送行", "mode": "row"}
+
+    eng, portfolio, calls = _batch_watch_engine(
+        SimpleNamespace(pop_batch_result=_pop))
+    eng._db_session_factory = factory
+    eng._batch_confirm_watch["key-abc"] = {
+        "live_order_id": lo_id, "portfolio_id": 3, "strategy_id": 5,
+        "ts": _t.monotonic()}
+    eng._consume_tdx_batch_confirm_results()
+    assert pop_calls == ["key-abc"]
+    assert eng._batch_confirm_watch == {}
+    assert len(calls) == 1
+    p, order, lo, reason, kw = calls[0]
+    assert p is portfolio and lo.id == lo_id
+    assert order.stock_code == "603171.SH" and order.trade_type == TradeType.BUY
+    assert order.quantity == 2500 and order.signal_bar_date == date(2026, 12, 15)
+    assert order._deferred_row_id == lo_id
+    assert kw["gate"] == "tdx_batch_confirm"
+    assert "未点击" in reason and "批量确认" in reason
+
+
+def test_batch_confirm_ok_or_clicked_keeps_submitted_without_requeue():
+    """ok 或 clicks>0（含已点未认领）→ 只清 watch，不重排（认领交 _poll_deals）。"""
+    import time as _t
+    for rec in ({"ok": True, "ref": "W1", "clicks": 1, "mode": "row"},
+                {"ok": False, "ref": "", "clicks": 1, "mode": "row"}):
+        factory, _ = _db_factory()
+        lo_id = _add_batch_live_order(factory)
+        eng, _p, calls = _batch_watch_engine(
+            SimpleNamespace(pop_batch_result=lambda _k, r=rec: dict(r)))
+        eng._db_session_factory = factory
+        eng._batch_confirm_watch["key-abc"] = {
+            "live_order_id": lo_id, "portfolio_id": 3, "strategy_id": 5,
+            "ts": _t.monotonic()}
+        eng._consume_tdx_batch_confirm_results()
+        assert eng._batch_confirm_watch == {}
+        assert calls == []
+
+
+def test_batch_confirm_watch_times_out_without_result():
+    """flush 线程异常等导致长时间无结果 → 超时清表，交 expire/复核路径。"""
+    import time as _t
+    factory, _ = _db_factory()
+    lo_id = _add_batch_live_order(factory)
+    eng, _p, calls = _batch_watch_engine(
+        SimpleNamespace(pop_batch_result=lambda _k: None))
+    eng._db_session_factory = factory
+    eng._batch_confirm_watch["key-abc"] = {
+        "live_order_id": lo_id, "portfolio_id": 3, "strategy_id": 5,
+        "ts": _t.monotonic() - 300.0}
+    eng._consume_tdx_batch_confirm_results()
+    assert eng._batch_confirm_watch == {}
+    assert calls == []

@@ -1835,3 +1835,157 @@ def test_note_exec_failure_writes_note_and_audit(monkeypatch):
     assert events and events[0][1]["reason"].startswith("执行失败：")
     assert db.committed
 
+
+
+# ---------------------------------------- 2026-12-15 三档推送模式（push_mode）
+
+
+def _order_event(code: str, vol: int, price: str):
+    return SimpleNamespace(
+        strategy_id=1, portfolio_id=2, stock_code=code,
+        trade_type=TradeType.BUY, signal_type=SignalType.OPEN,
+        signal_name="open_sig", quantity=vol, price=Decimal(price),
+        bar_time=None,
+    )
+
+
+class _BatchConfirmer:
+    """批量确认器桩：记录 confirm_batch 调用与传入 specs，模拟点击后委托表出现。"""
+
+    def __init__(self, orders_holder, refs=("W901", "W902"), ok=True):
+        self.orders_holder = orders_holder
+        self.refs = list(refs)
+        self.ok = ok
+        self.snapshot_calls = 0
+        self.batch_calls = []
+        self.single_calls = 0
+
+    def snapshot_rows(self):
+        self.snapshot_calls += 1
+        return ()
+
+    def confirm(self, spec, is_submitted=None, deadline=None,
+                on_clicked=None, baseline=None):
+        self.single_calls += 1
+        self.orders_holder.append(_order(
+            code=spec.code6, flag=0, ref=self.refs[0],
+            price=float(spec.price), vol=int(spec.volume)))
+        if on_clicked:
+            on_clicked()
+        ok = bool(is_submitted and is_submitted())
+        return SimpleNamespace(ok=ok, detail="单笔确认", clicks=1, stale=0)
+
+    def confirm_batch(self, specs, is_submitted_list=None, deadline=None,
+                      on_clicked=None, baseline=None, mode="row"):
+        self.batch_calls.append((list(specs), mode))
+        for idx, spec in enumerate(specs):
+            ref = self.refs[idx] if idx < len(self.refs) else "W%03d" % (900 + idx)
+            self.orders_holder.append(_order(
+                code=spec.code6, flag=0, ref=ref,
+                price=float(spec.price), vol=int(spec.volume)))
+        if on_clicked:
+            on_clicked()
+        per = []
+        for idx, sub in enumerate(is_submitted_list or []):
+            claimed = bool(sub and sub())
+            per.append(SimpleNamespace(
+                ok=bool(self.ok and claimed), detail="批量确认",
+                clicks=1, stale=0))
+        return SimpleNamespace(
+            ok=all(o.ok for o in per), detail="批内确认",
+            per_spec=per, mode_used=mode, clicks=len(per))
+
+
+def test_normalize_push_mode_defaults_and_values():
+    from core.engine.tdx_tq_dispatcher import normalize_push_mode
+    assert normalize_push_mode(None) == "batch_row"
+    assert normalize_push_mode("") == "batch_row"
+    assert normalize_push_mode("bogus") == "batch_row"
+    assert normalize_push_mode("serial") == "serial"
+    assert normalize_push_mode("BATCH_AUTO") == "batch_auto"
+    assert normalize_push_mode(" batch_row ") == "batch_row"
+
+
+def test_batch_push_mode_enqueues_two_orders_and_flushes_once(fake, no_quote):
+    """batch_row：两笔先入批（只拍一次基线/不立即确认）→ flush 一次 confirm_batch。"""
+    fake.msg = "已发送信号至客户端，待用户确认！"
+    confirmer = _BatchConfirmer(fake.orders, refs=("W901", "W902"))
+    d = TdxTqDispatcher(confirmer=confirmer, push_mode="batch_row",
+                        batch_auto_flush=False)
+    d.price_limit_bounds = lambda _s: None
+    o1 = _order_event("000001", 1000, "10.5")
+    o2 = _order_event("600000", 500, "12.0")
+
+    assert d.place_order(o1) is None
+    assert d.last_submit_state == "batch_queued"
+    k1 = d.last_batch_order_key
+    assert k1 == d.order_id(o1)
+    assert d.place_order(o2) is None
+    k2 = d.last_batch_order_key
+    assert confirmer.batch_calls == [] and confirmer.single_calls == 0
+    assert confirmer.snapshot_calls == 1, "批内只在首笔入批前拍一次基线"
+
+    assert d.flush_batch_now() == 2
+    assert len(confirmer.batch_calls) == 1
+    specs, mode = confirmer.batch_calls[0]
+    assert [s.code6 for s in specs] == ["000001", "600000"]
+    assert mode == "row"
+    r1 = d.pop_batch_result(k1)
+    r2 = d.pop_batch_result(k2)
+    assert r1 and r1["ok"] is True and r1["ref"] and r1["mode"] == "row"
+    assert r2 and r2["ok"] is True and r2["ref"]
+    assert r1["ref"] != r2["ref"]
+    assert d.pop_batch_result(k1) is None, "结果被消费一次即清"
+
+
+def test_batch_auto_mode_passes_auto_to_confirmer(fake, no_quote):
+    fake.msg = "已发送信号至客户端，待用户确认！"
+    confirmer = _BatchConfirmer(fake.orders, refs=("W911", "W912"))
+    d = TdxTqDispatcher(confirmer=confirmer, push_mode="batch_auto",
+                        batch_auto_flush=False)
+    d.price_limit_bounds = lambda _s: None
+    assert d.place_order(_order_event("000001", 1000, "10.5")) is None
+    assert d.place_order(_order_event("600000", 500, "12.0")) is None
+    d.flush_batch_now()
+    assert confirmer.batch_calls[0][1] == "auto"
+
+
+def test_batch_single_item_uses_single_confirm_path(fake, no_quote):
+    """批量模式下的单笔批次（N==1）复用单笔 confirm（与串行一致）。"""
+    fake.msg = "已发送信号至客户端，待用户确认！"
+    confirmer = _BatchConfirmer(fake.orders, refs=("W921",))
+    d = TdxTqDispatcher(confirmer=confirmer, push_mode="batch_row",
+                        batch_auto_flush=False)
+    d.price_limit_bounds = lambda _s: None
+    o1 = _order_event("000001", 1000, "10.5")
+    assert d.place_order(o1) is None
+    d.flush_batch_now()
+    assert confirmer.single_calls == 1 and confirmer.batch_calls == []
+    rec = d.pop_batch_result(d.order_id(o1))
+    assert rec and rec["ok"] is True and rec["mode"] == "single"
+
+
+def test_batch_confirm_failure_recorded_zero_clicks(fake, no_quote):
+    """确认器整批失败（clicks=0）→ 逐笔结果 ok=False/clicks=0（引擎据此回 deferred）。"""
+    fake.msg = "已发送信号至客户端，待用户确认！"
+
+    class _FailBatch(_BatchConfirmer):
+        def confirm_batch(self, specs, is_submitted_list=None, deadline=None,
+                          on_clicked=None, baseline=None, mode="row"):
+            self.batch_calls.append((list(specs), mode))
+            per = [SimpleNamespace(ok=False, detail="未定位到待发送行", clicks=0, stale=0)
+                   for _ in specs]
+            return SimpleNamespace(ok=False, detail="0/2", per_spec=per,
+                                   mode_used=mode, clicks=0)
+
+    confirmer = _FailBatch(fake.orders)
+    d = TdxTqDispatcher(confirmer=confirmer, push_mode="batch_row",
+                        batch_auto_flush=False)
+    d.price_limit_bounds = lambda _s: None
+    o1 = _order_event("000001", 1000, "10.5")
+    o2 = _order_event("600000", 500, "12.0")
+    d.place_order(o1); d.place_order(o2)
+    d.flush_batch_now()
+    for o in (o1, o2):
+        rec = d.pop_batch_result(d.order_id(o))
+        assert rec and rec["ok"] is False and rec["clicks"] == 0

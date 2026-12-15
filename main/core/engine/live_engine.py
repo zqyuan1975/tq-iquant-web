@@ -1369,6 +1369,12 @@ class LiveEngine:
         # 删旧行建 submitted 新行；stop() 兜底把无行单重落库。任何时刻重启/掉电都
         # 能从 DB 重建队列，不再出现「已 recover 到内存、DB 已无行」的丢失窗口。
         self._signal_bar_deferred: List[OrderEvent] = []
+        # 2026-12-15：TDX 批量推送模式（batch_row / batch_auto）待确认订单表：
+        # key = dispatcher.order_id(order)（落库在 live_order.bridge_order_id），
+        # value = {live_order_id, portfolio_id, strategy_id, ts}。_tick_deals 每轮
+        # 消费 dispatcher.pop_batch_result(key)：未点击 → 立即回 deferred；已点击
+        # → 清表等 _poll_deals legacy 回查认领（失败交既有 180s 复核/expire）。
+        self._batch_confirm_watch: Dict[str, dict] = {}
         # 批次1 3a 撤单追价重下：次数记账（引擎内存，重启清零可接受——
         # requote_max_attempts 次数上限兜底，重启后最坏多追价一轮）。
         # key=(strategy_id, stock_code, signal_name, bar_date)，value=已用重试次数。
@@ -6760,6 +6766,13 @@ class LiveEngine:
             with self._book_lock:
                 self._consume_execution_receipts()
                 converged_ids = self._poll_deals() or []
+                # 2026-12-15：TDX 批量确认结果消费（未点击立即回 deferred；已点击
+                # 清表等本轮/下轮 _poll_deals 认领）——须在 _poll_deals 之后。
+                try:
+                    self._consume_tdx_batch_confirm_results()
+                except Exception:  # noqa: BLE001
+                    logger.exception("consume tdx batch confirm results error (session %s)",
+                                     self.session_id)
                 # 反转单成交后补 disposition=filled 留档（每单一次）。
                 self._note_reversal_fills()
                 # 成交价偏离监控（P0-3）：本轮回填已落库，核对成交价 vs 审批价。
@@ -15563,6 +15576,39 @@ class LiveEngine:
             order._submit_reason = "发单异常且请求未发出（已回滚）"
             raise
         if trade is None:
+            # 2026-12-15 批量推送模式（tdx batch_row / batch_auto）：dispatcher 已把
+            # 本单推入「交易信号」窗口并入批（等合并窗口后统一一次 OCR 点击），返回
+            # None + last_submit_state=batch_queued。语义同「已受理未认领」保持
+            # submitted（不判拒单、不丢在途），但不写未认领告警；批量结果由
+            # _tick_deals 的 _consume_tdx_batch_confirm_results 消费：未点击任何
+            # 『发送』→ 立即回 deferred；已点击 → 等 _poll_deals legacy 回查认领。
+            batch_key = getattr(self._dispatcher, "last_batch_order_key", None)
+            if (batch_key
+                    and str(getattr(self._dispatcher, "last_submit_state", "") or "")
+                    == "batch_queued"
+                    and batch_key == self._dispatcher.order_id(order)):
+                live_order.bridge_order_id = batch_key
+                live_order.error_message = None
+                order._submit_outcome = _SUBMIT_SUBMITTED
+                order._submit_reason = "已推送「交易信号」窗口，批量确认中"
+                if order.trade_type == TradeType.SELL:
+                    self._t1_checker.consume_available(
+                        order.stock_code, order.quantity)
+                self._batch_confirm_watch[batch_key] = {
+                    "live_order_id": live_order.id,
+                    "portfolio_id": live_order.portfolio_strategy_id,
+                    "strategy_id": live_order.strategy_id,
+                    "ts": time.monotonic(),
+                }
+                db.commit()
+                detach_loaded(db, live_order)
+                logger.info(
+                    "order accepted (batch-pending confirm): id=%s %s %s qty=%s "
+                    "key=%s (session %s)",
+                    live_order.id, order.trade_type.value, order.stock_code,
+                    live_order.quantity, batch_key[:8], self.session_id,
+                )
+                return
             # TDX：柜台已受理（ErrorId=0）但委托表暂未见该单——**保持 submitted**，
             # 绝不能判 rejected（真实在途单会脱离跟踪：无 ref、成交不回填、无法撤，
             # 虚拟持仓/现金与柜台脱节）。后续 poll_deals 每轮仍做 legacy 模糊认领，
@@ -17992,6 +18038,132 @@ class LiveEngine:
             getattr(lo, "id", None), lo.trade_type, code, ref,
             o.get("insert_fabricated"))
         return True
+
+    def _consume_tdx_batch_confirm_results(self) -> None:
+        """消费 TDX 批量推送模式（batch_row / batch_auto）逐笔确认结果（2026-12-15）。
+
+        由 ``_tick_deals`` 每轮（5s）在 ``_book_lock`` 内、``_poll_deals`` 之后调用：
+        - ``ok`` 或 ``clicks>0``（已点击过『发送』，含已点未认领）：只清 watch，
+          委托号认领由既有 ``_poll_deals``（legacy 模糊匹配）完成；仍未认领的交
+          既有 180s 复核/expire 收口（绝不重复点）；
+        - ``clicks==0 且 !ok``（未点击任何『发送』）：与串行确认失败同语义——未
+          报出、无重复成交风险 → 立即走 ``_requeue_rejected_order`` 回 deferred
+          （受 ``_DEFERRED_RETRY_MAX`` 上限约束），不必等 180s；
+        - 超时保护：watch 超过 120s 仍无结果（flush 线程异常等）→ 清表，交既有
+          expire/复核路径收口。
+        """
+        watch = getattr(self, "_batch_confirm_watch", None)
+        if not watch:
+            return
+        pop = getattr(self._dispatcher, "pop_batch_result", None)
+        if not callable(pop):
+            return
+        db: Optional[Session] = None
+        try:
+            for key, info in list(watch.items()):
+                rec = pop(key)
+                if rec is None:
+                    if time.monotonic() - float(info.get("ts", 0) or 0) > 120.0:
+                        watch.pop(key, None)
+                        logger.warning(
+                            "[tdx-batch] order_id=%s 批量确认结果超时未回 → 清表，"
+                            "交 expire/复核路径收口 (session %s)",
+                            info.get("live_order_id"), self.session_id)
+                    continue
+                watch.pop(key, None)
+                ok = bool(rec.get("ok"))
+                clicks = int(rec.get("clicks") or 0)
+                if ok or clicks > 0:
+                    logger.info(
+                        "[tdx-batch] order_id=%s 批量确认=%s ref=%s clicks=%d "
+                        "mode=%s（%s）(session %s)",
+                        info.get("live_order_id"),
+                        "ok" if ok else "clicked-unclaimed",
+                        rec.get("ref") or "-", clicks, rec.get("mode"),
+                        rec.get("detail") or "", self.session_id)
+                    continue
+                # 未点击任何『发送』：判未报出 → 与串行确认失败同路径回 deferred
+                if db is None:
+                    db = self._db_session_factory()
+                lo = (db.query(LiveOrder)
+                      .filter(LiveOrder.live_session_id == self.session_id,
+                              LiveOrder.id == info.get("live_order_id"))
+                      .first())
+                if lo is None:
+                    continue
+                if (str(getattr(lo, "status", "") or "") not in
+                        ("submitted", "partial")
+                        or getattr(lo, "order_ref", None)):
+                    continue
+                portfolio = next(
+                    (p for p in self.portfolios
+                     if p.portfolio_id == info.get("portfolio_id")), None)
+                if portfolio is None:
+                    continue
+                try:
+                    order = OrderEvent(
+                        strategy_id=lo.strategy_id,
+                        portfolio_id=lo.portfolio_strategy_id,
+                        stock_code=lo.stock_code,
+                        trade_type=TradeType(lo.trade_type.upper()),
+                        signal_type=(SignalType(lo.signal_type)
+                                     if lo.signal_type else SignalType.CLOSE),
+                        quantity=lo.quantity,
+                        price=lo.price,
+                        bar_time=lo.bar_time,
+                        signal_name=lo.signal_name or "",
+                        signal_bar_date=(lo.bar_time.date()
+                                         if lo.bar_time else None),
+                    )
+                except Exception:  # noqa: BLE001
+                    logger.exception(
+                        "[tdx-batch] 重建订单事件失败，跳过多单 %s", lo.id)
+                    continue
+                reason = ("tdx_batch_unconfirmed: 批量确认未点击『发送』（%s）"
+                          % (rec.get("detail") or "未定位到本批目标行"))
+                order._deferred_row_id = lo.id
+                order._deferred_retry_count = _retry_count_from_message(
+                    getattr(lo, "error_message", None))
+                requeued = False
+                try:
+                    requeued = self._requeue_rejected_order(
+                        db, portfolio, order, lo, reason,
+                        gate="tdx_batch_confirm",
+                        event_message=(
+                            "批量确认未点击『发送』（%s）：判未报出、无重复成交"
+                            "风险 → 回 deferred 重试（受 %d 次重排上限约束）"
+                            % (rec.get("detail") or "未定位/未点击",
+                               _DEFERRED_RETRY_MAX)))
+                except Exception:  # noqa: BLE001
+                    logger.exception(
+                        "[tdx-batch] 重排失败，交 expire order_id=%s", lo.id)
+                if requeued:
+                    order._submit_outcome = _SUBMIT_DEFERRED
+                    order._submit_reason = "批量确认未点击『发送』：回 deferred 重试"
+                    logger.warning(
+                        "[tdx-batch] order %s %s %s x%s 未点击『发送』→ 回 deferred"
+                        "（第 %d/%d 次尝试；%s）(session %s)",
+                        lo.id, order.trade_type.value, order.stock_code,
+                        order.quantity,
+                        int(getattr(order, "_deferred_retry_count", 0) or 0) + 1,
+                        _DEFERRED_RETRY_MAX + 1,
+                        rec.get("detail") or "", self.session_id)
+                else:
+                    logger.warning(
+                        "[tdx-batch] order %s %s x%s 未点击『发送』但重排次数已用尽"
+                        "（%d），保持 submitted 交 expire 收口（%s）(session %s)",
+                        lo.id, order.stock_code, order.quantity,
+                        _DEFERRED_RETRY_MAX, rec.get("detail") or "",
+                        self.session_id)
+        except Exception:  # noqa: BLE001
+            logger.exception(
+                "consume tdx batch confirm results error (session %s)",
+                self.session_id)
+            if db is not None:
+                db.rollback()
+        finally:
+            if db is not None:
+                db.close()
 
     def _recheck_unconfirmed_pending_rows(
         self, db: Session, pending: Optional[list] = None

@@ -559,6 +559,17 @@ def _defaults() -> dict:
             # 价位规则见 live_engine.pre_open_auction_price_bias_pct 注释。
             "pre_open_auction_enabled": True,
             "pre_open_auction_end_time": "09:20",
+            # 通达信报单推送模式（2026-12-15，三档可选；改后重启会话/进程生效）：
+            #   serial     = 现状保留：每笔 order_stock 推送后立即逐笔 OCR/点
+            #                行尾『发送』/认领；
+            #   batch_row  = 方案5（默认）：同批先全部推入窗口，一次截窗/一轮 OCR
+            #                批量定位后连续逐行点各自行尾『发送』（不碰底栏
+            #                『全部发送』，不连带窗口内残留待发送行）；单笔批次
+            #                复用既有单笔 confirm 流程；
+            #   batch_auto = 整窗预检通过（待发送行集合 == 本批目标行 + 确认滚动
+            #                到底 + OCR 定位到底栏『全部发送』按钮）才点一次底栏
+            #                『全部发送』；任一条件不满足回退 batch_row 逐行点。
+            "tdx_push_mode": "batch_row",
             # 盘前委托价的**可选让价上限**（%，相对信号价；None/缺省 = 不设上限）。
             # 默认 None：委托价直接取「涨跌停内收 1 跳」（买=涨停−1 跳 / 卖=跌停
             # +1 跳），竞价单一价撮合不会买贵/卖低，只把漏单率压到最低。

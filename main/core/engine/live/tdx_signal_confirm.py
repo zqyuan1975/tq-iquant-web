@@ -489,6 +489,22 @@ class CancelOutcome:
     clicks: int = 0
 
 
+@dataclass
+class BatchConfirmOutcome:
+    """批量确认结果（2026-12-15，三档 push_mode 用）。
+
+    ``per_spec`` 与传入 specs 同序：每笔自己的 ``ok/detail/clicks``。
+    ``mode_used``：``single``（N==1 复用单笔 confirm）/ ``row``（同帧批量定位
+    + 逐行点行尾『发送』）/ ``all``（整窗预检通过后点底栏『全部发送』一次）。
+    """
+
+    ok: bool
+    detail: str
+    per_spec: List[ConfirmOutcome] = field(default_factory=list)
+    mode_used: str = "row"
+    clicks: int = 0
+
+
 class _WindowEnumProc:
     """EnumWindows 回调保持引用（防 GC）。"""
 
@@ -920,6 +936,111 @@ def _pending_unsent_row(rows: Sequence[Row], spec: SignalSpec,
         return False
     if row.send is not None:
         return True
+    return None
+
+
+# ---------------------------------------- 批量确认（2026-12-15 三档推送模式）
+
+
+def _match_batch_rows(rows: Sequence[Row], specs: Sequence[SignalSpec],
+                      baseline: Optional[Sequence[tuple]] = None,
+                      allow_price_missing: bool = True) -> Dict[int, Row]:
+    """同一帧里为多笔委托各定位唯一待发送行（返回 {spec 下标: 行}）。
+
+    每个 spec 走与单笔完全相同的 ``_match_row`` 硬条件（代码/方向/数量/价格
+    ±1 分或缺失唯一/时间窗/基线扣除），不放松任何判定。同一行被两个 spec
+    同时命中（歧义）→ 这几笔都从结果剔除，由调用方下轮重试或回退，绝不让
+    两笔委托共用一次点击。
+    """
+    matched: Dict[int, Row] = {}
+    owners: Dict[int, List[int]] = {}
+    for idx, spec in enumerate(specs):
+        hit = _match_row(rows, spec, baseline=baseline,
+                         allow_price_missing=allow_price_missing)
+        if hit is None:
+            continue
+        matched[idx] = hit
+        owners.setdefault(id(hit), []).append(idx)
+    for idxs in owners.values():
+        if len(idxs) > 1:
+            for idx in idxs:
+                matched.pop(idx, None)
+    return matched
+
+
+def _row_is_canceled(row: Row) -> bool:
+    """行内是否已明确显示『已取消』（取消行不会被『全部发送』再次发出）。"""
+    return any("已取消" in c.text.replace(" ", "") for c in row.cells)
+
+
+def _all_send_precheck(rows: Sequence[Row],
+                       specs: Sequence[SignalSpec],
+                       matched: Dict[int, Row],
+                       baseline: Optional[Sequence[tuple]] = None
+                       ) -> Tuple[bool, str]:
+    """点击底栏『全部发送』前的整窗预检（2026-12-15，fail-closed）。
+
+    只有「窗口内所有待发送行 == 本批目标行」才允许整批发送：
+    - 本批全部 spec 都唯一命中且互不共用同一行；目标行必须仍待发送
+      （带『发送』按钮且未显示『已发送』）；
+    - 扣除基线后的**每一条新增行**：要么正是本批目标行，要么已明确
+      「已发送/已取消」（不会再被『全部发送』发出）；
+    - 其余任何新增行（多出来的待发送行、只读出『取消』的残留行、OCR 完全
+      读不出按钮/文字无法分类的行）一律判不通过——读不出就当「可能有残留」，
+      宁可不点『全部发送』、退回逐行点『发送』。
+    """
+    if len(matched) != len(specs):
+        return False, "有 %d 笔未唯一命中待发送行" % (len(specs) - len(matched))
+    if len({id(r) for r in matched.values()}) != len(specs):
+        return False, "多笔命中同一行（歧义）"
+    targets = {id(r) for r in matched.values()}
+    for row in matched.values():
+        if row.send is None or row.sent:
+            return False, "目标行已非待发送状态"
+    for row in _subtract_baseline(rows, baseline or ()):
+        if id(row) in targets:
+            continue
+        if row.sent or _row_is_canceled(row):
+            continue  # 已报出/已取消的行不会被『全部发送』再次发出
+        if row.send is not None or row.cancel is not None:
+            return False, ("窗口存在非本批待发送行（代码 %s 数量 %s）"
+                           % (row.code or "?", row.volume or "?"))
+        return False, ("窗口存在无法分类的新增行（OCR 读不出按钮，"
+                       "不能排除残留待发送单）")
+    return True, "窗口待发送行集合 == 本批目标行（%d 笔）" % len(specs)
+
+
+def _parse_all_send_cell(cells: Sequence[Cell]) -> Optional[Cell]:
+    """从底栏 OCR 单元里解析『全部发送』按钮（字符常被拆成「全」「部」「发」「送」）。
+
+    要求按 x 顺序紧邻（间隙 ≤ ~0.9 字高）累积出的文本**恰好**是「全部发送」；
+    读到「全部取消」或任何其它组合一律不匹配（返回 None → 调用方退回逐行点）。
+    """
+    ws = sorted((c for c in cells if c.text and c.text.strip()),
+                key=lambda c: (c.cy, c.x))
+    for i, first in enumerate(ws):
+        acc = first.text.replace(" ", "").strip()
+        if not acc.startswith("全"):
+            continue
+        used = [first]
+        if acc == "全部发送":
+            return Cell("全部发送", first.x, first.y, first.w, first.h)
+        for nxt in ws[i + 1:]:
+            if abs(nxt.cy - used[-1].cy) > max(4.0, used[-1].h * 0.6):
+                break
+            gap = nxt.x - used[-1].right
+            if gap > max(8.0, used[-1].h * 0.9) or gap < -used[-1].w:
+                break
+            acc += nxt.text.replace(" ", "").strip()
+            used.append(nxt)
+            if acc == "全部发送":
+                x0 = min(c.x for c in used)
+                y0 = min(c.y for c in used)
+                x1 = max(c.right for c in used)
+                y1 = max(c.y + c.h for c in used)
+                return Cell("全部发送", x0, y0, x1 - x0, y1 - y0)
+            if not "全部发送".startswith(acc):
+                break
     return None
 
 
@@ -1817,6 +1938,332 @@ class TdxSignalConfirmer:
                     spec.volume, spec.price, _fmt_row_seconds(alt_hit.seconds))
                 return alt_rows, alt_hit, profile
         return None, None, None
+
+    # ---- 批量确认（2026-12-15 三档推送模式：批量定位逐行发送 / 预检后全部发送）
+
+    def confirm_batch(self, specs: Sequence[SignalSpec],
+                      is_submitted_list: Optional[Sequence[Optional[Callable[[], bool]]]] = None,
+                      deadline: Optional[float] = None,
+                      on_clicked: Optional[Callable[[], None]] = None,
+                      baseline: Optional[Sequence[tuple]] = None,
+                      mode: str = "row") -> BatchConfirmOutcome:
+        """批量确认本批 N 笔委托（不向上抛异常）。
+
+        ``mode="row"``（方案5，默认）：一次截窗/一轮 OCR 在同一帧里批量定位全部
+        目标行 → **连续逐行点各自行尾『发送』**（不触碰底栏『全部发送』，不会
+        连带窗口内其它残留待发送行）→ 统一复核一次。
+        ``mode="auto"``：先整窗预检（``_all_send_precheck`` + 确认已滚动到底 +
+        OCR 定位底栏『全部发送』按钮）；全部满足才点一次『全部发送』，任一条件
+        不满足即回退逐行点『发送』。
+
+        N==1 直接复用既有 ``confirm``（单笔行为与串行模式逐字一致）。
+        """
+        with _dpi_ctx():
+            return self._confirm_batch_impl(
+                list(specs), is_submitted_list, deadline, on_clicked,
+                baseline, mode)
+
+    def _confirm_batch_impl(self, specs: List[SignalSpec],
+                            is_submitted_list, deadline, on_clicked,
+                            baseline, mode) -> BatchConfirmOutcome:
+        n = len(specs)
+        if n == 0:
+            return BatchConfirmOutcome(True, "空批次", [], "row")
+        subs: List[Optional[Callable[[], bool]]] = list(is_submitted_list or [])
+        if len(subs) < n:
+            subs = subs + [None] * (n - len(subs))
+        if n == 1:
+            out = self._confirm_impl(
+                specs[0], is_submitted=subs[0], deadline=deadline,
+                on_clicked=on_clicked, baseline=baseline)
+            return BatchConfirmOutcome(bool(out.ok), out.detail, [out],
+                                       "single", int(out.clicks or 0))
+        start = time.time()
+        end = float(deadline) if deadline else start + self.timeout
+        locate_end = min(end, start + self.timeout * 0.65)
+        if baseline is None:
+            baseline = self._snapshot_rows_impl()
+        detail = "未找到「交易信号」窗口"
+        window: Optional[WindowRef] = None
+        pending: List[int] = list(range(n))
+        clicked_rows: Dict[int, Row] = {}
+        click_counts = [0] * n
+        mode_used = "row"
+        precheck_note = ""
+        ready_waited = False
+        self._price_probe = None
+        last_rows: Sequence[Row] = ()
+
+        while time.time() < locate_end and pending:
+            window = self._pick_window()
+            if window is None:
+                detail = ("未找到标题含「交易信号」的 tdxw.exe 窗口"
+                          "（客户端未打开交易信号窗口？）")
+                time.sleep(0.35)
+                continue
+            if not window.visible:
+                self._force_show(window)
+                time.sleep(0.2)
+            if (not ready_waited
+                    and time.time() - self._force_shown_at <= _READY_GRACE):
+                ready_waited = True
+                self._force_shown_at = 0.0
+                self._wait_frame_ready(
+                    window, min(_READY_TIMEOUT,
+                                max(0.0, locate_end - time.time())))
+            rows = self._read_rows(window)
+            last_rows = rows
+            if not rows:
+                detail = "「交易信号」窗口截图/OCR 无有效文本（渲染未完成或被遮挡）"
+                time.sleep(0.4)
+                continue
+            rem_specs = [specs[i] for i in pending]
+            matched = _match_batch_rows(rows, rem_specs, baseline=baseline)
+            used_profile: Optional[Tuple[int, int]] = None
+            if len(matched) < len(rem_specs):
+                # 默认档未全部命中 → 整体换档重抓（同一帧内命中，不混帧坐标）
+                for profile in _OCR_PROFILES[1:]:
+                    alt_rows = self._read_rows_for_profile(window, profile)
+                    if not alt_rows:
+                        continue
+                    alt_matched = _match_batch_rows(alt_rows, rem_specs,
+                                                    baseline=baseline)
+                    if len(alt_matched) > len(matched):
+                        rows, matched, used_profile = alt_rows, alt_matched, profile
+                        last_rows = alt_rows
+                        if len(matched) == len(rem_specs):
+                            break
+            if not matched:
+                if self._scroll_down(window, rows):
+                    detail = "待发送行不在可视区，已向下滚动列表"
+                    continue
+                detail = ("可视区未见本批待发送行（已排除基线 %d 行；"
+                          "代码/方向/数量/价格/时间均需一致，等待渲染）"
+                          % len(baseline or ()))
+                time.sleep(0.35)
+                continue
+            for row in matched.values():
+                row.profile = used_profile or _OCR_PROFILES[0]
+
+            # ---- auto：整窗预检通过才点底栏『全部发送』（仅本批首轮全命中时）----
+            if (mode == "auto" and not clicked_rows and len(pending) == n
+                    and len(matched) == n):
+                order_matched = {i: matched[k] for k, i in enumerate(pending)}
+                if self._scroll_down(window, rows):
+                    # 列表还有更多内容（可视区外可能藏着残留/本批待发送行）：
+                    # 必须重新读帧确认到底后再判定，绝不在未确认时点『全部发送』
+                    detail = "整批发送预检：列表已向下滚动，重新读取窗口"
+                    continue
+                ok_pre, why_pre = _all_send_precheck(
+                    rows, specs, order_matched, baseline)
+                if ok_pre:
+                    cell = self._locate_all_send_cell(window)
+                    if cell is not None:
+                        sx = window.rect[0] + cell.cx
+                        sy = window.rect[1] + cell.cy
+                        method = self._click(window, sx, sy, Row())
+                        if method == "busy":
+                            detail = "UI 互斥锁被其它通道占用，本轮未点击（下轮重试）"
+                            time.sleep(0.3)
+                            continue
+                        if method:
+                            logger.info(
+                                "tdx 交易信号批量确认：整窗预检通过（%s），点击底栏"
+                                "『全部发送』一次（%d 笔，坐标 %.0f,%.0f，%s）",
+                                why_pre, n, sx, sy, method)
+                            mode_used = "all"
+                            for i in range(n):
+                                clicked_rows[i] = order_matched[i]
+                                click_counts[i] = 1
+                            pending = []
+                            detail = "已点击底栏『全部发送』（%d 笔）" % n
+                            break
+                        detail = "底栏『全部发送』点击被遮挡/置顶失败，未点击"
+                        time.sleep(0.35)
+                        continue
+                    precheck_note = ("预检通过但 OCR 未能定位底栏『全部发送』按钮，"
+                                     "退回逐行点『发送』")
+                else:
+                    precheck_note = ("整批发送预检未通过（%s），退回逐行点『发送』"
+                                     % why_pre)
+                logger.warning("tdx 交易信号批量确认：%s", precheck_note)
+
+            # ---- 逐行点各自『发送』（方案5 / auto 预检失败回退）----
+            progressed = False
+            for k, i in enumerate(pending):
+                row = matched.get(k)
+                if row is None or row.send is None or row.sent:
+                    continue
+                sx = window.rect[0] + row.send.cx
+                sy = window.rect[1] + row.send.cy
+                method = self._click(window, sx, sy, row)
+                if method == "busy":
+                    detail = "UI 互斥锁被其它通道占用，本轮未点击（下轮重试）"
+                    break
+                if not method:
+                    detail = ("目标窗口无法置顶或『发送』按钮被其它窗口遮挡，"
+                              "放弃点击（避免误点）")
+                    break
+                click_counts[i] += 1
+                clicked_rows[i] = row
+                progressed = True
+                logger.info(
+                    "tdx 交易信号批量确认：逐行点击 %s %s x%s @%s（行时间 %s，%s）",
+                    specs[i].direction, specs[i].code6, specs[i].volume,
+                    specs[i].price, _fmt_row_seconds(row.seconds), method)
+                time.sleep(0.06)
+            if progressed:
+                pending = [i for i in pending if i not in clicked_rows]
+                detail = "已点击 %d 笔『发送』" % len(clicked_rows)
+                if not pending:
+                    break
+                time.sleep(0.15)
+                continue
+            time.sleep(0.35)
+
+        # ---- 点击后统一复核（同一档位重读一帧）+ 委托表认领 ----
+        verify_states: Dict[int, Optional[bool]] = {}
+        if clicked_rows and window is not None:
+            time.sleep(0.5)
+            if on_clicked:
+                try:
+                    on_clicked()
+                except Exception:  # noqa: BLE001
+                    logger.exception("tdx 批量确认后置确认钩子异常")
+            try:
+                rows_after = self._read_rows_for_profile(
+                    window, next(iter(clicked_rows.values())).profile)
+            except Exception:  # noqa: BLE001
+                rows_after = []
+            for i, row in clicked_rows.items():
+                verify_states[i] = (self._row_clicked_state(rows_after, row)
+                                    if rows_after else None)
+            # 复核仍读作『发送』→ 同串行语义：按同一行补点一次（上限 1 次）
+            for i in list(clicked_rows):
+                if verify_states.get(i) is not False:
+                    continue
+                if click_counts[i] > _CLICK_RETRY_MAX:
+                    continue
+                retried = self._reclick_pending_row(
+                    window, specs[i], clicked_rows[i], baseline)
+                if retried is not None:
+                    click_counts[i] += 1
+                    clicked_rows[i] = retried
+                    try:
+                        rows2 = self._read_rows_for_profile(
+                            window, retried.profile)
+                        verify_states[i] = (self._row_clicked_state(rows2, retried)
+                                            if rows2 else None)
+                    except Exception:  # noqa: BLE001
+                        verify_states[i] = None
+
+        submitted_flags = [False] * n
+        waiting = [i for i in clicked_rows
+                   if verify_states.get(i) is not True and subs[i] is not None]
+        while waiting and time.time() < end:
+            done_now = []
+            for i in waiting:
+                try:
+                    if subs[i]():
+                        submitted_flags[i] = True
+                        done_now.append(i)
+                except Exception:  # noqa: BLE001
+                    pass
+            for i in done_now:
+                waiting.remove(i)
+            if waiting:
+                time.sleep(0.4)
+
+        per_spec: List[ConfirmOutcome] = []
+        for i in range(n):
+            if i not in clicked_rows:
+                per_spec.append(ConfirmOutcome(
+                    False, "未定位到本单唯一待发送行（未点击）；%s" % detail,
+                    click_counts[i]))
+                continue
+            st = verify_states.get(i)
+            if st is True:
+                per_spec.append(ConfirmOutcome(
+                    True, "已点击『发送』，该委托行已消失/已发送",
+                    click_counts[i]))
+            elif submitted_flags[i]:
+                per_spec.append(ConfirmOutcome(
+                    True, "委托表已见该单", click_counts[i]))
+            else:
+                why = ("已点击『发送』，但该行仍为待发送状态，且超时内委托表未出现该单"
+                       if st is False else
+                       "已点击『发送』，但超时内委托表仍未出现该单（行状态无法核验）")
+                per_spec.append(ConfirmOutcome(False, why, click_counts[i]))
+
+        ok_n = sum(1 for o in per_spec if o.ok)
+        clicks_total = sum(int(o.clicks or 0) for o in per_spec)
+        detail_batch = (
+            "批内 %d/%d 笔确认成功（mode=%s%s，点击 %d 次）"
+            % (ok_n, n, mode_used,
+               ("；" + precheck_note) if precheck_note else "", clicks_total))
+        if ok_n < n:
+            first_bad = next((k for k, o in enumerate(per_spec) if not o.ok), 0)
+            try:
+                self._dump(specs[first_bad], detail_batch, window, 0)
+            except Exception:  # noqa: BLE001
+                logger.exception("tdx 批量确认失败诊断落盘异常")
+        return BatchConfirmOutcome(
+            ok=(ok_n == n), detail=detail_batch, per_spec=per_spec,
+            mode_used=mode_used, clicks=clicks_total)
+
+    @staticmethod
+    def _row_clicked_state(rows: Sequence[Row], hit: Row) -> Optional[bool]:
+        """点击后单行的状态（与 ``_verify_clicked_row`` 同一判定，不重新读帧）。"""
+        if not rows:
+            return None
+        fp = _row_fingerprint(hit)
+        same = [r for r in rows if _row_fingerprint(r) == fp]
+        if not same:
+            return True                       # 行已消失
+        if any(r.sent for r in same):
+            return True                       # 行尾已变『已发送』
+        if not any(r.send is not None or r.cancel is not None for r in same):
+            return True                       # 操作列已无待发送按钮（已发送/已取消）
+        return False                          # 仍读作待发送『发送/取消』
+
+    def _locate_all_send_cell(self, window: WindowRef) -> Optional[Cell]:
+        """裁窗口右下 ROI 单独 OCR 定位底栏『全部发送』按钮（窗口坐标）。
+
+        整窗 OCR 对底栏小字常漏读（只读出「显示已发送/已取消」）；直接裁
+        右下角（x≥68%、y≥86%）多档重识别，解析出「全部发送」四字才返回；
+        任一档读不出即 None（调用方退回逐行点『发送』，绝不按坐标猜按钮）。
+        """
+        try:
+            img = self._grab(window)
+            if img is None:
+                return None
+            w, h = img.size
+            box = (max(0, int(w * 0.68)), max(0, int(h * 0.86)), w, h)
+            if box[2] - box[0] < 20 or box[3] - box[1] < 10:
+                return None
+            crop = img.crop(box)
+            for scale, thr in ((_OCR_SCALE, 115), (6, 100),
+                               (_OCR_SCALE, 100), (6, 115),
+                               (_OCR_SCALE_ALT, 115)):
+                words = self._ocr(crop, scale=scale, threshold=thr)
+                if not words:
+                    continue
+                cells = [Cell(str(t), float(x) + box[0], float(y) + box[1],
+                              float(cw), float(ch))
+                         for (t, x, y, cw, ch) in words if t]
+                cell = _parse_all_send_cell(cells)
+                if cell is not None:
+                    logger.info(
+                        "tdx 交易信号批量确认：底栏『全部发送』定位成功"
+                        "（scale=%d threshold=%d，中心 %.1f,%.1f）",
+                        scale, thr, cell.cx, cell.cy)
+                    return cell
+            logger.warning(
+                "tdx 交易信号批量确认：底栏 ROI OCR 未能解析『全部发送』按钮")
+            return None
+        except Exception:  # noqa: BLE001
+            logger.exception("tdx 交易信号批量确认：底栏按钮定位异常")
+            return None
 
     def pending_row_state(self, spec: SignalSpec) -> str:
         """该委托在「交易信号」窗口里是否仍停在待发送（2026-11-18）。
