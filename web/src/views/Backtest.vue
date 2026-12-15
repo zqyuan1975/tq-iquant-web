@@ -5945,7 +5945,7 @@ watch(theme, () => {
                   <thead><tr><th>检查项</th><th>结果</th><th>说明</th></tr></thead>
                   <tbody>
                     <tr v-for="c in eligResult.checks" :key="c.code">
-                      <td>{{ c.code }} {{ c.name }}</td>
+                      <td>{{ c.code }} {{ c.rule }}</td>
                       <td>
                         <span class="badge" :class="c.passed ? 'badge-green'
                           : (c.severity === 'reject' ? 'badge-red' : 'badge-orange')">

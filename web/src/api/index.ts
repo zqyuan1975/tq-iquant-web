@@ -5277,7 +5277,7 @@ export async function listPairingPlans(params?: { scope?: string; status?: strin
 // ---------------------------------------------------------------------------
 export interface PairingEligibilityCheck {
   code: string
-  name: string
+  rule: string
   passed: boolean
   severity: 'reject' | 'warn' | string
   message: string
