@@ -450,10 +450,10 @@ def test_reset_daily_resets_cursor(tmp_path):
     src = _source(p)
     assert len(src.read_new_signals()) == 1
     src.reset_daily()
-    # 时间戳游标归位当前时间（新文件「启动后新信号才消费」同语义）
-    assert src._last_read_time == TEST_NOW
+    # 时间戳游标归位当日 00:00（当日盘前写入的行不再被重置时刻跳过）
+    assert src._last_read_time == datetime(2026, 10, 30, 0, 0)
     assert src._cursor_count == 0
-    # 重置后重读（文件按日轮转场景）
+    # 重置后重读（文件按日轮转场景）：当日行仍在 lookback 内 → 消费
     assert len(src.read_new_signals()) == 1
 
 
@@ -462,3 +462,106 @@ def test_empty_formula_names_matches_nothing(tmp_path):
         _line(1, "920718", "六合高科", "2026-10-30 09:50", "9.83", "-1.90%", "1", "分时突击"),
     ])
     assert _source(p, set()).read_new_signals() == []
+
+
+# ---------------- 2026-12-15 健壮性缺陷修复 ----------------
+
+def test_utf8_file_supported(tmp_path):
+    """UTF-8 编码（含中文公式名）也能解析，不再因固定 GBK 解码成乱码而整行丢弃。"""
+    p = tmp_path / "utf8.txt"
+    p.write_bytes((
+        "600000\t浦发银行\t2026-10-30 09:50\t9.83\t0.10%\t1\t分时突击\r\n"
+    ).encode("utf-8"))
+    sigs = _source(p).read_new_signals()
+    assert [s["code"] for s in sigs] == ["600000"]
+    assert sigs[0]["name"] == "浦发银行"
+    assert sigs[0]["formula_name"] == "分时突击"
+
+
+def test_utf8_bom_file_supported(tmp_path):
+    p = tmp_path / "utf8bom.txt"
+    p.write_bytes(b"\xef\xbb\xbf" + (
+        "600000\t浦发银行\t2026-10-30 09:50\t9.83\t0.10%\t1\t分时突击\n"
+    ).encode("utf-8"))
+    sigs = _source(p).read_new_signals()
+    assert [s["code"] for s in sigs] == ["600000"]
+
+
+def test_prefixed_symbol_column_supported(tmp_path):
+    """代码列支持 SH600000 / sh600000 / SZ.000001 等前缀/分隔写法与带后缀写法。"""
+    p = _write_lines(tmp_path, [
+        _line(1, "SH600000", "浦发银行", "2026-10-30 09:50", "9.83", "0.1%", "1", "分时突击"),
+        _line(2, "sz000001", "平安银行", "2026-10-30 09:50", "9.80", "0.1%", "1", "分时突击"),
+        _line(3, "600000.SH", "浦发银行", "2026-10-30 09:51", "9.84", "0.1%", "1", "分时突击"),
+    ])
+    sigs = _source(p).read_new_signals()
+    assert [s["code"] for s in sigs] == ["600000", "000001", "600000"]
+    assert normalize_external_symbol("SH600000") == "600000.SH"
+    assert normalize_external_symbol("sz000001") == "000001.SZ"
+    assert normalize_external_symbol("BJ920718") == "920718.BJ"
+
+
+def test_trailing_line_without_newline_consumed_after_stable_poll(tmp_path):
+    """无结尾换行的文件：首轮挂起，下一轮 stat 未变（写稳定）即消费，不再永远丢弃。"""
+    p = tmp_path / "no_newline.txt"
+    p.write_bytes((
+        "600000\t浦发银行\t2026-10-30 09:50\t9.83\t0.10%\t1\t分时突击"
+    ).encode("gbk"))
+    src = _source(p)
+    assert src.read_new_signals() == []  # 首轮视为可能仍在写
+    sigs = src.read_new_signals()  # 写稳定后消费
+    assert [s["code"] for s in sigs] == ["600000"]
+    assert src.read_new_signals() == []  # 已消费不重放
+
+
+def test_default_clock_uses_shanghai():
+    from core.engine.live.timing import now_shanghai
+    src = ExternalSignalFileSource("dummy.txt", NAMES)
+    assert src._clock is now_shanghai
+
+
+def test_restart_restores_cursor_from_state(tmp_path):
+    """同日重启：从持久化游标续读，停机期间写入的新行不丢。"""
+    p = tmp_path / "alert.txt"
+    p.write_bytes(b"")
+    clock = _Clock(datetime(2026, 10, 30, 10, 0, 0))
+    state = str(tmp_path / "state.json")
+    src1 = ExternalSignalFileSource(
+        str(p), NAMES, lookback_seconds=300, clock=clock, state_path=state)
+    assert src1.read_new_signals() == []
+    # 停机期间（10:02）通达信写入一条新信号，10:03 重启
+    _write_lines(tmp_path, [
+        _line(1, "920718", "六合高科", "2026-10-30 10:02", "9.83", "0.1%", "1", "分时突击"),
+    ], append=True)
+    clock.now = datetime(2026, 10, 30, 10, 3, 0)
+    src2 = ExternalSignalFileSource(
+        str(p), NAMES, lookback_seconds=300, clock=clock, state_path=state)
+    sigs = src2.read_new_signals()
+    assert [s["code"] for s in sigs] == ["920718"]
+    # 再次重启不重放
+    clock.now = datetime(2026, 10, 30, 10, 4, 0)
+    src3 = ExternalSignalFileSource(
+        str(p), NAMES, lookback_seconds=300, clock=clock, state_path=state)
+    assert src3.read_new_signals() == []
+
+
+def test_state_ignored_for_different_signal_path(tmp_path):
+    p1 = tmp_path / "a.txt"
+    p2 = tmp_path / "b.txt"
+    p1.write_bytes(b"")
+    clock = _Clock(datetime(2026, 10, 30, 10, 0, 0))
+    state = str(tmp_path / "state.json")
+    ExternalSignalFileSource(
+        str(p1), NAMES, lookback_seconds=300, clock=clock, state_path=state)
+    _write_lines(tmp_path, [
+        _line(1, "920718", "六合高科", "2026-10-30 10:02", "9.83", "0.1%", "1", "分时突击"),
+    ], append=True)
+    # p2 为另一路径的旧文件（时间早于新源启动时刻）→ 不加载 p1 状态，按首次启动屏蔽
+    alt = tmp_path / "b.txt"
+    alt.write_bytes((
+        "920718\t六合高科\t2026-10-30 10:02\t9.83\t0.1%\t1\t分时突击\n"
+    ).encode("gbk"))
+    clock.now = datetime(2026, 10, 30, 10, 3, 0)
+    src = ExternalSignalFileSource(
+        str(alt), NAMES, lookback_seconds=300, clock=clock, state_path=state)
+    assert src.read_new_signals() == []

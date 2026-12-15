@@ -11912,8 +11912,8 @@ def test_external_same_direction_duplicates_only_first(monkeypatch):
     assert [o.trade_type for o in orders] == ["buy", "sell"]
 
 
-def test_external_reduce_without_ratio_clears_position():
-    """REDUCE 无比例（预警文件无比例列）→ 按清仓执行 + 显式 risk 事件。"""
+def test_external_reduce_uses_strategy_reduce_ratio():
+    """REDUCE 无比例列 → 按策略默认 reduce_position_ratio 减仓（不再一律清仓）。"""
     factory, _ = _db_factory()
     port, ctx = _portfolio_external_multi(
         [SignalType.REDUCE], reduce_ratio=Decimal("0.3"))
@@ -11927,16 +11927,113 @@ def test_external_reduce_without_ratio_clears_position():
     db = factory()
     orders = db.query(LiveOrder).all()
     db.close()
-    # 不是 30% (300 股)，而是清仓 1000 股
-    assert len(orders) == 1 and orders[0].quantity == 1000
-    # 注入缓存以 CLOSE 覆盖动作（同一套 _signal_to_order 清仓路径）
+    # 1000 × 0.3 = 300 股（按策略减仓比例，而非旧行为清仓 1000）
+    assert len(orders) == 1 and orders[0].quantity == 300
+    # 注入缓存保留配置动作（不覆盖 CLOSE），由 _signal_to_order 按 REDUCE 口径计算
     assert engine.signal_cache[(1, "600000.SH", _EXT_SIG["time"])] == [
-        {"name": "sig_reduce", "value": 1, "signal_type": "CLOSE"},
+        {"name": "sig_reduce", "value": 1},
     ]
-    ev = q.get_nowait()
-    assert ev["type"] == "risk"
-    assert ev["rule"] == "external_reduce_no_ratio"
-    assert "按清仓执行" in ev["message"]
+    # 不再发「未给比例按清仓执行」告警事件
+    while not q.empty():
+        ev = q.get_nowait()
+        assert ev.get("rule") != "external_reduce_no_ratio"
+
+
+def test_external_add_signal_injects_when_holding():
+    """已持仓 + 配置 ADD：允许注入加仓（不再一刀切跳过），沿用既有 ADD 参数闸门。"""
+    factory, _ = _db_factory()
+    port, ctx = _portfolio_external_multi([SignalType.ADD])
+    ctx.add_position_threshold = Decimal("-1")  # 任意价可加（测试专用）
+    _hold(ctx, qty=1000)
+    engine, rec = _external_engine_with(factory, port, available=1000)
+
+    engine._process_external_signal(dict(_EXT_SIG))
+
+    db = factory()
+    orders = db.query(LiveOrder).all()
+    slot = db.query(LiveExternalSignalSlot).one()
+    db.close()
+    assert len(orders) == 1
+    assert orders[0].trade_type == "buy"
+    assert orders[0].signal_name == "sig_add"
+    # 动态净值 109300 × 0.6 × 0.1 / 9.3 → 700 股（ADD 按既有公式与实时净值计算）
+    assert orders[0].quantity == 700
+    assert slot.status == "injected" and slot.direction == "buy"
+
+
+def test_external_buy_reentry_allowed_after_filled_sell(monkeypatch):
+    """同槽已注入后：前次仓位已清仓（当日有已成交卖单）+ 无在途买 → 允许再次入场。"""
+    factory, _ = _db_factory()
+    port, ctx = _portfolio_external_multi([SignalType.OPEN])
+    engine, rec = _external_engine_with(factory, port, available=1000)
+    calls = []
+    monkeypatch.setattr(engine, "_handle_bar", lambda *a, **k: calls.append(a))
+
+    engine._process_external_signal(dict(_EXT_SIG))  # 09:50 首次注入
+    assert len(calls) == 1
+    # 当日止盈/止损卖出成交留痕（清仓后再次预警应允许入场）
+    db = factory()
+    db.add(LiveOrder(
+        live_session_id=1, portfolio_strategy_id=1, strategy_id=1,
+        stock_code="600000.SH", trade_type="sell", order_type="limit",
+        price=Decimal("9.1"), quantity=600, status="filled",
+        filled_quantity=600, signal_name="stop_loss",
+        bar_time=datetime(2026, 10, 30, 10, 10),
+    ))
+    db.commit()
+    db.close()
+    second = dict(_EXT_SIG)
+    second["time"] = datetime(2026, 10, 30, 10, 30)
+    engine._process_external_signal(second)
+    assert len(calls) == 2
+
+
+def test_external_signal_multiple_strategies_single_handle_bar(monkeypatch):
+    """同组合多策略同公式/周期：先写好全部策略缓存，每个组合只调一次 _handle_bar。"""
+    factory, _ = _db_factory()
+    port, ctx1 = _portfolio_external()
+    ctx2 = StrategyContext(
+        strategy_id=2, period="1m", capital_ratio=Decimal("0.3"),
+        max_positions=5, single_open_ratio=Decimal("0.1"),
+    )
+    ctx2.formula_signals = [
+        {"signal_name": "open_sig", "signal_type": SignalType.OPEN,
+         "trigger_value": 1},
+    ]
+    ctx2.formula_name = "分时突击"
+    port.strategies.append(ctx2)
+    engine = _external_engine(factory, port)
+    engine._signal_source = _StubSignalSource()
+    seen = []
+
+    def fake_handle(p, bar):
+        seen.append(sorted(
+            k[0] for k in engine.signal_cache
+            if k[1] == "600000.SH" and k[2] == bar.bar_time))
+
+    monkeypatch.setattr(engine, "_handle_bar", fake_handle)
+    engine._process_external_signal(dict(_EXT_SIG))
+    assert len(seen) == 1
+    assert seen[0] == [1, 2]
+
+
+def test_external_daily_signal_read_after_close_wall_defers():
+    """日线策略外部信号：14:56 的预警拖到墙钟 15:01 才处理 → 不再当日提交，转 deferred。"""
+    factory, _ = _db_factory()
+    port, ctx = _portfolio_external(period="1d")
+    engine = _external_engine(factory, port)
+    engine._signal_source = _StubSignalSource()
+    engine.ctx.clock = lambda: datetime(2026, 10, 30, 15, 1)
+    sig = dict(_EXT_SIG)
+    sig["time"] = datetime(2026, 10, 30, 14, 56)
+
+    engine._process_external_signal(sig)
+
+    db = factory()
+    orders = db.query(LiveOrder).all()
+    db.close()
+    assert len(orders) == 1
+    assert orders[0].status == "deferred"
 
 
 def test_external_unknown_action_ignored_with_throttled_warning(caplog, monkeypatch):

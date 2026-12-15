@@ -92,7 +92,9 @@ from core.engine.execution_engine import ShadowDispatcher
 from core.engine.live.market_data import MarketDataService
 from core.engine.live.fallback_quote import FallbackQuoteDispatcher
 from core.engine.live.timing import now_shanghai
-from core.engine.live.external_signal_source import preview_signal_text
+from core.engine.live.external_signal_source import (
+    _decode_signal_bytes, preview_signal_text,
+)
 from core.engine.live.external_signal_records import list_signal_keys
 from core.services import portfolio_settings
 from core.services import capital_inheritance
@@ -10460,7 +10462,7 @@ def _external_session_formula_names(db: Session, session_id: int) -> List[str]:
 
 
 def _read_external_signal_file(path: Optional[str]) -> str:
-    """读取预警文件供预览（GBK 优先、UTF-8 兜底，最多 4MB 尾部）。"""
+    """读取预警文件供预览（UTF-8 优先、GBK 回落，最多 4MB 尾部；与文件源同口径）。"""
     if not path:
         return ""
     try:
@@ -10476,10 +10478,7 @@ def _read_external_signal_file(path: Optional[str]) -> str:
                 raw = raw.split(b"\n", 1)[1] if b"\n" in raw else raw
             else:
                 raw = f.read()
-        try:
-            return raw.decode("gbk")
-        except UnicodeDecodeError:
-            return raw.decode("utf-8", errors="replace")
+        return _decode_signal_bytes(raw)
     except Exception:  # noqa: BLE001 — 预览失败按空文本（前端显示读取失败）
         logger.warning("外部信号文件读取失败：%s", path, exc_info=True)
         return ""

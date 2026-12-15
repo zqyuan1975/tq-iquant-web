@@ -27,12 +27,15 @@
 
 本源是通道无关的：文件由外部（通达信客户端）产生，平台只读，不回写不删除。
 """
+import json
 import logging
 import os
 import re
-from datetime import datetime, timedelta
+from datetime import datetime, time, timedelta
 from decimal import Decimal, InvalidOperation
 from typing import Callable, Dict, List, Optional, Set, Tuple
+
+from .timing import now_shanghai
 
 logger = logging.getLogger(__name__)
 
@@ -41,7 +44,37 @@ logger = logging.getLogger(__name__)
 _LAYOUT_PLAIN = (0, 1, 2, 3, 6, 7)
 # 早期版本：首列行号、次列代码（8 列）
 _LAYOUT_LEGACY = (1, 2, 3, 4, 7, 8)
-_CODE_RE = re.compile(r"^\d{6}(?:\.\w{2})?$")
+# 代码列：6 位纯数字 / 600000.SH / SH600000 / SH.600000（大小写均可）
+_SYMBOL_RE = re.compile(
+    r"^(?:(?P<pre>SH|SZ|BJ)[.:]?)?(?P<digits>\d{6})"
+    r"(?:[.:]?(?P<post>SH|SZ|BJ))?$", re.IGNORECASE)
+
+
+def extract_code6(text) -> Optional[str]:
+    """从代码单元格提取 6 位数字码；支持 SH600000 / 600000.SH / 600000。"""
+    raw = str(text or "").strip().upper()
+    m = _SYMBOL_RE.match(raw)
+    return m.group("digits") if m else None
+
+
+def _decode_signal_bytes(raw: bytes) -> str:
+    """预警文件字节解码：UTF-8/UTF-8 BOM 优先，失败回落 GBK（兼容通达信默认输出）。
+
+    背景：通达信客户端写 GBK，但“其他方式生成”的预警文本常见 UTF-8；旧实现
+    固定 GBK errors=replace，会把 UTF-8 中文公式名解成乱码 → 匹配不到策略且无告警。
+    """
+    if raw.startswith(b"\xef\xbb\xbf"):
+        return raw.decode("utf-8-sig", errors="replace")
+    if raw.startswith((b"\xff\xfe", b"\xfe\xff")):
+        return raw.decode("utf-16", errors="replace")
+    try:
+        return raw.decode("utf-8")
+    except UnicodeDecodeError:
+        pass
+    try:
+        return raw.decode("gbk")
+    except UnicodeDecodeError:
+        return raw.decode("gbk", errors="replace")
 _TIME_FORMATS = (
     "%Y-%m-%d %H:%M", "%Y-%m-%d %H:%M:%S",
     "%Y/%m/%d %H:%M", "%Y/%m/%d %H:%M:%S",
@@ -73,22 +106,24 @@ def normalize_external_symbol(code: str) -> str:
 
     已带后缀原样返回；非 6 位数字且无后缀返回空串（调用方丢弃该行）。
     """
-    text = str(code or "").strip()
-    if "." in text:
-        return text
-    code6 = re.sub(r"\D", "", text)[:6]
-    if len(code6) != 6:
+    raw = str(code or "").strip().upper()
+    m = _SYMBOL_RE.match(raw)
+    if not m:
         return ""
+    code6 = m.group("digits")
+    suffix = (m.group("post") or m.group("pre") or "").upper()
+    if suffix:
+        return "%s.%s" % (code6, suffix)
     return "%s.%s" % (code6, _exchange_for(code6))
 
 
 def _detect_layout(cols: List[str]):
     """按首列探测列布局：首列是 6 位代码 → 当前版本（无行号）；
     首列是纯数字行号且次列是 6 位代码 → 早期版本（带行号）。"""
-    if len(cols) >= _LAYOUT_PLAIN[5] and _CODE_RE.match(cols[0]):
+    if len(cols) >= _LAYOUT_PLAIN[5] and extract_code6(cols[0]):
         return _LAYOUT_PLAIN
     if (len(cols) >= _LAYOUT_LEGACY[5] and cols[0].isdigit()
-            and _CODE_RE.match(cols[1])):
+            and extract_code6(cols[1])):
         return _LAYOUT_LEGACY
     return None
 
@@ -130,8 +165,8 @@ def _parse_columns(cols: List[str]) -> Tuple[Optional[Dict], Optional[Tuple[str,
             "列数不足或代码列无效（%d 列，首列 %r）" % (len(cols), cols[0]),
         )
     code_idx, name_idx, time_idx, price_idx, formula_idx, _min_cols = layout
-    code = re.sub(r"\D", "", cols[code_idx])
-    if len(code) != 6:
+    code = extract_code6(cols[code_idx])
+    if not code or len(code) != 6:
         return None, ("代码", "代码无效（%r）" % cols[code_idx])
     ts = _parse_time_text(cols[time_idx])
     if ts is None:
@@ -241,14 +276,18 @@ class ExternalSignalFileSource:
         strategy_formula_names: Set[str],
         lookback_seconds: int = 300,
         clock: Optional[Callable[[], datetime]] = None,
+        state_path: Optional[str] = None,
     ):
         self._path = file_path
         self._formula_names = set(strategy_formula_names or ())
         self._lookback_seconds = max(0, int(lookback_seconds))
-        self._clock = clock or datetime.now
-        # 时间戳游标：初始 = 启动时当前时间。通达信条件预警启动会补齐全部历史
-        # 信号写入文件，游标把启动前存量（含窗口内近端补齐行）全部挡掉，
-        # 只消费启动后新触发的信号。
+        # 默认时钟统一走上海时区（引擎/界面均用 now_shanghai）；旧默认
+        # datetime.now 在 UTC 服务器上会与文件内上海时间差 8 小时，导致游标/
+        # lookback 全失效。
+        self._clock = clock or now_shanghai
+        # 时间戳游标：首次启动（无历史状态）= 启动时当前时间，把通达信启动补齐
+        # 的历史存量行挡掉（宁漏不重）；同日重启可从 state_path 持久化状态恢复
+        # 到上轮游标，停机期间写入的新行不丢（见 _load_state/read_new_signals）。
         self._last_read_time: datetime = self._clock()
         # 游标时间戳上的「已消费行数」：文件只追加、每轮全量重读，同一分钟内
         # 晚到的第二行若只按时间（<= 游标）判定会被静默丢弃。改为：时间 == 游标
@@ -261,6 +300,17 @@ class ExternalSignalFileSource:
         self._last_stat: Optional[Tuple[int, int]] = None
         # 坏行告警去重（同一行同一原因只告警一次，防 5s 轮询刷屏）
         self._warned_lines: Set[Tuple[str, str]] = set()
+        # 末段无换行（其他工具一次性生成的文件常无结尾换行）：先挂起，下一轮
+        # stat 未变（确认写稳定）再消费，不再“永远不消费”。
+        self._tail_pending: Optional[str] = None
+        self._tail_flushed = False
+        # 游标持久化：重启恢复用（不写信号文件同目录，避免污染通达信输出目录）
+        self._state_path = state_path
+        if self._state_path:
+            self._load_state()
+            # 初始游标落盘：即使重启前尚无新信号，重启后也能从此刻续读，
+            # 不会因“无状态”退回首次启动的 now 屏蔽窗口。
+            self._save_state()
 
     def read_new_signals(self) -> List[Dict]:
         """增量读取新信号行，解析为标准化信号 dict 列表。
@@ -287,7 +337,10 @@ class ExternalSignalFileSource:
         cutoff = now - timedelta(seconds=self._lookback_seconds)
         lines = self._read_complete_lines()
         if lines is None:
+            self._tail_flushed = False
             return []  # 文件 size+mtime 未变：本轮跳过读盘与解析
+        tail_flushed = self._tail_flushed
+        self._tail_flushed = False
         parsed: List[Dict] = []
         for raw in lines:
             line = raw.strip().lstrip("﻿").strip()
@@ -308,6 +361,7 @@ class ExternalSignalFileSource:
                 latest = ts
         signals: List[Dict] = []
         seen_at_cursor = 0
+        added_same_cursor = 0
         same_minute_rows = 0
         for sig in parsed:
             ts = sig["time"]
@@ -315,12 +369,13 @@ class ExternalSignalFileSource:
                 continue  # ① 早于游标：已消费（含启动前存量行）
             if ts == self._last_read_time:
                 seen_at_cursor += 1
-                if seen_at_cursor <= self._cursor_count:
+                if not tail_flushed and seen_at_cursor <= self._cursor_count:
                     continue  # 该时间戳此前的行已消费过（全量重读去重）
                 # ② lookback 窗口：晚到的陈旧行不交易（股价已拉升/条件已消失）
                 if ts < cutoff:
                     continue
                 signals.append(sig)
+                added_same_cursor += 1
                 same_minute_rows += 1
                 continue
             # ② 时间晚于游标的新行同样受 lookback 新鲜度约束
@@ -337,21 +392,84 @@ class ExternalSignalFileSource:
             )
         # 游标单调推进 = 文件中最晚信号时间；行数 = 该时间戳在文件中的总行数
         # （含本轮被 lookback 挡掉的，避免下一轮把它们当新行再判一次）。
+        prev_cursor, prev_count = self._last_read_time, self._cursor_count
+        if latest == prev_cursor:
+            new_count = prev_count + added_same_cursor
+        else:
+            new_count = counts.get(latest, 0)
         self._last_read_time = latest
-        self._cursor_count = counts.get(latest, 0)
+        self._cursor_count = new_count
+        if ((self._last_read_time, self._cursor_count)
+                != (prev_cursor, prev_count)):
+            self._save_state()
         return signals
 
     def reset_daily(self):
-        """每日重置：时间戳游标归位当前时间（方向去重集合由引擎维护并同步清空）。
+        """每日重置：时间戳游标归位当日 00:00（方向去重集合由引擎维护并同步清空）。
 
-        供调用方在新交易日（预警文件按日轮转/换新文件路径）调用；游标归位
-        当前时间，与「启动后新信号才消费」同语义——新文件的行只要时间晚于
-        重置时点且落在 lookback 窗口内即消费。
+        旧实现归位 `clock()`（重置时刻），长跑会话跨日后首个 tick 偏晚（休眠/
+        暂停）会把开盘前已写入的预警行全部跳过；改为当日零点，当日所有行都
+        进入 lookback/交易时段闸判定，不再因重置时刻被静默吞掉。
         """
-        self._last_read_time = self._clock()
+        now = self._clock()
+        self._last_read_time = datetime.combine(now.date(), time.min)
         self._cursor_count = 0
+        self._tail_pending = None
         # 强制下一轮重读：文件内容未变（size+mtime 同）也要重新按新游标判定
         self._last_stat = None
+        self._save_state()
+
+    # ------------------------------------------------------------------
+    # 游标持久化（同会话重启不丢停机期间信号；首次启动无状态仍宁漏不重）
+    def _load_state(self) -> None:
+        try:
+            with open(self._state_path, "r", encoding="utf-8") as f:
+                state = json.load(f)
+            if not isinstance(state, dict):
+                return
+            if state.get("path") != self._path:
+                return
+            cursor = state.get("cursor")
+            if not isinstance(cursor, str):
+                return
+            dt = datetime.fromisoformat(cursor)
+            if dt > self._clock():
+                return  # 时钟回拨/坏状态不信任
+            count = state.get("cursor_count")
+            self._last_read_time = dt
+            self._cursor_count = max(0, int(count or 0))
+            logger.info(
+                "external signal cursor restored: %s cursor=%s rows=%d (file %s)",
+                self._state_path, dt.strftime("%Y-%m-%d %H:%M"), self._cursor_count,
+                self._path,
+            )
+        except FileNotFoundError:
+            return
+        except Exception:  # noqa: BLE001 — 坏状态文件忽略，按首次启动处理
+            logger.warning(
+                "外部信号游标状态读取失败（按首次启动处理）：%s",
+                self._state_path, exc_info=True)
+
+    def _save_state(self) -> None:
+        if not self._state_path:
+            return
+        try:
+            d = os.path.dirname(self._state_path)
+            if d:
+                os.makedirs(d, exist_ok=True)
+            tmp = "%s.tmp.%d" % (self._state_path, os.getpid())
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({
+                    "path": self._path,
+                    "cursor": self._last_read_time.isoformat(),
+                    "cursor_count": int(self._cursor_count),
+                    "saved_at": self._clock().isoformat(),
+                }, f, ensure_ascii=False)
+            os.replace(tmp, self._state_path)
+        except Exception:  # noqa: BLE001 — 状态保存失败不影响读信号
+            logger.warning(
+                "外部信号游标状态保存失败（忽略）：%s",
+                self._state_path, exc_info=True)
 
     # ------------------------------------------------------------------
     # 只读状态（GET 会话详情的 signal_source 用；不暴露可变内部状态）
@@ -373,13 +491,14 @@ class ExternalSignalFileSource:
 
     # ------------------------------------------------------------------
     def _read_complete_lines(self) -> Optional[List[str]]:
-        """读文件并按 \\n 切行。编码 GBK；末段无换行符视为通达信正在写半行，
-        不消费（待补全后下一轮读出）。文件不存在/读失败 → 空列表（fail-closed：
-        无信号即不下单）。
+        """读文件并按 \n 切行；兼容 GBK / UTF-8（含 BOM）。
 
-        返回 None = size+mtime_ns 与上轮一致，调用方跳过解析（5s 轮询下绝大多数
-        轮次无新行，省掉读盘与整文件解析）。文件超过 _MAX_READ_BYTES 只读尾部，
-        并丢弃首个不完整行。
+        无变化（size+mtime 未变）直接返回 None 跳过解析；文件末尾无换行时先挂起，
+        下一轮 stat 未变（写稳定）再把末段作为完整行消费——兼容其他工具一次性
+        生成且无结尾换行的预警文件（旧实现永远不消费该行）。
+        文件不存在/读失败 → 空列表（fail-closed：无信号即不下单）。
+        返回 None = 本轮无需重新解析。文件超过 _MAX_READ_BYTES 只读尾部并丢弃
+        首个不完整行。
         """
         try:
             with open(self._path, "rb") as f:
@@ -388,6 +507,11 @@ class ExternalSignalFileSource:
                 stat_key = (size, st.st_mtime_ns)
                 prev_size = self._last_stat[0] if self._last_stat else 0
                 if self._last_stat is not None and stat_key == self._last_stat:
+                    if self._tail_pending:
+                        line = self._tail_pending
+                        self._tail_pending = None
+                        self._tail_flushed = True
+                        return [line]
                     return None
                 if self._last_stat is not None and size < prev_size:
                     # 文件被截断/重建（通达信重启换文件、手工清空等）：游标保留，
@@ -412,6 +536,7 @@ class ExternalSignalFileSource:
                 self._last_stat = stat_key
         except FileNotFoundError:
             self._last_stat = None
+            self._tail_pending = None
             if not self._missing_warned:
                 self._missing_warned = True
                 logger.warning(
@@ -421,18 +546,26 @@ class ExternalSignalFileSource:
             return []
         except OSError:
             self._last_stat = None
+            self._tail_pending = None
             logger.warning("外部信号文件读取失败：%s", self._path, exc_info=True)
             return []
         if self._missing_warned:
             self._missing_warned = False
             logger.info("外部信号文件已出现，恢复读取：%s", self._path)
         try:
-            text = raw.decode("gbk", errors="replace")
-        except Exception:  # noqa: BLE001 — decode(errors=replace) 实际不抛，兜底留痕
+            text = _decode_signal_bytes(raw)
+        except Exception:  # noqa: BLE001 — 解码兜底
             logger.warning("外部信号文件解码失败：%s", self._path, exc_info=True)
             return []
         parts = text.split("\n")
-        parts = [p.rstrip("\r") for p in parts[:-1]]  # 末段=完整空串或半行，均不消费
+        if text.endswith("\n"):
+            self._tail_pending = None
+            parts = parts[:-1]
+        else:
+            tail = parts[-1] if parts else ""
+            self._tail_pending = tail if tail.strip() else None
+            parts = parts[:-1]
+        parts = [p.rstrip("\r") for p in parts]
         return parts
 
     def _warn_bad_line(self, reason: str, message_or_line: str) -> None:
