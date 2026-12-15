@@ -863,4 +863,77 @@ def test_pending_row_state_three_states(monkeypatch):
     assert c.pending_row_state(SPEC) == "unknown"
 
 
+# ---------------------------------------- 2026-12-15 默认档漏识『发送』→ 换档
+
+
+def _row_words_no_send(*args, **kwargs):
+    """默认 OCR 档只读到『取消』、漏掉『发送』按钮的同一行词表（真机形态）。"""
+    return [w for w in _row_words(*args, **kwargs)
+            if w[0] not in ("发", "送")]
+
+
+def test_confirm_falls_back_to_alt_profile_when_send_button_missing(
+        monkeypatch, tmp_path):
+    """默认档行尾无『发送』（row.send None）→ 逐档换抓，换档命中后点击。"""
+    rows_default = _rows(
+        _row_words_no_send("0020S6", "300", "14", "52", "42", 220))
+    rows_alt = _rows(_row_words("0020S6", "300", "14", "52", "42", 220))
+    c = TdxSignalConfirmer(timeout=0.8, dump_dir=str(tmp_path))
+    win = WindowRef(100, "交易信号", (0, 0, 800, 500), True, True)
+    monkeypatch.setattr(c, "_pick_window", lambda: win)
+    seen = []
+
+    def _read(_w, scale=None, threshold=None):
+        seen.append((scale, threshold))
+        return rows_alt if scale else rows_default
+
+    monkeypatch.setattr(c, "_read_rows", _read)
+    monkeypatch.setattr(c, "_scroll_down", lambda _w, _r: False)
+    clicks = []
+    monkeypatch.setattr(c, "_click",
+                        lambda w, x, y, hit: clicks.append(
+                            (x, y, hit.profile)) or "mouse")
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+
+    out = c.confirm(SPEC, is_submitted=lambda: True,
+                    deadline=_time.time() + 0.8, baseline=())
+    assert out.ok is True
+    assert any(s for s, _t in seen if s), "send 按钮缺失时必须换档重抓"
+    # 复核/补点也用命中档位重读（不跨档位比指纹）
+    assert len(clicks) == 2
+    assert all(prof == mod._OCR_PROFILES[1] for _x, _y, prof in clicks)
+
+
+def test_pending_row_state_falls_back_to_alt_profile(monkeypatch):
+    """默认档只看到『取消』→ 换档判定为仍待发送（不再误判 unknown）。"""
+    rows_default = _rows(
+        _row_words_no_send("0020S6", "300", "14", "52", "42", 220))
+    rows_alt = _rows(_row_words("0020S6", "300", "14", "52", "42", 220))
+    c = TdxSignalConfirmer(timeout=0.2)
+    monkeypatch.setattr(c, "_pick_window", _win)
+    monkeypatch.setattr(
+        c, "_read_rows",
+        lambda _w, scale=None, threshold=None: (
+            rows_alt if scale else rows_default))
+    assert c.pending_row_state(SPEC) == "pending"
+
+
+def test_verify_clicked_row_uses_hit_profile(monkeypatch):
+    """点击后复核按命中行所属 OCR 档位重读（避免跨档位抖动误判行已消失）。"""
+    rows_alt = _rows(_row_words("0020S6", "300", "14", "52", "42", 220))
+    hit = rows_alt[0]
+    hit.profile = mod._OCR_PROFILES[1]
+    c = TdxSignalConfirmer(timeout=0.2)
+    calls = []
+
+    def _read(_w, scale=None, threshold=None):
+        calls.append((scale, threshold))
+        return rows_alt
+
+    monkeypatch.setattr(c, "_read_rows", _read)
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+    assert c._verify_clicked_row(_win(), hit) is False
+    assert calls == [mod._OCR_PROFILES[1]]
+
+
 

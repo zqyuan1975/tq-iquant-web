@@ -60,6 +60,17 @@ _OCR_THRESHOLD = 140
 #: 价格列 ROI 读不出时的换档重抓参数（放大倍率 + 二值化阈值各换一档）
 _OCR_SCALE_ALT = 3
 _OCR_THRESHOLD_ALT = 115
+#: 多档 OCR 候选（默认档在前）。默认档未命中（行尾『发送』按钮漏识，
+#: 代码/时间/价格读错）时依次换档重抓，首个能唯一命中的档位即采用。
+#: 2026-12-15 真机诊断（logs/tdx_confirm/20261215_*）：默认 4x/140 对深色底 +
+#: 白底小按钮会把每行『发送』整颗漏识（只剩『取消』）→ row.send is None →
+#: 永远匹配不到、也走不到点击，委托行停留窗口等人工点『全部发送』；同帧
+#: 6x/115 与 3x/115 可稳定读出『发送』。
+_OCR_PROFILES = (
+    (_OCR_SCALE, _OCR_THRESHOLD),
+    (6, _OCR_THRESHOLD_ALT),
+    (_OCR_SCALE_ALT, _OCR_THRESHOLD_ALT),
+)
 #: 价格列 ROI 单独识别的参数（只裁价格列小图、限定字符集、按块自适应阈值）
 _PRICE_ROI_SCALE = 6
 _PRICE_ROI_MARGIN_Y = 3.0
@@ -261,6 +272,9 @@ class Row:
     #: 价格列 ROI 多帧投票得到的价格（整行 OCR 读不出时由确认循环回填；
     #: 非空即以此为准，避免整行混排识别丢字）
     price_override: Optional[float] = None
+    #: 命中该行的 OCR 档位 (scale, threshold)；None=默认档。点击后复核/补点/
+    #: 待发送复核必须用同一档位重读，跨档位重读会把 OCR 抖动误判成「行已消失」。
+    profile: Optional[Tuple[int, int]] = None
 
     @property
     def cy(self) -> float:
@@ -1201,8 +1215,6 @@ class TdxSignalConfirmer:
         clicked = 0
         clicked_row: Optional[Row] = None
         stale = 0
-        # 换档 OCR 只重抓一次（每次 confirm 调用）
-        alt_tried = False
         # 价格列 ROI 冲突证据是「粘性」的：一旦读出与委托价不符的价，本次
         # confirm 不再走「价格缺失唯一命中」降级放行
         price_conflict = False
@@ -1257,21 +1269,17 @@ class TdxSignalConfirmer:
             if hit is None:
                 hit = _match_row(rows, spec, baseline=baseline,
                                  allow_price_missing=not price_conflict)
-            if hit is None and not alt_tried and \
-                    _count_price_unreadable_rows(rows, spec, baseline):
-                # 价格列常被 OCR 读丢（2026-11-18 真机：64.83 只剩「·83」）：
-                # 换一档放大倍率/阈值重抓一次再判（每次 confirm 只换一次）。
-                alt_tried = True
-                alt_rows = self._read_rows(window, scale=_OCR_SCALE_ALT,
-                                           threshold=_OCR_THRESHOLD_ALT)
-                if alt_rows:
-                    alt_hit = _match_row(
-                        alt_rows, spec, baseline=baseline,
-                        allow_price_missing=not price_conflict)
-                    if alt_hit is not None:
-                        rows, hit = alt_rows, alt_hit
-                        last_rows = alt_rows
-                        stale = self._count_matching(alt_rows, spec)
+            if hit is None:
+                # 默认档未命中（真机 2026-12-15：行尾『发送』按钮漏识 → 行内
+                # 只剩『取消』→ 永久匹配失败）：依次换档重抓，首个唯一命中即用。
+                alt_rows, alt_hit, used_profile = self._match_alt_profiles(
+                    window, spec, baseline,
+                    allow_price_missing=not price_conflict)
+                if alt_hit is not None and alt_rows:
+                    alt_hit.profile = used_profile
+                    rows, hit = alt_rows, alt_hit
+                    last_rows = alt_rows
+                    stale = self._count_matching(alt_rows, spec)
             if hit is None:
                 if self._scroll_down(window, rows):
                     detail = "待发送行不在可视区，已向下滚动列表"
@@ -1731,6 +1739,44 @@ class TdxSignalConfirmer:
         probe["accepted"] = True
         return matched, False
 
+    def _read_rows_for_profile(self, window: WindowRef,
+                               profile: Optional[Tuple[int, int]] = None
+                               ) -> List[Row]:
+        """按指定 OCR 档位读一行表；None/默认档走无关键字调用（兼容既有 mock）。"""
+        if not profile or tuple(profile) == _OCR_PROFILES[0]:
+            return self._read_rows(window)
+        scale, threshold = profile
+        return self._read_rows(window, scale=scale, threshold=threshold)
+
+    def _match_alt_profiles(self, window: WindowRef, spec: SignalSpec,
+                            baseline: Optional[Sequence[tuple]],
+                            allow_price_missing: bool = True
+                            ) -> Tuple[Optional[List[Row]], Optional[Row],
+                                       Optional[Tuple[int, int]]]:
+        """默认档未命中 → 按 ``_OCR_PROFILES`` 其余档位换档重抓并匹配。
+
+        返回 ``(rows, hit, profile)``；全部档位未命中 → ``(None, None, None)``。
+        2026-12-15 真机：默认 4x/140 对深色底+白底按钮整颗漏识『发送』（行尾
+        只读到『取消』），``row.send is None`` 使 ``_match_row`` 永远失败——点击
+        从未发生、委托停在窗口等人工点『全部发送』。换 6x/115 或 3x/115 可稳定
+        读出『发送』（同时代码列/时间列也更准）。仍走同一 ``_match_row`` 硬条件
+        （代码+方向+数量+价格±1分/缺失唯一+时间窗），不放松任何判定。
+        """
+        for profile in _OCR_PROFILES[1:]:
+            alt_rows = self._read_rows_for_profile(window, profile)
+            if not alt_rows:
+                continue
+            alt_hit = _match_row(alt_rows, spec, baseline=baseline,
+                                 allow_price_missing=allow_price_missing)
+            if alt_hit is not None:
+                logger.info(
+                    "tdx 交易信号：默认档未命中，换档 %dx/%d 命中本次委托行"
+                    "（%s %s x%s @%s 行时间 %s）",
+                    profile[0], profile[1], spec.direction, spec.code6,
+                    spec.volume, spec.price, _fmt_row_seconds(alt_hit.seconds))
+                return alt_rows, alt_hit, profile
+        return None, None, None
+
     def pending_row_state(self, spec: SignalSpec) -> str:
         """该委托在「交易信号」窗口里是否仍停在待发送（2026-11-18）。
 
@@ -1752,9 +1798,18 @@ class TdxSignalConfirmer:
                         "按 unknown 处理（不重排、不认领）", window.hwnd)
                     return "unknown"
                 rows = self._read_rows(window)
-                if not rows:
-                    return "unknown"
-                state = _pending_unsent_row(rows, spec)
+                state = _pending_unsent_row(rows, spec) if rows else None
+                if state is None:
+                    # 默认档读不出/多候选/空白：逐档换抓复判（真机默认档常漏识
+                    # 『发送』，会把「仍待发送」误判 unknown → 引擎不重排、单滞留）。
+                    for profile in _OCR_PROFILES[1:]:
+                        alt_rows = self._read_rows_for_profile(window, profile)
+                        if not alt_rows:
+                            continue
+                        alt_state = _pending_unsent_row(alt_rows, spec)
+                        if alt_state is not None:
+                            rows, state = alt_rows, alt_state
+                            break
                 if state is True:
                     return "pending"
                 if state is False:
@@ -1806,7 +1861,9 @@ class TdxSignalConfirmer:
             return None
         try:
             time.sleep(0.5)
-            rows = self._read_rows(window)
+            # 命中行若来自换档 OCR，复核必须用同一档位重读：跨档位 OCR 抖动
+            # （代码/时间读丢或读错）会让指纹对不上而误判「行已消失/已发送」。
+            rows = self._read_rows_for_profile(window, hit.profile)
         except Exception:  # noqa: BLE001
             logger.warning("tdx 确认：点击后 OCR 复核异常，退回委托表认领判定")
             return None
@@ -1838,7 +1895,7 @@ class TdxSignalConfirmer:
         if window is None or prev is None:
             return None
         try:
-            rows = self._read_rows(window)
+            rows = self._read_rows_for_profile(window, prev.profile)
         except Exception:  # noqa: BLE001
             logger.warning("tdx 确认：补点前重取帧异常，放弃补点")
             return None
