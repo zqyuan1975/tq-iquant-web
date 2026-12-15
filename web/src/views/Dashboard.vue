@@ -165,15 +165,35 @@ function fmtDate(d: string | null): string {
 // 通道卡定时复探（30s）：页面常开时客户端退出/桥断开也能及时从绿转红，
 // 不再只在首屏探一次（2026-11-13）
 let channelTimer: ReturnType<typeof setInterval> | null = null
+// 实盘会话状态轻量刷新（10s）：后端开机自启约 5~15s 后才把勾选「随系统启动」的
+// 会话置 running，首屏恰好落在自启完成前时，不能让首页一直显示「已停止」。
+let sessionTimer: ReturnType<typeof setInterval> | null = null
+
+async function refreshLiveSessions() {
+  if (typeof document !== 'undefined' && document.hidden) return
+  try {
+    const lives = await getLiveSessions()
+    liveSessions.value = lives
+    liveCount.value = lives.length
+    liveRunning.value = lives.filter((s) => s.status === 'running').length
+  } catch {
+    // 后端重启中：保留当前展示，下一轮再试
+  }
+}
 
 onMounted(() => {
   load()
   channelTimer = setInterval(() => loadChannels(true), 30000)
+  sessionTimer = setInterval(() => { void refreshLiveSessions() }, 10000)
 })
 onUnmounted(() => {
   if (channelTimer !== null) {
     clearInterval(channelTimer)
     channelTimer = null
+  }
+  if (sessionTimer !== null) {
+    clearInterval(sessionTimer)
+    sessionTimer = null
   }
 })
 </script>

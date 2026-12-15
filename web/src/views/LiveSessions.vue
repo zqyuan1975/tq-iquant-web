@@ -666,6 +666,12 @@ const minutePoolText = computed(() => {
     : '（仅在股票池变更时才需更新）'
 })
 let bridgeTimer: ReturnType<typeof setInterval> | null = null
+// 会话列表状态同步定时器（轻量轮询）：开机自启在后端启动约 5~15s 后才把会话置
+// running；页面若在自启完成前加载，只靠首屏 load() 会一直停在「已停止」，
+// 让人误以为自启没有生效、又去手动点「启动」。挂载初期 3s 加密同步，之后由
+// 15s 通道轮询顺带同步，后端重启后页面也能自动恢复。
+let sessionSyncTimer: ReturnType<typeof setInterval> | null = null
+let sessionSyncing = false
 
 /** 单年日历摘要：正常=来源/交易日数/覆盖区间；退化=来源+标记。 */
 function calendarYearText(year: string, y: any): string {
@@ -1733,6 +1739,43 @@ function scheduleStoppingRefresh() {
     stoppingTimer = null
     await load()
   }, 5000)
+}
+
+/** 非停止态的「id:status」指纹：判断运行/停止集合有没有变化。 */
+function sessionStateKey(list: LiveSessionItem[]): string {
+  return list
+    .filter((s) => s.status !== 'stopped')
+    .map((s) => `${s.id}:${s.status}`)
+    .sort()
+    .join(',')
+}
+
+/**
+ * 轻量同步会话状态（不重载持仓/历史）：后端开机自启把会话拉起、停止中收敛、
+ * 或其它页面改动了会话列表时，页面无需刷新即可跟上。
+ * - 非停止集合或数量变化 → 重跑完整 load()（重接/断开 SSE、聚焦运行会话）
+ * - 仅字段变化（如勾选自启）→ 直接替换列表数据
+ */
+async function syncSessionStatus() {
+  if (sessionSyncing) return
+  sessionSyncing = true
+  try {
+    let fresh: LiveSessionItem[]
+    try {
+      fresh = await getLiveSessions()
+    } catch {
+      return
+    }
+    const changed = fresh.length !== sessions.value.length
+      || sessionStateKey(fresh) !== sessionStateKey(sessions.value)
+    if (changed) {
+      await load()
+    } else {
+      sessions.value = fresh
+    }
+  } finally {
+    sessionSyncing = false
+  }
 }
 
 function openCreate() {
@@ -3166,11 +3209,27 @@ onMounted(() => {
   load()
   loadEmergency()
   loadBridge()
+  // 挂载初期 3s 轻量同步会话状态（共 2 分钟）：覆盖「后端刚重启、开机自启尚未
+  // 完成」的窗口，避免页面停在「已停止」误导手动点击「启动」。
+  let fastSyncLeft = 40
+  sessionSyncTimer = setInterval(() => {
+    if (fastSyncLeft-- <= 0) {
+      if (sessionSyncTimer !== null) {
+        clearInterval(sessionSyncTimer)
+        sessionSyncTimer = null
+      }
+      return
+    }
+    if (typeof document !== 'undefined' && document.hidden) return
+    void syncSessionStatus()
+  }, 3000)
   // 通道在线态 15s 轮询（与决策流 SSE 互补：SSE 掉线时仍能看到状态）；
-  // 同时刷新 nowTick，使「重置资金基准」在跨过 15:00 后自动解禁。
+  // 同时刷新 nowTick，使「重置资金基准」在跨过 15:00 后自动解禁；
+  // 并顺带轻量同步会话列表，长时间开着的页面也能感知后端重启后的启停变化。
   bridgeTimer = setInterval(() => {
     nowTick.value = Date.now()
     refreshBridgeOnline()
+    void syncSessionStatus()
     // 基准回落/顺延单数量随轮询轻量刷新（不带 probe，避免每次打通道）
     if (watchedSessionId.value !== null) void loadCapitalBaseline()
   }, 15000)
@@ -3180,6 +3239,10 @@ onUnmounted(() => {
   if (bridgeTimer !== null) {
     clearInterval(bridgeTimer)
     bridgeTimer = null
+  }
+  if (sessionSyncTimer !== null) {
+    clearInterval(sessionSyncTimer)
+    sessionSyncTimer = null
   }
   if (stoppingTimer !== null) {
     clearTimeout(stoppingTimer)

@@ -192,6 +192,29 @@ describe('LiveSessions.vue SSE 事件日志面板', () => {
     w.unmount()
   })
 
+  it('后端开机自启稍后拉起会话 → 页面轮询自动切到运行中并接上 SSE', async () => {
+    vi.useFakeTimers()
+    try {
+      ;(getLiveSessions as any)
+        .mockResolvedValueOnce([{ ...stoppedSession, id: 7, autostart: true }])
+        .mockResolvedValue([runningSession])
+      const w = mount(LiveSessions)
+      await flushPromises()
+      expect(w.text()).toContain('已停止')
+      expect(FakeEventSource.instances.length).toBe(0)
+
+      await vi.advanceTimersByTimeAsync(3000)
+      await flushPromises()
+
+      expect(w.text()).toContain('运行中')
+      expect(FakeEventSource.instances.length).toBe(1)
+      expect(FakeEventSource.instances[0].url).toBe('/api/live/sessions/7/stream')
+      w.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
+  })
+
   it('signal/order/risk 事件渲染为可读日志,ping 跳过', async () => {
     ;(getLiveSessions as any).mockResolvedValue([runningSession])
     const w = mount(LiveSessions)
