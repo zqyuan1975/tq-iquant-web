@@ -30,16 +30,16 @@ const end = ref('')
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / (pageSize.value || 100))))
 const layerLabel = (l: string) => LAYER_LABEL[l] || '其他层级'
 const actionLabel = (a: string) => ACTION_LABEL[a] || '其他动作'
-function buildOptions(entries: [string, string][], current: string) {
-  const list = entries.map(([value, label]) => ({ value, label }))
+function buildOptions(labelMap: Record<string, string>, current: string) {
+  const list = Object.entries(labelMap).map(([value, label]) => ({ value, label }))
   if (current && !list.some(o => o.value === current)) {
-    list.push({ value: current, label: current in GATE_LABEL ? GATE_LABEL[current] : '其他' })
+    list.push({ value: current, label: labelMap[current] || '其他' })
   }
   return list.sort((a, b) => a.label.localeCompare(b.label, 'zh-CN'))
 }
-const gateOptions = computed(() => buildOptions(Object.entries(GATE_LABEL), gate.value))
-const layerOptions = computed(() => buildOptions(Object.entries(LAYER_LABEL), layer.value))
-const actionOptions = computed(() => buildOptions(Object.entries(ACTION_LABEL), action.value))
+const gateOptions = computed(() => buildOptions(GATE_LABEL, gate.value))
+const layerOptions = computed(() => buildOptions(LAYER_LABEL, layer.value))
+const actionOptions = computed(() => buildOptions(ACTION_LABEL, action.value))
 
 function fmtTime(iso: string | null | undefined): string {
   // created_at 由后端标 UTC（+00:00）——按平台约定转上海时间展示

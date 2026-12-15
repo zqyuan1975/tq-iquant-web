@@ -280,6 +280,19 @@ const BACKEND_GATES = [
   'params_drift', 'exposure_cap', 'max_single_position', 'min_cash_reserve',
   'order_amount_cap', 'risk_sell_residual', 'requote', 'insufficient_cash',
   'after_close_defer', 'keyboard_exclusive', 'trade_mutex', 'peak_seed', 'split_children_lost',
+  // 组合门控 / 资金释放 / 量能 / 拆分 / 应急（第二轮全量对账）
+  'approval', 'awaiting_fund_release', 'bar_processed',
+  'capital_quota_below_lot', 'capital_quota_exhausted', 'capital_quota_shrink',
+  'corporate_ex_dividend', 'corporate_suspend', 'duplicate_signal',
+  'ex_dividend_data_unavailable', 'external_covered',
+  'fund_release', 'fund_release_deadline', 'fund_release_price_cap', 'fund_release_shrink',
+  'industry_bear_reduce', 'industry_cap', 'industry_gate', 'industry_overbought',
+  'manual_review', 'market_gate', 'market_gate_bear_reduce', 'market_gate_recheck',
+  'order_amount_cap_price', 'pool_pit_out_of_pool', 'pool_pit_uncovered',
+  'position_full', 'risk_chase', 'risk_chase_deadline', 'risk_duplicate_superseded',
+  'rotation_replaced', 'rotation_signal_weak', 'submit_error',
+  'volume_cap', 'volume_residual',
+  'account_risk_halt', 'global_emergency', 'global_emergency_dry_run',
 ]
 const BACKEND_ACTIONS = [
   'alert', 'apply', 'approve', 'block', 'cancel', 'cancel_requeue', 'error',
@@ -287,6 +300,10 @@ const BACKEND_ACTIONS = [
   'ack', 'allow', 'carry', 'defer', 'halt', 'refresh', 'release', 'replay',
   'shrink', 'strip', 'unrecoverable', 'recompute', 'bias', 'recover', 'partial',
   'timeout', 'clamp', 'notice', 'drop',
+  // 第二轮全量对账
+  'abort', 'approval_only', 'daily_fallback', 'enqueue', 'expire', 'extend',
+  'fail_open', 'keep', 'protect_limit', 'reduce', 'release_blocked',
+  'release_error', 'rollback', 'split',
 ]
 
 describe('后端 token 的中文标签契约', () => {
