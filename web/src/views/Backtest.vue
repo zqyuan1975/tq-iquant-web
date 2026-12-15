@@ -321,6 +321,14 @@ function gateReleaseStatusText(status: string): string {
 function gateReleaseReasonText(reason: string): string {
   return GATE_RELEASE_REASON_TEXT[reason] || reason
 }
+const GATE_RELEASE_GATE_TEXT: Record<string, string> = {
+  OPEN: '门控开启',
+  CLOSED: '门控关闭',
+  UNKNOWN: '门控未知',
+}
+function gateReleaseGateText(gate: string): string {
+  return GATE_RELEASE_GATE_TEXT[gate] || '门控状态'
+}
 const gateReleaseEvents = computed(() => {
   const events = gateRelease.value?.events || []
   // 只展示有动作的时点（no_change 日不堆表），最多保留最近 60 条
@@ -6678,7 +6686,7 @@ watch(theme, () => {
           <tbody>
             <tr v-for="(e, i) in gateReleaseEvents" :key="`${e.day}-${i}`">
               <td>{{ e.day }}</td>
-              <td>{{ e.gate }}</td>
+              <td>{{ gateReleaseGateText(e.gate) }}</td>
               <td>{{ gateReleaseStatusText(e.status) }}</td>
               <td style="font-size:12px;color:var(--ink-soft)">
                 {{ (e.reasons || []).map(gateReleaseReasonText).join('、') }}
@@ -8790,10 +8798,7 @@ watch(theme, () => {
             <tr v-for="s in decisionTable.pagedRows.value" :key="gateKey(s)"
                 class="decision-row" :class="{ active: gateKey(s) === selectedKey }"
                 @click="toggleGate(s)">
-              <td>
-                {{ gateLabel(s.gate) }}
-                <span class="gate-code">{{ s.gate }}</span>
-              </td>
+              <td>{{ gateLabel(s.gate) }}</td>
               <td>{{ layerLabel(s.layer) }}</td>
               <td>{{ actionLabel(s.action) }}</td>
               <td class="param-name">{{ s.param_name || '—' }}</td>

@@ -1144,6 +1144,32 @@ function qtyPair(req: number | null | undefined, fin: number | null | undefined)
 }
 const layerLabel = (l: string) => LAYER_LABEL[l] || l || '—'
 const actionLabel = (a: string) => ACTION_LABEL[a] || a || '—'
+const MANUAL_ACTION_LABEL: Record<string, string> = {
+  manual_trade: '补录成交',
+  manual_order: '人工补单',
+  force_close: '人工平仓',
+  position_adjust: '持仓调整',
+  cash_adjust: '现金改账',
+  cash_flow: '外部现金流',
+}
+const MANUAL_RESULT_LABEL: Record<string, string> = {
+  applied: '已生效',
+  rejected: '已拒绝',
+  blocked: '已拦截',
+  submitted: '已提交',
+  filled: '已成交',
+  accepted: '已受理',
+  failed: '失败',
+  skipped: '已跳过',
+  deferred: '已顺延',
+}
+const manualActionLabel = (v: string) => MANUAL_ACTION_LABEL[v] || '其他操作'
+const manualResultLabel = (v: string) => MANUAL_RESULT_LABEL[v] || '其他结果'
+const GATE_ENGINE_LABEL: Record<string, string> = {
+  python: '内置公式',
+  tdx: '通达信公式库',
+}
+const gateEngineLabel = (v: string | null | undefined) => (v ? (GATE_ENGINE_LABEL[v] || '其他引擎') : '—')
 
 const nowTime = () => beijingNowHms()
 
@@ -4352,12 +4378,12 @@ onUnmounted(() => {
       >
         <span style="font-size:12px;font-weight:700;color:var(--ink-soft)">批量确认（必须筛选）</span>
         <select class="field-select field-select--compact" v-model="decBatch.gate" aria-label="批量确认门类">
-          <option value="">门类 gate · 请选择</option>
-          <option v-for="g in decBatchGateOptions" :key="g" :value="g">{{ gateLabel(g) }} ({{ g }})</option>
+          <option value="">门类 · 请选择</option>
+          <option v-for="g in decBatchGateOptions" :key="g" :value="g">{{ gateLabel(g) }}</option>
         </select>
         <select class="field-select field-select--compact" v-model="decBatch.layer" aria-label="批量确认层级">
-          <option value="">层级 layer · 请选择</option>
-          <option v-for="l in decBatchLayerOptions" :key="l" :value="l">{{ layerLabel(l) }} ({{ l }})</option>
+          <option value="">层级 · 请选择</option>
+          <option v-for="l in decBatchLayerOptions" :key="l" :value="l">{{ layerLabel(l) }}</option>
         </select>
         <input style="font-size:12px;padding:2px 6px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink)" type="date" v-model="decBatch.start" aria-label="批量确认开始日期" />
         <input style="font-size:12px;padding:2px 6px;border:1px solid var(--line);border-radius:6px;background:var(--bg);color:var(--ink)" type="date" v-model="decBatch.end" aria-label="批量确认结束日期" />
@@ -4381,7 +4407,7 @@ onUnmounted(() => {
         <span v-if="decBatchMsg" style="font-size:12px;color:var(--ink-soft)">{{ decBatchMsg }}</span>
         <span v-if="decBatchError" style="font-size:12px;color:var(--red)">{{ decBatchError }}</span>
         <span style="flex-basis:100%;font-size:11px;color:var(--ink-faint)">
-          高危门类（cash_diff / equity_deviation / engine_owner_mismatch / sell_scope / split_children_lost / out_of_pool_position）不参与批量，需逐条查看后确认；超过 7 天未处理的普通事件自动归档（仍可查询回看）。
+          高危门类（现金差异 / 净值偏差 / 引擎归属不符 / 卖出范围限制 / 拆单队列丢失 / 池外持仓）不参与批量，需逐条查看后确认；超过 7 天未处理的普通事件自动归档（仍可查询回看）。
         </span>
       </div>
       <!-- 顺延待次日提交汇总：gate=signal_bar_date / action=defer，N=0 不显示。
@@ -4408,7 +4434,7 @@ onUnmounted(() => {
         </tr></thead>
         <tbody>
           <tr v-for="(s, i) in decisionSummaryView" :key="s.gate + (s.param_name || '') + i">
-            <td>{{ gateLabel(s.gate) }} <span class="gate-code">{{ s.gate }}</span></td>
+            <td>{{ gateLabel(s.gate) }}</td>
             <td>{{ layerLabel(s.layer) }}</td>
             <td>{{ actionLabel(s.action) }}</td>
             <td style="color:var(--accent);font-family:monospace">{{ s.param_name || '—' }}</td>
@@ -4494,7 +4520,7 @@ onUnmounted(() => {
             <td><span class="badge" :class="gateSnapshotBadge(g.direction)">{{ gateSnapshotLabel(g.direction) }}</span></td>
             <td>{{ g.strength ?? '—' }}</td>
             <td>{{ g.as_of || '—' }}</td>
-            <td>{{ g.gate_engine || '—' }}</td>
+            <td>{{ gateEngineLabel(g.gate_engine) }}</td>
           </tr>
         </tbody>
       </table>
@@ -4897,7 +4923,7 @@ onUnmounted(() => {
             <tr v-for="r in manualRows" :key="r.id">
               <td>{{ r.id }}</td>
               <td>{{ r.created_at || '—' }}</td>
-              <td>{{ r.action_type }}</td>
+              <td>{{ manualActionLabel(r.action_type) }}</td>
               <td>{{ r.portfolio_strategy_id ?? '—' }}</td>
               <td>{{ r.stock_code || '—' }}</td>
               <td>{{ r.quantity ?? '—' }}</td>
@@ -4905,7 +4931,7 @@ onUnmounted(() => {
               <td>{{ r.cash_delta ?? '—' }}</td>
               <td>
                 <span class="badge"
-                      :class="r.result === 'applied' ? 'badge-green' : 'badge-orange'">{{ r.result }}</span>
+                      :class="r.result === 'applied' ? 'badge-green' : 'badge-orange'">{{ manualResultLabel(r.result) }}</span>
               </td>
               <td style="max-width:320px;white-space:normal">{{ r.reason || '—' }}</td>
             </tr>

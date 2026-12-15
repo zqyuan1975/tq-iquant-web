@@ -141,6 +141,21 @@ describe('formatEvent decision', () => {
     }
   })
 
+  it('2026-12-15 前端词表全覆盖：gate/rule/layer/action 均返回中文，不露英文代码', () => {
+    expect(gateLabel('engine_owner_mismatch')).toBe('引擎归属不符')
+    expect(gateLabel('capital_pool')).toBe('资金池')
+    expect(gateLabel('tdx_batch_confirm')).toBe('通达信批量确认')
+    expect(gateLabel('some_new_gate')).toBe('some_new_gate')
+    expect(RISK_RULE_LABEL.engine_owner_mismatch).toBe('引擎归属不符')
+    expect(RISK_RULE_LABEL.kill_switch).toBe('紧急开关')
+    expect(RISK_RULE_LABEL.deferred_expired).toBe('顺延单已过期')
+    expect(LAYER_LABEL.execution).toBe('撮合执行')
+    expect(LAYER_LABEL.finance).toBe('财务核算')
+    expect(ACTION_LABEL.abandon).toBe('放弃')
+    expect(ACTION_LABEL.rebalance).toBe('再平衡')
+    expect(ACTION_LABEL.unadjudicated).toBe('未判定')
+  })
+
   it('2026-12-15 新增 T+1 聚合/可用量退化/周期边界回补 gate 与 risk rule 均有中文标签', () => {
     expect(GATE_LABEL.limit_not_filled).toBe('限价未成交')
     expect(GATE_LABEL.t1_insufficient_recovered).toBe('T+1可用恢复')

@@ -1311,9 +1311,9 @@ describe('LiveSessions.vue 资金基准重置（收盘后）', () => {
 
     expect(resetLiveBaseline).toHaveBeenCalledTimes(2)
     expect(resetLiveBaseline).toHaveBeenCalledWith(
-      9, 1, { value: null, preserve_peak: true })
+      9, 1, { value: null, preserve_peak: true, recalc_deferred: false })
     expect(resetLiveBaseline).toHaveBeenCalledWith(
-      9, 2, { value: null, preserve_peak: true })
+      9, 2, { value: null, preserve_peak: true, recalc_deferred: false })
     w.unmount()
     spy.mockRestore()
   })
@@ -1333,7 +1333,7 @@ describe('LiveSessions.vue 资金基准重置（收盘后）', () => {
     await flushPromises()
 
     expect(resetLiveBaseline).toHaveBeenCalledWith(
-      9, 1, { value: null, preserve_peak: false })
+      9, 1, { value: null, preserve_peak: false, recalc_deferred: false })
     w.unmount()
     spy.mockRestore()
   })
@@ -1354,7 +1354,7 @@ describe('LiveSessions.vue 资金基准重置（收盘后）', () => {
     await flushPromises()
 
     expect(resetLiveBaseline).toHaveBeenCalledWith(
-      9, 1, { value: 200000, preserve_peak: true })
+      9, 1, { value: 200000, preserve_peak: true, recalc_deferred: false })
     expect(w.find('[data-test="baseline-reset-error"]').text()).toContain('禁止重置资金基准')
     w.unmount()
     spy.mockRestore()

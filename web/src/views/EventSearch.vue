@@ -8,6 +8,7 @@ import {
   type DecisionEventSearchFilters, type DecisionEventSearchItem,
   type LiveSessionItem,
 } from '../api'
+import { GATE_LABEL, LAYER_LABEL, ACTION_LABEL, gateLabel } from '../utils/liveEvents'
 
 const sessions = ref<LiveSessionItem[]>([])
 const items = ref<DecisionEventSearchItem[]>([])
@@ -27,6 +28,18 @@ const start = ref('')
 const end = ref('')
 
 const totalPages = computed(() => Math.max(1, Math.ceil(total.value / (pageSize.value || 100))))
+const layerLabel = (l: string) => LAYER_LABEL[l] || '其他层级'
+const actionLabel = (a: string) => ACTION_LABEL[a] || '其他动作'
+function buildOptions(entries: [string, string][], current: string) {
+  const list = entries.map(([value, label]) => ({ value, label }))
+  if (current && !list.some(o => o.value === current)) {
+    list.push({ value: current, label: current in GATE_LABEL ? GATE_LABEL[current] : '其他' })
+  }
+  return list.sort((a, b) => a.label.localeCompare(b.label, 'zh-CN'))
+}
+const gateOptions = computed(() => buildOptions(Object.entries(GATE_LABEL), gate.value))
+const layerOptions = computed(() => buildOptions(Object.entries(LAYER_LABEL), layer.value))
+const actionOptions = computed(() => buildOptions(Object.entries(ACTION_LABEL), action.value))
 
 function fmtTime(iso: string | null | undefined): string {
   // created_at 由后端标 UTC（+00:00）——按平台约定转上海时间展示
@@ -140,16 +153,25 @@ onMounted(async () => {
         </select>
       </label>
       <label class="field">
-        <span>闸门门类 gate</span>
-        <input v-model="gate" placeholder="如 stop_loss" />
+        <span>闸门门类</span>
+        <select class="field-select field-select--compact" v-model="gate">
+          <option value="">全部</option>
+          <option v-for="o in gateOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+        </select>
       </label>
       <label class="field">
-        <span>层级 layer</span>
-        <input v-model="layer" placeholder="如 strategy_risk" />
+        <span>层级</span>
+        <select class="field-select field-select--compact" v-model="layer">
+          <option value="">全部</option>
+          <option v-for="o in layerOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+        </select>
       </label>
       <label class="field">
-        <span>动作 action</span>
-        <input v-model="action" placeholder="如 trigger" />
+        <span>动作</span>
+        <select class="field-select field-select--compact" v-model="action">
+          <option value="">全部</option>
+          <option v-for="o in actionOptions" :key="o.value" :value="o.value">{{ o.label }}</option>
+        </select>
       </label>
       <label class="field">
         <span>处理状态</span>
@@ -198,9 +220,9 @@ onMounted(async () => {
         <tr v-for="e in items" :key="e.id ?? `${e.session_id}-${e.created_at}-${e.gate}`">
           <td>{{ fmtTime(e.created_at) }}</td>
           <td>{{ e.session_name || `#${e.session_id}` }}</td>
-          <td>{{ e.gate }}</td>
-          <td>{{ e.layer }}</td>
-          <td>{{ e.action }}</td>
+          <td>{{ gateLabel(e.gate) }}</td>
+          <td>{{ layerLabel(e.layer) }}</td>
+          <td>{{ actionLabel(e.action) }}</td>
           <td>{{ e.stock_code || '—' }}</td>
           <td>{{ e.param_name || '—' }}</td>
           <td class="msg">{{ e.message || '—' }}</td>
