@@ -184,6 +184,14 @@ class MultiBacktestRequest(BaseModel):
     capital_pool_plan: dict | None = None
     # 0021 E3：绑定 L2 拼盘头（可空；普通多组合回测不传）。
     pairing_plan_id: int | None = None
+    # 时点股票池 run 级覆盖（None=跟随各组合 pool_pit_enabled）：
+    # True=按成分调整表区间判当日成分；False=强制用当前成分（旧口径对照）。
+    pool_pit_enabled: bool | None = None
+    # 行业门控 run 级覆盖（结构与单组合 industry_settings 一致，仅本次生效）。
+    industry_settings: dict | None = None
+    # 随机滑点（可选压力测试增量，默认 0bps=关闭；与单组合同一套解析）。
+    stochastic_slippage_bps: float | None = None
+    stochastic_seed: int | None = None
 
 
 class PoolCompareRequest(BaseModel):

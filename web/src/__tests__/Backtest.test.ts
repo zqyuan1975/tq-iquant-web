@@ -61,6 +61,11 @@ vi.mock('../api', () => ({
   compareBacktestRecords: vi.fn(),
   sendUserBlock: vi.fn(),
   replaySignals: vi.fn(),
+  listBacktestRunGroups: vi.fn(),
+  getBacktestRunGroup: vi.fn(),
+  getBacktestRunGroupAggregate: vi.fn(),
+  cancelBacktestRunGroup: vi.fn(),
+  runMultiBacktest: vi.fn(),
 }))
 
 // echarts 在 jsdom 下无真实 canvas，init 会失败 → mock 成最小桩
@@ -84,6 +89,7 @@ import {
   deleteBacktestRecord, recomputeCrisisAlpha, recomputeMarketRegime,
   recomputePersistenceAnalysis, getStockPools, compareBacktestPools,
   compareBacktestRecords, sendUserBlock, replaySignals,
+  listBacktestRunGroups, getBacktestRunGroupAggregate, runMultiBacktest,
 } from '../api'
 
 const scrollTargets: any[] = []
@@ -3869,3 +3875,164 @@ describe('Backtest.vue — 持续性检验基准名称兜底', () => {
     w.unmount()
   })
 })
+
+describe('Backtest.vue — 多组合回测', () => {
+  it('提交携带 PIT 三档与基础参数覆盖，成功后提示完成而非误报失败', async () => {
+    ;(runMultiBacktest as any).mockResolvedValue({
+      run_group_id: 77,
+      records: [{ portfolio_strategy_id: 1, record_id: 11, trades_count: 0, snapshots_count: 1 }],
+      aggregate: null,
+    })
+    ;(listBacktestRunGroups as any).mockResolvedValue([])
+    const w = mount(Backtest)
+    await flushPromises()
+
+    await w.findAll('button').find(b => b.text().includes('多组合回测'))!.trigger('click')
+    const form = w.find('[data-test="multi-bt-form"]')
+    expect(form.exists()).toBe(true)
+
+    await form.find('[data-field="multi_start"]').setValue('2026-07-01')
+    await form.find('[data-field="multi_end"]').setValue('2026-07-31')
+    await form.find('[data-field="multi_name"]').setValue('MULTI_BT')
+    const boxes = form.findAll('input[data-field="multi_portfolio"]')
+    expect(boxes.length).toBe(2)
+    await boxes[0].setValue(true)
+    await boxes[1].setValue(true)
+    await form.find('select[data-field="multi_pool_pit_enabled"]').setValue('off')
+    await form.find('select[data-field="multi_dividend_mode"]').setValue('front')
+    await form.find('select[data-field="multi_evaluation_profile"]').setValue('relative')
+    await form.find('select[data-field="multi_execution_profile"]').setValue('realistic')
+    await form.find('select[data-field="multi_capacity_model"]').setValue('sqrt')
+    await form.find('select[data-field="multi_capacity_impact_k"]').setValue('0.2')
+    await form.find('select[data-field="multi_liquidity_caliber"]').setValue('prev5d_avg')
+    await form.find('select[data-field="multi_slippage_caliber"]').setValue('prev5d_avg')
+    await form.find('select[data-field="multi_market_gate_enabled"]').setValue('true')
+    await form.find('input[data-field="multi_limit_fill_enabled"]').setValue(true)
+
+    await form.findAll('button').find(b => b.text().includes('运行多组合回测'))!.trigger('click')
+    await flushPromises()
+
+    expect(runMultiBacktest).toHaveBeenCalledTimes(1)
+    const arg = (runMultiBacktest as any).mock.calls[0][0]
+    expect(arg.portfolio_strategy_ids).toEqual([1, 2])
+    expect(arg.name).toBe('MULTI_BT')
+    expect(arg.start_date).toBe('2026-07-01')
+    expect(arg.end_date).toBe('2026-07-31')
+    expect(arg.dividend_mode).toBe('front')
+    expect(arg.evaluation_profile).toBe('relative')
+    expect(arg.pool_pit_enabled).toBe(false)
+    expect(arg.execution_profile).toBe('realistic')
+    expect(arg.capacity_model).toBe('sqrt')
+    expect(arg.capacity_impact_k).toBe(0.2)
+    expect(arg.liquidity_caliber).toBe('prev5d_avg')
+    expect(arg.slippage_caliber).toBe('prev5d_avg')
+    expect(arg.market_gate_enabled).toBe(true)
+    expect(arg.limit_fill_enabled).toBe(true)
+
+    const msg = w.find('[data-test="multi-bt-msg"]').text()
+    expect(msg).toContain('多组合回测完成')
+    expect(msg).toContain('run-group #77')
+    expect(msg).not.toContain('失败')
+    w.unmount()
+  })
+
+  it('PIT 选择开启/默认时分别传 true 与省略字段', async () => {
+    ;(runMultiBacktest as any).mockResolvedValue({
+      run_group_id: 78, records: [], aggregate: null, canceled: true,
+    })
+    ;(listBacktestRunGroups as any).mockResolvedValue([])
+    const w = mount(Backtest)
+    await flushPromises()
+    await w.findAll('button').find(b => b.text().includes('多组合回测'))!.trigger('click')
+    const form = w.find('[data-test="multi-bt-form"]')
+    await form.find('[data-field="multi_start"]').setValue('2026-07-01')
+    await form.find('[data-field="multi_end"]').setValue('2026-07-31')
+    const boxes = form.findAll('input[data-field="multi_portfolio"]')
+    await boxes[0].setValue(true)
+    await boxes[1].setValue(true)
+    await form.find('select[data-field="multi_pool_pit_enabled"]').setValue('on')
+    await form.findAll('button').find(b => b.text().includes('运行多组合回测'))!.trigger('click')
+    await flushPromises()
+    expect((runMultiBacktest as any).mock.calls[0][0].pool_pit_enabled).toBe(true)
+    // 后台取消：提示已取消而非失败
+    expect(w.find('[data-test="multi-bt-msg"]').text()).toContain('已取消')
+
+    ;(runMultiBacktest as any).mockClear()
+    ;(runMultiBacktest as any).mockResolvedValue({
+      run_group_id: 79, records: [], aggregate: null,
+    })
+    await form.find('select[data-field="multi_pool_pit_enabled"]').setValue('')
+    await form.findAll('button').find(b => b.text().includes('运行多组合回测'))!.trigger('click')
+    await flushPromises()
+    expect('pool_pit_enabled' in (runMultiBacktest as any).mock.calls[0][0]).toBe(false)
+    w.unmount()
+  })
+
+  it('展开运行组聚合 → 渲染合计净值与成员净值多曲线叠加图', async () => {
+    const agg = {
+      portfolio_count: 2,
+      initial_capital: '300000',
+      final_value: '320000',
+      total_return: 0.0667,
+      series: [
+        { date: '2026-07-01', total_value: '300000' },
+        { date: '2026-07-02', total_value: '320000' },
+      ],
+      portfolios: [
+        {
+          portfolio_strategy_id: 1, initial_capital: '100000',
+          final_value: '110000', trades_count: 2, snapshots_count: 2,
+          series: [
+            { date: '2026-07-01', total_value: '100000' },
+            { date: '2026-07-02', total_value: '110000' },
+          ],
+        },
+        {
+          portfolio_strategy_id: 2, initial_capital: '200000',
+          final_value: '210000', trades_count: 1, snapshots_count: 1,
+          series: [
+            { date: '2026-07-01', total_value: null },
+            { date: '2026-07-02', total_value: '210000' },
+          ],
+        },
+      ],
+    }
+    ;(listBacktestRunGroups as any).mockResolvedValue([{
+      id: 5, name: '多组合批', status: 'completed', error_message: null,
+      pairing_plan_id: null, aggregate_frozen: true, params_snapshot: null,
+      started_at: null, finished_at: null,
+    }])
+    ;(getBacktestRunGroupAggregate as any).mockResolvedValue(agg)
+    const w = mount(Backtest)
+    await flushPromises()
+
+    await w.find('[data-test="run-groups"] button').trigger('click')
+    await flushPromises()
+    await w.find('[data-test="run-group-aggregate"]').trigger('click')
+    await flushPromises()
+    await flushPromises()
+
+    expect(getBacktestRunGroupAggregate).toHaveBeenCalledWith(5)
+    expect(w.find('[data-test="run-group-aggregate-panel"]').exists()).toBe(true)
+    expect(w.find('[data-test="run-group-chart"]').exists()).toBe(true)
+
+    const initMock = echarts.init as any
+    expect(initMock).toHaveBeenCalled()
+    expect(initMock.mock.calls.at(-1)?.[0]).toBeInstanceOf(HTMLElement)
+    const inst = initMock.mock.results.at(-1)?.value
+    const opt = inst.setOption.mock.calls.at(-1)?.[0]
+    const names = opt.series.map((s: any) => s.name)
+    expect(names).toContain('合计净值')
+    expect(names).toContain('稳健组合')
+    expect(names).toContain('激进组合')
+    // 合计净值归一（初始=1）：300000/300000=1；成员2首日为 null
+    expect(opt.series[0].data).toEqual([1, Number((320000 / 300000).toFixed(4))])
+    const member2 = opt.series.find((s: any) => s.name === '激进组合')
+    expect(member2.data[0]).toBeNull()
+    expect(member2.data[1]).toBe(Number((210000 / 200000).toFixed(4)))
+    // 旧聚合（成员无 series）才显示旧版本提示
+    expect(w.find('[data-test="run-group-chart-legacy-note"]').exists()).toBe(false)
+    w.unmount()
+  })
+})
+

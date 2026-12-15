@@ -5452,12 +5452,17 @@ export interface BacktestRunGroupAggregate {
   initial_capital: string
   final_value: string
   total_return: number | null
+  /** 合计市值曲线（同组合同日总市值求和，缺口日前值携带）。 */
   series: { date: string; total_value: string }[]
   portfolios: {
     portfolio_strategy_id: number
+    /** 成员初始资金（用于成员净值归一）。旧版聚合可能缺省。 */
+    initial_capital?: string
     final_value: string
     trades_count: number
     snapshots_count: number
+    /** 成员对齐全局日期轴的市值曲线；首次快照前为 null。旧版聚合无此字段。 */
+    series?: { date: string; total_value: string | null }[]
   }[]
 }
 
@@ -6648,29 +6653,47 @@ export async function discardPendingChange(sessionId: number, changeId: number) 
   return res.data.data
 }
 
-// ---- N1 多组合回测 ----
-export interface RunGroupSummary {
-  id: number; name: string; start_date: string; end_date: string
-  status: string; n_portfolios: number; created_at: string
+// ---- N1 多组合回测（与运行组统一类型，旧 RunGroupSummary/Detail 已移除） ----
+export interface MultiBacktestRequestPayload {
+  portfolio_strategy_ids: number[]
+  name?: string
+  start_date: string
+  end_date: string
+  dividend_mode?: 'front' | 'back' | 'dual' | 'exact'
+  evaluation_profile?: 'absolute' | 'relative'
+  daily_loss_basis?: 'equity' | 'initial'
+  market_gate_enabled?: boolean
+  execution_profile?: 'legacy' | 'realistic'
+  partial_fill_enabled?: boolean
+  first_bar_no_fill?: boolean
+  capacity_model?: 'linear' | 'sqrt'
+  capacity_impact_k?: number
+  liquidity_caliber?: 'same_day_bar' | 'prev5d_avg'
+  slippage_caliber?: 'same_day_bar' | 'prev5d_avg'
+  limit_fill_enabled?: boolean
+  industry_settings?: Record<string, unknown>
+  stochastic_slippage_bps?: number
+  stochastic_seed?: number
+  capital_pool_plan?: Record<string, unknown> | null
+  pairing_plan_id?: number | null
+  /** 时点股票池三态覆盖：不传=跟随各组合；true=强制开；false=强制关。 */
+  pool_pit_enabled?: boolean
 }
-export interface RunGroupDetail extends RunGroupSummary {
-  records: Array<{ id: number; name: string; portfolio_name?: string; status: string; total_return?: number }>
-  aggregate?: { dates: string[]; equity: number[] }
+export interface MultiBacktestResult {
+  run_group_id: number
+  records: {
+    portfolio_strategy_id: number
+    record_id: number
+    trades_count: number
+    snapshots_count: number
+  }[]
+  aggregate: BacktestRunGroupAggregate | null
+  canceled?: boolean
 }
-export async function runMultiBacktest(req: {
-  portfolio_strategy_ids: number[]; start_date: string; end_date: string; name?: string
-}) {
+export async function runMultiBacktest(req: MultiBacktestRequestPayload) {
   // 多组合回测同步运行可达 5–15 分钟，超时 30 分钟（与单组合回测同等待遇）
-  const res = await api.post<ApiResponse<{ run_group_id: number; status: string; error?: string }>>(
+  const res = await api.post<ApiResponse<MultiBacktestResult>>(
     '/backtest/run-multi', req, { timeout: 1800000 })
-  return res.data.data
-}
-export async function listRunGroups() {
-  const res = await api.get<ApiResponse<RunGroupSummary[]>>('/backtest/run-groups')
-  return res.data.data
-}
-export async function getRunGroup(groupId: number) {
-  const res = await api.get<ApiResponse<RunGroupDetail>>(`/backtest/run-groups/${groupId}`)
   return res.data.data
 }
 

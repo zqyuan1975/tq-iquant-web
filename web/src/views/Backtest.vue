@@ -2109,20 +2109,55 @@ const multiBtEnd = ref('')
 const multiBtName = ref('')
 const multiBtSelected = ref<number[]>([])
 const multiBtMsg = ref('')
+const multiBtParams = reactive({
+  dividend_mode: 'exact' as '' | 'front' | 'back' | 'dual' | 'exact',
+  evaluation_profile: 'absolute' as 'absolute' | 'relative',
+  pool_pit_enabled: '' as '' | 'on' | 'off',
+  execution_profile: '' as '' | 'legacy' | 'realistic',
+  capacity_model: '' as '' | 'linear' | 'sqrt',
+  capacity_impact_k: '0.1',
+  liquidity_caliber: '' as '' | 'same_day_bar' | 'prev5d_avg',
+  slippage_caliber: '' as '' | 'same_day_bar' | 'prev5d_avg',
+  market_gate_enabled: '' as '' | 'true' | 'false',
+  limit_fill_enabled: false,
+})
 async function submitMultiBt() {
-  if (!multiBtSelected.value.length) { multiBtMsg.value = '请勾选至少一个组合'; return }
+  if (multiBtSelected.value.length < 2) { multiBtMsg.value = '请勾选至少两个组合'; return }
   if (!multiBtStart.value || !multiBtEnd.value) { multiBtMsg.value = '请填写起止日期'; return }
   multiBtBusy.value = true
   multiBtMsg.value = '多组合回测运行中（全市场 ~220 交易日约 5–15 分钟，请勿关闭页面）…'
   try {
+    const p = multiBtParams
     const r = await runMultiBacktest({
       portfolio_strategy_ids: multiBtSelected.value,
       start_date: multiBtStart.value, end_date: multiBtEnd.value,
       name: multiBtName.value || undefined,
+      dividend_mode: p.dividend_mode || 'exact',
+      evaluation_profile: p.evaluation_profile || 'absolute',
+      ...(p.pool_pit_enabled === 'on'
+        ? { pool_pit_enabled: true }
+        : p.pool_pit_enabled === 'off'
+          ? { pool_pit_enabled: false }
+          : {}),
+      ...(p.execution_profile ? { execution_profile: p.execution_profile } : {}),
+      ...(p.market_gate_enabled
+        ? { market_gate_enabled: p.market_gate_enabled === 'true' }
+        : {}),
+      ...(p.capacity_model
+        ? {
+            capacity_model: p.capacity_model,
+            ...(p.capacity_model === 'sqrt'
+              ? { capacity_impact_k: Number(p.capacity_impact_k) || 0.1 }
+              : {}),
+          }
+        : {}),
+      ...(p.liquidity_caliber ? { liquidity_caliber: p.liquidity_caliber } : {}),
+      ...(p.slippage_caliber ? { slippage_caliber: p.slippage_caliber } : {}),
+      ...(p.limit_fill_enabled ? { limit_fill_enabled: true } : {}),
     })
-    multiBtMsg.value = r.status === 'completed'
-      ? `✅ 多组合回测完成（run-group #${r.run_group_id}），查看下方运行组列表`
-      : `❌ ${r.error || '回测失败'}`
+    multiBtMsg.value = r?.canceled
+      ? `⚠️ 多组合回测已取消（run-group #${r.run_group_id}）`
+      : `✅ 多组合回测完成（run-group #${r.run_group_id}），展开下方运行组查看聚合曲线与成员`
     await loadRunGroups()
   } catch (e: any) {
     multiBtMsg.value = `❌ ${e?.message || '多组合回测失败'}`
@@ -2202,11 +2237,93 @@ async function onCancelRunGroup(g: BacktestRunGroupSummary) {
   }
 }
 
+const runGroupChartEls: Record<number, HTMLDivElement | null> = {}
+const runGroupCharts = new Map<number, echarts.ECharts>()
+
+function disposeRunGroupChart(id: number) {
+  const c = runGroupCharts.get(id)
+  if (c) { c.dispose(); runGroupCharts.delete(id) }
+}
+
+function setRunGroupChartEl(id: number, el: HTMLDivElement | null) {
+  if (el) {
+    if (runGroupChartEls[id] === el) return
+    runGroupChartEls[id] = el
+    renderRunGroupChart(id)
+  } else {
+    delete runGroupChartEls[id]
+    disposeRunGroupChart(id)
+  }
+}
+
+function renderRunGroupChart(id: number) {
+  const el = runGroupChartEls[id]
+  const agg = runGroupAggregate.value[id]
+  if (!el || !agg || !agg.series?.length) return
+  disposeRunGroupChart(id)
+  const chart = echarts.init(el)
+  runGroupCharts.set(id, chart)
+  const dates = agg.series.map(s => s.date)
+  const totalInit = Number(agg.initial_capital || 0)
+  const navOf = (v: unknown, base: number): number | null => {
+    const num = Number(v)
+    if (!(base > 0) || v == null || !Number.isFinite(num)) return null
+    return Number((num / base).toFixed(4))
+  }
+  const series: Record<string, unknown>[] = [{
+    name: '合计净值',
+    type: 'line',
+    showSymbol: false,
+    smooth: false,
+    lineStyle: { width: 2 },
+    data: agg.series.map(s => navOf(s.total_value, totalInit)),
+  }]
+  for (const p of agg.portfolios || []) {
+    if (!p.series?.length) continue
+    const base = Number(p.initial_capital || 0)
+    const byDate = new Map(p.series.map(pt => [pt.date, pt.total_value]))
+    series.push({
+      name: poolName(p.portfolio_strategy_id),
+      type: 'line',
+      showSymbol: false,
+      smooth: false,
+      lineStyle: { width: 1 },
+      connectNulls: false,
+      data: dates.map(d => (byDate.has(d) ? navOf(byDate.get(d), base) : null)),
+    })
+  }
+  setThemed(chart, {
+    tooltip: {
+      trigger: 'axis',
+      valueFormatter: (v: unknown) => (typeof v === 'number' ? v.toFixed(4) : '—'),
+    },
+    legend: { data: series.map(x => x.name), top: 0 },
+    grid: { left: 54, right: 20, top: 34, bottom: 30 },
+    xAxis: { type: 'category', boundaryGap: false, data: dates },
+    yAxis: {
+      type: 'value',
+      scale: true,
+      name: '净值（初始=1）',
+      axisLabel: { formatter: (v: number) => v.toFixed(2) },
+    },
+    series,
+  })
+  chart.resize()
+}
+
+function renderAllRunGroupCharts() {
+  for (const key of Object.keys(runGroupAggregate.value)) {
+    const id = Number(key)
+    if (runGroupAggregate.value[id]) renderRunGroupChart(id)
+  }
+}
+
 async function toggleRunGroupAggregate(g: BacktestRunGroupSummary) {
   if (runGroupAggregate.value[g.id]) {
     const next = { ...runGroupAggregate.value }
     delete next[g.id]
     runGroupAggregate.value = next
+    disposeRunGroupChart(g.id)
     return
   }
   runGroupAggregateBusy.value = { ...runGroupAggregateBusy.value, [g.id]: true }
@@ -2218,6 +2335,9 @@ async function toggleRunGroupAggregate(g: BacktestRunGroupSummary) {
     }
     if (!runGroupAggregate.value[g.id]) {
       runGroupFeedback.value = `运行组 #${g.id} 尚无聚合曲线：成员全部完成并收尾后才会生成。`
+    } else {
+      await nextTick()
+      renderRunGroupChart(g.id)
     }
   } catch (e) {
     runGroupFeedback.value = `聚合曲线读取失败：${errMsg(e)}`
@@ -5020,6 +5140,7 @@ function handleResize() {
   rbHistChart?.resize()
   pRollingChart?.resize()
   recordCompareChart?.resize()
+  runGroupCharts.forEach((c) => c.resize())
 }
 
 let disposeNavReselect: (() => void) | null = null
@@ -5065,6 +5186,8 @@ function disposeAllCharts() {
   iaExpChart?.dispose(); iaExpChart = null
   rbHistChart?.dispose(); rbHistChart = null
   pRollingChart?.dispose(); pRollingChart = null
+  runGroupCharts.forEach((c) => c.dispose())
+  runGroupCharts.clear()
 }
 
 watch(theme, () => {
@@ -5076,6 +5199,7 @@ watch(theme, () => {
       if (!mrCollapsed.value) initMrCharts()
       if (!pCollapsed.value) renderPRolling()
       if (showRecordCompare.value && recordCompareData.value) renderRecordCompareChart()
+      renderAllRunGroupCharts()
     })
   }, 60)
 })
@@ -5106,20 +5230,91 @@ watch(theme, () => {
 <button @click="showMultiBt = !showMultiBt" class="btn" style="margin-left:8px">+ 多组合回测</button>
     </PageHeader>
 
-    <!-- N1 多组合回测表单（2026-11-28 前端接通） -->
-    <div v-if="showMultiBt" class="card" style="padding:14px;margin-bottom:12px;border-left:3px solid var(--accent)">
+    <!-- N1 多组合回测表单（2026-11-28 前端接通；支持 PIT 三档与基础参数覆盖） -->
+    <div v-if="showMultiBt" class="card" data-test="multi-bt-form"
+         style="padding:14px;margin-bottom:12px;border-left:3px solid var(--accent)">
       <strong>多组合回测（run-multi）</strong>
       <div class="form-row" style="margin-top:10px">
-        <label>起始 <input v-model="multiBtStart" type="date" class="field-select" /></label>
-        <label>结束 <input v-model="multiBtEnd" type="date" class="field-select" /></label>
-        <label>名称 <input v-model="multiBtName" class="field-select" placeholder="可选" /></label>
+        <label>起始 <input v-model="multiBtStart" type="date" class="field-select" data-field="multi_start" /></label>
+        <label>结束 <input v-model="multiBtEnd" type="date" class="field-select" data-field="multi_end" /></label>
+        <label>名称 <input v-model="multiBtName" class="field-select" placeholder="可选" data-field="multi_name" /></label>
+      </div>
+      <div style="display:flex;flex-wrap:wrap;gap:10px;margin-top:10px;align-items:flex-end">
+        <label style="font-size:12px">复权模式
+          <select v-model="multiBtParams.dividend_mode" class="field-select" data-field="multi_dividend_mode">
+            <option value="exact">不复权+显式公司行为（默认）</option>
+            <option value="front">前复权</option>
+            <option value="back">后复权（仅对照）</option>
+            <option value="dual">信号不复权+后复权记账</option>
+          </select>
+        </label>
+        <label style="font-size:12px">评估口径
+          <select v-model="multiBtParams.evaluation_profile" class="field-select" data-field="multi_evaluation_profile">
+            <option value="absolute">绝对收益</option>
+            <option value="relative">相对收益</option>
+          </select>
+        </label>
+        <label style="font-size:12px">时点股票池（PIT）
+          <select v-model="multiBtParams.pool_pit_enabled" class="field-select" data-field="multi_pool_pit_enabled">
+            <option value="">默认（跟随各组合设置）</option>
+            <option value="on">开启：按成分调整表区间判当日成分</option>
+            <option value="off">关闭：全程用当前成分（旧口径，做对照）</option>
+          </select>
+        </label>
+        <label style="font-size:12px">执行档位
+          <select v-model="multiBtParams.execution_profile" class="field-select" data-field="multi_execution_profile">
+            <option value="">默认（legacy 旧成交口径）</option>
+            <option value="legacy">legacy</option>
+            <option value="realistic">realistic</option>
+          </select>
+        </label>
+        <label style="font-size:12px">市场多空门控
+          <select v-model="multiBtParams.market_gate_enabled" class="field-select" data-field="multi_market_gate_enabled">
+            <option v-for="o in MARKET_GATE_OVERRIDES" :key="o.value" :value="o.value">{{ o.label }}</option>
+          </select>
+        </label>
+        <label style="font-size:12px">容量模型
+          <select v-model="multiBtParams.capacity_model" class="field-select" data-field="multi_capacity_model">
+            <option value="">默认（linear 旧口径）</option>
+            <option value="linear">linear</option>
+            <option value="sqrt">sqrt</option>
+          </select>
+        </label>
+        <label v-if="multiBtParams.capacity_model === 'sqrt'" style="font-size:12px">sqrt 系数 k
+          <select v-model="multiBtParams.capacity_impact_k" class="field-select" data-field="multi_capacity_impact_k">
+            <option value="0.05">0.05</option>
+            <option value="0.1">0.10</option>
+            <option value="0.2">0.20</option>
+          </select>
+        </label>
+        <label style="font-size:12px">流动性口径
+          <select v-model="multiBtParams.liquidity_caliber" class="field-select" data-field="multi_liquidity_caliber">
+            <option value="">默认（当日 bar 量，旧）</option>
+            <option value="prev5d_avg">前 5 日均量</option>
+          </select>
+        </label>
+        <label style="font-size:12px">滑点分母口径
+          <select v-model="multiBtParams.slippage_caliber" class="field-select" data-field="multi_slippage_caliber">
+            <option value="">默认（当日 bar 量，旧）</option>
+            <option value="prev5d_avg">前 5 日均量</option>
+          </select>
+        </label>
+        <label style="font-size:12px;display:inline-flex;align-items:center;gap:4px">
+          <input type="checkbox" v-model="multiBtParams.limit_fill_enabled" data-field="multi_limit_fill_enabled" />
+          限价成交模型
+        </label>
+      </div>
+      <div class="note" style="margin-top:6px;font-size:12px;color:var(--ink-soft)">
+        PIT/执行档位/容量/流动性/滑点/门控均为 run 级覆盖，仅本次回测生效，不改组合配置；
+        「跟随各组合」时各成员按自己的组合配置运行。
       </div>
       <div style="margin-top:8px">
         <span style="font-size:12px;color:var(--ink-soft)">勾选参与组合（{{ multiBtSelected.length }}/{{ portfolios.length }}）：</span>
         <div style="display:flex;flex-wrap:wrap;gap:6px;margin-top:6px">
           <label v-for="p in portfolios" :key="p.id"
+                 :data-portfolio-id="p.id"
                  style="display:inline-flex;align-items:center;gap:4px;padding:3px 8px;border:1px solid var(--line);border-radius:5px;font-size:12px;cursor:pointer">
-            <input type="checkbox" :value="p.id" v-model="multiBtSelected" />
+            <input type="checkbox" :value="p.id" v-model="multiBtSelected" data-field="multi_portfolio" />
             {{ p.name }}
           </label>
         </div>
@@ -5127,7 +5322,7 @@ watch(theme, () => {
       <div style="margin-top:10px">
         <button class="btn btn-primary btn-sm" :disabled="multiBtBusy" @click="submitMultiBt">
           {{ multiBtBusy ? '运行中…' : '运行多组合回测' }}</button>
-        <span v-if="multiBtMsg" style="font-size:12px;margin-left:8px;color:var(--ink-soft)">{{ multiBtMsg }}</span>
+        <span v-if="multiBtMsg" data-test="multi-bt-msg" style="font-size:12px;margin-left:8px;color:var(--ink-soft)">{{ multiBtMsg }}</span>
       </div>
     </div>
 
@@ -5204,11 +5399,19 @@ watch(theme, () => {
               </span>
               <span class="note">曲线 {{ runGroupAggregate[g.id]!.series.length }} 个交易日（同组合同日总市值求和，缺口日按前值携带）</span>
             </div>
+            <div :ref="(el: any) => setRunGroupChartEl(g.id, el as HTMLDivElement | null)"
+                 data-test="run-group-chart"
+                 style="height:280px;width:100%;margin-top:8px"></div>
+            <div v-if="runGroupAggregate[g.id]!.portfolios.every(p => !p.series || !p.series.length)"
+                 class="note" data-test="run-group-chart-legacy-note">
+              该运行组聚合由旧版本生成，仅含合计净值曲线；重新运行多组合回测可显示各成员净值叠加。
+            </div>
             <table style="margin-top:6px">
-              <thead><tr><th>成员组合</th><th>期末市值</th><th>成交笔数</th><th>快照天数</th></tr></thead>
+              <thead><tr><th>成员组合</th><th>初始资金</th><th>期末市值</th><th>成交笔数</th><th>快照天数</th></tr></thead>
               <tbody>
                 <tr v-for="p in runGroupAggregate[g.id]!.portfolios" :key="p.portfolio_strategy_id">
                   <td>{{ poolName(p.portfolio_strategy_id) }}</td>
+                  <td>{{ p.initial_capital ? fmtMoney(p.initial_capital) : '—' }}</td>
                   <td>{{ fmtMoney(p.final_value) }}</td>
                   <td>{{ p.trades_count }}</td>
                   <td>{{ p.snapshots_count }}</td>

@@ -1018,6 +1018,8 @@ def test_run_multi_backtest_shares_post_analyses_chain():
     assert "compute_post_backtest_analyses" in src
     # P2/P3 成员聚合也必须随 validation_json 冻结，不能只靠旧记录 fallback。
     assert "build_validation_verdict" in src
+    # 成员 PIT 快照与单组合共用构造（source/coverage/quality 字段完整）。
+    assert "build_pool_pit_snapshot" in src
 
 
 # ---------------------------------------------------------------------------
@@ -4446,6 +4448,118 @@ def test_aggregate_run_group_carries_each_portfolio_forward():
     assert [Decimal(r["total_value"]) for r in out["series"]] == [Decimal("180"), Decimal("190")]
     assert out["final_value"] == "190"
     assert out["total_return"] == -0.05
+
+
+def test_aggregate_run_group_includes_member_nav_curves():
+    """聚合结果含成员对齐全局日期轴的曲线与初始资金，供前端多曲线叠加。"""
+    per = {
+        1: {"snapshots": [
+            {"snap_date": date(2024, 1, 2), "total_value": 90},
+            {"snap_date": date(2024, 1, 3), "total_value": 100},
+        ]},
+        2: {"snapshots": [
+            {"snap_date": date(2024, 1, 3), "total_value": 210},
+        ]},
+    }
+    out = svc.aggregate_run_group(
+        per, Decimal("300"), {1: Decimal("100"), 2: Decimal("200")})
+    by_id = {p["portfolio_strategy_id"]: p for p in out["portfolios"]}
+    p1, p2 = by_id[1], by_id[2]
+    assert p1["initial_capital"] == "100"
+    assert [r["total_value"] for r in p1["series"]] == ["90", "100"]
+    # 成员 2 首日无快照 → null；次日有值 210（不回填首日 0 以免曲线失真）
+    assert p2["initial_capital"] == "200"
+    assert [r["date"] for r in p2["series"]] == ["2024-01-02", "2024-01-03"]
+    assert [r["total_value"] for r in p2["series"]] == [None, "210"]
+    # 合计曲线仍按缺口日前值携带，不受成员曲线 null 影响
+    assert [Decimal(r["total_value"]) for r in out["series"]] == [
+        Decimal("90"), Decimal("310")]
+
+
+def test_aggregate_run_group_member_initial_fallback():
+    """未显式给成员初始资金时退回首个快照市值，避免前端归一除 0。"""
+    per = {1: {"snapshots": [
+        {"snap_date": date(2024, 1, 2), "total_value": 80},
+    ]}}
+    out = svc.aggregate_run_group(per, Decimal("80"))
+    assert out["portfolios"][0]["initial_capital"] == "80"
+
+
+def test_build_pool_pit_snapshot_marks_override_and_coverage():
+    """共享 PIT 快照构造：source/覆盖起点/区间开放/成分完整度与单组合同口径。"""
+    class _Q:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def filter(self, *a, **k):
+            return self
+
+        def distinct(self):
+            return self
+
+        def all(self):
+            return self.rows
+
+    class _DB:
+        def __init__(self, rows):
+            self.rows = rows
+
+        def query(self, *a, **k):
+            return _Q(self.rows)
+
+    class _TL:
+        coverage_from = date(2024, 4, 30)
+        coverage_open = True
+
+        def __len__(self):
+            return 3
+
+        def digest(self):
+            return "abc"
+
+    ps = SimpleNamespace(stock_pool_id=1)
+    snap = svc.build_pool_pit_snapshot(
+        _DB([("in_date_only",)]), ps, SimpleNamespace(pool_pit_enabled=True),
+        True, _TL(), {"000001.SZ", "000002.SZ"})
+    assert snap["enabled"] is True
+    assert snap["source"] == "run_override"
+    assert snap["digest"] == "abc"
+    assert snap["interval_count"] == 3
+    assert snap["coverage_from"] == "2024-04-30"
+    assert snap["coverage_open"] is True
+    assert snap["quality"] == "in_date_only"
+    assert snap["signal_universe_count"] == 2
+
+    off = svc.build_pool_pit_snapshot(
+        _DB([]), ps, SimpleNamespace(pool_pit_enabled=None),
+        False, None, None)
+    assert off["enabled"] is False
+    assert off["source"] == "portfolio"
+    assert off["interval_count"] == 0
+    assert off["coverage_from"] is None
+    assert off["coverage_open"] is False
+    assert off["quality"] is None
+    assert off["signal_universe_count"] == 0
+
+
+def test_multi_request_accepts_pit_and_extra_options():
+    """多组合请求模型补齐 PIT 三态与行业/随机滑点覆盖，不再被 pydantic 丢弃。"""
+    from core.api.backtest import MultiBacktestRequest, _validate_multi_request
+
+    req = MultiBacktestRequest(
+        portfolio_strategy_ids=[1, 2],
+        start_date=date(2024, 1, 1),
+        end_date=date(2024, 6, 1),
+        pool_pit_enabled=True,
+        industry_settings={"enabled": True},
+        stochastic_slippage_bps=5,
+        stochastic_seed=7,
+    )
+    assert req.pool_pit_enabled is True
+    assert req.industry_settings == {"enabled": True}
+    assert req.stochastic_slippage_bps == 5
+    assert req.stochastic_seed == 7
+    assert _validate_multi_request(req) is None
 
 
 def test_reconciliation_deducts_corporate_dividend_cash():

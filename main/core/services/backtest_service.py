@@ -3512,6 +3512,45 @@ def resolve_pool_pit_enabled(ps, req=None) -> bool:
     return bool(getattr(ps, "pool_pit_enabled", False))
 
 
+def build_pool_pit_snapshot(db: Session, ps, req, pit_enabled: bool,
+                            pit_timeline, signal_universe) -> dict:
+    """构造 pool_timeline 参数快照（单组合与多组合共用，字段口径一致）。
+
+    含 source（run_override/portfolio）、覆盖起点、区间是否开放及成分区间
+    完整度，供详情页/报告提示「等同旧口径 / 仅纳入日」等情形。
+    """
+    _pit_override = getattr(req, "pool_pit_enabled", None)
+    # 成分区间完整度：'in_date_only' = 该池历史只有纳入日、没有调出日（已调出的
+    # 老成分仍按在池处理），历史回测偏宽松；写进快照让详情页/报告显式提示。
+    pit_quality = None
+    if pit_enabled and pit_timeline is not None and len(pit_timeline):
+        _notes = {str(n) for (n,) in db.query(StockPoolMembership.note)
+                  .filter(StockPoolMembership.pool_id == getattr(ps, "stock_pool_id", None))
+                  .distinct().all() if n}
+        if "in_date_only" in _notes:
+            pit_quality = "in_date_only"
+        elif "pit_complete" in _notes:
+            pit_quality = "complete"
+    return {
+        "version": POOL_TIMELINE_VERSION,
+        "enabled": pit_enabled,
+        "source": "run_override" if _pit_override is not None else "portfolio",
+        "digest": (pit_timeline.digest() if pit_enabled and len(pit_timeline) else None),
+        "interval_count": len(pit_timeline) if pit_timeline is not None else 0,
+        # 覆盖起点：晚于回测开始日说明「此前段无历史成分」，引擎会 fail-open
+        # （回落当前成分），结果等同旧口径——详情页/报告据此给出提示。
+        "coverage_from": (pit_timeline.coverage_from.isoformat()
+                          if pit_timeline is not None and pit_timeline.coverage_from
+                          else None),
+        "coverage_open": bool(pit_timeline is not None and pit_timeline.coverage_open),
+        "quality": pit_quality,
+        # 信号域口径（2026-12-14 修复）：PIT 开启时信号/取数/闸门统一用历史全域，
+        # 旧记录缺此键=旧口径（只按当前成分算信号，可交易域退化为交集），不可混比。
+        "signal_universe_count": (len(signal_universe)
+                                  if signal_universe is not None else 0),
+    }
+
+
 def build_pool_timeline(db: Session, ps, end: Optional[date] = None):
     """读取时点成分区间 → ``PoolTimeline``（开关关闭时调用方不调用本函数）。
 
@@ -6755,7 +6794,6 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
     # 引擎侧 portfolio.pool_timeline 不注入 → 闸门第一行返回，行为逐字不变。
     # run 级显式覆盖优先（None=跟随组合），快照记来源便于对照。
     pit_enabled = resolve_pool_pit_enabled(ps, req)
-    _pit_override = getattr(req, "pool_pit_enabled", None)
     pit_timeline = build_pool_timeline(db, ps, req.end_date) if pit_enabled else None
     # PIT 信号域：历史全域（当前成分 ∪ 成员表历史 ∪ 序列池历史期）。装配层用它
     # 放宽 ctx.stock_pool、信号层用它算公式、取数层用它拉行情，三处同口径。
@@ -6763,35 +6801,8 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
     _signal_universe = (
         set(_pool_stocks(ps, db, include_historical=True))
         if pit_enabled else None)
-    # 成分区间完整度：'in_date_only' = 该池历史只有纳入日、没有调出日（已调出的
-    # 老成分仍按在池处理），历史回测偏宽松；写进快照让详情页/报告显式提示。
-    pit_quality = None
-    if pit_enabled and pit_timeline is not None and len(pit_timeline):
-        _notes = {str(n) for (n,) in db.query(StockPoolMembership.note)
-                  .filter(StockPoolMembership.pool_id == getattr(ps, "stock_pool_id", None))
-                  .distinct().all() if n}
-        if "in_date_only" in _notes:
-            pit_quality = "in_date_only"
-        elif "pit_complete" in _notes:
-            pit_quality = "complete"
-    pit_snapshot = {
-        "version": POOL_TIMELINE_VERSION,
-        "enabled": pit_enabled,
-        "source": "run_override" if _pit_override is not None else "portfolio",
-        "digest": (pit_timeline.digest() if pit_enabled and len(pit_timeline) else None),
-        "interval_count": len(pit_timeline) if pit_timeline is not None else 0,
-        # 覆盖起点：晚于回测开始日说明「此前段无历史成分」，引擎会 fail-open
-        # （回落当前成分），结果等同旧口径——详情页/报告据此给出提示。
-        "coverage_from": (pit_timeline.coverage_from.isoformat()
-                          if pit_timeline is not None and pit_timeline.coverage_from
-                          else None),
-        "coverage_open": bool(pit_timeline is not None and pit_timeline.coverage_open),
-        "quality": pit_quality,
-        # 信号域口径（2026-12-14 修复）：PIT 开启时信号/取数/闸门统一用历史全域，
-        # 旧记录缺此键=旧口径（只按当前成分算信号，可交易域退化为交集），不可混比。
-        "signal_universe_count": (len(_signal_universe)
-                                  if _signal_universe is not None else 0),
-    }
+    pit_snapshot = build_pool_pit_snapshot(
+        db, ps, req, pit_enabled, pit_timeline, _signal_universe)
 
     # 执行档位（N1，默认 legacy = 旧成交口径）：展开为逐开关并写入快照/指纹。
     _exec_overrides = {
@@ -7292,14 +7303,21 @@ def _sum_final_value(snaps: list) -> Decimal:
     return Decimal(str(dedup[-1].get("total_value") or 0))
 
 
-def aggregate_run_group(per_portfolio: dict, initial_total: Decimal) -> dict:
+def aggregate_run_group(per_portfolio: dict, initial_total: Decimal,
+                        initial_by_portfolio: Optional[dict] = None) -> dict:
     """多组合结果 → 聚合 JSON（曲线 = 各组合同日总市值求和；缺口日按前值携带）。
 
     ``per_portfolio``: ``{portfolio_id: run_multi 单组合结果}``。
+    ``initial_by_portfolio``: ``{portfolio_id: 初始资金}``（可选；用于成员净值归一）。
     聚合口径与单组合日快照同义：市值之和（不是资金之和），所以曲线可比
     「若把这些组合放在同一个账户里跑」的净值形状。仅作展示/对照，不落
     backtest_daily_snapshots（逐组合记录里已有原始快照）。
+
+    除合计 ``series`` 外，``portfolios[].series`` 返回每个成员对齐全局日期轴的
+    市值曲线（首次快照前为 null，之后按前值携带），并带 ``initial_capital``，
+    前端据此绘制「合计净值 + 成员各自净值」多曲线叠加图。
     """
+    initial_by_portfolio = initial_by_portfolio or {}
     # 先保留每个组合自己的日序列，再在全局日期轴上逐组合前值携带。
     # 直接汇总“当天恰好有快照的成员”会在成员缺口日凭空丢掉其全部市值。
     by_portfolio: Dict[int, Dict[date, Decimal]] = {}
@@ -7311,13 +7329,24 @@ def aggregate_run_group(per_portfolio: dict, initial_total: Decimal) -> dict:
         }
         by_portfolio[portfolio_id] = curve
         all_dates.update(curve)
+    dates_sorted = sorted(all_dates)
     series: List[dict] = []
+    member_series: Dict[int, List[dict]] = {pid: [] for pid in by_portfolio}
     last_by_portfolio: Dict[int, Decimal] = {}
-    for d in sorted(all_dates):
+    started: Dict[int, bool] = {}
+    for d in dates_sorted:
         total = Decimal("0")
         for portfolio_id, curve in by_portfolio.items():
             if d in curve:
                 last_by_portfolio[portfolio_id] = curve[d]
+                started[portfolio_id] = True
+            if started.get(portfolio_id):
+                member_series[portfolio_id].append(
+                    {"date": d.isoformat(),
+                     "total_value": str(last_by_portfolio[portfolio_id])})
+            else:
+                member_series[portfolio_id].append(
+                    {"date": d.isoformat(), "total_value": None})
             total += last_by_portfolio.get(portfolio_id, Decimal("0"))
         series.append({"date": d.isoformat(), "total_value": str(total)})
     final = Decimal(series[-1]["total_value"]) if series else Decimal("0")
@@ -7328,22 +7357,35 @@ def aggregate_run_group(per_portfolio: dict, initial_total: Decimal) -> dict:
         )
     except (ArithmeticError, ValueError):
         total_return = None
+
+    def _member_initial(pid: int, curve: Dict[date, Decimal]) -> Decimal:
+        init = initial_by_portfolio.get(pid)
+        if init is not None:
+            return Decimal(str(init))
+        # 未显式给初始资金时（旧调用/单测）退回首个快照市值，避免前端除 0。
+        if curve:
+            return curve[min(curve)]
+        return Decimal("0")
+
+    portfolios_out = []
+    for pid, res in per_portfolio.items():
+        curve = by_portfolio.get(pid) or {}
+        portfolios_out.append({
+            "portfolio_strategy_id": pid,
+            "initial_capital": str(_member_initial(pid, curve)),
+            "final_value": str(_sum_final_value(res.get("snapshots") or [])),
+            "trades_count": len(res.get("trades") or []),
+            "snapshots_count": len(
+                _dedup_daily_by_date(res.get("snapshots") or [])),
+            "series": member_series.get(pid) or [],
+        })
     return {
         "portfolio_count": len(per_portfolio),
         "initial_capital": str(initial_total),
         "final_value": str(final),
         "total_return": total_return,
         "series": series,
-        "portfolios": [
-            {
-                "portfolio_strategy_id": pid,
-                "final_value": str(_sum_final_value(res.get("snapshots") or [])),
-                "trades_count": len(res.get("trades") or []),
-                "snapshots_count": len(
-                    _dedup_daily_by_date(res.get("snapshots") or [])),
-            }
-            for pid, res in per_portfolio.items()
-        ],
+        "portfolios": portfolios_out,
     }
 
 
@@ -7535,15 +7577,8 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
                 "mode": _industry_settings.get("open_rank_mode"),
                 "seed": _industry_settings.get("open_rank_seed"),
             },
-            "pit_snapshot": {
-                "version": POOL_TIMELINE_VERSION,
-                "enabled": pit_enabled,
-                "digest": (pit_timeline.digest()
-                           if pit_timeline is not None and len(pit_timeline) else None),
-                "interval_count": len(pit_timeline) if pit_timeline is not None else 0,
-                "signal_universe_count": (len(_entry_signal_universe)
-                                          if _entry_signal_universe is not None else 0),
-            },
+            "pit_snapshot": build_pool_pit_snapshot(
+                db, ps, req, pit_enabled, pit_timeline, _entry_signal_universe),
         })
 
     if _industry_enabled:
@@ -7619,6 +7654,8 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
             "slippage_caliber_source": slippage_caliber_source,
             # 0021 E2：会话池动态额度（缺键/None=旧行为）。
             "capital_pool_plan": getattr(req, "capital_pool_plan", None),
+            # 时点股票池 run 级覆盖（None=跟随各组合）；成员记录各自快照记 source。
+            "pool_pit_enabled": getattr(req, "pool_pit_enabled", None),
         }, ensure_ascii=False, sort_keys=True),
     )
     db.add(group)
@@ -7787,7 +7824,10 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
                 rec.completed_at = datetime.now(timezone.utc).replace(tzinfo=None)
             db.commit()
 
-        aggregate = aggregate_run_group(per_portfolio, initial_total)
+        aggregate = aggregate_run_group(
+            per_portfolio, initial_total,
+            {e["ps"].id: Decimal(str(e["ps"].initial_capital or 0))
+             for e in entries})
         group.status = "completed"
         group.error_message = None
         group.aggregate_json = json.dumps(aggregate, ensure_ascii=False, default=str)
