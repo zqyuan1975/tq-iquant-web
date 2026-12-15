@@ -16,6 +16,7 @@ from core.models import (
 )
 import core.api.backtest as bt_api
 import core.services.backtest_service as svc
+from core.tq.gate import TDXLockTimeout
 
 
 @pytest.fixture
@@ -165,7 +166,8 @@ def test_post_backtest_back_dividend_mode_threaded(client, monkeypatch):
         seen["klines"] = dividend_mode
         return _mock_klines()
 
-    def _fake_cache(ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front"):
+    def _fake_cache(ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front",
+                    signal_universe=None):
         seen["cache"] = dividend_mode
         return {}
 
@@ -217,7 +219,8 @@ def test_post_backtest_exact_mode_forces_corporate_actions(client, monkeypatch):
         seen["klines"] = dividend_mode
         return _mock_klines()
 
-    def _fake_cache(ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front"):
+    def _fake_cache(ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front",
+                    signal_universe=None):
         seen["cache"] = dividend_mode
         return {}
 
@@ -785,6 +788,62 @@ def _post_payload(ps_id, name):
         "start_date": "2026-07-29",
         "end_date": "2026-07-31",
     }
+
+
+def test_post_backtest_lock_timeout_returns_409(client, monkeypatch):
+    """TQ 通道被占用（TDXLockTimeout）→ 409 清晰提示，不再外抛 500。"""
+    c, Session = client
+    db = Session()
+    ps_id, _, _ = _seed(db)
+    db.close()
+
+    def _boom(*a, **kw):
+        raise TDXLockTimeout("等待通达信锁超时（30.0s），TQ 通道正被其它任务占用")
+
+    monkeypatch.setattr(bt_api, "_svc_run_backtest", _boom)
+    resp = c.post("/api/backtest", json=_post_payload(ps_id, "lock_busy_test"))
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["code"] == 409
+    assert "TQ 通道" in body["message"]
+    assert "稍后重试" in body["message"]
+    # 异常路径也要释放并发槽
+    assert bt_api._running_backtests == 0
+
+
+def test_post_multi_backtest_lock_timeout_returns_409(client, monkeypatch):
+    """多组合回测同样把 TDXLockTimeout 转成 409 清晰提示。"""
+    c, Session = client
+    db = Session()
+    ps1, _, _ = _seed(db)
+    pool_id = db.get(PortfolioStrategy, ps1).stock_pool_id
+    ps2 = PortfolioStrategy(
+        name="test_portfolio_2", stock_pool_id=pool_id,
+        initial_capital=Decimal("100000"),
+        max_drawdown=Decimal("0.2"), daily_loss_limit=Decimal("0.05"),
+    )
+    db.add(ps2)
+    db.flush()
+    ps2_id = ps2.id
+    db.commit()
+    db.close()
+
+    def _boom(*a, **kw):
+        raise TDXLockTimeout("等待通达信锁超时（30.0s）")
+
+    monkeypatch.setattr(bt_api, "_svc_run_multi_backtest", _boom)
+    payload = {
+        "portfolio_strategy_ids": [ps1, ps2_id],
+        "name": "multi_lock_busy_test",
+        "start_date": "2026-07-29",
+        "end_date": "2026-07-31",
+    }
+    resp = c.post("/api/backtest/run-multi", json=payload)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["code"] == 409
+    assert "TQ 通道" in body["message"]
+    assert bt_api._running_backtests == 0
 
 
 def test_post_backtest_409_when_already_running(client, monkeypatch):

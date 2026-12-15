@@ -296,13 +296,29 @@ from core.services.param_perturb_service import (  # noqa: E402
 )
 from core.tq.data import TQData  # noqa: E402  re-export（测试 monkeypatch bt_api.TQData）
 from core.tq.formula import TQFormula  # noqa: E402  re-export（同上）
-from core.tq.gate import P2, tdx_priority  # noqa: E402
+from core.tq.gate import P2, TDXLockTimeout, tdx_priority  # noqa: E402
 
 
 def _run_p2(fn, *args, **kwargs):
     """后台重任务以 P2 优先级执行：交易时段被闸立即拒绝，非交易时段分片让出通道。"""
     with tdx_priority(P2):
         return fn(*args, **kwargs)
+
+
+# TQ 通道被其它任务占用时的统一业务提示。此前 TDXLockTimeout 未被回测入口捕获，
+# 直接外抛 → uvicorn 500「服务器内部错误」；对用户无信息量，且易被误判为封装/数据问题。
+# 与 MarketGateUnavailableError 一样属「可操作的通道状态问题」：body-code 409（HTTP 200），
+# 前端拦截器读 code!=0 即弹 message。
+_TQ_CHANNEL_BUSY_MESSAGE = (
+    "TQ 通道正被其它任务占用，回测取数超时。这不是数据缺失，请稍后重试；"
+    "若正在运行实盘或分钟下载，请待其释放通道后再发起回测。"
+)
+
+
+def _tq_channel_busy_error(exc: TDXLockTimeout):
+    """把 TDXLockTimeout 转成统一 409 业务提示（两个回测入口共用）。"""
+    logger.warning("回测因 TQ 通道占用被拒：%s", exc)
+    return err(409, _TQ_CHANNEL_BUSY_MESSAGE)
 
 
 # ---------------------------------------------------------------------------
@@ -666,6 +682,9 @@ def run_backtest(req: BacktestRequest, db: Session = Depends(get_db)):
                 logger.warning("拼盘回测记录绑定失败 plan=%s", req.pairing_plan_id,
                                exc_info=True)
         return ok(payload)
+    except TDXLockTimeout as exc:
+        # TQ 通道被占用（30s 拿不到锁）：明确回 409，不暴露为 500 服务器内部错误
+        return _tq_channel_busy_error(exc)
     except MarketGateUnavailableError as exc:
         # 门控基准取数/公式无输出：属可操作的配置/数据问题，明确回 400
         # （不落 record，service 层在写库前抛出）。其它异常保持 500 语义不变。
@@ -746,6 +765,9 @@ def run_multi_backtest(req: MultiBacktestRequest, db: Session = Depends(get_db))
         )
     try:
         return ok(_run_p2(_svc_run_multi_backtest, db, portfolios, req))
+    except TDXLockTimeout as exc:
+        # 与单组合回测一致：TQ 通道占用转 409，不让 500 掩盖真实原因
+        return _tq_channel_busy_error(exc)
     except MarketGateUnavailableError as exc:
         return err(400, str(exc))
     except ValueError as exc:
