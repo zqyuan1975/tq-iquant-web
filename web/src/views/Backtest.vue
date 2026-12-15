@@ -47,6 +47,7 @@ import type {
   GateReleaseResult,
 } from '../api'
 import { gateLabel, LAYER_LABEL, ACTION_LABEL } from '../utils/liveEvents'
+import { pairScopeLabel, pairPlanStatusLabel, pairEvalStatusLabel, pairEdgeStatusLabel, pairHealthStatusLabel, capitalQuotaStatusLabel } from '../utils/uiLabels'
 import { deriveBlockCode } from '../utils/blockCode'
 import { MARKET_GATE_OVERRIDES } from '../utils/marketGate'
 import PageHeader from '../components/PageHeader.vue'
@@ -1797,7 +1798,23 @@ const PAIRING_STATUS_TEXT: Record<string, string> = {
   RETIRED: '已退役',
 }
 function pairingStatusText(status: string): string {
-  return PAIRING_STATUS_TEXT[status] || status
+  return PAIRING_STATUS_TEXT[status] || pairPlanStatusLabel(status)
+}
+
+const CAPITAL_SOURCE_LABEL: Record<string, string> = {
+  'strategies.max_order_amount': '策略配置 · 单笔最大金额',
+  'strategies.max_order_pct_equity': '策略配置 · 单笔最大权益占比',
+  'portfolio_strategies.max_single_position_pct': '组合配置 · 单票最大占比',
+  'portfolio_strategies.max_holdings × max_j(U_j)': '组合配置 · 最大持仓数 × 最大单仓',
+  'portfolio_strategies.equity_cap': '组合配置 · 权益上限',
+  'portfolio_strategies.target_utilization': '组合配置 · 目标仓位上限',
+}
+function capitalSourceLabel(src: string): string {
+  if (!src) return '—'
+  if (src.startsWith('portfolio_strategies.target_utilization 未配置')) {
+    return src.replace('portfolio_strategies.target_utilization', '组合配置·目标仓位上限')
+  }
+  return CAPITAL_SOURCE_LABEL[src] || src
 }
 
 const pairingStrategies = computed(() => {
@@ -5568,7 +5585,7 @@ watch(theme, () => {
                     <td>{{ replayStrategyName(r.strategy_id) }}</td>
                     <td>
                       <span v-for="(s, j) in r.signals" :key="j" style="margin-right:8px">
-                        {{ s.name }}<span v-if="s.signal_type" style="color:var(--ink-faint)">({{ s.signal_type }})</span>
+                        {{ s.name }}<span v-if="s.signal_type" style="color:var(--ink-faint)">({{ signalTypeLabel(s.signal_type) }})</span>
                       </span>
                     </td>
                     <td>
@@ -5915,7 +5932,7 @@ watch(theme, () => {
                 </span>
                 <span style="font-size:12px;color:var(--ink-soft)">
                   回测记录 #{{ eligResult.record_id ?? '—' }} ·
-                  口径 {{ eligResult.scope }} ·
+                  口径 {{ pairScopeLabel(eligResult.scope) }} ·
                   判定 {{ eligResult.decided_at }}
                 </span>
                 <span v-if="eligResult.codes?.length" style="font-size:12px;color:var(--red)">
@@ -6035,7 +6052,7 @@ watch(theme, () => {
                   <template v-for="p in pairingPlans" :key="p.id">
                     <tr>
                       <td>{{ p.id }}</td>
-                      <td><span class="badge" :class="p.scope === 'L3' ? 'badge-blue' : 'badge-gray'">{{ p.scope }}</span></td>
+                      <td><span class="badge" :class="p.scope === 'L3' ? 'badge-blue' : 'badge-gray'">{{ pairScopeLabel(p.scope) }}</span></td>
                       <td>{{ p.name }}</td>
                       <td>
                         <button class="btn btn-sm" @click="togglePairingPlan(p)"
@@ -6056,7 +6073,7 @@ watch(theme, () => {
                                 @click="openPairingHealth(p)">查看</button>
                       </td>
                       <td :style="{ color: p.eval?.status === 'GO' ? 'var(--green)' : p.eval?.status === 'NO_GO' ? 'var(--red)' : 'var(--ink-soft)' }">
-                        {{ p.eval?.status || '—' }}
+                        {{ p.eval?.status ? pairEvalStatusLabel(p.eval.status) : '—' }}
                       </td>
                       <td>{{ p.principal || '—' }}</td>
                       <td style="white-space:nowrap">
@@ -6080,7 +6097,7 @@ watch(theme, () => {
                               <td>{{ pairingStrategyName(e.borrower_id) }}</td>
                               <td>{{ pairingStrategyPortfolioName(e.borrower_id) }}</td>
                               <td>{{ e.max_share || '—' }}</td>
-                              <td>{{ e.status }}</td>
+                              <td>{{ pairEdgeStatusLabel(e.status) }}</td>
                               <td>{{ e.evaluation_id ? `#${e.evaluation_id}` : '—' }}</td>
                             </tr>
                           </tbody>
@@ -6095,7 +6112,7 @@ watch(theme, () => {
 
           <div v-if="pairingDetail" class="card" style="padding:10px;margin-bottom:10px">
             <p style="margin:0 0 6px">
-              拼盘 #{{ pairingDetail.id }} · {{ pairingDetail.scope }} ·
+              拼盘 #{{ pairingDetail.id }} · {{ pairScopeLabel(pairingDetail.scope) }} ·
               {{ pairingStatusText(pairingDetail.status) }}
               <span v-if="pairingDetail.queue" class="badge badge-blue" style="margin-left:4px">
                 排队 #{{ pairingDetail.queue.position }}<template v-if="pairingDetail.queue.expires_at"> · 至 {{ pairingDetail.queue.expires_at }}</template>
@@ -6105,7 +6122,7 @@ watch(theme, () => {
                  style="border-top:1px solid var(--line);padding:6px 0">
               借款方 <b>{{ pairingStrategyName(e.borrower_id) }}</b>
               （组合 {{ pairingStrategyPortfolioName(e.borrower_id) }}，占比 {{ e.max_share || '—' }}）
-              · 边状态 {{ e.status }}
+              · 边状态 {{ pairEdgeStatusLabel(e.status) }}
               · 评估 {{ e.evaluation_id ? `#${e.evaluation_id}` : '—' }}
               <span v-if="e.borrower_record_id" class="note"> · 记录 #{{ e.borrower_record_id }}</span>
             </div>
@@ -6113,7 +6130,7 @@ watch(theme, () => {
 
           <div v-if="pairingDetail?.eval" class="card" style="padding:10px">
             <p style="margin:0 0 6px">
-              评估结论：<b>{{ pairingDetail.eval.status }}</b>
+              评估结论：<b>{{ pairEvalStatusLabel(pairingDetail.eval.status) }}</b>
               <span v-if="pairingDetail.eval.reasons.length">（{{ pairingDetail.eval.reasons.join('；') }}）</span>
             </p>
             <ul style="margin:0;padding-left:18px">
@@ -6131,7 +6148,7 @@ watch(theme, () => {
             <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
               <p style="margin:0 0 6px">
                 拼盘 #{{ pairingHealth.plan_id }} 健康：
-                <b>{{ pairingHealth.latest ? pairingHealth.latest.status : '无快照' }}</b>
+                <b>{{ pairingHealth.latest ? pairHealthStatusLabel(pairingHealth.latest.status) : '无快照' }}</b>
                 <span class="note">（拼盘状态 {{ pairingStatusText(pairingHealth.plan_status) }}）</span>
               </p>
               <span class="note" v-if="pairingHealth.latest">
@@ -6504,7 +6521,7 @@ watch(theme, () => {
           <span v-if="capitalDerive.binding && capitalDerive.binding.length">
             被约束卡住 <b>{{ capitalDerive.binding.map(capitalBindingLabel).join('、') }}</b>
           </span>
-          <span style="color:var(--ink-soft)">状态 {{ capitalDerive.status }}</span>
+          <span style="color:var(--ink-soft)">状态 {{ capitalQuotaStatusLabel(capitalDerive.status) }}</span>
         </div>
 
         <div class="section-title" style="font-size:13px">约束项</div>
@@ -6516,7 +6533,7 @@ watch(theme, () => {
             <tr v-for="l in capitalDerive.limits" :key="l.key">
               <td>{{ l.label }}<span style="color:var(--ink-soft)">（{{ l.key }}）</span></td>
               <td>{{ fmtMoney(l.amount) }}</td>
-              <td>{{ l.source }}</td>
+              <td>{{ capitalSourceLabel(l.source) }}</td>
               <td>{{ l.formula }}</td>
               <td>{{ l.degraded ? '是' : '—' }}</td>
             </tr>
@@ -6532,7 +6549,7 @@ watch(theme, () => {
           <tbody>
             <tr v-for="s in capitalDerive.strategies" :key="String(s.strategy_id)">
               <td>#{{ s.strategy_id }}</td>
-              <td>{{ s.status }}</td>
+              <td>{{ capitalQuotaStatusLabel(s.status) }}</td>
               <td>{{ fmtMoney(s.fund) }}</td>
               <td>{{ fmtMoney(s.single_position_limit) }}</td>
               <td>{{ fmtMoney(s.gross_quota) }}</td>

@@ -5,6 +5,7 @@ import {
   rebuildIncremental,
   type IncrementalSummary, type LiveSessionItem, type PortfolioItem,
 } from '../api'
+import { sessionStatusLabel } from '../utils/uiLabels'
 import PageHeader from '../components/PageHeader.vue'
 import { useTdxGate } from '../composables/useTdxGate'
 import { gatePauseText } from '../utils/tqGatePause'
@@ -155,7 +156,7 @@ onMounted(async () => {
       <label>
         实盘会话：
         <select class="field-select" v-model.number="sessionId" @change="onSessionChange">
-          <option v-for="s in sessions" :key="s.id" :value="s.id">{{ s.name }}（{{ s.status }}）</option>
+          <option v-for="s in sessions" :key="s.id" :value="s.id">{{ s.name }}（{{ sessionStatusLabel(s.status) }}）</option>
         </select>
       </label>
       <label>

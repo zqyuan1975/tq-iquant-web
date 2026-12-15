@@ -1,6 +1,6 @@
 ﻿<script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
-import { formatEvent, nextEventId, EVENT_TYPE_COLOR, tradeTypeLabel, ORDER_STATUS_LABEL, gateLabel, LAYER_LABEL, ACTION_LABEL, channelStateLabel, channelBadgeState, RECOVERY_EVENT_TYPES, type LiveEvent } from '../utils/liveEvents'
+import { formatEvent, nextEventId, EVENT_TYPE_COLOR, EVENT_TYPE_LABEL, tradeTypeLabel, ORDER_STATUS_LABEL, gateLabel, LAYER_LABEL, ACTION_LABEL, channelStateLabel, channelBadgeState, RECOVERY_EVENT_TYPES, type LiveEvent } from '../utils/liveEvents'
 import {
   orderHistoryToRows, upsertOrderRow,
   tradeEventToRow, tradeHistoryToRows,
@@ -1170,6 +1170,36 @@ const GATE_ENGINE_LABEL: Record<string, string> = {
   tdx: '通达信公式库',
 }
 const gateEngineLabel = (v: string | null | undefined) => (v ? (GATE_ENGINE_LABEL[v] || '其他引擎') : '—')
+const SESSION_STATUS_LABEL: Record<string, string> = {
+  running: '运行中', stopping: '停止中', stopped: '已停止',
+}
+const sessionStatusLabel = (v: string | null | undefined) => (v ? (SESSION_STATUS_LABEL[v] || v) : '—')
+const DIFF_TYPE_LABEL: Record<string, string> = {
+  position: '持仓差异', cash: '现金差异', equity: '净值差异',
+}
+const diffTypeLabel = (v: string | null | undefined) => (v ? (DIFF_TYPE_LABEL[v] || v) : '—')
+const DIFF_STATUS_LABEL: Record<string, string> = {
+  pending: '待处理', open: '待处理', accepted: '已接受', resolved: '已核销', ignored: '已忽略',
+}
+const diffStatusLabel = (v: string | null | undefined) => (v ? (DIFF_STATUS_LABEL[v] || v) : '—')
+const PENDING_CHANGE_STATUS_LABEL: Record<string, string> = {
+  pending: '待生效', applied: '已生效', discarded: '已放弃',
+}
+const pendingChangeStatusLabel = (v: string | null | undefined) =>
+  (v ? (PENDING_CHANGE_STATUS_LABEL[v] || v) : '—')
+const PAIR_SCOPE_LABEL: Record<string, string> = { L2: '同组合', L3: '跨组合' }
+const pairScopeLabel = (v: string | null | undefined) => (v ? (PAIR_SCOPE_LABEL[v] || v) : '—')
+const PAIR_STATUS_LABEL: Record<string, string> = {
+  DRAFT: '草稿', APPROVED: '已批准', WATCH: '观察', SUSPENDED: '暂停',
+  ARCHIVED: '已归档', QUEUED: '排队中', EXPIRED: '已过期', RETIRED: '已退役',
+}
+const pairStatusLabel = (v: string | null | undefined) =>
+  (v ? (PAIR_STATUS_LABEL[v.toUpperCase()] || v) : '—')
+const TVL_STATUS_LABEL: Record<string, string> = {
+  ok: '正常', empty: '无数据', insufficient: '数据不足',
+  record_missing: '记录缺失', missing: '缺失', no_binding: '未绑定',
+}
+const tvlStatusLabel = (v: string | null | undefined) => (v ? (TVL_STATUS_LABEL[v] || v) : '—')
 
 const nowTime = () => beijingNowHms()
 
@@ -1580,7 +1610,10 @@ const tvlRecordOptions = computed(() => {
 })
 
 function recordStatusLabel(status: string): string {
-  return status === 'completed' ? '已完成' : status
+  return ({
+    completed: '已完成', running: '运行中', failed: '失败',
+    pending: '待运行', canceled: '已取消',
+  } as Record<string, string>)[status] || status
 }
 
 async function openTheoryVsLive() {
@@ -2889,7 +2922,7 @@ async function submitAdjust() {
 // 差异核销（C1）
 const diffs = ref<ReconciliationDiffItem[]>([])
 const diffsLoading = ref(false)
-const diffStatusFilter = ref<'open' | 'all'>('open')
+const diffStatusFilter = ref<'pending' | 'all'>('pending')
 const diffModal = ref<{ row: ReconciliationDiffItem; action: 'accept' | 'ignore' | 'resolve' } | null>(null)
 const diffResolution = ref('')
 const diffPrice = ref('' as number | string)
@@ -2902,7 +2935,7 @@ async function loadDiffs() {
   diffsLoading.value = true
   try {
     const data = await getLiveReconciliationDiffs(
-      id, diffStatusFilter.value === 'open' ? 'open' : undefined)
+      id, diffStatusFilter.value === 'pending' ? 'pending' : undefined)
     diffs.value = data.diffs || []
   } catch (e) {
     opsFeedback.value = { ok: false, text: '差异台账加载失败：' + (e instanceof Error ? e.message : String(e)) }
@@ -3698,7 +3731,7 @@ onUnmounted(() => {
           :value="watchedSessionId ?? ''"
           @change="watchSession(Number(($event.target as HTMLSelectElement).value))"
         >
-          <option v-for="s in runningSessions" :key="s.id" :value="s.id">#{{ s.id }} {{ s.name }}（{{ s.engine }}）</option>
+          <option v-for="s in runningSessions" :key="s.id" :value="s.id">#{{ s.id }} {{ s.name }}（{{ engineLabel(s.engine) }}）</option>
         </select>
         <button
           v-for="(label, key) in TAB_LABEL" :key="key"
@@ -3833,7 +3866,7 @@ onUnmounted(() => {
           :style="s.id === watchedSessionId ? 'border-color:var(--accent,#3b82f6)' : ''"
         >
           <div style="display:flex;gap:12px;flex-wrap:wrap;align-items:center">
-            <strong style="margin:0">#{{ s.id }} {{ s.name }}<span style="color:var(--ink-soft);font-weight:normal;margin-left:6px">{{ s.engine }}</span></strong>
+            <strong style="margin:0">#{{ s.id }} {{ s.name }}<span style="color:var(--ink-soft);font-weight:normal;margin-left:6px">{{ engineLabel(s.engine) }}</span></strong>
             <span
               v-if="s.status === 'running' && calendarStatus[s.id]?.degraded === true"
               class="badge badge-red" data-test="calendar-degraded"
@@ -4344,7 +4377,7 @@ onUnmounted(() => {
               </td>
               <td style="font-size:12px;color:var(--ink-soft)">
                 <template v-if="it.order">
-                  #{{ it.order.id }} {{ it.order.status }} · {{ it.order.filled_quantity }}/{{ it.order.quantity }} 股<template
+                  #{{ it.order.id }} {{ ORDER_STATUS_LABEL[it.order.status] || it.order.status }} · {{ it.order.filled_quantity }}/{{ it.order.quantity }} 股<template
                     v-if="it.order.filled_price"
                   > · 成交价 {{ it.order.filled_price }}</template>
                   <div v-if="it.order.status_note">{{ it.order.status_note }}</div>
@@ -4555,7 +4588,7 @@ onUnmounted(() => {
         <tbody>
           <tr v-for="r in reports" :key="r.id" :data-test="`report-row-${r.id}`">
             <td>{{ r.report_date || '—' }}</td>
-            <td>{{ r.engine || '—' }}</td>
+            <td>{{ r.engine ? engineLabel(r.engine) : '—' }}</td>
             <td>
               {{ r.positions_total ?? '—' }}
               <span style="color:var(--ink-soft)">（{{ r.positions_matched ?? '—' }}/{{ r.positions_diff ?? '—' }}）</span>
@@ -4641,7 +4674,7 @@ onUnmounted(() => {
       <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:8px">
         <select v-model="diffStatusFilter" class="field-select" style="width:auto"
                 @change="loadDiffs">
-          <option value="open">未处理</option>
+          <option value="pending">待处理</option>
           <option value="all">全部</option>
         </select>
         <button class="btn btn-sm" :disabled="diffsLoading" @click="loadDiffs">
@@ -4659,27 +4692,27 @@ onUnmounted(() => {
         <tbody>
           <tr v-for="d in diffs" :key="d.id">
             <td>{{ d.id }}</td>
-            <td>{{ d.diff_type }}</td>
+            <td>{{ diffTypeLabel(d.diff_type) }}</td>
             <td>{{ d.portfolio_id ?? '—' }}</td>
             <td>{{ d.stock_code || '—' }}</td>
             <td>{{ d.expected ?? '—' }}</td>
             <td>{{ d.actual ?? '—' }}</td>
             <td>{{ d.delta ?? '—' }}</td>
             <td>
-              <span class="badge" :class="d.status === 'open' ? 'badge-orange' : 'badge-gray'">
-                {{ d.status }}
+              <span class="badge" :class="d.status === 'pending' || d.status === 'open' ? 'badge-orange' : 'badge-gray'">
+                {{ diffStatusLabel(d.status) }}
               </span>
             </td>
             <td>{{ d.created_at || '—' }}</td>
             <td>
-              <template v-if="d.status === 'open'">
+              <template v-if="d.status === 'pending' || d.status === 'open'">
                 <button class="btn btn-sm" data-test="diff-accept"
                         @click="openDiffAction(d, 'accept')">接受</button>
                 <button class="btn btn-sm" @click="openDiffAction(d, 'resolve')">标记</button>
                 <button class="btn btn-sm" @click="openDiffAction(d, 'ignore')">忽略</button>
               </template>
               <span v-else style="font-size:12px;color:var(--ink-soft)">
-                {{ d.resolution || d.status }}
+                {{ d.resolution || diffStatusLabel(d.status) }}
               </span>
             </td>
           </tr>
@@ -4707,14 +4740,14 @@ onUnmounted(() => {
         <p v-if="bridgeError" style="color:var(--red);font-size:12px;margin:0 0 8px">{{ bridgeError }}</p>
         <table v-if="bridge">
           <tbody>
-            <tr><th style="width:140px">引擎</th><td>{{ bridge.engine || '—' }}</td></tr>
+            <tr><th style="width:140px">引擎</th><td>{{ bridge.engine ? engineLabel(bridge.engine) : '—' }}</td></tr>
             <tr><th>最近一次心跳</th><td>{{ bridge.last_heartbeat_at || '尚无（引擎未运行或刚启动）' }}</td></tr>
             <tr><th>最近一次失败</th><td>
               {{ bridge.last_failure_at || '无' }}
               <span v-if="bridge.last_error" style="color:var(--red)">（{{ bridge.last_error }}）</span>
             </td></tr>
             <tr><th>离线起始</th><td>{{ bridge.offline_since || '当前未离线' }}</td></tr>
-            <tr><th>会话状态</th><td>{{ bridge.status }}</td></tr>
+            <tr><th>会话状态</th><td>{{ sessionStatusLabel(bridge.status) }}</td></tr>
           </tbody>
         </table>
         <p class="form-hint" style="margin:8px 0 0">
@@ -4962,7 +4995,7 @@ onUnmounted(() => {
             <td class="num">{{ pc.id }}</td>
             <td class="num">{{ pc.portfolio_strategy_id ?? '—' }}</td>
             <td><code style="font-size:11px">{{ JSON.stringify(pc.changes) }}</code></td>
-            <td><span class="badge" :class="pc.status === 'pending' ? 'badge-orange' : 'badge-gray'">{{ pc.status }}</span></td>
+            <td><span class="badge" :class="pc.status === 'pending' ? 'badge-orange' : 'badge-gray'">{{ pendingChangeStatusLabel(pc.status) }}</span></td>
             <td class="num">{{ pc.created_at }}</td>
             <td>
               <button v-if="pc.status === 'pending'" class="btn btn-sm btn-danger"
@@ -5057,7 +5090,7 @@ onUnmounted(() => {
       <div v-if="filteredEvents.length === 0" class="empty-state"><p>运行中 session 的信号 / 委托 / 成交 / 持仓 / 风控事件将实时显示在这里（多会话并行时事件带 [#id 名称] 前缀）</p></div>
       <div v-for="ev in filteredEvents" :key="ev.id" class="event-row">
         <span class="event-time">{{ ev.time }}</span>
-        <span class="badge" :class="`badge-${EVENT_TYPE_COLOR[ev.type] || 'gray'}`">{{ ev.type }}</span>
+        <span class="badge" :class="`badge-${EVENT_TYPE_COLOR[ev.type] || 'gray'}`">{{ EVENT_TYPE_LABEL[ev.type] || ev.type }}</span>
         <span class="event-text">{{ ev.text }}</span>
       </div>
     </div>
@@ -5081,7 +5114,7 @@ onUnmounted(() => {
                 拼盘对照：
                 {{ theoryVsLive.pairing.source === 'pairing_plan' ? '拼盘' : '运行组' }}
                 #{{ theoryVsLive.pairing.plan_id }} {{ theoryVsLive.pairing.plan_name || '' }}
-                <span class="badge badge-gray">{{ theoryVsLive.pairing.plan_status || '—' }}</span>
+                <span class="badge badge-gray">{{ pairStatusLabel(theoryVsLive.pairing.plan_status) }}</span>
                 <span v-if="theoryVsLive.pairing.run_group_id" class="label-note">
                   运行组 #{{ theoryVsLive.pairing.run_group_id }}
                 </span>
@@ -5122,9 +5155,9 @@ onUnmounted(() => {
                     <td>
                       <span v-if="m.theory.record_id">#{{ m.theory.record_id }}</span>
                       <span v-else>—</span>
-                      <span class="label-note">{{ m.theory.status }}</span>
+                      <span class="label-note">{{ tvlStatusLabel(m.theory.status) }}</span>
                     </td>
-                    <td>{{ m.live.status }}（{{ m.live.curve.length }} 天）</td>
+                    <td>{{ tvlStatusLabel(m.live.status) }}（{{ m.live.curve.length }} 天）</td>
                     <td>{{ _tvlPct(m.deviation?.return_gap ?? null) }}</td>
                     <td>{{ _tvlPct(m.deviation?.max_drawdown_gap ?? null) }}</td>
                     <td>
@@ -5463,7 +5496,7 @@ onUnmounted(() => {
       <select v-model="form.pairing_plan_id" :disabled="pairingPlansLoading" data-field="pairing-plan">
         <option :value="null">不绑定（普通实盘）</option>
         <option v-for="p in pairingPlans" :key="p.id" :value="p.id">
-          #{{ p.id }} {{ p.name }}（{{ p.scope }} · {{ p.status }}）
+          #{{ p.id }} {{ p.name }}（{{ pairScopeLabel(p.scope) }} · {{ pairStatusLabel(p.status) }}）
         </option>
       </select>
       <p style="font-size:12px;color:var(--ink-faint);margin:2px 0 8px">
@@ -5593,7 +5626,7 @@ onUnmounted(() => {
       <h3>核销差异 #{{ diffModal.row.id }}</h3>
       <div class="modal-body">
         <ul class="guard-check-list">
-          <li class="ok"><b>类型</b><span>{{ diffModal.row.diff_type }}</span></li>
+          <li class="ok"><b>类型</b><span>{{ diffTypeLabel(diffModal.row.diff_type) }}</span></li>
           <li class="ok"><b>代码</b><span>{{ diffModal.row.stock_code || '—' }}</span></li>
           <li class="ok"><b>期望 / 实际</b><span>{{ diffModal.row.expected ?? '—' }} / {{ diffModal.row.actual ?? '—' }}</span></li>
           <li class="ok"><b>差额</b><span>{{ diffModal.row.delta ?? '—' }}</span></li>
@@ -5678,7 +5711,7 @@ onUnmounted(() => {
               <td>{{ it.trade_type === 'SELL' ? '卖出' : '买入' }}</td>
               <td>{{ it.quantity }}</td>
               <td>{{ it.price ?? '—' }}</td>
-              <td>{{ it.signal_name || it.signal_type || '—' }}</td>
+              <td>{{ it.signal_name || (it.signal_type ? signalTypeLabel(it.signal_type) : '—') }}</td>
               <td>{{ it.created_at || '—' }}</td>
             </tr>
           </tbody>
@@ -5812,7 +5845,7 @@ onUnmounted(() => {
         <select v-model="editForm.pairing_plan_id" :disabled="pairingPlansLoading" data-field="edit-pairing-plan">
           <option :value="null">不绑定（普通实盘）</option>
           <option v-for="p in pairingPlans" :key="p.id" :value="p.id">
-            #{{ p.id }} {{ p.name }}（{{ p.scope }} · {{ p.status }}）
+            #{{ p.id }} {{ p.name }}（{{ pairScopeLabel(p.scope) }} · {{ pairStatusLabel(p.status) }}）
           </option>
         </select>
         <p style="font-size:12px;color:var(--ink-faint);margin:2px 0 8px">
@@ -6083,7 +6116,7 @@ onUnmounted(() => {
               <td>{{ a.operator || '—' }}</td>
               <td><span class="badge" :class="stopAuditResultBadge(a)">{{ a.result === 'success' ? '成功' : '失败' }}</span></td>
               <td style="max-width:320px;overflow-wrap:anywhere">{{ a.reason || '—' }}</td>
-              <td>{{ a.status_before || '—' }} → {{ a.status_after || '—' }}</td>
+              <td>{{ a.status_before ? sessionStatusLabel(a.status_before) : '—' }} → {{ a.status_after ? sessionStatusLabel(a.status_after) : '—' }}</td>
               <td style="font-size:12px;color:var(--ink-soft)">
                 {{ a.source_ip || '—' }}:{{ a.source_port ?? '—' }}<br>{{ a.process || '—' }}
               </td>

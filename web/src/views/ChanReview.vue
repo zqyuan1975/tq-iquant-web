@@ -9,6 +9,7 @@ import FieldLabel from '../components/FieldLabel.vue'
 import { useTable } from '../composables/useTable'
 import { useTheme } from '../composables/useTheme'
 import { applyBase, setThemed, cssVar } from '../utils/chanChartTheme'
+import { runStatusLabel, chanOrderStatusLabel } from '../utils/uiLabels'
 import {
   getChanReviewDates, getChanReview, rebuildChanReview, getChanSignals,
   getChanReviewIntraday,
@@ -2274,10 +2275,10 @@ void renderedMarkdown
                     <span v-if="r.volume_ratio === null || r.volume_ratio === undefined">—</span>
                     <span v-else>{{ r.volume_ratio }}{{ r.volume_pass ? ' 配合' : ' 不配合' }}</span>
                   </td>
-                  <td>{{ r.entry_ok ? '触发' : (r.stale ? 'stale' : '未触发') }}</td>
+                  <td>{{ r.entry_ok ? '触发' : (r.stale ? '缺根' : '未触发') }}</td>
                   <td>
                     <template v-if="r.order">
-                      {{ r.order.status }}<span v-if="r.filled"> · 已成交</span>
+                      {{ chanOrderStatusLabel(r.order.status) }}<span v-if="r.filled"> · 已成交</span>
                     </template>
                     <span v-else>未建单</span>
                   </td>
@@ -2469,7 +2470,7 @@ void renderedMarkdown
             <tr v-for="r in runs" :key="r.id">
               <td class="num">{{ r.id }}</td><td>{{ r.name }}</td>
               <td class="num">{{ r.start_date }} ~ {{ r.end_date }}</td>
-              <td><span class="badge" :class="runBadge(r.status)">{{ r.status }}</span></td>
+              <td><span class="badge" :class="runBadge(r.status)">{{ runStatusLabel(r.status) }}</span></td>
               <td class="num">{{ r.n_symbols ?? '—' }}</td>
               <td class="num">{{ r.coverage_from || '—' }}</td>
               <td><button v-if="r.status === 'completed'" class="btn btn-sm"

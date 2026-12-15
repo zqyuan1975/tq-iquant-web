@@ -36,6 +36,29 @@ const OP_STATUS_LABEL: Record<string, string> = {
 const MODE_LABEL: Record<string, string> = {
   OFF: '未启用', P1: 'P1 · 人工确认', P2: 'P2 · 半自动', P3: 'P3 · 自动放行',
 }
+const CHANNEL_LABEL: Record<string, string> = {
+  manual: '人工', tq: '通达信 TQ', qmt: 'QMT', gj: '掘金',
+}
+const RISK_LEVEL_LABEL: Record<string, string> = {
+  R1: 'R1 低风险', R2: 'R2 中低风险', R3: 'R3 中风险', R4: 'R4 中高风险', R5: 'R5 高风险',
+}
+const EVAL_STATUS_LABEL: Record<string, string> = {
+  READY: '可出借', BLOCKED: '不可出借',
+}
+const CHECK_STATE_LABEL: Record<string, string> = {
+  pass: '通过', warn: '注意', fail: '不通过',
+}
+const OUTLET_CODE_LABEL: Record<string, string> = {
+  CHANNEL_UNSUPPORTED: 'C1 通道不支持',
+  YIELD_DATA_MISSING: 'C2 缺少收益数据',
+  LIQUIDITY_MISMATCH: 'C3 流动性不匹配',
+  LIMIT_TOO_SMALL: 'C4 限额不足',
+  REDEMPTION_RESTRICTED: 'C5 赎回受限',
+  RISK_LEVEL_HIGH: 'C6 风险等级过高',
+  SETTLEMENT_UNCERTAIN: 'C7 回流时间不确定',
+  OUTLET_NOT_VERIFIED: 'C8 通道未验证',
+}
+const outletCodeLabel = (v: string) => OUTLET_CODE_LABEL[v] || v
 
 // G4 执行台账（只记账，不划转；出口收益不进入策略归因）
 const ops = ref<CashOutletOp[]>([])
@@ -486,9 +509,9 @@ onMounted(load)
                 <td class="num">{{ row.code }}</td>
                 <td>{{ row.name }}</td>
                 <td>{{ CATEGORY_LABEL[row.category] || row.category }}</td>
-                <td>{{ row.channel }}{{ row.channel_order_enabled ? '' : '（人工）' }}</td>
+                <td>{{ CHANNEL_LABEL[row.channel] || row.channel }}{{ row.channel_order_enabled ? '' : '（人工）' }}</td>
                 <td>{{ LIQUIDITY_LABEL[row.liquidity] || row.liquidity }}<span v-if="row.term_days" class="muted"> / {{ row.term_days }}天</span></td>
-                <td>{{ row.risk_level || '—' }}</td>
+                <td>{{ row.risk_level ? (RISK_LEVEL_LABEL[row.risk_level] || row.risk_level) : '—' }}</td>
                 <td class="num">{{ limitText(row) }}</td>
                 <td>
                   <span v-if="row.verified" class="badge badge-green"
@@ -518,10 +541,10 @@ onMounted(load)
         <div class="eval-head">
           <strong>{{ evaluation.code }} {{ evaluation.name }}</strong>
           <span :class="['badge', evaluation.status === 'READY' ? 'badge-green' : 'badge-red']">
-            {{ evaluation.status }}
+            {{ EVAL_STATUS_LABEL[evaluation.status] || evaluation.status }}
           </span>
           <span v-if="evaluation.codes.length" class="muted">
-            拒绝：{{ evaluation.codes.join('、') }}
+            拒绝：{{ evaluation.codes.map(outletCodeLabel).join('、') }}
           </span>
           <span v-else class="muted">C1–C8 全部通过</span>
         </div>
@@ -531,7 +554,7 @@ onMounted(load)
               'badge-green': c.state === 'pass',
               'badge-orange': c.state === 'warn',
               'badge-red': c.state === 'fail',
-            }">{{ c.state }}</span>
+            }">{{ CHECK_STATE_LABEL[c.state] || c.state }}</span>
             <span class="check-name">{{ c.name }}</span>
             <span class="muted">{{ c.detail }}</span>
           </li>

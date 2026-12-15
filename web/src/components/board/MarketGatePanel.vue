@@ -12,6 +12,35 @@ import { gateDirectionLabel, gateDirectionTone } from '../../utils/marketGate'
 const props = defineProps<{ benchmark?: string }>()
 const emit = defineEmits<{ 'update:benchmark': [code: string] }>()
 
+const PERIOD_LABEL: Record<string, string> = {
+  '1d': '日线', '1w': '周线', '1m': '月线', '5m': '5 分钟', '15m': '15 分钟', '30m': '30 分钟', '60m': '60 分钟',
+}
+const VOTE_MODE_LABEL: Record<string, string> = {
+  any: '任一空头即拦', majority: '过半空头才拦', all: '全部空头才拦',
+}
+const GATE_ENGINE_LABEL: Record<string, string> = {
+  python: '内置公式', tdx: '通达信公式',
+}
+const GATE_MODE_LABEL: Record<string, string> = {
+  inherit: '跟随组合', off: '不门控', on: '强制启用',
+}
+function periodLabel(p?: string | null): string {
+  if (!p) return '—'
+  return PERIOD_LABEL[p] || p
+}
+function voteModeLabel(v?: string | null): string {
+  if (!v) return '—'
+  return VOTE_MODE_LABEL[v] || v
+}
+function gateEngineLabel(v?: string | null): string {
+  if (!v) return '—'
+  return GATE_ENGINE_LABEL[v] || v
+}
+function gateModeLabel(v?: string | null): string {
+  if (!v) return '—'
+  return GATE_MODE_LABEL[v] || v
+}
+
 const gateBenchmark = ref(props.benchmark || DEFAULT_BENCHMARK)
 const gateStatus = ref<MarketGateStatusItem | null>(null)
 const gateLoading = ref(false)
@@ -163,7 +192,7 @@ onMounted(() => {
       <div class="gate-foot">
         <span>基准 <b>{{ gateStatus.benchmark_name }}</b>（{{ gateStatus.code }}）</span>
         <span class="gate-foot-sep">·</span>
-        <span>周期 {{ gateStatus.period }}</span>
+        <span>周期 {{ periodLabel(gateStatus.period) }}</span>
         <span class="gate-foot-sep">·</span>
         <span><span class="num">{{ gateStatus.bars }}</span> 根 K 线</span>
         <span v-if="gateStatus.cached" class="gate-foot-tag">缓存结果</span>
@@ -216,7 +245,7 @@ onMounted(() => {
               </td>
               <td>
                 <div class="num">{{ p.indices.join(' / ') }}</div>
-                <div class="gate-overview-note">{{ p.vote_mode }} · {{ p.engine }}</div>
+                <div class="gate-overview-note">{{ voteModeLabel(p.vote_mode) }} · {{ gateEngineLabel(p.engine) }}</div>
               </td>
               <td class="num">{{ p.strength_threshold > 0 ? p.strength_threshold : '不限' }}</td>
               <td class="num">{{ p.bear_reduce_ratio > 0 ? Math.round(p.bear_reduce_ratio * 100) + '%' : '关闭' }}</td>
@@ -227,7 +256,7 @@ onMounted(() => {
                     状态闸{{ s.regime_filter_enabled ? '开' : '关' }}
                   </span>
                   <span class="badge" :class="s.market_gate_mode === 'off' ? 'badge-gray' : (s.market_gate_mode === 'on' ? 'badge-green' : '')">
-                    门控 {{ s.market_gate_mode }}
+                    门控 {{ gateModeLabel(s.market_gate_mode) }}
                   </span>
                 </div>
                 <div v-if="p.strategies.length === 0" class="gate-overview-note">无子策略</div>

@@ -4,6 +4,7 @@ import {
   getWalkForwardRuns, getWalkForwardRun, runWalkForward, deleteWalkForwardRun,
   type PortfolioItem, type WalkForwardRunItem, type WalkForwardRequest,
 } from '../api'
+import { runStatusLabel } from '../utils/uiLabels'
 import { fmtPct, fmtSignedPct, DASH } from '../utils/format'
 import { useTdxGate } from '../composables/useTdxGate'
 import { gatePauseText } from '../utils/tqGatePause'
@@ -196,7 +197,7 @@ onMounted(load)
               </span>
               <span v-else style="color:var(--ink-faint)">—</span>
             </td>
-            <td><span class="badge" :class="r.status === 'completed' ? 'badge-green' : r.status === 'running' ? 'badge-blue' : 'badge-gray'">{{ r.status }}</span></td>
+            <td><span class="badge" :class="r.status === 'completed' ? 'badge-green' : r.status === 'running' ? 'badge-blue' : 'badge-gray'">{{ runStatusLabel(r.status) }}</span></td>
             <td style="white-space:nowrap">
               <button @click="view(r)" class="btn btn-sm btn-primary">查看</button>
               <button @click="remove(r)" class="btn btn-sm btn-danger" :disabled="r.status === 'running'">删除</button>

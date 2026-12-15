@@ -408,6 +408,13 @@ async function remove(p: TdxPoolItem) {
 onMounted(() => {
   load()
 })
+const POOL_SOURCE_LABEL: Record<string, string> = {
+  sync: '自动同步', manual: '手工维护', tq_index: '通达信指数成分',
+}
+function poolSourceLabel(src?: string | null): string {
+  if (!src) return '-'
+  return POOL_SOURCE_LABEL[src] || src
+}
 </script>
 
 <template>
@@ -653,7 +660,7 @@ onMounted(() => {
               <tr v-for="c in changeList" :key="c.id">
                 <td>v{{ c.version }}</td>
                 <td style="color:var(--ink-soft)">{{ c.changed_at }}</td>
-                <td style="color:var(--ink-soft)">{{ c.source || '-' }}</td>
+                <td style="color:var(--ink-soft)">{{ poolSourceLabel(c.source) }}</td>
                 <td :style="c.added?.length ? 'color:var(--red)' : 'color:var(--ink-soft)'">{{ c.added?.length ? c.added.join('、') : '-' }}</td>
                 <td :style="c.removed?.length ? 'color:var(--green)' : 'color:var(--ink-soft)'">{{ c.removed?.length ? c.removed.join('、') : '-' }}</td>
                 <td>{{ c.count_before }} → {{ c.count_after }}</td>

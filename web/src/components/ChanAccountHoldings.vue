@@ -67,6 +67,20 @@ function pnlClass(v: number | null | undefined) {
   return v >= 0 ? 'up' : 'down'
 }
 
+const ACCOUNT_ENGINE_LABEL: Record<string, string> = {
+  iquant: 'QMT 通道', qmt: 'QMT 通道', goldminer: '掘金量化', gm: '掘金量化', tdx_tq: '通达信 TQ', tdx: '通达信 TQ', ths_ui: '同花顺 UI', ths: '同花顺',
+}
+const ACCOUNT_MODE_LABEL: Record<string, string> = {
+  live: '实盘', simulation: '仿真', archive: '归档', readonly: '只读', read_only: '只读',
+}
+function accountEngineLabel(v?: string | null): string {
+  if (!v) return '—'
+  return ACCOUNT_ENGINE_LABEL[v] || v
+}
+function accountModeLabel(v?: string | null): string {
+  if (!v) return '—'
+  return ACCOUNT_MODE_LABEL[v] || v
+}
 const STAGE_TEXT: Record<number, string> = {
   0: '未减仓', 1: '已减50%', 2: '已再减30%（余仓移动）', 3: '余仓移动',
 }
@@ -79,7 +93,7 @@ const STAGE_TEXT: Record<number, string> = {
     <template v-else-if="data">
       <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;margin-bottom:6px">
         <span class="status-chip" data-test="acct-label">
-          接入账户 {{ data.account?.label || '未知' }}（{{ data.account?.engine }}/{{ data.account?.mode }}）
+          接入账户 {{ data.account?.label || '未知' }}（{{ accountEngineLabel(data.account?.engine) }}/{{ accountModeLabel(data.account?.mode) }}）
         </span>
         <span class="status-chip" data-test="acct-snapshot">
           <span class="status-dot" :class="data.snapshot?.ok ? 'online' : 'offline'" />

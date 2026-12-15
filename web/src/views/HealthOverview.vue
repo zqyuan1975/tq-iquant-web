@@ -8,6 +8,7 @@ import {
   type KlineCoverageStatus, type KlineCoverageRecord, type KlineCoveragePlan,
   type BacktestRecordItem, type DataFingerprint,
 } from '../api'
+import { engineLabel, sessionStatusLabel } from '../utils/uiLabels'
 
 const data = ref<HealthOverview | null>(null)
 const obs = ref<DataObservabilitySummary | null>(null)
@@ -21,9 +22,6 @@ const LEVEL_TEXT: Record<string, string> = {
 }
 const LEVEL_BADGE: Record<string, string> = {
   ok: 'badge-green', warn: 'badge-blue', error: 'badge-red',
-}
-const ENGINE_LABEL: Record<string, string> = {
-  tdx: '通达信 TQ', ths: '同花顺', iquant: 'QMT 通道', goldminer: '掘金量化',
 }
 const NOTIFY_LABEL: Record<string, string> = {
   feishu: '飞书', wecom: '企微', email: '邮件', sound: '提示音',
@@ -549,8 +547,8 @@ onUnmounted(() => {
             <tbody>
               <tr v-for="s in data.sessions" :key="s.id">
                 <td>{{ s.name }}</td>
-                <td><span class="badge" :class="statusBadge(s.status)">{{ s.status }}</span></td>
-                <td>{{ ENGINE_LABEL[s.engine || ''] || s.engine || '—' }}</td>
+                <td><span class="badge" :class="statusBadge(s.status)">{{ sessionStatusLabel(s.status) }}</span></td>
+                <td>{{ engineLabel(s.engine) }}</td>
                 <td :style="{ color: s.channel_ok ? 'var(--green)' : 'var(--red)' }">
                   {{ s.channel_ok ? onlineText(s.channel.primary?.online) : '不可用' }}
                 </td>

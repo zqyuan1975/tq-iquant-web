@@ -17,6 +17,8 @@ import {
   type ExternalSignalBoard, type ExternalSignalPreview,
   type ExternalSignalRow, type ExternalSignalSizing,
 } from '../api/index'
+import { tradeTypeLabel, ORDER_STATUS_LABEL } from '../utils/liveEvents'
+import { sessionStatusLabel } from '../utils/uiLabels'
 
 const props = defineProps<{
   sessionId: number | null
@@ -184,7 +186,7 @@ onUnmounted(() => {
         <strong>外部信号单</strong>
         <select v-if="sessionOptions.length > 1" v-model.number="selectedId" class="field-select" style="width:auto">
           <option v-for="s in sessionOptions" :key="s.id" :value="Number(s.id)">
-            #{{ s.id }} {{ s.name }}（{{ s.status }}）
+            #{{ s.id }} {{ s.name }}（{{ sessionStatusLabel(s.status) }}）
           </option>
         </select>
         <span v-if="selectedSession" class="badge" :class="running ? 'badge-green' : 'badge-gray'">
@@ -291,8 +293,8 @@ onUnmounted(() => {
             <td style="font-size:12px">
               <span v-if="!r.orders.length" style="color:var(--ink-faint)">—</span>
               <div v-for="o in r.orders" :key="o.id">
-                #{{ o.id }} {{ o.trade_type }} {{ o.quantity }} 股
-                <span class="badge" :class="o.status === 'filled' ? 'badge-green' : 'badge-gray'">{{ o.status }}</span>
+                #{{ o.id }} {{ tradeTypeLabel(o.trade_type) }} {{ o.quantity }} 股
+                <span class="badge" :class="o.status === 'filled' ? 'badge-green' : 'badge-gray'">{{ ORDER_STATUS_LABEL[o.status] || o.status }}</span>
                 <span v-if="o.error_message" style="color:var(--red)"> {{ o.error_message }}</span>
               </div>
             </td>

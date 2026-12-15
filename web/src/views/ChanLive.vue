@@ -6,6 +6,7 @@ import TablePager from '../components/TablePager.vue'
 import ChanApprovalPanel from './ChanApprovalPanel.vue'
 import ChanDrill from './ChanDrill.vue'
 import { useTable } from '../composables/useTable'
+import { engineLabel, chanOrderStatusLabel, chanSignalTypeLabel } from '../utils/uiLabels'
 import {
   getChanSheets, buildChanSheet, executeChanSheet, retryChanSheet, getChanHoldings, fillChanSheet,
   deleteChanSheet, hideChanSheet, voidChanSheet, reconcileFrozenChanSheet,
@@ -684,7 +685,7 @@ async function doLiquidate() {
       reason: liquidateForm.value.reason.trim(),
       confirm: true,
     })
-    notice.value = `已生成清仓草稿 #${r.sheet_id}（${r.code} ${r.quantity} 股，状态 ${r.status}）` +
+    notice.value = `已生成清仓草稿 #${r.sheet_id}（${r.code} ${r.quantity} 股，状态 ${chanOrderStatusLabel(r.status)}）` +
       '——不会自动下单，需在命令单列表批准并执行'
     liquidateTarget.value = null
     await loadBlacklist()
@@ -719,7 +720,7 @@ async function doVoid() {
       operator: voidForm.value.operator.trim(),
       reason: voidForm.value.reason.trim(),
     })
-    notice.value = `已作废命令单 #${r.sheet_id}（approved → ${r.status}），现可按「删除」清理`
+    notice.value = `已作废命令单 #${r.sheet_id}（${chanOrderStatusLabel('approved')} → ${chanOrderStatusLabel(r.status)}），现可按「删除」清理`
     voidTarget.value = null
     await load()
   } catch (e: any) {
@@ -863,7 +864,7 @@ const { columns, filterSpecs, filterState, searchText, page, pageSize, totalPage
     ],
     filters: [
       { kind: 'select', key: 'status', label: '状态', get: r => r.status,
-        options: ['draft', 'approved', 'pending_send', 'submitted', 'frozen', 'filled', 'rejected', 'canceled'].map(v => ({ value: v, label: v })) },
+        options: ['draft', 'approved', 'pending_send', 'submitted', 'frozen', 'filled', 'rejected', 'canceled'].map(v => ({ value: v, label: chanOrderStatusLabel(v) })) },
     ],
     keyword: { label: '代码/信号', placeholder: '搜索代码或信号' },
     pageSize: 20,
@@ -1342,18 +1343,18 @@ onBeforeUnmount(() => {
                 <td class="num">{{ r.code }}</td><td>{{ r.name }}</td>
                 <td><span v-if="r.signal_name" class="badge"
                           :class="isBuySignal(r.signal_name) ? 'badge-red sig-buy' : 'badge-gray'"
-                          :title="`信号类型 ${r.signal_type || '—'}`">{{ r.signal_name }}</span>
+                          :title="`信号类型 ${r.signal_type ? chanSignalTypeLabel(r.signal_type) : '—'}`">{{ r.signal_name }}</span>
                   <span v-else>—</span></td>
-                <td>{{ r.signal_type }}</td>
+                <td>{{ chanSignalTypeLabel(r.signal_type) }}</td>
                 <td class="num">{{ r.target_ratio != null ? (Number(r.target_ratio) * 100).toFixed(1) + '%' : '—' }}</td>
                 <td class="num">{{ orderQuantity(r) ?? '—' }}</td>
                 <td class="num stop-price">{{ r.stop_price ?? '—' }}</td>
-                <td><span class="badge" :class="statusBadge(r.status)">{{ r.status }}</span>
+                <td><span class="badge" :class="statusBadge(r.status)">{{ chanOrderStatusLabel(r.status) }}</span>
                   <span v-if="r.hidden" class="badge badge-gray" style="margin-left:4px"
                         :title="`隐藏于 ${r.hidden_at || ''}${r.hidden_reason ? '：' + r.hidden_reason : ''}`">已隐藏</span>
                   <span v-if="r.blocked" class="badge badge-red" style="margin-left:4px"
                         title="人工利空阻断：该标的禁止新建/加仓（已持仓的止损止盈继续生效）">利空阻断</span></td>
-                <td>{{ ENGINE_LABEL[r.engine || ''] || r.engine || '—' }}</td>
+                <td>{{ engineLabel(r.engine) }}</td>
                 <td class="detail-cell" :title="r.note || ''">{{ r.note || '—' }}</td>
                 <td>
                   <button class="btn btn-sm" :disabled="r.status !== 'approved' || busyId === r.id"

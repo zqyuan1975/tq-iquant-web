@@ -14,6 +14,7 @@ import {
   type LiveApprovalItem,
 } from '../api/approvals'
 import { formatMoney2, parseBeijingTime } from '../utils/liveWorkbench'
+import { chanSignalTypeLabel } from '../utils/uiLabels'
 
 const props = defineProps<{
   sessionId: number | null
@@ -232,7 +233,7 @@ onUnmounted(() => {
         <tr v-for="item in items" :key="item.id" :class="{ 'approval-expired': isExpired(item) }">
           <td>
             <b>{{ item.stock_code }}</b>
-            <div class="approval-sub">{{ item.signal_name || item.signal_type || '—' }}</div>
+            <div class="approval-sub">{{ item.signal_name || (item.signal_type ? chanSignalTypeLabel(item.signal_type) : '—') }}</div>
           </td>
           <td>{{ dirText(item.trade_type) }}</td>
           <td class="num">{{ item.quantity }}</td>

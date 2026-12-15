@@ -26,6 +26,8 @@ const totalAsset = ref(1_000_000)
 const activeJudge = ref<'hit' | 'miss'>('hit')
 const expandedBar = ref('14:30')
 
+const CLAMP_KIND_LABEL: Record<string, string> = { limit: '涨跌停限制', cage: '价格笼子' }
+
 const STEPS = [
   { n: 0, title: '总览', sub: '口径 + 三步流程' },
   { n: 1, title: '选票', sub: '全市场 → 出池' },
@@ -661,7 +663,7 @@ async function runAuto() {
                       </td>
                       <td>
                         <span v-if="b.entry_ok && b.tradable" class="badge badge-green">触发</span>
-                        <span v-else-if="b.stale" class="badge badge-red">stale</span>
+                        <span v-else-if="b.stale" class="badge badge-red">缺根</span>
                         <span v-else class="badge badge-gray">不进</span>
                       </td>
                       <td class="drill-source">{{ b.source }}</td>
@@ -814,7 +816,7 @@ async function runAuto() {
                 <div v-if="data.pricing.clamps.length" class="drill-callout drill-callout-warn">
                   <b>本次触发夹取：</b>
                   <span v-for="(c, i) in data.pricing.clamps" :key="i">
-                    {{ c.kind }} {{ fmtNum(c.from) }} → {{ fmtNum(c.to) }}<span v-if="i < data.pricing.clamps.length - 1">；</span>
+                    {{ CLAMP_KIND_LABEL[c.kind] || c.kind }} {{ fmtNum(c.from) }} → {{ fmtNum(c.to) }}<span v-if="i < data.pricing.clamps.length - 1">；</span>
                   </span>
                 </div>
                 <div v-else class="drill-callout">

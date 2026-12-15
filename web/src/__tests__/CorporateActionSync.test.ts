@@ -60,8 +60,8 @@ describe('CorporateActionSync — 除权事件诊断入口（2026-11-30 体检�
     expect(card.exists()).toBe(true)
     expect(card.text()).toContain('603187.SH')
     expect(card.text()).toContain('1.9175%')
-    expect(card.text()).toContain('dividend')
-    expect(card.text()).toContain('tq:close_raw_vs_front')
+    expect(card.text()).toContain('现金分红')
+    expect(card.text()).toContain('通达信收盘价（原始价 vs 前复权）')
     expect(card.text()).toContain('共 1 条待核对')
   })
 

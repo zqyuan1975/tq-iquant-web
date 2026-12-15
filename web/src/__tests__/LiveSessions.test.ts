@@ -2646,7 +2646,7 @@ describe('LiveSessions — 停止审计（谁/何时/原因 + 事件检索联动
     expect(getLiveStopAudits).toHaveBeenCalledWith(7, 100)
     expect(modal.text()).toContain('无鉴权，无法识别操作者')
     expect(modal.text()).toContain('本进程注册表命中引擎')
-    expect(modal.text()).toContain('running → stopping')
+    expect(modal.text()).toContain('运行中 → 停止中')
     expect(modal.text()).toContain('logs/stop_audit.jsonl')
     const href = modal.find('a').attributes('href') || ''
     expect(href).toContain('/events?')

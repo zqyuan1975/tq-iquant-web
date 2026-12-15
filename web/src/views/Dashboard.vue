@@ -6,6 +6,7 @@ import {
   type BacktestRecordItem, type SystemConfig, type SystemStatus,
   type LiveSessionItem,
 } from '../api'
+import { engineLabel, runStatusLabel } from '../utils/uiLabels'
 
 const loading = ref(true)
 const errorMsg = ref('')
@@ -38,11 +39,8 @@ const CHANNEL_TIMEOUT_MS = 5000
 const channels = ref<ChannelItem[]>([])
 let channelSeq = 0
 
-const ENGINE_LABEL: Record<string, string> = {
-  tdx: '通达信 TQ', ths: '同花顺', iquant: 'QMT 通道', goldminer: '掘金量化',
-}
 const EXEC_MODE_LABEL: Record<string, string> = {
-  alert: '预警', auto: '自动',
+  alert: '预警', auto: '自动', manual: '半自动（人工审批）', shadow: '影子',
 }
 
 /** 对账差异 tooltip：逐条列出，并标注该差异是几点算的（旧接口无 computed_at 则省略）。 */
@@ -271,7 +269,7 @@ onUnmounted(() => {
             <tbody>
               <tr v-for="s in liveSessions" :key="s.id">
                 <td>{{ s.name }}</td>
-                <td>{{ ENGINE_LABEL[s.engine ?? ''] || s.engine || '—' }}</td>
+                <td>{{ engineLabel(s.engine) }}</td>
                 <td>{{ EXEC_MODE_LABEL[s.execution_mode ?? ''] || s.execution_mode || '—' }}</td>
                 <td style="color:var(--ink-soft)">{{ (s.portfolio_ids || []).length }} 个组合</td>
                 <td>
@@ -335,7 +333,7 @@ onUnmounted(() => {
                 <td>
                   <span v-if="r.status === 'completed'" class="badge badge-green">完成</span>
                   <span v-else-if="r.status === 'running'" class="badge badge-blue">运行中</span>
-                  <span v-else class="badge badge-gray">{{ r.status }}</span>
+                  <span v-else class="badge badge-gray">{{ runStatusLabel(r.status) }}</span>
                 </td>
               </tr>
             </tbody>

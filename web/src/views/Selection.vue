@@ -1,6 +1,7 @@
 ﻿<script setup lang="ts">
 import { computed, onMounted, onUnmounted, reactive, ref } from 'vue'
 import PageHeader from '../components/PageHeader.vue'
+import { runStatusLabel } from '../utils/uiLabels'
 import {
   activateSelectionVersion,
   bindSelectionSession,
@@ -385,6 +386,26 @@ function statusClass(status: string): string {
   if (status === 'succeeded') return 'badge badge-green'
   if (status === 'failed') return 'badge badge-red'
   return 'badge badge-gray'
+}
+
+const SCHEME_STATUS_LABEL: Record<string, string> = {
+  active: '启用', archived: '归档', draft: '草稿',
+}
+function schemeStatusLabel(status: string): string {
+  return SCHEME_STATUS_LABEL[status] || status
+}
+function selectionSourceLabel(src: string): string {
+  if (!src) return '—'
+  if (src.includes(':') && !src.includes(' ')) {
+    const [head, ...rest] = src.split(':')
+    const headText = ({ tq: '通达信 TQ', wide_db: '宽表', selection_gp_snapshots: '选股 GP 快照' } as Record<string, string>)[head] || head
+    return rest.length ? `${headText}:${rest.join(':')}` : headText
+  }
+  return ({
+    selection_intervals: '条件池区间表',
+    current_fallback: '当前成分兜底',
+    memberships: '成分表',
+  } as Record<string, string>)[src] || src
 }
 
 function fmtNum(v: number | null | undefined, digits = 4): string {
@@ -1196,7 +1217,7 @@ async function delMember(mid: number) {
                   <td>{{ s.name }}</td>
                   <td style="color:var(--ink-soft)">{{ s.code }}</td>
                   <td>{{ poolLabel(s.pool_key) }}</td>
-                  <td><span class="badge badge-gray">{{ s.status }}</span></td>
+                  <td><span class="badge badge-gray">{{ schemeStatusLabel(s.status) }}</span></td>
                   <td>
                     v{{ s.latest_version ?? '—' }}
                     <span v-if="s.latest_status === 'active'" class="badge badge-green" style="margin-left:6px">启用中</span>
@@ -1413,7 +1434,7 @@ async function delMember(mid: number) {
           <tbody>
             <tr v-for="f in filteredFields" :key="f.key">
               <td>{{ f.key }}</td>
-              <td style="color:var(--ink-soft)">{{ f.source }}</td>
+              <td style="color:var(--ink-soft)">{{ selectionSourceLabel(f.source) }}</td>
               <td style="color:var(--ink-soft)">{{ f.column }}</td>
               <td>{{ f.unit }}</td>
               <td>{{ f.zero_is_missing ? '是' : '否' }}</td>
@@ -1550,7 +1571,7 @@ async function delMember(mid: number) {
                 <td>{{ poolLabel(r.pool_key) }}</td>
                 <td>{{ r.scheme_name }} <span style="color:var(--ink-soft)">v{{ r.version ?? '—' }}</span></td>
                 <td>{{ r.as_of }}</td>
-                <td><span :class="statusClass(r.status)">{{ r.status }}</span></td>
+                <td><span :class="statusClass(r.status)">{{ runStatusLabel(r.status) }}</span></td>
                 <td>{{ r.stock_count }}</td>
                 <td>{{ r.snapshot_id ?? '—' }}<span v-if="r.frozen" class="badge badge-green" style="margin-left:6px">冻结</span></td>
                 <td style="color:var(--ink-soft)">{{ r.finished_at || r.created_at || '—' }}</td>
@@ -1565,7 +1586,7 @@ async function delMember(mid: number) {
       <div v-if="runDetail" class="card" style="padding:12px;margin-top:12px">
         <h3 style="margin-top:0">
           运行 #{{ runDetail.id }} · {{ runDetail.scheme_name }} · {{ poolLabel(runDetail.pool_key) }}
-          <span :class="statusClass(runDetail.status)" style="margin-left:8px">{{ runDetail.status }}</span>
+          <span :class="statusClass(runDetail.status)" style="margin-left:8px">{{ runStatusLabel(runDetail.status) }}</span>
         </h3>
         <p v-if="runDetail.error" class="hint" style="color:var(--red)">{{ runDetail.error }}</p>
 
@@ -1917,7 +1938,7 @@ async function delMember(mid: number) {
           <b :style="{ color: poolResolve.available ? 'var(--green)' : 'var(--red)' }">
             {{ poolResolve.available ? '有该日 PIT 成分' : '该日无历史（fail-open）' }}
           </b>
-          · 来源 {{ poolResolve.source }} · {{ poolResolve.codes.length }} 只
+          · 来源 {{ selectionSourceLabel(poolResolve.source) }} · {{ poolResolve.codes.length }} 只
           <span v-if="poolResolve.note">（{{ poolResolve.note }}）</span>
           <br />前 10 只：{{ poolResolve.codes.slice(0, 10).join('、') }}
         </p>
@@ -2053,7 +2074,7 @@ async function delMember(mid: number) {
             <div><span class="hint">日线覆盖</span><b>{{ buildStatus.daily.min_date || '—' }} ~ {{ buildStatus.daily.max_date || '—' }}</b></div>
             <div><span class="hint">日线行数</span><b>{{ buildStatus.daily.rows }}</b></div>
             <div><span class="hint">运行号</span><b>{{ buildStatus.run_id }}</b></div>
-            <div><span class="hint">状态</span><b>{{ buildStatus.running ? '运行中' : (buildStatus.last_build?.status || '空闲') }}</b></div>
+            <div><span class="hint">状态</span><b>{{ buildStatus.running ? '运行中' : (buildStatus.last_build ? runStatusLabel(buildStatus.last_build.status) : '空闲') }}</b></div>
             <div><span class="hint">最近完成</span><b>{{ buildStatus.last_build?.last_run_at || '—' }}</b></div>
           </div>
           <div v-if="buildStatus.phases.length" class="card table-wrap" style="margin:10px 0">

@@ -87,7 +87,7 @@ describe('ExternalSignalPanel', () => {
     expect(text).toContain('预计 买 600 股')
     expect(text).toContain('名额 2·上限 5')
     expect(text).toContain('同公式条件不再成立')
-    expect(text).toContain('#7 buy 600 股')
+    expect(text).toContain('#7 买入 600 股')
     w.unmount()
   })
 

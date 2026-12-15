@@ -7,6 +7,7 @@ import {
   clearTdxGateOverride, liquidateAllSessions, getLiveEngineRegistry,
   type HealthOverview, type TdxGateStatus, type LiveEngineRegistry,
 } from '../api'
+import { sessionStatusLabel } from '../utils/uiLabels'
 
 interface PlaybookCheck {
   label: string
@@ -568,7 +569,7 @@ onUnmounted(() => {
               <tr v-for="e in registry.engines" :key="e.session_id">
                 <td>#{{ e.session_id }}</td>
                 <td>{{ e.running ? '运行中' : '已停止' }}</td>
-                <td>{{ e.db_status || '—' }}</td>
+                <td>{{ e.db_status ? sessionStatusLabel(e.db_status) : '—' }}</td>
                 <td>{{ e.started_at || '—' }}</td>
                 <td>{{ e.last_tick_at || '—' }}</td>
                 <td>
@@ -585,7 +586,7 @@ onUnmounted(() => {
         <div class="ts-section-title" style="color:var(--red)">DB 认为在跑但本进程无引擎</div>
         <ul class="ts-problems">
           <li v-for="e in registry.db_active_without_engine" :key="e.session_id" class="error">
-            会话 #{{ e.session_id }}：DB 状态 {{ e.db_status }}，停机会静默成功但不会真的停止
+            会话 #{{ e.session_id }}：DB 状态 {{ sessionStatusLabel(e.db_status) }}，停机会静默成功但不会真的停止
             —— 实例可能在其他进程运行，请先确认是否多开。
           </li>
         </ul>

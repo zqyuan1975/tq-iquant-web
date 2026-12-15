@@ -5,11 +5,18 @@ import {
   type PortfolioItem, type ParamPerturbRunItem, type ParamPerturbRequest, type PerturbRound,
 } from '../api'
 import { fmtPct, fmtSignedPct, fmtRatio, DASH } from '../utils/format'
+import { runStatusLabel } from '../utils/uiLabels'
 import { useTdxGate } from '../composables/useTdxGate'
 import { gatePauseText } from '../utils/tqGatePause'
 
 const props = withDefaults(defineProps<{ portfolios?: PortfolioItem[] }>(), { portfolios: () => [] })
 const emit = defineEmits<{ done: [] }>()
+
+const DIRECTION_LABEL: Record<string, string> = { low: '下调', high: '上调' }
+function directionLabel(d?: string | null): string {
+  if (!d) return '—'
+  return DIRECTION_LABEL[d] || d
+}
 
 const runs = ref<ParamPerturbRunItem[]>([])
 const loading = ref(false)
@@ -175,7 +182,7 @@ onMounted(load)
             <td style="color:var(--ink-soft);font-size:12px">{{ r.start_date }} ~ {{ r.end_date }}</td>
             <td>{{ r.perturb_pct === null ? DASH : fmtPct(r.perturb_pct) }}</td>
             <td>{{ r.summary?.most_sensitive || DASH }}</td>
-            <td><span class="badge" :class="r.status === 'completed' ? 'badge-green' : r.status === 'running' ? 'badge-blue' : 'badge-gray'">{{ r.status }}</span></td>
+            <td><span class="badge" :class="r.status === 'completed' ? 'badge-green' : r.status === 'running' ? 'badge-blue' : 'badge-gray'">{{ runStatusLabel(r.status) }}</span></td>
             <td style="white-space:nowrap">
               <button @click="view(r)" class="btn btn-sm btn-primary">查看</button>
               <button @click="remove(r)" class="btn btn-sm btn-danger" :disabled="r.status === 'running'">删除</button>
@@ -226,7 +233,7 @@ onMounted(load)
                 <td>{{ fmtRatio(detail.summary.baseline.profit_factor) }}</td>
                 <td>{{ fmtRatio(detail.summary.baseline.sharpe_ratio) }}</td>
                 <td>{{ detail.summary.baseline.total_trades ?? DASH }}</td>
-                <td>{{ detail.summary.baseline.status || DASH }}</td>
+                <td>{{ detail.summary.baseline.status ? runStatusLabel(detail.summary.baseline.status) : DASH }}</td>
               </tr>
             </tbody>
           </table>
@@ -258,7 +265,7 @@ onMounted(load)
               <tbody>
                 <tr v-for="(r, i) in detail.summary.rounds.filter((x: PerturbRound) => x.error)" :key="i" class="row-error">
                   <td>{{ r.param }}</td>
-                  <td>{{ r.direction }}</td>
+                  <td>{{ directionLabel(r.direction) }}</td>
                   <td>{{ fmtRatio(r.factor) }}</td>
                   <td style="color:var(--red)">{{ r.error }}</td>
                 </tr>

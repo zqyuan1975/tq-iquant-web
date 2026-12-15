@@ -173,6 +173,21 @@ function fmtTime(raw?: string | null): string {
   return raw.replace('T', ' ').slice(0, 19)
 }
 
+const SYNC_STATUS_LABEL: Record<string, string> = {
+  success: '成功', failed: '失败', skipped: '已跳过', running: '执行中', partial: '部分成功', pending: '待执行',
+}
+function syncStatusLabel(status?: string | null): string {
+  if (!status) return '—'
+  return SYNC_STATUS_LABEL[status] || status
+}
+const DIAG_SOURCE_LABEL: Record<string, string> = {
+  'tq:close_raw_vs_front': '通达信收盘价（原始价 vs 前复权）',
+}
+function diagSourceLabel(src?: string | null): string {
+  if (!src) return '—'
+  return DIAG_SOURCE_LABEL[src] || src
+}
+
 function statusBadge(status?: string): string {
   if (status === 'success' || status === 'skipped') return 'badge-green'
   if (status === 'failed') return 'badge-red'
@@ -607,8 +622,8 @@ async function doBatch() {
               <td>{{ d.implied_drop_pct === null ? '—' : d.implied_drop_pct + '%' }}</td>
               <td>{{ d.prev_close ?? '—' }}</td>
               <td>{{ d.implied_ex_price ?? '—' }}</td>
-              <td>{{ d.suspected_event_type || '—' }}</td>
-              <td>{{ d.source || '—' }}</td>
+              <td>{{ d.suspected_event_type ? (EVENT_TYPE_TEXT[d.suspected_event_type] || d.suspected_event_type) : '—' }}</td>
+              <td>{{ diagSourceLabel(d.source) }}</td>
               <td>{{ fmtTime(d.created_at) }}</td>
             </tr>
           </tbody>
@@ -702,7 +717,7 @@ async function doBatch() {
         <select v-model="scope" class="field-select" :disabled="syncing">
           <option value="all">全部池（只补缺失）</option>
           <option v-for="p in scopeOptions" :key="p.pool_id" :value="p.pool_id">
-            {{ p.pool_name }}（missing {{ p.missing }}）
+            {{ p.pool_name }}（缺失 {{ p.missing }}）
           </option>
         </select>
         <button class="btn btn-primary" :disabled="syncing || loading" @click="syncMissing">
@@ -752,17 +767,17 @@ async function doBatch() {
           <span>
             <span class="ca-dim">结果</span>
             <span class="badge" :class="statusBadge(coverage.last_sync.status)">
-              {{ coverage.last_sync.status || '—' }}
+              {{ syncStatusLabel(coverage.last_sync.status) }}
             </span>
           </span>
           <template v-if="coverage.last_sync.result">
-            <span><span class="ca-dim">requested</span> {{ coverage.last_sync.result.requested }}</span>
-            <span><span class="ca-dim">covered</span> {{ coverage.last_sync.result.covered }}</span>
-            <span><span class="ca-dim">no_events</span> {{ coverage.last_sync.result.no_events }}</span>
-            <span><span class="ca-dim">failed</span> {{ coverage.last_sync.result.failed.length }}</span>
-            <span><span class="ca-dim">added</span> {{ coverage.last_sync.result.added }}</span>
-            <span><span class="ca-dim">updated</span> {{ coverage.last_sync.result.updated }}</span>
-            <span><span class="ca-dim">rights</span> {{ coverage.last_sync.result.rights }}</span>
+            <span><span class="ca-dim">请求票数</span> {{ coverage.last_sync.result.requested }}</span>
+            <span><span class="ca-dim">已覆盖</span> {{ coverage.last_sync.result.covered }}</span>
+            <span><span class="ca-dim">无事件</span> {{ coverage.last_sync.result.no_events }}</span>
+            <span><span class="ca-dim">失败</span> {{ coverage.last_sync.result.failed.length }}</span>
+            <span><span class="ca-dim">新增</span> {{ coverage.last_sync.result.added }}</span>
+            <span><span class="ca-dim">更新</span> {{ coverage.last_sync.result.updated }}</span>
+            <span><span class="ca-dim">配股权益</span> {{ coverage.last_sync.result.rights }}</span>
           </template>
         </div>
         <div v-if="coverage.last_sync.result?.failed.length" class="ca-failed">
@@ -771,8 +786,8 @@ async function doBatch() {
           <template v-if="coverage.last_sync.result.failed.length > 30">…</template>
         </div>
         <div v-if="lastResult" class="ca-scheduler">
-          本次结果：requested {{ lastResult.requested }} · added {{ lastResult.added }}
-          · updated {{ lastResult.updated }} · failed {{ lastResult.failed.length }}
+          本次结果：请求 {{ lastResult.requested }} · 新增 {{ lastResult.added }}
+          · 更新 {{ lastResult.updated }} · 失败 {{ lastResult.failed.length }}
         </div>
       </template>
       <div v-if="coverage?.history?.length" class="ca-history" data-test="ca-history">
@@ -780,7 +795,7 @@ async function doBatch() {
         <div v-for="(h, i) in coverage.history" :key="`${h.at}-${h.trigger}-${i}`" class="ca-history-row">
           <span>{{ fmtTime(h.at) }}</span>
           <span>{{ triggerText(h.trigger) }}</span>
-          <span class="badge" :class="statusBadge(h.status)">{{ h.status }}</span>
+          <span class="badge" :class="statusBadge(h.status)">{{ syncStatusLabel(h.status) }}</span>
           <span>新增 {{ h.added ?? 0 }} · 更新 {{ h.updated ?? 0 }} · 失败 {{ h.failed ?? 0 }}</span>
           <span class="ca-dim">耗时 {{ fmtDuration(h.duration_seconds) }}</span>
           <span v-if="h.reason" class="ca-warn">{{ h.reason }}</span>
