@@ -367,3 +367,81 @@ def test_out_of_pool_include_validates_portfolio():
         db.close()
 
 
+
+
+def test_nested_observation_writes_reuse_ambient_session(tmp_path):
+    """外层未提交事务内写台账/risk 事件：复用同连接 savepoint，不另开 session 自锁。
+
+    回归 2026-12-15：_capture_account_snapshot 持未提交事务期间，差异台账另开
+    SessionLocal 写主库 → 等 busy_timeout(5s) 后 database is locked 丢行。
+    """
+    from datetime import datetime
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import sessionmaker
+    from core.engine.live_engine import _ambient_write_session
+    from core.models import LiveAccountSnapshot, LiveDecisionEvent, StockPool
+
+    db_path = tmp_path / "ambient.db"
+    eng_db = create_engine(
+        f"sqlite:///{db_path}",
+        connect_args={"check_same_thread": False, "timeout": 1},
+    )
+    Base.metadata.create_all(eng_db)
+    SessionLocal = sessionmaker(bind=eng_db, expire_on_commit=False)
+
+    outer = SessionLocal()
+    try:
+        _seed(outer)
+        # 外层先写一行不提交 → 真实持有 SQLite 写锁（旧逻辑会在此自锁）
+        outer.add(StockPool(id=99, code="HOLD", name="未提交写"))
+        outer.flush()
+        outer.add(LiveAccountSnapshot(
+            live_session_id=1, engine="tdx", captured_at=datetime.now(),
+            created_at=datetime.now(), total_asset=100000, available_cash=50000,
+            market_value=50000))
+
+        def _boom():
+            raise AssertionError("ambient 路径不应另开数据库会话")
+
+        class _Shim:
+            session_id = 1
+            _db_session_factory = staticmethod(_boom)
+
+            def _diff_ledger_enabled(self):
+                return True
+
+        shim = _Shim()
+        shim._note_reconciliation_diff = LiveEngine._note_reconciliation_diff.__get__(shim)
+        shim._persist_risk_decision = LiveEngine._persist_risk_decision.__get__(shim)
+
+        with _ambient_write_session(outer):
+            shim._note_reconciliation_diff(
+                "cash", expected=90000, actual=91000, detail="测试未提交")
+            shim._persist_risk_decision({
+                "gate": "cash_diff", "layer": "risk", "action": "notice",
+                "message": "嵌套落库测试",
+            })
+
+        # 嵌套调用不得提前 commit 外层事务（另一连接此时看不到）
+        reader = SessionLocal()
+        try:
+            assert reader.query(LiveReconciliationDiff).count() == 0
+            assert reader.query(LiveDecisionEvent).filter_by(gate="cash_diff").count() == 0
+        finally:
+            reader.close()
+
+        outer.commit()
+        reader = SessionLocal()
+        try:
+            diff = reader.query(LiveReconciliationDiff).one()
+            assert diff.diff_type == "cash" and diff.stock_code is None
+            assert Decimal(str(diff.delta)) == Decimal("1000")
+            ev = reader.query(LiveDecisionEvent).filter_by(gate="cash_diff").one()
+            assert ev.message == "嵌套落库测试"
+        finally:
+            reader.close()
+        # 外层不再登记线程会话
+        assert getattr(__import__("core.engine.live_engine", fromlist=["_AMBIENT_WRITE_SESSION"])._AMBIENT_WRITE_SESSION, "session", None) is None
+    finally:
+        outer.close()
+        eng_db.dispose()

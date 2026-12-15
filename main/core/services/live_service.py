@@ -4963,12 +4963,16 @@ def record_reconciliation_diff(
     db: Session, session_id: int, diff_type: str, *,
     portfolio_id: Optional[int] = None, stock_code: Optional[str] = None,
     expected=None, actual=None, detail: Optional[str] = None,
+    commit: bool = True,
 ) -> Optional[dict]:
     """C1 差异台账写入（默认关闭，由 `tq_trade.reconciliation_ledger_enabled` 控制）。
 
     同一 `(session, diff_type, stock_code)` 的 pending 行复用（更新 expected/actual/
     delta/detail），不为每次账户刷新新起一行——差异未处理期间值会来回变，逐次追加会
     把台账刷成噪声。写库失败只告警（差异告警本身已经发出，台账是补强不是主链）。
+
+    ``commit=False``：由调用方持有未提交事务（如快照采集外层 session）时复用该连接，
+    只 flush 不 commit、失败不 rollback 外层事务而向上抛，由调用方 savepoint 兜底。
     """
     try:
         q = db.query(LiveReconciliationDiff).filter(
@@ -5008,10 +5012,15 @@ def record_reconciliation_diff(
             row.detail = (detail or row.detail)
             if portfolio_id is not None:
                 row.portfolio_strategy_id = portfolio_id
-        db.commit()
-        db.refresh(row)
+        if commit:
+            db.commit()
+            db.refresh(row)
+        else:
+            db.flush()
         return serialize_reconciliation_diff(row)
     except Exception:  # noqa: BLE001 — 多为未执行迁移（无表）
+        if not commit:
+            raise
         db.rollback()
         logger.warning("record_reconciliation_diff 写入失败 (session %s, %s)",
                        session_id, diff_type, exc_info=True)

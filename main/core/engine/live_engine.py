@@ -21,6 +21,7 @@ import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_HALF_UP
@@ -180,6 +181,28 @@ from core.engine.live.order_status import (
 from tq_iquant_shared.constants import SignalType, TradeType
 
 logger = logging.getLogger(__name__)
+
+# 2026-12-15：同线程活跃写事务会话（SQLite 单写者）。
+# `_capture_account_snapshot` 的外层 db 事务尚未提交期间，观测类写入
+# （差异台账 live_reconciliation_diffs / risk 事件落 LiveDecisionEvent）若另开
+# SessionLocal 会与自身外层未提交事务抢写锁，白等 busy_timeout(5s) 后报
+# "database is locked" 并丢台账行。登记外层会话后，这些观测写入复用同一连接
+# 并包在 SAVEPOINT 里：随外层 commit 一起落库，失败只回滚 savepoint 不污染外层。
+_AMBIENT_WRITE_SESSION = threading.local()
+
+
+@contextmanager
+def _ambient_write_session(db):
+    prev = getattr(_AMBIENT_WRITE_SESSION, "session", None)
+    _AMBIENT_WRITE_SESSION.session = db
+    try:
+        yield db
+    finally:
+        _AMBIENT_WRITE_SESSION.session = prev
+
+
+def _current_ambient_write_session():
+    return getattr(_AMBIENT_WRITE_SESSION, "session", None)
 
 # 外部预警信号的方向分类：买入类走原开仓闸门（资金/槽位/单仓/敞口/现金），
 # 卖出类跳过仓位与资金检查，但受「无持仓不卖」「T+1 可用不足拒单」约束。
@@ -7412,6 +7435,18 @@ class LiveEngine:
         return True
 
     def _capture_account_snapshot(self, db: Session) -> None:
+        """账户快照采集入口：把外层未提交 db 事务登记为线程活跃写会话。
+
+        采集期间会触发差异台账 / risk 事件等观测写入；它们经
+        `_ambient_write_session` 复用本连接（savepoint），不再另开 SessionLocal
+        与自身未提交事务抢 SQLite 写锁（2026-12-15 修复 database is locked）。
+        """
+        if db is None:
+            return self._capture_account_snapshot_impl(db)
+        with _ambient_write_session(db):
+            return self._capture_account_snapshot_impl(db)
+
+    def _capture_account_snapshot_impl(self, db: Session) -> None:
         """采集真实账户全貌：落快照表 + 缓存真实可用资金 + 导入外部持仓 + 清理。
 
         同时持久化移动止损峰值（highest_price）：写入 = max(上次快照记录,
@@ -14136,6 +14171,22 @@ class LiveEngine:
             return
         if self._db_session_factory is None:
             return
+        ambient = _current_ambient_write_session()
+        if ambient is not None:
+            # 外层快照事务未提交：复用同连接（savepoint），不另开 session 自锁；
+            # commit=False 只 flush，随外层 commit 一起落库。
+            try:
+                from ..services.live_service import record_reconciliation_diff
+                with ambient.begin_nested():
+                    record_reconciliation_diff(
+                        ambient, self.session_id, diff_type,
+                        portfolio_id=portfolio_id, stock_code=stock_code,
+                        expected=expected, actual=actual, detail=detail,
+                        commit=False)
+            except Exception:  # noqa: BLE001
+                logger.warning("差异台账写入失败 type=%s (session %s)",
+                               diff_type, self.session_id, exc_info=True)
+            return
         try:
             from ..services.live_service import record_reconciliation_diff
             db = self._db_session_factory()
@@ -16743,23 +16794,35 @@ class LiveEngine:
             except ValueError:
                 bar_time = None
         rule = payload.get("rule")
+        ev = LiveDecisionEvent(
+            live_session_id=self.session_id,
+            gate=str(gate)[:40],
+            layer="risk",
+            action=str(payload.get("action") or "notice")[:40],
+            portfolio_id=payload.get("portfolio_id"),
+            strategy_id=payload.get("strategy_id"),
+            stock_code=payload.get("stock_code"),
+            bar_time=bar_time,
+            param_name=(str(rule)[:60] if rule else None),
+            message=str(payload.get("message") or "")[:200],
+            requested_qty=payload.get("requested_qty"),
+            final_qty=payload.get("final_qty"),
+        )
+        ambient = _current_ambient_write_session()
+        if ambient is not None:
+            # 外层快照事务未提交：复用同连接（savepoint），不另开 session 自锁。
+            try:
+                with ambient.begin_nested():
+                    ambient.add(ev)
+            except Exception:  # noqa: BLE001
+                logger.warning(
+                    "persist risk decision failed gate=%s (session %s)",
+                    gate, self.session_id, exc_info=True)
+            return
         db = None
         try:
             db = self._db_session_factory()
-            db.add(LiveDecisionEvent(
-                live_session_id=self.session_id,
-                gate=str(gate)[:40],
-                layer="risk",
-                action=str(payload.get("action") or "notice")[:40],
-                portfolio_id=payload.get("portfolio_id"),
-                strategy_id=payload.get("strategy_id"),
-                stock_code=payload.get("stock_code"),
-                bar_time=bar_time,
-                param_name=(str(rule)[:60] if rule else None),
-                message=str(payload.get("message") or "")[:200],
-                requested_qty=payload.get("requested_qty"),
-                final_qty=payload.get("final_qty"),
-            ))
+            db.add(ev)
             db.commit()
         except Exception:  # noqa: BLE001
             if db is not None:
