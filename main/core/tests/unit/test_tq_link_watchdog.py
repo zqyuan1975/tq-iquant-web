@@ -222,6 +222,60 @@ def test_reconnect_link_bumps_generation(monkeypatch):
     assert fake.initialized >= 1
 
 
+def test_invalidate_link_marks_reconnecting_before_close_finishes(monkeypatch):
+    """close() 在通达信重启期间可能阻塞很久：状态必须先置 reconnecting，
+    否则 /health 与前端徽标会继续显示「在线」（2026-12-15 实证约 10 分钟）。"""
+    close_started, release_close = threading.Event(), threading.Event()
+
+    class SlowCloseTQ(FakeTQ):
+        def close(self):
+            close_started.set()
+            release_close.wait(5)
+            super().close()
+
+    fake = SlowCloseTQ()
+    _install(monkeypatch, fake)
+    utils._set_link_state(utils.LINK_CONNECTED, "")
+    result = {}
+    worker = threading.Thread(
+        target=lambda: result.setdefault("closed", utils.invalidate_link("进程重启")))
+    worker.start()
+    assert close_started.wait(2)
+    try:
+        assert utils.link_state()["state"] == utils.LINK_RECONNECTING
+    finally:
+        release_close.set()
+        worker.join(3)
+    assert result.get("closed") is True
+    assert utils._tq is None and fake.closed is True
+
+
+def test_reconnect_link_gate_busy_reports_not_recovered(monkeypatch):
+    """等闸超时未 close 时不得假报已恢复（旧实现继续 probe→skipped→mark_ok）。"""
+    fake = FakeTQ([["600000.SH"]])
+    _install(monkeypatch, fake)
+    started, release = threading.Event(), threading.Event()
+
+    def holder():
+        with get_tdx_lock(timeout=2):
+            started.set()
+            release.wait(3)
+
+    thread = threading.Thread(target=holder)
+    thread.start()
+    assert started.wait(2)
+    try:
+        monkeypatch.setattr(utils, "_INVALIDATE_LOCK_TIMEOUT", 0.05)
+        ok, error = utils.reconnect_link("进程重启")
+    finally:
+        release.set()
+        thread.join(3)
+    assert ok is False and "占用" in error
+    assert utils.link_state()["state"] == utils.LINK_RECONNECTING
+    assert fake.closed is False
+    assert utils._tq is fake and utils._tq_initialized is True
+
+
 def test_ensure_tdx_ready_raises_clear_error(monkeypatch):
     """下单前离线：给明确文案（含原因与处置），而不是裸 -1。"""
     _install(monkeypatch, FakeTQ())

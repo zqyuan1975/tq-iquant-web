@@ -63,7 +63,7 @@ const NAV_GROUPS: NavGroup[] = [
 
 const status = ref<SystemStatus | null>(null)
 const statusFailed = ref(false)
-/** 通达信链路状态（守护线程探活结果；只读接口，30s 轮询与 Core 状态同频） */
+/** 通达信链路状态（守护线程探活结果；只读接口，5s 轮询与 Core 状态同频） */
 const tdx = ref<TdxLinkStatus | null>(null)
 const tdxDetailOpen = ref(false)
 /** 小屏（≤1100px）侧栏抽屉开关；宽屏下该状态不影响布局 */
@@ -160,7 +160,9 @@ watch(
 
 onMounted(() => {
   refreshStatus()
-  statusTimer = window.setInterval(refreshStatus, 30000)
+  // 5s 轮询：/api/status 与 /api/system/tdx-status 都是纯内存只读接口；
+  // 原先 30s 会让链路重连成功/断线后左下角徽标慢半拍（2026-12-15）。
+  statusTimer = window.setInterval(refreshStatus, 5000)
   beacon('/api/system/heartbeat')
   heartbeatTimer = window.setInterval(() => beacon('/api/system/heartbeat'), 5000)
   window.addEventListener('pagehide', onPageHide)

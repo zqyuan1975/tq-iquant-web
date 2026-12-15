@@ -378,7 +378,7 @@ def _link_settings() -> dict:
     return _link_settings_cache
 
 
-def invalidate_link(reason: str) -> None:
+def invalidate_link(reason: str) -> bool:
     """就地失效 TQ 单例：置重连中并释放连接，交由 ``get_tq()`` 重新 initialize。
 
     ``_tq.close()`` 会作用在 DLL 句柄上，必须与在途 TQ 调用互斥——否则可能一边
@@ -387,21 +387,33 @@ def invalidate_link(reason: str) -> None:
       线程在调用 DLL）；
     - 闸被长任务占着（等不到）→ 本轮**不动单例**，只标记状态，下一轮再试
       （并发 close 或并发重新 initialize 都会和在途调用抢同一句柄）。
+
+    返回 ``True``=已执行 close（句柄已丢弃）；``False``=等闸超时未重置（调用方
+    不得当作已重连）。
+
+    状态在等闸/close **之前**就置 ``reconnecting``：``close()`` 在通达信重启期间
+    可能阻塞很久（2026-12-15 实证约 10 分钟），若等 close 返回才改状态，/health
+    和左下角徽标会继续显示「在线」而实际所有 TQ 调用都在超时。
     """
     reason = str(reason or "链路探活失败")
+    _set_link_state(LINK_RECONNECTING, reason)
+    closed = False
     if GATE.held_by_current_thread():
         close_tq()
+        closed = True
     else:
         try:
             with get_tdx_lock(timeout=_INVALIDATE_LOCK_TIMEOUT, priority=P0):
                 close_tq()
+                closed = True
         except (TDXLockTimeout, TdxTaskBlocked):
             logger.warning(
                 "通达信通道被占用（等闸 %.0fs 超时），本轮不重置连接，下一轮重试：%s",
                 _INVALIDATE_LOCK_TIMEOUT, reason)
-    _set_link_state(LINK_RECONNECTING, reason)
-    logger.warning("通达信链路失效，已重置 tqcenter 连接（下次调用自动重连）：%s",
-                   reason)
+    if closed:
+        logger.warning("通达信链路失效，已重置 tqcenter 连接（下次调用自动重连）：%s",
+                       reason)
+    return closed
 
 
 def reconnect_link(reason: str = "") -> tuple:
@@ -409,7 +421,12 @@ def reconnect_link(reason: str = "") -> tuple:
 
     返回 ``(ok, error)``；失败时链路状态置 ``offline``（由 watchdog 按退避重试）。
     """
-    invalidate_link(reason or "链路探活失败")
+    if not invalidate_link(reason or "链路探活失败"):
+        # 旧实现在等闸超时后仍继续 get_tq→probe→skipped→mark_link_ok，会假报
+        # 「已恢复」并清掉失败计数；这里直接按未恢复返回，交给下一轮重试。
+        error = "TQ 通道被占用，等待下一轮重试：%s" % (reason or "链路探活失败")
+        _set_link_state(LINK_RECONNECTING, error)
+        return False, error
     try:
         get_tq()
     except TDXConnectionError as e:
