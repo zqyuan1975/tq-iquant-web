@@ -46,6 +46,7 @@ const DEFAULTS: SystemConfig = {
     client_path: '',
     default_engine: 'tdx',
     cancel_unfilled_minutes: 3,
+    tdx_push_mode: 'batch_row',
     pre_open_auction_enabled: true,
     pre_open_auction_end_time: '09:20',
     pre_open_auction_price_bias_pct: null,
@@ -123,6 +124,8 @@ onMounted(async () => {
         default_engine: data.tq_trade?.default_engine ?? DEFAULTS.tq_trade!.default_engine,
         cancel_unfilled_minutes:
           data.tq_trade?.cancel_unfilled_minutes ?? DEFAULTS.tq_trade!.cancel_unfilled_minutes,
+        tdx_push_mode:
+          data.tq_trade?.tdx_push_mode ?? DEFAULTS.tq_trade!.tdx_push_mode,
         pre_open_auction_enabled:
           data.tq_trade?.pre_open_auction_enabled
           ?? DEFAULTS.tq_trade!.pre_open_auction_enabled,
@@ -544,6 +547,20 @@ function testTdx() { return testChannel('tdx_tq') }
                 type="number" min="0" style="max-width:180px"
               />
               <p class="cfg-hint">&gt;0：在途单超时未成交自动撤单并释放同向闸；0=禁用</p>
+            </div>
+            <div class="field">
+              <label>报单推送确认模式</label>
+              <select v-model="config.tq_trade!.tdx_push_mode">
+                <option value="serial">逐笔确认（serial，旧行为）</option>
+                <option value="batch_row">批量推送 · 逐行点发送（batch_row，默认）</option>
+                <option value="batch_auto">批量推送 · 预检通过点全部发送（batch_auto）</option>
+              </select>
+              <p class="cfg-hint">
+                serial：每笔推送后立即 OCR 定位并点该行行尾「发送」后认领；
+                batch_row：同批信号先全部推入「交易信号」窗口，一轮 OCR 批量定位后逐行点各自行尾「发送」（不碰底栏「全部发送」，不连带窗口内残留行）；
+                batch_auto：仅当整窗预检通过（待发送行集合等于本批目标行、已滚到底、可定位底栏「全部发送」）才点一次底栏「全部发送」，任一不满足自动回退 batch_row。
+                修改后需重启实盘会话（新配置在下一次创建调度器时生效）。
+              </p>
             </div>
             <div class="cfg-test">
               <button @click="testTdx" class="btn btn-sm" :disabled="testing !== ''">

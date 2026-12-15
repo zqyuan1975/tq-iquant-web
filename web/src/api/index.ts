@@ -4400,6 +4400,13 @@ export interface ThsUiConfig {
   available?: boolean
 }
 
+/** 通达信报单弹窗确认推送模式（config.tq_trade.tdx_push_mode）：
+ *  serial     = 逐笔推送后立即确认（旧行为）
+ *  batch_row  = 同批全部推入后一次 OCR 批量定位、逐行点行尾「发送」（默认）
+ *  batch_auto = 整窗预检通过才点底栏「全部发送」，否则回退 batch_row
+ */
+export type TdxPushMode = 'serial' | 'batch_row' | 'batch_auto'
+
 export interface TqTradeConfig {
   account: string
   account_type: string
@@ -4407,6 +4414,7 @@ export interface TqTradeConfig {
   client_path: string
   default_engine: string       // tdx|iquant|ths：新建实盘会话未显式选引擎时使用
   cancel_unfilled_minutes: number  // >0：在途单超时未成交自动撤单；0=禁用
+  tdx_push_mode: TdxPushMode       // 通达信报单弹窗确认推送模式（默认 batch_row；改后重启会话生效）
   pre_open_auction_enabled: boolean       // 次日盘前（集合竞价）执行日线信号单，默认 true
   pre_open_auction_end_time: string       // 盘前执行窗口结束时间（默认 09:20，左闭右开）
   pre_open_auction_price_bias_pct: number | null // 让价上限（%）；null=不设上限，取涨跌停内收 1 跳

@@ -59,6 +59,7 @@ const mockConfig = {
     client_path: 'D:\\zd_zyb',
     default_engine: 'tdx',
     cancel_unfilled_minutes: 3,
+    tdx_push_mode: 'batch_row',
   },
 }
 
@@ -144,6 +145,20 @@ describe('SystemConfig.vue', () => {
     // 超时撤单 number 输入回显 3
     const numInput = w.findAll('input').find(i => i.attributes('type') === 'number' && (i.element as HTMLInputElement).value === '3')
     expect(numInput).toBeTruthy()
+    w.unmount()
+  })
+
+  it('渲染报单推送确认模式三选一下拉（serial/batch_row/batch_auto，默认 batch_row）', async () => {
+    const w = mount(SystemConfig)
+    await flushPromises()
+
+    const selects = w.findAll('select')
+    const pushSelect = selects.find(s => s.findAll('option').some(o => o.element.value === 'batch_auto'))
+    expect(pushSelect).toBeTruthy()
+    expect(pushSelect!.findAll('option').map(o => o.element.value))
+      .toEqual(['serial', 'batch_row', 'batch_auto'])
+    expect((pushSelect!.element as HTMLSelectElement).value).toBe('batch_row')
+    expect(w.text()).toContain('报单推送确认模式')
     w.unmount()
   })
 

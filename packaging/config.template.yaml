@@ -254,6 +254,9 @@ tq_trade:
   account: ''
   account_type: stock
   auto_confirm_dialog: true
+  # 通达信报单弹窗确认推送模式：serial（逐笔确认）/ batch_row（批量推送后逐行点发送，默认）/
+  # batch_auto（整窗预检通过点底栏「全部发送」，否则回退 batch_row）；改后重启实盘会话生效。
+  tdx_push_mode: batch_row
   cancel_unfilled_minutes: 3
   # TDX「已点击发送但委托表始终无此单」被判 expired/rejected 后的补报次数上限
   # （默认 1，0=关闭）。判废前已复核委托表（查询成功且无踪迹），故不会与在途单重复。
