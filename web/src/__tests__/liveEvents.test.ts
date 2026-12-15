@@ -141,6 +141,19 @@ describe('formatEvent decision', () => {
     }
   })
 
+  it('2026-12-15 新增 T+1 聚合/可用量退化/周期边界回补 gate 与 risk rule 均有中文标签', () => {
+    expect(GATE_LABEL.limit_not_filled).toBe('限价未成交')
+    expect(GATE_LABEL.t1_insufficient_recovered).toBe('T+1可用恢复')
+    expect(GATE_LABEL.t1_available_fail_open).toBe('T+1可用量放行告警')
+    expect(GATE_LABEL.t1_available_estimated).toBe('T+1可用量估算')
+    expect(GATE_LABEL.period_boundary_abandoned).toBe('周期边界放弃')
+    expect(GATE_LABEL.period_bar_backfill).toBe('周期线原生回补')
+    expect(RISK_RULE_LABEL.t1_available_refresh_failed).toBeTruthy()
+    expect(RISK_RULE_LABEL.t1_available_estimated).toBeTruthy()
+    expect(RISK_RULE_LABEL.period_boundary_missing).toBeTruthy()
+    expect(RISK_RULE_LABEL.period_bar_native_backfill).toBeTruthy()
+  })
+
   it('补齐词汇：主从清仓/现金增强/跟随平仓 gate + formula 层 + error 动作（audit M1）', () => {
     // portfolio.py:246 从策略 OPEN 拦截：主策略本 bar 同步清仓，禁止同 bar 买入
     expect(GATE_LABEL.slave_master_selling).toBe('主策略清仓禁开仓')

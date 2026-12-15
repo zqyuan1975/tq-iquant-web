@@ -164,6 +164,13 @@ export const GATE_LABEL: Record<string, string> = {
   max_holdings: '持仓数达上限',
   // 拆单队列（stop 时子单未清）
   split_children_lost: '拆单队列丢失',
+  // 回测限价成交模型 / 实盘 T+1 聚合与周期边界补偿（2026-12-15）
+  limit_not_filled: '限价未成交',
+  t1_insufficient_recovered: 'T+1可用恢复',
+  t1_available_fail_open: 'T+1可用量放行告警',
+  t1_available_estimated: 'T+1可用量估算',
+  period_boundary_abandoned: '周期边界放弃',
+  period_bar_backfill: '周期线原生回补',
 }
 
 // 闸门层 → 中文
@@ -311,6 +318,11 @@ export const RISK_RULE_LABEL: Record<string, string> = {
   bridge_unreachable: '交易桥不可达',
   execution_stalled: '执行通道停滞',
   stop_inflight_orders: '停止时撤在途单',
+  // 2026-12-15：T+1 可用量退化与周期边界回补/放弃
+  t1_available_refresh_failed: 'T+1可用量刷新失败',
+  t1_available_estimated: 'T+1可用量估算',
+  period_boundary_missing: '周期边界缺失',
+  period_bar_native_backfill: '周期线原生回补',
 }
 
 const fmt = (v: unknown): string => (v === null || v === undefined ? '' : String(v))
