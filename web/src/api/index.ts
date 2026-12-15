@@ -4456,6 +4456,11 @@ export interface SystemConfig {
   }
   ths_ui: ThsUiConfig
   tq_trade: TqTradeConfig
+  // 实盘风控（config.yaml live 段；页面只暴露该键，其余键由后端深合并保留）
+  live: {
+    /** 桥 /positions 刷新失败/缺 available 时单票最大放行股数；<=0=不限 */
+    t1_fail_open_max_qty: number
+  }
   incremental_backtest?: IncrementalBacktestConfig
   // 数据任务（config.yaml 同名字段；页面只暴露这几项，其余键深合并保留）
   corporate_action_sync: {

@@ -297,10 +297,12 @@ class LiveT1Checker(T1Checker):
         self._fail_open_active = False
 
     def set_fail_open_max_qty(self, max_qty: Optional[int]) -> None:
-        """设置 fail-open 单票最大放行量（None/负数=不限，保持旧全量放行）。"""
-        self._fail_open_max_qty = int(max_qty) if max_qty is not None else None
-        if self._fail_open_max_qty is not None and self._fail_open_max_qty <= 0:
-            self._fail_open_max_qty = 0
+        """设置 fail-open 单票最大放行量（None/<=0=不限，保持旧全量放行）。"""
+        if max_qty is None:
+            self._fail_open_max_qty = None
+            return
+        value = int(max_qty)
+        self._fail_open_max_qty = value if value > 0 else None
 
     def mark_fail_open(self, active: bool = True) -> None:
         """记录本 bar 桥 /positions 刷新失败（fail-open 生效）。"""

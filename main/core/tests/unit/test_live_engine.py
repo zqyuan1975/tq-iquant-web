@@ -15733,3 +15733,21 @@ def test_native_backfill_dispatches_period_bar(monkeypatch):
     assert calls[0][1].period == "5m"
     assert calls[0][1].bar_time == bt
     assert stock in calls[0][1].stocks
+
+
+def test_t1_fail_open_cap_config_default_and_zero_means_unlimited():
+    """live.t1_fail_open_max_qty 默认 100000 写入 _defaults；<=0 表示不限（旧语义）。"""
+    from core.config import _defaults
+    from core.engine.execution_engine import LiveT1Checker
+
+    assert _defaults()["live"]["t1_fail_open_max_qty"] == 100000
+    pos = Position("600000.SH")
+    pos.quantity = 200000
+    chk = LiveT1Checker()
+    chk.set_fail_open_max_qty(0)
+    assert chk._fail_open_max_qty is None
+    assert chk.get_available_shares(pos, datetime(2026, 8, 5).date()) == 200000
+    chk.set_fail_open_max_qty(-1)
+    assert chk._fail_open_max_qty is None
+    chk.set_fail_open_max_qty(50000)
+    assert chk.get_available_shares(pos, datetime(2026, 8, 5).date()) == 50000

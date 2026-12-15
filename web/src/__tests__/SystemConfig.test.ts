@@ -61,6 +61,7 @@ const mockConfig = {
     cancel_unfilled_minutes: 3,
     tdx_push_mode: 'batch_row',
   },
+  live: { t1_fail_open_max_qty: 100000 },
 }
 
 // 内嵌数据备份状态（无历史记录时的初始态）
@@ -385,6 +386,22 @@ describe('SystemConfig.vue', () => {
     expect(w.text()).toContain('备份失败')
     expect(w.text()).toContain('磁盘剩余空间不足')
     expect(w.text()).not.toContain('备份完成')
+    w.unmount()
+  })
+  it('渲染实盘风控分组：T+1 fail-open 单票最大放行股数可编辑并随保存提交', async () => {
+    const w = mount(SystemConfig)
+    await flushPromises()
+
+    expect(w.text()).toContain('实盘风控')
+    const input = w.findAll('input').find(i => (i.element as HTMLInputElement).value === '100000')
+    expect(input).toBeTruthy()
+    await input!.setValue('50000')
+
+    await w.findAll('button').find(b => b.text().includes('保存'))!.trigger('click')
+    await flushPromises()
+    expect(updateSystemConfigs).toHaveBeenCalledWith(expect.objectContaining({
+      live: expect.objectContaining({ t1_fail_open_max_qty: 50000 }),
+    }))
     w.unmount()
   })
 })

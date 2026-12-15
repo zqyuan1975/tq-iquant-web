@@ -59,6 +59,7 @@ const DEFAULTS: SystemConfig = {
   corporate_action_sync: { enabled: true, daily_at: '16:30', on_startup: false },
   corporate_action_audit: { enabled: true },
   pool_change_detect: { enabled: false, snapshot_enabled: false, daily_at: '16:30' },
+  live: { t1_fail_open_max_qty: 100000 },
 }
 
 const config = ref<SystemConfig>(JSON.parse(JSON.stringify(DEFAULTS)))
@@ -73,6 +74,7 @@ const GROUPS = [
   { key: 'ths', label: '同花顺通道' },
   { key: 'tq', label: '通达信 TQ 通道' },
   { key: 'preopen', label: '盘前集合竞价' },
+  { key: 'live', label: '实盘风控' },
   { key: 'misc', label: '回测与数据' },
   { key: 'tasks', label: '数据任务' },
   { key: 'backup', label: '数据备份' },
@@ -162,6 +164,11 @@ onMounted(async () => {
         daily_at:
           data.pool_change_detect?.daily_at
           ?? DEFAULTS.pool_change_detect!.daily_at,
+      },
+      live: {
+        t1_fail_open_max_qty:
+          data.live?.t1_fail_open_max_qty
+          ?? DEFAULTS.live.t1_fail_open_max_qty,
       },
     }
   } catch (e) {
@@ -569,6 +576,28 @@ function testTdx() { return testChannel('tdx_tq') }
               <span v-if="testResults.tdx_tq" :style="{ color: testResults.tdx_tq.ok ? 'var(--green)' : 'var(--red)', fontSize: '13px' }">
                 {{ testResults.tdx_tq.text }}
               </span>
+            </div>
+          </section>
+
+          <section v-show="activeGroup === 'live'">
+            <h3 class="cfg-h">T+1 可用量兜底（fail-open 限幅）</h3>
+            <p class="cfg-desc">
+              实盘 SELL 以桥 /positions 的可用量（m_nCanUseVolume）为上限。桥刷新失败或
+              某票缺可用量字段时无法确定 T+1 可卖，进入「校验式放行」
+              （gate=t1_available_fail_open，券商端 T+1 兜底），但单票最多只放行下方股数，
+              避免可用表失效时多策略无限放行；桥行带 volume/yesterday_volume 时优先按
+              min(volume, yesterday_volume) 保守估算（等价「持仓 − 当日买入」）。
+            </p>
+            <div class="field">
+              <label>单票 fail-open 最大放行股数</label>
+              <input
+                v-model.number="config.live.t1_fail_open_max_qty"
+                type="number" min="0" step="100" style="max-width:180px"
+              />
+              <p class="cfg-hint">
+                默认 100000 股/票；填 0（或负数）= 不限，保持旧的全量放行行为。
+                在实盘会话创建/重启时读取（已运行会话需停止后重新启动，或重启后端生效）。
+              </p>
             </div>
           </section>
 

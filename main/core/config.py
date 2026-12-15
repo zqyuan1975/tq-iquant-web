@@ -449,6 +449,12 @@ def _defaults() -> dict:
             # 成交价偏离监控：桥通道回填成交价相对审批价的绝对偏离超过该百分比（%）
             # 记 risk 事件（gate/rule=fill_price_deviation）；<=0 关闭监控。
             "fill_price_deviation_pct": 1.0,
+            # T+1 可用量 fail-open 单票最大放行股数（2026-12-15）：桥 /positions
+            # 刷新失败或某票缺 available 时无法确定可卖量，按「校验式放行」
+            # （券商端 T+1 兜底）但单票最多放行该股数，避免可用表失效时多策略无限
+            # 放行；<=0 表示不限（保持旧全量放行）。在 LiveEngine 创建时读取
+            # （新建/重启实盘会话生效）。
+            "t1_fail_open_max_qty": 100000,
             # 行情轮询窗口（Asia/Shanghai，左闭右开）：窗口外（交易日 15:05 之后 /
             # 次日 09:15 之前 / 非交易日）完全停 BarPoller 行情拉取，消除收盘后对
             # 掘金桥 /quote 与通达信 TQ 的无谓持续压力；账户快照/成交回填/收盘清扫
