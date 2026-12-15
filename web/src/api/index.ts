@@ -797,6 +797,17 @@ export interface ExecutionAuditResult {
   no_market_data_defer: number
   volume_cap_defer: number
   limit_not_filled: number
+  limit_fill_enabled?: boolean
+  limit_fill_attempts?: number | null
+  limit_fill_unfilled_rate?: number | null
+  limit_fill_caliber_note?: string | null
+  slippage_samples?: number
+  slippage_avg_bps?: number | null
+  slippage_median_bps?: number | null
+  slippage_p95_bps?: number | null
+  slippage_buy_avg_bps?: number | null
+  slippage_sell_avg_bps?: number | null
+  slippage_caliber_note?: string | null
   volume_cap_shrink: number
   volume_reduction_ratio: number | null
   partial_fill_carry: number

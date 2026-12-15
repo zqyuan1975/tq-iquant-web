@@ -282,15 +282,50 @@ class LiveT1Checker(T1Checker):
 
     def __init__(self):
         self._available_map = {}
+        # fail-open 保护（2026-12-15）：桥 /positions 刷新失败或该票未返回时，
+        # 不再无上限全量放行——按单票单次最大可卖量封顶（None=不限，保持旧语义）。
+        self._fail_open_max_qty = None
+        # 由桥行 volume/yesterday_volume 保守估算的 code（缺 available 时退化口径）。
+        self._estimated_codes = set()
+        # 当前处于 fail-open 状态（bridge 刷新失败）的会话内标记（供日志/事件）。
+        self._fail_open_active = False
 
-    def set_available_map(self, available_map: dict) -> None:
-        self._available_map = available_map or {}
+    def set_available_map(self, available_map: dict, *,
+                          estimated_codes=None) -> None:
+        self._available_map = dict(available_map or {})
+        self._estimated_codes = set(estimated_codes or ())
+        self._fail_open_active = False
+
+    def set_fail_open_max_qty(self, max_qty: Optional[int]) -> None:
+        """设置 fail-open 单票最大放行量（None/负数=不限，保持旧全量放行）。"""
+        self._fail_open_max_qty = int(max_qty) if max_qty is not None else None
+        if self._fail_open_max_qty is not None and self._fail_open_max_qty <= 0:
+            self._fail_open_max_qty = 0
+
+    def mark_fail_open(self, active: bool = True) -> None:
+        """记录本 bar 桥 /positions 刷新失败（fail-open 生效）。"""
+        self._fail_open_active = bool(active)
+
+    def estimated_codes(self) -> set:
+        """缺 available 由 volume/yesterday_volume 估算的 code 集合（观测用）。"""
+        return set(self._estimated_codes)
+
+    def snapshot_map(self) -> dict:
+        """当前可用量表副本（状态恢复判定用，不暴露内部引用）。"""
+        return dict(self._available_map)
 
     def get_available_shares(self, position: Position, query_date: date) -> int:
         avail = self._available_map.get(position.stock_code)
         if avail is None:
+            cap = self._fail_open_max_qty
+            if cap is not None:
+                return min(position.quantity, cap)
             return position.quantity
         return min(position.quantity, avail)
+
+    def peek_available(self, stock_code: str) -> Optional[int]:
+        """取某票当前可用量（不在表 → None，表示 fail-open 路径）。"""
+        return self._available_map.get(stock_code)
 
     def consume_available(self, stock_code: str, quantity: int) -> None:
         """F6：SELL 下单成功后从 bar 可用量扣减（同 bar 后续 SELL 见递减后的值）。
@@ -298,10 +333,13 @@ class LiveT1Checker(T1Checker):
         每 bar _refresh_available_map 重设快照（一次 /positions），本 bar 内按成交顺序
         递减——A 卖 600 + B 卖 400、available 800 → B 只见 200，避免同 bar 多策略超卖
         （券商拒掉超出的部分）。只在下单成功（桥受理）后调用，拒单/失败不扣。
+        fail-open 路径（表内无该票）同样按失败上限递减，避免多策略把它绕过。
         """
         avail = self._available_map.get(stock_code)
         if avail is None:
-            return
+            if self._fail_open_max_qty is None:
+                return
+            avail = self._fail_open_max_qty
         self._available_map[stock_code] = max(0, avail - quantity)
 
 

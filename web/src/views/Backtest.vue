@@ -8727,12 +8727,14 @@ watch(theme, () => {
       </p>
       <p v-else-if="slippageComparable === true" class="ca-note" style="color:var(--ink-soft)">实现滑点使用同源的滑点前开盘价，可与配置滑点比较。</p>
       <div class="table-wrap">
-        <table><thead><tr><th>成交笔数</th><th>延期事件 / 延期率</th><th>涨跌停延期</th><th>无行情延期</th><th>成交量延期</th><th>限价未成交</th><th>成交量缩量 / 缩量率</th><th>金额上限命中订单 / 唯一买单率</th><th>预算守卫命中订单 / 唯一买单率</th><th>在途过期</th></tr></thead>
+        <table><thead><tr><th>成交笔数</th><th>延期事件 / 延期率</th><th>涨跌停延期</th><th>无行情延期</th><th>成交量延期</th><th>限价未成交</th><th>限价未成交率 / 模型</th><th>平均 / 中位 / P95 滑点(bps)</th><th>成交量缩量 / 缩量率</th><th>金额上限命中订单 / 唯一买单率</th><th>预算守卫命中订单 / 唯一买单率</th><th>在途过期</th></tr></thead>
           <tbody><tr>
             <td>{{ executionAudit.fills }}</td>
             <td>{{ executionAudit.defer_events }} / {{ executionAudit.defer_rate == null ? '—' : pct(executionAudit.defer_rate) }}</td>
             <td>{{ executionAudit.price_limit_defer }}<span v-if="executionAudit.price_limit_allow" class="text-orange">（放行 {{ executionAudit.price_limit_allow }}）</span></td><td :class="executionAudit.no_market_data_defer ? 'text-orange' : ''">{{ executionAudit.no_market_data_defer }}</td>
             <td>{{ executionAudit.volume_cap_defer }}</td><td>{{ executionAudit.limit_not_filled }}</td>
+            <td>{{ executionAudit.limit_fill_unfilled_rate == null ? '—' : pct(executionAudit.limit_fill_unfilled_rate) }} / {{ executionAudit.limit_fill_enabled ? '开启' : '关闭' }}</td>
+            <td>{{ executionAudit.slippage_avg_bps == null ? '—' : executionAudit.slippage_avg_bps.toFixed(2) }} / {{ executionAudit.slippage_median_bps == null ? '—' : executionAudit.slippage_median_bps.toFixed(2) }} / {{ executionAudit.slippage_p95_bps == null ? '—' : executionAudit.slippage_p95_bps.toFixed(2) }}</td>
             <td :class="executionAudit.volume_cap_shrink ? 'text-orange' : ''">{{ executionAudit.volume_cap_shrink }} / {{ executionAudit.volume_reduction_ratio == null ? '—' : pct(executionAudit.volume_reduction_ratio) }}</td>
             <td :class="executionAudit.amount_cap_hits ? 'text-orange' : ''">{{ executionAudit.amount_cap_hits }} / {{ executionAudit.amount_cap_hit_rate == null ? '—' : pct(executionAudit.amount_cap_hit_rate) }}</td>
             <td :class="executionAudit.single_open_budget_hits ? 'text-orange' : ''">{{ executionAudit.single_open_budget_hits ?? 0 }} / {{ executionAudit.single_open_budget_hit_rate == null ? '—' : pct(executionAudit.single_open_budget_hit_rate) }}</td>

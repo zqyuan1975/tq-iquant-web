@@ -1434,6 +1434,15 @@ class LiveEngine:
         # 实盘执行引擎：复用回测 ExecutionEngine，注入桥 dispatcher + 实盘 T+1 检查
         # F5：t1_checker 持每 bar 刷新的桥可用表（SELL 减仓上限用 m_nCanUseVolume）
         self._t1_checker = LiveT1Checker()
+        # fail-open 单票最大放行量（2026-12-15）：桥 /positions 刷新失败/无该票时
+        # 限制单票最多可卖股数，避免可用表失效时多策略无限放行。配置
+        # live.t1_fail_open_max_qty（默认 100000 股；<=0 表示不限，保持旧全量放行）。
+        try:
+            _t1_cap = ((load_config() or {}).get("live") or {}).get(
+                "t1_fail_open_max_qty", 100000)
+            self._t1_checker.set_fail_open_max_qty(_t1_cap)
+        except Exception:  # noqa: BLE001
+            self._t1_checker.set_fail_open_max_qty(100000)
         self._engine = ExecutionEngine(dispatcher, self._t1_checker, recorder=self._recorder)
         # 执行契约文件交接层（file_handoff_enabled 门控，通道无关）：signal/decision/
         # risk 事件同步落 {work_dir}/{session_id}/ 下 signals/risk.jsonl，供外部
@@ -15816,6 +15825,7 @@ class LiveEngine:
         # 避免 A 卖 600+B 卖 400 超券商 available；扣过量钳到 0，券商端仍兜底）。
         if order.trade_type == TradeType.SELL:
             self._t1_checker.consume_available(order.stock_code, order.quantity)
+            self._recover_t1_blocks(order.stock_code, trigger="sell_submitted")
         db.commit()
         # 在途集合只存已加载的 detached 对象（commit 已把它置为 expired；session
         # 在本批结束即 close，不摘出会变成 detached+expired → 下一根 bar 读
@@ -15883,13 +15893,20 @@ class LiveEngine:
                 )
                 # P1（2026-11-09）：审批拦截必须留决策事件——否则工作台只看到信号、
                 # 看不到「为什么没执行」（资金不足 / T+1 可卖量不足 / 仓位上限）。
+                if order.trade_type == TradeType.SELL:
+                    _block_msg = (
+                        "T+1 可卖不足审批未通过（cap_quantity=None），本单不下单；"
+                        "目标 %s 股" % order.quantity)
+                else:
+                    _block_msg = (
+                        "资金/仓位审批未通过（cap_quantity=None），本单不下单；"
+                        "目标 %s 股%s"
+                        % (order.quantity,
+                           ("，可用现金上限 %s" % cash_cap)
+                           if cash_cap is not None else ""))
                 self._rec_live(
                     "approval", "block", portfolio, order,
-                    message=("资金/T+1/仓位审批未通过（cap_quantity=None），本单不下单；"
-                             "目标 %s 股%s"
-                             % (order.quantity,
-                                ("，可用现金上限 %s" % cash_cap)
-                                if cash_cap is not None else "")),
+                    message=_block_msg,
                 )
                 order._submit_reason = "资金/T+1/仓位审批未通过"
                 # 未发出、无重复成交风险；资金/可卖量/仓位任一放开后可安全重排
@@ -17370,19 +17387,133 @@ class LiveEngine:
             param_value=param_value,
         )
 
+    def _t1_state_map(self) -> dict:
+        """T+1 拦截事件聚合状态：key=(session, 组合, 策略, 代码, 日期) → 计数。"""
+        state = getattr(self, "_t1_block_state", None)
+        if state is None:
+            state = {}
+            self._t1_block_state = state
+        return state
+
+    @staticmethod
+    def _t1_block_key(ev):
+        """判定事件是否属「T+1 当日可卖不足拦截」并返回聚合键（否则 None）。
+
+        cap_quantity 的 ``t1_insufficient`` 与审批失败兜底的 ``approval/block``
+        （message 含 T+1）是同一原因的两条观测事件，按同一键聚合；其他闸门
+        （资金不足/仓位上限/涨跌停等）不参与，行为完全不变。
+        """
+        gate = getattr(ev, "gate", None)
+        action = getattr(ev, "action", None)
+        bt = getattr(ev, "bar_time", None)
+        if bt is None:
+            return None
+        is_t1 = False
+        if gate == "t1_insufficient" and action == "block":
+            is_t1 = True
+        elif gate == "approval" and action == "block":
+            msg = getattr(ev, "message", "") or ""
+            is_t1 = "T+1 可卖不足" in msg
+        if not is_t1:
+            return None
+        return (
+            getattr(ev, "portfolio_id", None),
+            getattr(ev, "strategy_id", None),
+            getattr(ev, "stock_code", None),
+            bt.date(),
+        )
+
+    def _prune_t1_states(self, today: date) -> None:
+        state = getattr(self, "_t1_block_state", None)
+        if not state:
+            return
+        cutoff = today - timedelta(days=5)
+        for key in [k for k in state if k[-1] < cutoff]:
+            state.pop(key, None)
+
+    def _recover_t1_blocks(
+        self, stock_code: Optional[str] = None, *, available=None,
+        trigger: str = "",
+    ) -> None:
+        """T+1 拦截状态解除：把聚合计数转成一条状态变化事件（排队待落库+SSE）。"""
+        state = getattr(self, "_t1_block_state", None)
+        if not state:
+            return
+        pending = getattr(self, "_pending_t1_recoveries", None)
+        if pending is None:
+            pending = []
+            self._pending_t1_recoveries = pending
+        for key in list(state):
+            pid, sid, code, day = key
+            if stock_code is not None and code != stock_code:
+                continue
+            rec = state.pop(key)
+            count = int(rec.get("count", 1) or 1)
+            first_bt = rec.get("first_bar_time")
+            last_bt = rec.get("last_bar_time")
+            avail_txt = ("当前桥可用 %s 股" % available) if available is not None else "状态已变化"
+            msg = (
+                "T+1 可卖不足状态解除（%s）：当日累计拦截 %d 次，首次 %s，末次 %s；%s"
+                % (trigger or "state_changed", count,
+                   first_bt.strftime("%H:%M") if isinstance(first_bt, datetime) else first_bt,
+                   last_bt.strftime("%H:%M") if isinstance(last_bt, datetime) else last_bt,
+                   avail_txt)
+            )
+            pending.append({
+                "gate": "t1_insufficient_recovered",
+                "layer": "t1",
+                "action": "notice",
+                "portfolio_id": rec.get("portfolio_id"),
+                "strategy_id": rec.get("strategy_id"),
+                "stock_code": code,
+                "bar_time": last_bt,
+                "param_name": "suppressed_count",
+                "param_value": float(count),
+                "actual_value": (float(available) if available is not None else None),
+                "requested_qty": rec.get("requested_qty"),
+                "final_qty": None,
+                "message": msg,
+            })
+
     def _drain_decisions(self, db, portfolio: Portfolio) -> None:
         """把本 bar 缓冲的决策闸门事件落 LiveDecisionEvent + 推 SSE，一次 commit。
 
         同一 (bar_time, 组合, 策略, 票, 闸门, 动作, 参数) 只保留首条——daily_closer
         用同一份日线快照依次驱动 1d/1w/1mon，风控会在每个周期重跑一遍，事件级去重
         避免同一决策被落库/推送三轮（去重只作用于观测链路，不影响交易本身）。
+
+        T+1 当日可卖不足拦截聚合（2026-12-15）：同一 (组合, 策略, 票, 日期) 的
+        t1_insufficient / approval(T+1) 拦截首次落库+推 SSE，后续同状态只累加
+        计数不再刷事件；可卖量恢复/卖出提交后由 ``_recover_t1_blocks`` 发一条
+        解除事件（t1_insufficient_recovered）带累计拦截次数。不影响任何交易判定。
         失败不影响交易主链路（仅观测）：回滚本批事件行、记异常，不抛出。
         """
         events = self._recorder.drain()
-        if not events:
+        recoveries = list(getattr(self, "_pending_t1_recoveries", None) or [])
+        if recoveries:
+            self._pending_t1_recoveries = []
+        if not events and not recoveries:
             return
         try:
             for ev in events:
+                t1_key = self._t1_block_key(ev)
+                if t1_key is not None:
+                    state = self._t1_state_map()
+                    rec = state.get(t1_key)
+                    if rec is not None:
+                        rec["count"] = int(rec.get("count", 0)) + 1
+                        rec["last_bar_time"] = ev.bar_time
+                        continue
+                    state[t1_key] = {
+                        "count": 1,
+                        "first_bar_time": ev.bar_time,
+                        "last_bar_time": ev.bar_time,
+                        "portfolio_id": ev.portfolio_id,
+                        "strategy_id": ev.strategy_id,
+                        "stock_code": ev.stock_code,
+                        "requested_qty": ev.requested_qty,
+                    }
+                    self._prune_t1_states(ev.bar_time.date())
                 key = None
                 if ev.bar_time is not None:
                     key = (
@@ -17421,6 +17552,39 @@ class LiveEngine:
                     "final_qty": ev.final_qty,
                     "message": ev.message,
                     "bar_time": ev.bar_time.isoformat() if ev.bar_time else None,
+                })
+            for rec_ev in recoveries:
+                db.add(LiveDecisionEvent(
+                    live_session_id=self.session_id,
+                    gate=rec_ev["gate"],
+                    layer=rec_ev["layer"],
+                    action=rec_ev["action"],
+                    portfolio_id=rec_ev.get("portfolio_id"),
+                    strategy_id=rec_ev.get("strategy_id"),
+                    stock_code=rec_ev.get("stock_code"),
+                    bar_time=rec_ev.get("bar_time"),
+                    param_name=rec_ev.get("param_name"),
+                    param_value=rec_ev.get("param_value"),
+                    actual_value=rec_ev.get("actual_value"),
+                    requested_qty=rec_ev.get("requested_qty"),
+                    final_qty=rec_ev.get("final_qty"),
+                    message=(rec_ev.get("message") or "")[:200],
+                ))
+                bt = rec_ev.get("bar_time")
+                self._emit("decision", {
+                    "portfolio_id": rec_ev.get("portfolio_id"),
+                    "strategy_id": rec_ev.get("strategy_id"),
+                    "stock_code": rec_ev.get("stock_code"),
+                    "gate": rec_ev["gate"],
+                    "layer": rec_ev["layer"],
+                    "action": rec_ev["action"],
+                    "param_name": rec_ev.get("param_name"),
+                    "param_value": rec_ev.get("param_value"),
+                    "actual_value": rec_ev.get("actual_value"),
+                    "requested_qty": rec_ev.get("requested_qty"),
+                    "final_qty": rec_ev.get("final_qty"),
+                    "message": rec_ev.get("message"),
+                    "bar_time": bt.isoformat() if isinstance(bt, datetime) else bt,
                 })
             db.commit()
         except Exception:  # noqa: BLE001
@@ -17732,15 +17896,39 @@ class LiveEngine:
         if not self._pending_boundaries:
             return
         for bt in list(self._pending_boundaries):
-            if (bt.date() != now_bar_time.date()
-                    or now_bar_time - bt > self._PENDING_BOUNDARY_TTL):
-                logger.warning(
-                    "周期边界补偿放弃：boundary=%s periods=%s（跨日或超窗 %d 分钟）",
-                    bt, sorted(self._pending_boundaries[bt]),
-                    int(self._PENDING_BOUNDARY_TTL.total_seconds() // 60),
-                )
-                # F3：放弃的周期边界即当日永久缺失的分钟，进入日终缺失段清单。
-                self._record_missing_minutes([bt])
+            cross_day = bt.date() != now_bar_time.date()
+            if cross_day or now_bar_time - bt > self._PENDING_BOUNDARY_TTL:
+                periods = sorted(self._pending_boundaries[bt])
+                backfill_status: Dict[str, str] = {}
+                # 超窗放弃前最后兜底：尝试从已下载的原生分钟数据回补该周期 bar
+                # （跨日不补——旧交易日 bar 不再触发交易，保留放弃策略）。
+                if not cross_day:
+                    for period in list(periods):
+                        try:
+                            st = self.market_data.backfill_period_bar_from_native(
+                                period, bt)
+                        except Exception:  # noqa: BLE001
+                            logger.exception(
+                                "native backfill %s boundary %s error", period, bt)
+                            st = "error"
+                        backfill_status[period] = st
+                        if st == "dispatched":
+                            self._pending_boundaries[bt].discard(period)
+                    periods = sorted(self._pending_boundaries.get(bt) or ())
+                if periods:
+                    reason = (
+                        "跨日" if cross_day
+                        else "超窗 %d 分钟"
+                             % int(self._PENDING_BOUNDARY_TTL.total_seconds() // 60)
+                    )
+                    logger.warning(
+                        "周期边界补偿放弃：boundary=%s periods=%s（%s，原生回补未命中）",
+                        bt, periods, reason,
+                    )
+                    # F3：放弃的周期边界即当日永久缺失的分钟，进入日终缺失段清单。
+                    self._record_missing_minutes([bt])
+                    self._report_boundary_abandoned(
+                        bt, periods, cross_day, backfill_status)
                 self._pending_boundaries.pop(bt, None)
                 continue
             for period in list(self._pending_boundaries[bt]):
@@ -17755,6 +17943,44 @@ class LiveEngine:
                     self._pending_boundaries[bt].discard(period)
             if not self._pending_boundaries.get(bt):
                 self._pending_boundaries.pop(bt, None)
+
+    def _report_boundary_abandoned(
+        self, boundary_time: datetime, periods: List[str], cross_day: bool,
+        backfill_status: Optional[dict] = None,
+    ) -> None:
+        """周期边界缺失明确告警（risk 事件 + 落库，gate=period_boundary_abandoned）。"""
+        reason = (
+            "跨日" if cross_day
+            else "超过 %d 分钟补偿窗口"
+                 % int(self._PENDING_BOUNDARY_TTL.total_seconds() // 60)
+        )
+        detail = ""
+        if backfill_status:
+            detail = "；原生分钟回补结果：" + ",".join(
+                "%s=%s" % (k, v) for k, v in sorted(backfill_status.items()))
+        msg = (
+            "周期边界缺失告警：boundary=%s periods=%s 已放弃（%s）%s；"
+            "对应周期 bar 当日永久缺失，已登记日终缺失分钟段"
+            % (boundary_time.strftime("%Y-%m-%d %H:%M"),
+               ",".join(periods), reason, detail)
+        )
+        logger.warning("[period-boundary-abandoned] %s", msg)
+        payload = {
+            "rule": "period_boundary_missing",
+            "gate": "period_boundary_abandoned",
+            "level": "warning",
+            "action": "notice",
+            "periods": list(periods),
+            "boundary_time": boundary_time.strftime("%Y-%m-%d %H:%M:%S"),
+            "bar_time": boundary_time.strftime("%Y-%m-%d %H:%M:%S"),
+            "cross_day": bool(cross_day),
+            "backfill_status": dict(backfill_status or {}),
+            "message": msg,
+        }
+        try:
+            self._emit_risk_safe(payload, persist=True)
+        except Exception:  # noqa: BLE001
+            logger.warning("emit period_boundary_abandoned risk failed", exc_info=True)
 
     # ---------------- F3：日终缺失分钟段清单 ----------------
     def _record_missing_minutes(self, missing) -> None:
@@ -17963,8 +18189,38 @@ class LiveEngine:
 
     # ---------------- F5：桥可用持仓（SELL 减仓上限）----------------
     def _refresh_available_map(self) -> None:
-        """F5：拉桥 /positions 聚合 m_nCanUseVolume（薄委托 → MarketDataService）。"""
-        self.market_data.refresh_available_map()
+        """F5：拉桥 /positions 聚合 m_nCanUseVolume（薄委托 → MarketDataService）。
+
+        失败（返回 False）→ 标记 T+1 检查器 fail-open（单票放行上限保护）；
+        成功后检查已聚合的 T+1 拦截状态：桥可用量恢复 > 0 的票发解除事件。
+        """
+        ok = self.market_data.refresh_available_map()
+        checker = getattr(self, "_t1_checker", None)
+        if checker is None:
+            return
+        if hasattr(checker, "mark_fail_open"):
+            checker.mark_fail_open(not ok)
+        if ok:
+            self._recover_available_blocks()
+
+    def _recover_available_blocks(self) -> None:
+        """桥可用量表刷新成功后，解除「可用 > 0」的 T+1 拦截聚合状态。"""
+        state = getattr(self, "_t1_block_state", None)
+        if not state:
+            return
+        checker = getattr(self, "_t1_checker", None)
+        peek = getattr(checker, "peek_available", None) if checker is not None else None
+        if peek is None:
+            return
+        codes = {key[2] for key in state}
+        for code in codes:
+            try:
+                avail = peek(code)
+            except Exception:  # noqa: BLE001
+                continue
+            if avail is not None and avail > 0:
+                self._recover_t1_blocks(code, available=avail,
+                                        trigger="available_refresh")
 
     # ---------------- 公式信号注入（0010 + C4 #28 三维去重）----------------
     def _fill_signal_cache(

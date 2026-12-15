@@ -15543,3 +15543,193 @@ def test_batch_confirm_watch_times_out_without_result():
     eng._consume_tdx_batch_confirm_results()
     assert eng._batch_confirm_watch == {}
     assert calls == []
+
+
+# ---------------- 2026-12-15 五项口径/健壮性修复 ----------------
+def test_t1_block_event_aggregated_and_recovered_on_available_restore():
+    """同会话同日同票 T+1 拦截只落一条事件，可用恢复后发解除事件并带累计次数。"""
+    factory, _ = _db_factory()
+    port, ctx = _portfolio_single(strategy_id=1, period="1m")
+    ctx.formula_signals = [
+        {"signal_name": "close_sig", "signal_type": SignalType.CLOSE, "trigger_value": -1},
+    ]
+    stock = "600000.SH"
+    pos = Position(stock)
+    pos.buy(1000, Decimal("9.0"), datetime(2026, 8, 4, 9, 30))
+    ctx.positions[stock] = pos
+    avail_box = {"v": 0}
+
+    def respond(request):
+        path = request.url.path
+        if path == "/positions":
+            return httpx.Response(200, json={"ok": True, "data": [{
+                "instrument": "600000", "exchange": "SH",
+                "available": avail_box["v"], "volume": 1000,
+                "yesterday_volume": 1000, "on_road_volume": 0,
+            }]})
+        if path == "/order":
+            return httpx.Response(200, json={"ok": True})
+        if path == "/ping":
+            return httpx.Response(200, json={"ok": True})
+        if path == "/quote":
+            return httpx.Response(200, json={"ok": True, "data": {}})
+        return httpx.Response(404, json={"ok": False, "error": "unknown"})
+
+    rec = _Recorder(respond=respond)
+    disp, _ = _make_dispatcher(rec)
+    from core.engine.bar_poller import BarPoller
+    poller = BarPoller(disp, [stock], period="1m", count=10)
+    engine = LiveEngine(session_id=1, portfolios=[port], dispatcher=disp,
+                        bar_poller=poller, db_session_factory=factory)
+    for minute in (0, 1):
+        bt = datetime(2026, 8, 5, 10, minute)
+        engine.signal_cache = {(1, stock, bt): [{"name": "close_sig", "value": -1}]}
+        engine._handle_bar(port, _bar(stock, "9.0", bt))
+    db = factory()
+    evs = db.query(LiveDecisionEvent).all()
+    db.close()
+    assert sum(1 for e in evs if e.gate == "t1_insufficient") == 1
+    assert sum(1 for e in evs if e.gate == "approval") == 0
+    assert not any(r.url.path == "/order" for r in rec.requests)
+
+    avail_box["v"] = 200
+    bt3 = datetime(2026, 8, 5, 10, 2)
+    engine.signal_cache = {(1, stock, bt3): [{"name": "close_sig", "value": -1}]}
+    engine._handle_bar(port, _bar(stock, "9.0", bt3))
+    db = factory()
+    evs = db.query(LiveDecisionEvent).all()
+    orders = db.query(LiveOrder).all()
+    db.close()
+    assert len(orders) == 1 and orders[0].quantity == 200
+    rec_evs = [e for e in evs if e.gate == "t1_insufficient_recovered"]
+    assert len(rec_evs) == 1
+    assert "累计拦截 4 次" in (rec_evs[0].message or "")
+
+
+def test_t1_fail_open_retries_alerts_caps_and_estimates():
+    """/positions 失败：重试 1 次 + 告警落库 + 单票上限；available 缺失按昨仓估算。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio_single(strategy_id=1, period="1m")
+    stock = "600000.SH"
+    rec = _Recorder(fail_paths={"/positions"})
+    disp, _ = _make_dispatcher(rec)
+    from core.engine.bar_poller import BarPoller
+    poller = BarPoller(disp, [stock], period="1m", count=10)
+    engine = LiveEngine(session_id=1, portfolios=[port], dispatcher=disp,
+                        bar_poller=poller, db_session_factory=factory)
+    ok = engine.market_data.refresh_available_map()
+    assert ok is False
+    assert len([r for r in rec.requests if r.url.path == "/positions"]) == 2
+    checker = engine._t1_checker
+    assert checker._fail_open_max_qty == 100000
+    big = Position(stock)
+    big.quantity = 200000
+    assert checker.get_available_shares(
+        big, datetime(2026, 8, 5).date()) == 100000
+    assert engine.market_data.refresh_available_map() is False
+    db = factory()
+    evs = db.query(LiveDecisionEvent).filter_by(gate="t1_available_fail_open").all()
+    db.close()
+    assert len(evs) == 1
+
+    def respond(request):
+        if request.url.path == "/positions":
+            return httpx.Response(200, json={"ok": True, "data": [{
+                "instrument": "600000", "exchange": "SH",
+                "volume": 1000, "yesterday_volume": 300,
+            }]})
+        return httpx.Response(404, json={"ok": False})
+
+    rec2 = _Recorder(respond=respond)
+    disp2, _ = _make_dispatcher(rec2)
+    port2, _ = _portfolio_single(strategy_id=1, period="1m")
+    engine2 = LiveEngine(
+        session_id=2, portfolios=[port2], dispatcher=disp2,
+        bar_poller=BarPoller(disp2, [stock], period="1m", count=10),
+        db_session_factory=factory)
+    assert engine2.market_data.refresh_available_map() is True
+    assert engine2._t1_checker.peek_available(stock) == 300
+    assert stock in engine2._t1_checker.estimated_codes()
+
+
+def test_pending_boundary_abandon_emits_persisted_alert(monkeypatch):
+    """超窗放弃周期边界 → 明确 risk 事件并落库（含回补结果）。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio_single(strategy_id=1, period="5m")
+    stock = "600000.SH"
+    rec = _Recorder()
+    disp, _ = _make_dispatcher(rec)
+    from core.engine.bar_poller import BarPoller
+    poller = BarPoller(disp, [stock], period="5m", count=10)
+    engine = LiveEngine(session_id=1, portfolios=[port], dispatcher=disp,
+                        bar_poller=poller, db_session_factory=factory)
+    bt = datetime(2026, 8, 5, 10, 0)
+    engine._pending_boundaries[bt] = {"5m"}
+    monkeypatch.setattr(
+        engine.market_data, "backfill_period_bar_from_native",
+        lambda period, boundary: "empty")
+    engine._retry_pending_boundaries(datetime(2026, 8, 5, 10, 20))
+    db = factory()
+    evs = db.query(LiveDecisionEvent).filter_by(
+        gate="period_boundary_abandoned").all()
+    db.close()
+    assert len(evs) == 1
+    assert "5m" in (evs[0].message or "")
+    assert engine._pending_boundaries == {}
+
+
+def test_pending_boundary_backfill_success_clears_without_alert(monkeypatch):
+    """超窗前原生分钟回补成功 → 派发成功并清 pending，不发放弃告警。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio_single(strategy_id=1, period="5m")
+    stock = "600000.SH"
+    rec = _Recorder()
+    disp, _ = _make_dispatcher(rec)
+    from core.engine.bar_poller import BarPoller
+    poller = BarPoller(disp, [stock], period="5m", count=10)
+    engine = LiveEngine(session_id=1, portfolios=[port], dispatcher=disp,
+                        bar_poller=poller, db_session_factory=factory)
+    bt = datetime(2026, 8, 5, 10, 0)
+    engine._pending_boundaries[bt] = {"5m"}
+    monkeypatch.setattr(
+        engine.market_data, "backfill_period_bar_from_native",
+        lambda period, boundary: "dispatched")
+    engine._retry_pending_boundaries(datetime(2026, 8, 5, 10, 20))
+    db = factory()
+    assert db.query(LiveDecisionEvent).filter_by(
+        gate="period_boundary_abandoned").count() == 0
+    db.close()
+    assert engine._pending_boundaries == {}
+
+
+def test_native_backfill_dispatches_period_bar(monkeypatch):
+    """原生分钟回补：取 ≤ 边界的当日闭合 bar 构造周期 BarEvent 并派发。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio_single(strategy_id=1, period="5m")
+    stock = "600000.SH"
+    rec = _Recorder()
+    disp, _ = _make_dispatcher(rec)
+    from core.engine.bar_poller import BarPoller
+    poller = BarPoller(disp, [stock], period="5m", count=10)
+    engine = LiveEngine(session_id=1, portfolios=[port], dispatcher=disp,
+                        bar_poller=poller, db_session_factory=factory)
+    bt = datetime(2026, 8, 5, 10, 5)
+    fake = {stock: [
+        {"stime": "20260805100400", "open": 9.0, "high": 9.1,
+         "low": 8.9, "close": 9.05, "volume": 100, "amount": 905.0},
+        {"stime": "20260805100500", "open": 9.05, "high": 9.2,
+         "low": 9.0, "close": 9.15, "volume": 200, "amount": 1820.0},
+    ]}
+    monkeypatch.setattr(
+        "core.engine.live.native_minute.fetch_native_bars",
+        lambda codes, period="1m", count=10: fake)
+    calls = []
+    monkeypatch.setattr(
+        engine.market_data, "_on_bar",
+        lambda portfolio, bar_event, **kw: calls.append((portfolio, bar_event)))
+    status = engine.market_data.backfill_period_bar_from_native("5m", bt)
+    assert status == "dispatched"
+    assert len(calls) == 1
+    assert calls[0][1].period == "5m"
+    assert calls[0][1].bar_time == bt
+    assert stock in calls[0][1].stocks

@@ -3159,3 +3159,41 @@ def test_slippage_caliber_prev5d_also_works_in_multi_engine():
     expected = Decimal("10") * (
         Decimal("1") + Decimal("0.10") * Decimal(trade.quantity) / Decimal(1000))
     assert abs(float(trade.price) - float(expected)) < 1e-9
+
+
+def test_execution_audit_limit_fill_rate_and_slippage():
+    """限价成交模型未成交率与滑点 bps 统计（只读评估口径，不改交易）。"""
+    from core.engine.event import TradeEvent
+
+    def _trade(tt, price, ref):
+        return TradeEvent(
+            strategy_id=1, portfolio_id=1, stock_code="600000.SH",
+            trade_type=tt, price=Decimal(price), quantity=100,
+            amount=Decimal(price) * 100, commission=Decimal("5"),
+            stamp_duty=Decimal("0"), trade_time=datetime(2026, 8, 5, 9, 31),
+            ref_price=Decimal(ref),
+        )
+
+    trades = [_trade(TradeType.BUY, "10.10", "10.00"),
+              _trade(TradeType.SELL, "9.90", "10.00")]
+    decisions = [{
+        "gate": "limit_not_filled", "action": "defer", "stock_code": "600000.SH",
+        "bar_time": datetime(2026, 8, 5, 9, 30), "param_name": None,
+    }]
+    audit = build_execution_audit(
+        decisions, trades, {"limit_fill_enabled": True}, {})
+    assert audit["limit_fill_enabled"] is True
+    assert audit["limit_not_filled"] == 1
+    assert audit["limit_fill_attempts"] == 3
+    assert abs(audit["limit_fill_unfilled_rate"] - 1 / 3) < 1e-6
+    assert audit["slippage_samples"] == 2
+    assert abs(audit["slippage_avg_bps"] - 100.0) < 1e-6
+    assert abs(audit["slippage_median_bps"] - 100.0) < 1e-6
+    assert abs(audit["slippage_p95_bps"] - 100.0) < 1e-6
+    assert abs(audit["slippage_buy_avg_bps"] - 100.0) < 1e-6
+    assert abs(audit["slippage_sell_avg_bps"] - 100.0) < 1e-6
+    assert audit["limit_fill_caliber_note"]
+    # 未启用且无未成交事件 → 未成交率 None
+    audit2 = build_execution_audit([], trades, {}, {})
+    assert audit2["limit_fill_enabled"] is False
+    assert audit2["limit_fill_unfilled_rate"] is None

@@ -1008,15 +1008,15 @@ def test_item17_external_signal_direction_dedupe_reduce_as_close_and_unknown():
     assert db.query(LiveOrder).count() == 1
     db.close()
 
-    # 卖出方向：REDUCE 无比例 → 按 CLOSE 全平（需先有持仓）
+    # 卖出方向：REDUCE 按策略默认 reduce_position_ratio(0.3) 减仓，不覆盖为 CLOSE
     ctx.positions[STOCK] = _pos(STOCK, 700, "10")
     eng._process_external_signal(_ext_sig("600000", t + timedelta(minutes=2)))
     db = factory()
     sells = db.query(LiveOrder).filter_by(trade_type="sell").all()
     db.close()
     assert len(sells) == 1
-    assert sells[0].signal_type == "CLOSE"       # REDUCE 被 CLOSE 覆盖
-    assert sells[0].quantity == 700
+    assert sells[0].signal_type == "REDUCE"
+    assert sells[0].quantity == 300  # 700 × 默认 reduce_position_ratio(0.5)
 
     # 未知动作（策略公式配置里不可解析的 signal_type）：忽略 + 告警，绝不下单
     eng._process_external_signal(_ext_sig("600002", t + timedelta(minutes=3)))

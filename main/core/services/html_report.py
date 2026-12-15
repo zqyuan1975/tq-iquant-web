@@ -892,6 +892,18 @@ def _execution_audit_section(detail: dict) -> str:
         ["无行情延期", str(audit.get("no_market_data_defer") or 0)],
         ["成交量延期", str(audit.get("volume_cap_defer") or 0)],
         ["限价未成交", str(audit.get("limit_not_filled") or 0)],
+        ["限价未成交率 / 限价成交模型",
+         "%s / %s" % (
+             "—" if audit.get("limit_fill_unfilled_rate") is None
+             else ("%.2f%%" % (audit.get("limit_fill_unfilled_rate") * 100)),
+             "开启" if audit.get("limit_fill_enabled") else "关闭")],
+        ["平均滑点 / 中位 / P95 (bps)",
+         "样本 %s：%s" % (
+             audit.get("slippage_samples") or 0,
+             " / ".join(
+                 "—" if audit.get(k) is None else "%.2f" % audit.get(k)
+                 for k in ("slippage_avg_bps", "slippage_median_bps",
+                           "slippage_p95_bps")))],
         ["成交量缩量 / 缩量率",
          f"{audit.get('volume_cap_shrink') or 0} / {pct(audit.get('volume_reduction_ratio'))}"],
         ["金额上限命中订单 / 占唯一买单",
@@ -917,6 +929,12 @@ def _execution_audit_section(detail: dict) -> str:
     overlap = audit.get("cap_hit_overlap_note")
     if overlap:
         body.append(f'<p class="note">{esc(overlap)}</p>')
+    limit_caliber = audit.get("limit_fill_caliber_note")
+    if audit.get("limit_fill_enabled") and limit_caliber:
+        body.append(f'<p class="note">{esc(limit_caliber)}</p>')
+    slip_caliber = audit.get("slippage_caliber_note")
+    if audit.get("slippage_samples") and slip_caliber:
+        body.append(f'<p class="note">{esc(slip_caliber)}</p>')
     caliber = audit.get("backtest_fill_caliber_note")
     if caliber:
         body.append(f'<p class="note">{esc(caliber)}</p>')

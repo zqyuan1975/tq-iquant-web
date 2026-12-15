@@ -32,7 +32,7 @@ from ..bar_poller import parse_bar_time, to_ohlcv, latest_completed_bar
 from .native_minute import latest_closed_bar
 from ..portfolio import Portfolio
 from .context import EngineContext
-from .timing import _to_int
+from .timing import _to_int, now_shanghai
 
 logger = logging.getLogger("core.engine.live.market_data")
 
@@ -359,6 +359,94 @@ class MarketDataService:
             )
         return "dispatched"
 
+    def backfill_period_bar_from_native(
+        self, period: str, boundary_time: datetime,
+    ) -> str:
+        """缺失边界的原生分钟回补：直接读 TQ 本地分钟文件重取该周期 bar 并派发。
+
+        仅用于 ``_retry_pending_boundaries`` 超窗放弃前的最后兜底（快照/桥链都没
+        补到当日 bar 时，已下载的原生 .lc1/.lc5 可能仍有当日数据）。取 ≤ boundary
+        的最新闭合 bar，仅当其为当日且周期对齐时构造 BarEvent 驱动 on_bar。
+        返回 "dispatched" / "empty" / "no_strategy"；任何取数异常都降级为 "empty"
+        （不向上抛，补偿失败仍走上层放弃+告警）。
+        """
+        if period not in self._strategy_periods:
+            return "no_strategy"
+        if period in ("1d", "1w", "1mon"):
+            return "empty"
+        codes = list(getattr(self._bar_poller, "stock_codes", []) or [])
+        if not codes:
+            return "empty"
+        from .native_minute import fetch_native_bars
+
+        count = self._period_count.get(period, self._formula_count)
+        try:
+            native_map = fetch_native_bars(codes, period, count=max(int(count), 2))
+        except Exception:  # noqa: BLE001 — 原生取数失败只放弃回补
+            logger.warning(
+                "native backfill fetch failed period=%s boundary=%s",
+                period, boundary_time, exc_info=True)
+            return "empty"
+        today = boundary_time.date()
+        bars_by_code: Dict[str, list] = {}
+        stocks: Dict[str, dict] = {}
+        for code in codes:
+            bars = native_map.get(code) or []
+            if not bars:
+                continue
+            cp_count = self.ctx.code_period_count.get((code, period), count)
+            # 完整历史并入公式预热窗口；最新闭合 bar 作为本边界输出
+            sorted_bars = self._sort_and_cap(bars, cp_count)
+            cb = latest_closed_bar(sorted_bars, boundary_time)
+            if cb is None:
+                continue
+            bt = parse_bar_time(cb)
+            if bt is None or bt.date() != today:
+                continue
+            bars_by_code[code] = sorted_bars
+            stocks[code] = to_ohlcv(cb)
+        if not stocks:
+            return "empty"
+        self._report_native_backfill(period, boundary_time, list(stocks.keys()))
+        bar_event = BarEvent(stocks=stocks, bar_time=boundary_time, period=period)
+        df_cache: Dict = {}
+        raw_cache: Dict = {}
+        for portfolio in self.ctx.portfolios:
+            self._on_bar(
+                portfolio, bar_event, bars_by_code=bars_by_code,
+                df_cache=df_cache, raw_cache=raw_cache,
+            )
+        return "dispatched"
+
+    def _report_native_backfill(
+        self, period: str, boundary_time: datetime, codes: List[str],
+    ) -> None:
+        """原生分钟回补成功留痕（info + risk 事件，gate=period_bar_backfill）。"""
+        sample = codes[:5]
+        more = " 等" if len(codes) > len(sample) else ""
+        msg = ("周期边界 %s 的 %s bar 原生回补成功：source=native_minute，"
+               "code=%s%s（%d 只）"
+               % (boundary_time.strftime("%H:%M"), period,
+                  ",".join(sample), more, len(codes)))
+        logger.info("[period-native-backfill] %s", msg)
+        if self._emit_risk is None:
+            return
+        try:
+            self._emit_risk({
+                "rule": "period_bar_native_backfill",
+                "gate": "period_bar_backfill",
+                "level": "info",
+                "action": "notice",
+                "period": period,
+                "boundary_time": boundary_time.strftime("%Y-%m-%d %H:%M:%S"),
+                "codes": sample,
+                "recovered_count": len(codes),
+                "source": "native_minute",
+                "message": msg,
+            })
+        except Exception:  # noqa: BLE001
+            logger.warning("emit period_bar_backfill risk failed", exc_info=True)
+
     def _report_stale_period_bars(
         self, period: str, boundary_time: datetime, stale: List[tuple],
     ) -> None:
@@ -438,27 +526,125 @@ class MarketDataService:
             logger.warning("emit period_bar_fallback risk failed", exc_info=True)
 
     # ---------------- F5：桥可用持仓（SELL 减仓上限）----------------
-    def refresh_available_map(self) -> None:
+    # 桥 /positions 瞬断重试次数（首次 + 1 次重试）；全部失败才进入 fail-open。
+    _AVAILABLE_QUERY_RETRIES = 1
+
+    def refresh_available_map(self) -> bool:
         """F5：拉桥 /positions，按 code(instrument.exchange) 聚合 m_nCanUseVolume。
 
-        桥无该仓/拉取失败（离线）→ 空表 → get_available_shares 全量放行（券商端
-        T+1 兜底，避免误伤正常卖出；G6 处理券商拒单）。
+        返回 True=桥查询成功（即使空仓/空行），False=桥查询失败（fail-open）。
+        失败保护（2026-12-15）：
+        - 先重试 ``_AVAILABLE_QUERY_RETRIES`` 次（瞬断不外溢成全量放行）；
+        - 仍失败 → 空表 + 每交易日一次显式告警事件（gate=t1_available_fail_open，
+          落库），由 LiveT1Checker 的 fail_open 上限限制单票最大放行量。
+        - 行缺 ``available`` 但带 ``volume``/``yesterday_volume`` → 保守估算
+          「可用 = min(持仓, 昨日持仓)」（等价于 持仓 − 当日买入），不直接 fail-open。
         """
-        try:
-            rows = self.ctx.dispatcher.query_positions()
-        except (BridgeUnavailableError, TDXLockTimeout):
-            # P2-7：TQ 锁等待超时同「桥离线」处理——空表 → 全量放行（券商端
-            # T+1 兜底），绝不因取数被占用而中断本根 bar 的风控评估。
+        rows = None
+        last_exc = None
+        attempts = 0
+        for attempt in range(self._AVAILABLE_QUERY_RETRIES + 1):
+            attempts = attempt + 1
+            try:
+                rows = self.ctx.dispatcher.query_positions()
+                last_exc = None
+                break
+            except (BridgeUnavailableError, TDXLockTimeout) as exc:
+                last_exc = exc
+        if last_exc is not None:
+            # P2-7：TQ 锁等待超时同「桥离线」处理——空表 + fail-open 上限
+            # （券商端 T+1 兜底，绝不因取数被占用而中断本根 bar 的风控评估）。
             self._set_available_map({})
-            return
+            self._report_available_fail_open(last_exc, attempts)
+            return False
         m: Dict[str, int] = {}
+        estimated: set = set()
         for r in rows or []:
             inst = r.get("instrument")
             exch = r.get("exchange")
+            if not inst or not exch:
+                continue
+            key = "%s.%s" % (inst, exch)
             avail = r.get("available")
-            if inst and exch and avail is not None:
-                m["%s.%s" % (inst, exch)] = int(avail)
-        self._set_available_map(m)
+            if avail is None:
+                # 退化口径：available 缺失时用 volume / yesterday_volume 保守估算
+                # （yesterday_volume = 昨日持仓，扣掉了当日买入部分）。
+                vol = r.get("volume")
+                yvol = r.get("yesterday_volume")
+                if yvol is not None:
+                    est = int(yvol)
+                    if vol is not None:
+                        est = min(est, int(vol))
+                    m[key] = max(0, est)
+                    estimated.add(key)
+                continue
+            m[key] = int(avail)
+        try:
+            self._set_available_map(m, estimated_codes=estimated)
+        except TypeError:
+            self._set_available_map(m)
+        if estimated:
+            self._report_available_estimated(estimated)
+        return True
+
+    def _report_available_fail_open(self, exc: Exception, attempts: int) -> None:
+        """桥 /positions 刷新失败 → 显式告警（每交易日一次，SSE + 落库）。"""
+        today = now_shanghai().date()
+        if getattr(self, "_fail_open_alert_date", None) == today:
+            return
+        self._fail_open_alert_date = today
+        msg = (
+            "桥 /positions 刷新失败（重试 %d 次仍失败：%s），T+1 可卖量退化为 "
+            "fail-open（空表 + 单票放行上限），本 bar 起桥侧可用量约束缺失"
+            % (attempts, exc)
+        )
+        logger.warning("[t1-available-fail-open] %s", msg)
+        if self._emit_risk is None:
+            return
+        payload = {
+            "rule": "t1_available_refresh_failed",
+            "gate": "t1_available_fail_open",
+            "level": "warning",
+            "action": "notice",
+            "attempts": attempts,
+            "error": str(exc)[:200],
+            "message": msg,
+        }
+        try:
+            self._emit_risk(payload, persist=True)
+        except TypeError:
+            try:
+                self._emit_risk(payload)
+            except Exception:  # noqa: BLE001
+                logger.warning("emit t1_available_fail_open risk failed", exc_info=True)
+        except Exception:  # noqa: BLE001
+            logger.warning("emit t1_available_fail_open risk failed", exc_info=True)
+
+    def _report_available_estimated(self, estimated: set) -> None:
+        """桥行缺 available → 用 volume/yesterday_volume 估算（每交易日一次 info）。"""
+        today = now_shanghai().date()
+        if getattr(self, "_available_estimated_date", None) == today:
+            return
+        self._available_estimated_date = today
+        codes = sorted(estimated)[:5]
+        msg = ("桥 /positions 部分行缺 available，已按 min(volume, yesterday_volume) "
+               "保守估算可卖量：%s%s" % (",".join(codes),
+                                     " 等" if len(estimated) > len(codes) else ""))
+        logger.info("[t1-available-estimated] %s", msg)
+        if self._emit_risk is None:
+            return
+        try:
+            self._emit_risk({
+                "rule": "t1_available_estimated",
+                "gate": "t1_available_estimated",
+                "level": "info",
+                "action": "notice",
+                "codes": codes,
+                "estimated_count": len(estimated),
+                "message": msg,
+            })
+        except Exception:  # noqa: BLE001
+            logger.warning("emit t1_available_estimated risk failed", exc_info=True)
 
     # ---------------- 公式信号注入（0010 + C4 #28 三维去重）----------------
     def fill_signal_cache(

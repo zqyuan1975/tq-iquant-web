@@ -750,7 +750,7 @@ class BacktestEngine:
         # 单组合路径一个实例；多组合路径共享同一实例以聚合各策略订单。
         capacity = self._build_capacity_budget(portfolio, klines)
         # 执行统计（唯一买单 / 金额上限与预算守卫命中订单）→ 服务层告警与审计
-        run_stats: dict = {}
+        run_stats: dict = {"limit_fill_enabled": bool(_limit_fill)}
         # 策略层快照：strategy_id → 快照序列。共享现金按 capital_ratio 归一化分摊。
         strategy_snapshots: Dict[int, List[dict]] = {
             ctx.strategy_id: [] for ctx in portfolio.strategies
@@ -1755,7 +1755,7 @@ class BacktestEngine:
              if getattr(p, "capacity_model", "linear") == "sqrt"), None)
         capacity = (self._build_capacity_budget(_cap_portfolio, klines)
                     if _cap_portfolio is not None else None)
-        run_stats: dict = {}
+        run_stats: dict = {"limit_fill_enabled": bool(_limit_fill)}
 
         states = []
         for portfolio in portfolios:
@@ -3273,6 +3273,48 @@ def build_execution_audit(decisions: list, trades: list, run_stats: dict,
         else:
             gap_bins[5] += 1
 
+    # 限价成交模型 / 滑点评估口径（2026-12-15）：与交易行为解耦的只读统计
+    limit_not_filled = defer_by_gate.get("limit_not_filled", 0)
+    limit_fill_enabled = bool((run_stats or {}).get("limit_fill_enabled", False))
+    limit_fill_attempts = (
+        fills + limit_not_filled
+        if (limit_fill_enabled or limit_not_filled > 0) else None
+    )
+    limit_fill_unfilled_rate = (
+        round(limit_not_filled / limit_fill_attempts, 6)
+        if limit_fill_attempts else None
+    )
+    slip_bps: List[float] = []
+    slip_buy: List[float] = []
+    slip_sell: List[float] = []
+    for trade in trades or []:
+        tt = getattr(trade, "trade_type", None)
+        side = getattr(tt, "value", tt)
+        if side == "SPLIT":
+            continue
+        try:
+            pf = float(getattr(trade, "price", None))
+            rf = float(getattr(trade, "ref_price", None))
+        except (TypeError, ValueError):
+            continue
+        if pf <= 0 or rf <= 0:
+            continue
+        # 不利滑点为正：BUY 成交价高于基准为正；SELL 成交价低于基准为正
+        bps = ((pf - rf) / rf * 10000.0) if side == "BUY" else (
+            (rf - pf) / rf * 10000.0)
+        slip_bps.append(bps)
+        (slip_buy if side == "BUY" else slip_sell).append(bps)
+
+    def _slip_pct(values: List[float], q: float):
+        if not values:
+            return None
+        s = sorted(values)
+        idx = min(len(s) - 1, max(0, int(round(q * (len(s) - 1)))))
+        return round(s[idx], 4)
+
+    def _slip_mean(values: List[float]):
+        return round(sum(values) / len(values), 4) if values else None
+
     return {
         "version": "execution_audit_v3",
         "fills": fills,
@@ -3284,7 +3326,25 @@ def build_execution_audit(decisions: list, trades: list, run_stats: dict,
                              - defer_by_gate.get("price_limit", 0),
         "no_market_data_defer": defer_by_gate.get("no_market_data", 0),
         "volume_cap_defer": defer_by_gate.get("volume_cap_defer", 0),
-        "limit_not_filled": defer_by_gate.get("limit_not_filled", 0),
+        "limit_not_filled": limit_not_filled,
+        "limit_fill_enabled": limit_fill_enabled,
+        "limit_fill_attempts": limit_fill_attempts,
+        "limit_fill_unfilled_rate": limit_fill_unfilled_rate,
+        "limit_fill_caliber_note": (
+            "限价成交模型：仅下一根 bar 价格区间穿越委托价才成交，否则顺延并记 "
+            "limit_not_filled；限价未成交率 = 未成交事件 / (成交笔数 + 未成交事件)，"
+            "仅在启用 limit_fill_enabled 时计算"
+        ),
+        "slippage_samples": len(slip_bps),
+        "slippage_avg_bps": _slip_mean(slip_bps),
+        "slippage_median_bps": _slip_pct(slip_bps, 0.5),
+        "slippage_p95_bps": _slip_pct(slip_bps, 0.95),
+        "slippage_buy_avg_bps": _slip_mean(slip_buy),
+        "slippage_sell_avg_bps": _slip_mean(slip_sell),
+        "slippage_caliber_note": (
+            "滑点 = (成交价 − ref_price) / ref_price，BUY 上浮/SELL 下浮的不利方向为正，"
+            "单位 bps；ref_price = 下一根 bar 开盘价（未含滑点的撮合基准）"
+        ),
         "volume_cap_shrink": counts.get("volume_cap_shrink", 0),
         "volume_reduction_ratio": (
             round(1 - volume_final / volume_requested, 6)
