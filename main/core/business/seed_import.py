@@ -163,9 +163,38 @@ def import_business_seed(db_path: Path, seed_gz: Path) -> Dict[str, object]:
                 "select count(*) from temp.biz_pool_map where target_id is null"
             ).fetchone()[0]
             if unresolved:
+                # 选股种子可能因 schema 版本不一致被跳过，目标库没有这些池：
+                # 按种子自带的池元数据补建（仅补缺的 code），再重算映射。
+                # 只写 code/name/source 等共有列，id 交给目标库分配。
+                pool_cols = [c for c in _columns(con, "stock_pools")
+                             if c != "id" and c != "code"]
+                seed_pool_cols = _columns(con, POOL_MAP_TABLE, "seed")
+                usable = [c for c in pool_cols if c in seed_pool_cols]
+                created = 0
+                for seed_id, code, name, source in con.execute(
+                        f"SELECT seed_pool_id, code, name, source FROM seed.{POOL_MAP_TABLE} "
+                        "WHERE code NOT IN (SELECT code FROM main.stock_pools)"):
+                    values = {"code": code, "name": name, "source": source}
+                    cols = ["code"] + usable
+                    ph = ",".join("?" * len(cols))
+                    con.execute(
+                        f'INSERT INTO main."stock_pools" ({", ".join(chr(34) + c + chr(34) for c in cols)}) '
+                        f"VALUES ({ph})", [values.get(c) for c in cols])
+                    created += 1
+                if created:
+                    logger.warning(
+                        "业务种子补建 %s 个股票池（选股种子未导入或 schema 不一致）", created)
+                con.execute("DELETE FROM temp.biz_pool_map")
+                con.execute(
+                    "INSERT INTO temp.biz_pool_map(seed_pool_id, code, target_id) "
+                    f"SELECT m.seed_pool_id, m.code, p.id FROM seed.{POOL_MAP_TABLE} m "
+                    "LEFT JOIN main.stock_pools p ON p.code = m.code")
+                unresolved = con.execute(
+                    "select count(*) from temp.biz_pool_map where target_id is null"
+                ).fetchone()[0]
+            if unresolved:
                 raise BusinessSeedError(
-                    f"业务种子池映射失败：{unresolved} 个池 code 在目标库不存在"
-                    "（请先导入条件选股种子）")
+                    f"业务种子池映射失败：{unresolved} 个池 code 无法补建或匹配")
 
             imported: Dict[str, int] = {}
             for table in tables:
