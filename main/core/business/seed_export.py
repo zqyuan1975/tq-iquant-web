@@ -33,6 +33,8 @@ COMPLETED_STATUS = "completed"
 
 #: 组合策略层（父）+ 回测层（子）的导入顺序。
 BUSINESS_TABLES = (
+    "formulas",
+    "formula_signals",
     "portfolio_strategies",
     "strategies",
     "portfolio_pools",
@@ -55,7 +57,10 @@ POOL_REF_COLUMNS = {
     "portfolio_strategies": "stock_pool_id",
     "portfolio_pools": "pool_id",
 }
-#: 与种子同存的池 id→code 映射（只存在于种子文件内，导入时读取）。
+#: 与种子同存的池元数据（只存在于种子文件内，导入时读取）：
+#: 记录被引用的池 id / code / name / source。导入端优先按 code 复用目标库已有池；
+#: 若选股种子因 schema 版本不一致被跳过、目标库无这些池，则按此元数据补建池，
+#: 保证组合策略与回测在任何 schema 组合下都能开箱可读（不依赖选股种子先行成功）。
 POOL_MAP_TABLE = "business_pool_map"
 
 
@@ -126,8 +131,11 @@ def export_business_seed(source: Path, out_gz: Path, *, keep_raw: bool = False,
             f"where id in ({placeholders})", done_ids)]
         ps_ids = [x for x in ps_ids if x is not None]
         ps_ph = ",".join("?" * len(ps_ids))
-        st_ids = [r[0] for r in dst.execute(
-            f"select id from strategies where portfolio_id in ({ps_ph})", ps_ids)]
+        # 公式：策略引用的 formula_id 必须随包，否则目标库 strategies.formula_id
+        # 外键悬空（全新库 formulas 为空）。只带被引用公式及其信号。
+        formula_ids = [r[0] for r in dst.execute(
+            f"select distinct formula_id from strategies where portfolio_id in ({ps_ph}) "
+            "and formula_id is not null", ps_ids)] if "strategies" in keep else []
         pool_ids_seed = [r[0] for r in dst.execute(
             f"select distinct stock_pool_id from portfolio_strategies "
             f"where id in ({ps_ph}) and stock_pool_id is not null", ps_ids)]
@@ -146,16 +154,29 @@ def export_business_seed(source: Path, out_gz: Path, *, keep_raw: bool = False,
         if "portfolio_pools" in keep:
             dst.execute(f"DELETE FROM portfolio_pools WHERE portfolio_id NOT IN ({ps_ph})",
                         ps_ids)
+        if "formulas" in keep:
+            if formula_ids:
+                f_ph = ",".join("?" * len(formula_ids))
+                dst.execute(f"DELETE FROM formulas WHERE id NOT IN ({f_ph})", formula_ids)
+                if "formula_signals" in keep:
+                    dst.execute(f"DELETE FROM formula_signals WHERE formula_id NOT IN ({f_ph})",
+                                formula_ids)
+            else:
+                dst.execute("DELETE FROM formulas")
+                if "formula_signals" in keep:
+                    dst.execute("DELETE FROM formula_signals")
 
         # 建池 id→code 映射（只含被引用的池），供导入端重映射。
         dst.execute(f"DROP TABLE IF EXISTS {POOL_MAP_TABLE}")
         dst.execute(f"CREATE TABLE {POOL_MAP_TABLE} "
-                    "(seed_pool_id INTEGER PRIMARY KEY, code TEXT NOT NULL)")
+                    "(seed_pool_id INTEGER PRIMARY KEY, code TEXT NOT NULL, "
+                    "name TEXT, source TEXT)")
         if pool_ids_seed:
             pool_ph = ",".join("?" * len(pool_ids_seed))
             dst.execute(
-                f"INSERT INTO {POOL_MAP_TABLE}(seed_pool_id, code) "
-                f"SELECT id, code FROM stock_pools WHERE id in ({pool_ph})", pool_ids_seed)
+                f"INSERT INTO {POOL_MAP_TABLE}(seed_pool_id, code, name, source) "
+                f"SELECT id, code, name, source FROM stock_pools "
+                f"WHERE id in ({pool_ph})", pool_ids_seed)
         mapped = dst.execute(f"SELECT COUNT(*) FROM {POOL_MAP_TABLE}").fetchone()[0]
         if mapped != len(pool_ids_seed):
             raise RuntimeError(

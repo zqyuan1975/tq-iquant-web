@@ -15,11 +15,15 @@ from core.business.seed_import import (
 
 DDL = [
     "create table alembic_version(version_num varchar(32) primary key)",
-    "create table stock_pools(id integer primary key, code text unique, name text, source text)",
+    "create table formulas(id integer primary key, name text, content text)",
+    "create table formula_signals(id integer primary key, formula_id int, signal_name text, "
+    "signal_type text, trigger_value real)",
+    "create table stock_pools(id integer primary key, code text unique, name text, source text, "
+    "created_at text, updated_at text)",
     "create table portfolio_strategies(id integer primary key, name text, stock_pool_id int, "
     "initial_capital real, status text)",
     "create table strategies(id integer primary key, portfolio_id int, name text, "
-    "capital_ratio real)",
+    "capital_ratio real, formula_id int)",
     "create table portfolio_pools(id integer primary key, portfolio_id int, pool_id int)",
     "create table backtest_records(id integer primary key, portfolio_strategy_id int, "
     "name text, status text)",
@@ -54,7 +58,7 @@ def _make_db(path: Path) -> sqlite3.Connection:
 
 def _seed_source(path: Path) -> None:
     con = _make_db(path)
-    con.executemany("insert into stock_pools values(?,?,?,?)", [
+    con.executemany("insert into stock_pools(id,code,name,source) values(?,?,?,?)", [
         (577, "000905", "中证500成分股", "tq_index"),
         (628, "399303", "国证2000成分股", "tq_index"),
         (5, "SEL_GROWTH", "选股池", "tq_index"),
@@ -63,8 +67,10 @@ def _seed_source(path: Path) -> None:
         (1, "中证500绝对收益", 577, 12000000, "active"),
         (5, "微盘动量", 628, 12000000, "active"),
     ])
-    con.executemany("insert into strategies values(?,?,?,?)", [
-        (1, 1, "策略A", 1.0), (2, 5, "策略B", 1.0)])
+    con.execute("insert into formulas values(1,'创懿动量模型','content')")
+    con.execute("insert into formula_signals values(1,1,'OPEN','open',0.5)")
+    con.executemany("insert into strategies(id,portfolio_id,name,capital_ratio,formula_id) values(?,?,?,?,?)", [
+        (1, 1, "策略A", 1.0, 1), (2, 5, "策略B", 1.0, 1)])
     con.executemany("insert into portfolio_pools values(?,?,?)", [(29, 1, 577), (16, 5, 628)])
     con.executemany("insert into backtest_records values(?,?,?,?)", [
         (1, 1, "回测1", "completed"), (5, 5, "回测5", "completed"),
@@ -120,7 +126,7 @@ def test_import_remaps_pool_ids_by_code(tmp_path: Path):
     con = _make_db(dst)
     # 目标库池 id 与源码库错位：code 000905 在目标库是 id=11，399303 是 id=12。
     con.execute("delete from stock_pools")
-    con.executemany("insert into stock_pools values(?,?,?,?)", [
+    con.executemany("insert into stock_pools(id,code,name,source) values(?,?,?,?)", [
         (11, "000905", "中证500成分股", "tq_index"),
         (12, "399303", "国证2000成分股", "tq_index"),
     ])
@@ -140,11 +146,30 @@ def test_import_remaps_pool_ids_by_code(tmp_path: Path):
     con.close()
 
 
+def test_import_creates_missing_pools(tmp_path: Path):
+    """选股种子被跳过时，业务种子按自带池元数据补建池后仍可导入（schema 组合兜底）。"""
+    out = _export(tmp_path)
+    dst = tmp_path / "dst.db"
+    con = _make_db(dst)
+    con.execute("delete from stock_pools")  # 目标库无任何池（模拟选股种子跳过）
+    con.commit()
+    con.close()
+    result = import_business_seed(dst, out)
+    assert result["status"] == "imported"
+    con = sqlite3.connect(str(dst))
+    pools = {r[0]: r[1] for r in con.execute("select code, id from stock_pools")}
+    assert set(pools) == {"000905", "399303"}
+    ps = dict(con.execute("select id, stock_pool_id from portfolio_strategies"))
+    assert ps[1] == pools["000905"] and ps[5] == pools["399303"]
+    assert con.execute("select count(*) from backtest_records").fetchone()[0] == 2
+    con.close()
+
+
 def test_skip_when_business_data_exists(tmp_path: Path):
     out = _export(tmp_path)
     dst = tmp_path / "dst.db"
     con = _make_db(dst)
-    con.execute("insert into stock_pools values(11,'000905','x','tq_index')")
+    con.execute("insert into stock_pools(id,code,name,source) values(11,'000905','x','tq_index')")
     con.execute("insert into portfolio_strategies values(99,'用户自建',11,1000000,'active')")
     con.commit()
     con.close()
