@@ -179,6 +179,17 @@ def assert_distribution(dist_dir: Path):
             sys.exit("出包断言失败：缺少 selection_seed 覆盖区间清单（安装器/首启优先级依赖）")
         print(f"  条件选股种子随包：{seed_dst.stat().st_size / 1048576:.1f} MB")
 
+    # 业务种子（组合策略 + 回测结果）：随包则校验体积一致，缺清单则中止。
+    biz_seed_src = REPO / "dist" / "business_seed" / "business_seed.sqlite3.gz"
+    if biz_seed_src.exists():
+        biz_dst = dist_dir / "_internal" / "business_seed" / biz_seed_src.name
+        if not biz_dst.exists() or biz_dst.stat().st_size != biz_seed_src.stat().st_size:
+            sys.exit("出包断言失败：业务种子未随包或体积不一致")
+        biz_manifest = dist_dir / "_internal" / "business_seed" / "business_seed.sqlite3.manifest.json"
+        if not biz_manifest.exists():
+            sys.exit("出包断言失败：缺少业务种子清单（预置组合策略/回测明细）")
+        print(f"  业务种子随包：{biz_dst.stat().st_size / 1048576:.1f} MB")
+
     info_path = dist_dir / "build-info.json"
     if not info_path.exists():
         sys.exit("出包断言失败：缺少 build-info.json")
@@ -444,6 +455,22 @@ def copy_assets(dist_dir: Path):
     else:
         print("  WARNING: 未找到 dist/selection_seed/selection_seed.sqlite3.gz，"
               "本次安装包不带选股历史种子")
+
+    # 业务种子（组合策略 + 已完成回测）：独立于条件选股种子，首启在选股种子导入
+    # 之后、按池 code 重映射 id 导入；已有组合策略或回测数据时整体跳过，不覆盖。
+    biz_seed_src = REPO / "dist" / "business_seed" / "business_seed.sqlite3.gz"
+    if biz_seed_src.exists():
+        biz_dst = dist_dir / "_internal" / "business_seed"
+        biz_dst.mkdir(parents=True, exist_ok=True)
+        shutil.copy2(biz_seed_src, biz_dst / biz_seed_src.name)
+        biz_manifest = biz_seed_src.with_suffix(".manifest.json")
+        if biz_manifest.exists():
+            shutil.copy2(biz_manifest, biz_dst / biz_manifest.name)
+        print(f"  business_seed/（业务种子 {biz_seed_src.stat().st_size / 1048576:.1f} MB，"
+              "组合策略+已完成回测随包）")
+    else:
+        print("  WARNING: 未找到 dist/business_seed/business_seed.sqlite3.gz，"
+              "本次安装包不带预置组合策略/回测结果")
 
     # VC++ 运行库：一律以构建机 System32 的当前版本强制覆盖分发目录根。
     # 两个已实证的坑：

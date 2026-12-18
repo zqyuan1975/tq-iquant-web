@@ -71,6 +71,16 @@ async def lifespan(app: FastAPI):
             logger.info("条件选股种子：未随包提供（跳过）")
     except Exception:  # noqa: BLE001 — 种子导入失败不得阻断启动
         logger.warning("条件选股种子导入失败（已回滚，忽略）", exc_info=True)
+    # 业务种子（组合策略 + 已完成回测）：仅封装版、仅业务主表为空的首次启动导入；
+    # 依赖上一步选股种子已按 code 建好股票池（池 id 重映射）。已有数据绝不覆盖，
+    # 单事务失败整体回滚。导入失败只告警，不阻断交易主服务。
+    try:
+        from core.business.seed_import import ensure_business_seed_imported
+        biz_result = ensure_business_seed_imported()
+        if biz_result.get("status") == "no_seed":
+            logger.info("业务种子：未随包提供（跳过）")
+    except Exception:  # noqa: BLE001 — 业务种子导入失败不得阻断启动
+        logger.warning("业务种子导入失败（已回滚，忽略）", exc_info=True)
     # 源码模式运行期数据目录统一（一次性）：旧仓库根 data/ 下的体检游标等
     # 持久 runtime 文件迁到 main/data（与 DB 同目录），原文件留 .bak。打包/
     # TQ_APP_ROOT 模式新旧同目录，自动 no-op。失败只告警，不阻断启动。
