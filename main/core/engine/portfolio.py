@@ -41,13 +41,18 @@ _FULL_CLOSE_TYPES = {
 _DAILY_PERIODS: set = {"1d", "1w", "1mon"}
 
 # 开仓名额分配口径（P0，2026-12-07；见 ``_allocate_open_slots``）：
-#   code_order = 保持信号到达顺序（= 池内代码升序，默认，旧行为可复现）
-#   random     = 固定种子哈希打散（可复现的随机对照臂）
-#   industry   = 行业领先天数↓ → 行业强度↓ → 个股信号持续天数↓ → 信号时间↑ → 代码↑
+#   code_order      = 保持信号到达顺序（= 池内代码升序，默认，旧行为可复现）
+#   random          = 固定种子哈希打散（可复现的随机对照臂）
+#   industry        = 行业领先天数↓ → 行业强度↓ → 个股信号持续天数↓ → 信号时间↑ → 代码↑
+#   signal_strength = 个股信号持续天数↓ → 行业领先天数↓ → 行业强度↓ → 信号时间↑ → 代码↑
+#                     （2026-12-18 新增：以个股信号强度为主序，行业仅作次级仲裁；
+#                       行业数据不可用时退化为 信号天数→时间→代码，仍确定性）
 OPEN_RANK_CODE = "code_order"
 OPEN_RANK_RANDOM = "random"
 OPEN_RANK_INDUSTRY = "industry"
-OPEN_RANK_MODES = (OPEN_RANK_CODE, OPEN_RANK_RANDOM, OPEN_RANK_INDUSTRY)
+OPEN_RANK_SIGNAL = "signal_strength"
+OPEN_RANK_MODES = (
+    OPEN_RANK_CODE, OPEN_RANK_RANDOM, OPEN_RANK_INDUSTRY, OPEN_RANK_SIGNAL)
 #: random 档默认种子（固定值 → 同池同信号每次得到同一组股票，可复现对照）
 DEFAULT_OPEN_RANK_SEED = 20261207
 
@@ -203,7 +208,8 @@ class Portfolio:
         self.industry_gate_mode: str = "off"   # off | industry_relief | industry_strict
         self.industry_rank_enabled: bool = False
         # 开仓名额分配口径（P0，2026-12-07）：code_order=保持到达顺序（默认，
-        # 旧行为可复现）；random=固定种子打散（对照臂）；industry=按行业强弱排序。
+        # 旧行为可复现）；random=固定种子打散（对照臂）；industry=按行业强弱排序；
+        # signal_strength=按信号持续天数优先（行业作次级仲裁）。
         # 与 industry_rank_enabled 解耦：后者现在只控制「同行业持仓上限」。
         self.open_rank_mode: str = OPEN_RANK_CODE
         self.open_rank_seed: int = DEFAULT_OPEN_RANK_SEED
@@ -1100,10 +1106,13 @@ class Portfolio:
                        bar: BarEvent, day: date, ind, mode: str):
         """名额分配排序键。
 
-        - code_order：保持信号到达顺序（= 池内代码升序，旧行为）；
-        - random    ：固定种子哈希打散（可复现的「随机」对照臂，无前视）；
-        - industry  ：行业领先天数↓ → 行业强度↓ → 个股信号持续天数↓ →
-                      信号时间↑ → 代码↑（最后两级保证全序、结果确定）。
+        - code_order      ：保持信号到达顺序（= 池内代码升序，旧行为）；
+        - random          ：固定种子哈希打散（可复现的「随机」对照臂，无前视）；
+        - industry        ：行业领先天数↓ → 行业强度↓ → 个股信号持续天数↓ →
+                            信号时间↑ → 代码↑；
+        - signal_strength ：个股信号持续天数↓ → 行业领先天数↓ → 行业强度↓ →
+                            信号时间↑ → 代码↑（行业数据仅作次级仲裁）。
+        末两级始终保证全序、结果确定。
         """
         if mode == OPEN_RANK_CODE:
             return 0
@@ -1119,8 +1128,10 @@ class Portfolio:
             except Exception:  # noqa: BLE001
                 lead, strength = 0, 0.0
         age = self._open_signal_age(ctx.strategy_id, sig.stock_code, day)
-        return (-lead, -strength, -age,
-                getattr(sig, "bar_time", bar.bar_time), sig.stock_code)
+        tail = (getattr(sig, "bar_time", bar.bar_time), sig.stock_code)
+        if mode == OPEN_RANK_SIGNAL:
+            return (-age, -lead, -strength) + tail
+        return (-lead, -strength, -age) + tail
 
     def _rec_open_slots(self, ordered: list, bar: BarEvent, allocated: int,
                         capacity: Optional[int], ind, day: date,
@@ -1170,10 +1181,15 @@ class Portfolio:
             # 直接聚合；其他 gate 仍保持股数语义（summarize_decisions 已排除该
             # gate 的数量汇总，避免污染调参统计表）。
             requested_qty=len(ordered), final_qty=allocated,
-            message="名额分配[%s]：候选 %d / 组合剩余容量 %s / 实得 %d；排序前 %d：%s%s"
+            # 2026-12-18：同股多策略各持一仓是「独立虚拟持仓」的正常语义，
+            # allocated 记的是订单数、taken 可能含重复代码。补一项「去重只数」，
+            # 让「实得 20 单但只有 18 只不同股票」可解释，不改任何分配行为。
+            message="名额分配[%s]：候选 %d / 组合剩余容量 %s / 实得 %d 单（%d 只不同股票）；"
+                    "排序前 %d：%s%s"
                     % (self.open_rank_mode, len(ordered),
                        "不限" if capacity is None else capacity,
-                       allocated, len(top), "、".join(top), missed),
+                       allocated, len(set(taken)),
+                       len(top), "、".join(top), missed),
         )
 
     def _allocate_open_slots(self, candidates: list, bar: BarEvent,
@@ -1206,7 +1222,7 @@ class Portfolio:
                if self.industry_rank_enabled and ind is not None else 0)
         counts = self._industry_exposure(ind, inflight) if cap > 0 else {}
 
-        if mode == OPEN_RANK_INDUSTRY:
+        if mode in (OPEN_RANK_INDUSTRY, OPEN_RANK_SIGNAL):
             ordered = sorted(
                 candidates,
                 key=lambda item: self._open_rank_key(

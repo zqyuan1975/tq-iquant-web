@@ -18,7 +18,8 @@ from typing import Dict, Optional
 
 from core.engine.industry_gate import INDUSTRY_MODES
 from core.engine.portfolio import (
-    DEFAULT_OPEN_RANK_SEED, OPEN_RANK_CODE, OPEN_RANK_MODES)
+    DEFAULT_OPEN_RANK_SEED, OPEN_RANK_CODE, OPEN_RANK_INDUSTRY,
+    OPEN_RANK_MODES, OPEN_RANK_SIGNAL)
 
 # 统一运行期数据目录（源码=main/data，打包=app_root/data），见 core.runtime.data_dir
 _LOCK = threading.Lock()
@@ -42,10 +43,11 @@ INDUSTRY_DEFAULTS: Dict[str, object] = {
     "industry_bear_reduce_ratio": 0.0,
     # G 大盘-行业背离看板提示（仅展示，不进决策）
     "industry_divergence_hint": False,
-    # H 开仓名额分配口径（P0，2026-12-07）：
+    # H 开仓名额分配口径（P0，2026-12-07；2026-12-18 增 signal_strength）：
     #   code_order=保持到达顺序（= 池内代码升序，默认，旧行为可复现）；
     #   random=固定种子打散（可复现的随机对照臂）；
-    #   industry=行业领先天数→行业强度→信号持续天数→信号时间→代码。
+    #   industry=行业领先天数→行业强度→信号持续天数→信号时间→代码；
+    #   signal_strength=信号持续天数→行业领先天数→行业强度→信号时间→代码。
     # 与 industry_rank_enabled 解耦：后者只控制「同行业持仓上限」。
     "open_rank_mode": "code_order",
     # random 档种子（固定值 → 同池同信号每次抽到同一组股票，可复现对照）
@@ -168,9 +170,12 @@ def industry_data_needed(settings: Dict[str, object]) -> bool:
 
     含名额分配口径：``open_rank_mode=industry`` 依赖行业状态轴，必须取数，
     否则排序会静默退化为「信号天数→代码」（用户以为在按行业排，实际没有）。
+    ``signal_strength`` 也读行业数据作次级仲裁，同样需要取数（缺行业时它仍是
+    确定的信号天数排序，但次级维度会失效，与提示口径不符）。
     """
     cfg = dict(settings or {})
-    if str(cfg.get("open_rank_mode") or OPEN_RANK_CODE) == "industry":
+    _rank_mode = str(cfg.get("open_rank_mode") or OPEN_RANK_CODE)
+    if _rank_mode in (OPEN_RANK_INDUSTRY, OPEN_RANK_SIGNAL):
         return True
     if str(cfg.get("industry_gate_mode") or "off") != "off":
         return True

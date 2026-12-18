@@ -137,9 +137,11 @@ def assemble_portfolio(
     # 由调用方在装配后按组合读取覆盖，ORM 无该列）
     port.equity_cap_mode = getattr(ps, "equity_cap_mode", None) or "cap"
     # 组合级股票池成分（继承用）：策略 stock_pool_id 为空时回退到此
+    from core.services.portfolio_pool_service import portfolio_pool_ids
     portfolio_pool_codes = {
         row.stock_code
-        for row in db.query(StockPoolStock).filter_by(pool_id=ps.stock_pool_id).all()
+        for row in db.query(StockPoolStock).filter(
+            StockPoolStock.pool_id.in_(portfolio_pool_ids(db, ps))).all()
     }
     for strat in strategies:
         # PIT 开启时 signal_universe=历史全域，放宽 ctx.stock_pool：当日历史成分

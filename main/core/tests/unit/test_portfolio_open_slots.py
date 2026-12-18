@@ -117,6 +117,47 @@ def test_industry_mode_falls_back_to_code_order_without_data():
     assert [o.stock_code for o in orders] == ["600001.SH"]
 
 
+def test_signal_strength_mode_prefers_longer_signal_over_industry():
+    """signal_strength 档：个股信号天数为主序，行业强弱只对同天数候选做次级仲裁。"""
+    codes = ["600001.SH", "600002.SH", "600003.SH"]
+    states, membership = {}, {}
+    # 行业强弱：600003 最强、600001 最弱（与信号天数相反）
+    for rank, code in enumerate(codes):
+        industry = "88100%d.SH" % rank
+        membership[code] = industry
+        states[industry] = {date(2025, 6, 16): IndustryState(
+            direction=1, strength=float(10 + rank * 40),
+            bull_dur=10 + rank * 20, bias_z=0.0, overbought=False)}
+    ind = IndustryTracker(states, membership)
+    port, ctx = _mk(max_holdings=1, max_positions=1,
+                    mode="signal_strength", ind=ind)
+    # 600001 信号已持续 9 天（最久），其余 0 天 → 600001 应拿名额
+    port._open_signal_first_seen[(1, "600001.SH")] = date(2025, 6, 8)
+    orders = _run(port, ctx, codes)
+    assert [o.stock_code for o in orders] == ["600001.SH"]
+
+
+def test_signal_strength_tie_broken_by_industry_then_code():
+    """信号天数相同时用行业强弱仲裁；行业缺失再退化为代码升序，仍确定性。"""
+    codes = ["600001.SH", "600002.SH", "600003.SH"]
+    states, membership = {}, {}
+    for rank, code in enumerate(codes):
+        industry = "88100%d.SH" % rank
+        membership[code] = industry
+        states[industry] = {date(2025, 6, 16): IndustryState(
+            direction=1, strength=float(10 + rank * 40),
+            bull_dur=10 + rank * 20, bias_z=0.0, overbought=False)}
+    ind = IndustryTracker(states, membership)
+    port, ctx = _mk(max_holdings=1, max_positions=1,
+                    mode="signal_strength", ind=ind)
+    # 三者信号天数都相同 → 行业最强的 600003 胜出
+    assert [o.stock_code for o in _run(port, ctx, codes)] == ["600003.SH"]
+    # 无行业数据 → 退化为代码升序
+    port2, ctx2 = _mk(max_holdings=1, max_positions=1,
+                      mode="signal_strength", ind=IndustryTracker({}, {}))
+    assert [o.stock_code for o in _run(port2, ctx2, codes)] == ["600001.SH"]
+
+
 def test_random_mode_is_reproducible_and_seeded():
     codes = _codes(30)
     port, ctx = _mk(max_holdings=5, max_positions=5, mode="random")
@@ -155,3 +196,4 @@ def test_slot_allocation_event_carries_rank_and_capacity():
     assert ev.param_value == 2.0        # 组合剩余容量
     assert ev.actual_value == 2.0       # 实际分配数
     assert "候选 3" in ev.message
+    assert "2 单（2 只不同股票）" in ev.message  # 去重只数口径可解释

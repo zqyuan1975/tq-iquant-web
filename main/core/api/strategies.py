@@ -22,6 +22,9 @@ from core.engine import period_semantics as period_sem
 from core.engine.industry_gate import INDUSTRY_MODES
 from core.engine.portfolio import OPEN_RANK_MODES
 from core.models import PortfolioStrategy, Strategy, StockPool, StockPoolStock, Formula
+from core.services.portfolio_pool_service import (
+    normalize_pool_ids, validate_pool_ids,
+)
 from core.services.strategy_service import (
     list_portfolios as _svc_list_portfolios,
     get_portfolio as _svc_get_portfolio,
@@ -123,6 +126,9 @@ class StrategyItem(BaseModel):
 class PortfolioCreate(BaseModel):
     name: str
     stock_pool_id: int
+    # 组合多股票池（2026-12-17）：完整池集合；None/缺省 = 仅 stock_pool_id（旧行为）。
+    # 提交时第一项同步进 stock_pool_id，保证只看主池的旧代码拿到有效池。
+    stock_pool_ids: list[int] | None = None
     benchmark_index: str = "000001.SH"
     # 市场多空门控（2026-11-18）：基准指数空头状态禁止开仓/加仓，持仓不强平。
     # None=请求未携带（编辑不动已有值 / 新建落默认 False）。
@@ -149,7 +155,8 @@ class PortfolioCreate(BaseModel):
     industry_bear_reduce_ratio: float | None = None
     industry_divergence_hint: bool | None = None
     # 开仓名额分配口径（P0，2026-12-07，组合 JSON 侧配置）：
-    # code_order=代码升序（默认，旧行为）/ random=固定种子打散 / industry=行业强弱。
+    # code_order=代码升序（默认，旧行为）/ random=固定种子打散 / industry=行业强弱 /
+    # signal_strength=信号持续天数优先（行业作次级仲裁）。
     # None=请求未携带（编辑不动已有值）。
     open_rank_mode: str | None = None
     open_rank_seed: int | None = None
@@ -228,21 +235,31 @@ class PortfolioCreate(BaseModel):
 
 
 def _effective_pool_codes(
-    db: Session, portfolio_pool_id: int | None, strategy_pool_id: int | None
+    db: Session,
+    portfolio_pool_ids_value: int | list[int] | None,
+    strategy_pool_id: int | None,
 ) -> set[str]:
-    """策略有效股票池成分：strategy_pool_id 非空用独立池，否则继承组合级。"""
-    pool_id = strategy_pool_id if strategy_pool_id is not None else portfolio_pool_id
-    if pool_id is None:
+    """策略有效股票池成分：strategy_pool_id 非空用独立池，否则继承组合池集合。"""
+    if strategy_pool_id is not None:
+        ids = [strategy_pool_id]
+    elif isinstance(portfolio_pool_ids_value, (list, tuple, set)):
+        ids = list(portfolio_pool_ids_value)
+    elif portfolio_pool_ids_value is not None:
+        ids = [portfolio_pool_ids_value]
+    else:
+        ids = []
+    if not ids:
         return set()
     return {
         row.stock_code
-        for row in db.query(StockPoolStock).filter_by(pool_id=pool_id).all()
+        for row in db.query(StockPoolStock)
+        .filter(StockPoolStock.pool_id.in_(ids)).all()
     }
 
 
 def _check_slave_pool_subset(
     db: Session,
-    portfolio_pool_id: int | None,
+    portfolio_pool_id: int | list[int] | None,
     slave_pool_id: int | None,
     master_pool_id: int | None,
     label: str = "",
@@ -265,7 +282,7 @@ def _check_slave_pool_subset(
 
 
 def _check_portfolio_slaves_subset(
-    db: Session, pid: int, portfolio_pool_id: int | None
+    db: Session, pid: int, portfolio_pool_id: int | list[int] | None
 ) -> str | None:
     """组合级池变更后，重校该组合内所有 (slave, master) 对的池子集约束。"""
     strategies = db.query(Strategy).filter(Strategy.portfolio_id == pid).all()
@@ -492,6 +509,12 @@ def _validate_portfolio(req: PortfolioCreate, db: Session) -> str | None:
                 f"收到 {req.risk_cooldown_days}")
     if not db.query(StockPool).filter(StockPool.id == req.stock_pool_id).first():
         return f"股票池 id={req.stock_pool_id} 不存在"
+    # 组合多池：请求携带时校验并归一化（主池置顶、去重）；空列表回落单池。
+    if getattr(req, "stock_pool_ids", None) is not None:
+        norm = normalize_pool_ids(req.stock_pool_ids, req.stock_pool_id)
+        msg = validate_pool_ids(db, norm, "组合")
+        if msg:
+            return msg
     # 子策略校验
     for idx, s in enumerate(req.strategies):
         if not s.name.strip():
@@ -570,8 +593,10 @@ def _validate_portfolio(req: PortfolioCreate, db: Session) -> str | None:
     for idx, s in enumerate(req.strategies):
         if s.role == "slave" and s.master_strategy_id is not None and 0 <= s.master_strategy_id < len(req.strategies):
             target = req.strategies[s.master_strategy_id]
+            _pool_ids = normalize_pool_ids(
+                getattr(req, "stock_pool_ids", None), req.stock_pool_id)
             msg = _check_slave_pool_subset(
-                db, req.stock_pool_id, s.stock_pool_id, target.stock_pool_id,
+                db, _pool_ids, s.stock_pool_id, target.stock_pool_id,
                 label=f"子策略[{idx}] ",
             )
             if msg:
@@ -609,7 +634,9 @@ def update_portfolio(pid: int, req: PortfolioCreate, db: Session = Depends(get_d
     if err_msg:
         return err(400, err_msg)
     # 组合级池变更会影响 slave 继承的有效池 → 重校既有主从对的子集约束。
-    sub_msg = _check_portfolio_slaves_subset(db, pid, req.stock_pool_id)
+    _pool_ids = normalize_pool_ids(
+        getattr(req, "stock_pool_ids", None), req.stock_pool_id)
+    sub_msg = _check_portfolio_slaves_subset(db, pid, _pool_ids)
     if sub_msg:
         return err(400, sub_msg)
     data = _svc_update_portfolio(db, pid, req)
@@ -766,9 +793,10 @@ def _validate_strategy(
             return "主策略角色必须为 master"
         # slave 有效池必须 ⊆ master 有效池（越界 → 该股永久无法开仓）
         ps = db.query(PortfolioStrategy).filter(PortfolioStrategy.id == pid).first()
-        portfolio_pool_id = ps.stock_pool_id if ps else None
+        from core.services.portfolio_pool_service import portfolio_pool_ids
+        portfolio_pool_set = portfolio_pool_ids(db, ps)
         msg = _check_slave_pool_subset(
-            db, portfolio_pool_id, req.stock_pool_id, master.stock_pool_id,
+            db, portfolio_pool_set, req.stock_pool_id, master.stock_pool_id,
         )
         if msg:
             return msg
@@ -788,10 +816,11 @@ def _validate_strategy(
         # 编辑的是 master：其股票池变更后，各 slave 有效池仍须 ⊆ 新 master 池
         if req.role == "master":
             ps = db.query(PortfolioStrategy).filter(PortfolioStrategy.id == pid).first()
-            portfolio_pool_id = ps.stock_pool_id if ps else None
+            from core.services.portfolio_pool_service import portfolio_pool_ids
+            portfolio_pool_set = portfolio_pool_ids(db, ps)
             for slave in slaves:
                 msg = _check_slave_pool_subset(
-                    db, portfolio_pool_id, slave.stock_pool_id, req.stock_pool_id,
+                    db, portfolio_pool_set, slave.stock_pool_id, req.stock_pool_id,
                     label=f"从策略 {slave.name} ",
                 )
                 if msg:

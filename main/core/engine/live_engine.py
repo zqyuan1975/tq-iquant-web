@@ -3094,20 +3094,35 @@ class LiveEngine:
                             id=link.portfolio_strategy_id).first()
                         if ps is None:
                             continue
-                        pool_id = int(ps.stock_pool_id) if ps.stock_pool_id else None
-                        if pool_id:
-                            port_pool_ids[ps.id] = pool_id
+                        from core.services.portfolio_pool_service import portfolio_pool_ids
+                        pids = portfolio_pool_ids(db, ps)
+                        # 单池保留旧缓存形状（int），多池才用 list，兼容既有
+                        # 只读断言与热更新路径。
+                        port_pool_ids[ps.id] = (
+                            pids[0] if len(pids) == 1 else pids)
                         for st in db.query(Strategy).filter_by(
                                 portfolio_id=ps.id).all():
-                            sid = int(st.stock_pool_id) if st.stock_pool_id else pool_id
-                            if sid:
+                            sid = (int(st.stock_pool_id) if st.stock_pool_id is not None
+                                   else (pids[0] if pids else None))
+                            if sid is not None:
                                 strategy_pool_ids[st.id] = sid
                     self._port_pool_ids = port_pool_ids
                     self._strategy_pool_ids = strategy_pool_ids
                 port_pool_ids = getattr(self, "_port_pool_ids", None) or {}
                 strategy_pool_ids = getattr(self, "_strategy_pool_ids", None) or {}
 
-                all_pool_ids = set(port_pool_ids.values()) | set(strategy_pool_ids.values())
+                # 缓存值既可能是列表（多池）也可能是单 int（旧路径/测试注入）。
+                def _expand_pool_ids(value):
+                    if value is None:
+                        return ()
+                    if isinstance(value, (list, tuple, set)):
+                        return value
+                    return (value,)
+
+                all_pool_ids = (
+                    set(pid for group in port_pool_ids.values()
+                        for pid in _expand_pool_ids(group))
+                    | set(strategy_pool_ids.values()))
                 if not all_pool_ids:
                     return
                 from core.models import StockPool, StockPoolStock
@@ -3150,10 +3165,7 @@ class LiveEngine:
                     if not getattr(port, "pool_pit_enabled", False):
                         continue
                     pid = getattr(port, "portfolio_id", None)
-                    own_pool_ids = set()
-                    own_pool_id = port_pool_ids.get(pid)
-                    if own_pool_id is not None:
-                        own_pool_ids.add(own_pool_id)
+                    own_pool_ids = set(_expand_pool_ids(port_pool_ids.get(pid)))
                     for ctx in getattr(port, "strategies", None) or []:
                         sid = strategy_pool_ids.get(ctx.strategy_id)
                         if sid is not None:
@@ -3175,12 +3187,14 @@ class LiveEngine:
                 removed_held: Dict[int, List[str]] = {}
                 for port in getattr(self.ctx, "portfolios", None) or []:
                     pid = getattr(port, "portfolio_id", None)
-                    pool_id = port_pool_ids.get(pid)
-                    if pool_id is not None:
+                    pool_ids = set(_expand_pool_ids(port_pool_ids.get(pid)))
+                    if pool_ids:
                         prev = set(self._pool_codes_by_portfolio.get(pid) or ())
-                        current = set(codes_by_pool[pool_id])
-                        if getattr(port, "pool_pit_enabled", False):
-                            current |= pit_codes_by_pool.get(pool_id, set())
+                        current: set = set()
+                        for _pid_ in pool_ids:
+                            current |= codes_by_pool.get(_pid_, set())
+                            if getattr(port, "pool_pit_enabled", False):
+                                current |= pit_codes_by_pool.get(_pid_, set())
                         # 本次被调出（且已不在历史成员并集内）的代码：若仍有持仓，
                         # 只发提醒、绝不代卖——退出交给既有卖出与风控（risk_only）。
                         gone = prev - current
@@ -12945,10 +12959,17 @@ class LiveEngine:
                         order.signal_name, order.quantity, order.price,
                         order.bar_time, self.session_id,
                     )
+                    # 2026-12-18：把名额语义写清楚——本 bar 分配的名额在该单失败后
+                    # 已释放（不占 _pending_orders），但**不做同 bar 二次回补**：
+                    # 放行单回 deferred 队列、下一根 bar 重走分配链；新信号单则需等
+                    # 下一 bar 信号仍在才重新排序。这与回测「失败当 bar 立即回补」
+                    # 存在时序差异，此处留痕便于复盘，不改任何下单行为。
                     self._rec_live(
                         "submit_error", "reject", portfolio, order,
-                        message="提交异常（单笔试错，不影响同批其它单），"
-                                "放行单回队重试",
+                        message="提交异常（单笔试错，不影响同批其它单）；"
+                                "本 bar 名额已释放，不做同 bar 回补——"
+                                "放行单回 deferred 队列下一 bar 重试，"
+                                "新信号单需下一 bar 仍在才重排（与回测当 bar 回补有时序差异）",
                     )
             # 放行单收尾：被闸门拦下（未提交）的放行单把 DB 行推到 canceled 终态，
             # 防止 deferred 行残留导致每次重启重复恢复（提交成功的单已在

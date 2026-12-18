@@ -24,6 +24,9 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from core.engine.pool_timeline import build_pool_timeline
+from core.services.portfolio_pool_service import (
+    portfolio_pool_ids, replace_portfolio_pools,
+)
 from core.models.live_session import LiveSession
 from core.models.live_session_portfolio import LiveSessionPortfolio
 from core.models.portfolio_strategy import PortfolioStrategy
@@ -338,6 +341,7 @@ def session_binding(db: Session, session_id: int) -> Dict[str, Any]:
             "portfolio_strategy_id": ps.id,
             "portfolio_name": ps.name,
             "stock_pool_id": ps.stock_pool_id,
+            "stock_pool_ids": portfolio_pool_ids(db, ps),
             "pool_code": pool.code if pool else None,
             "pool_kind": _kind(pool.code) if pool else None,
             "snapshot_id": snap.id if snap else None,
@@ -406,9 +410,12 @@ def bind_session(db: Session, session_id: int,
         before.append({
             "portfolio_strategy_id": ps.id,
             "stock_pool_id": ps.stock_pool_id,
+            "stock_pool_ids": portfolio_pool_ids(db, ps),
             "pool_pit_enabled": bool(ps.pool_pit_enabled),
         })
-        ps.stock_pool_id = pool.id
+        # 挂接版本池 = 把组合收敛到单一版本池（多池组合同样收敛）；
+        # 原池集合随 before 快照保留，unbind 可完整回退。
+        replace_portfolio_pools(db, ps.id, [pool.id])
         ps.pool_pit_enabled = True
     db.commit()
 
@@ -443,11 +450,17 @@ def unbind_session(db: Session, session_id: int,
         pool_id = item.get("stock_pool_id")
         if pool_id is not None and db.get(StockPool, pool_id) is None:
             raise PoolBindError("回退目标股票池不存在：%s" % pool_id)
-        ps.stock_pool_id = pool_id if pool_id is not None else ps.stock_pool_id
+        saved_ids = item.get("stock_pool_ids") or (
+            [pool_id] if pool_id is not None else [])
+        if saved_ids:
+            replace_portfolio_pools(db, ps.id, saved_ids)
+        elif pool_id is not None:
+            ps.stock_pool_id = pool_id
         ps.pool_pit_enabled = bool(item.get("pool_pit_enabled", False))
         restored.append({
             "portfolio_strategy_id": ps.id,
             "stock_pool_id": ps.stock_pool_id,
+            "stock_pool_ids": portfolio_pool_ids(db, ps),
             "pool_pit_enabled": bool(ps.pool_pit_enabled),
         })
     db.commit()

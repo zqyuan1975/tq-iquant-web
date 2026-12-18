@@ -348,9 +348,9 @@ def _cost_capacity_section(detail: dict) -> str:
     cards = [
         _kpi("交易成本合计", money(ex.get("total_cost")), sub="佣金+印花税+过户费"),
         _kpi("成本拖累占比", pct(ex.get("cost_drag_ratio")),
-             sub="成本 / 毛利（毛利=净收益+成本）"),
+             sub="成本 / 毛利（净收益 = 期末总资产 − 初始本金 + 累计出金）"),
         _kpi("成本 / 成交额", f"{num(ex.get('cost_bps'))} bps", sub="双边换手口径"),
-        _kpi("实现滑点" if is_realized else "相对收盘偏离",
+        _kpi("实现滑点（成交额加权）" if is_realized else "相对收盘偏离（成交额加权）",
              f"{num(slip_value)} bps",
              sub=("成交价 vs 滑点前开盘价（买卖同源）" if is_realized
                   else "成交价 vs 持仓快照隐含收盘价")),
@@ -358,27 +358,29 @@ def _cost_capacity_section(detail: dict) -> str:
              sub=f"最大单笔占净值 {pct(cap.get('max_trade_pct_equity'))}"),
     ]
 
-    cost_tbl = _table(
-        ["项目", "金额 / 数值"],
-        [
-            ["佣金", money(ex.get("commission"))],
-            ["印花税", money(ex.get("stamp_duty"))],
-            ["过户费", money(ex.get("transfer_fee"))],
-            ["合计", money(ex.get("total_cost"))],
-            ["成交额（双边）", money(ex.get("turnover"))],
-            ["日均净值", money(ex.get("avg_equity"))],
-            ["成本 / 日均净值", pct(ex.get("cost_to_avg_equity"))],
-        ],
-    )
+    cost_rows = [
+        ["佣金", money(ex.get("commission"))],
+        ["印花税", money(ex.get("stamp_duty"))],
+        ["过户费", money(ex.get("transfer_fee"))],
+        ["合计", money(ex.get("total_cost"))],
+        ["成交额（双边）", money(ex.get("turnover"))],
+        ["日均总资产（平均权益）", money(ex.get("avg_equity"))],
+        ["成本 / 日均总资产", pct(ex.get("cost_to_avg_equity"))],
+    ]
+    if ex.get("initial_capital") is not None:
+        cost_rows.append(["初始本金", money(ex.get("initial_capital"))])
+    if ex.get("total_withdraw"):
+        cost_rows.append(["累计出金（回加净收益）", money(ex.get("total_withdraw"))])
+    cost_tbl = _table(["项目", "金额 / 数值"], cost_rows)
     slip_rows = [["配置固定滑点（已在成交价内扣除）",
                   f"{num(sl.get('configured_bps'))} bps"]]
     if is_realized:
-        slip_rows.append(["实现滑点（成交价 vs 滑点前开盘价）",
+        slip_rows.append(["实现滑点（成交额加权，成交价 vs 滑点前开盘价）",
                           f"{num(sl.get('realized_slippage_bps'))} bps"])
         slip_rows.append(["与配置滑点差值（正=多付 / 少收）",
                           f"{num(sl.get('excess_bps'))} bps"])
     else:
-        slip_rows.append(["相对收盘偏离（负=成交价低于参考价）",
+        slip_rows.append(["相对收盘偏离（成交额加权，负=成交价低于参考价）",
                           f"{num(sl.get('realized_deviation_bps'))} bps"])
     slip_rows.append(["可匹配成交 / 总成交",
                       f"{sl.get('matched_trades') or 0} / "
@@ -393,10 +395,10 @@ def _cost_capacity_section(detail: dict) -> str:
         [
             ["成交笔数", str(cap.get("trades_count") or 0)],
             ["最大单笔成交额", money(cap.get("max_trade_amount"))],
-            ["最大单笔成交额 / 当日净值",
+            ["最大单笔成交额 / 当日总资产",
              pct(cap.get("max_amount_trade_pct_equity"))],
             ["单笔占净值峰值", pct(cap.get("max_trade_pct_equity"))],
-            ["平均单笔 / 当日净值", pct(cap.get("avg_trade_pct_equity"))],
+            ["平均单笔 / 当日总资产", pct(cap.get("avg_trade_pct_equity"))],
             [f"大额成交笔数（≥{pct(cap.get('large_trade_threshold_pct'))} 净值）",
              str(cap.get("large_trade_count") or 0)],
             ["大额成交额占比", pct(cap.get("large_trade_amount_ratio"))],
@@ -405,23 +407,25 @@ def _cost_capacity_section(detail: dict) -> str:
     )
     if is_realized:
         slip_note = (
-            "口径说明：实现滑点 = 成交价相对「滑点前开盘价」（成交写入时落库，"
+            "口径说明：实现滑点为<b>成交额加权</b>（每笔按成交额占匹配总额加权），"
+            "成交价相对「滑点前开盘价」（成交写入时落库，"
             "买卖同一来源）的偏离，已包含配置的固定滑点与规模冲击，可与配置滑点"
             f"直接相减；参考价覆盖 {sl.get('matched_trades') or 0} / "
             f"{sl.get('trades_count') or 0} 笔"
             + (f"，其余 {ref_missing} 笔无参考价未计入（不混算）。"
                if ref_missing > 0 else "。")
+            + "成交假设审计里的平均/中位/P95 滑点为逐笔等权，两者口径不同。"
         )
     else:
         slip_note = (
-            "口径说明：相对收盘偏离是成交价相对「持仓快照隐含收盘价（市值/数量）」的偏离——"
+            "口径说明：相对收盘偏离（成交额加权）是成交价相对「持仓快照隐含收盘价（市值/数量）」的偏离——"
             "买入比当日收盘，卖出因当日已清仓回退到前一交易日收盘；负值只表示成交价低于该参考价，"
             "不代表真实成交质量，配置的滑点仍已在成交价里扣过。"
             "历史记录无参考价，不可与配置滑点比较。"
         )
     note = (
         '<div class="meta"><div class="gen">' + slip_note
-        + "单笔仓位集中度仅按单笔成交额占当日净值比例衡量，不含成交量、盘口、参与率或冲击成本；"
+        + "单笔仓位集中度仅按单笔成交额占当日总资产比例衡量，不含成交量、盘口、参与率或冲击成本；"
         "占比峰值与最大单笔成交额通常不是同一笔；"
         f"≥{pct(cap.get('large_trade_threshold_pct'))} 记为大额。"
         "</div></div>"
@@ -897,7 +901,7 @@ def _execution_audit_section(detail: dict) -> str:
              "—" if audit.get("limit_fill_unfilled_rate") is None
              else ("%.2f%%" % (audit.get("limit_fill_unfilled_rate") * 100)),
              "开启" if audit.get("limit_fill_enabled") else "关闭")],
-        ["平均滑点 / 中位 / P95 (bps)",
+        ["平均滑点（逐笔等权） / 中位 / P95 (bps)",
          "样本 %s：%s" % (
              audit.get("slippage_samples") or 0,
              " / ".join(
@@ -985,6 +989,7 @@ def _overview(detail: dict) -> str:
             "code_order": "到达顺序（池内代码升序）",
             "random": "随机（固定种子）",
             "industry": "行业强弱排序",
+            "signal_strength": "信号强度排序",
         }.get(rank_mode or "", str(rank_mode or "未记录"))
         rank_text = (
             f"　名额口径：{esc(mode_label)}"
@@ -1485,7 +1490,7 @@ def _regime_states(d: dict) -> str:
                         None, None])
     return _table(
         ["市场状态", "周数", "占比", "策略收益", "基准收益", "超额",
-         "周胜率", "最大回撤", "换手（双边）", "成本/日均净值"], rows, row_cls)
+         "周胜率", "最大回撤", "换手（双边）", "成本/日均总资产"], rows, row_cls)
 
 
 def _opportunity(d: dict) -> str:
@@ -2030,7 +2035,9 @@ def _monthly_heat_chart(rb: dict) -> Optional[Tuple[str, dict]]:
          "label": f"≥ +{_edge(2 / 3):.1f}%"},
     ]
     option = {
-        "tooltip": {"trigger": "item", "formatter": "{b}<br/>收益率：{@[2]}%"},
+        # 报告内联运行时不解析 ECharts 的 {@[2]} 数值模板（会原样显示占位符），
+        # 用占位符交给 boot 脚本替换成读取 value[2] 的 formatter 函数。
+        "tooltip": {"trigger": "item", "formatter": "__TT_HEAT__"},
         "grid": {"left": 64, "right": 132, "top": 26, "bottom": 34},
         "xAxis": {"type": "category", "data": months,
                   "axisLabel": {"fontSize": 12}},
@@ -2078,14 +2085,9 @@ def _box_chart(rb: dict, key: str, name: str) -> Optional[Tuple[str, dict]]:
     option = {
         "tooltip": {
             "trigger": "item",
-            "formatter": (
-                f"{{b}}（{name}收益）<br/>"
-                "最大值：<b>{c5}</b>%<br/>"
-                "上四分位 Q3：{c4}%<br/>"
-                "中位数：<b>{c3}</b>%<br/>"
-                "下四分位 Q1：{c2}%<br/>"
-                "最小值：{c1}%"
-            ),
+            # {c1}~{c5} 是「系列索引」模板，箱线图只有 1 个 boxplot 系列，
+            # 内联运行时会把它们原样显示；改由 boot 脚本按 value 数组逐项格式化。
+            "formatter": "__TT_BOX_DAILY__" if name == "日" else "__TT_BOX_MONTH__",
         },
         "grid": {"left": 56, "right": 24, "top": 30, "bottom": 30, "containLabel": True},
         "xAxis": {"type": "category", "data": categories},
@@ -2280,7 +2282,7 @@ def _persistence_section(detail: dict, charts: List[Tuple[str, dict]]) -> str:
         ])
         m_cls.append([None, None, cls(y.get("nav_return")), "neg"] + [None] * 7)
     body.append("<h3>5.1 分年度指标矩阵（* 非完整自然年/YTD；† 样本不足 200 日；均不参与判定）</h3>")
-    body.append(_table(["年份", "收益区间", "收益（YTD不年化）", "最大回撤", "夏普", "卡玛", "胜率", "盈亏比", "换手×（双边）", "成本/日均净值", "仓位利用率"],
+    body.append(_table(["年份", "收益区间", "收益（YTD不年化）", "最大回撤", "夏普", "卡玛", "胜率", "盈亏比", "换手×（双边）", "成本/日均总资产", "仓位利用率"],
                        m_rows, m_cls) if m_rows else _empty("无年度数据"))
     body.append('<p class="note">收益、回撤与夏普从上年最后快照起算，包含跨年首个交易日；首个年度无更早快照时从本年首个快照起算。YTD 收益不年化。</p>')
 
@@ -2908,11 +2910,24 @@ def _params_snapshot_section(detail: dict) -> str:
     rank = snap.get("open_rank") or {}
     exe = snap.get("execution") or {}
     ca = snap.get("corporate_actions") or {}
+    # 2026-12-18：legacy 档 + run 级覆盖时，profile 单看会误判为「全关」；
+    # 把实际生效的开关一并列出（老记录缺键时不显示，保持旧报告逐字不变）。
+    exe_profile = _txt(exe.get("profile"))
+    _exe_label = {
+        "price_limit_check_enabled": "涨跌停校验",
+        "volume_limit_enabled": "成交量约束",
+        "volume_limit_ratio": "成交量占比",
+        "adaptive_slippage_enabled": "自适应滑点",
+        "daily_close_peak_enabled": "日末峰值保护",
+    }
+    _effective = [_exe_label.get(k, k) for k in (exe.get("effective_flags") or [])]
+    if _effective:
+        exe_profile += "（生效覆盖：" + "、".join(_effective) + "）"
     rows = [
         ["基准指数", _txt(snap.get("benchmark_index"))],
         ["初始资金", _num_money(snap.get("initial_capital"))],
         ["复权模式", _txt(snap.get("dividend_mode"))],
-        ["执行档位", _txt(exe.get("profile"))],
+        ["执行档位", exe_profile],
         ["名额分配", (f"{esc(rank.get('mode'))}（{esc(rank.get('version'))}）"
                   if rank.get("mode") else "—")],
         ["市场门控", "开" if snap.get("market_gate_enabled") else "关"],
@@ -2967,7 +2982,7 @@ _EVAL_ROWS = [
     ("information_ratio", "信息比率", "num"), ("up_capture_ratio", "上行捕获", "pct"),
     ("down_capture_ratio", "下行捕获", "pct"), ("excess_max_drawdown", "超额回撤", "pct"),
     ("excess_calmar_ratio", "超额卡玛", "num"),
-    ("annual_turnover", "年化换手（双边）", "turnover"), ("total_cost_ratio", "交易成本/日均净值", "pct"),
+    ("annual_turnover", "年化换手（双边）", "turnover"), ("total_cost_ratio", "交易成本/日均总资产", "pct"),
     ("avg_position_utilization", "平均仓位利用率", "pct"), ("empty_days_ratio", "空仓日占比", "pct"),
     ("max_single_weight", "最大单票权重", "pct"), ("hhi", "持仓集中度 HHI", "num"),
     ("max_consecutive_loss_days", "最长连亏天数", "int"),
@@ -3071,8 +3086,8 @@ section{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:16px 
 .kpi-label{font-size:12px;color:#6b7280}.kpi-value{font-size:19px;font-weight:700;margin-top:2px}
 .kpi-sub{font-size:11px;color:#9ca3af;margin-top:3px;min-height:14px}
 table{border-collapse:collapse;width:100%;font-size:12.5px;margin:8px 0 12px}
-th,td{border:1px solid #e5e7eb;padding:6px 8px;text-align:right;white-space:nowrap}
-th:first-child,td:first-child{text-align:left}th{background:#f3f4f6;color:#374151}
+th,td{border:1px solid #e5e7eb;padding:6px 8px;text-align:right;white-space:normal;overflow-wrap:break-word}
+th:first-child,td:first-child{text-align:left}th{background:#f3f4f6;color:#374151;white-space:nowrap}
 .pos{color:#c0392b}.neg{color:#1e7e4f}.error{color:#c0392b;font-weight:700}
 /* 勾稽自检「结果」列强调：通过=绿、需复核=琥珀、重点复核/失败=红 */
 .pass{color:inherit}.warn{color:#b45309;font-weight:700}.fail{color:#c0392b;font-weight:700}
@@ -3210,16 +3225,42 @@ def build_html_report(detail: dict, for_pdf: bool = False) -> str:
 var __CHARTS__ = __OPTIONS__;
 // 日期轴标签只显示月-日，避免拥挤
 function __datefmt(v){ return v ? String(v).slice(5) : v; }
-// JSON 无法携带函数：option 里写 '__FMT4__'/'__FMT4P__' 的占位符，
-// 这里递归替换成四位小数格式化函数（与详情页 tooltip/endLabel 同口径）。
+// JSON 无法携带函数：option 里写占位符，这里递归替换成函数。
+// '__FMT4__'/'__FMT4P__' → 四位小数（与详情页 tooltip/endLabel 同口径）；
+// tooltip 占位符 → 直接读 data.value 的 formatter，避免 ECharts 字符串模板把
+// {c1}~{c5} 当系列索引、把 {@[2]} 原样显示。
 function __fmt4(v){ return typeof v === 'number' ? v.toFixed(4) : v; }
 function __fmt4p(p){ var v = p && p.value; return typeof v === 'number' ? v.toFixed(4) : (v == null ? '' : v); }
+function __ttHeat(p){
+  var v = p && p.data && p.data.value;
+  var n = Array.isArray(v) ? v[2] : null;
+  var s = typeof n === 'number' ? ((n > 0 ? '+' : '') + n.toFixed(1) + '%') : '—';
+  return (p && p.name ? p.name : '') + '<br/>收益率：' + s;
+}
+function __ttBox(label){
+  return function(p){
+    var d = p && p.data;
+    var v = d && (d.value || d);
+    if (!Array.isArray(v)) v = [];
+    var f = function(x){ return typeof x === 'number' ? x.toFixed(1) + '%' : '—'; };
+    // ECharts boxplot 数值顺序：[最小, Q1, 中位数, Q3, 最大]
+    return (p && p.name ? p.name : '') + '（' + label + '收益）<br/>'
+      + '最大值：' + f(v[4]) + '<br/>'
+      + '上四分位 Q3：' + f(v[3]) + '<br/>'
+      + '中位数：' + f(v[2]) + '<br/>'
+      + '下四分位 Q1：' + f(v[1]) + '<br/>'
+      + '最小值：' + f(v[0]);
+  };
+}
 function __fixFmt(node){
   if (!node || typeof node !== 'object') return node;
   Object.keys(node).forEach(function(k){
     var v = node[k];
     if (v === '__FMT4__') node[k] = __fmt4;
     else if (v === '__FMT4P__') node[k] = __fmt4p;
+    else if (v === '__TT_HEAT__') node[k] = __ttHeat;
+    else if (v === '__TT_BOX_DAILY__') node[k] = __ttBox('日');
+    else if (v === '__TT_BOX_MONTH__') node[k] = __ttBox('月');
     else if (v && typeof v === 'object') __fixFmt(v);
   });
   return node;

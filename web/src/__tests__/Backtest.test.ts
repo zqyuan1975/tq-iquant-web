@@ -65,6 +65,7 @@ vi.mock('../api', () => ({
   getBacktestRunGroup: vi.fn(),
   getBacktestRunGroupAggregate: vi.fn(),
   cancelBacktestRunGroup: vi.fn(),
+  deleteBacktestRunGroup: vi.fn(),
   runMultiBacktest: vi.fn(),
 }))
 
@@ -90,6 +91,7 @@ import {
   recomputePersistenceAnalysis, getStockPools, compareBacktestPools,
   compareBacktestRecords, sendUserBlock, replaySignals,
   listBacktestRunGroups, getBacktestRunGroupAggregate, runMultiBacktest,
+  deleteBacktestRunGroup,
 } from '../api'
 
 const scrollTargets: any[] = []
@@ -205,6 +207,12 @@ describe('Backtest.vue — 列表视图', () => {
     const initArg = (echarts.init as any).mock.calls.at(-1)?.[0]
     expect(initArg).toBeInstanceOf(HTMLElement)
     expect((initArg as HTMLElement).style.height).toBe('320px')
+    // 回归点：归一净值 tooltip 走 valueFormatter，浮点原始值统一显示 4 位小数
+    const compareOption = (echarts.init as any).mock.results.at(-1)?.value
+      .setOption.mock.calls.at(-1)?.[0]
+    expect(typeof compareOption?.tooltip?.valueFormatter).toBe('function')
+    expect(compareOption.tooltip.valueFormatter(10.470103833333333)).toBe('10.4701')
+    expect(compareOption.tooltip.valueFormatter(null)).toBe('—')
     w.unmount()
   })
 
@@ -322,6 +330,35 @@ describe('Backtest.vue — 发起回测', () => {
     expect(arg.dividend_mode).toBe('exact')  // 默认不复权+显式公司行为
     expect(arg.bond_t0_enabled).toBe(false)  // 可转债 T+0 默认关
     expect(arg.bond_lot_enabled).toBe(false)  // 可转债 10 张取整默认关
+    // 高级选项四项默认勾选（2026-12-18），门槛比例 0.3；其余仍默认关
+    expect(arg.is_oos_gate_enabled).toBe(true)
+    expect(arg.oos_gate_min_ratio).toBe(0.3)
+    expect(arg.fee_reserve_enabled).toBe(true)
+    expect(arg.adaptive_slippage_enabled).toBe(true)
+    expect(arg.volume_limit_enabled).toBe(true)
+    expect(arg.daily_close_peak_enabled).toBe(false)
+    expect(arg.limit_fill_enabled).toBeUndefined()
+    vi.unstubAllGlobals()
+  })
+
+  it('高级选项四项默认勾选且门槛比例 0.3 → 展开面板可见、提交回落 ratio 0.3', async () => {
+    ;(runBacktest as any).mockResolvedValue({ record_id: 106 })
+    vi.stubGlobal('alert', () => {})
+    const w = mount(Backtest)
+    await flushPromises()
+    await w.find('button.btn-primary').trigger('click')  // 打开 Modal
+    await w.find('[data-field="advanced-toggle"]').trigger('click')
+    for (const key of ['is_oos_gate_enabled', 'fee_reserve_enabled', 'adaptive_slippage_enabled', 'volume_limit_enabled']) {
+      expect((w.find(`input[data-field="${key}"]`).element as HTMLInputElement).checked).toBe(true)
+    }
+    expect((w.find('input[data-field="oos_gate_min_ratio"]').element as HTMLInputElement).value).toBe('0.3')
+    expect((w.find('input[data-field="daily_close_peak_enabled"]').element as HTMLInputElement).checked).toBe(false)
+    await w.find('input[placeholder*="回测"]').setValue('DEFAULT_ADV_BT')
+    await w.find('.modal-actions button.btn-primary').trigger('click')
+    await flushPromises()
+    const arg = (runBacktest as any).mock.calls[0][0]
+    expect(arg.oos_gate_min_ratio).toBe(0.3)
+    expect(arg.is_oos_gate_enabled).toBe(true)
     vi.unstubAllGlobals()
   })
 
@@ -346,7 +383,7 @@ describe('Backtest.vue — 发起回测', () => {
     vi.unstubAllGlobals()
   })
 
-  it('高级选项勾选费用预留 + 自适应滑点 → 提交参数带 fee_reserve/adaptive 覆盖', async () => {
+  it('高级选项默认勾选的费用预留 + 自适应滑点 → 填写冲击系数后提交覆盖', async () => {
     ;(runBacktest as any).mockResolvedValue({ record_id: 101 })
     vi.stubGlobal('alert', () => {})
     const w = mount(Backtest)
@@ -576,7 +613,7 @@ describe('Backtest.vue — 发起回测', () => {
   })
 
   it('发起回测请求包含 evaluation_profile 与 OOS 门字段', async () => {
-    ;(runBacktest as any).mockResolvedValue({ record_id: 101, warnings: [], gate: { status: 'rejected', reasons: ['OOS 年化低于门槛'], min_ratio: 0.5 } })
+    ;(runBacktest as any).mockResolvedValue({ record_id: 101, warnings: [], gate: { status: 'rejected', reasons: ['OOS 年化低于门槛'], min_ratio: 0.3 } })
     const alertMock = vi.fn()
     vi.stubGlobal('alert', alertMock)
     const w = mount(Backtest)
@@ -589,8 +626,8 @@ describe('Backtest.vue — 发起回测', () => {
     // 切换评估口径为相对收益
     const profileSel = w.find('select[data-field="evaluation_profile"]')
     await profileSel.setValue('relative')
-    // 勾选 IS/OOS 采纳门槛
-    await w.find('input[data-field="is_oos_gate_enabled"]').setValue(true)
+    // IS/OOS 采纳门槛默认已勾选，比例默认 0.3
+    expect((w.find('input[data-field="is_oos_gate_enabled"]').element as HTMLInputElement).checked).toBe(true)
     await flushPromises()
     await w.find('.modal-actions button.btn-primary').trigger('click')  // 确定
     await flushPromises()
@@ -599,7 +636,7 @@ describe('Backtest.vue — 发起回测', () => {
     const arg = (runBacktest as any).mock.calls[0][0]
     expect(arg.evaluation_profile).toBe('relative')
     expect(arg.is_oos_gate_enabled).toBe(true)
-    expect(arg.oos_gate_min_ratio).toBe(0.5)
+    expect(arg.oos_gate_min_ratio).toBe(0.3)
     vi.unstubAllGlobals()
   })
 })
@@ -1331,7 +1368,7 @@ describe('Backtest.vue — 策略对比/摘要卡红涨绿跌', () => {
     expect(rowValue('超额最大回撤')).toBe('-3.20%')
     // 磨损与仓位
     expect(rowValue('年化换手率（双边）')).toBe('3.25×/年')
-    expect(rowValue('交易成本/日均净值')).toBe('0.2%')
+    expect(rowValue('交易成本/日均总资产')).toBe('0.2%')
     expect(rowValue('平均仓位利用率')).toBe('64.0%')
     expect(rowValue('空仓日占比')).toBe('10.0%')
     // 结构：无持仓明细（positions_json 老记录）→ null 显 —
@@ -2483,6 +2520,35 @@ describe('Backtest.vue — 危机Alpha 模块七~十二', () => {
     expect(new Set(colors).size).toBe(5)
   })
 
+  it('十一：低分维度的类型标签右移，避免与得分数字堆叠', async () => {
+    const { init } = await import('echarts')
+    const lowScoreCrisis = {
+      ...fiveTierCrisis,
+      data: {
+        ...fiveTierCrisis.data,
+        score: {
+          ...fiveTierCrisis.data.score,
+          dimensions: [
+            ...fiveTierCrisis.data.score.dimensions,
+            { 维度: '下尾相关', 类型: '对冲', 权重: 0.05, 得分: 0.0, 评级: '偏弱', 贡献: 0 },
+          ],
+        },
+      },
+    }
+    await mountDetail({ ...mockDetail, crisis_alpha: lowScoreCrisis })
+    const options = (init as any).mock.results.map((r: any) => r.value.setOption.mock.calls[0][0])
+    const dim = [...options].reverse().find((o: any) => o.yAxis?.type === 'category'
+      && Array.isArray(o.yAxis.data) && o.yAxis.data.includes('回撤独立性'))
+    expect(dim).toBeTruthy()
+    const lowIdx = dim.yAxis.data.indexOf('下尾相关')
+    expect(lowIdx).toBeGreaterThanOrEqual(0)
+    const lowLabel = dim.series[1].data[lowIdx].label
+    expect(lowLabel.position).toBe('right')
+    expect(lowLabel.offset[0]).toBeGreaterThanOrEqual(20)
+    const highLabel = dim.series[1].data[0].label
+    expect(highLabel.position).toBe('insideLeft')
+  })
+
   it('五档评级全覆盖：卓越/优秀/良好/尚可/偏弱 各自映射唯一 --score-N', async () => {
     const expected = ['卓越', '优秀', '良好', '尚可', '偏弱']
     expected.forEach((rating, i) => {
@@ -3473,14 +3539,63 @@ describe('Backtest.vue — 成本与单笔仓位滑点口径', () => {
       },
     })
     const text = w.text()
-    expect(text).toContain('实现滑点')
+    expect(text).toContain('实现滑点（成交额加权）')
     expect(text).toContain('成交价 vs 滑点前开盘价')
+    expect(text).toContain('按成交额加权')
     expect(text).toContain('与配置差值')
     expect(text).toContain('12.50 bps')
     expect(text).toContain('2.50 bps')
     expect(text).toContain('40 / 50 笔')
     expect(text).toContain('其余 10 笔无参考价')
+    expect(text).toContain('净收益 = 期末总资产 − 初始本金 + 累计出金')
+    expect(text).toContain('逐笔等权')
     expect(text).not.toContain('历史记录无参考价')
+    w.unmount()
+  })
+
+  it('成本拖累占比：展示累计出金回加与出金次数', async () => {
+    const w = await mountDetail({
+      ...mockDetail,
+      cost_capacity: {
+        ...ccBase,
+        explicit: {
+          ...ccBase.explicit,
+          initial_capital: 1_000_000,
+          total_withdraw: 5_000,
+          withdraw_events: 2,
+        },
+        slippage: {
+          source: 'ref_price', comparable_to_configured: true,
+          configured_bps: 10, realized_slippage_bps: 12.5,
+          realized_deviation_bps: 12.5, excess_bps: 2.5,
+          matched_trades: 50, trades_count: 50, ref_price_missing: 0,
+        },
+      },
+    })
+    const text = w.text()
+    expect(text).toContain('已回加累计出金')
+    expect(text).toContain('equity_cap 出金 2 次')
+    expect(text).toContain('日均总资产（平均权益）')
+    expect(text).toContain('成本 / 日均总资产')
+    w.unmount()
+  })
+
+  it('成交假设审计：滑点均值标注逐笔等权并展示口径说明', async () => {
+    const w = await mountDetail({
+      ...mockDetail,
+      execution_audit: {
+        fills: 2, defer_events: 0, defer_rate: 0,
+        price_limit_defer: 0, no_market_data_defer: 0, volume_cap_defer: 0,
+        limit_not_filled: 0, volume_cap_shrink: 0, volume_reduction_ratio: 0,
+        amount_cap_hits: 0, amount_cap_hit_rate: 0, single_open_budget_hits: 0,
+        pending_order_expired: 0, slippage_avg_bps: 12.34,
+        slippage_median_bps: 10, slippage_p95_bps: 20,
+        slippage_caliber_note: '此处平均/中位/P95 滑点为逐笔等权（每笔成交权重相同，不按成交额加权）',
+        open_gap_histogram: { labels: [], counts: [], samples: 0, mean: null },
+      },
+    })
+    expect(w.text()).toContain('平均（逐笔等权）')
+    expect(w.find('[data-test="execution-slippage-note"]').text()).toContain('逐笔等权')
     w.unmount()
   })
 
@@ -3605,7 +3720,7 @@ describe('Backtest.vue — 口径标记与资金池折叠', () => {
     expect(warn.text()).toContain('容量模型 v1')
     expect(warn.text()).toContain('流动性旧')
     expect(warn.text()).not.toContain('滑点旧')
-    expect(warn.text()).toContain('需可比请用 prev5d_avg 重跑')
+    expect(warn.text()).toContain('需可比请用「前5日均量」口径重跑')
     w.unmount()
   })
 
@@ -4032,6 +4147,34 @@ describe('Backtest.vue — 多组合回测', () => {
     expect(member2.data[1]).toBe(Number((210000 / 200000).toFixed(4)))
     // 旧聚合（成员无 series）才显示旧版本提示
     expect(w.find('[data-test="run-group-chart-legacy-note"]').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('运行组行有删除按钮：运行中禁用；完成后确认调用删除接口并刷新列表', async () => {
+    vi.stubGlobal('confirm', () => true)
+    const groups = [
+      { id: 6, name: 'zh01', status: 'running', error_message: null, pairing_plan_id: null,
+        aggregate_frozen: false, params_snapshot: null, started_at: null, finished_at: null },
+      { id: 5, name: 'zh01', status: 'completed', error_message: null, pairing_plan_id: null,
+        aggregate_frozen: true, params_snapshot: null, started_at: null, finished_at: null },
+    ]
+    ;(listBacktestRunGroups as any).mockResolvedValue(groups)
+    ;(deleteBacktestRunGroup as any).mockResolvedValue(undefined)
+    const w = mount(Backtest)
+    await flushPromises()
+    await w.find('[data-test="run-groups"] button').trigger('click')
+    await flushPromises()
+
+    const btns = w.findAll('[data-test="run-group-delete"]')
+    expect(btns.length).toBe(2)
+    // 第一个是运行中的 #6 → 禁用；第二个是已完成 #5 → 可点
+    expect(btns[0].attributes('disabled')).toBeDefined()
+    expect(btns[1].attributes('disabled')).toBeUndefined()
+
+    await btns[1].trigger('click')
+    await flushPromises()
+    expect(deleteBacktestRunGroup).toHaveBeenCalledWith(5)
+    expect(w.find('[data-test="run-group-feedback"]').text()).toContain('已删除多组合回测批 #5')
     w.unmount()
   })
 })

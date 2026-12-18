@@ -111,9 +111,12 @@ class _Req:
     def __init__(self, name="svc_test", start=date(2026, 7, 29), end=date(2026, 7, 31),
                  dividend_mode="front", fee_reserve_enabled=False,
                  adaptive_slippage_enabled=None, slippage_impact_coef=None,
+                 volume_limit_enabled=None, volume_limit_ratio=None,
                  bond_t0_enabled=False, bond_lot_enabled=False,
                  daily_close_peak_enabled=False, liquidity_caliber=None,
-                 slippage_caliber=None, max_order_amount=None):
+                 slippage_caliber=None, max_order_amount=None,
+                 execution_profile=None, limit_fill_enabled=False,
+                 is_oos_gate_enabled=False, oos_gate_min_ratio=0.5):
         self.name = name
         self.start_date = start
         self.end_date = end
@@ -121,12 +124,18 @@ class _Req:
         self.fee_reserve_enabled = fee_reserve_enabled
         self.adaptive_slippage_enabled = adaptive_slippage_enabled
         self.slippage_impact_coef = slippage_impact_coef
+        self.volume_limit_enabled = volume_limit_enabled
+        self.volume_limit_ratio = volume_limit_ratio
         self.bond_t0_enabled = bond_t0_enabled
         self.bond_lot_enabled = bond_lot_enabled
         self.daily_close_peak_enabled = daily_close_peak_enabled
         self.liquidity_caliber = liquidity_caliber
         self.slippage_caliber = slippage_caliber
         self.max_order_amount = max_order_amount
+        self.execution_profile = execution_profile
+        self.limit_fill_enabled = limit_fill_enabled
+        self.is_oos_gate_enabled = is_oos_gate_enabled
+        self.oos_gate_min_ratio = oos_gate_min_ratio
 
 
 def _req(**kw):
@@ -1153,6 +1162,46 @@ def test_run_backtest_still_completed_when_persistence_fails(db_session, monkeyp
            .filter_by(backtest_record_id=rec.id).one())
     assert row.status == "failed"
     assert "persistence_boom" in row.error
+    # 记录翻 completed 之前分析结果已落库：详情立刻带出 failed 行（不是空白）
+    detail = svc.get_record_detail(db_session, rec.id)
+    assert detail["persistence"]["status"] == "failed"
+
+
+def test_run_backtest_completes_only_after_post_analyses_ready(db_session, monkeypatch):
+    """回归：派生分析必须在记录翻 completed 之前同步跑完。
+
+    否则列表轮询/详情会先看到「已完成」，而持续性检验（收尾链最后一块）
+    仍空白/计算中，表现为「回测完成后才开始计算、然后才有结果」。
+    """
+    ps, _ = _seed(db_session)
+    _patch_data_layer(monkeypatch, _NO_TRADES_RESULT)
+    seen = {}
+
+    def _capture(db, record_id, *a, **kw):
+        rec = db.get(BacktestRecord, record_id)
+        seen["status"] = rec.status
+        seen["completed_at"] = rec.completed_at
+        seen["progress"] = svc.run_progress(record_id)
+        return None
+
+    monkeypatch.setattr(svc, "safe_compute_persistence", _capture)
+    rid = svc.run_backtest(db_session, ps, _req())["record_id"]
+    assert seen["status"] == "running"
+    assert seen["completed_at"] is None
+    assert (seen["progress"] or {}).get("stage") == "派生分析"
+    rec = db_session.get(BacktestRecord, rid)
+    assert rec.status == "completed"
+    assert rec.completed_at is not None
+
+
+def test_run_multi_completes_after_member_analyses():
+    """多组合：成员/组翻 completed 的代码位于成员派生分析之后（时序回归）。"""
+    import inspect
+
+    src = inspect.getsource(svc.run_multi_backtest)
+    analysis_at = src.index("compute_post_backtest_analyses(")
+    assert analysis_at < src.index('rec.status = "completed"')
+    assert analysis_at < src.index('group.status = "completed"')
 
 
 def test_ensure_pool_clone_copies_params_and_swaps_pool(db_session):
@@ -1222,6 +1271,45 @@ def test_build_params_snapshot_includes_dividend_mode():
     snap2 = json.loads(svc.build_params_snapshot(
         ps, dividend_mode="back", data_start="2015-01-05"))
     assert snap2["data_start_date"] == "2015-01-05"
+
+
+def test_open_rank_snapshot_freezes_industry_cap_and_keeps_version():
+    """2026-12-18：同行业上限口径冻结入快照，但不升版本（旧记录不判 stale）。"""
+    cfg = {
+        "open_rank_mode": "industry",
+        "open_rank_seed": 20261207,
+        "industry_rank_enabled": True,
+        "industry_max_per_industry": 3,
+    }
+    built = svc.build_open_rank_snapshot(cfg)
+    assert built["mode"] == "industry"
+    assert built["industry_rank_enabled"] is True
+    assert built["industry_max_per_industry"] == 3
+    # 缺省按旧行为解释，不让补齐字段制造假漂移
+    default = svc.build_open_rank_snapshot(None)
+    assert default["mode"] == "code_order"
+    assert default["industry_rank_enabled"] is False
+    assert default["industry_max_per_industry"] == 0
+    # 非法值夹取为 0
+    assert svc.build_open_rank_snapshot(
+        {"industry_max_per_industry": "bad"})["industry_max_per_industry"] == 0
+
+    ps = SimpleNamespace(
+        benchmark_index="000300.SH", initial_capital=Decimal("1000000"),
+        max_drawdown=Decimal("0.2"), daily_loss_limit=Decimal("0.05"),
+        max_holdings=10, min_commission=Decimal("5"),
+        buy_commission_rate=Decimal("0.00025"), sell_commission_rate=Decimal("0.00025"),
+        stamp_duty_rate=Decimal("0.0005"), slippage=Decimal("0"),
+        trading_session="full", stock_pool_id=2,
+    )
+    snap = json.loads(svc.build_params_snapshot(
+        ps, dividend_mode="exact", open_rank=built))
+    assert snap["open_rank"]["industry_rank_enabled"] is True
+    assert snap["open_rank"]["industry_max_per_industry"] == 3
+    # 版本不变 → 历史 v1 记录不会被误判 stale
+    assert snap["open_rank"]["version"] == svc.OPEN_RANK_VERSION
+    version, mode, stale = svc.open_rank_from_snapshot(json.dumps(snap))
+    assert mode == "industry" and stale is False
 
 
 def test_build_params_snapshot_includes_equity_cap_mode():
@@ -1575,15 +1663,26 @@ def test_run_backtest_calls_crisis_alpha_after_main_commit(db_session, monkeypat
 
     def _capture(db, record_id, ps_arg, snaps, start, end):
         seen["record_id"] = record_id
-        seen["status_at_call"] = db.get(BacktestRecord, record_id).status
+        rec = db.get(BacktestRecord, record_id)
+        seen["status_at_call"] = rec.status
+        seen["completed_at_at_call"] = rec.completed_at
         seen["snapshot_count"] = len(snaps)
+        # 数据已 commit（不是仅 pending）：分析内部 rollback 不会弄丢回测结果
+        seen["db_snapshot_count"] = (
+            db.query(BacktestDailySnapshot)
+            .filter_by(backtest_record_id=record_id, target_type="portfolio")
+            .count()
+        )
         seen["start"] = start
         seen["end"] = end
 
     monkeypatch.setattr(svc, "safe_compute_crisis_alpha", _capture)
     result = svc.run_backtest(db_session, ps, _req())
     assert seen["record_id"] == result["record_id"]
-    assert seen["status_at_call"] == "completed"
+    # 派生分析在主数据 commit 之后、记录翻 completed 之前同步执行
+    assert seen["status_at_call"] == "running"
+    assert seen["completed_at_at_call"] is None
+    assert seen["db_snapshot_count"] == 2
     assert seen["snapshot_count"] == 2
     assert seen["start"] == _req().start_date
     assert seen["end"] == _req().end_date
@@ -2273,7 +2372,8 @@ _SNAPSHOT_KEYS = {
     "benchmark_index", "initial_capital", "max_drawdown", "daily_loss_limit",
     "max_holdings", "min_commission", "buy_commission_rate",
     "sell_commission_rate", "stamp_duty_rate", "transfer_fee_rate", "slippage", "trading_session",
-    "stock_pool_id", "dividend_mode", "position_sizing",
+    # 组合多池（2026-12-17）：冻结完整池集合，单池组合=[stock_pool_id]
+    "stock_pool_id", "stock_pool_ids", "dividend_mode", "position_sizing",
     "price_limit_check_enabled", "volume_limit_enabled", "volume_limit_ratio",
     "adaptive_slippage_enabled", "slippage_impact_coef",
     "cash_enhance_enabled", "cash_enhance_equity_threshold",
@@ -2386,6 +2486,7 @@ def test_params_snapshot_round_trips_source_attributes(db_session, monkeypatch):
     assert data["slippage_caliber"] == "same_day_bar"
     assert data["slippage_caliber_source"] == "default"
     assert data["benchmark_index"] == ps.benchmark_index
+    assert data["stock_pool_ids"] == [ps.stock_pool_id]  # 单池组合回落主池
     assert data["trading_session"] == ps.trading_session
     assert int(data["max_holdings"]) == ps.max_holdings
     assert int(data["stock_pool_id"]) == ps.stock_pool_id
@@ -2484,6 +2585,45 @@ def test_run_backtest_fee_reserve_and_adaptive_slippage_run_level_wiring(db_sess
     svc.run_backtest(db_session, ps, _req())
     assert seen2["fee_reserve"] is False
     assert seen2["adaptive"] is False
+
+
+def test_run_backtest_execution_snapshot_reflects_run_overrides(db_session, monkeypatch):
+    """2026-12-18：profile=legacy 但 run 级覆盖开了成交量/自适应滑点时，
+    params_snapshot.execution 必须写实际生效开关（不再只写全关的 legacy 档）。
+    撮合行为不变：这里只校验快照与 Portfolio 装配值，不改引擎入参语义。
+    """
+    ps, _ = _seed(db_session)
+    _patch_data_layer(monkeypatch, _NO_TRADES_RESULT)
+    seen = {}
+
+    def _capture(self, portfolio, **kw):
+        seen["volume"] = portfolio.volume_limit_enabled
+        seen["ratio"] = portfolio.volume_limit_ratio
+        seen["adaptive"] = portfolio.adaptive_slippage_enabled
+        seen["peak"] = kw.get("daily_close_peak_enabled")
+        return _NO_TRADES_RESULT
+
+    monkeypatch.setattr(svc.BacktestEngine, "run", _capture)
+    rid = svc.run_backtest(
+        db_session, ps,
+        _req(volume_limit_enabled=True, volume_limit_ratio=0.05,
+             adaptive_slippage_enabled=True, daily_close_peak_enabled=False),
+    )["record_id"]
+    assert seen["volume"] is True
+    assert seen["ratio"] == Decimal("0.05")
+    assert seen["adaptive"] is True
+    assert seen["peak"] is False
+    snap = json.loads(db_session.get(BacktestRecord, rid).params_snapshot)
+    exe = snap["execution"]
+    assert exe["profile"] == "legacy"  # 档位名不变，partial_fill/first_bar 仍关
+    assert exe["partial_fill_enabled"] is False
+    assert exe["first_bar_no_fill"] is False
+    assert exe["volume_limit_enabled"] is True
+    assert exe["adaptive_slippage_enabled"] is True
+    assert exe["daily_close_peak_enabled"] is False
+    assert Decimal(exe["volume_limit_ratio"]) == Decimal("0.05")
+    assert "volume_limit_enabled" in exe["effective_flags"]
+    assert "adaptive_slippage_enabled" in exe["effective_flags"]
 
 
 def test_run_backtest_daily_close_peak_flag_wiring(db_session, monkeypatch):
@@ -2612,6 +2752,47 @@ def test_capacity_warning_no_suggestion_for_fixed_sizing():
     warns = svc.build_capacity_warnings(trades, klines, {}, "fixed", None)
     assert any("容量预警" in w for w in warns)
     assert not any("equity_cap" in w for w in warns)
+
+
+def _adv_klines(days, volumes, close=10.0):
+    return {"000001.SZ": {"1d": pl.DataFrame({
+        "datetime": [datetime.combine(d, datetime.min.time()) for d in days],
+        "Close": [Decimal(str(close))] * len(days),
+        "Volume": volumes,
+    })}}
+
+
+def test_capacity_adv_uses_previous_20_trading_days_only():
+    """ADV = 成交日之前最近 20 个交易日日均成交额（不含当日、不用全期均值）。
+
+    30 个交易日：前 9 天放巨量 10 万/天，后 21 天 1000/天；成交日在最后一天、
+    当日故意放天量 1000 万（若含当日会被抬到失真）。前 20 日窗口 = 第 10~29 天
+    （索引 9~28）全部 1000/天 → ADV=1000，成交 1500 → 150%（触发预警）。
+    若用全期均值 30700 → 4.9%（漏报），可区分。
+    """
+    days = [date(2026, 1, 1) + timedelta(days=i) for i in range(30)]
+    volumes = [10_000] * 9 + [100] * 20 + [1_000_000]  # Close=10 → 金额 10万/1000/1000万
+    klines = _adv_klines(days, volumes, close=10.0)
+    trade = SimpleNamespace(
+        stock_code="000001.SZ", amount=Decimal("1500"), trade_type="BUY",
+        bar_time=datetime.combine(days[-1], datetime.min.time()))
+    adv = svc.build_capacity_profile([trade], klines, {})["adv"]
+    assert adv is not None
+    assert adv["adv"] == pytest.approx(1000.0)
+    assert adv["ratio"] == pytest.approx(1.5)
+    assert adv["hit"] is True
+    assert adv["caliber"] == "prev20d_rolling"
+    assert adv["window_days"] == 20
+
+
+def test_capacity_adv_skips_trade_without_prior_history():
+    """首日成交（成交日前无行情）→ 不使用未来数据，该笔不参与 ADV（adv=None）。"""
+    days = [date(2026, 1, 1) + timedelta(days=i) for i in range(5)]
+    klines = _adv_klines(days, [100] * 5, close=10.0)
+    trade = SimpleNamespace(
+        stock_code="000001.SZ", amount=Decimal("1500"), trade_type="BUY",
+        bar_time=datetime.combine(days[0], datetime.min.time()))
+    assert svc.build_capacity_profile([trade], klines, {})["adv"] is None
 
 
 def _snap(d, total, cash=Decimal("0"), bench=None):
@@ -4158,6 +4339,85 @@ def test_cost_capacity_mixed_records_exclude_missing_ref():
     assert sl["matched_amount"] == pytest.approx(10100.0)
     # 只算有参考价的那笔：+1% = 100bps，未被无参考价样本稀释
     assert sl["realized_slippage_bps"] == pytest.approx(100.0)
+
+
+def test_cost_capacity_drag_uses_initial_capital_even_single_snapshot():
+    """成本拖累占比净收益基数改用 initial_capital：首日成交只有 1 条快照也可算。"""
+    snaps = [_cc_snap(date(2026, 7, 29), 101000)]
+    trades = [_cc_trade("BUY", 10.1, 1000, cost=5.0)]
+
+    ex = svc.build_cost_capacity(
+        snaps, trades, {"initial_capital": "100000"})["explicit"]
+
+    assert ex["net_profit_basis"] == "initial_capital"
+    assert ex["initial_capital"] == pytest.approx(100000.0)
+    assert ex["total_withdraw"] == pytest.approx(0.0)
+    # 净收益 = 101000 − 100000 = 1000（旧逻辑 1 条快照 → None）
+    assert ex["net_profit"] == pytest.approx(1000.0)
+    assert ex["gross_profit"] == pytest.approx(1005.0)
+    assert ex["cost_drag_ratio"] == pytest.approx(round(5.0 / 1005.0, 4))
+
+
+def test_cost_capacity_drag_falls_back_without_initial_capital():
+    """旧记录缺 initial_capital：保持「末条快照 − 首条快照」，单条快照仍为空。"""
+    snaps = [_cc_snap(date(2026, 7, 29), 101000)]
+    ex = svc.build_cost_capacity(
+        snaps, [_cc_trade("BUY", 10.1, 1000, cost=5.0)], {})["explicit"]
+
+    assert ex["net_profit_basis"] == "first_snapshot"
+    assert ex["net_profit"] is None
+    assert ex["cost_drag_ratio"] is None
+
+
+def test_cost_capacity_re_adds_equity_cap_distribute_withdraw():
+    """equity_cap distribute 出金回加：出金前总资产 − 当日快照 = 出金额，
+    净收益 = 期末总资产 − 初始本金 + 累计出金；非 distribute 事件不计入。"""
+    day1, day2 = date(2026, 7, 29), date(2026, 7, 30)
+    snaps = [_cc_snap(day1, 100000), _cc_snap(day2, 101000)]
+    decisions = [
+        # 出金前总资产 106000，日终扣 5000 后快照 101000
+        SimpleNamespace(
+            gate="equity_cap", action="distribute",
+            bar_time=datetime.combine(day2, datetime.min.time()),
+            actual_value=106000.0, param_value=100000.0),
+        # 同闸门但未出金（现金不足）不计入
+        SimpleNamespace(
+            gate="equity_cap", action="skip",
+            bar_time=datetime.combine(day1, datetime.min.time()),
+            actual_value=100000.0, param_value=100000.0),
+    ]
+    trades = [_cc_trade("BUY", 10.1, 1000, cost=5.0, day=day2)]
+
+    ex = svc.build_cost_capacity(
+        snaps, trades,
+        {"initial_capital": 100000, "equity_cap_mode": "distribute"},
+        decisions=decisions)["explicit"]
+
+    assert ex["total_withdraw"] == pytest.approx(5000.0)
+    assert ex["withdraw_events"] == 1
+    # 净收益 = 101000 − 100000 + 5000 = 6000
+    assert ex["net_profit"] == pytest.approx(6000.0)
+    assert ex["gross_profit"] == pytest.approx(6005.0)
+    assert ex["cost_drag_ratio"] == pytest.approx(round(5.0 / 6005.0, 4))
+
+
+def test_cost_capacity_slippage_is_amount_weighted_and_declared():
+    """成本栏实现滑点 = 成交额加权（按金额占比加权，非逐笔等权）并标注 weighting。"""
+    snaps = [
+        _cc_snap(date(2026, 7, 29), 100000),
+        _cc_snap(date(2026, 7, 30), 100000),
+    ]
+    trades = [
+        _cc_trade("BUY", 10.10, 100, ref_price=10.0),   # 100bps，成交额 1010
+        _cc_trade("SELL", 9.99, 1000, ref_price=10.0),  # 10bps，成交额 9990
+    ]
+    sl = svc.build_cost_capacity(
+        snaps, trades, {"slippage": 0.001})["slippage"]
+
+    assert sl["weighting"] == "amount_weighted"
+    # (100×1010 + 10×9990) / 11000 ≈ 18.2636bps；逐笔等权会是 55bps（输出四舍五入 2 位）
+    assert sl["realized_slippage_bps"] == pytest.approx(
+        round((0.01 * 1010 + 0.001 * 9990) / 11000 * 10000, 2))
 
 
 def test_capital_caliber_caps_denominator_after_nav_reaches_capacity():

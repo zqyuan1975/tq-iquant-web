@@ -83,7 +83,49 @@ def snapshot_payload(flags: dict) -> dict:
     payload["version"] = flags.get("version", EXECUTION_PROFILE_VERSION)
     ratio = flags.get("volume_limit_ratio")
     payload["volume_limit_ratio"] = str(ratio) if ratio is not None else None
+    # 2026-12-18：单条回测的 run 级覆盖/组合生效值可能让 legacy 档内的个别开关
+    # 实际打开。把被生效值改写的键列出来，避免快照只写 profile=legacy 造成误读。
+    # 该键不进 fingerprint（fingerprint 只看真实开关值），故不影响增量接缝判定。
+    if flags.get("effective_flags"):
+        payload["effective_flags"] = list(flags["effective_flags"])
     return payload
+
+
+# 可被 run 级覆盖 / 组合默认改写的执行开关（顺序固定，便于审计逐项比对）。
+EFFECTIVE_FLAG_KEYS = (
+    "price_limit_check_enabled",
+    "volume_limit_enabled",
+    "volume_limit_ratio",
+    "adaptive_slippage_enabled",
+    "daily_close_peak_enabled",
+)
+
+
+def overlay_effective_flags(flags: dict, **effective) -> dict:
+    """把实际生效的执行开关写回档位展开字典，供快照/审计使用。
+
+    这里只改快照用的展开字典，**不改撮合行为**：引擎读取的 ``run_options``
+    只消费 partial_fill/first_bar_no_fill/口径/限价/随机滑点等键，volume/
+    adaptive/peak 由 service 层在 Portfolio 实例上装配。value=None 表示
+    「多组合取值不一致 / 无从判定」，保留档位默认值并在快照中如实留白。
+    """
+    out = dict(flags)
+    applied: list[str] = []
+    for key in EFFECTIVE_FLAG_KEYS:
+        val = effective.get(key)
+        if val is None:
+            continue
+        # ratio 保留 Decimal/原值，由 snapshot_payload 统一转 JSON 安全字符串
+        out[key] = val if key == "volume_limit_ratio" else bool(val)
+        applied.append(key)
+    if out.get("volume_limit_enabled") and out.get("volume_limit_ratio") is None:
+        out["volume_limit_ratio"] = DEFAULT_VOLUME_LIMIT_RATIO
+    if not out.get("volume_limit_enabled"):
+        out["volume_limit_ratio"] = None
+    if applied:
+        out["effective_flags"] = sorted(
+            set(out.get("effective_flags") or ()) | set(applied))
+    return out
 
 
 def fingerprint(flags: dict) -> str:

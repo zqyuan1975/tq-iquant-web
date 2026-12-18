@@ -84,6 +84,57 @@ def test_drift_detected_and_run_level_fields_ignored(db_session):
     assert drift["block_enabled"] is False
 
 
+def test_open_rank_mode_drift_detected(db_session, monkeypatch):
+    """名额分配口径在组合 JSON 侧，原漂移比对漏掉 → 回测 industry / 实盘 code_order 无提示。"""
+    from core.services import portfolio_settings
+
+    ps = _mk_ps(db_session)
+    rec = _mk_record(db_session, ps.id, {
+        "open_rank": {
+            "version": "open_rank_v1",
+            "mode": "industry",
+            "seed": 20261207,
+            "industry_rank_enabled": True,
+            "industry_max_per_industry": 3,
+        },
+    })
+    session = _mk_session(db_session, rec.id)
+    # 当前组合设置：code_order + 无行业上限 → mode/enabled/cap 三项漂移
+    monkeypatch.setattr(portfolio_settings, "get_industry_settings", lambda pid: {
+        "open_rank_mode": "code_order",
+        "open_rank_seed": 20261207,
+        "industry_rank_enabled": False,
+        "industry_max_per_industry": 2,
+    })
+    drift = svc.compute_params_drift(db_session, session)
+    assert drift["drifted"] is True
+    names = [f["field"] for f in drift["fields"]]
+    assert "open_rank.mode" in names
+    assert "open_rank.industry_rank_enabled" in names
+    assert "open_rank.industry_max_per_industry" in names
+    # seed 相同 → 不报漂移
+    assert "open_rank.seed" not in names
+
+
+def test_open_rank_old_snapshot_missing_fields_no_false_drift(db_session, monkeypatch):
+    """旧记录 open_rank 块缺行业上限字段 → 按当时默认解释，不制造假漂移。"""
+    from core.services import portfolio_settings
+
+    ps = _mk_ps(db_session)
+    rec = _mk_record(db_session, ps.id, {
+        "open_rank": {"version": "open_rank_v1", "mode": "code_order", "seed": None},
+    })
+    session = _mk_session(db_session, rec.id)
+    monkeypatch.setattr(portfolio_settings, "get_industry_settings", lambda pid: {
+        "open_rank_mode": "code_order",
+        "open_rank_seed": 20261207,
+        "industry_rank_enabled": False,
+        "industry_max_per_industry": 2,
+    })
+    drift = svc.compute_params_drift(db_session, session)
+    assert drift["drifted"] is False and drift["fields"] == []
+
+
 def test_numeric_normalization_avoids_false_positive(db_session):
     ps = _mk_ps(db_session, initial_capital="500000.00")
     rec = _mk_record(db_session, ps.id, {

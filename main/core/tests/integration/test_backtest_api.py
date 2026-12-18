@@ -12,7 +12,7 @@ from core.models import (
     Base, StockPool, StockPoolStock, Formula, FormulaSignal,
     PortfolioStrategy, Strategy, BacktestRecord,
     BacktestTrade, BacktestDailySnapshot, BacktestEvaluation,
-    BacktestCrisisAlpha,
+    BacktestCrisisAlpha, BacktestRunGroup,
 )
 import core.api.backtest as bt_api
 import core.services.backtest_service as svc
@@ -567,6 +567,47 @@ def test_delete_record_running_returns_409(client):
     still = db.get(BacktestRecord, rid)
     assert still is not None
     assert still.status == "running"
+    db.close()
+
+
+def test_delete_run_group_not_found(client):
+    """DELETE /run-groups/9999 → 404。"""
+    c, _ = client
+    body = c.delete("/api/backtest/run-groups/9999").json()
+    assert body["code"] == 404
+
+
+def test_delete_run_group_running_409_and_completed_200(client):
+    """运行中批 → 409 且不删；已完成批 → 级联删成员记录后 200。"""
+    c, Session = client
+    db = Session()
+    g_run = BacktestRunGroup(name="运行中批", status="running")
+    g_done = BacktestRunGroup(name="已完成批", status="completed")
+    db.add_all([g_run, g_done])
+    db.commit()
+    gid_run, gid_done = g_run.id, g_done.id
+    rec = BacktestRecord(
+        portfolio_strategy_id=1, name="成员", start_date=date(2026, 1, 1),
+        end_date=date(2026, 2, 1), status="completed", run_group_id=gid_done,
+    )
+    db.add(rec)
+    db.commit()
+    rid = rec.id
+    db.close()
+
+    body = c.delete(f"/api/backtest/run-groups/{gid_run}").json()
+    assert body["code"] == 409
+    assert "运行中" in body["message"]
+    db = Session()
+    assert db.get(BacktestRunGroup, gid_run) is not None
+    db.close()
+
+    resp = c.delete(f"/api/backtest/run-groups/{gid_done}")
+    assert resp.status_code == 200
+    assert resp.json()["code"] == 0
+    db = Session()
+    assert db.get(BacktestRunGroup, gid_done) is None
+    assert db.get(BacktestRecord, rid) is None
     db.close()
 
 
@@ -1709,7 +1750,8 @@ def test_build_csv_split_label_and_metrics_capacity_fields():
         "record": {"id": 1, "name": "r"},
         "evaluations": {},
         "cost_capacity": {
-            "explicit": {"cost_bps": 12.5},
+            "explicit": {"cost_bps": 12.5, "initial_capital": 100000,
+                         "total_withdraw": 5000, "net_profit": 8000},
             "slippage": {"configured_bps": 10, "comparable_to_configured": True,
                          "realized_slippage_bps": 12},
             "capacity": {"max_amount_trade_pct_equity": 0.05,
@@ -1717,6 +1759,9 @@ def test_build_csv_split_label_and_metrics_capacity_fields():
                          "large_trade_count": 3},
         },
     }, "metrics")
-    assert "最大单笔成交额/当日净值(%)" in metrics_csv
+    assert "最大单笔成交额/当日总资产(%)" in metrics_csv
     assert "5.0" in metrics_csv
-    assert "实现滑点(bps)" in metrics_csv
+    assert "实现滑点(成交额加权)(bps)" in metrics_csv
+    assert "初始本金(元)" in metrics_csv
+    assert "累计出金(回加净收益)(元)" in metrics_csv
+    assert "净收益(期末总资产-初始本金+累计出金)(元)" in metrics_csv

@@ -6,6 +6,7 @@ from .formula import Formula
 from .formula_signal import FormulaSignal
 from .portfolio_strategy import PortfolioStrategy
 from .strategy import Strategy
+from .portfolio_pool import PortfolioPool
 from .backtest_record import BacktestRecord
 from .chan_order_sheet import ChanOrderSheet
 from .chan_backtest_run import ChanBacktestRun

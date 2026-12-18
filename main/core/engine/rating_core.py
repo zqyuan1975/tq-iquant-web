@@ -5,6 +5,13 @@
 §12（逐行公式真值，含 ``WO`` 的 ROUND、``180/3.1416``、``偏离分_空``）
 与 §13（超买超卖重定义：250 日滚动 z、不含当日、多空对称、k=2.5）。
 
+相对 ``tqgate_py_v2`` 的口径变更（版本号 → ``tqgate_py_v3``）：
+
+- 形态分由「JJ 命中 10 / 否则 0」改为连续评分（0–10）：
+  ``均线排列（0–4，方向性均线间距 / ATR14）+ MA26 带位置与乖离强度（0–6）``；
+  旧 ``JJ`` / ``bear_pattern`` 仍保留为满分特例（命中=10），方向状态机不变
+  （仍用 ``JJ`` 覆盖为状态 2），因此门控/评级方向、持续天数均不变，仅强度口径变化。
+
 相对 ``tqgate_py_v1`` 的三处口径修正（版本号 → ``tqgate_py_v2``）：
 
 1. 方向取 ``m_enh``（原文输出行 ``多头强度:IF(UP_ENH,…)`` 的口径），
@@ -22,7 +29,12 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-RATING_FORMULA_VERSION = "tqgate_py_v2"
+RATING_FORMULA_VERSION = "tqgate_py_v3"
+# 形态分（v3）参数：ATR 归一窗口 / 最小归一单位 / 排列与回踩满分
+PATTERN_ATR_WINDOW = 14
+PATTERN_MIN_UNIT = 0.0005      # 0.05%，防 ATR=0 除零
+PATTERN_ALIGN_MAX = 4.0
+PATTERN_PULLBACK_MAX = 6.0
 # 最小根数：不足不输出方向（MA288 预热 288 根 + 余量，§12 M3）
 MIN_BARS = 300
 # 超买超卖：乖离率 250 日滚动 z 分数（不含当日），多空对称，k=2.5（§13 方案 A）
@@ -227,6 +239,42 @@ def compute_rating_frame(ohlcv, min_bars: int = MIN_BARS) -> pd.DataFrame:
     bear_pattern = _and(_count(_gt(_ref(C, 1), _ref(al, 1)).astype(float), 5) == 5,
                         _gt(ao, bo), _gt(bo, zo), _gt(zo, co), _lt(C, bo))
 
+    # 形态分（v3，连续 0–10）：多空镜像
+    #   排列分 0–4：三组均线间距按方向取正，间距 / ATR14% 线性得 1/3 分
+    #   回踩分 0–6：收盘在 MA26 带内(0)~上方(1) * (1 - 0.5*超带上延，ATR 计)
+    prev_c = C.shift(1)
+    tr = pd.concat(
+        [H - L, (H - prev_c).abs(), (L - prev_c).abs()], axis=1).max(axis=1)
+    atr14 = tr.rolling(
+        PATTERN_ATR_WINDOW, min_periods=PATTERN_ATR_WINDOW).mean()
+    pat_unit = (atr14 / C).clip(lower=PATTERN_MIN_UNIT)
+    pat_valid = (pat_unit.notna() & ao.notna() & bo.notna()
+                 & zo.notna() & co.notna())
+
+    def _norm_gap(a: pd.Series, b: pd.Series) -> pd.Series:
+        return ((a / b - 1.0) / pat_unit).clip(0, 1).fillna(0.0)
+
+    align_long = (_norm_gap(ao, bo) + _norm_gap(bo, zo)
+                  + _norm_gap(zo, co)) / 3.0 * PATTERN_ALIGN_MAX
+    align_short = (_norm_gap(bo, ao) + _norm_gap(zo, bo)
+                   + _norm_gap(co, zo)) / 3.0 * PATTERN_ALIGN_MAX
+    band = (ah - al).where((ah - al) > 0)
+    hold_long = ((C - al) / band).clip(0, 1).fillna(0.0)
+    hold_short = ((ah - C) / band).clip(0, 1).fillna(0.0)
+    ext_long = (np.maximum(0.0, (C - ah) / ao)
+                / (2.0 * pat_unit)).clip(0, 1).fillna(0.0)
+    ext_short = (np.maximum(0.0, (al - C) / ao)
+                 / (2.0 * pat_unit)).clip(0, 1).fillna(0.0)
+    pull_long = (PATTERN_PULLBACK_MAX * hold_long
+                 * (1.0 - 0.5 * ext_long))
+    pull_short = (PATTERN_PULLBACK_MAX * hold_short
+                  * (1.0 - 0.5 * ext_short))
+    # 均线/ATR 未齐（<288 根预热期）记 0；旧 JJ / bear_pattern 命中保留满分特例
+    up_pattern = (align_long + pull_long).where(
+        pat_valid, 0.0).clip(0, 10).mask(jj.fillna(False), 10.0)
+    dn_pattern = (align_short + pull_short).where(
+        pat_valid, 0.0).clip(0, 10).mask(bear_pattern.fillna(False), 10.0)
+
     ang_long = _if(_le(jd, 8), 0,
                    _if(_le(jd, 15), (jd - 8) / 7 * 10,
                        np.minimum(20, 10 + (jd - 15) / 5 * 10)))
@@ -238,7 +286,6 @@ def compute_rating_frame(ohlcv, min_bars: int = MIN_BARS) -> pd.DataFrame:
                       + _gt(C, zo).astype(float) + _gt(C, co).astype(float)) / 4 * 20
     up_ma_count = (_lt(ao, bo).astype(float) + _lt(bo, zo).astype(float)
                    + _lt(zo, co).astype(float))
-    up_pattern = _if(jj, 10, 0)
     up_volume = _if(vol_up, 10, _if(up_enh, 5, 0))
     up_str = pd.Series(np.minimum(
         ang_long.fillna(0) + ma_pts_long.fillna(0) + price_pts_long
@@ -258,7 +305,6 @@ def compute_rating_frame(ohlcv, min_bars: int = MIN_BARS) -> pd.DataFrame:
                        + _lt(C, zo).astype(float) + _lt(C, co).astype(float)) / 4 * 20
     dn_ma_count = (_gt(ao, bo).astype(float) + _gt(bo, zo).astype(float)
                    + _gt(zo, co).astype(float))
-    dn_pattern = _if(bear_pattern, 10, 0)
     dn_volume = _if(vol_down, 10, _if(down_enh, 5, 0))
     dn_str = pd.Series(np.minimum(
         ang_short.fillna(0) + ma_pts_short.fillna(0) + price_pts_short

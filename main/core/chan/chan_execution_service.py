@@ -454,14 +454,17 @@ def create_sheet(db, payload: Dict[str, Any]) -> Dict[str, Any]:
     snapshot["entry_gates"] = ((three_step or {}).get("entry_gates")
                                or _ep.get("entry_gates") or {})
     snapshot["hold_switches"] = _ep.get("hold_switches") or {}
-    # 确认口径留痕（2026-12-02）：建单时 30 分钟确认用的口径与真正确认的那一根，
-    # 事后不必翻判定留档反推。缺省 last_bar / 14:30（历史单语义不变）。
+    # 确认口径留痕（2026-12-02；2026-12-16 扩四档）：建单时 30 分钟确认用的口径
+    # 与真正确认的那一根，事后不必翻判定留档反推。缺省 last_bar / 14:30（历史单
+    # 语义不变）。白名单取 ``chan_confirm_mode.MODES`` 单一出口，四档全留真值，
+    # 不再把 state_bar / alive_bar 降级记成 last_bar（否则审计追溯失真）。
     try:
         from .chan_engine_runner import confirm_mode_cfg
         _cm = str(payload.get("confirm_mode") or confirm_mode_cfg()).strip()
     except Exception:  # noqa: BLE001
         _cm = "last_bar"
-    if _cm not in ("last_bar", "any_bar"):
+    from .chan_confirm_mode import MODES as _CONFIRM_MODES
+    if _cm not in _CONFIRM_MODES:
         _cm = "last_bar"
     snapshot["confirm_mode"] = _cm
     snapshot["confirm_bar"] = (payload.get("confirm_bar")

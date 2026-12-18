@@ -68,12 +68,12 @@ beforeEach(() => {
   ;(getStrategies as any).mockResolvedValue(mockStrategies)
 })
 
-// 新股票池选择器：点触发器 → 点目标选项（替代旧 select.setValue）
+// 组合级多股票池选择器：点触发器 → 点目标选项（第一项即主池 stock_pool_id）
 async function selectPool(w: any, value = 1) {
-  const trigger = w.find('[data-field="stock_pool_id"]')
+  const trigger = w.find('[data-field="stock_pool_ids"]')
   if (!trigger.exists()) throw new Error('pool trigger not found')
   await trigger.trigger('click')
-  const options = w.findAll(`[data-test="pool-option"][data-value="${value}"]`)
+  const options = w.findAll(`[data-test="pool-multi-option"][data-value="${value}"]`)
   const option = options[options.length - 1]
   if (!option) throw new Error(`pool option ${value} not found`)
   await option.trigger('click')
@@ -141,7 +141,7 @@ describe('Portfolios.vue — 组合列表（树状）', () => {
     await w.find('button.btn-primary').trigger('click')  // +新建组合
     expect(w.find('.modal-overlay').exists()).toBe(true)
     expect(w.text()).toContain('新建组合')
-    expect(w.find('[data-field="stock_pool_id"]').exists()).toBe(true)
+    expect(w.find('[data-field="stock_pool_ids"]').exists()).toBe(true)
     // 股票池改用可搜索选择器，不再把全部池平铺进原生 select
     expect(w.findAll('select').some(s => s.html().includes('tq自选'))).toBe(false)
     expect(w.text()).not.toContain('添加子策略')
@@ -184,6 +184,9 @@ describe('Portfolios.vue — 组合列表（树状）', () => {
     // transfer_fee_rate=0.00001 → 显示 0.001（百分比）
     const transferInput = w.find('input[data-field="transfer_fee_rate"]')
     expect(Number((transferInput.element as HTMLInputElement).value)).toBeCloseTo(0.001, 6)
+    // 新建默认最大持仓数 20（2026-12-18 与子策略 max_positions=20 对齐）
+    const holdingsInput = w.find('input[data-field="max_holdings"]')
+    expect(Number((holdingsInput.element as HTMLInputElement).value)).toBe(20)
 
     await w.find('input[data-field="name"]').setValue('ROUND_TRIP')
     await selectPool(w, 1)
@@ -199,6 +202,7 @@ describe('Portfolios.vue — 组合列表（树状）', () => {
     // 金额不转
     expect(arg.min_commission).toBe(5)
     expect(arg.initial_capital).toBe(2000000)
+    expect(arg.max_holdings).toBe(20)  // 数量字段不转百分比
     // 新建默认滑点 0.2%（落库为比例 0.002）
     expect(arg.slippage).toBeCloseTo(0.002, 6)
     // select 字段保持字符串/原值，不被 Number() 转成 NaN
@@ -222,12 +226,15 @@ describe('Portfolios.vue — 组合列表（树状）', () => {
     const arg = (createPortfolio as any).mock.calls[0][0]
     expect(arg.name).toBe('NEW_PS')
     expect(arg.strategies).toEqual([])
-    // #4 自适应滑点默认关；系数带 showIf 隐藏 → 不随默认提交（undefined）
-    expect(arg.adaptive_slippage_enabled).toBe(false)
-    expect(arg.slippage_impact_coef).toBeUndefined()
+    // 执行真实感三项默认开启（2026-12-18）；可见的系数/占比随默认提交
+    expect(arg.price_limit_check_enabled).toBe(true)
+    expect(arg.volume_limit_enabled).toBe(true)
+    expect(arg.volume_limit_ratio).toBeCloseTo(0.05)
+    expect(arg.adaptive_slippage_enabled).toBe(true)
+    expect(arg.slippage_impact_coef).toBeCloseTo(0.1)
   })
 
-  it('勾选自适应滑点并改冲击系数 25% → 提交 enabled=true / coef=0.25', async () => {
+  it('默认开启的自适应滑点改冲击系数 25% → 提交 enabled=true / coef=0.25', async () => {
     ;(createPortfolio as any).mockResolvedValue({ id: 99 })
     const w = mount(Portfolios)
     await flushPromises()
@@ -342,6 +349,91 @@ describe('Portfolios.vue — 组合列表（树状）', () => {
     expect(arg.open_rank_mode).toBe('industry')
   })
 
+  it('新建组合名额分配口径默认 code_order：下拉有选中值且提交携带该字段（不留空白/断链）', async () => {
+    ;(createPortfolio as any).mockResolvedValue({ id: 99 })
+    const w = mount(Portfolios)
+    await flushPromises()
+    await w.find('button.btn-primary').trigger('click')  // 新建组合
+    await flushPromises()
+
+    const sel = w.find('select[data-field="open_rank_mode"]')
+    expect(sel.exists()).toBe(true)
+    // 修复前空表单缺该键 → v-model=undefined → 原生 select 显示空白（首项虽渲染但无选中）
+    expect((sel.element as HTMLSelectElement).value).toBe('code_order')
+    // 四档齐全（含 signal_strength），否则界面能选的档位少于后端支持
+    const values = sel.findAll('option').map(o => (o.element as HTMLOptionElement).value)
+    expect(values).toEqual(['code_order', 'random', 'industry', 'signal_strength'])
+
+    await w.find('input[data-field="name"]').setValue('RANK_DEFAULT')
+    await selectPool(w, 1)
+    await w.find('.modal-actions button.btn-primary').trigger('click')
+    await flushPromises()
+    expect(createPortfolio).toHaveBeenCalledTimes(1)
+    const arg = (createPortfolio as any).mock.calls[0][0]
+    expect(arg.open_rank_mode).toBe('code_order')
+  })
+
+  it('补齐固定种子/背离看板 UI：默认 20261207 与关闭，随机档可见，提交携带', async () => {
+    ;(createPortfolio as any).mockResolvedValue({ id: 99 })
+    const w = mount(Portfolios)
+    await flushPromises()
+    await w.find('button.btn-primary').trigger('click')  // 新建组合
+    await flushPromises()
+
+    const seed = w.find('input[data-field="open_rank_seed"]')
+    expect(seed.exists()).toBe(true)
+    expect((seed.element as HTMLInputElement).value).toBe('20261207')
+    // v-show 加在父 .field-row 上，本版本 DOMWrapper.isVisible 不向上追溯 → 直接查父元素样式
+    expect(seed.element.parentElement?.getAttribute('style') || '').toContain('display: none')
+    await w.find('select[data-field="open_rank_mode"]').setValue('random')
+    expect(seed.element.parentElement?.getAttribute('style') || '').not.toContain('display: none')
+
+    const hint = w.find('input[data-field="industry_divergence_hint"]')
+    expect(hint.exists()).toBe(true)
+    expect((hint.element as HTMLInputElement).checked).toBe(false)
+
+    await seed.setValue('12345')
+    await hint.setValue(true)
+    await w.find('input[data-field="name"]').setValue('SEED_TEST')
+    await selectPool(w, 1)
+    await w.find('.modal-actions button.btn-primary').trigger('click')
+    await flushPromises()
+
+    expect(createPortfolio).toHaveBeenCalledTimes(1)
+    const arg = (createPortfolio as any).mock.calls[0][0]
+    expect(arg.open_rank_seed).toBe(12345)
+    expect(arg.industry_divergence_hint).toBe(true)
+  })
+
+  it('编辑回显固定种子/背离开关；切回非随机档不携带 seed（不覆盖已存值）', async () => {
+    ;(updatePortfolio as any).mockResolvedValue({ id: 1 })
+    ;(getPortfolioDetail as any).mockResolvedValue({
+      ...mockPortfolios[0],
+      industry_settings: {
+        open_rank_mode: 'random', open_rank_seed: 777,
+        industry_divergence_hint: true,
+      },
+    })
+    const w = mount(Portfolios)
+    await flushPromises()
+    await w.findAll('button').find(b => b.text() === '编辑')!.trigger('click')
+    await flushPromises()
+
+    const seed = w.find('input[data-field="open_rank_seed"]')
+    expect((seed.element as HTMLInputElement).value).toBe('777')
+    const hint = w.find('input[data-field="industry_divergence_hint"]')
+    expect((hint.element as HTMLInputElement).checked).toBe(true)
+
+    await w.find('select[data-field="open_rank_mode"]').setValue('code_order')
+    await w.find('.modal-actions button.btn-primary').trigger('click')
+    await flushPromises()
+
+    const arg = (updatePortfolio as any).mock.calls[0][1]
+    expect(arg.open_rank_mode).toBe('code_order')
+    expect('open_rank_seed' in arg).toBe(false)
+    expect(arg.industry_divergence_hint).toBe(true)
+  })
+
   it('点某行[删除] → 调 deletePortfolio(id)', async () => {    ;(deletePortfolio as any).mockResolvedValue(null)
     vi.stubGlobal('confirm', () => true)
     const w = mount(Portfolios)
@@ -402,12 +494,13 @@ describe('Portfolios.vue — 子策略（树状子行 + 弹窗）', () => {
     const newSubBtn = w.findAll('button').find(b => b.text().includes('新建子策略'))!
     await newSubBtn.trigger('click')
 
-    // 默认 capital_ratio=0.6 → 显示 60
+    // 新建默认 capital_ratio=100% / max_positions=20 / single_open_ratio=5%
     const capInput = w.find('input[data-field="capital_ratio"]')
-    expect(Number((capInput.element as HTMLInputElement).value)).toBe(60)
-    // max_positions 是数量 → 显示 5，不转
+    expect(Number((capInput.element as HTMLInputElement).value)).toBe(100)
     const posInput = w.find('input[data-field="max_positions"]')
-    expect(Number((posInput.element as HTMLInputElement).value)).toBe(5)
+    expect(Number((posInput.element as HTMLInputElement).value)).toBe(20)
+    const srInput = w.find('input[data-field="single_open_ratio"]')
+    expect(Number((srInput.element as HTMLInputElement).value)).toBe(5)
 
     await w.find('input[data-field="name"]').setValue('NEW_S')
     await w.find('select[data-field="formula_id"]').setValue('1')
@@ -418,8 +511,70 @@ describe('Portfolios.vue — 子策略（树状子行 + 弹窗）', () => {
     const args = (createStrategy as any).mock.calls[0]
     expect(args[0]).toBe(1)  // pid
     expect(args[1].name).toBe('NEW_S')
-    expect(args[1].capital_ratio).toBeCloseTo(0.6)  // 转回小数
-    expect(args[1].max_positions).toBe(5)           // 数量不转
+    expect(args[1].capital_ratio).toBeCloseTo(1.0)  // 转回小数
+    expect(args[1].max_positions).toBe(20)          // 数量不转
+    expect(args[1].single_open_ratio).toBeCloseTo(0.05)
+  })
+
+  it('单仓占比动态计算：改最大持仓/资金占比自动均分，提示显示匹配与建议值', async () => {
+    const w = mount(Portfolios)
+    await flushPromises()
+    await expandFirst(w)
+    const newSubBtn = w.findAll('button').find(b => b.text().includes('新建子策略'))!
+    await newSubBtn.trigger('click')
+
+    // 新建默认 100 / 20 / 5 → 三者自洽，提示匹配
+    expect(w.find('[data-test="position-fit-hint"]').text()).toContain('匹配')
+    expect(w.find('[data-test="position-fit-bar"]').text()).toContain('5%')
+
+    // 改最大持仓 40 → 单仓占比自动变 2.5%（100 ÷ 40）
+    await w.find('input[data-field="max_positions"]').setValue('40')
+    await flushPromises()
+    expect(Number((w.find('input[data-field="single_open_ratio"]').element as HTMLInputElement).value)).toBeCloseTo(2.5)
+    expect(w.find('[data-test="position-fit-hint"]').text()).toContain('匹配')
+
+    // 改资金占比 60（仍 40 仓）→ 自动变 1.5%
+    await w.find('input[data-field="capital_ratio"]').setValue('60')
+    await flushPromises()
+    expect(Number((w.find('input[data-field="single_open_ratio"]').element as HTMLInputElement).value)).toBeCloseTo(1.5)
+  })
+
+  it('单仓占比手工设定后不再被自动覆盖；不匹配时提示谁生效且不拦保存', async () => {
+    ;(createStrategy as any).mockResolvedValue({ id: 21 })
+    const w = mount(Portfolios)
+    await flushPromises()
+    await expandFirst(w)
+    const newSubBtn = w.findAll('button').find(b => b.text().includes('新建子策略'))!
+    await newSubBtn.trigger('click')
+
+    // 手工设 5%（默认已是 5%，需先改再改回以触发手工标记）
+    await w.find('input[data-field="single_open_ratio"]').setValue('6')
+    await w.find('input[data-field="single_open_ratio"]').setValue('5')
+    await flushPromises()
+    // 改持仓数为 40，手工态不应自动重算为 2.5
+    await w.find('input[data-field="max_positions"]').setValue('40')
+    await flushPromises()
+    expect(Number((w.find('input[data-field="single_open_ratio"]').element as HTMLInputElement).value)).toBe(5)
+    const hint = w.find('[data-test="position-fit-hint"]').text()
+    expect(hint).toContain('不匹配')
+    expect(hint).toContain('200%')       // 40 × 5% = 200% > 100%
+    expect(hint).toContain('不拦截')     // 回测口径：不校验、以单仓占比定量
+
+    // 点“按持仓数均分”恢复自动并重算为 2.5%
+    await w.find('[data-action="apply-single-ratio"]').trigger('click')
+    await flushPromises()
+    expect(Number((w.find('input[data-field="single_open_ratio"]').element as HTMLInputElement).value)).toBeCloseTo(2.5)
+
+    // 不匹配不拦保存：设置最大持仓 40 / 单仓 5% 后仍能提交，落库值原样
+    await w.find('input[data-field="single_open_ratio"]').setValue('5')
+    await w.find('input[data-field="name"]').setValue('MISMATCH_S')
+    await w.find('select[data-field="formula_id"]').setValue('1')
+    await w.find('.modal-actions button.btn-primary').trigger('click')
+    await flushPromises()
+    expect(createStrategy).toHaveBeenCalledTimes(1)
+    const arg = (createStrategy as any).mock.calls[0][1]
+    expect(arg.max_positions).toBe(40)
+    expect(arg.single_open_ratio).toBeCloseTo(0.05)
   })
 
   it('新建子策略默认加仓阈值为 -1（任何价都加）', async () => {
@@ -477,6 +632,38 @@ describe('Portfolios.vue — 子策略（树状子行 + 弹窗）', () => {
     expect(args[2].capital_ratio).toBeCloseTo(0.6)  // 转回小数
   })
 
+  it('补齐 14:50 反转处置：新建默认与合法两档，编辑回显 hold 并原样提交', async () => {
+    ;(getStrategies as any).mockResolvedValue([
+      { ...mockStrategies[0], reversal_disposition: 'hold' },
+    ])
+    ;(updateStrategy as any).mockResolvedValue({ id: 10 })
+    const w = mount(Portfolios)
+    await flushPromises()
+    await expandFirst(w)
+
+    const newSubBtn = w.findAll('button').find(b => b.text().includes('新建子策略'))!
+    await newSubBtn.trigger('click')
+    const sel = w.find('select[data-field="reversal_disposition"]')
+    expect(sel.exists()).toBe(true)
+    expect((sel.element as HTMLSelectElement).value).toBe('close_next_open')
+    expect(sel.findAll('option').map(o => (o.element as HTMLOptionElement).value))
+      .toEqual(['close_next_open', 'hold'])
+
+    const cancelBtn = w.findAll('.modal-actions button').find(b => b.text() === '取消')!
+    await cancelBtn.trigger('click')
+    const editBtn = w.findAll('.strategy-sub-row button').find(b => b.text() === '编辑')!
+    await editBtn.trigger('click')
+    await flushPromises()
+
+    const editSel = w.find('select[data-field="reversal_disposition"]')
+    expect((editSel.element as HTMLSelectElement).value).toBe('hold')
+    await w.find('.modal-actions button.btn-primary').trigger('click')
+    await flushPromises()
+
+    const arg = (updateStrategy as any).mock.calls[0][2]
+    expect(arg.reversal_disposition).toBe('hold')
+  })
+
   it('点子策略子行[删除] → 调 deleteStrategy(pid, sid)', async () => {
     ;(deleteStrategy as any).mockResolvedValue({ code: 0, data: null })
     vi.stubGlobal('confirm', () => true)
@@ -528,13 +715,15 @@ describe('Portfolios.vue — 执行真实感与策略增强', () => {
     expect(w.text()).toContain('执行真实感')
     expect(w.text()).toContain('涨跌停校验')
     expect(w.text()).toContain('默认开启')  // 说明文案同步
-    // 默认 price_limit_check_enabled=true
-    const plInput = w.find('input[data-field="price_limit_check_enabled"]')
-    expect((plInput.element as HTMLInputElement).checked).toBe(true)
+    // 执行真实感三项新建默认全开（2026-12-18）
+    for (const key of ['price_limit_check_enabled', 'volume_limit_enabled', 'adaptive_slippage_enabled']) {
+      expect((w.find(`input[data-field="${key}"]`).element as HTMLInputElement).checked).toBe(true)
+    }
 
-    // 勾选成交量约束 → ratio 字段显示，默认 10%
-    await w.find('input[data-field="volume_limit_enabled"]').setValue(true)
+    // 成交量约束默认开启 → ratio 字段可见，默认 5%
     await flushPromises()
+    const ratioInput = w.find('input[data-field="volume_limit_ratio"]')
+    expect(Number((ratioInput.element as HTMLInputElement).value)).toBe(5)
     await w.find('input[data-field="name"]').setValue('NEW_PS')
     await selectPool(w, 1)
     await w.find('.modal-actions button.btn-primary').trigger('click')
@@ -543,7 +732,7 @@ describe('Portfolios.vue — 执行真实感与策略增强', () => {
     const arg = (createPortfolio as any).mock.calls[0][0]
     expect(arg.price_limit_check_enabled).toBe(true)
     expect(arg.volume_limit_enabled).toBe(true)
-    expect(arg.volume_limit_ratio).toBeCloseTo(0.1)
+    expect(arg.volume_limit_ratio).toBeCloseTo(0.05)
   })
 
   it('子策略表单含策略增强组字段', async () => {

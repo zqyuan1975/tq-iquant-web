@@ -156,7 +156,8 @@ export interface IndustrySettings {
   industry_trail_tighten_ratio: number
   industry_bear_reduce_ratio: number
   industry_divergence_hint: boolean
-  open_rank_mode?: 'code_order' | 'random' | 'industry'  // 名额分配口径（P0）
+  open_rank_mode?: 'code_order' | 'random' | 'industry' | 'signal_strength'  // 名额分配口径（P0）
+  open_rank_seed?: number  // 随机档固定种子（默认 20261207）
 }
 
 // 组合策略（GET/POST/PUT /portfolios）— 对齐 strategies._serialize_portfolio
@@ -164,6 +165,8 @@ export interface PortfolioItem {
   id: number
   name: string
   stock_pool_id: number
+  /** 组合完整池集合（空/缺字段=仅主池的旧组合） */
+  stock_pool_ids?: number[]
   benchmark_index: string | null
   initial_capital: number | null
   max_drawdown: number | null
@@ -246,7 +249,7 @@ export interface BacktestRecordItem {
   caliber_stale?: boolean
   caliber_stale_reason?: string
   // 名额分配口径（P0，2026-12-07，派生自 params_snapshot.open_rank）：
-  // code_order/random/industry；旧记录缺该块 → stale=true（与修复后结果不可混比）
+  // code_order/random/industry/signal_strength；旧记录缺该块 → stale=true（与修复后结果不可混比）
   open_rank_version?: string | null
   open_rank_mode?: string | null
   open_rank_stale?: boolean
@@ -263,6 +266,8 @@ export interface BacktestRecordItem {
     elapsed_seconds: number
     eta_seconds: number | null
     updated_at: string
+    /** 引擎跑完后的收尾阶段说明（如「派生分析」）；仅在结束前短暂出现 */
+    stage?: string | null
   } | null
 }
 
@@ -343,6 +348,8 @@ export interface CapacityMetrics {
   adv: {
     stock_code: string | null; amount: number; adv: number; ratio: number
     threshold: number; hit: boolean
+    caliber?: 'prev20d_rolling'  // 成交日前 20 个交易日滚动日均成交额
+    window_days?: number
   } | null
   concentration: { max_single_weight: number | null; threshold: number; hit: boolean }
   exposure: {
@@ -887,7 +894,7 @@ export interface BacktestDetailItem {
   liquidity_caliber: string       // 流动性口径：same_day_bar=旧口径（当日 bar 量），prev5d_avg=前 5 日均量
   slippage_caliber: string        // 滑点冲击分母口径：same_day_bar=旧口径（当日 bar 量），prev5d_avg=前 5 日均量
   slippage_caliber_source: string // run / portfolio / default
-  // 名额分配口径（P0，2026-12-07）：code_order/random/industry；旧记录 null+stale
+  // 名额分配口径（P0，2026-12-07）：code_order/random/industry/signal_strength；旧记录 null+stale
   open_rank_version: string | null
   open_rank_mode: string | null
   open_rank_stale: boolean
@@ -955,6 +962,12 @@ export interface BacktestCostCapacity {
     cost_bps: number | null
     avg_equity: number | null
     cost_to_avg_equity: number | null
+    // 成本拖累占比基数：initial_capital（期末总资产−初始本金+累计出金）/
+    // first_snapshot（旧记录兜底：末条−首条快照）
+    initial_capital?: number | null
+    total_withdraw?: number | null
+    withdraw_events?: number
+    net_profit_basis?: 'initial_capital' | 'first_snapshot'
     net_profit: number | null
     gross_profit: number | null
     cost_drag_ratio: number | null
@@ -962,6 +975,8 @@ export interface BacktestCostCapacity {
   slippage: {
     source: 'ref_price' | 'implied_close'
     comparable_to_configured: boolean
+    // amount_weighted = 成交额加权（与成交假设审计的逐笔等权均值不同）
+    weighting?: 'amount_weighted'
     configured_bps: number | null
     realized_slippage_bps: number | null
     realized_deviation_bps: number | null
@@ -1733,6 +1748,7 @@ export interface StrategyItem {
 export interface PortfolioRequest {
   name: string
   stock_pool_id: number
+  stock_pool_ids?: number[] | null
   benchmark_index?: string
   initial_capital: number
   max_drawdown: number
@@ -1783,6 +1799,10 @@ export interface PortfolioRequest {
   industry_trail_tighten_ratio?: number | null
   industry_bear_reduce_ratio?: number | null
   industry_divergence_hint?: boolean | null
+  // 开仓名额分配口径（P0，2026-12-07；signal_strength 为 2026-12-18 新增）：
+  // code_order（默认，旧行为）/ random / industry / signal_strength；null=请求未携带，编辑不动
+  open_rank_mode?: 'code_order' | 'random' | 'industry' | 'signal_strength' | null
+  open_rank_seed?: number | null
   // 公司行为（总开关开启才生效；null=请求未携带，编辑不动）
   corporate_actions_enabled?: boolean | null
   dividend_reinvest_enabled?: boolean | null
@@ -1862,6 +1882,7 @@ export interface StrategyDetail {
   split_order_interval_jitter: boolean
   split_order_volume_pct: number | null
   risk_timing: string  // next_day|immediate
+  reversal_disposition?: 'hold' | 'close_next_open'  // 14:50 反转处置（默认 close_next_open）
   signal_frequency?: string | null
   signal_at?: string | null
   signal_weekday?: number | null
@@ -1911,6 +1932,7 @@ export interface StrategyRequest {
   split_order_interval_jitter?: boolean
   split_order_volume_pct?: number | null
   risk_timing?: string  // next_day|immediate
+  reversal_disposition?: 'hold' | 'close_next_open'  // 14:50 反转处置（默认 close_next_open）
   signal_frequency?: string | null
   signal_at?: string | null
   signal_weekday?: number | null
@@ -5484,6 +5506,12 @@ export interface BacktestRunGroupCancelResult {
 export async function cancelBacktestRunGroup(groupId: number) {
   const res = await api.post<ApiResponse<BacktestRunGroupCancelResult>>(
     `/backtest/run-groups/${groupId}/cancel`, {})
+  return res.data.data
+}
+
+/** 删除多组合回测批：同时删除组内全部成员回测记录（运行中 409）。 */
+export async function deleteBacktestRunGroup(groupId: number) {
+  const res = await api.delete<ApiResponse<null>>(`/backtest/run-groups/${groupId}`)
   return res.data.data
 }
 

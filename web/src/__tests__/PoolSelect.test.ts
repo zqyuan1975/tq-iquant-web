@@ -1,7 +1,13 @@
-import { describe, it, expect, beforeEach } from 'vitest'
-import { mount } from '@vue/test-utils'
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest'
+import { mount, flushPromises } from '@vue/test-utils'
 import PoolSelect from '../components/PoolSelect.vue'
 import type { PoolSelectOption } from '../api'
+
+vi.mock('../api', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../api')>()
+  return { ...actual, deleteStockPool: vi.fn() }
+})
+import { deleteStockPool } from '../api'
 
 const options: PoolSelectOption[] = [
   { value: 1, label: 'tq自选', code: 'TQCS', stockCount: 12, origin: 'tdx' },
@@ -95,5 +101,53 @@ describe('PoolSelect.vue — 可搜索分组股票池选择器', () => {
     expect(w.find('[data-test="pool-option"][data-value="null"]').exists()).toBe(true)
     await w.find('[data-test="pool-option"][data-value="null"]').trigger('click')
     expect(w.emitted('update:modelValue')?.[0]).toEqual([null])
+  })
+
+  describe('下拉内删除股票池', () => {
+    beforeEach(() => {
+      localStorage.clear()
+      vi.mocked(deleteStockPool).mockReset()
+      vi.stubGlobal('confirm', vi.fn(() => true))
+    })
+    afterEach(() => { vi.unstubAllGlobals() })
+
+    it('仅非指数池显示删除按钮（含「继承组合级」空值选项也不显示）', async () => {
+      const w = mountSelect([{ value: null, label: '继承组合级' }, ...options])
+      await w.find('.pool-select-trigger').trigger('click')
+      const vals = w.findAll('[data-test="pool-select-delete"]').map(d => d.attributes('data-value'))
+      expect(vals).toEqual(['1', '3'])
+      await w.find('[data-test="pool-history-toggle"]').trigger('click')
+      const withHistory = w.findAll('[data-test="pool-select-delete"]').map(d => d.attributes('data-value'))
+      expect(withHistory).toEqual(['1', '3', '4'])
+    })
+
+    it('确认后删除：调接口、隐藏该选项、清理已选与最近使用并通知父组件', async () => {
+      vi.mocked(deleteStockPool).mockResolvedValue(undefined as never)
+      localStorage.setItem('iquant.pool-select.recent', JSON.stringify([1]))
+      const w = mountSelect(options, 1)
+      await w.find('.pool-select-trigger').trigger('click')
+      await w.find('[data-test="pool-select-delete"][data-value="1"]').trigger('click')
+      await flushPromises()
+      expect(deleteStockPool).toHaveBeenCalledWith(1)
+      expect(w.emitted('deleted')?.[0]?.[0]).toBe(1)
+      expect(w.emitted('update:modelValue')?.at(-1)?.[0]).toBeNull()
+      expect(w.find('[data-test="pool-option"][data-value="1"]').exists()).toBe(false)
+      expect(localStorage.getItem('iquant.pool-select.recent')).not.toContain('1')
+    })
+
+    it('被组合引用（409）→ 选项保留并 alert 后端原因', async () => {
+      const alertMock = vi.fn()
+      vi.stubGlobal('alert', alertMock)
+      vi.mocked(deleteStockPool).mockRejectedValue(
+        { response: { data: { message: '该股票池被组合策略引用，无法删除' } } })
+      const w = mountSelect()
+      await w.find('.pool-select-trigger').trigger('click')
+      await w.find('[data-test="pool-select-delete"][data-value="1"]').trigger('click')
+      await flushPromises()
+      expect(alertMock).toHaveBeenCalledTimes(1)
+      expect(String(alertMock.mock.calls[0][0])).toContain('被组合策略引用')
+      expect(w.find('[data-test="pool-option"][data-value="1"]').exists()).toBe(true)
+      expect(w.emitted('deleted')).toBeUndefined()
+    })
   })
 })

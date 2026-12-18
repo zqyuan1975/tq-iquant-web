@@ -46,7 +46,10 @@ def _detail() -> dict:
             "total_trades": 2,
         },
         "cost_capacity": {
-            "explicit": {"total_cost": 10.6, "cost_drag_ratio": 0.02},
+            "explicit": {"total_cost": 10.6, "cost_drag_ratio": 0.02,
+                         "initial_capital": 100000.0, "total_withdraw": 0.0},
+            "slippage": {"comparable_to_configured": True,
+                         "realized_slippage_bps": 12.0},
         },
     }
 
@@ -78,6 +81,10 @@ def test_build_csv_snapshots_and_metrics():
     # P1-6：导出统一百分数并带 (%) 后缀（内部口径仍是小数）。
     assert "总收益(%)" in joined and "1.0" in joined
     assert "成本拖累占比(%)" in joined and "2.0" in joined
+    assert "交易成本/日均总资产(%)" in joined
+    assert "初始本金(元)" in joined and "100000.0" in joined
+    assert "累计出金(回加净收益)(元)" in joined
+    assert "实现滑点(成交额加权)(bps)" in joined
     assert "交易成本合计" in joined and "10.6" in joined
 
 

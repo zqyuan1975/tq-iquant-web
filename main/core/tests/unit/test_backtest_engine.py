@@ -3193,7 +3193,29 @@ def test_execution_audit_limit_fill_rate_and_slippage():
     assert abs(audit["slippage_buy_avg_bps"] - 100.0) < 1e-6
     assert abs(audit["slippage_sell_avg_bps"] - 100.0) < 1e-6
     assert audit["limit_fill_caliber_note"]
+    # 滑点均值口径：逐笔等权（每笔成交权重相同），并在口径说明中标注
+    assert audit["slippage_weighting"] == "equal_weight"
+    assert "逐笔等权" in audit["slippage_caliber_note"]
     # 未启用且无未成交事件 → 未成交率 None
     audit2 = build_execution_audit([], trades, {}, {})
     assert audit2["limit_fill_enabled"] is False
     assert audit2["limit_fill_unfilled_rate"] is None
+
+
+def test_execution_audit_slippage_is_equal_weighted_not_amount_weighted():
+    """两笔金额相差约 10 倍：平均滑点取逐笔等权 55bps，不是成交额加权 ~18.26bps。"""
+    from core.engine.event import TradeEvent
+
+    def _trade(tt, price, ref, qty):
+        return TradeEvent(
+            strategy_id=1, portfolio_id=1, stock_code="600000.SH",
+            trade_type=tt, price=Decimal(price), quantity=qty,
+            amount=Decimal(price) * qty, commission=Decimal("5"),
+            stamp_duty=Decimal("0"), trade_time=datetime(2026, 8, 5, 9, 31),
+            ref_price=Decimal(ref),
+        )
+
+    trades = [_trade(TradeType.BUY, "10.10", "10.00", 100),    # 100bps，金额 1010
+              _trade(TradeType.SELL, "9.99", "10.00", 1000)]   # 10bps，金额 9990
+    audit = build_execution_audit([], trades, {}, {})
+    assert abs(audit["slippage_avg_bps"] - 55.0) < 1e-6

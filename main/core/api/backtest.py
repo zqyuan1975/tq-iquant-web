@@ -281,6 +281,7 @@ from core.services.backtest_service import (  # noqa: E402
     list_run_groups as _svc_list_run_groups,
     get_run_group as _svc_get_run_group,
     cancel_run_group as _svc_cancel_run_group,
+    delete_run_group as _svc_delete_run_group,
 )
 from core.services.walk_forward_service import (  # noqa: E402
     run_walk_forward as _svc_run_walk_forward,
@@ -799,6 +800,16 @@ def get_run_group_aggregate(group_id: int, db: Session = Depends(get_db)):
     if payload is None:
         return err(404, "多组合回测批不存在")
     return ok(payload.get("aggregate") or {})
+
+
+@router.delete("/run-groups/{group_id}")
+def delete_run_group(group_id: int, db: Session = Depends(get_db)):
+    """删除多组合回测批 + 全部成员记录及子表（运行中 409，需先取消/等待完成）。"""
+    ok_flag, msg = _svc_delete_run_group(db, group_id)
+    if not ok_flag:
+        status = 409 if (msg and "运行中" in msg) else 404
+        return err(status, msg)
+    return ok()
 
 
 @router.post("/run-groups/{group_id}/cancel")

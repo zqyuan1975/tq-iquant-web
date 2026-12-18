@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { deleteStockPool } from '../api'
 import type { PoolSelectOption as PoolOption } from '../api'
 
 // 股票池选择器：搜索 + 按来源分组 + 历史版本折叠，替代长原生 select。
@@ -12,7 +13,11 @@ const props = withDefaults(defineProps<{
   placeholder?: string
 }>(), { placeholder: '请选择股票池' })
 
-const emit = defineEmits<{ 'update:modelValue': [value: number | null] }>()
+const emit = defineEmits<{
+  'update:modelValue': [value: number | null]
+  /** 已成功删除某个股票池（父组件据此刷新选项/清理选中） */
+  deleted: [id: number]
+}>()
 
 const RECENT_KEY = 'iquant.pool-select.recent'
 const open = ref(false)
@@ -23,6 +28,8 @@ const root = ref<HTMLElement | null>(null)
 const searchInput = ref<HTMLInputElement | null>(null)
 // 弹层宽度不跟随窄字段列；按可用空间自动左对齐或右对齐，避免被弹窗裁切
 const popStyle = ref<Record<string, string>>({})
+const removedIds = ref<Set<number>>(new Set())
+const removingId = ref<number | null>(null)
 
 function loadRecent(): number[] {
   try {
@@ -53,9 +60,10 @@ function originOf(o: PoolOption): string {
 }
 
 const filtered = computed(() => {
+  const visible = props.options.filter(o => o.value === null || !removedIds.value.has(Number(o.value)))
   const q = query.value.trim().toLowerCase()
-  if (!q) return props.options
-  return props.options.filter(o => o.value !== null
+  if (!q) return visible
+  return visible.filter(o => o.value !== null
     && `${o.label} ${o.code || ''}`.toLowerCase().includes(q))
 })
 
@@ -99,6 +107,40 @@ function choose(o: PoolOption) {
   open.value = false
   query.value = ''
   active.value = 0
+}
+
+function canDelete(o: PoolOption): boolean {
+  // 指数成分池（tq_index）为系统内置兜底池：被删后会被 ensure_index_pools 自动补回，
+  // 且是 PIT 历史成分来源，不提供下拉内删除。
+  return o.value !== null && originOf(o) !== 'index'
+}
+
+function errText(e: unknown): string {
+  const d = (e as { response?: { data?: { message?: string; detail?: unknown } } })?.response?.data
+  if (d?.message) return d.message
+  if (typeof d?.detail === 'string') return d.detail
+  return (e as Error)?.message || '请求失败'
+}
+
+async function removeOption(o: PoolOption) {
+  const id = Number(o.value)
+  if (!confirm(`确认删除股票池「${o.label}」${o.code ? `（${o.code}）` : ''}？\n删除后不可恢复；被组合引用的池会被系统阻止删除。`)) return
+  removingId.value = id
+  try {
+    await deleteStockPool(id)
+    removedIds.value = new Set([...removedIds.value, id])
+    // 已选中该池时清空，并把 id 从「最近使用」里摘掉
+    if (props.modelValue === id) emit('update:modelValue', null)
+    if (recentIds.value.includes(id)) {
+      recentIds.value = recentIds.value.filter(x => x !== id)
+      try { localStorage.setItem(RECENT_KEY, JSON.stringify(recentIds.value)) } catch { /* 隐私模式下忽略 */ }
+    }
+    emit('deleted', id)
+  } catch (e) {
+    alert(`删除失败：${errText(e)}`)
+  } finally {
+    removingId.value = null
+  }
 }
 
 function onKeydown(e: KeyboardEvent) {
@@ -162,20 +204,29 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', onDocPointer))
             </button>
           </div>
           <template v-if="!g.collapsible || showHistory || query.trim()">
-            <button v-for="o in g.items" :key="String(o.value)" type="button"
-                    class="pool-select-option" data-test="pool-option"
-                    :data-value="o.value === null ? 'null' : String(o.value)"
-                    :class="{ 'is-active': flatIndex(o) === active, 'is-selected': o.value === modelValue }"
-                    @click="choose(o)" @mouseenter="active = flatIndex(o)">
-              <span class="pool-select-text">
-                <span class="pool-select-name">{{ o.label }}</span>
-                <span class="pool-select-sub">
-                  <code v-if="o.code">{{ o.code }}</code>
-                  <span v-if="o.stockCount"> · {{ o.stockCount }} 只</span>
-                  <span v-if="o.memberVersion"> · v{{ o.memberVersion }}</span>
+            <div v-for="o in g.items" :key="String(o.value)" class="pool-select-row">
+              <button type="button"
+                      class="pool-select-option" data-test="pool-option"
+                      :data-value="o.value === null ? 'null' : String(o.value)"
+                      :class="{ 'is-active': flatIndex(o) === active, 'is-selected': o.value === modelValue }"
+                      @click="choose(o)" @mouseenter="active = flatIndex(o)">
+                <span class="pool-select-text">
+                  <span class="pool-select-name">{{ o.label }}</span>
+                  <span class="pool-select-sub">
+                    <code v-if="o.code">{{ o.code }}</code>
+                    <span v-if="o.stockCount"> · {{ o.stockCount }} 只</span>
+                    <span v-if="o.memberVersion"> · v{{ o.memberVersion }}</span>
+                  </span>
                 </span>
-              </span>
-            </button>
+              </button>
+              <button v-if="canDelete(o)" type="button" class="pool-select-del"
+                      data-test="pool-select-delete" :data-value="String(o.value)"
+                      :disabled="removingId === Number(o.value)"
+                      title="删除该股票池（仅影响平台本地记录，指数成分池不可删）"
+                      @click.stop="removeOption(o)">
+                {{ removingId === Number(o.value) ? '删除中…' : '删除' }}
+              </button>
+            </div>
           </template>
         </template>
         <div v-if="!flatItems.length" class="pool-select-empty">无匹配股票池</div>
@@ -211,6 +262,15 @@ onBeforeUnmount(() => document.removeEventListener('pointerdown', onDocPointer))
   padding: 6px 8px 3px; font-size: 11px; color: var(--ink-soft);
 }
 .pool-select-toggle { font-size: 11px; padding: 1px 6px; border: 0; background: transparent; color: var(--accent); }
+.pool-select-row { display: flex; align-items: center; gap: 2px; }
+.pool-select-row .pool-select-option { flex: 1 1 auto; min-width: 0; }
+.pool-select-del {
+  flex: 0 0 auto; padding: 2px 6px; font-size: 11px; line-height: 1.4;
+  border: 0; border-radius: var(--radius); background: transparent;
+  color: var(--ink-soft); white-space: nowrap;
+}
+.pool-select-del:hover:not(:disabled) { color: #c0392b; background: var(--hover-bg); }
+.pool-select-del:disabled { opacity: .5; cursor: default; }
 .pool-select-option {
   display: flex; align-items: flex-start; width: 100%; text-align: left;
   padding: 6px 8px; border: 0; border-radius: var(--radius);

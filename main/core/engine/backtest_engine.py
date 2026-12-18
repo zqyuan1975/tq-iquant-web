@@ -3336,6 +3336,9 @@ def build_execution_audit(decisions: list, trades: list, run_stats: dict,
             "仅在启用 limit_fill_enabled 时计算"
         ),
         "slippage_samples": len(slip_bps),
+        # 口径：逐笔等权（每笔成交权重相同，不按成交额加权）；与「成本与单笔仓位」
+        # 卡片的成交额加权实现滑点口径不同，两者数值可能不一致。
+        "slippage_weighting": "equal_weight",
         "slippage_avg_bps": _slip_mean(slip_bps),
         "slippage_median_bps": _slip_pct(slip_bps, 0.5),
         "slippage_p95_bps": _slip_pct(slip_bps, 0.95),
@@ -3343,7 +3346,9 @@ def build_execution_audit(decisions: list, trades: list, run_stats: dict,
         "slippage_sell_avg_bps": _slip_mean(slip_sell),
         "slippage_caliber_note": (
             "滑点 = (成交价 − ref_price) / ref_price，BUY 上浮/SELL 下浮的不利方向为正，"
-            "单位 bps；ref_price = 下一根 bar 开盘价（未含滑点的撮合基准）"
+            "单位 bps；ref_price = 下一根 bar 开盘价（未含滑点的撮合基准）。"
+            "此处平均/中位/P95 滑点为逐笔等权（每笔成交权重相同，不按成交额加权）；"
+            "「成本与单笔仓位」卡片的实现滑点为成交额加权，两者口径不同。"
         ),
         "volume_cap_shrink": counts.get("volume_cap_shrink", 0),
         "volume_reduction_ratio": (

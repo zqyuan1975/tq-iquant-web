@@ -20,6 +20,9 @@ from core.services import portfolio_settings
 import json
 import re
 
+from core.services.portfolio_pool_service import (
+    normalize_pool_ids, portfolio_pool_ids, replace_portfolio_pools,
+)
 from core.models import PortfolioStrategy, StockPool, Strategy
 from core.engine.market_gate import parse_gate_indices
 
@@ -105,6 +108,8 @@ def serialize_portfolio(db: Session, p: PortfolioStrategy) -> dict:
         "id": p.id,
         "name": p.name,
         "stock_pool_id": p.stock_pool_id,
+        # 组合完整池集合（空关联表=历史组合，回落主池，行为逐字不变）
+        "stock_pool_ids": portfolio_pool_ids(db, p),
         "benchmark_index": p.benchmark_index,
         "initial_capital": float(p.initial_capital) if p.initial_capital is not None else None,
         "max_drawdown": float(p.max_drawdown) if p.max_drawdown is not None else None,
@@ -444,25 +449,24 @@ def _apply_industry_settings(pid: int, req) -> None:
 
 
 def _is_index_pool(db: Session, pool_id) -> bool:
-    """组合挂的是否指数成分池（tq_index）。
+    """组合池集合里是否存在指数成分池（tq_index）。
 
     这类池有成分调整表（stock_pool_memberships），新建/换池时默认开启 PIT；
-    自选池、选股池没有历史成分，保持关闭。
+    自选池、选股池没有历史成分，保持关闭。多池时任一为指数池即开（PIT 按 code
+    合并各池区间，天然支持混合）。单池时与改动前逐字一致。
     """
-    if not pool_id:
+    ids = pool_id if isinstance(pool_id, (list, tuple, set)) else (
+        [pool_id] if pool_id else [])
+    if not ids:
         return False
     return db.query(StockPool.id).filter(
-        StockPool.id == pool_id, StockPool.source == "tq_index").first() is not None
+        StockPool.id.in_(ids), StockPool.source == "tq_index").first() is not None
 
 
 def create_portfolio(db: Session, req) -> dict:
     """建组合 + 子策略（两步 commit）。req 已校验合法。"""
     p = PortfolioStrategy()
     _apply_portfolio_fields(p, req)
-    # 指数成分池（含国证系列）默认开启时点股票池：按成分调整表判当日成分，
-    # 回测与实盘都不会用「当前成分」回看历史。请求显式传值时以请求为准。
-    if getattr(req, "pool_pit_enabled", None) is None and _is_index_pool(db, p.stock_pool_id):
-        p.pool_pit_enabled = True
     # 新组合默认开启涨跌停约束（旧组合迁移后 server_default '0' 保持关闭）
     if getattr(req, "price_limit_check_enabled", None) is None:
         p.price_limit_check_enabled = True
@@ -471,6 +475,17 @@ def create_portfolio(db: Session, req) -> dict:
         p.daily_loss_basis = "equity"
     db.add(p)
     db.flush()
+    # 组合多池：显式携带 stock_pool_ids 时落关联表并同步主池；缺省只看单池，
+    # 不写关联表 → 存量路径逐字不变。
+    if getattr(req, "stock_pool_ids", None) is not None:
+        _ids = normalize_pool_ids(req.stock_pool_ids, req.stock_pool_id)
+        replace_portfolio_pools(db, p.id, _ids)
+    # 指数成分池（含国证系列）默认开启时点股票池：按成分调整表判当日成分，
+    # 回测与实盘都不会用「当前成分」回看历史。请求显式传值时以请求为准。
+    # 必须在关联表落地后判（多池任一为指数池即开）。
+    if (getattr(req, "pool_pit_enabled", None) is None
+            and _is_index_pool(db, portfolio_pool_ids(db, p))):
+        p.pool_pit_enabled = True
     _create_strategies_two_step(db, p.id, req.strategies)
     db.commit()
     db.refresh(p)
@@ -492,10 +507,14 @@ def update_portfolio(db: Session, pid: int, req) -> dict | None:
     if p is None:
         return None
     _apply_portfolio_fields(p, req)
+    # 组合多池：显式携带才替换；未携带（老前端/局部编辑）保持既有池集合。
+    if getattr(req, "stock_pool_ids", None) is not None:
+        _ids = normalize_pool_ids(req.stock_pool_ids, req.stock_pool_id)
+        replace_portfolio_pools(db, p.id, _ids)
     # 换到指数成分池且未显式设置 PIT 时自动打开（与新建组合同规则）
     if (getattr(req, "pool_pit_enabled", None) is None
             and "stock_pool_id" in (getattr(req, "model_fields_set", ()) or ())
-            and _is_index_pool(db, p.stock_pool_id)):
+            and _is_index_pool(db, portfolio_pool_ids(db, p))):
         p.pool_pit_enabled = True
     db.commit()
     db.refresh(p)

@@ -22,6 +22,7 @@ import {
   getPairingEligibility,
   listBacktestRunGroups, getBacktestRunGroup,
   getBacktestRunGroupAggregate, cancelBacktestRunGroup,
+  deleteBacktestRunGroup,
   runMultiBacktest,
 } from '../api'
 import type {
@@ -169,9 +170,10 @@ const showParamGuide = ref(false)
 const submitting = ref(false)
 // TQ 通道闸：交易时段后台重任务（P2）被后端直接拒绝 → 提前置灰并说明原因
 const { p2Blocked: tqP2Blocked, p2Reason: tqP2Reason, refresh: refreshTqGate } = useTdxGate()
-// 高级选项（评估口径 / IS-OOS 采纳门槛 / 费用预留 / 自适应滑点）默认折叠：发起回测默认走增强前的基础方式
+// 高级选项默认折叠；但面板内四项默认勾选（IS/OOS 门槛 0.3 / 费用预留 / 自适应滑点 / 成交量约束）。
+// 2026-12-18 用户裁定：这四项代表更贴近实盘的 run 级口径，仍可在弹窗内逐项取消。
 const showAdvanced = ref(false)
-const form = ref({ portfolio_strategy_id: 0, name: '', start_date: '', end_date: '', dividend_mode: 'exact', evaluation_profile: 'absolute', is_oos_gate_enabled: false, oos_gate_min_ratio: 0.5, fee_reserve_enabled: false, bond_t0_enabled: false, bond_lot_enabled: false, adaptive_slippage_enabled: undefined as boolean | undefined, slippage_impact_coef: undefined as string | undefined, volume_limit_enabled: undefined as boolean | undefined, volume_limit_ratio: undefined as string | undefined, equity_cap: undefined as string | undefined, capacity_model: '' as '' | 'linear' | 'sqrt', capacity_impact_k: '0.1' as string, liquidity_caliber: '' as '' | 'same_day_bar' | 'prev5d_avg', slippage_caliber: '' as '' | 'same_day_bar' | 'prev5d_avg', max_order_amount: undefined as string | undefined, daily_close_peak_enabled: false, limit_fill_enabled: false, pool_pit_enabled: '' as '' | 'on' | 'off', daily_loss_basis: '' as '' | 'equity' | 'initial', market_gate_enabled: '' as '' | 'true' | 'false', industry_override: '' as '' | 'ab' | 'off' | 'all_relief' | 'all_strict', open_rank_mode: '' as '' | 'code_order' | 'random' | 'industry', loan_model_plan: undefined as Record<string, unknown> | undefined, pairing_plan_id: undefined as number | undefined })
+const form = ref({ portfolio_strategy_id: 0, name: '', start_date: '', end_date: '', dividend_mode: 'exact', evaluation_profile: 'absolute', is_oos_gate_enabled: true, oos_gate_min_ratio: 0.3, fee_reserve_enabled: true, bond_t0_enabled: false, bond_lot_enabled: false, adaptive_slippage_enabled: true as boolean | undefined, slippage_impact_coef: undefined as string | undefined, volume_limit_enabled: true as boolean | undefined, volume_limit_ratio: undefined as string | undefined, equity_cap: undefined as string | undefined, capacity_model: '' as '' | 'linear' | 'sqrt', capacity_impact_k: '0.1' as string, liquidity_caliber: '' as '' | 'same_day_bar' | 'prev5d_avg', slippage_caliber: '' as '' | 'same_day_bar' | 'prev5d_avg', max_order_amount: undefined as string | undefined, daily_close_peak_enabled: false, limit_fill_enabled: false, pool_pit_enabled: '' as '' | 'on' | 'off', daily_loss_basis: '' as '' | 'equity' | 'initial', market_gate_enabled: '' as '' | 'true' | 'false', industry_override: '' as '' | 'ab' | 'off' | 'all_relief' | 'all_strict', open_rank_mode: '' as '' | 'code_order' | 'random' | 'industry' | 'signal_strength', loan_model_plan: undefined as Record<string, unknown> | undefined, pairing_plan_id: undefined as number | undefined })
 
 // 发起弹窗内的同口径提示：只按「本次所选组合」判定，避免弹窗里看到与所选无关的告警
 const formHasMinutePeriod = computed(() => {
@@ -229,12 +231,14 @@ const OPEN_RANK_OVERRIDES = [
   { value: '', label: '跟随组合设置（默认）' },
   { value: 'code_order', label: '到达顺序（池内代码升序，确定性）' },
   { value: 'random', label: '随机（固定种子，可复现）' },
-  { value: 'industry', label: '行业强弱排序（新）' },
+  { value: 'industry', label: '行业强弱排序' },
+  { value: 'signal_strength', label: '信号强度排序（新）' },
 ]
 function openRankHint(v: string): string {
   if (v === 'code_order') return '按池内代码升序「先到先得」：确定性口径，重跑一百次仍是同一批股票，不是真随机。它可作为对照臂，但不是「旧结果逐笔复现」——名额计数（同 bar 已分配也占名额、被拒可回补）与订单统一后置本身就会改变成交集合。'
   if (v === 'random') return '固定种子打散：同一池/同一信号下每次抽到同一批股票（可复现），适合作为「选择偏差」的随机对照臂。'
   if (v === 'industry') return '按行业领先天数 → 行业强度 → 个股信号持续天数 → 信号时间 → 代码排序；行业数据不可用时退化为「信号天数 → 代码」（确定性，不是随机）。本档会自动取行业日线。'
+  if (v === 'signal_strength') return '按个股信号持续天数 → 行业领先天数 → 行业强度 → 信号时间 → 代码排序：信号越持久越优先，行业仅作次级仲裁（不决定主序）。行业数据不可用时退化为「信号天数 → 时间 → 代码」（确定性，不是随机）。本档会自动取行业日线。'
   return ''
 }
 
@@ -266,6 +270,7 @@ const openRankLabel = computed(() => {
   if (m === 'code_order') return '代码升序（原口径）'
   if (m === 'random') return '随机（固定种子）'
   if (m === 'industry') return '行业强弱排序'
+  if (m === 'signal_strength') return '信号强度排序'
   return '旧口径（未记录）'
 })
 const caliberOldDims = computed<string[]>(() => {
@@ -1316,22 +1321,28 @@ function initCaDimChart() {
       {
         type: 'bar', barMaxWidth: 22,
         data: m.values.map((v, i) => ({ value: v, itemStyle: { color: m.colors[i] } })),
-        label: { show: true, position: 'right', formatter: (x: any) => m.raw[x.dataIndex].toFixed(0) },
+        label: { show: true, position: 'right', distance: 6,
+          formatter: (x: any) => m.raw[x.dataIndex].toFixed(0) },
       },
       {
         type: 'bar', barMaxWidth: 22, barGap: '-100%', silent: true,
         tooltip: { show: false },
-        data: m.values.map((v, i) => ({
-          value: v,
-          itemStyle: { color: 'transparent' },
-          label: {
-            show: true,
-            position: m.raw[i] >= 10 ? 'insideLeft' : 'right',
-            color: m.raw[i] >= 10 ? cssVar('--card-bg') : cssVar('--ink-soft'),
-            fontSize: 12,
-            formatter: m.types[i],
-          },
-        })),
+        data: m.values.map((v, i) => {
+          // 低分条太短，类型标签放到条外；右移避开同侧的得分数字，防止文字堆叠。
+          const outside = m.raw[i] < 10
+          return {
+            value: v,
+            itemStyle: { color: 'transparent' },
+            label: {
+              show: true,
+              position: outside ? 'right' : 'insideLeft',
+              offset: outside ? [26, 0] : [0, 0],
+              color: outside ? cssVar('--ink-soft') : cssVar('--card-bg'),
+              fontSize: 12,
+              formatter: m.types[i],
+            },
+          }
+        }),
       },
     ],
   })
@@ -1463,7 +1474,13 @@ function renderRecordCompareChart() {
   recordCompareChart.setOption({
     color: [cssVar('--blue'), cssVar('--red'), cssVar('--green'), '#f0a429',
             '#7c3aed', '#0891b2', '#be185d', '#4d7c0f', '#a16207', '#6b7280'],
-    tooltip: { trigger: 'axis' },
+    tooltip: {
+      trigger: 'axis',
+      // 归一净值原始值浮点位数过长（如 10.470103833333333），统一显示 4 位小数
+      valueFormatter: (value: unknown) => (
+        typeof value === 'number' && Number.isFinite(value) ? value.toFixed(4) : '—'
+      ),
+    },
     legend: { type: 'scroll', top: 0, textStyle: { color: cssVar('--ink-soft'), fontSize: 11 } },
     grid: { left: 56, right: 20, top: 44, bottom: 36 },
     xAxis: {
@@ -2204,8 +2221,40 @@ async function toggleRunGroups() {
 // ---- 0021 E3：组级取消 / 聚合曲线（后端聚合落库后冻结，接口只读不重算） ----
 const runGroupFeedback = ref('')
 const runGroupCancelBusy = ref<Record<number, boolean>>({})
+const runGroupDeleteBusy = ref<Record<number, boolean>>({})
 const runGroupAggregate = ref<Record<number, BacktestRunGroupAggregate | null>>({})
 const runGroupAggregateBusy = ref<Record<number, boolean>>({})
+
+async function onDeleteRunGroup(g: BacktestRunGroupSummary) {
+  const ok = window.confirm(
+    `确认删除多组合回测批 #${g.id}「${g.name}」？\n\n`
+    + '将同时删除该批内全部成员回测记录（含成交/快照/评估/派生分析），删除后不可恢复。\n'
+    + '若批内有运行中的成员，请先点「取消整批」等其退出后再删除。',
+  )
+  if (!ok) return
+  runGroupDeleteBusy.value = { ...runGroupDeleteBusy.value, [g.id]: true }
+  runGroupFeedback.value = ''
+  try {
+    await deleteBacktestRunGroup(g.id)
+    runGroupFeedback.value = `已删除多组合回测批 #${g.id}「${g.name}」及其成员记录。`
+    if (runGroupExpandedId.value === g.id) {
+      runGroupExpandedId.value = null
+      runGroupDetail.value = null
+    }
+    disposeRunGroupChart(g.id)
+    const nextAgg = { ...runGroupAggregate.value }
+    delete nextAgg[g.id]
+    runGroupAggregate.value = nextAgg
+    await loadRunGroups()
+    await load()
+  } catch (e) {
+    runGroupFeedback.value = `删除失败：${errMsg(e)}`
+  } finally {
+    const next = { ...runGroupDeleteBusy.value }
+    delete next[g.id]
+    runGroupDeleteBusy.value = next
+  }
+}
 
 async function onCancelRunGroup(g: BacktestRunGroupSummary) {
   const ok = window.confirm(
@@ -2400,14 +2449,15 @@ function openForm() {
     end_date: fmt(today),
     dividend_mode: 'exact',
     evaluation_profile: 'absolute',
-    is_oos_gate_enabled: false,
-    oos_gate_min_ratio: 0.5,
-    fee_reserve_enabled: false,
+    // 高级选项四项默认勾选（2026-12-18 用户裁定）；其余仍沿用旧默认
+    is_oos_gate_enabled: true,
+    oos_gate_min_ratio: 0.3,
+    fee_reserve_enabled: true,
     bond_t0_enabled: false,
     bond_lot_enabled: false,
-    adaptive_slippage_enabled: undefined,
+    adaptive_slippage_enabled: true,
     slippage_impact_coef: undefined,
-    volume_limit_enabled: undefined,
+    volume_limit_enabled: true,
     volume_limit_ratio: undefined,
     capacity_model: '',
     capacity_impact_k: '0.1',
@@ -2423,7 +2473,7 @@ function openForm() {
     market_gate_enabled: '',
     industry_override: '',
     // 名额分配口径（P0，2026-12-07）：''=跟随组合设置
-    open_rank_mode: '' as '' | 'code_order' | 'random' | 'industry',
+    open_rank_mode: '' as '' | 'code_order' | 'random' | 'industry' | 'signal_strength',
     // 资金池拼盘（0021 B6）：从「新建拼盘」带入；默认不带
     loan_model_plan: undefined as Record<string, unknown> | undefined,
     pairing_plan_id: undefined as number | undefined,
@@ -2474,7 +2524,7 @@ async function submit() {
       dividend_mode: form.value.dividend_mode as 'front' | 'back' | 'dual' | 'exact',
       evaluation_profile: form.value.evaluation_profile as 'absolute' | 'relative',
       is_oos_gate_enabled: form.value.is_oos_gate_enabled,
-      oos_gate_min_ratio: Number(form.value.oos_gate_min_ratio) || 0.5,
+      oos_gate_min_ratio: Number(form.value.oos_gate_min_ratio) || 0.3,
       fee_reserve_enabled: form.value.fee_reserve_enabled,
       bond_t0_enabled: form.value.bond_t0_enabled,
       bond_lot_enabled: form.value.bond_lot_enabled,
@@ -3814,7 +3864,7 @@ function buildMetrics(m: BacktestEvaluationItem | null | undefined): MetricRow[]
 
     _group('磨损与仓位'),
     { label: '年化换手率（双边）', value: m.annual_turnover == null ? '—' : `${num(m.annual_turnover, 2)}×/年`, cls: 'text-blue' },
-    { label: '交易成本/日均净值', value: pct1(m.total_cost_ratio), cls: 'text-orange' },
+    { label: '交易成本/日均总资产', value: pct1(m.total_cost_ratio), cls: 'text-orange' },
     { label: '平均仓位利用率', value: pct1(m.avg_position_utilization), cls: 'text-blue' },
     { label: '空仓日占比', value: pct1(m.empty_days_ratio), cls: 'text-orange' },
 
@@ -3884,7 +3934,7 @@ function scoreStrategy(m: BacktestEvaluationItem | null | undefined, sampleYears
   if (ulcer <= 0.05) highlights.push(`Ulcer 指数 ${ulcer.toFixed(2)}，回撤深度极浅`)
 
   // 问题
-  if (costRatio > 0.08) issues.push(`交易成本/日均净值 ${(costRatio * 100).toFixed(1)}%，年化换手 ${(m.annual_turnover ?? 0).toFixed(1)} 次，成本侵蚀明显`)
+  if (costRatio > 0.08) issues.push(`交易成本/日均总资产 ${(costRatio * 100).toFixed(1)}%，年化换手 ${(m.annual_turnover ?? 0).toFixed(1)} 次，成本侵蚀明显`)
   if (util < 0.3) issues.push(`仓位利用率 ${(util * 100).toFixed(1)}%，空仓日 ${(emptyDays * 100).toFixed(1)}%，资金闲置较多`)
   if ((m.return_kurtosis ?? 0) > 10) issues.push(`收益峰度 ${(m.return_kurtosis ?? 0).toFixed(1)}，尾部风险大（最差日 ${((m.worst_daily_return ?? 0) * 100).toFixed(2)}%）`)
   if ((m.max_consecutive_profit_days ?? 0) > 500) issues.push(`最长连盈 ${m.max_consecutive_profit_days} 天，交易信号触发频率低`)
@@ -4533,7 +4583,7 @@ const mrStateTable = useTable(
       { key: 'win', label: '胜率' },
       { key: 'dd', label: '态内最大回撤' },
       { key: 'turnover', label: '年化换手（双边）' },
-      { key: 'cost', label: '成本/日均净值' },
+      { key: 'cost', label: '成本/日均总资产' },
     ],
   },
 )
@@ -5289,14 +5339,14 @@ watch(theme, () => {
         </label>
         <label style="font-size:12px">流动性口径
           <select v-model="multiBtParams.liquidity_caliber" class="field-select" data-field="multi_liquidity_caliber">
-            <option value="">默认（当日 bar 量，旧）</option>
-            <option value="prev5d_avg">前 5 日均量</option>
+            <option value="">默认（当日 bar 量，含当日，旧）</option>
+            <option value="prev5d_avg">前 5 日均量（不含当日，贴近实盘）</option>
           </select>
         </label>
         <label style="font-size:12px">滑点分母口径
           <select v-model="multiBtParams.slippage_caliber" class="field-select" data-field="multi_slippage_caliber">
-            <option value="">默认（当日 bar 量，旧）</option>
-            <option value="prev5d_avg">前 5 日均量</option>
+            <option value="">默认（当日 bar 量，含当日，旧）</option>
+            <option value="prev5d_avg">前 5 日均量（不含当日，贴近实盘）</option>
           </select>
         </label>
         <label style="font-size:12px;display:inline-flex;align-items:center;gap:4px">
@@ -5384,6 +5434,14 @@ watch(theme, () => {
               {{ runGroupAggregateBusy[g.id] ? '读取中…'
                 : runGroupAggregate[g.id] ? '收起聚合' : '聚合曲线' }}
             </button>
+            <button class="btn btn-sm btn-danger" data-test="run-group-delete"
+                    :disabled="runGroupDeleteBusy[g.id] || g.status === 'running'"
+                    :title="g.status === 'running'
+                      ? '批内有运行中的成员，请先取消整批或等待完成后再删除'
+                      : '删除该批及全部成员回测记录（不可恢复）'"
+                    @click="onDeleteRunGroup(g)">
+              {{ runGroupDeleteBusy[g.id] ? '删除中…' : '删除' }}
+            </button>
           </div>
           <div v-if="runGroupAggregate[g.id]" data-test="run-group-aggregate-panel"
                style="margin:6px 0 0 18px;border-left:2px solid var(--line);padding-left:10px">
@@ -5465,7 +5523,7 @@ watch(theme, () => {
             <td>{{ poolName(r.portfolio_strategy_id) }}</td>
             <td style="color:var(--ink-soft);font-size:12px">{{ r.start_date }} ~ {{ r.end_date }}</td>
             <td>
-              <span class="badge" :class="r.status === 'completed' ? 'badge-green' : r.status === 'running' ? 'badge-blue' : 'badge-gray'">{{ r.status === 'running' && r.progress ? `运行中 ${r.progress.pct}%` : (STATUS_LABEL[r.status] || r.status) }}</span>
+              <span class="badge" :class="r.status === 'completed' ? 'badge-green' : r.status === 'running' ? 'badge-blue' : 'badge-gray'">{{ r.status === 'running' && r.progress ? `运行中 ${r.progress.pct}%${r.progress.stage ? ' · ' + r.progress.stage : ''}` : (STATUS_LABEL[r.status] || r.status) }}</span>
               <span v-if="r.status === 'running' && r.progress" style="margin-left:6px;color:var(--ink-soft);font-size:12px"
                     :title="`已用 ${Math.round(r.progress.elapsed_seconds)}s${r.progress.eta_seconds ? `，预计剩余 ${Math.round(r.progress.eta_seconds)}s` : ''}（进度更新于 ${r.progress.updated_at}）`">
                 {{ r.progress.eta_seconds ? `剩余约 ${Math.round(r.progress.eta_seconds)}s` : '' }}
@@ -5907,14 +5965,14 @@ watch(theme, () => {
                 <span class="field-label"></span>
                 <label class="switch-row">
                   <input type="checkbox" v-model="form.is_oos_gate_enabled" data-field="is_oos_gate_enabled" />
-                  <span class="field-hint">IS/OOS 采纳门槛（OOS 年化 ≥ 比例 × IS 年化，且 OOS 不跑输基准）</span>
+                  <span class="field-hint">IS/OOS 采纳门槛（默认勾选，比例 0.3；OOS 年化 ≥ 比例 × IS 年化，且 OOS 不跑输基准）</span>
                 </label>
               </div>
               <div class="field-row field-span-2">
                 <span class="field-label"></span>
                 <label class="switch-row">
                   <input type="checkbox" v-model="form.fee_reserve_enabled" data-field="fee_reserve_enabled" />
-                  <span class="field-hint">费用预留（买入审批含佣金，避免现金为负）</span>
+                  <span class="field-hint">费用预留（默认勾选：买入审批含佣金，避免现金为负）</span>
                 </label>
               </div>
               <div class="field-row field-span-2">
@@ -5980,7 +6038,7 @@ watch(theme, () => {
                 <span class="field-label"></span>
                 <label class="switch-row">
                   <input type="checkbox" v-model="form.adaptive_slippage_enabled" data-field="adaptive_slippage_enabled" />
-                  <span class="field-hint">自适应滑点（临时开启市场冲击成本；不勾=用组合默认）</span>
+                  <span class="field-hint">自适应滑点（默认勾选：临时开启市场冲击成本；不勾=用组合默认）</span>
                 </label>
               </div>
               <div class="field-row" v-if="form.adaptive_slippage_enabled">
@@ -5992,7 +6050,7 @@ watch(theme, () => {
                 <span class="field-label"></span>
                 <label class="switch-row">
                   <input type="checkbox" v-model="form.volume_limit_enabled" data-field="volume_limit_enabled" />
-                  <span class="field-hint">成交量约束（run 级覆盖；不勾=用组合默认）</span>
+                  <span class="field-hint">成交量约束（默认勾选，run 级覆盖；不勾=用组合默认）</span>
                 </label>
               </div>
               <div class="field-row" v-if="form.volume_limit_enabled">
@@ -6036,8 +6094,8 @@ watch(theme, () => {
                 <span class="field-label">流动性口径</span>
                 <div class="field-control">
                   <select v-model="form.liquidity_caliber" data-field="liquidity_caliber">
-                    <option value="">默认（当日 bar 量，旧口径）</option>
-                    <option value="prev5d_avg">前 5 日均量（新口径，需显式选择）</option>
+                    <option value="">默认（当日 bar 量，含当日，旧口径）</option>
+                    <option value="prev5d_avg">前 5 日均量（不含成交当日，新口径）</option>
                   </select>
                   <span class="field-hint">仅成交量闸门生效；口径写入快照，新旧结果不可混比</span>
                 </div>
@@ -6046,8 +6104,8 @@ watch(theme, () => {
                 <span class="field-label">滑点分母口径</span>
                 <div class="field-control">
                   <select v-model="form.slippage_caliber" data-field="slippage_caliber">
-                    <option value="">默认（当日 bar 量，旧口径）</option>
-                    <option value="prev5d_avg">前 5 日均量（新口径，需显式选择）</option>
+                    <option value="">默认（当日 bar 量，含当日，旧口径）</option>
+                    <option value="prev5d_avg">前 5 日均量（不含成交当日，新口径）</option>
                   </select>
                   <span class="field-hint">仅自适应滑点冲击生效；不改成交量闸门。日线当日全天量分母偏大、冲击偏低；新旧结果不可混比</span>
                 </div>
@@ -6426,14 +6484,14 @@ watch(theme, () => {
             </div>
           </div>
           <div class="form-group">
-            <label class="group-label">二、高级选项（默认折叠）</label>
+            <label class="group-label">二、高级选项（面板默认折叠，四项默认勾选）</label>
             <div class="guide-block">
-              <p class="guide-step"><b>IS/OOS 采纳门槛（C7）</b>：回测完成时评估样本外年化 ≥ 比例×样本内年化且不跑输基准，
+              <p class="guide-step"><b>IS/OOS 采纳门槛（C7）</b>：默认勾选，比例默认 0.3；回测完成时评估样本外年化 ≥ 比例×样本内年化且不跑输基准，
                 否则标记 rejected（记录保留）。防样本内过拟合。</p>
-              <p class="guide-step"><b>费用预留</b>：买入审批含佣金，避免现金为负（run 级，单次回测生效）。</p>
-              <p class="guide-step"><b>自适应滑点（临时）</b>：临时开启市场冲击成本；不勾=用组合默认。
+              <p class="guide-step"><b>费用预留</b>：默认勾选；买入审批含佣金，避免现金为负（run 级，单次回测生效）。</p>
+              <p class="guide-step"><b>自适应滑点（临时）</b>：默认勾选：临时开启市场冲击成本；不勾=用组合默认。
                 冲击系数留空=用组合默认。</p>
-              <p class="guide-step"><b>成交量约束/容量上限（run 级覆盖）</b>：发起回测弹窗的成交量/容量选项可
+              <p class="guide-step"><b>成交量约束/容量上限（run 级覆盖）</b>：成交量约束默认勾选；发起回测弹窗的成交量/容量选项可
                 临时覆盖组合配置做 A/B 对比，不改组合。</p>
               <p class="guide-step"><b>K 线缓存（backtest.kline_cache）</b>：enabled 默认 false，
                 dir=data/kline_cache，today_ttl_seconds=300；关闭＝每次回测直连数据源，开启后复用历史 parquet，
@@ -6491,12 +6549,12 @@ watch(theme, () => {
                       <td>(0, 1]</td><td>跟随组合（模型默认 0.10，本组合 0.04）</td>
                       <td>双端继承；run 级覆盖不落库</td></tr>
                   <tr><td><code>liquidity_caliber</code>（流动性口径）</td>
-                      <td>成交量分母：same_day_bar=成交当根 bar 量；prev5d_avg=成交日前 5 个有效交易日日均量</td>
-                      <td>默认（same_day_bar）/ prev5d_avg</td><td>组合级可保存默认；回测弹窗 run 级覆盖</td>
+                      <td>成交量分母：<b>当日 bar 量</b>（same_day_bar）= 成交当根 bar 全天量（含当日，旧）；<b>前5日均量</b>（prev5d_avg）= 成交日前 5 个有效交易日均量（不含当日，推荐）</td>
+                      <td>默认：当日 bar 量（旧） / 前5日均量（新）</td><td>组合级可保存默认；回测弹窗 run 级覆盖</td>
                       <td>口径写入快照，新旧结果不可混比</td></tr>
                   <tr><td><code>slippage_caliber</code>（滑点分母口径）</td>
-                      <td>自适应滑点冲击参与率的分母：same_day_bar=成交当根 bar 量（日线含当日，分母偏大、冲击偏低）；prev5d_avg=成交日前 5 个有效交易日日均量（不含当日）</td>
-                      <td>默认（same_day_bar）/ prev5d_avg</td><td>组合级可保存默认；回测弹窗 run 级覆盖</td>
+                      <td>自适应滑点冲击参与率的分母：<b>当日 bar 量</b>（same_day_bar）= 成交当根 bar 全天量（含当日，分母偏大、冲击偏低，旧）；<b>前5日均量</b>（prev5d_avg）= 成交日前 5 个有效交易日均量（不含当日）</td>
+                      <td>默认：当日 bar 量（旧） / 前5日均量（新）</td><td>组合级可保存默认；回测弹窗 run 级覆盖</td>
                       <td>只影响自适应滑点（不改成交量闸门）；口径写入快照，新旧结果不可混比</td></tr>
                   <tr><td><code>pool_pit_enabled</code>（时点股票池）</td>
                       <td>按成分调整表区间判当日成分；持仓被调出只留痕、不强制卖出</td>
@@ -6518,7 +6576,7 @@ watch(theme, () => {
                 以成交时间/成交价/净盈亏为准）。</p>
               <p class="guide-note"><b>已知口径差异</b>：回测流动性默认「当日 bar 量」，实盘按「前 5 日均量」。
                 同一标的同一天可成交量因此不同：回测分母含当日成交、更宽松；实盘分母只含此前 5 日，缩量/放量日差异可达数倍。
-                需要贴近实盘时，本次回测显式选 prev5d_avg；新旧口径结果不要混比。</p>
+                需要贴近实盘时，本次回测显式选「前5日均量（prev5d_avg）」；新旧口径结果不要混比。</p>
             </div>
           </div>
           <div class="form-group">
@@ -6550,7 +6608,7 @@ watch(theme, () => {
                 逐闸门下钻每类前 40 条（最多 8 类），完整数据请看 HTML 或 CSV。依赖本机 Edge/Chrome
                 （自动发现，含 EdgeCore 安装形态），找不到时页面会直接给出原因而不是下载一个坏文件。</p>
               <p class="guide-step"><b>CSV</b>：成交 CSV 的送转记为「送转」（不是 SPLIT）；快照 CSV 的比例列已换算成百分数；
-                指标 CSV 含成本/成交额 bps、配置滑点、实现滑点、最大单笔成交额、最大单笔与平均单笔占当日净值、
+                指标 CSV 含成本/成交额 bps、初始本金、累计出金、成本拖累占比、配置滑点、实现滑点、最大单笔成交额、最大单笔与平均单笔占当日总资产、
                 大额成交笔数与占比、集中度。</p>
               <p class="guide-step"><b>同步持仓股到通达信自选</b>：优先取期末快照的真实持仓（数量&gt;0），
                 没有快照时才回退为本次成交涉及的股票去重；按钮提示会写明当前口径。</p>
@@ -6604,13 +6662,13 @@ watch(theme, () => {
               :title="detail.liquidity_caliber === 'prev5d_avg'
                 ? '成交量分母 = 成交日之前 5 个有效交易日日均量（无前视），与实盘同口径'
                 : '成交量分母 = 成交当根 bar 的成交量（日线含当日未来信息），旧口径'">
-          流动性口径 {{ detail.liquidity_caliber === 'prev5d_avg' ? 'prev5d_avg（前5日均量）' : 'same_day_bar（当日 bar 量，旧）' }}
+          流动性口径 {{ detail.liquidity_caliber === 'prev5d_avg' ? '前5日均量（不含当日）' : '当日 bar 量（含当日，旧）' }}
         </span>
         <span class="caliber-tag" :class="detail.slippage_caliber === 'prev5d_avg' ? 'caliber-new' : 'caliber-old'"
               :title="detail.slippage_caliber === 'prev5d_avg'
                 ? '滑点分母 = 成交日之前 5 个有效交易日日均量（无前视），与实盘同口径'
                 : '滑点分母 = 成交当根 bar 全天量（日线含当日），旧口径'">
-          滑点口径 {{ detail.slippage_caliber === 'prev5d_avg' ? 'prev5d_avg（前5日均量）' : 'same_day_bar（当日 bar 量，旧）' }}
+          滑点口径 {{ detail.slippage_caliber === 'prev5d_avg' ? '前5日均量（不含当日）' : '当日 bar 量（含当日，旧）' }}
         </span>
         <span class="caliber-tag" :class="detail.open_rank_stale ? 'caliber-old' : 'caliber-new'"
               data-test="open-rank-tag"
@@ -6634,7 +6692,7 @@ watch(theme, () => {
       </p>
       <p class="subtitle caliber-warn" v-if="detail && caliberOldDims.length" data-test="caliber-mix-warn"
          style="margin-left:0">
-        口径待更新：{{ caliberOldDims.join(' / ') }}，不可与新口径结果混比；需可比请用 prev5d_avg 重跑。
+        口径待更新：{{ caliberOldDims.join(' / ') }}，不可与新口径结果混比；需可比请用「前5日均量」口径重跑。
       </p>
       <template v-if="currentRecord.id && canExport">
       <a :href="`/api/backtest/records/${currentRecord.id}/export/html`"
@@ -8381,8 +8439,8 @@ watch(theme, () => {
           </div>
           <div class="metric-mini-row">
             <div><span>成交额（双边）</span><b>{{ fmtMoney(costCapacity.explicit.turnover) }}</b></div>
-            <div><span>日均净值</span><b>{{ fmtMoney(costCapacity.explicit.avg_equity) }}</b></div>
-            <div><span>成本 / 日均净值</span><b>{{ pct(costCapacity.explicit.cost_to_avg_equity) }}</b></div>
+            <div><span>日均总资产（平均权益）</span><b>{{ fmtMoney(costCapacity.explicit.avg_equity) }}</b></div>
+            <div><span>成本 / 日均总资产</span><b>{{ pct(costCapacity.explicit.cost_to_avg_equity) }}</b></div>
           </div>
         </div>
 
@@ -8399,7 +8457,10 @@ watch(theme, () => {
               <span>成本拖累占比</span>
             </div>
           </div>
-          <p class="metric-note">成本 / 毛利（毛利=净收益+成本）</p>
+          <p class="metric-note">成本 / 毛利（净收益 = 期末总资产 − 初始本金 + 累计出金；毛利 = 净收益 + 成本）</p>
+          <p v-if="costCapacity.explicit.total_withdraw" class="metric-note">
+            已回加累计出金 {{ fmtMoney(costCapacity.explicit.total_withdraw) }}（equity_cap 出金 {{ costCapacity.explicit.withdraw_events }} 次）
+          </p>
           <div class="metric-mini-row">
             <div><span>成本 / 成交额</span><b>{{ bpsText(costCapacity.explicit.cost_bps) }}</b></div>
             <div><span>口径</span><b>双边换手</b></div>
@@ -8407,12 +8468,12 @@ watch(theme, () => {
         </div>
 
         <div class="metric-card" v-if="slippageView">
-          <span class="metric-kicker">{{ slippageView.isRealized ? '实现滑点' : '相对收盘偏离' }}</span>
+          <span class="metric-kicker">{{ slippageView.isRealized ? '实现滑点（成交额加权）' : '相对收盘偏离（成交额加权）' }}</span>
           <div class="metric-headline">
             <span class="metric-value" :class="'metric-tone--' + slippageView.tone">{{ bpsText(slippageView.isRealized ? costCapacity.slippage.realized_slippage_bps : costCapacity.slippage.realized_deviation_bps) }}</span>
-            <span class="metric-sub">{{ slippageView.isRealized ? '成交价 vs 滑点前开盘价（买卖同源）' : '成交价 vs 持仓快照隐含收盘价' }}</span>
+            <span class="metric-sub">{{ slippageView.isRealized ? '成交价 vs 滑点前开盘价（买卖同源）· 按成交额加权' : '成交价 vs 持仓快照隐含收盘价 · 按成交额加权' }}</span>
           </div>
-          <p class="metric-note">{{ slippageView.isRealized ? '已与配置滑点同口径，可直接比较' : '负值=成交价低于该参考价，不代表真实成交质量' }}</p>
+          <p class="metric-note">{{ slippageView.isRealized ? '已与配置滑点同口径，可直接比较（大额成交影响更大）' : '负值=成交价低于该参考价，不代表真实成交质量' }}</p>
           <div class="metric-mini-row">
             <div><span>配置滑点（已含在成交价）</span><b>{{ bpsText(costCapacity.slippage.configured_bps) }}</b></div>
             <div v-if="slippageView.isRealized"><span>与配置差值</span><b>{{ bpsText(costCapacity.slippage.excess_bps) }}</b></div>
@@ -8439,8 +8500,8 @@ watch(theme, () => {
             <span>{{ fmtPct(capacityView.scaleMax) }}</span>
           </div>
           <div class="metric-mini-row">
-            <div><span>最大单笔成交额 / 当日净值</span><b>{{ fmtMoney(costCapacity.capacity.max_trade_amount) }} · {{ fmtPct(costCapacity.capacity.max_amount_trade_pct_equity) }}</b></div>
-            <div><span>平均单笔 / 当日净值</span><b>{{ fmtPct(costCapacity.capacity.avg_trade_pct_equity) }}</b></div>
+            <div><span>最大单笔成交额 / 当日总资产</span><b>{{ fmtMoney(costCapacity.capacity.max_trade_amount) }} · {{ fmtPct(costCapacity.capacity.max_amount_trade_pct_equity) }}</b></div>
+            <div><span>平均单笔 / 当日总资产</span><b>{{ fmtPct(costCapacity.capacity.avg_trade_pct_equity) }}</b></div>
             <div><span>大额成交笔数</span><b>{{ costCapacity.capacity.large_trade_count }} 笔</b></div>
             <div><span>大额成交额占比</span><b>{{ fmtPct(costCapacity.capacity.large_trade_amount_ratio) }}</b></div>
             <div><span>成交笔数</span><b>{{ costCapacity.capacity.trades_count }}</b></div>
@@ -8455,7 +8516,7 @@ watch(theme, () => {
             <span class="metric-pill" :class="'metric-tone--' + structureView.tone">
               {{ structureView.hits ? `约束 ${structureView.hits} 项` : '未触发阈值' }}
             </span>
-            <span class="metric-sub">敞口上限 / 期末净值 · 仓位利用率 · 单票权重 · ADV 参与率</span>
+            <span class="metric-sub">敞口上限 / 期末净值 · 仓位利用率 · 单票权重 · 前20日 ADV 参与率</span>
           </div>
           <div class="metric-subgrid">
             <div class="metric-tile">
@@ -8490,25 +8551,26 @@ watch(theme, () => {
               <i>单票持仓 / 总资产 · 阈值 {{ fmtPct(structureView.concentration?.threshold ?? 0.25) }}</i>
             </div>
             <div class="metric-tile">
-              <span>最大单笔 / 股票 ADV</span>
+              <span>最大单笔 / 股票前20日 ADV</span>
               <b :class="'metric-tone--' + structureView.advTone">
                 {{ structureView.adv ? fmtPct(structureView.adv.ratio) : '—' }}
               </b>
               <i v-if="structureView.adv">
-                {{ structureView.adv.stock_code || '—' }} · 阈值
+                {{ structureView.adv.stock_code || '—' }} · 成交日前20个交易日均额 · 阈值
                 {{ fmtPct(structureView.adv.threshold) }}
               </i>
-              <i v-else>旧记录未冻结 ADV（需 K 线）</i>
+              <i v-else>无成交日前20日行情（旧记录未冻结 ADV，需 K 线）</i>
             </div>
           </div>
         </div>
       </div>
       <p class="ca-note" v-if="slippageView?.isRealized">
-        口径：实现滑点 = 成交价相对<b>滑点前开盘价</b>（买卖同一来源，New 回测成交时落库）的偏离，
-        已包含配置的固定滑点与规模冲击，可与「配置滑点」直接相减；覆盖率见上方笔数。
+        口径：实现滑点为<b>成交额加权</b>均值（每笔按成交额占匹配总额加权），= 成交价相对<b>滑点前开盘价</b>
+        （买卖同一来源，New 回测成交时落库）的偏离，已包含配置的固定滑点与规模冲击，可与「配置滑点」直接相减；
+        覆盖率见上方笔数。成交假设审计里的平均/中位/P95 滑点为<b>逐笔等权</b>，两者口径不同、数值可能不一致。
       </p>
       <p class="ca-note" v-else>
-        口径：相对收盘偏离是成交价相对「持仓快照隐含收盘价（市值/数量）」的偏离——买入比当日收盘，
+        口径：相对收盘偏离（<b>成交额加权</b>）是成交价相对「持仓快照隐含收盘价（市值/数量）」的偏离——买入比当日收盘，
         卖出因当日已清仓回退到前一交易日收盘；负值只表示成交价低于该参考价，不代表真实成交质量。
         <b>历史记录无参考价，不可与配置滑点比较。</b>
       </p>
@@ -8603,7 +8665,7 @@ watch(theme, () => {
             <table>
               <thead><tr>
                 <th>年份</th><th>收益区间</th><th>交易日</th><th>收益（YTD不年化）</th><th>最大回撤</th><th>夏普</th><th>卡玛</th>
-                <th>胜率</th><th>盈亏比</th><th>换手×（双边）</th><th>成本/日均净值</th><th>仓位利用率</th>
+                <th>胜率</th><th>盈亏比</th><th>换手×（双边）</th><th>成本/日均总资产</th><th>仓位利用率</th>
               </tr></thead>
               <tbody>
                 <tr v-for="y in (pData.years ?? [])" :key="y.year">
@@ -8953,9 +9015,9 @@ watch(theme, () => {
       <p v-if="slippageComparable === false" class="ca-note" style="color:var(--red)">
         本记录缺少滑点前 ref_price，当前显示的是相对隐含收盘价的偏离，不可用于检验配置滑点。
       </p>
-      <p v-else-if="slippageComparable === true" class="ca-note" style="color:var(--ink-soft)">实现滑点使用同源的滑点前开盘价，可与配置滑点比较。</p>
+      <p v-else-if="slippageComparable === true" class="ca-note" style="color:var(--ink-soft)">实现滑点使用同源的滑点前开盘价，可与配置滑点比较；下表平均/中位/P95 为<b>逐笔等权</b>（每笔成交权重相同）。</p>
       <div class="table-wrap">
-        <table><thead><tr><th>成交笔数</th><th>延期事件 / 延期率</th><th>涨跌停延期</th><th>无行情延期</th><th>成交量延期</th><th>限价未成交</th><th>限价未成交率 / 模型</th><th>平均 / 中位 / P95 滑点(bps)</th><th>成交量缩量 / 缩量率</th><th>金额上限命中订单 / 唯一买单率</th><th>预算守卫命中订单 / 唯一买单率</th><th>在途过期</th></tr></thead>
+        <table><thead><tr><th>成交笔数</th><th>延期事件 / 延期率</th><th>涨跌停延期</th><th>无行情延期</th><th>成交量延期</th><th>限价未成交</th><th>限价未成交率 / 模型</th><th>平均（逐笔等权）/ 中位 / P95 滑点(bps)</th><th>成交量缩量 / 缩量率</th><th>金额上限命中订单 / 唯一买单率</th><th>预算守卫命中订单 / 唯一买单率</th><th>在途过期</th></tr></thead>
           <tbody><tr>
             <td>{{ executionAudit.fills }}</td>
             <td>{{ executionAudit.defer_events }} / {{ executionAudit.defer_rate == null ? '—' : pct(executionAudit.defer_rate) }}</td>
@@ -8972,6 +9034,7 @@ watch(theme, () => {
       </div>
       <p v-if="executionAudit.cap_hit_overlap_note" class="ca-note" style="color:var(--ink-soft)">{{ executionAudit.cap_hit_overlap_note }}</p>
       <p v-if="executionAudit.backtest_fill_caliber_note" class="ca-note" style="color:var(--ink-soft)">{{ executionAudit.backtest_fill_caliber_note }}</p>
+      <p v-if="executionAudit.slippage_caliber_note" class="ca-note" data-test="execution-slippage-note" style="color:var(--ink-soft)">{{ executionAudit.slippage_caliber_note }}</p>
       <div class="table-wrap" v-if="executionAudit.open_gap_histogram.samples">
         <table><thead><tr><th>成交日开盘跳空（ref_price / 昨收）</th><th v-for="label in executionAudit.open_gap_histogram.labels" :key="label">{{ label }}</th><th>均值</th></tr></thead>
           <tbody><tr><td>样本 {{ executionAudit.open_gap_histogram.samples }}</td>

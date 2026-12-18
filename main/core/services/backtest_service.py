@@ -19,6 +19,7 @@ import logging
 import math
 import threading
 import time
+from bisect import bisect_left
 from datetime import datetime, date, timedelta, timezone
 from decimal import Decimal
 from typing import Dict, List, Optional, Tuple, Union
@@ -36,6 +37,7 @@ from core.models import (
     BacktestRobustnessAnalysis, BacktestPersistenceAnalysis, WalkForwardRun,
     ParamPerturbRun, CorporateAction,
 )
+from core.services.portfolio_pool_service import portfolio_pool_ids
 from core.engine.backtest_engine import BacktestEngine, build_execution_audit
 from core.engine.corporate_actions import (
     CORPORATE_ACTION_VERSION, build_timeline_from_rows,
@@ -45,7 +47,7 @@ from core.engine.pool_timeline import (
 )
 from core.engine.execution_profile import (
     DEFAULT_VOLUME_LIMIT_RATIO, PROFILE_REALISTIC, expand_profile,
-    snapshot_payload,
+    overlay_effective_flags, snapshot_payload,
 )
 from core.engine.execution_engine import (
     FEE_ROUNDING_VERSION,
@@ -1186,6 +1188,9 @@ PRICE_CALIBER_VERSION = "price_caliber_v2"
 #: 开仓名额分配口径版本（P0，2026-12-07）：max_holdings 计入同 bar 已分配/在途、
 #: 名额被拒可回补、普通路径与行业排序合并为单一分配入口。以上都改变「哪几只
 #: 股票拿到名额」→ 结果数值变化；旧记录缺该键即口径未知，不得与新结果混比。
+#: 2026-12-18 补齐 industry_rank_enabled / industry_max_per_industry 两项
+#: 「同行业持仓上限」口径：只增字段、**不升版本号**——历史 v1 记录缺这两键时按
+#: 「未启用」解释（与当时默认行为一致），不因补字段而把旧记录判为 stale。
 OPEN_RANK_VERSION = "open_rank_v1"
 
 
@@ -1379,7 +1384,8 @@ def build_params_snapshot(ps, dividend_mode: str = "exact",
                           execution: dict | None = None,
                           open_rank: dict | None = None,
                           stochastic_slippage_bps=None,
-                          stochastic_seed: int = 20261209) -> str:
+                          stochastic_seed: int = 20261209,
+                          stock_pool_ids: Optional[list] = None) -> str:
     # 门控开关未显式传入时跟随组合配置（指纹/快照共用同一口径）
     if market_gate_enabled is None:
         market_gate_enabled = bool(getattr(ps, "market_gate_enabled", False))
@@ -1388,6 +1394,10 @@ def build_params_snapshot(ps, dividend_mode: str = "exact",
         for field in PARAMS_SNAPSHOT_FIELDS
     }
     payload["dividend_mode"] = dividend_mode
+    # 组合多池（2026-12-17）：冻结完整池集合，老记录缺键=单主池口径。
+    payload["stock_pool_ids"] = (
+        list(stock_pool_ids) if stock_pool_ids else
+        ([int(ps.stock_pool_id)] if getattr(ps, "stock_pool_id", None) else []))
     # 口径版本标记（2026-11-16 P1 核查）：
     #   - no_trade_bar_policy：无成交假 bar（Volume=0 且 OHLC=前收）整行剔除；
     #   - stamp_duty_segments：卖出印花税分段表（2023-08-28 前 0.1%）；
@@ -1537,14 +1547,23 @@ def build_params_snapshot(ps, dividend_mode: str = "exact",
         "adaptive_slippage_enabled": False,
         "daily_close_peak_enabled": False,
     }
-    # 开仓名额分配口径（P0，2026-12-07）：mode=code_order/random/industry，
+    # 开仓名额分配口径（P0，2026-12-07）：mode=code_order/random/industry/signal_strength，
     # 决定同一 bar 多个 OPEN 候选里「谁拿名额」→ 直接改变成交明细与收益曲线。
     # 版本号恒定写入（旧记录缺该键 = 旧口径，口径未知 → 不可混比）。
     _open_rank = dict(open_rank or {})
+    # 同行业持仓上限（2026-12-18）：与 mode 一样改变「谁拿名额」，此前未冻结 →
+    # 实盘绑定回测时无法核对。新记录显式写 False/0（=当时默认行为），旧记录缺键
+    # 由一致性校验按默认解释，不会误判为漂移。
+    try:
+        _ind_cap = max(0, int(_open_rank.get("industry_max_per_industry") or 0))
+    except (TypeError, ValueError):
+        _ind_cap = 0
     payload["open_rank"] = {
         "version": OPEN_RANK_VERSION,
         "mode": str(_open_rank.get("mode") or "code_order"),
         "seed": _open_rank.get("seed"),
+        "industry_rank_enabled": bool(_open_rank.get("industry_rank_enabled", False)),
+        "industry_max_per_industry": _ind_cap,
     }
     # 资金池（0021 A5）：开关开启才冻结版本口径；关闭（默认）不写该键，
     # 保证旧快照逐位一致。额度快照 entitlement_json 由 B3 接入后随快照写入。
@@ -3467,7 +3486,7 @@ def _pool_stocks(ps, db: Session, include_historical: bool = False) -> list:
     """
     if db is None:
         return []
-    pool_ids = {ps.stock_pool_id}
+    pool_ids = set(portfolio_pool_ids(db, ps))
     for s in _portfolio_strategies(ps, db):
         if s.stock_pool_id is not None:
             pool_ids.add(s.stock_pool_id)
@@ -3524,8 +3543,9 @@ def build_pool_pit_snapshot(db: Session, ps, req, pit_enabled: bool,
     # 老成分仍按在池处理），历史回测偏宽松；写进快照让详情页/报告显式提示。
     pit_quality = None
     if pit_enabled and pit_timeline is not None and len(pit_timeline):
+        _pit_pool_ids = portfolio_pool_ids(db, ps)
         _notes = {str(n) for (n,) in db.query(StockPoolMembership.note)
-                  .filter(StockPoolMembership.pool_id == getattr(ps, "stock_pool_id", None))
+                  .filter(StockPoolMembership.pool_id.in_(_pit_pool_ids))
                   .distinct().all() if n}
         if "in_date_only" in _notes:
             pit_quality = "in_date_only"
@@ -3557,7 +3577,7 @@ def build_pool_timeline(db: Session, ps, end: Optional[date] = None):
     只取组合级池 ∪ 策略级独立池的成员；``end`` 非空时剔除起点晚于回测终点的
     区间（未来成分不影响历史，纯剪枝）。
     """
-    pool_ids = {ps.stock_pool_id}
+    pool_ids = set(portfolio_pool_ids(db, ps))
     for s in _portfolio_strategies(ps, db):
         if s.stock_pool_id is not None:
             pool_ids.add(s.stock_pool_id)
@@ -3587,7 +3607,7 @@ def pool_composition(ps, db: Session) -> Dict[str, List[str]]:
     """
     if db is None:
         return {}
-    pool_ids = {ps.stock_pool_id}
+    pool_ids = set(portfolio_pool_ids(db, ps))
     for s in _portfolio_strategies(ps, db):
         if s.stock_pool_id is not None:
             pool_ids.add(s.stock_pool_id)
@@ -3632,7 +3652,7 @@ def _pool_stock_names(ps, db: Session) -> dict:
     """
     if db is None:
         return {}
-    pool_ids = {ps.stock_pool_id}
+    pool_ids = set(portfolio_pool_ids(db, ps))
     for s in _portfolio_strategies(ps, db):
         if s.stock_pool_id is not None:
             pool_ids.add(s.stock_pool_id)
@@ -3908,6 +3928,27 @@ def caliber_stale_from_snapshot(raw) -> Tuple[bool, Optional[str]]:
 def _caliber_stale(record) -> Tuple[bool, Optional[str]]:
     """记录级包装：口径过期判据见 ``caliber_stale_from_snapshot``。"""
     return caliber_stale_from_snapshot(getattr(record, "params_snapshot", None))
+
+
+def build_open_rank_snapshot(settings: dict | None) -> dict:
+    """从组合行业层设置构造 ``params_snapshot['open_rank']`` 的可比口径。
+
+    单一构造点供单回测 / 多组合批 / walk-forward 共用，避免三处字段漂移。
+    ``settings`` 为 ``portfolio_settings.get_industry_settings`` 的返回值（已含
+    apply_industry_overrides 的 run 级覆盖）；缺省按「code_order + 无行业上限」
+    解释，与补齐字段之前的默认行为一致。
+    """
+    cfg = dict(settings or {})
+    try:
+        cap = max(0, int(cfg.get("industry_max_per_industry") or 0))
+    except (TypeError, ValueError):
+        cap = 0
+    return {
+        "mode": str(cfg.get("open_rank_mode") or "code_order"),
+        "seed": cfg.get("open_rank_seed"),
+        "industry_rank_enabled": bool(cfg.get("industry_rank_enabled", False)),
+        "industry_max_per_industry": cap,
+    }
 
 
 def open_rank_from_snapshot(raw) -> Tuple[Optional[str], Optional[str], bool]:
@@ -4297,7 +4338,7 @@ _COMPARE_METRICS = [
     ("win_rate", "胜率"), ("profit_factor", "盈亏比"),
     ("total_trades", "成交笔数"), ("benchmark_return", "基准收益"),
     ("excess_annual_return", "年化超额"), ("annual_turnover", "年化换手（双边）"),
-    ("total_cost_ratio", "交易成本/日均净值"),
+    ("total_cost_ratio", "交易成本/日均总资产"),
 ]
 
 _COMPARE_MAX_RECORDS = 10
@@ -4559,7 +4600,7 @@ def _refresh_oos_from_latest_wf(db: Session, record: dict) -> None:
 # ---------------------------------------------------------------------------
 # K5 成本与单笔仓位（详情序列化时按 trades + snapshots 现算，不新增 DB 列）
 # ---------------------------------------------------------------------------
-_COST_CAPACITY_LARGE_PCT = 0.02   # 单笔成交额 ≥ 当日净值 2%：单笔仓位集中度「中」
+_COST_CAPACITY_LARGE_PCT = 0.02   # 单笔成交额 ≥ 当日总资产 2%：单笔仓位集中度「中」
 _COST_CAPACITY_HIGH_PCT = 0.05    # 单笔最大 ≥ 5% 净值：单笔仓位集中度「高」
 
 
@@ -4595,11 +4636,20 @@ def _implied_close_prices(snaps: list) -> Dict[str, list]:
 
 def build_cost_capacity(
     snaps: list, trades: list, params: Optional[dict] = None,
+    decisions: Optional[list] = None,
 ) -> Optional[dict]:
     """K5 成本与单笔仓位分析：显性成本拖累 / 相对收盘偏离 / 单笔仓位集中度。
 
     - 显性成本：佣金 + 印花税 + 过户费（成本拖累占比 = 成本 / 毛利，
       毛利 = 净收益 + 成本；毛利 ≤ 0 时占比无意义，返回 None）
+    - 净收益基数：优先用 params.initial_capital（期末总资产 − 初始本金 +
+      equity_cap distribute 累计出金），覆盖首日成交只有 1 条快照、以及
+      distribute 出金把期末总资产压低两类失真；缺 initial_capital（旧记录）
+      才回退「末条快照 − 首条快照」（要求 ≥2 条快照）。
+      出金金额由决策事件（gate=equity_cap / action=distribute / actual_value
+      = 出金前总资产）与当日快照总资产之差回推，不新增落库列。
+    - 实现滑点/相对收盘偏离为**成交额加权**（每笔按成交额占匹配总额加权，
+      大额成交影响更大），与成交假设审计里的逐笔等权滑点均值口径不同。
     - 实现滑点（新回测）：成交价 vs 写入 `backtest_trades.ref_price` 的
       「滑点前开盘价」（买卖同源），可与配置滑点直接相减。
     - 相对收盘偏离（历史兜底）：ref_price 全为 NULL 时回退「持仓快照隐含收盘价」
@@ -4607,7 +4657,7 @@ def build_cost_capacity(
       卖出当日已清仓→回退前一交易日收盘），负值只表示成交价低于参考价，
       **不是真实滑点**。该形态标记 comparable_to_configured=false。
     - 混合记录（部分有 ref_price）不混算：只用有参考价的样本，缺失笔数单列。
-    - 单笔仓位集中度：仅统计单笔成交额占当日净值比例的分位数/大额占比；
+    - 单笔仓位集中度：仅统计单笔成交额占当日总资产比例的分位数/大额占比；
       不含成交量、盘口、参与率或冲击成本，不据此声称容量与冲击已评估。
 
     无 trades 且无 snapshots 时返回 None（前端/报告整块隐藏）。
@@ -4636,8 +4686,43 @@ def build_cost_capacity(
         turnover += abs(float(t.amount or 0))
     total_cost = commission + stamp_duty + transfer_fee
 
-    net_profit = (
-        eq_values[-1] - eq_values[0] if len(eq_values) >= 2 else None)
+    # ---- 成本拖累占比：净收益 = 期末总资产 − 初始本金 + 累计出金 ----
+    # 出金（equity_cap distribute）日终先扣现金再落快照：事件 actual_value=出金前
+    # 总资产，当日快照 total_value=出金后总资产，二者之差即当日出金金额。
+    try:
+        initial_capital = (
+            float(params["initial_capital"])
+            if params.get("initial_capital") is not None else None)
+    except (TypeError, ValueError):
+        initial_capital = None
+    total_withdraw = 0.0
+    withdraw_events = 0
+    for d in decisions or []:
+        is_dict = isinstance(d, dict)
+        gate = d.get("gate") if is_dict else getattr(d, "gate", None)
+        action = d.get("action") if is_dict else getattr(d, "action", None)
+        if str(gate or "") != "equity_cap" or str(action or "") != "distribute":
+            continue
+        bar_time = d.get("bar_time") if is_dict else getattr(d, "bar_time", None)
+        actual = d.get("actual_value") if is_dict else getattr(d, "actual_value", None)
+        day = (bar_time.date() if hasattr(bar_time, "date") else bar_time)
+        if day is None or day not in eq_by_date or actual is None:
+            continue
+        try:
+            withdraw = float(actual) - eq_by_date[day]
+        except (TypeError, ValueError):
+            continue
+        if withdraw > 0:
+            total_withdraw += withdraw
+            withdraw_events += 1
+
+    use_initial = (
+        initial_capital is not None and initial_capital > 0 and bool(eq_values))
+    if use_initial:
+        net_profit = eq_values[-1] - initial_capital + total_withdraw
+    else:
+        net_profit = (
+            eq_values[-1] - eq_values[0] if len(eq_values) >= 2 else None)
     gross_profit = (
         net_profit + total_cost if net_profit is not None else None)
     cost_drag_ratio = (
@@ -4752,6 +4837,11 @@ def build_cost_capacity(
             "avg_equity": _r(avg_equity),
             "cost_to_avg_equity": _r(
                 total_cost / avg_equity if avg_equity else None, 6),
+            "initial_capital": _r(initial_capital),
+            "total_withdraw": _r(total_withdraw),
+            "withdraw_events": withdraw_events,
+            "net_profit_basis": (
+                "initial_capital" if use_initial else "first_snapshot"),
             "net_profit": _r(net_profit),
             "gross_profit": _r(gross_profit),
             "cost_drag_ratio": _r(cost_drag_ratio, 4),
@@ -4759,6 +4849,8 @@ def build_cost_capacity(
         "slippage": {
             "source": "ref_price" if use_ref else "implied_close",
             "comparable_to_configured": use_ref,
+            # 成本栏滑点口径：按成交额加权（与成交假设审计的逐笔等权均值不同）。
+            "weighting": "amount_weighted",
             "configured_bps": _r(configured_bps),
             # 有 ref_price = 实现滑点（真滑点）；无 = 相对收盘偏离
             "realized_slippage_bps": _r(realized_bps) if use_ref else None,
@@ -5607,7 +5699,8 @@ def get_record_detail(
     _refresh_oos_from_latest_wf(db, record_payload)
 
     cost_capacity = build_cost_capacity(
-        snaps, trades, _compare_scalar_params(rec.params_snapshot))
+        snaps, trades, _compare_scalar_params(rec.params_snapshot),
+        decisions=decision_rows)
     if cost_capacity is not None:
         # 容量结构：优先用回测完成时冻结的结构化指标（含 ADV）；老记录缺该块
         # 时按落库快照/评估/当前策略配置重算（ADV 依赖 K 线，显示为空）。
@@ -5807,7 +5900,7 @@ def _log_kline_summary(record_id: int, klines: dict) -> None:
     )
 
 
-# 容量预警阈值：单笔成交 ≥ 该股日均成交额的 30% → 提示不可成交风险（默认无限
+# 容量预警阈值：单笔成交 ≥ 该股前20日日均成交额的 30% → 提示不可成交风险（默认无限
 # 流动性假设下，实盘按回测价成交不现实）；最大单票权重 > 25% → 集中度/权重膨胀。
 _CAP_PARTICIPATION_WARN = 0.30
 _CAP_MAX_WEIGHT_WARN = 0.25
@@ -5815,6 +5908,9 @@ _CAP_MAX_WEIGHT_WARN = 0.25
 _CAP_CEILING_RATIO_WARN = 0.50
 # 近端利用率窗口（交易日，取利用率序列末段均值 vs 全期均值对照）
 _CAP_RECENT_UTIL_DAYS = 60
+# ADV 滚动窗口：取成交日**之前**最近 N 个有效交易日的日均成交额（严格不含成交
+# 当日，避免前视；也不做全期静态均值，避免用未来放量/缩量稀释当日可成交性）。
+_ADV_ROLLING_DAYS = 20
 
 
 def _fmt_yuan(v: float) -> str:
@@ -6104,7 +6200,7 @@ def build_capacity_profile(
     build_capacity_warnings 从本结构格式化，保证既有文字/HTML 报告不变。
 
     返回键：
-    - adv：最大单笔成交 vs 该股日均成交额（klines 缺失时为 None）
+    - adv：最大单笔成交 vs 该股成交日前20个交易日的滚动日均成交额（klines 缺失时为 None）
     - concentration：最大单票权重
     - exposure：敞口上限 vs 期末净值 + 近端/全期仓位利用率
     - advice：结构化建议（raise_exposure / equity_cap）
@@ -6112,8 +6208,12 @@ def build_capacity_profile(
     adv = None
     # 每股日均成交额（元）。TQ 单位已实测确认：Volume=股、Amount=万元。
     # 故优先用 量(股)×价(元) 直接得元口径；Amount(万元)×10000 兜底。
+    # 口径：成交日**之前**最近 _ADV_ROLLING_DAYS 个有效交易日的滚动日均成交额
+    # （严格不含成交当日，无前视，也不用全期静态均值）；成交日无历史（首日成交）
+    # → 该笔跳过；无日期列/无成交日期（旧数据兜底）退回全期均值。
     if trades and klines:
-        adv_by_code: Dict[str, float] = {}
+        adv_series: Dict[str, List[Tuple[date, float]]] = {}
+        adv_flat: Dict[str, float] = {}
         for code, periods in (klines or {}).items():
             df = periods.get("1d") if isinstance(periods, dict) else None
             if df is None:
@@ -6123,24 +6223,72 @@ def build_capacity_profile(
                 amounts = df["Amount"].to_list() if "Amount" in cols else None
                 vols = df["Volume"].to_list() if "Volume" in cols else None
                 closes = df["Close"].to_list() if "Close" in cols else None
+                times = df["datetime"].to_list() if "datetime" in cols else None
             except Exception:
                 continue
-            day_amts = []
+            pairs: List[Tuple[object, float]] = []
             if vols is not None and closes is not None:
-                day_amts = [
-                    float(v) * float(c)
-                    for v, c in zip(vols, closes)
-                    if v is not None and c is not None and float(v) > 0 and float(c) > 0
-                ]
-            if not day_amts and amounts is not None:
-                day_amts = [float(a) * 10000.0 for a in amounts
-                            if a is not None and float(a) > 0]
-            if day_amts:
-                adv_by_code[code] = sum(day_amts) / len(day_amts)
+                for idx, (v, c) in enumerate(zip(vols, closes)):
+                    if v is None or c is None:
+                        continue
+                    try:
+                        vf, cf = float(v), float(c)
+                    except (TypeError, ValueError):
+                        continue
+                    if vf <= 0 or cf <= 0:
+                        continue
+                    ts = (times[idx] if times is not None and idx < len(times)
+                          else None)
+                    pairs.append((ts, vf * cf))
+            if not pairs and amounts is not None:
+                for idx, a in enumerate(amounts):
+                    if a is None:
+                        continue
+                    try:
+                        af = float(a)
+                    except (TypeError, ValueError):
+                        continue
+                    if af <= 0:
+                        continue
+                    ts = (times[idx] if times is not None and idx < len(times)
+                          else None)
+                    pairs.append((ts, af * 10000.0))
+            if not pairs:
+                continue
+            dated: List[Tuple[date, float]] = []
+            for ts, amt in pairs:
+                day = ts.date() if hasattr(ts, "date") else ts
+                if isinstance(day, date):
+                    dated.append((day, amt))
+            if len(dated) == len(pairs) and dated:
+                dated.sort(key=lambda x: x[0])
+                adv_series[code] = dated
+            else:
+                adv_flat[code] = sum(a for _, a in pairs) / len(pairs)
+
+        def _adv_for(code: str, trade_date) -> Optional[float]:
+            series = adv_series.get(code)
+            if series:
+                if trade_date is None:
+                    # 旧数据/无成交日期：退回全期均值（无日期可切窗口）
+                    return sum(a for _, a in series) / len(series)
+                idx = bisect_left([d for d, _ in series], trade_date)
+                window = series[max(0, idx - _ADV_ROLLING_DAYS):idx]
+                if not window:
+                    # 首日成交/无历史行情：不使用未来数据，该笔不参与 ADV
+                    return None
+                return sum(a for _, a in window) / len(window)
+            return adv_flat.get(code)
+
         worst = None  # (amount, code, adv, ratio)
         for t in trades:
             code = getattr(t, "stock_code", None)
-            adv_value = adv_by_code.get(code)
+            bar_time = getattr(t, "bar_time", None)
+            trade_date = (
+                bar_time.date() if hasattr(bar_time, "date") else bar_time)
+            if not isinstance(trade_date, date):
+                trade_date = None
+            adv_value = _adv_for(code, trade_date)
             if not adv_value or adv_value <= 0:
                 continue
             amt = float(getattr(t, "amount", 0) or 0)
@@ -6158,6 +6306,8 @@ def build_capacity_profile(
                 "ratio": ratio,
                 "threshold": _CAP_PARTICIPATION_WARN,
                 "hit": ratio >= _CAP_PARTICIPATION_WARN,
+                "caliber": "prev20d_rolling",
+                "window_days": _ADV_ROLLING_DAYS,
             }
 
     msw = (evaluations or {}).get("max_single_weight")
@@ -6232,7 +6382,7 @@ def _format_capacity_warnings(profile: dict) -> list:
     adv = profile.get("adv")
     if adv is not None and adv.get("hit"):
         warns.append(
-            f"容量预警：最大单笔成交 {_fmt_yuan(adv['amount'])}（{adv['stock_code']}）≈ 该股日均成交额 "
+            f"容量预警：最大单笔成交 {_fmt_yuan(adv['amount'])}（{adv['stock_code']}）≈ 该股前20日日均成交额 "
             f"{_fmt_yuan(adv['adv'])}的 {adv['ratio']:.0%}（≥30%）。回测按无限流动性成交，"
             f"实盘按此价成交不现实，该结果可能含不可实现仓位"
         )
@@ -6276,7 +6426,8 @@ def build_capacity_warnings(
     """容量健康度告警（自动）：即使未设 equity_cap，也在结果里明确提示
     "该结果是否含不可实现仓位"。
 
-    - 单笔成交 vs 该股日均成交额（ADV = mean(Volume_股×Close)，从 klines 估算）：
+    - 单笔成交 vs 该股前20日日均成交额（ADV = 成交日之前 20 个交易日
+      mean(Volume_股×Close)，严格不含成交当日以免前视；首日成交无历史跳过）：
       最大占比 ≥ 30% → 该笔实盘按回测价成交不现实；
     - 最大单票权重 max_single_weight > 25% → 集中度/权重随涨幅过度膨胀；
     - 敞口上限（snapshots + exposure_ceiling 均传入时）：Σ(持仓数上限×单仓上限)
@@ -6560,6 +6711,24 @@ def _set_run_progress(record_id, pct: int, started: float) -> None:
         _RUN_PROGRESS[int(record_id)] = payload
 
 
+def _mark_run_stage(record_id, stage: str) -> None:
+    """回测引擎跑完进入收尾派生分析：进度条保持 100%，附加阶段说明。
+
+    状态仍为 running（尚未翻 completed），前端据此显示「运行中 100% · 派生分析」，
+    不会出现记录先变已完成、分析结果后到的空窗。
+    """
+    now = datetime.now()
+    with _RUN_PROGRESS_LOCK:
+        payload = dict(_RUN_PROGRESS.get(int(record_id)) or {
+            "pct": 100, "elapsed_seconds": 0.0, "eta_seconds": 0.0,
+        })
+        payload["pct"] = 100
+        payload["eta_seconds"] = 0.0
+        payload["stage"] = stage
+        payload["updated_at"] = now.isoformat(timespec="seconds")
+        _RUN_PROGRESS[int(record_id)] = payload
+
+
 def run_progress(record_id) -> Optional[dict]:
     """取运行中回测的进度快照（无记录返回 None）。"""
     with _RUN_PROGRESS_LOCK:
@@ -6631,7 +6800,8 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         from core.services.data_observability import trigger_auto_audit
         from core.services.corporate_action_sync import resolve_backfill_codes
 
-        pool_ids = sorted({s.stock_pool_id for s in strategies if s.stock_pool_id})
+        pool_ids = sorted(set(portfolio_pool_ids(db, ps))
+                          | {s.stock_pool_id for s in strategies if s.stock_pool_id})
         if pool_ids:
             scope = resolve_backfill_codes(db, pool_ids=pool_ids)
             trigger_auto_audit(scope.get("codes") or [], reason="backtest_start")
@@ -6830,7 +7000,6 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
     # 显式开启才让下一根 bar 的 low/high 穿越委托价才成交，否则顺延。
     if bool(getattr(req, "limit_fill_enabled", False)):
         exec_flags["limit_fill_enabled"] = True
-    exec_snapshot = snapshot_payload(exec_flags)
     _exec_realistic = exec_flags["profile"] == PROFILE_REALISTIC
     if _exec_realistic:
         # 快照与引擎必须同口径：realistic 的开关在写 record 之前就展开到位
@@ -6838,6 +7007,28 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         volume_limit_enabled = True
         volume_limit_ratio = DEFAULT_VOLUME_LIMIT_RATIO
         daily_close_peak_enabled = True
+    # 2026-12-18 口径对齐：单条回测的 run 级覆盖/组合生效值写回执行快照展开字典，
+    # 避免 profile=legacy 但 volume/adaptive 实际已开时快照仍显示全关。仅动快照，
+    # 不改撮合（run_options 里这几键引擎本就不消费）。
+    _eff_volume = (
+        bool(volume_limit_enabled)
+        if volume_limit_enabled is not None
+        else bool(getattr(ps, "volume_limit_enabled", False))
+    )
+    _eff_volume_ratio = (
+        volume_limit_ratio
+        if volume_limit_ratio is not None
+        else getattr(ps, "volume_limit_ratio", None)
+    )
+    exec_flags = overlay_effective_flags(
+        exec_flags,
+        price_limit_check_enabled=bool(getattr(ps, "price_limit_check_enabled", True)),
+        volume_limit_enabled=_eff_volume,
+        volume_limit_ratio=_eff_volume_ratio,
+        adaptive_slippage_enabled=eff_adaptive,
+        daily_close_peak_enabled=daily_close_peak_enabled,
+    )
+    exec_snapshot = snapshot_payload(exec_flags)
 
     # 写 record（running）
     rec = BacktestRecord(
@@ -6848,6 +7039,7 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         status="running",
         params_snapshot=build_params_snapshot(
             ps, dividend_mode=dividend_mode,
+            stock_pool_ids=portfolio_pool_ids(db, ps),
             fee_reserve_enabled=fee_reserve_enabled,
             bond_t0_enabled=bond_t0_enabled,
             bond_lot_enabled=bond_lot_enabled,
@@ -6876,10 +7068,7 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
             corporate_actions=ca_snapshot,
             pool_timeline=pit_snapshot,
             execution=exec_snapshot,
-            open_rank={
-                "mode": _industry_settings.get("open_rank_mode"),
-                "seed": _industry_settings.get("open_rank_seed"),
-            },
+            open_rank=build_open_rank_snapshot(_industry_settings),
         ),
         evaluation_profile=evaluation_profile,
         is_oos_gate_enabled=is_oos_gate_enabled,
@@ -7198,10 +7387,8 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         _log_timing(f"[回测#{record_id}] 结果持久化: {(t8-t7).total_seconds():.1f}s")
         _log_timing(f"[回测#{record_id}] 总耗时: {(t8-t0).total_seconds():.1f}s")
 
-        rec.status = "completed"
-        # 清掉可能残留的失败原因：长回测跨进程运行时，应用启动恢复
-        # （recover_stale_running_backtests）会把仍在 running 的记录先标 failed，
-        # 本进程随后成功完成 → 不清空就会留下「已完成但带失败原因」的矛盾记录。
+        # 回测数据先以 running 态落库：派生分析的 safe_ 包装异常时会
+        # db.rollback()，若成交/快照/记录字段尚未提交会被一并回滚掉。
         rec.error_message = None
         # 告警：行情跳过 + 信号预检（公式报错/输出线缺失/区间零信号）：非致命，回测仍 completed
         rec.warnings_json = (
@@ -7227,8 +7414,32 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
             json.dumps(_gate_release, ensure_ascii=False, default=str)
             if _gate_release else None
         )
-        rec.completed_at = datetime.now(timezone.utc).replace(tzinfo=None)  # naive UTC，与原 utcnow() 语义一致（Python 3.13 已弃用 utcnow）
         db.commit()
+
+        # 派生分析（危机 Alpha → 稳健性 → 市场状态×绩效 → 持续性检验）在
+        # 标记 completed 之前同步算完：外部只在分析就绪（completed 或 failed+
+        # 原因）后才看到「已完成」，不会出现记录已完成但持续性检验空白/计算中
+        # 的空窗（持续性排最后，此前窗口最长 → 看似回测完成后才开始算）。
+        _mark_run_stage(record_id, "派生分析")
+        try:
+            post_rows = compute_post_backtest_analyses(
+                db, record_id, ps, result["snapshots"],
+                req.start_date, req.end_date)
+        except Exception:
+            db.rollback()
+            logger.warning("[回测#%s] 收尾派生分析异常（回测结果不受影响）",
+                           record_id, exc_info=True)
+            post_rows = {}
+
+        rec = db.get(BacktestRecord, record_id)
+        if rec is not None:
+            rec.status = "completed"
+            # 清掉可能残留的失败原因：长回测跨进程运行时，应用启动恢复
+            # （recover_stale_running_backtests）会把仍在 running 的记录先标 failed，
+            # 本进程随后成功完成 → 不清空就会留下「已完成但带失败原因」的矛盾记录。
+            rec.error_message = None
+            rec.completed_at = datetime.now(timezone.utc).replace(tzinfo=None)  # naive UTC，与原 utcnow() 语义一致（Python 3.13 已弃用 utcnow）
+            db.commit()
     except TDXConnectionError as e:
         # 通道故障单独文案：明确告诉用户是通达信通道问题，不是股票池/日期。
         db.rollback()
@@ -7251,11 +7462,9 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
     finally:
         backtest_cancel.release([record_id])
 
-    # 派生分析随回测完成自动计算（与多组合 run_multi_backtest 同一收尾链路）：
-    # 危机 Alpha → 稳健性 → 市场状态×绩效（机遇/中性 Alpha）→ 持续性检验。
-    # 失败由各 safe_ 包装标 failed（含原因），回测记录仍为 completed，不影响回测结果。
-    post_rows = compute_post_backtest_analyses(
-        db, rec.id, ps, result["snapshots"], req.start_date, req.end_date)
+    # 派生分析已在上方「翻 completed 之前」同步完成（post_rows）；此处只复用
+    # 稳健性行做 OOS 门槛，不再补算（否则又落回「已完成才开始算」的旧时序）。
+    rec = db.get(BacktestRecord, record_id) or rec
     rb_row = post_rows.get("robustness")
 
     # C7 IS/OOS 采纳门槛（默认关）：仅启用时按稳健性 oos 块评估并落库；
@@ -7459,8 +7668,39 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
     # 显式开启才让下一根 bar 的 low/high 穿越委托价才成交，否则顺延。
     if bool(getattr(req, "limit_fill_enabled", False)):
         exec_flags["limit_fill_enabled"] = True
-    exec_snapshot = snapshot_payload(exec_flags)
     _exec_realistic = exec_flags["profile"] == PROFILE_REALISTIC
+
+    def _shared_exec_value(values) -> object:
+        """全批一致才取值；不一致留 None（档位默认值），不静默代表某个组合。"""
+        uniq = set(values)
+        return next(iter(uniq)) if len(uniq) == 1 else None
+
+    if _exec_realistic:
+        _shared_price, _shared_volume = True, True
+        _shared_ratio = DEFAULT_VOLUME_LIMIT_RATIO
+        _shared_adaptive, _shared_peak = True, True
+    else:
+        _shared_price = _shared_exec_value(
+            bool(getattr(ps, "price_limit_check_enabled", True)) for ps in portfolios)
+        _shared_volume = _shared_exec_value(
+            bool(getattr(ps, "volume_limit_enabled", False)) for ps in portfolios)
+        _shared_ratio = (
+            _shared_exec_value(
+                getattr(ps, "volume_limit_ratio", None) for ps in portfolios)
+            if _shared_volume else None)
+        _shared_adaptive = _shared_exec_value(
+            bool(getattr(ps, "adaptive_slippage_enabled", False)) for ps in portfolios)
+        # 多组合批表单没有日末峰值覆盖项，沿用档位默认（legacy=False）
+        _shared_peak = None
+    exec_flags = overlay_effective_flags(
+        exec_flags,
+        price_limit_check_enabled=_shared_price,
+        volume_limit_enabled=_shared_volume,
+        volume_limit_ratio=_shared_ratio,
+        adaptive_slippage_enabled=_shared_adaptive,
+        daily_close_peak_enabled=_shared_peak,
+    )
+    exec_snapshot = snapshot_payload(exec_flags)
     # 层 1 容量模型 run 级覆盖（None/非法 → linear=旧口径）
     _cap_model_req = getattr(req, "capacity_model", None)
     capacity_model = _cap_model_req if _cap_model_req in ("linear", "sqrt") else "linear"
@@ -7573,10 +7813,7 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
             "pit_enabled": pit_enabled,
             "signal_universe": _entry_signal_universe,
             # 名额分配口径（P0）：整批各组合可能不同（组合 JSON 各自配置）
-            "open_rank": {
-                "mode": _industry_settings.get("open_rank_mode"),
-                "seed": _industry_settings.get("open_rank_seed"),
-            },
+            "open_rank": build_open_rank_snapshot(_industry_settings),
             "pit_snapshot": build_pool_pit_snapshot(
                 db, ps, req, pit_enabled, pit_timeline, _entry_signal_universe),
         })
@@ -7676,6 +7913,7 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
                 status="running",
                 params_snapshot=build_params_snapshot(
                     ps, dividend_mode=dividend_mode,
+                    stock_pool_ids=portfolio_pool_ids(db, ps),
                     equity_cap_mode=portfolio_settings.get_equity_cap_mode(ps.id),
                     capacity_model_version=capacity_version,
                     liquidity_caliber=liquidity_caliber,
@@ -7784,7 +8022,8 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
             _persist_result(db, records[ps.id], ps.id, res, e["strategies"], ps.initial_capital)
             rec = db.get(BacktestRecord, records[ps.id])
             if rec is not None:
-                rec.status = "completed"
+                # 先保持 running：等下面各成员派生分析同步完成后再统一翻 completed，
+                # 否则列表/详情会先看到已完成、持续性检验等仍空白/计算中。
                 # 同上：成功完成即清空启动恢复可能写入的失败原因
                 rec.error_message = None
                 # F1 数据质量冻结（只观测）：成员记录各自保存自己的取数质量。
@@ -7821,35 +8060,49 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
                         res, klines_by_ps.get(ps.id) or {}, ps, db),
                     ensure_ascii=False, default=str,
                 )
-                rec.completed_at = datetime.now(timezone.utc).replace(tzinfo=None)
             db.commit()
 
         aggregate = aggregate_run_group(
             per_portfolio, initial_total,
             {e["ps"].id: Decimal(str(e["ps"].initial_capital or 0))
              for e in entries})
-        group.status = "completed"
-        group.error_message = None
-        group.aggregate_json = json.dumps(aggregate, ensure_ascii=False, default=str)
-        group.finished_at = datetime.now(timezone.utc).replace(tzinfo=None)
-        db.commit()
 
         # 与单组合 run_backtest 同一收尾链路（compute_post_backtest_analyses）：
-        # 危机 Alpha / 稳健性 / 市场状态×绩效 / 持续性检验随回测完成自动计算，
-        # 导出报告不再出现「本次回测未计算」占位。整段再兜一层：分析失败绝不
-        # 影响已落库的成员记录与组状态。
-        try:
-            for e in entries:
-                ps = e["ps"]
-                rid = records.get(ps.id)
-                if rid is None:
-                    continue
-                res = per_portfolio.get(ps.id) or {}
+        # 危机 Alpha / 稳健性 / 市场状态×绩效 / 持续性检验在各成员/组仍 running
+        # 时同步算完，再统一翻 completed——避免外界先看到「已完成」而持续性检验
+        # 等仍空白（导出报告「本次回测未计算」占位）。单成员异常不影响其它成员。
+        for e in entries:
+            ps = e["ps"]
+            rid = records.get(ps.id)
+            if rid is None:
+                continue
+            _mark_run_stage(rid, "派生分析")
+            res = per_portfolio.get(ps.id) or {}
+            try:
                 compute_post_backtest_analyses(
-                    db, rid, ps, res.get("snapshots") or [], start_date, end_date)
-        except Exception:
-            db.rollback()
-            logger.warning("多组合回测收尾分析失败（回测结果不受影响）", exc_info=True)
+                    db, rid, ps, res.get("snapshots") or [],
+                    start_date, end_date)
+            except Exception:
+                db.rollback()
+                logger.warning(
+                    "多组合回测成员 #%s 收尾分析失败（回测结果不受影响）",
+                    rid, exc_info=True)
+
+        _done_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+        for rid in records.values():
+            rec = db.get(BacktestRecord, rid)
+            if rec is not None and rec.status == "running":
+                rec.status = "completed"
+                rec.error_message = None
+                rec.completed_at = _done_utc
+        group = db.get(BacktestRunGroup, group_id)
+        if group is not None:
+            group.status = "completed"
+            group.error_message = None
+            group.aggregate_json = json.dumps(
+                aggregate, ensure_ascii=False, default=str)
+            group.finished_at = _done_utc
+        db.commit()
 
         return {
             "run_group_id": group_id,
@@ -7938,6 +8191,41 @@ def cancel_run_group(db: Session, group_id: int) -> Optional[dict]:
         "cancel_requested": requested,
         "all_batch": True,
     }
+
+
+def delete_run_group(db: Session, group_id: int) -> Tuple[bool, Optional[str]]:
+    """删除多组合回测批（run group）+ 全部成员记录及其子表。
+
+    返回 (ok, error_message)：
+    - 不存在 → (False, "多组合回测批不存在")，路由据此 404
+    - 组或任一成员 status=running → (False, "多组合回测批运行中，请先取消或等待完成再删除")，路由据此 409
+      （运行中成员仍在写库，并发删除会破坏其写入；请先「取消整批」等引擎退出）
+    - 成功 → (True, None)
+    """
+    from core.models import BacktestRunGroup
+
+    g = db.get(BacktestRunGroup, group_id)
+    if g is None:
+        return False, "多组合回测批不存在"
+    members = (
+        db.query(BacktestRecord)
+        .filter(BacktestRecord.run_group_id == group_id)
+        .all()
+    )
+    if g.status == "running" or any(r.status == "running" for r in members):
+        return False, "多组合回测批运行中，请先取消或等待完成再删除"
+    for rec in members:
+        for model in (
+            BacktestTrade, BacktestDailySnapshot, BacktestEvaluation,
+            BacktestDecisionEvent, BacktestCrisisAlpha,
+            BacktestMarketRegimeAnalysis, BacktestRobustnessAnalysis,
+            BacktestPersistenceAnalysis,
+        ):
+            db.query(model).filter_by(backtest_record_id=rec.id).delete()
+        db.delete(rec)
+    db.delete(g)
+    db.commit()
+    return True, None
 
 
 def list_run_groups(db: Session) -> list:

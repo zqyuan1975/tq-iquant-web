@@ -939,16 +939,19 @@ def intraday(codes: Optional[List[str]] = None,
     ``expected_bar``（"14:30"）时要求最后一根已收线根就是它，否则逐票标
     ``stale_bar`` 不下结论（14:30 收线那一刻的判定不能用上一根顶替）。
 
-    ``confirm_mode``（2026-12-02）：显式指定 ``last_bar`` / ``any_bar``；
-    不传时由 ``run_intraday`` 按 ``chan.confirm_mode`` 热读，并在返回体
-    ``confirm_mode`` 回显本次实际口径，避免「接口按一套、页面以为另一套」。
+    ``confirm_mode``（2026-12-02；2026-12-16 扩四档）：显式指定四档之一
+    （``last_bar`` / ``any_bar`` / ``state_bar`` / ``alive_bar``，白名单取
+    ``chan_confirm_mode.MODES`` 单一出口）；不传时由 ``run_intraday`` 按
+    ``chan.confirm_mode`` 热读，并在返回体 ``confirm_mode`` 回显本次实际口径，
+    避免「接口按一套、页面以为另一套」。
     """
     code_list = [norm_code(c) for c in (codes or []) if str(c).strip()]
     if not code_list:
         return {"ok": False, "rows": [], "missing": [],
                 "error": "未指定 codes（当日命令单代码或候选池代码）"}
     mode = str(confirm_mode or "").strip()
-    if mode not in ("last_bar", "any_bar"):
+    from .chan_confirm_mode import MODES as _CONFIRM_MODES
+    if mode not in _CONFIRM_MODES:
         mode = None
     try:
         result = run_intraday(codes=code_list, include_forming=include_forming,

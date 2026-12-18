@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, onMounted } from 'vue'
+import { ref, onMounted, watch, computed } from 'vue'
 import {
   getPortfolios, getPortfolioDetail, createPortfolio, updatePortfolio, deletePortfolio,
   getStockPools, getFormulas,
@@ -9,6 +9,7 @@ import {
 } from '../api'
 import PageHeader from '../components/PageHeader.vue'
 import PoolSelect from '../components/PoolSelect.vue'
+import PoolMultiSelect from '../components/PoolMultiSelect.vue'
 import FieldLabel from '../components/FieldLabel.vue'
 import ParameterGuide from '../components/ParameterGuide.vue'
 import { BENCHMARKS, DEFAULT_BENCHMARK } from '../utils/benchmarks'
@@ -40,6 +41,51 @@ const showStrategyForm = ref(false)
 const strategyPortfolioId = ref<number | null>(null)  // 当前编辑的子策略所属组合
 const editingStrategyId = ref<number | null>(null)
 const strategyForm = ref<Record<string, any>>(emptyStrategyForm())
+// 单仓占比联动：新建/编辑初次打开时处于“自动”态；用户手工改过 single_open_ratio
+// 后退出自动态，避免动态计算把用户刻意设定的值覆盖掉。
+const singleRatioAuto = ref(true)
+
+// 建议单仓占比 = 资金占比 ÷ 最大持仓（表单里两者都是百分比显示值）。
+// 例：资金 100% / 最大持仓 40 → 2.5%；满配时恰好用尽策略资金。
+function suggestedSingleRatio(): number | null {
+  const cap = num(strategyForm.value.capital_ratio)
+  const n = num(strategyForm.value.max_positions)
+  if (cap === null || n === null || n <= 0 || cap <= 0) return null
+  return Math.round((cap / n) * 1e6) / 1e6  // 百分比数值，如 2.5
+}
+function applySuggestedSingleRatio() {
+  const v = suggestedSingleRatio()
+  if (v !== null) {
+    strategyForm.value.single_open_ratio = v
+    singleRatioAuto.value = true
+  }
+}
+// 不匹配提示：number_of_positions × single_open_ratio 与 capital_ratio 不一致时说明谁生效。
+// 只读提示，不拦保存、不改回测/实盘逻辑。
+const positionFitHint = computed(() => {
+  const cap = num(strategyForm.value.capital_ratio)
+  const n = num(strategyForm.value.max_positions)
+  const sr = num(strategyForm.value.single_open_ratio)
+  if (cap === null || n === null || sr === null || n <= 0 || cap <= 0) return ''
+  const projected = n * sr
+  if (Math.abs(projected - cap) < 1e-6) {
+    return `匹配：${n} 仓 × ${sr}% = ${cap}% 资金占比，满配刚好用尽策略资金。`
+  }
+  if (projected > cap) {
+    return `不匹配：${n} 仓 × ${sr}% = ${projected}% > 资金占比 ${cap}%。回测不拦截也不提示：单仓占比决定每笔金额，最大持仓只限制只数；按 ${sr}% 定量约 ${cap / sr} 只后现金/敞口耗尽，实际到不了 ${n} 只。`
+  }
+  return `留有余量：${n} 仓 × ${sr}% = ${projected}% < 资金占比 ${cap}%，满配仍有 ${cap - projected}% 资金闲置；回测按单仓占比定量，不会自动放大到资金占比。`
+})
+
+// max_positions / capital_ratio 变动时自动重算单仓占比（仅自动态）
+watch(
+  () => [strategyForm.value.max_positions, strategyForm.value.capital_ratio],
+  () => {
+    if (!singleRatioAuto.value) return
+    const v = suggestedSingleRatio()
+    if (v !== null) strategyForm.value.single_open_ratio = v
+  },
+)
 
 // ===== 枚举 =====
 // 周期取 TQ 公式支持 ∩ QMT 桥 xtdata 交集（open-questions Q4）+ C6 三段式：
@@ -110,6 +156,12 @@ const RISK_TIMINGS = [
   { value: 'next_day', label: '次日执行 next_day（对齐回测，默认）' },
   { value: 'immediate', label: '当日执行 immediate（当日确认立即下单）' },
 ]
+// 14:50 提前收盘价复核发现信号反转时的处置档（后端 VALID_REVERSAL_DISPOSITIONS）
+// hold=只标记+告警；close_next_open=次日首根 bar 按开盘价减出（默认，当前后端默认值）
+const REVERSAL_DISPOSITIONS = [
+  { value: 'close_next_open', label: '次日开盘减出（默认）' },
+  { value: 'hold', label: '仅标记告警（不自动减仓）' },
+]
 
 // 百分比字段集合（后台存小数，前台输入/显示百分比，提交时 ÷100 转回小数）
 const PORTFOLIO_RATIO_FIELDS = new Set([
@@ -151,6 +203,8 @@ const NULLABLE_NUMERIC_FIELDS = new Set([
   'market_gate_strength_threshold',
   // 实盘分钟级单次可下单量：留空=后端默认 0.10；0=关闭分钟闸门
   'minute_volume_limit_ratio',
+  // 固定种子：留空=不写入，后端按默认 20261207 解释（仅 random 档生效）
+  'open_rank_seed',
 ])
 
 // 表单字段元数据：key/名称/一行几个（≤2 保证不溢出）。分组用于弹窗分区。
@@ -172,7 +226,8 @@ interface FieldMeta {
 const PORTFOLIO_GROUPS: { title: string; hint?: string; fields: FieldMeta[] }[] = [
   { title: '基本信息', fields: [
     { key: 'name', label: '名称', span: 2, type: 'text', placeholder: '例如：稳健组合' },
-    { key: 'stock_pool_id', label: '股票池', span: 1, type: 'pool-select', options: 'pools' },
+    { key: 'stock_pool_ids', label: '股票池（可多选）', span: 2, type: 'pool-multi-select',
+      hint: '可同时选择多个池混合成一个交易域；第一项为主池。开启「时点股票池」后按各池历史成分并集判定当日能否开仓。' },
     { key: 'benchmark_index', label: '基准指数', span: 2, type: 'select', options: 'benchmarks', hint: '用于回测超额与 crisis alpha 对比，同时作为市场多空门控判别基准；默认上证指数（000001.SH），通达信可自动下载日线' },
     { key: 'initial_capital', label: '初始资金（元）', span: 1, type: 'number' },
     { key: 'priority', label: '下单优先级', span: 1, type: 'number', placeholder: '0', hint: '同一 bar 多组合并发时数值越大越先分配资金并下单；0=默认顺序' },
@@ -181,7 +236,7 @@ const PORTFOLIO_GROUPS: { title: string; hint?: string; fields: FieldMeta[] }[] 
   { title: '风控参数', fields: [
     { key: 'max_drawdown', label: '最大回撤', span: 1, type: 'percent', placeholder: '20' },
     { key: 'daily_loss_limit', label: '日亏损限', span: 1, type: 'percent', placeholder: '5' },
-    { key: 'max_holdings', label: '最大持仓数', span: 1, type: 'number', placeholder: '10' },
+    { key: 'max_holdings', label: '最大持仓数', span: 1, type: 'number', placeholder: '20' },
     { key: 'risk_cooldown_days', label: '风控冷静期（交易日）', span: 2, type: 'number', placeholder: '1', hint: '止损/止盈/移动止损卖出成交后，同一策略同一股票在该天数内禁止新开仓（当日算第 1 天）；0=关闭' },
   ]},
   { title: '交易成本', fields: [
@@ -194,9 +249,9 @@ const PORTFOLIO_GROUPS: { title: string; hint?: string; fields: FieldMeta[] }[] 
   ]},
   { title: '执行真实感', fields: [
     { key: 'price_limit_check_enabled', label: '涨跌停校验', span: 1, type: 'switch', hint: '默认开启。回测：涨停买不进/跌停卖不出，延后重试；实盘：下单前拦截并落拒单事件（通达信 TQ / 同花顺生效，QMT/掘金桥无前收数据恒放行）' },
-    { key: 'volume_limit_enabled', label: '成交量约束', span: 1, type: 'switch', hint: '按 bar 成交量占比封顶' },
-    { key: 'adaptive_slippage_enabled', label: '自适应滑点', span: 1, type: 'switch', hint: '滑点随订单量占 bar 成交量比例上浮（市场冲击成本）' },
-    { key: 'volume_limit_ratio', label: '日线流动性占比', span: 1, type: 'percent', placeholder: '10', showIf: { key: 'volume_limit_enabled', equals: true }, hint: '单笔 ≤ 流动性口径分母 × 本比例。分母口径见下方「回测流动性口径」；实盘固定用前 5 日均量（不含当日）。' },
+    { key: 'volume_limit_enabled', label: '成交量约束', span: 1, type: 'switch', hint: '默认开启。按 bar 成交量占比封顶' },
+    { key: 'adaptive_slippage_enabled', label: '自适应滑点', span: 1, type: 'switch', hint: '默认开启。滑点随订单量占 bar 成交量比例上浮（市场冲击成本）' },
+    { key: 'volume_limit_ratio', label: '日线流动性占比', span: 1, type: 'percent', placeholder: '5', showIf: { key: 'volume_limit_enabled', equals: true }, hint: '单笔 ≤ 流动性口径分母 × 本比例。分母口径见下方「回测流动性口径」；实盘固定用前 5 日均量（不含当日）。新建默认 5%。' },
     { key: 'liquidity_caliber', label: '回测流动性口径', span: 2, type: 'select', options: 'liquidityCalibers', hintBelow: true, showIf: { key: 'volume_limit_enabled', equals: true }, hint: '决定回测成交量闸门的分母：旧口径=成交当根 bar 量（含当日，可能与实盘偏差较大）；前 5 日均量=严格不含当日、无前视，与实盘同口径。留旧口径=不启用新口径（改动前行为）。回测弹窗里若显式选择口径，以那次选择为准（run 级覆盖组合默认）。' },
     { key: 'minute_volume_limit_ratio', label: '分钟单次可下单量', span: 1, type: 'percent', placeholder: '4', showIf: { key: 'volume_limit_enabled', equals: true }, hint: '实盘专用：单次提交 ≤ 最近完成 1m bar 成交量 × 本比例。缩掉的差额进当日补单队列，随新 bar 续发。0=关闭分钟闸门（只按日线口径）；留空=跟随日线占比（默认 4%，10% 需显式填写）。' },
     { key: 'slippage_impact_coef', label: '滑点冲击系数', span: 1, type: 'percent', placeholder: '10', showIf: { key: 'adaptive_slippage_enabled', equals: true }, hint: '订单吞掉整根 bar 成交量时冲击 10%，封顶' },
@@ -225,7 +280,10 @@ const PORTFOLIO_GROUPS: { title: string; hint?: string; fields: FieldMeta[] }[] 
   ]},
   { title: '行业门控（默认关闭）', hint: '基于通达信 881 二级行业日线，回测与实盘同一套内核。全部关闭时不读取行业数据，决策/委托/成交与旧版逐位一致。放行门控与上方「市场多空门控」配合：relief 只在大盘空头时生效；strict 常开。行业数据缺失（不足 300 根/取数失败）自动放行并记 WARNING 与决策事件。', fields: [
     { key: 'industry_gate_mode', label: '行业放行模式', span: 2, type: 'select', options: 'industryGateModes', tag: { text: '推荐', tone: 'good' }, hint: '关闭=不读行业数据（默认）。relief=仅大盘空头时：个股行业多头→放行多头信号，行业非多头→继续封堵；大盘多头时不影响。strict=常开：行业非多头一律拦 OPEN/ADD（大盘空头仍拦）。', evidence: '消融：相对仅大盘门控，总收益 +799.8pp、最大回撤 −3.0pp（R1 vs R0）。' },
-    { key: 'open_rank_mode', label: '名额分配口径', span: 2, type: 'select', options: 'openRankModes', tag: { text: 'P0 新增', tone: 'neutral' }, hint: '同一 bar 多个 OPEN 抢有限名额时按什么顺序发：到达顺序=池内代码升序（确定性，不是真随机）；随机=固定种子打散（可复现对照臂）；行业强弱=行业领先天数→强度→信号持续天数→信号时间→代码（行业数据缺失时退化为后两级）。本项只决定顺序；「名额不超开」「被拒回补」对三档都生效，但三档产出的成交集合不同，跨口径结果不可直接比较。', evidence: '修复前：20 只候选、上限 10 时可开出 20 只（max_holdings 不数同 bar 已分配）；量不足/额度不足的单也占名额不回补。' },
+    { key: 'open_rank_mode', label: '名额分配口径', span: 2, type: 'select', options: 'openRankModes', tag: { text: 'P0 新增', tone: 'neutral' }, hint: '同一 bar 多个 OPEN 抢有限名额时按什么顺序发：到达顺序=池内代码升序（确定性，不是真随机，默认）；随机=固定种子打散（可复现对照臂）；行业强弱=行业领先天数→强度→信号持续天数→信号时间→代码；信号强度=信号持续天数→行业领先天数→行业强度→信号时间→代码（行业仅作次级仲裁）。行业数据缺失时后两档退化为「信号天数→时间→代码」（确定性，不是随机）。本项只决定顺序；「名额不超开」「被拒回补」对全部档都生效，但不同档产出的成交集合不同，跨口径结果不可直接比较。', evidence: '修复前：20 只候选、上限 10 时可开出 20 只（max_holdings 不数同 bar 已分配）；量不足/额度不足的单也占名额不回补。' },
+    { key: 'open_rank_seed', label: '随机档固定种子', span: 2, type: 'number', placeholder: '20261207', hintBelow: true,
+      showIf: (f: Record<string, any>) => f.open_rank_mode === 'random', tag: { text: '仅随机档', tone: 'neutral' },
+      hint: '仅「名额分配口径=随机」时生效：相同种子 + 相同代码每次打散结果一致（可复现对照臂）。范围 0~2147483647；留空=后端默认 20261207。切回其它档位后本项隐藏且提交时不携带，已保存的种子保留但不起作用。' },
     { key: 'industry_rank_enabled', label: '同行业持仓上限生效', span: 1, type: 'switch', tag: { text: '推荐', tone: 'good' }, hint: '开启后启用下方「同行业持仓上限」（含已有持仓与同 bar 在途单）。名额排序本身已由上方「名额分配口径」决定，不再依赖本开关。', evidence: '消融：在 A 之上再 +323.1pp、最大回撤 −4.2pp（R2 vs R1）。' },
     { key: 'industry_max_per_industry', label: '同行业持仓上限', span: 1, type: 'number', placeholder: '2', showIf: (f: Record<string, any>) => !!f.industry_rank_enabled, tag: { text: '维持 2', tone: 'neutral' }, hint: '含已有持仓与同 bar 在途单；0=不限制。默认 2。', evidence: '消融：上限 1 → 收益 −61.7pp；上限 3 → −84.1pp；2 最优（R9 / R8 vs R2）。' },
     { key: 'industry_weight_enabled', label: '行业强度作仓位权重', span: 1, type: 'switch', tag: { text: '中性偏负', tone: 'warn' }, hint: '多头行业开仓量 ×(0.5+强度/100)，夹取 0.5~1.5；非多头/数据缺失=1（等值）。仅影响 OPEN 定量。', evidence: '消融：−40.9pp；且开 C 前已有 40.5% 买单触 30 万单笔上限（开 C 后 43.4%），当前参数下难评估真实效果（R3 vs R2）。' },
@@ -233,6 +291,9 @@ const PORTFOLIO_GROUPS: { title: string; hint?: string; fields: FieldMeta[] }[] 
     { key: 'industry_trail_tighten_enabled', label: '转空收紧止损', span: 1, type: 'switch', tag: { text: '负向', tone: 'bad' }, hint: '行业处于空头时，该行业持仓的移动止损比例收紧为下方值（覆盖策略原值）；行业非空头时用原值。', evidence: '消融：−50.2pp、最大回撤 +2.0pp（R7 vs R3）。' },
     { key: 'industry_trail_tighten_ratio', label: '收紧后移动止损', span: 1, type: 'percent', placeholder: '1.5', showIf: (f: Record<string, any>) => !!f.industry_trail_tighten_enabled, tag: { text: '负向', tone: 'bad' }, hint: '默认 1.5%（比常规 3% 更紧）；仅行业空头时生效。', evidence: '所属功能 E 整体负向；1.5% 为被测默认值，不建议开启。' },
     { key: 'industry_bear_reduce_ratio', label: '行业空头减仓比例', span: 2, type: 'percent', placeholder: '0=关闭', tag: { text: '负向', tone: 'bad' }, hint: '行业转空后每只持仓按该比例减仓一次（独立开关，0=关闭）。与大盘空头减仓同时命中时取两者较大值，不叠加。', evidence: '消融：减仓 30% 使收益 −108.1pp，回撤无改善（R5 vs R4）。' },
+    { key: 'industry_divergence_hint', label: '大盘-行业背离看板提示', span: 2, type: 'switch',
+      tag: { text: '仅展示', tone: 'neutral' },
+      hint: '仅在看板展示「大盘-行业背离」提示，不参与任何开仓/卖出决策，不改回测结果。注意：开启后引擎会按行业门控同口径取 881 行业日线（有取数开销）；行业数据缺失时只隐藏提示，交易不受影响。默认关闭。' },
   ]},
 ]
 
@@ -247,9 +308,9 @@ const STRATEGY_GROUPS: { title: string; hint?: string; fields: FieldMeta[] }[] =
     { key: 'slave_exit_mode', label: '卖出模式', span: 1, type: 'select', options: 'slaveExitModes', showIf: 'slave' },
   ]},
   { title: '资金参数', fields: [
-    { key: 'capital_ratio', label: '资金占比', span: 1, type: 'percent', placeholder: '60' },
-    { key: 'max_positions', label: '最大持仓数', span: 1, type: 'number', placeholder: '5' },
-    { key: 'single_open_ratio', label: '单仓占比', span: 2, type: 'percent', placeholder: '10' },
+    { key: 'capital_ratio', label: '资金占比', span: 1, type: 'percent', placeholder: '100' },
+    { key: 'max_positions', label: '最大持仓数', span: 1, type: 'number', placeholder: '20' },
+    { key: 'single_open_ratio', label: '单仓占比', span: 2, type: 'percent', placeholder: '5（=资金占比100 ÷ 最大持仓20）' },
   ]},
   { title: '风控参数', fields: [
     { key: 'stop_loss_ratio', label: '止损', span: 1, type: 'percent', placeholder: '5' },
@@ -278,7 +339,7 @@ const STRATEGY_GROUPS: { title: string; hint?: string; fields: FieldMeta[] }[] =
     { key: 'signal_weekday', label: '周几推送', span: 1, type: 'number', placeholder: '1-5（仅 1w，默认周一）' },
     { key: 'signal_data_end', label: '数据口径', span: 1, type: 'select', options: 'signalDataEnds' },
   ]},
-  { title: '执行控制', hint: '单笔最大金额=回测/实盘双端生效；重下/拆单/风控时点=仅实盘生效（回测忽略）。重下=撤单后有限追价重下；拆单=TDX 大额拆单。', fields: [
+  { title: '执行控制', hint: '单笔最大金额=回测/实盘双端生效；重下/拆单/风控时点/14:50 反转处置=仅实盘生效（回测忽略）。重下=撤单后有限追价重下；拆单=TDX 大额拆单。', fields: [
     { key: 'max_order_amount', label: '单笔最大金额（元）', span: 1, type: 'number', placeholder: '留空=不限', hint: 'BUY 审批金额超此值缩量到整手股数（回测/实盘双端生效）。绝对金额，不随净值变化' },
     { key: 'max_order_pct_equity', label: '单笔权益比例上限', span: 1, type: 'percent', placeholder: '留空=不限', hint: '单笔 ≤ 本比例 × 策略资金（capital_ratio × 动态净值，受组合 equity_cap 封顶），与左项取小 → 让单笔上限随净值等比伸缩' },
     { key: 'requote_enabled', label: '撤单追价重下', span: 1, type: 'switch', hint: '超时撤单成功后剩余量按 1 个最小报价单位追价重下（买 +1 tick / 卖 −1 tick）。仅当引擎按 cancel_unfilled_minutes 主动超时撤单、且该单收敛为 canceled 才触发；GUI 手动撤单、收盘自动撤单不触发' },
@@ -295,6 +356,8 @@ const STRATEGY_GROUPS: { title: string; hint?: string; fields: FieldMeta[] }[] =
     { key: 'split_order_interval_jitter', label: '间隔随机化', span: 1, type: 'switch', hint: '间隔按 0.5–1.5 倍随机，避免固定节奏被识别' },
     { key: 'split_order_volume_pct', label: '单笔量占 bar 比例', span: 1, type: 'number', placeholder: '留空=不限', hint: '0–1：单笔不超过最近完成 1m bar 成交量 × 比例；与阈值共同决定笔数（取更大）' },
     { key: 'risk_timing', label: '风控执行时点', span: 2, type: 'select', options: 'riskTimings', hint: '按子策略生效（不是全局）。只影响实盘日线信号的提交时点，回测不读该键：next_day=顺延次一交易日（盘前竞价开启时优先 09:15–09:20 报出，否则首根分钟 bar 约 09:31）；immediate=当 bar 即提交。分钟周期 bar 的 signal_bar_date 为空，两种取值没有差别。盘中逐 1m 风控（止损/止盈/移动止损）由实盘会话的「错周期风控」开关控制（含分钟策略时自动开启），与本项不是同一机制。' },
+    { key: 'reversal_disposition', label: '14:50 反转处置', span: 2, type: 'select', options: 'reversalDispositions', hintBelow: true,
+      hint: '仅实盘生效：14:50 提前收盘价复核发现信号集合与判定时刻不一致（反转）时如何处理。默认「次日开盘减出」=次日首根 bar 按开盘价减仓（同日已有卖出单则去重）；「仅标记告警」=只落决策事件并告警，不自动减仓。不改变 1d/1w/1mon 默认信号判定与执行时点。' },
   ]},
 ]
 
@@ -302,8 +365,10 @@ function emptyStrategyForm(): Record<string, any> {
   return {
     name: '', formula_id: 0, period: '1d', role: 'independent',
     master_strategy_id: null, stock_pool_id: null, slave_exit_mode: 'independent',
-    capital_ratio: 0.6, max_positions: 5,
-    single_open_ratio: 0.1,
+    // 新建默认（2026-12-18 用户裁定）：资金占比 100% / 最大持仓 20 / 单仓占比 5%
+    // ——三者自洽：单仓占比 = 资金占比 ÷ 最大持仓 = 100 ÷ 20 = 5%，满配恰好用尽策略资金。
+    capital_ratio: 1.0, max_positions: 20,
+    single_open_ratio: 0.05,
     stop_loss_ratio: 0.05, take_profit_ratio: 0.15, trailing_stop_ratio: 0.03,
     add_position_threshold: -1, max_add_count: 2,  // -1=任何价都加（页面默认即跳过回撤检查）
     add_position_ratio: 0.1, reduce_position_ratio: 0.3,
@@ -321,25 +386,28 @@ function emptyStrategyForm(): Record<string, any> {
     split_order_interval_seconds: null, split_order_interval_jitter: false,
     split_order_volume_pct: null,
     risk_timing: 'next_day',
+    reversal_disposition: 'close_next_open',  // 与后端默认一致（次日开盘减出）
     signal_frequency: null, signal_at: '', signal_weekday: null, signal_data_end: null,
   }
 }
 
 function emptyPortfolioForm(): Record<string, any> {
   return {
-    name: '', stock_pool_id: 0, benchmark_index: DEFAULT_BENCHMARK,
+    name: '', stock_pool_id: 0, stock_pool_ids: [], benchmark_index: DEFAULT_BENCHMARK,
     initial_capital: 2000000, max_drawdown: 0.2, daily_loss_limit: 0.05,
-    max_holdings: 10,
+    // 新建默认（2026-12-18 用户裁定）：与子策略 max_positions=20 对齐
+    max_holdings: 20,
     priority: 0,
     min_commission: 5, buy_commission_rate: 0.00025, sell_commission_rate: 0.00025,
     stamp_duty_rate: 0.0005, transfer_fee_rate: 0.00001, slippage: 0.002,
     risk_cooldown_days: 1,
     trading_session: 'full', status: 'active',
-    price_limit_check_enabled: true, volume_limit_enabled: false, volume_limit_ratio: 0.1,
+    // 新建默认（2026-12-18 用户裁定）：执行真实感三项全开（涨跌停校验 / 成交量约束 / 自适应滑点）
+    price_limit_check_enabled: true, volume_limit_enabled: true, volume_limit_ratio: 0.05,
     minute_volume_limit_ratio: 0.04,
     liquidity_caliber: 'same_day_bar',
     slippage_caliber: 'same_day_bar',
-    adaptive_slippage_enabled: false, slippage_impact_coef: 0.1,
+    adaptive_slippage_enabled: true, slippage_impact_coef: 0.1,
     position_sizing: 'dynamic', daily_loss_basis: 'equity', cash_enhance_enabled: false,
     cash_enhance_equity_threshold: null, cash_enhance_position_ratio_threshold: null,
     equity_cap: null,
@@ -354,12 +422,18 @@ function emptyPortfolioForm(): Record<string, any> {
     // E3 门控维度扩展：默认值 = 单指数 / any / 不设门槛 / 不减仓（旧语义）
     market_gate_indices: '', market_gate_vote_mode: 'any',
     market_gate_strength_threshold: null, market_gate_bear_reduce_ratio: 0,
+    // 名额分配口径（P0）：新建必须显式给默认值，否则下拉 v-model=undefined 显示空白，
+    // 且 buildPortfolioPayload 会把 undefined 写进 payload（后端按未携带=不写入处理）。
+    // 默认 code_order 与后端默认值一致，行为不变。
+    open_rank_mode: 'code_order',
+    open_rank_seed: 20261207,  // 与后端默认一致；仅 random 档显示，留空=不写入
     // 行业门控（默认全关；关闭时不读行业数据，行为与旧版逐位一致）
     industry_gate_mode: 'off',
     industry_rank_enabled: false, industry_max_per_industry: 2,
     industry_weight_enabled: false, industry_overbought_block: false,
     industry_trail_tighten_enabled: false, industry_trail_tighten_ratio: 0.015,
     industry_bear_reduce_ratio: 0,
+    industry_divergence_hint: false,  // 仅看板展示，默认关
     strategies: [],
   }
 }
@@ -421,6 +495,11 @@ async function toggleExpand(p: PortfolioItem) {
 function poolName(id: number) {
   return stockPools.value.find(p => p.id === id)?.name || `#${id}`
 }
+function poolNames(ids: number[] | undefined, primary?: number) {
+  const list = ids && ids.length ? ids : (primary ? [primary] : [])
+  if (!list.length) return '—'
+  return list.map(poolName).join(' / ')
+}
 
 function formulaName(id: number) {
   return formulas.value.find(f => f.id === id)?.name || `#${id}`
@@ -447,6 +526,10 @@ function buildPortfolioPayload(): PortfolioRequest {
     out[fld.key] = payloadValue(fld, f)
   }
   out.status = f.status
+  // 组合多池：完整集合 + 主池=第一项（保持后端旧字段有效）
+  const ids: number[] = (f.stock_pool_ids || []).filter((v: unknown) => typeof v === 'number' && v > 0)
+  out.stock_pool_ids = ids
+  if (ids.length) out.stock_pool_id = ids[0]
   // E3：投票指数列表在表单里是逗号分隔文本，提交转字符串数组（空数组=仅基准指数）
   if (typeof out.market_gate_indices === 'string') {
     out.market_gate_indices = (out.market_gate_indices as string)
@@ -540,7 +623,7 @@ function blankNumericError(
 
 function validatePortfolioPayload(p: Record<string, unknown>): string | null {
   if (!String(p.name || '').trim()) return '组合名称不能为空'
-  if (!p.stock_pool_id) return '请选择股票池'
+  if (!Array.isArray(p.stock_pool_ids) || !p.stock_pool_ids.length) return '请至少选择一个股票池'
   const blank = blankNumericError(PORTFOLIO_GROUPS, p)
   if (blank) return blank
   const cap = num(p.initial_capital)
@@ -566,6 +649,10 @@ function validatePortfolioPayload(p: Record<string, unknown>): string | null {
   if (ec !== null && ec <= 0) return '容量上限必须大于 0'
   const imax = num(p.industry_max_per_industry)
   if (imax !== null && !(imax >= 0 && imax <= 100)) return '同行业持仓上限须在 [0,100]（0=不限制）'
+  const seed = num(p.open_rank_seed)
+  if (seed !== null && !(Number.isInteger(seed) && seed >= 0 && seed <= 2 ** 31 - 1)) {
+    return '随机档固定种子须为 0~2147483647 的整数（留空=默认 20261207）'
+  }
   for (const [k, label] of [['industry_trail_tighten_ratio', '收紧后移动止损'],
                             ['industry_bear_reduce_ratio', '行业空头减仓比例']] as const) {
     const n = num(p[k])
@@ -679,6 +766,7 @@ async function openEditPortfolio(p: PortfolioItem) {
   }
   portfolioForm.value = {
     name: detail.name, stock_pool_id: detail.stock_pool_id,
+    stock_pool_ids: detail.stock_pool_ids?.length ? [...detail.stock_pool_ids] : [detail.stock_pool_id],
     benchmark_index: detail.benchmark_index || DEFAULT_BENCHMARK,
     initial_capital: detail.initial_capital, max_drawdown: detail.max_drawdown,
     daily_loss_limit: detail.daily_loss_limit, max_holdings: detail.max_holdings,
@@ -726,9 +814,11 @@ async function openEditPortfolio(p: PortfolioItem) {
     industry_trail_tighten_enabled: detail.industry_settings?.industry_trail_tighten_enabled ?? false,
     industry_trail_tighten_ratio: detail.industry_settings?.industry_trail_tighten_ratio ?? 0.015,
     industry_bear_reduce_ratio: detail.industry_settings?.industry_bear_reduce_ratio ?? 0,
-    // 名额分配口径（P0）：接口返回 code_order/random/industry，表单缺失会让下拉
+    industry_divergence_hint: detail.industry_settings?.industry_divergence_hint ?? false,
+    // 名额分配口径（P0）：接口返回 code_order/random/industry/signal_strength，表单缺失会让下拉
     // 显示空白——即使已保存也看不见，只能在发起回测时临时覆盖。
     open_rank_mode: detail.industry_settings?.open_rank_mode || 'code_order',
+    open_rank_seed: detail.industry_settings?.open_rank_seed ?? 20261207,
     strategies: [],
   }
   // 比例字段转百分比显示
@@ -789,6 +879,8 @@ function openCreateStrategy(pid: number) {
   for (const k of STRATEGY_RATIO_FIELDS) {
     strategyForm.value[k] = toPercent(strategyForm.value[k], true)
   }
+  // 新建默认 100% / 20 仓 / 5%，三者自洽 → 进入自动联动态
+  singleRatioAuto.value = true
   showStrategyForm.value = true
 }
 
@@ -827,6 +919,7 @@ function openEditStrategy(pid: number, s: StrategyDetail) {
     split_order_interval_jitter: s.split_order_interval_jitter ?? false,
     split_order_volume_pct: s.split_order_volume_pct ?? null,
     risk_timing: s.risk_timing ?? 'next_day',
+    reversal_disposition: s.reversal_disposition ?? 'close_next_open',
     signal_frequency: s.signal_frequency ?? null,
     signal_at: s.signal_at ?? '',
     signal_weekday: s.signal_weekday ?? null,
@@ -835,6 +928,12 @@ function openEditStrategy(pid: number, s: StrategyDetail) {
   for (const k of STRATEGY_RATIO_FIELDS) {
     strategyForm.value[k] = toPercent(strategyForm.value[k], true)
   }
+  // 编辑：已存值与「资金占比÷持仓数」一致才进自动态；刻意设过单仓占比则保留手工值
+  const cap = num(strategyForm.value.capital_ratio)
+  const n = num(strategyForm.value.max_positions)
+  const sr = num(strategyForm.value.single_open_ratio)
+  singleRatioAuto.value = cap !== null && n !== null && n > 0 && sr !== null
+    && Math.abs(sr - cap / n) < 1e-6
   showStrategyForm.value = true
 }
 
@@ -912,6 +1011,16 @@ function poolSelectOptions(src: string | undefined): PoolSelectOption[] {
   return poolOptions()
 }
 
+// 下拉内删除股票池成功：同步移除本地选项并清理表单里已选中的该池
+function onPoolDeleted(id: number) {
+  stockPools.value = stockPools.value.filter(p => p.id !== id)
+  const ids = portfolioForm.value.stock_pool_ids
+  if (Array.isArray(ids) && ids.includes(id)) {
+    portfolioForm.value.stock_pool_ids = ids.filter((x: number) => x !== id)
+  }
+  if (strategyForm.value.stock_pool_id === id) strategyForm.value.stock_pool_id = null
+}
+
 // 下拉选项源
 function optionsOf(src: string | undefined, pid?: number) {
   if (!src) return []
@@ -935,9 +1044,11 @@ function optionsOf(src: string | undefined, pid?: number) {
   if (src === 'openRankModes') return [
     { value: 'code_order', label: '到达顺序（池内代码升序，确定性）' },
     { value: 'random', label: '随机（固定种子，可复现）' },
-    { value: 'industry', label: '行业强弱排序（新）' },
+    { value: 'industry', label: '行业强弱排序' },
+    { value: 'signal_strength', label: '信号强度排序（新）' },
   ]
   if (src === 'riskTimings') return RISK_TIMINGS.map(t => ({ value: t.value, label: t.label }))
+  if (src === 'reversalDispositions') return REVERSAL_DISPOSITIONS.map(t => ({ value: t.value, label: t.label }))
   if (src === 'requotePriceModes') return [
     { value: 'tick', label: '固定 1 档（原行为）' },
     { value: 'adaptive', label: '按最新价自适应（受最大档数限制）' },
@@ -999,7 +1110,7 @@ onMounted(loadPortfolios)
                 </button>
                 {{ p.name }}
               </td>
-              <td>{{ poolName(p.stock_pool_id) }}</td>
+              <td>{{ poolNames(p.stock_pool_ids, p.stock_pool_id) }}</td>
               <td><span class="badge badge-blue">{{ p.strategies.length }} 个子策略</span></td>
               <td><span class="badge" :class="p.status === 'active' ? 'badge-green' : 'badge-gray'">{{ p.status === 'active' ? '运行中' : '已归档' }}</span></td>
               <td>
@@ -1079,8 +1190,12 @@ onMounted(loadPortfolios)
                   :placeholder="fld.placeholder"
                   @input="clearPortfolioFieldError(fld.key)"
                 />
+                <PoolMultiSelect v-else-if="fld.type === 'pool-multi-select'" :field="fld.key"
+                                 :options="poolSelectOptions(fld.options)" v-model="portfolioForm[fld.key]"
+                                 @deleted="onPoolDeleted" />
                 <PoolSelect v-else-if="fld.type === 'pool-select'" :field="fld.key"
-                            :options="poolSelectOptions(fld.options)" v-model="portfolioForm[fld.key]" />
+                            :options="poolSelectOptions(fld.options)" v-model="portfolioForm[fld.key]"
+                            @deleted="onPoolDeleted" />
                 <select v-else class="field-select" :data-field="fld.key" v-model="portfolioForm[fld.key]">
                   <option v-for="o in optionsOf(fld.options)" :key="o.value ?? 'null'" :value="o.value">{{ o.label }}</option>
                 </select>
@@ -1140,14 +1255,14 @@ onMounted(loadPortfolios)
                       <td>动态仓位的资金封顶；净值超上限后仓位不再放大（模拟超容量撤回/封盘）。</td></tr>
                   <tr><td>涨跌停校验</td><td>执行真实感</td><td>开</td>
                       <td>默认开启。回测：涨停买不进/跌停卖不出，延后重试；实盘：下单前拦截（拒单 + 决策事件），仅通达信 TQ / 同花顺通道可校验，QMT/掘金桥无前收数据恒放行。</td></tr>
-                  <tr><td>成交量约束</td><td>执行真实感</td><td>关</td>
-                      <td>单笔成交 ≤ 当日成交量 × 占比，超限缩量或延后。</td></tr>
-                  <tr><td>自适应滑点</td><td>执行真实感</td><td>关</td>
-                      <td>有效滑点 = 基础滑点 + 冲击系数×订单量/(当日量×100)，封顶 10%。</td></tr>
-                  <tr><td>费用预留</td><td>发起回测→高级选项</td><td>关</td>
-                      <td>买入审批含佣金，避免现金为负（run 级，单次回测生效）。</td></tr>
-                  <tr><td>IS/OOS 门槛</td><td>发起回测→高级选项</td><td>关</td>
-                      <td>回测完成时评估 OOS CAGR ≥ 比例×IS CAGR，防样本内过拟合。</td></tr>
+                  <tr><td>成交量约束</td><td>执行真实感</td><td>开</td>
+                      <td>新建默认开启。单笔成交 ≤ 当日成交量 × 占比，超限缩量或延后。</td></tr>
+                  <tr><td>自适应滑点</td><td>执行真实感</td><td>开</td>
+                      <td>新建默认开启。有效滑点 = 基础滑点 + 冲击系数×订单量/(当日量×100)，封顶 10%。</td></tr>
+                  <tr><td>费用预留</td><td>发起回测→高级选项</td><td>开</td>
+                      <td>发起回测默认勾选。买入审批含佣金，避免现金为负（run 级，单次回测生效）。</td></tr>
+                  <tr><td>IS/OOS 门槛</td><td>发起回测→高级选项</td><td>开</td>
+                      <td>发起回测默认勾选、比例 0.3。回测完成时评估 OOS CAGR ≥ 比例×IS CAGR，防样本内过拟合。</td></tr>
                   <tr><td>评估口径</td><td>发起回测→高级选项</td><td>绝对</td>
                       <td>绝对=年化/回撤/卡玛；相对=信息比率/超额/下行捕获。</td></tr>
                 </tbody>
@@ -1197,6 +1312,9 @@ onMounted(loadPortfolios)
                 dividend_reinvest_enabled、suspension_dispose_days、delist_force_close_enabled、pool_pit_enabled
                 均默认 0；关闭＝不应用公司行为、不处置长期停牌/退市（退市只记 notice）、按静态股票池判定。
                 改后<b>需重启实盘会话</b>（回测按次生效）。</p>
+              <p class="guide-step"><b>多股票池混合</b>：组合可同时选多个池，交易域＝各池成分<b>并集</b>；第一项为
+                主池（兼容旧字段）。<b>PIT 已天然支持多池</b>：按 code 合并各池的成分区间，当日任一池在池即放行开仓，
+                卖出/风控不受影响。回测与实盘同口径，无需额外配置。</p>
               <p class="guide-step"><b>PIT 默认策略</b>：挂指数成分池（26 个指数池，含国证系列）的组合在<b>新建或换池时
                 自动开启</b>；挂选股版本池时<b>挂接即开</b>；你显式关闭后不会被再次自动打开。</p>
               <p class="guide-step"><b>pool_pit_enabled 开启后</b>：按成分调整表（stock_pool_memberships）的区间
@@ -1243,9 +1361,13 @@ onMounted(loadPortfolios)
                       <td>0~1（0=关）</td><td>0</td>
                       <td>双端继承</td></tr>
                   <tr><td><code>industry_divergence_hint</code></td>
-                      <td>大盘-行业背离看板：只做展示</td>
+                      <td>大盘-行业背离看板提示：只做展示、不进决策；开启会按行业门控同口径取 881 行业日线（有取数开销）</td>
                       <td>true / false</td><td>false</td>
-                      <td>仅看板，不继承到决策</td></tr>
+                      <td>仅看板；组合弹窗「行业门控」区可勾选</td></tr>
+                  <tr><td><code>open_rank_seed</code></td>
+                      <td>随机档固定种子：相同种子 + 相同代码的打散结果可复现；仅 open_rank_mode=random 生效</td>
+                      <td>0~2147483647 整数</td><td>20261207</td>
+                      <td>双端继承；非随机档隐藏且提交时不携带（已保存值保留但不起作用）</td></tr>
                 </tbody>
               </table>
               <p class="guide-note">· 行业分类数据缺失时门控 fail-open（不拦），不阻断交易；基准指数日线不足时门控状态右移一日，避免前视。</p>
@@ -1281,6 +1403,18 @@ onMounted(loadPortfolios)
           </div>
           <div v-for="g in STRATEGY_GROUPS" :key="g.title">
             <label class="group-label">{{ g.title }}<span v-if="g.hint" class="group-hint">{{ g.hint }}</span></label>
+            <div v-if="g.title === '资金参数'" class="position-fit-bar" data-test="position-fit-bar">
+              <button type="button" class="btn btn-sm" data-action="apply-single-ratio"
+                      @click="applySuggestedSingleRatio">按持仓数均分单仓占比</button>
+              <span class="position-fit-note" data-test="position-fit-note">
+                建议单仓占比 = 资金占比 ÷ 最大持仓 =
+                {{ suggestedSingleRatio() === null ? '—' : suggestedSingleRatio() + '%' }}
+                <template v-if="singleRatioAuto">（自动联动中，改持仓数/资金占比会自动重算）</template>
+                <template v-else>（已手工设定，不再自动覆盖）</template>
+              </span>
+            </div>
+            <div v-if="g.title === '资金参数' && positionFitHint" class="position-fit-hint"
+                 data-test="position-fit-hint">{{ positionFitHint }}</div>
             <div class="field-grid">
               <div
                 v-for="fld in g.fields" :key="fld.key"
@@ -1298,10 +1432,11 @@ onMounted(loadPortfolios)
                   :data-field="fld.key"
                   v-model="strategyForm[fld.key]"
                   :placeholder="fld.placeholder"
+                  @input="fld.key === 'single_open_ratio' && (singleRatioAuto = false)"
                 />
                 <PoolSelect v-else-if="fld.type === 'pool-select'" :field="fld.key"
                             :options="poolSelectOptions(fld.options)"
-                            v-model="strategyForm[fld.key]" />
+                            v-model="strategyForm[fld.key]" @deleted="onPoolDeleted" />
                 <select v-else class="field-select" :data-field="fld.key" v-model="strategyForm[fld.key]">
                   <option v-for="o in optionsOf(fld.options, strategyPortfolioId!)" :key="o.value ?? 'null'" :value="o.value">{{ o.label }}</option>
                 </select>
@@ -1397,6 +1532,14 @@ onMounted(loadPortfolios)
 .field-row--hinted { flex-wrap: wrap; }
 .field-hint--below { flex: 1 0 100%; margin-top: -2px; }
 .field-error { flex: 1 0 100%; font-size: 11px; color: var(--red); line-height: 1.3; }
+/* 单仓占比联动提示：不改参数，仅说明 Dynamically-computed 值与不匹配时的双端口径 */
+.position-fit-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }
+.position-fit-note { font-size: 11px; color: var(--ink-soft); }
+.position-fit-hint {
+  margin-bottom: 6px; padding: 5px 8px; border-radius: 4px;
+  background: rgba(212, 136, 6, 0.08); border: 1px solid var(--amber, #d48806);
+  font-size: 11px; line-height: 1.5; color: var(--ink-soft);
+}
 /* 小屏：子策略行内容与操作按钮换行，避免按钮被行内长文本挤出可视区 */
 @media (max-width: 1100px) {
   .sub-strategy-row { flex-wrap: wrap; row-gap: 4px; }

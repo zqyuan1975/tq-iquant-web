@@ -264,13 +264,19 @@ def _judgment_example(code: str, day: str, *, pick_hit: bool,
     # 成立即算数，首个成立根取自判定记录。演练与实盘必须同一口径。
     judged = _judge_1430(code, actual_day)
     confirm_mode = str(judged.get("confirm_mode") or "last_bar")
-    if confirm_mode == "any_bar":
+    if confirm_mode in ("any_bar", "state_bar", "alive_bar"):
+        # 非 last_bar 口径：entry_ok 已由 run_intraday 按该档判据算出（任一根 /
+        # 14:30 状态 / 盘中+尾盘），演练必须照用，不能再回落到 bar_1430 的
+        # 「当根上穿」单根判据——那会让 state_bar / alive_bar 在演练页显示成
+        # last_bar 的结论（2026-12-16）。
         hit = bool(judged.get("entry_ok"))
         first_signal_bar = judged.get("first_hit_bar") or ("14:30" if hit else None)
     else:
+        # last_bar：只认 14:30 这根的当根上穿 + 底分型（既有语义逐字不变）
         hit = bool(bar_1430 and bar_1430.get("entry_ok") and bar_1430.get("tradable"))
-        # last_bar：首个逐根成立根照实展示（用于解释「为何 14:30 没再确认」）
+        # 首个逐根成立根照实展示（用于解释「为何 14:30 没再确认」）
         first_signal_bar = (hit_bar or {}).get("bar")
+    from .chan_confirm_mode import LABELS as _CM_LABELS
     available = bool(bars) and bool(seq)
     return {
         "available": available,
@@ -283,10 +289,10 @@ def _judgment_example(code: str, day: str, *, pick_hit: bool,
         "hit": hit,
         "hit_found": hit_found,
         "confirm_mode": confirm_mode,
-        "confirm_mode_label": ("任一根成立（any_bar）" if confirm_mode == "any_bar"
-                               else "只认 14:30 收线根（last_bar）"),
-        "confirm_bar": ("14:30" if confirm_mode != "any_bar" and hit
-                        else judged.get("first_hit_bar") or ("14:30" if hit else None)),
+        "confirm_mode_label": _CM_LABELS.get(confirm_mode, _CM_LABELS["last_bar"]),
+        "confirm_bar": (judged.get("first_hit_bar") or ("14:30" if hit else None)
+                        if confirm_mode == "any_bar" else
+                        ("14:30" if hit else None)),
         "first_signal_bar": first_signal_bar,
         "bar_1430": bar_1430,
         "bars": seq,

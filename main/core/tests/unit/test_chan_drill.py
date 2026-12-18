@@ -159,6 +159,20 @@ def test_1430_is_the_only_decision_bar(patched):
     assert miss["bar_1430"]["entry_ok"] is False
 
 
+@pytest.mark.parametrize("mode", ["state_bar", "alive_bar"])
+def test_drill_judgment_uses_four_confirm_modes(patched, monkeypatch, mode):
+    """演练判定四档：label 用单一出口，hit 取该档 entry_ok 不回落 14:30 单根。"""
+    from core.chan import chan_confirm_mode as cm
+    monkeypatch.setattr(drill, "_judge_1430",
+                        lambda code, day: {"code": code, "confirm_mode": mode,
+                                           "entry_ok": True, "first_hit_bar": "10:00"})
+    out = drill._judgment_example("000596", "2026-11-30", pick_hit=False,
+                                  preferred="2026-11-30")
+    assert out["confirm_mode"] == mode
+    assert out["confirm_mode_label"] == cm.LABELS[mode]
+    assert out["hit"] is True  # 不被 bar_1430 的当根上穿判据覆盖
+
+
 def test_pricing_clamps_to_limit_and_cage(patched, monkeypatch):
     monkeypatch.setattr("core.chan.chan_data_service._limit_prices",
                         lambda code, day, name=None: {

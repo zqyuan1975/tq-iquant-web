@@ -491,6 +491,24 @@ def test_intraday_service_routes_codes_to_runner(cache_dir, monkeypatch):
     assert called["confirm_mode"] == "any_bar"
 
 
+@pytest.mark.parametrize("mode", ["state_bar", "alive_bar"])
+def test_intraday_service_passes_four_confirm_modes(cache_dir, monkeypatch, mode):
+    """四档口径显式入参必须原样透传（2026-12-16），不再降级为两档。"""
+    from core.chan import chan_data_service as svc
+    called = {}
+
+    def fake_run_intraday(codes, include_forming=False, expected_bar=None,
+                          confirm_mode=None):
+        called["confirm_mode"] = confirm_mode
+        return {"ok": True, "rows": [], "missing": []}
+
+    monkeypatch.setattr(svc, "run_intraday", fake_run_intraday)
+    out = svc.intraday(codes=["000001"], confirm_mode=mode)
+    assert out["ok"] is True
+    assert called["confirm_mode"] == mode
+    assert out["confirm_mode"] == mode
+
+
 def test_refresh_never_touches_http_port_or_fetch_tools(cache_dir, fake_tq, monkeypatch):
     """连接器红线：可执行代码中禁 17709 端口、禁 urllib 外呼、禁 incremental_update
     工具链、禁收费版 TdxAiData（docstring 中的红线描述不算）。"""

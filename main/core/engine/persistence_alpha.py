@@ -151,10 +151,10 @@ def _fifo_lots(trades: List[dict]) -> List[Tuple[float, int]]:
 
 
 def _year_turnover_cost(trades: List[dict], year: int, nav_series) -> Tuple[Optional[float], Optional[float]]:
-    """（当年换手倍数, 成本/当年日均净值）。
+    """（当年换手倍数, 成本/当年日均总资产）。
 
-    口径与 Evaluator 一致：换手=当年双边成交额/日均净值；成本=(佣金+印花税)
-    /日均净值（分母同换手，不用成交额或首日净值）。当年换手不年化（自然年）。
+    口径与 Evaluator 一致：换手=当年双边成交额/日均总资产；成本=(佣金+印花税)
+    /日均总资产（分母同换手，不用成交额或首日净值）。当年换手不年化（自然年）。
     """
     yr = [t for t in trades if t["bar_time"].year == year]
     if not yr:
@@ -314,7 +314,7 @@ def decide_verdict(years: List[dict], benchmark_code: str,
         struct_status = "bad" if struct else ("mixed" if struct_any else "good")
         struct_word = "退化" if struct else ("结构性波动" if struct_any else "平稳")
     struct_detail = (f"胜率 {_pct1(wr_prev)}→{_pct1(wr_now)} · 盈亏比 {_num(pf_prev)}→{_num(pf_now)}"
-                     f" · 换手 {_num(tn_prev)}→{_num(tn_now)}× · 成本/日均净值 {_pct1(cs_prev)}→{_pct1(cs_now)}")
+                     f" · 换手 {_num(tn_prev)}→{_num(tn_now)}× · 成本/日均总资产 {_pct1(cs_prev)}→{_pct1(cs_now)}")
 
     signals = [
         _signal("excess", f"超额 vs {bench_label}", ex_detail, ex_status, ex_word),

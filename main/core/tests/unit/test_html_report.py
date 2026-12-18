@@ -511,9 +511,9 @@ def test_heatmap_labels_show_values_on_blocks():
         assert it["label"]["color"] in ("#ffffff", "#111827")
         # value 必须保持 [x, y, 数值] 三维：多加一维文本会让 visualMap 取错维度而不着色
         assert len(it["value"]) == 3
-    # visualMap 显式取数值维 index=2，tooltip 直接引用同一维
+    # visualMap 显式取数值维 index=2，tooltip 由 boot 脚本替换成读取 value[2] 的函数
     assert opt["visualMap"]["dimension"] == 2
-    assert "{@[2]}" in opt["tooltip"]["formatter"]
+    assert opt["tooltip"]["formatter"] == "__TT_HEAT__"
 
 
 def test_box_chart_has_zero_axis_and_mean_markers():
@@ -526,7 +526,31 @@ def test_box_chart_has_zero_axis_and_mean_markers():
     assert "scatter" in series_types  # 均值菱形
     markline = next(s for s in opt["series"] if s.get("markLine"))
     assert markline["markLine"]["data"][0] == {"yAxis": 0}
-    assert "{c3}" in opt["tooltip"]["formatter"]  # 中位数
+    assert opt["tooltip"]["formatter"] == "__TT_BOX_DAILY__"  # 中位数由函数取 value[2]
+
+
+def test_box_chart_month_uses_month_tooltip_placeholder():
+    """月收益箱线图 tooltip 用「月」标签占位符，不再残留 {c1}~{c5}。"""
+    out = _hr._box_chart(_rb(), "monthly_returns", "月")
+    assert out is not None
+    _, opt = out
+    assert opt["tooltip"]["formatter"] == "__TT_BOX_MONTH__"
+
+
+def test_exported_html_replaces_tooltip_placeholders_and_wraps_long_table_text():
+    """导出 HTML：tooltip 占位符在 boot 脚本里换成函数；长表格文本可换行。"""
+    html = build_html_report(_detail())
+    assert "function __ttHeat" in html
+    assert "function __ttBox" in html
+    assert "v === '__TT_HEAT__'" in html
+    assert "__ttBox('日')" in html
+    assert "__ttBox('月')" in html
+    cfg = re.search(r"var __CHARTS__ = (.*?);\n// 日期轴", html, re.S)
+    assert cfg is not None
+    for bad in ("{@[2]}", "{c5}", "{c3}"):
+        assert bad not in cfg.group(1)
+    # 屏幕样式与打印样式一致：长说明列不再 nowrap 溢出容器
+    assert "white-space:normal;overflow-wrap:break-word" in _hr._CSS
 
 
 def test_box_stats_table_renders_per_year():
@@ -660,10 +684,55 @@ def test_cost_capacity_section_renders_numbers():
     assert "12 / 50" not in html  # 匹配笔数是 40/50
     assert "40 / 50" in html
     assert "相对收盘偏离" in html
+    # 口径同步：日均总资产命名、滑点成交额加权
+    assert "日均总资产（平均权益）" in html
+    assert "日均净值" not in html
+    assert "成交额加权" in html
     # 误导性口径已移除：不再展示「固定滑点无法解释」与其折算金额
     assert "固定滑点无法解释" not in html
     assert "500.00" not in html
     assert "单笔仓位集中度等级" in html
+
+
+def test_cost_capacity_section_shows_initial_capital_and_withdraw():
+    """成本拖累新基数：报告 2.1 展示初始本金与累计出金（回加净收益）。"""
+    detail = _detail()
+    detail["trades"] = []
+    detail["cost_capacity"] = {
+        "explicit": {
+            "total_cost": 100.0, "avg_equity": 500_000.0,
+            "cost_to_avg_equity": 0.0002, "initial_capital": 500_000.0,
+            "total_withdraw": 20_000.0, "net_profit": 5_000.0,
+            "gross_profit": 5_100.0, "cost_drag_ratio": 0.0196,
+        },
+        "slippage": {"comparable_to_configured": False},
+        "capacity": {"large_trade_threshold_pct": 0.02, "pressure_level": "低"},
+    }
+    html = build_html_report(detail)
+    assert "初始本金" in html
+    assert "累计出金（回加净收益）" in html
+    assert "20,000.00" in html
+    assert "净收益 = 期末总资产 − 初始本金 + 累计出金" in html
+
+
+def test_execution_audit_labels_equal_weight_slippage():
+    """成交审计滑点表头标注逐笔等权，与成本栏的成交额加权区分。"""
+    detail = _detail()
+    detail["cost_capacity"] = {
+        "explicit": {"total_cost": 100.0},
+        "slippage": {"comparable_to_configured": True,
+                     "realized_slippage_bps": 12.0},
+        "capacity": {},
+    }
+    detail["execution_audit"] = {
+        "fills": 10, "slippage_samples": 2, "slippage_avg_bps": 55.0,
+        "slippage_median_bps": 55.0, "slippage_p95_bps": 55.0,
+    }
+    html = build_html_report(detail)
+    assert "平均滑点（逐笔等权）" in html
+    assert "逐笔等权" in html
+    # 同页成本栏仍为成交额加权，两个口径不混用
+    assert "成交额加权" in html
 
 
 def test_cost_capacity_section_renders_realized_slippage_form():
@@ -864,6 +933,14 @@ def test_report_header_shows_open_rank_caliber():
     assert "滑点 same_day_bar" in html
     assert "容量模型 v2" in html
 
+    # 新增 signal_strength 档须显示中文，不能漏出英文原值
+    detail["open_rank_version"] = "open_rank_v1"
+    detail["open_rank_mode"] = "signal_strength"
+    detail["open_rank_stale"] = False
+    html = build_html_report(detail)
+    assert "名额口径：信号强度排序" in html
+    assert "signal_strength（" not in html
+
     detail["open_rank_version"] = None
     detail["open_rank_stale"] = True
     html = build_html_report(detail)
@@ -972,6 +1049,30 @@ def test_report_includes_pit_caliber_and_params_appendix():
     assert "主策略" in html
     assert "0.08" in html
     assert "成分数量" in html
+
+
+def test_report_execution_profile_shows_effective_overrides():
+    """legacy 档 + run 级覆盖：报告执行档位行要列出真实生效开关，防止误读。"""
+    detail = _detail()
+    detail["params_snapshot"] = {
+        "benchmark_index": "000905.SH", "initial_capital": 1_000_000,
+        "dividend_mode": "exact",
+        "execution": {
+            "profile": "legacy",
+            "volume_limit_enabled": True,
+            "adaptive_slippage_enabled": True,
+            "volume_limit_ratio": "0.05",
+            "effective_flags": [
+                "volume_limit_enabled", "adaptive_slippage_enabled"],
+        },
+    }
+    html = build_html_report(detail)
+    assert "执行档位" in html
+    assert "legacy（生效覆盖：成交量约束、自适应滑点）" in html
+    # 老记录缺 effective_flags 时报告不出现该标注（逐字不变）
+    detail["params_snapshot"]["execution"].pop("effective_flags")
+    html_old = build_html_report(detail)
+    assert "生效覆盖" not in html_old
 
 
 def test_report_pool_exit_gate_label_is_chinese():

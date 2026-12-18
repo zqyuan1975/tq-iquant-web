@@ -105,6 +105,15 @@ def test_sell_exempt_ignores_buy_gates(chan_db):
     assert sell["stop_price"] is None
 
 
+@pytest.mark.parametrize("mode", ["last_bar", "any_bar", "state_bar", "alive_bar"])
+def test_sheet_snapshot_keeps_four_confirm_modes(chan_db, mode):
+    """建单快照 confirm_mode 必须留真值四档（2026-12-16），不再降级 last_bar。"""
+    from core.chan.chan_execution_service import create_sheet
+    sheet = create_sheet(chan_db, _buy_payload(confirm_mode=mode))
+    assert "error" not in sheet, sheet
+    assert sheet["snapshot"]["confirm_mode"] == mode
+
+
 # ---------------- 2. 月度回撤 ----------------
 
 def _patch_equity(monkeypatch, prices, total=100000.0):

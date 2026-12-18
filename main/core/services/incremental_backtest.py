@@ -625,7 +625,8 @@ def _pool_fp(ps, db: Optional[Session]) -> dict:
     """股票池成分指纹：{pool_id: 升序代码列表}（组合级 ∪ 各策略独立池）。"""
     if db is None:
         return {}
-    pool_ids = set()
+    from core.services.portfolio_pool_service import portfolio_pool_ids
+    pool_ids = set(portfolio_pool_ids(db, ps))
     if ps.stock_pool_id is not None:
         pool_ids.add(int(ps.stock_pool_id))
     rows = (

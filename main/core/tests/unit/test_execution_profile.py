@@ -16,6 +16,7 @@ from core.engine.execution_profile import (
     expand_profile,
     fingerprint,
     normalize_profile,
+    overlay_effective_flags,
     snapshot_payload,
 )
 
@@ -93,3 +94,55 @@ def test_fingerprint_ratio_participates():
     off = expand_profile(PROFILE_LEGACY)
     assert Decimal("0.10") in (DEFAULT_VOLUME_LIMIT_RATIO,)
     assert fingerprint(on) != fingerprint(off)
+
+
+def test_overlay_effective_flags_writes_actual_switches_without_touching_profile():
+    """legacy 档 + run 级覆盖：快照要写真实生效开关，档位名/增量行为保持 legacy。"""
+    base = expand_profile(PROFILE_LEGACY)
+    overlaid = overlay_effective_flags(
+        base,
+        price_limit_check_enabled=True,
+        volume_limit_enabled=True,
+        volume_limit_ratio=Decimal("0.05"),
+        adaptive_slippage_enabled=True,
+        daily_close_peak_enabled=False,
+    )
+    assert overlaid["profile"] == PROFILE_LEGACY
+    assert overlaid["partial_fill_enabled"] is False
+    assert overlaid["first_bar_no_fill"] is False
+    assert overlaid["volume_limit_enabled"] is True
+    assert overlaid["volume_limit_ratio"] == Decimal("0.05")
+    assert overlaid["adaptive_slippage_enabled"] is True
+    assert overlaid["daily_close_peak_enabled"] is False
+    # 档位名未变，但真实开关变了 → 指纹应不同（增量接缝据此判旧）
+    assert fingerprint(overlaid) != fingerprint(base)
+    # 原字典不被就地改写
+    assert base["volume_limit_enabled"] is False
+
+
+def test_overlay_effective_flags_none_keeps_profile_default_and_marks_mixed():
+    base = expand_profile(PROFILE_REALISTIC)
+    overlaid = overlay_effective_flags(
+        base,
+        price_limit_check_enabled=None,   # 多组合取值不一致 → 不写
+        volume_limit_enabled=False,
+        volume_limit_ratio=None,
+        adaptive_slippage_enabled=None,
+        daily_close_peak_enabled=False,
+    )
+    assert overlaid["price_limit_check_enabled"] is True
+    assert overlaid["adaptive_slippage_enabled"] is True
+    assert overlaid["volume_limit_enabled"] is False
+    assert overlaid["volume_limit_ratio"] is None
+    assert snapshot_payload(overlaid)["effective_flags"] == [
+        "daily_close_peak_enabled", "volume_limit_enabled",
+    ]
+
+
+def test_snapshot_payload_effective_flags_absent_when_no_overlay():
+    payload = snapshot_payload(expand_profile(PROFILE_LEGACY))
+    assert "effective_flags" not in payload
+    # effective_flags 本身不进指纹（只看真实开关值）
+    base = expand_profile(PROFILE_LEGACY)
+    assert fingerprint(base) == fingerprint(
+        overlay_effective_flags(base, volume_limit_enabled=False))

@@ -33,7 +33,7 @@ from datetime import datetime
 from decimal import Decimal, InvalidOperation
 from typing import Optional
 
-from sqlalchemy import func
+from sqlalchemy import func, distinct
 from sqlalchemy.orm import Session
 
 from core.models import (
@@ -347,8 +347,9 @@ def evaluate_eligibility(db: Session, portfolio_strategy_id: int,
         detail={"bull_days": bull, "bear_days": bear}))
 
     # E8 组合完整性
-    pool_size = int(db.query(func.count(StockPoolStock.id)).filter(
-        StockPoolStock.pool_id == ps.stock_pool_id).scalar() or 0)
+    from core.services.portfolio_pool_service import portfolio_pool_ids
+    pool_size = int(db.query(func.count(distinct(StockPoolStock.stock_code))).filter(
+        StockPoolStock.pool_id.in_(portfolio_pool_ids(db, ps))).scalar() or 0)
     cap = float(ps.initial_capital or 0)
     slots = int(ps.max_holdings or 0)
     ok_e8 = cap > 0 and slots > 0 and pool_size > 0

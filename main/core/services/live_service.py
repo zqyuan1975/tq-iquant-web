@@ -2115,12 +2115,13 @@ def resolve_stock_codes(db: Session, portfolio_strategy_id: int) -> list:
     ps = db.query(PortfolioStrategy).filter_by(id=portfolio_strategy_id).first()
     if ps is None:
         return []
+    from core.services.portfolio_pool_service import portfolio_pool_ids
     stocks = (
         db.query(StockPoolStock)
-        .filter_by(pool_id=ps.stock_pool_id)
+        .filter(StockPoolStock.pool_id.in_(portfolio_pool_ids(db, ps)))
         .all()
     )
-    return [s.stock_code for s in stocks if s.stock_code]
+    return sorted({s.stock_code for s in stocks if s.stock_code})
 
 
 def _session_strategies(db: Session, session_id: int):
@@ -2492,7 +2493,8 @@ def build_engine(
         if _pit_enabled:
             pool_codes = sorted(set(pool_codes) | set(
                 row[0] for row in db.query(StockPoolMembership.stock_code)
-                .filter(StockPoolMembership.pool_id == ps.stock_pool_id)
+                .filter(StockPoolMembership.pool_id.in_(
+                    portfolio_pool_ids(db, ps)))
                 .distinct().all()))
         stock_codes.update(pool_codes)
         pool_codes_by_portfolio[ps.id] = set(pool_codes)
@@ -5349,12 +5351,15 @@ def record_out_of_pool_decision(
               .filter(PortfolioStrategy.id == portfolio_id).first())
         if link is None or ps is None:
             return None, "组合不在该会话中"
-        if ps.stock_pool_id is None:
+        from core.services.portfolio_pool_service import portfolio_pool_ids
+        pool_ids = portfolio_pool_ids(db, ps)
+        if not pool_ids:
             return None, "组合未绑定股票池，无法纳入"
-        pool_id = ps.stock_pool_id
+        # 外部仓纳入写入主池（第一项），其余池仍属于交易域参与「是否已存在」判定。
+        pool_id = pool_ids[0]
         exists = (
             db.query(StockPoolStock.id)
-            .filter(StockPoolStock.pool_id == pool_id,
+            .filter(StockPoolStock.pool_id.in_(pool_ids),
                     StockPoolStock.stock_code == code)
             .first()
         )
@@ -6210,6 +6215,44 @@ def compute_params_drift(db: Session, session) -> Optional[dict]:
                     "snapshot": None if old_raw is None else str(old_raw),
                     "current": None if new_raw is None else str(new_raw),
                 })
+        # 名额分配口径（2026-12-18）：open_rank_mode / 同行业上限在组合 JSON 侧配置，
+        # 不在 ORM 列里，原漂移比对漏掉 → 回测用 industry 排序、实盘却按 code_order
+        # 开仓，选出的股票不同却无任何提示。此处补比对，缺省按旧行为解释。
+        # 只读告警，绝不改订单；params_drift_block=true 时与其它字段一样升级为阻断。
+        try:
+            from core.services.portfolio_settings import get_industry_settings
+            snap_rank = snapshot.get("open_rank")
+            if isinstance(snap_rank, dict):
+                cur = get_industry_settings(ps.id)
+                _rank_field_pairs = (
+                    ("open_rank_mode", "mode",
+                     lambda v: str(v or "code_order")),
+                    ("open_rank_seed", "seed",
+                     lambda v: int(v or 0)),
+                    ("industry_rank_enabled", "industry_rank_enabled",
+                     lambda v: bool(v)),
+                    ("industry_max_per_industry", "industry_max_per_industry",
+                     lambda v: int(v or 0)),
+                )
+                for cur_key, snap_key, norm in _rank_field_pairs:
+                    # 旧快照缺该键 → 按「当时默认」解释，不制造假漂移
+                    if snap_key not in snap_rank:
+                        continue
+                    old_raw = snap_rank.get(snap_key)
+                    # seed=None 表示回测时未显式设种子（跟随代码默认），与当前
+                    # 默认种子天然相等，比了会制造假漂移 → 跳过。
+                    if snap_key == "seed" and old_raw is None:
+                        continue
+                    new_raw = cur.get(cur_key)
+                    if norm(old_raw) != norm(new_raw):
+                        fields.append({
+                            "field": "open_rank." + snap_key,
+                            "snapshot": None if old_raw is None else str(old_raw),
+                            "current": None if new_raw is None else str(new_raw),
+                        })
+        except Exception:  # noqa: BLE001 — 比对失败只降级，不影响启动
+            logger.debug("名额分配口径漂移比对失败（session %s）",
+                         getattr(session, "id", None), exc_info=True)
         return dict(base, portfolio_strategy_id=rec.portfolio_strategy_id,
                     checked=True, drifted=bool(fields), fields=fields, reason="")
     except Exception:  # noqa: BLE001 — 比对失败只降级为未检查
