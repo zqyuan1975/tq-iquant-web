@@ -40,23 +40,26 @@ def _vendor_root() -> Path:
 
 
 def _code_files() -> List[Path]:
+    """指纹依赖的源码文件——**只能放随包明文分发的文件**。
+
+    Nuitka 编译后 ``core/*.py`` 的 ``__file__`` 指向的源文件不在分发目录，
+    读它会得到 ``<missing>``，导致封装版与源码库算出的版本不一致。因此这里
+    只用 vendored（随包明文拷贝、路径固定可读）+ APP_VERSION（编译进 exe），
+    两者在源码库和安装版完全一致，回灌结果才能命中。
+    """
     vendor = _vendor_root()
-    core = Path(__file__).resolve().parent
     return [
         vendor / "strategy" / "three_step.py",
         vendor / "strategy" / "buy_points.py",
         vendor / "reports" / "report_builder.py",
-        core / "chan_review_service.py",
-        core / "chan_entry_profile.py",
-        core / "chan_caliber_service.py",
-        core / "chan_review_store_service.py",
     ]
 
 
 def code_version() -> str:
-    """代码版本 = APP_VERSION + 判定相关源文件内容哈希（前 12 位）。
+    """代码版本 = APP_VERSION + vendored 判定/渲染源文件内容哈希（前 12 位）。
 
-    改了判定/渲染代码就自动失效旧结果；只读它不需要 git（打包版无 .git）。
+    改了随包判定代码或升了版本号就自动失效旧结果；只读明文文件，
+    源码库与 Nuitka 封装版得到逐字节一致的值（回灌命中前提）。
     """
     digest = hashlib.sha256()
     for path in _code_files():

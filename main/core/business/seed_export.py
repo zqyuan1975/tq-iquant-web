@@ -48,6 +48,10 @@ BUSINESS_TABLES = (
     "backtest_persistence_analyses",
     "backtest_robustness_analyses",
     "backtest_run_groups",
+    # 缠论复盘结果库（2026-12-20，1.0.15）：历史报告与行级信号随包导入，
+    # 安装后历史复盘秒开；顺序必须在 signal 前（signal.run_id → run.id）。
+    "chan_review_run",
+    "chan_review_signal",
 )
 #: 软引用列 → 它们指向的表（用于把源码库 id 重映射到目标库 id）。
 #: stock_pool_id / pool_id → stock_pools.id（按 code 映射）；
