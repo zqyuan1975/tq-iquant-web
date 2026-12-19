@@ -48,6 +48,9 @@ LOCAL_ONLY = {"config.yaml"}
 #: 仓库内基线（2026-12-02 更新：解冻 vendored 对齐 v1.2 纪律；
 #: 2026-12-05 同步：core/chan.py = f5a58a7 的 30 分钟确认口径、
 #: backtest/backtest_engine.py = d22577f 的移动止损无前视修复）。
+#: 2026-12-19 同步 be4110b + 文案修复：three_step.py（核心池 R 字段准入 +
+#: 配置多布局定位）、backtest_engine.py（B6 四项验收）、report_builder.py
+#: （float(None) 防御 + 三步法结论列按真实入池渲染）。
 #: 有意更新 vendor 时必须同步改这里——否则说明「改了一个、漏了另一个」。
 #: 差异逐文件记录在 docs/缠论-vendored-差异清单.md。
 BASELINE_SHA256 = {
@@ -56,15 +59,15 @@ BASELINE_SHA256 = {
     "strategy/screening.py": "38825575a0e177f2aa9cbedded4c29fbd54742c20ab16afcdc1bdd2f3bdf37da",
     "strategy/holdings.py": "5fec5ecd0851ac5da4c9c22e9f03abd73f3e4e5f1524070b93097cba0c102989",
     "strategy/entry_gates.py": "cc809aa2008740e52ed58d2fe30992f7808f6f44029926df7c936fd8a78cff08",
-    "strategy/three_step.py": "11917d2247597be8c2df96726defa1c965febedaffd331c2358a61995dc2e4b9",
+    "strategy/three_step.py": "0e2c5964dcc348d85259fb8fc5e1577c6a256cb3da84668f1f2c61b87154ad0c",
     "strategy/risk.py": "e5d28123f70d24bfb83faf52268446a27d03bb1e18a45e2ec09edfa07c027585",
     "strategy/performance.py": "b5d8e4598c3c8e9350d59403c2caa2b8d7794aeb70a35fc197991a9c88aa303c",
     "core/chan.py": "84c012c86094d144856989ec231b7f497e1b8023466f9d77f57f83f7dc1ffabe",
     "core/indicators.py": "03040873018737f9d73e1f94bacb0127a0722eb186f74cb4efa944823259927f",
     "core/wyckoff.py": "1e2e428495a535e83ffcefab91422f8940b0d0b7578ca110bca8a295598d3cea",
     "data/tdx_client.py": "44ca0c4847c180892660ac4cb999470045430e8b05108c957142914d07ac51f3",
-    "backtest/backtest_engine.py": "e07684cc31fdfb00479350831dec1dc620ac27f70f546b1644fc1cf97f8ab645",
-    "reports/report_builder.py": "3b1c4bbb38964fa7352a92eef8e10eb2c6a07b918e695a877b4517392e1cc94e",
+    "backtest/backtest_engine.py": "e49d055956af5f740dee171860f6713f01a538d3ff01174c24e869ff1132acd6",
+    "reports/report_builder.py": "21cf676c10ff1780e2c45c2cdcf5d3e6a7446d06f7beb90dac57fec1d8345069",
     "cache_guard.py": "628a494918dc6f2eded777bd06a6c200dabb0557d80507e05fd80c692724165b",
     "config.yaml": "940f174b1056582e0d2b13c3ff005baa944c2626f3db9d914873890cb2ce9330",
 }

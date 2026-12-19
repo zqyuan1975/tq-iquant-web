@@ -294,16 +294,32 @@ def build_report(
         lines.append("对**全部备选标的**进行 8 条斐波那契均线（5/13/21/34/55/89/144/233）评分，**≥5分**记为\"均线可操作\"。")
         lines.append("")
         lines.append("> 说明：第二步（威科夫）与第三步（均线）是**并联独立评分**，均基于同一批备选标的，并非串联过滤。")
-        lines.append("> \"均线可操作✅\"仅代表均线这一项达标，**不等于通过三步法**；只有威科夫与均线**同时达标**才进入核心池。")
-        lines.append("> 下表\"威科夫\"列显示第二步结果，便于对照——两列均为✅才是真正可操作标的。")
+        lines.append("> \"均线可操作✅\"仅代表均线这一项达标，**不等于通过三步法**；威科夫与均线同时达标只是必要条件。")
+        lines.append("> 真正进入核心池/备选池，还须同时具备**结构买点**与**完整 R 字段**（入场价/ATR/止损/目标位/R 倍数）。")
+        lines.append("> 本表\"三步法结论\"列以**真实入池结果**为准；\"双达标·未入池\"即因缺买点或 R 字段不全，不构成可交易标的。")
         lines.append("")
+        # 真实入池集合：以 core_pool / backup_pool 为准（二者已过 _complete_buy_plan 准入）。
+        # 2026-12-19 修复：旧版仅按 (wy_pass and ma_ok) 就标「✅ 双达标·入池」，
+        # 与最终 core_pool=0 自相矛盾（缺买点/ATR 的标的被准入闸过滤却仍标入池）。
+        core_codes = {str(p.get("code", "")).zfill(6) for p in (core_pool or [])}
+        backup_codes = {str(p.get("code", "")).zfill(6) for p in (backup_pool or [])}
         lines.append("| 代码 | 名称 | 均线评分 | 级别 | 均线可操作 | 威科夫(第二步) | 三步法结论 |")
         lines.append("|---|---|---|---|---|---|---|")
         for code, r in step3.items():
             name = step1.get(code, {}).get("name", code)
             wy_pass = bool(step2.get(code, {}).get("passed"))
             ma_ok = bool(r.get("operable"))
-            verdict = "✅ 双达标·入池" if (wy_pass and ma_ok) else ("⚠️ 单项达标·观察" if (wy_pass or ma_ok) else "❌ 未达标")
+            code6 = str(code).zfill(6)
+            if code6 in core_codes:
+                verdict = "✅ 入核心池"
+            elif code6 in backup_codes:
+                verdict = "◑ 入补充池（观察）"
+            elif wy_pass and ma_ok:
+                verdict = "⚠️ 双达标·未入池（缺买点/R字段）"
+            elif wy_pass or ma_ok:
+                verdict = "⚠️ 单项达标·观察"
+            else:
+                verdict = "❌ 未达标"
             lines.append(f"| {code} | {name} | **{r.get('score', 0)}/{r.get('max_score', 8)}** | "
                          f"{r.get('level', '')} | {'✅' if ma_ok else '❌'} | "
                          f"{'✅通过' if wy_pass else '❌排除'} | {verdict} |")
@@ -318,7 +334,17 @@ def build_report(
     lines.append("## 三、最终核心自选池")
     lines.append("")
     if not core_pool:
-        lines.append("> ⚠️ 今日无标的同时通过威科夫验证（≥2分）与均线评分（≥5分），**宁缺毋滥，空仓等待**。")
+        # 2026-12-19 修复：原文案笼统说「无标的同时通过威科夫与均线」，但第三步
+        # 表格里存在多只双达标标的，读者会误以为矛盾。真实原因是双达标标的
+        # 未同时具备结构买点与完整 R 字段，被准入闸过滤。
+        _double = [c for c, v in (step3 or {}).items()
+                   if bool((step2 or {}).get(c, {}).get("passed")) and bool(v.get("operable"))]
+        if _double:
+            lines.append(f"> ⚠️ 今日有 {len(_double)} 只标的威科夫与均线双达标，但均未同时满足"
+                         "**结构买点 + 完整 R 字段（入场价/ATR/止损/目标位/R 倍数）**的准入条件，"
+                         "故核心池为空。**宁缺毋滥，空仓等待**；双达标≠可交易。")
+        else:
+            lines.append("> ⚠️ 今日无标的同时通过威科夫验证（≥2分）与均线评分（≥5分），**宁缺毋滥，空仓等待**。")
         lines.append("")
     else:
         lines.append("按**威科夫评分 + 均线评分**综合排序，精选操作标的：")

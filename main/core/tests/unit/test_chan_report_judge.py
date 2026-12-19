@@ -278,6 +278,96 @@ def test_report_builder_without_context_shows_unknown(tmp_path, monkeypatch):
     assert "待检" not in text
 
 
+def test_three_step_verdict_matches_real_pool_membership(tmp_path, monkeypatch):
+    """三步法结论列必须与真实入池一致：双达标但缺 R 字段不得标「入池」。
+
+    2026-12-19 修复：旧版仅按 (wy_pass and ma_ok) 就标「✅ 双达标·入池」，
+    但 core_pool 已由 _complete_buy_plan 过滤，导致报告自相矛盾（表格说入池、
+    最终章节说空仓）。这里锁定：只有真实进 core/backup 池的标的才标入池。
+    """
+    mod = _load_report_builder()
+    three_step = {
+        "step1": {
+            "000001": {"name": "双达标缺R", "market": "主板", "buy_type": ""},
+            "000002": {"name": "核心池标的", "market": "主板", "buy_type": "一买"},
+            "000003": {"name": "补充池标的", "market": "主板", "buy_type": "类二买"},
+            "000004": {"name": "双达标但无买点", "market": "主板", "buy_type": ""},
+        },
+        "step2": {
+            "000001": {"passed": True, "score": 2, "spring": True, "st": True,
+                       "effort": False, "sos": False},
+            "000002": {"passed": True, "score": 3, "spring": True, "st": True,
+                       "effort": True, "sos": False},
+            "000003": {"passed": True, "score": 2, "spring": False, "st": True,
+                       "effort": True, "sos": False},
+            "000004": {"passed": True, "score": 2, "spring": True, "st": False,
+                       "effort": True, "sos": False},
+        },
+        "step3": {
+            "000001": {"score": 6, "max_score": 8, "operable": True, "level": "偏强"},
+            "000002": {"score": 7, "max_score": 8, "operable": True, "level": "偏强"},
+            "000003": {"score": 5, "max_score": 8, "operable": True, "level": "可操作"},
+            "000004": {"score": 8, "max_score": 8, "operable": True, "level": "强势"},
+        },
+        "core_pool": [{"code": "000002", "name": "核心池标的", "buy_type": "一买",
+                       "wyckoff_score": 3, "ma_score": 7, "total_score": 13,
+                       "entry_price": 10.0, "atr": 0.2, "atr_pct": 0.02,
+                       "stop_loss": 9.7, "target1": 10.6, "target2": 11.0,
+                       "r1": 3.0, "r2": 5.0, "features": "底分型+底背驰"}],
+        "backup_pool": [{"code": "000003", "name": "补充池标的", "buy_type": "类二买",
+                         "wyckoff_score": 2, "ma_score": 5, "total_score": 9}],
+    }
+    mod.REPORT_DIR = str(tmp_path / "reports")
+    (tmp_path / "reports").mkdir(parents=True, exist_ok=True)
+    path = mod.build_report(
+        market={"close": 3300.0, "change_pct": 0.1, "state": "震荡"},
+        watchlist=[], holdings=[],
+        risk_check={"position": {"ok": True, "label": "仓位合规", "violations": []}},
+        meta={"asof": "2026-12-19", "three_step": three_step,
+              "discipline_review": {}},
+    )
+    text = Path(path).read_text(encoding="utf-8")
+
+    # 只取第三步表格段（第一/二步也有 | 000xxx 行，会覆盖字典）
+    step3_block = text.split("### 第三步")[1].split("## 三、最终核心自选池")[0]
+    rows = {ln.split("|")[1].strip(): ln for ln in step3_block.splitlines()
+            if ln.startswith("| 000")}
+    assert set(rows) == {"000001", "000002", "000003", "000004"}
+    # 真实入池的标的：标注入池渠道（核心池=可交易候选；补充池=仅观察）
+    assert "✅ 入核心池" in rows["000002"]
+    assert "◑ 入补充池（观察）" in rows["000003"]
+    # 双达标但无买点/缺 R 字段：不得标「入池」
+    assert "双达标·未入池" in rows["000001"]
+    assert "双达标·未入池" in rows["000004"]
+    # 三步法结论列整体不再出现误导性的旧文案
+    assert "✅ 双达标·入池" not in text
+
+
+def test_empty_pool_wording_explains_double_pass_filter(tmp_path, monkeypatch):
+    """核心池空且存在双达标标的时：文案须解释「缺买点/R字段」而非笼统说无标的。"""
+    mod = _load_report_builder()
+    three_step = {
+        "step1": {"000001": {"name": "双达标缺R", "market": "主板", "buy_type": ""}},
+        "step2": {"000001": {"passed": True, "score": 2, "spring": True, "st": True,
+                             "effort": False, "sos": False}},
+        "step3": {"000001": {"score": 6, "max_score": 8, "operable": True, "level": "偏强"}},
+        "core_pool": [], "backup_pool": [],
+    }
+    mod.REPORT_DIR = str(tmp_path / "reports")
+    (tmp_path / "reports").mkdir(parents=True, exist_ok=True)
+    path = mod.build_report(
+        market={"close": 3300.0, "change_pct": 0.1, "state": "震荡"},
+        watchlist=[], holdings=[],
+        risk_check={"position": {"ok": True, "label": "仓位合规", "violations": []}},
+        meta={"asof": "2026-12-19", "three_step": three_step,
+              "discipline_review": {}},
+    )
+    text = Path(path).read_text(encoding="utf-8")
+    assert "有 1 只标的威科夫与均线双达标" in text
+    assert "结构买点 + 完整 R 字段" in text
+    assert "双达标≠可交易" in text
+
+
 def test_report_builder_renders_status_and_evidence(tmp_path, monkeypatch):
     """有上下文：渲染状态/细项/证据表（首列代码保留 6 位便于前端联动）。"""
     mod = _load_report_builder()

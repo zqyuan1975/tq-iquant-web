@@ -1634,18 +1634,19 @@ function askAudit(title: string): { operator: string; reason: string } | null {
 }
 
 const ENTRY_PROFILE_ORDER: ChanEntryProfileMode[] = ['strict', 'loose', 'doc']
+const ENTRY_PROFILE_LABEL: Record<ChanEntryProfileMode, string> = {
+  strict: '严格口径', loose: '宽松口径', doc: '文档口径',
+}
 const ENTRY_PROFILE_DESC: Record<ChanEntryProfileMode, string> = {
   strict: '严格口径（六道入场闸全开 + 威科夫/均线闸全开）',
   loose: '宽松口径（关闭六道入场闸与两个减半；威科夫/均线闸仍开）',
   doc: '文档口径（六道闸全开，仅关威科夫≥2 与均线≥5，复现投资纪律 v1.0 选股）',
 }
 
-async function switchEntryProfile() {
+async function switchEntryProfileTo(target: ChanEntryProfileMode) {
   const cur = entryProfile.value
-  if (!cur || profileBusy.value) return
-  const idx = ENTRY_PROFILE_ORDER.indexOf(cur.entry_profile as ChanEntryProfileMode)
-  const next = ENTRY_PROFILE_ORDER[(idx + 1) % ENTRY_PROFILE_ORDER.length]
-  const label = ENTRY_PROFILE_DESC[next]
+  if (!cur || profileBusy.value || target === cur.entry_profile) return
+  const label = ENTRY_PROFILE_DESC[target]
   const audit = askAudit(
     `第一级「出池口径」切换到：${label}？\n\n`
     + '这是全局开关：实盘 14:30 建单轮次立即继承；已有命令单按建单时口径执行。\n'
@@ -1653,7 +1654,7 @@ async function switchEntryProfile() {
   if (!audit) return
   profileBusy.value = true
   try {
-    entryProfile.value = await setChanEntryProfile({ entry_profile: next, ...audit })
+    entryProfile.value = await setChanEntryProfile({ entry_profile: target, ...audit })
     notice.value = `出池口径已切到${entryProfile.value.entry_profile_label}，候选池将按新口径重算`
     await Promise.all([loadReview(), loadIntraday()])
     if (tab.value === 'signals') await loadSignals()
@@ -1749,12 +1750,18 @@ void renderedMarkdown
               {{ entryProfile?.entry_profile_label || '读取中…' }}
             </span>
             <span style="font-size:12px;color:var(--ink-soft)">{{ entryProfileText }}</span>
-            <button class="btn btn-sm" :disabled="profileBusy || !entryProfile" @click="switchEntryProfile">
-              切换口径 → {{ ENTRY_PROFILE_DESC[ENTRY_PROFILE_ORDER[(ENTRY_PROFILE_ORDER.indexOf((entryProfile?.entry_profile || 'strict') as ChanEntryProfileMode) + 1) % 3]] }}
+          </div>
+          <div style="display:flex;gap:6px;flex-wrap:wrap;margin-top:6px">
+            <button v-for="mode in ENTRY_PROFILE_ORDER" :key="mode" class="btn btn-sm"
+              :class="entryProfile?.entry_profile === mode ? 'btn-primary' : ''"
+              :disabled="profileBusy || !entryProfile || entryProfile.entry_profile === mode"
+              :title="ENTRY_PROFILE_DESC[mode]"
+              @click="switchEntryProfileTo(mode)">
+              {{ ENTRY_PROFILE_LABEL[mode] }}{{ entryProfile?.entry_profile === mode ? '（当前）' : '' }}
             </button>
           </div>
           <div style="margin-top:4px;font-size:12px;color:var(--ink-faint)">
-            三档循环：严格（全开）→ 宽松（关六道入场闸+减半）→ 文档（六道闸全开，仅关威科夫≥2/均线≥5，复现投资纪律 v1.0 选股）→ 严格。
+            直接点选目标档位（当前档禁用）；每次切换填操作人 + 原因写审计台账。默认严格（全开）；宽松关六道闸+减半；文档六道闸全开、仅关威科夫≥2/均线≥5（复现投资纪律 v1.0 选股）。
             六道入场闸：周线↑ / 成交额 &gt;0.8 亿 / 结构目标位+R / 市场宽度 / 成长股禁买线 / 同板块≤2。
             妖股闸与风控（ATR 止损 / 四档仓位 / 三类熔断）三档都不放宽。
           </div>

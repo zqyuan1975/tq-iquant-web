@@ -154,6 +154,33 @@ def _write_signals_cache(key: str, signature: str, payload: Dict[str, Any]) -> N
         pass  # 缓存落盘失败不影响本次结果
 
 
+def _persist_signals_to_store(asof: str, rows: List[Dict[str, Any]]) -> None:
+    """把一次信号结果写入结果库；库不可用时静默跳过（2026-12-19）。
+
+    磁盘缓存与结果库是两条独立加速路径：旧缓存命中时也回填一次，
+    这样升级到带库的封装版后无需等待 TTL 到期即可秒开。
+
+    当日（realtime）不写库：实盘当日信号随盘中数据变化，写入只会产生
+    很快过期的行；历史复盘日期才需要持久化。
+    """
+    if asof == sh_today():
+        return
+    try:
+        from . import chan_review_store_service as store
+        from core.db import SessionLocal
+        db = SessionLocal()
+        try:
+            ctx = store.build_context(asof, "replay")
+            run = store.find_run(db, ctx)
+            if run is None:
+                run = store.save_run(db, ctx, source="signals")
+            store.save_signal_rows(db, run.id, rows or [])
+        finally:
+            db.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+
 def clear_signals_cache() -> None:
     """测试/数据重算用：清空进程内缓存（磁盘文件按数据指纹/TTL 自然失效）。"""
     _SIGNALS_MEM.clear()
@@ -1304,10 +1331,29 @@ def coverage() -> Dict[str, Any]:
 
 
 def get_review(day: str) -> Dict[str, Any]:
-    """按日期读取归档复盘报告（PIT 已在上游写入时截断）。"""
+    """按日期读取复盘报告：先查结果库，未命中才读按日期归档的 markdown。
+
+    2026-12-19 阶段 1+2：库按「日期 + 档位 + 口径 + 指纹」精确命中，三档
+    结果并存；库不可用时完全回落原文件链路（单用户本地工具不允许因为一次
+    库故障就让页面打不开）。
+    """
     normalized = day.replace("-", "")
     if len(normalized) != 8 or not normalized.isdigit():
         return {"date": day, "markdown": None, "error": "日期格式应为 YYYYMMDD"}
+    formatted = f"{normalized[:4]}-{normalized[4:6]}-{normalized[6:]}"
+    try:
+        from . import chan_review_store_service as store
+        from core.db import SessionLocal
+        db = SessionLocal()
+        try:
+            run = store.find_run(db, store.build_context(formatted, "replay"))
+            if run and run.report_markdown:
+                return store.as_review(run)
+        finally:
+            db.close()
+    except Exception:  # noqa: BLE001 — 库不可用一律回落文件
+        pass
+
     path = _reports_dir() / f"report_{normalized}.md"
     if not path.is_file():
         return {
@@ -1315,9 +1361,24 @@ def get_review(day: str) -> Dict[str, Any]:
             "error": "该日无归档报告；如缓存有当日 K 线，可点「重算该日」生成",
         }
     text = path.read_text(encoding="utf-8")
-    return {"date": day, "markdown": text, "source": "archive",
-            # 报告里带「历史回放」标记即回放；否则为实时盘后复盘（2026-12-01 起区分）
-            "mode": "replay" if "历史回放" in text else "realtime"}
+    result = {"date": day, "markdown": text, "source": "archive",
+              # 报告里带「历史回放」标记即回放；否则为实时盘后复盘（2026-12-01 起区分）
+              "mode": "replay" if "历史回放" in text else "realtime"}
+    try:
+        from . import chan_review_store_service as store
+        from core.db import SessionLocal
+        db = SessionLocal()
+        try:
+            other = store.latest_run(db, formatted)
+            if other and other.entry_profile != store._load_config_snapshot()["entry_profile"]:
+                result["note"] = (
+                    "当前显示的是文件归档，可能属于其它档位；"
+                    "请点「重算该日」生成当前档位结果")
+        finally:
+            db.close()
+    except Exception:  # noqa: BLE001
+        pass
+    return result
 
 
 def get_codes() -> List[str]:
@@ -1378,10 +1439,39 @@ def get_signals(day: str, codes: Optional[List[str]] = None) -> Dict[str, Any]:
                 "pool_source": pool_source}
 
     started = time.perf_counter()
+    # 结果库优先（2026-12-19 阶段 2）：同指纹算过就不再跑全市场子进程。
+    # explicit codes 是按需子集，不能拿全量结果冒充，故只在全量请求时命中。
+    # 当日（realtime）不命中：实盘 market_first 链路的 selected 来自当日全市场
+    # screened_pool，与库里历史 rows 的票池可能不同，命中会返回不完整信号。
+    # 当日仍走原磁盘缓存/子进程，实盘行为逐字不变。
+    if not codes and asof != sh_today():
+        try:
+            from . import chan_review_store_service as store
+            from core.db import SessionLocal
+            db = SessionLocal()
+            try:
+                run = store.find_run(db, store.build_context(asof, "replay"))
+                if run is not None:
+                    rows = store.load_signal_rows(db, run.id)
+                    if rows:
+                        payload = store.as_signals(run, rows, pool_source)
+                        have = {str(r.get("code") or "") for r in rows}
+                        missing = [c for c in selected if c not in have]
+                        payload["excluded_no_bar"] = {
+                            "count": len(missing), "codes": missing}
+                        payload["elapsed_ms"] = int(
+                            (time.perf_counter() - started) * 1000)
+                        return sanitize_json_floats(payload)
+            finally:
+                db.close()
+        except Exception:  # noqa: BLE001 — 库不可用回落磁盘缓存/子进程
+            pass
     signature = _cache_data_signature()
     key = _signals_cache_key(asof, selected)
     hit = _read_signals_cache(key, signature)
     if hit is not None:
+        if not codes:
+            _persist_signals_to_store(asof, hit.get("rows") or [])
         hit["cached"] = True
         hit["elapsed_ms"] = int((time.perf_counter() - started) * 1000)
         # pool_source 是本次请求的口径标签，不能沿用缓存里写死的那份：
@@ -1407,6 +1497,9 @@ def get_signals(day: str, codes: Optional[List[str]] = None) -> Dict[str, Any]:
             # 指纹落盘会让下一次读必然不一致 → 每次打开页面都全量重算（2026-12-02
             # 实测 394 只约 103 秒、历史日 200 秒以上，页面长期停在「对照计算中」）。
             _write_signals_cache(key, _cache_data_signature(), hit)
+            # 同一次计算顺手写库：之后换档/重开页面都直接命中，不再跑子进程。
+            if not codes:
+                _persist_signals_to_store(asof, hit.get("rows") or [])
     payload = dict(hit)
     payload.setdefault("pool_source", pool_source)
     # 显式数据下限：池里有票但当日无 K 线（缓存未刷新/次新/长期停牌）不静默丢弃，
@@ -1534,6 +1627,33 @@ def rebuild_review(day: str,
                 and _realtime_today_enabled())
     mode = "realtime" if realtime else "replay"
 
+    # 阶段 2（2026-12-19）：指纹未变则直接复用已算结果，跳过 reconcile 子进程。
+    # 同一天三档口径各自独立指纹，互不覆盖；库不可用则完全走原链路。
+    # 带 postmarket 的调用来自盘后调度：其报告 09/10 节依赖当次持仓/操作快照，
+    # 每次内容不同且不在指纹里，必须真算，禁止短路（否则显示过期快照）。
+    started = time.perf_counter()
+    store_ctx = None
+    if postmarket is None:
+        try:
+            from . import chan_review_store_service as store
+            from core.db import SessionLocal
+            store_ctx = store.build_context(formatted, mode)
+            db = SessionLocal()
+            try:
+                hit = store.find_run(db, store_ctx)
+                if hit and hit.report_markdown:
+                    return {
+                        "date": day, "status": "ok", "mode": mode,
+                        "cached": True, "source": "db",
+                        "elapsed_ms": int((time.perf_counter() - started) * 1000),
+                        "stdout_tail": hit.stdout_tail or "",
+                        "markdown": hit.report_markdown,
+                    }
+            finally:
+                db.close()
+        except Exception:  # noqa: BLE001 — 结果库不可用不影响原重算链路
+            store_ctx = None
+
     # 平台侧判定上下文（DB 只在父进程可见）
     try:
         from core.db import SessionLocal
@@ -1568,6 +1688,30 @@ def rebuild_review(day: str,
     if proc.returncode != 0:
         return {"date": day, "status": "failed", "mode": mode,
                 "error": failure_message("复盘报告重算（reconcile）", proc, cmd)}
-    return {"date": day, "status": "ok", "mode": mode,
-            "stdout_tail": (proc.stdout or "")[-500:],
-            "markdown": (get_review(day) or {}).get("markdown")}
+    # 直接读子进程刚写的文件：不能走 get_review（它会先查库，可能命中
+    # 上一次 replay 的旧指纹结果，把 realtime 重算的报告显示成旧报告）。
+    report_path = _reports_dir() / f"report_{normalized}.md"
+    markdown = report_path.read_text(encoding="utf-8") if report_path.is_file() else None
+    result = {"date": day, "status": "ok", "mode": mode,
+              "stdout_tail": (proc.stdout or "")[-500:], "markdown": markdown}
+    # 写库只在父进程做（vendored 子进程读不到平台库）。失败不阻断重算返回。
+    if store_ctx is not None:
+        try:
+            from . import chan_review_store_service as store
+            context_text = None
+            context_path = judge.context_path(formatted)
+            if context_path.is_file():
+                context_text = context_path.read_text(encoding="utf-8")
+            db = SessionLocal()
+            try:
+                store.save_run(
+                    db, store_ctx, report_markdown=markdown,
+                    context_json=context_text,
+                    elapsed_ms=int((time.perf_counter() - started) * 1000),
+                    stdout_tail=result["stdout_tail"],
+                )
+            finally:
+                db.close()
+        except Exception:  # noqa: BLE001
+            pass
+    return result

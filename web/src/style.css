@@ -582,6 +582,9 @@ tbody tr:last-child td{border-bottom:none}
   .field-label { align-items: flex-start; }
 }
 
+/* 缠论口径三选一按钮组：当前档禁用，直接点目标档切换（审计在服务端） */
+.profile-switch-group{display:inline-flex;gap:6px;flex-wrap:wrap;align-items:center}
+
 /* TQ 通道闸（tq_gate）：P2 后台任务被拦时的说明条 */
 .tq-gate-notice {
   margin: 10px 0 0;

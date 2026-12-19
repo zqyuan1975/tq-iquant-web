@@ -83,11 +83,10 @@ const ENTRY_PROFILE_ORDER: ChanEntryProfileMode[] = ['strict', 'loose', 'doc']
 const ENTRY_PROFILE_LABEL: Record<ChanEntryProfileMode, string> = {
   strict: '严格口径', loose: '宽松口径', doc: '文档口径',
 }
-async function toggleEntryProfile() {
+async function switchEntryProfileTo(target: ChanEntryProfileMode) {
   const cur = entryProfile.value
-  if (!cur) return
-  const idx = ENTRY_PROFILE_ORDER.indexOf(cur.entry_profile as ChanEntryProfileMode)
-  const next = ENTRY_PROFILE_ORDER[(idx + 1) % ENTRY_PROFILE_ORDER.length]
+  if (!cur || target === cur.entry_profile) return
+  const next = target
   const label = ENTRY_PROFILE_LABEL[next]
   const msg = next === 'loose'
     ? '切到宽松口径：关闭周线↑、成交额门槛、结构目标位+R、市场宽度、成长股禁买线、' +
@@ -984,10 +983,15 @@ onBeforeUnmount(() => {
           · 假突破减半{{ entryProfile.switches.fake_breakdown_reduce ? '开' : '关' }}
         </template>
       </span>
-      <button class="btn btn-sm" data-test="chan-entry-profile-toggle"
-        :disabled="profileBusy || !entryProfile" @click="toggleEntryProfile">
-        {{ profileBusy ? '切换中…' : '切换口径' }}
-      </button>
+      <span v-if="entryProfile" class="profile-switch-group">
+        <button v-for="mode in ENTRY_PROFILE_ORDER" :key="mode" class="btn btn-sm"
+          :class="{ 'btn-primary': entryProfile.entry_profile === mode }"
+          :disabled="profileBusy || entryProfile.entry_profile === mode"
+          :title="ENTRY_PROFILE_LABEL[mode]"
+          @click="switchEntryProfileTo(mode)">
+          {{ ENTRY_PROFILE_LABEL[mode] }}{{ entryProfile.entry_profile === mode ? '·当前' : '' }}
+        </button>
+      </span>
       <span class="status-chip" :title="health?.message || ''">
         <span class="status-dot" :class="health?.stale === false ? 'online' : 'offline'" />
         缓存截至 {{ health?.target_date || '—' }}
