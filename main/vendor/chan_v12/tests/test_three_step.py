@@ -56,6 +56,71 @@ def test_analyze_index_dual():
     print(f"✅ 大盘双视角通过: {r['state']}→{r['position_limit']*100:.0f}% | {r['chan_view'][:30]}...")
 
 
+def test_platform_config_reads_app_root():
+    """报告链路配置定位：TQ_APP_ROOT 优先（封装版隔离运行），不再写死 5 层 dirname。"""
+    import os
+    import tempfile
+    import strategy.three_step as ts
+
+    with tempfile.TemporaryDirectory() as tmp:
+        with open(os.path.join(tmp, "config.yaml"), "w", encoding="utf-8") as f:
+            f.write("chan:\n  entry_profile: doc\n  wyckoff_window: 7\n")
+        saved = os.environ.get("TQ_APP_ROOT")
+        try:
+            os.environ["TQ_APP_ROOT"] = tmp
+            cfg = ts._platform_config()
+            gates = ts._three_step_gates()
+            window = ts._wyckoff_window()
+        finally:
+            if saved is None:
+                os.environ.pop("TQ_APP_ROOT", None)
+            else:
+                os.environ["TQ_APP_ROOT"] = saved
+    assert (cfg.get("chan") or {}).get("entry_profile") == "doc", cfg
+    assert gates == {"wyckoff_gate": False, "ma_gate": False}, gates
+    assert window == 7, window
+    print("✅ 平台配置多布局定位通过")
+
+
+def test_core_pool_requires_buy_plan():
+    """核心池不得纳入无买点/ATR 缺失标的（2026-12-19 report_builder 崩溃回归）。
+
+    step1_chan_screen 会把所有有足够日线的标的留在字典里（buy_type 可能为空），
+    旧版仅凭威科夫/均线闸就把这些标的放进核心池，报告对 atr_pct=None 调 float()
+    直接崩溃。此处验证核心池只收「有结构买点 + 完整 R 字段」的标的。
+    """
+    import strategy.three_step as ts
+
+    base = lambda **kw: dict({
+        "buy_type": "", "chan_status": "", "features": "",
+        "entry_price": 10.0, "atr_pct": 0.03, "stop_loss": 9.5,
+        "target1": 11.0, "r1": 2.0, "target2": 12.0, "r2": 3.0,
+    }, **kw)
+    screen = {
+        "000001": base(buy_type="类二买"),          # 唯一合规
+        "000002": base(),                           # 无买点，闸门再高也不进
+        "000003": base(buy_type="一买", atr_pct=None),  # ATR 不可用 fail-closed
+    }
+    scores = {c: {"score": 2, "passed": True} for c in screen}
+    mas = {c: {"score": 8, "operable": True, "level": "强势"} for c in screen}
+
+    saved = (ts.step1_chan_screen, ts.step2_wyckoff_scorecard,
+             ts.step3_ma_score, ts._three_step_gates)
+    try:
+        ts.step1_chan_screen = lambda codes, **kw: screen
+        ts.step2_wyckoff_scorecard = lambda codes: scores
+        ts.step3_ma_score = lambda codes: mas
+        ts._three_step_gates = lambda: {"wyckoff_gate": True, "ma_gate": True}
+        out = ts.run_three_step(list(screen), top_n=3)
+    finally:
+        (ts.step1_chan_screen, ts.step2_wyckoff_scorecard,
+         ts.step3_ma_score, ts._three_step_gates) = saved
+
+    assert [p["code"] for p in out["core_pool"]] == ["000001"], out["core_pool"]
+    assert any("2 只无结构买点或 R 字段不全" in n for n in out["notes"]), out["notes"]
+    print("✅ 核心池买点/ATR 准入过滤通过")
+
+
 def run_all():
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_") and callable(v)]
     passed = 0

@@ -350,8 +350,11 @@ def build_report(
             lines.append(f"- **均线评分：** {p.get('ma_score')}/{p.get('ma_score') and 8} [{p.get('ma_level', '')}]")
             entry_hint = "30分钟底分型 + MACD金叉"
             stop_hint = "近端结构位（1.5×ATR～档位上限夹取）"
-            tier = D.tier_of(float(p.get("atr_pct", 0.02)))
-            pos = D.position_by_tier(float(p.get("atr_pct", 0.02)))
+            # 核心池已由 three_step._complete_buy_plan 保证 atr_pct 可用；
+            # 这里仍做防御，避免历史调用方传入 None 时 float(None) 直接崩报告。
+            atr_for_tier = float(p.get("atr_pct") or 0.02)
+            tier = D.tier_of(atr_for_tier)
+            pos = D.position_by_tier(atr_for_tier)
             lines.append(f"- **入场策略：** 次日若出现**{entry_hint}**则入场；止损=clamp(近端结构位,1.5ATR,档位{tier['name']}上限{_fmt_pct(tier['stop_cap'])})；仓位≤{_fmt_pct(pos)}（单笔风险≤{_fmt_pct(D.risk_per_trade)}）")
             lines.append("")
 

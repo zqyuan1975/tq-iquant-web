@@ -18,6 +18,32 @@ from core.wyckoff import spring_signal, st_signal, sos_signal, effort_result, an
 from data.tdx_client import load_kline_cache, market_name_of, ensure_week_from_day
 
 
+#: 报告 R 倍数校验表要求的完整字段（与 reports/report_builder.py 同源）。
+#: 缺任一项即不得进核心池：报告侧「缺项不发布」与 ATR 不可用 fail-closed 都以此为准。
+_R_REQUIRED_FIELDS = (
+    "entry_price", "atr_pct", "stop_loss", "target1", "r1", "target2", "r2",
+)
+
+
+def _complete_buy_plan(rec: Dict[str, Any]) -> bool:
+    """核心池准入：必须有结构买点 + 完整可落表的 R 字段。
+
+    2026-12-19 修复：step1_chan_screen 会把所有有足够日线的标的放进初筛字典
+    （buy_type 可能为空），旧版仅按威科夫/均线打分就把这些「无买点」标的放进
+    核心池，导致 report_builder 对 atr_pct=None 调 float() 崩溃。此处统一收口，
+    宁缺毋滥；补充池也必须至少有结构买点。
+    """
+    if not rec.get("buy_type"):
+        return False
+    if any(rec.get(k) in (None, "") for k in _R_REQUIRED_FIELDS):
+        return False
+    try:
+        atr = float(rec.get("atr_pct"))
+    except (TypeError, ValueError):
+        return False
+    return atr > 0 and atr == atr  # NaN / 0 / 负数 = ATR 不可用
+
+
 # ============================================================
 # 第一步：缠论结构初筛
 # ============================================================
@@ -109,21 +135,60 @@ def step1_chan_screen(codes: List[str], min_bars: int = 60) -> Dict[str, Dict[st
 # 第二步：威科夫背景验证评分卡
 # ============================================================
 
+def _platform_config() -> Dict[str, Any]:
+    """定位并读取平台 config.yaml（源码 / 封装 / TQ_APP_ROOT 三种布局）。
+
+    2026-12-19 修复：原写死向上 5 层 dirname，只在源码仓库成立；封装版 vendored
+    位于 ``<安装根>/vendor/chan_v12/``，向上 5 层会越过安装根，导致 doc 档与
+    wyckoff_window 在报告链路读不到（主决策/回测却已生效）。这里按优先级找：
+    TQ_APP_ROOT → exe 同级 → 逐级向上，且只认含 ``chan`` 段的配置，避免误读
+    vendored 自己的纪律 config.yaml。
+    """
+    try:
+        import os
+        import sys
+        import yaml
+
+        candidates = []
+        app_root = os.environ.get("TQ_APP_ROOT")
+        if app_root:
+            candidates.append(os.path.join(app_root, "config.yaml"))
+        exe = str(getattr(sys, "executable", "") or "")
+        if exe and os.path.basename(exe).lower() not in ("python.exe", "pythonw.exe"):
+            candidates.append(os.path.join(os.path.dirname(os.path.abspath(exe)), "config.yaml"))
+        d = os.path.dirname(os.path.abspath(__file__))
+        for _ in range(6):
+            candidates.append(os.path.join(d, "config.yaml"))
+            parent = os.path.dirname(d)
+            if parent == d:
+                break
+            d = parent
+        seen = set()
+        for p in candidates:
+            if not p or p in seen or not os.path.isfile(p):
+                continue
+            seen.add(p)
+            try:
+                with open(p, encoding="utf-8") as f:
+                    raw = yaml.safe_load(f) or {}
+                if isinstance(raw, dict) and isinstance(raw.get("chan"), dict):
+                    return raw
+            except Exception:  # noqa: BLE001 - 换下一个候选
+                continue
+    except Exception:  # noqa: BLE001
+        pass
+    return {}
+
+
 def _wyckoff_window() -> int:
     """威科夫评分窗口（交易日）：读 config.chan.wyckoff_window，缺省 5。
 
     与主决策链路 ``core.chan.chan_review_service.wyckoff_window`` 同口径：
     窗口内任一交易日出现过该信号即计 1 分；传 1 回到严格「同 bar」口径。
-    vendored 子进程读的是仓库根 config.yaml（与 core 同一份），读不到一律回落 5。
+    配置定位走 ``_platform_config()``，源码/封装/TQ_APP_ROOT 三态同语义。
     """
     try:
-        import os
-        import yaml
-        p = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))), "config.yaml")
-        with open(p, encoding="utf-8") as f:
-            raw = yaml.safe_load(f) or {}
-        return max(1, int(((raw.get("chan") or {}).get("wyckoff_window", 5) or 5)))
+        return max(1, int(((_platform_config().get("chan") or {}).get("wyckoff_window", 5) or 5)))
     except Exception:  # noqa: BLE001
         return 5
 
@@ -131,18 +196,12 @@ def _wyckoff_window() -> int:
 def _three_step_gates() -> Dict[str, bool]:
     """三步法前置闸开关（2026-12-19）：doc 文档口径档关闭威科夫/均线闸。
 
-    读仓库根 config.yaml 的 ``chan.entry_profile``（与 core 同一份），仅 ``doc``
+    读平台 config.yaml 的 ``chan.entry_profile``（与 core 同一份），仅 ``doc``
     档返回 False/False，其余（strict/loose/缺失）一律 True = 历史行为逐字不变。
     与主决策 ``chan_entry_profile.switches()`` 同语义但 vendored 不反向依赖 core。
     """
     try:
-        import os
-        import yaml
-        p = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
-            os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))), "config.yaml")
-        with open(p, encoding="utf-8") as f:
-            raw = yaml.safe_load(f) or {}
-        profile = str(((raw.get("chan") or {}).get("entry_profile") or "strict")).strip().lower()
+        profile = str(((_platform_config().get("chan") or {}).get("entry_profile") or "strict")).strip().lower()
     except Exception:  # noqa: BLE001
         profile = "strict"
     off = profile == "doc"
@@ -256,11 +315,16 @@ def run_three_step(codes: List[str], name_map: Optional[Dict[str, str]] = None,
     ts_gates = _three_step_gates()
 
     # 综合：威科夫≥2分 + 均线≥5分 → 核心池
+    # 且必须有结构买点与完整 R 字段（2026-12-19 修复，避免无买点标的进核心池）
     passed = []
+    dropped_incomplete = 0
     for code in candidate_codes:
+        chan = chan_screen.get(code, {})
+        if not _complete_buy_plan(chan):
+            dropped_incomplete += 1
+            continue
         wy = wyckoff_scores.get(code, {"score": 0, "passed": False})
         ma = ma_scores.get(code, {"score": 0, "operable": False, "level": ""})
-        chan = chan_screen.get(code, {})
         wy_ok = bool(wy.get("passed")) or not ts_gates["wyckoff_gate"]
         ma_ok = bool(ma.get("operable")) or not ts_gates["ma_gate"]
         if wy_ok and ma_ok:
@@ -306,6 +370,8 @@ def run_three_step(codes: List[str], name_map: Optional[Dict[str, str]] = None,
             wy = wyckoff_scores.get(code, {"score": 0, "passed": False})
             ma = ma_scores.get(code, {"score": 0, "operable": False, "level": ""})
             chan = chan_screen.get(code, {})
+            if not chan.get("buy_type"):   # 补充池也必须有结构买点
+                continue
             wy_ok = bool(wy.get("passed")) or not ts_gates["wyckoff_gate"]
             ma_ok = bool(ma.get("operable")) or not ts_gates["ma_gate"]
             if wy_ok or ma_ok:
@@ -332,7 +398,8 @@ def run_three_step(codes: List[str], name_map: Optional[Dict[str, str]] = None,
         "core_pool": core_pool,
         "backup_pool": backup_pool,
         "three_step_gates": ts_gates,
-        "notes": [],
+        "notes": ([f"核心池准入过滤：{dropped_incomplete} 只无结构买点或 R 字段不全，未进核心池"]
+                  if dropped_incomplete else []),
     }
 
 
