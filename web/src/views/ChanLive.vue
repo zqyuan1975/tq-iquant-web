@@ -24,7 +24,7 @@ import {
   type ChanBlacklistStatus, type ChanBlacklistEntry,
   getChanMonitor, type ChanMonitorSnapshot,
   getChanUniverse, rebuildChanUniverse, type ChanUniverseStatus,
-  getChanEntryProfile, setChanEntryProfile, type ChanEntryProfile,
+  getChanEntryProfile, setChanEntryProfile, type ChanEntryProfile, type ChanEntryProfileMode,
 } from '../api/chan'
 
 // ---- 自动调度器（30 分钟根收盘） ----
@@ -79,17 +79,26 @@ async function loadEntryProfile() {
   try { entryProfile.value = await getChanEntryProfile() }
   catch { entryProfile.value = null }
 }
+const ENTRY_PROFILE_ORDER: ChanEntryProfileMode[] = ['strict', 'loose', 'doc']
+const ENTRY_PROFILE_LABEL: Record<ChanEntryProfileMode, string> = {
+  strict: '严格口径', loose: '宽松口径', doc: '文档口径',
+}
 async function toggleEntryProfile() {
   const cur = entryProfile.value
   if (!cur) return
-  const next: 'strict' | 'loose' = cur.entry_profile === 'strict' ? 'loose' : 'strict'
-  const label = next === 'loose' ? '宽松口径' : '严格口径'
+  const idx = ENTRY_PROFILE_ORDER.indexOf(cur.entry_profile as ChanEntryProfileMode)
+  const next = ENTRY_PROFILE_ORDER[(idx + 1) % ENTRY_PROFILE_ORDER.length]
+  const label = ENTRY_PROFILE_LABEL[next]
   const msg = next === 'loose'
     ? '切到宽松口径：关闭周线↑、成交额门槛、结构目标位+R、市场宽度、成长股禁买线、' +
       '同板块≤2 六道入场闸，并关闭时间止损与假突破减半（复现 11 月上线版出票行为）。\n' +
       '止损/仓位/熔断/三步法前置闸仍全部生效；在途单继续按建单时口径执行。\n确认切换？'
-    : '切回严格口径：六道入场闸全部恢复（文档口径），时间止损与假突破减半随之恢复。\n' +
-      '在途单继续按建单时口径执行。\n确认切换？'
+    : next === 'doc'
+      ? '切到文档口径：六道入场闸与时间止损/假突破减半全部恢复（同严格档），' +
+        '仅关闭威科夫≥2 与均线≥5 两道三步法前置闸——复现投资纪律 v1.0 文档的选股口径。\n' +
+        '妖股闸/止损/仓位/熔断仍全部生效；在途单继续按建单时口径执行。\n确认切换？'
+      : '切回严格口径：六道入场闸与威科夫/均线闸全部恢复（全闸），时间止损与假突破减半随之恢复。\n' +
+        '在途单继续按建单时口径执行。\n确认切换？'
   if (!window.confirm(msg)) return
   const operator = (window.prompt('操作人（审计留痕，2–40 字）') || '').trim()
   if (!operator) return
@@ -967,7 +976,7 @@ onBeforeUnmount(() => {
       <button class="btn btn-sm" data-test="chan-drill-open" title="流程演示 + 使用教程（不产生真实交易）"
         @click="openDrill">▷ 演练/教程</button>
       <span class="status-chip" data-test="chan-entry-profile"
-        :class="{ 'chan-warn-chip': entryProfile?.entry_profile === 'loose' }"
+        :class="{ 'chan-warn-chip': entryProfile && entryProfile.entry_profile !== 'strict' }"
         :title="profileTitle">
         口径 {{ entryProfile?.entry_profile_label || '—' }}
         <template v-if="entryProfile">

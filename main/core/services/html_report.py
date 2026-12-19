@@ -1348,15 +1348,17 @@ def _crisis_section(detail: dict, charts: List[Tuple[str, dict]]) -> str:
     if events:
         ev_rows = []
         for e in events:
+            # 与前端「缠论投研 → 深度回撤事件独立性」表保持同口径（6 列）：
+            # 期间最大回撤恒等于基准涨跌（区间按基准回撤切分，终点即谷底），
+            # 属重复列；天数前端也不展示。数据层 max_dd 字段保留（测试/审计在用）。
             ev_rows.append([
                 esc(e.get("start")), esc(e.get("end")),
                 pct_signed(e.get("benchmark_ret")), pct_signed(e.get("strategy_ret")),
                 pct_signed(e.get("excess")), esc(e.get("verdict")),
-                pct(e.get("max_dd")), f"{e.get('days', 0)}天",
             ])
         body.append("<h3>1.6 深度回撤事件独立性</h3>")
-        body.append(_table(["起点", "终点", "基准涨跌", "策略涨跌", "超额", "判定",
-                            "期间最大回撤", "天数"], ev_rows))
+        body.append(_table(["起点", "终点", "基准涨跌", "策略涨跌", "超额", "判定"],
+                           ev_rows))
 
     # 七、多宽基一致性
     multi = d.get("multi_bench") or []

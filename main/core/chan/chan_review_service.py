@@ -388,9 +388,18 @@ def three_step_gate(code: str, trade_date: str) -> Dict[str, Any]:
                   "detail": f"growth_line 判据计算失败：{exc}"}
     fails = []
     skipped = []
-    if wy < wy_min or ma < ma_min:
+    # 三步法前置闸（2026-12-19）：doc 档可关威科夫/均线两闸；strict/loose 恒开。
+    # 关闭的闸记入 gates_skipped 并在 tail 留痕，分数照常展示不丢。
+    wy_on = bool(sw.get("wyckoff_gate", True))
+    ma_on = bool(sw.get("ma_gate", True))
+    three_step_fail = (wy_on and wy < wy_min) or (ma_on and ma < ma_min)
+    if three_step_fail:
         fails.append(f"三步法：威科夫 {wy}/4（窗口 {w} 个交易日 {span}，须≥{wy_min}）、"
                      f"均线评分 {ma}（须≥{ma_min} 可操作）")
+    if not wy_on:
+        skipped.append("wyckoff_gate")
+    if not ma_on:
+        skipped.append("ma_gate")
     if not sw["weekly_trend"]:
         skipped.append("weekly_trend")
     elif not week_ok:
@@ -428,7 +437,9 @@ def three_step_gate(code: str, trade_date: str) -> Dict[str, Any]:
         "target_invalid_below": row.get("target_invalid_below"),
         "growth": growth,
         "error": None if ok else ("入场校验未通过：" + "；".join(fails)
-                                  + "——缠论定位置，威科夫定真假；宁可空仓等待"),
+                                  + ("——缠论定位置，威科夫定真假；宁可空仓等待"
+                                     if wy_on and ma_on else
+                                     "——文档口径档：威科夫/均线闸已关闭，按其余入场闸判定")),
     }
     _GATE_CACHE[key] = out
     return dict(out)

@@ -1506,7 +1506,10 @@ export async function getChanDrill(params: {
   return res.data.data
 }
 
-// ---------------- 入场口径档位（strict / loose，2026-12-02） ----------------
+// ---------------- 入场口径档位（strict / loose / doc，2026-12-02；doc 2026-12-19） ----------------
+// doc = 文档口径：六道入场闸与减半沿用 strict 全开，仅关闭威科夫≥2 / 均线≥5 两道三步法闸
+
+export type ChanEntryProfileMode = 'strict' | 'loose' | 'doc'
 
 export interface ChanEntryProfileGate {
   key: string
@@ -1534,11 +1537,12 @@ export interface ChanEntryProfileInFlight {
 }
 
 export interface ChanEntryProfile {
-  entry_profile: 'strict' | 'loose'
+  entry_profile: ChanEntryProfileMode
   entry_profile_label: string
   switches: Record<string, boolean>
   gates: ChanEntryProfileGate[]
   hold: ChanEntryProfileGate[]
+  three_step?: ChanEntryProfileGate[]
   modes?: Array<{ key: string; label: string; defaults: Record<string, boolean> }>
   cache_tag?: string
   note?: string
@@ -1551,7 +1555,7 @@ export async function getChanEntryProfile() {
 }
 
 export async function setChanEntryProfile(payload: {
-  entry_profile: 'strict' | 'loose'
+  entry_profile: ChanEntryProfileMode
   operator: string
   reason: string
 }) {

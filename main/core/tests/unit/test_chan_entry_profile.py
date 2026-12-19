@@ -1,12 +1,14 @@
-"""入场口径档位（strict / loose）测试（2026-12-02）。
+"""入场口径档位（strict / loose / doc）测试（2026-12-02 / doc 2026-12-19）。
 
 覆盖：
   1. 热读切换：不重启进程，改配置后下一次调用立即生效；
-  2. 两档默认值：strict 六闸全开 + 两个减半开；loose 全关；
+  2. 三档默认值：strict 六闸全开 + 两个减半开；loose 全关；
+     doc 六闸+减半全开，仅关威科夫/均线两道三步法闸；
   3. 独立开关覆盖：显式写 true/false 时不再跟随档位；
-  4. 快照留痕：命令单/回测写入档位与开关；
+  4. 快照留痕：命令单/回测写入档位与开关（含 three_step_gates）；
   5. 在途单不受影响：切档后旧快照仍按旧档位统计；
-  6. 五处同源自检：复盘 / 调度 / 建单 / 回测 / 推演都经同一出口。
+  6. 五处同源自检：复盘 / 调度 / 建单 / 回测 / 推演都经同一出口；
+  7. doc 档：three_step_gate 关闭威科夫/均线后放行；strict 逐字不变。
 """
 from __future__ import annotations
 
@@ -71,6 +73,26 @@ def test_defaults_per_profile(monkeypatch):
     loose = ep.switches()
     assert not any(loose[k] for k in ep.ENTRY_GATE_KEYS)
     assert not any(loose[k] for k in ep.HOLD_SWITCH_KEYS)
+
+
+def test_doc_profile_closes_only_three_step_gates(monkeypatch):
+    """doc 文档口径：六道入场闸+减半沿用 strict 全开，仅关威科夫/均线两闸。"""
+    from core import config as core_config
+    monkeypatch.setattr(core_config, "load_config",
+                        lambda *a, **k: _cfg("doc"))
+    sw = ep.switches()
+    assert all(sw[k] for k in ep.ENTRY_GATE_KEYS)       # 六道闸全开（同 strict）
+    assert all(sw[k] for k in ep.HOLD_SWITCH_KEYS)      # 减半全开（同 strict）
+    assert not any(sw[k] for k in ep.THREE_STEP_KEYS)   # 威科夫/均线闸关闭
+    assert ep.profile_label() == "文档口径"
+    snap = ep.snapshot()
+    assert snap["three_step_gates"] == {"wyckoff_gate": False, "ma_gate": False}
+    # 与 strict 的缓存标签必须不同（两闸开关进入位串）
+    monkeypatch.setattr(core_config, "load_config",
+                        lambda *a, **k: _cfg("strict"))
+    assert ep.cache_tag() != snap["cache_tag"]
+    strict_sw = ep.switches()
+    assert all(strict_sw[k] for k in ep.THREE_STEP_KEYS)  # strict 恒开，逐字不变
 
 
 def test_explicit_hold_override(monkeypatch):
@@ -200,6 +222,43 @@ def test_loose_passes_entry_gates(monkeypatch):
                                            "structure_target_r", "growth_line"}
     # 目标位与 R 仍然留痕（不因放行而丢数值）
     assert loose["r1"] == 0.9 and loose["target1"] == 10.0
+
+
+def test_doc_passes_wyckoff_ma_gates(monkeypatch):
+    """同一只票威科夫/均线均不达标：strict 被三步法闸拦下，doc 档放行。"""
+    from core import config as core_config
+    from core.chan import chan_review_service as review
+
+    # 威科夫 0 分、均线 0 分，但其余入场条件全满足（周线↑/成交额/目标位/growth 放行）
+    row = {"code": "601328", "ma_score": 0, "buy_action": "买入",
+           "buy_signal": "二买+LPS", "week_trend_up": True,
+           "week_trend_detail": "", "amount": 2e8,
+           "r1": 1.8, "r2": 2.8, "target1": 10.0, "target2": 10.5,
+           "target_source": "结构位:20日高", "target_invalid_below": None}
+    monkeypatch.setattr(review, "wyckoff_window_scores",
+                        lambda *a, **k: {"601328": {"score": 0, "detail": {},
+                                                    "window_actual": 5,
+                                                    "dates": ["2026-11-20"],
+                                                    "latest": row}})
+    monkeypatch.setattr(review, "_growth_index_close", lambda day: None)
+    review._GATE_CACHE.clear()
+
+    monkeypatch.setattr(core_config, "load_config",
+                        lambda *a, **k: _cfg("strict"))
+    strict = review.three_step_gate("601328", "2026-11-20")
+    assert strict["ok"] is False
+    assert "三步法" in (strict.get("error") or "")
+
+    review._GATE_CACHE.clear()
+    monkeypatch.setattr(core_config, "load_config",
+                        lambda *a, **k: _cfg("doc"))
+    doc = review.three_step_gate("601328", "2026-11-20")
+    assert doc["ok"] is True
+    assert doc["entry_profile"] == "doc"
+    assert "wyckoff_gate" in doc["gates_skipped"]
+    assert "ma_gate" in doc["gates_skipped"]
+    # 分数与阈值照常留痕，不因放行而丢失
+    assert doc["wyckoff_score"] == 0 and doc["ma_score"] == 0
 
 
 def test_five_paths_share_one_exit():

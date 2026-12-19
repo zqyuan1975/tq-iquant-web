@@ -30,7 +30,7 @@ import {
   type ChanBacktestRun, type ChanDataHealth,
   type ChanReviewDateStatus, type ChanReviewIntradayResponse, type ChanPoolsView,
   type ChanUniverseStatus, type ChanCaliberCompare,
-  type ChanEntryProfile, type ChanConfirmMode,
+  type ChanEntryProfile, type ChanEntryProfileMode, type ChanConfirmMode,
 } from '../api/chan'
 import { backfillLiveMinute } from '../api'
 import ChanPoolsCompare from '../components/ChanPoolsCompare.vue'
@@ -797,6 +797,10 @@ watch(selectedDate, () => {
 })
 
 // ---- 信号明细 ----
+// 评级排序按强弱档位（与筛选下拉一致）：强势→偏强→中性→偏弱→弱势；未知档位沉底
+const MA_LEVEL_RANK: Record<string, number> = {
+  强势: 1, 偏强: 2, 中性: 3, 偏弱: 4, 弱势: 5,
+}
 const signalRows = ref<ChanSignalRow[]>([])
 const signalCacheHit = ref(false)
 const signalsSlow = ref(false)
@@ -814,7 +818,8 @@ const { columns, filterSpecs, filterState, searchText, page, pageSize, totalPage
       { key: 'buy_signal', label: '缠论买点', sortable: true },
       { key: 'wyckoff_score', label: '威科夫', sortable: true, sortValue: r => r.wyckoff_score },
       { key: 'ma_score', label: '均线评分', sortable: true, sortValue: r => r.ma_score },
-      { key: 'ma_level', label: '评级' },
+      { key: 'ma_level', label: '评级', sortable: true,
+        sortValue: r => MA_LEVEL_RANK[r.ma_level ?? ''] ?? null },
       // 妖股判据展示列（2026-12-01）：数值来自 vendored 同一份 config 与同一段 df，
       // 只展示、不参与出池；日线缓存为不复权价，列头据此标注口径。
       { key: 'limit_up_count_20', label: '20日涨停次数(不复权)', sortable: true,
@@ -1586,9 +1591,14 @@ const entryProfileText = computed(() => {
   if (!p) return '读取中…'
   const sw = p.switches || {}
   const on = ENTRY_GATE_KEYS_UI.filter(k => sw[k]).length
-  return on === 0
+  const base = on === 0
     ? '六道入场闸全关（仅三步法前置闸 + 风控生效）'
     : `六道入场闸 ${on}/${ENTRY_GATE_KEYS_UI.length} 开`
+  if (p.entry_profile === 'doc') {
+    const threeOff = [sw['wyckoff_gate'], sw['ma_gate']].filter(v => v === false).length
+    return `${base}；文档档已关威科夫/均线 ${threeOff}/2 闸`
+  }
+  return base
 })
 
 async function loadProfiles() {
@@ -1623,15 +1633,23 @@ function askAudit(title: string): { operator: string; reason: string } | null {
   return { operator, reason }
 }
 
+const ENTRY_PROFILE_ORDER: ChanEntryProfileMode[] = ['strict', 'loose', 'doc']
+const ENTRY_PROFILE_DESC: Record<ChanEntryProfileMode, string> = {
+  strict: '严格口径（六道入场闸全开 + 威科夫/均线闸全开）',
+  loose: '宽松口径（关闭六道入场闸与两个减半；威科夫/均线闸仍开）',
+  doc: '文档口径（六道闸全开，仅关威科夫≥2 与均线≥5，复现投资纪律 v1.0 选股）',
+}
+
 async function switchEntryProfile() {
   const cur = entryProfile.value
   if (!cur || profileBusy.value) return
-  const next: 'strict' | 'loose' = cur.entry_profile === 'strict' ? 'loose' : 'strict'
-  const label = next === 'loose' ? '宽松口径（关闭六道入场闸）' : '严格口径（六道入场闸全开）'
+  const idx = ENTRY_PROFILE_ORDER.indexOf(cur.entry_profile as ChanEntryProfileMode)
+  const next = ENTRY_PROFILE_ORDER[(idx + 1) % ENTRY_PROFILE_ORDER.length]
+  const label = ENTRY_PROFILE_DESC[next]
   const audit = askAudit(
     `第一级「出池口径」切换到：${label}？\n\n`
     + '这是全局开关：实盘 14:30 建单轮次立即继承；已有命令单按建单时口径执行。\n'
-    + '三步法前置闸（妖股 / 威科夫≥2 / 均线≥5）与风控不受影响。')
+    + '妖股闸与风控（ATR 止损/仓位/熔断）三档都不放宽；doc 档仅关闭威科夫≥2 与均线≥5。')
   if (!audit) return
   profileBusy.value = true
   try {
@@ -1727,17 +1745,18 @@ void renderedMarkdown
         <div style="flex:1;min-width:0">
           <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
             <span class="status-chip" data-test="chan-entry-profile-chip">
-              <span class="status-dot" :class="entryProfile?.entry_profile === 'loose' ? 'offline' : 'online'" />
+              <span class="status-dot" :class="entryProfile && entryProfile.entry_profile !== 'strict' ? 'offline' : 'online'" />
               {{ entryProfile?.entry_profile_label || '读取中…' }}
             </span>
             <span style="font-size:12px;color:var(--ink-soft)">{{ entryProfileText }}</span>
             <button class="btn btn-sm" :disabled="profileBusy || !entryProfile" @click="switchEntryProfile">
-              切换到{{ entryProfile?.entry_profile === 'strict' ? '宽松' : '严格' }}
+              切换口径 → {{ ENTRY_PROFILE_DESC[ENTRY_PROFILE_ORDER[(ENTRY_PROFILE_ORDER.indexOf((entryProfile?.entry_profile || 'strict') as ChanEntryProfileMode) + 1) % 3]] }}
             </button>
           </div>
           <div style="margin-top:4px;font-size:12px;color:var(--ink-faint)">
+            三档循环：严格（全开）→ 宽松（关六道入场闸+减半）→ 文档（六道闸全开，仅关威科夫≥2/均线≥5，复现投资纪律 v1.0 选股）→ 严格。
             六道入场闸：周线↑ / 成交额 &gt;0.8 亿 / 结构目标位+R / 市场宽度 / 成长股禁买线 / 同板块≤2。
-            宽松档关闭这六道，复现「任一买点成立即出票」；三步法前置闸（妖股 / 威科夫≥2 / 均线≥5）与风控永不放宽。
+            妖股闸与风控（ATR 止损 / 四档仓位 / 三类熔断）三档都不放宽。
           </div>
         </div>
       </div>
@@ -2405,24 +2424,24 @@ void renderedMarkdown
         <table>
           <thead><tr>
             <th v-for="c in columns" :key="c.key" @click="toggleSort(c.key)"
-                :class="{ 't-right': ['close', 'volume', 'limit_up_count_20',
+                :class="{ 't-right': ['close', 'ma_score', 'volume', 'limit_up_count_20',
                   'amplitude_20_pct', 'chg_60_pct', 'ma20_bias_pct'].includes(c.key) }">{{ c.label }}</th>
             <th style="width:70px">结构图</th>
           </tr></thead>
           <tbody>
             <tr v-for="r in pagedRows" :key="r.code">
-              <td class="num">{{ r.code }}</td>
+              <td class="num t-left">{{ r.code }}</td>
               <td>{{ r.name }}</td>
-              <td class="num">{{ r.date }}</td>
-              <td class="num">{{ r.close }}</td>
+              <td class="num t-left">{{ r.date }}</td>
+              <td class="num t-right">{{ r.close }}</td>
               <td><span class="badge" :class="buyBadge(r)" :title="r.buy_reason || ''">{{ r.buy_signal || r.buy_action || '观望' }}</span></td>
               <td><span class="badge" :class="wyckoffBadge(r)" :title="wyckoffTip(r)">{{ r.wyckoff_score }}/4</span></td>
-              <td class="num">{{ r.ma_score ?? '—' }}</td>
+              <td class="num t-right">{{ r.ma_score ?? '—' }}</td>
               <td>{{ r.ma_level || '—' }}</td>
-              <td class="num">{{ r.limit_up_count_20 ?? '—' }}</td>
-              <td class="num">{{ fmtPct(r.amplitude_20_pct) }}</td>
-              <td class="num">{{ fmtPct(r.chg_60_pct) }}</td>
-              <td class="num">{{ fmtPct(r.ma20_bias_pct) }}</td>
+              <td class="num t-right">{{ r.limit_up_count_20 ?? '—' }}</td>
+              <td class="num t-right">{{ fmtPct(r.amplitude_20_pct) }}</td>
+              <td class="num t-right">{{ fmtPct(r.chg_60_pct) }}</td>
+              <td class="num t-right">{{ fmtPct(r.ma20_bias_pct) }}</td>
               <td>
                 <span v-if="r.demon_flags?.length" class="badge badge-red"
                       :title="`命中妖股判据：${r.demon_flags.join('；')}（不复权口径）`">
@@ -2430,7 +2449,7 @@ void renderedMarkdown
                 </span>
                 <span v-else class="form-hint">—</span>
               </td>
-              <td class="num">{{ fmtVolume(r.volume) }}</td>
+              <td class="num t-right">{{ fmtVolume(r.volume) }}</td>
               <td><button class="btn btn-sm" @click="openChart(r.code)">图</button></td>
             </tr>
             <tr v-if="!pagedRows.length"><td colspan="15" class="empty-state">该日无信号</td></tr>

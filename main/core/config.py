@@ -740,6 +740,15 @@ def _defaults() -> dict:
             "formula_align": {
                 "mode": "diagnose",
             },
+            # B6 采纳验收（absolute 口径）门槛（2026-12-19）：
+            # annual_return_min=年化收益门槛（默认 0.08）；
+            # max_drawdown_multiple=回撤门槛相对年化门槛的倍数（默认 1.5）；
+            # 回撤门槛 = annual_return_min × 倍数 = 0.12。年化调大→回撤等比放大，
+            # 年化调小→回撤等比缩小。卡玛≥1.0、夏普≥1.0 硬编码不联动。
+            "acceptance": {
+                "annual_return_min": 0.08,
+                "max_drawdown_multiple": 1.5,
+            },
         },
         # 公司行为检测（只写诊断/日志，不参与交易或记账判定）。
         # 默认值与 core/services/corporate_action_audit.py::DEFAULT_CONFIG 一致。
@@ -812,11 +821,13 @@ def _defaults() -> dict:
                 "wyckoff_min_score": 2,
                 "ma_min_score": 5,
             },
-            # 入场口径档位（2026-12-02）：strict（默认，文档口径全闸生效）|
-            # loose（关闭六道入场闸，复现 11 月上线版出票行为）。与
+            # 入场口径档位：strict（默认，全闸生效）|
+            # loose（关闭六道入场闸，复现 11 月上线版出票行为）|
+            # doc（文档口径 2026-12-19：六道闸+减半沿用 strict，仅关闭威科夫≥2 与
+            #      均线≥5 两道三步法前置闸，复现投资纪律 v1.0 文档选股口径）。与
             # caliber_mode（候选链路口径）互不相干；热读，切档不重启生效。
-            # 两档都保留 ATR 止损夹取/四档仓位/单笔风险/组合约束/三类熔断/
-            # 三步法前置闸/ATR 不可用 fail-closed。
+            # 三档都保留 ATR 止损夹取/四档仓位/单笔风险/组合约束/三类熔断/
+            # 妖股闸/ATR 不可用 fail-closed（doc 只关威科夫与均线两闸）。
             "entry_profile": "strict",
             # 持仓期两个独立减半开关：None = 跟随档位默认（strict true / loose false），
             # true/false = 显式覆盖。每次判定热读，页面显示生效值。

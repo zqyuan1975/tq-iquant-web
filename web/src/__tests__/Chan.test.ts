@@ -390,7 +390,7 @@ import ChanApprovalPanel from '../views/ChanApprovalPanel.vue'
 import ChanDrill from '../views/ChanDrill.vue'
 import { getChanReview, getChanDrill, getChanAccountHoldings, setChanPositionScope,
   submitChanReviewCaliber, getChanReviewCaliberJob, getChanChain,
-  getChanReviewIntraday } from '../api/chan'
+  getChanReviewIntraday, getChanSignals } from '../api/chan'
 import { backfillLiveMinute } from '../api'
 
 describe('ChanReview.vue — 缠论投研页', () => {
@@ -659,6 +659,31 @@ describe('ChanReview.vue — 缠论投研页', () => {
     // 命中的判据必须以醒目徽章呈现（不是普通文本）
     const hitBadges = w.findAll('.badge-red').filter(b => b.text().includes('20日3次涨停'))
     expect(hitBadges.length).toBe(1)
+  })
+
+  it('信号明细：评级列可按强弱档位排序', async () => {
+    vi.mocked(getChanSignals).mockResolvedValueOnce({
+      date: '2026-11-25',
+      rows: [
+        { code: '000001', name: '弱势票', date: '2026-11-25', ma_level: '弱势', ma_score: 1, volume: 1 },
+        { code: '000002', name: '强势票', date: '2026-11-25', ma_level: '强势', ma_score: 9, volume: 2 },
+        { code: '000003', name: '中性票', date: '2026-11-25', ma_level: '中性', ma_score: 5, volume: 3 },
+        { code: '000004', name: '偏弱票', date: '2026-11-25', ma_level: '偏弱', ma_score: 3, volume: 4 },
+      ],
+    } as never)
+    const w = mount(ChanReview)
+    await flushPromises()
+    await w.findAll('.tabs .btn')[1].trigger('click')
+    await flushPromises()
+    const th = w.findAll('thead th').find(h => h.text() === '评级')!
+    expect(th.exists()).toBe(true)
+    const codes = () => w.findAll('tbody tr').map(tr => tr.find('td').text())
+    // 首次点击按档位升序：强势 → 偏强 → 中性 → 偏弱 → 弱势（不是中文字符序）
+    await th.trigger('click')
+    expect(codes()).toEqual(['000002', '000003', '000004', '000001'])
+    // 再点降序
+    await th.trigger('click')
+    expect(codes()).toEqual(['000001', '000004', '000003', '000002'])
   })
 
   it('切到策略回测 Tab 显示冻结版本与同步状态', async () => {

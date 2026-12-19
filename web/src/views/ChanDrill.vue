@@ -162,10 +162,13 @@ const gateCompare = computed(() => {
   if (!p) return []
   const strict = p.modes?.find(m => m.key === 'strict')?.defaults || {}
   const loose = p.modes?.find(m => m.key === 'loose')?.defaults || {}
-  return p.gates.map(g => ({
+  const doc = p.modes?.find(m => m.key === 'doc')?.defaults || {}
+  const rows = [...p.gates, ...(p.three_step || [])]
+  return rows.map(g => ({
     label: g.label,
-    strict: strict[g.key] !== false,
+    strict: strict[g.key] === true,
     loose: loose[g.key] === true,
+    doc: doc[g.key] === true,
   }))
 })
 const judge = computed<ChanDrillJudgment | null>(() =>
@@ -320,10 +323,11 @@ async function runAuto() {
             <!-- 口径档位：放在最前面——它是理解其它步骤的前提 -->
             <div class="drill-section-head">
               <div>
-                <h3>先看口径：严格 / 宽松两档</h3>
+                <h3>先看口径：严格 / 宽松 / 文档三档</h3>
                 <p>
                   同一套判据，区别只在「哪些条件参与筛选」。当前生效：
                   <b>{{ profile?.entry_profile_label || '—' }}</b>。
+                  文档口径（doc）六道入场闸全开，仅关闭威科夫≥2 与均线≥5，复现投资纪律 v1.0 选股。
                   切换只影响新信号；已在途的草稿 / 已批准单仍按建单时口径执行。
                 </p>
               </div>
@@ -335,18 +339,20 @@ async function runAuto() {
             <div v-if="profile" class="table-wrap">
               <table>
                 <thead>
-                  <tr><th>筛选条件</th><th>严格口径</th><th>宽松口径</th></tr>
+                  <tr><th>筛选条件</th><th>严格口径</th><th>宽松口径</th><th>文档口径</th></tr>
                 </thead>
                 <tbody>
                   <tr v-for="g in gateCompare" :key="g.label">
                     <td>{{ g.label }}</td>
                     <td>{{ g.strict ? '参与（不满足不买）' : '不参与' }}</td>
                     <td>{{ g.loose ? '参与（不满足不买）' : '不参与' }}</td>
+                    <td>{{ g.doc ? '参与（不满足不买）' : '不参与' }}</td>
                   </tr>
                   <tr>
                     <td>时间止损 / 假突破减半</td>
                     <td>开启</td>
                     <td>关闭（可在配置里单独打开）</td>
+                    <td>开启</td>
                   </tr>
                 </tbody>
               </table>

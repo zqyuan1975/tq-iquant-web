@@ -109,27 +109,83 @@ def step1_chan_screen(codes: List[str], min_bars: int = 60) -> Dict[str, Dict[st
 # 第二步：威科夫背景验证评分卡
 # ============================================================
 
-def step2_wyckoff_scorecard(codes: List[str], min_bars: int = 30) -> Dict[str, Dict[str, Any]]:
+def _wyckoff_window() -> int:
+    """威科夫评分窗口（交易日）：读 config.chan.wyckoff_window，缺省 5。
+
+    与主决策链路 ``core.chan.chan_review_service.wyckoff_window`` 同口径：
+    窗口内任一交易日出现过该信号即计 1 分；传 1 回到严格「同 bar」口径。
+    vendored 子进程读的是仓库根 config.yaml（与 core 同一份），读不到一律回落 5。
+    """
+    try:
+        import os
+        import yaml
+        p = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))), "config.yaml")
+        with open(p, encoding="utf-8") as f:
+            raw = yaml.safe_load(f) or {}
+        return max(1, int(((raw.get("chan") or {}).get("wyckoff_window", 5) or 5)))
+    except Exception:  # noqa: BLE001
+        return 5
+
+
+def _three_step_gates() -> Dict[str, bool]:
+    """三步法前置闸开关（2026-12-19）：doc 文档口径档关闭威科夫/均线闸。
+
+    读仓库根 config.yaml 的 ``chan.entry_profile``（与 core 同一份），仅 ``doc``
+    档返回 False/False，其余（strict/loose/缺失）一律 True = 历史行为逐字不变。
+    与主决策 ``chan_entry_profile.switches()`` 同语义但 vendored 不反向依赖 core。
+    """
+    try:
+        import os
+        import yaml
+        p = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__)))))), "config.yaml")
+        with open(p, encoding="utf-8") as f:
+            raw = yaml.safe_load(f) or {}
+        profile = str(((raw.get("chan") or {}).get("entry_profile") or "strict")).strip().lower()
+    except Exception:  # noqa: BLE001
+        profile = "strict"
+    off = profile == "doc"
+    return {"wyckoff_gate": not off, "ma_gate": not off}
+
+
+def step2_wyckoff_scorecard(codes: List[str], min_bars: int = 30,
+                            window: Optional[int] = None) -> Dict[str, Dict[str, Any]]:
     """
     第二步：威科夫评分卡。
     四项信号各计1分（≥2分通过）：
       ① Spring（假跌破收回）  ② 二次测试缩量(ST)  ③ 努力无结果  ④ SOS（放量上攻）
-    返回 {code: {spring, st, effort, sos, score, passed}}
+
+    2026-12-19 口径对齐：与主决策链路 ``wyckoff_window_scores`` 一致，在
+    ``window`` 个交易日窗口内对四项信号做**并集**（任一日出现即计 1 分），
+    不再只看最新一根 K 线。此前单日口径与 5 日窗口主判据不一致，导致报告
+    几乎恒为空仓；窗口=1 时行为与旧版逐字相同。
+
+    返回 {code: {spring, st, effort, sos, score, passed, window, window_actual}}
     """
+    w = max(1, int(window or _wyckoff_window()))
     result = {}
     for code in codes:
         code = str(code).zfill(6)
         df = load_kline_cache(code, "day")
         if df is None or len(df) < min_bars:
             continue
-        sp = spring_signal(df).get("detected", False)
-        st = st_signal(df).get("detected", False)
-        er = effort_result(df).get("accumulate", False)  # 缩量不跌→吸筹
-        sos = sos_signal(df).get("detected", False)
+        # 窗口内逐日判定：对第 i 根用 df.iloc[:i+1]，四项信号做并集。
+        # 数据已被 set_asof_date 截断到回放截止日，窗口即从末根往前取 w 根。
+        n = len(df)
+        start = max(0, n - w)
+        sp = st = er = sos = False
+        for i in range(start, n):
+            sub = df.iloc[:i + 1]
+            sp = sp or bool(spring_signal(sub).get("detected", False))
+            st = st or bool(st_signal(sub).get("detected", False))
+            er = er or bool(effort_result(sub).get("accumulate", False))
+            sos = sos or bool(sos_signal(sub).get("detected", False))
         score = sum([sp, st, er, sos])
         result[code] = {
             "spring": sp, "st": st, "effort": er, "sos": sos,
             "score": score, "passed": score >= 2,
+            "window": w, "window_actual": n - start,
         }
     return result
 
@@ -196,13 +252,18 @@ def run_three_step(codes: List[str], name_map: Optional[Dict[str, str]] = None,
     # ③ 均线评分
     ma_scores = step3_ma_score(candidate_codes)
 
+    # 三步法前置闸开关（doc 档关闭威科夫/均线）；分数照常算、照常展示，只放开拦截
+    ts_gates = _three_step_gates()
+
     # 综合：威科夫≥2分 + 均线≥5分 → 核心池
     passed = []
     for code in candidate_codes:
         wy = wyckoff_scores.get(code, {"score": 0, "passed": False})
         ma = ma_scores.get(code, {"score": 0, "operable": False, "level": ""})
         chan = chan_screen.get(code, {})
-        if wy.get("passed") and ma.get("operable"):
+        wy_ok = bool(wy.get("passed")) or not ts_gates["wyckoff_gate"]
+        ma_ok = bool(ma.get("operable")) or not ts_gates["ma_gate"]
+        if wy_ok and ma_ok:
             passed.append({
                 "code": code,
                 "name": name_map.get(code, code),
@@ -245,7 +306,9 @@ def run_three_step(codes: List[str], name_map: Optional[Dict[str, str]] = None,
             wy = wyckoff_scores.get(code, {"score": 0, "passed": False})
             ma = ma_scores.get(code, {"score": 0, "operable": False, "level": ""})
             chan = chan_screen.get(code, {})
-            if wy.get("passed") or ma.get("operable"):
+            wy_ok = bool(wy.get("passed")) or not ts_gates["wyckoff_gate"]
+            ma_ok = bool(ma.get("operable")) or not ts_gates["ma_gate"]
+            if wy_ok or ma_ok:
                 half_passed.append({
                     "code": code, "name": name_map.get(code, code),
                     "market": market_name_of(code),
@@ -268,6 +331,7 @@ def run_three_step(codes: List[str], name_map: Optional[Dict[str, str]] = None,
         "step3": ma_scores,
         "core_pool": core_pool,
         "backup_pool": backup_pool,
+        "three_step_gates": ts_gates,
         "notes": [],
     }
 

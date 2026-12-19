@@ -1,12 +1,16 @@
-"""缠论入场口径档位（``strict`` / ``loose``）的唯一出口（2026-12-02）。
+"""缠论入场口径档位（``strict`` / ``loose`` / ``doc``）的唯一出口（2026-12-02）。
 
-两档不是「不同算法」，而是同一套判据里**哪些闸参与拦截**：
+三档不是「不同算法」，而是同一套判据里**哪些闸参与拦截**：
   - ``strict``（默认）：文档口径全闸生效，现状不变；
   - ``loose``：关闭六道入场闸（周线↑ / 成交额 / 结构目标位+R / 市场宽度 /
-    成长股禁买线 / 同板块≤2），复现 11 月上线版「任一买点成立即买入」的出票行为。
+    成长股禁买线 / 同板块≤2），复现 11 月上线版「任一买点成立即买入」的出票行为；
+  - ``doc``（文档口径，2026-12-19）：六道入场闸与两个减半开关沿用 ``strict`` 全开，
+    **仅关闭三步法前置闸里的威科夫≥2 与均线≥5**——对应投资纪律 v1.0 文档
+    （全文无「威科夫 / 评分 / 三步法」），用于对比「按文档选股」的出票差异。
 
-**两档都不放宽**：ATR 止损夹取、四档仓位、单笔风险、组合级约束、三类熔断、
-三步法前置闸（妖股 / 威科夫≥2 / 均线≥5）、ATR 不可用 fail-closed。
+**strict / loose 都不放宽三步法前置闸**（妖股 / 威科夫≥2 / 均线≥5）；``doc`` 档
+是唯一关闭威科夫与均线闸的档位，妖股闸与 ATR 不可用 fail-closed 仍照旧生效。
+所有档位的 ATR 止损夹取、四档仓位、单笔风险、组合级约束、三类熔断均不放宽。
 
 与 ``chan.caliber_mode``（market_first / legacy，候选链路口径）互不相干。
 
@@ -19,7 +23,7 @@ from __future__ import annotations
 import json
 from typing import Any, Dict, List, Optional
 
-MODES = ("strict", "loose")
+MODES = ("strict", "loose", "doc")
 DEFAULT_PROFILE = "strict"
 
 #: 六道可关闭的入场闸（挡「买入」信号）
@@ -28,6 +32,10 @@ ENTRY_GATE_KEYS = ("weekly_trend", "amount_min", "structure_target_r",
 
 #: 两个持仓期独立开关（减半类动作，不涉及止损/止盈本身）
 HOLD_SWITCH_KEYS = ("time_stop", "fake_breakdown_reduce")
+
+#: 两个三步法前置闸（威科夫≥2 / 均线≥5）。仅 doc 档关闭；strict/loose 恒开。
+#: 妖股闸不属于档位开关，任何档位都生效。
+THREE_STEP_KEYS = ("wyckoff_gate", "ma_gate")
 
 #: 页面对照表用的业务化名称（不出现函数名/配置键）
 GATE_LABELS: Dict[str, str] = {
@@ -39,14 +47,23 @@ GATE_LABELS: Dict[str, str] = {
     "same_sector": "同板块 ≤ 2 只",
     "time_stop": "时间止损（到期未走强减半）",
     "fake_breakdown_reduce": "假突破减半",
+    "wyckoff_gate": "威科夫评分≥2（三步法前置闸）",
+    "ma_gate": "均线评分可操作≥5（三步法前置闸）",
 }
 
-#: 两档的默认开关（strict 全开；loose 关闭六道入场闸与两个减半开关）
+#: 三档的默认开关：
+#:   strict 全开；loose 关闭六道入场闸与两个减半开关；
+#:   doc（文档口径）六道闸+减半沿用 strict 全开，仅关威科夫/均线两闸。
 _DEFAULTS: Dict[str, Dict[str, bool]] = {
     "strict": {**{k: True for k in ENTRY_GATE_KEYS},
-               **{k: True for k in HOLD_SWITCH_KEYS}},
+               **{k: True for k in HOLD_SWITCH_KEYS},
+               **{k: True for k in THREE_STEP_KEYS}},
     "loose": {**{k: False for k in ENTRY_GATE_KEYS},
-              **{k: False for k in HOLD_SWITCH_KEYS}},
+              **{k: False for k in HOLD_SWITCH_KEYS},
+              **{k: True for k in THREE_STEP_KEYS}},
+    "doc": {**{k: True for k in ENTRY_GATE_KEYS},
+            **{k: True for k in HOLD_SWITCH_KEYS},
+            **{k: False for k in THREE_STEP_KEYS}},
 }
 
 #: 独立开关在配置里的键名（``chan.holdings.<key>``）；缺省/None = 跟随档位默认
@@ -55,10 +72,12 @@ _HOLD_CONFIG_KEY = {
     "fake_breakdown_reduce": "fake_breakdown_reduce_enabled",
 }
 
-PROFILE_LABELS = {"strict": "严格口径", "loose": "宽松口径"}
-HOLDING_NOTE = ("宽松档只关闭「入场筛选」与两个「减半提醒」；ATR 止损夹取、四档仓位、"
-                "单笔风险 0.6%、组合级约束、连亏/周止损/月回撤熔断、三步法前置闸"
-                "（妖股 / 威科夫≥2 / 均线≥5）与 ATR 不可用 fail-closed 全部照旧生效。")
+PROFILE_LABELS = {"strict": "严格口径", "loose": "宽松口径", "doc": "文档口径"}
+HOLDING_NOTE = ("宽松档只关闭「入场筛选」与两个「减半提醒」；文档档（doc）则六道入场闸"
+                "与两个减半提醒全部保留，仅关闭威科夫≥2 与均线≥5 两道三步法前置闸，"
+                "用于复现投资纪律 v1.0 文档的选股口径。三档的 ATR 止损夹取、四档仓位、"
+                "单笔风险 0.6%、组合级约束、连亏/周止损/月回撤熔断、妖股闸与 ATR 不可用 "
+                "fail-closed 全部照旧生效。")
 
 
 def _chan_cfg() -> Dict[str, Any]:
@@ -109,10 +128,15 @@ def engine_gates(profile_value: Optional[str] = None) -> Dict[str, bool]:
 
 
 def cache_tag(profile_value: Optional[str] = None) -> str:
-    """缓存键标签：切档/改开关后不得命中旧结论。"""
+    """缓存键标签：切档/改开关后不得命中旧结论。
+
+    位串含六道入场闸 + 两个减半开关 + 两个三步法闸：doc 档关闭威科夫/均线时
+    必须命中新结论，不能复用 strict 档缓存。
+    """
     p = profile_value if profile_value in MODES else profile()
     sw = switches(p)
-    bits = "".join("1" if sw[k] else "0" for k in ENTRY_GATE_KEYS + HOLD_SWITCH_KEYS)
+    bits = "".join("1" if sw[k] else "0"
+                   for k in ENTRY_GATE_KEYS + HOLD_SWITCH_KEYS + THREE_STEP_KEYS)
     return f"{p}:{bits}"
 
 
@@ -126,13 +150,14 @@ def snapshot() -> Dict[str, Any]:
         "entry_profile_label": PROFILE_LABELS[p],
         "entry_gates": {k: sw[k] for k in ENTRY_GATE_KEYS},
         "hold_switches": {k: sw[k] for k in HOLD_SWITCH_KEYS},
+        "three_step_gates": {k: sw[k] for k in THREE_STEP_KEYS},
         "hold_defaults_follow_profile": _explicit_hold(cfg) == {},
         "cache_tag": cache_tag(p),
     }
 
 
 def describe() -> Dict[str, Any]:
-    """页面/接口展示用（含两档对照与当前生效值）。"""
+    """页面/接口展示用（含三档对照与当前生效值）。"""
     p = profile()
     sw = switches(p)
     cfg = _chan_cfg()
@@ -147,6 +172,8 @@ def describe() -> Dict[str, Any]:
                   for k in ENTRY_GATE_KEYS],
         "hold": [{"key": k, "label": GATE_LABELS[k], "enabled": sw[k],
                   "explicit": k in explicit} for k in HOLD_SWITCH_KEYS],
+        "three_step": [{"key": k, "label": GATE_LABELS[k], "enabled": sw[k]}
+                       for k in THREE_STEP_KEYS],
         "cache_tag": cache_tag(p),
         "note": HOLDING_NOTE,
     }
@@ -185,7 +212,8 @@ def _write_profile_config(value: str) -> bool:
             break
     else:
         lines[chan_at + 1:chan_at + 1] = [
-            "  # 入场口径档位：strict（默认，文档口径全闸）| loose（复现 11 月上线版出票）\n",
+            "  # 入场口径档位：strict（默认，全闸）| loose（关闭六道入场闸与减半）"
+            "| doc（文档口径：仅关威科夫/均线闸）\n",
             new_line,
         ]
     try:

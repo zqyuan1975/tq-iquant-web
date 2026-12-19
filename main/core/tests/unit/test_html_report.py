@@ -197,6 +197,30 @@ def test_annual_crisis_alpha_without_down_weeks_shows_no_sample():
     assert option["series"][0]["data"][0]["value"] is None
 
 
+def test_deep_dd_events_table_matches_frontend_six_columns():
+    """1.6 深度回撤事件表与前端同口径（6 列）：删冗余的「期间最大回撤」「天数」。
+
+    期间最大回撤恒等于基准涨跌（区间按基准回撤切分、终点即谷底），属重复列；
+    删展示列不影响数据层 max_dd 字段（crisis_alpha 测试/审计仍在用）。
+    """
+    detail = _detail()
+    detail["crisis_alpha"]["data"]["deep_dd_events"] = [{
+        "start": "2025-10-09", "end": "2025-11-21",
+        "benchmark_ret": -0.0759, "strategy_ret": 0.0237,
+        "excess": 0.0996, "verdict": "逆势对冲",
+        "max_dd": -0.0759, "days": 43,
+    }]
+    html = build_html_report(detail)
+    assert "1.6 深度回撤事件独立性" in html
+    assert "期间最大回撤" not in html
+    assert "43天" not in html
+    # 保留的 6 列表头齐全，且事件行数据仍渲染
+    for h in ("起点", "终点", "基准涨跌", "策略涨跌", "超额", "判定"):
+        assert f"<th>{h}</th>" in html
+    assert "逆势对冲" in html
+    assert "2025-10-09" in html
+
+
 def test_report_contains_all_modules_and_gate_states():
     html = build_html_report(_detail())
     # 老记录门禁与稳健性不足原样呈现

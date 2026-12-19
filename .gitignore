@@ -17,6 +17,10 @@ packaging/icon/preview_*.png
 node_modules/
 web/dist/
 web/dist_new/
+web/dist_doc/
+web/dist_new2/
+# 路演 PPT / 文档交付产物（非源码，不入库，避免 git_dirty 恒为 true）
+output/
 # 前端构建调试备份（dist_new2~N / dist_old2~N / dist_old_backup / dist.bak*），不入库，避免 git_dirty 恒为 true
 web/dist_new*/
 web/dist_old*/

@@ -537,6 +537,10 @@ def _engine_config(confirm_mode: Optional[str] = None) -> Dict[str, Any]:
     }
     out["time_stop_enabled"] = sw["time_stop"]
     out["fake_breakdown_reduce_enabled"] = sw["fake_breakdown_reduce"]
+    # 三步法前置闸（2026-12-19 doc 档）：威科夫/均线闸可关，缺省 true = 历史行为。
+    # 与实盘 three_step_gate 同源，保证「文档口径」回测与实盘同参。
+    out["wyckoff_gate"] = sw["wyckoff_gate"]
+    out["ma_gate"] = sw["ma_gate"]
     return out
 
 

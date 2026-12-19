@@ -149,6 +149,10 @@ tbody td{padding:8px 14px;border-bottom:1px solid var(--line)}
 .num{font-family:var(--font-mono);font-variant-numeric:tabular-nums}
 /* 数值列 td 已右对齐时，表头加此类同步右对齐，文字与数值落同一条列线 */
 thead th.t-right{text-align:right}
+/* 数值单元格与表头共用 t-right/t-left，保证「表头—数据」落在同一条列线。
+   只对显式标注的单元格生效，不影响其它表格。 */
+tbody td.t-right{text-align:right}
+tbody td.t-left{text-align:left}
 tbody tr:hover td{background:var(--hover-bg)}
 tbody tr:last-child td{border-bottom:none}
 .badge{display:inline-flex;padding:2px 9px;border-radius:99px;font-size:11px;font-weight:500;letter-spacing:.05em;font-variant-numeric:tabular-nums;border:1px solid var(--line);white-space:nowrap}

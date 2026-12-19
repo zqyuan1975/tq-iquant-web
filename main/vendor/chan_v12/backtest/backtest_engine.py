@@ -631,6 +631,9 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
     max_positions = int(cfg.get("max_positions") or _portfolio_max_positions())
     wyckoff_min = int(cfg.get("wyckoff_min", 2))
     ma_min = int(cfg.get("ma_min", 5))
+    # 三步法前置闸开关（doc 档关闭威科夫/均线；缺省 true = 历史行为逐字不变）
+    wyckoff_gate_on = bool(cfg.get("wyckoff_gate", True))
+    ma_gate_on = bool(cfg.get("ma_gate", True))
     use_risk_filter = bool(cfg.get("risk_filter", True))
     min_bars = int(cfg.get("min_bars", 80))
     min_tail = int(cfg.get("min_tail_bars", 5))
@@ -1151,7 +1154,7 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
                 if use_risk_filter and (gc["demon"] or {}).get(i, False):
                     gates["demon"] += 1
                     continue
-                if _wyckoff_score_at(gc, i, wyckoff_window) < wyckoff_min:
+                if wyckoff_gate_on and _wyckoff_score_at(gc, i, wyckoff_window) < wyckoff_min:
                     gates["wyckoff"] += 1
                     continue
                 # 判据窗口：最近 analysis_window 根（预热历史长时控成本）；
@@ -1159,7 +1162,7 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
                 win = int(cfg.get("analysis_window") or 0)
                 prefix = dfc.iloc[max(0, i - win + 1): i + 1] if win > 0 else dfc.iloc[: i + 1]
                 ma_score, _ = _ma_score_of(prefix)
-                if ma_score < ma_min:
+                if ma_gate_on and ma_score < ma_min:
                     gates["ma"] += 1
                     continue
                 buy = analyze_buy_signals(
@@ -1391,6 +1394,8 @@ def run_portfolio_backtest(dfs: Dict[str, pd.DataFrame],
                             "same_sector": _gate_on("sector")},
             "hold_switches": {"time_stop": time_stop_on,
                               "fake_breakdown_reduce": fake_breakout_on},
+            "three_step_gates": {"wyckoff_gate": wyckoff_gate_on,
+                                 "ma_gate": ma_gate_on},
             "fill": {"window": win, "confirm_label": confirm_label,
                      "confirm_mode": confirm_mode,
                      "slippage_bps": float(cost_cfg.get("slippage_bps", 0.0)),

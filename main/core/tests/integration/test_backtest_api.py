@@ -1164,7 +1164,7 @@ def test_acceptance_default_absolute_and_profile_override(client, monkeypatch):
     acc = data["acceptance"]
     assert acc["profile"] == "absolute"
     assert {chk["metric"] for chk in acc["checks"]} == {
-        "annual_return", "max_drawdown", "calmar_ratio"}
+        "annual_return", "max_drawdown", "calmar_ratio", "sharpe_ratio"}
 
     # ?profile=relative：acceptance 切换，record 序列化与落库值不变
     data2 = c.get(f"/api/backtest/records/{record_id}?profile=relative").json()["data"]
