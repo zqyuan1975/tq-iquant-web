@@ -17,6 +17,7 @@ import logging
 import os
 import shutil
 import sqlite3
+import sys
 import tempfile
 from datetime import datetime
 from pathlib import Path
@@ -181,6 +182,32 @@ def seed_import_suppressed(db_path: Path) -> bool:
     return (Path(db_path).parent.parent / SUPPRESS_FILE).is_file()
 
 
+def _manifest_candidates(db_path: Path) -> list[Path]:
+    """install-manifest.json 候选路径：数据根 + 安装根（TQ_APP_ROOT / exe 同级）。
+
+    安装器把清单写在安装根；数据根在「不可写回落 LOCALAPPDATA」场景下与安装根
+    不同，仅按 db_path.parent.parent 推算会漏读（2026-12-21 残留 C）。
+    """
+    out: list[Path] = []
+
+    def add(path: Path) -> None:
+        if path not in out:
+            out.append(path)
+
+    add(Path(db_path).parent.parent / "install-manifest.json")
+    env_root = os.environ.get("TQ_APP_ROOT")
+    if env_root:
+        add(Path(env_root) / "install-manifest.json")
+    try:
+        exe = Path(sys.executable).resolve()
+        # 源码模式的解释器不是安装根；打包版 exe（tq-iquant.exe）同级才是。
+        if not exe.name.lower().startswith("python"):
+            add(exe.parent / "install-manifest.json")
+    except OSError:
+        pass
+    return out
+
+
 def data_group_checked(db_path: Path, group_id: str) -> bool:
     """安装时是否勾选了某数据组（读 install-manifest.json 的 groups[].checked）。
 
@@ -188,14 +215,14 @@ def data_group_checked(db_path: Path, group_id: str) -> bool:
     随包预置的 8 条策略/回测灌回刚被清空的库（2026-12-21 P2）。无清单（源码
     模式/老安装）或缺该组条目时返回 True——不阻断、保持向后兼容。
     """
-    manifest = Path(db_path).parent.parent / "install-manifest.json"
-    try:
-        data = json.loads(manifest.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return True
-    for g in data.get("groups") or []:
-        if isinstance(g, dict) and g.get("id") == group_id:
-            return bool(g.get("checked", True))
+    for manifest in _manifest_candidates(db_path):
+        try:
+            data = json.loads(manifest.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        for g in data.get("groups") or []:
+            if isinstance(g, dict) and g.get("id") == group_id:
+                return bool(g.get("checked", True))
     return True
 
 

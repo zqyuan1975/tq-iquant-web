@@ -1,7 +1,7 @@
 """校正脚本 fix_strategy_pool_refs 的单元测试。
 
-覆盖：错位识别 / code 语义对齐 / dry-run 无副作用 / 写入 + 幂等 / FK 校验。
-用最小 schema 的临时库，不依赖真实数据。
+覆盖：错位识别 / code 语义对齐 / dry-run 无副作用 / 写入 + 幂等 / FK 校验 /
+合法独立池仅告警 / VACUUM INTO 一致性备份。用最小 schema 的临时库，不依赖真实数据。
 """
 from __future__ import annotations
 
@@ -9,8 +9,6 @@ import importlib.util
 import sqlite3
 import sys
 from pathlib import Path
-
-import pytest
 
 # 脚本无包结构（main/tools），按文件路径加载
 _SCRIPT = Path(__file__).resolve().parents[3] / "tools" / "fix_strategy_pool_refs.py"
@@ -49,8 +47,8 @@ def _make_db(path: Path) -> None:
 def test_analyze_detects_only_misaligned(tmp_path: Path):
     db = tmp_path / "d.db"
     _make_db(db)
-    plan, problems = fx.analyze(db)
-    assert problems == []
+    plan, warnings, problems = fx.analyze(db)
+    assert problems == [] and warnings == []
     assert len(plan) == 1
     assert plan[0]["strategy_id"] == 1
     assert plan[0]["from_id"] == 577 and plan[0]["from_code"] == "000300"
@@ -60,7 +58,7 @@ def test_analyze_detects_only_misaligned(tmp_path: Path):
 def test_apply_fix_and_idempotent(tmp_path: Path):
     db = tmp_path / "d.db"
     _make_db(db)
-    plan, _ = fx.analyze(db)
+    plan, _, _ = fx.analyze(db)
     bak = fx.apply_fix(db, plan, backup=True)
     assert bak is not None and bak.exists()
 
@@ -73,12 +71,12 @@ def test_apply_fix_and_idempotent(tmp_path: Path):
     con.close()
 
     # 幂等：再次 analyze 应无错位
-    plan2, problems2 = fx.analyze(db)
+    plan2, _, problems2 = fx.analyze(db)
     assert problems2 == [] and plan2 == []
 
 
 def test_missing_db_is_blocking(tmp_path: Path):
-    plan, problems = fx.analyze(tmp_path / "none.db")
+    plan, warnings, problems = fx.analyze(tmp_path / "none.db")
     assert plan == [] and problems and "不存在" in problems[0]
 
 
@@ -92,5 +90,42 @@ def test_no_false_fix_when_pool_codes_equal(tmp_path: Path):
     con.execute("update strategies set stock_pool_id=571 where id=2")
     con.commit()
     con.close()
-    plan, _ = fx.analyze(db)
+    plan, _, _ = fx.analyze(db)
     assert all(r["strategy_id"] != 2 for r in plan)
+
+
+def test_legal_independent_pool_is_warned_not_fixed(tmp_path: Path):
+    """策略级独立池（非源码池 id）与组合池 code 不同时只告警，绝不自动改。"""
+    db = tmp_path / "d.db"
+    _make_db(db)
+    con = sqlite3.connect(str(db))
+    con.execute("insert into strategies values(3,1,'独立池策略',620)")
+    con.commit()
+    con.close()
+
+    plan, warnings, problems = fx.analyze(db)
+    assert problems == []
+    assert [r["strategy_id"] for r in plan] == [1]
+    assert any("3" in w and "620" in w for w in warnings)
+
+    fx.apply_fix(db, plan, backup=False)
+    con = sqlite3.connect(str(db))
+    assert con.execute(
+        "select stock_pool_id from strategies where id=3").fetchone()[0] == 620
+    con.close()
+
+
+def test_backup_is_consistent_snapshot(tmp_path: Path):
+    """备份必须是 VACUUM INTO 一致性快照，而非裸 copy2（WAL 未提交内容会丢）。"""
+    db = tmp_path / "d.db"
+    _make_db(db)
+    plan, _, _ = fx.analyze(db)
+    bak = fx.apply_fix(db, plan, backup=True)
+
+    con = sqlite3.connect(str(bak))
+    assert con.execute("PRAGMA quick_check").fetchone()[0] == "ok"
+    # 快照保留写入前的值（错位行尚未修正）
+    assert con.execute(
+        "select stock_pool_id from strategies where id=1").fetchone()[0] == 577
+    con.close()
+    assert not Path(str(bak) + "-wal").exists()

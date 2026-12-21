@@ -20,6 +20,10 @@ DDL = [
     "signal_type text, trigger_value real)",
     "create table stock_pools(id integer primary key, code text unique, name text, source text, "
     "created_at text, updated_at text)",
+    "create table stock_pool_stocks(id integer primary key, pool_id int, stock_code text, "
+    "stock_name text)",
+    "create table stock_pool_memberships(id integer primary key, pool_id int, stock_code text, "
+    "effective_from text, effective_to text, source text, note text)",
     "create table portfolio_strategies(id integer primary key, name text, stock_pool_id int, "
     "initial_capital real, status text)",
     "create table strategies(id integer primary key, portfolio_id int, name text, "
@@ -170,6 +174,52 @@ def test_import_creates_missing_pools(tmp_path: Path):
     con.close()
 
 
+def _selection_seed_with_components(tmp_path: Path) -> Path:
+    """迷你选股种子：源码池 577 带一条成分，用于降级回填回归。"""
+    raw = tmp_path / "selection_raw.sqlite3"
+    con = sqlite3.connect(str(raw))
+    con.execute("create table stock_pool_stocks(id integer primary key, pool_id int, "
+                "stock_code text, stock_name text)")
+    con.execute("create table stock_pool_memberships(id integer primary key, pool_id int, "
+                "stock_code text, effective_from text, effective_to text, source text, note text)")
+    con.execute("insert into stock_pool_stocks values(1,577,'000001.SZ','平安银行')")
+    con.execute("insert into stock_pool_memberships values"
+                "(1,577,'000001.SZ','2026-01-01',NULL,'test','')")
+    con.commit()
+    con.close()
+    gz = tmp_path / "selection_seed.sqlite3.gz"
+    with gzip.open(gz, "wb") as fout:
+        fout.write(raw.read_bytes())
+    return gz
+
+
+def test_import_backfills_components_for_created_pools(tmp_path: Path, monkeypatch):
+    """补建空壳池后必须按选股种子回填成分（P2-4b 死代码回归）。
+
+    两个 bug 叠加曾让本路径完全无效：DETACH ... IF EXISTS 语法错使函数首句抛异常；
+    回填又发生在 biz_pool_map 重算之前，新建池 target_id 全 NULL。
+    """
+    out = _export(tmp_path)
+    monkeypatch.setattr(
+        "core.selection.seed_import.default_seed_path",
+        lambda: _selection_seed_with_components(tmp_path))
+    dst = tmp_path / "dst.db"
+    con = _make_db(dst)
+    con.execute("delete from stock_pools")
+    con.commit()
+    con.close()
+
+    result = import_business_seed(dst, out)
+    assert result["status"] == "imported"
+    con = sqlite3.connect(str(dst))
+    new_id = con.execute("select id from stock_pools where code='000905'").fetchone()[0]
+    assert con.execute("select count(*) from stock_pool_stocks").fetchone()[0] > 0
+    assert con.execute("select count(*) from stock_pool_memberships").fetchone()[0] > 0
+    assert con.execute("select pool_id from stock_pool_stocks").fetchone()[0] == new_id
+    assert con.execute("select pool_id from stock_pool_memberships").fetchone()[0] == new_id
+    con.close()
+
+
 def test_skip_when_business_data_exists(tmp_path: Path):
     out = _export(tmp_path)
     dst = tmp_path / "dst.db"
@@ -259,3 +309,30 @@ def test_ensure_respects_backtest_group_unchecked(tmp_path, monkeypatch):
     result = bi.ensure_business_seed_imported(out)
     assert result["status"] == "skipped"
     assert result["reason"] == "group_unchecked_at_install"
+
+
+def test_data_group_checked_finds_manifest_at_install_root(tmp_path, monkeypatch):
+    """数据根回落到 LOCALAPPDATA 时，仍能从安装根找到清单（C 回归）。"""
+    import json
+    import sys
+
+    from core import base_data
+
+    install_root = tmp_path / "install"
+    install_root.mkdir()
+    (install_root / "install-manifest.json").write_text(json.dumps({"groups": [
+        {"id": "backtest", "checked": False},
+    ]}), encoding="utf-8")
+    local_db = tmp_path / "LOCALAPPDATA" / "创懿基金量化投资平台" / "data" / "dev.db"
+    local_db.parent.mkdir(parents=True)
+    assert base_data.data_group_checked(local_db, "backtest") is True  # 无候选清单 → 不阻断
+
+    # 候选 1：TQ_APP_ROOT 显式指向安装根
+    monkeypatch.setenv("TQ_APP_ROOT", str(install_root))
+    assert base_data.data_group_checked(local_db, "backtest") is False
+    monkeypatch.delenv("TQ_APP_ROOT")
+
+    # 候选 2：打包版 exe 同级（源码 Python 解释器不作为安装根）
+    fake_exe = install_root / "tq-iquant.exe"
+    monkeypatch.setattr(sys, "executable", str(fake_exe))
+    assert base_data.data_group_checked(local_db, "backtest") is False

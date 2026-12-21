@@ -107,6 +107,12 @@ def business_tables_empty(db_path: Path) -> bool:
         con.close()
 
 
+def _detach_if_attached(con: sqlite3.Connection, name: str = "sel_bf") -> None:
+    """SQLite 不支持 DETACH ... IF EXISTS；先查挂载列表再卸载（旧版内核兼容）。"""
+    if any(row[1] == name for row in con.execute("PRAGMA database_list")):
+        con.execute(f"DETACH DATABASE {name}")
+
+
 def _backfill_pool_components(con: sqlite3.Connection) -> Dict[str, object]:
     """补建空壳池后，从随包选股种子按池 id 回填成分（best-effort，不阻断导入）。
 
@@ -129,7 +135,7 @@ def _backfill_pool_components(con: sqlite3.Connection) -> Dict[str, object]:
     try:
         with gzip.open(seed_gz, "rb") as fin, raw.open("wb") as fout:
             shutil.copyfileobj(fin, fout, length=1 << 20)
-        con.execute("DETACH DATABASE IF EXISTS sel_bf")
+        _detach_if_attached(con)
         con.execute("ATTACH DATABASE ? AS sel_bf", (str(raw),))
         sel_tabs = {r[0] for r in con.execute(
             "select name from sel_bf.sqlite_master where type='table'")}
@@ -157,7 +163,7 @@ def _backfill_pool_components(con: sqlite3.Connection) -> Dict[str, object]:
     except Exception as exc:  # noqa: BLE001 — 降级路径，回填失败不影响业务种子
         logger.warning("补建池成分回填失败（不影响业务种子）：%s", exc)
         try:
-            con.execute("DETACH DATABASE IF EXISTS sel_bf")
+            _detach_if_attached(con)
         except sqlite3.Error:
             pass
         return {"ok": False, "reason": str(exc)}
@@ -251,9 +257,8 @@ def import_business_seed(db_path: Path, seed_gz: Path) -> Dict[str, object]:
                 if created:
                     logger.warning(
                         "业务种子补建 %s 个股票池（选股种子未导入或 schema 不一致）", created)
-                    # 补建的是空壳池：尝试从选股种子回填成分，避免「有池无成分、
-                    # 重算回测为空」。best-effort，失败只告警不回滚（2026-12-21 P2）。
-                    _backfill_pool_components(con)
+                # 先重算映射：新建池此时才拿到目标库 id。回填必须在其后，否则
+                # biz_pool_map.target_id 全为 NULL，JOIN 恒 0 行（2026-12-21 P2-4b）。
                 con.execute("DELETE FROM temp.biz_pool_map")
                 con.execute(
                     "INSERT INTO temp.biz_pool_map(seed_pool_id, code, target_id) "
@@ -262,6 +267,10 @@ def import_business_seed(db_path: Path, seed_gz: Path) -> Dict[str, object]:
                 unresolved = con.execute(
                     "select count(*) from temp.biz_pool_map where target_id is null"
                 ).fetchone()[0]
+                if created and not unresolved:
+                    # 补建的是空壳池：从选股种子回填成分，避免「有池无成分、
+                    # 重算回测为空」。best-effort，失败只告警不回滚。
+                    _backfill_pool_components(con)
             if unresolved:
                 raise BusinessSeedError(
                     f"业务种子池映射失败：{unresolved} 个池 code 无法补建或匹配")

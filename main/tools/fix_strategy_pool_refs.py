@@ -8,22 +8,25 @@
   「重新发起回测」实时读库时取错策略级股票池。本次导出已修复映射并重导种子，
   本脚本用于修正那些已经安装的旧库，无需重装即可安全重跑。
 
-修正口径：
-  以每个 strategy 所属的 portfolio_strategies.stock_pool_id（旧库里正确）
-  为基准；仅当 strategies.stock_pool_id 与基准的池 code 语义不一致时才改，
-  并用 pool 的 code 做交叉验证。天然幂等：已修正的行 code 一致 → 跳过。
+修正口径（2026-12-21 收敛）：
+  只修正「当前 stock_pool_id ∈ 已知源码池 id（SEED_POOL_CODE）」且池 code
+  与所属组合池 code 语义不一致的行。模型允许 strategies.stock_pool_id 为空
+  或指向本策略独立池；对非源码池 id 的差异只告警不写入，绝不把合法独立池
+  当成错位改掉。天然幂等：已修正的行 code 一致 → 跳过。
 
 保护：
   - 默认 dry-run，只打印将要修改的行；加 --apply 才真正写库。
-  - --apply 前自动备份到 <db>.bak.<时间戳>（可用 --no-backup 关闭）。
-  - 单事务原子提交；写入后校验 foreign_key_check=0、8 条 code 全部对齐。
+  - --apply 前用 VACUUM INTO 生成一致性快照备份（含 WAL 已提交内容，
+    不是裸文件复制），备份路径 <db>.bak.<时间戳>；--no-backup 可关闭。
+  - BEGIN IMMEDIATE 先拿写锁，锁被占用立即报错（提示先退出平台）。
+  - 单事务原子提交；写入后校验 foreign_key_check=0。
   - 只 UPDATE strategies.stock_pool_id，不碰回测结果/组合层/池表。
 
 用法（仓库根）：
   # 预览（不写库）
   main\\.venv\\Scripts\\python.exe main\\tools\\fix_strategy_pool_refs.py
   # 修正打包版真实库
-  main\\.venv\\Scripts\\python.exe main\\tools\\fix_strategy_pool_refs.py \
+  main\\.venv\\Scripts\\python.exe main\\tools\\fix_strategy_pool_refs.py \\
       --db "D:/创懿基金量化投资平台/data/dev.db" --apply
 
   目标库可传任意 sqlite 路径；默认指向打包版安装目录 data/dev.db。
@@ -31,7 +34,6 @@
 from __future__ import annotations
 
 import argparse
-import shutil
 import sqlite3
 import sys
 import time
@@ -39,8 +41,8 @@ from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[2]
 
-# 源码池 id -> 正确池 code（来自 business_pool_map，用于交叉验证错位行是否
-# 确实来自源码库 id；仅作辅助判据，主判据是「策略池 code != 所属组合池 code」）。
+# 源码池 id -> 正确池 code（来自 business_pool_map）。既是错位特征判据，
+# 也是自动修正的收敛边界：只有这些 id 才允许自动改，其余只告警。
 SEED_POOL_CODE = {
     577: "000905", 578: "000906", 579: "000852", 580: "000510",
     584: "000300", 586: "399370", 587: "399371", 628: "399303",
@@ -57,17 +59,26 @@ def _pool_codes(con: sqlite3.Connection) -> dict[int, str]:
             con.execute("select id, code from stock_pools")}
 
 
-def analyze(db: Path) -> tuple[list[dict], list[str]]:
-    """返回 (待修正行清单, 阻塞性问题清单)。只读打开。"""
+def _journal_mode(db: Path) -> str:
+    con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
+    try:
+        return str(con.execute("PRAGMA journal_mode").fetchone()[0]).lower()
+    finally:
+        con.close()
+
+
+def analyze(db: Path) -> tuple[list[dict], list[str], list[str]]:
+    """只读分析，返回 (待修正行, 仅告警说明, 阻塞性问题)。"""
     problems: list[str] = []
+    warnings: list[str] = []
     if not db.exists():
-        return [], [f"数据库不存在: {db}"]
+        return [], [], [f"数据库不存在: {db}"]
     con = sqlite3.connect(f"file:{db}?mode=ro", uri=True)
     try:
         need = {"strategies", "portfolio_strategies", "stock_pools"}
         missing = need - _tables(con)
         if missing:
-            return [], [f"缺表: {sorted(missing)}"]
+            return [], [], [f"缺表: {sorted(missing)}"]
 
         codes = _pool_codes(con)
         # 组合策略 id -> (名称, 正确的池 id)
@@ -96,32 +107,38 @@ def analyze(db: Path) -> tuple[list[dict], list[str]]:
                 continue
             if cur_code == target_code:
                 continue  # 已一致（含已修正的行）→ 幂等跳过
-            # 辅助判据：错位值是否属于已知源码池 id 集合（错位特征是保留了源码 id）
-            hint = ("源码池id(错位特征吻合)" if spid in SEED_POOL_CODE
-                    else "非源码池id(仍按组合池基准修正)")
+            if spid not in SEED_POOL_CODE:
+                # 合法的策略级独立池：模型允许非空独立池，不自动改。
+                warnings.append(
+                    f"strategy {sid}({name}) 使用独立池 id={spid}({cur_code or '未找到池'})，"
+                    f"与所属组合池 {target_code} 不同；非已知源码池 id，按合法独立池保留")
+                continue
             plan.append({
                 "strategy_id": sid,
                 "name": name,
                 "portfolio": ps_name,
                 "from_id": spid, "from_code": cur_code or "(未找到池)",
                 "to_id": ps_pool, "to_code": target_code,
-                "hint": hint,
+                "hint": "源码池id(错位特征吻合)",
             })
-        return plan, problems
+        return plan, warnings, problems
     finally:
         con.close()
 
 
 def apply_fix(db: Path, plan: list[dict], backup: bool) -> Path | None:
     bak: Path | None = None
-    if backup:
-        stamp = time.strftime("%Y%m%d-%H%M%S")
-        bak = db.with_name(db.name + f".bak.{stamp}")
-        shutil.copy2(db, bak)
+    # 先连接再备份：VACUUM INTO 读一致性快照（含已提交 WAL），必须在事务外执行。
     con = sqlite3.connect(str(db), timeout=30)
     try:
+        if backup:
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            bak = db.with_name(db.name + f".bak.{stamp}")
+            if bak.exists():
+                raise RuntimeError(f"备份文件已存在，不覆盖: {bak}")
+            con.execute("VACUUM INTO ?", (str(bak),))
         con.execute("PRAGMA foreign_keys=ON")
-        con.execute("BEGIN")
+        con.execute("BEGIN IMMEDIATE")
         for row in plan:
             con.execute(
                 "UPDATE strategies SET stock_pool_id=? WHERE id=?",
@@ -151,12 +168,16 @@ def main() -> int:
 
     db = Path(args.db)
     print(f"目标库: {db}")
-    plan, problems = analyze(db)
+    plan, warnings, problems = analyze(db)
     if problems:
         print("\n[阻塞] 发现问题，未做任何修改:")
         for p in problems:
             print("  -", p)
         return 2
+    if warnings:
+        print(f"\n[告警] {len(warnings)} 条独立池配置与组合池不同，未自动修正：")
+        for w in warnings:
+            print("  -", w)
 
     if not plan:
         print("\n没有错位行，无需修正（幂等：可能已修复过）。")
@@ -172,20 +193,23 @@ def main() -> int:
         print("\n[dry-run] 以上为预览，未写库。确认无误后加 --apply 执行。")
         return 0
 
+    if _journal_mode(db) == "wal":
+        print("\n[提示] 库为 WAL 模式：备份使用 VACUUM INTO 一致性快照；"
+              "写入前请先退出平台进程，避免锁争用。")
     bak = apply_fix(db, plan, backup=not args.no_backup)
     print(f"\n[已写入] {len(plan)} 条修正完成。")
     if bak:
-        print(f"备份: {bak}")
+        print(f"备份（VACUUM INTO 一致性快照）: {bak}")
 
     # 写入后复核
-    plan2, problems2 = analyze(db)
+    plan2, warnings2, problems2 = analyze(db)
     if problems2:
         print("[复核异常]", problems2)
         return 3
     if plan2:
         print(f"[复核异常] 仍有 {len(plan2)} 条错位，请检查。")
         return 3
-    print("[复核通过] 所有策略池引用 code 语义已对齐，foreign_key_check=0。")
+    print("[复核通过] 所有已知错位引用 code 语义已对齐，foreign_key_check=0。")
     print("提示：历史回测结果本身正确，无需重跑；后续新发起的回测现在会取到正确股票池。")
     return 0
 

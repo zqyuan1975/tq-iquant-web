@@ -39,8 +39,8 @@ GROUPS = [
         "live_reconciliation_reports", "live_signals", "live_daily_risk_judgements",
     ], []),
     ("live_deps", "实盘依赖基础配置", [
-        "portfolio_strategies", "strategies", "formulas", "formula_signals",
-        "stock_pools", "stock_pool_stocks", "stock_pool_memberships",
+        "portfolio_strategies", "portfolio_pools", "strategies", "formulas",
+        "formula_signals", "stock_pools", "stock_pool_stocks", "stock_pool_memberships",
     ], ["portfolio_strategies", "strategies", "stock_pools", "stock_pool_stocks"], []),
     ("backtest", "回测与策略", [
         "backtest_records", "backtest_trades", "backtest_daily_snapshots",
@@ -61,6 +61,7 @@ GROUPS = [
      ["data/selection_wide_build_state.json"]),
     ("chan", "缠论与行业指数", [
         "chan_order_sheet", "chan_backtest_run", "chan_audit_log",
+        "chan_review_run", "chan_review_signal",
         "board_industries", "board_runs", "board_industry_snapshots",
         "board_stock_snapshots",
     ], ["chan_order_sheet", "chan_backtest_run", "board_industries"],
