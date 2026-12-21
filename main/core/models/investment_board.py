@@ -7,7 +7,7 @@
 - ``board_industry_snapshots``：行业相对大盘的评级快照（日线 / 30m）；
 - ``board_stock_snapshots``：行业成分股相对行业指数的评级快照。
 
-公式口径见 ``core.engine.rating_core``（tqgate_py_v3）。
+公式口径见 ``core.engine.rating_core``（tqgate_py_v4）。
 """
 from sqlalchemy import (
     Column, Date, DateTime, Float, Index, Integer, Text, UniqueConstraint,

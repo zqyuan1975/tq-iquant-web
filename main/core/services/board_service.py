@@ -5,7 +5,8 @@
 不写交易/门控/策略任何表，不 import 交易与实盘引擎。
 
 公式唯一实现来源：``core.engine.rating_core.compute_rating_frame``
-（tqgate_py_v3：方向取 ENH、空头强度含偏离分_空、形态分连续评分、不足 300 根不输出方向）。
+（tqgate_py_v4：方向取 ENH、空头强度含偏离分_空、形态分连续评分、
+均线/价格/偏离/角度/量能五项强度连续细分计分、不足 300 根不输出方向）。
 行情走本项目 TQ 通道（``build_gate_ohlcv`` 同源的 ``get_history_raw``），
 不读行业评级系统的 parquet / min30_timeline。
 """
@@ -1263,7 +1264,8 @@ def meta(db: Session) -> dict:
         "benchmark": DEFAULT_GATE_INDEX,
         "level_labels": _LEVEL_LABELS,
         "caliber_note": (
-            "强度/方向/超买超卖全部由本项目 rating_core 产出（tqgate_py_v3）；"
+            "强度/方向/超买超卖全部由本项目 rating_core 产出（tqgate_py_v4）；"
+            "均线/价格/偏离/角度/量能五项强度为连续细分计分；"
             "形态分为连续评分（均线排列 0–4 + MA26 带回踩/乖离 0–6）；"
             "超买超卖主档 k=2.5，2.0≤|z|<2.5 仅作轻度提示；"
             "行业评级系统仅提供榜单形态与 30m 切换的产品化参考。"

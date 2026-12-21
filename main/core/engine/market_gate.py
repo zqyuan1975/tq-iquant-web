@@ -34,7 +34,7 @@ GATE_WARMUP_DAYS = 500          # 自然日取数余量（288 交易日 MA 预�
 GATE_TDX_COUNT_BARS = 400       # tdx 模式/实盘日更取的日线根数
 # 公式口径版本（冻结入 params_snapshot）：公式/常量任何改动都要改版本号，
 # 否则新旧回测结果会被误当作同口径直接比较。
-GATE_FORMULA_VERSION = "tqgate_py_v3"
+GATE_FORMULA_VERSION = "tqgate_py_v4"
 
 _TDX_LINES = ("多头强度", "空头强度", "强度线")
 
@@ -331,8 +331,9 @@ def compute_gate_states(ohlcv: pl.DataFrame) -> tuple[dict, dict]:
     """评级内核（rating_core.compute_rating_frame）→ ({date: 方向}, {date: 强度})。
 
     方向取 ``m_enh``（§12 口径统一，原 ``多头强度:IF(UP_ENH,…)``），空头强度
-    含 ``偏离分_空``（tqgate_py_v2）；形态分为连续评分（tqgate_py_v3，只改强度、
-    不改方向）。``min_bars=0``：门控保持原有 fail-open
+    含 ``偏离分_空``（tqgate_py_v2）；形态分为连续评分（tqgate_py_v3）；均线/
+    价格/偏离/角度/量能五项强度为连续细分计分（tqgate_py_v4）。以上只改强度、
+    不改方向。``min_bars=0``：门控保持原有 fail-open
     行为——历史不足时逐日输出 0（未定、放行），而非直接报错；
     「不足最小根数不输出方向」只约束投资看板（默认 ``MIN_BARS=300``）。
     """

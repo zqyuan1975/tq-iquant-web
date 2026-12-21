@@ -5,6 +5,20 @@
 §12（逐行公式真值，含 ``WO`` 的 ROUND、``180/3.1416``、``偏离分_空``）
 与 §13（超买超卖重定义：250 日滚动 z、不含当日、多空对称、k=2.5）。
 
+相对 ``tqgate_py_v3`` 的口径变更（版本号 → ``tqgate_py_v4``，2026-12-21）：
+按「强度值连续化细分版」公式，只改强度计分、不改方向状态机：
+
+- 均线分：二值条件数 → 相邻均线正差按 1% 饱和的连续分（每项权重 25/3）；
+  空头第三项按原公式 L87 用 ``CO>ZO``（即 ``ZO<CO``）。
+- 价格分：二值四均线上下 → 收盘正差按 1% 饱和、每项 5 分的连续分。
+- 偏离分：阶梯 0/5/10 → 连续斜坡（0~1 给 0~5，1~3 给 5~10）。
+- 角度分：方向仍用 ROUND 后的 ``WO`` 算 ``JD``（S1/S2 不变）；角度分本身另用
+  未取整 ``MA(C,13)`` 的 ``JD_RAW``，避免 ROUND 造成角度台阶。
+- 量能分：方向内固定 5 → 基础 5 + 量比 1~1.5 连续加 5；兜底 VOL_UP/DOWN 保留。
+- 各强度项分母统一加 ``MAX(x,0.0001)`` 除零保护（SAFE_*）。
+- **保持不变**：方向状态机（M/ENH）、形态分 v3 连续评分、§13 超买超卖 z 分数
+  （旧公式 ``ABS(BIAS_AO)>5`` 会把正乖离误判为超卖，已由专项单测守护，不回退）。
+
 相对 ``tqgate_py_v2`` 的口径变更（版本号 → ``tqgate_py_v3``）：
 
 - 形态分由「JJ 命中 10 / 否则 0」改为连续评分（0–10）：
@@ -29,7 +43,7 @@ from __future__ import annotations
 import numpy as np
 import pandas as pd
 
-RATING_FORMULA_VERSION = "tqgate_py_v3"
+RATING_FORMULA_VERSION = "tqgate_py_v4"
 # 形态分（v3）参数：ATR 归一窗口 / 最小归一单位 / 排列与回踩满分
 PATTERN_ATR_WINDOW = 14
 PATTERN_MIN_UNIT = 0.0005      # 0.05%，防 ATR=0 除零
@@ -137,6 +151,16 @@ def _consecutive(flag: pd.Series) -> pd.Series:
     v = flag.fillna(False).astype(bool).astype(int)
     grp = (v == 0).cumsum()
     return v.groupby(grp).cumsum()
+
+
+def _safe(x):
+    """TDX MAX(x, 0.0001)：分母除零保护（SAFE_AO/BO/ZO/CO）。"""
+    return np.maximum(np.asarray(x, dtype=float), 0.0001)
+
+
+def _sat(x):
+    """连续饱和：MIN(MAX(x,0),1)，对应公式「正差按 1% 饱和」。"""
+    return np.clip(np.asarray(x, dtype=float), 0.0, 1.0)
 
 
 def _level(direction: int, strength: float) -> str:
@@ -275,42 +299,69 @@ def compute_rating_frame(ohlcv, min_bars: int = MIN_BARS) -> pd.DataFrame:
     dn_pattern = (align_short + pull_short).where(
         pat_valid, 0.0).clip(0, 10).mask(bear_pattern.fillna(False), 10.0)
 
-    ang_long = _if(_le(jd, 8), 0,
-                   _if(_le(jd, 15), (jd - 8) / 7 * 10,
-                       np.minimum(20, 10 + (jd - 15) / 5 * 10)))
-    dev_long = _if(_gt(bias, 3), 10,
-                   _if(_gt(bias, 1), 5 + (bias - 1) * 2.5, 0))
-    ma_pts_long = (_lt(ao, bo).astype(float) + _lt(bo, zo).astype(float)
-                   + _lt(zo, co).astype(float)) / 3 * 25
-    price_pts_long = (_gt(C, ao).astype(float) + _gt(C, bo).astype(float)
-                      + _gt(C, zo).astype(float) + _gt(C, co).astype(float)) / 4 * 20
+    # v4 角度分：用未取整 MA(C,13) 的 JD_RAW（方向 S1/S2 仍用 ROUND 的 jd）
+    wo_raw = _ma(C, 13)
+    jd_raw = np.arctan((wo_raw / _safe(_ref(wo_raw, 1)) - 1) * 100) * 180 / 3.1416
+    jd_raw = pd.Series(jd_raw, index=idx).replace([np.inf, -np.inf], np.nan)
+
+    def _angle(long: bool) -> pd.Series:
+        x = jd_raw if long else -jd_raw
+        return pd.Series(np.where(x <= 8, 0.0,
+                                  np.where(x <= 15, (x - 8) / 7 * 10,
+                                           np.minimum(20, 10 + (x - 15) / 5 * 10))),
+                         index=idx).fillna(0.0)
+
+    ang_long, ang_short = _angle(True), _angle(False)
+
+    # v4 偏离分：连续斜坡 0~1 给 0~5、1~3 给 5~10（消除 bias=1 跳变）
+    bias_abs = bias.fillna(0.0)
+    dev_long = pd.Series(5 * _sat(bias_abs) + 5 * _sat((bias_abs - 1) / 2), index=idx)
+    dev_short = pd.Series(
+        5 * _sat(-bias_abs) + 5 * _sat((-bias_abs - 1) / 2), index=idx)
+
+    # v4 均线连续分：相邻均线正差按 1% 饱和，每项 25/3
+    #   多头 AO<BO<ZO<CO；空头第三项按原公式 L87 用 CO>ZO（ZO<CO）
+    m1_l = pd.Series(_sat((bo - ao) / _safe(ao) * 100), index=idx)
+    m2_l = pd.Series(_sat((zo - bo) / _safe(bo) * 100), index=idx)
+    m3_l = pd.Series(_sat((co - zo) / _safe(zo) * 100), index=idx)
+    ma_pts_long = (m1_l + m2_l + m3_l) / 3 * 25
+    m1_d = pd.Series(_sat((ao - bo) / _safe(bo) * 100), index=idx)
+    m2_d = pd.Series(_sat((bo - zo) / _safe(zo) * 100), index=idx)
+    m3_d = pd.Series(_sat((co - zo) / _safe(zo) * 100), index=idx)
+    ma_pts_short = (m1_d + m2_d + m3_d) / 3 * 25
     up_ma_count = (_lt(ao, bo).astype(float) + _lt(bo, zo).astype(float)
                    + _lt(zo, co).astype(float))
-    up_volume = _if(vol_up, 10, _if(up_enh, 5, 0))
-    up_str = pd.Series(np.minimum(
-        ang_long.fillna(0) + ma_pts_long.fillna(0) + price_pts_long
-        + dev_long.fillna(0)
-        + up_pattern
-        + up_volume,
-        100), index=idx)
-
-    ang_short = _if(_ge(jd, -8), 0,
-                    _if(_ge(jd, -15), (-8 - jd) / 7 * 10,
-                        np.minimum(20, 10 + (-15 - jd) / 5 * 10)))
-    dev_short = _if(_lt(bias, -3), 10,
-                    _if(_lt(bias, -1), 5 + (-1 - bias) * 2.5, 0))   # §12 偏离分_空
-    ma_pts_short = (_gt(ao, bo).astype(float) + _gt(bo, zo).astype(float)
-                    + _gt(zo, co).astype(float)) / 3 * 25
-    price_pts_short = (_lt(C, ao).astype(float) + _lt(C, bo).astype(float)
-                       + _lt(C, zo).astype(float) + _lt(C, co).astype(float)) / 4 * 20
     dn_ma_count = (_gt(ao, bo).astype(float) + _gt(bo, zo).astype(float)
-                   + _gt(zo, co).astype(float))
-    dn_volume = _if(vol_down, 10, _if(down_enh, 5, 0))
+                   + _lt(zo, co).astype(float))   # 第三项 ZO<CO
+
+    # v4 价格连续分：收盘相对四均线正差按 1% 饱和，每项 5 分
+    price_pts_long = pd.Series(
+        (_sat((C - ao) / _safe(ao) * 100) + _sat((C - bo) / _safe(bo) * 100)
+         + _sat((C - zo) / _safe(zo) * 100) + _sat((C - co) / _safe(co) * 100)) * 5,
+        index=idx)
+    price_pts_short = pd.Series(
+        (_sat((ao - C) / _safe(ao) * 100) + _sat((bo - C) / _safe(bo) * 100)
+         + _sat((zo - C) / _safe(zo) * 100) + _sat((co - C) / _safe(co) * 100)) * 5,
+        index=idx)
+
+    # v4 量能分：方向内基础 5 + 量比 1~1.5 连续加 5；兜底 VOL_UP/DOWN 保留
+    vol_r = V / _safe(_ma(V, 20))
+    rising = _gt(C, _ref(C, 1)).astype(float)
+    falling = _lt(C, _ref(C, 1)).astype(float)
+    vol_bonus_l = pd.Series(_sat((vol_r - 1) / 0.5) * rising, index=idx).fillna(0.0)
+    vol_bonus_d = pd.Series(_sat((vol_r - 1) / 0.5) * falling, index=idx).fillna(0.0)
+    up_volume = pd.Series(
+        np.where(up_enh, 5 + 5 * vol_bonus_l, np.where(vol_up, 10, 0)), index=idx)
+    dn_volume = pd.Series(
+        np.where(down_enh, 5 + 5 * vol_bonus_d, np.where(vol_down, 10, 0)), index=idx)
+
+    up_str = pd.Series(np.minimum(
+        ang_long + ma_pts_long.fillna(0) + price_pts_long.fillna(0)
+        + dev_long + up_pattern + up_volume,
+        100), index=idx)
     dn_str = pd.Series(np.minimum(
-        ang_short.fillna(0) + ma_pts_short.fillna(0) + price_pts_short
-        + dev_short.fillna(0)
-        + dn_pattern
-        + dn_volume,
+        ang_short + ma_pts_short.fillna(0) + price_pts_short.fillna(0)
+        + dev_short + dn_pattern + dn_volume,
         100), index=idx)
 
     cur_str = _if(up_enh, up_str, _if(down_enh, dn_str, 0))
