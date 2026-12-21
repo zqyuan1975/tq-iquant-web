@@ -68,6 +68,7 @@ from core.services.backtest_service import (
     build_klines,
     build_gate_tracker,
     build_params_snapshot,
+    build_pool_timeline,  # (db, ps[, end]) 版；engine 版只接 rows，勿混用
     build_corporate_timeline,
     build_signal_cache,
 )
@@ -76,9 +77,7 @@ from core.engine.market_gate import GATE_FORMULA_VERSION
 from core.engine.corporate_actions import (
     CORPORATE_ACTION_VERSION, build_timeline_from_rows,
 )
-from core.engine.pool_timeline import (
-    POOL_TIMELINE_VERSION, build_pool_timeline,
-)
+from core.engine.pool_timeline import POOL_TIMELINE_VERSION
 from core.engine.execution_profile import (
     EXECUTION_PROFILE_VERSION, expand_profile, fingerprint,
 )

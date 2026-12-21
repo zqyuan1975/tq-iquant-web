@@ -1399,3 +1399,23 @@ def test_scheduler_retry_backoff_and_daily_attempt_cap(db_session, monkeypatch):
     sched.maybe_run()
     assert calls["n"] == 4
 
+
+def test_pool_timeline_fingerprint_uses_db_aware_builder(db_session):
+    """增量 PIT 指纹必须走 backtest_service 的 (db, ps[, end]) 版本。
+
+    曾误导入 engine.pool_timeline 的单参数版本，组合开启 pool_pit_enabled
+    后 params_fingerprint / 续跑 / 双跑校验都会以 TypeError 直接失败。
+    """
+    from core.services import backtest_service as bs
+
+    sess, ps, link, strat = _seed_minute_link(db_session)
+    assert ib.build_pool_timeline is bs.build_pool_timeline
+
+    dm = ib._cfg().get("dividend_mode", "exact")
+    baseline = ib.baseline_fingerprint(sess)
+    off = ib.params_fingerprint(ps, dm, db_session, baseline=baseline)
+    ps.pool_pit_enabled = True
+    db_session.commit()
+    on = ib.params_fingerprint(ps, dm, db_session, baseline=baseline)
+    assert on["parts"]["pool_timeline"] != off["parts"]["pool_timeline"]
+
