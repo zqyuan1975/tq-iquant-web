@@ -2,11 +2,13 @@
 from __future__ import annotations
 
 import gzip
+import logging
 import sqlite3
 from pathlib import Path
 
 import pytest
 
+from core.business import seed_import as si
 from core.business.seed_export import export_business_seed
 from core.business.seed_import import (
     business_tables_empty,
@@ -218,6 +220,42 @@ def test_import_backfills_components_for_created_pools(tmp_path: Path, monkeypat
     assert con.execute("select pool_id from stock_pool_stocks").fetchone()[0] == new_id
     assert con.execute("select pool_id from stock_pool_memberships").fetchone()[0] == new_id
     con.close()
+
+
+def test_backfill_detaches_and_cleans_temp_dir(tmp_path: Path, monkeypatch, caplog):
+    """降级回填不得在事务内 DETACH，也不得遗留 GB 级临时解压文件。
+
+    曾有 bug：主连接处于 BEGIN IMMEDIATE 事务中，DETACH 附加库被 SQLite 拒绝
+    （database sel_bf is locked），异常被 best-effort 吞掉后误报「回填失败」，
+    且文件仍被 ATTACH 占用导致 rmtree 失败、遗留 1.2 GB 临时目录（2026-12-21）。
+    """
+    out = _export(tmp_path)
+    monkeypatch.setattr(
+        "core.selection.seed_import.default_seed_path",
+        lambda: _selection_seed_with_components(tmp_path))
+    made_dirs: list[Path] = []
+    real_mkdtemp = si.tempfile.mkdtemp
+
+    def tracking_mkdtemp(*args, **kwargs):
+        p = Path(real_mkdtemp(*args, **kwargs))
+        made_dirs.append(p)
+        return str(p)
+
+    monkeypatch.setattr(si.tempfile, "mkdtemp", tracking_mkdtemp)
+
+    dst = tmp_path / "dst.db"
+    con = _make_db(dst)
+    con.execute("delete from stock_pools")
+    con.commit()
+    con.close()
+
+    with caplog.at_level(logging.WARNING):
+        result = import_business_seed(dst, out)
+    assert result["status"] == "imported"
+    assert "补建池成分回填失败" not in caplog.text, caplog.text
+    backfill_dirs = [p for p in made_dirs if p.name.startswith("biz_pool_bf_")]
+    assert backfill_dirs, "未触发降级回填临时目录"
+    assert all(not p.exists() for p in backfill_dirs), [str(p) for p in backfill_dirs]
 
 
 def test_skip_when_business_data_exists(tmp_path: Path):

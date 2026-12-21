@@ -107,12 +107,6 @@ def business_tables_empty(db_path: Path) -> bool:
         con.close()
 
 
-def _detach_if_attached(con: sqlite3.Connection, name: str = "sel_bf") -> None:
-    """SQLite 不支持 DETACH ... IF EXISTS；先查挂载列表再卸载（旧版内核兼容）。"""
-    if any(row[1] == name for row in con.execute("PRAGMA database_list")):
-        con.execute(f"DETACH DATABASE {name}")
-
-
 def _backfill_pool_components(con: sqlite3.Connection) -> Dict[str, object]:
     """补建空壳池后，从随包选股种子按池 id 回填成分（best-effort，不阻断导入）。
 
@@ -120,6 +114,11 @@ def _backfill_pool_components(con: sqlite3.Connection) -> Dict[str, object]:
     但只写 pool 行没有成分 → 重算回测为空（2026-12-21 P2）。两份种子同源导出
     （源码库 dev.db），business_pool_map.seed_pool_id 即选股种子的 pool_id，
     可直接按 id 关联；target_id 是目标库补建后新分配的池 id。
+
+    实现约束：本函数在业务种子的 `BEGIN IMMEDIATE` 事务内调用，主连接不得再
+    ATTACH/DETACH——SQLite 在事务中拒绝 DETACH（`database ... is locked`），
+    且被 ATTACH 的文件在 Windows 上无法删除，会遗留 GB 级临时解压物。改用
+    第二连接只读种子、分批 INSERT 到主连接，全程无挂载（2026-12-21 复核）。
     回填包在 try/except 内，任何失败只告警——补建本就是降级，绝不因成分回填
     失败让业务种子整批回滚。
     """
@@ -132,14 +131,23 @@ def _backfill_pool_components(con: sqlite3.Connection) -> Dict[str, object]:
         return {"ok": False, "reason": "no_selection_seed"}
     tmp_dir = Path(tempfile.mkdtemp(prefix="biz_pool_bf_"))
     raw = tmp_dir / "selection.db"
+    reader: Optional[sqlite3.Connection] = None
+    filled: Dict[str, int] = {}
     try:
         with gzip.open(seed_gz, "rb") as fin, raw.open("wb") as fout:
             shutil.copyfileobj(fin, fout, length=1 << 20)
-        _detach_if_attached(con)
-        con.execute("ATTACH DATABASE ? AS sel_bf", (str(raw),))
-        sel_tabs = {r[0] for r in con.execute(
-            "select name from sel_bf.sqlite_master where type='table'")}
-        filled: Dict[str, int] = {}
+
+        # 映射：种子池 id → 目标库新建池 id（此时 biz_pool_map 已重算完）。
+        id_map = {int(s): int(t) for s, t in con.execute(
+            "select seed_pool_id, target_id from temp.biz_pool_map "
+            "where target_id is not null")}
+        if not id_map:
+            logger.warning("补建池成分回填跳过：池映射为空")
+            return {"ok": True, "filled": filled}
+
+        reader = sqlite3.connect(f"{raw.as_uri()}?mode=ro", uri=True, timeout=30)
+        sel_tabs = {r[0] for r in reader.execute(
+            "select name from sqlite_master where type='table'")}
         for table, cols in (
             ("stock_pool_stocks", "stock_code, stock_name"),
             ("stock_pool_memberships",
@@ -148,26 +156,40 @@ def _backfill_pool_components(con: sqlite3.Connection) -> Dict[str, object]:
             if table not in sel_tabs:
                 filled[table] = 0
                 continue
-            con.execute(
+            col_list = cols.split(", ")
+            placeholders = ",".join("?" * (len(col_list) + 1))
+            insert_sql = (
                 f'INSERT OR IGNORE INTO main."{table}" '
-                f'(pool_id, {cols}) '
-                f'SELECT m.target_id, s.{", s.".join(cols.split(", "))} '
-                f'FROM sel_bf."{table}" s '
-                f'JOIN temp.biz_pool_map m ON m.seed_pool_id = s.pool_id '
-                f'WHERE NOT EXISTS (SELECT 1 FROM main."{table}" t '
-                f'  WHERE t.pool_id = m.target_id)')
-            filled[table] = con.execute("select changes()").fetchone()[0]
-        con.execute("DETACH DATABASE sel_bf")
+                f'(pool_id, {cols}) VALUES ({placeholders})')
+            # 目标库可能已有同池行（历史残留），保持原 SQL 的「整池已存在则跳过」语义。
+            existing = {r[0] for r in con.execute(
+                f'select distinct pool_id from main."{table}"')}
+            batch: List[tuple] = []
+            inserted = 0
+            for row in reader.execute(
+                    f'SELECT pool_id, {cols} FROM "{table}"'):
+                target = id_map.get(int(row[0]))
+                if target is None or target in existing:
+                    continue
+                batch.append((target,) + tuple(row[1:]))
+                if len(batch) >= 1000:
+                    before = con.total_changes
+                    con.executemany(insert_sql, batch)
+                    inserted += con.total_changes - before
+                    batch.clear()
+            if batch:
+                before = con.total_changes
+                con.executemany(insert_sql, batch)
+                inserted += con.total_changes - before
+            filled[table] = inserted
         logger.warning("补建池成分回填：%s（来源 %s）", filled, seed_gz)
         return {"ok": True, "filled": filled}
     except Exception as exc:  # noqa: BLE001 — 降级路径，回填失败不影响业务种子
         logger.warning("补建池成分回填失败（不影响业务种子）：%s", exc)
-        try:
-            _detach_if_attached(con)
-        except sqlite3.Error:
-            pass
         return {"ok": False, "reason": str(exc)}
     finally:
+        if reader is not None:
+            reader.close()          # 必须先断开只读连接，Windows 下才能删文件
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
