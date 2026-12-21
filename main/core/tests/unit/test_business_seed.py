@@ -23,7 +23,7 @@ DDL = [
     "create table portfolio_strategies(id integer primary key, name text, stock_pool_id int, "
     "initial_capital real, status text)",
     "create table strategies(id integer primary key, portfolio_id int, name text, "
-    "capital_ratio real, formula_id int)",
+    "capital_ratio real, formula_id int, stock_pool_id int)",
     "create table portfolio_pools(id integer primary key, portfolio_id int, pool_id int)",
     "create table backtest_records(id integer primary key, portfolio_strategy_id int, "
     "name text, status text)",
@@ -69,8 +69,9 @@ def _seed_source(path: Path) -> None:
     ])
     con.execute("insert into formulas values(1,'创懿动量模型','content')")
     con.execute("insert into formula_signals values(1,1,'OPEN','open',0.5)")
-    con.executemany("insert into strategies(id,portfolio_id,name,capital_ratio,formula_id) values(?,?,?,?,?)", [
-        (1, 1, "策略A", 1.0, 1), (2, 5, "策略B", 1.0, 1)])
+    # 策略级独立池：源码库 id 577/628，需与组合级一起按 code 重映射（2026-12-21 P1）
+    con.executemany("insert into strategies(id,portfolio_id,name,capital_ratio,formula_id,stock_pool_id) values(?,?,?,?,?,?)", [
+        (1, 1, "策略A", 1.0, 1, 577), (2, 5, "策略B", 1.0, 1, 628)])
     con.executemany("insert into portfolio_pools values(?,?,?)", [(29, 1, 577), (16, 5, 628)])
     con.executemany("insert into backtest_records values(?,?,?,?)", [
         (1, 1, "回测1", "completed"), (5, 5, "回测5", "completed"),
@@ -141,6 +142,10 @@ def test_import_remaps_pool_ids_by_code(tmp_path: Path):
     assert ps == {1: 11, 5: 12}
     pools = dict(con.execute("select id, pool_id from portfolio_pools"))
     assert pools == {29: 11, 16: 12}
+    # 策略级独立池同样必须按 code 重映射（2026-12-21 P1 回归）。
+    # 策略1 属组合1（池 577→000905），目标库 000905 的 id=11。
+    st = dict(con.execute("select id, stock_pool_id from strategies"))
+    assert st.get(1) == 11
     assert con.execute("select count(*) from backtest_records").fetchone()[0] == 2
     assert con.execute("select count(*) from backtest_trades").fetchone()[0] == 2
     con.close()
@@ -196,3 +201,61 @@ def test_schema_mismatch_skips(tmp_path: Path):
     con = sqlite3.connect(str(dst))
     assert con.execute("select count(*) from backtest_records").fetchone()[0] == 0
     con.close()
+
+
+def test_residual_child_rows_make_db_nonempty(tmp_path: Path):
+    """主表清空但子表有残留时不得误判为空库（2026-12-21 P3 回归）。
+
+    此前只检查 3 张主表，残留 chan_review_* 会被判为全新库再次导入，遇到
+    唯一键冲突整批回滚、每次启动重试。
+    """
+    dst = tmp_path / "dst.db"
+    con = _make_db(dst)
+    con.execute("create table chan_review_run(id integer primary key, fingerprint text)")
+    con.execute("insert into chan_review_run values(1,'fp')")
+    con.commit()
+    con.close()
+    assert not business_tables_empty(dst)  # 主表都空，但子表残留 → 已有数据
+
+
+def test_schema_skip_result_has_no_rows_key(tmp_path: Path):
+    """schema 不一致的 skipped 结果不含 rows，ensure 不得直接访问 rows（P3 回归）。"""
+    out = _export(tmp_path)
+    dst = tmp_path / "dst.db"
+    con = _make_db(dst)
+    con.execute("delete from alembic_version")
+    con.execute("insert into alembic_version values('older_head')")
+    con.commit()
+    con.close()
+    result = import_business_seed(dst, out)
+    assert result["status"] == "skipped"
+    assert "rows" not in result  # ensure 已按 status 防护，不再 KeyError
+
+
+def test_ensure_respects_backtest_group_unchecked(tmp_path, monkeypatch):
+    """未勾选「回测与策略」组时业务种子跳过（2026-12-21 P2 回归）。"""
+    import json
+    from core.business import seed_import as bi
+    from core import base_data
+
+    out = _export(tmp_path)
+    dst = tmp_path / "dst.db"
+    con = _make_db(dst)
+    con.commit()
+    con.close()
+    # install-manifest.json 在 <root> 下（= db.parent.parent），构造 backtest.checked=false
+    manifest = dst.parent.parent / "install-manifest.json"
+    manifest.write_text(json.dumps({"groups": [
+        {"id": "backtest", "checked": False},
+        {"id": "selection", "checked": True},
+    ]}), encoding="utf-8")
+
+    class _Engine:
+        class url:
+            database = str(dst)
+
+    monkeypatch.setattr("core.db.engine", _Engine())
+    monkeypatch.setattr(base_data, "seed_import_suppressed", lambda p: False)
+    result = bi.ensure_business_seed_imported(out)
+    assert result["status"] == "skipped"
+    assert result["reason"] == "group_unchecked_at_install"

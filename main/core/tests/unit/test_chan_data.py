@@ -22,6 +22,20 @@ import pytest
 # ---------------- fixtures ----------------
 
 @pytest.fixture
+def no_review_store(monkeypatch):
+    """隔离结果库：本文件 rebuild 用例验证归档文件/子进程语义，不测库命中。
+
+    测试库是进程级单文件（conftest 的 tq_test_<pid>.db），前序用例写入的
+    chan_review_run 会让「重算失败」用例被库短路成 ok（2026-12-21 P1）。
+    这里让结果库读写成为 no-op，强制这些用例走文件/子进程链路。
+    """
+    from core.chan import chan_review_store_service as store
+    monkeypatch.setattr(store, "find_run", lambda *a, **k: None)
+    monkeypatch.setattr(store, "latest_run", lambda *a, **k: None)
+    monkeypatch.setattr(store, "save_run", lambda *a, **k: None)
+
+
+@pytest.fixture
 def cache_dir(tmp_path, monkeypatch):
     """隔离的 vendored 缓存目录，绝不读写真实 vendor 缓存。"""
     d = tmp_path / "state" / "data_cache"
@@ -644,7 +658,7 @@ def test_health_flags_stale_cache(cache_dir, fake_tq, monkeypatch):
 
 # ---------------- rebuild：子进程隔离 ----------------
 
-def test_rebuild_review_runs_subprocess(monkeypatch, tmp_path):
+def test_rebuild_review_runs_subprocess(monkeypatch, tmp_path, no_review_store):
     """rebuild 必须以子进程跑 vendored main.py reconcile；进程内 import 是禁区。"""
     from core.chan import chan_review_service as rs
 
@@ -689,7 +703,7 @@ def test_rebuild_review_runs_subprocess(monkeypatch, tmp_path):
     assert "复盘 2026-11-20" in (out.get("markdown") or "")
 
 
-def test_rebuild_review_failure_keeps_error(monkeypatch, tmp_path):
+def test_rebuild_review_failure_keeps_error(monkeypatch, tmp_path, no_review_store):
     from core.chan import chan_review_service as rs
 
     reports = tmp_path / "reports"

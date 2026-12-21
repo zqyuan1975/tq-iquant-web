@@ -194,6 +194,43 @@ def test_rebuild_with_postmarket_never_shortcuts(monkeypatch):
     assert result.get("cached") is not True
 
 
+def test_rebuild_realtime_never_shortcuts(monkeypatch):
+    """当日 realtime 重算必须真跑子进程，不得命中库（2026-12-21 P2 回归）。
+
+    报告 09/10 节依赖当次持仓/操作快照，快照不在指纹内；同日重复点「重算该日」
+    若命中库会显示过期持仓结论。与 postmarket 一样禁止短路。
+    """
+    from core.chan import chan_review_service as review
+    from core.chan import chan_review_store_service as store
+
+    find_calls = []
+    orig_find = store.find_run
+
+    def _spy_find(db, ctx):
+        find_calls.append(1)
+        return orig_find(db, ctx)
+
+    monkeypatch.setattr(store, "find_run", _spy_find)
+    monkeypatch.setattr(review, "sh_today", lambda: FORMATTED)
+    monkeypatch.setattr(review, "_realtime_today_enabled", lambda: True)
+    ran = []
+
+    def _fake_run(*args, **kwargs):
+        ran.append(1)
+        class P:
+            returncode = 1
+            stdout = ""
+            stderr = "forced-fail"
+        return P()
+
+    monkeypatch.setattr(review.subprocess, "run", _fake_run)
+    _patch_env(monkeypatch)
+    result = review.rebuild_review(DAY)
+    assert not find_calls, "realtime 重算不得查库短路"
+    assert ran, "realtime 重算必须真跑子进程"
+    assert result.get("cached") is not True
+
+
 def test_signal_rows_roundtrip_keeps_full_row(monkeypatch):
     from core.chan import chan_review_store_service as store
     db = _db()

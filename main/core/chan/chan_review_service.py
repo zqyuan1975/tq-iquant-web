@@ -1631,9 +1631,12 @@ def rebuild_review(day: str,
     # 同一天三档口径各自独立指纹，互不覆盖；库不可用则完全走原链路。
     # 带 postmarket 的调用来自盘后调度：其报告 09/10 节依赖当次持仓/操作快照，
     # 每次内容不同且不在指纹里，必须真算，禁止短路（否则显示过期快照）。
+    # 当日 realtime 同理（2026-12-21 P2）：报告 09/10 节依赖当次持仓/操作快照，
+    # 而快照不在指纹内；同日重复点「重算该日」若命中库会返回旧持仓结论。
+    # 因此 postmarket 非空 或 realtime 为真时都禁短路。
     started = time.perf_counter()
     store_ctx = None
-    if postmarket is None:
+    if postmarket is None and not realtime:
         try:
             from . import chan_review_store_service as store
             from core.db import SessionLocal

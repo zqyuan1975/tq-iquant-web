@@ -84,6 +84,7 @@ BACKTEST_TABLES = (
 #: 取消回测或选股会把实盘会话依赖一起清掉。
 LIVE_DEPS_TABLES = (
     "portfolio_strategies",
+    "portfolio_pools",
     "strategies",
     "formulas",
     "formula_signals",
@@ -116,6 +117,9 @@ CHAN_TABLES = (
     "chan_order_sheet",
     "chan_backtest_run",
     "chan_audit_log",
+    # 复盘结果库（1.0.15）：随种子回灌的历史报告/信号，纳入运维清理与统计口径。
+    "chan_review_run",
+    "chan_review_signal",
     "board_industries",
     "board_runs",
     "board_industry_snapshots",

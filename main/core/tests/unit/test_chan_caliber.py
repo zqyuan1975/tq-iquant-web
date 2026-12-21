@@ -308,7 +308,12 @@ def test_rebuild_review_switch_off_forces_replay(monkeypatch):
 
 def test_get_review_reports_mode(monkeypatch, tmp_path):
     from core.chan import chan_review_service as review
+    from core.chan import chan_review_store_service as store
 
+    # 该用例验证「从归档 md 文本判定 mode」，不测库命中。测试库是进程级单文件，
+    # 前序用例写入的 2026-11-27 run 会让库优先读命中、mode 变 replay（2026-12-21 P1）。
+    monkeypatch.setattr(store, "find_run", lambda *a, **k: None)
+    monkeypatch.setattr(store, "latest_run", lambda *a, **k: None)
     monkeypatch.setattr(review, "_reports_dir", lambda: tmp_path)
     (tmp_path / "report_20261127.md").write_text("# 报告\n", encoding="utf-8")
     assert review.get_review("20261127")["mode"] == "realtime"

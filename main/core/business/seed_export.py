@@ -60,6 +60,10 @@ BUSINESS_TABLES = (
 POOL_REF_COLUMNS = {
     "portfolio_strategies": "stock_pool_id",
     "portfolio_pools": "pool_id",
+    # 策略级独立池（2026-12-21 P1）：strategies.stock_pool_id 同样 FK→stock_pools.id，
+    # 语义为「本策略独立池」。此前漏映射导致全新安装后 8 条策略的池 id 保留源码库
+    # 原值，在目标库指到错误的池（FK 合法所以长期潜伏）。必须与组合级一起按 code 重映射。
+    "strategies": "stock_pool_id",
 }
 #: 与种子同存的池元数据（只存在于种子文件内，导入时读取）：
 #: 记录被引用的池 id / code / name / source。导入端优先按 code 复用目标库已有池；
@@ -140,9 +144,23 @@ def export_business_seed(source: Path, out_gz: Path, *, keep_raw: bool = False,
         formula_ids = [r[0] for r in dst.execute(
             f"select distinct formula_id from strategies where portfolio_id in ({ps_ph}) "
             "and formula_id is not null", ps_ids)] if "strategies" in keep else []
-        pool_ids_seed = [r[0] for r in dst.execute(
-            f"select distinct stock_pool_id from portfolio_strategies "
-            f"where id in ({ps_ph}) and stock_pool_id is not null", ps_ids)]
+        # 池引用必须覆盖「组合级 + 策略级 + 多池关联」三处，否则导入端按 code
+        # 重映射时策略级池 id 找不到映射、静默保留源码原值（2026-12-21 P1）。
+        pool_ids_seed: set = set()
+        for table, col in (("portfolio_strategies", "stock_pool_id"),
+                           ("strategies", "stock_pool_id"),
+                           ("portfolio_pools", "pool_id")):
+            if table not in keep:
+                continue
+            table_cols = {r[1] for r in dst.execute(f'PRAGMA table_info("{table}")')}
+            id_col = "id" if table == "portfolio_strategies" else "portfolio_id"
+            if col not in table_cols or id_col not in table_cols:
+                continue
+            rows = dst.execute(
+                f"select distinct {col} from {table} "
+                f"where {id_col} in ({ps_ph}) and {col} is not null", ps_ids)
+            pool_ids_seed.update(r[0] for r in rows)
+        pool_ids_seed = sorted(pool_ids_seed)
 
         dst.execute("PRAGMA foreign_keys=OFF")
         # 删掉不在范围的行：回测表只留 completed；组合表只留被引用的。

@@ -84,18 +84,85 @@ def _read_meta(con: sqlite3.Connection) -> Dict[str, str]:
 
 
 def business_tables_empty(db_path: Path) -> bool:
-    """组合策略与回测主表是否都为空；缺表或任一行存在都视为已有数据。"""
+    """业务种子覆盖的所有表是否都为空；缺主表或任一行存在都视为已有数据。
+
+    2026-12-21 P3：此前只检查 portfolio_strategies/strategies/backtest_records 三张
+    主表，用户清空主表但保留 chan_review_* 等子表时会被误判为「全新安装」并再次
+    导入，遇到残留唯一键直接冲突回滚、每次启动重试。改为覆盖 BUSINESS_TABLES
+    全部实际存在的表，任一有行即跳过导入。缺表（老 schema 尚未迁移出该表）仍按
+    主表缺失判定，避免把正常老库误当空库。
+    """
     con = sqlite3.connect(str(db_path), timeout=10)
     try:
         tabs = _tables(con)
         for table in ("portfolio_strategies", "strategies", "backtest_records"):
             if table not in tabs:
                 return False
-            if con.execute(f'select count(*) from "{table}"').fetchone()[0]:
+        for table in BUSINESS_TABLES:
+            if table in tabs and con.execute(
+                    f'select count(*) from "{table}"').fetchone()[0]:
                 return False
         return True
     finally:
         con.close()
+
+
+def _backfill_pool_components(con: sqlite3.Connection) -> Dict[str, object]:
+    """补建空壳池后，从随包选股种子按池 id 回填成分（best-effort，不阻断导入）。
+
+    降级场景：选股种子因 schema 不一致未导入，业务种子按 code 元数据补建了池，
+    但只写 pool 行没有成分 → 重算回测为空（2026-12-21 P2）。两份种子同源导出
+    （源码库 dev.db），business_pool_map.seed_pool_id 即选股种子的 pool_id，
+    可直接按 id 关联；target_id 是目标库补建后新分配的池 id。
+    回填包在 try/except 内，任何失败只告警——补建本就是降级，绝不因成分回填
+    失败让业务种子整批回滚。
+    """
+    try:
+        from core.selection.seed_import import default_seed_path as sel_default
+    except Exception as exc:  # noqa: BLE001
+        return {"ok": False, "reason": f"selection module unavailable: {exc}"}
+    seed_gz = sel_default()
+    if seed_gz is None or not Path(seed_gz).exists():
+        return {"ok": False, "reason": "no_selection_seed"}
+    tmp_dir = Path(tempfile.mkdtemp(prefix="biz_pool_bf_"))
+    raw = tmp_dir / "selection.db"
+    try:
+        with gzip.open(seed_gz, "rb") as fin, raw.open("wb") as fout:
+            shutil.copyfileobj(fin, fout, length=1 << 20)
+        con.execute("DETACH DATABASE IF EXISTS sel_bf")
+        con.execute("ATTACH DATABASE ? AS sel_bf", (str(raw),))
+        sel_tabs = {r[0] for r in con.execute(
+            "select name from sel_bf.sqlite_master where type='table'")}
+        filled: Dict[str, int] = {}
+        for table, cols in (
+            ("stock_pool_stocks", "stock_code, stock_name"),
+            ("stock_pool_memberships",
+             "stock_code, effective_from, effective_to, source, note"),
+        ):
+            if table not in sel_tabs:
+                filled[table] = 0
+                continue
+            con.execute(
+                f'INSERT OR IGNORE INTO main."{table}" '
+                f'(pool_id, {cols}) '
+                f'SELECT m.target_id, s.{", s.".join(cols.split(", "))} '
+                f'FROM sel_bf."{table}" s '
+                f'JOIN temp.biz_pool_map m ON m.seed_pool_id = s.pool_id '
+                f'WHERE NOT EXISTS (SELECT 1 FROM main."{table}" t '
+                f'  WHERE t.pool_id = m.target_id)')
+            filled[table] = con.execute("select changes()").fetchone()[0]
+        con.execute("DETACH DATABASE sel_bf")
+        logger.warning("补建池成分回填：%s（来源 %s）", filled, seed_gz)
+        return {"ok": True, "filled": filled}
+    except Exception as exc:  # noqa: BLE001 — 降级路径，回填失败不影响业务种子
+        logger.warning("补建池成分回填失败（不影响业务种子）：%s", exc)
+        try:
+            con.execute("DETACH DATABASE IF EXISTS sel_bf")
+        except sqlite3.Error:
+            pass
+        return {"ok": False, "reason": str(exc)}
+    finally:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
 def import_business_seed(db_path: Path, seed_gz: Path) -> Dict[str, object]:
@@ -184,6 +251,9 @@ def import_business_seed(db_path: Path, seed_gz: Path) -> Dict[str, object]:
                 if created:
                     logger.warning(
                         "业务种子补建 %s 个股票池（选股种子未导入或 schema 不一致）", created)
+                    # 补建的是空壳池：尝试从选股种子回填成分，避免「有池无成分、
+                    # 重算回测为空」。best-effort，失败只告警不回滚（2026-12-21 P2）。
+                    _backfill_pool_components(con)
                 con.execute("DELETE FROM temp.biz_pool_map")
                 con.execute(
                     "INSERT INTO temp.biz_pool_map(seed_pool_id, code, target_id) "
@@ -219,8 +289,10 @@ def import_business_seed(db_path: Path, seed_gz: Path) -> Dict[str, object]:
                     con.execute(
                         f'INSERT INTO main."{table}" ({col_sql}) '
                         f'SELECT {col_sql} FROM seed."{table}"')
-                imported[table] = con.execute(
-                    f'select count(*) from main."{table}"').fetchone()[0]
+                # 用本次 INSERT 的影响行数（changes()）而非全表 count：目标库可能残留
+                # 上一轮导入的子表行（如用户清空回测主表但保留 chan_review_*），全表
+                # count 会把残留算进来导致误判不符、整批回滚并每次重试（2026-12-21 P3）。
+                imported[table] = con.execute("select changes()").fetchone()[0]
 
             for ddl in index_ddl:
                 con.execute(ddl)
@@ -258,10 +330,26 @@ def ensure_business_seed_imported(seed_path: Optional[Path] = None) -> Dict[str,
         return {"status": "no_seed"}
     from core.db import engine
     db_path = Path(engine.url.database)
+    # 2026-12-21 P2：业务种子必须遵循安装时的数据组勾选。
+    # ① 业务种子属于「回测与策略」组：用户未勾选时首启不得把 8 条预置策略/回测
+    #    灌回刚被 apply_group_selection 清空的库；
+    # ② 业务种子依赖选股种子按 code 建好池与成分：未勾选「条件选股历史」时选股
+    #    种子被抑制，业务种子也跳过，否则走「补建空壳池」降级路径，产生有池无
+    #    成分、重算回测为空的静默错误。
+    from core.base_data import data_group_checked, seed_import_suppressed
+    if not data_group_checked(db_path, "backtest"):
+        logger.warning("业务种子跳过：安装时未勾选「回测与策略」数据组")
+        return {"status": "skipped", "reason": "group_unchecked_at_install"}
+    if seed_import_suppressed(db_path):
+        logger.warning("业务种子跳过：安装时未勾选「条件选股历史」（依赖其池与成分）")
+        return {"status": "skipped", "reason": "selection_group_unchecked"}
     if not business_tables_empty(db_path):
         logger.info("业务种子跳过：本地已有组合策略或回测数据（不覆盖）")
         return {"status": "skipped", "reason": "existing_data"}
     result = import_business_seed(db_path, path)
+    if result.get("status") == "skipped":
+        logger.info("业务种子跳过：%s", result.get("reason"))
+        return result
     logger.info("业务种子导入完成：%s 行，%s 秒（%s）",
                 result["rows"], result["seconds"], result["seed"])
     return result

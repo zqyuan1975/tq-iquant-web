@@ -342,6 +342,9 @@ def ensure_seed_imported(seed_path: Optional[Path] = None) -> Dict[str, object]:
         logger.info("条件选股种子跳过：本地已有选股数据（不覆盖）")
         return {"status": "skipped", "reason": "existing_data"}
     result = import_seed(db_path, path)
+    if result.get("status") == "skipped":
+        logger.info("条件选股种子跳过：%s", result.get("reason"))
+        return result
     logger.info("条件选股种子导入完成：%s 行，%s 秒（%s）",
                 result["rows"], result["seconds"], result["seed"])
     return result

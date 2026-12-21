@@ -181,6 +181,24 @@ def seed_import_suppressed(db_path: Path) -> bool:
     return (Path(db_path).parent.parent / SUPPRESS_FILE).is_file()
 
 
+def data_group_checked(db_path: Path, group_id: str) -> bool:
+    """安装时是否勾选了某数据组（读 install-manifest.json 的 groups[].checked）。
+
+    业务种子（组合策略+回测）属于 backtest 组：用户不勾选该组时，首启不得把
+    随包预置的 8 条策略/回测灌回刚被清空的库（2026-12-21 P2）。无清单（源码
+    模式/老安装）或缺该组条目时返回 True——不阻断、保持向后兼容。
+    """
+    manifest = Path(db_path).parent.parent / "install-manifest.json"
+    try:
+        data = json.loads(manifest.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return True
+    for g in data.get("groups") or []:
+        if isinstance(g, dict) and g.get("id") == group_id:
+            return bool(g.get("checked", True))
+    return True
+
+
 def record_applied(data_root: Path, source: dict) -> None:
     """把首启实际采用的数据来源回写到 install-manifest.json（安装器已写基础字段）。"""
     path = Path(data_root) / "install-manifest.json"
