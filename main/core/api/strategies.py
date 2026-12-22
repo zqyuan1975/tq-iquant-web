@@ -199,8 +199,10 @@ class PortfolioCreate(BaseModel):
     # 不动已有值，新建由 ORM 默认兜底。
     volume_limit_enabled: bool | None = True
     volume_limit_ratio: float | None = 0.05
-    # 分钟级单次可下单量（实盘，2026-11-19）：默认 0.04（与前端/ORM 一致）；
-    # NULL=未配置 → 引擎回落 volume_limit_ratio；0=关闭分钟闸门（只保留日线口径）。
+    # 分钟级单次可下单量（实盘，2026-11-19）：组合级默认 0.04（与前端/ORM 一致）。
+    # 引擎类默认 0.04（``Portfolio.minute_volume_limit_ratio``）；NULL=未配置 →
+    # 回落 ``volume_limit_ratio``；0=关闭分钟闸门（只保留日线口径）。
+    # 原注释「NULL→引擎默认 0.10」已过时（2026-12-22 核对实际代码后修正）。
     minute_volume_limit_ratio: float | None = 0.04
     # #4 自适应滑点（回测，默认开，2026-12-22 对齐）：默认 True，冲击系数 0.10。
     adaptive_slippage_enabled: bool | None = True
