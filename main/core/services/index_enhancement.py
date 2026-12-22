@@ -245,6 +245,14 @@ def run_index_enhancement(db: Session, config_id: int,
             if not sat_record_id:
                 raise RuntimeError(sat_result.get("error") or "卫星回测未产出记录")
             detail = get_record_detail(db, sat_record_id) or {}
+            # 卫星公式执行失败（如 ErrorId=19 部分结果被拒）时，回测记录仍可能
+            # status=completed 且有全现金快照，合成会产出「零成交伪完整」指增结果。
+            # 直接在编排层拒绝，避免污染 run 历史。
+            sat_warnings = (detail.get("record") or {}).get("warnings") or []
+            formula_failed = [w for w in sat_warnings
+                              if "公式执行失败" in str(w)]
+            if formula_failed:
+                raise RuntimeError("卫星腿" + str(formula_failed[0]))
             sat_equity = {
                 date.fromisoformat(str(s["snap_date"])[:10]): float(s["total_value"])
                 for s in (detail.get("snapshots") or [])

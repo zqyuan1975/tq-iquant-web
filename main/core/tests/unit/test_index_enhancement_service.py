@@ -136,6 +136,33 @@ def test_run_failure_persists_error(monkeypatch):
     assert "行情不可用" in res["error_message"]
 
 
+def test_satellite_formula_failure_rejects_run(monkeypatch):
+    """卫星腿公式执行失败（如 ErrorId=19 部分结果被拒）时不得产出伪完整指增 run。"""
+    db, ps = _db()
+    cfg, _ = svc.create_config(db, {"name": "x", "portfolio_strategy_id": ps.id})
+    rec = BacktestRecord(
+        portfolio_strategy_id=ps.id, name="卫星", start_date=date(2026, 1, 5),
+        end_date=date(2026, 1, 14), status="completed",
+    )
+    db.add(rec)
+    db.commit()
+    db.refresh(rec)
+    monkeypatch.setattr(svc, "run_backtest", lambda *a, **kw: {"record_id": rec.id})
+    monkeypatch.setattr(svc, "get_record_detail", lambda *a, **kw: {
+        "record": {
+            "warnings": [
+                "策略「创懿积恒中证500绝对收益」(1d) 公式执行失败："
+                "ErrorId=19 公式执行返回数据过多，未能完整加载全部股票；已拒绝部分结果"
+            ]
+        },
+        "snapshots": [],
+        "trades": [],
+    })
+    res = svc.run_index_enhancement(db, cfg["id"], date(2026, 1, 5), date(2026, 1, 14))
+    assert res["status"] == "failed"
+    assert "ErrorId=19" in res["error_message"]
+
+
 def test_legacy_run_backfills_relative_metrics_and_api_prefix():
     """老 run 缺相对收益字段时按日序列补齐；路由遵循全站 /api 前缀规范。"""
     from core.api.index_enhancement import router
