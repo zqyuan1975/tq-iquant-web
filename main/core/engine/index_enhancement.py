@@ -120,6 +120,15 @@ def normalize_config(data: dict) -> tuple[dict, Optional[tuple[int, str]]]:
             patch["satellite_time_stop_bars"] = bars
     if "enabled" in data:
         patch["enabled"] = bool(data.get("enabled"))
+    # 卫星退出模式与最长持有天数必须成对（2026-12-22，与实盘/回测同口径）：
+    # signal/hybrid 缺天数会静默退化成纯公式退出，直接 400 拒绝。
+    if patch["satellite_exit_mode"] in ("signal", "hybrid") and not (
+            patch.get("satellite_time_stop_bars")
+            and patch["satellite_time_stop_bars"] > 0):
+        return None, (
+            400,
+            "satellite_exit_mode=%s 必须同时设置正的 satellite_time_stop_bars"
+            % patch["satellite_exit_mode"])
     return patch, None
 
 

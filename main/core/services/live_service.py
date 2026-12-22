@@ -3564,7 +3564,8 @@ def normalize_mismatched_risk(value) -> Optional[bool]:
     return None
 
 
-def normalize_session_exit_mode(data: dict):
+def normalize_session_exit_mode(data: dict, current_mode=None,
+                                current_bars=None):
     """会话退出模式归一（create / PUT 共用）；返回 (patch, (status, message) | None)。
 
     与回测 exit_mode 同口径，但存会话列、不落策略表：
@@ -3573,6 +3574,9 @@ def normalize_session_exit_mode(data: dict):
       其余必须严格属于 EXIT_MODES，非法值 400 拒绝，不静默回落。
     - time_stop_bars：None / 空串 = 未设置；非正数（与回测一致）归一为 None；
       非整数 400。
+    - 跨字段（2026-12-22）：signal / hybrid 必须同时有正的最长持有天数。
+      校验用「本次 patch + 会话现值」的生效组合，避免只改其中一个字段绕过；
+      缺天数会静默退化成纯公式退出，故直接 400。
     """
     patch: dict = {}
     if "exit_mode" in data:
@@ -3594,6 +3598,14 @@ def normalize_session_exit_mode(data: dict):
             except (TypeError, ValueError):
                 return None, (400, "time_stop_bars 须为正整数")
             patch["time_stop_bars"] = bars if bars > 0 else None
+    eff_mode = patch.get("exit_mode", current_mode)
+    eff_bars = patch.get("time_stop_bars", current_bars)
+    if eff_mode in ("signal", "hybrid") and not (
+            eff_bars is not None and int(eff_bars) > 0):
+        return None, (
+            400,
+            "exit_mode=%s 必须同时设置正的 time_stop_bars（最长持有交易日）"
+            % eff_mode)
     return patch, None
 
 
@@ -3623,6 +3635,12 @@ def apply_session_exit_mode(port, session) -> tuple:
     存量会话与注入前逐字一致。
     """
     mode, bars, source = resolve_session_exit_mode(session)
+    if mode in ("signal", "hybrid") and bars is None:
+        # 存量会话可能早于「必填天数」校验（2026-12-22 前允许为空）：不静默，
+        # 明确告警说明该会话实际按「关风控 + 无时间止损」运行，需重新设置。
+        logger.warning(
+            "会话退出模式=%s 但 time_stop_bars 为空：按纯公式退出运行（无时间止损）；"
+            "请重新设置最长持有交易日", mode)
     for ctx in getattr(port, "strategies", ()):  # type: ignore[arg-type]
         srm = getattr(ctx, "strategy_risk", None)
         if srm is not None:
@@ -3806,8 +3824,10 @@ def create_session(db: Session, data: dict, mode: str) -> dict:
     advance_close_enabled, advance_close_time = normalize_advance_close(data)
     # G2：盘前参数会话级覆盖（非法值由 API 层 400；服务层只取合法键）
     pre_open_patch, _ = normalize_pre_open_overrides(data)
-    # 退出模式（NULL=live）：非法值由 API 层 400，服务层兜底取合法键
-    exit_patch, _ = normalize_session_exit_mode(data)
+    # 退出模式（NULL=live）：非法值/缺天数由 API 层 400；服务层同口径兜底拒绝
+    exit_patch, exit_error = normalize_session_exit_mode(data)
+    if exit_error:
+        raise ValueError(exit_error[1])
     # 资金基准（2026-11-16）：live_capital 语义 = 实盘资金基准（真实总资产口径）。
     # baseline_mode：total_asset=起账即用真实总资产（默认）/ manual=显式填写；
     # 兼容旧叫法 adopt_actual（统一映射到 total_asset），不出现两套口径。
@@ -4286,7 +4306,11 @@ def _normalize_session_patch(db: Session, data: dict,
         patch["gate_recheck_on_execute"] = bool(
             data.get("gate_recheck_on_execute"))
     if "exit_mode" in data or "time_stop_bars" in data:
-        exit_patch, exit_error = normalize_session_exit_mode(data)
+        # 合并会话现值做跨字段校验：只改其中一个也不能把 signal/hybrid 的天数清空
+        exit_patch, exit_error = normalize_session_exit_mode(
+            data,
+            current_mode=getattr(session, "exit_mode", None),
+            current_bars=getattr(session, "time_stop_bars", None))
         if exit_error:
             return None, exit_error
         patch.update(exit_patch)

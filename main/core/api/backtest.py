@@ -646,6 +646,15 @@ def _validate_backtest_request(req: BacktestRequest) -> Optional[str]:
             None, "", "same_day_bar", "prev5d_avg"):
         return (f"slippage_caliber 仅支持 same_day_bar/prev5d_avg"
                 f"（None=same_day_bar），收到 {req.slippage_caliber!r}")
+    # 退出模式（2026-12-22）：非法值 400，不再静默回落 live；
+    # signal/hybrid 必须配正的最长持有天数，否则会静默退化成纯公式退出。
+    from core.engine.risk_manager import EXIT_MODES as _EXIT_MODES
+    if req.exit_mode not in _EXIT_MODES:
+        return f"exit_mode 仅支持 {'/'.join(_EXIT_MODES)}，收到 {req.exit_mode!r}"
+    if req.exit_mode in ("signal", "hybrid") and not (
+            req.time_stop_bars is not None and req.time_stop_bars > 0):
+        return (f"exit_mode={req.exit_mode} 必须同时提供正的 time_stop_bars"
+                f"（最长持有交易日），收到 {req.time_stop_bars!r}")
     return None
 
 

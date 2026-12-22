@@ -43,6 +43,8 @@ def test_normalize_config_defaults_and_validation():
         {"rebalance_mode": "monthly"},
         {"satellite_exit_mode": "bogus"},
         {"satellite_time_stop_bars": 0},
+        # signal/hybrid 必填天数（2026-12-22）：显式清空也要拒绝
+        {"satellite_exit_mode": "signal", "satellite_time_stop_bars": None},
         {"rebalance_threshold": -0.01},
         {"etf_commission_rate": -1},
     ):

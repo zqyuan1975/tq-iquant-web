@@ -1892,6 +1892,13 @@ async function create() {
     return
   }
   createError.value = ''
+  // 退出模式跨字段校验（2026-12-22）：signal/hybrid 必须填正天数，
+  // 否则后端 400（且历史上会静默退化成纯公式退出）。
+  if ((form.value.exit_mode === 'hybrid' || form.value.exit_mode === 'signal')
+    && normalizedTimeStopBars(form.value.time_stop_bars) === null) {
+    createError.value = 'signal / hybrid 退出模式必须填写最长持有交易日（正整数）'
+    return
+  }
   const biasRaw = form.value.pre_open_auction_price_bias_pct
   const bias = (biasRaw === null || biasRaw === undefined || biasRaw === '')
     ? null : Number(biasRaw)
@@ -2653,8 +2660,14 @@ async function switchToBackup() {
 }
 async function submitEdit() {
   if (!editModal.value) return
-  editSaving.value = true
   editError.value = ''
+  // 与新建同口径：signal/hybrid 必填正天数，避免保存后被后端 400 或静默退化
+  if ((editForm.value.exit_mode === 'hybrid' || editForm.value.exit_mode === 'signal')
+    && normalizedTimeStopBars(editForm.value.time_stop_bars) === null) {
+    editError.value = 'signal / hybrid 退出模式必须填写最长持有交易日（正整数）'
+    return
+  }
+  editSaving.value = true
   editResult.value = null
   try {
     const res = await updateLiveSession(editModal.value.id, {
@@ -4967,7 +4980,7 @@ onUnmounted(() => {
           <option v-for="o in EXIT_MODE_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
         </select>
         <div v-if="form.exit_mode === 'hybrid' || form.exit_mode === 'signal'">
-          <label class="opt-sub-label">最长持有交易日（&gt;0 生效）</label>
+          <label class="opt-sub-label">最长持有交易日（&gt;0，signal / hybrid 必填）</label>
           <input v-model="form.time_stop_bars" type="number" min="1" max="1000"
             placeholder="例如 20" data-field="time_stop_bars" />
         </div>
@@ -4976,6 +4989,7 @@ onUnmounted(() => {
           <code>signal</code> 会关闭止损/止盈/移动止损、仅按固定交易日平仓，实盘建议先用 <code>alert</code> 观察；
           <code>time_stop</code> 用 CLOSE 全平，不进风控冷静期，柜台导入存量仓无买入时间时不触发（安全降级），
           卖出仍走 T+1/涨跌停/审批全套闸门。运行中会话改动<b>下次启动生效</b>。
+          <b>signal / hybrid 必须同时填写最长持有交易日（正整数）</b>，缺省会被后端拒绝保存。
         </p>
       </div>
       <div class="opt-block">
@@ -5347,7 +5361,7 @@ onUnmounted(() => {
           · 来源：{{ editModal.exit_mode_source === 'session' ? '本会话显式设置' : '默认 live' }}
         </p>
         <template v-if="editForm.exit_mode === 'hybrid' || editForm.exit_mode === 'signal'">
-          <label>最长持有交易日（&gt;0 生效）</label>
+          <label>最长持有交易日（&gt;0，signal / hybrid 必填）</label>
           <input v-model="editForm.time_stop_bars" type="number" min="1" max="1000"
             placeholder="例如 20" data-field="edit-time-stop-bars" />
         </template>

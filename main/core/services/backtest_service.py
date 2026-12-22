@@ -6923,6 +6923,19 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         # 必须落日志：本分支不写 record，若只回 dict 使用者会看到「点发起后毫无反应」
         logger.warning("回测被安全防护 preflight 拒绝：%s", _sec_err[1])
         return {"status": "failed", "error": _sec_err[1]}
+    # 退出模式校验提前到取数/写库之前（2026-12-22）：非法值或 signal/hybrid 缺
+    # time_stop_bars 一律 ValueError（路由层转 400），不落 running 记录。
+    from core.engine.risk_manager import EXIT_MODES as _EXIT_MODES
+    _exit_mode_req = getattr(req, "exit_mode", "live") or "live"
+    if _exit_mode_req not in _EXIT_MODES:
+        raise ValueError(
+            "exit_mode 仅支持 %s，收到 %r" % ("/".join(_EXIT_MODES), _exit_mode_req))
+    _req_bars = getattr(req, "time_stop_bars", None)
+    if _exit_mode_req in ("signal", "hybrid") and not (
+            _req_bars is not None and int(_req_bars) > 0):
+        raise ValueError(
+            "exit_mode=%s 必须同时提供正的 time_stop_bars，收到 %r"
+            % (_exit_mode_req, _req_bars))
     strategies = (
         db.query(Strategy)
         .filter_by(portfolio_id=ps.id)
@@ -7048,12 +7061,9 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
     daily_loss_basis = _basis_req if _basis_req in ("equity", "initial") else (
         getattr(ps, "daily_loss_basis", None) or "equity"
     )
-    # 回测退出模式（run 级，默认 live）：非法值回落 live；time_stop_bars 非正数
-    # 由 StrategyRiskManager 内部视为关闭。不写策略/组合表，仅内存注入。
-    from core.engine.risk_manager import EXIT_MODES as _EXIT_MODES
-    _exit_mode_req = getattr(req, "exit_mode", "live") or "live"
-    exit_mode = _exit_mode_req if _exit_mode_req in _EXIT_MODES else "live"
-    time_stop_bars = getattr(req, "time_stop_bars", None)
+    # 回测退出模式（run 级，默认 live）：合法性已在入口处校验，这里只取生效值。
+    exit_mode = _exit_mode_req
+    time_stop_bars = _req_bars
     # 快照用的生效值：组合默认 or run 级覆盖（fee_reserve 仅 run 级）
     eff_adaptive = (
         bool(adaptive_slippage_enabled)

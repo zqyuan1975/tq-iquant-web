@@ -79,6 +79,30 @@ def test_normalize_rejects_illegal_mode_and_bars():
     assert set(EXIT_MODES) == {"live", "signal", "trailing", "hybrid"}
 
 
+def test_normalize_requires_time_stop_bars_for_signal_and_hybrid():
+    """signal/hybrid 必填正天数（2026-12-22）：缺省/清空不再被接受。"""
+    for mode in ("signal", "hybrid"):
+        patch, error = svc.normalize_session_exit_mode({"exit_mode": mode})
+        assert patch is None and error[0] == 400 and "time_stop_bars" in error[1]
+        patch, error = svc.normalize_session_exit_mode(
+            {"exit_mode": mode, "time_stop_bars": None})
+        assert patch is None and error[0] == 400
+        patch, error = svc.normalize_session_exit_mode(
+            {"exit_mode": mode, "time_stop_bars": 0})
+        assert patch is None and error[0] == 400
+    # 只改模式时沿用会话现值天数
+    patch, error = svc.normalize_session_exit_mode(
+        {"exit_mode": "hybrid"}, current_mode="live", current_bars=15)
+    assert error is None and patch["exit_mode"] == "hybrid"
+    # 只改天数时不能把 hybrid 的天数清空（合并现值后校验）
+    patch, error = svc.normalize_session_exit_mode(
+        {"time_stop_bars": None}, current_mode="hybrid", current_bars=15)
+    assert patch is None and error[0] == 400
+    # live/trailing 不要求天数
+    patch, error = svc.normalize_session_exit_mode({"exit_mode": "trailing"})
+    assert error is None and patch["exit_mode"] == "trailing"
+
+
 def test_resolve_defaults_to_live_and_ignores_bad_values():
     assert svc.resolve_session_exit_mode(
         SimpleNamespace(exit_mode=None, time_stop_bars=None)) == (
@@ -172,6 +196,18 @@ def test_stopped_session_edit_applies_immediately():
     assert result["effective_at"] == "now"
     row = db.query(LiveSession).filter_by(id=sid).first()
     assert (row.exit_mode, row.time_stop_bars) == ("signal", 20)
+
+
+def test_update_rejects_clearing_bars_of_hybrid_session():
+    """存量 hybrid 会话只改天数（清空）→ 400，不允许静默退化成无时间止损。"""
+    db = _db()
+    sid = _session(db, exit_mode="hybrid", time_stop_bars=20)["id"]
+    ok, result = svc.update_session(
+        db, sid, {"time_stop_bars": None}, {})
+    assert ok is False
+    assert result[0] == 400 and "time_stop_bars" in result[1]
+    row = db.query(LiveSession).filter_by(id=sid).first()
+    assert (row.exit_mode, row.time_stop_bars) == ("hybrid", 20)
 
 
 # --- 理论 vs 实盘漂移告警 --------------------------------------------------

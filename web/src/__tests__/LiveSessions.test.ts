@@ -3511,7 +3511,7 @@ describe('LiveSessions — 会话级退出模式（与回测四模式同口径�
     w.unmount()
   })
 
-  it('新建选 signal 但不填天数 → time_stop_bars=null（不猜测默认值）', async () => {
+  it('新建选 signal 但不填天数 → 拦截提交并提示必填（不再提交 null）', async () => {
     ;(getLiveSessions as any).mockResolvedValue([stoppedSession])
     ;(getPortfolios as any).mockResolvedValue(mockPortfolios)
     const w = mount(LiveSessions)
@@ -3524,9 +3524,30 @@ describe('LiveSessions — 会话级退出模式（与回测四模式同口径�
     await w.findAll('button').find((b) => b.text().includes('确认'))!.trigger('click')
     await flushPromises()
 
-    expect(createLiveSession).toHaveBeenCalledWith(expect.objectContaining({
-      exit_mode: 'signal', time_stop_bars: null,
-    }))
+    expect(createLiveSession).not.toHaveBeenCalled()
+    expect(w.find('[data-test="baseline-error"]').text()).toContain('最长持有交易日')
+    w.unmount()
+  })
+
+  it('编辑切到 hybrid 但清空天数 → 拦截保存并提示', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([{
+      ...stoppedSession,
+      exit_mode: 'hybrid', time_stop_bars: 15,
+      exit_mode_effective: 'hybrid', time_stop_bars_effective: 15,
+      exit_mode_source: 'session',
+    }])
+    ;(getPortfolios as any).mockResolvedValue(mockPortfolios)
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    await w.find('[data-test="session-edit-open"]').trigger('click')
+    await flushPromises()
+    await w.find('input[data-field="edit-time-stop-bars"]').setValue('')
+    await w.find('[data-test="session-edit-save"]').trigger('click')
+    await flushPromises()
+
+    expect(updateLiveSession).not.toHaveBeenCalled()
+    expect(w.find('[data-test="session-edit-error"]').text()).toContain('最长持有交易日')
     w.unmount()
   })
 

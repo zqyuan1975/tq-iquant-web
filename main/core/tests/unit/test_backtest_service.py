@@ -116,7 +116,8 @@ class _Req:
                  daily_close_peak_enabled=False, liquidity_caliber=None,
                  slippage_caliber=None, max_order_amount=None,
                  execution_profile=None, limit_fill_enabled=False,
-                 is_oos_gate_enabled=False, oos_gate_min_ratio=0.5):
+                 is_oos_gate_enabled=False, oos_gate_min_ratio=0.5,
+                 exit_mode="live", time_stop_bars=None):
         self.name = name
         self.start_date = start
         self.end_date = end
@@ -136,6 +137,8 @@ class _Req:
         self.limit_fill_enabled = limit_fill_enabled
         self.is_oos_gate_enabled = is_oos_gate_enabled
         self.oos_gate_min_ratio = oos_gate_min_ratio
+        self.exit_mode = exit_mode
+        self.time_stop_bars = time_stop_bars
 
 
 def _req(**kw):
@@ -5092,6 +5095,27 @@ def test_build_params_snapshot_sanitizes_invalid_exit_mode():
     snap = json.loads(svc.build_params_snapshot(ps, exit_mode="bogus", time_stop_bars=-3))
     assert snap["exit_mode"] == "live"
     assert snap["time_stop_bars"] is None
+
+
+def test_run_backtest_rejects_illegal_exit_mode_without_writing_record(db_session):
+    """回测侧非法 exit_mode 与实盘一致：入口处拒绝（路由层 400），不落 running 记录。"""
+    ps, _ = _seed(db_session)
+    with pytest.raises(ValueError) as err:
+        svc.run_backtest(db_session, ps, _req(exit_mode="bogus"))
+    assert "exit_mode" in str(err.value)
+    assert db_session.query(BacktestRecord).count() == 0
+
+
+def test_run_backtest_rejects_hybrid_without_time_stop_bars(db_session):
+    """signal/hybrid 缺 time_stop_bars 不再静默退化成纯公式退出。"""
+    ps, _ = _seed(db_session)
+    for mode in ("signal", "hybrid"):
+        with pytest.raises(ValueError) as err:
+            svc.run_backtest(db_session, ps, _req(exit_mode=mode))
+        assert "time_stop_bars" in str(err.value)
+    with pytest.raises(ValueError):
+        svc.run_backtest(db_session, ps, _req(exit_mode="hybrid", time_stop_bars=0))
+    assert db_session.query(BacktestRecord).count() == 0
 
 
 def _exit_trade(sid, code, tt, name, price, qty, dt, commission=Decimal("0")):
