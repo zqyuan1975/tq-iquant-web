@@ -68,27 +68,29 @@ class PortfolioStrategy(Base):
     # #1 涨跌停约束（回测成交步）：True=涨停买不进/跌停卖不出（延后重试）。
     # 默认开（含 ORM/server 默认）——无约束回测会系统性高估可成交性；旧组合由迁移置 1。
     price_limit_check_enabled = Column(Boolean, default=True, server_default="1", nullable=False)
-    # #2 成交量/流动性约束（回测成交步，可选默认关）：单笔 ≤ 前 5 个交易日日均量
-    # （股）× ratio；回测/实盘统一口径，严格不含当日（无前视）。
-    volume_limit_enabled = Column(Boolean, default=False, server_default="0", nullable=False)
-    volume_limit_ratio = Column(Numeric(4, 2), default=0.10, server_default="0.10", nullable=False)
+    # #2 成交量/流动性约束（回测成交步，默认开，2026-12-22 对齐）：单笔 ≤ 前 5 个
+    # 交易日日均量（股）× ratio；回测/实盘统一口径，严格不含当日（无前视）。
+    # 前端/请求 Schema/ORM 三处默认一致：enabled=True、ratio=0.05。
+    volume_limit_enabled = Column(Boolean, default=True, server_default="1", nullable=False)
+    volume_limit_ratio = Column(Numeric(4, 2), default=0.05, server_default="0.05", nullable=False)
     # 分钟级「单次可下单量」比例（实盘专用，2026-11-19）：单次提交 ≤ 最近完成
     # 1m bar 量 × 本比例；缩掉的残量进当日补单队列按后续 bar 续发。
-    # 与 volume_limit_ratio 分离，避免把日线 4% 直接套到分钟单上。
-    # NULL=未配置（引擎回落 0.10）；0=关闭分钟闸门（只保留日线口径）。
-    minute_volume_limit_ratio = Column(Numeric(5, 4), nullable=True)
+    # 与 volume_limit_ratio 分离；组合级默认 0.04（与前端/请求 Schema 一致）。
+    # NULL=未配置（引擎回落 volume_limit_ratio）；0=关闭分钟闸门（只保留日线口径）。
+    minute_volume_limit_ratio = Column(
+        Numeric(5, 4), default=0.04, server_default="0.0400", nullable=True)
     # 回测成交量闸门的流动性口径（2026-12-05）：same_day_bar=成交当根 bar 量
     # （改动前行为，含当日）；prev5d_avg=成交日之前 5 个交易日日均量（不含当日、
     # 无前视，与实盘同口径）。NULL=未配置 → 回落 same_day_bar，旧行为逐字不变。
     # 组合级默认值；回测弹窗显式选择时以 run 级为准（run 级 > 组合级 > 默认）。
     liquidity_caliber = Column(String(16), nullable=True)
-    # #4 自适应滑点（回测成交步，可选默认关）：开启后有效滑点 =
+    # #4 自适应滑点（回测成交步，默认开，2026-12-22 对齐）：开启后有效滑点 =
     # slippage + slippage_impact_coef × 订单股数/bar成交量(股)，封顶 0.10，
     # 模拟市场冲击成本（订单量占成交量比例越大滑点越高）。TQ Volume 单位=股
     # （Amount 单位=万元），与执行引擎同量纲，不再乘 100（早年按「手」计量的
     # 遗留口径已废止）。与 volume_limit 天然协同（先缩量后按缩量后 quantity
-    # 算冲击）。默认关行为与原逻辑一致。
-    adaptive_slippage_enabled = Column(Boolean, default=False, server_default="0", nullable=False)
+    # 算冲击）。前端/请求 Schema/ORM 三处默认一致：enabled=True。
+    adaptive_slippage_enabled = Column(Boolean, default=True, server_default="1", nullable=False)
     slippage_impact_coef = Column(Numeric(6, 4), default=0.10, server_default="0.1000", nullable=False)
     # 自适应滑点的分母口径（2026-12-05）：same_day_bar=成交当根 bar 全天量
     # （旧行为，日线含当日、参与率偏低）；prev5d_avg=成交日之前 5 个交易日

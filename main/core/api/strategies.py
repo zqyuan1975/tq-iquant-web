@@ -70,8 +70,10 @@ class StrategyItem(BaseModel):
     master_strategy_id: int | None = None  # 0=本批第N个；正整数=已存在 id；None=无
     stock_pool_id: int | None = None  # None=继承组合级
     slave_exit_mode: str = "independent"  # independent|follow_master（仅 slave 有意义）
-    # 默认值与前端新建弹窗对齐（2026-12-22）：1.0/20/0.05 自洽（20×5%=100%），
-    # add_position_threshold=-1 表示任何价都加（与页面一致）。
+    # 默认值与前端新建弹窗对齐（2026-12-22）：1.0/20/0.05 自洽（20×5%=100%）。
+    # add_position_threshold=-1（默认）：ADD 信号跳过「回撤阈值」闸门，任何价都加；
+    # 参数扰动（sensitivity）不生成该字段，避免 -1 被当成数值参与扰动。
+    # 裁定来源：2026-12-22 本轮核查——保留 -1 为默认，仅在此写明含义与出处。
     capital_ratio: float = 1.0
     max_positions: int = 20
     single_open_ratio: float = 0.05
@@ -192,14 +194,16 @@ class PortfolioCreate(BaseModel):
     trading_session: str = "full"
     # #1 涨跌停校验（回测成交 + 实盘下单前置）：None=新建默认开启/编辑不动；显式 bool=按值设置
     price_limit_check_enabled: bool | None = None
-    # #2 成交量/流动性约束（回测，默认关）：None=不动（新建落默认 False/0.10）
-    volume_limit_enabled: bool | None = None
-    volume_limit_ratio: float | None = None
-    # 分钟级单次可下单量（实盘，2026-11-19）：None=不动（新建 NULL→引擎默认
-    # 0.10）；0=关闭分钟闸门（只保留日线口径）。
-    minute_volume_limit_ratio: float | None = None
-    # #4 自适应滑点（回测，默认关）：None=不动（新建落默认 False/0.10）
-    adaptive_slippage_enabled: bool | None = None
+    # #2 成交量/流动性约束（回测，默认开，2026-12-22 与前端/ORM 对齐）：
+    # 默认 enabled=True、ratio=0.05；请求未携带（model_fields_set 不含）时编辑
+    # 不动已有值，新建由 ORM 默认兜底。
+    volume_limit_enabled: bool | None = True
+    volume_limit_ratio: float | None = 0.05
+    # 分钟级单次可下单量（实盘，2026-11-19）：默认 0.04（与前端/ORM 一致）；
+    # NULL=未配置 → 引擎回落 volume_limit_ratio；0=关闭分钟闸门（只保留日线口径）。
+    minute_volume_limit_ratio: float | None = 0.04
+    # #4 自适应滑点（回测，默认开，2026-12-22 对齐）：默认 True，冲击系数 0.10。
+    adaptive_slippage_enabled: bool | None = True
     slippage_impact_coef: float | None = None
     # 回测流动性口径（组合级默认）：None=同旧行为 same_day_bar（成交当根 bar 量，
     # 含当日）；prev5d_avg=前 5 个交易日日均量（严格不含当日）。回测弹窗 run 级
@@ -740,8 +744,10 @@ class StrategyCreate(BaseModel):
     master_strategy_id: int | None = None  # 已存在的同组合 master id
     stock_pool_id: int | None = None  # None=继承组合级
     slave_exit_mode: str = "independent"  # independent|follow_master（仅 slave 有意义）
-    # 默认值与前端新建弹窗对齐（2026-12-22）：1.0/20/0.05 自洽（20×5%=100%），
-    # add_position_threshold=-1 表示任何价都加（与页面一致）。
+    # 默认值与前端新建弹窗对齐（2026-12-22）：1.0/20/0.05 自洽（20×5%=100%）。
+    # add_position_threshold=-1（默认）：ADD 信号跳过「回撤阈值」闸门，任何价都加；
+    # 参数扰动（sensitivity）不生成该字段，避免 -1 被当成数值参与扰动。
+    # 裁定来源：2026-12-22 本轮核查——保留 -1 为默认，仅在此写明含义与出处。
     capital_ratio: float = 1.0
     max_positions: int = 20
     single_open_ratio: float = 0.05

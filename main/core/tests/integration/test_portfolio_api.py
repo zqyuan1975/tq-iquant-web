@@ -205,6 +205,40 @@ def test_create_portfolio_with_strategies(client):
     db.close()
 
 
+def test_portfolio_risk_defaults_aligned_and_edit_semantics(client):
+    """组合级默认值三处一致（#12）：成交量约束开/0.05、分钟 0.04、自适应滑点开。
+
+    同时锁定编辑语义：未携带这些字段 → 不动已有值（不被默认值反向覆盖）；
+    显式 False / 0 是合法关闭配置，必须原样落库。
+    """
+    c, Session = client
+    db = Session()
+    _seed_pool(db); _seed_formula(db)
+    db.close()
+
+    data = c.post("/api/portfolios", json=_create_payload()).json()["data"]
+    assert data["volume_limit_enabled"] is True
+    assert float(data["volume_limit_ratio"]) == 0.05
+    assert float(data["minute_volume_limit_ratio"]) == 0.04
+    assert data["adaptive_slippage_enabled"] is True
+
+    pid = data["id"]
+    off = c.put(f"/api/portfolios/{pid}", json=_create_payload(
+        volume_limit_enabled=False, volume_limit_ratio=0.02,
+        minute_volume_limit_ratio=0, adaptive_slippage_enabled=False)).json()["data"]
+    assert off["volume_limit_enabled"] is False
+    assert float(off["volume_limit_ratio"]) == 0.02
+    assert float(off["minute_volume_limit_ratio"]) == 0.0
+    assert off["adaptive_slippage_enabled"] is False
+
+    renamed = c.put(f"/api/portfolios/{pid}", json=_create_payload(
+        name="RENAMED_ONLY")).json()["data"]
+    assert renamed["name"] == "RENAMED_ONLY"
+    assert renamed["volume_limit_enabled"] is False
+    assert float(renamed["volume_limit_ratio"]) == 0.02
+    assert renamed["adaptive_slippage_enabled"] is False
+
+
 def test_create_portfolio_default_benchmark_is_sse(client):
     """未携带 benchmark_index → 新建默认上证指数；显式值原样落库（编辑回显存量）。"""
     c, Session = client
@@ -1045,8 +1079,8 @@ def test_update_portfolio_price_limit_untouched_when_omitted(client):
 # ===========================================================================
 # #2 成交量约束开关：默认关 + 显式设置按值 + 比例校验
 # ===========================================================================
-def test_portfolio_volume_limit_default_off(client):
-    """创建未携带 volume_limit_* → 默认关、ratio 0.10。"""
+def test_portfolio_volume_limit_default_on(client):
+    """创建未携带 volume_limit_* → 默认开、ratio 0.05（2026-12-22 与前端对齐）。"""
     c, Session = client
     db = Session()
     _seed_pool(db); _seed_formula(db)
@@ -1054,8 +1088,8 @@ def test_portfolio_volume_limit_default_off(client):
 
     body = c.post("/api/portfolios", json=_create_payload()).json()
     assert body["code"] == 0
-    assert body["data"]["volume_limit_enabled"] is False
-    assert body["data"]["volume_limit_ratio"] == 0.10
+    assert body["data"]["volume_limit_enabled"] is True
+    assert body["data"]["volume_limit_ratio"] == 0.05
 
 
 def test_portfolio_volume_limit_explicit_on_roundtrip(client):

@@ -786,7 +786,7 @@ async function openEditPortfolio(p: PortfolioItem) {
     minute_volume_limit_ratio: detail.minute_volume_limit_ratio ?? detail.volume_limit_ratio ?? 0.04,
     liquidity_caliber: detail.liquidity_caliber || 'same_day_bar',
     slippage_caliber: detail.slippage_caliber || 'same_day_bar',
-    adaptive_slippage_enabled: detail.adaptive_slippage_enabled ?? false,
+    adaptive_slippage_enabled: detail.adaptive_slippage_enabled ?? true,
     slippage_impact_coef: detail.slippage_impact_coef ?? 0.1,
     position_sizing: detail.position_sizing || 'dynamic',
     daily_loss_basis: detail.daily_loss_basis || 'equity',

@@ -231,17 +231,13 @@ def _apply_portfolio_fields(p: PortfolioStrategy, req) -> None:
     # 新建默认 True 在 create_portfolio 兜底
     if getattr(req, "price_limit_check_enabled", None) is not None:
         p.price_limit_check_enabled = req.price_limit_check_enabled
-    # #2 成交量约束（默认关）：None 不动（新建落 ORM 默认 False/0.10）
-    if getattr(req, "volume_limit_enabled", None) is not None:
-        p.volume_limit_enabled = req.volume_limit_enabled
-    if getattr(req, "volume_limit_ratio", None) is not None:
-        p.volume_limit_ratio = req.volume_limit_ratio
-    # 分钟级单次可下单量（实盘）：None 不动；0=显式关闭分钟闸门，必须原样落库
-    if getattr(req, "minute_volume_limit_ratio", None) is not None:
-        p.minute_volume_limit_ratio = req.minute_volume_limit_ratio
-    # #4 自适应滑点（默认关）：None 不动（新建落 ORM 默认 False/0.10）
-    if getattr(req, "adaptive_slippage_enabled", None) is not None:
-        p.adaptive_slippage_enabled = req.adaptive_slippage_enabled
+    # #2 成交量约束 / #4 自适应滑点（默认开 True / 0.05 / 0.04）：请求未携带
+    # （model_fields_set 不含）→ 编辑不动已有值、新建由 ORM 默认兜底；显式 null
+    # 视为未配置不覆盖，显式 0/False 原样落库（关闭是合法配置）。
+    for _name in ("volume_limit_enabled", "volume_limit_ratio",
+                  "minute_volume_limit_ratio", "adaptive_slippage_enabled"):
+        if _field_sent(req, _name) and getattr(req, _name, None) is not None:
+            setattr(p, _name, getattr(req, _name))
     if getattr(req, "slippage_impact_coef", None) is not None:
         p.slippage_impact_coef = req.slippage_impact_coef
     # 回测流动性口径（组合级默认）：None=未携带 → 不动已有值；显式值才落库。
