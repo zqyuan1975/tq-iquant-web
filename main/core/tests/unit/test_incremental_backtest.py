@@ -624,6 +624,44 @@ def test_checkpoint_done_requires_day_complete_for_intraday():
     assert ib._checkpoint_done(None, today) is False
 
 
+def test_incremental_injects_session_exit_mode_and_fingerprints_it(
+        db_session, monkeypatch):
+    """接缝回测注入会话退出模式（#6），且 exit_mode 进参数指纹（#5）。"""
+    sess, ps, link, strat = _seed_minute_link(db_session)
+    sess.exit_mode = "trailing"
+    sess.time_stop_bars = 7
+    db_session.commit()
+
+    dm = ib._cfg().get("dividend_mode", "exact")
+    baseline = ib.baseline_fingerprint(sess)
+    as_live = ib.params_fingerprint(ps, dm, db_session, baseline=baseline)
+    as_trailing = ib.params_fingerprint(ps, dm, db_session, baseline=baseline,
+                                        exit_mode="trailing", time_stop_bars=7)
+    assert as_trailing["hash"] != as_live["hash"]
+    assert as_trailing["parts"]["params"] != as_live["parts"]["params"]
+
+    days = [date(2026, 1, 5), date(2026, 1, 6)]
+    monkeypatch.setattr(ib, "build_klines", lambda *a, **k: _minute_klines(days))
+    monkeypatch.setattr(ib, "build_signal_cache",
+                        lambda *a, **k: _minute_sig_cache(strat.id, []))
+    captured = {}
+    real_run = BacktestEngine.run
+
+    def spy(self, portfolio, **kwargs):
+        captured["mode"] = [getattr(s.strategy_risk, "exit_mode", None)
+                            for s in portfolio.strategies]
+        captured["bars"] = [getattr(s.strategy_risk, "time_stop_bars", None)
+                            for s in portfolio.strategies]
+        return real_run(self, portfolio, **kwargs)
+
+    monkeypatch.setattr(BacktestEngine, "run", spy)
+    result = ib.run_incremental(
+        db_session, sess.id, ps.id, today=date(2026, 1, 6))
+    assert result["status"] == "ok"
+    assert captured["mode"] == ["trailing"]
+    assert captured["bars"] == [7]
+
+
 def test_minute_validation_supported_and_small_sample_exempt(
         db_session, monkeypatch):
     """分钟级双跑校验不再判 unsupported；小样本笔数/方向一致率判 None。"""

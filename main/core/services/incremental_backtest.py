@@ -481,8 +481,12 @@ def schema_fingerprint(dividend_mode: str) -> str:
 
 
 def params_hash(ps, dividend_mode: str, db: Optional[Session] = None,
-                baseline: Optional[dict] = None) -> str:
-    return params_fingerprint(ps, dividend_mode, db, baseline=baseline)["hash"]
+                baseline: Optional[dict] = None,
+                exit_mode: str = "live",
+                time_stop_bars: Optional[int] = None) -> str:
+    return params_fingerprint(ps, dividend_mode, db, baseline=baseline,
+                              exit_mode=exit_mode,
+                              time_stop_bars=time_stop_bars)["hash"]
 
 
 # 参数指纹覆盖三类口径来源（任一变化都会让续跑与当前配置不一致）：
@@ -709,15 +713,23 @@ def baseline_fingerprint(session_row) -> dict:
 
 def params_fingerprint(ps, dividend_mode: str,
                        db: Optional[Session] = None,
-                       baseline: Optional[dict] = None) -> dict:
+                       baseline: Optional[dict] = None,
+                       exit_mode: str = "live",
+                       time_stop_bars: Optional[int] = None) -> dict:
     """参数指纹：总体哈希 + 分项哈希（用于定位「哪一类变化」作废 checkpoint）。
 
     baseline（2026-11-16 资金基准对齐）：{"baseline_version": int,
     "baseline_value": str|None}。基准变更 → 指纹变 → checkpoint 作废重建，
     避免旧 checkpoint 的 initial_capital/seam 覆盖新基准。
+
+    exit_mode / time_stop_bars（2026-12-22）：退出模式由**会话**提供，直接改变
+    持仓持有天数与止损档位，必须进指纹；否则同一 checkpoint 会跨模式混算
+    （hybrid 接缝 + live 续跑）。纳入后存量接缝 checkpoint 会一次性作废重建。
     """
     sections = {
-        "params": build_params_snapshot(ps, dividend_mode=dividend_mode),
+        "params": build_params_snapshot(ps, dividend_mode=dividend_mode,
+                                        exit_mode=exit_mode,
+                                        time_stop_bars=time_stop_bars),
         "strategies": json.dumps(
             _strategy_fp_rows(ps, db), sort_keys=True, ensure_ascii=False),
         # 公式实体（正文/引擎/跨周期口径/信号线）：只改公式不换 formula_id 时
@@ -1607,7 +1619,12 @@ def _run_incremental_locked(db: Session, session_id: int,
     # 资金基准指纹（2026-11-16）：基准变更会让 checkpoint 作废重建，防旧基准覆盖。
     session_row = db.query(LiveSession).filter_by(id=session_id).first()
     baseline_fp = baseline_fingerprint(session_row)
-    fp = params_fingerprint(ps, dividend_mode, db, baseline=baseline_fp)
+    # 会话级退出模式（2026-12-22）：与回测 run 级同口径进指纹并注入接缝回测，
+    # 否则同一 checkpoint 会把「hybrid 接缝」和「live 续跑」混算。
+    from core.services.live_service import resolve_session_exit_mode
+    exit_mode, exit_bars, _exit_source = resolve_session_exit_mode(session_row)
+    fp = params_fingerprint(ps, dividend_mode, db, baseline=baseline_fp,
+                            exit_mode=exit_mode, time_stop_bars=exit_bars)
     want_params_hash = fp["hash"]
     want_schema_fp = schema_fingerprint(dividend_mode)
 
@@ -1748,6 +1765,10 @@ def _run_incremental_locked(db: Session, session_id: int,
     from core.services.live_service import resolve_session_sell_scope
     portfolio = assemble_portfolio(
         ps, strategies, db, sell_scope=resolve_session_sell_scope(session_row))
+    # 退出模式与绑定会话同口径（2026-12-22）：接缝回测与全量回测/实盘共用同一套
+    # StrategyRiskManager 开关，避免续跑侧沿用策略默认 live。
+    from core.services.live_service import apply_session_exit_mode
+    apply_session_exit_mode(portfolio, session_row)
     # 公司行为（J1/J2，默认关）：与全量回测同一内核与同一张表，接缝前后同口径
     # 由 schema_fp 的 corporate_actions 版本 + params 分项保证。
     if getattr(ps, "corporate_actions_enabled", False):
@@ -2022,6 +2043,9 @@ def _run_validation_locked(db: Session, session_id: int, ps_id: int,
             portfolio = assemble_portfolio(
                 ps, strategies, db,
                 sell_scope=resolve_session_sell_scope(session_row))
+            # 校验侧与续跑侧同口径注入会话退出模式（否则「全量 vs 续跑」恒不一致）
+            from core.services.live_service import apply_session_exit_mode
+            apply_session_exit_mode(portfolio, session_row)
             # 校验侧与续跑侧同口径（公司行为，J1/J2）：否则「全量 vs 续跑」对比恒不一致
             if getattr(ps, "corporate_actions_enabled", False):
                 _ca_timeline = build_corporate_timeline(db, from_date, to_date)
