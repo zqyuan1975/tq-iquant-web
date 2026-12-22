@@ -3222,9 +3222,12 @@ def _formula_diagnostics(raw, stocks: list):
     err = raw.get("ErrorId")
     if err is not None and str(err) != "0":
         if str(err) == "19":
+            # 19 是 TQ 分批合并后的统一错误码，底层原因可能是「数据过多」
+            # 也可能是整批空返回/单票无数据。带上原始 Error 避免误导排障。
+            detail = str(raw.get("Error") or "").strip()
             return (
-                "ErrorId=19 公式执行返回数据过多，未能完整加载全部股票；"
-                "已拒绝部分结果（请减小股票池或分批回测）"
+                "ErrorId=19 公式执行未能加载全部股票，已拒绝部分结果"
+                + (f"：{detail}" if detail else "（请减小股票池或分批回测）")
             ), set()
         return f"ErrorId={err} Error={raw.get('Error')}", set()
     lines: set = set()

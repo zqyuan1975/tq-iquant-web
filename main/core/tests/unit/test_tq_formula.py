@@ -362,6 +362,32 @@ def test_compute_recursively_splits_error19(monkeypatch):
     assert {k for k in raw if k != "ErrorId"} == set(codes)
 
 
+def test_compute_recursively_splits_empty_batch(monkeypatch):
+    """TQ 批量执行异常时整批返回空 dict：必须二分重试，而不是拒绝整批信号。
+
+    实测 600503.SH 等 50 只一批会触发 SDK「批量执行异常」返回 {}；
+    同一批拆成 25+25 均正常出信号。此前的实现把空返回当不可恢复错误，
+    导致 1224 只股票的信号被整批丢弃、回测零成交。
+    """
+    calls = []
+
+    def fake_run(self, *args, **kwargs):
+        chunk = list(kwargs.get("stocks", args[2] if len(args) > 2 else []))
+        calls.append(chunk)
+        if len(chunk) > 2:
+            return {}  # SDK 整批空返回
+        return {"ErrorId": "0", **{code: {"sig": []} for code in chunk}}
+
+    monkeypatch.setattr(TQFormula, "_run_formula", fake_run)
+    codes = ["000001.SZ", "000002.SZ", "000003.SZ", "000004.SZ"]
+    with patch("core.tq.formula.get_tdx_lock"):
+        raw = TQFormula().compute("F", "", codes)
+
+    assert [len(c) for c in calls] == [4, 2, 2]
+    assert raw["ErrorId"] == "0"
+    assert {k for k in raw if k != "ErrorId"} == set(codes)
+
+
 def test_compute_surfaces_error19_when_single_stock_still_partial(monkeypatch):
     """单只股票仍返回 19 时，compute 必须暴露错误，不能返回 ErrorId=0。"""
     def fake_run(self, *args, **kwargs):

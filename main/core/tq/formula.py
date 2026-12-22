@@ -70,7 +70,29 @@ class TQFormula:
             count, dividend_type, start_time, end_time,
             return_count, return_date,
         )
-        if not isinstance(raw, dict) or not raw:
+        # TQ SDK「批量执行异常」会整批返回空 dict/{ErrorId:...} 无股票数据：
+        # 实测 50 只一批偶发空返回，同批拆 25+25 全部正常。与 ErrorId=19
+        # 一样二分重试，避免个别坏批吞掉整池信号（回测全现金零成交）。
+        has_stock_data = isinstance(raw, dict) and any(
+            k not in _FORMULA_META_KEYS for k in raw)
+        err19 = isinstance(raw, dict) and str(raw.get("ErrorId")) == "19"
+        if not has_stock_data or err19:
+            if len(chunk) > 1:
+                mid = len(chunk) // 2
+                left, left_err = self._run_split(
+                    formula_name, formula_arg, chunk[:mid], period,
+                    count, dividend_type, start_time, end_time,
+                    return_count, return_date,
+                )
+                right, right_err = self._run_split(
+                    formula_name, formula_arg, chunk[mid:], period,
+                    count, dividend_type, start_time, end_time,
+                    return_count, return_date,
+                )
+                errs = [e for e in (left_err, right_err) if e]
+                return {**left, **right}, "；".join(errs) or None
+            if err19:
+                return {}, f"公式数据过多无法完全加载：{chunk[0]}"
             return {}, f"股票 {chunk[0]} 公式执行无返回"
         err = raw.get("ErrorId")
         if str(err) == "19":
