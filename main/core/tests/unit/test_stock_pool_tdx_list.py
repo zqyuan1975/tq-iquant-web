@@ -35,6 +35,28 @@ def _pool(db, code, name=None, source=None):
     return row
 
 
+def test_sync_pool_resolves_pending_alert_automatically(db, monkeypatch):
+    """同步落地即由后端消解 pending 告警，不再依赖前端二次调用（前端仅幂等补充）。"""
+    from core.models import PoolChangeAlert, StockPoolStock
+    from core.services.pool_change_detect import record_alert
+    from core.services.pool_change_service import compute_digest
+
+    p = _pool(db, "TQCS", "测试")
+    db.add(StockPoolStock(pool_id=p.id, stock_code="600000.SH"))
+    assert record_alert(db, p.id, "tdx_detect", ["000001.SZ"], [],
+                        compute_digest(["600000.SH", "000001.SZ"])) is True
+    db.commit()
+
+    monkeypatch.setattr(svc.TQData, "get_stock_pools",
+                        lambda self: [{"code": "TQCS", "name": "测试"}])
+    monkeypatch.setattr(svc.TQData, "get_pool_stocks",
+                        lambda self, code: [{"stock_code": "600000.SH"},
+                                            {"stock_code": "000001.SZ"}])
+    svc.sync_pool(db, "TQCS")
+
+    assert [a.status for a in db.query(PoolChangeAlert).all()] == ["resolved"]
+
+
 def test_empty_tdx_list_with_local_pools_raises(db, monkeypatch):
     """本地有通达信板块、通达信却返回 [] → 报「未取到」，不当删除。"""
     _pool(db, "JYBX", "交易备选")

@@ -252,6 +252,13 @@ def sync_pool(db: Session, code: str) -> dict:
     # 时点成分（J7）：同步只做「新增→开区间、消失→关区间」，历史已关闭记录不重开。
     # 组合未开 pool_pit_enabled 时本表不参与选股，写它只为以后开启时点池时有据可查。
     sync_memberships(db, p.id, codes, source="sync", day=_today())
+    # 探测告警闭环（2026-12-22）：同步落地即由后端消解该池 pending 告警，
+    # 不再依赖前端二次调用；前端保留调用为幂等（重复消解无副作用）。
+    try:
+        from core.services.pool_change_detect import resolve_alerts_for_pool
+        resolve_alerts_for_pool(db, p.id)
+    except Exception:  # noqa: BLE001 — 告警消解失败不影响同步结果
+        logger.warning("股票池 %s 同步后消解告警失败（忽略）", code, exc_info=True)
     p.synced_at = func.now()
     db.commit()
     db.refresh(p)
