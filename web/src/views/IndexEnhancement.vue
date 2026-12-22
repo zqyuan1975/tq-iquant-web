@@ -142,7 +142,7 @@
           <div class="ie-rel-head">
             <div>
               <div class="ie-rel-title">风险收益分析 · 相对收益口径</div>
-              <div class="ie-hint">独立于「回测管理」的绝对收益视图；对照基准 = {{ detail.config_snapshot?.benchmark_index || m.benchmark_index }}（价格指数，不含分红）</div>
+              <div class="ie-hint">独立于「回测管理」的绝对收益视图；主口径基准 = {{ benchmarkText }}</div>
             </div>
             <span class="ie-rel-badge">主动年化 {{ pctSigned(m.active_annual) }} · IR {{ num(m.ir_annual, 3) }} · TE {{ pct(m.te_annual) }}</span>
           </div>
@@ -162,7 +162,7 @@
           <!-- 相对收益可视化：净值 / 超额净值 / 超额回撤 -->
           <div class="ie-charts">
             <div class="ie-chart-wrap">
-              <div class="ie-chart-title">净值走势（起点归一 = 1）<span class="ie-hint">红线=指增组合 · 灰线={{ detail.config_snapshot?.benchmark_index || m.benchmark_index }}</span></div>
+              <div class="ie-chart-title">净值走势（起点归一 = 1）<span class="ie-hint">红线=指增组合 · 灰线={{ m.benchmark_index || detail.config_snapshot?.total_return_index || detail.config_snapshot?.benchmark_index }}</span></div>
               <svg viewBox="0 0 960 200" class="ie-chart" preserveAspectRatio="none" data-test="ie-nav-chart">
                 <line x1="0" y1="100" x2="960" y2="100" stroke="var(--border)" stroke-dasharray="4 4" />
                 <polyline :points="chartPath('nav')" fill="none" stroke="var(--red)" stroke-width="2.4" />
@@ -246,9 +246,12 @@
             </table></div>
           </div>
 
-          <p v-if="m.total_return_benchmark" class="ie-hint">
-            全收益指数 {{ detail.config_snapshot?.total_return_index }} 对照（有效至 {{ m.total_return_benchmark.valid_until }}）：
-            主动年化 {{ pctSigned(m.total_return_benchmark.active_annual) }} · TE {{ pct(m.total_return_benchmark.te_annual) }} · IR {{ num(m.total_return_benchmark.ir_annual, 3) }} · 超额最大回撤 {{ pct(m.total_return_benchmark.max_active_drawdown) }}
+          <p v-if="compareMetrics" class="ie-hint">
+            {{ compareLabel }} {{ compareCode }} 对照（有效至 {{ compareMetrics.valid_until }}）：
+            主动年化 {{ pctSigned(compareMetrics.active_annual) }} · TE {{ pct(compareMetrics.te_annual) }} · IR {{ num(compareMetrics.ir_annual, 3) }} · 超额最大回撤 {{ pct(compareMetrics.max_active_drawdown) }}
+          </p>
+          <p v-if="benchmarkTruncated" class="ie-hint">
+            主口径基准（全收益）仅有效至 {{ m.benchmark_valid_until }}，本次区间在该日截断；价格指数对照见上。
           </p>
           <p class="ie-hint">口径：{{ m.caliber }}。累计超额 = 组合累计收益 − 基准累计收益；超额净值 = 归一组合净值 ÷ 归一基准净值。卫星回测记录 #{{ detail.satellite_record_id }} 可在「回测管理」中查看成交与退出原因统计。</p>
         </div>
@@ -533,6 +536,34 @@ async function openRun(id: number) {
     error.value = e?.response?.data?.message || e?.message || '读取运行详情失败'
   }
 }
+
+// 主口径/对照口径文案：新 run 主基准=全收益（价格指数进对照位）；
+// 老 run 只有 total_return_benchmark（当时是全收益对照），按旧标签展示。
+const compareMetrics = computed(() => {
+  const v = m.value
+  if (!v) return null
+  return v.compare_benchmark || v.total_return_benchmark || null
+})
+const compareLabel = computed(() => (m.value?.compare_benchmark ? '价格指数' : '全收益指数'))
+const compareCode = computed(() => (
+  m.value?.compare_benchmark
+    ? (m.value?.compare_index || detail.value?.config_snapshot?.benchmark_index || '')
+    : (detail.value?.config_snapshot?.total_return_index || '')
+))
+const benchmarkText = computed(() => {
+  const v = m.value
+  if (!v) return '—'
+  const code = v.benchmark_index || detail.value?.config_snapshot?.total_return_index ||
+    detail.value?.config_snapshot?.benchmark_index || '—'
+  return v.benchmark_caliber === 'total_return' || v.compare_benchmark
+    ? `${code}（全收益，含分红再投；价格指数见对照位）`
+    : `${code}（价格指数，不含分红）`
+})
+const benchmarkTruncated = computed(() => {
+  const until = m.value?.benchmark_valid_until
+  const end = detail.value?.end_date
+  return !!until && !!end && String(until) < String(end)
+})
 
 const series = computed(() => detail.value?.daily_series || [])
 // 相对收益指标：新 run 用后端权威值；老 run 缺新增字段时从日序列按同公式现算兜底

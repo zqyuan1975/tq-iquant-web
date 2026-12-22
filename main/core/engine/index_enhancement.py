@@ -253,6 +253,7 @@ def compose_core_satellite(
     etf_slippage: float = 0.0002,
     total_return_close: Optional[dict[date, float]] = None,
     satellite_turnover: float = 0.0,
+    compare_close: Optional[dict[date, float]] = None,
 ) -> tuple[list[dict], dict]:
     """合成 ETF 核心 + 卫星日净值，并计算指增指标。
 
@@ -400,27 +401,31 @@ def compose_core_satellite(
         "rebalance_mode": rebalance_mode,
         "target_core_weight": core_weight,
     }
-    # 全收益指数对照（停更日之后的数据由调用方截断后传入）
-    if total_return_close:
-        tr_days = [d for d in valid if d in total_return_close and total_return_close[d] > 0]
+    # 对照口径（2026-12-22）：主口径基准改为全收益后，价格指数改走对照位
+    # （``compare_close``）；历史调用仍可用 ``total_return_close``，键名保持
+    # ``total_return_benchmark`` 以兼容老 run 与离线工具，不静默改语义。
+    compare_src = compare_close if compare_close is not None else total_return_close
+    if compare_src:
+        tr_days = [d for d in valid if d in compare_src and compare_src[d] > 0]
         if len(tr_days) >= 2:
             tr_years = max((tr_days[-1] - tr_days[0]).days / DAYS_PER_YEAR, 1.0 / DAYS_PER_YEAR)
-            tr_ann = (total_return_close[tr_days[-1]] / total_return_close[tr_days[0]]) ** (
+            tr_ann = (compare_src[tr_days[-1]] / compare_src[tr_days[0]]) ** (
                 1.0 / tr_years) - 1.0
             tr_active = []
             port_daily = [rows[i]["total_value"] / rows[i - 1]["total_value"] - 1.0
                           for i in range(1, len(rows))]
             for a in port_daily:
                 i = valid[1 + len(tr_active)]
-                if i in total_return_close:
+                if i in compare_src:
                     prev_i = valid[len(tr_active)]
-                    if prev_i in total_return_close and total_return_close[prev_i] > 0:
-                        tr_active.append(a - (total_return_close[i] / total_return_close[prev_i] - 1.0))
+                    if prev_i in compare_src and compare_src[prev_i] > 0:
+                        tr_active.append(a - (compare_src[i] / compare_src[prev_i] - 1.0))
                     else:
                         break
                 else:
                     break
-            metrics["total_return_benchmark"] = dict(
+            metrics["compare_benchmark" if compare_close is not None
+                    else "total_return_benchmark"] = dict(
                 _bench_metrics(tr_active, ann_return - tr_ann),
                 bars=len(tr_days),
                 valid_until=tr_days[-1].isoformat(),

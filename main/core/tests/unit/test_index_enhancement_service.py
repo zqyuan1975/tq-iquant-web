@@ -115,10 +115,18 @@ def test_run_pipeline_wires_hybrid_satellite_and_stores_metrics(monkeypatch):
     assert captured["req"].pool_pit_enabled is True
     assert result["config_snapshot"]["core_weight"] == pytest.approx(0.8)
     m = result["metrics"]
-    assert m["bars"] == 8
+    # 主口径基准 = 全收益指数（H00905.CSI 只到第 6 日 → 主区间截断到该日）
+    assert m["bars"] == 6
+    assert m["benchmark_index"] == "H00905.CSI"
+    assert m["benchmark_caliber"] == "total_return"
+    assert m["benchmark_source"] == "total_return_index"
+    assert m["benchmark_valid_until"] == ds[5].isoformat()
+    # 价格指数 000905.SH 保留为对照口径（与主口径同一批有效交易日）
+    assert m["compare_index"] == "000905.SH"
+    assert m["compare_benchmark"]["bars"] == 6
+    assert "total_return_benchmark" not in m
     assert m["te_annual"] is not None
-    assert m["total_return_benchmark"]["bars"] == 6
-    assert len(result["daily_series"]) == 8
+    assert len(result["daily_series"]) == 6
     # 再次读取应一致（落库可复现）
     reloaded = svc.get_run(db, result["id"])
     assert reloaded["metrics"]["total_return"] == pytest.approx(m["total_return"])
@@ -324,6 +332,8 @@ def test_satellite_record_reused_across_four_tiers(monkeypatch):
     assert all(r["satellite_record_id"] == rec.id for r in results)
     assert all(r["metrics"]["satellite_reused"] is True for r in results)
     assert [r["metrics"]["tier"] for r in results] == ["9:1", "8:2", "7.5:2.5", "7:3"]
-    # 核心权重越高，跟踪误差越小
-    assert (results[0]["metrics"]["te_annual"] < results[-1]["metrics"]["te_annual"])
+    # TE 随核心权重单调变化：本用例的行情夹具里核心腿（ETF 序列）离基准更远、
+    # 卫星腿更近，资金守恒修复后（不再凭空加减成交额）核心越重 TE 越高；
+    # 旧实现在每次调仓日注入伪跳变，才呈现相反方向。
+    assert (results[0]["metrics"]["te_annual"] > results[-1]["metrics"]["te_annual"])
 

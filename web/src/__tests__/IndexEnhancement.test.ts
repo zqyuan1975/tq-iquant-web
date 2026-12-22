@@ -187,6 +187,27 @@ describe('IndexEnhancement — 指增配置与编排', () => {
     w.unmount()
   })
 
+  it('主口径基准=全收益，价格指数在对照位展示（新 run 口径）', async () => {
+    const newMetrics: Record<string, any> = {
+      ...metrics,
+      benchmark_caliber: 'total_return',
+      benchmark_index: 'H00905.CSI',
+      compare_index: '000905.SH',
+      compare_caliber: 'price',
+      compare_benchmark: {
+        active_annual: 0.02, te_annual: 0.03, ir_annual: 1.2,
+        max_active_drawdown: -0.01, bars: 117, valid_until: '2025-06-30',
+      },
+    }
+    delete newMetrics.total_return_benchmark
+    mocks.getIndexEnhanceRun.mockResolvedValue({ ...run, metrics: newMetrics })
+    const w = mount(IndexEnhancement)
+    await flushPromises()
+    expect(w.text()).toContain('全收益，含分红再投')
+    expect(w.text()).toContain('价格指数 000905.SH 对照')
+    w.unmount()
+  })
+
   it('从回测详情 ?run=2 跳转时精确定位指定运行，而非默认最新运行', async () => {
     routeState.query = { run: '2' }
     const run2 = { ...run, id: 2, config_snapshot: { ...cfg, name: '指定运行' } }

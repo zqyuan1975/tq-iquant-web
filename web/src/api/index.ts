@@ -7027,6 +7027,20 @@ export interface IndexEnhanceMetrics {
     bars?: number
     valid_until?: string
   } | null
+  // 价格指数对照（2026-12-22 起主口径基准=全收益，价格指数只作对照）
+  compare_benchmark?: {
+    active_annual?: number | null
+    te_annual?: number | null
+    ir_annual?: number | null
+    max_active_drawdown?: number
+    bars?: number
+    valid_until?: string
+  } | null
+  /** 主口径基准类型：total_return（新 run）/ 缺省=price（老 run） */
+  benchmark_caliber?: 'total_return' | 'price'
+  benchmark_valid_until?: string
+  compare_index?: string | null
+  compare_caliber?: string
   etf_code?: string
   benchmark_index?: string
   satellite_record_id?: number | null

@@ -379,19 +379,23 @@ def run_index_enhancement(db: Session, config_id: int,
             if len(sat_equity) < 2:
                 raise RuntimeError("卫星回测快照不足，无法合成指增净值")
 
-            # 2) 行情：ETF（后复权含分红） + 主基准 + 可选全收益指数
+            # 2) 行情：ETF（后复权含分红） + 主口径基准（全收益） + 价格指数对照
+            # 2026-12-22：主口径基准改用全收益指数（含分红再投，与 ETF 核心腿的
+            # 后复权口径一致）；价格指数只留在对照位，避免「分红被算成超额」。
             codes = sorted({cfg.etf_code, cfg.benchmark_index}
                            | ({cfg.total_return_index} if cfg.total_return_index else set()))
             opens, closes = _fetch_market(codes, start_date, end_date)
             etf_open = opens.get(cfg.etf_code, {})
             etf_close = closes.get(cfg.etf_code, {})
-            bench_close = closes.get(cfg.benchmark_index, {})
-            tr_close = closes.get(cfg.total_return_index, {}) if cfg.total_return_index else {}
-            tr_close = _truncate_stale_index(tr_close)
+            bench_code = cfg.total_return_index or cfg.benchmark_index
+            bench_close = _truncate_stale_index(closes.get(bench_code, {}))
+            price_close = closes.get(cfg.benchmark_index, {})
             if not etf_open or not etf_close or not bench_close:
                 raise RuntimeError("ETF 或基准行情缺失，请检查代码与日期区间")
 
             dates = sorted(set(etf_open) & set(etf_close) & set(sat_equity) & set(bench_close))
+            if len(dates) < 2:
+                raise RuntimeError("ETF/基准/卫星共同交易日不足，无法合成指增净值")
             years = max((dates[-1] - dates[0]).days / 365.25, 1.0 / 365.25)
             sat_turn = _satellite_turnover(detail.get("trades") or [], sat_equity, years)
 
@@ -404,7 +408,7 @@ def run_index_enhancement(db: Session, config_id: int,
                 rebalance_threshold=float(cfg.rebalance_threshold),
                 etf_commission_rate=float(cfg.etf_commission_rate),
                 etf_slippage=float(cfg.etf_slippage),
-                total_return_close=tr_close,
+                compare_close=price_close or None,
                 satellite_turnover=sat_turn,
             )
             if not rows or "error" in metrics:
@@ -415,10 +419,18 @@ def run_index_enhancement(db: Session, config_id: int,
                 "tier": tier_label(float(cfg.core_weight)),
                 "satellite_reused": satellite_reused,
                 "etf_code": cfg.etf_code,
-                "benchmark_index": cfg.benchmark_index,
-                "total_return_index": cfg.total_return_index,
+                # 主口径基准 = 全收益指数；价格指数单列对照（老 run 的
+                # benchmark_index 是价格指数，跨新旧 run 比较先看 benchmark_caliber）
+                "benchmark_index": bench_code,
+                "benchmark_caliber": "total_return",
+                "benchmark_source": (
+                    "total_return_index" if cfg.total_return_index else "benchmark_index"),
+                "benchmark_valid_until": dates[-1].isoformat(),
+                "compare_index": cfg.benchmark_index,
+                "compare_caliber": "price",
                 "satellite_record_id": sat_record_id,
                 "caliber": "ETF 后复权含分红再投 + 卫星 exact 不复权公司行为记账；"
+                           "主基准为全收益指数（价格指数见对照）；"
                            "T 日收盘决策、T+1 开盘再平衡；卫星账户按比例缩放",
             })
 
