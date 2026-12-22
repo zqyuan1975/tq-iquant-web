@@ -306,9 +306,16 @@ class PoolChangeDetectScheduler:
         if ((now.hour, now.minute) >= cfg["daily_at_hm"]
                 and trading_day
                 and _probe_state.get("tdx") != today):
-            with self._session_factory() as db:
-                out["tdx"] = probe_tdx_pools(db, probe=self._probe)
-            _probe_state["tdx"] = today
+            # 各分支独立容错（2026-12-22）：任一分支异常不得中断本轮其余分支，
+            # 且当日判重照常推进，避免同一异常每分钟重试刷日志。
+            try:
+                with self._session_factory() as db:
+                    out["tdx"] = probe_tdx_pools(db, probe=self._probe)
+            except Exception:  # noqa: BLE001
+                logger.warning("通达信池变更探测失败（不影响指数池/快照池）",
+                               exc_info=True)
+            finally:
+                _probe_state["tdx"] = today
 
         # 权重快照池：本地文件增量刷新（无 TQ 块，不占 TQ 通道）
         if (cfg["snapshot_enabled"]
@@ -319,17 +326,26 @@ class PoolChangeDetectScheduler:
             if refresh_fn is None:
                 from core.services.snapshot_pool_refresh import refresh_snapshot_pools
                 refresh_fn = refresh_snapshot_pools
-            with self._session_factory() as db:
-                out["snapshot"] = refresh_fn(db)
-            _probe_state["snapshot"] = today
+            try:
+                with self._session_factory() as db:
+                    out["snapshot"] = refresh_fn(db)
+            except Exception:  # noqa: BLE001
+                logger.warning("权重快照池刷新失败（不影响其它分支）", exc_info=True)
+            finally:
+                _probe_state["snapshot"] = today
 
         # 指数池：指定星期几探测（客观调样自动落地）
         if (cfg["index_enabled"]
                 and now.weekday() == cfg["index_weekday"]
                 and (now.hour, now.minute) >= cfg["daily_at_hm"]
                 and _probe_state.get("index") != today):
-            with self._session_factory() as db:
-                out["index"] = probe_index_pools(db, index_sync_fn=self._index_sync_fn)
-            _probe_state["index"] = today
+            try:
+                with self._session_factory() as db:
+                    out["index"] = probe_index_pools(
+                        db, index_sync_fn=self._index_sync_fn)
+            except Exception:  # noqa: BLE001
+                logger.warning("指数池变更探测失败（不影响其它分支）", exc_info=True)
+            finally:
+                _probe_state["index"] = today
 
         return out or None

@@ -162,6 +162,37 @@ def test_scheduler_maybe_run_respects_enabled_and_time(db):
     assert sched2.maybe_run() is None
 
 
+def test_scheduler_branch_failure_does_not_block_other_branches(db, monkeypatch):
+    """任一分支异常不得中断整轮：其余分支照常执行，且当日判重仍推进。"""
+    pcd.reset_probe_state()
+    calls = []
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("tq channel down")
+
+    monkeypatch.setattr(pcd, "probe_tdx_pools", _boom)
+    now = datetime(2026, 12, 13, 17, 0)  # 周日，命中 index_weekday=6
+    assert now.weekday() == 6
+    sched = pcd.PoolChangeDetectScheduler(
+        cfg_provider=lambda: {"enabled": True, "daily_at": "16:30",
+                              "index_enabled": True, "index_weekday": 6,
+                              "snapshot_enabled": True},
+        session_factory=lambda: db,
+        now_fn=lambda: now,
+        is_trading_day_fn=lambda d: True,
+        probe=_boom,
+        index_sync_fn=lambda sess: calls.append("index") or [],
+        snapshot_refresh_fn=lambda sess: calls.append("snapshot") or [],
+    )
+    out = sched.maybe_run()
+
+    assert "tdx" not in out
+    assert "snapshot" in out and "index" in out
+    assert calls == ["snapshot", "index"]
+    # 失败分支也推进当日判重，避免同一异常分钟级重试刷日志
+    assert sched.maybe_run() is None
+
+
 def test_scheduler_refreshes_snapshot_pools_when_enabled(db):
     """快照刷新按交易日 daily_at 触发一次，失败/开关关闭不影响 tdx 探测。"""
     pcd.reset_probe_state()
