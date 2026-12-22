@@ -1385,7 +1385,9 @@ def build_params_snapshot(ps, dividend_mode: str = "exact",
                           open_rank: dict | None = None,
                           stochastic_slippage_bps=None,
                           stochastic_seed: int = 20261209,
-                          stock_pool_ids: Optional[list] = None) -> str:
+                          stock_pool_ids: Optional[list] = None,
+                          exit_mode: str = "live",
+                          time_stop_bars: Optional[int] = None) -> str:
     # 门控开关未显式传入时跟随组合配置（指纹/快照共用同一口径）
     if market_gate_enabled is None:
         market_gate_enabled = bool(getattr(ps, "market_gate_enabled", False))
@@ -1474,6 +1476,12 @@ def build_params_snapshot(ps, dividend_mode: str = "exact",
     payload["bond_lot_enabled"] = bool(bond_lot_enabled)
     payload["daily_close_peak_enabled"] = bool(daily_close_peak_enabled)
     payload["daily_loss_basis"] = daily_loss_basis
+    # 回测退出模式（run 级）：老记录缺 exit_mode 键 = live（与实盘逐字一致），
+    # 新记录显式写 mode + time_stop_bars，跨模式比较先看此项。
+    payload["exit_mode"] = exit_mode if exit_mode in ("live", "signal", "trailing", "hybrid") else "live"
+    payload["time_stop_bars"] = (
+        int(time_stop_bars) if time_stop_bars is not None and int(time_stop_bars) > 0 else None
+    )
     # equity_cap 处理模式（2026-11-19 层 2）：cap=只封顶新开仓定量（旧行为）；
     # distribute=日终把超上限部分作为外部流出扣现。显式写入（老记录缺该键即 cap），
     # 与 equity_cap 一起决定结果可比性。
@@ -4118,6 +4126,86 @@ def _serialize_trade_with_name(t: BacktestTrade, name_map: dict) -> dict:
     return d
 
 
+def build_exit_reason_stats(trades: list) -> dict:
+    """退出原因正交统计（每次回测都算，与 exit_mode 无关，供四模式横向对比）。
+
+    按每笔 SELL 的 signal_name 分组，用 FIFO 把卖出拆到对应买入批次，
+    统计各退出原因的：平仓笔数、平均净收益率、平均持仓天数、累计已实现盈亏。
+    - 净收益 = (卖价 − 买价 − 买入费用/股 − 卖出费用/股) × 股数，与 Evaluator
+      FIFO 同口径；收益率分母 = 买入成本额（含买入费用）。
+    - 持仓天数 = (卖出时间 − 买入时间).days，与自然日一致（Evaluator 同口径）。
+    - 公式 CLOSE 退出记为 signal_name（如「动量2号」）；风控退出记为
+      stop_loss / take_profit / trailing_stop / time_stop / corporate_action。
+    只读现算，不改落库结构；FIFO 拆批与 evaluator._compute_trade_metrics 对齐。
+    """
+    from collections import deque
+
+    def _cost_ps(tr) -> Decimal:
+        fees = ((getattr(tr, "commission", None) or Decimal("0"))
+                + (getattr(tr, "stamp_duty", None) or Decimal("0"))
+                + (getattr(tr, "transfer_fee", None) or Decimal("0")))
+        qty = int(getattr(tr, "quantity", 0) or 0)
+        return fees / Decimal(qty) if qty > 0 else Decimal("0")
+
+    fifo: dict = {}
+    buckets: dict = {}
+
+    def _tt(tr):
+        return getattr(getattr(tr, "trade_type", None), "value",
+                       getattr(tr, "trade_type", None))
+
+    for tr in trades:
+        key = (getattr(tr, "strategy_id", 0), getattr(tr, "stock_code", ""))
+        fifo.setdefault(key, deque())
+        tt = _tt(tr)
+        if tt in ("BUY", "SPLIT"):
+            bp = Decimal("0") if tt == "SPLIT" else (tr.price or Decimal("0"))
+            fifo[key].append((bp, int(tr.quantity or 0), tr.bar_time,
+                              Decimal("0") if tt == "SPLIT" else _cost_ps(tr)))
+        elif tt == "SELL":
+            reason = getattr(tr, "signal_name", None) or "unknown"
+            sell_cost = _cost_ps(tr)
+            remaining = int(tr.quantity or 0)
+            while remaining > 0 and fifo[key]:
+                bp, bq, bt, bc = fifo[key][0]
+                taken = min(remaining, bq)
+                pnl = ((tr.price or Decimal("0")) - bp - bc - sell_cost) * Decimal(taken)
+                basis = (bp + bc) * Decimal(taken)
+                ret = pnl / basis if basis > 0 else None
+                hold = ((tr.bar_time - bt).days
+                        if tr.bar_time is not None and bt is not None else 0)
+                b = buckets.setdefault(reason, {"count": 0, "pnl": Decimal("0"),
+                                                "ret_sum": Decimal("0"), "ret_n": 0,
+                                                "hold_sum": 0})
+                b["count"] += 1
+                b["pnl"] += pnl
+                b["hold_sum"] += hold
+                if ret is not None:
+                    b["ret_sum"] += ret
+                    b["ret_n"] += 1
+                remaining -= taken
+                if taken >= bq:
+                    fifo[key].popleft()
+                else:
+                    fifo[key][0] = (bp, bq - taken, bt, bc)
+
+    reasons = []
+    for reason, b in buckets.items():
+        reasons.append({
+            "reason": reason,
+            "closed_lots": b["count"],
+            "avg_return": round(float(b["ret_sum"] / b["ret_n"]), 6) if b["ret_n"] else None,
+            "avg_holding_days": round(b["hold_sum"] / b["count"], 2),
+            "realized_pnl": round(float(b["pnl"]), 2),
+        })
+    reasons.sort(key=lambda r: r["closed_lots"], reverse=True)
+    return {
+        "version": "exit_reason_v1",
+        "total_closed_lots": sum(r["closed_lots"] for r in reasons),
+        "reasons": reasons,
+    }
+
+
 def _serialize_decision(d: BacktestDecisionEvent) -> dict:
     """决策闸门事件 → dict（详情页下钻明细）。"""
     return {
@@ -5770,6 +5858,8 @@ def get_record_detail(
             for i, s in enumerate(snaps)
         ],
         "trades": [_serialize_trade_with_name(t, strat_name_map) for t in trades],
+        # 退出原因正交统计（现算，四模式横向对比；与 exit_mode 无关）
+        "exit_reason_stats": build_exit_reason_stats(trades),
         "evaluations": evals_dict,
         "strategy_evaluations": strategy_evaluations,
         "strategy_snapshots": strategy_snapshots,
@@ -6895,6 +6985,12 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
     daily_loss_basis = _basis_req if _basis_req in ("equity", "initial") else (
         getattr(ps, "daily_loss_basis", None) or "equity"
     )
+    # 回测退出模式（run 级，默认 live）：非法值回落 live；time_stop_bars 非正数
+    # 由 StrategyRiskManager 内部视为关闭。不写策略/组合表，仅内存注入。
+    from core.engine.risk_manager import EXIT_MODES as _EXIT_MODES
+    _exit_mode_req = getattr(req, "exit_mode", "live") or "live"
+    exit_mode = _exit_mode_req if _exit_mode_req in _EXIT_MODES else "live"
+    time_stop_bars = getattr(req, "time_stop_bars", None)
     # 快照用的生效值：组合默认 or run 级覆盖（fee_reserve 仅 run 级）
     eff_adaptive = (
         bool(adaptive_slippage_enabled)
@@ -7056,6 +7152,8 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
             slippage_caliber_source=slippage_caliber_source,
             daily_close_peak_enabled=daily_close_peak_enabled,
             daily_loss_basis=daily_loss_basis,
+            exit_mode=exit_mode,
+            time_stop_bars=time_stop_bars,
             stochastic_slippage_bps=_stoch_bps,
             stochastic_seed=_stoch_seed,
             data_start=req.start_date,
@@ -7127,6 +7225,17 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         portfolio.fee_reserve_enabled = fee_reserve_enabled
         portfolio.bond_t0_enabled = bond_t0_enabled
         portfolio.bond_lot_enabled = bond_lot_enabled
+        # 回测退出模式：逐策略把 run 级 exit_mode/time_stop_bars 注入内存态风控。
+        # 实盘 assemble_portfolio 不经此处 → 恒为 live，订单/净值逐字不变。
+        for _ctx in portfolio.strategies:
+            _srm = getattr(_ctx, "strategy_risk", None)
+            if _srm is not None:
+                _srm.exit_mode = exit_mode
+                _srm.time_stop_bars = (
+                    int(time_stop_bars)
+                    if time_stop_bars is not None and int(time_stop_bars) > 0
+                    else None
+                )
         # 日内亏损熔断分母口径（equity=昨收净值；initial=初始资金）
         portfolio.risk_manager.daily_loss_on_equity_enabled = (daily_loss_basis != "initial")
         if adaptive_slippage_enabled is not None:

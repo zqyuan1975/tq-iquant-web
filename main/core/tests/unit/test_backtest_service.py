@@ -2386,6 +2386,8 @@ _SNAPSHOT_KEYS = {
     "bond_t0_enabled", "bond_lot_enabled",
     "daily_close_peak_enabled",
     "daily_loss_basis",
+    # 回测退出模式（run 级）：默认 live，老记录缺键=live
+    "exit_mode", "time_stop_bars",
     # 风控卖出后冷静期（修复 5，PortfolioStrategy 列自动进快照）
     "risk_cooldown_days",
     # 取数窗口起点（复权基准同源确认用）
@@ -5059,3 +5061,86 @@ def test_slippage_caliber_from_portfolio_reaches_snapshot(db_session, monkeypatc
     data = json.loads(db_session.get(BacktestRecord, rid).params_snapshot)
     assert data["slippage_caliber"] == "prev5d_avg"
     assert data["slippage_caliber_source"] == "portfolio"
+
+
+# ===========================================================================
+# 回测退出模式（exit_mode）参数快照 + 退出原因正交统计
+# ===========================================================================
+def test_build_params_snapshot_records_exit_mode_and_time_stop():
+    ps = SimpleNamespace(
+        id=1, stock_pool_id=1, initial_capital=Decimal("100000"),
+        max_drawdown=Decimal("0.2"), daily_loss_limit=Decimal("0.05"),
+        market_gate_enabled=False,
+    )
+    snap = json.loads(svc.build_params_snapshot(
+        ps, exit_mode="hybrid", time_stop_bars=20,
+    ))
+    assert snap["exit_mode"] == "hybrid"
+    assert snap["time_stop_bars"] == 20
+
+    snap_default = json.loads(svc.build_params_snapshot(ps))
+    assert snap_default["exit_mode"] == "live"
+    assert snap_default["time_stop_bars"] is None
+
+
+def test_build_params_snapshot_sanitizes_invalid_exit_mode():
+    ps = SimpleNamespace(
+        id=1, stock_pool_id=1, initial_capital=Decimal("100000"),
+        max_drawdown=Decimal("0.2"), daily_loss_limit=Decimal("0.05"),
+        market_gate_enabled=False,
+    )
+    snap = json.loads(svc.build_params_snapshot(ps, exit_mode="bogus", time_stop_bars=-3))
+    assert snap["exit_mode"] == "live"
+    assert snap["time_stop_bars"] is None
+
+
+def _exit_trade(sid, code, tt, name, price, qty, dt, commission=Decimal("0")):
+    return SimpleNamespace(
+        strategy_id=sid, stock_code=code, trade_type=tt, signal_name=name,
+        price=Decimal(str(price)), quantity=qty, bar_time=dt,
+        commission=Decimal(str(commission)), stamp_duty=Decimal("0"),
+        transfer_fee=Decimal("0"),
+    )
+
+
+def test_exit_reason_stats_groups_by_sell_signal_fifo():
+    """2 买 2 卖：一笔试探仓 trailing_stop 平，一笔主仓 stop_loss 平；
+    统计按 signal_name 分组，笔数/收益/持仓天数各自正确。"""
+    d0 = datetime(2026, 1, 5)
+    d1 = datetime(2026, 1, 8)   # 3 天后
+    d2 = datetime(2026, 1, 12)  # 7 天后
+    trades = [
+        _exit_trade(1, "000001.SZ", "BUY", "动量1号", 10, 1000, d0),
+        _exit_trade(1, "000001.SZ", "SELL", "trailing_stop", 11, 400, d1),
+        _exit_trade(1, "000001.SZ", "SELL", "stop_loss", 9, 600, d2),
+    ]
+    stats = svc.build_exit_reason_stats(trades)
+    assert stats["version"] == "exit_reason_v1"
+    assert stats["total_closed_lots"] == 2
+    by_reason = {r["reason"]: r for r in stats["reasons"]}
+    assert set(by_reason) == {"trailing_stop", "stop_loss"}
+    assert by_reason["trailing_stop"]["closed_lots"] == 1
+    assert by_reason["trailing_stop"]["avg_return"] > 0
+    assert by_reason["trailing_stop"]["avg_holding_days"] == 3.0
+    assert by_reason["stop_loss"]["closed_lots"] == 1
+    assert by_reason["stop_loss"]["avg_return"] < 0
+    assert by_reason["stop_loss"]["avg_holding_days"] == 7.0
+
+
+def test_exit_reason_stats_empty_trades():
+    stats = svc.build_exit_reason_stats([])
+    assert stats["total_closed_lots"] == 0
+    assert stats["reasons"] == []
+
+
+def test_exit_reason_stats_includes_time_stop_and_formula_close():
+    d0 = datetime(2026, 2, 2)
+    d1 = datetime(2026, 2, 10)
+    trades = [
+        _exit_trade(1, "000002.SZ", "BUY", "动量2号", 20, 1000, d0),
+        _exit_trade(1, "000002.SZ", "SELL", "time_stop", 21, 500, d1),
+        _exit_trade(1, "000002.SZ", "SELL", "动量2号", 19, 500, d1),
+    ]
+    stats = svc.build_exit_reason_stats(trades)
+    names = {r["reason"] for r in stats["reasons"]}
+    assert "time_stop" in names and "动量2号" in names

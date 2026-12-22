@@ -1,21 +1,16 @@
-﻿<script setup lang="ts">
+<script setup lang="ts">
 import { ref, reactive, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import * as echarts from 'echarts'
 import { useTdxGate } from '../composables/useTdxGate'
-import { BENCHMARKS } from '../utils/benchmarks'
 import {
   getBacktestRecords, getBacktestDetail, runBacktest, getPortfolios,
   deleteBacktestRecord, recomputeCrisisAlpha, recomputeMarketRegime,
   cancelBacktestRecord,
-  recomputeRobustness, recomputePersistenceAnalysis, getStockPools, compareBacktestPools,
+  recomputeRobustness, getStockPools, compareBacktestPools,
   recomputeValidation, recomputeEvaluation,
   compareBacktestRecords,
   replaySignals,
   sendUserBlock,
-  getCapitalDerive,
-  getCapitalUtilization,
-  listCashOutlets,
-  evaluateCashOutlet,
   listPairingPlans, createPairingPlan, evaluatePairingPlan,
   approvePairingPlan, deletePairingPlan, getPairingPlan,
   getPairingHealth, resumePairingHealth, retirePairingHealth,
@@ -31,128 +26,37 @@ import type {
   BacktestCompareItem,
   SignalReplayResult,
   BacktestEvaluationItem, DecisionSummaryItem, DecisionEventItem,
-  CrisisAlphaData, CrisisAlphaBenchmarkResolution,
+  CrisisAlphaBenchmarkResolution,
   MarketRegimeData, MarketRegimeStateRow,
   StyleBlock, DispersionBlock, ExposureBlock,
   IndustryAttributionBlock, IndustryHitRatePeriod,
   RobustnessBlock, RobustWindow, RobustSensitivityRow,
-  BacktestRobustnessItem, BacktestGateResult, AcceptanceResult,
-  ValidationVerdict,
-  DataQuality, DataQualityPeriod,
-  CapitalQuotaDerivation,
-  CapitalUtilizationStats,
-  CashOutletItem, CashOutletEvaluation,
+  BacktestGateResult, AcceptanceResult,
   PairingPlanSummary, PairingPlanDetail, PairingHealthHistory,
   PairingEligibility,
   BacktestRunGroupSummary, BacktestRunGroupDetail, BacktestRunGroupAggregate,
-  GateReleaseResult,
 } from '../api'
-import { gateLabel, LAYER_LABEL, ACTION_LABEL } from '../utils/liveEvents'
+import { gateLabel } from '../utils/liveEvents'
 import { pairScopeLabel, pairPlanStatusLabel, pairEvalStatusLabel, pairEdgeStatusLabel, pairHealthStatusLabel, capitalQuotaStatusLabel } from '../utils/uiLabels'
 import { deriveBlockCode } from '../utils/blockCode'
 import { MARKET_GATE_OVERRIDES } from '../utils/marketGate'
 import PageHeader from '../components/PageHeader.vue'
 import ParameterGuide from '../components/ParameterGuide.vue'
-import { fmtMoney, fmtPrice, fmtQty, fmtPct, fmtSignedPct, fmtRatio } from '../utils/format'
+import { fmtMoney, fmtPrice, fmtQty, fmtPct, fmtSignedPct } from '../utils/format'
 import { useTable } from '../composables/useTable'
 import TableToolbar from '../components/TableToolbar.vue'
 import TablePager from '../components/TablePager.vue'
-import { useTheme } from '../composables/useTheme'
 import { onNavReselect } from '../utils/navReselect'
 import { gatePauseText } from '../utils/tqGatePause'
+import { useBacktestTheme } from '../composables/backtest/useBacktestTheme'
+import { useBacktestFormat } from '../composables/backtest/useBacktestFormat'
+import { useBacktestCapitalPool } from '../composables/backtest/useBacktestCapitalPool'
+import { useCrisisAlpha } from '../composables/backtest/useCrisisAlpha'
+import { useBacktestRobustness } from '../composables/backtest/useBacktestRobustness'
+import { useBacktestMetrics, type BoxStatRow, type ExitFill } from '../composables/backtest/useBacktestMetrics'
 
-function cssVar(name: string): string {
-  if (typeof document === 'undefined') return '#000000'
-  const val = getComputedStyle(document.documentElement).getPropertyValue(name).trim()
-  return val || '#000000'
-}
-
-function hexToRgba(hex: string, alpha: number): string {
-  const r = parseInt(hex.slice(1, 3), 16)
-  const g = parseInt(hex.slice(3, 5), 16)
-  const b = parseInt(hex.slice(5, 7), 16)
-  return `rgba(${r},${g},${b},${alpha})`
-}
-
-// 滚动均值（跳过空值，窗口按「最近 N 个有效样本」计），用于把逐日利用率锯齿
-// 压成可读的趋势线。
-function rollingMean(values: (number | null)[], window = 20): (number | null)[] {
-  const out: (number | null)[] = []
-  const buf: number[] = []
-  let sum = 0
-  for (const v of values) {
-    if (v == null || !Number.isFinite(v)) {
-      out.push(null)
-      continue
-    }
-    buf.push(v)
-    sum += v
-    if (buf.length > window) sum -= buf.shift() as number
-    out.push(Number((sum / buf.length).toFixed(2)))
-  }
-  return out
-}
-
-const { theme } = useTheme()
-
-function deepMerge<T>(base: T, over: unknown): T {
-  if (over === undefined) return base
-  if (Array.isArray(over) || over === null || typeof over !== 'object') return over as T
-  const out: Record<string, unknown> = Array.isArray(base)
-    ? ([...(base as unknown[])] as unknown as Record<string, unknown>)
-    : { ...(base as Record<string, unknown>) }
-  for (const [k, v] of Object.entries(over as Record<string, unknown>)) {
-    const b = out[k]
-    out[k] = (b !== null && typeof b === 'object' && !Array.isArray(b)) ? deepMerge(b, v) : v
-  }
-  return out as T
-}
-
-function chartBase(): Record<string, unknown> {
-  return {
-    textStyle: { color: cssVar('--ink-soft') },
-    legend: { textStyle: { color: cssVar('--ink-soft') } },
-    xAxis: { axisLabel: { color: cssVar('--ink-soft') }, axisLine: { lineStyle: { color: cssVar('--line') } }, splitLine: { lineStyle: { color: cssVar('--line') } }, nameTextStyle: { color: cssVar('--ink-soft') } },
-    yAxis: { axisLabel: { color: cssVar('--ink-soft') }, axisLine: { lineStyle: { color: cssVar('--line') } }, splitLine: { lineStyle: { color: cssVar('--line') } }, nameTextStyle: { color: cssVar('--ink-soft') } },
-  }
-}
-
-function applyBase(option: Record<string, unknown>): Record<string, unknown> {
-  const base: Record<string, unknown> = chartBase()
-  const out: Record<string, unknown> = {
-    ...option,
-    textStyle: deepMerge(base.textStyle, option.textStyle),
-  }
-  for (const key of ['legend', 'xAxis', 'yAxis']) {
-    if (out[key] === undefined) continue
-    // 数组轴（多 yAxis 双轴/多 xAxis 网格）逐项注入主题基色；对象轴整体合并
-    out[key] = Array.isArray(out[key])
-      ? out[key].map((inst: unknown) => deepMerge(base[key], inst))
-      : deepMerge(base[key], out[key])
-  }
-  return out
-}
-
-function setThemed(chart: echarts.ECharts | null, option: Record<string, unknown>) {
-  chart?.setOption(applyBase(option))
-}
-
-function refreshThemeColors() {
-  Object.assign(CRISIS_COLORS, crisisColors())
-  SCORE_RATINGS.forEach((r) => { CRISIS_SCORE_COLORS[r] = scoreColor(r) })
-  MR_STATE_COLORS.bull = cssVar('--red')
-  MR_STATE_COLORS.bear = cssVar('--green')
-  MR_STATE_COLORS.range = cssVar('--ink-soft')
-  MR_STATE_COLORS.rebound = cssVar('--gold')
-  STYLE_COLORS['大盘价值'] = cssVar('--blue')
-  STYLE_COLORS['中小盘'] = cssVar('--green')
-  STYLE_COLORS['科技成长'] = cssVar('--red')
-  STYLE_COLORS['普涨'] = cssVar('--gold')
-  STYLE_COLORS['普跌'] = cssVar('--ink-soft')
-  STYLE_COLORS['无主线'] = cssVar('--ink-faint')
-}
-
-// ===== 列表 =====
+const { cssVar, hexToRgba, rollingMean, theme, setThemed, refreshThemeColors, scoreColor, CRISIS_COLORS, CRISIS_SCORE_COLORS, CRISIS_CATS, MONTH_STATES, MR_STATE_ORDER, MR_STATE_COLORS, STYLE_LABEL_CN, STYLE_COLORS } = useBacktestTheme()
+const { pct, num, pct1, pctSigned, wan, lastVal, fmtCorr, valueClass, lossTone, fillRateTone, winRateTone, errMsg } = useBacktestFormat()
 const records = ref<BacktestRecordItem[]>([])
 const portfolios = ref<PortfolioItem[]>([])
 const loading = ref(true)
@@ -173,7 +77,7 @@ const { p2Blocked: tqP2Blocked, p2Reason: tqP2Reason, refresh: refreshTqGate } =
 // 高级选项默认折叠；但面板内四项默认勾选（IS/OOS 门槛 0.3 / 费用预留 / 自适应滑点 / 成交量约束）。
 // 2026-12-18 用户裁定：这四项代表更贴近实盘的 run 级口径，仍可在弹窗内逐项取消。
 const showAdvanced = ref(false)
-const form = ref({ portfolio_strategy_id: 0, name: '', start_date: '', end_date: '', dividend_mode: 'exact', evaluation_profile: 'absolute', is_oos_gate_enabled: true, oos_gate_min_ratio: 0.3, fee_reserve_enabled: true, bond_t0_enabled: false, bond_lot_enabled: false, adaptive_slippage_enabled: true as boolean | undefined, slippage_impact_coef: undefined as string | undefined, volume_limit_enabled: true as boolean | undefined, volume_limit_ratio: undefined as string | undefined, equity_cap: undefined as string | undefined, capacity_model: '' as '' | 'linear' | 'sqrt', capacity_impact_k: '0.1' as string, liquidity_caliber: '' as '' | 'same_day_bar' | 'prev5d_avg', slippage_caliber: '' as '' | 'same_day_bar' | 'prev5d_avg', max_order_amount: undefined as string | undefined, daily_close_peak_enabled: false, limit_fill_enabled: false, pool_pit_enabled: '' as '' | 'on' | 'off', daily_loss_basis: '' as '' | 'equity' | 'initial', market_gate_enabled: '' as '' | 'true' | 'false', industry_override: '' as '' | 'ab' | 'off' | 'all_relief' | 'all_strict', open_rank_mode: '' as '' | 'code_order' | 'random' | 'industry' | 'signal_strength', loan_model_plan: undefined as Record<string, unknown> | undefined, pairing_plan_id: undefined as number | undefined })
+const form = ref({ portfolio_strategy_id: 0, name: '', start_date: '', end_date: '', dividend_mode: 'exact', evaluation_profile: 'absolute', is_oos_gate_enabled: true, oos_gate_min_ratio: 0.3, fee_reserve_enabled: true, bond_t0_enabled: false, bond_lot_enabled: false, adaptive_slippage_enabled: true as boolean | undefined, slippage_impact_coef: undefined as string | undefined, volume_limit_enabled: true as boolean | undefined, volume_limit_ratio: undefined as string | undefined, equity_cap: undefined as string | undefined, capacity_model: '' as '' | 'linear' | 'sqrt', capacity_impact_k: '0.1' as string, liquidity_caliber: '' as '' | 'same_day_bar' | 'prev5d_avg', slippage_caliber: '' as '' | 'same_day_bar' | 'prev5d_avg', max_order_amount: undefined as string | undefined, daily_close_peak_enabled: false, limit_fill_enabled: false, pool_pit_enabled: '' as '' | 'on' | 'off', daily_loss_basis: '' as '' | 'equity' | 'initial', exit_mode: 'live' as 'live' | 'signal' | 'trailing' | 'hybrid', time_stop_bars: undefined as string | undefined, market_gate_enabled: '' as '' | 'true' | 'false', industry_override: '' as '' | 'ab' | 'off' | 'all_relief' | 'all_strict', open_rank_mode: '' as '' | 'code_order' | 'random' | 'industry' | 'signal_strength', loan_model_plan: undefined as Record<string, unknown> | undefined, pairing_plan_id: undefined as number | undefined })
 
 // 发起弹窗内的同口径提示：只按「本次所选组合」判定，避免弹窗里看到与所选无关的告警
 const formHasMinutePeriod = computed(() => {
@@ -299,168 +203,7 @@ const pitTimelineText = computed<string>(() => {
   return `开（${n} 段${q}）`
 })
 
-// ===== 门控释放/召回时间轴（0021 D4，只读）=====
-const gateRelease = computed<GateReleaseResult | null>(
-  () => detail.value?.gate_release ?? null,
-)
-const GATE_RELEASE_STATUS_TEXT: Record<string, string> = {
-  IDLE: '空闲',
-  PENDING_RELEASE: '待释放（延迟期）',
-  RELEASED: '已释放',
-  REOPENING: '召回中',
-}
-const GATE_RELEASE_REASON_TEXT: Record<string, string> = {
-  gate_closed_confirmed: '门控关闭确认',
-  release_delayed: '释放延迟中',
-  release_done: '释放生效',
-  release_held_unknown: '门控不可判定，暂缓释放',
-  release_cancelled_gate_reopened: '门控恢复，未释放额作废',
-  recall_issued: '恢复确认，发起召回',
-  recall_complete: '召回完成',
-  recall_shortfall: '召回逾期未归还',
-  gate_unknown_no_release: '门控不可判定（不释放）',
-  no_change: '无变化',
-}
-function gateReleaseStatusText(status: string): string {
-  return GATE_RELEASE_STATUS_TEXT[status] || status
-}
-function gateReleaseReasonText(reason: string): string {
-  return GATE_RELEASE_REASON_TEXT[reason] || reason
-}
-const GATE_RELEASE_GATE_TEXT: Record<string, string> = {
-  OPEN: '门控开启',
-  CLOSED: '门控关闭',
-  UNKNOWN: '门控未知',
-}
-function gateReleaseGateText(gate: string): string {
-  return GATE_RELEASE_GATE_TEXT[gate] || '门控状态'
-}
-const gateReleaseEvents = computed(() => {
-  const events = gateRelease.value?.events || []
-  // 只展示有动作的时点（no_change 日不堆表），最多保留最近 60 条
-  return events
-    .filter(e => (e.reasons || []).some(r => r !== 'no_change'))
-    .slice(-60)
-})
-
-// ===== 资金池额度推导（0021 A4，只读；按钮触发，避免进详情即发请求）=====
-const capitalDerive = ref<CapitalQuotaDerivation | null>(null)
-const capitalDeriveLoading = ref(false)
-const capitalDeriveError = ref('')
-const capitalDeriveNotDerivable = ref('')
-const CAPITAL_BINDING_LABEL: Record<string, string> = {
-  sum_strategy_gross: '策略毛额度之和',
-  max_holdings: '持仓数量上限',
-  target_utilization: '目标仓位上限',
-  equity_cap: '权益上限',
-  single_open_ratio: '单仓目标',
-  max_order_amount: '单笔绝对上限',
-  max_order_pct_equity: '单笔权益比例上限',
-  max_single_position_pct: '单票集中度上限',
-}
-function capitalBindingLabel(key: string): string {
-  return CAPITAL_BINDING_LABEL[key] || key
-}
-
-async function loadCapitalDerive() {
-  const pid = currentRecord.value?.portfolio_strategy_id
-  if (!pid) {
-    capitalDeriveError.value = '当前记录缺少组合信息，无法查询额度推导'
-    return
-  }
-  capitalDeriveLoading.value = true
-  capitalDeriveError.value = ''
-  capitalDeriveNotDerivable.value = ''
-  try {
-    capitalDerive.value = await getCapitalDerive({ portfolio_id: pid })
-  } catch (e) {
-    capitalDerive.value = null
-    const body = (e as any)?.response?.data
-    if (body?.code === 422) {
-      capitalDeriveNotDerivable.value = body.message || '当前配置下不可推导'
-    } else {
-      capitalDeriveError.value = errMsg(e)
-    }
-  } finally {
-    capitalDeriveLoading.value = false
-  }
-}
-
-// ===== 资金池 C6：历史利用率 / 容量斜率 / 现金出口候选（全部只读）=====
-const utilization = ref<CapitalUtilizationStats | null>(null)
-const utilizationLoading = ref(false)
-const utilizationError = ref('')
-
-async function loadUtilization() {
-  const pid = currentRecord.value?.portfolio_strategy_id
-  if (!pid) {
-    utilizationError.value = '当前记录缺少组合信息，无法查询利用率'
-    return
-  }
-  utilizationLoading.value = true
-  utilizationError.value = ''
-  try {
-    utilization.value = await getCapitalUtilization({
-      portfolio_id: pid,
-      record_id: currentRecord.value?.id,
-      source: 'backtest',
-    })
-  } catch (e) {
-    utilization.value = null
-    utilizationError.value = errMsg(e)
-  } finally {
-    utilizationLoading.value = false
-  }
-}
-
-const outlets = ref<CashOutletItem[]>([])
-const outletsLoading = ref(false)
-const outletsError = ref('')
-const outletsDisabled = ref(false)
-const outletEvaluations = ref<Record<number, CashOutletEvaluation>>({})
-const outletEvaluating = ref<number | null>(null)
-const outletEvalError = ref('')
-
-async function loadOutlets() {
-  outletsLoading.value = true
-  outletsError.value = ''
-  try {
-    const data = await listCashOutlets()
-    outletsDisabled.value = data.enabled === false
-    outlets.value = data.items ?? []
-  } catch (e) {
-    outlets.value = []
-    outletsError.value = errMsg(e)
-  } finally {
-    outletsLoading.value = false
-  }
-}
-
-async function evaluateOutlet(row: CashOutletItem) {
-  outletEvaluating.value = row.id
-  outletEvalError.value = ''
-  try {
-    const result = await evaluateCashOutlet(row.id, {})
-    outletEvaluations.value = { ...outletEvaluations.value, [row.id]: result }
-  } catch (e) {
-    outletEvalError.value = errMsg(e)
-  } finally {
-    outletEvaluating.value = null
-  }
-}
-
-function outletCodesText(row: CashOutletItem): string {
-  const evaluation = outletEvaluations.value[row.id]
-  if (!evaluation) return row.verified ? '已验证' : '未验证'
-  return evaluation.status === 'READY' ? '可借（只读）' : evaluation.codes.join('、')
-}
-
-function ratioText(v: string | null | undefined): string {
-  if (v === null || v === undefined || v === '') return '—'
-  const n = Number(v)
-  return Number.isFinite(n) ? `${(n * 100).toFixed(2)}%` : String(v)
-}
-
+const { gateRelease, gateReleaseStatusText, gateReleaseReasonText, gateReleaseGateText, gateReleaseEvents, capitalDerive, capitalDeriveLoading, capitalDeriveError, capitalDeriveNotDerivable, capitalBindingLabel, loadCapitalDerive, utilization, utilizationLoading, utilizationError, loadUtilization, outlets, outletsLoading, outletsError, outletsDisabled, outletEvaluations, outletEvaluating, outletEvalError, loadOutlets, evaluateOutlet, outletCodesText, ratioText } = useBacktestCapitalPool({ detail, currentRecord, errMsg })
 // echarts 实例（净值 + 回撤 + 资金效率双口径）
 const equityChartEl = ref<HTMLDivElement | null>(null)
 const drawdownChartEl = ref<HTMLDivElement | null>(null)
@@ -479,366 +222,7 @@ let dailyBoxChart: echarts.ECharts | null = null
 let monthlyBoxChart: echarts.ECharts | null = null
 let annualBarChart: echarts.ECharts | null = null
 
-const crisisAlphaSectionEl = ref<HTMLDivElement | null>(null)
-const recomputing = ref(false)
-const recomputeMsg = ref('')
-const recomputeWarn = ref(false)
-const recomputeMsgClass = computed(() => (recomputeWarn.value ? 'ca-msg ca-warn' : 'ca-msg'))
-const valRecomputing = ref(false)
-const valMsg = ref('')
-const valWarn = ref(false)
-const evalRecomputing = ref(false)
-const evalMsg = ref('')
-const evalWarn = ref(false)
-
-function crisisColors(): Record<string, string> {
-  return {
-    逆势上涨: cssVar('--red'), 跌得少: cssVar('--gold'), 跟着跌: hexToRgba(cssVar('--green'), 0.6), 跌更多: cssVar('--green'),
-  }
-}
-const CRISIS_COLORS: Record<string, string> = reactive(crisisColors())
-const SCORE_RATINGS = ['卓越', '优秀', '良好', '尚可', '偏弱']
-const scoreColor = (rating: string): string => {
-  const i = SCORE_RATINGS.indexOf(rating)
-  return cssVar(`--score-${i >= 0 ? i + 1 : 5}`)
-}
-const CRISIS_SCORE_COLORS: Record<string, string> = reactive(
-  Object.fromEntries(SCORE_RATINGS.map((r) => [r, scoreColor(r)]))
-)
-const CRISIS_CATS = ['逆势上涨', '跌得少', '跟着跌', '跌更多']
-const MONTH_STATES = ['大涨', '小涨', '小跌', '大跌']
-
-const caCollapsed = ref(true)
-const crisisAlpha = computed(() => detail.value?.crisis_alpha ?? null)
-const caStatus = computed(() => crisisAlpha.value?.status ?? null)
-// 验证结论（容量健康 + 危机防御 + 样本外引用），随回测完成冻结在 record.validation
-const validation = computed<ValidationVerdict | null>(() => currentRecord.value?.validation ?? null)
-// F1 数据质量（覆盖率/缺根/剔除假 bar），历史记录为 null → 整块隐藏
-const dataQuality = computed<DataQuality | null>(() => currentRecord.value?.data_quality ?? null)
-const dqPeriods = computed<[string, DataQualityPeriod][]>(() =>
-  Object.entries(dataQuality.value?.periods ?? {}) as [string, DataQualityPeriod][])
-const dqMissingStocks = computed(() => dataQuality.value?.missing_stocks ?? [])
-const caSkipped = computed(() => crisisAlpha.value?.skipped_benchmarks || [])
-// failed/insufficient 但后端保留了上次成功 payload 时仍展示（配合下方提示条），
-// 避免一次取数抖动把已算好的整章分析变成空白。
-const ca = computed<CrisisAlphaData | null>(() => {
-  const item = crisisAlpha.value
-  if (!item || !item.data) return null
-  return item.data
-})
-
-const caKpis = computed(() => {
-  const d = ca.value
-  if (!d) return []
-  const q = d.quadrant
-  const s = d.performance.s
-  return [
-    {
-      label: '危机Alpha占比',
-      value: pct1(q.alpha_ratio),
-      sub: `逆势上涨+跌得少 / 下跌周 · ${d.alpha_rating}`,
-      color: CRISIS_COLORS.逆势上涨,
-    },
-    {
-      label: '综合危机保护评分',
-      value: num(d.score.total_score, 1),
-      sub: d.score.rating,
-      color: CRISIS_SCORE_COLORS[d.score.rating] || cssVar('--ink-soft'),
-    },
-    {
-      label: '下跌周逆势上涨比例',
-      value: pct1(q.up_rate),
-      sub: `${q.counts.逆势上涨 ?? 0} / ${q.n_down} 周`,
-      color: CRISIS_COLORS.逆势上涨,
-    },
-    {
-      label: '策略累计收益',
-      value: pct1(s.cum),
-      sub: `年化 ${pct1(s.ann)} ｜ MDD ${pct1(s.mdd)}`,
-      color: cssVar('--ink'),
-    },
-  ]
-})
-
-const caPerfRows = computed(() => {
-  const d = ca.value
-  if (!d) return []
-  const s = d.performance.s
-  const b = d.performance.b
-  const corr = d.performance.corr
-  return [
-    { 指标: '累计收益', 策略: pct1(s.cum), 基准: pct1(b.cum) },
-    { 指标: '年化收益', 策略: pct1(s.ann), 基准: pct1(b.ann) },
-    { 指标: '年化波动', 策略: pct1(s.vol), 基准: pct1(b.vol) },
-    { 指标: '最大回撤', 策略: pct1(s.mdd), 基准: pct1(b.mdd) },
-    {
-      指标: '相关系数',
-      策略: '—',
-      基准: corr !== null && corr < 0.3
-        ? `${num(corr, 3)}（低/负相关，对冲属性显著）`
-        : num(corr, 3),
-    },
-  ]
-})
-
-const caCatRows = computed(() => {
-  const d = ca.value
-  if (!d) return []
-  const q = d.quadrant
-  const n = Math.max(q.n_down, 1)
-  const rows: Array<{
-    分类: string
-    周数: number
-    占比: string
-    平均周收益: string
-    avg: number | null
-    color: string
-  }> = CRISIS_CATS.map((c) => ({
-    分类: c,
-    周数: q.counts[c] ?? 0,
-    占比: pct1((q.counts[c] ?? 0) / n),
-    平均周收益: pctSigned(q.avg_ret[c] ?? 0),
-    avg: q.avg_ret[c] ?? 0,
-    color: CRISIS_COLORS[c],
-  }))
-  rows.push({
-    分类: '危机Alpha合计',
-    周数: (q.counts.逆势上涨 ?? 0) + (q.counts.跌得少 ?? 0),
-    占比: pct1(q.alpha_ratio),
-    平均周收益: '—',
-    avg: null,
-    color: cssVar('--ink'),
-  })
-  return rows
-})
-
-const caCondRows = computed((): Array<{
-  条件: string
-  周数: number
-  股票平均: string
-  策略平均: string
-  s_avg: number | null
-  收涨比例: string
-}> => {
-  const d = ca.value
-  if (!d) return []
-  return d.conditions.map((t) => ({
-    条件: `${d.benchmark_name}周跌 >${(Math.abs(t.threshold) * 100).toFixed(0)}%`,
-    周数: t.n,
-    股票平均: pctSigned(t.b_avg),
-    策略平均: pctSigned(t.s_avg),
-    s_avg: t.s_avg,
-    收涨比例: pct1(t.up_rate),
-  }))
-})
-
-const caPie = computed(() => {
-  const d = ca.value
-  if (!d) return null
-  const q = d.quadrant
-  const values = CRISIS_CATS.map((c) => q.counts[c] ?? 0)
-  if (values.reduce((a, b) => a + b, 0) === 0) return null
-  const n = Math.max(q.n_down, 1)
-  return {
-    labels: CRISIS_CATS.map((c, i) => `${c}  ${(values[i] / n * 100).toFixed(1)}%`),
-    shortLabels: CRISIS_CATS.map((c) => `${c} ${values[CRISIS_CATS.indexOf(c)]}周`),
-    values,
-    colors: CRISIS_CATS.map((c) => CRISIS_COLORS[c]),
-    alpha: (q.alpha_ratio * 100).toFixed(1),
-  }
-})
-
-const caTop = computed(() => {
-  const rows = ca.value?.extreme_top ?? []
-  if (!rows.length) return null
-  return {
-    labels: rows.map((r) => String(r.日期).slice(2)),
-    b: rows.map((r) => +((r.基准 ?? 0) * 100).toFixed(4)),
-    s: rows.map((r) => +((r.策略 ?? 0) * 100).toFixed(4)),
-  }
-})
-const caTopStat = computed(() => {
-  const rows = ca.value?.extreme_top ?? []
-  return {
-    n: rows.length,
-    up: rows.filter((r) => (r.策略 ?? 0) > 0).length,
-    beat: rows.filter((r) => (r.策略 ?? 0) > (r.基准 ?? 0)).length,
-  }
-})
-
-const caScatter = computed(() => {
-  const d = ca.value
-  if (!d) return null
-  return CRISIS_CATS.map((cat) => ({
-    name: cat,
-    color: CRISIS_COLORS[cat],
-    data: d.weekly_detail
-      .filter((r) => r.分类 === cat)
-      .map((r) => [
-        +(((r.基准收益 ?? 0)) * 100).toFixed(4),
-        +(((r.策略收益 ?? 0)) * 100).toFixed(4),
-      ]),
-  })).filter((s) => s.data.length > 0)
-})
-
-const caEventRows = computed((): Array<{
-  回撤起点: string
-  回撤低点: string
-  基准: string
-  策略: string
-  超额: string
-  strategy_ret: number | null
-  excess: number | null
-  结果: string
-  hedged: boolean
-}> => (ca.value?.deep_dd_events ?? []).map((e) => ({
-  回撤起点: e.start,
-  回撤低点: e.end,
-  基准: pctSigned(e.benchmark_ret),
-  策略: pctSigned(e.strategy_ret),
-  超额: pctSigned(e.excess),
-  strategy_ret: e.strategy_ret,
-  excess: e.excess,
-  结果: `${e.hedged ? '✓ ' : '✗ '}${e.verdict}`,
-  hedged: e.hedged,
-})))
-const caEventStat = computed(() => {
-  const ev = ca.value?.deep_dd_events ?? []
-  const hedged = ev.filter((e) => e.hedged).length
-  return { n: ev.length, hedged, pct: ev.length ? Math.round(hedged / ev.length * 100) : 0 }
-})
-
-const caMultiRows = computed(() => (ca.value?.multi_bench ?? []).map((m) => ({
-  基准: `${m.name}${m.is_main ? '（主基准）' : ''}`,
-  下跌周数: m.n_down,
-  危机Alpha: pct1(m.alpha_ratio),
-  逆势上涨比例: pct1(m.up_rate),
-})))
-const caMultiSeries = computed(() => {
-  const rows = ca.value?.multi_bench ?? []
-  if (rows.length < 2) return null
-  return {
-    labels: rows.map((m) => `${m.name}${m.is_main ? '（主基准）' : ''}`),
-    values: rows.map((m) => +(m.alpha_ratio * 100).toFixed(4)),
-    colors: rows.map((m) => (m.is_main ? cssVar('--red') : cssVar('--gold'))),
-    main: +(((ca.value?.quadrant.alpha_ratio ?? 0)) * 100).toFixed(4),
-  }
-})
-
-const caMonthRows = computed(() => {
-  const d = ca.value
-  if (!d) return []
-  return MONTH_STATES.map((s) => {
-    const st = d.monthly.states[s]
-    return {
-      市场状态: s,
-      月数: st?.n ?? 0,
-      基准月均: pctSigned(st?.b_avg ?? 0, 1),
-      策略月均: pctSigned(st?.s_avg ?? 0),
-      正收益比例: pct1(st?.win_rate ?? 0),
-    }
-  })
-})
-const caBigDownRows = computed(() => (ca.value?.monthly.big_down ?? []).map((r) => ({
-  月份: String(r.日期).slice(0, 7),
-  基准: pctSigned(r.基准, 1),
-  策略: pctSigned(r.策略),
-})))
-const caMonthSeries = computed(() => {
-  const d = ca.value
-  if (!d) return null
-  return {
-    labels: MONTH_STATES.map((s) => `${s}（${d.monthly.states[s]?.n ?? 0}月）`),
-    b: MONTH_STATES.map((s) => +(((d.monthly.states[s]?.b_avg ?? 0)) * 100).toFixed(4)),
-    s: MONTH_STATES.map((s) => +(((d.monthly.states[s]?.s_avg ?? 0)) * 100).toFixed(4)),
-  }
-})
-
-const caCorrRows = computed(() => {
-  const d = ca.value
-  if (!d) return null
-  const rc = d.rolling_corr
-  if (!rc.length) return null
-  const first = rc[0].date
-  const early = d.expanding_corr.filter((p) => p.date < first)
-  const dates: string[] = []
-  const seen = new Set<string>()
-  for (const p of [...early, ...rc]) {
-    if (!seen.has(p.date)) { seen.add(p.date); dates.push(p.date) }
-  }
-  const pos = new Map(dates.map((v, i) => [v, i]))
-  const earlyData: (number | null)[] = new Array(dates.length).fill(null)
-  for (const p of early) earlyData[pos.get(p.date)!] = p.value
-  const rcData: (number | null)[] = new Array(dates.length).fill(null)
-  for (const p of rc) rcData[pos.get(p.date)!] = p.value
-  if (early.length) earlyData[pos.get(first)!] = rc[0].value
-  return { dates, earlyData, rcData }
-})
-const caAnnualRows = computed(() => (ca.value?.annual ?? []).map((r) => ({
-  年度: `${r.年份}${r.完整 ? '' : '*'}`,
-  下跌周: r.下跌周,
-  危机Alpha: r.危机Alpha == null ? '无样本' : pct1(r.危机Alpha),
-  策略收益: pctSigned(r.策略收益, 1),
-  基准收益: pctSigned(r.基准收益, 1),
-  完整: r.完整,
-})))
-const caAnnualSeries = computed(() => {
-  const rows = (ca.value?.annual ?? []).filter(r => r.危机Alpha != null)
-  if (!rows.length) return null
-  return {
-    labels: rows.map((r) => `${r.年份}${r.完整 ? '' : '*'}`),
-    values: rows.map((r) => +(r.危机Alpha! * 100).toFixed(4)),
-    colors: rows.map((r) => (r.危机Alpha! * 100 >= 85 ? cssVar('--red') : cssVar('--gold'))),
-    main: +(((ca.value?.quadrant.alpha_ratio ?? 0)) * 100).toFixed(4),
-  }
-})
-
-const caCostRows = computed(() => {
-  const d = ca.value
-  if (!d) return []
-  const c = d.cost
-  const n = d.strategy_name
-  const signed = (v: number | null, digits: number) =>
-    v === null ? '—' : `${v >= 0 ? '+' : ''}${v.toFixed(digits)}`
-  return [
-    { 指标: '上涨周拖后腿比例', 数值: pct1(c.drag), 解读: `股票上涨时${n}为负的周次占比，属低β配置型策略的正常代价` },
-    { 指标: '上涨周同步上涨比例', 数值: pct1(c.sync_up), 解读: `股票上涨时${n}跟随上涨的周次占比` },
-    { 指标: '收益弹性比', 数值: num(c.elasticity, 2), 解读: `${n}上涨周均收益 / 股票上涨周均收益，值低说明不依赖股市β` },
-    { 指标: '下尾相关（下跌周内）', 数值: signed(c.tail_corr, 2), 解读: '下跌情境下相关性为负，越跌越对冲' },
-    { 指标: 'Q1分位相关（最差25%周）', 数值: signed(c.q1_corr, 3), 解读: '极端下跌时相关性为负，尾部对冲有效' },
-  ]
-})
-
-const caDimRows = computed(() => (ca.value?.score.dimensions ?? []).map((x) => ({
-  维度: x.维度,
-  类型: x.类型,
-  权重: `${(x.权重 * 100).toFixed(0)}%`,
-  得分: num(x.得分, 1),
-  评级: x.评级,
-  贡献: num(x.贡献, 1),
-})))
-const caDimSeries = computed(() => {
-  const dims = ca.value?.score.dimensions ?? []
-  if (!dims.length) return null
-  const sorted = [...dims].sort((a, b) => b.得分 - a.得分)
-  return {
-    names: sorted.map((x) => x.维度),
-    types: sorted.map((x) => x.类型),
-    values: sorted.map((x) => Math.max(x.得分, 3)),
-    raw: sorted.map((x) => x.得分),
-    colors: sorted.map((x) => CRISIS_SCORE_COLORS[x.评级] || scoreColor(x.评级)),
-  }
-})
-
-const caDownRows = computed(() => (ca.value?.down_weeks ?? []).map((r) => ({
-  日期: r.日期,
-  基准: pctSigned(r.基准收益 ?? 0),
-  策略: pctSigned(r.策略收益 ?? 0),
-  超额: pctSigned(r.超额 ?? 0),
-  分类: r.分类,
-  color: CRISIS_COLORS[r.分类] || cssVar('--ink'),
-})))
-
+const { crisisAlphaSectionEl, recomputing, recomputeMsg, recomputeWarn, recomputeMsgClass, valRecomputing, valMsg, valWarn, evalRecomputing, evalMsg, evalWarn, caCollapsed, crisisAlpha, caStatus, validation, dataQuality, dqPeriods, dqMissingStocks, caSkipped, ca, caKpis, caPerfRows, caCatRows, caCondRows, caPie, caTop, caTopStat, caScatter, caEventRows, caEventStat, caMultiRows, caMultiSeries, caMonthRows, caBigDownRows, caMonthSeries, caCorrRows, caAnnualRows, caAnnualSeries, caCostRows, caDimRows, caDimSeries, caDownRows } = useCrisisAlpha({ detail, currentRecord, cssVar, num, pct1, pctSigned, scoreColor, CRISIS_COLORS, CRISIS_SCORE_COLORS, CRISIS_CATS, MONTH_STATES })
 // ===== 模块十二：下跌周明细交互 =====
 const caDownTable = useTable(
   computed(() => caDownRows.value),
@@ -1363,12 +747,6 @@ function signalTypeLabel(t: string): string {
   return SIGNAL_TYPE_LABEL[t] || t || ''
 }
 
-function errMsg(e: any): string {
-  const d = e?.response?.data
-  if (d?.message) return d.message
-  if (typeof d?.detail === 'string') return d.detail
-  return e?.message || '请求失败'
-}
 
 function poolName(id: number) {
   return portfolios.value.find(p => p.id === id)?.name || `#${id}`
@@ -2470,6 +1848,9 @@ function openForm() {
     max_order_amount: undefined,
     daily_close_peak_enabled: false,
     daily_loss_basis: '',
+    // 回测退出模式（run 级，默认 live 与实盘逐字一致）
+    exit_mode: 'live' as 'live' | 'signal' | 'trailing' | 'hybrid',
+    time_stop_bars: undefined as string | undefined,
     market_gate_enabled: '',
     industry_override: '',
     // 名额分配口径（P0，2026-12-07）：''=跟随组合设置
@@ -2531,6 +1912,13 @@ async function submit() {
       daily_close_peak_enabled: form.value.daily_close_peak_enabled,
       ...(form.value.daily_loss_basis
         ? { daily_loss_basis: form.value.daily_loss_basis }
+        : {}),
+      // exit_mode 恒传（默认 live），time_stop_bars 仅 hybrid/signal 且>0 时传
+      exit_mode: form.value.exit_mode,
+      ...((form.value.exit_mode === 'hybrid' || form.value.exit_mode === 'signal')
+        && form.value.time_stop_bars
+        && Number(form.value.time_stop_bars) > 0
+        ? { time_stop_bars: Number(form.value.time_stop_bars) }
         : {}),
       ...(form.value.market_gate_enabled
         ? { market_gate_enabled: form.value.market_gate_enabled === 'true' }
@@ -2761,249 +2149,10 @@ async function toggleCaSection() {
   }
 }
 
-// ===== 稳健性检验（年度/3年滚动/集中度/样本内外对比）=====
-const rbCollapsed = ref(true)
-const robustness = computed<BacktestRobustnessItem | null>(() => detail.value?.robustness ?? null)
-const rbStatus = computed(() => robustness.value?.status ?? null)
-const rbData = computed(() => {
-  const item = robustness.value
-  if (!item || item.status !== 'completed' || !item.data) return null
-  return item.data
-})
-const robustnessSectionEl = ref<HTMLDivElement | null>(null)
-const rbRecomputing = ref(false)
-const rbRecomputeMsg = ref('')
-const rbRecomputeWarn = ref(false)
-const rbRecomputeMsgClass = computed(() => (rbRecomputeWarn.value ? 'ca-msg ca-warn' : 'ca-msg'))
-
-// ===== 持续性检验（阿尔法衰减 vs 风格钟摆）=====
-// 计算时机与稳健性检验一致：回测完成即自动计算（结果随详情/报告一起出），
-// 「重新计算」按钮保留用于换判定基准或事后补算。
-const persistence = computed(() => detail.value?.persistence ?? null)
-const pStatus = computed(() => persistence.value?.status ?? null)
-const pData = computed(() => {
-  // 重算失败时后端保留上次成功 payload（status=failed + data 仍在），
-  // 因此这里不按 status 过滤，改为「有 data 就展示」，失败提示在模板内单独渲染。
-  const item = persistence.value
-  if (!item || !item.data) return null
-  return item.data
-})
-// running：回测完成后的自动计算正在进行（或另一端刚点了重算）
-const pRunning = computed(() => pStatus.value === 'running')
-const pBusy = computed(() => pRecomputing.value || (pRunning.value && !pRefreshGaveUp.value))
-// 老 payload 可能没有 benchmarks 字段（该字段是后续版本才加入 payload 的），
-// 这里必须双重可选链，否则渲染期直接 TypeError 导致整块白屏。
-const pMainBench = computed(() => pData.value?.benchmarks?.find(b => b.is_main) ?? null)
-// 老 payload 的 name 可能存的是代码本身（如 000016.SH），前端按同一份基准字典兜底，
-// 避免「上证50」在判定基准下拉与超额收益表头显示成 000016.SH。
-function pBenchName(code: string, name?: string): string {
-  if (name && name !== code) return name
-  return BENCHMARKS.find(b => b.code === code)?.name || name || code
-}
-const pExcessNote = computed(() => {
-  const d = pData.value
-  const main = pMainBench.value
-  if (!d || !main) return ''
-  const full = (d.years ?? []).filter(y => (
-    y.is_calendar_year_complete !== undefined || y.has_enough_sample !== undefined
-      ? y.is_calendar_year_complete === true && y.has_enough_sample === true
-      : !y.is_partial
-  ))
-  if (full.length < 2) return '完整自然年且样本量足够的年度不足 2 年；YTD/非完整年仅展示，不参与趋势判定'
-  // 判定窗口与后端 decide_verdict 同源；这里只呈现描述性数值，不附加因果结论。
-  const winYears = d.verdict?.window_years?.length
-    ? d.verdict.window_years
-    : full.slice(-2).map(y => y.year)
-  const first = full.find(y => y.year === winYears[0])
-  const last = full.find(y => y.year === winYears[winYears.length - 1])
-  if (!first || !last) return '判定窗口年份缺失，无法对比超额趋势'
-  const code = main.code
-  const eFirst = first.excess?.[code]
-  const eNow = last.excess?.[code]
-  if (eNow == null || eFirst == null) return '主基准在判定窗口内无数据，无法对比超额趋势'
-  const drop = eNow - eFirst
-  const benches = d.benchmarks ?? []
-  const beat = benches.filter((b) => { const ex = b.available ? last.excess?.[b.code] : null; return ex != null && ex > 0 }).length
-  const avail = benches.filter((b) => { const ex = b.available ? last.excess?.[b.code] : null; return ex != null }).length
-  return `主基准（${pBenchName(main.code, main.name)}）为判定口径：判定窗口 ${winYears[0]}–${winYears[winYears.length - 1]}（${winYears.length} 个完整自然年）超额 ${pctSigned(eFirst)}（${first.year}）→ ${pctSigned(eNow)}（${last.year}），累计 ${(drop * 100).toFixed(2)}pp；最近完整自然年跑赢 ${beat}/${avail} 只可用宽基。以上仅为窗口与数值描述，归因结论统一以上方判定为准。`
-})
-type PSignal = {
-  key: string
-  label: string
-  detail: string
-  status: 'bad' | 'mixed' | 'good' | 'na'
-  word: string
-}
-
-// 判定信号由后端 decide_verdict 统一产出（阈值/口径与 HTML 报告一致），前端只负责呈现。
-// 升级前计算的老记录没有 signals 字段，模板回退为展示 verdict.reasons。
-const pSignals = computed<PSignal[]>(() => (pData.value?.verdict?.signals ?? []) as PSignal[])
-
-const pCollapsed = ref(true)
-const pRecomputing = ref(false)
-const pRecomputeMsg = ref('')
-const pRecomputeWarn = ref(false)
-const pRecomputeMsgClass = computed(() => (pRecomputeWarn.value ? 'ca-msg ca-warn' : 'ca-msg'))
-const persistenceSectionEl = ref<HTMLDivElement | null>(null)
-const pRollingEl = ref<HTMLDivElement | null>(null)
-let pRollingChart: echarts.ECharts | null = null
-
-// 判定基准：默认继承组合基准（payload.benchmarks 里 is_main 的那只）。
-// 成长类策略可切到创业板指等，避免用沪深300 衡量成长策略时把风格贝塔算进超额。
-// 后端 guard 允许的基准集合（组合基准 + 宽基）兜底：老 payload 没有 benchmarks 字段时
-// 仍需给出可选项，否则下拉框会因 options 为空而不显示。
-const P_BENCH_FALLBACK = [
-  { code: '000300.SH', name: '沪深300', is_main: true, available: true },
-  { code: '000688.SH', name: '科创50', is_main: false, available: true },
-  { code: '000852.SH', name: '中证1000', is_main: false, available: true },
-  { code: '000905.SH', name: '中证500', is_main: false, available: true },
-  { code: '000985.CSI', name: '中证全指', is_main: false, available: true },
-  { code: '399006.SZ', name: '创业板指', is_main: false, available: true },
-]
-const pBenchSel = ref('')
-const pBenchOptions = computed(() => {
-  const list = pData.value?.benchmarks ?? []
-  return list.length > 1
-    ? list.filter((b) => b.available || b.code === pBenchSel.value)
-    : P_BENCH_FALLBACK
-})
-watch(
-  () => pData.value,
-  (d) => {
-    if (!d) return
-    const list = d.benchmarks ?? []
-    if (!list.some((b) => b.code === pBenchSel.value)) {
-      pBenchSel.value = (list.find((b) => b.is_main) ?? list[0])?.code || '000300.SH'
-    }
-  },
-  { immediate: true },
-)
-
-function verdictLabel(level: string): string {
-  return { alpha_decay: '疑似阿尔法衰减', style_pendulum: '风格钟摆（观察特征）', stable: '原始净值未见三重共振', mixed: '信号混合', insufficient: '未评估（数据不足）' }[level] || level
-}
-
-async function recomputePersistence() {
-  const id = currentRecord.value?.id
-  if (!id || pRecomputing.value) return
-  pRecomputing.value = true
-  pRecomputeMsg.value = ''
-  pRecomputeWarn.value = false
-  try {
-    const res = await recomputePersistenceAnalysis(id, pBenchSel.value || undefined)
-    if (res.status === 'running') {
-      // 后端已有计算在跑（自动计算/另一处触发）：不重复计算，等它算完
-      pRecomputeMsg.value = '计算进行中，完成后自动刷新'
-      pRecomputeWarn.value = true
-      schedulePRefresh()
-    } else {
-      pRecomputeMsg.value = res.status === 'completed' ? '计算完成' : `计算未完成：${res.error || res.status}`
-      pRecomputeWarn.value = res.status !== 'completed'
-    }
-    detail.value = await getBacktestDetail(id, acceptanceProfile.value)
-    persistenceSectionEl.value?.scrollIntoView({ behavior: 'smooth' })
-  } catch (e) {
-    pRecomputeMsg.value = `计算失败：${errMsg(e)}`
-    pRecomputeWarn.value = true
-  } finally {
-    pRecomputing.value = false
-    nextTick(renderPRolling)
-  }
-}
-
-// 「计算中」自动刷新：自动计算发生在回测请求内，若详情页是在计算中打开的，
-// 需要自己同步到最终态（算完直接出结果 / 算失败显示原因）。最多轮询 15 次
-// （4s 一次），超时后保留手动刷新与「重新计算」。
-const P_REFRESH_MAX = 15
-const P_REFRESH_MS = 4000
-let pRefreshTimer: ReturnType<typeof setTimeout> | null = null
-let pRefreshTries = 0
-const pRefreshGaveUp = ref(false)
-
-function stopPRefresh() {
-  if (pRefreshTimer) {
-    clearTimeout(pRefreshTimer)
-    pRefreshTimer = null
-  }
-}
-
-function schedulePRefresh() {
-  stopPRefresh()
-  const id = currentRecord.value?.id
-  if (!id || !pRunning.value || pRefreshGaveUp.value) return
-  pRefreshTimer = setTimeout(async () => {
-    pRefreshTimer = null
-    if (pRefreshTries >= P_REFRESH_MAX) {
-      pRefreshGaveUp.value = true
-      return
-    }
-    pRefreshTries += 1
-    try {
-      const d = await getBacktestDetail(id, acceptanceProfile.value)
-      // 期间切到别的记录：不覆盖当前详情
-      if (currentRecord.value?.id !== id) return
-      detail.value = d
-      await nextTick()
-      if (!pCollapsed.value) renderPRolling()
-    } catch {
-      // 轮询失败不弹窗：保留当前展示，用户可手动刷新或「重新计算」
-      pRefreshGaveUp.value = true
-      return
-    }
-    schedulePRefresh()
-  }, P_REFRESH_MS)
-}
-
-watch(
-  pRunning,
-  (v) => {
-    pRefreshTries = 0
-    pRefreshGaveUp.value = false
-    if (v) schedulePRefresh()
-    else stopPRefresh()
-  },
-  { immediate: true },
-)
-
-async function togglePSection() {
-  pCollapsed.value = !pCollapsed.value
-  if (!pCollapsed.value) nextTick(renderPRolling)
-}
-
-function renderPRolling() {
-  const el = pRollingEl.value
-  const d = pData.value
-  // 先释放旧实例：切到「无滚动数据 / 无 payload」的记录时也不会把 canvas 留在已销毁节点上
-  pRollingChart?.dispose()
-  pRollingChart = null
-  if (!el || !d?.rolling?.dates?.length) return
-  pRollingChart = echarts.init(el)
-  pRollingChart.setOption({
-    tooltip: { trigger: 'axis', valueFormatter: (v: any) => (v == null ? '-' : (v * 100).toFixed(2) + '%') },
-    legend: { data: ['策略 6M', '策略 12M', '基准 12M'] },
-    grid: { left: 56, right: 24, bottom: 36, top: 40, containLabel: true },
-    xAxis: { type: 'category', data: d.rolling.dates, axisLabel: { color: cssVar('--ink-soft') }, axisLine: { lineStyle: { color: cssVar('--line') } } },
-    yAxis: { type: 'value', axisLabel: { formatter: (v: number) => (v * 100).toFixed(0) + '%', color: cssVar('--ink-soft') }, splitLine: { lineStyle: { color: cssVar('--line') } } },
-    series: [
-      { name: '策略 6M', type: 'line', data: d.rolling.strat_6m, symbol: 'none', lineStyle: { color: cssVar('--blue'), width: 1.2 } },
-      { name: '策略 12M', type: 'line', data: d.rolling.strat_12m, symbol: 'none', lineStyle: { color: cssVar('--red'), width: 2 } },
-      { name: '基准 12M', type: 'line', data: d.rolling.bench_12m, symbol: 'none', lineStyle: { color: cssVar('--gold'), width: 1.4, type: 'dashed' } },
-    ],
-  })
-}
-
-// 页内切记录不会卸载 Backtest.vue，pCollapsed 保持展开；此时详情 DOM 会重建，
-// 但 canvas 只在「展开/重算」时初始化过一次。数据源变化后必须按当前可见状态重绘，
-// 否则容器在、图表实例绑在已销毁的节点上 → 空白。
-// （离开回测页再进会重新挂载组件、pCollapsed 回到折叠态，展开时重新 init，故看起来恢复了。）
-watch(
-  () => pData.value,
-  () => {
-    if (!pCollapsed.value) nextTick(renderPRolling)
-  },
-)
-
-// ===== 市场状态×绩效分析（机遇Alpha / 中性Alpha）=====
+const { rbCollapsed, robustness, rbStatus, rbData, robustnessSectionEl, rbRecomputing, rbRecomputeMsg, rbRecomputeWarn, rbRecomputeMsgClass, persistence, pStatus, pData, pRunning, pBusy, pBenchName, pExcessNote, pSignals, pCollapsed, pRecomputeMsg, pRecomputeWarn, pRecomputeMsgClass, persistenceSectionEl, pRollingEl, pRollingChart, pBenchSel, pBenchOptions, verdictLabel, recomputePersistence, pRefreshGaveUp, stopPRefresh, togglePSection, renderPRolling } = useBacktestRobustness({ acceptanceProfile, cssVar, currentRecord, detail, errMsg, pctSigned })
+// 模板 ref 绑定（vue-tsc 不统计字符串 ref 的引用）
+void persistenceSectionEl
+void pRollingEl
 const mrCollapsed = ref(true)
 const marketRegime = computed(() => detail.value?.market_regime ?? null)
 const mrStatus = computed(() => marketRegime.value?.status ?? null)
@@ -3019,10 +2168,6 @@ const mrRecomputeMsg = ref('')
 const mrRecomputeWarn = ref(false)
 const mrRecomputeMsgClass = computed(() => (mrRecomputeWarn.value ? 'ca-msg ca-warn' : 'ca-msg'))
 
-const MR_STATE_ORDER = ['bull', 'bear', 'range', 'rebound']
-const MR_STATE_COLORS: Record<string, string> = reactive({
-  bull: cssVar('--red'), bear: cssVar('--green'), range: cssVar('--ink-soft'), rebound: cssVar('--gold'),
-})
 
 const mrStateEl = ref<HTMLDivElement | null>(null)
 const mrReboundEl = ref<HTMLDivElement | null>(null)
@@ -3030,11 +2175,6 @@ let mrStateChart: echarts.ECharts | null = null
 let mrReboundChart: echarts.ECharts | null = null
 
 // 风格轮动 / 分化度 / 隐含暴露（FR-13 ~ FR-16）
-const STYLE_LABEL_CN = ['大盘价值', '中小盘', '科技成长', '普涨', '普跌', '无主线']
-const STYLE_COLORS: Record<string, string> = reactive({
-  大盘价值: cssVar('--blue'), 中小盘: cssVar('--green'), 科技成长: cssVar('--red'),
-  普涨: cssVar('--gold'), 普跌: cssVar('--ink-soft'), 无主线: cssVar('--ink-faint'),
-})
 const stDispEl = ref<HTMLDivElement | null>(null)
 const stCorrEl = ref<HTMLDivElement | null>(null)
 const stQuadEl = ref<HTMLDivElement | null>(null)
@@ -3748,48 +2888,6 @@ function prefillWalkForward() {
   }))
 }
 
-// ===== 格式化 =====
-function pct(v: number | null | undefined): string { return fmtPct(v, 2) }
-function num(v: number | null | undefined, digits = 4): string { return fmtRatio(v, digits) }
-function pct1(v: number | null | undefined): string { return fmtPct(v, 1) }
-function pctSigned(v: number | null | undefined, digits = 2): string { return fmtSignedPct(v, digits) }
-function wan(v: number | null | undefined): string {
-  return v == null || !Number.isFinite(v) ? '—' : `${(v / 10000).toLocaleString('zh-CN', { maximumFractionDigits: 2 })} 万`
-}
-
-function lastVal(arr: (number | null)[] | undefined): number | null {
-  if (!arr || !arr.length) return null
-  for (let i = arr.length - 1; i >= 0; i--) {
-    if (arr[i] !== null && Number.isFinite(arr[i] as number)) return arr[i] as number
-  }
-  return null
-}
-
-function fmtCorr(v: number | null): string {
-  if (v === null) return '—'
-  return Number(v).toFixed(2)
-}
-// 按值正负着色
-// A 股红涨绿跌：正收益→红、负收益→绿
-function valueClass(v: number | null | undefined): string {
-  if (v === null || v === undefined) return ''
-  return Number(v) >= 0 ? 'text-red' : 'text-green'
-}
-// 比率类强调：<100% 说明有损耗（金色）；>100% 说明分子分母口径不一致（红色）。
-function lossTone(v: number | null | undefined): string {
-  if (v === null || v === undefined) return ''
-  return Number(v) < 0.999999 ? 'text-orange' : ''
-}
-function fillRateTone(v: number | null | undefined): string {
-  if (v === null || v === undefined) return ''
-  if (Number(v) > 1.000001) return 'text-red'
-  return Number(v) < 0.999999 ? 'text-orange' : ''
-}
-// 胜率 <50% 视为需关注（金色），不套用红涨绿跌（胜率不是收益）。
-function winRateTone(v: number | null | undefined): string {
-  if (v === null || v === undefined) return ''
-  return Number(v) < 0.5 ? 'text-orange' : ''
-}
 
 // ===== 指标构建（18 项，参考 quant-cy buildMetricsList）=====
 // 指标行；group 非空时为分组标题（跨两列渲染），label/value/cls 为空
@@ -4023,281 +3121,7 @@ const summaryCards = computed(() => {
 })
 
 // 整体表现 8 渐变卡
-const overallStats = computed<Array<{ label: string; value: string; anchor?: string }>>(() => {
-  const e = detail.value?.evaluations
-  if (!e) return []
-  const cd = ca.value
-  return [
-    { label: '总收益', value: pct(e.total_return) },
-    { label: '年化收益', value: pct(e.annual_return) },
-    { label: '最大回撤', value: pct(e.max_drawdown) },
-    { label: '年化波动率', value: pct(e.volatility) },
-    { label: '夏普比率', value: num(e.sharpe_ratio, 2) },
-    { label: '卡玛比率', value: num(e.calmar_ratio, 2) },
-    {
-      label: '危机Alpha占比',
-      value: cd ? `${pct1(cd.quadrant.alpha_ratio)} · ${cd.alpha_rating}` : '—',
-      anchor: 'crisis-alpha',
-    },
-    {
-      label: '综合危机保护评分',
-      value: cd ? `${num(cd.score.total_score, 1)} · ${cd.score.rating}` : '—',
-      anchor: 'crisis-alpha',
-    },
-  ]
-})
-
-// 副标题：交易天数
-const subtitle = computed(() => {
-  const snaps = detail.value?.snapshots || []
-  if (snaps.length < 2) return ''
-  const days = snaps.length - 1
-  const years = (days / 252).toFixed(2)
-  return `回测周期: ${days} 个交易日 (${years}年)`
-})
-
-// ===== 净值 / 回撤曲线数据 =====
-const equityDates = computed(() => (detail.value?.snapshots || []).map((s) => s.snap_date))
-const portfolioCurve = computed(() => (detail.value?.snapshots || []).map((s) => Number(s.total_value)))
-const capitalCaliber = computed(() => detail.value?.capital_caliber ?? null)
-const drawdownEpisodes = computed(() => detail.value?.drawdown_episodes ?? [])
-const reconciliation = computed(() => detail.value?.reconciliation ?? null)
-
-// 基准指数曲线（归一化为累计收益率%，与组合/策略同轴）。
-// benchmark_value 缺失（旧记录/未配置）→ hasBenchmark=false，前端隐藏基准线。
-const benchmarkRaw = computed(() => (detail.value?.snapshots || []).map((s) => s.benchmark_value))
-const hasBenchmark = computed(() => benchmarkRaw.value.some((v) => v !== null && v !== undefined))
-const benchmarkCurve = computed(() => {
-  const vals = benchmarkRaw.value
-  const base = vals.find((v) => v !== null && v !== undefined) ?? 0
-  return vals.map((v) => {
-    if (v === null || v === undefined) return null
-    return base > 0 ? ((v - base) / base) * 100 : 0
-  })
-})
-
-// 回撤由组合净值序列前端算（peak − current）
-const drawdownCurve = computed(() => {
-  const vals = portfolioCurve.value
-  let peak = vals[0] ?? 0
-  return vals.map((v) => {
-    if (v > peak) peak = v
-    // 用百分比表示回撤（负值），round 到 4 位小数
-    return peak > 0 ? Number((-(peak - v) / peak * 100).toFixed(4)) : 0
-  })
-})
-
-// 策略净值曲线（归一化到百分比收益率，便于与组合同轴比较）
-const strategyCurves = computed(() => {
-  const sSnaps = detail.value?.strategy_snapshots || []
-  return sSnaps.map((s) => {
-    const curve = s.curve || []
-    // 用首日为基准算累计收益率%
-    const base = Number(curve[0]?.total_value) || 0
-    return {
-      name: s.strategy_name,
-      data: curve.map((p) => base > 0 ? ((Number(p.total_value) - base) / base) * 100 : 0),
-      dates: curve.map((p) => p.snap_date),
-    }
-  })
-})
-
-// 组合净值也归一化为累计收益率%，与策略曲线同轴
-const portfolioReturnPct = computed(() => {
-  const vals = portfolioCurve.value
-  const base = vals[0] ?? 0
-  return vals.map((v) => base > 0 ? ((v - base) / base) * 100 : 0)
-})
-
-// 超额收益 = 组合累计收益率% − 基准累计收益率%（逐点）；基准 null 处超额也为 null
-const excessCurve = computed<Array<number | null>>(() => {
-  const p = portfolioReturnPct.value
-  const b = benchmarkCurve.value
-  return p.map((pv, i) => {
-    const bv = b[i]
-    if (bv === null || bv === undefined) return null
-    return Number((pv - bv).toFixed(4))
-  })
-})
-
-// ===== 收益分布（月度热力图 / 年度箱线图 / 年收益柱状图）=====
-const returnsBuckets = computed(() => detail.value?.returns_buckets ?? null)
-const hasReturnsBuckets = computed(() => {
-  const rb = returnsBuckets.value
-  return rb && rb.monthly_matrix.years.length > 0 && rb.yearly.length > 0
-})
-
-// ECharts boxplot 五数摘要计算（min / Q1 / median / Q3 / max）
-function boxplotData(arr: number[]): [number, number, number, number, number] | null {
-  if (arr.length < 5) return null
-  const sorted = [...arr].sort((a, b) => a - b)
-  const q = (p: number) => {
-    const idx = (sorted.length - 1) * p
-    const lo = Math.floor(idx)
-    const hi = Math.ceil(idx)
-    return lo === hi ? sorted[lo] : sorted[lo] + (sorted[hi] - sorted[lo]) * (idx - lo)
-  }
-  return [sorted[0], q(0.25), q(0.5), q(0.75), sorted[sorted.length - 1]]
-}
-
-// 箱线图配套统计行：图上常驻标注 / 富 tooltip / 图下统计表共用同一份数据（口径唯一）。
-// 收益先 ×100 转百分点并 round 4 位（与箱线数据同口径）；样本 <5 无法构成箱体，整年剔除。
-interface BoxStatRow {
-  year: number
-  n: number              // 样本数
-  mean: number           // 均值（百分点）
-  min: number
-  q1: number
-  median: number
-  q3: number
-  max: number
-  posRatio: number       // 正值占比 0~1（上涨日/月占比）
-}
-function boxStatRow(year: number, returns: number[]): BoxStatRow | null {
-  const vals = returns.map((r) => Number((r * 100).toFixed(4)))
-  const five = boxplotData(vals)
-  if (!five) return null
-  const mean = Number((vals.reduce((s, v) => s + v, 0) / vals.length).toFixed(4))
-  const posRatio = vals.filter((v) => v > 0).length / vals.length
-  return { year, n: vals.length, mean, min: five[0], q1: five[1], median: five[2], q3: five[3], max: five[4], posRatio }
-}
-const dailyBoxRows = computed<BoxStatRow[]>(() =>
-  (returnsBuckets.value?.yearly ?? [])
-    .map((y) => boxStatRow(y.year, y.daily_returns))
-    .filter((r): r is BoxStatRow => r !== null))
-const monthlyBoxRows = computed<BoxStatRow[]>(() =>
-  (returnsBuckets.value?.yearly ?? [])
-    .map((y) => boxStatRow(y.year, y.monthly_returns))
-    .filter((r): r is BoxStatRow => r !== null))
-// 箱线统计值已是百分点单位：带符号格式化（勿再 ×100，区别于 fmtSignedPct）
-const fmtPp = (v: number): string => (v >= 0 ? '+' : '') + v.toFixed(2) + '%'
-// A 股红涨绿跌：正红负绿
-const signColor = (v: number): string => (v >= 0 ? 'var(--red)' : 'var(--green)')
-
-// ===== 交易明细交互（排序/筛选/分页）=====
-const tradesTable = useTable(
-  computed(() => detail.value?.trades ?? []),
-  {
-    pageSize: 20,
-    keyword: { label: '搜索', placeholder: '代码 / 信号来源 / 策略名' },
-    columns: [
-      { key: 'bar_time', label: '时间', sortable: true },
-      { key: 'strategy_name', label: '策略' },
-      { key: 'signal_name', label: '信号来源', searchable: true },
-      { key: 'trade_type', label: '买卖' },
-      { key: 'stock_code', label: '代码', searchable: true },
-      { key: 'quantity', label: '数量', sortable: true, sortValue: (t: any) => Number(t.quantity) },
-      { key: 'price', label: '价格', sortable: true, sortValue: (t: any) => Number(t.price) },
-      { key: 'amount', label: '金额', sortable: true, sortValue: (t: any) => Number(t.amount) },
-      { key: 'commission', label: '佣金', sortable: true, sortValue: (t: any) => Number(t.commission) },
-      { key: 'stamp_duty', label: '印花税', sortable: true, sortValue: (t: any) => Number(t.stamp_duty) },
-      { key: 'transfer_fee', label: '过户费', sortable: true, sortValue: (t: any) => Number(t.transfer_fee) },
-    ],
-    filters: [
-      { kind: 'select', key: 'trade_type', label: '买卖', get: (t: any) => t.trade_type,
-        options: [{ value: 'BUY', label: '买入' }, { value: 'SELL', label: '卖出' },
-          { value: 'SPLIT', label: '送转' }] },
-      { kind: 'select', key: 'signal_type', label: '信号', get: (t: any) => t.signal_type,
-        options: () => Array.from(new Set((detail.value?.trades ?? []).map((t: any) => t.signal_type).filter(Boolean)))
-          .map((v: any) => ({ value: v, label: signalTypeLabel(v) })) },
-      { kind: 'dateRange', key: 'bar_time', label: '时间', get: (t: any) => (t.bar_time || '').slice(0, 10) },
-      { kind: 'numRange', key: 'amount', label: '金额', unit: '元', get: (t: any) => Number(t.amount) },
-    ],
-  },
-)
-
-// ===== 风控与拦截统计（决策闸门，调参可观测性）=====
-// 闸门阈值/实际值：比率类（0<|v|<1）转百分比，数量类（max_positions 等）原样显示。
-function fmtGateVal(v: number | null | undefined): string {
-  if (v === null || v === undefined) return '—'
-  const n = Number(v)
-  if (!Number.isFinite(n)) return '—'
-  if (n !== 0 && Math.abs(n) < 1) return `${(n * 100).toFixed(2)}%`
-  return String(Math.round(n * 10000) / 10000)
-}
-// 请求/实发量对：相等表示未拦截；final=0 整单被拦；否则缩量。
-function qtyPair(req: number | null | undefined, fin: number | null | undefined): string {
-  if (req === null || req === undefined) return '—'
-  if (fin === null || fin === undefined) return `${req}（全拦）`
-  if (Number(fin) === Number(req)) return `${req}`
-  if (Number(fin) === 0) return `${req}（全拦）`
-  return `${req} → ${fin}`
-}
-function fmtBarTime(t: string | null | undefined): string {
-  return t ? t.replace('T', ' ').slice(0, 16) : '—'
-}
-function layerLabel(l: string): string { return LAYER_LABEL[l] || l || '—' }
-function actionLabel(a: string): string { return ACTION_LABEL[a] || a || '—' }
-
-// 出货闸门 FIFO 配对：每条触发 → 其后最近一笔同标的卖出的已实现盈亏。
-// 口径与离线报告第八章 / 4.3 已实现净利一致：佣金/印花税/过户费按股分摊到买卖两端。
-const EXIT_GATES = new Set(['stop_loss', 'take_profit', 'trailing_stop'])
-const EXIT_GATE_LABEL: Record<string, string> = { stop_loss: '止损', take_profit: '止盈', trailing_stop: '移动止损' }
-// 触发 → 成交的匹配上限（交易日）：风控 T 日收盘触发、T+1 开盘成交；按交易日计数
-// 才不会被春节/国庆长假误判成「未成交」（自然日 7 天口径已废弃）。
-const FILL_MATCH_TRADE_DAYS = 5
-interface ExitFill { qty: number; pnl: number; cost: number; split_pnl: number; price: number; strategy_id: unknown }
-function fnum(v: unknown): number {
-  const n = Number(v)
-  return Number.isFinite(n) ? n : 0
-}
-// 成交类型中文：SPLIT = 送转股零成本批次（0 价/0 金额，只增加股数）。
-function tradeTypeLabel(v: unknown): string {
-  const k = String(v || '').toUpperCase()
-  return k === 'BUY' ? '买入' : k === 'SELL' ? '卖出' : k === 'SPLIT' ? '送转' : k || '—'
-}
-// 勾稽自检「结果」列：文案与强调色（通过=常规，需复核=金色，重点复核/失败=红色）。
-function reconResultLabel(c: any): string {
-  if (c?.passed == null) return '无样本'
-  if (c.passed) return '通过'
-  return c.severity === 'info' ? '需复核' : c.severity === 'warning' ? '重点复核' : '失败'
-}
-function reconResultTone(c: any): string {
-  if (c?.passed == null) return 'is-none'
-  if (c.passed) return 'is-pass'
-  return c.severity === 'warning' || c.severity === 'error' ? 'is-fail' : 'is-warn'
-}
-function computeExitFills(trades: any[]): Map<string, ExitFill> {
-  // 批次 = [买价, 股数, 费用/股, 是否送转零成本批次]
-  const fifo: Record<string, [number, number, number, boolean][]> = {}
-  const out = new Map<string, ExitFill>()
-  const sorted = [...(trades || [])].sort((a, b) =>
-    String(a?.bar_time || '').localeCompare(String(b?.bar_time || '')))
-  for (const t of sorted) {
-    const code = String(t?.stock_code || '')
-    const qty = fnum(t?.quantity)
-    const ttype = t?.trade_type
-    // 送转批次：0 价/0 费用入队，卖出时这部分收益全额计入（调整后股数口径）。
-    if (ttype === 'SPLIT') {
-      if (code && qty > 0) (fifo[code] ||= []).push([0, qty, 0, true])
-      continue
-    }
-    const price = fnum(t?.price)
-    if (!code || qty <= 0 || price <= 0) continue
-    const fee_ps = (fnum(t?.commission) + fnum(t?.stamp_duty) + fnum(t?.transfer_fee)) / qty
-    if (ttype === 'BUY') { (fifo[code] ||= []).push([price, qty, fee_ps, false]); continue }
-    if (ttype !== 'SELL') continue
-    let remaining = qty, pnl = 0, cost = 0, splitPnl = 0
-    while (remaining > 0 && fifo[code]?.length) {
-      const lot = fifo[code][0]
-      const [bp, bq, bcp, fromSplit] = lot
-      const taken = Math.min(remaining, bq)
-      const lotPnl = (price - bp - bcp - fee_ps) * taken
-      pnl += lotPnl
-      if (fromSplit) splitPnl += lotPnl
-      cost += (bp + bcp) * taken
-      remaining -= taken
-      if (taken >= bq) fifo[code].shift()
-      else lot[1] = bq - taken
-    }
-    const key = `${code}|${String(t?.bar_time || '')}`
-    const agg = out.get(key) || { qty: 0, pnl: 0, cost: 0, split_pnl: 0, price, strategy_id: t?.strategy_id }
-    agg.qty += qty; agg.pnl += pnl; agg.cost += cost; agg.split_pnl += splitPnl
-    out.set(key, agg)
-  }
-  return out
-}
-// 交易日序：快照日期 ∪ 成交日期 ∪ 闸门事件日期（跨长假按交易日计数）。
+const { overallStats, subtitle, equityDates, portfolioCurve, capitalCaliber, drawdownEpisodes, reconciliation, hasBenchmark, benchmarkCurve, drawdownCurve, strategyCurves, portfolioReturnPct, excessCurve, returnsBuckets, hasReturnsBuckets, dailyBoxRows, monthlyBoxRows, fmtPp, signColor, tradesTable, fmtGateVal, qtyPair, fmtBarTime, layerLabel, actionLabel, EXIT_GATES, EXIT_GATE_LABEL, FILL_MATCH_TRADE_DAYS, fnum, tradeTypeLabel, reconResultLabel, reconResultTone, computeExitFills } = useBacktestMetrics({ detail, ca, num, pct, pct1, signalTypeLabel })
 const tradingCalendar = computed<string[]>(() => {
   const d = detail.value as any
   const set = new Set<string>()
@@ -5188,7 +4012,7 @@ function handleResize() {
   stQuadChart?.resize()
   iaExpChart?.resize()
   rbHistChart?.resize()
-  pRollingChart?.resize()
+  pRollingChart.value?.resize()
   recordCompareChart?.resize()
   runGroupCharts.forEach((c) => c.resize())
 }
@@ -5235,7 +4059,7 @@ function disposeAllCharts() {
   stQuadChart?.dispose(); stQuadChart = null
   iaExpChart?.dispose(); iaExpChart = null
   rbHistChart?.dispose(); rbHistChart = null
-  pRollingChart?.dispose(); pRollingChart = null
+  pRollingChart.value?.dispose(); pRollingChart.value = null
   runGroupCharts.forEach((c) => c.dispose())
   runGroupCharts.clear()
 }
@@ -5941,7 +4765,7 @@ watch(theme, () => {
               @click="showAdvanced = !showAdvanced"
               data-field="advanced-toggle"
             >
-              {{ showAdvanced ? '▼' : '▶' }} 高级选项（评估口径 / IS-OOS 门槛 / 费用预留 / 滑点 / 成交量·容量 / 日内亏损口径）
+              {{ showAdvanced ? '▼' : '▶' }} 高级选项（评估口径 / IS-OOS 门槛 / 退出模式 / 费用预留 / 滑点 / 成交量·容量 / 日内亏损口径）
             </div>
             <button type="button" class="btn btn-sm" data-field="param-guide-toggle" @click="showParamGuide = true">
               参数怎么设？
@@ -5990,6 +4814,21 @@ watch(theme, () => {
                   <option value="initial">初始资金（旧口径）</option>
                 </select>
                 <span class="field-suffix">run 级覆盖，不改组合配置</span>
+              </div>
+              <div class="field-row">
+                <span class="field-label">回测退出模式</span>
+                <select v-model="form.exit_mode" data-field="exit_mode">
+                  <option value="live">live 完整风控（与实盘一致，默认）</option>
+                  <option value="signal">signal 关风控固定持有</option>
+                  <option value="trailing">trailing 仅移动止损</option>
+                  <option value="hybrid">hybrid 完整风控 + 时间止损</option>
+                </select>
+                <span class="field-suffix">仅本次回测；实盘恒 live</span>
+              </div>
+              <div class="field-row" v-if="form.exit_mode === 'hybrid' || form.exit_mode === 'signal'">
+                <span class="field-label">最长持有交易日</span>
+                <input type="number" min="1" max="1000" v-model="form.time_stop_bars" data-field="time_stop_bars" />
+                <span class="field-suffix">满 N 个交易日强制平仓</span>
               </div>
               <div class="field-row">
                 <span class="field-label">市场多空门控</span>

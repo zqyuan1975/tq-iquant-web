@@ -1988,6 +1988,8 @@ export interface BacktestRequest {
   equity_cap?: number                           // 容量上限 run 级覆盖，>0（undefined=用组合默认）
   daily_close_peak_enabled?: boolean            // 日末 peak 保护（默认关）：仅当日最后一根 bar 更新峰值/回撤
   daily_loss_basis?: 'equity' | 'initial' | null   // 日内亏损分母 run 级覆盖（null/undefined=跟随组合）
+  exit_mode?: 'live' | 'signal' | 'trailing' | 'hybrid'  // 回测退出模式（默认 live 与实盘一致，内存注入不落表）
+  time_stop_bars?: number                          // hybrid/signal 最长持有交易日（>0 生效）
   market_gate_enabled?: boolean | null             // 市场多空门控 run 级三态覆盖（null/undefined=跟随组合）
   industry_settings?: Partial<IndustrySettings>     // 行业门控 run 级临时覆盖（undefined=跟随组合，不改配置）
   limit_fill_enabled?: boolean                  // 限价成交模型（默认关=旧行为；开启才按 low/high 穿越判成交并顺延）
@@ -3498,6 +3500,12 @@ export interface LiveSessionItem {
   pairing_plan_id?: number | null
   // F2 只读继承报告（未绑定 enabled=false；不参与交易）
   capital_inheritance?: CapitalInheritanceReport | null
+  // 会话级退出模式（与回测四模式同口径；NULL/缺省 = live，存量会话逐字不变）
+  exit_mode?: LiveExitMode | null
+  time_stop_bars?: number | null
+  exit_mode_effective?: LiveExitMode
+  time_stop_bars_effective?: number | null
+  exit_mode_source?: 'session' | 'default'
 }
 
 /** 资金基准来源与生效值（2026-12-01）。
@@ -3613,6 +3621,10 @@ export type LiveEngineKey = 'iquant' | 'tdx' | 'ths' | 'goldminer'
 // / manual(人工审批) / shadow(影子：真实行情+心跳,委托本地模拟成交,不触真实柜台)
 export type LiveExecutionMode = 'alert' | 'auto' | 'manual' | 'shadow'
 
+// 退出模式（与回测一致，仅改个股退出风控开关；不改仓位/名额/组合熔断）：
+// live=止损+止盈+移动止损 / signal=仅最长持有 / trailing=仅移动止损 / hybrid=三者+最长持有
+export type LiveExitMode = 'live' | 'signal' | 'trailing' | 'hybrid'
+
 export interface LiveSessionCreate {
   name: string
   mode: string
@@ -3638,6 +3650,9 @@ export interface LiveSessionCreate {
   // F1 拼盘/运行组绑定（三选一；空=不绑定）
   backtest_run_group_id?: number | null
   pairing_plan_id?: number | null
+  // 会话级退出模式（NULL/空 = 默认 live）；time_stop_bars 仅 hybrid/signal 生效
+  exit_mode?: LiveExitMode | null
+  time_stop_bars?: number | null
 }
 
 /** 真实总资产预览（GET /live/account-preview）：只读；通道未就绪时后端 503。 */

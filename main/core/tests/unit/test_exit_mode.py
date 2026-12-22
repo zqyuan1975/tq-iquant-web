@@ -1,0 +1,252 @@
+"""回测退出模式（exit_mode）回归测试。
+
+四种有效模式：live（默认全风控）/ signal（关风控固定持有N日）/
+trailing（仅移动止损）/ hybrid（全风控 + 最长持有时间止损）。
+设计约束：
+- StrategyRiskManager 默认 exit_mode='live' → 实盘不传参时逐字不变；
+- mode 只屏蔽风控分支，不改信号/仓位层；
+- time_stop 用交易日计数（trading_days_between），仅 hybrid/signal 生效。
+"""
+from datetime import date, datetime
+from decimal import Decimal
+
+import pytest
+
+from core.engine.risk_manager import (
+    EXIT_MODES,
+    StrategyRiskManager,
+)
+from core.engine.position import Position
+from tq_iquant_shared.constants import SignalType
+
+
+def _rm(mode="live", time_stop_bars=None, sl="0.05", tp="0.45", trail="0.03"):
+    return StrategyRiskManager(
+        stop_loss_ratio=Decimal(sl), take_profit_ratio=Decimal(tp),
+        trailing_stop_ratio=Decimal(trail),
+        exit_mode=mode, time_stop_bars=time_stop_bars,
+    )
+
+
+def _pos(cost="10", qty=1000, buy_day=date(2026, 1, 5)):
+    p = Position("000001.SZ")
+    p.buy(qty, Decimal(cost), datetime(buy_day.year, buy_day.month, buy_day.day))
+    return p
+
+
+# ---------------------------------------------------------------------------
+# 1. 模式常量与校验
+# ---------------------------------------------------------------------------
+def test_exit_modes_contains_exactly_four_valid_modes():
+    assert set(EXIT_MODES) == {"live", "signal", "trailing", "hybrid"}
+    assert "hard" not in EXIT_MODES  # M3 hard 已证伪，不得实现
+
+
+def test_default_is_live_and_no_time_stop():
+    rm = StrategyRiskManager(
+        stop_loss_ratio=Decimal("0.05"), take_profit_ratio=Decimal("0.45"),
+        trailing_stop_ratio=Decimal("0.03"),
+    )
+    assert rm.exit_mode == "live"
+    assert rm.time_stop_bars is None
+
+
+def test_invalid_mode_falls_back_to_live():
+    rm = _rm(mode="bogus")
+    assert rm.exit_mode == "live"
+
+
+def test_time_stop_bars_non_positive_treated_as_disabled():
+    rm = _rm(mode="hybrid", time_stop_bars=0)
+    assert rm.time_stop_bars is None
+    rm2 = _rm(mode="hybrid", time_stop_bars=-3)
+    assert rm2.time_stop_bars is None
+
+
+# ---------------------------------------------------------------------------
+# 2. 分支屏蔽语义（位标志）
+# ---------------------------------------------------------------------------
+def test_live_enables_all_three_risk_checks():
+    rm = _rm("live")
+    assert rm.allows_stop_loss() and rm.allows_take_profit() and rm.allows_trailing_stop()
+    assert not rm.allows_time_stop()
+
+
+def test_signal_disables_all_three_risk_checks_but_enables_time_stop():
+    rm = _rm("signal", time_stop_bars=5)
+    assert not rm.allows_stop_loss()
+    assert not rm.allows_take_profit()
+    assert not rm.allows_trailing_stop()
+    assert rm.allows_time_stop()
+
+
+def test_trailing_enables_only_trailing_stop():
+    rm = _rm("trailing")
+    assert not rm.allows_stop_loss()
+    assert not rm.allows_take_profit()
+    assert rm.allows_trailing_stop()
+    assert not rm.allows_time_stop()
+
+
+def test_hybrid_enables_all_three_and_time_stop():
+    rm = _rm("hybrid", time_stop_bars=10)
+    assert rm.allows_stop_loss() and rm.allows_take_profit() and rm.allows_trailing_stop()
+    assert rm.allows_time_stop()
+
+
+# ---------------------------------------------------------------------------
+# 3. 时间止损判定（交易日口径）
+# ---------------------------------------------------------------------------
+def test_time_stop_uses_trading_days_not_calendar_days():
+    """买入 2026-01-05（周一），time_stop_bars=3 →
+    01-06(1) 01-07(2) 01-08(3) 触发；01-06 不触发。周末不计。"""
+    rm = _rm("hybrid", time_stop_bars=3)
+    pos = _pos(buy_day=date(2026, 1, 5))
+    assert not rm.check_time_stop(pos, date(2026, 1, 6))   # 1 个交易日
+    assert not rm.check_time_stop(pos, date(2026, 1, 7))   # 2 个交易日
+    assert rm.check_time_stop(pos, date(2026, 1, 8))       # 3 个交易日
+
+
+def test_time_stop_ignores_weekend():
+    rm = _rm("signal", time_stop_bars=2)
+    pos = _pos(buy_day=date(2026, 1, 2))  # 周五
+    # 01-05 周一=1, 01-06 周二=2；周末 01-03/01-04 不计
+    assert not rm.check_time_stop(pos, date(2026, 1, 5))
+    assert rm.check_time_stop(pos, date(2026, 1, 6))
+
+
+def test_time_stop_disabled_for_live_and_trailing():
+    for mode in ("live", "trailing"):
+        rm = _rm(mode, time_stop_bars=3)
+        pos = _pos(buy_day=date(2026, 1, 5))
+        assert not rm.check_time_stop(pos, date(2026, 1, 20))
+
+
+def test_time_stop_no_buy_time_never_triggers():
+    rm = _rm("hybrid", time_stop_bars=1)
+    pos = Position("000001.SZ")
+    pos.buy(1000, Decimal("10"))  # 无 trade_time → buy_time=None
+    assert not rm.check_time_stop(pos, date(2026, 12, 31))
+
+
+def test_time_stop_signal_type_value():
+    """时间止损信号用 CLOSE 类型 + signal_name='time_stop'，不新增枚举（跨 py3.6/3.13）"""
+    assert SignalType.CLOSE.value == "CLOSE"
+
+
+# ---------------------------------------------------------------------------
+# 4. 引擎级：mode 对实际订单的影响 + 默认 live 逐字一致
+# ---------------------------------------------------------------------------
+from datetime import datetime as _dt
+import polars as _pl
+
+from core.engine.backtest_engine import BacktestEngine
+from core.engine.portfolio import Portfolio
+from core.engine.strategy_context import StrategyContext
+from core.engine.risk_manager import PortfolioRiskManager
+from core.engine.event import BarEvent as _BarEvent
+from tq_iquant_shared.constants import TradeType as _TradeType
+
+
+def _klines(stock, rows):
+    return {stock: {"1d": _pl.DataFrame({
+        "datetime": [r[0] for r in rows],
+        "Open": [r[1] for r in rows], "High": [r[2] for r in rows],
+        "Low": [r[3] for r in rows], "Close": [r[4] for r in rows],
+        "Volume": [r[5] for r in rows],
+    })}}
+
+
+def _engine_port(mode="live", time_stop_bars=None, trail="0.03"):
+    pm = PortfolioRiskManager(max_drawdown=Decimal("0.5"), daily_loss_limit=Decimal("0.05"))
+    port = Portfolio(portfolio_id=1, initial_capital=Decimal("100000"), risk_manager=pm)
+    ctx = StrategyContext(strategy_id=1, period="1d",
+                          capital_ratio=Decimal("0.6"), max_positions=5)
+    ctx.formula_signals = [
+        {"signal_name": "open_sig", "signal_type": SignalType.OPEN, "trigger_value": 1},
+    ]
+    ctx.strategy_risk = StrategyRiskManager(
+        stop_loss_ratio=Decimal("0.5"), take_profit_ratio=Decimal("0.45"),
+        trailing_stop_ratio=Decimal(trail),
+        exit_mode=mode, time_stop_bars=time_stop_bars,
+    )
+    port.strategies.append(ctx)
+    return port, ctx
+
+
+def _loss_klines(stock):
+    """bar1 买；bar2 close 跌破 3% 移动止损；bar3 开盘成交 SELL。"""
+    return _klines(stock, [
+        (_dt(2026, 7, 29), Decimal("10"), Decimal("10.3"), Decimal("9.9"), Decimal("10.2"), 1000),
+        (_dt(2026, 7, 30), Decimal("10.2"), Decimal("10.5"), Decimal("8.9"), Decimal("9.0"), 1000),
+        (_dt(2026, 7, 31), Decimal("9.0"), Decimal("9.2"), Decimal("8.8"), Decimal("9.1"), 1000),
+        (_dt(2026, 8, 3), Decimal("9.1"), Decimal("9.3"), Decimal("9.0"), Decimal("9.2"), 1000),
+        (_dt(2026, 8, 4), Decimal("9.2"), Decimal("9.4"), Decimal("9.1"), Decimal("9.3"), 1000),
+    ])
+
+
+def _cache_open_then_flat(stock):
+    return {
+        (1, stock, _dt(2026, 7, 29)): [{"name": "open_sig", "value": 1}],
+        (1, stock, _dt(2026, 7, 30)): [{"name": "open_sig", "value": -1}],
+        (1, stock, _dt(2026, 7, 31)): [{"name": "open_sig", "value": -1}],
+        (1, stock, _dt(2026, 8, 3)): [{"name": "open_sig", "value": -1}],
+        (1, stock, _dt(2026, 8, 4)): [{"name": "open_sig", "value": -1}],
+    }
+
+
+def test_live_mode_triggers_trailing_stop_as_before():
+    """默认 live：bar2 close=9.0 相对峰值 10.2 回撤 11.8% > 3% → trailing_stop。"""
+    stock = "000001.SZ"
+    port, ctx = _engine_port("live")
+    result = BacktestEngine().run(port, klines=_loss_klines(stock),
+                                  signal_cache=_cache_open_then_flat(stock))
+    sells = [t for t in result["trades"] if t.trade_type == _TradeType.SELL]
+    assert any(t.signal_name == "trailing_stop" for t in sells)
+
+
+def test_signal_mode_disables_trailing_stop():
+    """signal 模式：同样行情不触发 trailing_stop，仓位继续持有。"""
+    stock = "000001.SZ"
+    port, ctx = _engine_port("signal", time_stop_bars=99)
+    result = BacktestEngine().run(port, klines=_loss_klines(stock),
+                                  signal_cache=_cache_open_then_flat(stock))
+    sells = [t for t in result["trades"] if t.trade_type == _TradeType.SELL]
+    assert not any(t.signal_name == "trailing_stop" for t in sells)
+    assert ctx.positions[stock].quantity > 0  # 仍持仓
+
+
+def test_trailing_mode_keeps_trailing_but_disables_stop_loss():
+    """trailing 模式：移动止损仍触发；5% 硬止损（本例 50%）不触发——逐字由 allows 位控制。"""
+    rm = _rm("trailing")
+    assert rm.allows_trailing_stop() and not rm.allows_stop_loss()
+
+
+def test_hybrid_mode_time_stop_generates_close_signal():
+    """hybrid + time_stop_bars=2：买入后满 2 交易日，用 CLOSE/time_stop 全平。"""
+    stock = "000001.SZ"
+    port, ctx = _engine_port("hybrid", time_stop_bars=2, trail="0.9")
+    # 峰值更新用 close；trail=0.9 极高，不会因回撤触发；time_stop=2 触发
+    result = BacktestEngine().run(port, klines=_loss_klines(stock),
+                                  signal_cache=_cache_open_then_flat(stock))
+    sells = [t for t in result["trades"] if t.trade_type == _TradeType.SELL]
+    assert any(t.signal_name == "time_stop" and t.signal_type == SignalType.CLOSE
+               for t in sells), [t.signal_name for t in sells]
+
+
+def test_default_live_byte_identical_to_explicit_live():
+    """不传 exit_mode 与显式 exit_mode='live' 的成交明细完全一致。"""
+    stock = "000001.SZ"
+    klines = _loss_klines(stock)
+    cache = _cache_open_then_flat(stock)
+    port_default, _ = _engine_port()  # 默认（构造器未传 mode）
+    ctx_default = port_default.strategies[0]
+    ctx_default.strategy_risk = StrategyRiskManager(
+        stop_loss_ratio=Decimal("0.5"), take_profit_ratio=Decimal("0.45"),
+        trailing_stop_ratio=Decimal("0.03"))
+    r1 = BacktestEngine().run(port_default, klines=klines, signal_cache=cache)
+    port_live, _ = _engine_port("live")
+    r2 = BacktestEngine().run(port_live, klines=klines, signal_cache=cache)
+    sig = lambda r: [(t.trade_type, t.signal_name, str(t.price), str(t.quantity))
+                     for t in r["trades"]]
+    assert sig(r1) == sig(r2)

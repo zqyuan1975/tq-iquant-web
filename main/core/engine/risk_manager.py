@@ -5,11 +5,21 @@ from typing import Optional
 from .position import Position
 from .decision import NULL_RECORDER
 from .format import fmt_money, fmt_pct
+from .market_rules import trading_days_between
 
 
 def _midnight(d: date) -> datetime:
     """熔断事件只有日期粒度（无 intraday bar_time），转当日 0 点供聚合排序。"""
     return datetime(d.year, d.month, d.day)
+
+
+# 回测退出模式（run 级参数，不落策略/组合表，实盘恒为 live）：
+#   live     = 现状三段判定（stop_loss → take_profit → trailing_stop），默认且实盘唯一
+#   signal   = 关全部风控，固定持有 time_stop_bars 个交易日（测信号 alpha 衰减）
+#   trailing = 仅移动止损（隔离回撤保护贡献）
+#   hybrid   = 三段全开 + 最长持有 time_stop_bars 个交易日（指增卫星调优）
+# M3「仅 5% 止损 + 45% 止盈」已离线证伪，不作为模式实现。
+EXIT_MODES = ("live", "signal", "trailing", "hybrid")
 
 
 class StrategyRiskManager:
@@ -18,10 +28,47 @@ class StrategyRiskManager:
         stop_loss_ratio: Decimal,
         take_profit_ratio: Decimal,
         trailing_stop_ratio: Decimal,
+        exit_mode: str = "live",
+        time_stop_bars: Optional[int] = None,
     ):
         self.stop_loss_ratio = stop_loss_ratio
         self.take_profit_ratio = take_profit_ratio
         self.trailing_stop_ratio = trailing_stop_ratio
+        # 回测退出模式：默认 live 保证所有既有调用点（含实盘）逐字不变。
+        # 非法值回落 live；时间止损非正数视为关闭（None）。
+        self.exit_mode = exit_mode if exit_mode in EXIT_MODES else "live"
+        self.time_stop_bars = (
+            int(time_stop_bars)
+            if time_stop_bars is not None and int(time_stop_bars) > 0
+            else None
+        )
+
+    # --- 模式分支屏蔽（供 Portfolio 三段判定读取）---
+    def allows_stop_loss(self) -> bool:
+        return self.exit_mode in ("live", "hybrid")
+
+    def allows_take_profit(self) -> bool:
+        return self.exit_mode in ("live", "hybrid")
+
+    def allows_trailing_stop(self) -> bool:
+        return self.exit_mode in ("live", "trailing", "hybrid")
+
+    def allows_time_stop(self) -> bool:
+        return self.exit_mode in ("signal", "hybrid") and self.time_stop_bars is not None
+
+    def check_time_stop(self, position: Position, current_date: date) -> bool:
+        """最长持有时间止损：按交易日数（非自然日）判，仅 hybrid/signal 生效。
+
+        用 trading_days_between(buy_time.date(), current_date) 取区间 (start, end]
+        的交易日数；>= time_stop_bars 触发。买入当日=0，故 N=1 时下一交易日触发。
+        无 buy_time（外部导入仓/单测）→ 不触发。
+        """
+        if not self.allows_time_stop():
+            return False
+        buy_time = getattr(position, "buy_time", None)
+        if buy_time is None or current_date is None:
+            return False
+        return trading_days_between(buy_time.date(), current_date) >= self.time_stop_bars
 
     def check_stop_loss(self, position: Position, current_price: Decimal) -> bool:
         if position.quantity == 0 or position.avg_cost <= 0:

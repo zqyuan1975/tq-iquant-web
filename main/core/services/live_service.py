@@ -61,6 +61,7 @@ from core.models import (
     BacktestTrade, BacktestRunGroup, CapitalPairingPlan, CapitalPairing,
 )
 from core.engine.portfolio_builder import assemble_portfolio
+from core.engine.risk_manager import EXIT_MODES
 try:
     from core.engine.http_bridge_dispatcher import HttpBridgeDispatcher
 except Exception:
@@ -2419,6 +2420,15 @@ def build_engine(
             ps, strategies, db,
             sell_scope=sell_scope,
         )
+        # 会话级退出模式（2026-12-22）：与回测 run 级注入共用同一套
+        # StrategyRiskManager 开关与 Portfolio 时间止损分支，引擎本体零改动。
+        # NULL/非法 → live（存量会话逐字不变）；运行中改动已在 start 前由
+        # apply_pending_changes 写回会话列，不会半路改变持仓持有天数口径。
+        _exit_mode, _exit_bars, _exit_source = apply_session_exit_mode(
+            port, session_row)
+        logger.info(
+            "会话 %s 组合 %s 退出模式=%s time_stop_bars=%s source=%s",
+            session_id, ps.id, _exit_mode, _exit_bars, _exit_source)
         # 单票集中度上限 / 现金留存下限（2026-11-16 接线，**仅实盘**）：
         # 两列在 portfolio_strategies 上，NULL 或 0 视为不设限（与接线前逐字一致）。
         # 回测侧口径冻结——assemble_portfolio 不读这两列，回测调用点也不注入，
@@ -3090,10 +3100,17 @@ def list_sessions(db: Session, engines: Optional[Dict[int, LiveEngine]] = None) 
     def _risk_view(sess) -> dict:
         periods = sorted(minute_periods_by_session.get(sess.id, ()))
         effective, source = resolve_mismatched_risk(sess)
+        mode, bars, exit_source = resolve_session_exit_mode(sess)
         return {
             "minute_strategy_periods": periods,
             "intraday_mismatched_risk_effective": effective,
             "intraday_mismatched_risk_source": source,
+            # 会话级退出模式（NULL=live）：原始 + 生效 + 来源
+            "exit_mode": getattr(sess, "exit_mode", None),
+            "time_stop_bars": getattr(sess, "time_stop_bars", None),
+            "exit_mode_effective": mode,
+            "time_stop_bars_effective": bars,
+            "exit_mode_source": exit_source,
         }
     # H2：各会话待补发拆单剩余笔数（仅 pending；列表/编辑弹窗提示用）
     split_counts: Dict[int, int] = dict(
@@ -3547,6 +3564,73 @@ def normalize_mismatched_risk(value) -> Optional[bool]:
     return None
 
 
+def normalize_session_exit_mode(data: dict):
+    """会话退出模式归一（create / PUT 共用）；返回 (patch, (status, message) | None)。
+
+    与回测 exit_mode 同口径，但存会话列、不落策略表：
+
+    - exit_mode：None / 空串 = 未显式设置（DB NULL → 运行时按 live，存量逐字不变）；
+      其余必须严格属于 EXIT_MODES，非法值 400 拒绝，不静默回落。
+    - time_stop_bars：None / 空串 = 未设置；非正数（与回测一致）归一为 None；
+      非整数 400。
+    """
+    patch: dict = {}
+    if "exit_mode" in data:
+        raw = data.get("exit_mode")
+        if raw is None or str(raw).strip() == "":
+            patch["exit_mode"] = None
+        else:
+            mode = str(raw).strip().lower()
+            if mode not in EXIT_MODES:
+                return None, (400, "exit_mode 非法，仅支持 %s" % " / ".join(EXIT_MODES))
+            patch["exit_mode"] = mode
+    if "time_stop_bars" in data:
+        raw = data.get("time_stop_bars")
+        if raw is None or str(raw).strip() == "":
+            patch["time_stop_bars"] = None
+        else:
+            try:
+                bars = int(raw)
+            except (TypeError, ValueError):
+                return None, (400, "time_stop_bars 须为正整数")
+            patch["time_stop_bars"] = bars if bars > 0 else None
+    return patch, None
+
+
+def resolve_session_exit_mode(session):
+    """会话退出模式生效值 → (mode, bars, source)。
+
+    NULL / 非法 mode 一律按 live 解释（存量会话行为不变）；bars 非正数视为关闭。
+    source 标记是会话显式设置还是缺省，供前端与漂移告警展示。
+    """
+    raw_mode = getattr(session, "exit_mode", None)
+    mode = raw_mode if raw_mode in EXIT_MODES else "live"
+    raw_bars = getattr(session, "time_stop_bars", None)
+    try:
+        bars = int(raw_bars) if raw_bars is not None else None
+    except (TypeError, ValueError):
+        bars = None
+    if bars is not None and bars <= 0:
+        bars = None
+    return mode, bars, "session" if raw_mode is not None else "default"
+
+
+def apply_session_exit_mode(port, session) -> tuple:
+    """把会话退出模式注入已装配的 Portfolio（回测/实盘共用同一套风控开关）。
+
+    只改内存态 ``StrategyRiskManager.exit_mode / time_stop_bars``，不改策略表；
+    返回 (mode, bars, source) 供日志与测试断言。NULL/非法 → live，因此
+    存量会话与注入前逐字一致。
+    """
+    mode, bars, source = resolve_session_exit_mode(session)
+    for ctx in getattr(port, "strategies", ()):  # type: ignore[arg-type]
+        srm = getattr(ctx, "strategy_risk", None)
+        if srm is not None:
+            srm.exit_mode = mode
+            srm.time_stop_bars = bars
+    return mode, bars, source
+
+
 def normalize_signal_file_path(raw) -> Optional[str]:
     """外部信号文件路径规范化（接线降本）：去首尾空白 + 去掉 Windows「复制文件
     地址」带上的成对引号 + 展开 %VAR% / ~；空串 → None（不启用）。
@@ -3722,6 +3806,8 @@ def create_session(db: Session, data: dict, mode: str) -> dict:
     advance_close_enabled, advance_close_time = normalize_advance_close(data)
     # G2：盘前参数会话级覆盖（非法值由 API 层 400；服务层只取合法键）
     pre_open_patch, _ = normalize_pre_open_overrides(data)
+    # 退出模式（NULL=live）：非法值由 API 层 400，服务层兜底取合法键
+    exit_patch, _ = normalize_session_exit_mode(data)
     # 资金基准（2026-11-16）：live_capital 语义 = 实盘资金基准（真实总资产口径）。
     # baseline_mode：total_asset=起账即用真实总资产（默认）/ manual=显式填写；
     # 兼容旧叫法 adopt_actual（统一映射到 total_asset），不出现两套口径。
@@ -3783,6 +3869,9 @@ def create_session(db: Session, data: dict, mode: str) -> dict:
         gate_recheck_on_execute=bool(data.get("gate_recheck_on_execute")),
         # 随系统一起启动（默认关：与升级前一致，需用户手动启动）
         autostart=bool(data.get("autostart")),
+        # 会话级退出模式（NULL=live；与回测四模式同口径）
+        exit_mode=exit_patch.get("exit_mode"),
+        time_stop_bars=exit_patch.get("time_stop_bars"),
         # G2：盘前参数会话级覆盖（NULL=跟随全局）
         pre_open_auction_enabled=pre_open_patch.get(
             "pre_open_auction_enabled"),
@@ -3805,6 +3894,7 @@ def create_session(db: Session, data: dict, mode: str) -> dict:
     db.commit()
     # A1 软校验（不阻断）：目标引擎已被其它 running/stopping 会话占用时提示
     # 「启动前需先停止」，避免用户建完才发现启动 409。
+    _exit_mode, _exit_bars, _exit_source = resolve_session_exit_mode(session)
     return {"id": session.id, "status": session.status,
             "engine": session_engine(session),
             "execution_mode": session.execution_mode,
@@ -3823,6 +3913,12 @@ def create_session(db: Session, data: dict, mode: str) -> dict:
                 session, "cash_outlet_mode", None) or "OFF",
             "gate_recheck_on_execute": bool(
                 session.gate_recheck_on_execute),
+            # 退出模式（原始值 + 生效值/来源，NULL=live）
+            "exit_mode": session.exit_mode,
+            "time_stop_bars": session.time_stop_bars,
+            "exit_mode_effective": _exit_mode,
+            "time_stop_bars_effective": _exit_bars,
+            "exit_mode_source": _exit_source,
             # G2：盘前参数（原始三态 + 生效值）
             "pre_open_auction_enabled": session.pre_open_auction_enabled,
             "pre_open_auction_end_time": session.pre_open_auction_end_time,
@@ -3848,6 +3944,7 @@ def get_session(db: Session, session_id: int, engine: Optional[LiveEngine] = Non
     # 逐 1m 错周期风控：生效值 + 来源（NULL=未设置→关闭；分钟周期仅作界面建议）
     _minute_periods = _minute_strategy_periods(db, session_id)
     _mismatch_effective, _mismatch_source = resolve_mismatched_risk(session)
+    _exit_mode, _exit_bars, _exit_source = resolve_session_exit_mode(session)
     data = {
         "id": session.id,
         "name": session.name,
@@ -3917,6 +4014,12 @@ def get_session(db: Session, session_id: int, engine: Optional[LiveEngine] = Non
         # E1：执行前重判门控（默认关）
         "gate_recheck_on_execute": bool(
             getattr(session, "gate_recheck_on_execute", False)),
+        # 会话级退出模式（原始值 + 生效值/来源；NULL=live 保证存量不变）
+        "exit_mode": getattr(session, "exit_mode", None),
+        "time_stop_bars": getattr(session, "time_stop_bars", None),
+        "exit_mode_effective": _exit_mode,
+        "time_stop_bars_effective": _exit_bars,
+        "exit_mode_source": _exit_source,
         # G2：盘前参数会话级覆盖（原始三态）+ 生效值（含来源）
         "pre_open_auction_enabled": getattr(
             session, "pre_open_auction_enabled", None),
@@ -4046,6 +4149,8 @@ SESSION_EDIT_FIELDS = (
     # G4 现金出口分级模式：运行中即时生效（只影响台账放行级别）
     "cash_outlet_mode",
     "gate_recheck_on_execute",
+    # 会话级退出模式（运行中入 D3 pending，下次启动生效；NULL=live）
+    "exit_mode", "time_stop_bars",
     # 理论 vs 实盘面板的回测基准绑定（纯观测字段，不影响交易语义）
     "backtest_record_id", "backtest_run_group_id", "pairing_plan_id",
     # G2：盘前参数会话级覆盖（NULL=跟随全局）
@@ -4180,6 +4285,11 @@ def _normalize_session_patch(db: Session, data: dict,
     if "gate_recheck_on_execute" in data:
         patch["gate_recheck_on_execute"] = bool(
             data.get("gate_recheck_on_execute"))
+    if "exit_mode" in data or "time_stop_bars" in data:
+        exit_patch, exit_error = normalize_session_exit_mode(data)
+        if exit_error:
+            return None, exit_error
+        patch.update(exit_patch)
     if "autostart" in data:
         # 随系统一起启动：只影响后端启动时的自动拉起，不改交易语义
         patch["autostart"] = bool(data.get("autostart"))
@@ -6252,6 +6362,39 @@ def compute_params_drift(db: Session, session) -> Optional[dict]:
                         })
         except Exception:  # noqa: BLE001 — 比对失败只降级，不影响启动
             logger.debug("名额分配口径漂移比对失败（session %s）",
+                         getattr(session, "id", None), exc_info=True)
+        # 退出模式是会话级字段（不在 portfolio_strategies 表里），单独比对：
+        # 回测记录冻结的模式 vs 本会话选的模式。旧快照缺键 = live（历史行为），
+        # 因此存量绑定不会凭空产生假漂移。只读告警，params_drift_block=true
+        # 时与其它字段一样升级为启动 409（理论/实盘口径必须一致时才该开）。
+        try:
+            snap_mode_raw = snapshot.get("exit_mode")
+            snap_mode = (snap_mode_raw
+                         if snap_mode_raw in EXIT_MODES else "live")
+            sess_mode, sess_bars, _ = resolve_session_exit_mode(session)
+            if snap_mode != sess_mode:
+                fields.append({
+                    "field": "exit_mode",
+                    "snapshot": None if snap_mode_raw is None else str(snap_mode_raw),
+                    "current": sess_mode,
+                })
+            snap_bars_raw = snapshot.get("time_stop_bars")
+            try:
+                snap_bars = (int(snap_bars_raw)
+                             if snap_bars_raw is not None else None)
+            except (TypeError, ValueError):
+                snap_bars = None
+            if snap_bars is not None and snap_bars <= 0:
+                snap_bars = None
+            if snap_bars != sess_bars:
+                fields.append({
+                    "field": "time_stop_bars",
+                    "snapshot": (None if snap_bars_raw is None
+                                 else str(snap_bars_raw)),
+                    "current": None if sess_bars is None else str(sess_bars),
+                })
+        except Exception:  # noqa: BLE001 — 比对失败只降级，不影响启动
+            logger.debug("退出模式漂移比对失败（session %s）",
                          getattr(session, "id", None), exc_info=True)
         return dict(base, portfolio_strategy_id=rec.portfolio_strategy_id,
                     checked=True, drifted=bool(fields), fields=fields, reason="")

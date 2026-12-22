@@ -273,6 +273,11 @@ def create_session(data: dict, db: Session = Depends(get_db)):
     if pre_open_error:
         return err(*pre_open_error)
     data.update(pre_open_patch)
+    # 会话级退出模式（与回测四模式同口径）：NULL/缺省 = live；非法值直接 400。
+    exit_patch, exit_error = svc.normalize_session_exit_mode(data)
+    if exit_error:
+        return err(*exit_error)
+    data.update(exit_patch)
     # 组合关联预校验：重复/不存在的 portfolio_id 此前会由 FK/唯一约束抛
     # IntegrityError 变成 500，这里统一拦截成 400 并给出具体 id。
     pids = data.get("portfolio_ids") or []

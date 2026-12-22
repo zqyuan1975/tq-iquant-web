@@ -2,9 +2,10 @@ import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 
 // 会话 CRUD/启停 + 工作台历史查询 + 组合选单全走 ../api 客户端（import 的即 mock 的 vi.fn）
-const { mockGetLiveSessions, mockCreateLiveSession, mockStartLiveSession, mockStopLiveSession, mockGetLiveChannel, mockTestLiveChannel, mockGetLiveSession, mockGetWatchdogStatus, mockGetLiveAccountPreview, mockResetLiveBaseline, mockGetLiveParamsDrift, mockGetLiveCashFlows, mockCreateLiveCashFlow, mockReverseLiveCashFlow, mockGetLiveStopAudits, mockGetLiveReports, mockGenerateLiveReport, mockGetLivePortfolioDaily, mockGetLiveDataHealth, mockGetLivePositionScopes, mockSetLivePositionScope, mockAdjustLivePosition, mockGetLiveReconciliationDiffs, mockResolveLiveReconciliationDiff, mockGetEmergencyState, mockPauseAllSessions, mockResumeAllSessions, mockSubmitManualOrder, mockGetManualActions, mockGetBridgeStatus, mockGetAccountRisk, mockUpdateAccountRisk, mockRecoverAccountRisk, mockGetChannelHealth } = vi.hoisted(() => ({
+const { mockGetLiveSessions, mockCreateLiveSession, mockUpdateLiveSession, mockStartLiveSession, mockStopLiveSession, mockGetLiveChannel, mockTestLiveChannel, mockGetLiveSession, mockGetWatchdogStatus, mockGetLiveAccountPreview, mockResetLiveBaseline, mockGetLiveParamsDrift, mockGetLiveCashFlows, mockCreateLiveCashFlow, mockReverseLiveCashFlow, mockGetLiveStopAudits, mockGetLiveReports, mockGenerateLiveReport, mockGetLivePortfolioDaily, mockGetLiveDataHealth, mockGetLivePositionScopes, mockSetLivePositionScope, mockAdjustLivePosition, mockGetLiveReconciliationDiffs, mockResolveLiveReconciliationDiff, mockGetEmergencyState, mockPauseAllSessions, mockResumeAllSessions, mockSubmitManualOrder, mockGetManualActions, mockGetBridgeStatus, mockGetAccountRisk, mockUpdateAccountRisk, mockRecoverAccountRisk, mockGetChannelHealth } = vi.hoisted(() => ({
   mockGetLiveSessions: vi.fn(),
   mockCreateLiveSession: vi.fn(),
+  mockUpdateLiveSession: vi.fn(),
   mockStartLiveSession: vi.fn(),
   mockStopLiveSession: vi.fn(),
   mockGetLiveChannel: vi.fn(),
@@ -41,6 +42,7 @@ const { mockGetLiveSessions, mockCreateLiveSession, mockStartLiveSession, mockSt
 vi.mock('../api', () => ({
   getLiveSessions: mockGetLiveSessions,
   createLiveSession: mockCreateLiveSession,
+  updateLiveSession: mockUpdateLiveSession,
   startLiveSession: mockStartLiveSession,
   stopLiveSession: mockStopLiveSession,
   getLiveChannel: mockGetLiveChannel,
@@ -115,7 +117,7 @@ class FakeEventSource {
 }
 
 import LiveSessions from '../views/LiveSessions.vue'
-import { getLiveSessions, createLiveSession, startLiveSession, stopLiveSession, getLivePositions, getLiveOrders, getLiveTrades, getLiveDecisions, getDailyRiskJudgements, getLiveSignals, getPortfolios, getLiveChannel, testLiveChannel, sendUserBlock, getFormulas, getLiveSession, getWatchdogStatus, getLiveAccountPreview, resetLiveBaseline, getLiveParamsDrift, getLiveCashFlows, createLiveCashFlow, reverseLiveCashFlow, getLiveStopAudits, generateLiveReconciliationReport, getLivePortfolioDaily, getLiveDataHealth, backfillLiveMinute } from '../api'
+import { getLiveSessions, createLiveSession, updateLiveSession, startLiveSession, stopLiveSession, getLivePositions, getLiveOrders, getLiveTrades, getLiveDecisions, getDailyRiskJudgements, getLiveSignals, getPortfolios, getLiveChannel, testLiveChannel, sendUserBlock, getFormulas, getLiveSession, getWatchdogStatus, getLiveAccountPreview, resetLiveBaseline, getLiveParamsDrift, getLiveCashFlows, createLiveCashFlow, reverseLiveCashFlow, getLiveStopAudits, generateLiveReconciliationReport, getLivePortfolioDaily, getLiveDataHealth, backfillLiveMinute } from '../api'
 import { deriveBlockCode } from '../utils/blockCode'
 
 const runningSession = { id: 7, name: '模拟盘A', mode: 'simulation', status: 'running', started_at: null, stopped_at: null, portfolio_ids: [] }
@@ -130,6 +132,7 @@ beforeEach(() => {
   // 历史查询/组合默认空
   ;(getLiveSessions as any).mockResolvedValue([])
   ;(createLiveSession as any).mockResolvedValue({ id: 99, status: 'stopped' })
+  ;(updateLiveSession as any).mockResolvedValue({ effective_at: 'now', message: '已保存' })
   ;(startLiveSession as any).mockResolvedValue({ id: 7, status: 'running' })
   ;(stopLiveSession as any).mockResolvedValue({ id: 7, status: 'stopped' })
   ;(getLivePositions as any).mockResolvedValue([])
@@ -3452,6 +3455,110 @@ describe('LiveSessions — 分钟缺口台账与按需补数', () => {
     expect(line.exists()).toBe(true)
     expect(line.text()).toContain('落后 11 天')
     expect(w.find('[data-test="local-minute-stale"]').exists()).toBe(true)
+    w.unmount()
+  })
+})
+
+describe('LiveSessions — 会话级退出模式（与回测四模式同口径）', () => {
+  const mockPortfolios = [{ id: 1, name: '稳健组合' }]
+
+  it('新建默认未显式设置 → 提交 exit_mode=null、time_stop_bars=null，四模式选项齐全', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([stoppedSession])
+    ;(getPortfolios as any).mockResolvedValue(mockPortfolios)
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    await w.findAll('button').find((b) => b.text().includes('新建实盘'))!.trigger('click')
+    await flushPromises()
+    const sel = w.find('select[data-field="exit_mode"]')
+    expect(sel.exists()).toBe(true)
+    expect(sel.text()).toContain('live')
+    expect(sel.text()).toContain('signal')
+    expect(sel.text()).toContain('trailing')
+    expect(sel.text()).toContain('hybrid')
+    expect((sel.element as HTMLSelectElement).value).toBe('')
+    expect(w.find('input[data-field="time_stop_bars"]').exists()).toBe(false)
+
+    await w.findAll('input[data-portfolio-check]')[0].setValue(true)
+    await w.findAll('button').find((b) => b.text().includes('确认'))!.trigger('click')
+    await flushPromises()
+
+    expect(createLiveSession).toHaveBeenCalledWith(expect.objectContaining({
+      exit_mode: null, time_stop_bars: null,
+    }))
+    w.unmount()
+  })
+
+  it('新建选 hybrid + 最长持有 20 日 → 提交 exit_mode=hybrid / time_stop_bars=20', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([stoppedSession])
+    ;(getPortfolios as any).mockResolvedValue(mockPortfolios)
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    await w.findAll('button').find((b) => b.text().includes('新建实盘'))!.trigger('click')
+    await flushPromises()
+    await w.find('select[data-field="exit_mode"]').setValue('hybrid')
+    const barsInput = w.find('input[data-field="time_stop_bars"]')
+    expect(barsInput.exists()).toBe(true)
+    await barsInput.setValue('20')
+    await w.findAll('input[data-portfolio-check]')[0].setValue(true)
+    await w.findAll('button').find((b) => b.text().includes('确认'))!.trigger('click')
+    await flushPromises()
+
+    expect(createLiveSession).toHaveBeenCalledWith(expect.objectContaining({
+      exit_mode: 'hybrid', time_stop_bars: 20,
+    }))
+    w.unmount()
+  })
+
+  it('新建选 signal 但不填天数 → time_stop_bars=null（不猜测默认值）', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([stoppedSession])
+    ;(getPortfolios as any).mockResolvedValue(mockPortfolios)
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    await w.findAll('button').find((b) => b.text().includes('新建实盘'))!.trigger('click')
+    await flushPromises()
+    await w.find('select[data-field="exit_mode"]').setValue('signal')
+    await w.findAll('input[data-portfolio-check]')[0].setValue(true)
+    await w.findAll('button').find((b) => b.text().includes('确认'))!.trigger('click')
+    await flushPromises()
+
+    expect(createLiveSession).toHaveBeenCalledWith(expect.objectContaining({
+      exit_mode: 'signal', time_stop_bars: null,
+    }))
+    w.unmount()
+  })
+
+  it('列表高亮非 live 生效模式；编辑弹窗回填并保存修改', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([{
+      ...stoppedSession,
+      exit_mode: 'hybrid', time_stop_bars: 15,
+      exit_mode_effective: 'hybrid', time_stop_bars_effective: 15,
+      exit_mode_source: 'session',
+    }])
+    ;(getPortfolios as any).mockResolvedValue(mockPortfolios)
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    const badge = w.find('[data-test="session-exit-mode-badge"]')
+    expect(badge.exists()).toBe(true)
+    expect(badge.text()).toContain('hybrid')
+    expect(badge.text()).toContain('15日')
+
+    await w.find('[data-test="session-edit-open"]').trigger('click')
+    await flushPromises()
+    expect((w.find('select[data-field="edit-exit-mode"]').element as HTMLSelectElement).value).toBe('hybrid')
+    expect((w.find('input[data-field="edit-time-stop-bars"]').element as HTMLInputElement).value).toBe('15')
+    expect(w.find('[data-test="edit-exit-mode-effective"]').text()).toContain('本会话显式设置')
+
+    await w.find('select[data-field="edit-exit-mode"]').setValue('trailing')
+    await w.find('[data-test="session-edit-save"]').trigger('click')
+    await flushPromises()
+
+    expect(updateLiveSession).toHaveBeenCalledWith(stoppedSession.id, expect.objectContaining({
+      exit_mode: 'trailing', time_stop_bars: null,
+    }))
     w.unmount()
   })
 })

@@ -143,6 +143,16 @@ class LiveSession(Base):
     # B2 主备通道（默认关闭）：NULL=未配置备用引擎；failover_enabled=1 时主通道
     # 心跳失败逐日写 channel_failover 建议事件，实际切换仍需人工确认。
     backup_engine = Column(String(16), nullable=True)
+    # ---- 会话级退出模式（2026-12-22，与回测 exit_mode 同口径）----
+    # NULL = 未显式设置 → 运行时按 live 解释（三段风控全开、无时间止损），
+    # 存量会话与升级前逐字一致。可选值见 core.engine.risk_manager.EXIT_MODES：
+    # live / signal（只按持有交易日强制平仓）/ trailing（只移动止损）/
+    # hybrid（三段全开 + 最长持有）。非法值由 API 层 400 拒绝，服务层兜底回落 live。
+    exit_mode = Column(String(16), nullable=True)
+    # 最长持有交易日数：仅 signal / hybrid 生效；NULL 或 <=0 视为关闭。
+    # 运行中改动走 D3 pending，下次启动建引擎时统一生效（避免持仓持有天数
+    # 口径半路改变）。
+    time_stop_bars = Column(Integer, nullable=True)
     failover_enabled = Column(
         Boolean, nullable=False, server_default="0", default=False)
     status = Column(String(10), nullable=False)

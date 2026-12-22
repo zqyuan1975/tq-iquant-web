@@ -1473,7 +1473,14 @@ class Portfolio:
                 continue
             condition = ""
             threshold = None
-            if risk_manager.check_stop_loss(pos, close):
+            # 回测退出模式（run 级，实盘恒 live）：按 mode 屏蔽三段判定分支。
+            # live 下 allows_* 全 True → 判定与改动前逐字一致；signal 关全部
+            # 三段只留时间止损；trailing 仅移动止损；hybrid 三段 + 时间止损。
+            # 时间止损复用 CLOSE 类型（已在 _FULL_CLOSE_TYPES 内，生成全平卖单），
+            # 以 signal_name='time_stop' 区分归因，不改跨 py3.6/3.13 的枚举。
+            _bar_date = bar.bar_time.date() if bar.bar_time is not None else None
+            if (risk_manager.allows_stop_loss()
+                    and risk_manager.check_stop_loss(pos, close)):
                 condition = "stop_loss"
                 threshold = risk_manager.stop_loss_ratio
                 loss = (pos.avg_cost - close) / pos.avg_cost if pos.avg_cost else Decimal("0")
@@ -1493,7 +1500,8 @@ class Portfolio:
                         fmt_price(pos.avg_cost), fmt_price(close), fmt_pct(loss),
                         pos.cost_note()),
                 )
-            elif risk_manager.check_take_profit(pos, close):
+            elif (risk_manager.allows_take_profit()
+                  and risk_manager.check_take_profit(pos, close)):
                 condition = "take_profit"
                 threshold = risk_manager.take_profit_ratio
                 profit = (close - pos.avg_cost) / pos.avg_cost if pos.avg_cost else Decimal("0")
@@ -1513,7 +1521,8 @@ class Portfolio:
                         fmt_price(pos.avg_cost), fmt_price(close), fmt_pct(profit),
                         pos.cost_note()),
                 )
-            elif risk_manager.check_trailing_stop(pos, close, ratio=eff_trailing):
+            elif (risk_manager.allows_trailing_stop()
+                  and risk_manager.check_trailing_stop(pos, close, ratio=eff_trailing)):
                 condition = "trailing_stop"
                 threshold = (eff_trailing if eff_trailing is not None
                              else risk_manager.trailing_stop_ratio)
@@ -1539,6 +1548,29 @@ class Portfolio:
                     message="移动止损：整仓成本 %s 最高 %s 现价 %s 回撤 %s%s" % (
                         fmt_price(pos.avg_cost), fmt_price(pos.highest_price),
                         fmt_price(close), fmt_pct(drawdown), pos.cost_note()),
+                )
+            elif risk_manager.check_time_stop(pos, _bar_date):
+                # 时间止损（hybrid/signal）：持有满 time_stop_bars 个交易日强制平仓。
+                # 复用 CLOSE（已在 _FULL_CLOSE_TYPES → 全平卖单），signal_name
+                # =time_stop 仅供成交归因统计；live/trailing 模式永不进入本分支。
+                condition = "time_stop"
+                threshold = Decimal(risk_manager.time_stop_bars)
+                held = trading_days_between(
+                    pos.buy_time.date() if pos.buy_time else None, _bar_date)
+                risks.append(SignalEvent(
+                    strategy_id=ctx.strategy_id, stock_code=stock_code,
+                    signal_name="time_stop", signal_type=SignalType.CLOSE,
+                    bar_time=bar.bar_time,
+                ))
+                self.recorder.record(
+                    gate="time_stop", layer="strategy_risk", action="trigger",
+                    portfolio_id=self.portfolio_id, strategy_id=ctx.strategy_id,
+                    stock_code=stock_code, bar_time=bar.bar_time,
+                    param_name="time_stop_bars",
+                    param_value=float(risk_manager.time_stop_bars),
+                    actual_value=float(held),
+                    message="时间止损：持有 %d 个交易日 ≥ %d%s" % (
+                        held, risk_manager.time_stop_bars, pos.cost_note()),
                 )
             if self.risk_judgement_sink is not None and judgement_phase:
                 try:

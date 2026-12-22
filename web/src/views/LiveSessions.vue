@@ -1,4 +1,4 @@
-﻿<script setup lang="ts">
+<script setup lang="ts">
 import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
 import { formatEvent, nextEventId, EVENT_TYPE_COLOR, EVENT_TYPE_LABEL, tradeTypeLabel, ORDER_STATUS_LABEL, gateLabel, LAYER_LABEL, ACTION_LABEL, channelStateLabel, channelBadgeState, RECOVERY_EVENT_TYPES, type LiveEvent } from '../utils/liveEvents'
 import {
@@ -18,21 +18,16 @@ import {
 import {
   getLiveOrders, getLiveTrades, getLivePositions, getLiveDecisions, getLiveSignals, getPortfolios,
   getDailyRiskJudgements, type DailyRiskJudgementData,
-  getLivePositionScopes, setLivePositionScope,
   adjustLivePosition, getLiveReconciliationDiffs, resolveLiveReconciliationDiff,
   getEmergencyState, pauseAllSessions, resumeAllSessions, type EmergencyState,
   submitManualOrder, submitManualTrade, manualClosePosition, adjustLiveCash,
   getManualActions, type ManualActionRow, type CashFlowType,
   listLiveOutOfPoolActions, recordLiveOutOfPoolAction,
   type LiveOutOfPoolAction, getLiveCorporateActions, type LiveCorporateActionRow,
-  getLiveSessionBridgeStatus, type LiveBridgeStatus,
-  getLiveAccountRisk, updateLiveAccountRisk, recoverLiveAccountRisk,
-  type LiveAccountRisk,
   type ReconciliationDiffItem,
   ackLiveDecision, previewLiveDecisionBatch, batchAckLiveDecisions,
   type DecisionBatchFilters, type DecisionBatchPreview,
-  getLiveSessions, getLiveSession, createLiveSession, updateLiveSession, startLiveSession, stopLiveSession, deleteLiveSession,
-  setLiveSessionSellScope,
+  getLiveSessions, getLiveSession, createLiveSession, updateLiveSession, startLiveSession, deleteLiveSession,
   getLiveSessionChannelHealth, failoverLiveSession,
   getLiveDataHealth,
   getLiveChannelGuard, reconnectLiveChannel,
@@ -48,23 +43,22 @@ import {
   getLiveAccountPreview, resetLiveBaseline,
   getLiveCapitalBaseline, resetLiveBaselineFromAccount,
   type LiveCapitalBaseline,
-  getLiveParamsDrift, getLiveCashFlows, createLiveCashFlow, reverseLiveCashFlow,
-  getLiveStopAudits, getLiveReconciliationReports, generateLiveReconciliationReport,
-  getLivePortfolioDaily,
+  getLiveParamsDrift,
   getTheoryVsLive, getBacktestRecords, listPairingPlans,
   type TheoryVsLiveResult, type BacktestRecordItem, type PairingPlanSummary,
   type CapitalInheritanceReport,
   type PortfolioItem, type LiveSessionItem,
-  type LiveChannelInfo, type LiveChannelEngine, type LiveEngineKey, type LiveExecutionMode, type LiveSignalItem,
+  type LiveChannelInfo, type LiveChannelEngine, type LiveEngineKey, type LiveExecutionMode, type LiveExitMode, type LiveSignalItem,
   type FormulaItem, type WatchdogAlarm, type ParamsDrift, type LiveCashFlowList, type LiveCashFlowType,
-  type LiveCashFlowItem, type LiveStopAuditItem,
-  type LiveReconciliationReportItem, type LivePortfolioDailyItem,
 } from '../api'
 import PageHeader from '../components/PageHeader.vue'
 import ApprovalPanel from '../components/ApprovalPanel.vue'
 import MinuteObservability from '../components/MinuteObservability.vue'
 import { deriveBlockCode } from '../utils/blockCode'
 import ExternalSignalPanel from '../components/ExternalSignalPanel.vue'
+import { useLiveCashFlowActions } from '../composables/live/useLiveCashFlowActions'
+import { useLiveAuditReports } from '../composables/live/useLiveAuditReports'
+import { useLiveScopeAndOps } from '../composables/live/useLiveScopeAndOps'
 
 const sessions = ref<LiveSessionItem[]>([])
 const loading = ref(true)
@@ -137,7 +131,36 @@ const form = ref({
   pre_open_auction_price_bias_pct: null as number | string | null,
   // F1/F5：绑定已批准拼盘（三选一；空=不绑定，走普通实盘）
   pairing_plan_id: null as number | null,
+  // 会话级退出模式（'' = 未显式设置，DB NULL → live；与回测四模式同口径）
+  exit_mode: '' as '' | LiveExitMode,
+  time_stop_bars: '' as number | string,
 })
+
+const EXIT_MODE_OPTIONS: { value: '' | LiveExitMode; label: string }[] = [
+  { value: '', label: '默认 live（未显式设置，止损 + 止盈 + 移动止损）' },
+  { value: 'live', label: 'live — 显式锁定（止损 + 止盈 + 移动止损）' },
+  { value: 'signal', label: 'signal — 仅最长持有交易日退出（关闭全部价格风控）' },
+  { value: 'trailing', label: 'trailing — 仅移动止损' },
+  { value: 'hybrid', label: 'hybrid — 三类价格风控 + 最长持有交易日' },
+]
+
+function exitModeLabel(mode?: string | null): string {
+  return EXIT_MODE_OPTIONS.find((o) => o.value === mode)?.label || mode || '默认 live'
+}
+
+function exitModeBadgeTitle(s: LiveSessionItem): string {
+  const mode = s.exit_mode_effective || 'live'
+  const bars = s.time_stop_bars_effective
+  const src = s.exit_mode_source === 'session' ? '本会话显式设置' : '未显式设置（默认 live）'
+  return `退出模式：${mode}${mode === 'signal' || mode === 'hybrid' ? `，最长持有 ${bars ?? '未设'} 交易日` : ''}；${src}。只改个股退出风控，不动仓位/名额/组合熔断。`
+}
+
+/** time_stop_bars 归一：空串/非正数 → null，正整数透传。 */
+function normalizedTimeStopBars(raw: number | string | null | undefined): number | null {
+  if (raw === null || raw === undefined || raw === '') return null
+  const n = Number(raw)
+  return Number.isFinite(n) && n > 0 ? Math.floor(n) : null
+}
 
 /** live_capital 归一化：空串/未填 → null（以真实总资产为基准），否则转数值透传。 */
 function normalizedLiveCapital(): number | null {
@@ -1845,7 +1868,7 @@ function openCreate() {
   const engine = (!occ[preferred]
     ? preferred
     : (engines.find((e) => e.configured && !occ[e.key])?.key as LiveEngineKey | undefined)) || preferred
-  form.value = { name: '', mode: 'simulation', engine, execution_mode: 'alert', capital_pool_mode: 'off', capital_pool_rebalance_enabled: false, portfolio_ids: [], live_capital: null, signal_file_path: '', advance_close_enabled: false, advance_close_time: '14:51', intraday_mismatched_risk_enabled: null, gate_recheck_on_execute: false, pre_open_auction_enabled: null, pre_open_auction_end_time: '', pre_open_auction_price_bias_pct: null, pairing_plan_id: null }
+  form.value = { name: '', mode: 'simulation', engine, execution_mode: 'alert', capital_pool_mode: 'off', capital_pool_rebalance_enabled: false, portfolio_ids: [], live_capital: null, signal_file_path: '', advance_close_enabled: false, advance_close_time: '14:51', intraday_mismatched_risk_enabled: null, gate_recheck_on_execute: false, pre_open_auction_enabled: null, pre_open_auction_end_time: '', pre_open_auction_price_bias_pct: null, pairing_plan_id: null, exit_mode: '', time_stop_bars: '' }
   createError.value = ''
   showCreate.value = true
   void loadPairingPlans()
@@ -1879,11 +1902,14 @@ async function create() {
       pre_open_auction_price_bias_pct: bias,
       baseline_mode: cap === null ? 'total_asset' : 'manual',
       baseline_value: cap,
+      exit_mode: form.value.exit_mode || null,
+      time_stop_bars: (form.value.exit_mode === 'hybrid' || form.value.exit_mode === 'signal')
+        ? normalizedTimeStopBars(form.value.time_stop_bars) : null,
     })
     // A1 软校验：目标引擎已被其它会话占用等提示（不阻断创建，但必须让用户看见）
     createWarnings.value = Array.isArray(res?.warnings) ? res.warnings : []
     showCreate.value = false
-    form.value = { name: '', mode: 'simulation', engine: defaultEngineKey(), execution_mode: 'alert', capital_pool_mode: 'off', capital_pool_rebalance_enabled: false, portfolio_ids: [], live_capital: null, signal_file_path: '', advance_close_enabled: false, advance_close_time: '14:51', intraday_mismatched_risk_enabled: null, gate_recheck_on_execute: false, pre_open_auction_enabled: null, pre_open_auction_end_time: '', pre_open_auction_price_bias_pct: null, pairing_plan_id: null }
+    form.value = { name: '', mode: 'simulation', engine: defaultEngineKey(), execution_mode: 'alert', capital_pool_mode: 'off', capital_pool_rebalance_enabled: false, portfolio_ids: [], live_capital: null, signal_file_path: '', advance_close_enabled: false, advance_close_time: '14:51', intraday_mismatched_risk_enabled: null, gate_recheck_on_execute: false, pre_open_auction_enabled: null, pre_open_auction_end_time: '', pre_open_auction_price_bias_pct: null, pairing_plan_id: null, exit_mode: '', time_stop_bars: '' }
     load()
   } catch (e: any) {
     // 后端参数校验失败（名称空/资金≤0 等）返回 code!==0 → 拦截器 reject，
@@ -2101,546 +2127,10 @@ async function loadParamsDrift() {
   paramsDrifts.value = next
 }
 
-// ---- 外部现金流台账（入金/出金/分红/其他）----
-function openCashFlows(s: LiveSessionItem) {
-  cashFlowModal.value = { session: s }
-  cashFlowError.value = ''
-  cashFlows.value = null
-  const pids = sessionPortfolioIds(s)
-  cashFlowForm.value = {
-    portfolio_id: pids[0] ?? null,
-    flow_type: 'deposit',
-    amount: '',
-    flow_date: beijingDayKey(Date.now()),
-    note: '',
-  }
-  void loadCashFlows(s.id)
-}
+const { openCashFlows, submitCashFlow, closeCashFlows, netInflowOf, reverseTarget, reverseReason, reverseBusy, reverseError, openReverse, closeReverse, submitReverse, cashFlowStatus, canReverse } = useLiveCashFlowActions({ cashFlowModal, cashFlows, cashFlowError, cashFlowSaving, cashFlowForm, sessionPortfolioIds })
+const { stopAuditModal, stopAudits, stopAuditPath, stopAuditLoading, stopAuditError, openStopAudits, loadStopAudits, closeStopAudits, stopAuditEventUrl, stopAuditResultBadge, wbTargetSessionId, reports, reportsLoading, reportsGenerating, reportsError, reportsNotice, loadReports, generateReport, portfolioDaily, portfolioDailyLoading, portfolioDailyDays, portfolioDailyError, loadPortfolioDaily, equitySeries, equityChart, stopSession } = useLiveAuditReports({ sessions, watchedSessionId, load })
 
-async function loadCashFlows(sessionId: number) {
-  try {
-    const d = await getLiveCashFlows(sessionId)
-    if (cashFlowModal.value?.session.id !== sessionId) return
-    cashFlows.value = d
-  } catch (e: any) {
-    cashFlowError.value = e?.response?.data?.message || e?.message || '台账加载失败'
-  }
-}
-
-async function submitCashFlow() {
-  if (!cashFlowModal.value) return
-  const sid = cashFlowModal.value.session.id
-  const pid = cashFlowForm.value.portfolio_id
-  const amount = Number(cashFlowForm.value.amount)
-  if (pid === null) {
-    cashFlowError.value = '请选择组合策略'
-    return
-  }
-  if (!Number.isFinite(amount) || amount === 0) {
-    cashFlowError.value = '金额需为非 0 数字（入金/出金/分红传正数，其他可按正负判方向）'
-    return
-  }
-  cashFlowSaving.value = true
-  cashFlowError.value = ''
-  try {
-    await createLiveCashFlow(sid, {
-      portfolio_id: pid,
-      flow_type: cashFlowForm.value.flow_type,
-      amount,
-      flow_date: cashFlowForm.value.flow_date || null,
-      note: cashFlowForm.value.note.trim() || null,
-    })
-    cashFlowForm.value.amount = ''
-    cashFlowForm.value.note = ''
-    await loadCashFlows(sid)
-  } catch (e: any) {
-    cashFlowError.value = e?.response?.data?.message || e?.message || '登记失败'
-  } finally {
-    cashFlowSaving.value = false
-  }
-}
-
-function closeCashFlows() {
-  cashFlowModal.value = null
-  cashFlows.value = null
-  cashFlowError.value = ''
-}
-
-/** 台账净流入（按组合；弹窗底部汇总）。 */
-function netInflowOf(pid: number): string {
-  const row = cashFlows.value?.net_inflow?.find((x) => x.portfolio_id === pid)
-  return row ? formatMoney2(Number(row.net_inflow)) : '—'
-}
-
-// ---- C2 现金流红冲（2026-11-30 前端接通）：二次确认 + 强制原因留痕 ----
-// 后端不做物理删除：冲正＝反向补一笔同类型流水并作废原行（Σamount 归零），
-// 原因写入红冲行备注；同一笔只能冲一次，红冲行本身不可再冲。
-const reverseTarget = ref<LiveCashFlowItem | null>(null)
-const reverseReason = ref('')
-const reverseBusy = ref(false)
-const reverseError = ref('')
-
-function openReverse(f: LiveCashFlowItem) {
-  reverseTarget.value = f
-  reverseReason.value = ''
-  reverseError.value = ''
-}
-
-function closeReverse() {
-  reverseTarget.value = null
-  reverseReason.value = ''
-  reverseError.value = ''
-}
-
-async function submitReverse() {
-  const target = reverseTarget.value
-  const sid = cashFlowModal.value?.session.id
-  if (!target || sid === undefined) return
-  const reason = reverseReason.value.trim()
-  if (!reason) {
-    reverseError.value = '必须填写冲正原因（会写入红冲行备注，作为审计留痕）'
-    return
-  }
-  reverseBusy.value = true
-  reverseError.value = ''
-  try {
-    await reverseLiveCashFlow(sid, target.id, reason)
-    closeReverse()
-    await loadCashFlows(sid)
-  } catch (e: any) {
-    reverseError.value = e?.response?.data?.message || e?.message || '冲正失败'
-  } finally {
-    reverseBusy.value = false
-  }
-}
-
-/** 台账行状态：已作废（被红冲）/红冲行/正常；只有正常行可冲正。 */
-function cashFlowStatus(f: LiveCashFlowItem): { text: string; cls: string } {
-  if (f.reversed_by_id || f.voided) return { text: '已作废', cls: 'badge-gray' }
-  if (f.reversal_of_id) return { text: '红冲行', cls: 'badge-orange' }
-  return { text: '正常', cls: 'badge-green' }
-}
-
-function canReverse(f: LiveCashFlowItem): boolean {
-  return !f.voided && !f.reversed_by_id && !f.reversal_of_id
-}
-
-// ---- 停止审计（logs/stop_audit.jsonl 查询入口）：谁 / 何时 / 原因 ----
-const stopAuditModal = ref<{ session: LiveSessionItem } | null>(null)
-const stopAudits = ref<LiveStopAuditItem[]>([])
-const stopAuditPath = ref('')
-const stopAuditLoading = ref(false)
-const stopAuditError = ref('')
-
-async function openStopAudits(s: LiveSessionItem) {
-  stopAuditModal.value = { session: s }
-  stopAudits.value = []
-  stopAuditPath.value = ''
-  stopAuditError.value = ''
-  void loadStopAudits(s.id)
-}
-
-async function loadStopAudits(sessionId: number) {
-  stopAuditLoading.value = true
-  stopAuditError.value = ''
-  try {
-    const d = await getLiveStopAudits(sessionId, 100)
-    if (stopAuditModal.value?.session.id !== sessionId) return
-    stopAudits.value = d?.items || []
-    stopAuditPath.value = d?.path || ''
-  } catch (e: any) {
-    stopAuditError.value = e?.response?.data?.message || e?.message || '停止审计加载失败'
-  } finally {
-    stopAuditLoading.value = false
-  }
-}
-
-function closeStopAudits() {
-  stopAuditModal.value = null
-  stopAudits.value = []
-  stopAuditPath.value = ''
-  stopAuditError.value = ''
-}
-
-/** 停止审计 ↔ 关键事件检索联动：按会话 + 审计当日落到同一批决策事件。 */
-function stopAuditEventUrl(a: LiveStopAuditItem): string {
-  const day = (a.ts || '').slice(0, 10)
-  const q = new URLSearchParams({ session_id: String(a.session_id) })
-  if (day) { q.set('start', day); q.set('end', day) }
-  return `/events?${q.toString()}`
-}
-
-function stopAuditResultBadge(a: LiveStopAuditItem): string {
-  return a.result === 'success' ? 'badge-green' : 'badge-red'
-}
-
-// ---- C4 每日对账日报：列表 + 立即生成（需运行中）----
-// 日报/净值属于「历史可回看」数据：无运行中会话时回退到列表首个会话，
-// 停止后仍可查看，不必等重新启动。
-const wbTargetSessionId = computed<number | null>(
-  () => watchedSessionId.value ?? sessions.value[0]?.id ?? null,
-)
-const reports = ref<LiveReconciliationReportItem[]>([])
-const reportsLoading = ref(false)
-const reportsGenerating = ref(false)
-const reportsError = ref('')
-const reportsNotice = ref('')
-
-async function loadReports() {
-  const id = wbTargetSessionId.value
-  if (id === null) return
-  reportsLoading.value = true
-  reportsError.value = ''
-  try {
-    const rows = await getLiveReconciliationReports(id, 30)
-    if (wbTargetSessionId.value !== id) return
-    reports.value = rows || []
-  } catch (e: any) {
-    reportsError.value = e?.response?.data?.message || e?.message || '日报加载失败'
-  } finally {
-    reportsLoading.value = false
-  }
-}
-
-async function generateReport() {
-  const id = wbTargetSessionId.value
-  if (id === null) return
-  reportsGenerating.value = true
-  reportsError.value = ''
-  reportsNotice.value = ''
-  try {
-    const row = await generateLiveReconciliationReport(id)
-    reportsNotice.value = `已生成 ${row?.report_date || '当日'} 对账日报`
-    await loadReports()
-  } catch (e: any) {
-    reportsError.value = e?.response?.data?.message || e?.message || '生成失败'
-  } finally {
-    reportsGenerating.value = false
-  }
-}
-
-// ---- A3 组合资金日序列：净值曲线（按日汇总各组合总资产）----
-const portfolioDaily = ref<LivePortfolioDailyItem[]>([])
-const portfolioDailyLoading = ref(false)
-const portfolioDailyDays = ref(30)
-const portfolioDailyError = ref('')
-
-async function loadPortfolioDaily() {
-  const id = wbTargetSessionId.value
-  if (id === null) return
-  portfolioDailyLoading.value = true
-  portfolioDailyError.value = ''
-  try {
-    const rows = await getLivePortfolioDaily(id, portfolioDailyDays.value)
-    if (wbTargetSessionId.value !== id) return
-    portfolioDaily.value = rows || []
-  } catch (e: any) {
-    portfolioDailyError.value = e?.response?.data?.message || e?.message || '净值序列加载失败'
-  } finally {
-    portfolioDailyLoading.value = false
-  }
-}
-
-/** 按日汇总全部组合的总资产（升序），供 SVG 曲线使用。 */
-const equitySeries = computed(() => {
-  const byDay = new Map<string, number>()
-  for (const r of portfolioDaily.value) {
-    if (r.total_value === null || r.total_value === undefined) continue
-    byDay.set(r.trade_date, (byDay.get(r.trade_date) || 0) + Number(r.total_value))
-  }
-  return Array.from(byDay.entries())
-    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
-    .map(([date, value]) => ({ date, value }))
-})
-
-/** SVG 折线几何（无图表库依赖；首尾等距铺满 600×160 视口）。 */
-const equityChart = computed(() => {
-  const rows = equitySeries.value
-  if (rows.length === 0) return null
-  const W = 600
-  const H = 160
-  const values = rows.map((r) => r.value)
-  const min = Math.min(...values)
-  const max = Math.max(...values)
-  const span = max - min || 1
-  const pts = rows.map((r, i) => {
-    const x = rows.length === 1 ? W / 2 : (i / (rows.length - 1)) * W
-    const y = H - ((r.value - min) / span) * (H - 16) - 8
-    return { x, y, ...r }
-  })
-  const points = pts.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(' ')
-  return { width: W, height: H, points, min, max, pts }
-})
-
-async function stopSession(id: number) {
-  // 二次确认（2026-11-20）：停止按钮紧挨会话行、一点就停，且停止会跳过当日日终，
-  // 必须先让操作者看到后果再发请求；取消则不发任何请求。
-  const name = sessions.value.find((s) => s.id === id)?.name
-  const label = name ? `「${name}」` : ` #${id}`
-  if (!window.confirm(
-    `确定停止会话${label}？\n\n`
-    + '停止后当日 14:30 日终估值与 15:05 收盘清扫、风控都不再执行；\n'
-    + '需重新启动该会话才能补跑。\n\n确认停止？'
-  )) return
-  // 先停后端成功再关流（audit M3）：stop 后端会经流推 canceled 终态事件，
-  // 先关流会错过清扫；API 失败则保持流开着（会话实际仍在运行）。
-  try {
-    await stopLiveSession(id)
-    load() // 多会话并行：load 会重开所有 running 流、关停已停会话的流
-  } catch (e: any) {
-    alert(e?.message || '停止失败')
-  }
-}
-
-// ---- 存量/外部仓是否纳入风控（代卖）：会话级开关（运行中可切，不重启）----
-const sellScopeBusy = ref<number | null>(null)
-function sellScopeOf(s: LiveSessionItem): 'full' | 'platform_only' {
-  return s.sell_scope === 'full' ? 'full' : 'platform_only'
-}
-function sellScopeTitle(s: LiveSessionItem): string {
-  const cur = sellScopeOf(s)
-  const src = s.sell_scope_source === 'session'
-    ? '本会话已显式设置' : `本会话未设置，跟随全局默认（${s.sell_scope_global || 'platform_only'}）`
-  return cur === 'full'
-    ? `存量/外部持仓已纳入风控并按整仓代卖；池外仓不在虚拟账本内、与本开关无关（${src}）`
-    : `存量/外部仓仍纳入风控计算、触发会落 stop_loss/trailing_stop 事件并每日首条 warn 告警，但未授权代卖时不下单（下单前数量夹到平台仓，为 0 则跳过并记 sell_scope/skip）；可在持仓表逐只开启「代卖授权」；池外仓不在虚拟账本内、与本开关无关（${src}）`
-}
-async function toggleSellScope(s: LiveSessionItem) {
-  if (sellScopeBusy.value === s.id) return
-  const next: 'full' | 'platform_only' = sellScopeOf(s) === 'full' ? 'platform_only' : 'full'
-  if (next === 'full') {
-    const ok = window.confirm(
-      `即将把「${s.name}」的存量/外部持仓纳入风控代卖。\n\n` +
-      '⚠ 开启后会扩大代卖范围，可能立刻对存量仓产生止损单。\n' +
-      '• 系统会先做全量对账（真实现金 / 持仓市值 / 逐只持仓），账不齐会拒绝开启；\n' +
-      '• 运行中立即生效（下一轮 tick），无需重启会话；\n' +
-      '• 已提交未成交的委托不会撤销，只是后续新卖单按整仓口径。\n\n' +
-      '确认开启？',
-    )
-    if (!ok) return
-  }
-  sellScopeBusy.value = s.id
-  try {
-    const res = await setLiveSessionSellScope(s.id, next, next === 'full' ? '界面开启存量仓纳入风控' : '界面关闭存量仓纳入风控')
-    // 就地更新（列表对象与工作台同源）
-    s.sell_scope = res.new
-    s.sell_scope_source = 'session'
-    alert(res.message)
-  } catch (e: any) {
-    alert(e?.response?.data?.message || e?.message || '切换失败')
-  } finally {
-    sellScopeBusy.value = null
-  }
-}
-
-// ---- 按标的授权代卖（platform_only 下逐票放行；默认无记录 = 不代卖）----
-// 与会话级 sell_scope 开关相互独立：这里不改 full/platform_only，只对单个代码
-// 放开「下单前不夹到平台仓」。变更由后端写审计事件，下一轮 tick 生效。
-const positionScopes = ref<Set<string>>(new Set())
-const scopeModal = ref<{ row: PositionRow; sessionId: number; code: string; enabled: boolean } | null>(null)
-const scopeBusy = ref(false)
-const scopeFeedback = ref<{ ok: boolean; text: string } | null>(null)
-
-function isScopeAuthorized(code: string): boolean {
-  return positionScopes.value.has(code)
-}
-
-async function loadPositionScopes(id: number) {
-  try {
-    const data = await getLivePositionScopes(id)
-    if (activeSessionId !== id) return
-    positionScopes.value = new Set(data.enabled_codes || [])
-  } catch { /* 旧后端/迁移未应用 → 空集合（等价全部未授权） */ }
-}
-
-/** 打开二次确认：展示整仓数量、当前价、预估金额后再放开/收回。 */
-function openScopeConfirm(p: PositionRow) {
-  const sid = activeSessionId
-  if (sid === null) {
-    scopeFeedback.value = { ok: false, text: '请先在工作台选择会话' }
-    return
-  }
-  scopeModal.value = {
-    row: p, sessionId: sid, code: p.stock_code,
-    enabled: !isScopeAuthorized(p.stock_code),
-  }
-}
-
-/** 当前价估算：市值/数量，缺失回退成本价；仅用于确认框展示。 */
-function scopePrice(p: PositionRow): number {
-  if (p.quantity > 0 && p.market_value > 0) return p.market_value / p.quantity
-  return p.avg_cost || 0
-}
-function scopeAmount(p: PositionRow): number {
-  if (p.market_value > 0) return p.market_value
-  return scopePrice(p) * (p.quantity || 0)
-}
-
-async function confirmScopeToggle() {
-  const m = scopeModal.value
-  if (!m || scopeBusy.value) return
-  scopeBusy.value = true
-  scopeFeedback.value = null
-  try {
-    const res = await setLivePositionScope(m.sessionId, m.code, m.enabled)
-    const next = new Set(positionScopes.value)
-    if (m.enabled) next.add(m.code)
-    else next.delete(m.code)
-    positionScopes.value = next
-    scopeModal.value = null
-    scopeFeedback.value = { ok: true, text: res.message }
-  } catch (e: any) {
-    scopeFeedback.value = {
-      ok: false,
-      text: e?.response?.data?.message || e?.message || '代卖授权变更失败',
-    }
-  } finally {
-    scopeBusy.value = false
-  }
-}
-
-function scopeCellTitle(code: string): string {
-  return isScopeAuthorized(code)
-    ? '已授权代卖：该代码触发止损/移动止损时按整仓可卖量下单（T+1/涨跌停/审批/时点等闸门照旧）'
-    : '未授权代卖：风控照常计算并落触发事件、每日首条 warn 告警，但下单前数量夹到平台仓（为 0 则不下单并记 sell_scope/skip）'
-}
-
-// ---- 运维操作：手工改账 / 差异核销（二次确认 + 后端审计）----
-const opsFeedback = ref<{ ok: boolean; text: string } | null>(null)
-
-// ---- 桥连通状态 + 账户级风控线（2026-11-30 体检补齐入口）----
-const bridge = ref<LiveBridgeStatus | null>(null)
-const bridgeBusy = ref(false)
-const bridgeError = ref('')
-const channelHealth = ref<LiveSessionChannelHealth | null>(null)
-const channelHealthBusy = ref(false)
-
-async function loadBridge() {
-  const id = watchedSessionId.value
-  if (id === null) { bridge.value = null; return }
-  bridgeBusy.value = true
-  bridgeError.value = ''
-  try { bridge.value = await getLiveSessionBridgeStatus(id) }
-  catch (e: any) {
-    bridge.value = null
-    bridgeError.value = e?.response?.data?.message || e?.message || '桥状态读取失败'
-  } finally { bridgeBusy.value = false }
-}
-
-async function loadChannelHealth() {
-  const id = watchedSessionId.value
-  if (id === null) { channelHealth.value = null; return }
-  channelHealthBusy.value = true
-  try { channelHealth.value = await getLiveSessionChannelHealth(id) }
-  catch { channelHealth.value = null }
-  finally { channelHealthBusy.value = false }
-}
-
-const bridgeBadge = computed(() => {
-  const b = bridge.value
-  if (!b || b.online === null) return { cls: 'badge-gray', text: '桥状态未知' }
-  return b.online
-    ? { cls: 'badge-green', text: '桥在线' }
-    : { cls: 'badge-red', text: '桥离线' }
-})
-
-// 会话列表异步加载完成后才有 watchedSessionId，这里跟着切会话重取桥状态
-watch(watchedSessionId, (id) => {
-  if (id === null) { bridge.value = null; capitalBaseline.value = null; return }
-  void loadBridge()
-  // 资金基准来源随聚焦会话切换（红字横幅/重置入口都按会话隔离）
-  void loadCapitalBaseline()
-})
-
-const risk = ref<LiveAccountRisk | null>(null)
-const riskBusy = ref(false)
-const riskError = ref('')
-const riskRecoverReason = ref('')
-const riskForm = ref({
-  enabled: false,
-  max_drawdown: '' as number | string,
-  daily_loss_limit: '' as number | string,
-})
-
-/** 后端阈值是比率（0.15），界面按百分数展示（15%）。 */
-function _pct(v: number | null | undefined): number | string {
-  return v === null || v === undefined ? '' : Number((v * 100).toFixed(4))
-}
-
-function _ratio(raw: number | string): number | null {
-  if (raw === '' || raw === null || raw === undefined) return null
-  const n = Number(raw)
-  return Number.isFinite(n) && n > 0 ? n / 100 : null
-}
-
-function _applyRisk(data: LiveAccountRisk) {
-  risk.value = data
-  riskForm.value = {
-    enabled: !!data.enabled,
-    max_drawdown: _pct(data.max_drawdown),
-    daily_loss_limit: _pct(data.daily_loss_limit),
-  }
-}
-
-async function loadRisk() {
-  const id = watchedSessionId.value
-  if (id === null) { risk.value = null; return }
-  riskBusy.value = true
-  riskError.value = ''
-  try { _applyRisk(await getLiveAccountRisk(id)) }
-  catch (e: any) {
-    risk.value = null
-    riskError.value = e?.response?.data?.message || e?.message || '账户风控读取失败'
-  } finally { riskBusy.value = false }
-}
-
-async function saveRisk() {
-  const id = watchedSessionId.value
-  if (id === null) { riskError.value = '请先聚焦一个会话'; return }
-  const body = {
-    enabled: riskForm.value.enabled,
-    max_drawdown: _ratio(riskForm.value.max_drawdown),
-    daily_loss_limit: _ratio(riskForm.value.daily_loss_limit),
-  }
-  if (riskForm.value.max_drawdown !== '' && body.max_drawdown === null) {
-    riskError.value = '最大回撤须为大于 0 的百分数'; return
-  }
-  if (riskForm.value.daily_loss_limit !== '' && body.daily_loss_limit === null) {
-    riskError.value = '单日亏损阈值须为大于 0 的百分数'; return
-  }
-  const summary = `开关=${body.enabled ? '开' : '关'}，`
-    + `最大回撤=${body.max_drawdown === null ? '不设' : (body.max_drawdown * 100) + '%'}，`
-    + `单日亏损=${body.daily_loss_limit === null ? '不设' : (body.daily_loss_limit * 100) + '%'}`
-  if (!window.confirm(`确认修改会话 #${id} 的账户级风控（运行中即时生效于后续 bar 判定）？\n\n${summary}`)) return
-  riskBusy.value = true
-  riskError.value = ''
-  try {
-    _applyRisk(await updateLiveAccountRisk(id, body))
-    opsFeedback.value = { ok: true, text: '账户级风控已保存' }
-  } catch (e: any) {
-    riskError.value = e?.response?.data?.message || e?.message || '保存失败'
-  } finally { riskBusy.value = false }
-}
-
-async function recoverRisk() {
-  const id = watchedSessionId.value
-  if (id === null) return
-  const reason = riskRecoverReason.value.trim()
-  if (!window.confirm(
-    `确认人工恢复会话 #${id} 的账户级熔断？\n\n`
-    + `恢复后新开仓恢复，峰值基准沿用当前账户；原因会写入审计。\n`
-    + `恢复原因：${reason || '（未填）'}`)) return
-  riskBusy.value = true
-  riskError.value = ''
-  try {
-    _applyRisk(await recoverLiveAccountRisk(id, reason || undefined))
-    riskRecoverReason.value = ''
-    opsFeedback.value = { ok: true, text: '账户级熔断已恢复' }
-  } catch (e: any) {
-    riskError.value = e?.response?.data?.message || e?.message || '恢复失败'
-  } finally { riskBusy.value = false }
-}
-
+const { sellScopeBusy, sellScopeOf, sellScopeTitle, toggleSellScope, positionScopes, scopeModal, scopeBusy, scopeFeedback, isScopeAuthorized, loadPositionScopes, openScopeConfirm, scopePrice, scopeAmount, confirmScopeToggle, scopeCellTitle, opsFeedback, bridge, bridgeBusy, bridgeError, channelHealth, channelHealthBusy, loadBridge, loadChannelHealth, bridgeBadge, risk, riskBusy, riskError, riskRecoverReason, riskForm, loadRisk, saveRisk, recoverRisk } = useLiveScopeAndOps({ capitalBaseline, activeSessionId: () => activeSessionId, watchedSessionId, loadCapitalBaseline })
 
 // ---- M2 全局暂停 / 恢复（2026-11-30 体检补齐入口）----
 // 暂停只挡新开仓；卖出、止损、风控、成交回填照常（后端 set_global_halt 语义）。
@@ -3091,6 +2581,9 @@ const editForm = ref({
   portfolio_ids: [] as number[],
   // F1/F5：拼盘绑定（与回测记录三选一；空=不绑定）
   pairing_plan_id: null as number | null,
+  // 会话级退出模式（'' = 未显式设置 = live）；运行中修改走 D3 pending 下次启动生效
+  exit_mode: '' as '' | LiveExitMode,
+  time_stop_bars: '' as number | string,
 })
 const editHealth = ref<LiveSessionChannelHealth | null>(null)
 /** 验证码 OCR 结构化诊断：兼容顶层/主通道两种挂载位置；字段未就绪为 null。 */
@@ -3137,6 +2630,8 @@ function openEdit(s: LiveSessionItem) {
     pre_open_auction_price_bias_pct: s.pre_open_auction_price_bias_pct ?? null,
     portfolio_ids: [...(s.portfolio_ids || [])],
     pairing_plan_id: s.pairing_plan_id ?? null,
+    exit_mode: (s.exit_mode || '') as '' | LiveExitMode,
+    time_stop_bars: s.time_stop_bars ?? '',
   }
   loadEditHealth(s.id)
   void loadPairingPlans()
@@ -3180,6 +2675,10 @@ async function submitEdit() {
         editForm.value.pre_open_auction_price_bias_pct === null
           ? null : Number(editForm.value.pre_open_auction_price_bias_pct)),
       portfolio_ids: editForm.value.portfolio_ids,
+      // 会话级退出模式：'' → null（默认 live）；运行中改动走 D3 pending 下次启动生效
+      exit_mode: editForm.value.exit_mode || null,
+      time_stop_bars: (editForm.value.exit_mode === 'hybrid' || editForm.value.exit_mode === 'signal')
+        ? normalizedTimeStopBars(editForm.value.time_stop_bars) : null,
       // F5：绑定拼盘时同时清空单记录绑定，避免三选一冲突被后端 400
       pairing_plan_id: editForm.value.pairing_plan_id,
       ...(editForm.value.pairing_plan_id
@@ -3581,6 +3080,9 @@ onUnmounted(() => {
               >{{ executionModeLabel(s.execution_mode) }}</span>
               <span class="badge badge-gray" :title="isAlert(s) ? '预警模式：固定走通达信 TQ 行情计算信号，不下单' : '全自动：按交易引擎下单'">{{ engineLabel(s.engine) }}</span>
               <span class="meta-mode" :title="`模式：${s.mode === 'simulation' ? '仿真' : '实盘'}`">{{ s.mode === 'simulation' ? '仿真' : '实盘' }}</span>
+              <span v-if="(s.exit_mode_effective || 'live') !== 'live'"
+                class="badge badge-orange" :title="exitModeBadgeTitle(s)"
+                data-test="session-exit-mode-badge">退出：{{ s.exit_mode_effective }}<template v-if="s.time_stop_bars_effective">/{{ s.time_stop_bars_effective }}日</template></span>
             </div>
           </td>
           <td class="col-baseline" data-label="资金基准">
@@ -5459,6 +4961,23 @@ onUnmounted(() => {
           止损/止盈/移动止损。运行中会话改动<b>下次启动生效</b>。
         </p>
       </div>
+      <div class="opt-block opt-block--field">
+        <label class="opt-label">个股退出模式<span class="label-note">（与回测四模式同口径）</span></label>
+        <select v-model="form.exit_mode" data-field="exit_mode">
+          <option v-for="o in EXIT_MODE_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
+        </select>
+        <div v-if="form.exit_mode === 'hybrid' || form.exit_mode === 'signal'">
+          <label class="opt-sub-label">最长持有交易日（&gt;0 生效）</label>
+          <input v-model="form.time_stop_bars" type="number" min="1" max="1000"
+            placeholder="例如 20" data-field="time_stop_bars" />
+        </div>
+        <p class="opt-desc-text">
+          只切换个股退出风控开关，<b>不改</b>入场信号、备选池、最大持仓、个股仓位、组合级熔断与门控。
+          <code>signal</code> 会关闭止损/止盈/移动止损、仅按固定交易日平仓，实盘建议先用 <code>alert</code> 观察；
+          <code>time_stop</code> 用 CLOSE 全平，不进风控冷静期，柜台导入存量仓无买入时间时不触发（安全降级），
+          卖出仍走 T+1/涨跌停/审批全套闸门。运行中会话改动<b>下次启动生效</b>。
+        </p>
+      </div>
       <div class="opt-block">
         <div class="opt-grid">
           <input v-model="form.gate_recheck_on_execute" type="checkbox" class="opt-check" data-field="gate_recheck_on_execute" />
@@ -5819,6 +5338,19 @@ onUnmounted(() => {
         </label>
         <label>外部信号文件路径<span class="label-note">（可选）</span></label>
         <input v-model="editForm.signal_file_path" placeholder="留空 = 走 TQ 公式计算信号；示例 D:\TDX\T0002\export\BDXH.txt" data-field="edit-signal-path" />
+        <label>个股退出模式<span class="label-note">（运行中下次启动生效）</span></label>
+        <select v-model="editForm.exit_mode" data-field="edit-exit-mode">
+          <option v-for="o in EXIT_MODE_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
+        </select>
+        <p v-if="editModal" style="font-size:11px;color:var(--ink-faint);margin:2px 0 6px" data-test="edit-exit-mode-effective">
+          当前生效：{{ exitModeLabel(editModal.exit_mode_effective) }}<template v-if="editModal.time_stop_bars_effective">（最长持有 {{ editModal.time_stop_bars_effective }} 交易日）</template>
+          · 来源：{{ editModal.exit_mode_source === 'session' ? '本会话显式设置' : '默认 live' }}
+        </p>
+        <template v-if="editForm.exit_mode === 'hybrid' || editForm.exit_mode === 'signal'">
+          <label>最长持有交易日（&gt;0 生效）</label>
+          <input v-model="editForm.time_stop_bars" type="number" min="1" max="1000"
+            placeholder="例如 20" data-field="edit-time-stop-bars" />
+        </template>
         <label style="display:flex;align-items:center;gap:8px">
           <input v-model="editForm.gate_recheck_on_execute" type="checkbox" style="width:auto" data-field="edit-gate-recheck" />
           执行前重判门控（顺延次日单 / 盘前竞价单提交前再判一次，默认关）
@@ -6364,7 +5896,10 @@ onUnmounted(() => {
               决策执行）；account_risk_enabled=0、account_max_drawdown/account_daily_loss_limit=NULL（回退
               tq_trade 全局 0.15/0.05）；failover_enabled=0、backup_engine=NULL（关闭＝只走主通道）；
               capital_pool_mode=off、capital_pool_rebalance_enabled=0（关闭＝分账不分池、不日再平衡）；
-              pre_open_auction_enabled/end_time/price_bias_pct=NULL（NULL＝跟随全局 true/09:20/2.0）。</p>
+              pre_open_auction_enabled/end_time/price_bias_pct=NULL（NULL＝跟随全局 true/09:20/2.0）；
+              exit_mode/time_stop_bars=NULL（NULL＝live，止损+止盈+移动止损，与回测默认一致）。
+              会话级退出模式只改个股退出风控开关（live/signal/trailing/hybrid），不动入场、仓位、名额与组合熔断；
+              与回测记录 params_snapshot 冻结的模式不一致时只告警不阻断。</p>
             <p class="guide-step"><b>组合/策略级（重启会话生效）</b>：portfolio priority=0（0＝默认顺序）；
               market_gate_indices=NULL、vote_mode=any、strength_threshold=0、bear_reduce_ratio=0（默认＝单指数
               任一空头即拦、无强度门槛、不减仓）；breaker_action=halt（只停开仓）；requote_price_mode=tick
