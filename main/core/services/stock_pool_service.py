@@ -12,7 +12,7 @@
 """
 import logging
 import re
-from datetime import date
+from datetime import date, timedelta
 
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
@@ -319,6 +319,39 @@ def _overlap_query(db: Session, pool_id: int, code: str, start: date,
     return q.first()
 
 
+def _earliest_snapshot_day(db: Session, pool_id: int, code: str):
+    """该票在 ``stock_pool_snapshots`` 中最早出现的快照日（无快照返回 None）。
+
+    快照成员是「入池」的权威证据，比同步日更接近真实入池日——用同步日补区间
+    会让 PIT 回测/实盘把这只票的历史判成「不在池」。
+    """
+    from core.models import StockPoolSnapshot
+    for snap in (db.query(StockPoolSnapshot)
+                 .filter(StockPoolSnapshot.pool_id == pool_id)
+                 .order_by(StockPoolSnapshot.snapshot_date).all()):
+        if not snap.snapshot_date:
+            continue
+        for item in (snap.stock_codes or []):
+            row_code = item.get("stock_code") if isinstance(item, dict) else item
+            if row_code == code:
+                return snap.snapshot_date
+    return None
+
+
+def _membership_start_day(db: Session, pool_id: int, code: str, day: date) -> date:
+    """新开区间起始日：快照证据优先，且不与既有已关闭区间重叠、不落到未来。"""
+    start = _earliest_snapshot_day(db, pool_id, code) or day
+    last_end = (
+        db.query(func.max(StockPoolMembership.effective_to))
+        .filter(StockPoolMembership.pool_id == pool_id,
+                StockPoolMembership.stock_code == code)
+        .scalar()
+    )
+    if last_end is not None and last_end >= start:
+        start = last_end + timedelta(days=1)
+    return min(start, day)
+
+
 def sync_memberships(db: Session, pool_id: int, codes, source: str = "sync",
                      day: date = None) -> dict:
     """按成分 diff 写生效区间（不 commit，由调用方提交）。
@@ -339,9 +372,40 @@ def sync_memberships(db: Session, pool_id: int, codes, source: str = "sync",
     )
     open_by_code = {m.stock_code: m for m in open_rows}
     added = closed = 0
-    for code in sorted(wanted - set(open_by_code)):
+    to_add = sorted(wanted - set(open_by_code))
+    # 批量预取快照证据与既有区间末端：首次同步可能有数百只，逐票查库太慢。
+    evidence: dict = {}
+    last_ends: dict = {}
+    if to_add:
+        from core.models import StockPoolSnapshot
+        for snap in (db.query(StockPoolSnapshot)
+                     .filter(StockPoolSnapshot.pool_id == pool_id)
+                     .order_by(StockPoolSnapshot.snapshot_date).all()):
+            if not snap.snapshot_date:
+                continue
+            for item in (snap.stock_codes or []):
+                code = item.get("stock_code") if isinstance(item, dict) else item
+                if code in wanted and code not in evidence:
+                    evidence[code] = snap.snapshot_date
+        last_ends = {
+            code: end for code, end in (
+                db.query(StockPoolMembership.stock_code,
+                         func.max(StockPoolMembership.effective_to))
+                .filter(StockPoolMembership.pool_id == pool_id,
+                        StockPoolMembership.stock_code.in_(to_add))
+                .group_by(StockPoolMembership.stock_code).all())
+            if end is not None
+        }
+    for code in to_add:
+        # 起始日按快照证据（2026-12-22）：老库「有票无区间」补区间时不能统一按
+        # 同步日，否则 PIT 会把该票的历史判成不在池；无快照证据才回落 day。
+        start = evidence.get(code) or day
+        last_end = last_ends.get(code)
+        if last_end is not None and last_end >= start:
+            start = last_end + timedelta(days=1)
         db.add(StockPoolMembership(
-            pool_id=pool_id, stock_code=code, effective_from=day,
+            pool_id=pool_id, stock_code=code,
+            effective_from=min(start, day),
             effective_to=None, source=source))
         added += 1
     for code, row in open_by_code.items():
@@ -350,6 +414,108 @@ def sync_memberships(db: Session, pool_id: int, codes, source: str = "sync",
             closed += 1
     db.flush()
     return {"added": added, "closed": closed, "current": len(wanted)}
+
+
+def backfill_open_memberships(db: Session, pool_ids=None, day: date = None,
+                              source: str = "backfill") -> dict:
+    """以当前成分为准补齐缺失的开放区间（不 commit，由调用方提交）。
+
+    背景（2026-12-22）：``stock_pool_stocks`` 里有票但 ``stock_pool_memberships``
+    没有任何开放区间时（实例：池 000926 的 001280.SZ），PIT 闸门按区间判定会
+    把该票永久拦在门外，且无任何报错——属于静默失效。
+
+    生效日口径：优先取 ``stock_pool_snapshots`` 里该票**最早出现**的快照日
+    （快照成员是权威证据，比「同步当天」更接近真实入池日）；没有快照证据时
+    取 ``day``（同步日）。同时避开既有已关闭区间，避免与历史区间重叠。
+
+    生产路径已内建同一口径（见 ``sync_memberships``）；本函数用于存量数据
+    一次性修复（数据阶段）与巡检，不参与同步主链路。
+    """
+    day = _norm_day(day) or _today()
+    q = db.query(StockPool)
+    if pool_ids is not None:
+        q = q.filter(StockPool.id.in_(list(pool_ids)))
+    details: dict = {}
+    added = 0
+    for pool in q.all():
+        current = {
+            r[0] for r in db.query(StockPoolStock.stock_code)
+            .filter(StockPoolStock.pool_id == pool.id).all()
+        }
+        if not current:
+            continue
+        open_codes = {
+            r[0] for r in db.query(StockPoolMembership.stock_code)
+            .filter(StockPoolMembership.pool_id == pool.id,
+                    StockPoolMembership.effective_to.is_(None)).all()
+        }
+        missing = sorted(current - open_codes)
+        if not missing:
+            continue
+        for code in missing:
+            db.add(StockPoolMembership(
+                pool_id=pool.id, stock_code=code,
+                effective_from=_membership_start_day(db, pool.id, code, day),
+                effective_to=None, source=source,
+                note="当前成分缺区间，按快照成员补齐"))
+            added += 1
+        details[pool.id] = len(missing)
+    db.flush()
+    return {"pools": len(details), "added": added, "details": details}
+
+
+def membership_consistency_issues(db: Session, pool_ids=None) -> list:
+    """只读一致性检查：当前成分有票、但没有任何开放区间的池（返回明细）。
+
+    与 ``backfill_open_memberships`` 同判据，但**不写库**，供启动期告警与巡检。
+    """
+    q = db.query(StockPool)
+    if pool_ids is not None:
+        q = q.filter(StockPool.id.in_(list(pool_ids)))
+    issues = []
+    for pool in q.all():
+        current = {
+            r[0] for r in db.query(StockPoolStock.stock_code)
+            .filter(StockPoolStock.pool_id == pool.id).all()
+        }
+        if not current:
+            continue
+        open_codes = {
+            r[0] for r in db.query(StockPoolMembership.stock_code)
+            .filter(StockPoolMembership.pool_id == pool.id,
+                    StockPoolMembership.effective_to.is_(None)).all()
+        }
+        missing = sorted(current - open_codes)
+        if missing:
+            issues.append({
+                "pool_id": pool.id, "pool_code": pool.code,
+                "pool_name": pool.name, "current": len(current),
+                "missing_count": len(missing), "samples": missing[:8],
+            })
+    return issues
+
+
+def startup_membership_consistency_check(session_factory=None) -> list:
+    """启动期只读核对：写 WARNING 日志列出「有成分但无开放区间」的池。
+
+    只读、不阻断启动；修复由池同步（``backfill_open_memberships``）或数据
+    阶段重导完成。返回问题明细供测试断言。
+    """
+    factory = session_factory
+    if factory is None:
+        from core.db import SessionLocal
+        factory = SessionLocal
+    with factory() as db:
+        issues = membership_consistency_issues(db)
+    for item in issues:
+        logger.warning(
+            "股票池成分与 PIT 区间不一致：%s(%s) 当前 %d 只成分中 %d 只无开放区间"
+            "（示例 %s）——PIT 闸门会拦住这些票，需同步补齐区间",
+            item["pool_code"], item["pool_id"], item["current"],
+            item["missing_count"], "、".join(item["samples"]))
+    if not issues:
+        logger.info("股票池成分/PIT 区间一致性检查通过")
+    return issues
 
 
 def create_membership(db: Session, pool_id: int, payload: dict) -> dict:

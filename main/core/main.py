@@ -240,6 +240,20 @@ async def lifespan(app: FastAPI):
         except Exception:  # noqa: BLE001 — 核对失败不得阻断启动
             logger.warning("公司行为启动只读核对异常（已忽略，不影响启动）",
                            exc_info=True)
+    # 股票池成分/PIT 区间只读一致性检查（2026-12-22）：池里有票却没有任何
+    # 开放区间时，PIT 闸门会永久拦住该票且无报错（静默失效）。这里只读 +
+    # WARNING，不改库；修复由池同步路径 backfill_open_memberships 或数据阶段重导。
+    if os.environ.get("TQ_POOL_MEMBERSHIP_CHECK_DISABLED") == "1":
+        logger.info("股票池成分/PIT 区间一致性检查已禁用"
+                    "（TQ_POOL_MEMBERSHIP_CHECK_DISABLED=1）")
+    else:
+        try:
+            from core.services.stock_pool_service import (
+                startup_membership_consistency_check)
+            startup_membership_consistency_check()
+        except Exception:  # noqa: BLE001 — 核对失败不得阻断启动
+            logger.warning("股票池成分/PIT 区间一致性检查异常（已忽略，不影响启动）",
+                           exc_info=True)
     # 公司行为自动同步（daemon 线程，交易日 16:30 后 P2 窗内只补缺失票）：
     # 复用覆盖清单做幂等，单票/基础设施失败都按 retry_cooldown_minutes 冷却重试；
     # 被 TQ 闸拒绝只退避不突破。启动只读核对不写库，也不会吞掉当日定时任务
