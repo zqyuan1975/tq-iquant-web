@@ -209,6 +209,34 @@ const caliberOldDims = computed<string[]>(() => {
   return dims
 })
 
+// 策略生效定量口径：从 params_snapshot 冻结值静态估算「实际生效单笔金额 / 逻辑最大只数」，
+// 让 n×sr 与 capital_ratio 错配时用户无需从决策事件倒推。实际运行还受动态净值、
+// 现金/敞口闸、单笔上限与实盘集中度约束，故仅为配置层面口径。
+const strategySizingText = computed<string>(() => {
+  const snap = detail.value?.params_snapshot
+  const rows = snap?.strategies
+  if (!Array.isArray(rows) || !rows.length) return ''
+  const capital = Number(snap?.initial_capital || 0)
+  if (!(capital > 0)) return ''
+  const maxHold = Number(snap?.max_holdings || 0)
+  return rows.map((s: any, i: number) => {
+    const cr = Number(s.capital_ratio ?? 0)
+    const n = Number(s.max_positions ?? 0)
+    const sr = Number(s.single_open_ratio ?? 0)
+    const fund = cr * capital
+    let perOrder = sr * fund
+    if (s.max_order_amount != null && Number(s.max_order_amount) > 0) {
+      perOrder = Math.min(perOrder, Number(s.max_order_amount))
+    }
+    if (s.max_order_pct_equity != null && Number(s.max_order_pct_equity) > 0) {
+      perOrder = Math.min(perOrder, Number(s.max_order_pct_equity) * fund)
+    }
+    const logic = sr > 0 ? Math.floor(cr / sr + 1e-9) : 0
+    const effective = Math.min(n, logic, maxHold > 0 ? maxHold : n)
+    return `策略${i + 1} 单笔≈${fmtMoney(perOrder)} / 逻辑≤${effective}只（${n}仓×${(sr * 100).toFixed(1)}%）`
+  }).join('；')
+})
+
 // 时点股票池标签：开了但没历史区间 = 引擎全程 fail-open，结果等同旧口径；
 // 覆盖起点晚于回测开始日 = 起点到覆盖日之间同样回落当前成分，必须显式提示。
 const pitTimelineText = computed<string>(() => {
@@ -5517,6 +5545,10 @@ watch(theme, () => {
         <span v-else class="caliber-tag caliber-old" data-test="pool-pit-tag"
               title="该记录生成时尚未记录时点股票池口径（PIT 功能之前）">
           时点股票池 未记录
+        </span>
+        <span v-if="strategySizingText" class="caliber-tag caliber-new" data-test="strategy-sizing-tag"
+              title="按 params_snapshot 冻结参数 × 初始资金静态估算；实际下单还受动态净值、现金/敞口闸、单笔上限与实盘集中度约束">
+          生效定量 {{ strategySizingText }}
         </span>
       </p>
       <p class="subtitle caliber-warn" v-if="detail && caliberOldDims.length" data-test="caliber-mix-warn"

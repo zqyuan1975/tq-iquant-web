@@ -70,13 +70,15 @@ class StrategyItem(BaseModel):
     master_strategy_id: int | None = None  # 0=本批第N个；正整数=已存在 id；None=无
     stock_pool_id: int | None = None  # None=继承组合级
     slave_exit_mode: str = "independent"  # independent|follow_master（仅 slave 有意义）
-    capital_ratio: float = 0.6
-    max_positions: int = 5
-    single_open_ratio: float = 0.1
+    # 默认值与前端新建弹窗对齐（2026-12-22）：1.0/20/0.05 自洽（20×5%=100%），
+    # add_position_threshold=-1 表示任何价都加（与页面一致）。
+    capital_ratio: float = 1.0
+    max_positions: int = 20
+    single_open_ratio: float = 0.05
     stop_loss_ratio: float = 0.05
     take_profit_ratio: float = 0.15
     trailing_stop_ratio: float = 0.03
-    add_position_threshold: float = 0.05
+    add_position_threshold: float = -1
     max_add_count: int = 2
     add_position_ratio: float = 0.1
     reduce_position_ratio: float = 0.3
@@ -176,7 +178,7 @@ class PortfolioCreate(BaseModel):
     initial_capital: float = 2000000
     max_drawdown: float = 0.2
     daily_loss_limit: float = 0.05
-    max_holdings: int = 10
+    max_holdings: int = 20  # 与子策略默认 max_positions=20 对齐
     min_commission: float = 5
     buy_commission_rate: float = 0.00025
     sell_commission_rate: float = 0.00025
@@ -332,6 +334,75 @@ def _validate_strategy_numerics(req, label: str = "") -> str | None:
             f"{sorted(VALID_REVERSAL_DISPOSITIONS)}，收到 {_rd}"
         )
     return None
+
+
+def _strategy_config_warnings(
+    req, *, portfolio_max_holdings: int | None = None,
+    sibling_ratios: list[float] | None = None, label: str = "",
+) -> list[str]:
+    """跨字段错配提示：只告警不拦截，写入层原样落库、运行期才夹取。
+
+    覆盖：n×sr 与 capital_ratio 不一致、sr=0 永不开仓、组合 max_holdings 先截断、
+    Σcapital_ratio>1 导致下单/报表/资金池三口径分裂。
+    """
+    cap = float(req.capital_ratio)
+    n = int(req.max_positions)
+    sr = float(req.single_open_ratio)
+    msgs: list[str] = []
+    if sr <= 0:
+        msgs.append(f"{label}单仓占比为 0%，该策略将永不开仓且无任何运行时告警")
+    else:
+        projected = n * sr
+        if abs(projected - cap) >= 1e-6:
+            if projected > cap:
+                msgs.append(
+                    f"{label}仓数×单仓占比 = {n}×{sr:.2%} = {projected:.2%} > 资金占比 "
+                    f"{cap:.2%}；运行期按单仓占比定量，现金/敞口耗尽后约 {cap / sr:.1f} 只，"
+                    f"实际到不了 {n} 只")
+            else:
+                msgs.append(
+                    f"{label}仓数×单仓占比 = {n}×{sr:.2%} = {projected:.2%} < 资金占比 "
+                    f"{cap:.2%}；满配仍有 {cap - projected:.2%} 资金闲置，"
+                    f"运行期不会自动放大到资金占比")
+    if portfolio_max_holdings and portfolio_max_holdings < n:
+        msgs.append(
+            f"{label}组合最大持仓数 {portfolio_max_holdings} < 策略最大持仓数 {n}，"
+            f"组合层闸门会先截断到 {portfolio_max_holdings} 只")
+    if sibling_ratios:
+        total = cap + sum(sibling_ratios)
+        if total > 1 + 1e-6:
+            msgs.append(
+                f"{label}组合内子策略资金占比合计 {total:.2%} > 100%；"
+                f"下单定量用原始占比，策略报表与资金池额度按合计归一，三口径可能不一致")
+    return msgs
+
+
+def _strategy_context_warnings(db: Session, pid: int, req, exclude_sid: int | None = None) -> list[str]:
+    """单策略端点：带上所属组合 max_holdings 与同组合其它策略资金占比一起核对。"""
+    ps = db.query(PortfolioStrategy).filter(PortfolioStrategy.id == pid).first()
+    q = db.query(Strategy).filter(Strategy.portfolio_id == pid)
+    if exclude_sid is not None:
+        q = q.filter(Strategy.id != exclude_sid)
+    siblings = [float(s.capital_ratio) for s in q.all()]
+    return _strategy_config_warnings(
+        req,
+        portfolio_max_holdings=int(ps.max_holdings) if ps is not None else None,
+        sibling_ratios=siblings,
+    )
+
+
+def _portfolio_config_warnings(req) -> list[str]:
+    """组合批量端点：核对 Σcapital_ratio 与每条子策略的 n×sr / 组合 max_holdings。"""
+    msgs: list[str] = []
+    total = sum(float(s.capital_ratio) for s in (req.strategies or []))
+    if total > 1 + 1e-6:
+        msgs.append(
+            f"组合内子策略资金占比合计 {total:.2%} > 100%；"
+            f"下单定量用原始占比，策略报表与资金池额度按合计归一，三口径可能不一致")
+    for idx, s in enumerate(req.strategies or []):
+        msgs.extend(_strategy_config_warnings(
+            s, portfolio_max_holdings=req.max_holdings, label=f"子策略[{idx}] "))
+    return msgs
 
 
 def _validate_execution_config(req, label: str = "") -> str | None:
@@ -622,7 +693,7 @@ def create_portfolio(req: PortfolioCreate, db: Session = Depends(get_db)):
     err_msg = _validate_portfolio(req, db)
     if err_msg:
         return err(400, err_msg)
-    return ok(_svc_create_portfolio(db, req))
+    return ok(_svc_create_portfolio(db, req), warnings=_portfolio_config_warnings(req))
 
 
 @router.put("/{pid}")
@@ -642,7 +713,7 @@ def update_portfolio(pid: int, req: PortfolioCreate, db: Session = Depends(get_d
     data = _svc_update_portfolio(db, pid, req)
     if data is None:
         return err(404, "组合策略不存在")
-    return ok(data)
+    return ok(data, warnings=_portfolio_config_warnings(req))
 
 
 @router.delete("/{pid}")
@@ -669,13 +740,15 @@ class StrategyCreate(BaseModel):
     master_strategy_id: int | None = None  # 已存在的同组合 master id
     stock_pool_id: int | None = None  # None=继承组合级
     slave_exit_mode: str = "independent"  # independent|follow_master（仅 slave 有意义）
-    capital_ratio: float = 0.6
-    max_positions: int = 5
-    single_open_ratio: float = 0.1
+    # 默认值与前端新建弹窗对齐（2026-12-22）：1.0/20/0.05 自洽（20×5%=100%），
+    # add_position_threshold=-1 表示任何价都加（与页面一致）。
+    capital_ratio: float = 1.0
+    max_positions: int = 20
+    single_open_ratio: float = 0.05
     stop_loss_ratio: float = 0.05
     take_profit_ratio: float = 0.15
     trailing_stop_ratio: float = 0.03
-    add_position_threshold: float = 0.05
+    add_position_threshold: float = -1
     max_add_count: int = 2
     add_position_ratio: float = 0.1
     reduce_position_ratio: float = 0.3
@@ -842,7 +915,8 @@ def create_strategy(pid: int, req: StrategyCreate, db: Session = Depends(get_db)
     err_msg = _validate_strategy(req, db, pid)
     if err_msg:
         return err(400, err_msg)
-    return ok(_svc_create_strategy(db, pid, req))
+    warnings = _strategy_context_warnings(db, pid, req)
+    return ok(_svc_create_strategy(db, pid, req), warnings=warnings)
 
 
 @router.put("/{pid}/strategies/{sid}")
@@ -851,10 +925,11 @@ def update_strategy(pid: int, sid: int, req: StrategyCreate, db: Session = Depen
     err_msg = _validate_strategy(req, db, pid, sid)
     if err_msg:
         return err(400, err_msg)
+    warnings = _strategy_context_warnings(db, pid, req, exclude_sid=sid)
     data = _svc_update_strategy(db, pid, sid, req)
     if data is None:
         return err(404, "子策略不存在")
-    return ok(data)
+    return ok(data, warnings=warnings)
 
 
 @router.delete("/{pid}/strategies/{sid}")

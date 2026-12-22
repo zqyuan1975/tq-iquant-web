@@ -127,6 +127,7 @@ def _seed_live_link(db, seam=False):
         portfolio_id=ps.id, name="s", formula_id=1, period="1d",
         role="independent", capital_ratio=Decimal("1.0"),
         max_positions=5, single_open_ratio=Decimal("1.0"),
+        add_position_threshold=Decimal("0.05"),
     ))
     sess = LiveSession(name="sess", mode="live", engine="tdx", status="running")
     db.add(sess)

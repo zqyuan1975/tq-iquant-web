@@ -79,7 +79,7 @@ def _seed(db):
         period="1d", role="master",
         capital_ratio=Decimal("0.6"), max_positions=5,
         stop_loss_ratio=Decimal("0.05"), take_profit_ratio=Decimal("0.2"),
-        trailing_stop_ratio=Decimal("0"),
+        trailing_stop_ratio=Decimal("0"), add_position_threshold=Decimal("0.05"),
     )
     db.add(strat)
     db.commit()

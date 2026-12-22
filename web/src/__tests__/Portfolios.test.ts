@@ -14,13 +14,14 @@ vi.mock('../api', () => ({
   createStrategy: vi.fn(),
   updateStrategy: vi.fn(),
   deleteStrategy: vi.fn(),
+  takeLastApiWarnings: vi.fn(() => []),
 }))
 
 import Portfolios from '../views/Portfolios.vue'
 import {
   getPortfolios, getPortfolioDetail, createPortfolio, updatePortfolio, deletePortfolio,
   getStockPools, getFormulas,
-  getStrategies, createStrategy, updateStrategy, deleteStrategy,
+  getStrategies, createStrategy, updateStrategy, deleteStrategy, takeLastApiWarnings,
 } from '../api'
 
 const mockPortfolios = [
@@ -66,6 +67,7 @@ beforeEach(() => {
   ;(getStockPools as any).mockResolvedValue(mockPools)
   ;(getFormulas as any).mockResolvedValue(mockFormulas)
   ;(getStrategies as any).mockResolvedValue(mockStrategies)
+  ;(takeLastApiWarnings as any).mockReturnValue([])
 })
 
 // 组合级多股票池选择器：点触发器 → 点目标选项（第一项即主池 stock_pool_id）
@@ -514,6 +516,26 @@ describe('Portfolios.vue — 子策略（树状子行 + 弹窗）', () => {
     expect(args[1].capital_ratio).toBeCloseTo(1.0)  // 转回小数
     expect(args[1].max_positions).toBe(20)          // 数量不转
     expect(args[1].single_open_ratio).toBeCloseTo(0.05)
+  })
+
+  it('保存成功但后端返回跨字段错配 warning → alert 展示，不回滚保存', async () => {
+    ;(createStrategy as any).mockResolvedValue({ id: 20 })
+    ;(takeLastApiWarnings as any).mockReturnValue(['单仓占比为 0%，该策略将永不开仓'])
+    const alertMock = vi.fn()
+    vi.stubGlobal('alert', alertMock)
+    const w = mount(Portfolios)
+    await flushPromises()
+    await expandFirst(w)
+    const newSubBtn = w.findAll('button').find(b => b.text().includes('新建子策略'))!
+    await newSubBtn.trigger('click')
+    await w.find('input[data-field="name"]').setValue('WARN_S')
+    await w.find('select[data-field="formula_id"]').setValue('1')
+    await w.find('.modal-actions button.btn-primary').trigger('click')
+    await flushPromises()
+    expect(createStrategy).toHaveBeenCalledTimes(1)
+    expect(alertMock).toHaveBeenCalled()
+    expect(alertMock.mock.calls[0][0]).toContain('参数错配')
+    expect(alertMock.mock.calls[0][0]).toContain('永不开仓')
   })
 
   it('单仓占比动态计算：改最大持仓/资金占比自动均分，提示显示匹配与建议值', async () => {

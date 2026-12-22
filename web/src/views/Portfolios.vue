@@ -3,7 +3,7 @@ import { ref, onMounted, watch, computed } from 'vue'
 import {
   getPortfolios, getPortfolioDetail, createPortfolio, updatePortfolio, deletePortfolio,
   getStockPools, getFormulas,
-  getStrategies, createStrategy, updateStrategy, deleteStrategy,
+  getStrategies, createStrategy, updateStrategy, deleteStrategy, takeLastApiWarnings,
   type PortfolioRequest, type StrategyRequest, type StrategyDetail,
   type PortfolioItem, type StockPoolItem, type FormulaItem, type PoolSelectOption,
 } from '../api'
@@ -837,6 +837,14 @@ function errMsg(e: any): string {
   return e?.message || '请求失败'
 }
 
+// 后端跨字段错配提示（不拦截、只告警）：保存成功后展示，避免用户以为参数已按预期生效
+function showConfigWarnings() {
+  const list = (typeof takeLastApiWarnings === 'function' ? takeLastApiWarnings() : []) || []
+  if (list.length) {
+    alert(`已保存，但存在参数错配（运行期才生效，不拦截）：\n- ${list.join('\n- ')}`)
+  }
+}
+
 async function submitPortfolio() {
   const payload = buildPortfolioPayload()
   // 单票上限/现金下限非法值走行内提示；其它门控仍走 alert。任一不通过都不发请求
@@ -855,6 +863,7 @@ async function submitPortfolio() {
     return  // 弹窗保持打开，供用户修正
   }
   showPortfolioForm.value = false
+  showConfigWarnings()
   loadPortfolios()
 }
 
@@ -953,6 +962,7 @@ async function submitStrategy() {
     return  // 弹窗保持打开，供用户修正
   }
   showStrategyForm.value = false
+  showConfigWarnings()
   try {
     strategyCache.value[pid] = await getStrategies(pid)
   } catch (e) {

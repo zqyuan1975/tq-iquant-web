@@ -40,7 +40,7 @@ class PortfolioStrategy(Base):
     # initial = initial_capital × daily_loss_limit，阈值恒定（旧行为——净值涨大后
     # 一天 0.2% 的波动就会锁死整日不开仓，属口径缺陷，故默认已改为 equity）。
     daily_loss_basis = Column(String(10), default="equity", server_default="equity", nullable=False)
-    max_holdings = Column(Integer, default=10, server_default="10", nullable=False)
+    max_holdings = Column(Integer, default=20, server_default="20", nullable=False)  # 与子策略默认 max_positions=20 对齐
     # 资金基准对齐（2026-11-16）：单票集中度上限（占比，0~1）。
     # NULL 或 0 = 不设限（与接线前逐字一致）。**仅实盘接线**：
     # live_service.build_engine 注入 Portfolio → LiveEngine._apply_allocation_caps

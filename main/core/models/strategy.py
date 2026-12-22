@@ -31,13 +31,14 @@ class Strategy(Base):
     #   independent = slave 自身信号/风控触发卖出，不联动 master
     #   follow_master = master 卖出某股时 slave 强制同步卖出该股（若 slave 持有）
     slave_exit_mode = Column(String(15), nullable=False, default="independent", server_default="independent")
-    capital_ratio = Column(Numeric(5, 4), default=0.6000, server_default="0.6000", nullable=False)
-    max_positions = Column(Integer, default=5, server_default="5", nullable=False)
-    single_open_ratio = Column(Numeric(5, 4), default=0.1000, server_default="0.1000", nullable=False)
+    # 默认值与前端新建弹窗对齐（2026-12-22）：1.0/20/0.05 自洽，加仓阈值 -1=任何价都加。
+    capital_ratio = Column(Numeric(5, 4), default=1.0000, server_default="1.0000", nullable=False)
+    max_positions = Column(Integer, default=20, server_default="20", nullable=False)
+    single_open_ratio = Column(Numeric(5, 4), default=0.0500, server_default="0.0500", nullable=False)
     stop_loss_ratio = Column(Numeric(5, 4), default=0.0500, server_default="0.0500", nullable=False)
     take_profit_ratio = Column(Numeric(5, 4), default=0.1500, server_default="0.1500", nullable=False)
     trailing_stop_ratio = Column(Numeric(5, 4), default=0.0300, server_default="0.0300", nullable=False)
-    add_position_threshold = Column(Numeric(5, 4), default=0.0500, server_default="0.0500", nullable=False)
+    add_position_threshold = Column(Numeric(5, 4), default=-1.0000, server_default="-1.0000", nullable=False)
     max_add_count = Column(Integer, default=2, server_default="2", nullable=False)
     add_position_ratio = Column(Numeric(5, 4), default=0.1000, server_default="0.1000", nullable=False)
     reduce_position_ratio = Column(Numeric(5, 4), default=0.3000, server_default="0.3000", nullable=False)

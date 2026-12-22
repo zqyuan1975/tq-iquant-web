@@ -129,10 +129,10 @@ def test_assemble_max_holdings_and_trading_session_wiring(db):
     （历史死配置首次接线，回测/实盘共用生效）。"""
     ps, strategies = _build(db, ["000001.SZ", "600000.SH"], ["000001.SZ"])
     db.refresh(ps)
-    assert ps.max_holdings == 10  # ORM/server 默认
+    assert ps.max_holdings == 20  # ORM/server 默认（与子策略默认 max_positions=20 对齐）
     assert ps.trading_session == "full"
     port = assemble_portfolio(ps, strategies, db)
-    assert port.max_holdings == 10
+    assert port.max_holdings == 20
     assert port.trading_session == "full"
 
     ps.max_holdings = 3

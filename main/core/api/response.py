@@ -9,9 +9,15 @@ SSE 端点（live.py stream）与有意保留真实 HTTP 状态码的端点（ba
 """
 
 
-def ok(data=None, message: str = "ok") -> dict:
-    """成功响应：code=0。data 省略时为 None（明确空值，非缺键 undefined）。"""
-    return {"code": 0, "message": message, "data": data}
+def ok(data=None, message: str = "ok", warnings: list[str] | None = None) -> dict:
+    """成功响应：code=0。data 省略时为 None（明确空值，非缺键 undefined）。
+
+    warnings 仅在非空时附加（跨字段错配等不拦截的提示），前三键始终齐全。
+    """
+    payload = {"code": 0, "message": message, "data": data}
+    if warnings:
+        payload["warnings"] = warnings
+    return payload
 
 
 def err(code: int, message: str, data=None) -> dict:

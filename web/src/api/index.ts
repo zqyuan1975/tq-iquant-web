@@ -7,12 +7,25 @@ export const api = axios.create({ baseURL: '/api' })
 // axios 当成功 resolve → 调用方误处理（静默 bug）。此处统一拦下，reject 一个带
 // response.data 的错误（让 errMsg 能读 message）。HTTP 错误（404/409/500）由
 // axios 自动 reject，不动。
+// 写操作的跨字段错配提示（不拦截、仅告警）：由拦截器暂存，提交后经
+// takeLastApiWarnings() 取出展示；保持各 CRUD 函数返回 data 的既有签名不变。
+let lastApiWarnings: string[] = []
+export function takeLastApiWarnings(): string[] {
+  const w = lastApiWarnings
+  lastApiWarnings = []
+  return w
+}
+
 api.interceptors.response.use((response) => {
   const body = response.data as ApiResponse<unknown>
   if (body && typeof body.code === 'number' && body.code !== 0) {
     const err: Error & { response?: unknown } = new Error(body.message || '请求失败')
     err.response = response
     return Promise.reject(err)
+  }
+  if (body && Array.isArray(body.warnings) && body.warnings.length
+      && (response.config.method === 'post' || response.config.method === 'put')) {
+    lastApiWarnings = body.warnings
   }
   return response
 })
@@ -21,6 +34,7 @@ export interface ApiResponse<T> {
   code: number
   message?: string
   data: T
+  warnings?: string[]
 }
 
 // ---------------------------------------------------------------------------
