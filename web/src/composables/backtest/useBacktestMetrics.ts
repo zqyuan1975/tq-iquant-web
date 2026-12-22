@@ -223,8 +223,12 @@ function actionLabel(a: string): string { return ACTION_LABEL[a] || a || '—' }
 
 // 出货闸门 FIFO 配对：每条触发 → 其后最近一笔同标的卖出的已实现盈亏。
 // 口径与离线报告第八章 / 4.3 已实现净利一致：佣金/印花税/过户费按股分摊到买卖两端。
-const EXIT_GATES = new Set(['stop_loss', 'take_profit', 'trailing_stop'])
-const EXIT_GATE_LABEL: Record<string, string> = { stop_loss: '止损', take_profit: '止盈', trailing_stop: '移动止损' }
+// 含 hybrid/signal 模式的时间止损：与真实 SELL(signal_name='time_stop') 同口径，
+// 否则「time_stop」下钻明细的成交时间/价/盈亏列会全部留空。
+const EXIT_GATES = new Set(['stop_loss', 'take_profit', 'trailing_stop', 'time_stop'])
+const EXIT_GATE_LABEL: Record<string, string> = {
+  stop_loss: '止损', take_profit: '止盈', trailing_stop: '移动止损', time_stop: '时间止损',
+}
 // 触发 → 成交的匹配上限（交易日）：风控 T 日收盘触发、T+1 开盘成交；按交易日计数
 // 才不会被春节/国庆长假误判成「未成交」（自然日 7 天口径已废弃）。
 const FILL_MATCH_TRADE_DAYS = 5

@@ -1,0 +1,406 @@
+# -*- coding: utf-8 -*-
+"""指数增强核心-卫星组合的纯计算内核（ETF 核心 + hybrid 卫星）。
+
+口径与约束：
+- **无前视**：T 日收盘计算目标权重与偏离，T+1 日开盘按 ETF 开盘价执行调仓；
+  首日开盘按目标权重建核心仓。
+- **卫星腿独立真实回测**：卫星净值来自既有 BacktestEngine（含 TQ 公式、PIT、
+  hybrid 退出、真实撮合与风控）。再平衡时在组合层按转出/转入金额等比缩放卫星
+  账户（卫星持仓比例不变、资金同比变化），不伪造卫星单笔成交。
+- **核心腿真实成本**：ETF 100 份整手、佣金 + 滑点、无印花税；后复权价格含分红
+  再投，与全收益指数口径一致。
+- **年化**：自然日 / 365.25（与平台 Evaluator 一致）；TE/IR 用交易日 252 年化。
+"""
+from __future__ import annotations
+
+import math
+from datetime import date
+from typing import Optional
+
+from core.engine.risk_manager import EXIT_MODES
+
+REBALANCE_MODES = ("threshold", "daily", "weekly", "buy_hold")
+LOT_SIZE = 100
+TRADING_DAYS_PER_YEAR = 252
+DAYS_PER_YEAR = 365.25
+VERSION = "idx_enh_v1"
+
+
+def normalize_config(data: dict) -> tuple[dict, Optional[tuple[int, str]]]:
+    """组合配置字段归一与白名单校验 → (完整取值 dict, (400, message) | None)。
+
+    返回含默认值的完整字段集，供新建配置直接落库；缺字段不报错、非法值 400。
+    """
+    patch: dict = {
+        "etf_code": "512500.SH",
+        "benchmark_index": "000905.SH",
+        "total_return_index": "H00905.CSI",
+        "core_weight": 0.8,
+        "rebalance_mode": "threshold",
+        "rebalance_threshold": 0.02,
+        "satellite_exit_mode": "hybrid",
+        "satellite_time_stop_bars": 20,
+        "etf_commission_rate": 0.00025,
+        "etf_slippage": 0.0002,
+        "enabled": True,
+    }
+    for key in ("name", "etf_code", "benchmark_index", "total_return_index"):
+        if key in data:
+            v = data.get(key)
+            patch[key] = str(v).strip() if v is not None else (None if key == "total_return_index" else "")
+    if "portfolio_strategy_id" in data:
+        try:
+            patch["portfolio_strategy_id"] = int(data["portfolio_strategy_id"])
+        except (TypeError, ValueError):
+            return None, (400, "portfolio_strategy_id 须为正整数")
+        if patch["portfolio_strategy_id"] <= 0:
+            return None, (400, "portfolio_strategy_id 须为正整数")
+
+    def _num(key: str, lo: float, hi: float) -> bool:
+        if key not in data:
+            return True
+        try:
+            v = float(data[key])
+        except (TypeError, ValueError):
+            patch[key] = None
+            return False
+        if not (lo <= v <= hi):
+            return False
+        patch[key] = v
+        return True
+
+    for key, lo, hi in (
+        ("core_weight", 0.0, 1.0),
+        ("rebalance_threshold", 0.0, 1.0),
+        ("etf_commission_rate", 0.0, 0.01),
+        ("etf_slippage", 0.0, 0.05),
+    ):
+        if not _num(key, lo, hi):
+            return None, (400, "%s 超出合法范围 [%s, %s]" % (key, lo, hi))
+    if "rebalance_mode" in data:
+        mode = str(data.get("rebalance_mode") or "threshold").strip().lower()
+        if mode not in REBALANCE_MODES:
+            return None, (400, "rebalance_mode 仅支持 %s" % " / ".join(REBALANCE_MODES))
+        patch["rebalance_mode"] = mode
+    if "satellite_exit_mode" in data:
+        mode = str(data.get("satellite_exit_mode") or "hybrid").strip().lower()
+        if mode not in EXIT_MODES:
+            return None, (400, "satellite_exit_mode 仅支持 %s" % " / ".join(EXIT_MODES))
+        patch["satellite_exit_mode"] = mode
+    if "satellite_time_stop_bars" in data:
+        raw = data.get("satellite_time_stop_bars")
+        if raw is None or str(raw).strip() == "":
+            patch["satellite_time_stop_bars"] = None
+        else:
+            try:
+                bars = int(raw)
+            except (TypeError, ValueError):
+                return None, (400, "satellite_time_stop_bars 须为正整数")
+            if bars <= 0:
+                return None, (400, "satellite_time_stop_bars 须为正整数")
+            patch["satellite_time_stop_bars"] = bars
+    if "enabled" in data:
+        patch["enabled"] = bool(data.get("enabled"))
+    return patch, None
+
+
+def _std(values: list[float]) -> Optional[float]:
+    n = len(values)
+    if n < 2:
+        return None
+    mean = sum(values) / n
+    return math.sqrt(sum((x - mean) ** 2 for x in values) / (n - 1))
+
+
+def _max_drawdown(values: list[float]) -> float:
+    peak = -1e30
+    mdd = 0.0
+    for v in values:
+        peak = max(peak, v)
+        if peak > 0:
+            mdd = min(mdd, v / peak - 1.0)
+    return mdd
+
+
+def _bench_metrics(active: list[float], ann_active: float) -> dict:
+    sd = _std(active)
+    return {
+        "active_annual": round(ann_active, 6),
+        "te_annual": round(sd * math.sqrt(TRADING_DAYS_PER_YEAR), 6) if sd is not None else None,
+        "ir_annual": round((sum(active) / len(active)) / sd * math.sqrt(TRADING_DAYS_PER_YEAR), 6)
+        if sd else None,
+        "max_active_drawdown": round(_max_drawdown(
+            [1.0] + [x for x in _cumprod(active)]), 6),
+    }
+
+
+def _cumprod(values: list[float]) -> list[float]:
+    out, cur = [], 1.0
+    for v in values:
+        cur *= (1.0 + v)
+        out.append(cur)
+    return out
+
+
+def derive_relative_metrics(rows: list[dict], initial_capital: Optional[float] = None) -> dict:
+    """从日序列现算相对收益指标（指数增强标准口径），新算与老 run 回看共用同一公式。
+
+    initial_capital 为 None 时以首日总值为基期（与前端老 run 兜底口径一致）。
+    """
+    if len(rows) < 2:
+        return {}
+    base = float(initial_capital) if initial_capital is not None else float(rows[0]["total_value"])
+    daily_ret: list[float] = []
+    bench_ret: list[float] = []
+    prev_total, prev_bench = base, None
+    for r in rows:
+        cur_total, b = float(r["total_value"]), float(r["benchmark_close"])
+        daily_ret.append(cur_total / prev_total - 1.0)
+        bench_ret.append(0.0 if prev_bench is None else b / prev_bench - 1.0)
+        prev_total, prev_bench = cur_total, b
+    port_daily, bench_daily = daily_ret[1:], bench_ret[1:]
+    active = [a - b for a, b in zip(port_daily, bench_daily)]
+    sd_port, sd_bench, sd_active = _std(port_daily), _std(bench_daily), _std(active)
+    te_annual = sd_active * math.sqrt(TRADING_DAYS_PER_YEAR) if sd_active is not None else None
+    ir_annual = ((sum(active) / len(active)) / sd_active * math.sqrt(TRADING_DAYS_PER_YEAR)
+                 if sd_active else None)
+    mean_abs_active = sum(abs(a) for a in active) / len(active)
+    active_win_rate = sum(1 for a in active if a > 0) / len(active)
+    beta = None
+    if sd_port and sd_bench and len(port_daily) > 1:
+        mp = sum(port_daily) / len(port_daily)
+        mb = sum(bench_daily) / len(bench_daily)
+        cov = sum((p - mp) * (b - mb) for p, b in zip(port_daily, bench_daily)) / (len(port_daily) - 1)
+        var_b = sum((b - mb) ** 2 for b in bench_daily) / (len(bench_daily) - 1)
+        beta = cov / var_b if var_b > 0 else None
+
+    # 分年度相对收益：首年含建仓日，其余年度以前一交易日收盘为基期
+    by_year: dict[str, list[int]] = {}
+    for i, r in enumerate(rows):
+        by_year.setdefault(str(r["date"])[:4], []).append(i)
+    yearly = []
+    for yr, idxs in sorted(by_year.items()):
+        first_i, last_i = idxs[0], idxs[-1]
+        base_total = base if first_i == 0 else float(rows[first_i - 1]["total_value"])
+        base_bench = (float(rows[first_i]["benchmark_close"]) if first_i == 0
+                      else float(rows[first_i - 1]["benchmark_close"]))
+        r_port = [daily_ret[i] for i in range(max(1, first_i), last_i + 1)]
+        r_bench = [bench_ret[i] for i in range(max(1, first_i), last_i + 1)]
+        r_act = [p - b for p, b in zip(r_port, r_bench)]
+        y_total = float(rows[last_i]["total_value"]) / base_total - 1.0
+        y_bench = float(rows[last_i]["benchmark_close"]) / base_bench - 1.0
+        sd_y = _std(r_act)
+        yearly.append({
+            "year": yr,
+            "bars": len(idxs),
+            "total_return": round(y_total, 6),
+            "benchmark_return": round(y_bench, 6),
+            "active_return": round(y_total - y_bench, 6),
+            "te_annual": round(sd_y * math.sqrt(TRADING_DAYS_PER_YEAR), 6) if sd_y is not None else None,
+            "ir_annual": (round((sum(r_act) / len(r_act)) / sd_y * math.sqrt(TRADING_DAYS_PER_YEAR), 6)
+                          if sd_y else None),
+            "max_active_drawdown": round(_max_drawdown([1.0] + _cumprod(r_act)), 6) if r_act else None,
+            "active_win_rate": round(sum(1 for a in r_act if a > 0) / len(r_act), 6) if r_act else None,
+        })
+
+    total_return = float(rows[-1]["total_value"]) / base - 1.0
+    bench_return = float(rows[-1]["benchmark_close"]) / float(rows[0]["benchmark_close"]) - 1.0
+    return {
+        "active_cumulative": round(total_return - bench_return, 6),
+        "active_win_rate": round(active_win_rate, 6),
+        "mean_abs_active_daily": round(mean_abs_active, 6),
+        "vol_annual": round(sd_port * math.sqrt(TRADING_DAYS_PER_YEAR), 6) if sd_port is not None else None,
+        "benchmark_vol_annual": round(sd_bench * math.sqrt(TRADING_DAYS_PER_YEAR), 6) if sd_bench is not None else None,
+        "beta": round(beta, 6) if beta is not None else None,
+        "te_annual": round(te_annual, 6) if te_annual is not None else None,
+        "ir_annual": round(ir_annual, 6) if ir_annual is not None else None,
+        "max_active_drawdown": round(_max_drawdown([1.0] + _cumprod(active)), 6),
+        "benchmark_max_drawdown": round(_max_drawdown([1.0] + _cumprod(bench_daily)), 6),
+        "yearly": yearly,
+    }
+
+
+def compose_core_satellite(
+    dates: list[date],
+    satellite_equity: dict[date, float],
+    etf_open: dict[date, float],
+    etf_close: dict[date, float],
+    benchmark_close: dict[date, float],
+    initial_capital: float,
+    core_weight: float = 0.8,
+    rebalance_mode: str = "threshold",
+    rebalance_threshold: float = 0.02,
+    etf_commission_rate: float = 0.00025,
+    etf_slippage: float = 0.0002,
+    total_return_close: Optional[dict[date, float]] = None,
+    satellite_turnover: float = 0.0,
+) -> tuple[list[dict], dict]:
+    """合成 ETF 核心 + 卫星日净值，并计算指增指标。
+
+    所有价格 dict 按 date 索引；dates 为三者（ETF 开盘/收盘、卫星净值）与基准的
+    共同交易日交集，已升序。缺失日直接跳过，不前向填充（避免伪横盘失真）。
+    """
+    if core_weight < 0 or core_weight > 1:
+        raise ValueError("core_weight 须在 [0, 1]")
+    if rebalance_mode not in REBALANCE_MODES:
+        raise ValueError("rebalance_mode 非法")
+    valid = [
+        d for d in dates
+        if d in satellite_equity and d in etf_open and d in etf_close
+        and etf_open[d] > 0 and etf_close[d] > 0
+        and d in benchmark_close and benchmark_close[d] > 0
+    ]
+    if len(valid) < 2 or initial_capital <= 0:
+        return [], {"version": VERSION, "error": "交易日不足或初始资金非法"}
+
+    sat_first = float(satellite_equity[valid[0]])
+    if sat_first <= 0:
+        return [], {"version": VERSION, "error": "卫星首日净值为非正数"}
+    sat_init = initial_capital * (1.0 - core_weight)
+    sat_base = {
+        d: sat_init * (float(satellite_equity[d]) / sat_first)
+        for d in valid
+    }
+
+    # 首日开盘建核心仓（100 份整手）
+    core_target = initial_capital * core_weight
+    first_px = float(etf_open[valid[0]]) * (1.0 + etf_slippage)
+    core_shares = float((math.floor(core_target / (first_px * LOT_SIZE))) * LOT_SIZE)
+    first_cost = core_shares * first_px
+    first_fee = first_cost * etf_commission_rate
+    # 注意：核心现金只含分配给核心的 core_target，剩余 (1-core_weight) 归卫星账户，
+    # 避免与 sat_base 重复计入同一笔初始资金。
+    core_cash = core_target - first_cost - first_fee
+    sat_scale = 1.0
+    pending_delta = 0.0  # >0 = 次日开盘买核心（从卫星转入），<0 = 卖核心
+
+    rows: list[dict] = []
+    trade_days = 1 if core_shares > 0 else 0
+    trade_amount_sum = first_cost
+    for idx, d in enumerate(valid):
+        # 首日建仓在开盘价成交，记入首日行以保证换手与成交归因完整
+        trade_shares = core_shares if idx == 0 else 0.0
+        trade_amount = first_cost if idx == 0 else 0.0
+        fee = first_fee if idx == 0 else 0.0
+        sat_before = sat_base[d] * sat_scale
+        if idx > 0 and abs(pending_delta) > 1e-9:
+            opx = float(etf_open[d])
+            if pending_delta > 0 and sat_before > 0:
+                buy_px = opx * (1.0 + etf_slippage)
+                max_buy = min(pending_delta, sat_before / (1.0 + etf_commission_rate))
+                lots = math.floor(max_buy / (buy_px * LOT_SIZE))
+                trade_shares = lots * LOT_SIZE
+                if trade_shares > 0:
+                    trade_amount = trade_shares * buy_px
+                    fee = trade_amount * etf_commission_rate
+                    core_cash -= trade_amount + fee
+                    sat_scale *= max(0.0, (sat_before - trade_amount - fee) / sat_before)
+            elif pending_delta < 0 and core_shares > 0:
+                sell_px = opx * (1.0 - etf_slippage)
+                max_sell = min(-pending_delta / sell_px, core_shares)
+                lots = math.floor(max_sell / LOT_SIZE)
+                trade_shares = -lots * LOT_SIZE
+                if trade_shares < 0:
+                    trade_amount = -trade_shares * sell_px
+                    fee = trade_amount * etf_commission_rate
+                    core_cash += trade_amount - fee
+                    sat_scale *= max(0.0, (sat_before + trade_amount - fee) / sat_before)
+            core_shares += trade_shares
+            if trade_shares != 0:
+                trade_days += 1
+                trade_amount_sum += abs(trade_amount)
+
+        core_mv = core_shares * float(etf_close[d])
+        core_value = core_mv + core_cash
+        sat_value = sat_base[d] * sat_scale
+        total = core_value + sat_value
+        core_w = core_value / total if total > 0 else 0.0
+
+        rows.append({
+            "date": d.isoformat(),
+            "core_value": round(core_value, 4),
+            "satellite_value": round(sat_value, 4),
+            "total_value": round(total, 4),
+            "core_weight_actual": round(core_w, 6),
+            "benchmark_close": round(float(benchmark_close[d]), 6),
+            "etf_close": round(float(etf_close[d]), 6),
+            "trade_shares": trade_shares,
+            "trade_amount": round(trade_amount, 4),
+            "fee": round(fee, 4),
+        })
+
+        # 收盘决定次日开盘调仓额（无前视）
+        pending_delta = 0.0
+        if rebalance_mode == "daily":
+            pending_delta = core_weight * total - core_value
+        elif rebalance_mode == "threshold":
+            if abs(core_w - core_weight) >= rebalance_threshold:
+                pending_delta = core_weight * total - core_value
+        elif rebalance_mode == "weekly":
+            is_last = idx == len(valid) - 1 or valid[idx + 1].isocalendar()[1] != d.isocalendar()[1] or valid[idx + 1].year != d.year
+            if is_last:
+                pending_delta = core_weight * total - core_value
+
+    years = (valid[-1] - valid[0]).days / DAYS_PER_YEAR
+    years = max(years, 1.0 / DAYS_PER_YEAR)
+    total_return = rows[-1]["total_value"] / initial_capital - 1.0
+    ann_return = (rows[-1]["total_value"] / initial_capital) ** (1.0 / years) - 1.0
+    bench_return = rows[-1]["benchmark_close"] / rows[0]["benchmark_close"] - 1.0
+    ann_bench = (rows[-1]["benchmark_close"] / rows[0]["benchmark_close"]) ** (1.0 / years) - 1.0
+    # 相对收益风险维度统一由 derive_relative_metrics 现算（与老 run 回看同源）
+    relative = derive_relative_metrics(rows, initial_capital=initial_capital)
+    avg_total = sum(r["total_value"] for r in rows) / len(rows)
+    core_turnover = trade_amount_sum / avg_total / years if avg_total > 0 else 0.0
+    weights = [r["core_weight_actual"] for r in rows]
+
+    metrics = {
+        "version": VERSION,
+        "initial_capital": initial_capital,
+        "start_date": valid[0].isoformat(),
+        "end_date": valid[-1].isoformat(),
+        "bars": len(rows),
+        "years": round(years, 4),
+        "total_return": round(total_return, 6),
+        "annual_return": round(ann_return, 6),
+        "benchmark_return": round(bench_return, 6),
+        "benchmark_annual_return": round(ann_bench, 6),
+        "active_annual": round(ann_return - ann_bench, 6),
+        **relative,
+        "max_drawdown": round(_max_drawdown([initial_capital] + [r["total_value"] for r in rows]), 6),
+        "ann_turnover": round(core_turnover + float(satellite_turnover or 0.0), 6),
+        "core_turnover_annual": round(core_turnover, 6),
+        "satellite_turnover_annual": round(float(satellite_turnover or 0.0), 6),
+        "core_weight_mean": round(sum(weights) / len(weights), 6),
+        "core_weight_max_dev": round(max(abs(w - core_weight) for w in weights), 6),
+        "core_weight_last": round(weights[-1], 6),
+        "core_trade_days": trade_days,
+        "total_closed_days": len(rows),
+        "rebalance_mode": rebalance_mode,
+        "target_core_weight": core_weight,
+    }
+    # 全收益指数对照（停更日之后的数据由调用方截断后传入）
+    if total_return_close:
+        tr_days = [d for d in valid if d in total_return_close and total_return_close[d] > 0]
+        if len(tr_days) >= 2:
+            tr_years = max((tr_days[-1] - tr_days[0]).days / DAYS_PER_YEAR, 1.0 / DAYS_PER_YEAR)
+            tr_ann = (total_return_close[tr_days[-1]] / total_return_close[tr_days[0]]) ** (
+                1.0 / tr_years) - 1.0
+            tr_active = []
+            port_daily = [rows[i]["total_value"] / rows[i - 1]["total_value"] - 1.0
+                          for i in range(1, len(rows))]
+            for a in port_daily:
+                i = valid[1 + len(tr_active)]
+                if i in total_return_close:
+                    prev_i = valid[len(tr_active)]
+                    if prev_i in total_return_close and total_return_close[prev_i] > 0:
+                        tr_active.append(a - (total_return_close[i] / total_return_close[prev_i] - 1.0))
+                    else:
+                        break
+                else:
+                    break
+            metrics["total_return_benchmark"] = dict(
+                _bench_metrics(tr_active, ann_return - tr_ann),
+                bars=len(tr_days),
+                valid_until=tr_days[-1].isoformat(),
+            )
+    return rows, metrics

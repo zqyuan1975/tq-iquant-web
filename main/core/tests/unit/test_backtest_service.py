@@ -5144,3 +5144,33 @@ def test_exit_reason_stats_includes_time_stop_and_formula_close():
     stats = svc.build_exit_reason_stats(trades)
     names = {r["reason"] for r in stats["reasons"]}
     assert "time_stop" in names and "动量2号" in names
+
+
+def test_exit_reason_stats_merged_fields_and_fifo_split():
+    """合并表单口径：一笔 SELL 跨两批买入 → 成交笔数 1、FIFO 平仓批次 2；
+    触发次数来自决策闸门事件，占比与合计同源。"""
+    d0 = datetime(2026, 3, 2)
+    d1 = datetime(2026, 3, 6)
+    d2 = datetime(2026, 3, 10)
+    trades = [
+        _exit_trade(1, "000003.SZ", "BUY", "动量1号", 10, 400, d0),
+        _exit_trade(1, "000003.SZ", "BUY", "动量1号", 11, 600, d1),
+        _exit_trade(1, "000003.SZ", "SELL", "trailing_stop", 12, 1000, d2),
+    ]
+    decisions = [
+        SimpleNamespace(gate="trailing_stop"),
+        SimpleNamespace(gate="trailing_stop"),
+        SimpleNamespace(gate="stop_loss"),
+    ]
+    stats = svc.build_exit_reason_stats(trades, decisions)
+    r = stats["reasons"][0]
+    assert r["reason"] == "trailing_stop"
+    assert r["trigger_events"] == 2
+    assert r["sell_fills"] == 1
+    assert r["closed_lots"] == 2
+    assert r["share_of_realized_pnl"] == 1.0
+    assert stats["total_trigger_events"] == 3
+    assert stats["total_sell_fills"] == 1
+    assert stats["total_closed_lots"] == 2
+    assert stats["total_realized_pnl"] == round(r["realized_pnl"], 2)
+    assert stats["total_avg_holding_days"] == r["avg_holding_days"]

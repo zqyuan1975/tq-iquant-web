@@ -1,0 +1,211 @@
+# -*- coding: utf-8 -*-
+"""指数增强编排服务单测（mock 行情与卫星回测，验证链路与落库）。"""
+from __future__ import annotations
+
+import json
+from datetime import date, timedelta
+
+import pandas as pd
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from core.models import BacktestRecord, Base, PortfolioStrategy
+from core.services import index_enhancement as svc
+
+
+def _db():
+    db = sessionmaker(bind=create_engine("sqlite:///:memory:"))()
+    Base.metadata.create_all(db.get_bind())
+    ps = PortfolioStrategy(
+        name="卫星组合", stock_pool_id=1, initial_capital=10_000_000,
+        benchmark_index="000905.SH",
+    )
+    db.add(ps)
+    db.commit()
+    db.refresh(ps)
+    return db, ps
+
+
+def _dates(n=8, start=date(2026, 1, 5)):
+    out, d = [], start
+    while len(out) < n:
+        if d.weekday() < 5:
+            out.append(d)
+        d += timedelta(days=1)
+    return out
+
+
+def test_config_crud_and_validation():
+    db, ps = _db()
+    data, err = svc.create_config(db, {
+        "name": "500指增", "portfolio_strategy_id": ps.id,
+        "core_weight": 1.5,
+    })
+    assert err is not None
+    data, err = svc.create_config(db, {
+        "name": "500指增", "portfolio_strategy_id": ps.id,
+        "core_weight": 0.75, "satellite_time_stop_bars": 15,
+    })
+    assert err is None
+    assert data["core_weight"] == pytest.approx(0.75)
+    assert data["satellite_exit_mode"] == "hybrid"
+    assert len(svc.list_configs(db)) == 1
+
+    updated, err = svc.update_config(db, data["id"], {"rebalance_mode": "daily"})
+    assert err is None and updated["rebalance_mode"] == "daily"
+    done, msg = svc.delete_config(db, data["id"])
+    assert done and msg is None
+    assert svc.list_configs(db) == []
+
+
+def test_truncate_stale_total_return_index():
+    series = {date(2026, 1, 5): 1000.0, date(2026, 1, 6): 1001.0,
+              date(2026, 1, 7): 1001.0, date(2026, 1, 8): 1001.0}
+    out = svc._truncate_stale_index(series)
+    assert list(out.keys()) == [date(2026, 1, 5), date(2026, 1, 6)]
+
+
+def test_run_pipeline_wires_hybrid_satellite_and_stores_metrics(monkeypatch):
+    db, ps = _db()
+    cfg, err = svc.create_config(db, {
+        "name": "500指增", "portfolio_strategy_id": ps.id,
+        "core_weight": 0.8, "satellite_exit_mode": "hybrid",
+        "satellite_time_stop_bars": 20,
+    })
+    assert err is None
+    rec = BacktestRecord(
+        portfolio_strategy_id=ps.id, name="卫星", start_date=date(2026, 1, 5),
+        end_date=date(2026, 1, 14), status="completed",
+    )
+    db.add(rec)
+    db.commit()
+    db.refresh(rec)
+
+    captured = {}
+
+    def fake_run(db_arg, ps_arg, req):
+        captured["req"] = req
+        return {"record_id": rec.id, "trades_count": 0, "snapshots_count": 0}
+
+    ds = _dates(8)
+    def fake_detail(db_arg, record_id):
+        return {
+            "snapshots": [{"snap_date": d.isoformat(), "total_value": 2_000_000.0 * (1 + 0.001 * i)}
+                          for i, d in enumerate(ds)],
+            "trades": [],
+        }
+
+    def fake_fetch(codes, start, end):
+        opens = {c: {d: 10.0 + 0.01 * i for i, d in enumerate(ds)} for c in codes}
+        closes = {c: {d: 10.0 + 0.02 * i for i, d in enumerate(ds)} for c in codes}
+        closes["000905.SH"] = {d: 1000.0 + i for i, d in enumerate(ds)}
+        closes["H00905.CSI"] = {d: 1000.0 + i for i, d in enumerate(ds[:6])}
+        return opens, closes
+
+    monkeypatch.setattr(svc, "run_backtest", fake_run)
+    monkeypatch.setattr(svc, "get_record_detail", fake_detail)
+    monkeypatch.setattr(svc, "_fetch_market", fake_fetch)
+
+    result = svc.run_index_enhancement(db, cfg["id"], ds[0], ds[-1])
+    assert result["status"] == "completed"
+    assert result["satellite_record_id"] == rec.id
+    assert captured["req"].exit_mode == "hybrid"
+    assert captured["req"].time_stop_bars == 20
+    assert captured["req"].pool_pit_enabled is True
+    assert result["config_snapshot"]["core_weight"] == pytest.approx(0.8)
+    m = result["metrics"]
+    assert m["bars"] == 8
+    assert m["te_annual"] is not None
+    assert m["total_return_benchmark"]["bars"] == 6
+    assert len(result["daily_series"]) == 8
+    # 再次读取应一致（落库可复现）
+    reloaded = svc.get_run(db, result["id"])
+    assert reloaded["metrics"]["total_return"] == pytest.approx(m["total_return"])
+    # 有历史运行的配置不可删除（外键 RESTRICT + 研究资产保护）
+    done, msg = svc.delete_config(db, cfg["id"])
+    assert not done and "运行记录" in msg
+
+
+def test_run_failure_persists_error(monkeypatch):
+    db, ps = _db()
+    cfg, _ = svc.create_config(db, {"name": "x", "portfolio_strategy_id": ps.id})
+    monkeypatch.setattr(svc, "run_backtest", lambda *a, **kw: {"status": "failed", "error": "行情不可用"})
+    res = svc.run_index_enhancement(db, cfg["id"], date(2026, 1, 5), date(2026, 1, 14))
+    assert res["status"] == "failed"
+    assert "行情不可用" in res["error_message"]
+
+
+def test_legacy_run_backfills_relative_metrics_and_api_prefix():
+    """老 run 缺相对收益字段时按日序列补齐；路由遵循全站 /api 前缀规范。"""
+    from core.api.index_enhancement import router
+    from core.models import IndexEnhancementRun
+
+    assert router.prefix == "/api/index-enhancement"
+    db, ps = _db()
+    cfg, _ = svc.create_config(db, {"name": "legacy", "portfolio_strategy_id": ps.id})
+    ds = _dates(6)
+    # 首日总值 980 万 < 初始资金 1000 万（模拟首日建仓费用/滑点），
+    # 用于验证累计超额以 initial_capital 而非首日总值为基期
+    rows = [
+        {"date": d.isoformat(), "total_value": 9_800_000.0 + 140_000.0 * i,
+         "benchmark_close": 1000.0 * (1 + 0.008 * i), "core_weight_actual": 0.8}
+        for i, d in enumerate(ds)
+    ]
+    run = IndexEnhancementRun(
+        config_id=cfg["id"], status="completed", config_snapshot="{}",
+        start_date=ds[0], end_date=ds[-1],
+        metrics_json=json.dumps({
+            "version": "idx_enh_v1", "bars": 6, "te_annual": 0.05,
+            "initial_capital": 10_000_000.0, "total_return": 0.05,
+            "benchmark_return": 0.04,
+        }),
+        daily_series_json=json.dumps(rows),
+    )
+    db.add(run)
+    db.commit()
+    db.refresh(run)
+    out = svc.get_run(db, run.id)
+    m = out["metrics"]
+    assert m["te_annual"] == 0.05  # 已有字段不被覆盖
+    assert m["active_win_rate"] == pytest.approx(1.0)
+    assert m["active_cumulative"] == pytest.approx(
+        m["total_return"] - m["benchmark_return"], abs=1e-6)
+    assert m["beta"] is not None
+    assert len(m["yearly"]) == 1
+
+
+def test_satellite_record_exposes_link_to_index_enhancement_run():
+    """指增编排的卫星腿记录在回测列表/详情中暴露关联 run ID，供跳相对收益视图。"""
+    from core.models import IndexEnhancementRun
+    from core.services import backtest_service as bt
+
+    db, ps = _db()
+    cfg, _ = svc.create_config(db, {"name": "link", "portfolio_strategy_id": ps.id})
+    rec = BacktestRecord(
+        portfolio_strategy_id=ps.id, name="卫星腿", start_date=date(2026, 1, 5),
+        end_date=date(2026, 1, 14), status="completed",
+    )
+    db.add(rec)
+    db.commit()
+    db.refresh(rec)
+    run = IndexEnhancementRun(
+        config_id=cfg["id"], status="completed", config_snapshot="{}",
+        satellite_record_id=rec.id, start_date=date(2026, 1, 5), end_date=date(2026, 1, 14),
+        metrics_json="{}", daily_series_json="[]",
+    )
+    db.add(run)
+    db.commit()
+    db.refresh(run)
+    listed = {r["id"]: r for r in bt.list_records(db)}
+    assert listed[rec.id]["index_enhancement_run_id"] == run.id
+    detail = bt.get_record_detail(db, rec.id)
+    assert detail["index_enhancement_run_id"] == run.id
+    # 普通回测记录不被误关联
+    other = BacktestRecord(
+        portfolio_strategy_id=ps.id, name="普通", start_date=date(2026, 1, 5),
+        end_date=date(2026, 1, 14), status="completed",
+    )
+    db.add(other)
+    db.commit()
+    assert {r["id"]: r for r in bt.list_records(db)}[other.id]["index_enhancement_run_id"] is None

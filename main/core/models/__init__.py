@@ -67,6 +67,7 @@ from .capital_pairing import (
     CapitalPairingHealthDaily,
 )
 from .cash_outlet import CashOutlet, CashOutletOp
+from .index_enhancement import IndexEnhancementConfig, IndexEnhancementRun
 from .investment_board import (
     BoardIndustry,
     BoardRun,
@@ -156,6 +157,8 @@ __all__ = [
     "CapitalPairingHealthDaily",
     "CashOutlet",
     "CashOutletOp",
+    "IndexEnhancementConfig",
+    "IndexEnhancementRun",
     "BoardIndustry",
     "BoardRun",
     "BoardIndustrySnapshot",

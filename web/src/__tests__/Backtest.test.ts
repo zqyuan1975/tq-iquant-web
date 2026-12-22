@@ -4248,19 +4248,24 @@ describe('回测退出模式 exit_mode', () => {
   })
 })
 
-// === 退出原因统计（后端 exit_reason_stats 的前端对齐） ===
-describe('回测详情 — 退出原因正交统计', () => {
-  it('后端返回 exit_reason_stats 时渲染 FIFO 平仓原因表', async () => {
+// === 退出原因统计（合并原三方向汇总 + FIFO 平仓原因表的全部字段） ===
+describe('回测详情 — 合并退出原因统计', () => {
+  it('后端返回 exit_reason_stats 时渲染含全部字段的单一表单与合计行', async () => {
     const w = await mountDetail({
       ...mockDetail,
       exit_reason_stats: {
         version: 'exit_reason_v1',
+        total_trigger_events: 3,
+        total_sell_fills: 10,
         total_closed_lots: 12,
+        total_avg_return: 0.015,
+        total_avg_holding_days: 10.25,
+        total_realized_pnl: 105123.98,
         reasons: [
-          { reason: 'trailing_stop', closed_lots: 10, avg_return: 0.026425, avg_holding_days: 11.35, realized_pnl: 100763.10 },
-          { reason: 'stop_loss', closed_lots: 2, avg_return: -0.070753, avg_holding_days: 4.6, realized_pnl: -14839.12 },
-          { reason: 'time_stop', closed_lots: 1, avg_return: 0.012, avg_holding_days: 20, realized_pnl: 1200 },
-          { reason: '动量2号', closed_lots: 1, avg_return: 0.05, avg_holding_days: 8, realized_pnl: 5000 },
+          { reason: 'trailing_stop', trigger_events: 2, sell_fills: 8, closed_lots: 10, avg_return: 0.026425, avg_holding_days: 11.35, realized_pnl: 100763.10, share_of_realized_pnl: 0.95852 },
+          { reason: 'stop_loss', trigger_events: 1, sell_fills: 1, closed_lots: 1, avg_return: -0.070753, avg_holding_days: 4.6, realized_pnl: -14839.12, share_of_realized_pnl: -0.14115 },
+          { reason: 'time_stop', trigger_events: 0, sell_fills: 1, closed_lots: 1, avg_return: 0.012, avg_holding_days: 20, realized_pnl: 1200, share_of_realized_pnl: 0.01141 },
+          { reason: '动量2号', trigger_events: 0, sell_fills: 1, closed_lots: 1, avg_return: 0.05, avg_holding_days: 8, realized_pnl: 5000, share_of_realized_pnl: 0.04756 },
         ],
       },
     })
@@ -4268,17 +4273,108 @@ describe('回测详情 — 退出原因正交统计', () => {
     expect(table.exists()).toBe(true)
     expect(w.text()).toContain('退出原因统计')
     expect(w.text()).toContain('共 12 笔平仓')
+    expect(table.findAll('thead th').map((th) => th.text().trim())).toEqual([
+      '退出原因', '触发次数', '归因成交笔数', 'FIFO 平仓批次',
+      '已实现净利', '占已实现净利', '平均净收益', '平均持仓（自然日）',
+    ])
     expect(table.findAll('tbody tr').length).toBe(4)
+    expect(table.findAll('tfoot tr').length).toBe(1)
     expect(table.text()).toContain('移动止损')
     expect(table.text()).toContain('时间止损')
     expect(table.text()).toContain('动量2号')
     expect(table.text()).toContain('11.35 天')
+    expect(table.text()).toContain('+100,763.10')
+    expect(table.text()).toContain('95.85%')
+    expect(table.text()).toContain('合计 = 已实现净利')
+    expect(table.text()).toContain('+105,123.98')
+    expect(w.text()).not.toContain('三方向汇总')
     w.unmount()
   })
 
   it('老详情无 exit_reason_stats 时不渲染该区块且不报错', async () => {
     const w = await mountDetail({ ...mockDetail })
     expect(w.find('[data-test="exit-reason-stats"]').exists()).toBe(false)
+    w.unmount()
+  })
+})
+
+// === 报告头退出模式口径 + time_stop 下钻成交匹配 ===
+describe('回测详情 — 退出模式说明与时间止损下钻', () => {
+  it('signal 模式在报告头标注固定持有交易日与模式说明', async () => {
+    const w = await mountDetail({ ...mockDetail, exit_mode: 'signal', time_stop_bars: 5 })
+    const tag = w.find('[data-test="exit-mode-tag"]')
+    expect(tag.exists()).toBe(true)
+    expect(tag.text()).toContain('退出模式 signal')
+    expect(tag.text()).toContain('5 交易日')
+    expect(tag.attributes('title')).toContain('最大持仓')
+    w.unmount()
+  })
+
+  it('老记录缺省 live，hybrid 标注三段风控 + 时间止损', async () => {
+    const w1 = await mountDetail({ ...mockDetail })
+    expect(w1.find('[data-test="exit-mode-tag"]').text()).toContain('退出模式 live')
+    expect(w1.find('[data-test="exit-mode-tag"]').text()).toContain('与实盘一致')
+    w1.unmount()
+    const w2 = await mountDetail({ ...mockDetail, exit_mode: 'hybrid', time_stop_bars: 20 })
+    expect(w2.find('[data-test="exit-mode-tag"]').text()).toContain('退出模式 hybrid')
+    expect(w2.find('[data-test="exit-mode-tag"]').text()).toContain('20 交易日')
+    w2.unmount()
+  })
+
+  it('time_stop 闸门下钻显示成交时间/价格/净盈亏而非全为空', async () => {
+    const w = await mountDetail({
+      ...mockDetail,
+      exit_mode: 'signal',
+      time_stop_bars: 5,
+      decision_summary: [{
+        gate: 'time_stop', layer: 'strategy_risk', action: 'trigger',
+        param_name: 'time_stop_bars', param_value: 5, count: 1, stock_count: 1,
+        first_bar_time: '2026-07-02T14:30:00', last_bar_time: '2026-07-02T14:30:00',
+        requested_qty_sum: 100, final_qty_sum: 100,
+      }],
+      decisions: [{
+        id: 91, gate: 'time_stop', layer: 'strategy_risk', action: 'trigger',
+        param_name: 'time_stop_bars', bar_time: '2026-07-02T14:30:00',
+        strategy_id: 1, stock_code: '000001.SZ',
+        param_value: 5, actual_value: 5, requested_qty: 100, final_qty: 100,
+        message: '时间止损：持有 5 个交易日 ≥ 5',
+      }],
+      trades: [
+        {
+          id: 1, strategy_id: 1, stock_code: '000001.SZ', trade_type: 'BUY',
+          signal_name: '动量1号', bar_time: '2026-06-25T09:30:00', price: 10,
+          quantity: 100, commission: 0, stamp_duty: 0, transfer_fee: 0,
+        },
+        {
+          id: 2, strategy_id: 1, stock_code: '000001.SZ', trade_type: 'SELL',
+          signal_name: 'time_stop', bar_time: '2026-07-03T09:30:00', price: 11,
+          quantity: 100, commission: 0, stamp_duty: 0, transfer_fee: 0,
+        },
+      ],
+    })
+    expect(w.findAll('tr.decision-row').length).toBe(1)
+    await w.find('tr.decision-row').trigger('click')
+    await flushPromises()
+    const cells = w.findAll('.drill-box table.trade-table tbody tr')[0].findAll('td')
+    expect(cells[5].text().trim()).toBe('2026-07-03 09:30')
+    expect(cells[6].text().trim()).toBe('11.000')
+    expect(cells[7].text()).toContain('+100.00')
+    w.unmount()
+  })
+})
+
+describe('指增卫星腿 → 相对收益视图跳转', () => {
+  it('详情带 index_enhancement_run_id 时报告头展示指增相对收益入口', async () => {
+    const w = await mountDetail({ ...mockDetail, index_enhancement_run_id: 1 })
+    const link = w.find('[data-test="detail-jump-index-enhancement"]')
+    expect(link.exists()).toBe(true)
+    expect(link.text()).toContain('指增相对收益')
+    w.unmount()
+  })
+
+  it('普通回测详情不展示指增入口', async () => {
+    const w = await mountDetail({ ...mockDetail })
+    expect(w.find('[data-test="detail-jump-index-enhancement"]').exists()).toBe(false)
     w.unmount()
   })
 })

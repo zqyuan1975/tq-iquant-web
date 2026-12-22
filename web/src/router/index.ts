@@ -13,6 +13,7 @@ const router = createRouter({
     { path: '/backtest', name: 'backtest', component: () => import('../views/Backtest.vue') },
     { path: '/backtest/analysis', name: 'backtest-analysis', component: () => import('../views/BacktestAnalysis.vue') },
     { path: '/incremental', name: 'incremental', component: () => import('../views/IncrementalBacktest.vue') },
+    { path: '/index-enhancement', name: 'index-enhancement', component: () => import('../views/IndexEnhancement.vue') },
     { path: '/live', name: 'live', component: () => import('../views/LiveSessions.vue') },
     { path: '/health', name: 'health', component: () => import('../views/HealthOverview.vue') },
     { path: '/cash-outlets', name: 'cash-outlets', component: () => import('../views/CashOutlets.vue') },

@@ -30,6 +30,7 @@ from core.api.data_observability import router as data_observability_router
 from core.api.live_position_scope import router as live_position_scope_router
 from core.api.chan import router as chan_router
 from core.api.chan_timetable import router as chan_timetable_router
+from core.api.index_enhancement import router as index_enhancement_router
 from core.tq.gate import TdxTaskBlocked
 from core.logging_config import setup_logging
 from core.services.backtest_service import (
@@ -447,6 +448,7 @@ app.include_router(data_observability_router)
 app.include_router(live_position_scope_router)
 app.include_router(chan_router)
 app.include_router(chan_timetable_router)
+app.include_router(index_enhancement_router)
 
 
 @app.exception_handler(TdxTaskBlocked)

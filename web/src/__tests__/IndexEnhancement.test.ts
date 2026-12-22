@@ -1,0 +1,186 @@
+import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { mount, flushPromises } from '@vue/test-utils'
+
+const mocks = vi.hoisted(() => ({
+  getIndexEnhanceConfigs: vi.fn(),
+  createIndexEnhanceConfig: vi.fn(),
+  updateIndexEnhanceConfig: vi.fn(),
+  deleteIndexEnhanceConfig: vi.fn(),
+  getIndexEnhanceRuns: vi.fn(),
+  getIndexEnhanceRun: vi.fn(),
+  runIndexEnhance: vi.fn(),
+  getPortfolios: vi.fn(),
+}))
+
+vi.mock('../api', () => mocks)
+
+const routeState = vi.hoisted(() => ({ query: {} as Record<string, string> }))
+vi.mock('vue-router', () => ({ useRoute: () => routeState }))
+
+import IndexEnhancement from '../views/IndexEnhancement.vue'
+
+const cfg = {
+  id: 1, name: '中证500指增', portfolio_strategy_id: 1,
+  etf_code: '512500.SH', benchmark_index: '000905.SH',
+  total_return_index: 'H00905.CSI', core_weight: 0.8,
+  rebalance_mode: 'threshold', rebalance_threshold: 0.02,
+  satellite_exit_mode: 'hybrid', satellite_time_stop_bars: 20,
+  etf_commission_rate: 0.00025, etf_slippage: 0.0002, enabled: true,
+}
+const metrics = {
+  version: 'idx_enh_v1', total_return: 0.05, annual_return: 0.104584,
+  benchmark_return: 0.08, benchmark_annual_return: 0.140696,
+  active_annual: -0.036112, active_cumulative: -0.03,
+  active_win_rate: 0.48, mean_abs_active_daily: 0.0035,
+  vol_annual: 0.16, benchmark_vol_annual: 0.19, beta: 0.94,
+  te_annual: 0.05699, ir_annual: 0.176423, max_active_drawdown: -0.021905,
+  max_drawdown: -0.08, benchmark_max_drawdown: -0.12,
+  ann_turnover: 16.63, core_turnover_annual: 2.1, satellite_turnover_annual: 14.53,
+  core_weight_mean: 0.789, core_weight_max_dev: 0.03, target_core_weight: 0.8,
+  core_trade_days: 3, bars: 117, years: 0.49,
+  benchmark_index: '000905.SH', satellite_record_id: 11,
+  yearly: [{
+    year: '2025', bars: 117, total_return: 0.05, benchmark_return: 0.08,
+    active_return: -0.03, te_annual: 0.05699, ir_annual: 0.176423,
+    max_active_drawdown: -0.021905, active_win_rate: 0.48,
+  }],
+  total_return_benchmark: { active_annual: -0.05978, te_annual: 0.056845, ir_annual: -0.207288, max_active_drawdown: -0.025, valid_until: '2025-06-30' },
+}
+const run = {
+  id: 1, config_id: 1, config_snapshot: cfg, satellite_record_id: 11,
+  start_date: '2025-01-02', end_date: '2025-06-30', status: 'completed',
+  error_message: null, metrics,
+  daily_series: [
+    { date: '2025-01-02', core_value: 9600000, satellite_value: 2400000, total_value: 12000000, core_weight_actual: 0.8, benchmark_close: 1000, etf_close: 3.5, trade_shares: 2190000, trade_amount: 7670000, fee: 1917 },
+    { date: '2025-01-03', core_value: 9620000, satellite_value: 2410000, total_value: 12030000, core_weight_actual: 0.7997, benchmark_close: 1002, etf_close: 3.51, trade_shares: 0, trade_amount: 0, fee: 0 },
+  ],
+}
+
+beforeEach(() => {
+  vi.clearAllMocks()
+  routeState.query = {}
+  mocks.getIndexEnhanceConfigs.mockResolvedValue([cfg])
+  mocks.getPortfolios.mockResolvedValue([{ id: 1, name: '卫星组合' }])
+  mocks.getIndexEnhanceRuns.mockResolvedValue([run])
+  mocks.getIndexEnhanceRun.mockResolvedValue(run)
+  mocks.createIndexEnhanceConfig.mockResolvedValue({ ...cfg, id: 2 })
+  mocks.updateIndexEnhanceConfig.mockResolvedValue(cfg)
+  mocks.deleteIndexEnhanceConfig.mockResolvedValue(null)
+  mocks.runIndexEnhance.mockResolvedValue({ ...run, id: 2, status: 'completed' })
+})
+
+describe('IndexEnhancement — 指增配置与编排', () => {
+  it('加载配置/运行后展示指增指标卡、净值曲线与日序列', async () => {
+    const w = mount(IndexEnhancement)
+    await flushPromises()
+    expect(w.find('[data-test="ie-config-row"]').text()).toContain('512500.SH')
+    expect(w.find('[data-test="ie-runs-table"]').text()).toContain('5.70%')
+    expect(w.find('[data-test="ie-kpis"]').text()).toContain('跟踪误差 TE')
+    expect(w.find('[data-test="ie-kpis"]').text()).toContain('0.176')
+    expect(w.find('svg polyline').exists()).toBe(true)
+    expect(w.text()).toContain('全收益指数 H00905.CSI 对照')
+    w.unmount()
+  })
+
+  it('新建配置默认 hybrid + 20 日并正确提交', async () => {
+    const w = mount(IndexEnhancement)
+    await flushPromises()
+    await w.find('[data-test="ie-config-new"]').trigger('click')
+    await w.find('[data-test="ie-cfg-name"]').setValue('新指增')
+    await w.find('[data-test="ie-cfg-ps"]').setValue('1')
+    await w.find('[data-test="ie-cfg-save"]').trigger('click')
+    await flushPromises()
+    expect(mocks.createIndexEnhanceConfig).toHaveBeenCalledWith(expect.objectContaining({
+      name: '新指增', portfolio_strategy_id: 1,
+      satellite_exit_mode: 'hybrid', satellite_time_stop_bars: 20,
+      core_weight: 0.8,
+    }))
+    w.unmount()
+  })
+
+  it('发起运行传 config_id 与日期区间', async () => {
+    const w = mount(IndexEnhancement)
+    await flushPromises()
+    await w.find('[data-test="ie-start"]').setValue('2025-07-01')
+    await w.find('[data-test="ie-end"]').setValue('2025-12-31')
+    await w.find('[data-test="ie-run"]').trigger('click')
+    await flushPromises()
+    expect(mocks.runIndexEnhance).toHaveBeenCalledWith({
+      config_id: 1, start_date: '2025-07-01', end_date: '2025-12-31',
+    })
+    w.unmount()
+  })
+
+  it('详情展示独立相对收益面板：三张图、分组指标表与分年度表', async () => {
+    const w = mount(IndexEnhancement)
+    await flushPromises()
+    const panel = w.find('[data-test="ie-relative-panel"]')
+    expect(panel.exists()).toBe(true)
+    expect(panel.text()).toContain('风险收益分析 · 相对收益口径')
+    expect(panel.text()).toContain('累计超额')
+    expect(panel.text()).toContain('日均跟踪偏离')
+    expect(panel.text()).toContain('Beta（对基准）')
+    expect(panel.text()).toContain('0.94')
+    expect(w.find('[data-test="ie-nav-chart"] polyline').exists()).toBe(true)
+    expect(w.find('[data-test="ie-excess-chart"] polyline').exists()).toBe(true)
+    expect(w.find('[data-test="ie-excess-dd-chart"] polygon').exists()).toBe(true)
+    expect(w.find('[data-test="ie-metric-table"]').text()).toContain('超额最大回撤')
+    expect(w.find('[data-test="ie-yearly-table"]').text()).toContain('2025')
+    expect(w.find('[data-test="ie-yearly-table"]').text()).toContain('-3.00%')
+    w.unmount()
+  })
+
+  it('超额净值为负时曲线按跌绿着色', async () => {
+    mocks.getIndexEnhanceRuns.mockResolvedValue([{
+      ...run,
+      daily_series: [
+        { ...run.daily_series[0] },
+        { ...run.daily_series[1], total_value: 12010000, benchmark_close: 1010 },
+      ],
+    }])
+    mocks.getIndexEnhanceRun.mockResolvedValue({
+      ...run,
+      daily_series: [
+        { ...run.daily_series[0] },
+        { ...run.daily_series[1], total_value: 12010000, benchmark_close: 1010 },
+      ],
+    })
+    const w = mount(IndexEnhancement)
+    await flushPromises()
+    expect(w.find('[data-test="ie-excess-chart"] polyline').attributes('stroke')).toBe('var(--green)')
+    w.unmount()
+  })
+
+  it('老运行记录缺相对指标字段时从日序列现算兜底', async () => {
+    const newKeys = ['active_cumulative', 'active_win_rate', 'mean_abs_active_daily',
+      'vol_annual', 'benchmark_vol_annual', 'beta', 'benchmark_max_drawdown',
+      'benchmark_return', 'yearly']
+    const oldMetrics = Object.fromEntries(Object.entries(metrics).filter(([k]) => !newKeys.includes(k)))
+    mocks.getIndexEnhanceRun.mockResolvedValue({
+      ...run, metrics: oldMetrics,
+      daily_series: [
+        { ...run.daily_series[0] },
+        { ...run.daily_series[1], total_value: 12030000, benchmark_close: 1002 },
+        { ...run.daily_series[1], date: '2025-01-06', total_value: 12060000, benchmark_close: 1006 },
+      ],
+    })
+    const w = mount(IndexEnhancement)
+    await flushPromises()
+    const kpis = w.find('[data-test="ie-kpis"]').text()
+    expect(kpis).not.toContain('—')
+    expect(kpis).toContain('Beta（对基准）')
+    w.unmount()
+  })
+
+  it('从回测详情 ?run=2 跳转时精确定位指定运行，而非默认最新运行', async () => {
+    routeState.query = { run: '2' }
+    const run2 = { ...run, id: 2, config_snapshot: { ...cfg, name: '指定运行' } }
+    mocks.getIndexEnhanceRuns.mockResolvedValue([run, run2])
+    mocks.getIndexEnhanceRun.mockImplementation(async (id: number) => id === 2 ? run2 : run)
+    const w = mount(IndexEnhancement)
+    await flushPromises()
+    expect(mocks.getIndexEnhanceRun).toHaveBeenCalledWith(2)
+    expect(w.find('[data-test="ie-detail"]').text()).toContain('指定运行')
+    w.unmount()
+  })
+})

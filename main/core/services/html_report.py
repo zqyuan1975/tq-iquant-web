@@ -2908,6 +2908,20 @@ def _params_snapshot_section(detail: dict) -> str:
     def _txt(v, default: str = "—") -> str:
         return esc(v) if v is not None and v != "" else default
 
+    def _exit_mode_profile(s) -> str:
+        mode = s.get("exit_mode") or "live"
+        bars = s.get("time_stop_bars")
+        desc = {
+            "live": "完整风控（止损/止盈/移动止损，与实盘一致）",
+            "signal": "关全部风控，固定持有 %s 个交易日（测信号 alpha 衰减）",
+            "trailing": "仅移动止损",
+            "hybrid": "三段风控 + 时间止损（%s 个交易日）",
+        }
+        text = desc.get(mode, "未知模式")
+        if mode in ("signal", "hybrid") and bars:
+            text = text % esc(bars)
+        return _txt(mode) + "：" + text
+
     pit = snap.get("pool_timeline") or {}
     rank = snap.get("open_rank") or {}
     exe = snap.get("execution") or {}
@@ -2938,6 +2952,7 @@ def _params_snapshot_section(detail: dict) -> str:
         ["时点股票池", (f"开（{esc(pit.get('interval_count'))} 段成分区间）"
                     if pit.get("enabled") else "关")],
         ["容量模型", _txt(snap.get("capacity_model_version"), "v1")],
+        ["退出模式", _exit_mode_profile(snap)],
         ["流动性口径", _txt(snap.get("liquidity_caliber"), "same_day_bar")],
         ["滑点口径", _txt(snap.get("slippage_caliber"), "same_day_bar")],
     ]

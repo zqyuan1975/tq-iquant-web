@@ -245,6 +245,8 @@ export interface BacktestRecordItem {
   data_quality: DataQuality | null
   // 0021 E5：所属多组合回测批（拼盘成员），单组合为 null
   run_group_id: number | null
+  // 指增编排生成的卫星腿 → 关联指增运行 ID（可一键跳相对收益视图）
+  index_enhancement_run_id?: number | null
   // 口径已过期（派生，不改历史数据）：非 exact 或参数快照缺 price_caliber_version
   caliber_stale?: boolean
   caliber_stale_reason?: string
@@ -900,7 +902,12 @@ export interface BacktestDetailItem {
   open_rank_stale: boolean
   snapshots: BacktestSnapshotItem[]
   trades: BacktestTradeItem[]
-  // 退出原因正交统计（FIFO，与 exit_mode 无关，供四模式横向对比；老记录由后端现算返回）
+  // 指增编排的卫星腿 → 关联指增运行 ID
+  index_enhancement_run_id?: number | null
+  // 回测退出模式（run 级）：老记录缺省 = live（与实盘逐字一致）
+  exit_mode?: LiveExitMode
+  time_stop_bars?: number | null
+  // 退出原因统计（唯一真源 = SELL.signal_name + FIFO 拆批；现算，四模式横向对比）
   exit_reason_stats?: ExitReasonStats | null
   evaluations: BacktestEvaluationItem | null
   strategy_evaluations: BacktestStrategyEvaluationItem[]
@@ -942,15 +949,23 @@ export interface BacktestDetailItem {
 /** 退出原因正交统计（按 SELL signal_name 分组，FIFO 拆批；对齐 backtest_service.build_exit_reason_stats）。 */
 export interface ExitReasonItem {
   reason: string
-  closed_lots: number
+  trigger_events?: number | null     // 对应决策闸门触发次数（非闸门原因为 0）
+  sell_fills?: number                // 归因 SELL 成交笔数
+  closed_lots: number                // FIFO 拆批后的平仓批次
   avg_return: number | null
   avg_holding_days: number
   realized_pnl: number
+  share_of_realized_pnl?: number | null
 }
 
 export interface ExitReasonStats {
   version?: string
+  total_trigger_events?: number | null
+  total_sell_fills?: number
   total_closed_lots: number
+  total_avg_return?: number | null
+  total_avg_holding_days?: number
+  total_realized_pnl?: number
   reasons: ExitReasonItem[]
 }
 
@@ -6917,5 +6932,158 @@ export async function updateMembership(mid: number, req: {
 }
 export async function deleteMembership(mid: number) {
   const res = await api.delete<ApiResponse<null>>(`/stock-pools/memberships/${mid}`)
+  return res.data.data
+}
+
+// ---- 指数增强：ETF 核心 + hybrid 卫星组合配置与回测编排 ----
+export type IndexEnhanceRebalanceMode = 'threshold' | 'daily' | 'weekly' | 'buy_hold'
+
+export interface IndexEnhanceConfig {
+  id: number
+  name: string
+  portfolio_strategy_id: number
+  etf_code: string
+  benchmark_index: string
+  total_return_index: string | null
+  core_weight: number
+  rebalance_mode: IndexEnhanceRebalanceMode
+  rebalance_threshold: number
+  satellite_exit_mode: LiveExitMode
+  satellite_time_stop_bars: number | null
+  etf_commission_rate: number
+  etf_slippage: number
+  enabled: boolean
+  created_at?: string | null
+  updated_at?: string | null
+}
+
+export interface IndexEnhanceConfigInput {
+  name: string
+  portfolio_strategy_id: number
+  etf_code?: string
+  benchmark_index?: string
+  total_return_index?: string | null
+  core_weight?: number
+  rebalance_mode?: IndexEnhanceRebalanceMode
+  rebalance_threshold?: number
+  satellite_exit_mode?: LiveExitMode
+  satellite_time_stop_bars?: number | null
+  etf_commission_rate?: number
+  etf_slippage?: number
+  enabled?: boolean
+}
+
+export interface IndexEnhanceMetrics {
+  version?: string
+  start_date?: string
+  end_date?: string
+  bars?: number
+  years?: number
+  total_return?: number
+  annual_return?: number
+  benchmark_return?: number
+  benchmark_annual_return?: number
+  active_annual?: number
+  active_cumulative?: number
+  active_win_rate?: number | null
+  mean_abs_active_daily?: number | null
+  vol_annual?: number | null
+  benchmark_vol_annual?: number | null
+  beta?: number | null
+  te_annual?: number | null
+  ir_annual?: number | null
+  max_active_drawdown?: number
+  max_drawdown?: number
+  benchmark_max_drawdown?: number | null
+  yearly?: IndexEnhanceYearly[]
+  ann_turnover?: number
+  core_turnover_annual?: number
+  satellite_turnover_annual?: number
+  core_weight_mean?: number
+  core_weight_max_dev?: number
+  core_weight_last?: number
+  core_trade_days?: number
+  total_return_benchmark?: {
+    active_annual?: number | null
+    te_annual?: number | null
+    ir_annual?: number | null
+    max_active_drawdown?: number
+    bars?: number
+    valid_until?: string
+  } | null
+  etf_code?: string
+  benchmark_index?: string
+  satellite_record_id?: number | null
+  caliber?: string
+}
+
+export interface IndexEnhanceYearly {
+  year: string
+  bars: number
+  total_return: number
+  benchmark_return: number
+  active_return: number
+  te_annual: number | null
+  ir_annual: number | null
+  max_active_drawdown: number | null
+  active_win_rate: number | null
+}
+
+export interface IndexEnhanceDailyRow {
+  date: string
+  core_value: number
+  satellite_value: number
+  total_value: number
+  core_weight_actual: number
+  benchmark_close: number
+  etf_close: number
+  trade_shares: number
+  trade_amount: number
+  fee: number
+}
+
+export interface IndexEnhanceRun {
+  id: number
+  config_id: number
+  config_snapshot: IndexEnhanceConfig | null
+  satellite_record_id: number | null
+  start_date: string
+  end_date: string
+  status: string
+  error_message: string | null
+  metrics: IndexEnhanceMetrics | null
+  daily_series?: IndexEnhanceDailyRow[] | null
+  created_at?: string | null
+}
+
+export async function getIndexEnhanceConfigs() {
+  const res = await api.get<ApiResponse<IndexEnhanceConfig[]>>('/index-enhancement/configs')
+  return res.data.data
+}
+export async function createIndexEnhanceConfig(req: IndexEnhanceConfigInput) {
+  const res = await api.post<ApiResponse<IndexEnhanceConfig>>('/index-enhancement/configs', req)
+  return res.data.data
+}
+export async function updateIndexEnhanceConfig(id: number, req: IndexEnhanceConfigInput) {
+  const res = await api.put<ApiResponse<IndexEnhanceConfig>>(`/index-enhancement/configs/${id}`, req)
+  return res.data.data
+}
+export async function deleteIndexEnhanceConfig(id: number) {
+  const res = await api.delete<ApiResponse<null>>(`/index-enhancement/configs/${id}`)
+  return res.data.data
+}
+export async function getIndexEnhanceRuns(configId?: number) {
+  const res = await api.get<ApiResponse<IndexEnhanceRun[]>>('/index-enhancement/runs',
+    { params: configId ? { config_id: configId } : undefined })
+  return res.data.data
+}
+export async function getIndexEnhanceRun(id: number) {
+  const res = await api.get<ApiResponse<IndexEnhanceRun>>(`/index-enhancement/runs/${id}`)
+  return res.data.data
+}
+export async function runIndexEnhance(req: { config_id: number; start_date: string; end_date: string }) {
+  // 编排内部跑一次完整卫星回测，可能持续数分钟；与 /backtest/run-multi 同超时口径
+  const res = await api.post<ApiResponse<IndexEnhanceRun>>('/index-enhancement/runs', req,
+    { timeout: 1800000 })
   return res.data.data
 }

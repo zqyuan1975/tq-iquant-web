@@ -4,6 +4,8 @@ import {
   runReplay, getReplayJob, waitReplayJob, getReplayStatus, getSelectionReplayQuality,
   recomputeSelectionFactorValidation, getSelectionAsOf, getSelectionGpSnapshots,
   recomputeSelectionSchemes, rebuildSelectionIntervals,
+  getIndexEnhanceConfigs, createIndexEnhanceConfig, updateIndexEnhanceConfig,
+  deleteIndexEnhanceConfig, getIndexEnhanceRuns, getIndexEnhanceRun, runIndexEnhance,
   type WalkForwardRequest, type ParamPerturbRequest, type ReplayJob,
 } from '../api'
 
@@ -245,5 +247,37 @@ describe('selection quality / ops api 契约', () => {
     expect(post).toHaveBeenCalledWith('/selection/replay/intervals')
     post.mockRestore()
     get.mockRestore()
+  })
+})
+
+// 指数增强 API：api 实例 baseURL='/api'，各调用路径不得再重复写 '/api' 前缀，
+// 否则 axios 拼出 /api/api/index-enhancement/... 导致「接口不存在」。
+describe('指数增强 api 路径', () => {
+  it('7 个端点均使用不含 /api 前缀的相对路径（与 baseURL 拼接后为 /api/index-enhancement/...）', async () => {
+    expect(api.defaults.baseURL).toBe('/api')
+    const ok = { data: { code: 0, message: 'ok', data: {} } } as any
+    const get = vi.spyOn(api, 'get').mockResolvedValue(ok)
+    const post = vi.spyOn(api, 'post').mockResolvedValue(ok)
+    const put = vi.spyOn(api, 'put').mockResolvedValue(ok)
+    const del = vi.spyOn(api, 'delete').mockResolvedValue(ok)
+    const req: any = { name: 'x', portfolio_strategy_id: 1 }
+
+    await getIndexEnhanceConfigs()
+    await createIndexEnhanceConfig(req)
+    await updateIndexEnhanceConfig(1, req)
+    await deleteIndexEnhanceConfig(1)
+    await getIndexEnhanceRuns(1)
+    await getIndexEnhanceRun(1)
+    await runIndexEnhance({ config_id: 1, start_date: '2025-01-01', end_date: '2025-06-30' })
+
+    const urls = [
+      ...get.mock.calls, ...post.mock.calls, ...put.mock.calls, ...del.mock.calls,
+    ].map((c) => String(c[0]))
+    expect(urls).toHaveLength(7)
+    for (const u of urls) {
+      expect(u.startsWith('/index-enhancement/')).toBe(true)
+      expect(u.startsWith('/api/')).toBe(false)
+    }
+    get.mockRestore(); post.mockRestore(); put.mockRestore(); del.mockRestore()
   })
 })

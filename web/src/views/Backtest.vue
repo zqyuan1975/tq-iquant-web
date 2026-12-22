@@ -177,6 +177,28 @@ const openRankLabel = computed(() => {
   if (m === 'signal_strength') return '信号强度排序'
   return '旧口径（未记录）'
 })
+// 回测退出模式（run 级）：报告头显式展示，跨模式结果不可直接混比。
+// 只影响个股退出风控；最大持仓、单票仓位、资金比例、组合熔断、门控、T+1 等均不变。
+const EXIT_MODE_LABEL: Record<string, string> = {
+  live: 'live · 完整风控（止损/止盈/移动止损，与实盘一致）',
+  signal: 'signal · 关全部风控，固定持有',
+  trailing: 'trailing · 仅移动止损',
+  hybrid: 'hybrid · 三段风控 + 时间止损',
+}
+const EXIT_MODE_TIP: Record<string, string> = {
+  live: '与实盘逐字一致：止损/止盈/移动止损三段个股退出风控全开，无时间止损。',
+  signal: '关闭全部价格风控，仅按固定持有交易日数（时间止损）退出，用于测信号 alpha 衰减；最大持仓、单票仓位、资金比例、组合熔断、门控、T+1 等约束均不变。',
+  trailing: '只保留移动止损一段个股退出风控，不含止损/止盈/时间止损。',
+  hybrid: '止损/止盈/移动止损三段风控 + 固定持有交易日数（时间止损）同时生效。',
+}
+const exitMode = computed(() => detail.value?.exit_mode || 'live')
+const exitModeLabel = computed(() => {
+  const bars = detail.value?.time_stop_bars
+  const base = EXIT_MODE_LABEL[exitMode.value] || `${exitMode.value} · 未知模式`
+  return (exitMode.value === 'signal' || exitMode.value === 'hybrid') && bars
+    ? `${base} ${bars} 交易日` : base
+})
+const exitModeTip = computed(() => EXIT_MODE_TIP[exitMode.value] || '')
 const caliberOldDims = computed<string[]>(() => {
   const d = detail.value
   if (!d) return []
@@ -3121,7 +3143,7 @@ const summaryCards = computed(() => {
 })
 
 // 整体表现 8 渐变卡
-const { overallStats, subtitle, equityDates, portfolioCurve, capitalCaliber, drawdownEpisodes, reconciliation, hasBenchmark, benchmarkCurve, drawdownCurve, strategyCurves, portfolioReturnPct, excessCurve, returnsBuckets, hasReturnsBuckets, dailyBoxRows, monthlyBoxRows, fmtPp, signColor, tradesTable, fmtGateVal, qtyPair, fmtBarTime, layerLabel, actionLabel, EXIT_GATES, EXIT_GATE_LABEL, FILL_MATCH_TRADE_DAYS, fnum, tradeTypeLabel, reconResultLabel, reconResultTone, computeExitFills } = useBacktestMetrics({ detail, ca, num, pct, pct1, signalTypeLabel })
+const { overallStats, subtitle, equityDates, portfolioCurve, capitalCaliber, drawdownEpisodes, reconciliation, hasBenchmark, benchmarkCurve, drawdownCurve, strategyCurves, portfolioReturnPct, excessCurve, returnsBuckets, hasReturnsBuckets, dailyBoxRows, monthlyBoxRows, fmtPp, signColor, tradesTable, fmtGateVal, qtyPair, fmtBarTime, layerLabel, actionLabel, EXIT_GATES, FILL_MATCH_TRADE_DAYS, fnum, tradeTypeLabel, reconResultLabel, reconResultTone, computeExitFills } = useBacktestMetrics({ detail, ca, num, pct, pct1, signalTypeLabel })
 const tradingCalendar = computed<string[]>(() => {
   const d = detail.value as any
   const set = new Set<string>()
@@ -3226,75 +3248,19 @@ const decisionDetailRows = computed(() => selectedEvents.value.map((e) => {
   return { ...e, _fill_time: fill_time, _fill_price: fill_price, _fill_pnl: fill_pnl, _fill_ret: fill_ret, _fill_pnl_num: fill_pnl_num }
 }))
 
-// 三方向汇总（修复3）：按「已实现净利」聚合，而不是把明细表各行相加——
-// 同一笔卖出可能对应多条触发，加总会重复计利润。勾稽：
-// 三方向小计 + 其他卖出（开仓/加仓/减仓/清仓/退市强平）= 合计 = 4.3 已实现净利。
-// 送转股零成本批次收益单列一行（memo，已含在上方归因中，不再加总）。
 // 老回测：闸门事件里有「送转调整股数」，但成交明细没有 SPLIT 行 → 送转收益无法单列，
 // 必须显式提示（否则「0 笔 / 0.00」会被误读成「本次没有送转」）。
+// 退出原因统计由后端 exit_reason_stats 现算（唯一归因真源 = SELL.signal_name + FIFO 拆批），
+// 前端只读展示，不再单独做「闸门事件 → 成交」匹配聚合，避免两套表口径打架。
 const splitLegacyCount = computed(() =>
   (detail.value?.decisions || []).filter((e: any) =>
     e?.gate === 'corporate_action' && String(e?.message || '').includes('送转')).length)
 const hasSplitTrades = computed(() =>
   (detail.value?.trades || []).some((t: any) => t?.trade_type === 'SPLIT'))
-
-const exitGateSummary = computed(() => {
-  const decisions = (detail.value?.decisions || []).filter((e: any) => EXIT_GATES.has(String(e?.gate)))
-  const cal = tradingCalendar.value
-  const fills = [...exitFills.value.values()]
-  const totalPnl = fills.reduce((s, i) => s + fnum(i.pnl), 0)
-  const splitPnl = fills.reduce((s, i) => s + fnum(i.split_pnl), 0)
-  const splitCount = (detail.value?.trades || []).filter((t: any) => t?.trade_type === 'SPLIT').length
-  const agg: Record<string, { events: number; sells: number; pnl: number }> = {
-    stop_loss: { events: 0, sells: 0, pnl: 0 },
-    take_profit: { events: 0, sells: 0, pnl: 0 },
-    trailing_stop: { events: 0, sells: 0, pnl: 0 },
-  }
-  const seen = new Set<string>()
-  const ordered = [...decisions].sort((a: any, b: any) =>
-    String(a?.bar_time || '').localeCompare(String(b?.bar_time || '')))
-  for (const e of ordered) {
-    const g = String(e?.gate)
-    agg[g].events += 1
-    const m = matchExitFill(e, sellsByCode.value, cal)
-    if (!m) continue
-    // 全局去重（粒度 = 代码 + 卖出时间，与 FIFO「一次卖出」键一致）：
-    // 同一笔卖出被多个触发命中只算一次，否则三方向小计会超过合计。
-    const key = `${e?.stock_code}|${m[0]}`
-    if (seen.has(key)) continue
-    seen.add(key)
-    agg[g].sells += 1
-    agg[g].pnl += fnum(m[1].pnl)
-  }
-  const share = (v: number) => (totalPnl ? `${((v / totalPnl) * 100).toFixed(2)}%` : '—')
-  const rows: { label: string; events: string; sells: string; pnl: number; pnlText: string; shareText: string; strong?: boolean }[] = []
-  let subPnl = 0, subEvents = 0, subSells = 0
-  for (const g of ['stop_loss', 'take_profit', 'trailing_stop']) {
-    const r = agg[g]
-    subPnl += r.pnl; subEvents += r.events; subSells += r.sells
-    rows.push({ label: EXIT_GATE_LABEL[g], events: String(r.events), sells: String(r.sells),
-      pnl: r.pnl, pnlText: fmtSignedMoney(r.pnl), shareText: share(r.pnl) })
-  }
-  const otherPnl = totalPnl - subPnl
-  rows.push({ label: '三方向小计', events: String(subEvents), sells: String(subSells),
-    pnl: subPnl, pnlText: fmtSignedMoney(subPnl), shareText: share(subPnl), strong: true })
-  rows.push({ label: '其他卖出（开仓/加仓/减仓/清仓/退市强平）', events: '—',
-    sells: String(Math.max(0, fills.length - subSells)), pnl: otherPnl,
-    pnlText: fmtSignedMoney(otherPnl), shareText: share(otherPnl) })
-  rows.push({ label: '合计 = 已实现净利', events: '—', sells: String(fills.length),
-    pnl: totalPnl, pnlText: fmtSignedMoney(totalPnl), shareText: '100.00%', strong: true })
-  if (splitCount) {
-    rows.push({ label: '其中：送转股零成本批次收益（已含在上方，不加总）', events: '—',
-      sells: String(splitCount), pnl: splitPnl, pnlText: fmtSignedMoney(splitPnl), shareText: share(splitPnl) })
-  } else if (splitLegacyCount.value) {
-    rows.push({ label: '其中：送转股（本回测跑在新口径之前，明细未写入零成本批次）', events: '—',
-      sells: `${splitLegacyCount.value} 次送转`, pnl: 0, pnlText: '—', shareText: '—' })
-  } else {
-    rows.push({ label: '其中：送转股零成本批次收益（本次回测无送转事件）', events: '—',
-      sells: '0', pnl: 0, pnlText: '0.00', shareText: '0.00%' })
-  }
-  return rows
-})
+const exitReasonShare = (v: number | null | undefined, total: number | null | undefined): string => {
+  if (v == null || total == null || !Number.isFinite(total) || total === 0) return '—'
+  return `${((v / total) * 100).toFixed(2)}%`
+}
 
 // ===== 风控与拦截：聚合摘要 + 下钻明细交互 =====
 const decisionTable = useTable(
@@ -4380,6 +4346,11 @@ watch(theme, () => {
             </td>
             <td>
               <button @click="openDetail(r.id)" class="btn btn-sm btn-primary" :disabled="r.status !== 'completed'">查看</button>
+              <RouterLink v-if="r.index_enhancement_run_id"
+                          :to="{ path: '/index-enhancement', query: { run: String(r.index_enhancement_run_id) } }"
+                          class="btn btn-sm" style="margin-left:6px"
+                          data-test="jump-index-enhancement"
+                          title="此记录是指增编排的卫星腿，点击查看组合相对收益分析">指增结果</RouterLink>
               <button v-if="r.status === 'running'" @click="onCancel(r.id)" class="btn btn-sm" :disabled="canceling[r.id]" style="margin-left:6px">
                 {{ canceling[r.id] ? '取消中…' : '取消' }}
               </button>
@@ -5495,6 +5466,11 @@ watch(theme, () => {
     <!-- 报告头 -->
     <div class="report-header">
       <button @click="backToList" class="back-link btn btn-sm">← 返回</button>
+      <RouterLink v-if="detail.index_enhancement_run_id"
+                  :to="{ path: '/index-enhancement', query: { run: String(detail.index_enhancement_run_id) } }"
+                  class="btn btn-sm" style="margin-left:8px"
+                  data-test="detail-jump-index-enhancement"
+                  title="本记录是指增编排的卫星腿，点击查看 ETF 核心 + 卫星的相对收益分析">↗ 查看指增相对收益</RouterLink>
       <h1>{{ currentRecord.name }}
         <span v-if="currentRecord.caliber_stale" class="badge badge-red" style="margin-left:8px;vertical-align:middle"
               :title="currentRecord.caliber_stale_reason || '口径已过期'">口径已过期</span>
@@ -5525,6 +5501,10 @@ watch(theme, () => {
                 ? '旧记录没有名额分配口径记录（P0 之前：代码升序先到先得，且 max_holdings 不数同 bar 已分配）→ 与修复后结果不可混比'
                 : '同一 bar 多个 OPEN 抢有限名额时的排序口径；名额不超开/被拒回补对三档都生效'">
           名额分配 {{ openRankLabel }}
+        </span>
+        <span class="caliber-tag" :class="exitMode === 'live' ? 'caliber-new' : 'caliber-old'"
+              data-test="exit-mode-tag" :title="exitModeTip">
+          退出模式 {{ exitModeLabel }}
         </span>
         <span v-if="detail.pool_timeline" class="caliber-tag"
               :class="detail.pool_timeline.enabled && detail.pool_timeline.interval_count ? 'caliber-new' : 'caliber-old'"
@@ -7952,33 +7932,6 @@ watch(theme, () => {
         />
       </div>
 
-      <!-- 三方向汇总：按已实现净利勾稽（不看明细表求和，避免一笔卖出被多条触发重复计） -->
-      <div class="table-container" style="margin-top:12px">
-        <div class="drill-head">三方向汇总 · 按已实现净利勾稽</div>
-        <table class="trade-table gate-sum-table">
-          <colgroup>
-            <col style="width:40%"><col style="width:14%"><col style="width:16%">
-            <col style="width:17%"><col style="width:13%">
-          </colgroup>
-          <thead>
-            <tr><th>出货方向</th><th class="num">触发次数</th><th class="num">归因成交笔数</th><th class="num">已实现净利</th><th class="num">占已实现净利</th></tr>
-          </thead>
-          <tbody>
-            <tr v-for="r in exitGateSummary" :key="r.label">
-              <td :style="r.strong ? 'font-weight:600' : ''">{{ r.label }}</td>
-              <td class="num">{{ r.events }}</td>
-              <td class="num">{{ r.sells }}</td>
-              <td class="num" :class="valueClass(r.pnl)" :style="r.strong ? 'font-weight:600' : ''">{{ r.pnlText }}</td>
-              <td class="num">{{ r.shareText }}</td>
-            </tr>
-          </tbody>
-        </table>
-        <p class="metric-note" style="margin:8px 0 0">已实现净利按 FIFO 逐笔匹配（佣金/印花税/过户费按股分摊到买卖两端），与「已实现净利」指标同源；<b>不是明细表求和</b>——同一笔卖出可能对应多条触发，相加会重复计利润。勾稽：<b>三方向小计 + 其他卖出 = 合计 = 100.00%</b>；「其他卖出」为净亏损时占比为负，小计占比会略高于 100%，这是勾稽成立的结果。</p>
-        <p v-if="!hasSplitTrades && splitLegacyCount" class="metric-note" style="color:#c0392b;margin:4px 0 0">
-          注意：本回测产生于「送转写入零成本成交批次」之前，{{ splitLegacyCount }} 次送转只改了持仓股数、没有进成交明细，送转收益已按旧口径混在上方各方向的卖出盈亏里；要单列成一行请重跑回测。
-        </p>
-      </div>
-
       <!-- 下钻：选中闸门的逐笔事件 -->
       <div v-if="selectedSummary" class="table-container drill-box">
         <div class="drill-head">
@@ -8034,30 +7987,56 @@ watch(theme, () => {
       </div>
     </template>
 
-    <!-- 退出原因统计（FIFO 拆批，四模式横向对比） -->
+    <!-- 退出原因统计（唯一归因真源：SELL.signal_name + FIFO 拆批；合并原三方向汇总全部字段） -->
     <template v-if="exitReasonStats && exitReasonStats.reasons && exitReasonStats.reasons.length">
-      <div class="section-title">退出原因统计<span style="font-size:12px;font-weight:400;color:var(--ink-faint);margin-left:8px">FIFO 拆批 · 共 {{ exitReasonStats.total_closed_lots }} 笔平仓</span></div>
+      <div class="section-title">退出原因统计<span style="font-size:12px;font-weight:400;color:var(--ink-faint);margin-left:8px">共 {{ exitReasonStats.total_closed_lots }} 笔平仓<span v-if="exitReasonStats.total_sell_fills != null"> · {{ exitReasonStats.total_sell_fills }} 笔成交</span></span></div>
       <div class="table-container">
         <table class="box-stat-table" data-test="exit-reason-stats">
+          <colgroup>
+            <col style="width:23%"><col style="width:8%"><col style="width:11%"><col style="width:11%">
+            <col style="width:16%"><col style="width:11%"><col style="width:10%"><col style="width:10%">
+          </colgroup>
           <thead>
             <tr>
               <th>退出原因</th>
-              <th>平仓笔数</th>
-              <th>平均净收益</th>
-              <th>平均持仓（自然日）</th>
-              <th>累计已实现盈亏</th>
+              <th class="num">触发次数</th>
+              <th class="num">归因成交笔数</th>
+              <th class="num">FIFO 平仓批次</th>
+              <th class="num">已实现净利</th>
+              <th class="num">占已实现净利</th>
+              <th class="num">平均净收益</th>
+              <th class="num">平均持仓（自然日）</th>
             </tr>
           </thead>
           <tbody>
             <tr v-for="r in exitReasonStats.reasons" :key="r.reason">
               <td>{{ exitReasonLabel(r.reason) }}<span v-if="EXIT_REASON_LABEL[r.reason]" style="font-size:11px;color:var(--ink-faint);margin-left:6px">{{ r.reason }}</span></td>
-              <td>{{ r.closed_lots }}</td>
-              <td :class="valueClass(r.avg_return)">{{ pctSigned(r.avg_return) }}</td>
-              <td>{{ num(r.avg_holding_days, 2) }} 天</td>
-              <td :class="valueClass(r.realized_pnl)">{{ fmtSignedMoney(r.realized_pnl) }}</td>
+              <td class="num">{{ EXIT_GATES.has(r.reason) ? (r.trigger_events ?? '—') : '—' }}</td>
+              <td class="num">{{ r.sell_fills ?? '—' }}</td>
+              <td class="num">{{ r.closed_lots }}</td>
+              <td class="num" :class="valueClass(r.realized_pnl)">{{ fmtSignedMoney(r.realized_pnl) }}</td>
+              <td class="num">{{ r.share_of_realized_pnl != null ? (r.share_of_realized_pnl * 100).toFixed(2) + '%' : exitReasonShare(r.realized_pnl, exitReasonStats.total_realized_pnl) }}</td>
+              <td class="num" :class="valueClass(r.avg_return)">{{ pctSigned(r.avg_return) }}</td>
+              <td class="num">{{ num(r.avg_holding_days, 2) }} 天</td>
             </tr>
           </tbody>
+          <tfoot>
+            <tr>
+              <td>合计 = 已实现净利</td>
+              <td class="num">—</td>
+              <td class="num">{{ exitReasonStats.total_sell_fills ?? '—' }}</td>
+              <td class="num">{{ exitReasonStats.total_closed_lots }}</td>
+              <td class="num" :class="valueClass(exitReasonStats.total_realized_pnl)">{{ fmtSignedMoney(exitReasonStats.total_realized_pnl) }}</td>
+              <td class="num">{{ exitReasonStats.total_realized_pnl != null ? '100.00%' : '—' }}</td>
+              <td class="num" :class="valueClass(exitReasonStats.total_avg_return)">{{ pctSigned(exitReasonStats.total_avg_return) }}</td>
+              <td class="num">{{ exitReasonStats.total_avg_holding_days != null ? num(exitReasonStats.total_avg_holding_days, 2) + ' 天' : '—' }}</td>
+            </tr>
+          </tfoot>
         </table>
+        <p class="metric-note" style="margin:8px 0 0">归因以每笔卖出成交的 <b>signal_name</b> 为唯一真源（不再用闸门事件与成交做时间窗口匹配），已实现净利按 FIFO 逐笔匹配（佣金/印花税/过户费按股分摊到买卖两端），与「已实现净利」指标同源。各原因之和 = 合计 = 100.00%；<b>触发次数</b>仅统计风控闸门事件（公式 CLOSE 等退出显示「—」），<b>归因成交笔数</b>按 SELL 成交笔数计，<b>FIFO 平仓批次</b>按买入批次拆分计（一笔卖出跨多批次会拆为多笔），两者不必相等。</p>
+        <p v-if="!hasSplitTrades && splitLegacyCount" class="metric-note" style="color:#c0392b;margin:4px 0 0">
+          注意：本回测产生于「送转写入零成本成交批次」之前，{{ splitLegacyCount }} 次送转只改了持仓股数、没有进成交明细，送转收益已按旧口径混在上方各原因的卖出盈亏里；要单列成一行请重跑回测。
+        </p>
       </div>
     </template>
 
@@ -8490,6 +8469,7 @@ watch(theme, () => {
   white-space: nowrap;
 }
 .box-stat-table tbody tr:last-child td { border-bottom: none; }
+.box-stat-table tfoot td { font-weight: 600; border-top: 1px solid var(--line); border-bottom: none; }
 .box-stat-table .num { text-align: right; font-family: var(--font-mono); }
 .trade-table {
   width: 100%;

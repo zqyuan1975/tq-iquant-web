@@ -965,6 +965,19 @@ def test_report_header_shows_open_rank_caliber():
     assert "名额口径：信号强度排序" in html
     assert "signal_strength（" not in html
 
+
+def test_report_appendix_shows_exit_mode():
+    """导出报告的全局参数表与详情页报告头同源展示退出模式。"""
+    detail = _detail()
+    detail["params_snapshot"] = {"exit_mode": "signal", "time_stop_bars": 5}
+    html = build_html_report(detail)
+    assert "退出模式" in html
+    assert "signal：关全部风控，固定持有 5 个交易日" in html
+
+    detail["params_snapshot"] = {"benchmark_index": "000905.SH"}
+    html = build_html_report(detail)
+    assert "live：完整风控" in html
+
     detail["open_rank_version"] = None
     detail["open_rank_stale"] = True
     html = build_html_report(detail)

@@ -4126,11 +4126,13 @@ def _serialize_trade_with_name(t: BacktestTrade, name_map: dict) -> dict:
     return d
 
 
-def build_exit_reason_stats(trades: list) -> dict:
-    """退出原因正交统计（每次回测都算，与 exit_mode 无关，供四模式横向对比）。
+def build_exit_reason_stats(trades: list, decisions: list | None = None) -> dict:
+    """退出原因统计（每次回测都算，与 exit_mode 无关，供四模式横向对比）。
 
-    按每笔 SELL 的 signal_name 分组，用 FIFO 把卖出拆到对应买入批次，
-    统计各退出原因的：平仓笔数、平均净收益率、平均持仓天数、累计已实现盈亏。
+    唯一归因真源 = 每笔 SELL 成交自身的 signal_name；用 FIFO 把卖出拆到对应
+    买入批次，避免「闸门事件 → 成交」时间窗口匹配带来的漏归因/重复归因。
+    统计各退出原因的：闸门触发次数、归因成交笔数、FIFO 平仓批次、
+    已实现净利/占比、平均净收益率、平均持仓天数。
     - 净收益 = (卖价 − 买价 − 买入费用/股 − 卖出费用/股) × 股数，与 Evaluator
       FIFO 同口径；收益率分母 = 买入成本额（含买入费用）。
     - 持仓天数 = (卖出时间 − 买入时间).days，与自然日一致（Evaluator 同口径）。
@@ -4147,8 +4149,20 @@ def build_exit_reason_stats(trades: list) -> dict:
         qty = int(getattr(tr, "quantity", 0) or 0)
         return fees / Decimal(qty) if qty > 0 else Decimal("0")
 
+    def _fill_id(tr) -> object:
+        tid = getattr(tr, "id", None)
+        if tid is not None:
+            return tid
+        return (getattr(tr, "strategy_id", 0), getattr(tr, "stock_code", ""),
+                getattr(tr, "bar_time", None), tr.price, getattr(tr, "quantity", 0))
+
     fifo: dict = {}
     buckets: dict = {}
+    all_sell_ids: set = set()
+    total_pnl = Decimal("0")
+    total_ret_sum = Decimal("0")
+    total_ret_n = 0
+    total_hold_sum = 0
 
     def _tt(tr):
         return getattr(getattr(tr, "trade_type", None), "value",
@@ -4165,6 +4179,12 @@ def build_exit_reason_stats(trades: list) -> dict:
         elif tt == "SELL":
             reason = getattr(tr, "signal_name", None) or "unknown"
             sell_cost = _cost_ps(tr)
+            sell_id = _fill_id(tr)
+            all_sell_ids.add(sell_id)
+            b = buckets.setdefault(reason, {"count": 0, "pnl": Decimal("0"),
+                                            "ret_sum": Decimal("0"), "ret_n": 0,
+                                            "hold_sum": 0, "sell_ids": set()})
+            b["sell_ids"].add(sell_id)
             remaining = int(tr.quantity or 0)
             while remaining > 0 and fifo[key]:
                 bp, bq, bt, bc = fifo[key][0]
@@ -4174,34 +4194,52 @@ def build_exit_reason_stats(trades: list) -> dict:
                 ret = pnl / basis if basis > 0 else None
                 hold = ((tr.bar_time - bt).days
                         if tr.bar_time is not None and bt is not None else 0)
-                b = buckets.setdefault(reason, {"count": 0, "pnl": Decimal("0"),
-                                                "ret_sum": Decimal("0"), "ret_n": 0,
-                                                "hold_sum": 0})
                 b["count"] += 1
                 b["pnl"] += pnl
                 b["hold_sum"] += hold
+                total_pnl += pnl
+                total_hold_sum += hold
                 if ret is not None:
                     b["ret_sum"] += ret
                     b["ret_n"] += 1
+                    total_ret_sum += ret
+                    total_ret_n += 1
                 remaining -= taken
                 if taken >= bq:
                     fifo[key].popleft()
                 else:
                     fifo[key][0] = (bp, bq - taken, bt, bc)
 
+    trigger_counts: dict = {}
+    if decisions is not None:
+        for d in decisions:
+            gate = (d.get("gate") if isinstance(d, dict)
+                    else getattr(d, "gate", None))
+            if gate is not None:
+                trigger_counts[gate] = trigger_counts.get(gate, 0) + 1
+
     reasons = []
     for reason, b in buckets.items():
         reasons.append({
             "reason": reason,
+            "trigger_events": trigger_counts.get(reason, 0) if decisions is not None else None,
+            "sell_fills": len(b["sell_ids"]),
             "closed_lots": b["count"],
             "avg_return": round(float(b["ret_sum"] / b["ret_n"]), 6) if b["ret_n"] else None,
             "avg_holding_days": round(b["hold_sum"] / b["count"], 2),
             "realized_pnl": round(float(b["pnl"]), 2),
+            "share_of_realized_pnl": round(float(b["pnl"] / total_pnl), 6) if total_pnl else None,
         })
     reasons.sort(key=lambda r: r["closed_lots"], reverse=True)
     return {
         "version": "exit_reason_v1",
+        "total_trigger_events": sum(trigger_counts.values()) if decisions is not None else None,
+        "total_sell_fills": len(all_sell_ids),
         "total_closed_lots": sum(r["closed_lots"] for r in reasons),
+        "total_avg_return": round(float(total_ret_sum / total_ret_n), 6) if total_ret_n else None,
+        "total_avg_holding_days": round(total_hold_sum / sum(r["closed_lots"] for r in reasons), 2)
+        if reasons else 0,
+        "total_realized_pnl": round(float(total_pnl), 2),
         "reasons": reasons,
     }
 
@@ -4400,6 +4438,17 @@ def build_return_buckets(snaps: list) -> dict:
 # ---------------------------------------------------------------------------
 # 查询（路由层调，返回纯 dict；不存在返回 None / False 由路由转 err(404)）
 # ---------------------------------------------------------------------------
+def _index_enhancement_run_map(db: Session, record_ids: list) -> dict:
+    """回测记录 ID → 关联指增运行 ID（指增编排的卫星腿，供跳转相对收益视图）。"""
+    if not record_ids:
+        return {}
+    from core.models.index_enhancement import IndexEnhancementRun
+    rows = (db.query(IndexEnhancementRun.id, IndexEnhancementRun.satellite_record_id)
+            .filter(IndexEnhancementRun.satellite_record_id.in_(record_ids))
+            .all())
+    return {sat: run_id for run_id, sat in rows if sat is not None}
+
+
 def list_records(db: Session) -> list:
     """列出全部回测记录（按创建时间倒序），序列化为 dict 列表。
     C8：过滤 walk-forward 窗口子回测（walk_forward_run_id 非空），
@@ -4412,7 +4461,13 @@ def list_records(db: Session) -> list:
         .order_by(BacktestRecord.created_at.desc())
         .all()
     )
-    return [_serialize_record(r) for r in recs]
+    idx_map = _index_enhancement_run_map(db, [r.id for r in recs])
+    out = []
+    for r in recs:
+        item = _serialize_record(r)
+        item["index_enhancement_run_id"] = idx_map.get(r.id)
+        out.append(item)
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -5829,6 +5884,11 @@ def get_record_detail(
             decision_payload, trades, {"buy_orders": buy_orders}, {})
     return {
         "record": record_payload,
+        # 指增编排的卫星腿 → 关联指增运行 ID（供一键跳相对收益视图）
+        "index_enhancement_run_id": _index_enhancement_run_map(db, [record_id]).get(record_id),
+        # 回测退出模式（run 级）：老记录缺键 = live（与实盘逐字一致）
+        "exit_mode": (_snapshot_data or {}).get("exit_mode") or "live",
+        "time_stop_bars": (_snapshot_data or {}).get("time_stop_bars"),
         # 层 1 容量模型版本：老记录缺键即 v1（4% 闸门/固定单笔上限口径）
         "capacity_model_version": (
             (_snapshot_data or {}).get("capacity_model_version") or "v1"),
@@ -5858,8 +5918,8 @@ def get_record_detail(
             for i, s in enumerate(snaps)
         ],
         "trades": [_serialize_trade_with_name(t, strat_name_map) for t in trades],
-        # 退出原因正交统计（现算，四模式横向对比；与 exit_mode 无关）
-        "exit_reason_stats": build_exit_reason_stats(trades),
+        # 退出原因统计（现算，四模式横向对比；与 exit_mode 无关，唯一归因真源）
+        "exit_reason_stats": build_exit_reason_stats(trades, decision_rows),
         "evaluations": evals_dict,
         "strategy_evaluations": strategy_evaluations,
         "strategy_snapshots": strategy_snapshots,

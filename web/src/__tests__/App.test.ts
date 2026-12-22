@@ -49,11 +49,12 @@ describe('App.vue — 图标渲染', () => {
     localStorage.clear()
   })
 
-  it('侧边栏 18 个导航项各渲染一个内联 SVG 图标（非 Emoji 文本节点）', async () => {
+  it('侧边栏 19 个导航项各渲染一个内联 SVG 图标（非 Emoji 文本节点）', async () => {
     const w = mount(App)
     await flushPromises()
     const items = w.findAll('.sidebar-nav .nav-item')
-    expect(items).toHaveLength(18)
+    // 新增「指数增强」导航后由 18 → 19
+    expect(items).toHaveLength(19)
     items.forEach((it) => {
       const svg = it.find('svg.icon')
       expect(svg.exists()).toBe(true)
