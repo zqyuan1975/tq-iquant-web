@@ -231,6 +231,103 @@ def test_pit_timeline_rebuilt_and_history_union_kept_for_attribution(db):
     assert "000001.SZ" in poller.added and "300001.SZ" in poller.added
 
 
+def test_strategy_without_own_pool_uses_union_of_portfolio_pools(db):
+    """无策略级池的策略取组合池**并集**（与装配期/回测同口径）。
+
+    旧实现回落 pids[0]，多池组合里其余池的成分永远进不了 ctx.stock_pool，
+    热更新后该策略的可买域会被静默缩小到第一个池。
+    """
+    from core.models import (Formula, LiveSessionPortfolio, PortfolioPool,
+                             PortfolioStrategy, Strategy)
+
+    p1 = _mk_pool(db, code="P1", codes=("600000.SH",))
+    p2 = _mk_pool(db, code="P2", codes=("000001.SZ",))
+    ps = PortfolioStrategy(name="ps", stock_pool_id=p1.id)
+    db.add(ps)
+    db.flush()
+    db.add_all([PortfolioPool(portfolio_id=ps.id, pool_id=p1.id),
+                PortfolioPool(portfolio_id=ps.id, pool_id=p2.id)])
+    formula = Formula(name="open_formula", content="REF(CLOSE,1)")
+    db.add(formula)
+    db.flush()
+    st = Strategy(portfolio_id=ps.id, name="s1", formula_id=formula.id,
+                  period="1d", role="master")
+    db.add(st)
+    db.flush()
+    db.add(LiveSessionPortfolio(session_id=7, portfolio_strategy_id=ps.id))
+    db.commit()
+
+    poller = _FakePoller()
+    ps_id, sid = ps.id, st.id
+    strat_ctx = SimpleNamespace(strategy_id=sid, stock_pool={"600000.SH"}, positions={})
+    port = SimpleNamespace(portfolio_id=ps_id, strategies=[strat_ctx])
+    # p2 的基线 digest 与线上不同 → 本轮必触发变更分支
+    eng = _engine(db, {ps_id: [p1.id, p2.id]}, {sid: [p1.id, p2.id]},
+                  {p1.id: compute_digest(["600000.SH"]),
+                   p2.id: compute_digest(["000002.SZ"])}, poller, [port])
+    eng._pool_codes_by_portfolio = {ps_id: {"600000.SH"}}
+    le.LiveEngine._refresh_pool_codes(eng)
+
+    assert eng._strategy_pool_ids == {sid: [p1.id, p2.id]}
+    assert strat_ctx.stock_pool == {"600000.SH", "000001.SZ"}
+    assert eng._pool_codes_by_portfolio[ps_id] == {"600000.SH", "000001.SZ"}
+    assert "000001.SZ" in poller.added
+
+
+def test_pit_timeline_hot_rebuild_includes_selection_intervals(db):
+    """热更新重建 PIT 时间线时必须并入序列池区间（与启动/回测同源）。"""
+    from core.models import (Formula, LiveSessionPortfolio, PortfolioPool,
+                             PortfolioStrategy, Strategy)
+    from core.models.selection import SelectionPoolInterval, SelectionScheme
+    from core.selection.replay import series_pool_code
+
+    p1 = _mk_pool(db, code="P1", codes=("600000.SH",))
+    db.add(SelectionScheme(code="growth", name="成长选股", pool_key="growth"))
+    db.flush()
+    series = StockPool(code=series_pool_code("growth"), name="成长序列")
+    db.add(series)
+    db.flush()
+    db.add(SelectionPoolInterval(pool_key="growth", code="000002.SZ",
+                                 effective_from=date(2024, 4, 30),
+                                 effective_to=None, source="backfill"))
+    db.add(StockPoolMembership(pool_id=p1.id, stock_code="600000.SH",
+                               effective_from=date(2026, 1, 1), source="sync"))
+    ps = PortfolioStrategy(name="ps", stock_pool_id=p1.id)
+    db.add(ps)
+    db.flush()
+    db.add_all([PortfolioPool(portfolio_id=ps.id, pool_id=p1.id),
+                PortfolioPool(portfolio_id=ps.id, pool_id=series.id)])
+    formula = Formula(name="open_formula", content="REF(CLOSE,1)")
+    db.add(formula)
+    db.flush()
+    st = Strategy(portfolio_id=ps.id, name="s1", formula_id=formula.id,
+                  period="1d", role="master")
+    db.add(st)
+    db.flush()
+    db.add(LiveSessionPortfolio(session_id=7, portfolio_strategy_id=ps.id))
+    db.commit()
+
+    today = date(2026, 12, 10)
+    old_timeline = build_pool_timeline([{
+        "stock_code": "600000.SH", "effective_from": date(2026, 1, 1),
+        "effective_to": None,
+    }])
+    assert not old_timeline.contains("000002.SZ", today)
+
+    strat_ctx = SimpleNamespace(strategy_id=st.id, stock_pool={"600000.SH"}, positions={})
+    port = SimpleNamespace(portfolio_id=ps.id, strategies=[strat_ctx],
+                           pool_pit_enabled=True, pool_timeline=old_timeline)
+    eng = _engine(db, {ps.id: [p1.id, series.id]},
+                  {st.id: [p1.id, series.id]},
+                  {p1.id: compute_digest(["600000.SH"]),
+                   series.id: compute_digest(["000009.SZ"])}, _FakePoller(), [port])
+    le.LiveEngine._refresh_pool_codes(eng)
+
+    assert port.pool_timeline is not old_timeline
+    assert port.pool_timeline.contains("000002.SZ", date(2025, 6, 30))
+    assert port.pool_timeline.contains("600000.SH", today)
+
+
 def test_pit_timeline_failure_keeps_last_timeline(db, monkeypatch):
     """重建失败沿用旧时间线，不影响本轮池判定。"""
     old_codes = ("600000.SH",)

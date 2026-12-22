@@ -3102,8 +3102,14 @@ class LiveEngine:
                             pids[0] if len(pids) == 1 else pids)
                         for st in db.query(Strategy).filter_by(
                                 portfolio_id=ps.id).all():
-                            sid = (int(st.stock_pool_id) if st.stock_pool_id is not None
-                                   else (pids[0] if pids else None))
+                            # 无策略级池 → 取组合池并集（与装配期 assemble_portfolio
+                            # 一致）；此前取 pids[0] 导致多池组合漏掉其余池。
+                            if st.stock_pool_id is not None:
+                                sid = int(st.stock_pool_id)
+                            elif len(pids) > 1:
+                                sid = list(pids)
+                            else:
+                                sid = pids[0] if pids else None
                             if sid is not None:
                                 strategy_pool_ids[st.id] = sid
                     self._port_pool_ids = port_pool_ids
@@ -3122,7 +3128,8 @@ class LiveEngine:
                 all_pool_ids = (
                     set(pid for group in port_pool_ids.values()
                         for pid in _expand_pool_ids(group))
-                    | set(strategy_pool_ids.values()))
+                    | set(pid for group in strategy_pool_ids.values()
+                          for pid in _expand_pool_ids(group)))
                 if not all_pool_ids:
                     return
                 from core.models import StockPool, StockPoolStock
@@ -3167,9 +3174,9 @@ class LiveEngine:
                     pid = getattr(port, "portfolio_id", None)
                     own_pool_ids = set(_expand_pool_ids(port_pool_ids.get(pid)))
                     for ctx in getattr(port, "strategies", None) or []:
-                        sid = strategy_pool_ids.get(ctx.strategy_id)
-                        if sid is not None:
-                            own_pool_ids.add(sid)
+                        for _pid_ in _expand_pool_ids(
+                                strategy_pool_ids.get(ctx.strategy_id)):
+                            own_pool_ids.add(_pid_)
                     for _pid_ in own_pool_ids:
                         pit_codes_by_pool.setdefault(_pid_, set())
                     if own_pool_ids & changed_pools:
@@ -3209,10 +3216,16 @@ class LiveEngine:
                         self._pool_codes_by_portfolio[pid] = current
                         touched_codes |= current
                     for ctx in getattr(port, "strategies", None) or []:
-                        ctx_pool_id = strategy_pool_ids.get(ctx.strategy_id)
-                        if ctx_pool_id in codes_by_pool:
-                            ctx.stock_pool = set(codes_by_pool[ctx_pool_id])
-                            touched_codes |= codes_by_pool[ctx_pool_id]
+                        # 与装配期同口径：有策略级池只用该池，否则用组合池并集
+                        ctx_pool_ids = _expand_pool_ids(
+                            strategy_pool_ids.get(ctx.strategy_id))
+                        if ctx_pool_ids:
+                            ctx_codes: set = set()
+                            for _pid_ in ctx_pool_ids:
+                                ctx_codes |= codes_by_pool.get(_pid_, set())
+                            if ctx_codes:
+                                ctx.stock_pool = ctx_codes
+                                touched_codes |= ctx_codes
 
                 # PIT 时间线热重建：只换区间索引，不改持仓；新调入票从 memberships
                 # 的新区间起可被 Portfolio 的 PIT 闸放行，不再被旧区间拦住。
@@ -3227,6 +3240,13 @@ class LiveEngine:
                                 .filter(StockPoolMembership.pool_id.in_(own_pool_ids))
                                 .order_by(StockPoolMembership.stock_code,
                                           StockPoolMembership.effective_from).all())
+                            # 与启动/回测同源（2026-12-22）：成员区间 + 序列池
+                            # （selection_pool_intervals）一并构建，否则热更新后
+                            # 时间线丢掉指数/快照池区间，PIT 闸门静默放行/误拦。
+                            from core.services.selection_pool_service import (
+                                pit_interval_rows)
+                            rows = list(rows) + list(
+                                pit_interval_rows(db, sorted(own_pool_ids)))
                             timeline = build_timeline_from_rows(rows)
                             if len(timeline):
                                 port.pool_timeline = timeline
