@@ -5466,7 +5466,7 @@ watch(theme, () => {
     <!-- 报告头 -->
     <div class="report-header">
       <button @click="backToList" class="back-link btn btn-sm">← 返回</button>
-      <RouterLink v-if="detail.index_enhancement_run_id"
+      <RouterLink v-if="detail?.index_enhancement_run_id"
                   :to="{ path: '/index-enhancement', query: { run: String(detail.index_enhancement_run_id) } }"
                   class="btn btn-sm" style="margin-left:8px"
                   data-test="detail-jump-index-enhancement"

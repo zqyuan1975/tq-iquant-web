@@ -6999,6 +6999,7 @@ export interface IndexEnhanceMetrics {
   ann_turnover?: number
   core_turnover_annual?: number
   satellite_turnover_annual?: number
+  target_core_weight?: number
   core_weight_mean?: number
   core_weight_max_dev?: number
   core_weight_last?: number
