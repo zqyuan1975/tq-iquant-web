@@ -428,7 +428,7 @@ def run_index_enhancement(db: Session, config_id: int,
                 rebalance_threshold=float(cfg.rebalance_threshold),
                 etf_commission_rate=float(cfg.etf_commission_rate),
                 etf_slippage=float(cfg.etf_slippage),
-                compare_close=price_close or None,
+                compare_close=price_close if cfg.total_return_index else None,
                 satellite_turnover=sat_turn,
             )
             if not rows or "error" in metrics:
@@ -439,15 +439,17 @@ def run_index_enhancement(db: Session, config_id: int,
                 "tier": tier_label(float(cfg.core_weight)),
                 "satellite_reused": satellite_reused,
                 "etf_code": cfg.etf_code,
-                # 主口径基准 = 全收益指数；价格指数单列对照（老 run 的
-                # benchmark_index 是价格指数，跨新旧 run 比较先看 benchmark_caliber）
+                # 主口径基准 = 全收益指数（未配置全收益代码时退回价格指数并标明口径）；
+                # 价格指数单列对照（老 run 的 benchmark_index 是价格指数，跨新旧
+                # run 比较先看 benchmark_caliber）
                 "benchmark_index": bench_code,
-                "benchmark_caliber": "total_return",
+                "benchmark_caliber": (
+                    "total_return" if cfg.total_return_index else "price"),
                 "benchmark_source": (
                     "total_return_index" if cfg.total_return_index else "benchmark_index"),
                 "benchmark_valid_until": dates[-1].isoformat(),
-                "compare_index": cfg.benchmark_index,
-                "compare_caliber": "price",
+                "compare_index": cfg.benchmark_index if cfg.total_return_index else None,
+                "compare_caliber": "price" if cfg.total_return_index else None,
                 "satellite_record_id": sat_record_id,
                 "caliber": "ETF 后复权含分红再投 + 卫星 exact 不复权公司行为记账；"
                            "主基准为全收益指数（价格指数见对照）；"
