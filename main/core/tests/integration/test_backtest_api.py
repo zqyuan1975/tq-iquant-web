@@ -94,7 +94,9 @@ def _mock_klines():
         "High": [Decimal("10.3"), Decimal("10.5"), Decimal("9.2")],
         "Low": [Decimal("9.9"), Decimal("8.9"), Decimal("8.8")],
         "Close": [Decimal("10.2"), Decimal("9.0"), Decimal("9.1")],
-        "Volume": [1000, 1000, 1000],
+        # 组合级流动性约束默认开启 5%（2026-12-22）：给足成交量，避免整手取整后
+        # 缩量为 0 股把成交链路整体变成「零成交」，掩盖导出/详情等被测逻辑。
+        "Volume": [5_000_000, 5_000_000, 5_000_000],
     })
     return {stock: {"1d": df}}
 

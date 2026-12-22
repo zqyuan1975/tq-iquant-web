@@ -100,7 +100,9 @@ def _mock_klines():
         "High": [Decimal("10.3"), Decimal("10.5"), Decimal("9.2")],
         "Low": [Decimal("9.9"), Decimal("8.9"), Decimal("8.8")],
         "Close": [Decimal("10.2"), Decimal("9.0"), Decimal("9.1")],
-        "Volume": [1000, 1000, 1000],
+        # 流动性约束 2026-12-22 起组合级默认开启（5%）：成交量必须给到真实量级，
+        # 否则 1000 股的 5% 会被整手取整为 0 股、所有买入被缩掉（与闸门语义无关）。
+        "Volume": [5_000_000, 5_000_000, 5_000_000],
     })
     return {stock: {"1d": df}}
 
@@ -2578,7 +2580,7 @@ def test_run_backtest_fee_reserve_and_adaptive_slippage_run_level_wiring(db_sess
     assert snap["adaptive_slippage_enabled"] is True
     assert Decimal(snap["slippage_impact_coef"]) == Decimal("0.25")
 
-    # 默认关：不传 → 组合默认（seed 默认 False/0.10）
+    # 不传 → 用组合默认（2026-12-22 起 adaptive_slippage 组合级默认开启）
     seen2 = {}
 
     def _capture2(self, portfolio, **kw):
@@ -2589,7 +2591,7 @@ def test_run_backtest_fee_reserve_and_adaptive_slippage_run_level_wiring(db_sess
     monkeypatch.setattr(svc.BacktestEngine, "run", _capture2)
     svc.run_backtest(db_session, ps, _req())
     assert seen2["fee_reserve"] is False
-    assert seen2["adaptive"] is False
+    assert seen2["adaptive"] is True
 
 
 def test_run_backtest_execution_snapshot_reflects_run_overrides(db_session, monkeypatch):
