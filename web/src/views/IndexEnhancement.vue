@@ -372,6 +372,10 @@ function tierOf(w?: number | null): string {
   return hit ? hit[0] : `${(w * 10).toFixed(1)}:${((1 - w) * 10).toFixed(1)}`
 }
 
+// ?run=<id> 深链：必须在 setup 顶层取 route（在 loadAll 等异步回调里调用
+// useRoute() 拿不到当前组件实例的注入上下文，深链会静默失效）。
+const route = useRoute()
+
 const configs = ref<IndexEnhanceConfig[]>([])
 const presets = ref<IndexEnhancePreset[]>([])
 const portfolios = ref<PortfolioItem[]>([])
@@ -424,7 +428,6 @@ async function loadAll() {
     }
     if (!detail.value && runs.value.length) {
       // 从回测管理「指增结果」跳转时按 ?run=<id> 精确定位，否则默认最新一次运行
-      const route = useRoute()
       const wanted = Number(route?.query?.run)
       const target = runs.value.find((r) => r.id === wanted) || runs.value[0]
       await openRun(target.id)
