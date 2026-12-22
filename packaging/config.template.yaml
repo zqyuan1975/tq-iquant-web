@@ -413,6 +413,7 @@ pool_change_detect:
   index_weekday: 6
   index_stale_days: 10
   # 无 TQ 指数块的 3 个权重快照池：按交易日读本地权重文件增量刷新（不占 TQ）
+  # 留空 = 使用项目内置 core/resources/index_weight_all.parquet（无桌面外部依赖）
   snapshot_enabled: true
   snapshot_parquet: ''
 

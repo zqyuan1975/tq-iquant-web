@@ -30,6 +30,10 @@ SNAPSHOT_POOLS = [
 SNAPSHOT_CODES = frozenset(m["index_code"] for m in SNAPSHOT_POOLS)
 A_SUFFIXES = ("SH", "SZ", "BJ")
 
+#: 项目内置权重快照（由 tools/export_builtin_index_weights.py 从本地月末快照导出，
+#: 随源码与打包分发）。留空配置时优先读它，不依赖桌面外部目录。
+BUILTIN_WEIGHT_PARQUET = Path(__file__).resolve().parent.parent / "resources" / "index_weight_all.parquet"
+
 
 class SnapshotRefreshError(Exception):
     """权重快照文件不可读/目标指数无成分（绝不静默清空旧成分）。"""
@@ -43,10 +47,12 @@ def _parse_day(raw: Any) -> date:
 
 
 def find_weight_parquet(explicit: Optional[str] = None) -> Path:
-    """定位权重文件：显式路径 → 配置 → 桌面最新 ``指数权重数据_*`` 目录。
+    """定位权重文件：显式路径 → 配置 → 项目内置 → 桌面最新 ``指数权重数据_*``。
 
-    配置键为 ``pool_change_detect.snapshot_parquet``，留空即自动发现。路径
-    只用于本地只读扫描，不通过 API 暴露任意路径参数。
+    配置键为 ``pool_change_detect.snapshot_parquet``；留空时默认使用随项目分发的
+    ``core/resources/index_weight_all.parquet``，无桌面外部依赖。仅当内置文件也
+    缺失时才回退发现桌面目录（兼容旧环境）。路径只用于本地只读扫描，不通过 API
+    暴露任意路径参数。
     """
     if explicit:
         path = Path(explicit)
@@ -56,7 +62,7 @@ def find_weight_parquet(explicit: Optional[str] = None) -> Path:
     try:
         from core.config import load_config
         cfg = (load_config() or {}).get("pool_change_detect") or {}
-    except Exception:  # noqa: BLE001 — 配置读不到就回退自动发现
+    except Exception:  # noqa: BLE001 — 配置读不到就回退内置文件
         cfg = {}
     configured = str(cfg.get("snapshot_parquet") or "").strip()
     if configured:
@@ -64,12 +70,16 @@ def find_weight_parquet(explicit: Optional[str] = None) -> Path:
         if not path.is_file():
             raise SnapshotRefreshError(f"配置指定的权重快照文件不存在：{path}")
         return path
+    if BUILTIN_WEIGHT_PARQUET.is_file():
+        return BUILTIN_WEIGHT_PARQUET
     base = Path.home() / "OneDrive" / "Desktop"
     candidates = sorted(base.glob("指数权重数据_*/parquet/index_weight_all.parquet"))
     if not candidates:
         raise SnapshotRefreshError(
-            "未找到权重快照文件：请在 pool_change_detect.snapshot_parquet 指定，"
-            "或将 index_weight_all.parquet 放到桌面 指数权重数据_* /parquet/ 下")
+            "未找到权重快照文件：内置 core/resources/index_weight_all.parquet 缺失，"
+            "且桌面 指数权重数据_* /parquet/ 下也没有；请在 "
+            "pool_change_detect.snapshot_parquet 指定或运行 "
+            "tools/export_builtin_index_weights.py 重新导出")
     return candidates[-1]
 
 

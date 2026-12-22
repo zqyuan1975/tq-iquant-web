@@ -1,5 +1,6 @@
 """权重快照池增量刷新：digest 驱动、本地文件、不占 TQ 通道。"""
 from datetime import date
+from pathlib import Path
 
 import polars as pl
 import pytest
@@ -13,7 +14,8 @@ from core.models import (
 )
 from core.services.pool_change_service import compute_digest
 from core.services.snapshot_pool_refresh import (
-    SNAPSHOT_CODES, SnapshotRefreshError, refresh_snapshot_pools,
+    BUILTIN_WEIGHT_PARQUET, SNAPSHOT_CODES, SnapshotRefreshError,
+    find_weight_parquet, read_latest_snapshot, refresh_snapshot_pools,
 )
 
 
@@ -127,3 +129,19 @@ def test_missing_file_keeps_existing_members(db, tmp_path):
         refresh_snapshot_pools(db, parquet_path=str(path))
 
     assert db.query(StockPoolStock).count() == before
+
+
+def test_builtin_parquet_is_default_without_desktop_dependency(monkeypatch, tmp_path):
+    """配置留空且桌面无权重目录时，默认读项目内置文件，3 个快照池均可读出。"""
+    from core import config as core_config
+    monkeypatch.setattr(core_config, "load_config", lambda: {"pool_change_detect": {"snapshot_parquet": ""}})
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: tmp_path))
+
+    assert BUILTIN_WEIGHT_PARQUET.is_file()
+    assert find_weight_parquet() == BUILTIN_WEIGHT_PARQUET
+    for dataset in ("930955.CSI", "000824.CSI", "000925.CSI"):
+        day, codes = read_latest_snapshot(BUILTIN_WEIGHT_PARQUET, dataset)
+        assert day == date(2026, 11, 30)
+        assert len(codes) >= 50
+        assert all(c.endswith((".SH", ".SZ", ".BJ")) for c in codes)
+
