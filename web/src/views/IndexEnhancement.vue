@@ -9,16 +9,44 @@
     </div>
 
     <div v-if="error" class="ie-error" data-test="ie-error">{{ error }}</div>
+    <div v-if="warnings.length" class="ie-warn" data-test="ie-warnings">
+      {{ warnings.join('；') }}
+    </div>
+
+    <!-- 讨论定稿四档预设 -->
+    <section class="ie-card ie-presets" data-test="ie-preset-panel">
+      <div class="ie-preset-head">
+        <div>
+          <div class="ie-card-title" style="margin-bottom:4px">建议四档 · 核心 ETF : 公式1动态卫星</div>
+          <p class="ie-hint">512500.SH 核心（daily 再平衡防漂移）+ 公式1 hybrid 卫星；档位来自研究风险预算（docs/plans/0024 §7.4，TE≤5%），线上真实表现以批量回测对比为准。</p>
+        </div>
+        <button class="btn btn-primary" data-test="ie-deploy-presets" :disabled="deploying" @click="deployPresets">
+          {{ deploying ? '部署中…' : '一键部署四档' }}
+        </button>
+      </div>
+      <div class="ie-preset-grid">
+        <div v-for="p in presets" :key="p.tier" class="ie-preset-card" :class="{ ready: deployedTiers.has(p.tier) }"
+             data-test="ie-preset-card">
+          <div class="ie-preset-top">
+            <strong>{{ p.tier }}</strong>
+            <span class="ie-preset-state">{{ deployedTiers.has(p.tier) ? '已部署' : '待部署' }}</span>
+          </div>
+          <div class="ie-preset-sub">核心 {{ (p.core_weight * 100).toFixed(0) }}% / 卫星 {{ ((1 - p.core_weight) * 100).toFixed(0) }}% · {{ p.rebalance_mode }}</div>
+          <div class="ie-preset-ref">{{ PRESET_RESEARCH[p.tier] || '' }}</div>
+        </div>
+      </div>
+    </section>
 
     <div class="ie-grid">
       <!-- 配置列表 -->
       <section class="ie-card">
-        <div class="ie-card-title">组合配置 <span class="ie-count">{{ configs.length }}</span></div>
-        <div v-if="!configs.length" class="ie-empty">暂无配置，点击右上角新建</div>
-        <div v-for="c in configs" :key="c.id" class="ie-config-row" :class="{ active: selectedConfigId === c.id }"
+        <div class="ie-card-title">组合配置 <span class="ie-count">{{ sortedConfigs.length }}</span></div>
+        <div v-if="!sortedConfigs.length" class="ie-empty">暂无配置，点击右上角新建</div>
+        <div v-for="c in sortedConfigs" :key="c.id" class="ie-config-row" :class="{ active: selectedConfigId === c.id }"
              data-test="ie-config-row" @click="selectedConfigId = c.id">
           <div class="ie-row-main">
             <strong>{{ c.name }}</strong>
+            <span class="ie-tag ie-tier">{{ tierOf(c.core_weight) }}</span>
             <span class="ie-tag">{{ c.etf_code }} · 核心 {{ (c.core_weight * 100).toFixed(0) }}%</span>
             <span class="ie-tag">{{ c.rebalance_mode }} · 卫星 {{ c.satellite_exit_mode }}/{{ c.satellite_time_stop_bars ?? '—' }}日</span>
           </div>
@@ -43,23 +71,51 @@
             <label>开始日期<input v-model="runForm.start_date" type="date" data-test="ie-start" /></label>
             <label>结束日期<input v-model="runForm.end_date" type="date" data-test="ie-end" /></label>
           </div>
-          <button class="btn btn-primary" :disabled="running || !selectedConfigId" data-test="ie-run" @click="submitRun">
-            {{ running ? '编排运行中（卫星回测 + 核心合成）…' : '运行指增回测' }}
+          <button class="btn btn-primary" :disabled="running || batchRunning || !selectedConfigId" data-test="ie-run" @click="submitRun">
+            {{ running ? '编排运行中（卫星回测 + 核心合成）…' : '运行当前配置' }}
           </button>
-          <p class="ie-hint">卫星回测与现有回测共用并发锁与全部风控闸门；运行完成后生成可下钻的卫星回测记录与本页指增指标。</p>
+          <button class="btn" :disabled="running || batchRunning || !presetConfigIds.length" data-test="ie-run-batch" @click="submitBatch">
+            {{ batchRunning ? '四档编排中（首档算卫星，其余复用）…' : '批量运行四档（共享卫星腿）' }}
+          </button>
+          <p class="ie-hint">卫星回测与现有回测共用并发锁与全部风控闸门；四档同窗口共享一次卫星回测（复用真实 BacktestRecord），其余仅做核心合成。</p>
         </div>
       </section>
     </div>
+
+    <!-- 四档对比（最近一次批量运行） -->
+    <section v-if="batchResults.length" class="ie-card" data-test="ie-compare-panel">
+      <div class="ie-card-title">四档对比 <span class="ie-count">{{ batchResults[0]?.start_date }} ~ {{ batchResults[0]?.end_date }}</span>
+        <span class="ie-hint" style="margin-left:12px">线上真实回测口径（PIT + 真实撮合 + 风控）；四档共享同一卫星腿记录，仅核心权重不同，与研究探针试算不可直接类比</span>
+      </div>
+      <div class="ie-table-wrap"><table class="ie-table">
+        <thead><tr><th>档位</th><th>状态</th><th>累计收益</th><th>基准累计</th><th>主动年化</th><th>TE</th><th>IR</th><th>Beta</th><th>超额最大回撤</th><th>卫星记录</th></tr></thead>
+        <tbody>
+          <tr v-for="r in batchResults" :key="r.id">
+            <td><strong>{{ r.config_snapshot?.tier || tierOf(r.config_snapshot?.core_weight) }}</strong></td>
+            <td><span :class="r.status === 'completed' ? 'ie-ok' : 'ie-bad'">{{ r.status === 'completed' ? '完成' : r.status === 'failed' ? '失败' : r.status }}</span></td>
+            <td :class="tone(r.metrics?.total_return)">{{ pctSigned(r.metrics?.total_return) }}</td>
+            <td>{{ pctSigned(r.metrics?.benchmark_return) }}</td>
+            <td :class="tone(r.metrics?.active_annual)">{{ pctSigned(r.metrics?.active_annual) }}</td>
+            <td>{{ pct(r.metrics?.te_annual) }}</td>
+            <td :class="tone(r.metrics?.ir_annual)">{{ num(r.metrics?.ir_annual, 3) }}</td>
+            <td>{{ num(r.metrics?.beta, 3) }}</td>
+            <td class="ie-down">{{ pct(r.metrics?.max_active_drawdown) }}</td>
+            <td>{{ r.satellite_record_id ? `#${r.satellite_record_id}${r.metrics?.satellite_reused ? ' 复用' : ''}` : '—' }}</td>
+          </tr>
+        </tbody>
+      </table></div>
+    </section>
 
     <!-- 运行历史 -->
     <section class="ie-card">
       <div class="ie-card-title">运行记录 <span class="ie-count">{{ runs.length }}</span></div>
       <div v-if="!runs.length" class="ie-empty">暂无运行记录</div>
       <table v-else class="ie-table" data-test="ie-runs-table">
-        <thead><tr><th>ID</th><th>配置</th><th>区间</th><th>状态</th><th>年化收益</th><th>主动年化</th><th>TE</th><th>IR</th><th>卫星记录</th><th></th></tr></thead>
+        <thead><tr><th>ID</th><th>档位</th><th>配置</th><th>区间</th><th>状态</th><th>年化收益</th><th>主动年化</th><th>TE</th><th>IR</th><th>卫星记录</th><th></th></tr></thead>
         <tbody>
           <tr v-for="r in runs" :key="r.id">
             <td>#{{ r.id }}</td>
+            <td>{{ r.config_snapshot?.tier || tierOf(r.config_snapshot?.core_weight) || '—' }}</td>
             <td>{{ r.config_snapshot?.name || `配置 ${r.config_id}` }}</td>
             <td>{{ r.start_date }} ~ {{ r.end_date }}</td>
             <td><span :class="r.status === 'completed' ? 'ie-ok' : 'ie-bad'">{{ r.status === 'completed' ? '完成' : r.status === 'failed' ? '失败' : r.status }}</span></td>
@@ -239,6 +295,16 @@
           </div>
           <div class="ie-inline">
             <label>核心目标权重 (0~1)<input v-model.number="configForm.core_weight" type="number" step="0.05" min="0" max="1" data-test="ie-cfg-weight" /></label>
+            <div class="ie-quick-tier">
+              <span class="ie-quick-label">四档快捷</span>
+              <span class="ie-tier-picks">
+                <button v-for="p in presets" :key="p.tier" type="button" class="btn btn-sm ie-tier-pick"
+                        :class="{ active: Math.abs((configForm.core_weight ?? 0) - p.core_weight) < 1e-6 }"
+                        :data-test="`ie-pick-${p.tier.replace(':', '_')}`" @click.stop="pickTier(p.core_weight)">
+                  {{ p.tier }}
+                </button>
+              </span>
+            </div>
             <label>再平衡模式
               <select v-model="configForm.rebalance_mode" data-test="ie-cfg-rebalance">
                 <option value="threshold">threshold（偏离阈值）</option>
@@ -278,47 +344,80 @@
 import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import {
-  createIndexEnhanceConfig, deleteIndexEnhanceConfig, getIndexEnhanceConfigs,
-  getIndexEnhanceRun, getIndexEnhanceRuns, getPortfolios, runIndexEnhance,
-  updateIndexEnhanceConfig,
-  type IndexEnhanceConfig, type IndexEnhanceConfigInput, type IndexEnhanceRun,
-  type PortfolioItem,
+  createIndexEnhanceConfig, deleteIndexEnhanceConfig, ensureIndexEnhancePresets,
+  getIndexEnhanceConfigs, getIndexEnhancePresets, getIndexEnhanceRun,
+  getIndexEnhanceRuns, getPortfolios, runIndexEnhance, runIndexEnhanceBatch,
+  takeLastApiWarnings, updateIndexEnhanceConfig,
+  type IndexEnhanceConfig, type IndexEnhanceConfigInput, type IndexEnhancePreset,
+  type IndexEnhanceRun, type PortfolioItem,
 } from '../api'
 
+const PRESET_TIERS: [string, number][] = [['9:1', 0.9], ['8:2', 0.8], ['7.5:2.5', 0.75], ['7:3', 0.7]]
+// 仅作风险预算定位说明，不展示探针收益数字（探针未含 PIT/涨跌停/仓位约束，不可作线上预期）
+const PRESET_RESEARCH: Record<string, string> = {
+  '9:1': '低 TE 稳健档 · 核心权重最高',
+  '8:2': '基准增强档 · TE 预算较宽',
+  '7.5:2.5': '平衡增强档 · 卫星弹性提升',
+  '7:3': '研究试算下 TE≤5% 的最强整档',
+}
+function pickTier(w: number) {
+  configForm.core_weight = w
+}
+function tierOf(w?: number | null): string {
+  if (w == null || !Number.isFinite(w)) return ''
+  const hit = PRESET_TIERS.find(([, v]) => Math.abs(w - v) < 1e-6)
+  return hit ? hit[0] : `${(w * 10).toFixed(1)}:${((1 - w) * 10).toFixed(1)}`
+}
+
 const configs = ref<IndexEnhanceConfig[]>([])
+const presets = ref<IndexEnhancePreset[]>([])
 const portfolios = ref<PortfolioItem[]>([])
 const runs = ref<IndexEnhanceRun[]>([])
 const detail = ref<IndexEnhanceRun | null>(null)
 const selectedConfigId = ref<number | null>(null)
 const error = ref('')
+const warnings = ref<string[]>([])
 const running = ref(false)
+const batchRunning = ref(false)
+const deploying = ref(false)
+const batchResults = ref<IndexEnhanceRun[]>([])
 const configModal = ref(false)
 const editingId = ref<number | null>(null)
 
 const runForm = reactive({
-  start_date: '2025-01-01',
-  end_date: '2025-06-30',
+  start_date: '2021-01-04',
+  end_date: '2026-12-18',
 })
 const emptyConfig = (): IndexEnhanceConfigInput => ({
   name: '', portfolio_strategy_id: 0, etf_code: '512500.SH',
   benchmark_index: '000905.SH', total_return_index: 'H00905.CSI',
-  core_weight: 0.8, rebalance_mode: 'threshold', rebalance_threshold: 0.02,
+  core_weight: 0.8, rebalance_mode: 'daily', rebalance_threshold: 0.02,
   satellite_exit_mode: 'hybrid', satellite_time_stop_bars: 20,
   etf_commission_rate: 0.00025, etf_slippage: 0.0002, enabled: true,
 })
 const configForm = reactive<IndexEnhanceConfigInput>(emptyConfig())
+// 停用的历史口径配置不占栏目（其运行记录仍保留在下方历史列表中）
+const sortedConfigs = computed(() => configs.value
+  .filter((c) => c.enabled !== false)
+  .sort((a, b) => b.core_weight - a.core_weight))
+const deployedTiers = computed(() => new Set(sortedConfigs.value.map((c) => c.tier || tierOf(c.core_weight))))
+const presetConfigIds = computed(() => presets.value
+  .map((p) => sortedConfigs.value.find((c) => c.core_weight === p.core_weight)?.id)
+  .filter((id): id is number => id !== undefined))
 
 async function loadAll() {
   error.value = ''
+  warnings.value = takeLastApiWarnings()
   try {
-    const [cs, ps, rs] = await Promise.all([
-      getIndexEnhanceConfigs(), getPortfolios(), getIndexEnhanceRuns(),
+    const [cs, ps, rs, pres] = await Promise.all([
+      getIndexEnhanceConfigs(), getPortfolios(), getIndexEnhanceRuns(), getIndexEnhancePresets(),
     ])
     configs.value = cs || []
     portfolios.value = ps || []
     runs.value = rs || []
+    presets.value = pres || []
     if (!selectedConfigId.value && configs.value.length) {
-      selectedConfigId.value = configs.value[0].id
+      selectedConfigId.value = sortedConfigs.value[0].id
     }
     if (!detail.value && runs.value.length) {
       // 从回测管理「指增结果」跳转时按 ?run=<id> 精确定位，否则默认最新一次运行
@@ -352,6 +451,45 @@ async function saveConfig() {
     await loadAll()
   } catch (e: any) {
     error.value = e?.response?.data?.message || e?.message || '保存失败'
+  }
+}
+
+async function deployPresets() {
+  error.value = ''
+  deploying.value = true
+  try {
+    const psId = configs.value[0]?.portfolio_strategy_id || portfolios.value[0]?.id
+    await ensureIndexEnhancePresets(psId)
+    await loadAll()
+    if (presetConfigIds.value.length) selectedConfigId.value = presetConfigIds.value[0]
+  } catch (e: any) {
+    error.value = e?.response?.data?.message || e?.message || '四档部署失败'
+  } finally {
+    deploying.value = false
+  }
+}
+
+async function submitBatch() {
+  const ids = presetConfigIds.value
+  if (!ids.length || running.value) return
+  error.value = ''
+  batchRunning.value = true
+  try {
+    const results = await runIndexEnhanceBatch({
+      config_ids: ids, start_date: runForm.start_date, end_date: runForm.end_date,
+    })
+    batchResults.value = results || []
+    const failed = batchResults.value.filter((r) => r.status === 'failed')
+    if (failed.length) {
+      error.value = failed.map((r) => `${r.config_snapshot?.tier || r.config_id}: ${r.error_message || '编排失败'}`).join('；')
+    }
+    await loadAll()
+    const first = batchResults.value.find((r) => r.status === 'completed')
+    if (first) await openRun(first.id)
+  } catch (e: any) {
+    error.value = e?.response?.data?.message || e?.message || '四档批量运行失败'
+  } finally {
+    batchRunning.value = false
   }
 }
 
@@ -495,6 +633,22 @@ const tone = (v: number | null | undefined) => v === null || v === undefined ? '
 .ie-head h2 { margin: 0 0 6px; font-size: 18px; }
 .ie-sub, .ie-hint { margin: 0; font-size: 12px; color: var(--ink-faint); line-height: 1.6; }
 .ie-error { background: rgba(224, 100, 105, 0.12); color: var(--red); padding: 10px 14px; border-radius: 8px; margin-bottom: 14px; font-size: 13px; }
+.ie-warn { background: var(--hover-bg); color: var(--ink); padding: 8px 14px; border-radius: 8px; margin-bottom: 14px; font-size: 12px; }
+.ie-presets { border-left: 3px solid var(--accent); }
+.ie-preset-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+.ie-preset-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; }
+.ie-preset-card { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; background: var(--card-bg); }
+.ie-preset-card.ready { border-color: var(--accent); background: var(--accent-light); }
+.ie-preset-top { display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px; }
+.ie-preset-top strong { font-size: 15px; }
+.ie-preset-state { font-size: 11px; color: var(--ink-faint); }
+.ie-preset-card.ready .ie-preset-state { color: var(--accent); }
+.ie-preset-sub { font-size: 12px; color: var(--ink); margin-bottom: 4px; }
+.ie-preset-ref { font-size: 11px; color: var(--ink-faint); line-height: 1.5; }
+.ie-tier { color: var(--accent); font-weight: 600; }
+.ie-quick-tier { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--ink-faint); flex: 1; }
+.ie-tier-picks { display: flex; gap: 4px; flex-wrap: wrap; }
+.ie-tier-pick.active { border-color: var(--accent); color: var(--accent); }
 .ie-grid { display: grid; grid-template-columns: 1.3fr 1fr; gap: 14px; margin-bottom: 14px; }
 @media (max-width: 980px) { .ie-grid { grid-template-columns: 1fr; } }
 .ie-card { background: var(--chart-bg); border: 1px solid var(--border); border-radius: var(--radius); padding: 14px 16px; margin-bottom: 14px; }

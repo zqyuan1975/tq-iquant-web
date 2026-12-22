@@ -41,6 +41,31 @@ class RunBody(BaseModel):
     end_date: date
 
 
+class PresetBody(BaseModel):
+    portfolio_strategy_id: int | None = None
+
+
+class BatchRunBody(BaseModel):
+    config_ids: list[int]
+    start_date: date
+    end_date: date
+
+
+@router.get("/presets")
+def list_presets():
+    """讨论定稿的四档核心:卫星预设参数（9:1 / 8:2 / 7.5:2.5 / 7:3）。"""
+    return ok(svc.preset_configs())
+
+
+@router.post("/presets/ensure")
+def deploy_presets(body: PresetBody, db: Session = Depends(get_db)):
+    """幂等部署四档预设配置；同名配置对齐 daily 再平衡与 hybrid 卫星口径。"""
+    try:
+        return ok(svc.ensure_preset_configs(db, body.portfolio_strategy_id))
+    except ValueError as exc:
+        return err(400, str(exc))
+
+
 @router.get("/configs")
 def list_configs(db: Session = Depends(get_db)):
     return ok(svc.list_configs(db))
@@ -73,6 +98,15 @@ def delete_config(config_id: int, db: Session = Depends(get_db)):
 @router.get("/runs")
 def list_runs(config_id: int | None = Query(None), db: Session = Depends(get_db)):
     return ok(svc.list_runs(db, config_id=config_id))
+
+
+@router.post("/runs/batch")
+def run_index_enhancement_batch(body: BatchRunBody, db: Session = Depends(get_db)):
+    if not body.config_ids or len(body.config_ids) > 10:
+        return err(400, "config_ids 须为 1~10 个配置 ID")
+    if body.start_date >= body.end_date:
+        return err(400, "开始日期须早于结束日期")
+    return ok({"runs": svc.run_batch(db, body.config_ids, body.start_date, body.end_date)})
 
 
 @router.get("/runs/{run_id}")

@@ -22,7 +22,8 @@ from sqlalchemy.orm import Session
 
 from core.api.backtest import BacktestRequest
 from core.engine.index_enhancement import (
-    compose_core_satellite, derive_relative_metrics, normalize_config,
+    PRESET_TIERS, compose_core_satellite, derive_relative_metrics,
+    normalize_config, tier_label,
 )
 from core.models import (
     BacktestRecord, IndexEnhancementConfig, IndexEnhancementRun, PortfolioStrategy,
@@ -52,6 +53,7 @@ def serialize_config(row: IndexEnhancementConfig) -> dict:
         "benchmark_index": row.benchmark_index,
         "total_return_index": row.total_return_index,
         "core_weight": float(row.core_weight),
+        "tier": tier_label(float(row.core_weight)),
         "rebalance_mode": row.rebalance_mode,
         "rebalance_threshold": float(row.rebalance_threshold),
         "satellite_exit_mode": row.satellite_exit_mode,
@@ -113,6 +115,119 @@ def create_config(db: Session, data: dict) -> tuple[Optional[dict], Optional[tup
     db.commit()
     db.refresh(row)
     return serialize_config(row), None
+
+
+def preset_configs() -> list[dict]:
+    """研究定稿四档「核心 ETF : 公式1动态卫星」模板（不写库）。"""
+    out = []
+    for label, w in PRESET_TIERS:
+        out.append({
+            "tier": label,
+            "name": "中证500指增 %s（核心:卫星）" % label,
+            "core_weight": w,
+            "etf_code": "512500.SH",
+            "benchmark_index": "000905.SH",
+            "total_return_index": "H00905.CSI",
+            "rebalance_mode": "daily",
+            "rebalance_threshold": 0.02,
+            "satellite_exit_mode": "hybrid",
+            "satellite_time_stop_bars": 20,
+            "etf_commission_rate": 0.00025,
+            "etf_slippage": 0.0002,
+        })
+    return out
+
+
+def _default_preset_portfolio_id(db: Session) -> Optional[int]:
+    row = db.query(IndexEnhancementConfig).order_by(IndexEnhancementConfig.id).first()
+    if row is not None:
+        return row.portfolio_strategy_id
+    ps = db.get(PortfolioStrategy, 1)
+    if ps is not None:
+        return ps.id
+    first = db.query(PortfolioStrategy).order_by(PortfolioStrategy.id).first()
+    return first.id if first is not None else None
+
+
+def ensure_preset_configs(db: Session, portfolio_strategy_id: Optional[int] = None) -> list[dict]:
+    """幂等部署四档指增预设（9:1 / 8:2 / 7.5:2.5 / 7:3）。
+
+    同名配置只校正研究口径参数（特别是把老 buy_hold 切到 daily 防核心权重漂移），
+    不改动其卫星组合绑定与历史运行记录；新档位按指定/现有卫星组合创建。
+    """
+    ps_id = portfolio_strategy_id or _default_preset_portfolio_id(db)
+    if not ps_id or db.get(PortfolioStrategy, ps_id) is None:
+        raise ValueError("卫星组合不存在，无法部署四档指增预设")
+    for preset in preset_configs():
+        data = {k: v for k, v in preset.items() if k != "tier"}
+        data["portfolio_strategy_id"] = ps_id
+        row = (db.query(IndexEnhancementConfig)
+               .filter_by(name=data["name"])
+               .order_by(IndexEnhancementConfig.id).first())
+        if row is None:
+            db.add(IndexEnhancementConfig(**data))
+        else:
+            for k, v in data.items():
+                if k != "portfolio_strategy_id":
+                    setattr(row, k, v)
+    db.commit()
+    by_name = {c["name"]: c for c in list_configs(db)}
+    return [by_name[p["name"]] for p in preset_configs() if p["name"] in by_name]
+
+
+def _satellite_params_key(raw: Optional[str]) -> str:
+    """卫星回测参数指纹（忽略仅用于展示的记录名）。"""
+    try:
+        d = json.loads(raw or "{}")
+    except (TypeError, ValueError):
+        return ""
+    if not isinstance(d, dict) or not d:
+        return ""
+    d.pop("name", None)
+    return json.dumps(d, sort_keys=True, ensure_ascii=False, default=str)
+
+
+def _find_reusable_satellite(db: Session, ps: PortfolioStrategy, req) -> Optional[int]:
+    """同卫星组合 + 同窗口 + 同退出/复权/PIT 口径的已完成 BacktestRecord 直接复用。
+
+    四档指增仅核心权重不同，卫星腿完全一致；复用可把四档编排从 4 次 TQ 公式全量
+    计算降为 1 次，同时保证每档仍关联真实可下钻的卫星回测记录。
+    """
+    rows = (db.query(BacktestRecord)
+            .filter_by(portfolio_strategy_id=ps.id, status="completed",
+                       start_date=req.start_date, end_date=req.end_date)
+            .order_by(BacktestRecord.id.desc()).all())
+    baseline = None
+    for rec in rows:
+        raw_key = _satellite_params_key(rec.params_snapshot)
+        if not raw_key:
+            continue
+        try:
+            params = json.loads(rec.params_snapshot)
+        except (TypeError, ValueError):
+            continue
+        if (params.get("exit_mode") != req.exit_mode
+                or params.get("time_stop_bars") != req.time_stop_bars
+                or params.get("dividend_mode") != req.dividend_mode):
+            continue
+        if bool((params.get("pool_timeline") or {}).get("enabled")) != bool(req.pool_pit_enabled):
+            continue
+        if abs(float(params.get("initial_capital") or 0) - float(ps.initial_capital)) > 1e-6:
+            continue
+        # 策略/组合参数若在上次卫星回测后被改动，不得复用旧记录
+        if ps.updated_at is not None and (rec.created_at is None
+                                          or str(rec.created_at) < str(ps.updated_at)):
+            continue
+        if baseline is None:
+            baseline = raw_key
+        elif raw_key != baseline:
+            continue
+        detail = get_record_detail(db, rec.id) or {}
+        warnings = (detail.get("record") or {}).get("warnings") or []
+        if any("公式执行失败" in str(w) for w in warnings):
+            continue
+        return rec.id
+    return None
 
 
 def update_config(db: Session, config_id: int, data: dict) -> tuple[Optional[dict], Optional[tuple[int, str]]]:
@@ -240,10 +355,13 @@ def run_index_enhancement(db: Session, config_id: int,
                 exit_mode=cfg.satellite_exit_mode,
                 time_stop_bars=cfg.satellite_time_stop_bars,
             )
-            sat_result = run_backtest(db, ps, req)
-            sat_record_id = sat_result.get("record_id")
+            sat_record_id = _find_reusable_satellite(db, ps, req)
+            satellite_reused = sat_record_id is not None
             if not sat_record_id:
-                raise RuntimeError(sat_result.get("error") or "卫星回测未产出记录")
+                sat_result = run_backtest(db, ps, req)
+                sat_record_id = sat_result.get("record_id")
+                if not sat_record_id:
+                    raise RuntimeError(sat_result.get("error") or "卫星回测未产出记录")
             detail = get_record_detail(db, sat_record_id) or {}
             # 卫星公式执行失败（如 ErrorId=19 部分结果被拒）时，回测记录仍可能
             # status=completed 且有全现金快照，合成会产出「零成交伪完整」指增结果。
@@ -294,6 +412,8 @@ def run_index_enhancement(db: Session, config_id: int,
             metrics.update({
                 "config_id": cfg.id,
                 "config_name": cfg.name,
+                "tier": tier_label(float(cfg.core_weight)),
+                "satellite_reused": satellite_reused,
                 "etf_code": cfg.etf_code,
                 "benchmark_index": cfg.benchmark_index,
                 "total_return_index": cfg.total_return_index,
@@ -319,3 +439,10 @@ def run_index_enhancement(db: Session, config_id: int,
             return get_run(db, run_id) or {"status": "failed", "error": str(exc)}
     finally:
         _RUN_LOCK.release()
+
+
+def run_batch(db: Session, config_ids: list[int],
+              start_date: date, end_date: date) -> list[dict]:
+    """按档位顺序编排多配置；卫星腿参数一致时只算一次，其余档位复用真实回测记录。"""
+    return [run_index_enhancement(db, cid, start_date, end_date) for cid in config_ids]
+

@@ -6960,6 +6960,7 @@ export interface IndexEnhanceConfig {
   benchmark_index: string
   total_return_index: string | null
   core_weight: number
+  tier?: string
   rebalance_mode: IndexEnhanceRebalanceMode
   rebalance_threshold: number
   satellite_exit_mode: LiveExitMode
@@ -7029,7 +7030,24 @@ export interface IndexEnhanceMetrics {
   etf_code?: string
   benchmark_index?: string
   satellite_record_id?: number | null
+  tier?: string
+  satellite_reused?: boolean
   caliber?: string
+}
+
+export interface IndexEnhancePreset {
+  tier: string
+  name: string
+  core_weight: number
+  etf_code: string
+  benchmark_index: string
+  total_return_index: string | null
+  rebalance_mode: IndexEnhanceRebalanceMode
+  rebalance_threshold: number
+  satellite_exit_mode: LiveExitMode
+  satellite_time_stop_bars: number
+  etf_commission_rate: number
+  etf_slippage: number
 }
 
 export interface IndexEnhanceYearly {
@@ -7101,4 +7119,20 @@ export async function runIndexEnhance(req: { config_id: number; start_date: stri
   const res = await api.post<ApiResponse<IndexEnhanceRun>>('/index-enhancement/runs', req,
     { timeout: 1800000 })
   return res.data.data
+}
+export async function getIndexEnhancePresets() {
+  const res = await api.get<ApiResponse<IndexEnhancePreset[]>>('/index-enhancement/presets')
+  return res.data.data
+}
+export async function ensureIndexEnhancePresets(portfolio_strategy_id?: number) {
+  const res = await api.post<ApiResponse<IndexEnhanceConfig[]>>('/index-enhancement/presets/ensure',
+    { portfolio_strategy_id })
+  return res.data.data
+}
+export async function runIndexEnhanceBatch(req: {
+  config_ids: number[]; start_date: string; end_date: string
+}) {
+  const res = await api.post<ApiResponse<{ runs: IndexEnhanceRun[] }>>('/index-enhancement/runs/batch',
+    req, { timeout: 1800000 })
+  return res.data.data.runs
 }

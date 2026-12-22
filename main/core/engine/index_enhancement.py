@@ -25,6 +25,25 @@ TRADING_DAYS_PER_YEAR = 252
 DAYS_PER_YEAR = 365.25
 VERSION = "idx_enh_v1"
 
+# 讨论定稿的四档「核心 ETF : 公式1动态卫星」资金配比（核心权重降序）。
+# 对应 docs/plans/0024 §7.4（2021-01-04~2026-12-18，TE 1.6%~4.9%、β 0.83~0.94），
+# 核心按 daily 再平衡以防权重漂移，卫星沿用公式1 + hybrid 退出。
+PRESET_TIERS: tuple[tuple[str, float], ...] = (
+    ("9:1", 0.90),
+    ("8:2", 0.80),
+    ("7.5:2.5", 0.75),
+    ("7:3", 0.70),
+)
+
+
+def tier_label(core_weight: float) -> str:
+    """核心权重 → 「核心:卫星」档位标签；非预设档返回百分比写法。"""
+    for label, w in PRESET_TIERS:
+        if abs(float(core_weight) - w) < 1e-6:
+            return label
+    sat = 1.0 - float(core_weight)
+    return "%.1f:%.1f" % (float(core_weight) * 10, sat * 10)
+
 
 def normalize_config(data: dict) -> tuple[dict, Optional[tuple[int, str]]]:
     """组合配置字段归一与白名单校验 → (完整取值 dict, (400, message) | None)。

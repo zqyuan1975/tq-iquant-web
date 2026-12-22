@@ -10,6 +10,10 @@ const mocks = vi.hoisted(() => ({
   getIndexEnhanceRun: vi.fn(),
   runIndexEnhance: vi.fn(),
   getPortfolios: vi.fn(),
+  getIndexEnhancePresets: vi.fn(),
+  ensureIndexEnhancePresets: vi.fn(),
+  runIndexEnhanceBatch: vi.fn(),
+  takeLastApiWarnings: vi.fn(),
 }))
 
 vi.mock('../api', () => mocks)
@@ -56,6 +60,13 @@ const run = {
   ],
 }
 
+const presets = [
+  { tier: '9:1', name: '中证500指增 9:1（核心:卫星）', core_weight: 0.9 },
+  { tier: '8:2', name: '中证500指增 8:2（核心:卫星）', core_weight: 0.8 },
+  { tier: '7.5:2.5', name: '中证500指增 7.5:2.5（核心:卫星）', core_weight: 0.75 },
+  { tier: '7:3', name: '中证500指增 7:3（核心:卫星）', core_weight: 0.7 },
+]
+
 beforeEach(() => {
   vi.clearAllMocks()
   routeState.query = {}
@@ -67,6 +78,10 @@ beforeEach(() => {
   mocks.updateIndexEnhanceConfig.mockResolvedValue(cfg)
   mocks.deleteIndexEnhanceConfig.mockResolvedValue(null)
   mocks.runIndexEnhance.mockResolvedValue({ ...run, id: 2, status: 'completed' })
+  mocks.getIndexEnhancePresets.mockResolvedValue(presets)
+  mocks.ensureIndexEnhancePresets.mockResolvedValue([cfg])
+  mocks.runIndexEnhanceBatch.mockResolvedValue([])
+  mocks.takeLastApiWarnings.mockReturnValue([])
 })
 
 describe('IndexEnhancement — 指增配置与编排', () => {
@@ -181,6 +196,46 @@ describe('IndexEnhancement — 指增配置与编排', () => {
     await flushPromises()
     expect(mocks.getIndexEnhanceRun).toHaveBeenCalledWith(2)
     expect(w.find('[data-test="ie-detail"]').text()).toContain('指定运行')
+    w.unmount()
+  })
+
+  it('展示建议四档预设并支持一键部署与权重快捷选择', async () => {
+    const w = mount(IndexEnhancement)
+    await flushPromises()
+    const cards = w.findAll('[data-test="ie-preset-card"]')
+    expect(cards.length).toBe(4)
+    expect(cards.map((c) => c.find('strong').text())).toEqual(['9:1', '8:2', '7.5:2.5', '7:3'])
+    expect(cards[1].text()).toContain('已部署') // 现有 8:2 配置
+    await w.find('[data-test="ie-deploy-presets"]').trigger('click')
+    await flushPromises()
+    expect(mocks.ensureIndexEnhancePresets).toHaveBeenCalledWith(1)
+    await w.find('[data-test="ie-config-new"]').trigger('click')
+    await w.find('[data-test="ie-pick-7_3"]').trigger('click')
+    expect((w.find('[data-test="ie-cfg-weight"]').element as HTMLInputElement).value).toBe('0.7')
+    w.unmount()
+  })
+
+  it('批量运行四档后展示档位对比与卫星腿复用标记', async () => {
+    const batch = presets.map((p, i) => ({
+      ...run, id: 10 + i, config_id: 10 + i,
+      config_snapshot: { ...cfg, id: 10 + i, name: p.name, core_weight: p.core_weight, tier: p.tier },
+      metrics: { ...metrics, target_core_weight: p.core_weight, satellite_reused: i > 0,
+        te_annual: 0.016 + 0.011 * i },
+    }))
+    mocks.getIndexEnhanceConfigs.mockResolvedValue(batch.map((r) => r.config_snapshot))
+    mocks.runIndexEnhanceBatch.mockResolvedValue(batch)
+    const w = mount(IndexEnhancement)
+    await flushPromises()
+    await w.find('[data-test="ie-run-batch"]').trigger('click')
+    await flushPromises()
+    expect(mocks.runIndexEnhanceBatch).toHaveBeenCalledWith({
+      config_ids: [10, 11, 12, 13], start_date: '2021-01-04', end_date: '2026-12-18',
+    })
+    const cmp = w.find('[data-test="ie-compare-panel"]')
+    expect(cmp.exists()).toBe(true)
+    expect(cmp.text()).toContain('9:1')
+    expect(cmp.text()).toContain('7:3')
+    expect(cmp.text()).toContain('复用')
     w.unmount()
   })
 })

@@ -236,3 +236,94 @@ def test_satellite_record_exposes_link_to_index_enhancement_run():
     db.add(other)
     db.commit()
     assert {r["id"]: r for r in bt.list_records(db)}[other.id]["index_enhancement_run_id"] is None
+
+
+def test_ensure_preset_configs_deploys_four_tiers_idempotently():
+    """四档预设(9:1/8:2/7.5:2.5/7:3)幂等部署，并把老 buy_hold 校正为 daily。"""
+    from core.models import IndexEnhancementConfig, IndexEnhancementRun
+
+    db, ps = _db()
+    old, err = svc.create_config(db, {
+        "name": "中证500指增 8:2（核心:卫星）", "portfolio_strategy_id": ps.id,
+        "core_weight": 0.8, "rebalance_mode": "buy_hold",
+    })
+    assert err is None
+    db.add(IndexEnhancementRun(
+        config_id=old["id"], config_snapshot="{}", status="completed",
+        start_date=date(2026, 1, 5), end_date=date(2026, 1, 14),
+    ))
+    db.commit()
+
+    first = svc.ensure_preset_configs(db, ps.id)
+    assert [c["tier"] for c in first] == ["9:1", "8:2", "7.5:2.5", "7:3"]
+    by_name = {c["name"]: c for c in first}
+    assert by_name[old["name"]]["id"] == old["id"]  # 复用原配置，不破坏历史 run 外键
+    assert by_name[old["name"]]["rebalance_mode"] == "daily"
+    assert by_name[old["name"]]["core_weight"] == pytest.approx(0.8)
+    second = svc.ensure_preset_configs(db, ps.id)
+    assert [(c["id"], c["core_weight"]) for c in second] == [
+        (c["id"], c["core_weight"]) for c in first]
+    assert db.query(IndexEnhancementConfig).count() == 4
+
+
+def test_satellite_record_reused_across_four_tiers(monkeypatch):
+    """同窗口四档只跑一次卫星腿，其余档位复用真实 BacktestRecord。"""
+    db, ps = _db()
+    ds = _dates(8)
+    rec = BacktestRecord(
+        portfolio_strategy_id=ps.id, name="老配置·卫星",
+        start_date=ds[0], end_date=ds[-1], status="completed",
+        params_snapshot=json.dumps({
+            "exit_mode": "hybrid", "time_stop_bars": 20,
+            "dividend_mode": "exact", "initial_capital": 10_000_000,
+            "pool_timeline": {"enabled": True}, "data": {"hash": "fixed"},
+        }),
+    )
+    db.add(rec)
+    db.commit()
+    db.refresh(rec)
+
+    calls = {"run_backtest": 0, "detail": 0}
+
+    def fake_run(db_arg, ps_arg, req):
+        calls["run_backtest"] += 1
+        return {"record_id": rec.id}
+
+    def fake_detail(db_arg, record_id):
+        calls["detail"] += 1
+        return {
+            "record": {"warnings": []},
+            "snapshots": [{"snap_date": d.isoformat(), "total_value": 2_000_000.0 * (1 + 0.001 * i)}
+                          for i, d in enumerate(ds)],
+            "trades": [],
+        }
+
+    def fake_fetch(codes, start, end):
+        opens = {c: {d: 10.0 + 0.01 * i for i, d in enumerate(ds)} for c in codes}
+        closes = {c: {d: 10.0 + 0.02 * i for i, d in enumerate(ds)} for c in codes}
+        closes["000905.SH"] = {d: 1000.0 + i for i, d in enumerate(ds)}
+        closes["H00905.CSI"] = {d: 1000.0 + i for i, d in enumerate(ds)}
+        return opens, closes
+
+    monkeypatch.setattr(svc, "run_backtest", fake_run)
+    monkeypatch.setattr(svc, "get_record_detail", fake_detail)
+    monkeypatch.setattr(svc, "_fetch_market", fake_fetch)
+
+    results = []
+    for label, w in [("9:1", 0.9), ("8:2", 0.8), ("7.5:2.5", 0.75), ("7:3", 0.7)]:
+        cfg, err = svc.create_config(db, {
+            "name": "中证500指增 %s（核心:卫星）" % label,
+            "portfolio_strategy_id": ps.id, "core_weight": w,
+            "rebalance_mode": "daily",
+        })
+        assert err is None
+        results.append(svc.run_index_enhancement(db, cfg["id"], ds[0], ds[-1]))
+
+    assert calls["run_backtest"] == 0  # 已有同参数卫星记录，四档全部复用
+    assert all(r["status"] == "completed" for r in results)
+    assert all(r["satellite_record_id"] == rec.id for r in results)
+    assert all(r["metrics"]["satellite_reused"] is True for r in results)
+    assert [r["metrics"]["tier"] for r in results] == ["9:1", "8:2", "7.5:2.5", "7:3"]
+    # 核心权重越高，跟踪误差越小
+    assert (results[0]["metrics"]["te_annual"] < results[-1]["metrics"]["te_annual"])
+
