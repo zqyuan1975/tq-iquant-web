@@ -2694,12 +2694,19 @@ def _trade(amount, code="000001.SZ"):
     return SimpleNamespace(stock_code=code, amount=Decimal(str(amount)))
 
 
+def _low_volume_klines():
+    """容量预警用例专用：把成交量压回 1000 股，构造「单笔接近 ADV」的极端组合。"""
+    klines = _mock_klines()
+    df = klines["000001.SZ"]["1d"].with_columns(pl.lit(1000).alias("Volume"))
+    return {"000001.SZ": {"1d": df}}
+
+
 def test_capacity_warning_fires_when_single_trade_exceeds_adv():
     """单笔成交 ≥30% 该股日均成交额 → 容量预警（动态且未设 cap → 附建议）。
 
-    _mock_klines: 000001.SZ 日均成交额 = mean(1000手×100×Close) ≈ 94.3 万；
-    单笔 50 万 = 53% → 触发预警 + 建议。"""
-    klines = _mock_klines()
+    _low_volume_klines: 000001.SZ 日均成交额 = mean(1000股×Close) ≈ 9433 元；
+    单笔 50 万 = 远大于 30% → 触发预警 + 建议。"""
+    klines = _low_volume_klines()
     trades = [_trade(500_000), _trade(20_000)]
     warns = svc.build_capacity_warnings(trades, klines, {}, "dynamic", None)
     assert any("容量预警" in w for w in warns)
@@ -2754,7 +2761,7 @@ def test_capacity_warning_uses_volume_close_for_adv():
 
 def test_capacity_warning_no_suggestion_for_fixed_sizing():
     """fixed 仓位（不随净值放大）→ 命中预警但不附 equity_cap 建议。"""
-    klines = _mock_klines()
+    klines = _low_volume_klines()
     trades = [_trade(500_000)]
     warns = svc.build_capacity_warnings(trades, klines, {}, "fixed", None)
     assert any("容量预警" in w for w in warns)
