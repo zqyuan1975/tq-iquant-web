@@ -4247,3 +4247,38 @@ describe('回测退出模式 exit_mode', () => {
     vi.unstubAllGlobals()
   })
 })
+
+// === 退出原因统计（后端 exit_reason_stats 的前端对齐） ===
+describe('回测详情 — 退出原因正交统计', () => {
+  it('后端返回 exit_reason_stats 时渲染 FIFO 平仓原因表', async () => {
+    const w = await mountDetail({
+      ...mockDetail,
+      exit_reason_stats: {
+        version: 'exit_reason_v1',
+        total_closed_lots: 12,
+        reasons: [
+          { reason: 'trailing_stop', closed_lots: 10, avg_return: 0.026425, avg_holding_days: 11.35, realized_pnl: 100763.10 },
+          { reason: 'stop_loss', closed_lots: 2, avg_return: -0.070753, avg_holding_days: 4.6, realized_pnl: -14839.12 },
+          { reason: 'time_stop', closed_lots: 1, avg_return: 0.012, avg_holding_days: 20, realized_pnl: 1200 },
+          { reason: '动量2号', closed_lots: 1, avg_return: 0.05, avg_holding_days: 8, realized_pnl: 5000 },
+        ],
+      },
+    })
+    const table = w.find('[data-test="exit-reason-stats"]')
+    expect(table.exists()).toBe(true)
+    expect(w.text()).toContain('退出原因统计')
+    expect(w.text()).toContain('共 12 笔平仓')
+    expect(table.findAll('tbody tr').length).toBe(4)
+    expect(table.text()).toContain('移动止损')
+    expect(table.text()).toContain('时间止损')
+    expect(table.text()).toContain('动量2号')
+    expect(table.text()).toContain('11.35 天')
+    w.unmount()
+  })
+
+  it('老详情无 exit_reason_stats 时不渲染该区块且不报错', async () => {
+    const w = await mountDetail({ ...mockDetail })
+    expect(w.find('[data-test="exit-reason-stats"]').exists()).toBe(false)
+    w.unmount()
+  })
+})

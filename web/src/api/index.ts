@@ -900,6 +900,8 @@ export interface BacktestDetailItem {
   open_rank_stale: boolean
   snapshots: BacktestSnapshotItem[]
   trades: BacktestTradeItem[]
+  // 退出原因正交统计（FIFO，与 exit_mode 无关，供四模式横向对比；老记录由后端现算返回）
+  exit_reason_stats?: ExitReasonStats | null
   evaluations: BacktestEvaluationItem | null
   strategy_evaluations: BacktestStrategyEvaluationItem[]
   strategy_snapshots: BacktestStrategySnapshotItem[]
@@ -935,6 +937,21 @@ export interface BacktestDetailItem {
   } | null
   // 参数与口径快照（离线报告附录用；详情页不渲染）
   params_snapshot?: Record<string, any> | null
+}
+
+/** 退出原因正交统计（按 SELL signal_name 分组，FIFO 拆批；对齐 backtest_service.build_exit_reason_stats）。 */
+export interface ExitReasonItem {
+  reason: string
+  closed_lots: number
+  avg_return: number | null
+  avg_holding_days: number
+  realized_pnl: number
+}
+
+export interface ExitReasonStats {
+  version?: string
+  total_closed_lots: number
+  reasons: ExitReasonItem[]
 }
 
 /** 数据指纹：区间窗口 + 每票每周期首根/最后一根/行数 + 区间 hash。 */

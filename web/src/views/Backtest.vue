@@ -3162,6 +3162,16 @@ function fmtSignedMoney(v: number | null | undefined): string {
 // 聚合表按触发次数降序，高频闸门（最该调的参数）排最前。
 const decisionSummary = computed<DecisionSummaryItem[]>(() =>
   [...(detail.value?.decision_summary || [])].sort((a, b) => b.count - a.count))
+// 退出原因正交统计（与 exit_mode 无关）：后端 FIFO 现算，前端只读展示
+const exitReasonStats = computed(() => detail.value?.exit_reason_stats ?? null)
+const EXIT_REASON_LABEL: Record<string, string> = {
+  stop_loss: '止损',
+  take_profit: '止盈',
+  trailing_stop: '移动止损',
+  time_stop: '时间止损',
+  corporate_action: '公司行为',
+}
+function exitReasonLabel(r: string): string { return EXIT_REASON_LABEL[r] || r }
 const signalFunnel = computed(() => detail.value?.signal_funnel ?? null)
 const executionAudit = computed(() => detail.value?.execution_audit ?? null)
 const slippageComparable = computed(() => detail.value?.cost_capacity?.slippage?.comparable_to_configured ?? null)
@@ -8021,6 +8031,33 @@ watch(theme, () => {
           :displayed-count="decisionDetailTable.displayedCount.value" :total-count="decisionDetailTable.totalCount.value"
           @update:page="decisionDetailTable.setPage" @update:page-size="decisionDetailTable.setPageSize"
         />
+      </div>
+    </template>
+
+    <!-- 退出原因统计（FIFO 拆批，四模式横向对比） -->
+    <template v-if="exitReasonStats && exitReasonStats.reasons && exitReasonStats.reasons.length">
+      <div class="section-title">退出原因统计<span style="font-size:12px;font-weight:400;color:var(--ink-faint);margin-left:8px">FIFO 拆批 · 共 {{ exitReasonStats.total_closed_lots }} 笔平仓</span></div>
+      <div class="table-container">
+        <table class="box-stat-table" data-test="exit-reason-stats">
+          <thead>
+            <tr>
+              <th>退出原因</th>
+              <th>平仓笔数</th>
+              <th>平均净收益</th>
+              <th>平均持仓（自然日）</th>
+              <th>累计已实现盈亏</th>
+            </tr>
+          </thead>
+          <tbody>
+            <tr v-for="r in exitReasonStats.reasons" :key="r.reason">
+              <td>{{ exitReasonLabel(r.reason) }}<span v-if="EXIT_REASON_LABEL[r.reason]" style="font-size:11px;color:var(--ink-faint);margin-left:6px">{{ r.reason }}</span></td>
+              <td>{{ r.closed_lots }}</td>
+              <td :class="valueClass(r.avg_return)">{{ pctSigned(r.avg_return) }}</td>
+              <td>{{ num(r.avg_holding_days, 2) }} 天</td>
+              <td :class="valueClass(r.realized_pnl)">{{ fmtSignedMoney(r.realized_pnl) }}</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
     </template>
 
