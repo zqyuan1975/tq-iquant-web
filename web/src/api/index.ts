@@ -7097,6 +7097,8 @@ export interface IndexEnhanceRun {
   start_date: string
   end_date: string
   status: string
+  /** 失败原因统一键（与批量内联失败项同契约；error_message 为列名兼容） */
+  error?: string | null
   error_message: string | null
   metrics: IndexEnhanceMetrics | null
   daily_series?: IndexEnhanceDailyRow[] | null

@@ -136,7 +136,7 @@
         运行结果 #{{ detail.id }} · {{ detail.config_snapshot?.name }}
         <span class="ie-hint" style="margin-left:12px">{{ detail.start_date }} ~ {{ detail.end_date }}</span>
       </div>
-      <div v-if="detail.status === 'failed'" class="ie-error">{{ detail.error_message }}</div>
+      <div v-if="detail.status === 'failed'" class="ie-error">{{ detail.error || detail.error_message }}</div>
       <template v-else-if="m">
         <div class="ie-rel-panel" data-test="ie-relative-panel">
           <div class="ie-rel-head">
@@ -487,7 +487,7 @@ async function submitBatch() {
     batchResults.value = results || []
     const failed = batchResults.value.filter((r) => r.status === 'failed')
     if (failed.length) {
-      error.value = failed.map((r) => `${r.config_snapshot?.tier || r.config_id}: ${r.error_message || '编排失败'}`).join('；')
+      error.value = failed.map((r) => `${r.config_snapshot?.tier || r.config_id}: ${r.error || r.error_message || '编排失败'}`).join('；')
     }
     await loadAll()
     const first = batchResults.value.find((r) => r.status === 'completed')
@@ -521,7 +521,7 @@ async function submitRun() {
       end_date: runForm.end_date,
     })
     if (res?.status === 'failed') {
-      error.value = res.error_message || '指增编排失败'
+      error.value = res.error || res.error_message || '指增编排失败'
     }
     await loadAll()
     if (res?.id) await openRun(res.id)

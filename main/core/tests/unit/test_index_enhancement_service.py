@@ -144,6 +144,40 @@ def test_run_failure_persists_error(monkeypatch):
     assert "行情不可用" in res["error_message"]
 
 
+def test_failed_run_exposes_unified_error_key(monkeypatch):
+    """失败返回契约统一（#16）：单次 run 与批量内联失败项都读 ``error``。"""
+    db, ps = _db()
+    cfg, _ = svc.create_config(db, {"name": "x", "portfolio_strategy_id": ps.id})
+    monkeypatch.setattr(svc, "run_backtest",
+                        lambda *a, **kw: {"status": "failed", "error": "行情不可用"})
+    res = svc.run_index_enhancement(db, cfg["id"], date(2026, 1, 5), date(2026, 1, 14))
+    assert res["status"] == "failed"
+    assert "行情不可用" in res["error"]
+    assert res["error"] == res["error_message"]
+    # 未落 run 的失败（如配置不存在）与批量内联项同形
+    inline = svc.run_index_enhancement(db, 9999, date(2026, 1, 5), date(2026, 1, 14))
+    assert inline == {"status": "failed", "error": "指增配置不存在"}
+    assert svc.run_batch(db, [9999], date(2026, 1, 5), date(2026, 1, 14)) == [inline]
+
+
+def test_run_lock_is_cross_process(monkeypatch, tmp_path):
+    """多 worker 下运行锁必须跨进程（文件锁），不是进程内 threading.Lock。"""
+    import core.runtime as rt
+    from core.runtime import InstanceLock
+
+    monkeypatch.setattr(rt, "runtime_dir", lambda: tmp_path)
+    db, ps = _db()
+    cfg, _ = svc.create_config(db, {"name": "x", "portfolio_strategy_id": ps.id})
+    held = InstanceLock(tmp_path / svc._RUN_LOCK_FILE)
+    assert held.acquire() is True
+    try:
+        res = svc.run_index_enhancement(db, cfg["id"], date(2026, 1, 5),
+                                        date(2026, 1, 14))
+    finally:
+        held.release()
+    assert res == {"status": "failed", "error": "已有指增编排运行中，请稍后重试"}
+
+
 def test_satellite_formula_failure_rejects_run(monkeypatch):
     """卫星腿公式执行失败（如 ErrorId=19 部分结果被拒）时不得产出伪完整指增 run。"""
     db, ps = _db()

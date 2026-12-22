@@ -12,7 +12,6 @@ from __future__ import annotations
 
 import json
 import logging
-import threading
 from datetime import date, datetime
 from typing import Optional
 
@@ -32,7 +31,17 @@ from core.services.backtest_service import get_record_detail, run_backtest
 from core.tq.data import TQData
 
 logger = logging.getLogger(__name__)
-_RUN_LOCK = threading.Lock()
+# 跨进程运行锁（2026-12-22）：原 threading.Lock 只在单进程内互斥，多 worker
+# 部署下会并发跑同一批指增编排（重复回测 + 重复写 run）。改用 runtime 目录
+# 的独占文件锁，进程退出（含强杀）由操作系统释放。
+_RUN_LOCK_FILE = "index_enhancement.lock"
+
+
+def _acquire_run_lock():
+    """尝试拿跨进程运行锁；成功返回锁对象，失败返回 None。"""
+    from core.runtime import InstanceLock, runtime_dir
+    lock = InstanceLock(runtime_dir() / _RUN_LOCK_FILE)
+    return lock if lock.acquire() else None
 
 
 def _loads(raw: Optional[str]):
@@ -67,6 +76,10 @@ def serialize_config(row: IndexEnhancementConfig) -> dict:
 
 
 def serialize_run(row: IndexEnhancementRun, include_series: bool = False) -> dict:
+    """序列化 run。失败原因统一在 ``error`` 键（与批量内联失败项同契约）。
+
+    ``error_message`` 保留为落库列名兼容；调用方只需读 ``error``。
+    """
     metrics = _loads(row.metrics_json) or {}
     series = _loads(row.daily_series_json) if include_series else None
     # 老 run 落库早于相对收益指标扩展：从日序列按同公式补齐缺失键（不覆盖已有值）
@@ -83,6 +96,7 @@ def serialize_run(row: IndexEnhancementRun, include_series: bool = False) -> dic
         "start_date": row.start_date.isoformat() if row.start_date else None,
         "end_date": row.end_date.isoformat() if row.end_date else None,
         "status": row.status,
+        "error": row.error_message,
         "error_message": row.error_message,
         "metrics": metrics,
         "created_at": row.created_at.isoformat() if row.created_at else None,
@@ -318,8 +332,14 @@ def _satellite_turnover(trades: list, equity: dict[date, float], years: float) -
 
 def run_index_enhancement(db: Session, config_id: int,
                           start_date: date, end_date: date) -> dict:
-    """同步编排一次指增回测（复用 run_backtest 主链路，返回 run dict）。"""
-    if not _RUN_LOCK.acquire(blocking=False):
+    """同步编排一次指增回测（复用 run_backtest 主链路，返回 run dict）。
+
+    失败返回契约统一：无论锁/参数/执行哪一步失败，都返回
+    ``{"status": "failed", "error": <原因>, ...}``；成功返回 run dict，
+    其中 ``error`` 恒为 None。批量只是一次串行调用，逐项同契约。
+    """
+    run_lock = _acquire_run_lock()
+    if run_lock is None:
         return {"status": "failed", "error": "已有指增编排运行中，请稍后重试"}
     try:
         cfg = db.get(IndexEnhancementConfig, config_id)
@@ -450,7 +470,7 @@ def run_index_enhancement(db: Session, config_id: int,
                 db.commit()
             return get_run(db, run_id) or {"status": "failed", "error": str(exc)}
     finally:
-        _RUN_LOCK.release()
+        run_lock.release()
 
 
 def run_batch(db: Session, config_ids: list[int],
