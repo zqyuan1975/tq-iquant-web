@@ -101,6 +101,27 @@ def _mock_klines():
     return {stock: {"1d": df}}
 
 
+def test_post_backtest_rejects_illegal_exit_mode_and_missing_bars(client):
+    """回测侧 exit_mode 与实盘同口径（#4/#3）：非法值/缺天数直接 400，不落记录。"""
+    c, Session = client
+    db = Session()
+    ps_id, _, _ = _seed(db)
+    db.close()
+    base = {"portfolio_strategy_id": ps_id, "name": "bad_exit",
+            "start_date": "2026-07-29", "end_date": "2026-07-31"}
+
+    body = c.post("/api/backtest", json={**base, "exit_mode": "bogus"}).json()
+    assert body["code"] == 400
+    assert "exit_mode" in body["message"]
+    for mode in ("signal", "hybrid"):
+        body = c.post("/api/backtest", json={**base, "exit_mode": mode}).json()
+        assert body["code"] == 400
+        assert "time_stop_bars" in body["message"]
+    db = Session()
+    assert db.query(BacktestRecord).count() == 0
+    db.close()
+
+
 def test_post_backtest_end_to_end(client, monkeypatch):
     c, Session = client
     db = Session()

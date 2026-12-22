@@ -705,6 +705,10 @@ def run_backtest(req: BacktestRequest, db: Session = Depends(get_db)):
         # 门控基准取数/公式无输出：属可操作的配置/数据问题，明确回 400
         # （不落 record，service 层在写库前抛出）。其它异常保持 500 语义不变。
         return err(400, str(exc))
+    except ValueError as exc:
+        # 服务层参数兜底校验（如 exit_mode / time_stop_bars）：与预校验同口径 400，
+        # 避免绕过路由校验的调用方把参数错误暴露成 500。
+        return err(400, str(exc))
     finally:
         _release_slot()
 
