@@ -135,6 +135,40 @@ def test_total_return_index_cutoff_and_metrics_keys():
     assert -1.0 < metrics["total_return_benchmark"]["active_annual"] < 1.0
 
 
+def test_rebalance_moves_money_once_and_loses_only_fee():
+    """资金守恒（2026-12-22 修复双重计价）：买入/卖出核心腿只缩放卫星规模，
+    不得同时改动接收方现金；单笔调仓前后总资产变化仅等于该笔费用。
+
+    覆盖两个方向：卫星大涨 → 核心权重低于目标 → 次日开盘买核心；
+    卫星大跌 → 核心权重高于目标 → 次日开盘卖核心。价格恒定（开盘=前收=收盘），
+    因此调仓日除费用外不应有任何总资产变化。
+    """
+    ds = _dates(6)
+    px = 10.0
+    etf_open = {d: px for d in ds}
+    etf_close = {d: px for d in ds}
+    bench = {d: 1000.0 for d in ds}
+
+    for jump, expect_sign in ((1.30, 1), (0.70, -1)):
+        sat = {ds[0]: 1_000_000.0, ds[1]: 1_000_000.0 * jump}
+        for d in ds[2:]:
+            sat[d] = sat[ds[1]]
+        rows, _ = compose_core_satellite(
+            ds, sat, etf_open, etf_close, bench,
+            initial_capital=10_000_000.0, core_weight=0.8,
+            rebalance_mode="threshold", rebalance_threshold=0.02,
+        )
+        # 第 2 个交易日（idx=1）收盘决定调仓，第 3 个交易日（idx=2）开盘执行
+        trade = rows[2]
+        assert trade["trade_shares"] * expect_sign > 0, jump
+        # 滑点成本 = |成交股数×收盘价 − 实际成交额|（价格恒定，只有滑点价差）
+        slip = abs(abs(trade["trade_shares"]) * etf_close[ds[2]] - trade["trade_amount"])
+        delta = trade["total_value"] - rows[1]["total_value"]
+        assert delta == pytest.approx(-(trade["fee"] + slip), abs=0.01), jump
+        # 不得出现「卫星缩水 + 核心现金同步减少（或反向）」的双重计价
+        assert abs(delta) < abs(trade["trade_amount"]) * 0.5, jump
+
+
 def test_relative_risk_metrics_and_yearly_breakdown():
     """相对收益口径指标与分年度拆分：跨两年时逐年可勾稽、Beta/波动/跟踪偏离有效。"""
     ds = _dates(260, date(2025, 12, 20))
@@ -151,7 +185,18 @@ def test_relative_risk_metrics_and_yearly_breakdown():
     assert 0.0 <= metrics["active_win_rate"] <= 1.0
     assert metrics["mean_abs_active_daily"] >= 0.0
     assert metrics["vol_annual"] is not None and metrics["benchmark_vol_annual"] is not None
-    assert 0.5 < metrics["beta"] < 1.5
+    # 再平衡双重计价修复后（2026-12-22），组合日收益 ≈ 0.8×ETF + 0.2×卫星，
+    # beta 由资金流独立复算应一致；旧实现每笔调仓凭空加减一个成交额 → beta 被压低。
+    def _nav(d):
+        return 0.8 * px[d] / px[ds[0]] + 0.2 * sat[d] / sat[ds[0]]
+    pr = [_nav(ds[i]) / _nav(ds[i - 1]) - 1 for i in range(1, len(ds))]
+    br = [bench[ds[i]] / bench[ds[i - 1]] - 1 for i in range(1, len(ds))]
+    mp = sum(pr) / len(pr)
+    mb = sum(br) / len(br)
+    cov = sum((a - mp) * (b - mb) for a, b in zip(pr, br)) / (len(pr) - 1)
+    var_b = sum((b - mb) ** 2 for b in br) / (len(br) - 1)
+    assert metrics["beta"] == pytest.approx(cov / var_b, abs=0.02)
+    assert 0.5 < metrics["beta"] < 2.0
     assert metrics["benchmark_max_drawdown"] <= 0.0
     assert {y["year"] for y in metrics["yearly"]} == {"2025", "2026"}
     assert sum(y["bars"] for y in metrics["yearly"]) == len(rows)

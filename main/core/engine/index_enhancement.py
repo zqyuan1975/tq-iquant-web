@@ -312,7 +312,9 @@ def compose_core_satellite(
                 if trade_shares > 0:
                     trade_amount = trade_shares * buy_px
                     fee = trade_amount * etf_commission_rate
-                    core_cash -= trade_amount + fee
+                    # 资金只从卫星划出（sat_scale 缩小即扣减卫星净值），核心现金
+                    # 不重复扣减：同一笔钱若同时减卫星与减核心现金 = 双重计价，
+                    # 单笔调仓会让总资产凭空少掉一个成交额（历史指增 run 偏低）。
                     sat_scale *= max(0.0, (sat_before - trade_amount - fee) / sat_before)
             elif pending_delta < 0 and core_shares > 0:
                 sell_px = opx * (1.0 - etf_slippage)
@@ -322,7 +324,8 @@ def compose_core_satellite(
                 if trade_shares < 0:
                     trade_amount = -trade_shares * sell_px
                     fee = trade_amount * etf_commission_rate
-                    core_cash += trade_amount - fee
+                    # 卖出所得只转入卫星（sat_scale 放大即增加卫星净值），核心现金
+                    # 不再同步加一次；否则总资产会凭空多出一个成交额。
                     sat_scale *= max(0.0, (sat_before + trade_amount - fee) / sat_before)
             core_shares += trade_shares
             if trade_shares != 0:
