@@ -244,7 +244,7 @@ const pitTimelineText = computed<string>(() => {
   if (!pit) return '未记录'
   if (!pit.enabled) return '关'
   const n = pit.interval_count || 0
-  if (!n) return '开（无历史成分，等同旧口径）'
+  if (!n) return '未生效（无历史成分，等同旧口径）'
   const start = detail.value?.record?.start_date
   const cov = pit.coverage_from
   // 国证等池只有「纳入日」没有「调出日」：历史段会包含已调出的老成分，偏宽松
@@ -4358,9 +4358,15 @@ watch(theme, () => {
               </span>
             </td>
             <td>
-              <span v-if="r.pool_pit && r.pool_pit.enabled" class="badge badge-green"
+              <!-- 三态（2026-12-22）：真正生效 / 已开启但时间线为空（实际未生效） / 未开启 -->
+              <span v-if="r.pool_pit && r.pool_pit.enabled && (r.pool_pit.interval_count || 0) > 0"
+                    class="badge badge-green"
                     :title="`按成分调整表区间判定当日成分（${r.pool_pit.interval_count} 段；${r.pool_pit.source === 'run_override' ? '本次回测覆盖' : '跟随组合'}）；持仓被调出只留痕、不强制卖出`">
                 PIT 开
+              </span>
+              <span v-else-if="r.pool_pit && r.pool_pit.enabled" class="badge badge-gray"
+                    title="已开启时点股票池，但没有任何历史成分区间 → 引擎全程回落到当前成分，实际未生效（等同旧口径，存在前视）">
+                PIT 未生效
               </span>
               <span v-else-if="r.pool_pit" class="badge badge-gray"
                     title="按当前成分回测（未启用时点股票池，存在前视）">PIT 关</span>

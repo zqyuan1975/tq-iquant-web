@@ -3455,9 +3455,11 @@ describe('Backtest.vue — 详情页同步自选（1.3.1）', () => {
     expect(w.find('[data-test="pool-pit-tag"]').text()).toContain('仅纳入日')
   })
 
-  it('列表显示 PIT 标记（开/关/未记录三态）', async () => {
+  it('列表显示 PIT 标记（开/未生效/关/未记录四态）', async () => {
     ;(getBacktestRecords as any).mockResolvedValue([
       { ...mockRecords[0], id: 9001, pool_pit: { enabled: true, interval_count: 12, source: 'run_override' } },
+      // 已开启但时间线为空：引擎全程 fail-open，实际未生效（2026-12-22 新增态）
+      { ...mockRecords[0], id: 9004, pool_pit: { enabled: true, interval_count: 0, source: 'portfolio' } },
       { ...mockRecords[0], id: 9002, pool_pit: { enabled: false, interval_count: 0, source: null } },
       { ...mockRecords[0], id: 9003, pool_pit: null },
     ])
@@ -3467,6 +3469,7 @@ describe('Backtest.vue — 详情页同步自选（1.3.1）', () => {
     const rowOf = (id: number) =>
       w.findAll('tbody tr').find((r) => r.text().includes(`#${id}`))!
     expect(rowOf(9001).text()).toContain('PIT 开')
+    expect(rowOf(9004).text()).toContain('PIT 未生效')
     expect(rowOf(9002).text()).toContain('PIT 关')
     expect(rowOf(9003).text()).toContain('—')
   })
