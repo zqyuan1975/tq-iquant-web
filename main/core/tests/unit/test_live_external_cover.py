@@ -407,3 +407,60 @@ def test_deals_callback_reconciles_submitted_cover_end_to_end():
     db.close()
     assert row.status == "canceled"
     assert disp.cancel_calls == [("P-REF-E2E", STOCK)]
+
+
+# --------------------- 端到端：竞价确认失败的 deferred 不会再被放行两次
+
+def test_confirmed_fail_requeued_order_not_released_twice(monkeypatch):
+    """竞价确认失败回队 + 人工已成交 → 09:30 开盘档与首根 1m bar 都不得二次放行。
+
+    端到端：真实提交链 + 真实可用资金（不 stub `_buy_available_cash`），只把
+    「当日开盘价」注入为已知值（行情源在测试里不可达）。
+    """
+    from core.engine.event import BarEvent
+
+    factory, _ = _db_factory()
+    port, _ = _portfolio_single(period="1d")
+    rec = _Recorder()
+    disp, _ = _make_dispatcher(rec)
+    engine = _calendar_engine(factory, port, disp, [SIGNAL_DAY, DAY], STOCK)
+    engine._engine_key = "tdx"
+    engine._day_open_price = lambda code: Decimal("9.0")
+    engine._refresh_release_price = lambda order: "open"
+    monkeypatch.setattr("core.engine.live_engine.now_shanghai",
+                        lambda: datetime(2026, 8, 25, 9, 31))
+    assert engine._buy_available_cash(port) >= Decimal("6000")   # 资金充足
+
+    # 1) 集合竞价确认失败 → 回 deferred（带重试次数，deferred 重试语义）
+    order = _buy_order(600)
+    order.bar_time = datetime(2026, 8, 24, 15, 0)
+    order.quantity = 600
+    order._submit_reason = "confirm_failed: no bridge order_ref"
+    engine._signal_bar_deferred.append(order)
+    # 2) 人工在客户端「全部发送」已成交并补记为外部成交
+    db = factory()
+    _external_trade(db, when=datetime(2026, 8, 25, 9, 16), qty=600, tag="auction")
+    db.close()
+
+    # 3) 09:30 开盘档：不得二次放行
+    engine._maybe_daily_open_release(datetime(2026, 8, 25, 9, 31))
+    assert not any(r.url.path == "/order" for r in rec.requests)
+    assert order in engine._signal_bar_deferred
+
+    # 4) 首根 1m bar 兜底：同样不得二次放行
+    engine._release_signal_bar_deferred(
+        port, BarEvent(bar_time=datetime(2026, 8, 25, 9, 31), period="1m"))
+    assert not any(r.url.path == "/order" for r in rec.requests)
+    # 只可能有 deferred 行，绝无 submitted/partial（真实报单）
+    rows = _submitted_rows(factory)
+    assert [r for r in rows if r.status in ("submitted", "partial")] == []
+    assert all(not r.order_ref for r in rows)
+    blocks = [e for e in engine._recorder.drain()
+              if e.gate == "external_covered" and e.action == "block"]
+    if not blocks:      # 放行路径已把事件 drain 落库
+        from core.models import LiveDecisionEvent
+        db = factory()
+        blocks = db.query(LiveDecisionEvent).filter_by(
+            gate="external_covered", action="block").all()
+        db.close()
+    assert blocks and "已覆盖" in (blocks[0].message or "")
