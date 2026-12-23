@@ -1832,6 +1832,14 @@ export interface PortfolioRequest {
   position_sizing?: string  // W2: dynamic（默认）|fixed
   liquidity_caliber?: 'same_day_bar' | 'prev5d_avg' | null  // 组合级回测流动性口径（None=不改）
   slippage_caliber?: 'same_day_bar' | 'prev5d_avg' | null  // 组合级滑点分母口径（None=不改）
+  // 每日参与率 + 跨日累积（组合级，默认关；undefined/null=请求未携带，编辑不动）
+  daily_participation_enabled?: boolean
+  daily_participation_ratio?: number        // (0,1]，默认 0.10
+  participation_bar_share?: number          // (0,1]，v3 默认 0.004
+  participation_bar_volume_factor?: number  // [0,10]，v3 默认 1.0；0=关闭物理上限
+  intraday_granularity?: '5m' | '1m'        // 默认 5m
+  participation_max_days?: number           // ≥0，默认 2
+  participation_min_slice_amount?: number   // ≥0，默认 20000
   daily_loss_basis?: string  // 日内亏损分母：equity（默认，昨收净值）|initial（初始资金）
   cash_enhance_enabled?: boolean
   cash_enhance_equity_threshold?: number | null
