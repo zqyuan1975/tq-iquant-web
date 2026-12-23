@@ -1441,6 +1441,72 @@ def test_allocate_batch_buys_excludes_deferred_orders():
         == Decimal("15000")
 
 
+# ---- 等权模式（2026-12-23，默认关）实盘买入批次 ----
+def test_allocate_batch_buys_equal_weight_uses_n_and_single_position_cap():
+    """等权：target=min(可用/N, 单仓上限×E)；N 只计唯一代码，同批不再按 80% 跳过。"""
+    factory, _ = _db_factory()
+    port, ctx = _portfolio_single()
+    ctx.unlimited_equal_weight_enabled = True
+    ctx.single_position_cap_pct = Decimal("0.5")
+    ctx.equal_weight_min_position_amount = Decimal("2000")
+    port.account.cash = Decimal("15000")
+    disp, _ = _make_dispatcher(_Recorder())
+    engine = _make_engine(disp, factory, port)
+    bt = datetime(2026, 8, 5, 10, 0)
+    a = _buy_order("600000.SH", "10", 100, bt)
+    b = _buy_order("600001.SH", "10", 100, bt)
+
+    kept = engine._allocate_batch_buys(port, [a, b])
+
+    # 等权目标 = min(15000/2, 50%×15000) = 7500 → 700 股/只
+    assert len(kept) == 2
+    assert (a.quantity, b.quantity) == (700, 700)
+    assert a._eqw_target_amount == Decimal("7500")
+    gates = [e.gate for e in engine._recorder.drain()]
+    assert "equal_weight_batch" in gates
+    assert "insufficient_cash" not in gates
+
+
+def test_allocate_batch_buys_equal_weight_off_keeps_legacy_80pct():
+    """开关关闭：同现金/同单量仍走原 80% 门槛逐笔审批（第二只整笔跳过）。"""
+    factory, _ = _db_factory()
+    port, ctx = _portfolio_single()
+    ctx.single_open_ratio = Decimal("0.2")  # 目标 12000（80%=9600）
+    port.account.cash = Decimal("15000")
+    disp, _ = _make_dispatcher(_Recorder())
+    engine = _make_engine(disp, factory, port)
+    bt = datetime(2026, 8, 5, 10, 0)
+    a = _buy_order("600000.SH", "10", 1000, bt)
+    b = _buy_order("600001.SH", "10", 1000, bt)
+
+    kept = engine._allocate_batch_buys(port, [a, b])
+
+    # 原行为：第一只满额 1000 股后剩 5000 < 12000×80%，第二只整笔跳过
+    assert kept == [a]
+    assert a.quantity == 1000
+    assert b.quantity == 1000
+    evs = engine._recorder.drain()
+    assert [e.gate for e in evs] == ["insufficient_cash"]
+
+
+def test_exposure_kwargs_ignores_amount_caps_in_equal_weight_mode():
+    """等权模式：max_order_amount/权益比例忽略，单仓预算改用等权目标。"""
+    factory, _ = _db_factory()
+    port, ctx = _portfolio_single()
+    ctx.unlimited_equal_weight_enabled = True
+    ctx.max_order_amount = Decimal("5000")
+    ctx.max_order_pct_equity = Decimal("0.01")
+    disp, _ = _make_dispatcher(_Recorder())
+    engine = _make_engine(disp, factory, port)
+    order = _buy_order("600000.SH", "10", 700, datetime(2026, 8, 5, 10, 0))
+    order._eqw_target_amount = Decimal("7500")
+
+    kwargs = engine._exposure_kwargs(port, ctx, order)
+
+    assert kwargs["max_order_amount"] is None
+    assert kwargs["single_open_budget"] == Decimal("7500")
+
+
 # ---- 组合级护栏：单票集中度上限 / 现金留存下限（2026-11-16 仅实盘接线）----
 def _equity_caps_port(cash="100000", cap=None, reserve=None):
     """构造单组合单策略 port + 两个护栏阈值（None=不设限）。"""
