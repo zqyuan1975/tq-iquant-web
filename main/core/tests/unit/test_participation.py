@@ -342,6 +342,31 @@ def test_day_cap_exhausted_and_carried_counters(tmp_path):
     assert res["model_version"] == "daily_participation_v2"
 
 
+def test_total_cap_limits_parent_order(tmp_path):
+    """父订单累计上限：切片不得绕开 max_order_amount（记录 25 的 bug）。
+
+    额度很大（前 5 日均量 200000 → 当日额度 20000 股），不裁剪会一次买满；
+    给 total_cap_qty=500 后本日最多 500 股，超出部分直接丢弃、不跨日、不预留。
+    """
+    write_minute_file(tmp_path, CODE, five_min_rows(D2), "lc5")
+    book = _book(tmp_path, ref={(CODE, D2): 200000})
+    log = _FillLog()
+    order = _order(20000)
+    order.participation_origin_qty = 20000
+    out = book.fill(order=order, day=D2, day_volume=48000, day_open=None, lot=100,
+                    fill_fn=log, bar_time=datetime(2026, 7, 30),
+                    total_cap_qty=500)
+    assert out.filled_qty == 500
+    assert out.remaining == 0                       # 超出上限部分丢弃
+    assert sum(q for q, _p, _v in log.calls) == 500
+    assert book.reserved_cash() == Decimal("0")     # 被裁掉的量不占现金
+    res = book.result()
+    assert res["amount_cap_dropped_qty"] == 19500
+    assert res["amount_cap_trimmed_signals"] == 1
+    assert "participation_amount_capped" in [
+        e.gate for e in book.recorder.drain()]
+
+
 
 def test_reader_uses_share_volume_and_vwap_price(tmp_path):
     """VWAP = 成交额 / 成交量；缺成交额时回落 (O+H+L+C)/4 并标注 price_source。"""

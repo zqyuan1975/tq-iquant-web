@@ -3741,9 +3741,20 @@ class BacktestEngine:
                 portfolio.note_trade(trade)
             return trade
 
+        # 单笔金额上限必须按**父订单累计**校验（2026-12-23 修复）：切成 N 片后
+        # 每片都过一次 execute，而 cap_quantity 的单笔上限只看本片金额 → 切片天然
+        # 绕开 max_order_amount（1 亿实验里 B 版单信号买入 2.25M，是 800k 上限的
+        # 2.8 倍）。这里按信号价把上限折成股数，交给 book 累计裁剪。
+        _cap_qty = None
+        _moa = (exposure or {}).get("max_order_amount")
+        _px = getattr(order, "price", None)
+        if _moa is not None and Decimal(_moa) > 0 and _px and _px > 0:
+            _cap_qty = int((Decimal(_moa) / Decimal(_px)) // lot) * lot
+
         return participation.fill(
             order=order, day=t.date(), day_volume=day_volume,
-            day_open=day_open, lot=lot, fill_fn=_fill_fn, bar_time=t)
+            day_open=day_open, lot=lot, fill_fn=_fill_fn, bar_time=t,
+            total_cap_qty=_cap_qty)
 
     def _limit_rule_for(self, code: str, t: datetime, stock_names, first_bar_date,
                         run_first_date, truncation_warned):

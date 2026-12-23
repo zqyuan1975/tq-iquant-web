@@ -368,6 +368,9 @@ class ParticipationBook:
             "bar_cap_limited_slices": 0,
             #: 跨日残量信号数（首次溢出到第二个交易日时记 1）
             "carried_signals": 0,
+            #: 被「父订单单笔金额上限」裁掉的股数与触发信号数（切片不得绕开上限）
+            "amount_cap_dropped_qty": 0,
+            "amount_cap_trimmed_signals": 0,
         }
         self._fallback_dates: List[str] = []
         self._price_source: Dict[str, int] = {"vwap": 0, "ohlc4": 0}
@@ -437,11 +440,17 @@ class ParticipationBook:
         lot: int,
         fill_fn: Callable[[int, Decimal, int], Optional[object]],
         bar_time=None,
+        total_cap_qty: Optional[int] = None,
     ) -> FillOutcome:
         """对一个 BUY 订单执行当日切片填充。
 
         ``fill_fn(qty, price, bar_volume)`` 由引擎提供：把本切片的价格/量喂给
         dispatcher 并调用 ``ExecutionEngine.execute``，返回成交事件或 None。
+
+        ``total_cap_qty``（可选）：该**父订单**的累计股数上限（单笔金额上限按
+        信号价折算）。切片让每片单独过一次 ``execute``，而执行层的单笔上限只看
+        本片金额，等于天然绕开 ``max_order_amount``；故必须在此按信号累计裁剪，
+        超出部分直接丢弃（不成交、不预留、不跨日）。
         """
         cfg = self.config
         code = str(order.stock_code)
@@ -453,6 +462,33 @@ class ParticipationBook:
         item = self._signal(order, day)
         days_used = int(getattr(order, "participation_days_used", 0) or 0)
         origin_qty = remaining
+
+        # 父订单累计上限裁剪（见 docstring）：已成交 = 父订单初始量 − 当前剩余量
+        filled_before = max(
+            int(getattr(order, "participation_origin_qty", 0) or 0) - remaining, 0)
+        if total_cap_qty is not None:
+            allowed = max(int(total_cap_qty) - filled_before, 0) // lot * lot
+            if allowed < remaining:
+                dropped = remaining - allowed
+                self._stats_extra["amount_cap_dropped_qty"] += dropped
+                self._stats_extra["amount_cap_trimmed_signals"] += 1
+                self.recorder.record(
+                    gate="participation_amount_capped", layer="execution",
+                    action="cancel",
+                    portfolio_id=int(order.portfolio_id or 0),
+                    strategy_id=order.strategy_id, stock_code=code,
+                    bar_time=bar_time, requested_qty=remaining, final_qty=allowed,
+                    param_name="max_order_amount",
+                    message=("单笔金额上限按父订单累计裁剪：已成交 %d 股 + 本日上限 %d 股"
+                             "，超出 %d 股直接丢弃（切片不得绕开单笔上限）"
+                             % (filled_before, allowed, dropped)),
+                )
+                remaining = allowed
+                if remaining <= 0:
+                    self._reserved.pop(key, None)
+                    self._close_signal(item, "completed")
+                    self._stats["completed_signals"] += 1
+                    return FillOutcome("filled", 0, 0, days_used, 0)
 
         prev5d = self.volume_ref_by_day.get((code, day))
         day_cap = None
