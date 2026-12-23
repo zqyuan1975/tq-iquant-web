@@ -192,3 +192,106 @@ def test_health_suspend_blocks_new_lending_without_releasing_lots():
     engine._capital_health_blocked = False
     assert engine._buy_available_cash(ports[1]) == Decimal("64000.00")
     assert cfg["book"].total_outstanding() == outstanding
+
+
+# ---------------------------------------------------------------------------
+# L：capital_enforce_mode off|warn|block（2026-12-23，默认 warn 只告警不阻断）
+# ---------------------------------------------------------------------------
+
+def test_default_mode_is_warn_on_real_engine():
+    """真实引擎默认档位 = warn（只告警不阻断），不改 capital_enforce_enabled 语义。"""
+    from core.tests.unit.test_live_engine import (
+        _db_factory, _make_dispatcher, _make_engine, _portfolio_single, _Recorder,
+    )
+    factory, _ = _db_factory()
+    port, _ = _portfolio_single()
+    rec = _Recorder()
+    disp, _ = _make_dispatcher(rec)
+    engine = _make_engine(disp, factory, port)
+    assert engine._capital_enforce_mode == "warn"
+
+
+def test_identity_block_only_enforced_in_block_mode():
+    """对账失败态：warn 不阻断买入，block 才返回 0（off 亦不阻断）。"""
+    cfg = _build()
+    ports = [_port(1, 50000), _port(2, 10000), _port(3, 10000)]
+    engine = _engine(cfg, True, ports)
+    engine._capital_reconcile_block = "2,3"
+    engine._capital_enforce_mode = "warn"
+    assert engine._buy_available_cash(ports[1]) == Decimal("64000.00")
+
+    engine._capital_enforce_mode = "block"
+    assert engine._buy_available_cash(ports[1]) == Decimal("0")
+
+    engine._capital_enforce_mode = "off"
+    assert engine._buy_available_cash(ports[1]) == Decimal("64000.00")
+
+
+def test_reconcile_warn_mode_alerts_without_blocking(monkeypatch):
+    """warn 档：对账失败只发 risk 事件（action=warn），不置阻断。"""
+    import core.engine.live_engine as le
+
+    cfg = _build()
+    ports = [_port(1, 50000), _port(2, 10000), _port(3, 10000)]
+    engine = _engine(cfg, True, ports)
+    engine._capital_enforce_mode = "warn"
+    engine._capital_reconcile_inputs = lambda: {}
+    engine._persist_risk_decision = lambda payload: None
+    events = []
+    engine._emit = lambda kind, payload: events.append((kind, payload))
+    monkeypatch.setattr(le, "reconcile_capital", lambda **k: {
+        "blocking": [2, 3],
+        "items": [{"id": 2, "name": "现金守恒"}, {"id": 3, "name": "持仓市值"}],
+    })
+    engine._maybe_reconcile_capital = MethodType(
+        le.LiveEngine._maybe_reconcile_capital, engine)
+
+    engine._maybe_reconcile_capital(None)
+
+    assert engine._capital_reconcile_block == "2,3"      # 记录失败明细
+    assert engine._buy_available_cash(ports[1]) == Decimal("64000.00")  # 不阻断
+    assert events and events[0][1]["action"] == "warn"
+    assert "不阻断买入" in events[0][1]["message"]
+
+
+def test_reconcile_block_mode_stops_new_buys(monkeypatch):
+    """block 档保持旧行为：对账失败即返回 0 停止新增买入。"""
+    import core.engine.live_engine as le
+
+    cfg = _build()
+    ports = [_port(1, 50000), _port(2, 10000), _port(3, 10000)]
+    engine = _engine(cfg, True, ports)
+    engine._capital_enforce_mode = "block"
+    engine._capital_reconcile_inputs = lambda: {}
+    engine._persist_risk_decision = lambda payload: None
+    events = []
+    engine._emit = lambda kind, payload: events.append((kind, payload))
+    monkeypatch.setattr(le, "reconcile_capital", lambda **k: {
+        "blocking": [2], "items": [{"id": 2, "name": "现金守恒"}],
+    })
+    engine._maybe_reconcile_capital = MethodType(
+        le.LiveEngine._maybe_reconcile_capital, engine)
+
+    engine._maybe_reconcile_capital(None)
+
+    assert engine._buy_available_cash(ports[1]) == Decimal("0")
+    assert events and events[0][1]["action"] == "block"
+
+
+def test_reconcile_off_mode_skips_check(monkeypatch):
+    """off 档：连恒等式都不跑（零开销）。"""
+    import core.engine.live_engine as le
+
+    cfg = _build()
+    ports = [_port(1, 50000), _port(2, 10000), _port(3, 10000)]
+    engine = _engine(cfg, True, ports)
+    engine._capital_enforce_mode = "off"
+    called = []
+    monkeypatch.setattr(le, "reconcile_capital",
+                        lambda **k: called.append(1) or {"blocking": [], "items": []})
+    engine._maybe_reconcile_capital = MethodType(
+        le.LiveEngine._maybe_reconcile_capital, engine)
+
+    engine._maybe_reconcile_capital(None)
+
+    assert called == []

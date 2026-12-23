@@ -1170,6 +1170,18 @@ class LiveEngine:
         self._capital_enforce_enabled = bool(
             capital_enforce_enabled and self._capital_enforce)
         self._capital_enforce_checked_at = 0.0
+        # G2 强度档（2026-12-23 问题 L）：资金对账恒等式的处置级别
+        # off | warn（默认，只告警不阻断）| block（对账失败即停新增买入）。
+        # 不改 ``capital_enforce_enabled`` 的既有语义（拼盘借据强开/关闭），
+        # 只决定「对账失败时是否拦买入」。
+        _enforce_mode = str(
+            _trade_cfg.get("capital_enforce_mode") or "warn").strip().lower()
+        if _enforce_mode not in ("off", "warn", "block"):
+            logger.warning(
+                "capital_enforce_mode=%r 非法，回退 warn（只告警不阻断）",
+                _enforce_mode)
+            _enforce_mode = "warn"
+        self._capital_enforce_mode = _enforce_mode
         # G3：拼盘健康状态为 SUSPENDED/RETIRED 时暂停新增借出（不释放已有借据，
         # 也不强制平仓）；恢复由人工确认后下一次节流刷新自动解除。
         self._capital_health_blocked = False
@@ -11246,12 +11258,18 @@ class LiveEngine:
         }
 
     def _maybe_reconcile_capital(self, bar) -> None:
-        """G2：强开时 30s 节流跑 0019 恒等式；阻断类失败 → 停止新增买入。
+        """G2：强开时 30s 节流跑 0019 恒等式；按 ``capital_enforce_mode`` 处置。
 
+        2026-12-23（问题 L）：新增 ``capital_enforce_mode``（默认 **warn**）——
+        - ``off``  ：不跑恒等式（零开销，相当于关掉这条对账）；
+        - ``warn`` ：跑并告警（risk 事件落库 + 日志），**不阻断**买入（默认）；
+        - ``block``：跑并在阻断类失败时停止新增买入（旧行为）。
+        ``capital_enforce_enabled`` 的既有语义不变（拼盘借据强开/关闭）。
         失败只影响买入额度，不撤单、不强平；恢复通过自动消除（下一轮对账）。
-        开关关闭时完全不执行（零开销、零行为变化）。
         """
         if not self._capital_enforce_enabled or self._capital_enforce is None:
+            return
+        if getattr(self, "_capital_enforce_mode", "warn") == "off":
             return
         now = time.monotonic()
         if now - self._capital_reconcile_at < 30:
@@ -11267,18 +11285,33 @@ class LiveEngine:
         if block == self._capital_reconcile_block:
             return
         self._capital_reconcile_block = block
+        mode = getattr(self, "_capital_enforce_mode", "warn")
         if block:
             names = [it["name"] for it in report["items"]
                      if it["id"] in report["blocking"]]
-            self._emit("risk", {
+            # warn 档（默认）：只告警不阻断 —— 事件里写明「未阻断」避免误判。
+            action = "block" if mode == "block" else "warn"
+            suffix = ("停止新增买入" if mode == "block"
+                      else "仅告警（capital_enforce_mode=warn），不阻断买入")
+            payload = {
                 "gate": "capital_reconcile",
                 "rule": "identity_block",
-                "action": "block",
+                "action": action,
                 "session_id": self.session_id,
                 "final_qty": None,
-                "message": ("资金对账失败（%s）：%s；停止新增买入"
-                            % (block, "、".join(names))),
-            })
+                "message": ("资金对账失败（%s）：%s；%s"
+                            % (block, "、".join(names), suffix)),
+            }
+            self._emit("risk", payload)
+            if mode == "warn":
+                logger.warning(
+                    "capital reconcile identity failed (%s): %s → warn only, "
+                    "买入未阻断 (session %s)",
+                    block, "、".join(names), self.session_id)
+                try:
+                    self._persist_risk_decision(payload)
+                except Exception:  # noqa: BLE001
+                    logger.debug("persist capital warn failed", exc_info=True)
         else:
             self._emit("risk", {
                 "gate": "capital_reconcile",
@@ -14770,10 +14803,12 @@ class LiveEngine:
         G1（默认关）：绑定拼盘且会话开关打开时，再叠加借据净额（借入 + /
         贷出 −）；借据按未归还余额实时计算，kill switch 释放后立即归零。
 
-        G2（默认关）：强开状态下对账失败（(2)(3)(4)(6)）期间返回 0，停止新增
-        买入；不撤单、不强平，下一轮对账通过后自动恢复。
+        G2（问题 L，2026-12-23）：``capital_enforce_mode`` 决定阻断强度——默认
+        ``warn``（只告警不阻断），``block`` 才在对账失败（(2)(3)(4)(6)）期间返回 0
+        停止新增买入，``off`` 连对账都不跑；不撤单、不强平，下一轮对账通过后自动恢复。
         """
-        if self._capital_enforce_enabled and self._capital_reconcile_block:
+        if (self._capital_enforce_enabled and self._capital_reconcile_block
+                and getattr(self, "_capital_enforce_mode", "warn") == "block"):
             return Decimal("0")
         avail = (portfolio.account.cash
                  - self._reserved_buy_cash(portfolio.portfolio_id)
