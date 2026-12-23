@@ -352,6 +352,8 @@ PARTICIPATION_GRANULARITIES = ("5m", "1m")
 PARTICIPATION_DEFAULT_RATIO = 0.10
 PARTICIPATION_DEFAULT_MAX_DAYS = 3
 PARTICIPATION_DEFAULT_MIN_SLICE_AMOUNT = 20000.0
+#: v2 分层：单根 bar 可吃「当日剩余额度」的比例（默认 0.10）
+PARTICIPATION_DEFAULT_BAR_SHARE = 0.10
 
 
 def resolve_participation(req, ps=None) -> dict:
@@ -400,6 +402,12 @@ def resolve_participation(req, ps=None) -> dict:
                    if getattr(req, "participation_min_slice_amount", None) is not None
                    else getattr(ps, "participation_min_slice_amount", None),
                    PARTICIPATION_DEFAULT_MIN_SLICE_AMOUNT)
+    bar_share = _f(getattr(req, "participation_bar_share", None)
+                   if getattr(req, "participation_bar_share", None) is not None
+                   else getattr(ps, "participation_bar_share", None),
+                   PARTICIPATION_DEFAULT_BAR_SHARE)
+    if not (0 < bar_share <= 1):
+        bar_share = PARTICIPATION_DEFAULT_BAR_SHARE
     return {
         "enabled": enabled,
         "source": source,
@@ -407,6 +415,7 @@ def resolve_participation(req, ps=None) -> dict:
         "granularity": gran,
         "max_days": max(0, max_days),
         "min_slice_amount": max(0.0, min_slice),
+        "bar_share": bar_share,
     }
 
 
@@ -7594,6 +7603,7 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         _p_cfg = resolve_participation(req, ps)
         portfolio.daily_participation_enabled = bool(_p_cfg["enabled"])
         portfolio.daily_participation_ratio = Decimal(str(_p_cfg["ratio"]))
+        portfolio.participation_bar_share = Decimal(str(_p_cfg["bar_share"]))
         portfolio.intraday_granularity = _p_cfg["granularity"]
         portfolio.participation_max_days = int(_p_cfg["max_days"])
         portfolio.participation_min_slice_amount = Decimal(

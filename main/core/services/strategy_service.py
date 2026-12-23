@@ -170,6 +170,8 @@ def serialize_portfolio(db: Session, p: PortfolioStrategy) -> dict:
             getattr(p, "daily_participation_enabled", False)),
         "daily_participation_ratio": float(
             getattr(p, "daily_participation_ratio", None) or 0.10),
+        "participation_bar_share": float(
+            getattr(p, "participation_bar_share", None) or 0.10),
         "intraday_granularity": (
             getattr(p, "intraday_granularity", None) or "5m"),
         "participation_max_days": int(
@@ -279,8 +281,8 @@ def _apply_portfolio_fields(p: PortfolioStrategy, req) -> None:
     # 每日参与率 + 跨日累积（2026-12-23，默认关闭）：请求未携带 → 不动已有值；
     # 显式 False/0 是合法配置（关闭），必须原样落库而不是当成「未携带」。
     for _name in ("daily_participation_enabled", "daily_participation_ratio",
-                  "intraday_granularity", "participation_max_days",
-                  "participation_min_slice_amount"):
+                  "participation_bar_share", "intraday_granularity",
+                  "participation_max_days", "participation_min_slice_amount"):
         if _field_sent(req, _name) and getattr(req, _name, None) is not None:
             setattr(p, _name, getattr(req, _name))
     # W2 仓位模型 + 现金管理（请求携带默认值，按值落库）

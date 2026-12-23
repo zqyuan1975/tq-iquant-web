@@ -226,6 +226,7 @@ class PortfolioCreate(BaseModel):
     # （编辑不动已有值，新建由 ORM 默认兜底）；显式值按值落库。
     daily_participation_enabled: bool | None = None
     daily_participation_ratio: float | None = None
+    participation_bar_share: float | None = None
     intraday_granularity: str | None = None
     participation_max_days: int | None = None
     participation_min_slice_amount: float | None = None
@@ -592,6 +593,9 @@ def _validate_portfolio(req: PortfolioCreate, db: Session) -> str | None:
     _p_ratio = getattr(req, "daily_participation_ratio", None)
     if _p_ratio is not None and not (0 < _p_ratio <= 1):
         return f"daily_participation_ratio 必须在 (0,1]，收到 {_p_ratio}"
+    _p_share = getattr(req, "participation_bar_share", None)
+    if _p_share is not None and not (0 < _p_share <= 1):
+        return f"participation_bar_share 必须在 (0,1]，收到 {_p_share}"
     if getattr(req, "intraday_granularity", None) not in (None, "5m", "1m"):
         return (f"intraday_granularity 仅支持 5m/1m（None=不改），"
                 f"收到 {getattr(req, 'intraday_granularity', None)!r}")

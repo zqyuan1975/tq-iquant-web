@@ -35,11 +35,18 @@ from .market_rules import exchange_dir_for_code
 logger = logging.getLogger(__name__)
 
 #: 模型版本（写入 params_snapshot / validation_json，避免与旧结果混比）。
-PARTICIPATION_MODEL_VERSION = "daily_participation_v1"
+#: v2（2026-12-23 晚）：bar 级额度改为「日级额度的日内分摊」，不再是
+#: 「ratio × 该 bar 量」——旧口径把 10% 乘了两次（日内实际只有全天约 0.21%），
+#: 与 v1 结果不可混比。
+PARTICIPATION_MODEL_VERSION = "daily_participation_v2"
 
 DEFAULT_RATIO = Decimal("0.10")
 DEFAULT_GRANULARITY = "5m"
 DEFAULT_MAX_DAYS = 3
+#: 单根 bar 最多吃掉「当日剩余额度」的比例：日级额度是唯一约束，bar 级只是它的
+#: 日内分摊。默认 10% → 单 bar 约「1% 当日量」（5m 粒度下约为该 bar 自身量的
+#: 一半），正常单量 1~2 片完成；被额度约束的单按 10% 递减、日内多片/跨日完成。
+DEFAULT_BAR_SHARE = Decimal("0.10")
 #: 单笔切片最小金额（元）：低于它的切片不切（否则「最低佣金 5 元」会把成本打爆，
 #: 一笔 2000 元切片付 5 元佣金 = 25bps，模型会算出虚假的高成本）。
 DEFAULT_MIN_SLICE_AMOUNT = Decimal("20000")
@@ -78,6 +85,8 @@ class ParticipationConfig:
     granularity: str = DEFAULT_GRANULARITY
     max_days: int = DEFAULT_MAX_DAYS
     min_slice_amount: Decimal = DEFAULT_MIN_SLICE_AMOUNT
+    #: 单根 bar 可吃「当日剩余额度」的比例（0,1]（v2 分层参数）。
+    bar_share: Decimal = DEFAULT_BAR_SHARE
     #: 分钟根目录（``vipdoc`` 或其父目录）；None = 由 reader 用引擎配置推导。
     minute_root: Optional[str] = None
 
@@ -105,6 +114,10 @@ class ParticipationConfig:
                                    DEFAULT_MAX_DAYS))
         except (TypeError, ValueError):
             max_days = DEFAULT_MAX_DAYS
+        share = _to_decimal(
+            getattr(portfolio, "participation_bar_share", None), DEFAULT_BAR_SHARE)
+        if share is None or share <= 0 or share > 1:
+            share = DEFAULT_BAR_SHARE
         root = minute_root or getattr(portfolio, "minute_root", None)
         return cls(
             enabled=bool(getattr(portfolio, "daily_participation_enabled", False)),
@@ -112,6 +125,7 @@ class ParticipationConfig:
             granularity=gran,
             max_days=max(max_days, 0),
             min_slice_amount=min_amt,
+            bar_share=share,
             minute_root=str(root) if root else None,
         )
 
@@ -123,6 +137,7 @@ class ParticipationConfig:
             "intraday_granularity": self.granularity,
             "participation_max_days": int(self.max_days),
             "participation_min_slice_amount": float(self.min_slice_amount),
+            "participation_bar_share": float(self.bar_share),
             "minute_root": self.minute_root,
         }
 
@@ -341,11 +356,19 @@ class ParticipationBook:
             "expired_signals": 0,
             "cancelled_signals": 0,
             "completed_signals": 0,
+            #: 当日额度用尽而停止成交的次数（订单·日）＝「被当日额度卡住」
+            "day_cap_exhausted": 0,
         }
         self._daily_rates: List[float] = []
         #: 退化成交的**交易日集合**（去重）与该退化路径的尝试次数（订单·日）
         self._fallback_days_set: set = set()
-        self._stats_extra = {"fallback_order_days": 0}
+        self._stats_extra = {
+            "fallback_order_days": 0,
+            #: 被 bar 级分摊上限卡住（成交 < 剩余）的切片数
+            "bar_cap_limited_slices": 0,
+            #: 跨日残量信号数（首次溢出到第二个交易日时记 1）
+            "carried_signals": 0,
+        }
         self._fallback_dates: List[str] = []
         self._price_source: Dict[str, int] = {"vwap": 0, "ohlc4": 0}
         self._fill_days_per_signal: List[int] = []
@@ -496,8 +519,8 @@ class ParticipationBook:
             qty = remaining
             if day_cap is not None:
                 qty = min(qty, day_cap)
-            per_bar_cap = int(cfg.ratio * Decimal(day_vol)) if day_vol > 0 else qty
-            qty = min(qty, per_bar_cap)
+            # v2：日级额度是唯一约束。此前这里还乘了一次「ratio × 当日全天量」，
+            # 既重复乘比例，又用了**当日**成交量（开盘时不可知的未来信息）。
             qty = qty // lot * lot
             if qty > 0 and day_open and day_open > 0:
                 trade = fill_fn(qty, day_open, day_vol)
@@ -508,22 +531,40 @@ class ParticipationBook:
                     self._price_source["ohlc4"] += 1
         else:
             cap_used = 0
-            for sl in slices:
+            n_slices = len(slices)
+            for idx, sl in enumerate(slices):
                 if remaining <= 0:
                     break
                 if sl.volume <= 0:
                     continue          # 零量 bar 不成交（停牌/无成交分钟）
-                bar_cap = int(cfg.ratio * Decimal(int(sl.volume))) // lot * lot
-                if bar_cap <= 0:
-                    continue
                 if day_cap is not None:
                     left = day_cap - cap_used
                     if left <= 0:
+                        # 当日额度用尽：本日不再成交，残量顺延（留痕，供统计
+                        # 「有多少笔被当日额度卡住」）
+                        self._stats["day_cap_exhausted"] += 1
                         break
+                    # v2 分层（2026-12-23 修）：**日级额度是唯一约束**。单根 bar
+                    # 的成交上限 = 当日剩余额度在剩余可交易 bar 上均摊（下限，
+                    # 避免尾部几根挤爆）× 单根 bar 可吃比例 bar_share（上限），
+                    # 再与剩余额度/剩余股数取小。旧口径「ratio × 该 bar 量」把
+                    # 同一个 10% 乘了两次（5m 粒度下日内实际仅剩全天约 0.21%）。
+                    slots_left = max(n_slices - idx, 1)
+                    bar_cap = max(left // slots_left,
+                                  int(day_cap * cfg.bar_share))
                     bar_cap = min(bar_cap, left)
+                else:
+                    # 无前 5 日历史（新股/区间首日）：无日级额度可摊，退回
+                    # 「该 bar 量 × ratio」这一保守物理口径（只会更少，不放大）。
+                    bar_cap = int(cfg.ratio * Decimal(int(sl.volume)))
+                bar_cap = bar_cap // lot * lot
+                if bar_cap <= 0:
+                    continue
                 qty = min(remaining, bar_cap) // lot * lot
                 if qty <= 0:
                     continue
+                if day_cap is not None and qty < remaining:
+                    self._stats_extra["bar_cap_limited_slices"] += 1
                 notional = Decimal(qty) * sl.price
                 # 切片过碎保护：本可切更多但单笔金额过小 → 本 bar 不切（攒到后续
                 # bar）；若剩余量本身就不足最小金额，则一次性成交（无可再分）。
@@ -574,6 +615,10 @@ class ParticipationBook:
 
         # 残量顺延：本日「实际尝试过」才消耗一天预算（停牌/无数据已在上面 return）
         days_used += 1
+        if days_used == 1:
+            # 首个可交易日没能做完 → 该信号确实被容量约束「跨日」了（每信号记一次；
+            # 纯停牌日不消耗天数，故不会误计）
+            self._stats_extra["carried_signals"] += 1
         self._reserve(key, remaining, last_price or day_open)
         if cfg.max_days > 0 and days_used >= cfg.max_days:
             self._stats["expired_signals"] += 1
@@ -638,6 +683,7 @@ class ParticipationBook:
         out = dict(self._stats)
         out["fallback_days"] = len(self._fallback_days_set)
         out.update(self._stats_extra)
+        signals_total = len(self._signals)
         out.update({
             "model_version": PARTICIPATION_MODEL_VERSION,
             "enabled": True,
@@ -645,6 +691,11 @@ class ParticipationBook:
             "intraday_granularity": self.config.granularity,
             "participation_max_days": int(self.config.max_days),
             "participation_min_slice_amount": float(self.config.min_slice_amount),
+            "participation_bar_share": float(self.config.bar_share),
+            "signals_total": signals_total,
+            #: 因容量被跨日的信号占比（跨日信号 / 全部信号）
+            "carried_ratio": (self._stats_extra["carried_signals"] / signals_total
+                              if signals_total else None),
             "daily_participation_p50": _percentile(rates, 0.50),
             "daily_participation_p90": _percentile(rates, 0.90),
             "daily_participation_max": rates[-1] if rates else None,
@@ -655,8 +706,10 @@ class ParticipationBook:
             "fallback_days_list": list(self._fallback_dates),
             "missing_files": dict(self.reader.missing),
             "open_reservations": len(self._reserved),
-            "note": ("单根 bar 上限 = ratio × 该 bar 成交量；当日累计上限 = ratio × "
-                     "前 5 个交易日日均量（不含当日，无前视）；成交价取该 bar 量加权"
-                     "均价，缺金额时用 (O+H+L+C)/4 并以 price_source 标注"),
+            "note": ("v2 分层：日级参与率是唯一约束（当日累计上限 = ratio × 前 5 个"
+                     "交易日日均量，不含当日，无前视）；单根 bar 上限 = 当日剩余额度"
+                     "在剩余 bar 上均摊 与 participation_bar_share × 当日额度 取大，"
+                     "再与剩余额度/剩余股数取小。成交价取该 bar 量加权均价，缺金额时"
+                     "用 (O+H+L+C)/4 并以 price_source 标注"),
         })
         return out

@@ -98,10 +98,12 @@ class PortfolioStrategy(Base):
     # same_day_bar，旧行为逐字不变。run 级显式选择优先于本字段。
     slippage_caliber = Column(String(16), nullable=True)
     # 每日参与率 + 跨日累积成交模型（2026-12-23，全部默认关闭）：开启后回测的 BUY
-    # 按「单 bar 参与率 + 前 5 日均量当日上限」切成多笔成交，残量跨交易日累积。
+    # 按「日级参与率额度 + 日内 bar 分摊」切成多笔成交，残量跨交易日累积。
     #   daily_participation_enabled  显式开关（默认 0=关闭，撮合逐位等于旧行为）
-    #   daily_participation_ratio    参与率（单 bar 与该 bar 量、当日累计与前 5 日
-    #                                均量的同一比例，默认 0.10）
+    #   daily_participation_ratio    日级参与率（当日累计上限 = 该比例 × 前 5 个
+    #                                交易日日均量，默认 0.10；v2 起是唯一约束）
+    #   participation_bar_share      单根 bar 最多吃掉「当日剩余额度」的比例
+    #                                （默认 0.10；日内分摊，不再与 bar 自身量相乘）
     #   intraday_granularity         日内成交粒度：5m（读 .lc5，默认）/ 1m（.lc1）
     #   participation_max_days       残量最多顺延几个交易日（默认 3；0=不限）
     #   participation_min_slice_amount 单笔切片最小金额（默认 2 万元，避免最低佣金
@@ -109,6 +111,8 @@ class PortfolioStrategy(Base):
     daily_participation_enabled = Column(
         Boolean, default=False, server_default="0", nullable=False)
     daily_participation_ratio = Column(
+        Numeric(5, 4), default=0.10, server_default="0.1000", nullable=False)
+    participation_bar_share = Column(
         Numeric(5, 4), default=0.10, server_default="0.1000", nullable=False)
     intraday_granularity = Column(
         String(4), default="5m", server_default="5m", nullable=False)

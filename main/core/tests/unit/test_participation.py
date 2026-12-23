@@ -241,8 +241,10 @@ def test_zero_volume_bars_inside_day_are_skipped(tmp_path):
     log = _FillLog()
     out = book.fill(order=_order(500), day=D2, day_volume=5000, day_open=None,
                     lot=100, fill_fn=log, bar_time=datetime(2026, 7, 30))
-    assert out.filled_qty == 500          # 后 5 根 × 100 股
-    assert len(log.calls) == 5
+    assert out.filled_qty == 500          # 全额成交（后 5 根有量的 bar 承担）
+    assert out.status == "filled"
+    # 零量 bar 一根都没成交；有量的 bar 按 v2 分摊（额度 1000 / 剩余 5 根 = 200/片）
+    assert [q for q, _p, _v in log.calls] == [200, 200, 100]
 
 
 def test_missing_granularity_falls_back_to_daily_open(tmp_path):
@@ -267,14 +269,78 @@ def test_missing_granularity_falls_back_to_daily_open(tmp_path):
 # --------------------------------------------------------------------------
 
 def test_volume_unit_is_shares_not_lots(tmp_path):
-    """bar 量 1000 股 × 10% = 100 股（1 手）；若把 1000 当成手会放大 100 倍。"""
+    """前 5 日均量 1000 **股** × 10% = 100 股（1 手）；当成 1000 手会放大 100 倍。"""
     write_minute_file(tmp_path, CODE, five_min_rows(D2, volume=1000, bars=1), "lc5")
-    book = _book(tmp_path)
+    book = _book(tmp_path, ref={(CODE, D2): 1000})
     log = _FillLog()
     out = book.fill(order=_order(1000), day=D2, day_volume=1000, day_open=None,
                     lot=100, fill_fn=log, bar_time=datetime(2026, 7, 30))
     assert out.filled_qty == 100
     assert log.calls[0] == (100, Decimal("10.0"), 1000)
+
+
+# --------------------------------------------------------------------------
+# 4b. v2 分层：日级额度是唯一约束，bar 级只是日内分摊
+# --------------------------------------------------------------------------
+
+def test_bar_cap_is_allocation_of_day_quota_not_bar_volume(tmp_path):
+    """v2：单 bar 上限 = bar_share × 当日额度，**不再**乘该 bar 自身成交量。
+
+    夹具：48 根 5m、每根 1000 股（全天 48000 股）、前 5 日均量 200000 股、
+    ratio=0.1 → 当日额度 20000 股；bar_share=0.1 → 单 bar 上限 2000 股。
+    旧口径（ratio × bar 量 = 100 股）会切成 200 片，v2 只需 10 片。
+    """
+    write_minute_file(tmp_path, CODE, five_min_rows(D2, volume=1000), "lc5")
+    book = _book(tmp_path, ref={(CODE, D2): 200000})
+    log = _FillLog()
+    out = book.fill(order=_order(20000), day=D2, day_volume=48000, day_open=None,
+                    lot=100, fill_fn=log, bar_time=datetime(2026, 7, 30))
+    assert out.filled_qty == 20000          # 当日额度全部用完
+    assert len(log.calls) == 10             # 2000 股/片，10 片
+    assert all(q == 2000 for q, _p, _v in log.calls)
+
+
+def test_bar_share_bounds_single_bar_take(tmp_path):
+    """bar_share 越小，单根 bar 吃得越少：0.05 → 单 bar 1000 股（额度 20000）。"""
+    write_minute_file(tmp_path, CODE, five_min_rows(D2, volume=1000), "lc5")
+    book = _book(tmp_path, ref={(CODE, D2): 200000},
+                 cfg=_cfg(bar_share=Decimal("0.05")))
+    log = _FillLog()
+    out = book.fill(order=_order(20000), day=D2, day_volume=48000, day_open=None,
+                    lot=100, fill_fn=log, bar_time=datetime(2026, 7, 30))
+    assert out.filled_qty == 20000
+    assert len(log.calls) == 20
+    assert all(q == 1000 for q, _p, _v in log.calls)
+
+
+def test_normal_order_completes_in_one_or_two_slices(tmp_path):
+    """正常单量（远小于当日额度）：1~2 片完成，不因 bar 量小而碎成几十片。"""
+    write_minute_file(tmp_path, CODE, five_min_rows(D2, volume=1000), "lc5")
+    book = _book(tmp_path, ref={(CODE, D2): 500000})    # 额度 5 万股
+    log = _FillLog()
+    out = book.fill(order=_order(3000), day=D2, day_volume=48000, day_open=None,
+                    lot=100, fill_fn=log, bar_time=datetime(2026, 7, 30))
+    assert out.status == "filled" and out.filled_qty == 3000
+    assert len(log.calls) <= 2
+
+
+def test_day_cap_exhausted_and_carried_counters(tmp_path):
+    """当日额度用尽 → 残量跨日；统计 day_cap_exhausted 与 carried_signals。"""
+    write_minute_file(tmp_path, CODE,
+                      five_min_rows(D2) + five_min_rows(D3), "lc5")
+    book = _book(tmp_path, ref={(CODE, D2): 10000, (CODE, D3): 10000})
+    order = _order(5000)
+    order.participation_origin_qty = 5000
+    order.participation_first_day = D2
+    o2 = book.fill(order=order, day=D2, day_volume=48000, day_open=None, lot=100,
+                   fill_fn=_FillLog(), bar_time=datetime(2026, 7, 30))
+    assert o2.status == "deferred" and o2.filled_qty == 1000
+    res = book.result()
+    assert res["day_cap_exhausted"] >= 1
+    assert res["carried_signals"] == 1 and res["carried_ratio"] == 1.0
+    assert res["participation_bar_share"] == 0.1
+    assert res["model_version"] == "daily_participation_v2"
+
 
 
 def test_reader_uses_share_volume_and_vwap_price(tmp_path):

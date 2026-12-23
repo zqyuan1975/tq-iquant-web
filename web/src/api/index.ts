@@ -205,7 +205,8 @@ export interface PortfolioItem {
   slippage_impact_coef: number        // 滑点冲击系数（默认 0.10，封顶滑点 10%）
   // 每日参与率 + 跨日累积成交模型（2026-12-23，默认全关；关闭时撮合逐位等于旧行为）
   daily_participation_enabled?: boolean      // 总开关（默认 false）
-  daily_participation_ratio?: number         // 参与率（默认 0.10）：单 bar 与该 bar 量、当日累计与前5日均量同一比例
+  daily_participation_ratio?: number         // 日级参与率（默认 0.10）：当日累计上限 = 前5日均量 × 该比例
+  participation_bar_share?: number           // 单 bar 可吃当日剩余额度的比例（默认 0.10，v2 分层）
   intraday_granularity?: '5m' | '1m'         // 日内成交粒度（默认 5m 读 .lc5）
   participation_max_days?: number            // 残量最多顺延交易日（默认 3；0=不限）
   participation_min_slice_amount?: number    // 单笔切片最小金额元（默认 20000）
@@ -2067,6 +2068,7 @@ export interface BacktestRequest {
   // undefined=跟随组合配置；显式值只对本次回测生效（弹窗传 enabled 即本次强制）
   daily_participation_enabled?: boolean
   daily_participation_ratio?: number            // (0,1]
+  participation_bar_share?: number              // (0,1]，单 bar 分摊比例（v2）
   intraday_granularity?: '5m' | '1m'
   participation_max_days?: number               // ≥0，0=不限
   participation_min_slice_amount?: number       // ≥0（元）

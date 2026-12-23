@@ -314,16 +314,19 @@ class Portfolio:
         # 残量顺延切片 TTL（根 bar）：超期作废，不整单拒绝
         self.capacity_slice_ttl_bars: int = 3
         # 每日参与率 + 跨日累积成交模型（2026-12-23，全部默认关闭）：开启后 BUY
-        # 按「单 bar 参与率 + 前 5 日均量当日上限」切成多笔成交，残量跨交易日累积。
+        # 按「日级参与率额度 + 日内 bar 分摊」切成多笔成交，残量跨交易日累积。
         # 关闭时引擎不创建 book、不读分钟文件，撮合逐位等于改动前行为。
-        #   daily_participation_ratio：单 bar 与该 bar 量的比例 / 当日累计与前 5 日
-        #     均量的比例（同一比例，默认 10%）；
+        #   daily_participation_ratio：当日累计上限 = 该比例 × 前 5 个交易日日均量
+        #     （v2 起日级是**唯一**约束，默认 10%）；
+        #   participation_bar_share：单根 bar 最多吃掉「当日剩余额度」的比例
+        #     （默认 10%，即日内分摊，不再与 bar 自身量二次相乘）；
         #   intraday_granularity：日内成交粒度 "5m"（默认，读 .lc5）或 "1m"（.lc1）；
         #   participation_max_days：残量最多顺延几个交易日（默认 3，0=不限）；
         #   participation_min_slice_amount：单笔切片最小金额（默认 2 万元，避免
         #     最低佣金把过碎切片成本打爆）。
         self.daily_participation_enabled: bool = False
         self.daily_participation_ratio: Decimal = Decimal("0.10")
+        self.participation_bar_share: Decimal = Decimal("0.10")
         self.intraday_granularity: str = "5m"
         self.participation_max_days: int = 3
         self.participation_min_slice_amount: Decimal = Decimal("20000")
