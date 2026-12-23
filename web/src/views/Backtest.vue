@@ -4892,7 +4892,7 @@ watch(theme, () => {
                 <span class="field-label"></span>
                 <label class="switch-row">
                   <input type="checkbox" v-model="form.adaptive_slippage_enabled" data-field="adaptive_slippage_enabled" />
-                  <span class="field-hint">自适应滑点（默认勾选：临时开启市场冲击成本；不勾=用组合默认）</span>
+                  <span class="field-hint">自适应滑点（勾选=本次强制开启；取消勾选=本次强制关闭，不会回落到组合默认）</span>
                 </label>
               </div>
               <div class="field-row" v-if="form.adaptive_slippage_enabled">
@@ -4904,7 +4904,7 @@ watch(theme, () => {
                 <span class="field-label"></span>
                 <label class="switch-row">
                   <input type="checkbox" v-model="form.volume_limit_enabled" data-field="volume_limit_enabled" />
-                  <span class="field-hint">成交量约束（默认勾选，run 级覆盖；不勾=用组合默认）</span>
+                  <span class="field-hint">成交量约束（勾选=本次强制开启；取消勾选=本次强制关闭，不会回落到组合默认）</span>
                 </label>
               </div>
               <div class="field-row" v-if="form.volume_limit_enabled">
