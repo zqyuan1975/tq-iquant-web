@@ -2028,17 +2028,16 @@ async function submit() {
           ...(form.value.limit_fill_enabled ? { limit_fill_enabled: true } : {}),
           // 每日参与率 + 跨日累积（默认关 = 旧撮合）：显式携带 enabled 让本次回测
           // 只用弹窗选择、不被组合级默认悄悄打开；参数随开关一起下发。
-          {
-            daily_participation_enabled: !!form.value.daily_participation_enabled,
-            ...(form.value.daily_participation_enabled
-              ? {
-                  daily_participation_ratio: Number(form.value.daily_participation_ratio) / 100,
-                  intraday_granularity: form.value.intraday_granularity,
-                  participation_max_days: Number(form.value.participation_max_days),
-                  participation_min_slice_amount: Number(form.value.participation_min_slice_amount),
-                }
-              : {}),
-          },
+          daily_participation_enabled: !!form.value.daily_participation_enabled,
+          ...(form.value.daily_participation_enabled
+            ? {
+                daily_participation_ratio: Number(form.value.daily_participation_ratio) / 100,
+                intraday_granularity: form.value.intraday_granularity,
+                participation_max_days: Number(form.value.participation_max_days),
+                participation_min_slice_amount: Number(form.value.participation_min_slice_amount),
+              }
+            : {}),
+
           // 时点股票池：仅显式选择才覆盖，'' 保持原样（跟随组合，payload 与改动前一致）
           ...(form.value.pool_pit_enabled === 'on'
             ? { pool_pit_enabled: true }

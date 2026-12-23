@@ -203,6 +203,12 @@ export interface PortfolioItem {
   slippage_caliber?: 'same_day_bar' | 'prev5d_avg'  // 组合级滑点分母口径（NULL/缺省=旧行为 same_day_bar）；回测弹窗 run 级覆盖
   adaptive_slippage_enabled: boolean  // #4 自适应滑点（回测，默认关）：冲击随订单量占成交量比例上浮
   slippage_impact_coef: number        // 滑点冲击系数（默认 0.10，封顶滑点 10%）
+  // 每日参与率 + 跨日累积成交模型（2026-12-23，默认全关；关闭时撮合逐位等于旧行为）
+  daily_participation_enabled?: boolean      // 总开关（默认 false）
+  daily_participation_ratio?: number         // 参与率（默认 0.10）：单 bar 与该 bar 量、当日累计与前5日均量同一比例
+  intraday_granularity?: '5m' | '1m'         // 日内成交粒度（默认 5m 读 .lc5）
+  participation_max_days?: number            // 残量最多顺延交易日（默认 3；0=不限）
+  participation_min_slice_amount?: number    // 单笔切片最小金额元（默认 20000）
   position_sizing: string             // W2 仓位模型：dynamic（默认）|fixed
   daily_loss_basis: string            // 日内亏损熔断分母：equity（默认，昨收净值）|initial（初始资金）
   cash_enhance_enabled: boolean       // W2 现金管理增强（预留，默认关）
@@ -2057,6 +2063,13 @@ export interface BacktestRequest {
   market_gate_enabled?: boolean | null             // 市场多空门控 run 级三态覆盖（null/undefined=跟随组合）
   industry_settings?: Partial<IndustrySettings>     // 行业门控 run 级临时覆盖（undefined=跟随组合，不改配置）
   limit_fill_enabled?: boolean                  // 限价成交模型（默认关=旧行为；开启才按 low/high 穿越判成交并顺延）
+  // 每日参与率 + 跨日累积成交模型 run 级覆盖（2026-12-23，默认关）：
+  // undefined=跟随组合配置；显式值只对本次回测生效（弹窗传 enabled 即本次强制）
+  daily_participation_enabled?: boolean
+  daily_participation_ratio?: number            // (0,1]
+  intraday_granularity?: '5m' | '1m'
+  participation_max_days?: number               // ≥0，0=不限
+  participation_min_slice_amount?: number       // ≥0（元）
   pool_pit_enabled?: boolean | null             // 时点股票池 run 级三态覆盖（null/undefined=跟随组合；true=按成分调整表区间判当日成分）
   max_order_amount?: number                        // 策略单笔上限 run 级覆盖（undefined=跟随组合；0=本次不限额）
   loan_model_plan?: Record<string, unknown>        // 资金池 B3：L2 拼盘借贷计划（默认不带）
