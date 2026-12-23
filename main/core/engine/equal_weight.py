@@ -246,8 +246,35 @@ def plan_release_qty(
     return 0, "wait"
 
 
-def over_cap_positions(
-    positions: Dict[str, object],
+def resolve_order_amount_cap(ctx, strategy_fund) -> Optional[Decimal]:
+    """单笔金额硬上限 = min(max_order_amount, max_order_pct_equity × 策略资金)。
+
+    None/0 = 不限；等权模式恢复该闸后与普通审批段同式（语义：金额上限随
+    净值等比伸缩），用于等权定量后的整手削量。
+    """
+    cap = getattr(ctx, "max_order_amount", None)
+    cap = _dec(cap) if cap is not None else None
+    pct = getattr(ctx, "max_order_pct_equity", None)
+    pct = _dec(pct) if pct is not None else None
+    if pct is not None and pct > 0:
+        eq_cap = pct * _dec(strategy_fund)
+        cap = eq_cap if cap is None else min(cap, eq_cap)
+    if cap is not None and cap <= 0:
+        return None
+    return cap
+
+
+def cap_qty_by_amount(qty, price, cap, lot) -> int:
+    """按单笔金额上限整手向下削量；0 = 不足一手。"""
+    price = _dec(price)
+    cap = _dec(cap)
+    lot = int(lot or 1)
+    if cap is None or cap <= 0 or price is None or price <= 0 or qty <= 0:
+        return int(qty or 0)
+    return int(cap / price / lot) * lot
+
+
+def over_cap_positions(positions: Dict[str, object],
     *,
     price_of: Callable[[str], Optional[Decimal]],
     equity_eff,

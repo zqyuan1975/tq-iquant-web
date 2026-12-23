@@ -175,6 +175,22 @@ def test_release_batch_records_sell_proceeds_attribution():
     assert float(evs[0].actual_value) == 10000.0
 
 
+def test_order_amount_cap_shrinks_equal_weight_qty_and_leaves_cash():
+    """等权定量后再套单笔上限：整手削量、余量留现金、逐笔留痕。"""
+    port, ctx = _mk(cash=Decimal("10000"))
+    ctx.max_order_amount = Decimal("3000")
+    a, b = _buy("600000.SH"), _buy("600001.SH")
+    rec = DecisionRecorder()
+    _prepare(port, [a, b], rec)
+    # 等权目标 5000，费用感知复核后 400 股；上限 3000 → 300 股
+    assert (a.quantity, b.quantity) == (300, 300)
+    evs = [e for e in rec.drain() if e.gate == "order_amount_cap"]
+    assert len(evs) == 2
+    assert all(e.requested_qty == 400 and e.final_qty == 300 for e in evs)
+    # 削掉金额 = (400-300)×10 ×2 笔 = 2000
+    assert round(sum(float(e.actual_value) for e in evs), 2) == 2000.0
+
+
 def test_multi_portfolio_run_rejects_equal_weight_mode():
     """多组合共享现金池与实盘分账不一致 → 显式报错，不静默共用。"""
     port1, _ = _mk()

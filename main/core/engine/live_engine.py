@@ -48,9 +48,11 @@ from .cash_allocator import (
 from .equal_weight import (
     REASON_BELOW_LOT,
     REASON_BELOW_MIN,
+    cap_qty_by_amount,
     compute_equity_eff,
     over_cap_positions,
     plan_equal_weight_batch,
+    resolve_order_amount_cap,
 )
 from .corporate_actions import (
     apply_day as apply_corporate_day,
@@ -15116,12 +15118,21 @@ class LiveEngine:
             for d in plan.decisions:
                 o = d.order
                 if d.accepted:
-                    o.quantity = d.qty
+                    qty = self._eqw_apply_amount_cap(
+                        portfolio, ctx, o, d.price, d.qty,
+                        lot=self._engine._lot(o.stock_code))
+                    if qty <= 0:
+                        # 单笔上限削到不足一手：本轮不报，留待下次按新价/新额度
+                        skipped.add(id(o))
+                        o._safe_to_retry = True
+                        o._submit_reason = "等权单笔上限削至不足一手"
+                        continue
+                    o.quantity = qty
                     o._eqw_target_amount = d.target_amount
                     self._note_eqw_buy_snapshot(
                         portfolio, ctx, o, plan.equity_eff)
-                    cash -= d.price * Decimal(d.qty)
-                    used += d.price * Decimal(d.qty)
+                    cash -= d.price * Decimal(qty)
+                    used += d.price * Decimal(qty)
                     continue
                 skipped.add(id(o))
                 o._safe_to_retry = True
@@ -15157,8 +15168,44 @@ class LiveEngine:
                             plan.skipped_reasons or "无")),
             )
             self._note_eqw_cap_drift(portfolio, ctx, e_eff)
-            self._note_eqw_ignored_amount_caps(portfolio, ctx)
         return used
+
+    def _eqw_order_amount_cap(self, portfolio: Portfolio, ctx):
+        """等权模式单笔硬上限：min(max_order_amount, 比例 × 策略资金)。"""
+        return resolve_order_amount_cap(ctx, portfolio._strategy_fund(ctx))
+
+    def _eqw_apply_amount_cap(self, portfolio: Portfolio, ctx, order,
+                              price, qty, *, lot=None) -> int:
+        """等权批次按单笔上限整手削量并留痕；返回削后数量（0=不足一手）。
+
+        ``actual_value`` 记本次削掉金额（留现金、不重新分摊），供汇总累计削量。
+        """
+        cap = self._eqw_order_amount_cap(portfolio, ctx)
+        if cap is None:
+            return qty
+        lot = int(lot or self._engine._lot(order.stock_code) or 1)
+        capped = cap_qty_by_amount(qty, price, cap, lot)
+        if capped >= qty:
+            return qty
+        price_d = Decimal(str(price)) if price is not None else Decimal("0")
+        keep = capped if capped >= lot else 0
+        trimmed = (Decimal(qty) - Decimal(keep)) * price_d
+        self._recorder.record(
+            gate="order_amount_cap",
+            action="shrink" if keep else "reject",
+            layer="live_gate", portfolio_id=portfolio.portfolio_id,
+            strategy_id=getattr(order, "strategy_id", None),
+            stock_code=order.stock_code, bar_time=order.bar_time,
+            param_name="max_order_amount", param_value=float(cap),
+            actual_value=float(trimmed),
+            requested_qty=int(qty), final_qty=int(keep),
+            message=("等权批次单笔上限削量：请求 %d 股 × %s = %s 超上限 %s，"
+                     "整手削至 %d 股（削掉 %s 留现金，不重新分摊）"
+                     % (qty, fmt_money(price_d),
+                        fmt_money(price_d * Decimal(qty)), fmt_money(cap),
+                        keep, fmt_money(trimmed))),
+        )
+        return keep
 
     def _eqw_fee_fn(self, portfolio: Portfolio):
         """实盘买入费用估计（最低佣金 + 买入费率 + 过户费），用于等权费用复核。"""
@@ -15282,32 +15329,6 @@ class LiveEngine:
                             (float(ratio) - float(cap)) * 100,
                             fmt_money(excess_amt), source, evidence, conclusion)),
             )
-
-    def _note_eqw_ignored_amount_caps(self, portfolio: Portfolio, ctx) -> None:
-        """等权模式忽略 max_order_amount / max_order_pct_equity 的留痕（每日一条）。"""
-        if (getattr(ctx, "max_order_amount", None) is None
-                and getattr(ctx, "max_order_pct_equity", None) is None):
-            return
-        day = now_shanghai().date()
-        key = ("ignored_amount_caps", portfolio.portfolio_id, ctx.strategy_id, day)
-        noted = getattr(self, "_eqw_ignored_noted", None)
-        if noted is None:
-            noted = set()
-            self._eqw_ignored_noted = noted
-        if key in noted:
-            return
-        noted.add(key)
-        self._recorder.record(
-            gate="equal_weight_amount_caps_ignored", layer="live_gate",
-            action="notice", portfolio_id=portfolio.portfolio_id,
-            strategy_id=ctx.strategy_id, bar_time=None,
-            param_name="max_order_amount",
-            param_value=None if getattr(ctx, "max_order_amount", None) is None
-            else float(ctx.max_order_amount),
-            message=("等权模式已忽略 max_order_amount / max_order_pct_equity："
-                     "固定金额上限会把等权目标削成小单，使动态等权失效"
-                     "（配置保留，关闭开关后立即恢复生效）"),
-        )
 
     @staticmethod
     def _allocation_equity(portfolio: Portfolio) -> Decimal:
@@ -18278,14 +18299,16 @@ class LiveEngine:
         cap_quantity，双端生效）。
         """
         kwargs = {}
-        # 等权模式（2026-12-23）：忽略 max_order_amount / max_order_pct_equity
-        # （会把 12% 的信号削成小单、使等权失效），单仓预算改用本单等权目标金额。
+        # 等权模式（2026-12-23 用户裁定）：max_order_amount / max_order_pct_equity
+        # 恢复为硬上限（与普通审批段同式，signals 定量后整手削量、余量留现金）；
+        # 单仓预算仍用本单等权目标金额做成交价复核。
         if getattr(ctx, "unlimited_equal_weight_enabled", False):
             if getattr(ctx, "exposure_cap_enabled", False):
                 kwargs["strategy_position_value"] = portfolio.holdings_value(ctx)
                 kwargs["strategy_capital_limit"] = (
                     ctx.capital_ratio * portfolio.account.initial_capital)
-            kwargs["max_order_amount"] = None
+            kwargs["max_order_amount"] = resolve_order_amount_cap(
+                ctx, portfolio._strategy_fund(ctx))
             target = getattr(order, "_eqw_target_amount", None)
             kwargs["single_open_budget"] = (
                 Decimal(str(target)) if target is not None else None)

@@ -1489,6 +1489,32 @@ def test_allocate_batch_buys_equal_weight_off_keeps_legacy_80pct():
     assert [e.gate for e in evs] == ["insufficient_cash"]
 
 
+def test_allocate_batch_buys_equal_weight_applies_order_amount_cap():
+    """等权定量后仍受单笔上限约束：整手削量、逐笔留痕（余量留现金）。"""
+    factory, _ = _db_factory()
+    port, ctx = _portfolio_single()
+    ctx.unlimited_equal_weight_enabled = True
+    ctx.single_position_cap_pct = Decimal("0.5")
+    ctx.equal_weight_min_position_amount = Decimal("2000")
+    ctx.max_order_amount = Decimal("3000")
+    port.account.cash = Decimal("15000")
+    disp, _ = _make_dispatcher(_Recorder())
+    engine = _make_engine(disp, factory, port)
+    bt = datetime(2026, 8, 5, 10, 0)
+    a = _buy_order("600000.SH", "10", 100, bt)
+    b = _buy_order("600001.SH", "10", 100, bt)
+
+    kept = engine._allocate_batch_buys(port, [a, b])
+
+    # 等权目标 7500 → 700 股；单笔上限 3000 → 300 股
+    assert len(kept) == 2
+    assert (a.quantity, b.quantity) == (300, 300)
+    evs = [e for e in engine._recorder.drain() if e.gate == "order_amount_cap"]
+    assert len(evs) == 2
+    assert all(e.requested_qty == 700 and e.final_qty == 300 for e in evs)
+    assert round(sum(float(e.actual_value) for e in evs), 2) == 8000.0
+
+
 def _cap_alert_env(qty, price, limit_qty, equity=Decimal("100000"),
                    cap=Decimal("0.10")):
     """构造超仓告警环境：单一持仓 + 上次买入快照。"""
@@ -1578,8 +1604,8 @@ def test_eqw_cap_alert_switch_off_no_side_effects():
     assert all(e.gate != "single_position_over_cap" for e in evs)
 
 
-def test_exposure_kwargs_ignores_amount_caps_in_equal_weight_mode():
-    """等权模式：max_order_amount/权益比例忽略，单仓预算改用等权目标。"""
+def test_exposure_kwargs_keeps_amount_caps_in_equal_weight_mode():
+    """等权模式：max_order_amount/权益比例仍作硬上限，单仓预算改用等权目标。"""
     factory, _ = _db_factory()
     port, ctx = _portfolio_single()
     ctx.unlimited_equal_weight_enabled = True
@@ -1592,7 +1618,8 @@ def test_exposure_kwargs_ignores_amount_caps_in_equal_weight_mode():
 
     kwargs = engine._exposure_kwargs(port, ctx, order)
 
-    assert kwargs["max_order_amount"] is None
+    # min(5000, 1% × 策略资金 60000) = 600
+    assert kwargs["max_order_amount"] == Decimal("600")
     assert kwargs["single_open_budget"] == Decimal("7500")
 
 

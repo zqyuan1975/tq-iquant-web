@@ -21,9 +21,11 @@ from .equal_weight import (
     REASON_DUP_CODE,
     REASON_NO_CASH,
     BatchPlan,
+    cap_qty_by_amount,
     compute_equity_eff,
     plan_equal_weight_batch,
     plan_release_qty,
+    resolve_order_amount_cap,
 )
 from .capacity import CapacityBudget
 from .session_pool import PoolMember, allocate_session_pool
@@ -2702,8 +2704,10 @@ class BacktestEngine:
                 ctx.capital_ratio * portfolio.account.initial_capital
             )
         if eqw:
-            # 忽略单笔金额/权益比例上限，只保留成交价复核（预算 = 本单等权目标）
-            kwargs["max_order_amount"] = None
+            # 单笔金额/权益比例上限恢复生效（2026-12-23 用户裁定）：等权目标
+            # 仍为定量基准，但 max_order_amount / max_order_pct_equity 作为
+            # 硬上限削量（整手向下），削掉的余量留在现金、不重分配。
+            kwargs["max_order_amount"] = self._eqw_order_amount_cap(portfolio, ctx)
             target = getattr(order, "_eqw_target_amount", None)
             kwargs["single_open_budget"] = (
                 Decimal(str(target)) if target is not None else None)
@@ -2741,6 +2745,48 @@ class BacktestEngine:
             * Decimal(str(portfolio._strategy_fund(ctx)))
         )
         return kwargs
+
+    @staticmethod
+    def _eqw_order_amount_cap(portfolio, ctx):
+        """等权模式的单笔硬上限 = min(max_order_amount, 比例 × 策略资金)。
+
+        只取显式配置（不套 sqrt 兜底），None/0 = 不限；与审批闸同式，
+        用于等权定量后的整手削量（余量留现金，不重新分摊）。
+        """
+        return resolve_order_amount_cap(ctx, portfolio._strategy_fund(ctx))
+
+    def _eqw_apply_amount_cap(self, recorder, portfolio, ctx, order, price,
+                              qty, t, *, lot=None) -> int:
+        """等权批次单笔上限整手削量并留痕；返回削后数量（0=不足一手）。
+
+        ``actual_value`` 记本次削掉的金额（留现金），便于汇总累计削量。
+        """
+        cap = self._eqw_order_amount_cap(portfolio, ctx)
+        price_d = Decimal(str(price)) if price is not None else None
+        if (cap is None or price_d is None or price_d <= 0 or qty <= 0
+                or price_d * Decimal(qty) <= cap):
+            return qty
+        lot = int(lot or self._eqw_lot_of(portfolio, order.stock_code) or 1)
+        capped = int(cap / price_d / lot) * lot
+        keep = capped if capped >= lot else 0
+        trimmed = (Decimal(qty) - Decimal(keep)) * price_d
+        recorder.record(
+            gate="order_amount_cap",
+            action="shrink" if keep else "reject",
+            layer="execution",
+            portfolio_id=portfolio.portfolio_id,
+            strategy_id=getattr(order, "strategy_id", None),
+            stock_code=order.stock_code, bar_time=t,
+            param_name="max_order_amount", param_value=float(cap),
+            actual_value=float(trimmed),
+            requested_qty=int(qty), final_qty=int(keep),
+            message=("等权批次单笔上限削量：请求 %d 股 × %s = %s 超上限 %s，"
+                     "整手削至 %d 股（削掉 %s 留现金，不重新分摊）"
+                     % (qty, fmt_money(price_d),
+                        fmt_money(price_d * Decimal(qty)), fmt_money(cap),
+                        keep, fmt_money(trimmed))),
+        )
+        return keep
 
     def _eqw_fee_fn(self, portfolio):
         """回测买入费用函数（佣金 + 过户费），供等权「费用感知复核」使用。"""
@@ -2921,11 +2967,23 @@ class BacktestEngine:
                     if d.price > 0:
                         o._eqw_price = d.price
                     if d.accepted:
+                        qty = self._eqw_apply_amount_cap(
+                            recorder, portfolio, ctx, o, d.price, d.qty, t,
+                            lot=self._eqw_lot_of(portfolio, o.stock_code))
+                        if qty <= 0:
+                            # 削到不足一手：当日不再报，交回 deferred 次日重试
+                            o._eqw_stage = 3
+                            o._eqw_stage1_reason = "order_amount_cap"
+                            o._eqw_target_amount = d.target_amount
+                            o._eqw_plan_qty = 0
+                            o._eqw_deadline_day = t.date()
+                            delayed.append(o)
+                            continue
                         o._eqw_stage = 1
                         o._eqw_stage1_reason = None
                         o._eqw_target_amount = d.target_amount
-                        o.quantity = d.qty
-                        cash_left -= d.price * Decimal(d.qty)
+                        o.quantity = qty
+                        cash_left -= d.price * Decimal(qty)
                         stage1.append(o)
                     else:
                         o._eqw_stage = 3
@@ -3041,6 +3099,9 @@ class BacktestEngine:
                     price=getattr(o, "_eqw_price", None), target=target,
                     avail=avail, lot=getattr(o, "_eqw_lot", 1), fee_of=fee,
                     allow_shrink=False)
+                qty = self._eqw_apply_amount_cap(
+                    recorder, portfolio, ctx, o, getattr(o, "_eqw_price", None),
+                    qty, t, lot=getattr(o, "_eqw_lot", 1))
                 if qty >= int(getattr(o, "_eqw_lot", 1) or 1):
                     o._eqw_plan_qty = qty
                     o._eqw_target_amount = target
@@ -3076,6 +3137,9 @@ class BacktestEngine:
                 price=getattr(o, "_eqw_price", None), target=target,
                 avail=avail, lot=getattr(o, "_eqw_lot", 1), fee_of=fee,
                 allow_shrink=True)
+            qty = self._eqw_apply_amount_cap(
+                recorder, portfolio, ctx, o, getattr(o, "_eqw_price", None),
+                qty, t, lot=getattr(o, "_eqw_lot", 1))
             lot = int(getattr(o, "_eqw_lot", 1) or 1)
             if qty >= lot:
                 o._eqw_plan_qty = qty
