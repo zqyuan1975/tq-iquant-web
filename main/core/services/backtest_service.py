@@ -350,8 +350,8 @@ def resolve_liquidity_caliber(req, ps=None) -> tuple[str, str]:
 # ---------------------------------------------------------------------------
 PARTICIPATION_GRANULARITIES = ("5m", "1m")
 PARTICIPATION_DEFAULT_RATIO = 0.10
-#: v3：残量只顺延 1 个交易日（原 3）
-PARTICIPATION_DEFAULT_MAX_DAYS = 1
+#: v3：残量最多顺延几天（2 = 信号次日 + 再顺延一个交易日；1 = 只在信号次日）
+PARTICIPATION_DEFAULT_MAX_DAYS = 2
 PARTICIPATION_DEFAULT_MIN_SLICE_AMOUNT = 20000.0
 #: v3 分层：单根 bar 可吃「当日剩余额度」的比例（原 0.10 → 0.004）
 PARTICIPATION_DEFAULT_BAR_SHARE = 0.004

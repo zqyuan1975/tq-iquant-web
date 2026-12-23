@@ -107,7 +107,8 @@ class PortfolioStrategy(Base):
     #   participation_bar_volume_factor 单根 bar 的物理上限系数 k（v3 新增，默认
     #                                1.0 = 单切片 ≤ k × 该 bar 自身成交量；0=关闭）
     #   intraday_granularity         日内成交粒度：5m（读 .lc5，默认）/ 1m（.lc1）
-    #   participation_max_days       残量最多顺延几个交易日（v3 默认 1；0=不限）
+    #   participation_max_days       残量最多顺延几个交易日（默认 2 = 信号次日 +
+    #                                再顺延一个交易日；1 = 只在信号次日；0=不限）
     #   participation_min_slice_amount 单笔切片最小金额（默认 2 万元，避免最低佣金
     #                                把过碎切片的成本打爆）
     daily_participation_enabled = Column(
@@ -121,7 +122,7 @@ class PortfolioStrategy(Base):
     intraday_granularity = Column(
         String(4), default="5m", server_default="5m", nullable=False)
     participation_max_days = Column(
-        Integer, default=1, server_default="1", nullable=False)
+        Integer, default=2, server_default="2", nullable=False)
     participation_min_slice_amount = Column(
         Numeric(15, 2), default=20000, server_default="20000.00", nullable=False)
     # W2 仓位模型：dynamic=按组合当前总净值分配策略资金（默认，随盈亏伸缩）；

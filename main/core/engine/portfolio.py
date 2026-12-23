@@ -323,7 +323,8 @@ class Portfolio:
         #   participation_bar_volume_factor：单根 bar 的**物理上限**系数 k
         #     （v3 新增，默认 1.0 = 单切片 ≤ k × 该 bar 自身成交量；0=关闭）；
         #   intraday_granularity：日内成交粒度 "5m"（默认，读 .lc5）或 "1m"（.lc1）；
-        #   participation_max_days：残量最多顺延几个交易日（v3 默认 1，0=不限）；
+        #   participation_max_days：残量最多顺延几个交易日（v3 默认 2 = 信号次日
+        #     + 再顺延一个交易日；1 = 只在信号次日成交；0=不限）；
         #   participation_min_slice_amount：单笔切片最小金额（默认 2 万元，避免
         #     最低佣金把过碎切片成本打爆）。
         self.daily_participation_enabled: bool = False
@@ -331,7 +332,7 @@ class Portfolio:
         self.participation_bar_share: Decimal = Decimal("0.004")
         self.participation_bar_volume_factor: Decimal = Decimal("1.0")
         self.intraday_granularity: str = "5m"
-        self.participation_max_days: int = 1
+        self.participation_max_days: int = 2
         self.participation_min_slice_amount: Decimal = Decimal("20000")
         #: 本地分钟根目录（vipdoc 或其父目录）；None = 由 run_options.minute_root
         #: 或服务层配置提供。参与率模型只读该目录，不发起任何网络/接口取数。

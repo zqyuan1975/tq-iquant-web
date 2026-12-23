@@ -136,7 +136,7 @@ def assemble_portfolio(
         try:
             port.participation_max_days = max(int(_p_days), 0)
         except (TypeError, ValueError):
-            port.participation_max_days = 1
+            port.participation_max_days = 2
     _p_min = getattr(ps, "participation_min_slice_amount", None)
     if _p_min is not None:
         port.participation_min_slice_amount = Decimal(str(_p_min))

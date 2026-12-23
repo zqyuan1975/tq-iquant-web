@@ -641,6 +641,37 @@ def test_max_days_one_expires_partial_fill_on_first_day(tmp_path):
     assert "participation_expired" in [e.gate for e in rec.drain()]
 
 
+def test_max_days_two_allows_one_extra_day(tmp_path):
+    """max_days=2（默认）：信号次日 + 再顺延一个交易日，第三日仍未完成才作废。
+
+    夹具：D2/D3 各 1000 股额度 → D2 成交 1000（defer）→ D3 成交 1000（满 2 天作废）。
+    """
+    write_minute_file(tmp_path, CODE,
+                      five_min_rows(D2) + five_min_rows(D3), "lc5")
+    rec = DecisionRecorder()
+    book = _book(tmp_path, ref={(CODE, D2): 10000, (CODE, D3): 10000},
+                 recorder=rec, cfg=_cfg(max_days=2))
+    order = _order(5000)
+    order.participation_origin_qty = 5000
+    order.participation_first_day = D2
+
+    o2 = book.fill(order=order, day=D2, day_volume=100000, day_open=None,
+                   lot=100, fill_fn=_FillLog(), bar_time=datetime(2026, 7, 30))
+    assert (o2.status, o2.filled_qty, o2.days_used) == ("deferred", 1000, 1)
+    assert book.reserved_cash() > 0                    # 残量继续占住现金
+
+    order.quantity = o2.remaining
+    order.participation_days_used = o2.days_used
+    o3 = book.fill(order=order, day=D3, day_volume=100000, day_open=None,
+                   lot=100, fill_fn=_FillLog(), bar_time=datetime(2026, 7, 31))
+    assert o3.status == "expired"
+    assert (o3.filled_qty, o3.remaining, o3.days_used) == (1000, 0, 2)
+    assert book.reserved_cash() == Decimal("0")
+    res = book.result()
+    assert (res["expired_signals"], res["fill_days"]) == (1, 2)
+    assert res["participation_max_days"] == 2
+
+
 def test_defaults_consistent_across_layers():
     """v3 默认值四处一致：模型、服务层常量、内存组合、ORM 列。"""
     from core.engine import participation as P
@@ -659,7 +690,7 @@ def test_defaults_consistent_across_layers():
     assert float(str(
         PS.__table__.c.participation_bar_volume_factor.server_default.arg)) == 1.0
 
-    assert P.DEFAULT_MAX_DAYS == 1
-    assert S.PARTICIPATION_DEFAULT_MAX_DAYS == 1
-    assert port.participation_max_days == 1
-    assert int(str(PS.__table__.c.participation_max_days.server_default.arg)) == 1
+    assert P.DEFAULT_MAX_DAYS == 2
+    assert S.PARTICIPATION_DEFAULT_MAX_DAYS == 2
+    assert port.participation_max_days == 2
+    assert int(str(PS.__table__.c.participation_max_days.server_default.arg)) == 2

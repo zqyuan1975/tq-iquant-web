@@ -179,8 +179,8 @@ def serialize_portfolio(db: Session, p: PortfolioStrategy) -> dict:
         "intraday_granularity": (
             getattr(p, "intraday_granularity", None) or "5m"),
         "participation_max_days": int(
-            getattr(p, "participation_max_days", 1) if
-            getattr(p, "participation_max_days", None) is not None else 1),
+            getattr(p, "participation_max_days", 2) if
+            getattr(p, "participation_max_days", None) is not None else 2),
         "participation_min_slice_amount": float(
             getattr(p, "participation_min_slice_amount", 20000)
             if getattr(p, "participation_min_slice_amount", None) is not None

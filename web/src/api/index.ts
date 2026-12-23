@@ -209,7 +209,7 @@ export interface PortfolioItem {
   participation_bar_share?: number           // 单 bar 可吃当日剩余额度的比例（v3 默认 0.004）
   participation_bar_volume_factor?: number   // 单切片 ≤ k × 该 bar 自身成交量（v3 默认 1.0；0=关闭）
   intraday_granularity?: '5m' | '1m'         // 日内成交粒度（默认 5m 读 .lc5）
-  participation_max_days?: number            // 残量最多顺延交易日（v3 默认 1；0=不限）
+  participation_max_days?: number            // 残量最多顺延交易日（v3 默认 2；0=不限）
   participation_min_slice_amount?: number    // 单笔切片最小金额元（默认 20000）
   position_sizing: string             // W2 仓位模型：dynamic（默认）|fixed
   daily_loss_basis: string            // 日内亏损熔断分母：equity（默认，昨收净值）|initial（初始资金）
@@ -2072,7 +2072,7 @@ export interface BacktestRequest {
   participation_bar_share?: number              // (0,1]，单 bar 分摊比例（v3 默认 0.004）
   participation_bar_volume_factor?: number      // [0,10]，单切片 ≤ k × 该 bar 量（默认 1.0；0=关闭）
   intraday_granularity?: '5m' | '1m'
-  participation_max_days?: number               // ≥0，0=不限（默认 1=当日完成）
+  participation_max_days?: number               // ≥0，0=不限（默认 2=信号次日+再顺延一天）
   participation_min_slice_amount?: number       // ≥0（元）
   pool_pit_enabled?: boolean | null             // 时点股票池 run 级三态覆盖（null/undefined=跟随组合；true=按成分调整表区间判当日成分）
   max_order_amount?: number                        // 策略单笔上限 run 级覆盖（undefined=跟随组合；0=本次不限额）

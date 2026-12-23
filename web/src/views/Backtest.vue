@@ -77,7 +77,7 @@ const { p2Blocked: tqP2Blocked, p2Reason: tqP2Reason, refresh: refreshTqGate } =
 // 高级选项默认折叠；但面板内四项默认勾选（IS/OOS 门槛 0.3 / 费用预留 / 自适应滑点 / 成交量约束）。
 // 2026-12-18 用户裁定：这四项代表更贴近实盘的 run 级口径，仍可在弹窗内逐项取消。
 const showAdvanced = ref(false)
-const form = ref({ portfolio_strategy_id: 0, name: '', start_date: '', end_date: '', dividend_mode: 'exact', evaluation_profile: 'absolute', is_oos_gate_enabled: true, oos_gate_min_ratio: 0.3, fee_reserve_enabled: true, bond_t0_enabled: false, bond_lot_enabled: false, adaptive_slippage_enabled: true as boolean | undefined, slippage_impact_coef: undefined as string | undefined, volume_limit_enabled: true as boolean | undefined, volume_limit_ratio: undefined as string | undefined, equity_cap: undefined as string | undefined, capacity_model: '' as '' | 'linear' | 'sqrt', capacity_impact_k: '0.1' as string, liquidity_caliber: '' as '' | 'same_day_bar' | 'prev5d_avg', slippage_caliber: '' as '' | 'same_day_bar' | 'prev5d_avg', max_order_amount: undefined as string | undefined, daily_close_peak_enabled: false, limit_fill_enabled: false, daily_participation_enabled: false, daily_participation_ratio: 10 as number | undefined, participation_bar_share: 0.4 as number | undefined, participation_bar_volume_factor: 1 as number | undefined, intraday_granularity: '5m' as '5m' | '1m', participation_max_days: 1, participation_min_slice_amount: 20000, pool_pit_enabled: '' as '' | 'on' | 'off', daily_loss_basis: '' as '' | 'equity' | 'initial', exit_mode: 'live' as 'live' | 'signal' | 'trailing' | 'hybrid', time_stop_bars: undefined as string | undefined, market_gate_enabled: '' as '' | 'true' | 'false', industry_override: '' as '' | 'ab' | 'off' | 'all_relief' | 'all_strict', open_rank_mode: '' as '' | 'code_order' | 'random' | 'industry' | 'signal_strength', loan_model_plan: undefined as Record<string, unknown> | undefined, pairing_plan_id: undefined as number | undefined })
+const form = ref({ portfolio_strategy_id: 0, name: '', start_date: '', end_date: '', dividend_mode: 'exact', evaluation_profile: 'absolute', is_oos_gate_enabled: true, oos_gate_min_ratio: 0.3, fee_reserve_enabled: true, bond_t0_enabled: false, bond_lot_enabled: false, adaptive_slippage_enabled: true as boolean | undefined, slippage_impact_coef: undefined as string | undefined, volume_limit_enabled: true as boolean | undefined, volume_limit_ratio: undefined as string | undefined, equity_cap: undefined as string | undefined, capacity_model: '' as '' | 'linear' | 'sqrt', capacity_impact_k: '0.1' as string, liquidity_caliber: '' as '' | 'same_day_bar' | 'prev5d_avg', slippage_caliber: '' as '' | 'same_day_bar' | 'prev5d_avg', max_order_amount: undefined as string | undefined, daily_close_peak_enabled: false, limit_fill_enabled: false, daily_participation_enabled: false, daily_participation_ratio: 10 as number | undefined, participation_bar_share: 0.4 as number | undefined, participation_bar_volume_factor: 1 as number | undefined, intraday_granularity: '5m' as '5m' | '1m', participation_max_days: 2, participation_min_slice_amount: 20000, pool_pit_enabled: '' as '' | 'on' | 'off', daily_loss_basis: '' as '' | 'equity' | 'initial', exit_mode: 'live' as 'live' | 'signal' | 'trailing' | 'hybrid', time_stop_bars: undefined as string | undefined, market_gate_enabled: '' as '' | 'true' | 'false', industry_override: '' as '' | 'ab' | 'off' | 'all_relief' | 'all_strict', open_rank_mode: '' as '' | 'code_order' | 'random' | 'industry' | 'signal_strength', loan_model_plan: undefined as Record<string, unknown> | undefined, pairing_plan_id: undefined as number | undefined })
 
 // 发起弹窗内的同口径提示：只按「本次所选组合」判定，避免弹窗里看到与所选无关的告警
 const formHasMinutePeriod = computed(() => {
@@ -1898,7 +1898,7 @@ function openForm() {
     participation_bar_share: 0.4,
     participation_bar_volume_factor: 1,
     intraday_granularity: '5m' as '5m' | '1m',
-    participation_max_days: 1,
+    participation_max_days: 2,
     participation_min_slice_amount: 20000,
     // 时点股票池（成分调整表）：''=跟随组合设置；'on'/'off' 仅本次回测覆盖
     pool_pit_enabled: '' as '' | 'on' | 'off',
@@ -4968,8 +4968,8 @@ watch(theme, () => {
               </div>
               <div class="field-row" v-if="form.daily_participation_enabled">
                 <span class="field-label">残量最大顺延</span>
-                <input type="number" step="1" min="0" v-model="form.participation_max_days" placeholder="1" data-field="participation_max_days" />
-                <span class="field-suffix">交易日（默认 1=只允许当日完成；0=不限；停牌/缺数据日不计入）</span>
+                <input type="number" step="1" min="0" v-model="form.participation_max_days" placeholder="2" data-field="participation_max_days" />
+                <span class="field-suffix">交易日（1=只在信号次日；2=次日+再顺延一天，默认；0=不限。停牌/缺数据日不计入）</span>
               </div>
               <div class="field-row" v-if="form.daily_participation_enabled">
                 <span class="field-label">单笔切片最小金额</span>
