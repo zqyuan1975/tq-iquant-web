@@ -4949,7 +4949,7 @@ watch(theme, () => {
               <div class="field-row" v-if="form.daily_participation_enabled">
                 <span class="field-label">单根 bar 分摊</span>
                 <input type="number" step="0.1" min="0.01" max="100" v-model="form.participation_bar_share" placeholder="0.4" data-field="participation_bar_share" />
-                <span class="field-suffix">%（单 bar 最多吃当日剩余额度；0.4% ≈ 单切片参与率 1.9%，与日线口径同量级）</span>
+                <span class="field-suffix">%（单 bar 最多吃当日剩余额度；实际约束是「剩余额度÷剩余 bar 数」≈2.1%，低于它基本不起作用）</span>
               </div>
               <div class="field-row" v-if="form.daily_participation_enabled">
                 <span class="field-label">单 bar 物理上限 k</span>
