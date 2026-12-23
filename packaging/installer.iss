@@ -10,6 +10,9 @@
 #define AppPublisher "创懿私募基金"
 #define AppExe "tq-iquant.exe"
 #define DistDir "..\dist\tq-iquant"
+; 随包全量数据暂存目录（由构建前的数据暂存步骤生成；不进 dist\tq-iquant，
+; 以保出包断言「data/ 只允许空目录占位」不变）
+#define DataPayloadDir "..\dist\data_payload"
 
 [Setup]
 ; AppId 固定不变：升级安装时沿用同一卸载项，不会出现两个「程序和功能」条目
@@ -93,6 +96,10 @@ Source: "bridge-deploy.txt"; DestDir: "{app}\bridge"; Flags: ignoreversion
 Source: "db_probe.py"; DestDir: "{tmp}"; Flags: dontcopy
 ; 随包基础数据覆盖区间清单：数据处置页展示「包内覆盖到 Y」用，不安装到目标目录。
 Source: "{#DistDir}\_internal\selection_seed\selection_seed.sqlite3.manifest.json"; DestDir: "{tmp}"; Flags: dontcopy
+; 随包全量数据（2026-12-23 封装口径）：dev.db（已清理回测/指数增强/通达信池）、分钟库、
+; K 线台账、缠论与指数增强缓存、备份快照、导出物。onlyifdoesntexist：全新安装落到
+; {app}\data；覆盖升级绝不覆盖目标机已有数据（沿用安装器「升级保留数据」口径）。
+Source: "{#DataPayloadDir}\data\*"; DestDir: "{app}\data"; Flags: onlyifdoesntexist recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"
