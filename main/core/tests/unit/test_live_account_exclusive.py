@@ -95,6 +95,74 @@ def test_account_conflict_ignores_different_account(db_session):
 
 
 # ---------------------------------------------------------------------------
+# H：账户键降级 → 独占 fail-closed（2026-12-23）
+# ---------------------------------------------------------------------------
+
+def test_degraded_key_blocks_second_session_fail_closed(db_session):
+    """两队引擎各自降级成不同键（tdx / iquant），仍要拦住——旧实现会放行并行。"""
+    peer = _mk(db_session, "peer", engine="tdx", status="running",
+               account_key="engine:tdx", started_at=datetime.now())
+    me = _mk(db_session, "me", engine="iquant")
+    err = _check_account_conflict(db_session, me, {}, "engine:iquant")
+    assert err is not None
+    assert err[0] == 409
+    assert err[2]["rule"] == "account_exclusive_degraded"
+    assert err[2]["account_key_source"] == "degraded"
+    assert err[2]["occupied_by"]["session_id"] == peer.id
+    assert "fail-closed" in err[1]
+
+
+def test_degraded_key_blocks_even_when_peer_key_differs(db_session):
+    """对端账户键已明确（tdx:111），本会话降级 → 无法证明不同账户，同样拦。"""
+    _mk(db_session, "peer", engine="tdx", status="running",
+        account_key="tdx:111", started_at=datetime.now())
+    me = _mk(db_session, "me", engine="ths")
+    err = _check_account_conflict(db_session, me, {}, "engine:ths")
+    assert err is not None and err[2]["rule"] == "account_exclusive_degraded"
+
+
+def test_degraded_key_allowed_when_alone(db_session):
+    """没有其它运行中会话时，降级键不阻断自己启动（只提示）。"""
+    me = _mk(db_session, "me", engine="tdx")
+    assert _check_account_conflict(db_session, me, {}, "engine:tdx") is None
+
+
+def test_start_session_records_degraded_event_and_warning(db_session):
+    """启动横幅 + 决策事件都要明示降级原因（不静默降级后并行）。"""
+    from core.models import LiveDecisionEvent
+    from core.services.live_service import _account_key_guard
+
+    peer = _mk(db_session, "peer", engine="tdx", status="running",
+               account_key="tdx:111", started_at=datetime.now())
+    me = _mk(db_session, "me", engine="ths")
+
+    conflict, warning = _account_key_guard(
+        db_session, me, {}, "engine:ths", "degraded", False)
+
+    assert conflict is not None and conflict[0] == 409
+    assert conflict[2]["rule"] == "account_exclusive_degraded"
+    assert warning and "fail-closed" in warning          # 启动横幅文案
+    evs = db_session.query(LiveDecisionEvent).filter_by(
+        gate="account_key", action="degraded").all()
+    assert evs and "fail-closed" in (evs[0].message or "")
+    assert peer.id in [conflict[2]["occupied_by"]["session_id"]]
+
+
+def test_account_key_guard_shadow_skips_and_no_peer_passes(db_session):
+    """影子模式不校验；无其它运行中会话时降级只提示不拦。"""
+    from core.services.live_service import _account_key_guard
+
+    me = _mk(db_session, "me", engine="tdx")
+    conflict, warning = _account_key_guard(
+        db_session, me, {}, "engine:tdx", "degraded", True)
+    assert conflict is None and warning is None
+
+    conflict, warning = _account_key_guard(
+        db_session, me, {}, "engine:tdx", "degraded", False)
+    assert conflict is None and warning            # 有提示、不阻断
+
+
+# ---------------------------------------------------------------------------
 # stopping 计入占用 / 120s 僵尸释放
 # ---------------------------------------------------------------------------
 

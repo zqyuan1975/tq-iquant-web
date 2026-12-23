@@ -6114,7 +6114,9 @@ def resolve_account_key(
     - iquant/goldminer：桥 ``/ping`` 返回的 account（心跳成功时缓存到
       ``dispatcher.last_ping``）；取不到再读 config（goldminer.account_id 等）。
     - tdx：``tq_trade.account``；ths：``ths_ui.account``（如配置）。
-    - 都取不到 → 降级 ``engine:<key>``（同引擎即同账户，宁可多拦）。
+    - 都取不到 → 降级 ``engine:<key>``（2026-12-23 问题 H：降级后账户独占按
+      fail-closed 处理——存在其它运行中会话即拒绝启动，因为无法证明不同账户；
+      启动横幅与决策事件明示降级原因，不静默并行）。
     """
     source = "degraded"
     account = ""
@@ -6152,9 +6154,16 @@ def _check_account_conflict(
     """C2 账户键独占（硬，跨引擎）：同一账户最多一个 running 会话。
 
     其它会话的 account_key 缺失时降级为该会话的 ``engine:<key>``（宁可多拦）。
+
+    2026-12-23（问题 H）：本会话账户身份**解析失败**时（own_key 降级为
+    ``engine:<key>``）无法证明与任何在运行会话「不同账户」，故按 fail-closed
+    一律 409——旧实现降级后只看键是否相同，两个引擎（如 tdx 与 iquant）各自
+    降级成不同键便可并行，实际却指向同一真实账户（12-15 即降级键），
+    两套虚拟账本并发交易同一账户。
     """
     if not own_key:
         return None
+    own_degraded = str(own_key).startswith("engine:")
     for other in _occupied_sessions(db, engines, session.id).values():
         other_key = getattr(other, "account_key", None) or (
             "engine:%s" % session_engine(other))
@@ -6169,7 +6178,56 @@ def _check_account_conflict(
                     "occupied_by": _occupied_payload(other),
                 },
             )
+        if own_degraded:
+            return (
+                409,
+                "账户身份无法解析（已降级为 %s）：无法确认与会话 %d「%s」（%s，"
+                "account_key=%s）不是同一真实账户，为防止两个引擎并发交易同一账户，"
+                "本次启动被拒绝（fail-closed）。请先停止该会话，或补齐账户配置"
+                "（tq_trade.account / 桥 /ping 的 account）后重试"
+                % (own_key, other.id, other.name, session_engine(other), other_key),
+                {
+                    "rule": "account_exclusive_degraded",
+                    "account_key": own_key,
+                    "account_key_source": "degraded",
+                    "occupied_by": _occupied_payload(other),
+                },
+            )
     return None
+
+
+def _account_key_guard(
+    db: Session,
+    session: LiveSession,
+    engines: Dict[int, LiveEngine],
+    own_key: str,
+    own_source: str,
+    is_shadow: bool,
+) -> Tuple[Optional[Tuple[int, str, dict]], Optional[str]]:
+    """C2 账户键独占 + 降级明示（问题 H，2026-12-23）。
+
+    返回 ``(conflict, degraded_warning)``：
+
+    - 影子模式不绑定真实账户 → 不校验、不提示（``(None, None)``）；
+    - 账户身份解析失败（``own_source == "degraded"``）→ ① WARNING；② 独立事务落
+      决策事件（被 409 拦下也不丢留痕）；③ 返回横幅警告；④ 独占校验按 fail-closed
+      处理（见 ``_check_account_conflict``）。
+    """
+    if is_shadow:
+        return None, None
+    degraded_warning = None
+    if own_source == "degraded":
+        degraded_warning = (
+            "账户身份无法解析：本会话账户键降级为 %s。为避免与其它运行中会话"
+            "并发交易同一真实账户，账户独占检查已按 fail-closed 处理（存在其它"
+            "运行中会话时拒绝启动）；请补齐账户配置后重启" % own_key)
+        logger.warning(
+            "session %s account key degraded → %s (fail-closed exclusivity)",
+            getattr(session, "id", None), own_key)
+        # 独立事务落库：被 409 拦下时请求事务会回滚，事件必须留痕。
+        _record_block_event_persisted(
+            db, session.id, "account_key", degraded_warning, action="degraded")
+    return _check_account_conflict(db, session, engines, own_key), degraded_warning
 
 
 def _check_keyboard_conflict(
@@ -6871,9 +6929,8 @@ def _start_session_locked(
     # → C2 账户键」顺序校验（C1 已在上方完成）。取不到账号时降级 engine:<key>。
     own_key, own_source = resolve_account_key(
         session_engine(session), engine.dispatcher)
-    account_conflict = (
-        None if is_shadow
-        else _check_account_conflict(db, session, engines, own_key))
+    account_conflict, degraded_warning = _account_key_guard(
+        db, session, engines, own_key, own_source, is_shadow)
     if account_conflict is not None:
         return None, session, account_conflict
     # C3 键鼠类互斥（tdx/ths）：默认软拦——未带 ack 返回 409 要求确认，带
@@ -6892,6 +6949,9 @@ def _start_session_locked(
         start_warnings = recommended_channel_warnings(db, session, engines)
     except Exception:  # noqa: BLE001
         start_warnings = []
+    if degraded_warning is not None:
+        # 降级明细进启动横幅（前端 start_warnings 直出），不静默。
+        start_warnings.insert(0, degraded_warning)
     # H1 拆单能力一致性：拆单仅通达信 TQ 实现；其它通道静默不拆会让「大额单
     # 一笔打满」与预期不符，这里在启动结果里明确软提示（不阻断启动）。
     channel = getattr(engine.dispatcher, "channel", "")
