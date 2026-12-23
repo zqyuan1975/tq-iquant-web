@@ -2633,6 +2633,64 @@ def test_run_backtest_execution_snapshot_reflects_run_overrides(db_session, monk
     assert "adaptive_slippage_enabled" in exe["effective_flags"]
 
 
+def test_run_backtest_realistic_profile_keeps_explicit_run_overrides(db_session, monkeypatch):
+    """2026-12-23（死链修复）：realistic 档只补「调用方未显式下发」的字段。
+
+    原实现无条件把 run 级 volume/adaptive 改成 True/0.10 → 弹窗显式下发的
+    3% 或关闭态被静默丢弃。本用例锁死新语义：显式值原样生效，且快照不写
+    profile_defaults_applied（三个字段都由调用方给出）。
+    """
+    ps, _ = _seed(db_session)
+    _patch_data_layer(monkeypatch, _NO_TRADES_RESULT)
+    seen = {}
+
+    def _capture(self, portfolio, **kw):
+        seen["volume"] = portfolio.volume_limit_enabled
+        seen["ratio"] = portfolio.volume_limit_ratio
+        seen["adaptive"] = portfolio.adaptive_slippage_enabled
+        return _NO_TRADES_RESULT
+
+    monkeypatch.setattr(svc.BacktestEngine, "run", _capture)
+    rid = svc.run_backtest(
+        db_session, ps,
+        _req(execution_profile="realistic", volume_limit_enabled=True,
+             volume_limit_ratio=0.03, adaptive_slippage_enabled=False),
+    )["record_id"]
+
+    assert seen["volume"] is True
+    assert seen["ratio"] == Decimal("0.03")
+    assert seen["adaptive"] is False
+    snap = json.loads(db_session.get(BacktestRecord, rid).params_snapshot)
+    assert Decimal(snap["volume_limit_ratio"]) == Decimal("0.03")
+    assert snap["volume_limit_enabled"] is True
+    assert snap["adaptive_slippage_enabled"] is False
+    assert "profile_defaults_applied" not in snap
+
+
+def test_run_backtest_realistic_profile_fills_only_omitted_fields(db_session, monkeypatch):
+    """realistic 档对未下发的字段仍补默认（True / 0.10 / 自适应开），并写快照清单。"""
+    ps, _ = _seed(db_session)
+    _patch_data_layer(monkeypatch, _NO_TRADES_RESULT)
+    seen = {}
+
+    def _capture(self, portfolio, **kw):
+        seen["volume"] = portfolio.volume_limit_enabled
+        seen["ratio"] = portfolio.volume_limit_ratio
+        seen["adaptive"] = portfolio.adaptive_slippage_enabled
+        return _NO_TRADES_RESULT
+
+    monkeypatch.setattr(svc.BacktestEngine, "run", _capture)
+    rid = svc.run_backtest(
+        db_session, ps, _req(execution_profile="realistic"))["record_id"]
+
+    assert seen["volume"] is True
+    assert seen["ratio"] == Decimal("0.10")
+    assert seen["adaptive"] is True
+    snap = json.loads(db_session.get(BacktestRecord, rid).params_snapshot)
+    assert snap["profile_defaults_applied"] == [
+        "adaptive_slippage_enabled", "volume_limit_enabled", "volume_limit_ratio"]
+
+
 def test_run_backtest_daily_close_peak_flag_wiring(db_session, monkeypatch):
     """日末 peak 保护 run 级开关：透传引擎并冻结入 params_snapshot；默认关。"""
     ps, _ = _seed(db_session)
