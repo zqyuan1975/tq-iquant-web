@@ -14,6 +14,16 @@ from .execution_engine import (
     ExecutionEngine, SimulatedDispatcher, SimulatedT1Checker, to_cent,
 )
 from .cash_allocator import MIN_FILL_RATIO, allocate_batch_buys
+from .equal_weight import (
+    REASON_ALLOCATED,
+    REASON_BELOW_LOT,
+    REASON_BELOW_MIN,
+    REASON_NO_CASH,
+    BatchPlan,
+    compute_equity_eff,
+    plan_equal_weight_batch,
+    plan_release_qty,
+)
 from .capacity import CapacityBudget
 from .session_pool import PoolMember, allocate_session_pool
 from .cash_outlet_model import (
@@ -879,6 +889,31 @@ class BacktestEngine:
             deferred: List[OrderEvent] = []
             if pending_orders:
                 bar_open_prices = self._bar_open_prices(price_index, t, period)
+                # 等权模式（2026-12-23，默认关）：四阶段回款时序重放。阶段一在
+                # 循环前用「昨日现金」完成 09:15 分配并重排（报单 → 卖出撮合 →
+                # 其它买 → 延迟补放）；阶段三/四在循环内首只延迟单处按回款后
+                # 现金二次分配（105% 全尺寸 / 尾段 80% 缩量，过点不补）。
+                eqw_on = any(
+                    getattr(c, "unlimited_equal_weight_enabled", False)
+                    for c in getattr(portfolio, "strategies", []))
+                eqw_delayed: List[OrderEvent] = []
+                eqw_release_planned = False
+                if eqw_on:
+                    pending_orders = self._eqw_prepare_pending(
+                        portfolio, pending_orders, t=t, period=period,
+                        price_index=price_index,
+                        prev_close_by_day=prev_close_by_day,
+                        stock_names=stock_names,
+                        first_bar_date=first_bar_date,
+                        run_first_date=run_first_date,
+                        rule_cache=_rule_cache,
+                        truncation_warned=_truncation_warned,
+                        recorder=recorder)
+                    eqw_delayed = [
+                        o for o in pending_orders
+                        if getattr(o, "_eqw_stage", None) == 3
+                        and getattr(o, "_eqw_candidate", False)
+                    ]
                 # 滑点越板防护（2026-11-16）：成交价 = open ± 滑点，而闸门只比 open 与
                 # 涨跌停价 → 开盘贴板时「含滑点成交价」可越板（买入高于涨停/卖出低于
                 # 跌停 = 凭空多付/少收）。这里把本 bar 待成交票的涨跌停区间交给
@@ -1079,6 +1114,26 @@ class BacktestEngine:
                                         )
                                     deferred.append(order)
                                     continue
+                    # 等权批次量：阶段一的数量已在 `_eqw_prepare_pending` 写入；
+                    # 阶段三/四在首只延迟单处按「卖出回款后的现金」二次分配。
+                    # 未规划的单（异常/占位量）绝不按 1 手占位量成交，直接顺延。
+                    if (eqw_on and order.trade_type == TradeType.BUY
+                            and getattr(order, "_eqw_candidate", False)):
+                        _stage = getattr(order, "_eqw_stage", None)
+                        if _stage == 3:
+                            if not eqw_release_planned:
+                                self._eqw_plan_release(
+                                    portfolio, eqw_delayed, t, recorder)
+                                eqw_release_planned = True
+                            _qty = int(getattr(order, "_eqw_plan_qty", 0) or 0)
+                            _lot = int(getattr(order, "_eqw_lot", 1) or 1)
+                            if _qty < _lot:
+                                deferred.append(order)
+                                continue
+                            order.quantity = _qty
+                        elif _stage is None:
+                            deferred.append(order)
+                            continue
                     # #2 成交量/流动性约束（可选，默认关）：单 bar 成交量 × ratio 为
                     # 成交股数上限（TQ Volume 单位=股，直接使用，向下取整手）。
                     # 订单量 ≤ 上限 → 照常；> 上限且上限 ≥ 一手 → 缩量成交（每次记）；
@@ -1290,7 +1345,7 @@ class BacktestEngine:
                         ctx.positions[order.stock_code] = pos
                     trade = engine.execute(
                         order, portfolio.account, pos,
-                        **self._exposure_kwargs(portfolio, ctx),
+                        **self._exposure_kwargs(portfolio, ctx, order),
                     )
                     if trade is not None:
                         trades.append(trade)
@@ -1695,6 +1750,20 @@ class BacktestEngine:
         _stoch_bps_raw = run_options.get("stochastic_slippage_bps", 0) or 0
         _stoch_bps = Decimal(str(_stoch_bps_raw)) if _stoch_bps_raw else Decimal("0")
         _stoch_seed = int(run_options.get("stochastic_seed", 20261209) or 20261209)
+        # 等权模式（2026-12-23）：多组合回测当前是**共享现金池**（组合间可临时
+        # 拆借），而实盘是组合分账、卖出回款不可跨组合挪用。两者口径不可比，
+        # 且分账重放未实现前静默共用共享现金会系统性高估可成交性 → 显式拒绝，
+        # 要求该模式只跑单组合回测（用户裁定允许的降级方案）。
+        _eqw_pids = [
+            getattr(p, "portfolio_id", None) for p in (portfolios or [])
+            if any(getattr(c, "unlimited_equal_weight_enabled", False)
+                   for c in getattr(p, "strategies", []))
+        ]
+        if _eqw_pids:
+            raise ValueError(
+                "「不设持仓上限 + 动态等权」模式尚不支持多组合回测（共享现金池与"
+                "实盘组合分账口径不一致，回款可能被其他组合挪用）；请仅选择单组合回测。"
+                "涉及组合 id=%s" % ",".join(str(x) for x in _eqw_pids))
         if not portfolios:
             return {}
         klines = klines or {}
@@ -2601,7 +2670,7 @@ class BacktestEngine:
                 prev_close_by_day)
         return results
 
-    def _exposure_kwargs(self, portfolio: Portfolio, ctx) -> dict:
+    def _exposure_kwargs(self, portfolio: Portfolio, ctx, order=None) -> dict:
         """#3 策略级敞口上限（可选，默认关）：开启时给出 execute 的两个 strategy_* 参数。
 
         上限 = capital_ratio × 组合初始资金；策略持仓市值用 _price_snapshot 估值
@@ -2611,13 +2680,25 @@ class BacktestEngine:
 
         同时携带策略级单笔最大买入金额（可选 None=不限，照 exposure 同式透传，
         回测/实盘双端 cap_quantity 生效）。
+
+        等权模式（2026-12-23）：``max_order_amount`` / ``max_order_pct_equity``
+        在该模式内忽略（会把 12% 的信号削成小单、使等权失效），单仓预算改用
+        本单等权目标金额（``_eqw_target_amount``）做成交价复核。
         """
         kwargs = {}
+        eqw = bool(getattr(ctx, "unlimited_equal_weight_enabled", False))
         if getattr(ctx, "exposure_cap_enabled", False):
             kwargs["strategy_position_value"] = portfolio.holdings_value(ctx)
             kwargs["strategy_capital_limit"] = (
                 ctx.capital_ratio * portfolio.account.initial_capital
             )
+        if eqw:
+            # 忽略单笔金额/权益比例上限，只保留成交价复核（预算 = 本单等权目标）
+            kwargs["max_order_amount"] = None
+            target = getattr(order, "_eqw_target_amount", None)
+            kwargs["single_open_budget"] = (
+                Decimal(str(target)) if target is not None else None)
+            return kwargs
         _moa = getattr(ctx, "max_order_amount", None)
         if _moa is not None:
             _moa = Decimal(str(_moa))
@@ -2651,6 +2732,320 @@ class BacktestEngine:
             * Decimal(str(portfolio._strategy_fund(ctx)))
         )
         return kwargs
+
+    def _eqw_fee_fn(self, portfolio):
+        """回测买入费用函数（佣金 + 过户费），供等权「费用感知复核」使用。"""
+        try:
+            _cp = getattr(portfolio, "cost_params", None) or {}
+            min_comm = Decimal(str(_cp.get("min_commission", 5) or 0))
+            rate = Decimal(str(_cp.get("buy_commission_rate", 0) or 0))
+            transfer = Decimal(str(_cp.get("transfer_fee_rate", 0) or 0))
+        except (InvalidOperation, TypeError, ValueError):
+            return None
+
+        def _fee(price: Decimal, qty: int) -> Decimal:
+            amount = price * Decimal(int(qty or 0))
+            commission = amount * rate
+            if commission < min_comm:
+                commission = min_comm
+            return commission + amount * transfer
+        return _fee
+
+    @staticmethod
+    def _eqw_lot_of(portfolio, code: str) -> int:
+        return lot_size_for(code, getattr(portfolio, "bond_lot_enabled", False))
+
+    @staticmethod
+    def _eqw_reserve(portfolio, equity_eff: Decimal) -> Decimal:
+        pct = getattr(portfolio, "min_cash_reserve_pct", None)
+        if pct is None:
+            return Decimal("0")
+        try:
+            pct_d = Decimal(str(pct))
+        except (InvalidOperation, TypeError, ValueError):
+            return Decimal("0")
+        return pct_d * equity_eff if pct_d > 0 else Decimal("0")
+
+    def _eqw_rec_skip(self, recorder, portfolio, ctx, order, decision, t) -> None:
+        """等权跳过留痕（原因计数：no_cash / below_lot / below_min_amount）。"""
+        recorder.record(
+            gate=decision.reason, layer="execution", action="skip",
+            portfolio_id=portfolio.portfolio_id,
+            strategy_id=getattr(order, "strategy_id", None),
+            stock_code=order.stock_code, bar_time=t,
+            param_name="equal_weight_min_position_amount"
+            if decision.reason in (REASON_BELOW_LOT, REASON_BELOW_MIN) else "cash",
+            param_value=float(decision.target),
+            actual_value=float(decision.avail),
+            requested_qty=int(getattr(order, "quantity", 0) or 0),
+            final_qty=0,
+            message=("等权跳过（%s）：本批 N=%d，可用 %s，等权目标 %s，%s"
+                     % (decision.reason, decision.n, fmt_money(decision.avail),
+                        fmt_money(decision.target),
+                        "不足一手" if decision.reason == REASON_BELOW_LOT
+                        else ("低于单笔最小金额 %.0f 元"
+                              % float(getattr(ctx, "equal_weight_min_position_amount", 0))
+                              if decision.reason == REASON_BELOW_MIN
+                              else "本批无可分配现金"))),
+        )
+
+    def _eqw_rec_batch(self, recorder, portfolio, ctx, plan: BatchPlan, t) -> None:
+        recorder.record(
+            gate="equal_weight_batch", layer="execution", action="allocate",
+            portfolio_id=portfolio.portfolio_id, strategy_id=ctx.strategy_id,
+            bar_time=t, param_name="unlimited_equal_weight_enabled",
+            param_value=float(plan.target), actual_value=float(plan.avail),
+            requested_qty=plan.n, final_qty=len(plan.accepted),
+            message=("等权批次（%s）：E_eff %s，可用 %s，N=%d，等权目标 %s，"
+                     "成交候选 %d；跳过 %s"
+                     % (getattr(ctx, "equal_weight_batch_version", "eqw_v1"),
+                        fmt_money(plan.equity_eff), fmt_money(plan.avail),
+                        plan.n, fmt_money(plan.target), len(plan.accepted),
+                        plan.skipped_reasons or "无")),
+        )
+
+    def _eqw_prepare_pending(
+        self, portfolio, pending, *, t, period, price_index,
+        prev_close_by_day, stock_names, first_bar_date, run_first_date,
+        rule_cache, truncation_warned, recorder,
+    ) -> List[OrderEvent]:
+        """等权模式：四阶段重放的阶段一（09:15 用昨日现金分配）与排序。
+
+        阶段（与实盘 ``_release_fund_waiting_orders`` 同口径，回测按日首根 bar 的
+        开盘价重放，无分钟级 30s 粒度）：
+          1) 09:15：用**昨日现金**（当前 account.cash，尚未计入今日卖出回款）
+             对全部可执行 OPEN 做等权分配并"报单"；
+          2) 09:25：卖出在开盘撮合后回款（由主循环成交步完成）；
+          3) 09:30：回款到账后再放一批（延迟单在循环内按当前现金二次分配）；
+          4) 09:30–09:40：全尺寸门槛 105%，尾段 80% 缩量；未成交的过点不再补
+             （交回 deferred，次日再按常规顺延语义处理）。
+        """
+        eqw_ctxs = [
+            c for c in getattr(portfolio, "strategies", [])
+            if getattr(c, "unlimited_equal_weight_enabled", False)
+        ]
+        if not eqw_ctxs:
+            return pending
+        open_prices = self._bar_open_prices(price_index, t, period)
+
+        def _exec_ok(order) -> bool:
+            if order.period is not None and order.period != period:
+                return False
+            if (order.signal_bar_date is not None
+                    and t.date() <= order.signal_bar_date):
+                return False
+            px = open_prices.get(order.stock_code)
+            if not px:
+                return False
+            if not getattr(portfolio, "price_limit_check_enabled", False):
+                return True
+            prev_close = prev_close_by_day.get((order.stock_code, t.date()))
+            if prev_close is None or prev_close < Decimal("1"):
+                return True
+            rule = rule_cache.get((order.stock_code, t.date()))
+            if rule is None:
+                rule = self._limit_rule_for(
+                    order.stock_code, t, stock_names, first_bar_date,
+                    run_first_date, truncation_warned,
+                )
+                rule_cache[(order.stock_code, t.date())] = rule
+            if rule.ratio is None:
+                return True
+            limit_up = (prev_close * (1 + rule.ratio)).quantize(
+                Decimal("0.01"), rounding=ROUND_HALF_UP)
+            return px < limit_up
+
+        eqw_buys = [
+            o for o in pending
+            if o.trade_type == TradeType.BUY and getattr(o, "_eqw_candidate", False)
+        ]
+        sells = [o for o in pending if o.trade_type == TradeType.SELL]
+        _eqw_ids = {id(o) for o in eqw_buys}
+        other = [
+            o for o in pending
+            if o.trade_type != TradeType.SELL and id(o) not in _eqw_ids
+        ]
+        cash_left = portfolio.account.cash
+        equity = cash_left + portfolio._holdings_value()
+        e_eff = compute_equity_eff(equity, getattr(portfolio, "equity_cap", None))
+        reserve = self._eqw_reserve(portfolio, e_eff)
+        fee = self._eqw_fee_fn(portfolio)
+        stage1: List[OrderEvent] = []
+        delayed: List[OrderEvent] = []
+        handled = set()
+        for ctx in eqw_ctxs:
+            group = [o for o in eqw_buys if o.strategy_id == ctx.strategy_id]
+            # 当日已过 09:40 截止的不再补报（保持 deferred 到次日）；其余重置
+            # 上一轮/上一 bar 的分配结果，按本 bar 现金重新分配。
+            for o in group:
+                if getattr(o, "_eqw_deadline_day", None) == t.date():
+                    continue
+                o._eqw_stage = None
+                o._eqw_plan_qty = None
+            cands = [
+                o for o in group
+                if getattr(o, "_eqw_deadline_day", None) != t.date() and _exec_ok(o)
+            ]
+            ineligible = [
+                o for o in group
+                if getattr(o, "_eqw_deadline_day", None) != t.date() and not _exec_ok(o)
+            ]
+            if cands:
+                budget_used = Decimal("0")
+                if getattr(ctx, "capital_budget", None) is not None:
+                    budget_used = portfolio._holdings_value(ctx)
+                plan = plan_equal_weight_batch(
+                    cands, equity_eff=e_eff, free_cash=cash_left,
+                    reserve_amount=reserve, budget_used=budget_used,
+                    lot_of=lambda code: self._eqw_lot_of(portfolio, code),
+                    price_of=lambda o: getattr(o, "_eqw_price", None),
+                    fee_of=fee,
+                    cap_pct=ctx.single_position_cap_pct,
+                    min_amount=ctx.equal_weight_min_position_amount,
+                )
+                for d in plan.decisions:
+                    o = d.order
+                    handled.add(id(o))
+                    if d.accepted:
+                        o._eqw_stage = 1
+                        o._eqw_target_amount = d.target_amount
+                        o.quantity = d.qty
+                        cash_left -= d.price * Decimal(d.qty)
+                        stage1.append(o)
+                    else:
+                        o._eqw_stage = 3
+                        o._eqw_target_amount = d.target
+                        delayed.append(o)
+                        self._eqw_rec_skip(recorder, portfolio, ctx, o, d, t)
+                self._eqw_rec_batch(recorder, portfolio, ctx, plan, t)
+            # 不可执行（涨跌停/停牌/未到期）交给主循环按原语义延后，不计入 N
+            stage1.extend(ineligible)
+        for o in eqw_buys:
+            if id(o) not in handled:
+                delayed.append(o)
+        order_idx = {id(o): i for i, o in enumerate(pending)}
+
+        def _by_idx(items):
+            return sorted(items, key=lambda o: order_idx.get(id(o), 0))
+        # 阶段顺序：09:15 报单（昨日现金）→ 卖出撮合回款 → 其它买 → 09:30+ 补放
+        return _by_idx(stage1) + _by_idx(sells) + _by_idx(other) + _by_idx(delayed)
+
+    def _eqw_plan_release(self, portfolio, delayed, t, recorder) -> None:
+        """阶段 3/4：卖出回款后的补放（105% 全尺寸 → 尾段 80% 缩量）。
+
+        只在主循环到达第一只延迟单时调用一次（此刻卖出已全部撮合、现金已回填）。
+        未能满足 80% 门槛的单保持 deferred（次日按常规顺延语义重试），**当日
+        不再补报**，对应实盘 09:40 硬截止。
+        """
+        if not delayed:
+            return
+        eqw_ctxs = [
+            c for c in getattr(portfolio, "strategies", [])
+            if getattr(c, "unlimited_equal_weight_enabled", False)
+        ]
+        cash_left = portfolio.account.cash
+        equity = cash_left + portfolio._holdings_value()
+        e_eff = compute_equity_eff(equity, getattr(portfolio, "equity_cap", None))
+        reserve = self._eqw_reserve(portfolio, e_eff)
+        fee = self._eqw_fee_fn(portfolio)
+        shrink_queue = []
+        for ctx in eqw_ctxs:
+            group = [
+                o for o in delayed
+                if o.strategy_id == ctx.strategy_id
+                and getattr(o, "_eqw_stage", None) == 3
+                and getattr(o, "_eqw_plan_qty", None) is None
+            ]
+            if not group:
+                continue
+            budget_used = Decimal("0")
+            if getattr(ctx, "capital_budget", None) is not None:
+                budget_used = portfolio._holdings_value(ctx)
+            avail = cash_left - reserve - budget_used
+            if avail < 0:
+                avail = Decimal("0")
+            n = len({o.stock_code for o in group})
+            target = (min(avail / Decimal(n),
+                          ctx.single_position_cap_pct * e_eff)
+                      if n and avail > 0 else Decimal("0"))
+            _min_amt = Decimal(str(
+                getattr(ctx, "equal_weight_min_position_amount", 0) or 0))
+            if target < _min_amt:
+                # 补放阶段同样执行「低于单笔最小金额 → 跳过并留痕」，不做尾段
+                # 缩量兜底（避免为凑成交把仓位切成远低于等权目标的小单）。
+                for o in group:
+                    o._eqw_plan_qty = 0
+                    o._eqw_deadline_day = t.date()
+                    recorder.record(
+                        gate="equal_weight_below_min_amount", layer="execution",
+                        action="skip", portfolio_id=portfolio.portfolio_id,
+                        strategy_id=o.strategy_id, stock_code=o.stock_code,
+                        bar_time=t,
+                        param_name="equal_weight_min_position_amount",
+                        param_value=float(_min_amt), actual_value=float(target),
+                        message=("补放阶段等权目标 %s 低于单笔最小金额 %s：跳过并"
+                                 "交回 deferred（当日不再补报）"
+                                 % (fmt_money(target), fmt_money(_min_amt))))
+                continue
+            for o in group:
+                qty, mode = plan_release_qty(
+                    price=getattr(o, "_eqw_price", None), target=target,
+                    avail=avail, lot=getattr(o, "_eqw_lot", 1), fee_of=fee,
+                    allow_shrink=False)
+                if qty >= int(getattr(o, "_eqw_lot", 1) or 1):
+                    o._eqw_plan_qty = qty
+                    o._eqw_target_amount = target
+                    o.quantity = qty
+                    cash_left -= o._eqw_price * Decimal(qty)
+                    avail -= o._eqw_price * Decimal(qty)
+                    avail = avail if avail > 0 else Decimal("0")
+                    recorder.record(
+                        gate="equal_weight_release", layer="execution",
+                        action="release", portfolio_id=portfolio.portfolio_id,
+                        strategy_id=o.strategy_id, stock_code=o.stock_code,
+                        bar_time=t, requested_qty=qty,
+                        param_value=float(target), actual_value=float(avail),
+                        message="阶段3（09:30 开盘档）全尺寸补放：%d 股 @%s，"
+                                "可用 ≥ 目标×1.05" % (qty, o._eqw_price))
+                else:
+                    shrink_queue.append((ctx, o, target))
+        for ctx, o, target in shrink_queue:
+            budget_used = Decimal("0")
+            if getattr(ctx, "capital_budget", None) is not None:
+                budget_used = portfolio._holdings_value(ctx)
+            avail = cash_left - reserve - budget_used
+            if avail < 0:
+                avail = Decimal("0")
+            qty, mode = plan_release_qty(
+                price=getattr(o, "_eqw_price", None), target=target,
+                avail=avail, lot=getattr(o, "_eqw_lot", 1), fee_of=fee,
+                allow_shrink=True)
+            lot = int(getattr(o, "_eqw_lot", 1) or 1)
+            if qty >= lot:
+                o._eqw_plan_qty = qty
+                o._eqw_target_amount = target
+                o.quantity = qty
+                cash_left -= o._eqw_price * Decimal(qty)
+                recorder.record(
+                    gate="equal_weight_release", layer="execution",
+                    action="shrink", portfolio_id=portfolio.portfolio_id,
+                    strategy_id=o.strategy_id, stock_code=o.stock_code,
+                    bar_time=t, requested_qty=qty,
+                    param_value=float(target), actual_value=float(avail),
+                    message="阶段4（尾段 80% 缩量）补放：%d 股 @%s（目标 %s）"
+                            % (qty, o._eqw_price, fmt_money(target)))
+            else:
+                o._eqw_plan_qty = 0
+                o._eqw_deadline_day = t.date()
+                recorder.record(
+                    gate="equal_weight_release_skip", layer="execution",
+                    action="skip", portfolio_id=portfolio.portfolio_id,
+                    strategy_id=o.strategy_id, stock_code=o.stock_code,
+                    bar_time=t, requested_qty=0,
+                    param_value=float(target), actual_value=float(avail),
+                    message="阶段4 未达 80%% 门槛（可用 %s < 目标 %s×80%%）："
+                            "当日不再补报，交回 deferred 次日顺延"
+                            % (fmt_money(avail), fmt_money(target)))
 
     def _build_capacity_budget(self, portfolio, klines):
         """层 1：capacity_model == "sqrt" 时建容量预算，否则返回 None（旧行为）。"""
