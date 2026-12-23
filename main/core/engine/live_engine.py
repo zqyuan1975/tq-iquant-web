@@ -45,6 +45,13 @@ from .cash_allocator import (
     allocate_batch_buys,
     compute_capital_pool_weights,
 )
+from .equal_weight import (
+    REASON_BELOW_LOT,
+    REASON_BELOW_MIN,
+    compute_equity_eff,
+    over_cap_positions,
+    plan_equal_weight_batch,
+)
 from .corporate_actions import (
     apply_day as apply_corporate_day,
     CorporateActionTimeline,
@@ -5445,7 +5452,10 @@ class LiveEngine:
                         continue
                     held_count = self._platform_held_count(ctx)
                     pos_limit = self._slot_limit(port, ctx)
-                    if pos_limit is not None and held_count >= pos_limit:
+                    # 等权模式：不设持仓上限，跳过外部信号槽位闸
+                    if (not getattr(ctx, "unlimited_equal_weight_enabled", False)
+                            and pos_limit is not None
+                            and held_count >= pos_limit):
                         logger.info(
                             "external signal skip: strategy %s max_positions "
                             "full (%d/%d) (session %s)", ctx.strategy_id,
@@ -6478,9 +6488,11 @@ class LiveEngine:
                 )
                 .count()
             )
-            # 缺口：无 max_positions（None）= 不按名额限制，仅受候选数与次数上限约束
-            gap = (None if pos_limit is None
-                   else int(pos_limit) - int(held) - int(inflight))
+            # 缺口：无 max_positions（None）= 不按名额限制，仅受候选数与次数上限约束；
+            # 等权模式同样不按名额限制（不设持仓上限）。
+            gap = (None if (pos_limit is None or getattr(
+                ctx, "unlimited_equal_weight_enabled", False))
+                else int(pos_limit) - int(held) - int(inflight))
             picked = 0
             for lo in items:
                 key = (pid, sid, lo.stock_code)
@@ -11403,7 +11415,7 @@ class LiveEngine:
         capped = self._engine.cap_quantity(
             order, portfolio.account, pos,
             available_cash_cap=cash_cap,
-            **self._exposure_kwargs(portfolio, ctx),
+            **self._exposure_kwargs(portfolio, ctx, order),
         )
         if capped is None:
             return _SUBMIT_BLOCKED, "资金/T+1/仓位审批未通过"
@@ -14934,6 +14946,12 @@ class LiveEngine:
         取不到 ctx / 资金时返回 None，调用方退回「本单目标金额」当参照。
         """
         try:
+            eqw_target = getattr(order, "_eqw_target_amount", None)
+            if eqw_target is not None:
+                # 等权模式：目标份额由执行批次按「可用现金 ÷ N」动态给出，
+                # 不再回落到 single_open_ratio × 策略资金。
+                target = Decimal(str(eqw_target))
+                return target if target > 0 else None
             ctx = portfolio.find_strategy(order.strategy_id)
             if ctx is None:
                 return None
@@ -14982,11 +15000,32 @@ class LiveEngine:
         # 组合级护栏（仅实盘接线）：分母 = 组合总资产（现金 + 持仓市值）。
         # 阈值 None/0 = 不设限 → caps 直接返回原 qty（行为与接线前一致）。
         equity = self._allocation_equity(portfolio)
+        skipped: set = set()
+        # 等权模式（2026-12-23，默认关）：开启该模式的策略按「可用现金 ÷ N」定量，
+        # 其余策略保持原 80% 门槛逐笔审批（关闭时本分支不进入，逐字不变）。
+        eqw_groups: dict = {}
+        legacy: List[OrderEvent] = []
+        for o in candidates:
+            ctx = portfolio.find_strategy(o.strategy_id)
+            if ctx is not None and getattr(
+                    ctx, "unlimited_equal_weight_enabled", False):
+                eqw_groups.setdefault(ctx.strategy_id, []).append(o)
+            else:
+                legacy.append(o)
+        eqw_committed = Decimal("0")
+        if eqw_groups:
+            eqw_committed = self._allocate_equal_weight_batches(
+                portfolio, eqw_groups, avail, equity, skipped)
+        legacy_avail = avail - eqw_committed
+        if legacy_avail < 0:
+            legacy_avail = Decimal("0")
+        if not legacy:
+            return [o for o in orders if id(o) not in skipped]
         # 资金审批内核与回测多组合共享（N1，2026-11-18）：顺序（bar_time + 拆单
         # seq，稳定排序）、80% 门槛、不做等比缩量、caps 回调顺序全部由
         # ``cash_allocator`` 唯一实现，本方法只负责事件记录与过滤。
         decisions = allocate_batch_buys(
-            candidates, avail,
+            legacy, legacy_avail,
             lot_of=lambda code: self._engine._lot(code),
             target_share_of=lambda o: self._order_target_share(portfolio, o),
             caps=lambda o, qty, avail_now, pending: self._apply_allocation_caps(
@@ -14995,7 +15034,6 @@ class LiveEngine:
             sort_key=lambda o: (o.bar_time or datetime.min,
                                 self._bar_mark_seq(o)),
         )
-        skipped = set()
         for decision in decisions:
             if decision.accepted:
                 continue
@@ -15036,6 +15074,168 @@ class LiveEngine:
                             int(_MIN_FILL_RATIO * 100))),
             )
         return [o for o in orders if id(o) not in skipped]
+
+    def _allocate_equal_weight_batches(
+        self, portfolio: Portfolio, groups: dict, avail: Decimal,
+        equity: Decimal, skipped: set,
+    ) -> Decimal:
+        """等权模式：按策略分组做「可用现金 ÷ N」动态等权定量。
+
+        返回本批等权已占用金额（供同 bar 其它策略的旧审批扣减）。
+        N = 本批该策略唯一代码的可执行 OPEN 数；target 同时受单仓上限
+        ``single_position_cap_pct × E_eff`` 约束；不足一手/低于最小金额 → 跳过
+        并留痕（不跨股票合并、不做批内再分配，余数留现金）。
+        """
+        e_eff = compute_equity_eff(equity, getattr(portfolio, "equity_cap", None))
+        pct = getattr(portfolio, "min_cash_reserve_pct", None)
+        reserve = Decimal("0")
+        if pct is not None:
+            try:
+                reserve = Decimal(str(pct)) * e_eff
+            except (InvalidOperation, TypeError, ValueError):
+                reserve = Decimal("0")
+        fee = self._eqw_fee_fn(portfolio)
+        cash = avail
+        used = Decimal("0")
+        for sid, group in groups.items():
+            ctx = portfolio.find_strategy(sid)
+            if ctx is None:
+                continue
+            budget_used = Decimal("0")
+            if getattr(ctx, "capital_budget", None) is not None:
+                budget_used = portfolio._holdings_value(ctx)
+            plan = plan_equal_weight_batch(
+                list(group), equity_eff=e_eff, free_cash=cash,
+                reserve_amount=reserve, budget_used=budget_used,
+                lot_of=lambda code: self._engine._lot(code),
+                price_of=lambda o: o.price,
+                fee_of=fee,
+                cap_pct=ctx.single_position_cap_pct,
+                min_amount=ctx.equal_weight_min_position_amount,
+            )
+            for d in plan.decisions:
+                o = d.order
+                if d.accepted:
+                    o.quantity = d.qty
+                    o._eqw_target_amount = d.target_amount
+                    cash -= d.price * Decimal(d.qty)
+                    used += d.price * Decimal(d.qty)
+                    continue
+                skipped.add(id(o))
+                o._safe_to_retry = True
+                o._submit_reason = "等权跳过（%s）" % d.reason
+                self._recorder.record(
+                    gate=d.reason, layer="live_gate", action="skip",
+                    portfolio_id=portfolio.portfolio_id,
+                    strategy_id=o.strategy_id, stock_code=o.stock_code,
+                    bar_time=o.bar_time,
+                    param_name=(
+                        "equal_weight_min_position_amount"
+                        if d.reason in (REASON_BELOW_LOT, REASON_BELOW_MIN)
+                        else "cash"),
+                    param_value=float(d.target), actual_value=float(d.avail),
+                    requested_qty=int(getattr(o, "quantity", 0) or 0),
+                    final_qty=0,
+                    message=("等权跳过（%s）：本批 N=%d，可用 %s，等权目标 %s"
+                             % (d.reason, d.n, fmt_money(d.avail),
+                                fmt_money(d.target))),
+                )
+            self._recorder.record(
+                gate="equal_weight_batch", layer="live_gate", action="allocate",
+                portfolio_id=portfolio.portfolio_id, strategy_id=sid,
+                bar_time=(group[0].bar_time if group else None),
+                param_name="unlimited_equal_weight_enabled",
+                param_value=float(plan.target), actual_value=float(plan.avail),
+                requested_qty=plan.n, final_qty=len(plan.accepted),
+                message=("等权批次（%s）：E_eff %s，可用 %s，N=%d，等权目标 %s，"
+                         "候选成交 %d；跳过 %s"
+                         % (getattr(ctx, "equal_weight_batch_version", "eqw_v1"),
+                            fmt_money(plan.equity_eff), fmt_money(plan.avail),
+                            plan.n, fmt_money(plan.target), len(plan.accepted),
+                            plan.skipped_reasons or "无")),
+            )
+            self._note_eqw_cap_drift(portfolio, ctx, e_eff)
+            self._note_eqw_ignored_amount_caps(portfolio, ctx)
+        return used
+
+    def _eqw_fee_fn(self, portfolio: Portfolio):
+        """实盘买入费用估计（最低佣金 + 买入费率 + 过户费），用于等权费用复核。"""
+        try:
+            cp = getattr(portfolio, "cost_params", None) or {}
+            min_comm = Decimal(str(cp.get("min_commission", 5) or 0))
+            rate = Decimal(str(cp.get("buy_commission_rate", 0) or 0))
+            transfer = Decimal(str(cp.get("transfer_fee_rate", 0) or 0))
+        except (InvalidOperation, TypeError, ValueError):
+            return None
+
+        def _fee(price: Decimal, qty: int) -> Decimal:
+            amount = price * Decimal(int(qty or 0))
+            commission = amount * rate
+            if commission < min_comm:
+                commission = min_comm
+            return commission + amount * transfer
+        return _fee
+
+    def _note_eqw_cap_drift(self, portfolio: Portfolio, ctx, equity_eff) -> None:
+        """旧仓漂移只告警（``single_position_over_cap``）：每组合/策略/日一条汇总。"""
+        day = now_shanghai().date()
+        key = (portfolio.portfolio_id, ctx.strategy_id, day)
+        alerted = getattr(self, "_eqw_cap_alerted", None)
+        if alerted is None:
+            alerted = set()
+            self._eqw_cap_alerted = alerted
+        if key in alerted:
+            return
+
+        def _price(code):
+            pos = ctx.positions.get(code)
+            return portfolio._resolve_price(code, pos) if pos is not None else None
+        hits = over_cap_positions(
+            ctx.positions, price_of=_price, equity_eff=equity_eff,
+            cap_pct=ctx.single_position_cap_pct)
+        if not hits:
+            return
+        alerted.add(key)
+        for code, value, ratio in hits:
+            self._recorder.record(
+                gate="single_position_over_cap", layer="live_gate",
+                action="notice", portfolio_id=portfolio.portfolio_id,
+                strategy_id=ctx.strategy_id, stock_code=code,
+                bar_time=None,
+                param_name="single_position_cap_pct",
+                param_value=float(ctx.single_position_cap_pct),
+                actual_value=float(ratio),
+                message=("旧仓超单仓上限：%s 市值 %s 占净资产 %.2f%% > 上限 %.2f%%；"
+                         "只告警不改仓（force_trim 默认关闭）"
+                         % (code, fmt_money(value), float(ratio) * 100,
+                            float(ctx.single_position_cap_pct) * 100)),
+            )
+
+    def _note_eqw_ignored_amount_caps(self, portfolio: Portfolio, ctx) -> None:
+        """等权模式忽略 max_order_amount / max_order_pct_equity 的留痕（每日一条）。"""
+        if (getattr(ctx, "max_order_amount", None) is None
+                and getattr(ctx, "max_order_pct_equity", None) is None):
+            return
+        day = now_shanghai().date()
+        key = ("ignored_amount_caps", portfolio.portfolio_id, ctx.strategy_id, day)
+        noted = getattr(self, "_eqw_ignored_noted", None)
+        if noted is None:
+            noted = set()
+            self._eqw_ignored_noted = noted
+        if key in noted:
+            return
+        noted.add(key)
+        self._recorder.record(
+            gate="equal_weight_amount_caps_ignored", layer="live_gate",
+            action="notice", portfolio_id=portfolio.portfolio_id,
+            strategy_id=ctx.strategy_id, bar_time=None,
+            param_name="max_order_amount",
+            param_value=None if getattr(ctx, "max_order_amount", None) is None
+            else float(ctx.max_order_amount),
+            message=("等权模式已忽略 max_order_amount / max_order_pct_equity："
+                     "固定金额上限会把等权目标削成小单，使动态等权失效"
+                     "（配置保留，关闭开关后立即恢复生效）"),
+        )
 
     @staticmethod
     def _allocation_equity(portfolio: Portfolio) -> Decimal:
@@ -15797,7 +15997,11 @@ class LiveEngine:
             # 拆单队列在途（同策略同股）→ 本单是大额拆单的后续信号，
             # 交由 _maybe_split_order 排队（既有拆单语义，闸门不拦）。
             held_pos = ctx.positions.get(order.stock_code)
-            if held_pos is None or held_pos.quantity <= 0:
+            # 等权模式（2026-12-23，默认关）：显式跳过槽位闸——不设持仓上限，
+            # 由执行批次的等权定量与单仓上限约束仓位。
+            if ((held_pos is None or held_pos.quantity <= 0)
+                    and not getattr(
+                        ctx, "unlimited_equal_weight_enabled", False)):
                 pos_limit = self._slot_limit(portfolio, ctx)
                 # 槽位只数「平台自己买入成交过」的持仓（方案 A）：外部/手工导入仓
                 # （如 510050）不占名额；None=该策略未配置 → 跳过槽位闸（见 _slot_limit）
@@ -15983,7 +16187,7 @@ class LiveEngine:
                 order, portfolio.account, pos, apply=False,
                 buy_fee_cfg=self._buy_fee_cfg(portfolio),
                 price_type=price_type,
-                **self._exposure_kwargs(portfolio, ctx),
+                **self._exposure_kwargs(portfolio, ctx, order),
             )
         except BridgeUnavailableError:
             # 桥离线：标 rejected + 置离线暂停（_on_bar 上层心跳循环据此暂停下单）
@@ -16320,7 +16524,7 @@ class LiveEngine:
             capped = self._engine.cap_quantity(
                 order, portfolio.account, pos,
                 available_cash_cap=cash_cap,
-                **self._exposure_kwargs(portfolio, ctx),
+                **self._exposure_kwargs(portfolio, ctx, order),
             )
             if capped is None:
                 logger.info(
@@ -17918,7 +18122,7 @@ class LiveEngine:
         """
         if not _is_buy_trade_type(order.trade_type):
             return price_type
-        max_amount = self._exposure_kwargs(portfolio, ctx).get("max_order_amount")
+        max_amount = self._exposure_kwargs(portfolio, ctx, order).get("max_order_amount")
         if max_amount is None or max_amount <= 0:
             return price_type
         dispatcher = self._dispatcher
@@ -17990,7 +18194,7 @@ class LiveEngine:
             )
         return price_type
 
-    def _exposure_kwargs(self, portfolio: Portfolio, ctx) -> dict:
+    def _exposure_kwargs(self, portfolio: Portfolio, ctx, order=None) -> dict:
         """B-2 策略级敞口上限（#3，与 BacktestEngine._exposure_kwargs 完全同式）。
 
         enabled 判定 exposure_cap_enabled；策略持仓市值口径 = portfolio.holdings_value(ctx)
@@ -18002,6 +18206,18 @@ class LiveEngine:
         cap_quantity，双端生效）。
         """
         kwargs = {}
+        # 等权模式（2026-12-23）：忽略 max_order_amount / max_order_pct_equity
+        # （会把 12% 的信号削成小单、使等权失效），单仓预算改用本单等权目标金额。
+        if getattr(ctx, "unlimited_equal_weight_enabled", False):
+            if getattr(ctx, "exposure_cap_enabled", False):
+                kwargs["strategy_position_value"] = portfolio.holdings_value(ctx)
+                kwargs["strategy_capital_limit"] = (
+                    ctx.capital_ratio * portfolio.account.initial_capital)
+            kwargs["max_order_amount"] = None
+            target = getattr(order, "_eqw_target_amount", None)
+            kwargs["single_open_budget"] = (
+                Decimal(str(target)) if target is not None else None)
+            return kwargs
         if getattr(ctx, "exposure_cap_enabled", False):
             kwargs["strategy_position_value"] = portfolio.holdings_value(ctx)
             kwargs["strategy_capital_limit"] = (
