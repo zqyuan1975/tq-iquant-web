@@ -1110,6 +1110,10 @@ class LiveEngine:
         # 记一条带形状与判据的 WARNING；相同形状只留首条，恢复正常后重置。
         self._acct_read_seq = 0
         self._acct_empty_read_state = None
+        # 资金快照缺失窗口（问题 F）：读不到可信资金账户的起点（单调时钟）与
+        # 上次外发告警时刻。只用于「可见提示」，绝不改账、不改变任何交易判定。
+        self._cash_snapshot_missing_since: Optional[float] = None
+        self._cash_snapshot_alerted_at = 0.0
         # 空读窗口：进入不可信读时记起始单调时刻；恢复后的首个成功快照补一次
         # live_portfolio_daily 缺失行（同一窗口只补一次，失败只告警）。
         self._acct_untrusted_since = None
@@ -7211,6 +7215,52 @@ class LiveEngine:
             logger.warning("account trust alert notify failed (session %s)",
                            self.session_id, exc_info=True)
 
+    #: 资金快照连续缺失多久开始**可见**告警（秒）：必须早于账户可信度闸的停买
+    #: 阈值（``_ACCOUNT_TRUST_BLOCK_AFTER_SECONDS``=120s），做到「先提示、后停买」。
+    _CASH_SNAPSHOT_MISSING_ALERT_AFTER_SECONDS = 60.0
+    #: 同一段持续缺失的外发告警节流（秒）。
+    _CASH_SNAPSHOT_MISSING_ALERT_INTERVAL = 600.0
+
+    def _note_cash_snapshot_missing(self, reason: str) -> None:
+        """资金快照缺失超时告警（问题 F）：只提示，不改账、不改任何交易判定。
+
+        背景（2026-12-22 日志）：柜台持续返回「资金账户未登录或不存在」，
+        ``_capture_account_snapshot`` 反复跳过，但只有首条 WARNING（之后降 DEBUG），
+        工作台无任何可见提示；直到账户可信度闸（120s）静默停掉新开仓。
+
+        口径：连续缺失 ≥ 60s 起，每 10 分钟最多一条 risk 事件（落库）+ WARNING，
+        内容明示原因、已持续时长与「若曾有成功快照将在 120s 后停买」；恢复
+        （成功采集一轮）即清零。**不修改虚拟现金/持仓**（口径不变）。
+        """
+        nowm = time.monotonic()
+        if self._cash_snapshot_missing_since is None:
+            self._cash_snapshot_missing_since = nowm
+        gap = nowm - self._cash_snapshot_missing_since
+        if gap < self._CASH_SNAPSHOT_MISSING_ALERT_AFTER_SECONDS:
+            return
+        if nowm - self._cash_snapshot_alerted_at < \
+                self._CASH_SNAPSHOT_MISSING_ALERT_INTERVAL:
+            return
+        self._cash_snapshot_alerted_at = nowm
+        msg = (
+            "资金快照缺失：已连续 %ds 读不到可信的资金账户（原因：%s）。虚拟账本"
+            "不改；新开仓 BUY 的账户可信度闸将在 %ds 后停止（若本会话曾有成功快照），"
+            "请检查柜台登录/切换页面后恢复"
+            % (int(gap), reason,
+               int(self._ACCOUNT_TRUST_BLOCK_AFTER_SECONDS)))
+        logger.warning("%s (session %s)", msg, self.session_id)
+        self._emit_risk_safe({
+            "session_id": self.session_id,
+            "engine": self._engine_key,
+            "gate": "cash_snapshot",
+            "rule": "cash_snapshot_missing",
+            "action": "notice",
+            "reason": reason,
+            "elapsed_seconds": int(gap),
+            "message": msg,
+        }, persist=True)
+        self._alert_message_safe("【实盘】%s" % msg)
+
     def _note_cash_diff(self, real_cash: Decimal) -> None:
         """③ 柜台可用现金 vs 虚拟现金偏差告警（只告警，不改账）。
 
@@ -7507,6 +7557,10 @@ class LiveEngine:
         read_at = now_shanghai()
         read = self._read_account_overview()
         if read is None:
+            # 读取整体失败（账户未登录/通道未就绪）：同样要按「快照缺失」计时告警，
+            # 否则这条最常见的失败路径连首条 WARNING 都没有（不改账、不写快照）。
+            self._note_cash_snapshot_missing(
+                getattr(self._dispatcher, "last_error", "") or "读账户返回空")
             return
         asset, positions = read
         account_ok = self._account_read_trustworthy(asset, positions)
@@ -7519,6 +7573,11 @@ class LiveEngine:
             if self._acct_untrusted_since is None:
                 # 空读窗口起点（单调时钟）：恢复后的首个成功快照据此补一次日序列。
                 self._acct_untrusted_since = time.monotonic()
+            # 资金快照缺失超时告警（2026-12-23 问题 F）：对应 12-22 日志里持续的
+            # 「资金账户未登录或不存在」——过去只有首条 WARNING，之后全降 DEBUG，
+            # 在迟疑阈值（账户可信度闸 120s 停买）之前没有任何可见提示。
+            self._note_cash_snapshot_missing(
+                "positions empty but account asset unavailable/inconsistent")
             skip_msg = (
                 "account snapshot skipped: positions empty but account asset "
                 "unavailable/inconsistent (session %s; total_asset=%r "
@@ -7552,6 +7611,9 @@ class LiveEngine:
             return
         # 本轮采集成功（写快照）：重置跳过日志节流状态。
         self._acct_snapshot_skip_logged = False
+        # 资金快照缺失窗口结束（问题 F）：恢复后清标记与节流，下次缺失重新计时。
+        self._cash_snapshot_missing_since = None
+        self._cash_snapshot_alerted_at = 0.0
         # 复用本轮真实持仓回读结果作为 live_service.engine_external_positions 的
         # 60s TTL 缓存：快照线程已每 60s 读一次真实持仓，/positions 请求不应再
         # 独立等一次 GUI 读表（THS 单次 6-10s，冷读会顶到前端 20s 超时）。
