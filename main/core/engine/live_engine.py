@@ -19631,6 +19631,43 @@ class LiveEngine:
         seam_date = anchor.get("seam_date")
         return (fdate is not None and seam_date is not None and fdate <= seam_date)
 
+    def _replay_external_cash(self, port: Portfolio, trade_row) -> None:
+        """重启重放：把「接缝水位之后」的外部成交现金影响补回虚拟账本（只动现金）。
+
+        与运行期 ``OrderStateMachine.apply_external_cash`` 同口径（买扣成交额+佣金+
+        印花税，卖加成交额−费用），**绝不改虚拟持仓**（数量/成本由桥快照镜面覆盖）。
+        水位（id <= trade_cursor）之前的成交已含在接缝现金里，不重复入账。
+        """
+        try:
+            amount = Decimal(str(trade_row.amount or 0))
+            if amount <= 0:
+                return
+            trade = TradeEvent(
+                strategy_id=trade_row.strategy_id,
+                portfolio_id=trade_row.portfolio_strategy_id,
+                stock_code=trade_row.stock_code,
+                trade_type=TradeType((trade_row.trade_type or "").upper()),
+                price=Decimal(str(trade_row.price or 0)),
+                quantity=int(trade_row.quantity or 0),
+                amount=amount,
+                commission=Decimal(str(trade_row.commission or 0)),
+                stamp_duty=Decimal(str(trade_row.stamp_duty or 0)),
+                trade_time=trade_row.trade_time,
+                signal_type=None,
+            )
+            port.account.apply_trade(trade)
+            logger.info(
+                "recover: external trade cash replayed %s %s qty=%s amount=%s → "
+                "组合现金 %s (portfolio %s, session %s)",
+                trade.trade_type.value, trade_row.stock_code, trade.quantity,
+                fmt_money(amount), fmt_money(port.account.cash),
+                port.portfolio_id, self.session_id)
+        except Exception:  # noqa: BLE001 — 重放失败只告警，不阻断其余成交恢复
+            logger.exception(
+                "recover: replay external trade cash failed %s (portfolio %s, "
+                "session %s)", getattr(trade_row, "stock_code", "?"),
+                getattr(trade_row, "portfolio_strategy_id", "?"), self.session_id)
+
     def recover(self, db: Session) -> None:
         """Core 重启后从 live_trades 重放，重建各组合虚拟持仓/虚拟现金。
 
@@ -19685,12 +19722,27 @@ class LiveEngine:
                 if (prev_buy is None
                         or (tr.trade_time is not None and tr.trade_time < prev_buy)):
                     first_buy_at[bkey] = tr.trade_time
-            # 补记单（对账发现的陌生/人工成交，order_type=external）只留痕、不记账：
-            # 会话运行期 record_external_deals 就刻意不 apply（持仓由桥快照镜面覆盖）。
-            # 重启重放必须同口径——否则外部卖出会被 Position.sell 截断为 0 持仓却照加
-            # 卖出所得 → 虚拟现金虚增（净值/单仓金额被放大，虽仍受真实可用资金兜底）。
-            # 外部仓位重启后统一走「快照导入/镜面」作为继承仓按市值扣减，口径自洽。
+            # 补记单（对账发现的陌生/人工成交，order_type=external）：**持仓**只留痕、
+            # 不记账（会话运行期 record_external_deals 就刻意不动持仓，数量/成本由桥
+            # 快照镜面覆盖）——否则外部卖出会被 Position.sell 截断为 0 持仓却照加卖出
+            # 所得（虚拟现金虚增）。
+            # 但**现金**必须回写（2026-12-23 问题 E）：不回写会让账面比柜台系统性虚高
+            # 6.7 万~20 万（买入没扣、卖出没入）。口径与运行期同源：已含在接缝现金里
+            # 的（id <= trade_cursor）不再重放，水位之后的才补一次；同时记「已入账量」
+            # 供 seed 回填（本会话后到的分笔只补增量，绝不重复入账）。
             if order_type_by_order.get(tr.live_order_id) == "external":
+                if tr.live_order_id is not None:
+                    oq, oa, oc = applied_by_order.get(
+                        tr.live_order_id, (0, Decimal("0"), Decimal("0")))
+                    applied_by_order[tr.live_order_id] = (
+                        oq + int(tr.quantity or 0),
+                        oa + Decimal(str(tr.amount or 0)),
+                        oc + Decimal(str(tr.commission or 0)),
+                    )
+                anchor = anchors.get(tr.portfolio_strategy_id)
+                if not (anchor is not None and tr.id is not None
+                        and tr.id <= anchor["trade_cursor"]):
+                    self._replay_external_cash(port, tr)
                 continue
             ctx = port.find_strategy(tr.strategy_id)
             if ctx is None:

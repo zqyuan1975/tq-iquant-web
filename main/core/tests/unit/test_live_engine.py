@@ -1827,11 +1827,15 @@ def test_on_bar_update_skips_peak_for_intraday_bar_of_daily_portfolio():
 
 
 def test_recover_skips_external_trade_replay():
-    """补记单（order_type=external）只留痕不记账：重启重放不得改虚拟现金。
+    """补记单（order_type=external）：持仓不重放，现金按成交回写（问题 E，2026-12-23）。
 
-    会话运行期 record_external_deals 刻意不 apply（持仓由桥快照镜面覆盖，
-    资金基准已含该资产）。若 recover 全量重放，外部卖出会被 Position.sell
-    截断为 0 持仓却照加卖出所得 → 虚拟现金虚增（净值/单仓金额被放大）。
+    会话运行期 record_external_deals 刻意不动持仓（持仓由桥快照镜面覆盖）；重启
+    重放必须同口径——若也 apply 持仓，外部卖出会被 Position.sell 截断为 0 持仓却
+    照加卖出所得（数量/成本双口径打架）。
+
+    但**现金必须回写**：外部/人工成交过去完全不进现金导致账面比柜台虚高 6.7 万~
+    20 万。此处无接缝锚点（旧会话）→ 全量重放，卖出所得 950 应计入；有接缝时
+    水位之前的不再重放（见 test_live_external_cash_writeback 的水位用例）。
     """
     factory, _ = _db_factory()
     port, ctx = _portfolio_single()
@@ -1867,8 +1871,8 @@ def test_recover_skips_external_trade_replay():
     engine.recover(db)
     db.close()
 
-    assert stock not in ctx.positions
-    assert port.account.cash == Decimal("100000")
+    assert stock not in ctx.positions                  # 持仓不重放（镜面覆盖）
+    assert port.account.cash == Decimal("100950")      # 卖出所得回写（问题 E）
 
 
 # ---------------- LiveT1Checker ----------------

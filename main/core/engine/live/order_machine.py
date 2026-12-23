@@ -2181,6 +2181,78 @@ class OrderStateMachine:
                         signal_type=(SignalType(live_order.signal_type)
                                      if live_order.signal_type else None),
                     ))
+            # 现金回写（2026-12-23 问题 E）：外部/人工成交不改持仓（镜面覆盖），
+            # 但**必须**改组合现金，否则账面比柜台系统性虚高（买入没扣、卖出没入，
+            # 实测 6.7 万~20 万）。幂等口径与 apply_filled_trade 一致（_applied_state
+            # 记已入账累积量/金额/佣金，分笔只补增量）。
+            self.apply_external_cash(
+                live_order, avg_price, total_qty, total_amount, total_commission)
+
+    def apply_external_cash(
+        self, live_order: LiveOrder, price: Decimal, qty: int,
+        amount: Decimal, commission: Decimal,
+    ) -> Optional[Decimal]:
+        """外部/人工成交回写组合现金（只动现金，不动虚拟持仓）。
+
+        口径与 ``Account.apply_trade`` 完全一致：买入扣「成交额 + 佣金 + 印花税」，
+        卖出加「成交额 − 佣金 − 印花税」。持仓数量/成本仍由桥快照镜面覆盖——这里
+        绝不改 ``Position``，避免与镜面双计。
+
+        幂等：与 ``apply_filled_trade`` 共用 ``_applied_state``（键 = live_order.id，
+        记已入账的累积量/金额/佣金），5s 轮询重复回填或分笔成交增加只补增量；
+        重启后由 ``seed_applied``（recover 回填）写入同一水位，不会重复入账。
+
+        返回本次入账金额（买入为负、卖出为正）；无需入账时返回 None。
+        """
+        key = live_order.id if live_order.id is not None else id(live_order)
+        prev_qty, prev_amount, prev_comm = self._applied_state.get(
+            key, (0, Decimal("0"), Decimal("0")))
+        total_qty = int(qty or 0)
+        delta = total_qty - prev_qty
+        if delta <= 0:
+            return None
+        amt = Decimal(str(amount or 0))
+        comm = Decimal(str(commission or 0))
+        if delta != total_qty:
+            # 增量：本次累计 − 已入账；金额缺失时按增量×价格兜底
+            amt = amt - prev_amount
+            comm = comm - prev_comm
+            if amt <= 0:
+                amt = Decimal(str(price or 0)) * Decimal(delta)
+            if comm < 0:
+                comm = Decimal("0")
+        self._applied_state[key] = (
+            prev_qty + delta, prev_amount + amt, prev_comm + comm)
+        self._prune_applied_state()
+        portfolio = next(
+            (p for p in self._ctx.portfolios
+             if p.portfolio_id == live_order.portfolio_strategy_id), None)
+        if portfolio is None:
+            return None
+        trade_type = TradeType((live_order.trade_type or "").upper())
+        trade = TradeEvent(
+            strategy_id=live_order.strategy_id,
+            portfolio_id=live_order.portfolio_strategy_id,
+            stock_code=live_order.stock_code,
+            trade_type=trade_type,
+            price=Decimal(str(price or 0)),
+            quantity=delta,
+            amount=amt,
+            commission=comm,
+            stamp_duty=self._stamp_duty_for(live_order, amt),
+            trade_time=live_order.bar_time or now_shanghai(),
+            signal_type=(SignalType(live_order.signal_type)
+                         if live_order.signal_type else None),
+        )
+        portfolio.account.apply_trade(trade)
+        signed = amt if trade_type == TradeType.SELL else -amt
+        logger.info(
+            "external cash writeback: %s %s delta=%d/%d amount=%s → 组合现金 %s "
+            "(portfolio %s, order %s, session %s)",
+            trade_type.value, live_order.stock_code, delta, total_qty, amt,
+            portfolio.account.cash, live_order.portfolio_strategy_id,
+            live_order.id, self._ctx.session_id)
+        return signed
 
     @staticmethod
     def parse_trade_time(deal: dict) -> datetime:
