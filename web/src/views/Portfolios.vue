@@ -39,6 +39,22 @@ const showParamGuide = ref(false)
 // ===== 子策略表单 =====
 const showStrategyForm = ref(false)
 const strategyPortfolioId = ref<number | null>(null)  // 当前编辑的子策略所属组合
+// 当前编辑组合内是否有子策略开启「不设持仓上限 + 动态等权」：用于标注
+// max_holdings 已被新模式覆盖（只影响展示，不影响提交值）
+const portfolioHasEqw = ref(false)
+function strategyFieldLabel(fld: FieldMeta): string {
+  if (!strategyForm.value.unlimited_equal_weight_enabled) return fld.label
+  if (['max_positions', 'trend_max_positions', 'max_order_amount'].includes(fld.key)) {
+    return `${fld.label}（已被等权模式覆盖）`
+  }
+  return fld.label
+}
+function portfolioFieldLabel(fld: FieldMeta): string {
+  if (portfolioHasEqw.value && fld.key === 'max_holdings') {
+    return `${fld.label}（已被等权模式覆盖）`
+  }
+  return fld.label
+}
 const editingStrategyId = ref<number | null>(null)
 const strategyForm = ref<Record<string, any>>(emptyStrategyForm())
 // 单仓占比联动：新建/编辑初次打开时处于“自动”态；用户手工改过 single_open_ratio
@@ -162,6 +178,11 @@ const REVERSAL_DISPOSITIONS = [
   { value: 'close_next_open', label: '次日开盘减出（默认）' },
   { value: 'hold', label: '仅标记告警（不自动减仓）' },
 ]
+// 单仓上限处置（等权模式）：alert=只告警（默认）/ force_trim=成交后削回上限
+const CAP_ENFORCEMENTS = [
+  { value: 'alert', label: '仅告警（默认，不改仓）' },
+  { value: 'force_trim', label: '强制削回上限 force_trim' },
+]
 
 // 百分比字段集合（后台存小数，前台输入/显示百分比，提交时 ÷100 转回小数）
 const PORTFOLIO_RATIO_FIELDS = new Set([
@@ -179,7 +200,7 @@ const STRATEGY_RATIO_FIELDS = new Set([
   'stop_loss_ratio', 'take_profit_ratio', 'trailing_stop_ratio',
   'add_position_threshold', 'add_position_ratio', 'reduce_position_ratio',
   'rotation_hysteresis', 'trend_trailing_stop_ratio',
-  'max_order_pct_equity',
+  'max_order_pct_equity', 'single_position_cap_pct',
 ])
 
 // 后端声明为 `X | None` 的可空数值字段：输入框清空后值为 ''，必须归一为 null，
@@ -333,6 +354,13 @@ const STRATEGY_GROUPS: { title: string; hint?: string; fields: FieldMeta[] }[] =
     { key: 'market_gate_mode', label: '门控覆盖', span: 1, type: 'select', options: 'gateModes', hint: 'inherit=跟随组合（默认）/ off=本策略不受门控 / on=组合未开也强制' },
     { key: 'exposure_cap_enabled', label: '策略级敞口上限', span: 2, type: 'switch', hint: '总持仓市值 ≤ capital_ratio × 初始资金' },
   ]},
+  { title: '不设持仓上限 + 动态等权（默认关闭）', hint: '开启后跳过 max_positions / trend_max_positions / 组合级 max_holdings 三道人名额闸，改为在执行批次里按「可用现金 ÷ 本批可执行 OPEN 数」动态等权定量；旧仓不卖、不加、不参与 N，止损止盈等卖出风控照旧。注意：单日可能产生上百笔委托，且多组合回测暂不支持（会显式报错）。', fields: [
+    { key: 'unlimited_equal_weight_enabled', label: '启用动态等权', span: 2, type: 'switch', hint: '开启后 max_positions / max_holdings / max_order_amount 已被新模式覆盖（字段保留，关闭即恢复生效）' },
+    { key: 'single_position_cap_pct', label: '单仓上限', span: 1, type: 'percent', placeholder: '10', showIf: { key: 'unlimited_equal_weight_enabled', equals: true }, hint: '只约束新买入：单笔 ≤ 本比例 × 有效净资产；旧仓漂移只告警' },
+    { key: 'single_position_cap_enforcement', label: '超限处置', span: 1, type: 'select', options: 'capEnforcements', showIf: { key: 'unlimited_equal_weight_enabled', equals: true }, hint: '默认 alert 只告警；force_trim 成交后强制削回上限（默认关闭）' },
+    { key: 'equal_weight_min_position_amount', label: '等权最小单笔金额（元）', span: 1, type: 'number', placeholder: '2000', showIf: { key: 'unlimited_equal_weight_enabled', equals: true }, hint: '等权目标低于该金额或不足一手 → 跳过并留痕，不跨股票合并、余数留现金' },
+    { key: 'equal_weight_batch_version', label: '批次口径版本', span: 1, type: 'text', placeholder: 'eqw_v1', showIf: { key: 'unlimited_equal_weight_enabled', equals: true }, hint: '审计用：冻结进回测参数快照，便于口径追溯' },
+  ]},
   { title: '实盘预警调度（信号推送时机）', hint: '实盘预警（alert 半自动）按此调度推送；每日收盘后发信号请设 15:05，次日开盘操作。注意：本组只管「什么时候推送信号」，不决定信号算出来后什么时候下单（下单时点见下方「执行控制」的风控执行时点）。', fields: [
     { key: 'signal_frequency', label: '信号频率', span: 1, type: 'select', options: 'signalFrequencies' },
     { key: 'signal_at', label: '推送时点', span: 1, type: 'text', placeholder: 'HH:MM，按频率默认（如 15:05）' },
@@ -376,6 +404,11 @@ function emptyStrategyForm(): Record<string, any> {
     regime_filter_enabled: false, trend_trailing_stop_ratio: null, trend_max_positions: null,
     market_gate_mode: 'inherit',
     exposure_cap_enabled: false,
+    unlimited_equal_weight_enabled: false,
+    single_position_cap_pct: 0.10,
+    single_position_cap_enforcement: 'alert',
+    equal_weight_min_position_amount: 2000,
+    equal_weight_batch_version: 'eqw_v1',
     max_order_amount: null,
     max_order_pct_equity: null,
     requote_enabled: false, requote_max_attempts: 2,
@@ -699,6 +732,16 @@ function validateStrategyPayload(p: Record<string, unknown>): string | null {
   if (moa !== null && moa <= 0) return '单笔最大金额须大于 0'
   const mope = num(p.max_order_pct_equity)
   if (mope !== null && !(mope > 0 && mope <= 100)) return '单笔权益比例上限须在 (0,100]'
+  // 不设持仓上限 + 动态等权（与后端 _validate_strategy_numerics 同口径）
+  if (p.unlimited_equal_weight_enabled) {
+    const spc = num(p.single_position_cap_pct)
+    if (spc === null || !(spc > 0 && spc <= 100)) return '单仓上限须在 (0,100]'
+    const ema = num(p.equal_weight_min_position_amount)
+    if (ema === null || ema <= 0) return '等权最小单笔金额须大于 0'
+    if (!['alert', 'force_trim'].includes(String(p.single_position_cap_enforcement))) {
+      return '超限处置须为 alert 或 force_trim'
+    }
+  }
   const sot = num(p.split_order_threshold)
   if (sot !== null && sot < 0) return '拆单阈值不能为负'
   // H3/H4：切片与自适应追价（与后端 _validate_execution_config 同口径）
@@ -743,6 +786,7 @@ function openCreatePortfolio() {
   editingPortfolioId.value = null
   portfolioForm.value = emptyPortfolioForm()
   portfolioFieldErrors.value = {}
+  portfolioHasEqw.value = false
   industryRecommendationApplied.value = false
   showParamGuide.value = false
   // 把比例默认值转成百分比显示
@@ -764,6 +808,8 @@ async function openEditPortfolio(p: PortfolioItem) {
     alert(`加载组合详情失败：${errMsg(e)}`)
     return
   }
+  portfolioHasEqw.value = (detail.strategies || []).some(
+    s => !!s.unlimited_equal_weight_enabled)
   portfolioForm.value = {
     name: detail.name, stock_pool_id: detail.stock_pool_id,
     stock_pool_ids: detail.stock_pool_ids?.length ? [...detail.stock_pool_ids] : [detail.stock_pool_id],
@@ -912,6 +958,11 @@ function openEditStrategy(pid: number, s: StrategyDetail) {
     trend_trailing_stop_ratio: s.trend_trailing_stop_ratio, trend_max_positions: s.trend_max_positions,
     market_gate_mode: s.market_gate_mode || 'inherit',
     exposure_cap_enabled: s.exposure_cap_enabled,
+    unlimited_equal_weight_enabled: s.unlimited_equal_weight_enabled ?? false,
+    single_position_cap_pct: s.single_position_cap_pct ?? 0.10,
+    single_position_cap_enforcement: s.single_position_cap_enforcement || 'alert',
+    equal_weight_min_position_amount: s.equal_weight_min_position_amount ?? 2000,
+    equal_weight_batch_version: s.equal_weight_batch_version || 'eqw_v1',
     max_order_amount: s.max_order_amount ?? null,
     max_order_pct_equity: s.max_order_pct_equity ?? null,
     requote_enabled: s.requote_enabled ?? false,
@@ -1058,6 +1109,7 @@ function optionsOf(src: string | undefined, pid?: number) {
     { value: 'signal_strength', label: '信号强度排序（新）' },
   ]
   if (src === 'riskTimings') return RISK_TIMINGS.map(t => ({ value: t.value, label: t.label }))
+  if (src === 'capEnforcements') return CAP_ENFORCEMENTS.map(t => ({ value: t.value, label: t.label }))
   if (src === 'reversalDispositions') return REVERSAL_DISPOSITIONS.map(t => ({ value: t.value, label: t.label }))
   if (src === 'requotePriceModes') return [
     { value: 'tick', label: '固定 1 档（原行为）' },
@@ -1187,7 +1239,7 @@ onMounted(loadPortfolios)
                 class="field-row"
                 :class="[fld.span === 2 ? 'field-span-2' : '', ((fld.type === 'percent' && fld.hint) || fld.hintBelow || fld.evidence || portfolioFieldErrors[fld.key]) ? 'field-row--hinted' : '']"
               >
-                <FieldLabel :text="fld.label" :tag="fld.tag?.text" :tone="fld.tag?.tone" />
+                <FieldLabel :text="portfolioFieldLabel(fld)" :tag="fld.tag?.text" :tone="fld.tag?.tone" />
                 <label v-if="fld.type === 'switch'" class="switch-row">
                   <input type="checkbox" :data-field="fld.key" v-model="portfolioForm[fld.key]" />
                   <span v-if="fld.hint" class="field-hint">{{ fld.hint }}</span>
@@ -1431,7 +1483,7 @@ onMounted(loadPortfolios)
                 v-show="fieldVisible(fld, strategyForm)"
                 class="field-row" :class="fld.span === 2 ? 'field-span-2' : ''"
               >
-                <FieldLabel :text="fld.label" />
+                <FieldLabel :text="strategyFieldLabel(fld)" />
                 <label v-if="fld.type === 'switch'" class="switch-row">
                   <input type="checkbox" :data-field="fld.key" v-model="strategyForm[fld.key]" />
                   <span v-if="fld.hint" class="field-hint">{{ fld.hint }}</span>

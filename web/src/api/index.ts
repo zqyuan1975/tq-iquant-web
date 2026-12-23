@@ -1789,6 +1789,12 @@ export interface StrategyItem {
   // E3 策略级门控覆盖（inherit=跟随组合（默认）/off=不受门控/on=强制启用）
   market_gate_mode: string
   exposure_cap_enabled: boolean
+  // 不设持仓上限 + 动态等权（默认关）：开启后跳过 max_positions/max_holdings
+  unlimited_equal_weight_enabled?: boolean
+  single_position_cap_pct?: number
+  single_position_cap_enforcement?: string
+  equal_weight_min_position_amount?: number
+  equal_weight_batch_version?: string
 }
 
 export interface PortfolioRequest {
@@ -1912,6 +1918,12 @@ export interface StrategyDetail {
   exposure_cap_enabled: boolean
   max_order_amount?: number | null  // 单笔最大买入金额（元），null=不限
   max_order_pct_equity?: number | null  // 单笔权益比例上限（0~1），与上者取小
+  // 不设持仓上限 + 动态等权（默认关）
+  unlimited_equal_weight_enabled: boolean
+  single_position_cap_pct: number
+  single_position_cap_enforcement: string  // alert（默认）| force_trim
+  equal_weight_min_position_amount: number
+  equal_weight_batch_version: string
   requote_enabled: boolean
   requote_max_attempts: number
   requote_price_mode: string  // tick|adaptive（H4）
@@ -1964,6 +1976,12 @@ export interface StrategyRequest {
   exposure_cap_enabled?: boolean
   max_order_amount?: number | null  // 单笔最大买入金额（元），null=不限
   max_order_pct_equity?: number | null  // 单笔权益比例上限（0~1），与上者取小
+  // 不设持仓上限 + 动态等权（默认关；null=请求未携带，编辑不动）
+  unlimited_equal_weight_enabled?: boolean | null
+  single_position_cap_pct?: number | null
+  single_position_cap_enforcement?: string | null
+  equal_weight_min_position_amount?: number | null
+  equal_weight_batch_version?: string | null
   requote_enabled?: boolean
   requote_max_attempts?: number
   requote_price_mode?: string  // tick|adaptive（H4）
