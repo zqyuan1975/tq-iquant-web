@@ -791,10 +791,13 @@ class ParticipationBook:
             "fallback_days_list": list(self._fallback_dates),
             "missing_files": dict(self.reader.missing),
             "open_reservations": len(self._reserved),
-            "note": ("v2 分层：日级参与率是唯一约束（当日累计上限 = ratio × 前 5 个"
+            "note": ("v3 分层：日级参与率是唯一总量约束（当日累计上限 = ratio × 前 5 个"
                      "交易日日均量，不含当日，无前视）；单根 bar 上限 = 当日剩余额度"
                      "在剩余 bar 上均摊 与 participation_bar_share × 当日额度 取大，"
-                     "再与剩余额度/剩余股数取小。成交价取该 bar 量加权均价，缺金额时"
-                     "用 (O+H+L+C)/4 并以 price_source 标注"),
+                     "再与剩余额度/剩余股数取小，最后受 bar 级物理上限 "
+                     "k × 该 bar 自身成交量（participation_bar_volume_factor）封顶，"
+                     "超出部分不在该 bar 成交、继续顺延。注意：bar_share 小于 1/当日"
+                     "bar 数（5m 约 48）时不起作用，均摊项才是实际约束。成交价取该 bar "
+                     "量加权均价，缺金额时用 (O+H+L+C)/4 并以 price_source 标注"),
         })
         return out
