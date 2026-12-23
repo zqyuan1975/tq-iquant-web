@@ -1392,7 +1392,8 @@ def build_params_snapshot(ps, dividend_mode: str = "exact",
                           stochastic_seed: int = 20261209,
                           stock_pool_ids: Optional[list] = None,
                           exit_mode: str = "live",
-                          time_stop_bars: Optional[int] = None) -> str:
+                          time_stop_bars: Optional[int] = None,
+                          profile_defaults_applied: Optional[list] = None) -> str:
     # 门控开关未显式传入时跟随组合配置（指纹/快照共用同一口径）
     if market_gate_enabled is None:
         market_gate_enabled = bool(getattr(ps, "market_gate_enabled", False))
@@ -1505,6 +1506,10 @@ def build_params_snapshot(ps, dividend_mode: str = "exact",
     ):
         if val is not None:
             payload[name] = _snapshot_value(val)
+    # 2026-12-23（死链修复）：execution_profile 只对调用方未显式下发的字段补默认值，
+    # 这里冻结「哪些字段是 profile 补的」，否则审计分不清 3% 是用户设的还是被覆盖的。
+    if profile_defaults_applied:
+        payload["profile_defaults_applied"] = sorted(profile_defaults_applied)
     # 策略级参数与股票池成分（2026-11-16 P1）：此前只冻结组合级字段 + stock_pool_id，
     # 策略公式/周期/风控阈值/轮动/主从关系与池内成分全部缺失，bool/数值改动后旧记录
     # 无法解释也无法复现。纯 JSON 字段落库，不新增表列。
@@ -6743,17 +6748,135 @@ def build_amount_cap_precheck(strategies, position_sizing="dynamic",
             + ("建议" + "，".join(advice) + "。" if advice else ""))
 
 
+def _eqw_amount_cap(strategies, initial_capital):
+    """等权模式的单笔硬上限（各策略取最紧）：min(max_order_amount, 比例×资金)。"""
+    caps = []
+    for s in strategies or []:
+        raw = getattr(s, "max_order_amount", None)
+        try:
+            moa = float(raw) if raw not in (None, "") else None
+        except (TypeError, ValueError):
+            moa = None
+        raw_pct = getattr(s, "max_order_pct_equity", None)
+        try:
+            pct = float(raw_pct) if raw_pct not in (None, "") else None
+        except (TypeError, ValueError):
+            pct = None
+        try:
+            fund = float(getattr(s, "capital_ratio", 1) or 1) * float(
+                initial_capital or 0)
+        except (TypeError, ValueError):
+            fund = 0.0
+        cand = moa
+        if pct is not None and pct > 0 and fund > 0:
+            eq_cap = pct * fund
+            cand = eq_cap if cand is None else min(cand, eq_cap)
+        if cand is not None and cand > 0:
+            caps.append(cand)
+    return min(caps) if caps else None
+
+
+def _build_eqw_amount_cap_warning(strategies, execution_stats, snapshots,
+                                  decisions, trades, initial_capital):
+    """等权模式独立文案：只报可核对的量，不套固定名额/单仓比例推导。"""
+    stats = execution_stats or {}
+    buy = int(stats.get("buy_orders") or 0)
+    cap = _eqw_amount_cap(strategies, initial_capital)
+    if buy <= 0 or cap is None:
+        return None
+    evs = [d for d in decisions or [] if d.get("gate") == "order_amount_cap"]
+    if not evs:
+        return None
+    hits = len({(d.get("bar_time"), d.get("strategy_id"), d.get("stock_code"))
+                for d in evs})
+    trimmed = 0.0
+    for d in evs:
+        msg = str(d.get("message") or "")
+        actual = float(d.get("actual_value") or 0)
+        if msg.startswith("等权批次"):
+            trimmed += actual
+            continue
+        final = int(d.get("final_qty") or 0)
+        requested = int(d.get("requested_qty") or 0)
+        if final > 0 and requested > final:
+            trimmed += (requested - final) * actual / final
+    daily = _dedup_daily_by_date(list(snapshots)) if snapshots else []
+    equities = []
+    for snap in daily:
+        try:
+            equities.append(float(snap.get("total_value")))
+        except (TypeError, ValueError):
+            pass
+    eq_first = equities[0] if equities else None
+    eq_last = equities[-1] if equities else None
+
+    def _weight(equity):
+        return (cap / equity * 100.0) if equity and equity > 0 else None
+
+    w_first, w_last = _weight(eq_first), _weight(eq_last)
+    buys = []
+    for t in trades or []:
+        kind = getattr(getattr(t, "trade_type", None), "value",
+                       getattr(t, "trade_type", None))
+        if str(kind).upper() != "BUY":
+            continue
+        try:
+            buys.append(float(getattr(t, "amount", 0) or 0))
+        except (TypeError, ValueError):
+            pass
+    avg = (sum(buys) / len(buys)) if buys else None
+    pcts = []
+    for s in strategies or []:
+        try:
+            pcts.append(float(getattr(s, "single_position_cap_pct", 0.10)))
+        except (TypeError, ValueError):
+            pass
+    pct_cap = max(pcts) if pcts else 0.10
+    if w_first is None and w_last is None:
+        binding = "权益快照缺失，无法判断单仓比例上限是否更紧"
+    else:
+        weights = [w for w in (w_first, w_last) if w is not None]
+        binding = ("金额上限在区间两端都低于单仓上限 %.2f%%（金额上限更紧）"
+                   % (pct_cap * 100)) if all(w < pct_cap * 100 for w in weights) \
+            else ("单仓上限 %.2f%% 在权益低于 %s 元时更紧（此时 80 万口径不生效）"
+                  % (pct_cap * 100, _fmt_cap_yuan(cap / pct_cap)))
+    parts = ["等权模式单笔金额上限（%s 元）削量 %d/%d 笔买入（%.1f%%），"
+             "累计削掉 %s 元"
+             % (_fmt_cap_yuan(cap), hits, buy, hits * 100.0 / buy,
+                _fmt_cap_yuan(trimmed))]
+    if avg is not None:
+        parts.append("削量后平均单笔金额 %s 元" % _fmt_cap_yuan(avg))
+    if w_first is not None:
+        parts.append("该上限对应最大可达到权重：首日 %.2f%%（权益 %s 元）"
+                     % (w_first, _fmt_cap_yuan(eq_first)))
+    if w_last is not None:
+        parts.append("期末 %.2f%%（权益 %s 元）"
+                     % (w_last, _fmt_cap_yuan(eq_last)))
+    parts.append("单仓上限 %.2f%% 是否同时构成约束：%s" % (pct_cap * 100, binding))
+    parts.append("等权模式下 cap 削量为预期行为，建议提高 max_order_amount，"
+                 "或接受该上限为主要约束")
+    return "；".join(parts) + "。"
+
+
 def build_amount_cap_warning(strategies, execution_stats, snapshots=None,
                              position_sizing="dynamic", equity_cap=None,
-                             initial_capital=None):
+                             initial_capital=None, decisions=None, trades=None):
     """把「单笔金额上限」告警变成带数字、可判断成因的说明。
 
-    两种成因：
+    固定仓位模式（以下两种成因）：
     - 区间内权益越过阈值权益 → 固定上限 vs 复利后权益错配（复利越过）；
     - 权益从未越过阈值却高频缩量 → 订单金额本身异常。
+    等权模式（``unlimited_equal_weight_enabled``）：单仓为「可用资金 ÷ N」再由
+    ``single_position_cap_pct`` 封顶，``single_open_ratio`` 不参与定量，改走独立
+    文案（削量笔数/占比、累计削量、削后均单、cap 对应最大权重、10% 是否更紧），
+    不使用阈值权益/单仓比例推导。
     仅说明，不改变 shrink/拒单语义与回测数值。
     """
     stats = execution_stats or {}
+    if any(bool(getattr(s, "unlimited_equal_weight_enabled", False))
+           for s in strategies or []):
+        return _build_eqw_amount_cap_warning(
+            strategies, stats, snapshots, decisions, trades, initial_capital)
     buy = int(stats.get("buy_orders") or 0)
     hits = int(stats.get("amount_cap_hits") or 0)
     thresholds = _amount_cap_thresholds(strategies)
@@ -7175,11 +7298,21 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
     if bool(getattr(req, "limit_fill_enabled", False)):
         exec_flags["limit_fill_enabled"] = True
     _exec_realistic = exec_flags["profile"] == PROFILE_REALISTIC
+    # 2026-12-23（死链修复）：profile 只对「调用方未显式下发」的字段补默认值。
+    # 原实现无条件把 run 级 volume/adaptive 改成 True/0.10，导致弹窗显式下发的
+    # 3% 或关闭态被静默丢弃。显式值现在优先；补了哪些字段写快照供审计。
+    # 只影响新发起回测：历史记录已落库，不回放。
+    _profile_defaults_applied: List[str] = []
     if _exec_realistic:
-        # 快照与引擎必须同口径：realistic 的开关在写 record 之前就展开到位
-        eff_adaptive = True
-        volume_limit_enabled = True
-        volume_limit_ratio = DEFAULT_VOLUME_LIMIT_RATIO
+        if adaptive_slippage_enabled is None:
+            eff_adaptive = True
+            _profile_defaults_applied.append("adaptive_slippage_enabled")
+        if volume_limit_enabled is None:
+            volume_limit_enabled = True
+            _profile_defaults_applied.append("volume_limit_enabled")
+        if volume_limit_ratio is None:
+            volume_limit_ratio = DEFAULT_VOLUME_LIMIT_RATIO
+            _profile_defaults_applied.append("volume_limit_ratio")
         daily_close_peak_enabled = True
     # 2026-12-18 口径对齐：单条回测的 run 级覆盖/组合生效值写回执行快照展开字典，
     # 避免 profile=legacy 但 volume/adaptive 实际已开时快照仍显示全关。仅动快照，
@@ -7245,6 +7378,8 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
             pool_timeline=pit_snapshot,
             execution=exec_snapshot,
             open_rank=build_open_rank_snapshot(_industry_settings),
+            # 2026-12-23：realistic 档补默认的字段清单（空=无补齐，全部来自调用方/组合）
+            profile_defaults_applied=_profile_defaults_applied,
         ),
         evaluation_profile=evaluation_profile,
         is_oos_gate_enabled=is_oos_gate_enabled,
@@ -7293,11 +7428,17 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
             portfolio.pool_timeline = pit_timeline
             portfolio.pool_pit_enabled = True
         # 执行档位 realistic：把「现实约束」一次性打开（legacy 不改任何既有开关）。
+        # 2026-12-23（死链修复）：只补调用方未显式下发的值——上面已把显式 run 级
+        # 参数解成 _eff_volume / _eff_volume_ratio / eff_adaptive，这里不能再硬写
+        # True/0.10，否则弹窗显式下发的 3% 或关闭态会被静默丢弃。
         if _exec_realistic:
             portfolio.price_limit_check_enabled = True
-            portfolio.volume_limit_enabled = True
-            portfolio.volume_limit_ratio = DEFAULT_VOLUME_LIMIT_RATIO
-            portfolio.adaptive_slippage_enabled = True
+            portfolio.volume_limit_enabled = bool(_eff_volume)
+            portfolio.volume_limit_ratio = (
+                Decimal(str(_eff_volume_ratio))
+                if _eff_volume_ratio is not None
+                else portfolio.volume_limit_ratio)
+            portfolio.adaptive_slippage_enabled = bool(eff_adaptive)
             daily_close_peak_enabled = True
         # run 级覆盖装配：费用预留 + 可转债开关 + 自适应滑点 + 成交量约束 + 容量上限（不改组合表，仅本轮内存生效）
         portfolio.fee_reserve_enabled = fee_reserve_enabled
@@ -7504,6 +7645,11 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         )
         t7 = datetime.now()
         _log_timing(f"[回测#{record_id}] 引擎逐bar回测: {(t7-t6).total_seconds():.1f}s")
+        # 2026-12-23（死链修复）：capacity_model=sqrt 时成交量闸被替代 → 显式告警，
+        # 避免「设了 3% 却完全没生效」只能靠翻决策事件才发现。
+        _cap_vol_note = result.get("capacity_volume_gate_note")
+        if _cap_vol_note:
+            warnings.append(_cap_vol_note)
 
         # K1 用户取消：不落部分成交/快照/评估（半截结果会被误当完整回测），
         # 仅落 canceled 状态 + 进度。
@@ -7565,6 +7711,8 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
             getattr(ps, "position_sizing", "dynamic"),
             equity_cap,
             getattr(ps, "initial_capital", None),
+            decisions=result.get("decisions") or [],
+            trades=result.get("trades") or [],
         )
         if _cap_warning:
             warnings.append(_cap_warning)
@@ -8192,6 +8340,10 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
             }
         decisions = results.pop("_decisions", []) if isinstance(results, dict) else []
         _exec_stats = results.pop("execution_stats", {}) if isinstance(results, dict) else {}
+        # 2026-12-23（死链修复）：sqrt 容量模型替代成交量闸的汇总说明（None=未发生）
+        _cap_vol_note = (
+            results.pop("_capacity_volume_gate_note", None)
+            if isinstance(results, dict) else None)
         per_portfolio: Dict[int, dict] = {}
         for e in entries:
             ps = e["ps"]
@@ -8222,9 +8374,13 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
                     getattr(ps, "position_sizing", "dynamic"),
                     getattr(ps, "equity_cap", None),
                     getattr(ps, "initial_capital", None),
+                    decisions=res.get("decisions") or [],
+                    trades=res.get("trades") or [],
                 )
                 _rec_warnings: List[str] = []
                 _rec_warnings.extend(period_warnings_by_ps.get(ps.id) or [])
+                if _cap_vol_note:
+                    _rec_warnings.append(_cap_vol_note)
                 if res.get("pending_order_count"):
                     _rec_warnings.append(
                         f"回测结束时仍有 {res['pending_order_count']} 笔信号未成交")
