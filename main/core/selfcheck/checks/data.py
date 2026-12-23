@@ -302,17 +302,9 @@ def check_local_minute_files(paths) -> List[Finding]:
 # ----------------------------------------------------------------------
 
 def _exchange_for(code: str) -> Optional[str]:
-    text = str(code or "").strip()
-    if not text:
-        return None
-    head = text[0]
-    if head in "69":
-        return "sh"
-    if head in "03":
-        return "sz"
-    if head in "48":
-        return "bj"
-    return None
+    from core.engine.market_rules import exchange_dir_for_code
+
+    return exchange_dir_for_code(code)
 
 
 def _read_last_daily_bar(path: Path) -> Optional[Tuple[int, float]]:

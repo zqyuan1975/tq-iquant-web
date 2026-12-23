@@ -1054,14 +1054,18 @@ def tdx_source_path(code: str, period: str,
             return None
     else:
         num = text
-        if num.startswith(("6", "5", "9")):
-            market = "sh"
-        elif num.startswith(("0", "1", "2", "3")):
-            market = "sz"
-        elif num.startswith(("4", "8")):
-            market = "bj"
-        else:
-            return None
+        from core.engine.market_rules import exchange_dir_for_code
+
+        market = exchange_dir_for_code(num)
+        if market is None:
+            # 基金/债券等本函数历史上也登记过指纹（5xxxxx→sh、1xxxxx/2xxxxx→sz），
+            # 口径保持不缩：exchange_dir_for_code 只管股票段的确定归属。
+            if num.startswith(("5", "6", "9")):
+                market = "sh"
+            elif num.startswith(("0", "1", "2", "3")):
+                market = "sz"
+            else:
+                return None
     subdir, ext = mapping
     path = Path(str(tdx_root)) / "vipdoc" / market / subdir / f"{market}{num}{ext}"
     return str(path) if path.exists() else None

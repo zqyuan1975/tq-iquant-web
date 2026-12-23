@@ -317,7 +317,14 @@ class MinuteProvider:
         if self.root is None:
             return None
         code = str(code).zfill(6)
-        market = "sh" if code[0] in ("6", "9") else ("bj" if code[0] in ("4", "8") else "sz")
+        # 与平台 engine.market_rules.exchange_dir_for_code 同规则（vendored 不反向
+        # 依赖平台）：北交所 92xxxx 归 bj，900xxx 沪 B 仍归 sh。
+        if code.startswith("92") or code[0] in ("4", "8"):
+            market = "bj"
+        elif code[0] in ("6", "9"):
+            market = "sh"
+        else:
+            market = "sz"
         p = self.root / market / "minline" / f"{market}{code}.lc1"
         return p if p.is_file() else None
 

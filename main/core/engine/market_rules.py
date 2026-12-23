@@ -98,6 +98,28 @@ def limit_rule_for(
     )
 
 
+def exchange_dir_for_code(code) -> Optional[str]:
+    """6 位代码 → 通达信 vipdoc 交易所目录名（``sh``/``sz``/``bj``）；未知 → None。
+
+    唯一口径（2026-12-23 修复）：北交所新股段 **92xxxx**（920270 等）必须落
+    ``bj``。此前多处按「首位 9 → sh」判断，920xxx 因此去 ``sh/minline`` 找
+    ``sh920270.lc1``，而文件实际是 ``bj/minline/bj920270.lc1``——结果不是
+    报错，而是**分钟数据静默缺失**（回测退化为无日内数据、实盘回落快照），
+    极难察觉。900xxx（沪 B）仍归 sh，故只改判 **92 开头**，与
+    ``price_limit`` 的板块判据（4xxxxx/8xxxxx/92xxxx = 北交所）同源。
+    """
+    digits = "".join(ch for ch in str(code or "") if ch.isdigit())
+    if len(digits) != 6:
+        return None
+    if digits.startswith("92") or digits[0] in ("4", "8"):
+        return "bj"
+    if digits[0] in ("6", "9"):
+        return "sh"
+    if digits[0] in ("0", "3"):
+        return "sz"
+    return None
+
+
 def limit_ratio_for(
     stock_code: str,
     *,

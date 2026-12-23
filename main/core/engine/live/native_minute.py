@@ -165,17 +165,16 @@ def _tdx_root(tdx_root=None) -> Optional[str]:
 
 
 def _exchange_dir(code6: str) -> Optional[str]:
-    """6 位代码 → vipdoc 交易所目录名（sh/sz/bj）。"""
+    """6 位代码 → vipdoc 交易所目录名（sh/sz/bj）。
+
+    口径统一到 ``engine.market_rules.exchange_dir_for_code``：北交所 92xxxx
+    此前被「首位 9 → sh」误判，导致 920xxx 的分钟后缀文件永远找不到。
+    """
     if not code6:
         return None
-    head = str(code6)[0]
-    if head in "69":
-        return "sh"
-    if head in "03":
-        return "sz"
-    if head in "48":
-        return "bj"
-    return None
+    from ..market_rules import exchange_dir_for_code
+
+    return exchange_dir_for_code(code6)
 
 
 def local_minute_file_status(

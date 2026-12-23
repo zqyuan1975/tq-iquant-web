@@ -6,6 +6,7 @@
 from datetime import date, datetime
 
 from core.engine.bar_poller import BarPoller
+from core.engine.market_rules import exchange_dir_for_code
 from core.engine.live.native_minute import (
     MinuteSourceHealth,
     NativeMinuteDispatcher,
@@ -374,3 +375,36 @@ def test_varying_volume_same_price_is_kept():
     bars = [_frozen((10, m), volume=1000 + i)
             for i, m in enumerate(range(32, 39))]
     assert len(drop_frozen_tail(bars)) == len(bars)
+
+
+# --- vipdoc 交易所归属（北交所 92xxxx 修复，2026-12-23） ---
+
+def test_exchange_dir_puts_bse_92x_in_bj():
+    """北交所 920xxx/921xxx 必须落 bj：此前「首位 9 → sh」导致 .lc1/.lc5 静默缺失。"""
+    for code in ("920270", "920418", "920735", "920879", "920978", "921001"):
+        assert exchange_dir_for_code(code) == "bj", code
+    # 4xxxxx/8xxxxx 老北交所段不变
+    assert exchange_dir_for_code("830799") == "bj"
+    assert exchange_dir_for_code("430047") == "bj"
+
+
+def test_exchange_dir_keeps_sh_sz_and_shanghai_b():
+    """修复不得波及沪市：900xxx（沪 B）/6xxxxx/688 → sh，0xxxxx/3xxxxx → sz。"""
+    assert exchange_dir_for_code("900901") == "sh"
+    assert exchange_dir_for_code("600000") == "sh"
+    assert exchange_dir_for_code("688111") == "sh"
+    assert exchange_dir_for_code("000001") == "sz"
+    assert exchange_dir_for_code("300750") == "sz"
+    assert exchange_dir_for_code("300750.SZ") == "sz"
+    assert exchange_dir_for_code("") is None
+    assert exchange_dir_for_code("92027") is None      # 非 6 位不猜
+
+
+def test_native_minute_uses_shared_exchange_mapping():
+    """实盘本地分钟新鲜度检查复用同一口径（920xxx 不再去 sh/minline 找文件）。"""
+    from core.engine.live.native_minute import _exchange_dir
+
+    assert _exchange_dir("920270") == "bj"
+    assert _exchange_dir("600000") == "sh"
+    assert _exchange_dir("000001") == "sz"
+    assert _exchange_dir("") is None

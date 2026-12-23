@@ -45,8 +45,12 @@ def _decode_lc1_date(raw: int) -> str:
 def _lc1_path(root: Optional[Path], code: str) -> Optional[Path]:
     if root is None:
         return None
+    from core.engine.market_rules import exchange_dir_for_code
+
     c6 = norm_code(code)
-    market = "sh" if c6[0] in ("6", "9") else ("bj" if c6[0] in ("4", "8") else "sz")
+    market = exchange_dir_for_code(c6)
+    if market is None:
+        return None
     p = root / market / "minline" / f"{market}{c6}.lc1"
     return p if p.is_file() else None
 
