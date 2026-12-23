@@ -1062,6 +1062,8 @@ class LiveEngine:
         #   fund_release_shrink_enabled（关掉即「宁可不买也不缩量」的严格口径）
         self._last_fund_release_check = 0.0
         self._fund_release_deadline_done_date = None
+        # 终局档幂等（问题 G）：09:40 前的最后一分钟窗口内只扫一次，过点不再补报。
+        self._fund_release_final_done_date = None
         self._fund_release_deadline = _parse_hhmm(
             _trade_cfg.get("fund_release_deadline"), _FUND_RELEASE_DEADLINE)
         self._fund_release_shrink_start = _parse_hhmm(
@@ -6783,6 +6785,28 @@ class LiveEngine:
             return None
         return Decimal(str(price)) * qty
 
+    def _hand_back_fund_waiting(self, waiting: List["OrderEvent"], reason: str) -> int:
+        """把等待卖出回款的买单交回常规 deferred 路径（清标记 + 决策事件）。
+
+        只清 ``_awaiting_fund_release``；单仍在 ``_signal_bar_deferred`` 里，由常规
+        deferred 的「当日放行窗口 / 过期 / 顺延」语义接管（问题 G 与 J 共用同一收口）。
+        """
+        handed_back = 0
+        for order in waiting:
+            if not getattr(order, "_awaiting_fund_release", False):
+                continue
+            order._awaiting_fund_release = False
+            order._submit_reason = "%s：交回常规 deferred 过期/顺延路径" % reason
+            portfolio = self._approval_portfolio(order.portfolio_id)
+            if portfolio is not None:
+                self._rec_live(
+                    "fund_release_deadline", "skip", portfolio, order,
+                    message=("资金释放补放%s：可用仍低于目标 %d%%，不再补报，"
+                             "交回常规 deferred 机制"
+                             % (reason, int(self._fund_release_min_fill_ratio * 100))))
+            handed_back += 1
+        return handed_back
+
     def _release_fund_waiting_orders(self) -> None:
         """卖出回款后按信号顺序补放买单（09:30–09:40，每 30s 一轮）。
 
@@ -6790,8 +6814,11 @@ class LiveEngine:
           1) 09:30–09:35 全尺寸档：可用 ≥ 目标×1.05 才报，不缩量；
           2) 09:35 起尾段：先扫全尺寸；整轮无人能全尺寸时，才对信号顺序最早
              且可用 ≥ 目标×80% 的单缩量到整手提交（每轮一只）；
-          3) 09:40 终局：先按信号顺序补全尺寸，再对剩余缩量，仍不足 80% 的才清
-             标记交回**原有** deferred 过期/顺延机制，并写审计。
+          3) 09:40 前最后一分钟：终局档**只执行一次**（全尺寸 → 缩量），仍报不出的
+             留到截止点收口。
+        **09:40 及以后一律不补报**（2026-12-23 问题 G）：过去把「过截止点」当终局档，
+        通道停摆到下午恢复时首个 tick 会按最新价追买。现在过点只清
+        ``_awaiting_fund_release`` 并把单交回常规 deferred 过期/顺延语义，绝不补报。
         缩量只改数量；价格默认取**报单时最新价**（+1 跳、显式限价、相对当日
         开盘价最多 +5% 滑点帽），``fund_release_price_mode=open`` 可退回开盘价
         口径；终局用本地 spent 逐笔扣减，避免一轮内多单重复占用同一笔回款。
@@ -6825,7 +6852,18 @@ class LiveEngine:
                 waiting.sort(key=lambda o: (
                     o.bar_time or datetime.min, self._bar_mark_seq(o)))
                 db = self._db_session_factory()
-                final = hm >= self._fund_release_deadline
+                # 09:40 硬截止（2026-12-23 问题 G）：过点后**一律不补报**。旧实现把
+                # 「hm >= deadline」当终局档，通道停摆到下午恢复时首个 tick 会按最新价
+                # 全尺寸/缩量追买（与回测 next-open 口径彻底脱钩）。现在终局档只在
+                # 09:40 前的最后一分钟窗口内执行一次，过点只做「交回 deferred」。
+                deadline_min = (self._fund_release_deadline[0] * 60
+                                + self._fund_release_deadline[1])
+                now_min = hm[0] * 60 + hm[1]
+                past_deadline = now_min >= deadline_min
+                final = (
+                    not past_deadline
+                    and now_min >= deadline_min - 1
+                    and self._fund_release_final_done_date != day)
                 shrink_allowed = (
                     self._fund_release_shrink_enabled
                     and (final or hm >= self._fund_release_shrink_start))
@@ -6850,7 +6888,16 @@ class LiveEngine:
                     spent[pid] = spent.get(pid, Decimal("0")) + used
                     return True
 
-                if final:
+                if past_deadline:
+                    # 过 09:40：只交回，绝不补报（哪怕通道刚恢复、价格正好）。
+                    handed_back = self._hand_back_fund_waiting(
+                        waiting, "已过 09:40 硬截止")
+                    self._fund_release_deadline_done_date = day
+                    logger.warning(
+                        "[session %s] fund release past deadline 09:40: %d order(s) "
+                        "handed back to regular deferred path (no late fill)",
+                        self.session_id, handed_back)
+                elif final:
                     # 终局：全尺寸优先扫一遍，再缩量扫一遍（每单各试一次）
                     for order in list(waiting):
                         if getattr(order, "_awaiting_fund_release", False):
@@ -6859,26 +6906,11 @@ class LiveEngine:
                         for order in list(waiting):
                             if getattr(order, "_awaiting_fund_release", False):
                                 _try(order, shrink=True)
-                    handed_back = 0
-                    for order in waiting:
-                        if not getattr(order, "_awaiting_fund_release", False):
-                            continue
-                        order._awaiting_fund_release = False
-                        order._submit_reason = (
-                            "09:40 前未等到足额资金，交回常规 deferred 过期/顺延路径")
-                        portfolio = self._approval_portfolio(order.portfolio_id)
-                        if portfolio is not None:
-                            self._rec_live(
-                                "fund_release_deadline", "skip", portfolio, order,
-                                message=("资金释放补放已过 09:40：可用仍低于目标"
-                                         "%d%%，不再补报，交回常规机制"
-                                         % int(self._fund_release_min_fill_ratio * 100)))
-                        handed_back += 1
-                    self._fund_release_deadline_done_date = day
-                    logger.warning(
-                        "[session %s] fund release deadline 09:40: %d order(s) "
-                        "handed back to regular deferred path",
-                        self.session_id, handed_back)
+                    self._fund_release_final_done_date = day
+                    logger.info(
+                        "[session %s] fund release final sweep done before 09:40 "
+                        "(remaining orders keep waiting until deadline)",
+                        self.session_id)
                 else:
                     released = False
                     for order in waiting:

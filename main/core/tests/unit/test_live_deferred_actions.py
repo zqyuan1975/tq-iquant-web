@@ -757,13 +757,17 @@ def test_fund_release_shrinks_only_after_0935(monkeypatch):
     db.close()
 
 
-def test_fund_release_deadline_prefers_full_then_shrink(monkeypatch):
-    """09:40 终局：先按信号顺序放全尺寸，剩余资金再对后续单缩量，不重复占用。"""
+def test_fund_release_final_sweep_prefers_full_then_shrink(monkeypatch):
+    """09:40 前的终局档：先按信号顺序放全尺寸，剩余资金再对后续单缩量，不重复占用。
+
+    2026-12-23（问题 G）：终局档从「过点后的第一次 tick」改为「截止前最后一分钟」，
+    过 09:40 一律不补报（见 test_fund_release_after_deadline_does_not_submit）。
+    """
     factory, _ = _db_factory()
     port, _ = _portfolio()
     engine = _engine(factory, port, _StubDispatcher())
     db = factory()
-    _stub_release_clock(monkeypatch, engine, hm=(9, 41), cash=Decimal("11000"))
+    _stub_release_clock(monkeypatch, engine, hm=(9, 39), cash=Decimal("11000"))
     first = _waiting_buy(engine, db, "600000.SH")
     second = _waiting_buy(engine, db, "600001.SH")
     second.bar_time = first.bar_time + timedelta(minutes=1)
@@ -777,7 +781,32 @@ def test_fund_release_deadline_prefers_full_then_shrink(monkeypatch):
     deadline_evs = db.query(LiveDecisionEvent).filter(
         LiveDecisionEvent.gate == "fund_release_deadline").all()
     assert deadline_evs == []
+    assert engine._fund_release_final_done_date == date(2026, 8, 5)
+    assert engine._fund_release_deadline_done_date is None   # 未到截止点
+    db.close()
+
+
+def test_fund_release_after_deadline_does_not_submit(monkeypatch):
+    """09:41 起（哪怕资金充足）一律不补报，只把单交回常规 deferred（问题 G）。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio()
+    engine = _engine(factory, port, _StubDispatcher())
+    db = factory()
+    _stub_release_clock(monkeypatch, engine, hm=(9, 41), cash=Decimal("100000"))
+    first = _waiting_buy(engine, db, "600000.SH")
+    second = _waiting_buy(engine, db, "600001.SH")
+    second.bar_time = first.bar_time + timedelta(minutes=1)
+
+    engine._release_fund_waiting_orders()
+
+    assert first in engine._signal_bar_deferred
+    assert second in engine._signal_bar_deferred
+    assert first._awaiting_fund_release is False   # 标记已清，交回常规机制
+    assert first.quantity == 600                   # 未缩量、未重报
     assert engine._fund_release_deadline_done_date == date(2026, 8, 5)
+    evs = db.query(LiveDecisionEvent).filter(
+        LiveDecisionEvent.gate == "fund_release_deadline").all()
+    assert len(evs) == 2 and "09:40" in (evs[0].message or "")
     db.close()
 
 
