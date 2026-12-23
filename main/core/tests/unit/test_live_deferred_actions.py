@@ -361,6 +361,57 @@ def test_deferred_expired_when_bar_passes_due_window():
     db.close()
 
 
+def test_awaiting_fund_order_expires_after_due_window():
+    """问题 J：等待资金释放的买单也纳入常规过期，逾期清标记并取消（不再滞留）。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio()
+    engine = _engine(factory, port, _StubDispatcher())
+    engine._refresh_release_price = lambda order: None
+    engine._started_at = None
+    engine._calendar.is_fail_open = lambda _d: False
+    engine._alert_message_safe = lambda _msg: None
+    db = factory()
+    row = _deferred_row(db)
+    target = _queue_order(engine, row)
+    target._awaiting_fund_release = True      # 资金补放路径没跑过（晚启动）
+
+    bar = BarEvent(bar_time=datetime(2026, 8, 6, 9, 31), period="1m")
+    released = engine._release_signal_bar_deferred(port, bar)
+
+    assert released == []
+    assert target not in engine._signal_bar_deferred
+    assert target._awaiting_fund_release is False
+    db.expire_all()
+    kept = db.query(LiveOrder).filter(LiveOrder.id == row.id).first()
+    assert kept.status == "canceled"
+    events = [e for e in engine._recorder.drain()
+              if e.gate == "fund_release_deadline" and e.action == "expire"]
+    assert events and "过期" in (events[0].message or "")
+    db.close()
+
+
+def test_awaiting_fund_order_kept_within_due_window():
+    """到期日当天仍保留等待（不误杀），并继续走资金补放路径。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio()
+    engine = _engine(factory, port, _StubDispatcher())
+    engine._refresh_release_price = lambda order: None
+    engine._started_at = None
+    engine._calendar.is_fail_open = lambda _d: False
+    db = factory()
+    row = _deferred_row(db)
+    target = _queue_order(engine, row)
+    target._awaiting_fund_release = True
+
+    bar = BarEvent(bar_time=datetime(2026, 8, 5, 9, 31), period="1m")
+    released = engine._release_signal_bar_deferred(port, bar)
+
+    assert released == []
+    assert target in engine._signal_bar_deferred
+    assert target._awaiting_fund_release is True
+    db.close()
+
+
 # ---- 放弃 ----
 
 def test_abandon_deferred_order_marks_canceled_and_audits():

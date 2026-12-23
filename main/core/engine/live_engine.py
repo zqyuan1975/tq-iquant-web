@@ -16755,8 +16755,30 @@ class LiveEngine:
         remaining: List[OrderEvent] = []
         drop: List[OrderEvent] = []
         for order in self._signal_bar_deferred:
-            # 待资金释放买单只在专门的补放路径处理，首根 bar 兜底不抢报
+            # 待资金释放买单只在专门的补放路径处理，首根 bar 兜底不抢报。
+            # 2026-12-23（问题 J）：但**不能**永久排除在过期判定之外——旧实现直接
+            # continue，资金补放路径若整日没跑（引擎 09:45 后才启动 / 通道停摆），
+            # 该单会永远滞留在队列里，既不放行也不取消、也不告警。现在纳入同一套
+            # due/grace 口径：只有跨过到期日（含容错）才清标记并走常规过期取消。
             if getattr(order, "_awaiting_fund_release", False):
+                due_a, grace_a = self._deferred_due_and_grace(order, bar_date)
+                if (order.portfolio_id == portfolio.portfolio_id
+                        and due_a is not None
+                        and bar_date > due_a + timedelta(days=grace_a)):
+                    order._awaiting_fund_release = False
+                    logger.warning(
+                        "expire awaiting-fund order %s %s qty=%s: 等待资金释放已过到期日 "
+                        "%s（bar %s，grace=%d）→ 清标记并按常规 deferred 过期取消 "
+                        "(session %s)",
+                        order.trade_type.value, order.stock_code, order.quantity,
+                        due_a, bar_date, grace_a, self.session_id)
+                    self._rec_live(
+                        "fund_release_deadline", "expire", portfolio, order,
+                        message=("等待资金释放的买单已跨过到期日 %s（当前 %s）："
+                                 "清标记并按 deferred 过期取消，不追单"
+                                 % (due_a.isoformat(), bar_date.isoformat())))
+                    self._expire_deferred_order(order, portfolio, bar_date, due_a)
+                    continue
                 remaining.append(order)
                 continue
             # 跨日判定以入队时固化的 signal_bar_date 为准：bar_time 可能被人工放行
@@ -16791,31 +16813,8 @@ class LiveEngine:
                 drop.append(order)
                 continue
             signal_day = order.signal_bar_date
-            due = self._next_trading_day(signal_day) if signal_day is not None else None
-            grace_days = 0
-            if due is not None:
-                # 只在日历 fail-open 的年份放宽：fail-open 把长假中的工作日误算成
-                # 交易日 → due 偏早，节前单会在节后首个真实交易日被判过期作废。
-                # 权威/内置日历年份保持「一交易日即过期」的严格语义。
-                try:
-                    if self._calendar.is_fail_open(bar_date):
-                        grace_days = _DEFERRED_RELEASE_GRACE_DAYS
-                except AttributeError:  # 测试用轻量日历无此方法
-                    grace_days = 0
-                # 收盘后才启动（due 当日的放行窗口已过）：允许顺延到次一交易日首根
-                # 分钟 bar 放行，而不是把上一交易日的待执行单直接作废。日线/收盘
-                # 落定轮次仍不放行（上方守卫），所以不会出现「收盘后报单」。
-                started = getattr(self, "_started_at", None)
-                if grace_days == 0 and started is not None:
-                    missed = (started.date() > due or (
-                        started.date() == due
-                        and (started.hour, started.minute) >= _MARKET_CLOSE_TIME))
-                    if missed:
-                        grace_days = 1
+            due, grace_days = self._deferred_due_and_grace(order, bar_date)
             extended = bool(getattr(order, "_deferred_extended", False))
-            if due is not None and extended:
-                # 已顺延过一次：到期日 = 原 due 的下一交易日，再超即取消（不再顺延）
-                due = self._next_trading_day(due)
             # 护栏③（反转 close_next_open）：只允许在到期后「可成交的首根 bar」放行。
             # 一字跌停/无成交 → 留在队列逐 bar 重试并记 untradable；超过
             # _REVERSAL_UNTRADABLE_MAX_DAYS 仍不可成交才终态取消。该分支绕过下方
@@ -17081,6 +17080,45 @@ class LiveEngine:
         except Exception:  # noqa: BLE001
             logger.warning(
                 "tq alert send failed (session %s)", self.session_id, exc_info=True)
+
+    def _deferred_due_and_grace(
+        self, order: OrderEvent, bar_date: date
+    ) -> Tuple[Optional[date], int]:
+        """deferred 单的放行到期日与容错天数（P1 顺延口径的唯一来源）。
+
+        到期日 = signal_bar_date 的下一交易日（``_deferred_extended`` 再顺延一个
+        交易日）；容错天数只在日历 fail-open 年份放宽 1 天，或「收盘后才启动」
+        （due 当日放行窗口已过，允许次一交易日首根分钟 bar 放行）时放宽 1 天。
+
+        抽出来给「等待资金释放」的买单复用（问题 J）：该标记过去完全绕过过期
+        判定，引擎晚启动时单会永久滞留。
+        """
+        signal_day = order.signal_bar_date
+        due = self._next_trading_day(signal_day) if signal_day is not None else None
+        grace_days = 0
+        if due is not None:
+            # 只在日历 fail-open 的年份放宽：fail-open 把长假中的工作日误算成
+            # 交易日 → due 偏早，节前单会在节后首个真实交易日被判过期作废。
+            # 权威/内置日历年份保持「一交易日即过期」的严格语义。
+            try:
+                if self._calendar.is_fail_open(bar_date):
+                    grace_days = _DEFERRED_RELEASE_GRACE_DAYS
+            except AttributeError:  # 测试用轻量日历无此方法
+                grace_days = 0
+            # 收盘后才启动（due 当日的放行窗口已过）：允许顺延到次一交易日首根
+            # 分钟 bar 放行，而不是把上一交易日的待执行单直接作废。日线/收盘
+            # 落定轮次仍不放行（上方守卫），所以不会出现「收盘后报单」。
+            started = getattr(self, "_started_at", None)
+            if grace_days == 0 and started is not None:
+                missed = (started.date() > due or (
+                    started.date() == due
+                    and (started.hour, started.minute) >= _MARKET_CLOSE_TIME))
+                if missed:
+                    grace_days = 1
+            if bool(getattr(order, "_deferred_extended", False)):
+                # 已顺延过一次：到期日 = 原 due 的下一交易日，再超即取消（不再顺延）
+                due = self._next_trading_day(due)
+        return due, grace_days
 
     def _expire_deferred_order(
         self, order: OrderEvent, portfolio: Portfolio, bar_date: date, due: date
