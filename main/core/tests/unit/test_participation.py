@@ -1,0 +1,455 @@
+"""每日参与率 + 跨日累积成交模型（``core.engine.participation``）单元测试。
+
+覆盖：
+  1. 无前视——当日累计上限只认「前 5 个交易日日均量」，当日成交量再大也不抬额度；
+  2. 跨日累积——残量逐日顺延，满 ``participation_max_days`` 后作废留痕；
+  3. 停牌/零量——volume==0 的 bar 不成交，整日零量不计入顺延天数；
+  4. 单位换算——TDX volume 是**股**，ratio×volume 直接得股数（不乘 100）；
+  5. 切片过碎保护——单笔金额低于 min_slice_amount 不切（余量本身不足时一次成交）；
+  6. 现金预留与失效作废——残量占住现金，卖出信号到达即释放并留痕；
+  7. 开关默认关闭等价性——同一份数据，开关关/显式 False 结果逐位一致。
+"""
+from __future__ import annotations
+
+import struct
+from datetime import date, datetime
+from decimal import Decimal
+from types import SimpleNamespace
+
+import polars as pl
+import pytest
+
+from core.engine.backtest_engine import BacktestEngine
+from core.engine.decision import DecisionRecorder
+from core.engine.market_rules import exchange_dir_for_code
+from core.engine.participation import (
+    ParticipationBook,
+    ParticipationConfig,
+    MinuteSliceReader,
+)
+from core.engine.portfolio import Portfolio
+from core.engine.position import lot_size_for
+from core.engine.risk_manager import PortfolioRiskManager, StrategyRiskManager
+from core.engine.strategy_context import StrategyContext
+from tq_iquant_shared.constants import SignalType
+
+
+# --------------------------------------------------------------------------
+# 通达信分钟文件夹具
+# --------------------------------------------------------------------------
+
+def _date_code(day: date) -> int:
+    return (day.year - 2004) * 2048 + day.month * 100 + day.day
+
+
+def _lc_rec(day: date, minute: int, o, h, l, c, amount, volume) -> bytes:
+    return struct.pack("<HHfffffII", _date_code(day), minute,
+                       o, h, l, c, amount, int(volume), 0)
+
+
+def write_minute_file(root, code: str, rows, ext: str) -> str:
+    """rows: [(date, minute, o, h, l, c, amount, volume)]。"""
+    market = exchange_dir_for_code(code)
+    sub = "minline" if ext == "lc1" else "fzline"
+    folder = root / market / sub
+    folder.mkdir(parents=True, exist_ok=True)
+    path = folder / ("%s%s.%s" % (market, code, ext))
+    path.write_bytes(b"".join(_lc_rec(*r) for r in rows))
+    return str(path)
+
+
+def five_min_rows(day: date, *, price=10.0, volume=1000, bars=48,
+                  amount_ratio=1.0):
+    """一天 48 根 5 分钟根（标签 09:35 → 15:00）。"""
+    rows = []
+    for i in range(bars):
+        minute = 9 * 60 + 35 + 5 * i          # 575, 580, ...
+        rows.append((day, minute, price, price, price, price,
+                     price * volume * amount_ratio, volume))
+    return rows
+
+
+D1 = date(2026, 7, 29)
+D2 = date(2026, 7, 30)
+D3 = date(2026, 7, 31)
+D4 = date(2026, 8, 3)
+CODE = "000001.SZ"
+
+
+def _cfg(**kw) -> ParticipationConfig:
+    params = dict(enabled=True, ratio=Decimal("0.10"), granularity="5m",
+                  max_days=3, min_slice_amount=Decimal("0"))
+    params.update(kw)
+    return ParticipationConfig(**params)
+
+
+class _FillLog:
+    """假成交：按请求量全额成交，记录 (qty, price, bar_volume)。"""
+
+    def __init__(self):
+        self.calls = []
+        self.cash = Decimal("1000000")
+
+    def __call__(self, qty, price, bar_volume):
+        self.calls.append((qty, price, bar_volume))
+        return SimpleNamespace(quantity=qty, price=price)
+
+
+def _order(qty=5000):
+    return SimpleNamespace(
+        strategy_id=1, portfolio_id=1, stock_code=CODE, quantity=qty,
+        participation_days_used=0, participation_first_day=None,
+        participation_origin_qty=0,
+    )
+
+
+def _book(tmp_path, *, ref=None, cfg=None, recorder=None):
+    return ParticipationBook(
+        cfg or _cfg(), recorder or DecisionRecorder(),
+        ref if ref is not None else {(CODE, D2): 10000},
+        cost_params={"min_commission": Decimal("5"),
+                     "buy_commission_rate": Decimal("0.00025"),
+                     "transfer_fee_rate": Decimal("0.00001")},
+        reader=MinuteSliceReader(str(tmp_path)),
+    )
+
+
+# --------------------------------------------------------------------------
+# 1. 无前视
+# --------------------------------------------------------------------------
+
+def test_day_cap_uses_prev5d_avg_not_today_volume(tmp_path):
+    """当日累计上限 = ratio × 前5日均量；当日成交量放大到 10 亿也不抬额度。
+
+    夹具：48 根 5m、每根 1000 股、ratio=0.1 → 单 bar 上限 100 股；
+    前 5 日均量 10000 股 → 当日上限 1000 股。请求 5000 股。
+    """
+    write_minute_file(tmp_path, CODE, five_min_rows(D2), "lc5")
+    book = _book(tmp_path)
+    log = _FillLog()
+    order = _order(5000)
+
+    out = book.fill(order=order, day=D2, day_volume=2_000_000, day_open=None,
+                    lot=100, fill_fn=log, bar_time=datetime(2026, 7, 30))
+
+    assert out.filled_qty == 1000          # 被前5日均量额度卡住，不是 4800
+    assert out.remaining == 4000
+    assert out.status == "deferred"
+    assert all(q % 100 == 0 for q, _p, _v in log.calls)
+    assert sum(q for q, _p, _v in log.calls) == 1000
+
+    # 同一份分钟数据，把「当日成交量」放大 500 倍：额度与成交结果必须不变
+    book2 = _book(tmp_path)
+    log2 = _FillLog()
+    out2 = book2.fill(order=_order(5000), day=D2, day_volume=1_000_000_000,
+                      day_open=None, lot=100, fill_fn=log2,
+                      bar_time=datetime(2026, 7, 30))
+    assert out2.filled_qty == out.filled_qty
+    assert sum(q for q, _p, _v in log2.calls) == sum(q for q, _p, _v in log.calls)
+
+
+def test_no_history_fails_open_with_event(tmp_path):
+    """无前 5 日历史（新股/区间首日）：当日额度 fail-open，只受单 bar 限制，且留痕。"""
+    write_minute_file(tmp_path, CODE, five_min_rows(D2), "lc5")
+    rec = DecisionRecorder()
+    book = _book(tmp_path, ref={}, recorder=rec)
+    out = book.fill(order=_order(5000), day=D2, day_volume=1_000_000,
+                    day_open=None, lot=100, fill_fn=_FillLog(),
+                    bar_time=datetime(2026, 7, 30))
+    # 48 根 × 100 股 = 4800（单 bar 限制），未被当日额度截断
+    assert out.filled_qty == 4800
+    gates = [e.gate for e in rec.drain()]
+    assert "participation_no_history" in gates
+
+
+# --------------------------------------------------------------------------
+# 2. 跨日累积 / 过期
+# --------------------------------------------------------------------------
+
+def test_cross_day_accumulation_then_expire(tmp_path):
+    """残量逐日顺延：D2/D3 各 1000 股，D4 达 max_days=3 → 作废并留痕。"""
+    write_minute_file(tmp_path, CODE,
+                      five_min_rows(D2) + five_min_rows(D3) + five_min_rows(D4),
+                      "lc5")
+    rec = DecisionRecorder()
+    book = _book(tmp_path, ref={(CODE, D2): 10000, (CODE, D3): 10000,
+                                (CODE, D4): 10000}, recorder=rec)
+    order = _order(5000)
+    order.participation_origin_qty = 5000
+    order.participation_first_day = D2
+
+    o2 = book.fill(order=order, day=D2, day_volume=100000, day_open=None,
+                   lot=100, fill_fn=_FillLog(), bar_time=datetime(2026, 7, 30))
+    assert (o2.filled_qty, o2.remaining, o2.days_used) == (1000, 4000, 1)
+
+    order.quantity = o2.remaining
+    order.participation_days_used = o2.days_used
+    o3 = book.fill(order=order, day=D3, day_volume=100000, day_open=None,
+                   lot=100, fill_fn=_FillLog(), bar_time=datetime(2026, 7, 31))
+    assert (o3.filled_qty, o3.remaining, o3.days_used) == (1000, 3000, 2)
+
+    order.quantity = o3.remaining
+    order.participation_days_used = o3.days_used
+    o4 = book.fill(order=order, day=D4, day_volume=100000, day_open=None,
+                   lot=100, fill_fn=_FillLog(), bar_time=datetime(2026, 8, 3))
+    assert (o4.filled_qty, o4.remaining, o4.days_used) == (1000, 0, 3)
+    assert o4.status == "expired"
+    assert book.reserved_cash() == Decimal("0")   # 作废即释放预留
+
+    gates = [e.gate for e in rec.drain()]
+    assert "participation_expired" in gates
+    res = book.result()
+    assert res["expired_signals"] == 1
+    assert res["filled_qty"] == 3000
+    assert res["daily_participation_p50"] is not None
+    assert res["price_source"]["vwap"] > 0
+
+
+# --------------------------------------------------------------------------
+# 3. 停牌 / 零量
+# --------------------------------------------------------------------------
+
+def test_zero_volume_day_suspends_without_consuming_days(tmp_path):
+    """整日零量（停牌假根）→ 不成交、不计顺延天数、预留继续占用。"""
+    write_minute_file(tmp_path, CODE, five_min_rows(D2, volume=0), "lc5")
+    rec = DecisionRecorder()
+    book = _book(tmp_path, recorder=rec)
+    order = _order(3000)
+    out = book.fill(order=order, day=D2, day_volume=0, day_open=Decimal("10"),
+                    lot=100, fill_fn=_FillLog(), bar_time=datetime(2026, 7, 30))
+    assert out.status == "suspended"
+    assert out.filled_qty == 0
+    assert out.days_used == 0            # 停牌日不是可交易日
+    assert out.remaining == 3000
+    # 预留 = 3000 股 × 10 元 + 佣金/过户费（0.025% + 0.001%），不低于最低佣金 5 元
+    assert book.reserved_cash() == Decimal("30000") + Decimal("30000") * Decimal("0.00026")
+    assert "participation_defer" in [e.gate for e in rec.drain()]
+
+
+def test_zero_volume_bars_inside_day_are_skipped(tmp_path):
+    """日内部分零量 bar 不成交，其他 bar 照常成交。"""
+    rows = five_min_rows(D2, bars=10)
+    # 前 5 根零量（无成交分钟），后 5 根有量
+    rows = [(d, m, o, h, l, c, 0.0, 0) for (d, m, o, h, l, c, a, v) in rows[:5]] \
+        + rows[5:]
+    write_minute_file(tmp_path, CODE, rows, "lc5")
+    book = _book(tmp_path)
+    log = _FillLog()
+    out = book.fill(order=_order(500), day=D2, day_volume=5000, day_open=None,
+                    lot=100, fill_fn=log, bar_time=datetime(2026, 7, 30))
+    assert out.filled_qty == 500          # 后 5 根 × 100 股
+    assert len(log.calls) == 5
+
+
+def test_missing_granularity_falls_back_to_daily_open(tmp_path):
+    """该日无 5m 数据（如 2021-01-04~08 缺 .lc5）→ 退化为当日开盘价单笔成交并留痕。"""
+    rec = DecisionRecorder()
+    book = _book(tmp_path, recorder=rec)
+    log = _FillLog()
+    out = book.fill(order=_order(5000), day=D2, day_volume=100000,
+                    day_open=Decimal("10.00"), lot=100, fill_fn=log,
+                    bar_time=datetime(2026, 7, 30))
+    assert out.status == "deferred"
+    assert out.filled_qty == 1000         # 当日上限 10% × 10000 股
+    assert len(log.calls) == 1
+    assert log.calls[0][1] == Decimal("10.00")
+    gates = [e.gate for e in rec.drain()]
+    assert "participation_daily_fallback" in gates
+    assert book.result()["fallback_days_list"] == ["2026-07-30"]
+
+
+# --------------------------------------------------------------------------
+# 4. 单位换算（股 vs 手）
+# --------------------------------------------------------------------------
+
+def test_volume_unit_is_shares_not_lots(tmp_path):
+    """bar 量 1000 股 × 10% = 100 股（1 手）；若把 1000 当成手会放大 100 倍。"""
+    write_minute_file(tmp_path, CODE, five_min_rows(D2, volume=1000, bars=1), "lc5")
+    book = _book(tmp_path)
+    log = _FillLog()
+    out = book.fill(order=_order(1000), day=D2, day_volume=1000, day_open=None,
+                    lot=100, fill_fn=log, bar_time=datetime(2026, 7, 30))
+    assert out.filled_qty == 100
+    assert log.calls[0] == (100, Decimal("10.0"), 1000)
+
+
+def test_reader_uses_share_volume_and_vwap_price(tmp_path):
+    """VWAP = 成交额 / 成交量；缺成交额时回落 (O+H+L+C)/4 并标注 price_source。"""
+    rows = [
+        (D2, 575, 10.0, 10.2, 9.8, 10.0, 501000.0, 50000),    # vwap = 10.02
+        (D2, 580, 11.0, 12.0, 10.0, 11.0, 0.0, 1000),         # 无金额 → ohlc4 = 11.0
+    ]
+    write_minute_file(tmp_path, CODE, rows, "lc5")
+    slices = MinuteSliceReader(str(tmp_path)).slices_for(CODE, D2, "5m")
+    assert [s.price_source for s in slices] == ["vwap", "ohlc4"]
+    assert slices[0].price == Decimal("10.02")
+    assert slices[0].volume == 50000
+    assert slices[1].price == Decimal("11.0")
+
+
+def test_reader_maps_bse_92x_to_bj_dir(tmp_path):
+    """北交所 920xxx 走 bj 目录（与 engine.market_rules 同一口径）。"""
+    code = "920270"
+    write_minute_file(tmp_path, code, five_min_rows(D2), "lc5")
+    reader = MinuteSliceReader(str(tmp_path))
+    slices = reader.slices_for(code, D2, "5m")
+    assert slices and len(slices) == 48
+    assert exchange_dir_for_code(code) == "bj"
+    assert "bj920270" in str(reader.path_for(reader.root, code, "5m"))
+
+
+# --------------------------------------------------------------------------
+# 5. 切片过碎保护
+# --------------------------------------------------------------------------
+
+def test_min_slice_amount_blocks_too_small_slices(tmp_path):
+    """100 股 × 10 元 = 1000 元 < 2 万元下限 → 不切（避免 5 元最低佣金打爆成本）。"""
+    write_minute_file(tmp_path, CODE, five_min_rows(D2, volume=1000), "lc5")
+    book = _book(tmp_path, cfg=_cfg(min_slice_amount=Decimal("20000")))
+    log = _FillLog()
+    out = book.fill(order=_order(5000), day=D2, day_volume=100000, day_open=None,
+                    lot=100, fill_fn=log, bar_time=datetime(2026, 7, 30))
+    assert log.calls == []
+    assert out.filled_qty == 0
+    assert out.status == "deferred"
+
+
+def test_remaining_below_min_slice_amount_fills_in_one_shot(tmp_path):
+    """剩余量本身不足最小金额 → 一次性成交（无可再分）。"""
+    write_minute_file(tmp_path, CODE, five_min_rows(D2, volume=1000, bars=1), "lc5")
+    book = _book(tmp_path, cfg=_cfg(min_slice_amount=Decimal("20000")))
+    log = _FillLog()
+    out = book.fill(order=_order(100), day=D2, day_volume=1000, day_open=None,
+                    lot=100, fill_fn=log, bar_time=datetime(2026, 7, 30))
+    assert out.filled_qty == 100
+    assert out.status == "filled"
+    assert len(log.calls) == 1
+
+
+# --------------------------------------------------------------------------
+# 6. 现金预留与失效作废
+# --------------------------------------------------------------------------
+
+def test_residual_reserves_cash_and_cancel_releases_it(tmp_path):
+    """残量必须显式占住现金；卖出信号到达 → 立即作废并释放预留。"""
+    write_minute_file(tmp_path, CODE, five_min_rows(D2), "lc5")
+    rec = DecisionRecorder()
+    book = _book(tmp_path, recorder=rec)
+    out = book.fill(order=_order(5000), day=D2, day_volume=100000,
+                    day_open=None, lot=100, fill_fn=_FillLog(),
+                    bar_time=datetime(2026, 7, 30))
+    assert out.remaining > 0
+    reserved = book.reserved_cash()
+    assert reserved > 0
+    # 排除自身后为 0（本单成交时可用「现金 − 他人预留」）
+    assert book.reserved_cash(exclude=(1, CODE)) == Decimal("0")
+
+    rec.drain()
+    assert book.cancel(1, CODE, bar_time=datetime(2026, 7, 30), reason="卖出信号")
+    assert book.reserved_cash() == Decimal("0")
+    gates = [e.gate for e in rec.drain()]
+    assert "participation_cancelled" in gates
+    assert book.result()["cancelled_signals"] == 1
+
+
+# --------------------------------------------------------------------------
+# 7. 开关关闭等价性（引擎级）
+# --------------------------------------------------------------------------
+
+def _klines(rows):
+    df = pl.DataFrame({
+        "datetime": [r[0] for r in rows],
+        "Open": [r[1] for r in rows],
+        "High": [r[2] for r in rows],
+        "Low": [r[3] for r in rows],
+        "Close": [r[4] for r in rows],
+        "Volume": [r[5] for r in rows],
+    })
+    return {CODE: {"1d": df}}
+
+
+def _make_portfolio(**flags):
+    pm = PortfolioRiskManager(max_drawdown=Decimal("0.9"),
+                              daily_loss_limit=Decimal("0.9"))
+    port = Portfolio(portfolio_id=1, initial_capital=Decimal("100000"),
+                     risk_manager=pm)
+    ctx = StrategyContext(strategy_id=1, period="1d",
+                          capital_ratio=Decimal("0.6"), max_positions=5)
+    ctx.formula_signals = [{"signal_name": "open_sig",
+                            "signal_type": SignalType.OPEN, "trigger_value": 1}]
+    ctx.strategy_risk = StrategyRiskManager(stop_loss_ratio=Decimal("0.9"),
+                                            take_profit_ratio=Decimal("0.9"),
+                                            trailing_stop_ratio=Decimal("0"))
+    port.strategies.append(ctx)
+    for key, value in flags.items():
+        setattr(port, key, value)
+    return port, ctx
+
+
+def _signals(days):
+    cache = {}
+    for i, day in enumerate(days):
+        cache[(1, CODE, datetime(day.year, day.month, day.day))] = [
+            {"name": "open_sig", "value": 1 if i == 0 else -1}]
+    return cache
+
+
+KLINES = [
+    (datetime(2026, 7, 29), Decimal("10"), Decimal("10.3"), Decimal("9.9"),
+     Decimal("10.2"), 20000),
+    (datetime(2026, 7, 30), Decimal("10.2"), Decimal("10.4"), Decimal("10.0"),
+     Decimal("10.1"), 20000),
+    (datetime(2026, 7, 31), Decimal("10.1"), Decimal("10.3"), Decimal("10.0"),
+     Decimal("10.2"), 20000),
+]
+
+
+def _run(port, tmp_path, enabled_flag):
+    return BacktestEngine().run(
+        port, klines=_klines(KLINES), signal_cache=_signals([D1, D2, D3]),
+        run_options={"minute_root": str(tmp_path)})
+
+
+def test_default_off_is_bit_identical(tmp_path):
+    """开关关闭（默认）= 显式 False：成交/快照/决策事件逐位一致。"""
+    write_minute_file(tmp_path, CODE,
+                      five_min_rows(D2) + five_min_rows(D3), "lc5")
+
+    port_a, _ = _make_portfolio()
+    res_a = _run(port_a, tmp_path, False)
+    port_b, _ = _make_portfolio(daily_participation_enabled=False)
+    res_b = _run(port_b, tmp_path, False)
+
+    assert res_a["participation"] is None and res_b["participation"] is None
+    assert len(res_a["trades"]) == len(res_b["trades"]) == 1
+    assert [x.price for x in res_a["trades"]] == [x.price for x in res_b["trades"]]
+    assert res_a["snapshots"] == res_b["snapshots"]
+    assert res_a["decisions"] == res_b["decisions"]
+    # 关闭时成交价 = 日线 open（10.2），不是任何 5m 切片价
+    assert res_a["trades"][0].price == Decimal("10.2")
+
+
+def test_enabled_splits_buy_into_minute_slices(tmp_path):
+    """开启后同一笔 BUY 被切成多笔 5m 成交，价格=切片均价，且带参与率统计。"""
+    write_minute_file(tmp_path, CODE,
+                      five_min_rows(D2, volume=1000) + five_min_rows(D3, volume=1000),
+                      "lc5")
+
+    port, ctx = _make_portfolio(
+        daily_participation_enabled=True,
+        daily_participation_ratio=Decimal("0.10"),
+        intraday_granularity="5m",
+        participation_max_days=3,
+        participation_min_slice_amount=Decimal("0"),
+        minute_root=str(tmp_path),
+    )
+    res = _run(port, tmp_path, True)
+
+    buys = [t for t in res["trades"] if t.trade_type.value == "BUY"]
+    assert len(buys) > 1                      # 切片成交（不是单笔）
+    assert all(t.price == Decimal("10.0") for t in buys)
+    stats = res["participation"]
+    assert stats is not None and stats["fill_trades"] == len(buys)
+    # 每日上限 = 10% × 前一日量(20000) = 2000 股
+    assert sum(t.quantity for t in buys) <= 2000
+    assert stats["daily_participation_max"] is not None
