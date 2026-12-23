@@ -2393,6 +2393,8 @@ _SNAPSHOT_KEYS = {
     "daily_loss_basis",
     # 回测退出模式（run 级）：默认 live，老记录缺键=live
     "exit_mode", "time_stop_bars",
+    # 每日参与率 + 跨日累积（2026-12-23，默认关闭）：冻结 5 个参数与是否启用
+    "participation",
     # 风控卖出后冷静期（修复 5，PortfolioStrategy 列自动进快照）
     "risk_cooldown_days",
     # 取数窗口起点（复权基准同源确认用）

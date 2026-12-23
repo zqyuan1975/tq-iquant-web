@@ -165,6 +165,20 @@ def serialize_portfolio(db: Session, p: PortfolioStrategy) -> dict:
         # 自适应滑点分母口径（组合级默认）：NULL → same_day_bar（旧行为）
         "slippage_caliber": (
             getattr(p, "slippage_caliber", None) or "same_day_bar"),
+        # 每日参与率 + 跨日累积（组合级，默认关闭）：老行/老库无这些列时按默认回给前端
+        "daily_participation_enabled": bool(
+            getattr(p, "daily_participation_enabled", False)),
+        "daily_participation_ratio": float(
+            getattr(p, "daily_participation_ratio", None) or 0.10),
+        "intraday_granularity": (
+            getattr(p, "intraday_granularity", None) or "5m"),
+        "participation_max_days": int(
+            getattr(p, "participation_max_days", 3) if
+            getattr(p, "participation_max_days", None) is not None else 3),
+        "participation_min_slice_amount": float(
+            getattr(p, "participation_min_slice_amount", 20000)
+            if getattr(p, "participation_min_slice_amount", None) is not None
+            else 20000),
         # 行业门控（组合 JSON 侧配置，缺省全关=旧行为）
         "industry_settings": portfolio_settings.get_industry_settings(p.id),
         # 实盘单票上限 / 现金下限：NULL=不限制，原样回给前端（百分比由前端换算）
@@ -262,6 +276,13 @@ def _apply_portfolio_fields(p: PortfolioStrategy, req) -> None:
     # 自适应滑点分母口径：None=未携带 → 不动已有值；显式值才落库。
     if getattr(req, "slippage_caliber", None) is not None:
         p.slippage_caliber = req.slippage_caliber or None
+    # 每日参与率 + 跨日累积（2026-12-23，默认关闭）：请求未携带 → 不动已有值；
+    # 显式 False/0 是合法配置（关闭），必须原样落库而不是当成「未携带」。
+    for _name in ("daily_participation_enabled", "daily_participation_ratio",
+                  "intraday_granularity", "participation_max_days",
+                  "participation_min_slice_amount"):
+        if _field_sent(req, _name) and getattr(req, _name, None) is not None:
+            setattr(p, _name, getattr(req, _name))
     # W2 仓位模型 + 现金管理（请求携带默认值，按值落库）
     if getattr(req, "position_sizing", None) is not None:
         p.position_sizing = req.position_sizing

@@ -222,6 +222,13 @@ class PortfolioCreate(BaseModel):
     # same_day_bar（成交当根 bar 全天量，日线含当日）；prev5d_avg=前 5 个
     # 交易日日均量（严格不含当日）。回测弹窗 run 级显式选择优先于本字段。
     slippage_caliber: str | None = None
+    # 每日参与率 + 跨日累积成交模型（2026-12-23，全部默认关闭）：None=请求未携带
+    # （编辑不动已有值，新建由 ORM 默认兜底）；显式值按值落库。
+    daily_participation_enabled: bool | None = None
+    daily_participation_ratio: float | None = None
+    intraday_granularity: str | None = None
+    participation_max_days: int | None = None
+    participation_min_slice_amount: float | None = None
     # W2 仓位模型：dynamic=动态净资产（默认）/ fixed=固定名义
     position_sizing: str = "dynamic"
     # 日内亏损熔断分母：equity=上一交易日收盘净值（默认）/ initial=初始资金（旧口径）
@@ -580,6 +587,20 @@ def _validate_portfolio(req: PortfolioCreate, db: Session) -> str | None:
             None, "same_day_bar", "prev5d_avg"):
         return (f"slippage_caliber 仅支持 same_day_bar/prev5d_avg（None=不改），"
                 f"收到 {getattr(req, 'slippage_caliber', None)!r}")
+    # 每日参与率 + 跨日累积（2026-12-23，默认关闭）：比例 (0,1]，粒度 5m/1m，
+    # 顺延天数 ≥0（0=不限），切片最小金额 ≥0。
+    _p_ratio = getattr(req, "daily_participation_ratio", None)
+    if _p_ratio is not None and not (0 < _p_ratio <= 1):
+        return f"daily_participation_ratio 必须在 (0,1]，收到 {_p_ratio}"
+    if getattr(req, "intraday_granularity", None) not in (None, "5m", "1m"):
+        return (f"intraday_granularity 仅支持 5m/1m（None=不改），"
+                f"收到 {getattr(req, 'intraday_granularity', None)!r}")
+    _p_days = getattr(req, "participation_max_days", None)
+    if _p_days is not None and _p_days < 0:
+        return f"participation_max_days 必须 ≥0（0=不限），收到 {_p_days}"
+    _p_min = getattr(req, "participation_min_slice_amount", None)
+    if _p_min is not None and _p_min < 0:
+        return f"participation_min_slice_amount 不能为负，收到 {_p_min}"
     # 行业门控（组合 JSON 侧）：模式三态；比例 0~1；同行业上限 0~100
     if req.industry_gate_mode not in (None, "off", *INDUSTRY_MODES):
         return (f"industry_gate_mode 仅支持 off/{'/'.join(INDUSTRY_MODES)}"

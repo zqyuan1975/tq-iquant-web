@@ -107,6 +107,15 @@ class BacktestRequest(BaseModel):
     # 限价成交模型（2026-11-25，默认 False=旧行为）：开启后仅当下一根 bar 的
     # low（买）/high（卖）穿越委托价才成交，否则顺延并记 gate=limit_not_filled。
     limit_fill_enabled: bool = False
+    # 每日参与率 + 跨日累积成交模型 run 级覆盖（2026-12-23，全部默认关闭）：
+    # None=跟随组合配置（组合表新列），显式传值只对本次回测生效。开启后 BUY 按
+    # 「单 bar 参与率 + 前 5 日均量当日上限」切成多笔成交，残量跨交易日累积；
+    # 关闭时（默认）撮合与改动前逐位一致。
+    daily_participation_enabled: bool | None = None
+    daily_participation_ratio: float | None = None
+    intraday_granularity: str | None = None
+    participation_max_days: int | None = None
+    participation_min_slice_amount: float | None = None
     # 日末 peak 保护（默认关）：开启后 peak/max_drawdown 只在当日最后一根 bar 更新，
     # 避免混合周期粗 bar 的周期末 close 污染峰值；纯 1d 行为不变
     daily_close_peak_enabled: bool = False

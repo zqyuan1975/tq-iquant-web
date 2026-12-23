@@ -56,6 +56,7 @@ from core.engine.execution_engine import (
     STOCHASTIC_SLIPPAGE_VERSION,
 )
 from core.engine.capacity import capacity_model_version as capacity_version_of
+from core.engine.participation import PARTICIPATION_MODEL_VERSION
 from core.engine.evaluator import Evaluator, RISK_FREE_RATE
 from core.engine.crisis_alpha import (
     BENCHMARK_EXTRA_NAMES, CRISIS_BENCHMARKS, DEFAULT_BENCHMARK_CODE,
@@ -342,6 +343,97 @@ def resolve_liquidity_caliber(req, ps=None) -> tuple[str, str]:
     if raw_ps in LIQUIDITY_CALIBERS:
         return raw_ps, "portfolio"
     return LIQUIDITY_CALIBER_DEFAULT, "default"
+
+
+# ---------------------------------------------------------------------------
+# 每日参与率 + 跨日累积成交模型（2026-12-23，全部默认关闭）
+# ---------------------------------------------------------------------------
+PARTICIPATION_GRANULARITIES = ("5m", "1m")
+PARTICIPATION_DEFAULT_RATIO = 0.10
+PARTICIPATION_DEFAULT_MAX_DAYS = 3
+PARTICIPATION_DEFAULT_MIN_SLICE_AMOUNT = 20000.0
+
+
+def resolve_participation(req, ps=None) -> dict:
+    """参与率模型生效参数：run 级显式 > 组合级新列 > 关闭。
+
+    关闭（enabled=False）时引擎不创建 book、不读分钟文件，撮合与改动前逐位一致。
+    非法值一律回落默认（合法区间：ratio∈(0,1]、粒度∈{5m,1m}、天数≥0、金额≥0）。
+    """
+    def _f(value, default):
+        try:
+            return float(value)
+        except (TypeError, ValueError):
+            return default
+
+    def _i(value, default):
+        try:
+            return int(value)
+        except (TypeError, ValueError):
+            return default
+
+    enabled = bool(getattr(ps, "daily_participation_enabled", False)) if ps is not None else False
+    source = "portfolio" if ps is not None else "default"
+    raw_run = getattr(req, "daily_participation_enabled", None)
+    if raw_run is not None:
+        enabled = bool(raw_run)
+        source = "run"
+
+    ratio = _f(getattr(req, "daily_participation_ratio", None)
+               if getattr(req, "daily_participation_ratio", None) is not None
+               else getattr(ps, "daily_participation_ratio", None),
+               PARTICIPATION_DEFAULT_RATIO)
+    if not (0 < ratio <= 1):
+        ratio = PARTICIPATION_DEFAULT_RATIO
+
+    gran = (getattr(req, "intraday_granularity", None)
+            or getattr(ps, "intraday_granularity", None) or "5m")
+    gran = str(gran).lower()
+    if gran not in PARTICIPATION_GRANULARITIES:
+        gran = "5m"
+
+    max_days = _i(getattr(req, "participation_max_days", None)
+                  if getattr(req, "participation_max_days", None) is not None
+                  else getattr(ps, "participation_max_days", None),
+                  PARTICIPATION_DEFAULT_MAX_DAYS)
+    min_slice = _f(getattr(req, "participation_min_slice_amount", None)
+                   if getattr(req, "participation_min_slice_amount", None) is not None
+                   else getattr(ps, "participation_min_slice_amount", None),
+                   PARTICIPATION_DEFAULT_MIN_SLICE_AMOUNT)
+    return {
+        "enabled": enabled,
+        "source": source,
+        "ratio": ratio,
+        "granularity": gran,
+        "max_days": max(0, max_days),
+        "min_slice_amount": max(0.0, min_slice),
+    }
+
+
+def resolve_minute_root() -> Optional[str]:
+    """本地分钟根目录（``vipdoc``）：config.chan.backtest.minute_root > tdx_path/vipdoc。
+
+    参与率模型只读该目录（``.lc5``/``.lc1``），不发起任何网络/接口取数。取不到
+    返回 None —— 引擎会把全部成交退化为「按当日开盘价单笔成交」并留痕（不静默）。
+    """
+    try:
+        from pathlib import Path as _Path
+
+        cfg = load_config() or {}
+    except Exception:  # noqa: BLE001 — 配置异常不得影响回测
+        return None
+    root = ((cfg.get("chan") or {}).get("backtest") or {}).get("minute_root")
+    if not root:
+        tdx = str(cfg.get("tdx_path") or "").strip()
+        root = str(_Path(tdx) / "vipdoc") if tdx else ""
+    if not root:
+        return None
+    p = _Path(str(root))
+    if p.name.lower() != "vipdoc" and (p / "vipdoc").is_dir():
+        p = p / "vipdoc"
+    return str(p)
+
+
 # N1 多组合回测口径版本：共用「资金审批内核」（cash_allocator，80% 门槛、不做等比
 # 缩量），各组合虚拟现金独立、不跨组合划转。分配语义一变必须改版本号并判废旧结果。
 MULTI_PORTFOLIO_VERSION = "shared_cash_allocator_v1"
@@ -7336,16 +7428,16 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         daily_close_peak_enabled=daily_close_peak_enabled,
     )
     exec_snapshot = snapshot_payload(exec_flags)
+    # 每日参与率模型参数冻结（2026-12-23，默认关闭）：与旧快照的唯一差别是多一个
+    # "participation" 键；关闭时 enabled=False 且指明「撮合未使用」，便于审计对照。
+    _p_snapshot = resolve_participation(req, ps)
+    _p_snapshot["model_version"] = PARTICIPATION_MODEL_VERSION
+    _p_snapshot["minute_root"] = (
+        resolve_minute_root() if _p_snapshot["enabled"] else None)
 
     # 写 record（running）
-    rec = BacktestRecord(
-        portfolio_strategy_id=ps.id,
-        name=req.name,
-        start_date=req.start_date,
-        end_date=req.end_date,
-        status="running",
-        params_snapshot=build_params_snapshot(
-            ps, dividend_mode=dividend_mode,
+    _params_snapshot_text = build_params_snapshot(
+        ps, dividend_mode=dividend_mode,
             stock_pool_ids=portfolio_pool_ids(db, ps),
             fee_reserve_enabled=fee_reserve_enabled,
             bond_t0_enabled=bond_t0_enabled,
@@ -7380,7 +7472,21 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
             open_rank=build_open_rank_snapshot(_industry_settings),
             # 2026-12-23：realistic 档补默认的字段清单（空=无补齐，全部来自调用方/组合）
             profile_defaults_applied=_profile_defaults_applied,
-        ),
+    )
+    # build_params_snapshot 返回 JSON 字符串（列是 JSON 文本）→ 解析后补参与率块再序列化
+    try:
+        _params_dict = json.loads(_params_snapshot_text) or {}
+    except (TypeError, ValueError):
+        _params_dict = {}
+    _params_dict["participation"] = _p_snapshot
+    _params_snapshot = json.dumps(_params_dict, ensure_ascii=False, default=str)
+    rec = BacktestRecord(
+        portfolio_strategy_id=ps.id,
+        name=req.name,
+        start_date=req.start_date,
+        end_date=req.end_date,
+        status="running",
+        params_snapshot=_params_snapshot,
         evaluation_profile=evaluation_profile,
         is_oos_gate_enabled=is_oos_gate_enabled,
         oos_gate_min_ratio=oos_gate_min_ratio,
@@ -7483,6 +7589,19 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         portfolio.capacity_model = capacity_model
         if capacity_impact_k is not None:
             portfolio.capacity_impact_k = capacity_impact_k
+        # 每日参与率 + 跨日累积（2026-12-23，默认关）：run 级显式 > 组合级新列。
+        # 关闭时不改任何字段 → 引擎不建 book、不读分钟文件，撮合逐位等于旧行为。
+        _p_cfg = resolve_participation(req, ps)
+        portfolio.daily_participation_enabled = bool(_p_cfg["enabled"])
+        portfolio.daily_participation_ratio = Decimal(str(_p_cfg["ratio"]))
+        portfolio.intraday_granularity = _p_cfg["granularity"]
+        portfolio.participation_max_days = int(_p_cfg["max_days"])
+        portfolio.participation_min_slice_amount = Decimal(
+            str(_p_cfg["min_slice_amount"]))
+        _minute_root = resolve_minute_root() if _p_cfg["enabled"] else None
+        portfolio.minute_root = _minute_root
+        if _p_cfg["enabled"]:
+            exec_flags["minute_root"] = _minute_root
         t1 = datetime.now()
         # klines 含公式预热段（早于 start，保证首根 bar 公式有效值）
         # 时点池关闭（默认）时不传 pool_codes：取数口径与改动前逐字一致
@@ -7717,6 +7836,29 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         if _cap_warning:
             warnings.append(_cap_warning)
 
+        # 参与率模型的可观测性告警（不静默）：缺该日分钟数据而退化为「当日开盘价
+        # 单笔成交」的交易日必须显式列出（例如本地 .lc5 起点 2021-01-11 → 区间前段
+        # 2021-01-04~01-08 必然退化）；残量过期/信号失效作废同样给出计数。
+        _p_run = result.get("participation") or {}
+        if _p_run:
+            _fb_days = _p_run.get("fallback_days") or 0
+            if _fb_days:
+                _fb_list = "、".join((_p_run.get("fallback_days_list") or [])[:10])
+                warnings.append(
+                    "参与率模型：%d 个交易日无 %s 分钟数据，成交退化为「按当日开盘价"
+                    "单笔成交」（当日累计上限仍按前 5 日均量）：%s%s"
+                    % (_fb_days, _p_run.get("intraday_granularity"), _fb_list,
+                       " 等" if _fb_days > 10 else ""))
+            if _p_run.get("expired_signals"):
+                warnings.append(
+                    "参与率模型：%d 笔买入残量顺延满 %s 个交易日仍未完成，已作废"
+                    % (_p_run.get("expired_signals"),
+                       _p_run.get("participation_max_days")))
+            if _p_run.get("cancelled_signals"):
+                warnings.append(
+                    "参与率模型：%d 笔买入残量因卖出信号/风控/清仓而作废"
+                    % _p_run.get("cancelled_signals"))
+
         _persist_result(db, record_id, ps.id, result, strategies, ps.initial_capital)
         t8 = datetime.now()
         _log_timing(f"[回测#{record_id}] 结果持久化: {(t8-t7).total_seconds():.1f}s")
@@ -7739,8 +7881,13 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
             ensure_ascii=False, default=str,
         )
         # 验证结论冻结：容量健康 + 危机防御 + 样本外引用（随记录审计）
+        _validation = build_validation_verdict(result, klines, ps, db)
+        # 每日参与率模型统计（None=未启用）：只观测，不改任何既有指标。
+        _p_stats = result.get("participation")
+        if _p_stats is not None:
+            _validation["participation"] = _p_stats
         rec.validation_json = json.dumps(
-            build_validation_verdict(result, klines, ps, db),
+            _validation,
             ensure_ascii=False, default=str,
         )
         # 门控释放/召回时间轴（0021 D4）：仅启用时冻结，只读展示
@@ -7948,6 +8095,15 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
     （``run_group_id`` 关联），聚合曲线写 ``aggregate_json``。
     """
     from core.models import BacktestRunGroup
+
+    # 每日参与率 + 跨日累积（2026-12-23）：本次只做单组合。多组合共享一条时间轴
+    # 与同一份成交实现，残量账本/现金预留会跨组合串味（谁占的现金归谁），且现有
+    # 等权模式同样拒绝多组合 → 这里**显式报错**而不是静默忽略开关。
+    if (any(bool(getattr(ps, "daily_participation_enabled", False)) for ps in portfolios)
+            or bool(getattr(req, "daily_participation_enabled", None))):
+        raise ValueError(
+            "每日参与率 + 跨日累积成交模型暂只支持单组合回测："
+            "请关闭参与率开关后重跑，或改用单组合回测")
 
     start_date, end_date = req.start_date, req.end_date
     dividend_mode = getattr(req, "dividend_mode", "exact") or "exact"

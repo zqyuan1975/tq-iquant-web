@@ -122,6 +122,24 @@ def assemble_portfolio(
     _impact_coef = getattr(ps, "slippage_impact_coef", None)
     if _impact_coef is not None:
         port.slippage_impact_coef = Decimal(str(_impact_coef))
+    # 每日参与率 + 跨日累积成交模型（2026-12-23，全部默认关闭）：关闭时引擎不创建
+    # book、不读分钟文件，撮合逐位等于改动前行为。字段非法一律回落类默认值。
+    port.daily_participation_enabled = bool(
+        getattr(ps, "daily_participation_enabled", False))
+    _p_ratio = getattr(ps, "daily_participation_ratio", None)
+    if _p_ratio is not None:
+        port.daily_participation_ratio = Decimal(str(_p_ratio))
+    _p_gran = str(getattr(ps, "intraday_granularity", None) or "5m").lower()
+    port.intraday_granularity = _p_gran if _p_gran in ("1m", "5m") else "5m"
+    _p_days = getattr(ps, "participation_max_days", None)
+    if _p_days is not None:
+        try:
+            port.participation_max_days = max(int(_p_days), 0)
+        except (TypeError, ValueError):
+            port.participation_max_days = 3
+    _p_min = getattr(ps, "participation_min_slice_amount", None)
+    if _p_min is not None:
+        port.participation_min_slice_amount = Decimal(str(_p_min))
     # W2 现金管理增强（预留触发点，默认关）：仅记决策事件，不产生订单
     port.cash_enhance_enabled = bool(getattr(ps, "cash_enhance_enabled", False))
     _ce_eq = getattr(ps, "cash_enhance_equity_threshold", None)

@@ -151,7 +151,11 @@ const LIQUIDITY_CALIBERS = [
 // （日线含当日 → 参与率偏大、冲击偏低），前 5 日均量严格不含当日。
 const SLIPPAGE_CALIBERS = [
   { value: 'same_day_bar', label: '成交当日 bar（旧口径，含当日）' },
-  { value: 'prev5d_avg', label: '前 5 日均量（严格不含当日，推荐）' },
+  { value: 'prev5d_avg', label: '前 5 日均量（严格不含当日，推荐）' },]
+// 每日参与率模型的日内成交粒度：5m 读本地 .lc5（默认），1m 读 .lc1
+const INTRADAY_GRANULARITIES = [
+  { value: '5m', label: '5 分钟（读取 .lc5，默认）' },
+  { value: '1m', label: '1 分钟（读取 .lc1）' },
 ]
 // 行业门控放行模式（默认 off=完全不读取行业数据，行为与旧版逐位一致）
 const INDUSTRY_GATE_MODES = [
@@ -190,6 +194,7 @@ const PORTFOLIO_RATIO_FIELDS = new Set([
   'buy_commission_rate', 'sell_commission_rate', 'stamp_duty_rate', 'transfer_fee_rate', 'slippage',
   'volume_limit_ratio', 'cash_enhance_position_ratio_threshold',
   'slippage_impact_coef', 'minute_volume_limit_ratio',
+  'daily_participation_ratio',
   'max_single_position_pct', 'min_cash_reserve_pct',
   'target_utilization',
   'market_gate_bear_reduce_ratio',
@@ -277,6 +282,13 @@ const PORTFOLIO_GROUPS: { title: string; hint?: string; fields: FieldMeta[] }[] 
     { key: 'minute_volume_limit_ratio', label: '分钟单次可下单量', span: 1, type: 'percent', placeholder: '4', showIf: { key: 'volume_limit_enabled', equals: true }, hint: '实盘专用：单次提交 ≤ 最近完成 1m bar 成交量 × 本比例。缩掉的差额进当日补单队列，随新 bar 续发。0=关闭分钟闸门（只按日线口径）；留空=跟随日线占比（默认 4%，10% 需显式填写）。' },
     { key: 'slippage_impact_coef', label: '滑点冲击系数', span: 1, type: 'percent', placeholder: '10', showIf: { key: 'adaptive_slippage_enabled', equals: true }, hint: '订单吞掉整根 bar 成交量时冲击 10%，封顶' },
     { key: 'slippage_caliber', label: '滑点分母口径', span: 2, type: 'select', options: 'slippageCalibers', hintBelow: true, showIf: { key: 'adaptive_slippage_enabled', equals: true }, hint: '仅影响自适应滑点的冲击参与率分母，不改成交量闸门。旧口径=成交当根 bar 全天量（日线含当日，分母偏大、冲击偏低）；前 5 日均量=严格不含当日、无前视，与实盘同口径。留旧口径=不启用新口径（改动前行为）。回测弹窗显式选择时以那次为准（run 级覆盖）。' },
+  ]},
+  { title: '每日参与率（默认关闭）', hint: '开启后回测的买入不再按「次日开盘价一次性全额成交」，而是按日内分钟切片逐笔成交：单根 bar 最多吃掉该 bar 成交量的固定比例，当日累计最多吃掉「前 5 个交易日日均量」的同一比例（当日成交量属未来信息，绝不参与当日额度）；未成交残量跨交易日累积，超出顺延天数作废并留痕。关闭时（默认）撮合与原行为逐位一致。仅支持单组合回测（多组合会直接报错）。', fields: [
+    { key: 'daily_participation_enabled', label: '启用参与率模型', span: 2, type: 'switch', tag: { text: '默认关闭', tone: 'neutral' }, hint: '关闭=完全走原撮合路径（不读分钟文件、不产生参与率事件）。开启后买入按日内分钟切片成交，残量跨日累积；卖出仍走原风控残量机制（不接管）。' },
+    { key: 'daily_participation_ratio', label: '参与率', span: 1, type: 'percent', placeholder: '10', showIf: { key: 'daily_participation_enabled', equals: true }, hint: '同一个比例同时约束「单根 bar ÷ 该 bar 成交量」与「当日累计 ÷ 前 5 个交易日日均量」。默认 10%。' },
+    { key: 'intraday_granularity', label: '日内成交粒度', span: 1, type: 'select', options: 'intradayGranularities', showIf: { key: 'daily_participation_enabled', equals: true }, hint: '5 分钟（.lc5，默认）/ 1 分钟（.lc1）。该日缺对应分钟文件时退化为「按当日开盘价单笔成交」并在回测告警里列出日期。' },
+    { key: 'participation_max_days', label: '残量最大顺延（交易日）', span: 1, type: 'number', placeholder: '3', showIf: { key: 'daily_participation_enabled', equals: true }, hint: '残量最多顺延几个交易日，超期作废并落 participation_expired 事件。停牌日/无分钟数据日不计入天数。0=不限（仍受在途单 20 个交易日上限兜底）。' },
+    { key: 'participation_min_slice_amount', label: '单笔切片最小金额（元）', span: 1, type: 'number', placeholder: '20000', showIf: { key: 'daily_participation_enabled', equals: true }, hint: '低于该金额的切片不切（攒到后续 bar）；剩余量本身不足该金额时一次成交。用途：避免切片过碎被「最低佣金 5 元」把成本打爆。默认 2 万元。' },
   ]},
   { title: '仓位与现金管理', fields: [
     { key: 'position_sizing', label: '仓位模型', span: 2, type: 'select', options: 'positionSizings', hint: '动态=按组合当前总净值分配资金；固定=按初始资金（旧行为）' },
@@ -441,6 +453,13 @@ function emptyPortfolioForm(): Record<string, any> {
     liquidity_caliber: 'same_day_bar',
     slippage_caliber: 'same_day_bar',
     adaptive_slippage_enabled: true, slippage_impact_coef: 0.1,
+    // 每日参与率 + 跨日累积（默认关闭，2026-12-23）：首次创建一律关闭，避免
+    // 存量口径被静默改变；参数给保守默认值，开启后即可用。
+    daily_participation_enabled: false,
+    daily_participation_ratio: 0.1,
+    intraday_granularity: '5m',
+    participation_max_days: 3,
+    participation_min_slice_amount: 20000,
     position_sizing: 'dynamic', daily_loss_basis: 'equity', cash_enhance_enabled: false,
     cash_enhance_equity_threshold: null, cash_enhance_position_ratio_threshold: null,
     equity_cap: null,
@@ -678,6 +697,12 @@ function validatePortfolioPayload(p: Record<string, unknown>): string | null {
   if (vlr !== null && !(vlr > 0 && vlr <= 1)) return '成交量占比须在 (0,1]'
   const sic = num(p.slippage_impact_coef)
   if (sic !== null && !(sic > 0 && sic <= 1)) return '滑点冲击系数须在 (0,1]'
+  const dpr = num(p.daily_participation_ratio)
+  if (dpr !== null && !(dpr > 0 && dpr <= 1)) return '参与率须在 (0,1]'
+  const pmd = num(p.participation_max_days)
+  if (pmd !== null && !(Number.isInteger(pmd) && pmd >= 0)) return '残量最大顺延须为 ≥0 的整数（0=不限）'
+  const pms = num(p.participation_min_slice_amount)
+  if (pms !== null && pms < 0) return '单笔切片最小金额不能为负'
   const ec = num(p.equity_cap)
   if (ec !== null && ec <= 0) return '容量上限必须大于 0'
   const imax = num(p.industry_max_per_industry)
@@ -834,6 +859,12 @@ async function openEditPortfolio(p: PortfolioItem) {
     slippage_caliber: detail.slippage_caliber || 'same_day_bar',
     adaptive_slippage_enabled: detail.adaptive_slippage_enabled ?? true,
     slippage_impact_coef: detail.slippage_impact_coef ?? 0.1,
+    // 每日参与率 + 跨日累积（默认关闭）：老后端/老组合无这些列 → 一律按关闭展示
+    daily_participation_enabled: detail.daily_participation_enabled ?? false,
+    daily_participation_ratio: detail.daily_participation_ratio ?? 0.1,
+    intraday_granularity: detail.intraday_granularity || '5m',
+    participation_max_days: detail.participation_max_days ?? 3,
+    participation_min_slice_amount: detail.participation_min_slice_amount ?? 20000,
     position_sizing: detail.position_sizing || 'dynamic',
     daily_loss_basis: detail.daily_loss_basis || 'equity',
     cash_enhance_enabled: detail.cash_enhance_enabled,
@@ -1101,6 +1132,7 @@ function optionsOf(src: string | undefined, pid?: number) {
   if (src === 'equityCapModes') return EQUITY_CAP_MODES.map(s => ({ value: s.value, label: s.label }))
   if (src === 'liquidityCalibers') return LIQUIDITY_CALIBERS.map(s => ({ value: s.value, label: s.label }))
   if (src === 'slippageCalibers') return SLIPPAGE_CALIBERS.map(s => ({ value: s.value, label: s.label }))
+  if (src === 'intradayGranularities') return INTRADAY_GRANULARITIES.map(s => ({ value: s.value, label: s.label }))
   if (src === 'industryGateModes') return INDUSTRY_GATE_MODES.map(s => ({ value: s.value, label: s.label }))
   if (src === 'openRankModes') return [
     { value: 'code_order', label: '到达顺序（池内代码升序，确定性）' },
