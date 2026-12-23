@@ -173,6 +173,8 @@ main\.venv\Scripts\python.exe -c "import sqlite3,sys; c=sqlite3.connect(sys.argv
 
 备份必须能读出 `alembic_version`；读不出说明选错了库（根目录 `data/dev.db` 可能是 0 字节残留）。
 
+> 旧库归档：仓库根 `data/dev.db`（12-03 迁移演练旧库，952,377,344 字节，含 11-30~12-03 的 4 条旧回测与唯一一批 tdx 实盘痕迹）已于 2026-12-23 删除；内容等同的唯一副本在 `D:\tq_migration_rehearsal\drill-20261203\dev.db`。
+
 ### 4.2 回滚路径
 
 | 范围 | 命令（在 `main/` 下） | 说明 |
