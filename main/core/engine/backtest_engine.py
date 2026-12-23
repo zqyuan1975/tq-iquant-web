@@ -2913,16 +2913,38 @@ class BacktestEngine:
                         o._eqw_price = d.price
                     if d.accepted:
                         o._eqw_stage = 1
+                        o._eqw_stage1_reason = None
                         o._eqw_target_amount = d.target_amount
                         o.quantity = d.qty
                         cash_left -= d.price * Decimal(d.qty)
                         stage1.append(o)
                     else:
                         o._eqw_stage = 3
+                        # 记录阶段一被跳过的原因：补放成交后据此判断「是否为
+                        # 卖出回款释放出来的资金」
+                        o._eqw_stage1_reason = d.reason
                         o._eqw_target_amount = d.target
                         delayed.append(o)
                         self._eqw_rec_skip(recorder, portfolio, ctx, o, d, t)
                 self._eqw_rec_batch(recorder, portfolio, ctx, plan, t)
+                # 单仓上限是否为本批的约束（cap < 可用/N）：用于「10% 上限生效次数」
+                cap_amount = Decimal(str(ctx.single_position_cap_pct)) * e_eff
+                per_share = plan.avail / Decimal(plan.n) if plan.n else Decimal("0")
+                if plan.n and cap_amount < per_share:
+                    recorder.record(
+                        gate="equal_weight_cap_binding", layer="execution",
+                        action="cap", portfolio_id=portfolio.portfolio_id,
+                        strategy_id=ctx.strategy_id, bar_time=t,
+                        param_name="single_position_cap_pct",
+                        param_value=float(cap_amount),
+                        actual_value=float(per_share),
+                        requested_qty=plan.n,
+                        final_qty=len(plan.accepted),
+                        message=("单仓上限生效：cap %s < 可用/N %s（N=%d），"
+                                 "本批成交 %d 笔"
+                                 % (fmt_money(cap_amount), fmt_money(per_share),
+                                    plan.n, len(plan.accepted))),
+                    )
             # 不可执行（涨跌停/停牌/未到期）交给主循环按原语义延后，不计入 N
             stage1.extend(ineligible)
         for o in eqw_buys:
@@ -3008,10 +3030,15 @@ class BacktestEngine:
                         gate="equal_weight_release", layer="execution",
                         action="release", portfolio_id=portfolio.portfolio_id,
                         strategy_id=o.strategy_id, stock_code=o.stock_code,
-                        bar_time=t, requested_qty=qty,
-                        param_value=float(target), actual_value=float(avail),
+                        bar_time=t, requested_qty=qty, final_qty=qty,
+                        param_name=(getattr(o, "_eqw_stage1_reason", None)
+                                    or "release_full"),
+                        param_value=float(target),
+                        actual_value=float(o._eqw_price * Decimal(qty)),
                         message="阶段3（09:30 开盘档）全尺寸补放：%d 股 @%s，"
-                                "可用 ≥ 目标×1.05" % (qty, o._eqw_price))
+                                "可用 ≥ 目标×1.05（阶段一跳过原因：%s）"
+                                % (qty, o._eqw_price,
+                                   getattr(o, "_eqw_stage1_reason", None) or "无"))
                 else:
                     shrink_queue.append((ctx, o, target))
         for ctx, o, target in shrink_queue:
@@ -3035,10 +3062,15 @@ class BacktestEngine:
                     gate="equal_weight_release", layer="execution",
                     action="shrink", portfolio_id=portfolio.portfolio_id,
                     strategy_id=o.strategy_id, stock_code=o.stock_code,
-                    bar_time=t, requested_qty=qty,
-                    param_value=float(target), actual_value=float(avail),
-                    message="阶段4（尾段 80% 缩量）补放：%d 股 @%s（目标 %s）"
-                            % (qty, o._eqw_price, fmt_money(target)))
+                    bar_time=t, requested_qty=qty, final_qty=qty,
+                    param_name=(getattr(o, "_eqw_stage1_reason", None)
+                                or "release_shrink"),
+                    param_value=float(target),
+                    actual_value=float(o._eqw_price * Decimal(qty)),
+                    message="阶段4（尾段 80%% 缩量）补放：%d 股 @%s（目标 %s；"
+                            "阶段一跳过原因：%s）"
+                            % (qty, o._eqw_price, fmt_money(target),
+                               getattr(o, "_eqw_stage1_reason", None) or "无"))
             else:
                 o._eqw_plan_qty = 0
                 o._eqw_deadline_day = t.date()
