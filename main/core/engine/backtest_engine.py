@@ -57,6 +57,7 @@ from .market_rules import (  # noqa: F401
     session_allows_bar,
     trading_days_between,
 )
+from .participation import ParticipationBook, ParticipationConfig
 from .price_limit import check_bar_consistent_with_prev_close
 from .capital_contracts import (
     CAPITAL_POOL_VERSION,
@@ -673,6 +674,11 @@ class BacktestEngine:
         _stoch_bps_raw = run_options.get("stochastic_slippage_bps", 0) or 0
         _stoch_bps = Decimal(str(_stoch_bps_raw)) if _stoch_bps_raw else Decimal("0")
         _stoch_seed = int(run_options.get("stochastic_seed", 20261209) or 20261209)
+        # 每日参与率 + 跨日累积（2026-12-23，默认关）：关闭时 book=None，
+        # 整条链路与改动前逐位一致（不建索引、不读盘、不新增事件）。
+        _participation_cfg = ParticipationConfig.from_portfolio(
+            portfolio, minute_root=run_options.get("minute_root"))
+        _participation_on = bool(_participation_cfg.enabled)
         klines = klines or {}
         signal_cache = signal_cache if signal_cache is not None else {}
 
@@ -727,9 +733,12 @@ class BacktestEngine:
             return _days[_i] if _i < len(_days) else None
         # #2 成交量闸门分母（可选新口径）：成交日之前 5 个交易日日均量
         # （与实盘同口径，无前视）。默认口径不预计算，保持旧行为与耗时。
+        # 参与率模型的「当日累计上限」必须用同一份前 5 日均量（当日量是未来信息），
+        # 故开启时即便两个 caliber 都是默认值也要预计算。
         volume_ref_by_day = (
             build_volume_ref_by_day(klines)
-            if ("prev5d_avg" in (_liquidity_caliber, _slippage_caliber))
+            if ("prev5d_avg" in (_liquidity_caliber, _slippage_caliber)
+                or _participation_on)
             else {})
         pending_orders: List[OrderEvent] = list(initial_pending_orders or [])
         # 续跑带入的在途单：checkpoint 序列化了 pending_since 时沿用（跨段累计
@@ -762,6 +771,51 @@ class BacktestEngine:
         # 层 1 容量模型（sqrt）：参与率 + 5 日累计 + 同日同票跨策略聚合。
         # 单组合路径一个实例；多组合路径共享同一实例以聚合各策略订单。
         capacity = self._build_capacity_budget(portfolio, klines)
+        # 每日参与率 + 跨日累积（默认关）：book 只在开启时创建，volume_ref_by_day
+        # 提供「严格前 5 日」的当日累计上限分母（无前视）。
+        participation = (
+            ParticipationBook(
+                _participation_cfg, recorder, volume_ref_by_day,
+                cost_params=portfolio.cost_params)
+            if _participation_on else None)
+        if participation is not None:
+            if not _participation_cfg.minute_root:
+                recorder.record(
+                    gate="participation_no_minute_root", layer="execution",
+                    action="defer",
+                    portfolio_id=getattr(portfolio, "portfolio_id", None) or 0,
+                    bar_time=times[0][0] if times else None,
+                    message="参与率模型已开启但未配置分钟根目录：全部成交退化为"
+                            "「按当日开盘价单笔成交 + 前5日均量当日上限」，"
+                            "见 participation_daily_fallback 事件",
+                )
+            recorder.record(
+                gate="participation_model_enabled", layer="execution",
+                action="trigger",
+                portfolio_id=getattr(portfolio, "portfolio_id", None) or 0,
+                bar_time=times[0][0] if times else None,
+                param_name="daily_participation_ratio",
+                param_value=float(_participation_cfg.ratio),
+                message=("每日参与率成交模型：单 bar 上限 = %s × 该 bar 量；当日累计"
+                         "上限 = %s × 前 5 个交易日日均量；粒度 %s；残量最多顺延 %d "
+                         "个交易日；单笔切片最小 %s 元"
+                         % (_participation_cfg.ratio, _participation_cfg.ratio,
+                            _participation_cfg.granularity,
+                            _participation_cfg.max_days,
+                            _participation_cfg.min_slice_amount)),
+            )
+            if capacity is not None or getattr(portfolio, "volume_limit_enabled", False):
+                recorder.record(
+                    gate="volume_limit_ignored_by_participation", layer="execution",
+                    action="ignore",
+                    portfolio_id=getattr(portfolio, "portfolio_id", None) or 0,
+                    bar_time=times[0][0] if times else None,
+                    param_name="daily_participation_enabled",
+                    message=("参与率模型已接管 BUY 缩量：capacity_model/成交量闸"
+                             "（volume_limit_ratio=%s）对 BUY 不再生效，避免同一笔单"
+                             "被两套比例重复缩量；SELL 仍走原链路"
+                             % getattr(portfolio, "volume_limit_ratio", None)),
+                )
         # 2026-12-23（死链修复）：capacity_model=sqrt 与成交量闸互斥时不再静默。
         # 成交步是 `if capacity is not None: … elif portfolio.volume_limit_enabled:`，
         # 启用 sqrt 后 volume_limit_ratio 完全不参与撮合。这里只留一条决策事件 +
@@ -1166,6 +1220,31 @@ class BacktestEngine:
                         elif _stage is None:
                             deferred.append(order)
                             continue
+                    # 每日参与率 + 跨日累积（2026-12-23，默认关）：BUY 按分钟切片
+                    # 成交、残量顺延到后续交易日；开启时该单**跳过** capacity /
+                    # volume_limit 两套缩量闸（参与率已接管成交比例，重复缩量会把
+                    # 同一笔单按两个比例各削一次，口径叠加无意义）。SELL 不受影响。
+                    if participation is not None and order.trade_type == TradeType.BUY:
+                        _p_ctx = portfolio.find_strategy(order.strategy_id)
+                        if _p_ctx is None:
+                            continue
+                        if not order.participation_origin_qty:
+                            order.participation_origin_qty = int(order.quantity)
+                        if order.participation_first_day is None:
+                            order.participation_first_day = t.date()
+                        _p_out = self._fill_participation_day(
+                            participation=participation, order=order,
+                            portfolio=portfolio, engine=engine,
+                            dispatcher=dispatcher, price_index=price_index,
+                            t=t, period=period, trades=trades,
+                            exposure=self._exposure_kwargs(
+                                portfolio, _p_ctx, order),
+                        )
+                        if _p_out.remaining > 0 and _p_out.status != "expired":
+                            order.quantity = int(_p_out.remaining)
+                            order.participation_days_used = int(_p_out.days_used)
+                            deferred.append(order)
+                        continue
                     # #2 成交量/流动性约束（可选，默认关）：单 bar 成交量 × ratio 为
                     # 成交股数上限（TQ Volume 单位=股，直接使用，向下取整手）。
                     # 订单量 ≤ 上限 → 照常；> 上限且上限 ≥ 一手 → 缩量成交（每次记）；
@@ -1376,9 +1455,20 @@ class BacktestEngine:
                         )
                         ctx.positions[order.stock_code] = pos
                     _cash_before_exec = portfolio.account.cash
+                    # 参与率残量占用现金预留（默认关：reserved=0 → 不传该参数，
+                    # 旧路径逐位不变）。其他信号的 BUY 只能用「现金 − 预留」。
+                    _p_cash_kwargs = {}
+                    if participation is not None:
+                        _reserved = participation.reserved_cash(
+                            exclude=participation.reservation_key(order))
+                        if _reserved > 0:
+                            _cap = portfolio.account.cash - _reserved
+                            _p_cash_kwargs["available_cash_cap"] = (
+                                _cap if _cap > 0 else Decimal("0"))
                     trade = engine.execute(
                         order, portfolio.account, pos,
                         **self._exposure_kwargs(portfolio, ctx, order),
+                        **_p_cash_kwargs,
                     )
                     if eqw_on and order.trade_type == TradeType.SELL:
                         # 本 bar 卖出回款（现金净增，已扣佣金/印花/过户费）：
@@ -1515,6 +1605,30 @@ class BacktestEngine:
                 for _o in new_orders:
                     if _o.pending_since is None:
                         _o.pending_since = t.date()
+                # 参与率残量的信号失效作废（默认关）：同一 (策略, 代码) 出现卖出
+                # （含风控止损/止盈/移动止损、清仓）时，未成交的买入残量立即作废，
+                # 绝不在卖出之后继续按旧买入意图买回——否则等于「先卖后买」自造
+                # 交易，且预留现金被长期占住。已成交部分不回滚。
+                if participation is not None and new_orders:
+                    _sell_keys = {
+                        (int(_o.strategy_id), str(_o.stock_code))
+                        for _o in new_orders
+                        if _o.trade_type == TradeType.SELL
+                    }
+                    if _sell_keys:
+                        _kept = []
+                        for _o in deferred:
+                            if (_o.trade_type == TradeType.BUY
+                                    and (int(_o.strategy_id), str(_o.stock_code))
+                                    in _sell_keys
+                                    and (getattr(_o, "participation_days_used", 0)
+                                         or getattr(_o, "participation_origin_qty", 0))):
+                                participation.cancel(
+                                    _o.strategy_id, _o.stock_code, bar_time=t,
+                                    reason="同日出现卖出信号（策略/风控/清仓）")
+                                continue
+                            _kept.append(_o)
+                        deferred = _kept
                 pending_orders = deferred + new_orders
             else:
                 pending_orders = deferred
@@ -1721,6 +1835,10 @@ class BacktestEngine:
             "cash_yield_contribution": cash_yield,
             # 成交闸被容量模型替代的说明（None=未发生）；服务层据此写回测告警
             "capacity_volume_gate_note": _vol_gate_note,
+            # 每日参与率模型统计（None=未启用）：每日参与率分位、平均成交天数、
+            # 过期/作废笔数、退化日清单；服务层写入 validation_json["participation"]
+            "participation": (participation.result()
+                              if participation is not None else None),
         }
 
     def run_multi(
@@ -3561,6 +3679,71 @@ class BacktestEngine:
         """O(1) 查表取 (t, period) 下所有股票的 open 价。"""
         row = price_index.get((t, period), {})
         return {code: data["open"] for code, data in row.items()}
+
+    def _fill_participation_day(self, *, participation, order, portfolio, engine,
+                                dispatcher, price_index, t, period, trades,
+                                exposure):
+        """把一个 BUY 订单按当日分钟切片成交（参与率模型，默认关）。
+
+        成交价/费用/滑点**全部复用** ``SimulatedDispatcher`` + ``ExecutionEngine``：
+        每个切片临时把 dispatcher 的参考价换成该 bar 的成交均价近似、成交量换成
+        该 bar 的量，于是 ``_effective_slippage`` 的参与率 = 本切片股数 ÷ 该 bar 量
+        （真实冲击口径），费用按切片逐笔计（含最低佣金）。切片完立刻还原 dispatcher
+        的参考值，避免污染同 bar 后续订单。
+        """
+        code = order.stock_code
+        row = (price_index.get((t, period), {}) or {}).get(code) or {}
+        day_open = row.get("open")
+        day_volume = row.get("volume")
+        lot = lot_size_for(code, portfolio.bond_lot_enabled)
+        key = participation.reservation_key(order)
+
+        def _fill_fn(qty: int, price: Decimal, bar_volume: int):
+            prev_px = dispatcher.open_prices.get(code)
+            has_vol_map = dispatcher.bar_volumes is not None
+            prev_vol = dispatcher.bar_volumes.get(code) if has_vol_map else None
+            dispatcher.open_prices[code] = price
+            if has_vol_map:
+                dispatcher.bar_volumes[code] = bar_volume
+            ctx = portfolio.find_strategy(order.strategy_id)
+            pos = ctx.positions.get(code) if ctx is not None else None
+            if pos is None and ctx is not None:
+                pos = Position(
+                    code,
+                    same_day_sellable=(
+                        portfolio.bond_t0_enabled
+                        and is_convertible_bond(code)
+                    ),
+                    lot_size=lot,
+                )
+                ctx.positions[code] = pos
+            order.quantity = int(qty)
+            # 残量现金预留不能被本单挪用（exclude 自身），其余已预留额一律扣除
+            _cap = portfolio.account.cash - participation.reserved_cash(exclude=key)
+            if _cap < 0:
+                _cap = Decimal("0")
+            try:
+                trade = engine.execute(
+                    order, portfolio.account, pos,
+                    available_cash_cap=_cap, **exposure)
+            finally:
+                if prev_px is None:
+                    dispatcher.open_prices.pop(code, None)
+                else:
+                    dispatcher.open_prices[code] = prev_px
+                if has_vol_map:
+                    if prev_vol is None:
+                        dispatcher.bar_volumes.pop(code, None)
+                    else:
+                        dispatcher.bar_volumes[code] = prev_vol
+            if trade is not None:
+                trades.append(trade)
+                portfolio.note_trade(trade)
+            return trade
+
+        return participation.fill(
+            order=order, day=t.date(), day_volume=day_volume,
+            day_open=day_open, lot=lot, fill_fn=_fill_fn, bar_time=t)
 
     def _limit_rule_for(self, code: str, t: datetime, stock_names, first_bar_date,
                         run_first_date, truncation_warned):

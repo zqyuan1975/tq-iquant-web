@@ -769,6 +769,7 @@ class ExecutionEngine:
         single_open_budget: Optional[Decimal] = None,
         buy_fee_cfg: Optional[tuple] = None,
         price_type: Optional[str] = None,
+        available_cash_cap: Optional[Decimal] = None,
     ) -> Optional[TradeEvent]:
         """执行订单。
 
@@ -799,6 +800,10 @@ class ExecutionEngine:
         price_type（可选，盘前集合竞价或实盘金额硬顶保护传 "limit"）：按单覆盖
         桥的委托价类型（QMT 桥 prType=11、审批价原样下发）；None = 通道按配置默认。
         仅在有值时透传给 place_order，回测/其它通道（不接受该参数）行为不变。
+
+        available_cash_cap（可选，仅 BUY 生效）：可用现金上限透传 ``cap_quantity``。
+        实盘用于「账户全仓可用资金」钳制虚拟现金；回测用于**参与率模型的残量现金
+        预留**（残量必须显式占住现金，不能被其他信号挪用）。None = 旧行为。
         """
         capped = self.cap_quantity(
             order, account, position,
@@ -806,6 +811,7 @@ class ExecutionEngine:
             strategy_capital_limit=strategy_capital_limit,
             max_order_amount=max_order_amount,
             single_open_budget=single_open_budget,
+            available_cash_cap=available_cash_cap,
         )
         if capped is None:
             return None
