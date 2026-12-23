@@ -15118,6 +15118,8 @@ class LiveEngine:
                 if d.accepted:
                     o.quantity = d.qty
                     o._eqw_target_amount = d.target_amount
+                    self._note_eqw_buy_snapshot(
+                        portfolio, ctx, o, plan.equity_eff)
                     cash -= d.price * Decimal(d.qty)
                     used += d.price * Decimal(d.qty)
                     continue
@@ -15176,8 +15178,46 @@ class LiveEngine:
             return commission + amount * transfer
         return _fee
 
+    def _note_eqw_buy_snapshot(self, portfolio: Portfolio, ctx, order,
+                               equity_eff) -> None:
+        """落「上次买入时的单仓上限快照」，供超仓告警判定来源（不参与下单）。
+
+        上限数量 = floor(cap × 有效净资产 ÷ 买入价 ÷ 手数) × 手数。买入后若持仓
+        数量 ≤ 该值，后续权重继续上升只能来自价格/净资产变动（price_drift）；
+        若当前数量 > 该值，说明买入阶段叠加超限（buy_stacking）。
+        """
+        price = getattr(order, "price", None)
+        if price is None or Decimal(str(price)) <= 0:
+            return
+        snaps = getattr(self, "_eqw_buy_snaps", None)
+        if snaps is None:
+            snaps = {}
+            self._eqw_buy_snaps = snaps
+        lot = int(self._engine._lot(order.stock_code) or 1)
+        cap = Decimal(str(getattr(ctx, "single_position_cap_pct", 0) or 0))
+        e_eff = Decimal(str(equity_eff or 0))
+        limit_qty = 0
+        if cap > 0 and e_eff > 0:
+            limit_qty = int(cap * e_eff / Decimal(str(price)) / lot) * lot
+        snaps[(portfolio.portfolio_id, ctx.strategy_id, order.stock_code)] = {
+            "day": now_shanghai().date(),
+            "price": Decimal(str(price)),
+            "cap": cap,
+            "equity_eff": e_eff,
+            "limit_qty": limit_qty,
+            "lot": lot,
+        }
+
     def _note_eqw_cap_drift(self, portfolio: Portfolio, ctx, equity_eff) -> None:
-        """旧仓漂移只告警（``single_position_over_cap``）：每组合/策略/日一条汇总。"""
+        """旧仓超单仓上限告警（``single_position_over_cap``）：每组合/策略/日一条汇总。
+
+        按来源分类（仅标记，不削仓、不产生卖单）：
+          * ``price_drift``：当前数量 ≤ 上次买入后上限数量 → 权重上升来自价格/
+            净资产变动，只记录、不升级；
+          * ``buy_stacking``：当前数量 > 上次买入后上限数量 → 买入叠加（该拦未
+            拦住），单独可筛。
+        判定依据（上次买入日/价/有效净资产/cap/上限数量/手数）写进告警内容。
+        """
         day = now_shanghai().date()
         key = (portfolio.portfolio_id, ctx.strategy_id, day)
         alerted = getattr(self, "_eqw_cap_alerted", None)
@@ -15196,19 +15236,51 @@ class LiveEngine:
         if not hits:
             return
         alerted.add(key)
+        cap = Decimal(str(ctx.single_position_cap_pct))
+        equity = Decimal(str(equity_eff))
+        snaps = getattr(self, "_eqw_buy_snaps", None) or {}
         for code, value, ratio in hits:
+            pos = ctx.positions.get(code)
+            qty = int(getattr(pos, "quantity", 0) or 0)
+            snap = snaps.get((portfolio.portfolio_id, ctx.strategy_id, code))
+            limit_qty = int(snap["limit_qty"]) if snap else None
+            if limit_qty is not None and qty > limit_qty:
+                source = "buy_stacking"
+            else:
+                source = "price_drift"
+            excess_amt = Decimal(str(value)) - cap * equity
+            if snap:
+                evidence = (
+                    "上次买入 %s：价 %s、有效净资产 %s、cap %.2f%%、手数 %d → "
+                    "上限数量 %d 股；当前数量 %d 股"
+                    % (snap["day"], snap["price"], fmt_money(snap["equity_eff"]),
+                       float(snap["cap"]) * 100, snap["lot"], limit_qty, qty))
+            else:
+                evidence = ("无上次买入快照（会话重启或历史仓），无法证明叠加，"
+                            "按漂移记录；当前数量 %d 股" % qty)
+            if source == "buy_stacking":
+                conclusion = ("当前数量超出上限数量 %d 股 → 判为买入叠加（该拦未拦住），"
+                              "请核查同日多批同码/竞价实际价/净值口径"
+                              % (qty - int(limit_qty)))
+                action = "buy_stacking"
+            else:
+                conclusion = ("当前数量未超上限数量 → 判为价格/净资产漂移，"
+                              "只记录不升级、不改仓")
+                action = "price_drift"
             self._recorder.record(
                 gate="single_position_over_cap", layer="live_gate",
-                action="notice", portfolio_id=portfolio.portfolio_id,
+                action=action, portfolio_id=portfolio.portfolio_id,
                 strategy_id=ctx.strategy_id, stock_code=code,
                 bar_time=None,
                 param_name="single_position_cap_pct",
-                param_value=float(ctx.single_position_cap_pct),
-                actual_value=float(ratio),
-                message=("旧仓超单仓上限：%s 市值 %s 占净资产 %.2f%% > 上限 %.2f%%；"
-                         "只告警不改仓（force_trim 默认关闭）"
-                         % (code, fmt_money(value), float(ratio) * 100,
-                            float(ctx.single_position_cap_pct) * 100)),
+                param_value=float(cap), actual_value=float(ratio),
+                requested_qty=qty, final_qty=(limit_qty if limit_qty is not None else 0),
+                message=("超单仓上限：%s 当前权重 %.2f%% > 上限 %.2f%%"
+                         "（超出 %.2f 个百分点 / %s）；判定来源 %s；%s；%s；"
+                         "只告警不改仓（force_trim 未实现）"
+                         % (code, float(ratio) * 100, float(cap) * 100,
+                            (float(ratio) - float(cap)) * 100,
+                            fmt_money(excess_amt), source, evidence, conclusion)),
             )
 
     def _note_eqw_ignored_amount_caps(self, portfolio: Portfolio, ctx) -> None:

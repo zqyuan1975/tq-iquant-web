@@ -1489,6 +1489,95 @@ def test_allocate_batch_buys_equal_weight_off_keeps_legacy_80pct():
     assert [e.gate for e in evs] == ["insufficient_cash"]
 
 
+def _cap_alert_env(qty, price, limit_qty, equity=Decimal("100000"),
+                   cap=Decimal("0.10")):
+    """构造超仓告警环境：单一持仓 + 上次买入快照。"""
+    factory, _ = _db_factory()
+    port, ctx = _portfolio_single()
+    ctx.unlimited_equal_weight_enabled = True
+    ctx.single_position_cap_pct = cap
+    ctx.equal_weight_min_position_amount = Decimal("2000")
+    port._price_snapshot["600000.SH"] = Decimal(price)
+    pos = Position("600000.SH")
+    pos.quantity = qty
+    pos.avg_cost = Decimal("8")
+    ctx.positions["600000.SH"] = pos
+    disp, _ = _make_dispatcher(_Recorder())
+    engine = _make_engine(disp, factory, port)
+    engine._eqw_buy_snaps = {(1, ctx.strategy_id, "600000.SH"): {
+        "day": datetime(2026, 8, 4).date(), "price": Decimal("10"),
+        "cap": cap, "equity_eff": equity, "limit_qty": limit_qty, "lot": 100,
+    }}
+    return engine, port, ctx
+
+
+def test_eqw_cap_alert_price_drift_not_escalated():
+    """数量未超上次买入上限 → 价格漂移：只记录，不升级。"""
+    engine, port, ctx = _cap_alert_env(qty=900, price="12", limit_qty=1000)
+    engine._note_eqw_cap_drift(port, ctx, Decimal("100000"))
+    evs = engine._recorder.drain()
+    assert len(evs) == 1
+    ev = evs[0]
+    assert ev.gate == "single_position_over_cap"
+    assert ev.action == "price_drift"
+    assert ev.requested_qty == 900 and ev.final_qty == 1000
+    assert "判定来源 price_drift" in ev.message
+    assert "上限数量 1000 股" in ev.message and "当前数量 900 股" in ev.message
+    assert "超出" in ev.message and "不改仓" in ev.message
+
+
+def test_eqw_cap_alert_buy_stacking_filterable():
+    """数量超上次买入上限 → 买入叠加，action 与漂移区分、可单独筛。"""
+    engine, port, ctx = _cap_alert_env(qty=1200, price="12", limit_qty=1000)
+    engine._note_eqw_cap_drift(port, ctx, Decimal("100000"))
+    evs = engine._recorder.drain()
+    assert len(evs) == 1
+    assert evs[0].action == "buy_stacking"
+    assert "判定来源 buy_stacking" in evs[0].message
+    assert "超出上限数量 200 股" in evs[0].message
+
+
+def test_eqw_cap_alert_boundary_equal_and_lot_rounding():
+    """边界：数量等于上限判漂移；上限按手向下取整（769→700）。"""
+    # 13 元、10 万净资产、10% cap → 10000/13/100 = 7.69 手 → 700 股
+    engine, port, ctx = _cap_alert_env(qty=100, price="13", limit_qty=0)
+    bt = datetime(2026, 8, 5, 10, 0)
+    order = _buy_order("600000.SH", "13", 100, bt)
+    engine._note_eqw_buy_snapshot(port, ctx, order, Decimal("100000"))
+    snap = engine._eqw_buy_snaps[(1, ctx.strategy_id, "600000.SH")]
+    assert snap["limit_qty"] == 700
+    # 数量恰好等于上限 → 漂移
+    ctx.positions["600000.SH"].quantity = 700
+    port._price_snapshot["600000.SH"] = Decimal("15")  # 700×15=10500 > 10000
+    engine._eqw_cap_alerted = set()
+    engine._note_eqw_cap_drift(port, ctx, Decimal("100000"))
+    evs = engine._recorder.drain()
+    assert len(evs) == 1 and evs[0].action == "price_drift"
+    # 多一手 → 叠加
+    ctx.positions["600000.SH"].quantity = 800
+    engine._eqw_cap_alerted = set()
+    engine._note_eqw_cap_drift(port, ctx, Decimal("100000"))
+    evs = engine._recorder.drain()
+    assert len(evs) == 1 and evs[0].action == "buy_stacking"
+
+
+def test_eqw_cap_alert_switch_off_no_side_effects():
+    """开关关闭：不写买入快照、不发超仓告警（与原行为一致）。"""
+    factory, _ = _db_factory()
+    port, ctx = _portfolio_single()
+    assert ctx.unlimited_equal_weight_enabled is False
+    port.account.cash = Decimal("15000")
+    disp, _ = _make_dispatcher(_Recorder())
+    engine = _make_engine(disp, factory, port)
+    o = _buy_order("600000.SH", "10", 100, datetime(2026, 8, 5, 10, 0))
+
+    engine._allocate_batch_buys(port, [o])
+
+    assert getattr(engine, "_eqw_buy_snaps", None) is None
+    evs = engine._recorder.drain()
+    assert all(e.gate != "single_position_over_cap" for e in evs)
+
+
 def test_exposure_kwargs_ignores_amount_caps_in_equal_weight_mode():
     """等权模式：max_order_amount/权益比例忽略，单仓预算改用等权目标。"""
     factory, _ = _db_factory()
