@@ -48,12 +48,16 @@ def _lc_rec(day: date, minute: int, o, h, l, c, amount, volume) -> bytes:
 
 
 def write_minute_file(root, code: str, rows, ext: str) -> str:
-    """rows: [(date, minute, o, h, l, c, amount, volume)]。"""
-    market = exchange_dir_for_code(code)
+    """rows: [(date, minute, o, h, l, c, amount, volume)]。
+
+    文件名按 6 位数字归一（``000001.SZ`` → ``sz000001.lc5``），与真实 vipdoc 一致。
+    """
+    digits = "".join(ch for ch in str(code) if ch.isdigit())
+    market = exchange_dir_for_code(digits)
     sub = "minline" if ext == "lc1" else "fzline"
     folder = root / market / sub
     folder.mkdir(parents=True, exist_ok=True)
-    path = folder / ("%s%s.%s" % (market, code, ext))
+    path = folder / ("%s%s.%s" % (market, digits, ext))
     path.write_bytes(b"".join(_lc_rec(*r) for r in rows))
     return str(path)
 
@@ -296,6 +300,20 @@ def test_reader_maps_bse_92x_to_bj_dir(tmp_path):
     assert slices and len(slices) == 48
     assert exchange_dir_for_code(code) == "bj"
     assert "bj920270" in str(reader.path_for(reader.root, code, "5m"))
+
+
+def test_reader_accepts_suffixed_code_form(tmp_path):
+    """回测里 stock_code 是 ``000006.SZ`` 形态：文件名必须归一成 6 位数字。
+
+    回归：此前直接把 ``000006.SZ`` 拼进文件名 → ``sz000006.SZ.lc5``（不存在），
+    首次全量回测因此 14671 次全走「退化成交」路径。
+    """
+    write_minute_file(tmp_path, CODE, five_min_rows(D2), "lc5")
+    reader = MinuteSliceReader(str(tmp_path))
+    for code in ("000001.SZ", "000001", "000001.XSHE"):
+        sl = reader.slices_for(code, D2, "5m")
+        assert sl is not None and len(sl) == 48, code
+        assert reader.path_for(reader.root, code, "5m").name == "sz000001.lc5"
 
 
 # --------------------------------------------------------------------------

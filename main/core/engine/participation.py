@@ -161,16 +161,25 @@ class MinuteSliceReader:
     @staticmethod
     def path_for(root: Optional[Path], code: str, granularity: str
                  ) -> Optional[Path]:
+        """``vipdoc/{mkt}/{minline|fzline}/{mkt}{6位}.lc1|lc5``。
+
+        代码一律先归一成 **6 位数字**：回测里的 ``stock_code`` 是 ``000006.SZ``
+        形态，直接拼进文件名会得到 ``sz000006.SZ.lc5``（不存在的文件）——这正是
+        首次全量回测里「14671 次退化成交」的根因，必须在此统一归一。
+        """
         if root is None:
             return None
         sub = _BAR_FILE.get(granularity)
         if sub is None:
             return None
-        market = exchange_dir_for_code(code)
+        digits = "".join(ch for ch in str(code or "") if ch.isdigit())
+        if len(digits) != 6:
+            return None
+        market = exchange_dir_for_code(digits)
         if market is None:
             return None
         folder, ext = sub
-        return root / market / folder / ("%s%s.%s" % (market, code, ext))
+        return root / market / folder / ("%s%s.%s" % (market, digits, ext))
 
     def _mmap(self, key: Tuple[str, str], path: Path, n: int) -> np.memmap:
         mm = self._mm.get(key)
@@ -334,6 +343,9 @@ class ParticipationBook:
             "completed_signals": 0,
         }
         self._daily_rates: List[float] = []
+        #: 退化成交的**交易日集合**（去重）与该退化路径的尝试次数（订单·日）
+        self._fallback_days_set: set = set()
+        self._stats_extra = {"fallback_order_days": 0}
         self._fallback_dates: List[str] = []
         self._price_source: Dict[str, int] = {"vwap": 0, "ohlc4": 0}
         self._fill_days_per_signal: List[int] = []
@@ -464,9 +476,12 @@ class ParticipationBook:
                 self._reserve(key, remaining, last_price or day_open)
                 return FillOutcome("suspended", 0, remaining, days_used, 0)
             self._stats["no_data_days"] += 1
-            if len(self._fallback_dates) < 50:
-                self._fallback_dates.append(day.isoformat())
-            self._stats["fallback_days"] += 1
+            self._stats_extra["fallback_order_days"] += 1
+            _iso = day.isoformat()
+            if _iso not in self._fallback_days_set:
+                self._fallback_days_set.add(_iso)
+                if len(self._fallback_dates) < 50:
+                    self._fallback_dates.append(_iso)
             self.recorder.record(
                 gate="participation_daily_fallback", layer="execution",
                 action="fallback",
@@ -621,6 +636,8 @@ class ParticipationBook:
         rates = sorted(self._daily_rates)
         days = sorted(float(x) for x in self._fill_days_per_signal)
         out = dict(self._stats)
+        out["fallback_days"] = len(self._fallback_days_set)
+        out.update(self._stats_extra)
         out.update({
             "model_version": PARTICIPATION_MODEL_VERSION,
             "enabled": True,

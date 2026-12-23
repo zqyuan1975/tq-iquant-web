@@ -7845,9 +7845,11 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
             if _fb_days:
                 _fb_list = "、".join((_p_run.get("fallback_days_list") or [])[:10])
                 warnings.append(
-                    "参与率模型：%d 个交易日无 %s 分钟数据，成交退化为「按当日开盘价"
-                    "单笔成交」（当日累计上限仍按前 5 日均量）：%s%s"
-                    % (_fb_days, _p_run.get("intraday_granularity"), _fb_list,
+                    "参与率模型：%d 个交易日无 %s 分钟数据（涉及 %s 个订单·日），"
+                    "成交退化为「按当日开盘价单笔成交」（当日累计上限仍按前 5 日"
+                    "均量）：%s%s"
+                    % (_fb_days, _p_run.get("intraday_granularity"),
+                       _p_run.get("fallback_order_days"), _fb_list,
                        " 等" if _fb_days > 10 else ""))
             if _p_run.get("expired_signals"):
                 warnings.append(
