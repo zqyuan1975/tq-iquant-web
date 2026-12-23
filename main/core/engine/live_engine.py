@@ -1048,6 +1048,8 @@ class LiveEngine:
         # 放行闸缓存：(strategy_id, code, trade_date) → allow/drop/block
         self._daily_risk_gate_cache: Dict[tuple, str] = {}
         self._daily_risk_gate_alerted: Set[tuple] = set()
+        # 日线风控「有预判无终审」体检的已告警交易日（问题 K，每交易日一条）。
+        self._daily_risk_final_missing_alerted: Set[tuple] = set()
         # 信号判定维度（规范 2026-11-23）：period_close（默认）/ dynamic（1w/1mon，
         # 仅预警）。pre_close_1450 只由会话级 advance_close_enabled 显式开启。
         self._period_signal_mode_cfg = ps.period_signal_mode()
@@ -2135,6 +2137,9 @@ class LiveEngine:
                     datetime.combine(today, datetime.min.time()), periods=periods
                 )
         self._preheat()
+        # 日线风控终审缺失体检（问题 K，2026-12-23）：上一交易日只有 15:05 预判、
+        # 没有 16:00 终审 → 显式告警（不改「无 final 不执行卖出」的安全语义）。
+        self._warn_missing_daily_risk_final_prev_day()
 
     def _dispatcher_close_safe(self) -> None:
         """TQ 1.3.1：释放 dispatcher 资源（best-effort，可安全重复调用）。
@@ -10534,6 +10539,97 @@ class LiveEngine:
         except Exception:  # noqa: BLE001
             logger.debug("notify unadjudicated failed", exc_info=True)
 
+    def _warn_missing_daily_risk_final_prev_day(self) -> None:
+        """启动体检：上一交易日的日线风控终审是否缺失（best-effort，不阻断启动）。"""
+        factory = self._db_session_factory
+        if factory is None:
+            return
+        try:
+            prev = self._prev_trading_day(now_shanghai().date())
+        except Exception:  # noqa: BLE001
+            logger.debug("daily risk final startup check skipped", exc_info=True)
+            return
+        if prev is None:
+            return
+        db = factory()
+        try:
+            self._warn_missing_daily_risk_final(db, prev)
+        except Exception:  # noqa: BLE001 — 体检失败不影响启动
+            db.rollback()
+            logger.debug("daily risk final startup check failed", exc_info=True)
+        finally:
+            db.close()
+
+    def _warn_missing_daily_risk_final(self, db: Session, trade_date: date) -> int:
+        """「只有 preliminary、没有 final」的显式告警（问题 K，2026-12-23）。
+
+        2026-12-15 库里只有 15:05 预判、无 16:00 终审：终审轮没跑成（引擎 16:00
+        前退出 / 日线数据没到位），当天不卖 → 回款链断裂，而工作台**完全静默**
+        （只有风控单真的撞到放行闸时才有一条 unadjudicated 事件）。
+
+        这里按 (session, 交易日) 去重后给一次可见告警：WARNING + 决策事件
+        （action=missing_final）+ risk 事件落库 + 外发提示，列出缺终审的代码。
+        **不补写裁定、不放行卖出**——「无 final 不执行卖出」的安全语义完全不改。
+        返回缺失终审的标的数（0 = 无缺失）。
+        """
+        key = (self.session_id, trade_date)
+        if key in self._daily_risk_final_missing_alerted:
+            return 0
+        try:
+            rows = (
+                db.query(LiveDailyRiskJudgement)
+                .filter(
+                    LiveDailyRiskJudgement.live_session_id == self.session_id,
+                    LiveDailyRiskJudgement.trade_date == trade_date,
+                )
+                .all()
+            )
+        except Exception:  # noqa: BLE001
+            db.rollback()
+            return 0
+        pre = {r.stock_code for r in rows if r.phase == "preliminary"}
+        fin = {r.stock_code for r in rows if r.phase == "final"}
+        missing = sorted(pre - fin)
+        if not missing:
+            return 0
+        self._daily_risk_final_missing_alerted.add(key)
+        shown = ", ".join(missing[:8]) + ("…" if len(missing) > 8 else "")
+        msg = (
+            "日线风控终审缺失：%s 有 %d 只（%s）只有 15:05 预判、没有 16:00 终审裁定，"
+            "当日不会执行对应风控卖出（坚持「无 final 不卖出」），卖出回款链可能中断。"
+            "请检查 16:00 前后引擎是否在运行、日线数据是否到位"
+            % (trade_date.isoformat(), len(missing), shown))
+        logger.warning("%s (session %s)", msg, self.session_id)
+        _rec = getattr(self, "_recorder", None)
+        if _rec is not None:
+            _rec.record(
+                gate="daily_risk_final", layer="live_gate", action="missing_final",
+                portfolio_id=rows[0].portfolio_id if rows else None,
+                stock_code=(missing[0] if len(missing) == 1 else None),
+                bar_time=datetime.combine(trade_date, datetime.min.time()),
+                message=msg,
+            )
+        self._emit_risk_safe({
+            "session_id": self.session_id,
+            "engine": self._engine_key,
+            "gate": "daily_risk_final",
+            "rule": "daily_risk_final_missing",
+            "action": "missing_final",
+            "trade_date": trade_date.isoformat(),
+            "stocks": missing[:50],
+            "count": len(missing),
+            "bar_time": datetime.combine(trade_date, datetime.min.time()),
+            "message": msg,
+        }, persist=True)
+        self._alert_message_safe("【实盘】%s" % msg)
+        for portfolio in list(self.portfolios):
+            try:
+                self._drain_decisions(db, portfolio)
+            except Exception:  # noqa: BLE001 — 观测链路失败不影响启动
+                logger.debug("drain decisions failed after final-missing alert",
+                             exc_info=True)
+        return len(missing)
+
     def _daily_risk_release_gate(self, order: OrderEvent) -> str:
         """末日线风控单放行闸：allow / drop / block。
 
@@ -10598,13 +10694,31 @@ class LiveEngine:
             verdict = "block"
             if key not in self._daily_risk_gate_alerted:
                 self._daily_risk_gate_alerted.add(key)
+                msg = "终审缺失（未裁定）：%s 的风控单不放行" % signal_date
                 self._recorder.record(
                     gate="daily_risk_final", layer="live_gate", action="unadjudicated",
                     portfolio_id=order.portfolio_id, strategy_id=order.strategy_id,
                     stock_code=order.stock_code, bar_time=order.bar_time,
-                    message="终审缺失（未裁定）：%s 的风控单不放行" % signal_date,
+                    message=msg,
                 )
                 self._notify_unadjudicated(order.stock_code, signal_date)
+                # 问题 K（2026-12-23）：不只留 decision 事件与 notify，risk 流也要
+                # 可见（过去只在工作台事件日志里一闪而过，容易被当成静默）。
+                self._emit_risk_safe({
+                    "session_id": self.session_id,
+                    "engine": self._engine_key,
+                    "gate": "daily_risk_final",
+                    "rule": "daily_risk_final_missing",
+                    "action": "unadjudicated",
+                    "portfolio_id": order.portfolio_id,
+                    "strategy_id": order.strategy_id,
+                    "stock_code": order.stock_code,
+                    "trade_date": str(signal_date),
+                    "bar_time": order.bar_time,
+                    "message": ("%s（%s：%s）：当日只有 15:05 预判、无 16:00 终审，"
+                                "按既有安全语义不执行卖出"
+                                % (msg, order.stock_code, signal_date)),
+                }, persist=True)
         elif row is None:
             verdict = "allow"      # 当日未跑两段式（存量 deferred 单）：保持旧行为
         else:
