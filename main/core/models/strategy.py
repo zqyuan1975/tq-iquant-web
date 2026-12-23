@@ -64,6 +64,23 @@ class Strategy(Base):
     # 动态净值，受 equity_cap 封顶），与 max_order_amount 取小；用于「随净值等比的
     # 单笔上限」（2026-12-05，此前仅 capital_quota 内部有该口径，表/接口/UI 均未接）
     max_order_pct_equity = Column(Float, nullable=True)
+    # 不设持仓上限 + 动态等权（2026-12-23，默认关）：开启后跳过 max_positions /
+    # trend_max_positions / 组合级 max_holdings 三道人名额闸，改为在**执行批次**里
+    # 按「可用现金 ÷ 本批可执行 OPEN 数」动态等权定量。关闭时逐位等同改动前。
+    unlimited_equal_weight_enabled = Column(
+        Boolean, default=False, server_default=text("0"), nullable=False)
+    # 单仓上限（占组合/策略资金比例，默认 10%）：只约束新买入；旧仓漂移只告警
+    single_position_cap_pct = Column(
+        Float, default=0.10, server_default="0.1", nullable=False)
+    # 超单仓上限处置：alert=只告警（默认）/ force_trim=回测成交后强制削回上限
+    single_position_cap_enforcement = Column(
+        String(16), default="alert", server_default="alert", nullable=False)
+    # 等权单笔最小金额（元，默认 2000）：target 低于该值或不足一手 → 跳过并留痕
+    equal_weight_min_position_amount = Column(
+        Float, default=2000.0, server_default="2000.0", nullable=False)
+    # 等权批次口径版本（审计用，冻结进 params_snapshot）
+    equal_weight_batch_version = Column(
+        String(32), default="eqw_v1", server_default="eqw_v1", nullable=False)
     # 撤单后有限追价重下：超时撤单成功且未超次数 → 剩余量按 tick 追价重下
     requote_enabled = Column(Boolean, default=False, server_default=text("0"), nullable=False)
     requote_max_attempts = Column(Integer, default=2, server_default="2", nullable=False)

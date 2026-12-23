@@ -102,6 +102,13 @@ class StrategyItem(BaseModel):
     # 单笔权益比例上限（0~1，None=不限）：单笔 ≤ 比例 × 策略资金（capital_ratio ×
     # 动态净值，受 equity_cap 封顶），与 max_order_amount 取小 → 「随净值等比」档
     max_order_pct_equity: float | None = None
+    # 不设持仓上限 + 动态等权（默认关）：开启后跳过 max_positions /
+    # trend_max_positions / 组合 max_holdings 三闸，按执行批次可用现金等权定量
+    unlimited_equal_weight_enabled: bool = False
+    single_position_cap_pct: float = 0.10
+    single_position_cap_enforcement: str = "alert"
+    equal_weight_min_position_amount: float = 2000.0
+    equal_weight_batch_version: str = "eqw_v1"
     # 实盘执行配置（批次1，默认关/保守默认）
     requote_enabled: bool = False
     requote_max_attempts: int = 2
@@ -333,6 +340,18 @@ def _validate_strategy_numerics(req, label: str = "") -> str | None:
     _pct = getattr(req, "max_order_pct_equity", None)
     if _pct is not None and not (0 < _pct <= 1):
         return f"{label}单笔权益比例上限须在 (0,1]，收到 {_pct}"
+    # 不设持仓上限 + 动态等权（默认关；仅当开启时校验其专属参数，
+    # 避免关闭态下旧请求因缺省字段被误拦）
+    if getattr(req, "unlimited_equal_weight_enabled", False):
+        _cap = getattr(req, "single_position_cap_pct", None)
+        if _cap is None or not (0 < _cap <= 1):
+            return f"{label}单仓上限比例须在 (0,1]，收到 {_cap}"
+        _enf = getattr(req, "single_position_cap_enforcement", None)
+        if _enf not in ("alert", "force_trim"):
+            return f"{label}单仓上限处置须为 alert/force_trim，收到 {_enf}"
+        _min = getattr(req, "equal_weight_min_position_amount", None)
+        if _min is None or _min <= 0:
+            return f"{label}等权单笔最小金额须大于 0，收到 {_min}"
     _rd = getattr(req, "reversal_disposition", None)
     if _rd is not None and _rd not in VALID_REVERSAL_DISPOSITIONS:
         return (
@@ -355,6 +374,15 @@ def _strategy_config_warnings(
     n = int(req.max_positions)
     sr = float(req.single_open_ratio)
     msgs: list[str] = []
+    # 不设持仓上限 + 动态等权模式：名额/单仓占比都不再参与定量，相关的
+    # n×sr 错配与组合名额截断提示在该模式下不成立，只提示「已被新模式覆盖」。
+    _eqw = bool(getattr(req, "unlimited_equal_weight_enabled", False))
+    if _eqw:
+        msgs.append(
+            f"{label}已开启「不设持仓上限 + 动态等权」：max_positions / "
+            f"trend_max_positions / 组合 max_holdings / max_order_amount 均被新模式覆盖，"
+            f"单仓占比不参与等权定量（保留原值）")
+        return msgs
     if sr <= 0:
         msgs.append(f"{label}单仓占比为 0%，该策略将永不开仓且无任何运行时告警")
     else:
@@ -778,6 +806,13 @@ class StrategyCreate(BaseModel):
     # 单笔权益比例上限（0~1，None=不限）：单笔 ≤ 比例 × 策略资金（capital_ratio ×
     # 动态净值，受 equity_cap 封顶），与 max_order_amount 取小 → 「随净值等比」档
     max_order_pct_equity: float | None = None
+    # 不设持仓上限 + 动态等权（默认关）：开启后跳过 max_positions /
+    # trend_max_positions / 组合 max_holdings 三闸，按执行批次可用现金等权定量
+    unlimited_equal_weight_enabled: bool = False
+    single_position_cap_pct: float = 0.10
+    single_position_cap_enforcement: str = "alert"
+    equal_weight_min_position_amount: float = 2000.0
+    equal_weight_batch_version: str = "eqw_v1"
     # 实盘执行配置（批次1，默认关/保守默认）
     requote_enabled: bool = False
     requote_max_attempts: int = 2

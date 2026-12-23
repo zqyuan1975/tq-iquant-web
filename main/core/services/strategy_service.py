@@ -66,6 +66,20 @@ def serialize_strategy(s: Strategy) -> dict:
         "max_order_amount": s.max_order_amount,
         # 单笔权益比例上限（0~1，None=不限）：与上者取小，随净值等比
         "max_order_pct_equity": getattr(s, "max_order_pct_equity", None),
+        # 不设持仓上限 + 动态等权（默认关）
+        "unlimited_equal_weight_enabled": bool(
+            getattr(s, "unlimited_equal_weight_enabled", False)),
+        "single_position_cap_pct": (
+            getattr(s, "single_position_cap_pct", None)
+            if getattr(s, "single_position_cap_pct", None) is not None else 0.10),
+        "single_position_cap_enforcement": (
+            getattr(s, "single_position_cap_enforcement", None) or "alert"),
+        "equal_weight_min_position_amount": (
+            getattr(s, "equal_weight_min_position_amount", None)
+            if getattr(s, "equal_weight_min_position_amount", None) is not None
+            else 2000.0),
+        "equal_weight_batch_version": (
+            getattr(s, "equal_weight_batch_version", None) or "eqw_v1"),
         # 实盘执行配置（批次1，默认关/保守默认；NULL 兜底默认值）
         "requote_enabled": bool(s.requote_enabled) if s.requote_enabled is not None else False,
         "requote_max_attempts": s.requote_max_attempts if s.requote_max_attempts is not None else 2,
@@ -366,6 +380,15 @@ def _create_strategies_two_step(db: Session, pid: int, strategies: list) -> None
             exposure_cap_enabled=getattr(s, "exposure_cap_enabled", False),
             max_order_amount=getattr(s, "max_order_amount", None),
             max_order_pct_equity=getattr(s, "max_order_pct_equity", None),
+            unlimited_equal_weight_enabled=bool(
+                getattr(s, "unlimited_equal_weight_enabled", False)),
+            single_position_cap_pct=getattr(s, "single_position_cap_pct", 0.10),
+            single_position_cap_enforcement=(
+                getattr(s, "single_position_cap_enforcement", None) or "alert"),
+            equal_weight_min_position_amount=getattr(
+                s, "equal_weight_min_position_amount", 2000.0),
+            equal_weight_batch_version=(
+                getattr(s, "equal_weight_batch_version", None) or "eqw_v1"),
             requote_enabled=getattr(s, "requote_enabled", False),
             requote_max_attempts=getattr(s, "requote_max_attempts", 2),
             requote_price_mode=getattr(s, "requote_price_mode", None) or "tick",
@@ -591,6 +614,13 @@ def _apply_strategy_fields(s: Strategy, req, is_update: bool = False) -> None:
     s.max_order_amount = getattr(req, "max_order_amount", None)
     # 单笔权益比例上限（None=不限；缺省字段回落 None，保持旧请求行为不变）
     s.max_order_pct_equity = getattr(req, "max_order_pct_equity", None)
+    # 不设持仓上限 + 动态等权（默认关）：update 仅在显式携带时改，避免把用户
+    # 已配置的等权参数用模型默认值静默重置（与 rotation 等可选参数同口径）。
+    _apply_opt("unlimited_equal_weight_enabled", False)
+    _apply_opt("single_position_cap_pct", 0.10)
+    _apply_opt("single_position_cap_enforcement", "alert")
+    _apply_opt("equal_weight_min_position_amount", 2000.0)
+    _apply_opt("equal_weight_batch_version", "eqw_v1")
     # 实盘执行配置（批次1；缺省字段回落默认，保持旧请求行为不变）
     s.requote_enabled = getattr(req, "requote_enabled", False)
     s.requote_max_attempts = getattr(req, "requote_max_attempts", 2)

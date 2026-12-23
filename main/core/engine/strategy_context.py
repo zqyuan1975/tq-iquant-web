@@ -48,6 +48,14 @@ class StrategyContext:
         # （capital_ratio × 动态净值，受 equity_cap 封顶），与 max_order_amount
         # 取小；用于「随净值等比伸缩」的单笔上限（2026-12-05）
         max_order_pct_equity: Optional[Decimal] = None,
+        # 不设持仓上限 + 动态等权（2026-12-23，默认关）：开启后跳过风格三道人名额
+        # 闸（max_positions / trend_max_positions / 组合 max_holdings），改为在执行
+        # 批次里按「可用现金 ÷ 本批可执行 OPEN 数」动态等权定量
+        unlimited_equal_weight_enabled: bool = False,
+        single_position_cap_pct: Decimal = Decimal("0.10"),
+        single_position_cap_enforcement: str = "alert",
+        equal_weight_min_position_amount: Decimal = Decimal("2000"),
+        equal_weight_batch_version: str = "eqw_v1",
         # 资金池策略额度（0021 B2，默认 None=未接入）：本窗口可持有的策略总市值
         # 上限（0019 §1.2 Entitlement_j）。None 时不改变任何现有行为；由资金池
         # 侧显式注入后才生效，不写回 capital_ratio。
@@ -118,6 +126,13 @@ class StrategyContext:
         self.max_order_amount = max_order_amount
         # 单笔权益比例上限（None=不限）：与 max_order_amount 取小的「等比」档
         self.max_order_pct_equity = max_order_pct_equity
+        # 不设持仓上限 + 动态等权（默认关；关闭时所有闸门/定量与改动前逐位一致）
+        self.unlimited_equal_weight_enabled = bool(unlimited_equal_weight_enabled)
+        self.single_position_cap_pct = single_position_cap_pct
+        self.single_position_cap_enforcement = (
+            single_position_cap_enforcement or "alert")
+        self.equal_weight_min_position_amount = equal_weight_min_position_amount
+        self.equal_weight_batch_version = equal_weight_batch_version or "eqw_v1"
         # 资金池策略额度（None=未接入，默认路径不加任何约束）
         self.capital_budget = capital_budget
         # 实盘执行配置（批次1）：撤单追价重下 / TDX 大额拆单（批次2接线）/ 风控时点

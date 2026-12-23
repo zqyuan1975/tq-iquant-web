@@ -198,6 +198,21 @@ def assemble_portfolio(
                 if getattr(strat, "max_order_pct_equity", None) is not None
                 else None
             ),
+            # 不设持仓上限 + 动态等权（默认关，关闭时行为逐位不变）
+            unlimited_equal_weight_enabled=bool(
+                getattr(strat, "unlimited_equal_weight_enabled", False)),
+            single_position_cap_pct=Decimal(str(
+                getattr(strat, "single_position_cap_pct", None)
+                if getattr(strat, "single_position_cap_pct", None) is not None
+                else "0.10")),
+            single_position_cap_enforcement=(
+                getattr(strat, "single_position_cap_enforcement", None) or "alert"),
+            equal_weight_min_position_amount=Decimal(str(
+                getattr(strat, "equal_weight_min_position_amount", None)
+                if getattr(strat, "equal_weight_min_position_amount", None)
+                is not None else "2000")),
+            equal_weight_batch_version=(
+                getattr(strat, "equal_weight_batch_version", None) or "eqw_v1"),
             # 实盘执行配置（批次1，默认关/保守默认；关闭时行为与原逻辑一致）
             requote_enabled=bool(getattr(strat, "requote_enabled", False)),
             requote_max_attempts=getattr(strat, "requote_max_attempts", None) or 2,

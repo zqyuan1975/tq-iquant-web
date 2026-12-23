@@ -1264,6 +1264,11 @@ STRATEGY_SNAPSHOT_FIELDS = (
     "stop_loss_ratio", "take_profit_ratio", "trailing_stop_ratio",
     "add_position_threshold", "max_add_count", "add_position_ratio",
     "reduce_position_ratio",
+    # 不设持仓上限 + 动态等权（默认关）：开关/上限/最小金额/批次版本均改变
+    # 开仓定量与名额 → 全部进快照与增量指纹
+    "unlimited_equal_weight_enabled", "single_position_cap_pct",
+    "single_position_cap_enforcement", "equal_weight_min_position_amount",
+    "equal_weight_batch_version",
     "rotation_enabled", "rotation_momentum_bars", "rotation_hysteresis",
     "regime_filter_enabled", "trend_trailing_stop_ratio", "trend_max_positions",
     # E3 策略级门控覆盖（默认 inherit=跟随组合）：改变开仓拦截 → 进指纹
