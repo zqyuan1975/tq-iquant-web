@@ -694,3 +694,92 @@ def test_defaults_consistent_across_layers():
     assert S.PARTICIPATION_DEFAULT_MAX_DAYS == 2
     assert port.participation_max_days == 2
     assert int(str(PS.__table__.c.participation_max_days.server_default.arg)) == 2
+
+
+# --------------------------------------------------------------------------
+# 9. 成本口径审计：多切片 / 跨日成交下的 avg_cost
+# --------------------------------------------------------------------------
+
+def _bar(day, open_, close, volume):
+    """一根日线 OHLC（high/low 取 open/close 包络，避免越板诊断噪声）。"""
+    return (datetime(day.year, day.month, day.day), open_,
+            max(open_, close), min(open_, close), close, volume)
+
+
+def _klines_multi(rows_by_code):
+    out = {}
+    for code, rows in rows_by_code.items():
+        out[code] = {"1d": pl.DataFrame({
+            "datetime": [r[0] for r in rows],
+            "Open": [r[1] for r in rows],
+            "High": [r[2] for r in rows],
+            "Low": [r[3] for r in rows],
+            "Close": [r[4] for r in rows],
+            "Volume": [r[5] for r in rows],
+        })}
+    return out
+
+
+def test_cost_is_share_weighted_across_three_days_five_slices(tmp_path):
+    """一个信号 3 天 5 片成交：avg_cost == (Σ成交额 + Σ买入费用) / Σ股数。
+
+    审计结论（2026-12-24）：成本路径为
+    ``ParticipationBook.fill → fill_fn → ExecutionEngine.execute →
+    Position.apply_trade → Position.buy``（position.py: avg_cost = 累计成本/累计股数），
+    切片共用同一个 ``ctx.positions[code]``，既不是「每片当新仓」，也不是「最后一片
+    覆盖成本」。本用例把该结论钉在跨日多切片上：
+
+    夹具：每日 2 根 5m（各 100 股）→ 物理上限 k=1.0 使每片 = 100 股：
+    周二 2 片 @10.0、周三 2 片 @10.5、周四 1 片 @11.0，共 500 股（订单量
+    0.1 × 0.6 × 100000 / 10.2 = 500 股）。
+    """
+    mon, tue, wed, thu = D1, D2, D3, D4
+    rows_by_code = {
+        CODE: [
+            _bar(mon, Decimal("10.2"), Decimal("10.2"), 20000),
+            _bar(tue, Decimal("10.2"), Decimal("10.1"), 20000),
+            _bar(wed, Decimal("10.1"), Decimal("10.5"), 20000),
+            _bar(thu, Decimal("10.5"), Decimal("11.0"), 20000),
+        ],
+    }
+    write_minute_file(tmp_path, CODE,
+                      five_min_rows(tue, price=10.0, volume=100, bars=2)
+                      + five_min_rows(wed, price=10.5, volume=100, bars=2)
+                      + five_min_rows(thu, price=11.0, volume=100, bars=2),
+                      "lc5")
+
+    port, ctx = _make_portfolio(
+        daily_participation_enabled=True,
+        daily_participation_ratio=Decimal("0.10"),
+        participation_bar_share=Decimal("0.10"),
+        intraday_granularity="5m",
+        participation_max_days=3,
+        participation_min_slice_amount=Decimal("0"),
+        minute_root=str(tmp_path),
+    )
+    res = BacktestEngine().run(
+        port, klines=_klines_multi(rows_by_code),
+        signal_cache=_signals([mon, tue, wed, thu]),
+        run_options={"minute_root": str(tmp_path)})
+
+    buys = [t for t in res["trades"] if t.trade_type.value == "BUY"]
+    assert len(buys) == 5
+    assert sorted({t.trade_time.date() for t in buys}) == [tue, wed, thu]
+    assert sum(t.quantity for t in buys) == 500
+    assert len({t.price for t in buys}) == 3      # 三档价格：成本必须是加权结果
+
+    gross = sum(t.amount for t in buys)
+    fees = sum(t.commission + t.stamp_duty + t.transfer_fee for t in buys)
+    expected = (gross + fees) / Decimal(sum(t.quantity for t in buys))
+    pos = ctx.positions[CODE]
+    assert pos.quantity == 500
+    # 费用口径沿用现有约定（买入佣金/过户费摊入成本，见 Position.buy）
+    assert abs(pos.avg_cost - expected) < Decimal("0.000001")
+    # 任一片价格都不得单独覆盖成本（不是最后一片，也不是第一片）
+    assert pos.avg_cost != buys[-1].price
+    assert pos.avg_cost != buys[0].price
+    assert min(t.price for t in buys) < pos.avg_cost < max(t.price for t in buys)
+    # 成交时点 = 实际成交日：周二买的当日不可卖（T+1），周三/周四按日累加
+    assert pos.available_shares_on(tue) == 0
+    assert pos.available_shares_on(wed) == 200
+    assert pos.available_shares_on(thu) == 400

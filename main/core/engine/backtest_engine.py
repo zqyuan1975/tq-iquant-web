@@ -1232,6 +1232,12 @@ class BacktestEngine:
                             order.participation_origin_qty = int(order.quantity)
                         if order.participation_first_day is None:
                             order.participation_first_day = t.date()
+                        # 成交时点必须落到**本 bar**（2026-12-24 成本口径审计修复）：
+                        # 该分支此前漏了这行（普通成交路径在下面才有赋值），导致
+                        # trade.trade_time 停在上一个信号 bar → Position 的 T+1 lots
+                        # 桶/buy_time、印花税日、FIFO 建仓日全部错位：跨日切片会把
+                        # 次日买入记成前一日买入（当日即可卖 = T+0 失真）。
+                        order.bar_time = t
                         _p_out = self._fill_participation_day(
                             participation=participation, order=order,
                             portfolio=portfolio, engine=engine,
