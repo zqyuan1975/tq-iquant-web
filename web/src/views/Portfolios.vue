@@ -817,6 +817,32 @@ function applyIndustryRecommendation() {
   industryRecommendationApplied.value = true
 }
 
+// ===== 每日参与率：存量行的 v2 旧参数提示（只提示，不阻断、不改存量数据）=====
+// portfolio_strategies 存量行保留 v2 口径（bar_share=0.1、max_days=3），新默认是
+// 0.004 与 2。表单里 bar_share 是百分比口径（10 / 0.4），max_days 原值。
+const PARTICIPATION_LEGACY_BAR_SHARE_PCT = 10    // 0.1 → 表单 10%
+const PARTICIPATION_LEGACY_MAX_DAYS = 3
+const PARTICIPATION_DEFAULT_BAR_SHARE_PCT = 0.4  // 0.004 → 表单 0.4%
+const PARTICIPATION_DEFAULT_MAX_DAYS = 2
+
+/** 开关已打开且 bar_share/max_days 仍是旧值组合（10% / 3 天）→ 提示沿用旧参数。 */
+function participationLegacyHint(f: Record<string, any>): boolean {
+  if (f.daily_participation_enabled !== true) return false
+  if (f.participation_bar_share === '' || f.participation_bar_share === null
+      || f.participation_bar_share === undefined) return false
+  const share = Number(f.participation_bar_share)
+  const days = Number(f.participation_max_days)
+  if (!Number.isFinite(share) || !Number.isFinite(days)) return false
+  return Math.abs(share - PARTICIPATION_LEGACY_BAR_SHARE_PCT) < 1e-9
+    && days === PARTICIPATION_LEGACY_MAX_DAYS
+}
+
+/** 一键改用新默认（只改表单值，仍需点「确认」才保存）。 */
+function applyParticipationDefaults() {
+  portfolioForm.value.participation_bar_share = PARTICIPATION_DEFAULT_BAR_SHARE_PCT
+  portfolioForm.value.participation_max_days = PARTICIPATION_DEFAULT_MAX_DAYS
+}
+
 function openCreatePortfolio() {
   editingPortfolioId.value = null
   portfolioForm.value = emptyPortfolioForm()
@@ -1313,6 +1339,15 @@ onMounted(loadPortfolios)
                 <span v-if="portfolioFieldErrors[fld.key]" class="field-error" data-test="portfolio-field-error">{{ portfolioFieldErrors[fld.key] }}</span>
               </div>
             </div>
+            <div v-if="g.title.startsWith('每日参与率') && participationLegacyHint(portfolioForm)"
+                 class="participation-legacy-hint" data-test="participation-legacy-hint">
+              <span>
+                当前沿用旧参数（bar_share 10%、顺延 3 天）——存量组合的 v2 口径；新默认是
+                0.4% 与 2 天。不改也能正常保存。
+              </span>
+              <button type="button" class="btn btn-sm" data-action="use-participation-defaults"
+                      @click="applyParticipationDefaults">改用新默认</button>
+            </div>
           </div>
         </div>
 
@@ -1648,6 +1683,14 @@ onMounted(loadPortfolios)
   background: rgba(212, 136, 6, 0.08); border: 1px solid var(--amber, #d48806);
   font-size: 11px; line-height: 1.5; color: var(--ink-soft);
 }
+/* 存量组合沿用 v2 参与率旧参数时的提示：不改参数、仅提示 + 一键改新默认 */
+.participation-legacy-hint {
+  display: flex; align-items: center; gap: 8px; flex-wrap: wrap;
+  margin: 6px 0 4px; padding: 6px 10px; border-radius: 4px;
+  background: rgba(212, 136, 6, 0.08); border: 1px solid var(--amber, #d48806);
+  font-size: 11.5px; line-height: 1.5; color: var(--ink-soft);
+}
+.participation-legacy-hint button { margin-left: auto; }
 /* 小屏：子策略行内容与操作按钮换行，避免按钮被行内长文本挤出可视区 */
 @media (max-width: 1100px) {
   .sub-strategy-row { flex-wrap: wrap; row-gap: 4px; }

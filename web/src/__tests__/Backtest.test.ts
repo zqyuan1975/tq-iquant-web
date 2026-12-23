@@ -4381,3 +4381,164 @@ describe('指增卫星腿 → 相对收益视图跳转', () => {
     w.unmount()
   })
 })
+
+describe('Backtest.vue — 成交模型统计（每日参与率 + 跨日累积）', () => {
+  // 键名对齐 main/core/engine/participation.py ParticipationBook.result()
+  const participationStats = {
+    model_version: 'daily_participation_v3',
+    enabled: true,
+    daily_participation_ratio: 0.1,
+    intraday_granularity: '5m',
+    participation_max_days: 2,
+    participation_min_slice_amount: 20000,
+    participation_bar_share: 0.004,
+    participation_bar_volume_factor: 1.0,
+    signals_total: 40,
+    completed_signals: 32,
+    cancelled_signals: 4,
+    expired_signals: 3,
+    carried_signals: 10,
+    fill_trades: 1234,
+    fill_days: 88,
+    avg_fill_days: 1.75,
+    daily_participation_p50: 0.0205,
+    daily_participation_p90: 0.0612,
+    daily_participation_max: 0.098,
+    daily_participation_samples: 88,
+    sell_signals_total: 36,
+    sell_completed_signals: 30,
+    sell_expired_signals: 2,
+    sell_fill_trades: 987,
+    sell_fill_days: 80,
+    sell_avg_fill_days: 1.5,
+    sell_filled_qty: 123400,
+    sell_blocked_days: 2,
+    sell_daily_participation_p50: 0.031,
+    sell_daily_participation_p90: 0.052,
+    sell_daily_participation_max: 0.0871,
+    sell_daily_participation_samples: 80,
+    fallback_days: 3,
+    fallback_order_days: 7,
+    minute_slice_rejected_days: 2,
+    minute_slice_rejected_bars: 14,
+    minute_slice_rejected_all_days: 1,
+    no_history_days: 2,
+    suspended_days: 5,
+    no_data_days: 3,
+    day_cap_exhausted: 9,
+    sell_day_cap_exhausted: 4,
+    price_source: { vwap: 900, ohlc4: 87 },
+    missing_files: { '5m': 12 },
+    open_reservations: 0,
+    bar_volume_capped_slices: 7,
+    bar_volume_capped_qty: 4200,
+  }
+  // params_snapshot.participation：生效参数 + 来源（resolve_participation 的短键名）
+  const participationSnapshot = {
+    enabled: true,
+    source: 'portfolio',
+    model_version: 'daily_participation_v3',
+    ratio: 0.1,
+    granularity: '5m',
+    max_days: 2,
+    min_slice_amount: 20000,
+    bar_share: 0.004,
+    bar_volume_factor: 1.0,
+  }
+
+  function withParticipation(stats: any, snapshot: any = participationSnapshot) {
+    return {
+      ...mockDetail,
+      record: {
+        ...mockDetail.record,
+        validation: { capacity: [], crisis: [], oos: null, participation: stats },
+      },
+      params_snapshot: { participation: snapshot },
+      decision_summary: [
+        {
+          gate: 'participation_buy_cancelled_by_sell', layer: 'execution', action: 'cancel',
+          param_name: null, param_value: null, count: 5, first_bar_time: null,
+          last_bar_time: null, stock_count: 2, requested_qty_sum: 1000, final_qty_sum: 0,
+        },
+      ],
+    }
+  }
+
+  it('开启时渲染参数/买卖两侧/逐日分布/降级与脏数据（数字千分位、比例带小数）', async () => {
+    const w = await mountDetail(withParticipation(participationStats))
+    const panel = w.find('[data-test="participation-panel"]')
+    expect(panel.exists()).toBe(true)
+    const t = panel.text()
+
+    // 模型与生效参数（快照来源 + 冻结值）
+    expect(t).toContain('daily_participation_v3')
+    expect(t).toContain('组合参数')
+    expect(t).toContain('10.00%')       // 日级参与率
+    expect(t).toContain('0.40%')        // bar 分摊比例
+    expect(t).toContain('2 个交易日')    // 残量最大顺延
+    expect(t).toContain('20,000.00')    // 最小切片金额（千分位）
+
+    // 买入侧
+    expect(t).toContain('1,234 笔')     // 成交笔数
+    expect(t).toContain('88 天')        // 成交天数
+    expect(t).toContain('1.75 天')      // 平均成交天数
+    expect(t).toContain('32 / 40 笔')   // 完成信号 / 请求信号
+    expect(t).toContain('80.00%')       // 完成率
+    expect(t).toContain('5 笔')         // 被卖出撤单（决策摘要聚合）
+
+    // 卖出侧
+    expect(t).toContain('987 笔')
+    expect(t).toContain('30 / 36 笔')
+    expect(t).toContain('123,400 股')
+
+    // 逐日参与率分布：P50/P90/max + 样本天数
+    expect(t).toContain('2.050%')
+    expect(t).toContain('9.800%')
+    expect(t).toContain('8.710%')
+
+    // 降级/脏数据
+    expect(t).toContain('3 天')
+    expect(t).toContain('14 根')
+    expect(t).toContain('5m 12 只')      // 缺失分钟文件
+    expect(t).toContain('900 / 87')      // vwap / ohlc4 切片数
+
+    // bar 物理上限裁剪（有则显示）
+    const capped = w.find('[data-test="participation-bar-capped"]')
+    expect(capped.exists()).toBe(true)
+    expect(capped.text()).toContain('7')
+    expect(capped.text()).toContain('4,200')
+
+    expect(t).not.toContain('NaN')
+    expect(t).not.toContain('undefined')
+    w.unmount()
+  })
+
+  it('统计字段缺失 → 逐项「—」，不抛错、不渲染 NaN/undefined', async () => {
+    const w = await mountDetail(withParticipation({}))
+    const panel = w.find('[data-test="participation-panel"]')
+    expect(panel.exists()).toBe(true)
+    const t = panel.text()
+    // 参数仍来自 params_snapshot（统计块缺失不影响生效参数展示）
+    expect(t).toContain('10.00%')
+    // 指标缺字段 → 「—」
+    expect(t).toContain('成交笔数')
+    expect(t).toContain('—')
+    expect(t).not.toContain('NaN')
+    expect(t).not.toContain('undefined')
+    // 无裁剪时整行隐藏（不显示 0 次空壳）
+    expect(w.find('[data-test="participation-bar-capped"]').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('未开启参与率 → 整块隐藏（不显示空面板）', async () => {
+    const w = await mountDetail(withParticipation(
+      { enabled: true }, { ...participationSnapshot, enabled: false }))
+    expect(w.find('[data-test="participation-panel"]').exists()).toBe(false)
+    w.unmount()
+
+    // 旧记录（无 params_snapshot / 无 participation）同样不渲染
+    const w2 = await mountDetail({ ...mockDetail })
+    expect(w2.find('[data-test="participation-panel"]').exists()).toBe(false)
+    w2.unmount()
+  })
+})

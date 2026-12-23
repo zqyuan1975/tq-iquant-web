@@ -1202,6 +1202,160 @@ const oosView = computed(() => {
   }
 })
 
+// ---- 成交模型统计：每日参与率 + 跨日累积 ----
+// 数据源：validation.participation（引擎 ParticipationBook.result() 原样冻结）
+// + params_snapshot.participation（生效参数与来源）。仅开启时展示，未开启整块隐藏。
+const participationStats = computed<Record<string, any> | null>(() => {
+  const st = validation.value?.participation
+  return st && typeof st === 'object' ? (st as Record<string, any>) : null
+})
+const participationSnapshot = computed<Record<string, any> | null>(() => {
+  const snap = detail.value?.params_snapshot?.participation
+  return snap && typeof snap === 'object' ? (snap as Record<string, any>) : null
+})
+/** 开启判定：以 params_snapshot.participation.enabled 为准；老记录无快照时回落统计块。 */
+const participationEnabled = computed(() => {
+  const snap = participationSnapshot.value
+  if (snap) return snap.enabled === true
+  const st = participationStats.value
+  return !!st && st.enabled !== false
+})
+/** 缺失/非数值一律「—」，绝不渲染 NaN/undefined。 */
+function statNum(v: unknown, digits = 2): string {
+  if (v === null || v === undefined || v === '') return '—'
+  const n = Number(v)
+  if (!Number.isFinite(n)) return '—'
+  return n.toLocaleString('en-US', { minimumFractionDigits: digits, maximumFractionDigits: digits })
+}
+function statInt(v: unknown): string {
+  if (v === null || v === undefined || v === '') return '—'
+  const n = Number(v)
+  return Number.isFinite(n) ? Math.round(n).toLocaleString('en-US') : '—'
+}
+/** 数值 + 单位（整数千分位）；缺失时只给「—」，不拼单位。 */
+function statOf(v: unknown, unit: string, digits = 0): string {
+  const s = digits > 0 ? statNum(v, digits) : statInt(v)
+  return s === '—' ? '—' : `${s} ${unit}`
+}
+/** 后端已是小数口径的比例（0.1 → 10.00%）。 */
+function statPct(v: unknown, digits = 2): string {
+  if (v === null || v === undefined || v === '') return '—'
+  const n = Number(v)
+  return Number.isFinite(n) ? `${(n * 100).toFixed(digits)}%` : '—'
+}
+/** 派生比例（分子/分母）：任一缺失或分母 ≤0 → 「—」。 */
+function statRatioPct(a: unknown, b: unknown, digits = 2): string {
+  if (a === null || a === undefined || a === '' || b === null || b === undefined || b === '') return '—'
+  const x = Number(a)
+  const y = Number(b)
+  if (!Number.isFinite(x) || !Number.isFinite(y) || y <= 0) return '—'
+  return `${((x / y) * 100).toFixed(digits)}%`
+}
+const PARTICIPATION_SOURCE_LABEL: Record<string, string> = {
+  run: 'run 级覆盖', portfolio: '组合参数', default: '默认值',
+}
+const PARTICIPATION_GRANULARITY_LABEL: Record<string, string> = { '5m': '5 分钟', '1m': '1 分钟' }
+/** 引擎在买入仲裁时按订单粒度留痕的闸门（不在 book.result() 统计键内）。 */
+const PARTICIPATION_SELL_CANCEL_GATE = 'participation_buy_cancelled_by_sell'
+
+const participationView = computed(() => {
+  if (!participationEnabled.value) return null
+  const st = participationStats.value || {}
+  const snap = participationSnapshot.value || {}
+  // 生效参数优先取快照（冻结值），老记录回落统计块（两处键名不同）
+  const pick = (statKey: string, snapKey: string) => (
+    st[statKey] === null || st[statKey] === undefined ? snap[snapKey] : st[statKey])
+  const signalsTotal = st.signals_total
+  const sellSignalsTotal = st.sell_signals_total
+  const gran = String(pick('intraday_granularity', 'granularity') || '')
+  const source = String(snap.source || '')
+  const maxDays = pick('participation_max_days', 'max_days')
+  const minSlice = pick('participation_min_slice_amount', 'min_slice_amount')
+  // 「被卖出撤单」只能从决策摘要聚合（每个订单一条事件，带股数）
+  const summary = detail.value?.decision_summary
+  const cancelledBySell = Array.isArray(summary)
+    ? summary.filter(s => s.gate === PARTICIPATION_SELL_CANCEL_GATE)
+      .reduce((n, s) => n + (Number(s.count) || 0), 0)
+    : null
+  const missing = st.missing_files
+  const missingText = missing && typeof missing === 'object' && Object.keys(missing).length
+    ? Object.entries(missing as Record<string, unknown>)
+      .map(([g, n]) => `${g} ${statInt(n)} 只`).join('，')
+    : '—'
+  const priceSource = st.price_source && typeof st.price_source === 'object'
+    ? st.price_source as Record<string, unknown> : null
+  const cappedSlices = Number(st.bar_volume_capped_slices) || 0
+  return {
+    modelVersion: String(st.model_version || snap.model_version || ''),
+    sourceLabel: PARTICIPATION_SOURCE_LABEL[source] || source || '—',
+    params: [
+      { label: '日级参与率', value: statPct(pick('daily_participation_ratio', 'ratio')) },
+      { label: '日内粒度', value: PARTICIPATION_GRANULARITY_LABEL[gran] || gran || '—' },
+      { label: 'bar 分摊比例', value: statPct(pick('participation_bar_share', 'bar_share')) },
+      { label: '单 bar 物理上限 k', value: statNum(pick('participation_bar_volume_factor', 'bar_volume_factor')) },
+      { label: '残量最大顺延', value: statOf(maxDays, '个交易日') },
+      { label: '最小切片金额', value: minSlice === null || minSlice === undefined || minSlice === ''
+        ? '—' : `¥${statNum(minSlice)}` },
+    ],
+    buy: [
+      { label: '成交笔数', value: statOf(st.fill_trades, '笔'), note: '' },
+      { label: '成交天数', value: statOf(st.fill_days, '天'), note: '' },
+      { label: '平均成交天数', value: statOf(st.avg_fill_days, '天', 2), note: '' },
+      { label: '完成信号', value: `${statInt(st.completed_signals)} / ${statInt(signalsTotal)} 笔`,
+        note: `完成率 ${statRatioPct(st.completed_signals, signalsTotal)}` },
+      { label: '残量过期', value: `${statOf(st.expired_signals, '笔')} / ${statOf(st.expired_qty, '股')}`,
+        note: '' },
+      { label: '作废（卖出/风控/清仓）', value: statOf(st.cancelled_signals, '笔'),
+        note: `占请求量 ${statRatioPct(st.cancelled_signals, signalsTotal)}` },
+      { label: '被卖出撤单', value: cancelledBySell === null ? '—' : statOf(cancelledBySell, '笔'),
+        note: '' },
+      { label: '跨日顺延信号', value: statOf(st.carried_signals, '笔'),
+        note: `占信号 ${statRatioPct(st.carried_signals, signalsTotal)}` },
+    ],
+    sell: [
+      { label: '成交笔数', value: statOf(st.sell_fill_trades, '笔'), note: '' },
+      { label: '成交天数', value: statOf(st.sell_fill_days, '天'), note: '' },
+      { label: '平均成交天数', value: statOf(st.sell_avg_fill_days, '天', 2), note: '' },
+      { label: '完成信号', value: `${statInt(st.sell_completed_signals)} / ${statInt(sellSignalsTotal)} 笔`,
+        note: `完成率 ${statRatioPct(st.sell_completed_signals, sellSignalsTotal)}` },
+      { label: '完成率（股数）', value: statRatioPct(st.sell_filled_qty, st.sell_requested_qty), note: '' },
+      { label: '残量过期', value: `${statOf(st.sell_expired_signals, '笔')} / ${statOf(st.sell_expired_qty, '股')}`,
+        note: '' },
+      { label: '不可卖（停牌/零量）', value: statOf(st.sell_blocked_days, '订单·日'), note: '' },
+      { label: '成交股数', value: statOf(st.sell_filled_qty, '股'), note: '' },
+    ],
+    distributions: [
+      { side: '买入', p50: statPct(st.daily_participation_p50, 3),
+        p90: statPct(st.daily_participation_p90, 3),
+        max: statPct(st.daily_participation_max, 3),
+        samples: statInt(st.daily_participation_samples) },
+      { side: '卖出', p50: statPct(st.sell_daily_participation_p50, 3),
+        p90: statPct(st.sell_daily_participation_p90, 3),
+        max: statPct(st.sell_daily_participation_max, 3),
+        samples: statInt(st.sell_daily_participation_samples) },
+    ],
+    dirty: [
+      { label: '退化成交（无分钟数据）',
+        value: `${statOf(st.fallback_days, '天')} / ${statOf(st.fallback_order_days, '订单·日')}` },
+      { label: '脏根跳过（minute_slice_rejected）',
+        value: `${statOf(st.minute_slice_rejected_days, '天')} / ${statOf(st.minute_slice_rejected_bars, '根')}` },
+      { label: '有量 bar 全脏根', value: statOf(st.minute_slice_rejected_all_days, '订单·日') },
+      { label: '无前 5 日历史（fail-open）', value: statOf(st.no_history_days, '订单·日') },
+      { label: '整日零量（停牌）', value: statOf(st.suspended_days, '订单·日') },
+      { label: '无分钟数据日', value: statOf(st.no_data_days, '订单·日') },
+      { label: '当日额度用尽（买 / 卖）',
+        value: `${statOf(st.day_cap_exhausted, '单·日')} / ${statOf(st.sell_day_cap_exhausted, '单·日')}` },
+      { label: '成交价来源（vwap / ohlc4）',
+        value: priceSource ? `${statInt(priceSource.vwap)} / ${statInt(priceSource.ohlc4)}` : '—' },
+      { label: '缺失分钟文件', value: missingText },
+      { label: '未释放预留', value: statOf(st.open_reservations, '笔') },
+    ],
+    barCapped: cappedSlices > 0
+      ? { count: statInt(cappedSlices), qty: statInt(st.bar_volume_capped_qty) }
+      : null,
+  }
+})
+
 function scrollToCapacityStructure() {
   document.getElementById('capacity-structure')
     ?.scrollIntoView({ behavior: 'smooth', block: 'center' })
@@ -5971,6 +6125,64 @@ watch(theme, () => {
       </div>
     </div>
 
+    <!-- 成交模型统计：每日参与率 + 跨日累积（仅开启时展示，未开启整块隐藏） -->
+    <div v-if="participationView" class="card" data-test="participation-panel"
+         style="margin-top:12px;padding:14px">
+      <div class="participation-head">
+        <span class="participation-title">🧮 成交模型统计</span>
+        <span class="participation-sub">
+          每日参与率 + 跨日累积 · {{ participationView.modelVersion || '—' }}
+          · 参数来源 {{ participationView.sourceLabel }}（只观测，不改成交结果）
+        </span>
+      </div>
+      <div class="participation-row">
+        <span v-for="p in participationView.params" :key="p.label" data-test="participation-param">
+          {{ p.label }} <b>{{ p.value }}</b>
+        </span>
+      </div>
+      <div class="participation-section">买入侧</div>
+      <div class="participation-row">
+        <span v-for="it in participationView.buy" :key="it.label" data-test="participation-buy">
+          {{ it.label }} <b>{{ it.value }}</b>
+          <em v-if="it.note">{{ it.note }}</em>
+        </span>
+      </div>
+      <div class="participation-section">卖出侧</div>
+      <div class="participation-row">
+        <span v-for="it in participationView.sell" :key="it.label" data-test="participation-sell">
+          {{ it.label }} <b>{{ it.value }}</b>
+          <em v-if="it.note">{{ it.note }}</em>
+        </span>
+      </div>
+      <div class="participation-section">逐日参与率分布（成交股数 / 当日成交量）</div>
+      <table class="participation-table">
+        <thead><tr>
+          <th>侧别</th><th>P50</th><th>P90</th><th>最大</th><th>样本天数</th>
+        </tr></thead>
+        <tbody>
+          <tr v-for="d in participationView.distributions" :key="d.side">
+            <td>{{ d.side }}</td>
+            <td>{{ d.p50 }}</td>
+            <td>{{ d.p90 }}</td>
+            <td>{{ d.max }}</td>
+            <td>{{ d.samples }}</td>
+          </tr>
+        </tbody>
+      </table>
+      <div class="participation-section">降级与脏数据</div>
+      <div class="participation-row">
+        <span v-for="it in participationView.dirty" :key="it.label" data-test="participation-dirty">
+          {{ it.label }} <b>{{ it.value }}</b>
+        </span>
+      </div>
+      <div v-if="participationView.barCapped" class="participation-row participation-row--warn"
+           data-test="participation-bar-capped">
+        bar 物理上限裁剪（participation_bar_volume_capped）
+        触发 <b>{{ participationView.barCapped.count }}</b> 次，
+        累计裁剪 <b>{{ participationView.barCapped.qty }}</b> 股
+      </div>
+    </div>
+
     <!-- 验证结论：容量健康 + 危机防御 + 样本外引用（自动流程化） -->
     <div class="card" style="margin-top:12px;padding:14px">
       <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px">
@@ -8967,4 +9179,20 @@ watch(theme, () => {
 .replay-summary .rs-code { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; }
 .replay-summary .rs-val { min-width: 22px; text-align: right; font-weight: 700; color: var(--ink); }
 .replay-summary .rs-empty { color: var(--ink-soft); }
+/* 成交模型统计（每日参与率 + 跨日累积）：与数据质量/验证结论卡同风格 */
+.participation-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 10px; }
+.participation-title { font-weight: 600; font-size: 14px; }
+.participation-sub { font-size: 12px; color: var(--ink-soft); }
+.participation-section {
+  margin: 12px 0 6px; font-size: 12px; font-weight: 600; color: var(--ink-soft);
+  padding-bottom: 4px; border-bottom: 1px solid var(--line);
+}
+.participation-row { display: flex; flex-wrap: wrap; gap: 6px 20px; font-size: 13px; }
+.participation-row > span { font-variant-numeric: tabular-nums; }
+.participation-row > span em {
+  font-style: normal; margin-left: 4px; font-size: 11.5px; color: var(--ink-faint);
+}
+.participation-row--warn { margin-top: 8px; color: var(--gold); }
+.participation-table { margin-top: 4px; }
+.participation-table td, .participation-table th { font-variant-numeric: tabular-nums; }
 </style>

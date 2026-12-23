@@ -1698,3 +1698,100 @@ describe('Portfolios.vue — 长列表（超过一屏）末尾行[编辑]仍可�
     expect((w.find('input[data-field="name"]').element as HTMLInputElement).value).toBe('组合12')
   })
 })
+
+describe('Portfolios.vue — 每日参与率：存量 v2 旧参数提示', () => {
+  // 存量行（v2 口径）：bar_share=0.1、max_days=3；新默认 0.004 与 2
+  const legacyDetail = {
+    ...mockPortfolios[0],
+    daily_participation_enabled: true,
+    participation_bar_share: 0.1,
+    participation_max_days: 3,
+  }
+
+  it('开关为开且仍是旧值组合（10% / 3 天）→ 显示提示，说明新旧口径', async () => {
+    ;(getPortfolioDetail as any).mockResolvedValue(legacyDetail)
+    const w = mount(Portfolios)
+    await flushPromises()
+    await w.findAll('button').find(b => b.text() === '编辑')!.trigger('click')
+    await flushPromises()
+
+    const hint = w.find('[data-test="participation-legacy-hint"]')
+    expect(hint.exists()).toBe(true)
+    expect(hint.text()).toContain('旧参数')
+    expect(hint.text()).toContain('bar_share 10%')
+    expect(hint.text()).toContain('顺延 3 天')
+    expect(hint.text()).toContain('0.4%')
+    expect(hint.text()).toContain('2 天')
+    expect(hint.find('[data-action="use-participation-defaults"]').exists()).toBe(true)
+  })
+
+  it('点「改用新默认」→ 表单改成 0.4% / 2 天，提示消失，提交为 0.004 / 2', async () => {
+    ;(getPortfolioDetail as any).mockResolvedValue(legacyDetail)
+    ;(updatePortfolio as any).mockResolvedValue({ id: 1 })
+    const w = mount(Portfolios)
+    await flushPromises()
+    await w.findAll('button').find(b => b.text() === '编辑')!.trigger('click')
+    await flushPromises()
+
+    await w.find('[data-action="use-participation-defaults"]').trigger('click')
+    await flushPromises()
+
+    expect(Number((w.find('input[data-field="participation_bar_share"]')
+      .element as HTMLInputElement).value)).toBeCloseTo(0.4, 6)
+    expect(Number((w.find('input[data-field="participation_max_days"]')
+      .element as HTMLInputElement).value)).toBe(2)
+    expect(w.find('[data-test="participation-legacy-hint"]').exists()).toBe(false)
+
+    await w.find('.modal-actions button.btn-primary').trigger('click')
+    await flushPromises()
+    const arg = (updatePortfolio as any).mock.calls[0][1]
+    expect(arg.participation_bar_share).toBeCloseTo(0.004, 6)
+    expect(arg.participation_max_days).toBe(2)
+  })
+
+  it('不改旧值也能正常保存（不阻断）：提交原样回写 0.1 / 3', async () => {
+    ;(getPortfolioDetail as any).mockResolvedValue(legacyDetail)
+    ;(updatePortfolio as any).mockResolvedValue({ id: 1 })
+    const w = mount(Portfolios)
+    await flushPromises()
+    await w.findAll('button').find(b => b.text() === '编辑')!.trigger('click')
+    await flushPromises()
+
+    expect(w.find('[data-test="participation-legacy-hint"]').exists()).toBe(true)
+    await w.find('.modal-actions button.btn-primary').trigger('click')
+    await flushPromises()
+
+    expect(updatePortfolio).toHaveBeenCalledTimes(1)
+    const arg = (updatePortfolio as any).mock.calls[0][1]
+    expect(arg.daily_participation_enabled).toBe(true)
+    expect(arg.participation_bar_share).toBeCloseTo(0.1, 6)
+    expect(arg.participation_max_days).toBe(3)
+  })
+
+  it('新默认值（0.4% / 2 天）不提示；开关关闭也不提示', async () => {
+    ;(getPortfolioDetail as any).mockResolvedValue({
+      ...mockPortfolios[0],
+      daily_participation_enabled: true,
+      participation_bar_share: 0.004,
+      participation_max_days: 2,
+    })
+    const w = mount(Portfolios)
+    await flushPromises()
+    await w.findAll('button').find(b => b.text() === '编辑')!.trigger('click')
+    await flushPromises()
+    expect(w.find('[data-test="participation-legacy-hint"]').exists()).toBe(false)
+    w.unmount()
+
+    ;(getPortfolioDetail as any).mockResolvedValue({
+      ...mockPortfolios[0],
+      daily_participation_enabled: false,
+      participation_bar_share: 0.1,
+      participation_max_days: 3,
+    })
+    const w2 = mount(Portfolios)
+    await flushPromises()
+    await w2.findAll('button').find(b => b.text() === '编辑')!.trigger('click')
+    await flushPromises()
+    expect(w2.find('[data-test="participation-legacy-hint"]').exists()).toBe(false)
+  })
+})

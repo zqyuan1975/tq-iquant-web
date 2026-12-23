@@ -393,6 +393,9 @@ export interface ValidationVerdict {
     verdict: string; reason: string }[]
   oos: { run_id: number; name: string; completed_at: string | null;
     windows_passed: string | null; overall_pass: boolean | null } | null
+  // 每日参与率 + 跨日累积模型统计（引擎 ParticipationBook.result() 原样冻结）
+  // None/缺失 = 未启用或旧记录；键集见 main/core/engine/participation.py result()
+  participation?: Record<string, any> | null
 }
 
 // 组合日快照 — 对齐 backtest._serialize_snapshot
