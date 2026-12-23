@@ -2898,7 +2898,8 @@ class BacktestEngine:
                     cands, equity_eff=e_eff, free_cash=cash_left,
                     reserve_amount=reserve, budget_used=budget_used,
                     lot_of=lambda code: self._eqw_lot_of(portfolio, code),
-                    price_of=lambda o: getattr(o, "_eqw_price", None),
+                    price_of=lambda o: open_prices.get(
+                        o.stock_code, getattr(o, "_eqw_price", None)),
                     fee_of=fee,
                     cap_pct=ctx.single_position_cap_pct,
                     min_amount=ctx.equal_weight_min_position_amount,
@@ -2906,6 +2907,10 @@ class BacktestEngine:
                 for d in plan.decisions:
                     o = d.order
                     handled.add(id(o))
+                    # 定量与费用复核统一用本 bar 开盘价（实际成交价口径），
+                    # 后续阶段三/四补放沿用同一价格基准
+                    if d.price > 0:
+                        o._eqw_price = d.price
                     if d.accepted:
                         o._eqw_stage = 1
                         o._eqw_target_amount = d.target_amount
