@@ -1,4 +1,4 @@
-"""参与率模型卖出侧对称（2026-12-24）：切片 / 独立额度 / 顺延 / 不可卖留痕。
+"""参与率模型卖出侧对称 + 买卖仲裁（2026-12-24）。
 
 买卖两侧共用 ratio、bar_share、bar 级物理上限与 max_days，但：
   * 卖出额度独立——不占买入的当日额度，反过来也不占；
@@ -7,26 +7,41 @@
     残量顺延（停牌日不计入顺延天数，与买入同口径）；
   * 卖出残量同样受 ``participation_max_days`` 约束，到限作废并留痕
     ``participation_sell_expired``。
+  * 买卖仲裁：某票当日触发卖出即撤其未成交买单、当日不再接受该票新买单，
+    留痕 ``participation_buy_cancelled_by_sell``；同一根 bar 内卖出先于买入执行。
 """
 from __future__ import annotations
 
 from datetime import date, datetime
 from decimal import Decimal
 
+from core.engine.backtest_engine import BacktestEngine
 from core.engine.decision import DecisionRecorder
+from core.engine.portfolio import Portfolio
+from core.engine.risk_manager import PortfolioRiskManager, StrategyRiskManager
+from core.engine.strategy_context import StrategyContext
+from tq_iquant_shared.constants import SignalType
 
 from .test_participation import (
     CODE,
+    _bar,
     _book,
     _cfg,
     _FillLog,
+    _klines_multi,
     _order,
     five_min_rows,
     write_minute_file,
 )
 
+MON = date(2026, 7, 27)
 TUE = date(2026, 7, 28)
 WED = date(2026, 7, 29)
+THU = date(2026, 7, 30)
+
+CODE_A = CODE                  # 000001.SZ
+CODE_B = "000002.SZ"
+CODE_C = "000003.SZ"
 
 
 def test_sell_side_slices_carries_and_never_reserves_cash(tmp_path):
@@ -89,3 +104,166 @@ def test_sell_blocked_on_suspended_day_is_traced_and_carried(tmp_path):
     res = book.result()
     assert res["sell_blocked_days"] == 1 and res["sell_filled_qty"] == 0
     assert "participation_sell_blocked" in [e.gate for e in rec.drain()]
+
+
+# --------------------------------------------------------------------------
+# 12. 端到端回归：周二收盘触发风控 → 周三竞价分片卖出
+# --------------------------------------------------------------------------
+
+def _make_risk_portfolio(**flags):
+    pm = PortfolioRiskManager(max_drawdown=Decimal("0.9"),
+                              daily_loss_limit=Decimal("0.9"))
+    port = Portfolio(portfolio_id=1, initial_capital=Decimal("1000000"),
+                     risk_manager=pm)
+    ctx = StrategyContext(strategy_id=1, period="1d",
+                          capital_ratio=Decimal("0.6"), max_positions=5)
+    ctx.formula_signals = [{"signal_name": "open_sig",
+                            "signal_type": SignalType.OPEN, "trigger_value": 1}]
+    ctx.strategy_risk = StrategyRiskManager(stop_loss_ratio=Decimal("0.05"),
+                                            take_profit_ratio=Decimal("0.9"),
+                                            trailing_stop_ratio=Decimal("0"))
+    port.strategies.append(ctx)
+    for key, value in flags.items():
+        setattr(port, key, value)
+    return port, ctx
+
+
+def _multi_signals(codes, days):
+    cache = {}
+    for code in codes:
+        for i, day in enumerate(days):
+            cache[(1, code, datetime(day.year, day.month, day.day))] = [
+                {"name": "open_sig", "value": 1 if i == 0 else -1}]
+    return cache
+
+
+def test_sell_after_close_risk_is_sliced_and_precedes_new_buys(tmp_path):
+    """周一信号 → 周二竞价分片买入 → 周二收盘两只触发风控 → 周三竞价分片卖出。
+
+    规格：
+      * A（日量 20000）/ C（20000）：每日额度 2000 股；B 周一 60000 → 周二额度
+        6000（一次性买满），周三额度 = 10% × mean(60000, 48000) = 5400。
+      * 周一信号 → 周二分片买入：A 2000（残量 4000）、B 6000、C 2000。
+      * 周二收盘 A/B 跌到 9.05（成本 ~10，-9.5%）→ 风控卖单在周二收盘产生、
+        周三竞价执行。
+      * 周二仲裁：A 的 4000 股未成交买单作废（participation_buy_cancelled_by_sell），
+        周三不再有 A/B 的新买入。
+      * 周三：先卖后买；A 卖 2000（1 天）、B 卖 5400（额度用尽，残量 600 顺延）；
+        C 当日买入仍拿到完整 2000 股额度（卖出不占买入额度）。
+    """
+    rows_by_code = {
+        CODE_A: [
+            _bar(MON, Decimal("10"), Decimal("10"), 20000),
+            _bar(TUE, Decimal("10"), Decimal("9.05"), 20000),
+            _bar(WED, Decimal("9.05"), Decimal("9.0"), 20000),
+            _bar(THU, Decimal("9.0"), Decimal("9.0"), 20000),
+        ],
+        CODE_B: [
+            _bar(MON, Decimal("10"), Decimal("10"), 60000),
+            _bar(TUE, Decimal("10"), Decimal("9.05"), 48000),
+            _bar(WED, Decimal("9.05"), Decimal("9.0"), 48000),
+            _bar(THU, Decimal("9.0"), Decimal("9.0"), 48000),
+        ],
+        CODE_C: [
+            _bar(MON, Decimal("10"), Decimal("10"), 20000),
+            _bar(TUE, Decimal("10"), Decimal("10.05"), 20000),
+            _bar(WED, Decimal("10.05"), Decimal("10.1"), 20000),
+            _bar(THU, Decimal("10.1"), Decimal("10.1"), 20000),
+        ],
+    }
+    write_minute_file(tmp_path, CODE_A,
+                      five_min_rows(TUE, price=10.0, volume=1000)
+                      + five_min_rows(WED, price=9.0, volume=1000), "lc5")
+    write_minute_file(tmp_path, CODE_B,
+                      five_min_rows(TUE, price=10.0, volume=1000)
+                      + five_min_rows(WED, price=9.0, volume=1000)
+                      + five_min_rows(THU, price=9.0, volume=1000), "lc5")
+    write_minute_file(tmp_path, CODE_C,
+                      five_min_rows(TUE, price=10.0, volume=1000)
+                      + five_min_rows(WED, price=10.05, volume=1000)
+                      + five_min_rows(THU, price=10.1, volume=1000), "lc5")
+
+    port, ctx = _make_risk_portfolio(
+        daily_participation_enabled=True,
+        daily_participation_ratio=Decimal("0.10"),
+        participation_bar_share=Decimal("0.10"),
+        intraday_granularity="5m",
+        participation_max_days=3,
+        participation_min_slice_amount=Decimal("0"),
+        minute_root=str(tmp_path),
+    )
+    res = BacktestEngine().run(
+        port, klines=_klines_multi(rows_by_code),
+        signal_cache=_multi_signals([CODE_A, CODE_B, CODE_C], [MON, TUE, WED, THU]),
+        run_options={"minute_root": str(tmp_path)})
+
+    trades = res["trades"]
+
+    def _day(t):
+        return t.trade_time.date()
+
+    def _qty(rows):
+        return sum(t.quantity for t in rows)
+
+    # 周二竞价分片建仓
+    tue = [t for t in trades if _day(t) == TUE]
+    tue_buys = [t for t in tue if t.trade_type.value == "BUY"]
+    assert {t.stock_code for t in tue_buys} == {CODE_A, CODE_B, CODE_C}
+    assert _qty([t for t in tue_buys if t.stock_code == CODE_A]) == 2000
+    assert _qty([t for t in tue_buys if t.stock_code == CODE_B]) == 6000
+    assert _qty([t for t in tue_buys if t.stock_code == CODE_C]) == 2000
+    assert len([t for t in tue_buys if t.stock_code == CODE_A]) > 1   # 分片，不是一笔
+
+    # 周二收盘浮亏按正确成本计入（快照 positions：cost_value = avg_cost × 数量）
+    snap_tue = [s for s in res["snapshots"] if s["snap_date"] == TUE][0]
+    pos_a = [p for p in snap_tue["positions"] if p["stock_code"] == CODE_A][0]
+    assert pos_a["quantity"] == 2000
+    assert pos_a["sellable_quantity"] == 0            # T+1：当日买入不可卖
+    a_buys = [t for t in tue_buys if t.stock_code == CODE_A]
+    a_cost = (sum(t.amount for t in a_buys)
+              + sum(t.commission + t.stamp_duty + t.transfer_fee for t in a_buys))
+    cost_value = Decimal(pos_a["cost_value"])
+    market_value = Decimal(pos_a["market_value"])
+    assert abs(cost_value - a_cost) < Decimal("0.01")     # 成本 = 周二买入切片总额（含费）
+    assert market_value < cost_value                      # 浮亏已按正确成本计入
+    assert market_value == Decimal(2000) * Decimal("9.05")  # 收盘价估值
+
+    # 周三：先卖后买
+    wed = [t for t in trades if _day(t) == WED]
+    sell_idx = [i for i, t in enumerate(wed) if t.trade_type.value == "SELL"]
+    buy_idx = [i for i, t in enumerate(wed) if t.trade_type.value == "BUY"]
+    assert sell_idx and buy_idx and max(sell_idx) < min(buy_idx)
+    wed_sells = [t for t in wed if t.trade_type.value == "SELL"]
+    wed_buys = [t for t in wed if t.trade_type.value == "BUY"]
+    assert _qty([t for t in wed_sells if t.stock_code == CODE_A]) == 2000
+    # B 当日卖出席位额度 = 10% × mean(60000, 48000) = 5400，残量 600 顺延
+    assert _qty([t for t in wed_sells if t.stock_code == CODE_B]) == 5400
+    assert len([t for t in wed_sells if t.stock_code == CODE_B]) > 1        # 分片卖出
+    # 周三新买入不含这两票，且 C 拿到完整当日额度（卖出不占买入额度）
+    assert {t.stock_code for t in wed_buys} == {CODE_C}
+    assert _qty(wed_buys) == 2000
+
+    # 周四：B 卖出残量 600 顺延成交；C 继续自己的第二轮买入 2000
+    thu = [t for t in trades if _day(t) == THU]
+    assert _qty([t for t in thu
+                 if t.trade_type.value == "SELL" and t.stock_code == CODE_B]) == 600
+    assert _qty([t for t in thu if t.trade_type.value == "BUY"]) == 2000
+    assert ctx.positions[CODE_A].quantity == 0
+    assert ctx.positions[CODE_B].quantity == 0
+
+    # 仲裁留痕：A 的 4000 股未成交买单被卖出撤掉
+    cancels = [(d["stock_code"], d["requested_qty"]) for d in res["decisions"]
+               if d["gate"] == "participation_buy_cancelled_by_sell"]
+    assert (CODE_A, 4000) in cancels
+    # 卖出侧统计：A 1 天 + B 2 天、残量顺延、无作废
+    stats = res["participation"]
+    assert stats["sell_filled_qty"] == 2000 + 6000
+    assert stats["sell_fill_days"] == 3
+    assert stats["sell_avg_fill_days"] == 1.5
+    assert stats["sell_daily_participation_samples"] == 3
+    assert stats["sell_expired_signals"] == 0
+
+    # 卖出没有一次性卖光：B 的 6000 股分两天成交
+    b_days = sorted({_day(t) for t in trades
+                     if t.stock_code == CODE_B and t.trade_type.value == "SELL"})
+    assert b_days == [WED, THU]

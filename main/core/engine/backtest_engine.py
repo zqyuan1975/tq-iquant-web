@@ -741,6 +741,10 @@ class BacktestEngine:
                 or _participation_on)
             else {})
         pending_orders: List[OrderEvent] = list(initial_pending_orders or [])
+        # 参与率模型买卖仲裁（2026-12-24）：当日已触发卖出的 (策略, 代码) 集合——
+        # 卖出优先、同票互斥，当日不再接受该票新买单；换日即重置（只留当日）。
+        _banned_keys: set = set()
+        _ban_day = None
         # 续跑带入的在途单：checkpoint 序列化了 pending_since 时沿用（跨段累计
         # 交易日，寿命上限不被分段重置）；旧 checkpoint 无该字段 → 以本段首根
         # bar 的交易日为起点（保守：最多多给一个上限周期）。
@@ -1084,7 +1088,13 @@ class BacktestEngine:
                 # 未来函数闸门：日线级信号（signal_bar_date 非 None）须在
                 # t.date() > signal_bar_date 的下一交易日成交，防止当日 00:00
                 # 日线 bar 的信号在当日 09:30 分钟 bar 成交。未满足的订单延后。
-                _pending_seq = pending_orders
+                # 参与率模型（2026-12-24）：同 bar 内**卖出优先**——先卖后买，卖出
+                # 切片回款即时进可用现金，买入额度不会建立在尚未成交的卖出预估款上。
+                # 稳定排序，各自内部顺序不变；模型关闭时原顺序逐字不变。
+                _pending_seq = (
+                    sorted(pending_orders,
+                           key=lambda o: 0 if o.trade_type == TradeType.SELL else 1)
+                    if participation is not None else pending_orders)
                 for order in _pending_seq:
                     # 在途单最大存活期（B1，2026-11-16）：从「首次未能成交的交易日」
                     # 起算交易日数，超期直接作废（不回队）。停牌/连板可让 deferred
@@ -1630,20 +1640,62 @@ class BacktestEngine:
                         for _o in new_orders
                         if _o.trade_type == TradeType.SELL
                     }
+                    # 买卖仲裁（2026-12-24）：某票当日触发卖出后——
+                    #   ① 该票所有未成交买单立即作废（含尚未进入参与率链路的在途
+                    #      买单），留痕 participation_buy_cancelled_by_sell；
+                    #   ② 当日不再接受该票新买单（卖出优先、同票互斥）。
+                    # 已成交部分不回滚：卖出按真实持仓量成交，不追溯修改历史成本。
                     if _sell_keys:
+                        if _ban_day != t.date():
+                            _ban_day = t.date()
+                            _banned_keys.clear()
+                        _banned_keys.update(_sell_keys)
                         _kept = []
                         for _o in deferred:
                             if (_o.trade_type == TradeType.BUY
                                     and (int(_o.strategy_id), str(_o.stock_code))
-                                    in _sell_keys
-                                    and (getattr(_o, "participation_days_used", 0)
-                                         or getattr(_o, "participation_origin_qty", 0))):
+                                    in _sell_keys):
+                                # 账本静默释放（预留现金/信号级统计），按**订单**粒度
+                                # 由引擎记一条仲裁事件（带股数），不重复留痕。
                                 participation.cancel(
                                     _o.strategy_id, _o.stock_code, bar_time=t,
-                                    reason="同日出现卖出信号（策略/风控/清仓）")
+                                    reason="同日出现卖出信号（策略/风控/清仓）",
+                                    gate=None)
+                                recorder.record(
+                                    gate="participation_buy_cancelled_by_sell",
+                                    layer="execution", action="cancel",
+                                    portfolio_id=_o.portfolio_id or 0,
+                                    strategy_id=_o.strategy_id,
+                                    stock_code=_o.stock_code,
+                                    bar_time=t,
+                                    requested_qty=_o.quantity, final_qty=0,
+                                    message="同票互斥：卖出已触发，未成交买单 %d 股"
+                                            "立即作废并释放预留现金（卖出优先）"
+                                            % _o.quantity,
+                                )
                                 continue
                             _kept.append(_o)
                         deferred = _kept
+                    if _banned_keys:
+                        _kept_orders = []
+                        for _o in new_orders:
+                            if (_o.trade_type == TradeType.BUY
+                                    and (int(_o.strategy_id), str(_o.stock_code))
+                                    in _banned_keys):
+                                recorder.record(
+                                    gate="participation_buy_cancelled_by_sell",
+                                    layer="execution", action="cancel",
+                                    portfolio_id=_o.portfolio_id or 0,
+                                    strategy_id=_o.strategy_id,
+                                    stock_code=_o.stock_code,
+                                    bar_time=t,
+                                    requested_qty=_o.quantity, final_qty=0,
+                                    message="同票互斥：该票当日已触发卖出，当日不再接受"
+                                            "新买单（%d 股丢弃）" % _o.quantity,
+                                )
+                                continue
+                            _kept_orders.append(_o)
+                        new_orders = _kept_orders
                 pending_orders = deferred + new_orders
             else:
                 pending_orders = deferred
