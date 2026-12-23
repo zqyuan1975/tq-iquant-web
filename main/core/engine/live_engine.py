@@ -17378,6 +17378,128 @@ class LiveEngine:
                 "deferred reconciled: %d 单已由人工/外部成交覆盖 → 撤销，不再放行报单 "
                 "(session %s, rows=%s)",
                 len(canceled), self.session_id, sorted(canceled))
+        # 已发出的单同样可能被人为覆盖（问题 C）：同一回调里一并收口，不静默。
+        try:
+            self._handle_submitted_external_cover(db)
+        except Exception:  # noqa: BLE001 — 收口失败不阻断成交补记
+            db.rollback()
+            logger.exception(
+                "submitted external cover reconcile failed (session %s)",
+                self.session_id)
+        return len(canceled)
+
+    def _handle_submitted_external_cover(self, db: Session) -> int:
+        """已在途（submitted/partial）的平台单遇到人工/外部成交覆盖（问题 C）。
+
+        背景：人工在客户端「全部发送」时，平台可能已经报出过同一逻辑单（submitted
+        在途、尚未回填成交）。此时既不能继续等它成交（重复持仓），也不能静默放过。
+
+        处置：
+        - 未成交（filled_quantity==0）、已覆盖满本单数量、通道支持撤单且有
+          ``order_ref`` → **撤单**并留痕（决策事件 action=cancel）；
+        - 不可撤（无 order_ref / 通道不支持）或已有成交（partial/filled）→ 不撤，
+          记 ``manual_intervention`` 决策事件（action=notice）说明已纳入对账，
+          由持仓/现金对账兜底，绝不静默。
+
+        只读内存态判定 + 撤单一次；不修改虚拟账本（持仓/现金以桥快照镜面为准）。
+        返回撤单成功的条数。
+        """
+        rows = (
+            db.query(LiveOrder)
+            .filter(
+                LiveOrder.live_session_id == self.session_id,
+                LiveOrder.status.in_(["submitted", "partial"]),
+            )
+            .all()
+        )
+        if not rows:
+            return 0
+        cancel_fn = getattr(self._dispatcher, "cancel_order", None)
+        supports_cancel = (
+            callable(cancel_fn)
+            and getattr(self._dispatcher, "supports_cancel", True) is not False
+        )
+        canceled: List[int] = []
+        for lo in rows:
+            qty = int(lo.quantity or 0)
+            filled = int(lo.filled_quantity or 0)
+            if qty <= 0:
+                continue
+            since = lo.bar_time.date() if lo.bar_time else None
+            cover = self._external_trade_cover(
+                db, lo.portfolio_strategy_id, lo.strategy_id, lo.stock_code,
+                lo.trade_type, since)
+            if cover is None or cover <= 0:
+                # 覆盖未知：不在这里动在途单（撤单不可逆），提交闸已按 fail-closed
+                # 拦新单；已发出的单继续由既有在途/人工核对闸守着。
+                continue
+            unfilled = max(0, qty - filled)
+            covered_enough = cover >= max(unfilled, 1)
+            message_base = (
+                "人工/外部成交覆盖在途单：%s %s 委托 %d 股（已成交 %d），"
+                "当日人工成交累计 %d 股" % (
+                    (lo.trade_type or "").upper(), lo.stock_code, qty, filled, cover))
+            if filled == 0 and covered_enough and supports_cancel and lo.order_ref:
+                try:
+                    ok = cancel_fn(lo.order_ref, lo.stock_code)
+                except Exception as e:  # noqa: BLE001 — 撤单异常按不可撤处理
+                    ok = False
+                    logger.warning(
+                        "external cover cancel failed: order %s ref %s: %s "
+                        "(session %s)", lo.id, lo.order_ref, e, self.session_id)
+                if ok:
+                    lo.status = "canceled"
+                    lo.error_message = (
+                        "external_covered: 人工/外部成交已覆盖本单，撤单防重复成交"
+                        "（累计 %d 股）" % cover)[:500]
+                    canceled.append(lo.id)
+                    logger.warning(
+                        "external cover: cancel in-flight order %s %s %s qty=%s "
+                        "(ref %s, covered %d; session %s)",
+                        lo.id, lo.trade_type, lo.stock_code, qty, lo.order_ref,
+                        cover, self.session_id)
+                    self._recorder.record(
+                        gate="external_covered", layer="live_gate", action="cancel",
+                        portfolio_id=lo.portfolio_strategy_id,
+                        strategy_id=lo.strategy_id, stock_code=lo.stock_code,
+                        bar_time=lo.bar_time,
+                        message=message_base + " → 未成交且可撤，已撤单防重复成交",
+                    )
+                    continue
+                reason = "撤单失败"
+            elif filled > 0:
+                reason = "本单已有成交（不可撤）"
+            elif not lo.order_ref:
+                reason = "无 order_ref（不可撤）"
+            elif not supports_cancel:
+                reason = "通道不支持撤单"
+            else:
+                reason = "覆盖量未达本单未成交量"
+            # 不可撤/已成交/覆盖不足：不静默，记 manual_intervention 并纳入对账。
+            logger.warning(
+                "external cover on in-flight order: %s, %s → 记 manual_intervention，"
+                "纳入持仓/现金对账（session %s）", message_base, reason, self.session_id)
+            self._recorder.record(
+                gate=_MANUAL_INTERVENTION_GATE, layer="live_gate", action="notice",
+                portfolio_id=lo.portfolio_strategy_id,
+                strategy_id=lo.strategy_id, stock_code=lo.stock_code,
+                bar_time=lo.bar_time,
+                message=(message_base + "；%s → 不撤单，纳入对账（持仓/现金以柜台"
+                         "快照镜面为准，人工核对柜台委托）" % reason),
+            )
+        if canceled:
+            try:
+                db.commit()
+            except Exception:  # noqa: BLE001
+                db.rollback()
+                logger.exception(
+                    "external cover cancel commit failed (session %s)",
+                    self.session_id)
+                return 0
+            logger.warning(
+                "external cover: %d in-flight order(s) canceled to avoid duplicate "
+                "fill (session %s, rows=%s)",
+                len(canceled), self.session_id, sorted(canceled))
         return len(canceled)
 
     def _find_duplicate_deferred_row(

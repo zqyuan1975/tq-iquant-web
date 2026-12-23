@@ -283,3 +283,127 @@ def test_recover_shrinks_deferred_row_partially_covered(monkeypatch):
     db.close()
     assert row.status == "deferred"
     assert row.quantity == 400
+
+
+# ------------------------------------------ C：已 submitted 的单收到外部覆盖
+
+def _submitted_row(db, *, qty=300, filled=0, ref="P-REF-1", side="buy",
+                   status=None):
+    lo = LiveOrder(
+        live_session_id=1, portfolio_strategy_id=1, strategy_id=1,
+        stock_code=STOCK, trade_type=side, order_type="limit",
+        price=Decimal("9.0"), quantity=qty, filled_quantity=filled,
+        status=status or ("partial" if filled else "submitted"),
+        signal_name="open_sig", signal_type="OPEN",
+        bar_time=datetime(2026, 8, 25, 9, 31), order_ref=ref,
+        bridge_order_id="p" * 32,
+    )
+    db.add(lo)
+    db.commit()
+    return lo
+
+
+def _engine_with_cancel(factory, port, rec, ok=True):
+    disp, _ = _make_dispatcher(rec)
+    disp.supports_cancel = True
+    disp.cancel_calls = []
+    def _cancel(ref, code):
+        disp.cancel_calls.append((ref, code))
+        return ok
+    disp.cancel_order = _cancel
+    return _engine(factory, port, disp), disp
+
+
+def test_submitted_untraded_covered_order_is_canceled():
+    """未成交 + 可撤 + 已覆盖 → 撤单并留痕（action=cancel）。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio_single(period="1d")
+    rec = _Recorder()
+    engine, disp = _engine_with_cancel(factory, port, rec, ok=True)
+    db = factory()
+    _submitted_row(db, qty=300, filled=0, ref="P-REF-9")
+    _external_trade(db, qty=300, tag="c-cancel")
+    n = engine._handle_submitted_external_cover(db)
+    db.close()
+
+    assert n == 1
+    assert disp.cancel_calls == [("P-REF-9", STOCK)]
+    db = factory()
+    row = db.query(LiveOrder).filter(LiveOrder.order_ref == "P-REF-9").one()
+    db.close()
+    assert row.status == "canceled"
+    assert "external_covered" in (row.error_message or "")
+    events = [e for e in engine._recorder.drain()
+              if e.gate == "external_covered" and e.action == "cancel"]
+    assert events
+
+
+def test_submitted_partially_filled_covered_order_marks_manual_intervention():
+    """已有成交（partial）→ 不撤单，记 manual_intervention，不静默。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio_single(period="1d")
+    rec = _Recorder()
+    engine, disp = _engine_with_cancel(factory, port, rec, ok=True)
+    db = factory()
+    _submitted_row(db, qty=300, filled=100, ref="P-REF-FILLED")
+    _external_trade(db, qty=300, tag="c-filled")
+    n = engine._handle_submitted_external_cover(db)
+    db.close()
+
+    assert n == 0
+    assert disp.cancel_calls == []
+    db = factory()
+    row = db.query(LiveOrder).filter(LiveOrder.order_ref == "P-REF-FILLED").one()
+    db.close()
+    assert row.status == "partial"          # 不动在途单
+    events = [e for e in engine._recorder.drain()
+              if e.gate == "manual_intervention" and e.action == "notice"]
+    assert events and "纳入对账" in (events[0].message or "")
+
+
+def test_submitted_covered_without_ref_marks_manual_intervention():
+    """无 order_ref（不可撤）→ 只记 manual_intervention。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio_single(period="1d")
+    rec = _Recorder()
+    engine, disp = _engine_with_cancel(factory, port, rec, ok=True)
+    db = factory()
+    _submitted_row(db, qty=300, filled=0, ref=None)
+    _external_trade(db, qty=300, tag="c-noref")
+    n = engine._handle_submitted_external_cover(db)
+    db.close()
+
+    assert n == 0
+    assert disp.cancel_calls == []
+    events = [e for e in engine._recorder.drain()
+              if e.gate == "manual_intervention"]
+    assert events and "无 order_ref" in (events[0].message or "")
+
+
+def test_deals_callback_reconciles_submitted_cover_end_to_end():
+    """成交补记回调（record_external_deals）→ 已发出且被人工覆盖的单被撤销。"""
+    from core.tests.unit.test_live_engine import _mock_orders_deals
+    from core.engine.position import Position  # noqa: F401  (归属解析需要组合策略)
+
+    factory, _ = _db_factory()
+    port, _ = _portfolio_single(period="1d")
+    rec = _Recorder()
+    _mock_orders_deals(rec, orders=[], deals=[{
+        "order_ref": "ext-manual-1", "trade_id": "T-M-1",
+        "instrument": "600000", "exchange": "SH",
+        "direction": 48, "offset_flag": 48, "side": "BUY",
+        "price": 9.0, "volume": 300, "amount": 2700.0, "commission": 5.0,
+        "trade_time": "093100", "trade_date": "20260825",
+    }])
+    engine, disp = _engine_with_cancel(factory, port, rec, ok=True)
+    db = factory()
+    _submitted_row(db, qty=300, filled=0, ref="P-REF-E2E")
+    db.close()
+
+    engine._poll_deals()
+
+    db = factory()
+    row = db.query(LiveOrder).filter(LiveOrder.order_ref == "P-REF-E2E").one()
+    db.close()
+    assert row.status == "canceled"
+    assert disp.cancel_calls == [("P-REF-E2E", STOCK)]
