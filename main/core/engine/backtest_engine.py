@@ -762,6 +762,33 @@ class BacktestEngine:
         # 层 1 容量模型（sqrt）：参与率 + 5 日累计 + 同日同票跨策略聚合。
         # 单组合路径一个实例；多组合路径共享同一实例以聚合各策略订单。
         capacity = self._build_capacity_budget(portfolio, klines)
+        # 2026-12-23（死链修复）：capacity_model=sqrt 与成交量闸互斥时不再静默。
+        # 成交步是 `if capacity is not None: … elif portfolio.volume_limit_enabled:`，
+        # 启用 sqrt 后 volume_limit_ratio 完全不参与撮合。这里只留一条决策事件 +
+        # 结果告警说明「本次被替代」，**不改撮合** → 存量记录不回放，新记录仅多一条
+        # 观测记录（默认行为与结果数值均不变）。
+        _vol_gate_shadowed = bool(
+            capacity is not None
+            and getattr(portfolio, "volume_limit_enabled", False))
+        _vol_gate_note = None
+        if _vol_gate_shadowed:
+            _vol_gate_note = (
+                "capacity_model=sqrt 已替代成交量闸：本次 volume_limit_ratio（%s）未生效，"
+                "成交改由容量参与率预算 + 残量切片约束"
+                % getattr(portfolio, "volume_limit_ratio", None))
+            recorder.record(
+                gate="volume_limit_ignored_by_capacity_model",
+                layer="execution",
+                action="ignore",
+                portfolio_id=getattr(portfolio, "portfolio_id", None) or 0,
+                bar_time=times[0][0] if times else None,
+                param_name="volume_limit_ratio",
+                param_value=(
+                    float(portfolio.volume_limit_ratio)
+                    if getattr(portfolio, "volume_limit_ratio", None) is not None
+                    else None),
+                message=_vol_gate_note,
+            )
         # 执行统计（唯一买单 / 金额上限与预算守卫命中订单）→ 服务层告警与审计
         run_stats: dict = {"limit_fill_enabled": bool(_limit_fill)}
         # 策略层快照：strategy_id → 快照序列。共享现金按 capital_ratio 归一化分摊。
@@ -1692,6 +1719,8 @@ class BacktestEngine:
                              if gate_release_runner is not None else None),
             # 现金出口利息（0021 C5）：None=未启用；与策略指标分离
             "cash_yield_contribution": cash_yield,
+            # 成交闸被容量模型替代的说明（None=未发生）；服务层据此写回测告警
+            "capacity_volume_gate_note": _vol_gate_note,
         }
 
     def run_multi(
@@ -1835,6 +1864,34 @@ class BacktestEngine:
              if getattr(p, "capacity_model", "linear") == "sqrt"), None)
         capacity = (self._build_capacity_budget(_cap_portfolio, klines)
                     if _cap_portfolio is not None else None)
+        # 2026-12-23（死链修复）：多组合是同一结构——任一组合启用 sqrt 时，整批的
+        # 成交量闸都走 `if capacity is not None: … elif portfolio.volume_limit_enabled:`
+        # 的被替代分支。逐组合留痕 + 汇总一条告警，不改撮合。
+        _vol_gate_note = None
+        if capacity is not None:
+            _shadowed = [
+                p for p in (portfolios or [])
+                if getattr(p, "volume_limit_enabled", False)]
+            if _shadowed:
+                _ids = ",".join(
+                    str(getattr(p, "portfolio_id", None)) for p in _shadowed)
+                _vol_gate_note = (
+                    "capacity_model=sqrt 已替代成交量闸：组合 %s 的 volume_limit_ratio "
+                    "未生效，成交改由容量参与率预算 + 残量切片约束" % _ids)
+                for _p in _shadowed:
+                    recorder.record(
+                        gate="volume_limit_ignored_by_capacity_model",
+                        layer="execution",
+                        action="ignore",
+                        portfolio_id=getattr(_p, "portfolio_id", None) or 0,
+                        bar_time=times[0][0] if times else None,
+                        param_name="volume_limit_ratio",
+                        param_value=(
+                            float(_p.volume_limit_ratio)
+                            if getattr(_p, "volume_limit_ratio", None) is not None
+                            else None),
+                        message=_vol_gate_note,
+                    )
         run_stats: dict = {"limit_fill_enabled": bool(_limit_fill)}
 
         states = []
@@ -2656,6 +2713,8 @@ class BacktestEngine:
                 for ctx in portfolio.strategies:
                     ctx.capital_budget = None
         results["_decisions"] = [ev.to_dict() for ev in recorder.drain()]
+        # 成交闸被容量模型替代的汇总说明（None=未发生）；服务层据此写成员记录告警
+        results["_capacity_volume_gate_note"] = _vol_gate_note
         # 组级统计仍为各成员之和；成员审计使用自己的买单/金额封顶计数，避免串组。
         stats_by_portfolio = {}
         for s in states:

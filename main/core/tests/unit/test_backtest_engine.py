@@ -1476,6 +1476,51 @@ def test_volume_limit_default_caliber_uses_same_day_bar_volume():
     assert "当日成交 5000 股" in events[0]["message"]
 
 
+def test_capacity_model_sqrt_shadows_volume_gate_and_records_note():
+    """2026-12-23（死链修复）：sqrt 容量模型替代成交量闸时必须留痕，不再静默。
+
+    成交步是 ``if capacity is not None: … elif portfolio.volume_limit_enabled:``，
+    开 sqrt 后 volume_limit_ratio 不参与撮合。这里断言：不再产生
+    volume_cap_shrink，但有一条 volume_limit_ignored_by_capacity_model 事件 +
+    结果里的 capacity_volume_gate_note（供服务层写回测告警）。
+    """
+    stock = "000001.SZ"
+    klines = _klines(stock, [
+        (datetime(2026, 7, 29), Decimal("10"), Decimal("10.3"), Decimal("9.9"), Decimal("10"), 1000),
+        (datetime(2026, 7, 30), Decimal("10"), Decimal("10.3"), Decimal("9.9"), Decimal("10.1"), 5000),
+    ])
+    port, ctx = _volume_portfolio(enabled=True)
+    port.capacity_model = "sqrt"
+    cache = {(1, stock, datetime(2026, 7, 29)): [{"name": "open_sig", "value": 1}]}
+    result = BacktestEngine().run(port, klines=klines, signal_cache=cache)
+
+    note = result["capacity_volume_gate_note"]
+    assert note and "volume_limit_ratio" in note
+    shadow = [d for d in result["decisions"]
+              if d["gate"] == "volume_limit_ignored_by_capacity_model"]
+    assert len(shadow) == 1
+    assert shadow[0]["action"] == "ignore"
+    assert shadow[0]["param_name"] == "volume_limit_ratio"
+    assert not any(d["gate"] == "volume_cap_shrink" for d in result["decisions"])
+
+
+def test_capacity_model_linear_keeps_volume_gate_without_shadow_event():
+    """回归：linear（默认）下成交量闸照常生效，且不写"被替代"事件/告警。"""
+    stock = "000001.SZ"
+    klines = _klines(stock, [
+        (datetime(2026, 7, 29), Decimal("10"), Decimal("10.3"), Decimal("9.9"), Decimal("10"), 1000),
+        (datetime(2026, 7, 30), Decimal("10"), Decimal("10.3"), Decimal("9.9"), Decimal("10.1"), 5000),
+    ])
+    port, ctx = _volume_portfolio(enabled=True)
+    cache = {(1, stock, datetime(2026, 7, 29)): [{"name": "open_sig", "value": 1}]}
+    result = BacktestEngine().run(port, klines=klines, signal_cache=cache)
+
+    assert result["capacity_volume_gate_note"] is None
+    assert not any(d["gate"] == "volume_limit_ignored_by_capacity_model"
+                   for d in result["decisions"])
+    assert any(d["gate"] == "volume_cap_shrink" for d in result["decisions"])
+
+
 def test_volume_limit_shrinks_buy_to_whole_lot():
     """上限非整手时按手向下取整成交（A 股买入必须整手）。
 
