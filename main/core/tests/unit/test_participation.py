@@ -783,3 +783,87 @@ def test_cost_is_share_weighted_across_three_days_five_slices(tmp_path):
     assert pos.available_shares_on(tue) == 0
     assert pos.available_shares_on(wed) == 200
     assert pos.available_shares_on(thu) == 400
+
+
+# --------------------------------------------------------------------------
+# 10. 分钟脏根过滤（参考价低于合理下限整根跳过）
+# --------------------------------------------------------------------------
+
+def _rows_with_bad_bar(day, *, bad_price=0.002, bad_volume=66400):
+    """正常 48 根 @10.00，把第一根替换成 0.002 元的脏根（模拟 .lc5 尾部残留）。"""
+    rows = five_min_rows(day)
+    rows[0] = (day, rows[0][1], bad_price, bad_price, bad_price, bad_price,
+               bad_price * bad_volume, bad_volume)
+    return rows
+
+
+def test_dirty_minute_bar_is_skipped_and_counted_once_per_order_day(tmp_path):
+    """脏根（参考价 0.002）整根跳过：成交只用正常 bar，统计按订单·日计一次。
+
+    阈值 = max(前收 10.00 × 0.5, 0.01) = 5.00；0.002 元的根被剔除，
+    剩下的正常根各成交 100 股（bar_share=0.10 → 单 bar 上限 100，日额度 1000）。
+    """
+    write_minute_file(tmp_path, CODE, _rows_with_bad_bar(D2), "lc5")
+    rec = DecisionRecorder()
+    book = _book(tmp_path, recorder=rec)
+    log = _FillLog()
+
+    out = book.fill(order=_order(5000), day=D2, day_volume=200_000,
+                    day_open=Decimal("10"), lot=100, fill_fn=log,
+                    bar_time=datetime(2026, 7, 30), prev_close=Decimal("10"))
+
+    assert len(log.calls) == 10                       # 日额度 1000 / 单 bar 100
+    assert all(price == Decimal("10.0") for _, price, _ in log.calls)
+    assert all(vol != 66400 for _, _, vol in log.calls)   # 脏根的量未参与
+    assert (out.status, out.filled_qty, out.remaining) == ("deferred", 1000, 4000)
+
+    assert book.reader.last_rejected_bars == 1
+    assert book.reader.rejected_bars == 1
+    res = book.result()
+    assert res["minute_slice_rejected_days"] == 1     # 订单·日计一次，不逐根刷
+    assert res["minute_slice_rejected_bars"] == 1
+    assert res["minute_slice_rejected_all_days"] == 0
+    gates = [e.gate for e in rec.drain()]
+    assert gates.count("minute_slice_rejected") == 1
+
+
+def test_all_dirty_minute_bars_defer_without_fill(tmp_path):
+    """极端情形：当日有量的 bar 全是脏根 → 当日不成交、不退化为开盘价、正常顺延。"""
+    write_minute_file(tmp_path, CODE, [
+        (D2, 9 * 60 + 35 + 5 * i, 0.002, 0.002, 0.002, 0.002,
+         0.002 * 66400, 66400) for i in range(48)], "lc5")
+    rec = DecisionRecorder()
+    book = _book(tmp_path, recorder=rec)
+    log = _FillLog()
+
+    out = book.fill(order=_order(5000), day=D2, day_volume=200_000,
+                    day_open=Decimal("10"), lot=100, fill_fn=log,
+                    bar_time=datetime(2026, 7, 30), prev_close=Decimal("10"))
+
+    assert log.calls == []                            # 一枪未发
+    assert (out.status, out.filled_qty, out.remaining, out.days_used) == (
+        "deferred", 0, 5000, 1)                       # 正常顺延：消耗一天
+    assert book.reserved_cash() > 0                   # 买入残量仍占现金
+    res = book.result()
+    assert res["minute_slice_rejected_all_days"] == 1
+    assert res["suspended_days"] == 0                 # 不当停牌
+    assert res["no_data_days"] == 0 and res["fallback_days"] == 0
+    assert [e.gate for e in rec.drain()].count("minute_slice_rejected") == 1
+
+
+def test_sell_side_uses_the_same_dirty_bar_filter(tmp_path):
+    """卖出与买入同一条路径（ParticipationBook.fill → reader.slices_for）。"""
+    write_minute_file(tmp_path, CODE, _rows_with_bad_bar(D2), "lc5")
+    book = _book(tmp_path)
+    log = _FillLog()
+
+    out = book.fill(order=_order(2500), day=D2, day_volume=100_000,
+                    day_open=Decimal("10"), lot=100, fill_fn=log,
+                    bar_time=datetime(2026, 7, 30), side="SELL",
+                    prev_close=Decimal("10"))
+
+    assert out.status == "deferred" and out.filled_qty == 1000   # 日额度 1000
+    assert all(price == Decimal("10.0") for _, price, _ in log.calls)
+    assert len(log.calls) == 10
+    assert book.reader.rejected_bars == 1
+    assert book.result()["minute_slice_rejected_days"] == 1

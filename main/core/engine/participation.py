@@ -189,6 +189,12 @@ class MinuteSliceReader:
         self._mm_limit = max(int(mmap_cache), 1)
         #: 缺文件/缺当日的票与周期（供结果里的可观测性统计）
         self.missing: Dict[str, int] = {}
+        #: 参考价不合理的「脏根」累计条数与最近一次调用的明细（2026-12-24）。
+        #: 逐根事件会把决策日志刷爆，故只在 reader 计数，由 book 按「订单·日」聚合留痕。
+        self.rejected_bars = 0
+        self.last_rejected_bars = 0
+        #: 最近一次调用里「有量的 bar 全部被判为脏根」（当日无可用切片）
+        self.last_all_rejected = False
 
     # ---------- 路径与索引 ----------
 
@@ -258,13 +264,21 @@ class MinuteSliceReader:
 
     # ---------- 取数 ----------
 
-    def slices_for(self, code: str, day: date, granularity: str
-                   ) -> Optional[List[MinuteSlice]]:
+    def slices_for(self, code: str, day: date, granularity: str,
+                   prev_close=None) -> Optional[List[MinuteSlice]]:
         """当日成交切片（按标签升序）；``None`` = 无该日分钟数据。
 
         返回空列表 = 文件有该日但**全部零量**（停牌假根），与 None 区分开：
         前者是「停牌」，后者是「没有数据」（引擎分别留痕，绝不静默）。
+
+        ``prev_close``（2026-12-24）：上一交易日收盘（日线口径），用于剔除脏根。
+        vipdoc 的 ``.lc5/.lc1`` 尾部残留/异常记录会把成交均价算成 0.002 元这种量级
+        （实测记录 33 有 3 笔卖出因此把参考价打到 0.002/0.004/0.005 元）；这类 bar
+        整根跳过，并累计 ``rejected_bars``。阈值 = max(前收 × 0.5, 0.01) 元；取不到
+        前收时退回「该日首根可用价 × 0.5」。
         """
+        self.last_rejected_bars = 0
+        self.last_all_rejected = False
         idx = self._day_index(code, granularity)
         if idx is None:
             return None
@@ -300,6 +314,23 @@ class MinuteSliceReader:
             vwap = np.where(vwap_ok, amount / np.maximum(volume, 1), 0.0)
         ohlc4 = (open_ + high + low + close) / 4.0
         prices = np.where(vwap_ok, vwap, ohlc4)
+        # 参考价合理性下限（见 docstring）：有量的 bar 才可能成交，故只判有量的根。
+        tradable = (prices > 0) & (volume > 0)
+        floor = 0.01
+        if prev_close is not None and float(prev_close) > 0:
+            floor = max(float(prev_close) * 0.5, 0.01)
+        elif tradable.any():
+            floor = max(float(prices[tradable][0]) * 0.5, 0.01)
+        bad = tradable & (prices < floor)
+        n_bad = int(bad.sum())
+        if n_bad:
+            self.last_rejected_bars = n_bad
+            self.rejected_bars += n_bad
+            self.last_all_rejected = not bool((tradable & ~bad).any())
+            prices = np.where(bad, 0.0, prices)
+            volume = np.where(bad, 0, volume)
+            if not (tradable & ~bad).any():
+                return []          # 当日有量的 bar 全是脏根 → 无可用切片
         out: List[MinuteSlice] = []
         for i in range(len(prices)):
             price = float(prices[i])
@@ -381,6 +412,11 @@ class ParticipationBook:
             "completed_signals": 0,
             #: 当日额度用尽而停止成交的次数（订单·日）＝「被当日额度卡住」
             "day_cap_exhausted": 0,
+            #: 分钟脏根过滤（订单·日 / 被跳过的 bar 数，2026-12-24）
+            "minute_slice_rejected_days": 0,
+            "minute_slice_rejected_bars": 0,
+            #: 当日有量的 bar 全部是脏根 → 当日不成交、正常顺延（订单·日）
+            "minute_slice_rejected_all_days": 0,
             # 卖出侧独立计数（2026-12-24）：与买入分开，历史买入口径不被改写。
             "sell_fill_days": 0,
             "sell_fill_trades": 0,
@@ -488,6 +524,7 @@ class ParticipationBook:
         bar_time=None,
         total_cap_qty: Optional[int] = None,
         side: str = "BUY",
+        prev_close=None,
     ) -> FillOutcome:
         """对一个订单执行当日切片填充（``side`` 默认 BUY；SELL 走同一套量规则）。
 
@@ -566,15 +603,36 @@ class ParticipationBook:
                         "仅按单根 bar 参与率约束",
             )
 
-        slices = self.reader.slices_for(code, day, cfg.granularity)
+        slices = self.reader.slices_for(code, day, cfg.granularity,
+                                        prev_close=prev_close)
         total_slice_vol = sum(s.volume for s in slices) if slices else 0
         day_vol = int(day_volume) if day_volume else 0
+        # 脏根过滤的**聚合**留痕（每个订单·日一条，不逐根刷）：跳过的 bar 不视为
+        # 停牌、不消耗顺延天数；当日仍有可用 bar 时照常在可用 bar 上成交。
+        rejected = int(getattr(self.reader, "last_rejected_bars", 0) or 0)
+        if rejected > 0:
+            self._stats["minute_slice_rejected_days"] += 1
+            self._stats["minute_slice_rejected_bars"] += rejected
+            self.recorder.record(
+                gate="minute_slice_rejected", layer="execution", action="skip",
+                portfolio_id=int(order.portfolio_id or 0),
+                strategy_id=order.strategy_id, stock_code=code,
+                bar_time=bar_time, requested_qty=remaining,
+                final_qty=rejected,
+                message=("%s 分钟根参考价低于合理下限（前收×0.5 或 0.01 元）：跳过 %d "
+                         "根脏根%s（不视为停牌、不计入顺延天数）"
+                         % (cfg.granularity, rejected,
+                            "；当日有量 bar 全为脏根 → 当日不成交、正常顺延"
+                            if getattr(self.reader, "last_all_rejected", False)
+                            else "")),
+            )
+        all_rejected = bool(getattr(self.reader, "last_all_rejected", False)) and day_vol > 0
 
         filled = 0
         trades = 0
         last_price: Optional[Decimal] = None
 
-        if not slices or total_slice_vol <= 0:
+        if (not slices or total_slice_vol <= 0) and not all_rejected:
             # 无分钟数据 / 整日零量（停牌平盘假根）：
             #   有日线量 → 位置在 5m/1m 缺数据（如 2021-01-04~08 无 .lc5）→ 退化为
             #     「按当日开盘价单笔成交」，当日累计上限仍按 ratio×前5日均量；
@@ -755,6 +813,9 @@ class ParticipationBook:
 
         # 残量顺延：本日「实际尝试过」才消耗一天预算（停牌/无数据已在上面 return）
         days_used += 1
+        if all_rejected and filled == 0:
+            # 当日全脏根：不成交也不退化为开盘价单笔，按正常交易日顺延（耗一天）
+            self._stats["minute_slice_rejected_all_days"] += 1
         if days_used == 1:
             # 首个可交易日没能做完 → 该信号确实被容量约束「跨日」了（每信号记一次；
             # 纯停牌日不消耗天数，故不会误计）

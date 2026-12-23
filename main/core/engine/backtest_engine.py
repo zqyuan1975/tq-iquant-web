@@ -1264,6 +1264,10 @@ class BacktestEngine:
                             exposure=self._exposure_kwargs(
                                 portfolio, _p_ctx, order),
                             side=order.trade_type.value,
+                            # 脏根过滤用前收（日线口径）：分钟根参考价低于
+                            # 前收×0.5 的整根跳过，避免 0.002 元这种脏根进入成交
+                            prev_close=prev_close_by_day.get(
+                                (order.stock_code, t.date())),
                         )
                         if _p_out.remaining > 0 and _p_out.status != "expired":
                             order.quantity = int(_p_out.remaining)
@@ -3749,7 +3753,7 @@ class BacktestEngine:
 
     def _fill_participation_day(self, *, participation, order, portfolio, engine,
                                 dispatcher, price_index, t, period, trades,
-                                exposure, side="BUY"):
+                                exposure, side="BUY", prev_close=None):
         """把一个订单按当日分钟切片成交（参与率模型，默认关；BUY/SELL 同一套）。
 
         成交价/费用/滑点**全部复用** ``SimulatedDispatcher`` + ``ExecutionEngine``：
@@ -3824,7 +3828,8 @@ class BacktestEngine:
         return participation.fill(
             order=order, day=t.date(), day_volume=day_volume,
             day_open=day_open, lot=lot, fill_fn=_fill_fn, bar_time=t,
-            total_cap_qty=_cap_qty, side=side)
+            total_cap_qty=_cap_qty, side=side,
+            prev_close=prev_close)
 
     def _limit_rule_for(self, code: str, t: datetime, stock_names, first_bar_date,
                         run_first_date, truncation_warned):
