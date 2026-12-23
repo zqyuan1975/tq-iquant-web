@@ -36,17 +36,25 @@ logger = logging.getLogger(__name__)
 
 #: 模型版本（写入 params_snapshot / validation_json，避免与旧结果混比）。
 #: v2（2026-12-23 晚）：bar 级额度改为「日级额度的日内分摊」，不再是
-#: 「ratio × 该 bar 量」——旧口径把 10% 乘了两次（日内实际只有全天约 0.21%），
-#: 与 v1 结果不可混比。
-PARTICIPATION_MODEL_VERSION = "daily_participation_v2"
+#: 「ratio × 该 bar 量」——旧口径把 10% 乘了两次（日内实际只有全天约 0.21%）。
+#: v3（2026-12-23 深夜）：补上 bar 级**物理上限**（k × 该切片自身成交量）、
+#: bar_share 默认大幅下调（0.10 → 0.004）、max_days 默认 3 → 1。
+#: v3 之前的结果（记录 23/25/27/28）与新口径不可混比。
+PARTICIPATION_MODEL_VERSION = "daily_participation_v3"
 
 DEFAULT_RATIO = Decimal("0.10")
 DEFAULT_GRANULARITY = "5m"
-DEFAULT_MAX_DAYS = 3
-#: 单根 bar 最多吃掉「当日剩余额度」的比例：日级额度是唯一约束，bar 级只是它的
-#: 日内分摊。默认 10% → 单 bar 约「1% 当日量」（5m 粒度下约为该 bar 自身量的
-#: 一半），正常单量 1~2 片完成；被额度约束的单按 10% 递减、日内多片/跨日完成。
-DEFAULT_BAR_SHARE = Decimal("0.10")
+#: 残量最多顺延几个交易日（0 = 不限）。默认 1 = 只允许当日完成：当日没做完的
+#: 残量直接作废（统计计 expired_signals），不再占用次日现金。
+DEFAULT_MAX_DAYS = 1
+#: 单根 bar 最多吃掉「当日剩余额度」的比例。默认 0.4%（≈1/240 当日额度）：
+#: 单切片参与率 ≈ bar_share × ratio × 48 ≈ 1.9%，冲击 ≈ 0.2% + 0.1×1.9% ≈ 0.39%，
+#: 与日线口径（记录 5/26 的 0.24%~0.39%）同量级。旧默认 10% 会让单根 5m bar
+#: 吃掉 4.8 倍自身成交量（实测记录 27 买均滑点 2.29%、年化 −2.4%）。
+DEFAULT_BAR_SHARE = Decimal("0.004")
+#: 单根 bar 的物理上限系数 k：单切片 ≤ k × 该切片自身成交量（默认 1.0 = 最多
+#: 吃掉该 bar 全部成交量；0 = 关闭该物理上限，退回 v2 行为）。
+DEFAULT_BAR_VOLUME_FACTOR = Decimal("1.0")
 #: 单笔切片最小金额（元）：低于它的切片不切（否则「最低佣金 5 元」会把成本打爆，
 #: 一笔 2000 元切片付 5 元佣金 = 25bps，模型会算出虚假的高成本）。
 DEFAULT_MIN_SLICE_AMOUNT = Decimal("20000")
@@ -87,6 +95,8 @@ class ParticipationConfig:
     min_slice_amount: Decimal = DEFAULT_MIN_SLICE_AMOUNT
     #: 单根 bar 可吃「当日剩余额度」的比例（0,1]（v2 分层参数）。
     bar_share: Decimal = DEFAULT_BAR_SHARE
+    #: bar 级物理上限系数 k：单切片 ≤ k × 该切片自身成交量（0=关闭，v3 参数）。
+    bar_volume_factor: Decimal = DEFAULT_BAR_VOLUME_FACTOR
     #: 分钟根目录（``vipdoc`` 或其父目录）；None = 由 reader 用引擎配置推导。
     minute_root: Optional[str] = None
 
@@ -118,6 +128,11 @@ class ParticipationConfig:
             getattr(portfolio, "participation_bar_share", None), DEFAULT_BAR_SHARE)
         if share is None or share <= 0 or share > 1:
             share = DEFAULT_BAR_SHARE
+        k_vol = _to_decimal(
+            getattr(portfolio, "participation_bar_volume_factor", None),
+            DEFAULT_BAR_VOLUME_FACTOR)
+        if k_vol is None or k_vol < 0:
+            k_vol = DEFAULT_BAR_VOLUME_FACTOR
         root = minute_root or getattr(portfolio, "minute_root", None)
         return cls(
             enabled=bool(getattr(portfolio, "daily_participation_enabled", False)),
@@ -126,6 +141,7 @@ class ParticipationConfig:
             max_days=max(max_days, 0),
             min_slice_amount=min_amt,
             bar_share=share,
+            bar_volume_factor=k_vol,
             minute_root=str(root) if root else None,
         )
 
@@ -138,6 +154,7 @@ class ParticipationConfig:
             "participation_max_days": int(self.max_days),
             "participation_min_slice_amount": float(self.min_slice_amount),
             "participation_bar_share": float(self.bar_share),
+            "participation_bar_volume_factor": float(self.bar_volume_factor),
             "minute_root": self.minute_root,
         }
 
@@ -371,6 +388,9 @@ class ParticipationBook:
             #: 被「父订单单笔金额上限」裁掉的股数与触发信号数（切片不得绕开上限）
             "amount_cap_dropped_qty": 0,
             "amount_cap_trimmed_signals": 0,
+            #: 被 bar 级物理上限（k × 该 bar 量）裁掉的股数与切片数（v3）
+            "bar_volume_capped_qty": 0,
+            "bar_volume_capped_slices": 0,
         }
         self._fallback_dates: List[str] = []
         self._price_source: Dict[str, int] = {"vwap": 0, "ohlc4": 0}
@@ -593,6 +613,34 @@ class ParticipationBook:
                     # 无前 5 日历史（新股/区间首日）：无日级额度可摊，退回
                     # 「该 bar 量 × ratio」这一保守物理口径（只会更少，不放大）。
                     bar_cap = int(cfg.ratio * Decimal(int(sl.volume)))
+                # v3 物理上限（2026-12-23 深夜修）：单切片 ≤ k × 该 bar 自身成交量。
+                # 没有这一层时，日级额度可以在**一根** 5m bar 里被吃干（bar_share=0.10
+                # 时最多吃掉 4.8 倍单 bar 量），线性冲击随即把参与率推到 15%~98%、
+                # 单笔滑点 2.29%（记录 27 实测），年化被拖到 −2.4%。k=0 关闭该上限。
+                if cfg.bar_volume_factor > 0:
+                    vol_cap = int(
+                        Decimal(int(sl.volume)) * cfg.bar_volume_factor) // lot * lot
+                    if vol_cap < bar_cap:
+                        _cut = bar_cap - vol_cap
+                        bar_cap = vol_cap
+                        self._stats_extra["bar_volume_capped_qty"] += _cut
+                        self._stats_extra["bar_volume_capped_slices"] += 1
+                        self.recorder.record(
+                            gate="participation_bar_volume_capped",
+                            layer="execution", action="clamp",
+                            portfolio_id=int(order.portfolio_id or 0),
+                            strategy_id=order.strategy_id, stock_code=code,
+                            bar_time=bar_time, requested_qty=bar_cap + _cut,
+                            final_qty=bar_cap,
+                            param_name="participation_bar_volume_factor",
+                            param_value=float(cfg.bar_volume_factor),
+                            actual_value=float(int(sl.volume)),
+                            message=("单根 bar 物理上限：本切片最多 %d 股 = %s × 该 bar "
+                                     "成交量 %d 股，裁掉 %d 股（继续顺延到后续 bar，不在"
+                                     "本 bar 成交）"
+                                     % (bar_cap, cfg.bar_volume_factor,
+                                        int(sl.volume), _cut)),
+                        )
                 bar_cap = bar_cap // lot * lot
                 if bar_cap <= 0:
                     continue
@@ -728,6 +776,7 @@ class ParticipationBook:
             "participation_max_days": int(self.config.max_days),
             "participation_min_slice_amount": float(self.config.min_slice_amount),
             "participation_bar_share": float(self.config.bar_share),
+            "participation_bar_volume_factor": float(self.config.bar_volume_factor),
             "signals_total": signals_total,
             #: 因容量被跨日的信号占比（跨日信号 / 全部信号）
             "carried_ratio": (self._stats_extra["carried_signals"] / signals_total

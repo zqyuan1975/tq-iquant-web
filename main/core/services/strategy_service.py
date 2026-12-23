@@ -171,12 +171,16 @@ def serialize_portfolio(db: Session, p: PortfolioStrategy) -> dict:
         "daily_participation_ratio": float(
             getattr(p, "daily_participation_ratio", None) or 0.10),
         "participation_bar_share": float(
-            getattr(p, "participation_bar_share", None) or 0.10),
+            getattr(p, "participation_bar_share", None) or 0.004),
+        "participation_bar_volume_factor": float(
+            getattr(p, "participation_bar_volume_factor", None)
+            if getattr(p, "participation_bar_volume_factor", None) is not None
+            else 1.0),
         "intraday_granularity": (
             getattr(p, "intraday_granularity", None) or "5m"),
         "participation_max_days": int(
-            getattr(p, "participation_max_days", 3) if
-            getattr(p, "participation_max_days", None) is not None else 3),
+            getattr(p, "participation_max_days", 1) if
+            getattr(p, "participation_max_days", None) is not None else 1),
         "participation_min_slice_amount": float(
             getattr(p, "participation_min_slice_amount", 20000)
             if getattr(p, "participation_min_slice_amount", None) is not None
@@ -281,7 +285,8 @@ def _apply_portfolio_fields(p: PortfolioStrategy, req) -> None:
     # 每日参与率 + 跨日累积（2026-12-23，默认关闭）：请求未携带 → 不动已有值；
     # 显式 False/0 是合法配置（关闭），必须原样落库而不是当成「未携带」。
     for _name in ("daily_participation_enabled", "daily_participation_ratio",
-                  "participation_bar_share", "intraday_granularity",
+                  "participation_bar_share", "participation_bar_volume_factor",
+                  "intraday_granularity",
                   "participation_max_days", "participation_min_slice_amount"):
         if _field_sent(req, _name) and getattr(req, _name, None) is not None:
             setattr(p, _name, getattr(req, _name))

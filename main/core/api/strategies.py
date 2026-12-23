@@ -227,6 +227,8 @@ class PortfolioCreate(BaseModel):
     daily_participation_enabled: bool | None = None
     daily_participation_ratio: float | None = None
     participation_bar_share: float | None = None
+    # v3：单切片 ≤ k × 该 bar 自身成交量（默认 1.0；0=关闭该物理上限）
+    participation_bar_volume_factor: float | None = None
     intraday_granularity: str | None = None
     participation_max_days: int | None = None
     participation_min_slice_amount: float | None = None
@@ -596,6 +598,10 @@ def _validate_portfolio(req: PortfolioCreate, db: Session) -> str | None:
     _p_share = getattr(req, "participation_bar_share", None)
     if _p_share is not None and not (0 < _p_share <= 1):
         return f"participation_bar_share 必须在 (0,1]，收到 {_p_share}"
+    _p_kvol = getattr(req, "participation_bar_volume_factor", None)
+    if _p_kvol is not None and not (0 <= _p_kvol <= 10):
+        return (f"participation_bar_volume_factor 必须在 [0,10]（0=关闭物理上限），"
+                f"收到 {_p_kvol}")
     if getattr(req, "intraday_granularity", None) not in (None, "5m", "1m"):
         return (f"intraday_granularity 仅支持 5m/1m（None=不改），"
                 f"收到 {getattr(req, 'intraday_granularity', None)!r}")

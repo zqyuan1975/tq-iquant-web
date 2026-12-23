@@ -103,9 +103,11 @@ class PortfolioStrategy(Base):
     #   daily_participation_ratio    日级参与率（当日累计上限 = 该比例 × 前 5 个
     #                                交易日日均量，默认 0.10；v2 起是唯一约束）
     #   participation_bar_share      单根 bar 最多吃掉「当日剩余额度」的比例
-    #                                （默认 0.10；日内分摊，不再与 bar 自身量相乘）
+    #                                （v3 默认 0.004；日内分摊，不再与 bar 自身量相乘）
+    #   participation_bar_volume_factor 单根 bar 的物理上限系数 k（v3 新增，默认
+    #                                1.0 = 单切片 ≤ k × 该 bar 自身成交量；0=关闭）
     #   intraday_granularity         日内成交粒度：5m（读 .lc5，默认）/ 1m（.lc1）
-    #   participation_max_days       残量最多顺延几个交易日（默认 3；0=不限）
+    #   participation_max_days       残量最多顺延几个交易日（v3 默认 1；0=不限）
     #   participation_min_slice_amount 单笔切片最小金额（默认 2 万元，避免最低佣金
     #                                把过碎切片的成本打爆）
     daily_participation_enabled = Column(
@@ -113,11 +115,13 @@ class PortfolioStrategy(Base):
     daily_participation_ratio = Column(
         Numeric(5, 4), default=0.10, server_default="0.1000", nullable=False)
     participation_bar_share = Column(
-        Numeric(5, 4), default=0.10, server_default="0.1000", nullable=False)
+        Numeric(5, 4), default=0.004, server_default="0.0040", nullable=False)
+    participation_bar_volume_factor = Column(
+        Numeric(5, 4), default=1.0, server_default="1.0000", nullable=False)
     intraday_granularity = Column(
         String(4), default="5m", server_default="5m", nullable=False)
     participation_max_days = Column(
-        Integer, default=3, server_default="3", nullable=False)
+        Integer, default=1, server_default="1", nullable=False)
     participation_min_slice_amount = Column(
         Numeric(15, 2), default=20000, server_default="20000.00", nullable=False)
     # W2 仓位模型：dynamic=按组合当前总净值分配策略资金（默认，随盈亏伸缩）；

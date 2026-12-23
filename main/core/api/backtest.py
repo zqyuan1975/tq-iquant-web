@@ -111,10 +111,12 @@ class BacktestRequest(BaseModel):
     # None=跟随组合配置（组合表新列），显式传值只对本次回测生效。开启后 BUY 按
     # 「日级参与率额度 + 日内 bar 分摊」切成多笔成交，残量跨交易日累积；
     # 关闭时（默认）撮合与改动前逐位一致。bar_share = 单 bar 可吃当日剩余额度
-    # 的比例（v2 分层参数，默认 0.10）。
+    # 的比例（v3 分层参数，默认 0.004）；bar_volume_factor = 单切片 ≤ k × 该 bar
+    # 自身成交量（v3 物理上限，默认 1.0；0=关闭）。
     daily_participation_enabled: bool | None = None
     daily_participation_ratio: float | None = None
     participation_bar_share: float | None = None
+    participation_bar_volume_factor: float | None = None
     intraday_granularity: str | None = None
     participation_max_days: int | None = None
     participation_min_slice_amount: float | None = None

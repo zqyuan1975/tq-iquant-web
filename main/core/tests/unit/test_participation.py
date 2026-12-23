@@ -81,8 +81,13 @@ CODE = "000001.SZ"
 
 
 def _cfg(**kw) -> ParticipationConfig:
+    # 夹具沿用 v2 分层口径（bar_share=0.10、物理上限关闭），使各用例的「日级额度
+    # 是唯一约束」断言保持可比；v3 新行为（默认 0.004 / k=1.0 / max_days=1）
+    # 由文件末尾「8. v3 物理上限与默认值」一节单独覆盖。
     params = dict(enabled=True, ratio=Decimal("0.10"), granularity="5m",
-                  max_days=3, min_slice_amount=Decimal("0"))
+                  max_days=3, min_slice_amount=Decimal("0"),
+                  bar_share=Decimal("0.10"),
+                  bar_volume_factor=Decimal("0"))
     params.update(kw)
     return ParticipationConfig(**params)
 
@@ -339,7 +344,7 @@ def test_day_cap_exhausted_and_carried_counters(tmp_path):
     assert res["day_cap_exhausted"] >= 1
     assert res["carried_signals"] == 1 and res["carried_ratio"] == 1.0
     assert res["participation_bar_share"] == 0.1
-    assert res["model_version"] == "daily_participation_v2"
+    assert res["model_version"] == "daily_participation_v3"
 
 
 def test_total_cap_limits_parent_order(tmp_path):
@@ -547,6 +552,7 @@ def test_enabled_splits_buy_into_minute_slices(tmp_path):
     port, ctx = _make_portfolio(
         daily_participation_enabled=True,
         daily_participation_ratio=Decimal("0.10"),
+        participation_bar_share=Decimal("0.10"),
         intraday_granularity="5m",
         participation_max_days=3,
         participation_min_slice_amount=Decimal("0"),
@@ -562,3 +568,98 @@ def test_enabled_splits_buy_into_minute_slices(tmp_path):
     # 每日上限 = 10% × 前一日量(20000) = 2000 股
     assert sum(t.quantity for t in buys) <= 2000
     assert stats["daily_participation_max"] is not None
+
+
+# --------------------------------------------------------------------------
+# 8. v3：bar 级物理上限 + 默认值
+# --------------------------------------------------------------------------
+
+def test_bar_volume_cap_limits_slice_to_own_bar_volume(tmp_path):
+    """v3 物理上限：单切片 ≤ k × 该 bar 自身成交量（k=1.0，记录 27 的缺陷）。
+
+    夹具：48 根 5m、每根 1000 股、前 5 日均量 200000 股、ratio=0.1 →
+    当日额度 20000 股；bar_share=0.10 → 单 bar 名义上限 2000 股。没有物理上限时
+    一根 bar 会吃掉自身 2 倍量（记录 27 实测 4.8 倍），有上限后每片 ≤ 1000 股。
+    """
+    write_minute_file(tmp_path, CODE, five_min_rows(D2, volume=1000), "lc5")
+    rec = DecisionRecorder()
+    book = _book(tmp_path, ref={(CODE, D2): 200000}, recorder=rec,
+                 cfg=_cfg(bar_volume_factor=Decimal("1.0")))
+    log = _FillLog()
+    out = book.fill(order=_order(20000), day=D2, day_volume=48000, day_open=None,
+                    lot=100, fill_fn=log, bar_time=datetime(2026, 7, 30))
+
+    assert out.filled_qty == 20000                 # 当日额度仍全部用完
+    assert all(q == 1000 for q, _p, _v in log.calls)   # 每片 = k × bar 量
+    assert len(log.calls) == 20
+    res = book.result()
+    # 第 20 片时当日额度只剩 1000 股，已等于 k×bar 量，无需再裁 → 19 次留痕
+    assert res["bar_volume_capped_slices"] == 19
+    assert res["bar_volume_capped_qty"] == 19000   # 每片被裁 2000-1000
+    assert "participation_bar_volume_capped" in [e.gate for e in rec.drain()]
+
+
+def test_bar_volume_factor_zero_restores_unbounded_slices(tmp_path):
+    """k=0 → 关闭物理上限，退回 v2 行为（单 bar 可吃多倍自身量）。"""
+    write_minute_file(tmp_path, CODE, five_min_rows(D2, volume=1000), "lc5")
+    rec = DecisionRecorder()
+    book = _book(tmp_path, ref={(CODE, D2): 200000}, recorder=rec,
+                 cfg=_cfg(bar_volume_factor=Decimal("0")))
+    log = _FillLog()
+    out = book.fill(order=_order(20000), day=D2, day_volume=48000, day_open=None,
+                    lot=100, fill_fn=log, bar_time=datetime(2026, 7, 30))
+
+    assert out.filled_qty == 20000
+    assert all(q == 2000 for q, _p, _v in log.calls)   # 2 倍自身 bar 量
+    assert len(log.calls) == 10
+    res = book.result()
+    assert res["bar_volume_capped_slices"] == 0
+    assert res["bar_volume_capped_qty"] == 0
+    assert "participation_bar_volume_capped" not in [e.gate for e in rec.drain()]
+
+
+def test_max_days_one_expires_partial_fill_on_first_day(tmp_path):
+    """max_days=1：残量不跨日，当日没做完即作废并释放预留现金。"""
+    write_minute_file(tmp_path, CODE,
+                      five_min_rows(D2) + five_min_rows(D3), "lc5")
+    rec = DecisionRecorder()
+    book = _book(tmp_path, ref={(CODE, D2): 10000, (CODE, D3): 10000},
+                 recorder=rec, cfg=_cfg(max_days=1))
+    order = _order(5000)
+    order.participation_origin_qty = 5000
+    order.participation_first_day = D2
+
+    out = book.fill(order=order, day=D2, day_volume=100000, day_open=None,
+                    lot=100, fill_fn=_FillLog(), bar_time=datetime(2026, 7, 30))
+    assert out.status == "expired"
+    assert out.filled_qty == 1000 and out.remaining == 0
+    assert out.days_used == 1
+    assert book.reserved_cash() == Decimal("0")        # 作废即释放，不再占现金
+    res = book.result()
+    assert res["expired_signals"] == 1
+    assert res["fill_days"] == 1                       # 次日不再成交
+    assert "participation_expired" in [e.gate for e in rec.drain()]
+
+
+def test_defaults_consistent_across_layers():
+    """v3 默认值四处一致：模型、服务层常量、内存组合、ORM 列。"""
+    from core.engine import participation as P
+    from core.models.portfolio_strategy import PortfolioStrategy as PS
+    from core.services import backtest_service as S
+
+    port, _ctx = _make_portfolio()
+    assert float(P.DEFAULT_BAR_SHARE) == 0.004
+    assert S.PARTICIPATION_DEFAULT_BAR_SHARE == 0.004
+    assert float(port.participation_bar_share) == 0.004
+    assert float(str(PS.__table__.c.participation_bar_share.server_default.arg)) == 0.004
+
+    assert float(P.DEFAULT_BAR_VOLUME_FACTOR) == 1.0
+    assert S.PARTICIPATION_DEFAULT_BAR_VOLUME_FACTOR == 1.0
+    assert float(port.participation_bar_volume_factor) == 1.0
+    assert float(str(
+        PS.__table__.c.participation_bar_volume_factor.server_default.arg)) == 1.0
+
+    assert P.DEFAULT_MAX_DAYS == 1
+    assert S.PARTICIPATION_DEFAULT_MAX_DAYS == 1
+    assert port.participation_max_days == 1
+    assert int(str(PS.__table__.c.participation_max_days.server_default.arg)) == 1

@@ -136,14 +136,18 @@ def assemble_portfolio(
         try:
             port.participation_max_days = max(int(_p_days), 0)
         except (TypeError, ValueError):
-            port.participation_max_days = 3
+            port.participation_max_days = 1
     _p_min = getattr(ps, "participation_min_slice_amount", None)
     if _p_min is not None:
         port.participation_min_slice_amount = Decimal(str(_p_min))
-    # v2 分层：单根 bar 最多吃掉「当日剩余额度」的比例（默认 10%）
+    # v2 分层：单根 bar 最多吃掉「当日剩余额度」的比例（v3 默认 0.4%）
     _p_share = getattr(ps, "participation_bar_share", None)
     if _p_share is not None:
         port.participation_bar_share = Decimal(str(_p_share))
+    # v3 物理上限：单切片 ≤ k × 该 bar 自身成交量（默认 1.0；0=关闭）
+    _p_kvol = getattr(ps, "participation_bar_volume_factor", None)
+    if _p_kvol is not None:
+        port.participation_bar_volume_factor = Decimal(str(_p_kvol))
     # W2 现金管理增强（预留触发点，默认关）：仅记决策事件，不产生订单
     port.cash_enhance_enabled = bool(getattr(ps, "cash_enhance_enabled", False))
     _ce_eq = getattr(ps, "cash_enhance_equity_threshold", None)
