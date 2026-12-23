@@ -293,6 +293,15 @@ const BACKEND_GATES = [
   'rotation_replaced', 'rotation_signal_weak', 'submit_error',
   'volume_cap', 'volume_residual',
   'account_risk_halt', 'global_emergency', 'global_emergency_dry_run',
+  // 等权 / 参与率 / 容量模型（2026-12-23）
+  'equal_weight_batch', 'equal_weight_allocate', 'single_position_over_cap',
+  'participation_fill', 'participation_sell_fill',
+  'participation_defer', 'participation_sell_defer',
+  'participation_expired', 'participation_sell_expired',
+  'participation_sell_blocked', 'participation_bar_volume_capped',
+  'participation_amount_capped', 'participation_buy_cancelled_by_sell',
+  'participation_daily_fallback', 'participation_no_history',
+  'minute_slice_rejected', 'volume_limit_ignored_by_capacity_model',
 ]
 const BACKEND_ACTIONS = [
   'alert', 'apply', 'approve', 'block', 'cancel', 'cancel_requeue', 'error',
@@ -323,6 +332,29 @@ describe('后端 token 的中文标签契约', () => {
     for (const action of BACKEND_ACTIONS) {
       expect(ACTION_LABEL[action], `缺 action 标签: ${action}`).toBeTruthy()
     }
+  })
+
+  // 等权 / 参与率 / 容量模型（2026-12-23）：事件表不得露出英文 key
+  it('等权与参与率事件的中文标签', () => {
+    expect(gateLabel('equal_weight_batch')).toBe('等权批次定量')
+    expect(gateLabel('equal_weight_allocate')).toBe('等权批次分配')
+    expect(gateLabel('single_position_over_cap')).toBe('超单仓上限（只告警不削仓）')
+    expect(ACTION_LABEL.price_drift).toBe('价格漂移')
+    expect(ACTION_LABEL.buy_stacking).toBe('买入叠加')
+    expect(gateLabel('participation_fill')).toBe('参与率成交（买入）')
+    expect(gateLabel('participation_sell_fill')).toBe('参与率成交（卖出）')
+    expect(gateLabel('participation_defer')).toBe('参与率残量顺延（买入）')
+    expect(gateLabel('participation_sell_defer')).toBe('参与率残量顺延（卖出）')
+    expect(gateLabel('participation_expired')).toBe('参与率残量作废（买入）')
+    expect(gateLabel('participation_sell_expired')).toBe('参与率残量作废（卖出）')
+    expect(gateLabel('participation_sell_blocked')).toBe('参与率卖出不可卖')
+    expect(gateLabel('participation_bar_volume_capped')).toBe('单 bar 物理上限钳量')
+    expect(gateLabel('minute_slice_rejected')).toBe('分钟脏根整根跳过')
+    expect(gateLabel('participation_buy_cancelled_by_sell')).toBe('同日卖出取消买单')
+    expect(gateLabel('volume_limit_ignored_by_capacity_model')).toBe('量闸被容量模型替代')
+    expect(ACTION_LABEL.fill).toBe('成交')
+    // 未登记 gate 仍回退原始 key
+    expect(gateLabel('participation_unknown_x')).toBe('participation_unknown_x')
   })
 })
 

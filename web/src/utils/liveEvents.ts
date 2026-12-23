@@ -280,6 +280,26 @@ export const GATE_LABEL: Record<string, string> = {
   account_risk_halt: '账户风控拦截',
   global_emergency: '全局应急开关',
   global_emergency_dry_run: '全局应急开关演练',
+  // 不设持仓上限 + 动态等权 / 超单仓告警（2026-12-23）
+  equal_weight_batch: '等权批次定量',
+  equal_weight_allocate: '等权批次分配',
+  single_position_over_cap: '超单仓上限（只告警不削仓）',
+  // 每日参与率 + 跨日累积（2026-12-23，买卖两侧同名不同前缀）
+  participation_fill: '参与率成交（买入）',
+  participation_sell_fill: '参与率成交（卖出）',
+  participation_defer: '参与率残量顺延（买入）',
+  participation_sell_defer: '参与率残量顺延（卖出）',
+  participation_expired: '参与率残量作废（买入）',
+  participation_sell_expired: '参与率残量作废（卖出）',
+  participation_sell_blocked: '参与率卖出不可卖',
+  participation_bar_volume_capped: '单 bar 物理上限钳量',
+  participation_amount_capped: '参与率单笔金额上限',
+  participation_buy_cancelled_by_sell: '同日卖出取消买单',
+  participation_daily_fallback: '参与率缺分钟数据兜底',
+  participation_no_history: '参与率无历史量放行',
+  minute_slice_rejected: '分钟脏根整根跳过',
+  // 容量模型替代成交量闸（2026-12-23）
+  volume_limit_ignored_by_capacity_model: '量闸被容量模型替代',
 }
 
 // 闸门层 → 中文
@@ -404,6 +424,10 @@ export const ACTION_LABEL: Record<string, string> = {
   release_error: '释放失败',
   rollback: '回滚',
   split: '拆单',
+  // 等权 / 参与率（2026-12-23）
+  fill: '成交',
+  price_drift: '价格漂移',
+  buy_stacking: '买入叠加',
 }
 
 /** 闸门代码 → 中文标签（未知 gate 回退原代码）。 */
