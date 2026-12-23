@@ -12,14 +12,14 @@
 - ``equal_weight_min_position_amount`` 等权单笔最小金额（默认 2000 元）
 - ``equal_weight_batch_version``       等权批次口径版本（审计用）
 
-Revision ID: p3q4r5s6t7u8
+Revision ID: q4e5w6r7t8y9
 Revises: n2o3p4q5r6s7
 Create Date: 2026-12-23
 """
 from alembic import op
 import sqlalchemy as sa
 
-revision = "p3q4r5s6t7u8"
+revision = "q4e5w6r7t8y9"
 down_revision = "n2o3p4q5r6s7"
 branch_labels = None
 depends_on = None
