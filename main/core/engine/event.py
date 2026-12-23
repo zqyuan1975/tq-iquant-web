@@ -93,6 +93,14 @@ class OrderEvent:
     # 不再被任何闸门/切片修改。实盘落 live_orders.orig_quantity，用于逐笔
     # 「目标股数 / 累计成交股数」复现误差对照；0 = 未采集（回测/旧路径）。
     target_quantity: int = 0
+    # 每日参与率模型（2026-12-23，默认关闭）：残量跨日累积状态。
+    #   participation_days_used = 已消耗的「可交易日」数（停牌/无分钟数据日不消耗）；
+    #   participation_first_day = 该信号链首个交易日（统计「平均成交天数」用）；
+    #   participation_origin_qty = 信号原始目标股数（残量事件里 requested 用）。
+    # 三者恒为 0/None 时表示该单从未进入参与率链路（关闭时逐位等于旧行为）。
+    participation_days_used: int = 0
+    participation_first_day: Optional[date] = None
+    participation_origin_qty: int = 0
 
 
 @dataclass

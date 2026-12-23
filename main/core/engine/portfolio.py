@@ -313,6 +313,23 @@ class Portfolio:
         self.capacity_impact_cap: Decimal = Decimal("0.05")
         # 残量顺延切片 TTL（根 bar）：超期作废，不整单拒绝
         self.capacity_slice_ttl_bars: int = 3
+        # 每日参与率 + 跨日累积成交模型（2026-12-23，全部默认关闭）：开启后 BUY
+        # 按「单 bar 参与率 + 前 5 日均量当日上限」切成多笔成交，残量跨交易日累积。
+        # 关闭时引擎不创建 book、不读分钟文件，撮合逐位等于改动前行为。
+        #   daily_participation_ratio：单 bar 与该 bar 量的比例 / 当日累计与前 5 日
+        #     均量的比例（同一比例，默认 10%）；
+        #   intraday_granularity：日内成交粒度 "5m"（默认，读 .lc5）或 "1m"（.lc1）；
+        #   participation_max_days：残量最多顺延几个交易日（默认 3，0=不限）；
+        #   participation_min_slice_amount：单笔切片最小金额（默认 2 万元，避免
+        #     最低佣金把过碎切片成本打爆）。
+        self.daily_participation_enabled: bool = False
+        self.daily_participation_ratio: Decimal = Decimal("0.10")
+        self.intraday_granularity: str = "5m"
+        self.participation_max_days: int = 3
+        self.participation_min_slice_amount: Decimal = Decimal("20000")
+        #: 本地分钟根目录（vipdoc 或其父目录）；None = 由 run_options.minute_root
+        #: 或服务层配置提供。参与率模型只读该目录，不发起任何网络/接口取数。
+        self.minute_root: Optional[str] = None
         # 费用预留（可选，默认关）：开启后买入资金审批含佣金，防现金为负。
         # 经 setter 同步 account.buy_fee_cfg（见下方 property）。
         self._fee_reserve_enabled: bool = False

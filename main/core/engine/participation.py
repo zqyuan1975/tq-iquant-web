@@ -1,0 +1,645 @@
+"""每日参与率 + 跨日累积成交模型（默认关闭）。
+
+为什么需要它：现有撮合把「上一 bar 的信号」在下一根 bar 按开盘价一次性成交，
+只要成交量闸/容量模型放行就是全额成交。真实账户做不到——单票日成交额里能吃到
+的比例有限，大单必须拆成多日、多笔，且拆单会带来额外成本（每笔最低佣金）。
+
+本模块只做**成交实现层**的一件事：把一笔 BUY 按「单根 bar 成交量占比 + 当日累计
+占比」切成若干切片，逐切片成交，未完成部分跨交易日累积（残量顺延）。价格/费用/
+滑点仍走既有 ``SimulatedDispatcher`` / ``ExecutionEngine``，不另开一套成本口径。
+
+无前视的两条硬约束：
+  1) 单根 bar 的可成交上限 = ``ratio × 该 bar 成交量``——bar 已闭合才有成交量，
+     用它是合法的；
+  2) **当日累计上限 = ratio × 前 5 个交易日日均成交量**（``build_volume_ref_by_day``，
+     严格早于当日）。当日全天成交量在盘中是未来信息，绝不能用它给当日额度定上限
+     ——这正是「用当日量算当日额度」的模型常见的隐性前视。
+
+默认关闭时本模块不参与任何计算（引擎侧整段 if 跳过），逐位等于旧行为。
+"""
+from __future__ import annotations
+
+from collections import OrderedDict
+from dataclasses import dataclass
+from datetime import date
+from decimal import Decimal, InvalidOperation
+from pathlib import Path
+from typing import Callable, Dict, List, Optional, Tuple
+
+import logging
+
+import numpy as np
+
+from .market_rules import exchange_dir_for_code
+
+logger = logging.getLogger(__name__)
+
+#: 模型版本（写入 params_snapshot / validation_json，避免与旧结果混比）。
+PARTICIPATION_MODEL_VERSION = "daily_participation_v1"
+
+DEFAULT_RATIO = Decimal("0.10")
+DEFAULT_GRANULARITY = "5m"
+DEFAULT_MAX_DAYS = 3
+#: 单笔切片最小金额（元）：低于它的切片不切（否则「最低佣金 5 元」会把成本打爆，
+#: 一笔 2000 元切片付 5 元佣金 = 25bps，模型会算出虚假的高成本）。
+DEFAULT_MIN_SLICE_AMOUNT = Decimal("20000")
+
+#: 周期 → (vipdoc 子目录, 扩展名)。5m 直接读原生 ``.lc5``（TDX 已按 5 分钟落盘，
+#: 不再由 1m 聚合，省一次全文件解析）；``1m`` 读 ``.lc1``。
+_BAR_FILE = {"1m": ("minline", "lc1"), "5m": ("fzline", "lc5")}
+
+#: 通达信分钟记录（32 字节，小端）：date/minute 为编码整数，amount 单位元，
+#: volume 单位**股**（与平台日线 Volume 同量纲，不做手→股换算）。
+_LC_REC = np.dtype([
+    ("date", "<u2"), ("minute", "<u2"),
+    ("open", "<f4"), ("high", "<f4"), ("low", "<f4"), ("close", "<f4"),
+    ("amount", "<f4"), ("volume", "<u4"), ("reserved", "<i4"),
+])
+
+#: 时间轴过滤：集合竞价前的记录（< 09:25）不参与成交切片。
+_AUCTION_MINUTE = 9 * 60 + 25
+
+
+def _to_decimal(value, default=None) -> Optional[Decimal]:
+    if value is None:
+        return default
+    try:
+        return Decimal(str(value))
+    except (InvalidOperation, ValueError, TypeError):
+        return default
+
+
+@dataclass
+class ParticipationConfig:
+    """参与率模型的 5 个参数（全部默认关闭/保守值）。"""
+
+    enabled: bool = False
+    ratio: Decimal = DEFAULT_RATIO
+    granularity: str = DEFAULT_GRANULARITY
+    max_days: int = DEFAULT_MAX_DAYS
+    min_slice_amount: Decimal = DEFAULT_MIN_SLICE_AMOUNT
+    #: 分钟根目录（``vipdoc`` 或其父目录）；None = 由 reader 用引擎配置推导。
+    minute_root: Optional[str] = None
+
+    @classmethod
+    def from_portfolio(cls, portfolio, minute_root: Optional[str] = None
+                       ) -> "ParticipationConfig":
+        """从内存组合装配（字段缺失/非法一律回落默认，不抛错）。"""
+        if portfolio is None:
+            return cls()
+        gran = str(getattr(portfolio, "intraday_granularity", None)
+                   or DEFAULT_GRANULARITY).lower()
+        if gran not in _BAR_FILE:
+            gran = DEFAULT_GRANULARITY
+        ratio = _to_decimal(getattr(portfolio, "daily_participation_ratio", None),
+                            DEFAULT_RATIO)
+        if ratio is None or ratio <= 0 or ratio > 1:
+            ratio = DEFAULT_RATIO
+        min_amt = _to_decimal(
+            getattr(portfolio, "participation_min_slice_amount", None),
+            DEFAULT_MIN_SLICE_AMOUNT)
+        if min_amt is None or min_amt < 0:
+            min_amt = DEFAULT_MIN_SLICE_AMOUNT
+        try:
+            max_days = int(getattr(portfolio, "participation_max_days",
+                                   DEFAULT_MAX_DAYS))
+        except (TypeError, ValueError):
+            max_days = DEFAULT_MAX_DAYS
+        root = minute_root or getattr(portfolio, "minute_root", None)
+        return cls(
+            enabled=bool(getattr(portfolio, "daily_participation_enabled", False)),
+            ratio=ratio,
+            granularity=gran,
+            max_days=max(max_days, 0),
+            min_slice_amount=min_amt,
+            minute_root=str(root) if root else None,
+        )
+
+    def to_dict(self) -> dict:
+        return {
+            "model_version": PARTICIPATION_MODEL_VERSION,
+            "enabled": bool(self.enabled),
+            "daily_participation_ratio": float(self.ratio),
+            "intraday_granularity": self.granularity,
+            "participation_max_days": int(self.max_days),
+            "participation_min_slice_amount": float(self.min_slice_amount),
+            "minute_root": self.minute_root,
+        }
+
+
+@dataclass(frozen=True)
+class MinuteSlice:
+    """一根分钟/5 分钟 bar 的成交切片事实。"""
+    label: str          # 桶末标签 "HH:MM"
+    price: Decimal      # 成交均价近似
+    volume: int         # 该 bar 成交量（股）
+    price_source: str   # "vwap"（金额/量）或 "ohlc4"（(O+H+L+C)/4 兜底）
+
+
+def _date_key(d: date) -> int:
+    return d.year * 10000 + d.month * 100 + d.day
+
+
+class MinuteSliceReader:
+    """按 (代码, 交易日) 读取本地分钟根，切成成交切片。
+
+    只读 ``vipdoc``，不写盘、不改缓存文件；每票首次访问时**扫一遍日期列**建立
+    「交易日 → 行区间」索引（交易日约 1.3k 个，索引几 KB），此后按日取行区间，
+    内存增量与票数无关（mmap 只保留最近 ``mmap_cache`` 个）。
+    """
+
+    def __init__(self, root: Optional[str], *, mmap_cache: int = 512):
+        self.root = Path(root) if root else None
+        self._index: Dict[Tuple[str, str], Optional[tuple]] = {}
+        self._mm: "OrderedDict[Tuple[str, str], np.memmap]" = OrderedDict()
+        self._mm_limit = max(int(mmap_cache), 1)
+        #: 缺文件/缺当日的票与周期（供结果里的可观测性统计）
+        self.missing: Dict[str, int] = {}
+
+    # ---------- 路径与索引 ----------
+
+    @staticmethod
+    def path_for(root: Optional[Path], code: str, granularity: str
+                 ) -> Optional[Path]:
+        if root is None:
+            return None
+        sub = _BAR_FILE.get(granularity)
+        if sub is None:
+            return None
+        market = exchange_dir_for_code(code)
+        if market is None:
+            return None
+        folder, ext = sub
+        return root / market / folder / ("%s%s.%s" % (market, code, ext))
+
+    def _mmap(self, key: Tuple[str, str], path: Path, n: int) -> np.memmap:
+        mm = self._mm.get(key)
+        if mm is not None:
+            self._mm.move_to_end(key)
+            return mm
+        mm = np.memmap(str(path), dtype=_LC_REC, mode="r", shape=(n,))
+        self._mm[key] = mm
+        while len(self._mm) > self._mm_limit:
+            self._mm.popitem(last=False)
+        return mm
+
+    def _day_index(self, code: str, granularity: str) -> Optional[tuple]:
+        """(days, starts, n)：``days`` 升序、``starts`` 为各日起始行号。"""
+        key = (code, granularity)
+        if key in self._index:
+            hit = self._index[key]
+            return hit
+        path = self.path_for(self.root, code, granularity)
+        result: Optional[tuple] = None
+        if path is not None and path.is_file():
+            size = path.stat().st_size
+            n = size // _LC_REC.itemsize
+            if n > 0:
+                mm = np.memmap(str(path), dtype=_LC_REC, mode="r", shape=(n,))
+                raw = np.asarray(mm["date"], dtype=np.int64)
+                keys = ((raw // 2048 + 2004) * 10000
+                        + ((raw % 2048) // 100) * 100 + (raw % 2048) % 100)
+                if keys.size:
+                    # 合法年份之外的记录（个别文件的头部/尾部垃圾）不参与索引：
+                    # 先压在合法范围内，再按「与前一行不同」切日边界。
+                    keys = np.clip(keys, 19900101, 21001231)
+                    keys = np.maximum.accumulate(keys)
+                    change = np.flatnonzero(keys[1:] != keys[:-1]) + 1
+                    starts = np.concatenate((np.array([0], dtype=np.int64), change))
+                    result = (keys[starts], starts, n)
+                del mm
+        elif path is not None:
+            self.missing[granularity] = self.missing.get(granularity, 0) + 1
+        self._index[key] = result
+        return result
+
+    # ---------- 取数 ----------
+
+    def slices_for(self, code: str, day: date, granularity: str
+                   ) -> Optional[List[MinuteSlice]]:
+        """当日成交切片（按标签升序）；``None`` = 无该日分钟数据。
+
+        返回空列表 = 文件有该日但**全部零量**（停牌假根），与 None 区分开：
+        前者是「停牌」，后者是「没有数据」（引擎分别留痕，绝不静默）。
+        """
+        idx = self._day_index(code, granularity)
+        if idx is None:
+            return None
+        days, starts, n = idx
+        want = _date_key(day)
+        pos = int(np.searchsorted(days, want, side="left"))
+        if pos >= len(days) or int(days[pos]) != want:
+            return None
+        begin = int(starts[pos])
+        end = int(starts[pos + 1]) if pos + 1 < len(starts) else n
+        key = (code, granularity)
+        path = self.path_for(self.root, code, granularity)
+        if path is None:
+            return None
+        mm = self._mmap(key, path, n)
+        block = mm[begin:end]
+        minutes = np.asarray(block["minute"], dtype=np.int64)
+        keep = minutes >= _AUCTION_MINUTE
+        if not keep.any():
+            return []
+        block = block[keep]
+        minutes = minutes[keep]
+        open_ = np.asarray(block["open"], dtype=np.float64)
+        high = np.asarray(block["high"], dtype=np.float64)
+        low = np.asarray(block["low"], dtype=np.float64)
+        close = np.asarray(block["close"], dtype=np.float64)
+        amount = np.asarray(block["amount"], dtype=np.float64)
+        volume = np.asarray(block["volume"], dtype=np.int64)
+        # 成交均价近似（标注口径用）：有量价 → 量加权均价（VWAP）；
+        # 缺金额（amount<=0）但四价齐全 → (O+H+L+C)/4。
+        vwap_ok = (amount > 0) & (volume > 0)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            vwap = np.where(vwap_ok, amount / np.maximum(volume, 1), 0.0)
+        ohlc4 = (open_ + high + low + close) / 4.0
+        prices = np.where(vwap_ok, vwap, ohlc4)
+        out: List[MinuteSlice] = []
+        for i in range(len(prices)):
+            price = float(prices[i])
+            if not (price > 0):
+                continue
+            mm_i = int(minutes[i])
+            out.append(MinuteSlice(
+                label="%02d:%02d" % (mm_i // 60, mm_i % 60),
+                price=Decimal(repr(round(price, 4))),
+                volume=int(volume[i]),
+                price_source="vwap" if bool(vwap_ok[i]) else "ohlc4",
+            ))
+        return out
+
+
+def _percentile(sorted_values: List[float], q: float) -> Optional[float]:
+    """最近秩分位（无插值，样本少时也稳定）。"""
+    if not sorted_values:
+        return None
+    if q <= 0:
+        return sorted_values[0]
+    idx = int(round(q * (len(sorted_values) - 1)))
+    idx = min(max(idx, 0), len(sorted_values) - 1)
+    return sorted_values[idx]
+
+
+@dataclass
+class FillOutcome:
+    """一次「当日填充尝试」的结果（引擎据此决定是否把残量挂回队列）。"""
+    status: str                 # filled / deferred / expired / suspended / no_data
+    filled_qty: int = 0         # 当日成交股数
+    remaining: int = 0          # 尚未成交股数（需回队时 > 0）
+    days_used: int = 0          # 累计已消耗的「可交易日」数
+    slices: int = 0             # 当日实际成交切片笔数
+
+
+class ParticipationBook:
+    """跨日残量账本：现金预留、切片规划、决策事件与统计。
+
+    只接管 **BUY**。SELL 的残量仍由既有 ``risk_sell_residual`` / 容量模型机制
+    处理，避免同一笔卖单被两套残量逻辑重复计数（卖出还牵动 T+1 可用股数与风控
+    统计，另开一套口径风险远大于收益）。
+    """
+
+    def __init__(self, config: ParticipationConfig, recorder,
+                 volume_ref_by_day: Dict[tuple, int],
+                 cost_params: Optional[dict] = None,
+                 reader: Optional[MinuteSliceReader] = None):
+        self.config = config
+        self.recorder = recorder
+        self.volume_ref_by_day = volume_ref_by_day or {}
+        self.reader = reader or MinuteSliceReader(config.minute_root)
+        params = cost_params or {}
+        self._min_commission = _to_decimal(
+            params.get("min_commission"), Decimal("5")) or Decimal("5")
+        self._buy_rate = _to_decimal(
+            params.get("buy_commission_rate"), Decimal("0.00025")) or Decimal("0")
+        self._transfer_rate = _to_decimal(
+            params.get("transfer_fee_rate"), Decimal("0.00001")) or Decimal("0")
+        #: (策略, 代码) → 残量现金预留（剩余股数 × 最后成交价 + 预估费用）
+        self._reserved: Dict[Tuple[int, str], Decimal] = {}
+        #: (策略, 代码, 首日) → 信号级统计（成交天数/股数）
+        self._signals: Dict[tuple, dict] = {}
+        self._stats = {
+            "fill_days": 0,
+            "defer_days": 0,
+            "suspended_days": 0,
+            "no_data_days": 0,
+            "fallback_days": 0,
+            "no_history_days": 0,
+            "fill_trades": 0,
+            "filled_qty": 0,
+            "expired_signals": 0,
+            "cancelled_signals": 0,
+            "completed_signals": 0,
+        }
+        self._daily_rates: List[float] = []
+        self._fallback_dates: List[str] = []
+        self._price_source: Dict[str, int] = {"vwap": 0, "ohlc4": 0}
+        self._fill_days_per_signal: List[int] = []
+
+    # ---------- 现金预留 ----------
+
+    @staticmethod
+    def reservation_key(order) -> Tuple[int, str]:
+        return (int(order.strategy_id), str(order.stock_code))
+
+    def reserved_cash(self, exclude: Optional[Tuple[int, str]] = None) -> Decimal:
+        total = Decimal("0")
+        for key, value in self._reserved.items():
+            if exclude is not None and key == exclude:
+                continue
+            total += value
+        return total
+
+    def _reserve(self, key, qty: int, price: Optional[Decimal]) -> None:
+        if qty <= 0:
+            self._reserved.pop(key, None)
+            return
+        if price is None or price <= 0:
+            # 价格未知（当日无开盘价/首次顺延）：沿用上次预留，绝不凭空释放占用。
+            return
+        notional = Decimal(qty) * price
+        fees = max(self._min_commission,
+                   notional * (self._buy_rate + self._transfer_rate))
+        self._reserved[key] = notional + fees
+
+    # ---------- 信号级统计 ----------
+
+    def _signal(self, order, day: date) -> dict:
+        first_day = getattr(order, "participation_first_day", None) or day
+        key = (int(order.strategy_id), str(order.stock_code), first_day)
+        item = self._signals.get(key)
+        if item is None:
+            item = {
+                "first_day": first_day,
+                "origin_qty": int(getattr(order, "participation_origin_qty", 0)
+                                  or order.quantity),
+                "filled_qty": 0,
+                "fill_days": 0,
+                "last_day": day,
+                "status": "open",
+            }
+            self._signals[key] = item
+        item["last_day"] = day
+        return item
+
+    def _close_signal(self, item: dict, status: str) -> None:
+        if item is None or item["status"] != "open":
+            return
+        item["status"] = status
+        self._fill_days_per_signal.append(max(int(item["fill_days"]), 1))
+
+    # ---------- 主动作：当日填充 ----------
+
+    def fill(
+        self,
+        *,
+        order,
+        day: date,
+        day_volume: Optional[float],
+        day_open: Optional[Decimal],
+        lot: int,
+        fill_fn: Callable[[int, Decimal, int], Optional[object]],
+        bar_time=None,
+    ) -> FillOutcome:
+        """对一个 BUY 订单执行当日切片填充。
+
+        ``fill_fn(qty, price, bar_volume)`` 由引擎提供：把本切片的价格/量喂给
+        dispatcher 并调用 ``ExecutionEngine.execute``，返回成交事件或 None。
+        """
+        cfg = self.config
+        code = str(order.stock_code)
+        key = self.reservation_key(order)
+        remaining = int(order.quantity)
+        if remaining <= 0:
+            return FillOutcome("filled", 0, 0)
+        lot = max(int(lot or 1), 1)
+        item = self._signal(order, day)
+        days_used = int(getattr(order, "participation_days_used", 0) or 0)
+        origin_qty = remaining
+
+        prev5d = self.volume_ref_by_day.get((code, day))
+        day_cap = None
+        if prev5d and prev5d > 0:
+            day_cap = int(cfg.ratio * Decimal(int(prev5d))) // lot * lot
+        else:
+            # 无前 5 日历史（新股/区间首日）：当日额度 fail-open（只受单 bar 限制），
+            # 留事件说明，绝不静默当作「无限额度」。
+            self._stats["no_history_days"] += 1
+            self.recorder.record(
+                gate="participation_no_history", layer="execution", action="allow",
+                portfolio_id=int(order.portfolio_id or 0),
+                strategy_id=order.strategy_id, stock_code=code,
+                bar_time=bar_time, requested_qty=remaining,
+                param_name="daily_participation_ratio",
+                param_value=float(cfg.ratio),
+                message="无前 5 个交易日日均量（新股/区间首日）：当日累计额度 fail-open，"
+                        "仅按单根 bar 参与率约束",
+            )
+
+        slices = self.reader.slices_for(code, day, cfg.granularity)
+        total_slice_vol = sum(s.volume for s in slices) if slices else 0
+        day_vol = int(day_volume) if day_volume else 0
+
+        filled = 0
+        trades = 0
+        last_price: Optional[Decimal] = None
+
+        if not slices or total_slice_vol <= 0:
+            # 无分钟数据 / 整日零量（停牌平盘假根）：
+            #   有日线量 → 位置在 5m/1m 缺数据（如 2021-01-04~08 无 .lc5）→ 退化为
+            #     「按当日开盘价单笔成交」，当日累计上限仍按 ratio×前5日均量；
+            #   无日线量 → 真停牌 → 顺延且**不计天数消耗**（停牌日不是可交易日）。
+            if day_vol <= 0:
+                self._stats["suspended_days"] += 1
+                self.recorder.record(
+                    gate="participation_defer", layer="execution", action="defer",
+                    portfolio_id=int(order.portfolio_id or 0),
+                    strategy_id=order.strategy_id, stock_code=code,
+                    bar_time=bar_time, requested_qty=remaining,
+                    message="整日零量（停牌）：%s 分钟根无成交，残量顺延且不计入"
+                            "顺延天数（停牌日不是可交易日）" % cfg.granularity,
+                )
+                self._reserve(key, remaining, last_price or day_open)
+                return FillOutcome("suspended", 0, remaining, days_used, 0)
+            self._stats["no_data_days"] += 1
+            if len(self._fallback_dates) < 50:
+                self._fallback_dates.append(day.isoformat())
+            self._stats["fallback_days"] += 1
+            self.recorder.record(
+                gate="participation_daily_fallback", layer="execution",
+                action="fallback",
+                portfolio_id=int(order.portfolio_id or 0),
+                strategy_id=order.strategy_id, stock_code=code,
+                bar_time=bar_time, requested_qty=remaining,
+                message=("无 %s 分钟数据（本地 .lc%s 缺该日）：退化为按当日开盘价 %s "
+                         "单笔成交，当日累计上限仍按 ratio×前5日均量"
+                         % (cfg.granularity, "5" if cfg.granularity == "5m" else "1",
+                            day_open)),
+            )
+            qty = remaining
+            if day_cap is not None:
+                qty = min(qty, day_cap)
+            per_bar_cap = int(cfg.ratio * Decimal(day_vol)) if day_vol > 0 else qty
+            qty = min(qty, per_bar_cap)
+            qty = qty // lot * lot
+            if qty > 0 and day_open and day_open > 0:
+                trade = fill_fn(qty, day_open, day_vol)
+                if trade is not None:
+                    filled = int(getattr(trade, "quantity", 0) or 0)
+                    trades = 1 if filled > 0 else 0
+                    last_price = getattr(trade, "price", None) or day_open
+                    self._price_source["ohlc4"] += 1
+        else:
+            cap_used = 0
+            for sl in slices:
+                if remaining <= 0:
+                    break
+                if sl.volume <= 0:
+                    continue          # 零量 bar 不成交（停牌/无成交分钟）
+                bar_cap = int(cfg.ratio * Decimal(int(sl.volume))) // lot * lot
+                if bar_cap <= 0:
+                    continue
+                if day_cap is not None:
+                    left = day_cap - cap_used
+                    if left <= 0:
+                        break
+                    bar_cap = min(bar_cap, left)
+                qty = min(remaining, bar_cap) // lot * lot
+                if qty <= 0:
+                    continue
+                notional = Decimal(qty) * sl.price
+                # 切片过碎保护：本可切更多但单笔金额过小 → 本 bar 不切（攒到后续
+                # bar）；若剩余量本身就不足最小金额，则一次性成交（无可再分）。
+                if notional < cfg.min_slice_amount and qty < remaining:
+                    continue
+                trade = fill_fn(qty, sl.price, int(sl.volume))
+                if trade is None:
+                    continue
+                got = int(getattr(trade, "quantity", 0) or 0)
+                if got <= 0:
+                    continue
+                filled += got
+                cap_used += got
+                remaining -= got
+                trades += 1
+                last_price = getattr(trade, "price", None) or sl.price
+                self._price_source[sl.price_source] += 1
+
+        self._stats["fill_trades"] += trades
+        self._stats["filled_qty"] += filled
+        if filled > 0:
+            self._stats["fill_days"] += 1
+            item["filled_qty"] += filled
+            item["fill_days"] += 1
+            if day_vol > 0:
+                self._daily_rates.append(filled / float(day_vol))
+            self.recorder.record(
+                gate="participation_fill", layer="execution", action="fill",
+                portfolio_id=int(order.portfolio_id or 0),
+                strategy_id=order.strategy_id, stock_code=code,
+                bar_time=bar_time, requested_qty=origin_qty, final_qty=filled,
+                param_name="daily_participation_ratio",
+                param_value=float(cfg.ratio),
+                actual_value=(float(filled) / float(day_vol)) if day_vol > 0 else None,
+                message=("参与率成交：%d 笔切片成交 %d 股（当日量 %s 股的 %.2f%%，"
+                         "当日累计上限 %s 股 = %s × 前5日均量），剩余 %d 股"
+                         % (trades, filled, day_vol,
+                            100.0 * filled / day_vol if day_vol > 0 else 0.0,
+                            day_cap if day_cap is not None else "无（fail-open）",
+                            cfg.ratio, remaining)),
+            )
+
+        if remaining <= 0:
+            self._reserved.pop(key, None)
+            self._close_signal(item, "completed")
+            self._stats["completed_signals"] += 1
+            return FillOutcome("filled", filled, 0, days_used, trades)
+
+        # 残量顺延：本日「实际尝试过」才消耗一天预算（停牌/无数据已在上面 return）
+        days_used += 1
+        self._reserve(key, remaining, last_price or day_open)
+        if cfg.max_days > 0 and days_used >= cfg.max_days:
+            self._stats["expired_signals"] += 1
+            self._close_signal(item, "expired")
+            self._reserved.pop(key, None)
+            self.recorder.record(
+                gate="participation_expired", layer="execution", action="cancel",
+                portfolio_id=int(order.portfolio_id or 0),
+                strategy_id=order.strategy_id, stock_code=code,
+                bar_time=bar_time, requested_qty=remaining,
+                param_name="participation_max_days",
+                param_value=float(cfg.max_days),
+                message=("参与率残量顺延已满 %d 个交易日仍未完成：作废 %d 股"
+                         "（不占用后续现金，也不再计入成交）"
+                         % (cfg.max_days, remaining)),
+            )
+            return FillOutcome("expired", filled, 0, days_used, trades)
+        self.recorder.record(
+            gate="participation_defer", layer="execution", action="defer",
+            portfolio_id=int(order.portfolio_id or 0),
+            strategy_id=order.strategy_id, stock_code=code,
+            bar_time=bar_time, requested_qty=remaining,
+            param_name="participation_max_days",
+            param_value=float(cfg.max_days),
+            actual_value=float(days_used),
+            message=("参与率残量 %d 股顺延至下一交易日（已用 %d/%d 个交易日，"
+                     "预留现金 %s 元）"
+                     % (remaining, days_used, cfg.max_days,
+                        self._reserved.get(key, Decimal("0")))),
+        )
+        return FillOutcome("deferred", filled, remaining, days_used, trades)
+
+    # ---------- 信号失效作废 ----------
+
+    def cancel(self, strategy_id: int, stock_code: str, *, bar_time=None,
+               reason: str = "") -> bool:
+        """信号失效（卖出信号/风控触发/清仓）→ 残量立即作废并留痕。"""
+        key = (int(strategy_id), str(stock_code))
+        reserved = self._reserved.pop(key, None)
+        hit = False
+        for item_key, item in self._signals.items():
+            if item_key[0] == key[0] and item_key[1] == key[1] and item["status"] == "open":
+                self._close_signal(item, "cancelled")
+                self._stats["cancelled_signals"] += 1
+                hit = True
+        if hit or reserved:
+            self.recorder.record(
+                gate="participation_cancelled", layer="execution", action="cancel",
+                portfolio_id=0, strategy_id=int(strategy_id), stock_code=str(stock_code),
+                bar_time=bar_time,
+                param_value=float(reserved) if reserved is not None else None,
+                message="信号失效（%s）：参与率残量作废，释放预留现金"
+                        % (reason or "卖出信号/风控/清仓"),
+            )
+        return hit or reserved is not None
+
+    # ---------- 结果 ----------
+
+    def result(self) -> dict:
+        rates = sorted(self._daily_rates)
+        days = sorted(float(x) for x in self._fill_days_per_signal)
+        out = dict(self._stats)
+        out.update({
+            "model_version": PARTICIPATION_MODEL_VERSION,
+            "enabled": True,
+            "daily_participation_ratio": float(self.config.ratio),
+            "intraday_granularity": self.config.granularity,
+            "participation_max_days": int(self.config.max_days),
+            "participation_min_slice_amount": float(self.config.min_slice_amount),
+            "daily_participation_p50": _percentile(rates, 0.50),
+            "daily_participation_p90": _percentile(rates, 0.90),
+            "daily_participation_max": rates[-1] if rates else None,
+            "daily_participation_samples": len(rates),
+            "avg_fill_days": (sum(days) / len(days)) if days else None,
+            "signal_count": len(days),
+            "price_source": dict(self._price_source),
+            "fallback_days_list": list(self._fallback_dates),
+            "missing_files": dict(self.reader.missing),
+            "open_reservations": len(self._reserved),
+            "note": ("单根 bar 上限 = ratio × 该 bar 成交量；当日累计上限 = ratio × "
+                     "前 5 个交易日日均量（不含当日，无前视）；成交价取该 bar 量加权"
+                     "均价，缺金额时用 (O+H+L+C)/4 并以 price_source 标注"),
+        })
+        return out
