@@ -359,6 +359,8 @@ class Portfolio:
         # 签名 sink(phase, ctx, stock_code, pos, close, condition, threshold, bar)；
         # phase = 'preliminary'（15:05，只留档不下单）/ 'final'（16:00，照常下单）。
         self.risk_judgement_sink: Optional[Callable] = None
+        # 等权模式「名额闸已跳过」留痕去重（每 bar 每策略一条，避免逐信号刷屏）
+        self._eqw_noted: set = set()
 
     def set_recorder(self, recorder) -> None:
         """注入决策采集器（回测/实盘引擎在装配后调用），同步给 risk_manager。"""
@@ -853,6 +855,8 @@ class Portfolio:
         }
         # 资金池：本 bar 的额度占用从零开始（默认无额度时该 dict 恒空，零开销）。
         self._budget_committed.clear()
+        # 等权模式留痕去重：每 bar 重置（每策略每 bar 至多一条「名额闸已跳过」）
+        self._eqw_noted.clear()
         # W2 动态仓位：本 bar 组合总净值（现金 + 持仓按最近已知价市值），
         # _strategy_fund 据此按 capital_ratio 分配策略资金（fixed 模式不使用）。
         self._bar_equity = self.total_value(bar)
@@ -1648,6 +1652,21 @@ class Portfolio:
             equity = min(equity, self.equity_cap)
         return ctx.capital_ratio * equity
 
+    def _note_eqw_limits_skipped(self, ctx: StrategyContext,
+                                 sig: SignalEvent, bar: BarEvent) -> None:
+        """等权模式：名额三闸跳过留痕（每 bar 每策略一条）。"""
+        key = (bar.bar_time, ctx.strategy_id)
+        if key in self._eqw_noted:
+            return
+        self._eqw_noted.add(key)
+        self._rec(
+            "equal_weight_limits_skipped", "signal_gate", "notice", ctx, sig, bar,
+            param_name="unlimited_equal_weight_enabled", param_value=1.0,
+            message="等权模式：跳过组合 max_holdings / 策略 max_positions / "
+                    "trend_max_positions 名额闸，改按执行批次可用现金等权定量"
+                    "（单仓上限 %s）" % fmt_pct(ctx.single_position_cap_pct),
+        )
+
     def _apply_capital_budget(
         self, ctx: StrategyContext, sig: SignalEvent, bar: BarEvent,
         quantity: int, close: Decimal, lot: int,
@@ -1909,13 +1928,17 @@ class Portfolio:
             # max_holdings<=0 视为未启用（直接构造 Portfolio 默认不限）。
             # P0（2026-12-07）修复：旧实现只数已成交持仓，同 bar 齐发的 OPEN 不占位
             # → 20 只候选 / 上限 10 时可开出 20 只（与 max_positions 闸口径不一致）。
+            # 等权模式（2026-12-23，默认关）：显式跳过组合级名额闸，改由执行批次
+            # 按可用现金等权定量；关闭时逐位等同改动前。
+            eqw = bool(getattr(ctx, "unlimited_equal_weight_enabled", False))
             port_codes = self._portfolio_held_codes()
             queued_port: set = set()
             for pending in (inflight or {}).values():
                 queued_port.update(pending)
             queued_new = queued_port - port_codes
             port_occupied = len(port_codes) + len(queued_new)
-            if self.max_holdings and port_occupied >= self.max_holdings:
+            if (not eqw and self.max_holdings
+                    and port_occupied >= self.max_holdings):
                 self._rec("max_holdings", "portfolio", "block", ctx, sig, bar,
                           param_name="max_holdings",
                           param_value=float(self.max_holdings),
@@ -1945,7 +1968,11 @@ class Portfolio:
             # B5：槽位上限按市场状态解析（未开闸/非趋势态回落 max_positions，行为不变）；
             # None = 该策略未配置 → 跳过槽位闸（不限），实盘 _slot_limit 已告警
             pos_limit = ctx.effective_max_positions(self.current_regime)
-            if pos_limit is not None and effective >= pos_limit:
+            # 等权模式：显式跳过 max_positions / trend_max_positions 名额闸
+            # （与组合 max_holdings 同口径），只留一条留痕。
+            if eqw:
+                self._note_eqw_limits_skipped(ctx, sig, bar)
+            if not eqw and pos_limit is not None and effective >= pos_limit:
                 # B4：开启择优轮动时，尝试以更强信号轮出最弱持仓腾槽位；
                 # 未开启（默认）或轮动条件不满足时按原逻辑拦截
                 if ctx.rotation_enabled:
@@ -1974,27 +2001,35 @@ class Portfolio:
             lot = self._lot(sig.stock_code)
             # C 行业强度作仓位权重（默认关，weight=1 与改动前逐位一致）
             weight = self._industry_open_weight(sig.stock_code, bar)
-            quantity = int(
-                ctx.single_open_ratio * strategy_fund * weight / close / lot) * lot
-            if quantity < lot:
-                logger.debug(
-                    "OPEN 拦截:计算量 %d <%d（%s ratio %s × 资金 %s / 价 %s）",
-                    quantity, lot, sig.stock_code, ctx.single_open_ratio,
-                    strategy_fund, close,
-                )
-                self._rec("open_qty_too_small", "capital_gate", "block", ctx, sig, bar,
-                          param_name="single_open_ratio",
-                          param_value=float(ctx.single_open_ratio),
-                          actual_value=float(quantity),
-                          message="OPEN 单笔开仓比例 %s × 策略资金 %s / 价 %s 取整后 %d 股 <%d"
-                                  % (fmt_pct(ctx.single_open_ratio), fmt_money(strategy_fund),
-                                     fmt_price(close), quantity, lot))
-                return []
-            # 资金池策略额度闸（0021 B2，默认 None=不约束）
-            quantity = self._apply_capital_budget(
-                ctx, sig, bar, quantity, close, lot)
-            if quantity <= 0:
-                return []
+            if eqw:
+                # 等权模式：信号阶段**不锁量**（min 等权要等执行批次知道 N 与
+                # 可用现金）。这里只放一手的占位量让订单通过 >0 过滤，真实数量
+                # 由执行批次（回测成交步 / 实盘 _allocate_batch_buys）覆写；
+                # 单仓占比与资金池额度闸都不参与等权定量（额度以「已用」形式
+                # 从 avail 中扣减）。
+                quantity = lot
+            else:
+                quantity = int(
+                    ctx.single_open_ratio * strategy_fund * weight / close / lot) * lot
+                if quantity < lot:
+                    logger.debug(
+                        "OPEN 拦截:计算量 %d <%d（%s ratio %s × 资金 %s / 价 %s）",
+                        quantity, lot, sig.stock_code, ctx.single_open_ratio,
+                        strategy_fund, close,
+                    )
+                    self._rec("open_qty_too_small", "capital_gate", "block", ctx, sig, bar,
+                              param_name="single_open_ratio",
+                              param_value=float(ctx.single_open_ratio),
+                              actual_value=float(quantity),
+                              message="OPEN 单笔开仓比例 %s × 策略资金 %s / 价 %s 取整后 %d 股 <%d"
+                                      % (fmt_pct(ctx.single_open_ratio), fmt_money(strategy_fund),
+                                         fmt_price(close), quantity, lot))
+                    return []
+                # 资金池策略额度闸（0021 B2，默认 None=不约束）
+                quantity = self._apply_capital_budget(
+                    ctx, sig, bar, quantity, close, lot)
+                if quantity <= 0:
+                    return []
             # 本 bar 排队登记：放到所有闸门之后——只有真正产出订单才占名额，
             # 量不足/额度不足被拒的候选不占位（P0：名额回补给后续候选）。
             if inflight is not None:
@@ -2002,6 +2037,15 @@ class Portfolio:
             trade_type = TradeType.BUY
         elif sig.signal_type == SignalType.ADD:
             # ADD：需有持仓，且未超 max_add_count。
+            # 等权模式（2026-12-23）：ADD/轮动在该模式内禁用并留痕（旧仓不加仓），
+            # 止损/止盈/移动止损/时间止损等卖出风控照旧。
+            if getattr(ctx, "unlimited_equal_weight_enabled", False):
+                self._rec("equal_weight_add_disabled", "signal_gate", "block",
+                          ctx, sig, bar,
+                          param_name="unlimited_equal_weight_enabled",
+                          param_value=1.0,
+                          message="等权模式内 ADD 加仓已禁用（旧仓不加、不参与 N）")
+                return []
             # threshold=-1 特殊值 → 跳过 drop 检查（任何价格都加，含上涨/大涨）；
             # 否则现价较成本下跌 ≥ threshold 才加（逢跌加仓，正常取值 1%~20%）。
             # max_add_count 加仓次数上限始终生效（第一道闸）；资金审批/熔断在执行层兜底。
@@ -2073,7 +2117,7 @@ class Portfolio:
             trade_type = TradeType.BUY
         else:
             return []
-        return [OrderEvent(
+        order = OrderEvent(
             strategy_id=ctx.strategy_id,
             portfolio_id=self.portfolio_id,
             stock_code=sig.stock_code,
@@ -2091,7 +2135,16 @@ class Portfolio:
                 else _signal_bar_date_for(ctx.period, bar)
             ),
             period=bar.period,
-        )]
+        )
+        if (trade_type == TradeType.BUY
+                and sig.signal_type == SignalType.OPEN
+                and getattr(ctx, "unlimited_equal_weight_enabled", False)):
+            # 等权批次标记：数量在执行批次统一覆写（占位量=1 手，绝不按占位量成交）
+            order._eqw_candidate = True
+            order._eqw_lot = lot
+            order._eqw_price = close
+            order._eqw_cap_pct = ctx.single_position_cap_pct
+        return [order]
 
     def _feed_price_history(self, bar: BarEvent, cap: int) -> None:
         """把本根 bar 各股票有效 close(>0) 追加进收盘历史（cap 截断）。

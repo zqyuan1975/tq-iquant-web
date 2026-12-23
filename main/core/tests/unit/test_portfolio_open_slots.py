@@ -15,7 +15,7 @@ DAY = datetime(2025, 6, 17, 15, 0)
 
 
 def _mk(max_holdings=10, max_positions=10, mode="code_order", ind=None,
-        single_open_ratio=Decimal("0.1"), positive_codes=()):
+        single_open_ratio=Decimal("0.1"), positive_codes=(), eqw=False):
     pm = PortfolioRiskManager(max_drawdown=Decimal("0.2"),
                               daily_loss_limit=Decimal("0.05"))
     port = Portfolio(portfolio_id=1, initial_capital=Decimal("100000"),
@@ -23,7 +23,8 @@ def _mk(max_holdings=10, max_positions=10, mode="code_order", ind=None,
     ctx = StrategyContext(strategy_id=1, period="1d",
                           capital_ratio=Decimal("0.9"),
                           max_positions=max_positions,
-                          single_open_ratio=single_open_ratio)
+                          single_open_ratio=single_open_ratio,
+                          unlimited_equal_weight_enabled=eqw)
     ctx.formula_signals = []
     ctx.strategy_risk = StrategyRiskManager(
         stop_loss_ratio=Decimal("0.1"), take_profit_ratio=Decimal("0.2"),
@@ -71,6 +72,45 @@ def test_max_holdings_not_exceeded_with_eighteen_candidates():
     orders = _run(port, ctx, codes)
     assert len(orders) == 10
     assert len({o.stock_code for o in orders}) == 10
+
+
+def test_equal_weight_mode_skips_three_position_gates():
+    """等权模式：组合 max_holdings / 策略 max_positions / 趋势名额三闸全部跳过。"""
+    codes = _codes(5)
+    port, ctx = _mk(max_holdings=1, max_positions=1, eqw=True)
+    ctx.trend_max_positions = 1
+    ctx.regime_filter_enabled = True
+    rec = DecisionRecorder()
+    port.set_recorder(rec)
+    orders = _run(port, ctx, codes)
+    assert len(orders) == 5
+    # 名额占位量不锁量：OPEN 只带 1 手占位量，真实数量留给执行批次
+    assert {int(o.quantity) for o in orders} == {100}
+    assert all(getattr(o, "_eqw_candidate", False) for o in orders)
+    gates = [e.gate for e in rec.drain()]
+    assert "max_holdings" not in gates
+    assert "max_positions_full" not in gates
+    assert "equal_weight_limits_skipped" in gates
+    # 开关关闭：同一配置仍按名额三闸截断（逐位等同改动前）
+    port2, ctx2 = _mk(max_holdings=1, max_positions=1, eqw=False)
+    assert len(_run(port2, ctx2, codes)) == 1
+
+
+def test_equal_weight_mode_blocks_add_with_trace():
+    """等权模式：ADD/加仓禁用并留痕；旧仓不加、不参与 N。"""
+    port, ctx = _mk(max_holdings=10, max_positions=10, eqw=True)
+    from core.engine.position import Position
+    ctx.positions["600000.SH"] = Position("600000.SH", lot_size=100)
+    ctx.positions["600000.SH"].quantity = 1000
+    ctx.positions["600000.SH"].avg_cost = Decimal("10")
+    rec = DecisionRecorder()
+    port.set_recorder(rec)
+    ctx.get_signal = lambda bar, signal_cache=None: [SignalEvent(
+        strategy_id=1, stock_code="600000.SH", signal_name="add",
+        signal_type=SignalType.ADD, bar_time=DAY)]
+    orders = port.on_bar(_bar(["600000.SH"]))
+    assert orders == []
+    assert "equal_weight_add_disabled" in [e.gate for e in rec.drain()]
 
 
 def test_allocation_is_stable_across_runs():
