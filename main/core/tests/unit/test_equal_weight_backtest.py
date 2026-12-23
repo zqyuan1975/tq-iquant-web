@@ -141,6 +141,40 @@ def test_release_hard_cutoff_marks_deadline_and_stops_next_bar():
     assert "equal_weight_release" not in [e.gate for e in rec3.drain()]
 
 
+def test_duplicate_code_is_merged_and_dropped_not_released():
+    """同码多信号只留一单：重复单不参与补放、不进入次日顺延（避免重复建仓）。"""
+    port, _ctx = _mk(cash=Decimal("10000"))
+    a, dup, b = _buy("600000.SH"), _buy("600000.SH"), _buy("600001.SH")
+    rec = DecisionRecorder()
+    ordered = _prepare(port, [a, dup, b], rec)
+    codes = [o.stock_code for o in ordered]
+    assert codes.count("600000.SH") == 1
+    assert codes == ["600000.SH", "600001.SH"]
+    assert all(o is not dup for o in ordered)
+    assert getattr(dup, "_eqw_dropped", False) is True
+    # 重复单即使出现在补放列表也不会被成交
+    rec2 = DecisionRecorder()
+    BacktestEngine()._eqw_plan_release(port, [dup], DAY, rec2)
+    assert getattr(dup, "_eqw_plan_qty", None) is None
+
+
+def test_release_batch_records_sell_proceeds_attribution():
+    """补放汇总事件：记录本 bar 卖出回款与回款后成交笔数/金额。"""
+    port, _ctx = _mk(cash=Decimal("1500"))
+    a, b, s = _buy("600000.SH"), _buy("600001.SH"), _sell("600002.SH")
+    rec = DecisionRecorder()
+    _prepare(port, [s, a, b], rec)
+    port.account.cash = Decimal("1500") + Decimal("10000")
+    rec2 = DecisionRecorder()
+    BacktestEngine()._eqw_plan_release(
+        port, [a, b], DAY, rec2, sell_proceeds=Decimal("10000"))
+    evs = [e for e in rec2.drain() if e.gate == "equal_weight_release_batch"]
+    assert len(evs) == 1
+    assert evs[0].final_qty == 2
+    assert float(evs[0].param_value) == 10000.0
+    assert float(evs[0].actual_value) == 10000.0
+
+
 def test_multi_portfolio_run_rejects_equal_weight_mode():
     """多组合共享现金池与实盘分账不一致 → 显式报错，不静默共用。"""
     port1, _ = _mk()

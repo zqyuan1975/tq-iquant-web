@@ -18,6 +18,7 @@ from .equal_weight import (
     REASON_ALLOCATED,
     REASON_BELOW_LOT,
     REASON_BELOW_MIN,
+    REASON_DUP_CODE,
     REASON_NO_CASH,
     BatchPlan,
     compute_equity_eff,
@@ -898,6 +899,7 @@ class BacktestEngine:
                     for c in getattr(portfolio, "strategies", []))
                 eqw_delayed: List[OrderEvent] = []
                 eqw_release_planned = False
+                eqw_sell_proceeds = Decimal("0")
                 if eqw_on:
                     pending_orders = self._eqw_prepare_pending(
                         portfolio, pending_orders, t=t, period=period,
@@ -1123,7 +1125,8 @@ class BacktestEngine:
                         if _stage == 3:
                             if not eqw_release_planned:
                                 self._eqw_plan_release(
-                                    portfolio, eqw_delayed, t, recorder)
+                                    portfolio, eqw_delayed, t, recorder,
+                                    sell_proceeds=eqw_sell_proceeds)
                                 eqw_release_planned = True
                             _qty = int(getattr(order, "_eqw_plan_qty", 0) or 0)
                             _lot = int(getattr(order, "_eqw_lot", 1) or 1)
@@ -1343,10 +1346,16 @@ class BacktestEngine:
                             ),
                         )
                         ctx.positions[order.stock_code] = pos
+                    _cash_before_exec = portfolio.account.cash
                     trade = engine.execute(
                         order, portfolio.account, pos,
                         **self._exposure_kwargs(portfolio, ctx, order),
                     )
+                    if eqw_on and order.trade_type == TradeType.SELL:
+                        # 本 bar 卖出回款（现金净增，已扣佣金/印花/过户费）：
+                        # 用于补放事件的归因，说明「回款当日再买入」的规模。
+                        eqw_sell_proceeds += (
+                            portfolio.account.cash - _cash_before_exec)
                     if trade is not None:
                         trades.append(trade)
                         # 风控冷静期起算（与实盘共用 Portfolio.note_trade）：止损/止盈/
@@ -2923,6 +2932,12 @@ class BacktestEngine:
                         # 记录阶段一被跳过的原因：补放成交后据此判断「是否为
                         # 卖出回款释放出来的资金」
                         o._eqw_stage1_reason = d.reason
+                        if d.reason == REASON_DUP_CODE:
+                            # 同码多信号已在阶段一合并成一单：重复单直接丢弃，
+                            # 既不进补放（否则会在回款后再买一次同码），也不
+                            # 顺延到次日重复建仓。
+                            o._eqw_dropped = True
+                            continue
                         o._eqw_target_amount = d.target
                         delayed.append(o)
                         self._eqw_rec_skip(recorder, portfolio, ctx, o, d, t)
@@ -2957,12 +2972,16 @@ class BacktestEngine:
         # 阶段顺序：09:15 报单（昨日现金）→ 卖出撮合回款 → 其它买 → 09:30+ 补放
         return _by_idx(stage1) + _by_idx(sells) + _by_idx(other) + _by_idx(delayed)
 
-    def _eqw_plan_release(self, portfolio, delayed, t, recorder) -> None:
+    def _eqw_plan_release(self, portfolio, delayed, t, recorder,
+                          sell_proceeds: Decimal = Decimal("0")) -> None:
         """阶段 3/4：卖出回款后的补放（105% 全尺寸 → 尾段 80% 缩量）。
 
         只在主循环到达第一只延迟单时调用一次（此刻卖出已全部撮合、现金已回填）。
         未能满足 80% 门槛的单保持 deferred（次日按常规顺延语义重试），**当日
         不再补报**，对应实盘 09:40 硬截止。
+
+        ``sell_proceeds``：本 bar 卖出成交的现金净增（已扣费），仅用于审计
+        事件「回款当日再买入」的归因，不参与分配计算。
         """
         if not delayed:
             return
@@ -2976,12 +2995,15 @@ class BacktestEngine:
         reserve = self._eqw_reserve(portfolio, e_eff)
         fee = self._eqw_fee_fn(portfolio)
         shrink_queue = []
+        released_cnt = 0
+        released_amt = Decimal("0")
         for ctx in eqw_ctxs:
             group = [
                 o for o in delayed
                 if o.strategy_id == ctx.strategy_id
                 and getattr(o, "_eqw_stage", None) == 3
                 and getattr(o, "_eqw_plan_qty", None) is None
+                and not getattr(o, "_eqw_dropped", False)
             ]
             if not group:
                 continue
@@ -3026,6 +3048,8 @@ class BacktestEngine:
                     cash_left -= o._eqw_price * Decimal(qty)
                     avail -= o._eqw_price * Decimal(qty)
                     avail = avail if avail > 0 else Decimal("0")
+                    released_cnt += 1
+                    released_amt += o._eqw_price * Decimal(qty)
                     recorder.record(
                         gate="equal_weight_release", layer="execution",
                         action="release", portfolio_id=portfolio.portfolio_id,
@@ -3058,6 +3082,8 @@ class BacktestEngine:
                 o._eqw_target_amount = target
                 o.quantity = qty
                 cash_left -= o._eqw_price * Decimal(qty)
+                released_cnt += 1
+                released_amt += o._eqw_price * Decimal(qty)
                 recorder.record(
                     gate="equal_weight_release", layer="execution",
                     action="shrink", portfolio_id=portfolio.portfolio_id,
@@ -3083,6 +3109,21 @@ class BacktestEngine:
                     message="阶段4 未达 80%% 门槛（可用 %s < 目标 %s×80%%）："
                             "当日不再补报，交回 deferred 次日顺延"
                             % (fmt_money(avail), fmt_money(target)))
+        if released_cnt or sell_proceeds > 0:
+            n_cands = sum(
+                1 for o in delayed if getattr(o, "_eqw_stage", None) == 3)
+            recorder.record(
+                gate="equal_weight_release_batch", layer="execution",
+                action="release", portfolio_id=portfolio.portfolio_id,
+                bar_time=t, param_name="sell_proceeds",
+                param_value=float(sell_proceeds),
+                actual_value=float(released_amt),
+                requested_qty=n_cands, final_qty=released_cnt,
+                message=("补放汇总：本 bar 卖出回款 %s，延迟候选 %d 笔，"
+                         "回款后补放成交 %d 笔、金额 %s；未成交的过点不再补报"
+                         % (fmt_money(sell_proceeds), n_cands, released_cnt,
+                            fmt_money(released_amt))),
+            )
 
     def _build_capacity_budget(self, portfolio, klines):
         """层 1：capacity_model == "sqrt" 时建容量预算，否则返回 None（旧行为）。"""
