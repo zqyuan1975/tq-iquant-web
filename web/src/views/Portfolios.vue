@@ -194,7 +194,7 @@ const PORTFOLIO_RATIO_FIELDS = new Set([
   'buy_commission_rate', 'sell_commission_rate', 'stamp_duty_rate', 'transfer_fee_rate', 'slippage',
   'volume_limit_ratio', 'cash_enhance_position_ratio_threshold',
   'slippage_impact_coef', 'minute_volume_limit_ratio',
-  'daily_participation_ratio',
+  'daily_participation_ratio', 'participation_bar_share',
   'max_single_position_pct', 'min_cash_reserve_pct',
   'target_utilization',
   'market_gate_bear_reduce_ratio',
@@ -286,9 +286,10 @@ const PORTFOLIO_GROUPS: { title: string; hint?: string; fields: FieldMeta[] }[] 
   { title: '每日参与率（默认关闭）', hint: '开启后回测的买入不再按「次日开盘价一次性全额成交」，而是按日内分钟切片逐笔成交：日级参与率是唯一约束（当日累计 ≤ 前 5 个交易日日均量 × 参与率；当日成交量属未来信息，绝不参与当日额度），单根 bar 只吃掉当日剩余额度的一小部分（分摊比例可配）；未成交残量跨交易日累积，超出顺延天数作废并留痕。关闭时（默认）撮合与原行为逐位一致。仅支持单组合回测（多组合会直接报错）。', fields: [
     { key: 'daily_participation_enabled', label: '启用参与率模型', span: 2, type: 'switch', tag: { text: '默认关闭', tone: 'neutral' }, hint: '关闭=完全走原撮合路径（不读分钟文件、不产生参与率事件）。开启后买入按日内分钟切片成交，残量跨日累积；卖出仍走原风控残量机制（不接管）。' },
     { key: 'daily_participation_ratio', label: '日级参与率', span: 1, type: 'percent', placeholder: '10', showIf: { key: 'daily_participation_enabled', equals: true }, hint: '唯一约束：当日累计成交上限 = 该比例 × 前 5 个交易日日均量（不含当日）。默认 10%。' },
-    { key: 'participation_bar_share', label: '单根 bar 分摊比例', span: 1, type: 'percent', placeholder: '10', showIf: { key: 'daily_participation_enabled', equals: true }, hint: '单根 bar 最多吃掉「当日剩余额度」的比例（日级额度的日内分摊），默认 10% ≈ 单 bar 约 1% 当日量。正常单量 1~2 片完成；被额度约束的单日内多片/跨日完成。' },
+    { key: 'participation_bar_share', label: '单根 bar 分摊比例', span: 1, type: 'percent', placeholder: '0.4', showIf: { key: 'daily_participation_enabled', equals: true }, hint: '单根 bar 最多吃掉「当日剩余额度」的比例（日级额度的日内分摊），默认 0.4% ≈ 单切片参与率 1.9%、冲击与日线口径同量级。旧默认 10% 会让单根 bar 吃掉数倍自身成交量（记录 27 买均滑点 2.29%）。' },
+    { key: 'participation_bar_volume_factor', label: '单 bar 物理上限 k', span: 1, type: 'number', placeholder: '1', showIf: { key: 'daily_participation_enabled', equals: true }, hint: '单切片 ≤ k × 该 bar 自身成交量（默认 1.0 = 最多吃掉该 bar 全部成交量；0=关闭该物理上限，退回 v2 行为）。超出部分不在该 bar 成交、继续顺延，并落 participation_bar_volume_capped 事件。' },
     { key: 'intraday_granularity', label: '日内成交粒度', span: 1, type: 'select', options: 'intradayGranularities', showIf: { key: 'daily_participation_enabled', equals: true }, hint: '5 分钟（.lc5，默认）/ 1 分钟（.lc1）。该日缺对应分钟文件时退化为「按当日开盘价单笔成交」并在回测告警里列出日期。' },
-    { key: 'participation_max_days', label: '残量最大顺延（交易日）', span: 1, type: 'number', placeholder: '3', showIf: { key: 'daily_participation_enabled', equals: true }, hint: '残量最多顺延几个交易日，超期作废并落 participation_expired 事件。停牌日/无分钟数据日不计入天数。0=不限（仍受在途单 20 个交易日上限兜底）。' },
+    { key: 'participation_max_days', label: '残量最大顺延（交易日）', span: 1, type: 'number', placeholder: '1', showIf: { key: 'daily_participation_enabled', equals: true }, hint: '残量最多顺延几个交易日，超期作废并落 participation_expired 事件。默认 1 = 只允许当日完成（次日残量作废）；0=不限（仍受在途单 20 个交易日上限兜底）。停牌日/无分钟数据日不计入天数。' },
     { key: 'participation_min_slice_amount', label: '单笔切片最小金额（元）', span: 1, type: 'number', placeholder: '20000', showIf: { key: 'daily_participation_enabled', equals: true }, hint: '低于该金额的切片不切（攒到后续 bar）；剩余量本身不足该金额时一次成交。用途：避免切片过碎被「最低佣金 5 元」把成本打爆。默认 2 万元。' },
   ]},
   { title: '仓位与现金管理', fields: [
@@ -458,9 +459,10 @@ function emptyPortfolioForm(): Record<string, any> {
     // 存量口径被静默改变；参数给保守默认值，开启后即可用。
     daily_participation_enabled: false,
     daily_participation_ratio: 0.1,
-    participation_bar_share: 0.1,
+    participation_bar_share: 0.004,
+    participation_bar_volume_factor: 1.0,
     intraday_granularity: '5m',
-    participation_max_days: 3,
+    participation_max_days: 1,
     participation_min_slice_amount: 20000,
     position_sizing: 'dynamic', daily_loss_basis: 'equity', cash_enhance_enabled: false,
     cash_enhance_equity_threshold: null, cash_enhance_position_ratio_threshold: null,
@@ -705,6 +707,8 @@ function validatePortfolioPayload(p: Record<string, unknown>): string | null {
   if (pbs !== null && !(pbs > 0 && pbs <= 1)) return '单根 bar 分摊比例须在 (0,1]'
   const pmd = num(p.participation_max_days)
   if (pmd !== null && !(Number.isInteger(pmd) && pmd >= 0)) return '残量最大顺延须为 ≥0 的整数（0=不限）'
+  const pkv = num(p.participation_bar_volume_factor)
+  if (pkv !== null && !(pkv >= 0 && pkv <= 10)) return '单 bar 物理上限 k 须在 [0,10]（0=关闭）'
   const pms = num(p.participation_min_slice_amount)
   if (pms !== null && pms < 0) return '单笔切片最小金额不能为负'
   const ec = num(p.equity_cap)
@@ -866,9 +870,10 @@ async function openEditPortfolio(p: PortfolioItem) {
     // 每日参与率 + 跨日累积（默认关闭）：老后端/老组合无这些列 → 一律按关闭展示
     daily_participation_enabled: detail.daily_participation_enabled ?? false,
     daily_participation_ratio: detail.daily_participation_ratio ?? 0.1,
-    participation_bar_share: detail.participation_bar_share ?? 0.1,
+    participation_bar_share: detail.participation_bar_share ?? 0.004,
+    participation_bar_volume_factor: detail.participation_bar_volume_factor ?? 1.0,
     intraday_granularity: detail.intraday_granularity || '5m',
-    participation_max_days: detail.participation_max_days ?? 3,
+    participation_max_days: detail.participation_max_days ?? 1,
     participation_min_slice_amount: detail.participation_min_slice_amount ?? 20000,
     position_sizing: detail.position_sizing || 'dynamic',
     daily_loss_basis: detail.daily_loss_basis || 'equity',
