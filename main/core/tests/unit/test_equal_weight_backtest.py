@@ -207,3 +207,84 @@ def test_multi_portfolio_run_rejects_equal_weight_mode():
     with pytest.raises(ValueError, match="单组合"):
         BacktestEngine().run_multi(
             [port1, port2], klines=klines, signal_cache={})
+
+
+# ---- 默认关闭等价性（2026-12-23）：等权开关 off 时输出与改动前逐位一致 ----
+# 实盘侧已有 test_allocate_batch_buys_equal_weight_off_keeps_legacy_80pct /
+# test_eqw_cap_alert_switch_off_no_side_effects，这里补回测输出级断言：
+# 属性缺省（=默认 False）与显式 False 两次全链路回测的成交/快照/决策事件必须完全相同。
+_EQW_CODE = "600000.SH"
+_EQW_ROWS = [
+    (datetime(2026, 7, 29), Decimal("10"), Decimal("10.3"), Decimal("9.9"),
+     Decimal("10.2"), 20000),
+    (datetime(2026, 7, 30), Decimal("10.2"), Decimal("10.4"), Decimal("10.0"),
+     Decimal("10.1"), 20000),
+    (datetime(2026, 7, 31), Decimal("10.1"), Decimal("10.3"), Decimal("10.0"),
+     Decimal("10.2"), 20000),
+]
+
+
+def _eqw_klines():
+    return {_EQW_CODE: {"1d": pl.DataFrame({
+        "datetime": [r[0] for r in _EQW_ROWS],
+        "Open": [r[1] for r in _EQW_ROWS],
+        "High": [r[2] for r in _EQW_ROWS],
+        "Low": [r[3] for r in _EQW_ROWS],
+        "Close": [r[4] for r in _EQW_ROWS],
+        "Volume": [r[5] for r in _EQW_ROWS],
+    })}}
+
+
+def _eqw_signals():
+    cache = {}
+    for i, row in enumerate(_EQW_ROWS):
+        cache[(1, _EQW_CODE, row[0])] = [
+            {"name": "open_sig", "value": 1 if i == 0 else -1}]
+    return cache
+
+
+def _eqw_port(*, sent: bool):
+    """sent=False：构造参数不带该开关（走 ctor 默认）；True：显式传 False。"""
+    pm = PortfolioRiskManager(max_drawdown=Decimal("0.9"),
+                              daily_loss_limit=Decimal("0.9"))
+    port = Portfolio(portfolio_id=1, initial_capital=Decimal("100000"),
+                     risk_manager=pm)
+    kwargs = dict(strategy_id=1, period="1d", capital_ratio=Decimal("0.6"),
+                  max_positions=5)
+    if sent:
+        kwargs["unlimited_equal_weight_enabled"] = False
+    ctx = StrategyContext(**kwargs)
+    ctx.formula_signals = [{"signal_name": "open_sig",
+                            "signal_type": SignalType.OPEN, "trigger_value": 1}]
+    ctx.strategy_risk = StrategyRiskManager(stop_loss_ratio=Decimal("0.9"),
+                                            take_profit_ratio=Decimal("0.9"),
+                                            trailing_stop_ratio=Decimal("0"))
+    port.strategies.append(ctx)
+    return port
+
+
+def _run_eqw(port):
+    return BacktestEngine().run(port, klines=_eqw_klines(),
+                                signal_cache=_eqw_signals(), run_options={})
+
+
+def _trade_key(t):
+    return (t.stock_code, getattr(t.trade_type, "value", t.trade_type),
+            str(t.price), int(t.quantity), t.trade_time)
+
+
+def test_default_off_is_bit_identical_backtest_output():
+    """等权开关关闭（默认）= 显式 False：成交序列/结果快照/决策事件逐位一致。"""
+    res_default = _run_eqw(_eqw_port(sent=False))
+    res_explicit = _run_eqw(_eqw_port(sent=True))
+
+    # 有成交才有意义（否则空对空不能证明等价）
+    assert len(res_default["trades"]) >= 1
+    assert ([_trade_key(t) for t in res_default["trades"]]
+            == [_trade_key(t) for t in res_explicit["trades"]])
+    assert res_default["snapshots"] == res_explicit["snapshots"]
+    assert res_default["decisions"] == res_explicit["decisions"]
+    # 关闭态不产生任何等权/超仓专属决策事件
+    gates = [d.get("gate") or "" for d in res_default["decisions"]]
+    assert not [g for g in gates if "equal_weight" in g]
+    assert not [g for g in gates if g == "single_position_over_cap"]
