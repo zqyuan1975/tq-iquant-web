@@ -72,7 +72,9 @@ class Strategy(Base):
     # 单仓上限（占组合/策略资金比例，默认 10%）：只约束新买入；旧仓漂移只告警
     single_position_cap_pct = Column(
         Float, default=0.10, server_default="0.1", nullable=False)
-    # 超单仓上限处置：alert=只告警（默认）/ force_trim=回测成交后强制削回上限
+    # 超单仓上限处置：**仅 alert 有效**（只告警、不削仓）。force_trim（强制削回上限）
+    # 从未实现——引擎不读取本字段、不产生卖单；字段保留仅为兼容存量数据，前端已把
+    # 该选项移除，API 侧对显式传 force_trim 只回一条提示（见 _strategy_config_warnings）。
     single_position_cap_enforcement = Column(
         String(16), default="alert", server_default="alert", nullable=False)
     # 等权单笔最小金额（元，默认 2000）：target 低于该值或不足一手 → 跳过并留痕

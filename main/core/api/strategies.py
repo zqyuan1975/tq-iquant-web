@@ -384,6 +384,12 @@ def _strategy_config_warnings(
     n = int(req.max_positions)
     sr = float(req.single_open_ratio)
     msgs: list[str] = []
+    # 超单仓处置只有 alert 生效：force_trim（强制削回上限）未实现，引擎不读取该值、
+    # 不产生卖单。字段保留兼容存量数据，前端已移除该选项；这里对显式传入只提示不拦截。
+    if getattr(req, "single_position_cap_enforcement", None) == "force_trim":
+        msgs.append(
+            f"{label}single_position_cap_enforcement=force_trim 不会被消费（本系统不削仓）："
+            f"超单仓只记录告警事件，实际等价于 alert")
     # 不设持仓上限 + 动态等权模式：名额/单仓占比都不再参与定量，相关的
     # n×sr 错配与组合名额截断提示在该模式下不成立，只提示「已被新模式覆盖」。
     _eqw = bool(getattr(req, "unlimited_equal_weight_enabled", False))

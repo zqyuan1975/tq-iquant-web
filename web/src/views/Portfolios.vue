@@ -182,10 +182,11 @@ const REVERSAL_DISPOSITIONS = [
   { value: 'close_next_open', label: '次日开盘减出（默认）' },
   { value: 'hold', label: '仅标记告警（不自动减仓）' },
 ]
-// 单仓上限处置（等权模式）：alert=只告警（默认）/ force_trim=成交后削回上限
+// 单仓上限处置（等权模式）：只有 alert 一种有效值（只告警，不削仓）。
+// force_trim 从未实现（引擎不消费该值、不产生卖单），已从选项移除以免误导；
+// 后端字段保留以兼容存量数据，加载时把遗留值归一为 alert。
 const CAP_ENFORCEMENTS = [
-  { value: 'alert', label: '仅告警（默认，不改仓）' },
-  { value: 'force_trim', label: '强制削回上限 force_trim' },
+  { value: 'alert', label: '仅告警（不削仓，默认）' },
 ]
 
 // 百分比字段集合（后台存小数，前台输入/显示百分比，提交时 ÷100 转回小数）
@@ -371,7 +372,7 @@ const STRATEGY_GROUPS: { title: string; hint?: string; fields: FieldMeta[] }[] =
   { title: '不设持仓上限 + 动态等权（默认关闭）', hint: '开启后跳过 max_positions / trend_max_positions / 组合级 max_holdings 三道人名额闸，改为在执行批次里按「可用现金 ÷ 本批可执行 OPEN 数」动态等权定量；单笔 max_order_amount / max_order_pct_equity 仍作为硬上限（整手削量，余量留现金）。旧仓不卖、不加、不参与 N，止损止盈等卖出风控照旧。注意：单日可能产生上百笔委托，且多组合回测暂不支持（会显式报错）。', fields: [
     { key: 'unlimited_equal_weight_enabled', label: '启用动态等权', span: 2, type: 'switch', hint: '开启后 max_positions / max_holdings 已被新模式覆盖（字段保留，关闭即恢复生效）；单笔金额上限仍生效' },
     { key: 'single_position_cap_pct', label: '单仓上限', span: 1, type: 'percent', placeholder: '10', showIf: { key: 'unlimited_equal_weight_enabled', equals: true }, hint: '只约束新买入：单笔 ≤ 本比例 × 有效净资产；旧仓漂移只告警' },
-    { key: 'single_position_cap_enforcement', label: '超限处置', span: 1, type: 'select', options: 'capEnforcements', showIf: { key: 'unlimited_equal_weight_enabled', equals: true }, hint: '默认 alert 只告警；force_trim 成交后强制削回上限（默认关闭）' },
+    { key: 'single_position_cap_enforcement', label: '超限处置', span: 1, type: 'select', options: 'capEnforcements', showIf: { key: 'unlimited_equal_weight_enabled', equals: true }, hint: '固定为「仅告警（不削仓）」：超单仓只记录事件、不产生卖单，涨出来的超仓随风控走。force_trim（强制削回上限）未实现，已从选项移除。' },
     { key: 'equal_weight_min_position_amount', label: '等权最小单笔金额（元）', span: 1, type: 'number', placeholder: '2000', showIf: { key: 'unlimited_equal_weight_enabled', equals: true }, hint: '等权目标低于该金额或不足一手 → 跳过并留痕，不跨股票合并、余数留现金' },
     { key: 'equal_weight_batch_version', label: '批次口径版本', span: 1, type: 'text', placeholder: 'eqw_v1', showIf: { key: 'unlimited_equal_weight_enabled', equals: true }, hint: '审计用：冻结进回测参数快照，便于口径追溯' },
   ]},
@@ -771,8 +772,9 @@ function validateStrategyPayload(p: Record<string, unknown>): string | null {
     if (spc === null || !(spc > 0 && spc <= 100)) return '单仓上限须在 (0,100]'
     const ema = num(p.equal_weight_min_position_amount)
     if (ema === null || ema <= 0) return '等权最小单笔金额须大于 0'
-    if (!['alert', 'force_trim'].includes(String(p.single_position_cap_enforcement))) {
-      return '超限处置须为 alert 或 force_trim'
+    // 超限处置只有 alert 有效（force_trim 未实现、已从选项移除）；遗留值加载时已归一
+    if (String(p.single_position_cap_enforcement) !== 'alert') {
+      return '超限处置固定为「仅告警（不削仓）」'
     }
   }
   const sot = num(p.split_order_threshold)
@@ -1001,7 +1003,9 @@ function openEditStrategy(pid: number, s: StrategyDetail) {
     exposure_cap_enabled: s.exposure_cap_enabled,
     unlimited_equal_weight_enabled: s.unlimited_equal_weight_enabled ?? false,
     single_position_cap_pct: s.single_position_cap_pct ?? 0.10,
-    single_position_cap_enforcement: s.single_position_cap_enforcement || 'alert',
+    // force_trim 未实现（引擎不消费）→ 遗留值归一为 alert，避免下拉框空白
+    single_position_cap_enforcement: s.single_position_cap_enforcement === 'force_trim'
+      ? 'alert' : (s.single_position_cap_enforcement || 'alert'),
     equal_weight_min_position_amount: s.equal_weight_min_position_amount ?? 2000,
     equal_weight_batch_version: s.equal_weight_batch_version || 'eqw_v1',
     max_order_amount: s.max_order_amount ?? null,
