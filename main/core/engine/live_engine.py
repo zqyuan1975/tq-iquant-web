@@ -552,6 +552,9 @@ _INTRADAY_RECONCILE_INTERVAL = 300.0
 # 不阻断交易、不改变风控优先级（判定与修正见 _note_manual_intervention /
 # _detect_counter_cleared_holdings / _apply_close_counter_correction）。
 _MANUAL_INTERVENTION_GATE = "manual_intervention"
+# 外部/人工成交覆盖的「剩余可补量」下限（元）：部分覆盖后只补差额，差额低于该金额
+# （或不足一手）就放弃并记决策事件——宁可少买，也不为零碎差额再报一张单。
+_EXTERNAL_COVER_MIN_REMAINDER_AMOUNT = Decimal("1000")
 # 柜台持仓行「连续缺失」确认次数：桥/TQ 单次返回不完整时不得据此清零虚拟账本
 # （清仓是记账动作），连续两次采集都缺才算真清仓（会话内 60s 级采集）。
 _COUNTER_ABSENT_CONFIRM = 2
@@ -1692,6 +1695,9 @@ class LiveEngine:
         # 人工干预：柜台持仓里「平台台账 + 在途单」解释不了的增减量的已报去重键
         # （code, virtual, real, action），防同一差异每轮采集重复刷审计/SSE。
         self._manual_intervention_reported: set = set()
+        # 外部成交覆盖按「组合 + 代码 + 交易日」匹配、但成交归属落在别的策略上
+        # 的留痕去重键（多策略共池时人工成交可能记到池内第一个策略）。
+        self._external_cover_mismatch_noted: set = set()
         # 人工干预：柜台持仓行连续缺失计数（code -> 次数）。连续
         # _COUNTER_ABSENT_CONFIRM 次确认才按「柜台已清仓」清理虚拟账本，
         # 防单次行情/持仓读取不完整误清仓。
@@ -15422,22 +15428,83 @@ class LiveEngine:
         # 并记为 external_deal → 绝不再重复报同一单。deferred 重放路径因
         # _deferred_retry_count>0 会跳过下方 bought_today 排重（同单续做语义），
         # 导致「集合竞价手动成交 + 09:30 开盘档又报一次」。BUY/SELL 对称。
-        ext_cover = self._external_trade_cover(
-            db, order.portfolio_id, order.strategy_id, order.stock_code, op,
+        # 2026-12-23 修正（问题 A/D）：
+        # - 部分覆盖（人工成交 3000 / 本单 6000）不再全量重放，按差额只补剩余量；
+        # - 覆盖查询异常（None）按「已覆盖」处理，本单不报（fail-closed，与竞价侧
+        #   「查询失败按已报出」同向），不再 fail-open 放行。
+        cover_day = (
             order.signal_bar_date
             or (order.bar_time.date() if order.bar_time is not None else None))
-        if ext_cover > 0 and ext_cover >= int(order.quantity or 0):
+        ext_cover = self._external_trade_cover(
+            db, order.portfolio_id, order.strategy_id, order.stock_code, op,
+            cover_day)
+        if ext_cover is None:
             logger.warning(
-                "skip duplicate %s %s %s: already covered by external/manual "
-                "trade %d shares (order qty %s, session %s)",
-                op.upper(), order.stock_code, order.signal_name, ext_cover,
-                order.quantity, self.session_id)
+                "skip %s %s %s: external cover query failed → treat as covered "
+                "(fail-closed, no re-report; session %s)",
+                op.upper(), order.stock_code, order.signal_name, self.session_id)
             self._rec_live(
                 "external_covered", "block", portfolio, order,
-                message="人工/外部成交已覆盖本单（累计 %d 股）→ 跳过重复报单"
-                        % ext_cover)
-            order._submit_reason = "人工/外部成交已覆盖（%d 股）" % ext_cover
+                message="人工/外部成交覆盖查询失败（覆盖未知）→ 按已覆盖处理，"
+                        "本单不报，等下一轮复核")
+            order._submit_reason = "外部成交覆盖查询失败（按已覆盖处理）"
+            # 未发出、无重复成交风险；查询恢复后可安全重排
+            order._safe_to_retry = True
             return
+        if ext_cover > 0:
+            requested_qty = int(order.quantity or 0)
+            if ext_cover >= requested_qty:
+                logger.warning(
+                    "skip duplicate %s %s %s: already covered by external/manual "
+                    "trade %d shares (order qty %s, session %s)",
+                    op.upper(), order.stock_code, order.signal_name, ext_cover,
+                    order.quantity, self.session_id)
+                self._rec_live(
+                    "external_covered", "block", portfolio, order,
+                    message="人工/外部成交已覆盖本单（累计 %d 股）→ 跳过重复报单"
+                            % ext_cover)
+                order._submit_reason = "人工/外部成交已覆盖（%d 股）" % ext_cover
+                return
+            # 部分覆盖：只补「本单数量 − 已覆盖股数」的差额，绝不全量重放。
+            remaining = requested_qty - ext_cover
+            lot = 100
+            try:
+                lot = int(portfolio._lot(order.stock_code) or 100)
+            except Exception:  # noqa: BLE001 — 手数取不到按 100 股
+                lot = 100
+            min_amount = _EXTERNAL_COVER_MIN_REMAINDER_AMOUNT
+            est_amount = Decimal(str(order.price or 0)) * Decimal(remaining)
+            if remaining < lot or est_amount < min_amount:
+                logger.warning(
+                    "skip %s %s %s: partial external cover %d/%d leaves %d share(s) "
+                    "(lot %d, amount %s < %s) → 不足一手/低于最小金额，放弃本次报单 "
+                    "(session %s)",
+                    op.upper(), order.stock_code, order.signal_name, ext_cover,
+                    requested_qty, remaining, lot, fmt_money(est_amount),
+                    fmt_money(min_amount), self.session_id)
+                self._rec_live(
+                    "external_covered", "block", portfolio, order,
+                    message=("人工/外部成交部分覆盖（%d/%d 股）：剩余 %d 股不足一手或"
+                             "低于最小金额 %s（约 %s），放弃本次报单，不做全量重放"
+                             % (ext_cover, requested_qty, remaining,
+                                fmt_money(min_amount), fmt_money(est_amount))),
+                    requested_qty=requested_qty, final_qty=0,
+                )
+                order._submit_reason = (
+                    "人工/外部成交部分覆盖后剩余不足一手（%d 股）" % remaining)
+                return
+            logger.warning(
+                "partial external cover %s %s %s: %d/%d shares covered → submit "
+                "only remaining %d (session %s)",
+                op.upper(), order.stock_code, order.signal_name, ext_cover,
+                requested_qty, remaining, self.session_id)
+            self._rec_live(
+                "external_covered", "partial", portfolio, order,
+                message=("人工/外部成交部分覆盖（%d/%d 股）→ 只补剩余 %d 股，"
+                         "不全量重放" % (ext_cover, requested_qty, remaining)),
+                requested_qty=requested_qty, final_qty=remaining,
+            )
+            order.quantity = remaining
         # 批次1 外部信号改造：BUY 槽位/排重闸（SELL 不受限——风控卖出必须放行）。
         # ① 槽位闸：已持仓数 + 本策略在途 BUY 单数 >= max_positions → 拦截
         # （portfolio.on_bar 的 OPEN 闸用内存 _pending_orders 口径，此处用 DB
@@ -17139,25 +17206,33 @@ class LiveEngine:
             order._deferred_row_id = None
 
     def _external_trade_cover(
-        self, db: Session, portfolio_id: int, strategy_id: int,
+        self, db: Session, portfolio_id: int, strategy_id: Optional[int],
         stock_code: str, trade_type: str, since_day=None,
-    ) -> int:
+    ) -> Optional[int]:
         """人工/外部成交（order_type=external）对某逻辑单的累计覆盖股数。
 
         2026-12-15 真机防重：集合竞价 4 笔日线 BUY 自动确认失败进 deferred，人工在
         客户端「全部发送」已成交并补记为 external_deal；重启恢复 deferred 后 09:30
         开盘档又放行 → 连续竞价重复报单（603680 再买 6000、600841 再买 6500 等）。
-        口径：同 session + 同组合 + 同策略 + 同股票 + 同方向，成交时间不早于信号日
-        00:00，且关联平台单 order_type='external'。返回累计股数（不覆盖新信号）。
+
+        匹配口径（2026-12-23 修正，问题 B）：以 **(组合, 代码, 方向, 交易日)** 为主键，
+        ``strategy_id`` 降为次要条件——人工成交的归属取「池内含该代码的组合的第一个
+        策略」，多策略共池时会把覆盖记到非信号策略上，旧实现按 strategy_id 过滤会
+        漏掉覆盖而重复报单。匹配到别的策略时留 WARNING + risk 事件（不静默）。
+        成交时间只设下界（>= 信号日 00:00）、**不设上界**：信号日收盘后 defer、次日
+        开盘前人工成交（成交时间在次日）必须仍算覆盖。
+
+        返回累计覆盖股数；**查询异常返回 ``None``**（= 覆盖未知）。旧实现异常返回 0
+        等于「没覆盖过」→ 直接放行重报，与竞价侧「查询失败按已报出」方向相反；
+        现在调用方一律把 None 当「已覆盖」处理（问题 D：fail-closed，不重报）。
         """
         try:
             q = (
-                db.query(LiveTrade.quantity)
+                db.query(LiveTrade.quantity, LiveTrade.strategy_id)
                 .join(LiveOrder, LiveTrade.live_order_id == LiveOrder.id)
                 .filter(
                     LiveTrade.live_session_id == self.session_id,
                     LiveTrade.portfolio_strategy_id == portfolio_id,
-                    LiveTrade.strategy_id == strategy_id,
                     LiveTrade.stock_code == stock_code,
                     LiveTrade.trade_type == str(trade_type or "").lower(),
                     LiveOrder.order_type == "external",
@@ -17168,11 +17243,63 @@ class LiveEngine:
                     since_day = since_day.date()
                 q = q.filter(LiveTrade.trade_time >= datetime.combine(
                     since_day, datetime.min.time()))
-            return sum(int(qty or 0) for (qty,) in q.all())
-        except Exception:  # noqa: BLE001
-            logger.exception("external trade cover query failed (session %s)",
-                             self.session_id)
-            return 0
+            rows = q.all()
+        except Exception:  # noqa: BLE001 — 查询失败按「已覆盖」处理（见 docstring）
+            logger.exception(
+                "external trade cover query failed (session %s, portfolio %s, %s %s)",
+                self.session_id, portfolio_id, stock_code, trade_type)
+            self._emit_risk_safe({
+                "session_id": self.session_id,
+                "engine": self._engine_key,
+                "rule": "external_cover_query_failed",
+                "action": "fail_closed",
+                "portfolio_id": portfolio_id,
+                "strategy_id": strategy_id,
+                "stock_code": stock_code,
+                "trade_type": str(trade_type or "").lower(),
+                "message": ("人工/外部成交覆盖查询失败：按「已覆盖」处理，本单不重报"
+                            "（fail-closed，等下一轮复核）"),
+            }, persist=True)
+            return None
+        total = sum(int(qty or 0) for qty, _sid in rows)
+        if total <= 0 or strategy_id is None:
+            return total
+        others = sorted({
+            int(sid) for _qty, sid in rows
+            if sid is not None and int(sid) != int(strategy_id)
+        })
+        if not others:
+            return total
+        day_key = since_day.date() if isinstance(since_day, datetime) else since_day
+        key = (portfolio_id, str(stock_code), str(trade_type or "").lower(),
+               day_key, int(strategy_id))
+        if key in self._external_cover_mismatch_noted:
+            return total
+        self._external_cover_mismatch_noted.add(key)
+        if len(self._external_cover_mismatch_noted) > _EVENT_DEDUPE_MAX:
+            self._external_cover_mismatch_noted.clear()
+            self._external_cover_mismatch_noted.add(key)
+        logger.warning(
+            "external cover matched by (portfolio, code, day) only: "
+            "portfolio=%s code=%s side=%s day=%s 累计 %d 股，其中归属策略 %s "
+            "≠ 信号策略 %s（多策略共池人工成交归属错配）→ 仍按覆盖计入（宁可少买）"
+            " (session %s)",
+            portfolio_id, stock_code, str(trade_type or "").upper(), day_key,
+            total, others, strategy_id, self.session_id)
+        self._emit_risk_safe({
+            "session_id": self.session_id,
+            "engine": self._engine_key,
+            "rule": "external_cover_attribution",
+            "action": "notice",
+            "portfolio_id": portfolio_id,
+            "strategy_id": strategy_id,
+            "stock_code": stock_code,
+            "trade_type": str(trade_type or "").lower(),
+            "message": ("人工/外部成交覆盖按「组合+代码+交易日」计入（累计 %d 股），"
+                        "成交归属策略 %s 与信号策略 %s 不同——多策略共池归属错配，"
+                        "已按覆盖处理避免重复报单" % (total, others, strategy_id)),
+        }, persist=True)
+        return total
 
     def _cancel_deferred_covered_by_external(self, db: Session) -> int:
         """把已由人工/外部成交覆盖的 deferred 单撤销（内存队列 + DB 行）。
@@ -17191,6 +17318,7 @@ class LiveEngine:
                              self.session_id)
             return 0
         canceled: List[int] = []
+        partial_noted = 0
         with self._book_lock:
             for lo in rows:
                 qty = int(lo.quantity or 0)
@@ -17200,25 +17328,42 @@ class LiveEngine:
                 cover = self._external_trade_cover(
                     db, lo.portfolio_strategy_id, lo.strategy_id, lo.stock_code,
                     lo.trade_type, since)
-                if cover < qty:
+                if cover is None:
+                    # 覆盖查询异常：不动队列/行（撤销是不可逆动作），只留痕；
+                    # 真正的拦截由提交前闸门按 fail-closed「按已覆盖」执行。
+                    logger.warning(
+                        "deferred external reconcile skipped: cover query failed "
+                        "(row %s, session %s) → 不撤销，交由提交闸按已覆盖拦截",
+                        lo.id, self.session_id)
                     continue
-                lo.status = "canceled"
-                lo.error_message = (
-                    "external_covered: 人工/外部成交已覆盖（累计 %d 股），"
-                    "同一逻辑单已成交，撤销 deferred 防重复报单" % cover)[:500]
-                canceled.append(lo.id)
-                for o in list(self._signal_bar_deferred):
-                    if (getattr(o, "_deferred_row_id", None) == lo.id
-                            or (o.portfolio_id == lo.portfolio_strategy_id
-                                and o.strategy_id == lo.strategy_id
-                                and o.stock_code == lo.stock_code
-                                and o.trade_type.value.lower()
-                                == (lo.trade_type or "").lower()
-                                and int(o.quantity or 0) == qty)):
-                        try:
-                            self._signal_bar_deferred.remove(o)
-                        except ValueError:
-                            pass
+                if cover >= qty:
+                    lo.status = "canceled"
+                    lo.error_message = (
+                        "external_covered: 人工/外部成交已覆盖（累计 %d 股），"
+                        "同一逻辑单已成交，撤销 deferred 防重复报单" % cover)[:500]
+                    canceled.append(lo.id)
+                    for o in list(self._signal_bar_deferred):
+                        if (getattr(o, "_deferred_row_id", None) == lo.id
+                                or (o.portfolio_id == lo.portfolio_strategy_id
+                                    and o.strategy_id == lo.strategy_id
+                                    and o.stock_code == lo.stock_code
+                                    and o.trade_type.value.lower()
+                                    == (lo.trade_type or "").lower()
+                                    and int(o.quantity or 0) == qty)):
+                            try:
+                                self._signal_bar_deferred.remove(o)
+                            except ValueError:
+                                pass
+                    continue
+                if cover > 0:
+                    # 部分覆盖：不撤销（剩余量仍要执行），只留痕；放行时提交闸
+                    # 会按差额补报（问题 A 的统一口径）。
+                    partial_noted += 1
+                    logger.warning(
+                        "deferred partial external cover: row %s %s %s covered "
+                        "%d/%d shares → 保留队列，放行时只补剩余 %d 股 (session %s)",
+                        lo.id, (lo.trade_type or "").upper(), lo.stock_code,
+                        cover, qty, qty - cover, self.session_id)
             if canceled:
                 try:
                     db.commit()
@@ -19768,11 +19913,19 @@ class LiveEngine:
             seen_keys.add(key)
             # 外部/人工成交覆盖（2026-12-15）：该逻辑单已由人工点发送成交并补记为
             # external_deal → 重启不再恢复为 deferred（否则开盘档/次日再报一次）。
+            # 2026-12-23（问题 A）：部分覆盖不再整单放行，恢复时直接按差额收缩数量；
+            # 查询异常（None）不丢单，转交提交闸按 fail-closed「按已覆盖」拦截。
             _cov_day = lo.bar_time.date() if lo.bar_time is not None else None
             _cov = self._external_trade_cover(
                 db, lo.portfolio_strategy_id, lo.strategy_id, lo.stock_code,
                 lo.trade_type, _cov_day)
-            if int(lo.quantity or 0) > 0 and _cov >= int(lo.quantity or 0):
+            _row_qty = int(lo.quantity or 0)
+            if _cov is None:
+                logger.warning(
+                    "recover: external cover query failed for deferred id=%s %s %s "
+                    "→ 保留行，提交闸将按已覆盖拦截 (session %s)",
+                    lo.id, lo.trade_type, lo.stock_code, self.session_id)
+            elif _row_qty > 0 and _cov >= _row_qty:
                 lo.status = "canceled"
                 lo.error_message = (
                     "external_covered: 重启恢复时发现人工/外部成交已覆盖（累计 %d 股），"
@@ -19784,6 +19937,14 @@ class LiveEngine:
                     lo.id, lo.trade_type, lo.stock_code, lo.quantity,
                     _cov, self.session_id)
                 continue
+            elif _cov > 0:
+                # 部分覆盖：只恢复「剩余量」，绝不按原量全量重放。
+                lo.quantity = _row_qty - _cov
+                logger.warning(
+                    "recover: partial external cover deferred id=%s %s %s: "
+                    "%d/%d covered → restore remaining %d (session %s)",
+                    lo.id, lo.trade_type, lo.stock_code, _cov, _row_qty,
+                    lo.quantity, self.session_id)
             # 隐式契约（P1#11，2026-11-16，刻意不新增列）：`live_orders` **没有**
             # signal_bar_date 列——deferred 单的「信号 bar 日」一律由 bar_time.date()
             # 重建（defer 定义即 signal_bar_date=bar_time 当日；_requeue_rejected_order
