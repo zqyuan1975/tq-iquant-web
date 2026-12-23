@@ -815,9 +815,9 @@ class BacktestEngine:
                     portfolio_id=getattr(portfolio, "portfolio_id", None) or 0,
                     bar_time=times[0][0] if times else None,
                     param_name="daily_participation_enabled",
-                    message=("参与率模型已接管 BUY 缩量：capacity_model/成交量闸"
-                             "（volume_limit_ratio=%s）对 BUY 不再生效，避免同一笔单"
-                             "被两套比例重复缩量；SELL 仍走原链路"
+                    message=("参与率模型已接管 BUY/SELL 两侧成交比例：capacity_model/"
+                             "成交量闸（volume_limit_ratio=%s）对该单不再生效，避免同一"
+                             "笔单被两套比例重复缩量"
                              % getattr(portfolio, "volume_limit_ratio", None)),
                 )
         # 2026-12-23（死链修复）：capacity_model=sqrt 与成交量闸互斥时不再静默。
@@ -2940,9 +2940,10 @@ class BacktestEngine:
         同时携带策略级单笔最大买入金额（可选 None=不限，照 exposure 同式透传，
         回测/实盘双端 cap_quantity 生效）。
 
-        等权模式（2026-12-23）：``max_order_amount`` / ``max_order_pct_equity``
-        在该模式内忽略（会把 12% 的信号削成小单、使等权失效），单仓预算改用
-        本单等权目标金额（``_eqw_target_amount``）做成交价复核。
+        等权模式（2026-12-23）：等权目标是定量基准，``max_order_amount`` /
+        ``max_order_pct_equity`` **仍作为硬上限生效**（按整手削量，削掉的余量留
+        现金、不重新分摊），单仓预算改用本单等权目标金额（``_eqw_target_amount``）
+        做成交价复核。
         """
         kwargs = {}
         eqw = bool(getattr(ctx, "unlimited_equal_weight_enabled", False))

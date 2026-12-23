@@ -607,8 +607,9 @@ class ParticipationBook:
                                         prev_close=prev_close)
         total_slice_vol = sum(s.volume for s in slices) if slices else 0
         day_vol = int(day_volume) if day_volume else 0
-        # 脏根过滤的**聚合**留痕（每个订单·日一条，不逐根刷）：跳过的 bar 不视为
-        # 停牌、不消耗顺延天数；当日仍有可用 bar 时照常在可用 bar 上成交。
+        # 脏根过滤的**聚合**留痕（每个订单·日一条，不逐根刷）：被跳过的 bar 本身
+        # 不消耗顺延天数（也不视为停牌）；但当日若仍有残量，该日按正常交易日计入
+        # 顺延预算（只有整日零量的停牌日才不计入）。
         rejected = int(getattr(self.reader, "last_rejected_bars", 0) or 0)
         if rejected > 0:
             self._stats["minute_slice_rejected_days"] += 1
@@ -620,7 +621,8 @@ class ParticipationBook:
                 bar_time=bar_time, requested_qty=remaining,
                 final_qty=rejected,
                 message=("%s 分钟根参考价低于合理下限（前收×0.5 或 0.01 元）：跳过 %d "
-                         "根脏根%s（不视为停牌、不计入顺延天数）"
+                         "根脏根%s（脏根不视为停牌；当日仍有残量时该日按正常交易日"
+                         "计入顺延预算，只有整日零量的停牌日不计入）"
                          % (cfg.granularity, rejected,
                             "；当日有量 bar 全为脏根 → 当日不成交、正常顺延"
                             if getattr(self.reader, "last_all_rejected", False)

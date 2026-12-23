@@ -5123,7 +5123,7 @@ watch(theme, () => {
               <div class="field-row" v-if="form.daily_participation_enabled">
                 <span class="field-label">残量最大顺延</span>
                 <input type="number" step="1" min="0" v-model="form.participation_max_days" placeholder="2" data-field="participation_max_days" />
-                <span class="field-suffix">交易日（1=只在信号次日；2=次日+再顺延一天，默认；0=不限。停牌/缺数据日不计入）</span>
+                <span class="field-suffix">交易日（1=只在信号次日；2=次日+再顺延一天，默认；0=不限。仅整日零量/停牌不计入；缺分钟数据的退化日与脏根日按正常交易日计入）</span>
               </div>
               <div class="field-row" v-if="form.daily_participation_enabled">
                 <span class="field-label">单笔切片最小金额</span>
