@@ -829,6 +829,75 @@ def test_fund_release_shrink_can_be_disabled(monkeypatch):
     db.close()
 
 
+def test_blocked_release_requeues_and_does_not_count_spent(monkeypatch):
+    """提交闸拦下（blocked）→ 回队且不占本轮资金（问题 I，2026-12-23）。
+
+    旧实现「先出队再提交」，blocked 不回队 → 单丢失，spent 仍记账，同轮后续单
+    被误判为资金已占用而缩量/放弃。这里用「第二只是否拿到全尺寸」区分：
+    修复后 A 被拦不占额度 → B 仍按全尺寸 600 报；修复前 B 只会缩量到 500。
+    """
+    from core.engine.live_engine import _SUBMIT_BLOCKED, _SUBMIT_SUBMITTED
+
+    factory, _ = _db_factory()
+    port, _ = _portfolio()
+    engine = _engine(factory, port, _StubDispatcher())
+    db = factory()
+    _stub_release_clock(monkeypatch, engine, hm=(9, 39), cash=Decimal("11000"))
+    first = _waiting_buy(engine, db, "600000.SH")
+    second = _waiting_buy(engine, db, "600001.SH")
+    second.bar_time = first.bar_time + timedelta(minutes=1)
+
+    calls = []
+
+    def _submit(_db, _port, order, *_a, **_k):
+        calls.append(order.stock_code)
+        if order.stock_code == "600000.SH":
+            order._submit_outcome = _SUBMIT_BLOCKED
+            order._submit_reason = "资金/T+1/仓位审批未通过"
+        else:
+            order._submit_outcome = _SUBMIT_SUBMITTED
+
+    engine._submit_one_order = _submit
+    engine._release_fund_waiting_orders()
+
+    # A：被拦 → 回队、恢复原量、标记恢复，且未占用资金
+    assert first in engine._signal_bar_deferred
+    assert first._awaiting_fund_release is True
+    assert first.quantity == 600
+    # B：拿到的仍是全尺寸 600（A 没占额度）
+    assert second not in engine._signal_bar_deferred
+    assert second.quantity == 600
+    assert calls == ["600000.SH", "600001.SH"]
+    evs = db.query(LiveDecisionEvent).filter(
+        LiveDecisionEvent.gate == "fund_release",
+        LiveDecisionEvent.action == "block").all()
+    assert evs and "已回队" in (evs[0].message or "")
+    db.close()
+
+
+def test_deferred_submit_not_double_queued(monkeypatch):
+    """提交链转 deferred（自己已回队）→ 不再重复入队。"""
+    from core.engine.live_engine import _SUBMIT_DEFERRED
+
+    factory, _ = _db_factory()
+    port, _ = _portfolio()
+    engine = _engine(factory, port, _StubDispatcher())
+    db = factory()
+    _stub_release_clock(monkeypatch, engine, hm=(9, 31), cash=Decimal("11000"))
+    order = _waiting_buy(engine, db, "600000.SH")
+
+    def _submit(_db, _port, target, *_a, **_k):
+        target._submit_outcome = _SUBMIT_DEFERRED
+        engine._signal_bar_deferred.append(target)      # 模拟提交链自身回队
+
+    engine._submit_one_order = _submit
+    engine._release_fund_waiting_orders()
+
+    assert [o for o in engine._signal_bar_deferred if o is order] == [order]
+    assert order._awaiting_fund_release is False
+    db.close()
+
+
 def test_fund_release_uses_latest_price_with_slippage_cap(monkeypatch):
     """默认最新价口径：报单价 = 最新价 +1 跳，且不高于开盘价×1.05。"""
     factory, _ = _db_factory()

@@ -6683,7 +6683,8 @@ class LiveEngine:
         超过 ``fund_release_max_slippage_pct`` 则不追（下一轮再看）；无新鲜盘口
         直接跳过本轮，不退回开盘价。``fund_release_price_mode=open`` 可退回旧的
         开盘价限价口径。最新价模式显式指定 ``price_type=limit``（通道支持时），
-        不再依赖桥默认对手价。提交异常时恢复条数并重新入队，绝不丢单。
+        不再依赖桥默认对手价。提交异常时恢复条数并重新入队，绝不丢单；
+        提交链把单拦在闸门（blocked）时同样回队且不计入本轮占用资金（问题 I）。
         """
         original = (order.bar_time, order.price, order.quantity)
         open_price = self._day_open_price(order.stock_code)
@@ -6783,6 +6784,29 @@ class LiveEngine:
                 "fund release submit failed, requeued (session %s) %s",
                 self.session_id, order.stock_code)
             return None
+        # 提交链把单拦在闸门（blocked）时**必须回队**（问题 I，2026-12-23）：
+        # 旧实现先出队再提交，返回 blocked 不回队 → 单被丢弃但 spent 仍记账
+        # （同轮后续单误以为资金已占用，且该单再也不补放）。
+        # deferred 分支由 _submit_one_order 自己回队，这里只保证不重复入队。
+        outcome = getattr(order, "_submit_outcome", _SUBMIT_SUBMITTED)
+        if outcome != _SUBMIT_SUBMITTED:
+            if not any(o is order for o in self._signal_bar_deferred):
+                order.bar_time, order.price, order.quantity = original
+                order._awaiting_fund_release = True
+                self._signal_bar_deferred.append(order)
+            else:
+                order._awaiting_fund_release = False
+            logger.warning(
+                "fund release submit not sent (%s: %s) → requeued, not counted as "
+                "spent (session %s) %s",
+                outcome, getattr(order, "_submit_reason", None) or "-",
+                self.session_id, order.stock_code)
+            self._rec_live(
+                "fund_release", "block", portfolio, order,
+                message=("补放未发出（%s：%s）→ 已回队，本轮不计占用资金"
+                         % (outcome, getattr(order, "_submit_reason", None)
+                            or _SUBMIT_REASON_DEFAULT)))
+            return None
         return Decimal(str(price)) * qty
 
     def _hand_back_fund_waiting(self, waiting: List["OrderEvent"], reason: str) -> int:
@@ -6868,6 +6892,7 @@ class LiveEngine:
                     self._fund_release_shrink_enabled
                     and (final or hm >= self._fund_release_shrink_start))
                 spent = {}
+                blocked_round: set = set()
 
                 def _budget(portfolio: Portfolio) -> Decimal:
                     left = (self._buy_available_cash(portfolio)
@@ -6875,14 +6900,23 @@ class LiveEngine:
                     return left if left > 0 else Decimal("0")
 
                 def _try(order: OrderEvent, shrink: bool) -> bool:
+                    if id(order) in blocked_round:
+                        # 本轮已被闸门拦下：不再用另一种口径重试同一单（避免重复
+                        # 决策事件），等下一轮再看。
+                        return False
                     portfolio = self._approval_portfolio(order.portfolio_id)
                     if portfolio is None:
                         return False
                     need = self._fund_release_need(portfolio, order)
+                    # 先归零提交结果，避免上一轮的 blocked/deferred 残留误判本轮。
+                    order._submit_outcome = _SUBMIT_SUBMITTED
                     used = self._submit_fund_release(
                         db, portfolio, order, now, need,
                         _budget(portfolio), shrink=shrink)
                     if used is None:
+                        if getattr(order, "_submit_outcome", None) in (
+                                _SUBMIT_BLOCKED, _SUBMIT_DEFERRED):
+                            blocked_round.add(id(order))
                         return False
                     pid = portfolio.portfolio_id
                     spent[pid] = spent.get(pid, Decimal("0")) + used
