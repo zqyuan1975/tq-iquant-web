@@ -339,9 +339,13 @@ class FillOutcome:
 class ParticipationBook:
     """跨日残量账本：现金预留、切片规划、决策事件与统计。
 
-    只接管 **BUY**。SELL 的残量仍由既有 ``risk_sell_residual`` / 容量模型机制
-    处理，避免同一笔卖单被两套残量逻辑重复计数（卖出还牵动 T+1 可用股数与风控
-    统计，另开一套口径风险远大于收益）。
+    **买卖两侧同一套量约束**（2026-12-24）：
+      * BUY：当日累计上限 = ratio × 前 5 日均量，残量占住现金预留、跨日顺延；
+      * SELL：同一 ratio / bar_share / 物理上限 / max_days，但**额度独立**——卖出
+        不占买入的当日额度（反过来也不占），且不预留现金（卖出只会回款）。卖出
+        同样可顺延到 ``max_days``，不可卖（停牌/整日零量）时留痕
+        ``participation_sell_blocked``。买卖互斥（同票卖出即撤未成交买单）由引擎
+        侧仲裁，本模块只提供 ``cancel(gate=...)`` 的留痕入口。
     """
 
     def __init__(self, config: ParticipationConfig, recorder,
@@ -377,6 +381,17 @@ class ParticipationBook:
             "completed_signals": 0,
             #: 当日额度用尽而停止成交的次数（订单·日）＝「被当日额度卡住」
             "day_cap_exhausted": 0,
+            # 卖出侧独立计数（2026-12-24）：与买入分开，历史买入口径不被改写。
+            "sell_fill_days": 0,
+            "sell_fill_trades": 0,
+            "sell_filled_qty": 0,
+            "sell_expired_signals": 0,
+            "sell_completed_signals": 0,
+            "sell_carried_signals": 0,
+            #: 不可卖（停牌/整日零量）被顺延的次数（订单·日）
+            "sell_blocked_days": 0,
+            #: 卖出席位当日额度用尽的次数（订单·日）
+            "sell_day_cap_exhausted": 0,
         }
         self._daily_rates: List[float] = []
         #: 退化成交的**交易日集合**（去重）与该退化路径的尝试次数（订单·日）
@@ -397,6 +412,9 @@ class ParticipationBook:
         self._fallback_dates: List[str] = []
         self._price_source: Dict[str, int] = {"vwap": 0, "ohlc4": 0}
         self._fill_days_per_signal: List[int] = []
+        self._sell_fill_days_per_signal: List[int] = []
+        #: 卖出侧逐日参与率（成交股数 / 当日成交量），用于证实「卖出不是一次性卖光」
+        self._sell_daily_rates: List[float] = []
 
     # ---------- 现金预留 ----------
 
@@ -426,13 +444,15 @@ class ParticipationBook:
 
     # ---------- 信号级统计 ----------
 
-    def _signal(self, order, day: date) -> dict:
+    def _signal(self, order, day: date, side: str = "BUY") -> dict:
         first_day = getattr(order, "participation_first_day", None) or day
-        key = (int(order.strategy_id), str(order.stock_code), first_day)
+        key = (int(order.strategy_id), str(order.stock_code), first_day,
+               str(side).upper())
         item = self._signals.get(key)
         if item is None:
             item = {
                 "first_day": first_day,
+                "side": key[3],
                 "origin_qty": int(getattr(order, "participation_origin_qty", 0)
                                   or order.quantity),
                 "filled_qty": 0,
@@ -448,7 +468,11 @@ class ParticipationBook:
         if item is None or item["status"] != "open":
             return
         item["status"] = status
-        self._fill_days_per_signal.append(max(int(item["fill_days"]), 1))
+        days = max(int(item["fill_days"]), 1)
+        if item.get("side") == "SELL":
+            self._sell_fill_days_per_signal.append(days)
+        else:
+            self._fill_days_per_signal.append(days)
 
     # ---------- 主动作：当日填充 ----------
 
@@ -463,54 +487,65 @@ class ParticipationBook:
         fill_fn: Callable[[int, Decimal, int], Optional[object]],
         bar_time=None,
         total_cap_qty: Optional[int] = None,
+        side: str = "BUY",
     ) -> FillOutcome:
-        """对一个 BUY 订单执行当日切片填充。
+        """对一个订单执行当日切片填充（``side`` 默认 BUY；SELL 走同一套量规则）。
 
         ``fill_fn(qty, price, bar_volume)`` 由引擎提供：把本切片的价格/量喂给
         dispatcher 并调用 ``ExecutionEngine.execute``，返回成交事件或 None。
 
-        ``total_cap_qty``（可选）：该**父订单**的累计股数上限（单笔金额上限按
-        信号价折算）。切片让每片单独过一次 ``execute``，而执行层的单笔上限只看
-        本片金额，等于天然绕开 ``max_order_amount``；故必须在此按信号累计裁剪，
+        ``total_cap_qty``（可选，仅 BUY）：该**父订单**的累计股数上限（单笔金额
+        上限按信号价折算）。切片让每片单独过一次 ``execute``，而执行层的单笔上限
+        只看本片金额，等于天然绕开 ``max_order_amount``；故必须在此按信号累计裁剪，
         超出部分直接丢弃（不成交、不预留、不跨日）。
+
+        SELL（2026-12-24）与 BUY 共用 ratio / bar_share / 物理上限 / max_days，
+        但**额度与现金预留互不相干**：卖出不占买入当日额度、不预留现金（只回款，
+        且已成交切片的回款即时进可用现金），不可卖（停牌/整日零量）时留痕
+        ``participation_sell_blocked`` 并顺延残量。
         """
         cfg = self.config
+        side_key = "SELL" if str(side).upper() == "SELL" else "BUY"
+        is_sell = side_key == "SELL"
+        # 计数器前缀：买入沿用历史键名（结果与旧版逐字可比），卖出独立一套 sell_*
+        pre = "sell_" if is_sell else ""
         code = str(order.stock_code)
         key = self.reservation_key(order)
         remaining = int(order.quantity)
         if remaining <= 0:
             return FillOutcome("filled", 0, 0)
         lot = max(int(lot or 1), 1)
-        item = self._signal(order, day)
+        item = self._signal(order, day, side_key)
         days_used = int(getattr(order, "participation_days_used", 0) or 0)
         origin_qty = remaining
 
-        # 父订单累计上限裁剪（见 docstring）：已成交 = 父订单初始量 − 当前剩余量
-        filled_before = max(
-            int(getattr(order, "participation_origin_qty", 0) or 0) - remaining, 0)
-        if total_cap_qty is not None:
-            allowed = max(int(total_cap_qty) - filled_before, 0) // lot * lot
-            if allowed < remaining:
-                dropped = remaining - allowed
-                self._stats_extra["amount_cap_dropped_qty"] += dropped
-                self._stats_extra["amount_cap_trimmed_signals"] += 1
-                self.recorder.record(
-                    gate="participation_amount_capped", layer="execution",
-                    action="cancel",
-                    portfolio_id=int(order.portfolio_id or 0),
-                    strategy_id=order.strategy_id, stock_code=code,
-                    bar_time=bar_time, requested_qty=remaining, final_qty=allowed,
-                    param_name="max_order_amount",
-                    message=("单笔金额上限按父订单累计裁剪：已成交 %d 股 + 本日上限 %d 股"
-                             "，超出 %d 股直接丢弃（切片不得绕开单笔上限）"
-                             % (filled_before, allowed, dropped)),
-                )
-                remaining = allowed
-                if remaining <= 0:
-                    self._reserved.pop(key, None)
-                    self._close_signal(item, "completed")
-                    self._stats["completed_signals"] += 1
-                    return FillOutcome("filled", 0, 0, days_used, 0)
+        # 父订单累计上限裁剪（见 docstring；仅 BUY 有单笔金额上限语义）
+        if not is_sell:
+            filled_before = max(
+                int(getattr(order, "participation_origin_qty", 0) or 0) - remaining, 0)
+            if total_cap_qty is not None:
+                allowed = max(int(total_cap_qty) - filled_before, 0) // lot * lot
+                if allowed < remaining:
+                    dropped = remaining - allowed
+                    self._stats_extra["amount_cap_dropped_qty"] += dropped
+                    self._stats_extra["amount_cap_trimmed_signals"] += 1
+                    self.recorder.record(
+                        gate="participation_amount_capped", layer="execution",
+                        action="cancel",
+                        portfolio_id=int(order.portfolio_id or 0),
+                        strategy_id=order.strategy_id, stock_code=code,
+                        bar_time=bar_time, requested_qty=remaining, final_qty=allowed,
+                        param_name="max_order_amount",
+                        message=("单笔金额上限按父订单累计裁剪：已成交 %d 股 + 本日上限 %d 股"
+                                 "，超出 %d 股直接丢弃（切片不得绕开单笔上限）"
+                                 % (filled_before, allowed, dropped)),
+                    )
+                    remaining = allowed
+                    if remaining <= 0:
+                        self._reserved.pop(key, None)
+                        self._close_signal(item, "completed")
+                        self._stats["completed_signals"] += 1
+                        return FillOutcome("filled", 0, 0, days_used, 0)
 
         prev5d = self.volume_ref_by_day.get((code, day))
         day_cap = None
@@ -546,15 +581,29 @@ class ParticipationBook:
             #   无日线量 → 真停牌 → 顺延且**不计天数消耗**（停牌日不是可交易日）。
             if day_vol <= 0:
                 self._stats["suspended_days"] += 1
-                self.recorder.record(
-                    gate="participation_defer", layer="execution", action="defer",
-                    portfolio_id=int(order.portfolio_id or 0),
-                    strategy_id=order.strategy_id, stock_code=code,
-                    bar_time=bar_time, requested_qty=remaining,
-                    message="整日零量（停牌）：%s 分钟根无成交，残量顺延且不计入"
-                            "顺延天数（停牌日不是可交易日）" % cfg.granularity,
-                )
-                self._reserve(key, remaining, last_price or day_open)
+                if is_sell:
+                    # 不可卖（停牌/整日零量）：绝不虚构成交，残量顺延并留痕
+                    self._stats["sell_blocked_days"] += 1
+                    self.recorder.record(
+                        gate="participation_sell_blocked", layer="execution",
+                        action="block",
+                        portfolio_id=int(order.portfolio_id or 0),
+                        strategy_id=order.strategy_id, stock_code=code,
+                        bar_time=bar_time, requested_qty=remaining,
+                        message="整日零量（停牌/无可成交量）：%s 分钟根无成交，"
+                                "卖出残量 %d 股顺延且不计入顺延天数（不虚构成交）"
+                                % (cfg.granularity, remaining),
+                    )
+                else:
+                    self.recorder.record(
+                        gate="participation_defer", layer="execution", action="defer",
+                        portfolio_id=int(order.portfolio_id or 0),
+                        strategy_id=order.strategy_id, stock_code=code,
+                        bar_time=bar_time, requested_qty=remaining,
+                        message="整日零量（停牌）：%s 分钟根无成交，残量顺延且不计入"
+                                "顺延天数（停牌日不是可交易日）" % cfg.granularity,
+                    )
+                    self._reserve(key, remaining, last_price or day_open)
                 return FillOutcome("suspended", 0, remaining, days_used, 0)
             self._stats["no_data_days"] += 1
             self._stats_extra["fallback_order_days"] += 1
@@ -599,8 +648,10 @@ class ParticipationBook:
                     left = day_cap - cap_used
                     if left <= 0:
                         # 当日额度用尽：本日不再成交，残量顺延（留痕，供统计
-                        # 「有多少笔被当日额度卡住」）
-                        self._stats["day_cap_exhausted"] += 1
+                        # 「有多少笔被当日额度卡住」）。卖出席位额度独立，用它自己的
+                        # 计数器，绝不与买入额度混算。
+                        self._stats["sell_day_cap_exhausted" if is_sell
+                                    else "day_cap_exhausted"] += 1
                         break
                     # v2 分层（2026-12-23 修）：**日级额度是唯一约束**。单根 bar
                     # 的成交上限 = 当日剩余额度在剩余可交易 bar 上均摊（下限，
@@ -669,34 +720,37 @@ class ParticipationBook:
                 last_price = getattr(trade, "price", None) or sl.price
                 self._price_source[sl.price_source] += 1
 
-        self._stats["fill_trades"] += trades
-        self._stats["filled_qty"] += filled
+        self._stats[pre + "fill_trades"] += trades
+        self._stats[pre + "filled_qty"] += filled
         if filled > 0:
-            self._stats["fill_days"] += 1
+            self._stats[pre + "fill_days"] += 1
             item["filled_qty"] += filled
             item["fill_days"] += 1
             if day_vol > 0:
-                self._daily_rates.append(filled / float(day_vol))
+                (self._sell_daily_rates if is_sell
+                 else self._daily_rates).append(filled / float(day_vol))
             self.recorder.record(
-                gate="participation_fill", layer="execution", action="fill",
+                gate=("participation_sell_fill" if is_sell else "participation_fill"),
+                layer="execution", action="fill",
                 portfolio_id=int(order.portfolio_id or 0),
                 strategy_id=order.strategy_id, stock_code=code,
                 bar_time=bar_time, requested_qty=origin_qty, final_qty=filled,
                 param_name="daily_participation_ratio",
                 param_value=float(cfg.ratio),
                 actual_value=(float(filled) / float(day_vol)) if day_vol > 0 else None,
-                message=("参与率成交：%d 笔切片成交 %d 股（当日量 %s 股的 %.2f%%，"
+                message=("%s参与率成交：%d 笔切片成交 %d 股（当日量 %s 股的 %.2f%%，"
                          "当日累计上限 %s 股 = %s × 前5日均量），剩余 %d 股"
-                         % (trades, filled, day_vol,
+                         % ("卖出" if is_sell else "", trades, filled, day_vol,
                             100.0 * filled / day_vol if day_vol > 0 else 0.0,
                             day_cap if day_cap is not None else "无（fail-open）",
                             cfg.ratio, remaining)),
             )
 
         if remaining <= 0:
-            self._reserved.pop(key, None)
+            if not is_sell:
+                self._reserved.pop(key, None)
             self._close_signal(item, "completed")
-            self._stats["completed_signals"] += 1
+            self._stats[pre + "completed_signals"] += 1
             return FillOutcome("filled", filled, 0, days_used, trades)
 
         # 残量顺延：本日「实际尝试过」才消耗一天预算（停牌/无数据已在上面 return）
@@ -704,44 +758,58 @@ class ParticipationBook:
         if days_used == 1:
             # 首个可交易日没能做完 → 该信号确实被容量约束「跨日」了（每信号记一次；
             # 纯停牌日不消耗天数，故不会误计）
-            self._stats_extra["carried_signals"] += 1
-        self._reserve(key, remaining, last_price or day_open)
+            if is_sell:
+                self._stats["sell_carried_signals"] += 1
+            else:
+                self._stats_extra["carried_signals"] += 1
+        if not is_sell:
+            self._reserve(key, remaining, last_price or day_open)
         if cfg.max_days > 0 and days_used >= cfg.max_days:
-            self._stats["expired_signals"] += 1
+            self._stats["sell_expired_signals" if is_sell else "expired_signals"] += 1
             self._close_signal(item, "expired")
-            self._reserved.pop(key, None)
+            if not is_sell:
+                self._reserved.pop(key, None)
             self.recorder.record(
-                gate="participation_expired", layer="execution", action="cancel",
+                gate=("participation_sell_expired" if is_sell
+                      else "participation_expired"),
+                layer="execution", action="cancel",
                 portfolio_id=int(order.portfolio_id or 0),
                 strategy_id=order.strategy_id, stock_code=code,
                 bar_time=bar_time, requested_qty=remaining,
                 param_name="participation_max_days",
                 param_value=float(cfg.max_days),
-                message=("参与率残量顺延已满 %d 个交易日仍未完成：作废 %d 股"
-                         "（不占用后续现金，也不再计入成交）"
-                         % (cfg.max_days, remaining)),
+                message=("%s残量顺延已满 %d 个交易日仍未完成：作废 %d 股"
+                         "（不再计入成交）"
+                         % ("卖出" if is_sell else "参与率", cfg.max_days, remaining)),
             )
             return FillOutcome("expired", filled, 0, days_used, trades)
         self.recorder.record(
-            gate="participation_defer", layer="execution", action="defer",
+            gate=("participation_sell_defer" if is_sell else "participation_defer"),
+            layer="execution", action="defer",
             portfolio_id=int(order.portfolio_id or 0),
             strategy_id=order.strategy_id, stock_code=code,
             bar_time=bar_time, requested_qty=remaining,
             param_name="participation_max_days",
             param_value=float(cfg.max_days),
             actual_value=float(days_used),
-            message=("参与率残量 %d 股顺延至下一交易日（已用 %d/%d 个交易日，"
-                     "预留现金 %s 元）"
-                     % (remaining, days_used, cfg.max_days,
-                        self._reserved.get(key, Decimal("0")))),
+            message=("%s残量 %d 股顺延至下一交易日（已用 %d/%d 个交易日%s）"
+                     % ("卖出" if is_sell else "参与率", remaining,
+                        days_used, cfg.max_days,
+                        "" if is_sell else "，预留现金 %s 元"
+                        % self._reserved.get(key, Decimal("0")))),
         )
         return FillOutcome("deferred", filled, remaining, days_used, trades)
 
     # ---------- 信号失效作废 ----------
 
     def cancel(self, strategy_id: int, stock_code: str, *, bar_time=None,
-               reason: str = "") -> bool:
-        """信号失效（卖出信号/风控触发/清仓）→ 残量立即作废并留痕。"""
+               reason: str = "", gate: Optional[str] = "participation_cancelled"
+               ) -> bool:
+        """信号失效（卖出信号/风控触发/清仓）→ 残量立即作废并留痕。
+
+        ``gate``：留痕闸门名；``None`` = 静默（由调用方自己按订单粒度留痕，避免
+        同一笔撤单记两条事件）。
+        """
         key = (int(strategy_id), str(stock_code))
         reserved = self._reserved.pop(key, None)
         hit = False
@@ -750,9 +818,9 @@ class ParticipationBook:
                 self._close_signal(item, "cancelled")
                 self._stats["cancelled_signals"] += 1
                 hit = True
-        if hit or reserved:
+        if (hit or reserved) and gate:
             self.recorder.record(
-                gate="participation_cancelled", layer="execution", action="cancel",
+                gate=gate, layer="execution", action="cancel",
                 portfolio_id=0, strategy_id=int(strategy_id), stock_code=str(stock_code),
                 bar_time=bar_time,
                 param_value=float(reserved) if reserved is not None else None,
@@ -765,11 +833,17 @@ class ParticipationBook:
 
     def result(self) -> dict:
         rates = sorted(self._daily_rates)
+        sell_rates = sorted(self._sell_daily_rates)
         days = sorted(float(x) for x in self._fill_days_per_signal)
+        sell_days = sorted(float(x) for x in self._sell_fill_days_per_signal)
         out = dict(self._stats)
         out["fallback_days"] = len(self._fallback_days_set)
         out.update(self._stats_extra)
-        signals_total = len(self._signals)
+        #: 信号数按方向分开统计（新增键，不改历史键语义）
+        out["signals_total"] = sum(
+            1 for it in self._signals.values() if it.get("side") != "SELL")
+        out["sell_signals_total"] = len(self._sell_fill_days_per_signal)
+        signals_total = out["signals_total"]
         out.update({
             "model_version": PARTICIPATION_MODEL_VERSION,
             "enabled": True,
@@ -789,6 +863,15 @@ class ParticipationBook:
             "daily_participation_samples": len(rates),
             "avg_fill_days": (sum(days) / len(days)) if days else None,
             "signal_count": len(days),
+            # 卖出侧对称指标（2026-12-24）：卖出也被切片/顺延，故同样给出逐日
+            # 参与率分布与平均成交天数，用于回答「卖出是否一次卖光」。
+            "sell_avg_fill_days": ((sum(sell_days) / len(sell_days))
+                                   if sell_days else None),
+            "sell_signal_count": len(sell_days),
+            "sell_daily_participation_p50": _percentile(sell_rates, 0.50),
+            "sell_daily_participation_p90": _percentile(sell_rates, 0.90),
+            "sell_daily_participation_max": sell_rates[-1] if sell_rates else None,
+            "sell_daily_participation_samples": len(sell_rates),
             "price_source": dict(self._price_source),
             "fallback_days_list": list(self._fallback_dates),
             "missing_files": dict(self.reader.missing),
@@ -800,6 +883,8 @@ class ParticipationBook:
                      "k × 该 bar 自身成交量（participation_bar_volume_factor）封顶，"
                      "超出部分不在该 bar 成交、继续顺延。注意：bar_share 小于 1/当日"
                      "bar 数（5m 约 48）时不起作用，均摊项才是实际约束。成交价取该 bar "
-                     "量加权均价，缺金额时用 (O+H+L+C)/4 并以 price_source 标注"),
+                     "量加权均价，缺金额时用 (O+H+L+C)/4 并以 price_source 标注。"
+                     "卖出（SELL）走同一套量规则与 max_days，但额度独立（不占买入当日"
+                     "额度）、不预留现金，不可卖时留痕 participation_sell_blocked"),
         })
         return out

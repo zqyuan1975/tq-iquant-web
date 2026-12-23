@@ -1084,7 +1084,8 @@ class BacktestEngine:
                 # 未来函数闸门：日线级信号（signal_bar_date 非 None）须在
                 # t.date() > signal_bar_date 的下一交易日成交，防止当日 00:00
                 # 日线 bar 的信号在当日 09:30 分钟 bar 成交。未满足的订单延后。
-                for order in pending_orders:
+                _pending_seq = pending_orders
+                for order in _pending_seq:
                     # 在途单最大存活期（B1，2026-11-16）：从「首次未能成交的交易日」
                     # 起算交易日数，超期直接作废（不回队）。停牌/连板可让 deferred
                     # 单无限顺延，几个月后按恢复日开盘价成交 = 用过期决策补做一笔
@@ -1220,24 +1221,31 @@ class BacktestEngine:
                         elif _stage is None:
                             deferred.append(order)
                             continue
-                    # 每日参与率 + 跨日累积（2026-12-23，默认关）：BUY 按分钟切片
-                    # 成交、残量顺延到后续交易日；开启时该单**跳过** capacity /
+                    # 每日参与率 + 跨日累积（2026-12-23，默认关）：BUY/SELL 都按
+                    # 分钟切片成交、残量顺延到后续交易日；开启时该单**跳过** capacity /
                     # volume_limit 两套缩量闸（参与率已接管成交比例，重复缩量会把
-                    # 同一笔单按两个比例各削一次，口径叠加无意义）。SELL 不受影响。
-                    if participation is not None and order.trade_type == TradeType.BUY:
+                    # 同一笔单按两个比例各削一次，口径叠加无意义）。
+                    # 卖出侧（2026-12-24）与买入对称：同一 ratio/bar_share/物理上限/
+                    # max_days，但额度独立、不预留现金；本 bar 内 SELL 先于 BUY 处理
+                    # （见循环前的排序），故买入额度用不到「尚未成交的卖出预估款」。
+                    if participation is not None and order.trade_type in (
+                            TradeType.BUY, TradeType.SELL):
                         _p_ctx = portfolio.find_strategy(order.strategy_id)
                         if _p_ctx is None:
                             continue
-                        if not order.participation_origin_qty:
-                            order.participation_origin_qty = int(order.quantity)
+                        # 成交时点必须落到**本 bar**（2026-12-24 审计修复）：窗口
+                        # 外的赋值在下面普通成交路径才有，参与率分支此前漏了，
+                        # 导致 trade.trade_time 停在上一个信号 bar → Position 的
+                        # T+1 lots 桶/buy_time、印花税日、FIFO 建仓日全部错位
+                        # （跨日切片会把次日买入记成前一日买入 = 当日可卖）。
+                        order.bar_time = t
+                        if order.trade_type == TradeType.BUY:
+                            if not order.participation_origin_qty:
+                                order.participation_origin_qty = int(order.quantity)
+                        # 信号链首日：买卖共用（卖出也用它做「平均成交天数」的键，
+                        # 否则跨日顺延会被当成两个新信号各记 1 天）
                         if order.participation_first_day is None:
                             order.participation_first_day = t.date()
-                        # 成交时点必须落到**本 bar**（2026-12-24 成本口径审计修复）：
-                        # 该分支此前漏了这行（普通成交路径在下面才有赋值），导致
-                        # trade.trade_time 停在上一个信号 bar → Position 的 T+1 lots
-                        # 桶/buy_time、印花税日、FIFO 建仓日全部错位：跨日切片会把
-                        # 次日买入记成前一日买入（当日即可卖 = T+0 失真）。
-                        order.bar_time = t
                         _p_out = self._fill_participation_day(
                             participation=participation, order=order,
                             portfolio=portfolio, engine=engine,
@@ -1245,6 +1253,7 @@ class BacktestEngine:
                             t=t, period=period, trades=trades,
                             exposure=self._exposure_kwargs(
                                 portfolio, _p_ctx, order),
+                            side=order.trade_type.value,
                         )
                         if _p_out.remaining > 0 and _p_out.status != "expired":
                             order.quantity = int(_p_out.remaining)
@@ -3688,14 +3697,15 @@ class BacktestEngine:
 
     def _fill_participation_day(self, *, participation, order, portfolio, engine,
                                 dispatcher, price_index, t, period, trades,
-                                exposure):
-        """把一个 BUY 订单按当日分钟切片成交（参与率模型，默认关）。
+                                exposure, side="BUY"):
+        """把一个订单按当日分钟切片成交（参与率模型，默认关；BUY/SELL 同一套）。
 
         成交价/费用/滑点**全部复用** ``SimulatedDispatcher`` + ``ExecutionEngine``：
         每个切片临时把 dispatcher 的参考价换成该 bar 的成交均价近似、成交量换成
         该 bar 的量，于是 ``_effective_slippage`` 的参与率 = 本切片股数 ÷ 该 bar 量
         （真实冲击口径），费用按切片逐笔计（含最低佣金）。切片完立刻还原 dispatcher
-        的参考值，避免污染同 bar 后续订单。
+        的参考值，避免污染同 bar 后续订单。卖出切片同理，T+1 可卖量由执行层
+        ``cap_quantity`` 夹取（不会卖出当日买入的份额）。
         """
         code = order.stock_code
         row = (price_index.get((t, period), {}) or {}).get(code) or {}
@@ -3751,16 +3761,18 @@ class BacktestEngine:
         # 每片都过一次 execute，而 cap_quantity 的单笔上限只看本片金额 → 切片天然
         # 绕开 max_order_amount（1 亿实验里 B 版单信号买入 2.25M，是 800k 上限的
         # 2.8 倍）。这里按信号价把上限折成股数，交给 book 累计裁剪。
+        # 仅 BUY：卖出没有「单笔金额上限」语义（金额上限是敞口/建仓口径）。
         _cap_qty = None
-        _moa = (exposure or {}).get("max_order_amount")
-        _px = getattr(order, "price", None)
-        if _moa is not None and Decimal(_moa) > 0 and _px and _px > 0:
-            _cap_qty = int((Decimal(_moa) / Decimal(_px)) // lot) * lot
+        if str(side).upper() != "SELL":
+            _moa = (exposure or {}).get("max_order_amount")
+            _px = getattr(order, "price", None)
+            if _moa is not None and Decimal(_moa) > 0 and _px and _px > 0:
+                _cap_qty = int((Decimal(_moa) / Decimal(_px)) // lot) * lot
 
         return participation.fill(
             order=order, day=t.date(), day_volume=day_volume,
             day_open=day_open, lot=lot, fill_fn=_fill_fn, bar_time=t,
-            total_cap_qty=_cap_qty)
+            total_cap_qty=_cap_qty, side=side)
 
     def _limit_rule_for(self, code: str, t: datetime, stock_names, first_bar_date,
                         run_first_date, truncation_warned):
