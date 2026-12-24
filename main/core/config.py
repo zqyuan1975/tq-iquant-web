@@ -846,13 +846,17 @@ def _defaults() -> dict:
         #   enabled        ：总开关，false = 回到改动前「只判空不判数量」的旧行为；
         #   min_ratio      ：本次截面积数 < 名义成分数 × 该比例 → 拒绝（保守）；
         #   max_drop_ratio ：本次截面积数比该池现有开放区间行数下降超过该比例 → 拒绝；
-        #   csv_min/max_ratio：历史成分 CSV 导入的逐期行数上下限（越界整期拒绝）。
+        #   csv_min/max_ratio：历史成分 CSV 导入的逐期行数上下限（越界整期拒绝）；
+        #   period_gap_days：自检「最新一期已闭合且 N 天无新期次」的容忍天数
+        #                   （selfcheck/checks/data.py::check_index_pool_coverage，
+        #                   迁移前缺键时取同一常量 30，等价迁移）。
         "pool_member_guard": {
             "enabled": True,
             "min_ratio": 0.95,
             "max_drop_ratio": 0.05,
             "csv_min_ratio": 0.95,
             "csv_max_ratio": 1.05,
+            "period_gap_days": 30,
         },
         # 缠论 v1.2 独立线（纯增量；纪律数值不在此处，唯一出口是
         # vendor/chan_v12/strategy/discipline_config.py::FROZEN_V12）

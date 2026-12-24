@@ -445,12 +445,16 @@ corporate_action_sync:
 # 告警；其它池照常落地。名义成分数取 stock_pools.member_count（空则回退源码元数据），
 # 两者都给不出的池不做判定。enabled=false = 回到改动前「只判空不判数量」的旧行为。
 # csv_min_ratio / csv_max_ratio 是历史成分 CSV 导入的**逐期**行数上下限（越界整期拒绝）。
+# period_gap_days：数据层自检（core/selfcheck/checks/data.py::check_index_pool_coverage）
+# 判定「最新一期已全部闭合、此后 N 天没有任何新期次」的容忍天数，命中即报 RISK
+# （该日之后 PIT 取不到成分，回测/实盘会按空池判定）。与代码默认值同为 30。
 pool_member_guard:
   enabled: true
   min_ratio: 0.95
   max_drop_ratio: 0.05
   csv_min_ratio: 0.95
   csv_max_ratio: 1.05
+  period_gap_days: 30
 
 # 股票池成分变更定时探测：enabled=true 是**封装口径**（沿用装机现网运行值），代码
 # 默认 pool_change_detect.enabled=false（见 core/config.py::_defaults()）。升级已装
