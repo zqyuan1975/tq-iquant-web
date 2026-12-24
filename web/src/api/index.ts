@@ -2163,6 +2163,10 @@ export interface WalkForwardRequest {
   oos_gate_min_ratio: number
   dividend_mode: 'front' | 'back' | 'dual' | 'exact'
   evaluation_profile: 'absolute' | 'relative'
+  /** 回测退出模式（run 级，透传给每个窗口子回测；缺省 live）。 */
+  exit_mode?: 'live' | 'signal' | 'trailing' | 'hybrid'
+  /** 最长持有交易日：signal/hybrid 必填正整数。 */
+  time_stop_bars?: number
 }
 export interface WalkForwardWindow {
   index: number
@@ -2230,6 +2234,10 @@ export interface ParamPerturbRequest {
   perturb_pct: number  // (0,0.5]
   dividend_mode: 'front' | 'back' | 'dual' | 'exact'
   evaluation_profile: 'absolute' | 'relative'
+  /** 回测退出模式（run 级，透传给每轮子回测；缺省 live）。 */
+  exit_mode?: 'live' | 'signal' | 'trailing' | 'hybrid'
+  /** 最长持有交易日：signal/hybrid 必填正整数。 */
+  time_stop_bars?: number
 }
 export interface PerturbRoundMetrics {
   record_id: number | null
@@ -6820,6 +6828,10 @@ export interface MultiBacktestRequestPayload {
   pairing_plan_id?: number | null
   /** 时点股票池三态覆盖：不传=跟随各组合；true=强制开；false=强制关。 */
   pool_pit_enabled?: boolean
+  /** 回测退出模式（run 级，注入每个组合的每个策略；缺省 live）。 */
+  exit_mode?: 'live' | 'signal' | 'trailing' | 'hybrid'
+  /** 最长持有交易日：signal/hybrid 必填正整数。 */
+  time_stop_bars?: number
 }
 export interface MultiBacktestResult {
   run_group_id: number

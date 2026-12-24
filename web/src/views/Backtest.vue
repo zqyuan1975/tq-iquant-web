@@ -1719,14 +1719,23 @@ const multiBtParams = reactive({
   slippage_caliber: '' as '' | 'same_day_bar' | 'prev5d_avg',
   market_gate_enabled: '' as '' | 'true' | 'false',
   limit_fill_enabled: false,
+  // 回测退出模式（run 级，2026-12-24）：默认 live；time_stop_bars 不预填
+  exit_mode: 'live' as 'live' | 'signal' | 'trailing' | 'hybrid',
+  time_stop_bars: undefined as string | undefined,
 })
 async function submitMultiBt() {
   if (multiBtSelected.value.length < 2) { multiBtMsg.value = '请勾选至少两个组合'; return }
   if (!multiBtStart.value || !multiBtEnd.value) { multiBtMsg.value = '请填写起止日期'; return }
+  const p = multiBtParams
+  // 与单组合同口径：signal/hybrid 未填正的最长持有交易日 → 后端 400，前端先拦。
+  if ((p.exit_mode === 'signal' || p.exit_mode === 'hybrid')
+      && !(Number(p.time_stop_bars) > 0)) {
+    multiBtMsg.value = 'signal/hybrid 必须填写最长持有交易日（正整数）'
+    return
+  }
   multiBtBusy.value = true
   multiBtMsg.value = '多组合回测运行中（全市场 ~220 交易日约 5–15 分钟，请勿关闭页面）…'
   try {
-    const p = multiBtParams
     const r = await runMultiBacktest({
       portfolio_strategy_ids: multiBtSelected.value,
       start_date: multiBtStart.value, end_date: multiBtEnd.value,
@@ -1753,6 +1762,12 @@ async function submitMultiBt() {
       ...(p.liquidity_caliber ? { liquidity_caliber: p.liquidity_caliber } : {}),
       ...(p.slippage_caliber ? { slippage_caliber: p.slippage_caliber } : {}),
       ...(p.limit_fill_enabled ? { limit_fill_enabled: true } : {}),
+      // 退出模式恒传（默认 live）；天数仅在 signal/hybrid 且 >0 时传
+      exit_mode: p.exit_mode,
+      ...((p.exit_mode === 'signal' || p.exit_mode === 'hybrid')
+        && Number(p.time_stop_bars) > 0
+        ? { time_stop_bars: Number(p.time_stop_bars) }
+        : {}),
     })
     multiBtMsg.value = r?.canceled
       ? `⚠️ 多组合回测已取消（run-group #${r.run_group_id}）`
@@ -4357,10 +4372,25 @@ watch(theme, () => {
           <input type="checkbox" v-model="multiBtParams.limit_fill_enabled" data-field="multi_limit_fill_enabled" />
           限价成交模型
         </label>
+        <label style="font-size:12px">回测退出模式
+          <select v-model="multiBtParams.exit_mode" class="field-select" data-field="multi_exit_mode">
+            <option value="live">live 完整风控（与实盘一致，默认）</option>
+            <option value="signal">signal 关风控固定持有</option>
+            <option value="trailing">trailing 仅移动止损</option>
+            <option value="hybrid">hybrid 完整风控 + 时间止损</option>
+          </select>
+        </label>
+        <label v-if="multiBtParams.exit_mode === 'signal' || multiBtParams.exit_mode === 'hybrid'"
+               style="font-size:12px">最长持有交易日
+          <input type="number" min="1" max="1000" class="field-select"
+                 v-model="multiBtParams.time_stop_bars" placeholder="交易日"
+                 data-field="multi_time_stop_bars" />
+        </label>
       </div>
       <div class="note" style="margin-top:6px;font-size:12px;color:var(--ink-soft)">
         PIT/执行档位/容量/流动性/滑点/门控均为 run 级覆盖，仅本次回测生效，不改组合配置；
-        「跟随各组合」时各成员按自己的组合配置运行。
+        「跟随各组合」时各成员按自己的组合配置运行。退出模式为 run 级：显式下发即注入
+        每个组合的每个策略（signal/hybrid 必填最长持有交易日），未选则按默认 live。
       </div>
       <div style="margin-top:8px">
         <span style="font-size:12px;color:var(--ink-soft)">勾选参与组合（{{ multiBtSelected.length }}/{{ portfolios.length }}）：</span>

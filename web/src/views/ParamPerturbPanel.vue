@@ -37,6 +37,9 @@ function emptyForm(): ParamPerturbRequest {
     perturb_pct: 0.1,
     dividend_mode: 'exact',
     evaluation_profile: 'absolute',
+    // 回测退出模式（run 级，透传给每轮子回测）：默认 live，天数不预填
+    exit_mode: 'live',
+    time_stop_bars: undefined,
   }
 }
 const form = reactive<ParamPerturbRequest>(emptyForm())
@@ -80,10 +83,20 @@ async function submit() {
   if (!form.start_date || !form.end_date) { alert('请填写起止日期'); return }
   if (form.start_date > form.end_date) { alert('开始日期不能晚于结束日期'); return }
   if (!(form.perturb_pct > 0 && form.perturb_pct <= 0.5)) { alert('扰动幅度需在 (0, 0.5] 之间'); return }
+  if ((form.exit_mode === 'signal' || form.exit_mode === 'hybrid')
+      && !(Number(form.time_stop_bars) > 0)) {
+    alert('signal/hybrid 必须填写最长持有交易日（正整数）'); return
+  }
   submitting.value = true
   gatePausedMsg.value = ''
   try {
-    const res = await runParamPerturb({ ...form })
+    const payload: ParamPerturbRequest = { ...form }
+    if (form.exit_mode !== 'signal' && form.exit_mode !== 'hybrid') {
+      delete payload.time_stop_bars
+    } else {
+      payload.time_stop_bars = Number(form.time_stop_bars)
+    }
+    const res = await runParamPerturb(payload)
     if (res.status === 'failed') {
       alert('执行失败：' + (res.error || ''))
     }
@@ -305,6 +318,20 @@ onMounted(load)
                 <select v-model="form.dividend_mode">
                   <option value="front">前复权（默认）</option><option value="back">后复权</option><option value="dual">前复权+后复权记账（推荐）</option><option value="exact">不复权+显式公司行为（对账基准）</option>
                 </select>
+              </div>
+              <div class="field-row">
+                <span class="field-label">退出模式</span>
+                <select v-model="form.exit_mode" data-field="pp_exit_mode">
+                  <option value="live">live 完整风控（与实盘一致，默认）</option>
+                  <option value="signal">signal 关风控固定持有</option>
+                  <option value="trailing">trailing 仅移动止损</option>
+                  <option value="hybrid">hybrid 完整风控 + 时间止损</option>
+                </select>
+              </div>
+              <div class="field-row" v-if="form.exit_mode === 'signal' || form.exit_mode === 'hybrid'">
+                <span class="field-label">最长持有交易日</span>
+                <input type="number" min="1" max="1000" v-model.number="form.time_stop_bars"
+                       placeholder="交易日" data-field="pp_time_stop_bars" />
               </div>
             </div>
           </div>
