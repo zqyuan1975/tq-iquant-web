@@ -873,3 +873,92 @@ def test_sell_side_uses_the_same_dirty_bar_filter(tmp_path):
     assert len(log.calls) == 10
     assert book.reader.rejected_bars == 1
     assert book.result()["minute_slice_rejected_days"] == 1
+
+
+# --------------------------------------------------------------------------
+# 11. 分钟脏根**上侧**上限（前收 × (1 + 板块涨跌停幅度) + 容差）
+# --------------------------------------------------------------------------
+
+def _rows_with_high_bar(day, *, high_price=13.0, volume=200):
+    """正常 48 根 @10.00，把第一根换成价格离谱的小额根（模拟北交所残留/错价）。"""
+    rows = five_min_rows(day)
+    rows[0] = (day, rows[0][1], high_price, high_price, high_price, high_price,
+               high_price * volume, volume)
+    return rows
+
+
+def test_bar_above_upper_limit_is_rejected(tmp_path):
+    """上侧越界（主板前收 10 → 上限 11 + 容差）的小额根整根丢弃，不参与成交。
+
+    改前只有下侧 ``前收 × 0.5`` 判据，13.00 元这根（偏离前收 30%）会被当成
+    正常成交价采用；改后按板块涨跌停判上侧，整根剔除并计入既有 rejected 计数。
+    """
+    write_minute_file(tmp_path, CODE, _rows_with_high_bar(D2), "lc5")
+    rec = DecisionRecorder()
+    book = _book(tmp_path, recorder=rec)
+    log = _FillLog()
+
+    out = book.fill(order=_order(5000), day=D2, day_volume=200_000,
+                    day_open=Decimal("10"), lot=100, fill_fn=log,
+                    bar_time=datetime(2026, 7, 30), prev_close=Decimal("10"))
+
+    assert all(price == Decimal("10.0") for _, price, _ in log.calls)
+    assert all(vol != 200 for _, _, vol in log.calls)      # 越界根的量未参与
+    assert len(log.calls) == 10                            # 日额度 1000 / 单 bar 100
+    assert book.reader.last_rejected_bars == 1
+    assert book.reader.last_rejected_above == 1
+    res = book.result()
+    assert res["minute_slice_rejected_days"] == 1
+    assert res["minute_slice_rejected_bars"] == 1
+    events = [e for e in rec.drain() if e.gate == "minute_slice_rejected"]
+    assert len(events) == 1 and "高于合理上限" in events[0].message
+
+
+def test_bar_at_limit_up_is_not_rejected(tmp_path):
+    """正常涨跌停内不得误杀：主板一字涨停（前收 10 → 11.00）仍照常成交。"""
+    write_minute_file(tmp_path, CODE, five_min_rows(D2, price=11.0), "lc5")
+    book = _book(tmp_path)
+    log = _FillLog()
+
+    out = book.fill(order=_order(5000), day=D2, day_volume=200_000,
+                    day_open=Decimal("11"), lot=100, fill_fn=log,
+                    bar_time=datetime(2026, 7, 30), prev_close=Decimal("10"))
+
+    assert book.reader.last_rejected_bars == 0
+    assert book.reader.last_rejected_above == 0
+    assert out.filled_qty == 1000
+    assert all(price == Decimal("11.0") for _, price, _ in log.calls)
+
+
+def test_bse_upper_limit_follows_board_ratio(tmp_path):
+    """北交所按 30% 判（前收 10 → 上限 13.00 + 容差）：13.00 保留、15.00 丢弃。"""
+    code = "830799.BJ"
+    rows = five_min_rows(D2, price=13.0)
+    rows[0] = (D2, rows[0][1], 15.0, 15.0, 15.0, 15.0, 15.0 * 200, 200)
+    write_minute_file(tmp_path, code, rows, "lc5")
+    book = _book(tmp_path, ref={(code, D2): 10000})
+    log = _FillLog()
+
+    order = _order(5000)
+    order.stock_code = code
+    book.fill(order=order, day=D2, day_volume=200_000,
+              day_open=Decimal("13"), lot=100, fill_fn=log,
+              bar_time=datetime(2026, 7, 30), prev_close=Decimal("10"))
+
+    assert book.reader.last_rejected_bars == 1
+    assert book.reader.last_rejected_above == 1
+    assert log.calls and all(price == Decimal("13.0") for _, price, _ in log.calls)
+
+
+def test_upper_limit_skipped_without_prev_close(tmp_path):
+    """无前收（新股/区间首日）→ 不做上侧过滤（fail-open，只保留下侧兜底）。"""
+    write_minute_file(tmp_path, CODE, _rows_with_high_bar(D2), "lc5")
+    book = _book(tmp_path)
+    log = _FillLog()
+
+    book.fill(order=_order(5000), day=D2, day_volume=200_000,
+              day_open=Decimal("10"), lot=100, fill_fn=log,
+              bar_time=datetime(2026, 7, 30))
+
+    assert book.reader.last_rejected_bars == 0
+    assert book.reader.last_rejected_above == 0

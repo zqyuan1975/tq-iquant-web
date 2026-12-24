@@ -30,7 +30,7 @@ import logging
 
 import numpy as np
 
-from .market_rules import exchange_dir_for_code
+from .market_rules import exchange_dir_for_code, limit_ratio_for
 
 logger = logging.getLogger(__name__)
 
@@ -75,6 +75,14 @@ _LC_REC = np.dtype([
 
 #: 时间轴过滤：集合竞价前的记录（< 09:25）不参与成交切片。
 _AUCTION_MINUTE = 9 * 60 + 25
+
+#: 脏根**上侧**上限的容差（2026-12-25）：按「前收 × (1 + 板块涨跌停幅度)」判定，
+#: 但涨跌停价本身有四舍五入（1 分钱）与 bar 内成交价微越板（贴板成交价按最后一
+#: 笔/均价近似）的余量，故留「0.011 元 或 上限 × 0.1%」的容差（与
+#: ``price_limit.check_bar_consistent_with_prev_close`` 同一口径），正常涨跌停
+#: 内的 bar 绝不被误杀。
+_UPPER_ABS_TOLERANCE = 0.011
+_UPPER_REL_TOLERANCE = 0.001
 
 
 def _to_decimal(value, default=None) -> Optional[Decimal]:
@@ -193,6 +201,10 @@ class MinuteSliceReader:
         #: 逐根事件会把决策日志刷爆，故只在 reader 计数，由 book 按「订单·日」聚合留痕。
         self.rejected_bars = 0
         self.last_rejected_bars = 0
+        #: 最近一次调用里「因价格高于前收×涨跌停上限被剔除」的根数（上侧口径，
+        #: 2026-12-25）：与下侧脏根同计入 ``rejected_bars``/``last_rejected_bars``，
+        #: 这里单独留一个明细数，供聚合留痕说明「脏在哪一侧」。
+        self.last_rejected_above = 0
         #: 最近一次调用里「有量的 bar 全部被判为脏根」（当日无可用切片）
         self.last_all_rejected = False
 
@@ -265,7 +277,8 @@ class MinuteSliceReader:
     # ---------- 取数 ----------
 
     def slices_for(self, code: str, day: date, granularity: str,
-                   prev_close=None) -> Optional[List[MinuteSlice]]:
+                   prev_close=None, limit_ratio=None
+                   ) -> Optional[List[MinuteSlice]]:
         """当日成交切片（按标签升序）；``None`` = 无该日分钟数据。
 
         返回空列表 = 文件有该日但**全部零量**（停牌假根），与 None 区分开：
@@ -276,8 +289,15 @@ class MinuteSliceReader:
         （实测记录 33 有 3 笔卖出因此把参考价打到 0.002/0.004/0.005 元）；这类 bar
         整根跳过，并累计 ``rejected_bars``。阈值 = max(前收 × 0.5, 0.01) 元；取不到
         前收时退回「该日首根可用价 × 0.5」。
+
+        ``limit_ratio``（2026-12-25，脏根**上侧**上限）：按板块涨跌停幅度判定
+        「前收 × (1 + 幅度) + 容差」之上的 bar 同样是脏根（北交所 100~200 股的小额
+        根实测出现偏离前收 30%~95% 的价格仍被采用）。默认 None → 按代码板块取
+        ``market_rules.limit_ratio_for``（主板 10%、创业板/科创板 20%、北交所 30%）；
+        取不到前收或幅度不可判定时**不做上侧过滤**（fail-open，与既有下侧口径一致）。
         """
         self.last_rejected_bars = 0
+        self.last_rejected_above = 0
         self.last_all_rejected = False
         idx = self._day_index(code, granularity)
         if idx is None:
@@ -322,6 +342,24 @@ class MinuteSliceReader:
         elif tradable.any():
             floor = max(float(prices[tradable][0]) * 0.5, 0.01)
         bad = tradable & (prices < floor)
+        # 上侧上限（2026-12-25）：前收 × (1 + 板块涨跌停幅度) + 容差。缺前收/幅度
+        # 不可判定时不判（fail-open）；有前收即必判——脏根的典型形态是「量极小、
+        # 价格离谱」，下侧 0.5 倍只挡得住向下那一半。
+        ceiling = None
+        ratio = limit_ratio
+        if ratio is None:
+            try:
+                ratio = limit_ratio_for(code)
+            except Exception:  # noqa: BLE001 — 板块不可判定 → 不做上侧过滤
+                ratio = None
+        if ratio is not None and prev_close is not None and float(prev_close) > 0:
+            ceiling = float(prev_close) * (1.0 + float(ratio))
+            ceiling += max(_UPPER_ABS_TOLERANCE, ceiling * _UPPER_REL_TOLERANCE)
+            over = tradable & (prices > ceiling)
+            n_over = int(over.sum())
+            if n_over:
+                self.last_rejected_above = n_over
+                bad = bad | over
         n_bad = int(bad.sum())
         if n_bad:
             self.last_rejected_bars = n_bad
@@ -618,19 +656,29 @@ class ParticipationBook:
         # 不消耗顺延天数（也不视为停牌）；但当日若仍有残量，该日按正常交易日计入
         # 顺延预算（只有整日零量的停牌日才不计入）。
         rejected = int(getattr(self.reader, "last_rejected_bars", 0) or 0)
+        rejected_above = int(getattr(self.reader, "last_rejected_above", 0) or 0)
         if rejected > 0:
             self._stats["minute_slice_rejected_days"] += 1
             self._stats["minute_slice_rejected_bars"] += rejected
+            # 脏在哪一侧（2026-12-25）：下侧=前收×0.5 以下的残留根，上侧=超出
+            # 板块涨跌停上限的根；两侧同计入 rejected，文案按实际成分说明。
+            if rejected_above <= 0:
+                side_note = "低于合理下限（前收×0.5 或 0.01 元）"
+            elif rejected_above >= rejected:
+                side_note = "高于合理上限（前收×(1+板块涨跌停幅度) + 容差）"
+            else:
+                side_note = ("越界（其中低于合理下限 %d 根、高于合理上限 %d 根）"
+                             % (rejected - rejected_above, rejected_above))
             self.recorder.record(
                 gate="minute_slice_rejected", layer="execution", action="skip",
                 portfolio_id=int(order.portfolio_id or 0),
                 strategy_id=order.strategy_id, stock_code=code,
                 bar_time=bar_time, requested_qty=remaining,
                 final_qty=rejected,
-                message=("%s 分钟根参考价低于合理下限（前收×0.5 或 0.01 元）：跳过 %d "
+                message=("%s 分钟根参考价%s：跳过 %d "
                          "根脏根%s（脏根不视为停牌；当日仍有残量时该日按正常交易日"
                          "计入顺延预算，只有整日零量的停牌日不计入）"
-                         % (cfg.granularity, rejected,
+                         % (cfg.granularity, side_note, rejected,
                             "；当日有量 bar 全为脏根 → 当日不成交、正常顺延"
                             if getattr(self.reader, "last_all_rejected", False)
                             else "")),
