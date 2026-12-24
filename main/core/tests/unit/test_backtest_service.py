@@ -4050,6 +4050,30 @@ def test_serialize_record_includes_pool_pit(db_session):
     assert out["pool_pit"]["source"] == "portfolio"
 
 
+def test_serialize_record_includes_exit_mode(db_session):
+    """E-14：列表/下拉要直接显示回测口径（否则选完绑定才发现与会话不一致）。"""
+    rec, _ = _seed_record(db_session)
+    rec.params_snapshot = json.dumps({"exit_mode": "hybrid", "time_stop_bars": 20})
+    db_session.commit()
+    out = svc._serialize_record(rec)
+    assert out["exit_mode"] == "hybrid"
+    assert out["time_stop_bars"] == 20
+
+
+def test_serialize_record_old_snapshot_defaults_to_live(db_session):
+    """旧快照缺键/非法值 → live + None（历史行为），不制造假口径。"""
+    rec, _ = _seed_record(db_session)
+    rec.params_snapshot = json.dumps({"initial_capital": "100000"})
+    db_session.commit()
+    out = svc._serialize_record(rec)
+    assert out["exit_mode"] == "live" and out["time_stop_bars"] is None
+
+    rec.params_snapshot = json.dumps({"exit_mode": "bogus", "time_stop_bars": -3})
+    db_session.commit()
+    out = svc._serialize_record(rec)
+    assert out["exit_mode"] == "live" and out["time_stop_bars"] is None
+
+
 def test_index_fetch_error_hint_distinguishes_channel_and_code():
     """错误文案必须区分「通道异常 / 返回空 / 代码不支持」，否则排查会被误导。"""
     assert "取数异常" in svc.index_fetch_error_hint(

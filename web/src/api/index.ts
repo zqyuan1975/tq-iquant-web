@@ -299,6 +299,9 @@ export interface BacktestRecordItem {
     source?: string | null
     digest?: string | null
   } | null
+  // E-14（2026-12-24）：回测冻结的退出模式（派生自 params_snapshot；旧记录=live/None）
+  exit_mode?: 'live' | 'signal' | 'trailing' | 'hybrid'
+  time_stop_bars?: number | null
   // 运行中进度（仅 status=running 时有值；引擎逐 bar 上报，前端轮询展示）
   progress?: {
     pct: number

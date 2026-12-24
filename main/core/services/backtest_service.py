@@ -4290,7 +4290,29 @@ def _serialize_record(r: BacktestRecord) -> dict:
     out["open_rank_stale"] = rank_stale
     # 时点股票池（PIT）：列表页标记，None/PIT 之前的记录前端显示「—」
     out["pool_pit"] = pool_pit_from_snapshot(snap_obj)
+    # E-14（2026-12-24）：绑定会话时下拉需要直接显示回测口径的退出模式/最长持有，
+    # 否则只能看到区间/状态，选完才知道和当前会话口径不一致。快照只解析一次。
+    out["exit_mode"], out["time_stop_bars"] = _exit_mode_from_snapshot(snap_obj)
     return out
+
+
+def _exit_mode_from_snapshot(snap_obj) -> tuple:
+    """从已解析的 params_snapshot 取 (exit_mode, time_stop_bars)。
+
+    旧快照缺键/非法值 → live + None（历史行为：回测恒按 live 执行）。
+    """
+    if not isinstance(snap_obj, dict):
+        return "live", None
+    raw_mode = snap_obj.get("exit_mode")
+    mode = raw_mode if raw_mode in ("live", "signal", "trailing", "hybrid") else "live"
+    raw_bars = snap_obj.get("time_stop_bars")
+    try:
+        bars = int(raw_bars) if raw_bars is not None else None
+    except (TypeError, ValueError):
+        bars = None
+    if bars is not None and bars <= 0:
+        bars = None
+    return mode, bars
 
 
 def _f(v) -> float | None:
