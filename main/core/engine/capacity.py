@@ -418,7 +418,9 @@ def compute_participation(
     borrower_amount_by_code: Mapping[str, Any],
     contested_ratio: Any = Decimal("0.02"),
 ) -> CapacityParticipation:
-    """ADV 参与率与同票重叠（C3）。
+    """已实现、生产未接线（截至 2026-12-24），仅单测覆盖；接线需配合资金池上线评审。
+
+    ADV 参与率与同票重叠（C3）。
 
     - ``lender/borrower_participation``：各自日均下单额 / 对应 ADV 之和；
     - ``same_code_participation``：双方共同持仓票的合计额 / 这些票的 ADV 之和（H4 用）；

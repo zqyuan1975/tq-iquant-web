@@ -399,7 +399,9 @@ def allocate_code_quota(
     *,
     lot: int = DEFAULT_LOT,
 ) -> CodeAllocation:
-    """同日同票容量仲裁（0018 §5.3 / 0019 Step 8）。
+    """已实现、生产未接线（截至 2026-12-24），仅单测覆盖；接线需配合资金池上线评审。
+
+    同日同票容量仲裁（0018 §5.3 / 0019 Step 8）。
 
     - 先按 ``w = priority × demand`` 分整手；
     - master 先拿，剩余容量再给 slave；

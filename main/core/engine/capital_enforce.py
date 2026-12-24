@@ -201,7 +201,9 @@ def portfolio_delta(config: Optional[dict], portfolio_id: int) -> Decimal:
 
 
 def strategy_delta(config: Optional[dict], strategy_id: int) -> Decimal:
-    """策略口径净额（G2 对账用；G1 不下发到策略资金）。"""
+    """已实现、生产未接线（截至 2026-12-24），仅单测覆盖；接线需配合资金池上线评审。
+
+    策略口径净额（G2 对账用；G1 不下发到策略资金）。"""
     book = (config or {}).get("book")
     if book is None:
         return Decimal(0)

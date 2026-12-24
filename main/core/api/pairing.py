@@ -38,6 +38,16 @@ logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/pairing", tags=["capital-pairing"])
 
+#: 0021 E4 预留字段：当前仅落库，不参与额度/门闩推导（2026-12-24 标注）。
+#: 接线前不得据这些字段宣称资金口径已生效；响应体同步回传同一说明。
+UNWIRED_POLICY_NOTE = (
+    "pool_scope / ownership_policy / no_cap_reserve_policy / gate_hysteresis_days "
+    "当前仅落库，未参与额度/门闩推导（接线需资金池上线评审）")
+
+
+def _unwired_note(desc: str) -> str:
+    return "%s（当前仅落库，未参与额度/门闩推导）" % desc
+
 
 def _disabled_reasons() -> Optional[list]:
     switches = CapitalPoolSwitches.from_config(load_config() or {})
@@ -68,10 +78,14 @@ class PairingPlanRequest(BaseModel):
     recall_notice_days: int = 2
     release_delay_days: int = 0
     max_share: float = 1.0
-    pool_scope: Optional[str] = None
-    ownership_policy: Optional[str] = None
-    no_cap_reserve_policy: Optional[str] = None
-    gate_hysteresis_days: Optional[int] = None
+    pool_scope: Optional[str] = Field(
+        None, description=_unwired_note("池子口径（候选域口径标识）"))
+    ownership_policy: Optional[str] = Field(
+        None, description=_unwired_note("资金归属策略"))
+    no_cap_reserve_policy: Optional[str] = Field(
+        None, description=_unwired_note("无单仓上限时的预留策略（p90/p95/max/manual）"))
+    gate_hysteresis_days: Optional[int] = Field(
+        None, description=_unwired_note("门闩滞回天数"))
     created_by: Optional[str] = None
 
 
@@ -102,6 +116,8 @@ def create_pairing_plan(payload: PairingPlanRequest,
         return err(404, str(exc))
     except pairing_service.PairingError as exc:
         return err(422, str(exc))
+    if isinstance(data, dict):
+        data["unwired_policy_note"] = UNWIRED_POLICY_NOTE
     return ok(data)
 
 
@@ -119,9 +135,12 @@ def get_pairing_plan(plan_id: int, db: Session = Depends(get_db)):
     if _disabled_reasons():
         return _disabled()
     try:
-        return ok(pairing_service.get_plan(db, plan_id))
+        data = pairing_service.get_plan(db, plan_id)
     except LookupError as exc:
         return err(404, str(exc))
+    if isinstance(data, dict):
+        data["unwired_policy_note"] = UNWIRED_POLICY_NOTE
+    return ok(data)
 
 
 @router.post("/plans/{plan_id}/evaluate")

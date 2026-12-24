@@ -573,7 +573,9 @@ def derive_risk_factor(
     day_loss: Any = None,
     breaker_triggered: bool = False,
 ) -> RiskFactorResult:
-    """风控因子 Rd（只压额度，不强制卖出）。
+    """已实现、生产未接线（截至 2026-12-24），仅单测覆盖；接线需配合资金池上线评审。
+
+    风控因子 Rd（只压额度，不强制卖出）。
 
     降级：缺 ``max_drawdown`` 用 0.15（0021 A3）；缺权益/峰值按回撤 0（并告警）；
     缺日亏按 0、缺日亏上限用 0.05（项目 ORM 默认）并告警。

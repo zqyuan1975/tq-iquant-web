@@ -170,7 +170,9 @@ def derive_no_cap_reserve(
     exclude_first_days: int = DEFAULT_EXCLUDE_FIRST_DAYS,
     equity_jump_threshold: Any = DEFAULT_EQUITY_JUMP_THRESHOLD,
 ) -> ReserveResult:
-    """无单仓上限时的利用率预留（0019 §3.3 / §3.5）。
+    """已实现、生产未接线（截至 2026-12-24），仅单测覆盖；接线需配合资金池上线评审。
+
+    无单仓上限时的利用率预留（0019 §3.3 / §3.5）。
 
     返回 ``allowed=False`` 表示当期不得外借；此时 ``u_reserve`` 取目标利用率，
     调用方应把可外借额度置 0。
@@ -331,7 +333,9 @@ def derive_lendable(
     lend_min_amount_pct: Any = DEFAULT_LEND_MIN_AMOUNT_PCT,
     enabled: bool = False,
 ) -> LendableResult:
-    """可外借额度（0019 §3.6）：不足则预留、富余才外借。"""
+    """已实现、生产未接线（截至 2026-12-24），仅单测覆盖；接线需配合资金池上线评审。
+
+    可外借额度（0019 §3.6）：不足则预留、富余才外借。"""
     if not enabled:
         return LendableResult(
             status=STATUS_DISABLED, cash=None, equity=None,
