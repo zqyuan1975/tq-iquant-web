@@ -210,6 +210,9 @@ live:
     lookback_trading_days: 15
     interval_seconds: 60
     page_size: 800
+    # 盘中轮次每票只取最新 N 根（0 = 关闭，退回整页 800 根）。历史缺口交给
+    # 每个交易日首轮的 lookback 回填；盘中反复拉整页只是把已覆盖历史重写一遍。
+    intraday_count: 10
     # 按池规模自适应（默认）：留空 connections / max_req_per_second 即由映射
     # 决定（251→4/12、621→6/18、2000→8/24、5581→10/30）；显式填写=人工覆盖。
     adaptive_enabled: true
@@ -246,6 +249,11 @@ live:
     failure_threshold: 3
     isolation_seconds: 60
     hosts: []
+    # 16:00 终审的「日线 close/volume vs 当日 1m 汇总」对账阈值（只告警不阻断，
+    # 覆盖逐根「手→股」取整漂移；差异记 daily_1m_cross_check risk 事件）。
+    cross_check:
+      max_close_dev_pct: 0.1
+      max_volume_dev_pct: 0.5
   # 收盘后抽样交叉校验（默认关闭，只观测不影响交易判定）。
   cross_check:
     enabled: false

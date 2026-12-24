@@ -502,6 +502,9 @@ def _defaults() -> dict:
                 "lookback_trading_days": 15,
                 "interval_seconds": 60,
                 "page_size": 800,
+                # 盘中轮次每票只取最新 N 根（0 = 关闭，退回整页 800 根）；历史缺口
+                # 由每个交易日首轮的 lookback 回填（见 minute_download/downloader）。
+                "intraday_count": 10,
                 "adaptive_enabled": True,
                 "connections_max": 12,
                 "max_req_per_second_max": 36.0,
@@ -534,6 +537,12 @@ def _defaults() -> dict:
                 "failure_threshold": 3,
                 "isolation_seconds": 60.0,
                 "hosts": [],
+                # 16:00 终审「日线 close/volume vs 当日 1m 汇总」对账阈值
+                # （只告警不阻断；读取点见 live_engine._daily_1m_cross_check）。
+                "cross_check": {
+                    "max_close_dev_pct": 0.1,
+                    "max_volume_dev_pct": 0.5,
+                },
             },
             # F4（2026-11-18）：收盘后抽样交叉校验（默认关闭）。15:05 收盘清扫后
             # 抽样若干代码，比较两路日线收盘价，偏差超 max_dev_pct 记 risk 事件

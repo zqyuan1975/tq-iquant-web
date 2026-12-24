@@ -11,6 +11,8 @@ import importlib.util
 import logging
 from pathlib import Path
 
+import pytest
+
 from core import config as cfg_mod
 
 REPO_ROOT = Path(__file__).resolve().parents[4]  # 仓库根（含 packaging/）
@@ -40,6 +42,29 @@ def test_iquant_path_dead_key_removed_from_defaults_and_template():
     template = REPO_ROOT / "packaging" / "config.template.yaml"
     if template.is_file():
         assert "iquant_path" not in template.read_text(encoding="utf-8")
+
+
+def test_minute_download_quality_keys_defaults_and_template_agree():
+    """``intraday_count`` 与 ``minute_download.cross_check`` 两处配置同值。
+
+    读取点：``services/minute_download/downloader.DownloadConfig.from_section``
+    （intraday_count，缺省 10）与 ``live_engine._daily_1m_cross_check``
+    （cross_check，缺省 0.1/0.5）。模板与代码默认值不一致时，装机后的实际
+    口径会随「有没有显式写这一行」而漂移。
+    """
+    md = cfg_mod._defaults()["live"]["minute_download"]
+    assert md["intraday_count"] == 10
+    assert md["cross_check"] == {"max_close_dev_pct": 0.1,
+                                 "max_volume_dev_pct": 0.5}
+    template = REPO_ROOT / "packaging" / "config.template.yaml"
+    if not template.is_file():
+        pytest.skip("封装模板不存在（精简部署）")
+    import yaml
+
+    tmpl = yaml.safe_load(template.read_text(encoding="utf-8"))
+    tmpl_md = tmpl["live"]["minute_download"]
+    assert tmpl_md["intraday_count"] == md["intraday_count"]
+    assert tmpl_md["cross_check"] == md["cross_check"]
 
 
 def test_misplaced_price_cage_keys_detected():
