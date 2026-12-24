@@ -1,6 +1,7 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 import WalkForwardPanel from '../views/WalkForwardPanel.vue'
+import { getWalkForwardRuns } from '../api'
 
 const { runs } = vi.hoisted(() => ({
   runs: [{
@@ -25,6 +26,15 @@ describe('WalkForwardPanel', () => {
     await flushPromises()
     expect(w.text()).toContain('WF-A')
     expect(w.text()).toContain('1/1')
+  })
+  it('接口失败时不显示「暂无记录」空态，改为错误态', async () => {
+    vi.mocked(getWalkForwardRuns).mockRejectedValueOnce(
+      { response: { data: { message: '记录服务不可用' } } })
+    const w = mount(WalkForwardPanel)
+    await flushPromises()
+    expect(w.text()).toContain('记录服务不可用')
+    expect(w.text()).not.toContain('暂无滚动前推记录')
+    expect(w.text()).toContain('记录加载失败')
   })
   it('点击查看展开窗口表', async () => {
     const w = mount(WalkForwardPanel)

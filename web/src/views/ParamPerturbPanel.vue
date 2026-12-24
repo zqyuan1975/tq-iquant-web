@@ -194,6 +194,8 @@ onMounted(load)
     <div v-if="errMsg" class="card" style="padding:12px;color:var(--red);margin-bottom:12px">{{ errMsg }}</div>
 
     <div v-if="loading" class="card" style="padding:12px"><p>加载中…</p></div>
+    <div v-else-if="errMsg" class="card"><div class="empty-state">
+      <p>记录加载失败（上方为接口错误），不是「暂无记录」；可稍后重试</p></div></div>
     <div v-else-if="runs.length === 0" class="card"><div class="empty-state"><p>暂无参数敏感度记录</p></div></div>
     <div v-else class="card table-wrap">
       <table>
