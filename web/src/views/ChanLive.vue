@@ -470,6 +470,19 @@ const form = ref({
 const MARKET_STATES_AUTO = [{ value: '', label: '自动（上证缓存）' }]
 const gateInfo = ref('')
 const building = ref(false)
+
+// 「下单时刻」只参与建单时的纪律判定（历史回放/补单用）；执行时服务端一律用
+// 当前上海时间重新判定买入时段（chan_execution_service._execute_reserved），
+// 所以窗口外建的单会被执行拒绝——这里提前给出可读提示，而不是改口径去信客户端时间。
+const buyWindowHint = computed(() => {
+  const t = form.value.signal_type
+  if (t !== 'OPEN' && t !== 'ADD') return ''
+  const bw = monitor.value?.pulse?.buy_window
+  if (!bw || bw.state === 'open') return ''
+  return `当前不在买入窗口（${bw.window || '铁律窗口'}·${bw.state_text || bw.state}）：`
+    + '填写的下单时刻仅用于建单判定，执行时服务端会按当前上海时间重新判定买入时段，'
+    + '现在执行会被拒绝。'
+})
 const SIGNAL_OPTIONS = ['CHAN_B1', 'CHAN_B2', 'CHAN_B2C', 'CHAN_B3', 'SL', 'TP1', 'TP2', 'TAIL']
 const DIRECTIONS = ['OPEN', 'ADD', 'REDUCE', 'CLOSE']
 const MARKET_STATES = ['强势', '震荡', '破位', '空头']
@@ -1187,7 +1200,8 @@ onBeforeUnmount(() => {
         <div class="card" style="padding:12px">
           <div class="form-line">
             <label>交易日 <input v-model="form.trade_date" type="date" class="field-select" /></label>
-            <label>下单时刻 <input v-model="form.now_time" type="time" class="field-select" /></label>
+            <label>下单时刻<input v-model="form.now_time" type="time" class="field-select"
+                                 title="仅用于建单时的买入时段判定；执行按服务器当前时间重新判定" /></label>
             <label>代码 <input v-model="form.code" class="field-select" placeholder="6 位代码" /></label>
             <label>名称 <input v-model="form.name" class="field-select" placeholder="可选" /></label>
             <label>信号 <select v-model="form.signal_name" class="field-select">
@@ -1212,10 +1226,14 @@ onBeforeUnmount(() => {
               {{ building ? '计算中…' : '生成命令单' }}</button>
           </div>
           <div v-if="gateInfo" class="gate-ok">{{ gateInfo }}</div>
-          <div class="form-hint">数量按 v1.2 单票仓位 × 账户总资产 ÷ 入场价计算并取整到 100 股；
+          <div v-if="buyWindowHint" class="form-hint" style="color:var(--orange)"
+               data-test="chan-now-iso-hint">{{ buyWindowHint }}</div>
+          <div class="form-hint">「下单时刻」只用于建单时的买入时段判定（补单 / 历史回放），
+            执行时服务端按当前上海时间重新判定，该值不参与执行；买入（OPEN/ADD）在窗口外
+            执行会被拒绝，卖出/止损不受时段限制。
+            数量按 v1.2 单票仓位 × 账户总资产 ÷ 入场价计算并取整到 100 股；
             不足 100 股、④档、空头 0 仓、频率/回撤闸触发时会被直接拒绝，调用方传值一律不采信。
-            大盘状态留空时按交易日从本地上证缓存自动取数（不使用未来数据）；下单时刻仅买入（OPEN/ADD）
-            受铁律时段约束，卖出/止损不受限；执行时会按当前上海时间再次复核买入时段。</div>
+            大盘状态留空时按交易日从本地上证缓存自动取数（不使用未来数据）。</div>
         </div>
       </div>
     </div>
