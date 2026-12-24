@@ -2705,6 +2705,10 @@ const editForm = ref({
   // 会话级退出模式（'' = 未显式设置 = live）；运行中修改走 D3 pending 下次启动生效
   exit_mode: '' as '' | LiveExitMode,
   time_stop_bars: '' as number | string,
+  // 14:50 提前收盘价（仅 1d）：会话级开关 + 时点（14:51–14:55）。
+  // 此前只能在新建时设置，编辑弹窗缺这两个字段（它控制真实下单，必须可改）。
+  advance_close_enabled: false as boolean,
+  advance_close_time: '14:51' as string,
 })
 const editHealth = ref<LiveSessionChannelHealth | null>(null)
 /** 验证码 OCR 结构化诊断：兼容顶层/主通道两种挂载位置；字段未就绪为 null。 */
@@ -2753,6 +2757,8 @@ function openEdit(s: LiveSessionItem) {
     pairing_plan_id: s.pairing_plan_id ?? null,
     exit_mode: (s.exit_mode || '') as '' | LiveExitMode,
     time_stop_bars: s.time_stop_bars ?? '',
+    advance_close_enabled: !!s.advance_close_enabled,
+    advance_close_time: s.advance_close_time || '14:51',
   }
   loadEditHealth(s.id)
   void loadPairingPlans()
@@ -2807,6 +2813,9 @@ async function submitEdit() {
         editForm.value.pre_open_auction_price_bias_pct === null
           ? null : Number(editForm.value.pre_open_auction_price_bias_pct)),
       portfolio_ids: editForm.value.portfolio_ids,
+      // 14:50 提前收盘价：会话级开关 + 时点（控制真实下单；运行中下次启动生效）
+      advance_close_enabled: editForm.value.advance_close_enabled,
+      advance_close_time: editForm.value.advance_close_time || '14:51',
       // 会话级退出模式：'' → null（默认 live）；运行中改动走 D3 pending 下次启动生效
       exit_mode: editForm.value.exit_mode || null,
       time_stop_bars: (editForm.value.exit_mode === 'hybrid' || editForm.value.exit_mode === 'signal')
@@ -3229,7 +3238,7 @@ onUnmounted(() => {
               <span v-if="s.advance_close_enabled"
                 class="badge" :class="advanceCloseBadgeClass(s)"
                 :title="advanceCloseTitle(s)"
-                data-test="session-advance-close-status">14:50 提前价 · {{ advanceCloseLabel(s) }}</span>
+                data-test="session-advance-close-status">提前收盘 · {{ advanceCloseLabel(s) }}</span>
             </div>
           </td>
           <td class="col-baseline" data-label="资金基准">
@@ -5499,6 +5508,40 @@ onUnmounted(() => {
         </label>
         <label>外部信号文件路径<span class="label-note">（可选）</span></label>
         <input v-model="editForm.signal_file_path" placeholder="留空 = 走 TQ 公式计算信号；示例 D:\TDX\T0002\export\BDXH.txt" data-field="edit-signal-path" />
+        <div class="opt-block">
+          <div class="opt-grid">
+            <input v-model="editForm.advance_close_enabled" type="checkbox" class="opt-check"
+                   :disabled="editForm.execution_mode === 'alert'"
+                   data-field="edit-advance-close-enabled" />
+            <span class="opt-title">14:50 提前收盘价（pre_close_1450，仅日线 1d，当日尾盘报单）</span>
+            <div class="opt-desc">
+              <b>勾选后是真实下单、当日尾盘即可成交，不是提醒或演练。</b>
+              <span v-if="editForm.execution_mode === 'alert'" style="color:var(--red)">
+                当前执行模式为「只预警」，本开关不生效（仅 auto/shadow 生效），已勾选的历史会话会在决策事件里显示
+                <code>advance_close_ignored</code>。
+              </span>
+              仅 <code>1d</code> 生效；周线/月线策略不受本开关影响。
+              <template v-if="editForm.advance_close_enabled">
+                <label class="opt-sub-label">提前收盘价执行时点</label>
+                <select v-model="editForm.advance_close_time" data-field="edit-advance-close-time">
+                  <option value="14:51">14:51（默认；实际轮次不早于 14:52）</option>
+                  <option value="14:52">14:52</option>
+                  <option value="14:55">14:55（最晚）</option>
+                </select>
+                <p class="opt-desc-text">
+                  <strong>硬截止 14:57</strong>：14:57 起不再提交任何委托，未提交的整轮转 15:05
+                  收盘落定轮次按完整日线补跑（次日开盘执行），并落
+                  <code>advance_close_skipped</code>（submit_deadline）留档。
+                  委托价取 14:52 起始 1m bar 的开盘价（取不到回退 14:51 起始 bar 并告警）。
+                </p>
+              </template>
+              <p class="opt-desc-text">
+                关闭（默认）：1d/1w/1mon 都等 15:05 收盘落定后用完整 bar 算信号、次日开盘执行。
+                运行中会话改动<b>下次启动生效</b>。
+              </p>
+            </div>
+          </div>
+        </div>
         <label>个股退出模式<span class="label-note">（运行中下次启动生效）</span></label>
         <select v-model="editForm.exit_mode" data-field="edit-exit-mode">
           <option v-for="o in EXIT_MODE_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>

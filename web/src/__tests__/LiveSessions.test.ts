@@ -305,7 +305,7 @@ describe('LiveSessions.vue SSE 事件日志面板', () => {
 
     const badge = w.find('[data-test="session-advance-close-status"]')
     expect(badge.exists()).toBe(true)
-    expect(badge.text()).toContain('14:50 提前价')
+    expect(badge.text()).toContain('提前收盘')
     expect(badge.text()).toContain('判17')
     expect(badge.text()).toContain('单5')
     expect(badge.text()).toContain('成4')
@@ -3725,6 +3725,37 @@ describe('LiveSessions — 会话级退出模式（与回测四模式同口径�
     await flushPromises()
     expect(updateLiveSession).toHaveBeenCalledWith(stoppedSession.id, expect.objectContaining({
       exit_mode: 'signal', time_stop_bars: 20,
+    }))
+    w.unmount()
+  })
+
+  // P1-2（2026-12-24）：提前收盘价此前只能在新建时设置（编辑弹窗缺字段），
+  // 而它控制真实下单 —— 编辑弹窗必须能改并能保存。
+  it('编辑弹窗回填并可保存提前收盘价开关与时点', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([{
+      ...stoppedSession,
+      advance_close_enabled: true,
+      advance_close_time: '14:52',
+    }])
+    ;(getPortfolios as any).mockResolvedValue(mockPortfolios)
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    await w.find('[data-test="session-edit-open"]').trigger('click')
+    await flushPromises()
+    const enabled = w.find('input[data-field="edit-advance-close-enabled"]')
+    expect((enabled.element as HTMLInputElement).checked).toBe(true)
+    const timeSel = w.find('select[data-field="edit-advance-close-time"]')
+    expect((timeSel.element as HTMLSelectElement).value).toBe('14:52')
+    // 时点范围只有 14:51–14:55 三档（与后端校验一致）
+    const values = timeSel.findAll('option').map((o) => (o.element as HTMLOptionElement).value)
+    expect(values).toEqual(['14:51', '14:52', '14:55'])
+
+    await timeSel.setValue('14:55')
+    await w.find('[data-test="session-edit-save"]').trigger('click')
+    await flushPromises()
+    expect(updateLiveSession).toHaveBeenCalledWith(stoppedSession.id, expect.objectContaining({
+      advance_close_enabled: true, advance_close_time: '14:55',
     }))
     w.unmount()
   })
