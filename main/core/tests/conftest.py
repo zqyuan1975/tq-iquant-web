@@ -597,3 +597,51 @@ def test_client(db_session):
 
     app.dependency_overrides[get_db] = override_get_db
     return TestClient(app)
+
+
+#: 共用账户钉住值（三通道）。用例不再各自写一份，避免漂移。
+PINNED_TDX_ACCOUNT = "TEST-TDX-8888"
+PINNED_THS_ACCOUNT = "TEST-THS-8888"
+PINNED_GOLDMINER_ACCOUNT = "TEST-GOLDMINER-8888"
+
+
+@pytest.fixture
+def pinned_account_config(monkeypatch):
+    """把 ``live_service.load_config`` 包一层，钉住三通道账户号（其余键沿用本机配置）。
+
+    钉住的键（缺一个都会踩 fail-closed）：
+    - ``tq_trade.account`` → tdx 通道账户键；
+    - ``ths_ui.account`` → 同花顺通道账户键；
+    - ``goldminer.account_id`` → goldminer 桥账户键。
+
+    为什么必须钉住：同一用例内启动两个实盘会话时，``_account_key_guard`` 按
+    「账户身份」判独占；账户键解析不到（本机 config.yaml 常为空）会降级成
+    ``engine:<key>`` 并按 fail-closed 返回 409 ``account_exclusive_degraded``，
+    把「不同引擎可并行」「键鼠软拦需 ack」这类断言整体挡住（且随机器配置漂移）。
+    钉住后账户身份恒定，用例只验证它真正要验证的规则。
+
+    用法：在用例参数里加 ``pinned_account_config`` 即可；若该用例还需要改别的
+    config 键，在用例体里再 ``monkeypatch.setattr(live_service, "load_config", ...)``
+    包住 ``live_service.load_config``（此时它已经是钉好账户的版本）。
+
+    需要构造「账户无法解析」场景的用例**不要**用本 fixture（显式清空账户配置）。
+    """
+    from core.services import live_service as live_svc
+
+    base_load_config = live_svc.load_config
+
+    def _load():
+        cfg = dict(base_load_config() or {})
+        tq = dict(cfg.get("tq_trade") or {})
+        tq["account"] = PINNED_TDX_ACCOUNT
+        cfg["tq_trade"] = tq
+        ths = dict(cfg.get("ths_ui") or {})
+        ths["account"] = PINNED_THS_ACCOUNT
+        cfg["ths_ui"] = ths
+        gm = dict(cfg.get("goldminer") or {})
+        gm["account_id"] = PINNED_GOLDMINER_ACCOUNT
+        cfg["goldminer"] = gm
+        return cfg
+
+    monkeypatch.setattr(live_svc, "load_config", _load)
+    return _load
