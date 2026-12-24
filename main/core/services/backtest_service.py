@@ -1474,6 +1474,41 @@ def attach_data_fingerprint(rec, fingerprint: dict) -> None:
     rec.params_snapshot = json.dumps(payload, ensure_ascii=False, sort_keys=True)
 
 
+def validate_exit_mode_fields(exit_mode, time_stop_bars) -> Optional[str]:
+    """回测退出模式统一校验（单组合/多组合/walk-forward/参数微扰共用）。
+
+    返回可读错误或 None；非法值一律拒绝（不静默回落 live），signal/hybrid
+    必须配正的最长持有交易日，否则会静默退化成纯公式退出/等同 live。
+    """
+    from core.engine.risk_manager import EXIT_MODES
+    mode = exit_mode or "live"
+    if mode not in EXIT_MODES:
+        return f"exit_mode 仅支持 {'/'.join(EXIT_MODES)}，收到 {exit_mode!r}"
+    if mode in ("signal", "hybrid") and not (
+            time_stop_bars is not None and int(time_stop_bars) > 0):
+        return (f"exit_mode={mode} 必须同时提供正的 time_stop_bars"
+                f"（最长持有交易日），收到 {time_stop_bars!r}")
+    return None
+
+
+def apply_strategy_exit_mode(portfolio, exit_mode: str,
+                             time_stop_bars=None) -> None:
+    """把 run 级退出模式注入已装配 Portfolio 的各策略内存态风控。
+
+    只改 ``StrategyRiskManager`` 实例，不写策略表；实盘装配不经过这里，
+    因此实盘恒 live、订单/净值逐字不变。单组合与多组合共用同一实现。
+    """
+    bars = (
+        int(time_stop_bars)
+        if time_stop_bars is not None and int(time_stop_bars) > 0
+        else None)
+    for ctx in getattr(portfolio, "strategies", None) or []:
+        srm = getattr(ctx, "strategy_risk", None)
+        if srm is not None:
+            srm.exit_mode = exit_mode
+            srm.time_stop_bars = bars
+
+
 def build_params_snapshot(ps, dividend_mode: str = "exact",
                           fee_reserve_enabled: bool = False,
                           bond_t0_enabled: bool = False,
@@ -1505,6 +1540,7 @@ def build_params_snapshot(ps, dividend_mode: str = "exact",
                           stock_pool_ids: Optional[list] = None,
                           exit_mode: str = "live",
                           time_stop_bars: Optional[int] = None,
+                          exit_mode_source: Optional[str] = None,
                           profile_defaults_applied: Optional[list] = None) -> str:
     # 门控开关未显式传入时跟随组合配置（指纹/快照共用同一口径）
     if market_gate_enabled is None:
@@ -1600,6 +1636,10 @@ def build_params_snapshot(ps, dividend_mode: str = "exact",
     payload["time_stop_bars"] = (
         int(time_stop_bars) if time_stop_bars is not None and int(time_stop_bars) > 0 else None
     )
+    # 模式来源（多组合 run 级）：run=本次回测显式下发 / default=未下发按 live。
+    # 单组合不写该键（老记录与多组合老记录缺键时按「未标注」解释，不做推断）。
+    if exit_mode_source in ("run", "default"):
+        payload["exit_mode_source"] = exit_mode_source
     # equity_cap 处理模式（2026-11-19 层 2）：cap=只封顶新开仓定量（旧行为）；
     # distribute=日终把超上限部分作为外部流出扣现。显式写入（老记录缺该键即 cap），
     # 与 equity_cap 一起决定结果可比性。
@@ -7165,17 +7205,12 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         return {"status": "failed", "error": _sec_err[1]}
     # 退出模式校验提前到取数/写库之前（2026-12-22）：非法值或 signal/hybrid 缺
     # time_stop_bars 一律 ValueError（路由层转 400），不落 running 记录。
-    from core.engine.risk_manager import EXIT_MODES as _EXIT_MODES
+    # 与多组合/walk-forward/参数微扰共用同一份校验，错误文案保持一致。
     _exit_mode_req = getattr(req, "exit_mode", "live") or "live"
-    if _exit_mode_req not in _EXIT_MODES:
-        raise ValueError(
-            "exit_mode 仅支持 %s，收到 %r" % ("/".join(_EXIT_MODES), _exit_mode_req))
     _req_bars = getattr(req, "time_stop_bars", None)
-    if _exit_mode_req in ("signal", "hybrid") and not (
-            _req_bars is not None and int(_req_bars) > 0):
-        raise ValueError(
-            "exit_mode=%s 必须同时提供正的 time_stop_bars，收到 %r"
-            % (_exit_mode_req, _req_bars))
+    _exit_mode_err = validate_exit_mode_fields(_exit_mode_req, _req_bars)
+    if _exit_mode_err:
+        raise ValueError(_exit_mode_err)
     strategies = (
         db.query(Strategy)
         .filter_by(portfolio_id=ps.id)
@@ -7572,15 +7607,7 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         portfolio.bond_lot_enabled = bond_lot_enabled
         # 回测退出模式：逐策略把 run 级 exit_mode/time_stop_bars 注入内存态风控。
         # 实盘 assemble_portfolio 不经此处 → 恒为 live，订单/净值逐字不变。
-        for _ctx in portfolio.strategies:
-            _srm = getattr(_ctx, "strategy_risk", None)
-            if _srm is not None:
-                _srm.exit_mode = exit_mode
-                _srm.time_stop_bars = (
-                    int(time_stop_bars)
-                    if time_stop_bars is not None and int(time_stop_bars) > 0
-                    else None
-                )
+        apply_strategy_exit_mode(portfolio, exit_mode, time_stop_bars)
         # 日内亏损熔断分母口径（equity=昨收净值；initial=初始资金）
         portfolio.risk_manager.daily_loss_on_equity_enabled = (daily_loss_basis != "initial")
         if adaptive_slippage_enabled is not None:
@@ -8118,8 +8145,29 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
 
     落库：一个 ``backtest_run_group`` + 每组合一条 ``backtest_records``
     （``run_group_id`` 关联），聚合曲线写 ``aggregate_json``。
+
+    退出模式（2026-12-24）：各组合无 exit_mode 配置，优先级只有「run 级显式 >
+    默认 live」；run 级模式对**每个组合的每个策略**注入同一份内存态风控，
+    来源写入快照 ``exit_mode_source``（run / default）。
     """
     from core.models import BacktestRunGroup
+
+    # 退出模式与单组合同口径校验（共用 validate_exit_mode_fields，文案逐字一致）
+    _exit_mode = getattr(req, "exit_mode", "live") or "live"
+    _req_bars = getattr(req, "time_stop_bars", None)
+    _exit_err = validate_exit_mode_fields(_exit_mode, _req_bars)
+    if _exit_err:
+        raise ValueError(_exit_err)
+    _time_stop_bars = (
+        int(_req_bars) if _req_bars is not None and int(_req_bars) > 0 else None)
+    # 来源：Pydantic 请求用 model_fields_set 判断是否显式下发；无该属性的调用方
+    # （测试替身/内部直接调用）按值判断——只有非 live 或带天数才算 run 级。
+    _fields_set = getattr(req, "model_fields_set", None)
+    if isinstance(_fields_set, (set, frozenset)):
+        _exit_explicit = bool({"exit_mode", "time_stop_bars"} & set(_fields_set))
+    else:
+        _exit_explicit = _exit_mode != "live" or _time_stop_bars is not None
+    _exit_mode_source = "run" if _exit_explicit else "default"
 
     # 每日参与率 + 跨日累积（2026-12-23）：本次只做单组合。多组合共享一条时间轴
     # 与同一份成交实现，残量账本/现金预留会跨组合串味（谁占的现金归谁），且现有
@@ -8269,6 +8317,10 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
         portfolio = _assemble_portfolio(
             ps, strategies, db, enable_manual_recovery=False,
             signal_universe=_entry_signal_universe)
+        # run 级退出模式：对**本组合的每个策略**注入同一份内存态风控（不改
+        # 策略表）。各组合原有退出配置（策略风控阈值）仍按 live 口径被模式
+        # 屏蔽/启用，模式本身无组合级默认 → 只有 run 级显式与默认 live 两级。
+        apply_strategy_exit_mode(portfolio, _exit_mode, _time_stop_bars)
         exact_mode = dividend_mode == "exact"
         ca_enabled = (
             bool(getattr(ps, "corporate_actions_enabled", False)) or exact_mode)
@@ -8409,6 +8461,11 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
             "capital_pool_plan": getattr(req, "capital_pool_plan", None),
             # 时点股票池 run 级覆盖（None=跟随各组合）；成员记录各自快照记 source。
             "pool_pit_enabled": getattr(req, "pool_pit_enabled", None),
+            # 退出模式（2026-12-24，run 级）：组级记录一份，成员记录各自写同一
+            # 组值；各组合无退出模式配置 → source 只有 run（显式下发）/ default。
+            "exit_mode": _exit_mode,
+            "time_stop_bars": _time_stop_bars,
+            "exit_mode_source": _exit_mode_source,
         }, ensure_ascii=False, sort_keys=True),
     )
     db.add(group)
@@ -8439,6 +8496,11 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
                     daily_loss_basis=(daily_loss_basis if daily_loss_basis in
                                       ("equity", "initial") else
                                       (getattr(ps, "daily_loss_basis", None) or "equity")),
+                    # 退出模式随 run 级注入同步冻结进成员快照（params_snapshot
+                    # 与增量指纹共用本构造，故两处口径一致）。
+                    exit_mode=_exit_mode,
+                    time_stop_bars=_time_stop_bars,
+                    exit_mode_source=_exit_mode_source,
                     stochastic_slippage_bps=_stoch_bps,
                     stochastic_seed=_stoch_seed,
                     data_start=start_date,

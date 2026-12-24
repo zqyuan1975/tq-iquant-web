@@ -211,6 +211,11 @@ class MultiBacktestRequest(BaseModel):
     # 随机滑点（可选压力测试增量，默认 0bps=关闭；与单组合同一套解析）。
     stochastic_slippage_bps: float | None = None
     stochastic_seed: int | None = None
+    # 回测退出模式（run 级，2026-12-24，语义与单组合逐字一致）：
+    # 默认 live；signal/hybrid 必填正的 time_stop_bars；非法值 400。
+    # 模式下发给每个组合的每个策略（内存注入，不写策略/组合表）。
+    exit_mode: str = "live"
+    time_stop_bars: int | None = None
 
 
 class PoolCompareRequest(BaseModel):
@@ -250,6 +255,9 @@ class WalkForwardRequest(BaseModel):
     evaluation_profile: str = "absolute"
     # 日内亏损熔断分母口径 run 级覆盖（None=跟随组合）
     daily_loss_basis: str | None = None
+    # 回测退出模式（run 级，2026-12-24）：透传给每个窗口子回测；语义同单组合。
+    exit_mode: str = "live"
+    time_stop_bars: int | None = None
 
 
 class ParamPerturbRequest(BaseModel):
@@ -264,6 +272,9 @@ class ParamPerturbRequest(BaseModel):
     evaluation_profile: str = "absolute"
     # 日内亏损熔断分母口径 run 级覆盖（None=跟随组合）
     daily_loss_basis: str | None = None
+    # 回测退出模式（run 级，2026-12-24）：透传给每轮子回测；语义同单组合。
+    exit_mode: str = "live"
+    time_stop_bars: int | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -289,6 +300,7 @@ from core.services.backtest_service import (  # noqa: E402
     get_record_detail as _svc_get_record_detail,
     delete_record as _svc_delete_record,
     run_backtest as _svc_run_backtest,
+    validate_exit_mode_fields,
     recompute_crisis_alpha as _svc_recompute_crisis_alpha,
     recompute_market_regime as _svc_recompute_market_regime,
     recompute_evaluation as _svc_recompute_evaluation,
@@ -661,14 +673,8 @@ def _validate_backtest_request(req: BacktestRequest) -> Optional[str]:
                 f"（None=same_day_bar），收到 {req.slippage_caliber!r}")
     # 退出模式（2026-12-22）：非法值 400，不再静默回落 live；
     # signal/hybrid 必须配正的最长持有天数，否则会静默退化成纯公式退出。
-    from core.engine.risk_manager import EXIT_MODES as _EXIT_MODES
-    if req.exit_mode not in _EXIT_MODES:
-        return f"exit_mode 仅支持 {'/'.join(_EXIT_MODES)}，收到 {req.exit_mode!r}"
-    if req.exit_mode in ("signal", "hybrid") and not (
-            req.time_stop_bars is not None and req.time_stop_bars > 0):
-        return (f"exit_mode={req.exit_mode} 必须同时提供正的 time_stop_bars"
-                f"（最长持有交易日），收到 {req.time_stop_bars!r}")
-    return None
+    # 四个回测入口（单组合/多组合/walk-forward/参数微扰）共用同一份校验。
+    return validate_exit_mode_fields(req.exit_mode, req.time_stop_bars)
 
 
 @router.post("")
@@ -765,7 +771,9 @@ def _validate_multi_request(req: MultiBacktestRequest) -> Optional[str]:
             None, "", "same_day_bar", "prev5d_avg"):
         return (f"slippage_caliber 仅支持 same_day_bar/prev5d_avg"
                 f"（None=same_day_bar），收到 {req.slippage_caliber!r}")
-    return None
+    # 退出模式与单组合同一份校验（signal/hybrid 缺 time_stop_bars → 400）。
+    return validate_exit_mode_fields(
+        getattr(req, "exit_mode", "live"), getattr(req, "time_stop_bars", None))
 
 
 @router.post("/run-multi")
@@ -882,7 +890,8 @@ def _validate_walk_forward_request(req: WalkForwardRequest) -> Optional[str]:
     if req.daily_loss_basis not in (None, "equity", "initial"):
         return (f"daily_loss_basis 仅支持 equity/initial（None=跟随组合），"
                 f"收到 {req.daily_loss_basis!r}")
-    return None
+    # 退出模式与单组合同一份校验（子回测透传前先拒绝非法组合）。
+    return validate_exit_mode_fields(req.exit_mode, req.time_stop_bars)
 
 
 @router.post("/walk-forward")
@@ -955,7 +964,8 @@ def _validate_param_perturb_request(req: ParamPerturbRequest) -> Optional[str]:
     if req.daily_loss_basis not in (None, "equity", "initial"):
         return (f"daily_loss_basis 仅支持 equity/initial（None=跟随组合），"
                 f"收到 {req.daily_loss_basis!r}")
-    return None
+    # 退出模式与单组合同一份校验（子回测透传前先拒绝非法组合）。
+    return validate_exit_mode_fields(req.exit_mode, req.time_stop_bars)
 
 
 @router.post("/param-perturb")
