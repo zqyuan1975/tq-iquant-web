@@ -1800,11 +1800,29 @@ async function openTheoryVsLive() {
 async function saveTvlBinding() {
   const sid = watchedSessionId.value ?? activeSessionId
   if (sid === null || tvlBindingSaving.value) return
+  const recordId = tvlBindingValue.value === 'auto'
+    ? null : Number(tvlBindingValue.value)
+  // E-13（2026-12-24）：绑定前给双边口径——回测冻结的退出模式 vs 本会话实际模式。
+  // 只提示不拦截（历史绑定/刻意对照也合法），确认后照常保存。
+  if (recordId !== null) {
+    const rec = tvlRecordOptions.value.find((r) => r.id === recordId)
+    const recMode = rec?.exit_mode || 'live'
+    const recBars = rec?.time_stop_bars ?? null
+    const sess = sessions.value.find((s) => s.id === sid)
+    const sessMode = sess?.exit_mode_effective || 'live'
+    const sessBars = sess?.time_stop_bars_effective ?? null
+    const fmt = (m: string, b: number | null) => (
+      b !== null && b !== undefined ? `${m}/${b} 日` : m)
+    if (recMode !== sessMode || recBars !== sessBars) {
+      const ok = window.confirm(
+        `该回测为 ${fmt(recMode, recBars)}，本会话为 ${fmt(sessMode, sessBars)}，口径不同，是否继续绑定？\n\n`
+        + '绑定只影响「理论 vs 实盘」对照的理论口径，不改变本会话的退出/风控行为。')
+      if (!ok) return
+    }
+  }
   tvlBindingSaving.value = true
   tvlBindingMsg.value = ''
   try {
-    const recordId = tvlBindingValue.value === 'auto'
-      ? null : Number(tvlBindingValue.value)
     const updated = await updateLiveSession(sid, { backtest_record_id: recordId })
     const idx = sessions.value.findIndex((s) => s.id === sid)
     if (idx >= 0) sessions.value[idx] = updated.session
@@ -4898,6 +4916,8 @@ onUnmounted(() => {
               <option v-for="r in tvlRecordOptions" :key="r.id" :value="String(r.id)">
                 #{{ r.id }} {{ r.name }} · {{ portfolioName(r.portfolio_strategy_id) }}
                 （{{ r.start_date || '?' }} ~ {{ r.end_date || '?' }}，{{ recordStatusLabel(r.status) }}）
+                · 退出：{{ r.exit_mode || 'live' }}<template
+                  v-if="r.time_stop_bars">/{{ r.time_stop_bars }}日</template>
               </option>
             </select>
             <button class="btn btn-sm" :disabled="tvlBindingSaving" @click="saveTvlBinding">
@@ -4905,6 +4925,23 @@ onUnmounted(() => {
             </button>
             <span v-if="tvlBindingMsg" class="note">{{ tvlBindingMsg }}</span>
           </div>
+          <!-- E-13：选定回测记录时并列显示双边口径（回测冻结 vs 本会话生效） -->
+          <p v-if="tvlBindingValue !== 'auto'" class="note"
+             style="display:flex;gap:8px;align-items:center" data-test="tvl-binding-caliber">
+            <span class="badge badge-gray">
+              回测：{{ tvlRecordOptions.find((r) => String(r.id) === tvlBindingValue)?.exit_mode || 'live' }}<template
+                v-if="tvlRecordOptions.find((r) => String(r.id) === tvlBindingValue)?.time_stop_bars"
+              >/{{ tvlRecordOptions.find((r) => String(r.id) === tvlBindingValue)?.time_stop_bars }}日</template>
+            </span>
+            <span class="badge badge-orange">
+              本会话：{{ sessions.find((s) => s.id === (watchedSessionId ?? activeSessionId))?.exit_mode_effective || 'live' }}<template
+                v-if="sessions.find((s) => s.id === (watchedSessionId ?? activeSessionId))?.time_stop_bars_effective"
+              >/{{ sessions.find((s) => s.id === (watchedSessionId ?? activeSessionId))?.time_stop_bars_effective }}日</template>
+            </span>
+            <span v-if="(tvlRecordOptions.find((r) => String(r.id) === tvlBindingValue)?.exit_mode || 'live')
+              !== (sessions.find((s) => s.id === (watchedSessionId ?? activeSessionId))?.exit_mode_effective || 'live')"
+              style="color:var(--orange)">口径不同（只影响对照，不改会话行为）</span>
+          </p>
           <p v-if="tvlSellScopeFull" class="note" style="color:var(--orange)">
             实盘已纳入存量/外部仓代卖：理论对照仍按平台自建仓口径计算，
             解释力下降，仅作趋势参考，不可据此判定策略失效。

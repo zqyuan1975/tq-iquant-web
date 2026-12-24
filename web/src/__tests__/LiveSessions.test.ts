@@ -84,6 +84,8 @@ vi.mock('../api', () => ({
   getDailyRiskJudgements: vi.fn(),
   getLiveSignals: vi.fn(),
   getLiveSession: mockGetLiveSession,
+  getTheoryVsLive: vi.fn(),
+  getBacktestRecords: vi.fn(),
   backfillLiveMinute: vi.fn(),
   getPortfolios: vi.fn(),
   getFormulas: vi.fn(),
@@ -117,7 +119,7 @@ class FakeEventSource {
 }
 
 import LiveSessions from '../views/LiveSessions.vue'
-import { getLiveSessions, createLiveSession, updateLiveSession, startLiveSession, stopLiveSession, getLivePositions, getLiveOrders, getLiveTrades, getLiveDecisions, getDailyRiskJudgements, getLiveSignals, getPortfolios, getLiveChannel, testLiveChannel, sendUserBlock, getFormulas, getLiveSession, getWatchdogStatus, getLiveAccountPreview, resetLiveBaseline, getLiveParamsDrift, getLiveCashFlows, createLiveCashFlow, reverseLiveCashFlow, getLiveStopAudits, generateLiveReconciliationReport, getLivePortfolioDaily, getLiveDataHealth, backfillLiveMinute } from '../api'
+import { getLiveSessions, createLiveSession, updateLiveSession, startLiveSession, stopLiveSession, getLivePositions, getLiveOrders, getLiveTrades, getLiveDecisions, getDailyRiskJudgements, getLiveSignals, getPortfolios, getLiveChannel, testLiveChannel, sendUserBlock, getFormulas, getLiveSession, getWatchdogStatus, getLiveAccountPreview, resetLiveBaseline, getLiveParamsDrift, getLiveCashFlows, createLiveCashFlow, reverseLiveCashFlow, getLiveStopAudits, generateLiveReconciliationReport, getLivePortfolioDaily, getLiveDataHealth, backfillLiveMinute, getTheoryVsLive, getBacktestRecords } from '../api'
 import { deriveBlockCode } from '../utils/blockCode'
 
 const runningSession = { id: 7, name: '模拟盘A', mode: 'simulation', status: 'running', started_at: null, stopped_at: null, portfolio_ids: [] }
@@ -2489,6 +2491,88 @@ describe('LiveSessions.vue 交易日历可见性', () => {
 
     expect(w.find('[data-test="calendar-degraded"]').exists()).toBe(false)
     expect(w.find('[data-test="calendar-info"]').exists()).toBe(false)
+    w.unmount()
+  })
+})
+
+describe('LiveSessions — 回测记录双边口径（E-13/E-14）', () => {
+  const tvlBase = {
+    bound: false, binding_source: 'auto', backtest_record_id: null,
+    backtest_name: '', window: { start: null, end: null },
+    warnings: [], theory_series_status: 'empty', live_series_status: 'empty',
+    theory: { curve: [], metrics: { total_return: null, max_drawdown: null, trades_count: 0 } },
+    live: {
+      curve: [],
+      metrics: {
+        total_return: null, max_drawdown: null, trades_count: 0,
+        orders_count: 0, filled_orders: 0, partial_orders: 0, fill_rate: null,
+      },
+    },
+    deviation: null,
+    pairing: { bound: false },
+  }
+
+  it('下拉与面板并列显示回测口径与本会话口径；口径不同保存前确认', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([{
+      ...runningSession, portfolio_ids: [1], exit_mode: null,
+      exit_mode_effective: 'live', time_stop_bars_effective: null,
+    }])
+    ;(getTheoryVsLive as any).mockResolvedValue(tvlBase)
+    ;(getBacktestRecords as any).mockResolvedValue([{
+      id: 88, name: 'r', portfolio_strategy_id: 1,
+      start_date: '2026-01-01', end_date: '2026-06-30', status: 'completed',
+      exit_mode: 'hybrid', time_stop_bars: 20,
+    }])
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    await w.findAll('button').find((b) => b.text().includes('理论 vs 实盘'))!.trigger('click')
+    await flushPromises()
+
+    const sel = w.find('.tvl-bind select')
+    // 选项本身直接显示回测口径（E-14），不用选完才知道
+    expect(sel.text()).toContain('退出：hybrid/20日')
+    await sel.setValue('88')
+    await flushPromises()
+
+    const caliber = w.find('[data-test="tvl-binding-caliber"]')
+    expect(caliber.text()).toContain('回测：hybrid/20日')
+    expect(caliber.text()).toContain('本会话：live')
+    expect(caliber.text()).toContain('口径不同')
+
+    await w.findAll('button').find((b) => b.text().includes('保存绑定'))!.trigger('click')
+    await flushPromises()
+    expect(String(confirmSpy.mock.calls[0][0])).toContain('该回测为 hybrid/20 日，本会话为 live')
+    // 取消 → 不提交
+    expect(updateLiveSession).not.toHaveBeenCalled()
+    confirmSpy.mockRestore()
+    w.unmount()
+  })
+
+  it('口径一致 → 保存不弹确认', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([{
+      ...runningSession, portfolio_ids: [1], exit_mode: 'live',
+      exit_mode_effective: 'live', time_stop_bars_effective: null,
+    }])
+    ;(getTheoryVsLive as any).mockResolvedValue(tvlBase)
+    ;(getBacktestRecords as any).mockResolvedValue([{
+      id: 88, name: 'r', portfolio_strategy_id: 1,
+      start_date: '2026-01-01', end_date: '2026-06-30', status: 'completed',
+      exit_mode: 'live', time_stop_bars: null,
+    }])
+    ;(updateLiveSession as any).mockResolvedValue({ session: { ...runningSession } })
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const w = mount(LiveSessions)
+    await flushPromises()
+    await w.findAll('button').find((b) => b.text().includes('理论 vs 实盘'))!.trigger('click')
+    await flushPromises()
+    await w.find('.tvl-bind select').setValue('88')
+    await w.findAll('button').find((b) => b.text().includes('保存绑定'))!.trigger('click')
+    await flushPromises()
+    expect(confirmSpy).not.toHaveBeenCalled()
+    expect(updateLiveSession).toHaveBeenCalledWith(runningSession.id, { backtest_record_id: 88 })
+    confirmSpy.mockRestore()
     w.unmount()
   })
 })
