@@ -2,16 +2,18 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import { flushPromises, mount } from '@vue/test-utils'
 import ExternalSignalPanel from '../components/ExternalSignalPanel.vue'
 import {
-  getExternalSignals, importExternalSignals, previewExternalSignals,
+  getExternalSignals, getLiveSession, importExternalSignals, previewExternalSignals,
 } from '../api/index'
 
 vi.mock('../api/index', () => ({
   getExternalSignals: vi.fn(),
+  getLiveSession: vi.fn(),
   previewExternalSignals: vi.fn(),
   importExternalSignals: vi.fn(),
 }))
 
 const mockBoard = vi.mocked(getExternalSignals)
+const mockSession = vi.mocked(getLiveSession)
 const mockPreview = vi.mocked(previewExternalSignals)
 const mockImport = vi.mocked(importExternalSignals)
 
@@ -193,6 +195,49 @@ describe('ExternalSignalPanel', () => {
     expect(text).toContain('公式不匹配')
     expect(text).toContain('不在本会话任何策略的公式中')
     expect(text).toContain('预计 买 400 股')
+    w.unmount()
+  })
+
+  // P1-3（2026-12-24）：signal_source 此前前端零引用 → 运行态不可见
+  it('顶部展示 signal_source 运行态（启用/路径存在/公式/已消费/游标）', async () => {
+    mockBoard.mockResolvedValue(board())
+    mockSession.mockResolvedValue({
+      signal_source: {
+        enabled: true, path: 'C:/tdx/T0002/export/BDXH.txt', path_exists: true,
+        formula_names: ['创懿动量模型'], consumed_count: 12,
+        cursor_time: '2026-11-30 10:41',
+      },
+    } as any)
+    const w = mount(ExternalSignalPanel, {
+      props: { sessionId: 1, sessions: [{ id: 1, name: '实盘A', status: 'running' }] },
+    })
+    await flushPromises()
+    const row = w.find('[data-test="external-signal-runtime"]')
+    expect(row.exists()).toBe(true)
+    expect(row.text()).toContain('已启用')
+    expect(row.text()).toContain('存在')
+    expect(row.text()).toContain('创懿动量模型')
+    expect(row.text()).toContain('12')
+    expect(row.text()).toContain('2026-11-30 10:41')
+    expect(row.classes()).not.toContain('is-warn')
+    w.unmount()
+  })
+
+  it('signal_source 路径不存在 → 运行态标黄', async () => {
+    mockBoard.mockResolvedValue(board())
+    mockSession.mockResolvedValue({
+      signal_source: {
+        enabled: true, path: 'D:/missing/BDXH.txt', path_exists: false,
+        formula_names: ['创懿动量模型'], consumed_count: 0, cursor_time: null,
+      },
+    } as any)
+    const w = mount(ExternalSignalPanel, {
+      props: { sessionId: 1, sessions: [{ id: 1, name: '实盘A', status: 'running' }] },
+    })
+    await flushPromises()
+    const row = w.find('[data-test="external-signal-runtime"]')
+    expect(row.classes()).toContain('is-warn')
+    expect(row.text()).toContain('不存在')
     w.unmount()
   })
 })

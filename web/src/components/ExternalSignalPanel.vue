@@ -13,7 +13,7 @@
  */
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import {
-  getExternalSignals, previewExternalSignals, importExternalSignals,
+  getExternalSignals, getLiveSession, previewExternalSignals, importExternalSignals,
   type ExternalSignalBoard, type ExternalSignalPreview,
   type ExternalSignalRow, type ExternalSignalSizing,
 } from '../api/index'
@@ -29,6 +29,18 @@ const selectedId = ref<number | null>(props.sessionId)
 const board = ref<ExternalSignalBoard | null>(null)
 const loading = ref(false)
 const error = ref('')
+/** 会话详情里的 signal_source（链路运行态：enabled/path_exists/公式名/已消费/游标）。
+ *  此前后端已返回但前端零引用 —— 运行态不可见，「文件在但一行没被消费」只能靠猜。 */
+const runtime = ref<Record<string, any> | null>(null)
+
+const runtimeWarn = computed(() => {
+  const r = runtime.value
+  if (!r) return false
+  if (r.enabled && r.path_exists === false) return true
+  // 配置了路径但未运行（状态未知）同样标黄：不能假定链路正常
+  if (!r.enabled && r.path && r.path_exists !== true) return true
+  return false
+})
 
 const content = ref('')
 const preview = ref<ExternalSignalPreview | null>(null)
@@ -71,6 +83,13 @@ async function refresh() {
     error.value = e?.response?.data?.message || String(e)
   } finally {
     loading.value = false
+  }
+  // 链路运行态（只读）：独立 try，旧后端/未运行不拖垮台账读取
+  try {
+    const detail = await getLiveSession(Number(selectedId.value))
+    runtime.value = (detail?.signal_source as Record<string, any> | null) ?? null
+  } catch {
+    runtime.value = null
   }
 }
 
@@ -203,6 +222,30 @@ onUnmounted(() => {
           {{ loading ? '刷新中…' : '↻ 刷新' }}
         </button>
       </div>
+    </div>
+
+    <!-- P1-3：信号链路运行态（后端 GET 会话详情的 signal_source，只读）。
+         路径不存在 / 未运行但已配置路径 → 标黄，避免「以为在注入、其实文件没读到」。 -->
+    <div class="ext-runtime" :class="{ 'is-warn': runtimeWarn }" data-test="external-signal-runtime">
+      <span class="ext-runtime-title">运行态</span>
+      <template v-if="runtime?.enabled">
+        <span>已启用</span>
+        <span>路径 <code>{{ runtime.path }}</code>
+          <b :class="runtime.path_exists ? 'ok' : 'warn'">
+            {{ runtime.path_exists ? '存在' : '不存在（等待文件出现，不会静默失效）' }}
+          </b>
+        </span>
+        <span>公式 {{ (runtime.formula_names || []).join('、') || '—' }}</span>
+        <span>已消费 <b>{{ runtime.consumed_count ?? 0 }}</b> 行</span>
+        <span>游标 <code>{{ runtime.cursor_time || '—' }}</code></span>
+      </template>
+      <template v-else>
+        <span class="warn">
+          {{ runtime?.path ? '未启用（会话未运行或未接线）' : '未启用（走 TQ 公式计算信号）' }}
+        </span>
+        <span v-if="runtime?.path">路径 <code>{{ runtime.path }}</code></span>
+        <span v-if="runtime?.note">{{ runtime.note }}</span>
+      </template>
     </div>
 
     <div class="ext-risk" data-test="external-signal-risk">
@@ -398,6 +441,16 @@ onUnmounted(() => {
   padding: 8px 10px; font-size: 12px; line-height: 1.6; margin-bottom: 10px;
 }
 .ext-error { color: var(--red); font-size: 12px; margin: 6px 0; }
+.ext-runtime {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px;
+  border: 1px solid var(--line); border-radius: 6px;
+  padding: 6px 10px; margin-bottom: 8px; font-size: 12px;
+}
+.ext-runtime.is-warn { border-color: var(--warn); background: var(--warn-wash); }
+.ext-runtime-title { font-weight: 600; }
+.ext-runtime code { font-size: 11px; word-break: break-all; }
+.ext-runtime .ok { color: var(--green); }
+.ext-runtime .warn { color: var(--warn); }
 .ext-note { color: var(--ink-soft); font-size: 12px; margin: 4px 0 8px; }
 .ext-status {
   display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
