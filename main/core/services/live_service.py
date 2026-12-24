@@ -3533,17 +3533,17 @@ def pre_open_auction_effective(session_row, tq_cfg: Optional[dict] = None) -> di
 
 
 def normalize_advance_close(data: dict) -> tuple:
-    """14:50 提前收盘价配置归一：开关默认 False；时点默认 14:51，限定 14:51–14:59。
+    """14:50 提前收盘价配置归一：开关默认 False；时点默认 14:51，限定 14:51–14:55。
 
-    时点必须晚于 14:50 分钟 bar 闭合（stime=14:51:00）且早于收盘 15:00，避免
-    「用 14:50 价执行」被配置到取不到价的窗口。非法一律回退默认值。
+    时点必须晚于 14:50 分钟 bar 闭合（stime=14:51:00）且早于 14:57 硬提交截止，
+    避免「用 14:50 价执行」被配置到取不到价 / 来不及报单的窗口。非法一律回退默认值。
     """
     enabled = bool(data.get("advance_close_enabled"))
     raw = str(data.get("advance_close_time") or "14:51").strip()
     try:
         hh, mm = raw.split(":")
         minutes = int(hh) * 60 + int(mm)
-        if not (14 * 60 + 51 <= minutes <= 14 * 60 + 59):
+        if not (14 * 60 + 51 <= minutes <= 14 * 60 + 55):
             raw = "14:51"
     except (TypeError, ValueError):
         raw = "14:51"
@@ -4321,8 +4321,8 @@ def _normalize_session_patch(db: Session, data: dict,
             minutes = int(hh) * 60 + int(mm)
         except (TypeError, ValueError):
             return None, (400, "advance_close_time 须为 HH:MM 格式")
-        if not (14 * 60 + 51 <= minutes <= 14 * 60 + 59):
-            return None, (400, "advance_close_time 仅支持 14:51–14:59")
+        if not (14 * 60 + 51 <= minutes <= 14 * 60 + 55):
+            return None, (400, "advance_close_time 仅支持 14:51–14:55")
         patch["advance_close_time"] = raw
     if "intraday_mismatched_risk_enabled" in data:
         raw = data.get("intraday_mismatched_risk_enabled")

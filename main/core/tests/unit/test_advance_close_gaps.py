@@ -277,6 +277,61 @@ def test_advance_close_hard_guard_strips_risk_sells(monkeypatch):
     assert "提前轮不执行风控卖出" in recorded[0]["message"]
 
 
+# ---------------- P1-2：14:57 硬截止 + 时点区间收紧 ----------------
+
+def test_submit_deadline_blocks_orders_and_leaves_done_unset():
+    """≥14:57 → 不提交任何委托；不落 done（15:05 整轮补跑）+ 留档一条汇总。"""
+    calls = []
+    closer = _closer(on_bar=lambda pf, bar, **kw: calls.append(bar))
+    closer._fetch_1d_bars = _today_bars
+    closer._advance_close_prices = lambda codes, today: (
+        {"600000.SH": 9.10}, {}, {})
+    closer._advance_exec_prices = lambda codes, today, hhmm: (
+        {"600000.SH": 9.05}, False, [], {})
+
+    closer.maybe_advance_daily_close(datetime(2026, 8, 5, 14, 57))
+    closer.maybe_advance_daily_close(datetime(2026, 8, 5, 14, 58))
+
+    assert calls == []                       # 14:57 起一笔都不提
+    assert closer._advance_done(_TODAY) is False   # 15:05 整轮补跑
+    db = closer._ctx.db_session_factory()
+    try:
+        from core.models import LiveDecisionEvent
+        rows = (db.query(LiveDecisionEvent)
+                .filter(LiveDecisionEvent.gate == "advance_close_skipped")
+                .all())
+    finally:
+        db.close()
+    assert len(rows) == 1                    # 每日只留一条汇总，不按 code 刷屏
+    assert rows[0].param_name == "submit_deadline"
+    assert "硬截止" in rows[0].message
+    assert rows[0].stock_code is None        # 不进逐 code 补跑名单
+
+
+def test_advance_time_clamped_to_1455():
+    """历史/异常配置把轮次推过 14:55 → 构造时收敛到 14:55；14:52 下限不变。"""
+    factory, _ = _db_factory()
+    ctx = SimpleNamespace(
+        session_id=1, portfolios=[], db_session_factory=factory,
+        dispatcher=None, code_period_count={}, clock=lambda: _NOW,
+        stop_requested=lambda: False,
+    )
+    calendar = SimpleNamespace(
+        is_trading_day=lambda d: True, is_half_day=lambda d: False)
+
+    def _mk(t: str):
+        return DailyCloser(
+            ctx=ctx, market_data=SimpleNamespace(), breaker=None, orders=None,
+            on_bar=lambda *a, **k: None, calendar_provider=lambda: calendar,
+            emit=lambda *a, **k: None, set_bridge_offline=lambda: None,
+            advance_close_enabled=True, advance_close_time=t)
+
+    assert _mk("14:58")._advance_time == (14, 55)
+    assert _mk("14:51")._advance_time == (14, 52)   # 下限仍抬到 14:52
+    assert _mk("14:55")._advance_time == (14, 55)
+
+
+
 
 def _bar_1d(stock, close, bar_time):
     """普通（非提前轮）1d bar：不带 advance_close 标记。"""

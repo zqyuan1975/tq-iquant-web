@@ -94,6 +94,12 @@ _ADVANCE_EXEC_FALLBACK_START = (14, 51)
 _ADVANCE_EXEC_FALLBACK_TIME = (14, 53)
 # 提前收盘价轮次的执行窗口上限（15:00 收盘后不再补跑，避免用非盘中价交易）。
 _ADVANCE_CLOSE_DEADLINE = (15, 0)
+# P1-2（2026-12-24）：提前轮的硬提交截止。14:57 起不再提交任何委托（含日线单，
+# 日线单不受 15:00 墙钟守卫），避免「15:00 后才报单」的窗口；未提交的整轮交
+# 15:05 收盘落定轮次按完整日线补跑（次日开盘执行），不丢信号。
+_ADVANCE_SUBMIT_CUTOFF = (14, 57)
+# 提前轮时点上限（P1-2）：配置区间收紧到 14:51–14:55，留出取价+报单时间。
+_ADVANCE_TIME_MAX = (14, 55)
 # 收盘清扫时点（15:05）：交易所已收盘、QMT 自动撤单已落定后做确定性兜底。
 _MARKET_CLOSE_SWEEP_TIME = (15, 5)
 
@@ -144,6 +150,10 @@ class DailyCloser:
         # 配置仍允许 14:51（语义=轮次不早于该时点），这里只把下限抬到 14:52。
         if self._advance_time < _ADVANCE_EXEC_START:
             self._advance_time = _ADVANCE_EXEC_START
+        # P1-2：上限收紧到 14:55（≥14:57 硬截止）：历史/异常配置不得把轮次推到
+        # 来不及取价+报单的窗口。
+        if self._advance_time > _ADVANCE_TIME_MAX:
+            self._advance_time = _ADVANCE_TIME_MAX
         self._advance_synth = snapshot_synth
         # 日线轮次时点（默认 15:05，可配）：同一轮次既是公式信号驱动点，也是
         # 「日线风控 15:05 预判」的取数/判定点（bar.risk_judgement='preliminary'）。
@@ -193,6 +203,8 @@ class DailyCloser:
         # 14:50 轮次被跳过的 code（执行价双缺 / 日线陈旧）→ 15:05 只对这些 code
         # 按收盘价补跑（次日开盘执行）。每个交易日只补一次（P1，2026-11-30）。
         self._advance_supplement_done_date: Optional[date] = None
+        # P1-2：≥14:57 硬截止的整轮跳过留档（每交易日一条）。
+        self._advance_deadline_skip_date: Optional[date] = None
 
     @staticmethod
     def _parse_hhmm(raw, default):
@@ -837,6 +849,59 @@ class DailyCloser:
         finally:
             db.close()
 
+    def _note_advance_deadline_skip(self, today: date, now: datetime) -> None:
+        """P1-2：≥14:57 硬截止未提交 → 落一条 advance_close_skipped 汇总（每日一次）。
+
+        ``stock_code`` 留空（不走逐 code 留档）：未提交是**整轮**跳过，15:05 会因
+        advance_close_done_date 未落而走完整 1d 轮次按收盘价补跑（次日开盘执行），
+        无需逐只登记；本条只为工作台/日报留「今天提前轮没提交、原因=硬截止」。
+        """
+        if self._advance_deadline_skip_date == today:
+            return
+        self._advance_deadline_skip_date = today
+        msg = ("14:50 提前轮次已过硬截止 %02d:%02d，本日不再提交任何委托；"
+               "整轮转 15:05 收盘落定轮次按完整日线补跑（次日开盘执行）"
+               % _ADVANCE_SUBMIT_CUTOFF)
+        db = None
+        try:
+            db = self._ctx.db_session_factory()
+            start = datetime.combine(today, time.min)
+            end = start + timedelta(days=1)
+            exists = (
+                db.query(LiveDecisionEvent.id)
+                .filter(
+                    LiveDecisionEvent.live_session_id == self._ctx.session_id,
+                    LiveDecisionEvent.gate == "advance_close_skipped",
+                    LiveDecisionEvent.param_name == "submit_deadline",
+                    LiveDecisionEvent.bar_time >= start,
+                    LiveDecisionEvent.bar_time < end,
+                )
+                .first()
+            )
+            if exists is None:
+                db.add(LiveDecisionEvent(
+                    live_session_id=self._ctx.session_id,
+                    gate="advance_close_skipped",
+                    layer="signal", action="skip",
+                    stock_code=None,
+                    bar_time=datetime.combine(today, time.min),
+                    param_name="submit_deadline",
+                    message=msg[:200],
+                ))
+                db.commit()
+        except Exception:  # noqa: BLE001 — 留档失败不得影响日终主链
+            if db is not None:
+                db.rollback()
+            logger.warning("advance_close deadline skip persist failed",
+                           exc_info=True)
+        finally:
+            if db is not None:
+                db.close()
+        logger.warning("%s (session %s)", msg, self._ctx.session_id)
+        self._emit("risk", {
+            "rule": "advance_close_submit_deadline", "message": msg,
+        })
+
     def _advance_skipped_codes(self, today: date) -> Set[str]:
         """当日 14:50 轮次被跳过、待 15:05 补跑的 code 集合（读留档，跨重启）。"""
         start = datetime.combine(today, time.min)
@@ -1184,7 +1249,8 @@ class DailyCloser:
     def maybe_advance_daily_close(self, now: Optional[datetime] = None) -> None:
         """14:50 提前收盘价轮次（仅 1d，会话级开关，B 口径）。
 
-        - 时点：≥ max(advance_close_time, 14:52) 且 < 15:00；
+        - 时点：≥ max(advance_close_time, 14:52) 且 < 14:57（硬提交截止，P1-2）；
+          14:57–15:00 属已过硬截止，不再提交，整轮转 15:05 补跑；
         - 信号价：快照合成器 14:50 分钟 bar（stime=14:51:00）的收盘价；
         - 委托价：**信号出现后下一根 1m bar 的再下一根**的开盘价（14:52 起始 bar，
           考虑 14:51 报单的报价时延）；14:53 起主取仍缺失则回退 14:51 起始 bar 的
@@ -1217,6 +1283,12 @@ class DailyCloser:
         if self._calendar.is_half_day(today):
             return
         if self._advance_done(today):
+            return
+        # P1-2 硬截止：≥14:57 不再提交（日线单不受 15:00 墙钟守卫，若不拦会在
+        # 15:00 之后才报单）。这里不落 done，整轮交 15:05 收盘落定轮次补跑；
+        # 每日只留一条 advance_close_skipped 汇总（不按 code 展开，避免刷屏）。
+        if hhmm >= _ADVANCE_SUBMIT_CUTOFF:
+            self._note_advance_deadline_skip(today, now)
             return
         bars_by_code = self._fetch_1d_bars()
         if not bars_by_code:

@@ -246,8 +246,9 @@ def create_session(data: dict, db: Session = Depends(get_db)):
     # 归一化（去引号 / 展开 %VAR% 与 ~）统一在 service 层，避免多入口各写一份。
     data["signal_file_path"] = normalize_signal_file_path(
         data.get("signal_file_path"))
-    # 14:50 提前收盘价（仅 1d）：开关默认 false；时点默认 14:51，限定 14:51–14:59
-    # （须晚于 14:50 分钟 bar 闭合、早于收盘）。周线/月线不提前，回测忽略。
+    # 14:50 提前收盘价（仅 1d）：开关默认 false；时点默认 14:51，限定 14:51–14:55
+    # （须晚于 14:50 分钟 bar 闭合、且留出 14:57 硬截止前的取价+报单时间）。
+    # 周线/月线不提前，回测忽略。
     data["advance_close_enabled"] = bool(data.get("advance_close_enabled"))
     advance_close_time = str(data.get("advance_close_time") or "14:51").strip()
     try:
@@ -255,8 +256,8 @@ def create_session(data: dict, db: Session = Depends(get_db)):
         minutes = int(hh) * 60 + int(mm)
     except (TypeError, ValueError):
         return err(400, "advance_close_time 须为 HH:MM 格式")
-    if not (14 * 60 + 51 <= minutes <= 14 * 60 + 59):
-        return err(400, "advance_close_time 仅支持 14:51–14:59（14:50 bar 闭合后、收盘前）")
+    if not (14 * 60 + 51 <= minutes <= 14 * 60 + 55):
+        return err(400, "advance_close_time 仅支持 14:51–14:55（14:50 bar 闭合后、14:57 硬截止前）")
     data["advance_close_time"] = advance_close_time
     # 错周期 bar 风控（nullable 三态）：null/缺省=未显式设置（生效＝关闭，纯用户控制）；
     # true/false=会话覆盖，永远优先。

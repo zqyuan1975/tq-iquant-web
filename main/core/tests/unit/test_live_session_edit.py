@@ -202,6 +202,8 @@ def test_update_session_validation_errors():
                  {"portfolio_ids": [p1.id, p1.id]},
                  {"portfolio_ids": [99999]},
                  {"advance_close_time": "15:30"},
+                 # P1-2：区间收紧到 14:51–14:55（≥14:57 硬截止）
+                 {"advance_close_time": "14:59"},
                  {"unknown": 1}):
         ok, result = live_service.update_session(db, sid, body, {})
         assert ok is False and result[0] == 400, body

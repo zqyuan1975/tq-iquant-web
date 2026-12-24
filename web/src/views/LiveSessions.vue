@@ -117,8 +117,8 @@ const form = ref({
   // 收盘落定后用完整 bar 算信号、次日开盘执行；勾选后仅 1d 提前到 14:50 定信号、
   // 14:52 起始 1m bar 开盘价报单、当日尾盘成交（1w/1mon 不受影响）
   advance_close_enabled: false as boolean,
-  // 提前收盘价轮次时点 HH:MM（默认 14:51，限定 14:51–14:59；委托价需要 14:52
-  // 起始 1m bar 的开盘价，故实际轮次不早于 14:52）
+  // 提前收盘价轮次时点 HH:MM（默认 14:51，限定 14:51–14:55；委托价需要 14:52
+  // 起始 1m bar 的开盘价，故实际轮次不早于 14:52；≥14:57 硬截止不再提交）
   advance_close_time: '14:51' as string,
   // 错周期风控三态：null=未显式设置（生效＝关闭；分钟策略仅作界面建议）/
   // true=强制开启（任意 bar 都跑风控）/ false=强制关闭；显式值永远优先
@@ -5051,9 +5051,12 @@ onUnmounted(() => {
               <select v-model="form.advance_close_time">
                 <option value="14:51">14:51（默认；实际轮次不早于 14:52）</option>
                 <option value="14:52">14:52</option>
-                <option value="14:55">14:55</option>
-                <option value="14:57">14:57</option>
+                <option value="14:55">14:55（最晚）</option>
               </select>
+              <p class="opt-desc-text">
+                <strong>硬截止 14:57</strong>：14:57 起不再提交任何委托（日线单不受 15:00 墙钟守卫），
+                未提交的整轮转 15:05 收盘落定轮次按完整日线补跑（次日开盘执行），并落
+                <code>advance_close_skipped</code>（submit_deadline）留档。</p>
               <p class="opt-desc-text">
                 <strong>信号判定维度（三选一，互斥）</strong>：<code>period_close</code>（默认，周期末根收盘后判定：日线 15:05 / 周线本周最后交易日 / 月线本月最后交易日）＜<code>dynamic</code>（1w/1mon 可选，周期内逐日滚动，<b>只进预警、不生成委托</b>）＜本开关 <code>pre_close_1450</code>（仅 1d，14:50 实时价代理收盘价，可当日尾盘报单）。同一策略只能选一个；周线/月线与日线策略各自独立，不互相触发出单。<br />
                 <strong>默认（不勾选 = 关闭，显式 true/false 永远优先）</strong>：1d/1w/1mon 都等周期收盘价落定后（15:05）用完整 bar 算信号，次一交易日开盘执行；14:30 只做日终估值/日亏/熔断恢复，不再产生日线级信号。周线/月线仅在周期最后一个交易日的 15:05 轮次计算。<br />
@@ -5930,7 +5933,9 @@ onUnmounted(() => {
               <b>委托价取 14:52 起始 1m bar 的开盘价</b>（考虑报价时延；取不到回退 14:51 起始
               bar 的开盘价并推送 fallback 风控事件；两者都取不到则该股本日不下单），<b>该轮信号
               当日尾盘提交成交</b>（不受 risk_timing 的次日顺延）。<b>周线/月线不受影响</b>
-              （仍走 15:05 收盘落定 + 次日执行）。时点限定 14:51–14:59，实际轮次不早于 14:52；
+              （仍走 15:05 收盘落定 + 次日执行）。时点限定 14:51–14:55，实际轮次不早于 14:52，
+              <b>≥14:57 硬截止：不再提交任何委托</b>（日线单不受 15:00 墙钟守卫），未提交的整轮转
+              15:05 补跑并落 <code>advance_close_skipped</code>（submit_deadline）；
               整轮与 15:05 同级走 <code>tdx_priority(P0)</code>。
               双留档：14:50 记录判定价与信号方向；15:05 用最终收盘价复核并记录
               <code>final_close</code> 与 <code>reversed</code>（反转只标记告警，不自动反向/撤单）。
