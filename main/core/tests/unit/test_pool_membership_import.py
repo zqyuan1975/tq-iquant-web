@@ -133,3 +133,92 @@ def test_import_csv_uses_file_name_as_batch_and_updates_existing(db, tmp_path):
     assert rows[0].effective_to is None
     assert rows[0].import_batch == "000905_members.csv"
 
+
+# ---------------------------------------------------------------------------
+# 逐期行数校验 + replace_snapshot 默认不删增量（2026-12-25）
+# ---------------------------------------------------------------------------
+
+def _rows(index_code: str, day: date, n: int, prefix: str = "6") -> list:
+    return [{"index_code": index_code, "code": f"{prefix}{i:05d}.SH",
+             "from": day, "to": None, "quality": None} for i in range(n)]
+
+
+def _seed_nominal_pool(db, member_count: int = 500):
+    pool = StockPool(code="IDXG", name="idx", source="tq_index",
+                     index_code="000905", member_count=member_count)
+    db.add(pool)
+    db.commit()
+    return pool
+
+
+def test_period_row_guard_rejects_truncated_period(db):
+    """某期行数远低于名义成分数 → 整期拒绝，其它期照常导入。"""
+    pool = _seed_nominal_pool(db, 500)
+    full = _rows("000905", date(2020, 1, 2), 500)
+    truncated = _rows("000905", date(2020, 6, 1), 25, prefix="0")
+
+    stats = import_memberships(db, full + truncated)
+
+    assert stats["000905"]["imported"] == 500
+    rejected = stats["000905"]["rejected_periods"]
+    assert rejected[0]["period"] == "2020-06-01"
+    assert rejected[0]["rows"] == 25
+    assert "500" in rejected[0]["reason"]
+    # 被拒期次一行没写
+    assert (db.query(StockPoolMembership)
+            .filter(StockPoolMembership.pool_id == pool.id,
+                    StockPoolMembership.effective_from == date(2020, 6, 1))
+            .count()) == 0
+
+
+def test_period_row_guard_rejects_oversized_period(db):
+    """某期行数高于名义×105% 同样整期拒绝（脏文件/重复行合并异常）。"""
+    pool = _seed_nominal_pool(db, 100)
+
+    stats = import_memberships(db, _rows("000905", date(2020, 1, 2), 130))
+
+    assert stats["000905"]["rejected"] is True
+    assert stats["000905"]["imported"] == 0
+    assert db.query(StockPoolMembership).filter_by(pool_id=pool.id).count() == 0
+
+
+def test_all_periods_rejected_keeps_snapshot_rows(db):
+    """整批被拒时不删 index_sync 增量行（不会因为一次坏文件把增量段清空）。"""
+    pool = _seed_nominal_pool(db, 500)
+    db.add(StockPoolMembership(pool_id=pool.id, stock_code="600000.SH",
+                               effective_from=date(2026, 12, 1),
+                               effective_to=None, source="index_sync"))
+    db.commit()
+
+    stats = import_memberships(
+        db, _rows("000905", date(2020, 1, 2), 3), replace_snapshot=True)
+
+    assert stats["000905"]["rejected"] is True
+    assert (db.query(StockPoolMembership)
+            .filter_by(pool_id=pool.id, source="index_sync").count()) == 1
+
+
+def test_replace_snapshot_default_false_keeps_increment_rows(db):
+    """默认不删增量行；显式 replace_snapshot=True 只删 index_snapshot/index_sync。"""
+    pool = _seed_nominal_pool(db, 2)
+    for i, source in enumerate(("index_sync", "index_snapshot", "manual",
+                                "backfill")):
+        db.add(StockPoolMembership(
+            pool_id=pool.id, stock_code=f"60001{i}.SH",
+            effective_from=date(2026, 12, 1), effective_to=None,
+            source=source))
+    db.commit()
+
+    import_memberships(db, _rows("000905", date(2020, 1, 2), 2))
+    sources = {m.source for m in db.query(StockPoolMembership)
+               .filter_by(pool_id=pool.id).all()}
+    assert {"index_sync", "index_snapshot", "manual", "backfill",
+            "index_history"} <= sources
+
+    import_memberships(db, _rows("000905", date(2020, 1, 2), 2),
+                       replace_snapshot=True)
+    sources = {m.source for m in db.query(StockPoolMembership)
+               .filter_by(pool_id=pool.id).all()}
+    assert "index_sync" not in sources and "index_snapshot" not in sources
+    assert {"manual", "backfill", "index_history"} <= sources
+
