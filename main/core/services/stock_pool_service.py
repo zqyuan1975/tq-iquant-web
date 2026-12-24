@@ -46,8 +46,13 @@ def _internal_versions(pools) -> dict[str, dict]:
 
 
 def _today() -> date:
-    """同步日/默认生效日（单测可 monkeypatch 本模块的 ``_today``）。"""
-    return date.today()
+    """同步日/默认生效日（单测可 monkeypatch 本模块的 ``_today``）。
+
+    「今天」按**上海**口径（``today_shanghai``）而非本机时区：同步日与成分 PIT
+    区间生效日都是交易口径，UTC 部署机上 ``date.today()`` 会在 08:00 前退回前一天。
+    """
+    from core.engine.live.timing import today_shanghai
+    return today_shanghai()
 
 
 def _norm_day(value):

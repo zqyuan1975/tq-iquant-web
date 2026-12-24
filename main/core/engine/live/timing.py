@@ -7,7 +7,7 @@ live_engine.py 通过 `from .live.timing import ...` re-export 其中被测试�
 命名空间路径不变。
 """
 import math
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from decimal import Decimal
 from typing import List, Optional
 
@@ -39,6 +39,16 @@ def now_shanghai() -> datetime:
     naive 与引擎内其余 datetime（均 naive）比较一致；aware 与 naive 比较会抛 TypeError。
     """
     return datetime.now(tz=_CST).replace(tzinfo=None)
+
+
+def today_shanghai() -> date:
+    """当前上海自然日（「今天」的**唯一**口径）。
+
+    交易日边界 / PIT 生效日与截断日 / 覆盖率新鲜度 / 跨日判定一律用它，不用
+    ``date.today()``：后者取本机时区，部署机为 UTC 时 08:00 之前会退回**前一天**
+    （把昨日的交易日当成今天，或把今天的新鲜度算成已过期）。纯日志时间戳不必改。
+    """
+    return now_shanghai().date()
 
 
 # 1h bar 的终点（时, 分）：上午从 09:30 起算 → 10:30 / 11:30；下午从 13:00

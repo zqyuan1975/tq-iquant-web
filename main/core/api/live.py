@@ -21,6 +21,7 @@ from core import runtime
 from core.engine.http_bridge_dispatcher import HttpBridgeDispatcher
 from core.engine.cash_allocator import CAPITAL_POOL_MODES
 from core.engine.live_engine import LiveEngine
+from core.engine.live.timing import today_shanghai
 try:
     from core.engine.ths_ui_dispatcher import ThsUiDispatcher
 except Exception:  # pragma: no cover - 依赖缺失时仍可走 QMT 桥
@@ -1361,7 +1362,7 @@ def session_pre_open_stats(session_id: int,
                            db: Session = Depends(get_db)):
     """G4：盘前效果统计（只读）。按日/周聚合报出/成交/越价撤单/重排/积压。"""
     if end is None:
-        end = datetime.now().date()
+        end = today_shanghai()
     if start is None:
         start = end - timedelta(days=6)
     try:
@@ -1679,7 +1680,7 @@ def session_daily_risk_judgements(session_id: int,
     if days < 1 or days > 120:
         return err(400, "days 需在 1..120")
     try:
-        end_date = date.fromisoformat(end) if end else date.today()
+        end_date = date.fromisoformat(end) if end else today_shanghai()
         start_date = (date.fromisoformat(start) if start
                       else end_date - timedelta(days=days - 1))
     except ValueError:

@@ -40,6 +40,12 @@ import time as _time
 from datetime import date, datetime, time, timedelta, timezone
 from typing import Callable, Dict, Iterable, List, Optional, Set, Tuple
 
+# 统一「现在/今天」入口（时区口径收口）：本模块只接收调用方传入的 date/datetime，
+# 不自取墙钟；需要「今天」的地方一律用 timing.today_shanghai()，不要新增
+# date.today()（后者取本机时区，UTC 部署机会差一天）。此处 re-export 仅为让
+# 日历侧的调用方有一个就近入口，实现仍只有 timing 一份。
+from .timing import now_shanghai, today_shanghai  # noqa: F401
+
 logger = logging.getLogger("core.engine.live.calendar")
 
 # A 股连续竞价时段（下单总闸用，与 live_engine 的收盘守卫一致）

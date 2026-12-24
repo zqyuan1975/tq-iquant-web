@@ -91,7 +91,10 @@ def _effective_day(value) -> date:
     新成分提前用上、把旧成分提前剔除。这里只做解析与校验，不做业务裁剪。
     """
     if value is None or value == "":
-        return date.today()
+        # 「今天」按上海口径：生效日写进成分 PIT 区间，UTC 部署机上 date.today()
+        # 会在 08:00 前写成前一天，把新成分提前一天生效。
+        from core.engine.live.timing import today_shanghai
+        return today_shanghai()
     if isinstance(value, datetime):
         return value.date()
     if isinstance(value, date):
@@ -206,6 +209,7 @@ def health_snapshot(use_cache: bool = True,
     db = None
     try:
         from core.config import load_config
+        from core.engine.live.timing import now_shanghai
         from core.services.pool_change_detect import detect_settings
 
         settings = detect_settings(
@@ -216,7 +220,7 @@ def health_snapshot(use_cache: bool = True,
         rows = (db.query(StockPool)
                 .filter(StockPool.source == "tq_index",
                         StockPool.code.in_(TQ_MANAGED_CODES)).all())
-        today = (now or datetime.now()).date()
+        today = (now or now_shanghai()).date()
         threshold = int(settings["index_stale_days"])
         never_synced = [p.code for p in rows if p.synced_at is None]
         aged = []

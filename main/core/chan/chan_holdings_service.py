@@ -54,6 +54,16 @@ def _as_date(value: Any) -> date:
         return date(1900, 1, 1)
 
 
+def _today() -> date:
+    """「今天」按上海口径（带动边界：PIT 截断日 / T+1 / 月度回撤月份）。
+
+    不用 ``date.today()``：UTC 部署机上 08:00 前它会退回前一天，把昨日的持仓判定
+    当成新的一天（T+1 误放行、月末回撤算到上月）。
+    """
+    from core.engine.live.timing import today_shanghai
+    return today_shanghai()
+
+
 # ---------------- 移动止盈线持久化（stage>=2 余仓移动止损） ----------------
 
 def _state_path() -> Path:
@@ -389,7 +399,7 @@ def evaluate(db, asof: Optional[str] = None,
     已收线根就是本边界根，否则该票返回 ``stale`` 行、**不下结论**（与买入侧
     14:30 判定的收线根新鲜度闸对称）。
     """
-    day = _as_date(asof) if asof else date.today()
+    day = _as_date(asof) if asof else _today()
     positions = _positions_from_filled(db, day)
     if not positions:
         return {"asof": str(day), "rows": [], "market_drop": None,
@@ -450,7 +460,7 @@ def auto_take_profit_sheets(db, asof: Optional[str] = None,
     from .chan_execution_service import create_sheet
     from core.engine.live.timing import now_shanghai
 
-    day = _as_date(asof) if asof else date.today()
+    day = _as_date(asof) if asof else _today()
     positions = positions_for_risk(db, day)
     if not positions:
         return {"ok": True, "asof": str(day), "created": [], "checked": 0,
@@ -590,7 +600,7 @@ def daily_curve(db, days: int = 60) -> Dict[str, Any]:
     from core.models import ChanOrderSheet
     from .adapter import chan_module
 
-    today = date.today()
+    today = _today()
     rows = (db.query(ChanOrderSheet)
             .filter(ChanOrderSheet.status == "filled")
             .filter(ChanOrderSheet.trade_date <= today)
@@ -751,7 +761,7 @@ def monthly_drawdown(db, asof: Optional[str] = None) -> Dict[str, Any]:
     数据不足（无成交 / 当月样本 < 2 / 缺收盘价）时 ``monthly_dd=None`` +
     ``reason``，由隔离层标注「未知 → 按不触发处理」，绝不冒充 0。
     """
-    day = _as_date(asof) if asof else date.today()
+    day = _as_date(asof) if asof else _today()
     month = day.strftime("%Y-%m")
     try:
         series = _equity_series(db, day)
@@ -885,7 +895,7 @@ def monthly_liquidation(db, asof: Optional[str] = None,
     from core.engine.live.timing import now_shanghai
     from .chan_data_service import tradability
 
-    day = _as_date(asof) if asof else date.today()
+    day = _as_date(asof) if asof else _today()
     md = monthly_drawdown(db, asof=str(day))
     out: Dict[str, Any] = {"asof": str(day), "monthly_drawdown": md,
                            "triggered": False, "created": [], "skipped": [],
@@ -1017,7 +1027,7 @@ def intraday_stop_sheets(db, asof: Optional[str] = None,
     不改 vendored 的日线/收盘类判据；也绝不使用未收盘的日线价当收盘价。
     """
     from core.engine.live.timing import now_shanghai
-    day = _as_date(asof) if asof else date.today()
+    day = _as_date(asof) if asof else _today()
     now_str = now_iso or now_shanghai().isoformat()
     out: Dict[str, Any] = {"asof": str(day), "boundary": expected_bar,
                            "created": [], "skipped": [], "checked": 0}
