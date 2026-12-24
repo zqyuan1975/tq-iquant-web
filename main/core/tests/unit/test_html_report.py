@@ -966,6 +966,22 @@ def test_report_header_shows_open_rank_caliber():
     assert "signal_strength（" not in html
 
 
+def test_report_appendix_shows_risk_eval_periods():
+    """参数附录要能读到风控评估周期：NULL=跟随周期，旧快照缺键=口径未记录。"""
+    detail = _detail()
+    detail["params_snapshot"] = {"strategies": [
+        {"id": 7, "name": "跟随跨度", "formula_id": 3, "period": "1d",
+         "risk_eval_periods": None},
+        {"id": 8, "name": "指定跨度", "formula_id": 3, "period": "1d",
+         "risk_eval_periods": "1m,5m"},
+        {"id": 9, "name": "旧快照", "formula_id": 3, "period": "1d"},
+    ]}
+    html = build_html_report(detail)
+    assert "风控评估周期" in html
+    assert "跟随周期" in html
+    assert "1m,5m" in html
+
+
 def test_report_appendix_shows_exit_mode():
     """导出报告的全局参数表与详情页报告头同源展示退出模式。"""
     detail = _detail()

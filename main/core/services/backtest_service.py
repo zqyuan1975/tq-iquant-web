@@ -1381,6 +1381,10 @@ def _json_safe(obj):
 # 避免两处对「哪些字段影响结果」态度不一致。
 STRATEGY_SNAPSHOT_FIELDS = (
     "id", "name", "formula_id", "period",
+    # 风控评估周期（2026-12-25，``strategies.risk_eval_periods``）：NULL=跟随本策略
+    # period（＝改动前行为），非空=风控在这些周期的 bar 上评估（信号仍按 period）。
+    # 它改变取数周期与风控触发时点 → 进快照与增量指纹；NULL 与显式值必须可区分。
+    "risk_eval_periods",
     "signal_frequency", "signal_at", "signal_weekday", "signal_data_end",
     "role", "master_strategy_id", "stock_pool_id", "slave_exit_mode",
     "capital_ratio", "max_positions", "single_open_ratio",

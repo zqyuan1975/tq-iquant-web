@@ -3189,6 +3189,12 @@ def _params_snapshot_section(detail: dict) -> str:
     def _txt(v, default: str = "—") -> str:
         return esc(v) if v is not None and v != "" else default
 
+    def _eval_periods_cell(s) -> str:
+        """风控评估周期：NULL=跟随本策略周期；旧快照没有该键（口径未知）写「—」。"""
+        if "risk_eval_periods" not in s:
+            return "—"
+        return _txt(s.get("risk_eval_periods"), "跟随周期")
+
     def _exit_mode_profile(s) -> str:
         mode = s.get("exit_mode") or "live"
         bars = s.get("time_stop_bars")
@@ -3243,6 +3249,7 @@ def _params_snapshot_section(detail: dict) -> str:
         strat_rows.append([
             f"#{esc(s.get('id'))} {esc(s.get('name') or '')}",
             _txt(s.get("formula_id")), _txt(s.get("period")),
+            _eval_periods_cell(s),
             _txt(s.get("max_positions")),
             _txt(s.get("stop_loss_ratio")), _txt(s.get("take_profit_ratio")),
             _txt(s.get("trailing_stop_ratio")), _txt(s.get("capital_ratio")),
@@ -3250,7 +3257,8 @@ def _params_snapshot_section(detail: dict) -> str:
     if strat_rows:
         body.append("<h3>策略参数</h3>")
         body.append(_table(
-            ["策略", "公式", "周期", "最大持仓", "止损", "止盈", "移动止损", "资金占比"],
+            ["策略", "公式", "周期", "风控评估周期", "最大持仓", "止损", "止盈",
+             "移动止损", "资金占比"],
             strat_rows))
     pools = snap.get("stock_pool_codes") or {}
     if pools:

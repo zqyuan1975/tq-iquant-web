@@ -1384,6 +1384,30 @@ def test_build_params_snapshot_freezes_strategy_params_and_pool_composition():
     assert snap_front["fee_threshold_basis"] == "raw_price_space_v1"
 
 
+def test_strategy_snapshot_freezes_risk_eval_periods():
+    """2026-12-25：风控评估周期进策略快照——NULL（跟随周期）与显式值可区分。"""
+    ps = SimpleNamespace(benchmark_index="000300.SH", stock_pool_id=None)
+    follow = SimpleNamespace(
+        id=7, name="s7", formula_id=3, period="1d", risk_eval_periods=None)
+    explicit = SimpleNamespace(
+        id=8, name="s8", formula_id=3, period="1d", risk_eval_periods="1m,5m")
+    # 老装配对象没有该属性时同样写 null（快照结构稳定，不因缺属性少键）
+    legacy = SimpleNamespace(id=9, name="s9", formula_id=3, period="1d")
+    snap = json.loads(svc.build_params_snapshot(
+        ps, strategies=[follow, explicit, legacy]))
+
+    assert "risk_eval_periods" in svc.STRATEGY_SNAPSHOT_FIELDS
+    rows = {r["id"]: r for r in snap["strategies"]}
+    assert all("risk_eval_periods" in r for r in snap["strategies"])
+    # NULL（=跟随本策略周期）与显式周期串必须能区分，不能都落成同一个值
+    assert rows[7]["risk_eval_periods"] is None
+    assert rows[9]["risk_eval_periods"] is None
+    assert rows[8]["risk_eval_periods"] == "1m,5m"
+    # 同一字段进增量续跑指纹：改了风控评估周期就必须判废 checkpoint
+    from core.services import incremental_backtest as ib
+    assert "risk_eval_periods" in ib._FP_STRATEGY_FIELDS
+
+
 def test_pool_stocks_and_composition_are_stable_sorted(db_session):
     """候选股票顺序稳定（ORDER BY pool_id, stock_code）：与增量侧 _pool_fp 同口径。"""
     ps, _ = _seed(db_session)
