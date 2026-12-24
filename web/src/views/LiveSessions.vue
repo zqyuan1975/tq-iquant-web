@@ -155,6 +155,29 @@ function exitModeBadgeTitle(s: LiveSessionItem): string {
   return `退出模式：${mode}${mode === 'signal' || mode === 'hybrid' ? `，最长持有 ${bars ?? '未设'} 交易日` : ''}；${src}。只改个股退出风控，不动仓位/名额/组合熔断。`
 }
 
+// ---- P1-4：14:50 提前收盘价状态条（数据源＝后端 advance_close_today 只读聚合）----
+function advanceCloseLabel(s: LiveSessionItem): string {
+  const d = s.advance_close_today
+  if (!d) return '今日无数据'
+  if (!d.done) return '今日未执行'
+  return `判${d.judged} 单${d.ordered} 成${d.filled} 撤${d.canceled} 跳${d.skipped} 翻${d.reversed}`
+}
+
+function advanceCloseBadgeClass(s: LiveSessionItem): string {
+  const d = s.advance_close_today
+  if (!d) return 'badge-gray'
+  if (d.canceled > 0 || d.skipped > 0) return 'badge-orange'
+  return d.done ? 'badge-blue' : 'badge-gray'
+}
+
+function advanceCloseTitle(s: LiveSessionItem): string {
+  const d = s.advance_close_today
+  const base = `14:50 提前收盘价（仅 1d，会话级开关）：时点 ${s.advance_close_time || '14:51'}（实际不早于 14:52，≥14:57 硬截止）`
+  if (!d) return `${base}；今日无台账数据`
+  return `${base}；今日${d.done ? '已执行' : '未执行'}（${d.date}）。判定 ${d.judged}、委托 ${d.ordered}、成交 ${d.filled}、撤单 ${d.canceled}、跳过 ${d.skipped}、补跑 ${d.supplemented}、翻转 ${d.reversed}。` +
+    '计数来自 advance_close_judgement / advance_close_order / advance_close_skipped / advance_close_recheck 台账。'
+}
+
 /** time_stop_bars 归一：空串/非正数 → null，正整数透传。 */
 function normalizedTimeStopBars(raw: number | string | null | undefined): number | null {
   if (raw === null || raw === undefined || raw === '') return null
@@ -3201,6 +3224,12 @@ onUnmounted(() => {
                 class="badge badge-red"
                 :title="`配置不完整：${s.exit_mode_effective} 缺少最长持有交易日（time_stop_bars），会话无法启动。请编辑会话补齐（可按需点「填入示例 ${EXAMPLE_TIME_STOP_BARS} 天」，该值只是示例，按持有周期自定）`"
                 data-test="session-exit-mode-incomplete">配置不完整：缺时间参数</span>
+              <!-- P1-4：14:50 提前收盘价状态条（是否启用 / 今日是否已执行 / 跳过与翻转计数）
+                   数据源＝后端 advance_close_today（只读聚合既有台账），不新增交互。 -->
+              <span v-if="s.advance_close_enabled"
+                class="badge" :class="advanceCloseBadgeClass(s)"
+                :title="advanceCloseTitle(s)"
+                data-test="session-advance-close-status">14:50 提前价 · {{ advanceCloseLabel(s) }}</span>
             </div>
           </td>
           <td class="col-baseline" data-label="资金基准">

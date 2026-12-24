@@ -38,9 +38,12 @@ import re
 from datetime import date, datetime, time, timedelta
 from typing import Callable, Dict, Optional, Set
 
+from sqlalchemy import func
+
 from ..bar_poller import parse_bar_time, to_ohlcv
 from ..event import BarEvent
 from ..http_bridge_dispatcher import BridgeUnavailableError
+
 from ...models import LiveDecisionEvent, LiveOrder, LiveSession, LiveSignal, LiveTrade
 from ...tq.gate import P0, tdx_priority
 from .. import period_semantics as ps
@@ -634,8 +637,15 @@ class DailyCloser:
         # B（14:50 提前轮次）已消费当日 1d 信号 → 本轮 periods 不含 1d。
         # 补齐两处缺口（2026-11-30）：日线风控 preliminary 留档（P2）与被跳过
         # code 的收盘口径补跑（P1）。每日一次，已成交 code 不重复驱动。
+        supplemented = 0
         if self._advance_enabled and self._advance_done(today) and "1d" not in periods:
-            self._supplement_after_advance(today, daily_time, stocks, bars_by_code)
+            supplemented = self._supplement_after_advance(
+                today, daily_time, stocks, bars_by_code) or 0
+        # P1-4（2026-12-24）：15:05 落一条 advance_close_summary（当日提前轮闭环
+        # 计数），只读聚合已有台账/委托，不改变任何交易行为。
+        if self._advance_enabled and self._advance_done(today):
+            self._record_advance_summary(
+                today, daily_time, supplemented=supplemented)
         self._mark_daily_bars_done(today)
         # P0-1（2026-11-23）：15:05 日线轮次后触发一次公司行为漏记检测。
         # 后台线程、只写诊断表；失败只告警，不影响日终收尾与实盘下单语义。
@@ -924,7 +934,7 @@ class DailyCloser:
 
     def _supplement_after_advance(self, today: date, daily_time: datetime,
                                   stocks: Dict[str, dict],
-                                  bars_by_code: Dict[str, list]) -> None:
+                                  bars_by_code: Dict[str, list]) -> int:
         """B 已消费当日 1d 信号时，15:05 的两处补齐（2026-11-30）。
 
         P2：日线风控两段式的 ``preliminary`` 留档原本挂在被跳过的 1d 轮次上，
@@ -933,9 +943,10 @@ class DailyCloser:
         P1：14:50 因执行价双缺 / 日线陈旧被跳过的个别 code，当日既不下单也没有
         次日顺延信号 → 只对它们按 ``post_close`` 口径补跑（次日开盘执行）。
         幂等：每交易日一次（``_advance_supplement_done_date``）。
+        返回本轮按收盘口径补跑的 code 数（供 P1-4 的 advance_close_summary 计数）。
         """
         if self._advance_supplement_done_date == today:
-            return
+            return 0
         risk_bar = BarEvent(stocks=stocks, bar_time=daily_time, period="1d",
                             post_close=True, risk_judgement="preliminary")
         failed = False
@@ -956,10 +967,10 @@ class DailyCloser:
                     "本日不补跑 (session %s)", len(codes), self._ctx.session_id)
             if not failed:
                 self._advance_supplement_done_date = today
-            return
+            return 0
         sub_stocks = {c: stocks[c] for c in sub_bars if c in stocks}
         if not sub_stocks:
-            return
+            return 0
         bar_event = BarEvent(stocks=sub_stocks, bar_time=daily_time, period="1d",
                              post_close=True)
         df_cache: Dict = {}
@@ -980,6 +991,118 @@ class DailyCloser:
             "其余 %d code 已在 14:50 轮次成交",
             self._ctx.session_id, daily_time, len(sub_stocks),
             max(0, len(stocks) - len(sub_stocks)))
+        return len(sub_stocks)
+
+    def _record_advance_summary(self, today: date, daily_time: datetime,
+                                supplemented: int = 0) -> None:
+        """P1-4（2026-12-24）：15:05 提前轮当日闭环汇总（只读聚合，同日幂等）。
+
+        计数口径（全部来自既有台账，不新增模型列）：
+        - judged：``advance_close_judgement``（14:50 逐 code 判定留档）条数；
+        - ordered：``advance_close_order``（提交后逐笔留痕，message 内嵌
+          ``order_id=``）条数；
+        - filled / canceled：上述委托按 order_id 查 live_orders 的终态计数
+          （filled=已成交、canceled=当日被撤，含残量未成交）；
+        - skipped：``advance_close_skipped`` 留档条数（执行价双缺/日线陈旧/硬截止）；
+        - supplemented：15:05 按收盘口径补跑的 code 数（调用方传入）；
+        - reversed：``advance_close_recheck`` 里 ``reversed=True`` 的条数。
+        任何查询失败只告警（观测增强不得影响日终收尾），不写半条记录。
+        """
+        start = datetime.combine(today, time.min)
+        end = start + timedelta(days=1)
+        base = [
+            LiveDecisionEvent.live_session_id == self._ctx.session_id,
+            LiveDecisionEvent.bar_time >= start,
+            LiveDecisionEvent.bar_time < end,
+        ]
+        db = self._ctx.db_session_factory()
+        try:
+            exists = (
+                db.query(LiveDecisionEvent.id)
+                .filter(*base, LiveDecisionEvent.gate == "advance_close_summary")
+                .first()
+            )
+            if exists:
+                return
+            judged = (
+                db.query(func.count(LiveDecisionEvent.id))
+                .filter(*base, LiveDecisionEvent.gate == "advance_close_judgement")
+                .scalar()
+            ) or 0
+            skipped = (
+                db.query(func.count(LiveDecisionEvent.id))
+                .filter(*base, LiveDecisionEvent.gate == "advance_close_skipped")
+                .scalar()
+            ) or 0
+            reversed_n = (
+                db.query(func.count(LiveDecisionEvent.id))
+                .filter(*base,
+                        LiveDecisionEvent.gate == "advance_close_recheck",
+                        LiveDecisionEvent.message.like("%reversed=True%"))
+                .scalar()
+            ) or 0
+            order_ids: Set[int] = set()
+            for (msg,) in (
+                db.query(LiveDecisionEvent.message)
+                .filter(*base, LiveDecisionEvent.gate == "advance_close_order")
+                .all()
+            ):
+                m = re.search(r"order_id=(\d+)", str(msg or ""))
+                if m:
+                    order_ids.add(int(m.group(1)))
+            filled = canceled = 0
+            if order_ids:
+                id_list = sorted(order_ids)
+                status_by_id = dict(
+                    db.query(LiveOrder.id, LiveOrder.status)
+                    .filter(LiveOrder.id.in_(id_list))
+                    .all()
+                )
+                filled = sum(1 for s in status_by_id.values() if s == "filled")
+                canceled = sum(1 for s in status_by_id.values() if s == "canceled")
+            ordered = len(order_ids)
+            # 观测增强：补一条 SSE（工作台实时可见）+ 落库（同日幂等）。
+            payload = {
+                "session_id": self._ctx.session_id,
+                "gate": "advance_close_summary",
+                "action": "summary",
+                "rule": "advance_close_daily_summary",
+                "date": today.isoformat(),
+                "judged": int(judged),
+                "ordered": int(ordered),
+                "filled": int(filled),
+                "canceled": int(canceled),
+                "skipped": int(skipped),
+                "supplemented": int(supplemented),
+                "reversed": int(reversed_n),
+            }
+            payload["message"] = (
+                "advance_close 当日汇总：judged=%d ordered=%d filled=%d "
+                "canceled=%d skipped=%d supplemented=%d reversed=%d"
+                % (judged, ordered, filled, canceled, skipped, supplemented,
+                   reversed_n))
+            try:
+                self._emit("risk", payload)
+            except Exception:  # noqa: BLE001 — SSE 失败不影响落库
+                pass
+            db.add(LiveDecisionEvent(
+                live_session_id=self._ctx.session_id,
+                gate="advance_close_summary",
+                layer="signal",
+                action="summary",
+                bar_time=daily_time,
+                param_name="advance_close",
+                param_value=float(ordered),
+                actual_value=float(filled),
+                message=str(payload["message"])[:200],
+            ))
+            db.commit()
+            logger.info("%s (session %s)", payload["message"], self._ctx.session_id)
+        except Exception:  # noqa: BLE001 — 汇总失败不得影响日终收尾
+            db.rollback()
+            logger.warning("advance_close summary persist failed", exc_info=True)
+        finally:
+            db.close()
 
     def _reconcile_advance_close(
         self, today: date, daily_time: datetime, bars_by_code: Dict[str, list],

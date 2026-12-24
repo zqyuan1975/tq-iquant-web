@@ -3600,6 +3600,20 @@ export interface LiveSessionItem {
   advance_close_enabled?: boolean  // 14:50 提前收盘价（B 可选增强，仅 1d）是否开启
   advance_close_time?: string      // 提前收盘价轮次时点（默认 14:51，实际不早于 14:52）
   advance_close_done_date?: string | null  // 提前收盘价轮次已执行日期（幂等标记）
+  // P1-4：提前轮今日闭环（只读聚合；disabled 时后端仍返回启用标记与零计数）
+  advance_close_today?: {
+    date: string
+    enabled: boolean
+    time: string
+    done: boolean       // 今日是否已执行提前轮
+    judged: number      // 14:50 判定留档（逐 code）
+    ordered: number     // 真实产生的提前轮委托
+    filled: number      // 其中已成交
+    canceled: number    // 其中当日被撤（残量未成交）
+    skipped: number     // 跳过留档（执行价双缺/日线陈旧/硬截止）
+    reversed: number    // 收盘复核翻转
+    supplemented: number // 15:05 按收盘价补跑
+  } | null
   // 错周期风控三态（原始值）：null=未显式设置（生效＝关闭，纯用户控制）/ true=强制开启 / false=强制关闭
   intraday_mismatched_risk_enabled?: boolean | null
   // 逐 1m 风控生效值与来源（explicit=用户显式设置 / unset=未设置→关闭）

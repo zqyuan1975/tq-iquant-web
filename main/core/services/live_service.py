@@ -3075,6 +3075,88 @@ def build_engine(
 # session CRUD
 # ---------------------------------------------------------------------------
 
+def _advance_close_today(db: Session, sessions) -> Dict[int, dict]:
+    """P1-4（2026-12-24）：各会话「14:50 提前轮今日闭环」只读聚合。
+
+    数据源全部是既有台账（live_decision_events + live_orders），不加模型列：
+    - enabled / done / time：会话配置与 advance_close_done_date 幂等标记；
+    - judged / ordered / filled / canceled / skipped / supplemented / reversed：
+      当日 advance_close_* 事件与关联委托的计数（口径同
+      ``DailyCloser._record_advance_summary``）。
+    查询失败按空返回（观测增强不得影响会话列表）。
+    """
+    out: Dict[int, dict] = {}
+    if not sessions:
+        return out
+    today = now_shanghai().date()
+    start = datetime.combine(today, datetime.min.time())
+    end = start + timedelta(days=1)
+    ids = [int(s.id) for s in sessions]
+    judged: Dict[int, int] = {}
+    skipped: Dict[int, int] = {}
+    reversed_n: Dict[int, int] = {}
+    order_ids: Dict[int, set] = {}
+    try:
+        rows = (
+            db.query(LiveDecisionEvent.live_session_id, LiveDecisionEvent.gate,
+                     LiveDecisionEvent.message)
+            .filter(
+                LiveDecisionEvent.live_session_id.in_(ids),
+                LiveDecisionEvent.bar_time >= start,
+                LiveDecisionEvent.bar_time < end,
+                LiveDecisionEvent.gate.in_((
+                    "advance_close_judgement", "advance_close_skipped",
+                    "advance_close_recheck", "advance_close_order",
+                )),
+            )
+            .all()
+        )
+    except Exception:  # noqa: BLE001 — 聚合失败不影响列表
+        return out
+    for sid, gate, message in rows:
+        sid = int(sid)
+        msg = str(message or "")
+        if gate == "advance_close_judgement":
+            judged[sid] = judged.get(sid, 0) + 1
+        elif gate == "advance_close_skipped":
+            skipped[sid] = skipped.get(sid, 0) + 1
+        elif gate == "advance_close_recheck":
+            if "reversed=True" in msg:
+                reversed_n[sid] = reversed_n.get(sid, 0) + 1
+        elif gate == "advance_close_order":
+            m = re.search(r"order_id=(\d+)", msg)
+            if m:
+                order_ids.setdefault(sid, set()).add(int(m.group(1)))
+    status_by_id: Dict[int, str] = {}
+    all_ids = sorted({oid for v in order_ids.values() for oid in v})
+    if all_ids:
+        try:
+            status_by_id = dict(
+                db.query(LiveOrder.id, LiveOrder.status)
+                .filter(LiveOrder.id.in_(all_ids)).all())
+        except Exception:  # noqa: BLE001
+            status_by_id = {}
+    for s in sessions:
+        sid = int(s.id)
+        oids = order_ids.get(sid) or set()
+        statuses = [status_by_id.get(o) for o in oids]
+        out[sid] = {
+            "date": today.isoformat(),
+            "enabled": bool(getattr(s, "advance_close_enabled", False)),
+            "time": getattr(s, "advance_close_time", None) or "14:51",
+            "done": str(getattr(s, "advance_close_done_date", "") or "")
+            == today.isoformat(),
+            "judged": judged.get(sid, 0),
+            "ordered": len(oids),
+            "filled": sum(1 for st in statuses if st == "filled"),
+            "canceled": sum(1 for st in statuses if st == "canceled"),
+            "skipped": skipped.get(sid, 0),
+            "reversed": reversed_n.get(sid, 0),
+            "supplemented": 0,
+        }
+    return out
+
+
 def list_sessions(db: Session, engines: Optional[Dict[int, LiveEngine]] = None) -> list:
     """session 列表。engines 缺省取本模块注册表（I-7：并入引擎内存对账差异摘要）。"""
     if engines is None:
@@ -3132,6 +3214,8 @@ def list_sessions(db: Session, engines: Optional[Dict[int, LiveEngine]] = None) 
     _tq_raw = load_config().get("tq_trade") or {}
     _tq_cfg = _tq_raw if isinstance(_tq_raw, dict) else {}
     _global_sell_scope = live_sell_scope()
+    # P1-4：提前轮今日闭环（只读聚合现有台账，供会话详情状态条）
+    _adv_today = _advance_close_today(db, sessions)
     return [
         {
             "id": s.id,
@@ -3147,6 +3231,8 @@ def list_sessions(db: Session, engines: Optional[Dict[int, LiveEngine]] = None) 
             "advance_close_enabled": bool(s.advance_close_enabled),
             "advance_close_time": s.advance_close_time or "14:51",
             "advance_close_done_date": s.advance_close_done_date,
+            # P1-4：今日闭环计数（是否启用/是否已执行/判定/委托/成交/撤单/跳过/翻转）
+            "advance_close_today": _adv_today.get(int(s.id)),
             # 错周期 bar 风控（三态原始值：None=未显式设置，true/false=会话覆盖）
             "intraday_mismatched_risk_enabled":
                 s.intraday_mismatched_risk_enabled,

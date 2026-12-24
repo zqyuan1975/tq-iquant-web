@@ -13283,6 +13283,60 @@ class LiveEngine:
             ",".join(sorted({o.stock_code for o in blocked})))
         return kept
 
+    # ---------------- P1-4 提前轮「信号 → 订单」留痕 ----------------
+    def _record_advance_close_orders(
+        self, portfolio: Portfolio, bar: BarEvent, db, orders,
+    ) -> None:
+        """P1-4（2026-12-24）：提前轮每笔真实委托落一条 ``advance_close_order`` 事件。
+
+        目的：让「14:50 判定价 → 信号 → 委托」可追溯（judgement 事件本身不含
+        order_id，且同日幂等先于提交；这里提交后逐笔补一条独立 gate 的事件，
+        message 内嵌 ``order_id=``）。
+
+        **纯观测**：只读订单对象与 bar（判定价 = bar.stocks 的 close，执行价 =
+        ``bar.exec_prices``），落库失败只告警，绝不影响已提交的委托/成交，也不
+        改变任何下单行为（本事件在 _drain_decisions 之后写，不影响闸门事件）。
+        """
+        try:
+            rows = []
+            for o in (orders or []):
+                oid = getattr(o, "_live_order_id", None)
+                if not oid:
+                    continue
+                code = getattr(o, "stock_code", None)
+                snap = (getattr(bar, "stocks", None) or {}).get(code) or {}
+                judge = snap.get("close")
+                exec_px = (getattr(bar, "exec_prices", None) or {}).get(code)
+                rows.append(LiveDecisionEvent(
+                    live_session_id=self.session_id,
+                    gate="advance_close_order",
+                    layer="live_gate",
+                    action="submit",
+                    portfolio_id=getattr(portfolio, "portfolio_id", None),
+                    strategy_id=getattr(o, "strategy_id", None),
+                    stock_code=code,
+                    bar_time=bar.bar_time,
+                    param_name="advance_close",
+                    param_value=float(judge) if judge is not None else None,
+                    actual_value=(float(exec_px) if exec_px is not None else None),
+                    message=(
+                        "order_id=%s qty=%s judge=%s exec=%s signal=%s/%s "
+                        "提前轮委托（14:50 判定价，当日尾盘成交）"
+                        % (oid, getattr(o, "quantity", None), judge, exec_px,
+                           getattr(getattr(o, "signal_type", None), "value", None),
+                           getattr(o, "signal_name", "") or "-")
+                    )[:200],
+                ))
+            if rows:
+                for r in rows:
+                    db.add(r)
+                db.commit()
+        except Exception:  # noqa: BLE001 — 观测失败不得影响已提交委托
+            db.rollback()
+            logger.warning(
+                "advance close order trace persist failed (session %s)",
+                self.session_id, exc_info=True)
+
     def _handle_bar_impl(
         self,
         portfolio: Portfolio,
@@ -13604,6 +13658,9 @@ class LiveEngine:
                 db.commit()
             # 决策闸门事件随本 bar 统一落库 + SSE 推送（含 orders 为空时的 halt/strip 事件）。
             self._drain_decisions(db, portfolio)
+            # P1-4（2026-12-24）：提前轮「信号 → 订单」留痕（只增事件，不改下单）。
+            if getattr(bar, "advance_close", False):
+                self._record_advance_close_orders(portfolio, bar, db, orders)
             # F3 影子（默认关）：只追加 live_capital_shadow，失败不影响交易。
             self._maybe_record_capital_shadow(db, portfolio, bar)
             # G2（2026-11-20）：资金对账（仅强开时，30s 节流）；阻断类失败停新增买入。

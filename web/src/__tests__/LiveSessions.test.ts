@@ -287,6 +287,43 @@ describe('LiveSessions.vue SSE 事件日志面板', () => {
     w.unmount()
     expect(es.close).toHaveBeenCalled()
   })
+
+  it('P1-4：启用提前收盘价的会话显示状态条（今日已执行 + 判定/委托/删/跳/翻计数）', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([{
+      ...runningSession,
+      advance_close_enabled: true,
+      advance_close_time: '14:52',
+      advance_close_done_date: '2026-12-24',
+      advance_close_today: {
+        date: '2026-12-24', enabled: true, time: '14:52', done: true,
+        judged: 17, ordered: 5, filled: 4, canceled: 1, skipped: 3,
+        reversed: 1, supplemented: 2,
+      },
+    }])
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    const badge = w.find('[data-test="session-advance-close-status"]')
+    expect(badge.exists()).toBe(true)
+    expect(badge.text()).toContain('14:50 提前价')
+    expect(badge.text()).toContain('判17')
+    expect(badge.text()).toContain('单5')
+    expect(badge.text()).toContain('成4')
+    expect(badge.text()).toContain('撤1')
+    expect(badge.text()).toContain('跳3')
+    expect(badge.text()).toContain('翻1')
+    // 撤单/跳过 > 0 → 橙色（需要关注的收口结果）
+    expect(badge.classes()).toContain('badge-orange')
+    w.unmount()
+  })
+
+  it('P1-4：未启用提前收盘价的会话不显示状态条', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([runningSession])
+    const w = mount(LiveSessions)
+    await flushPromises()
+    expect(w.find('[data-test="session-advance-close-status"]').exists()).toBe(false)
+    w.unmount()
+  })
 })
 
 describe('LiveSessions.vue 工作台(B4b)', () => {
