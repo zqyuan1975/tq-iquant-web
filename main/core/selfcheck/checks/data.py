@@ -897,6 +897,160 @@ def check_index_pool_sync(paths) -> List[Finding]:
         conn.close()
 
 
+#: 成分期次完整性（2026-12-25）：在池行数低于「名义成分数 × 该比例」即算缺期；
+#: 与 ``pool_member_guard.min_ratio`` 同键，配置段 ``pool_member_guard`` 可覆盖。
+_DEFAULT_PERIOD_MIN_RATIO = 0.95
+#: 「上一期已闭合、之后没有任何新期次」的容忍天数（配置 ``period_gap_days``）
+_DEFAULT_PERIOD_GAP_DAYS = 30
+
+
+def _member_guard_settings(paths) -> dict:
+    """读 ``pool_member_guard`` 段（守卫/期次完整性共用口径，缺省开启）。"""
+    section = {}
+    text = read_text(paths.config_path)
+    if text:
+        try:
+            cfg = yaml.safe_load(text) or {}
+            section = (cfg or {}).get("pool_member_guard") or {}
+        except yaml.YAMLError:
+            section = {}
+    if not isinstance(section, dict):
+        section = {}
+    try:
+        min_ratio = float(section.get("min_ratio", _DEFAULT_PERIOD_MIN_RATIO))
+    except (TypeError, ValueError):
+        min_ratio = _DEFAULT_PERIOD_MIN_RATIO
+    if not 0.01 <= min_ratio <= 1.0:
+        min_ratio = _DEFAULT_PERIOD_MIN_RATIO
+    try:
+        gap_days = int(section.get("period_gap_days", _DEFAULT_PERIOD_GAP_DAYS))
+    except (TypeError, ValueError):
+        gap_days = _DEFAULT_PERIOD_GAP_DAYS
+    return {
+        "enabled": bool(section.get("enabled", True)),
+        "min_ratio": min_ratio,
+        "gap_days": max(1, gap_days),
+    }
+
+
+def _nominal_member_count(index_code: Optional[str], column_value) -> Optional[int]:
+    """名义成分数：池表列优先，空则回退源码元数据（老库未回填时仍可判定）。"""
+    try:
+        if column_value:
+            return int(column_value)
+    except (TypeError, ValueError):
+        pass
+    if not index_code:
+        return None
+    try:
+        from core.services.pool_member_guard import metadata_member_count
+    except Exception:  # noqa: BLE001 — 元数据不可用则只按池表列判定
+        return None
+    return metadata_member_count(index_code)
+
+
+def _period_shortfalls(conn, pid: int, nominal: int,
+                       min_ratio: float) -> Tuple[List[str], List[Tuple[str, int]]]:
+    """逐期统计在池行数，返回 (全部期次, 缺期明细[(期次, 行数)] 按行数升序)。"""
+    periods = [str(r[0]) for r in query(
+        conn,
+        "select distinct effective_from from stock_pool_memberships "
+        "where pool_id=? order by effective_from", (pid,))]
+    low = nominal * min_ratio
+    short: List[Tuple[str, int]] = []
+    for day in periods:
+        count = int(scalar(
+            conn,
+            "select count(*) from stock_pool_memberships where pool_id=? "
+            "and effective_from<=? and (effective_to is null or effective_to>=?)",
+            (pid, day, day), 0) or 0)
+        if count < low:
+            short.append((day, count))
+    short.sort(key=lambda item: item[1])
+    return periods, short
+
+
+def check_index_pool_coverage(paths) -> List[Finding]:
+    """指数成分池「逐期完整性」：期次在池行数 vs 名义成分数 + 中段空洞。
+
+    原缺口检测只看「该日是否存在任意区间」——某期只剩 25/166 也算已覆盖。
+    这里按期次（``effective_from``）统计**当日仍在池内**的行数，低于名义成分数
+    ×95%（默认，``pool_member_guard.min_ratio``）即报「期次/行数/偏离」清单；
+    另报「上一期已闭合、此后没有任何新期次」的尾部空洞（``period_gap_days``
+    默认 30 天）。只读 dev.db，零联网。
+    """
+    conn = _open_devdb(paths)
+    try:
+        tables = {str(row[0]) for row in query(
+            conn, "select name from sqlite_master where type='table'")}
+        if "stock_pool_memberships" not in tables:
+            raise CheckSkipped("未找到 stock_pool_memberships 表")
+        settings = _member_guard_settings(paths)
+        if not settings["enabled"]:
+            return []
+        columns = {str(row[1]) for row in query(
+            conn, "pragma table_info(stock_pools)")}
+        has_nominal = "member_count" in columns
+        sql = ("select id, code, name, index_code"
+               + (", member_count" if has_nominal else "")
+               + " from stock_pools where source='tq_index' order by code")
+        rows = query(conn, sql)
+        today = dt.date.today()
+        findings: List[Finding] = []
+        for row in rows:
+            pid, code, name, index_code = (
+                row[0], str(row[1]), str(row[2] or ""), row[3])
+            nominal = _nominal_member_count(
+                index_code, row[4] if has_nominal else None)
+            if not nominal:
+                continue
+            periods, short = _period_shortfalls(
+                conn, pid, nominal, settings["min_ratio"])
+            if not periods:
+                continue
+            if short:
+                samples = [f"{day} {count}/{nominal}（{count / nominal - 1:+.0%}）"
+                           for day, count in short]
+                latest_short = any(day == periods[-1] for day, _ in short)
+                findings.append(_finding(
+                    code="index_pool_period_short",
+                    severity=RISK if latest_short else HINT,
+                    title=f"指数池成分期次不完整：{code}",
+                    detail=(f"{len(short)}/{len(periods)} 个期次的在池成分少于名义 "
+                            f"{nominal}（下限 {nominal * settings['min_ratio']:.0f}）；"
+                            f"最差 {samples[0]}，这些期次之后的 PIT 成分按残缺截面判定。"),
+                    subject=f"{code}({name})", count=len(short),
+                    samples=truncate(samples),
+                ))
+            # 中段/尾部空洞：最新一期的区间已全部闭合，且此后没有新期次
+            last_day = periods[-1]
+            opens = int(scalar(
+                conn,
+                "select count(*) from stock_pool_memberships where pool_id=? "
+                "and effective_to is null", (pid,), 0) or 0)
+            if opens:
+                continue
+            try:
+                last = dt.date.fromisoformat(str(last_day)[:10])
+            except ValueError:
+                last = None
+            days = (today - last).days if last else 0
+            if last is None or days >= settings["gap_days"]:
+                findings.append(_finding(
+                    code="index_pool_period_gap", severity=RISK,
+                    title=f"指数池成分缺期次（上一期已闭合后再无新期）：{code}",
+                    detail=(f"最后一期 {last_day} 的区间已全部闭合（当前 0 条开放"
+                            f"区间），此后 {max(days, 0)} 天没有新期次：该日之后 "
+                            "PIT 取不到成分，回测/实盘会按空池判定。"),
+                    subject=f"{code}({name})", count=1,
+                    samples=(f"最后一期 {last_day}", "开放区间 0 条",
+                             f"距今天数 {max(days, 0)}"),
+                ))
+        return findings
+    finally:
+        conn.close()
+
+
 def run(paths, options) -> List[CheckResult]:
     return [
         _guard("minute_schema", lambda: check_minute_schema(paths)),
@@ -913,4 +1067,6 @@ def run(paths, options) -> List[CheckResult]:
         _guard("deferred_orders", lambda: check_deferred_orders(paths)),
         _guard("selection_warehouse", lambda: check_selection_warehouse(paths)),
         _guard("index_pool_sync", lambda: check_index_pool_sync(paths)),
+        _guard("index_pool_coverage",
+               lambda: check_index_pool_coverage(paths)),
     ]

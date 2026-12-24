@@ -362,3 +362,90 @@ def test_index_pool_fresh_has_no_finding(tmp_path):
                    [("000300", "沪深300", _days_ago(1))])
 
     assert db.check_index_pool_sync(_paths(tmp_path)) == []
+
+
+# ---------------------------------------------------------------------------
+# 指数成分池逐期完整性（2026-12-25）：期次行数 vs 名义成分数 + 中段空洞
+# ---------------------------------------------------------------------------
+
+COVERAGE_SCHEMA = """
+CREATE TABLE stock_pools (
+    id INTEGER PRIMARY KEY, code TEXT NOT NULL UNIQUE, name TEXT NOT NULL,
+    synced_at TEXT, created_at TEXT, source TEXT, index_code TEXT,
+    dynamic_membership INTEGER NOT NULL DEFAULT 0, member_digest TEXT,
+    member_version INTEGER NOT NULL DEFAULT 0, last_change_at TEXT,
+    member_count INTEGER);
+CREATE TABLE stock_pool_memberships (
+    id INTEGER PRIMARY KEY, pool_id INTEGER NOT NULL, stock_code TEXT NOT NULL,
+    effective_from TEXT NOT NULL, effective_to TEXT, source TEXT NOT NULL,
+    note TEXT, quality TEXT, import_batch TEXT);
+"""
+
+
+def _make_coverage_db(path, nominal, rows, code="000300"):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.executescript(COVERAGE_SCHEMA)
+    conn.execute(
+        "insert into stock_pools(id, code, name, source, index_code, "
+        "member_count) values(1, ?, '演示指数', 'tq_index', ?, ?)",
+        (code, code, nominal))
+    conn.executemany(
+        "insert into stock_pool_memberships(pool_id, stock_code, effective_from,"
+        " effective_to, source) values(1, ?, ?, ?, 'index_history')", rows)
+    conn.commit()
+    conn.close()
+
+
+def _day_text(days: int) -> str:
+    return (datetime.date.today() + datetime.timedelta(days=days)).isoformat()
+
+
+def test_index_pool_period_short_flags_truncated_period(tmp_path):
+    """最新一期只剩 25/300 在池 → RISK，并给出「期次/行数/偏离」样例。"""
+    old, last = _day_text(-200), _day_text(-10)
+    rows = [(f"{600000 + i:06d}.SH", old, _day_text(-11)) for i in range(275)]
+    rows += [(f"{610000 + i:06d}.SH", old, None) for i in range(25)]
+    rows += [(f"{620000 + i:06d}.SH", last, None) for i in range(25)]
+    _make_coverage_db(tmp_path / "data" / "dev.db", 300, rows)
+
+    findings = db.check_index_pool_coverage(_paths(tmp_path))
+
+    assert [f.code for f in findings] == ["index_pool_period_short"]
+    assert findings[0].severity == RISK
+    assert findings[0].count == 1
+    assert any(f"{last} 50/300" in s for s in findings[0].samples)
+
+
+def test_index_pool_period_gap_flags_closed_last_period(tmp_path):
+    """最后一期全部闭合、此后无新期次 → 中段/尾部空洞（RISK）。"""
+    old = _day_text(-200)
+    rows = [(f"{600000 + i:06d}.SH", old, _day_text(-120)) for i in range(300)]
+    _make_coverage_db(tmp_path / "data" / "dev.db", 300, rows)
+
+    findings = db.check_index_pool_coverage(_paths(tmp_path))
+
+    assert [f.code for f in findings] == ["index_pool_period_gap"]
+    assert findings[0].severity == RISK
+    assert "已全部闭合" in findings[0].detail
+
+
+def test_index_pool_coverage_complete_data_has_no_finding(tmp_path):
+    """完整截面（每期 300）不误报。"""
+    rows = [(f"{600000 + i:06d}.SH", _day_text(-30), None) for i in range(300)]
+    _make_coverage_db(tmp_path / "data" / "dev.db", 300, rows)
+
+    assert db.check_index_pool_coverage(_paths(tmp_path)) == []
+
+
+def test_index_pool_coverage_respects_disable_switch(tmp_path):
+    """`pool_member_guard.enabled: false` → 整项关闭（配置可关）。"""
+    (tmp_path / "config.yaml").write_text(
+        "pool_member_guard:\n  enabled: false\n", encoding="utf-8")
+    old, last = _day_text(-200), _day_text(-10)
+    rows = [(f"{600000 + i:06d}.SH", old, _day_text(-11)) for i in range(275)]
+    rows += [(f"{610000 + i:06d}.SH", old, None) for i in range(25)]
+    rows += [(f"{620000 + i:06d}.SH", last, None) for i in range(25)]
+    _make_coverage_db(tmp_path / "data" / "dev.db", 300, rows)
+
+    assert db.check_index_pool_coverage(_paths(tmp_path)) == []
