@@ -49,7 +49,9 @@ function saveRecent(id: number) {
 const selected = computed(() => props.options.find(o => o.value === props.modelValue))
 
 function isVersion(o: PoolOption): boolean {
-  return !!o.isVersion || (!!o.code?.startsWith('SEL_') && /_\d{8}$/.test(o.code))
+  // 后端 pool_kind 为准（version=SEL_风格_YYYYMMDD）；老接口无该字段时按 code 兜底
+  if (o.poolKind) return o.poolKind === 'version'
+  return !!o.code?.startsWith('SEL_') && /_\d{8}$/.test(o.code)
 }
 function originOf(o: PoolOption): string {
   // 后端未重启/老接口无 source 字段时的兜底：6 位数字代码为指数池

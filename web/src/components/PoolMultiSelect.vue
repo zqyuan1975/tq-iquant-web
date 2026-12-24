@@ -34,7 +34,9 @@ const selectedIds = computed<number[]>(() =>
   (props.modelValue || []).filter(v => typeof v === 'number' && v > 0 && !removedIds.value.has(v)))
 
 function isVersion(o: PoolOption): boolean {
-  return !!o.isVersion || (!!o.code?.startsWith('SEL_') && /_\d{8}$/.test(o.code))
+  // 后端 pool_kind 为准（version=SEL_风格_YYYYMMDD）；老接口无该字段时按 code 兜底
+  if (o.poolKind) return o.poolKind === 'version'
+  return !!o.code?.startsWith('SEL_') && /_\d{8}$/.test(o.code)
 }
 function originOf(o: PoolOption): string {
   if (o.origin) return o.origin

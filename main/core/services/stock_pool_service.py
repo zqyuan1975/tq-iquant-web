@@ -30,6 +30,19 @@ INTERNAL_PREFIX = "SEL_"
 _VERSION_SUFFIX = re.compile(r"_\d{8}$")
 
 
+def pool_kind(code: str) -> str:
+    """条件选股池类型（供前端分组，与内部判定 selection_pool_service._kind 同口径）：
+    version=SEL_风格_YYYYMMDD / series=SEL_风格 / other=其它池。
+
+    前端原来靠 code 前缀正则猜「历史版本池」，这里直接给出后端判定，避免两边
+    口径漂移（如以后版本池命名变化）。
+    """
+    c = str(code or "")
+    if not c.startswith(INTERNAL_PREFIX):
+        return "other"
+    return "version" if _VERSION_SUFFIX.search(c) else "series"
+
+
 def _internal_versions(pools) -> dict[str, dict]:
     """内部池 code → {latest: 最近一期 YYYYMMDD, count: 版本池总期数}。"""
     out: dict[str, dict] = {}
@@ -87,6 +100,8 @@ def serialize_pool(db: Session, p: StockPool) -> dict:
         # 来源分组（pool-select 选择器用；老前端忽略新字段即可）
         "source": source,
         "origin": origin,
+        # 条件选股池类型 version/series/other（前端「历史版本」折叠分组按此判定）
+        "pool_kind": pool_kind(p.code),
         "index_code": getattr(p, "index_code", None),
         # 成分变更检测（pool_change_v1）：供前端展示池版本/最近变更
         "member_version": int(getattr(p, "member_version", 0) or 0),

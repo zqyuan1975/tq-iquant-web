@@ -86,6 +86,20 @@ describe('PoolSelect.vue — 可搜索分组股票池选择器', () => {
     expect(w.text()).not.toContain('通达信用户板块')
   })
 
+  it('池类型以后端 pool_kind 为准，不再只看 SEL_ 前缀', async () => {
+    // 后端判为 version 但 code 不经前缀正则命中：仍归「历史版本」并默认折叠
+    const w = mountSelect([{ value: 5, label: '成长历史期', code: 'GROWTH_V2', poolKind: 'version', origin: 'internal' }])
+    await w.find('.pool-select-trigger').trigger('click')
+    expect(w.text()).toContain('条件选股 · 历史版本')
+    expect(w.find('[data-test="pool-option"][data-value="5"]').exists()).toBe(false)
+
+    // 反过来：SEL_风格_日期 但后端判为 series → 落在序列池，不再折叠
+    const w2 = mountSelect([{ value: 6, label: '序列池', code: 'SEL_GROWTH_20261113', poolKind: 'series', origin: 'internal' }])
+    await w2.find('.pool-select-trigger').trigger('click')
+    expect(w2.text()).toContain('条件选股 · 序列池')
+    expect(w2.find('[data-test="pool-option"][data-value="6"]').exists()).toBe(true)
+  })
+
   it('弹层宽度不受窄字段列限制，名称完整展示', async () => {
     const w = mountSelect()
     await w.find('.pool-select-trigger').trigger('click')

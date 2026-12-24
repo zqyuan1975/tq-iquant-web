@@ -1122,7 +1122,8 @@ function fieldVisible(
   return form[fld.showIf.key] === fld.showIf.equals
 }
 
-// 股票池选择器行数据：来源/版本标记由后端字段给出，老接口无字段时按 code 兜底
+// 股票池选择器行数据：来源/版本标记由后端字段给出（origin / pool_kind），
+// 老接口缺字段时再按 code 兜底，避免选择器整块归错组。
 function poolOptions(): PoolSelectOption[] {
   return stockPools.value.map(p => ({
     value: p.id,
@@ -1133,7 +1134,7 @@ function poolOptions(): PoolSelectOption[] {
     origin: p.origin || (p.source === 'tq_index' ? 'index'
       : p.code.startsWith('SEL_') ? 'internal'
         : /^\d{6}$/.test(p.code) ? 'index' : 'tdx'),
-    isVersion: p.code.startsWith('SEL_') && /_\d{8}$/.test(p.code),
+    poolKind: p.pool_kind,
   }))
 }
 

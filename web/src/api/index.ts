@@ -51,6 +51,8 @@ export interface StockPoolItem {
   // 来源分组（pool-select 用）：index=指数池 / internal=SEL_ 条件选股池 / tdx=通达信用户板块
   source?: string | null
   origin?: 'index' | 'internal' | 'tdx'
+  // 条件选股池类型：version=SEL_风格_YYYYMMDD / series=SEL_风格 / other=其它池
+  pool_kind?: 'version' | 'series' | 'other'
   index_code?: string | null
   member_version?: number
   member_digest?: string | null
@@ -65,7 +67,7 @@ export interface PoolSelectOption {
   stockCount?: number
   memberVersion?: number
   origin?: string
-  isVersion?: boolean
+  poolKind?: 'version' | 'series' | 'other'
 }
 
 // 通达信用户板块 + 本地残留合并（GET /stock-pools/tdx）

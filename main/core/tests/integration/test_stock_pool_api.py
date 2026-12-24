@@ -323,11 +323,12 @@ def test_list_local_pools(client):
 
 
 def test_list_local_pools_origin_grouping(client):
-    """本地列表带 source/origin/index_code，供前端按来源分组（指数/内部/通达信）。"""
+    """本地列表带 source/origin/pool_kind/index_code，供前端按来源分组（指数/内部/通达信）。"""
     c, Session = client
     db = Session()
     db.add(StockPool(code="TQCS", name="tq自选"))
     db.add(StockPool(code="SEL_GROWTH", name="成长选股序列"))
+    db.add(StockPool(code="SEL_GROWTH_20261113", name="成长选股 2026-11-13"))
     db.add(StockPool(code="000300", name="沪深300成分股",
                      source="tq_index", index_code="000300"))
     db.commit()
@@ -340,6 +341,11 @@ def test_list_local_pools_origin_grouping(client):
     assert by_code["000300"]["origin"] == "index"
     assert by_code["000300"]["source"] == "tq_index"
     assert by_code["000300"]["index_code"] == "000300"
+    # pool_kind：前端「历史版本」折叠分组按后端判定，不再自己正则猜 code
+    assert by_code["TQCS"]["pool_kind"] == "other"
+    assert by_code["000300"]["pool_kind"] == "other"
+    assert by_code["SEL_GROWTH"]["pool_kind"] == "series"
+    assert by_code["SEL_GROWTH_20261113"]["pool_kind"] == "version"
 
 
 def test_list_local_pools_empty(client):
