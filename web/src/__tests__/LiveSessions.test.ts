@@ -3583,6 +3583,61 @@ describe('LiveSessions — 会话级退出模式（与回测四模式同口径�
     w.unmount()
   })
 
+  it('新建选 signal → 保存前二次确认（取消不提交，确认才提交）', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([stoppedSession])
+    ;(getPortfolios as any).mockResolvedValue(mockPortfolios)
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    await w.findAll('button').find((b) => b.text().includes('新建实盘'))!.trigger('click')
+    await flushPromises()
+    await w.find('select[data-field="exit_mode"]').setValue('signal')
+    await w.find('input[data-field="time_stop_bars"]').setValue('20')
+    await w.findAll('input[data-portfolio-check]')[0].setValue(true)
+    await w.findAll('button').find((b) => b.text().includes('确认'))!.trigger('click')
+    await flushPromises()
+
+    // 取消 → 不提交，且提示文案明确「价格风控全关，只剩最长持有到期」
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    expect(String(confirmSpy.mock.calls[0][0])).toContain('只剩')
+    expect(createLiveSession).not.toHaveBeenCalled()
+
+    confirmSpy.mockReturnValue(true)
+    await w.findAll('button').find((b) => b.text().includes('确认'))!.trigger('click')
+    await flushPromises()
+    expect(createLiveSession).toHaveBeenCalledWith(expect.objectContaining({
+      exit_mode: 'signal', time_stop_bars: 20,
+    }))
+    confirmSpy.mockRestore()
+    w.unmount()
+  })
+
+  it('signal 模式列表红标「仅时间止损」，启动前二次确认', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([{
+      ...stoppedSession,
+      exit_mode: 'signal', time_stop_bars: 20,
+      exit_mode_effective: 'signal', time_stop_bars_effective: 20,
+      exit_mode_source: 'session',
+    }])
+    ;(getPortfolios as any).mockResolvedValue(mockPortfolios)
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    const badge = w.find('[data-test="session-exit-mode-badge"]')
+    expect(badge.text()).toContain('signal')
+    expect(badge.text()).toContain('仅时间止损')
+    expect(badge.classes()).toContain('badge-red')
+
+    await w.findAll('button').find((b) => b.text().includes('启动'))!.trigger('click')
+    await flushPromises()
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    expect(startLiveSession).not.toHaveBeenCalled()
+    confirmSpy.mockRestore()
+    w.unmount()
+  })
+
   it('存量会话缺 time_stop_bars → 列表标记「配置不完整」，不自动回填', async () => {
     ;(getLiveSessions as any).mockResolvedValue([{
       ...stoppedSession,

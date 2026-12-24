@@ -3314,12 +3314,15 @@ export interface DailyRiskJudgementItem {
   /** preliminary（15:05 预判触发）/ final（16:00 终审触发）/ not_triggered（未触发） */
   state: 'preliminary' | 'final' | 'not_triggered'
   triggered: boolean
-  condition: '' | 'stop_loss' | 'take_profit' | 'trailing_stop'
+  condition: '' | 'stop_loss' | 'take_profit' | 'trailing_stop' | 'time_stop'
   condition_cn: string
   close_price: number | null
   avg_cost: number | null
   highest_price: number | null
+  /** 阈值：价格类条件为比率，time_stop 为最长持有交易日。 */
   threshold: number | null
+  /** 已持有交易日（仅 time_stop 有值，取自 gate=time_stop 决策事件）。 */
+  held_days: number | null
   trigger_pct: number | null
   /** filled/partial/submitted/deferred（顺延）/canceled（被撤）/rejected（被拒）/
    *  scope_skip（未授权代卖·仅记录）/no_order/not_triggered/preliminary */
@@ -3345,7 +3348,8 @@ export interface DailyRiskJudgementData {
   items: DailyRiskJudgementItem[]
   warnings: Array<Pick<DailyRiskJudgementItem,
     'trade_date' | 'stock_code' | 'condition' | 'condition_cn' | 'close_price'
-    | 'avg_cost' | 'highest_price' | 'threshold' | 'trigger_pct'> & { reason: string | null }>
+    | 'avg_cost' | 'highest_price' | 'threshold' | 'held_days' | 'trigger_pct'>
+    & { reason: string | null }>
   summary: { triggered: number; unauthorized: number; ordered: number }
 }
 

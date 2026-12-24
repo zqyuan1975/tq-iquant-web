@@ -167,6 +167,18 @@ function normalizedTimeStopBars(raw: number | string | null | undefined): number
  *  留空不允许提交，后端也不会回填。 */
 const EXAMPLE_TIME_STOP_BARS = 20
 
+/** signal 模式二次确认文案（保存 / 启动各给一次）。
+ *  signal 关掉全部价格风控，只剩最长持有到期——最容易「以为还在止损」选错，
+ *  故保存与启动前各明确提示一次；只做提示，不改后端校验。 */
+const SIGNAL_MODE_NOTICE = 'signal 退出模式下，个股「固定止损 / 固定止盈 / 移动止损」全部关闭，'
+  + '只剩「最长持有到期」一个退出条件（持有满 time_stop_bars 个交易日强制全平）。'
+  + '仓位/名额/组合熔断不受影响。'
+
+/** 保存时是否需要 signal 二次确认：本次选 signal 且会话原先不是 signal。 */
+function needSignalConfirm(mode?: string | null, prevEffective?: string | null): boolean {
+  return mode === 'signal' && prevEffective !== 'signal'
+}
+
 /** live_capital 归一化：空串/未填 → null（以真实总资产为基准），否则转数值透传。 */
 function normalizedLiveCapital(): number | null {
   const v = form.value.live_capital
@@ -917,6 +929,30 @@ function fmtRiskPct(v: number | null | undefined) {
   if (v === null || v === undefined || Number.isNaN(Number(v))) return '—'
   const n = Number(v)
   return `${(Math.abs(n) < 1 && n !== 0 ? n * 100 : n).toFixed(2)}%`
+}
+
+/** 时间止损（exit_mode=signal/hybrid）：阈值/幅度都是「交易日」，不是价格比率。 */
+function isTimeStopCondition(condition?: string | null): boolean {
+  return condition === 'time_stop'
+}
+
+/** 判定表「阈值」列：time_stop 显示 N 交易日，其余仍是百分比。 */
+function fmtRiskThreshold(it: { condition?: string | null; threshold: number | null }): string {
+  if (it.threshold === null || it.threshold === undefined) return '—'
+  if (isTimeStopCondition(it.condition)) return `${Math.round(Number(it.threshold))} 交易日`
+  return fmtRiskPct(it.threshold)
+}
+
+/** 判定表/预警「幅度」列：time_stop 显示已持有交易日，其余仍是百分比。 */
+function fmtRiskTrigger(it: {
+  condition?: string | null; held_days?: number | null; trigger_pct: number | null
+}): string {
+  if (isTimeStopCondition(it.condition)) {
+    return it.held_days === null || it.held_days === undefined
+      ? '—'
+      : `已持有 ${it.held_days} 交易日`
+  }
+  return fmtRiskPct(it.trigger_pct)
 }
 
 async function reloadDecisions() {
@@ -1904,6 +1940,8 @@ async function create() {
     createError.value = 'signal / hybrid 退出模式必须填写最长持有交易日（正整数）'
     return
   }
+  // signal 二次确认（2026-12-24）：明确「价格风控全关，只剩最长持有到期」
+  if (needSignalConfirm(form.value.exit_mode) && !window.confirm(SIGNAL_MODE_NOTICE)) return
   const biasRaw = form.value.pre_open_auction_price_bias_pct
   const bias = (biasRaw === null || biasRaw === undefined || biasRaw === '')
     ? null : Number(biasRaw)
@@ -1934,6 +1972,9 @@ async function create() {
 function startSession(id: number, ack = false) {
   if (!ack) {
     const target = sessions.value.find((s) => s.id === id)
+    // signal 模式启动前再来一次明确确认（价格风控全关，只剩最长持有到期）
+    if (target && (target.exit_mode_effective || 'live') === 'signal'
+      && !window.confirm(`启动会话「${target.name}」前请确认：\n\n${SIGNAL_MODE_NOTICE}`)) return
     const opponents = target ? keyboardConflictOpponents(sessions.value, resolvedSessionEngine(target)) : []
     if (opponents.length > 0) {
       keyboardRisk.value = { session: target as LiveSessionItem, opponents }
@@ -2672,6 +2713,9 @@ async function submitEdit() {
     editError.value = 'signal / hybrid 退出模式必须填写最长持有交易日（正整数）'
     return
   }
+  // signal 二次确认（2026-12-24）：从其它模式切到 signal 时明确提示一次
+  if (needSignalConfirm(editForm.value.exit_mode, editModal.value.exit_mode_effective)
+    && !window.confirm(SIGNAL_MODE_NOTICE)) return
   editSaving.value = true
   editResult.value = null
   try {
@@ -3099,8 +3143,11 @@ onUnmounted(() => {
               <span class="badge badge-gray" :title="isAlert(s) ? '预警模式：固定走通达信 TQ 行情计算信号，不下单' : '全自动：按交易引擎下单'">{{ engineLabel(s.engine) }}</span>
               <span class="meta-mode" :title="`模式：${s.mode === 'simulation' ? '仿真' : '实盘'}`">{{ s.mode === 'simulation' ? '仿真' : '实盘' }}</span>
               <span v-if="(s.exit_mode_effective || 'live') !== 'live'"
-                class="badge badge-orange" :title="exitModeBadgeTitle(s)"
-                data-test="session-exit-mode-badge">退出：{{ s.exit_mode_effective }}<template v-if="s.time_stop_bars_effective">/{{ s.time_stop_bars_effective }}日</template></span>
+                class="badge" :class="s.exit_mode_effective === 'signal' ? 'badge-red' : 'badge-orange'"
+                :title="exitModeBadgeTitle(s)"
+                data-test="session-exit-mode-badge">退出：{{ s.exit_mode_effective }}<template v-if="s.time_stop_bars_effective">/{{ s.time_stop_bars_effective }}日</template><template
+                  v-if="s.exit_mode_effective === 'signal'"
+                >·仅时间止损</template></span>
               <!-- 存量会话配置不完整（2026-12-24）：signal/hybrid 缺最长持有交易日 →
                    后端拒绝启动。打标提示，由人工在编辑弹窗补齐（不自动回填）。 -->
               <span v-if="s.exit_mode_incomplete"
@@ -3842,14 +3889,14 @@ onUnmounted(() => {
           style="margin-top:8px;border-left:3px solid var(--warn);padding:4px 10px"
         >
           <div style="font-size:12px;font-weight:700;color:var(--warn)">
-            未授权代卖·仅记录（{{ riskWarnings.length }}）：止损/止盈/移动止损已触发，但 live_sell_scope=platform_only 且平台仓=0，不下单
+            未授权代卖·仅记录（{{ riskWarnings.length }}）：止损/止盈/移动止损/时间止损已触发，但 live_sell_scope=platform_only 且平台仓=0，不下单
           </div>
           <ul style="margin:4px 0 0;padding-left:18px;font-size:12px">
             <li v-for="w in riskWarnings" :key="w.trade_date + w.stock_code">
               <b>{{ w.trade_date }}</b> · <b>{{ w.stock_code }}</b> · {{ w.condition_cn || w.condition }}
-              （幅度 {{ fmtRiskPct(w.trigger_pct) }} / 阈值 {{ fmtRiskPct(w.threshold) }}，收盘 {{ w.close_price ?? '—' }}<template
+              （{{ fmtRiskTrigger(w) }} / 阈值 {{ fmtRiskThreshold(w) }}，收盘 {{ w.close_price ?? '—' }}<template
                 v-if="w.condition === 'trailing_stop'"
-              >／峰值 {{ w.highest_price ?? '—' }}</template><template v-else>／成本 {{ w.avg_cost ?? '—' }}</template>）
+              >／峰值 {{ w.highest_price ?? '—' }}</template><template v-else-if="w.condition === 'time_stop'">／首次建仓日起算</template><template v-else>／成本 {{ w.avg_cost ?? '—' }}</template>）
               <span v-if="w.reason" style="color:var(--ink-soft)" :title="w.reason">· {{ w.reason }}</span>
             </li>
           </ul>
@@ -3882,11 +3929,11 @@ onUnmounted(() => {
                 <span v-if="it.triggered && it.condition" class="badge badge-orange">{{ it.condition_cn }}</span>
                 <span v-else style="color:var(--ink-soft);font-size:12px">—</span>
               </td>
-              <td>{{ fmtRiskPct(it.threshold) }}</td>
+              <td>{{ fmtRiskThreshold(it) }}</td>
               <td>{{ it.close_price ?? '—' }}</td>
               <td>{{ it.avg_cost ?? '—' }}</td>
               <td>{{ it.highest_price ?? '—' }}</td>
-              <td>{{ fmtRiskPct(it.trigger_pct) }}</td>
+              <td>{{ fmtRiskTrigger(it) }}</td>
               <td>
                 <span
                   v-if="it.execution === 'scope_skip'" class="badge badge-orange"

@@ -9477,6 +9477,9 @@ _RISK_CONDITION_CN = {
     "stop_loss": "固定止损",
     "take_profit": "固定止盈",
     "trailing_stop": "移动止损",
+    # 时间止损（exit_mode=signal/hybrid）：阈值口径是「最长持有交易日」而非价格
+    # 比率，页面据此换文案（已持有 N 交易日 / 阈值 M）。
+    "time_stop": "最长持有到期",
 }
 
 #: 委托状态 → 判定行的「执行结果」口径（成交/被撤/顺延/被拒各自可辨）。
@@ -9494,8 +9497,14 @@ _ORDER_EXECUTION = {
 
 def _risk_trigger_pct(condition: str, close: Optional[float],
                       avg_cost: Optional[float],
-                      highest: Optional[float]) -> Optional[float]:
-    """按触发条件给出「离阈值还差多少」的百分比（正数=已越阈）。"""
+                      highest: Optional[float],
+                      held_days: Optional[int] = None,
+                      threshold: Optional[float] = None) -> Optional[float]:
+    """按触发条件给出「离阈值还差多少」的百分比（正数=已越阈）。
+
+    时间止损（time_stop）的阈值是交易日而非价格比率：幅度按「已持有天数 /
+    阈值天数」折算成百分比，供同一列展示（100% = 刚好到期）。
+    """
     try:
         if condition == "stop_loss" and avg_cost:
             return (float(avg_cost) - float(close)) / float(avg_cost) * 100.0
@@ -9503,6 +9512,10 @@ def _risk_trigger_pct(condition: str, close: Optional[float],
             return (float(close) - float(avg_cost)) / float(avg_cost) * 100.0
         if condition == "trailing_stop" and highest:
             return (float(highest) - float(close)) / float(highest) * 100.0
+        if condition == "time_stop" and threshold:
+            if held_days is None:
+                return None
+            return float(held_days) / float(threshold) * 100.0
     except (TypeError, ValueError, ZeroDivisionError):
         return None
     return None
@@ -9590,6 +9603,30 @@ def daily_risk_judgements(db: Session, session_id: int,
 
     items = []
     summary = {"triggered": 0, "unauthorized": 0, "ordered": 0}
+    # 时间止损的「已持有交易日」只落在决策事件（gate=time_stop，actual_value=held）
+    # 上：裁定行只存阈值（交易日）。这里回填一份 (日期, 策略, 代码) → 持有天数，
+    # 仅供展示「已持有 N 交易日 / 阈值 M」，不参与任何判定。
+    held_by_key: dict = {}
+    if any((r.condition or "") == "time_stop" for r in rows):
+        time_stop_events = (
+            db.query(LiveDecisionEvent)
+            .filter(
+                LiveDecisionEvent.live_session_id == session_id,
+                LiveDecisionEvent.gate == "time_stop",
+                LiveDecisionEvent.stock_code.in_(codes),
+                LiveDecisionEvent.bar_time >= lo,
+                LiveDecisionEvent.bar_time < hi,
+            )
+            .order_by(LiveDecisionEvent.id)
+            .all()
+        )
+        for ev in time_stop_events:
+            if ev.actual_value is None or ev.bar_time is None:
+                continue
+            ev_key = (ev.bar_time.date(), ev.strategy_id, ev.stock_code)
+            held = int(ev.actual_value)
+            if held > (held_by_key.get(ev_key) or 0):
+                held_by_key[ev_key] = held
     for r in rows:
         close = float(r.close_price) if r.close_price is not None else None
         avg = float(r.avg_cost) if r.avg_cost is not None else None
@@ -9623,6 +9660,7 @@ def daily_risk_judgements(db: Session, session_id: int,
                              "canceled", "rejected"):
                 summary["ordered"] += 1
         note = order_status_note(order) if order is not None else None
+        held_days = held_by_key.get((r.trade_date, r.strategy_id, r.stock_code))
         items.append({
             "id": r.id,
             "trade_date": r.trade_date.isoformat(),
@@ -9637,7 +9675,10 @@ def daily_risk_judgements(db: Session, session_id: int,
             "avg_cost": avg,
             "highest_price": highest,
             "threshold": threshold,
-            "trigger_pct": _risk_trigger_pct(r.condition or "", close, avg, highest),
+            "held_days": held_days,
+            "trigger_pct": _risk_trigger_pct(
+                r.condition or "", close, avg, highest,
+                held_days=held_days, threshold=threshold),
             "execution": execution,
             "unauthorized": unauthorized,
             "skip_reason": (skip.message if skip is not None else None),
@@ -9672,6 +9713,7 @@ def daily_risk_judgements(db: Session, session_id: int,
             "avg_cost": it["avg_cost"],
             "highest_price": it["highest_price"],
             "threshold": it["threshold"],
+            "held_days": it["held_days"],
             "trigger_pct": it["trigger_pct"],
             "reason": it["skip_reason"],
         })

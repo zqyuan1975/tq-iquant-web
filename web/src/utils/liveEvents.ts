@@ -68,6 +68,8 @@ export const GATE_LABEL: Record<string, string> = {
   stop_loss: '止损',
   take_profit: '止盈',
   trailing_stop: '移动止损',
+  // 时间止损（exit_mode=signal/hybrid）：持有满 time_stop_bars 个交易日强制平仓
+  time_stop: '最长持有到期',
   // 组合熔断
   max_drawdown: '最大回撤熔断',
   daily_loss: '日内亏损暂停',

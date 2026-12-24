@@ -828,6 +828,9 @@ export const PARAM_FIELD_LABEL: Record<string, string> = {
   cash_enhance_position_ratio_threshold: '仓位占比阈值',
   equity_cap: '容量上限',
   risk_cooldown_days: '风控冷静期',
+  // 退出模式（会话/组合）：exit_mode 四模式 + signal/hybrid 的最长持有交易日
+  exit_mode: '退出模式',
+  time_stop_bars: '最长持有（交易日）',
 }
 
 const PARAM_RATIO_FIELDS = new Set([

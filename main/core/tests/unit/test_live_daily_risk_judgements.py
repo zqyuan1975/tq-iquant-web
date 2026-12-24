@@ -218,6 +218,34 @@ def test_judgements_order_status_maps_to_execution(db_session):
     assert "T+1" in (_item(data, "600001.SH")["order"]["status_note"] or "")
 
 
+def test_time_stop_judgement_shows_cn_and_held_days(db_session):
+    """时间止损归因：中文名「最长持有到期」+ 已持有天数（阈值为交易日）。
+
+    held 只存在于 gate=time_stop 决策事件的 actual_value；幅度按
+    已持有天数 / 阈值天数折算成百分比，与价格类条件的百分比列同列展示。
+    """
+    db = db_session
+    _seed_session(db)
+    day = date(2026, 12, 1)
+    _judgement(db, code="600100.SH", condition="time_stop",
+               close=Decimal("10.000"), avg=Decimal("10.000"),
+               highest=Decimal("10.000"), threshold=Decimal("20"))
+    db.add(LiveDecisionEvent(
+        live_session_id=1, gate="time_stop", layer="strategy_risk",
+        action="trigger", strategy_id=3, stock_code="600100.SH",
+        bar_time=datetime.combine(day, datetime.min.time()),
+        param_name="time_stop_bars", param_value=20.0, actual_value=21.0,
+        message="时间止损：持有 21 个交易日 ≥ 20"))
+    db.commit()
+
+    data = svc.daily_risk_judgements(db, 1, start=day, end=day)
+    it = _item(data, "600100.SH")
+    assert it["condition_cn"] == "最长持有到期"
+    assert it["held_days"] == 21
+    assert it["threshold"] == 20.0
+    assert it["trigger_pct"] == pytest.approx(105.0, abs=0.01)
+
+
 def test_judgements_date_range_and_missing_session(db_session):
     db = db_session
     _seed_session(db)
