@@ -17,6 +17,12 @@ max_concurrent_backtest: 1
 # 诊断入口开关（默认关）：开启后才注册 /debug-path（回显 argv0/安装目录/
 # 前端 dist 路径），仅供装机排障；正式部署保持 false。
 debug: false
+# 本机访问防护（2026-12-24，默认开）：Host 只允许 127.0.0.1/localhost，写方法
+# （POST/PUT/PATCH/DELETE）带非本机 Origin 直接 403。不加账号/token，只为挡住
+# DNS 重绑定与跨站写请求。false = 与接入前逐字一致（仅局域网/容器反代访问才需要
+# 关；关掉后任意页面都能发起写请求）。
+server:
+  local_only_guard: true
 # 通达信 TQ 全局锁获取超时（秒），默认 30；<=0 退回旧行为（无限等待）。
 # 通达信卡住时拿不到锁的调用方会超时跳过本轮，避免整条实盘主循环被拖死。
 tq_lock_timeout_seconds: 30
@@ -169,6 +175,17 @@ live:
   market_data_stall_seconds: 180
   # 信号判定维度：period_close（默认，周期末根确认）/ dynamic（仅 1w/1mon，只预警不下单）
   period_signal_mode: period_close
+  # 提前信号残量次日续做（默认关）。false = 与回测对齐的现有语义：14:50 提前轮
+  # 未成交部分被 3 分钟超时撤单 / 15:05 收盘清扫撤成 canceled 后**当日作废**，不跨日
+  # 补报；true = 只对提前轮提交的委托，把剩余量回 deferred（行留足迹），次日 09:15
+  # 集合竞价放行一次（最多一次，不无限续做）。分钟级/常规日线委托的撤单语义不变。
+  advance_close_residual_requeue: false
+  # 提前轮「量类公式」回退（默认关）。提前轮的 1d bar 只把 close 换成 14:50 价，
+  # volume/amount/high/low 仍是当日累计到 14:51 的残缺值。false = 与改前逐字段一致
+  # （仍用残缺量出信号，不落新事件）；true = 引用 VOL/AMOUNT/HHV/LLV 等量价列的
+  # 策略**本提前轮不出单**，落一条 advance_close_volume_untrusted 事件说明口径不可
+  # 信，信号回退到 15:05 收盘落定轮次按完整日线判定（次日开盘执行）。
+  advance_close_volume_formula_fallback: false
   # 决策事件自动归档天数（高危门类不自动归档）；<=0 关闭。
   decision_archive_days: 7
   bridge_read_timeout_seconds: 15
@@ -413,6 +430,22 @@ corporate_action_sync:
   on_startup: false
   startup_delay_minutes: 5
   startup_throttle_ms: 200
+
+# 指数池成分截面守卫（2026-12-25，默认开）：TQ/快照增量链是「当前成分截面 + 库内
+# 开放区间 diff」，源端少给几只（如 166 只的池只返回 25 只）会被当成一次大规模调出
+# 写进库，PIT 回测/实盘按错误区间切成分且**不报错**。守卫判据（任一成立即拒绝）：
+#   本次截面积数 < 名义成分数 × min_ratio           → 拒绝
+#   本次截面积数比现有开放区间行数下降 > max_drop_ratio → 拒绝
+# 拒绝 = 不写库（快照/当前成分/成员区间全留旧值）+ WARNING + 一条 index_guard 待确认
+# 告警；其它池照常落地。名义成分数取 stock_pools.member_count（空则回退源码元数据），
+# 两者都给不出的池不做判定。enabled=false = 回到改动前「只判空不判数量」的旧行为。
+# csv_min_ratio / csv_max_ratio 是历史成分 CSV 导入的**逐期**行数上下限（越界整期拒绝）。
+pool_member_guard:
+  enabled: true
+  min_ratio: 0.95
+  max_drop_ratio: 0.05
+  csv_min_ratio: 0.95
+  csv_max_ratio: 1.05
 
 # 股票池成分变更定时探测（与源码运行值一致，2026-12 起默认开启）：交易日 daily_at
 # 只读探已同步通达信池的源头差异，写 pending 告警等用户确认；指数池客观调样

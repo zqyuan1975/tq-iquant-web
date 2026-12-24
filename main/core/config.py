@@ -838,6 +838,22 @@ def _defaults() -> dict:
             "loan_model_enabled": False,
             "cash_outlet_enabled": False,
         },
+        # 指数池成分截面守卫（core/services/pool_member_guard.py，2026-12-25）：
+        # 源端截面被截断时拒绝写库（保留旧成分），避免 PIT 回测/实盘按错误区间切
+        # 成分且不报错。此前默认值只存在于 DEFAULT_GUARD_CONFIG（模板/此处均无键，
+        # 用户看不到也改不了），这里按代码现值等价迁入：缺键与显式写同值行为逐字
+        # 一致（guard_settings 的兜底常量仍是同一组数）。
+        #   enabled        ：总开关，false = 回到改动前「只判空不判数量」的旧行为；
+        #   min_ratio      ：本次截面积数 < 名义成分数 × 该比例 → 拒绝（保守）；
+        #   max_drop_ratio ：本次截面积数比该池现有开放区间行数下降超过该比例 → 拒绝；
+        #   csv_min/max_ratio：历史成分 CSV 导入的逐期行数上下限（越界整期拒绝）。
+        "pool_member_guard": {
+            "enabled": True,
+            "min_ratio": 0.95,
+            "max_drop_ratio": 0.05,
+            "csv_min_ratio": 0.95,
+            "csv_max_ratio": 1.05,
+        },
         # 缠论 v1.2 独立线（纯增量；纪律数值不在此处，唯一出口是
         # vendor/chan_v12/strategy/discipline_config.py::FROZEN_V12）
         "chan": {
