@@ -44,6 +44,7 @@ from .cash_allocator import (
     REASON_INSUFFICIENT_CASH,
     allocate_batch_buys,
     compute_capital_pool_weights,
+    normalize_capital_pool_mode,
 )
 from .equal_weight import (
     REASON_BELOW_LOT,
@@ -1164,10 +1165,9 @@ class LiveEngine:
         self._capital_baseline_notified_date: Optional[date] = None
         # A1 资金池：默认 off（不改既有分账语义）。首 bar 分配一次；开启再平衡后
         # 每个交易日首 bar 按当前总现金重新分配（只挪虚拟现金，不强制卖出）。
-        self.capital_pool_mode = (
-            capital_pool_mode
-            if capital_pool_mode in ("equal", "risk_budget", "priority")
-            else "off")
+        # 合法集合与 API/会话编辑同源（cash_allocator.CAPITAL_POOL_MODES，含 off）；
+        # 未知值回退 off 并留 warning，避免新模式被静默降级。
+        self.capital_pool_mode = normalize_capital_pool_mode(capital_pool_mode)
         self._capital_pool_rebalance = bool(capital_pool_rebalance_enabled)
         self._capital_pool_day: Optional[date] = None
         # F3 影子：None=关闭（默认路径不取任何新数据、不写库）。

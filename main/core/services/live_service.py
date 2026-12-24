@@ -61,6 +61,7 @@ from core.models import (
     BacktestTrade, BacktestRunGroup, CapitalPairingPlan, CapitalPairing,
 )
 from core.engine.portfolio_builder import assemble_portfolio
+from core.engine.cash_allocator import CAPITAL_POOL_MODES
 from core.engine.risk_manager import EXIT_MODES, is_time_stop_mode
 try:
     from core.engine.http_bridge_dispatcher import HttpBridgeDispatcher
@@ -3908,9 +3909,10 @@ def create_session(db: Session, data: dict, mode: str) -> dict:
     binding_ok, binding_error = validate_session_binding(db, binding)
     if not binding_ok:
         raise ValueError(binding_error[1])
-    # A1 资金池模式（默认 off；非法值静默回退 off，API 层已做 400 校验）
+    # A1 资金池模式（默认 off；非法值回退 off，API 层已做 400 校验；
+    # 合法集合与引擎装配/会话编辑同源：cash_allocator.CAPITAL_POOL_MODES）
     pool_mode = str(data.get("capital_pool_mode") or "off").strip()
-    if pool_mode not in ("off", "equal", "risk_budget", "priority"):
+    if pool_mode not in CAPITAL_POOL_MODES:
         pool_mode = "off"
     pool_rebalance = bool(data.get("capital_pool_rebalance_enabled"))
     session = LiveSession(
@@ -4342,7 +4344,7 @@ def _normalize_session_patch(db: Session, data: dict,
         patch.update(pre_open_patch)
     if "capital_pool_mode" in data:
         mode = str(data.get("capital_pool_mode") or "off").strip()
-        if mode not in ("off", "equal", "risk_budget", "priority"):
+        if mode not in CAPITAL_POOL_MODES:
             return None, (400, "capital_pool_mode 非法，仅支持 off/equal/risk_budget/priority")
         patch["capital_pool_mode"] = mode
     if "capital_pool_rebalance_enabled" in data:

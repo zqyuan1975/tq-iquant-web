@@ -126,13 +126,13 @@ def _portfolio(single_open_ratio=Decimal("1")):
     return port, ctx
 
 
-def _engine(factory, port, mode="manual", disp=None):
+def _engine(factory, port, mode="manual", disp=None, **kwargs):
     disp = disp or _FakeDispatcher()
     poller = BarPoller(disp, [STOCK], period="1m", count=10)
     engine = LiveEngine(
         session_id=1, portfolios=[port], dispatcher=disp,
         bar_poller=poller, db_session_factory=factory,
-        execution_mode=mode,
+        execution_mode=mode, **kwargs,
     )
     engine.ctx.clock = lambda: CLOCK
     return engine, disp
@@ -641,3 +641,16 @@ def test_approval_cfg_preserves_zero_manual_interval(monkeypatch):
     # approval_ttl_seconds 的 0 非法：回退 900（审批单不能 0 秒过期）
     assert probe({"approval_ttl_seconds": 0})["ttl_seconds"] == 900.0
 
+
+
+def test_capital_pool_mode_four_values_kept_and_unknown_falls_back(caplog):
+    """资金池模式校验集合含 off：四个合法值原样保留，未知值回退 off 且留 warning。"""
+    factory, _ = _db_factory()
+    port, _ctx = _portfolio()
+    for mode in ("off", "equal", "risk_budget", "priority"):
+        engine, _disp = _engine(factory, port, capital_pool_mode=mode)
+        assert engine.capital_pool_mode == mode, mode
+    with caplog.at_level("WARNING"):
+        engine, _disp = _engine(factory, port, capital_pool_mode="rebalance_v2")
+    assert engine.capital_pool_mode == "off"
+    assert any("capital_pool_mode" in r.message for r in caplog.records)

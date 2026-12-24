@@ -19,6 +19,7 @@ from core.models import LiveSession, PortfolioStrategy
 from core.config import load_config
 from core import runtime
 from core.engine.http_bridge_dispatcher import HttpBridgeDispatcher
+from core.engine.cash_allocator import CAPITAL_POOL_MODES
 from core.engine.live_engine import LiveEngine
 try:
     from core.engine.ths_ui_dispatcher import ThsUiDispatcher
@@ -212,7 +213,7 @@ def create_session(data: dict, db: Session = Depends(get_db)):
     # A1 资金池模式（默认 off=分账不分池）：off/equal/risk_budget/priority；
     # 开启后首 bar 按权重分配各组合虚拟现金，再平衡开关按交易日重复执行。
     pool_mode = str(data.get("capital_pool_mode") or "off").strip()
-    if pool_mode not in ("off", "equal", "risk_budget", "priority"):
+    if pool_mode not in CAPITAL_POOL_MODES:
         return err(400, "capital_pool_mode 非法，仅支持 off/equal/risk_budget/priority")
     data["capital_pool_mode"] = pool_mode
     data["capital_pool_rebalance_enabled"] = bool(

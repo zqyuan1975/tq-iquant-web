@@ -18,9 +18,12 @@
 
 from dataclasses import dataclass, field
 from decimal import Decimal
+import logging
 from typing import Callable, Dict, List, Optional
 
 from .event import OrderEvent
+
+logger = logging.getLogger(__name__)
 
 MIN_FILL_RATIO = Decimal("0.8")
 
@@ -29,6 +32,26 @@ REASON_INSUFFICIENT_CASH = "insufficient_cash"
 REASON_INSUFFICIENT_LOT = "insufficient_lot"
 REASON_CAPPED_ZERO = "capped_to_zero"
 REASON_INVALID = "invalid_order"
+
+#: A1 资金池模式合法集合（唯一来源）：off=分账不分池（默认），其余三种按权重分配。
+#: 引擎装配、API 新建、会话编辑三处校验都读这里——各写一份会让新模式在校验点
+#: 不一致时被静默降级成 off（=功能看起来「没生效」）。
+CAPITAL_POOL_MODES = ("off", "equal", "risk_budget", "priority")
+
+
+def normalize_capital_pool_mode(mode) -> str:
+    """资金池模式归一：合法集合内原样返回，其余回退 ``off`` 并留 warning。
+
+    未知值仍按 off 运行（与历史 fallback 一致），但必须留痕——否则新模式在校验
+    集合不一致处被静默降级成 off 时，现象只是「功能没生效」，无从排查。
+    """
+    text = str(mode or "").strip()
+    if text in CAPITAL_POOL_MODES:
+        return text
+    logger.warning(
+        "capital_pool_mode=%r 不在合法集合 %s 内，回退 off（分账不分池）",
+        mode, "/".join(CAPITAL_POOL_MODES))
+    return "off"
 
 
 @dataclass
