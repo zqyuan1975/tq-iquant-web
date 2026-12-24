@@ -905,7 +905,12 @@ class ParticipationBook:
         #: 信号数按方向分开统计（新增键，不改历史键语义）
         out["signals_total"] = sum(
             1 for it in self._signals.values() if it.get("side") != "SELL")
-        out["sell_signals_total"] = len(self._sell_fill_days_per_signal)
+        # 卖出完成率的分母必须与买入侧同口径：**创建过的** SELL 信号数。
+        # 旧口径取「已结信号数」（_sell_fill_days_per_signal 只在 close 时追加），
+        # 未结的顺延中信号被排除在分母外，卖出完成率因此系统性偏高
+        # （如 10 个卖出信号只结了 3 个且都完成 → 显示 100% 而非 30%）。
+        out["sell_signals_total"] = sum(
+            1 for it in self._signals.values() if it.get("side") == "SELL")
         signals_total = out["signals_total"]
         out.update({
             "model_version": PARTICIPATION_MODEL_VERSION,

@@ -361,3 +361,40 @@ def test_sell_ban_cleared_on_next_day_so_later_buy_signal_fills(tmp_path):
     cancels = [(d["stock_code"], d["requested_qty"]) for d in res["decisions"]
                if d["gate"] == "participation_buy_cancelled_by_sell"]
     assert cancels == [(CODE_A, 4000)]
+
+
+# --------------------------------------------------------------------------
+# 14. 卖出完成率分母口径（P1，2026-12-24）
+# --------------------------------------------------------------------------
+
+def test_sell_completion_denominator_counts_all_created_sell_signals(tmp_path):
+    """卖出完成率分母 = **创建过的** SELL 信号数（与买入侧 signals_total 同口径）。
+
+    两个卖出信号、当日额度各 1000 股：CODE 请求 1000 → 当日买满（完成）；
+    CODE_B 请求 5000 → 只成交 1000、残量顺延（信号仍 open，未结）。
+    旧口径分母只数「已结信号」（_sell_fill_days_per_signal）→ 1/1 = 100%，
+    新口径 1/2 = 50%，不再系统性偏高。
+    """
+    write_minute_file(tmp_path, CODE, five_min_rows(TUE), "lc5")
+    write_minute_file(tmp_path, CODE_B, five_min_rows(TUE), "lc5")
+    book = _book(tmp_path, ref={(CODE, TUE): 10000, (CODE_B, TUE): 10000},
+                 cfg=_cfg(max_days=3))
+
+    done = book.fill(order=_order(1000), day=TUE, day_volume=100000,
+                     day_open=None, lot=100, fill_fn=_FillLog(),
+                     bar_time=datetime(2026, 7, 28), side="SELL")
+    assert (done.status, done.filled_qty) == ("filled", 1000)
+
+    open_order = _order(5000)
+    open_order.stock_code = CODE_B
+    carried = book.fill(order=open_order, day=TUE, day_volume=100000,
+                        day_open=None, lot=100, fill_fn=_FillLog(),
+                        bar_time=datetime(2026, 7, 28), side="SELL")
+    assert (carried.status, carried.filled_qty) == ("deferred", 1000)
+
+    res = book.result()
+    assert res["sell_completed_signals"] == 1
+    assert res["sell_signals_total"] == 2      # 未结的顺延信号也计入分母
+    assert res["sell_signal_count"] == 1       # 平均成交天数仍只按已结信号取样
+    # 买入侧口径不变（不受卖出影响）
+    assert res["signals_total"] == 0
