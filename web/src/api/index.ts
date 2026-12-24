@@ -2181,6 +2181,13 @@ export interface WalkForwardRequest {
   exit_mode?: 'live' | 'signal' | 'trailing' | 'hybrid'
   /** 最长持有交易日：signal/hybrid 必填正整数。 */
   time_stop_bars?: number
+  /** 成本口径（2026-12-24，undefined=跟随组合/API 缺省）：透传给每个窗口子回测，
+   * 与单跑弹窗同口径，否则同一组合同一区间两入口的成绩不可比。 */
+  fee_reserve_enabled?: boolean
+  adaptive_slippage_enabled?: boolean
+  slippage_impact_coef?: number
+  volume_limit_enabled?: boolean
+  volume_limit_ratio?: number
 }
 export interface WalkForwardWindow {
   index: number
@@ -2255,6 +2262,13 @@ export interface ParamPerturbRequest {
   exit_mode?: 'live' | 'signal' | 'trailing' | 'hybrid'
   /** 最长持有交易日：signal/hybrid 必填正整数。 */
   time_stop_bars?: number
+  /** 成本口径（2026-12-24，undefined=跟随组合/API 缺省）：基准轮与扰动轮同口径，
+   * 否则「基准 vs 扰动」的差值里混进成本口径差异。 */
+  fee_reserve_enabled?: boolean
+  adaptive_slippage_enabled?: boolean
+  slippage_impact_coef?: number
+  volume_limit_enabled?: boolean
+  volume_limit_ratio?: number
 }
 export interface PerturbRoundMetrics {
   record_id: number | null
@@ -2278,6 +2292,10 @@ export interface PerturbParamBlock {
   low: PerturbRound | null
   high: PerturbRound | null
   delta_cagr: number | null  // 实为年化收益差值（high − low）
+  /** 后端口径敏感度 = |年化变化| / 扰动幅度（单方向可扰动时按 |单端 − 基准| / pct） */
+  sensitivity: number | null
+  /** 只有一个方向可扰动（delta_cagr 为 null，敏感度来自单端对比） */
+  asymmetric?: boolean
 }
 export interface ParamPerturbSummary {
   baseline: PerturbRoundMetrics
@@ -5339,7 +5357,6 @@ export interface PairingSoftFeature {
   state: string        // pass|warn|fail|pending
   value: number | null
   message: string
-  pending_code?: string | null
   detail?: Record<string, unknown>
 }
 

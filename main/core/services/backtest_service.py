@@ -290,6 +290,10 @@ SLIPPAGE_CALIBER_DEFAULT = "same_day_bar"
 SLIPPAGE_CALIBER_PREV5D = "prev5d_avg"
 SLIPPAGE_CALIBERS = (SLIPPAGE_CALIBER_DEFAULT, SLIPPAGE_CALIBER_PREV5D)
 SLIPPAGE_CALIBER_VERSION = SLIPPAGE_CALIBER_PREV5D
+# 成本口径来源块（2026-12-24）：费用预留 / 自适应滑点 / 成交量约束的生效值与
+# 来源（run/portfolio/default）+ 入口（single/walk_forward/param_perturb）。
+# 只描述口径、不改撮合；旧记录缺该键=口径未标注（不推断）。
+COST_CALIBER_VERSION = "cost_caliber_v1"
 
 
 def resolve_slippage_caliber(req, ps=None) -> tuple[str, str]:
@@ -1543,6 +1547,7 @@ def build_params_snapshot(ps, dividend_mode: str = "exact",
                           exit_mode: str = "live",
                           time_stop_bars: Optional[int] = None,
                           exit_mode_source: Optional[str] = None,
+                          cost_caliber: Optional[dict] = None,
                           profile_defaults_applied: Optional[list] = None) -> str:
     # 门控开关未显式传入时跟随组合配置（指纹/快照共用同一口径）
     if market_gate_enabled is None:
@@ -1660,6 +1665,10 @@ def build_params_snapshot(ps, dividend_mode: str = "exact",
     ):
         if val is not None:
             payload[name] = _snapshot_value(val)
+    # 成本口径来源块（2026-12-24）：只描述「哪个入口、哪一档」，不改撮合。
+    # 老记录缺该键=未标注，需按 fee_reserve_enabled 等散键推断。
+    if cost_caliber:
+        payload["cost_caliber"] = cost_caliber
     # 2026-12-23（死链修复）：execution_profile 只对调用方未显式下发的字段补默认值，
     # 这里冻结「哪些字段是 profile 补的」，否则审计分不清 3% 是用户设的还是被覆盖的。
     if profile_defaults_applied:
@@ -7328,7 +7337,9 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
     except (TypeError, ValueError):
         oos_gate_min_ratio = 0.5
     # 费用预留（run 级可选，默认关）：买入审批含佣金防现金为负
-    fee_reserve_enabled = bool(getattr(req, "fee_reserve_enabled", False))
+    # 原始值单独留存：None=调用方未下发（API 缺省 False），用于快照口径来源
+    _fee_reserve_req = getattr(req, "fee_reserve_enabled", None)
+    fee_reserve_enabled = bool(_fee_reserve_req)
     # 可转债 run 级开关（默认关，仅回测生效）：T+0 回转 / 10 张取整
     bond_t0_enabled = bool(getattr(req, "bond_t0_enabled", False))
     bond_lot_enabled = bool(getattr(req, "bond_lot_enabled", False))
@@ -7514,6 +7525,50 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         if volume_limit_ratio is not None
         else getattr(ps, "volume_limit_ratio", None)
     )
+    # 2026-12-24：自适应滑点关闭时该系数不被引擎消费（订单/净值不变），快照
+    # 恒记 None，避免「自适应已关却写着 3% 冲击系数」误导跨记录比较。
+    # 闸门放在 realistic 档补默认之后，档位强制开启时系数仍照实冻结。
+    if not eff_adaptive:
+        eff_impact_coef = None
+    # 成本口径来源冻结（2026-12-24）：费用预留 / 自适应滑点 / 成交量约束三项决定
+    # 成交与费用，是最容易在入口之间静默分叉的一组开关（单跑弹窗恒显式下发，
+    # WF/PP 子回测曾经不带 → fee_reserve 回落 False、另两项回落组合）。这里把
+    # 「哪个入口（single/walk_forward/param_perturb）+ 每项生效值与来源」写进快照，
+    # 使跨入口对照时可判定差异是参数造成的还是成本口径造成的。
+    _cost_fields = getattr(req, "model_fields_set", None)
+
+    def _cost_source(name: str, value) -> str:
+        # None=未下发：fee_reserve 无组合级列（API 缺省 False），其余跟随组合
+        if value is None:
+            return "default" if name == "fee_reserve_enabled" else "portfolio"
+        if isinstance(_cost_fields, (set, frozenset)) and name not in _cost_fields:
+            return "default"  # pydantic 未显式下发 → 走 API 缺省值
+        return "run"
+
+    cost_caliber = {
+        "version": COST_CALIBER_VERSION,
+        "entry_point": getattr(req, "entry_point", "single"),
+        "fee_reserve_enabled": {
+            "value": fee_reserve_enabled,
+            "source": _cost_source("fee_reserve_enabled", _fee_reserve_req),
+        },
+        "adaptive_slippage_enabled": {
+            "value": eff_adaptive,
+            "source": _cost_source("adaptive_slippage_enabled", adaptive_slippage_enabled),
+        },
+        "slippage_impact_coef": {
+            "value": float(eff_impact_coef) if eff_impact_coef is not None else None,
+            "source": _cost_source("slippage_impact_coef", slippage_impact_coef),
+        },
+        "volume_limit_enabled": {
+            "value": _eff_volume,
+            "source": _cost_source("volume_limit_enabled", volume_limit_enabled),
+        },
+        "volume_limit_ratio": {
+            "value": float(_eff_volume_ratio) if _eff_volume_ratio is not None else None,
+            "source": _cost_source("volume_limit_ratio", volume_limit_ratio),
+        },
+    }
     exec_flags = overlay_effective_flags(
         exec_flags,
         price_limit_check_enabled=bool(getattr(ps, "price_limit_check_enabled", True)),
@@ -7552,6 +7607,7 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
             daily_loss_basis=daily_loss_basis,
             exit_mode=exit_mode,
             time_stop_bars=time_stop_bars,
+            cost_caliber=cost_caliber,
             stochastic_slippage_bps=_stoch_bps,
             stochastic_seed=_stoch_seed,
             data_start=req.start_date,

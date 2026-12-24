@@ -70,9 +70,14 @@ class BacktestRequest(BaseModel):
     evaluation_profile: str = "absolute"
     # C7 IS/OOS 采纳门槛（默认关）：启用后回测完成时评估 OOS CAGR ≥ min_ratio × IS CAGR
     # 且 OOS 不跑输基准，否则 gate_status=rejected（记录保留，仅标记不被采纳）
+    # 口径差异（2026-12-24，勿改后端默认）：UI 弹窗显式下发 True / 0.3，本接口缺省
+    # 为 False / 0.5。脚本直连 API 不传这两项时拿到的是 API 缺省（不评估门槛），
+    # 与界面发起的结果口径不同；要复现界面行为需自行传 True 与 0.3。
     is_oos_gate_enabled: bool = False
     oos_gate_min_ratio: float = 0.5
     # 费用预留（默认关）：开启后买入审批含佣金，避免现金为负；关闭为原行为
+    # 口径差异（2026-12-24）：UI 弹窗恒显式下发 True（费用预留/自适应滑点/成交量
+    # 约束三项），本接口缺省 False / None（=跟随组合），直连 API 时按需显式传值。
     fee_reserve_enabled: bool = False
     # 可转债 run 级开关（默认关，仅回测生效；关闭时与原逻辑完全一致）：
     # bond_t0_enabled：转债 T+0 回转（当日买入当日可卖，股票仍强制 T+1）；
@@ -258,6 +263,15 @@ class WalkForwardRequest(BaseModel):
     # 回测退出模式（run 级，2026-12-24）：透传给每个窗口子回测；语义同单组合。
     exit_mode: str = "live"
     time_stop_bars: int | None = None
+    # 成本口径（2026-12-24，全部 None=跟随组合/API 缺省）：每个窗口子回测必须
+    # 与父请求同口径，否则「单跑开着费用预留/自适应滑点/成交量约束」而 WF 子
+    # 回测回落组合默认，同一组合同一区间的成绩不可比。显式值只作用于本轮及其
+    # 子回测，不改组合配置。
+    fee_reserve_enabled: bool | None = None
+    adaptive_slippage_enabled: bool | None = None
+    slippage_impact_coef: float | None = None
+    volume_limit_enabled: bool | None = None
+    volume_limit_ratio: float | None = None
 
 
 class ParamPerturbRequest(BaseModel):
@@ -275,6 +289,13 @@ class ParamPerturbRequest(BaseModel):
     # 回测退出模式（run 级，2026-12-24）：透传给每轮子回测；语义同单组合。
     exit_mode: str = "live"
     time_stop_bars: int | None = None
+    # 成本口径（2026-12-24，全部 None=跟随组合/API 缺省）：基准轮与每轮扰动子
+    # 回测必须同口径，否则与单跑成绩不可比（详见 WalkForwardRequest 同名注释）。
+    fee_reserve_enabled: bool | None = None
+    adaptive_slippage_enabled: bool | None = None
+    slippage_impact_coef: float | None = None
+    volume_limit_enabled: bool | None = None
+    volume_limit_ratio: float | None = None
 
 
 # ---------------------------------------------------------------------------

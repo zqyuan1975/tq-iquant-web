@@ -151,6 +151,15 @@ def run_walk_forward(db: Session, ps: PortfolioStrategy, req) -> dict:
             # 回测，否则子记录恒 live，绑定会话做漂移比对会误报/漏报。
             exit_mode=getattr(req, "exit_mode", "live"),
             time_stop_bars=getattr(req, "time_stop_bars", None),
+            # 成本口径（2026-12-24）：费用预留/自适应滑点/成交量约束跟随父请求，
+            # 否则单跑（弹窗恒下发三项）与 WF 子回测成本口径不同，成绩不可比。
+            fee_reserve_enabled=getattr(req, "fee_reserve_enabled", None),
+            adaptive_slippage_enabled=getattr(req, "adaptive_slippage_enabled", None),
+            slippage_impact_coef=getattr(req, "slippage_impact_coef", None),
+            volume_limit_enabled=getattr(req, "volume_limit_enabled", None),
+            volume_limit_ratio=getattr(req, "volume_limit_ratio", None),
+            # 快照标记入口（哪个入口的 run 级口径），见 backtest_service.cost_caliber
+            entry_point="walk_forward",
         )
         try:
             # 归属在子回测创建时写入（崩溃窗口见 backtest_service.run_backtest 注释）

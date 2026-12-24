@@ -2428,6 +2428,10 @@ _SNAPSHOT_KEYS = {
     "stochastic_slippage_version", "stochastic_slippage_bps", "stochastic_seed",
     # 成交金额/费用到分入账（2026-12-14）：旧记录缺键=未舍入口径
     "fee_rounding_version",
+    # 成本口径来源（2026-12-24）：费用预留/自适应滑点/成交量约束的生效值 + 来源
+    # （run/portfolio/default）与入口（single/walk_forward/param_perturb），
+    # 旧记录缺该键=口径未标注。
+    "cost_caliber",
 }
 
 _NO_TRADES_RESULT = {

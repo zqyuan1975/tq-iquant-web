@@ -3,6 +3,7 @@ import { ref, onMounted, reactive, computed } from 'vue'
 import {
   getParamPerturbRuns, getParamPerturbRun, runParamPerturb, deleteParamPerturbRun,
   type PortfolioItem, type ParamPerturbRunItem, type ParamPerturbRequest, type PerturbRound,
+  type PerturbParamBlock,
 } from '../api'
 import { fmtPct, fmtSignedPct, fmtRatio, DASH } from '../utils/format'
 import { runStatusLabel } from '../utils/uiLabels'
@@ -40,6 +41,11 @@ function emptyForm(): ParamPerturbRequest {
     // 回测退出模式（run 级，透传给每轮子回测）：默认 live，天数不预填
     exit_mode: 'live',
     time_stop_bars: undefined,
+    // 成本口径（2026-12-24）：与单跑弹窗默认同档（三项显式开）并透传给基准轮与
+    // 每轮扰动子回测，否则敏感度差值里会混进成本口径差异。
+    fee_reserve_enabled: true,
+    adaptive_slippage_enabled: true,
+    volume_limit_enabled: true,
   }
 }
 const form = reactive<ParamPerturbRequest>(emptyForm())
@@ -137,14 +143,21 @@ function poolName(id: number): string {
 
 function roundPct(v: number | null): string { return v === null ? DASH : fmtPct(v) }
 
-// 结果判读：以「年化收益差值」绝对值衡量脆弱度（<2pp 稳健 / 2~5pp 一般 / ≥5pp 脆弱）。
+// 结果判读：与后端同源。后端 sensitivity = |年化变化| / 扰动幅度（每单位参数变化
+// 带来的年化变化），most_sensitive 就是按它排序；对称扰动下 sensitivity × 2 × pct
+// 恰好等于表中「高 − 低」差值，因此仍按 2pp / 5pp 判档，但排序与「最敏感参数」
+// 以后端为准（含只有单方向可扰动的参数，其 delta_cagr 为 null）。
 const readout = computed(() => {
   const summary = detail.value?.summary
-  const blocks = (summary?.params ?? []).filter((p) => p.delta_cagr !== null)
-  const maxAbs = blocks.reduce(
-    (m, p) => Math.max(m, Math.abs(p.delta_cagr as number)), 0,
-  )
-  const worst = blocks.find((p) => Math.abs(p.delta_cagr as number) === maxAbs) ?? null
+  const pct = Number(detail.value?.perturb_pct) || 0
+  const swingOf = (p: PerturbParamBlock): number | null => {
+    if (p.sensitivity != null && pct > 0) return Math.abs(p.sensitivity) * 2 * pct
+    return p.delta_cagr === null ? null : Math.abs(p.delta_cagr)
+  }
+  const blocks = (summary?.params ?? []).filter((p) => swingOf(p) !== null)
+  const maxAbs = blocks.reduce((m, p) => Math.max(m, swingOf(p) as number), 0)
+  const worst = blocks.find((p) => swingOf(p) === maxAbs) ?? null
+  const mostSensitive = summary?.most_sensitive ?? worst?.param ?? null
   const baselineOk = summary?.baseline.status === 'completed'
 
   let level: 'good' | 'warn' | 'bad' = 'good'
@@ -152,19 +165,19 @@ const readout = computed(() => {
   if (blocks.length) {
     if (maxAbs >= 0.05) {
       level = 'bad'
-      verdict = `最敏感参数 ${worst?.param} 年化摆动 ${fmtSignedPct(worst?.delta_cagr ?? 0)}，超过 5pp：参数取值高度敏感，实盘前应固定该参数或缩小取值范围。`
+      verdict = `最敏感参数 ${mostSensitive} 年化摆动 ${fmtPct(maxAbs)}，超过 5pp：参数取值高度敏感，实盘前应固定该参数或缩小取值范围。`
     } else if (maxAbs >= 0.02) {
       level = 'warn'
-      verdict = `最敏感参数 ${worst?.param} 年化摆动 ${fmtSignedPct(worst?.delta_cagr ?? 0)}（2~5pp）：有一定敏感性，建议优先用样本内外都稳定的取值为准。`
+      verdict = `最敏感参数 ${mostSensitive} 年化摆动 ${fmtPct(maxAbs)}（2~5pp）：有一定敏感性，建议优先用样本内外都稳定的取值为准。`
     } else {
-      verdict = `所有参数年化摆动均小于 2pp（最大 ${fmtSignedPct(worst?.delta_cagr ?? 0)}）：整体不敏感，参数稳健性较好。`
+      verdict = `所有参数年化摆动均小于 2pp（最大 ${fmtPct(maxAbs)}）：整体不敏感，参数稳健性较好。`
     }
   }
   if (summary && !baselineOk) {
     level = level === 'good' ? 'warn' : level
     verdict = '基准回测未成功，以下敏感性对比仅供参考。' + verdict
   }
-  return { maxAbs, worst, level, verdict, count: blocks.length }
+  return { maxAbs, worst, mostSensitive, level, verdict, count: blocks.length }
 })
 
 onMounted(load)
@@ -221,12 +234,15 @@ onMounted(load)
           <div style="display:flex;flex-wrap:wrap;gap:14px;font-size:12px;color:var(--ink-soft);margin-bottom:8px">
             <span>可判读参数 <b style="color:var(--ink)">{{ readout.count }} 个</b></span>
             <span>最大年化摆动 <b style="color:var(--ink)">{{ fmtPct(readout.maxAbs) }}</b></span>
-            <span>最敏感参数 <b style="color:var(--ink)">{{ readout.worst?.param ?? DASH }}</b></span>
+            <span>最敏感参数 <b style="color:var(--ink)">{{ readout.mostSensitive ?? DASH }}</b></span>
           </div>
           <ul style="margin:0;padding-left:16px;font-size:12px;line-height:1.7;color:var(--ink-soft)">
             <li><b>基准行</b>：用原始参数跑出的成绩，是所有对比的参照线。</li>
             <li><b>低 / 高方向年化</b>：参数下调、上调后各自的年化；与基准差异越大，该参数越关键。</li>
-            <li><b>年化收益差值（高 − 低）</b>：反映参数的方向性影响，绝对值越大越敏感；判定档位 2pp / 5pp。</li>
+            <li><b>年化收益差值（高 − 低）</b>：对称扰动下 = 低/高两端的年化差，绝对值越大越敏感。</li>
+            <li><b>敏感度</b>：后端口径 = 年化变化 ÷ 扰动幅度（每单位参数变化的年化变化），
+              判读与「最敏感」按它排序；单方向可扰动的参数也计入。</li>
+            <li><b>年化摆动</b>：把敏感度按本次扰动幅度折算成 ±扰动下的摆动，判定档位 2pp / 5pp。</li>
             <li><b>不可扰动</b>：该方向无法有效扰动（值为 0 或特殊值 -1），不代表参数不重要。</li>
           </ul>
         </div>
@@ -252,18 +268,19 @@ onMounted(load)
           </table>
         </div>
 
-        <h4 style="margin:4px 0">参数敏感性（年化收益差值 = 高方向 − 低方向）</h4>
+        <h4 style="margin:4px 0">参数敏感性（年化收益差值 = 高方向 − 低方向；敏感度 = 年化变化 ÷ 扰动幅度）</h4>
         <div class="table-wrap">
           <table>
             <thead>
-              <tr><th>参数</th><th>低方向年化</th><th>高方向年化</th><th>年化收益差值</th><th>最敏感</th></tr>
+              <tr><th>参数</th><th>低方向年化</th><th>高方向年化</th><th>年化收益差值（高−低）</th><th>敏感度（每单位扰动）</th><th>最敏感</th></tr>
             </thead>
             <tbody>
               <tr v-for="p in detail.summary.params" :key="p.param">
-                <td>{{ p.param }}</td>
+                <td>{{ p.param }}<span v-if="p.asymmetric" style="font-size:11px;color:var(--ink-faint);margin-left:6px">单方向</span></td>
                 <td>{{ p.low ? roundPct(p.low.annual_return) : '不可扰动' }}</td>
                 <td>{{ p.high ? roundPct(p.high.annual_return) : '不可扰动' }}</td>
                 <td>{{ p.delta_cagr === null ? DASH : fmtSignedPct(p.delta_cagr) }}</td>
+                <td>{{ p.sensitivity === null ? DASH : fmtPct(p.sensitivity) }}</td>
                 <td><span v-if="p.param === detail.summary.most_sensitive" class="badge badge-gold">★ 最敏感</span></td>
               </tr>
             </tbody>
@@ -316,7 +333,7 @@ onMounted(load)
               <div class="field-row">
                 <span class="field-label">复权模式</span>
                 <select v-model="form.dividend_mode">
-                  <option value="front">前复权（默认）</option><option value="back">后复权</option><option value="dual">前复权+后复权记账（推荐）</option><option value="exact">不复权+显式公司行为（对账基准）</option>
+                  <option value="front">前复权</option><option value="back">后复权</option><option value="dual">前复权+后复权记账（推荐）</option><option value="exact">不复权+显式公司行为（对账基准，默认）</option>
                 </select>
               </div>
               <div class="field-row">
@@ -332,6 +349,30 @@ onMounted(load)
                 <span class="field-label">最长持有交易日</span>
                 <input type="number" min="1" max="1000" v-model.number="form.time_stop_bars"
                        placeholder="交易日" data-field="pp_time_stop_bars" />
+              </div>
+              <div class="field-row field-span-2">
+                <span class="field-label"></span>
+                <label class="switch-row">
+                  <input type="checkbox" v-model="form.fee_reserve_enabled"
+                         data-field="pp_fee_reserve_enabled" />
+                  <span class="field-hint">成本口径：费用预留（与单跑弹窗默认同档，基准轮与扰动轮同口径）</span>
+                </label>
+              </div>
+              <div class="field-row field-span-2">
+                <span class="field-label"></span>
+                <label class="switch-row">
+                  <input type="checkbox" v-model="form.adaptive_slippage_enabled"
+                         data-field="pp_adaptive_slippage_enabled" />
+                  <span class="field-hint">成本口径：自适应滑点（同上；冲击系数/占比留空=跟随组合）</span>
+                </label>
+              </div>
+              <div class="field-row field-span-2">
+                <span class="field-label"></span>
+                <label class="switch-row">
+                  <input type="checkbox" v-model="form.volume_limit_enabled"
+                         data-field="pp_volume_limit_enabled" />
+                  <span class="field-hint">成本口径：成交量约束（同上；占比留空=跟随组合）</span>
+                </label>
               </div>
             </div>
           </div>

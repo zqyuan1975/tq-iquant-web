@@ -128,6 +128,15 @@ def _run_one(db: Session, ps: PortfolioStrategy, req, run: ParamPerturbRun,
         # 否则子记录恒 live，绑定会话做漂移比对会误报/漏报。
         exit_mode=getattr(req, "exit_mode", "live"),
         time_stop_bars=getattr(req, "time_stop_bars", None),
+        # 成本口径（2026-12-24）：基准轮与扰动轮必须与父请求同口径，否则
+        # 「基准 vs 扰动」的差异里混进成本口径差异，敏感度不可解释。
+        fee_reserve_enabled=getattr(req, "fee_reserve_enabled", None),
+        adaptive_slippage_enabled=getattr(req, "adaptive_slippage_enabled", None),
+        slippage_impact_coef=getattr(req, "slippage_impact_coef", None),
+        volume_limit_enabled=getattr(req, "volume_limit_enabled", None),
+        volume_limit_ratio=getattr(req, "volume_limit_ratio", None),
+        # 快照标记入口（哪个入口的 run 级口径）
+        entry_point="param_perturb",
     )
     entry = {"record_id": None, "status": None, "error": None}
     try:

@@ -36,6 +36,11 @@ function emptyForm(): WalkForwardRequest {
     // 回测退出模式（run 级，透传给每个窗口子回测）：默认 live，天数不预填
     exit_mode: 'live',
     time_stop_bars: undefined,
+    // 成本口径（2026-12-24）：与单跑弹窗默认同档（三项显式开）并透传给每个
+    // 窗口子回测，否则同一组合同一区间单跑与 WF 的成交/费用口径不同、成绩不可比
+    fee_reserve_enabled: true,
+    adaptive_slippage_enabled: true,
+    volume_limit_enabled: true,
   }
 }
 const form = reactive<WalkForwardRequest>(emptyForm())
@@ -335,7 +340,7 @@ onMounted(load)
               <div class="field-row">
                 <span class="field-label">复权模式</span>
                 <select v-model="form.dividend_mode">
-                  <option value="front">前复权（默认）</option><option value="back">后复权</option><option value="dual">前复权+后复权记账（推荐）</option><option value="exact">不复权+显式公司行为（对账基准）</option>
+                  <option value="front">前复权</option><option value="back">后复权</option><option value="dual">前复权+后复权记账（推荐）</option><option value="exact">不复权+显式公司行为（对账基准，默认）</option>
                 </select>
               </div>
               <div class="field-row">
@@ -351,6 +356,30 @@ onMounted(load)
                 <span class="field-label">最长持有交易日</span>
                 <input type="number" min="1" max="1000" v-model.number="form.time_stop_bars"
                        placeholder="交易日" data-field="wf_time_stop_bars" />
+              </div>
+              <div class="field-row field-span-2">
+                <span class="field-label"></span>
+                <label class="switch-row">
+                  <input type="checkbox" v-model="form.fee_reserve_enabled"
+                         data-field="wf_fee_reserve_enabled" />
+                  <span class="field-hint">成本口径：费用预留（与单跑弹窗默认同档，透传给每个窗口子回测）</span>
+                </label>
+              </div>
+              <div class="field-row field-span-2">
+                <span class="field-label"></span>
+                <label class="switch-row">
+                  <input type="checkbox" v-model="form.adaptive_slippage_enabled"
+                         data-field="wf_adaptive_slippage_enabled" />
+                  <span class="field-hint">成本口径：自适应滑点（同上；冲击系数/占比留空=跟随组合）</span>
+                </label>
+              </div>
+              <div class="field-row field-span-2">
+                <span class="field-label"></span>
+                <label class="switch-row">
+                  <input type="checkbox" v-model="form.volume_limit_enabled"
+                         data-field="wf_volume_limit_enabled" />
+                  <span class="field-hint">成本口径：成交量约束（同上；占比留空=跟随组合）</span>
+                </label>
               </div>
             </div>
           </div>
