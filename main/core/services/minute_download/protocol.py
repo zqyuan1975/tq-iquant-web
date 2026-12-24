@@ -110,11 +110,6 @@ class BarRecord:
                                  self.minute.hour, self.minute.minute)
 
 
-def encode_setup() -> Tuple[bytes, ...]:
-    """三段握手请求（依次发送，每段各读一帧响应）。"""
-    return SETUP_PACKETS
-
-
 def encode_heartbeat(market: int = 0) -> bytes:
     """心跳（0x044E 证券数量，market 0=深 / 1=沪）。"""
     return (_HEARTBEAT_PREFIX + struct.pack("<H", int(market) & 0xFFFF)

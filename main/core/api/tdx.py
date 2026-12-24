@@ -103,9 +103,11 @@ def create_user_block(req: UserBlockReq):
                "mode": req.mode})
 
 
-@router.get("/divid-factors")
+@router.get("/divid-factors", summary="probe/测试专用：除权除息原始数据（非业务接口）")
 def get_divid_factors(stock_code: str = "", start: str = "", end: str = ""):
-    """除权除息数据：Date 索引还原为普通列；NaN→null（Starlette 禁 NaN 字面量）。
+    """probe/测试专用，非业务接口（仅单测引用；业务链路不经此端点）。
+
+    除权除息数据：Date 索引还原为普通列；NaN→null（Starlette 禁 NaN 字面量）。
     空 events 可能是无数据或通达信不可用（SDK 层不可分）。"""
     if not stock_code.strip():
         return err(400, "stock_code 不能为空")
@@ -122,9 +124,11 @@ def get_divid_factors(stock_code: str = "", start: str = "", end: str = ""):
     return ok({"events": events})
 
 
-@router.get("/trading-dates")
+@router.get("/trading-dates", summary="probe/测试专用：交易日历原始数据（非业务接口）")
 def get_trading_dates(start: str = "", end: str = ""):
-    """交易日历（market 固定 SH——SDK 对 market 取值宽松，各值返回一致）。
+    """probe/测试专用，非业务接口（仅单测引用；业务链路不经此端点）。
+
+    交易日历（market 固定 SH——SDK 对 market 取值宽松，各值返回一致）。
 
     strict=True 取数：异常上抛 → 503（区别于真空）；SDK 打印型失败返回的
     空列表仍按成功透传（SDK 层无法区分）。"""

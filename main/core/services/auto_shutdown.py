@@ -34,10 +34,6 @@ def arm() -> None:
     _armed = True
 
 
-def is_armed() -> bool:
-    return _armed
-
-
 def heartbeat() -> None:
     global _last_heartbeat, _pending_close
     with _lock:

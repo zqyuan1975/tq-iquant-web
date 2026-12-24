@@ -264,6 +264,8 @@ def fetch_ex_date_codes(codes: Iterable[str], day: date,
         数据。保留此函数作为盘前兜底的候选接入点；接入或删除由后续决策。
         依赖前必须先修「covered 冻结」问题（missing_coverage_codes 现按
         checked_at 过期重同步），否则闸与账同源失效。
+        2026-12-24 复核：全仓仍零调用（含测试）——按「未来接线候选」保留并
+        标注，不删除。
 
     返回 ``{"ok": bool, "codes": {code: [event_type, ...]}, "failed": [code]}``。
     ``ok=False`` 表示整批取数不可用（调用方 fail-open 放行 + 记一条

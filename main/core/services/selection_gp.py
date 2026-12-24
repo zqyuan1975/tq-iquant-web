@@ -12,7 +12,7 @@
 
 from __future__ import annotations
 
-from datetime import date, timedelta
+from datetime import date
 from typing import Dict, Iterable, List, Optional
 
 import pandas as pd
@@ -195,8 +195,3 @@ def _prev_value_day(db: Session, day: date) -> Optional[date]:
            .filter(SelectionGpSnapshot.as_of < day)
            .order_by(SelectionGpSnapshot.as_of.desc()).first())
     return row[0] if row else None
-
-
-def trading_day_candidates(day: date) -> List[date]:
-    """GP16 缺值排查用的候选日（含前 3 个自然日，供人工确认是否停牌/假期）。"""
-    return [day - timedelta(days=i) for i in range(0, 4)]

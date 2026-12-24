@@ -610,11 +610,6 @@ class ReplayReq(BaseModel):
     gp_only: bool = False
 
 
-class ReplayGpReq(BaseModel):
-    as_of: date
-    force: bool = False
-
-
 _REPLAY_LOCK = threading.Lock()
 # 进程内任务状态：/replay/run 启动的是后台线程，/replay/job 按 job_id 返回本次
 # 任务进度。重启后清空；与 /replay/status（DB 里的历史批次）职责不同，二者不混用。
@@ -730,18 +725,6 @@ def replay_quality(as_of: date = Query(...), db: Session = Depends(get_db)):
     except Exception as exc:  # pragma: no cover - 防御性
         return err(500, "质量核对失败：%s" % exc)
     return ok({"as_of": as_of.isoformat(), **ctx["quality"]})
-
-
-@router.post("/replay/gp")
-def replay_gp(req: ReplayGpReq, db: Session = Depends(get_db)):
-    """补 as_of 当日 GP16/GP20/GP21 缓存（P2 队列，抢不到锁直接报原因）。"""
-    try:
-        return ok(replay_svc.ensure_gp(db, req.as_of, force=req.force))
-    except replay_svc.ReplayError as exc:
-        return err(409, str(exc))
-    except Exception as exc:  # pragma: no cover - 防御性
-        db.rollback()
-        return err(500, "GP 取数失败：%s" % exc)
 
 
 @router.post("/replay/intervals")

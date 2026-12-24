@@ -7171,11 +7171,6 @@ def run_progress(record_id) -> Optional[dict]:
         return dict(payload) if payload else None
 
 
-def clear_run_progress(record_id) -> None:
-    with _RUN_PROGRESS_LOCK:
-        _RUN_PROGRESS.pop(int(record_id), None)
-
-
 def run_backtest(db: Session, ps: PortfolioStrategy, req,
                  param_overrides: Optional[dict] = None,
                  walk_forward_run_id: Optional[int] = None,
