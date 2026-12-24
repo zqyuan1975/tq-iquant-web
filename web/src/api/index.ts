@@ -175,6 +175,17 @@ export interface IndustrySettings {
 }
 
 // 组合策略（GET/POST/PUT /portfolios）— 对齐 strategies._serialize_portfolio
+/** 绑定该组合的指增配置摘要（只读提示用：卫星退出口径仅存在于指增配置中，
+ *  实盘执行链路不读，故只用于提示实盘会话退出模式与指增回测口径不一致）。 */
+export interface PortfolioIndexSatellite {
+  config_id: number
+  config_name: string
+  /** 卫星腿退出口径（与回测四模式同枚举，默认 hybrid） */
+  satellite_exit_mode: LiveExitMode
+  /** 最长持有交易日（signal/hybrid 用；null=未设） */
+  satellite_time_stop_bars: number | null
+}
+
 export interface PortfolioItem {
   id: number
   name: string
@@ -241,6 +252,8 @@ export interface PortfolioItem {
   status: string  // active|archived
   created_at: string | null
   updated_at: string | null
+  /** 绑定该组合的指增配置（空/缺省=无绑定）；仅提示口径差异，不影响实盘执行 */
+  index_enhancement_satellites?: PortfolioIndexSatellite[]
   strategies: StrategyDetail[]
 }
 

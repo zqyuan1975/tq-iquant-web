@@ -47,7 +47,7 @@ import {
   getTheoryVsLive, getBacktestRecords, listPairingPlans,
   type TheoryVsLiveResult, type BacktestRecordItem, type PairingPlanSummary,
   type CapitalInheritanceReport,
-  type PortfolioItem, type LiveSessionItem,
+  type PortfolioItem, type PortfolioIndexSatellite, type LiveSessionItem,
   type LiveChannelInfo, type LiveChannelEngine, type LiveEngineKey, type LiveExecutionMode, type LiveExitMode, type LiveSignalItem,
   type FormulaItem, type WatchdogAlarm, type ParamsDrift, type LiveCashFlowList, type LiveCashFlowType,
 } from '../api'
@@ -177,6 +177,48 @@ const SIGNAL_MODE_NOTICE = 'signal 退出模式下，个股「固定止损 / 固
 /** 保存时是否需要 signal 二次确认：本次选 signal 且会话原先不是 signal。 */
 function needSignalConfirm(mode?: string | null, prevEffective?: string | null): boolean {
   return mode === 'signal' && prevEffective !== 'signal'
+}
+
+/** 指增卫星徽标文案：hybrid/signal 附最长持有交易日（如「指增卫星 · hybrid 20 日」）。
+ *  卫星退出口径只存在于指增配置，实盘链路不读——徽标只是提示，不改任何执行语义。 */
+function satelliteBadgeText(sat: PortfolioIndexSatellite): string {
+  const mode = sat.satellite_exit_mode || 'hybrid'
+  const bars = sat.satellite_time_stop_bars
+  return (mode === 'signal' || mode === 'hybrid') && bars
+    ? `指增卫星 · ${mode} ${bars} 日`
+    : `指增卫星 · ${mode}`
+}
+
+/** 会话退出模式（'' / null 归一 live）与所选组合的指增卫星口径不一致的项。 */
+function satelliteModeMismatches(
+  portfolioIds: number[], sessionMode?: string | null,
+): { name: string; satellite: PortfolioIndexSatellite }[] {
+  const mode = sessionMode || 'live'
+  const out: { name: string; satellite: PortfolioIndexSatellite }[] = []
+  for (const pid of portfolioIds) {
+    const p = portfolios.value.find((x) => x.id === pid)
+    if (!p) continue
+    for (const sat of p.index_enhancement_satellites || []) {
+      if ((sat.satellite_exit_mode || 'hybrid') !== mode) out.push({ name: p.name, satellite: sat })
+    }
+  }
+  return out
+}
+
+/** 保存前一次性口径确认（非阻塞）：口径不一致只提示，用户确认后照常提交，不拦 400。 */
+function confirmSatelliteMismatch(
+  portfolioIds: number[], sessionMode?: string | null,
+): boolean {
+  const mismatches = satelliteModeMismatches(portfolioIds, sessionMode)
+  if (mismatches.length === 0) return true
+  const mode = sessionMode || 'live'
+  const lines = mismatches.map((m) => {
+    const sat = m.satellite
+    const bars = (sat.satellite_exit_mode === 'signal' || sat.satellite_exit_mode === 'hybrid')
+      && sat.satellite_time_stop_bars ? ` ${sat.satellite_time_stop_bars} 日` : ''
+    return `·「${m.name}」在指增回测中按 ${sat.satellite_exit_mode}${bars} 执行，当前会话按 ${mode}`
+  })
+  return window.confirm(`${lines.join('\n')}\n\n两者口径不同；继续保存？`)
 }
 
 /** live_capital 归一化：空串/未填 → null（以真实总资产为基准），否则转数值透传。 */
@@ -1942,6 +1984,9 @@ async function create() {
   }
   // signal 二次确认（2026-12-24）：明确「价格风控全关，只剩最长持有到期」
   if (needSignalConfirm(form.value.exit_mode) && !window.confirm(SIGNAL_MODE_NOTICE)) return
+  // 指增卫星口径提示（非阻塞）：组合在指增回测里按 hybrid/20 日 等口径跑，
+  // 会话按自身模式（空=live）执行——只提示一次，确认后照常保存，不禁止。
+  if (!confirmSatelliteMismatch(form.value.portfolio_ids, form.value.exit_mode)) return
   const biasRaw = form.value.pre_open_auction_price_bias_pct
   const bias = (biasRaw === null || biasRaw === undefined || biasRaw === '')
     ? null : Number(biasRaw)
@@ -2716,6 +2761,8 @@ async function submitEdit() {
   // signal 二次确认（2026-12-24）：从其它模式切到 signal 时明确提示一次
   if (needSignalConfirm(editForm.value.exit_mode, editModal.value.exit_mode_effective)
     && !window.confirm(SIGNAL_MODE_NOTICE)) return
+  // 指增卫星口径提示（非阻塞）：与新建同口径，确认后照常保存
+  if (!confirmSatelliteMismatch(editForm.value.portfolio_ids, editForm.value.exit_mode)) return
   editSaving.value = true
   editResult.value = null
   try {
@@ -5079,6 +5126,10 @@ onUnmounted(() => {
           <input v-model="form.portfolio_ids" type="checkbox" :value="p.id" data-portfolio-check />
           {{ p.name }}<span style="color:var(--ink-faint)">（#{{ p.id }}）</span>
           <span v-if="portfolioFormulas(p.id)" class="formula-tag">{{ portfolioFormulas(p.id) }}</span>
+          <span v-for="sat in (p.index_enhancement_satellites || [])" :key="sat.config_id"
+            class="satellite-tag" data-test="satellite-badge"
+            :title="`该组合绑定了指增配置「${sat.config_name}」：指增回测中卫星按 ${sat.satellite_exit_mode}${sat.satellite_time_stop_bars ? ` ${sat.satellite_time_stop_bars} 日` : ''} 退出；实盘只按本会话退出模式执行（此处仅提示口径差异）`"
+          >{{ satelliteBadgeText(sat) }}</span>
         </label>
       </div>
       <div v-if="portfolios.length === 0" class="empty-state" style="padding:8px">
@@ -5455,6 +5506,10 @@ onUnmounted(() => {
             <input v-model="editForm.portfolio_ids" type="checkbox" :value="p.id" data-edit-portfolio-check />
             {{ p.name }}<span style="color:var(--ink-faint)">（#{{ p.id }}）</span>
             <span v-if="portfolioFormulas(p.id)" class="formula-tag">{{ portfolioFormulas(p.id) }}</span>
+            <span v-for="sat in (p.index_enhancement_satellites || [])" :key="sat.config_id"
+              class="satellite-tag" data-test="edit-satellite-badge"
+              :title="`该组合绑定了指增配置「${sat.config_name}」：指增回测中卫星按 ${sat.satellite_exit_mode}${sat.satellite_time_stop_bars ? ` ${sat.satellite_time_stop_bars} 日` : ''} 退出；实盘只按本会话退出模式执行（此处仅提示口径差异）`"
+            >{{ satelliteBadgeText(sat) }}</span>
           </label>
         </div>
         <label>绑定拼盘<span class="label-note">（阶段 F 影子，可选；运行中立即生效）</span></label>
@@ -6316,6 +6371,8 @@ onUnmounted(() => {
   color: var(--ink-soft);
 }
 .formula-tag { font-size: 11px; color: var(--accent); background: var(--accent-light); padding: 1px 6px; border-radius: 3px; margin-left: 4px; }
+/* 指增卫星绑定徽标（只提示口径差异，不参与执行） */
+.satellite-tag { font-size: 11px; color: var(--warn, #b45309); background: rgba(180, 83, 9, 0.12); padding: 1px 6px; border-radius: 3px; margin-left: 4px; white-space: nowrap; cursor: help; }
 .event-log {
   max-height: 420px;
   overflow-y: auto;

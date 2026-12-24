@@ -3692,3 +3692,142 @@ describe('LiveSessions — 会话级退出模式（与回测四模式同口径�
     w.unmount()
   })
 })
+
+describe('LiveSessions — 指增卫星口径提示（只提示，不硬拒绝）', () => {
+  // 一个组合挂多档指增配置：徽标逐档显示，口径比对也逐档做
+  const satellitePortfolio = {
+    id: 1, name: '卫星组合',
+    index_enhancement_satellites: [
+      { config_id: 11, config_name: '指增8:2', satellite_exit_mode: 'hybrid', satellite_time_stop_bars: 20 },
+      { config_id: 12, config_name: '指增9:1', satellite_exit_mode: 'signal', satellite_time_stop_bars: 5 },
+    ],
+  }
+  const plainPortfolio = { id: 2, name: '普通组合' }
+
+  async function openCreate(w: any) {
+    await w.findAll('button').find((b: any) => b.text().includes('新建实盘'))!.trigger('click')
+    await flushPromises()
+  }
+
+  it('组合选项显示指增卫星徽标（hybrid 20 日 / signal 5 日）', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([stoppedSession])
+    ;(getPortfolios as any).mockResolvedValue([satellitePortfolio, plainPortfolio])
+    const w = mount(LiveSessions)
+    await flushPromises()
+    await openCreate(w)
+
+    const badges = w.findAll('[data-test="satellite-badge"]')
+    expect(badges.length).toBe(2)
+    expect(badges[0].text()).toBe('指增卫星 · hybrid 20 日')
+    expect(badges[1].text()).toBe('指增卫星 · signal 5 日')
+    // 无绑定组合不出徽标
+    const plainLabel = w.findAll('label.portfolio-check')
+      .find((l) => l.text().includes('普通组合'))!
+    expect(plainLabel.find('[data-test="satellite-badge"]').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('会话模式与卫星口径一致（hybrid/20 日）→ 不弹确认直接保存', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([stoppedSession])
+    ;(getPortfolios as any).mockResolvedValue([{
+      id: 1, name: '卫星组合',
+      index_enhancement_satellites: [
+        { config_id: 11, config_name: '指增8:2', satellite_exit_mode: 'hybrid', satellite_time_stop_bars: 20 },
+      ],
+    }])
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const w = mount(LiveSessions)
+    await flushPromises()
+    await openCreate(w)
+
+    await w.find('select[data-field="exit_mode"]').setValue('hybrid')
+    await w.find('input[data-field="time_stop_bars"]').setValue('20')
+    await w.findAll('input[data-portfolio-check]')[0].setValue(true)
+    await w.findAll('button').find((b) => b.text().includes('确认'))!.trigger('click')
+    await flushPromises()
+
+    expect(confirmSpy).not.toHaveBeenCalled()
+    expect(createLiveSession).toHaveBeenCalledWith(expect.objectContaining({
+      exit_mode: 'hybrid', time_stop_bars: 20,
+    }))
+    confirmSpy.mockRestore()
+    w.unmount()
+  })
+
+  it('会话模式未显式设置（按 live）与卫星 hybrid 不一致 → 弹一次确认，确认后照常提交', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([stoppedSession])
+    ;(getPortfolios as any).mockResolvedValue([satellitePortfolio])
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const w = mount(LiveSessions)
+    await flushPromises()
+    await openCreate(w)
+
+    await w.findAll('input[data-portfolio-check]')[0].setValue(true)
+    await w.findAll('button').find((b) => b.text().includes('确认'))!.trigger('click')
+    await flushPromises()
+
+    // 两档配置都与 live 不一致 → 一次确认里列全，不重复弹
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    const text = String(confirmSpy.mock.calls[0][0])
+    expect(text).toContain('指增回测中按 hybrid 20 日 执行')
+    expect(text).toContain('指增回测中按 signal 5 日 执行')
+    expect(text).toContain('当前会话按 live')
+    expect(text).toContain('继续保存')
+    // 非阻塞：确认后正常提交（exit_mode 仍未显式设置 → null）
+    expect(createLiveSession).toHaveBeenCalledWith(expect.objectContaining({
+      exit_mode: null, time_stop_bars: null,
+    }))
+    confirmSpy.mockRestore()
+    w.unmount()
+  })
+
+  it('确认框点取消 → 本次不提交（可再次提交，不写任何后端强校验）', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([stoppedSession])
+    ;(getPortfolios as any).mockResolvedValue([satellitePortfolio])
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    const w = mount(LiveSessions)
+    await flushPromises()
+    await openCreate(w)
+
+    await w.findAll('input[data-portfolio-check]')[0].setValue(true)
+    await w.findAll('button').find((b) => b.text().includes('确认'))!.trigger('click')
+    await flushPromises()
+    expect(createLiveSession).not.toHaveBeenCalled()
+
+    confirmSpy.mockReturnValue(true)
+    await w.findAll('button').find((b) => b.text().includes('确认'))!.trigger('click')
+    await flushPromises()
+    expect(createLiveSession).toHaveBeenCalled()
+    confirmSpy.mockRestore()
+    w.unmount()
+  })
+
+  it('编辑弹窗显示徽标；会话 trailing ≠ 卫星 hybrid → 确认后照常保存', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([{
+      ...stoppedSession,
+      exit_mode: 'trailing', time_stop_bars: null,
+      exit_mode_effective: 'trailing', time_stop_bars_effective: null,
+      exit_mode_source: 'session',
+      portfolio_ids: [1],
+    }])
+    ;(getPortfolios as any).mockResolvedValue([satellitePortfolio])
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    await w.find('[data-test="session-edit-open"]').trigger('click')
+    await flushPromises()
+    expect(w.findAll('[data-test="edit-satellite-badge"]').length).toBe(2)
+
+    await w.find('[data-test="session-edit-save"]').trigger('click')
+    await flushPromises()
+
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    expect(String(confirmSpy.mock.calls[0][0])).toContain('当前会话按 trailing')
+    expect(updateLiveSession).toHaveBeenCalledWith(stoppedSession.id, expect.objectContaining({
+      exit_mode: 'trailing', time_stop_bars: null,
+    }))
+    confirmSpy.mockRestore()
+    w.unmount()
+  })
+})
