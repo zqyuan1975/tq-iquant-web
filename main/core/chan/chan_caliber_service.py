@@ -632,16 +632,6 @@ def daily_coverage_asof(code: str, day: str) -> Dict[str, Any]:
             "last": dates[-1] if dates else None}
 
 
-def daily_bars_asof(code: str, day: str) -> tuple[int, str | None]:
-    """截至 ``day`` 的可用日线根数 + 首根日期（PIT，不读未来数据）。
-
-    与 ``min30_entry_check`` 的 30 根下限同源：日线不足 60 根的次新/长期停牌票
-    不进入买点与三步法判定，避免「缓存里有文件就算可用」造成的口径虚高。
-    """
-    cov = daily_coverage_asof(code, day)
-    return cov["bars"], cov["first"]
-
-
 def _market_first_impl(day: Optional[str] = None, *,
                        market_fetcher: Optional[Callable[[str], Any]] = None,
                        screen_runner: Optional[Callable[[List[Dict[str, Any]], str],

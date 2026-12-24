@@ -456,14 +456,6 @@ def record_assets(engine: str, mode: str, ok: bool,
         return dict(entry)
 
 
-def cached_assets(engine: str, mode: str = "live") -> Dict[str, Any]:
-    """读已缓存的资产快照（不连柜台），供状态视图使用。"""
-    eng, md = _key(engine, mode)
-    with _LOCK:
-        entry = dict(_ASSET.get((eng, md)) or {})
-    return _assets_view(entry)
-
-
 def asset_snapshot(engine: str, mode: str = "live",
                    dispatcher: Any = None) -> Dict[str, Any]:
     """只读账户资产并写台账（与持仓快照同一纪律：读失败 ≠ 零资产）。"""

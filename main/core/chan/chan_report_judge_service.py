@@ -187,13 +187,6 @@ def write_context(day: Any, payload: Dict[str, Any]) -> str:
     return str(path)
 
 
-def load_context(day: Any) -> Dict[str, Any]:
-    try:
-        return json.loads(_context_path(day).read_text(encoding="utf-8")) or {}
-    except (OSError, ValueError):
-        return {}
-
-
 # ---------------------------------------------------------------- 数据读取
 
 def _calendar() -> List[str]:

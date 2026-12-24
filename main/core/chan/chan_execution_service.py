@@ -79,13 +79,6 @@ def list_sheets(db, status: Optional[str] = None,
     return [_serialize(r) for r in rows]
 
 
-
-def get_sheet(sheet_id: int, db) -> Optional[Dict[str, Any]]:
-    from core.models import ChanOrderSheet
-    r = db.get(ChanOrderSheet, sheet_id)
-    return _serialize(r) if r else None
-
-
 def _serialize(r) -> Dict[str, Any]:
     return {
         "id": r.id, "trade_date": str(r.trade_date), "created_at": str(r.created_at),
