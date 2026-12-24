@@ -14414,7 +14414,7 @@ class LiveEngine:
                 result="rejected", reason="该组合策略无持仓")
             raise ManualActionError(
                 "组合 %s 策略 %s 无 %s 持仓" % (portfolio_id, ctx.strategy_id, code), 409)
-        if (getattr(portfolio, "sell_scope", "full") == "platform_only"
+        if (getattr(portfolio, "sell_scope", "platform_only") == "platform_only"
                 and int(getattr(pos, "platform_quantity", 0) or 0) <= 0):
             authorized = code in (getattr(portfolio, "sell_scope_authorized", set()) or set())
             if not authorized:

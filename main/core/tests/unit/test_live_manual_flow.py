@@ -388,6 +388,33 @@ def test_force_close_blocked_for_external_position_under_platform_only():
     assert actions[0].result == "blocked"
 
 
+def test_force_close_without_sell_scope_attr_defaults_platform_only():
+    """组合对象缺 ``sell_scope`` 属性时按 platform_only 处理（不代卖存量仓）。
+
+    口径来源：``live_sell_scope`` 配置默认 platform_only（
+    ``services/live_service.live_sell_scope``），引擎侧 ``getattr`` 兜底必须是
+    同一档位——旧的 "full" 兜底会让「属性缺失」这一异常态静默变成按整仓代卖。
+    """
+    factory, _ = _db_factory()
+    port, ctx = _portfolio()
+    del port.sell_scope  # 属性缺失（最小替身/老对象）
+    pos = Position(STOCK)
+    pos.quantity = 5300
+    pos.avg_cost = Decimal("10")
+    pos.platform_quantity = 0  # 平台一股未买 → 纯外部仓
+    ctx.positions[STOCK] = pos
+    engine, disp = _engine(factory, port, mode="manual")
+
+    try:
+        engine.force_close_position(1, STOCK)
+        assert False, "缺 sell_scope 属性时应按 platform_only 拒绝代卖"
+    except ManualActionError as exc:
+        assert exc.http_status == 409
+    assert disp.orders == []
+    actions = _query(factory, LiveManualAction)
+    assert len(actions) == 1 and actions[0].result == "blocked"
+
+
 def test_force_close_authorized_external_position_is_allowed():
     """已授权代卖：platform_only 下平台仓 0 也按整仓放行（不再 409）。"""
     factory, _ = _db_factory()
