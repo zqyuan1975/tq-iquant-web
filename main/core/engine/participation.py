@@ -408,6 +408,9 @@ class ParticipationBook:
             "fill_trades": 0,
             "filled_qty": 0,
             "expired_signals": 0,
+            #: 过期作废的真实股数（与 expired_signals 同源，买入/卖出分开）
+            "expired_qty": 0,
+            "sell_expired_qty": 0,
             "cancelled_signals": 0,
             "completed_signals": 0,
             #: 当日额度用尽而停止成交的次数（订单·日）＝「被当日额度卡住」
@@ -830,6 +833,9 @@ class ParticipationBook:
             self._reserve(key, remaining, last_price or day_open)
         if cfg.max_days > 0 and days_used >= cfg.max_days:
             self._stats["sell_expired_signals" if is_sell else "expired_signals"] += 1
+            # 过期股数（P1，2026-12-24）：详情页「残量过期 笔 / 股」的股数口径，
+            # 与笔数同源（每次都取真正被作废的残量 remaining），不另造数。
+            self._stats[pre + "expired_qty"] += remaining
             self._close_signal(item, "expired")
             if not is_sell:
                 self._reserved.pop(key, None)
@@ -915,6 +921,11 @@ class ParticipationBook:
         # （如 10 个卖出信号只结了 3 个且都完成 → 显示 100% 而非 30%）。
         out["sell_signals_total"] = sum(
             1 for it in self._signals.values() if it.get("side") == "SELL")
+        #: 卖出侧请求股数（详情页「完成率（股数）」的分母）：Σ 各 SELL 信号的
+        #: 原始请求量 origin_qty（信号创建时冻结，跨日顺延不重复计入）。
+        out["sell_requested_qty"] = sum(
+            int(it.get("origin_qty") or 0)
+            for it in self._signals.values() if it.get("side") == "SELL")
         signals_total = out["signals_total"]
         out.update({
             "model_version": PARTICIPATION_MODEL_VERSION,

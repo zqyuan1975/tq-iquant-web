@@ -429,3 +429,39 @@ def test_cancel_counts_buy_and_sell_signals_separately(tmp_path):
     res = book.result()
     assert res["cancelled_signals"] == 1          # 只含买入侧
     assert res["sell_cancelled_signals"] == 1     # 卖出侧独立计数
+
+
+# --------------------------------------------------------------------------
+# 16. 详情页三个「从未写入」字段的真实取值（P1，2026-12-24）
+# --------------------------------------------------------------------------
+
+def test_result_exposes_real_expired_qty_and_sell_requested_qty(tmp_path):
+    """``expired_qty`` / ``sell_expired_qty`` / ``sell_requested_qty`` 必须有真实值。
+
+    卖出请求 2500 股：TUE 成交 1000（额度）、WED 成交 1000 后达 max_days=2 →
+    残量 500 作废。故 expired_qty=0（买入侧未被牵连）、sell_expired_qty=500、
+    sell_requested_qty=2500（信号原始请求量），完成率（股数）= 2000/2500。
+    """
+    write_minute_file(tmp_path, CODE,
+                      five_min_rows(TUE) + five_min_rows(WED) + five_min_rows(THU),
+                      "lc5")
+    book = _book(tmp_path, ref={(CODE, TUE): 10000, (CODE, WED): 10000},
+                 cfg=_cfg(max_days=2))
+    order = _order(2500)
+    order.participation_first_day = TUE       # 引擎在首次尝试时登记信号首日
+    o2 = book.fill(order=order, day=TUE, day_volume=100000, day_open=None,
+                   lot=100, fill_fn=_FillLog(),
+                   bar_time=datetime(2026, 7, 28), side="SELL")
+    order.quantity = o2.remaining
+    order.participation_days_used = o2.days_used
+    o3 = book.fill(order=order, day=WED, day_volume=100000, day_open=None,
+                   lot=100, fill_fn=_FillLog(),
+                   bar_time=datetime(2026, 7, 29), side="SELL")
+    assert (o3.status, o3.filled_qty) == ("expired", 1000)
+
+    res = book.result()
+    assert res["sell_expired_signals"] == 1
+    assert res["sell_expired_qty"] == 500         # 真被作废的残量股数
+    assert res["sell_requested_qty"] == 2500      # 信号原始请求量
+    assert res["sell_filled_qty"] == 2000         # 完成率（股数）= 2000 / 2500
+    assert res["expired_qty"] == 0                # 买入侧计数不被卖出牵连

@@ -209,6 +209,8 @@ def test_cross_day_accumulation_then_expire(tmp_path):
     assert "participation_expired" in gates
     res = book.result()
     assert res["expired_signals"] == 1
+    # 真正被作废的残量股数（original 5000 − 成交 3000 = 2000），不是请求量与笔数
+    assert res["expired_qty"] == 2000
     assert res["filled_qty"] == 3000
     assert res["daily_participation_p50"] is not None
     assert res["price_source"]["vwap"] > 0
