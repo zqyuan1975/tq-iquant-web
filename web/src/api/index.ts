@@ -6925,8 +6925,9 @@ export async function getCADiagnostics(scope: CAAuditScope = {}) {
   return res.data.data
 }
 export async function batchCorporateActions(rows: Array<Record<string, unknown>>) {
-  const res = await api.post<ApiResponse<{ ok: boolean; added?: number }>>(
-    '/corporate-actions/batch', { rows })
+  // 后端 BatchReq 字段是 items（main/core/api/corporate_actions.py），返回 {created}
+  const res = await api.post<ApiResponse<{ created: number }>>(
+    '/corporate-actions/batch', { items: rows })
   return res.data.data
 }
 

@@ -456,7 +456,7 @@ async function doBatch() {
     })
     const { batchCorporateActions } = await import('../api/index')
     const r = await batchCorporateActions(rows)
-    batchMsg.value = `批量录入完成（added=${r.added ?? 0}）`
+    batchMsg.value = `批量录入完成（created=${r.created ?? 0}）`
     batchText.value = ''
   } catch (e: any) { batchMsg.value = e?.message || '批量录入失败' }
   finally { batchBusy.value = false }
