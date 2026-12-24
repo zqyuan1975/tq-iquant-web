@@ -29,6 +29,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent            # main/
 REPO = ROOT.parent                                # 仓库根
 WEB_DIST = REPO / "web" / "dist"
+WEB_SRC = REPO / "web" / "src"
 DIST_OUT = REPO / "dist" / "tq-iquant"            # 最终分发目录
 BUILD_OUT = REPO / "dist" / "build"               # Nuitka 输出中转
 NIGHT_BUILD_DIR = REPO / "dist" / "build" / "nuitka-build"
@@ -332,6 +333,23 @@ def copy_web(dist_dir: Path):
     """把最新 web/dist 刷进分发目录（先清旧目录，避免旧 hash chunk 残留）。"""
     if not WEB_DIST.exists():
         sys.exit(f"缺少前端构建产物：{WEB_DIST}（先在 web/ 下执行 npm run build）")
+
+    # 前端产物必须比源码新：web/src 里存在比 web/dist/index.html 更新的文件，
+    # 说明 dist 是旧构建（只改了源码没重建），打进包里就是「后端新契约 + 旧前端」。
+    # --web-only 与全量打包都会走这里，故断言放在复制动作之前。
+    index = WEB_DIST / "index.html"
+    if WEB_SRC.exists():
+        newest_src = max(
+            (f.stat().st_mtime for f in WEB_SRC.rglob("*") if f.is_file()),
+            default=0.0)
+        if newest_src > index.stat().st_mtime:
+            sys.exit(
+                "出包中止：web/src 有比 web/dist/index.html 更新的源文件"
+                "（src 最新 %s，dist 构建 %s），请先在 web/ 下执行 npm run build "
+                "重建前端，避免把旧前端打进包。"
+                % (datetime.datetime.fromtimestamp(newest_src).strftime("%Y-%m-%d %H:%M:%S"),
+                   datetime.datetime.fromtimestamp(
+                       index.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")))
 
     dest_web = dist_dir / "_internal" / "web" / "dist"
     if dest_web.exists():
