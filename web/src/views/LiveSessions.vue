@@ -102,7 +102,10 @@ function portfolioFormulas(pid: number): string {
 }
 
 const form = ref({
-  name: '', mode: 'simulation',
+  // 入口「+ 新建实盘」默认 live（页面标题就是实盘）；后端 create_session 的
+  // API 默认值仍是 simulation（脚本/接口调用行为不变），只改本入口默认值。
+  // 提交前有一次「将产生真实委托/真实资金」的确认（见 create()）。
+  name: '', mode: 'live',
   engine: 'tdx' as LiveEngineKey,
   execution_mode: 'alert' as LiveExecutionMode,
   // A1 资金池：off 默认；其余模式启动首 bar 按权重分配各组合虚拟现金
@@ -177,6 +180,13 @@ function advanceCloseTitle(s: LiveSessionItem): string {
   return `${base}；今日${d.done ? '已执行' : '未执行'}（${d.date}）。判定 ${d.judged}、委托 ${d.ordered}、成交 ${d.filled}、撤单 ${d.canceled}、跳过 ${d.skipped}、补跑 ${d.supplemented}、翻转 ${d.reversed}。` +
     '计数来自 advance_close_judgement / advance_close_order / advance_close_skipped / advance_close_recheck 台账。'
 }
+
+/** 实盘模式保存前确认（新建入口默认 live）：写明真实委托/真实资金。 */
+const LIVE_MODE_NOTICE = '本次新建的会话模式为「实盘」（mode=live）。\n\n'
+  + '· 执行模式为「自动 / 人工审批」时，信号会提交到真实柜台并产生真实委托；\n'
+  + '· 资金基准取真实账户总资产（只缩不放），占用的是真实资金；\n'
+  + '· 「影子 / 预警」不产生真实委托，但仍是实盘会话（真实行情 + 真实账户口径）。\n\n'
+  + '确认创建实盘会话？'
 
 /** time_stop_bars 归一：空串/非正数 → null，正整数透传。 */
 function normalizedTimeStopBars(raw: number | string | null | undefined): number | null {
@@ -1986,7 +1996,7 @@ function openCreate() {
   const engine = (!occ[preferred]
     ? preferred
     : (engines.find((e) => e.configured && !occ[e.key])?.key as LiveEngineKey | undefined)) || preferred
-  form.value = { name: '', mode: 'simulation', engine, execution_mode: 'alert', capital_pool_mode: 'off', capital_pool_rebalance_enabled: false, portfolio_ids: [], live_capital: null, signal_file_path: '', advance_close_enabled: false, advance_close_time: '14:51', intraday_mismatched_risk_enabled: null, gate_recheck_on_execute: false, pre_open_auction_enabled: null, pre_open_auction_end_time: '', pre_open_auction_price_bias_pct: null, pairing_plan_id: null, exit_mode: '', time_stop_bars: '' }
+  form.value = { name: '', mode: 'live', engine, execution_mode: 'alert', capital_pool_mode: 'off', capital_pool_rebalance_enabled: false, portfolio_ids: [], live_capital: null, signal_file_path: '', advance_close_enabled: false, advance_close_time: '14:51', intraday_mismatched_risk_enabled: null, gate_recheck_on_execute: false, pre_open_auction_enabled: null, pre_open_auction_end_time: '', pre_open_auction_price_bias_pct: null, pairing_plan_id: null, exit_mode: '', time_stop_bars: '' }
   createError.value = ''
   showCreate.value = true
   void loadPairingPlans()
@@ -2022,6 +2032,9 @@ async function create() {
   // 指增卫星口径提示（非阻塞）：组合在指增回测里按 hybrid/20 日 等口径跑，
   // 会话按自身模式（空=live）执行——只提示一次，确认后照常保存，不禁止。
   if (!confirmSatelliteMismatch(form.value.portfolio_ids, form.value.exit_mode)) return
+  // 实盘模式二次确认（2026-12-24）：入口默认已是 live，保存前明确「会产生真实
+  // 委托 / 占用真实资金」，避免把实盘当仿真。
+  if (form.value.mode === 'live' && !window.confirm(LIVE_MODE_NOTICE)) return
   const biasRaw = form.value.pre_open_auction_price_bias_pct
   const bias = (biasRaw === null || biasRaw === undefined || biasRaw === '')
     ? null : Number(biasRaw)
@@ -2039,7 +2052,7 @@ async function create() {
     // A1 软校验：目标引擎已被其它会话占用等提示（不阻断创建，但必须让用户看见）
     createWarnings.value = Array.isArray(res?.warnings) ? res.warnings : []
     showCreate.value = false
-    form.value = { name: '', mode: 'simulation', engine: defaultEngineKey(), execution_mode: 'alert', capital_pool_mode: 'off', capital_pool_rebalance_enabled: false, portfolio_ids: [], live_capital: null, signal_file_path: '', advance_close_enabled: false, advance_close_time: '14:51', intraday_mismatched_risk_enabled: null, gate_recheck_on_execute: false, pre_open_auction_enabled: null, pre_open_auction_end_time: '', pre_open_auction_price_bias_pct: null, pairing_plan_id: null, exit_mode: '', time_stop_bars: '' }
+    form.value = { name: '', mode: 'live', engine: defaultEngineKey(), execution_mode: 'alert', capital_pool_mode: 'off', capital_pool_rebalance_enabled: false, portfolio_ids: [], live_capital: null, signal_file_path: '', advance_close_enabled: false, advance_close_time: '14:51', intraday_mismatched_risk_enabled: null, gate_recheck_on_execute: false, pre_open_auction_enabled: null, pre_open_auction_end_time: '', pre_open_auction_price_bias_pct: null, pairing_plan_id: null, exit_mode: '', time_stop_bars: '' }
     load()
   } catch (e: any) {
     // 后端参数校验失败（名称空/资金≤0 等）返回 code!==0 → 拦截器 reject，
@@ -3232,7 +3245,13 @@ onUnmounted(() => {
                 :title="isAlert(s) ? '半自动预警：仅 TQ 行情 + send_warn 推送预警，不下单' : '全自动：按交易引擎下单'"
               >{{ executionModeLabel(s.execution_mode) }}</span>
               <span class="badge badge-gray" :title="isAlert(s) ? '预警模式：固定走通达信 TQ 行情计算信号，不下单' : '全自动：按交易引擎下单'">{{ engineLabel(s.engine) }}</span>
-              <span class="meta-mode" :title="`模式：${s.mode === 'simulation' ? '仿真' : '实盘'}`">{{ s.mode === 'simulation' ? '仿真' : '实盘' }}</span>
+              <!-- 模式徽标恒显示（2026-12-24）：入口默认 live，仿真/实盘必须一眼可辨，
+                   不能只在「非 live」时才渲染。 -->
+              <span class="badge" :class="s.mode === 'simulation' ? 'badge-gray' : 'badge-red'"
+                :title="s.mode === 'simulation'
+                  ? '模式：仿真（不产生真实委托，资金按仿真口径）'
+                  : '模式：实盘（执行模式为自动/审批时产生真实委托，占用真实资金）'"
+                data-test="session-mode-badge">模式：{{ s.mode === 'simulation' ? '仿真' : '实盘' }}</span>
               <span v-if="(s.exit_mode_effective || 'live') !== 'live'"
                 class="badge" :class="s.exit_mode_effective === 'signal' ? 'badge-red' : 'badge-orange'"
                 :title="exitModeBadgeTitle(s)"
@@ -3392,6 +3411,11 @@ onUnmounted(() => {
         实盘工作台
         <span v-if="watchedSessionId" style="font-size:13px;color:var(--ink-soft);font-weight:normal;margin-left:8px">
           聚焦：#{{ watchedSessionId }} {{ sessions.find((s) => s.id === watchedSessionId)?.name }}
+          <!-- 详情（工作台聚焦）同样恒显示模式徽标 -->
+          <span class="badge" style="margin-left:6px"
+            :class="sessions.find((s) => s.id === watchedSessionId)?.mode === 'simulation' ? 'badge-gray' : 'badge-red'"
+            data-test="workbench-mode-badge"
+          >模式：{{ sessions.find((s) => s.id === watchedSessionId)?.mode === 'simulation' ? '仿真' : '实盘' }}</span>
         </span>
       </h3>
       <div class="wb-tabs">
@@ -5009,7 +5033,7 @@ onUnmounted(() => {
       <h3>新建实盘</h3>
       <div class="modal-body">
       <label>名称</label><input v-model="form.name" placeholder="例如：模拟盘A" />
-      <label>模式</label><select v-model="form.mode"><option value="simulation">仿真</option><option value="live">实盘</option></select>
+      <label>模式<span class="label-note">（本入口默认实盘；仿真不产生真实委托）</span></label><select v-model="form.mode" data-field="create-mode"><option value="simulation">仿真</option><option value="live">实盘</option></select>
       <label>执行模式</label>
       <select v-model="form.execution_mode">
         <option value="alert">预警（半自动，仅 TQ 行情 + send_warn 推送，不下单）</option>

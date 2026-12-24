@@ -1089,6 +1089,8 @@ describe('LiveSessions.vue 新建实盘选组合', () => {
   it('新建实盘弹窗可多选组合策略,提交带 portfolio_ids', async () => {
     ;(getLiveSessions as any).mockResolvedValue([stoppedSession])
     ;(getPortfolios as any).mockResolvedValue(mockPortfolios)
+    // 入口默认 live（P2-8）→ 提交前有实盘确认
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
     const w = mount(LiveSessions)
     await flushPromises()
 
@@ -1098,15 +1100,20 @@ describe('LiveSessions.vue 新建实盘选组合', () => {
     expect(boxes.length).toBe(2)
     expect(w.text()).toContain('稳健组合')
     expect(w.text()).toContain('进取组合')
+    // 默认模式＝live（本入口）
+    expect((w.find('select[data-field="create-mode"]').element as HTMLSelectElement).value).toBe('live')
 
     await boxes[0].setValue(true)
     await boxes[1].setValue(true)
     await w.findAll('button').find((b) => b.text().includes('确认'))!.trigger('click')
     await flushPromises()
 
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    expect(String(confirmSpy.mock.calls[0][0])).toContain('真实委托')
     expect(createLiveSession).toHaveBeenCalledWith(expect.objectContaining({
-      name: '', mode: 'simulation', portfolio_ids: [1, 2],
+      name: '', mode: 'live', portfolio_ids: [1, 2],
     }))
+    confirmSpy.mockRestore()
     w.unmount()
   })
 
@@ -1288,7 +1295,7 @@ describe('LiveSessions.vue 实盘资金基准（live_capital）', () => {
     await flushPromises()
 
     expect(createLiveSession).toHaveBeenCalledWith(expect.objectContaining({
-      name: '', mode: 'simulation', portfolio_ids: [1],
+      name: '', mode: 'live', portfolio_ids: [1],
       live_capital: 1000000, baseline_mode: 'manual', baseline_value: 1000000,
     }))
     w.unmount()
@@ -3921,8 +3928,9 @@ describe('LiveSessions — 指增卫星口径提示（只提示，不硬拒绝�
     await w.findAll('button').find((b) => b.text().includes('确认'))!.trigger('click')
     await flushPromises()
 
-    // 退出模式一致 → 不再列模式差异，但资金口径必须讲清（非阻塞，确认后照常提交）
-    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    // 退出模式一致 → 不再列模式差异，但资金口径必须讲清（非阻塞，确认后照常提交）；
+    // 本入口默认 live，提交前另有实盘确认 → 共 2 次确认
+    expect(confirmSpy).toHaveBeenCalledTimes(2)
     const text = String(confirmSpy.mock.calls[0][0])
     expect(text).toContain('实盘不按核心:卫星比例分账')
     expect(text).toContain('会话基准 × 该组合权重')
@@ -3934,7 +3942,7 @@ describe('LiveSessions — 指增卫星口径提示（只提示，不硬拒绝�
     w.unmount()
   })
 
-  it('未选指增卫星组合 → 不弹口径确认', async () => {
+  it('未选指增卫星组合 → 不弹口径确认（仿真模式无实盘确认）', async () => {
     ;(getLiveSessions as any).mockResolvedValue([stoppedSession])
     ;(getPortfolios as any).mockResolvedValue([plainPortfolio])
     const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
@@ -3942,6 +3950,7 @@ describe('LiveSessions — 指增卫星口径提示（只提示，不硬拒绝�
     await flushPromises()
     await openCreate(w)
 
+    await w.find('select[data-field="create-mode"]').setValue('simulation')
     await w.findAll('input[data-portfolio-check]')[0].setValue(true)
     await w.findAll('button').find((b) => b.text().includes('确认'))!.trigger('click')
     await flushPromises()
@@ -3964,12 +3973,13 @@ describe('LiveSessions — 指增卫星口径提示（只提示，不硬拒绝�
     await w.findAll('button').find((b) => b.text().includes('确认'))!.trigger('click')
     await flushPromises()
 
-    // 两档配置都与 live 不一致 → 一次确认里列全，不重复弹
-    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    // 两档配置都与 live 不一致 → 一次口径确认里列全，不重复弹（之后另有实盘确认）
+    expect(confirmSpy).toHaveBeenCalledTimes(2)
     const text = String(confirmSpy.mock.calls[0][0])
     expect(text).toContain('指增回测中按 hybrid 20 日 执行')
     expect(text).toContain('指增回测中按 signal 5 日 执行')
     expect(text).toContain('当前会话按 live')
+    expect(text).toContain('资金口径')
     expect(text).toContain('继续保存')
     // 非阻塞：确认后正常提交（exit_mode 仍未显式设置 → null）
     expect(createLiveSession).toHaveBeenCalledWith(expect.objectContaining({
@@ -4025,6 +4035,58 @@ describe('LiveSessions — 指增卫星口径提示（只提示，不硬拒绝�
     expect(updateLiveSession).toHaveBeenCalledWith(stoppedSession.id, expect.objectContaining({
       exit_mode: 'trailing', time_stop_bars: null,
     }))
+    confirmSpy.mockRestore()
+    w.unmount()
+  })
+})
+
+describe('LiveSessions — 模式可见性（P2-8）', () => {
+  it('列表模式徽标恒显示（live 红 / simulation 灰），不只在非 live 时渲染', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([
+      { ...runningSession, mode: 'live' },
+      { ...stoppedSession, mode: 'simulation' },
+    ])
+    ;(getPortfolios as any).mockResolvedValue([])
+    const w = mount(LiveSessions)
+    await flushPromises()
+    const badges = w.findAll('[data-test="session-mode-badge"]')
+    expect(badges.length).toBe(2)
+    expect(badges[0].text()).toContain('实盘')
+    expect(badges[0].classes()).toContain('badge-red')
+    expect(badges[1].text()).toContain('仿真')
+    expect(badges[1].classes()).toContain('badge-gray')
+    w.unmount()
+  })
+
+  it('工作台聚焦标题同样显示模式徽标（详情常显）', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([{ ...runningSession, mode: 'live' }])
+    ;(getPortfolios as any).mockResolvedValue([])
+    const w = mount(LiveSessions)
+    await flushPromises()
+    const badge = w.find('[data-test="workbench-mode-badge"]')
+    expect(badge.exists()).toBe(true)
+    expect(badge.text()).toContain('实盘')
+    w.unmount()
+  })
+
+  it('实盘模式提交前确认：取消则不创建；文案写明真实委托/真实资金', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([stoppedSession])
+    ;(getPortfolios as any).mockResolvedValue([{ id: 1, name: '组合A' }])
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(false)
+    const w = mount(LiveSessions)
+    await flushPromises()
+    await w.findAll('button').find((b) => b.text().includes('新建实盘'))!.trigger('click')
+    await flushPromises()
+    await w.findAll('input[data-portfolio-check]')[0].setValue(true)
+    await w.findAll('button').find((b) => b.text().includes('确认'))!.trigger('click')
+    await flushPromises()
+
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    const text = String(confirmSpy.mock.calls[0][0])
+    expect(text).toContain('实盘')
+    expect(text).toContain('真实委托')
+    expect(text).toContain('真实资金')
+    expect(createLiveSession).not.toHaveBeenCalled()
     confirmSpy.mockRestore()
     w.unmount()
   })
