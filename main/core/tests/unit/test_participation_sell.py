@@ -38,6 +38,7 @@ MON = date(2026, 7, 27)
 TUE = date(2026, 7, 28)
 WED = date(2026, 7, 29)
 THU = date(2026, 7, 30)
+FRI = date(2026, 7, 31)
 
 CODE_A = CODE                  # 000001.SZ
 CODE_B = "000002.SZ"
@@ -267,3 +268,96 @@ def test_sell_after_close_risk_is_sliced_and_precedes_new_buys(tmp_path):
     b_days = sorted({_day(t) for t in trades
                      if t.stock_code == CODE_B and t.trade_type.value == "SELL"})
     assert b_days == [WED, THU]
+
+
+# --------------------------------------------------------------------------
+# 13. 卖出当日禁买必须随换日解除（P0 回归，2026-12-24）
+# --------------------------------------------------------------------------
+
+MON2 = date(2026, 8, 3)     # T+3
+TUE2 = date(2026, 8, 4)     # T+4：新的买入信号日
+WED2 = date(2026, 8, 5)     # T+5：该信号应当成交
+
+
+def _signals_hot(hot_days, days):
+    """只在 ``hot_days`` 当天给 1（OPEN 触发），其余日给 -1（不触发）。"""
+    cache = {}
+    for day in days:
+        cache[(1, CODE_A, datetime(day.year, day.month, day.day))] = [
+            {"name": "open_sig", "value": 1 if day in hot_days else -1}]
+    return cache
+
+
+def test_sell_ban_cleared_on_next_day_so_later_buy_signal_fills(tmp_path):
+    """某票 T 日触发卖出后，T+1~T+3 无任何卖出，T+5 的新买入信号必须正常成交。
+
+    时间轴（T = WED，卖出成交日）：TUE 建仓 2000 股，TUE 收盘跌到 9.05 触发
+    -5% 止损 → 卖出信号在 TUE 产生、WED 分片成交完，仓位归零；THU/FRI/MON2
+    （T+1~T+3）无任何卖出；TUE2（T+4）重新给出买入信号，T+5（WED2）必须成交。
+
+    旧实现把换日重置写在 ``if _sell_keys:`` 里面，只在「当日又出现卖出」时才
+    换日；TUE 之后不再有新的卖出，禁买集合便永久保留 TUE 的键，TUE2 的买单在
+    bar 上被当成「该票当日已触发卖出」直接丢弃（留痕
+    participation_buy_cancelled_by_sell），该票整段回测再也买不回来。
+    """
+    days = [MON, TUE, WED, THU, FRI, MON2, TUE2, WED2]
+    rows_by_code = {
+        CODE_A: [
+            _bar(MON, Decimal("10"), Decimal("10"), 20000),
+            _bar(TUE, Decimal("10"), Decimal("9.05"), 20000),
+            _bar(WED, Decimal("9.05"), Decimal("9.0"), 20000),
+            _bar(THU, Decimal("9.0"), Decimal("9.0"), 20000),
+            _bar(FRI, Decimal("9.0"), Decimal("9.0"), 20000),
+            _bar(MON2, Decimal("9.0"), Decimal("9.0"), 20000),
+            _bar(TUE2, Decimal("9.0"), Decimal("9.0"), 20000),
+            _bar(WED2, Decimal("9.0"), Decimal("9.0"), 20000),
+        ],
+    }
+    write_minute_file(tmp_path, CODE_A,
+                      five_min_rows(TUE, price=10.0, volume=1000)
+                      + five_min_rows(WED, price=9.0, volume=1000)
+                      + five_min_rows(WED2, price=9.0, volume=1000), "lc5")
+
+    port, ctx = _make_risk_portfolio(
+        daily_participation_enabled=True,
+        daily_participation_ratio=Decimal("0.10"),
+        participation_bar_share=Decimal("0.10"),
+        intraday_granularity="5m",
+        participation_max_days=3,
+        participation_min_slice_amount=Decimal("0"),
+        minute_root=str(tmp_path),
+    )
+    res = BacktestEngine().run(
+        port, klines=_klines_multi(rows_by_code),
+        signal_cache=_signals_hot({MON, TUE2}, days),
+        run_options={"minute_root": str(tmp_path)})
+
+    trades = res["trades"]
+
+    def _day(t):
+        return t.trade_time.date()
+
+    def _qty(rows):
+        return sum(t.quantity for t in rows)
+
+    # 前置：TUE 建仓 2000 股，T 日（WED）卖出 2000 股，仓位归零
+    assert _qty([t for t in trades
+                 if _day(t) == TUE and t.trade_type.value == "BUY"]) == 2000
+    assert _qty([t for t in trades
+                 if _day(t) == WED and t.trade_type.value == "SELL"]) == 2000
+
+    # T+1~T+3 无任何卖出（也无任何成交）：旧实现在这段期间无法解除禁买
+    assert [t for t in trades if _day(t) in (THU, FRI, MON2)] == []
+
+    # T+5（WED2）新买入信号必须成交：这是本回归的核心断言
+    wed2_buys = [t for t in trades
+                 if _day(t) == WED2 and t.trade_type.value == "BUY"]
+    assert _qty(wed2_buys) == 2000
+    assert len(wed2_buys) > 1                          # 参与率分片，不是单笔假成交
+    assert all(t.price == Decimal("9.0") for t in wed2_buys)
+    assert ctx.positions[CODE_A].quantity == 2000
+
+    # 唯一一条「被卖出撤单」留痕是 TUE 那笔残量买单；跨日不得再撤单
+    cancels = [(d["stock_code"], d["requested_qty"]) for d in res["decisions"]
+               if d["gate"] == "participation_buy_cancelled_by_sell"]
+    assert cancels == [(CODE_A, 4000)]

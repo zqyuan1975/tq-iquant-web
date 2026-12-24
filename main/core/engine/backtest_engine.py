@@ -1660,6 +1660,14 @@ class BacktestEngine:
                 # 绝不在卖出之后继续按旧买入意图买回——否则等于「先卖后买」自造
                 # 交易，且预留现金被长期占住。已成交部分不回滚。
                 if participation is not None and new_orders:
+                    # 换日重置必须无条件执行（P0，2026-12-24 修）：禁买集合只对
+                    # 「当日」有效，一旦跨日即清空。此前该重置被写在
+                    # ``if _sell_keys:`` 里面，只在「当日又出现卖出」时才换日，
+                    # 于是某票卖出后若之后不再有新的卖出信号，该键永久留在集合里，
+                    # 该票整段回测再也买不回来（跨日禁买本应是当日禁买）。
+                    if _ban_day != t.date():
+                        _ban_day = t.date()
+                        _banned_keys.clear()
                     _sell_keys = {
                         (int(_o.strategy_id), str(_o.stock_code))
                         for _o in new_orders
@@ -1668,12 +1676,9 @@ class BacktestEngine:
                     # 买卖仲裁（2026-12-24）：某票当日触发卖出后——
                     #   ① 该票所有未成交买单立即作废（含尚未进入参与率链路的在途
                     #      买单），留痕 participation_buy_cancelled_by_sell；
-                    #   ② 当日不再接受该票新买单（卖出优先、同票互斥）。
+                    #   ② 当日不再接受该票新买单（卖出优先、同票互斥）；次日解除。
                     # 已成交部分不回滚：卖出按真实持仓量成交，不追溯修改历史成本。
                     if _sell_keys:
-                        if _ban_day != t.date():
-                            _ban_day = t.date()
-                            _banned_keys.clear()
                         _banned_keys.update(_sell_keys)
                         _kept = []
                         for _o in deferred:
