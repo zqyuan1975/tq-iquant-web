@@ -284,3 +284,37 @@ def test_ensure_series_pools_records_change_before_replace():
         assert db.query(PoolChangeLog).filter_by(pool_id=pool_id).count() == 1
     finally:
         db.close()
+
+
+def test_status_bad_payload_logs_warning_and_keeps_tolerance(caplog):
+    """payload_json 损坏：汇总不中断（容错语义保留），但必须留 warning。"""
+    import logging
+
+    from core.selection import replay as replay_svc
+
+    class Row:
+        phase = "2024-04-30"
+        batch_key = "PIT"
+        status = "done"
+        error = None
+        payload_json = "{not-json"
+
+    class Query:
+        def filter(self, *a, **k):
+            return self
+
+        def order_by(self, *a, **k):
+            return self
+
+        def all(self):
+            return [Row()]
+
+    class Db:
+        def query(self, *a, **k):
+            return Query()
+
+    with caplog.at_level(logging.WARNING, logger="core.selection.replay"):
+        out = replay_svc.status(Db())
+    assert out["phases"][0]["done"] == 1
+    assert out["phases"][0]["counts"] is None
+    assert any("payload 解析失败" in r.message for r in caplog.records)

@@ -23,6 +23,7 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import logging
 import math
 import sys
 import time
@@ -42,6 +43,8 @@ from core.models.selection import (
 )
 from core.selection import engine, sector_pools
 from core.services import selection_run_service
+
+logger = logging.getLogger(__name__)
 
 #: 首批回放的 11 个季末（决策日；所有截断以此为上限）
 REPLAY_AS_OFS: Tuple[date, ...] = (
@@ -465,8 +468,12 @@ def status(db) -> dict:
                         item["warnings"].append(msg)
                 item["counts"] = {k: v for k, v in payload.items()
                                   if k != "warnings"}
-            except Exception:
-                pass
+            except Exception as exc:  # noqa: BLE001
+                # 容错语义不变（坏 payload 不影响进度汇总），但必须留痕：静默
+                # pass 会让「PIT 警告/计数一直上不了屏」无从排查。
+                logger.warning(
+                    "PIT 回放进度 payload 解析失败（phase=%s, batch=%s）：%s",
+                    row.phase, row.batch_key, exc)
     return {"run_id": PROGRESS_RUN_ID,
             "phases": [phases[key] for key in sorted(phases)],
             "finished": [key for key in sorted(phases)
