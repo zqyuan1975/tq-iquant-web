@@ -211,13 +211,29 @@ def test_serialize_strategy_includes_execution_config_with_fallbacks():
     db.close()
 
 
-def test_service_create_update_roundtrip_execution_config():
+def test_service_create_applies_defaults_update_omitted_keeps_current():
+    """创建仍按请求值落库；update 未携带执行配置 → **不覆盖现值**。
+
+    2026-12-24 行为变化：以下字段由「缺省回落模型默认值」统一为「未显式携带则
+    不覆盖」（与 rotation 等可选参数同口径）：
+    exposure_cap_enabled / max_order_amount / max_order_pct_equity /
+    requote_* / split_order_* / risk_timing / reversal_disposition / signal_*。
+
+    旧行为：``StrategyCreate(**_strategy_base(...))``（全默认）会把上面全部重置。
+    新行为：同一请求不携带这些键 → 库里现值原样保留。
+    """
     db = _db()
     pool_id, formula_id = _seed(db)
     req = StrategyCreate(
         requote_enabled=True, requote_max_attempts=3,
+        requote_price_mode="adaptive", requote_max_slippage_ticks=8,
         split_order_enabled=True, split_order_threshold=800000.0,
-        risk_timing="immediate", **_strategy_base(formula_id),
+        split_order_count=4, split_order_interval_jitter=True,
+        risk_timing="immediate", reversal_disposition="hold",
+        exposure_cap_enabled=True, max_order_amount=50000.0,
+        max_order_pct_equity=0.05,
+        signal_frequency="1d", signal_at="15:00",
+        **_strategy_base(formula_id),
     )
     data = create_strategy(db, pool_id, req)
     sid = data["id"]
@@ -225,14 +241,87 @@ def test_service_create_update_roundtrip_execution_config():
     assert data["requote_max_attempts"] == 3
     assert data["split_order_threshold"] == 800000.0
     assert data["risk_timing"] == "immediate"
+    assert data["reversal_disposition"] == "hold"
+    assert data["exposure_cap_enabled"] is True
+    assert data["max_order_amount"] == 50000.0
+    assert data["max_order_pct_equity"] == 0.05
+    assert data["signal_frequency"] == "1d"
+    assert data["signal_at"] == "15:00"
 
-    upd = StrategyCreate(**_strategy_base(formula_id))  # 全默认
+    upd = StrategyCreate(**_strategy_base(formula_id))  # 未携带任何执行配置
     data2 = update_strategy(db, pool_id, sid, upd)
+    assert data2["requote_enabled"] is True
+    assert data2["requote_max_attempts"] == 3
+    assert data2["requote_price_mode"] == "adaptive"
+    assert data2["requote_max_slippage_ticks"] == 8
+    assert data2["split_order_enabled"] is True
+    assert data2["split_order_threshold"] == 800000.0
+    assert data2["split_order_count"] == 4
+    assert data2["split_order_interval_jitter"] is True
+    assert data2["risk_timing"] == "immediate"
+    assert data2["reversal_disposition"] == "hold"
+    assert data2["exposure_cap_enabled"] is True
+    assert data2["max_order_amount"] == 50000.0
+    assert data2["max_order_pct_equity"] == 0.05
+    assert data2["signal_frequency"] == "1d"
+    assert data2["signal_at"] == "15:00"
+    db.close()
+
+
+def test_service_update_explicit_fields_override_current():
+    """update 显式携带执行配置 → 按值更新（含显式关闭 / 显式置空 / 显式 0）。"""
+    db = _db()
+    pool_id, formula_id = _seed(db)
+    data = create_strategy(db, pool_id, StrategyCreate(
+        exposure_cap_enabled=True, max_order_amount=50000.0,
+        max_order_pct_equity=0.05,
+        requote_enabled=True, requote_max_attempts=3,
+        requote_price_mode="adaptive", requote_max_slippage_ticks=8,
+        split_order_enabled=True, split_order_threshold=800000.0,
+        split_order_count=4, split_order_min_qty=100,
+        split_order_interval_seconds=5.0, split_order_interval_jitter=True,
+        split_order_volume_pct=0.1,
+        risk_timing="immediate", reversal_disposition="hold",
+        signal_frequency="1d", signal_at="15:00", signal_weekday=3,
+        signal_data_end="completed",
+        **_strategy_base(formula_id),
+    ))
+    sid = data["id"]
+
+    upd = StrategyCreate(
+        exposure_cap_enabled=False, max_order_amount=12000.0,
+        max_order_pct_equity=0.02,
+        requote_enabled=False, requote_max_attempts=0,
+        requote_price_mode="tick", requote_max_slippage_ticks=2,
+        split_order_enabled=False, split_order_threshold=1000.0,
+        split_order_count=None, split_order_min_qty=None,
+        split_order_interval_seconds=None, split_order_interval_jitter=False,
+        split_order_volume_pct=None,
+        risk_timing="next_day", reversal_disposition="close_next_open",
+        signal_frequency="1w", signal_at="09:00", signal_weekday=1,
+        signal_data_end="completed",
+        **_strategy_base(formula_id),
+    )
+    data2 = update_strategy(db, pool_id, sid, upd)
+    assert data2["exposure_cap_enabled"] is False
+    assert data2["max_order_amount"] == 12000.0
+    assert data2["max_order_pct_equity"] == 0.02
     assert data2["requote_enabled"] is False
-    assert data2["requote_max_attempts"] == 2
+    assert data2["requote_max_attempts"] == 0
+    assert data2["requote_price_mode"] == "tick"
+    assert data2["requote_max_slippage_ticks"] == 2
     assert data2["split_order_enabled"] is False
-    assert data2["split_order_threshold"] == 500000.0
+    assert data2["split_order_threshold"] == 1000.0
+    assert data2["split_order_count"] is None
+    assert data2["split_order_min_qty"] is None
+    assert data2["split_order_interval_seconds"] is None
+    assert data2["split_order_interval_jitter"] is False
+    assert data2["split_order_volume_pct"] is None
     assert data2["risk_timing"] == "next_day"
+    assert data2["reversal_disposition"] == "close_next_open"
+    assert data2["signal_frequency"] == "1w"
+    assert data2["signal_at"] == "09:00"
+    assert data2["signal_weekday"] == 1
     db.close()
 
 

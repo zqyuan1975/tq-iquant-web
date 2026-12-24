@@ -678,6 +678,12 @@ def _apply_strategy_fields(s: Strategy, req, is_update: bool = False) -> None:
             return
         setattr(s, attr, getattr(req, attr, default))
 
+    def _apply_opt_defaulted(attr: str, fallback) -> None:
+        """同 _apply_opt，但空值（None/""/0）回落 fallback（仅作用于应用那一刻）。"""
+        if provided is not None and attr not in provided:
+            return
+        setattr(s, attr, getattr(req, attr, None) or fallback)
+
     _apply_opt("rotation_enabled", False)
     _apply_opt("rotation_momentum_bars", 20)
     _apply_opt("rotation_hysteresis", 0.05)
@@ -691,47 +697,51 @@ def _apply_strategy_fields(s: Strategy, req, is_update: bool = False) -> None:
         if _mode not in ("inherit", "off", "on"):
             raise ValueError("market_gate_mode 需为 inherit/off/on")
     s.market_gate_mode = _mode or "inherit"
-    # #3 策略级敞口上限（默认关；缺省字段回落 False，保持旧请求行为不变）
-    s.exposure_cap_enabled = getattr(req, "exposure_cap_enabled", False)
-    # 单笔最大买入金额（None=不限；缺省字段回落 None，保持旧请求行为不变）
-    s.max_order_amount = getattr(req, "max_order_amount", None)
-    # 单笔权益比例上限（None=不限；缺省字段回落 None，保持旧请求行为不变）
-    s.max_order_pct_equity = getattr(req, "max_order_pct_equity", None)
-    # 不设持仓上限 + 动态等权（默认关）：update 仅在显式携带时改，避免把用户
-    # 已配置的等权参数用模型默认值静默重置（与 rotation 等可选参数同口径）。
+    # #3 策略级敞口上限（默认关）/ 单笔金额上限 / 权益比例上限
+    # 2026-12-24 统一为「保护型」语义：update 只应用请求**显式携带**
+    # （model_fields_set）的键，未携带保留现值。此前这一整段用
+    # ``getattr(req, x, default)`` 直接回填模型默认值——编辑弹窗漏传任一字段就会
+    # 把用户配置静默重置（与 rotation 等可选参数口径不一致）。新建路径
+    # （is_update=False）仍按模型默认值全量落库，行为不变。
+    _apply_opt("exposure_cap_enabled", False)
+    # 单笔最大买入金额（None=不限）
+    _apply_opt("max_order_amount", None)
+    # 单笔权益比例上限（None=不限）
+    _apply_opt("max_order_pct_equity", None)
+    # 不设持仓上限 + 动态等权（默认关）
     _apply_opt("unlimited_equal_weight_enabled", False)
     _apply_opt("single_position_cap_pct", 0.10)
     _apply_opt("single_position_cap_enforcement", "alert")
     _apply_opt("equal_weight_min_position_amount", 2000.0)
     _apply_opt("equal_weight_batch_version", "eqw_v1")
-    # 实盘执行配置（批次1；缺省字段回落默认，保持旧请求行为不变）
-    s.requote_enabled = getattr(req, "requote_enabled", False)
-    s.requote_max_attempts = getattr(req, "requote_max_attempts", 2)
-    # 风控卖单追价（2026-11-25）：None=沿用默认（0/0=关闭，不让价也不重下）；
-    # update 仅显式携带才改（与 rotation 等可选参数同口径，避免静默重置）。
+    # 实盘执行配置（批次1）：重下/拆单/风控时点，同上走保护型语义
+    _apply_opt("requote_enabled", False)
+    _apply_opt("requote_max_attempts", 2)
+    # 风控卖单追价（2026-11-25）：None=沿用默认（0/0=关闭，不让价也不重下）
     _apply_opt("risk_chase_ticks", None)
     _apply_opt("risk_chase_max_attempts", None)
     if s.risk_chase_ticks is None:
         s.risk_chase_ticks = 0
     if s.risk_chase_max_attempts is None:
         s.risk_chase_max_attempts = 0
-    s.split_order_enabled = getattr(req, "split_order_enabled", False)
-    s.split_order_threshold = getattr(req, "split_order_threshold", 500000.0)
+    _apply_opt("split_order_enabled", False)
+    _apply_opt("split_order_threshold", 500000.0)
     # H3/H4：None 表示沿用默认推导（切片笔数/最小量/间隔/量比）
-    s.split_order_count = getattr(req, "split_order_count", None)
-    s.split_order_min_qty = getattr(req, "split_order_min_qty", None)
-    s.split_order_interval_seconds = getattr(req, "split_order_interval_seconds", None)
-    s.split_order_interval_jitter = getattr(req, "split_order_interval_jitter", False)
-    s.split_order_volume_pct = getattr(req, "split_order_volume_pct", None)
-    s.requote_price_mode = getattr(req, "requote_price_mode", None) or "tick"
-    s.requote_max_slippage_ticks = getattr(req, "requote_max_slippage_ticks", 5) or 5
-    s.risk_timing = getattr(req, "risk_timing", None) or "next_day"
-    s.reversal_disposition = (
-        getattr(req, "reversal_disposition", None) or "close_next_open")
-    s.signal_frequency = getattr(req, "signal_frequency", None)
-    s.signal_at = getattr(req, "signal_at", None)
-    s.signal_weekday = getattr(req, "signal_weekday", None)
-    s.signal_data_end = getattr(req, "signal_data_end", None)
+    _apply_opt("split_order_count", None)
+    _apply_opt("split_order_min_qty", None)
+    _apply_opt("split_order_interval_seconds", None)
+    _apply_opt("split_order_interval_jitter", False)
+    _apply_opt("split_order_volume_pct", None)
+    # 追价价源/滑点上限/风控时点/反转处置：显式携带空值才回落保守默认
+    _apply_opt_defaulted("requote_price_mode", "tick")
+    _apply_opt_defaulted("requote_max_slippage_ticks", 5)
+    _apply_opt_defaulted("risk_timing", "next_day")
+    _apply_opt_defaulted("reversal_disposition", "close_next_open")
+    # 预警调度（None=按周期默认推导）
+    _apply_opt("signal_frequency", None)
+    _apply_opt("signal_at", None)
+    _apply_opt("signal_weekday", None)
+    _apply_opt("signal_data_end", None)
 
 
 def portfolio_exists(db: Session, pid: int) -> bool:
