@@ -10,7 +10,9 @@
 
 检查项（7 项，每项返回 ok / detail / level）：
   1. 端口暴露：uvicorn 绑定 127.0.0.1（安全）vs 0.0.0.0（危险→阻拦级）
-  2. 外联白名单：当前进程出站连接限定 TDX 行情主站 + 本机桥 + webhook 白名单
+  2. 外联白名单：当前配置的出站目标（TDX 行情主站 / iquant 桥 / 掘金桥 /
+     webhook / SMTP / 代理）必须落在「本机回环 + 已配置 TDX 主站 + 已配置
+     webhook 域名」内（越界 → warning 级，只预警不阻拦新会话）
   3. 告警外发状态：notify.enabled=true 表示有外发数据流（信息级，非风险）
   4. 配置指纹：config.yaml SHA256 与上次快照比对（变更→预警）
   5. vendor 代码完整性：关键文件 SHA256 与 git HEAD 记录比对（漂移→阻拦级）
@@ -34,52 +36,136 @@ logger = logging.getLogger("core.services.security_guard")
 MAIN = Path(__file__).resolve().parent.parent.parent  # main/
 ROOT = MAIN.parent  # 项目根
 
+# 回环主机名（本机桥/本机服务），与 ipaddress.is_loopback 一并视为白名单内
+_LOOPBACK_NAMES = {"localhost", "localhost.localdomain"}
+
+
+def _url_host(url: Any) -> str:
+    """URL / ``host:port`` / 裸主机名 → 小写主机名（空值或非法串返回空串）。"""
+    raw = str(url or "").strip()
+    if not raw:
+        return ""
+    if "://" not in raw:
+        raw = "//" + raw
+    try:
+        from urllib.parse import urlsplit
+        return (urlsplit(raw).hostname or "").strip().lower()
+    except ValueError:
+        return ""
+
+
+def _is_loopback(host: str) -> bool:
+    """本机回环：localhost / 127.0.0.0/8 / ::1。"""
+    if not host:
+        return False
+    if host in _LOOPBACK_NAMES:
+        return True
+    try:
+        import ipaddress
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _tdx_hosts(section: Any) -> List[str]:
+    """TDX 行情主站主机名（环境变量 ``TQ_MINUTE_HOSTS`` > 配置 > 内置默认）。"""
+    try:
+        from core.services.minute_download.hosts import load_host_pool
+        pool = load_host_pool(section if isinstance(section, dict) else None)
+        return [str(host) for host, _port in pool.candidates()]
+    except Exception:  # noqa: BLE001 — 主站模块异常不得让安全检查整体失效
+        return []
+
+
 # 外联白名单：全部从 config.yaml 动态识别，不硬编码
 # （TDX 行情主站 IP ← live.minute_download.hosts；webhook 域名 ← notify.*；
-#   SMTP ← notify.email.smtp_host；通达信路径 ← tdx_path）
+#   SMTP ← notify.email.smtp_host）
 def _known_external_hosts() -> Tuple[set, set]:
     """从 config.yaml 动态收集外联白名单 → (allowed_ips, allowed_domains)。"""
-    from core.services.minute_download import load_host_pool
     cfg = load_config() or {}
     ips: set = set()
     domains: set = set()
 
-    # ① TDX 行情主站（minute_download hosts 段 / 环境变量 / 内置默认）
+    # ① TDX 行情主站（环境变量 > minute_download hosts 段 > 内置默认）
     section = (cfg.get("live") or {}).get("minute_download") or {}
-    try:
-        from core.services.minute_download.hosts import parse_hosts
-        configured = parse_hosts(section.get("hosts")) if section.get("hosts") else None
-        if configured:
-            for host, _port in configured:
-                ips.add(str(host))
-    except Exception:  # noqa: BLE001
-        pass
-    # 内置默认也纳入白名单（这些是公开通达信行情主站，用户可在 config 替换）
-    try:
-        from core.services.minute_download.hosts import DEFAULT_HOSTS
-        for host, _port in DEFAULT_HOSTS:
-            ips.add(str(host))
-    except Exception:  # noqa: BLE001
-        pass
+    ips.update(_tdx_hosts(section))
 
-    # ② 告警外发 webhook 域名（用户在 config.yaml notify.webhook_url 自行配置）
+    # ② 告警外发 webhook 域名（飞书 + 企微，用户在 config.yaml notify.* 配置）
     notify = cfg.get("notify") or {}
-    for key in ("webhook_url",):
-        url = str(notify.get(key) or "")
-        if url.startswith("https://") or url.startswith("http://"):
-            domain = url.split("/")[2] if "/" in url[8:] else url[8:].split("/")[0]
-            domains.add(domain)
-    wecom_url = str((notify.get("wecom") or {}).get("webhook_url") or "")
-    if wecom_url.startswith("https://"):
-        domains.add(wecom_url.split("/")[2])
+    webhook_host = _url_host(notify.get("webhook_url"))
+    if webhook_host:
+        domains.add(webhook_host)
+    wecom_host = _url_host((notify.get("wecom") or {}).get("webhook_url"))
+    if wecom_host:
+        domains.add(wecom_host)
 
     # ③ SMTP 主机（邮件告警渠道）
     email = notify.get("email") or {}
-    smtp_host = str(email.get("smtp_host") or "")
+    smtp_host = _url_host(email.get("smtp_host"))
     if smtp_host:
         domains.add(smtp_host)
 
     return ips, domains
+
+
+def _outbound_targets(cfg: dict) -> List[Tuple[str, str]]:
+    """实际会发起外联的 (来源说明, 主机) 清单（空主机已过滤）。"""
+    targets: List[Tuple[str, str]] = []
+    live = cfg.get("live") or {}
+    for host in _tdx_hosts(live.get("minute_download") or {}):
+        targets.append(("TDX 行情主站", str(host).lower()))
+
+    bridge = cfg.get("iquant_bridge") or {}
+    for leg in ("simulation", "live"):
+        targets.append(("iquant 桥 %s" % leg,
+                        _url_host((bridge.get(leg) or {}).get("base_url"))))
+    targets.append(("掘金桥", _url_host((cfg.get("goldminer") or {}).get("base_url"))))
+
+    account = (cfg.get("chan") or {}).get("account") or {}
+    targets.append(("缠论 QMT 真实资金桥", _url_host(account.get("iquant_live_url"))))
+    targets.append(("缠论 QMT 仿真桥", _url_host(account.get("iquant_simulation_url"))))
+    targets.append(("缠论掘金桥", _url_host(account.get("goldminer_url"))))
+
+    notify = cfg.get("notify") or {}
+    targets.append(("告警 webhook", _url_host(notify.get("webhook_url"))))
+    targets.append(("企微 webhook",
+                    _url_host((notify.get("wecom") or {}).get("webhook_url"))))
+    targets.append(("邮件 SMTP", _url_host((notify.get("email") or {}).get("smtp_host"))))
+
+    # 代理：环境变量是真实出站路径（进程内未使用自有代理配置）
+    for key in ("HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+                "http_proxy", "https_proxy", "all_proxy"):
+        targets.append(("代理 %s" % key, _url_host(os.environ.get(key))))
+
+    return [(source, host) for source, host in targets if host]
+
+
+def check_external_hosts() -> Dict[str, Any]:
+    """外联白名单：出站目标限定本机回环 + 已配置 TDX 主站 + 已配置 webhook/SMTP。
+
+    白名单本身来自当前配置，因此越界一律返回 warning（只预警、不阻拦新会话/
+    新回测）：配置扩容是同一次变更，不该在修复过程中把业务全线拦死。
+    """
+    cfg = load_config() or {}
+    allowed_ips, allowed_domains = _known_external_hosts()
+    targets = _outbound_targets(cfg)
+    unexpected: List[str] = []
+    for source, host in targets:
+        if _is_loopback(host) or host in allowed_ips:
+            continue
+        if any(host == d or host.endswith("." + d)
+               for d in allowed_domains if d):
+            continue
+        unexpected.append("%s → %s" % (source, host))
+    if unexpected:
+        return {"ok": False,
+                "detail": "外联地址不在白名单（%d 处）：%s——请确认是否为预期外联，"
+                          "并在 config.yaml 的 live.minute_download.hosts / "
+                          "notify.* 内登记" % (len(unexpected), "；".join(unexpected)),
+                "level": "warning"}
+    return {"ok": True,
+            "detail": "外联端点 %d 个均在本机回环/TDX 主站/webhook 白名单内" % len(targets),
+            "level": "info"}
 
 
 # vendor 完整性守护：动态发现全部 .py 文件（不硬编码清单）
@@ -308,10 +394,15 @@ def check_ledger_integrity(db) -> Dict[str, Any]:
 
 
 def run_all_checks(db=None) -> List[Dict[str, Any]]:
-    """运行全部安全检查，返回 [{check, ok, detail, level}] 列表。"""
+    """运行全部安全检查，返回 [{check, ok, detail, level}] 列表。
+
+    与模块头部声明的 7 项一一对应；第 7 项「账本完整性」需要传入 ``db`` 才执行
+    （无 db 时返回 6 项）。
+    """
     results: List[Dict[str, Any]] = []
     checks = [
         ("端口暴露", check_port_exposure),
+        ("外联白名单", check_external_hosts),
         ("告警外发", check_notify_external),
         ("配置指纹", check_config_fingerprint),
         ("vendor 完整性", check_vendor_integrity),
