@@ -1122,19 +1122,30 @@ const memberRows = ref<Array<{ id: number; stock_code: string; effective_from: s
 const newMemberCode = ref('')
 const newMemberFrom = ref('')
 const stockPools = ref<Array<{ id: number; name: string }>>([])
+const stockPoolsError = ref('')
+const membersError = ref('')
 async function loadStockPools() {
   try {
     const { api } = await import('../api/index')
     const r = await api.get('/stock-pools')
     stockPools.value = (r.data?.data || []) as Array<{ id: number; name: string }>
-  } catch { stockPools.value = [] }
+    stockPoolsError.value = ''
+  } catch (e: any) {
+    // 加载失败不能当成「没有池」：留错误态，避免用户以为池子是空的
+    stockPools.value = []
+    stockPoolsError.value = errMsg(e)
+  }
 }
 async function loadMembers(poolId: number) {
   memberPoolId.value = poolId
   try {
     const { listMemberships } = await import('../api/index')
     memberRows.value = await listMemberships(poolId)
-  } catch { memberRows.value = [] }
+    membersError.value = ''
+  } catch (e: any) {
+    memberRows.value = []
+    membersError.value = errMsg(e)
+  }
 }
 async function addMember() {
   if (!memberPoolId.value || !newMemberCode.value || !newMemberFrom.value) return
@@ -2354,6 +2365,9 @@ async function delMember(mid: number) {
             <option v-for="sp in stockPools" :key="sp.id" :value="sp.id">{{ sp.name }}</option>
           </select>
         </div>
+        <p v-if="stockPoolsError" class="hint" style="color:var(--red)" data-test="member-pools-error">
+          股票池列表加载失败：{{ stockPoolsError }}
+        </p>
         <div v-if="memberPoolId && memberRows.length" style="margin-top:8px">
           <div class="card table-wrap">
             <table>
@@ -2369,6 +2383,13 @@ async function delMember(mid: number) {
             </table>
           </div>
         </div>
+        <p v-else-if="memberPoolId && membersError" class="hint" style="color:var(--red)"
+           data-test="member-rows-error">
+          成员加载失败：{{ membersError }}
+        </p>
+        <p v-else-if="memberPoolId" class="hint" data-test="member-rows-empty">
+          该池暂无成员记录（接口正常返回空）
+        </p>
         <div v-if="memberPoolId" class="form-row" style="margin-top:8px">
           <input v-model="newMemberCode" placeholder="6 位代码" style="width:100px" />
           <input v-model="newMemberFrom" type="date" />
