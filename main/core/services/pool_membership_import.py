@@ -6,8 +6,11 @@
     index_code,pool_name,code,name,in_date,out_date,source,quality
 
 - ``out_date`` 为空或 2099-12-31 → 开放区间（延续至今）
-- ``quality`` 写入 note：``pit_complete``（纳入日 + 调出日齐全）/
+- ``quality`` 同时写 ``note``（老口径兼容）与 ``quality`` 列（2026-12-24 新增，
+  PIT 快照的判定依据）：``pit_complete``（纳入日 + 调出日齐全）/
   ``in_date_only``（只有纳入日，已调出的老成分仍按在池处理，历史回测偏宽松）
+- ``import_batch`` 列写本次批次标识（CSV 文件名），可回溯「某行从哪份文件进来」；
+  ``source`` 仍是粗粒度 ``index_history``，不改写
 - 导入某池历史前先清掉该池的快照段（source=index_snapshot/index_sync），避免与
   历史区间重叠；历史段按 (code, in_date) 幂等 upsert
 - 非法行（缺 code/in_date、out_date 早于 in_date、同一区间重复）跳过并计数
@@ -85,8 +88,13 @@ def import_memberships(
     rows: Sequence[Dict[str, Any]],
     *,
     replace_snapshot: bool = True,
+    import_batch: Optional[str] = None,
 ) -> Dict[str, Dict[str, Any]]:
-    """按指数代码定位股票池并写库；返回每个池的导入统计。"""
+    """按指数代码定位股票池并写库；返回每个池的导入统计。
+
+    ``quality`` 同时落 ``note``（老口径兼容）与 ``quality`` 列；``import_batch``
+    落本次批次标识（CSV 文件名），两列都不改 ``source``。（2026-12-24）
+    """
     pools = {
         p.index_code: p
         for p in db.query(StockPool).filter(StockPool.source == "tq_index").all()
@@ -123,12 +131,17 @@ def import_memberships(
                     effective_to=item["to"],
                     source="index_history",
                     note=item["quality"],
+                    quality=item["quality"],
+                    import_batch=import_batch,
                 ))
                 added += 1
             else:
                 row.effective_to = item["to"]
                 if item["quality"]:
                     row.note = item["quality"]
+                    row.quality = item["quality"]
+                if import_batch:
+                    row.import_batch = import_batch
                 updated += 1
         db.commit()
         stats[idx] = {"pool_id": pool.id, "imported": added, "updated": updated}
@@ -141,7 +154,8 @@ def import_membership_csv(
     with open(path, encoding="utf-8-sig", newline="") as f:
         rows = list(csv.DictReader(f))
     parsed = parse_membership_rows(rows, index_code=index_code)
-    stats = import_memberships(db, parsed["rows"])
+    # 批次标识用文件名：同一份 CSV 重复导入可追溯到同一批次
+    stats = import_memberships(db, parsed["rows"], import_batch=Path(path).name)
     return {
         "file": str(path),
         "parsed": len(parsed["rows"]),

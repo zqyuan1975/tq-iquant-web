@@ -6,7 +6,8 @@
     python scripts/import_pool_memberships.py --file x.csv --index-code 000905
 
 CSV 至少包含 code + in_date；out_date 为空或 2099-12-31 视为开放区间；
-quality 写入 note（pit_complete / in_date_only），供详情页与报告标注口径。
+quality 同时写入 note（兼容）与 quality 列，批次（CSV 文件名）写 import_batch，
+供详情页与报告标注口径。
 """
 
 import argparse

@@ -28,6 +28,11 @@ class StockPoolMembership(Base):
     # manual = 手工维护；sync = 通达信同步（回填为 backfill）
     source = Column(String(20), nullable=False, default="manual")
     note = Column(String(200), nullable=True)
+    # 口径（2026-12-24）：从 CSV ``quality`` 落列（pit_complete / in_date_only）。
+    # 存量行为 NULL = 口径未知（不回退成 complete），note 里的自由文本不再参与判定。
+    quality = Column(String(20), nullable=True)
+    # 导入批次（CSV 文件名等可追溯标识）；NULL = 非 CSV 导入（手工/同步/回填）
+    import_batch = Column(String(40), nullable=True)
 
     __table_args__ = (
         UniqueConstraint(
