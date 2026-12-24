@@ -6,7 +6,7 @@ import logging
 import os
 
 from core.db import init_db, SessionLocal
-from core.config import load_config
+from core.config import ensure_shanghai_timezone, load_config
 from core.version import APP_VERSION
 from core.api.stock_pools import router as stock_pools_router
 from core.api.corporate_actions import router as corporate_actions_router
@@ -59,6 +59,19 @@ logger = logging.getLogger(__name__)
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     setup_logging()
+    # 时区口径收口：启动期把进程时区钉到 Asia/Shanghai（tzset 可用时真正生效），
+    # 并把结果写进启动日志。系统时区非上海只告警、不阻止启动——边界判定另有
+    # now_shanghai()/today_shanghai() 兜底（不依赖本机时区）。
+    try:
+        _tz = ensure_shanghai_timezone()
+        logger.info(
+            "时区口径：边界按 %s 计算，进程时区 %s（applied=%s）",
+            _tz["effective"]["label"], _tz["process"]["label"], _tz["applied"])
+        if _tz.get("warning"):
+            logger.warning("%s", _tz["warning"])
+    except Exception:  # noqa: BLE001 — 时区设置失败不得阻断启动
+        logger.warning("启动期时区设置异常（已忽略，边界仍按 now_shanghai 计算）",
+                       exc_info=True)
     # 记录本次进程的实际监听端口 / pid / 版本到 data/runtime/server.json：
     # 打包版端口动态（8888~8898），自愈父进程与第二次双击都靠它找到本实例。
     runtime.mark_serving(runtime.resolve_bound_port())

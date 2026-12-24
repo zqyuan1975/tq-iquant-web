@@ -4,6 +4,7 @@ import logging
 import os
 import sys
 import threading
+import time as _time
 from pathlib import Path
 from typing import List, Optional
 from urllib.parse import urlparse
@@ -11,6 +12,12 @@ from urllib.parse import urlparse
 import yaml
 
 logger = logging.getLogger(__name__)
+
+#: A 股交易日/交易时段/「今天」的口径时区。部署机（含 UTC 容器/云主机）本机时区
+#: 不是它，naive 时间就会差 8 小时、跨日边界差一天，故启动期强制并打进启动日志。
+SHANGHAI_TZ_NAME = "Asia/Shanghai"
+#: Asia/Shanghai 现行恒为 UTC+8（无夏令时），用固定偏移即可判定本机是否已是上海时区。
+SHANGHAI_OFFSET_MINUTES = 480
 
 #: QMT 桥现网端口（股票账户）：config.yaml 与 packaging/config.template.yaml
 #: 的 simulation / live 两条腿均指向 8790；8791 为信用账户腿（不使用）。
@@ -992,6 +999,103 @@ def _deep_merge(base: dict, override: dict) -> dict:
         else:
             merged[k] = v
     return merged
+
+
+def _tz_label(tz: str, offset_minutes: Optional[int]) -> str:
+    """时区可读标签：``Asia/Shanghai(UTC+08:00)`` / ``local(UTC+00:00)``。"""
+    if offset_minutes is None:
+        return str(tz)
+    sign = "+" if offset_minutes >= 0 else "-"
+    hours, minutes = divmod(abs(int(offset_minutes)), 60)
+    return "%s(UTC%s%02d:%02d)" % (tz, sign, hours, minutes)
+
+
+def _local_tz_snapshot() -> dict:
+    """进程**本机**时区快照（naive ``datetime.now()`` 实际所在时区）。
+
+    Windows 无 ``time.tzset``，TZ 环境变量改不动进程时区，因此以本机当前 UTC
+    偏移为准判定「是否已是上海时区」，TZ 变量只用于日志说明来源。
+    """
+    offset = None
+    try:
+        delta = datetime.datetime.now().astimezone().utcoffset()
+        if delta is not None:
+            offset = int(delta.total_seconds() // 60)
+    except Exception:  # noqa: BLE001 — 取不到偏移不影响启动（按未知处理）
+        offset = None
+    tz = os.environ.get("TZ") or "local"
+    return {
+        "tz": tz,
+        "offset_minutes": offset,
+        "label": _tz_label(tz, offset),
+        "tzname": tuple(getattr(_time, "tzname", ()) or ()),
+    }
+
+
+def ensure_shanghai_timezone(tz_name: str = SHANGHAI_TZ_NAME) -> dict:
+    """启动期把进程时区钉到 Asia/Shanghai（tzset 可用时真正生效），返回诊断信息。
+
+    目标：部署机系统时区不是上海时，**交易日边界、PIT 区间、覆盖率新鲜度、跨日
+    判定**也不会差一天/差 8 小时。两道保险各管一段：
+
+    1. 本函数：``time.tzset`` 可用（Linux/macOS）时写 ``TZ`` 并 tzset，让进程内
+       所有 naive ``datetime.now()``（含第三方库）回到上海时间；
+    2. ``core.engine.live.timing.now_shanghai()/today_shanghai()``：不依赖本机
+       时区，显式按 UTC+8 换算——Windows（无 tzset）与容器（TZ 被镜像覆盖）场景
+       靠它兜底，边界判定一律走它。
+
+    ``tzset`` 不可用（Windows）时退化为 ZoneInfo 校验/取偏移，只写 ``TZ`` 供子进程
+    使用，**绝不抛异常**（时区设置失败不得阻止启动）。返回：
+
+    - ``applied``：``unchanged``（本机已是 +08:00，零改动）/ ``tzset`` /
+      ``env_only``（无 tzset，仅写 TZ）/ ``failed``（tzset 抛异常）；
+    - ``process``：进程 naive 时间实际所在时区快照；
+    - ``effective``：边界判定口径（恒为 Asia/Shanghai，含偏移与标签）；
+    - ``warning``：进程时区最终仍非上海时的告警文案（调用方记 WARNING 即可）。
+    """
+    process_before = _local_tz_snapshot()
+    applied = "unchanged"
+    if process_before["offset_minutes"] != SHANGHAI_OFFSET_MINUTES:
+        os.environ["TZ"] = tz_name
+        tzset = getattr(_time, "tzset", None)
+        if tzset is None:
+            applied = "env_only"
+        else:
+            try:
+                tzset()
+                applied = "tzset"
+            except Exception:  # noqa: BLE001 — 切换失败按本机时区继续启动
+                applied = "failed"
+    process = _local_tz_snapshot()
+
+    # 边界口径恒为上海：偏移以 ZoneInfo 为准（取不到则按现行固定 +8）。
+    target_offset = SHANGHAI_OFFSET_MINUTES
+    try:
+        from zoneinfo import ZoneInfo
+        delta = datetime.datetime.now(ZoneInfo(tz_name)).utcoffset()
+        if delta is not None:
+            target_offset = int(delta.total_seconds() // 60)
+    except Exception:  # noqa: BLE001 — 无 tzdata 时按固定偏移兜底（现行即为 +8）
+        pass
+
+    warning = None
+    if process["offset_minutes"] != SHANGHAI_OFFSET_MINUTES:
+        warning = (
+            "进程时区不是 %s（本机 %s，applied=%s）：naive datetime.now() 仍按本机时区"
+            "取值；交易边界口径已统一走 now_shanghai()/today_shanghai()（UTC%+d 分钟），"
+            "跨日/PIT/新鲜度不受影响，仅未收敛的第三方 naive 时间可能偏差"
+            % (tz_name, process["label"], applied, target_offset))
+    return {
+        "ok": True,
+        "applied": applied,
+        "process": process,
+        "effective": {
+            "tz": tz_name,
+            "offset_minutes": target_offset,
+            "label": _tz_label(tz_name, target_offset),
+        },
+        "warning": warning,
+    }
 
 
 def load_config(config_path: Optional[str] = None) -> dict:
