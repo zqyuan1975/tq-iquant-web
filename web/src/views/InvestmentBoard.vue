@@ -116,6 +116,20 @@ const notComputed = computed(() => {
   return Number(s.industries?.insufficient || 0) + Number(s.stocks?.insufficient || 0)
 })
 
+// 「暂不计算」的代码明细（后端每类最多返回前 20 个）
+const showInsufficientCodes = ref(false)
+const insufficientDetail = computed(() => {
+  const s: any = latestRun.value?.stats
+  const ind: string[] = Array.isArray(s?.industries?.insufficient_codes)
+    ? s.industries.insufficient_codes : []
+  const stk: string[] = Array.isArray(s?.stocks?.insufficient_codes)
+    ? s.stocks.insufficient_codes : []
+  return {
+    industries: { total: Number(s?.industries?.insufficient || 0), codes: ind },
+    stocks: { total: Number(s?.stocks?.insufficient || 0), codes: stk },
+  }
+})
+
 // partial/running 时轮询 summary：补跑成功后提示与状态自动消失，无需手动刷新
 let summaryTimer: ReturnType<typeof setInterval> | null = null
 let summaryTicks = 0
@@ -335,10 +349,33 @@ onUnmounted(stopSummaryPolling)
     </span>
     <span v-if="notComputed > 0" class="muted"
           title="已闭合日线不足 300 根（次新股/新上市行业），评级公式暂不输出方向；历史累积够后自动参与计算">
-      （另有 {{ notComputed }} 项数据不足，暂不计算）
+      （另有
+      <button type="button" class="board-insufficient-toggle" data-test="insufficient-toggle"
+              @click="showInsufficientCodes = !showInsufficientCodes">
+        {{ notComputed }} 项
+      </button>
+      数据不足，暂不计算）
     </span>
     <span v-if="latestRun.error" class="run-failed">：{{ latestRun.error }}</span>
     <span class="muted">· {{ autoHint }}</span>
+  </div>
+
+  <!-- 「暂不计算」明细：点数量展开具体代码（后端每类只回前 20 个） -->
+  <div v-if="showInsufficientCodes && notComputed > 0" class="board-insufficient-detail"
+       data-test="insufficient-codes">
+    <div v-if="insufficientDetail.industries.codes.length">
+      行业 {{ insufficientDetail.industries.total }} 项
+      （列出 {{ insufficientDetail.industries.codes.length }} 个）：
+      <span v-for="c in insufficientDetail.industries.codes" :key="'i' + c" class="board-insufficient-code">{{ c }}</span>
+    </div>
+    <div v-if="insufficientDetail.stocks.codes.length">
+      个股 {{ insufficientDetail.stocks.total }} 项
+      （列出 {{ insufficientDetail.stocks.codes.length }} 个）：
+      <span v-for="c in insufficientDetail.stocks.codes" :key="'s' + c" class="board-insufficient-code">{{ c }}</span>
+    </div>
+    <div v-if="!insufficientDetail.industries.codes.length && !insufficientDetail.stocks.codes.length" class="muted">
+      本次运行未返回代码清单（旧记录只存了数量），重新刷新后可见。
+    </div>
   </div>
 
   <div v-if="errorMsg" class="card board-error">{{ errorMsg }}</div>
@@ -612,6 +649,22 @@ onUnmounted(stopSummaryPolling)
 .board-refresh-meta .run-partial { color: var(--amber, #b7791f); font-weight: 600; }
 .board-refresh-meta .run-failed { color: var(--red); font-weight: 600; }
 .board-refresh-meta .run-running { color: var(--ink-soft); font-weight: 600; }
+
+/* 「暂不计算」数量可点开代码明细 */
+.board-insufficient-toggle {
+  border: none; background: none; padding: 0; font: inherit; color: var(--accent);
+  text-decoration: underline; cursor: pointer;
+}
+.board-insufficient-detail {
+  margin: -4px 0 10px; padding: 8px 12px; border: 1px solid var(--line);
+  border-radius: var(--radius); background: var(--bg);
+  font-size: 12px; color: var(--ink-soft); line-height: 1.9;
+}
+.board-insufficient-code {
+  display: inline-block; margin: 0 6px 2px 0; padding: 0 6px;
+  border: 1px solid var(--line); border-radius: 4px;
+  font-family: var(--font-mono, monospace); font-size: 11.5px; color: var(--ink);
+}
 
 /* 周期切换 */
 .board-tabs { display: flex; align-items: center; gap: 8px; margin: 4px 0 12px; }
