@@ -105,8 +105,9 @@ def _export(tmp_path: Path) -> Path:
     _seed_source(src)
     out = tmp_path / "business_seed.sqlite3.gz"
     stats = export_business_seed(src, out)
-    assert stats["record_ids"] == [1, 5]
-    assert stats["counts"]["backtest_records"] == 2
+    # 2026-12-25 封装口径：回测结果整表不随包，组合策略层全量保留。
+    assert "backtest_records" not in stats["tables"]
+    assert stats["counts"]["portfolio_strategies"] == 2
     return out
 
 
@@ -120,9 +121,9 @@ def test_export_only_business_scope(tmp_path: Path):
         "select name from sqlite_master where type='table'")}
     assert "live_orders" not in tables
     assert "stock_pools" not in tables  # 池只留 id→code 映射，不整表随业务种子
-    assert {"portfolio_strategies", "backtest_records", "backtest_trades"} <= tables
-    assert con.execute("select count(*) from backtest_records").fetchone()[0] == 2
-    assert con.execute("select count(*) from backtest_trades").fetchone()[0] == 2
+    assert {"portfolio_strategies", "portfolio_pools", "strategies",
+            "formulas"} <= tables
+    assert not ({t for t in tables if t.startswith("backtest_")}), tables
     assert con.execute("select count(*) from portfolio_strategies").fetchone()[0] == 2
     con.close()
 
@@ -152,8 +153,6 @@ def test_import_remaps_pool_ids_by_code(tmp_path: Path):
     # 策略1 属组合1（池 577→000905），目标库 000905 的 id=11。
     st = dict(con.execute("select id, stock_pool_id from strategies"))
     assert st.get(1) == 11
-    assert con.execute("select count(*) from backtest_records").fetchone()[0] == 2
-    assert con.execute("select count(*) from backtest_trades").fetchone()[0] == 2
     con.close()
 
 
@@ -172,7 +171,6 @@ def test_import_creates_missing_pools(tmp_path: Path):
     assert set(pools) == {"000905", "399303"}
     ps = dict(con.execute("select id, stock_pool_id from portfolio_strategies"))
     assert ps[1] == pools["000905"] and ps[5] == pools["399303"]
-    assert con.execute("select count(*) from backtest_records").fetchone()[0] == 2
     con.close()
 
 

@@ -211,8 +211,10 @@ def import_business_seed(db_path: Path, seed_gz: Path) -> Dict[str, object]:
             if POOL_MAP_TABLE not in seed_tables:
                 raise BusinessSeedError("业务种子缺少池映射表 business_pool_map")
             tables = [t for t in BUSINESS_TABLES if t in seed_tables]
-            if "backtest_records" not in tables:
-                raise BusinessSeedError("业务种子缺少 backtest_records")
+            # 2026-12-25 封装口径起业务种子不再带回测结果（backtest_* 整表剔除），
+            # 因此不得再要求种子里有 backtest_records；只要带组合策略层即可导入。
+            if "portfolio_strategies" not in seed_tables:
+                raise BusinessSeedError("业务种子缺少 portfolio_strategies")
             seed_counts = {t: probe.execute(f'select count(*) from "{t}"').fetchone()[0]
                            for t in tables}
             meta = _read_meta(probe)
