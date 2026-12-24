@@ -292,6 +292,9 @@ def state_payload(portfolio: Portfolio, as_of_date: date,
                 "avg_cost": _s(pos.avg_cost),
                 "highest_price": _s(pos.highest_price),
                 "buy_time": _dt(pos.buy_time),
+                # 时间止损口径（2026-12-24）：漏存会让续跑段按「无建仓日」跳过
+                # 时间止损，与全量回测/实盘不一致。
+                "first_buy_date": _dt(pos.first_buy_date),
                 "strategy_quantity": int(pos.strategy_quantity),
                 "strategy_cost": _s(pos.strategy_cost),
                 "platform_quantity": int(pos.platform_quantity),
@@ -365,6 +368,12 @@ def restore_portfolio(portfolio: Portfolio, payload: dict) -> List[OrderEvent]:
             pos.avg_cost = _dec(d.get("avg_cost"))
             pos.highest_price = _dec(d.get("highest_price"))
             pos.buy_time = _pdt(d.get("buy_time"))
+            # 首次建仓日（时间止损口径）：旧 checkpoint 无此键时回退 buy_time，
+            # 与改动前「按 buy_time 计时」的结果逐位一致。
+            pos.first_buy_date = (
+                _pdate(d.get("first_buy_date"))
+                or (pos.buy_time.date() if pos.buy_time else None)
+            )
             pos.strategy_quantity = int(d.get("strategy_quantity") or 0)
             pos.strategy_cost = _dec(d.get("strategy_cost"))
             pos.platform_quantity = int(d.get("platform_quantity") or 0)

@@ -1583,8 +1583,9 @@ class Portfolio:
                 # =time_stop 仅供成交归因统计；live/trailing 模式永不进入本分支。
                 condition = "time_stop"
                 threshold = Decimal(risk_manager.time_stop_bars)
+                # 与 check_time_stop 同口径：首次建仓日（不被账户快照镜像改写）
                 held = trading_days_between(
-                    pos.buy_time.date() if pos.buy_time else None, _bar_date)
+                    getattr(pos, "first_buy_date", None), _bar_date)
                 risks.append(SignalEvent(
                     strategy_id=ctx.strategy_id, stock_code=stock_code,
                     signal_name="time_stop", signal_type=SignalType.CLOSE,

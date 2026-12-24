@@ -46,6 +46,13 @@ class Position:
         self.avg_cost = Decimal("0")
         self.highest_price = Decimal("0")
         self.buy_time: Optional[datetime] = None
+        # 首次建仓日（2026-12-24）：**只由真实成交（buy）或重启恢复回填**，
+        # 供时间止损（exit_mode=signal/hybrid）计持有交易日。实盘每轮账户快照
+        # 都会经 mirror_bridge 重建 _lots 并把 buy_time 改成「昨日/今日」以满足
+        # T+1；若时间止损按 buy_time 计，持有天数恒为 0~1 天（bars>=2 永不触发、
+        # bars=1 每日全平）。故本字段与 T+1 口径（_lots/buy_time）**分开维护**，
+        # mirror_bridge 绝不改写它。
+        self.first_buy_date: Optional[date] = None
         # 策略自身成交的加权成本（归因展示用，不参与止损/止盈触发判断）：
         # 实盘风控基准一律用桥返回的券商合并均价 avg_cost。
         self.strategy_quantity = 0
@@ -95,6 +102,9 @@ class Position:
             self._lots[trade_time.date()] = self._lots.get(trade_time.date(), 0) + quantity
             if self.buy_time is None:
                 self.buy_time = trade_time
+            # 首次建仓日只写一次（全平后 sell/mirror_bridge 清零，下次 buy 重写）
+            if self.first_buy_date is None:
+                self.first_buy_date = trade_time.date()
 
     def update_high(self, price: Decimal) -> None:
         """移动止损用：以最新价刷新持仓期间最高价（只升不降）。"""
@@ -140,6 +150,7 @@ class Position:
         if self.quantity == 0:
             self.add_count = 0
             self.buy_time = None
+            self.first_buy_date = None
         # 按先进先出从最早的可卖桶扣减
         if trade_time is not None:
             remaining = quantity
@@ -210,6 +221,9 @@ class Position:
         幂等：同一快照重复调用结果相同（不产生漂移）；``_lots`` 按「可卖份额
         归入昨日及更早的桶、其余归今日」重建，使 ``available_shares_on(today)``
         与券商「可用」一致。
+
+        ``first_buy_date``（时间止损口径）**不在此覆盖**：它只由真实成交
+        ``buy`` 设定 / 重启恢复回填，见 ``__init__`` 注释。
         """
         quantity = max(0, int(quantity or 0))
         if quantity == 0:
@@ -217,6 +231,7 @@ class Position:
             self.avg_cost = Decimal("0")
             self.highest_price = Decimal("0")
             self.buy_time = None
+            self.first_buy_date = None
             self._lots = {}
             self.add_count = 0
             self.strategy_quantity = 0
@@ -270,6 +285,8 @@ class Position:
             if self.quantity <= 0:
                 self.quantity = 0
                 self.avg_cost = Decimal("0")
+                # 撤单后回到空仓：首次建仓日同步清零，避免下次建仓沿用旧日期
+                self.first_buy_date = None
         else:
             self.quantity += trade.quantity
             self.platform_quantity += trade.quantity

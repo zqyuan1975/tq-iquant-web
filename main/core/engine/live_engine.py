@@ -20237,6 +20237,9 @@ class LiveEngine:
                     bd = None
                 if bd is not None:
                     pos.buy_time = datetime.combine(bd, datetime.min.time())
+                    # 时间止损口径（2026-12-24）：接缝里的 buy_date 是库里唯一
+                    # 可信的建仓日，回填首次建仓日；此后 mirror_bridge 不会改写。
+                    pos.first_buy_date = bd
                     # T+1：「接缝日及之前买入」在重启当日即可卖（_lots 按买入日）
                     pos._lots = {bd: qty}
             ctx.positions[code] = pos

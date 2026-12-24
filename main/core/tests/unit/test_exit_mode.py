@@ -135,6 +135,56 @@ def test_time_stop_signal_type_value():
 
 
 # ---------------------------------------------------------------------------
+# 3b. 实盘侧：账户快照镜像（mirror_bridge）不得让时间止损失效（2026-12-24）
+# ---------------------------------------------------------------------------
+def test_time_stop_uses_first_buy_date_across_live_mirror_snapshots():
+    """跨多日快照后仍按首次建仓日计时：time_stop_bars=3 能正常触发。
+
+    回归：实盘每轮账户快照都调 mirror_bridge 重建 _lots 并把 buy_time 改成
+    「昨日/今日」，按 buy_time 计时时持有天数恒为 0~1 天（bars>=2 永不触发）。
+    """
+    rm = _rm("hybrid", time_stop_bars=3)
+    pos = Position("000001.SZ")
+    pos.buy(1000, Decimal("10"), datetime(2026, 1, 5, 10, 0))
+    assert pos.first_buy_date == date(2026, 1, 5)
+    for day in (6, 7):
+        pos.mirror_bridge(1000, 1000, Decimal("10.1"), date(2026, 1, day))
+        # 镜像只改 T+1 口径（buy_time/_lots），首次建仓日保持首笔成交日
+        assert pos.first_buy_date == date(2026, 1, 5)
+        assert pos.buy_time.date() == date(2026, 1, day - 1)
+        assert pos.available_shares_on(date(2026, 1, day)) == 1000
+    assert not rm.check_time_stop(pos, date(2026, 1, 7))   # 2 个交易日
+    pos.mirror_bridge(1000, 1000, Decimal("10.1"), date(2026, 1, 8))
+    assert rm.check_time_stop(pos, date(2026, 1, 8))       # 3 个交易日 → 触发
+
+
+def test_time_stop_ignores_mirror_faked_buy_time_for_external_position():
+    """外部/柜台导入仓（未经平台 buy，首次建仓日未知）不因镜像假日期触发。"""
+    rm = _rm("signal", time_stop_bars=1)
+    pos = Position("000001.SZ")
+    pos.mirror_bridge(1000, 1000, Decimal("10"), date(2026, 1, 6))
+    assert pos.first_buy_date is None
+    assert not rm.check_time_stop(pos, date(2026, 1, 6))
+    assert not rm.check_time_stop(pos, date(2026, 1, 20))
+
+
+def test_live_mode_risk_behavior_unchanged_after_mirror_snapshots():
+    """live 模式等价性：新字段不启用时间止损，止损/止盈/移动止损判定逐位不变。"""
+    rm = _rm("live", time_stop_bars=3)
+    pos = _pos(buy_day=date(2026, 1, 5))
+    for day in range(6, 31):
+        pos.mirror_bridge(1000, 1000, Decimal("10"), date(2026, 1, day))
+    assert rm.allows_stop_loss() and rm.allows_take_profit()
+    assert rm.allows_trailing_stop() and not rm.allows_time_stop()
+    assert rm.check_time_stop(pos, date(2026, 1, 30)) is False
+    # 三段判定仍只看整仓成本/峰值（与镜像前同值）
+    assert rm.check_stop_loss(pos, Decimal("9.4")) is True    # 亏 6% ≥ 5%
+    assert rm.check_take_profit(pos, Decimal("15")) is True   # 盈 50% ≥ 45%
+    pos.update_high(Decimal("12"))
+    assert rm.check_trailing_stop(pos, Decimal("11.5")) is True  # 回撤 4.2% ≥ 3%
+
+
+# ---------------------------------------------------------------------------
 # 4. 引擎级：mode 对实际订单的影响 + 默认 live 逐字一致
 # ---------------------------------------------------------------------------
 from datetime import datetime as _dt

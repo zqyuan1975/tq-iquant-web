@@ -59,16 +59,21 @@ class StrategyRiskManager:
     def check_time_stop(self, position: Position, current_date: date) -> bool:
         """最长持有时间止损：按交易日数（非自然日）判，仅 hybrid/signal 生效。
 
-        用 trading_days_between(buy_time.date(), current_date) 取区间 (start, end]
+        计时基准是 ``Position.first_buy_date``（首次建仓日，只由真实成交或重启
+        恢复写入），**不是 buy_time**：实盘每轮账户快照的 ``mirror_bridge`` 都会
+        把 buy_time 改写成「昨日/今日」以满足 T+1，若按它计时，持有天数恒为
+        0~1 天（bars>=2 永不触发、bars=1 每日全平——2026-12-24 修复）。
+
+        用 trading_days_between(first_buy_date, current_date) 取区间 (start, end]
         的交易日数；>= time_stop_bars 触发。买入当日=0，故 N=1 时下一交易日触发。
-        无 buy_time（外部导入仓/单测）→ 不触发。
+        无 first_buy_date（外部导入仓/重启未回填/单测）→ 不触发。
         """
         if not self.allows_time_stop():
             return False
-        buy_time = getattr(position, "buy_time", None)
-        if buy_time is None or current_date is None:
+        entry_date = getattr(position, "first_buy_date", None)
+        if entry_date is None or current_date is None:
             return False
-        return trading_days_between(buy_time.date(), current_date) >= self.time_stop_bars
+        return trading_days_between(entry_date, current_date) >= self.time_stop_bars
 
     def check_stop_loss(self, position: Position, current_price: Decimal) -> bool:
         if position.quantity == 0 or position.avg_cost <= 0:

@@ -187,6 +187,45 @@ def test_full_close_then_rebuy_same_day_not_sellable():
     assert pos.available_shares_on(t2.date()) == 0
 
 
+# ---------------- 首次建仓日 first_buy_date（时间止损口径，2026-12-24）---------
+def test_apply_trade_sets_first_buy_date_once():
+    """首次建仓日只由真实成交写入，加仓不改。"""
+    from datetime import date as _date
+    pos = Position("000001.SZ")
+    pos.apply_trade(_trade(TradeType.BUY, "10", 1000, datetime(2026, 7, 29, 9, 30)))
+    assert pos.first_buy_date == _date(2026, 7, 29)
+    pos.apply_trade(_trade(TradeType.BUY, "11", 500, datetime(2026, 7, 31, 9, 30)))
+    assert pos.first_buy_date == _date(2026, 7, 29)
+
+
+def test_mirror_bridge_keeps_first_buy_date():
+    """账户快照镜像只重建 T+1 桶与 buy_time，不改首次建仓日（时间止损口径）。"""
+    from datetime import date as _date
+    pos = Position("000001.SZ")
+    pos.apply_trade(_trade(TradeType.BUY, "10", 1000, datetime(2026, 7, 29, 9, 30)))
+    for day in (30, 31):
+        pos.mirror_bridge(1000, 1000, Decimal("10.5"),
+                          _date(2026, 7, day))
+        assert pos.first_buy_date == _date(2026, 7, 29)
+        assert pos.buy_time == datetime(2026, 7, day - 1)  # T+1 桶仍是镜像口径
+        assert pos.available_shares_on(_date(2026, 7, day)) == 1000
+
+
+def test_full_close_and_counter_zero_reset_first_buy_date():
+    """全平（sell）与柜台无仓（mirror_bridge(0)）都清零首次建仓日。"""
+    from datetime import date as _date
+    pos = Position("000001.SZ")
+    pos.apply_trade(_trade(TradeType.BUY, "10", 1000, datetime(2026, 7, 29, 9, 30)))
+    assert pos.first_buy_date == _date(2026, 7, 29)
+    pos.apply_trade(_trade(TradeType.SELL, "10", 1000, datetime(2026, 7, 30, 9, 30)))
+    assert pos.first_buy_date is None
+
+    pos2 = Position("000001.SZ")
+    pos2.apply_trade(_trade(TradeType.BUY, "10", 1000, datetime(2026, 7, 29, 9, 30)))
+    pos2.mirror_bridge(0, 0, None, _date(2026, 7, 30))
+    assert pos2.first_buy_date is None
+
+
 # ---------------- apply_reverse（切片5 G6 拒单/撤单反向修正）----------------
 def test_apply_reverse_buy_reduces_quantity():
     """买入被撤：减持仓（原 apply_trade 加了 quantity）。"""
