@@ -268,7 +268,11 @@ def test_missing_granularity_falls_back_to_daily_open(tmp_path):
     assert log.calls[0][1] == Decimal("10.00")
     gates = [e.gate for e in rec.drain()]
     assert "participation_daily_fallback" in gates
-    assert book.result()["fallback_days_list"] == ["2026-07-30"]
+    res = book.result()
+    assert res["fallback_days_list"] == ["2026-07-30"]
+    # 成交价来源必须如实标注：退化路径是「当日开盘价单笔」，不是 (O+H+L+C)/4
+    assert res["price_source"]["open"] == 1
+    assert res["price_source"]["ohlc4"] == 0
 
 
 # --------------------------------------------------------------------------

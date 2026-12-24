@@ -38,7 +38,7 @@ logger = logging.getLogger(__name__)
 #: v2（2026-12-23 晚）：bar 级额度改为「日级额度的日内分摊」，不再是
 #: 「ratio × 该 bar 量」——旧口径把 10% 乘了两次（日内实际只有全天约 0.21%）。
 #: v3（2026-12-23 深夜）：补上 bar 级**物理上限**（k × 该切片自身成交量）、
-#: bar_share 默认大幅下调（0.10 → 0.004）、max_days 默认 3 → 1。
+#: bar_share 默认大幅下调（0.10 → 0.004）、max_days 默认下调为 2（旧默认 3）。
 #: v3 之前的结果（记录 23/25/27/28）与新口径不可混比。
 PARTICIPATION_MODEL_VERSION = "daily_participation_v3"
 
@@ -450,7 +450,10 @@ class ParticipationBook:
             "bar_volume_capped_slices": 0,
         }
         self._fallback_dates: List[str] = []
-        self._price_source: Dict[str, int] = {"vwap": 0, "ohlc4": 0}
+        #: 成交价来源（逐切片计数）：vwap=金额/量；ohlc4=缺金额时用
+        #: (O+H+L+C)/4 兜底；open=无分钟数据退化成交（按当日开盘价单笔）。
+        #: open 只由退化路径写入，它不是 (O+H+L+C)/4 口径，不得记成 ohlc4。
+        self._price_source: Dict[str, int] = {"vwap": 0, "ohlc4": 0, "open": 0}
         self._fill_days_per_signal: List[int] = []
         self._sell_fill_days_per_signal: List[int] = []
         #: 卖出侧逐日参与率（成交股数 / 当日成交量），用于证实「卖出不是一次性卖光」
@@ -699,7 +702,9 @@ class ParticipationBook:
                     filled = int(getattr(trade, "quantity", 0) or 0)
                     trades = 1 if filled > 0 else 0
                     last_price = getattr(trade, "price", None) or day_open
-                    self._price_source["ohlc4"] += 1
+                    # 如实标注：这条路径是「按当日开盘价单笔成交」，不是
+                    # (O+H+L+C)/4 兜底，故记 open（旧代码误记成 ohlc4）。
+                    self._price_source["open"] += 1
         else:
             cap_used = 0
             n_slices = len(slices)
@@ -966,7 +971,8 @@ class ParticipationBook:
                      "k × 该 bar 自身成交量（participation_bar_volume_factor）封顶，"
                      "超出部分不在该 bar 成交、继续顺延。注意：bar_share 小于 1/当日"
                      "bar 数（5m 约 48）时不起作用，均摊项才是实际约束。成交价取该 bar "
-                     "量加权均价，缺金额时用 (O+H+L+C)/4 并以 price_source 标注。"
+                     "量加权均价，缺金额时用 (O+H+L+C)/4 并以 price_source 标注；"
+                     "无分钟数据退化为按当日开盘价单笔成交时记 price_source=open。"
                      "卖出（SELL）走同一套量规则与 max_days，但额度独立（不占买入当日"
                      "额度）、不预留现金，不可卖时留痕 participation_sell_blocked"),
         })

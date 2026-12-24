@@ -1358,8 +1358,12 @@ const participationView = computed(() => {
       { label: '无分钟数据日', value: statOf(st.no_data_days, '订单·日') },
       { label: '当日额度用尽（买 / 卖）',
         value: `${statOf(st.day_cap_exhausted, '单·日')} / ${statOf(st.sell_day_cap_exhausted, '单·日')}` },
-      { label: '成交价来源（vwap / ohlc4）',
-        value: priceSource ? `${statInt(priceSource.vwap)} / ${statInt(priceSource.ohlc4)}` : '—' },
+      { label: '成交价来源（vwap / ohlc4 / 开盘价）',
+        // 老记录只有 vwap/ohlc4 两键（退化成交当时被误记成 ohlc4），此时仍显示两段
+        value: priceSource
+          ? `${statInt(priceSource.vwap)} / ${statInt(priceSource.ohlc4)}`
+            + (priceSource.open === undefined ? '' : ` / ${statInt(priceSource.open)}`)
+          : '—' },
       { label: '缺失分钟文件', value: missingText },
       { label: '未释放预留', value: statOf(st.open_reservations, '笔') },
     ],
