@@ -68,6 +68,7 @@ import {
   type SelectionSnapshotDetail,
   type SelectionSnapshotItem,
   type SelectionSpec,
+  type SelectionStats,
   type SelectionStockRow,
   type SelectionVersionItem,
   type WideDbStatus,
@@ -106,6 +107,17 @@ const GATES: { key: string; label: string; step: number }[] = [
   { key: 'min_fcf_cover', label: '自由现金流覆盖下限', step: 0.1 },
   { key: 'max_roic_trend_drop', label: 'ROIC 趋势否决下限', step: 1 },
 ]
+
+/** 行业池：引擎先记 universe_total（全市场记录数），再按行业成员过滤成
+ *  universe，所以「全市场」只能取 universe_total，别拿过滤后的数冒充。 */
+function universeFull(stats?: SelectionStats | null): number | undefined {
+  return stats?.universe_total ?? stats?.universe
+}
+/** 行业池且池内数确实被成员过滤时，才额外展示「池内标的」一行。 */
+function hasPoolUniverse(stats?: SelectionStats | null): boolean {
+  return !!stats?.sector_pool && stats.universe !== undefined
+    && stats.universe_total !== undefined && stats.universe_total !== stats.universe
+}
 
 const QUALITY_LABEL: Record<string, string> = {
   field_set_version: '字段集版本',
@@ -1591,7 +1603,10 @@ async function delMember(mid: number) {
         <p v-if="runDetail.error" class="hint" style="color:var(--red)">{{ runDetail.error }}</p>
 
         <div class="stat-grid">
-          <div><span class="hint">全市场</span><b>{{ runDetail.stats?.universe ?? '—' }}</b></div>
+          <div><span class="hint">全市场</span><b>{{ universeFull(runDetail.stats) ?? '—' }}</b></div>
+          <div v-if="hasPoolUniverse(runDetail.stats)" data-test="run-pool-universe">
+            <span class="hint">池内标的</span><b>{{ runDetail.stats?.universe ?? '—' }}</b>
+          </div>
           <div><span class="hint">过闸门</span><b>{{ runDetail.stats?.gate_passed ?? '—' }}</b></div>
           <div><span class="hint">可打分</span><b>{{ runDetail.stats?.eligible ?? '—' }}</b></div>
           <div><span class="hint">命中</span><b>{{ runDetail.stats?.selected ?? '—' }}</b></div>
@@ -2012,7 +2027,10 @@ async function delMember(mid: number) {
           快照 #{{ snapshotDetail.id }} · {{ snapshotDetail.scheme_name }} · {{ snapshotDetail.as_of }}
         </h3>
         <div class="stat-grid">
-          <div><span class="hint">全市场</span><b>{{ snapshotDetail.stats?.universe ?? '—' }}</b></div>
+          <div><span class="hint">全市场</span><b>{{ universeFull(snapshotDetail.stats) ?? '—' }}</b></div>
+          <div v-if="hasPoolUniverse(snapshotDetail.stats)" data-test="snapshot-pool-universe">
+            <span class="hint">池内标的</span><b>{{ snapshotDetail.stats?.universe ?? '—' }}</b>
+          </div>
           <div><span class="hint">可打分</span><b>{{ snapshotDetail.stats?.eligible ?? '—' }}</b></div>
           <div><span class="hint">命中</span><b>{{ snapshotDetail.stock_count ?? '—' }}</b></div>
           <div><span class="hint">冻结</span><b>{{ snapshotDetail.frozen ? '是' : '否' }}</b></div>
