@@ -5595,6 +5595,18 @@ onUnmounted(() => {
         <input v-model="editForm.pre_open_auction_end_time" placeholder="09:20（可选 09:15–09:30）" data-field="edit-pre-open-end-time" />
         <label>让价上限 %<span class="label-note">（留空跟随全局：不设上限）</span></label>
         <input v-model="editForm.pre_open_auction_price_bias_pct" type="number" step="0.1" min="0" max="10" placeholder="留空=不设上限" data-field="edit-pre-open-bias" />
+        <!-- P2-7：生效值此前只由后端算、前端不展示 → 看不出「本会话到底按什么跑」 -->
+        <p v-if="editModal?.pre_open_auction_effective" class="form-hint"
+           style="margin:2px 0 8px" data-test="edit-pre-open-effective">
+          当前生效：{{ editModal.pre_open_auction_effective.enabled ? '开启' : '关闭' }}，
+          窗口结束 {{ editModal.pre_open_auction_effective.end_time }}，
+          让价上限 {{ editModal.pre_open_auction_effective.price_bias_pct == null
+            ? '不设' : editModal.pre_open_auction_effective.price_bias_pct + '%' }}；
+          来源：{{ editModal.pre_open_auction_effective.source === 'session'
+            ? '本会话覆盖' : '全局默认' }}<template
+            v-if="(editModal.pre_open_auction_effective.overrides || []).length"
+          >（覆盖字段：{{ editModal.pre_open_auction_effective.overrides.join('、') }}）</template>
+        </p>
         <label>组合策略<span class="label-note">（可多选，运行中下次启动生效）</span></label>
         <div class="portfolio-check-list">
           <label v-for="p in portfolios" :key="p.id" class="portfolio-check">

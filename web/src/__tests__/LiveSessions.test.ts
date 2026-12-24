@@ -3819,6 +3819,55 @@ describe('LiveSessions — 会话级退出模式（与回测四模式同口径�
   })
 })
 
+describe('LiveSessions — 盘前参数生效值可见性（P2-7）', () => {
+  it('编辑弹窗显示 pre_open_auction_effective 与来源（session/global）', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([{
+      ...stoppedSession,
+      pre_open_auction_enabled: true,
+      pre_open_auction_end_time: '09:18',
+      pre_open_auction_price_bias_pct: 1.5,
+      pre_open_auction_effective: {
+        enabled: true, end_time: '09:18', price_bias_pct: 1.5,
+        source: 'session', overrides: ['enabled', 'end_time'],
+      },
+    }])
+    ;(getPortfolios as any).mockResolvedValue([])
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    await w.find('[data-test="session-edit-open"]').trigger('click')
+    await flushPromises()
+    const p = w.find('[data-test="edit-pre-open-effective"]')
+    expect(p.exists()).toBe(true)
+    expect(p.text()).toContain('开启')
+    expect(p.text()).toContain('09:18')
+    expect(p.text()).toContain('1.5%')
+    expect(p.text()).toContain('本会话覆盖')
+    expect(p.text()).toContain('enabled、end_time')
+    w.unmount()
+  })
+
+  it('跟随全局时显示「全局默认」，让价上限为空显示不设', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([{
+      ...stoppedSession,
+      pre_open_auction_effective: {
+        enabled: false, end_time: '09:20', price_bias_pct: null,
+        source: 'global', overrides: [],
+      },
+    }])
+    ;(getPortfolios as any).mockResolvedValue([])
+    const w = mount(LiveSessions)
+    await flushPromises()
+    await w.find('[data-test="session-edit-open"]').trigger('click')
+    await flushPromises()
+    const p = w.find('[data-test="edit-pre-open-effective"]')
+    expect(p.text()).toContain('关闭')
+    expect(p.text()).toContain('不设')
+    expect(p.text()).toContain('全局默认')
+    w.unmount()
+  })
+})
+
 describe('LiveSessions — 指增卫星口径提示（只提示，不硬拒绝）', () => {
   // 一个组合挂多档指增配置：徽标逐档显示，口径比对也逐档做
   const satellitePortfolio = {
