@@ -33,7 +33,8 @@ def _klines(stock_code, rows):
 
 
 def _portfolio_with_strategy(stop_loss=Decimal("0.05"),
-                             trailing=Decimal("0")):
+                             trailing=Decimal("0"),
+                             exit_mode="live", time_stop_bars=None):
     pm = PortfolioRiskManager(max_drawdown=Decimal("0.2"), daily_loss_limit=Decimal("0.05"))
     port = Portfolio(portfolio_id=1, initial_capital=Decimal("100000"), risk_manager=pm)
     ctx = StrategyContext(
@@ -47,6 +48,8 @@ def _portfolio_with_strategy(stop_loss=Decimal("0.05"),
         stop_loss_ratio=stop_loss,
         take_profit_ratio=Decimal("0.2"),
         trailing_stop_ratio=trailing,
+        exit_mode=exit_mode,
+        time_stop_bars=time_stop_bars,
     )
     port.strategies.append(ctx)
     return port, ctx
@@ -2433,6 +2436,73 @@ def test_risk_sell_shrink_carries_residual_without_retrigger():
     assert result["risk_sell_fill_attempts"] == 3
     # D9 收尾统计一致：残量跨日卖完后无挂单
     assert result["pending_order_count"] == 0
+
+
+def test_time_stop_shrink_carries_residual_without_retrigger():
+    """时间止损（hybrid）也只在缩量前触发 1 次：残量回队后不再逐 bar 全平。
+
+    回归（2026-12-24）：time_stop 复用 SignalType.CLOSE，此前不在风控卖单类型
+    集合内 → 缩量残仓回队后下一根 bar 又触发一次全平，trigger 次数/订单数虚高、
+    退出原因统计偏大（实盘 _dedupe_inflight_sells 对所有卖单去重，两端不一致）。
+    """
+    stock = "000001.SZ"
+    klines = _klines(stock, [
+        # 触发前的历史量（价格 40 = 种子最高价，不动移动止损/止盈）
+        (datetime(2026, 7, 27), Decimal("40"), Decimal("40"),
+         Decimal("40"), Decimal("40"), 31140),
+        (datetime(2026, 7, 28), Decimal("40"), Decimal("40"),
+         Decimal("40"), Decimal("40"), 31140),
+        # 7/29：持有 1 个交易日 ≥ time_stop_bars=1 → 时间止损全平触发
+        (datetime(2026, 7, 29), Decimal("38"), Decimal("38"),
+         Decimal("38"), Decimal("38"), 31140),
+        (datetime(2026, 7, 30), Decimal("38"), Decimal("38"),
+         Decimal("38"), Decimal("38"), 44520),
+        (datetime(2026, 7, 31), Decimal("38"), Decimal("38"),
+         Decimal("38"), Decimal("38"), 2340),
+        (datetime(2026, 8, 1), Decimal("38"), Decimal("38"),
+         Decimal("38"), Decimal("38"), 2340),
+    ])
+    port, ctx = _portfolio_with_strategy(
+        stop_loss=Decimal("0.9"), exit_mode="hybrid", time_stop_bars=1)
+    port.volume_limit_enabled = True
+    port.volume_limit_ratio = Decimal("0.10")
+    _seed_trailing_position(ctx, stock, 7800, cost="40", high="40")
+    port.account.cash = Decimal("22000")
+
+    result = BacktestEngine().run(
+        port, klines=klines, signal_cache={},
+        run_options={"liquidity_caliber": "prev5d_avg"})
+
+    triggers = [d for d in result["decisions"]
+                if d.get("gate") == "time_stop" and d.get("action") == "trigger"]
+    assert len(triggers) == 1
+    assert triggers[0]["bar_time"].date().isoformat() == "2026-07-29"
+    sells = [t for t in result["trades"] if t.trade_type == TradeType.SELL]
+    assert [int(t.quantity) for t in sells] == [3114, 3448, 1238]
+    assert all(t.signal_type == SignalType.CLOSE for t in sells)
+    assert all(t.signal_name == "time_stop" for t in sells)
+    assert ctx.positions[stock].quantity == 0
+    # 统计口径：真实触发 1 次 vs 缩量分批成交 3 笔（time_stop 同属风控卖单）
+    assert result["risk_sell_trigger_count"] == 1
+    assert result["risk_sell_fill_attempts"] == 3
+    assert result["pending_order_count"] == 0
+
+
+def test_formula_close_signal_not_treated_as_risk_sell():
+    """真正的公式 CLOSE（整仓调仓）不得因 signal_name='time_stop' 之外被误纳入。"""
+    from core.engine.backtest_engine import _is_risk_sell_order
+    from core.engine.event import OrderEvent
+
+    def _order(signal_name, signal_type=SignalType.CLOSE):
+        return OrderEvent(
+            strategy_id=1, portfolio_id=1, stock_code="000001.SZ",
+            trade_type=TradeType.SELL, signal_type=signal_type, quantity=100,
+            signal_name=signal_name)
+
+    assert _is_risk_sell_order(_order("time_stop")) is True
+    assert _is_risk_sell_order(_order("close_sig")) is False
+    assert _is_risk_sell_order(
+        _order("time_stop", SignalType.OPEN)) is False
 
 
 def test_risk_sell_retrigger_works_after_position_cleared():

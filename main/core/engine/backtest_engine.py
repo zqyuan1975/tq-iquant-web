@@ -103,6 +103,29 @@ _RISK_SELL_TYPES = frozenset({
     SignalType.STOP_LOSS, SignalType.TAKE_PROFIT, SignalType.TRAILING_STOP,
 })
 
+# 时间止损（exit_mode=signal/hybrid）复用 SignalType.CLOSE 做全平，靠
+# signal_name="time_stop" 与公式 CLOSE 区分（见 Portfolio._check_risks）。
+# 2026-12-24：它同属「一次触发 = 一次全平」的风控卖单，必须与前三条同口径参与
+# 在途去重与缩量残量回队——否则缩量/涨跌停/容量切片留下的残仓回队后下一根 bar
+# 会再触发一次全平，trigger 次数与订单数虚高，退出原因统计偏大（实盘
+# _dedupe_inflight_sells 对所有卖单去重，两端行为不一致）。
+_TIME_STOP_SIGNAL = "time_stop"
+
+
+def _is_risk_sell_order(order) -> bool:
+    """是否为风控卖单（止损/止盈/移动止损/时间止损）。
+
+    公式 CLOSE 只在 signal_name 恰为 ``time_stop`` 时纳入，真正的公式 CLOSE
+    信号（整仓调仓）不参与风控卖单去重/残量回队。
+    """
+    if getattr(order, "trade_type", None) != TradeType.SELL:
+        return False
+    if order.signal_type in _RISK_SELL_TYPES:
+        return True
+    return (order.signal_type == SignalType.CLOSE
+            and getattr(order, "signal_name", "") == _TIME_STOP_SIGNAL)
+
+
 # 在途单最大存活期（交易日，2026-11-16 核查修复）：停牌/连板时 deferred 单会被
 # 无上限地顺延，几个月后恢复交易仍按当日 open 成交——等于凭空补做一笔早已过期的
 # 决策，且与实盘不一致（实盘由超时撤单/次日重排兜底，不会挂几个月）。
@@ -1341,8 +1364,7 @@ class BacktestEngine:
                                     capacity_carry_bars=order.capacity_carry_bars + 1,
                                 ))
                                 continue
-                            if (not _is_buy
-                                    and order.signal_type in _RISK_SELL_TYPES):
+                            if _is_risk_sell_order(order):
                                 # 风控卖单残量沿用既有 risk_sell_residual 回队
                                 risk_sell_original = _requested
                             else:
@@ -1400,8 +1422,7 @@ class BacktestEngine:
                                         final_qty=final_qty,
                                         message=_msg,
                                     )
-                                    if (not is_buy
-                                            and order.signal_type in _RISK_SELL_TYPES):
+                                    if _is_risk_sell_order(order):
                                         risk_sell_original = order.quantity
                                     if _partial_fill and is_buy:
                                         partial_residual = order.quantity - final_qty
@@ -1601,8 +1622,7 @@ class BacktestEngine:
                 # 本 bar 不再重复评估风控/不重复发单，只让残量继续成交。
                 inflight_risk_sells: Dict[int, set] = {}
                 for _order in deferred:
-                    if (_order.trade_type == TradeType.SELL
-                            and _order.signal_type in _RISK_SELL_TYPES):
+                    if _is_risk_sell_order(_order):
                         inflight_risk_sells.setdefault(
                             _order.strategy_id, set()).add(_order.stock_code)
                 new_orders = portfolio.on_bar(
@@ -1856,7 +1876,7 @@ class BacktestEngine:
             if d.get("layer") == "strategy_risk" and d.get("action") == "trigger"
         )
         risk_fill_attempts = sum(
-            1 for t in trades if getattr(t, "signal_type", None) in _RISK_SELL_TYPES
+            1 for t in trades if _is_risk_sell_order(t)
         )
         # 0021 C5：现金出口利息（默认 None=不计算）。只读日终快照，单列返回，
         # 不改现金/净值/成交；plan 非法降级为 enabled=False，不中断回测。
@@ -2556,8 +2576,7 @@ class BacktestEngine:
                                     capacity_carry_bars=order.capacity_carry_bars + 1,
                                 ))
                                 continue
-                            if (not _is_buy
-                                    and order.signal_type in _RISK_SELL_TYPES):
+                            if _is_risk_sell_order(order):
                                 risk_sell_original = _requested
                             else:
                                 capacity_residual = _requested - _allowed
@@ -2583,8 +2602,7 @@ class BacktestEngine:
                                              if is_buy else cap_shares)
                                 if final_qty >= vol_lot or (
                                         not is_buy and final_qty > 0):
-                                    if (not is_buy
-                                            and order.signal_type in _RISK_SELL_TYPES):
+                                    if _is_risk_sell_order(order):
                                         risk_sell_original = order.quantity
                                     if _partial_fill and is_buy:
                                         partial_residual = (
@@ -2728,8 +2746,7 @@ class BacktestEngine:
                 deferred = deferred_by_state[idx]
                 inflight_risk_sells: Dict[int, set] = {}
                 for _order in deferred:
-                    if (_order.trade_type == TradeType.SELL
-                            and _order.signal_type in _RISK_SELL_TYPES):
+                    if _is_risk_sell_order(_order):
                         inflight_risk_sells.setdefault(
                             _order.strategy_id, set()).add(_order.stock_code)
                 # 各组合用**自己的**虚拟现金做仓位/审批（不临时借用共享池，
