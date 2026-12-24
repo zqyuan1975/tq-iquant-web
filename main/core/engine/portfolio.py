@@ -1501,7 +1501,7 @@ class Portfolio:
                 continue
             condition = ""
             threshold = None
-            # 回测退出模式（run 级，实盘恒 live）：按 mode 屏蔽三段判定分支。
+            # 退出模式（回测 run 级 / 实盘会话级，NULL=live）：按 mode 屏蔽三段判定分支。
             # live 下 allows_* 全 True → 判定与改动前逐字一致；signal 关全部
             # 三段只留时间止损；trailing 仅移动止损；hybrid 三段 + 时间止损。
             # 时间止损复用 CLOSE 类型（已在 _FULL_CLOSE_TYPES 内，生成全平卖单），

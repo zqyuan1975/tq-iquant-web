@@ -13,12 +13,13 @@ def _midnight(d: date) -> datetime:
     return datetime(d.year, d.month, d.day)
 
 
-# 回测退出模式（run 级参数，不落策略/组合表，实盘恒为 live）：
-#   live     = 现状三段判定（stop_loss → take_profit → trailing_stop），默认且实盘唯一
+# 退出模式（回测 run 级参数 + 实盘会话级 live_sessions.exit_mode，不落策略/组合表）：
+#   live     = 现状三段判定（stop_loss → take_profit → trailing_stop），默认值
 #   signal   = 关全部风控，固定持有 time_stop_bars 个交易日（测信号 alpha 衰减）
 #   trailing = 仅移动止损（隔离回撤保护贡献）
 #   hybrid   = 三段全开 + 最长持有 time_stop_bars 个交易日（指增卫星调优）
 # M3「仅 5% 止损 + 45% 止盈」已离线证伪，不作为模式实现。
+# 注：实盘不再是「恒为 live」——会话可显式选 signal/trailing/hybrid（NULL=live）。
 EXIT_MODES = ("live", "signal", "trailing", "hybrid")
 #: 依赖「最长持有交易日」（time_stop_bars）的模式：缺天数会静默退化
 #: （signal → 关风控且无强制平仓，hybrid → 等同 live），因此回测校验、实盘会话

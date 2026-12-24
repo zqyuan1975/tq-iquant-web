@@ -168,10 +168,10 @@ class BacktestRequest(BaseModel):
     pool_pit_enabled: bool | None = None
     # 资金池拼盘（0021 B6）：由 L2 拼盘向导带出；回测成功后把记录绑到拼盘头。
     pairing_plan_id: int | None = None
-    # 回测退出模式（run 级，默认 live 与实盘逐字一致；内存注入，不写策略/组合表）：
+    # 回测退出模式（run 级，默认 live 与实盘默认逐字一致；内存注入，不写策略/组合表）：
     # live=三段全风控；signal=关风控固定持有 time_stop_bars 日；
     # trailing=仅移动止损；hybrid=三段全风控 + 最长持有 time_stop_bars 日。
-    # 实盘请求模型无此字段 → 实盘恒 live，模式只影响回测分析。
+    # 实盘侧同口径参数在会话上（live_sessions.exit_mode，NULL=live），不是「恒 live」。
     exit_mode: str = "live"
     time_stop_bars: int | None = None
 
