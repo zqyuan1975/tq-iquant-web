@@ -5386,3 +5386,68 @@ def test_exit_reason_stats_merged_fields_and_fifo_split():
     assert stats["total_closed_lots"] == 2
     assert stats["total_realized_pnl"] == round(r["realized_pnl"], 2)
     assert stats["total_avg_holding_days"] == r["avg_holding_days"]
+
+# ---------------------------------------------------------------------------
+# XB-1：来源=外部文件的公式（engine=external）回测不计算 + 明确标注
+# ---------------------------------------------------------------------------
+def test_build_signal_cache_skips_external_formula_without_tq(db_session, monkeypatch):
+    """engine=external → 不调用 TQ、不产生信号，只在诊断里记「未参与回测」。"""
+    ps, strat = _seed_strat(db_session)
+    formula = db_session.get(Formula, strat.formula_id)
+    formula.engine = "external"
+    db_session.commit()
+
+    class _FakeTQ:
+        def __init__(self):
+            self.calls = 0
+
+        def compute(self, **kw):
+            self.calls += 1
+            return {"ErrorId": 0}
+
+    fake = _FakeTQ()
+    monkeypatch.setattr(svc, "TQFormula", lambda: fake)
+
+    diagnostics = {}
+    cache = svc.build_signal_cache(ps, _mock_klines(), db_session, diagnostics=diagnostics)
+
+    assert cache == {}
+    assert fake.calls == 0, "来源=外部文件的公式不得调用通达信计算"
+    assert diagnostics["external_skipped"] == {strat.id: formula.name}
+    # 不产生「零信号 / 输出线缺失」等空信号噪音
+    warnings = svc.build_signal_warnings(db_session, [strat], cache, diagnostics)
+    assert len(warnings) == 1
+    assert "未参与回测" in warnings[0]
+    assert "外部文件" in warnings[0]
+
+
+def test_build_signal_cache_default_engine_path_unchanged(db_session, monkeypatch):
+    """关闭时（engine=tq，未配置绑定）与改动前一致：照常调用 TQ、无外部标注。"""
+    ps, strat = _seed_strat(db_session)
+
+    class _FakeTQ:
+        def __init__(self):
+            self.calls = 0
+
+        def compute(self, **kw):
+            self.calls += 1
+            return {"ErrorId": 0, "000001.SZ": {"open_sig": [
+                {"Date": "20260729", "Value": "1.00"}]}}
+
+    fake = _FakeTQ()
+    monkeypatch.setattr(svc, "TQFormula", lambda: fake)
+
+    diagnostics = {}
+    cache = svc.build_signal_cache(ps, _mock_klines(), db_session, diagnostics=diagnostics)
+
+    assert fake.calls == 1
+    assert diagnostics.get("external_skipped") == {}
+    assert all("未参与回测" not in w for w in svc.build_signal_warnings(
+        db_session, [strat], cache, diagnostics))
+
+
+def test_build_signal_warnings_external_note_absent_when_no_binding(db_session):
+    """未配置绑定（诊断无 external_skipped）→ 不产生外部文件标注。"""
+    ps, strat = _seed_strat(db_session)
+    diagnostics = {"errors": {}, "output_lines": {}}
+    assert svc.build_signal_warnings(db_session, [strat], {}, diagnostics) == []

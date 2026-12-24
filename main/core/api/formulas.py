@@ -6,6 +6,9 @@ from sqlalchemy.orm import Session
 from core.api.response import err, ok
 from core.db import get_db
 from core.models import Formula
+from core.engine.live.external_binding import (
+    EXTERNAL_FORMULA_ENGINE, external_formula_signal_error,
+)
 from core.engine.live.timing import _to_int
 from core.engine.tdx_formula import syntax_check
 from core.engine.tdx_formula.normalizer import normalize_formula
@@ -26,7 +29,8 @@ VALID_SIGNAL_TYPES = {"OPEN", "ADD", "REDUCE", "CLOSE"}
 # 0 故意排除：0 是通达信信号输出线的"无信号"常态值，配成触发值会导致每根 bar 都匹配。
 VALID_TRIGGER_VALUES = {-2, -1, 1, 2}
 # 计算引擎：tq=按名调通达信（默认，历史行为）/ builtin=内置公式子集解释器（仅回测）
-VALID_ENGINES = {"tq", "builtin"}
+# external=来源=外部文件（XB-1）：回测不计算、实盘由预警文件注入（不加列，复用本枚举）
+VALID_ENGINES = {"tq", "builtin", "external"}
 
 
 class SignalItem(BaseModel):
@@ -120,8 +124,15 @@ def get_formula(formula_id: int, db: Session = Depends(get_db)):
 def _validate_engine(engine: str) -> str | None:
     """返回错误消息（str）或 None（校验通过）。"""
     if engine not in VALID_ENGINES:
-        return f"engine 必须为 tq 或 builtin，收到 {engine}"
+        return f"engine 必须为 tq / builtin / external，收到 {engine}"
     return None
+
+
+def _validate_external_engine_signals(engine: str, signals: list[SignalItem]) -> str | None:
+    """来源=外部文件的公式只允许买入语义（XB-1，默认关闭：仅 engine=external 校验）。"""
+    if engine != EXTERNAL_FORMULA_ENGINE:
+        return None
+    return external_formula_signal_error(s.signal_type for s in signals)
 
 
 @router.post("")
@@ -134,6 +145,9 @@ def create_formula(req: FormulaCreate, db: Session = Depends(get_db)):
     if req.formula_count < 1:
         return err(400, "formula_count 必须 ≥ 1")
     err_msg = _validate_engine(req.engine)
+    if err_msg:
+        return err(400, err_msg)
+    err_msg = _validate_external_engine_signals(req.engine, req.signals)
     if err_msg:
         return err(400, err_msg)
     return ok(_svc_create_formula(db, req))
@@ -152,6 +166,9 @@ def update_formula(formula_id: int, req: FormulaCreate, db: Session = Depends(ge
     if req.formula_count < 1:
         return err(400, "formula_count 必须 ≥ 1")
     err_msg = _validate_engine(req.engine)
+    if err_msg:
+        return err(400, err_msg)
+    err_msg = _validate_external_engine_signals(req.engine, req.signals)
     if err_msg:
         return err(400, err_msg)
     data = _svc_update_formula(db, formula_id, req)
@@ -252,7 +269,10 @@ def test_run_formula(req: TestRunRequest, db: Session = Depends(get_db)):
             if formula is None:
                 return err(404, "公式不存在")
             if formula.engine != "tq":
-                return err(400, "builtin 公式不支持试算（内置解释器仅回测）——请用回测验证")
+                return err(
+                    400,
+                    "builtin/external 公式不支持试算：内置解释器仅回测、"
+                    "来源=外部文件的公式由预警文件驱动（不计算）——请用回测/实盘验证")
             # 按公式名计算：与回测/实盘同一条 compute 路径（导入公式平台库
             # 不存源码，源码在通达信客户端）
             res = TQFormula().compute(

@@ -778,3 +778,55 @@ def test_normalize_preview_then_create_signal_ready(client):
     # 新公式内容为标准化源码，信号可配置
     assert std["content"] == "M:=CLOSE;\nXG:CROSS(M,0);\nXD:CROSS(0,M);"
     assert std["signals"][0]["signal_name"] == "XG"
+
+
+# ---------------------------------------------------------------------------
+# XB-1：来源=外部文件的公式（engine=external）校验
+# ---------------------------------------------------------------------------
+def test_create_external_formula_requires_buy_semantics(client):
+    """external 公式只允许买入语义：带 CLOSE → 400（默认 tq 不校验，行为不变）。"""
+    c, Session = client
+    payload = {
+        "name": "外部短线",
+        "content": "",
+        "engine": "external",
+        "signals": [
+            {"signal_name": "开仓", "signal_type": "OPEN", "trigger_value": 1},
+            {"signal_name": "平仓", "signal_type": "CLOSE", "trigger_value": -1},
+        ],
+    }
+    body = c.post("/api/formulas", json=payload).json()
+    assert body["code"] == 400
+    assert "买入语义" in body["message"]
+
+
+def test_create_external_formula_with_buy_only_ok(client):
+    """external 公式只有 OPEN → 落库成功，engine 原样保存。"""
+    c, Session = client
+    payload = {
+        "name": "外部短线",
+        "content": "",
+        "engine": "external",
+        "signals": [
+            {"signal_name": "开仓", "signal_type": "OPEN", "trigger_value": 1},
+        ],
+    }
+    body = c.post("/api/formulas", json=payload).json()
+    assert body["code"] == 0
+    assert body["data"]["engine"] == "external"
+
+
+def test_external_formula_test_run_rejected(client):
+    """external 公式不支持试算（不计算）：400，且提示走回测/实盘。"""
+    c, Session = client
+    db = Session()
+    f = Formula(name="外部短线", content="", engine="external")
+    db.add(f); db.commit(); fid = f.id
+    db.close()
+
+    body = c.post("/api/formulas/test-run", json={
+        "formula_id": fid, "stock_codes": ["600000"], "period": "1d",
+        "count": 10,
+    }).json()
+    assert body["code"] == 400
+    assert "外部文件" in body["message"]

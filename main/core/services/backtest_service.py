@@ -42,6 +42,9 @@ from core.engine.backtest_engine import BacktestEngine, build_execution_audit
 # 退出模式合法集合/时间止损判定唯一来源（core.engine.risk_manager），
 # 本模块不再自写 ("live","signal","trailing","hybrid") / ("signal","hybrid")。
 from core.engine.risk_manager import EXIT_MODES, is_time_stop_mode
+from core.engine.live.external_binding import (
+    BACKTEST_SKIP_NOTE, is_external_formula,
+)
 from core.engine.corporate_actions import (
     CORPORATE_ACTION_VERSION, build_timeline_from_rows,
 )
@@ -3450,6 +3453,9 @@ def build_signal_cache(
         # 两键始终初始化，消费方可直接索引（成功时 errors 为空 dict）
         diagnostics.setdefault("errors", {})
         diagnostics.setdefault("output_lines", {})
+        # XB-1：来源=外部文件的公式（engine=external）不计算、不产生信号，
+        # 只记 {strategy_id: formula_name} 供回测详情标注「未参与回测」。
+        diagnostics.setdefault("external_skipped", {})
     # P1-1：逐根对齐守卫档位（默认 diagnose 只写诊断；block 才丢该 code 信号）
     _align_mode = formula_align_mode()
     _align_sink: List[dict] = []
@@ -3496,6 +3502,14 @@ def build_signal_cache(
             continue
         # engine=builtin：内置公式子集解释器对喂入 klines 求值（仅回测接线，
         # 默认 tq 不走此分支，行为不变）
+        # XB-1：engine=external（来源=外部文件）——回测不调用 TQ、不产生信号，
+        # 只在诊断里记下策略/公式名，结果 warnings 标注「该公式由外部文件驱动，
+        # 未参与回测」。未配置该来源的公式（tq/builtin）逐字不变。
+        if is_external_formula(formula):
+            if diagnostics is not None:
+                for strat, _ in members:
+                    diagnostics["external_skipped"][strat.id] = formula.name
+            continue
         if formula.engine == "builtin":
             # 批次 9b：跨公式引用静态校验（被引公式存在性 + 环检测），失败零信号
             xref_err = _xref_static_check(formula, _xref_formulas)
@@ -3561,6 +3575,16 @@ def build_signal_cache(
 _SIGNAL_TYPE_LABELS = {"OPEN": "开仓", "ADD": "加仓", "REDUCE": "减仓", "CLOSE": "清仓"}
 
 
+def _external_skip_warning(strategy, formula_name: str) -> str:
+    """XB-1：来源=外部文件的公式未参与回测的标注文案（单组合与运行组同源）。"""
+    return (
+        f"策略「{getattr(strategy, 'name', '?')}」"
+        f"({getattr(strategy, 'period', '?')}) 的公式「{formula_name}」"
+        f"{BACKTEST_SKIP_NOTE}：来源=外部文件，回测不调用通达信、不产生信号；"
+        f"实盘由预警文件注入。"
+    )
+
+
 def build_signal_warnings(
     db: Session, strategies: list, signal_cache: dict, diagnostics: Optional[dict]
 ) -> List[str]:
@@ -3579,6 +3603,14 @@ def build_signal_warnings(
     errors = diagnostics.get("errors") or {}
     output_lines = diagnostics.get("output_lines") or {}
     warnings: List[str] = []
+    # XB-1：来源=外部文件的公式（engine=external）不参与回测——逐策略显式标注，
+    # 不产生「零信号」等空信号噪音（这些策略不进 output_lines）。
+    external_skipped = diagnostics.get("external_skipped") or {}
+    for strat in strategies:
+        formula_name = external_skipped.get(strat.id)
+        if not formula_name:
+            continue
+        warnings.append(_external_skip_warning(strat, formula_name))
     # P1-1：逐根对齐诊断（默认档只提示，不阻断；block 档也在此提示被丢信号）
     align_errors = diagnostics.get("align_errors") or []
     for strat in strategies:
@@ -8510,6 +8542,9 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
 
     klines_by_ps: Dict[int, dict] = {}
     signal_by_ps: Dict[int, dict] = {}
+    # XB-1：成员组合的信号诊断（只取 external_skipped，用于「未参与回测」标注；
+    # 无外部文件公式时为空 → 不改任何既有告警）
+    external_skip_by_ps: Dict[int, dict] = {}
     dq_by_ps: Dict[int, dict] = {}
     period_warnings_by_ps: Dict[int, List[str]] = {}
     names: Dict[str, str] = {}
@@ -8529,9 +8564,11 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
         klines_by_ps[ps.id] = full
         # B1：逐成员复核 1w/1mon 末根周期完整性（只打标 + 告警）
         period_warnings_by_ps[ps.id] = _mark_partial_period_tails(full)
+        _sig_diag: dict = {}
         signal_by_ps[ps.id] = build_signal_cache(
             ps, full, db, start=start_date, dividend_mode=signal_mode,
-            signal_universe=_universe)
+            signal_universe=_universe, diagnostics=_sig_diag)
+        external_skip_by_ps[ps.id] = _sig_diag.get("external_skipped") or {}
         names.update(_pool_stock_names(ps, db))
 
     # 共享时间轴：各组合行情按 code 合并（同一 code 复权口径相同，先到先得）
@@ -8740,6 +8777,13 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
                 )
                 _rec_warnings: List[str] = []
                 _rec_warnings.extend(period_warnings_by_ps.get(ps.id) or [])
+                # XB-1：该成员的外置公式未参与回测（无外部文件公式时为空）
+                _ext_skipped = external_skip_by_ps.get(ps.id) or {}
+                for _strat in (e.get("strategies") or []):
+                    if _strat.id in _ext_skipped:
+                        _rec_warnings.append(
+                            _external_skip_warning(
+                                _strat, _ext_skipped[_strat.id]))
                 if _cap_vol_note:
                     _rec_warnings.append(_cap_vol_note)
                 if res.get("pending_order_count"):
