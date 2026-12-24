@@ -4353,7 +4353,7 @@ def _exit_mode_from_snapshot(snap_obj) -> tuple:
     if not isinstance(snap_obj, dict):
         return "live", None
     raw_mode = snap_obj.get("exit_mode")
-    mode = raw_mode if raw_mode in ("live", "signal", "trailing", "hybrid") else "live"
+    mode = raw_mode if raw_mode in EXIT_MODES else "live"
     raw_bars = snap_obj.get("time_stop_bars")
     try:
         bars = int(raw_bars) if raw_bars is not None else None
