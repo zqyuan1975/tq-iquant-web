@@ -454,6 +454,13 @@ async def lifespan(app: FastAPI):
 
 app = FastAPI(title="创懿私募基金量化投资平台", version=APP_VERSION, lifespan=lifespan)
 
+# 本机访问防护（2026-12-24，默认开启）：Host 只允许本机；写方法带非本机 Origin
+# 直接 403。开关 config.server.local_only_guard（false 时行为与改动前逐字一致）。
+# 前端同源请求（127.0.0.1/localhost + 同源 Origin）与既有直连脚本均不受影响。
+from core.local_guard import LocalOnlyGuardMiddleware  # noqa: E402
+
+app.add_middleware(LocalOnlyGuardMiddleware)
+
 app.include_router(stock_pools_router)
 app.include_router(formulas_router)
 app.include_router(strategies_router)

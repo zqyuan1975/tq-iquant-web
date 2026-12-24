@@ -221,6 +221,10 @@ def _defaults() -> dict:
         # 诊断入口开关（默认关）：开启后才会注册 /debug-path 等会回显装机路径
         # 的路由，供源码排障；封装版保持关闭（不暴露 argv0/安装目录/dist 路径）。
         "debug": False,
+        # 本机访问防护（2026-12-24，默认开启）：Host 只允许 127.0.0.1/localhost，
+        # 写方法（POST/PUT/PATCH/DELETE）带非本机 Origin 直接 403。不加账号/token，
+        # 只为挡住 DNS 重绑定与跨站写请求；置 false 时行为与改动前逐字一致。
+        "server": {"local_only_guard": True},
         # P2-7：TQ 全局锁（_tdx_lock）获取超时（秒）。通达信卡住/长任务占用时，
         # 拿不到锁的调用方不再无限等待，超时抛 TDXLockTimeout 并跳过本轮 TQ 操作；
         # <=0 表示退回旧行为（无限阻塞）。改动需重启生效（进程内缓存）。
