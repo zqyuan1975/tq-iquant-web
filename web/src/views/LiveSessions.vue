@@ -3260,10 +3260,13 @@ onUnmounted(() => {
                   ? '模式：仿真（不产生真实委托，资金按仿真口径）'
                   : '模式：实盘（执行模式为自动/审批时产生真实委托，占用真实资金）'"
                 data-test="session-mode-badge">模式：{{ s.mode === 'simulation' ? '仿真' : '实盘' }}</span>
-              <span v-if="(s.exit_mode_effective || 'live') !== 'live'"
-                class="badge" :class="s.exit_mode_effective === 'signal' ? 'badge-red' : 'badge-orange'"
+              <!-- E-11（2026-12-24）：退出模式徽标恒显示——只显非 live 时，
+                   回测与实盘「看不出差异」；live 用灰色恒定展示作为对照基线。 -->
+              <span class="badge" :class="s.exit_mode_effective === 'live' || !s.exit_mode_effective
+                  ? 'badge-gray'
+                  : (s.exit_mode_effective === 'signal' ? 'badge-red' : 'badge-orange')"
                 :title="exitModeBadgeTitle(s)"
-                data-test="session-exit-mode-badge">退出：{{ s.exit_mode_effective }}<template v-if="s.time_stop_bars_effective">/{{ s.time_stop_bars_effective }}日</template><template
+                data-test="session-exit-mode-badge">退出：{{ s.exit_mode_effective || 'live' }}<template v-if="s.time_stop_bars_effective">/{{ s.time_stop_bars_effective }}日</template><template
                   v-if="s.exit_mode_effective === 'signal'"
                 >·仅时间止损</template></span>
               <!-- 存量会话配置不完整（2026-12-24）：signal/hybrid 缺最长持有交易日 →

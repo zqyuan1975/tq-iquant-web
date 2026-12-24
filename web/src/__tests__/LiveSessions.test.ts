@@ -4040,6 +4040,25 @@ describe('LiveSessions — 指增卫星口径提示（只提示，不硬拒绝�
   })
 })
 
+describe('LiveSessions — 退出模式徽标恒显示（E-11）', () => {
+  it('live 会话也渲染灰色「退出：live」；signal 用红色', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([
+      { ...runningSession, exit_mode: null, exit_mode_effective: 'live' },
+      { ...stoppedSession, exit_mode: 'signal', exit_mode_effective: 'signal', time_stop_bars: 20 },
+    ])
+    ;(getPortfolios as any).mockResolvedValue([])
+    const w = mount(LiveSessions)
+    await flushPromises()
+    const badges = w.findAll('[data-test="session-exit-mode-badge"]')
+    expect(badges.length).toBe(2)
+    expect(badges[0].text()).toContain('退出：live')
+    expect(badges[0].classes()).toContain('badge-gray')
+    expect(badges[1].text()).toContain('退出：signal')
+    expect(badges[1].classes()).toContain('badge-red')
+    w.unmount()
+  })
+})
+
 describe('LiveSessions — 存量非法 exit_mode 归一（P2-10）', () => {
   it('回显归一为空并提示原值非法已回落 live，保存不发非法值', async () => {
     ;(getLiveSessions as any).mockResolvedValue([{
