@@ -5093,7 +5093,7 @@ onUnmounted(() => {
                 <strong>信号判定维度（三选一，互斥）</strong>：<code>period_close</code>（默认，周期末根收盘后判定：日线 15:05 / 周线本周最后交易日 / 月线本月最后交易日）＜<code>dynamic</code>（1w/1mon 可选，周期内逐日滚动，<b>只进预警、不生成委托</b>）＜本开关 <code>pre_close_1450</code>（仅 1d，14:50 实时价代理收盘价，可当日尾盘报单）。同一策略只能选一个；周线/月线与日线策略各自独立，不互相触发出单。<br />
                 <strong>默认（不勾选 = 关闭，显式 true/false 永远优先）</strong>：1d/1w/1mon 都等周期收盘价落定后（15:05）用完整 bar 算信号，次一交易日开盘执行；14:30 只做日终估值/日亏/熔断恢复，不再产生日线级信号。周线/月线仅在周期最后一个交易日的 15:05 轮次计算。<br />
                 <strong>勾选后（仅 1d 提前）</strong>：14:50 用快照合成 1m bar 的收盘价定信号，<strong>委托价取 14:52 起始 1m bar 的开盘价</strong>（考虑报价时延，取不到回退 14:51 起始 bar 的开盘价并推送 fallback 风控事件；两者都取不到则该股本日不下单），该轮 1d 信号<strong>当日尾盘提交成交</strong>（不受 risk_timing=next_day 的次日顺延）。<strong>周线/月线不受影响</strong>（仍收盘落定 + 次日执行）。<br />
-                <strong>双留档与收盘复核</strong>：14:50 判定时记录判定价与信号方向；15:05 用最终收盘价复核并记录 <code>final_close</code> 与 <code>reversed</code>（信号反转只标记告警，不自动反向/撤单）。14:50 轮次与 15:05 同为 <code>tdx_priority(P0)</code>，避免被收盘保护窗挤掉。<strong>补齐（2026-11-30）</strong>：个别 code 若「14:52/14:51 开盘价都取不到 / 日线陈旧」被跳过，15:05 只对这些 code 按收盘价补跑（次日开盘执行），不会因提前轮次已执行而丢掉当日信号；同时 15:05 仍用 <code>risk_only</code> 补写日线风控 <code>preliminary</code> 留档（不产信号、不下单，终审仍在 16:00）。数量/资金/仓位仍按 14:50 收盘价计算；成本价以柜台成交回填为准。外部信号文件模式下 1d 信号仍来自文件，本时点只补跑日线风控。仅 auto/shadow 生效（alert 模式勾选会被忽略并落 <code>advance_close_ignored</code> 事件）；当日只执行一次（重启不重复）；会话须在 14:50 前启动。
+                <strong>双留档与收盘复核</strong>：14:50 判定时记录判定价与信号方向；15:05 用最终收盘价复核并记录 <code>final_close</code> 与 <code>reversed</code>。<strong>反转的真实处置取决于策略配置 <code>reversal_disposition</code></strong>：默认 <code>close_next_open</code> = 次日开盘自动减仓（生成次日 deferred 卖单，T+1 次日首根 bar 放行，不是"只标记"）；<code>hold</code> = 只标记告警、不自动反向或撤单。同日已有该标的卖单时按三源去重（风控 &gt; 策略 &gt; 反转）不再重复生成。14:50 轮次与 15:05 同为 <code>tdx_priority(P0)</code>，避免被收盘保护窗挤掉。<strong>补齐（2026-11-30）</strong>：个别 code 若「14:52/14:51 开盘价都取不到 / 日线陈旧」被跳过，15:05 只对这些 code 按收盘价补跑（次日开盘执行），不会因提前轮次已执行而丢掉当日信号；同时 15:05 仍用 <code>risk_only</code> 补写日线风控 <code>preliminary</code> 留档（不产信号、不下单，终审仍在 16:00）。数量/资金/仓位仍按 14:50 收盘价计算；成本价以柜台成交回填为准。外部信号文件模式下 1d 信号仍来自文件，本时点只补跑日线风控。仅 auto/shadow 生效（alert 模式勾选会被忽略并落 <code>advance_close_ignored</code> 事件）；当日只执行一次（重启不重复）；会话须在 14:50 前启动。
               </p>
             </template>
           </div>
@@ -5970,7 +5970,10 @@ onUnmounted(() => {
               15:05 补跑并落 <code>advance_close_skipped</code>（submit_deadline）；
               整轮与 15:05 同级走 <code>tdx_priority(P0)</code>。
               双留档：14:50 记录判定价与信号方向；15:05 用最终收盘价复核并记录
-              <code>final_close</code> 与 <code>reversed</code>（反转只标记告警，不自动反向/撤单）。
+              <code>final_close</code> 与 <code>reversed</code>。反转的处置按策略
+              <code>reversal_disposition</code>：默认 <code>close_next_open</code> = <b>次日开盘自动减仓</b>
+              （生成次日 deferred 卖单，T+1 次日放行，不是"只标记"）；<code>hold</code> = 只标记告警、
+              不自动反向或撤单。同日已有该标的卖单时按三源去重（风控 &gt; 策略 &gt; 反转）不再重复生成。
               四引擎通用、仅实盘 auto 生效、回测忽略；当日只执行一次（跨重启幂等，DB
               advance_close_done_date）。外部信号文件模式下 1d 信号仍来自文件，该时点只补跑日线风控。
               14:52/14:51 开盘价都取不到则不下单（不伪造价格，ERROR 日志 + risk 事件可见）；
