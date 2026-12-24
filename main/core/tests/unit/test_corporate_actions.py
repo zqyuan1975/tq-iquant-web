@@ -645,3 +645,33 @@ def test_peak_raise_after_adjust_still_forces_write(db_session):
 
 
 
+
+
+# ---------------- 脏价保护（2026-12-24 审计） ----------------
+
+class _Recorder:
+    def __init__(self):
+        self.events = []
+
+    def record(self, **kwargs):
+        self.events.append(kwargs)
+
+
+def test_reinvest_skips_non_finite_close_without_crash():
+    """NaN/Inf 收盘价：记 skip_lot 并跳过，不抛 ValueError/ZeroDivisionError。"""
+    from types import SimpleNamespace
+
+    port = _portfolio()
+    _hold(port)
+    act = SimpleNamespace(strategy_id=1, code=STOCK, cash=Decimal("1000"))
+    engine = BacktestEngine()
+    for bad in (float("nan"), float("inf"), Decimal("NaN")):
+        rec = _Recorder()
+        bar = SimpleNamespace(stocks={STOCK: {"close": bad}})
+        engine._execute_ca_reinvest(port, [act], bar, datetime(2026, 7, 29, 15, 0),
+                                    [], rec)
+        assert len(rec.events) == 1, bad
+        ev = rec.events[0]
+        assert ev["gate"] == "corporate_action" and ev["action"] == "skip_lot"
+        assert "非法" in ev["message"]
+    assert port.account.cash == Decimal("100000")  # 未动账

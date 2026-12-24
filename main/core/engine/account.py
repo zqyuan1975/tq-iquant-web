@@ -3,6 +3,7 @@ import logging
 from typing import Optional
 
 from .event import TradeEvent
+from .market_rules import is_tradable_price
 from tq_iquant_shared.constants import TradeType
 
 logger = logging.getLogger(__name__)
@@ -71,9 +72,16 @@ class Account:
         （快照表最新值 × 0.98 缓冲），防虚拟账本虚高导致柜台拒单。
         只影响本单审批额度，不修改账本现金（虚拟记账口径不变）。
         """
-        if price <= 0:
-            # 非正价格（前复权伪影/脏数据）：needed=price*qty<=cap 对负价恒成立，
-            # 直接拒绝，防止负价买入现金倒增 + 巨量股数失真。
+        if not is_tradable_price(price):
+            # 非正/非有限价格（前复权伪影、脏数据）：needed=price*qty<=cap 对负价
+            # 恒成立，且 int(cap/price/lot_size) 会在 0/NaN 上抛 ZeroDivisionError/
+            # ValueError —— 一律拒绝该单并计数，不让异常冒到主循环。
+            logger.warning("买入审批拒绝：价格 %r 非法（须为有限正数）", price)
+            self.insufficient_count += 1
+            return False, 0
+        lot_size = int(lot_size or 0)
+        if lot_size <= 0:
+            logger.error("买入审批拒绝：lot_size=%r 非法（须为正整数）", lot_size)
             self.insufficient_count += 1
             return False, 0
         needed = self._buy_needed(quantity, price)

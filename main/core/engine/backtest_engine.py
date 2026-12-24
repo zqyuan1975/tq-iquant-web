@@ -51,6 +51,7 @@ from .corporate_actions import (
 # price_limit.resolve_limit_rule 同源（ST 5% / 创业板 20% / 北交所 30%）。
 from .market_rules import (  # noqa: F401
     _limit_ratio_for,
+    is_tradable_price,
     limit_rule_for,
     resolve_limit_rule,
     session_allows,
@@ -3708,14 +3709,17 @@ class BacktestEngine:
                 continue
             row = bar.stocks.get(act.code) or {}
             price = row.get("close")
-            if price is None or price <= 0:
+            lot = lot_size_for(act.code, portfolio.bond_lot_enabled)
+            if price is None or not is_tradable_price(price) or lot <= 0:
+                # 零价/非有限价/非法每手：int(cash / price / lot) 会抛异常或算出
+                # 负股数 → 记跳过事件（不当成「无行情」静默丢弃）。
                 recorder.record(
                     gate="corporate_action", layer="execution", action="skip_lot",
                     portfolio_id=portfolio.portfolio_id, strategy_id=act.strategy_id,
                     stock_code=act.code, bar_time=t,
-                    message="分红再投资跳过：当日无有效收盘价")
+                    message="分红再投资跳过：价格/每手非法（价 %r，每手 %r）"
+                            % (price, lot))
                 continue
-            lot = lot_size_for(act.code, portfolio.bond_lot_enabled)
             cash = act.cash
             qty = int(cash / price / lot) * lot
             while qty >= lot:

@@ -22,6 +22,22 @@ from .price_limit import (
 
 logger = logging.getLogger(__name__)
 
+
+def is_tradable_price(value) -> bool:
+    """价格能否参与「金额 ÷ 价格 ÷ 每手」整手换算：可解析、有限且 > 0。
+
+    脏数据（NaN/Inf/0/负价/非数值）会让 ``int(amount / price / lot)`` 抛
+    ZeroDivisionError/ValueError 或算出负股数，把整轮回测/实盘带崩。调用方据此
+    拒绝该单/该票（记事件或日志），把「静默崩溃」变成「明确跳过」。
+    """
+    if value is None or isinstance(value, bool):
+        return False
+    try:
+        price = value if isinstance(value, Decimal) else Decimal(str(value))
+    except (ArithmeticError, ValueError, TypeError):
+        return False
+    return price.is_finite() and price > 0
+
 #: resolve_limit_rule 给出「无可靠幅度」（ETF/转债/未知/新股窗口）时的回测兜底幅度。
 #: 回测没有柜台兜底，必须有一个有限幅度才能判定涨跌停；保持旧口径 10%（宁宽勿错），
 #: 不引入「跳过校验」的行为反转。

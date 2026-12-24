@@ -137,3 +137,18 @@ def test_same_code_pending_value_accumulated_for_caps():
 
 def test_min_fill_ratio_constant_is_80_percent():
     assert MIN_FILL_RATIO == Decimal("0.8")
+
+
+def test_non_finite_price_and_bad_lot_marked_invalid_not_crash():
+    """零价/非有限价与非法每手 → invalid_order（不抛 ZeroDivisionError）。"""
+    o_nan = _order(1000)
+    o_nan.price = Decimal("NaN")
+    o_zero = _order(1000)
+    o_zero.price = Decimal("0")
+    ds = allocate_batch_buys([o_nan, o_zero], Decimal("50000"), lot_of=_lot)
+    assert [d.reason for d in ds] == [REASON_INVALID, REASON_INVALID]
+    assert all(d.qty == 0 and not d.accepted for d in ds)
+
+    ok = _order(1000)
+    ds2 = allocate_batch_buys([ok], Decimal("50000"), lot_of=lambda _c: 0)
+    assert ds2[0].reason == REASON_INVALID and ds2[0].qty == 0

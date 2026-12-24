@@ -188,3 +188,26 @@ def test_fee_reserve_rejects_when_one_lot_plus_commission_unaffordable():
     assert approved is False
     assert qty == 0
     assert acc.insufficient_count == 1
+
+
+def test_approve_order_non_finite_and_zero_price_rejected_without_exception():
+    """脏价（NaN/Inf/0）不得抛 ZeroDivisionError：明确拒绝并计数。"""
+    acc = Account(Decimal("100000"), strategy_capital_limit=Decimal("60000"))
+    for bad in (Decimal("NaN"), Decimal("Infinity"), Decimal("0"), Decimal("-0.01"),
+                float("nan"), float("inf"), "abc", None):
+        approved, qty = acc.approve_order(1000, bad, Decimal("0"))
+        assert approved is False and qty == 0, bad
+    assert acc.insufficient_count == 8
+    # 正常价不受影响
+    assert acc.approve_order(1000, Decimal("10"), Decimal("0")) == (True, 1000)
+
+
+def test_approve_order_non_positive_lot_size_rejected_not_dividing_by_zero():
+    """每手股数 <=0 属脏数据：拒绝该单，不抛 ZeroDivisionError。"""
+    acc = Account(Decimal("100000"))
+    for bad_lot in (0, -100, None):
+        approved, qty = acc.approve_order(1000, Decimal("10"), Decimal("0"),
+                                          lot_size=bad_lot)
+        assert approved is False and qty == 0, bad_lot
+    assert acc.approve_order(1000, Decimal("10"), Decimal("0"),
+                             lot_size=10) == (True, 1000)

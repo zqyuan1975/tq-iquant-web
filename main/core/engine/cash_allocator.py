@@ -22,6 +22,7 @@ import logging
 from typing import Callable, Dict, List, Optional
 
 from .event import OrderEvent
+from .market_rules import is_tradable_price
 
 logger = logging.getLogger(__name__)
 
@@ -107,7 +108,9 @@ def allocate_batch_buys(
     for order in ordered:
         original = int(order.quantity or 0)
         price = price_of(order)
-        if price is None or price <= 0 or original <= 0:
+        if price is None or not is_tradable_price(price) or original <= 0:
+            # 零价/非有限价与负量一律判 invalid：否则 ``int(avail / price / lot)``
+            # 会在 0/NaN 上抛 ZeroDivisionError/ValueError，把整批审批带崩。
             decisions.append(AllocationDecision(
                 order, 0, False, REASON_INVALID, original_qty=original,
                 available_before=avail, remaining_after=avail))
@@ -117,7 +120,15 @@ def allocate_batch_buys(
             target_share_of(order) if target_share_of is not None else None)
         if target_share is None or target_share <= 0:
             target_share = need
-        lot = int(lot_of(order.stock_code) or 1)
+        lot = int(lot_of(order.stock_code) or 0)
+        if lot <= 0:
+            logger.warning("资金审批拒绝：%s 每手股数 %r 非法（须为正整数）",
+                           order.stock_code, lot)
+            decisions.append(AllocationDecision(
+                order, 0, False, REASON_INVALID, original_qty=original,
+                target_share=target_share, available_before=avail,
+                remaining_after=avail))
+            continue
 
         if avail >= need:
             qty = original
