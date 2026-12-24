@@ -90,6 +90,10 @@ class StrategyContext:
         signal_data_end: Optional[str] = None,
         formula_name: str = "",
         formula_id: Optional[int] = None,
+        # 信号来源（XB-2）：internal_formula=平台公式计算（默认，历史行为）/
+        # external_file=来源=外部文件（预警文件注入，回测不计算）。默认值保证
+        # 未配置绑定的会话/回测行为与改动前逐字一致。
+        signal_source: str = "internal_formula",
     ):
         self.strategy_id = strategy_id
         self.period = period
@@ -99,6 +103,8 @@ class StrategyContext:
         self.signal_data_end = signal_data_end
         self.formula_name = formula_name
         self.formula_id = formula_id
+        # 信号来源：external_file = 该策略的公式标了「来源=外部文件」（一条绑定）
+        self.signal_source = signal_source or "internal_formula"
         self.capital_ratio = capital_ratio
         self.max_positions = max_positions
         # 下单量参数（对应策略表字段，默认值同表默认）

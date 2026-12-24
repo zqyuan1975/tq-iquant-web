@@ -1574,3 +1574,87 @@ def test_list_portfolios_satellite_bindings_absent_is_empty(client):
     # 详情接口同口径（单组合一次查询）
     detail = c.get(f"/api/portfolios/{pid_bound}").json()["data"]
     assert detail["index_enhancement_satellites"][0]["config_name"] == "指增7:3"
+
+
+# ---------------------------------------------------------------------------
+# XB-2：外部信号显式绑定（来源=外部文件的公式）
+# ---------------------------------------------------------------------------
+def _seed_external_formula(db, name="短线突击", signal_types=("OPEN",)):
+    from core.models import FormulaSignal
+    f = Formula(name=name, content="", engine="external")
+    db.add(f); db.flush()
+    for i, t in enumerate(signal_types):
+        db.add(FormulaSignal(
+            formula_id=f.id, signal_name="sig%d" % i, signal_type=t,
+            trigger_value=1))
+    db.commit()
+    return f.id
+
+
+def test_create_portfolio_external_binding_annotation(client):
+    """绑定可见：策略序列化带 formula_name / signal_source / external_binding。"""
+    c, Session = client
+    db = Session()
+    _seed_pool(db)
+    fid = _seed_external_formula(db)
+    db.close()
+
+    body = c.post("/api/portfolios", json=_create_payload(strategies=[{
+        "name": "短线突击@动量1号", "formula_id": fid, "period": "1m",
+        "role": "independent", "capital_ratio": 0.6, "max_positions": 1,
+        "stop_loss_ratio": 0.03, "take_profit_ratio": 0.06,
+    }])).json()
+    assert body["code"] == 0
+    st = body["data"]["strategies"][0]
+    assert st["formula_name"] == "短线突击"
+    assert st["signal_source"] == "external_file"
+    assert st["external_binding"] == {
+        "formula_name": "短线突击", "source": "external_file",
+        "direction": "buy", "period": "1m",
+    }
+
+
+def test_create_portfolio_default_formula_source_unchanged(client):
+    """关闭态：普通 tq 公式 → internal_formula、无绑定（与改前一致）。"""
+    c, Session = client
+    db = Session()
+    _seed_pool(db); _seed_formula(db)
+    db.close()
+
+    st = c.post("/api/portfolios", json=_create_payload()).json()["data"]["strategies"][0]
+    assert st["signal_source"] == "internal_formula"
+    assert st["external_binding"] is None
+
+
+def test_create_portfolio_external_sell_semantics_rejected(client):
+    """方向 v1 只允许买入语义：外部公式配 CLOSE → 400。"""
+    c, Session = client
+    db = Session()
+    _seed_pool(db)
+    fid = _seed_external_formula(db, signal_types=("CLOSE",))
+    db.close()
+
+    body = c.post("/api/portfolios", json=_create_payload(strategies=[{
+        "name": "S1", "formula_id": fid, "period": "1m",
+        "role": "independent", "capital_ratio": 0.6, "max_positions": 1,
+    }])).json()
+    assert body["code"] == 400
+    assert "买入语义" in body["message"]
+
+
+def test_create_portfolio_duplicate_external_binding_rejected(client):
+    """同一公式名挂两个策略 → 拒绝 + 别名提示（同一会话内只允许一条绑定）。"""
+    c, Session = client
+    db = Session()
+    _seed_pool(db)
+    fid = _seed_external_formula(db)
+    db.close()
+
+    body = c.post("/api/portfolios", json=_create_payload(strategies=[
+        {"name": "短线突击A", "formula_id": fid, "period": "1m",
+         "role": "independent", "capital_ratio": 0.3, "max_positions": 1},
+        {"name": "短线突击B", "formula_id": fid, "period": "1m",
+         "role": "independent", "capital_ratio": 0.3, "max_positions": 1},
+    ])).json()
+    assert body["code"] == 400
+    assert "别名" in body["message"]

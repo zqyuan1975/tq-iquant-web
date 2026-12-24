@@ -302,6 +302,11 @@ def create_session(data: dict, db: Session = Depends(get_db)):
         if missing:
             return err(400, "组合不存在：%s" % "、".join(missing))
     data["portfolio_ids"] = pids
+    # XB-3：外部信号绑定在会话内唯一（同一公式名只允许一条绑定；同公式名挂两个
+    # 策略 → 拒绝并提示用别名区分）。无绑定（无 engine=external 公式）时不触发。
+    conflict = svc.external_binding_conflict(db, pids)
+    if conflict:
+        return err(400, conflict)
     return ok(svc.create_session(db, data, mode))
 
 
@@ -321,6 +326,11 @@ def update_session(session_id: int, data: dict, db: Session = Depends(get_db)):
     未运行：全部字段立即生效（组合增删同步关联表，不重建会话）；
     运行中：name 立即生效，其余字段入待生效队列，下次启动前应用。
     """
+    # XB-3：外部信号绑定唯一性（显式传 portfolio_ids 用新集合，否则按现有组合）
+    conflict = svc.external_binding_conflict(
+        db, data.get("portfolio_ids"), session_id=session_id)
+    if conflict:
+        return err(400, conflict)
     ok_flag, result = svc.update_session(db, session_id, data, _ENGINES)
     if not ok_flag:
         return err(result[0], result[1])

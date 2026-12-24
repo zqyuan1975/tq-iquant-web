@@ -98,6 +98,11 @@ from core.engine.live.external_signal_source import (
     _decode_signal_bytes, preview_signal_text,
 )
 from core.engine.live.external_signal_records import list_signal_keys
+from core.engine.live.external_binding import (
+    DIRECTION_BUY, EXTERNAL_FORMULA_ENGINE, NO_BACKTEST_BASELINE_NOTE,
+    SOURCE_EXTERNAL_FILE, alias_hint, binding_summary, is_external_formula,
+    signal_source_of,
+)
 from core.services import portfolio_settings
 from core.services import capital_inheritance
 from core.engine import capital_enforce
@@ -2555,6 +2560,7 @@ def build_engine(
     formula_count_by_name: Dict[str, int] = {}
     # formula_id -> formula_count（供 code_period_count 取 max）
     formula_count_by_id: Dict[int, int] = {}
+    formula_map: Dict[int, Formula] = {}
     if formula_ids:
         formula_map = {
             f.id: f
@@ -2572,6 +2578,11 @@ def build_engine(
         for ctx in port.strategies:
             ctx.formula_name = formula_by_strategy.get(ctx.strategy_id, "")
             ctx.formula_id = strategy_formula.get(ctx.strategy_id)
+            # XB-2：来源=外部文件的公式在引擎侧打标（绑定识别）；未标记的公式
+            # 保持 internal_formula，外部信号匹配行为与改动前逐字一致。
+            _f = formula_map.get(ctx.formula_id) if ctx.formula_id else None
+            ctx.signal_source = signal_source_of(_f) if _f is not None else (
+                "internal_formula")
 
     # (code, period) -> 该股票该周期所有公式的 formula_count 最大值（跨组合跨策略）。
     # formula_id 为 None 的策略（无公式）兜底 DEFAULT_COUNT。预热/分发按此拉，按需不浪费。
@@ -4266,6 +4277,23 @@ def get_session(db: Session, session_id: int, engine: Optional[LiveEngine] = Non
             for p in portfolios
         ],
     }
+    # XB-3：外部信号显式绑定（来源=外部文件的公式 × 专用子策略）。未配置绑定的
+    # 会话不出现本组字段，行为与改动前逐字一致；有绑定时标注「无回测基准」。
+    _ext_bindings = session_external_bindings(db, session_id)
+    if _ext_bindings:
+        _has_baseline = any(
+            getattr(session, f, None)
+            for f in ("backtest_record_id", "backtest_run_group_id",
+                      "pairing_plan_id"))
+        data["external_signal"] = {
+            "source": SOURCE_EXTERNAL_FILE,
+            "enabled": bool(session.signal_file_path),
+            "signal_file_path": session.signal_file_path,
+            "bindings": _ext_bindings,
+            "has_backtest_baseline": bool(_has_baseline),
+            "note": (NO_BACKTEST_BASELINE_NOTE if not _has_baseline else
+                     "信号源=外部文件（回测基准仅作对照；外部公式未参与回测）"),
+        }
     # G7（0011 §5.11）：桥状态并入 session API。运行中取引擎实时态：
     # bridge_online 为引擎内存最近已知心跳态（不新发 /ping，避免页面请求被慢桥阻塞），
     # pending_orders 在途单计数，last_backfill_time 最近一次成交回报回填时点；未运行返回空值。
@@ -11197,6 +11225,98 @@ def _db_factory_for(db: Session):
     return sessionmaker(bind=db.get_bind(), expire_on_commit=False)
 
 
+# ---------------------------------------------------------------------------
+# XB（外部信号显式绑定）：绑定摘要 + 会话内唯一性校验
+# ---------------------------------------------------------------------------
+def session_external_bindings(db: Session, session_id: int) -> List[dict]:
+    """会话内的外部信号绑定清单（来源=外部文件的公式 × 专用子策略）。
+
+    只读：未配置绑定（会话内没有 engine=external 的公式）时返回 []，所有调用方
+    保持改动前行为。每条绑定携带策略级风控参数（止损/止盈/移动止损），供页面
+    在绑定区展示「这条绑定实际用哪套风控」。
+    """
+    try:
+        rows = (
+            db.query(Strategy, Formula)
+            .join(Formula, Formula.id == Strategy.formula_id)
+            .join(
+                LiveSessionPortfolio,
+                LiveSessionPortfolio.portfolio_strategy_id == Strategy.portfolio_id,
+            )
+            .filter(
+                LiveSessionPortfolio.session_id == session_id,
+                Formula.engine == EXTERNAL_FORMULA_ENGINE,
+            )
+            .order_by(Strategy.id)
+            .all()
+        )
+    except Exception:  # noqa: BLE001 — 只读展示，查询失败不阻断会话详情
+        logger.warning("外部信号绑定查询失败（按无绑定处理）", exc_info=True)
+        return []
+    return [
+        binding_summary(
+            s.id, s.name, s.portfolio_id, f.name, s.period,
+            stop_loss_ratio=getattr(s, "stop_loss_ratio", None),
+            take_profit_ratio=getattr(s, "take_profit_ratio", None),
+            trailing_stop_ratio=getattr(s, "trailing_stop_ratio", None),
+        )
+        for s, f in rows
+    ]
+
+
+def external_binding_conflict(
+    db: Session,
+    portfolio_ids: Optional[List[int]] = None,
+    session_id: Optional[int] = None,
+) -> Optional[str]:
+    """会话内绑定唯一性校验：同一公式名只允许一条外部信号绑定。
+
+    口径：(公式名, 方向, 周期) 唯一；方向 v1 只有买入语义，故同一公式名挂在
+    两个策略下即冲突 → 拒绝保存并提示用别名（如「短线突击@动量1号」）区分。
+    ``portfolio_ids`` 为空且给了 ``session_id`` 时按会话现有组合关联解析。
+    """
+    pids = []
+    for p in portfolio_ids or []:
+        try:
+            pids.append(int(p))
+        except (TypeError, ValueError):
+            continue
+    if not pids and session_id is not None:
+        pids = [
+            row[0] for row in
+            db.query(LiveSessionPortfolio.portfolio_strategy_id)
+            .filter(LiveSessionPortfolio.session_id == session_id)
+            .all()
+        ]
+    if not pids:
+        return None
+    try:
+        rows = (
+            db.query(Formula.name, Strategy.id)
+            .join(Strategy, Strategy.formula_id == Formula.id)
+            .filter(
+                Strategy.portfolio_id.in_(pids),
+                Formula.engine == EXTERNAL_FORMULA_ENGINE,
+            )
+            .order_by(Strategy.id)
+            .all()
+        )
+    except Exception:  # noqa: BLE001 — 校验查询失败不阻断保存（运行期匹配仍生效）
+        logger.warning("外部信号绑定唯一性校验查询失败（放行）", exc_info=True)
+        return None
+    seen: Dict[str, int] = {}
+    for name, sid in rows:
+        if not name:
+            continue
+        if name in seen:
+            return (
+                "同一会话内外部信号绑定冲突：公式「%s」同时绑定在策略 %s 与 %s 上"
+                "（同一 (公式名, 方向, 周期) 只允许一条绑定）。%s"
+                % (name, seen[name], sid, alias_hint(name)))
+        seen[name] = sid
+    return None
+
+
 def _external_session_formula_names(db: Session, session_id: int) -> List[str]:
     """会话绑定组合策略用到的公式名（会话未运行时的预览口径）。"""
     try:
@@ -11386,6 +11506,8 @@ def external_signal_board(
         "status": status,
         "risk_notice": EXTERNAL_SIGNAL_RISK_NOTICE,
         "date": today.isoformat(),
+        # XB-3：绑定清单（来源=外部文件的公式 × 专用子策略）；无绑定为 []
+        "bindings": session_external_bindings(db, session_id),
         "slots": result_slots,
         "rows": result_rows,
         "summary": summary,
@@ -11415,6 +11537,9 @@ def preview_external_signals(
         names = set(engine._signal_source.formula_names)
     else:
         names = set(_external_session_formula_names(db, session_id))
+    # XB-2：有绑定（来源=外部文件的公式）时预览以「是否命中绑定」判定，
+    # 未命中给 unbound_formula + 可用绑定清单；无绑定时沿用旧口径。
+    bindings = session_external_bindings(db, session_id)
     text = content if (content is not None and str(content).strip()) else \
         _read_external_signal_file(session.signal_file_path)
     now = now_shanghai()
@@ -11424,7 +11549,8 @@ def preview_external_signals(
         known = set()
     parsed = preview_signal_text(
         text, names, now=now,
-        lookback_seconds=_EXTERNAL_SIGNAL_LOOKBACK_SECONDS, known_keys=known)
+        lookback_seconds=_EXTERNAL_SIGNAL_LOOKBACK_SECONDS, known_keys=known,
+        bindings=bindings)
     for row in parsed:
         sizing = []
         if row["status"] == "ok" and engine is not None:
@@ -11447,7 +11573,10 @@ def preview_external_signals(
         "date": now.strftime("%Y-%m-%d %H:%M:%S"),
         "source": ("content" if (content is not None and str(content).strip())
                    else session.signal_file_path),
-        "formula_names": sorted(names),
+        "formula_names": (
+            sorted({b["formula_name"] for b in bindings if b.get("formula_name")})
+            if bindings else sorted(names)),
+        "bindings": bindings,
         "status": ("running" if engine is not None else "stopped"),
         "risk_notice": EXTERNAL_SIGNAL_RISK_NOTICE,
         "rows": parsed,
@@ -11491,13 +11620,15 @@ def import_external_signals(
     if not text.strip():
         return False, (400, "没有可导入的信号内容（粘贴文本或信号文件为空）")
     names = set(engine._signal_source.formula_names)
+    bindings = session_external_bindings(db, session_id)
     try:
         known = list_signal_keys(_db_factory_for(db), session_id, now)
     except Exception:  # noqa: BLE001
         known = set()
     parsed = preview_signal_text(
         text, names, now=now,
-        lookback_seconds=_EXTERNAL_SIGNAL_LOOKBACK_SECONDS, known_keys=known)
+        lookback_seconds=_EXTERNAL_SIGNAL_LOOKBACK_SECONDS, known_keys=known,
+        bindings=bindings)
     sigs = []
     for row in parsed:
         if row["status"] != "ok":

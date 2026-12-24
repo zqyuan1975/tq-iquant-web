@@ -21,7 +21,10 @@ from core.db import get_db
 from core.engine import period_semantics as period_sem
 from core.engine.industry_gate import INDUSTRY_MODES
 from core.engine.portfolio import OPEN_RANK_MODES
-from core.models import PortfolioStrategy, Strategy, StockPool, StockPoolStock, Formula
+from core.models import (
+    Formula, FormulaSignal, PortfolioStrategy, Strategy, StockPool,
+    StockPoolStock,
+)
 from core.services.portfolio_pool_service import (
     normalize_pool_ids, validate_pool_ids,
 )
@@ -324,6 +327,46 @@ def _check_portfolio_slaves_subset(
         )
         if msg:
             return msg
+    return None
+
+
+def _external_binding_validate(
+    db: Session, formula, pid: int | None, sid: int | None = None,
+) -> str | None:
+    """XB-2：外部信号绑定（来源=外部文件的公式）保存期校验。
+
+    默认关闭：仅当公式 engine=external 时触发，其余公式一律返回 None。
+    校验两件事：① 方向 v1 只允许买入语义（OPEN/ADD，卖出一律走子策略风控）；
+    ② 同一组合内同一公式名只允许一条绑定（保存拒绝 + 别名提示）。
+    """
+    from core.engine.live.external_binding import (
+        EXTERNAL_FORMULA_ENGINE, alias_hint, external_formula_signal_error,
+    )
+    if formula is None or getattr(formula, "engine", None) != EXTERNAL_FORMULA_ENGINE:
+        return None
+    sigs = db.query(FormulaSignal).filter_by(formula_id=formula.id).all()
+    msg = external_formula_signal_error([s.signal_type for s in sigs])
+    if msg:
+        return msg
+    if pid is None:
+        return None
+    q = (
+        db.query(Strategy.id)
+        .join(Formula, Formula.id == Strategy.formula_id)
+        .filter(
+            Strategy.portfolio_id == pid,
+            Formula.engine == EXTERNAL_FORMULA_ENGINE,
+            Formula.name == formula.name,
+        )
+    )
+    if sid is not None:
+        q = q.filter(Strategy.id != sid)
+    other = q.first()
+    if other is not None:
+        return (
+            "组合内已存在公式「%s」的外部信号绑定（策略 %s）：同一 "
+            "(公式名, 方向, 周期) 只允许一条绑定。%s"
+            % (formula.name, other[0], alias_hint(formula.name)))
     return None
 
 
@@ -658,6 +701,7 @@ def _validate_portfolio(req: PortfolioCreate, db: Session) -> str | None:
         if msg:
             return msg
     # 子策略校验
+    _ext_binding_names: set[str] = set()
     for idx, s in enumerate(req.strategies):
         if not s.name.strip():
             return f"子策略[{idx}] 名称不能为空"
@@ -706,6 +750,21 @@ def _validate_portfolio(req: PortfolioCreate, db: Session) -> str | None:
             return exec_msg
         if not db.query(Formula).filter(Formula.id == s.formula_id).first():
             return f"子策略[{idx}] 公式 id={s.formula_id} 不存在"
+        # XB-2：外部信号绑定校验（仅 engine=external 生效，默认不触发）：
+        # 方向只允许买入语义 + 同一公式名在本批内只允许一条绑定（别名提示）。
+        _f = db.query(Formula).filter(Formula.id == s.formula_id).first()
+        _bind_msg = _external_binding_validate(db, _f, None)
+        if _bind_msg:
+            return f"子策略[{idx}] {_bind_msg}"
+        from core.engine.live.external_binding import (
+            alias_hint as _alias_hint, is_external_formula as _is_ext,
+        )
+        if _f is not None and _is_ext(_f):
+            if _f.name in _ext_binding_names:
+                return (
+                    f"子策略[{idx}] 公式「{_f.name}」在组合内重复绑定：同一 "
+                    f"(公式名, 方向, 周期) 只允许一条绑定。{_alias_hint(_f.name)}")
+            _ext_binding_names.add(_f.name)
         # 主从配置期校验
         if s.role == "slave":
             if s.master_strategy_id is None:
@@ -929,6 +988,11 @@ def _validate_strategy(
         return exec_msg
     if not db.query(Formula).filter(Formula.id == req.formula_id).first():
         return f"公式 id={req.formula_id} 不存在"
+    # XB-2：外部信号绑定保存期校验（仅 engine=external 生效，默认不触发）
+    _formula = db.query(Formula).filter(Formula.id == req.formula_id).first()
+    _bind_msg = _external_binding_validate(db, _formula, pid, sid)
+    if _bind_msg:
+        return _bind_msg
     if req.role == "slave":
         if req.master_strategy_id is None:
             return "role=slave 必须指定主策略（master_strategy_id）"

@@ -1832,3 +1832,74 @@ def test_capital_baseline_reset_from_account_api(client, mock_bridge, monkeypatc
     assert after["fallback"] is False
     assert after["effective_value"] == pytest.approx(263515.51)
 
+
+
+# ---------------------------------------------------------------------------
+# XB-3：外部信号会话（来源=外部文件、无回测基准）
+# ---------------------------------------------------------------------------
+def _make_external(db, ps_id=None):
+    """把 _seed 的公式改成来源=外部文件（engine=external），返回 strategy id。"""
+    f = db.query(Formula).first()
+    f.engine = "external"
+    db.commit()
+    return db.query(Strategy).first().id
+
+
+def test_session_detail_annotates_external_signal_without_backtest(
+        client, mock_bridge):
+    """外部文件会话可不带回测基准直接建；详情标注来源=外部文件、无回测基准。"""
+    c, Session = client
+    db = Session()
+    ps_id = _seed(db)
+    _make_external(db)
+    db.close()
+
+    sid = _create_session(c, name="ext-live", portfolio_ids=(ps_id,))
+    body = c.get("/api/live/sessions/%d" % sid).json()
+    assert body["code"] == 0
+    ext = body["data"]["external_signal"]
+    assert ext["source"] == "external_file"
+    assert ext["has_backtest_baseline"] is False
+    assert "无回测基准" in ext["note"]
+    assert ext["bindings"][0]["formula_name"] == "open_formula"
+    assert ext["bindings"][0]["period"] == "1m"
+    assert ext["bindings"][0]["direction"] == "buy"
+
+    data = c.get("/api/live/sessions/%d/external-signals" % sid).json()["data"]
+    assert data["bindings"][0]["label"] == "open_formula[买/1m]"
+
+
+def test_session_detail_without_binding_unchanged(client, mock_bridge):
+    """关闭态：没有外部文件绑定的会话不出现 external_signal 字段。"""
+    c, Session = client
+    db = Session()
+    ps_id = _seed(db)
+    db.close()
+
+    sid = _create_session(c, name="plain-live", portfolio_ids=(ps_id,))
+    data = c.get("/api/live/sessions/%d" % sid).json()["data"]
+    assert "external_signal" not in data
+
+
+def test_create_session_duplicate_external_binding_rejected(
+        client, mock_bridge):
+    """同一会话内同一公式名挂两个策略 → 建会话 400 + 别名提示。"""
+    c, Session = client
+    db = Session()
+    ps_id = _seed(db)
+    _make_external(db)
+    f = db.query(Formula).first()
+    db.add(Strategy(
+        portfolio_id=ps_id, name="s2", formula_id=f.id, period="1m",
+        role="independent", capital_ratio=Decimal("0.2"), max_positions=1,
+    ))
+    db.commit()
+    db.close()
+
+    resp = c.post("/api/live/sessions", json={
+        "name": "dup", "portfolio_ids": [ps_id], "mode": "simulation",
+        "execution_mode": "auto", "engine": "goldminer",
+    })
+    body = resp.json()
+    assert body["code"] == 400
+    assert "别名" in body["message"]

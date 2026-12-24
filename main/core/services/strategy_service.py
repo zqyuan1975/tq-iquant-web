@@ -24,7 +24,7 @@ from core.services.portfolio_pool_service import (
     normalize_pool_ids, portfolio_pool_ids, replace_portfolio_pools,
 )
 from core.models import (
-    IndexEnhancementConfig, PortfolioStrategy, StockPool, Strategy,
+    Formula, IndexEnhancementConfig, PortfolioStrategy, StockPool, Strategy,
 )
 from core.engine.market_gate import parse_gate_indices
 
@@ -32,12 +32,32 @@ _GATE_INDEX_RE = re.compile(r"^[0-9A-Za-z]{6}\.[A-Za-z]{2,4}$")
 MAX_GATE_INDICES = 10
 
 
-def serialize_strategy(s: Strategy) -> dict:
+def serialize_strategy(s: Strategy, formula=None) -> dict:
+    """子策略序列化。``formula``（可选）为已查出的 Formula 行：带出公式名与
+    信号来源（XB-2：来源=外部文件的公式即一条绑定，前端据此显示绑定区）。
+    不传时字段为 None/内部来源，旧调用方行为不变。"""
+    from core.engine.live.external_binding import (
+        DIRECTION_BUY, SOURCE_EXTERNAL_FILE, SOURCE_INTERNAL_FORMULA,
+        is_external_formula,
+    )
+    external = formula is not None and is_external_formula(formula)
     return {
         "id": s.id,
         "portfolio_id": s.portfolio_id,
         "name": s.name,
         "formula_id": s.formula_id,
+        # XB-2：公式名 + 信号来源（external_file=外部文件驱动 / internal_formula）
+        "formula_name": (formula.name if formula is not None else None),
+        "signal_source": (
+            SOURCE_EXTERNAL_FILE if external else SOURCE_INTERNAL_FORMULA),
+        "external_binding": (
+            {
+                "formula_name": formula.name,
+                "source": SOURCE_EXTERNAL_FILE,
+                "direction": DIRECTION_BUY,
+                "period": s.period,
+            } if external else None
+        ),
         "period": s.period,
         "role": s.role,
         "master_strategy_id": s.master_strategy_id,
@@ -164,6 +184,12 @@ def serialize_portfolio(
         .order_by(Strategy.id)
         .all()
     )
+    # XB-2：一次查出本组合公式（带出公式名/信号来源），不做 N+1
+    _fids = {s.formula_id for s in subs if s.formula_id}
+    _formulas = {
+        f.id: f
+        for f in db.query(Formula).filter(Formula.id.in_(_fids)).all()
+    } if _fids else {}
     return {
         "id": p.id,
         "name": p.name,
@@ -277,7 +303,8 @@ def serialize_portfolio(
         "index_enhancement_satellites": (
             satellites if satellites is not None
             else _satellite_bindings_of(db, p.id)),
-        "strategies": [serialize_strategy(s) for s in subs],
+        "strategies": [
+            serialize_strategy(s, _formulas.get(s.formula_id)) for s in subs],
     }
 
 
@@ -752,7 +779,18 @@ def portfolio_exists(db: Session, pid: int) -> bool:
 def list_strategies(db: Session, pid: int) -> list[dict]:
     """列出组合下子策略（调用方应先 portfolio_exists 判 404）。"""
     items = db.query(Strategy).filter(Strategy.portfolio_id == pid).order_by(Strategy.id).all()
-    return [serialize_strategy(s) for s in items]
+    fids = {s.formula_id for s in items if s.formula_id}
+    formulas = {
+        f.id: f for f in db.query(Formula).filter(Formula.id.in_(fids)).all()
+    } if fids else {}
+    return [serialize_strategy(s, formulas.get(s.formula_id)) for s in items]
+
+
+def _formula_of(db: Session, formula_id) -> object | None:
+    """按 id 取公式行（序列化带出公式名/信号来源用）。"""
+    if not formula_id:
+        return None
+    return db.query(Formula).filter(Formula.id == formula_id).first()
 
 
 def create_strategy(db: Session, pid: int, req) -> dict:
@@ -762,7 +800,7 @@ def create_strategy(db: Session, pid: int, req) -> dict:
     db.add(s)
     db.commit()
     db.refresh(s)
-    return serialize_strategy(s)
+    return serialize_strategy(s, _formula_of(db, s.formula_id))
 
 
 def get_strategy(db: Session, pid: int, sid: int) -> Strategy | None:
@@ -778,7 +816,7 @@ def update_strategy(db: Session, pid: int, sid: int, req) -> dict | None:
     _apply_strategy_fields(s, req, is_update=True)
     db.commit()
     db.refresh(s)
-    return serialize_strategy(s)
+    return serialize_strategy(s, _formula_of(db, s.formula_id))
 
 
 def delete_strategy(db: Session, pid: int, sid: int) -> bool:
