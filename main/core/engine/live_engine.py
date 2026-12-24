@@ -13072,6 +13072,49 @@ class LiveEngine:
                 raw_cache=raw_cache, mismatched_risk=mismatched_risk,
             )
 
+    def _strip_advance_close_risk_sells(
+        self, portfolio: Portfolio, bar: BarEvent, orders,
+    ) -> list:
+        """14:50 提前轮硬约束（规则 A）：风控卖单一律不在提前轮执行。
+
+        提前轮用的是 14:50 的残缺价（非最终收盘价），拿它触发止损/止盈/移动止损
+        会在 14:52 用代理价卖出真实持仓，绕过「无最终收盘价不卖出」的不变式。
+        即使 ``include_risks`` 被后续改动误开、或新增旁路重新产出风控卖单，这里
+        也按订单类型再剥一遍——不依赖任何开关的默认值。被剥的单落一条决策事件
+        （``advance_close_risk_sell_deferred``），由子策略风控在正常时点
+        （15:05 收盘落定 / 16:00 终审）按最终收盘价重新判定。
+        """
+        kept: list = []
+        blocked: list = []
+        for o in (orders or []):
+            if (getattr(o, "trade_type", None) == TradeType.SELL
+                    and getattr(o, "signal_type", None)
+                    in _RISK_SELL_SIGNAL_TYPES):
+                blocked.append(o)
+            else:
+                kept.append(o)
+        if not blocked:
+            return orders
+        for o in blocked:
+            self._recorder.record(
+                gate="advance_close_risk_sell_deferred",
+                layer="signal_gate", action="block",
+                portfolio_id=getattr(portfolio, "portfolio_id", None),
+                strategy_id=o.strategy_id,
+                stock_code=o.stock_code,
+                bar_time=bar.bar_time,
+                requested_qty=o.quantity,
+                final_qty=0,
+                message=("14:50 提前轮不执行风控卖出（%s）：提前轮只用 14:50 "
+                         "价、非最终收盘价，卖出留给子策略风控的正常执行时点"
+                         % (o.signal_name or getattr(o.signal_type, "value", ""))),
+            )
+        logger.info(
+            "advance close: %d risk sell order(s) withheld until normal risk "
+            "timing (session %s): %s", len(blocked), self.session_id,
+            ",".join(sorted({o.stock_code for o in blocked})))
+        return kept
+
     def _handle_bar_impl(
         self,
         portfolio: Portfolio,
@@ -13282,8 +13325,17 @@ class LiveEngine:
                 bar, signal_cache=self.signal_cache, period=bar.period,
                 inflight_opens=inflight_opens or None,
                 mismatched_risk=mismatched_risk,
-                skip_external_risk=bool(getattr(bar, "external_signal", False)),
+                # P0-2（2026-12-24，规则 A）：14:50 提前收盘价轮次只切买入侧——
+                # 风控（止损/止盈/移动止损）不得用残缺的 14:50 价在提前轮卖真实
+                # 持仓，一律留给子策略风控的正常执行时点（15:05 收盘落定 / 16:00
+                # 终审）。复用 include_risks 语义，不新增旁路。
+                skip_external_risk=(
+                    bool(getattr(bar, "external_signal", False))
+                    or bool(getattr(bar, "advance_close", False))),
             )
+            if getattr(bar, "advance_close", False):
+                orders = self._strip_advance_close_risk_sells(
+                    portfolio, bar, orders)
             if released:
                 orders = list(released) + list(orders or [])
             if getattr(bar, "external_signal", False):

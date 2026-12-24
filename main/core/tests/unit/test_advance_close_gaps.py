@@ -180,3 +180,113 @@ def test_auto_mode_does_not_emit_ignored_event():
 
     assert _ignored_events(factory) == []
     assert eng.emitted == []
+
+
+# ---------------- P0-2：提前轮不得执行风控卖出（规则 A）----------------
+
+def _risk_engine(factory):
+    """1d 策略 + 隔日 1000 股 @10 元持仓（止损 5% → 9.50 触发）+ 提前轮开关。"""
+    from core.tests.unit.test_live_risk_matrix import (
+        PREV, STOCK, _calendar_engine, _open_cfg, _portfolio, _pos, _risk_ctx,
+    )
+    ctx = _risk_ctx(period="1d")
+    port = _portfolio(ctx)
+    _open_cfg(ctx)
+    ctx.positions[STOCK] = _pos(STOCK, 1000, "10", buy_day=PREV)
+    eng, rec = _calendar_engine(
+        factory, port, [date(2026, 8, 4), date(2026, 8, 5), date(2026, 8, 6)])
+    eng._running = True
+    # 提前轮开关（构造后改，避免依赖构造参数顺序）
+    eng._closer._advance_enabled = True
+    eng._closer._advance_time = (14, 52)
+    return eng, port, rec, ctx, STOCK
+
+
+def test_advance_close_round_does_not_execute_risk_sell():
+    """14:50 价格下穿止损 → 提前轮不产出风控卖出，正常时点仍按原逻辑触发。"""
+    factory, _ = _db_factory()
+    eng, port, rec, ctx, stock = _risk_engine(factory)
+    closer = eng._closer
+    closer._fetch_1d_bars = lambda codes=None: {
+        stock: [_d1("20260805000000", close="9.10")]}
+    closer._advance_close_prices = lambda codes, today: ({stock: 9.30}, {}, {})
+    closer._advance_exec_prices = lambda codes, today, hhmm: (
+        {stock: 9.31}, False, [], {})
+    # 风控评估探针：提前轮不得进入风控（9.30 < 9.50 止损线本会触发）
+    checks = []
+    orig_check = port._check_risks
+    port._check_risks = lambda *a, **k: (checks.append(1), orig_check(*a, **k))[1]
+
+    eng._maybe_advance_daily_close(datetime(2026, 8, 4, 14, 56))   # 非交易日
+    eng._maybe_advance_daily_close(datetime(2026, 8, 5, 14, 56))
+
+    from core.models import LiveOrder
+    assert checks == [], "提前轮不得跑风控（止损/止盈/移动止损）"
+    assert not any(r.url.path == "/order" for r in rec.requests)
+    db = factory()
+    try:
+        assert db.query(LiveOrder).all() == []
+    finally:
+        db.close()
+
+    # 正常时点（非提前轮的 1d bar）仍按原逻辑触发止损卖出
+    normal_bar = _bar_1d(stock, "9.30", datetime(2026, 8, 5, 0, 0))
+    eng._handle_bar(port, normal_bar)
+    assert checks, "正常时点风控照旧执行"
+    assert any(r.url.path == "/order" for r in rec.requests)
+    db = factory()
+    try:
+        sells = [r for r in db.query(LiveOrder).all()
+                 if str(r.trade_type).upper() == "SELL"]
+    finally:
+        db.close()
+    assert sells and sells[0].signal_type == "STOP_LOSS"
+
+
+def test_advance_close_hard_guard_strips_risk_sells(monkeypatch):
+    """硬约束：即使 include_risks 被误开，提前轮仍按订单类型剥掉风控卖单。"""
+    from types import SimpleNamespace
+
+    from core.engine.event import BarEvent
+    from core.engine.live_engine import LiveEngine
+    from tq_iquant_shared.constants import SignalType, TradeType
+
+    factory, _ = _db_factory()
+    eng = LiveEngine.__new__(LiveEngine)
+    eng.ctx = SimpleNamespace(session_id=1)
+    eng._db_session_factory = factory
+    recorded = []
+    eng._recorder = SimpleNamespace(record=lambda **kw: recorded.append(kw))
+
+    bar = BarEvent(stocks={}, bar_time=datetime(2026, 8, 5, 0, 0), period="1d",
+                   advance_close=True)
+    sell = SimpleNamespace(
+        trade_type=TradeType.SELL, signal_type=SignalType.STOP_LOSS,
+        stock_code="600000.SH", quantity=1000, strategy_id=1,
+        signal_name="stop_loss")
+    buy = SimpleNamespace(
+        trade_type=TradeType.BUY, signal_type=SignalType.OPEN,
+        stock_code="000001.SZ", quantity=500, strategy_id=1,
+        signal_name="open_sig")
+
+    kept = eng._strip_advance_close_risk_sells(
+        SimpleNamespace(portfolio_id=1), bar, [sell, buy])
+
+    assert kept == [buy]
+    assert recorded and recorded[0]["gate"] == "advance_close_risk_sell_deferred"
+    assert "提前轮不执行风控卖出" in recorded[0]["message"]
+
+
+
+def _bar_1d(stock, close, bar_time):
+    """普通（非提前轮）1d bar：不带 advance_close 标记。"""
+    from decimal import Decimal
+
+    from core.engine.event import BarEvent
+    px = Decimal(close)
+    return BarEvent(
+        stocks={stock: {"open": px, "high": px, "low": px, "close": px,
+                        "volume": 10000}},
+        bar_time=bar_time, period="1d",
+    )
+

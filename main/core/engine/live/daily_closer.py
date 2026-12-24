@@ -1190,8 +1190,12 @@ class DailyCloser:
           考虑 14:51 报单的报价时延）；14:53 起主取仍缺失则回退 14:51 起始 bar 的
           开盘价；两者都取不到 → 该 code 本日不下单（fail-closed，绝不退化成
           市价/合成价）；
-        - 驱动：与收盘落定轮次完全同一套 on_bar/Portfolio/risk_manager 代码路径，
+        - 驱动：与收盘落定轮次同一套 on_bar/Portfolio 代码路径，
           period="1d"、mismatched_risk=False（1w/1mon 不参与、不提前）；
+          **但提前轮只切买入侧**——bar 带 advance_close=True，_handle_bar 据此
+          复用 include_risks=False（skip_external_risk）不评估风控，卖出一律留给
+          子策略风控的正常执行时点（15:05 收盘落定 / 16:00 终审），绝不用 14:50
+          的残缺价在 14:52 执行止损/止盈/移动止损；
         - 执行：该轮 BarEvent 带 advance_close=True，信号**当日提交**（尾盘成交），
           不受策略 risk_timing=next_day 的次日顺延；
         - 幂等：内存标记 + LiveSession.advance_close_done_date 跨重启；
