@@ -1200,6 +1200,25 @@ def test_report_pit_in_date_only_quality():
     assert "仅纳入日口径" in html
 
 
+def test_report_pit_complete_quality_explicit():
+    """完整区间口径要显式写明，不能只靠「没写仅纳入日」隐含表达。"""
+    detail = _detail()
+    detail["pool_timeline"] = {"enabled": True, "interval_count": 300,
+                               "quality": "complete", "source": "portfolio"}
+    html = build_html_report(detail)
+    assert "完整区间口径" in html
+
+
+def test_report_pit_unknown_quality_not_silent_complete():
+    """quality=unknown（存量行 NULL / 混合池）不得与完整区间渲染成一样。"""
+    detail = _detail()
+    detail["pool_timeline"] = {"enabled": True, "interval_count": 300,
+                               "quality": "unknown", "source": "portfolio"}
+    html = build_html_report(detail)
+    assert "口径未知（部分期次来自月末快照）" in html
+    assert "完整区间口径" not in html
+
+
 def test_report_pdf_trims_detail_tables():
     """印刷版必须裁剪明细：记录 4 全量 6744 笔成交会打出 736 页、82MB。"""
     detail = _detail()

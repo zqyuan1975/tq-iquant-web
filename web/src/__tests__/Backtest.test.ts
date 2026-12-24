@@ -3417,7 +3417,9 @@ describe('Backtest.vue — 详情页同步自选（1.3.1）', () => {
 
     const tag = w.find('[data-test="pool-pit-tag"]')
     expect(tag.exists()).toBe(true)
-    expect(tag.text()).toContain('时点股票池 开（12 段）')
+    // 老记录快照没有 quality 键：段数照常显示，但口径按「未知」标注
+    expect(tag.text()).toContain('时点股票池 开（12 段')
+    expect(tag.text()).toContain('口径未知')
   })
 
   it('PIT 开但无历史成分区间时标注「等同旧口径」', async () => {
@@ -3453,6 +3455,44 @@ describe('Backtest.vue — 详情页同步自选（1.3.1）', () => {
     await flushPromises()
 
     expect(w.find('[data-test="pool-pit-tag"]').text()).toContain('仅纳入日')
+  })
+
+  it('PIT complete 口径显式标注「完整区间」', async () => {
+    ;(getBacktestDetail as any).mockResolvedValueOnce({
+      ...mockDetail,
+      pool_timeline: {
+        version: 'pool_timeline_v1', enabled: true, digest: 'abcdef12',
+        interval_count: 120, source: 'portfolio', quality: 'complete',
+        coverage_from: null,
+      },
+    })
+    const w = mount(Backtest)
+    await flushPromises()
+    await w.findAll('button').find(b => b.text().includes('查看'))!.trigger('click')
+    await flushPromises()
+
+    const text = w.find('[data-test="pool-pit-tag"]').text()
+    expect(text).toContain('完整区间')
+    expect(text).not.toContain('口径未知')
+  })
+
+  it('PIT 口径未知（存量 quality 为 NULL）不与完整区间混同', async () => {
+    ;(getBacktestDetail as any).mockResolvedValueOnce({
+      ...mockDetail,
+      pool_timeline: {
+        version: 'pool_timeline_v1', enabled: true, digest: 'abcdef12',
+        interval_count: 96, source: 'portfolio', quality: 'unknown',
+        coverage_from: null,
+      },
+    })
+    const w = mount(Backtest)
+    await flushPromises()
+    await w.findAll('button').find(b => b.text().includes('查看'))!.trigger('click')
+    await flushPromises()
+
+    const text = w.find('[data-test="pool-pit-tag"]').text()
+    expect(text).toContain('口径未知（部分期次来自月末快照）')
+    expect(text).not.toContain('完整区间')
   })
 
   it('列表显示 PIT 标记（开/未生效/关/未记录四态）', async () => {

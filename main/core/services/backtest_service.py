@@ -3711,21 +3711,33 @@ def build_pool_pit_snapshot(db: Session, ps, req, pit_enabled: bool,
     """构造 pool_timeline 参数快照（单组合与多组合共用，字段口径一致）。
 
     含 source（run_override/portfolio）、覆盖起点、区间是否开放及成分区间
-    完整度，供详情页/报告提示「等同旧口径 / 仅纳入日」等情形。
+    完整度（quality = complete/in_date_only/unknown，读 memberships.quality
+    列，附 quality_counts 期次分布），供详情页/报告提示「等同旧口径 / 仅纳入日 /
+    口径未知」等情形。
     """
     _pit_override = getattr(req, "pool_pit_enabled", None)
-    # 成分区间完整度：'in_date_only' = 该池历史只有纳入日、没有调出日（已调出的
-    # 老成分仍按在池处理），历史回测偏宽松；写进快照让详情页/报告显式提示。
+    # 成分区间完整度（2026-12-24 改口径）：只读 memberships.quality 列，不再扫
+    # note 自由文本。存量行 quality 为 NULL = 口径未知，**不回退成 complete**
+    # ——旧口径把「note 里有 pit_complete 就算完整」当默认，混合池会被静默
+    # 当成完整区间，前端/报告于是与真·完整区间长得一模一样。
+    #   in_date_only：任一行为仅纳入日（已调出老成分仍按在池处理）→ 整体标注
+    #   complete：全部行都是 pit_complete（纳入/调出日齐全）
+    #   unknown：其余（含全 NULL / 混合池 / 无法识别的值）
     pit_quality = None
+    quality_counts: Dict[str, int] = {}
     if pit_enabled and pit_timeline is not None and len(pit_timeline):
         _pit_pool_ids = portfolio_pool_ids(db, ps)
-        _notes = {str(n) for (n,) in db.query(StockPoolMembership.note)
-                  .filter(StockPoolMembership.pool_id.in_(_pit_pool_ids))
-                  .distinct().all() if n}
-        if "in_date_only" in _notes:
+        _rows = db.query(StockPoolMembership.quality).filter(
+            StockPoolMembership.pool_id.in_(_pit_pool_ids)).all()
+        for (q,) in _rows:
+            _key = q if q in ("pit_complete", "in_date_only") else "unknown"
+            quality_counts[_key] = quality_counts.get(_key, 0) + 1
+        if quality_counts.get("in_date_only"):
             pit_quality = "in_date_only"
-        elif "pit_complete" in _notes:
+        elif quality_counts.get("unknown", 0) == 0 and quality_counts.get("pit_complete"):
             pit_quality = "complete"
+        else:
+            pit_quality = "unknown"
     return {
         "version": POOL_TIMELINE_VERSION,
         "enabled": pit_enabled,
@@ -3739,6 +3751,9 @@ def build_pool_pit_snapshot(db: Session, ps, req, pit_enabled: bool,
                           else None),
         "coverage_open": bool(pit_timeline is not None and pit_timeline.coverage_open),
         "quality": pit_quality,
+        # 各口径期次数（mixed pool 解释用）：quality=unknown 时据此说明「多少期
+        # 来自月末快照 / 多少期完整」，前端与离线报告不必再反查库。
+        "quality_counts": quality_counts,
         # 信号域口径（2026-12-14 修复）：PIT 开启时信号/取数/闸门统一用历史全域，
         # 旧记录缺此键=旧口径（只按当前成分算信号，可交易域退化为交集），不可混比。
         "signal_universe_count": (len(signal_universe)

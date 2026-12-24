@@ -4837,8 +4837,10 @@ def test_build_pool_pit_snapshot_marks_override_and_coverage():
     class _DB:
         def __init__(self, rows):
             self.rows = rows
+            self.columns = None
 
         def query(self, *a, **k):
+            self.columns = a
             return _Q(self.rows)
 
     class _TL:
@@ -4852,16 +4854,20 @@ def test_build_pool_pit_snapshot_marks_override_and_coverage():
             return "abc"
 
     ps = SimpleNamespace(stock_pool_id=1)
+    _db = _DB([("pit_complete",), ("pit_complete",), ("pit_complete",)])
     snap = svc.build_pool_pit_snapshot(
-        _DB([("in_date_only",)]), ps, SimpleNamespace(pool_pit_enabled=True),
+        _db, ps, SimpleNamespace(pool_pit_enabled=True),
         True, _TL(), {"000001.SZ", "000002.SZ"})
+    # 判定只读 quality 列（2026-12-24 起不再扫 note 文本）
+    assert _db.columns[0] is StockPoolMembership.quality
     assert snap["enabled"] is True
     assert snap["source"] == "run_override"
     assert snap["digest"] == "abc"
     assert snap["interval_count"] == 3
     assert snap["coverage_from"] == "2024-04-30"
     assert snap["coverage_open"] is True
-    assert snap["quality"] == "in_date_only"
+    assert snap["quality"] == "complete"
+    assert snap["quality_counts"] == {"pit_complete": 3}
     assert snap["signal_universe_count"] == 2
 
     off = svc.build_pool_pit_snapshot(
@@ -4873,7 +4879,71 @@ def test_build_pool_pit_snapshot_marks_override_and_coverage():
     assert off["coverage_from"] is None
     assert off["coverage_open"] is False
     assert off["quality"] is None
+    assert off["quality_counts"] == {}
     assert off["signal_universe_count"] == 0
+
+
+def test_build_pool_pit_snapshot_quality_branches(db_session):
+    """quality 三分支 + 混合池：complete / unknown / in_date_only。
+
+    存量行 quality 为 NULL 时按「口径未知」处理——即使 note 里写着
+    pit_complete，也不回退成 complete（旧实现正是在这里把月末快照池误标完整）。
+    """
+    ps, _ = _seed(db_session)
+    db_session.add_all([
+        StockPoolMembership(
+            pool_id=ps.stock_pool_id, stock_code=code,
+            effective_from=date(2024, 1, 1), effective_to=None,
+            source="index_history", note="pit_complete")
+        for code in ("000001.SZ", "600000.SH", "300750.SZ")
+    ])
+    db_session.commit()
+
+    class _TL:
+        coverage_from = date(2024, 1, 1)
+        coverage_open = True
+
+        def __len__(self):
+            return 3
+
+        def digest(self):
+            return "abc"
+
+    req = SimpleNamespace(pool_pit_enabled=True)
+
+    def _snap():
+        return svc.build_pool_pit_snapshot(db_session, ps, req, True, _TL(), set())
+
+    # 1) 全 NULL（存量 19 万行现状）：unknown，note 里的 pit_complete 不作数
+    snap = _snap()
+    assert snap["quality"] == "unknown"
+    assert snap["quality_counts"] == {"unknown": 3}
+
+    # 2) 全部 pit_complete → complete
+    db_session.query(StockPoolMembership).update({"quality": "pit_complete"})
+    db_session.commit()
+    snap = _snap()
+    assert snap["quality"] == "complete"
+    assert snap["quality_counts"] == {"pit_complete": 3}
+
+    # 3) 混合池（2 完整 + 1 未知）→ unknown，期次数保留以便解释混合来源
+    db_session.query(StockPoolMembership).filter(
+        StockPoolMembership.stock_code == "300750.SZ"
+    ).update({"quality": None})
+    db_session.commit()
+    snap = _snap()
+    assert snap["quality"] == "unknown"
+    assert snap["quality_counts"] == {"pit_complete": 2, "unknown": 1}
+
+    # 4) 任一行为 in_date_only → 整体按仅纳入日标注
+    db_session.query(StockPoolMembership).filter(
+        StockPoolMembership.stock_code == "300750.SZ"
+    ).update({"quality": "in_date_only"})
+    db_session.commit()
+    snap = _snap()
+    assert snap["quality"] == "in_date_only"
+    assert snap["quality_counts"] == {"pit_complete": 2, "in_date_only": 1}
+
 
 
 def test_multi_request_accepts_pit_and_extra_options():

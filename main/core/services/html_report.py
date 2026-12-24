@@ -1043,8 +1043,14 @@ def _overview(detail: dict) -> str:
                     "时点股票池：开但无历史成分区间（等同旧口径，需先导入成分表）")
             else:
                 cov = pit.get("coverage_from")
-                quality = ("，仅纳入日口径（已调出的老成分仍按在池处理）"
-                           if pit.get("quality") == "in_date_only" else "")
+                # 口径（2026-12-24）：complete/in_date_only 显式写明，unknown 或
+                # 缺键（老记录 / 存量 quality 为 NULL）不得当成完整区间——多为
+                # 月末快照期次，与真·完整区间不可混比。
+                quality = {
+                    "in_date_only": "，仅纳入日口径（已调出的老成分仍按在池处理）",
+                    "complete": "，完整区间口径（纳入/调出日齐全）",
+                }.get(pit.get("quality"),
+                      "，口径未知（部分期次来自月末快照）")
                 caliber_bits.append(
                     "时点股票池：开（%d 段成分区间%s%s%s%s）" % (
                         count,
