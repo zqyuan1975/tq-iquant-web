@@ -247,7 +247,8 @@ function reconResultLabel(c: any): string {
 function reconResultTone(c: any): string {
   if (c?.passed == null) return 'is-none'
   if (c.passed) return 'is-pass'
-  return c.severity === 'warning' || c.severity === 'error' ? 'is-fail' : 'is-warn'
+  // 只有 error 才是失败色；warning=「重点复核」用与行色一致的金色（2026-12-24）
+  return c.severity === 'error' ? 'is-fail' : 'is-warn'
 }
 function computeExitFills(trades: any[]): Map<string, ExitFill> {
   // 批次 = [买价, 股数, 费用/股, 是否送转零成本批次]
