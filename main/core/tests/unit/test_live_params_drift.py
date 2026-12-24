@@ -229,3 +229,93 @@ def test_exit_mode_same_mode_bars_differs_reports_bars(db_session):
     assert [f["field"] for f in drift["fields"]] == ["time_stop_bars"]
     assert drift["fields"][0]["snapshot"] == "20"
     assert drift["fields"][0]["current"] == "30"
+
+
+# ---------------------------------------------------------------------------
+# E-12（2026-12-24）：未绑单记录时，运行组 / 拼盘成员记录快照也要做退出模式比对
+# ---------------------------------------------------------------------------
+def _mk_group(db, snapshot):
+    from core.models import BacktestRunGroup
+    group = BacktestRunGroup(
+        name="g", status="completed", params_snapshot=json.dumps(snapshot),
+    )
+    db.add(group)
+    db.commit()
+    db.refresh(group)
+    return group
+
+
+def _mk_plan(db, record_id=None):
+    from core.models import CapitalPairingPlan
+    plan = CapitalPairingPlan(
+        name="plan", status="ACTIVE", backtest_record_id=record_id,
+        portfolio_strategy_id=_mk_ps(db).id,
+    )
+    db.add(plan)
+    db.commit()
+    db.refresh(plan)
+    return plan
+
+
+def test_run_group_exit_mode_drift_visible_for_stopped_session(db_session):
+    """停止态会话 + 运行组绑定：运行组快照 hybrid/20 vs 会话 live → 报 exit_mode。"""
+    group = _mk_group(db_session, {"exit_mode": "hybrid", "time_stop_bars": 20})
+    session = _mk_session(db_session)
+    session.backtest_run_group_id = group.id
+    db_session.commit()
+
+    drift = svc.compute_params_drift(db_session, session)
+    assert drift is not None and drift["checked"] is True
+    assert drift["drifted"] is True
+    assert [f["field"] for f in drift["fields"]] == ["exit_mode"]
+    assert drift["fields"][0]["snapshot"] == "hybrid"
+    assert drift["fields"][0]["current"] == "live"
+    # 默认告警不阻塞
+    assert drift["block_enabled"] is False
+
+
+def test_run_group_same_mode_no_false_drift(db_session):
+    group = _mk_group(db_session, {"exit_mode": "hybrid", "time_stop_bars": 20})
+    session = _mk_session(db_session)
+    session.backtest_run_group_id = group.id
+    _set_session_exit_mode(db_session, session, "hybrid", 20)
+    drift = svc.compute_params_drift(db_session, session)
+    assert drift["checked"] is True and drift["drifted"] is False
+
+
+def test_pairing_member_record_exit_mode_drift(db_session):
+    """拼盘绑定：成员记录快照 signal/5 vs 会话 live → 报 exit_mode（同一条告警口径）。"""
+    from core.models import CapitalPairing
+    ps = _mk_ps(db_session)
+    rec = _mk_record(db_session, ps.id,
+                     {"exit_mode": "signal", "time_stop_bars": 5})
+    plan = _mk_plan(db_session)
+    db_session.add(CapitalPairing(
+        pairing_plan_id=plan.id, scope="L2", lender_type="strategy",
+        lender_id=1, lender_record_id=rec.id, borrower_type="strategy",
+        borrower_id=2, status="ACTIVE"))
+    db_session.commit()
+    session = _mk_session(db_session)
+    session.pairing_plan_id = plan.id
+    db_session.commit()
+
+    drift = svc.compute_params_drift(db_session, session)
+    assert drift["checked"] is True and drift["drifted"] is True
+    assert [f["field"] for f in drift["fields"]] == ["exit_mode"]
+    assert drift["fields"][0]["snapshot"] == "signal"
+    assert "成员记录" in drift["fields"][0]["source"]
+
+
+def test_pairing_without_record_snapshot_is_unchecked(db_session):
+    plan = _mk_plan(db_session)
+    session = _mk_session(db_session)
+    session.pairing_plan_id = plan.id
+    db_session.commit()
+    drift = svc.compute_params_drift(db_session, session)
+    assert drift["checked"] is False and drift["drifted"] is False
+    assert "快照" in drift["reason"]
+
+
+def test_unbound_session_still_returns_none(db_session):
+    session = _mk_session(db_session)
+    assert svc.compute_params_drift(db_session, session) is None

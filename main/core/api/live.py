@@ -992,9 +992,11 @@ def liquidate_all(data: Optional[dict] = None, db: Session = Depends(get_db)):
 
 @router.get("/sessions/{session_id}/params-drift")
 def session_params_drift(session_id: int, db: Session = Depends(get_db)):
-    """H2 参数漂移（A7）：绑定回测记录时返回当前参数与 params_snapshot 的差异。
+    """H2 参数漂移（A7）：返回当前参数与回测快照的差异。
 
-    未绑定返回 ``{backtest_record_id: null, checked: false, drifted: false}``；
+    绑定单条回测记录时比对全部组合级字段；只绑运行组 / 拼盘时用其
+    ``params_snapshot`` / 成员记录快照做退出模式（exit_mode/time_stop_bars）比对。
+    未绑定任何回测返回 ``{backtest_record_id: null, checked: false, drifted: false}``；
     比对失败（记录/快照缺失）返回 checked=false + reason，不报错。
     """
     session = db.query(LiveSession).filter(LiveSession.id == session_id).first()

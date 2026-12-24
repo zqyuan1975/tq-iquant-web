@@ -2254,14 +2254,16 @@ async function confirmAcctBaseline() {
   }
 }
 
-// ---- 参数漂移（随会话列表刷新；只查 running/stopping）----
+// ---- 参数漂移（随会话列表刷新；全部会话，含停止态）----
 async function loadParamsDrift() {
-  const active = sessions.value.filter(isSessionActive)
-  if (active.length === 0) {
+  // E-12（2026-12-24）：不再只比运行中会话——停止态会话同样会按自己的参数启动，
+  // 漂移要在启动前就可见；未绑单记录时后端改读运行组/拼盘快照做 exit_mode 比对。
+  const candidates = sessions.value
+  if (candidates.length === 0) {
     paramsDrifts.value = {}
     return
   }
-  const pairs = await Promise.all(active.map(async (s) => {
+  const pairs = await Promise.all(candidates.map(async (s) => {
     try {
       return [s.id, await getLiveParamsDrift(s.id)] as const
     } catch {

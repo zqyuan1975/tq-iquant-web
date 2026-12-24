@@ -6550,6 +6550,125 @@ def _norm_param(value) -> Optional[str]:
         return text
 
 
+def _snapshot_exit_mode_pair(snapshot) -> tuple:
+    """从快照取 (exit_mode, time_stop_bars)：缺键/非法值按 live（历史行为）。"""
+    mode_raw = snapshot.get("exit_mode")
+    mode = mode_raw if mode_raw in EXIT_MODES else "live"
+    bars_raw = snapshot.get("time_stop_bars")
+    try:
+        bars = int(bars_raw) if bars_raw is not None else None
+    except (TypeError, ValueError):
+        bars = None
+    if bars is not None and bars <= 0:
+        bars = None
+    return mode, bars
+
+
+def _compute_binding_exit_mode_drift(db: Session, session) -> Optional[dict]:
+    """E-12：运行组/拼盘绑定的退出模式漂移比对（无单条回测记录时）。
+
+    运行组 ``backtest_run_groups.params_snapshot`` 与拼盘成员记录快照都冻结了
+    回测时的 exit_mode/time_stop_bars；停止态会话没有运行态指标可看，这条口径
+    差在启动前必须可见。与单记录比对同一条告警口径（默认告警不阻塞）。
+    返回 None = 既未绑运行组也未绑拼盘。
+    """
+    group_id = getattr(session, "backtest_run_group_id", None)
+    plan_id = getattr(session, "pairing_plan_id", None)
+    if not group_id and not plan_id:
+        return None
+    base = {"backtest_record_id": None,
+            "block_enabled": params_drift_block_enabled()}
+    try:
+        snaps = []  # [(来源标签, 快照 dict)]
+        if group_id:
+            base["backtest_run_group_id"] = int(group_id)
+            group = (db.query(BacktestRunGroup)
+                     .filter(BacktestRunGroup.id == int(group_id)).first())
+            if group is None:
+                return dict(base, checked=False, drifted=False, fields=[],
+                            reason="绑定的回测运行组不存在")
+            snap = _load_snapshot(getattr(group, "params_snapshot", None))
+            if snap is not None:
+                snaps.append(("运行组 %d" % int(group_id), snap))
+        else:
+            base["pairing_plan_id"] = int(plan_id)
+            plan = (db.query(CapitalPairingPlan)
+                    .filter(CapitalPairingPlan.id == int(plan_id)).first())
+            if plan is None:
+                return dict(base, checked=False, drifted=False, fields=[],
+                            reason="绑定的拼盘不存在")
+            rec_ids = set()
+            plan_rec = getattr(plan, "backtest_record_id", None)
+            if plan_rec:
+                rec_ids.add(int(plan_rec))
+            edges = (db.query(CapitalPairing)
+                     .filter(CapitalPairing.pairing_plan_id == int(plan_id))
+                     .all())
+            for edge in edges:
+                for rid in (getattr(edge, "lender_record_id", None),
+                            getattr(edge, "borrower_record_id", None)):
+                    if rid:
+                        rec_ids.add(int(rid))
+            if not rec_ids:
+                return dict(base, checked=False, drifted=False, fields=[],
+                            reason="拼盘未绑定回测记录快照")
+            rows = (db.query(BacktestRecord)
+                    .filter(BacktestRecord.id.in_(sorted(rec_ids))).all())
+            for rec in rows:
+                snap = _load_snapshot(getattr(rec, "params_snapshot", None))
+                if snap is not None:
+                    snaps.append(("成员记录 %d" % rec.id, snap))
+        if not snaps:
+            return dict(base, checked=False, drifted=False, fields=[],
+                        reason="回测快照缺失（运行组/拼盘未落参数快照）")
+        sess_mode, sess_bars, _ = resolve_session_exit_mode(session)
+        fields = []
+        seen = set()
+        for source, snap in snaps:
+            snap_mode, snap_bars = _snapshot_exit_mode_pair(snap)
+            if snap_mode != sess_mode:
+                key = ("exit_mode", snap_mode)
+                if key not in seen:
+                    seen.add(key)
+                    fields.append({
+                        "field": "exit_mode",
+                        "snapshot": snap_mode,
+                        "current": sess_mode,
+                        "source": source,
+                    })
+                continue
+            # 同模式才比天数（跨模式比天数只会重复报漂移、掩盖真实原因）
+            if is_time_stop_mode(snap_mode) and is_time_stop_mode(sess_mode) \
+                    and snap_bars != sess_bars:
+                key = ("time_stop_bars", snap_bars)
+                if key not in seen:
+                    seen.add(key)
+                    fields.append({
+                        "field": "time_stop_bars",
+                        "snapshot": None if snap_bars is None else str(snap_bars),
+                        "current": None if sess_bars is None else str(sess_bars),
+                        "source": source,
+                    })
+        return dict(base, checked=True, drifted=bool(fields), fields=fields,
+                    reason="")
+    except Exception:  # noqa: BLE001 — 比对失败只降级为未检查
+        logger.warning("运行组/拼盘退出模式漂移比对失败（session %s）",
+                       getattr(session, "id", None), exc_info=True)
+        return dict(base, checked=False, drifted=False, fields=[],
+                    reason="参数漂移比对失败")
+
+
+def _load_snapshot(raw) -> Optional[dict]:
+    """params_snapshot 解析（str/JSON），异常或非 dict 一律 None。"""
+    if not raw:
+        return None
+    try:
+        data = json.loads(raw) if isinstance(raw, str) else raw
+    except (TypeError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
 def compute_params_drift(db: Session, session) -> Optional[dict]:
     """A7 参数绑定：比对绑定回测记录的 params_snapshot 与当前组合参数。
 
@@ -6566,7 +6685,9 @@ def compute_params_drift(db: Session, session) -> Optional[dict]:
     """
     rec_id = getattr(session, "backtest_record_id", None)
     if not rec_id:
-        return None
+        # E-12（2026-12-24）：未绑单记录时不再直接返回 None——运行组/拼盘绑定
+        # 同样冻结了退出模式快照，停止态会话启动前必须能看到这条口径差。
+        return _compute_binding_exit_mode_drift(db, session)
     block_enabled = params_drift_block_enabled()
     base = {"backtest_record_id": int(rec_id), "block_enabled": block_enabled}
     try:

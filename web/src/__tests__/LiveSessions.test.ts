@@ -2525,6 +2525,42 @@ describe('LiveSessions — 参数漂移横幅（A7）', () => {
     expect(w.find('[data-test="params-drift-banner"]').exists()).toBe(false)
     w.unmount()
   })
+
+  // E-12（2026-12-24）：停止态会话 / 运行组、拼盘绑定也要参与漂移比对
+  it('停止态会话绑定运行组 → 仍然请求漂移并出横幅（去掉 isSessionActive 过滤）', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([{
+      ...stoppedSession, backtest_record_id: null, backtest_run_group_id: 7,
+    }])
+    ;(getLiveParamsDrift as any).mockResolvedValue({
+      backtest_record_id: null, backtest_run_group_id: 7,
+      checked: true, drifted: true, block_enabled: false,
+      fields: [{ field: 'exit_mode', snapshot: 'hybrid', current: 'live', source: '运行组 7' }],
+    })
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    expect(getLiveParamsDrift).toHaveBeenCalledWith(stoppedSession.id)
+    const banner = w.find('[data-test="params-drift-banner"]')
+    expect(banner.exists()).toBe(true)
+    expect(banner.text()).toContain('退出模式')
+    w.unmount()
+  })
+
+  it('全部会话都参与漂移比对（含未绑定回测的会话，后端返回未检查）', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([{
+      ...runningSession, backtest_record_id: null,
+      backtest_run_group_id: null, pairing_plan_id: null,
+    }, { ...stoppedSession, backtest_record_id: null, pairing_plan_id: 3 }])
+    ;(getLiveParamsDrift as any).mockResolvedValue({
+      backtest_record_id: null, checked: false, drifted: false, fields: [],
+    })
+    const w = mount(LiveSessions)
+    await flushPromises()
+    expect(getLiveParamsDrift).toHaveBeenCalledWith(runningSession.id)
+    expect(getLiveParamsDrift).toHaveBeenCalledWith(stoppedSession.id)
+    expect(w.find('[data-test="params-drift-banner"]').exists()).toBe(false)
+    w.unmount()
+  })
 })
 
 describe('LiveSessions — 外部现金流台账（P1）', () => {
