@@ -17,6 +17,7 @@ import logging
 import math
 import os
 import random
+import re
 import threading
 import time
 from collections import OrderedDict
@@ -184,6 +185,7 @@ from core.models import (
     LivePortfolioDaily,
     LiveSessionPendingChange,
     PortfolioStrategy, Strategy,
+    Formula,
 )
 from core.tq.formula import TQFormula
 from core.tq.utils import TDXLockTimeout
@@ -672,6 +674,12 @@ _RETRY_MARKER = "deferred_retry:n="
 # P1-1（2026-12-24）：提前信号残量次日续做的原因前缀（写续做后 deferred 行的
 # error_message，随 `_RETRY_MARKER` 之后；也是「已续做过一次」的重启可读标记）。
 _ADVANCE_RESIDUAL_MARKER = "advance_residual_requeue:"
+# P1-3（2026-12-24）：提前轮的量价列识别。提前轮的 1d bar 只把 close 换成 14:50
+# 价，volume/amount/high/low 仍是当日累计到 14:51 的残缺值——引用这些列的公式
+# 在提前轮判定等于拿不完整的量做决定（开关默认关；开启后这类策略本轮回退到
+# 15:05 收盘落定判定，并落 advance_close_volume_untrusted 事件）。
+_VOLUME_FORMULA_RE = re.compile(
+    r"\b(VOL|VOLUME|AMOUNT|AMO|HHV|LLV)\b", re.IGNORECASE)
 # 拒单归因（P1-3）：用户口径是「只有参数错误/资金不足/通道不支持这类真错误才终态」，
 # 故默认**可重排**，命中下列真错误关键词才终态。
 _REJECT_TERMINAL_HINTS = (
@@ -1469,6 +1477,10 @@ class LiveEngine:
         self._advance_close_order_ids: Set[int] = set()
         # 已续做过一次的原委托行 id（保证每单最多续做一次；进程内去重）。
         self._advance_residual_done: Set[int] = set()
+        # P1-3：量类公式回退事件的去重（(strategy_id, date)，每策略每交易日一条）
+        # 与公式正文缓存（formula_id → content，会话内公式不变，按需懒加载）。
+        self._advance_volume_formula_noted: Set[tuple] = set()
+        self._formula_text_cache: Dict[int, str] = {}
         # 2026-11-26：TDX「已点击发送但委托表未出现」判 rejected 后的补报记账。
         # key 同 _requote_attempts；_unclaimed_retried 按 order id 保证单行只补一次。
         self._unclaimed_retries: Dict[tuple, int] = {}
@@ -13137,6 +13149,140 @@ class LiveEngine:
             ",".join(sorted({o.stock_code for o in blocked})))
         return kept
 
+    # ---------------- P1-3 提前轮量类公式回退（默认关闭） ----------------
+    def _advance_volume_formula_fallback_enabled(self) -> bool:
+        """量类公式回退开关（config.yaml → ``live.advance_close_volume_formula_fallback``）。
+
+        默认 False：关闭时 `_defer_advance_close_volume_formula_orders` 首行返回，
+        提前轮的下单/信号与改前逐字段一致（仍用 14:51 的残缺量判定）。
+        """
+        try:
+            live = (load_config() or {}).get("live") or {}
+            return bool(live.get("advance_close_volume_formula_fallback", False))
+        except Exception:  # noqa: BLE001 — 配置异常按关闭处理（保持旧行为）
+            return False
+
+    def _formula_text(self, strategy_id) -> str:
+        """取策略公式正文（formula_id → Formula.content，按需懒加载 + 会话内缓存）。
+
+        只在量类公式回退开启、且本根 bar 是提前轮时被调用；任何异常按空串处理
+        （=识别不到量价列 → 维持旧行为，绝不影响下单）。
+        """
+        try:
+            fid = (self._formula_id_by_strategy or {}).get(int(strategy_id))
+        except (TypeError, ValueError):
+            return ""
+        if fid is None:
+            return ""
+        if fid in self._formula_text_cache:
+            return self._formula_text_cache[fid]
+        text = ""
+        db = self._db_session_factory()
+        if db is not None:
+            try:
+                row = db.query(Formula.content).filter(Formula.id == fid).first()
+                text = str(row[0] or "") if row is not None else ""
+            except Exception:  # noqa: BLE001 — 读公式失败按「识别不到」处理
+                text = ""
+                logger.warning(
+                    "advance close: 读公式 %s 失败（按非量类处理）", fid,
+                    exc_info=True)
+            finally:
+                db.close()
+        self._formula_text_cache[fid] = text
+        return text
+
+    def _advance_volume_formula_strategies(self, portfolio) -> Dict[int, str]:
+        """本组合中「公式引用了量价列」的策略 → {strategy_id: 公式名}。"""
+        found: Dict[int, str] = {}
+        for ctx in getattr(portfolio, "strategies", None) or []:
+            sid = getattr(ctx, "strategy_id", None)
+            if sid is None:
+                continue
+            text = self._formula_text(sid)
+            if text and _VOLUME_FORMULA_RE.search(text):
+                found[int(sid)] = str(getattr(ctx, "formula_name", "") or "")
+        return found
+
+    def _defer_advance_close_volume_formula_orders(
+        self, portfolio: Portfolio, bar: BarEvent, orders,
+    ) -> list:
+        """P1-3：提前轮里引用量价列的公式本轮回退到收盘时点判定（默认关闭）。
+
+        背景：提前轮只替换了日线 close，volume/amount/high/low 仍是 14:51 的
+        残缺值。对引用 VOL/AMOUNT/HHV/LLV 的公式，拿这份残缺量算出的信号不可信。
+        - 开关关闭（默认）：原样返回 orders，**零行为变化**（也不写新事件）；
+        - 开关开启：这类策略本提前轮不产生委托（剥单），每策略每交易日落一条
+          ``advance_close_volume_untrusted`` 事件说明「量类口径不可信、该公式本轮
+          回退到 15:05 收盘落定轮次按完整日线判定（次日开盘执行）」；
+        - 只剥公式单，风控卖单已在 `_strip_advance_close_risk_sells` 剥净（规则 A）。
+        """
+        if not getattr(bar, "advance_close", False):
+            return orders
+        if not self._advance_volume_formula_fallback_enabled():
+            return orders
+        flagged = self._advance_volume_formula_strategies(portfolio)
+        if not flagged:
+            return orders
+        kept: list = []
+        blocked: list = []
+        for o in (orders or []):
+            try:
+                sid = int(getattr(o, "strategy_id", 0) or 0)
+            except (TypeError, ValueError):
+                sid = 0
+            if sid in flagged:
+                blocked.append(o)
+            else:
+                kept.append(o)
+        if not blocked:
+            return orders
+        today = bar.bar_time.date() if bar.bar_time is not None else None
+        for sid, name in flagged.items():
+            codes = sorted({o.stock_code for o in blocked
+                            if int(getattr(o, "strategy_id", 0) or 0) == sid})
+            if not codes:
+                continue
+            key = (sid, today)
+            if key in self._advance_volume_formula_noted:
+                continue
+            self._advance_volume_formula_noted.add(key)
+            label = name or "strategy=%s" % sid
+            message = (
+                "提前轮量类口径不可信：公式「%s」引用了 VOL/AMOUNT/HHV/LLV 等量价"
+                "列，而提前轮只替换日线收盘价，成交量/成交额/最高/最低仍是 14:51 "
+                "的残缺值。本轮不出单（涉及 %d 只：%s），该公式回退到 15:05 收盘"
+                "落定轮次按完整日线判定（次日开盘执行）"
+                % (label, len(codes), ",".join(codes[:10])))
+            self._recorder.record(
+                gate="advance_close_volume_untrusted",
+                layer="signal_gate", action="skip",
+                portfolio_id=getattr(portfolio, "portfolio_id", None),
+                strategy_id=sid,
+                stock_code=codes[0],
+                bar_time=bar.bar_time,
+                requested_qty=sum(int(getattr(o, "quantity", 0) or 0)
+                                  for o in blocked
+                                  if int(getattr(o, "strategy_id", 0) or 0) == sid),
+                final_qty=0,
+                message=message,
+            )
+            self._emit("risk", {
+                "session_id": self.session_id,
+                "engine": self._engine_key,
+                "gate": "advance_close_volume_untrusted",
+                "action": "skip",
+                "rule": "volume_columns_partial",
+                "code": codes[0],
+                "message": message,
+            })
+        logger.warning(
+            "advance close: %d order(s) deferred to close-time judgement "
+            "(volume-column formulas, session %s): %s",
+            len(blocked), self.session_id,
+            ",".join(sorted({o.stock_code for o in blocked})))
+        return kept
+
     def _handle_bar_impl(
         self,
         portfolio: Portfolio,
@@ -13357,6 +13503,10 @@ class LiveEngine:
             )
             if getattr(bar, "advance_close", False):
                 orders = self._strip_advance_close_risk_sells(
+                    portfolio, bar, orders)
+                # P1-3（默认关）：提前轮只替换了 close，量价列仍是 14:51 的残缺值
+                # ——引用 VOL/AMOUNT/HHV/LLV 的公式本轮回退到 15:05 收盘判定。
+                orders = self._defer_advance_close_volume_formula_orders(
                     portfolio, bar, orders)
                 # P1-1：只给「提前轮新产生的委托」打标记（放行单在下面并入，
                 # 不属于本轮新信号，不登记）——残量次日续做只针对这些单。

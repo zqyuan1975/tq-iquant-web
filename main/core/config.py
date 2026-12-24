@@ -452,6 +452,14 @@ def _defaults() -> dict:
             # 09:15 集合竞价放行一次（最多一次，不会无限续做）。仅影响提前轮委托，
             # 分钟级/常规日线委托的撤单语义不变。
             "advance_close_residual_requeue": False,
+            # P1-3（2026-12-24）：提前轮「量类公式」回退（默认关闭）。
+            # 提前轮的 1d bar 只把 close 换成 14:50 价，volume/amount/high/low 仍是
+            # 当日累计到 14:51 的残缺值；引用 VOL/AMOUNT/HHV/LLV 等量价列的公式
+            # 在提前轮判定等于拿不完整的量做决定。关闭（默认）＝行为与改前逐字段
+            # 一致（仍用残缺量出信号，不落新事件）；开启后对这类策略**本提前轮不
+            # 出单**，落一条 advance_close_volume_untrusted 事件说明口径不可信，
+            # 信号回退到 15:05 收盘落定轮次按完整日线判定（次日开盘执行）。
+            "advance_close_volume_formula_fallback": False,
             # 决策事件过期归档：open 事件超过该天数由后台每小时扫描自动归档
             # （ack_status=archived，移出「未处理」计数，记录仍可查询回看）。
             # 高危门类（cash_diff/equity_deviation/engine_owner_mismatch/
