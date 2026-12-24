@@ -104,7 +104,10 @@ health:
 
 # 告警外发（飞书自定义机器人 Webhook）：不填 webhook_url 等于关闭。
 # 只做既有事件旁路再发一条，不参与交易闸门、不改落库。
-# enabled=true 与源码一致；webhook_url/secret 随包留空 → 整条链路空转
+# 取值口径：enabled=true 是**封装口径**（沿用装机现网运行值），不是代码默认值——
+# 代码默认 notify.enabled=false（见 core/config.py::_defaults()）。升级到已装机器时
+# 安装程序不覆盖既有 config.yaml，故本项不会自动由关变开/由开变关；只有全新装机
+# 首次运行复制本模板时才为 true，且 webhook_url/secret 随包留空 → 整条链路空转
 # （notify_service 判据是 enabled and webhook_url），装机后填地址才真正外发。
 notify:
   enabled: true
@@ -155,8 +158,10 @@ goldminer:
   slow_warn_interval_seconds: 300
 
 ths_ui:
-  # enabled=true 与源码一致；client_exe_path 随包留空 → 选不到下单程序即失败关闭，
-  # 不会静默用错误窗口下单。装机后在同花顺通道设置里选 xiadan.exe。
+  # 取值口径：enabled=true 是**封装口径**（沿用装机现网运行值），代码默认
+  # ths_ui.enabled=false（见 core/config.py::_defaults()）。升级已装机器不覆盖既有
+  # config.yaml，故不会自动开关同花顺通道；全新装机首次运行复制本模板才为 true。
+  # client_exe_path 随包留空 → 选不到下单程序即失败关闭，不会静默用错误窗口下单。
   enabled: true
   captcha_ocr: true
   # 同花顺下单程序 xiadan.exe 的完整路径（留空则在界面里选择）
@@ -447,9 +452,11 @@ pool_member_guard:
   csv_min_ratio: 0.95
   csv_max_ratio: 1.05
 
-# 股票池成分变更定时探测（与源码运行值一致，2026-12 起默认开启）：交易日 daily_at
-# 只读探已同步通达信池的源头差异，写 pending 告警等用户确认；指数池客观调样
-# index_enabled=true 每周自动落地，避免 PIT/实盘 fail-open。
+# 股票池成分变更定时探测：enabled=true 是**封装口径**（沿用装机现网运行值），代码
+# 默认 pool_change_detect.enabled=false（见 core/config.py::_defaults()）。升级已装
+# 机器不覆盖既有 config.yaml，故不会自动开关该探测；全新装机首次运行复制本模板后
+# 才是 true。开启后交易日 daily_at 只读探已同步通达信池的源头差异、写 pending 告警
+# 等用户确认；指数池客观调样 index_enabled=true 每周自动落地，避免 PIT/实盘 fail-open。
 # index_stale_days：指数池 synced_at 超该天数即进 /health（index_pools.stale）
 # 与数据层自检 RISK；关闭 enabled 时只能靠这条提示发现「成分停更」。
 pool_change_detect:
@@ -463,8 +470,10 @@ pool_change_detect:
   snapshot_enabled: true
   snapshot_parquet: ''
 
-# 资金池：enabled / cash_outlet_enabled 与源码一致为 true；
-# pairing_enabled / loan_model_enabled 源码本为 false（配对与贷款模型未上线），
+# 资金池：enabled / cash_outlet_enabled 为 true 是**封装口径**（沿用装机现网运行值），
+# 代码默认四项全 false（见 core/config.py::_defaults()）。升级已装机器不覆盖既有
+# config.yaml，故不会自动开关资金池；全新装机首次运行复制本模板才为 true。
+# pairing_enabled / loan_model_enabled 两侧都是 false（配对与贷款模型未上线），
 # 不得为了「全开」把它们打开。
 capital_pool:
   enabled: true
@@ -472,7 +481,10 @@ capital_pool:
   loan_model_enabled: false
   cash_outlet_enabled: true
 selection_wide_build:
-  # 与源码一致为 true：交易日 15:30 增量构建宽库（种子导入后增量实测 55–97s）
+  # 取值口径：enabled=true 是**封装口径**（沿用装机现网运行值），代码默认
+  # selection_wide_build.enabled=false（见 core/config.py::_defaults()，刻意留关以
+  # 免升级后自动跑长任务）。升级已装机器不覆盖既有 config.yaml，故不会自动开关该
+  # 构建任务；全新装机首次运行复制本模板后才为 true（交易日 15:30 增量构建宽库）。
   enabled: true
   daily_at: '15:30'
   retry_slots:
