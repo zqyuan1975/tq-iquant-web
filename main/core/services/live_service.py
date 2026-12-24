@@ -6519,21 +6519,26 @@ def compute_params_drift(db: Session, session) -> Optional[dict]:
                     "snapshot": None if snap_mode_raw is None else str(snap_mode_raw),
                     "current": sess_mode,
                 })
-            snap_bars_raw = snapshot.get("time_stop_bars")
-            try:
-                snap_bars = (int(snap_bars_raw)
-                             if snap_bars_raw is not None else None)
-            except (TypeError, ValueError):
-                snap_bars = None
-            if snap_bars is not None and snap_bars <= 0:
-                snap_bars = None
-            if snap_bars != sess_bars:
-                fields.append({
-                    "field": "time_stop_bars",
-                    "snapshot": (None if snap_bars_raw is None
-                                 else str(snap_bars_raw)),
-                    "current": None if sess_bars is None else str(sess_bars),
-                })
+            # time_stop_bars 只在两端都处于时间止损模式（signal/hybrid）时才有
+            # 可比意义：模式不同时天数天然不等（如快照 live=None vs 会话 hybrid=20，
+            # 或子记录恒 live 的旧快照），再比一次会重复报漂移、把真实原因（模式
+            # 不一致）掩盖成两条。跨模式只报 exit_mode，同模式才比天数。
+            if snap_mode in ("signal", "hybrid") and sess_mode in ("signal", "hybrid"):
+                snap_bars_raw = snapshot.get("time_stop_bars")
+                try:
+                    snap_bars = (int(snap_bars_raw)
+                                 if snap_bars_raw is not None else None)
+                except (TypeError, ValueError):
+                    snap_bars = None
+                if snap_bars is not None and snap_bars <= 0:
+                    snap_bars = None
+                if snap_bars != sess_bars:
+                    fields.append({
+                        "field": "time_stop_bars",
+                        "snapshot": (None if snap_bars_raw is None
+                                     else str(snap_bars_raw)),
+                        "current": None if sess_bars is None else str(sess_bars),
+                    })
         except Exception:  # noqa: BLE001 — 比对失败只降级，不影响启动
             logger.debug("退出模式漂移比对失败（session %s）",
                          getattr(session, "id", None), exc_info=True)

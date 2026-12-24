@@ -124,6 +124,10 @@ def _run_one(db: Session, ps: PortfolioStrategy, req, run: ParamPerturbRun,
         is_oos_gate_enabled=False,
         # run 级口径覆盖透传（None=跟随组合配置）
         daily_loss_basis=getattr(req, "daily_loss_basis", None),
+        # 退出模式（2026-12-24）：父请求的模式/持有天数必须进每轮子回测，
+        # 否则子记录恒 live，绑定会话做漂移比对会误报/漏报。
+        exit_mode=getattr(req, "exit_mode", "live"),
+        time_stop_bars=getattr(req, "time_stop_bars", None),
     )
     entry = {"record_id": None, "status": None, "error": None}
     try:
