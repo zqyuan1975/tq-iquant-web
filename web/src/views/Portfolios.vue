@@ -338,6 +338,10 @@ const STRATEGY_GROUPS: { title: string; hint?: string; fields: FieldMeta[] }[] =
     { key: 'name', label: '名称', span: 2, type: 'text', placeholder: '子策略名称' },
     { key: 'formula_id', label: '公式', span: 1, type: 'select', options: 'formulas' },
     { key: 'period', label: '周期', span: 1, type: 'select', options: 'periods' },
+    // A（2026-12-25）：风控评估周期与信号周期分列。默认「跟随信号周期」= 旧行为
+    // （风控只在策略自身周期的 bar 上评估）；设 5m/1m 时风控在这些周期的 bar 上评估。
+    { key: 'risk_eval_periods', label: '风控评估周期', span: 2, type: 'select', options: 'riskEvalPeriods', hintBelow: true,
+      hint: '默认「跟随信号周期」= 旧行为（只在策略周期的 bar 上评估止损/止盈/移动止损）。设为 5m/1m 后风控在这些周期的 bar 上评估、信号仍按「周期」计算：更敏感（盘中即可触发），结果与日线口径不可比；回测需补拉对应周期 K 线（1m 数据量约为日线的 240 倍）。' },
     { key: 'role', label: '角色', span: 1, type: 'select', options: 'roles' },
     { key: 'master_strategy_id', label: '主策略', span: 1, type: 'select', options: 'masters', showIf: 'slave' },
     { key: 'stock_pool_id', label: '股票池', span: 1, type: 'pool-select', options: 'strategyPools' },
@@ -376,7 +380,7 @@ const STRATEGY_GROUPS: { title: string; hint?: string; fields: FieldMeta[] }[] =
     { key: 'equal_weight_min_position_amount', label: '等权最小单笔金额（元）', span: 1, type: 'number', placeholder: '2000', showIf: { key: 'unlimited_equal_weight_enabled', equals: true }, hint: '等权目标低于该金额或不足一手 → 跳过并留痕，不跨股票合并、余数留现金' },
     { key: 'equal_weight_batch_version', label: '批次口径版本', span: 1, type: 'text', placeholder: 'eqw_v1', showIf: { key: 'unlimited_equal_weight_enabled', equals: true }, hint: '审计用：冻结进回测参数快照，便于口径追溯' },
   ]},
-  { title: '实盘预警调度（信号推送时机）', hint: '实盘预警（alert 半自动）按此调度推送；每日收盘后发信号请设 15:05，次日开盘操作。注意：本组只管「什么时候推送信号」，不决定信号算出来后什么时候下单（下单时点见下方「执行控制」的风控执行时点）。', fields: [
+  { title: '实盘预警调度（信号推送时机）', hint: '实盘预警（alert 半自动）按此调度推送；每日收盘后发信号请设 15:05，次日开盘操作。注意：本组只管「什么时候推送信号」，不决定信号算出来后什么时候下单（下单时点见下方「执行控制」的风控评估时点）。', fields: [
     { key: 'signal_frequency', label: '信号频率', span: 1, type: 'select', options: 'signalFrequencies' },
     { key: 'signal_at', label: '推送时点', span: 1, type: 'text', placeholder: 'HH:MM，按频率默认（如 15:05）' },
     { key: 'signal_weekday', label: '周几推送', span: 1, type: 'number', placeholder: '1-5（仅 1w，默认周一）' },
@@ -398,7 +402,7 @@ const STRATEGY_GROUPS: { title: string; hint?: string; fields: FieldMeta[] }[] =
     { key: 'split_order_interval_seconds', label: '子单间隔（秒）', span: 1, type: 'number', placeholder: '留空=成交驱动立即续发', hint: '成交后额外等待再发下一笔；受主循环 60s 粒度限制' },
     { key: 'split_order_interval_jitter', label: '间隔随机化', span: 1, type: 'switch', hint: '间隔按 0.5–1.5 倍随机，避免固定节奏被识别' },
     { key: 'split_order_volume_pct', label: '单笔量占 bar 比例', span: 1, type: 'number', placeholder: '留空=不限', hint: '0–1：单笔不超过最近完成 1m bar 成交量 × 比例；与阈值共同决定笔数（取更大）' },
-    { key: 'risk_timing', label: '风控执行时点', span: 2, type: 'select', options: 'riskTimings', hint: '按子策略生效（不是全局）。只影响实盘日线信号的提交时点，回测不读该键：next_day=顺延次一交易日（盘前竞价开启时优先 09:15–09:20 报出，否则首根分钟 bar 约 09:31）；immediate=当 bar 即提交。分钟周期 bar 的 signal_bar_date 为空，两种取值没有差别。盘中逐 1m 风控（止损/止盈/移动止损）由实盘会话的「错周期风控」开关控制（含分钟策略时自动开启），与本项不是同一机制。' },
+    { key: 'risk_timing', label: '风控评估时点', span: 2, type: 'select', options: 'riskTimings', hintBelow: true, hint: '按子策略生效（不是全局）。只影响**公式信号单**的提交时点，止损/止盈/移动止损不走这个闸门（风控单按触发 bar 当日提交，回测在下一根 bar 开盘成交，不受本项顺延）：next_day=顺延次一交易日（盘前竞价开启时优先 09:15–09:20 报出，否则首根分钟 bar 约 09:31）；immediate=当 bar 即提交。分钟周期 bar 的 signal_bar_date 为空，两种取值没有差别。信号/风控在哪个周期的 bar 上评估见「基本信息」的「风控评估周期」。' },
     { key: 'reversal_disposition', label: '14:50 反转处置', span: 2, type: 'select', options: 'reversalDispositions', hintBelow: true,
       hint: '仅实盘生效：14:50 提前收盘价复核发现信号集合与判定时刻不一致（反转）时如何处理。默认「次日开盘减出」=次日首根 bar 按开盘价减仓（同日已有卖出单则去重）；「仅标记告警」=只落决策事件并告警，不自动减仓。不改变 1d/1w/1mon 默认信号判定与执行时点。' },
   ]},
@@ -407,6 +411,8 @@ const STRATEGY_GROUPS: { title: string; hint?: string; fields: FieldMeta[] }[] =
 function emptyStrategyForm(): Record<string, any> {
   return {
     name: '', formula_id: 0, period: '1d', role: 'independent',
+    // A：风控评估周期默认 null = 跟随信号周期（等价旧行为）
+    risk_eval_periods: null,
     master_strategy_id: null, stock_pool_id: null, slave_exit_mode: 'independent',
     // 新建默认（2026-12-18 用户裁定）：资金占比 100% / 最大持仓 20 / 单仓占比 5%
     // ——三者自洽：单仓占比 = 资金占比 ÷ 最大持仓 = 100 ÷ 20 = 5%，满配恰好用尽策略资金。
@@ -809,7 +815,7 @@ function validateStrategyPayload(p: Record<string, unknown>): string | null {
   const rcma = num(p.risk_chase_max_attempts)
   if (rcma !== null && !(rcma >= 0 && rcma <= 20)) return '风控卖单重下次数须在 [0,20]'
   if (p.risk_timing && !['next_day', 'immediate'].includes(String(p.risk_timing))) {
-    return '风控执行时点须为 next_day 或 immediate'
+    return '风控评估时点须为 next_day 或 immediate'
   }
   return null
 }
@@ -1024,6 +1030,7 @@ function openEditStrategy(pid: number, s: StrategyDetail) {
   editingStrategyId.value = s.id
   strategyForm.value = {
     name: s.name, formula_id: s.formula_id, period: s.period, role: s.role,
+    risk_eval_periods: s.risk_eval_periods ?? null,
     master_strategy_id: s.master_strategy_id,
     stock_pool_id: s.stock_pool_id ?? null,
     slave_exit_mode: s.slave_exit_mode ?? 'independent',
@@ -1177,6 +1184,19 @@ function optionsOf(src: string | undefined, pid?: number) {
   if (src === 'sessions') return TRADING_SESSIONS.map(t => ({ value: t.value, label: `${t.label}（${t.value}）` }))
   if (src === 'formulas') return formulas.value.map(f => ({ value: f.id, label: f.name }))
   if (src === 'periods') return PERIODS.map(p => ({ value: p, label: p }))
+  if (src === 'riskEvalPeriods') {
+    // A（2026-12-25）：默认「跟随信号周期」（null = 后端 NULL = 等价旧行为）。
+    // 已存值为多周期（如 "1m,5m"，仅经 API 配置）时追加一项，避免下拉框空白。
+    const cur = strategyForm.value.risk_eval_periods
+    const opts: { value: string | null; label: string }[] = [
+      { value: null, label: '跟随信号周期（默认）' },
+      ...PERIODS.map(p => ({ value: p as string | null, label: p })),
+    ]
+    if (cur && !PERIODS.includes(cur)) {
+      opts.push({ value: cur, label: `${cur}（多周期）` })
+    }
+    return opts
+  }
   if (src === 'roles') return ROLES.map(r => ({ value: r.value, label: r.label }))
   if (src === 'slaveExitModes') return SLAVE_EXIT_MODES.map(m => ({ value: m.value, label: m.label }))
   if (src === 'positionSizings') return POSITION_SIZINGS.map(s => ({ value: s.value, label: s.label }))
@@ -1599,6 +1619,9 @@ onMounted(loadPortfolios)
                   <option v-for="o in optionsOf(fld.options, strategyPortfolioId!)" :key="o.value ?? 'null'" :value="o.value">{{ o.label }}</option>
                 </select>
                 <span v-if="fld.type === 'percent'" class="field-suffix">%</span>
+                <!-- select/number 的字段说明（hintBelow）：策略弹窗此前只渲染 switch 的 hint，
+                     风控评估周期/风控评估时点这类需要解释的项必须可见 -->
+                <span v-if="fld.hintBelow && fld.hint" class="field-hint field-hint--below">{{ fld.hint }}</span>
               </div>
             </div>
           </div>
@@ -1609,10 +1632,10 @@ onMounted(loadPortfolios)
               绑定周期 <b>{{ strategyForm.period || '—' }}</b>
             </p>
             <p class="external-binding-line">
-              风控评估周期：策略周期 <b>{{ strategyForm.period || '—' }}</b>
-              + 会话「盘中逐 1m 风控」开关
+              风控评估周期：<b>{{ strategyForm.risk_eval_periods || strategyForm.period || '—' }}</b>
               <span class="external-binding-muted">
-                （与绑定周期是两件事：绑定周期只决定文件信号按哪个周期注入）
+                （默认跟随策略周期；可设为 5m/1m 让风控更敏感——与绑定周期是两件事：
+                绑定周期只决定文件信号按哪个周期注入，信号仍按策略周期计算）
               </span>
             </p>
             <p class="external-binding-hint">

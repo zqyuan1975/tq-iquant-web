@@ -266,6 +266,8 @@ def assemble_portfolio(
             signal_at=strat.signal_at,
             signal_weekday=strat.signal_weekday,
             signal_data_end=strat.signal_data_end,
+            # A（2026-12-25）：风控评估周期集合；NULL = 跟随策略周期（等价改动前）
+            risk_eval_periods=getattr(strat, "risk_eval_periods", None),
         )
         # 从 formula_signals 表读信号配置
         sigs = db.query(FormulaSignal).filter_by(formula_id=strat.formula_id).all()

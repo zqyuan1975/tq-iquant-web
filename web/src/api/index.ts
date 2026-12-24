@@ -2001,6 +2001,8 @@ export interface StrategyDetail {
   signal_at?: string | null
   signal_weekday?: number | null
   signal_data_end?: string | null
+  // 风控评估周期集合（逗号分隔，null=跟随 period）
+  risk_eval_periods?: string | null
 }
 
 export interface StrategyRequest {
@@ -2057,6 +2059,8 @@ export interface StrategyRequest {
   signal_at?: string | null
   signal_weekday?: number | null
   signal_data_end?: string | null
+  // 风控评估周期集合（逗号分隔周期串；null/空=跟随 period，等价旧行为）
+  risk_eval_periods?: string | null
 }
 
 // 独立子策略 CRUD（两层设计：组合下单独管理子策略）

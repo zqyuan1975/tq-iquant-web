@@ -10,6 +10,30 @@ from tq_iquant_shared.constants import SignalType
 #: 池外已持仓标的仍放行的公式信号（减仓类）：只给仓位出口，不开新仓/不加仓。
 _REDUCE_SIGNAL_TYPES = frozenset({SignalType.REDUCE, SignalType.CLOSE})
 
+#: 风控评估周期白名单（与 ``api.strategies.VALID_PERIODS`` / 策略 period 同源）。
+VALID_RISK_EVAL_PERIODS = ("1m", "5m", "15m", "30m", "1h", "1d", "1w", "1mon")
+
+
+def parse_risk_eval_periods(raw) -> List[str]:
+    """``strategies.risk_eval_periods``（逗号分隔串）→ 有序去重周期列表。
+
+    空值/全空白 → ``[]``（= 跟随策略自身周期，等价改动前行为）。分隔符兼容
+    中英文逗号/分号/空白；非法 token 由 API 入口拦截，此处只做解析（回测/实盘
+    读到历史脏值时按「忽略不认识的 token」降级，不抛错打断回测）。
+    """
+    if raw is None:
+        return []
+    text = str(raw).replace(";", ",").replace("；", ",").replace("，", ",")
+    out: List[str] = []
+    for token in text.replace("\t", ",").split(","):
+        item = "".join(token.split())
+        if not item or item in out:
+            continue
+        if item not in VALID_RISK_EVAL_PERIODS:
+            continue
+        out.append(item)
+    return out
+
 
 class StrategyContext:
     def __init__(
@@ -94,9 +118,21 @@ class StrategyContext:
         # external_file=来源=外部文件（预警文件注入，回测不计算）。默认值保证
         # 未配置绑定的会话/回测行为与改动前逐字一致。
         signal_source: str = "internal_formula",
+        # 风控评估周期集合（A，2026-12-25，默认 None=跟随 period）：逗号分隔
+        # 周期串（如 "1m,5m"）。非空时风控在这些周期的 bar 上评估（只跑风控、
+        # 不跑公式信号），信号仍按 period 计算。
+        risk_eval_periods: Optional[str] = None,
     ):
         self.strategy_id = strategy_id
         self.period = period
+        # 原文保留（序列化/快照回显一致）；解析失败/空 → 空集合。
+        self.risk_eval_periods = (str(risk_eval_periods).strip()
+                                  if risk_eval_periods else None)
+        _eval_periods = parse_risk_eval_periods(self.risk_eval_periods)
+        # 显式配置的集合（空 = 未配置 → 运行时回落 {period}，见
+        # effective_risk_eval_periods；不预先固化 period，避免 ctx.period 被
+        # 测试/装配后改写时集合仍是旧周期）。
+        self._risk_eval_periods: frozenset = frozenset(_eval_periods)
         self.signal_frequency = signal_frequency
         self.signal_at = signal_at
         self.signal_weekday = signal_weekday
@@ -240,6 +276,15 @@ class StrategyContext:
                 bar_time=bar_time,
             ))
         return result
+
+    def effective_risk_eval_periods(self) -> frozenset:
+        """风控评估周期的生效集合（A：风控与信号周期解耦）。
+
+        默认（未配置 ``risk_eval_periods``）= ``{period}``——与改动前「只有策略
+        自身周期的 bar 才评估风控」逐字等价；显式配置（如 ``{"5m"}``）= 风控在这些
+        周期的 bar 上评估，信号仍只按 ``period`` 计算。
+        """
+        return self._risk_eval_periods or frozenset({self.period})
 
     def effective_max_positions(self, regime: Optional[str]) -> Optional[int]:
         """当前市场状态下的生效槽位上限。仅在开关打开、状态为 bull 且配置了

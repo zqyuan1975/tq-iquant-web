@@ -27,6 +27,7 @@ from core.models import (
     Formula, IndexEnhancementConfig, PortfolioStrategy, StockPool, Strategy,
 )
 from core.engine.market_gate import parse_gate_indices
+from core.engine.strategy_context import parse_risk_eval_periods
 
 _GATE_INDEX_RE = re.compile(r"^[0-9A-Za-z]{6}\.[A-Za-z]{2,4}$")
 MAX_GATE_INDICES = 10
@@ -129,6 +130,8 @@ def serialize_strategy(s: Strategy, formula=None) -> dict:
         "signal_at": s.signal_at,
         "signal_weekday": s.signal_weekday,
         "signal_data_end": s.signal_data_end,
+        # A（2026-12-25）：风控评估周期集合，None = 跟随 period（前端显示「跟随」）
+        "risk_eval_periods": getattr(s, "risk_eval_periods", None),
     }
 
 
@@ -516,6 +519,8 @@ def _create_strategies_two_step(db: Session, pid: int, strategies: list) -> None
             signal_at=getattr(s, "signal_at", None),
             signal_weekday=getattr(s, "signal_weekday", None),
             signal_data_end=getattr(s, "signal_data_end", None),
+            # A（2026-12-25）：风控评估周期集合（NULL = 跟随 period）
+            risk_eval_periods=getattr(s, "risk_eval_periods", None),
         )
         db.add(strat)
         inserted.append(strat)
@@ -769,6 +774,12 @@ def _apply_strategy_fields(s: Strategy, req, is_update: bool = False) -> None:
     _apply_opt("signal_at", None)
     _apply_opt("signal_weekday", None)
     _apply_opt("signal_data_end", None)
+    # 风控评估周期集合（A，2026-12-25）：None/空 = 跟随 period。落库前归一
+    # （去空白/去重/剔非法 token），保证前端回显与引擎解析同一口径。
+    _apply_opt("risk_eval_periods", None)
+    _raw_eval = getattr(s, "risk_eval_periods", None)
+    if _raw_eval is not None:
+        s.risk_eval_periods = ",".join(parse_risk_eval_periods(_raw_eval)) or None
 
 
 def portfolio_exists(db: Session, pid: int) -> bool:

@@ -104,6 +104,7 @@ from core.services.oos_gate import evaluate_oos_gate
 from core.engine.portfolio_builder import (
     assemble_portfolio as _assemble_portfolio,
 )
+from core.engine.strategy_context import parse_risk_eval_periods
 from core.tq.data import TQData, no_trade_bar_mask
 from core.tq.kline_cache import KlineCache
 from core.tq.formula import TQFormula
@@ -3928,14 +3929,22 @@ def _pool_stock_names(ps, db: Session) -> dict:
 
 
 def _strategy_periods(ps, db: Session) -> list:
-    """所有策略的 period 去重（保持顺序）。"""
+    """所有策略的 period 去重（保持顺序）。
+
+    A（2026-12-25）：把各策略的 ``risk_eval_periods``（风控评估周期集合，NULL=跟随
+    period）一并并入取数周期——否则日线策略设 5m/1m 风控时时间轴上没有对应 bar，
+    风控永远等不到评估时点。**默认（全部 NULL）返回与改动前逐字一致**。
+    注意 1m 数据量约为日线的 240 倍：只有显式配置时才扩容取数。
+    """
     if db is None:
         return ["1d"]
     strats = _portfolio_strategies(ps, db)
     seen: list = []
     for s in strats:
-        if s.period not in seen:
-            seen.append(s.period)
+        for p in [s.period, *parse_risk_eval_periods(
+                getattr(s, "risk_eval_periods", None))]:
+            if p not in seen:
+                seen.append(p)
     return seen or ["1d"]
 
 

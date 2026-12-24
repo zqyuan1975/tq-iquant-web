@@ -109,6 +109,11 @@ class MarketDataService:
         for _p in ctx.portfolios:
             for _ctx in _p.strategies:
                 self._strategy_periods.add(_ctx.period)
+                # A（2026-12-25）：风控评估周期集合并入派发集合——日线策略设
+                # 5m/1m 风控时，这些边界 bar 必须照常拉取/派发（Portfolio.on_bar
+                # 对非本周期 bar 只跑风控）。默认 = {period}，集合与改动前一致。
+                self._strategy_periods |= set(
+                    _ctx.effective_risk_eval_periods())
                 _name = self._formula_by_strategy.get(_ctx.strategy_id)
                 if not _name:
                     continue

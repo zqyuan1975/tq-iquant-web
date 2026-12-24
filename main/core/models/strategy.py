@@ -12,6 +12,12 @@ class Strategy(Base):
     name = Column(String(100), nullable=False)
     formula_id = Column(Integer, ForeignKey("formulas.id", ondelete="RESTRICT"), nullable=False, index=True)
     period = Column(String(5), nullable=False)
+    # 风控评估周期集合（2026-12-25，A：风控与信号周期解耦）：逗号分隔的周期串
+    # （如 "1m,5m"）。**NULL = 跟随 period**（= 改动前的行为：风控只在策略自身
+    # 周期的 bar 上评估）。非空时风控改在这些周期的 bar 上评估，信号仍按 period
+    # 计算；回测按这些周期补拉 K 线（1m 量约日线的 240 倍，仅在非空时扩容）。
+    # 纯可空列（无默认值/无索引），存量行一律 NULL，回退即 drop column。
+    risk_eval_periods = Column(String(32), nullable=True)
     # 信号推送频率（可等于或粗于 period）；NULL = 使用 period。
     signal_frequency = Column(String(10), nullable=True)
     # HH:MM；NULL = 按频率默认（1d=14:30，1w/1mon=09:00）。

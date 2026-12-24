@@ -135,6 +135,10 @@ class StrategyItem(BaseModel):
     signal_at: str | None = None
     signal_weekday: int | None = None
     signal_data_end: str | None = None
+    # 风控评估周期集合（A，2026-12-25）：逗号分隔周期串，None/空 = 跟随 period
+    # （= 改动前「只在策略自身周期评估风控」）；设 5m/1m 时风控更敏感，与日线口径
+    # 不可比。信号周期（period）不受影响。
+    risk_eval_periods: str | None = None
 
 
 class PortfolioCreate(BaseModel):
@@ -720,6 +724,11 @@ def _validate_portfolio(req: PortfolioCreate, db: Session) -> str | None:
         )
         if sig_msg:
             return f"子策略[{idx}] {sig_msg}"
+        # A（2026-12-25）：风控评估周期集合（与单策略端点同口径）
+        eval_msg = _validate_risk_eval_periods(
+            getattr(s, "risk_eval_periods", None), f"子策略[{idx}] ")
+        if eval_msg:
+            return eval_msg
         if not (1 <= s.rotation_momentum_bars <= 250):
             return (f"子策略[{idx}] rotation_momentum_bars 须在 [1,250]，"
                     f"收到 {s.rotation_momentum_bars}")
@@ -932,6 +941,38 @@ class StrategyCreate(BaseModel):
     signal_at: str | None = None
     signal_weekday: int | None = None
     signal_data_end: str | None = None
+    # 风控评估周期集合（A，2026-12-25）：逗号分隔周期串，None/空 = 跟随 period
+    risk_eval_periods: str | None = None
+
+
+def _validate_risk_eval_periods(raw, label: str = "") -> str | None:
+    """风控评估周期集合校验（A，2026-12-25）。
+
+    None/空串 = 跟随策略周期（合法，等价改动前行为）；非空须是 ``VALID_PERIODS``
+    内的逗号分隔周期。落库前由 service 归一（去空白/去重/剔非法），此处只拦非法值，
+    避免「拼错的周期」静默变成空集合（= 风控悄悄退回日线口径）。
+    """
+    if raw is None:
+        return None
+    text = str(raw)
+    if not text.strip():
+        return None
+    tokens = []
+    for token in text.replace(";", ",").replace("，", ",").replace("\t", ",").split(","):
+        item = "".join(token.split())
+        if not item:
+            continue
+        if item not in VALID_PERIODS:
+            return (f"{label}risk_eval_periods 存在非法周期 {item!r}，"
+                    f"必须为 {sorted(VALID_PERIODS)} 的子集（逗号分隔，留空=跟随 period）")
+        tokens.append(item)
+    if not tokens:
+        return None
+    normalized = ",".join(dict.fromkeys(tokens))
+    if len(normalized) > 32:
+        return (f"{label}risk_eval_periods 过长（{len(normalized)} 字符，上限 32）："
+                f"{normalized}")
+    return None
 
 
 def _validate_strategy(
@@ -962,6 +1003,11 @@ def _validate_strategy(
     )
     if sig_msg:
         return sig_msg
+    # A（2026-12-25）：风控评估周期集合（None/空=跟随 period；非法周期入口拦截）
+    eval_msg = _validate_risk_eval_periods(
+        getattr(req, "risk_eval_periods", None))
+    if eval_msg:
+        return eval_msg
     if not (0 < req.capital_ratio <= 1):
         return f"capital_ratio 必须在 (0,1]，收到 {req.capital_ratio}"
     # 数值字段范围校验（max_positions/开平仓比例/风控比例）

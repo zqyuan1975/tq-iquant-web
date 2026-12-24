@@ -910,7 +910,10 @@ class Portfolio:
                 # 盘中核算风控（实盘会话可显式打开）：实盘快照合成 1m bar → 日线
                 # 策略持仓获得盘中风控；回测日线数据无 1m bar → 行为与历史一致。
                 # 默认 False 两端同口径（AGENTS「错周期风控默认关闭」）。
-                if mismatched_risk:
+                # A（2026-12-25）：风控评估周期与信号周期解耦——当前 bar 周期命中
+                # 该策略的 risk_eval_periods（默认 = 策略自身周期，故默认下此判断
+                # 恒不成立）时，同样只跑风控、不跑公式信号。信号仍锁 ctx.period。
+                if mismatched_risk or period in ctx.effective_risk_eval_periods():
                     orders.extend(self._process_strategy(
                         ctx, bar, signal_cache, inflight, include_signals=False,
                         skip_risk_codes=skip_risk))

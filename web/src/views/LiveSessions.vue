@@ -6128,7 +6128,7 @@ onUnmounted(() => {
               advance_close_done_date）。外部信号文件模式下 1d 信号仍来自文件，该时点只补跑日线风控。
               14:52/14:51 开盘价都取不到则不下单（不伪造价格，ERROR 日志 + risk 事件可见）；
               会话须在 14:50 前启动。</p>
-            <p class="guide-note">· 与策略级「风控执行时点 risk_timing」的区别：risk_timing 决定
+            <p class="guide-note">· 与策略级「风控评估时点 risk_timing」的区别：risk_timing 决定
               <b>15:05 收盘落定轮次 / 盘中轮次</b>算出的单是否顺延次日（策略级）；提前收盘价的
               1d 轮次则<b>固定当日提交</b>（等价于该轮强制 immediate）。两者不冲突：未开启提前
               收盘价时按 risk_timing 执行；开启后该轮不受 next_day 影响。</p>
@@ -6144,9 +6144,10 @@ onUnmounted(() => {
             <p class="guide-step"><b>大额拆单（仅 TDX）</b>：单笔 ≥ split_order_threshold → 拆 N 子单，成交驱动续发；默认关。
               split_order_count/min_qty/interval_seconds/volume_pct 默认 NULL、interval_jitter 默认 false
               （NULL/false＝按阈值与成交量推导的旧口径）。</p>
-            <p class="guide-step"><b>风控执行时点 risk_timing</b>：next_day（默认，与回测一致——日线信号
+            <p class="guide-step"><b>风控评估时点 risk_timing</b>：next_day（默认，与回测一致——日线信号
               次日开盘执行）/ immediate（当日确认当日执行，仅盘中周期有效；15:05 收盘落定轮次与
-              提前收盘价之外的日线单仍按本设置）。仅实盘生效，回测忽略（回测固定 T+1）；
+              提前收盘价之外的日线单仍按本设置）。<b>只影响公式信号单</b>：止损/止盈/移动止损
+              不走这个闸门（风控单按触发 bar 当日提交）。仅实盘生效，回测忽略（回测固定 T+1）；
               15:05 收盘落定轮次产生的单<b>强制次日执行</b>（收盘后报单报不进交易所，immediate 也不例外）；
               开启「14:50 提前收盘价」后，该轮 1d 信号固定当日提交，不受此设置影响（见第三节）。
               盘中逐 1m 风控是<b>可选增强</b>（默认继承上述次日执行），由会话三态开关显式开启，

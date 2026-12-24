@@ -1135,7 +1135,7 @@ describe('Portfolios.vue — 实盘执行（批次1 配置分组）', () => {
     expect(w.text()).toContain('追价重下次数')
     expect(w.text()).toContain('大额拆单')
     expect(w.text()).toContain('拆单阈值')
-    expect(w.text()).toContain('风控执行时点')
+    expect(w.text()).toContain('风控评估时点')
     expect(w.find('input[data-field="requote_enabled"]').exists() ||
            w.find('select[data-field="requote_enabled"]').exists() ||
            w.find('[data-field="requote_enabled"]').exists()).toBe(true)
@@ -1146,6 +1146,51 @@ describe('Portfolios.vue — 实盘执行（批次1 配置分组）', () => {
     expect(rtSel.exists()).toBe(true)
     expect(rtSel.html()).toContain('next_day')
     expect(rtSel.html()).toContain('immediate')
+  })
+
+  it('风控评估周期与信号周期分列：默认跟随、可选 5m 并原样提交', async () => {
+    ;(createStrategy as any).mockResolvedValue({ id: 32 })
+    const w = mount(Portfolios)
+    await flushPromises()
+    await openNewStrategy(w)
+
+    // 与「周期」是两个独立字段（分列）
+    expect(w.find('select[data-field="period"]').exists()).toBe(true)
+    const evalSel = w.find('select[data-field="risk_eval_periods"]')
+    expect(evalSel.exists()).toBe(true)
+    expect(evalSel.html()).toContain('跟随信号周期')
+    // 提示 1m/5m 更敏感且与日线口径不可比
+    expect(w.text()).toContain('不可比')
+
+    await evalSel.setValue('5m')
+    await w.find('input[data-field="name"]').setValue('RISK_EVAL_5M')
+    await w.find('select[data-field="formula_id"]').setValue('1')
+    await w.find('.modal-actions button.btn-primary').trigger('click')
+    await flushPromises()
+
+    const arg = (createStrategy as any).mock.calls[0][1]
+    expect(arg.risk_eval_periods).toBe('5m')
+    expect(arg.period).toBe('1d')
+  })
+
+  it('编辑回填风控评估周期（多周期值可见且不被清空）', async () => {
+    ;(updateStrategy as any).mockResolvedValue({ id: 10 })
+    ;(getStrategies as any).mockResolvedValue([{
+      ...mockStrategies[0],
+      risk_eval_periods: '1m,5m',
+    }])
+    const w = mount(Portfolios)
+    await flushPromises()
+    await w.findAll('button.toggle-expand')[0].trigger('click')
+    await flushPromises()
+    const editBtn = w.findAll('.strategy-sub-row button').find((b: any) => b.text() === '编辑')!
+    await editBtn.trigger('click')
+    await flushPromises()
+
+    const sel = w.find('select[data-field="risk_eval_periods"]')
+    expect((sel.element as HTMLSelectElement).value).toBe('1m,5m')
+    // 下拉里有多周期选项（避免空白）
+    expect(sel.html()).toContain('1m,5m')
   })
 
   it('默认 payload：重下/拆单关、重试 2、阈值 500000、时点 next_day', async () => {
