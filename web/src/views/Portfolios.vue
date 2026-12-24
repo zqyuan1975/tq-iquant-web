@@ -284,14 +284,14 @@ const PORTFOLIO_GROUPS: { title: string; hint?: string; fields: FieldMeta[] }[] 
     { key: 'slippage_impact_coef', label: '滑点冲击系数', span: 1, type: 'percent', placeholder: '10', showIf: { key: 'adaptive_slippage_enabled', equals: true }, hint: '订单吞掉整根 bar 成交量时冲击 10%，封顶' },
     { key: 'slippage_caliber', label: '滑点分母口径', span: 2, type: 'select', options: 'slippageCalibers', hintBelow: true, showIf: { key: 'adaptive_slippage_enabled', equals: true }, hint: '仅影响自适应滑点的冲击参与率分母，不改成交量闸门。旧口径=成交当根 bar 全天量（日线含当日，分母偏大、冲击偏低）；前 5 日均量=严格不含当日、无前视，与实盘同口径。留旧口径=不启用新口径（改动前行为）。回测弹窗显式选择时以那次为准（run 级覆盖）。' },
   ]},
-  { title: '每日参与率（默认关闭）', hint: '开启后回测的买入不再按「次日开盘价一次性全额成交」，而是按日内分钟切片逐笔成交：日级参与率是唯一约束（当日累计 ≤ 前 5 个交易日日均量 × 参与率；当日成交量属未来信息，绝不参与当日额度），单根 bar 只吃掉当日剩余额度的一小部分（分摊比例可配）；未成交残量跨交易日累积，超出顺延天数作废并留痕。关闭时（默认）撮合与原行为逐位一致。仅支持单组合回测（多组合会直接报错）。', fields: [
-    { key: 'daily_participation_enabled', label: '启用参与率模型', span: 2, type: 'switch', tag: { text: '默认关闭', tone: 'neutral' }, hint: '关闭=完全走原撮合路径（不读分钟文件、不产生参与率事件）。开启后买卖两侧都按参与率模型分批成交（分钟切片逐笔成交、残量跨日累积），卖出额度与买入独立。' },
-    { key: 'daily_participation_ratio', label: '日级参与率', span: 1, type: 'percent', placeholder: '10', showIf: { key: 'daily_participation_enabled', equals: true }, hint: '唯一约束：当日累计成交上限 = 该比例 × 前 5 个交易日日均量（不含当日）。默认 10%。' },
-    { key: 'participation_bar_share', label: '单根 bar 分摊比例', span: 1, type: 'percent', placeholder: '0.4', showIf: { key: 'daily_participation_enabled', equals: true }, hint: '单根 bar 最多吃掉「当日剩余额度」的比例（日级额度的日内分摊）。注意：实际约束是同一行的均摊项（当日剩余额度 ÷ 剩余 bar 数，5m 约 2.1%），本比例低于 2% 时基本不起作用；单切片占该 bar 自身成交量的比例约等于日级参与率（实测 ratio 10% ⇒ 约 7%~10% ⇒ 冲击约 1%）。' },
-    { key: 'participation_bar_volume_factor', label: '单 bar 物理上限 k', span: 1, type: 'number', placeholder: '1', showIf: { key: 'daily_participation_enabled', equals: true }, hint: '单切片 ≤ k × 该 bar 自身成交量（默认 1.0 = 最多吃掉该 bar 全部成交量；0=关闭该物理上限，退回 v2 行为）。超出部分不在该 bar 成交、继续顺延，并落 participation_bar_volume_capped 事件。' },
-    { key: 'intraday_granularity', label: '日内成交粒度', span: 1, type: 'select', options: 'intradayGranularities', showIf: { key: 'daily_participation_enabled', equals: true }, hint: '5 分钟（.lc5，默认）/ 1 分钟（.lc1）。该日缺对应分钟文件时退化为「按当日开盘价单笔成交」并在回测告警里列出日期。' },
-    { key: 'participation_max_days', label: '残量最大顺延（交易日）', span: 1, type: 'number', placeholder: '2', showIf: { key: 'daily_participation_enabled', equals: true }, hint: '按「信号产生后共成交几天」计：1=只在信号次日成交（当日没做完即作废）；2=信号次日 + 再顺延一个交易日（默认）；0=不限（仍受在途单 20 个交易日上限兜底）。只有整日零量（停牌）不计入天数；缺分钟数据的退化日与脏根日按正常交易日计入。' },
-    { key: 'participation_min_slice_amount', label: '单笔切片最小金额（元）', span: 1, type: 'number', placeholder: '20000', showIf: { key: 'daily_participation_enabled', equals: true }, hint: '低于该金额的切片不切（攒到后续 bar）；剩余量本身不足该金额时一次成交。用途：避免切片过碎被「最低佣金 5 元」把成本打爆。默认 2 万元。' },
+  { title: '每日参与率（默认关闭）', hint: '仅回测生效，实盘会话不读（实盘按柜台成交回报记账，不走撮合模型）。开启后回测的买入不再按「次日开盘价一次性全额成交」，而是按日内分钟切片逐笔成交：日级参与率是唯一约束（当日累计 ≤ 前 5 个交易日日均量 × 参与率；当日成交量属未来信息，绝不参与当日额度），单根 bar 只吃掉当日剩余额度的一小部分（分摊比例可配）；未成交残量跨交易日累积，超出顺延天数作废并留痕。关闭时（默认）撮合与原行为逐位一致。仅支持单组合回测（多组合会直接报错）。', fields: [
+    { key: 'daily_participation_enabled', label: '启用参与率模型（仅回测）', span: 2, type: 'switch', tag: { text: '默认关闭', tone: 'neutral' }, hint: '关闭=完全走原撮合路径（不读分钟文件、不产生参与率事件）。开启后买卖两侧都按参与率模型分批成交（分钟切片逐笔成交、残量跨日累积），卖出额度与买入独立。仅回测生效，实盘会话不读。' },
+    { key: 'daily_participation_ratio', label: '日级参与率（仅回测）', span: 1, type: 'percent', placeholder: '10', showIf: { key: 'daily_participation_enabled', equals: true }, hint: '唯一约束：当日累计成交上限 = 该比例 × 前 5 个交易日日均量（不含当日）。默认 10%。仅回测生效，实盘会话不读。' },
+    { key: 'participation_bar_share', label: '单根 bar 分摊比例（仅回测）', span: 1, type: 'percent', placeholder: '0.4', showIf: { key: 'daily_participation_enabled', equals: true }, hint: '单根 bar 最多吃掉「当日剩余额度」的比例（日级额度的日内分摊）。注意：实际约束是同一行的均摊项（当日剩余额度 ÷ 剩余 bar 数，5m 约 2.1%），本比例低于 2% 时基本不起作用；单切片占该 bar 自身成交量的比例约等于日级参与率（实测 ratio 10% ⇒ 约 7%~10% ⇒ 冲击约 1%）。仅回测生效，实盘会话不读。' },
+    { key: 'participation_bar_volume_factor', label: '单 bar 物理上限 k（仅回测）', span: 1, type: 'number', placeholder: '1', showIf: { key: 'daily_participation_enabled', equals: true }, hint: '单切片 ≤ k × 该 bar 自身成交量（默认 1.0 = 最多吃掉该 bar 全部成交量；0=关闭该物理上限，退回 v2 行为）。超出部分不在该 bar 成交、继续顺延，并落 participation_bar_volume_capped 事件。仅回测生效，实盘会话不读。' },
+    { key: 'intraday_granularity', label: '日内成交粒度（仅回测）', span: 1, type: 'select', options: 'intradayGranularities', showIf: { key: 'daily_participation_enabled', equals: true }, hint: '5 分钟（.lc5，默认）/ 1 分钟（.lc1）。该日缺对应分钟文件时退化为「按当日开盘价单笔成交」并在回测告警里列出日期。仅回测生效，实盘会话不读。' },
+    { key: 'participation_max_days', label: '残量最大顺延（交易日，仅回测）', span: 1, type: 'number', placeholder: '2', showIf: { key: 'daily_participation_enabled', equals: true }, hint: '按「信号产生后共成交几天」计：1=只在信号次日成交（当日没做完即作废）；2=信号次日 + 再顺延一个交易日（默认）；0=不限（仍受在途单 20 个交易日上限兜底）。只有整日零量（停牌）不计入天数；缺分钟数据的退化日与脏根日按正常交易日计入。仅回测生效，实盘会话不读。' },
+    { key: 'participation_min_slice_amount', label: '单笔切片最小金额（元，仅回测）', span: 1, type: 'number', placeholder: '20000', showIf: { key: 'daily_participation_enabled', equals: true }, hint: '低于该金额的切片不切（攒到后续 bar）；剩余量本身不足该金额时一次成交。用途：避免切片过碎被「最低佣金 5 元」把成本打爆。默认 2 万元。仅回测生效，实盘会话不读。' },
   ]},
   { title: '仓位与现金管理', fields: [
     { key: 'position_sizing', label: '仓位模型', span: 2, type: 'select', options: 'positionSizings', hint: '动态=按组合当前总净值分配资金；固定=按初始资金（旧行为）' },
@@ -1345,6 +1345,7 @@ onMounted(loadPortfolios)
               <span>
                 当前沿用旧参数（bar_share 10%、顺延 3 天）——存量组合的 v2 口径；新默认是
                 0.4% 与 2 天。不改也能正常保存。
+                <b>整组参数仅回测生效，实盘会话不读。</b>
               </span>
               <button type="button" class="btn btn-sm" data-action="use-participation-defaults"
                       @click="applyParticipationDefaults">改用新默认</button>
