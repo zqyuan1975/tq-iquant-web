@@ -116,6 +116,7 @@ from .live.external_signal_source import (
 # 外部信号单台账（只读观测：写入失败绝不影响交易链路）
 from .live.external_signal_records import (
     claim_drift_alert,
+    latest_block_reasons,
     load_verifiable_slots,
     mark_slot_injected,
     mark_slot_status,
@@ -323,6 +324,11 @@ _DAILY_RISK_FINAL_GIVEUP = (16, 30)
 _RISK_SELL_SIGNAL_TYPES = frozenset({
     SignalType.STOP_LOSS, SignalType.TAKE_PROFIT, SignalType.TRAILING_STOP,
 })
+
+# P0-1（外部信号「假已注入」）：注入后若一笔委托都没产生，槽回 pending 并允许
+# 有限次重试（资金释放/审批放行后能再下单）；达到上限后当日不再重复驱动
+# _handle_bar，只留台账原因，避免同一槽无限空转。
+_EXTERNAL_GATE_RETRY_LIMIT = 3
 
 # 提交链三态返回（M2 一键全平上报口径）：受理 / 被拦 / 顺延。
 # 旧调用点不读取返回值，改为返回字符串不影响既有行为；_submit_reason 由
@@ -1356,6 +1362,9 @@ class LiveEngine:
         self._ext_seen: Set[Tuple[str, str]] = set()
         # 不可解析动作（未知 signal_type）计数：每 50 条 warning 一次。
         self._ext_unparseable_count = 0
+        # P0-1：槽「注入后零委托」的重试计数（槽 id → 次数）。槽按交易日独立建档，
+        # 跨日清空；计数只用于限制重试，不参与交易判定。
+        self._ext_gate_retries: Dict[int, int] = {}
         # 收盘复核完成日期（每日一次，幂等）。
         self._ext_verify_done_date: Optional[date] = None
         # 可观测计数（GET 会话详情的 signal_source 字段）：已消费信号行数 +
@@ -5120,6 +5129,7 @@ class LiveEngine:
         if self._ext_sig_last_date != today:
             self._signal_source.reset_daily()
             self._ext_seen.clear()
+            self._ext_gate_retries.clear()
             self._ext_sig_last_date = today
             logger.info(
                 "external signal source reset for new day %s (session %s)",
@@ -5368,6 +5378,23 @@ class LiveEngine:
                            slot_id=slot_id)
                 results.append(res)
                 continue
+            # P0-1：上一轮「注入后零委托」的重试次数已达上限 → 当日不再重复驱动
+            # _handle_bar（避免同一槽无资金也每 5s 空转），只把原因留在台账。
+            attempts = int(self._ext_gate_retries.get(slot_id, 0)) if slot_id else 0
+            if attempts >= _EXTERNAL_GATE_RETRY_LIMIT:
+                reason = (
+                    "注入后零委托（资金/审批/在途闸拦截）已重试 %d 次，本槽当日"
+                    "不再重试；上次原因：%s"
+                    % (attempts, (slot or {}).get("reason") or "未记录"))
+                mark_slot_status(
+                    self._db_session_factory, slot_id, "pending", reason)
+                logger.warning(
+                    "external signal gate retry exhausted: %s %s dir=%s slot=%s "
+                    "(session %s)", symbol, bar_time, direction, slot_id,
+                    self.session_id)
+                results.append(_row(STATUS_GATE_BLOCKED, direction, period,
+                                    reason, slot_id=slot_id))
+                continue
             # 规范 2026-11-23：1w/1mon 的外部预警信号不得进入下单链。
             if period in ps.DYNAMIC_PERIODS:
                 alert_only = False
@@ -5512,18 +5539,50 @@ class LiveEngine:
                 self._handle_bar(port, bar)
             order_ids = query_orders_for_signal(
                 self._db_session_factory, self.session_id, symbol, bar_time)
-            reason = ("已注入交易链路（方向 %s，后续仍受资金/审批/在途/T+1 等"
-                      "闸门约束）" % direction)
+            if not order_ids:
+                # P0-1（2026-12-24）：注入后必须核对「真的落了委托」。此前无条件
+                # mark_slot_injected，资金不足/审批拦截/在途闸把单全丢了仍然写
+                # 「已注入」并占满槽位——台账 17 条 injected、/order 0 次。真实
+                # 原因（资金不足跳过等）只躺在 live_decision_events 里。
+                block_reason = self._external_gate_block_reason(symbol, bar_time)
+                attempts = int(self._ext_gate_retries.get(slot_id, 0)) + 1 \
+                    if slot_id else 1
+                if slot_id:
+                    self._ext_gate_retries[slot_id] = attempts
+                left = max(0, _EXTERNAL_GATE_RETRY_LIMIT - attempts)
+                reason = "未产生委托（%s）；槽保持 pending" % block_reason
+                if left:
+                    reason += "，资金/审批放行后同槽新触发可再重试 %d 次" % left
+                else:
+                    reason += "，已达重试上限 %d 次，本槽当日不再重试" \
+                        % _EXTERNAL_GATE_RETRY_LIMIT
+                if notes:
+                    reason += "；跳过：" + "；".join(dict.fromkeys(notes))
+                mark_slot_status(
+                    self._db_session_factory, slot_id, "pending", reason)
+                logger.warning(
+                    "external signal not injected (no order): %s %s dir=%s "
+                    "formula=%s period=%s reason=%s (session %s)",
+                    symbol, bar_time, direction, formula_name, period,
+                    block_reason, self.session_id)
+                results.append(_row(
+                    STATUS_GATE_BLOCKED, direction, period, reason,
+                    slot_id=slot_id))
+                continue
+            reason = ("已注入交易链路（方向 %s，实际产生 %d 笔委托；后续仍受"
+                      "资金/审批/在途/T+1 等闸门约束）"
+                      % (direction, len(order_ids)))
             if notes:
                 reason += "；跳过：" + "；".join(dict.fromkeys(notes))
             mark_slot_injected(
                 self._db_session_factory, slot_id, price, now_shanghai(),
                 reason=reason)
+            self._ext_gate_retries.pop(slot_id, None)
             logger.info(
                 "external signal inject: %s %s price=%s formula=%s dir=%s "
-                "period=%s -> %d strategy instance(s) (session %s)",
+                "period=%s -> %d strategy instance(s), %d order(s) (session %s)",
                 symbol, bar_time, price, formula_name, direction, period,
-                len(allowed_items), self.session_id)
+                len(allowed_items), len(order_ids), self.session_id)
             results.append(_row(
                 STATUS_INJECTED, direction, period, reason,
                 order_ids=order_ids, slot_id=slot_id))
@@ -5534,6 +5593,17 @@ class LiveEngine:
         first = dict(results[0])
         first["also"] = results[1:]
         return first
+
+    def _external_gate_block_reason(self, symbol: str, bar_time) -> str:
+        """注入后零委托的真实原因：优先本 bar 的决策事件，退化到通用口径。"""
+        try:
+            msgs = latest_block_reasons(
+                self._db_session_factory, self.session_id, symbol, bar_time)
+        except Exception:  # noqa: BLE001 — 观测查询失败不得影响台账写入口径
+            msgs = []
+        if msgs:
+            return "；".join(msgs[:3])
+        return "提交链未产生委托（资金/审批/在途/T+1 闸门拦截，详见决策事件）"
 
     def _external_reentry_allowed(self, items, symbol: str) -> bool:
         """已注入的同槽买信号是否可当日重新入场（前次仓位已清且无在途买单）。

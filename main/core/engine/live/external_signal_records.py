@@ -22,7 +22,9 @@ from typing import Dict, List, Optional, Sequence, Set, Tuple
 from sqlalchemy import and_
 from sqlalchemy.exc import SQLAlchemyError
 
-from ...models import LiveExternalSignal, LiveExternalSignalSlot
+from ...models import (
+    LiveDecisionEvent, LiveExternalSignal, LiveExternalSignalSlot,
+)
 from ...models.live_external_signal import (
     SLOT_INJECTED, STATUS_ALERT_ONLY, STATUS_INJECTED,
 )
@@ -405,6 +407,44 @@ def query_orders_for_signal(
         return [r[0] for r in rows]
     except SQLAlchemyError:
         logger.warning("外部信号关联委托查询失败（忽略）", exc_info=True)
+        return []
+    finally:
+        db.close()
+
+
+def latest_block_reasons(
+    db_factory, session_id: int, symbol: str, bar_time: datetime, limit: int = 3,
+) -> List[str]:
+    """本 bar 该代码的拦截类决策事件 message（最新在前），供台账写「真实原因」。
+
+    注入后没有委托时，真正原因只躺在 ``live_decision_events``（资金不足跳过 /
+    审批不过 / 在途闸 / T+1 …）。此处只读聚合最近 ``limit`` 条拦截/跳过事件，
+    查询失败按空处理（调用方退化为通用原因，不影响交易）。
+    """
+    if bar_time is None:
+        return []
+    db = db_factory()
+    try:
+        rows = (
+            db.query(LiveDecisionEvent.message)
+            .filter(and_(
+                LiveDecisionEvent.live_session_id == session_id,
+                LiveDecisionEvent.stock_code == symbol,
+                LiveDecisionEvent.bar_time == bar_time,
+                LiveDecisionEvent.action.in_(("skip", "block", "reject", "clamp")),
+            ))
+            .order_by(LiveDecisionEvent.id.desc())
+            .limit(max(1, int(limit)))
+            .all()
+        )
+        out: List[str] = []
+        for (msg,) in rows:
+            text = (msg or "").strip()
+            if text and text not in out:
+                out.append(text)
+        return out
+    except SQLAlchemyError:
+        logger.warning("外部信号拦截原因查询失败（忽略）", exc_info=True)
         return []
     finally:
         db.close()

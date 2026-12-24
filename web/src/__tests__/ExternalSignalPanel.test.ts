@@ -123,6 +123,32 @@ describe('ExternalSignalPanel', () => {
     w.unmount()
   })
 
+  it('「已注入」但零委托单独标红（P0-1 台账异常）', async () => {
+    const b = board()
+    b.rows[0].order_ids = []
+    b.rows[0].orders = []
+    mockBoard.mockResolvedValue(b)
+    const w = mount(ExternalSignalPanel, {
+      props: { sessionId: 1, sessions: [{ id: 1, name: '实盘A', status: 'running' }] },
+    })
+    await flushPromises()
+    const badge = w.find('[data-test="injected-no-order"]')
+    expect(badge.exists()).toBe(true)
+    expect(badge.classes()).toContain('badge-red')
+    expect(badge.text()).toContain('无委托异常')
+    w.unmount()
+  })
+
+  it('有委托时不标红', async () => {
+    mockBoard.mockResolvedValue(board())
+    const w = mount(ExternalSignalPanel, {
+      props: { sessionId: 1, sessions: [{ id: 1, name: '实盘A', status: 'running' }] },
+    })
+    await flushPromises()
+    expect(w.find('[data-test="injected-no-order"]').exists()).toBe(false)
+    w.unmount()
+  })
+
   it('预览逐行展示结论与拒绝原因', async () => {
     mockBoard.mockResolvedValue(board())
     mockPreview.mockResolvedValue({

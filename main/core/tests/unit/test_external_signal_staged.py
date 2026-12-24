@@ -118,6 +118,81 @@ def _orders(factory):
         db.close()
 
 
+def test_zero_order_injection_is_gate_blocked_and_retryable(tmp_path):
+    """P0-1 回归：注入后没有委托 → 台账非 injected、槽可重试、资金释放后能再下单。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio(pool={"600000.SH"})
+    eng, path = _engine(tmp_path, factory, port)
+    # 资金不足：真实账户可用只有 3000 元，低于目标份额 6000 的 80% 门槛
+    eng._latest_account_cash = Decimal("3000")
+    _append(path, _row("600000", "浦发银行", "2026-11-20 09:50", "9.30"))
+    eng._tick_external_signals()
+
+    assert _orders(factory) == []          # /order 一次都没打
+    db = factory()
+    try:
+        slot = db.query(LiveExternalSignalSlot).one()
+        assert slot.status == "pending", "零委托不得写 injected 占槽"
+        assert "未产生委托" in slot.status_reason
+        assert "资金不足" in slot.status_reason, "原因必须落到台账，不只在决策事件里"
+        assert slot.injected_at is None
+        row = db.query(LiveExternalSignal).one()
+        assert row.status == "gate_blocked"
+        assert "资金不足" in row.reason
+    finally:
+        db.close()
+
+    # 资金释放后同槽新触发 → 有限次重试成功，落委托 + 台账 injected
+    eng._latest_account_cash = Decimal("100000")
+    _append(path, _row("600000", "浦发银行", "2026-11-20 09:52", "9.30"))
+    eng._tick_external_signals()
+
+    orders = _orders(factory)
+    assert len(orders) == 1
+    db = factory()
+    try:
+        slot = db.query(LiveExternalSignalSlot).one()
+        assert slot.status == "injected"
+        assert slot.injected_at is not None
+        rows = db.query(LiveExternalSignal).order_by(LiveExternalSignal.id).all()
+        assert [r.status for r in rows] == ["gate_blocked", "injected"]
+        assert rows[1].order_ids and str(orders[0].id) in rows[1].order_ids
+    finally:
+        db.close()
+
+
+def test_zero_order_gate_retry_capped(tmp_path):
+    """P0-1：同一槽零委托重试有上限，达到后当日不再重复驱动 _handle_bar。"""
+    from core.engine import live_engine as _le
+
+    factory, _ = _db_factory()
+    port, _ = _portfolio(pool={"600000.SH"})
+    eng, path = _engine(tmp_path, factory, port)
+    port.account.cash = Decimal("1000")
+    calls = []
+    original = eng._handle_bar
+    eng._handle_bar = lambda *a, **k: (calls.append(1), original(*a, **k))[1]
+
+    limit = _le._EXTERNAL_GATE_RETRY_LIMIT
+    for i in range(limit + 2):
+        _append(path, _row("600000", "浦发银行", "2026-11-20 09:%02d" % (50 + i),
+                           "9.30"))
+        eng._tick_external_signals()
+
+    # 首轮 + limit 次重试驱动 _handle_bar；之后只留台账，不再空转
+    assert len(calls) == limit
+    assert _orders(factory) == []
+    db = factory()
+    try:
+        slot = db.query(LiveExternalSignalSlot).one()
+        assert slot.status == "pending"
+        rows = db.query(LiveExternalSignal).order_by(LiveExternalSignal.id).all()
+        assert all(r.status == "gate_blocked" for r in rows)
+        assert "不再重试" in rows[-1].reason
+    finally:
+        db.close()
+
+
 def test_preview_signal_text_statuses():
     text = "\n".join([
         "代码\t名称\t时间\t价格\t涨幅\t现量\t公式",

@@ -144,6 +144,11 @@ function statusLabel(s: string, map: Record<string, string>): string {
   return map[s] || s || '—'
 }
 
+/** 台账口径异常：写「已注入」却一笔委托都没有（资金/审批/在途闸把单全丢了）。 */
+function injectedWithoutOrder(row: ExternalSignalRow): boolean {
+  return row.status === 'injected' && !(row.orders || []).length
+}
+
 function sizingText(sz: ExternalSignalSizing): string {
   const dir = sz.holding && sz.sell_quantity > 0 ? '卖' : '买'
   const qty = dir === '卖' ? sz.sell_quantity : sz.buy_quantity
@@ -288,7 +293,14 @@ onUnmounted(() => {
             <td>{{ r.period || '—' }}</td>
             <td>{{ DIR_LABEL[r.direction] || r.direction }}</td>
             <td>{{ fmtPrice(r.price) }}</td>
-            <td><span class="badge" :class="statusClass(r.status)">{{ statusLabel(r.status, STATUS_LABEL) }}</span></td>
+            <td>
+              <span class="badge" :class="statusClass(r.status)">{{ statusLabel(r.status, STATUS_LABEL) }}</span>
+              <span v-if="injectedWithoutOrder(r)" class="badge badge-red"
+                    data-test="injected-no-order"
+                    title="台账写「已注入」但没有任何委托：资金不足/审批/在途闸把单全拦下了，请看右侧原因（已按真实原因记录）">
+                无委托异常
+              </span>
+            </td>
             <td style="font-size:12px">{{ rowSizingText(r) }}</td>
             <td style="font-size:12px">
               <span v-if="!r.orders.length" style="color:var(--ink-faint)">—</span>
