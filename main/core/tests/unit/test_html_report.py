@@ -1217,3 +1217,28 @@ def test_report_pdf_trims_detail_tables():
     assert "印刷版仅列最近" not in full
     assert "印刷版仅列最近 300 笔" in pdf
     assert pdf.count("000001.SZ") < full.count("000001.SZ")
+
+
+# ---------------- 净值曲线：total_value==0 的日子不得消失（2026-12-24 审计） ----
+
+def test_nav_chart_keeps_zero_total_value_day():
+    """total_value==0 的交易日是真实交易日：必须出现在净值/回撤曲线上。"""
+    snaps = [
+        {"snap_date": "2026-01-05", "total_value": 100.0, "benchmark_value": 10.0},
+        {"snap_date": "2026-01-06", "total_value": 0.0, "benchmark_value": 10.0},
+        {"snap_date": "2026-01-07", "total_value": 110.0, "benchmark_value": 10.0},
+    ]
+    cid, option = _hr._nav_chart(snaps)
+    assert cid == "chart-nav"
+    assert option["xAxis"][0]["data"] == ["2026-01-05", "2026-01-06", "2026-01-07"]
+    assert option["series"][0]["data"] == [1.0, 0.0, 1.1]
+    assert option["series"][-1]["data"][1] == -100.0
+
+
+def test_nav_chart_returns_none_when_no_usable_base():
+    """基准取首个非零值仍为 0（全零/None）时不出图，不抛 ZeroDivisionError。"""
+    assert _hr._nav_chart([
+        {"snap_date": "2026-01-05", "total_value": None},
+        {"snap_date": "2026-01-06", "total_value": 0.0},
+        {"snap_date": "2026-01-07", "total_value": 0.0},
+    ]) is None

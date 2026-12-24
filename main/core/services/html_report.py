@@ -127,12 +127,18 @@ def _chart(cid: str, height: int = 320) -> str:
 # 图表 option（与前端同口径，静态序列化为 JSON 交给内联 ECharts 渲染）
 # ---------------------------------------------------------------------------
 def _nav_chart(snapshots: List[dict]) -> Optional[Tuple[str, dict]]:
+    # 只按「有没有该键」过滤：total_value==0 的日子也是真实交易日（清仓/记账
+    # 归零），用真值判断会把它从净值曲线上抹掉，回撤看起来比实际小。
     pts = [(s.get("snap_date"), s.get("total_value"), s.get("benchmark_value"))
-           for s in snapshots if s.get("snap_date") and s.get("total_value")]
+           for s in snapshots
+           if s.get("snap_date") and s.get("total_value") is not None]
     if len(pts) < 2:
         return None
     dates = [p[0] for p in pts]
-    base = float(pts[0][1])
+    # 归一基准取首个非零总资产（即老口径的首点）；基准为 0 无法归一 → 不出图。
+    base = next((float(p[1]) for p in pts if float(p[1])), 0.0)
+    if base == 0:
+        return None
     nav = [round(float(p[1]) / base, 4) for p in pts]
     # 回撤（%，负值）
     peak = base
