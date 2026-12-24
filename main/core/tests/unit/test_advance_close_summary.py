@@ -8,12 +8,13 @@
 3. 会话列表 ``advance_close_today`` 只读聚合（是否启用 / 今日是否执行 / 各项计数），
    供详情页状态条使用。
 """
-from datetime import date, datetime
+from datetime import datetime, time
 from decimal import Decimal
 from types import SimpleNamespace
 
 from core.engine.event import BarEvent
 from core.engine.live.daily_closer import DailyCloser
+from core.engine.live.timing import today_shanghai
 from core.engine.live_engine import LiveEngine
 from core.models import (
     Base, LiveDecisionEvent, LiveOrder,
@@ -21,9 +22,11 @@ from core.models import (
 from core.tests.unit.test_live_engine import _db_factory
 from tq_iquant_shared.constants import SignalType, TradeType
 
-_TODAY = date(2026, 12, 24)
-_DAILY_TIME = datetime(2026, 12, 24, 15, 0)
-_NOW = datetime(2026, 12, 24, 15, 6)
+# 台账的「当日」口径由生产代码用 today_shanghai() 取（_advance_close_today 等），
+# 硬编码日期跨日必失败 → 用例跟随同一口径。
+_TODAY = today_shanghai()
+_DAILY_TIME = datetime.combine(_TODAY, time(15, 0))
+_NOW = datetime.combine(_TODAY, time(15, 6))
 
 
 class _Cal:
