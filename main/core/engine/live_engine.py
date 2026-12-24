@@ -669,6 +669,9 @@ def _unconfirmed_recoverability(message: str) -> tuple:
 # 重排次数落库标记（写 live_orders.error_message，与 deferred_extended: 同惯例，
 # 不新增模型列/迁移）。格式：deferred_retry:n=<次数>; <原因>
 _RETRY_MARKER = "deferred_retry:n="
+# P1-1（2026-12-24）：提前信号残量次日续做的原因前缀（写续做后 deferred 行的
+# error_message，随 `_RETRY_MARKER` 之后；也是「已续做过一次」的重启可读标记）。
+_ADVANCE_RESIDUAL_MARKER = "advance_residual_requeue:"
 # 拒单归因（P1-3）：用户口径是「只有参数错误/资金不足/通道不支持这类真错误才终态」，
 # 故默认**可重排**，命中下列真错误关键词才终态。
 _REJECT_TERMINAL_HINTS = (
@@ -1459,6 +1462,13 @@ class LiveEngine:
         #   防重复触发；(“order”, order_id)：同一收敛单只进一次判定（同一单的收敛
         # 事件可能同时出现在主循环消失路径与 deals 池 53/54 终态路径的输入里）。
         self._requote_fired: set = set()
+        # P1-1（2026-12-24）：14:50 提前轮次提交的委托行 id（只登记，不参与任何
+        # 判定；用于把「提前轮委托」与分钟级/常规日线委托区分开——残量续做只针对
+        # 前者）。进程内集合：引擎在 14:52 与 15:05 之间重启会丢标记，最坏退化为
+        # 「不续做」（与关闭开关时一致），不会误续做别的单。
+        self._advance_close_order_ids: Set[int] = set()
+        # 已续做过一次的原委托行 id（保证每单最多续做一次；进程内去重）。
+        self._advance_residual_done: Set[int] = set()
         # 2026-11-26：TDX「已点击发送但委托表未出现」判 rejected 后的补报记账。
         # key 同 _requote_attempts；_unclaimed_retried 按 order id 保证单行只补一次。
         self._unclaimed_retries: Dict[tuple, int] = {}
@@ -5957,6 +5967,11 @@ class LiveEngine:
             if finalized:
                 self._requote_after_timeout_cancel(db, finalized)
                 db.commit()
+                # P1-1（默认关）：提前轮委托残量次日续做——放在 requote 之后，
+                # 已追价重下的同单由 `_requote_fired` 排除，绝不重复下单。
+                if self._maybe_requeue_advance_residuals(
+                        finalized, source="timeout_cancel", db=db):
+                    db.commit()
             # 2026-11-26：TDX「已点击发送但委托表始终无单」判 rejected 后补报一次
             # （order 35 事故：该路径不经过撤单收敛，之前完全没有重报）。
             if self._retry_unclaimed_rejections(db) > 0:
@@ -10830,6 +10845,13 @@ class LiveEngine:
         """
         with self._book_lock:
             self._closer.maybe_close_sweep(now)
+            # P1-1（默认关）：15:05 清扫把提前轮委托撤成 canceled 后，残量续做到
+            # 次一交易日 09:15 集合竞价（开关关闭时零行为变化）。
+            try:
+                self._maybe_requeue_advance_residuals(None, source="close_sweep")
+            except Exception:  # noqa: BLE001 — 观测增强不得影响收盘收口
+                logger.exception("advance residual requeue failed (session %s)",
+                                 self.session_id)
 
     # ---------------- C4 每日对账日报 ----------------
     def _build_reconciliation_report(self, db: Session) -> dict:
@@ -13336,6 +13358,13 @@ class LiveEngine:
             if getattr(bar, "advance_close", False):
                 orders = self._strip_advance_close_risk_sells(
                     portfolio, bar, orders)
+                # P1-1：只给「提前轮新产生的委托」打标记（放行单在下面并入，
+                # 不属于本轮新信号，不登记）——残量次日续做只针对这些单。
+                for _o in orders or []:
+                    try:
+                        _o._advance_close = True
+                    except Exception:  # noqa: BLE001 — 标记失败不影响提交
+                        pass
             if released:
                 orders = list(released) + list(orders or [])
             if getattr(bar, "external_signal", False):
@@ -16827,6 +16856,13 @@ class LiveEngine:
                     return None
             live_order._submit_at = now_shanghai()
             self._pending_orders[live_order.id] = live_order
+            # P1-1：登记提前轮委托行（只登记，不改变任何提交行为；供收盘残量续做
+            # 判定「这单是不是提前轮的」）。
+            if getattr(order, "_advance_close", False):
+                try:
+                    self._advance_close_order_ids.add(int(live_order.id))
+                except (TypeError, ValueError):
+                    pass
             # B5：订单状态推送（submitted——真实成交回报由 _poll_deals 回填后推 filled）
             self._emit("order", {
                 "portfolio_id": portfolio.portfolio_id,
@@ -17870,6 +17906,189 @@ class LiveEngine:
             "message": event_message or "可重排拒单：%s（回 deferred 重试，不是终态）" % reason,
         })
         return True
+
+    # ---------------- P1-1 提前信号残量次日续做（默认关闭） ----------------
+    def _advance_residual_requeue_enabled(self) -> bool:
+        """残量续做开关（config.yaml → ``live.advance_close_residual_requeue``）。
+
+        默认 False：关闭时 `_maybe_requeue_advance_residuals` 首行即返回，
+        成交时点/撤单语义/资金占用与改前逐字段一致（与回测对齐的默认口径）。
+        配置读取失败按关闭处理（绝不让配置异常改变交易行为）。
+        """
+        try:
+            live = (load_config() or {}).get("live") or {}
+            return bool(live.get("advance_close_residual_requeue", False))
+        except Exception:  # noqa: BLE001 — 配置异常按关闭处理（保持旧行为）
+            return False
+
+    def _maybe_requeue_advance_residuals(
+        self, rows: Optional[List[LiveOrder]], *, source: str,
+        db: Optional[Session] = None,
+    ) -> int:
+        """P1-1：把提前轮委托的残量续做到次日 09:15 集合竞价（最多一次）。
+
+        调用点（都是提前轮委托当日被撤成 canceled 之后）：
+        - 3 分钟超时撤单收敛（``_sweep_timeout_orders``，rows=本轮收敛单）；
+        - 15:05 收盘清扫（``_maybe_close_sweep``，rows 为 None → 按登记表自查）。
+
+        语义与边界：
+        - **默认关闭**：开关未开时首行返回 0，不建行、不改状态、不发事件；
+        - 只认 ``_advance_close_order_ids`` 登记过的委托（提前轮次提交的单），
+          分钟级/常规日线委托的撤单语义不变；
+        - 只续做**剩余量**（``quantity − filled_quantity``，已成交部分绝不重报）；
+        - 走 ``_requeue_rejected_order`` 同一路径：新建/复用 deferred 行、
+          ``signal_bar_date`` 对齐信号日，次日 09:15 集合竞价由既有盘前放行链报出
+          （日线级 deferred 的既有口径，不新增旁路）；
+        - 每单最多一次：原 canceled 行在 error_message 落 ``advance_residual_requeue``
+          标记（重启可读）+ 进程内 ``_advance_residual_done`` 去重；
+        - 已 requote 追价重下的单不续做（同一残量不得下两次单）。
+        返回续做的单数。
+        """
+        if not rows and not self._advance_close_order_ids:
+            return 0
+        if not self._advance_residual_requeue_enabled():
+            return 0
+        own_db = db is None
+        if own_db:
+            db = self._db_session_factory()
+            if db is None:
+                return 0
+        done = 0
+        try:
+            candidates: List[LiveOrder] = []
+            if rows:
+                candidates = [lo for lo in rows if lo is not None
+                              and int(getattr(lo, "id", 0) or 0)
+                              in self._advance_close_order_ids]
+            else:
+                ids = sorted(self._advance_close_order_ids)
+                if not ids:
+                    return 0
+                candidates = (
+                    db.query(LiveOrder)
+                    .filter(LiveOrder.id.in_(ids))
+                    .all()
+                )
+            for lo in candidates:
+                if int(lo.id) in self._advance_residual_done:
+                    continue
+                raw_msg = str(lo.error_message or "")
+                if _ADVANCE_RESIDUAL_MARKER in raw_msg:
+                    continue  # 已续做过（重启后由标记兜底）
+                # 已 requote 追价重下的同一残量不再续做（否则同一量下两次单）
+                if ("order", lo.id) in self._requote_fired:
+                    continue
+                if lo.status != "canceled":
+                    # 只在「已撤成终态」时续做：在途/部分/已成交/已 deferred 的单
+                    # 由既有路径处置，绝不与它们抢同一笔量。
+                    continue
+                remaining = int(lo.quantity or 0) - int(lo.filled_quantity or 0)
+                if remaining <= 0:
+                    continue
+                portfolio = next(
+                    (p for p in self.portfolios
+                     if p.portfolio_id == lo.portfolio_strategy_id), None)
+                if portfolio is None:
+                    logger.warning(
+                        "[advance-residual] 找不到组合 %s（order %s），跳过续做 "
+                        "(session %s)", lo.portfolio_strategy_id, lo.id,
+                        self.session_id)
+                    continue
+                ctx = portfolio.find_strategy(lo.strategy_id)
+                if ctx is None:
+                    logger.warning(
+                        "[advance-residual] 找不到策略 %s（order %s），跳过续做 "
+                        "(session %s)", lo.strategy_id, lo.id, self.session_id)
+                    continue
+                if lo.trade_type is None or lo.signal_type is None:
+                    logger.warning(
+                        "[advance-residual] order %s 缺 trade_type/signal_type，"
+                        "跳过续做 (session %s)", lo.id, self.session_id)
+                    continue
+                try:
+                    order = OrderEvent(
+                        strategy_id=lo.strategy_id,
+                        portfolio_id=lo.portfolio_strategy_id,
+                        stock_code=lo.stock_code,
+                        trade_type=TradeType((lo.trade_type or "").upper()),
+                        signal_type=SignalType(lo.signal_type),
+                        quantity=remaining,
+                        price=lo.price,
+                        bar_time=lo.bar_time,
+                        signal_name=lo.signal_name or "",
+                        # 与 recover 同口径：bar_time 即信号日（defer 定义）
+                        signal_bar_date=(
+                            lo.bar_time.date() if lo.bar_time else None),
+                    )
+                except Exception:  # noqa: BLE001 — 单笔重建失败不阻断其余
+                    logger.exception(
+                        "[advance-residual] 重建订单事件失败 id=%s (session %s)",
+                        lo.id, self.session_id)
+                    continue
+                # 残量行独立落库（原 canceled 行保留成交足迹：live_trades 仍指向它，
+                # 绝不复用/删除该行），随即走 _requeue_rejected_order 同一路径。
+                try:
+                    residual_row = self._persist_order_submitted(
+                        db, order, status="deferred")
+                except Exception:  # noqa: BLE001
+                    db.rollback()
+                    logger.exception(
+                        "[advance-residual] 写残量 deferred 行失败 id=%s "
+                        "(session %s)", lo.id, self.session_id)
+                    continue
+                ok = self._requeue_rejected_order(
+                    db, portfolio, order, residual_row,
+                    "%s 提前轮委托当日未成交残量 %d 股"
+                    % (_ADVANCE_RESIDUAL_MARKER, remaining),
+                    gate="advance_close_residual",
+                    event_message=(
+                        "提前信号残量续做：%s %s 当日未成交 %d/%d 股，回 deferred "
+                        "次一交易日 09:15 集合竞价补报（最多一次）"
+                        % (order.stock_code, order.trade_type.value,
+                           remaining, int(lo.quantity or 0))),
+                )
+                if not ok:
+                    # 重排次数超限：残量行落回 canceled，保留可观足迹
+                    residual_row.status = "canceled"
+                    residual_row.error_message = (
+                        "advance_residual_requeue_skipped: 重排次数已用尽，"
+                        "残量 %d 股不再续做" % remaining)[:500]
+                    db.commit()
+                    continue
+                self._advance_residual_done.add(int(lo.id))
+                lo.error_message = (
+                    _ADVANCE_RESIDUAL_MARKER
+                    + " 次日 09:15 集合竞价补报残量 %d 股（原单 %d 股，已成交 %d 股）；"
+                    "原撤单原因：%s"
+                    % (remaining, int(lo.quantity or 0),
+                       int(lo.filled_quantity or 0), raw_msg)
+                )[:500]
+                db.commit()
+                done += 1
+                logger.warning(
+                    "[advance-residual] order %s %s %s 残量 %d 股 → 次日集合竞价"
+                    "续做（source=%s, session %s）",
+                    lo.id, order.trade_type.value, order.stock_code, remaining,
+                    source, self.session_id)
+                self._emit_risk_safe({
+                    "session_id": self.session_id,
+                    "engine": self._engine_key,
+                    "portfolio_id": portfolio.portfolio_id,
+                    "strategy_id": order.strategy_id,
+                    "stock_code": order.stock_code,
+                    "trade_type": order.trade_type.value,
+                    "gate": "advance_close_residual",
+                    "action": "requeue",
+                    "rule": "advance_close_residual_requeue",
+                    "message": (
+                        "提前信号残量续做：%s %s 残量 %d 股次一交易日 09:15 "
+                        "集合竞价补报（最多一次）"
+                        % (order.stock_code, order.trade_type.value, remaining)),
+                }, persist=True)
+            return done
+        finally:
+            if own_db and db is not None:
+                db.close()
 
     def _settle_unsubmitted_released(
         self, db: Session, portfolio: Portfolio, orders: List[OrderEvent]

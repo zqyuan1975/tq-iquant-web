@@ -4678,10 +4678,18 @@ def test_advance_close_missing_1450_bar_fails_closed():
     assert engine._last_advance_close_date is None
     assert q.empty()  # 仅 INFO 重试提示，不告警
 
-    engine._maybe_advance_daily_close(now=datetime(2026, 8, 10, 14, 59))
+    # 14:56 仍在提交窗口内：仍然只重试、不伪造价格、不告警
+    engine._maybe_advance_daily_close(now=datetime(2026, 8, 10, 14, 56))
+    assert engine._last_advance_close_date is None
+    assert q.empty()
+
+    # P1-2（2026-12-24）：≥14:57 硬截止——不再取价/报单，整轮转 15:05 按完整
+    # 日线补跑，并落一条 advance_close_skipped（rule=submit_deadline）。
+    engine._maybe_advance_daily_close(now=datetime(2026, 8, 10, 14, 58))
     ev = q.get_nowait()
     assert ev["type"] == "risk"
-    assert ev["rule"] == "advance_close_unavailable"
+    assert ev["rule"] == "advance_close_submit_deadline"
+    assert engine._last_advance_close_date is None
     db = factory()
     assert db.query(LiveOrder).count() == 0  # 不伪造价格、不下单
     db.close()
@@ -11814,7 +11822,23 @@ def test_process_external_signal_daily_dedup_disabled_allows_repeat(monkeypatch)
     )
     engine._signal_source = _StubSignalSource()
     calls = []
-    monkeypatch.setattr(engine, "_handle_bar", lambda *a, **k: calls.append(a))
+
+    def _drive_with_order(port, bar):
+        # P0-1（2026-12-24）起「注入」以是否真的产生委托为判据：本用例测的是
+        # 「同日同方向去重」口径，故桩必须真的落一笔同 bar 委托，否则槽会因
+        # 「零委托」回 pending 并进入有限重试（与去重无关）。
+        calls.append((port, bar))
+        db = factory()
+        db.add(LiveOrder(
+            live_session_id=1, portfolio_strategy_id=1, strategy_id=1,
+            stock_code="600000.SH", trade_type="buy", order_type="limit",
+            price=Decimal("9.30"), quantity=100, filled_quantity=0,
+            status="submitted", signal_type="OPEN", signal_name="open_sig",
+            bar_time=bar.bar_time))
+        db.commit()
+        db.close()
+
+    monkeypatch.setattr(engine, "_handle_bar", _drive_with_order)
 
     engine._process_external_signal(dict(_EXT_SIG))
     second = dict(_EXT_SIG)
@@ -11834,7 +11858,20 @@ def test_process_external_signal_daily_dedup_disabled_allows_repeat(monkeypatch)
     )
     engine2._signal_source = _StubSignalSource()
     calls2 = []
-    monkeypatch.setattr(engine2, "_handle_bar", lambda *a, **k: calls2.append(a))
+
+    def _drive_with_order2(port, bar):
+        calls2.append((port, bar))
+        db = factory2()
+        db.add(LiveOrder(
+            live_session_id=1, portfolio_strategy_id=1, strategy_id=1,
+            stock_code="600000.SH", trade_type="buy", order_type="limit",
+            price=Decimal("9.30"), quantity=100, filled_quantity=0,
+            status="submitted", signal_type="OPEN", signal_name="open_sig",
+            bar_time=bar.bar_time))
+        db.commit()
+        db.close()
+
+    monkeypatch.setattr(engine2, "_handle_bar", _drive_with_order2)
     engine2._process_external_signal(dict(_EXT_SIG))
     second2 = dict(_EXT_SIG)
     second2["time"] = datetime(2026, 10, 30, 9, 51)
@@ -11861,7 +11898,16 @@ def test_process_external_signal_out_of_scope_blocks_and_logs(caplog):
 
 
 def test_process_external_signal_sell_allowed_outside_pool_when_holding():
-    """池外老持仓必须能卖：卖出侧不受股票池过滤（防时点池移出后锁死）。"""
+    """池外老持仓：引擎层不拒绝卖出方向（不按池过滤挡信号）。
+
+    P0-1（2026-12-24）口径变更：台账「injected」改为「以是否真的产生委托为判据」。
+    本场景实测**零委托**——组合层 `StrategyContext._get_signals` 仍按 `stock_pool`
+    过滤公式信号（策略上下文只对风控信号豁免池过滤），600000 已移出池 → 卖出
+    公式信号不产生 SignalEvent → 无委托。因此台账如实落 pending + 原因，不再
+    伪装成 injected。
+    ⚠ 这是「池外持仓能否按公式卖出」的归属口径问题（触碰信号归属语义），需人工
+    决定是否放开，本轮不改既有行为。
+    """
     factory, _ = _db_factory()
     port, ctx = _portfolio_external()
     ctx.stock_pool = {"000001.SZ"}  # 600000 已不在池内
@@ -11880,8 +11926,12 @@ def test_process_external_signal_sell_allowed_outside_pool_when_holding():
 
     db = factory()
     slot = db.query(LiveExternalSignalSlot).one()
+    assert db.query(LiveOrder).count() == 0
     db.close()
-    assert slot.direction == "sell" and slot.status == "injected"
+    # 方向解析正确（卖出侧不被池过滤挡在引擎层），但组合层公式信号被池过滤
+    assert slot.direction == "sell"
+    assert slot.status == "pending"
+    assert "未产生委托" in (slot.status_reason or "")
 
 
 def test_process_external_signal_max_positions_full_blocks(monkeypatch):

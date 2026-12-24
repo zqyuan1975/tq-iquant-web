@@ -37,6 +37,13 @@ def order_status_note(o) -> Optional[dict]:
     raw = str(getattr(o, "error_message", "") or "")
     if status not in ("deferred", "blocked_window"):
         return None
+    if "advance_residual_requeue:" in raw:
+        # P1-1：提前信号残量次日续做（开关开启且当日提前轮委托未成交时产生）。
+        # 这是「处置结果说明」而非错误，与保护窗/等首根 bar 同口径给灰角标。
+        bar = getattr(o, "bar_time", None)
+        return {"code": "advance_residual_next_auction",
+                "text": "提前信号残量续做：次日 09:15 集合竞价补报（仅一次）",
+                "date": bar.date().isoformat() if bar is not None else None}
     _, since = strip_status_markers(raw)
     bar = getattr(o, "bar_time", None)
     if "保护窗" in raw or status == "blocked_window":

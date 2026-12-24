@@ -444,6 +444,14 @@ def _defaults() -> dict:
             # （14:50 提前收盘价，仅 1d）只由会话级 advance_close_enabled 显式开启，
             # 不能作为全局默认；此处填该值会被回退为 period_close。
             "period_signal_mode": "period_close",
+            # P1-1（2026-12-24）：提前信号残量次日续做（默认关闭）。
+            # 关闭（默认）＝与回测对齐的现有语义：14:50 提前轮委托当日尾盘未成交
+            # 部分被 3 分钟超时撤单 / 15:05 收盘清扫撤成 canceled 后**当日作废**，
+            # 不跨日补报；开启后只对提前轮提交的委托，把剩余量按
+            # `_requeue_rejected_order` 同一路径回 deferred（行留足迹），次日
+            # 09:15 集合竞价放行一次（最多一次，不会无限续做）。仅影响提前轮委托，
+            # 分钟级/常规日线委托的撤单语义不变。
+            "advance_close_residual_requeue": False,
             # 决策事件过期归档：open 事件超过该天数由后台每小时扫描自动归档
             # （ack_status=archived，移出「未处理」计数，记录仍可查询回看）。
             # 高危门类（cash_diff/equity_deviation/engine_owner_mismatch/

@@ -3724,7 +3724,7 @@ onUnmounted(() => {
                 <span
                   v-if="o.status_note"
                   class="badge"
-                  :class="o.status_note.code === 'deferred_protected_window' ? 'badge-blue' : 'badge-gray'"
+                  :class="['deferred_protected_window', 'advance_residual_next_auction'].includes(o.status_note.code) ? 'badge-blue' : 'badge-gray'"
                   data-test="deferred-status-note"
                 >{{ o.status_note.text }}</span>
                 <span v-if="o.error_message" :style="{ color: 'var(--red)', marginLeft: o.status_note ? '6px' : '0' }">{{ o.error_message }}</span>
@@ -3832,9 +3832,12 @@ onUnmounted(() => {
               <span
                 v-if="o.status_note"
                 class="badge"
-                :class="o.status_note.code === 'deferred_protected_window' ? 'badge-blue' : 'badge-gray'"
+                :class="['deferred_protected_window', 'advance_residual_next_auction'].includes(o.status_note.code) ? 'badge-blue' : 'badge-gray'"
                 :title="o.status_note.code === 'deferred_protected_window'
-                  ? 'TQ 收盘保护窗（14:55–15:10）内暂缓，15:10 后自动恢复' : '等待中，不是报单失败'"
+                  ? 'TQ 收盘保护窗（14:55–15:10）内暂缓，15:10 后自动恢复'
+                  : (o.status_note.code === 'advance_residual_next_auction'
+                    ? '14:50 提前轮委托当日未成交的残量，已按开关续做到次一交易日 09:15 集合竞价（仅一次）'
+                    : '等待中，不是报单失败')"
               >{{ o.status_note.text }}</span>
               <span v-else style="color:var(--ink-faint)">—</span>
             </td>
