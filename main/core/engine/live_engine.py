@@ -129,6 +129,10 @@ from .live.external_signal_records import (
     touch_slot,
     trigger_status,
 )
+# XB-2：外部信号显式绑定（来源=外部文件的公式 → 绑定策略）
+from .live.external_binding import (
+    SOURCE_EXTERNAL_FILE as EXTERNAL_SOURCE, bindings_text,
+)
 from ..models.live_external_signal import (
     SLOT_INJECTED,
     STATUS_ALERT_ONLY,
@@ -142,6 +146,7 @@ from ..models.live_external_signal import (
     STATUS_PERIOD_IGNORED,
     STATUS_RECONFIRMED,
     STATUS_SUPERSEDED,
+    STATUS_UNBOUND,
     STATUS_UNVERIFIED,
 )
 from .live.context import EngineContext
@@ -1487,6 +1492,12 @@ class LiveEngine:
         self._ext_dropped_noted: Set[tuple] = set()
         # P1-5：公式名不匹配告警节流（(公式名, 日期)，每公式每交易日一条）。
         self._ext_formula_mismatch_noted: Set[tuple] = set()
+        # XB-2：未绑定公式告警节流（(公式名, 日期)）——只在该会话存在外部信号
+        # 绑定时生效（无绑定 → 判定为空，行为与改动前一致）。
+        self._ext_unbound_noted: Set[tuple] = set()
+        # XB-2：绑定模式下忽略卖出语义信号（REDUCE/CLOSE）的告警节流
+        # （(策略 id, signal_type)，进程内一次）。
+        self._ext_binding_sell_noted: Set[tuple] = set()
         # 2026-11-26：TDX「已点击发送但委托表未出现」判 rejected 后的补报记账。
         # key 同 _requote_attempts；_unclaimed_retried 按 order id 保证单行只补一次。
         self._unclaimed_retries: Dict[tuple, int] = {}
@@ -5180,6 +5191,8 @@ class LiveEngine:
         # not_read）留台账 + 计数，面板「今日丢弃 N 条」据此展示；只写观测，任何
         # 失败都不得影响交易链路。
         self._flush_dropped_external_signals()
+        # XB-2：未绑定公式告警（仅配置了外部信号绑定的会话生效）
+        self._flush_unmatched_external_signals()
 
     def _flush_dropped_external_signals(self) -> None:
         """P1-5：把源本轮丢弃的预警行写台账（stale / not_read）并节流告警。
@@ -5226,6 +5239,86 @@ class LiveEngine:
             "rule": "external_signal_dropped_rows",
             "message": message,
         })
+
+    # ------------------------------------------------------------------
+    # XB-2：外部信号显式绑定（来源=外部文件的公式 × 专用子策略）
+    # ------------------------------------------------------------------
+    def external_bindings(self) -> List[dict]:
+        """本会话的外部信号绑定清单（只读；无绑定返回 []）。
+
+        绑定 = 策略的公式标了「来源=外部文件」（formula.engine=external，装配时
+        写入 ctx.signal_source）。未配置绑定时返回空，所有判定退化为改动前行为。
+        """
+        out: List[dict] = []
+        for port in self.portfolios:
+            for ctx in port.strategies:
+                if getattr(ctx, "signal_source", "") != EXTERNAL_SOURCE:
+                    continue
+                if not ctx.formula_name:
+                    continue
+                out.append({
+                    "strategy_id": ctx.strategy_id,
+                    "portfolio_id": port.portfolio_id,
+                    "formula_name": ctx.formula_name,
+                    "direction": "buy",
+                    "period": ctx.period,
+                })
+        return out
+
+    def _binding_targets(self, formula_name: str) -> List[tuple]:
+        """按公式名取绑定目标（绑定模式下只认 external 策略）。"""
+        return [
+            (port, ctx)
+            for port in self.portfolios
+            for ctx in port.strategies
+            if getattr(ctx, "signal_source", "") == EXTERNAL_SOURCE
+            and ctx.formula_name and ctx.formula_name == formula_name
+        ]
+
+    def _note_unbound_formula(self, formula_name: str, symbol: str) -> bool:
+        """未绑定公式告警（每公式每交易日一次 + risk 事件）；返回是否新发。"""
+        key = (formula_name, now_shanghai().date())
+        if key in self._ext_unbound_noted:
+            return False
+        self._ext_unbound_noted.add(key)
+        bindings = self.external_bindings()
+        message = (
+            "外部信号丢弃：公式名「%s」未绑定任何外部文件绑定（代码 %s）。"
+            "本会话可用绑定：%s。请核对预警公式名与绑定公式名是否一致"
+            "（同一公式名挂在两个策略下需用别名区分）；未绑定的行不产生委托。"
+            % (formula_name or "—", symbol or "—", bindings_text(bindings)))
+        logger.warning("[external-signal] %s (session %s)",
+                       message, self.session_id)
+        self._emit("risk", {
+            "session_id": self.session_id,
+            "engine": self._engine_key,
+            "gate": "external_signal_unbound_formula",
+            "action": "drop",
+            "rule": "external_signal_unbound_formula",
+            "code": symbol,
+            "message": message,
+        })
+        return True
+
+    def _flush_unmatched_external_signals(self) -> None:
+        """XB-2：文件源本轮「公式名未命中任何配置公式」的行 → 未绑定公式告警。
+
+        只在会话有外部信号绑定时生效（无绑定 = 判定为空，行为与改动前一致）；
+        只写 WARNING/risk 事件，不写委托、不改信号消费判定。
+        """
+        if not self.external_bindings():
+            return
+        try:
+            rows = list(getattr(self._signal_source, "last_unmatched", None) or [])
+        except Exception:  # noqa: BLE001 — 观测失败不影响交易
+            return
+        for row in rows:
+            try:
+                self._note_unbound_formula(
+                    str(row.get("formula_name") or ""),
+                    normalize_external_symbol(row.get("code")))
+            except Exception:  # noqa: BLE001 — 单行告警失败不阻断其余行
+                logger.debug("external unbound formula note failed", exc_info=True)
 
     def _process_external_signal(self, sig: dict, source: str = "file"):
         """单条外部信号注入入口：与主循环 _handle_bar 互斥（RLock，可重入）。
@@ -5307,12 +5400,30 @@ class LiveEngine:
                 sig.get("code"), self.session_id)
             return _row(
                 STATUS_INVALID, reason="代码无效：%r" % (sig.get("code"),))
-        targets = [
-            (port, ctx)
-            for port in self.portfolios
-            for ctx in port.strategies
-            if ctx.formula_name and ctx.formula_name == formula_name
-        ]
+        # XB-2：绑定模式 = 本会话存在「来源=外部文件」的绑定。绑定模式下只认
+        # 绑定策略（同一公式名挂在两个策略下已在校验层拒绝），未命中按
+        # 「未绑定公式」告警；无绑定的会话沿用原口径（行为逐字不变）。
+        bindings = self.external_bindings()
+        binding_mode = bool(bindings)
+        targets = (
+            self._binding_targets(formula_name) if binding_mode
+            else [
+                (port, ctx)
+                for port in self.portfolios
+                for ctx in port.strategies
+                if ctx.formula_name and ctx.formula_name == formula_name
+            ]
+        )
+        if not targets and binding_mode:
+            self._note_unbound_formula(formula_name, symbol)
+            logger.info(
+                "external signal dropped (unbound formula): %s %s formula=%s "
+                "(session %s)", symbol, sig.get("time"), formula_name,
+                self.session_id)
+            return _row(
+                STATUS_UNBOUND,
+                reason="公式名「%s」未绑定任何外部文件绑定（可用绑定：%s）"
+                       % (formula_name, bindings_text(bindings)))
         if not targets:
             # P1-5（2026-12-24）：公式名不匹配此前只有 INFO 日志、零痕迹；现聚合
             # 成每公式每交易日一条 WARNING + risk 事件（说明可用公式名集合），
@@ -5378,6 +5489,18 @@ class LiveEngine:
                     sell_cfgs.append(cfg)
                 else:
                     self._warn_unparseable_action(symbol, sig_type, formula_name)
+            if (binding_mode
+                    and getattr(ctx, "signal_source", "") == EXTERNAL_SOURCE):
+                # 绑定 v1 只有买入语义：公式若配了 REDUCE/CLOSE，一律不注入，
+                # 卖出一律走子策略既有风控（止损/止盈/移动止损/退出模式）。
+                if sell_cfgs and (ctx.strategy_id, "sell") not in \
+                        self._ext_binding_sell_noted:
+                    self._ext_binding_sell_noted.add((ctx.strategy_id, "sell"))
+                    logger.warning(
+                        "[external-signal] 策略 %s 的外部信号绑定只允许买入语义，"
+                        "已忽略 REDUCE/CLOSE 配置（卖出一律走子策略风控）"
+                        "（session %s）", ctx.strategy_id, self.session_id)
+                sell_cfgs = []
             held_pos = ctx.positions.get(symbol)
             holding = held_pos is not None and held_pos.quantity > 0
             in_pool = ctx.stock_pool is None or symbol in ctx.stock_pool
@@ -5860,10 +5983,15 @@ class LiveEngine:
         if not symbol or price <= 0:
             return []
         out: list = []
+        # XB-2：绑定模式下预演与真实注入同口径（只认 external 绑定策略）
+        _binding_mode = bool(self.external_bindings())
         with self._handle_bar_lock:
             for port in self.portfolios:
                 for ctx in port.strategies:
                     if ctx.formula_name != formula:
+                        continue
+                    if _binding_mode and getattr(
+                            ctx, "signal_source", "") != EXTERNAL_SOURCE:
                         continue
                     pos = ctx.positions.get(symbol)
                     holding = pos is not None and pos.quantity > 0
@@ -5959,6 +6087,13 @@ class LiveEngine:
             if not targets:
                 continue  # 非日线级（30m/60m 等）：不在本复核范围
             ctx = targets[0]
+            if getattr(ctx, "signal_source", "") == EXTERNAL_SOURCE:
+                # XB-2：来源=外部文件的公式不参与 TQ 重算（无公式可算），
+                # 复核结论显式标「未裁定」，不静默按已消失处理。
+                mark_slot_verified(
+                    self._db_session_factory, row["id"], STATUS_UNVERIFIED,
+                    "来源=外部文件的公式不参与收盘重算（未参与计算），未裁定")
+                continue
             if tq_formula is None or extract is None:
                 mark_slot_verified(
                     self._db_session_factory, row["id"], STATUS_UNVERIFIED,

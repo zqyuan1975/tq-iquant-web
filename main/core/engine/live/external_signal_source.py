@@ -191,6 +191,8 @@ PREVIEW_BLANK = "blank"
 PREVIEW_HEADER = "header"
 PREVIEW_PARSE_ERROR = "parse_error"
 PREVIEW_FORMULA_MISMATCH = "formula_mismatch"
+# XB-2：公式名没有命中任何「来源=外部文件」的绑定（区别于「未匹配已配置公式」）
+PREVIEW_UNBOUND_FORMULA = "unbound_formula"
 PREVIEW_STALE = "stale"
 PREVIEW_DUPLICATE = "duplicate"
 PREVIEW_NOT_TODAY = "not_today"
@@ -214,14 +216,26 @@ def preview_signal_text(
     now: Optional[datetime] = None,
     lookback_seconds: int = 300,
     known_keys: Optional[Set[Tuple[str, str, datetime, str]]] = None,
+    bindings: Optional[List[Dict]] = None,
 ) -> List[Dict]:
     """只读解析一段预警文本（不读盘、不写库、无副作用），逐行返回处置结论。
 
     ``known_keys`` 为已入库唯一键 ``(code, formula_name, signal_time, direction)``
     集合（direction 未知时用空串），用于提示「已导入过」。``now`` 为空时不做
     新鲜度/当日判定（纯格式预览）。
+
+    ``bindings``（XB-2）为会话的外部信号绑定清单；非空时以「是否命中绑定」
+    判定：未命中的行给 ``unbound_formula``（区别于旧口径的「未匹配已配置公式」），
+    原因里带可用绑定清单。为空时完全沿用旧口径（公式名集合匹配）。
     """
-    names = set(formula_names or ())
+    binding_list = list(bindings or [])
+    if binding_list:
+        names = {
+            str(b.get("formula_name") or "") for b in binding_list
+            if b.get("formula_name")
+        }
+    else:
+        names = set(formula_names or ())
     rows: List[Dict] = []
     for idx, raw in enumerate(text.splitlines(), 1):
         line = raw.strip().lstrip("﻿").strip()
@@ -247,12 +261,27 @@ def preview_signal_text(
             price=sig["price"], formula_name=sig["formula_name"],
         )
         if sig["formula_name"] not in names:
-            row.update(
-                status=PREVIEW_FORMULA_MISMATCH,
-                reason="公式名「%s」不在本会话任何策略的公式中（会话公式：%s）"
-                       % (sig["formula_name"],
-                          "、".join(sorted(names)) if names else "无"),
-            )
+            if binding_list:
+                row.update(
+                    status=PREVIEW_UNBOUND_FORMULA,
+                    reason="未绑定公式：公式名「%s」未命中任何外部文件绑定"
+                           "（可用绑定：%s）"
+                           % (sig["formula_name"],
+                              "、".join(
+                                  "%s[%s/%s]" % (
+                                      b.get("formula_name"),
+                                      "买" if b.get("direction") == "buy"
+                                      else (b.get("direction") or "—"),
+                                      b.get("period") or "—")
+                                  for b in binding_list) or "无"),
+                )
+            else:
+                row.update(
+                    status=PREVIEW_FORMULA_MISMATCH,
+                    reason="公式名「%s」不在本会话任何策略的公式中（会话公式：%s）"
+                           % (sig["formula_name"],
+                              "、".join(sorted(names)) if names else "无"),
+                )
         elif now is not None and sig["time"].date() != now.date():
             row.update(
                 status=PREVIEW_NOT_TODAY,
@@ -321,6 +350,10 @@ class ExternalSignalFileSource:
         # drop_reason 取 DROP_STALE（lookback 新鲜度窗口挡掉）/ DROP_NOT_READ
         # （行不可解析）。只记录、不影响返回的信号集合。
         self.last_dropped: List[Dict] = []
+        # XB-2：本轮「公式名未命中任一配置公式」的行（未绑定公式告警用）。
+        # 只记录、不返回（返回集合与改前一致）；引擎据此按「未绑定公式」告警。
+        self.last_unmatched: List[Dict] = []
+        self._unmatched_seen: Set[Tuple[str, str, datetime]] = set()
         # 不可解析行去重（同一行同一原因每天只留一条台账，防 5s 轮询刷屏）
         self._not_read_seen: Set[str] = set()
         # 游标持久化：重启恢复用（不写信号文件同目录，避免污染通达信输出目录）
@@ -358,16 +391,27 @@ class ExternalSignalFileSource:
         if lines is None:
             self._tail_flushed = False
             self.last_dropped = []
+            self.last_unmatched = []
             return []  # 文件 size+mtime 未变：本轮跳过读盘与解析
         tail_flushed = self._tail_flushed
         self._tail_flushed = False
         parsed: List[Dict] = []
         dropped: List[Dict] = []
+        unmatched: List[Dict] = []
         for raw in lines:
             line = raw.strip().lstrip("﻿").strip()
             if not line:
                 continue  # 空行
             sig = self._parse_line(line)
+            if sig is not None and sig["formula_name"] not in self._formula_names:
+                # XB-2：公式名不在本会话任何策略公式中——不返回（行为不变），
+                # 但记入 last_unmatched 供引擎按「未绑定公式」告警（去重、限量）。
+                key = (str(sig.get("formula_name") or ""),
+                       "%s|%s" % (sig.get("code"), sig.get("time")), sig["time"])
+                if key not in self._unmatched_seen and len(unmatched) < _MAX_WARNED_LINES:
+                    self._unmatched_seen.add(key)
+                    unmatched.append(sig)
+                continue
             if sig is not None:
                 parsed.append(sig)
             elif line not in self._not_read_seen and len(dropped) < _DROP_MAX_PER_READ:
@@ -437,6 +481,8 @@ class ExternalSignalFileSource:
         # P1-5：本轮丢弃行（stale / not_read）交给引擎留台账 + 计数，仅供观测；
         # 返回的 signals 集合与改前的判定完全一致。
         self.last_dropped = dropped[:_DROP_MAX_PER_READ]
+        # XB-2：本轮未命中配置公式的行（引擎按「未绑定公式」告警，不改返回集合）
+        self.last_unmatched = unmatched
         return signals
 
     def reset_daily(self):
@@ -450,6 +496,8 @@ class ExternalSignalFileSource:
         self._last_read_time = datetime.combine(now.date(), time.min)
         self._cursor_count = 0
         self._tail_pending = None
+        self._unmatched_seen.clear()
+        self.last_unmatched = []
         # 强制下一轮重读：文件内容未变（size+mtime 同）也要重新按新游标判定
         self._last_stat = None
         self._save_state()
@@ -634,9 +682,11 @@ class ExternalSignalFileSource:
         return _parse_time_text(text)
 
     def _parse_line(self, line: str):
-        """单行解析：布局探测 → 代码 6 位 → 公式名匹配 → 时间/价格解析。
+        """单行解析：布局探测 → 代码 6 位 → 时间/价格解析。
         任何一步失败返回 None（跳过 + warning，去重）。解析口径与工作台预览
-        共用 ``_parse_columns``，保证「预览通过 = 文件源能读」。"""
+        共用 ``_parse_columns``，保证「预览通过 = 文件源能读」。
+        公式名过滤不在此层：``read_new_signals`` 负责区分「未命中配置公式」
+        （记入 last_unmatched 供「未绑定公式」告警），返回集合与改前一致。"""
         cols = [c.strip() for c in line.split("\t")]
         sig, err = _parse_columns(cols)
         if err is not None:
@@ -644,6 +694,4 @@ class ExternalSignalFileSource:
             if kind != "header":
                 self._warn_bad_line(kind, msg)
             return None
-        if sig["formula_name"] not in self._formula_names:
-            return None  # 未匹配公式名：正常静默跳过（文件可能混有其它公式预警）
         return sig

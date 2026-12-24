@@ -34,6 +34,8 @@ STATUS_NO_POSITION = "no_position"  # 卖出类信号但无持仓（不得卖空
 STATUS_GATE_BLOCKED = "gate_blocked"  # 买入闸门拦截（满槽/已持仓等）
 STATUS_PERIOD_IGNORED = "period_ignored"  # 1w/1mon period_close 非周期末，忽略
 STATUS_INVALID = "invalid"          # 代码非法等行级不可用
+# XB-2：公式名没有命中任何「来源=外部文件」的绑定（区别于 no_strategy=未配置公式）
+STATUS_UNBOUND = "unbound"
 
 # 信号槽状态
 SLOT_PENDING = "pending"      # 有触发但尚未成功注入（闸门拦截/预警档）
