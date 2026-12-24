@@ -71,6 +71,28 @@ from tq_iquant_shared.constants import SignalType, TradeType
 
 logger = logging.getLogger(__name__)
 
+
+def _swallow(op: str, exc: Optional[BaseException] = None,
+             level: int = logging.DEBUG, **ctx) -> None:
+    """记录一处「已知可忽略」的 UI 异常——只留痕，**不改变控制流**。
+
+    调用点仍然继续往下走 / 原样返回，与原来 ``except Exception: pass`` 的
+    控制流完全一致（这里是唯一的区别：异常不再完全静默）。
+
+    level 默认 DEBUG：UI 清理、窗口枚举、锁释放这类失败不影响正确性，排障时
+    才需要看；下单、撤单、资金查询、回报解析等主路径传 ``logging.WARNING``，
+    让静默失败在默认日志级别可见。``ctx`` 里的关键参数按 ``k=v`` 附在末尾。
+    """
+    detail = ""
+    if exc is not None:
+        detail = "：%s: %s" % (type(exc).__name__, exc)
+    suffix = ""
+    if ctx:
+        suffix = " (%s)" % ", ".join(
+            "%s=%r" % (key, val) for key, val in ctx.items())
+    logger.log(level, "ths ui 忽略异常 %s%s%s", op, detail, suffix)
+
+
 #: live_orders 终态：执行器驱动 UI 之前查到这些状态 → 不再执行（单已无需落地）。
 _TERMINAL_ORDER_STATUSES = frozenset({"rejected", "canceled", "filled"})
 #: 指令入队年龄硬门默认阈值（秒），与 EngineWatchdog execution_stall 同口径。
@@ -411,8 +433,8 @@ class ThsUiDispatcher(OrderDispatcher):
             if timings is not None:
                 try:
                     timings.Timings.fast()
-                except Exception:
-                    pass
+                except Exception as e:
+                    _swallow("connect/Timings.fast", e)
             if self._client_exe_path and os.path.exists(self._client_exe_path):
                 try:
                     self._app = Application(backend="win32").connect(path=self._client_exe_path, timeout=5)
@@ -466,13 +488,13 @@ class ThsUiDispatcher(OrderDispatcher):
             try:
                 self._win.type_keys(keys)
                 return
-            except Exception:
-                pass
+            except Exception as e:
+                _swallow("_key/win.type_keys", e, keys=keys)
         try:
             if send_keys is not None:
                 send_keys(keys)
-        except Exception:
-            pass
+        except Exception as e:
+            _swallow("_key/send_keys", e, keys=keys)
 
     # 买入/卖出页字段 control_id（UIA 真机探针实测：代码=1032、价格=1033、
     # 数量=1034；买卖两页镜像同 id。THS 升级若漂移，失败信息会带未定位字段名）
@@ -522,8 +544,8 @@ class ThsUiDispatcher(OrderDispatcher):
         finally:
             try:
                 self._GRID_LOCK.release()
-            except Exception:
-                pass
+            except Exception as e:
+                _swallow("_detect_login_page/GRID_LOCK.release", e)
 
     def _probe_login_page(self, force: bool = False) -> bool:
         """登录页探测（默认 10s 节流）：心跳/连接频繁调用，避免每次扫 UIA 树。"""
@@ -611,8 +633,9 @@ class ThsUiDispatcher(OrderDispatcher):
         finally:
             try:
                 self._GRID_LOCK.release()
-            except Exception:
-                pass
+            except Exception as e:
+                _swallow("cancel_order/GRID_LOCK.release", e,
+                         order_ref=order_ref)
 
     def _cancel_locked(self, order_ref: str, stock_code: str) -> bool:
         """cancel_order 的持锁主体（调用方已取 _GRID_LOCK）。"""
@@ -765,13 +788,13 @@ class ThsUiDispatcher(OrderDispatcher):
             try:
                 send_keys(keys)
                 return
-            except Exception:
-                pass
+            except Exception as e:
+                _swallow("kb_send/send_keys", e, keys=keys)
         if self._win is not None:
             try:
                 self._win.type_keys(keys)
-            except Exception:
-                pass
+            except Exception as e:
+                _swallow("kb_send/win.type_keys", e, keys=keys)
 
     def _switch(self, tab: str) -> bool:
         """功能键切页（F1 买入 / F2 卖出 / F3 撤单 / F4 资金股票）。
@@ -902,8 +925,8 @@ class ThsUiDispatcher(OrderDispatcher):
     def _release_ui_lock() -> None:
         try:
             UI_AUTO_LOCK.release()
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001
+            _swallow("_release_ui_lock/UI_AUTO_LOCK.release", e)
 
     def _ensure_topmost(self, x: int, y: int) -> bool:
         """点击前校验落点最上层窗口是否属于同花顺（被遮挡则拉前台复检）。
@@ -1032,10 +1055,10 @@ class ThsUiDispatcher(OrderDispatcher):
                     texts = [s.window_text() for s in w.descendants(class_name="Static")]
                     if any("先输入验证码" in t for t in texts):
                         return w
-                except Exception:
-                    continue
-        except Exception:
-            pass
+                except Exception as e:
+                    _swallow("_find_captcha_dialog/descendants", e)
+        except Exception as e:
+            _swallow("_find_captcha_dialog/windows", e)
         return None
 
     @staticmethod
@@ -1071,10 +1094,10 @@ class ThsUiDispatcher(OrderDispatcher):
                         b.click()
                         time.sleep(0.4)
                         return True
-                except Exception:
-                    continue
-        except Exception:
-            pass
+                except Exception as e:
+                    _swallow("_dismiss_captcha/descendants", e)
+        except Exception as e:
+            _swallow("_dismiss_captcha/windows", e)
         try:
             dlg.type_keys("{ESC}")
             time.sleep(0.4)
@@ -1092,12 +1115,12 @@ class ThsUiDispatcher(OrderDispatcher):
         """
         try:
             edit.set_focus()
-        except Exception:
-            pass
+        except Exception as e:
+            _swallow("_type_edit_keys/set_focus", e)
         try:
             edit.type_keys("^a{DELETE}", pause=0.05)
-        except Exception:
-            pass
+        except Exception as e:
+            _swallow("_type_edit_keys/clear", e, code=code)
         try:
             for ch in code:
                 edit.type_keys(ch, pause=0.08)
@@ -1163,8 +1186,8 @@ class ThsUiDispatcher(OrderDispatcher):
                 edit = edits[0]
                 try:
                     dlg.set_focus()
-                except Exception:
-                    pass
+                except Exception as e:
+                    _swallow("_solve_captcha/dlg.set_focus", e, attempt=_attempt)
                 time.sleep(0.5)
                 crop = self._captcha_crop(dlg, edit, dlg.rectangle())
                 if crop is None:
@@ -1188,14 +1211,16 @@ class ThsUiDispatcher(OrderDispatcher):
                         try:
                             b.click()
                             clicked = True
-                        except Exception:
-                            pass
+                        except Exception as e:
+                            _swallow("_solve_captcha/confirm.click", e,
+                                     attempt=_attempt, button=t)
                         break
                 if not clicked:
                     try:
                         edit.type_keys("{ENTER}")
-                    except Exception:
-                        pass
+                    except Exception as e:
+                        _swallow("_solve_captcha/confirm.enter", e,
+                                 attempt=_attempt)
                 time.sleep(1.2)
                 if self._find_captcha_dialog() is None:
                     return True
@@ -1252,8 +1277,10 @@ class ThsUiDispatcher(OrderDispatcher):
                 if raws:
                     # 专用模型：两票一致或单票均直接采信
                     return raws[0] if len(set(raws)) == 1 else raws[0]
-            except Exception:
-                pass
+            except Exception as e:
+                # 验证码识别在下单校验链上（复制委托表必须过验证码），留 WARNING
+                _swallow("_ocr_digits/ddddocr", e,
+                         level=logging.WARNING, size=img.size)
         engine = self._get_ocr_engine()
         if engine is None:
             return ""
@@ -1294,8 +1321,8 @@ class ThsUiDispatcher(OrderDispatcher):
                     os.remove(os.path.join(base, f))
                 except OSError:
                     pass
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception as e:  # noqa: BLE001
+            _swallow("_dump_captcha_debug", e, work_dir=self._work_dir)
 
     def _looks_like_grid(self, text: str) -> bool:
         if not text or "\t" not in text:
@@ -1312,10 +1339,10 @@ class ThsUiDispatcher(OrderDispatcher):
                 try:
                     if w.class_name() == "#32770" and w.is_visible():
                         out.add(w.handle)
-                except Exception:
-                    continue
-        except Exception:
-            pass
+                except Exception as e:
+                    _swallow("_snapshot_hwnds/window", e)
+        except Exception as e:
+            _swallow("_snapshot_hwnds/windows", e)
         return out
 
     def _new_dialog_with_button(self, before: set, keywords):
@@ -1335,10 +1362,10 @@ class ThsUiDispatcher(OrderDispatcher):
                         t = b.window_text() or ""
                         if any(k in t for k in keywords):
                             return w, b
-                except Exception:
-                    continue
-        except Exception:
-            pass
+                except Exception as e:
+                    _swallow("_new_dialog_with_button/window", e)
+        except Exception as e:
+            _swallow("_new_dialog_with_button/windows", e, keywords=keywords)
         return None, None
 
     def _confirm_dialog(self, before: set, keywords) -> bool:
@@ -1347,8 +1374,10 @@ class ThsUiDispatcher(OrderDispatcher):
             return True
         try:
             btn.click()
-        except Exception:
-            pass
+        except Exception as e:
+            # 提交确认弹窗的点击失败会直接影响「单是否已提交」，按主路径留 WARNING
+            _swallow("_confirm_dialog/btn.click", e,
+                     level=logging.WARNING, keywords=keywords)
         time.sleep(1.2)
         try:
             if not dlg.is_visible():
@@ -1359,8 +1388,9 @@ class ThsUiDispatcher(OrderDispatcher):
             dlg.set_focus()
             time.sleep(0.4)
             dlg.type_keys("{ENTER}")
-        except Exception:
-            pass
+        except Exception as e:
+            _swallow("_confirm_dialog/enter", e,
+                     level=logging.WARNING, keywords=keywords)
         time.sleep(1.0)
         try:
             return not dlg.is_visible()
@@ -1586,8 +1616,11 @@ class ThsUiDispatcher(OrderDispatcher):
                 key = (stamp, self._ref_key(o.get("order_id")))
                 if best_key is None or key > best_key:
                     best, best_key = o, key
-        except Exception:
-            pass
+        except Exception as e:
+            # 委托回查在回报解析主路径上：异常会让本单被判「order not found」，
+            # 必须留 WARNING（含查询条件）而不是静默。
+            _swallow("_find_order/scan", e, level=logging.WARNING,
+                     code=code, direction=direction, volume=volume, since=since)
         return best
 
     def _find_order_retry(self, code: str, direction: str, volume: int,
@@ -1648,8 +1681,8 @@ class ThsUiDispatcher(OrderDispatcher):
         finally:
             try:
                 self._GRID_LOCK.release()
-            except Exception:
-                pass
+            except Exception as e:
+                _swallow("_read_position_rows/GRID_LOCK.release", e)
         elapsed = time.monotonic() - t0
         if elapsed > 10.0:
             logger.warning("ths positions read slow: %.1fs (uia_switch=%s)",
@@ -1719,8 +1752,8 @@ class ThsUiDispatcher(OrderDispatcher):
         finally:
             try:
                 self._GRID_LOCK.release()
-            except Exception:
-                pass
+            except Exception as e:
+                _swallow("_read_orders_once/GRID_LOCK.release", e)
         elapsed = time.monotonic() - t0
         if elapsed > 10.0:
             logger.warning("ths orders read slow: %.1fs (pin_cancel=%s)",
@@ -2317,8 +2350,9 @@ class ThsUiDispatcher(OrderDispatcher):
             if db is not None:
                 try:
                     db.close()
-                except Exception:  # noqa: BLE001
-                    pass
+                except Exception as e:  # noqa: BLE001
+                    _swallow("_lookup_db_order_status/db.close", e,
+                             session_id=session_id)
 
     @staticmethod
     def _entry_queue_age_seconds(entry: dict) -> Optional[float]:
@@ -2493,7 +2527,9 @@ class ThsUiDispatcher(OrderDispatcher):
             time.sleep(0.15)
             text = str(pyperclip.paste() or "").strip().replace(",", "")
             return float(text)
-        except Exception:
+        except Exception as e:
+            # 跟出价/可买量读取在下单主路径上（读不到会退化成「不钳量」），留 WARNING
+            _swallow("_clipboard_copy_float", e, level=logging.WARNING)
             return None
 
     def _clipboard_copy_int(self) -> Optional[int]:
@@ -2620,8 +2656,10 @@ class ThsUiDispatcher(OrderDispatcher):
             if timings is not None:
                 try:
                     timings.Timings.defaults()
-                except Exception:
-                    pass
+                except Exception as e:
+                    # 时序恢复失败会让自绘控件丢键入字符（下单主路径），留 WARNING
+                    _swallow("_execute_via_ui/Timings.defaults", e,
+                             level=logging.WARNING)
             # ---- 第一段（持跨引擎 UI 互斥）：切页 + 键入代码 ----
             # 4s 价格跟随等待与委托表回查都在锁外：单次占锁压到 8–10s，避免
             # 双引擎并行时长期饥饿 TDX 的 5s 确认预算。_GRID_LOCK 仍整段持有
@@ -2753,8 +2791,8 @@ class ThsUiDispatcher(OrderDispatcher):
         finally:
             try:
                 self._GRID_LOCK.release()
-            except Exception:
-                pass
+            except Exception as e:
+                _swallow("_execute_via_ui/GRID_LOCK.release", e)
         if not confirmed:
             # _confirm_dialog 在「没有新增弹窗」时返回 True（客户端免确认设置直接
             # 报单也走这里），因此走到本分支只可能是弹窗仍在（点击/回车都失败），
