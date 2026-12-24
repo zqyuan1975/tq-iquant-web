@@ -160,6 +160,8 @@ def build_gate_timeline(rows) -> Optional[GateTimeline]:
     ``rows`` 支持 ``{date: state}`` 映射或 ``(date, state)`` 序列（例如日快照的
     ``(snap_date, gate_state)``）；日期或状态为 ``None`` 的记录跳过，同一日期
     重复出现以最后一条为准。无有效记录 → ``None``。
+
+    状态：**已实现、生产未接线，仅单测覆盖**；属 D1 门控重合能力，接线需单独评审。
     """
     items = rows.items() if isinstance(rows, Mapping) else rows
     states: dict = {}
@@ -183,6 +185,8 @@ def gate_off_overlap(lender: GateTimeline,
 
     = 双方同日关闭数 / 任一方关闭日数；双方在共同区间内都没有关闭日 → 0.0。
     只看两边已记录的当日生效状态，不回看、不补未来状态。
+
+    状态：**已实现、生产未接线，仅单测覆盖**；属 D1 门控重合能力，接线需单独评审。
     """
     common = sorted(set(lender.days) & set(borrower.days))
     if not common:

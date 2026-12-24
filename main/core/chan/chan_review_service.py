@@ -182,7 +182,10 @@ def _persist_signals_to_store(asof: str, rows: List[Dict[str, Any]]) -> None:
 
 
 def clear_signals_cache() -> None:
-    """测试/数据重算用：清空进程内缓存（磁盘文件按数据指纹/TTL 自然失效）。"""
+    """test-only：清空进程内信号缓存，仅供单测隔离用例（生产链路不调用）。
+
+    磁盘文件按数据指纹/TTL 自然失效，生产无需主动清除。
+    """
     _SIGNALS_MEM.clear()
 
 
