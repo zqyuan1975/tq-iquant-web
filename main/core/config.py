@@ -652,6 +652,10 @@ def _defaults() -> dict:
             # 自 2026-11-20 起该键不参与会话判定：会话 NULL（未显式设置）一律关闭，
             # 不因存在分钟策略自动开启；仅会话显式 true/false 生效。
             "intraday_mismatched_risk_enabled": False,
+            # T+1 待平仓状态机（B，2026-12-25）：False（默认）= 保持旧行为——风控
+            # 卖单被 T+1 可卖量闸整单拒掉后只留决策事件，不记忆「风控已触发」；
+            # True = 落待平仓状态并在次一可卖时点无条件执行（不再重新评估阈值）。
+            "pending_risk_close_enabled": False,
             # 09:31 deferred 兜底放行的「保证成交」开关：False（默认，可复现优先）
             # → 限价 = 当日首根 1m bar 开盘价（夹涨跌停、quantize 到分）；True →
             # 不按首根 open 定价，改用通道默认对手价，优先成交而非价格可复现。
@@ -1137,6 +1141,24 @@ def _url_port(raw) -> Optional[int]:
         return urlparse(str(raw or "").strip()).port
     except (TypeError, ValueError):
         return None
+
+
+def pending_risk_close_enabled(cfg: Optional[dict] = None) -> bool:
+    """T+1 待平仓状态机开关（``config.tq_trade.pending_risk_close_enabled``）。
+
+    B（2026-12-25）：风控触发的卖单被 T+1 可卖量闸整单挡下时，落一个「待平仓」
+    状态（触发时间/价/原因/目标数量），次一可卖时点无条件执行、不再重新评估
+    阈值。**默认 False**：关闭时回测/实盘行为与改动前逐字段一致。
+    """
+    try:
+        cfg = load_config() if cfg is None else cfg
+        tq = (cfg or {}).get("tq_trade") or {}
+        value = tq.get("pending_risk_close_enabled")
+        if isinstance(value, str):
+            return value.strip().lower() in ("1", "true", "yes", "on")
+        return bool(value)
+    except Exception:  # noqa: BLE001 — 配置坏了也不阻断（按关闭处理）
+        return False
 
 
 def iquant_live_port_mismatch(cfg: Optional[dict] = None) -> Optional[str]:

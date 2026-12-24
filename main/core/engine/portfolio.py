@@ -385,6 +385,130 @@ class Portfolio:
         self.risk_judgement_sink: Optional[Callable] = None
         # 等权模式「名额闸已跳过」留痕去重（每 bar 每策略一条，避免逐信号刷屏）
         self._eqw_noted: set = set()
+        # B（2026-12-25）：T+1 待平仓状态机（默认关）。背景：风控触发的卖单在提交时
+        # 被 T+1 可卖量闸整单拒掉（不足一手 → 拒；有余不足整单 → 缩量），引擎不记忆
+        # 「风控已触发」，下一根 bar 重新评估；若价格回升、条件不再满足，这笔止损就
+        # 永远不执行。开启后：T+1 阻塞时落一个待平仓状态（触发时间/价/原因/目标数量），
+        # 次一可卖时点无条件执行且**不再重新评估阈值**；成交或撤单后清除。
+        # 关闭（默认）时本状态机全程零写入/零读取，行为与改动前逐字一致。
+        self.pending_risk_close_enabled: bool = False
+        # {(strategy_id, stock_code): {"trigger_time", "trigger_price", "reason",
+        #  "target_qty", "last_update"}}；target_qty 为仍需平掉的股数。
+        self._pending_risk_close: Dict[tuple, dict] = {}
+
+    # ---------------- B：T+1 待平仓状态机 ----------------
+
+    def mark_pending_risk_close(
+        self, *, strategy_id, stock_code, trigger_time, trigger_price,
+        reason, target_qty, signal_type=None,
+    ) -> Optional[dict]:
+        """登记「风控已触发但 T+1 可卖不足」的待平仓状态（开关关 → 直接返回 None）。
+
+        同键重复登记只抬高目标数量（并发信号/残量），**保留首次触发的时间与价格**
+        ——那是「风控判定成立」的时点凭证，不随后续 bar 改写。
+        """
+        if not self.pending_risk_close_enabled:
+            return None
+        try:
+            qty = int(target_qty or 0)
+        except (TypeError, ValueError):
+            qty = 0
+        if qty <= 0:
+            return None
+        key = (int(strategy_id), str(stock_code))
+        item = self._pending_risk_close.get(key)
+        if item is None:
+            item = {
+                "strategy_id": int(strategy_id),
+                "stock_code": str(stock_code),
+                "trigger_time": trigger_time,
+                "trigger_price": trigger_price,
+                "reason": reason or "",
+                "signal_type": signal_type,
+                "target_qty": qty,
+                "last_update": trigger_time,
+            }
+            self._pending_risk_close[key] = item
+        else:
+            item["target_qty"] = max(int(item.get("target_qty") or 0), qty)
+            item["last_update"] = trigger_time
+        return item
+
+    def pending_risk_close_items(self) -> List[dict]:
+        """全部待平仓项（按 (策略, 代码) 稳定排序，便于逐字段复现）。"""
+        return [self._pending_risk_close[k] for k in sorted(self._pending_risk_close)]
+
+    def pending_risk_close_codes(self) -> Dict[int, Set[str]]:
+        """{策略 → {代码}}：供引擎把这些代码并入「在途风控卖单」抑制重复触发。"""
+        out: Dict[int, Set[str]] = {}
+        for item in self._pending_risk_close.values():
+            out.setdefault(int(item["strategy_id"]), set()).add(item["stock_code"])
+        return out
+
+    def pending_risk_closes_due(self, day) -> List[dict]:
+        """触发日**早于** ``day`` 的待平仓项（次一可卖时点；当日触发当日不平）。
+
+        触发时间缺失（历史脏数据）视为到期——宁可早平，不可丢止损。
+        """
+        due = []
+        for item in self.pending_risk_close_items():
+            trig = item.get("trigger_time")
+            trig_date = getattr(trig, "date", lambda: trig)()
+            if trig_date is None or trig_date < day:
+                due.append(item)
+        return due
+
+    def reduce_pending_risk_close(self, strategy_id, stock_code,
+                                  filled_qty) -> Optional[dict]:
+        """成交后递减目标数量；减到 0 即清除状态，返回剩余项（None=已清）。"""
+        key = (int(strategy_id), str(stock_code))
+        item = self._pending_risk_close.get(key)
+        if item is None:
+            return None
+        try:
+            left = int(item.get("target_qty") or 0) - int(filled_qty or 0)
+        except (TypeError, ValueError):
+            left = 0
+        if left <= 0:
+            self._pending_risk_close.pop(key, None)
+            return None
+        item["target_qty"] = left
+        return item
+
+    def clear_pending_risk_close(self, strategy_id, stock_code,
+                                 reason: str = "") -> bool:
+        """清除待平仓状态（成交完/撤单/持仓归零/标的不再持有）。"""
+        key = (int(strategy_id), str(stock_code))
+        item = self._pending_risk_close.pop(key, None)
+        if item is None:
+            return False
+        logger.info(
+            "pending risk close cleared: portfolio=%s strategy=%s code=%s "
+            "target=%s trigger=%s reason=%s",
+            self.portfolio_id, strategy_id, stock_code, item.get("target_qty"),
+            item.get("trigger_time"), reason or "-")
+        return True
+
+    def restore_pending_risk_close(self, items) -> int:
+        """跨重启恢复待平仓状态（只填状态，不做任何交易动作）。"""
+        if not self.pending_risk_close_enabled:
+            return 0
+        n = 0
+        for raw in items or []:
+            try:
+                item = self.mark_pending_risk_close(
+                    strategy_id=raw["strategy_id"],
+                    stock_code=raw["stock_code"],
+                    trigger_time=raw.get("trigger_time"),
+                    trigger_price=raw.get("trigger_price"),
+                    reason=raw.get("reason"),
+                    target_qty=raw.get("target_qty"),
+                )
+            except Exception:  # noqa: BLE001 — 坏数据不阻断启动
+                continue
+            if item is not None:
+                n += 1
+        return n
 
     def set_recorder(self, recorder) -> None:
         """注入决策采集器（回测/实盘引擎在装配后调用），同步给 risk_manager。"""
@@ -408,6 +532,17 @@ class Portfolio:
             return
         if getattr(trade, "trade_type", None) != TradeType.SELL:
             return
+        # B（2026-12-25）：持仓已归零 → 待平仓状态随之清除（成交/撤单/外部清仓同口径，
+        # 避免状态残留后再次无条件卖出）。开关关闭时本段不执行。
+        if self.pending_risk_close_enabled and self._pending_risk_close:
+            _key = (getattr(trade, "strategy_id", None),
+                    getattr(trade, "stock_code", None))
+            if _key in self._pending_risk_close:
+                _ctx = self.find_strategy(_key[0]) if _key[0] is not None else None
+                _pos = (_ctx.positions.get(_key[1]) if _ctx is not None else None)
+                if _pos is None or int(getattr(_pos, "quantity", 0) or 0) <= 0:
+                    self.clear_pending_risk_close(
+                        _key[0], _key[1], reason="持仓已归零")
         if getattr(trade, "signal_type", None) not in _RISK_PRIORITY:
             return
         t = getattr(trade, "trade_time", None)

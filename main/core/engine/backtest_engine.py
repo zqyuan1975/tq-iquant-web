@@ -999,6 +999,10 @@ class BacktestEngine:
 
             # 1. 成交上一 bar 的 pending_orders（用 t 的 open 价）
             deferred: List[OrderEvent] = []
+            # 1a. B（2026-12-25，默认关）：到期的「待平仓」风控卖单无条件注入本
+            #     bar（不重新评估阈值）；开关关闭时原样返回，零行为变化。
+            pending_orders = self._inject_pending_risk_closes(
+                portfolio, pending_orders, t, period, price_index, recorder)
             if pending_orders:
                 bar_open_prices = self._bar_open_prices(price_index, t, period)
                 # 等权模式（2026-12-23，默认关）：四阶段回款时序重放。阶段一在
@@ -1531,10 +1535,26 @@ class BacktestEngine:
                         # 风控冷静期起算（与实盘共用 Portfolio.note_trade）：止损/止盈/
                         # 移动止损成交后登记 (策略, 代码) → 当日/后续 N 交易日禁开新仓。
                         portfolio.note_trade(trade)
+                        # B（2026-12-25）：待平仓状态按实际成交递减——任何同 (策略,
+                        # 代码) 的卖出成交都减少「仍需平掉」的数量，减到 0 即清除。
+                        # 开关关闭时 is_enabled=False → 这段不执行（零行为变化）。
+                        if (order.trade_type == TradeType.SELL
+                                and portfolio.pending_risk_close_enabled):
+                            portfolio.reduce_pending_risk_close(
+                                order.strategy_id, order.stock_code,
+                                int(getattr(trade, "quantity", 0) or 0))
+                    elif trade is None:
+                        # B（2026-12-25，默认关）：风控卖单被 T+1 可卖量整单挡下时
+                        # 落「待平仓」状态，避免价格回升后这笔止损永久丢失。
+                        self._note_pending_risk_close_block(
+                            portfolio, engine, order, pos, t, recorder)
                     # 风控卖单缩量后残量不丢弃：挂回原单（quantity=剩余量）继续在
                     # 后续 bar 分批成交。这样一笔风控触发只产生 1 次 trigger 事件，
                     # 不会被下一根 bar 的风控检查重复触发（对齐实盘 inflight_sell）。
-                    if risk_sell_original is not None and trade is not None:
+                    # B（2026-12-25）：待平仓注入单的残量由状态机接管（下次可卖时点
+                    # 无条件重发），此处不再回队，否则同一残量会被卖两次。
+                    if (risk_sell_original is not None and trade is not None
+                            and not getattr(order, "_pending_risk_close", False)):
                         remaining = (int(risk_sell_original)
                                      - int(getattr(trade, "quantity", 0) or 0))
                         if remaining > 0:
@@ -1626,6 +1646,12 @@ class BacktestEngine:
                     if _is_risk_sell_order(_order):
                         inflight_risk_sells.setdefault(
                             _order.strategy_id, set()).add(_order.stock_code)
+                # B（2026-12-25）：待平仓代码同样抑制重复风控评估（不再重复发单/
+                # 重复记 trigger），由状态机在次一可卖时点无条件执行。开关关闭时
+                # 集合为空，行为与改动前逐字一致。
+                if portfolio.pending_risk_close_enabled:
+                    for _sid, _codes in portfolio.pending_risk_close_codes().items():
+                        inflight_risk_sells.setdefault(_sid, set()).update(_codes)
                 new_orders = portfolio.on_bar(
                     bar, signal_cache=signal_cache, period=period,
                     inflight_risk_sells=inflight_risk_sells,
@@ -2390,6 +2416,10 @@ class BacktestEngine:
                     if getattr(portfolio, "capacity_model", "linear") == "sqrt"
                     else None)
                 deferred_by_state.append(deferred)
+                # B（2026-12-25，默认关）：多组合路径同口径——到期待平仓风控卖单
+                # 无条件注入本 bar（不重新评估阈值）。开关关闭时原样返回。
+                s["pending"] = self._inject_pending_risk_closes(
+                    portfolio, s["pending"], t, period, price_index, recorder)
                 if not s["pending"]:
                     continue
                 bar_price_limits: Dict[str, tuple] = {}
@@ -2691,7 +2721,18 @@ class BacktestEngine:
                     if trade is not None:
                         s["trades"].append(trade)
                         portfolio.note_trade(trade)
-                    if risk_sell_original is not None and trade is not None:
+                        # B（2026-12-25）：待平仓状态按实际成交递减（同 run 单组合口径）
+                        if (order.trade_type == TradeType.SELL
+                                and portfolio.pending_risk_close_enabled):
+                            portfolio.reduce_pending_risk_close(
+                                order.strategy_id, order.stock_code,
+                                int(getattr(trade, "quantity", 0) or 0))
+                    else:
+                        # B（2026-12-25，默认关）：T+1 整单被挡 → 落待平仓状态
+                        self._note_pending_risk_close_block(
+                            portfolio, engine, order, pos, t, recorder)
+                    if (risk_sell_original is not None and trade is not None
+                            and not getattr(order, "_pending_risk_close", False)):
                         remaining = (int(risk_sell_original)
                                      - int(getattr(trade, "quantity", 0) or 0))
                         if remaining > 0:
@@ -2755,6 +2796,12 @@ class BacktestEngine:
                     if _is_risk_sell_order(_order):
                         inflight_risk_sells.setdefault(
                             _order.strategy_id, set()).add(_order.stock_code)
+                # B（2026-12-25）：待平仓代码同样抑制重复风控评估（不再重复发单/
+                # 重复记 trigger），由状态机在次一可卖时点无条件执行。开关关闭时
+                # 集合为空，行为与改动前逐字一致。
+                if portfolio.pending_risk_close_enabled:
+                    for _sid, _codes in portfolio.pending_risk_close_codes().items():
+                        inflight_risk_sells.setdefault(_sid, set()).update(_codes)
                 # 各组合用**自己的**虚拟现金做仓位/审批（不临时借用共享池，
                 # 避免按整池规模放大每家的目标仓位）
                 new_orders = portfolio.on_bar(
@@ -3473,6 +3520,103 @@ class BacktestEngine:
             five_day_large=portfolio.capacity_5d_ratio_large,
             large_turnover=portfolio.capacity_large_turnover,
             ttl_bars=portfolio.capacity_slice_ttl_bars,
+        )
+
+    # ------------------------------------------------------------------
+    # B（2026-12-25）：T+1 待平仓状态机（默认关，portfolio.pending_risk_close_enabled）
+    # ------------------------------------------------------------------
+    def _inject_pending_risk_closes(self, portfolio, pending_orders, t, period,
+                                    price_index, recorder):
+        """把到期的「待平仓」风控卖单无条件注入本 bar 的待成交队列。
+
+        语义（与实盘同口径）：触发日早于本 bar 日期 → 无条件执行，**不重新评估
+        止损/止盈/移动止损阈值**（价格回升也照卖）；与在途卖单去重（同 (策略,
+        代码) 已有 SELL 在队 → 交给原单）；无持仓/持仓归零 → 直接清状态。
+        开关关闭时原样返回 ``pending_orders``（逐字零变化）。
+        """
+        if not getattr(portfolio, "pending_risk_close_enabled", False):
+            return pending_orders
+        due = portfolio.pending_risk_closes_due(t.date())
+        if not due:
+            return pending_orders
+        bars = price_index.get((t, period), {}) or {}
+        merged = list(pending_orders)
+        queued_sells = {
+            (o.strategy_id, o.stock_code) for o in merged
+            if o.trade_type == TradeType.SELL}
+        for item in due:
+            sid = int(item["strategy_id"])
+            code = item["stock_code"]
+            ctx = portfolio.find_strategy(sid)
+            pos = ctx.positions.get(code) if ctx is not None else None
+            if ctx is None or pos is None or int(pos.quantity or 0) <= 0:
+                portfolio.clear_pending_risk_close(sid, code, reason="无持仓")
+                continue
+            if (sid, code) in queued_sells:
+                continue      # 与在途卖单去重（原单继续执行/明日再判定）
+            price = (bars.get(code) or {}).get("close") or item.get("trigger_price")
+            if price is None or price <= 0:
+                continue      # 本 bar 无价（停牌）→ 保留状态，下一根再试
+            order = OrderEvent(
+                strategy_id=sid,
+                portfolio_id=portfolio.portfolio_id,
+                stock_code=code,
+                trade_type=TradeType.SELL,
+                signal_type=(item.get("signal_type")
+                             or SignalType.STOP_LOSS),
+                quantity=int(item.get("target_qty") or 0),
+                price=Decimal(str(price)),
+                bar_time=t,
+                signal_name="pending_risk_close",
+                period=period,
+            )
+            # 标记来源：成交后按它递减/清除状态；也用于区分「不重新评估」的单。
+            order._pending_risk_close = True
+            merged.insert(0, order)
+            queued_sells.add((sid, code))
+            recorder.record(
+                gate="pending_risk_close", layer="execution", action="allow",
+                portfolio_id=portfolio.portfolio_id or 0,
+                strategy_id=sid, stock_code=code, bar_time=t,
+                requested_qty=order.quantity,
+                message=("待平仓执行：%s 于 %s 风控触发（%s）但 T+1 可卖不足，"
+                         "本 bar 无条件卖出 %d 股（不重新评估阈值）"
+                         % (code, item.get("trigger_time"), item.get("reason") or "-",
+                            order.quantity)),
+            )
+        return merged
+
+    def _note_pending_risk_close_block(self, portfolio, engine, order, position,
+                                       t, recorder) -> None:
+        """风控卖单被 T+1 可卖量整单挡下时，登记待平仓状态（开关关 → 直接返回）。"""
+        if not getattr(portfolio, "pending_risk_close_enabled", False):
+            return
+        if not _is_risk_sell_order(order):
+            return
+        shortfall = engine.t1_sell_shortfall(order, position)
+        if shortfall <= 0:
+            return
+        item = portfolio.mark_pending_risk_close(
+            strategy_id=order.strategy_id,
+            stock_code=order.stock_code,
+            trigger_time=t,
+            trigger_price=order.price,
+            reason=order.signal_name,
+            target_qty=shortfall,
+            signal_type=order.signal_type,
+        )
+        if item is None:
+            return
+        recorder.record(
+            gate="pending_risk_close", layer="execution", action="defer",
+            portfolio_id=portfolio.portfolio_id or 0,
+            strategy_id=order.strategy_id, stock_code=order.stock_code,
+            bar_time=t, requested_qty=shortfall,
+            final_qty=int(item.get("target_qty") or 0),
+            param_name="available_shares",
+            message=("风控卖单被 T+1 可卖量挡下：%s 请求 %d 股、缺口 %d 股 → 记「待平仓」，"
+                     "次一可卖时点无条件卖出（不再重新评估阈值）"
+                     % (order.stock_code, int(order.quantity or 0), shortfall)),
         )
 
     def _build_timeline(self, klines: dict) -> List[tuple]:

@@ -179,7 +179,7 @@ from .capital_shadow import build_shadow_payload
 from .capital_enforce import portfolio_delta, release_all
 from .capital_reconcile import reconcile as reconcile_capital
 from .regime import CausalRegimeTracker
-from ..config import load_config
+from ..config import load_config, pending_risk_close_enabled
 from ..services.notify_service import notify
 from core.models import (
     LiveAccountPositionSnapshot, LiveAccountSnapshot, LiveCashFlow,
@@ -201,6 +201,47 @@ from core.engine.live.order_status import (
 from tq_iquant_shared.constants import SignalType, TradeType
 
 logger = logging.getLogger(__name__)
+
+# B（2026-12-25）：T+1 待平仓状态机的持久化标记。
+# 跨重启恢复不新建表/不加列（约束：只允许 A 的一个可空列），复用 live_orders：
+#   order_type = "pending_risk_close"（不参与任何在途/deferred 状态机）
+#   status     = "canceled"（终态，不会被回填/重发）
+#   error_message = "pending_risk_close|<json>"（json.state = pending / done）
+_PENDING_RISK_CLOSE_ORDER_TYPE = "pending_risk_close"
+_PENDING_RISK_CLOSE_PREFIX = "pending_risk_close|"
+
+
+def _is_risk_sell_order(order) -> bool:
+    """是否为风控卖单（止损/止盈/移动止损/时间止损 time_stop）。
+
+    与 Class 内同名静态方法的差别：额外把 ``CLOSE + signal_name=time_stop``
+    （时间止损复用 CLOSE 触发全平，见 backtest_engine._is_risk_sell_order）算作风控
+    卖单——待平仓状态必须覆盖它，否则时间止损同样会被 T+1 吞掉。
+    """
+    if getattr(order, "trade_type", None) != TradeType.SELL:
+        return False
+    if order.signal_type in _RISK_SELL_SIGNAL_TYPES:
+        return True
+    return (order.signal_type == SignalType.CLOSE
+            and getattr(order, "signal_name", "") == "time_stop")
+
+
+def _pending_risk_close_payload(item: dict, state: str) -> str:
+    """待平仓标记行的 error_message（前缀 + JSON；失败时输出最小可用串）。"""
+    try:
+        trig = item.get("trigger_time")
+        payload = {
+            "state": state,
+            "trigger_time": (trig.isoformat() if hasattr(trig, "isoformat") else trig),
+            "trigger_price": (str(item.get("trigger_price"))
+                              if item.get("trigger_price") is not None else None),
+            "reason": item.get("reason"),
+            "signal_type": getattr(item.get("signal_type"), "value",
+                                   item.get("signal_type")),
+        }
+        return _PENDING_RISK_CLOSE_PREFIX + json.dumps(payload, ensure_ascii=False)
+    except Exception:  # noqa: BLE001
+        return _PENDING_RISK_CLOSE_PREFIX + '{"state":"pending"}'
 
 # 2026-12-15：同线程活跃写事务会话（SQLite 单写者）。
 # `_capture_account_snapshot` 的外层 db 事务尚未提交期间，观测类写入
@@ -1285,6 +1326,12 @@ class LiveEngine:
                 _initial_scope = _s
                 break
         self._sell_scope = _initial_scope
+        # B（2026-12-25，默认关）：T+1 待平仓状态机开关（config.tq_trade.
+        # pending_risk_close_enabled）注入各组合。关闭时 Portfolio 全程不写不读
+        # 待平仓状态 → 与改动前逐字段一致。
+        _pending_close_on = pending_risk_close_enabled()
+        for _p in portfolios:
+            _p.pending_risk_close_enabled = _pending_close_on
         # 开启 full 后一次性「首笔存量/外部仓成交」前后对账的基线（内存态）。
         self._sell_scope_first_check: Optional[dict] = None
         # alert/auto mode
@@ -12818,6 +12865,218 @@ class LiveEngine:
                 frequency=bar.period or "1m",
             )
 
+    # ------------------------------------------------------------------
+    # B（2026-12-25）：T+1 待平仓状态机（默认关，portfolio.pending_risk_close_enabled）
+    # ------------------------------------------------------------------
+
+    def _pending_risk_close_orders(self, portfolio, bar, existing_orders=None):
+        """到期「待平仓」项 → 无条件卖单（不重新评估阈值；开关关 → 空列表）。
+
+        语义与回测 ``BacktestEngine._inject_pending_risk_closes`` 同口径：触发日
+        早于本 bar 日期的待平仓项在本 bar 直接生成 SELL；同 (策略, 代码) 已有卖单
+        （本批新单）则让位；无持仓/持仓归零 → 清状态。
+        """
+        if not getattr(portfolio, "pending_risk_close_enabled", False):
+            return []
+        bar_time = getattr(bar, "bar_time", None) or now_shanghai()
+        day = getattr(bar_time, "date", lambda: bar_time)()
+        due = portfolio.pending_risk_closes_due(day)
+        if not due:
+            return []
+        occupied = {
+            (o.strategy_id, o.stock_code) for o in (existing_orders or [])
+            if o.trade_type == TradeType.SELL}
+        out = []
+        for item in due:
+            sid = int(item["strategy_id"])
+            code = item["stock_code"]
+            ctx = portfolio.find_strategy(sid)
+            pos = ctx.positions.get(code) if ctx is not None else None
+            if ctx is None or pos is None or int(getattr(pos, "quantity", 0) or 0) <= 0:
+                portfolio.clear_pending_risk_close(sid, code, reason="无持仓")
+                continue
+            if (sid, code) in occupied:
+                continue
+            ohlcv = (getattr(bar, "stocks", None) or {}).get(code) or {}
+            price = ohlcv.get("close") or item.get("trigger_price")
+            if price is None or Decimal(str(price)) <= 0:
+                continue          # 本 bar 无价（停牌）→ 保留状态，下一根再试
+            order = OrderEvent(
+                strategy_id=sid,
+                portfolio_id=portfolio.portfolio_id,
+                stock_code=code,
+                trade_type=TradeType.SELL,
+                signal_type=(item.get("signal_type") or SignalType.STOP_LOSS),
+                quantity=int(item.get("target_qty") or 0),
+                price=Decimal(str(price)),
+                bar_time=bar_time,
+                signal_name="pending_risk_close",
+                period=getattr(bar, "period", None),
+            )
+            order._pending_risk_close = True
+            out.append(order)
+            occupied.add((sid, code))
+            self._rec_live(
+                "pending_risk_close", "allow", portfolio, order,
+                message=("待平仓执行：%s 于 %s 风控触发（%s）但 T+1 可卖不足，"
+                         "本 bar 无条件卖出 %d 股（不重新评估阈值）"
+                         % (code, item.get("trigger_time"), item.get("reason") or "-",
+                            order.quantity)),
+            )
+        return out
+
+    def _record_pending_risk_close_block(self, db, portfolio, order, position):
+        """风控卖单被 T+1 可卖量整单挡下 → 记状态 + 落跨重启标记行（开关关 → 跳过）。"""
+        if not getattr(portfolio, "pending_risk_close_enabled", False):
+            return None
+        if not _is_risk_sell_order(order):
+            return None
+        shortfall = self._engine.t1_sell_shortfall(order, position)
+        if shortfall <= 0:
+            return None
+        item = portfolio.mark_pending_risk_close(
+            strategy_id=order.strategy_id,
+            stock_code=order.stock_code,
+            trigger_time=order.bar_time,
+            trigger_price=order.price,
+            reason=order.signal_name,
+            target_qty=shortfall,
+            signal_type=order.signal_type,
+        )
+        if item is None:
+            return None
+        self._rec_live(
+            "pending_risk_close", "defer", portfolio, order,
+            message=("风控卖单被 T+1 可卖量挡下：%s 请求 %d 股、缺口 %d 股 → 记"
+                     "「待平仓」，次一可卖时点无条件卖出（不重新评估阈值）"
+                     % (order.stock_code, int(order.quantity or 0), shortfall)),
+        )
+        self._persist_pending_risk_close(db, portfolio, item)
+        return item
+
+    def _persist_pending_risk_close(self, db, portfolio, item) -> None:
+        """把待平仓状态写成一行「终态却待处理」的 live_orders（跨重启恢复用）。
+
+        用 ``order_type=pending_risk_close`` + ``status=canceled``（不进入任何
+        deferred/submitted 状态机，绝不被当成在途单回填或重复提交）；恢复时按该
+        组合扫描 error_message 里 ``state=pending`` 的行重建内存态。写失败只告警，
+        不阻断交易（与风控其它观测写库同取向）。
+        """
+        try:
+            row = (
+                db.query(LiveOrder)
+                .filter(
+                    LiveOrder.live_session_id == self.session_id,
+                    LiveOrder.portfolio_strategy_id == portfolio.portfolio_id,
+                    LiveOrder.strategy_id == item["strategy_id"],
+                    LiveOrder.stock_code == item["stock_code"],
+                    LiveOrder.order_type == _PENDING_RISK_CLOSE_ORDER_TYPE,
+                )
+                .first()
+            )
+            payload = _pending_risk_close_payload(item, state="pending")
+            if row is None:
+                row = LiveOrder(
+                    live_session_id=self.session_id,
+                    portfolio_strategy_id=portfolio.portfolio_id,
+                    strategy_id=item["strategy_id"],
+                    stock_code=item["stock_code"],
+                    trade_type="SELL",
+                    order_type=_PENDING_RISK_CLOSE_ORDER_TYPE,
+                    status="canceled",
+                )
+                db.add(row)
+            row.price = item.get("trigger_price")
+            row.quantity = int(item.get("target_qty") or 0)
+            row.orig_quantity = int(item.get("target_qty") or 0)
+            row.signal_name = (item.get("reason") or "")[:50] or None
+            row.signal_type = (
+                getattr(item.get("signal_type"), "value", None)
+                or item.get("signal_type"))
+            row.bar_time = item.get("trigger_time")
+            row.error_message = payload[:500]
+            db.commit()
+        except Exception:  # noqa: BLE001 — 观测写库失败不阻断下单
+            db.rollback()
+            logger.warning(
+                "persist pending risk close failed (session %s, %s)",
+                self.session_id, item.get("stock_code"), exc_info=True)
+
+    def _settle_pending_risk_closes(self, db, portfolio, orders) -> None:
+        """已提交的待平仓单 → 清内存态 + 标记行改为 done（撤单/成交由风控重新接管）。"""
+        for order in orders or []:
+            if not getattr(order, "_pending_risk_close", False):
+                continue
+            portfolio.clear_pending_risk_close(
+                order.strategy_id, order.stock_code, reason="已提交")
+            self._mark_pending_risk_close_row_done(
+                db, portfolio, order.strategy_id, order.stock_code)
+
+    def _mark_pending_risk_close_row_done(self, db, portfolio,
+                                          strategy_id, stock_code) -> None:
+        try:
+            row = (
+                db.query(LiveOrder)
+                .filter(
+                    LiveOrder.live_session_id == self.session_id,
+                    LiveOrder.portfolio_strategy_id == portfolio.portfolio_id,
+                    LiveOrder.strategy_id == strategy_id,
+                    LiveOrder.stock_code == stock_code,
+                    LiveOrder.order_type == _PENDING_RISK_CLOSE_ORDER_TYPE,
+                )
+                .first()
+            )
+            if row is None:
+                return
+            row.error_message = (_PENDING_RISK_CLOSE_PREFIX
+                                 + json.dumps({"state": "done"},
+                                              ensure_ascii=False))[:500]
+            db.commit()
+        except Exception:  # noqa: BLE001
+            db.rollback()
+
+    def _restore_pending_risk_closes(self, db, ports_by_id) -> int:
+        """重启恢复：按标记行重建内存待平仓状态（只填状态，不立即下单）。"""
+        restored = 0
+        try:
+            rows = (
+                db.query(LiveOrder)
+                .filter(
+                    LiveOrder.live_session_id == self.session_id,
+                    LiveOrder.order_type == _PENDING_RISK_CLOSE_ORDER_TYPE,
+                    LiveOrder.error_message.like(_PENDING_RISK_CLOSE_PREFIX + '%'),
+                )
+                .all()
+            )
+        except Exception:  # noqa: BLE001 — 未迁移/脏数据：跳过恢复
+            db.rollback()
+            return 0
+        for row in rows:
+            port = ports_by_id.get(row.portfolio_strategy_id)
+            if port is None:
+                continue
+            try:
+                raw = row.error_message[len(_PENDING_RISK_CLOSE_PREFIX):]
+                data = json.loads(raw)
+            except (TypeError, ValueError, IndexError):
+                continue
+            if not isinstance(data, dict) or data.get("state") != "pending":
+                continue      # 已收尾（done）的行不恢复
+            restored += port.restore_pending_risk_close([{
+                "strategy_id": row.strategy_id,
+                "stock_code": row.stock_code,
+                "trigger_time": row.bar_time,
+                "trigger_price": row.price,
+                "reason": row.signal_name,
+                "target_qty": row.quantity,
+                "signal_type": (data.get("signal_type") or row.signal_type),
+            }])
+        if restored:
+            logger.info(
+                "recover: 恢复待平仓风控卖单 %d 笔 (session %s)",
+                restored, self.session_id)
+        return restored
+
     def _dedupe_inflight_sells(self, portfolio: Portfolio, orders) -> list:
         """B2（2026-11-10）：同票同向在途卖单去重（对称买入侧 inflight_opens）。
 
@@ -13791,6 +14050,13 @@ class LiveEngine:
                         _o._external_signal = True
                     except Exception:  # noqa: BLE001 — 标记失败不影响提交
                         pass
+        # B（2026-12-25，默认关）：T+1 待平仓状态机——到期项无条件生成卖单（不重新
+        # 评估阈值），并入本 bar 提交链（与在途卖单去重由 _dedupe_inflight_sells 兜底）。
+        # 基线 bar（重放防呆）不注入；开关关闭时返回空列表。
+        _pending_closes = [] if baseline else self._pending_risk_close_orders(
+            portfolio, bar, orders)
+        if _pending_closes:
+            orders = list(_pending_closes) + list(orders or [])
         # 先卖后买：SELL 全部先于 BUY 提交（风控卖出优先——释放现金和持仓槽位）。
         # SELL 提交后不等待成交（回填由 _tick_deals 5s 轮询处理），BUY 随即提交——
         # BUY 审批用虚拟现金，SELL 未回填前现金未释放，BUY 可能因资金不足被拒/缩量，
@@ -13866,6 +14132,13 @@ class LiveEngine:
                 self._settle_unsubmitted_released(
                     db, portfolio,
                     [o for o in released if not any(o is f for f in failed)])
+            # B（2026-12-25，默认关）：已被提交链接受的待平仓单 → 清内存态 +
+            # 标记行收尾（未提交的留状态，次一可交易 bar 再发）。
+            if _pending_closes:
+                self._settle_pending_risk_closes(
+                    db, portfolio,
+                    [o for o in _pending_closes
+                     if not any(o is f for f in failed)])
             # 方案 E：本 bar 抬高的持仓峰值随本轮回合落库（只升不降；只写被抬高的行）
             # 本 bar 的所有信号/成交已结算，持仓集合完整 → 允许清仓删行。
             if self._flush_position_peaks(db, allow_delete=True):
@@ -17217,6 +17490,12 @@ class LiveEngine:
                 # 未发出、无重复成交风险；资金/可卖量/仓位任一放开后可安全重排
                 # （P0-1 2026-11-24：旧逻辑仅凭 deferred 行存在就判 canceled → 漏单）
                 order._safe_to_retry = True
+                # B（2026-12-25，默认关）：T+1 可卖量整单挡下的**风控**卖单落
+                # 「待平仓」状态（次一可卖时点无条件执行，不再重新评估阈值）。
+                # 非 T+1 原因（资金/仓位上限）不落状态；开关关闭时函数首行返回。
+                if order.trade_type == TradeType.SELL:
+                    self._record_pending_risk_close_block(
+                        db, portfolio, order, pos)
                 return None
             order.quantity = capped
             # 成交量约束（实盘化，对齐回测 #2）：快照合成 bar 量 × volume_limit_ratio。
@@ -21071,6 +21350,9 @@ class LiveEngine:
         成交/流水——重启 = 只重读账本，绝不因当日总资产/当日现价变化而改数。
         """
         ports_by_id = {p.portfolio_id: p for p in self.portfolios}
+        # B（2026-12-25，默认关）：恢复「待平仓」风控卖单状态（跨重启不丢止损）。
+        # 关闭时 Portfolio 侧直接返回 0，且不会写任何标记行。
+        self._restore_pending_risk_closes(db, ports_by_id)
         # 接缝锚点（见 _load_seam_anchors）：无锚点/锚点不可信时为 {}，走旧全量重放。
         anchors = self._load_seam_anchors(db, ports_by_id)
         anchored_codes: Set[str] = set()

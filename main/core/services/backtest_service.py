@@ -28,7 +28,7 @@ import pandas as pd
 import polars as pl
 from sqlalchemy.orm import Session
 
-from core.config import load_config
+from core.config import load_config, pending_risk_close_enabled
 from core.engine import period_semantics as period_sem
 from core.models import (
     StockPool, StockPoolStock, StockPoolMembership, Strategy, Formula, FormulaSignal, PortfolioStrategy,
@@ -7799,6 +7799,9 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         # 关闭时不改任何字段 → 引擎不建 book、不读分钟文件，撮合逐位等于旧行为。
         _p_cfg = resolve_participation(req, ps)
         portfolio.daily_participation_enabled = bool(_p_cfg["enabled"])
+        # B（2026-12-25，默认关）：T+1 待平仓状态机（config.tq_trade.
+        # pending_risk_close_enabled）。关闭时引擎不写不读状态，逐字等于旧行为。
+        portfolio.pending_risk_close_enabled = pending_risk_close_enabled()
         portfolio.daily_participation_ratio = Decimal(str(_p_cfg["ratio"]))
         portfolio.participation_bar_share = Decimal(str(_p_cfg["bar_share"]))
         portfolio.participation_bar_volume_factor = Decimal(

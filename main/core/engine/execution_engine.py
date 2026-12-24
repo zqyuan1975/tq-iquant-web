@@ -373,6 +373,39 @@ class ExecutionEngine:
             return 100
         return self._lot_size_of(stock_code)
 
+    def t1_sell_shortfall(self, order: OrderEvent,
+                          position: Optional[Position]) -> int:
+        """卖出单被「T+1 可卖量」挡下的股数（只读判定：不记事件、不改任何状态）。
+
+        B（2026-12-25）：回测成交步拿到 ``None`` 成交时，用它把「T+1 阻塞」从
+        其它拒单原因（停牌无价/涨跌停/资金/容量）里区分出来——只有 T+1 阻塞才落
+        「待平仓」状态（次一可卖时点无条件执行）。口径与 ``cap_quantity`` 的 SELL
+        分支同源：可卖量 = 持仓的 T+1 可用股数；不足一手（且不属清仓残仓例外）
+        即判阻塞，返回未覆盖的股数（<=0 表示未被 T+1 挡）。
+        """
+        if position is None or order.bar_time is None:
+            return 0
+        if int(getattr(position, "quantity", 0) or 0) <= 0:
+            return 0
+        try:
+            available = int(self._t1_checker.get_available_shares(
+                position, order.bar_time.date()) or 0)
+        except Exception:  # noqa: BLE001 — 判定失败不落状态（宁可不标记）
+            return 0
+        wanted = int(order.quantity or 0)
+        qty = min(wanted, available)
+        # 不足一手的清仓例外（可转债 5 张/历史残仓）在 cap_quantity 里是放行的，
+        # 此处同样不算阻塞。
+        if qty == int(position.quantity) and qty > 0 and qty < position.lot_size:
+            return 0
+        if qty >= wanted:
+            return 0
+        if qty < position.lot_size:
+            return wanted - qty
+        # 部分可卖（≥一手）：cap_quantity 会缩量成交、残量按原单回队（既有机制），
+        # 不需要待平仓状态；此处只在「可卖量连一手都不到」时判为阻塞。
+        return 0
+
     def _rec_gate(self, gate, action, order, layer, *, requested=None, final=None,
                   param_name=None, param_value=None, actual_value=None, message=None):
         self.recorder.record(
