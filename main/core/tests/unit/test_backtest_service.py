@@ -4992,6 +4992,14 @@ def test_build_pool_pit_snapshot_quality_branches(db_session):
     assert snap["quality_counts"] == {
         "month_end_snapshot": 1, "complete": 1, "unknown": 1}
 
+    # 7) TQ 同步推算口径（2026-12-25 新值）：单独标注，不并进 unknown，
+    #    也不与月末快照混同（构造数据；真实库无此值，老池结论不变）
+    _seed_rows([(c, "tq_snapshot", "TQ指数同步，生效日 2026-12-25")
+                for c in codes])
+    snap = _snap()
+    assert snap["quality"] == "tq_snapshot"
+    assert snap["quality_counts"] == {"tq_snapshot": 3}
+
 
 
 

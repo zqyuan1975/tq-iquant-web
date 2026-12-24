@@ -380,12 +380,17 @@ def _membership_start_day(db: Session, pool_id: int, code: str, day: date) -> da
 
 
 def sync_memberships(db: Session, pool_id: int, codes, source: str = "sync",
-                     day: date = None) -> dict:
+                     day: date = None, quality: str = None,
+                     note: str = None) -> dict:
     """按成分 diff 写生效区间（不 commit，由调用方提交）。
 
     新增 → ``effective_from=day`` / ``effective_to=NULL``；消失 → 给现役记录填
     ``effective_to=day``（含当日，fail-safe：同步日不因口径变化误拦）。
     已在池内且现役的记录保持原 ``effective_from``，不重开、不改写。
+
+    ``quality`` / ``note``（2026-12-25）：只写**新开区间**。TQ 指数同步传
+    ``tq_snapshot``（按同步日开区间、消失日闭合，与月末快照区分），权重快照
+    刷新传 ``month_end_snapshot``；不传则与改前一致（口径列留空）。
     """
     day = _norm_day(day) or _today()
     wanted = {str(c).strip() for c in (codes or []) if str(c or "").strip()}
@@ -433,7 +438,8 @@ def sync_memberships(db: Session, pool_id: int, codes, source: str = "sync",
         db.add(StockPoolMembership(
             pool_id=pool_id, stock_code=code,
             effective_from=min(start, day),
-            effective_to=None, source=source))
+            effective_to=None, source=source,
+            quality=quality, note=(note[:200] if note else None)))
         added += 1
     for code, row in open_by_code.items():
         if code not in wanted:

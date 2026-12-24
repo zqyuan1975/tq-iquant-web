@@ -3749,16 +3749,21 @@ def resolve_pool_pit_enabled(ps, req=None) -> bool:
 
 
 #: 成分口径四态（互不合并）：完整区间 / 月末快照推算 / 仅纳入日 / 无法判定
-QUALITY_CALIBERS = ("complete", "month_end_snapshot", "in_date_only", "unknown")
+QUALITY_CALIBERS = ("complete", "tq_snapshot", "month_end_snapshot",
+                    "in_date_only", "unknown")
 #: 混合池期次数并列时的定标签顺序：越不确定越靠前（不把混合池说满）
-QUALITY_TIE_ORDER = ("unknown", "in_date_only", "month_end_snapshot", "complete")
+#: ``tq_snapshot``（2026-12-25）：TQ 指数块按同步日开区间、消失日闭合的反推口径，
+#: 比月末快照更细但仍有时滞；存量数据无此值，老池定标签结果不变。
+QUALITY_TIE_ORDER = ("unknown", "in_date_only", "month_end_snapshot",
+                     "tq_snapshot", "complete")
 
 
 def _membership_caliber(quality, note) -> str:
     """单行成分口径：quality 列优先，NULL/空时回退 note 文本（存量行兼容）。
 
-    四态：complete（公告/精确到日的完整区间）、month_end_snapshot（拿不到调样日，
-    用相邻月末成分差反推——时滞是当初明确接受的已知代价，不能算口径未知）、
+    口径（互不合并）：complete（公告/精确到日的完整区间）、tq_snapshot（TQ 指数块
+    反推，按同步日开区间、消失日闭合）、month_end_snapshot（拿不到调样日，用相邻
+    月末成分差反推——时滞是当初明确接受的已知代价，不能算口径未知）、
     in_date_only（只有纳入日）、unknown（无法判定）。
     """
     q = str(quality or "").strip()
@@ -3773,6 +3778,8 @@ def _membership_caliber(quality, note) -> str:
         return "complete"
     if "in_date_only" in text:
         return "in_date_only"
+    if "tq_snapshot" in text:
+        return "tq_snapshot"
     return "unknown"
 
 
@@ -3781,9 +3788,10 @@ def build_pool_pit_snapshot(db: Session, ps, req, pit_enabled: bool,
     """构造 pool_timeline 参数快照（单组合与多组合共用，字段口径一致）。
 
     含 source（run_override/portfolio）、覆盖起点、区间是否开放及成分区间
-    完整度（quality = complete/month_end_snapshot/in_date_only/unknown，读
-    memberships.quality 列，NULL 时回退 note 文本兼容存量行，附 quality_counts
-    期次分布），供详情页/报告提示「等同旧口径 / 月末快照 / 仅纳入日 / 口径未知」。
+    完整度（quality = complete/tq_snapshot/month_end_snapshot/in_date_only/unknown，
+    读 memberships.quality 列，NULL 时回退 note 文本兼容存量行，附
+    quality_counts 期次分布），供详情页/报告提示「等同旧口径 / TQ 同步推算 /
+    月末快照 / 仅纳入日 / 口径未知」。
     """
     _pit_override = getattr(req, "pool_pit_enabled", None)
     # 成分口径（2026-12-24，二次修正）：quality 列优先，NULL 时回退 note 文本

@@ -216,7 +216,11 @@ def refresh_snapshot_pools(
         for code in wanted:
             db.add(StockPoolStock(pool_id=pool.id, stock_code=code,
                                   stock_name=None))
-        sync_memberships(db, pool.id, wanted, source="index_snapshot", day=day)
+        # quality（2026-12-25）：权重文件月末截面反推 → month_end_snapshot
+        # （调样日有时滞的已知口径），PIT 不再显示「口径未知」。
+        sync_memberships(db, pool.id, wanted, source="index_snapshot", day=day,
+                         quality="month_end_snapshot",
+                         note=f"月末快照推算，生效日 {day.isoformat()}")
         resolve_alerts_for_pool(db, pool.id)
         pool.synced_at = func.now()
         results.append({

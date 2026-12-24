@@ -984,8 +984,9 @@ export interface BacktestDetailItem {
     // 覆盖起点：晚于 start_date 说明此前无历史成分（fail-open 回落当前成分）
     coverage_from?: string | null
     coverage_open?: boolean
-    // 口径四态：complete=完整区间；month_end_snapshot=月末快照反推（调样日有时滞）；
-    // in_date_only=只有纳入日（已调出老成分仍按在池处理）；unknown=无法判定
+    // 口径：complete=完整区间；tq_snapshot=TQ 同步推算（同步日开区间/消失日闭合）；
+    // month_end_snapshot=月末快照反推（调样日有时滞）；in_date_only=只有纳入日
+    // （已调出老成分仍按在池处理）；unknown=无法判定
     quality?: string | null
   } | null
   // 参数与口径快照（离线报告附录用；详情页不渲染）

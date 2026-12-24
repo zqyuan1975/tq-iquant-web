@@ -219,6 +219,8 @@ def test_sync_uses_effective_day_for_snapshot_and_memberships(db, monkeypatch):
     membership = db.query(StockPoolMembership).first()
     assert membership.effective_from == target
     assert membership.effective_to is None
+    # 口径标注（2026-12-25）：TQ 反推单独值 tq_snapshot，PIT 不再「口径未知」
+    assert membership.quality == "tq_snapshot"
 
 
 def test_sync_defaults_effective_day_to_today(db, monkeypatch):

@@ -1314,6 +1314,7 @@ def _overview(detail: dict) -> str:
                 # 才是口径未知，且不得静默当成完整区间。
                 quality = {
                     "complete": "，完整区间口径（纳入/调出日齐全）",
+                    "tq_snapshot": "，TQ 同步推算口径（按同步日开区间、消失日闭合）",
                     "month_end_snapshot": "，月末快照推算口径（调样日存在时滞）",
                     "in_date_only": "，仅纳入日口径（已调出的老成分仍按在池处理）",
                 }.get(pit.get("quality"), "，口径未知")

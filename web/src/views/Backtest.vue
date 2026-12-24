@@ -260,10 +260,12 @@ const pitTimelineText = computed<string>(() => {
   if (!n) return '未生效（无历史成分，等同旧口径）'
   const start = detail.value?.record?.start_date
   const cov = pit.coverage_from
-  // 成分口径（2026-12-24）：complete=纳入/调出日齐全；month_end_snapshot=月末
-  // 快照反推（调样日存在时滞，是已知代价而非未知）；in_date_only=只有纳入日
-  // （已调出的老成分仍按在池处理）；其余（含老记录缺键）才是口径未知。
+  // 成分口径（2026-12-24/25）：complete=纳入/调出日齐全；tq_snapshot=TQ 指数块
+  // 反推（同步日开区间、消失日闭合）；month_end_snapshot=月末快照反推（调样日
+  // 存在时滞，是已知代价而非未知）；in_date_only=只有纳入日（已调出的老成分仍
+  // 按在池处理）；其余（含老记录缺键）才是口径未知。
   const q = pit.quality === 'complete' ? '，完整区间'
+    : pit.quality === 'tq_snapshot' ? '，TQ 同步推算（按同步日开区间、消失日闭合）'
     : pit.quality === 'month_end_snapshot' ? '，月末快照推算（调样日存在时滞）'
     : pit.quality === 'in_date_only' ? '，仅纳入日'
     : '，口径未知'

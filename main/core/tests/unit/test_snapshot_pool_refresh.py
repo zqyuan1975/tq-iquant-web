@@ -84,6 +84,8 @@ def test_refresh_seeds_three_pools_with_snapshot_day(db, tmp_path):
     assert membership.effective_from == date(2026, 11, 30)
     assert membership.effective_to is None
     assert membership.source == "index_snapshot"
+    # 口径标注（2026-12-25）：权重文件月末截面 → month_end_snapshot
+    assert membership.quality == "month_end_snapshot"
 
 
 def test_same_file_does_not_bump_version(db, tmp_path):

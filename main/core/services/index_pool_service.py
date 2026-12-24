@@ -201,7 +201,11 @@ def sync_index_pools(
                                   stock_name=r["stock_name"] or None))
         # J7 时点成员区间：指数调样也进 memberships（原来只有通达信同步写），
         # 组合开 pool_pit_enabled 才能按调样日切成分，PIT 回测/实盘不前视。
-        sync_memberships(db, p.id, wanted_codes, source="index_sync", day=day)
+        # quality（2026-12-25）：TQ 反推区间单独标注 tq_snapshot，PIT 不再一律
+        # 「口径未知」，也与月末快照（month_end_snapshot）区分开。
+        sync_memberships(db, p.id, wanted_codes, source="index_sync", day=day,
+                         quality="tq_snapshot",
+                         note=f"TQ指数同步，生效日 {day.isoformat()}")
         p.synced_at = func.now()
         results.append({
             "id": p.id, "code": p.code, "name": p.name,
