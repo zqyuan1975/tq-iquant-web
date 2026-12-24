@@ -11,7 +11,7 @@ _DIST_EXISTS = (Path(__file__).resolve().parents[3] / "web" / "dist").exists()
 @pytest.mark.anyio
 async def test_health():
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
         resp = await client.get("/health")
         assert resp.status_code == 200
         body = resp.json()
@@ -28,7 +28,7 @@ async def test_health():
 async def test_spa_fallback_serves_index_html_for_frontend_routes():
     """前端路由（如 /dashboard）刷新 → 回退 index.html，而非 {"detail":"Not Found"}。"""
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
         resp = await client.get("/dashboard")
         assert resp.status_code == 200
         assert "text/html" in resp.headers.get("content-type", "")
@@ -40,7 +40,7 @@ async def test_spa_fallback_serves_index_html_for_frontend_routes():
 async def test_health_serves_spa_index_for_browser_navigation():
     """浏览器地址栏访问 /health（Accept 含 text/html）→ 前端 index.html，不再被 JSON 挡住。"""
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
         resp = await client.get(
             "/health",
             headers={"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"},
@@ -54,7 +54,7 @@ async def test_health_serves_spa_index_for_browser_navigation():
 async def test_health_still_json_for_probes():
     """探针 / curl（Accept: */*、application/json 或缺省）仍拿原 JSON，字段不变。"""
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
         for accept in ("*/*", "application/json", None):
             headers = {"Accept": accept} if accept else {}
             resp = await client.get("/health", headers=headers)
@@ -71,7 +71,7 @@ async def test_health_still_json_for_probes():
 async def test_api_health_returns_same_json_even_for_browser_accept():
     """/api/health 是纯 JSON 冗余入口：字段与 /health 一致，且不参与内容协商。"""
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
         plain = await client.get("/health")
         api = await client.get("/api/health", headers={"Accept": "text/html"})
         assert api.status_code == 200
@@ -91,7 +91,7 @@ async def test_unknown_api_path_still_returns_json_404():
     都要走同一 envelope（POST 以前会被 StaticFiles 判成 405）。
     """
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
         cases = [
             ("GET", "/api/definitely-not-a-route-xyz"),
             ("POST", "/api/definitely-not-a-route-xyz"),
@@ -112,7 +112,7 @@ async def test_unknown_api_path_still_returns_json_404():
 async def test_auto_shutdown_endpoints_return_ok():
     """心跳/关闭/退出接口在开发模式（未 arm）下安全 no-op 并返回 ok。"""
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
         for method, url in [("GET", "/api/system/heartbeat"),
                             ("POST", "/api/system/heartbeat"),  # sendBeacon 固定 POST
                             ("POST", "/api/system/closing"),
@@ -172,6 +172,6 @@ async def test_debug_path_not_exposed_with_default_config():
         pytest.skip("本机 config.yaml 显式开启 debug，跳过默认关闭断言")
     assert all(getattr(r, "path", "") != "/debug-path" for r in app.routes)
     transport = ASGITransport(app=app)
-    async with AsyncClient(transport=transport, base_url="http://test") as client:
+    async with AsyncClient(transport=transport, base_url="http://testserver") as client:
         resp = await client.get("/debug-path")
         assert '"argv0"' not in resp.text

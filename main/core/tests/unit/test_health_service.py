@@ -253,7 +253,7 @@ def test_health_overview_api(monkeypatch):
 
     async def _call():
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as c:
+        async with AsyncClient(transport=transport, base_url="http://testserver") as c:
             return await c.get("/api/system/health-overview")
 
     body = asyncio.run(_call()).json()

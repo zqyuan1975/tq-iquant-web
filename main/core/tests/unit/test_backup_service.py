@@ -306,7 +306,7 @@ def test_backup_api_returns_record_and_error(monkeypatch):
 
     async def _call():
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as c:
+        async with AsyncClient(transport=transport, base_url="http://testserver") as c:
             return await c.get("/api/system/backup"), await c.post("/api/system/backup")
 
     import asyncio
@@ -332,7 +332,7 @@ def test_backup_api_reports_failure(monkeypatch):
 
     async def _call():
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as c:
+        async with AsyncClient(transport=transport, base_url="http://testserver") as c:
             return await c.post("/api/system/backup")
 
     import asyncio
@@ -512,7 +512,7 @@ def test_verify_and_restore_api(monkeypatch):
 
     async def _call():
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as c:
+        async with AsyncClient(transport=transport, base_url="http://testserver") as c:
             return (await c.get("/api/system/backup/records"),
                     await c.post("/api/system/backup/verify",
                                  json={"path": "data/backup/x.db"}),
@@ -542,7 +542,7 @@ def test_restore_api_reports_refusal(monkeypatch):
 
     async def _call():
         transport = ASGITransport(app=app)
-        async with AsyncClient(transport=transport, base_url="http://test") as c:
+        async with AsyncClient(transport=transport, base_url="http://testserver") as c:
             return (await c.post("/api/system/backup/verify",
                                  json={"path": "nope.db"}),
                     await c.post("/api/system/backup/restore",
