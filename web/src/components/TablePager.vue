@@ -17,7 +17,10 @@ function onSize(e: Event) { emit('update:pageSize', Number((e.target as HTMLSele
       <option v-for="s in SIZE_OPTIONS" :key="s" :value="s">{{ s === 0 ? '全部' : s + ' 条/页' }}</option>
     </select>
     <button class="tp-prev page-btn" :disabled="page <= 1" @click="emit('update:page', page - 1)">上一页</button>
-    <span class="page-info">第 {{ page }} / {{ totalPages }} 页 · 共 {{ displayedCount }} 条</span>
+    <span class="page-info">
+      第 {{ page }} / {{ totalPages }} 页 · 共 {{ displayedCount }} 条<template
+        v-if="displayedCount !== totalCount">（筛选后；全部 {{ totalCount }} 条）</template>
+    </span>
     <button class="tp-next page-btn" :disabled="page >= totalPages" @click="emit('update:page', page + 1)">下一页</button>
   </div>
 </template>

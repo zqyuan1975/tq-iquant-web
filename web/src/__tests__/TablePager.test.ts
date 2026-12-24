@@ -20,4 +20,10 @@ describe('TablePager', () => {
     await w.find('select').setValue('50')
     expect(w.emitted('update:pageSize')![0]).toEqual([50])
   })
+  it('筛选后同时给出筛选条数与全部条数', () => {
+    const w = mount(TablePager, { props: { page: 1, pageSize: 20, totalPages: 1, displayedCount: 7, totalCount: 95 } })
+    expect(w.text()).toContain('共 7 条')
+    expect(w.text()).toContain('筛选后')
+    expect(w.text()).toContain('全部 95 条')
+  })
 })
