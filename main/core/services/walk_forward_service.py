@@ -9,8 +9,10 @@
 
 summary_json：{"windows": [{index, train, test, record_id, is_cagr, oos_cagr,
 oos_return, oos_benchmark_return, gate, error?}, ...],
-"windows_passed": "k/n", "windows_failed": n, "windows_errored": n,
-"overall_pass": 全窗 passed 才 True}。
+"windows_passed": "k/n", "windows_rejected": n, "windows_unevaluated": n,
+"windows_errored": n, "overall_pass": 全窗 passed 才 True}。
+门槛状态只有 passed / rejected / None（见 oos_gate），rejected=未过门槛，
+unevaluated=数据不足未评估（与出错分开计）。
 
 并发：路由层持回测并发槽一次（整轮 WF 互斥单跑回测）；内部逐窗串行调
 run_backtest（服务层本身不持锁，锁在 API 路由层）。
@@ -184,14 +186,21 @@ def run_walk_forward(db: Session, ps: PortfolioStrategy, req) -> dict:
 
     n = len(window_summaries)
     overall_pass = passed == n and n > 0
-    # W5-L5：暴露失败/出错窗口计数，避免"k/n 通过"掩盖个别窗口异常。
-    n_failed = sum(1 for e in window_summaries if e["gate"]["status"] == "failed")
+    # W5-L5：暴露被拒/未评估/出错窗口计数，避免"k/n 通过"掩盖个别窗口异常。
+    # 2026-12-24 修复：evaluate_oos_gate 只会返回 passed / rejected / None，
+    # 原来统计的 "failed" 结构上恒为 0（前端"失败 0"是误报）。未评估（None，
+    # 如样本外数据不足/基准缺失）与出错（子回测异常）分开计数，互不吞并。
+    n_rejected = sum(1 for e in window_summaries if e["gate"]["status"] == "rejected")
+    n_unevaluated = sum(
+        1 for e in window_summaries
+        if e["gate"]["status"] is None and not e.get("error"))
     n_errored = sum(1 for e in window_summaries if e.get("error"))
     run.status = "completed"
     run.summary_json = json.dumps({
         "windows": window_summaries,
         "windows_passed": f"{passed}/{n}",
-        "windows_failed": n_failed,
+        "windows_rejected": n_rejected,
+        "windows_unevaluated": n_unevaluated,
         "windows_errored": n_errored,
         "overall_pass": overall_pass,
     }, ensure_ascii=False)

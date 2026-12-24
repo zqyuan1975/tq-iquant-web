@@ -151,7 +151,8 @@ function poolName(id: number): string {
 // 结果判读：把窗口表换算成可决策的结论（全窗通过与否 / 样本外超额 / 训练→验证衰减）。
 const readout = computed(() => {
   const summary = detail.value?.summary
-  const ws = (summary?.windows ?? []).filter((w) => !w.error)
+  const all = summary?.windows ?? []
+  const ws = all.filter((w) => !w.error)
   const cagrPairs = ws.filter((w) => w.is_cagr !== null && w.oos_cagr !== null)
   const exPairs = ws.filter((w) => w.oos_return !== null && w.oos_benchmark_return !== null)
   const mean = (xs: number[]) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : null)
@@ -161,12 +162,21 @@ const readout = computed(() => {
   // >0 表示验证段年化低于训练段，即参数存在时效衰减
   const decay = avgIs !== null && avgOos !== null ? avgIs - avgOos : null
 
+  // 未过门槛 / 未评估 / 出错三分：门槛状态只有 passed/rejected/未评估，
+  // 后端 summary 计数缺失（旧记录）时按窗口表现算，避免再出现"失败 0"的误导。
+  const nRejected = summary?.windows_rejected
+    ?? all.filter((w) => w.gate.status === 'rejected').length
+  const nUnevaluated = summary?.windows_unevaluated
+    ?? ws.filter((w) => w.gate.status === null).length
+  const nErrored = summary?.windows_errored
+    ?? all.filter((w) => w.error).length
+
   let level: 'good' | 'warn' | 'bad' = 'warn'
   let verdict = '窗口数据不足，暂无法判读'
   if (summary && ws.length) {
     if (!summary.overall_pass) {
       level = 'bad'
-      verdict = `存在未通过窗口（${summary.windows_passed} 通过，失败 ${summary.windows_failed} / 出错 ${summary.windows_errored}）：参数在后续时段失效或过拟合，建议缩短回看窗口、减少参数数量后再验证。`
+      verdict = `存在未通过窗口（${summary.windows_passed} 通过，未过门槛 ${nRejected} / 未评估 ${nUnevaluated} / 出错 ${nErrored}）：参数在后续时段失效或过拟合，建议缩短回看窗口、减少参数数量后再验证。`
     } else if (avgEx !== null && avgEx <= 0) {
       level = 'warn'
       verdict = '全窗过门槛，但样本外平均未跑赢基准：门槛只防时段崩塌，不证明存在超额收益，实盘应按更低预期配置。'
@@ -175,7 +185,10 @@ const readout = computed(() => {
       verdict = '全窗通过且样本外平均跑赢基准：参数在各验证时段表现稳定，可作为实盘候选。'
     }
   }
-  return { avgIs, avgOos, avgEx, decay, level, verdict, windows: ws.length }
+  return {
+    avgIs, avgOos, avgEx, decay, level, verdict,
+    windows: ws.length, nRejected, nUnevaluated, nErrored,
+  }
 })
 
 onMounted(load)
@@ -230,8 +243,15 @@ onMounted(load)
         <span v-if="detail.summary" class="badge" :class="detail.summary.overall_pass ? 'badge-green' : 'badge-red'">
           {{ detail.summary.overall_pass ? '全窗通过' : '未全通过' }} {{ detail.summary.windows_passed }}
         </span>
-        <span v-if="detail.summary && (detail.summary.windows_failed > 0 || detail.summary.windows_errored > 0)" class="badge badge-red">
-          失败 {{ detail.summary.windows_failed }} / 出错 {{ detail.summary.windows_errored }}
+        <span v-if="detail.summary && readout.nRejected > 0" class="badge badge-red">
+          未过门槛 {{ readout.nRejected }}
+        </span>
+        <span v-if="detail.summary && readout.nUnevaluated > 0" class="badge badge-gray"
+              title="样本外数据不足或基准缺失，门槛无法评估（不算通过也不算拒绝）">
+          未评估 {{ readout.nUnevaluated }}
+        </span>
+        <span v-if="detail.summary && readout.nErrored > 0" class="badge badge-red">
+          出错 {{ readout.nErrored }}
         </span>
       </div>
       <div v-if="detail.error_message" style="color:var(--red);margin-bottom:8px">{{ detail.error_message }}</div>

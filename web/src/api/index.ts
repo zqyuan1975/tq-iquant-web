@@ -2197,7 +2197,10 @@ export interface WalkForwardWindow {
 export interface WalkForwardSummary {
   windows: WalkForwardWindow[]
   windows_passed: string  // "k/n"
-  windows_failed: number   // W5-L5 失败窗口数
+  /** 未过门槛窗口数（gate.status === 'rejected'）。旧记录缺该键，按 windows 现算。 */
+  windows_rejected?: number
+  /** 数据不足未评估窗口数（gate.status === null 且未出错）。旧记录缺该键。 */
+  windows_unevaluated?: number
   windows_errored: number  // W5-L5 出错窗口数
   overall_pass: boolean
 }
