@@ -326,8 +326,9 @@ def test_drift_detects_exit_mode_mismatch():
     session_row = db.query(LiveSession).filter_by(id=info["id"]).first()
     drift = svc.compute_params_drift(db, session_row)
     assert drift["drifted"] is True
-    assert {f["field"] for f in drift["fields"]} >= {
-        "exit_mode", "time_stop_bars"}
+    # 跨模式（live vs hybrid）只报 exit_mode：天数在两种模式下语义不同，
+    # 再报 time_stop_bars 是重复归因，会把真实原因掩盖成两条。
+    assert {f["field"] for f in drift["fields"]} == {"exit_mode"}
     assert drift["block_enabled"] is False
 
 

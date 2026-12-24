@@ -185,3 +185,47 @@ def test_params_drift_block_switch_returns_409(db_session, monkeypatch):
     assert err is not None and err[0] == 409
     assert err[2]["rule"] == "params_drift"
     assert any(f["field"] == "initial_capital" for f in err[2]["fields"])
+
+
+# ---------------------------------------------------------------------------
+# 退出模式漂移（2026-12-24）：子记录不再恒 live；跨模式不重复报天数
+# ---------------------------------------------------------------------------
+def _set_session_exit_mode(db, session, mode, bars):
+    session.exit_mode = mode
+    session.time_stop_bars = bars
+    db.commit()
+
+
+def test_exit_mode_same_mode_and_bars_no_drift(db_session):
+    ps = _mk_ps(db_session)
+    rec = _mk_record(db_session, ps.id,
+                     {"exit_mode": "hybrid", "time_stop_bars": 20})
+    session = _mk_session(db_session, rec.id)
+    _set_session_exit_mode(db_session, session, "hybrid", 20)
+    drift = svc.compute_params_drift(db_session, session)
+    assert drift["checked"] is True
+    assert drift["drifted"] is False and drift["fields"] == []
+
+
+def test_exit_mode_cross_mode_reports_mode_only(db_session):
+    """快照 live / 会话 hybrid：只报 exit_mode，不再额外报 time_stop_bars
+    （天数跨模式天然不等，重复报会把真实原因掩盖成两条）。"""
+    ps = _mk_ps(db_session)
+    rec = _mk_record(db_session, ps.id,
+                     {"exit_mode": "live", "time_stop_bars": None})
+    session = _mk_session(db_session, rec.id)
+    _set_session_exit_mode(db_session, session, "hybrid", 20)
+    drift = svc.compute_params_drift(db_session, session)
+    assert [f["field"] for f in drift["fields"]] == ["exit_mode"]
+
+
+def test_exit_mode_same_mode_bars_differs_reports_bars(db_session):
+    ps = _mk_ps(db_session)
+    rec = _mk_record(db_session, ps.id,
+                     {"exit_mode": "hybrid", "time_stop_bars": 20})
+    session = _mk_session(db_session, rec.id)
+    _set_session_exit_mode(db_session, session, "hybrid", 30)
+    drift = svc.compute_params_drift(db_session, session)
+    assert [f["field"] for f in drift["fields"]] == ["time_stop_bars"]
+    assert drift["fields"][0]["snapshot"] == "20"
+    assert drift["fields"][0]["current"] == "30"

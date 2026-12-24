@@ -4,7 +4,7 @@
 两个组合各自保留 Account，但资金审批用「Σcash − Σ在途BUY」的共享可用额；
 成交时跨组合转账保持 Σ 现金守恒。默认单组合路径不调用本方法，故既有行为不变。
 """
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 
 import polars as pl
@@ -31,7 +31,8 @@ def _klines(code=CODE):
     return {code: {"1d": df}}
 
 
-def _portfolio(pid, sid, capital, ratio="1", fixed=False, cash=None):
+def _portfolio(pid, sid, capital, ratio="1", fixed=False, cash=None,
+               exit_mode="live", time_stop_bars=None, stop_loss="0.5"):
     pm = PortfolioRiskManager(
         max_drawdown=Decimal("0.5"), daily_loss_limit=Decimal("0.5"))
     port = Portfolio(
@@ -49,8 +50,9 @@ def _portfolio(pid, sid, capital, ratio="1", fixed=False, cash=None):
          "trigger_value": 1},
     ]
     ctx.strategy_risk = StrategyRiskManager(
-        stop_loss_ratio=Decimal("0.5"), take_profit_ratio=Decimal("0.9"),
-        trailing_stop_ratio=Decimal("0"))
+        stop_loss_ratio=Decimal(stop_loss), take_profit_ratio=Decimal("0.9"),
+        trailing_stop_ratio=Decimal("0"),
+        exit_mode=exit_mode, time_stop_bars=time_stop_bars)
     port.strategies.append(ctx)
     return port
 
@@ -194,4 +196,45 @@ def test_capital_pool_increases_deployable_cash_vs_independent():
         capital_pool_plan={"enabled": True, "max_share": "1.0"})
     assert len(pooled[2]["trades"]) == 1
     assert q1.account.cash + q2.account.cash >= 0
+
+
+# ---------------- 退出模式（exit_mode）逐组合生效 ----------------
+def _drop_klines(code=CODE):
+    """买入日 10 元后横盘微跌：止损阈值 5% 未触发；多给一根 bar 让风控卖单成交。"""
+    df = pl.DataFrame({
+        "datetime": [datetime(2026, 7, 29), datetime(2026, 7, 30),
+                     datetime(2026, 7, 31), datetime(2026, 8, 3)],
+        "Open": [Decimal("10"), Decimal("9.8"), Decimal("9.6"), Decimal("9.5")],
+        "High": [Decimal("10.2"), Decimal("9.9"), Decimal("9.7"), Decimal("9.6")],
+        "Low": [Decimal("9.9"), Decimal("9.5"), Decimal("9.4"), Decimal("9.4")],
+        "Close": [Decimal("10"), Decimal("9.7"), Decimal("9.5"), Decimal("9.5")],
+        "Volume": [5_000_000, 5_000_000, 5_000_000, 5_000_000],
+    })
+    return {code: {"1d": df}}
+
+
+def test_run_multi_applies_per_portfolio_exit_mode():
+    """同一时间轴下各组合按自己的 exit_mode 出场：跌幅未达止损阈值，
+    live 持有到期，hybrid 在买入次一交易日按 time_stop 平仓。"""
+    live = _portfolio(1, 1, "100000", stop_loss="0.05", exit_mode="live")
+    hybrid = _portfolio(2, 2, "100000", stop_loss="0.05",
+                        exit_mode="hybrid", time_stop_bars=1)
+    cache = {
+        (1, CODE, datetime(2026, 7, 29)): [{"name": "open_sig", "value": 1}],
+        (2, CODE, datetime(2026, 7, 29)): [{"name": "open_sig", "value": 1}],
+    }
+    result = BacktestEngine().run_multi(
+        [live, hybrid], klines=_drop_klines(), signal_cache=cache)
+
+    # live：只买不卖（止损阈值 50% 未触发，且无时间止损）
+    live_trades = result[1]["trades"]
+    assert len(live_trades) == 1
+    assert live_trades[0].signal_name == "open_sig"
+
+    # hybrid：买入 + 到期平仓（time_stop，风控卖单下一根 bar 成交），不是止损
+    hybrid_trades = result[2]["trades"]
+    assert len(hybrid_trades) == 2
+    sell = hybrid_trades[-1]
+    assert sell.signal_name == "time_stop"
+    assert sell.trade_time.date() == date(2026, 8, 3)
 
