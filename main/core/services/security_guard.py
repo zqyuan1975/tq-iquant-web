@@ -83,9 +83,34 @@ def _known_external_hosts() -> Tuple[set, set]:
 
 
 # vendor 完整性守护：动态发现全部 .py 文件（不硬编码清单）
+#: vendored 缠论目录缺省值（与 core.config._defaults() 的 chan.vendor_dir 一致）
+_VENDOR_DIR_DEFAULT = "vendor/chan_v12"
+
+
+def _vendor_rel() -> str:
+    """``chan.vendor_dir`` 的配置写法（缺键/空/读取异常 → 回落缺省值）。"""
+    try:
+        cfg = load_config() or {}
+        raw = str(((cfg.get("chan") or {}).get("vendor_dir")) or "")
+    except Exception:  # noqa: BLE001 — 配置读失败按缺省值守护，不致命
+        raw = ""
+    return raw.strip() or _VENDOR_DIR_DEFAULT
+
+
+def _vendor_dir() -> Path:
+    """vendored 缠论实际目录（相对路径锚定 ``MAIN``，绝对路径原样使用）。
+
+    必须与缠论线读同一份配置：这里若写死 ``MAIN/vendor/chan_v12``，配置改了
+    vendor 位置后指纹校验会对着不存在的目录恒报「未部署」→ 整条 vendor 完整性
+    守护静默失效（2026-12-24 审计）。
+    """
+    path = Path(_vendor_rel())
+    return path if path.is_absolute() else MAIN / path
+
+
 def _vendor_files() -> List[Path]:
-    """vendor/chan_v12/ 下全部 .py 文件（排除 state/tool-results/缓存）。"""
-    vendor = MAIN / "vendor/chan_v12"
+    """vendored 缠论目录下全部 .py 文件（排除 state/tool-results/缓存）。"""
+    vendor = _vendor_dir()
     if not vendor.is_dir():
         return []
     out = []
@@ -210,8 +235,9 @@ def check_vendor_integrity() -> Dict[str, Any]:
     """vendored 缠论代码完整性：全部 .py 文件 SHA256 与上次快照比对（漂移→警告级）。"""
     files = _vendor_files()
     if not files:
-        return {"ok": True, "detail": "vendor/chan_v12 不存在（未部署缠论线）", "level": "info"}
-    vendor_dir = MAIN / "vendor/chan_v12"
+        return {"ok": True,
+                "detail": f"{_vendor_rel()} 不存在（未部署缠论线）", "level": "info"}
+    vendor_dir = _vendor_dir()
     fp = _load_fingerprints()
     changed = []
     for p in files:

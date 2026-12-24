@@ -70,6 +70,47 @@ def test_vendor_fingerprint_keys_not_collide(tmp_path, monkeypatch):
     assert "指纹一致" in second["detail"]
 
 
+def test_vendor_dir_follows_config_chan_vendor_dir(tmp_path, monkeypatch):
+    """``chan.vendor_dir`` 生效：改配置后指纹守护盯的是新目录（不再写死默认值）。"""
+    main_dir = tmp_path / "main"
+    main_dir.mkdir()
+    vendor = tmp_path / "elsewhere" / "chan_v9"
+    vendor.mkdir(parents=True)
+    (vendor / "mod.py").write_text("# vendored\n", encoding="utf-8")
+    monkeypatch.setattr(sg, "MAIN", main_dir)
+    monkeypatch.setattr(sg, "_FINGERPRINT_FILE", tmp_path / "fp.json")
+    monkeypatch.setattr(
+        sg, "load_config", lambda: {"chan": {"vendor_dir": str(vendor)}})
+
+    assert sg._vendor_dir() == vendor  # 绝对路径原样使用
+    first = sg.check_vendor_integrity()
+    assert first["ok"] is True  # 首次登记
+    second = sg.check_vendor_integrity()
+    assert second["ok"] is True and "1 文件指纹一致" in second["detail"]
+
+
+def test_vendor_dir_falls_back_to_default_when_config_missing(tmp_path, monkeypatch):
+    """缺键/空串 → 回落 ``vendor/chan_v12``；相对路径锚定 ``MAIN``。"""
+    vendor = tmp_path / "vendor" / "chan_v12"
+    vendor.mkdir(parents=True)
+    (vendor / "a.py").write_text("# a\n", encoding="utf-8")
+    monkeypatch.setattr(sg, "MAIN", tmp_path)
+    monkeypatch.setattr(sg, "_FINGERPRINT_FILE", tmp_path / "fp.json")
+
+    for cfg in ({}, {"chan": {}}, {"chan": {"vendor_dir": ""}},
+                {"chan": {"vendor_dir": "  "}}):
+        monkeypatch.setattr(sg, "load_config", lambda cfg=cfg: cfg)
+        assert sg._vendor_dir() == vendor, cfg
+
+    # 配置成相对路径时锚定 MAIN，而不是当前工作目录
+    monkeypatch.setattr(
+        sg, "load_config", lambda: {"chan": {"vendor_dir": "lib/chan_v9"}})
+    assert sg._vendor_dir() == tmp_path / "lib" / "chan_v9"
+
+    monkeypatch.setattr(sg, "load_config", lambda: {"chan": {}})
+    assert sg.check_vendor_integrity()["ok"] is True
+
+
 def test_security_preflight_blocks_only_on_critical(monkeypatch):
     """critical 项才拦（返回 409 文案），warning 项放行。"""
     monkeypatch.delenv("TQ_SECURITY_CHECK_DISABLED", raising=False)
