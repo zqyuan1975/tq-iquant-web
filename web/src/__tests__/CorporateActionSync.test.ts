@@ -2,18 +2,20 @@ import { mount, flushPromises } from '@vue/test-utils'
 import { describe, expect, it, vi, beforeEach } from 'vitest'
 import CorporateActionSync from '../views/CorporateActionSync.vue'
 
-const { mockApiGet, mockApiPut, mockApiDelete, mockDiagnostics, mockAudit } = vi.hoisted(() => ({
+const { mockApiGet, mockApiPut, mockApiDelete, mockDiagnostics, mockAudit, mockBatch } = vi.hoisted(() => ({
   mockApiGet: vi.fn(),
   mockApiPut: vi.fn(),
   mockApiDelete: vi.fn(),
   mockDiagnostics: vi.fn(),
   mockAudit: vi.fn(),
+  mockBatch: vi.fn(),
 }))
 
 vi.mock('../api', () => ({
   api: { get: mockApiGet, post: vi.fn(), put: mockApiPut, delete: mockApiDelete },
   getCorporateActionDiagnostics: mockDiagnostics,
   getCADiagnostics: mockAudit,
+  batchCorporateActions: mockBatch,
 }))
 
 const coverage = {
@@ -199,6 +201,49 @@ describe('CorporateActionSync — 除权事件诊断入口（2026-11-30 体检�
     await flushPromises()
     expect(mockApiDelete).toHaveBeenCalledWith('/corporate-actions/9')
     vi.unstubAllGlobals()
+  })
+
+  it('批量录入走 items 契约，成功按 created 计数', async () => {
+    mockBatch.mockResolvedValue({ created: 2 })
+    const w = mount(CorporateActionSync)
+    await flushPromises()
+
+    await w.find('textarea').setValue('600011,dividend,2026-06-15,0.35,,\n600011,split,2026-06-15,,0.3,')
+    const btn = w.findAll('button').find(b => b.text() === '批量录入')
+    await btn!.trigger('click')
+    await flushPromises()
+
+    const rows = mockBatch.mock.calls[0][0] as Array<Record<string, unknown>>
+    expect(rows).toHaveLength(2)
+    expect(rows[0]).toMatchObject({ code: '600011', event_type: 'dividend', cash_per_share: 0.35 })
+    expect(w.text()).toContain('created=2')
+    w.unmount()
+  })
+
+  it('批量录入 422 时逐行列出失败行与原因', async () => {
+    const err = new Error('批量导入存在非法行，整批已回滚') as Error & { response?: unknown }
+    err.response = {
+      data: {
+        code: 422,
+        message: '批量导入存在非法行，整批已回滚',
+        data: { errors: [{ row: 2, reason: 'code 不能为空' }] },
+      },
+    }
+    mockBatch.mockRejectedValue(err)
+    const w = mount(CorporateActionSync)
+    await flushPromises()
+
+    await w.find('textarea').setValue('600011,dividend,2026-06-15,0.35,,\n,dividend,2026-06-15,,,')
+    const btn = w.findAll('button').find(b => b.text() === '批量录入')
+    await btn!.trigger('click')
+    await flushPromises()
+
+    const box = w.find('[data-test="ca-batch-errors"]')
+    expect(box.exists()).toBe(true)
+    expect(box.text()).toContain('第 2 行')
+    expect(box.text()).toContain('code 不能为空')
+    expect(w.text()).toContain('整批已回滚')
+    w.unmount()
   })
 
   it('覆盖边界按年条数改为网格展示', async () => {

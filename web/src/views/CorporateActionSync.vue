@@ -444,9 +444,11 @@ async function runDiagnostics() {
 const batchText = ref('')
 const batchBusy = ref(false)
 const batchMsg = ref('')
+// 逐行失败明细：后端 code=422 时把 [{row, reason}] 放在 data.errors
+const batchErrors = ref<Array<{ row: number; reason: string }>>([])
 async function doBatch() {
   if (!batchText.value.trim()) { batchMsg.value = '请粘贴 CSV 行'; return }
-  batchBusy.value = true; batchMsg.value = ''
+  batchBusy.value = true; batchMsg.value = ''; batchErrors.value = []
   try {
     const lines = batchText.value.trim().split('\n').filter(l => l.trim())
     const rows = lines.map(l => {
@@ -458,7 +460,16 @@ async function doBatch() {
     const r = await batchCorporateActions(rows)
     batchMsg.value = `批量录入完成（created=${r.created ?? 0}）`
     batchText.value = ''
-  } catch (e: any) { batchMsg.value = e?.message || '批量录入失败' }
+  } catch (e: any) {
+    const detail = e?.response?.data?.data?.errors
+    if (Array.isArray(detail) && detail.length) {
+      batchErrors.value = detail.map((x: any) => ({
+        row: Number(x?.row) || 0,
+        reason: String(x?.reason ?? '原因未知'),
+      }))
+    }
+    batchMsg.value = e?.message || '批量录入失败'
+  }
   finally { batchBusy.value = false }
 }
 </script>
@@ -886,6 +897,10 @@ async function doBatch() {
           {{ batchBusy ? '录入中…' : '批量录入' }}
         </button>
         <span v-if="batchMsg" style="font-size:12px;margin-left:8px;color:var(--ink-soft)">{{ batchMsg }}</span>
+      </div>
+      <div v-if="batchErrors.length" style="margin-top:6px;font-size:12px;color:var(--red)"
+           data-test="ca-batch-errors">
+        <div v-for="err in batchErrors" :key="err.row">第 {{ err.row }} 行：{{ err.reason }}</div>
       </div>
     </div>
   </div>
