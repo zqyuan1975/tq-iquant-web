@@ -964,6 +964,131 @@ def _execution_audit_section(detail: dict) -> str:
     return _section("成交假设审计", "".join(body))
 
 
+def _participation_section(detail: dict) -> str:
+    """每日参与率成交模型（成交现实性）：与详情页同口径。
+
+    数据来自 ``validation_json["participation"]``（引擎 ``ParticipationBook.result()``
+    原样冻结），报告只做格式化，不另算任何指标；未开启该模型的记录（或老记录）
+    没有该键，整块不渲染。
+    """
+    stats = ((detail.get("record") or {}).get("validation") or {}).get("participation")
+    if not isinstance(stats, dict) or not stats:
+        return ""
+
+    def _int(v: Any) -> str:
+        if v is None or v == "":
+            return "—"
+        try:
+            return f"{int(float(v)):,}"
+        except (TypeError, ValueError):
+            return "—"
+
+    def _of(v: Any, unit: str, digits: int = 0) -> str:
+        return "—" if v is None or v == "" else f"{num(v, digits)} {unit}"
+
+    def _ratio(a: Any, b: Any) -> str:
+        try:
+            a_f, b_f = float(a), float(b)
+        except (TypeError, ValueError):
+            return "—"
+        return pct(a_f / b_f) if b_f > 0 else "—"
+
+    def _rng(prefix: str, digits: int = 3) -> str:
+        return " / ".join(
+            pct(stats.get(f"{prefix}{k}"), digits) for k in ("p50", "p90", "max"))
+
+    gran = str(stats.get("intraday_granularity") or "")
+    signals_total = stats.get("signals_total")
+    sell_signals_total = stats.get("sell_signals_total")
+
+    param_rows = [
+        ["日级参与率", pct(stats.get("daily_participation_ratio"))],
+        ["日内粒度 / bar 分摊比例",
+         "%s / %s" % (esc({"5m": "5 分钟", "1m": "1 分钟"}.get(gran, gran or "—")),
+                      pct(stats.get("participation_bar_share")))],
+        ["单 bar 物理上限 k / 最小切片金额",
+         "%s / %s" % (_of(stats.get("participation_bar_volume_factor"), "×", 2),
+                      _of(stats.get("participation_min_slice_amount"), "元", 2))],
+        ["残量最大顺延", _of(stats.get("participation_max_days"), "个交易日")],
+    ]
+
+    side_rows = [
+        ["完成信号 / 完成率（笔）",
+         "买入 %s / %s 笔（%s）" % (_int(stats.get("completed_signals")),
+                                _int(signals_total),
+                                _ratio(stats.get("completed_signals"), signals_total)),
+         "卖出 %s / %s 笔（%s）" % (_int(stats.get("sell_completed_signals")),
+                                _int(sell_signals_total),
+                                _ratio(stats.get("sell_completed_signals"),
+                                       sell_signals_total))],
+        ["成交笔数 / 成交天数",
+         "%s / %s" % (_int(stats.get("fill_trades")), _int(stats.get("fill_days"))),
+         "%s / %s" % (_int(stats.get("sell_fill_trades")), _int(stats.get("sell_fill_days")))],
+        ["平均成交天数",
+         _of(stats.get("avg_fill_days"), "天", 2),
+         _of(stats.get("sell_avg_fill_days"), "天", 2)],
+        ["完成率（股数）", "—",
+         _ratio(stats.get("sell_filled_qty"), stats.get("sell_requested_qty"))],
+        ["成交股数", _of(stats.get("filled_qty"), "股"),
+         _of(stats.get("sell_filled_qty"), "股")],
+        ["残量过期（笔 / 股）",
+         "%s / %s" % (_int(stats.get("expired_signals")), _int(stats.get("expired_qty"))),
+         "%s / %s" % (_int(stats.get("sell_expired_signals")),
+                      _int(stats.get("sell_expired_qty")))],
+        ["作废（卖出/风控/清仓） / 不可卖",
+         "%s 笔" % _int(stats.get("cancelled_signals")),
+         "%s 笔 / %s 订单·日" % (_int(stats.get("sell_cancelled_signals")),
+                              _int(stats.get("sell_blocked_days")))],
+        ["跨日顺延信号", _of(stats.get("carried_signals"), "笔"),
+         _of(stats.get("sell_carried_signals"), "笔")],
+        ["逐日参与率 P50 / P90 / max",
+         _rng("daily_participation_"),
+         _rng("sell_daily_participation_")],
+    ]
+
+    missing = stats.get("missing_files") or {}
+    missing_text = ("、".join("%s %s 只" % (esc(g), _int(n))
+                            for g, n in missing.items())
+                    if isinstance(missing, dict) and missing else "—")
+    price_src = stats.get("price_source") or {}
+    dirty_rows = [
+        ["退化成交（无分钟数据）日 / 订单·日",
+         "%s / %s" % (_int(stats.get("fallback_days")),
+                      _int(stats.get("fallback_order_days")))],
+        ["无分钟数据日（订单·日）", _int(stats.get("no_data_days"))],
+        ["脏根跳过（订单·日 / 根）",
+         "%s / %s" % (_int(stats.get("minute_slice_rejected_days")),
+                      _int(stats.get("minute_slice_rejected_bars")))],
+        ["当日额度用尽（买 / 卖，单·日）",
+         "%s / %s" % (_int(stats.get("day_cap_exhausted")),
+                      _int(stats.get("sell_day_cap_exhausted")))],
+        ["成交价来源（vwap / ohlc4 / 开盘价）",
+         "%s / %s / %s" % (_int(price_src.get("vwap")), _int(price_src.get("ohlc4")),
+                          _int(price_src.get("open")))],
+        ["缺失分钟文件", missing_text],
+        ["未释放预留（笔）", _int(stats.get("open_reservations"))],
+    ]
+    dirty_flags = {
+        "退化成交（无分钟数据）日 / 订单·日": stats.get("fallback_days"),
+        "脏根跳过（订单·日 / 根）": stats.get("minute_slice_rejected_bars"),
+        "当日额度用尽（买 / 卖，单·日）": stats.get("day_cap_exhausted"),
+        "未释放预留（笔）": stats.get("open_reservations"),
+    }
+    dirty_classes = [[None, "warn" if dirty_flags.get(row[0]) else None]
+                     for row in dirty_rows]
+
+    body = [
+        _table(["生效参数", "值"], param_rows),
+        '<h3>买卖两侧的完成度与作废</h3>',
+        _table(["指标", "买入（BUY）", "卖出（SELL）"], side_rows),
+        '<h3>降级与脏数据观测</h3>',
+        _table(["观测项", "计数"], dirty_rows, dirty_classes),
+        f'<p class="note">{esc(stats.get("note") or "")}</p>'
+        if stats.get("note") else "",
+    ]
+    return _section("每日参与率成交模型", "".join(body))
+
+
 def _overview(detail: dict) -> str:
     rec = detail.get("record") or {}
     ev = detail.get("evaluations") or {}
@@ -3244,6 +3369,7 @@ def build_html_report(detail: dict, for_pdf: bool = False) -> str:
         + _returns_bucket_section(detail, charts)
         + _signal_funnel_section(detail)
         + _execution_audit_section(detail)
+        + _participation_section(detail)
         + _decision_section(detail, for_pdf=for_pdf)
         + _gate_release_section(detail, for_pdf=for_pdf)
         + _trades_section(detail, for_pdf=for_pdf)

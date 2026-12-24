@@ -1273,3 +1273,98 @@ def test_nav_chart_returns_none_when_no_usable_base():
         {"snap_date": "2026-01-06", "total_value": 0.0},
         {"snap_date": "2026-01-07", "total_value": 0.0},
     ]) is None
+
+
+# ---------------- 每日参与率成交模型块（与详情页同口径，2026-12-24） -------------
+
+def _participation_stats(**overrides):
+    stats = {
+        "model_version": "daily_participation_v3",
+        "enabled": True,
+        "daily_participation_ratio": 0.1,
+        "intraday_granularity": "5m",
+        "participation_bar_share": 0.004,
+        "participation_bar_volume_factor": 1.0,
+        "participation_max_days": 2,
+        "participation_min_slice_amount": 20000.0,
+        "signals_total": 40,
+        "completed_signals": 30,
+        "expired_signals": 3,
+        "expired_qty": 1200,
+        "cancelled_signals": 2,
+        "fill_trades": 120,
+        "fill_days": 25,
+        "filled_qty": 48000,
+        "avg_fill_days": 1.25,
+        "carried_signals": 8,
+        "sell_signals_total": 10,
+        "sell_completed_signals": 8,
+        "sell_expired_signals": 1,
+        "sell_expired_qty": 500,
+        "sell_cancelled_signals": 1,
+        "sell_fill_trades": 46,
+        "sell_fill_days": 9,
+        "sell_filled_qty": 24000,
+        "sell_requested_qty": 30000,
+        "sell_avg_fill_days": 1.5,
+        "sell_carried_signals": 3,
+        "sell_blocked_days": 1,
+        "day_cap_exhausted": 4,
+        "sell_day_cap_exhausted": 2,
+        "daily_participation_p50": 0.021,
+        "daily_participation_p90": 0.098,
+        "daily_participation_max": 0.12,
+        "sell_daily_participation_p50": 0.033,
+        "sell_daily_participation_p90": 0.077,
+        "sell_daily_participation_max": 0.09,
+        "fallback_days": 2,
+        "fallback_order_days": 5,
+        "no_data_days": 2,
+        "minute_slice_rejected_days": 1,
+        "minute_slice_rejected_bars": 14,
+        "price_source": {"vwap": 900, "ohlc4": 87, "open": 5},
+        "missing_files": {"5m": 12},
+        "open_reservations": 0,
+        "note": "v3 分层：日级参与率是唯一总量约束。",
+    }
+    stats.update(overrides)
+    return stats
+
+
+def test_report_participation_section_matches_detail_stats():
+    """报告补「每日参与率成交模型」块：只格式化 validation.participation，不另算。"""
+    detail = _detail()
+    detail["record"]["validation"] = {"participation": _participation_stats()}
+    body = _hr._participation_section(detail)
+
+    assert "每日参与率成交模型" in body
+    # 完成率与详情页同口径：30/40 = 75%、8/10 = 80%
+    assert "30 / 40 笔（75.00%）" in body
+    assert "8 / 10 笔（80.00%）" in body
+    # 股数完成率 = sell_filled_qty / sell_requested_qty = 24000/30000
+    assert "80.00%" in body
+    # 真实过期股数与成交价来源（含 open 段）
+    assert "1,200" in body and "500" in body
+    assert "vwap / ohlc4 / 开盘价" in body
+    assert "900 / 87 / 5" in body
+    assert "5m 12 只" in body
+    assert "NaN" not in body and "undefined" not in body and "None" not in body
+    # 整包报告里同样出现该块
+    assert "每日参与率成交模型" in build_html_report(detail)
+
+
+def test_report_participation_section_hidden_when_not_enabled():
+    """未开启参与率（validation 无 participation 键）时整块不渲染，不留空壳。"""
+    html = build_html_report(_detail())
+    assert "每日参与率成交模型" not in html
+
+
+def test_report_participation_section_tolerates_missing_keys():
+    """老记录只有部分键：缺项一律「—」，不抛异常也不渲染 NaN/None。"""
+    detail = _detail()
+    detail["record"]["validation"] = {
+        "participation": {"enabled": True, "signals_total": 0,
+                          "sell_signal_count": 0, "price_source": {"vwap": 3}}}
+    body = _hr._participation_section(detail)
+    assert "每日参与率成交模型" in body
+    assert "NaN" not in body and "undefined" not in body and "None" not in body
