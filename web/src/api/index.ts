@@ -3910,6 +3910,8 @@ export interface ExternalSignalBoard {
   slots: ExternalSignalSlot[]
   rows: ExternalSignalRow[]
   summary: Record<string, number>
+  /** P1-5：今日被丢弃的预警行计数（stale=lookback 新鲜度窗口挡掉 / not_read=不可解析）。 */
+  dropped_today?: { stale: number; not_read: number; total: number }
   limit: number
 }
 

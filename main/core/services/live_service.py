@@ -3962,11 +3962,55 @@ def capital_inheritance_report(db: Session, session: LiveSession) -> dict:
     return report
 
 
+def check_signal_file_conflict(
+    db: Session, signal_file_path: Optional[str], *,
+    exclude_session_id: Optional[int] = None, allow_shared: bool = False,
+) -> Optional[str]:
+    """P1-5（2026-12-24）：同一预警文件不能被两个会话同时消费。
+
+    判定口径：同一条（已规范化）``signal_file_path`` 已被 status ∈
+    (running, stopping) 的其它会话消费 → 冲突（两个会话读同一文件会重复下单）。
+    - ``allow_shared=True``：用户二次确认后放行，只落 WARNING（不阻断）；
+    - 返回错误文案给调用方（创建/编辑会话 → 409；服务层 create_session → ValueError）；
+    - 只是校验，不改任何消费/注入逻辑。
+    """
+    if not signal_file_path:
+        return None
+    try:
+        q = db.query(LiveSession).filter(
+            LiveSession.signal_file_path == signal_file_path,
+            LiveSession.status.in_(("running", "stopping")),
+        )
+        if exclude_session_id:
+            q = q.filter(LiveSession.id != int(exclude_session_id))
+        other = q.first()
+    except Exception:  # noqa: BLE001 — 校验失败不阻断（fail-open，保持旧行为）
+        logger.warning("预警文件独占校验失败（按不冲突处理）", exc_info=True)
+        return None
+    if other is None:
+        return None
+    message = (
+        "预警文件独占：%s 已被会话 %d「%s」（%s）消费；同一文件被两个会话读取"
+        "会重复下单，请先停止该会话，或显式二次确认「允许共享预警文件」"
+        % (signal_file_path, other.id, other.name, other.status))
+    if allow_shared:
+        logger.warning("[external-signal] %s（已二次确认放行）", message)
+        return None
+    logger.warning("[external-signal] %s", message)
+    return message
+
+
 def create_session(db: Session, data: dict, mode: str) -> dict:
     """创建 session。新会话默认 alert；老会话由迁移保持 auto。"""
     execution_mode = data.get("execution_mode") or "alert"
     # 外部信号注入（0011）：空串/纯空白 → None（不启用）；去引号 + 展开变量
     signal_file_path = normalize_signal_file_path(data.get("signal_file_path"))
+    # P1-5：同一预警文件不能被两个会话同时消费（会重复下单）；二次确认可放行。
+    conflict = check_signal_file_conflict(
+        db, signal_file_path,
+        allow_shared=bool(data.get("allow_shared_signal_file")))
+    if conflict:
+        raise ValueError(conflict)
     advance_close_enabled, advance_close_time = normalize_advance_close(data)
     # G2：盘前参数会话级覆盖（非法值由 API 层 400；服务层只取合法键）
     pre_open_patch, _ = normalize_pre_open_overrides(data)
@@ -4546,6 +4590,13 @@ def update_session(db: Session, session_id: int, data: dict,
         db, data, session_engine(session), session)
     if error:
         return False, error
+    # P1-5：同一预警文件不能被两个会话同时消费（会重复下单）。
+    if "signal_file_path" in patch:
+        conflict = check_signal_file_conflict(
+            db, patch.get("signal_file_path"), exclude_session_id=session_id,
+            allow_shared=bool(data.get("allow_shared_signal_file")))
+        if conflict:
+            return False, (409, conflict)
     running = (session_id in engines
                or session.status in ("running", "stopping"))
     applied: List[str] = []
@@ -11105,6 +11156,19 @@ def external_signal_board(
         "verify_at": (s.verify_at.strftime("%Y-%m-%d %H:%M:%S")
                       if s.verify_at else None),
     } for s in slots]
+    # P1-5（2026-12-24）：今日被丢弃的预警行计数（stale=lookback 挡掉 /
+    # not_read=行不可解析）。丢弃行只进 live_external_signals、不进信号槽，
+    # 故单独聚合给面板「今日丢弃 N 条」用。
+    try:
+        dropped_today = dict(
+            db.query(LiveExternalSignal.status, func.count(LiveExternalSignal.id))
+            .filter(LiveExternalSignal.live_session_id == session_id,
+                    LiveExternalSignal.signal_time >= day_start,
+                    LiveExternalSignal.status.in_(("stale", "not_read")))
+            .group_by(LiveExternalSignal.status)
+            .all())
+    except Exception:  # noqa: BLE001 — 计数失败不影响看板
+        dropped_today = {}
     return {
         "status": status,
         "risk_notice": EXTERNAL_SIGNAL_RISK_NOTICE,
@@ -11112,6 +11176,11 @@ def external_signal_board(
         "slots": result_slots,
         "rows": result_rows,
         "summary": summary,
+        "dropped_today": {
+            "stale": int(dropped_today.get("stale", 0) or 0),
+            "not_read": int(dropped_today.get("not_read", 0) or 0),
+            "total": int(sum(dropped_today.values())),
+        },
         "limit": limit,
     }
 

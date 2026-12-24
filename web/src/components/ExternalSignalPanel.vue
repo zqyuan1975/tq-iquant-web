@@ -225,6 +225,16 @@ onUnmounted(() => {
       <div class="ext-kv"><span>拦截/池外</span>
         <b>{{ (board.summary.gate_blocked || 0) + (board.summary.no_position || 0) + (board.summary.out_of_scope || 0) }}</b>
       </div>
+      <!-- P1-5：被丢弃的行（lookback 新鲜度窗口挡掉的 stale / 不可解析的 not_read）
+           此前零痕迹，现在逐行留台账并在这里显示「今日丢弃 N 条」。 -->
+      <div class="ext-kv"><span>今日丢弃</span>
+        <b :class="{ warn: (board.dropped_today?.total || 0) > 0 }" data-test="external-signal-dropped">
+          {{ board.dropped_today?.total || 0 }} 条
+          <span v-if="(board.dropped_today?.total || 0) > 0" class="ext-drop-detail">
+            （stale {{ board.dropped_today?.stale || 0 }} / not_read {{ board.dropped_today?.not_read || 0 }}）
+          </span>
+        </b>
+      </div>
       <div class="ext-kv"><span>游标</span><code>{{ board.status.cursor_time || '—' }}</code></div>
       <div class="ext-kv"><span>已消费</span><b>{{ board.status.consumed_count ?? '—' }}</b></div>
       <div class="ext-kv"><span>收盘复核</span>
@@ -397,6 +407,8 @@ onUnmounted(() => {
 .ext-kv > span { color: var(--ink-soft); min-width: 64px; }
 .ext-kv code { font-size: 11px; word-break: break-all; }
 .ext-kv .ok { color: var(--green); }
+.ext-kv .warn { color: var(--orange, #d97706); }
+.ext-drop-detail { font-size: 11px; color: var(--ink-soft); font-weight: 400; }
 .ext-kv .warn { color: var(--warn); }
 .ext-sub { margin: 12px 0 6px; font-size: 13px; }
 .ext-actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 6px; }

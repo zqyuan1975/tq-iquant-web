@@ -195,6 +195,18 @@ PREVIEW_STALE = "stale"
 PREVIEW_DUPLICATE = "duplicate"
 PREVIEW_NOT_TODAY = "not_today"
 
+# P1-5（2026-12-24）：被丢弃行留台账的状态值（写入 live_external_signals.status，
+# 只是新字符串值，无需模型/迁移）。stale = 被 lookback 新鲜度窗口挡掉；
+# not_read = 行不可解析（编码/列数/时间格式问题），此前只有 WARNING 日志零痕迹。
+DROP_STALE = "stale"
+DROP_NOT_READ = "not_read"
+DROP_REASON_TEXT = {
+    DROP_STALE: "晚到行被 lookback 新鲜度窗口挡掉（早于 now − lookback）",
+    DROP_NOT_READ: "预警行不可解析（编码/列数/时间格式），本轮未读取",
+}
+# 单轮最多留档的丢弃行数（防坏文件/大文件把台账写爆；超出部分仍只记日志）。
+_DROP_MAX_PER_READ = 50
+
 
 def preview_signal_text(
     text: str,
@@ -304,6 +316,13 @@ class ExternalSignalFileSource:
         # stat 未变（确认写稳定）再消费，不再“永远不消费”。
         self._tail_pending: Optional[str] = None
         self._tail_flushed = False
+        # P1-5（2026-12-24）：本轮被丢弃的行（留台账用，供「今日丢弃 N 条」可见）。
+        # 每轮重置；元素 = {code,name,formula_name,time,price,raw,drop_reason}，
+        # drop_reason 取 DROP_STALE（lookback 新鲜度窗口挡掉）/ DROP_NOT_READ
+        # （行不可解析）。只记录、不影响返回的信号集合。
+        self.last_dropped: List[Dict] = []
+        # 不可解析行去重（同一行同一原因每天只留一条台账，防 5s 轮询刷屏）
+        self._not_read_seen: Set[str] = set()
         # 游标持久化：重启恢复用（不写信号文件同目录，避免污染通达信输出目录）
         self._state_path = state_path
         if self._state_path:
@@ -338,10 +357,12 @@ class ExternalSignalFileSource:
         lines = self._read_complete_lines()
         if lines is None:
             self._tail_flushed = False
+            self.last_dropped = []
             return []  # 文件 size+mtime 未变：本轮跳过读盘与解析
         tail_flushed = self._tail_flushed
         self._tail_flushed = False
         parsed: List[Dict] = []
+        dropped: List[Dict] = []
         for raw in lines:
             line = raw.strip().lstrip("﻿").strip()
             if not line:
@@ -349,6 +370,15 @@ class ExternalSignalFileSource:
             sig = self._parse_line(line)
             if sig is not None:
                 parsed.append(sig)
+            elif line not in self._not_read_seen and len(dropped) < _DROP_MAX_PER_READ:
+                # P1-5：不可解析行留台账（此前只有 WARNING 日志、零痕迹）。
+                # 同一行每天只记一条，避免 5s 轮询把坏行刷爆台账。
+                self._not_read_seen.add(line)
+                dropped.append({
+                    "code": None, "name": None, "formula_name": None,
+                    "time": now, "price": None, "raw": line[:1000],
+                    "drop_reason": DROP_NOT_READ,
+                })
         # 游标时间戳及之后每个时间戳的行数：同一分钟多行靠「已消费行数」区分新旧
         counts: Dict[datetime, int] = {}
         latest = self._last_read_time
@@ -373,6 +403,7 @@ class ExternalSignalFileSource:
                     continue  # 该时间戳此前的行已消费过（全量重读去重）
                 # ② lookback 窗口：晚到的陈旧行不交易（股价已拉升/条件已消失）
                 if ts < cutoff:
+                    dropped.append(dict(sig, drop_reason=DROP_STALE))
                     continue
                 signals.append(sig)
                 added_same_cursor += 1
@@ -380,6 +411,7 @@ class ExternalSignalFileSource:
                 continue
             # ② 时间晚于游标的新行同样受 lookback 新鲜度约束
             if ts < cutoff:
+                dropped.append(dict(sig, drop_reason=DROP_STALE))
                 continue
             signals.append(sig)
         if same_minute_rows:
@@ -402,6 +434,9 @@ class ExternalSignalFileSource:
         if ((self._last_read_time, self._cursor_count)
                 != (prev_cursor, prev_count)):
             self._save_state()
+        # P1-5：本轮丢弃行（stale / not_read）交给引擎留台账 + 计数，仅供观测；
+        # 返回的 signals 集合与改前的判定完全一致。
+        self.last_dropped = dropped[:_DROP_MAX_PER_READ]
         return signals
 
     def reset_daily(self):

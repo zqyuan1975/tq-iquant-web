@@ -193,6 +193,65 @@ def claim_drift_alert(db_factory, slot_id: int, new_price) -> bool:
         db.close()
 
 
+def record_dropped(
+    db_factory, session_id: int, row: Dict, *, status: str, reason: str,
+    source: str = "file",
+) -> None:
+    """P1-5（2026-12-24）：被丢弃的预警行留台账（只读观测）。
+
+    - ``status="stale"``：晚到行被 lookback 新鲜度窗口挡掉（此前零痕迹）；
+    - ``status="not_read"``：整行不可解析（编码/列数/时间格式），本轮未读取。
+    写 live_external_signals（与正常触发同表，只是新状态值，无需迁移）；
+    同一行（会话+状态+代码+公式+信号时间+原文）只留一条，失败只告警。
+    """
+    code = str(row.get("code") or "")
+    formula = str(row.get("formula_name") or "")
+    signal_time = row.get("time")
+    if not isinstance(signal_time, datetime):
+        signal_time = datetime.now()
+    raw_line = str(row.get("raw") or "")[:1000] or None
+    db = db_factory()
+    try:
+        q = (
+            db.query(LiveExternalSignal.id)
+            .filter(
+                LiveExternalSignal.live_session_id == session_id,
+                LiveExternalSignal.status == status,
+                LiveExternalSignal.code == code,
+                LiveExternalSignal.formula_name == formula,
+                LiveExternalSignal.signal_time == signal_time,
+            )
+        )
+        if raw_line is not None:
+            q = q.filter(LiveExternalSignal.raw_line == raw_line)
+        if q.first() is not None:
+            return
+        db.add(LiveExternalSignal(
+            live_session_id=session_id,
+            slot_id=None,
+            source=source,
+            raw_line=raw_line,
+            code=code,
+            name=(str(row.get("name") or "")[:50] or None),
+            formula_name=formula,
+            period=str(row.get("period") or "") or None,
+            signal_time=signal_time,
+            price=_as_decimal(row.get("price")),
+            direction="unknown",
+            status=status,
+            reason=(reason or "")[:500] or None,
+            order_ids=None,
+        ))
+        db.commit()
+    except SQLAlchemyError:
+        db.rollback()
+        logger.warning(
+            "外部信号丢弃留档失败（不影响交易）：session=%s %s %s %s",
+            session_id, code, formula, status, exc_info=True)
+    finally:
+        db.close()
+
+
 def trigger_status(
     db_factory, session_id: int, sig: dict, period: Optional[str],
     direction: str,

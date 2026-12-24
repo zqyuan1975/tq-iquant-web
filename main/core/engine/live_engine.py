@@ -113,6 +113,7 @@ from .live.cross_check import (
 from .live.external_signal_source import (
     ExternalSignalFileSource,
     normalize_external_symbol,
+    DROP_REASON_TEXT,
 )
 # 外部信号单台账（只读观测：写入失败绝不影响交易链路）
 from .live.external_signal_records import (
@@ -124,6 +125,7 @@ from .live.external_signal_records import (
     mark_slot_verified,
     query_orders_for_signal,
     record_trigger,
+    record_dropped,
     touch_slot,
     trigger_status,
 )
@@ -1481,6 +1483,10 @@ class LiveEngine:
         # 与公式正文缓存（formula_id → content，会话内公式不变，按需懒加载）。
         self._advance_volume_formula_noted: Set[tuple] = set()
         self._formula_text_cache: Dict[int, str] = {}
+        # P1-5：外部信号「本轮丢弃」告警节流（(日期, 计数组合)，每组合一条）。
+        self._ext_dropped_noted: Set[tuple] = set()
+        # P1-5：公式名不匹配告警节流（(公式名, 日期)，每公式每交易日一条）。
+        self._ext_formula_mismatch_noted: Set[tuple] = set()
         # 2026-11-26：TDX「已点击发送但委托表未出现」判 rejected 后的补报记账。
         # key 同 _requote_attempts；_unclaimed_retried 按 order id 保证单行只补一次。
         self._unclaimed_retries: Dict[tuple, int] = {}
@@ -5170,6 +5176,56 @@ class LiveEngine:
             except Exception:  # noqa: BLE001 — 单条信号失败不阻断其余信号
                 logger.exception(
                     "external signal process error (session %s)", self.session_id)
+        # P1-5（2026-12-24）：本轮被丢弃的行（lookback 挡掉的 stale / 不可解析的
+        # not_read）留台账 + 计数，面板「今日丢弃 N 条」据此展示；只写观测，任何
+        # 失败都不得影响交易链路。
+        self._flush_dropped_external_signals()
+
+    def _flush_dropped_external_signals(self) -> None:
+        """P1-5：把源本轮丢弃的预警行写台账（stale / not_read）并节流告警。
+
+        只做观测：写 live_external_signals（新状态值，无需迁移）+ 每交易日一条
+        汇总 WARNING/risk 事件；失败只记日志。绝不改变信号是否消费的判定。
+        """
+        try:
+            dropped = list(getattr(self._signal_source, "last_dropped", None) or [])
+        except Exception:  # noqa: BLE001
+            return
+        if not dropped:
+            return
+        by_status: Dict[str, int] = {}
+        for row in dropped:
+            status = str(row.get("drop_reason") or "not_read")
+            by_status[status] = by_status.get(status, 0) + 1
+            try:
+                record_dropped(
+                    self._db_session_factory, self.session_id, row,
+                    status=status,
+                    reason=DROP_REASON_TEXT.get(status, "被丢弃的预警行"))
+            except Exception:  # noqa: BLE001 — 留档失败不影响交易
+                logger.debug("dropped external signal persist failed",
+                             exc_info=True)
+        today = now_shanghai().date()
+        key = (today, tuple(sorted(by_status.items())))
+        if key in self._ext_dropped_noted:
+            return
+        self._ext_dropped_noted.add(key)
+        detail = "、".join("%s=%d" % (k, v) for k, v in sorted(by_status.items()))
+        message = (
+            "外部信号本轮丢弃 %d 条（%s）：stale=晚到行超过 lookback 新鲜度窗口、"
+            "not_read=行不可解析（编码/列数/时间格式）。丢弃行已留台账"
+            "（live_external_signals，status=stale/not_read），可在外部信号面板"
+            "查看「今日丢弃」。"
+            % (sum(by_status.values()), detail))
+        logger.warning("[external-signal] %s (session %s)", message, self.session_id)
+        self._emit("risk", {
+            "session_id": self.session_id,
+            "engine": self._engine_key,
+            "gate": "external_signal_dropped",
+            "action": "drop",
+            "rule": "external_signal_dropped_rows",
+            "message": message,
+        })
 
     def _process_external_signal(self, sig: dict, source: str = "file"):
         """单条外部信号注入入口：与主循环 _handle_bar 互斥（RLock，可重入）。
@@ -5258,6 +5314,29 @@ class LiveEngine:
             if ctx.formula_name and ctx.formula_name == formula_name
         ]
         if not targets:
+            # P1-5（2026-12-24）：公式名不匹配此前只有 INFO 日志、零痕迹；现聚合
+            # 成每公式每交易日一条 WARNING + risk 事件（说明可用公式名集合），
+            # 台账仍按行落 no_strategy（不改「不产生委托」的判定）。
+            known = sorted({c.formula_name for p in self.portfolios
+                            for c in p.strategies if c.formula_name})
+            key = (formula_name, now_shanghai().date())
+            if key not in self._ext_formula_mismatch_noted:
+                self._ext_formula_mismatch_noted.add(key)
+                message = (
+                    "外部信号丢弃：公式名「%s」未匹配本会话任何策略（可用：%s）。"
+                    "请核对预警公式名与策略公式名是否一致；不匹配的行不产生委托。"
+                    % (formula_name, ",".join(known) if known else "（本会话无公式名）"))
+                logger.warning("[external-signal] %s (session %s, code=%s)",
+                               message, self.session_id, symbol)
+                self._emit("risk", {
+                    "session_id": self.session_id,
+                    "engine": self._engine_key,
+                    "gate": "external_signal_formula_mismatch",
+                    "action": "drop",
+                    "rule": "external_signal_formula_mismatch",
+                    "code": symbol,
+                    "message": message,
+                })
             logger.info(
                 "external signal dropped (no matching strategy): %s %s "
                 "formula=%s (session %s)",
