@@ -13,6 +13,8 @@ from pathlib import Path
 
 from core import config as cfg_mod
 
+REPO_ROOT = Path(__file__).resolve().parents[4]  # 仓库根（含 packaging/）
+
 
 def _write(tmp_path: Path, text: str, name: str = "config.yaml") -> Path:
     path = tmp_path / name
@@ -26,6 +28,18 @@ def test_minute_chain_defaults_are_enabled():
     assert live["native_minute"]["enabled"] is True
     assert live["minute_download"]["enabled"] is True
     assert live["minute_download"]["store_first"] is True
+
+
+def test_iquant_path_dead_key_removed_from_defaults_and_template():
+    """遗留键 ``iquant_path`` 已删除：代码默认值不提供、封装模板不再列出。
+
+    该键全仓无读取点（QMT 桥由客户端自身加载），留在模板里只会让装机用户
+    以为「填了路径就生效」，属于静默失效的假开关。
+    """
+    assert "iquant_path" not in cfg_mod._defaults()
+    template = REPO_ROOT / "packaging" / "config.template.yaml"
+    if template.is_file():
+        assert "iquant_path" not in template.read_text(encoding="utf-8")
 
 
 def test_misplaced_price_cage_keys_detected():
