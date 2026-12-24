@@ -107,18 +107,6 @@ def _check_wide_schema(conn) -> None:
             % "；".join(problems))
 
 
-def _decode_blob(blob: Optional[bytes]) -> Dict[str, Any]:
-    if not blob:
-        return {}
-    try:
-        return json.loads(zlib.decompress(blob).decode("utf-8"))
-    except Exception:
-        try:
-            return json.loads(blob.decode("utf-8"))
-        except Exception:
-            return {}
-
-
 def _encode_json(obj: Any) -> bytes:
     return zlib.compress(
         json.dumps(obj, ensure_ascii=False, separators=(",", ":")).encode("utf-8"),

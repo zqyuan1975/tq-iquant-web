@@ -296,28 +296,3 @@ def apply_group_selection(db_path, marker: dict) -> dict:
                 _archive_path(src, archive_root / group["id"] / Path(rel).parent)
                 summary["archived"].append(str(src))
     return summary
-
-
-def copy_checked_files(source_root, target_root, checked_groups, only_missing: bool = True) -> list:
-    """数据根不一致时，把勾选组的文件型资源补到新数据根（默认只补缺失项）。"""
-    source_root = Path(source_root)
-    target_root = Path(target_root)
-    if source_root.resolve() == target_root.resolve():
-        return []
-    copied = []
-    for gid in normalize_groups(checked_groups):
-        for rel in group_by_id(gid)["files"]:
-            src = source_root / rel
-            dst = target_root / rel
-            if not src.exists():
-                continue
-            if only_missing and dst.exists():
-                continue
-            dst.parent.mkdir(parents=True, exist_ok=True)
-            if src.is_dir():
-                shutil.copytree(src, dst, dirs_exist_ok=True)
-            else:
-                shutil.copy2(src, dst)
-            copied.append(str(rel))
-            logger.warning("数据组迁移：%s 已从旧数据根复制到 %s", rel, target_root)
-    return copied

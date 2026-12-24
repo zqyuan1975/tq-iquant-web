@@ -131,10 +131,6 @@ def existing_codes(db) -> set:
     return {code for (code,) in db.query(SelectionWarehouseStock.code).all()}
 
 
-def fin_codes(db) -> set:
-    return {code for (code,) in db.query(SelectionWarehouseFin.code).all()}
-
-
 def dividend_codes(db) -> set:
     return {code for (code,) in db.query(SelectionWarehouseDividend.code).all()}
 

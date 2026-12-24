@@ -1192,21 +1192,6 @@ def _price_cage_misplacement_message(keys: List[str]) -> str:
     )
 
 
-def price_cage_misplacement_warning(cfg: Optional[dict] = None) -> Optional[str]:
-    """价格笼子键挂错位置时的告警文案（无问题返回 None）。
-
-    只返回文案、不抛异常、不阻断启动；``cfg`` 缺省时读当前默认配置文件。
-    """
-    try:
-        data = load_config() if cfg is None else cfg
-        keys = misplaced_price_cage_keys(data)
-    except Exception:  # noqa: BLE001 — 校验自身异常不得影响启动
-        return None
-    if not keys:
-        return None
-    return _price_cage_misplacement_message(keys)
-
-
 def _warn_misplaced_price_cage(cfg: dict, path: Path) -> None:
     """配置加载时对挂错位置的价格笼子键记一条启动告警（同键只告警一次）。"""
     keys = misplaced_price_cage_keys(cfg)
