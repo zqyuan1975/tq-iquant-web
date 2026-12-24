@@ -1089,6 +1089,147 @@ def _participation_section(detail: dict) -> str:
     return _section("每日参与率成交模型", "".join(body))
 
 
+#: 退出原因中文（与详情页 Backtest.vue EXIT_REASON_LABEL 同词表）；
+#: 未收录的原因码原样展示，不猜语义。
+_EXIT_REASON_LABEL = {
+    "stop_loss": "止损", "take_profit": "止盈", "trailing_stop": "移动止损",
+    "time_stop": "时间止损", "corporate_action": "公司行为",
+}
+#: 只有这四类闸门有决策事件计数（公式 CLOSE 等退出没有「触发次数」）
+_TRIGGER_COUNT_REASONS = ("stop_loss", "take_profit", "trailing_stop", "time_stop")
+
+
+def _exit_reason_section(detail: dict) -> str:
+    """退出归因（与详情页同口径：SELL.signal_name + FIFO 拆批，唯一真源）。
+
+    数据取 detail["exit_reason_stats"]（详情接口现算，不改库结构），因此离线报告
+    与页面看到的行/合计逐项一致：一行一原因，合计 = 已实现净利 = 100%。
+    """
+    stats = detail.get("exit_reason_stats") or {}
+    reasons = stats.get("reasons") or []
+    if not reasons:
+        return ""
+    total_pnl = stats.get("total_realized_pnl")
+    rows: List[List[str]] = []
+    classes: List[List[Optional[str]]] = []
+    for r in reasons:
+        reason = str(r.get("reason") or "")
+        label = _EXIT_REASON_LABEL.get(reason)
+        name = (f"{esc(label)}<span class='gate-code'>{esc(reason)}</span>"
+                if label else esc(reason or "—"))
+        share = r.get("share_of_realized_pnl")
+        pnl = r.get("realized_pnl")
+        if share is None and total_pnl:
+            share = (float(pnl or 0) / float(total_pnl)) if total_pnl else None
+        trigger = (r.get("trigger_events")
+                   if reason in _TRIGGER_COUNT_REASONS else None)
+        rows.append([
+            name,
+            "—" if trigger is None else str(trigger),
+            "—" if r.get("sell_fills") is None else str(r.get("sell_fills")),
+            str(r.get("closed_lots") or 0),
+            money(pnl),
+            pct(share) if share is not None else "—",
+            pct_signed(r.get("avg_return")),
+            f"{num(r.get('avg_holding_days'))} 天",
+        ])
+        classes.append([None, None, None, None, cls(pnl), None,
+                        cls(r.get("avg_return")), None])
+    rows.append([
+        "<b>合计 = 已实现净利</b>",
+        "—" if stats.get("total_trigger_events") is None
+        else str(stats.get("total_trigger_events")),
+        "—" if stats.get("total_sell_fills") is None else str(stats.get("total_sell_fills")),
+        str(stats.get("total_closed_lots") or 0),
+        money(stats.get("total_realized_pnl")),
+        "100.00%" if total_pnl is not None else "—",
+        pct_signed(stats.get("total_avg_return")),
+        (f"{num(stats.get('total_avg_holding_days'))} 天"
+         if stats.get("total_avg_holding_days") is not None else "—"),
+    ])
+    classes.append([None] * 8)
+    body = [
+        _table(["退出原因", "触发次数", "归因成交笔数", "FIFO 平仓批次",
+                "已实现净利", "占已实现净利", "平均净收益", "平均持仓（自然日）"],
+               rows, classes),
+        '<p class="note">归因以每笔卖出成交的 signal_name 为唯一真源（不用闸门事件与'
+        "成交做时间窗口匹配），已实现净利按 FIFO 逐笔匹配（佣金/印花税/过户费按股"
+        "分摊到买卖两端），与「已实现净利」指标同源；各原因之和 = 合计 = 100.00%。"
+        "触发次数只统计风控闸门事件（公式 CLOSE 等退出显示「—」），归因成交笔数按"
+        "SELL 成交笔数计，FIFO 平仓批次按买入批次拆分计，两者不必相等。</p>",
+    ]
+    return _section("退出归因", "".join(body))
+
+
+def _data_quality_section(detail: dict) -> str:
+    """数据质量（与详情页「🧹 数据质量」卡同口径：只观测，不影响回测结果）。
+
+    数据取 record.data_quality（回测时落库的 data_quality_json），含逐周期
+    覆盖率/缺根/剔除假 bar、空日三分类与首根 bar 推断的上市日（仅诊断）。
+    """
+    dq = (detail.get("record") or {}).get("data_quality") or {}
+    if not dq:
+        return ""
+    summary = dq.get("summary") or {}
+    window = dq.get("window") or {}
+    body = [
+        f'<p class="note">窗口 {esc(window.get("start"))} ~ {esc(window.get("end"))}：'
+        "取数覆盖率 / 缺根 / 剔除假 bar，只观测不影响回测。</p>",
+        _table(
+            ["覆盖率", "有数据股票", "缺根", "剔除伪影价", "剔除无成交假 bar"],
+            [[pct(summary.get("coverage_ratio")),
+              f'{dq.get("stocks_with_data") or 0}/{dq.get("requested_stocks") or 0}',
+              str(summary.get("missing_bars") or 0),
+              str(summary.get("dropped_artifact_bars") or 0),
+              str(summary.get("dropped_no_trade_bars") or 0)]]),
+    ]
+    periods = dq.get("periods") or {}
+    if periods:
+        rows = [[
+            esc(p), str(q.get("union_bars") or 0), str(q.get("expected_bars") or 0),
+            str(q.get("kept_bars") or 0), str(q.get("missing_bars") or 0),
+            pct(q.get("coverage_ratio")), str(q.get("dropped_artifact_bars") or 0),
+            str(q.get("dropped_no_trade_bars") or 0),
+        ] for p, q in periods.items()]
+        body.append(_table(
+            ["周期", "池并集", "应有", "实有", "缺根", "覆盖率",
+             "伪影剔除", "假 bar 剔除"], rows))
+        # 空日三分类（窗口内没有任何股票有 bar 的日期）：区分休市/全停牌/未发布，
+        # 是「缺根」里最容易被误读成数据缺失的一块。
+        empty_rows = []
+        for p, q in periods.items():
+            ec = (q or {}).get("empty_day_classification") or {}
+            if not ec:
+                continue
+            samples = "、".join(
+                f'{s.get("day")}（{s.get("kind")}）' for s in (ec.get("samples") or [])[:5])
+            empty_rows.append([
+                esc(p), str(ec.get("non_trading_days") or 0),
+                str(ec.get("all_halted_days") or 0),
+                str(ec.get("not_published_days") or 0), esc(samples or "—"),
+            ])
+        if empty_rows:
+            body.append("<h3>空日分类（窗口内无任何标的 bar 的日期）</h3>")
+            body.append(_table(
+                ["周期", "非交易日", "全停牌日", "未发布日", "样例（前 5）"],
+                empty_rows))
+    missing = dq.get("missing_stocks") or []
+    if missing:
+        body.append(
+            f'<p class="note">整只无行情（{len(missing)}）：'
+            f'{esc("、".join(missing[:20]))}{" 等" if len(missing) > 20 else ""}</p>')
+    listing = dq.get("listing_inferred") or {}
+    if listing:
+        dates = listing.get("dates") or {}
+        preview = "、".join(f"{k} {v}" for k, v in list(dates.items())[:10])
+        body.append(
+            f'<p class="note">上市日推断（{esc(listing.get("source") or "first_bar")}，'
+            f'共 {len(dates)} 只）：{esc(preview or "—")}'
+            f'{" 等" if len(dates) > 10 else ""}。'
+            f'{esc(listing.get("note") or "")}</p>')
+    return _section("数据质量", "".join(body))
+
+
 def _overview(detail: dict) -> str:
     rec = detail.get("record") or {}
     ev = detail.get("evaluations") or {}
@@ -3370,6 +3511,8 @@ def build_html_report(detail: dict, for_pdf: bool = False) -> str:
         + _signal_funnel_section(detail)
         + _execution_audit_section(detail)
         + _participation_section(detail)
+        + _exit_reason_section(detail)
+        + _data_quality_section(detail)
         + _decision_section(detail, for_pdf=for_pdf)
         + _gate_release_section(detail, for_pdf=for_pdf)
         + _trades_section(detail, for_pdf=for_pdf)
