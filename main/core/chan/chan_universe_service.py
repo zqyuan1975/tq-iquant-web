@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Tuple
 
 from .adapter import vendor_path
-from .chan_codes import norm_code
+from .chan_codes import cache_key, norm_code
 
 #: 原包 screener 快照在 vendored 缓存里的文件名（``screener_{tag}.json``）
 SCREENER_TAG = "default"
@@ -439,7 +439,7 @@ def _write_progress(payload: Dict[str, Any]) -> None:
 
 def cached_last_date(code: str) -> str:
     """该标的日线缓存末行日期（无缓存/坏文件返回空串）。"""
-    path = _cache_dir() / f"A_{norm_code(code)}_day.json"
+    path = _cache_dir() / f"A_{cache_key(code)}_day.json"
     try:
         rows = json.loads(path.read_text(encoding="utf-8")).get("rows") or []
     except (OSError, ValueError, KeyError, TypeError):
@@ -601,7 +601,7 @@ def _minute_progress_path(progress: str = "minute") -> Path:
 def _minute_rows(code: str) -> List[dict]:
     """读 min30 缓存行（容忍历史带市场后缀的文件名）。"""
     c6 = norm_code(code)
-    path = _cache_dir() / f"A_{c6}_min30.json"
+    path = _cache_dir() / f"A_{cache_key(code)}_min30.json"
     if not path.exists():
         # 历史后缀名文件（A_000002.SZ_min30.json）不该让该票被当成「无 30 分钟数据」
         legacy = sorted(_cache_dir().glob(f"A_{c6}.*_min30.json"))
@@ -617,7 +617,7 @@ def _minute_rows(code: str) -> List[dict]:
 def _day_bar_close(code: str, day: str) -> Tuple[Optional[float], bool]:
     """同日日线收盘价与「是否已落定」（未落定的盘中快照不参与收盘一致性比对）。"""
     c6 = norm_code(code)
-    path = _cache_dir() / f"A_{c6}_day.json"
+    path = _cache_dir() / f"A_{cache_key(code)}_day.json"
     if not path.exists():
         legacy = sorted(_cache_dir().glob(f"A_{c6}.*_day.json"))
         if legacy:

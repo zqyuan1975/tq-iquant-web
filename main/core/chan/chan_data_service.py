@@ -47,7 +47,7 @@ from core.tq.utils import TDXConnectionError
 
 from .adapter import vendor_path
 from .chan_engine_runner import run_intraday
-from .chan_codes import norm_code
+from .chan_codes import cache_key, is_total_return_index, norm_code
 
 logger = logging.getLogger("core.chan.data")
 
@@ -107,7 +107,7 @@ def _valid_ohlcv_row(row: dict) -> bool:
 
 
 def _load_rows(code: str, market: str, period: str = "day") -> List[dict]:
-    path = _cache_dir() / f"{market}_{norm_code(code)}_{period}.json"
+    path = _cache_dir() / f"{market}_{cache_key(code)}_{period}.json"
     if not path.is_file():
         return []
     try:
@@ -524,7 +524,7 @@ def _write_cache_json(path: Path, payload: Dict[str, Any]) -> None:
 
 def _load_meta(code: str, market: str, period: str = "day") -> Dict[str, Any]:
     """读缓存文件的完整 payload（含 saved_at/settled 元信息，rows 保留）。"""
-    p = _cache_dir() / f"{market}_{norm_code(code)}_{period}.json"
+    p = _cache_dir() / f"{market}_{cache_key(code)}_{period}.json"
     try:
         return json.loads(p.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -597,10 +597,18 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
     否则重聚到的还是旧数据）：14:15 预热写下的 ``143000`` 只是 14:0x–14:15 的
     部分桶，根数上「算齐」，按判据不会再重聚，当日最后一根会一直停在 14:1x。
     """
-    scope: List[tuple] = []          # (code, market, symbol)
+    scope: List[tuple] = []          # (缓存键, market, symbol)
     if codes:
         for c in codes:
-            scope.append((norm_code(c), "A", _suffix_of(c)))
+            # 全收益指数（H00905.CSI）与价格指数（000905）归一后同为 000905，
+            # 必须落到各自命名空间：全收益进 INDEX 市场 + H 前缀键（H000905），
+            # 否则全收益序列会覆盖价格指数的 A_000905_day.json。
+            tr = is_total_return_index(c)
+            scope.append((
+                cache_key(c) or norm_code(c),
+                "INDEX" if tr else "A",
+                str(c).strip() if tr else _suffix_of(c),
+            ))
     else:
         for c in cached_codes():
             scope.append((c, "A", _suffix_of(c)))

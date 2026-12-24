@@ -18,6 +18,14 @@ vendored 池构建、cache_guard、main.py 扫描均只匹配 ``A_*_day.json``�
 ----
 已有缓存时从最后日期前推 5 个自然日重取（防除权/补数），按日期去重合并；
 无缓存时从 ``start``（默认 end-500 天）取起。
+
+命名空间
+--------
+缓存键用 ``chan_codes.cache_key`` 而不是 ``norm_code``：全收益指数
+``H00905.CSI`` 归一后同为 ``000905``，若与价格指数 ``000905.SH`` 共键，
+全收益序列会被写进/读成价格指数缓存。全收益单独落在 ``INDEX_H000905_day.json``，
+价格指数仍在 ``INDEX_000905_day.json``；读缓存时按文件里的 ``code``/``symbol``
+戳校验，历史串用文件按未命中处理（重取，不静默沿用）。
 """
 from __future__ import annotations
 
@@ -26,7 +34,7 @@ import os
 from datetime import date, datetime, timedelta
 from typing import Any, Dict, Iterable, List, Optional
 
-from core.chan.chan_codes import norm_code
+from core.chan.chan_codes import cache_key, norm_code
 
 CACHE_DIR = os.path.join(
     os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
@@ -44,7 +52,7 @@ _INDEX_SYMBOL = {
 
 
 def _path(code: str, market: str = "INDEX") -> str:
-    return os.path.join(CACHE_DIR, f"{market}_{norm_code(code) or '000000'}_day.json")
+    return os.path.join(CACHE_DIR, f"{market}_{cache_key(code) or '000000'}_day.json")
 
 
 def _read(code: str, market: str = "INDEX") -> Dict[str, Any]:
@@ -53,13 +61,27 @@ def _read(code: str, market: str = "INDEX") -> Dict[str, Any]:
         return {}
     try:
         with open(p, encoding="utf-8") as f:
-            return json.load(f) or {}
+            payload = json.load(f) or {}
     except (OSError, json.JSONDecodeError, TypeError):
         return {}
+    # 旧缓存串用守卫：文件里记的代码/符号与本缓存键不一致（历史上有过全收益
+    # H00905.CSI 归一成 000905 写进价格指数缓存）→ 按未命中处理，重取而不是
+    # 静默把别的序列当本指数。
+    stamped = str(payload.get("code") or "")
+    if stamped and cache_key(stamped) != (cache_key(code) or "000000"):
+        return {}
+    stamped_sym = str(payload.get("symbol") or "")
+    if stamped_sym and stamped_sym.upper() != _symbol(code).upper():
+        return {}
+    return payload
 
 
 def _symbol(code: str) -> str:
-    c = norm_code(code) or "000000"
+    """TQ 符号：带市场后缀的原始代码原样用（``H00905.CSI`` 不能被归一成 000905.SH）。"""
+    s = str(code or "").strip()
+    if "." in s:
+        return s.upper()
+    c = norm_code(s) or "000000"
     return _INDEX_SYMBOL.get(c, f"{c}.SZ")
 
 
@@ -72,9 +94,11 @@ def ensure_index_day(code: str = "399006", start: Optional[str] = None,
     """
     from core.tq.data import TQData
 
-    code = norm_code(code) or "000000"
+    raw_code = str(code or "").strip()
+    # 缓存键（全收益 H00905.CSI → H000905）与 TQ 符号分开：符号必须保留原始代码
+    code = cache_key(raw_code) or "000000"
     end_d = date.fromisoformat(end) if end else date.today()
-    payload = {} if force else _read(code, market)
+    payload = {} if force else _read(raw_code, market)
     rows_old: List[Dict[str, Any]] = list(payload.get("rows") or [])
     max_old = max((str(r.get("date"))[:10] for r in rows_old), default=None)
     if start:
@@ -88,7 +112,7 @@ def ensure_index_day(code: str = "399006", start: Optional[str] = None,
     if start_d > end_d:
         start_d = end_d - timedelta(days=5)
 
-    sym = _symbol(code)
+    sym = _symbol(raw_code)
     raw = TQData().get_history_raw(
         stocks=[sym], periods=["1d"], start=start_d.strftime("%Y%m%d"),
         end=end_d.strftime("%Y%m%d"), dividend_type="front", count=-1)
@@ -104,7 +128,9 @@ def ensure_index_day(code: str = "399006", start: Optional[str] = None,
         cols_list = list(cols_idx) if cols_idx is not None else []
         if c is None or not cols_list:
             return [None] * len(close)
-        key = sym if sym in cols_list else (code if code in cols_list else None)
+        key = sym if sym in cols_list else (code if code in cols_list
+                                            else (raw_code if raw_code in cols_list
+                                                  else None))
         if key is None:
             return [None] * len(close)
         return c[key].to_list()

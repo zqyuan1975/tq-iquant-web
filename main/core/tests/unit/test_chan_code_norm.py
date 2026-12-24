@@ -11,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from core.chan import chan_codes
-from core.chan.chan_codes import norm_code
+from core.chan.chan_codes import cache_key, is_total_return_index, norm_code
 
 
 @pytest.mark.parametrize("raw,expect", [
@@ -31,6 +31,31 @@ from core.chan.chan_codes import norm_code
 ])
 def test_norm_code_formats(raw, expect):
     assert norm_code(raw) == expect
+
+
+@pytest.mark.parametrize("raw,expect", [
+    ("H00905.CSI", "H000905"),   # 全收益指数：独立命名空间，不与 000905 共键
+    ("h00905.csi", "H000905"),
+    ("H00905", "H000905"),
+    ("000905.SH", "000905"),     # 同号价格指数仍在自己的键上
+    ("000905", "000905"),
+    ("000156.SZ", "000156"),
+    ("SZ000001", "000001"),
+    ("399006", "399006"),
+    ("", ""),
+    (None, ""),
+])
+def test_cache_key_keeps_total_return_namespace(raw, expect):
+    """缓存键：全收益（H 前缀）与价格指数不得归到同一个键。"""
+    assert cache_key(raw) == expect
+
+
+@pytest.mark.parametrize("raw,expect", [
+    ("H00905.CSI", True), ("h00905.csi", True), ("H000905", True),
+    ("000905.SH", False), ("SZ000001", False), ("", False), (None, False),
+])
+def test_is_total_return_index(raw, expect):
+    assert is_total_return_index(raw) is expect
 
 
 def test_cache_read_equivalent_for_suffixed_code(tmp_path, monkeypatch):
