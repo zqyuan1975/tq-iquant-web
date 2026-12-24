@@ -581,21 +581,43 @@ async def api_health():
     return _health_payload()
 
 
-@app.get("/debug-path")
-async def debug_path():
-    import sys
-    from pathlib import Path
-    base = Path(sys.argv[0]).resolve().parent
-    dist = base / "_internal" / "web" / "dist"
-    if not dist.exists():
-        dist = Path(__file__).resolve().parent.parent.parent / "web" / "dist"
-    return {
-        "frozen": hasattr(sys, 'frozen'),
-        "argv0": sys.argv[0],
-        "base": str(base),
-        "dist": str(dist),
-        "exists": dist.exists(),
-    }
+def debug_routes_enabled() -> bool:
+    """诊断路由是否注册：读 ``config.debug``（默认关，打包版不暴露路径信息）。
+
+    ``/debug-path`` 会回显 argv0 / 安装目录 / 前端 dist 路径，属于装机环境信息；
+    源码排障需要，正式部署不需要，故只在显式开启 debug 时挂载。
+    """
+    try:
+        return bool((load_config() or {}).get("debug"))
+    except Exception:  # noqa: BLE001 — 配置读失败按关闭处理（宁可少暴露）
+        return False
+
+
+def register_debug_routes(app) -> bool:
+    """按配置挂载诊断路由，返回是否挂载（测试直接调用它验证开关）。"""
+    if not debug_routes_enabled():
+        return False
+
+    @app.get("/debug-path")
+    async def debug_path():
+        import sys
+        from pathlib import Path
+        base = Path(sys.argv[0]).resolve().parent
+        dist = base / "_internal" / "web" / "dist"
+        if not dist.exists():
+            dist = Path(__file__).resolve().parent.parent.parent / "web" / "dist"
+        return {
+            "frozen": hasattr(sys, 'frozen'),
+            "argv0": sys.argv[0],
+            "base": str(base),
+            "dist": str(dist),
+            "exists": dist.exists(),
+        }
+
+    return True
+
+
+register_debug_routes(app)
 
 
 from fastapi.staticfiles import StaticFiles

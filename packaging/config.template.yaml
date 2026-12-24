@@ -14,6 +14,9 @@
 
 tdx_path: ''
 max_concurrent_backtest: 1
+# 诊断入口开关（默认关）：开启后才注册 /debug-path（回显 argv0/安装目录/
+# 前端 dist 路径），仅供装机排障；正式部署保持 false。
+debug: false
 # 通达信 TQ 全局锁获取超时（秒），默认 30；<=0 退回旧行为（无限等待）。
 # 通达信卡住时拿不到锁的调用方会超时跳过本轮，避免整条实盘主循环被拖死。
 tq_lock_timeout_seconds: 30

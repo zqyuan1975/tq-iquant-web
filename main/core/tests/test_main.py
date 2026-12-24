@@ -142,3 +142,36 @@ def test_openapi_operation_ids_are_unique():
 
     heartbeat = schema["paths"]["/api/system/heartbeat"]
     assert heartbeat["get"]["operationId"] != heartbeat["post"]["operationId"]
+
+def test_debug_path_route_registered_only_when_debug_enabled(monkeypatch):
+    """/debug-path 只在 config.debug=true 时挂载（默认关，打包版不暴露路径）。"""
+    from fastapi import FastAPI
+
+    from core import main as core_main
+
+    fresh = FastAPI()
+    monkeypatch.setattr(core_main, "load_config", lambda: {})
+    assert core_main.register_debug_routes(fresh) is False
+    assert all(getattr(r, "path", "") != "/debug-path" for r in fresh.routes)
+
+    monkeypatch.setattr(core_main, "load_config", lambda: {"debug": True})
+    assert core_main.register_debug_routes(fresh) is True
+    assert any(getattr(r, "path", "") == "/debug-path" for r in fresh.routes)
+
+
+@pytest.mark.anyio
+async def test_debug_path_not_exposed_with_default_config():
+    """默认配置（debug 未开）下不挂 /debug-path：路由表无该路径、响应不含诊断字段。
+
+    未注册时非 /api 的 GET 会走 SPA 回退（HTML），故不断言 404，只断言拿不到
+    argv0/base/dist 这组装机信息。
+    """
+    from core import main as core_main
+
+    if core_main.debug_routes_enabled():
+        pytest.skip("本机 config.yaml 显式开启 debug，跳过默认关闭断言")
+    assert all(getattr(r, "path", "") != "/debug-path" for r in app.routes)
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        resp = await client.get("/debug-path")
+        assert '"argv0"' not in resp.text
