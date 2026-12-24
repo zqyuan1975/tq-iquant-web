@@ -3476,7 +3476,26 @@ describe('Backtest.vue — 详情页同步自选（1.3.1）', () => {
     expect(text).not.toContain('口径未知')
   })
 
-  it('PIT 口径未知（存量 quality 为 NULL）不与完整区间混同', async () => {
+  it('PIT 月末快照推算口径单独可见（不并进「口径未知」）', async () => {
+    ;(getBacktestDetail as any).mockResolvedValueOnce({
+      ...mockDetail,
+      pool_timeline: {
+        version: 'pool_timeline_v1', enabled: true, digest: 'abcdef12',
+        interval_count: 96, source: 'portfolio', quality: 'month_end_snapshot',
+        coverage_from: null,
+      },
+    })
+    const w = mount(Backtest)
+    await flushPromises()
+    await w.findAll('button').find(b => b.text().includes('查看'))!.trigger('click')
+    await flushPromises()
+
+    const text = w.find('[data-test="pool-pit-tag"]').text()
+    expect(text).toContain('月末快照推算（调样日存在时滞）')
+    expect(text).not.toContain('口径未知')
+  })
+
+  it('PIT 口径未知（quality 与 note 都给不出线索）不与完整区间混同', async () => {
     ;(getBacktestDetail as any).mockResolvedValueOnce({
       ...mockDetail,
       pool_timeline: {
@@ -3491,7 +3510,7 @@ describe('Backtest.vue — 详情页同步自选（1.3.1）', () => {
     await flushPromises()
 
     const text = w.find('[data-test="pool-pit-tag"]').text()
-    expect(text).toContain('口径未知（部分期次来自月末快照）')
+    expect(text).toContain('口径未知')
     expect(text).not.toContain('完整区间')
   })
 

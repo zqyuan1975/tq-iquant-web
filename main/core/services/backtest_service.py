@@ -3706,36 +3706,64 @@ def resolve_pool_pit_enabled(ps, req=None) -> bool:
     return bool(getattr(ps, "pool_pit_enabled", False))
 
 
+#: 成分口径四态（互不合并）：完整区间 / 月末快照推算 / 仅纳入日 / 无法判定
+QUALITY_CALIBERS = ("complete", "month_end_snapshot", "in_date_only", "unknown")
+#: 混合池期次数并列时的定标签顺序：越不确定越靠前（不把混合池说满）
+QUALITY_TIE_ORDER = ("unknown", "in_date_only", "month_end_snapshot", "complete")
+
+
+def _membership_caliber(quality, note) -> str:
+    """单行成分口径：quality 列优先，NULL/空时回退 note 文本（存量行兼容）。
+
+    四态：complete（公告/精确到日的完整区间）、month_end_snapshot（拿不到调样日，
+    用相邻月末成分差反推——时滞是当初明确接受的已知代价，不能算口径未知）、
+    in_date_only（只有纳入日）、unknown（无法判定）。
+    """
+    q = str(quality or "").strip()
+    if q:
+        if q == "pit_complete":
+            return "complete"
+        return q if q in QUALITY_CALIBERS else "unknown"
+    text = str(note or "")
+    if "month_end_snapshot" in text:
+        return "month_end_snapshot"
+    if "pit_complete" in text:
+        return "complete"
+    if "in_date_only" in text:
+        return "in_date_only"
+    return "unknown"
+
+
 def build_pool_pit_snapshot(db: Session, ps, req, pit_enabled: bool,
                             pit_timeline, signal_universe) -> dict:
     """构造 pool_timeline 参数快照（单组合与多组合共用，字段口径一致）。
 
     含 source（run_override/portfolio）、覆盖起点、区间是否开放及成分区间
-    完整度（quality = complete/in_date_only/unknown，读 memberships.quality
-    列，附 quality_counts 期次分布），供详情页/报告提示「等同旧口径 / 仅纳入日 /
-    口径未知」等情形。
+    完整度（quality = complete/month_end_snapshot/in_date_only/unknown，读
+    memberships.quality 列，NULL 时回退 note 文本兼容存量行，附 quality_counts
+    期次分布），供详情页/报告提示「等同旧口径 / 月末快照 / 仅纳入日 / 口径未知」。
     """
     _pit_override = getattr(req, "pool_pit_enabled", None)
-    # 成分区间完整度（2026-12-24 改口径）：只读 memberships.quality 列，不再扫
-    # note 自由文本。存量行 quality 为 NULL = 口径未知，**不回退成 complete**
-    # ——旧口径把「note 里有 pit_complete 就算完整」当默认，混合池会被静默
-    # 当成完整区间，前端/报告于是与真·完整区间长得一模一样。
-    #   in_date_only：任一行为仅纳入日（已调出老成分仍按在池处理）→ 整体标注
-    #   complete：全部行都是 pit_complete（纳入/调出日齐全）
-    #   unknown：其余（含全 NULL / 混合池 / 无法识别的值）
+    # 成分口径（2026-12-24，二次修正）：quality 列优先，NULL 时回退 note 文本
+    # （存量 19 万行只有 note）。四态互不合并——month_end_snapshot 是「月末快照
+    # 反推调样日」的已知口径，不能算 unknown；只有 quality 与 note 都给不出线索
+    # （或取值无法识别）才算 unknown，且**不回退成 complete**。
+    # 混合池按「期次最多的口径」定标签，并列时取更不确定的一方（unknown >
+    # in_date_only > month_end_snapshot > complete），避免把混合池说满。
     pit_quality = None
     quality_counts: Dict[str, int] = {}
     if pit_enabled and pit_timeline is not None and len(pit_timeline):
         _pit_pool_ids = portfolio_pool_ids(db, ps)
-        _rows = db.query(StockPoolMembership.quality).filter(
+        _rows = db.query(StockPoolMembership.quality,
+                         StockPoolMembership.note).filter(
             StockPoolMembership.pool_id.in_(_pit_pool_ids)).all()
-        for (q,) in _rows:
-            _key = q if q in ("pit_complete", "in_date_only") else "unknown"
+        for quality, note in _rows:
+            _key = _membership_caliber(quality, note)
             quality_counts[_key] = quality_counts.get(_key, 0) + 1
-        if quality_counts.get("in_date_only"):
-            pit_quality = "in_date_only"
-        elif quality_counts.get("unknown", 0) == 0 and quality_counts.get("pit_complete"):
-            pit_quality = "complete"
+        if quality_counts:
+            pit_quality = max(
+                quality_counts.items(),
+                key=lambda kv: (kv[1], -QUALITY_TIE_ORDER.index(kv[0])))[0]
         else:
             pit_quality = "unknown"
     return {

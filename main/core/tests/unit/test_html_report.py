@@ -1209,14 +1209,26 @@ def test_report_pit_complete_quality_explicit():
     assert "完整区间口径" in html
 
 
+def test_report_pit_month_end_snapshot_quality_visible():
+    """月末快照反推是已知口径（时滞是已知代价），要单独可见、不能并进未知。"""
+    detail = _detail()
+    detail["pool_timeline"] = {"enabled": True, "interval_count": 300,
+                               "quality": "month_end_snapshot",
+                               "source": "portfolio"}
+    html = build_html_report(detail)
+    assert "月末快照推算口径（调样日存在时滞）" in html
+    assert "，口径未知）" not in html
+
+
 def test_report_pit_unknown_quality_not_silent_complete():
-    """quality=unknown（存量行 NULL / 混合池）不得与完整区间渲染成一样。"""
+    """quality=unknown（quality 与 note 都给不出线索）不得与完整区间渲染成一样。"""
     detail = _detail()
     detail["pool_timeline"] = {"enabled": True, "interval_count": 300,
                                "quality": "unknown", "source": "portfolio"}
     html = build_html_report(detail)
-    assert "口径未知（部分期次来自月末快照）" in html
+    assert "时点股票池：开（300 段成分区间，跟随组合，口径未知）" in html
     assert "完整区间口径" not in html
+    assert "月末快照推算口径" not in html
 
 
 def test_report_pdf_trims_detail_tables():
