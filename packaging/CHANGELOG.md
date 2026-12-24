@@ -1,4 +1,26 @@
-﻿
+## 1.0.19（2026-12-25）
+
+### 数据与时点股票池
+- 新增指数池截面守卫 `pool_member_guard`（默认开；`min_ratio=0.95`、`max_drop_ratio=0.05`）：源端截面被截断（低于名义×95% 或比现有开放区间下降 >5%）时**拒绝写入**、保留旧成分、落 `index_guard` 待确认告警；股票池页「重新同步该池」重试，重试成功或探测落地后告警消解
+- `import_memberships` 默认**不再删增量行**；`--replace-snapshot` 的删除范围收窄到 `index_snapshot` / `index_sync`（`manual`/`backfill`/`index_history` 永不删）；CSV 逐期行数校验 95%~105%，越界整期拒绝并输出 `rejected_periods`
+- 成分口径 `quality` 新增 `tq_snapshot`（TQ 指数块反推：同步日开区间、消失日闭合）；PIT 混合池并列定标签顺序 `unknown > in_date_only > month_end_snapshot > tq_snapshot > complete`
+- 自检数据层新增 `index_pool_coverage` 两项：`index_pool_period_short`（期次在池行数不足名义×95%）与 `index_pool_period_gap`（上一期已闭合、此后无新期次）
+
+### 风控评估
+- 策略新增 `risk_eval_periods`（NULL=跟随策略周期）：风控评估周期与信号周期解耦，非空时风控在这些周期 bar 上评估、公式信号仍按 `period`；设 1m/5m 会扩容回测取数与耗时，**结果与日线口径不可比**
+- `risk_timing` 界面改名「风控评估时点」，口径写明**只影响公式信号单**（止损/止盈/移动止损触发即当日提交）
+- 新增 `tq_trade.pending_risk_close_enabled`（默认 false）：风控卖单被 T+1 可卖量整单拒掉时记待平仓状态，次一可卖时点**无条件平仓、不重评阈值**（可能卖在已回升价格上）
+
+### 实盘执行
+- 14:50 提前收盘价轮次：`advance_close_time` 收窄为 **14:51–14:55**，新增 **14:57 硬提交截止**（14:57 后整轮交 15:05 补跑）；提前轮只切买入侧，**不跑风控卖单**
+- 新增 `live.advance_close_residual_requeue`（默认 false，残量次日竞价续做一次）与 `live.advance_close_volume_formula_fallback`（默认 false，量价类公式提前轮不出单并落 `advance_close_volume_untrusted`）
+- 池外已持仓标的的 **REDUCE / CLOSE 公式信号恢复出单**（只给仓位出口；OPEN/ADD 仍受池约束）
+- 外部信号：`formulas.engine=external`（来源=外部文件，回测不计算、只允许买入语义）、会话内绑定唯一（同公式名需别名区分）、未绑定公式告警（不产生委托，每公式每交易日一条）、绑定周期与风控评估周期分列展示、同一预警文件不得被两个会话共享（`allow_shared_signal_file` 仅二次确认放行）
+- 新建会话默认 `mode=live` 并多一次确认；退出模式徽标常显，**实盘不继承回测记录的退出模式**（两处独立字段，只在漂移比对/理论对照时提示）
+
+### 安全与访问
+- 新增 `server.local_only_guard`（默认开）：`Host` 仅允许本机、跨站写请求（带非本机 `Origin` 的 POST/PUT/PATCH/DELETE）返回 403；置 false 退回改动前行为（风险见 `docs/用户使用说明.md` 9.1.1）
+
 ## 1.0.8（2026-11-29）
 
 ### 缠论投研/实盘独立线（chan-woolfolk-quant v1.2）
@@ -49,6 +71,7 @@
 | 1.0.14 | 2026-12-19 | 缠论投研重大修复全量封装：①报告链路威科夫评分单日→5日窗口（与主判据同口径）；②新增可切换「文档口径 doc」第三档（关闭威科夫≥2/均线≥5闸，默认 strict 逐字不变），四条判定链路贯通；③三步法配置路径笔误修正；④B6 采纳验收改为四项（年化/回撤动态联动 + 卡玛/夏普≥1.0 硬编码）；⑤危机 Alpha 1.6 表删冗余列；⑥信号明细「评级」列支持按档位排序 | 完整 C 编译（full-incremental：保留导入分析缓存，因沙箱批量删除保护未清缓存，代码与产物仍为全量重编）；选股种子 + 业务种子沿用 1.0.13 快照随包；安装包与隔离冒烟结果见 build-info / 出包记录。22:5x vendor 热修：核心池准入加「结构买点 + 完整 R 字段 + ATR 可用」过滤，修复 12-18 重算 `float(None)` 崩溃；报告链路配置定位改为 TQ_APP_ROOT/exe 同级优先，doc 档在封装版生效；仅替换 vendored Python 源文件，exe 未重编 |
 | 1.0.15 | 2026-12-20 | 缠论复盘结果库 + 口径三选一：①新增 `chan_review_run`/`chan_review_signal` 两表（Alembic `crv1d2e3f4a5b`），复盘报告与行级信号入库，三档 strict/loose/doc 按指纹并存不再互相覆盖；②指纹=数据签名+配置+代码版本，命中即毫秒返回、重算跳过子进程；当日 realtime 与盘后 postmarket 调用禁止短路（实盘行为逐字不变）；③复盘报告第三步结论文案与真实入池结果对齐；④出池口径从循环按钮改为三选一直接点选（审计仍在服务端强制操作人+原因） | 全量重编（core Python + 前端均改动，必须重编 exe；full-incremental 保留导入缓存、完整 C 编译）；历史 34 份复盘 + 1692 行信号随业务种子回灌（首启秒开）；code_version 只用随包明文 vendored 文件保证源码库/封装版指纹一致 |
 | 1.0.16 | 待出包 | 修复 1.0.11→1.0.15 核查 9 项 + 增量 PIT 导入 + 二次复核残留：①业务种子按 code 重映射策略级独立池、覆盖全 BUSINESS_TABLES 空库判定与 changes() 计数；②补建池成分回填改为第二连接只读种子分批 INSERT（事务内 DETACH 报 locked 的死代码、遗留 GB 级临时目录一并修复）；③`db_probe` GROUPS 与运行时数据组清单一致性闸门；④安装清单勾选在 LOCALAPPDATA 数据根下的安装根兜底；⑤复盘 realtime 不短路、skipped 种子防护；⑥`incremental_backtest` 的 `build_pool_timeline` 改从 `backtest_service` 导入三参数读库版（`pool_pit_enabled` 开启时 TypeError）；⑦校正脚本收敛至源码种子池 id、备份改 `VACUUM INTO` 一致性快照。版本号升 1.0.16，`packaging/db_probe.py` 随包清单同步 | 全量出包待执行：当前 `dist/tq-iquant` 仍为 12-20 旧 exe + 12-21 新种子，须重编 exe + 重导两份种子后出 1.0.16 包；旧安装库需先 dry-run 再 `--apply` 校正脚本 |
+| 1.0.19 | 2026-12-25 | 指数池截面守卫 `pool_member_guard`（默认开）/ CSV 导入默认不删增量行 + 逐期行数 95%~105% / 成分口径新增 `tq_snapshot` / 自检新增 `index_pool_coverage` / 策略风控评估周期 `risk_eval_periods` 与 `risk_timing` 改名「风控评估时点」/ T+1 待平仓 `pending_risk_close_enabled`（默认 false）/ 14:50 提前轮时点收窄 14:51–14:55 + 14:57 硬截止 + 两个 `live.advance_close_*` 开关 / 外部信号绑定（`formulas.engine=external`）/ 新建会话默认 `mode=live` / `server.local_only_guard`（默认开） | 仅文档与配置口径同步，不动代码与模板默认值；CHANGELOG 去 BOM |
 
 ## 出包记录怎么写
 
