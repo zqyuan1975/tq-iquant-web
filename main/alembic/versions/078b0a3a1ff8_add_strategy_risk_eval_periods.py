@@ -17,14 +17,14 @@
 COLUMN），或手工 ``ALTER TABLE strategies DROP COLUMN risk_eval_periods``。
 该列无索引、无约束、无默认值，drop 不影响其他列与存量行数值。
 
-Revision ID: b7c8d9e0f1a2
+Revision ID: 078b0a3a1ff8
 Revises: u2f3a4b5c6d7
 Create Date: 2026-12-25
 """
 from alembic import op
 import sqlalchemy as sa
 
-revision = "b7c8d9e0f1a2"
+revision = "078b0a3a1ff8"
 down_revision = "u2f3a4b5c6d7"
 branch_labels = None
 depends_on = None
