@@ -23,7 +23,8 @@ from sqlalchemy.pool import StaticPool
 from core.main import app
 from core.db import get_db
 from core.models import (
-    Base, PortfolioStrategy, Strategy, StockPool, StockPoolStock, Formula,
+    Base, IndexEnhancementConfig, PortfolioStrategy, Strategy, StockPool,
+    StockPoolStock, Formula,
 )
 
 
@@ -1520,3 +1521,56 @@ def test_create_strategy_numeric_range_rejected(client):
         stop_loss_ratio=0, take_profit_ratio=0, trailing_stop_ratio=0,
     )).json()
     assert ok["code"] == 0
+
+
+# ---------------------------------------------------------------------------
+# 组合列表的指增卫星绑定（index_enhancement_satellites）——只做提示，不参与执行
+# ---------------------------------------------------------------------------
+def _seed_index_config(db, pid, name, exit_mode="hybrid", bars=20):
+    row = IndexEnhancementConfig(
+        name=name, portfolio_strategy_id=pid,
+        satellite_exit_mode=exit_mode, satellite_time_stop_bars=bars,
+    )
+    db.add(row); db.commit()
+    return row.id
+
+
+def test_list_portfolios_satellite_bindings_grouped(client):
+    """一个组合挂多档指增配置 → 列表一次批量查并按组合分组全量返回。"""
+    c, Session = client
+    db = Session()
+    pid = _seed_portfolio(db, name="卫星组合", strategies=[])
+    _seed_index_config(db, pid, "指增8:2", exit_mode="hybrid", bars=20)
+    _seed_index_config(db, pid, "指增9:1", exit_mode="signal", bars=5)
+    db.close()
+
+    body = c.get("/api/portfolios").json()
+    assert body["code"] == 0
+    sats = body["data"][0]["index_enhancement_satellites"]
+    assert [s["config_name"] for s in sats] == ["指增8:2", "指增9:1"]
+    assert sats[0]["config_id"] > 0
+    assert sats[0]["satellite_exit_mode"] == "hybrid"
+    assert sats[0]["satellite_time_stop_bars"] == 20
+    assert sats[1]["satellite_exit_mode"] == "signal"
+    assert sats[1]["satellite_time_stop_bars"] == 5
+    # 每项只带展示所需四个键（不夹带其余指增参数）
+    assert set(sats[0]) == {
+        "config_id", "config_name", "satellite_exit_mode",
+        "satellite_time_stop_bars"}
+
+
+def test_list_portfolios_satellite_bindings_absent_is_empty(client):
+    """无指增绑定的组合 → 空列表（前端据此不显示徽标/不弹口径确认）。"""
+    c, Session = client
+    db = Session()
+    pid_bound = _seed_portfolio(db, name="有卫星", strategies=[])
+    _seed_portfolio(db, name="无卫星", strategies=[])
+    _seed_index_config(db, pid_bound, "指增7:3")
+    db.close()
+
+    items = {it["name"]: it for it in c.get("/api/portfolios").json()["data"]}
+    assert len(items["有卫星"]["index_enhancement_satellites"]) == 1
+    assert items["无卫星"]["index_enhancement_satellites"] == []
+    # 详情接口同口径（单组合一次查询）
+    detail = c.get(f"/api/portfolios/{pid_bound}").json()["data"]
+    assert detail["index_enhancement_satellites"][0]["config_name"] == "指增7:3"

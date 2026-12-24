@@ -23,7 +23,9 @@ import re
 from core.services.portfolio_pool_service import (
     normalize_pool_ids, portfolio_pool_ids, replace_portfolio_pools,
 )
-from core.models import PortfolioStrategy, StockPool, Strategy
+from core.models import (
+    IndexEnhancementConfig, PortfolioStrategy, StockPool, Strategy,
+)
 from core.engine.market_gate import parse_gate_indices
 
 _GATE_INDEX_RE = re.compile(r"^[0-9A-Za-z]{6}\.[A-Za-z]{2,4}$")
@@ -110,8 +112,52 @@ def serialize_strategy(s: Strategy) -> dict:
     }
 
 
-def serialize_portfolio(db: Session, p: PortfolioStrategy) -> dict:
-    """显式二次查询子策略（模型无 relationship）。"""
+def _satellite_item(row: IndexEnhancementConfig) -> dict:
+    """指增配置 → 组合列表上的卫星绑定摘要（只读展示用，不带其余指增参数）。"""
+    return {
+        "config_id": row.id,
+        "config_name": row.name,
+        "satellite_exit_mode": row.satellite_exit_mode or "hybrid",
+        "satellite_time_stop_bars": row.satellite_time_stop_bars,
+    }
+
+
+def satellite_bindings(db: Session) -> dict[int, list[dict]]:
+    """一次性取全量指增配置并按卫星组合（portfolio_strategy_id）分组。
+
+    组合列表批量序列化用：避免每个组合查一次 index_enhancement_configs（N+1）。
+    """
+    grouped: dict[int, list[dict]] = {}
+    rows = (
+        db.query(IndexEnhancementConfig)
+        .order_by(IndexEnhancementConfig.id)
+        .all()
+    )
+    for row in rows:
+        grouped.setdefault(row.portfolio_strategy_id, []).append(
+            _satellite_item(row))
+    return grouped
+
+
+def _satellite_bindings_of(db: Session, pid: int) -> list[dict]:
+    """单组合的指增卫星绑定（详情/新建/编辑回包用，仅一次查询）。"""
+    rows = (
+        db.query(IndexEnhancementConfig)
+        .filter(IndexEnhancementConfig.portfolio_strategy_id == pid)
+        .order_by(IndexEnhancementConfig.id)
+        .all()
+    )
+    return [_satellite_item(row) for row in rows]
+
+
+def serialize_portfolio(
+    db: Session, p: PortfolioStrategy, satellites: list[dict] | None = None,
+) -> dict:
+    """显式二次查询子策略（模型无 relationship）。
+
+    ``satellites``：调用方已批量取到的指增卫星绑定（列表接口传，避免 N+1）；
+    为 None 时按单组合查一次（详情/新建/编辑路径）。
+    """
     subs = (
         db.query(Strategy)
         .filter(Strategy.portfolio_id == p.id)
@@ -226,6 +272,11 @@ def serialize_portfolio(db: Session, p: PortfolioStrategy) -> dict:
         "status": p.status,
         "created_at": p.created_at,
         "updated_at": p.updated_at,
+        # 绑定该组合的指增配置（卫星退出口径只存在于指增配置里，实盘链路不读）：
+        # 仅供前端提示实盘会话退出模式与指增回测口径不一致，不参与任何执行语义。
+        "index_enhancement_satellites": (
+            satellites if satellites is not None
+            else _satellite_bindings_of(db, p.id)),
         "strategies": [serialize_strategy(s) for s in subs],
     }
 
@@ -456,7 +507,11 @@ def _create_strategies_two_step(db: Session, pid: int, strategies: list) -> None
 # ===========================================================================
 def list_portfolios(db: Session) -> list[dict]:
     items = db.query(PortfolioStrategy).order_by(PortfolioStrategy.id).all()
-    return [serialize_portfolio(db, p) for p in items]
+    # 指增卫星绑定一次性批量查全量再按组合分组（不随组合数放大查询次数）
+    satellites = satellite_bindings(db)
+    return [
+        serialize_portfolio(db, p, satellites.get(p.id, [])) for p in items
+    ]
 
 
 def get_portfolio(db: Session, pid: int) -> dict | None:
