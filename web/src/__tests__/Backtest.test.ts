@@ -4304,9 +4304,9 @@ describe('回测退出模式 exit_mode', () => {
     vi.unstubAllGlobals()
   })
 
-  it('signal 模式 + 持有天数为 0 → 不发送 time_stop_bars', async () => {
-    ;(runBacktest as any).mockResolvedValue({ record_id: 203 })
-    vi.stubGlobal('alert', () => {})
+  it('signal 模式 + 持有天数为 0 → 前端拦截并提示，不白跑一次 400', async () => {
+    const alerts: string[] = []
+    vi.stubGlobal('alert', (m: string) => alerts.push(m))
     const w = mount(Backtest)
     await flushPromises()
     await w.find('button.btn-primary').trigger('click')
@@ -4319,9 +4319,9 @@ describe('回测退出模式 exit_mode', () => {
     await w.find('input[data-field="time_stop_bars"]').setValue('0')
     await w.find('.modal-actions button.btn-primary').trigger('click')
     await flushPromises()
-    const payload = (runBacktest as any).mock.calls[0][0]
-    expect(payload.exit_mode).toBe('signal')
-    expect(payload).not.toHaveProperty('time_stop_bars')
+    // 与多组合弹窗同口径：必填校验前置，不再把非法组合发给后端换 400
+    expect(alerts.some(a => a.includes('最长持有交易日'))).toBe(true)
+    expect((runBacktest as any).mock.calls.length).toBe(0)
     vi.unstubAllGlobals()
   })
 })
