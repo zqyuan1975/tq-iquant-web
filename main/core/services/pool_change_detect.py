@@ -101,9 +101,12 @@ def detect_settings(overrides: Optional[dict] = None) -> dict:
 
 def record_alert(
     db: Session, pool_id: int, source: str, added, removed, digest: Optional[str],
+    note: Optional[str] = None,
 ) -> bool:
     """幂等写 pending 告警：同池 + 同 digest + 仍 pending 不重复写。
 
+    ``note``（2026-12-25）为可选文字说明：截面守卫拒绝写入时写「本次数/名义/
+    阈值」，其它来源保持 NULL（兼容老告警）。
     返回 True 表示新增了一条。不 commit，由调用方统一提交。
     """
     exists = (db.query(PoolChangeAlert)
@@ -116,7 +119,7 @@ def record_alert(
     db.add(PoolChangeAlert(
         pool_id=pool_id, source=source, digest=digest,
         added=list(added or []), removed=list(removed or []),
-        status="pending", detected_at=datetime.now(),
+        status="pending", detected_at=datetime.now(), note=note,
     ))
     db.flush()
     return True
@@ -136,6 +139,7 @@ def list_alerts(db: Session, status: Optional[str] = None,
         "pool_code": p.code, "pool_name": p.name,
         "source": a.source, "status": a.status,
         "digest": a.digest, "added": a.added or [], "removed": a.removed or [],
+        "note": a.note,
         "detected_at": a.detected_at, "resolved_at": a.resolved_at,
     } for a, p in rows]
 
@@ -218,18 +222,27 @@ def probe_tdx_pools(
 def probe_index_pools(
     db: Session, *, index_sync_fn=None,
 ) -> dict:
-    """指数池客观调样：调同步自动落地，成功后消解该池 pending 告警。"""
+    """指数池客观调样：调同步自动落地，成功后消解该池 pending 告警。
+
+    被截面守卫拒绝（``status='rejected'``）的池**不消解**告警：本次没有落地任何
+    事实，旧成分仍在，待确认状态必须保留给人看。
+    """
     if index_sync_fn is None:
         from core.services.index_pool_service import sync_index_pools
         index_sync_fn = sync_index_pools
     results = index_sync_fn(db)  # 内部已 commit
     resolved = 0
+    rejected = 0
     for r in results or []:
+        if r.get("status") == "rejected":
+            rejected += 1
+            continue
         pid = r.get("id")
         if pid:
             resolved += resolve_alerts_for_pool(db, pid)
     db.commit()
-    return {"synced": len(results or []), "resolved": resolved}
+    return {"synced": len(results or []) - rejected,
+            "resolved": resolved, "rejected": rejected}
 
 
 # ------------------------------------------------------------------ 调度器

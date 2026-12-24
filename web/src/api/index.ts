@@ -117,6 +117,8 @@ export interface PoolChangeAlert {
   digest: string | null
   added: string[]
   removed: string[]
+  // 文字说明（2026-12-25）：截面守卫拒绝写入时写「本次数/名义/阈值」；老告警为 null
+  note?: string | null
   detected_at: string
   resolved_at: string | null
 }
@@ -129,7 +131,7 @@ export async function resolvePoolAlert(id: number) {
   return res.data.data
 }
 export async function runPoolDetect(kind: 'tdx' | 'index' = 'tdx') {
-  const res = await api.post<ApiResponse<{ probed?: number; alerts?: number; synced?: number; resolved?: number }>>(
+  const res = await api.post<ApiResponse<{ probed?: number; alerts?: number; synced?: number; resolved?: number; rejected?: number }>>(
     `/stock-pools/detect/run`, { kind })
   return res.data.data
 }
@@ -1565,6 +1567,8 @@ export interface IndexPoolItem {
   category: 'broad' | 'guozheng' | 'snapshot'
   managed_by?: 'tq_scan' | 'snapshot'
   syncable?: boolean
+  // 名义成分数（守卫参照值，2026-12-25）：与 stock_count 对比可看出截面是否被截断
+  member_count?: number | null
   member_version?: number
   member_digest?: string | null
   last_change_at?: string | null
@@ -1585,6 +1589,13 @@ export interface IndexPoolSyncResult {
   stock_count: number
   /** 本次写入成员区间/快照所用的生效日（YYYY-MM-DD） */
   effective_day?: string
+  /** applied=已落库；rejected=截面守卫拒绝（保留旧成分，见 reason） */
+  status?: 'applied' | 'rejected'
+  /** 被拒绝的原因（本次数 / 名义数 / 阈值） */
+  reason?: string | null
+  /** 名义成分数与当前开放区间行数（守卫判据，拒绝时便于解释） */
+  nominal?: number | null
+  current_open?: number
   version: number
   changed: boolean
   added: string[]

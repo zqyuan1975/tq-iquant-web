@@ -22,10 +22,11 @@ from sqlalchemy.orm import Session
 from core.models import StockPool, StockPoolSnapshot, StockPoolStock
 
 #: 仅这 3 个池无免费 TQ 指数块；其余 7 个新增池已接入 TQ 扫描白名单。
+#: member_count（2026-12-25）：完整截面应有几只，截断守卫的参照值。
 SNAPSHOT_POOLS = [
-    {"index_code": "930955", "name": "红利低波100成分股", "dataset_code": "930955.CSI"},
-    {"index_code": "000824", "name": "中证国企红利成分股", "dataset_code": "000824.CSI"},
-    {"index_code": "000925", "name": "基本面50成分股", "dataset_code": "000925.CSI"},
+    {"index_code": "930955", "name": "红利低波100成分股", "dataset_code": "930955.CSI", "member_count": 100},
+    {"index_code": "000824", "name": "中证国企红利成分股", "dataset_code": "000824.CSI", "member_count": 100},
+    {"index_code": "000925", "name": "基本面50成分股", "dataset_code": "000925.CSI", "member_count": 50},
 ]
 SNAPSHOT_CODES = frozenset(m["index_code"] for m in SNAPSHOT_POOLS)
 A_SUFFIXES = ("SH", "SZ", "BJ")
@@ -116,7 +117,11 @@ def read_latest_snapshot(
 
 
 def _ensure_snapshot_pools(db: Session, selected: Sequence[dict]) -> Dict[str, StockPool]:
-    """首次刷新时补种快照池；紧接着会写入成分，不留空池窗口。"""
+    """首次刷新时补种快照池；紧接着会写入成分，不留空池窗口。
+
+    顺带回填 ``member_count``（名义成分数），老库该列为 NULL 时按元数据补上——
+    只改池元数据，不动成分数据。
+    """
     existing = {
         p.code: p for p in db.query(StockPool)
         .filter(StockPool.source == "tq_index").all()
@@ -128,9 +133,13 @@ def _ensure_snapshot_pools(db: Session, selected: Sequence[dict]) -> Dict[str, S
             pool = StockPool(
                 code=code, name=meta["name"], source="tq_index",
                 index_code=code, dynamic_membership=True,
+                member_count=meta.get("member_count"),
             )
             db.add(pool)
             existing[code] = pool
+        elif (getattr(pool, "member_count", None) is None
+                and meta.get("member_count")):
+            pool.member_count = meta["member_count"]
     db.flush()
     return existing
 
@@ -147,7 +156,12 @@ def refresh_snapshot_pools(
     ``effective_day`` 默认取快照文件自身的月末日期；调用方显式传入时覆盖
     （例如口径切换需要按同步日生效）。digest 未变时仍更新 synced_at，但不写
     版本/变更日志，实盘 digest 热更新不会因为重复刷新被误触发。
+
+    截面守卫（2026-12-25，``pool_member_guard``）：与 TQ 同步同一判据——本次
+    截面数低于名义×95% 或比现有开放区间行数下降超 5% → 该池本次不写库（权重
+    文件被截断/只含部分成分时不会把旧成分冲掉），写 WARNING + pending 告警。
     """
+    from core.services import pool_member_guard
     from core.services.pool_change_detect import resolve_alerts_for_pool
     from core.services.pool_change_service import record_change
     from core.services.stock_pool_service import sync_memberships
@@ -166,10 +180,29 @@ def refresh_snapshot_pools(
     prepared = [(m, *_read_target(path, m)) for m in selected]
 
     pools = _ensure_snapshot_pools(db, [m for m, _, _ in prepared])
+    guard_cfg = pool_member_guard.guard_settings()
     results: List[Dict[str, Any]] = []
     for meta, snapshot_day, wanted in prepared:
         pool = pools[meta["index_code"]]
         day = _parse_day(effective_day) if effective_day is not None else snapshot_day
+        decision = pool_member_guard.evaluate_section(
+            db, pool, len(wanted), settings=guard_cfg)
+        if not decision["allowed"]:
+            pool_member_guard.record_guard_alert(
+                db, pool, decision, incoming_codes=wanted)
+            results.append({
+                "id": pool.id, "code": pool.code, "name": pool.name,
+                "index_code": pool.index_code, "stock_count": len(wanted),
+                "snapshot_day": snapshot_day.isoformat(),
+                "effective_day": day.isoformat(), "status": "rejected",
+                "reason": decision["reason"],
+                "nominal": decision["nominal"],
+                "current_open": decision["current_open"],
+                "version": int(getattr(pool, "member_version", 0) or 0),
+                "changed": False, "added": [], "removed": [],
+                "parquet": str(path),
+            })
+            continue
         change = record_change(db, pool.id, wanted, source="snapshot_refresh")
         snap = (db.query(StockPoolSnapshot)
                 .filter_by(pool_id=pool.id, snapshot_date=day).one_or_none())

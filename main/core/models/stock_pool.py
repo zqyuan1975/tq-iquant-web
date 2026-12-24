@@ -21,6 +21,11 @@ class StockPool(Base):
     member_digest = Column(String(64), nullable=True)
     member_version = Column(Integer, nullable=False, server_default="0")
     last_change_at = Column(DateTime, nullable=True)
+    # 名义成分数（2026-12-25）：指数池「完整的当前截面」应有几只。守卫据此
+    # 拒绝被截断的源端截面（本次数 < 名义×95% 或比现有开放区间行数下降 >5%），
+    # 不再把「25/166」这种半个截面当成一次大规模调出写库。NULL = 不判定（老库/
+    # 通达信池）。由 index_pool_service / snapshot_pool_refresh 从元数据回填。
+    member_count = Column(Integer, nullable=True)
 
 
 class PoolChangeLog(Base):
@@ -62,9 +67,11 @@ class PoolChangeAlert(Base):
     digest = Column(String(64), nullable=True)  # 探测到的源头成分指纹
     added = Column(JSON, nullable=False)
     removed = Column(JSON, nullable=False)
-    source = Column(String(20), nullable=True)  # tdx_detect / index_detect
+    source = Column(String(20), nullable=True)  # tdx_detect / index_detect / index_guard
     status = Column(String(20), nullable=False, server_default="pending")  # pending / resolved
     resolved_at = Column(DateTime, nullable=True)
+    # 文字说明（2026-12-25）：截面守卫拒绝写入时写清「本次/名义/阈值」；老告警为 NULL
+    note = Column(String(200), nullable=True)
 
 
 class StockPoolSnapshot(Base):

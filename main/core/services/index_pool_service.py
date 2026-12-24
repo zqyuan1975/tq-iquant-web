@@ -11,6 +11,7 @@ from sqlalchemy import func
 from sqlalchemy.orm import Session
 
 from core.models import StockPool, StockPoolSnapshot, StockPoolStock
+from core.services import pool_member_guard
 from core.services.index_pool_providers import (
     GUOZHENG_CODES, INDEX_POOLS, ProviderError, fetch_tq_index_constituents,
 )
@@ -28,19 +29,29 @@ TQ_MANAGED_CODES = frozenset(m["index_code"] for m in INDEX_POOLS)
 
 
 def ensure_index_pools(db: Session) -> None:
-    """运行时兜底补种 26 个指数池（18 宽基/主题/策略 + 8 国证，幂等）。"""
-    existing = {p.code for p in db.query(StockPool).filter(
+    """运行时兜底补种 26 个指数池（18 宽基/主题/策略 + 8 国证，幂等）。
+
+    顺带回填 ``member_count``（名义成分数，2026-12-25）：老库里该列为 NULL 时
+    按源码元数据补上，截断守卫才有参照值。只改池元数据，**不碰任何成分数据**。
+    """
+    existing = {p.code: p for p in db.query(StockPool).filter(
         StockPool.source == "tq_index").all()}
     added = False
+    changed = False
     for meta in INDEX_POOLS:
-        if meta["index_code"] in existing:
+        pool = existing.get(meta["index_code"])
+        if pool is None:
+            db.add(StockPool(
+                code=meta["index_code"], name=meta["name"], source="tq_index",
+                index_code=meta["index_code"], dynamic_membership=True,
+                member_count=meta.get("member_count"),
+            ))
+            added = True
             continue
-        db.add(StockPool(
-            code=meta["index_code"], name=meta["name"], source="tq_index",
-            index_code=meta["index_code"], dynamic_membership=True,
-        ))
-        added = True
-    if added:
+        if getattr(pool, "member_count", None) is None and meta.get("member_count"):
+            pool.member_count = meta["member_count"]
+            changed = True
+    if added or changed:
         db.commit()
 
 
@@ -76,6 +87,9 @@ def list_index_pools(db: Session) -> List[dict]:
                          else "broad" if syncable else "snapshot"),
             "managed_by": "tq_scan" if syncable else "snapshot",
             "syncable": syncable,
+            # 名义成分数（守卫参照值，2026-12-25）：与 stock_count 并排即可看出
+            # 「当前截面是否被截断」，前端可选择性展示。
+            "member_count": getattr(p, "member_count", None),
             "member_version": int(getattr(p, "member_version", 0) or 0),
             "member_digest": getattr(p, "member_digest", None),
             "last_change_at": getattr(p, "last_change_at", None),
@@ -121,6 +135,12 @@ def sync_index_pools(
     ``effective_day``（默认今天）：成分**区间**的生效日，同时用于当日快照日期
     与 ``stock_pool_memberships``。公告后提前同步时传真正的生效日即可补一条
     生效区间；不传则与旧行为逐字一致（今天）。
+
+    截面守卫（2026-12-25，``pool_member_guard``）：逐池判断本次抓到的成分数是否
+    可信——低于名义成分数×95%（默认）或比现有开放区间行数下降超 5% → **该池本次
+    不写库**（快照/当前成分/成员区间全部保留旧值），写 WARNING + 一条 pending
+    告警 ``source='index_guard'``，结果里 ``status='rejected'``；其它池照常落地。
+    数据正常（截面完整）时结论与改前一致；无名义值的池不做判定。
     """
     ensure_index_pools(db)
     pools = (db.query(StockPool)
@@ -134,11 +154,35 @@ def sync_index_pools(
     day = _effective_day(effective_day)
     fetched = fetch_tq_index_constituents(
         [p.index_code for p in pools] if index_codes else None)
+    guard_cfg = pool_member_guard.guard_settings()
     results = []
     for p in pools:
         rows = fetched.get(p.index_code)
         if not rows:
             raise ProviderError(f"{p.name} 扫描结果为空，已放弃本次全部同步")
+        wanted_codes = [r["stock_code"] for r in rows]
+        # 截断守卫：判定只读、不写库；拒绝时保留旧成分并落待确认告警。
+        decision = pool_member_guard.evaluate_section(
+            db, p, len(wanted_codes), settings=guard_cfg)
+        if not decision["allowed"]:
+            current_codes = [
+                r[0] for r in db.query(StockPoolStock.stock_code)
+                .filter(StockPoolStock.pool_id == p.id).all()
+            ]
+            pool_member_guard.record_guard_alert(
+                db, p, decision, incoming_codes=wanted_codes)
+            results.append({
+                "id": p.id, "code": p.code, "name": p.name,
+                "index_code": p.index_code, "stock_count": len(wanted_codes),
+                "effective_day": day.isoformat(), "status": "rejected",
+                "reason": decision["reason"],
+                "nominal": decision["nominal"],
+                "current_open": decision["current_open"],
+                "current_kept": len(current_codes),
+                "version": int(getattr(p, "member_version", 0) or 0),
+                "changed": False, "added": [], "removed": [],
+            })
+            continue
         # 快照：同一生效日重复同步覆盖当日行，避免快照表无限膨胀
         snap = (db.query(StockPoolSnapshot)
                 .filter_by(pool_id=p.id, snapshot_date=day).one_or_none())
@@ -149,7 +193,6 @@ def sync_index_pools(
                                      stock_codes=payload))
         else:
             snap.stock_codes = payload
-        wanted_codes = [r["stock_code"] for r in payload]
         # 成分变更检测（pool_change_v1）：替换成分表前算 diff，变了写版本+日志。
         change = record_change(db, p.id, wanted_codes, source="index_sync")
         db.query(StockPoolStock).filter(StockPoolStock.pool_id == p.id).delete()
@@ -163,7 +206,7 @@ def sync_index_pools(
         results.append({
             "id": p.id, "code": p.code, "name": p.name,
             "index_code": p.index_code, "stock_count": len(payload),
-            "effective_day": day.isoformat(),
+            "effective_day": day.isoformat(), "status": "applied",
             "version": change["version"], "changed": change["changed"],
             "added": change["added"], "removed": change["removed"],
         })

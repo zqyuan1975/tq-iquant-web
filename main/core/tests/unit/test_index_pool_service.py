@@ -8,9 +8,11 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from core.models import (
-    Base, StockPool, StockPoolMembership, StockPoolSnapshot, StockPoolStock,
+    Base, PoolChangeAlert, StockPool, StockPoolMembership, StockPoolSnapshot,
+    StockPoolStock,
 )
 from core.services import index_pool_service as svc
+from core.services import pool_member_guard
 from core.services.index_pool_providers import INDEX_POOLS, ProviderError
 
 
@@ -23,6 +25,18 @@ def db():
     s = session()
     yield s
     s.close()
+
+
+def _use_small_nominal(db, n: int = 2):
+    """测试口径：把 26 个池的名义成分数设为 fake 截面数（默认 2），守卫放行。
+
+    真实名义值（300/500/…）下 2 只的假截面必然被守卫拒绝——守卫本身另有
+    专门用例（test_guard_*）；其余用例只关心同步/快照/区间行为。
+    """
+    svc.ensure_index_pools(db)
+    for pool in db.query(StockPool).filter_by(source="tq_index").all():
+        pool.member_count = n
+    db.commit()
 
 
 def _fake_fetch(codes=None):
@@ -38,6 +52,19 @@ def _fake_fetch(codes=None):
             ] for m in selected
         }
     fetch.calls = 0
+    return fetch
+
+
+def _fake_fetch_counts(counts: dict):
+    """模拟扫描：按 {指数代码: 截断到几只} 返回成分（连续代码便于断言）。"""
+    def fetch(codes=None):
+        wanted = codes if codes is not None else [m["index_code"] for m in INDEX_POOLS]
+        return {
+            code: [{"stock_code": f"{600000 + i:06d}.SH", "stock_name": "",
+                    "sample_date": "2026-12-10"}
+                   for i in range(int(counts.get(code) or 0))]
+            for code in wanted
+        }
     return fetch
 
 
@@ -64,6 +91,7 @@ def test_list_index_pools_keeps_definition_order(db, monkeypatch):
 def test_sync_fetches_once_for_all_pools(db, monkeypatch):
     fake = _fake_fetch()
     monkeypatch.setattr(svc, "fetch_tq_index_constituents", fake)
+    _use_small_nominal(db)
     result = svc.sync_index_pools(db)
     n = len(INDEX_POOLS)
     assert fake.calls == 1, "26 个池必须共用一轮全市场扫描，不能每个池扫一遍"
@@ -75,6 +103,7 @@ def test_sync_fetches_once_for_all_pools(db, monkeypatch):
 
 def test_sync_resync_same_day_overwrites_snapshot(db, monkeypatch):
     monkeypatch.setattr(svc, "fetch_tq_index_constituents", _fake_fetch())
+    _use_small_nominal(db)
     svc.sync_index_pools(db)
     svc.sync_index_pools(db)
     assert db.query(StockPoolSnapshot).count() == len(INDEX_POOLS)  # 同日不重复插快照
@@ -83,6 +112,7 @@ def test_sync_resync_same_day_overwrites_snapshot(db, monkeypatch):
 
 def test_sync_failure_keeps_old_members(db, monkeypatch):
     monkeypatch.setattr(svc, "fetch_tq_index_constituents", _fake_fetch())
+    _use_small_nominal(db)
     svc.sync_index_pools(db)
     before = db.query(StockPoolStock).count()
 
@@ -116,6 +146,7 @@ def test_provider_aborts_partial_scan_on_any_relation_error(monkeypatch):
 
 def test_get_index_pool_stocks(db, monkeypatch):
     monkeypatch.setattr(svc, "fetch_tq_index_constituents", _fake_fetch())
+    _use_small_nominal(db)
     svc.sync_index_pools(db)
     pool = db.query(StockPool).filter_by(source="tq_index").first()
     rows = svc.get_index_pool_stocks(db, pool.id)
@@ -142,6 +173,7 @@ def test_snapshot_backfilled_pools_are_isolated_from_tq_scan(db, monkeypatch):
         db.add(StockPool(code=code, name=f"{code}成分股", source="tq_index",
                          index_code=code, dynamic_membership=True))
     db.commit()
+    _use_small_nominal(db)
 
     # 全量同步：仍只扫 26 个定义池，无块池不被当成目标
     rows = svc.sync_index_pools(db)
@@ -176,6 +208,7 @@ def test_snapshot_backfilled_pools_are_isolated_from_tq_scan(db, monkeypatch):
 
 def test_sync_uses_effective_day_for_snapshot_and_memberships(db, monkeypatch):
     monkeypatch.setattr(svc, "fetch_tq_index_constituents", _fake_fetch())
+    _use_small_nominal(db)
     target = date(2026, 6, 15)
 
     results = svc.sync_index_pools(db, ["000300"], effective_day="2026-06-15")
@@ -190,6 +223,7 @@ def test_sync_uses_effective_day_for_snapshot_and_memberships(db, monkeypatch):
 
 def test_sync_defaults_effective_day_to_today(db, monkeypatch):
     monkeypatch.setattr(svc, "fetch_tq_index_constituents", _fake_fetch())
+    _use_small_nominal(db)
 
     results = svc.sync_index_pools(db, ["000300"])
 
@@ -232,6 +266,7 @@ def test_health_snapshot_flags_never_synced(db, monkeypatch):
 
 def test_health_snapshot_flags_stale_by_threshold(db, monkeypatch):
     monkeypatch.setattr(svc, "fetch_tq_index_constituents", _fake_fetch())
+    _use_small_nominal(db)
     svc.sync_index_pools(db, ["000300"])
     pool = db.query(StockPool).filter_by(index_code="000300").one()
     pool.synced_at = datetime.now() - timedelta(days=30)
@@ -249,6 +284,7 @@ def test_health_snapshot_flags_stale_by_threshold(db, monkeypatch):
 
 def test_health_snapshot_fresh_has_no_warning(db, monkeypatch):
     monkeypatch.setattr(svc, "fetch_tq_index_constituents", _fake_fetch())
+    _use_small_nominal(db)
     svc.sync_index_pools(db, ["000300"])
     _patch_session(db, monkeypatch)
 
@@ -258,3 +294,104 @@ def test_health_snapshot_fresh_has_no_warning(db, monkeypatch):
     assert payload["stale"] == 0
     assert payload["never_synced"] == len(INDEX_POOLS) - 1  # 其余池未种成分
     assert "index_pool_stale" not in payload["warnings"]
+
+
+# ---------------------------------------------------------------------------
+# 名义成分数守卫（2026-12-25）：截断截面拒绝写入 + 待确认告警
+# ---------------------------------------------------------------------------
+
+def test_guard_accepts_full_section(db, monkeypatch):
+    """完整截面（= 名义值）不误拦：正常同步照旧落库。"""
+    monkeypatch.setattr(
+        svc, "fetch_tq_index_constituents", _fake_fetch_counts({"000300": 300}))
+
+    results = svc.sync_index_pools(db, ["000300"])
+
+    assert results[0]["status"] == "applied"
+    assert db.query(StockPoolStock).count() == 300
+    assert db.query(PoolChangeAlert).count() == 0
+
+
+def test_guard_rejects_truncated_section_and_keeps_old(db, monkeypatch, caplog):
+    """源端截面从 300 截断到 25 → 拒绝写入、旧成分/旧快照原样保留 + 待确认告警。"""
+    monkeypatch.setattr(
+        svc, "fetch_tq_index_constituents", _fake_fetch_counts({"000300": 300}))
+    svc.sync_index_pools(db, ["000300"])
+    assert db.query(StockPoolStock).count() == 300
+    old_snapshot = db.query(StockPoolSnapshot).one().stock_codes
+    pool = db.query(StockPool).filter_by(index_code="000300").one()
+    assert pool.member_count == 300
+
+    monkeypatch.setattr(
+        svc, "fetch_tq_index_constituents", _fake_fetch_counts({"000300": 25}))
+    with caplog.at_level("WARNING"):
+        results = svc.sync_index_pools(db, ["000300"])
+
+    assert results[0]["status"] == "rejected"
+    assert results[0]["stock_count"] == 25
+    assert results[0]["nominal"] == 300
+    assert "25" in (results[0]["reason"] or "")
+    # 旧成分 / 旧快照 / 旧区间全部保留（同一生效日快照没被截断截面覆盖）
+    assert db.query(StockPoolStock).count() == 300
+    assert db.query(StockPoolSnapshot).one().stock_codes == old_snapshot
+    assert db.query(StockPoolMembership).filter(
+        StockPoolMembership.effective_to.is_(None)).count() == 300
+    # 待确认告警：pending、source=index_guard、说明里带本次数/名义
+    alert = db.query(PoolChangeAlert).one()
+    assert alert.status == "pending"
+    assert alert.source == "index_guard"
+    assert "25" in (alert.note or "") and "300" in (alert.note or "")
+    assert any("被守卫拒绝" in r.getMessage() for r in caplog.records)
+
+
+def test_guard_rejects_drop_over_threshold(db, monkeypatch):
+    """名义值恰好是本次数时，仍拦「比现有开放行数下降超 5%」的截面。"""
+    monkeypatch.setattr(
+        svc, "fetch_tq_index_constituents", _fake_fetch_counts({"000300": 300}))
+    svc.sync_index_pools(db, ["000300"])
+
+    # 284 = 300×(1-5%)-1：降幅超过 5% → 拒绝
+    monkeypatch.setattr(
+        svc, "fetch_tq_index_constituents", _fake_fetch_counts({"000300": 284}))
+    results = svc.sync_index_pools(db, ["000300"])
+    assert results[0]["status"] == "rejected"
+    assert db.query(StockPoolStock).count() == 300
+
+    # 285 = 恰好 5%：未「超过」阈值 → 放行
+    monkeypatch.setattr(
+        svc, "fetch_tq_index_constituents", _fake_fetch_counts({"000300": 285}))
+    results = svc.sync_index_pools(db, ["000300"])
+    assert results[0]["status"] == "applied"
+    assert db.query(StockPoolStock).count() == 285
+
+
+def test_guard_can_be_disabled_by_config(db, monkeypatch):
+    """配置关闭守卫后，截断截面按旧行为落库（默认开启，可整体关掉）。"""
+    monkeypatch.setattr(
+        svc, "fetch_tq_index_constituents", _fake_fetch_counts({"000300": 300}))
+    svc.sync_index_pools(db, ["000300"])
+
+    monkeypatch.setattr(
+        pool_member_guard, "guard_settings",
+        lambda overrides=None: {**pool_member_guard.DEFAULT_GUARD_CONFIG,
+                                "enabled": False})
+    monkeypatch.setattr(
+        svc, "fetch_tq_index_constituents", _fake_fetch_counts({"000300": 10}))
+    results = svc.sync_index_pools(db, ["000300"])
+
+    assert results[0]["status"] == "applied"
+    assert db.query(StockPoolStock).count() == 10
+    assert db.query(PoolChangeAlert).count() == 0
+
+
+def test_ensure_index_pools_backfills_member_count(db):
+    """老库 member_count 为 NULL → 补种时按元数据回填，只动元数据。"""
+    db.add(StockPool(code="000300", name="沪深300成分股", source="tq_index",
+                     index_code="000300", dynamic_membership=True))
+    db.commit()
+
+    svc.ensure_index_pools(db)
+
+    pool = db.query(StockPool).filter_by(index_code="000300").one()
+    assert pool.member_count == 300
+    assert db.query(StockPoolStock).count() == 0

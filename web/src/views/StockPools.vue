@@ -238,6 +238,7 @@ async function runDetect(kind: 'tdx' | 'index') {
         : '探测完成：未发现源头成分变化。'
     } else {
       detectMsg.value = `指数池探测完成：同步 ${r.synced ?? 0} 个池，消解 ${r.resolved ?? 0} 条提示。`
+        + (r.rejected ? `另有 ${r.rejected} 个池的截面被守卫拒绝（保留旧成分，见待确认列表）。` : '')
     }
     await load()
   } catch (e) {
@@ -271,6 +272,35 @@ async function syncFromAlert(a: PoolChangeAlert) {
   alerts.value = alerts.value.filter(x => x.id !== a.id)
 }
 
+// 截面守卫告警（source=index_guard）：走指数池同步重试，而不是通达信「同步落地」
+async function resyncIndexFromAlert(a: PoolChangeAlert) {
+  if (anySyncing.value) {
+    detectErr.value = '已有同步/探测任务在进行中（TQ 单通道），请等它完成后再试。'
+    return
+  }
+  syncingIndexCode.value = a.pool_code
+  indexSyncErr.value = ''
+  try {
+    const rows = await syncIndexPools({
+      codes: [a.pool_code],
+      effective_day: indexEffectiveDay.value || undefined,
+    })
+    const hit = rows.find(r => r.index_code === a.pool_code)
+    if (hit?.status === 'rejected') {
+      indexSyncErr.value = `「${a.pool_name}」截面仍不可信，未写入：${hit.reason || '截面数异常'}`
+    } else {
+      try { await resolvePoolAlert(a.id) } catch { /* 消解失败不影响同步结果 */ }
+      alerts.value = alerts.value.filter(x => x.id !== a.id)
+      indexSyncMsg.value = `已重新同步「${a.pool_name}」：${hit?.stock_count ?? '—'} 只成分股`
+    }
+    await load()
+  } catch (e) {
+    indexSyncErr.value = `重新同步失败：${errMsg(e)}`
+  } finally {
+    syncingIndexCode.value = ''
+  }
+}
+
 async function syncOneIndexPool(p: IndexPoolItem) {
   if (anySyncing.value) {
     indexSyncErr.value = '已有同步/探测任务在进行中（TQ 单通道），请等它完成后再试。'
@@ -290,6 +320,11 @@ async function syncOneIndexPool(p: IndexPoolItem) {
       effective_day: indexEffectiveDay.value || undefined,
     })
     const hit = rows.find(r => r.index_code === p.index_code)
+    if (hit?.status === 'rejected') {
+      // 截面守卫拒绝：没有写库，旧成分保留；给出原因而不是「已同步 N 只」
+      indexSyncErr.value = `已拒绝「${p.name}」本次截面（保留旧成分）：${hit.reason || '截面数异常'}`
+      return
+    }
     indexSyncMsg.value = `已同步 ${p.name}：${hit?.stock_count ?? p.stock_count} 只成分股`
       + `（生效日 ${hit?.effective_day || indexEffectiveDay.value || '今天'}）`
     await load()
@@ -315,7 +350,12 @@ async function syncAllIndexPools() {
     const rows = await syncIndexPools({
       effective_day: day || undefined,
     })
-    indexSyncMsg.value = `已同步 ${rows.length} 个指数池`
+    const rejected = rows.filter(r => r.status === 'rejected')
+    if (rejected.length) {
+      indexSyncErr.value = `${rejected.length} 个池的截面被守卫拒绝（保留旧成分）：`
+        + rejected.map(r => `${r.name}（${r.reason || '截面数异常'}）`).join('；')
+    }
+    indexSyncMsg.value = `已同步 ${rows.length - rejected.length} 个指数池`
       + `（生效日 ${rows[0]?.effective_day || day || '今天'}）`
     await load()
   } catch (e) {
@@ -472,10 +512,18 @@ function poolSourceLabel(src?: string | null): string {
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
           <b>{{ a.pool_name }}</b>
           <code class="hint" style="margin:0">{{ a.pool_code }}</code>
-          <span v-if="a.added.length" style="color:var(--red)">新增 {{ a.added.length }}：{{ a.added.join('、') }}</span>
-          <span v-if="a.removed.length" style="color:var(--green)">剔除 {{ a.removed.length }}：{{ a.removed.join('、') }}</span>
+          <!-- 截面守卫（source=index_guard）：源端截面疑似被截断，已拒绝写入 -->
+          <span v-if="a.source === 'index_guard'" style="color:var(--amber,#d98600)">
+            {{ a.note || '本次抓取截面数异常，已拒绝写入并保留旧成分' }}
+          </span>
+          <template v-else>
+            <span v-if="a.added.length" style="color:var(--red)">新增 {{ a.added.length }}：{{ a.added.join('、') }}</span>
+            <span v-if="a.removed.length" style="color:var(--green)">剔除 {{ a.removed.length }}：{{ a.removed.join('、') }}</span>
+          </template>
           <span class="hint" style="margin:0">{{ new Date(a.detected_at).toLocaleString() }}</span>
-          <button @click="syncFromAlert(a)" class="btn btn-sm btn-primary" :disabled="anySyncing" style="margin-left:auto" title="从通达信同步该池，落地新成分并消解提示">同步落地</button>
+          <button v-if="a.source === 'index_guard'" @click="resyncIndexFromAlert(a)" class="btn btn-sm btn-primary"
+                  :disabled="anySyncing" style="margin-left:auto" title="按当前生效日重新同步该指数池；仍异常会被再次拒绝">重新同步该池</button>
+          <button v-else @click="syncFromAlert(a)" class="btn btn-sm btn-primary" :disabled="anySyncing" style="margin-left:auto" title="从通达信同步该池，落地新成分并消解提示">同步落地</button>
           <button @click="dismissAlert(a)" class="btn btn-sm">忽略</button>
         </div>
       </div>

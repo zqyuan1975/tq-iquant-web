@@ -36,6 +36,15 @@ def client(db):
     app.dependency_overrides.clear()
 
 
+def _set_small_nominal(db, n: int = 1):
+    """路由用例只关心入口/异常翻译：把名义成分数设成假截面数，守卫放行。"""
+    from core.services.index_pool_service import ensure_index_pools
+    ensure_index_pools(db)
+    for pool in db.query(StockPool).filter_by(source="tq_index").all():
+        pool.member_count = n
+    db.commit()
+
+
 def test_index_pools_list_seeded(client, db):
     resp = client.get("/api/stock-pools/index")
     assert resp.status_code == 200
@@ -54,6 +63,7 @@ def test_index_sync_route(mock_fetch, client, db):
         "000300": [{"stock_code": "600000.SH", "stock_name": "浦发银行",
                     "sample_date": "2026-12-10"}],
     }
+    _set_small_nominal(db)
     resp = client.post("/api/stock-pools/index/sync", json={"codes": ["000300"]})
     assert resp.status_code == 200
     body = resp.json()
@@ -81,6 +91,7 @@ def test_index_sync_failure_returns_error_and_keeps_data(mock_fetch, client, db)
         "000300": [{"stock_code": "600000.SH", "stock_name": "浦发银行",
                     "sample_date": "2026-12-10"}],
     }
+    _set_small_nominal(db)
     assert client.post("/api/stock-pools/index/sync",
                        json={"codes": ["000300"]}).json()["code"] == 0
     mock_fetch.side_effect = ProviderError("TQ 断线")

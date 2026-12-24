@@ -9,12 +9,12 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from core.models import (
-    Base, PoolChangeLog, StockPool, StockPoolMembership, StockPoolSnapshot,
-    StockPoolStock,
+    Base, PoolChangeAlert, PoolChangeLog, StockPool, StockPoolMembership,
+    StockPoolSnapshot, StockPoolStock,
 )
 from core.services.pool_change_service import compute_digest
 from core.services.snapshot_pool_refresh import (
-    BUILTIN_WEIGHT_PARQUET, SNAPSHOT_CODES, SnapshotRefreshError,
+    BUILTIN_WEIGHT_PARQUET, SNAPSHOT_CODES, SNAPSHOT_POOLS, SnapshotRefreshError,
     find_weight_parquet, read_latest_snapshot, refresh_snapshot_pools,
 )
 
@@ -27,6 +27,21 @@ def db():
     session = sessionmaker(bind=engine)()
     yield session
     session.close()
+
+
+def _preset_small_nominal(db, counts=None):
+    """测试口径：先按小截面建池并把名义成分数设为测试值（守卫放行）。
+
+    真实名义值（930955=100 / 000824=100 / 000925=50）下 1–2 只的假快照必然被
+    守卫拒绝；守卫本身另有专门用例（test_truncated_snapshot_is_rejected）。
+    """
+    counts = counts or {"930955": 2, "000824": 1, "000925": 1}
+    names = {m["index_code"]: m["name"] for m in SNAPSHOT_POOLS}
+    for code, n in counts.items():
+        db.add(StockPool(code=code, name=names[code], source="tq_index",
+                         index_code=code, dynamic_membership=True,
+                         member_count=n))
+    db.commit()
 
 
 def _write(path, snap_day, codes_by_index):
@@ -52,6 +67,7 @@ def _base_fixture(path):
 def test_refresh_seeds_three_pools_with_snapshot_day(db, tmp_path):
     path = tmp_path / "index_weight_all.parquet"
     _base_fixture(path)
+    _preset_small_nominal(db)
 
     results = refresh_snapshot_pools(db, parquet_path=str(path))
 
@@ -73,6 +89,7 @@ def test_refresh_seeds_three_pools_with_snapshot_day(db, tmp_path):
 def test_same_file_does_not_bump_version(db, tmp_path):
     path = tmp_path / "index_weight_all.parquet"
     _base_fixture(path)
+    _preset_small_nominal(db)
     refresh_snapshot_pools(db, parquet_path=str(path))
 
     again = refresh_snapshot_pools(db, parquet_path=str(path))
@@ -85,6 +102,7 @@ def test_same_file_does_not_bump_version(db, tmp_path):
 def test_changed_snapshot_closes_membership_and_bumps_digest(db, tmp_path):
     path = tmp_path / "index_weight_all.parquet"
     _base_fixture(path)
+    _preset_small_nominal(db)
     refresh_snapshot_pools(db, parquet_path=str(path))
     pool = db.query(StockPool).filter_by(code="930955").one()
     old_digest = pool.member_digest
@@ -121,6 +139,7 @@ def test_changed_snapshot_closes_membership_and_bumps_digest(db, tmp_path):
 def test_missing_file_keeps_existing_members(db, tmp_path):
     path = tmp_path / "index_weight_all.parquet"
     _base_fixture(path)
+    _preset_small_nominal(db)
     refresh_snapshot_pools(db, parquet_path=str(path))
     before = db.query(StockPoolStock).count()
     path.unlink()
@@ -129,6 +148,33 @@ def test_missing_file_keeps_existing_members(db, tmp_path):
         refresh_snapshot_pools(db, parquet_path=str(path))
 
     assert db.query(StockPoolStock).count() == before
+
+
+def test_truncated_snapshot_is_rejected_and_keeps_old(db, tmp_path):
+    """权重文件只含少数成分（截面被截断）→ 拒绝写入、保留旧成分 + 待确认告警。"""
+    path = tmp_path / "index_weight_all.parquet"
+    _base_fixture(path)
+    _preset_small_nominal(db)
+    refresh_snapshot_pools(db, parquet_path=str(path))  # 小截面先正常落地
+    before = db.query(StockPoolStock).count()
+    # 名义值恢复真实值：下一次每池 1 只的截面必然低于下限
+    for code, nominal in (("930955", 100), ("000824", 100), ("000925", 50)):
+        db.query(StockPool).filter_by(code=code).update(
+            {"member_count": nominal})
+    db.commit()
+
+    _write(path, "20261231", {
+        "930955": ["600000.SH"],
+        "000824": ["601398.SH"],
+        "000925": ["600519.SH"],
+    })
+    results = refresh_snapshot_pools(db, parquet_path=str(path))
+
+    assert all(r["status"] == "rejected" for r in results)
+    assert db.query(StockPoolStock).count() == before
+    alerts = db.query(PoolChangeAlert).all()
+    assert {a.source for a in alerts} == {"index_guard"}
+    assert all(a.status == "pending" and a.note for a in alerts)
 
 
 def test_builtin_parquet_is_default_without_desktop_dependency(monkeypatch, tmp_path):
