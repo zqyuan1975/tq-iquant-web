@@ -216,20 +216,34 @@ async function loadRisk() {
 async function saveRisk() {
   const id = watchedSessionId.value
   if (id === null) { riskError.value = '请先聚焦一个会话'; return }
-  const body = {
-    enabled: riskForm.value.enabled,
-    max_drawdown: _ratio(riskForm.value.max_drawdown),
-    daily_loss_limit: _ratio(riskForm.value.daily_loss_limit),
-  }
-  if (riskForm.value.max_drawdown !== '' && body.max_drawdown === null) {
+  // 三态提交（2026-12-24）：只下发「本次确实改动」的阈值——未改的键不下发
+  // （后端键缺失=不改），清空字段下发 null（后端写 NULL=不设该条线）。
+  const body: {
+    enabled: boolean
+    max_drawdown?: number | null
+    daily_loss_limit?: number | null
+  } = { enabled: riskForm.value.enabled }
+  const mdd = _ratio(riskForm.value.max_drawdown)
+  const dll = _ratio(riskForm.value.daily_loss_limit)
+  if (riskForm.value.max_drawdown !== '' && mdd === null) {
     riskError.value = '最大回撤须为大于 0 的百分数'; return
   }
-  if (riskForm.value.daily_loss_limit !== '' && body.daily_loss_limit === null) {
+  if (riskForm.value.daily_loss_limit !== '' && dll === null) {
     riskError.value = '单日亏损阈值须为大于 0 的百分数'; return
   }
+  const sameMdd = String(riskForm.value.max_drawdown) === String(_pct(risk.value?.max_drawdown))
+  const sameDll = String(riskForm.value.daily_loss_limit) === String(_pct(risk.value?.daily_loss_limit))
+  if (!sameMdd) body.max_drawdown = mdd
+  if (!sameDll) body.daily_loss_limit = dll
+  const shownMdd = body.max_drawdown === undefined
+    ? (risk.value?.max_drawdown == null ? '不设' : `${_pct(risk.value.max_drawdown)}%（不改）`)
+    : (body.max_drawdown === null ? '不设（清除该线）' : `${body.max_drawdown * 100}%`)
+  const shownDll = body.daily_loss_limit === undefined
+    ? (risk.value?.daily_loss_limit == null ? '不设' : `${_pct(risk.value.daily_loss_limit)}%（不改）`)
+    : (body.daily_loss_limit === null ? '不设（清除该线）' : `${body.daily_loss_limit * 100}%`)
   const summary = `开关=${body.enabled ? '开' : '关'}，`
-    + `最大回撤=${body.max_drawdown === null ? '不设' : (body.max_drawdown * 100) + '%'}，`
-    + `单日亏损=${body.daily_loss_limit === null ? '不设' : (body.daily_loss_limit * 100) + '%'}`
+    + `最大回撤=${shownMdd}，`
+    + `单日亏损=${shownDll}`
   if (!window.confirm(`确认修改会话 #${id} 的账户级风控（运行中即时生效于后续 bar 判定）？\n\n${summary}`)) return
   riskBusy.value = true
   riskError.value = ''

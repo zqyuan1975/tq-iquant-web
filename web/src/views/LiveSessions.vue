@@ -4446,7 +4446,9 @@ onUnmounted(() => {
         </div>
         <p v-if="riskError" style="color:var(--red);font-size:12px;margin:0 0 8px">{{ riskError }}</p>
         <p class="form-hint" style="margin:0 0 10px">
-          账户级（跨组合汇总）阈值；运行中保存即时生效于后续 bar 判定。阈值留空 = 不设该条线。
+          账户级（跨组合汇总）阈值；运行中保存即时生效于后续 bar 判定。
+          阈值<b>留空并保存 = 清除该条线</b>（写回 NULL，不再按该条线熔断，回填显示未设置）；
+          只改开关时阈值保持原值。
         </p>
         <div style="display:grid;grid-template-columns:repeat(auto-fill,minmax(180px,1fr));gap:0 14px">
           <label class="field">
@@ -4458,11 +4460,11 @@ onUnmounted(() => {
           </label>
           <label class="field">
             <span>最大回撤（%）</span>
-            <input v-model="riskForm.max_drawdown" type="number" step="0.1" min="0" placeholder="如 15 = 15%">
+            <input v-model="riskForm.max_drawdown" type="number" step="0.1" min="0" placeholder="如 15 = 15%；留空=不设（清除）">
           </label>
           <label class="field">
             <span>单日亏损阈值（%）</span>
-            <input v-model="riskForm.daily_loss_limit" type="number" step="0.1" min="0" placeholder="如 5 = 5%">
+            <input v-model="riskForm.daily_loss_limit" type="number" step="0.1" min="0" placeholder="如 5 = 5%；留空=不设（清除）">
           </label>
         </div>
         <div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">

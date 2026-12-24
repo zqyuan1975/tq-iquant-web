@@ -2974,16 +2974,17 @@ def build_engine(
         # D1/D2（2026-11-18）：账户级聚合风控配置（默认关闭）。
         # 阈值优先级：会话列显式值 > config.tq_trade.account_max_drawdown /
         # account_daily_loss_limit > 引擎默认 15% / 5%。
-        account_risk_config={
-            "enabled": bool(getattr(session_row, "account_risk_enabled", False)),
-            "max_drawdown": (
-                getattr(session_row, "account_max_drawdown", None)
-                or _tq_cfg.get("account_max_drawdown")),
-            "daily_loss_limit": (
-                getattr(session_row, "account_daily_loss_limit", None)
-                or _tq_cfg.get("account_daily_loss_limit")),
-            "state": getattr(session_row, "account_risk_state", None),
-        },
+        # 「留空=不设」（2026-12-24）：显式清空的阈值记在 account_risk_state 的
+        # cleared 清单里（列写 NULL 无法与「从未配置」区分），启动时按不设解释。
+        account_risk_config=dict(
+            {
+                "enabled": bool(getattr(session_row, "account_risk_enabled", False)),
+                "state": getattr(session_row, "account_risk_state", None),
+                "cleared": sorted(_account_risk_cleared(
+                    getattr(session_row, "account_risk_state", None))),
+            },
+            **_account_risk_threshold_config(session_row, _tq_cfg),
+        ),
         execution_mode=execution_mode,
         signal_file_path=signal_file_path,
         signal_poll_interval=_sig_poll,
@@ -8156,6 +8157,62 @@ def recover_breaker(
     return True, None
 
 
+#: 账户风控更新接口的三态哨兵：键缺失=不改（与显式 null=清空区分）。
+_UNSET = object()
+
+
+def _account_risk_cleared(raw_state) -> set:
+    """读 account_risk_state 里显式清空的阈值名（"留空=不设"标记）。
+
+    身份判据必须是「键缺失=不改」与「显式 null=清空」可区分；DB 列 NULL 两者
+    同形，故清空时额外在既有 state JSON 里写 cleared 清单（不加列/不迁移）。
+    旧状态无该键 → 空集合，行为与改动前一致。
+    """
+    if not raw_state:
+        return set()
+    try:
+        data = json.loads(raw_state) if isinstance(raw_state, str) else raw_state
+    except (TypeError, ValueError):
+        return set()
+    if not isinstance(data, dict):
+        return set()
+    value = data.get("cleared")
+    return {str(x) for x in value} if isinstance(value, (list, tuple)) else set()
+
+
+def _account_risk_threshold_config(session_row, tq_cfg: Optional[dict]) -> dict:
+    """账户级阈值启动配置：清空的不下发，其余沿用「列值 > 全局配置」。"""
+    cleared = _account_risk_cleared(
+        getattr(session_row, "account_risk_state", None))
+    cfg: dict = {}
+    if "max_drawdown" not in cleared:
+        value = (getattr(session_row, "account_max_drawdown", None)
+                 or (tq_cfg or {}).get("account_max_drawdown"))
+        if value is not None:
+            cfg["max_drawdown"] = value
+    if "daily_loss_limit" not in cleared:
+        value = (getattr(session_row, "account_daily_loss_limit", None)
+                 or (tq_cfg or {}).get("account_daily_loss_limit"))
+        if value is not None:
+            cfg["daily_loss_limit"] = value
+    return cfg
+
+
+def _set_account_risk_cleared(session_row, cleared: set) -> None:
+    """把 cleared 清单写回会话 state JSON（保留其余运行态字段）。"""
+    state = {}
+    raw = getattr(session_row, "account_risk_state", None)
+    if raw:
+        try:
+            parsed = json.loads(raw) if isinstance(raw, str) else raw
+            if isinstance(parsed, dict):
+                state = parsed
+        except (TypeError, ValueError):
+            state = {}
+    state["cleared"] = sorted(cleared)
+    session_row.account_risk_state = json.dumps(state, ensure_ascii=False)
+
+
 def account_risk_status(session_id: int,
                         engine: Optional[LiveEngine]) -> Optional[dict]:
     """D1/D2 账户级风控状态；引擎存在时带内存实时态。"""
@@ -8197,6 +8254,10 @@ def update_account_risk(
         return False, (404, "资源不存在")
 
     def _ratio(name: str):
+        """三态解析：键缺失=不改（返回哨兵）；显式 null/空串=清空（返回 None）；
+        数值=更新（校验 (0,1]）。"""
+        if name not in payload:
+            return _UNSET, None
         raw = payload.get(name)
         if raw is None or raw == "":
             return None, None
@@ -8217,18 +8278,37 @@ def update_account_risk(
     enabled = payload.get("enabled")
     if enabled is not None:
         session.account_risk_enabled = bool(enabled)
-    if max_dd is not None:
+    cleared = _account_risk_cleared(session.account_risk_state)
+    if max_dd is not _UNSET:
+        # 显式 null → 写 NULL（不设该条线）；同时标记 cleared，避免下次启动
+        # 按「从未配置」回落默认/全局阈值又把开仓拦下来。
         session.account_max_drawdown = max_dd
-    if daily_loss is not None:
+        if max_dd is None:
+            cleared.add("max_drawdown")
+        else:
+            cleared.discard("max_drawdown")
+    if daily_loss is not _UNSET:
         session.account_daily_loss_limit = daily_loss
+        if daily_loss is None:
+            cleared.add("daily_loss_limit")
+        else:
+            cleared.discard("daily_loss_limit")
+    if max_dd is not _UNSET or daily_loss is not _UNSET:
+        _set_account_risk_cleared(session, cleared)
     db.commit()
     engine = engines.get(session_id)
     if engine is not None:
         account_risk = getattr(engine, "_account_risk", None)
         if account_risk is not None:
+            # 只把「本次确实提交」的阈值下发给引擎：未提交的保持当前值，
+            # 显式 null 的传 None（清空）。
+            kwargs = {}
+            if max_dd is not _UNSET:
+                kwargs["max_drawdown"] = max_dd
+            if daily_loss is not _UNSET:
+                kwargs["daily_loss_limit"] = daily_loss
             account_risk.apply_config(
-                enabled=None if enabled is None else bool(enabled),
-                max_drawdown=max_dd, daily_loss_limit=daily_loss)
+                enabled=None if enabled is None else bool(enabled), **kwargs)
             account_risk.persist_state()
     return True, account_risk_status(session_id, engine) or {
         "enabled": bool(session.account_risk_enabled),

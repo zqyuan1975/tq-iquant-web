@@ -33,6 +33,9 @@ DEFAULT_MAX_DRAWDOWN = Decimal("0.15")
 DEFAULT_DAILY_LOSS_LIMIT = Decimal("0.05")
 # 分级预警：相对熔断阈值的比例（60% / 80% 预警，100% 触发）
 WARN_RATIOS = (Decimal("0.60"), Decimal("0.80"))
+# apply_config 的「不改」哨兵：阈值显式传 None = 清空（不设该条线），
+# 不传该参数 = 保持当前值。两者必须能区分，否则「留空=不设」永远不生效。
+_UNSET = object()
 
 
 def _dec(value) -> Optional[Decimal]:
@@ -57,9 +60,16 @@ class AccountRiskService:
         self._ctx = ctx
         self._emit = emit
         self.enabled = bool(cfg.get("enabled"))
-        self.max_drawdown = _dec(cfg.get("max_drawdown")) or DEFAULT_MAX_DRAWDOWN
+        # 显式清空的阈值（"留空=不设"）：列写 NULL 在 DB 层与「从未配置」无法
+        # 区分，故用 account_risk_state 里的 cleared 清单标记，启动时按「不设」
+        # 解释（不回落默认/配置阈值），避免清空后仍按旧阈值熔断。
+        self._cleared = {str(x) for x in (cfg.get("cleared") or ())}
+        self.max_drawdown = (
+            None if "max_drawdown" in self._cleared
+            else (_dec(cfg.get("max_drawdown")) or DEFAULT_MAX_DRAWDOWN))
         self.daily_loss_limit = (
-            _dec(cfg.get("daily_loss_limit")) or DEFAULT_DAILY_LOSS_LIMIT)
+            None if "daily_loss_limit" in self._cleared
+            else (_dec(cfg.get("daily_loss_limit")) or DEFAULT_DAILY_LOSS_LIMIT))
         # 内存态（跨日/重启语义对齐组合级 max_drawdown / daily_loss）
         self.peak_value = Decimal("0")
         self.prev_close_value: Optional[Decimal] = None
@@ -143,8 +153,9 @@ class AccountRiskService:
         if total > self.peak_value:
             self.peak_value = total
             self._dirty = True
-        # 3. 最大回撤：分级预警 + 触发
-        if self.peak_value > 0 and self.max_drawdown > 0:
+        # 3. 最大回撤：分级预警 + 触发（阈值 None = 显式清空，不设该条线）
+        if (self.peak_value > 0 and self.max_drawdown is not None
+                and self.max_drawdown > 0):
             drawdown = (self.peak_value - total) / self.peak_value
             self._maybe_warn("max_drawdown", drawdown, self.max_drawdown, day,
                              total)
@@ -164,8 +175,9 @@ class AccountRiskService:
                     fmt_pct(self.max_drawdown), self.triggers,
                     "，转手动恢复" if self.manual_recovery else "",
                 )
-        # 4. 账户日亏：分级预警 + 暂停（分母 = 昨收净值）
+        # 4. 账户日亏：分级预警 + 暂停（分母 = 昨收净值；阈值 None = 不设该条线）
         if (self.prev_close_value is not None and self.prev_close_value > 0
+                and self.daily_loss_limit is not None
                 and self.daily_loss_limit > 0):
             pnl = total - self.prev_close_value
             if pnl < 0:
@@ -260,15 +272,30 @@ class AccountRiskService:
         self.persist_state()
 
     def apply_config(self, enabled: Optional[bool] = None,
-                     max_drawdown=None, daily_loss_limit=None) -> None:
-        """运行中即时更新账户级开关/阈值（仅影响后续 bar 判定）。"""
+                     max_drawdown=_UNSET, daily_loss_limit=_UNSET) -> None:
+        """运行中即时更新账户级开关/阈值（仅影响后续 bar 判定）。
+
+        阈值三态：不传（``_UNSET``）= 保持当前值；传 ``None`` = 显式清空
+        （不设该条线，不再触发该条熔断）；传数值 = 更新阈值。
+        """
         if enabled is not None:
             self.enabled = bool(enabled)
-        if max_drawdown is not None:
-            self.max_drawdown = _dec(max_drawdown) or DEFAULT_MAX_DRAWDOWN
-        if daily_loss_limit is not None:
+        if max_drawdown is not _UNSET:
+            self.max_drawdown = (
+                None if max_drawdown is None
+                else (_dec(max_drawdown) or DEFAULT_MAX_DRAWDOWN))
+            if self.max_drawdown is None:
+                self._cleared.add("max_drawdown")
+            else:
+                self._cleared.discard("max_drawdown")
+        if daily_loss_limit is not _UNSET:
             self.daily_loss_limit = (
-                _dec(daily_loss_limit) or DEFAULT_DAILY_LOSS_LIMIT)
+                None if daily_loss_limit is None
+                else (_dec(daily_loss_limit) or DEFAULT_DAILY_LOSS_LIMIT))
+            if self.daily_loss_limit is None:
+                self._cleared.add("daily_loss_limit")
+            else:
+                self._cleared.discard("daily_loss_limit")
         self._dirty = True
 
     # ---------------- 状态持久化 ----------------
@@ -292,6 +319,8 @@ class AccountRiskService:
             "triggers": int(self.triggers),
             "manual_recovery": bool(self.manual_recovery),
             "fired": dict(self._fired),
+            # 显式清空的阈值清单（跨重启保留「不设」，不回落到默认阈值）
+            "cleared": sorted(self._cleared),
         }, ensure_ascii=False)
 
     def restore(self, raw: str) -> bool:
@@ -329,6 +358,14 @@ class AccountRiskService:
         self.manual_recovery = bool(data.get("manual_recovery"))
         if isinstance(fired, dict):
             self._fired = {str(k): True for k in fired}
+        # 清空标记随状态回读（旧状态无该键 → 空集合，行为与改前一致）
+        cleared = data.get("cleared")
+        if isinstance(cleared, list):
+            self._cleared = {str(x) for x in cleared}
+            if "max_drawdown" in self._cleared:
+                self.max_drawdown = None
+            if "daily_loss_limit" in self._cleared:
+                self.daily_loss_limit = None
         return True
 
     def persist_state(self) -> None:
