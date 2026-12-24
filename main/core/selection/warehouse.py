@@ -67,6 +67,46 @@ class WarehouseError(RuntimeError):
     """导入失败：源库缺失/不可读/结构不符。"""
 
 
+#: 本模块读取的宽库列（**生产建表语句不在本仓库**：宽库由外部构建产物生成）。
+#: 首次导入前按这里做列存在性自检——缺列时给出「表 + 缺哪些列 + 期望来源」的
+#: 明确错误，而不是运行期 ``no such column`` 或静默空结果。
+WIDE_SCHEMA = {
+    "universe": ("asof", "code", "name", "exchange"),
+    "sector_map": ("asof", "code", "sector_code", "sector_name",
+                   "pool", "tags", "is_financial"),
+    "snapshot_json": ("asof", "code", "family", "payload"),
+    "go_snapshot": ("asof", "code"),
+    "gp_snapshot": ("asof", "code", "GP16"),
+    "fin_wide": tuple(FIN_COLUMNS),
+    "dividend_event": ("code", "ex_date", "year", "bonus"),
+    "kline_daily": ("code", "trade_date", "close"),
+}
+
+
+def _check_wide_schema(conn) -> None:
+    """宽库列存在性自检（首次导入时调用，只读 PRAGMA，不查数据）。
+
+    依赖外部构建产物：宽库 DDL 由外部选股方案生成，本仓库不生产、也不迁移它。
+    这里只保证「本模块读的列一定存在」；缺表/缺列直接 ``WarehouseError``，
+    错误信息带表名、缺失列名与期望来源，避免运行期 SQL 报错或静默空结果。
+    """
+    problems: List[str] = []
+    for table, required in WIDE_SCHEMA.items():
+        rows = conn.execute('PRAGMA table_info("%s")' % table).fetchall()
+        if not rows:
+            problems.append("缺表 %s" % table)
+            continue
+        have = {str(row[1]) for row in rows}
+        missing = [col for col in required if col not in have]
+        if missing:
+            problems.append("%s 缺列 %s" % (table, ", ".join(missing)))
+    if problems:
+        raise WarehouseError(
+            "宽库结构不符：%s（期望来源：外部宽库构建产物，见 "
+            "core/selection/warehouse.py 的 WIDE_SCHEMA；本仓库没有生产建表语句）"
+            % "；".join(problems))
+
+
 def _decode_blob(blob: Optional[bytes]) -> Dict[str, Any]:
     if not blob:
         return {}
@@ -328,6 +368,8 @@ def import_warehouse(db, path: Optional[str] = None,
         raise WarehouseError("宽库无法只读打开：%s" % exc)
 
     try:
+        # 列存在性自检放在最前：结构不符时立刻报明确错误，而不是读一半才炸。
+        _check_wide_schema(conn)
         asof_s = as_of.strftime("%Y%m%d") if as_of else _common_asof(conn)
         asof_date = date(int(asof_s[:4]), int(asof_s[4:6]), int(asof_s[6:8]))
         stocks = _load_stocks(conn, asof_s)
