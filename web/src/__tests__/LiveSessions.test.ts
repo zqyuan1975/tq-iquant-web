@@ -3018,6 +3018,64 @@ describe('LiveSessions — 桥状态 / 账户级风控（2026-11-30 体检补齐
     })
   })
 
+  it('账户风控：停态会话的峰值/熔断日显示「—」，只改开关不下发阈值（键缺失=不改）', async () => {
+    ;(mockGetAccountRisk as any).mockResolvedValue({
+      enabled: true, max_drawdown: 0.15, daily_loss_limit: 0.05,
+      halted: false, running: false,
+      breaker_active: false, daily_pause_active: false,
+      triggers: 0, manual_recovery: false, peak_value: null,
+      prev_close_value: null, last_date: null, breaker_trigger_date: null,
+    })
+    ;(mockUpdateAccountRisk as any).mockResolvedValue({
+      enabled: false, max_drawdown: 0.15, daily_loss_limit: 0.05,
+      halted: false, running: false,
+      breaker_active: false, daily_pause_active: false,
+      triggers: 0, manual_recovery: false, peak_value: null,
+      prev_close_value: null, last_date: null, breaker_trigger_date: null,
+    })
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const w = mount(LiveSessions)
+    await flushPromises()
+    await w.findAll('button').find((b) => b.text() === '桥/风控')!.trigger('click')
+    await flushPromises()
+
+    const panel = w.find('[data-test="risk-panel"]')
+    expect(panel.text()).toContain('—')
+    expect(panel.text()).toContain('会话未运行')
+
+    // 只切开关：阈值键不下发（避免把「未配置」误写成「清空」）
+    const select = panel.find('select')
+    await select.setValue('false')
+    await panel.find('[data-test="risk-save"]').trigger('click')
+    await flushPromises()
+    expect(mockUpdateAccountRisk).toHaveBeenCalledWith(4, { enabled: false })
+    confirmSpy.mockRestore()
+    w.unmount()
+  })
+
+  it('账户风控：清空阈值 → 提交显式 null（后端写 NULL=不设该条线）', async () => {
+    ;(mockUpdateAccountRisk as any).mockResolvedValue({
+      ...riskNormal, max_drawdown: null,
+    })
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const w = mount(LiveSessions)
+    await flushPromises()
+    await w.findAll('button').find((b) => b.text() === '桥/风控')!.trigger('click')
+    await flushPromises()
+
+    const panel = w.find('[data-test="risk-panel"]')
+    await panel.findAll('input')[0].setValue('')  // 最大回撤留空
+    await panel.find('[data-test="risk-save"]').trigger('click')
+    await flushPromises()
+
+    expect(String(confirmSpy.mock.calls[0][0])).toContain('不设（清除该线）')
+    expect(mockUpdateAccountRisk).toHaveBeenCalledWith(4, {
+      enabled: true, max_drawdown: null,
+    })
+    confirmSpy.mockRestore()
+    w.unmount()
+  })
+
   it('账户风控：未熔断时恢复按钮禁用，熔断后可恢复', async () => {
     ;(mockUpdateAccountRisk as any).mockResolvedValue(riskNormal)
     const w = mount(LiveSessions)

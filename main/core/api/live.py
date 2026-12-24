@@ -853,6 +853,9 @@ def get_account_risk(session_id: int, db: Session = Depends(get_db)):
         return err(404, "资源不存在")
     data = svc.account_risk_status(session_id, _ENGINES.get(session_id))
     if data is None:
+        # 未运行会话：账户级熔断/触发/峰值都在内存态里，库内只有配置。
+        # 字段补全（2026-12-24）——此前缺 triggers/peak_value/熔断日等，
+        # 前端表格恒显示空白，无法区分「未触发」与「没读到」。
         data = {
             "enabled": bool(session.account_risk_enabled),
             "max_drawdown": (float(session.account_max_drawdown)
@@ -862,6 +865,14 @@ def get_account_risk(session_id: int, db: Session = Depends(get_db)):
                                  else None),
             "halted": False,
             "running": False,
+            "breaker_active": False,
+            "daily_pause_active": False,
+            "triggers": 0,
+            "manual_recovery": False,
+            "peak_value": None,
+            "prev_close_value": None,
+            "last_date": None,
+            "breaker_trigger_date": None,
         }
     else:
         data["running"] = True

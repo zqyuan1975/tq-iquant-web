@@ -4495,13 +4495,16 @@ onUnmounted(() => {
         <table v-if="risk" style="margin-top:10px">
           <tbody>
             <tr><th style="width:140px">熔断状态</th><td>{{ risk.halted ? '已熔断（需人工恢复）' : '正常' }}</td></tr>
-            <tr><th>今日触发次数</th><td>{{ risk.triggers }}</td></tr>
-            <tr><th>峰值资产</th><td>{{ risk.peak_value }}</td></tr>
+            <tr><th>今日触发次数</th><td>{{ risk.triggers ?? '—' }}</td></tr>
+            <tr><th>峰值资产</th><td>{{ risk.peak_value ?? '—' }}</td></tr>
             <tr><th>昨收基准</th><td>{{ risk.prev_close_value ?? '—' }}</td></tr>
             <tr><th>熔断触发日</th><td>{{ risk.breaker_trigger_date || '—' }}</td></tr>
             <tr><th>人工恢复过</th><td>{{ risk.manual_recovery ? '是' : '否' }}</td></tr>
           </tbody>
         </table>
+        <p v-if="risk && risk.running === false" class="form-hint" style="margin:6px 0 0">
+          会话未运行：峰值/触发/熔断日仅存在于运行期内存，停止态显示「—」属正常（配置项照常可改）。
+        </p>
         <div style="margin-top:10px;border-top:1px solid var(--line);padding-top:8px">
           <label class="field">
             <span>恢复原因（写入审计）</span>

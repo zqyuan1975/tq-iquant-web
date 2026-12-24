@@ -295,3 +295,18 @@ def test_update_account_risk_invalid_value_still_400(db_session):
         db_session, row.id, {"max_drawdown": 0}, {})
     assert ok_flag is False and error[0] == 400
 
+
+def test_update_account_risk_stopped_returns_full_state_fields(db_session):
+    """未运行会话：PUT 返回也补齐内存态字段（前端状态表不再整片空白）。"""
+    from core.services import live_service as svc
+    row = _mk_session(db_session)
+    ok_flag, data = svc.update_account_risk(
+        db_session, row.id, {"enabled": True}, {})
+    assert ok_flag is True
+    for key in ("triggers", "peak_value", "breaker_trigger_date",
+                "prev_close_value", "breaker_active", "daily_pause_active",
+                "manual_recovery", "halted"):
+        assert key in data
+    assert data["triggers"] == 0
+    assert data["running"] is False
+

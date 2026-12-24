@@ -8317,6 +8317,18 @@ def update_account_risk(
         "daily_loss_limit": (float(session.account_daily_loss_limit)
                              if session.account_daily_loss_limit is not None
                              else None),
+        # 未运行：内存态不存在，字段补全为零值/None（前端统一显示「—」），
+        # 避免保存后状态表整片空白。
+        "halted": False,
+        "running": False,
+        "breaker_active": False,
+        "daily_pause_active": False,
+        "triggers": 0,
+        "manual_recovery": False,
+        "peak_value": None,
+        "prev_close_value": None,
+        "last_date": None,
+        "breaker_trigger_date": None,
     }
 
 
