@@ -48,6 +48,10 @@ class _Strategy:
         self.period = period
         self.stock_pool = None
 
+    def effective_risk_eval_periods(self):
+        """风控评估周期默认跟随自身周期（与 StrategyContext 的同名方法同语义）。"""
+        return frozenset({self.period})
+
 
 def _service(dispatcher, poller_dispatcher, synth=None, on_bar=None,
              emit_risk=None):
