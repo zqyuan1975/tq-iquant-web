@@ -154,7 +154,7 @@ export interface FormulaItem {
   name: string
   content: string
   formula_count: number
-  engine: string  // tq=通达信计算（默认）/ builtin=内置公式子集解释器（仅回测）
+  engine: string  // tq=通达信计算（默认）/ builtin=内置公式子集解释器（仅回测）/ external=来源=外部文件
   no_leak_cross?: boolean  // 批次 9a：跨周期引用无泄露开关（默认 false=TDX 语义）
   created_at: string | null
   updated_at: string | null
@@ -1825,6 +1825,15 @@ export interface StrategyItem {
   single_position_cap_enforcement?: string
   equal_weight_min_position_amount?: number
   equal_weight_batch_version?: string
+  // XB-2：外部信号绑定（来源=外部文件的公式；普通公式为 null）
+  formula_name?: string | null
+  signal_source?: 'external_file' | 'internal_formula'
+  external_binding?: {
+    formula_name: string
+    source: string
+    direction: string
+    period: string
+  } | null
 }
 
 export interface PortfolioRequest {
@@ -1951,6 +1960,15 @@ export interface StrategyDetail {
   regime_filter_enabled: boolean
   trend_trailing_stop_ratio: number | null
   trend_max_positions: number | null
+  // XB-2：外部信号绑定（来源=外部文件的公式；普通公式为 null）
+  formula_name?: string | null
+  signal_source?: 'external_file' | 'internal_formula'
+  external_binding?: {
+    formula_name: string
+    source: string
+    direction: string
+    period: string
+  } | null
   // E3 策略级门控覆盖（inherit=跟随组合（默认）/off=不受门控/on=强制启用）
   market_gate_mode: string
   exposure_cap_enabled: boolean
@@ -3667,6 +3685,15 @@ export interface LiveSessionItem {
   /** 配置不完整（2026-12-24）：signal/hybrid 缺 time_stop_bars，启动会被拒绝。
    * 列表据此打标；编辑保存时必须补齐（后端不自动回填）。 */
   exit_mode_incomplete?: boolean
+  /** XB-3：外部信号绑定摘要（仅配置了来源=外部文件的公式时返回） */
+  external_signal?: {
+    source: 'external_file'
+    enabled: boolean
+    signal_file_path?: string | null
+    bindings: ExternalSignalBinding[]
+    has_backtest_baseline: boolean
+    note: string
+  }
 }
 
 /** 资金基准来源与生效值（2026-12-01）。
@@ -3915,7 +3942,26 @@ export interface ExternalSignalBoard {
   summary: Record<string, number>
   /** P1-5：今日被丢弃的预警行计数（stale=lookback 新鲜度窗口挡掉 / not_read=不可解析）。 */
   dropped_today?: { stale: number; not_read: number; total: number }
+  /** XB-3：外部信号绑定清单（来源=外部文件的公式 × 专用子策略；无绑定为 []） */
+  bindings?: ExternalSignalBinding[]
   limit: number
+}
+
+/** XB：一条外部信号绑定（公式名 / 来源=外部文件 / 方向 / 周期 + 策略级风控）。 */
+export interface ExternalSignalBinding {
+  strategy_id: number
+  strategy_name: string
+  portfolio_id: number | null
+  formula_name: string
+  source: 'external_file'
+  direction: 'buy'
+  period: string
+  label: string
+  risk: {
+    stop_loss_ratio: number | null
+    take_profit_ratio: number | null
+    trailing_stop_ratio: number | null
+  }
 }
 
 /** 外部信号单看板（只读）：来源状态 + 今日信号槽 + 逐行记录与拒绝原因。 */
@@ -3942,6 +3988,8 @@ export interface ExternalSignalPreview {
   date: string
   source: string
   formula_names: string[]
+  /** XB-2：有绑定时以绑定为准（未命中 = unbound_formula，带可用绑定清单） */
+  bindings?: ExternalSignalBinding[]
   status: string
   risk_notice: string
   rows: ExternalSignalPreviewRow[]

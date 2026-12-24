@@ -562,6 +562,17 @@ function formulaName(id: number) {
   return formulas.value.find(f => f.id === id)?.name || `#${id}`
 }
 
+// XB-4：当前表单选中的公式若标了「来源=外部文件」，即一条外部信号绑定
+const bindingFormula = computed(() =>
+  formulas.value.find(f => f.id === strategyForm.value.formula_id && f.engine === 'external') || null)
+
+// XB-4：1m 短线模板（目标 6% / 止损 3%）；最长持有=会话级 time_stop_bars，需在会话上配
+function applyOneMinuteTemplate() {
+  strategyForm.value.take_profit_ratio = 6
+  strategyForm.value.stop_loss_ratio = 3
+  strategyForm.value.period = strategyForm.value.period || '1m'
+}
+
 // 同组合下 role=master 的子策略（供 slave 选主策略）；编辑时排除自身，避免自引用
 function masterOptions(pid: number, excludeId: number | null = null) {
   return (strategyCache.value[pid] || []).filter(s => s.role === 'master' && s.id !== excludeId)
@@ -1260,6 +1271,8 @@ onMounted(loadPortfolios)
                 <div class="sub-strategy-row">
                   <span class="sub-strategy-name">{{ ROLES.find(r => r.value === s.role)?.label || s.role }} · {{ s.name }}</span>
                   <span class="sub-strategy-meta">{{ formulaName(s.formula_id) }} · {{ s.period }} · 资金 {{ (s.capital_ratio * 100).toFixed(0) }}% · {{ signalScheduleLabel(s) }}</span>
+                  <span v-if="s.signal_source === 'external_file'" class="badge badge-orange" data-test="external-binding-badge"
+                        title="来源=外部文件：回测跳过该公式，实盘由预警文件注入">外部文件绑定</span>
                   <span class="sub-strategy-actions">
                     <button @click="openEditStrategy(p.id, s)" class="btn btn-sm btn-primary">编辑</button>
                     <button @click="removeStrategy(p.id, s)" class="btn btn-sm btn-danger" style="margin-left:6px">删除</button>
@@ -1589,6 +1602,30 @@ onMounted(loadPortfolios)
               </div>
             </div>
           </div>
+          <div v-if="bindingFormula" class="external-binding-panel" data-test="external-binding-panel">
+            <label class="group-label">外部信号绑定（来源=外部文件）</label>
+            <p class="external-binding-line">
+              公式 <b>{{ bindingFormula.name }}</b> · 来源 <b>外部文件</b> · 方向 <b>买入</b> ·
+              绑定周期 <b>{{ strategyForm.period || '—' }}</b>
+            </p>
+            <p class="external-binding-line">
+              风控评估周期：策略周期 <b>{{ strategyForm.period || '—' }}</b>
+              + 会话「盘中逐 1m 风控」开关
+              <span class="external-binding-muted">
+                （与绑定周期是两件事：绑定周期只决定文件信号按哪个周期注入）
+              </span>
+            </p>
+            <p class="external-binding-hint">
+              一条绑定建议对应一个专用子策略，共用一个策略会共用同一套风控。
+              文件没有方向列，卖出一律走本策略风控（止损/止盈/移动止损）；
+              退出模式与最长持有交易日为会话级（exit_mode / time_stop_bars）。
+              回测会跳过该公式并标注「未参与回测」，会话无需先跑空回测。
+            </p>
+            <button type="button" class="btn btn-sm" data-action="apply-1m-template"
+                    @click="applyOneMinuteTemplate">
+              套用 1m 短线模板（止盈 6% / 止损 3%）
+            </button>
+          </div>
         </div>
 
         <div class="modal-actions">
@@ -1666,6 +1703,14 @@ onMounted(loadPortfolios)
 
 <style scoped>
 .group-hint { margin-left: 8px; font-size: 11px; font-weight: 400; color: var(--ink-faint); }
+/* XB-4：外部信号绑定区（来源=外部文件的公式）；与风控参数分区展示 */
+.external-binding-panel {
+  margin-top: 10px; padding: 10px 12px; border-radius: 6px;
+  border: 1px solid var(--border); background: var(--surface-2, rgba(0,0,0,0.02));
+}
+.external-binding-line { margin: 4px 0 0; font-size: 12px; color: var(--ink-soft); }
+.external-binding-muted { color: var(--ink-faint); }
+.external-binding-hint { margin: 6px 0; font-size: 12px; line-height: 1.6; color: var(--ink-soft); }
 .minute-live-notice {
   margin-bottom: 12px; padding: 10px 12px; border-radius: 6px;
   border: 1px solid var(--amber, #d48806); background: rgba(212, 136, 6, 0.08);

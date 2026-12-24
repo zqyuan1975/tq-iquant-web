@@ -1795,3 +1795,55 @@ describe('Portfolios.vue — 每日参与率：存量 v2 旧参数提示', () =>
     expect(w2.find('[data-test="participation-legacy-hint"]').exists()).toBe(false)
   })
 })
+
+describe('Portfolios.vue — 外部信号绑定区（XB）', () => {
+  async function openFirstSubEdit(w: any) {
+    await w.findAll('button.toggle-expand')[0].trigger('click')
+    await flushPromises()
+    const row = w.findAll('.strategy-sub-row')[0]
+    const btn = row.findAll('button').find((b: any) => b.text().includes('编辑'))!
+    await btn.trigger('click')
+    await flushPromises()
+  }
+
+  it('子策略公式=来源外部文件 → 绑定区显示绑定周期/风控评估周期，可套用 1m 模板', async () => {
+    ;(getFormulas as any).mockResolvedValue([
+      { id: 1, name: 'OPEN_FORMULA', engine: 'tq' },
+      { id: 3, name: '短线突击', engine: 'external' },
+    ])
+    ;(getStrategies as any).mockResolvedValue([{
+      id: 10, name: '短线突击@动量1号', role: 'independent', formula_id: 3,
+      period: '1m', capital_ratio: 0.6, max_positions: 1,
+      master_strategy_id: null, stop_loss_ratio: 0.05,
+      take_profit_ratio: 0.15, trailing_stop_ratio: 0.03,
+      add_position_threshold: 0.05, max_add_count: 2,
+      add_position_ratio: 0.1, reduce_position_ratio: 0.3,
+      single_open_ratio: 0.1, signal_source: 'external_file',
+    }])
+    const w = mount(Portfolios)
+    await flushPromises()
+    await openFirstSubEdit(w)
+
+    const panel = w.find('[data-test="external-binding-panel"]')
+    expect(panel.exists()).toBe(true)
+    expect(panel.text()).toContain('短线突击')
+    expect(panel.text()).toContain('来源')
+    expect(panel.text()).toContain('绑定周期')
+    expect(panel.text()).toContain('风控评估周期')
+    expect(panel.text()).toContain('专用子策略')
+    expect(panel.text()).toContain('共用一个策略会共用同一套风控')
+
+    await w.find('[data-action="apply-1m-template"]').trigger('click')
+    expect(Number((w.find('input[data-field="stop_loss_ratio"]').element as HTMLInputElement).value)).toBe(3)
+    expect(Number((w.find('input[data-field="take_profit_ratio"]').element as HTMLInputElement).value)).toBe(6)
+    w.unmount()
+  })
+
+  it('普通公式不显示绑定区（关闭态与改前一致）', async () => {
+    const w = mount(Portfolios)
+    await flushPromises()
+    await openFirstSubEdit(w)
+    expect(w.find('[data-test="external-binding-panel"]').exists()).toBe(false)
+    w.unmount()
+  })
+})

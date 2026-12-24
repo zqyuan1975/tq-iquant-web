@@ -241,3 +241,55 @@ describe('ExternalSignalPanel', () => {
     w.unmount()
   })
 })
+
+describe('ExternalSignalPanel XB 绑定区', () => {
+  afterEach(() => {
+    vi.clearAllMocks()
+  })
+
+  it('展示绑定清单、绑定周期/风控评估周期分离与无回测基准标注', async () => {
+    const b = board()
+    b.bindings = [{
+      strategy_id: 11, strategy_name: '短线突击策略', portfolio_id: 3,
+      formula_name: '短线突击', source: 'external_file', direction: 'buy',
+      period: '1m', label: '短线突击[买/1m]',
+      risk: { stop_loss_ratio: 0.03, take_profit_ratio: 0.06, trailing_stop_ratio: 0 },
+    }]
+    mockBoard.mockResolvedValue(b)
+    mockSession.mockResolvedValue({
+      exit_mode_effective: 'signal', time_stop_bars_effective: 1,
+      intraday_mismatched_risk_effective: true,
+      external_signal: {
+        source: 'external_file', enabled: true,
+        bindings: b.bindings,
+        has_backtest_baseline: false,
+        note: '信号源=外部文件、无回测基准',
+      },
+    } as any)
+    const w = mount(ExternalSignalPanel, {
+      props: { sessionId: 3, sessions: [{ id: 3, name: '外部会话', status: 'running' }] },
+    })
+    await flushPromises()
+    const text = w.text()
+    expect(text).toContain('外部信号绑定（来源=外部文件）')
+    expect(text).toContain('短线突击[买/1m]')
+    expect(text).toContain('止损 3.0%')
+    expect(text).toContain('止盈 6.0%')
+    expect(text).toContain('绑定周期（1m）')
+    expect(text).toContain('风控评估周期')
+    expect(text).toContain('信号源=外部文件、无回测基准')
+    expect(text).toContain('未绑定公式')
+    w.unmount()
+  })
+
+  it('无绑定时不显示绑定区（关闭态与改前一致）', async () => {
+    mockBoard.mockResolvedValue(board())
+    mockSession.mockResolvedValue(null as any)
+    const w = mount(ExternalSignalPanel, {
+      props: { sessionId: 1, sessions: [{ id: 1, name: '实盘A', status: 'running' }] },
+    })
+    await flushPromises()
+    expect(w.text()).not.toContain('外部信号绑定（来源=外部文件）')
+    w.unmount()
+  })
+})

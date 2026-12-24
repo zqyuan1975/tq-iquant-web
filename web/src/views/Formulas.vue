@@ -430,7 +430,7 @@ onMounted(load)
           <td>{{ f.name }}</td>
           <td style="color:var(--ink-soft);font-size:13px;max-width:260px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">{{ f.content }}</td>
           <td style="color:var(--ink-soft)">{{ f.formula_count ?? 200 }}</td>
-          <td><span class="badge" :class="f.engine === 'builtin' ? 'badge-blue' : ''">{{ f.engine === 'builtin' ? '内置' : '通达信' }}</span></td>
+          <td><span class="badge" :class="f.engine === 'builtin' ? 'badge-blue' : (f.engine === 'external' ? 'badge-orange' : '')">{{ f.engine === 'builtin' ? '内置' : (f.engine === 'external' ? '外部文件' : '通达信') }}</span></td>
           <td><span class="badge badge-blue">{{ f.signals.length }} 个信号</span></td>
           <td>
             <button @click="openEdit(f)" class="btn btn-sm btn-primary">编辑</button>
@@ -495,7 +495,17 @@ onMounted(load)
             <select v-model="form.engine">
               <option value="tq">通达信计算（默认，需本地通达信）</option>
               <option value="builtin">内置引擎（不依赖通达信，仅回测）</option>
+              <option value="external">来源=外部文件（预警文件驱动，回测不计算）</option>
             </select>
+          </div>
+          <div v-if="form.engine === 'external'" class="field-row field-span-2">
+            <span class="field-label"></span>
+            <p class="form-hint" style="margin:0">
+              信号由外部预警文件注入：回测跳过本公式（不计算、不产生信号，结果里会标注「未参与回测」）；
+              实盘需在实盘子策略上做「外部信号绑定」。方向只支持买入语义——文件没有方向列，
+              卖出一律走子策略风控（止损/止盈/移动止损/退出模式/最长持有）。信号配置只保留
+              开仓/加仓（OPEN/ADD）。
+            </p>
           </div>
           <div v-if="form.engine === 'builtin'" class="field-row field-span-2">
             <span class="field-label"></span>

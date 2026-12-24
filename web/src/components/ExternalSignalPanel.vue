@@ -32,6 +32,23 @@ const error = ref('')
 /** 会话详情里的 signal_source（链路运行态：enabled/path_exists/公式名/已消费/游标）。
  *  此前后端已返回但前端零引用 —— 运行态不可见，「文件在但一行没被消费」只能靠猜。 */
 const runtime = ref<Record<string, any> | null>(null)
+/** XB-4：会话详情（外部绑定摘要 + 风控评估周期/退出模式，供绑定区分开展示）。 */
+const sessionDetail = ref<Record<string, any> | null>(null)
+const bindings = computed(() => {
+  const fromBoard = board.value?.bindings
+  if (fromBoard && fromBoard.length) return fromBoard
+  return (sessionDetail.value?.external_signal?.bindings as any[]) || []
+})
+const externalNote = computed(
+  () => sessionDetail.value?.external_signal?.note || '')
+const bindingPeriods = computed(() => {
+  const set = new Set(bindings.value.map((b: any) => b.period).filter(Boolean))
+  return set.size ? Array.from(set).join('、') : '—'
+})
+const riskEffectiveText = computed(() => {
+  const v = sessionDetail.value?.intraday_mismatched_risk_effective
+  return v === true ? '开' : (v === false ? '关' : '—')
+})
 
 const runtimeWarn = computed(() => {
   const r = runtime.value
@@ -87,9 +104,11 @@ async function refresh() {
   // 链路运行态（只读）：独立 try，旧后端/未运行不拖垮台账读取
   try {
     const detail = await getLiveSession(Number(selectedId.value))
+    sessionDetail.value = detail ?? null
     runtime.value = (detail?.signal_source as Record<string, any> | null) ?? null
   } catch {
     runtime.value = null
+    sessionDetail.value = null
   }
 }
 
@@ -132,18 +151,21 @@ function fmtMoney(v: number | null | undefined): string {
 function fmtPrice(v: number | null | undefined): string {
   return v == null ? '—' : String(v)
 }
+function fmtRatio(v: number | null | undefined): string {
+  return v == null ? '—' : (Number(v) * 100).toFixed(1) + '%'
+}
 
 const STATUS_LABEL: Record<string, string> = {
   injected: '已注入', superseded: '已留档(不重下)', alert_only: '仅预警',
   duplicate: '重复读取', no_strategy: '公式不匹配', out_of_scope: '池外/无持仓',
   no_position: '无持仓不卖', gate_blocked: '闸门拦截',
   period_ignored: '周期忽略', invalid: '代码无效',
-  pending: '待注入',
+  pending: '待注入', unbound: '未绑定公式',
 }
 const PREVIEW_LABEL: Record<string, string> = {
   ok: '可导入', blank: '空行', header: '表头', parse_error: '解析失败',
   formula_mismatch: '公式不匹配', stale: '超新鲜度窗口', duplicate: '已导入过',
-  not_today: '非当日',
+  not_today: '非当日', unbound_formula: '未绑定公式',
 }
 const VERIFY_LABEL: Record<string, string> = {
   reconfirmed: '收盘仍成立', disappeared: '收盘已消失', unverified: '未裁定',
@@ -246,6 +268,29 @@ onUnmounted(() => {
         <span v-if="runtime?.path">路径 <code>{{ runtime.path }}</code></span>
         <span v-if="runtime?.note">{{ runtime.note }}</span>
       </template>
+    </div>
+
+    <div v-if="bindings.length" class="ext-bindings" data-test="external-signal-bindings">
+      <div class="ext-bindings-title">外部信号绑定（来源=外部文件）</div>
+      <div v-for="b in bindings" :key="b.strategy_id" class="ext-binding-row"
+           :data-test="`external-binding-${b.strategy_id}`">
+        <b>{{ b.label }}</b>
+        <span>策略 #{{ b.strategy_id }} {{ b.strategy_name }}</span>
+        <span>止损 {{ fmtRatio(b.risk?.stop_loss_ratio) }} / 止盈 {{ fmtRatio(b.risk?.take_profit_ratio) }} / 移动止损 {{ fmtRatio(b.risk?.trailing_stop_ratio) }}</span>
+      </div>
+      <div class="ext-binding-note">
+        一条绑定建议对应一个专用子策略，共用一个策略会共用同一套风控。
+        绑定周期（<b>{{ bindingPeriods }}</b>）只决定文件信号按哪个周期注入；
+        风控评估周期 = 策略周期 + 会话「盘中逐 1m 风控」<b>{{ riskEffectiveText }}</b>，
+        退出模式 <b>{{ sessionDetail?.exit_mode_effective || '—' }}</b> /
+        最长持有 <b>{{ sessionDetail?.time_stop_bars_effective ?? '—' }}</b> 为会话级。
+      </div>
+      <div v-if="externalNote" class="ext-binding-note" data-test="external-signal-source-note">
+        {{ externalNote }}
+      </div>
+      <div class="ext-binding-note">
+        文件行的公式名必须命中绑定；未命中的行按「未绑定公式」告警，不产生委托。
+      </div>
     </div>
 
     <div class="ext-risk" data-test="external-signal-risk">
@@ -441,6 +486,14 @@ onUnmounted(() => {
   padding: 8px 10px; font-size: 12px; line-height: 1.6; margin-bottom: 10px;
 }
 .ext-error { color: var(--red); font-size: 12px; margin: 6px 0; }
+/* XB-4：外部信号绑定区（来源=外部文件）——绑定周期与风控评估周期分开展示 */
+.ext-bindings {
+  border: 1px solid var(--line); border-radius: 6px;
+  padding: 8px 10px; margin-bottom: 8px; font-size: 12px;
+}
+.ext-bindings-title { font-weight: 600; margin-bottom: 4px; }
+.ext-binding-row { display: flex; gap: 10px; flex-wrap: wrap; align-items: baseline; margin-bottom: 2px; }
+.ext-binding-note { color: var(--ink-soft); line-height: 1.6; margin-top: 4px; }
 .ext-runtime {
   display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 14px;
   border: 1px solid var(--line); border-radius: 6px;
