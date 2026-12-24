@@ -300,3 +300,55 @@ def test_default_live_byte_identical_to_explicit_live():
     sig = lambda r: [(t.trade_type, t.signal_name, str(t.price), str(t.quantity))
                      for t in r["trades"]]
     assert sig(r1) == sig(r2)
+
+
+# ---------------------------------------------------------------------------
+# 5. 实盘链路（账户快照镜像 + Portfolio.on_bar）：hybrid 时间止损全平单
+# ---------------------------------------------------------------------------
+def _live_bar(code, price, bar_time):
+    return _BarEvent(
+        stocks={code: {"open": Decimal(price), "high": Decimal(price),
+                       "low": Decimal(price), "close": Decimal(price),
+                       "volume": 10000}},
+        bar_time=bar_time,
+    )
+
+
+def test_live_hybrid_time_stop_full_close_after_mirror_snapshots():
+    """实盘每轮快照镜像后，hybrid 仍按首次建仓日到点产出全平卖单。
+
+    镜像把 buy_time 改成「昨日/今日」满足 T+1；时间止损必须以 first_buy_date
+    计时，否则 bars>=2 永不触发。订单口径：SELL + CLOSE + signal_name=time_stop，
+    数量 = 当前全部持仓（全平）。
+    """
+    pm = PortfolioRiskManager(max_drawdown=Decimal("0.5"),
+                              daily_loss_limit=Decimal("0.9"))
+    port = Portfolio(portfolio_id=1, initial_capital=Decimal("100000"),
+                     risk_manager=pm)
+    ctx = StrategyContext(strategy_id=1, period="1m",
+                          capital_ratio=Decimal("0.5"), max_positions=5)
+    ctx.strategy_risk = _rm("hybrid", time_stop_bars=3,
+                            sl="0.9", tp="0.9", trail="0")
+    port.strategies.append(ctx)
+    stock = "000001.SZ"
+    pos = _pos(cost="10", qty=1000, buy_day=date(2026, 1, 5))
+    ctx.positions[stock] = pos
+
+    for day in (6, 7):  # 1、2 个交易日：不触发
+        pos.mirror_bridge(1000, 1000, Decimal("10"), date(2026, 1, day))
+        orders = port.on_bar(
+            _live_bar(stock, "10", datetime(2026, 1, day, 10, 0)),
+            signal_cache={}, period="1m")
+        assert not [o for o in orders if o.signal_name == "time_stop"]
+
+    pos.mirror_bridge(1000, 1000, Decimal("10"), date(2026, 1, 8))
+    orders = port.on_bar(
+        _live_bar(stock, "10", datetime(2026, 1, 8, 10, 0)),
+        signal_cache={}, period="1m")
+    sells = [o for o in orders if o.signal_name == "time_stop"]
+    assert len(sells) == 1
+    assert sells[0].trade_type == _TradeType.SELL
+    assert sells[0].signal_type == SignalType.CLOSE
+    assert int(sells[0].quantity) == 1000  # 全平
+    assert pos.quantity == 1000            # 发单不动账本（成交回填才减仓）
+
