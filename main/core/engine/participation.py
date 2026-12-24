@@ -422,6 +422,7 @@ class ParticipationBook:
             "sell_fill_trades": 0,
             "sell_filled_qty": 0,
             "sell_expired_signals": 0,
+            "sell_cancelled_signals": 0,
             "sell_completed_signals": 0,
             "sell_carried_signals": 0,
             #: 不可卖（停牌/整日零量）被顺延的次数（订单·日）
@@ -879,7 +880,10 @@ class ParticipationBook:
         for item_key, item in self._signals.items():
             if item_key[0] == key[0] and item_key[1] == key[1] and item["status"] == "open":
                 self._close_signal(item, "cancelled")
-                self._stats["cancelled_signals"] += 1
+                # 按方向分计（P1，2026-12-24）：cancelled_signals 是买入侧计数器，
+                # 卖出作废若混进来会让详情页「作废 / 占请求量」的分母口径失配。
+                self._stats["sell_cancelled_signals" if item.get("side") == "SELL"
+                            else "cancelled_signals"] += 1
                 hit = True
         if (hit or reserved) and gate:
             self.recorder.record(

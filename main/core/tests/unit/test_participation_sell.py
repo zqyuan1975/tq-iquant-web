@@ -398,3 +398,34 @@ def test_sell_completion_denominator_counts_all_created_sell_signals(tmp_path):
     assert res["sell_signal_count"] == 1       # 平均成交天数仍只按已结信号取样
     # 买入侧口径不变（不受卖出影响）
     assert res["signals_total"] == 0
+
+
+# --------------------------------------------------------------------------
+# 15. 作废按方向分计（P1，2026-12-24）
+# --------------------------------------------------------------------------
+
+def test_cancel_counts_buy_and_sell_signals_separately(tmp_path):
+    """``cancelled_signals`` 只数买入侧作废，卖出作废计入 ``sell_cancelled_signals``。"""
+    write_minute_file(tmp_path, CODE, five_min_rows(TUE), "lc5")
+    write_minute_file(tmp_path, CODE_B, five_min_rows(TUE), "lc5")
+    book = _book(tmp_path, ref={(CODE, TUE): 10000, (CODE_B, TUE): 10000},
+                 cfg=_cfg(max_days=3))
+
+    buy = book.fill(order=_order(5000), day=TUE, day_volume=100000,
+                    day_open=None, lot=100, fill_fn=_FillLog(),
+                    bar_time=datetime(2026, 7, 28), side="BUY")
+    sell_order = _order(5000)
+    sell_order.stock_code = CODE_B
+    sell = book.fill(order=sell_order, day=TUE, day_volume=100000,
+                     day_open=None, lot=100, fill_fn=_FillLog(),
+                     bar_time=datetime(2026, 7, 28), side="SELL")
+    assert buy.status == sell.status == "deferred"
+
+    assert book.cancel(1, CODE, bar_time=datetime(2026, 7, 28),
+                       reason="卖出信号") is True
+    assert book.cancel(1, CODE_B, bar_time=datetime(2026, 7, 28),
+                       reason="清仓") is True
+
+    res = book.result()
+    assert res["cancelled_signals"] == 1          # 只含买入侧
+    assert res["sell_cancelled_signals"] == 1     # 卖出侧独立计数
