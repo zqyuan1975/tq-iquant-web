@@ -379,11 +379,17 @@ def test_service_create_update_roundtrip_amount_cap():
     data = create_strategy(db, pool_id, req)
     sid = data["id"]
     assert data["max_order_amount"] == 200000.0
+    # 未携带该字段 → 现值保留（保护型语义，2026-12-24）
     upd = StrategyCreate(**dict(
         name="S", formula_id=formula_id, period="1d", role="independent",
-    ))  # 未携带 → None=不限
+    ))
     data2 = update_strategy(db, pool_id, sid, upd)
-    assert data2["max_order_amount"] is None
+    assert data2["max_order_amount"] == 200000.0
+    # 显式携带 → 按值更新
+    upd = StrategyCreate(max_order_amount=120000.0, **dict(
+        name="S", formula_id=formula_id, period="1d", role="independent",
+    ))
+    assert update_strategy(db, pool_id, sid, upd)["max_order_amount"] == 120000.0
     db.close()
 
 
@@ -523,7 +529,12 @@ def test_service_roundtrip_pct():
     data = create_strategy(db, pool_id, req)
     assert data["max_order_pct_equity"] == 0.05
     sid = data["id"]
+    # 未携带该字段 → 现值保留（保护型语义，2026-12-24）
     upd = StrategyCreate(**dict(
         name="S", formula_id=formula_id, period="1d", role="independent"))
-    assert update_strategy(db, pool_id, sid, upd)["max_order_pct_equity"] is None
+    assert update_strategy(db, pool_id, sid, upd)["max_order_pct_equity"] == 0.05
+    # 显式携带 → 按值更新
+    upd = StrategyCreate(max_order_pct_equity=0.02, **dict(
+        name="S", formula_id=formula_id, period="1d", role="independent"))
+    assert update_strategy(db, pool_id, sid, upd)["max_order_pct_equity"] == 0.02
     db.close()
