@@ -11898,15 +11898,11 @@ def test_process_external_signal_out_of_scope_blocks_and_logs(caplog):
 
 
 def test_process_external_signal_sell_allowed_outside_pool_when_holding():
-    """池外老持仓：引擎层不拒绝卖出方向（不按池过滤挡信号）。
+    """池外老持仓：卖出方向必须能出单（不按池过滤挡信号）。
 
-    P0-1（2026-12-24）口径变更：台账「injected」改为「以是否真的产生委托为判据」。
-    本场景实测**零委托**——组合层 `StrategyContext._get_signals` 仍按 `stock_pool`
-    过滤公式信号（策略上下文只对风控信号豁免池过滤），600000 已移出池 → 卖出
-    公式信号不产生 SignalEvent → 无委托。因此台账如实落 pending + 原因，不再
-    伪装成 injected。
-    ⚠ 这是「池外持仓能否按公式卖出」的归属口径问题（触碰信号归属语义），需人工
-    决定是否放开，本轮不改既有行为。
+    S-16（2026-12-24）口径变更：组合层 `StrategyContext.get_signal` 对**已持仓**
+    标的放行减仓类（REDUCE/CLOSE）公式信号，加仓类仍按池过滤。因此 600000 被
+    调出池后，外部 CLOSE 信号仍会生成全平卖单，台账不再落 pending。
     """
     factory, _ = _db_factory()
     port, ctx = _portfolio_external()
@@ -11918,6 +11914,7 @@ def test_process_external_signal_sell_allowed_outside_pool_when_holding():
     pos = Position("600000.SH")
     pos.quantity = 600
     pos.avg_cost = Decimal("9.0")
+    pos.platform_quantity = 600
     ctx.positions["600000.SH"] = pos
     engine, _rec = _external_engine_with(factory, port, available=600)
     engine._signal_source = _StubSignalSource()
@@ -11926,12 +11923,13 @@ def test_process_external_signal_sell_allowed_outside_pool_when_holding():
 
     db = factory()
     slot = db.query(LiveExternalSignalSlot).one()
-    assert db.query(LiveOrder).count() == 0
-    db.close()
-    # 方向解析正确（卖出侧不被池过滤挡在引擎层），但组合层公式信号被池过滤
+    orders = db.query(LiveOrder).all()
     assert slot.direction == "sell"
-    assert slot.status == "pending"
-    assert "未产生委托" in (slot.status_reason or "")
+    assert len(orders) == 1
+    assert str(orders[0].trade_type).lower() == "sell"
+    assert orders[0].quantity == 600
+    assert slot.status != "pending"
+    db.close()
 
 
 def test_process_external_signal_max_positions_full_blocks(monkeypatch):

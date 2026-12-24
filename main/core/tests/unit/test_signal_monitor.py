@@ -166,6 +166,72 @@ def test_monitor_failed_alert_rolls_back_last_value():
     db.close()
 
 
+def test_monitor_pool_excluded_holding_allows_reduce_only():
+    """S-16（2026-12-24）：持仓被调出池后，减仓类信号仍要预警；加仓类仍按池过滤。"""
+    Session, _ = _factory()
+    _seed(Session)
+    alert = FakeAlert()
+
+    def _ctx_out_of_pool():
+        st = SimpleNamespace(
+            strategy_id=1, period="1d", signal_frequency="1d",
+            formula_name="momentum", formula_id=10,
+            formula_signals=[
+                {"signal_name": "buy", "signal_type": SignalType.OPEN,
+                 "trigger_value": 1},
+                {"signal_name": "sell", "signal_type": SignalType.CLOSE,
+                 "trigger_value": 1},
+            ],
+            stock_pool={"000001.SZ"},   # 600000.SH 已被调出池
+            positions={"600000.SH": SimpleNamespace(quantity=1000)},
+        )
+        return SimpleNamespace(portfolio_id=1, strategies=[st])
+
+    bar_time = datetime(2026, 10, 26, 14, 30)
+    bar = BarEvent(
+        stocks={"600000.SH": {"close": Decimal("20.00")}},
+        bar_time=bar_time, period="1d",
+    )
+    cache = {(1, "600000.SH", bar_time): [
+        {"name": "buy", "value": 1}, {"name": "sell", "value": 1}]}
+    ctx = _ctx_out_of_pool()
+    mon = SignalMonitor(1, Session, alert, lambda t, p: None, "alert")
+    mon.evaluate(ctx, bar, cache, strategies=ctx.strategies, frequency="1d")
+
+    db = Session()
+    rows = db.query(LiveSignal).all()
+    assert [r.signal_name for r in rows] == ["sell"]
+    assert all(r.stock_code == "600000.SH" for r in rows)
+    assert alert.items[0].bs_flag == "1"   # 减仓/清仓 → 卖方向
+    db.close()
+
+
+def test_monitor_pool_excluded_unheld_still_filtered():
+    """池外且无持仓 → 不产生任何预警（哪怕公式给了 CLOSE）。"""
+    Session, _ = _factory()
+    _seed(Session)
+    alert = FakeAlert()
+    st = SimpleNamespace(
+        strategy_id=1, period="1d", signal_frequency="1d",
+        formula_name="momentum", formula_id=10,
+        formula_signals=[{"signal_name": "sell", "signal_type": SignalType.CLOSE,
+                          "trigger_value": 1}],
+        stock_pool={"000001.SZ"},
+        positions={},
+    )
+    ctx = SimpleNamespace(portfolio_id=1, strategies=[st])
+    bar_time = datetime(2026, 10, 26, 14, 30)
+    bar = BarEvent(stocks={"600000.SH": {"close": Decimal("20.00")}},
+                   bar_time=bar_time, period="1d")
+    cache = {(1, "600000.SH", bar_time): [{"name": "sell", "value": 1}]}
+    mon = SignalMonitor(1, Session, alert, lambda t, p: None, "alert")
+    mon.evaluate(ctx, bar, cache, strategies=ctx.strategies, frequency="1d")
+    db = Session()
+    assert db.query(LiveSignal).count() == 0
+    assert alert.items == []
+    db.close()
+
+
 class FakeBlockedAlert(FakeAlert):
     """TQ 收盘保护窗内 P1 推送被闸拒绝（TdxTaskBlocked）的通道。"""
 

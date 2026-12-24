@@ -3,6 +3,7 @@ from decimal import Decimal
 
 from core.engine.strategy_context import StrategyContext
 from core.engine.event import BarEvent
+from core.engine.position import Position
 from core.engine.risk_manager import StrategyRiskManager
 from core.engine.regime import REGIME_BEAR, REGIME_BULL, REGIME_RANGE
 from tq_iquant_shared.constants import SignalType
@@ -129,6 +130,63 @@ def test_get_signal_pool_filter_excludes_out_of_pool():
     signals = ctx.get_signal(bar, signal_cache=cache)
     assert len(signals) == 1
     assert signals[0].stock_code == "000001.SZ"
+
+
+def test_get_signal_out_of_pool_holding_reduce_allowed():
+    """S-16（2026-12-24）：持仓被调出池后，REDUCE/CLOSE 仍能出单；
+    加仓类（OPEN/ADD）仍按池过滤。"""
+    ctx = _ctx([
+        {"signal_name": "buy_sig", "signal_type": SignalType.OPEN, "trigger_value": 1},
+        {"signal_name": "add_sig", "signal_type": SignalType.ADD, "trigger_value": 1},
+        {"signal_name": "reduce_sig", "signal_type": SignalType.REDUCE, "trigger_value": 1},
+        {"signal_name": "close_sig", "signal_type": SignalType.CLOSE, "trigger_value": 1},
+    ])
+    ctx.stock_pool = {"000001.SZ"}      # 持仓 600000.SH 已被调出池
+    ctx.positions["600000.SH"] = Position("600000.SH")
+    ctx.positions["600000.SH"].quantity = 1000
+    bar = BarEvent(
+        stocks={"600000.SH": {
+            "open": Decimal("20"), "high": Decimal("21"),
+            "low": Decimal("19"), "close": Decimal("20"), "volume": 200,
+        }},
+        bar_time=datetime(2026, 7, 30, 15, 0),
+    )
+    cache = {(1, "600000.SH", bar.bar_time): [
+        {"name": "buy_sig", "value": 1},
+        {"name": "add_sig", "value": 1},
+        {"name": "reduce_sig", "value": 1},
+        {"name": "close_sig", "value": 1},
+    ]}
+    signals = ctx.get_signal(bar, signal_cache=cache)
+    assert sorted(s.signal_name for s in signals) == ["close_sig", "reduce_sig"]
+    assert all(s.stock_code == "600000.SH" for s in signals)
+
+
+def test_get_signal_out_of_pool_not_held_still_filtered():
+    """池外且无持仓 → 一条信号都不产生（哪怕公式给了 REDUCE/CLOSE）。"""
+    ctx = _ctx([
+        {"signal_name": "reduce_sig", "signal_type": SignalType.REDUCE, "trigger_value": 1},
+    ])
+    ctx.stock_pool = {"000001.SZ"}
+    bar = _bar("600000.SH", datetime(2026, 7, 30, 15, 0))
+    cache = {(1, "600000.SH", bar.bar_time): [{"name": "reduce_sig", "value": 1}]}
+    assert ctx.get_signal(bar, signal_cache=cache) == []
+
+
+def test_get_signal_in_pool_holding_all_signals_unchanged():
+    """池内持仓行为不变：加仓与减仓都照旧出信号（开关默认语义未动）。"""
+    ctx = _ctx([
+        {"signal_name": "add_sig", "signal_type": SignalType.ADD, "trigger_value": 1},
+        {"signal_name": "reduce_sig", "signal_type": SignalType.REDUCE, "trigger_value": 1},
+    ])
+    ctx.stock_pool = {"600000.SH"}
+    ctx.positions["600000.SH"] = Position("600000.SH")
+    ctx.positions["600000.SH"].quantity = 1000
+    bar = _bar("600000.SH", datetime(2026, 7, 30, 15, 0))
+    cache = {(1, "600000.SH", bar.bar_time): [
+        {"name": "add_sig", "value": 1}, {"name": "reduce_sig", "value": 1}]}
+    signals = ctx.get_signal(bar, signal_cache=cache)
+    assert sorted(s.signal_name for s in signals) == ["add_sig", "reduce_sig"]
 
 
 def test_get_signal_pool_none_allows_all():

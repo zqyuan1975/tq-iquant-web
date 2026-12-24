@@ -475,6 +475,43 @@ def test_reduce_signal_quantity_from_ratio():
     assert orders[0].quantity == 300
 
 
+def test_out_of_pool_holding_reduce_and_close_still_order():
+    """S-16（2026-12-24）：持仓被调出池后，公式 REDUCE/CLOSE 仍能出单；
+    加仓类（ADD）仍按池过滤，不开新仓。"""
+    port, ctx = _strategy_with_params(
+        "600000.SH",
+        [
+            {"signal_name": "add_sig", "signal_type": SignalType.ADD, "trigger_value": 1},
+            {"signal_name": "reduce_sig", "signal_type": SignalType.REDUCE, "trigger_value": 1},
+        ],
+    )
+    ctx.stock_pool = {"000001.SZ"}      # 600000.SH 已被调出池
+    pos = Position("600000.SH")
+    pos.apply_trade(_buy("10", 1000, datetime(2026, 7, 29, 9, 30)))
+    ctx.positions["600000.SH"] = pos
+
+    bar = _bar("600000.SH", "11", datetime(2026, 7, 30, 15, 0))
+    cache = {(1, "600000.SH", bar.bar_time): [
+        {"name": "add_sig", "value": 1}, {"name": "reduce_sig", "value": 1}]}
+    orders = port.on_bar(bar, signal_cache=cache)
+    assert [o.signal_name for o in orders] == ["reduce_sig"]
+    assert orders[0].trade_type == TradeType.SELL and orders[0].quantity == 300
+
+    # CLOSE：全平卖单，不受池约束
+    port2, ctx2 = _strategy_with_params(
+        "600000.SH",
+        [{"signal_name": "close_sig", "signal_type": SignalType.CLOSE, "trigger_value": 1}],
+    )
+    ctx2.stock_pool = {"000001.SZ"}
+    pos2 = Position("600000.SH")
+    pos2.apply_trade(_buy("10", 1000, datetime(2026, 7, 29, 9, 30)))
+    ctx2.positions["600000.SH"] = pos2
+    cache2 = {(1, "600000.SH", bar.bar_time): [{"name": "close_sig", "value": 1}]}
+    orders2 = port2.on_bar(bar, signal_cache=cache2)
+    assert [o.signal_name for o in orders2] == ["close_sig"]
+    assert orders2[0].quantity == 1000
+
+
 def test_open_signal_respects_max_positions():
     """已有 5 只持仓 = max_positions=5 → 新 OPEN 不出单。"""
     port, ctx = _strategy_with_params(

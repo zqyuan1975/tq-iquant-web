@@ -7,6 +7,9 @@ from .risk_manager import StrategyRiskManager
 from .regime import REGIME_BULL
 from tq_iquant_shared.constants import SignalType
 
+#: 池外已持仓标的仍放行的公式信号（减仓类）：只给仓位出口，不开新仓/不加仓。
+_REDUCE_SIGNAL_TYPES = frozenset({SignalType.REDUCE, SignalType.CLOSE})
+
 
 class StrategyContext:
     def __init__(
@@ -172,10 +175,17 @@ class StrategyContext:
         signal_cache = signal_cache if signal_cache is not None else {}
         signals: List[SignalEvent] = []
         for stock_code in bar.stocks:
-            # 股票池过滤：非池内股票不产生公式信号（实盘多组合共享行情 bar，杜绝跨池下单）。
-            # 风控信号不受限（_check_risks 走持仓，已有持仓必须可卖）。
-            if self.stock_pool is not None and stock_code not in self.stock_pool:
-                continue
+            # 股票池过滤（2026-12-24 修正）：非池内股票默认不产生公式信号（实盘多
+            # 组合共享行情 bar，杜绝跨池开仓）。但持仓被调出池后，公式的减仓/清仓
+            # 信号若一并被吃掉，仓位就再没有策略出口（只剩风控线兜底）。
+            # 因此：已持仓标的放行**减仓类**（REDUCE/CLOSE）信号，加仓类仍按池过滤；
+            # 风控信号本就不走这里（_check_risks 走持仓，已有持仓必须可卖）。
+            out_of_pool = (
+                self.stock_pool is not None and stock_code not in self.stock_pool)
+            if out_of_pool:
+                position = self.positions.get(stock_code)
+                if position is None or position.quantity <= 0:
+                    continue
             key = (self.strategy_id, stock_code, bar.bar_time)
             if key in signal_cache:
                 outputs = signal_cache[key]
@@ -184,7 +194,10 @@ class StrategyContext:
                 signal_cache[key] = outputs
             else:
                 outputs = []
-            signals.extend(self._match_signals(outputs, stock_code, bar.bar_time))
+            matched = self._match_signals(outputs, stock_code, bar.bar_time)
+            if out_of_pool:
+                matched = [s for s in matched if s.signal_type in _REDUCE_SIGNAL_TYPES]
+            signals.extend(matched)
         return signals
 
     def _match_signals(

@@ -11,6 +11,10 @@ from core.tq.alert import WarnItem
 from core.engine.live.timing import now_shanghai
 from core.engine.live.order_status import (
     PROTECTED_WINDOW_MARKERS, is_protected_window_error)
+from tq_iquant_shared.constants import SignalType
+
+#: 池外已持仓标的仍放行的信号类型（减仓类）：只给仓位出口，不开新仓/不加仓。
+_REDUCE_SIGNAL_TYPES = frozenset({SignalType.REDUCE, SignalType.CLOSE})
 
 logger = logging.getLogger(__name__)
 
@@ -69,13 +73,22 @@ class SignalMonitor:
             if (st.signal_frequency or st.period) != effective:
                 continue
             for code in bar.stocks:
-                if st.stock_pool is not None and code not in st.stock_pool:
-                    continue
+                # 股票池过滤（2026-12-24 修正）：池外标的默认不出信号（多组合共享
+                # 行情 bar，避免跨池开仓）；但已持仓标的的减仓/清仓信号必须放行，
+                # 否则持仓被调出池后连预警都没有，仓位彻底失去策略出口。
+                out_of_pool = (
+                    st.stock_pool is not None and code not in st.stock_pool)
+                if out_of_pool:
+                    position = st.positions.get(code)
+                    if position is None or position.quantity <= 0:
+                        continue
                 outputs = signal_cache.get(
                     (st.strategy_id, code, bar.bar_time), []
                 )
                 values = {o["name"]: o["value"] for o in outputs}
                 for cfg in st.formula_signals:
+                    if out_of_pool and cfg["signal_type"] not in _REDUCE_SIGNAL_TYPES:
+                        continue
                     name = cfg["signal_name"]
                     current = values.get(name)
                     key = (st.strategy_id, code, name)
