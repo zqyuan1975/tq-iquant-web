@@ -8,6 +8,8 @@ from datetime import date
 from decimal import Decimal
 from types import SimpleNamespace
 
+import pytest
+
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -84,6 +86,7 @@ def test_normalize_requires_time_stop_bars_for_signal_and_hybrid():
     for mode in ("signal", "hybrid"):
         patch, error = svc.normalize_session_exit_mode({"exit_mode": mode})
         assert patch is None and error[0] == 400 and "time_stop_bars" in error[1]
+        assert "请填写最长持有交易日" in error[1]
         patch, error = svc.normalize_session_exit_mode(
             {"exit_mode": mode, "time_stop_bars": None})
         assert patch is None and error[0] == 400
@@ -113,6 +116,104 @@ def test_resolve_defaults_to_live_and_ignores_bad_values():
     assert svc.resolve_session_exit_mode(
         SimpleNamespace(exit_mode="signal", time_stop_bars=5)) == (
             "signal", 5, "session")
+
+
+def test_illegal_mode_fallback_to_live_is_logged_and_noticed():
+    """非法值回落 live 不再静默：留 WARNING 之外还给启动期提示文案。"""
+    row = SimpleNamespace(id=7, exit_mode="HARD", time_stop_bars=None)
+    assert svc.resolve_session_exit_mode(row) == ("live", None, "session")
+    notice = svc.session_exit_mode_notice(row)
+    assert notice and "HARD" in notice and "live" in notice
+    # NULL（存量缺省）与合法值无需提示
+    assert svc.session_exit_mode_notice(
+        SimpleNamespace(exit_mode=None)) is None
+    assert svc.session_exit_mode_notice(
+        SimpleNamespace(exit_mode="hybrid")) is None
+
+
+# --- 启动前校验：signal/hybrid 缺 bars 直接拒绝 -----------------------------
+
+def test_validate_session_exit_mode_requires_bars_for_signal_and_hybrid():
+    assert svc.validate_session_exit_mode(
+        SimpleNamespace(exit_mode=None, time_stop_bars=None)) is None
+    assert svc.validate_session_exit_mode(
+        SimpleNamespace(exit_mode="trailing", time_stop_bars=None)) is None
+    assert svc.validate_session_exit_mode(
+        SimpleNamespace(exit_mode="hybrid", time_stop_bars=10)) is None
+    for mode in ("signal", "hybrid"):
+        for bars in (None, 0, -5):
+            msg = svc.validate_session_exit_mode(
+                SimpleNamespace(exit_mode=mode, time_stop_bars=bars))
+            assert msg and "time_stop_bars" in msg
+            assert "请在会话设置里补 time_stop_bars" in msg
+
+
+def _legacy_session(db, exit_mode, bars):
+    """绕过创建校验直接落库，模拟 2026-12-22 之前的存量会话。"""
+    row = LiveSession(
+        name="legacy", mode="simulation", engine="tdx", status="stopped",
+        execution_mode="alert", exit_mode=exit_mode, time_stop_bars=bars,
+    )
+    db.add(row)
+    db.commit()
+    db.refresh(row)
+    return row
+
+
+def test_start_rejected_when_signal_or_hybrid_has_no_time_stop_bars():
+    """存量 signal/hybrid 会话缺 bars：启动直接 400 且给可读原因，不建引擎。"""
+    for mode in ("signal", "hybrid"):
+        db = _db()
+        row = _legacy_session(db, mode, None)
+        engine, sess, error = svc._start_session_locked(
+            db, row, {}, "simulation",
+            db_session_factory=svc.SessionLocal,
+            dispatcher_cls=None,
+            ack_keyboard_risk=False,
+            execution_mode="alert",
+            is_shadow=True,
+        )
+        assert engine is None and error is not None
+        assert error[0] == 400
+        assert "time_stop_bars" in error[1]
+        assert "请在会话设置里补 time_stop_bars" in error[1]
+        assert error[2] == {"rule": "exit_mode"}
+
+
+def test_start_not_blocked_for_live_or_trailing_without_bars():
+    """live/trailing 不要求天数：校验通过（不被退出模式闸拦住）。"""
+    for mode in (None, "live", "trailing"):
+        assert svc.validate_session_exit_mode(
+            SimpleNamespace(exit_mode=mode, time_stop_bars=None)) is None
+
+
+def test_list_sessions_marks_incomplete_exit_mode():
+    """存量会话不自动回填，但在列表里标记「配置不完整：缺时间参数」。"""
+    db = _db()
+    bad = _legacy_session(db, "hybrid", None)
+    good = _legacy_session(db, "hybrid", 20)
+    rows = {r["id"]: r for r in svc.list_sessions(db)}
+    assert rows[bad.id]["exit_mode_incomplete"] is True
+    assert rows[bad.id]["exit_mode_effective"] == "hybrid"
+    assert rows[bad.id]["time_stop_bars_effective"] is None
+    # 自动回填禁止：库里仍是 NULL
+    db.expire_all()
+    assert db.query(LiveSession).filter_by(id=bad.id).first().time_stop_bars is None
+    assert rows[good.id]["exit_mode_incomplete"] is False
+
+
+def test_apply_session_exit_mode_raises_on_missing_bars():
+    """第 4 层硬校验：绕过 API 直接改库的脏配置不能被静默装配。"""
+    rm = StrategyRiskManager(Decimal("0.05"), Decimal("0.45"), Decimal("0.03"))
+    port = SimpleNamespace(strategies=[SimpleNamespace(strategy_risk=rm)])
+    for mode in ("signal", "hybrid"):
+        with pytest.raises(ValueError) as err:
+            svc.apply_session_exit_mode(
+                port, SimpleNamespace(id=1, exit_mode=mode, time_stop_bars=None))
+        assert "time_stop_bars" in str(err.value)
+        assert "请填写最长持有交易日" in str(err.value)
+        # 抛错前不得改动风控开关（保持原 live 默认，不半途改状态）
+        assert rm.exit_mode == "live" and rm.time_stop_bars is None
 
 
 # --- 装配注入 -------------------------------------------------------------

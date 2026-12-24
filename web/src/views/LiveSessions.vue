@@ -162,6 +162,11 @@ function normalizedTimeStopBars(raw: number | string | null | undefined): number
   return Number.isFinite(n) && n > 0 ? Math.floor(n) : null
 }
 
+/** 存量会话「填入示例」按钮用的示例值（交易日）。
+ *  只是手动填值示例，**不是默认值**：signal/hybrid 的 time_stop_bars 由用户自填，
+ *  留空不允许提交，后端也不会回填。 */
+const EXAMPLE_TIME_STOP_BARS = 20
+
 /** live_capital 归一化：空串/未填 → null（以真实总资产为基准），否则转数值透传。 */
 function normalizedLiveCapital(): number | null {
   const v = form.value.live_capital
@@ -3096,6 +3101,12 @@ onUnmounted(() => {
               <span v-if="(s.exit_mode_effective || 'live') !== 'live'"
                 class="badge badge-orange" :title="exitModeBadgeTitle(s)"
                 data-test="session-exit-mode-badge">退出：{{ s.exit_mode_effective }}<template v-if="s.time_stop_bars_effective">/{{ s.time_stop_bars_effective }}日</template></span>
+              <!-- 存量会话配置不完整（2026-12-24）：signal/hybrid 缺最长持有交易日 →
+                   后端拒绝启动。打标提示，由人工在编辑弹窗补齐（不自动回填）。 -->
+              <span v-if="s.exit_mode_incomplete"
+                class="badge badge-red"
+                :title="`配置不完整：${s.exit_mode_effective} 缺少最长持有交易日（time_stop_bars），会话无法启动。请编辑会话补齐（可按需点「填入示例 ${EXAMPLE_TIME_STOP_BARS} 天」，该值只是示例，按持有周期自定）`"
+                data-test="session-exit-mode-incomplete">配置不完整：缺时间参数</span>
             </div>
           </td>
           <td class="col-baseline" data-label="资金基准">
@@ -4982,14 +4993,15 @@ onUnmounted(() => {
         <div v-if="form.exit_mode === 'hybrid' || form.exit_mode === 'signal'">
           <label class="opt-sub-label">最长持有交易日（&gt;0，signal / hybrid 必填）</label>
           <input v-model="form.time_stop_bars" type="number" min="1" max="1000"
-            placeholder="例如 20" data-field="time_stop_bars" />
+            placeholder="例如 20（交易日，按持有周期自定）" data-field="time_stop_bars" />
         </div>
         <p class="opt-desc-text">
           只切换个股退出风控开关，<b>不改</b>入场信号、备选池、最大持仓、个股仓位、组合级熔断与门控。
           <code>signal</code> 会关闭止损/止盈/移动止损、仅按固定交易日平仓，实盘建议先用 <code>alert</code> 观察；
           <code>time_stop</code> 用 CLOSE 全平，不进风控冷静期，柜台导入存量仓无买入时间时不触发（安全降级），
           卖出仍走 T+1/涨跌停/审批全套闸门。运行中会话改动<b>下次启动生效</b>。
-          <b>signal / hybrid 必须同时填写最长持有交易日（正整数）</b>，缺省会被后端拒绝保存。
+          <b>signal / hybrid 必须同时填写最长持有交易日（正整数，按持有周期自定）</b>，留空不允许提交、后端也会拒绝保存。
+          历史会话若缺该值会被标记「配置不完整」并拒绝启动，需在编辑弹窗补齐（可按需填入示例值）。
         </p>
       </div>
       <div class="opt-block">
@@ -5362,8 +5374,19 @@ onUnmounted(() => {
         </p>
         <template v-if="editForm.exit_mode === 'hybrid' || editForm.exit_mode === 'signal'">
           <label>最长持有交易日（&gt;0，signal / hybrid 必填）</label>
-          <input v-model="editForm.time_stop_bars" type="number" min="1" max="1000"
-            placeholder="例如 20" data-field="edit-time-stop-bars" />
+          <div style="display:flex;gap:8px;align-items:center">
+            <input v-model="editForm.time_stop_bars" type="number" min="1" max="1000"
+              placeholder="例如 20（交易日，按持有周期自定）" data-field="edit-time-stop-bars" style="flex:1" />
+            <button type="button" class="btn btn-sm" data-test="edit-time-stop-bars-example"
+              :title="`把输入框填为示例值 ${EXAMPLE_TIME_STOP_BARS} 个交易日（仅示例，按持有周期自定；点击后才写入）`"
+              @click="editForm.time_stop_bars = EXAMPLE_TIME_STOP_BARS"
+            >填入示例 {{ EXAMPLE_TIME_STOP_BARS }} 天</button>
+          </div>
+          <p v-if="editModal?.exit_mode_incomplete" class="form-error"
+            data-test="edit-exit-mode-incomplete">
+            配置不完整：该会话是 {{ editModal.exit_mode_effective }} 但缺最长持有交易日，
+            启动会被拒绝；请补齐后保存。
+          </p>
         </template>
         <label style="display:flex;align-items:center;gap:8px">
           <input v-model="editForm.gate_recheck_on_execute" type="checkbox" style="width:auto" data-field="edit-gate-recheck" />

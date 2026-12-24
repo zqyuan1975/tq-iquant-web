@@ -3111,6 +3111,10 @@ def list_sessions(db: Session, engines: Optional[Dict[int, LiveEngine]] = None) 
             "exit_mode_effective": mode,
             "time_stop_bars_effective": bars,
             "exit_mode_source": exit_source,
+            # 配置不完整（存量 signal/hybrid 缺天数）：前端据此打标 + 编辑时强制补齐，
+            # **不自动回填**（缺值语义只能由人工确认后写入）。
+            "exit_mode_incomplete": bool(
+                mode in ("signal", "hybrid") and bars is None),
         }
     # H2：各会话待补发拆单剩余笔数（仅 pending；列表/编辑弹窗提示用）
     split_counts: Dict[int, int] = dict(
@@ -3604,19 +3608,23 @@ def normalize_session_exit_mode(data: dict, current_mode=None,
             eff_bars is not None and int(eff_bars) > 0):
         return None, (
             400,
-            "exit_mode=%s 必须同时设置正的 time_stop_bars（最长持有交易日）"
-            % eff_mode)
+            "exit_mode=%s 缺少 time_stop_bars：请填写最长持有交易日"
+            "（time_stop_bars，正整数，单位=交易日）" % eff_mode)
     return patch, None
 
 
 def resolve_session_exit_mode(session):
     """会话退出模式生效值 → (mode, bars, source)。
 
-    NULL / 非法 mode 一律按 live 解释（存量会话行为不变）；bars 非正数视为关闭。
+    NULL → live（存量会话行为不变）；**非法值**（非四模式之一）也回落 live，但
+    必须留明确日志（同会话同值只告警一次，列表接口高频调用不刷屏）：否则配置
+    写错只会静默按 live 跑。bars 非正数视为关闭。
     source 标记是会话显式设置还是缺省，供前端与漂移告警展示。
     """
     raw_mode = getattr(session, "exit_mode", None)
     mode = raw_mode if raw_mode in EXIT_MODES else "live"
+    if raw_mode is not None and mode != raw_mode:
+        _warn_illegal_exit_mode(session, raw_mode)
     raw_bars = getattr(session, "time_stop_bars", None)
     try:
         bars = int(raw_bars) if raw_bars is not None else None
@@ -3627,20 +3635,71 @@ def resolve_session_exit_mode(session):
     return mode, bars, "session" if raw_mode is not None else "default"
 
 
+#: 非法 exit_mode 回落 live 的一次性告警去重键：(session_id, 原值)。
+_ILLEGAL_EXIT_MODE_WARNED: set = set()
+
+
+def _warn_illegal_exit_mode(session, raw_mode) -> None:
+    """非法退出模式回落 live 的日志（同会话同值只打一条 WARNING）。"""
+    key = (getattr(session, "id", None), str(raw_mode))
+    if key in _ILLEGAL_EXIT_MODE_WARNED:
+        return
+    _ILLEGAL_EXIT_MODE_WARNED.add(key)
+    logger.warning(
+        "会话 %s 退出模式=%r 不是合法值（合法：%s）→ 已按 live 运行；"
+        "请在会话设置里重新选择退出模式",
+        key[0], raw_mode, "/".join(EXIT_MODES))
+
+
+def validate_session_exit_mode(session) -> Optional[str]:
+    """启动前校验会话退出模式：返回可读错误（None=通过）。
+
+    signal/hybrid 缺 ``time_stop_bars`` 时**拒绝启动**，不再靠
+    ``StrategyRiskManager`` 把空天数静默解释成「无时间止损」：signal 会变成
+    「三段风控全关 + 没有强制平仓」，hybrid 直接退化成 live。存量会话
+    （2026-12-22 前允许保存空天数）因此无法启动，错误里写明补法。
+    """
+    mode, bars, _source = resolve_session_exit_mode(session)
+    if mode in ("signal", "hybrid") and bars is None:
+        return (
+            "会话退出模式=%s 但未设置 time_stop_bars（最长持有交易日），启动已拒绝："
+            "该模式下%s。请在会话设置里补 time_stop_bars（正整数）后重新启动"
+            % (mode,
+               "止损/止盈/移动止损全关且没有强制平仓"
+               if mode == "signal" else "时间止损失效"))
+    return None
+
+
+def session_exit_mode_notice(session) -> Optional[str]:
+    """启动期提示：非法退出模式已回落 live（None=无需提示）。"""
+    raw_mode = getattr(session, "exit_mode", None)
+    if raw_mode is None or raw_mode in EXIT_MODES:
+        return None
+    return (
+        "会话退出模式值「%s」非法（合法：%s），本次按 live 运行；"
+        "请在会话设置里重新选择退出模式"
+        % (raw_mode, "/".join(EXIT_MODES)))
+
+
 def apply_session_exit_mode(port, session) -> tuple:
     """把会话退出模式注入已装配的 Portfolio（回测/实盘共用同一套风控开关）。
 
     只改内存态 ``StrategyRiskManager.exit_mode / time_stop_bars``，不改策略表；
     返回 (mode, bars, source) 供日志与测试断言。NULL/非法 → live，因此
     存量会话与注入前逐字一致。
+
+    signal/hybrid 缺 ``time_stop_bars`` 时抛 ``ValueError``（可读原因）：宁可让
+    调用方失败，也不静默按「无时间止损」装配。
     """
     mode, bars, source = resolve_session_exit_mode(session)
     if mode in ("signal", "hybrid") and bars is None:
-        # 存量会话可能早于「必填天数」校验（2026-12-22 前允许为空）：不静默，
-        # 明确告警说明该会话实际按「关风控 + 无时间止损」运行，需重新设置。
-        logger.warning(
-            "会话退出模式=%s 但 time_stop_bars 为空：按纯公式退出运行（无时间止损）；"
-            "请重新设置最长持有交易日", mode)
+        # 硬校验（第 4 层，2026-12-24）：启动路径已在 validate_session_exit_mode
+        # 处拒绝（400），这里再兜一次「绕过 API 直接改库」的脏配置——绝不静默
+        # 装成「关风控 + 无时间止损」（signal）或「退化成 live」（hybrid）。
+        raise ValueError(
+            "会话退出模式=%s 缺少 time_stop_bars（最长持有交易日），拒绝装配："
+            "signal 下止损/止盈/移动止损全关且无强制平仓、hybrid 会退化为 live。"
+            "请填写最长持有交易日（正整数）后重试" % mode)
     for ctx in getattr(port, "strategies", ()):  # type: ignore[arg-type]
         srm = getattr(ctx, "strategy_risk", None)
         if srm is not None:
@@ -6786,6 +6845,20 @@ def _start_session_locked(
         logger.warning(
             "apply_pending_changes failed before start (session %s)",
             session_id, exc_info=True)
+    # 会话退出模式（2026-12-24）：signal/hybrid 缺 time_stop_bars 直接拒绝启动，
+    # 不再静默降级（signal=风控全关且无强制平仓，hybrid=退化成 live）。放在最前，
+    # 保证任何通道/资源检查之前就给出可读原因。
+    exit_mode_error = validate_session_exit_mode(session)
+    if exit_mode_error is not None:
+        logger.warning(
+            "会话 %s 启动被拒（退出模式配置不全）：%s", session_id, exit_mode_error)
+        _record_decision_event(
+            db, session_id, gate="exit_mode", layer="live_gate",
+            action="block", message=exit_mode_error,
+        )
+        return None, session, (400, exit_mode_error, {"rule": "exit_mode"})
+    # 非法值回落 live 的启动期提示（不阻断，但必须让用户看见）
+    exit_mode_notice = session_exit_mode_notice(session)
     # A1 运行中会话总量硬上限（显式常量，不用「四引擎各一」隐式推论）：
     # 本会话之外已有 MAX_ACTIVE_LIVE_SESSIONS 个占用 → 409。
     occupied = _occupied_sessions(db, engines, session_id)
@@ -6952,6 +7025,9 @@ def _start_session_locked(
     if degraded_warning is not None:
         # 降级明细进启动横幅（前端 start_warnings 直出），不静默。
         start_warnings.insert(0, degraded_warning)
+    if exit_mode_notice:
+        # 退出模式非法已回落 live：同样进启动横幅，避免「配了 hybrid 实际跑 live」
+        start_warnings.insert(0, exit_mode_notice)
     # H1 拆单能力一致性：拆单仅通达信 TQ 实现；其它通道静默不拆会让「大额单
     # 一笔打满」与预期不符，这里在启动结果里明确软提示（不阻断启动）。
     channel = getattr(engine.dispatcher, "channel", "")

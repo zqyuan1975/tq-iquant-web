@@ -3598,6 +3598,9 @@ export interface LiveSessionItem {
   exit_mode_effective?: LiveExitMode
   time_stop_bars_effective?: number | null
   exit_mode_source?: 'session' | 'default'
+  /** 配置不完整（2026-12-24）：signal/hybrid 缺 time_stop_bars，启动会被拒绝。
+   * 列表据此打标；编辑保存时必须补齐（后端不自动回填）。 */
+  exit_mode_incomplete?: boolean
 }
 
 /** 资金基准来源与生效值（2026-12-01）。

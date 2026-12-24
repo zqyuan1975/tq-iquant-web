@@ -3582,4 +3582,58 @@ describe('LiveSessions — 会话级退出模式（与回测四模式同口径�
     }))
     w.unmount()
   })
+
+  it('存量会话缺 time_stop_bars → 列表标记「配置不完整」，不自动回填', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([{
+      ...stoppedSession,
+      exit_mode: 'hybrid', time_stop_bars: null,
+      exit_mode_effective: 'hybrid', time_stop_bars_effective: null,
+      exit_mode_source: 'session', exit_mode_incomplete: true,
+    }])
+    ;(getPortfolios as any).mockResolvedValue(mockPortfolios)
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    const flag = w.find('[data-test="session-exit-mode-incomplete"]')
+    expect(flag.exists()).toBe(true)
+    expect(flag.text()).toContain('配置不完整')
+
+    await w.find('[data-test="session-edit-open"]').trigger('click')
+    await flushPromises()
+    // 不自动回填：输入框仍为空，且没有触发保存
+    expect((w.find('input[data-field="edit-time-stop-bars"]').element as HTMLInputElement).value).toBe('')
+    expect(w.find('[data-test="edit-exit-mode-incomplete"]').exists()).toBe(true)
+    expect(updateLiveSession).not.toHaveBeenCalled()
+    w.unmount()
+  })
+
+  it('编辑弹窗「填入示例 20 天」只在点击后写值，仍需手动保存', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([{
+      ...stoppedSession,
+      exit_mode: 'signal', time_stop_bars: null,
+      exit_mode_effective: 'signal', time_stop_bars_effective: null,
+      exit_mode_source: 'session', exit_mode_incomplete: true,
+    }])
+    ;(getPortfolios as any).mockResolvedValue(mockPortfolios)
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    await w.find('[data-test="session-edit-open"]').trigger('click')
+    await flushPromises()
+    const exampleBtn = w.find('[data-test="edit-time-stop-bars-example"]')
+    expect(exampleBtn.text()).toContain('示例')
+    expect((w.find('input[data-field="edit-time-stop-bars"]').element as HTMLInputElement).value).toBe('')
+
+    await exampleBtn.trigger('click')
+    await flushPromises()
+    expect((w.find('input[data-field="edit-time-stop-bars"]').element as HTMLInputElement).value).toBe('20')
+    expect(updateLiveSession).not.toHaveBeenCalled()
+
+    await w.find('[data-test="session-edit-save"]').trigger('click')
+    await flushPromises()
+    expect(updateLiveSession).toHaveBeenCalledWith(stoppedSession.id, expect.objectContaining({
+      exit_mode: 'signal', time_stop_bars: 20,
+    }))
+    w.unmount()
+  })
 })
