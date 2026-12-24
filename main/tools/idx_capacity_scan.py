@@ -126,7 +126,7 @@ def run_one(db, ps, scale: Decimal, capacity_model: str):
     opens, closes = _fetch_market(codes, START, END)
     etf_open, etf_close = opens.get("512500.SH", {}), closes.get("512500.SH", {})
     bench_close = closes.get("000905.SH", {})
-    tr_close = _truncate_stale_index(closes.get("H00905.CSI", {}))
+    tr_close = _truncate_stale_index(closes.get("H00905.CSI", {}), bench_close)
     dates = sorted(set(etf_open) & set(etf_close) & set(sat_equity) & set(bench_close))
 
     rows, metrics = compose_core_satellite(

@@ -307,11 +307,47 @@ def _fetch_market(codes: list[str], start: date, end: date) -> tuple[dict, dict]
     )
 
 
-def _truncate_stale_index(series: dict[date, float]) -> dict[date, float]:
-    """全收益指数可能提前停更（末值恒定）；截到最后一次真实变动，避免虚假 active。"""
+#: stale 判据（2026-12-24 重写）：全收益日收益视为「恒 0」的容差
+_STALE_TR_RET = 1e-12
+#: stale 判据：同日价格指数日收益绝对值须超过 0.1%
+_STALE_PX_RET = 0.001
+
+
+def _truncate_stale_index(series: dict[date, float],
+                          price_series: Optional[dict[date, float]] = None
+                          ) -> dict[date, float]:
+    """截断全收益指数的停更段（内部冻结块也能识别），避免虚假 active。
+
+    判据：某交易日全收益指数日收益恒为 0，而同日对应价格指数日收益绝对值
+    > 0.1% → 该日全收益指数已失真（分红再投本该让它继续走），从第一个这样
+    的交易日（stale 日）起整段截断，只保留其之前有效段。
+
+    旧判据（「末值恒定 → 截到最后一次真实变动」）只认尾部冻结：H00905.CSI
+    这类全收益指数若内部被冻结成常数、尾端又有跳动，旧判据会认为它一直有效，
+    把假数据当基准用。
+
+    ``price_series`` 为同日历的价格指数（如 000905.SH）；未提供或两者无重叠
+    交易日的场合退回旧判据（末值恒定 → 截到最后一根真实变动）。
+    """
     if len(series) < 2:
         return series
     items = sorted(series.items())
+    px = price_series or {}
+    overlap = sum(1 for d, _v in items if d in px)
+    if overlap >= 2:
+        for (d0, v0), (d1, v1) in zip(items, items[1:]):
+            if not v0:
+                continue
+            # 全收益「日收益恒 0」= 该指数当日没被更新（含内部冻结块）
+            if abs(v1 / v0 - 1.0) > _STALE_TR_RET:
+                continue
+            p0, p1 = px.get(d0), px.get(d1)
+            if not p0 or not p1:
+                continue
+            # 同日价格指数确实在动 → 全收益的 0 收益不是「市场没动」
+            if abs(p1 / p0 - 1.0) > _STALE_PX_RET:
+                return {d: v for d, v in items if d < d1}
+        return dict(items)
     last_live = items[0][0]
     prev = None
     for d, v in items:
@@ -408,8 +444,11 @@ def run_index_enhancement(db: Session, config_id: int,
             etf_open = opens.get(cfg.etf_code, {})
             etf_close = closes.get(cfg.etf_code, {})
             bench_code = cfg.total_return_index or cfg.benchmark_index
-            bench_close = _truncate_stale_index(closes.get(bench_code, {}))
             price_close = closes.get(cfg.benchmark_index, {})
+            # 停更判据需要同日价格指数对照（内部冻结块 + 尾端跳动也能识别）
+            bench_close = _truncate_stale_index(
+                closes.get(bench_code, {}),
+                price_close if cfg.total_return_index else None)
             if not etf_open or not etf_close or not bench_close:
                 raise RuntimeError("ETF 或基准行情缺失，请检查代码与日期区间")
 

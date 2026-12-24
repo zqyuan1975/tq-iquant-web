@@ -66,6 +66,96 @@ def test_truncate_stale_total_return_index():
     assert list(out.keys()) == [date(2026, 1, 5), date(2026, 1, 6)]
 
 
+def _h00905_pair(n=40):
+    """真实形态夹具：H00905.CSI 内部一段被冻结成常数，尾端又恢复跳动。
+
+    价格指数 000905.SH 每日正常波动（±0.3%~0.4%），全收益在 i∈[12,22) 这 10 个
+    交易日被冻结（日收益恒 0），之后恢复「价格收益 + 分红」的正常走高。旧判据
+    只认「末值恒定」，期间存在跳动就认为序列一直有效 → 假数据被当基准用。
+    """
+    ds = _dates(n)
+    px, tr = {}, {}
+    px_level, tr_level = 6000.0, 7000.0
+    for i, d in enumerate(ds):
+        if i:
+            px_ret = 0.004 if i % 2 else -0.003
+            px_level *= 1.0 + px_ret
+            if not 12 <= i < 22:
+                tr_level *= 1.0 + px_ret + 0.0002
+        px[d], tr[d] = round(px_level, 4), round(tr_level, 4)
+    return ds, tr, px
+
+
+def test_truncate_stale_detects_internal_freeze_block_with_tail_jump():
+    """内部冻结块 + 尾端跳动：从第一个 stale 日（全收益日收益 0、价格指数在动）截断。"""
+    ds, tr, px = _h00905_pair()
+    out = svc._truncate_stale_index(tr, px)
+    assert list(out) == ds[:12]
+    # 冻结块本身确实「日收益恒 0」而同日价格指数在动（夹具形态断言）
+    assert tr[ds[12]] == tr[ds[11]]
+    assert abs(px[ds[12]] / px[ds[11]] - 1.0) > 0.001
+    # 旧判据（无价格指数对照）识别不出该形态：尾端仍在跳动 → 整段保留
+    assert len(svc._truncate_stale_index(tr)) == len(tr)
+
+
+def test_truncate_stale_keeps_normal_total_return_series():
+    """正常序列（全收益日收益 = 价格收益 + 分红，比值逐年递增）不被误截。"""
+    ds = _dates(40)
+    px, tr = {}, {}
+    px_level, tr_level = 6000.0, 7000.0
+    for i, d in enumerate(ds):
+        if i:
+            px_ret = 0.003 if i % 3 else -0.0025
+            px_level *= 1.0 + px_ret
+            tr_level *= 1.0 + px_ret + 0.0003  # 分红再投 → 永远比价格指数走得好
+        px[d], tr[d] = round(px_level, 4), round(tr_level, 4)
+    assert svc._truncate_stale_index(tr, px) == tr
+    assert tr[ds[-1]] / px[ds[-1]] > tr[ds[0]] / px[ds[0]]
+
+
+def test_stale_internal_freeze_truncates_benchmark_valid_until(monkeypatch):
+    """编排层：主基准（全收益）内部冻结时，benchmark_valid_until 停在最后一个有效日。"""
+    db, ps = _db()
+    cfg, err = svc.create_config(db, {
+        "name": "500指增", "portfolio_strategy_id": ps.id, "core_weight": 0.8,
+    })
+    assert err is None
+    rec = BacktestRecord(
+        portfolio_strategy_id=ps.id, name="卫星", start_date=date(2026, 1, 5),
+        end_date=date(2026, 1, 14), status="completed",
+    )
+    db.add(rec)
+    db.commit()
+    db.refresh(rec)
+
+    ds, tr, px = _h00905_pair()
+    monkeypatch.setattr(svc, "run_backtest", lambda *a, **kw: {"record_id": rec.id})
+    monkeypatch.setattr(svc, "get_record_detail", lambda *a, **kw: {
+        "record": {"warnings": []},
+        "snapshots": [{"snap_date": d.isoformat(),
+                       "total_value": 2_000_000.0 * (1 + 0.001 * i)}
+                      for i, d in enumerate(ds)],
+        "trades": [],
+    })
+
+    def fake_fetch(codes, start, end):
+        opens = {c: {d: 10.0 + 0.01 * i for i, d in enumerate(ds)} for c in codes}
+        closes = {c: {d: 10.0 + 0.02 * i for i, d in enumerate(ds)} for c in codes}
+        closes["000905.SH"] = px
+        closes["H00905.CSI"] = tr
+        return opens, closes
+
+    monkeypatch.setattr(svc, "_fetch_market", fake_fetch)
+    result = svc.run_index_enhancement(db, cfg["id"], ds[0], ds[-1])
+    assert result["status"] == "completed"
+    m = result["metrics"]
+    assert m["benchmark_index"] == "H00905.CSI"
+    # 第一个 stale 日 = ds[12] → 有效区间截到 ds[:12]
+    assert m["benchmark_valid_until"] == ds[11].isoformat()
+    assert m["bars"] == 12
+    assert len(result["daily_series"]) == 12
+
+
 def test_run_pipeline_wires_hybrid_satellite_and_stores_metrics(monkeypatch):
     db, ps = _db()
     cfg, err = svc.create_config(db, {

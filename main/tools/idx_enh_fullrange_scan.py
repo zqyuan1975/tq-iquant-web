@@ -60,7 +60,8 @@ def main():
     etf_open = opens.get(cfg["etf_code"], {})
     etf_close = closes.get(cfg["etf_code"], {})
     bench_close = closes.get(cfg["benchmark_index"], {})
-    tr_close = svc._truncate_stale_index(closes.get(cfg["total_return_index"], {}))
+    tr_close = svc._truncate_stale_index(
+        closes.get(cfg["total_return_index"], {}), bench_close)
     common = sorted(set(dates) & set(etf_open) & set(etf_close) & set(bench_close))
     init = float(detail.get("record", {}).get("initial_capital") or 12_000_000)
 
