@@ -3795,7 +3795,7 @@ describe('LiveSessions — 指增卫星口径提示（只提示，不硬拒绝�
     w.unmount()
   })
 
-  it('会话模式与卫星口径一致（hybrid/20 日）→ 不弹确认直接保存', async () => {
+  it('选中指增卫星组合 → 即便退出模式一致也提示资金口径（实盘不按核心:卫星分账），确认后照常保存', async () => {
     ;(getLiveSessions as any).mockResolvedValue([stoppedSession])
     ;(getPortfolios as any).mockResolvedValue([{
       id: 1, name: '卫星组合',
@@ -3814,10 +3814,33 @@ describe('LiveSessions — 指增卫星口径提示（只提示，不硬拒绝�
     await w.findAll('button').find((b) => b.text().includes('确认'))!.trigger('click')
     await flushPromises()
 
-    expect(confirmSpy).not.toHaveBeenCalled()
+    // 退出模式一致 → 不再列模式差异，但资金口径必须讲清（非阻塞，确认后照常提交）
+    expect(confirmSpy).toHaveBeenCalledTimes(1)
+    const text = String(confirmSpy.mock.calls[0][0])
+    expect(text).toContain('实盘不按核心:卫星比例分账')
+    expect(text).toContain('会话基准 × 该组合权重')
+    expect(text).not.toContain('指增回测中按')
     expect(createLiveSession).toHaveBeenCalledWith(expect.objectContaining({
       exit_mode: 'hybrid', time_stop_bars: 20,
     }))
+    confirmSpy.mockRestore()
+    w.unmount()
+  })
+
+  it('未选指增卫星组合 → 不弹口径确认', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([stoppedSession])
+    ;(getPortfolios as any).mockResolvedValue([plainPortfolio])
+    const confirmSpy = vi.spyOn(window, 'confirm').mockReturnValue(true)
+    const w = mount(LiveSessions)
+    await flushPromises()
+    await openCreate(w)
+
+    await w.findAll('input[data-portfolio-check]')[0].setValue(true)
+    await w.findAll('button').find((b) => b.text().includes('确认'))!.trigger('click')
+    await flushPromises()
+
+    expect(confirmSpy).not.toHaveBeenCalled()
+    expect(createLiveSession).toHaveBeenCalled()
     confirmSpy.mockRestore()
     w.unmount()
   })

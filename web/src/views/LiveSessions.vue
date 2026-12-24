@@ -228,12 +228,21 @@ function satelliteModeMismatches(
   return out
 }
 
-/** 保存前一次性口径确认（非阻塞）：口径不一致只提示，用户确认后照常提交，不拦 400。 */
+/** 保存前一次性口径确认（非阻塞）：口径不一致只提示，用户确认后照常提交，不拦 400。
+ *
+ *  同时覆盖资金口径（2026-12-24）：指增组合在回测里按「核心:卫星」比例分账，
+ *  实盘不读该比例——选中它就按会话基准 × 该组合权重整体占资（卫星腿不单独
+ *  分资金）。否则选了指增卫星组合会以为资金只占核心部分而被放大。
+ */
 function confirmSatelliteMismatch(
   portfolioIds: number[], sessionMode?: string | null,
 ): boolean {
+  const satellites = portfolioIds.flatMap((pid) => {
+    const p = portfolios.value.find((x) => x.id === pid)
+    return (p?.index_enhancement_satellites || []).map((sat) => ({ name: p!.name, satellite: sat }))
+  })
+  if (satellites.length === 0) return true
   const mismatches = satelliteModeMismatches(portfolioIds, sessionMode)
-  if (mismatches.length === 0) return true
   const mode = sessionMode || 'live'
   const lines = mismatches.map((m) => {
     const sat = m.satellite
@@ -241,7 +250,10 @@ function confirmSatelliteMismatch(
       && sat.satellite_time_stop_bars ? ` ${sat.satellite_time_stop_bars} 日` : ''
     return `·「${m.name}」在指增回测中按 ${sat.satellite_exit_mode}${bars} 执行，当前会话按 ${mode}`
   })
-  return window.confirm(`${lines.join('\n')}\n\n两者口径不同；继续保存？`)
+  const capital = '·资金口径：实盘不按核心:卫星比例分账，资金＝会话基准 × 该组合权重'
+    + '（卫星腿不单独分配资金，也不会因为是指增组合而缩小仓位）。'
+  const linesAll = [capital, ...lines]
+  return window.confirm(`${linesAll.join('\n')}\n\n继续保存？`)
 }
 
 /** live_capital 归一化：空串/未填 → null（以真实总资产为基准），否则转数值透传。 */
