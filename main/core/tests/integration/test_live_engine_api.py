@@ -284,11 +284,39 @@ class _FakeTdxDispatcher:
         return []
 
 
+#: 账户键钉死值：C2 账户独占只在「账户身份可解析」时按账户号判定。本机
+#: config.yaml 的 ``tq_trade.account`` / ``ths_ui.account`` 可能为空，缺账户会
+#: 降级成 ``engine:<key>`` 并按 fail-closed 409（见 ``_account_key_guard``），
+#: 把「不同引擎可并行」「键鼠软拦」这类断言挡住。用例内显式钉住三通道账户号，
+#: 结果不再随机器配置漂移。
+_TDX_ACCOUNT = "TEST-TDX-8888"
+_THS_ACCOUNT = "TEST-THS-8888"
+_GOLDMINER_ACCOUNT = "TEST-GOLDMINER-8888"
+
+
+def _pin_account_config(base_load_config):
+    """在真实配置上钉住三通道账户号，其余键（阈值/开关）沿用本机配置。"""
+    def _load():
+        cfg = dict(base_load_config() or {})
+        tq = dict(cfg.get("tq_trade") or {})
+        tq["account"] = _TDX_ACCOUNT
+        cfg["tq_trade"] = tq
+        ths = dict(cfg.get("ths_ui") or {})
+        ths["account"] = _THS_ACCOUNT
+        cfg["ths_ui"] = ths
+        gm = dict(cfg.get("goldminer") or {})
+        gm["account_id"] = _GOLDMINER_ACCOUNT
+        cfg["goldminer"] = gm
+        return cfg
+    return _load
+
+
 def test_two_non_ths_sessions_run_in_parallel(client, mock_bridge, monkeypatch):
     """M1 多会话并行：非 ths 的**不同引擎**（goldminer 桥 + tdx）可并行运行。
 
     同引擎双会话仍被 `_start_conflict` 409 拒绝（同一真实账户双份记账），
-    故此处按「会话引擎不同」构造，与本文件其余桥测试一致。
+    故此处按「会话引擎不同」构造，与本文件其余桥测试一致。账户号在用例内钉住：
+    本机 tq_trade.account 为空会让 tdx 侧账户键降级、C2 fail-closed 先于并行放行。
     """
     c, Session = client
     db = Session()
@@ -296,6 +324,8 @@ def test_two_non_ths_sessions_run_in_parallel(client, mock_bridge, monkeypatch):
     ps2 = _seed_extra_portfolio(db)
     db.close()
     monkeypatch.setattr(live_svc, "TdxTqDispatcher", _FakeTdxDispatcher)
+    monkeypatch.setattr(live_svc, "load_config",
+                        _pin_account_config(live_svc.load_config))
 
     sid1 = _create_session(c, portfolio_ids=(ps1,), engine="goldminer")
     sid2 = _create_session(c, portfolio_ids=(ps2,), engine="tdx")
@@ -310,12 +340,17 @@ def test_two_non_ths_sessions_run_in_parallel(client, mock_bridge, monkeypatch):
 
 
 def test_overlapping_portfolio_sessions_start_allowed(client, mock_bridge, monkeypatch):
-    """M1 复制交易语义：同组合挂多个会话（不同引擎）→ 启动不拒（独立虚拟账本）。"""
+    """M1 复制交易语义：同组合挂多个会话（不同引擎）→ 启动不拒（独立虚拟账本）。
+
+    账户号同样在用例内钉住（本机 tq_trade.account 为空 → 降级键 fail-closed 409）。
+    """
     c, Session = client
     db = Session()
     ps_id = _seed(db)
     db.close()
     monkeypatch.setattr(live_svc, "TdxTqDispatcher", _FakeTdxDispatcher)
+    monkeypatch.setattr(live_svc, "load_config",
+                        _pin_account_config(live_svc.load_config))
 
     sid1 = _create_session(c, portfolio_ids=(ps_id,), engine="goldminer")
     sid2 = _create_session(c, portfolio_ids=(ps_id,), engine="tdx")
@@ -374,10 +409,13 @@ def test_ths_running_tdx_session_start_requires_keyboard_ack(client, mock_bridge
     monkeypatch.setattr(live_svc, "TdxTqDispatcher", _FakeTdxDispatcher)
 
     # 本机配置若开 keyboard_conflict_hard_block=true，ack 也会 409；测试钉住软拦口径。
+    # 同时钉住 tdx / ths 账户号：两边都为空会各自降级成 engine:<key>，C2 账户独占
+    # 会按 fail-closed 先于 C3 键鼠互斥拦下，断言变成 account_exclusive_degraded。
     real_load_config = live_svc.load_config
+    pinned_accounts = _pin_account_config(real_load_config)
 
     def _soft_block_config():
-        cfg = dict(real_load_config())
+        cfg = pinned_accounts()
         tq = dict(cfg.get("tq_trade") or {})
         tq["keyboard_conflict_hard_block"] = False
         cfg["tq_trade"] = tq
@@ -404,6 +442,47 @@ def test_ths_running_tdx_session_start_requires_keyboard_ack(client, mock_bridge
 
     c.post("/api/live/sessions/%d/stop" % sid1)
     c.post("/api/live/sessions/%d/stop" % sid2)
+
+
+def test_start_second_engine_blocked_when_account_key_unresolved(
+        client, mock_bridge, monkeypatch):
+    """账户身份无法解析（tdx / goldminer 账户配置为空）→ C2 按 fail-closed 409。
+
+    「不同引擎可并行」的前提是两边账户键都能解析；解析不到时无法证明不是同一
+    真实账户，只能拒绝（rule=account_exclusive_degraded，见 ``_account_key_guard``）。
+    本用例显式清空账户配置构造该场景，不依赖本机 config.yaml 是否配了账户。
+    """
+    c, Session = client
+    db = Session()
+    ps_id = _seed(db)
+    db.close()
+    monkeypatch.setattr(live_svc, "TdxTqDispatcher", _FakeTdxDispatcher)
+    real_load_config = live_svc.load_config
+
+    def _no_account_config():
+        cfg = dict(real_load_config() or {})
+        tq = dict(cfg.get("tq_trade") or {})
+        tq["account"] = ""
+        cfg["tq_trade"] = tq
+        gm = dict(cfg.get("goldminer") or {})
+        gm["account_id"] = ""
+        cfg["goldminer"] = gm
+        return cfg
+
+    monkeypatch.setattr(live_svc, "load_config", _no_account_config)
+
+    sid1 = _create_session(c, portfolio_ids=(ps_id,), engine="goldminer")
+    sid2 = _create_session(c, portfolio_ids=(ps_id,), engine="tdx")
+
+    assert c.post("/api/live/sessions/%d/start" % sid1).json()["data"]["status"] == "running"
+    body = c.post("/api/live/sessions/%d/start" % sid2).json()
+    assert body["code"] == 409
+    assert body["data"]["rule"] == "account_exclusive_degraded"
+    assert body["data"]["account_key_source"] == "degraded"
+    assert sid2 not in live_api._ENGINES
+    assert sid1 in live_api._ENGINES  # 原会话不受影响
+
+    c.post("/api/live/sessions/%d/stop" % sid1)
 
 
 def test_restart_same_running_session_is_idempotent(client, mock_bridge):
