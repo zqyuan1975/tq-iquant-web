@@ -12,7 +12,7 @@ from core.engine.backtest_engine import BacktestEngine
 from core.engine.event import OrderEvent
 from core.engine.portfolio import Portfolio
 from core.engine.position import Position
-from core.engine.risk_manager import PortfolioRiskManager
+from core.engine.risk_manager import PortfolioRiskManager, StrategyRiskManager
 from core.engine.strategy_context import StrategyContext
 from core.models import (
     Base, Formula, FormulaSignal, IncrementalBacktestCheckpoint,
@@ -109,6 +109,32 @@ def test_state_roundtrip_covers_positions_pending_and_risk():
     assert o.period == "1d"
 
 
+def test_state_roundtrip_keeps_first_buy_date_and_legacy_falls_back():
+    """checkpoint 往返保留首次建仓日；旧 checkpoint 缺键时回退 buy_time。
+
+    回归（2026-12-24）：续跑段缺 first_buy_date 会让继承仓「无建仓日」→
+    时间止损永不触发，与全量回测/实盘不一致。
+    """
+    port = _make_portfolio()
+    pos = Position("000001.SZ")
+    pos.buy(1000, Decimal("10"), trade_time=datetime(2026, 1, 5))
+    port.strategies[0].positions["000001.SZ"] = pos
+
+    payload = ib.state_payload(port, date(2026, 1, 6))
+    assert payload["positions"]["1"]["000001.SZ"]["first_buy_date"] == "2026-01-05"
+    fresh = _make_portfolio()
+    ib.restore_portfolio(fresh, payload)
+    assert fresh.strategies[0].positions["000001.SZ"].first_buy_date == date(2026, 1, 5)
+
+    # 旧 checkpoint（无 first_buy_date 键）→ 回退 buy_time，与改动前逐位一致
+    legacy = json.loads(json.dumps(payload))
+    legacy["positions"]["1"]["000001.SZ"].pop("first_buy_date")
+    fresh2 = _make_portfolio()
+    ib.restore_portfolio(fresh2, legacy)
+    assert fresh2.strategies[0].positions["000001.SZ"].first_buy_date == date(2026, 1, 5)
+
+
+
 # ---------------------------------------------------------------- 2. 接缝捕获
 class _FakeEngine:
     def __init__(self, portfolios):
@@ -159,6 +185,82 @@ def test_capture_seam_writes_baseline_once(db_session):
     ib.capture_seam(db_session, sess.id, _FakeEngine([port]))
     db_session.refresh(link)
     assert Decimal(str(link.seam_cash)) == Decimal("80000")
+
+
+def test_capture_seam_saves_first_buy_date_not_mirrored_buy_time(db_session):
+    """接缝建仓日取 first_buy_date，不取被账户快照镜像改写的 buy_time。
+
+    运行中每轮快照都把 buy_time 改成「昨日/今日」（T+1 需求）；若接缝按它写
+    buy_date，继承仓的时间止损每天从接缝日重新计时 → 永不触发。
+    """
+    sess, ps, link = _seed_live_link(db_session)
+    port = _make_portfolio(cash="80000", strategy_id=1)
+    pos = Position("000001.SZ")
+    pos.buy(1000, Decimal("10"), trade_time=datetime(2026, 1, 5, 10, 0))
+    port.strategies[0].positions["000001.SZ"] = pos
+    # 镜像：buy_time 被改成「昨日」，首次建仓日保持首笔成交日
+    pos.mirror_bridge(1000, 1000, Decimal("10"), date(2026, 1, 8))
+    assert pos.buy_time.date() == date(2026, 1, 7)
+    assert pos.first_buy_date == date(2026, 1, 5)
+
+    ib.capture_seam(db_session, sess.id, _FakeEngine([port]), force=True)
+    db_session.refresh(link)
+    seeded, _ = ib._seam_payload(link.seam_positions_json)
+    assert seeded[0]["first_buy_date"] == "2026-01-05"
+    # buy_date 仍是 T+1 桶口径（镜像后的昨日），两者语义分开
+    assert seeded[0]["buy_date"] == "2026-01-07"
+
+
+def test_apply_seam_anchor_sets_first_buy_date_from_seam():
+    """续跑/接缝继承仓必须带首次建仓日，否则时间止损永不触发。"""
+    port = _make_portfolio()
+    ib.apply_seam_anchor(port, Decimal("100000"), [{
+        "strategy_id": 1, "stock_code": "000001.SZ", "quantity": 1000,
+        "avg_cost": "10", "buy_date": "2026-01-05",
+        "first_buy_date": "2026-01-05", "highest_price": "10",
+    }])
+    pos = port.strategies[0].positions["000001.SZ"]
+    assert pos.first_buy_date == date(2026, 1, 5)
+    assert pos.buy_time == datetime(2026, 1, 5)
+
+
+def test_apply_seam_anchor_legacy_seam_falls_back_to_buy_date():
+    """旧接缝无 first_buy_date 键 → 回退 buy_date（向后兼容，不新增必填键）。"""
+    port = _make_portfolio()
+    ib.apply_seam_anchor(port, Decimal("100000"), [{
+        "strategy_id": 1, "stock_code": "000001.SZ", "quantity": 1000,
+        "avg_cost": "10", "buy_date": "2026-01-05", "highest_price": "10",
+    }])
+    assert port.strategies[0].positions["000001.SZ"].first_buy_date == date(2026, 1, 5)
+
+
+def test_seam_inherited_position_triggers_time_stop_in_hybrid():
+    """接缝继承仓在 hybrid 下按接缝 buy_date 起算，到点触发时间止损全平。"""
+    port = _make_portfolio()
+    ctx = port.strategies[0]
+    ctx.strategy_risk = StrategyRiskManager(
+        stop_loss_ratio=Decimal("0.9"), take_profit_ratio=Decimal("0.9"),
+        trailing_stop_ratio=Decimal("0"),
+        exit_mode="hybrid", time_stop_bars=1,
+    )
+    ib.apply_seam_anchor(port, Decimal("100000"), [{
+        "strategy_id": 1, "stock_code": "000001.SZ", "quantity": 1000,
+        "avg_cost": "10", "buy_date": "2026-01-05",
+        "first_buy_date": "2026-01-05", "highest_price": "10",
+    }])
+    klines = _klines([date(2026, 1, 6), date(2026, 1, 7), date(2026, 1, 8)])
+
+    result = BacktestEngine().run(port, klines=klines, signal_cache={})
+
+    triggers = [d for d in result["decisions"]
+                if d.get("gate") == "time_stop" and d.get("action") == "trigger"]
+    assert len(triggers) == 1
+    assert triggers[0]["bar_time"].date() == date(2026, 1, 6)
+    sells = [t for t in result["trades"] if t.trade_type == TradeType.SELL]
+    assert len(sells) == 1
+    assert sells[0].signal_name == "time_stop"
+    assert sells[0].trade_time.date() == date(2026, 1, 7)
+    assert ctx.positions["000001.SZ"].quantity == 0
 
 
 def _add_snapshot(db, sess, code, highest, captured_at, cost="10"):

@@ -226,7 +226,22 @@ def test_full_close_and_counter_zero_reset_first_buy_date():
     assert pos2.first_buy_date is None
 
 
+def test_partial_sell_keeps_first_buy_date_and_rebuy_does_not_rewrite():
+    """部分平仓不清首次建仓日；随后加仓/再买入也不改写（仍按最初建仓日计时）。"""
+    from datetime import date as _date
+    pos = Position("000001.SZ")
+    pos.apply_trade(_trade(TradeType.BUY, "10", 1000, datetime(2026, 7, 29, 9, 30)))
+    pos.apply_trade(_trade(TradeType.SELL, "10.5", 400, datetime(2026, 7, 30, 9, 30)))
+    assert pos.quantity == 600
+    assert pos.first_buy_date == _date(2026, 7, 29)
+    # 加仓（及此后任意买入）都不改写首次建仓日
+    pos.apply_trade(_trade(TradeType.BUY, "11", 200, datetime(2026, 7, 31, 9, 30)))
+    assert pos.quantity == 800
+    assert pos.first_buy_date == _date(2026, 7, 29)
+
+
 # ---------------- apply_reverse（切片5 G6 拒单/撤单反向修正）----------------
+
 def test_apply_reverse_buy_reduces_quantity():
     """买入被撤：减持仓（原 apply_trade 加了 quantity）。"""
     pos = Position("000001.SZ")

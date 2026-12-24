@@ -1042,6 +1042,13 @@ def capture_seam(db: Session, session_id: int, engine, today: Optional[date] = N
                         getattr(pos, "platform_quantity", 0) or 0),
                     "avg_cost": str(pos.avg_cost),
                     "buy_date": _dt(pos.buy_time.date() if pos.buy_time else None),
+                    # 首次建仓日（时间止损口径，2026-12-24）：运行中 buy_time 已被
+                    # 账户快照镜像改成「昨日/今日」（T+1 用），不能当建仓日；
+                    # 优先只写一次的 first_buy_date，缺失再回退 buy_date。
+                    # 旧接缝无本键时由 apply_seam_anchor 回退 buy_date（向后兼容）。
+                    "first_buy_date": _dt(
+                        pos.first_buy_date
+                        or (pos.buy_time.date() if pos.buy_time else None)),
                     "highest_price": str(seed_hp),
                 })
         link.seam_date = today
@@ -1208,6 +1215,10 @@ def apply_seam_anchor(portfolio: Portfolio, seam_cash, seam_positions: List[dict
         buy_date = _pdate(item.get("buy_date"))
         pos.buy_time = (datetime.combine(buy_date, time(0, 0))
                         if buy_date else None)
+        # 时间止损口径（2026-12-24）：只写 buy_time 会让续跑/接缝段的继承仓
+        # 永远「无首次建仓日」→ 时间止损永不触发（实盘恢复路径已回填）。
+        # 新接缝优先 first_buy_date；旧接缝缺该键时回退 buy_date。
+        pos.first_buy_date = _pdate(item.get("first_buy_date")) or buy_date
         if buy_date:
             pos._lots = {buy_date: qty}
         ctx.positions[code] = pos
