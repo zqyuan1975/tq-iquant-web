@@ -4185,6 +4185,22 @@ describe('Backtest.vue — 多组合回测', () => {
 
 // === 回测退出模式（exit_mode） ===
 describe('回测退出模式 exit_mode', () => {
+  it('下拉选项来自同一份常量（四种取值齐全、文案固定）', async () => {
+    const w = mount(Backtest)
+    await flushPromises()
+    await w.find('button.btn-primary').trigger('click')
+    await w.find('[data-field="advanced-toggle"]').trigger('click')
+    const opts = w.findAll('select[data-field="exit_mode"] option')
+    expect(opts.map((o) => (o.element as HTMLOptionElement).value))
+      .toEqual(['live', 'signal', 'trailing', 'hybrid'])
+    expect(opts.map((o) => o.text())).toEqual([
+      'live 完整风控（与实盘一致，默认）',
+      'signal 关风控固定持有',
+      'trailing 仅移动止损',
+      'hybrid 完整风控 + 时间止损',
+    ])
+  })
+
   it('高级选项退出模式默认 live → 提交参数 exit_mode=live，不带 time_stop_bars', async () => {
     ;(runBacktest as any).mockResolvedValue({ record_id: 201 })
     vi.stubGlobal('alert', () => {})

@@ -20,6 +20,15 @@ def _midnight(d: date) -> datetime:
 #   hybrid   = 三段全开 + 最长持有 time_stop_bars 个交易日（指增卫星调优）
 # M3「仅 5% 止损 + 45% 止盈」已离线证伪，不作为模式实现。
 EXIT_MODES = ("live", "signal", "trailing", "hybrid")
+#: 依赖「最长持有交易日」（time_stop_bars）的模式：缺天数会静默退化
+#: （signal → 关风控且无强制平仓，hybrid → 等同 live），因此回测校验、实盘会话
+#: 校验、指增卫星配置、报告文案都只认这一处，不再各自写 ("signal", "hybrid")。
+TIME_STOP_EXIT_MODES = ("signal", "hybrid")
+
+
+def is_time_stop_mode(mode: Optional[str]) -> bool:
+    """``exit_mode`` 是否依赖 time_stop_bars（signal / hybrid）。"""
+    return mode in TIME_STOP_EXIT_MODES
 
 
 class StrategyRiskManager:
@@ -54,7 +63,7 @@ class StrategyRiskManager:
         return self.exit_mode in ("live", "trailing", "hybrid")
 
     def allows_time_stop(self) -> bool:
-        return self.exit_mode in ("signal", "hybrid") and self.time_stop_bars is not None
+        return is_time_stop_mode(self.exit_mode) and self.time_stop_bars is not None
 
     def check_time_stop(self, position: Position, current_date: date) -> bool:
         """最长持有时间止损：按交易日数（非自然日）判，仅 hybrid/signal 生效。

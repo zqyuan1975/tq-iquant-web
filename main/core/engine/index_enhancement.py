@@ -17,7 +17,7 @@ import math
 from datetime import date
 from typing import Optional
 
-from core.engine.risk_manager import EXIT_MODES
+from core.engine.risk_manager import EXIT_MODES, is_time_stop_mode
 
 REBALANCE_MODES = ("threshold", "daily", "weekly", "buy_hold")
 LOT_SIZE = 100
@@ -122,7 +122,7 @@ def normalize_config(data: dict) -> tuple[dict, Optional[tuple[int, str]]]:
         patch["enabled"] = bool(data.get("enabled"))
     # 卫星退出模式与最长持有天数必须成对（2026-12-22，与实盘/回测同口径）：
     # signal/hybrid 缺天数会静默退化成纯公式退出，直接 400 拒绝。
-    if patch["satellite_exit_mode"] in ("signal", "hybrid") and not (
+    if is_time_stop_mode(patch["satellite_exit_mode"]) and not (
             patch.get("satellite_time_stop_bars")
             and patch["satellite_time_stop_bars"] > 0):
         return None, (

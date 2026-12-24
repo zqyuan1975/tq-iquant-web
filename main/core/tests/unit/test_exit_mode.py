@@ -9,12 +9,15 @@ trailing（仅移动止损）/ hybrid（全风控 + 最长持有时间止损）�
 """
 from datetime import date, datetime
 from decimal import Decimal
+from pathlib import Path
 
 import pytest
 
 from core.engine.risk_manager import (
     EXIT_MODES,
+    TIME_STOP_EXIT_MODES,
     StrategyRiskManager,
+    is_time_stop_mode,
 )
 from core.engine.position import Position
 from tq_iquant_shared.constants import SignalType
@@ -40,6 +43,38 @@ def _pos(cost="10", qty=1000, buy_day=date(2026, 1, 5)):
 def test_exit_modes_contains_exactly_four_valid_modes():
     assert set(EXIT_MODES) == {"live", "signal", "trailing", "hybrid"}
     assert "hard" not in EXIT_MODES  # M3 hard 已证伪，不得实现
+
+
+def test_time_stop_mode_predicate_equals_legacy_literals():
+    """``is_time_stop_mode`` 与旧字面量 ("signal","hybrid") 逐值等价（收口不改行为）。"""
+    assert TIME_STOP_EXIT_MODES == ("signal", "hybrid")
+    for mode in tuple(EXIT_MODES) + ("", None, "bogus", "hybrid ", "Signal", "SIGNAL"):
+        assert is_time_stop_mode(mode) == (mode in ("signal", "hybrid")), mode
+
+
+def test_allows_time_stop_matrix_matches_legacy_predicate():
+    """每个模式的 allows_time_stop 与「旧字面量 + 天数非空」逐格等价。"""
+    for mode in tuple(EXIT_MODES) + ("bogus",):
+        for bars in (None, 0, -3, 1, 20):
+            rm = _rm(mode=mode, time_stop_bars=bars)
+            assert rm.allows_time_stop() == (
+                rm.exit_mode in ("signal", "hybrid")
+                and rm.time_stop_bars is not None), (mode, bars)
+
+
+def test_exit_mode_sets_declared_only_in_risk_manager():
+    """退出模式集合不得在别处再写一份字面量（第二份就是漂移来源）。"""
+    core = Path(__file__).resolve().parents[2]
+    offenders = []
+    for sub in ("engine", "services", "api"):
+        for path in sorted((core / sub).rglob("*.py")):
+            if path.name == "risk_manager.py":
+                continue
+            text = path.read_text(encoding="utf-8")
+            if '("signal", "hybrid")' in text or (
+                    '"live", "signal", "trailing", "hybrid"' in text):
+                offenders.append(str(path.relative_to(core)))
+    assert offenders == []
 
 
 def test_default_is_live_and_no_time_stop():

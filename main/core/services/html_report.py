@@ -17,6 +17,8 @@ from functools import lru_cache
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
+from core.engine.risk_manager import is_time_stop_mode
+
 _ECHARTS_PATH = (
     Path(__file__).resolve().parents[3]
     / "web" / "node_modules" / "echarts" / "dist" / "echarts.min.js"
@@ -2918,7 +2920,7 @@ def _params_snapshot_section(detail: dict) -> str:
             "hybrid": "三段风控 + 时间止损（%s 个交易日）",
         }
         text = desc.get(mode, "未知模式")
-        if mode in ("signal", "hybrid") and bars:
+        if is_time_stop_mode(mode) and bars:
             text = text % esc(bars)
         return _txt(mode) + "：" + text
 

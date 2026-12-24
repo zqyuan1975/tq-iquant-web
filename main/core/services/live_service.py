@@ -61,7 +61,7 @@ from core.models import (
     BacktestTrade, BacktestRunGroup, CapitalPairingPlan, CapitalPairing,
 )
 from core.engine.portfolio_builder import assemble_portfolio
-from core.engine.risk_manager import EXIT_MODES
+from core.engine.risk_manager import EXIT_MODES, is_time_stop_mode
 try:
     from core.engine.http_bridge_dispatcher import HttpBridgeDispatcher
 except Exception:
@@ -3114,7 +3114,7 @@ def list_sessions(db: Session, engines: Optional[Dict[int, LiveEngine]] = None) 
             # 配置不完整（存量 signal/hybrid 缺天数）：前端据此打标 + 编辑时强制补齐，
             # **不自动回填**（缺值语义只能由人工确认后写入）。
             "exit_mode_incomplete": bool(
-                mode in ("signal", "hybrid") and bars is None),
+                is_time_stop_mode(mode) and bars is None),
         }
     # H2：各会话待补发拆单剩余笔数（仅 pending；列表/编辑弹窗提示用）
     split_counts: Dict[int, int] = dict(
@@ -3604,7 +3604,7 @@ def normalize_session_exit_mode(data: dict, current_mode=None,
             patch["time_stop_bars"] = bars if bars > 0 else None
     eff_mode = patch.get("exit_mode", current_mode)
     eff_bars = patch.get("time_stop_bars", current_bars)
-    if eff_mode in ("signal", "hybrid") and not (
+    if is_time_stop_mode(eff_mode) and not (
             eff_bars is not None and int(eff_bars) > 0):
         return None, (
             400,
@@ -3660,7 +3660,7 @@ def validate_session_exit_mode(session) -> Optional[str]:
     （2026-12-22 前允许保存空天数）因此无法启动，错误里写明补法。
     """
     mode, bars, _source = resolve_session_exit_mode(session)
-    if mode in ("signal", "hybrid") and bars is None:
+    if is_time_stop_mode(mode) and bars is None:
         return (
             "会话退出模式=%s 但未设置 time_stop_bars（最长持有交易日），启动已拒绝："
             "该模式下%s。请在会话设置里补 time_stop_bars（正整数）后重新启动"
@@ -3692,7 +3692,7 @@ def apply_session_exit_mode(port, session) -> tuple:
     调用方失败，也不静默按「无时间止损」装配。
     """
     mode, bars, source = resolve_session_exit_mode(session)
-    if mode in ("signal", "hybrid") and bars is None:
+    if is_time_stop_mode(mode) and bars is None:
         # 硬校验（第 4 层，2026-12-24）：启动路径已在 validate_session_exit_mode
         # 处拒绝（400），这里再兜一次「绕过 API 直接改库」的脏配置——绝不静默
         # 装成「关风控 + 无时间止损」（signal）或「退化成 live」（hybrid）。
@@ -6523,7 +6523,7 @@ def compute_params_drift(db: Session, session) -> Optional[dict]:
             # 可比意义：模式不同时天数天然不等（如快照 live=None vs 会话 hybrid=20，
             # 或子记录恒 live 的旧快照），再比一次会重复报漂移、把真实原因（模式
             # 不一致）掩盖成两条。跨模式只报 exit_mode，同模式才比天数。
-            if snap_mode in ("signal", "hybrid") and sess_mode in ("signal", "hybrid"):
+            if is_time_stop_mode(snap_mode) and is_time_stop_mode(sess_mode):
                 snap_bars_raw = snapshot.get("time_stop_bars")
                 try:
                     snap_bars = (int(snap_bars_raw)

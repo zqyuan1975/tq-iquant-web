@@ -191,6 +191,14 @@ const EXIT_MODE_TIP: Record<string, string> = {
   trailing: '只保留移动止损一段个股退出风控，不含止损/止盈/时间止损。',
   hybrid: '止损/止盈/移动止损三段风控 + 固定持有交易日数（时间止损）同时生效。',
 }
+// 退出模式下拉的唯一选项源（发起弹窗 + 多组合弹窗共用）：两处各写一份
+// <option> 时取值/文案迟早漂移，而取值漂移会静默落进 params_snapshot。
+const EXIT_MODE_OPTIONS = [
+  { value: 'live', label: 'live 完整风控（与实盘一致，默认）' },
+  { value: 'signal', label: 'signal 关风控固定持有' },
+  { value: 'trailing', label: 'trailing 仅移动止损' },
+  { value: 'hybrid', label: 'hybrid 完整风控 + 时间止损' },
+]
 const exitMode = computed(() => detail.value?.exit_mode || 'live')
 const exitModeLabel = computed(() => {
   const bars = detail.value?.time_stop_bars
@@ -4374,10 +4382,7 @@ watch(theme, () => {
         </label>
         <label style="font-size:12px">回测退出模式
           <select v-model="multiBtParams.exit_mode" class="field-select" data-field="multi_exit_mode">
-            <option value="live">live 完整风控（与实盘一致，默认）</option>
-            <option value="signal">signal 关风控固定持有</option>
-            <option value="trailing">trailing 仅移动止损</option>
-            <option value="hybrid">hybrid 完整风控 + 时间止损</option>
+            <option v-for="opt in EXIT_MODE_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
           </select>
         </label>
         <label v-if="multiBtParams.exit_mode === 'signal' || multiBtParams.exit_mode === 'hybrid'"
@@ -5039,10 +5044,7 @@ watch(theme, () => {
               <div class="field-row">
                 <span class="field-label">回测退出模式</span>
                 <select v-model="form.exit_mode" data-field="exit_mode">
-                  <option value="live">live 完整风控（与实盘一致，默认）</option>
-                  <option value="signal">signal 关风控固定持有</option>
-                  <option value="trailing">trailing 仅移动止损</option>
-                  <option value="hybrid">hybrid 完整风控 + 时间止损</option>
+                  <option v-for="opt in EXIT_MODE_OPTIONS" :key="opt.value" :value="opt.value">{{ opt.label }}</option>
                 </select>
                 <span class="field-suffix">仅本次回测；实盘恒 live</span>
               </div>

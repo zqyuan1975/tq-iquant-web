@@ -39,6 +39,9 @@ from core.models import (
 )
 from core.services.portfolio_pool_service import portfolio_pool_ids
 from core.engine.backtest_engine import BacktestEngine, build_execution_audit
+# 退出模式合法集合/时间止损判定唯一来源（core.engine.risk_manager），
+# 本模块不再自写 ("live","signal","trailing","hybrid") / ("signal","hybrid")。
+from core.engine.risk_manager import EXIT_MODES, is_time_stop_mode
 from core.engine.corporate_actions import (
     CORPORATE_ACTION_VERSION, build_timeline_from_rows,
 )
@@ -1480,11 +1483,10 @@ def validate_exit_mode_fields(exit_mode, time_stop_bars) -> Optional[str]:
     返回可读错误或 None；非法值一律拒绝（不静默回落 live），signal/hybrid
     必须配正的最长持有交易日，否则会静默退化成纯公式退出/等同 live。
     """
-    from core.engine.risk_manager import EXIT_MODES
     mode = exit_mode or "live"
     if mode not in EXIT_MODES:
         return f"exit_mode 仅支持 {'/'.join(EXIT_MODES)}，收到 {exit_mode!r}"
-    if mode in ("signal", "hybrid") and not (
+    if is_time_stop_mode(mode) and not (
             time_stop_bars is not None and int(time_stop_bars) > 0):
         return (f"exit_mode={mode} 必须同时提供正的 time_stop_bars"
                 f"（最长持有交易日），收到 {time_stop_bars!r}")
@@ -1632,7 +1634,7 @@ def build_params_snapshot(ps, dividend_mode: str = "exact",
     payload["daily_loss_basis"] = daily_loss_basis
     # 回测退出模式（run 级）：老记录缺 exit_mode 键 = live（与实盘逐字一致），
     # 新记录显式写 mode + time_stop_bars，跨模式比较先看此项。
-    payload["exit_mode"] = exit_mode if exit_mode in ("live", "signal", "trailing", "hybrid") else "live"
+    payload["exit_mode"] = exit_mode if exit_mode in EXIT_MODES else "live"
     payload["time_stop_bars"] = (
         int(time_stop_bars) if time_stop_bars is not None and int(time_stop_bars) > 0 else None
     )
