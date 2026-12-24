@@ -119,6 +119,11 @@ function hasPoolUniverse(stats?: SelectionStats | null): boolean {
     && stats.universe_total !== undefined && stats.universe_total !== stats.universe
 }
 
+/** 因子回验口径的键名（后端 method 四键），只做展示翻译。 */
+const METHOD_LABEL: Record<string, string> = {
+  price: '价格', pit: 'PIT 过滤', survivorship: '幸存者偏差', adjustment: '除权复权',
+}
+
 const QUALITY_LABEL: Record<string, string> = {
   field_set_version: '字段集版本',
   field_fingerprint: '字段指纹',
@@ -2262,9 +2267,14 @@ async function delMember(mid: number) {
               <li v-for="(reason, k) in factorValidation.unvalidated" :key="k">{{ k }}：{{ reason }}</li>
             </ul>
           </div>
+          <div v-if="factorValidation.method" data-test="factor-validation-method">
+            <h4 style="margin-bottom:4px">回验口径（后端 method 原文）</h4>
+            <ul class="hint" style="margin:0;padding-left:18px">
+              <li v-for="(v, k) in factorValidation.method" :key="k">{{ METHOD_LABEL[k] || k }}：{{ v }}</li>
+            </ul>
+          </div>
           <p class="hint">
-            口径：用宽库不复权日线与财报 announce_time 做严格 PIT 回算，只评估「因子分位 → 前向收益」的秩相关；
-            IC 弱或期数不足时不据此调默认权重，仅作证据披露。估值类因子无历史快照，暂不回验。
+            只评估「因子分位 → 前向收益」的秩相关；IC 弱或期数不足时不据此调默认权重，仅作证据披露。
           </p>
         </template>
       </div>
