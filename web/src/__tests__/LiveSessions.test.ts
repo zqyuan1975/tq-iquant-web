@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+﻿import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
 
 // 会话 CRUD/启停 + 工作台历史查询 + 组合选单全走 ../api 客户端（import 的即 mock 的 vi.fn）
@@ -4036,6 +4036,46 @@ describe('LiveSessions — 指增卫星口径提示（只提示，不硬拒绝�
       exit_mode: 'trailing', time_stop_bars: null,
     }))
     confirmSpy.mockRestore()
+    w.unmount()
+  })
+})
+
+describe('LiveSessions — 存量非法 exit_mode 归一（P2-10）', () => {
+  it('回显归一为空并提示原值非法已回落 live，保存不发非法值', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([{
+      ...stoppedSession, exit_mode: 'weird_legacy', time_stop_bars: null,
+    }])
+    ;(getPortfolios as any).mockResolvedValue([])
+    const w = mount(LiveSessions)
+    await flushPromises()
+    await w.find('[data-test="session-edit-open"]').trigger('click')
+    await flushPromises()
+
+    const notice = w.find('[data-test="edit-exit-mode-illegal"]')
+    expect(notice.exists()).toBe(true)
+    expect(notice.text()).toContain('weird_legacy')
+    expect(notice.text()).toContain('已回落 live')
+    expect((w.find('select[data-field="edit-exit-mode"]').element as HTMLSelectElement).value).toBe('')
+
+    await w.find('[data-test="session-edit-save"]').trigger('click')
+    await flushPromises()
+    expect(updateLiveSession).toHaveBeenCalledWith(stoppedSession.id, expect.objectContaining({
+      exit_mode: null,
+    }))
+    w.unmount()
+  })
+
+  it('合法 exit_mode 不显示提示', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([{
+      ...stoppedSession, exit_mode: 'trailing', time_stop_bars: null,
+    }])
+    ;(getPortfolios as any).mockResolvedValue([])
+    const w = mount(LiveSessions)
+    await flushPromises()
+    await w.find('[data-test="session-edit-open"]').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-test="edit-exit-mode-illegal"]').exists()).toBe(false)
+    expect((w.find('select[data-field="edit-exit-mode"]').element as HTMLSelectElement).value).toBe('trailing')
     w.unmount()
   })
 })

@@ -2710,6 +2710,9 @@ const editModal = ref<LiveSessionItem | null>(null)
 const editSaving = ref(false)
 const editError = ref('')
 const editResult = ref<{ effective_at: string; message: string } | null>(null)
+/** 存量非法 exit_mode 原值（2026-12-24）：不在四态内时归一为空（=live）并提示，
+ *  避免「回显了一个后端不认的值 → 直接保存吃 400」。null=无异常。 */
+const editExitModeIllegalRaw = ref<string | null>(null)
 const editForm = ref({
   name: '',
   engine: 'tdx' as LiveEngineKey,
@@ -2764,6 +2767,11 @@ function openEdit(s: LiveSessionItem) {
   editModal.value = s
   editError.value = ''
   editResult.value = null
+  // 存量非法 exit_mode：归一为空（后端按 NULL=live 解释），并给一条明确提示；
+  // 否则下拉回显空、但用户不知道「原值被丢了」，直接保存会被后端 400 或静默改写。
+  const rawExitMode = (s.exit_mode ?? '') as string
+  const legalExitMode = ['', 'live', 'signal', 'trailing', 'hybrid'].includes(rawExitMode)
+  editExitModeIllegalRaw.value = legalExitMode ? null : rawExitMode
   editForm.value = {
     name: s.name,
     engine: (s.engine || defaultEngineKey()) as LiveEngineKey,
@@ -2780,7 +2788,7 @@ function openEdit(s: LiveSessionItem) {
     pre_open_auction_price_bias_pct: s.pre_open_auction_price_bias_pct ?? null,
     portfolio_ids: [...(s.portfolio_ids || [])],
     pairing_plan_id: s.pairing_plan_id ?? null,
-    exit_mode: (s.exit_mode || '') as '' | LiveExitMode,
+    exit_mode: (legalExitMode ? rawExitMode : '') as '' | LiveExitMode,
     time_stop_bars: s.time_stop_bars ?? '',
     advance_close_enabled: !!s.advance_close_enabled,
     advance_close_time: s.advance_close_time || '14:51',
@@ -5582,6 +5590,10 @@ onUnmounted(() => {
           </div>
         </div>
         <label>个股退出模式<span class="label-note">（运行中下次启动生效）</span></label>
+        <p v-if="editExitModeIllegalRaw !== null" class="form-hint"
+           style="color:var(--warn);margin:2px 0 6px" data-test="edit-exit-mode-illegal">
+          原值非法（"{{ editExitModeIllegalRaw }}"），已回落 live —— 直接保存即按 live 写入
+          （留空＝不显式设置，等价 live）。</p>
         <select v-model="editForm.exit_mode" data-field="edit-exit-mode">
           <option v-for="o in EXIT_MODE_OPTIONS" :key="o.value" :value="o.value">{{ o.label }}</option>
         </select>
