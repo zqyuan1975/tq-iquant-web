@@ -1560,3 +1560,48 @@ def test_pool_timeline_fingerprint_uses_db_aware_builder(db_session):
     on = ib.params_fingerprint(ps, dm, db_session, baseline=baseline)
     assert on["parts"]["pool_timeline"] != off["parts"]["pool_timeline"]
 
+
+
+# ---------------------------------------------------------------------------
+# XB-3：增量回测取数前置判据（无接缝 / 会话未运行 → 不取数）
+# ---------------------------------------------------------------------------
+def test_run_incremental_skips_without_seam_no_fetch(db_session, monkeypatch):
+    """从未建立接缝日 → 直接跳过，零 build_klines 调用（code=no_seam）。"""
+    sess, ps, link = _seed_live_link(db_session)  # seam_date 为 None
+    calls = []
+
+    def _fake_build_klines(*a, **k):
+        calls.append(a)
+        return {}
+
+    monkeypatch.setattr(ib, "build_klines", _fake_build_klines)
+
+    result = ib.run_incremental(db_session, sess.id, ps.id, today=date(2026, 1, 5))
+
+    assert result["status"] == "skipped"
+    assert result["code"] == "no_seam"
+    assert calls == [], "无接缝时不得取数"
+
+
+def test_run_incremental_skips_when_session_not_running_no_fetch(
+        db_session, monkeypatch):
+    """会话未运行（stopped）→ 直接跳过，零 build_klines 调用。"""
+    sess, ps, link = _seed_live_link(db_session)
+    link.seam_date = date(2026, 1, 5)
+    link.seam_cash = Decimal("100000")
+    link.seam_positions_json = "[]"
+    sess.status = "stopped"
+    db_session.commit()
+    calls = []
+
+    def _fake_build_klines(*a, **k):
+        calls.append(a)
+        return {}
+
+    monkeypatch.setattr(ib, "build_klines", _fake_build_klines)
+
+    result = ib.run_incremental(db_session, sess.id, ps.id, today=date(2026, 1, 5))
+
+    assert result["status"] == "skipped"
+    assert result["code"] == "session_not_running"
+    assert calls == [], "会话未运行时不得取数"

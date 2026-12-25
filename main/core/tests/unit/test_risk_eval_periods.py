@@ -187,3 +187,49 @@ def test_strategy_periods_includes_risk_eval_periods(monkeypatch):
         SimpleNamespace(period="1d", risk_eval_periods=None),
     ])
     assert svc._strategy_periods(object(), object()) == ["1d", "5m", "1m"]
+
+
+# --------------------------------------------------------------------------
+# 5. 实盘 external-only 周期（XB-3）：只被外部文件驱动策略使用的周期
+# --------------------------------------------------------------------------
+
+def test_external_only_periods_live_scope():
+    from types import SimpleNamespace
+
+    from core.services.live_service import _external_only_periods
+
+    ext = SimpleNamespace(id=1, formula_id=10, period="1m",
+                          risk_eval_periods=None)
+    inner = SimpleNamespace(id=2, formula_id=11, period="1d",
+                            risk_eval_periods="5m")
+    fm = {10: SimpleNamespace(engine="external"),
+          11: SimpleNamespace(engine="tq")}
+    # 外部策略 1m 无内部策略使用 → external-only
+    assert _external_only_periods([ext, inner], fm) == {"1m"}
+    # 内部策略也用 1m（周期或风控评估周期）→ 不再 external-only
+    inner_1m = SimpleNamespace(id=3, formula_id=11, period="1m",
+                               risk_eval_periods=None)
+    assert _external_only_periods([ext, inner_1m], fm) == set()
+    inner_risk = SimpleNamespace(id=4, formula_id=11, period="1d",
+                                 risk_eval_periods="1m")
+    assert _external_only_periods([ext, inner_risk], fm) == set()
+
+def test_portfolio_external_only_helper():
+    """组合全部策略外部文件驱动 → True（分钟下载只取持仓）；混合/无公式 → False。"""
+    from unittest.mock import MagicMock
+
+    from core.services.live_service import _portfolio_external_only
+
+    def _db(engine_values):
+        db = MagicMock()
+        strat_q = MagicMock()
+        strat_q.filter.return_value.all.return_value = [
+            SimpleNamespace(formula_id=10), SimpleNamespace(formula_id=11)]
+        formula_q = MagicMock()
+        formula_q.filter.return_value.all.return_value = [
+            SimpleNamespace(engine=e) for e in engine_values]
+        db.query.side_effect = [strat_q, formula_q]
+        return db
+
+    assert _portfolio_external_only(_db(["external", "external"]), 1) is True
+    assert _portfolio_external_only(_db(["external", "tq"]), 1) is False

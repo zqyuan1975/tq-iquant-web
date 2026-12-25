@@ -418,6 +418,41 @@ def test_run_backtest_empty_klines_marks_failed_not_completed(db_session, monkey
     assert "未取到任何行情数据" in rec.error_message
 
 
+def test_run_backtest_incomplete_data_marks_failed(db_session, monkeypatch):
+    """数据完整性闸：落盘/请求 < 90% → failed（不得以 completed 落库产半截结论）。
+
+    2026-12-25 回测#2 实证：请求 1929 只、落盘仅 9 只（分片被按时间轴合并），
+    旧实现仍 completed 落库，收益曲线被当成可用对比结论。这里按同一场景复现。
+    """
+    ps, _ = _seed(db_session)
+    pool_id = ps.stock_pool_id
+    codes = ["688%03d.SH" % i for i in range(1929)]
+    for code in codes[1:]:        # 首只已由 _seed 建好
+        db_session.add(StockPoolStock(
+            pool_id=pool_id, stock_code=code, stock_name=code))
+    db_session.commit()
+
+    def _fake_klines(ps, start, end, db=None, dividend_mode="front", **kw):
+        # 只剩排序末尾 9 只（事故的实际落盘形态）
+        return {code: {"1d": pl.DataFrame()} for code in codes[-9:]}
+
+    monkeypatch.setattr(svc, "build_klines", _fake_klines)
+    monkeypatch.setattr(svc, "build_signal_cache", lambda ps, klines, db=None, start=None, diagnostics=None, dividend_mode="front", **kw: {})
+    monkeypatch.setattr(svc, "build_benchmark_data", lambda ps, start, end, db=None, dividend_mode="front", **kw: {})
+    monkeypatch.setattr(svc, "safe_compute_crisis_alpha", lambda *a, **kw: None)
+
+    result = svc.run_backtest(db_session, ps, _req(name="incomplete"))
+
+    assert result["trades_count"] == 0
+    assert result["snapshots_count"] == 0
+    assert result["evaluations"] == {}
+    rec = db_session.get(BacktestRecord, result["record_id"])
+    assert rec.status == "failed"
+    msg = rec.error_message or ""
+    assert "行情数据不完整（请求 1929 只，落盘 9 只），请勿用于对比" in msg
+    assert "000001.SZ" in msg          # 缺失样例（排序首只缺失）
+
+
 def test_run_backtest_exception_marks_failed_and_reraises(db_session, monkeypatch):
     """异常路径：build_klines 抛错 → record 标 failed 落库 + 异常 re-raise
     （路由层全局处理器兜底，与原 _run_backtest_locked 行为一致）。"""
@@ -3785,12 +3820,30 @@ def test_run_backtest_triggered_signal_has_no_warning(db_session, monkeypatch):
 
 def test_run_backtest_missing_pool_stock_persists_data_warning(db_session, monkeypatch):
     """个别股票行情取不到（逐股兜底已跳过）→ 回测仍 completed，
-    但 warnings_json 落库记录被跳过的股票，详情接口可读。"""
+    但 warnings_json 落库记录被跳过的股票，详情接口可读。
+
+    2026-12-25 起有数据完整性闸（落盘/请求 < 90% 直接 failed，见
+    ``MIN_DATA_COMPLETENESS_RATIO``）：池子放大到 21 只、只缺 1 只（95.2%），
+    验证「个别缺失仍非致命、告警留痕」这条既有契约没被闸误伤。
+    """
     ps, strat = _seed_strat(db_session, trigger=2, sig_name="open_sig")
+    healthy = ["6009%02d.SH" % i for i in range(19)]
+    for code in healthy:
+        db_session.add(StockPoolStock(
+            pool_id=ps.stock_pool_id, stock_code=code, stock_name=code))
     db_session.add(StockPoolStock(
         pool_id=ps.stock_pool_id, stock_code="920000.BJ", stock_name="坏数据"))
     db_session.commit()
     _patch_common_backtest_deps(monkeypatch)  # build_klines 只返回 000001.SZ
+    _base = _mock_klines()
+
+    def _fake_klines(ps, s, e, db=None, dividend_mode="front", **kw):
+        out = dict(_base)
+        for code in healthy:      # 健康票有行情；920000.BJ 取不到（缺失告警）
+            out[code] = _base["000001.SZ"]
+        return out
+
+    monkeypatch.setattr(svc, "build_klines", _fake_klines)
 
     def _fake_cache(ps_, klines, db=None, start=None, diagnostics=None, dividend_mode="front", **kw):
         if diagnostics is not None:
@@ -5600,6 +5653,37 @@ def test_build_signal_cache_skips_external_formula_without_tq(db_session, monkey
     assert len(warnings) == 1
     assert "未参与回测" in warnings[0]
     assert "外部文件" in warnings[0]
+
+
+def test_build_signal_cache_external_minute_strategy_keeps_skip_note(
+        db_session, monkeypatch):
+    """XB-2：1m 不再取数后，external 策略仍出现在诊断与 warnings 里（不静默消失）。"""
+    ps, strat = _seed_strat(db_session, period="1m")
+    formula = db_session.get(Formula, strat.formula_id)
+    formula.engine = "external"
+    db_session.commit()
+
+    class _FakeTQ:
+        def __init__(self):
+            self.calls = 0
+
+        def compute(self, **kw):
+            self.calls += 1
+            return {"ErrorId": 0}
+
+    fake = _FakeTQ()
+    monkeypatch.setattr(svc, "TQFormula", lambda: fake)
+
+    diagnostics = {}
+    # 取数周期已排除 1m —— 这里只喂日线 klines，模拟改动后的真实取数结果
+    cache = svc.build_signal_cache(
+        ps, _mock_klines(), db_session, diagnostics=diagnostics)
+
+    assert fake.calls == 0
+    assert diagnostics["external_skipped"] == {strat.id: formula.name}
+    warnings = svc.build_signal_warnings(db_session, [strat], cache, diagnostics)
+    assert len(warnings) == 1
+    assert "未参与回测" in warnings[0]
 
 
 def test_build_signal_cache_default_engine_path_unchanged(db_session, monkeypatch):

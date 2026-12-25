@@ -147,6 +147,9 @@ class MarketDataService:
                 _cnt = self._formula_count_by_name.get(_name, self._formula_count)
                 if _cnt > self._period_count.get(_ctx.period, 0):
                     self._period_count[_ctx.period] = _cnt
+        # XB-3：只被外部文件驱动策略使用的周期（build_engine 计算），派发时只取
+        # 持仓个股；无持仓跳过取数的原因日志按周期去重（有持仓后自动清掉）。
+        self._no_scope_logged: set = set()
 
         # 预热缓存：(code, period) -> {"bars": [...], "last_stime": datetime, "count": int}
         # 启动 preheat() 填充（拉 code_period_count[(code,period)] 根历史）；
@@ -260,6 +263,34 @@ class MarketDataService:
         stimes = [t for t in stimes if t is not None]
         return max(stimes) if stimes else None
 
+    def _dispatch_codes(self, period: str) -> List[str]:
+        """本周期本次派发的股票范围（XB-3，2026-12-25）。
+
+        - 该周期有内部公式策略在用时：返回轮询全池（既有口径，结果逐字不变）。
+        - 只被**外部文件驱动**策略使用时：只返回**持仓个股**——外部信号不依赖该
+          周期行情（下单用预警文件价合成 bar），该周期仅用于持仓的止损/止盈评估。
+          无持仓则不取数，按周期留一条可读 INFO（出现持仓后自动恢复）。
+        """
+        polled = list(getattr(self._bar_poller, "stock_codes", []) or [])
+        external_only = getattr(self.ctx, "external_only_periods", None) or ()
+        if period not in external_only:
+            self._no_scope_logged.discard(period)
+            return polled
+        held: set = set()
+        for portfolio in self.ctx.portfolios:
+            for sctx in getattr(portfolio, "strategies", ()) or ():
+                held.update(list(getattr(sctx, "positions", {}) or {}))
+        codes = [c for c in polled if c in held]
+        if not codes:
+            if period not in self._no_scope_logged:
+                self._no_scope_logged.add(period)
+                logger.info(
+                    "周期 %s 只被外部文件驱动策略使用且当前无持仓，本次不取数"
+                    "（外部信号用文件价合成 bar；出现持仓后自动恢复）", period)
+            return []
+        self._no_scope_logged.discard(period)
+        return codes
+
     def dispatch_period_bar(self, period: str, boundary_time: datetime) -> str:
         """C6(A) 边界分发：period 边界到（1m stime 判定）→ 拉该周期 bar → 注入 → 驱动该周期策略。
 
@@ -299,6 +330,10 @@ class MarketDataService:
         """
         if period not in self._strategy_periods:
             return "no_strategy"
+        codes = self._dispatch_codes(period)
+        if not codes:
+            # 该周期只被外部文件驱动策略使用且当前无持仓 → 不发起取数（已留日志）。
+            return "no_strategy"
         gate_freshness = period in _FRESHNESS_GATED_PERIODS
         # 通达信本地分钟（末级源）健康态：取数链为「自有库 → 快照 → 本地」后，
         # 本地源只在快照缺票时被查询，**未查询前不得按墙钟空判停滞**（否则会
@@ -317,7 +352,7 @@ class MarketDataService:
         cp_counts: Dict[str, int] = {}
         # C4(#28)：预拉 count = 该周期策略最大 formula_count（够最长公式，注入不欠历史）
         count = self._period_count.get(period, self._formula_count)
-        for code in self._bar_poller.stock_codes:
+        for code in codes:
             # 按 (code, period) 取该股票该周期所需根数（比全局 _period_count 更细，按需）。
             # 走预热缓存 + 增量拼接（省去每边界全量重拉 count 根）。
             cp_count = self.ctx.code_period_count.get((code, period), count)
@@ -416,7 +451,9 @@ class MarketDataService:
             return "no_strategy"
         if period in ("1d", "1w", "1mon"):
             return "empty"
-        codes = list(getattr(self._bar_poller, "stock_codes", []) or [])
+        codes = self._dispatch_codes(period)
+        if not codes:
+            return "no_strategy"
         if not codes:
             return "empty"
         from .native_minute import fetch_native_bars

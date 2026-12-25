@@ -242,6 +242,55 @@ def _portfolio_eval_periods(db: Session, portfolio_strategy_id: int) -> set:
     return periods
 
 
+def _external_only_periods(strategies, formula_map) -> set:
+    """本会话「只被外部文件驱动策略使用」的周期集合（XB-3，2026-12-25）。
+
+    外部文件驱动（``formulas.engine='external'``）的策略不计算公式、信号由预警
+    文件注入，下单用文件价合成 bar，因此这些周期在实盘**只需为持仓个股取数**
+    （风控止损用），不必全池拉（1m 全池每分钟取数是 TQ 通道的主要浪费）。
+
+    只要有一个内部公式策略（含其 ``risk_eval_periods``）也用同一周期，该周期
+    就不算 external-only：真实计算策略的既有取数范围与结果逐字不变。
+    """
+    from core.engine.strategy_context import parse_risk_eval_periods
+
+    external: set = set()
+    internal: set = set()
+    for strat in strategies or []:
+        periods = {getattr(strat, "period", None)}
+        periods |= set(parse_risk_eval_periods(
+            getattr(strat, "risk_eval_periods", None)))
+        periods.discard(None)
+        if not periods:
+            continue
+        formula = formula_map.get(getattr(strat, "formula_id", None))
+        if formula is not None and is_external_formula(formula):
+            external |= periods
+        else:
+            internal |= periods
+    return external - internal
+
+
+def _portfolio_external_only(db: Session, portfolio_strategy_id: int) -> bool:
+    """该组合是否全部策略都由外部文件驱动（分钟下载只需持仓个股）。
+
+    无公式的策略不产生内部信号，不影响判定；一个组合一个公式都没有时返回
+    False（保持既有全池下载行为，不猜）。
+    """
+    rows = (
+        db.query(Strategy)
+        .filter(Strategy.portfolio_id == portfolio_strategy_id)
+        .all()
+    )
+    formula_ids = {s.formula_id for s in rows if s.formula_id is not None}
+    if not formula_ids:
+        return False
+    formulas = db.query(Formula).filter(Formula.id.in_(formula_ids)).all()
+    if not formulas:
+        return False
+    return all(is_external_formula(f) for f in formulas)
+
+
 def session_minute_codes_provider(session_id: int, engine):
     """每轮现取「组合股票池 ∪ 当前会话持仓」，供下载器刷新标的清单。
 
@@ -260,6 +309,9 @@ def session_minute_codes_provider(session_id: int, engine):
     **不**用引擎内存的 ``ctx.stock_pool`` 推代码集——PIT 下它会被放宽成历史
     全域，分层会直接失效。
     """
+    # 「全部外部文件驱动且无持仓 → 不下载分钟线」的日志去重状态（每天一条）。
+    _log_state: dict = {"empty_day": None}
+
     def _provider():
         codes: set = set()
         # (该组合的生效评估周期集合, 该组合的 6 位代码集合)
@@ -281,6 +333,20 @@ def session_minute_codes_provider(session_id: int, engine):
             for link in links:
                 pool_codes = set(resolve_stock_codes(
                     db, link.portfolio_strategy_id))
+                # XB-3（2026-12-25）：组合全部由外部文件驱动 → 只需要**持仓个股**
+                # 的分钟线（风控止损），池内其它票不下载；持仓在下面统一并入
+                # codes（持仓无条件保留）。内部公式策略存在时行为逐字不变。
+                try:
+                    _ext_only = _portfolio_external_only(
+                        db, link.portfolio_strategy_id)
+                except Exception:  # noqa: BLE001 — 判定失败按内部口径（不缩范围）
+                    _ext_only = False
+                    logger.warning(
+                        "分钟下载：外部文件驱动判定失败 (session %s portfolio %s)，"
+                        "本轮按全池口径", session_id,
+                        link.portfolio_strategy_id, exc_info=True)
+                if _ext_only:
+                    pool_codes = set()
                 codes.update(pool_codes)
                 try:
                     periods = _portfolio_eval_periods(
@@ -322,6 +388,15 @@ def session_minute_codes_provider(session_id: int, engine):
                     "分钟下载：读会话持仓失败 (session %s)", session_id,
                     exc_info=True)
         codes.update(positions)
+        if not codes:
+            # 全部外部文件驱动且无持仓：该周期不发起取数，留一条可读日志（每天一次），
+            # 有持仓/新增内部策略后自动恢复，不需要人工干预。
+            _day = now_shanghai().date()
+            if _log_state.get("empty_day") != _day:
+                _log_state["empty_day"] = _day
+                logger.info(
+                    "分钟下载：会话 %s 的策略全部由外部文件驱动且当前无持仓，"
+                    "本轮不下载分钟线（出现持仓后自动恢复）", session_id)
         if not periods_ok:
             return {"codes": sorted(codes), "tiers": None}
         try:
@@ -2520,6 +2595,9 @@ def build_engine(
         advance_close_time = getattr(session_row, "advance_close_time", None)
     portfolios = []
     stock_codes: set = set()
+    # XB-3：本会话全部策略（含组合归属无关），用于算「只被外部文件驱动策略使用」
+    # 的周期集合（实盘只为持仓个股取数）。
+    all_strategies: List = []
     # B5 市场状态闸：组合 → 基准指数代码（供 LiveEngine 逐日算 regime）
     benchmark_codes: Dict[int, str] = {}
     # 市场多空门控（2026-11-18）：组合 → **标量配置**（不持有 ORM 实例，避免
@@ -2558,6 +2636,7 @@ def build_engine(
         if ps is None:
             continue
         strategies = db.query(Strategy).filter_by(portfolio_id=ps.id).order_by(Strategy.id).all()
+        all_strategies.extend(strategies)
         port = assemble_portfolio(
             ps, strategies, db,
             sell_scope=sell_scope,
@@ -2722,6 +2801,18 @@ def build_engine(
             _f = formula_map.get(ctx.formula_id) if ctx.formula_id else None
             ctx.signal_source = signal_source_of(_f) if _f is not None else (
                 "internal_formula")
+
+    # XB-3（2026-12-25）：「只被外部文件驱动策略使用」的周期不参与全池预热/取数。
+    # 这类周期在回测零信号（回测周期已在 backtest_service._strategy_periods 排除），
+    # 实盘只为持仓个股取数（风控止损；外部信号下单用文件价合成 bar，不依赖行情）。
+    external_only_periods = _external_only_periods(all_strategies, formula_map)
+    if external_only_periods:
+        for _key in [k for k in code_period_formula_ids
+                     if k[1] in external_only_periods]:
+            code_period_formula_ids.pop(_key, None)
+        logger.info(
+            "会话 %s 外部文件驱动独占周期 %s：引擎只对持仓个股取数",
+            session_id, sorted(external_only_periods))
 
     # (code, period) -> 该股票该周期所有公式的 formula_count 最大值（跨组合跨策略）。
     # formula_id 为 None 的策略（无公式）兜底 DEFAULT_COUNT。预热/分发按此拉，按需不浪费。
@@ -3117,6 +3208,7 @@ def build_engine(
         formula_count=200,
         formula_count_by_name=formula_count_by_name,
         code_period_count=code_period_count,
+        external_only_periods=external_only_periods,
         trading_calendar=trading_calendar,
         regime_provider=_regime_provider,
         benchmark_codes=benchmark_codes,

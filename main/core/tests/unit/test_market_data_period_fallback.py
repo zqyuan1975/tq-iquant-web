@@ -206,3 +206,51 @@ def test_empty_status_means_no_data_and_is_distinct_from_no_strategy():
     )
     assert svc_m1.dispatch_period_bar("5m", TODAY) == "no_strategy"
 
+
+
+# ---------------------------------------------------------------------------
+# XB-3：只被外部文件驱动策略使用的周期，实盘只为持仓个股取数
+# ---------------------------------------------------------------------------
+def test_external_only_period_scope_is_held_codes_only():
+    """external-only 周期：范围 = 轮询列表中确有持仓的代码；内部周期仍全池。"""
+    held = "600000.SH"
+    strat = _Strategy(sid=1, period="1m")
+    strat.positions = {held: object()}
+    ctx = SimpleNamespace(
+        portfolios=[SimpleNamespace(strategies=[strat])],
+        dispatcher=_StaleDispatcher(), code_period_count={},
+        external_only_periods={"1m"})
+    svc = MarketDataService(
+        ctx, _Poller([STOCK, held], _StaleDispatcher()),
+        on_bar=lambda *a, **k: None, set_available_map=lambda m: None,
+        snapshot_synth=None)
+
+    assert svc._dispatch_codes("1m") == [held]
+    # 非 external-only 周期（全池口径）不受影响
+    assert svc._dispatch_codes("5m") == [STOCK, held]
+
+
+def test_external_only_period_without_positions_skips_fetch():
+    """external-only 周期且无持仓 → 不发起取数，留一条可读日志。"""
+    strat = _Strategy(sid=1, period="1m")
+    strat.positions = {}
+    calls = []
+
+    class _D:
+        def query_quote(self, *a, **k):
+            calls.append((a, k))
+            return []
+
+    ctx = SimpleNamespace(
+        portfolios=[SimpleNamespace(strategies=[strat])],
+        dispatcher=_D(), code_period_count={},
+        external_only_periods={"1m"})
+    svc = MarketDataService(
+        ctx, _Poller([STOCK], _D()),
+        on_bar=lambda *a, **k: None, set_available_map=lambda m: None,
+        snapshot_synth=None)
+
+    assert svc._dispatch_codes("1m") == []
+    assert svc.dispatch_period_bar("1m", TODAY) == "no_strategy"
+    assert calls == [], "无持仓时 external-only 周期不得取数"
+    assert "1m" in svc._no_scope_logged

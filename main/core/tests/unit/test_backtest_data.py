@@ -4,6 +4,7 @@
 不可单测；故将逻辑拆为纯转换函数（_convert_market_data / _convert_formula_output）
 + 编排函数（build_*，monkeypatch TQ 调用）。纯函数用合成输入直接单测。
 """
+import logging
 from datetime import datetime, date
 from decimal import Decimal
 
@@ -437,6 +438,118 @@ def test_build_klines_orchestration(db_session, monkeypatch):
     assert set(klines.keys()) == {"000001.SZ", "600519.SH"}
     assert "datetime" in klines["000001.SZ"]["1d"].columns
     assert klines["000001.SZ"]["1d"].height == 2
+
+
+def _daily_raw():
+    import pandas as pd
+    ts = [datetime(2026, 7, 29), datetime(2026, 7, 30)]
+    return {
+        "Open": pd.DataFrame({"000001.SZ": [10.0, 10.2]}, index=ts),
+        "High": pd.DataFrame({"000001.SZ": [10.3, 10.5]}, index=ts),
+        "Low": pd.DataFrame({"000001.SZ": [9.9, 9.8]}, index=ts),
+        "Close": pd.DataFrame({"000001.SZ": [10.2, 10.1]}, index=ts),
+        "Volume": pd.DataFrame({"000001.SZ": [1000, 1000]}, index=ts),
+        "Amount": pd.DataFrame({"000001.SZ": [10200.0, 10100.0]}, index=ts),
+    }
+
+
+def _add_strategy(db, ps, formula_id, period, role="slave"):
+    from core.models import Strategy
+    from decimal import Decimal
+    strat = Strategy(
+        portfolio_id=ps.id, name=f"ext-{period}", formula_id=formula_id,
+        period=period, role=role,
+        capital_ratio=Decimal("0.4"), max_positions=5,
+        stop_loss_ratio=Decimal("0.05"), take_profit_ratio=Decimal("0.2"),
+        trailing_stop_ratio=Decimal("0"),
+    )
+    db.add(strat)
+    db.commit()
+    return strat
+
+
+def _add_external_formula(db, name="EXT_BUY"):
+    from core.models import Formula
+    formula = Formula(name=name, content="", engine="external")
+    db.add(formula)
+    db.commit()
+    return formula
+
+
+def test_build_klines_excludes_external_strategy_minute_period(
+        db_session, monkeypatch):
+    """XB-2：external 1m 策略零信号 → 不驱动 1m 取数；日线预热窗口不变。"""
+    db = db_session
+    ps, strat, formula = _seed_db(db)
+    ext_formula = _add_external_formula(db)
+    _add_strategy(db, ps, ext_formula.id, "1m")
+
+    calls = []
+
+    def fake_get_history_raw(self, stocks, periods, start, end,
+                             dividend_type, count):
+        calls.append({"periods": list(periods), "start": start})
+        return {p: _daily_raw() for p in periods}
+
+    monkeypatch.setattr(bt_api.TQData, "get_history_raw", fake_get_history_raw)
+
+    klines = bt_api.build_klines(ps, date(2026, 7, 29), date(2026, 7, 31), db)
+
+    fetched = [p for c in calls for p in c["periods"]]
+    assert fetched == ["1d"], "external 1m 策略不得驱动 1m 取数"
+    assert all("1m" not in per for per in klines.values())
+    # 日线策略窗口不变（formula_count=200 → 前推 430 天）
+    assert calls[0]["start"] == "20250525"
+
+
+def test_build_klines_all_external_falls_back_to_daily(
+        db_session, monkeypatch, caplog):
+    """XB-2：全部策略都是 external → 取数周期兜底 1d（不崩溃）+ 一条 warning。"""
+    db = db_session
+    ps, strat, formula = _seed_db(db)
+    formula.engine = "external"
+    db.commit()
+
+    calls = []
+
+    def fake_get_history_raw(self, stocks, periods, start, end,
+                             dividend_type, count):
+        calls.append({"periods": list(periods)})
+        return {p: _daily_raw() for p in periods}
+
+    monkeypatch.setattr(bt_api.TQData, "get_history_raw", fake_get_history_raw)
+
+    with caplog.at_level(logging.WARNING):
+        klines = bt_api.build_klines(
+            ps, date(2026, 7, 29), date(2026, 7, 31), db)
+
+    assert calls[0]["periods"] == ["1d"]
+    assert klines, "兜底周期必须取到日线数据，不得空周期崩溃"
+    assert any("兜底为 1d" in r.getMessage() for r in caplog.records)
+
+
+def test_build_klines_keeps_nonexternal_minute_and_risk_periods(
+        db_session, monkeypatch):
+    """XB-2 兼容：非 external 的 1m 策略 + 显式 risk_eval_periods 仍正常取数。"""
+    db = db_session
+    ps, strat, formula = _seed_db(db)
+    strat.period = "1m"
+    strat.risk_eval_periods = "5m"
+    db.commit()
+
+    calls = []
+
+    def fake_get_history_raw(self, stocks, periods, start, end,
+                             dividend_type, count):
+        calls.append({"periods": list(periods)})
+        return {p: _daily_raw() for p in periods}
+
+    monkeypatch.setattr(bt_api.TQData, "get_history_raw", fake_get_history_raw)
+
+    bt_api.build_klines(ps, date(2026, 7, 29), date(2026, 7, 31), db)
+
+    fetched = {p for c in calls for p in c["periods"]}
+    assert fetched == {"1m", "5m"}
 
 
 def test_convert_market_data_drops_nonpositive_prices():
@@ -950,7 +1063,7 @@ def test_warmup_counts_by_period_no_db(db_session):
 
 
 def test_build_klines_warmup_merge(db_session, monkeypatch):
-    """W-A：预热段并入主段——一次 get_history_raw(start 前推覆盖预热窗口) 取全量，
+    """预热段并入主段：**按周期**各自前推 start 覆盖该周期的预热窗口后取全量，
     klines 含预热 bar（引擎由调用方切片回主区间）。"""
     import pandas as pd
     db = db_session
@@ -979,19 +1092,76 @@ def test_build_klines_warmup_merge(db_session, monkeypatch):
 
     klines = bt_api.build_klines(ps, date(2026, 7, 29), date(2026, 7, 31), db)
 
-    # W-A：单次拉取（所有策略周期一次取全量），count=-1，start 前推早于回测开始日
-    assert len(calls) == 1
-    assert set(calls[0]["periods"]) == {"1d", "30m", "5m"}
-    assert calls[0]["count"] == -1
-    assert calls[0]["start"] < "20260729"
-    assert calls[0]["end"] == "20260731"
-    # 预热窗口 = max(formula_count)=255：1d 前推 545 天
-    assert calls[0]["start"] == "20250130"
+    # 预热窗口按周期分别前推：每个周期用自己的 _warmup_span_days，
+    # 同一前推起点的周期合并成一次取数（1d 一组；30m 一组；5m 无预热一组）。
+    by_period = {}
+    for call in calls:
+        for p in call["periods"]:
+            by_period[p] = call
+    assert set(by_period) == {"1d", "30m", "5m"}
+    assert all(call["count"] == -1 for call in calls)
+    assert all(call["end"] == "20260731" for call in calls)
+    # 1d：formula_count=255 → 545 天 → 20250130（与改动前一致）
+    assert by_period["1d"]["start"] == "20250130"
+    # 30m：255 根 / 8 根每日 ≈ 32 交易日 → 76 自然日 → 20260514
+    assert by_period["30m"]["start"] == "20260514"
+    # 5m：formula_count=0 不预热 → start 不前推
+    assert by_period["5m"]["start"] == "20260729"
+    # 关键回归：1m 类分钟周期绝不能被套用日线的 640 天窗口
+    assert by_period["30m"]["start"] > by_period["1d"]["start"]
 
     # klines 含预热 bar：1d 有 3 根（07-28 预热 + 07-29/30 主段）
     df = klines["000001.SZ"]["1d"]
     assert df.height == 3
     assert df["datetime"].to_list()[0] == datetime(2026, 7, 28)
+
+
+def test_build_klines_minute_period_does_not_inherit_daily_warmup(
+        db_session, monkeypatch):
+    """1m 策略的回测取数路径：1m 只前推自己需要的天数（约 11 天），
+    绝不套用日线的 640 天预热窗口（2026-12-25 单次 317–342s 的根因）。"""
+    from decimal import Decimal
+    from core.models import (
+        StockPool, StockPoolStock, Formula, PortfolioStrategy, Strategy,
+    )
+    db = db_session
+    pool = StockPool(code="TESTM1", name="minute_pool")
+    db.add(pool); db.flush()
+    db.add(StockPoolStock(pool_id=pool.id, stock_code="000001.SZ"))
+    db.flush()
+    f_daily = Formula(name="FD", content="MA(CLOSE,300)", formula_count=300)
+    f_min = Formula(name="FM", content="MA(CLOSE,200)", formula_count=200)
+    db.add(f_daily); db.add(f_min); db.flush()
+    ps = PortfolioStrategy(
+        name="ps_minute", stock_pool_id=pool.id,
+        initial_capital=Decimal("100000"),
+        max_drawdown=Decimal("0.2"), daily_loss_limit=Decimal("0.05"),
+    )
+    db.add(ps); db.flush()
+    for name, period, fid in [("d1", "1d", f_daily.id), ("m1", "1m", f_min.id)]:
+        db.add(Strategy(
+            portfolio_id=ps.id, name=name, formula_id=fid, period=period,
+            role="master", capital_ratio=Decimal("0.6"), max_positions=5,
+            stop_loss_ratio=Decimal("0.05"), take_profit_ratio=Decimal("0.2"),
+            trailing_stop_ratio=Decimal("0"),
+        ))
+    db.commit()
+
+    calls = []
+
+    def fake_get_history_raw(self, stocks, periods, start, end, dividend_type, count):
+        calls.append({"periods": list(periods), "start": start})
+        return {p: {} for p in periods}
+
+    monkeypatch.setattr(bt_api.TQData, "get_history_raw", fake_get_history_raw)
+    bt_api.build_klines(ps, date(2026, 6, 1), date(2026, 12, 25), db)
+
+    by_period = {p: c["start"] for c in calls for p in c["periods"]}
+    # 1d：300 根 → 640 天
+    assert by_period["1d"] == "20240830"
+    # 1m：200 根 / 240 根每日 → 约 11 天（含 1.5 缓冲 + 10 天）
+    assert by_period["1m"] == "20260521"
+    assert by_period["1m"] > by_period["1d"], "1m 不得继承日线预热窗口"
 
 
 def test_merge_raw_by_period_keeps_main_on_overlap():

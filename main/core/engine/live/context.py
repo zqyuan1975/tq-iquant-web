@@ -42,6 +42,7 @@ class EngineContext:
         dispatcher: Any,
         db_session_factory: Callable[[], Session],
         code_period_count: Optional[Dict[tuple, int]] = None,
+        external_only_periods: Optional[set] = None,
         clock: Optional[Callable[[], datetime]] = None,
         stop_requested: Optional[Callable[[], bool]] = None,
     ) -> None:
@@ -51,6 +52,9 @@ class EngineContext:
         self.db_session_factory: Callable[[], Session] = db_session_factory
         # (code, period) -> 预热/分发最大 count（见 live_engine 中说明）
         self.code_period_count: Dict[tuple, int] = code_period_count or {}
+        # 只被「外部文件驱动」策略使用的周期（XB-3）：实盘只为持仓个股取数。
+        # 构建方 live_service.build_engine 计算；空集 = 行为与改动前逐字一致。
+        self.external_only_periods: set = set(external_only_periods or ())
         # 可注入时钟：默认上海时区当前时间；协作者统一经 self.ctx.clock() 取"现在"，
         # 测试注入固定时钟即可，不再 monkeypatch 模块级 datetime。
         self.clock: Callable[[], datetime] = clock or now_shanghai

@@ -926,6 +926,8 @@ class LiveEngine:
         formula_count: int = 200,
         formula_count_by_name: Optional[Dict[str, int]] = None,
         code_period_count: Optional[Dict[tuple, int]] = None,
+        # XB-3：只被「外部文件驱动」策略使用的周期（实盘只为持仓个股取数）
+        external_only_periods: Optional[set] = None,
         trading_calendar: Optional[TradingCalendar] = None,
         regime_provider: Optional[Callable] = None,
         benchmark_codes: Optional[Dict[int, str]] = None,
@@ -1341,6 +1343,7 @@ class LiveEngine:
             dispatcher=dispatcher,
             db_session_factory=db_session_factory,
             code_period_count=code_period_count,
+            external_only_periods=external_only_periods,
             clock=now_shanghai,
             # stop_session 会先同步置 _running=False/_stop_requested=True；长循环
             # （日终全池拉日线）据此尽快让出 executor，engine.stop() 才能收敛。

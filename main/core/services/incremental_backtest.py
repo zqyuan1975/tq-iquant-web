@@ -1629,15 +1629,28 @@ def _run_incremental_locked(db: Session, session_id: int,
             "status": "unsupported",
             "reason": "市场状态闸（regime_filter_enabled）需要额外基准取数，本期不支持",
         }
+    # 前置判据（XB-3，2026-12-25）：增量回测是「实盘接缝续跑」，没有接缝日或
+    # 会话当前未运行时没有当日实盘成交/持仓可对照，却仍会整段取数（分钟周期
+    # 尤甚，白跑并占 TQ 通道）。两道判据都放在 build_klines 之前，语义与页面
+    # 「暂无对照数据」一致（无 seam 行 → 页面照旧显示该提示，不新增告警）。
+    session_row = db.query(LiveSession).filter_by(id=session_id).first()
+    if getattr(session_row, "status", None) != "running":
+        logger.info(
+            "incremental backtest skipped (session %s, ps %s): 会话未运行",
+            session_id, ps_id)
+        return {"status": "skipped", "code": "session_not_running",
+                "reason": "会话当前未运行（无实盘续跑对照），本轮不取数"}
     if link.seam_date is None:
-        return {"status": "skipped",
-                "reason": "尚未建立接缝日（该组合未在实盘启动过）"}
+        logger.info(
+            "incremental backtest skipped (session %s, ps %s): 未建立接缝日",
+            session_id, ps_id)
+        return {"status": "skipped", "code": "no_seam",
+                "reason": "尚未建立接缝日（该组合未在实盘启动过），本轮不取数"}
     seam_positions, seam_bar_time = _seam_payload(link.seam_positions_json)
 
     dividend_mode = cfg.get("dividend_mode", "exact")
     accounting_mode, signal_mode = _resolve_modes(dividend_mode)
     # 资金基准指纹（2026-11-16）：基准变更会让 checkpoint 作废重建，防旧基准覆盖。
-    session_row = db.query(LiveSession).filter_by(id=session_id).first()
     baseline_fp = baseline_fingerprint(session_row)
     # 会话级退出模式（2026-12-22）：与回测 run 级同口径进指纹并注入接缝回测，
     # 否则同一 checkpoint 会把「hybrid 接缝」和「live 续跑」混算。
