@@ -25,7 +25,9 @@ from datetime import date, datetime, time as dt_time, timedelta
 from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from core.services import kline_coverage_ledger as ledger
-from core.engine.live.minute_labels import audit_day, fold_lunch_labels
+from core.engine.live.minute_labels import (
+    audit_day, fold_lunch_labels, label_of, labels_between,
+)
 
 from .hosts import HostPool, load_host_pool
 from .protocol import (
@@ -57,6 +59,9 @@ _PROBE_BATCH_PER_ROUND = 2
 _MAX_REPAIR_PAGES = 8
 #: 缺口/回补事件统一 gate 名（判决库/前端按此聚合「分钟数据」类告警）。
 GATE = "minute_data"
+#: 当日缺口补齐时在「已闭合应得根数」之外多取的根数：源侧最新一根可能正在
+#: 形成（标签晚于当前分钟），多取几根才能保证请求区间覆盖到 09:31。
+_TODAY_FILL_MARGIN = 5
 
 
 class DownloadError(Exception):
@@ -292,6 +297,19 @@ def planned_missing_days(code: str, start: date, end: date, *,
     return [d for d in expected if d not in known]
 
 
+def expected_today_labels(today: date, now: datetime) -> List[datetime]:
+    """当日「开盘后已闭合」应得的 1m 标签（09:31 起，含午休/收盘边界）。
+
+    口径与 ``planned_missing_labels(up_to=_minute_floor(now))`` 一致：只用严格
+    早于当前分钟桶的标签（正在形成的那根不算已闭合）。午休（11:31–13:00）
+    与收盘（15:00 之后）由 :func:`labels_between` 的时段过滤天然排除。
+    """
+    if today != now.date():
+        return []
+    return labels_between(
+        datetime.combine(today, dt_time(9, 30)), _minute_floor(now))
+
+
 class MinuteDownloadService:
     """盘中循环下载器（daemon 线程，可停止）。"""
 
@@ -342,6 +360,12 @@ class MinuteDownloadService:
         self._rounds = 0
         # 当日是否已跑过「历史缺口回填」轮（每日首轮做一次，其余轮只取最新 N 根）。
         self._backfill_day: Optional[date] = None
+        # 当日缺口补齐（每票每日一次）：会话中途启动时今日早段从未入库，
+        # 而盘中轮只取最新 intraday_count 根，不自愈（2026-12-25 实测 11:12
+        # 启动的 103 只只有 11:08 之后的 23 根）。补齐只能做一次，避免每轮都拉。
+        self._today_fill_lock = threading.Lock()
+        self._today_fill_day: Optional[date] = None
+        self._today_fill_codes: Set[str] = set()
         # 当日 1m 缺根台账是否已扫描（收盘后一次）。
         self._gap_scan_day: Optional[date] = None
         # 标签级回补（P0-a）：待处理队列 + 台账驱动的计划 + 观测计数。
@@ -1025,10 +1049,15 @@ class MinuteDownloadService:
             code6, window_start, today - timedelta(days=1),
             db_path=self.ledger_db_path)
         if not missing:
-            # 昨日及回看区间已齐全：不请求、不写库（2026-11-26）。
+            # 昨日及回看区间已齐全：整页回填不再发请求（2026-11-26）。
             # 旧实现即使无缺口也会取整页并 upsert 一遍已存在行（20 万行/轮），
             # 盘前回填窗口引入后属于纯浪费；覆盖台账本就无缺口，跳过不影响语义。
-            return {"bars": 0, "requests": 0, "empty_days": 0,
+            # 但「台账无缺日」不等于「今天完整」：会话中途启动时今日早段从未
+            # 入库（2026-12-25 实测 11:12 启动，103 只只有 11:08 之后的 23 根），
+            # 盘中轮又只取最新 intraday_count 根，永远不会自愈 → 这里补一次当日。
+            today_fill = self._fill_today_gap(code6, today, now)
+            return {"bars": today_fill["bars"],
+                    "requests": today_fill["requests"], "empty_days": 0,
                     "repaired": repaired}
         pages = self._pages_needed(missing)
 
@@ -1065,8 +1094,88 @@ class MinuteDownloadService:
             covered = self._coverable_days(fetched_days, today, now)
             self._record_coverage(code6, covered)
             empty = self._record_empty(code6, missing, covered, reached_end)
+        # 有缺日的票不必再补当日：分页从最新往后取，首轮 800 根 > 全天 240 根，
+        # 今日全部 bar 已随上面的 upsert 落库（含会话启动前的早段）。
         return {"bars": written, "requests": requests, "empty_days": empty,
                 "repaired": repaired}
+
+    def _fill_today_gap(self, code6: str, today: date,
+                        now: datetime) -> dict:
+        """补齐「今天 09:30 → 当前」的缺口（每票每日一次，计入 rps 限速）。
+
+        只看「缺哪天」会漏掉当日缺口：会话在中途启动时，今日早段从来没被请求
+        过，而盘中轮每票只取最新 ``intraday_count`` 根，缺口永不闭合。这里按
+        「该票今日已闭合应得根数 − 已入库根数」判断，需要时按当日区间下发一次
+        请求（最新 N 根即覆盖今日已闭合段），幂等由 ``upsert_bars`` 的
+        ``ON CONFLICT DO UPDATE`` 保证，重复拉只覆盖不重复。
+
+        只做一次：``_today_fill_codes`` 按「票 + 交易日」记账；请求失败（含
+        停止信号）时撤销记账，让后续回填轮重试，成功/无需补齐则不再回头。
+        """
+        if not self._claim_today_fill(code6, today):
+            return {"bars": 0, "requests": 0, "filled": 0}
+        deficit = self._today_missing_labels(code6, today, now)
+        if deficit <= 0:
+            return {"bars": 0, "requests": 0, "filled": 0}
+        expected = len(expected_today_labels(today, now))
+        # 多取 _TODAY_FILL_MARGIN 根：源侧最新一根可能正在形成，标签晚于当前分钟。
+        count = min(max(expected + _TODAY_FILL_MARGIN, deficit),
+                    self.config.page_size)
+        market, _code = normalize_code(code6)
+        try:
+            records = self._query(market, code6, 0, count)
+        except DownloadCancelled:
+            self._release_today_fill(code6, today)
+            raise
+        except Exception as exc:  # noqa: BLE001 — 当日补齐失败不拖垮整轮
+            self._release_today_fill(code6, today)
+            logger.warning(
+                "分钟当日缺口补齐失败（后续回填轮重试）code=%s 缺 %d 根：%s",
+                code6, deficit, exc)
+            return {"bars": 0, "requests": 0, "filled": 0}
+        bars = records_to_bars([rec for rec in records if rec.day == today])
+        written = self.store.upsert_bars(code6, PERIOD, bars) if bars else 0
+        with self._stats_lock:
+            self._stats["bars_written"] += written
+        # 收盘后补的那一次同样可以登记当日覆盖（盘中不登记，口径同 _coverable_days）。
+        self._record_coverage(code6, self._coverable_days({today}, today, now))
+        logger.info(
+            "分钟当日缺口已补齐：code=%s 缺 %d 根，请求 %d 根（start=0），写入 %d 根",
+            code6, deficit, count, written)
+        return {"bars": written, "requests": 1, "filled": deficit}
+
+    def _today_missing_labels(self, code6: str, today: date,
+                              now: datetime) -> int:
+        """该票今日「已闭合应得标签」中仍缺席的根数（0 = 无需补齐）。"""
+        expected = expected_today_labels(today, now)
+        if not expected:
+            return 0
+        try:
+            bars = self.store.bars_between(
+                code6, PERIOD, today.isoformat(), today.isoformat())
+        except Exception:  # noqa: BLE001 — 单票读失败按「无把握」不补
+            logger.warning("当日缺口检查读取失败 code=%s", code6, exc_info=True)
+            return 0
+        if bars:
+            bars, _info = fold_lunch_labels(bars)
+        present = {label_of(bar) for bar in bars or []}
+        return sum(1 for label in expected if label not in present)
+
+    def _claim_today_fill(self, code6: str, today: date) -> bool:
+        """占位「该票今日的缺口补齐」（每票每日只允许一次）。"""
+        with self._today_fill_lock:
+            if self._today_fill_day != today:
+                self._today_fill_day = today
+                self._today_fill_codes = set()
+            if code6 in self._today_fill_codes:
+                return False
+            self._today_fill_codes.add(code6)
+            return True
+
+    def _release_today_fill(self, code6: str, today: date) -> None:
+        with self._today_fill_lock:
+            if self._today_fill_day == today:
+                self._today_fill_codes.discard(code6)
 
     def _download_intraday(self, code: str) -> dict:
         """盘中轻量轮：单请求取最新 ``intraday_count`` 根，不查缺日台账。
