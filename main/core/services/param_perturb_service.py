@@ -29,7 +29,9 @@ from core.models import (
     BacktestEvaluation, BacktestRecord, ParamPerturbRun, PortfolioStrategy, Strategy,
 )
 from core.tq.gate import TdxTaskBlocked
-from core.services.backtest_service import clamp_perturbed_value, run_backtest
+from core.services.backtest_service import (
+    child_preflight_error, clamp_perturbed_value, run_backtest,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -143,6 +145,10 @@ def _run_one(db: Session, ps: PortfolioStrategy, req, run: ParamPerturbRun,
         # 归属在子回测创建时写入（崩溃窗口见 backtest_service.run_backtest 注释）
         result = run_backtest(db, ps, child_req, param_overrides=overrides,
                               param_perturb_run_id=run.id)
+        # 发起前拒绝（实盘占用 TQ 通道/安全防护）：整轮不能继续，按闸契约上抛
+        _pre = child_preflight_error(result)
+        if _pre:
+            raise TdxTaskBlocked(_pre, priority=2, reason="preflight_rejected")
         child_id = result["record_id"]
         child = db.get(BacktestRecord, child_id)
         if child is not None:
@@ -193,17 +199,30 @@ def run_param_perturb(db: Session, ps: PortfolioStrategy, req) -> dict:
     pct = float(req.perturb_pct)
     rounds = build_perturb_rounds(strategies, pct)
 
-    baseline = _run_one(db, ps, req, run, overrides=None, tag="base")
+    baseline = None
     round_entries: List[dict] = []
-    for r in rounds:
-        entry = _run_one(
-            db, ps, req, run,
-            overrides={r["param"]: r["factor"]},
-            tag=f"{r['param']}_{r['direction']}",
-        )
-        entry.update({"param": r["param"], "direction": r["direction"],
-                      "factor": r["factor"]})
-        round_entries.append(entry)
+    try:
+        baseline = _run_one(db, ps, req, run, overrides=None, tag="base")
+        for r in rounds:
+            entry = _run_one(
+                db, ps, req, run,
+                overrides={r["param"]: r["factor"]},
+                tag=f"{r['param']}_{r['direction']}",
+            )
+            entry.update({"param": r["param"], "direction": r["direction"],
+                          "factor": r["factor"]})
+            round_entries.append(entry)
+    except TdxTaskBlocked as exc:
+        # 通道闸策略拒绝（实盘占用 / 交易时段 / 保护窗 / 发起前拒绝）：整轮终止，
+        # run 如实标 failed 后按闸契约上抛（路由转 409 + 可读原因）。
+        db.rollback()
+        _failed = db.get(ParamPerturbRun, run.id)
+        if _failed is not None:
+            _failed.status = "failed"
+            _failed.error_message = str(exc)
+            _failed.completed_at = datetime.now(timezone.utc).replace(tzinfo=None)
+            db.commit()
+        raise
 
     # 按参数聚合：delta_cagr = 高方向 CAGR − 低方向 CAGR（按实际扰动幅度归一化）。
     # W5-M3：单方向可扰动参数也计入 most_sensitive（delta_cagr 置 None、标 asymmetric），

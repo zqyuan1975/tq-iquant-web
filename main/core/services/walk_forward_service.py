@@ -26,7 +26,9 @@ from typing import List, Optional
 from sqlalchemy.orm import Session
 
 from core.models import BacktestRecord, PortfolioStrategy, WalkForwardRun
-from core.services.backtest_service import run_backtest, safe_compute_robustness
+from core.services.backtest_service import (
+    child_preflight_error, run_backtest, safe_compute_robustness,
+)
 from core.services.oos_gate import evaluate_oos_gate
 from core.tq.gate import TdxTaskBlocked
 
@@ -164,6 +166,11 @@ def run_walk_forward(db: Session, ps: PortfolioStrategy, req) -> dict:
         try:
             # 归属在子回测创建时写入（崩溃窗口见 backtest_service.run_backtest 注释）
             result = run_backtest(db, ps, child_req, walk_forward_run_id=run.id)
+            # 发起前拒绝（实盘占用 TQ 通道/安全防护）：整轮不能继续，按闸契约上抛
+            _pre = child_preflight_error(result)
+            if _pre:
+                raise TdxTaskBlocked(
+                    _pre, priority=2, reason="preflight_rejected")
             child_id = result["record_id"]
             entry["record_id"] = child_id
 
@@ -180,10 +187,17 @@ def run_walk_forward(db: Session, ps: PortfolioStrategy, req) -> dict:
             entry["oos_return"] = out_seg.get("return")
             entry["oos_benchmark_return"] = out_seg.get("benchmark_return")
             entry["gate"] = evaluate_oos_gate(oos, min_ratio)
-        except TdxTaskBlocked:
-            # 交易时段闸拒绝：按闸契约向上（409+下次可用时刻），
-            # 不吞成「全窗出错」（2026-11-28 审计修复）
+        except TdxTaskBlocked as exc:
+            # 通道闸策略拒绝（实盘占用 / 交易时段 / 保护窗 / 发起前拒绝）：
+            # 整轮终止而不是记成「单窗出错」，run 如实标 failed 后按闸契约上抛
+            # （路由转 409 + 可读原因），2026-11-28 审计 + 2026-12-25 实盘占用修复
             db.rollback()
+            _failed = db.get(WalkForwardRun, run.id)
+            if _failed is not None:
+                _failed.status = "failed"
+                _failed.error_message = str(exc)
+                _failed.completed_at = datetime.now(timezone.utc).replace(tzinfo=None)
+                db.commit()
             raise
         except Exception as exc:  # 单窗失败不拖垮整轮：记录错误继续下一窗
             db.rollback()

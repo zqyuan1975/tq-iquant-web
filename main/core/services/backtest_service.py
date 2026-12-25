@@ -108,7 +108,7 @@ from core.engine.strategy_context import parse_risk_eval_periods
 from core.tq.data import TQData, no_trade_bar_mask
 from core.tq.kline_cache import KlineCache
 from core.tq.formula import TQFormula
-from core.tq.utils import TDXConnectionError, TDXLockTimeout
+from core.tq.utils import P2, TDXConnectionError, TDXLockTimeout, TdxFetchTimeout, TdxTaskBlocked
 from core.engine.tdx_formula import (
     FormulaEvalError,
     cross_periods_of,
@@ -129,10 +129,61 @@ def tdx_connection_failed_message(exc: BaseException) -> str:
     请检查日期区间与股票池成分」，用户被引导去核对正确的股票池和日期。
     """
     detail = str(exc) or exc.__class__.__name__
+    if isinstance(exc, TdxTaskBlocked):
+        # 通道闸策略拒绝（实盘占用/时段/保护窗）：原因本身就是给用户看的文案，
+        # 不能再套「通道不可用/正在重启」的帽子。
+        return detail
+    if isinstance(exc, TdxFetchTimeout):
+        # 取数预算超限（2026-12-25）：不是通道掉线，是 P2 单片闸内预算用尽。
+        return (
+            f"本次回测在 TQ 取数阶段被中止：{detail}。这不是股票池或日期区间问题；"
+            f"重跑前请确认通达信客户端未卡死（隔离解除后通道自动恢复）。"
+        )
     return (
         f"通达信行情通道不可用/正在重启，本次回测未能取数（{detail}）。"
         f"这不是股票池或日期区间问题：请确认通达信已启动并登录行情后重试。"
     )
+
+
+def live_tq_occupancy_reason() -> Optional[str]:
+    """实盘会话运行中时返回可读原因（None = 无占用，可正常跑回测）。
+
+    判据是**进程内实盘引擎注册表** ``live_service.ENGINES``（只在会话 running 期间
+    有值），不是「闸是否被锁」：实盘启动预热 / 分钟下载 / 日终调度也会短暂用闸，
+    那是正常的通道轮转，不能当成「实盘占用」把盘后回测挡掉。
+
+    2026-12-25 18:23 实证：实盘会话 3 在 18:23 运行中发起回测，回测 P2 分片取数
+    单次持闸 >120s，P0 全线等闸超时 → 判 ``channel_offline`` 停买。故实盘 running
+    期间直接拒绝回测，不进入取数。
+    """
+    try:
+        from core.services import live_service
+
+        registry = getattr(live_service, "ENGINES", None) or {}
+        ids = sorted(registry)
+    except Exception:  # noqa: BLE001 — 判定失败不阻断回测（闸的时段策略仍兜底）
+        return None
+    if not ids:
+        return None
+    return (
+        "实盘占用 TQ 通道：实盘会话 #%s 正在运行，回测历史取数会与实盘争用同一"
+        "通达信通道并可能拖垮下单/快照。请先停止实盘会话，或盘后（无 running "
+        "会话）再执行" % "、".join(str(i) for i in ids)
+    )
+
+
+def child_preflight_error(result) -> Optional[str]:
+    """子回测在写 record 之前被拒绝（安全防护 / 实盘占用）→ 返回可读原因。
+
+    ``run_backtest`` 的 preflight 拒绝以 ``{"status": "failed", "error": ...}``
+    返回且**不含 record_id**。批量入口（walk-forward / 参数微扰）必须据此整轮
+    中止并如实把 run 标 failed；若当成「单窗异常」吞掉，会白跑完 N 个窗口并显示
+    「全窗出错」，既掩盖真实原因（实盘占用 TQ 通道）又浪费通道时间。
+    """
+    if isinstance(result, dict) and result.get("status") == "failed" \
+            and result.get("error") and not result.get("record_id"):
+        return str(result["error"])
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -820,6 +871,12 @@ def build_klines(ps, start: date, end: date, db: Session = None,
     stats：F1 数据质量累计容器（可选）；传入后按主区间 [start, end] 统计原始/保留/
         剔除根数，不传时取数行为与改动前逐字一致。
     """
+    # 实盘占用再判一次（2026-12-25）：发起回测到取数之间可能刚启动实盘会话；
+    # 此时闸的时段策略挡不住（收盘后 P2 是放行的），必须在这里直接失败。
+    _live_busy = live_tq_occupancy_reason()
+    if _live_busy:
+        raise TdxTaskBlocked(
+            _live_busy, priority=P2, reason="live_session_running")
     stocks = pool_codes if pool_codes is not None else _pool_stocks(ps, db)
     if not stocks:
         return {}
@@ -7358,6 +7415,13 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
 
     返回纯 dict（不经 ok() 包装，由路由层统一 ok()）。
     """
+    # 实盘占用（2026-12-25 18:23 事故）：会话 running 期间禁止回测抢 TQ 取数。
+    # 必须在写 record / 任何 TQ 调用之前拒绝，返回可读原因（路由转 409），
+    # 不落一条注定失败的记录，也不进入取数。
+    _live_busy = live_tq_occupancy_reason()
+    if _live_busy:
+        logger.warning("回测被实盘占用拒绝：%s", _live_busy)
+        return {"status": "failed", "error": _live_busy}
     # 安全防护 preflight（2026-11-28）：critical 安全问题阻拦新回测
     from core.services.security_guard import security_preflight
     _sec_err = security_preflight(db)

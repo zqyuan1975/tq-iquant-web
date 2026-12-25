@@ -349,7 +349,13 @@ from core.services.param_perturb_service import (  # noqa: E402
 )
 from core.tq.data import TQData  # noqa: E402  re-export（测试 monkeypatch bt_api.TQData）
 from core.tq.formula import TQFormula  # noqa: E402  re-export（同上）
-from core.tq.gate import P2, TDXLockTimeout, tdx_priority  # noqa: E402
+from core.tq.gate import (  # noqa: E402
+    P2,
+    TDXLockTimeout,
+    TdxFetchTimeout,
+    TdxTaskBlocked,
+    tdx_priority,
+)
 
 
 def _run_p2(fn, *args, **kwargs):
@@ -369,8 +375,14 @@ _TQ_CHANNEL_BUSY_MESSAGE = (
 
 
 def _tq_channel_busy_error(exc: TDXLockTimeout):
-    """把 TDXLockTimeout 转成统一 409 业务提示（两个回测入口共用）。"""
+    """把 TDXLockTimeout 转成统一 409 业务提示（两个回测入口共用）。
+
+    取数预算超限（``TdxFetchTimeout``）/ 通道隔离（``TdxChannelQuarantined``）自带
+    可操作文案（哪一片、多少秒、已隔离），原样回给用户，避免被统一文案吞掉。
+    """
     logger.warning("回测因 TQ 通道占用被拒：%s", exc)
+    if isinstance(exc, TdxFetchTimeout):
+        return err(409, str(exc))
     return err(409, _TQ_CHANNEL_BUSY_MESSAGE)
 
 
@@ -741,6 +753,10 @@ def run_backtest(req: BacktestRequest, db: Session = Depends(get_db)):
     except TDXLockTimeout as exc:
         # TQ 通道被占用（30s 拿不到锁）：明确回 409，不暴露为 500 服务器内部错误
         return _tq_channel_busy_error(exc)
+    except TdxTaskBlocked as exc:
+        # 通道闸策略拒绝（实盘占用 / 时段 / 保护窗）：未发起任何 TQ 调用，
+        # 直接回可读原因（2026-12-25：实盘 running 时回测一律拒绝）
+        return err(409, str(exc))
     except MarketGateUnavailableError as exc:
         # 门控基准取数/公式无输出：属可操作的配置/数据问题，明确回 400
         # （不落 record，service 层在写库前抛出）。其它异常保持 500 语义不变。
@@ -830,6 +846,9 @@ def run_multi_backtest(req: MultiBacktestRequest, db: Session = Depends(get_db))
     except TDXLockTimeout as exc:
         # 与单组合回测一致：TQ 通道占用转 409，不让 500 掩盖真实原因
         return _tq_channel_busy_error(exc)
+    except TdxTaskBlocked as exc:
+        # 实盘占用 / 时段策略拒绝：未发起 TQ 调用，直接回可读原因
+        return err(409, str(exc))
     except MarketGateUnavailableError as exc:
         return err(400, str(exc))
     except ValueError as exc:
@@ -935,7 +954,20 @@ def run_walk_forward(req: WalkForwardRequest, db: Session = Depends(get_db)):
             detail="回测正在进行中，请等待当前回测完成后再启动（已达并发上限）",
         )
     try:
-        return ok(_run_p2(_svc_run_walk_forward, db, ps, req))
+        payload = _run_p2(_svc_run_walk_forward, db, ps, req)
+        # 发起前拒绝（实盘占用 TQ 通道等）以 failed dict 返回且**没有 run_id**：
+        # 与单组合回测同口径转显式 409，不能让前端看到 HTTP 200 + 无 run_id
+        # （「点了没反应」）。区间不足等「已建 run 的业务 failed」仍按 200 + failed 返回。
+        if isinstance(payload, dict) and payload.get("status") == "failed" \
+                and payload.get("error") and not payload.get("run_id"):
+            return err(409, payload["error"])
+        return ok(payload)
+    except TDXLockTimeout as exc:
+        # 通道隔离 / 取数预算超限：与单组合回测同一 409 语义
+        return _tq_channel_busy_error(exc)
+    except TdxTaskBlocked as exc:
+        # 实盘占用 / 时段策略拒绝（含子回测发起前拒绝、运行中才启动实盘）
+        return err(409, str(exc))
     finally:
         _release_slot()
 
@@ -1009,7 +1041,19 @@ def run_param_perturb(req: ParamPerturbRequest, db: Session = Depends(get_db)):
             detail="回测正在进行中，请等待当前回测完成后再启动（已达并发上限）",
         )
     try:
-        return ok(_run_p2(_svc_run_param_perturb, db, ps, req))
+        payload = _run_p2(_svc_run_param_perturb, db, ps, req)
+        # 发起前拒绝（实盘占用 TQ 通道等，无 run_id）：与单组合回测同口径转 409；
+        # 已建 run 的业务 failed 仍按 200 + failed 返回（口径不变）。
+        if isinstance(payload, dict) and payload.get("status") == "failed" \
+                and payload.get("error") and not payload.get("run_id"):
+            return err(409, payload["error"])
+        return ok(payload)
+    except TDXLockTimeout as exc:
+        # 通道隔离 / 取数预算超限：与单组合回测同一 409 语义
+        return _tq_channel_busy_error(exc)
+    except TdxTaskBlocked as exc:
+        # 实盘占用 / 时段策略拒绝（含基准轮或扰动轮发起前拒绝、运行中才启动实盘）
+        return err(409, str(exc))
     finally:
         _release_slot()
 

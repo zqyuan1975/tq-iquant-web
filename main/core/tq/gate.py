@@ -75,6 +75,13 @@ DEFAULT_GATE_CONFIG: Dict = {
     "p3_max_per_minute": 30,
     # P2 取数分片：每次 TQ 调用最多取多少只票，片间放锁让 P0 插队
     "p2_chunk_size": 60,
+    # P2 分片取数的**单片闸内预算**（秒）：每片持闸不得超过该时长，片与片之间
+    # 必须释放闸。超预算的片放弃、本轮取数中止（抛 TdxFetchTimeout），并把通道
+    # 置为「隔离」——TQ DLL 调用不可中断，卡住的原生调用返回前不得把闸交给任何
+    # 调用方（含 P0，否则两线程并发进入 DLL）。默认 10s 必须显著小于 P0 的 30s
+    # 等闸上限，中间才有抢占点。2026-12-25 18:23 实证：P2 单片 120s 直接打穿
+    # P0 等闸 → 实盘判 channel_offline 停买。<=0 关闭（回退旧行为，仅应急）。
+    "p2_chunk_budget_seconds": 10,
     # 手工紧急放开的最长有效期（分钟）
     "override_max_minutes": 120,
     # 持闸时长看门狗（秒）：单次持闸超过该时长只打一条 WARNING（线程名/线程号/
@@ -82,9 +89,10 @@ DEFAULT_GATE_CONFIG: Dict = {
     # 用途：定位「TQ DLL 调用卡死、P2 独占总闸导致 P0 全部等闸超时」类故障
     # （2026-12-25 实证单次 get_market_data 卡 >12 分钟）。<=0 关闭。
     "hold_warn_seconds": 60,
-    # P2/P3 重取数单次调用的 Python 侧总时限（秒）：TQ DLL 调用不可中断，超时后
-    # 放弃等待并释放闸，抛 TdxFetchTimeout 由上层按「取数失败」重试。
-    # 主要用于兜住「复位/放锁之外的残余风险」，不改变 P0 的 30s 等闸语义。
+    # P3（保护窗分钟合成只读兜底）单次调用的 Python 侧总时限（秒）：TQ DLL 调用
+    # 不可中断，超时后放弃等待并释放闸，抛 TdxFetchTimeout 由上层按「取数失败」
+    # 处理。P2 已改用更短的 p2_chunk_budget_seconds（单片 10s），本键不再作用于 P2。
+    # 不改变 P0 的 30s 等闸语义。
     "p2_fetch_timeout_seconds": 120,
 }
 
@@ -137,13 +145,28 @@ class TdxTaskBlocked(TDXConnectionError):
 
 
 class TdxFetchTimeout(TDXLockTimeout):
-    """P2/P3 重取数单次调用超过 Python 侧总时限（``p2_fetch_timeout_seconds``）。
+    """P2/P3 重取数单次调用超过 Python 侧预算（``p2_chunk_budget_seconds`` /
+    ``p2_fetch_timeout_seconds``）。
 
     与 :class:`TDXLockTimeout` 的区别：闸是**拿到了**，只是 TQ DLL 调用迟迟不返回
-    （2026-12-25 实证单次 ``get_market_data`` 卡 >12 分钟）。超时后调用方放弃等待
-    并在 ``with get_tdx_lock(...)`` 的 finally 里释放闸，上层按「本轮取数失败」
-    走既有重试（如增量回测当日最多 3 次）。继承 TDXLockTimeout 以复用「本轮通道
-    不可用」的上层语义，但 reason 上可区分（type 不同）。
+    （2026-12-25 实证单次 ``get_market_data`` 卡 >12 分钟）。超时后调用方放弃等待，
+    闸由 ``with get_tdx_lock(...)`` 的 finally 释放，但**原生调用线程仍在 DLL 内**，
+    所以此时闸会被置为隔离（见 :class:`TdxChannelQuarantined`），而不是交给 P0。
+    继承 TDXLockTimeout 以复用「本轮通道不可用」的上层语义。
+    """
+
+
+class TdxChannelQuarantined(TDXLockTimeout):
+    """TQ 通道隔离中：上一次 P2/P3 取数超预算，但原生 DLL 调用仍未返回。
+
+    2026-12-25 18:23 事故的修复要点（红线）：``tqcenter.get_market_data`` 不可
+    中断，Python 侧只能放弃**等待**；若此时把闸交给 P0，就会有两个线程同时进
+    同一个 DLL。因此超预算时把通道标记为「隔离」，隔离期间的任何 acquire
+    （含 P0）都**快速失败**（本异常，继承 ``TDXLockTimeout`` 以复用上层
+    「本轮通道不可用」的处理分支），直到卡住的原生调用真正返回才自动解除。
+
+    与 :class:`TDXLockTimeout` 的区别：不是等闸超时，而是通道被判定不可用；
+    ``TDXConnectionError`` 语义（引擎跳本轮、路由 503/409），不空转等 30s。
     """
 
 
@@ -213,13 +236,28 @@ def hold_warn_seconds(cfg: Optional[Dict] = None) -> float:
 
 
 def p2_fetch_timeout_seconds(cfg: Optional[Dict] = None) -> float:
-    """P2/P3 重取数单次调用的 Python 侧总时限（秒）；``<=0`` 表示不限（旧行为）。"""
+    """P3 分钟兜底单次调用的 Python 侧总时限（秒）；``<=0`` 表示不限（旧行为）。"""
     raw = (cfg if cfg is not None else gate_config()).get(
         "p2_fetch_timeout_seconds", 120)
     try:
         value = float(raw)
     except (TypeError, ValueError):
         value = 120.0
+    return value if value > 0 else 0.0
+
+
+def p2_chunk_budget_seconds(cfg: Optional[Dict] = None) -> float:
+    """P2 单片取数的闸内时间预算（秒）；``<=0`` 关闭（应急回退旧行为）。
+
+    必须小于 P0 等闸上限（默认 30s），中间才有抢占点：P2 每片最多占用通道这么久，
+    片间放闸让 P0 插队。2026-12-25 事故即为「P2 单片 120s、中间无抢占点」。
+    """
+    raw = (cfg if cfg is not None else gate_config()).get(
+        "p2_chunk_budget_seconds", 10)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        value = 10.0
     return value if value > 0 else 0.0
 
 
@@ -550,11 +588,16 @@ class TdxChannelGate:
             "granted": {P0: 0, P1: 0, P2: 0, P3: 0},
             "blocked": {P0: 0, P1: 0, P2: 0, P3: 0},
             "timeouts": {P0: 0, P1: 0, P2: 0, P3: 0},
+            "quarantined": {P0: 0, P1: 0, P2: 0, P3: 0},
             "last_wait_ms": {P0: 0.0, P1: 0.0, P2: 0.0, P3: 0.0},
             "max_wait_ms": {P0: 0.0, P1: 0.0, P2: 0.0, P3: 0.0},
             "low_priority_granted": 0,
             "low_priority_yielded_to_p0": 0,
         }
+        # 通道隔离（2026-12-25，事故红线）：P2/P3 取数超闸内预算时原生 DLL 调用
+        # 仍在跑，闸不能交给任何人。记录卡住的 worker 线程，等它真正返回后由它
+        # 自己解除；隔离期间的 acquire 快速失败（TdxChannelQuarantined）。
+        self._quarantine: Optional[Dict] = None
         # 持闸看门狗（2026-12-25）：记录当前持有者，超阈值只打一条 WARNING，
         # 不强制释放（闸必须有明确 owner，不能引入可抢占语义）。
         self._held_at: Optional[float] = None          # time.monotonic()
@@ -616,6 +659,94 @@ class TdxChannelGate:
     def _higher_waiting(self, priority: int) -> bool:
         return any(count > 0 for level, count in self._waiters.items() if level < priority)
 
+    # -- 通道隔离（超预算的原生调用未返回） ------------------------------
+    def _check_quarantine(self, level: int) -> None:
+        """隔离中且卡住的线程仍存活 → 快速失败；线程已返回 → 自动解除。
+
+        调用前必须已持 ``self._cv``。
+        """
+        q = self._quarantine
+        if q is None:
+            return
+        thread = q.get("thread")
+        if thread is not None and thread.is_alive():
+            self._stats["quarantined"][level] += 1
+            held = time.monotonic() - float(q.get("since") or time.monotonic())
+            raise TdxChannelQuarantined(
+                "TQ 通道已隔离 %.0fs：%s，原生 DLL 调用仍未返回。为避免两个线程"
+                "并发进入 DLL，隔离解除前不放行任何 TQ 调用（含 P0）；"
+                "请检查通达信客户端是否卡死/未响应"
+                % (held, q.get("reason") or "上一次 P2 取数超闸内预算"))
+        # 原生调用已真正返回：解除隔离，后续按正常准入流程走
+        self._quarantine = None
+
+    def quarantine(
+        self,
+        thread: Optional[threading.Thread],
+        reason: str,
+        priority=None,
+    ) -> bool:
+        """把通道置为隔离：等 ``thread``（卡在 DLL 里的原生调用）返回才解除。
+
+        2026-12-25 事故红线：超预算只能放弃**等待**，不能把闸交给别人。调用方
+        （P2/P3 取数超预算的那一侧）在 ``with get_tdx_lock()`` 退出前调用本方法，
+        这样 ``release()`` 之后也无人能再拿到闸。线程已结束时直接返回 False，
+        不留下永久隔离。
+        """
+        with self._cv:
+            if thread is not None and not thread.is_alive():
+                return False   # 原生调用已返回：无需隔离
+            self._quarantine = {
+                "thread": thread,
+                "since": time.monotonic(),
+                "reason": str(reason or ""),
+                "priority": (current_priority(P2) if priority is None
+                             else parse_priority(priority)),
+            }
+            self._cv.notify_all()
+            logger.warning(
+                "TQ 通道进入隔离：%s（线程=%s）。原生调用返回前不放行任何调用",
+                reason or "P2 取数超闸内预算",
+                getattr(thread, "name", "?"))
+            return True
+
+    def release_quarantine(
+        self, thread: Optional[threading.Thread] = None,
+    ) -> bool:
+        """解除隔离：由卡住的原生调用线程在**真正返回**时调用（``finally``）。
+
+        ``thread`` 给定时只解除「该线程造成的」隔离，避免误清别人刚设的隔离。
+        """
+        with self._cv:
+            q = self._quarantine
+            if q is None:
+                return False
+            if thread is not None and q.get("thread") is not thread:
+                return False
+            self._quarantine = None
+            self._cv.notify_all()
+            logger.warning("TQ 通道隔离已解除：卡住的原生调用已返回，通道恢复准入")
+            return True
+
+    def quarantine_info(self) -> Optional[Dict]:
+        """隔离快照（未隔离/卡住线程已返回 → None）：时长/线程/原因/priority。"""
+        with self._cv:
+            q = self._quarantine
+            if q is None:
+                return None
+            thread = q.get("thread")
+            if thread is not None and not thread.is_alive():
+                self._quarantine = None
+                return None
+            return {
+                "seconds": round(time.monotonic() - float(q.get("since") or 0), 1),
+                "thread": getattr(thread, "name", ""),
+                "thread_ident": getattr(thread, "ident", None),
+                "reason": q.get("reason") or "",
+                "priority": PRIORITY_NAMES.get(q.get("priority"),
+                                               str(q.get("priority"))),
+            }
+
     def acquire(
         self,
         priority: Optional[int] = None,
@@ -638,6 +769,9 @@ class TdxChannelGate:
             self._waiters[level] += 1
             try:
                 while True:
+                    # 通道隔离优先于一切准入：卡住的原生调用未返回前，任何级别
+                    # （含 P0）都不得进入 DLL。快速失败而不是等 30s（2026-12-25）。
+                    self._check_quarantine(level)
                     policy = self._check_policy(level, cfg, now_shanghai())
                     if self._owner is None:
                         if self._higher_waiting(level):
@@ -787,10 +921,11 @@ class TdxChannelGate:
             self._held_thread_ident = None
             self._held_thread_name = ""
             self._hold_warned = False
+            self._quarantine = None
             self._p0_timeout_times = []
             for level in (P0, P1, P2, P3):
                 self._waiters[level] = 0
-                for key in ("granted", "blocked", "timeouts"):
+                for key in ("granted", "blocked", "timeouts", "quarantined"):
                     self._stats[key][level] = 0
                 self._stats["last_wait_ms"][level] = 0.0
                 self._stats["max_wait_ms"][level] = 0.0
@@ -820,6 +955,8 @@ class TdxChannelGate:
                 "last_wait_ms": {PRIORITY_NAMES[k]: v for k, v in self._stats["last_wait_ms"].items()},
                 "max_wait_ms": {PRIORITY_NAMES[k]: v for k, v in self._stats["max_wait_ms"].items()},
                 "waiters": {PRIORITY_NAMES[k]: v for k, v in self._waiters.items()},
+                "quarantined": {PRIORITY_NAMES[k]: v
+                                for k, v in self._stats["quarantined"].items()},
                 "low_priority_granted": self._stats["low_priority_granted"],
                 "low_priority_yielded_to_p0": self._stats["low_priority_yielded_to_p0"],
             }
@@ -844,6 +981,7 @@ def status() -> Dict:
             "p2_max_per_minute": cfg.get("p2_max_per_minute"),
             "p3_max_per_minute": cfg.get("p3_max_per_minute"),
             "p2_chunk_size": cfg.get("p2_chunk_size"),
+            "p2_chunk_budget_seconds": cfg.get("p2_chunk_budget_seconds"),
             "hold_warn_seconds": cfg.get("hold_warn_seconds"),
             "p2_fetch_timeout_seconds": cfg.get("p2_fetch_timeout_seconds"),
         },
@@ -852,6 +990,8 @@ def status() -> Dict:
         "channel_held": GATE.locked(),
         # 持闸时长/线程名/priority：谁把通道占住了、占了多久（无人持有为 null）
         "channel_hold": GATE.hold_info(),
+        # 通道隔离：P2 取数超预算且原生调用未返回（非 null 时任何调用都被快速拒绝）
+        "channel_quarantine": GATE.quarantine_info(),
         # 近 1 小时 P0 等闸超时次数：>0 即说明实盘主链被堵过
         "p0_timeouts_last_hour": GATE.p0_timeouts_last_hour(),
         "stats": GATE.stats(),

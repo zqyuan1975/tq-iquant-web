@@ -1037,6 +1037,56 @@ def test_run_multi_backtest_shares_post_analyses_chain():
 
 
 # ---------------------------------------------------------------------------
+# 实盘占用 TQ 通道时禁止回测（2026-12-25 18:23 事故）
+# ---------------------------------------------------------------------------
+def test_run_backtest_rejected_when_live_session_running(db_session, monkeypatch):
+    """实盘会话 running → 回测直接拒绝：不落失败记录、不进入取数、原因可读。"""
+    from core.services import live_service as ls
+    from core.tq.gate import TdxTaskBlocked
+
+    ps, _ = _seed(db_session)
+    monkeypatch.setattr(ls, "ENGINES", {3: object()})   # 只判注册表键（会话 3）
+    fetched = []
+    monkeypatch.setattr(
+        svc, "build_klines",
+        lambda *a, **kw: fetched.append(1) or _mock_klines())
+
+    result = svc.run_backtest(db_session, ps, _req(name="live_busy"))
+
+    assert result["status"] == "failed"
+    assert "实盘占用 TQ 通道" in result["error"] and "#3" in result["error"]
+    assert fetched == [], "实盘占用时必须不进入取数"
+    assert db_session.query(BacktestRecord).count() == 0, "不得落一条注定失败的记录"
+    # 该原因是「按规则不许跑」，与等闸超时/通道掉线区分
+    exc = TdxTaskBlocked(result["error"], priority=2, reason="live_session_running")
+    assert svc.tdx_connection_failed_message(exc) == result["error"]
+
+
+def test_build_klines_blocked_when_live_session_started_mid_run(db_session, monkeypatch):
+    """发起→取数之间刚启动实盘：取数阶段必须直接失败（收盘后闸的 P2 是放行的）。"""
+    from core.services import live_service as ls
+    from core.tq.gate import TdxTaskBlocked
+
+    ps, _ = _seed(db_session)
+    monkeypatch.setattr(ls, "ENGINES", {3: object()})
+    with pytest.raises(TdxTaskBlocked) as ei:
+        svc.build_klines(ps, date(2026, 7, 29), date(2026, 7, 31), db_session)
+    assert "实盘占用 TQ 通道" in str(ei.value)
+    assert ei.value.reason == "live_session_running"
+
+
+def test_build_klines_not_blocked_without_live_session(db_session, monkeypatch):
+    """无 running 会话（盘后）行为不变：照常进入取数（空池返回 {}）。"""
+    from core.services import live_service as ls
+
+    ps, _ = _seed(db_session)
+    monkeypatch.setattr(ls, "ENGINES", {})
+    # 空股票池 → 取数前短路返回 {}，不触 TQ（证明未被占用判据误挡）
+    monkeypatch.setattr(svc, "_pool_stocks", lambda *a, **kw: [])
+    assert svc.build_klines(ps, date(2026, 7, 29), date(2026, 7, 31), db_session) == {}
+
+
+# ---------------------------------------------------------------------------
 # 持续性检验：回测完成自动计算（与稳健性同点）+ 手动重算（同一实现）
 # ---------------------------------------------------------------------------
 def _fake_index_closes(codes, start, end, **kwargs):

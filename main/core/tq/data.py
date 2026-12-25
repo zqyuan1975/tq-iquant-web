@@ -6,8 +6,8 @@ import pandas as pd
 import polars as pl
 from typing import Any, Dict, List, Callable, Optional
 from .utils import (
-    get_tdx_lock, get_tq, P2, P3, current_priority, gate_config,
-    p2_fetch_timeout_seconds, parse_priority,
+    GATE, get_tdx_lock, get_tq, P2, P3, current_priority, gate_config,
+    p2_chunk_budget_seconds, p2_fetch_timeout_seconds, parse_priority,
     TDXConnectionError, TDXLockTimeout, TdxFetchTimeout,
 )
 
@@ -17,16 +17,22 @@ logger = logging.getLogger(__name__)
 def _call_with_time_limit(fn: Callable[[], Any], timeout: float, what: str) -> Any:
     """在独立线程里执行一次 P2/P3 取数，超过 ``timeout`` 秒抛 ``TdxFetchTimeout``。
 
-    背景（2026-12-25 实盘阻断）：``tqcenter.get_market_data(count=-1, 60 只/片)``
-    单次 RPC 卡死 >12 分钟不返回（tqcenter 侧 timeout_ms 实测不生效），P2 一直
-    持着不可重入的通道闸 → 全部 P0（会话启动/心跳/持仓/委托查询）等闸 30s 后
-    ``TDXLockTimeout``。TQ DLL 调用**不可中断**，Python 侧只能在总时限到达后
-    放弃等待：异常抛出后由 ``with get_tdx_lock(...)`` 的 finally 释放闸，上层按
-    「本轮取数失败」走既有重试（增量回测当日最多 3 次）。
+    背景（2026-12-25 18:23 实盘阻断）：``tqcenter.get_market_data(count=-1)`` 单次
+    RPC 卡死 >12 分钟不返回（tqcenter 侧 timeout_ms 实测不生效），P2 一直持着
+    不可重入的通道闸 → 全部 P0（会话启动/心跳/持仓/委托查询）等闸 30s 后
+    ``TDXLockTimeout``，通道被判离线并停买。
 
-    ``timeout <= 0`` 退回同步调用（旧行为）；P0 路径**不经过**本函数，30s 等闸
-    语义不变。残余风险：卡死的调用仍可能留在 DLL 内（无法回收），故这是兜底，
-    真正的隔离靠「重任务挪出实盘时段」。
+    **红线（本次修复核心）**：TQ DLL 调用**不可中断**，``join(timeout)`` 超时只是
+    Python 侧放弃等待，原生线程还在 DLL 里。若此时把闸交出去（含交给 P0），就会
+    有两个线程同时进同一个 DLL。所以超预算时必须：
+
+    1. 先 ``GATE.quarantine(worker, ...)`` 把通道置为隔离——隔离期间任何 acquire
+       （含 P0）都快速失败，而不是拿到闸；
+    2. 再抛 ``TdxFetchTimeout``；``with get_tdx_lock()`` 的 finally 照常 release，
+       但隔离态挡住所有后来者，直到该 worker 线程**真正返回**时由它自己解除。
+
+    ``timeout <= 0`` 退回同步调用（旧行为，仅应急）；P0 路径不经过本函数，
+    30s 等闸语义不变。
     """
     if timeout <= 0:
         return fn()
@@ -37,14 +43,22 @@ def _call_with_time_limit(fn: Callable[[], Any], timeout: float, what: str) -> A
             box["value"] = fn()
         except BaseException as exc:  # noqa: BLE001 — 原样回抛给调用方
             box["error"] = exc
+        finally:
+            # 原生调用真正返回（或抛错）后才解除隔离：这是「DLL 已不再被占用」
+            # 的唯一确证。卡死的调用永不返回 → 隔离一直生效（通道判不可用）。
+            GATE.release_quarantine(worker)
 
     worker = threading.Thread(target=_run, name="tq-fetch-%s" % what, daemon=True)
     worker.start()
     worker.join(timeout)
     if worker.is_alive():
+        GATE.quarantine(
+            worker, reason="%s 超过闸内预算 %.0fs 未返回" % (what, timeout))
         raise TdxFetchTimeout(
-            "TQ 取数（%s）超过总时限 %.0fs 仍未返回：已放弃等待并释放通道闸，"
-            "本轮按取数失败处理" % (what, timeout))
+            "TQ 取数预算超限（%s）：闸内预算 %.0fs 已用尽而原生调用仍未返回，"
+            "已放弃该片并中止本轮取数；通道进入隔离，卡住的原生调用返回前不再"
+            "放行任何 TQ 调用（含 P0），避免两个线程并发进入 DLL"
+            % (what, timeout))
     error = box.get("error")
     if error is not None:
         raise error
@@ -354,16 +368,28 @@ class TQData:
         return 0
 
     def _selection_fetch(self, fetch, stocks, level: int, chunk: int) -> pd.DataFrame:
-        """按片调用 ``fetch(part)`` 并纵向合并；空片跳过，全空返回空表。"""
+        """按片调用 ``fetch(part)`` 并纵向合并；空片跳过，全空返回空表。
+
+        P2 每片额外套闸内预算（``tq_gate.p2_chunk_budget_seconds``，默认 10s）：
+        财务/GP 取数同属 P2 后台重任务，不设上限同样会把 P0 等闸打穿；超预算即
+        放弃该片并中止本轮（通道进入隔离，见 ``_call_with_time_limit``）。
+        """
         if chunk <= 0:
             with get_tdx_lock(priority=level):
-                df = fetch(list(stocks))
+                if level == P2:
+                    df = _call_with_time_limit(
+                        lambda: fetch(list(stocks)),
+                        p2_chunk_budget_seconds(gate_config()), "P2 选股取数")
+                else:
+                    df = fetch(list(stocks))
             return df if isinstance(df, pd.DataFrame) else pd.DataFrame()
         frames = []
+        budget = p2_chunk_budget_seconds(gate_config())
         for i in range(0, len(stocks), chunk):
             part = list(stocks[i:i + chunk])
             with get_tdx_lock(priority=P2):
-                df = fetch(part)
+                df = _call_with_time_limit(
+                    lambda part=part: fetch(part), budget, "P2 选股分片")
             if isinstance(df, pd.DataFrame) and not df.empty:
                 frames.append(df)
         if not frames:
@@ -461,6 +487,11 @@ class TQData:
         P2（后台重任务）且股票数超过 ``tq_gate.p2_chunk_size`` 时**按票分片**：
         每片一次独立的加锁/放锁，片间 P0 实盘调用可插队——避免一次
         ``count=-1`` 全量取数长时间独占通道（2026-11-19 实测 >2 分钟）。
+
+        P2 的**单片闸内预算**为 ``tq_gate.p2_chunk_budget_seconds``（默认 10s）：
+        分片与非分片两条路都套同一预算，保证 P2 任何一次持闸都短于 P0 的 30s
+        等闸上限（2026-12-25 18:23 事故即单片 120s 打穿 P0）。超预算即中止本轮，
+        通道隔离到卡住的原生调用返回（见 ``_call_with_time_limit``）。
         """
         level = current_priority() if priority is None else parse_priority(priority)
         cfg = gate_config()
@@ -472,12 +503,16 @@ class TQData:
             return self._history_raw_chunked(
                 stocks, periods, start, end, dividend_type, count, chunk)
         with get_tdx_lock(priority=level):
-            if level in (P2, P3):
-                # 重任务兜底总时限：DLL 卡死不返回时放弃等待并释放闸（P0 不受影响）
+            if level == P2:
                 return _call_with_time_limit(
                     lambda: self._load_history_raw(
                         stocks, periods, start, end, dividend_type, count),
-                    p2_fetch_timeout_seconds(cfg), "P2/P3 批量行情")
+                    p2_chunk_budget_seconds(cfg), "P2 批量行情")
+            if level == P3:
+                return _call_with_time_limit(
+                    lambda: self._load_history_raw(
+                        stocks, periods, start, end, dividend_type, count),
+                    p2_fetch_timeout_seconds(cfg), "P3 分钟兜底")
             return self._load_history_raw(stocks, periods, start, end, dividend_type, count)
 
     def _history_raw_chunked(
@@ -489,20 +524,21 @@ class TQData:
         列序保持入参 ``stocks`` 顺序；某片异常时沿用 ``_load_history_raw`` 的逐股兜底
         与 ``skipped_stocks`` 语义，最终一次性回填。
 
-        每片另有 Python 侧总时限（``tq_gate.p2_fetch_timeout_seconds``）：DLL 卡死
-        不返回时抛 :class:`TdxFetchTimeout`，由 ``with`` 的 finally 释放闸，避免
-        后台任务独占通道导致实盘 P0 全部等闸超时（2026-12-25 实盘阻断根因）。
+        每片的闸内预算 = ``tq_gate.p2_chunk_budget_seconds``（默认 10s，必须小于
+        P0 等闸上限）：某片超预算即放弃该片、**停止本轮取数**并抛
+        :class:`TdxFetchTimeout`（回测据此如实 failed）。超预算时原生调用仍在
+        DLL 内，通道随之进入隔离，不会把闸交给 P0（2026-12-25 红线）。
         """
         merged: Dict[str, dict] = {}
         skipped: List[str] = []
-        timeout = p2_fetch_timeout_seconds(gate_config())
+        budget = p2_chunk_budget_seconds(gate_config())
         for i in range(0, len(stocks), chunk):
             part = stocks[i:i + chunk]
             with get_tdx_lock(priority=P2):
                 one = _call_with_time_limit(
                     lambda part=part: self._load_history_raw(
                         part, periods, start, end, dividend_type, count),
-                    timeout, "P2 行情分片")
+                    budget, "P2 行情分片")
             skipped.extend(self.skipped_stocks)
             for period, fields in (one or {}).items():
                 bucket = merged.setdefault(period, {})

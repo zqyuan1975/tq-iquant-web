@@ -21,11 +21,13 @@ from sqlalchemy.pool import StaticPool
 from core.models import (
     Base, Formula, FormulaSignal, PortfolioStrategy, StockPool, StockPoolStock,
     Strategy, BacktestRecord, BacktestRunGroup,
+    ParamPerturbRun, WalkForwardRun,
 )
 from core.services import backtest_service as svc
 from core.services import incremental_backtest as ib
 from core.services import param_perturb_service as pp
 from core.services import walk_forward_service as wf
+from core.tq.gate import TdxTaskBlocked
 
 
 @pytest.fixture
@@ -300,3 +302,132 @@ def test_snapshot_and_params_fingerprint_include_exit_mode(db_session):
         ps, "front", db_session, exit_mode="hybrid", time_stop_bars=12)
     assert live_fp["hash"] != hybrid_fp["hash"]
     assert live_fp["parts"]["params"] != hybrid_fp["parts"]["params"]
+
+
+# ---------------------------------------------------------------------------
+# 5. 实盘占用 / 通道被拒：walk-forward 与参数微扰按 failed → 409 处理
+#    （2026-12-25：与单组合 run_backtest 同语义，不得吞成「全窗/全轮出错」）
+# ---------------------------------------------------------------------------
+_LIVE_BUSY = "实盘占用 TQ 通道：实盘会话 #3 正在运行，…请盘后执行"
+
+
+def _wf_req():
+    # 3 个窗口（2020-2024 / 2021-2025 / 2022-2026），用于证明「整轮立刻终止」
+    return SimpleNamespace(
+        name="wf", start_date=date(2020, 1, 1), end_date=date(2026, 1, 1),
+        train_years=3, test_years=1, oos_gate_min_ratio=0.5,
+        dividend_mode="front", evaluation_profile="absolute",
+        daily_loss_basis=None, exit_mode="live", time_stop_bars=None,
+    )
+
+
+def _pp_req():
+    return SimpleNamespace(
+        name="pp", start_date=date(2026, 7, 29), end_date=date(2026, 7, 31),
+        perturb_pct=0.1, dividend_mode="front", evaluation_profile="absolute",
+        daily_loss_basis=None, exit_mode="live", time_stop_bars=None,
+    )
+
+
+def test_walk_forward_preflight_rejection_aborts_run(db_session, monkeypatch):
+    """子回测发起前被拒（实盘占用）→ 整轮中止、run 标 failed、上抛 409 语义。"""
+    ps, _, _ = _seed(db_session)
+    calls = []
+
+    def _rejected(db, ps, req, **kw):
+        calls.append(1)
+        return {"status": "failed", "error": _LIVE_BUSY}
+
+    monkeypatch.setattr(wf, "run_backtest", _rejected)
+    with pytest.raises(TdxTaskBlocked) as ei:
+        wf.run_walk_forward(db_session, ps, _wf_req())
+
+    assert _LIVE_BUSY in str(ei.value)
+    assert len(calls) == 1, "整轮必须立刻终止，不得把拒绝吞成「单窗出错」跑完所有窗口"
+    run = (db_session.query(WalkForwardRun)
+           .order_by(WalkForwardRun.id.desc()).first())
+    assert run is not None and run.status == "failed"
+    assert _LIVE_BUSY in (run.error_message or "")
+    assert run.completed_at is not None
+
+
+def test_walk_forward_child_blocked_mid_run_marks_run_failed(db_session, monkeypatch):
+    """发起后、运行中才启动实盘（取数阶段抛 TdxTaskBlocked）→ run failed + 上抛。"""
+    ps, _, _ = _seed(db_session)
+
+    def _blocked(db, ps, req, **kw):
+        raise TdxTaskBlocked(_LIVE_BUSY, priority=2, reason="live_session_running")
+
+    monkeypatch.setattr(wf, "run_backtest", _blocked)
+    with pytest.raises(TdxTaskBlocked):
+        wf.run_walk_forward(db_session, ps, _wf_req())
+    run = (db_session.query(WalkForwardRun)
+           .order_by(WalkForwardRun.id.desc()).first())
+    assert run.status == "failed" and _LIVE_BUSY in (run.error_message or "")
+
+
+def test_param_perturb_preflight_rejection_aborts_run(db_session, monkeypatch):
+    """基准轮即被拒 → 不再跑任何扰动轮，run 标 failed 并上抛。"""
+    ps, _, _ = _seed(db_session)
+    calls = []
+
+    def _rejected(db, ps, req, **kw):
+        calls.append(1)
+        return {"status": "failed", "error": _LIVE_BUSY}
+
+    monkeypatch.setattr(pp, "run_backtest", _rejected)
+    with pytest.raises(TdxTaskBlocked):
+        pp.run_param_perturb(db_session, ps, _pp_req())
+
+    assert len(calls) == 1, "基准轮被拒后不得继续跑扰动轮"
+    run = (db_session.query(ParamPerturbRun)
+           .order_by(ParamPerturbRun.id.desc()).first())
+    assert run.status == "failed" and _LIVE_BUSY in (run.error_message or "")
+
+
+def test_param_perturb_child_blocked_mid_run_marks_run_failed(db_session, monkeypatch):
+    ps, _, _ = _seed(db_session)
+
+    def _blocked(db, ps, req, **kw):
+        raise TdxTaskBlocked(_LIVE_BUSY, priority=2, reason="live_session_running")
+
+    monkeypatch.setattr(pp, "run_backtest", _blocked)
+    with pytest.raises(TdxTaskBlocked):
+        pp.run_param_perturb(db_session, ps, _pp_req())
+    run = (db_session.query(ParamPerturbRun)
+           .order_by(ParamPerturbRun.id.desc()).first())
+    assert run.status == "failed" and _LIVE_BUSY in (run.error_message or "")
+
+
+def test_walk_forward_route_returns_409_on_live_occupancy(db_session, monkeypatch):
+    """路由口径与单组合一致：failed dict → body-code 409 + 可读原因。"""
+    from core.api import backtest as bt_api
+
+    ps, _, _ = _seed(db_session)
+    monkeypatch.setattr(
+        bt_api, "_svc_run_walk_forward",
+        lambda db, ps, req: {"status": "failed", "error": _LIVE_BUSY})
+    req = bt_api.WalkForwardRequest(
+        portfolio_strategy_id=ps.id, name="wf",
+        start_date=date(2020, 1, 1), end_date=date(2026, 1, 1))
+    resp = bt_api.run_walk_forward(req, db=db_session)
+    assert resp["code"] == 409
+    assert _LIVE_BUSY in resp["message"]
+
+
+def test_param_perturb_route_returns_409_when_child_blocked(db_session, monkeypatch):
+    """运行中才启动实盘（抛 TdxTaskBlocked）→ 路由 409，不是 500。"""
+    from core.api import backtest as bt_api
+
+    ps, _, _ = _seed(db_session)
+
+    def _blocked(db, ps, req):
+        raise TdxTaskBlocked(_LIVE_BUSY, priority=2, reason="live_session_running")
+
+    monkeypatch.setattr(bt_api, "_svc_run_param_perturb", _blocked)
+    req = bt_api.ParamPerturbRequest(
+        portfolio_strategy_id=ps.id, name="pp",
+        start_date=date(2026, 7, 29), end_date=date(2026, 7, 31))
+    resp = bt_api.run_param_perturb(req, db=db_session)
+    assert resp["code"] == 409
+    assert _LIVE_BUSY in resp["message"]
