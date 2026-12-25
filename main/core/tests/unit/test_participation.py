@@ -175,6 +175,51 @@ def test_no_history_fails_open_with_event(tmp_path):
 # 2. 跨日累积 / 过期
 # --------------------------------------------------------------------------
 
+def test_same_day_bar_retries_charge_one_trading_day(tmp_path):
+    """分钟周期同一交易日的多根 bar 重试：只扣一天预算，切片量不重复使用。
+
+    分钟策略的残量会回队、当日每根 bar 都再调一次 ``fill``。旧实现每次调用都
+    ``days_used += 1`` 并从当日第一根切片重读 → max_days 被当成 bar 数消耗，
+    且同一交易日的额度/切片量被重复发放（一天成交远超当日上限）。
+    """
+    write_minute_file(tmp_path, CODE, five_min_rows(D2) + five_min_rows(D3), "lc5")
+    book = _book(tmp_path, ref={(CODE, D2): 10000, (CODE, D3): 10000},
+                 cfg=_cfg(max_days=3))
+    order = _order(5000)
+    order.participation_origin_qty = 5000
+    order.participation_first_day = D2
+    log = _FillLog()
+
+    o1 = book.fill(order=order, day=D2, day_volume=100000, day_open=None,
+                   lot=100, fill_fn=log, bar_time=datetime(2026, 7, 30, 9, 35))
+    assert (o1.filled_qty, o1.remaining, o1.days_used) == (1000, 4000, 1)
+    assert o1.status == "deferred"
+
+    # 同日后续 bar 重试（引擎会把残量与已用天数写回订单）
+    order.quantity = o1.remaining
+    order.participation_days_used = o1.days_used
+    o2 = book.fill(order=order, day=D2, day_volume=100000, day_open=None,
+                   lot=100, fill_fn=log, bar_time=datetime(2026, 7, 30, 9, 40))
+    assert o2.filled_qty == 0              # 当日额度已用尽：切片量不重复发放
+    assert o2.days_used == 1               # 同一交易日不重复扣预算
+    assert o2.remaining == 4000
+
+    # 再试一次仍然只扣一天（多根 bar 重试不会把 max_days 当 bar 数消耗）
+    order.participation_days_used = o2.days_used
+    o2b = book.fill(order=order, day=D2, day_volume=100000, day_open=None,
+                    lot=100, fill_fn=log, bar_time=datetime(2026, 7, 30, 9, 45))
+    assert (o2b.filled_qty, o2b.days_used) == (0, 1)
+
+    # 次一交易日才继续扣预算（残量仍按交易日顺延）
+    order.participation_days_used = o2b.days_used
+    o3 = book.fill(order=order, day=D3, day_volume=100000, day_open=None,
+                   lot=100, fill_fn=log, bar_time=datetime(2026, 7, 31, 9, 35))
+    assert (o3.filled_qty, o3.remaining, o3.days_used) == (1000, 3000, 2)
+    # 全天累计成交 = 2000 股 = 2 个交易日 × 当日上限 1000，不因同日重试多成交
+    assert book.result()["filled_qty"] == 2000
+    assert sum(q for q, _p, _v in log.calls) == 2000
+
+
 def test_cross_day_accumulation_then_expire(tmp_path):
     """残量逐日顺延：D2/D3 各 1000 股，D4 达 max_days=3 → 作废并留痕。"""
     write_minute_file(tmp_path, CODE,

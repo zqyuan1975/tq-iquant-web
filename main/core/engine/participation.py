@@ -436,6 +436,12 @@ class ParticipationBook:
         self._reserved: Dict[Tuple[int, str], Decimal] = {}
         #: (策略, 代码, 首日) → 信号级统计（成交天数/股数）
         self._signals: Dict[tuple, dict] = {}
+        #: 信号 → 当日进度（2026-12-25）：``{"day", "charged", "cap_used",
+        #: "next_slice"}``。分钟周期策略同一交易日会被多根 bar 反复调用 ``fill``，
+        #: 旧实现每次都 ``days_used += 1`` 并把当日额度/切片从零重发——max_days 被
+        #: 当 bar 数消耗，且同一天的切片量被重复使用。这里按 (信号, 交易日) 记账：
+        #: 一天只消耗一次额度、已尝过的切片不再重复计量。换日即重置，信号结项即丢弃。
+        self._day_state: Dict[tuple, dict] = {}
         self._stats = {
             "fill_days": 0,
             "defer_days": 0,
@@ -543,12 +549,15 @@ class ParticipationBook:
             }
             self._signals[key] = item
         item["last_day"] = day
+        item["_key"] = key
         return item
 
     def _close_signal(self, item: dict, status: str) -> None:
         if item is None or item["status"] != "open":
             return
         item["status"] = status
+        # 信号结项 → 丢弃「当日进度」（同 key 的新信号从零开始计额度/切片）
+        self._day_state.pop(item.get("_key"), None)
         days = max(int(item["fill_days"]), 1)
         if item.get("side") == "SELL":
             self._sell_fill_days_per_signal.append(days)
@@ -600,6 +609,17 @@ class ParticipationBook:
         item = self._signal(order, day, side_key)
         days_used = int(getattr(order, "participation_days_used", 0) or 0)
         origin_qty = remaining
+        # 当日进度（2026-12-25）：分钟周期策略同一交易日会被多根 bar 再次调用本方法
+        # （残量回队后每根 bar 重试）。按 (信号, 交易日) 记账，保证：
+        #   - ``charged``   一天只消耗一天顺延预算（max_days 语义是交易日，不是 bar）；
+        #   - ``cap_used``  当日额度余额跨调用累计，同一天不会把额度重新发一遍；
+        #   - ``next_slice`` 已尝过的切片不再重试，切片量不会被同一交易日重复使用。
+        # 换日即重置；停牌/无数据（不消耗天数）的分支不落盘 charged，语义不变。
+        day_state = self._day_state.get(item["_key"])
+        if day_state is None or day_state.get("day") != day:
+            day_state = {"day": day, "charged": False, "cap_used": 0,
+                         "next_slice": 0}
+            self._day_state[item["_key"]] = day_state
 
         # 父订单累计上限裁剪（见 docstring；仅 BUY 有单笔金额上限语义）
         if not is_sell:
@@ -740,7 +760,9 @@ class ParticipationBook:
             )
             qty = remaining
             if day_cap is not None:
-                qty = min(qty, day_cap)
+                # 当日额度余额（跨同一天的多次调用累计）：同一交易日的切片量不得
+                # 因「回队后按当日开盘价重来」而被重复使用。
+                qty = min(qty, max(day_cap - int(day_state["cap_used"]), 0))
             # v2：日级额度是唯一约束。此前这里还乘了一次「ratio × 当日全天量」，
             # 既重复乘比例，又用了**当日**成交量（开盘时不可知的未来信息）。
             qty = qty // lot * lot
@@ -749,14 +771,19 @@ class ParticipationBook:
                 if trade is not None:
                     filled = int(getattr(trade, "quantity", 0) or 0)
                     trades = 1 if filled > 0 else 0
+                    day_state["cap_used"] = int(day_state["cap_used"]) + filled
                     last_price = getattr(trade, "price", None) or day_open
                     # 如实标注：这条路径是「按当日开盘价单笔成交」，不是
                     # (O+H+L+C)/4 兜底，故记 open（旧代码误记成 ohlc4）。
                     self._price_source["open"] += 1
         else:
-            cap_used = 0
+            # 当日额度已用量跨调用累计（见 day_state 说明）
+            cap_used = int(day_state["cap_used"])
             n_slices = len(slices)
             for idx, sl in enumerate(slices):
+                if idx < int(day_state["next_slice"]):
+                    continue          # 本交易日已尝过的切片不重复计量
+                day_state["next_slice"] = idx + 1
                 if remaining <= 0:
                     break
                 if sl.volume <= 0:
@@ -836,6 +863,8 @@ class ParticipationBook:
                 trades += 1
                 last_price = getattr(trade, "price", None) or sl.price
                 self._price_source[sl.price_source] += 1
+            # 当日额度已用量落回进度账（同一天后续 bar 重试时从这里续算）
+            day_state["cap_used"] = int(cap_used)
 
         self._stats[pre + "fill_trades"] += trades
         self._stats[pre + "filled_qty"] += filled
@@ -871,7 +900,12 @@ class ParticipationBook:
             return FillOutcome("filled", filled, 0, days_used, trades)
 
         # 残量顺延：本日「实际尝试过」才消耗一天预算（停牌/无数据已在上面 return）
-        days_used += 1
+        # 分钟周期策略同一天会被多根 bar 反复调用本方法（残量回队后每根 bar 重试）：
+        # 交易日预算**当天只扣一次**，否则 max_days 会被 bar 数吃掉（5m 一天 48 根
+        # bar 就能把 max_days=2 耗光）。停牌/无数据日并未走到这里，不计天数不变。
+        if not day_state["charged"]:
+            days_used += 1
+            day_state["charged"] = True
         if all_rejected and filled == 0:
             # 当日全脏根：不成交也不退化为开盘价单笔，按正常交易日顺延（耗一天）
             self._stats["minute_slice_rejected_all_days"] += 1
