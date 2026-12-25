@@ -38,7 +38,7 @@ from ..model import (
 LAYER = "data"
 
 #: 分钟库 schema 版本（core/services/minute_download/store.py 的 SCHEMA_VERSION）
-MINUTE_SCHEMA_VERSION = "3"
+MINUTE_SCHEMA_VERSION = "4"
 #: 分钟库陈旧阈值（自然日）
 MINUTE_STALE_DAYS = 5
 #: 本地 .lc1 分钟文件 mtime 落后阈值（与 native_minute.LOCAL_MINUTE_STALE_DAYS 一致）

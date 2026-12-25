@@ -198,9 +198,20 @@ def test_minute_schema_v2_is_hint_not_risk(tmp_path):
 
 
 def test_minute_schema_ok(tmp_path):
+    """已迁移到 4（含 quality 列）的库：schema 项不报任何问题。"""
     store = tmp_path / "data" / "minute_store.sqlite3"
-    _make_minute_store(store)
+    _make_migrated_minute_store(store)
     assert db.check_minute_schema(_paths(tmp_path)) == []
+
+
+def test_minute_schema_v3_still_reported(tmp_path):
+    """未迁移的 3 仍按原逻辑报：库内与代码期望（4）不一致 → RISK。"""
+    store = tmp_path / "data" / "minute_store.sqlite3"
+    _make_minute_store(store, version="3")
+    findings = db.check_minute_schema(_paths(tmp_path))
+    assert [f.code for f in findings] == ["minute_schema_version"]
+    assert findings[0].severity == RISK
+    assert "'4'" in findings[0].detail
 
 
 def test_gap_ledger_flags_uncovered_codes_and_judgement_gaps(tmp_path):
