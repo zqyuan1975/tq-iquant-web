@@ -43,7 +43,7 @@
 | `logging.daily_rotate` | 日志按日切割；默认走 10MB×5 轮转 |
 | `notify.sound.enabled` | 本地提示音（默认关，路径留空=系统提示音） |
 | `tq_trade.deferred_release_ensure_fill` | 顺延单「保证成交」口径（默认关，可复现优先） |
-| `tq_trade.intraday_mismatched_risk_enabled` | 错周期 bar 跑风控的全局默认（自 2026-11-20 起只认会话级设置） |
+| `tq_trade.intraday_mismatched_risk_enabled` | 错周期 bar 跑风控的全局键（**自 2026-11-20 起已废弃、不参与会话判定**，仅兼容保留；只认会话级设置，`NULL`＝关） |
 | `tq_trade.params_drift_block` | 参数漂移从告警升级为 409 阻断（默认只告警） |
 | `upgrade.enabled` | 升级校验（默认关；`require_backup=true` 保留） |
 
