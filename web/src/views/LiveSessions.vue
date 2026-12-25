@@ -2979,6 +2979,9 @@ async function refreshBridgeOnline() {
     const d = await getLiveSession(id)
     if (activeSessionId !== id) return  // 在途期间已切走 → 丢弃
     bridgeOnline.value = typeof d?.bridge_online === 'boolean' ? d.bridge_online : null
+    // 账户快照随 15s 轮询补拉：会话启动首采在数秒内落库，卡片能从「采集中」
+    // 自动切换为真实数字（旧实现只在进入工作台时拉一次，需二次进入才看到）。
+    accountSnapshots.value = { ...accountSnapshots.value, [id]: d?.account_snapshot ?? null }
     minuteSource.value = (d as any)?.minute_source ?? null
     minuteRoute.value = (d as any)?.minute_route ?? null
     minuteCoverage.value = (d as any)?.minute_coverage ?? null

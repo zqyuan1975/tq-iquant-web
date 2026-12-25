@@ -1151,6 +1151,9 @@ class LiveEngine:
         self._engine_key = engine_key
         self._acct_snap_interval = account_snapshot_interval
         self._last_acct_capture = 0.0
+        # 账户快照采集互斥（2026-12-25）：会话启动的首采与 deals 节拍定时轮
+        # 可能在不同线程同时到期，非阻塞抢锁保证同一时刻只有一份快照在写。
+        self._acct_capture_lock = threading.Lock()
         # 资金释放补放：deals 短节拍里按 30s 节流复核；截止日只处理一次。
         # 均可在 config.yaml 的 tq_trade 覆盖（改 09:35 即严格继承回测 next-open）：
         #   fund_release_deadline / fund_release_buffer_pct / fund_release_check_seconds
@@ -1749,6 +1752,8 @@ class LiveEngine:
         self._task: Optional[asyncio.Task] = None
         # G5：/deals 回填轮询的独立任务（与主循环并行，见 _deals_loop）
         self._deals_task: Optional[asyncio.Task] = None
+        # 账户全貌首采任务（2026-12-25）：start() 即触发一次，不等 60s 采集节拍
+        self._first_acct_task: Optional[asyncio.Task] = None
         # 审计 #3：_loop 的同步阻塞 I/O（heartbeat/poll/_maybe_daily_*，全用同步
         # httpx.Client）整轮丢到此单 worker 线程执行——事件循环不再被阻塞 I/O 冻结。
         # max_workers=1 让主循环 tick 严格串行：signal_cache / 行情缓存等主池私有状态
@@ -2145,6 +2150,14 @@ class LiveEngine:
         self._deals_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="live-deals"
         )
+        # 账户全貌首采（2026-12-25）：会话启动即异步采一次，不等 60s 采集节拍。
+        # QMT/掘金通道节拍是 60s，旧行为要等 _sync_startup（全池行情预热）结束、
+        # deals 首轮到期后才有快照 → 工作台启动后最长约 1 分钟停在「采集采集中」。
+        # 丢到 deals 独立池异步执行：不阻塞 start/心跳闸；采集失败按既有跳过/告警
+        # 逻辑处理，绝不向 start 抛错。alert 模式原本不做账户采集，保持不触发。
+        if self.execution_mode != "alert" and self._acct_snap_interval > 0:
+            self._first_acct_task = asyncio.create_task(
+                self._first_account_capture())
         # 外部信号轮询独立池（同 deals 池语义：不占主 worker、也不与 deals 抢
         # /deals 回填）；只有配置了 signal_file_path 才会起任务。
         if self._signal_executor is not None:
@@ -2410,6 +2423,16 @@ class LiveEngine:
             except Exception:  # noqa: BLE001
                 logger.exception("deals loop task ended with error on stop")
             self._deals_task = None
+        if self._first_acct_task is not None:
+            self._first_acct_task.cancel()
+            try:
+                await self._first_acct_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:  # noqa: BLE001
+                logger.exception(
+                    "first account snapshot task ended with error on stop")
+            self._first_acct_task = None
         if self._signal_task is not None:
             self._signal_task.cancel()
             try:
@@ -7054,6 +7077,25 @@ class LiveEngine:
                     self.session_id)
         return submitted
 
+    async def _first_account_capture(self) -> None:
+        """会话启动首采：立即异步采集一次账户快照（只跑一次，不等 60s 节拍）。
+
+        与 ``_deals_loop`` 的定时采集共用 ``_capture_account_snapshot_tick``
+        （节流 + 非阻塞互斥）：首采成功即落库供工作台读取；失败只记日志，
+        按既有「跳过本轮 + 缺失告警」逻辑由后续定时轮重试，绝不影响启动结果。
+        """
+        try:
+            await asyncio.get_running_loop().run_in_executor(
+                self._deals_executor,
+                functools.partial(self._capture_account_snapshot_tick, True),
+            )
+        except asyncio.CancelledError:
+            raise
+        except Exception:  # noqa: BLE001 — 辅助链路失败不得反噬 start
+            logger.exception(
+                "first account snapshot capture error (session %s)",
+                self.session_id)
+
     async def _deals_loop(self) -> None:
         """G5：/deals 成交回报回填的独立轮询（自适应，下限 deals_poll_interval=5s）。
 
@@ -7445,19 +7487,15 @@ class LiveEngine:
                         "snapshot synth sample error (session %s)", self.session_id)
             # 账户全貌快照采集（per-channel 节流）：落库 + 外部持仓导入 +
             # 真实可用资金缓存。失败仅告警——辅助链路不阻断回填主职责。
+            # 节流/互斥/会话关闭都在 _capture_account_snapshot_tick 内统一处理
+            # （与 start 首采共用，避免两处并发写同一份快照）。
             if self._acct_snap_interval > 0:
-                nowm = time.monotonic()
-                if nowm - self._last_acct_capture >= self._acct_snap_interval:
-                    self._last_acct_capture = nowm
-                    db_cap = self._db_session_factory()
-                    try:
-                        self._capture_account_snapshot(db_cap)
-                    except Exception:  # noqa: BLE001
-                        logger.exception(
-                            "account snapshot capture error (session %s)",
-                            self.session_id)
-                    finally:
-                        db_cap.close()
+                try:
+                    self._capture_account_snapshot_tick()
+                except Exception:  # noqa: BLE001
+                    logger.exception(
+                        "account snapshot capture error (session %s)",
+                        self.session_id)
             with self._book_lock:
                 self._consume_execution_receipts()
                 converged_ids = self._poll_deals() or []
@@ -8051,6 +8089,31 @@ class LiveEngine:
             "message": ("外部现金流 %s 已计入组合 %s 虚拟账本（净值/回撤/日亏按"
                         "剔除累计净流入口径）" % (fmt_money(amount), portfolio_id)),
         })
+        return True
+
+    def _capture_account_snapshot_tick(self, force: bool = False) -> bool:
+        """单次账户快照采集（节流 + 非阻塞互斥）；返回本轮是否真正执行采集。
+
+        ``force=True`` 用于会话启动首采：跳过采集节流、立即采一次。
+        deals 定时轮与启动首采可能在不同线程同时到期，非阻塞抢锁，抢不到即
+        跳过本轮（不排队、不重复写同一份快照/重复导入外部持仓）。
+        """
+        if self._acct_snap_interval <= 0:
+            return False
+        nowm = time.monotonic()
+        if not force and nowm - self._last_acct_capture < self._acct_snap_interval:
+            return False
+        if not self._acct_capture_lock.acquire(blocking=False):
+            return False
+        try:
+            self._last_acct_capture = nowm
+            db_cap = self._db_session_factory()
+            try:
+                self._capture_account_snapshot(db_cap)
+            finally:
+                db_cap.close()
+        finally:
+            self._acct_capture_lock.release()
         return True
 
     def _capture_account_snapshot(self, db: Session) -> None:

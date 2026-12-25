@@ -8,7 +8,9 @@
 """
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
+import asyncio
 import json
+import threading
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -2074,3 +2076,114 @@ def test_recover_uses_seam_anchor_and_ignores_daily_price_drift():
 
 
 
+
+
+# ---- 启动首采（2026-12-25）：立即触发 / 失败不影响启动 / 与定时轮不重入 ----
+
+def _snapshot_count(factory) -> int:
+    db = factory()
+    try:
+        return db.query(LiveAccountSnapshot).count()
+    finally:
+        db.close()
+
+
+def test_start_triggers_first_account_capture_without_waiting_interval():
+    """会话启动即采一次：全池预热(_sync_startup)还没结束就已落库。
+
+    旧行为：QMT/掘金通道 60s 节拍要等 _sync_startup 结束 + deals 首轮到期，
+    工作台启动后最长约 1 分钟停在「账户快照采集中」。
+    """
+    factory, _ = _db_factory()
+    port, _ = _portfolio_single()
+    disp = _AcctDispatcher(
+        positions=_real_positions(),
+        asset={"total_asset": 300000.0, "available": 123456.78,
+               "market_value": 72324.0},
+    )
+    engine = _mk_engine(disp, factory, port, engine_key="iquant",
+                        account_snapshot_interval=60.0)
+    # 挂起 _sync_startup 模拟 QMT/掘金全池预热：首采必须在其完成前跑完
+    gate = threading.Event()
+    sync_calls = []
+    engine._sync_startup = lambda: (sync_calls.append(1), gate.wait(10.0))
+    # 用事件观察首采完成（不并发查同一份 :memory: 连接，否则会干扰采集事务）
+    captured = threading.Event()
+    orig_capture = engine._capture_account_snapshot
+
+    def _wrapped_capture(db):
+        try:
+            orig_capture(db)
+        finally:
+            captured.set()
+
+    engine._capture_account_snapshot = _wrapped_capture
+
+    async def drive():
+        task = asyncio.create_task(engine.start())
+        deadline = asyncio.get_event_loop().time() + 5.0
+        while not captured.is_set() and asyncio.get_event_loop().time() < deadline:
+            await asyncio.sleep(0.02)
+        assert captured.is_set()        # 首采已完成
+        assert sync_calls == [1]        # start 已进入预热
+        assert not gate.is_set()        # 预热仍挂着 → 首采不等预热结束
+        gate.set()
+        await task
+        assert engine._running is True
+        await engine.stop()
+        assert _snapshot_count(factory) == 1
+
+    asyncio.run(drive())
+
+
+def test_first_capture_failure_does_not_break_start():
+    """首采抛异常只记日志：start 照常成功、会话 running，任务无未处理异常。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio_single()
+    disp = _AcctDispatcher(positions=_real_positions())
+    engine = _mk_engine(disp, factory, port, engine_key="goldminer",
+                        account_snapshot_interval=60.0)
+    engine._sync_startup = lambda: None
+
+    def _boom(db):
+        raise RuntimeError("bridge query failed")
+
+    engine._capture_account_snapshot = _boom
+
+    async def drive():
+        await engine.start()
+        assert engine._running is True
+        task = engine._first_acct_task
+        assert task is not None
+        await asyncio.wait({task}, timeout=5.0)
+        assert task.done()
+        assert task.exception() is None
+        await engine.stop()
+
+    asyncio.run(drive())
+    assert _snapshot_count(factory) == 0
+
+
+def test_first_capture_and_timer_tick_do_not_reenter():
+    """首采与 deals 定时轮并发：非阻塞互斥，锁被占时直接跳过（不查账户/不写库）。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio_single()
+    disp = _AcctDispatcher(positions=_real_positions())
+    engine = _mk_engine(disp, factory, port, engine_key="iquant",
+                        account_snapshot_interval=60.0)
+
+    # 模拟「首采正在进行」：锁被占 → 定时轮与并发的首采都不重入
+    assert engine._acct_capture_lock.acquire(blocking=False)
+    try:
+        assert engine._capture_account_snapshot_tick(force=True) is False
+        engine._tick_deals()
+        assert disp.get_positions_calls == 0
+        assert _snapshot_count(factory) == 0
+    finally:
+        engine._acct_capture_lock.release()
+
+    # 锁释放后首采成功落库；60s 节拍内的下一次定时轮被节流，不重复写同一份快照
+    assert engine._capture_account_snapshot_tick(force=True) is True
+    assert _snapshot_count(factory) == 1
+    engine._tick_deals()
+    assert _snapshot_count(factory) == 1
