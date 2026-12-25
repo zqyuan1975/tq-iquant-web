@@ -434,14 +434,18 @@ class BarPoller:
         return bool(getattr(self._dispatcher, "supports_historical_quote", False))
 
     def _fetch_bars_by_code(self, count_override: Optional[int] = None) -> Dict[str, list]:
-        """一轮行情拉取：dispatcher 支持批量（supports_batch_quote，仅 TdxTqDispatcher）
-        时一次 query_quotes_batch 取全部股票；否则逐只 query_quote。
+        """一轮行情拉取：dispatcher **声明支持批量且真实现了** ``query_quotes_batch``
+        时一次批量取全部股票；否则逐只 ``query_quote``。
+
+        两个条件缺一不可：只声明没实现（如包装层谎报能力）属结构性不支持，
+        直接走逐只路径——不再制造一次 ``AttributeError`` 和一条「批量行情不可用」
+        告警；只有真跑到批量调用且**运行时**失败/返回空，才回退逐只（与逐只
+        100% 等价，QMT/ths 行为不变），warning 只记一次防刷屏。
 
         ``count_override``（P2-6）：断线恢复补派时按缺口长度临时放大拉取根数
         （不小于构造时的 count），只影响本轮窗口，不改常态节拍。
 
-        返回 {code: [bar, ...]}。批量调用异常/返回空 → 回退逐只路径（与逐只
-        100% 等价，QMT/ths 行为不变），warning 只记一次防刷屏。
+        返回 {code: [bar, ...]}。
         """
         count = self._count
         if count_override is not None and self.supports_backfill:
@@ -449,10 +453,11 @@ class BarPoller:
                 count = max(self._count, int(count_override))
             except (TypeError, ValueError):
                 count = self._count
-        if getattr(self._dispatcher, "supports_batch_quote", False):
+        batch_call = getattr(self._dispatcher, "query_quotes_batch", None)
+        if (getattr(self._dispatcher, "supports_batch_quote", False)
+                and callable(batch_call)):
             try:
-                batch = self._dispatcher.query_quotes_batch(
-                    self._stock_codes, self._period, count)
+                batch = batch_call(self._stock_codes, self._period, count)
                 if batch:
                     return batch
                 reason = "批量返回空"

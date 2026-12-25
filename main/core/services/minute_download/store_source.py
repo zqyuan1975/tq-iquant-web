@@ -53,7 +53,6 @@ def _parse_updated_at(value) -> Optional[datetime]:
 class StoreFirstMinuteDispatcher:
     """``NativeMinuteDispatcher`` 的优先读包装（默认关闭，可无残留回退）。"""
 
-    supports_batch_quote = True
     bars_explicitly_completed = True
 
     def __init__(
@@ -96,6 +95,33 @@ class StoreFirstMinuteDispatcher:
         }
 
     @property
+    def supports_batch_quote(self) -> bool:
+        """如实转述内层批量能力：内层**实现了** ``query_quotes_batch`` 且**声明**
+        支持，才为 True。
+
+        此前硬编码 ``True`` 的后果：QMT 内层是 ``HttpBridgeDispatcher``（无批量
+        方法），BarPoller 仍走批量分支 → ``AttributeError`` → 一条「批量行情不可用
+        ～回退逐只」告警，每会话必撞一次。能力声明必须由内层决定。
+        """
+        return bool(
+            callable(getattr(self._inner, "query_quotes_batch", None))
+            and getattr(self._inner, "supports_batch_quote", False)
+        )
+
+    def __getattr__(self, name: str):
+        """批量家族方法透传：内层有的 ``*_batch`` 方法直接代理下去。
+
+        包装层不再「声明了却不代理」——凡是内层实现的批量接口，调用方经本层调用
+        时行为与直连内层一致；内层没有则照常抛 AttributeError（结构性不支持）。
+        """
+        if name.endswith("_batch"):
+            inner = self.__dict__.get("_inner")
+            if inner is not None and hasattr(inner, name):
+                return getattr(inner, name)
+        raise AttributeError(
+            "%s object has no attribute %r" % (type(self).__name__, name))
+
+    @property
     def minute_health(self):
         """健康口径完全沿用内层（不新造第二套判定）。"""
         return getattr(self._inner, "minute_health", None)
@@ -128,12 +154,11 @@ class StoreFirstMinuteDispatcher:
         lags: List[int] = []
         read_error = False
         for code in want:
-            bars, failed = self._read_store(code, n, now)
+            bars, fresh, lag, failed = self._judge(code, n, now)
             read_error = read_error or failed
-            lag = self._lag_minutes(bars, now)
             if lag is not None:
                 lags.append(lag)
-            if bars and self._is_fresh(bars, now, lag=lag):
+            if fresh:
                 out[code] = bars
             else:
                 stale.append(code)
@@ -141,7 +166,7 @@ class StoreFirstMinuteDispatcher:
                          len(stale), lags, read_error)
         if stale:
             try:
-                delegated = self._inner.query_quotes_batch(stale, period, count)
+                delegated = self._delegate(stale, period, count)
             except Exception:
                 # 存储没命中又不该吞掉内层异常：按原样抛出，保持行为可观测。
                 raise
@@ -154,11 +179,35 @@ class StoreFirstMinuteDispatcher:
 
     def query_quote(self, code: str, period: str = PERIOD_1M,
                     count: int = 10) -> list:
-        return self.query_quotes_batch([code], period, count).get(str(code), [])
+        """逐只取数：同一套 store 优先/新鲜度闸，但委托只走内层**单只**接口。
+
+        BarPoller 在「批量运行时失败」后回退逐只时会调到这里。此时不能再委托
+        内层批量方法——同一个失败会原地重放，兜底形同虚设；必须走 ``query_quote``。
+        """
+        want = str(code)
+        if str(period) != PERIOD_1M:
+            return self._delegate_single(want, period, count)
+        self._note_coverage([want])
+        n = max(int(count or 10), 2)
+        now = self._clock()
+        bars, fresh, lag, failed = self._judge(want, n, now)
+        self._note_query(now, 1, 1 if fresh else 0, 0 if fresh else 1,
+                         [lag] if lag is not None else [], failed)
+        with self._coverage_lock:
+            self._routes["requests"] += 1
+            self._routes["store" if fresh else "inner"] += 1
+        return bars if fresh else self._delegate_single(want, period, count)
 
     # ------------------------------------------------------------------
     # 内部
     # ------------------------------------------------------------------
+
+    def _judge(self, code: str, count: int,
+               now: datetime) -> tuple[List[dict], bool, Optional[int], bool]:
+        """单票判定（批量/逐只共用）：``(bars, 是否新鲜, lag, 库读失败)``。"""
+        bars, failed = self._read_store(code, count, now)
+        lag = self._lag_minutes(bars, now)
+        return bars, bool(bars) and self._is_fresh(bars, now, lag=lag), lag, failed
 
     def _read_store(self, code: str, count: int,
                     now: datetime) -> tuple[List[dict], bool]:
@@ -235,7 +284,37 @@ class StoreFirstMinuteDispatcher:
 
     def _delegate(self, codes: List[str], period: str,
                   count: int) -> Dict[str, list]:
-        return self._inner.query_quotes_batch(codes, period, count)
+        """委托内层取数：有批量方法就整批代理，没有就逐只 ``query_quote``。
+
+        内层实现了 ``query_quotes_batch``（TdxTq / 快照 / 本地链）→ 整批一次调用，
+        内层的日志、层级回落事件、健康状态完全不变；内层没有该方法（QMT
+        ``HttpBridgeDispatcher``）→ 逐只 ``query_quote``，**不**再以
+        ``AttributeError`` 冒充「运行时批量失败」。
+        """
+        batch = getattr(self._inner, "query_quotes_batch", None)
+        if callable(batch):
+            return batch(codes, period, count)
+        single = getattr(self._inner, "query_quote", None)
+        if not callable(single):
+            raise AttributeError(
+                "%s 既无 query_quotes_batch 也无 query_quote，无法取数"
+                % type(self._inner).__name__)
+        return {code: single(code, period=period, count=count) for code in codes}
+
+    def _delegate_single(self, code: str, period: str, count: int) -> list:
+        """单票委托：优先内层 ``query_quote``（批量失败后的逐只兜底真正能取到数）。
+
+        内层只有批量方法时退化为「单票批量」，与直连内层等价。
+        """
+        single = getattr(self._inner, "query_quote", None)
+        if callable(single):
+            return single(code, period=period, count=count)
+        batch = getattr(self._inner, "query_quotes_batch", None)
+        if callable(batch):
+            return (batch([code], period, count) or {}).get(code, [])
+        raise AttributeError(
+            "%s 既无 query_quote 也无 query_quotes_batch，无法取数"
+            % type(self._inner).__name__)
 
     # ------------------------------------------------------------------
     # 只读状态（保护窗兜底守卫据此判断「库读失败 / 落后 / 空」）
