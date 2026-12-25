@@ -307,7 +307,12 @@ def create_session(data: dict, db: Session = Depends(get_db)):
     conflict = svc.external_binding_conflict(db, pids)
     if conflict:
         return err(400, conflict)
-    return ok(svc.create_session(db, data, mode))
+    try:
+        return ok(svc.create_session(db, data, mode))
+    except svc.SessionSignalFileConflict as exc:
+        # P1-5：预警文件独占冲突 → 409（与编辑路径 update_session 同口径、同文案），
+        # 此前漏成 500；其它配置类 ValueError 语义不变。
+        return err(409, str(exc))
 
 
 @router.get("/sessions/{session_id}")
@@ -480,6 +485,9 @@ async def _start_session_impl(session_id: int, data: dict, db: Session):
     payload 为 ``(status, message[, extra])`` 错误元组。
     """
     ack_keyboard_risk = bool(data.get("ack_keyboard_risk"))
+    # P1-5：预警文件独占的二次确认（与创建/编辑同一请求字段）；启动时占用方已确定，
+    # 未带该确认即 409。缺省 False = 既有行为（不共享）。
+    allow_shared_signal_file = bool(data.get("allow_shared_signal_file"))
     session = db.query(LiveSession).filter(LiveSession.id == session_id).first()
     if not session:
         return False, (404, "资源不存在")
@@ -505,11 +513,13 @@ async def _start_session_impl(session_id: int, data: dict, db: Session):
                     dispatcher_cls=None,
                     ack_keyboard_risk=ack_keyboard_risk,
                     hold_until_registered=True,
+                    allow_shared_signal_file=allow_shared_signal_file,
                 ),
             )
             if error is not None:
                 # 结构化 409：data.rule ∈ trade_mutex/engine_exclusive/account_exclusive/
-                # keyboard_exclusive，data.occupied_by 指认占用方，供前端引导。
+                # keyboard_exclusive/signal_file_exclusive，data.occupied_by 指认占用方，
+                # 供前端引导。
                 if len(error) >= 3:
                     return False, (error[0], error[1], error[2])
                 return False, (error[0], error[1])

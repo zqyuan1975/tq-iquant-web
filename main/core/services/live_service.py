@@ -3974,17 +3974,22 @@ def capital_inheritance_report(db: Session, session: LiveSession) -> dict:
     return report
 
 
-def check_signal_file_conflict(
-    db: Session, signal_file_path: Optional[str], *,
-    exclude_session_id: Optional[int] = None, allow_shared: bool = False,
-) -> Optional[str]:
-    """P1-5（2026-12-24）：同一预警文件不能被两个会话同时消费。
+class SessionSignalFileConflict(ValueError):
+    """预警文件独占冲突（API 层映射为 409，与编辑路径同口径）。
 
-    判定口径：同一条（已规范化）``signal_file_path`` 已被 status ∈
-    (running, stopping) 的其它会话消费 → 冲突（两个会话读同一文件会重复下单）。
-    - ``allow_shared=True``：用户二次确认后放行，只落 WARNING（不阻断）；
-    - 返回错误文案给调用方（创建/编辑会话 → 409；服务层 create_session → ValueError）；
-    - 只是校验，不改任何消费/注入逻辑。
+    只用于「同一 signal_file_path 已被 running/stopping 会话消费」这一种冲突，
+    不影响 create_session 里其它配置类 ValueError（那些仍按原语义处理）。
+    """
+
+
+def signal_file_conflict_info(
+    db: Session, signal_file_path: Optional[str], *,
+    exclude_session_id: Optional[int] = None,
+) -> Optional[dict]:
+    """返回占用该预警文件的会话最小信息（``id/name/status``）；无冲突 → None。
+
+    校验失败按「不冲突」处理（fail-open），与 :func:`check_signal_file_conflict`
+    的历史行为一致：配置读不到/表未迁移时绝不阻断会话创建与启动。
     """
     if not signal_file_path:
         return None
@@ -4001,10 +4006,38 @@ def check_signal_file_conflict(
         return None
     if other is None:
         return None
-    message = (
+    return {"id": int(other.id), "name": getattr(other, "name", ""),
+            "status": getattr(other, "status", "")}
+
+
+def signal_file_conflict_message(signal_file_path: str, info: dict) -> str:
+    """冲突文案（创建/编辑/启动三条路径逐字一致）。"""
+    return (
         "预警文件独占：%s 已被会话 %d「%s」（%s）消费；同一文件被两个会话读取"
         "会重复下单，请先停止该会话，或显式二次确认「允许共享预警文件」"
-        % (signal_file_path, other.id, other.name, other.status))
+        % (signal_file_path, info["id"], info["name"], info["status"]))
+
+
+def check_signal_file_conflict(
+    db: Session, signal_file_path: Optional[str], *,
+    exclude_session_id: Optional[int] = None, allow_shared: bool = False,
+) -> Optional[str]:
+    """P1-5（2026-12-24）：同一预警文件不能被两个会话同时消费。
+
+    判定口径：同一条（已规范化）``signal_file_path`` 已被 status ∈
+    (running, stopping) 的其它会话消费 → 冲突（两个会话读同一文件会重复下单）。
+    - ``allow_shared=True``：用户二次确认后放行，只落 WARNING（不阻断）；
+    - 返回错误文案给调用方（创建/编辑会话 → 409；服务层 create_session →
+      ``SessionSignalFileConflict``；启动会话 → 409 ``signal_file_exclusive``）；
+    - 只是校验，不改任何消费/注入逻辑。
+    """
+    if not signal_file_path:
+        return None
+    info = signal_file_conflict_info(
+        db, signal_file_path, exclude_session_id=exclude_session_id)
+    if info is None:
+        return None
+    message = signal_file_conflict_message(signal_file_path, info)
     if allow_shared:
         logger.warning("[external-signal] %s（已二次确认放行）", message)
         return None
@@ -4022,7 +4055,8 @@ def create_session(db: Session, data: dict, mode: str) -> dict:
         db, signal_file_path,
         allow_shared=bool(data.get("allow_shared_signal_file")))
     if conflict:
-        raise ValueError(conflict)
+        # 专用异常：API 层映射为 409（与编辑路径同口径），不再漏成 500。
+        raise SessionSignalFileConflict(conflict)
     advance_close_enabled, advance_close_time = normalize_advance_close(data)
     # G2：盘前参数会话级覆盖（非法值由 API 层 400；服务层只取合法键）
     pre_open_patch, _ = normalize_pre_open_overrides(data)
@@ -7022,6 +7056,7 @@ def start_session(
     dispatcher_cls=None,
     ack_keyboard_risk: bool = False,
     hold_until_registered: bool = False,
+    allow_shared_signal_file: bool = False,
 ) -> Tuple[Optional[LiveEngine], Optional[LiveSession], Optional[Tuple]]:
     """启动 session 的业务体。
 
@@ -7079,6 +7114,7 @@ def start_session(
             dispatcher_cls=dispatcher_cls,
             ack_keyboard_risk=ack_keyboard_risk,
             execution_mode=execution_mode, is_shadow=is_shadow,
+            allow_shared_signal_file=allow_shared_signal_file,
         )
     except Exception:
         trade_mutex.release(token)
@@ -7128,6 +7164,7 @@ def _start_session_locked(
     ack_keyboard_risk: bool,
     execution_mode: str,
     is_shadow: bool,
+    allow_shared_signal_file: bool = False,
 ) -> Tuple[Optional[LiveEngine], Optional[LiveSession], Optional[Tuple]]:
     """start_session 的临界区体（互斥占位已在调用方登记，返回语义完全相同）。"""
     session_id = int(session.id)
@@ -7153,6 +7190,35 @@ def _start_session_locked(
         return None, session, (400, exit_mode_error, {"rule": "exit_mode"})
     # 非法值回落 live 的启动期提示（不阻断，但必须让用户看见）
     exit_mode_notice = session_exit_mode_notice(session)
+    # 外部信号独占（2026-12-25）：创建/编辑时只校验了「当时是否已有 running/stopping
+    # 会话消费同一预警文件」；两个 stopped 会话可以先后创建，等真正启动时占用方
+    # 才确定。这里在启动前再查一次，否则两个会话同时读同一预警文件 → 同一预警被
+    # 重复下单。allow_shared_signal_file=true 时放行并落 WARNING（二次确认语义）。
+    signal_path = normalize_signal_file_path(
+        getattr(session, "signal_file_path", None))
+    signal_info = signal_file_conflict_info(
+        db, signal_path, exclude_session_id=session_id)
+    if signal_info is not None and not allow_shared_signal_file:
+        signal_msg = signal_file_conflict_message(signal_path, signal_info)
+        logger.warning("会话 %s 启动被拒（预警文件独占）：%s", session_id, signal_msg)
+        _record_decision_event(
+            db, session_id, gate="signal_file_exclusive", layer="live_gate",
+            action="block", message=signal_msg,
+        )
+        return None, session, (
+            409, signal_msg,
+            {
+                "rule": "signal_file_exclusive",
+                "signal_file_path": signal_path,
+                "conflict_session_id": signal_info["id"],
+                "conflict_session_name": signal_info["name"],
+                "conflict_status": signal_info["status"],
+            },
+        )
+    if signal_info is not None:
+        logger.warning(
+            "[external-signal] 会话 %s 启动：%s（已二次确认放行）",
+            session_id, signal_file_conflict_message(signal_path, signal_info))
     # A1 运行中会话总量硬上限（显式常量，不用「四引擎各一」隐式推论）：
     # 本会话之外已有 MAX_ACTIVE_LIVE_SESSIONS 个占用 → 409。
     occupied = _occupied_sessions(db, engines, session_id)
