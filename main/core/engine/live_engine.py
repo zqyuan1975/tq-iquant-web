@@ -211,6 +211,20 @@ _PENDING_RISK_CLOSE_ORDER_TYPE = "pending_risk_close"
 _PENDING_RISK_CLOSE_PREFIX = "pending_risk_close|"
 
 
+def _pending_risk_close_row_state(row) -> Optional[str]:
+    """标记行 ``state``（pending/done）；解析失败返回 None。"""
+    try:
+        raw = str(getattr(row, "error_message", "") or "")
+        if not raw.startswith(_PENDING_RISK_CLOSE_PREFIX):
+            return None
+        data = json.loads(raw[len(_PENDING_RISK_CLOSE_PREFIX):])
+    except (TypeError, ValueError, AttributeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    return data.get("state")
+
+
 def _is_risk_sell_order(order) -> bool:
     """是否为风控卖单（止损/止盈/移动止损/时间止损 time_stop）。
 
@@ -13003,37 +13017,68 @@ class LiveEngine:
                 self.session_id, item.get("stock_code"), exc_info=True)
 
     def _settle_pending_risk_closes(self, db, portfolio, orders) -> None:
-        """已提交的待平仓单 → 清内存态 + 标记行改为 done（撤单/成交由风控重新接管）。"""
+        """已提交的待平仓单 → **保留**状态（受理不清），只留痕「已受理」。
+
+        旧实现「受理即清」：提交链一接受委托就清内存态并把标记行改成 done。若该笔
+        委托随后被撤/废单而风控条件已不再成立（例如价格回升到止损线之上），这笔
+        止损就永久丢失——回测侧是「成交才清」。现在与回测对齐：
+
+        - 受理不动状态（标记行仍是 pending，跨重启可恢复）；
+        - 成交按实际数量递减（``OrderMachine.apply_filled_trade`` →
+          ``Portfolio.reduce_pending_risk_close``），减到 0 即清；
+        - 撤单/废单同样**不清**状态：下一可卖时点由 ``_pending_risk_close_orders``
+          继续按待平仓补卖（与在途卖单去重兜底，不会重复下单）。
+        """
         for order in orders or []:
             if not getattr(order, "_pending_risk_close", False):
                 continue
-            portfolio.clear_pending_risk_close(
-                order.strategy_id, order.stock_code, reason="已提交")
-            self._mark_pending_risk_close_row_done(
-                db, portfolio, order.strategy_id, order.stock_code)
+            self._rec_live(
+                "pending_risk_close", "submit", portfolio, order,
+                message=("待平仓卖单已受理（%d 股）：状态保留到成交或撤单收敛；"
+                         "成交按量递减，撤单未成交时次一可卖时点仍按待平仓补卖"
+                         % int(order.quantity or 0)),
+            )
+        self._sync_pending_risk_close_rows(db, portfolio)
 
-    def _mark_pending_risk_close_row_done(self, db, portfolio,
-                                          strategy_id, stock_code) -> None:
+    def _sync_pending_risk_close_rows(self, db, portfolio) -> int:
+        """内存态 → 标记行对账：内存里已没有的待平仓项，标记行改 done。
+
+        成交清（或持仓归零清）只改内存态，落库收尾在这里统一做；否则重启恢复会
+        把已平的项当成仍待平仓再卖一次。``db=None``（单测/演练）直接跳过。
+        """
+        if db is None:
+            return 0
         try:
-            row = (
+            rows = (
                 db.query(LiveOrder)
                 .filter(
                     LiveOrder.live_session_id == self.session_id,
                     LiveOrder.portfolio_strategy_id == portfolio.portfolio_id,
-                    LiveOrder.strategy_id == strategy_id,
-                    LiveOrder.stock_code == stock_code,
                     LiveOrder.order_type == _PENDING_RISK_CLOSE_ORDER_TYPE,
+                    LiveOrder.error_message.like(_PENDING_RISK_CLOSE_PREFIX + '%'),
                 )
-                .first()
+                .all()
             )
-            if row is None:
-                return
+        except Exception:  # noqa: BLE001 — 未迁移/查询失败：跳过对账
+            db.rollback()
+            return 0
+        alive = {
+            (int(i["strategy_id"]), str(i["stock_code"]))
+            for i in portfolio.pending_risk_close_items()
+        }
+        closed = 0
+        for row in rows:
+            if (int(row.strategy_id), str(row.stock_code)) in alive:
+                continue
+            if _pending_risk_close_row_state(row) != "pending":
+                continue
             row.error_message = (_PENDING_RISK_CLOSE_PREFIX
                                  + json.dumps({"state": "done"},
                                               ensure_ascii=False))[:500]
+            closed += 1
+        if closed:
             db.commit()
-        except Exception:  # noqa: BLE001
-            db.rollback()
+        return closed
 
     def _restore_pending_risk_closes(self, db, ports_by_id) -> int:
         """重启恢复：按标记行重建内存待平仓状态（只填状态，不立即下单）。"""

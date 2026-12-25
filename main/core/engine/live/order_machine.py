@@ -2360,6 +2360,14 @@ class OrderStateMachine:
             # 风控冷静期起算（与回测共用 Portfolio.note_trade）：止损/止盈/移动止损
             # 成交后登记 (策略, 代码) → 后续 N 个交易日禁开新仓（当日算第 1 天）。
             portfolio.note_trade(trade)
+            # B（2026-12-25）：待平仓状态按**实际成交**递减（与回测「成交才清」
+            # 同口径），减到 0 即清除。受理/撤单都不再提前清状态，故这里必须递减，
+            # 否则一笔已成交的待平仓卖单会被状态机在下一可卖时点再发一次。
+            # 开关关闭时该状态恒为空，本调用是 no-op。
+            if trade.trade_type == TradeType.SELL:
+                portfolio.reduce_pending_risk_close(
+                    live_order.strategy_id, live_order.stock_code,
+                    int(trade.quantity or 0))
             # B5：持仓变化推送（filled 后真实持仓/成本；pnl 无市价标记暂为 0）
             self._emit("position", {
                 "portfolio_id": live_order.portfolio_strategy_id,

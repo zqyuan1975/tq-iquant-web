@@ -178,6 +178,57 @@ def test_fill_reduces_and_clears_state():
     assert port.pending_risk_close_items() == []
 
 
+def test_live_accepted_order_keeps_state_until_filled_or_cancelled():
+    """受理不清状态：受理 → 撤单未成交 → 次日仍按待平仓补卖（实盘侧）。
+
+    旧实现「受理即清」在这里就把内存态清掉：若该笔委托随后被撤且风控条件不再
+    满足（价格回升），这笔止损永久丢失。回测侧是「成交才清」，实盘必须同口径。
+    """
+    from core.engine.live_engine import LiveEngine
+
+    port, ctx = _portfolio(enabled=True)
+    _block_on_t1(port, ctx)
+    stub = _LiveStub()
+    accepted = LiveEngine._pending_risk_close_orders(
+        stub, port, _bar(_TOMORROW, "10.5"), [])
+    assert len(accepted) == 1
+
+    # 提交链接受（旧实现在这里 clear + 标记行 done）
+    LiveEngine._settle_pending_risk_closes(stub, None, port, accepted)
+    assert port.pending_risk_close_items()[0]["target_qty"] == 1000
+
+    # 受理后被撤、未成交，且价格已回到止损线之上 → 次一可卖时点仍补卖
+    _next = datetime(2026, 8, 7, 9, 31)
+    again = LiveEngine._pending_risk_close_orders(
+        stub, port, _bar(_next, "10.8"), [])
+    assert len(again) == 1 and again[0].quantity == 1000
+    assert any(a == "submit" for _g, a, _m in stub.events)
+
+
+def test_live_fill_reduces_pending_state():
+    """实盘成交按实际数量递减待平仓状态，减到 0 即清（与回测同口径）。"""
+    from types import SimpleNamespace
+
+    from core.engine.live.order_machine import OrderStateMachine
+
+    port, ctx = _portfolio(enabled=True)
+    _block_on_t1(port, ctx)
+    machine = OrderStateMachine(
+        SimpleNamespace(session_id=1, portfolios=[port], dispatcher=None),
+        lambda *a, **k: None)
+    order_row = SimpleNamespace(
+        id=1, portfolio_strategy_id=1, strategy_id=1, stock_code=_STOCK,
+        trade_type="sell", signal_type=SignalType.STOP_LOSS.value,
+        bar_time=_TOMORROW, price=Decimal("9.4"),
+    )
+    machine.apply_filled_trade(order_row, Decimal("9.4"), 400,
+                               Decimal("3760"), Decimal("5"))
+    assert port.pending_risk_close_items()[0]["target_qty"] == 600
+    machine.apply_filled_trade(order_row, Decimal("9.4"), 1000,
+                               Decimal("9400"), Decimal("10"))
+    assert port.pending_risk_close_items() == []
+
+
 def _bar(bar_time, close="10.5"):
     from core.engine.event import BarEvent
     return BarEvent(
@@ -189,13 +240,16 @@ def _bar(bar_time, close="10.5"):
 
 
 class _LiveStub:
-    """只提供 `_pending_risk_close_orders` 依赖的最小对象（不启动真实实盘引擎）。"""
+    """只提供待平仓相关依赖的最小对象（不启动真实实盘引擎）。"""
 
     def __init__(self):
         self.events = []
 
     def _rec_live(self, gate, action, portfolio, order, message=""):
         self.events.append((gate, action, message))
+
+    def _sync_pending_risk_close_rows(self, db, portfolio):
+        return 0
 
 
 def test_live_injection_same_semantics():
