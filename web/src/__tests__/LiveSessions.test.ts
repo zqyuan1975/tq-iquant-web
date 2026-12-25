@@ -131,6 +131,8 @@ beforeEach(() => {
   vi.stubGlobal('EventSource', FakeEventSource)
   // 停止二次确认默认放行（个别用例改成 false 验证取消路径）
   vi.stubGlobal('confirm', vi.fn(() => true))
+  // 多账户横幅关闭状态持久化在 localStorage：用例间清掉，避免前一个用例影响后一个
+  localStorage.removeItem('iquant.live.multi-account-banner.dismissed')
   // 历史查询/组合默认空
   ;(getLiveSessions as any).mockResolvedValue([])
   ;(createLiveSession as any).mockResolvedValue({ id: 99, status: 'stopped' })
@@ -1455,6 +1457,26 @@ describe('LiveSessions.vue 引擎占用（C1）与多账户横幅（C4）', () =
     // 不阻断：启动/停止按钮仍可用
     expect(w.text()).toContain('运行中')
     w.unmount()
+  })
+
+  it('多账户横幅关闭状态落 localStorage：刷新后保持收起', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([
+      { id: 7, name: 'A', mode: 'live', status: 'running', engine: 'tdx', account_key: 'tdx:410038214257', portfolio_ids: [] },
+      { id: 8, name: 'B', mode: 'live', status: 'running', engine: 'goldminer', account_key: 'gm:0e5343aabb', portfolio_ids: [] },
+    ])
+    const w = mount(LiveSessions)
+    await flushPromises()
+    await w.find('[data-test="multi-account-banner"]').findAll('button')
+      .find((b) => b.text().includes('关闭'))!.trigger('click')
+    await flushPromises()
+    expect(localStorage.getItem('iquant.live.multi-account-banner.dismissed')).toBe('1')
+    w.unmount()
+
+    // 模拟刷新（重新挂载）：不再显示横幅
+    const w2 = mount(LiveSessions)
+    await flushPromises()
+    expect(w2.find('[data-test="multi-account-banner"]').exists()).toBe(false)
+    w2.unmount()
   })
 
   it('同账户双会话（account_key 相同）→ 不显示多账户横幅', async () => {
@@ -3491,6 +3513,63 @@ describe('LiveSessions — 末级本地分钟源横幅（2026-12-01）', () => {
     const banner = w.find('[data-test="minute-source-banner"]')
     expect(banner.text()).toContain('本时段无数据')
     expect(banner.text()).not.toContain('已滞后')
+    w.unmount()
+  })
+
+  it('无运行会话（minute_source 为 null）→ 只给短提示，不塌成启用说明长文', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([])
+    ;(getLiveSession as any).mockResolvedValue({ ...baseDetail })
+    vi.useFakeTimers()
+    const w = mount(LiveSessions)
+    await vi.advanceTimersByTimeAsync(15000)
+    await flushPromises()
+
+    const banner = w.find('[data-test="minute-source-banner"]')
+    expect(banner.text()).toContain('会话未运行，启动会话后可见实时观测')
+    expect(banner.text()).not.toContain('取数顺序固定为')
+    expect(banner.text()).not.toContain('TDX数据工具.exe')
+    w.unmount()
+  })
+
+  it('末级源未启用（enabled=false）→ 仍保留启用说明长文', async () => {
+    const w = await mountWithDetail({
+      ...baseDetail,
+      minute_source: { enabled: false },
+      minute_route: null,
+    })
+
+    const banner = w.find('[data-test="minute-source-banner"]')
+    expect(banner.text()).toContain('取数顺序固定为')
+    expect(banner.text()).toContain('native_minute.enabled')
+    expect(banner.text()).not.toContain('会话未运行，启动会话后可见实时观测')
+    w.unmount()
+  })
+})
+
+describe('LiveSessions — 逐 1m 风控建议卡默认折叠（2026-12-25）', () => {
+  const minuteSession = {
+    id: 12, name: '分钟盘', mode: 'live', status: 'stopped', engine: 'tdx',
+    started_at: null, stopped_at: null, portfolio_ids: [],
+    minute_strategy_periods: ['1m'],
+    intraday_mismatched_risk_enabled: null,
+    intraday_mismatched_risk_effective: false,
+  }
+
+  it('默认折叠长说明，但「启用并固化 / 保持关闭并固化」按钮仍可见', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([minuteSession])
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    const banner = w.find('[data-test="risk-auto-banner"]')
+    expect(banner.exists()).toBe(true)
+    expect(banner.text()).not.toContain('未点击按钮不会写入数据库')
+    expect(banner.text()).toContain('启用并固化')
+    expect(banner.text()).toContain('保持关闭并固化')
+
+    await w.find('[data-test="risk-auto-toggle"]').trigger('click')
+    await flushPromises()
+    expect(banner.text()).toContain('未点击按钮不会写入数据库')
+    expect(banner.text()).toContain('启用并固化')
     w.unmount()
   })
 })

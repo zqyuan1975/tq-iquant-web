@@ -359,8 +359,22 @@ const acctBaselineRecalcDeferred = ref(false)
 const acctBaselineBusy = ref(false)
 const acctBaselineError = ref('')
 const acctBaselineResult = ref<{ baseline: number | null; at: string | null; version: number; message: string } | null>(null)
-// C4 多账户并行横幅（可关闭，不阻断任何操作）
-const bannerDismissed = ref(false)
+// C4 多账户并行横幅（可关闭，不阻断任何操作；关闭状态落 localStorage，刷新后保持收起）
+const BANNER_DISMISSED_KEY = 'iquant.live.multi-account-banner.dismissed'
+function readBannerDismissed(): boolean {
+  try {
+    return localStorage.getItem(BANNER_DISMISSED_KEY) === '1'
+  } catch {
+    return false // 隐私模式/禁用存储 → 按未关闭处理
+  }
+}
+const bannerDismissed = ref(readBannerDismissed())
+function dismissMultiAccountBanner() {
+  bannerDismissed.value = true
+  try {
+    localStorage.setItem(BANNER_DISMISSED_KEY, '1')
+  } catch { /* 隐私模式下忽略 */ }
+}
 // 重置窗口判定的时钟（随 15s 轮询刷新，跨过 15:00 后按钮自动解禁）
 const nowTick = ref(Date.now())
 
@@ -435,6 +449,8 @@ const minuteLivePeriods = computed(() => {
 const minuteNoticeDismissed = ref(false)
 // 逐 1m 错周期风控：分钟策略 + 字段未设置 → 仅界面建议「可考虑开启」。
 // 未设置＝关闭；不写库、不影响 effective，只有点按钮才固化为显式值。
+// 该建议卡默认折叠（长说明常驻太占地）：折叠态保留会话行与固化按钮，只收起说明文字。
+const riskSuggestionExpanded = ref(false)
 const riskSavingId = ref<number | null>(null)
 const riskAutoSessions = computed(() =>
   sessions.value.filter((s) =>
@@ -2967,12 +2983,10 @@ async function refreshBridgeOnline() {
   }
   const target = sessions.value.find((s) => s.id === id)
   if (!target || target.status !== 'running') {
+    // 非 running 不再把分钟观测字段抹成 null：保留上一次后端实值，
+    // 卡片改用「会话未运行」短提示分支，避免塌成一大段启用说明散文。
     bridgeOnline.value = null
     watchdogAlarms.value = []
-    minuteSource.value = null
-    minuteRoute.value = null
-    minuteCoverage.value = null
-    minuteDownload.value = null
     return
   }
   try {
@@ -3075,7 +3089,13 @@ onUnmounted(() => {
     <div>
       <strong>盘中分钟数据轮询（自有库 → 快照 → 通达信本地）</strong>
       <div class="minute-source-body">
-        <template v-if="!minuteSource?.enabled">
+        <!-- 会话未运行 / 首轮数据未到：只给一句短提示，不复用下面的启用说明长文，
+             否则用户会以为实时观测整块丢了（2026-12-25）。 -->
+        <template v-if="minuteSource === null">
+          <template v-if="watchedSessionId !== null">正在读取分钟数据观测（会话运行中，每 15 秒刷新）…</template>
+          <template v-else>会话未运行，启动会话后可见实时观测（当前不联网、不写库）。</template>
+        </template>
+        <template v-else-if="!minuteSource.enabled">
           取数顺序固定为<b>自有库 → 盘快照 → 末级通达信本地</b>：自有库由内置下载器直接写
           <code>minute_store.sqlite3</code>，<b>不需要任何外部工具</b>；快照由行情推送合成，
           同样不依赖外部工具。这两层默认开启，且内置下载器<b>只在实盘会话运行时</b>才拉数写库，
@@ -3152,22 +3172,29 @@ onUnmounted(() => {
   </div>
 
   <!-- 逐 1m 风控建议提示：分钟策略 + 未显式设置时只给建议（不阻断、不写库） -->
+  <!-- 默认折叠只显示标题与会话行（固化按钮是唯一写库入口，折叠态也保留），展开看完整说明 -->
   <div v-if="riskAutoSessions.length" class="card minute-live-banner" data-test="risk-auto-banner">
-    <div>
-      <strong>分钟策略：可考虑开启「盘中逐 1m 风控」</strong>
-      <div class="minute-live-body">
+    <div style="flex:1">
+      <div class="risk-auto-head">
+        <strong>分钟策略：可考虑开启「盘中逐 1m 风控」</strong>
+        <button class="btn btn-sm" data-test="risk-auto-toggle"
+                @click="riskSuggestionExpanded = !riskSuggestionExpanded">
+          {{ riskSuggestionExpanded ? '收起说明' : '展开说明' }}
+        </button>
+      </div>
+      <div v-if="riskSuggestionExpanded" class="minute-live-body">
         以下会话含分钟级子策略，但该开关未显式设置。<b>未设置＝关闭</b>：默认继承回测的
         次日执行（日线策略止损在 15:05 收盘落定、次日首根 bar 提交）。如需盘中逐 1m 评估
         止损/止盈/移动止损，可点「启用并固化」。未点击按钮不会写入数据库，也不会改变当前
         生效值；运行中的会话下次启动生效；日线策略会话不会出现本提示。
-        <div v-for="s in riskAutoSessions" :key="s.id" style="margin-top:6px">
-          <span>{{ s.name }}（{{ (s.minute_strategy_periods || []).join(' / ') }}，
-            当前生效：{{ s.intraday_mismatched_risk_effective ? '开' : '关（未设置）' }}）</span>
-          <button class="btn btn-sm" :disabled="riskSavingId === s.id"
-                  @click="confirmMismatchRisk(s, true)">启用并固化</button>
-          <button class="btn btn-sm" :disabled="riskSavingId === s.id"
-                  @click="confirmMismatchRisk(s, false)">保持关闭并固化</button>
-        </div>
+      </div>
+      <div v-for="s in riskAutoSessions" :key="s.id" style="margin-top:6px">
+        <span>{{ s.name }}（{{ (s.minute_strategy_periods || []).join(' / ') }}，
+          当前生效：{{ s.intraday_mismatched_risk_effective ? '开' : '关（未设置）' }}）</span>
+        <button class="btn btn-sm" :disabled="riskSavingId === s.id"
+                @click="confirmMismatchRisk(s, true)">启用并固化</button>
+        <button class="btn btn-sm" :disabled="riskSavingId === s.id"
+                @click="confirmMismatchRisk(s, false)">保持关闭并固化</button>
       </div>
     </div>
   </div>
@@ -3187,7 +3214,7 @@ onUnmounted(() => {
   <!-- C4 多账户并行提示：不阻断任何操作，可关闭 -->
   <div v-if="multiAccountBanner && !bannerDismissed" class="card multi-account-banner" data-test="multi-account-banner">
     <span>{{ multiAccountBanner }}</span>
-    <button class="btn btn-sm" @click="bannerDismissed = true">关闭</button>
+    <button class="btn btn-sm" @click="dismissMultiAccountBanner">关闭</button>
   </div>
 
   <!-- A7 参数漂移：绑定回测记录的会话，当前组合参数与快照不一致（drifted）时提示差异字段 -->
@@ -6463,6 +6490,13 @@ onUnmounted(() => {
 }
 .minute-live-banner strong { display: block; margin-bottom: 4px; }
 .minute-live-body { color: var(--ink-soft); }
+/* 逐 1m 风控建议卡：标题与「展开/收起说明」同一行（默认折叠长文） */
+.risk-auto-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+.risk-auto-head strong { margin-bottom: 0; }
 /* 盘中数据轮询常驻提示：默认中性；原生分钟源停滞时升级为红色告警 */
 .minute-source-banner {
   padding: 10px 14px;
