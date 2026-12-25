@@ -57,6 +57,13 @@ def test_resolve_account_key_degraded(monkeypatch):
         "engine:goldminer", "degraded")
 
 
+def test_resolve_account_key_tdx_uses_configured_account(monkeypatch):
+    """tdx 填了资金账号 → 账户键落到真实账户（TQ 读不回账号，只能靠配置）。"""
+    monkeypatch.setattr(svc, "tq_trade_config",
+                        lambda: {"account": "11297321"})
+    assert resolve_account_key("tdx") == ("tdx:11297321", "config")
+
+
 # ---------------------------------------------------------------------------
 # C1 引擎独占 409 结构
 # ---------------------------------------------------------------------------
@@ -160,6 +167,39 @@ def test_account_key_guard_shadow_skips_and_no_peer_passes(db_session):
     conflict, warning = _account_key_guard(
         db_session, me, {}, "engine:tdx", "degraded", False)
     assert conflict is None and warning            # 有提示、不阻断
+
+
+def test_degraded_warning_names_where_to_fill_tdx_account(db_session):
+    """降级横幅必须说清「填哪个字段、在哪填」，不能只说「补齐账户配置」。
+
+    tdx 的根因就是 config.tq_trade.account 留空（TQ 读不回资金账号），所以文案
+    要指到「系统配置 → 通达信 TQ 通道 → 资金账号」，且 fail-closed 语义不变。
+    """
+    from core.services.live_service import _account_key_guard
+
+    me = _mk(db_session, "me", engine="tdx")
+    conflict, warning = _account_key_guard(
+        db_session, me, {}, "engine:tdx", "degraded", False)
+
+    assert conflict is None                       # 无其它运行中会话 → 不阻断
+    assert warning and "fail-closed" in warning   # 降级仍按 fail-closed 明示
+    assert "config.tq_trade.account" in warning
+    assert "系统配置" in warning and "通达信 TQ 通道" in warning
+
+
+def test_degraded_conflict_message_names_tdx_account_field(db_session):
+    """被 fail-closed 拦下时，409 文案同样要指到具体字段。"""
+    peer = _mk(db_session, "peer", engine="tdx", status="running",
+               account_key="tdx:111", started_at=datetime.now())
+    me = _mk(db_session, "me", engine="tdx")
+
+    err = _check_account_conflict(db_session, me, {}, "engine:tdx")
+
+    assert err is not None and err[0] == 409
+    assert err[2]["rule"] == "account_exclusive_degraded"
+    assert "fail-closed" in err[1]
+    assert "config.tq_trade.account" in err[1]
+    assert peer.id == err[2]["occupied_by"]["session_id"]
 
 
 # ---------------------------------------------------------------------------

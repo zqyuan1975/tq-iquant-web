@@ -6539,7 +6539,9 @@ def resolve_account_key(
 
     - iquant/goldminer：桥 ``/ping`` 返回的 account（心跳成功时缓存到
       ``dispatcher.last_ping``）；取不到再读 config（goldminer.account_id 等）。
-    - tdx：``tq_trade.account``；ths：``ths_ui.account``（如配置）。
+    - tdx：``tq_trade.account``（TQ 的 ``stock_account`` 只返回账户句柄、读不回
+      资金账号，传空串即用客户端当前登录账号；平台侧能拿到真实账号的唯一来源
+      就是该配置项，留空则只能降级）。ths：``ths_ui.account``（如配置）。
     - 都取不到 → 降级 ``engine:<key>``（2026-12-23 问题 H：降级后账户独占按
       fail-closed 处理——存在其它运行中会话即拒绝启动，因为无法证明不同账户；
       启动横幅与决策事件明示降级原因，不静默并行）。
@@ -6569,6 +6571,22 @@ def resolve_account_key(
         if account:
             return "ths:%s" % account, "config"
     return "engine:%s" % engine_key, source
+
+
+def _account_field_hint(engine_key: str) -> str:
+    """降级/独占拒绝时指出「要补齐哪个账户字段、在哪填」（供 409 与启动横幅共用）。
+
+    tdx：TQ 只返回账户句柄（``stock_account``），**读不回**资金账号，所以平台侧
+    唯一可用的真实标识是 ``config.tq_trade.account``；留空即无法判定账户身份。
+    ths：账户标识是 ``config.ths_ui.account``（同花顺侧资金账号/交易窗口标识）。
+    """
+    if engine_key == "tdx":
+        return ("补齐「系统配置 → 通达信 TQ 通道 → 资金账号」"
+                "（config.tq_trade.account）：填通达信客户端当前登录的资金账号"
+                "（TQ 只返回账户句柄，读不回资金账号）")
+    if engine_key == "ths":
+        return "补齐 config.ths_ui.account（同花顺侧资金账号/交易窗口标识）"
+    return "补齐该通道的账户配置（桥 /ping 的 account 或 config 账户字段）"
 
 
 def _check_account_conflict(
@@ -6609,9 +6627,9 @@ def _check_account_conflict(
                 409,
                 "账户身份无法解析（已降级为 %s）：无法确认与会话 %d「%s」（%s，"
                 "account_key=%s）不是同一真实账户，为防止两个引擎并发交易同一账户，"
-                "本次启动被拒绝（fail-closed）。请先停止该会话，或补齐账户配置"
-                "（tq_trade.account / 桥 /ping 的 account）后重试"
-                % (own_key, other.id, other.name, session_engine(other), other_key),
+                "本次启动被拒绝（fail-closed）。请先停止该会话，或%s后重试"
+                % (own_key, other.id, other.name, session_engine(other), other_key,
+                   _account_field_hint(session_engine(session))),
                 {
                     "rule": "account_exclusive_degraded",
                     "account_key": own_key,
@@ -6644,9 +6662,10 @@ def _account_key_guard(
     degraded_warning = None
     if own_source == "degraded":
         degraded_warning = (
-            "账户身份无法解析：本会话账户键降级为 %s。为避免与其它运行中会话"
-            "并发交易同一真实账户，账户独占检查已按 fail-closed 处理（存在其它"
-            "运行中会话时拒绝启动）；请补齐账户配置后重启" % own_key)
+            "账户身份无法解析：本会话账户键降级为 %s。请%s后重启会话。"
+            "为避免与其它运行中会话并发交易同一真实账户，账户独占检查已按 "
+            "fail-closed 处理（存在其它运行中会话时拒绝启动）"
+            % (own_key, _account_field_hint(session_engine(session))))
         logger.warning(
             "session %s account key degraded → %s (fail-closed exclusivity)",
             getattr(session, "id", None), own_key)

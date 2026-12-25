@@ -520,6 +520,11 @@ function testTdx() { return testChannel('tdx_tq') }
             <div class="field">
               <label>资金账号</label>
               <input v-model="config.tq_trade!.account" placeholder="留空则用客户端当前登录账号" />
+              <p class="cfg-desc">
+                实盘会话的账户独占按这里判定（config.tq_trade.account）。TQ 只返回账户句柄、
+                读不回资金账号，<b>留空会使会话账户身份降级为 engine:tdx</b>——存在其它运行中
+                会话时启动会被 fail-closed 拒绝；请在客户端登录的资金账号与该值一致。
+              </p>
             </div>
             <div class="field">
               <label>账号类型</label>
