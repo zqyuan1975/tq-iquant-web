@@ -464,6 +464,13 @@ def _defaults() -> dict:
             # 出单**，落一条 advance_close_volume_untrusted 事件说明口径不可信，
             # 信号回退到 15:05 收盘落定轮次按完整日线判定（次日开盘执行）。
             "advance_close_volume_formula_fallback": False,
+            # 2026-12-25：14:50 提前收盘价「影子对照」记录（**默认 true，纯记录**）。
+            # 回测恒为「信号 bar 收盘定规模、次日开盘成交」，14:50 提前价在回测里没有
+            # 等价物 → 提前轮相对回测口径的好坏只能用实盘影子对照验证。开启后每交易日
+            # 每只被 14:50 判定过的标的写一行 live_advance_close_pairs（判定价/执行价/
+            # 成交/收盘复核/次开价/机会成本），15:05 复核后统一写、次日回填次开价。
+            # 不读该表的代码路径零变化；写失败只 WARNING，不阻断交易；false = 不写任何行。
+            "advance_close_shadow_record": True,
             # 决策事件过期归档：open 事件超过该天数由后台每小时扫描自动归档
             # （ack_status=archived，移出「未处理」计数，记录仍可查询回看）。
             # 高危门类（cash_diff/equity_deviation/engine_owner_mismatch/

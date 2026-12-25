@@ -931,6 +931,17 @@ def portfolio_daily(session_id: int, days: int = 30,
     return ok(rows)
 
 
+@router.get("/sessions/{session_id}/advance-close-shadow")
+def advance_close_shadow(session_id: int, days: int = 20,
+                         db: Session = Depends(get_db)):
+    """14:50 提前轮「影子对照」只读聚合（当日 + 历史按日；纯记录，零交易影响）。
+
+    数据源只有 ``live_advance_close_pairs``（开关 ``live.advance_close_shadow_record``，
+    默认开）。开关关闭/表为空/未开启提前轮 → ``days`` 为空，前端隐藏该块。
+    """
+    return ok(svc.advance_close_shadow_report(db, session_id, days))
+
+
 @router.get("/sessions/{session_id}/gate-snapshots")
 def gate_snapshots(session_id: int, days: int = 30,
                    db: Session = Depends(get_db)):

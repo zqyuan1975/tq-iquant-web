@@ -50,6 +50,7 @@ import {
   type PortfolioItem, type PortfolioIndexSatellite, type LiveSessionItem,
   type LiveChannelInfo, type LiveChannelEngine, type LiveEngineKey, type LiveExecutionMode, type LiveExitMode, type LiveSignalItem,
   type FormulaItem, type WatchdogAlarm, type ParamsDrift, type LiveCashFlowList, type LiveCashFlowType,
+  getLiveAdvanceCloseShadow, type AdvanceCloseShadowReport, type AdvanceCloseShadowDay,
 } from '../api'
 import PageHeader from '../components/PageHeader.vue'
 import ApprovalPanel from '../components/ApprovalPanel.vue'
@@ -179,6 +180,56 @@ function advanceCloseTitle(s: LiveSessionItem): string {
   if (!d) return `${base}；今日无台账数据`
   return `${base}；今日${d.done ? '已执行' : '未执行'}（${d.date}）。判定 ${d.judged}、委托 ${d.ordered}、成交 ${d.filled}、撤单 ${d.canceled}、跳过 ${d.skipped}、补跑 ${d.supplemented}、翻转 ${d.reversed}。` +
     '计数来自 advance_close_judgement / advance_close_order / advance_close_skipped / advance_close_recheck 台账。'
+}
+
+// ---- 14:50 提前轮「影子对照」（只记录表 live_advance_close_pairs 的只读聚合）----
+// 回测没有 14:50 等价物 → 提前轮相对回测口径的好坏只能靠实盘影子对照，展开块按日可查。
+const shadowOpen = ref<Set<number>>(new Set())
+const shadowLoading = ref<Record<number, boolean>>({})
+const shadowData = ref<Record<number, AdvanceCloseShadowReport | null>>({})
+
+function shadowVisible(d?: AdvanceCloseShadowReport | null): boolean {
+  return !!d && d.enabled !== false && (d.days?.length ?? 0) > 0
+}
+
+async function toggleAdvanceShadow(id: number) {
+  const next = new Set(shadowOpen.value)
+  if (next.has(id)) {
+    next.delete(id)
+    shadowOpen.value = next
+    return
+  }
+  next.add(id)
+  shadowOpen.value = next
+  if (shadowData.value[id]) return
+  shadowLoading.value = { ...shadowLoading.value, [id]: true }
+  try {
+    const d = await getLiveAdvanceCloseShadow(id)
+    shadowData.value = { ...shadowData.value, [id]: d }
+  } catch {
+    shadowData.value = { ...shadowData.value, [id]: null }
+  } finally {
+    shadowLoading.value = { ...shadowLoading.value, [id]: false }
+  }
+}
+
+// 价格展示（元/股）：缺失/非有限值 → 「—」；其余保留 digits 位小数。
+function fmtPrice(v?: number | null, digits = 3): string {
+  return v === null || v === undefined || !Number.isFinite(Number(v))
+    ? '—' : Number(v).toFixed(digits)
+}
+
+function shadowRows(d?: AdvanceCloseShadowReport | null): AdvanceCloseShadowDay[] {
+  return (d?.days || []).slice(0, 10)
+}
+
+function shadowTodayText(d?: AdvanceCloseShadowReport | null): string {
+  const t = d?.today
+  if (!t) return '今日暂无影子对照记录（15:05 复核结束后写入）'
+  const cost = t.opportunity_cost
+  return `今日判定 ${t.judged}、翻转 ${t.reversed}/${t.reversed_known}（${fmtRate(t.reversal_rate)}）、`
+    + `执行价缺失 ${t.exec_missing}、次开待回填 ${t.next_open_pending}；`
+    + `机会成本 ${fmtPrice(cost.per_share_total, 3)} 元/股 · ${fmtPrice(cost.amount_total, 2)} 元`
 }
 
 /** 实盘模式保存前确认（新建入口默认 live）：写明真实委托/真实资金。 */
@@ -3254,7 +3305,8 @@ onUnmounted(() => {
         </tr>
       </thead>
       <tbody>
-        <tr v-for="s in sessions" :key="s.id">
+        <template v-for="s in sessions" :key="s.id">
+        <tr>
           <td class="col-id" data-label="ID · 名称">
             <div class="sess-id">#{{ s.id }}</div>
             <div class="sess-name">{{ s.name }}</div>
@@ -3301,6 +3353,12 @@ onUnmounted(() => {
                 class="badge" :class="advanceCloseBadgeClass(s)"
                 :title="advanceCloseTitle(s)"
                 data-test="session-advance-close-status">提前收盘 · {{ advanceCloseLabel(s) }}</span>
+              <!-- 影子对照展开入口（只读记录，回测无 14:50 等价物 → 唯一验证途径） -->
+              <button v-if="s.advance_close_enabled"
+                class="btn btn-sm" data-test="advance-shadow-open"
+                title="展开 14:50 提前轮影子对照（只读记录）：判定价 vs 收盘价、执行价 vs 次日开盘价、翻转率与机会成本，历史按日可查"
+                @click="toggleAdvanceShadow(s.id)"
+              >影子对照 {{ shadowOpen.has(s.id) ? '▴' : '▾' }}</button>
             </div>
           </td>
           <td class="col-baseline" data-label="资金基准">
@@ -3430,6 +3488,50 @@ onUnmounted(() => {
             </div>
           </td>
         </tr>
+        <!-- 14:50 提前轮「影子对照」可展开块：只读记录（live_advance_close_pairs）的
+             当日聚合 + 历史按日；开关关闭/空表时不渲染。 -->
+        <tr v-if="shadowOpen.has(s.id)" class="shadow-row" data-test="advance-shadow-row">
+          <td colspan="7">
+            <div v-if="shadowLoading[s.id]" class="shadow-panel muted">加载中…</div>
+            <div v-else-if="!shadowVisible(shadowData[s.id])" class="shadow-panel muted">
+              暂无影子对照记录（开关 live.advance_close_shadow_record 关闭，或尚未写入）。
+            </div>
+            <div v-else class="shadow-panel">
+              <div class="shadow-head">
+                <strong>14:50 提前轮影子对照</strong>
+                <span class="muted">{{ shadowTodayText(shadowData[s.id]) }}</span>
+              </div>
+              <div class="shadow-caliber muted">{{ shadowData[s.id]?.caliber }}</div>
+              <table class="shadow-table">
+                <thead>
+                  <tr>
+                    <th>交易日</th>
+                    <th>判定</th>
+                    <th>翻转/已知</th>
+                    <th>翻转率</th>
+                    <th>判定价−收盘（P50/P90/max，元）</th>
+                    <th>执行价−次开（P50/P90/max，元）</th>
+                    <th>机会成本（元/股 · 元）</th>
+                    <th>执行价缺失 / 次开待回填</th>
+                  </tr>
+                </thead>
+                <tbody>
+                  <tr v-for="d in shadowRows(shadowData[s.id])" :key="d.date">
+                    <td>{{ d.date }}</td>
+                    <td>{{ d.judged }}</td>
+                    <td>{{ d.reversed }}/{{ d.reversed_known }}</td>
+                    <td>{{ fmtRate(d.reversal_rate) }}</td>
+                    <td>{{ fmtPrice(d.judge_vs_close.p50) }} / {{ fmtPrice(d.judge_vs_close.p90) }} / {{ fmtPrice(d.judge_vs_close.max) }}<span class="muted">（n={{ d.judge_vs_close.n }}）</span></td>
+                    <td>{{ fmtPrice(d.exec_vs_next_open.p50) }} / {{ fmtPrice(d.exec_vs_next_open.p90) }} / {{ fmtPrice(d.exec_vs_next_open.max) }}<span class="muted">（n={{ d.exec_vs_next_open.n }}）</span></td>
+                    <td>{{ fmtPrice(d.opportunity_cost.per_share_total) }} · {{ fmtPrice(d.opportunity_cost.amount_total, 2) }}</td>
+                    <td>{{ d.exec_missing }} / {{ d.next_open_pending }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </div>
+          </td>
+        </tr>
+        </template>
       </tbody>
     </table>
     <div v-if="sessions.length === 0" class="empty-state"><p>暂无实盘 session</p></div>
@@ -6698,6 +6800,19 @@ onUnmounted(() => {
   gap: 6px;
   margin-top: 7px;
 }
+/* 14:50 提前轮影子对照可展开块（只读记录，按日可查） */
+.shadow-row > td { background: var(--surface-alt, var(--hover-bg)); }
+.shadow-panel { display: flex; flex-direction: column; gap: 6px; font-size: 12px; }
+.shadow-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.shadow-caliber { line-height: 1.5; max-width: 1100px; }
+.shadow-table { width: 100%; border-collapse: collapse; font-variant-numeric: tabular-nums; }
+.shadow-table th, .shadow-table td {
+  padding: 4px 8px;
+  text-align: left;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+.shadow-table th { font-weight: 600; color: var(--ink-soft); }
 .meta-mode { font-size: 12px; color: var(--ink-soft); }
 .baseline-cell { display: flex; flex-direction: column; align-items: flex-start; gap: 5px; }
 .baseline-value { font-size: 14px; font-weight: 600; white-space: nowrap; }

@@ -57,6 +57,7 @@ from core.models import (
     LiveDailyRiskJudgement,
     LiveSessionPendingChange,
     LiveGlobalSwitch,
+    LiveAdvanceClosePair,
     IncrementalBacktestCheckpoint, BacktestRecord, BacktestDailySnapshot,
     BacktestTrade, BacktestRunGroup, CapitalPairingPlan, CapitalPairing,
 )
@@ -3179,6 +3180,143 @@ def _advance_close_today(db: Session, sessions) -> Dict[int, dict]:
     return out
 
 
+def _shadow_percentile(values, pct: int):
+    """最近秩百分位（升序，rank=ceil(pct/100×n)，1 起）；空集 → None。"""
+    if not values:
+        return None
+    data = sorted(float(v) for v in values)
+    n = len(data)
+    rank = int(-(-pct * n // 100)) or 1
+    rank = max(1, min(n, rank))
+    return round(data[rank - 1], 6)
+
+
+def _shadow_dist(values) -> dict:
+    """价差分布：n / P50 / P90 / max（单位元/股，口径见 caliber 说明）。"""
+    vals = [float(v) for v in values if v is not None]
+    if not vals:
+        return {"n": 0, "p50": None, "p90": None, "max": None}
+    return {
+        "n": len(vals),
+        "p50": _shadow_percentile(vals, 50),
+        "p90": _shadow_percentile(vals, 90),
+        "max": round(max(vals), 6),
+    }
+
+
+def _shadow_day_stats(rows) -> dict:
+    """单日影子对照聚合（只读；口径见 ``advance_close_shadow_report``）。
+
+    - ``judged``：当日判定落档行数（= 每只被判定的标的一行）；
+    - ``reversed`` / ``reversal_rate``：收盘复核翻转数 / 翻转率（分母只算
+      ``reversed`` 已知的行，``None`` 表示复核重算不可用，绝不算作「未反转」）；
+    - ``judge_vs_close``：``|判定价 − 收盘价|``（元/股，**绝对值**）的 P50/P90/max；
+    - ``exec_vs_next_open``：``按方向折算的不利偏差``（元/股，正=提前轮比回测
+      「次日开盘成交」更差）的 P50/P90/max；
+    - ``opportunity_cost``：不利偏差合计（``per_share_total`` 元/股×标的数，
+      ``amount_total`` = Σ 偏差×实际成交股数，元）。
+    """
+    judged = len(rows)
+    known = [r for r in rows if r.reversed is not None]
+    reversed_n = sum(1 for r in known if r.reversed)
+    judge_close = []
+    exec_next = []
+    costs = []
+    amount = 0.0
+    for r in rows:
+        judge_px = r.judge_price
+        close_px = r.final_close
+        if judge_px is not None and close_px is not None:
+            judge_close.append(abs(float(judge_px) - float(close_px)))
+        cost = r.opportunity_cost
+        if cost is None:
+            continue
+        cost = float(cost)
+        costs.append(cost)
+        exec_next.append(cost)
+        qty = int(r.exec_filled_qty or 0)
+        if qty > 0:
+            amount += cost * qty
+    return {
+        "judged": judged,
+        "reversed": reversed_n,
+        "reversed_known": len(known),
+        "reversal_rate": (round(reversed_n / len(known), 4) if known else None),
+        "exec_missing": sum(1 for r in rows if r.exec_price is None),
+        "next_open_pending": sum(
+            1 for r in rows
+            if r.next_trade_date is not None and r.next_open is None),
+        "judge_vs_close": _shadow_dist(judge_close),
+        "exec_vs_next_open": _shadow_dist(exec_next),
+        "opportunity_cost": {
+            "n": len(costs),
+            "per_share_total": round(sum(costs), 6) if costs else None,
+            "amount_total": round(amount, 2) if costs else None,
+        },
+    }
+
+
+#: 影子对照指标口径（与 docs/分钟级实盘与回测口径差异.md §8.3 同源）。
+_ADVANCE_SHADOW_CALIBER = (
+    "回测恒为「信号 bar 收盘定规模、次日开盘成交」，14:50 提前价在回测里没有等价物，"
+    "本表是提前轮唯一的验证途径。判定价与收盘价差=|判定价−收盘价|（元/股，绝对值）；"
+    "执行价与次日开盘价差=按成交方向折算的不利偏差（元/股，买=成交价−次开，"
+    "卖=次开−成交价，正=提前轮比次日开盘口径更差）；机会成本合计=Σ不利偏差"
+    "（元/股，不乘手数）与 Σ(不利偏差×实际成交股数)（元）；翻转率分母只算复核结果"
+    "已知的行。"
+)
+
+
+def advance_close_shadow_report(db: Session, session_id: int,
+                                days: int = 20) -> dict:
+    """14:50 提前轮「影子对照」只读聚合：当日 + 历史按日（会话详情/展开块共用）。
+
+    读 ``live_advance_close_pairs``（只记录表，不参与任何交易决策）。开关关闭、
+    表为空、表不存在或查询失败 → ``days`` 为空、``today`` 为 None，前端据此隐藏
+    该块（绝不因观测聚合影响会话详情）。
+    """
+    try:
+        days = max(1, min(int(days or 20), 120))
+    except (TypeError, ValueError):
+        days = 20
+    enabled = True
+    try:
+        live_cfg = (load_config() or {}).get("live") or {}
+        enabled = bool(live_cfg.get("advance_close_shadow_record", True))
+    except Exception:  # noqa: BLE001 — 配置异常按默认（开启）处理
+        enabled = True
+    out = {
+        "enabled": enabled,
+        "days": [],
+        "today": None,
+        "caliber": _ADVANCE_SHADOW_CALIBER,
+    }
+    if not enabled:
+        return out
+    try:
+        rows = (
+            db.query(LiveAdvanceClosePair)
+            .filter(LiveAdvanceClosePair.live_session_id == session_id)
+            .order_by(LiveAdvanceClosePair.trade_date.desc(),
+                      LiveAdvanceClosePair.id.desc())
+            .limit(2000)
+            .all()
+        )
+    except Exception:  # noqa: BLE001 — 表缺失/查询失败按空处理（不显示该块）
+        return out
+    grouped: Dict[str, list] = {}
+    for r in rows:
+        key = r.trade_date.isoformat() if r.trade_date else ""
+        grouped.setdefault(key, []).append(r)
+    for key in sorted(grouped, reverse=True)[:days]:
+        stat = _shadow_day_stats(grouped[key])
+        stat["date"] = key
+        out["days"].append(stat)
+    today_iso = now_shanghai().date().isoformat()
+    out["today"] = next((d for d in out["days"] if d["date"] == today_iso), None)
+    return out
+
+
 def list_sessions(db: Session, engines: Optional[Dict[int, LiveEngine]] = None) -> list:
     """session 列表。engines 缺省取本模块注册表（I-7：并入引擎内存对账差异摘要）。"""
     if engines is None:
@@ -4275,6 +4413,9 @@ def get_session(db: Session, session_id: int, engine: Optional[LiveEngine] = Non
         "advance_close_enabled": bool(session.advance_close_enabled),
         "advance_close_time": session.advance_close_time or "14:51",
         "advance_close_done_date": session.advance_close_done_date,
+        # 14:50 提前轮「影子对照」只读聚合（当日 + 历史按日；只记录表，零交易影响）。
+        # 开关关闭/表为空/查询失败 → days 为空、today=None（前端隐藏该块）。
+        "advance_close_shadow": advance_close_shadow_report(db, session_id),
         # 错周期 bar 风控（三态原始值：None=未显式设置，true/false=会话覆盖）
         "intraday_mismatched_risk_enabled":
             session.intraday_mismatched_risk_enabled,

@@ -44,7 +44,11 @@ from ..bar_poller import parse_bar_time, to_ohlcv
 from ..event import BarEvent
 from ..http_bridge_dispatcher import BridgeUnavailableError
 
-from ...models import LiveDecisionEvent, LiveOrder, LiveSession, LiveSignal, LiveTrade
+from ...config import load_config
+from ...models import (
+    LiveAdvanceClosePair, LiveDecisionEvent, LiveOrder, LiveSession, LiveSignal,
+    LiveTrade,
+)
 from ...tq.gate import P0, tdx_priority
 from .. import period_semantics as ps
 from .context import EngineContext
@@ -484,6 +488,8 @@ class DailyCloser:
                 self._reconcile_advance_close(
                     today, datetime.combine(today, datetime.min.time()), {}, advance_codes)
                 self._advance_recheck_done_date = today
+                # 影子对照：即便当日无日线也把判定/执行价留档（final_close 留 NULL）。
+                self._record_advance_shadow_pairs(today)
                 self._mark_daily_bars_done(today)
                 return
             # P2-11：取数为空同样意味着「今天日线策略没跑」，补事件让工作台可见。
@@ -518,6 +524,8 @@ class DailyCloser:
                 self._reconcile_advance_close(
                     today, datetime.combine(today, datetime.min.time()), {}, advance_codes)
                 self._advance_recheck_done_date = today
+                # 影子对照：即便当日无日线也把判定/执行价留档（final_close 留 NULL）。
+                self._record_advance_shadow_pairs(today)
                 self._mark_daily_bars_done(today)
                 return
             return
@@ -634,6 +642,12 @@ class DailyCloser:
         if advance_codes and self._advance_recheck_done_date != today:
             self._reconcile_advance_close(today, daily_time, bars_by_code, advance_codes)
             self._advance_recheck_done_date = today
+        # 14:50 影子对照（2026-12-25）：复核结束后统一写当日行（每交易日每标的一行，
+        # 同日幂等），并回填**前一交易日**遗留的 next_open/机会成本（今日日线 bar 的
+        # open 即其「次开价」）。纯记录：开关关闭或任何失败都只告警，不改变下单/风控。
+        if self._advance_enabled:
+            self._record_advance_shadow_pairs(today)
+            self._backfill_advance_shadow_next_open(today, bars_by_code)
         # B（14:50 提前轮次）已消费当日 1d 信号 → 本轮 periods 不含 1d。
         # 补齐两处缺口（2026-11-30）：日线风控 preliminary 留档（P2）与被跳过
         # code 的收盘口径补跑（P1）。每日一次，已成交 code 不重复驱动。
@@ -1103,6 +1117,303 @@ class DailyCloser:
             logger.warning("advance_close summary persist failed", exc_info=True)
         finally:
             db.close()
+
+    # ---------------- 14:50 提前轮影子对照（只记录，默认开启）----------------
+    def _advance_shadow_record_enabled(self) -> bool:
+        """影子对照记录开关（config.yaml → ``live.advance_close_shadow_record``）。
+
+        默认 True（纯记录）；关闭时不写任何行。配置读取异常按默认值处理——本项
+        只增加可查记录，绝不因配置异常改变交易行为。
+        """
+        try:
+            live = (load_config() or {}).get("live") or {}
+            return bool(live.get("advance_close_shadow_record", True))
+        except Exception:  # noqa: BLE001 — 配置异常按默认（记录）处理
+            return True
+
+    @staticmethod
+    def _msg_field(message, key: str) -> Optional[str]:
+        """从决策事件 message 里取 ``key=value`` 的第一个值（缺省 None）。"""
+        m = re.search(
+            r"(?:^|\s)%s=([^\s]+)" % re.escape(key), str(message or ""))
+        return m.group(1) if m else None
+
+    @staticmethod
+    def _to_float(raw) -> Optional[float]:
+        """转 float；``None``/``None`` 字面量/非数字 → None（绝不当 0）。"""
+        if raw is None:
+            return None
+        try:
+            return float(raw)
+        except (TypeError, ValueError):
+            return None
+
+    @staticmethod
+    def _shadow_bool(raw) -> Optional[bool]:
+        """复核 message 的 reversed 三态：True / False / None（未知）。"""
+        text = str(raw or "").strip().lower()
+        if text == "true":
+            return True
+        if text == "false":
+            return False
+        return None
+
+    @staticmethod
+    def _shadow_direction(signal_type) -> Optional[str]:
+        """信号类型 → 对照表方向（BUY/SELL）；无法判定时 None。"""
+        st = str(signal_type or "").strip().upper()
+        if st in ("OPEN", "ADD"):
+            return "BUY"
+        if st in ("REDUCE", "CLOSE", "STOP_LOSS", "TAKE_PROFIT", "TRAILING_STOP"):
+            return "SELL"
+        return None
+
+    @staticmethod
+    def _shadow_fills(db, order_ids: Dict[str, list], all_oids: list) -> Dict[str, tuple]:
+        """按 code 汇总提前轮委托的实际成交量与成交均价（无成交 → (None, None)）。"""
+        stat: Dict[int, tuple] = {}
+        for oid, qty, px in (
+            db.query(LiveOrder.id, LiveOrder.filled_quantity, LiveOrder.filled_price)
+            .filter(LiveOrder.id.in_(all_oids))
+            .all()
+        ):
+            stat[int(oid)] = (
+                int(qty or 0), float(px) if px is not None else None)
+        out: Dict[str, tuple] = {}
+        for code, oids in order_ids.items():
+            qty_sum = 0
+            amount = 0.0
+            priced = False
+            for oid in oids:
+                qty, px = stat.get(int(oid), (0, None))
+                qty_sum += qty
+                if qty > 0 and px is not None:
+                    amount += px * qty
+                    priced = True
+            if qty_sum <= 0:
+                out[code] = (None, None)
+            else:
+                out[code] = (
+                    qty_sum, round(amount / qty_sum, 4) if priced else None)
+        return out
+
+    @staticmethod
+    def _shadow_opportunity_cost(row, next_open: float) -> Optional[float]:
+        """机会成本（元/股）：成交价（无成交回落到委托价）相对次日开盘的不利偏差。
+
+        买：``成交价 − 次日开盘``；卖：``次日开盘 − 成交价``。正=提前轮比
+        「次日开盘成交」的回测口径更差，负=更好。取不到价或方向未知 → None。
+        """
+        base = row.exec_avg_price if row.exec_avg_price is not None else row.exec_price
+        try:
+            base = float(base)
+        except (TypeError, ValueError):
+            return None
+        direction = str(row.direction or "").upper()
+        if direction == "BUY":
+            return round(base - next_open, 6)
+        if direction == "SELL":
+            return round(next_open - base, 6)
+        return None
+
+    def _record_advance_shadow_pairs(self, today: date) -> None:
+        """15:05 收盘复核结束后写当日影子对照行（每交易日每标的一行，同日幂等）。
+
+        只读既有台账（``advance_close_judgement`` / ``advance_close_order`` /
+        ``advance_close_recheck`` 事件 + ``live_orders`` + ``LiveSignal``），
+        **不改变任何下单/风控/账本行为**；开关关闭、无判定留档或任何异常都
+        直接返回 / 只记 WARNING。``next_open`` 与 ``opportunity_cost`` 当日留
+        NULL，由次一交易日 15:05 之后回填（取不到不猜）。
+        """
+        if not self._advance_enabled or not self._advance_shadow_record_enabled():
+            return
+        start = datetime.combine(today, time.min)
+        end = start + timedelta(days=1)
+        base = [
+            LiveDecisionEvent.live_session_id == self._ctx.session_id,
+            LiveDecisionEvent.bar_time >= start,
+            LiveDecisionEvent.bar_time < end,
+        ]
+        db = None
+        try:
+            db = self._ctx.db_session_factory()
+            judged = (
+                db.query(LiveDecisionEvent)
+                .filter(*base,
+                        LiveDecisionEvent.gate == "advance_close_judgement")
+                .all()
+            )
+            if not judged:
+                return
+            existing = {
+                str(r[0]) for r in (
+                    db.query(LiveAdvanceClosePair.stock_code)
+                    .filter(
+                        LiveAdvanceClosePair.live_session_id == self._ctx.session_id,
+                        LiveAdvanceClosePair.trade_date == today,
+                    )
+                    .all()
+                ) if r[0]
+            }
+            rechecks: Dict[str, object] = {}
+            for ev in (
+                db.query(LiveDecisionEvent)
+                .filter(*base,
+                        LiveDecisionEvent.gate == "advance_close_recheck")
+                .all()
+            ):
+                if ev.stock_code and ev.stock_code not in rechecks:
+                    rechecks[ev.stock_code] = ev
+            order_exec: Dict[str, float] = {}
+            order_ids: Dict[str, list] = {}
+            for ev in (
+                db.query(LiveDecisionEvent)
+                .filter(*base,
+                        LiveDecisionEvent.gate == "advance_close_order")
+                .all()
+            ):
+                code = ev.stock_code
+                if not code:
+                    continue
+                px = self._to_float(self._msg_field(ev.message, "exec"))
+                if px is None:
+                    px = self._to_float(ev.actual_value)
+                if px is not None and code not in order_exec:
+                    order_exec[code] = px
+                m = re.search(r"order_id=(\d+)", str(ev.message or ""))
+                if m:
+                    order_ids.setdefault(code, []).append(int(m.group(1)))
+            fill_by_code: Dict[str, tuple] = {}
+            all_oids = sorted({oid for v in order_ids.values() for oid in v})
+            if all_oids:
+                fill_by_code = self._shadow_fills(db, order_ids, all_oids)
+            sig_expr = [
+                LiveSignal.live_session_id == self._ctx.session_id,
+                LiveSignal.period == "1d",
+            ]
+            sig_time = next(
+                (ev.bar_time for ev in judged if ev.bar_time), None)
+            if sig_time is not None:
+                sig_expr.append(LiveSignal.bar_time == sig_time)
+            sig_by_key = {
+                (r.strategy_id, r.stock_code): r
+                for r in db.query(LiveSignal).filter(*sig_expr).all()
+            }
+            next_td = self._next_trading_day(today)
+            added = 0
+            for ev in judged:
+                code = ev.stock_code
+                if not code or code in existing:
+                    continue
+                sig = sig_by_key.get((ev.strategy_id, code))
+                sig_type = str(getattr(sig, "signal_type", "") or "")
+                if not sig_type:
+                    sig_type = (self._msg_field(ev.message, "signal") or "").split("/")[0]
+                exec_px = order_exec.get(code)
+                if exec_px is None:
+                    exec_px = self._to_float(self._msg_field(ev.message, "exec"))
+                qty, avg_px = fill_by_code.get(code, (None, None))
+                rk = rechecks.get(code)
+                final_close = None
+                reversed_flag = None
+                disposition = None
+                if rk is not None:
+                    final_close = self._to_float(rk.actual_value)
+                    if final_close is None:
+                        final_close = self._to_float(
+                            self._msg_field(rk.message, "final_close"))
+                    reversed_flag = self._shadow_bool(
+                        self._msg_field(rk.message, "reversed"))
+                    disposition = self._msg_field(rk.message, "disposition")
+                db.add(LiveAdvanceClosePair(
+                    live_session_id=self._ctx.session_id,
+                    trade_date=today,
+                    stock_code=code,
+                    strategy_id=ev.strategy_id,
+                    signal_name=getattr(sig, "signal_name", None),
+                    direction=self._shadow_direction(sig_type),
+                    judge_time=ev.created_at,
+                    judge_price=self._to_float(ev.param_value),
+                    judge_price_source=(
+                        self._msg_field(ev.message, "judge_src") or "unknown"),
+                    exec_price=exec_px,
+                    exec_filled_qty=qty,
+                    exec_avg_price=avg_px,
+                    final_close=final_close,
+                    reversed=reversed_flag,
+                    disposition=disposition,
+                    next_trade_date=next_td,
+                    next_open=None,
+                    opportunity_cost=None,
+                ))
+                existing.add(code)
+                added += 1
+            if added:
+                db.commit()
+                logger.info(
+                    "advance_close shadow pairs written (session %s, %s): %d",
+                    self._ctx.session_id, today, added,
+                )
+        except Exception:  # noqa: BLE001 — 影子记录失败不得影响交易主链
+            if db is not None:
+                db.rollback()
+            logger.warning(
+                "advance_close shadow pairs persist failed (session %s)",
+                self._ctx.session_id, exc_info=True)
+        finally:
+            if db is not None:
+                db.close()
+
+    def _backfill_advance_shadow_next_open(
+        self, today: date, bars_by_code: Dict[str, list],
+    ) -> None:
+        """次一交易日 15:05 之后回填 ``next_open`` 与机会成本（取不到留 NULL 不猜）。
+
+        今日日线 bar 的 ``open`` 即前一交易日影子行的「次日开盘价」。只改影子表
+        自己的两列；开关关闭或任何异常都直接返回 / 只记 WARNING。
+        """
+        if not self._advance_shadow_record_enabled():
+            return
+        db = None
+        try:
+            db = self._ctx.db_session_factory()
+            rows = (
+                db.query(LiveAdvanceClosePair)
+                .filter(
+                    LiveAdvanceClosePair.live_session_id == self._ctx.session_id,
+                    LiveAdvanceClosePair.next_trade_date == today,
+                    LiveAdvanceClosePair.next_open.is_(None),
+                )
+                .all()
+            )
+            if not rows:
+                return
+            updated = 0
+            for row in rows:
+                bars = bars_by_code.get(row.stock_code) or []
+                if not bars:
+                    continue
+                open_px = self._to_float((bars[-1] or {}).get("open"))
+                if open_px is None or open_px <= 0:
+                    continue
+                row.next_open = open_px
+                row.opportunity_cost = self._shadow_opportunity_cost(row, open_px)
+                updated += 1
+            if updated:
+                db.commit()
+                logger.info(
+                    "advance_close shadow next_open backfilled (session %s, %s): %d",
+                    self._ctx.session_id, today, updated,
+                )
+        except Exception:  # noqa: BLE001 — 回填失败只告警（留 NULL 待下次）
+            if db is not None:
+                db.rollback()
+            logger.warning(
+                "advance_close shadow next_open backfill failed (session %s)",
+                self._ctx.session_id, exc_info=True)
+        finally:
+            if db is not None:
+                db.close()
 
     def _reconcile_advance_close(
         self, today: date, daily_time: datetime, bars_by_code: Dict[str, list],

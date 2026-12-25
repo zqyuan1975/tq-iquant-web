@@ -191,6 +191,13 @@ live:
   # 策略**本提前轮不出单**，落一条 advance_close_volume_untrusted 事件说明口径不可
   # 信，信号回退到 15:05 收盘落定轮次按完整日线判定（次日开盘执行）。
   advance_close_volume_formula_fallback: false
+  # 14:50 提前收盘价「影子对照」记录（默认 true，**纯记录**）。回测恒为「信号 bar
+  # 收盘定规模、次日开盘成交」，14:50 提前价在回测里没有等价物 → 提前轮相对回测口径
+  # 的好坏只能用实盘影子对照验证。开启后每交易日每只被 14:50 判定过的标的写一行
+  # live_advance_close_pairs（判定价/执行价/成交/收盘复核/次开价/机会成本），15:05
+  # 复核后统一写、次一交易日 15:05 后回填次日开盘价。写失败只 WARNING，不阻断交易；
+  # false = 不写任何行（该记录不影响任何下单/风控/账本行为）。
+  advance_close_shadow_record: true
   # 决策事件自动归档天数（高危门类不自动归档）；<=0 关闭。
   decision_archive_days: 7
   bridge_read_timeout_seconds: 15

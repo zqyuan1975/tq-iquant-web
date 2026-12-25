@@ -62,6 +62,7 @@ from .live_gate_snapshot import LiveGateSnapshot
 from .live_pending_change import LiveSessionPendingChange
 from .live_global_switch import LiveGlobalSwitch
 from .live_capital_shadow import LiveCapitalShadow
+from .live_advance_close_pair import LiveAdvanceClosePair
 from .capital_pairing import (
     CapitalPairingPlan, CapitalPairing, CapitalPairingEval,
     CapitalPairingHealthDaily,
@@ -151,6 +152,7 @@ __all__ = [
     "LiveSessionPendingChange",
     "LiveGlobalSwitch",
     "LiveCapitalShadow",
+    "LiveAdvanceClosePair",
     "CapitalPairingPlan",
     "CapitalPairing",
     "CapitalPairingEval",

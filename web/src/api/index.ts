@@ -3871,6 +3871,48 @@ export async function getLiveSession(sessionId: number) {
   return res.data.data
 }
 
+// ---- 14:50 提前轮「影子对照」只读聚合（GET /live/sessions/{id}/advance-close-shadow）----
+// 纯记录：回测没有 14:50 等价物，本表是提前轮唯一的验证途径（开关
+// live.advance_close_shadow_record，默认 true；关闭/空表 → days 为空 → 隐藏该块）。
+export interface AdvanceCloseShadowDist {
+  n: number                 // 参与统计的标的数
+  p50: number | null        // 中位数（元/股）
+  p90: number | null        // P90（元/股）
+  max: number | null        // 最大值（元/股）
+}
+
+export interface AdvanceCloseShadowDay {
+  date: string              // 交易日 YYYY-MM-DD
+  judged: number            // 当日判定留档数（每标的一行）
+  reversed: number          // 收盘复核翻转数
+  reversed_known: number    // 复核结果已知的行数（翻转率分母；None 结果不计入）
+  reversal_rate: number | null
+  exec_missing: number      // 执行价缺失（两处开盘价都取不到 → 当日不下单）
+  next_open_pending: number // 次日开盘价待回填（次一交易日 15:05 后补齐）
+  judge_vs_close: AdvanceCloseShadowDist          // |判定价−收盘价|（绝对值）
+  exec_vs_next_open: AdvanceCloseShadowDist       // 按方向折算的不利偏差（正=比回测差）
+  opportunity_cost: {
+    n: number
+    per_share_total: number | null   // Σ不利偏差（元/股，不乘手数）
+    amount_total: number | null      // Σ(不利偏差×实际成交股数)，元
+  }
+}
+
+export interface AdvanceCloseShadowReport {
+  enabled: boolean
+  days: AdvanceCloseShadowDay[]     // 按日倒序（最近在前）
+  today: AdvanceCloseShadowDay | null
+  caliber: string                   // 指标口径说明（后端同源文案）
+}
+
+export async function getLiveAdvanceCloseShadow(sessionId: number, days = 20) {
+  const res = await api.get<ApiResponse<AdvanceCloseShadowReport>>(
+    `/live/sessions/${sessionId}/advance-close-shadow`,
+    { params: { days } },
+  )
+  return res.data.data
+}
+
 /** F2 数据体检 + 非盘中自动补齐（GET /live/sessions/{id}/data-health，只读）。 */
 export async function getLiveDataHealth(sessionId: number, autoFill = true) {
   const res = await api.get<ApiResponse<Record<string, any>>>(
