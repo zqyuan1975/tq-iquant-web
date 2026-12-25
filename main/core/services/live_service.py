@@ -2419,6 +2419,11 @@ def build_engine(
     # 卖出范围口径：会话级 live_sessions.sell_scope 优先（NULL/非法回退全局），
     # 运行中由引擎每轮 tick 重读并同步到各 Portfolio（无需重启会话）。
     sell_scope = resolve_session_sell_scope(session_row)
+    # 快照陈旧价闸（2026-12-25）：阈值/开关读 ``live.risk_stale_price.*``
+    # （enabled 默认 true、max_age_seconds 默认 120）。缺失/非法一律回落
+    # Portfolio 类默认值——本闸只跳过"已被证明陈旧"的价，配置异常不改既有口径。
+    _stale_price_cfg = ((load_config() or {}).get("live") or {}).get(
+        "risk_stale_price") or {}
     # (port, 尽分权重=该组合 initial_capital)：会话基准按此占比切分
     baseline_weights: list = []
     for link in links:
@@ -2455,6 +2460,9 @@ def build_engine(
         # 行业层组合开关：会话启动时一次性读入内存；全关时零开销、行为不变。
         _industry_settings = portfolio_settings.get_industry_settings(ps.id)
         port.configure_industry(_industry_settings)
+        # 快照陈旧价闸：数据源可证陈旧（平价且量不前进超阈值）时跳该票风控判定
+        # 且不刷峰值；默认开 + 120s，无标记（回测/原生 bar）时零开销。
+        port.configure_stale_price_guard(_stale_price_cfg)
         if portfolio_settings.industry_data_needed(_industry_settings):
             industry_specs[ps.id] = _industry_settings
         try:

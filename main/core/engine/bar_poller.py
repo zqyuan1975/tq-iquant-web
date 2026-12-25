@@ -34,6 +34,7 @@ import logging
 
 from .event import BarEvent
 from .live.minute_labels import labels_between
+from .live.snapshot_bars import provable_stale_seconds
 try:
     from .http_bridge_dispatcher import HttpBridgeDispatcher
 except Exception:
@@ -482,6 +483,10 @@ class BarPoller:
         backfilling = bool(backfill_count and int(backfill_count) > self._count)
         # 本轮新完成 bar,按时间合并:stime -> {code: ohlcv}
         new_by_time: Dict[datetime, Dict[str, dict]] = {}
+        # 可证陈旧价（2026-12-25）：stime -> {code: 平价持续秒数}。只有数据源能
+        # 证明陈旧（快照合成器 ``flat`` + ``stale_seconds``）才出现；随 BarEvent
+        # 交给组合风控，冻结价不得进入止损/止盈/移动止损判定（也不得抬高峰值）。
+        stale_by_time: Dict[datetime, Dict[str, float]] = {}
         # 本轮各 code 拉到的原始 bar 列表(count 窗口,含 forming 最新一根)——挂到 BarEvent.
         # bars_by_code 透传,注入并入预热缓存复用,消除 1m 双拉(判完成与算公式共用一次拉取)。
         raw_by_code: Dict[str, list] = {}
@@ -506,6 +511,9 @@ class BarPoller:
                     continue
                 stimes.append(bt)
                 stime_map[bt] = to_ohlcv(bar)
+                stale_age = provable_stale_seconds(bar)
+                if stale_age is not None:
+                    stale_by_time.setdefault(bt, {})[code] = stale_age
             if not stimes:
                 continue
             any_data = True
@@ -629,6 +637,7 @@ class BarPoller:
             bar_event = BarEvent(
                 stocks=new_by_time[t], bar_time=t, period=self._period,
                 bars_by_code=provided,
+                stale_prices=stale_by_time.get(t) or None,
             )
             self.on_bar(bar_event)
             triggered.append(bar_event)

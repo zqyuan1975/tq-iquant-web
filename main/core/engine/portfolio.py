@@ -13,6 +13,7 @@ from .event import BarEvent, SignalEvent, OrderEvent
 from .decision import NULL_RECORDER
 from .format import fmt_money, fmt_pct, fmt_price
 from .industry_gate import INDUSTRY_MODES, INDUSTRY_RELIEF, INDUSTRY_STRICT
+from .live.snapshot_bars import STALE_PRICE_MAX_AGE_SECONDS
 from .market_rules import trading_days_between
 from tq_iquant_shared.constants import SignalType, TradeType
 
@@ -383,6 +384,14 @@ class Portfolio:
         # 签名 sink(phase, ctx, stock_code, pos, close, condition, threshold, bar)；
         # phase = 'preliminary'（15:05，只留档不下单）/ 'final'（16:00，照常下单）。
         self.risk_judgement_sink: Optional[Callable] = None
+        # 快照陈旧价闸（2026-12-25，默认开 + 120s）：bar 的 ``stale_prices`` 携带
+        # 「平价且成交量不前进」已持续秒数（仅数据源可证时才出现）。超过阈值 →
+        # 该持仓**跳过本 bar 全部风控判定**（止损/止盈/移动止损/时间止损）且
+        # **不刷新 peak、不落 peak 表**：冻结价既不能触发卖出，也不能把陈旧高价
+        # 写成持仓期最高价。只作用于"可证陈旧"，1 分钟级波动绝不命中。
+        # 无标记（回测 / TQ 原生 / 自有库 bar）时零读取、行为与接线前逐字一致。
+        self.risk_stale_price_guard_enabled: bool = True
+        self.risk_stale_price_max_age_seconds: float = STALE_PRICE_MAX_AGE_SECONDS
         # 等权模式「名额闸已跳过」留痕去重（每 bar 每策略一条，避免逐信号刷屏）
         self._eqw_noted: set = set()
         # B（2026-12-25）：T+1 待平仓状态机（默认关）。背景：风控触发的卖单在提交时
@@ -727,6 +736,26 @@ class Portfolio:
             self.industry_bear_reduce_ratio = Decimal("0")
         self.industry_divergence_hint = bool(
             cfg.get("industry_divergence_hint", False))
+
+    def configure_stale_price_guard(self, settings) -> None:
+        """装配快照陈旧价闸（``live.risk_stale_price``，默认开 + 120s）。
+
+        键：``enabled``（默认 True）、``max_age_seconds``（默认
+        ``STALE_PRICE_MAX_AGE_SECONDS``=120，最小夹到 1s）。缺省/非法一律回落
+        默认值——本闸只跳过"已被证明陈旧"的价，配置错误不得放宽或收紧既有口径。
+        """
+        cfg = dict(settings or {})
+        raw_enabled = cfg.get("enabled", True)
+        if isinstance(raw_enabled, str):
+            self.risk_stale_price_guard_enabled = raw_enabled.strip().lower() in (
+                "1", "true", "yes", "on")
+        else:
+            self.risk_stale_price_guard_enabled = bool(raw_enabled)
+        try:
+            max_age = float(cfg.get("max_age_seconds", STALE_PRICE_MAX_AGE_SECONDS))
+        except (TypeError, ValueError):
+            max_age = STALE_PRICE_MAX_AGE_SECONDS
+        self.risk_stale_price_max_age_seconds = max(1.0, max_age)
 
     def _gate_bear_reduce_signals(self, ctx: StrategyContext, bar: BarEvent) -> List[SignalEvent]:
         """空头减仓档：空头连续段内每只持仓减仓一次（默认 0=关闭）。
@@ -1567,6 +1596,10 @@ class Portfolio:
         high/low/均价：high 是影线极值，会把「持仓期最高价」抬高并放大回撤，
         让移动止损/止损在 close 未触及时误触发；low 反之会漏触发。回测与实盘
         共用本函数，改口径等于同时改两端历史结果，必须走独立评审。
+
+        快照陈旧价闸（2026-12-25）：``bar.stale_prices`` 里被数据源证明「平价且
+        成交量不前进」超阈值的票，本 bar 直接跳过（不判风控、不刷 peak）——见
+        函数内注释与 ``configure_stale_price_guard``。
         """
         risk_manager = getattr(ctx, "strategy_risk", None)
         if risk_manager is None:
@@ -1585,6 +1618,8 @@ class Portfolio:
             )
             return []
         risks: List[SignalEvent] = []
+        # 快照陈旧价证据：{code: 平价且量不前进已持续秒数}（无标记 → 空，零开销）
+        stale_ages = getattr(bar, "stale_prices", None) or {}
         for stock_code, pos in self._iter_positions(ctx):
             if pos.quantity == 0 or stock_code not in bar.stocks:
                 continue
@@ -1601,6 +1636,30 @@ class Portfolio:
                             % (stock_code, fmt_price(close)),
                 )
                 continue
+            # 快照陈旧价闸（2026-12-25）：数据源已证明该价「平价且成交量不前进」
+            # 超过阈值（快照源冻结，如 2026-12-25 11:13–11:29 全市场冻结 1777 只）
+            # → 本 bar 对该票**跳过全部风控判定**，且 **不刷新 peak / 不落 peak 表**：
+            # 冻结价既不能触发止损/止盈/移动止损，也不能把陈旧高价写成持仓期最高价。
+            # 必须在 update_high 之前 continue（位置敏感，不要下移）。
+            if self.risk_stale_price_guard_enabled:
+                stale_age = stale_ages.get(stock_code)
+                if (stale_age is not None
+                        and stale_age >= self.risk_stale_price_max_age_seconds):
+                    self.recorder.record(
+                        gate="risk_skip_stale_price", layer="strategy_risk",
+                        action="skip",
+                        portfolio_id=self.portfolio_id, strategy_id=ctx.strategy_id,
+                        stock_code=stock_code, bar_time=bar.bar_time,
+                        param_name="risk_stale_price_max_age_seconds",
+                        param_value=float(self.risk_stale_price_max_age_seconds),
+                        actual_value=float(stale_age),
+                        message=("跳过风控：%s 价格已平价且成交量不前进 %ss ≥ 阈值 %ss"
+                                 "（可证陈旧，close=%s 不作为有效价，不刷新峰值）"
+                                 % (stock_code, int(stale_age),
+                                    int(self.risk_stale_price_max_age_seconds),
+                                    fmt_price(close))),
+                    )
+                    continue
             # 日线风控两段式裁定（2026-11-25）：bar 上带 risk_judgement 时
             # （'preliminary' 15:05 / 'final' 16:00），逐票把判定结果交给 sink 留档；
             # 预判阶段同时撤销刚生成的风控信号 → 只写状态与事件，不产生可执行单。

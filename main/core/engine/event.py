@@ -41,6 +41,12 @@ class BarEvent:
     # 止损/止盈/移动止损（避免陈旧/偏离的信号价当天误触风控），风控由下一根
     # 真实行情 bar 照常评估。
     external_signal: bool = False
+    # 可证陈旧价（2026-12-25）：code → 该 bar 的「平价且成交量不前进」已持续秒数。
+    # 只有数据源能**证明**陈旧（快照合成器标注 ``flat`` + ``stale_seconds``）才会
+    # 出现在此字典；风控据此跳过该票判定，绝不把冻结价当有效价（详见
+    # ``snapshot_bars.SnapshotBarSynthesizer``）。None = 无任何可证陈旧标记（旧路径
+    # /回测/非合成源），行为与接线前逐字一致。
+    stale_prices: Optional[Dict[str, float]] = None
 
 
 @dataclass

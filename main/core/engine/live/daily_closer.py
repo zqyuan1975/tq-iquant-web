@@ -52,6 +52,9 @@ from ...models import (
 from ...tq.gate import P0, tdx_priority
 from .. import period_semantics as ps
 from .context import EngineContext
+from .snapshot_bars import (
+    STALE_PRICE_MAX_AGE_SECONDS, provable_stale_seconds,
+)
 
 logger = logging.getLogger("core.engine.live.daily_closer")
 
@@ -212,6 +215,13 @@ class DailyCloser:
         self._advance_supplement_done_date: Optional[date] = None
         # P1-2：≥14:57 硬截止的整轮跳过留档（每交易日一条）。
         self._advance_deadline_skip_date: Optional[date] = None
+        # 14:50 判定价「可证陈旧」证据（2026-12-25）：code → (平价且成交量不前进
+        # 已持续秒数, 是否超阈值)。每次 ``_advance_close_prices`` 重置；超阈值的
+        # code 判定价缺失（不伪造），落 judge_price_stale 事件。
+        self._advance_judge_stale: Dict[str, tuple] = {}
+        # judge_price_stale 事件每日每 code 只落一条（14:50 轮次每 60s 重试）。
+        self._advance_stale_noted_date: Optional[date] = None
+        self._advance_stale_noted: Set[str] = set()
 
     @staticmethod
     def _parse_hhmm(raw, default):
@@ -752,6 +762,7 @@ class DailyCloser:
         judge_lags: Optional[Dict[str, Optional[float]]] = None,
         exec_sources: Optional[Dict[str, str]] = None,
         exec_prices: Optional[Dict[str, float]] = None,
+        judge_stale: Optional[Dict[str, tuple]] = None,
     ) -> None:
         """14:50 判定留档：判定价 + 信号方向 + 判定价/执行价双来源（逐只）。
 
@@ -760,6 +771,9 @@ class DailyCloser:
         与 ``exec_sources``（``store_1m``/``bar_1m``/``snapshot_synth``/
         ``fallback_1451``）**分别记录，不合并**；``judge_lags`` 为取数链末根
         相对 14:51 的滞后秒数。
+        ``judge_stale``（2026-12-25）：{code: (平价持续秒数, 是否超阈值)}，写进
+        message 的 ``judge_stale`` / ``judge_age`` 字段——事后能区分真价与冻结价
+        （超阈值的 code 当日不落判定价，另记 gate=judge_price_stale）。
         """
         start = datetime.combine(today, time.min)
         end = start + timedelta(days=1)
@@ -795,6 +809,10 @@ class DailyCloser:
                 px = prices.get(r.stock_code)
                 if px is None:
                     continue
+                # 可证陈旧证据：无证据 → None（不冒充「不陈旧」）；有证据 → 0/1 + 秒数。
+                age_info = (judge_stale or {}).get(r.stock_code)
+                stale_flag = None if age_info is None else (1 if age_info[1] else 0)
+                stale_age = None if age_info is None else age_info[0]
                 db.add(LiveDecisionEvent(
                     live_session_id=self._ctx.session_id,
                     gate="advance_close_judgement",
@@ -808,11 +826,13 @@ class DailyCloser:
                     param_value=float(px),
                     actual_value=None,
                     message=(
-                        "judge=%.4f at 14:50 judge_src=%s lag=%s signal=%s/%s "
+                        "judge=%.4f at 14:50 judge_src=%s judge_stale=%s "
+                        "judge_age=%s lag=%s signal=%s/%s "
                         "exec=%s exec_src=%s final_close=None reversed=None"
                         % (
                             float(px),
                             (judge_sources or {}).get(r.stock_code, "unknown"),
+                            stale_flag, stale_age,
                             (judge_lags or {}).get(r.stock_code),
                             r.signal_type, r.signal_name,
                             (exec_prices or {}).get(r.stock_code),
@@ -1159,6 +1179,19 @@ class DailyCloser:
         return None
 
     @staticmethod
+    def _shadow_tri_bool(raw) -> Optional[bool]:
+        """message 布尔三态（``1``/``0`` 与 ``True``/``False`` 均认）：其余 → None。
+
+        专用于 ``judge_stale`` 这类由留档 message 写的 0/1 字段（未知不猜）。
+        """
+        text = str(raw or "").strip().lower()
+        if text in ("1", "true"):
+            return True
+        if text in ("0", "false"):
+            return False
+        return None
+
+    @staticmethod
     def _shadow_direction(signal_type) -> Optional[str]:
         """信号类型 → 对照表方向（BUY/SELL）；无法判定时 None。"""
         st = str(signal_type or "").strip().upper()
@@ -1336,6 +1369,12 @@ class DailyCloser:
                     judge_price=self._to_float(ev.param_value),
                     judge_price_source=(
                         self._msg_field(ev.message, "judge_src") or "unknown"),
+                    # 判定价可证陈旧标记（2026-12-25）：从判定事件 message 提取，
+                    # 事后可区分真价与冻结价（期限/阈值见 live.risk_stale_price）。
+                    judge_price_stale=self._shadow_tri_bool(
+                        self._msg_field(ev.message, "judge_stale")),
+                    judge_price_age=self._to_float(
+                        self._msg_field(ev.message, "judge_age")),
                     exec_price=exec_px,
                     exec_filled_qty=qty,
                     exec_avg_price=avg_px,
@@ -1733,6 +1772,9 @@ class DailyCloser:
         with tdx_priority(P0):
             prices, judge_sources, judge_lags = self._advance_close_prices(
                 list(bars_by_code), today)
+        # 可证陈旧的判定价：该 code 记为判定价缺失（不落价、不推判定），
+        # 逐 code 落 judge_price_stale 事件（每日一条），由下面的重试/告警兜底。
+        self._note_judge_price_stale(today, daily_time, prices)
         if not prices:
             if hhmm >= (14, 59):
                 if self._advance_fail_date != today:
@@ -1860,7 +1902,8 @@ class DailyCloser:
         self._record_advance_judgements(
             today, daily_time, prices,
             judge_sources=judge_sources, judge_lags=judge_lags,
-            exec_sources=exec_sources, exec_prices=exec_prices)
+            exec_sources=exec_sources, exec_prices=exec_prices,
+            judge_stale=self._advance_judge_stale)
         self.last_advance_close_date = today
         self._persist_advance_done(today)
         # P1（2026-11-30）：被跳过的 code 不能随 done 标记一起丢——落一条逐只事件，
@@ -1902,6 +1945,90 @@ class DailyCloser:
         except Exception:  # noqa: BLE001
             return chain, False
 
+    def _stale_price_policy(self) -> tuple:
+        """快照陈旧价阈值 ``(enabled, max_age_seconds)``。
+
+        读 ``live.risk_stale_price.enabled``（默认 True）与
+        ``live.risk_stale_price.max_age_seconds``（默认 120s）；缺失/非法一律
+        回落默认值——判定价只跳过"已被证明陈旧"的价，配置异常不得放宽口径。
+        """
+        try:
+            cfg = ((load_config() or {}).get("live") or {}).get(
+                "risk_stale_price") or {}
+        except Exception:  # noqa: BLE001 — 配置读取异常按默认值
+            cfg = {}
+        enabled = cfg.get("enabled", True)
+        if isinstance(enabled, str):
+            enabled = enabled.strip().lower() in ("1", "true", "yes", "on")
+        try:
+            max_age = float(cfg.get("max_age_seconds", STALE_PRICE_MAX_AGE_SECONDS))
+        except (TypeError, ValueError):
+            max_age = STALE_PRICE_MAX_AGE_SECONDS
+        return bool(enabled), max(1.0, max_age)
+
+    def _note_judge_price_stale(self, today: date, bar_time: datetime,
+                                prices: Dict[str, float]) -> None:
+        """14:50 判定价「可证陈旧」留档（gate=judge_price_stale，每日每 code 一条）。
+
+        只针对**未取到判定价**且被证明陈旧的 code：不伪造价格（该 code 按判定价
+        缺失走重试/14:59 告警/15:05 收盘口径补跑），落一条决策事件说明阈值与滞后。
+        已取到价的 code 走 ``advance_close_judgement`` 的 judge_price_stale/age 字段。
+        """
+        if self._advance_stale_noted_date != today:
+            self._advance_stale_noted_date = today
+            self._advance_stale_noted = set()
+        pending = [
+            (code, meta[0]) for code, meta in self._advance_judge_stale.items()
+            if meta[1] and code not in prices
+            and code not in self._advance_stale_noted
+        ]
+        if not pending:
+            return
+        _, max_age = self._stale_price_policy()
+        db = None
+        try:
+            db = self._ctx.db_session_factory()
+            for code, age in pending:
+                self._advance_stale_noted.add(code)
+                db.add(LiveDecisionEvent(
+                    live_session_id=self._ctx.session_id,
+                    gate="judge_price_stale",
+                    layer="signal",
+                    action="skip",
+                    stock_code=code,
+                    bar_time=bar_time,
+                    param_name="risk_stale_price_max_age_seconds",
+                    param_value=float(max_age),
+                    actual_value=float(age),
+                    message=("判定价缺失：14:50 bar 已平价且成交量不前进 %ss ≥ 阈值 %ss"
+                             "（快照源可证陈旧，不伪造价格）" % (int(age), int(max_age)))[:200],
+                ))
+            db.commit()
+        except Exception:  # noqa: BLE001 — 留档失败不得影响判定价处理
+            if db is not None:
+                db.rollback()
+            logger.warning("judge_price_stale persist failed", exc_info=True)
+        finally:
+            if db is not None:
+                db.close()
+        for code, age in pending:
+            logger.warning(
+                "14:50 判定价可证陈旧：%s 平价且量不前进 %ss ≥ %ss，判定价按缺失处理"
+                "（session %s）", code, int(age), int(max_age), self._ctx.session_id)
+            try:
+                self._emit("risk", {
+                    "rule": "judge_price_stale",
+                    "gate": "judge_price_stale",
+                    "level": "warning",
+                    "stock_code": code,
+                    "stale_age_seconds": float(age),
+                    "threshold_seconds": float(max_age),
+                    "message": "14:50 判定价可证陈旧（%ss ≥ %ss），该 code 判定价缺失"
+                               % (int(age), int(max_age)),
+                })
+            except Exception:  # noqa: BLE001 — SSE 失败只记日志
+                logger.debug("judge_price_stale emit failed", exc_info=True)
+
     def _advance_close_prices(self, codes, today):
         """14:50 判定价：取数链（库 → 快照 → 本地）优先，不足回落合成。
 
@@ -1919,6 +2046,11 @@ class DailyCloser:
           4. 价格无效（0 / 负 / 缺失）。
         全部复用既有取数链与 SnapshotBarSynthesizer，不另写取价。
         取不到的 code 不返回价格（调用方重试，绝不伪造）。
+
+        可证陈旧闸（2026-12-25）：快照源冻结时合成 bar 会「平价且成交量不前进」，
+        这类根（``flat`` + ``stale_seconds`` 超阈值）**不得**当有效判定价——不返回
+        价格（该 code 记为判定价缺失，由调用方重试/告警），证据记入
+        ``self._advance_judge_stale``（调用方据此落 ``judge_price_stale`` 事件）。
         """
         target = datetime.combine(today, time(*_ADVANCE_BAR_LABEL))
         prices: Dict[str, float] = {}
@@ -1926,6 +2058,17 @@ class DailyCloser:
         lags: Dict[str, Optional[float]] = {}
         synth = self._advance_synth
         native, live = self._native_snapshot()
+        stale_enabled, stale_max_age = self._stale_price_policy()
+        self._advance_judge_stale = {}
+
+        def _note_stale(code: str, row: dict) -> bool:
+            """记录该行可证陈旧证据；返回 True 表示超阈值（不得当判定价）。"""
+            age = provable_stale_seconds(row)
+            if age is None:
+                return False
+            stale = bool(stale_enabled and age >= stale_max_age)
+            self._advance_judge_stale[code] = (age, stale)
+            return stale
 
         # 1) 取数链（自有库 → 快照 → 通达信本地）逐只取 14:51 标签 bar
         if native is not None and live:
@@ -1954,6 +2097,8 @@ class DailyCloser:
                 px = _positive_num(last_row.get("close"))
                 if px is None:
                     continue  # 价格无效 → 回落合成
+                if _note_stale(code, last_row):
+                    continue  # 可证陈旧 → 判定价缺失（不伪造）
                 prices[code] = px
                 # 来源按链标注解析（store_1m / snapshot_synth / native_1m），
                 # 不再一律记 native_1m——换源必须可解释。
@@ -1978,7 +2123,7 @@ class DailyCloser:
                         continue
                     if st == target:
                         px = _positive_num(row.get("close"))
-                        if px is not None:
+                        if px is not None and not _note_stale(code, row):
                             prices[code] = px
                             sources[code] = "snapshot_synth"
                             # 保留原生滞后秒数（回落原因留痕）；原生未参与过才补 None

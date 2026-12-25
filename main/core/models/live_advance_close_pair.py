@@ -11,6 +11,8 @@
 一行 = 某交易日、某只 14:50 被判定过的标的：
 
 - ``judge_price`` 14:50 判定价 + ``judge_price_source`` 取数来源；
+- ``judge_price_stale`` / ``judge_price_age``（2026-12-25）：判定价是否可证陈旧
+  （平价且成交量不前进）与该状态已持续秒数，用于事后区分真价与快照冻结价；
 - ``exec_price`` 14:52 起始 1m bar 开盘价（实际委托价；两处开盘价都取不到时为 NULL，
   该 code 当日 fail-closed 不下单）；
 - ``exec_filled_qty`` / ``exec_avg_price`` 实际成交股数与成交均价（无委托/未成交为 NULL）；
@@ -62,6 +64,13 @@ class LiveAdvanceClosePair(Base):
     judge_price = Column(Numeric(12, 4), nullable=True)
     # store_1m / snapshot_synth / native_1m / unknown
     judge_price_source = Column(String(20), nullable=True)
+    # 判定价是否「可证陈旧」（2026-12-25）：1 = 该 bar 平价且成交量不前进已超阈值
+    # （快照源冻结）。超阈值的 code 当日**不落判定价**（另记 gate=judge_price_stale），
+    # 故本表出现 1 仅表示"取到时已接近阈值"；NULL = 无可证证据（非合成源/旧数据）。
+    judge_price_stale = Column(Boolean, nullable=True)
+    # 判定价 bar 「平价且量不前进」已持续秒数（快照合成器标注；NULL=不可证）。
+    # 与 judge_price_stale 一起用于事后区分真价与冻结价（回放/对照必须可判别）。
+    judge_price_age = Column(Numeric(10, 3), nullable=True)
     # 14:52 起始 1m bar 开盘价（缺失=NULL，当日该 code 不下单）。
     exec_price = Column(Numeric(12, 4), nullable=True)
     exec_filled_qty = Column(Integer, nullable=True)

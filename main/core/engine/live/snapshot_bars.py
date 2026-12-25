@@ -20,6 +20,10 @@ OHLCV 语义：
   但**连续 ≥6 根**「同价且量不前进」判为快照源冻结（实测 2026-11-25 002745：
   09:32–09:38 快照价 8.73/量 0，同期库内在 8.75–8.80 正常成交），整段丢弃、
   不推进新鲜度、出 ``snapshot_frozen`` 事件——假 bar 不得进入判定。
+- 未达整段丢弃门槛的平价根仍会输出，但带**可证陈旧标记**：``flat``（OHLC 全等
+  且 volume=0）+ ``stale_seconds``（该状态相对「上一次价量变化」已持续多少秒）。
+  消费端（盘中风控 / 14:50 判定价）按阈值跳过可证陈旧的价，绝不把冻结价当有效价；
+  详见 ``provable_stale_seconds`` 与 ``STALE_PRICE_MAX_AGE_SECONDS``。
 
 时段门控：仅 A 股连续竞价时段（09:30-11:30 / 13:00-15:00，Asia/Shanghai，
 周末硬规则）采样合成；午休/集合竞价不产假 bar。门控关闭时 ``sample()``
@@ -51,12 +55,34 @@ _MAX_COMPLETED_BARS = 130
 #: 阈值过小会把手数极低的真实静默分钟误判成冻结并制造人工缺口。
 FREEZE_MIN_BARS = 6
 
+#: 「可证陈旧」默认阈值（秒，2026-12-25）：bar 已是「平价且成交量不前进」且该
+#: 状态持续超过本阈值 → 该 bar 的价格**不得**作为风控判定价/14:50 判定价。
+#: 120s = 2 个 1m 根，保守值：单根平价（1 分钟）远未达阈值，只有持续静默/源冻结
+#: 才命中，不会因为一点波动就跳过判定。可由 ``live.risk_stale_price`` 覆盖。
+STALE_PRICE_MAX_AGE_SECONDS = 120.0
+
 #: 需要用快照合成 1m 聚合的周期 → 每个周期内含的 1m 根数。
 #: 键与实盘周期口径一致（``1h``，不是回测的 ``60m``）。
 AGGREGATED_PERIOD_MINUTES = {"5m": 5, "15m": 15, "30m": 30, "1h": 60}
 
 FetchSnapshot = Callable[[List[str]], dict]
 SessionGate = Callable[[datetime], bool]
+
+
+def provable_stale_seconds(bar: dict) -> Optional[float]:
+    """bar 的「可证陈旧」秒数；无标记或无法证明 → None。
+
+    只有快照合成器产出的 bar 会带 ``flat`` + ``stale_seconds``（平价且成交量
+    不前进已持续多少秒）。TQ 原生/自有库 bar 无此标记 → None（消费端一律按
+    旧行为处理，绝不因缺标记而跳过判定）。
+    """
+    if not isinstance(bar, dict) or not bar.get("flat"):
+        return None
+    try:
+        age = float(bar.get("stale_seconds"))
+    except (TypeError, ValueError):
+        return None
+    return age if age >= 0 else None
 
 
 def default_in_session(now: datetime) -> bool:
@@ -88,6 +114,10 @@ def _to_bar_dict(b: dict) -> dict:
     快照 Volume 单位是手（实测：同一交易日快照累计量 = TQ 日线量 / 100），
     内部差分仍按快照原始单位累计；对外输出乘 100 转股，保证合成 bar 与
     TQ K 线、回测的 volume 同量纲（闸门/公式/聚合下游无需再换算）。
+
+    另带「可证陈旧」标记（2026-12-25）：``flat`` = 该根 OHLC 全等且 volume=0；
+    ``stale_seconds`` = 平价且量不前进已持续的秒数（无基线可判 → None）。
+    风控/14:50 判定价据此跳过冻结价，见 ``STALE_PRICE_MAX_AGE_SECONDS``。
     """
     return {
         "stime": b["label"].strftime("%Y%m%d%H%M%S"),
@@ -96,6 +126,8 @@ def _to_bar_dict(b: dict) -> dict:
         "low": b["low"],
         "close": b["close"],
         "volume": int(b["volume"]) * 100,
+        "flat": bool(b.get("flat")),
+        "stale_seconds": b.get("stale_seconds"),
     }
 
 
@@ -137,7 +169,8 @@ def _aggregate_completed(
     OHLCV：open=首根 open、close=末根 close、high/low=极值、volume=累加后 ×100 转股
     （内部 1m 量是快照原始单位「手」，出口与 ``_to_bar_dict`` 一致统一为股）。
     输出带 ``source=aggregated_1m`` / ``period`` 标记，便于事后区分「聚合」与
-    「TQ 原生」。
+    「TQ 原生」。``flat`` / ``stale_seconds`` 取自桶内**最后一根** 1m bar（价量
+    动过则延续其「最后一次变化」基线，语义与 1m 出口一致，见 ``_to_bar_dict``）。
     """
     buckets: Dict[datetime, List[dict]] = {}
     for b in bars:
@@ -154,15 +187,18 @@ def _aggregate_completed(
         expected = [first + timedelta(minutes=i + 1) for i in range(minutes)]
         if [g["label"] for g in group] != expected:
             continue
+        last = group[-1]
         out.append({
             "stime": end.strftime("%Y%m%d%H%M%S"),
             "open": group[0]["open"],
             "high": max(g["high"] for g in group),
             "low": min(g["low"] for g in group),
-            "close": group[-1]["close"],
+            "close": last["close"],
             "volume": int(sum(int(g.get("volume") or 0) for g in group)) * 100,
             "source": "aggregated_1m",
             "period": period,
+            "flat": bool(last.get("flat")),
+            "stale_seconds": last.get("stale_seconds"),
         })
     return out[-int(count or 10):]
 
@@ -207,10 +243,12 @@ class SnapshotBarSynthesizer:
                 logger.warning("快照拉取失败，跳过本采样：%s", e)
                 return
             # 跨日：重置差分基线与 forming（已完成 bar 保留——BarPoller
-            # 基线跨日连续，次日不回放昨日 bar）
+            # 基线跨日连续，次日不回放昨日 bar）。「最后一次价量变化」基线
+            # 同样重置：否则次日首根平价 bar 会按隔夜时长判成可证陈旧。
             if self._last_date is not None and now.date() != self._last_date:
                 self._forming = {c: None for c in self._codes}
                 self._last_volume = {c: None for c in self._codes}
+                self._last_change = {c: None for c in self._codes}
                 logger.info("快照合成跨交易日重置差分基线（%s → %s）",
                             self._last_date, now.date())
             self._last_date = now.date()
@@ -334,6 +372,7 @@ class SnapshotBarSynthesizer:
                 self._completed[c] = []
                 self._forming[c] = None
                 self._last_volume[c] = None
+                self._last_change[c] = None
 
     def reset(self) -> None:
         """清空全部状态（E8 离线恢复 / 会话重开时与 poller.reset_baseline 对齐）。"""
@@ -347,6 +386,11 @@ class SnapshotBarSynthesizer:
         self._forming: Dict[str, Optional[dict]] = {c: None for c in self._codes}
         self._last_volume: Dict[str, Optional[float]] = {c: None for c in self._codes}
         self._last_date: Optional[date] = None
+        # 「最后一次价量变化」的 1m bar 标签（每 code）：平价且量不前进的根据此
+        # 算出已静默多久（写入 bar 的 ``stale_seconds``，供风控/判定价判陈旧）。
+        # None = 本日尚无基线（首根平价 bar 只立基线、不判陈旧）。
+        self._last_change: Dict[str, Optional[datetime]] = {
+            c: None for c in self._codes}
         # 最近一根「已闭合」1m bar 的分钟终点（跨 code 取最大）。watchdog 用它
         # 作为行情新鲜度基准：采样/快照拉取一旦停摆，该值不再推进。
         self._last_completed_at: Optional[datetime] = None
@@ -374,11 +418,35 @@ class SnapshotBarSynthesizer:
             self._forming[code] = None
             if self._freeze_check_unlocked(code, f):
                 continue
+            self._mark_staleness_unlocked(code, f)
             lst = self._completed.setdefault(code, [])
             lst.append(f)
             if len(lst) > _MAX_COMPLETED_BARS:
                 del lst[:len(lst) - _MAX_COMPLETED_BARS]
             self._last_completed_at = f["label"]
+
+    def _mark_staleness_unlocked(self, code: str, bar: dict) -> None:
+        """给已完成 bar 打「可证陈旧」标记（就地写 ``flat`` / ``stale_seconds``）。
+
+        判据：OHLC 四价全等且 volume=0（本分钟既无价变也无成交）。命中时按
+        「上次价量变化」基线算持续秒数写入 ``stale_seconds``；非平价的根刷新
+        基线、``stale_seconds=None``。基线缺失（本日首根）只立基线不判陈旧——
+        绝不因「还没观测到变化」就断言陈旧。
+        """
+        flat = (int(bar.get("volume") or 0) == 0
+                and bar["open"] == bar["high"] == bar["low"] == bar["close"])
+        bar["flat"] = flat
+        if not flat:
+            self._last_change[code] = bar["label"]
+            bar["stale_seconds"] = None
+            return
+        baseline = self._last_change.get(code)
+        if baseline is None:
+            self._last_change[code] = bar["label"]
+            bar["stale_seconds"] = None
+            return
+        bar["stale_seconds"] = max(
+            0.0, (bar["label"] - baseline).total_seconds())
 
     def _freeze_check_unlocked(self, code: str, bar: dict) -> bool:
         """判断并处理快照源冻结；返回 True 表示该根必须丢弃。

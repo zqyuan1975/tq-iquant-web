@@ -30,6 +30,7 @@ from ...tq.utils import TDXLockTimeout
 from ...tq.gate import P0, tdx_priority
 from ..bar_poller import parse_bar_time, to_ohlcv, latest_completed_bar
 from .native_minute import latest_closed_bar
+from .snapshot_bars import provable_stale_seconds
 from ..portfolio import Portfolio
 from .context import EngineContext
 from .external_binding import SOURCE_EXTERNAL_FILE
@@ -49,6 +50,31 @@ _STARTUP_ONLY_PERIODS = ("1w", "1mon")
 # 1m 走快照合成（deferred 放行时钟依赖，不在此闸）；1d 由 daily_closer 同口径校验；
 # 1w/1mon 属启动注入，均不改。
 _FRESHNESS_GATED_PERIODS = ("5m", "15m", "30m", "1h")
+
+#: 各分钟周期的时长（秒）：新鲜度闸的「允许落后」上限 = 1 个该周期。
+_PERIOD_SECONDS = {"5m": 300, "15m": 900, "30m": 1800, "1h": 3600}
+
+
+def period_bar_is_fresh(period: str, boundary_time: datetime,
+                        bar_time: Optional[datetime]) -> bool:
+    """该周期 bar 是否够新鲜（可直接参与本边界判定）。
+
+    2026-12-25 收紧：旧口径只校验「bar 交易日 == 边界当日」，快照/本地源冻结时
+    TQ 仍会返回**当日但落后数小时**的 bar（如 10:30 的 5m bar 在 14:30 边界被当成
+    当前 bar），陈旧价会直接进入风控/信号判定。现口径：最后一根 bar 与边界的
+    时间差 ≤ **1 个该周期**才算新鲜（允许恰好落后一个桶的容差），否则丢弃——
+    走聚合兜底或标记缺失，绝不把落后数小时的 bar 当当前 bar。
+
+    非受闸周期（1m / 1d / 1w / 1mon）沿用「同一交易日」判定；``bar_time`` 为
+    None（取不到标签）一律不新鲜（fail-safe）。
+    """
+    if bar_time is None:
+        return False
+    limit = _PERIOD_SECONDS.get(period)
+    if limit is None:
+        return bar_time.date() == boundary_time.date()
+    lag = (boundary_time - bar_time).total_seconds()
+    return 0 <= lag <= limit
 
 
 class MarketDataService:
@@ -244,17 +270,20 @@ class MarketDataService:
 
         新鲜度闸（5m/15m/30m/1h）：手册 TQ 1.3.1 允许本地模式分钟线停在上一交易日
         （refresh_kline：盘中下载 1m/5m 只能到上个交易日），直取拿到的「最新完成 bar」
-        可能不是当日。此处校验其 stime 交易日 == boundary_time 当日（1m 边界由上海时间
-        驱动，实盘即今日），不等则**跳过该 code 不派发**（fail-safe，绝不用旧 bar 触发），
+        可能不是当日。2026-12-25 收紧为**周期滞后闸**：最后一根 bar 与边界的差距必须
+        ≤ 1 个该周期（``period_bar_is_fresh``）——旧口径只比日期，快照源冻结时当日
+        但落后数小时（如 10:30 的 5m bar 在 14:30 边界）的 bar 会被当当前 bar 进入
+        风控/信号判定。不满足即**跳过该 code 不派发**（fail-safe，绝不用旧 bar 触发），
         记 WARNING + risk 事件（gate=period_bar_freshness）；全部 code 被拦返回 "stale"，
-        由引擎登记待补偿，后续拿到当日 bar 再派发。
+        由引擎登记待补偿，后续拿到新鲜 bar 再派发。
         1m（快照合成）/1d（daily_closer 同口径闸）/1w·1mon（启动注入）不走此闸。
 
-        聚合兜底：被闸拦下的 code 若有当前当日快照合成的 1m bar，用
+        聚合兜底：被闸拦下的 code 若有当前会话快照合成的 1m bar，用
         ``SnapshotBarSynthesizer.aggregated_bars`` 聚合出本周期 bar 派发（open=首根、
-        close=末根、high/low=极值、volume=累加，只取完整桶），并在 risk 事件
-        ``gate=period_bar_fallback`` 中标注 ``source=aggregated_1m``；仍拿不到当日
-        完整桶的 code 继续按 ``period_bar_freshness`` 告警。
+        close=末根、high/low=极值、volume=累加，只取完整桶；同样要过周期滞后闸），
+        并在 risk 事件 ``gate=period_bar_fallback`` 中标注 ``source=aggregated_1m``；
+        仍拿不到新鲜完整桶的 code 继续按 ``period_bar_freshness`` 告警。聚合 bar 若
+        沿用平价的陈旧 1m 根，其可证陈旧秒数随 ``BarEvent.stale_prices`` 透传风控。
 
         返回："dispatched"（至少一只 code 派发成功）/ "stale"（全部被新鲜度闸拦下，可补偿）/
         "empty"（有该周期策略但一只 code 都取不到可用 bar，可补偿）/ "no_strategy"
@@ -271,7 +300,6 @@ class MarketDataService:
         if period not in self._strategy_periods:
             return "no_strategy"
         gate_freshness = period in _FRESHNESS_GATED_PERIODS
-        today = boundary_time.date()
         # 通达信本地分钟（末级源）健康态：取数链为「自有库 → 快照 → 本地」后，
         # 本地源只在快照缺票时被查询，**未查询前不得按墙钟空判停滞**（否则会
         # 误报回落并刷 risk 事件）。故只有出现过真实标签（last_advanced_at 非空）
@@ -283,7 +311,9 @@ class MarketDataService:
             and native.is_fallback(boundary_time))
         bars_by_code: Dict[str, list] = {}
         stocks: Dict[str, dict] = {}
-        stale: List[tuple] = []  # [(code, bar_time)]：最新完成 bar 非当日，被闸拦下
+        stale: List[tuple] = []  # [(code, bar_time)]：最新完成 bar 不够新鲜，被闸拦下
+        # 可证陈旧证据（aggregated 兜底 bar 带快照陈旧标记）：随 BarEvent 交给风控
+        stale_evidence: Dict[str, float] = {}
         cp_counts: Dict[str, int] = {}
         # C4(#28)：预拉 count = 该周期策略最大 formula_count（够最长公式，注入不欠历史）
         count = self._period_count.get(period, self._formula_count)
@@ -308,7 +338,7 @@ class MarketDataService:
             if cb is None:
                 continue
             bt = parse_bar_time(cb)
-            if gate_freshness and (bt is None or bt.date() != today):
+            if gate_freshness and not period_bar_is_fresh(period, boundary_time, bt):
                 stale.append((code, bt))
                 continue
             stocks[code] = to_ohlcv(cb)
@@ -337,7 +367,7 @@ class MarketDataService:
                     continue
                 last = agg_bars[-1]
                 bt = parse_bar_time(last)
-                if bt is None or bt.date() != today:
+                if not period_bar_is_fresh(period, boundary_time, bt):
                     still_stale.append((code, old_bt))
                     continue
                 # 原生历史（更早交易日）补足公式预热窗口；同日同 stime 以聚合为准
@@ -346,6 +376,11 @@ class MarketDataService:
                 bars_by_code[code] = self._sort_and_cap(
                     agg_bars + (bars_by_code.get(code) or []), cp_count)
                 stocks[code] = to_ohlcv(last)
+                # 聚合 bar 若沿用「平价且量不前进」的陈旧 1m 根，同样把可证陈旧
+                # 秒数透传给风控（风控按阈值跳过该票，绝不把冻结价当有效价）。
+                stale_age = provable_stale_seconds(last)
+                if stale_age is not None:
+                    stale_evidence[code] = stale_age
                 recovered.append((code, last, bt))
             if recovered:
                 self._report_aggregated_fallback(
@@ -355,7 +390,8 @@ class MarketDataService:
                 self._report_stale_period_bars(period, boundary_time, stale)
         if not stocks:
             return "stale" if stale else "empty"
-        bar_event = BarEvent(stocks=stocks, bar_time=boundary_time, period=period)
+        bar_event = BarEvent(stocks=stocks, bar_time=boundary_time, period=period,
+                             stale_prices=stale_evidence or None)
         df_cache: Dict = {}
         raw_cache: Dict = {}
         for portfolio in self.ctx.portfolios:
@@ -407,7 +443,12 @@ class MarketDataService:
             if cb is None:
                 continue
             bt = parse_bar_time(cb)
-            if bt is None or bt.date() != today:
+            # 与边界闸同口径：回补同样不得把落后数小时的 bar 当本边界 bar
+            # （1m 沿用「同一交易日」；5m/15m/30m/1h 落后 ≤ 1 个周期才算新鲜）。
+            if bt is None or not (
+                    bt.date() == today
+                    if period == "1m"
+                    else period_bar_is_fresh(period, boundary_time, bt)):
                 continue
             bars_by_code[code] = sorted_bars
             stocks[code] = to_ohlcv(cb)
@@ -459,19 +500,22 @@ class MarketDataService:
         """新鲜度闸拦截告警：WARNING + risk 事件（gate=period_bar_freshness）。
 
         每 (period, boundary) 聚合一条（codes 截断 5 只），避免整池停更时刷屏；
-        事件字段保留 gate/period/boundary_time/bar_date/codes/stale_count 供排查。
+        事件字段保留 gate/period/boundary_time/bar_date/bar_times/codes/stale_count
+        供排查（``bar_times`` 为各 code 最后一根 bar 的时刻，直观看出落后多少）。
         """
         codes = [code for code, _ in stale]
         sample = codes[:5]
         dates = sorted({bt.date().isoformat() for _, bt in stale if bt is not None})
         bar_date = dates[0] if dates else None
         bar_dates = ",".join(dates) if dates else "未知"
+        times = sorted({bt.strftime("%H:%M") for _, bt in stale if bt is not None})
+        bar_times = ",".join(times) if times else "未知"
         more = " 等" if len(codes) > len(sample) else ""
         logger.warning(
-            "周期边界新鲜度闸跳过：period=%s boundary=%s 最新完成 bar 日期=%s"
-            "（非当日 %s），code=%s%s（共 %d 只）",
+            "周期边界新鲜度闸跳过：period=%s boundary=%s 最新完成 bar 日期=%s "
+            "时刻=%s（要求落后 ≤ 1 个周期），code=%s%s（共 %d 只）",
             period, boundary_time.strftime("%Y-%m-%d %H:%M"), bar_dates,
-            boundary_time.date().isoformat(), ",".join(sample), more, len(codes),
+            bar_times, ",".join(sample), more, len(codes),
         )
         if self._emit_risk is None:
             return
@@ -483,10 +527,12 @@ class MarketDataService:
                 "period": period,
                 "boundary_time": boundary_time.strftime("%Y-%m-%d %H:%M:%S"),
                 "bar_date": bar_date,
+                "bar_times": bar_times,
                 "codes": sample,
                 "stale_count": len(codes),
-                "message": "周期边界 %s 的 %s bar 停在 %s（非当日），已跳过派发，等当日数据后补偿"
-                           % (boundary_time.strftime("%H:%M"), period, bar_dates),
+                "message": "周期边界 %s 的 %s bar 停在 %s（落后超过 1 个周期），"
+                           "已跳过派发，等新鲜数据后补偿"
+                           % (boundary_time.strftime("%H:%M"), period, bar_times),
             })
         except Exception:  # noqa: BLE001
             logger.warning("emit period_bar_freshness risk failed", exc_info=True)
