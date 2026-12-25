@@ -549,6 +549,10 @@ def _defaults() -> dict:
                 # 盘中轮次每票只取最新 N 根（0 = 关闭，退回整页 800 根）；历史缺口
                 # 由每个交易日首轮的 lookback 回填（见 minute_download/downloader）。
                 "intraday_count": 10,
+                # 分层取数总开关（默认关闭 = 与接入前逐字一致）：关闭时只按
+                # 组合策略的生效评估周期记录档位观测（t0/t1/t2 代码数与需求
+                # rps），不改变任何请求量/周期；打开后才按档位筛选本轮标的。
+                "tiering_enabled": False,
                 "adaptive_enabled": True,
                 "connections_max": 12,
                 "max_req_per_second_max": 36.0,

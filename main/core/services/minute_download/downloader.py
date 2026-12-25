@@ -34,6 +34,7 @@ from .protocol import (
     MAX_PAGE, BarRecord, normalize_code, records_to_bars,
 )
 from .store import MinuteStore, normalize_bar_time
+from .tiers import TIER_T0, tier_plan
 
 logger = logging.getLogger(__name__)
 
@@ -112,6 +113,9 @@ class DownloadConfig:
     #: 盘前历史回填窗口起点（``HH:MM``）：该时刻到 ``window_start`` 之间只跑
     #: 「当日首轮回填」（补昨日及更早缺口），不做 intraday 轮询；空串/None 关闭。
     pre_open_backfill_start: str = DEFAULT_PRE_OPEN_BACKFILL_START
+    #: 分层取数总开关（默认关）：关闭时**只记录**档位观测，请求量/周期一律不变；
+    #: 打开后才按档位筛选本轮标的（后续步骤落地，见 0025 方案）。
+    tiering_enabled: bool = False
 
     @classmethod
     def from_section(cls, section: Optional[dict]) -> "DownloadConfig":
@@ -160,6 +164,7 @@ class DownloadConfig:
                 section.get("pre_open_backfill_start")
                 if section.get("pre_open_backfill_start") is not None
                 else DEFAULT_PRE_OPEN_BACKFILL_START),
+            tiering_enabled=_bool(section.get("tiering_enabled"), False),
         )
 
 
@@ -354,6 +359,9 @@ class MinuteDownloadService:
         self._pool: Optional[ThreadPoolExecutor] = None
         self._pool_size = 0
         self._codes: List[str] = []
+        # 分层档位（只观测）：随 ``_codes`` 同轮刷新，缺省/未知一律 t0。
+        self._tiers: Dict[str, str] = {}
+        self._tier_stats: dict = {}
         self._last_empty_warn = 0.0
         self._last_unavailable_warn = 0.0
         self._stats = {"requests": 0, "failed_requests": 0, "bars_written": 0}
@@ -465,14 +473,17 @@ class MinuteDownloadService:
         self._thread.start()
         logger.info(
             "分钟下载器已启动：lookback=%d 交易日 interval=%.0fs qps=%.1f "
-            "connections=%d 自适应=%s 窗口=%s-%s 盘前回填=%s",
+            "connections=%d 自适应=%s 窗口=%s-%s 盘前回填=%s 分层=%s",
             self.config.lookback_trading_days, self.config.interval_seconds,
             self._effective_rps, self._connections(),
             "on" if self.config.adaptive_enabled else "off",
             self._window_start.strftime("%H:%M"),
             self._window_end.strftime("%H:%M"),
             (self._pre_open_backfill_start.strftime("%H:%M")
-             if self._pre_open_backfill_start else "off"))
+             if self._pre_open_backfill_start else "off"),
+            # 分层开关已接线但本轮次只做观测（分流在后续步骤落地）。
+            "on（当前仅观测）" if self.config.tiering_enabled
+            else "off（仅观测）")
         return True
 
     def stop(self, timeout: float = 5.0) -> None:
@@ -587,14 +598,19 @@ class MinuteDownloadService:
                     # 计划——整天缺日由 planned_missing_days 负责，同日缺口只能
                     # 靠标签级回补闭环（12-11 14:50–15:00 那类永不回补的尾部）。
                     self._load_gap_repair_plan(now)
-                self._apply_adaptive(len(codes))
+                # 档位永远按**全池**算，不按本轮实际派发的子集：分层后 t1/t2 轮
+                # 的 due 集合会显著小于全池，用 len(due) 会把档位算成小池
+                # （rps 降档 → t0 轮变慢），且回落逻辑也依赖全池口径。
+                self._apply_adaptive(len(self._codes))
                 started = time.monotonic()
                 if self._connections() <= 1:
                     self._run_sequential(codes, summary, mode)
                 else:
                     self._run_pool(codes, summary, mode)
-                self._observe_utilization(
-                    summary, time.monotonic() - started, state)
+                elapsed = time.monotonic() - started
+                self._observe_utilization(summary, elapsed, state)
+                # 分层只观测：各档代码数/必须 60 秒的比例/需求 rps vs 实际 rps。
+                self._observe_tiers(summary, elapsed)
                 # 回填轮整轮失败（全票失败/零写入）→ 撤销当日「已回填」标记，
                 # 下一轮重试，避免开盘首轮断网导致全天没有历史补齐。
                 if mode == "backfill" and summary["bars"] == 0 \
@@ -952,6 +968,34 @@ class MinuteDownloadService:
         except Exception:  # noqa: BLE001 — 告警投递失败不影响下载
             logger.debug("分钟下载事件投递失败", exc_info=True)
 
+    def _observe_tiers(self, summary: dict, elapsed: float) -> None:
+        """分层观测（第 1 步：只记录，不改变请求量/周期/派发集合）。
+
+        每轮按当前 tier map 统计各档代码数、必须 60 秒级的比例，并估算
+        「分层后每 interval 的请求量/折算 rps」与实际 rps 对比，落进
+        ``summary["tiers"]``（``status().last_summary`` 可见）并打一行日志。
+        """
+        stats = tier_plan(self._codes, self._tiers,
+                          float(self.config.interval_seconds or 0))
+        requests = int(summary.get("requests") or 0)
+        actual_rps = requests / elapsed if requests > 0 and elapsed > 0 else 0.0
+        stats.update({
+            "pool": len(self._codes),
+            "actual_rps": round(actual_rps, 3),
+            "tiering_enabled": bool(self.config.tiering_enabled),
+        })
+        summary["tiers"] = stats
+        self._tier_stats = stats
+        if not stats["pool"]:
+            return
+        logger.info(
+            "分钟分层观测：t0=%d t1=%d t2=%d unknown=%d 需60秒=%.0f%% "
+            "需求rps=%.1f 实际rps=%.1f 分流=%s",
+            stats["t0"], stats["t1"], stats["t2"], stats["unknown"],
+            stats["must60_ratio"] * 100,
+            stats["required_rps"] if stats["required_rps"] is not None else 0.0,
+            actual_rps, "on" if stats["tiering_enabled"] else "off")
+
     def _ensure_pool(self) -> ThreadPoolExecutor:
         size = self._connections()
         if self._pool is not None and self._pool_size == size:
@@ -982,6 +1026,16 @@ class MinuteDownloadService:
             # 且不参与下面的自适应档位重算——否则池会瞬间塌到「仅持仓」。
             self._warn_codes_unavailable()
             return list(self._codes)
+        # provider 契约二选一：``[code...]``（旧）或 ``{"codes": [...],
+        # "tiers": {code: tier}}``（带档位）。缺 ``codes`` 视为本轮不可用。
+        tiers: Optional[dict] = None
+        if isinstance(raw, dict):
+            tiers = raw.get("tiers") if isinstance(raw.get("tiers"), dict) \
+                else {}
+            raw = raw.get("codes")
+            if raw is None:
+                self._warn_codes_unavailable()
+                return list(self._codes)
         raw = list(raw)
         seen = set()
         codes = []
@@ -999,9 +1053,21 @@ class MinuteDownloadService:
             self._warn_empty_keep()
             return list(self._codes)
         self._codes = codes
+        # 档位与清单同一轮一次性替换（不做跨轮缓存）：策略周期/池成分的改动
+        # 最迟 1 个 interval 生效，不需重启会话。
+        if tiers is not None:
+            self._tiers = tiers
         if not codes:
             self._warn_empty_codes()
         return list(codes)
+
+    def _tier_of(self, code: str) -> str:
+        """该票的档位；未给出/未知一律 t0（保守：宁可多拉，不可少拉）。"""
+        try:
+            _, code6 = normalize_code(code)
+        except ValueError:
+            return TIER_T0
+        return self._tiers.get(code6, TIER_T0)
 
     def _warn_empty_keep(self) -> None:
         """本轮清单为空 → 沿用上一轮（节流告警，避免每轮刷屏）。"""
@@ -1840,6 +1906,8 @@ class MinuteDownloadService:
             "thread_error": self._thread_error or None,
             "codes": len(self._codes),
             "pool_codes": list(self._codes),
+            # 分层观测（只读）：最近一轮的各档代码数与估算需求 rps。
+            "tiers": dict(self._tier_stats),
             "last_summary": dict(self._last_summary),
             "store": str(self.store.path),
             "ledger": str(self.ledger_db_path) if self.ledger_db_path else None,

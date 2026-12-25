@@ -189,6 +189,29 @@ def _collect_position_codes(port, codes: set) -> None:
         codes.update(list(getattr(ctx, "positions", {}) or {}))
 
 
+def _portfolio_eval_periods(db: Session, portfolio_strategy_id: int) -> set:
+    """某组合下全部子策略的「生效评估周期」并集。
+
+    口径与引擎同源（``StrategyContext.effective_risk_eval_periods``）：
+    ``{strategy.period} ∪ parse_risk_eval_periods(risk_eval_periods)``。
+    """
+    from core.engine.strategy_context import parse_risk_eval_periods
+
+    periods: set = set()
+    rows = (
+        db.query(Strategy)
+        .filter(Strategy.portfolio_id == portfolio_strategy_id)
+        .all()
+    )
+    for st in rows:
+        period = str(getattr(st, "period", "") or "").strip()
+        if period:
+            periods.add(period)
+        periods.update(parse_risk_eval_periods(
+            getattr(st, "risk_eval_periods", None)))
+    return periods
+
+
 def session_minute_codes_provider(session_id: int, engine):
     """每轮现取「组合股票池 ∪ 当前会话持仓」，供下载器刷新标的清单。
 
@@ -199,9 +222,17 @@ def session_minute_codes_provider(session_id: int, engine):
     见到 ``None`` 会沿用上一轮清单。2026-11-30 实证：DB 连接池抖动的几轮里
     「降级为仅持仓」把下载池从 496 只缩到 2 只，并连带把自适应档位从
     6/18 降到 4/12，抖动恢复后还要多轮才爬回来。
+
+    成功时返回 ``{"codes": [...], "tiers": {code: "t0"/"t1"/"t2"}}``：档位与
+    清单同一 DB 会话内一次算完，随清单同轮刷新（最迟 1 个 interval 生效）。
+    **不**用引擎内存的 ``ctx.stock_pool`` 推代码集——PIT 下它会被放宽成历史
+    全域，分层会直接失效。
     """
     def _provider():
         codes: set = set()
+        # (该组合的生效评估周期集合, 该组合的 6 位代码集合)
+        rows: list = []
+        positions: set = set()
         db = None
         pool_ok = True
         try:
@@ -212,7 +243,11 @@ def session_minute_codes_provider(session_id: int, engine):
                 .all()
             )
             for link in links:
-                codes.update(resolve_stock_codes(db, link.portfolio_strategy_id))
+                pool_codes = set(resolve_stock_codes(
+                    db, link.portfolio_strategy_id))
+                codes.update(pool_codes)
+                rows.append((_portfolio_eval_periods(
+                    db, link.portfolio_strategy_id), pool_codes))
         except Exception:
             pool_ok = False
             logger.warning(
@@ -230,15 +265,22 @@ def session_minute_codes_provider(session_id: int, engine):
             lock = getattr(port, "book_lock", None)
             try:
                 if lock is None:
-                    _collect_position_codes(port, codes)
+                    _collect_position_codes(port, positions)
                 else:
                     with lock:
-                        _collect_position_codes(port, codes)
+                        _collect_position_codes(port, positions)
             except Exception:
                 logger.debug(
                     "分钟下载：读会话持仓失败 (session %s)", session_id,
                     exc_info=True)
-        return sorted(codes)
+        codes.update(positions)
+        try:
+            from core.services.minute_download.tiers import build_tier_map
+            tiers = build_tier_map(rows, positions)
+        except Exception:  # noqa: BLE001 — 档位只观测，失败按全 t0 兜底
+            logger.debug("分钟下载：档位计算失败，本轮按 t0 处理", exc_info=True)
+            tiers = {}
+        return {"codes": sorted(codes), "tiers": tiers}
 
     return _provider
 
