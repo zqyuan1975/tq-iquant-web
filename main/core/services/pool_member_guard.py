@@ -194,9 +194,11 @@ def period_row_violation(
     nominal: Optional[int], count: int, *, settings: Optional[dict] = None,
     period: Any = None,
 ) -> Optional[str]:
-    """CSV 逐期行数上下限判定：返回拒绝原因，``None`` = 通过。
+    """CSV 逐期「在池只数」上下限判定：返回拒绝原因，``None`` = 通过。
 
-    ``count`` 为该 (index_code, effective_from) 期次的去重行数；无名义值 /
+    ``count`` 为该期次**仍在池内**的去重只数（累计口径，见
+    ``pool_membership_import.period_in_pool_counts``）——历史 CSV 是区间表，
+    每期只写当日新增，按「本期行数」判会把正常调样期整期拒掉。无名义值 /
     守卫关闭时不判定（老 CSV 导入行为与改前一致）。
     """
     cfg = settings if settings is not None else guard_settings()
@@ -210,9 +212,9 @@ def period_row_violation(
     high = nominal * cfg["csv_max_ratio"]
     where = f"期次 {period}：" if period is not None else ""
     if count < low:
-        return (f"{where}{count} 行 < 名义 {nominal}×"
+        return (f"{where}在池 {count} 只 < 名义 {nominal}×"
                 f"{cfg['csv_min_ratio']:.0%}={low:.0f}")
     if count > high:
-        return (f"{where}{count} 行 > 名义 {nominal}×"
+        return (f"{where}在池 {count} 只 > 名义 {nominal}×"
                 f"{cfg['csv_max_ratio']:.0%}={high:.0f}")
     return None

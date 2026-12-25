@@ -15,9 +15,12 @@
   ``source=index_snapshot/index_sync``；**默认 False**，不静默删增量行）；
   历史段按 (code, in_date) 幂等 upsert
 - 非法行（缺 code/in_date、out_date 早于 in_date、同一区间重复）跳过并计数
-- 逐期行数校验（2026-12-25）：按 ``(index_code, effective_from)`` 期次统计去重
-  行数，低于名义成分数×95% 或高于×105%（默认，取自 ``pool_member_guard``）→
-  **整期拒绝**并在统计里给出 ``rejected_periods``；该池全部期次被拒时不删快照段
+- 逐期行数校验（2026-12-25，口径修正）：历史 CSV 是**区间表**（同一 ``in_date``
+  只写当日新增），故按「该期仍在池内」的累计去重只数判定——在池 = ``in_date <=
+  期次`` 且 (``out_date`` 为空或 ``>= 期次``)，与 ``selfcheck`` 的
+  ``check_index_pool_coverage`` 同口径；低于名义成分数×95% 或高于×105%（默认，
+  取自 ``pool_member_guard``）→ **整期拒绝**并在统计里给出 ``rejected_periods``；
+  该池全部期次被拒时不删快照段
 - 无名义成分数（``stock_pools.member_count`` 为空）的池不做
   行数校验，行为与改前一致（CLI 会先 ``ensure_index_pools`` 回填该列）
 
@@ -93,6 +96,32 @@ def parse_membership_rows(
     return {"rows": parsed, "skipped": skipped}
 
 
+def period_in_pool_counts(
+    items: Sequence[Dict[str, Any]]
+) -> Dict[date, int]:
+    """逐期「仍在池内」的去重只数（累计口径，与 selfcheck 同源）。
+
+    区间表 CSV 的 ``in_date`` 只是「该期新增」——仓库自带的 ``000300_members.csv``
+    首期 300 行、其余 38 期各 1~31 行，直接按「本期行数」判定会把 38/39 期当成
+    截断整期拒掉（静默丢期）。这里按期次统计**该期仍在池内**的去重代码数：
+
+        在池(期次 P) = |{code : in_date <= P 且 (out_date 为空 或 out_date >= P)}|
+
+    ``out_date`` 为**含当日**的调出日，与 ``stock_pool_memberships.effective_to``
+    及 PIT 取数 ``effective_to >= day`` 同口径，故边界取 ``>=``（与
+    ``selfcheck/checks/data.py::check_index_pool_coverage`` 的判据一致）。
+    """
+    periods = sorted({item["from"] for item in items})
+    counts: Dict[date, int] = {}
+    for period in periods:
+        counts[period] = len({
+            str(item["code"]) for item in items
+            if item["from"] <= period
+            and (item["to"] is None or item["to"] >= period)
+        })
+    return counts
+
+
 def import_memberships(
     db: Session,
     rows: Sequence[Dict[str, Any]],
@@ -109,8 +138,10 @@ def import_memberships(
     ``source in (index_snapshot, index_sync)`` 增量行，避免历史区间与快照段重叠；
     ``manual`` / ``backfill`` / ``index_history`` 行任何时候都不删。
 
-    逐期行数校验（2026-12-25）：同一 ``(index_code, effective_from)`` 期次去重行数
-    越界（名义×95%~105%，见 ``pool_member_guard``）→ 整期拒绝，不写库。
+    逐期行数校验（2026-12-25）：同一 ``(index_code, effective_from)`` 期次按
+    **该期仍在池内**的累计去重只数判定（区间表口径，见
+    :func:`period_in_pool_counts`），越界（名义×95%~105%，见
+    ``pool_member_guard``）→ 整期拒绝，不写库。
     """
     settings = pool_member_guard.guard_settings()
     pools = {
@@ -135,10 +166,13 @@ def import_memberships(
         by_period: Dict[date, List[Dict[str, Any]]] = {}
         for item in items:
             by_period.setdefault(item["from"], []).append(item)
+        # 逐期行数校验口径：**该期仍在池内**的累计去重只数（不是本期新增行数）。
+        # 区间表 CSV 每期只写当日新增，按行数判定会把正常调样期整期拒掉。
+        in_pool = period_in_pool_counts(items)
         accepted: Dict[date, List[Dict[str, Any]]] = {}
         rejected: List[Dict[str, Any]] = []
         for period, group in sorted(by_period.items()):
-            count = len({str(g["code"]) for g in group})
+            count = int(in_pool.get(period, 0))
             reason = pool_member_guard.period_row_violation(
                 nominal, count, settings=settings, period=period.isoformat())
             if reason:

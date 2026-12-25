@@ -152,9 +152,15 @@ def _seed_nominal_pool(db, member_count: int = 500):
 
 
 def test_period_row_guard_rejects_truncated_period(db):
-    """某期行数远低于名义成分数 → 整期拒绝，其它期照常导入。"""
+    """某期「仍在池内」只数远低于名义成分数 → 整期拒绝，其它期照常导入。
+
+    区间表口径（2026-12-25 修）：上一期的区间必须先闭合并早于本期，本期的在池
+    只数才会真的降到 25。
+    """
     pool = _seed_nominal_pool(db, 500)
     full = _rows("000905", date(2020, 1, 2), 500)
+    for row in full:                       # 上期在 2020-05-29 全部调出
+        row["to"] = date(2020, 5, 29)
     truncated = _rows("000905", date(2020, 6, 1), 25, prefix="0")
 
     stats = import_memberships(db, full + truncated)
@@ -169,6 +175,47 @@ def test_period_row_guard_rejects_truncated_period(db):
             .filter(StockPoolMembership.pool_id == pool.id,
                     StockPoolMembership.effective_from == date(2020, 6, 1))
             .count()) == 0
+
+
+def test_period_guard_counts_members_still_in_pool(db):
+    """区间表口径：本期只新增 2 只，但在池仍是 500 只 → 不整期拒绝。
+
+    旧口径按「本期行数」判定会把这种正常调样期当成截断（000300 的 38/39 期）。
+    """
+    pool = _seed_nominal_pool(db, 500)
+    base = _rows("000905", date(2020, 1, 2), 500)
+    for row in base:                       # 上期全部延续（开放区间）
+        row["to"] = None
+    two = _rows("000905", date(2020, 6, 1), 2, prefix="0")   # 本期新增 2 只
+
+    stats = import_memberships(db, base + two)
+
+    assert "rejected_periods" not in stats["000905"]
+    assert stats["000905"]["imported"] == 502
+
+
+def test_real_early_2016_000300_csv_all_periods_accepted(db):
+    """真实文件：000300 早期成分（798 行 / 39 期）→ 39 期全部不被误拒。"""
+    from pathlib import Path
+
+    path = (Path(__file__).resolve().parents[3]
+            / "data" / "pool_membership_import" / "early_2016"
+            / "000300_members.csv")
+    assert path.is_file(), path
+    pool = StockPool(code="IDX300", name="沪深300", source="tq_index",
+                     index_code="000300", member_count=300)
+    db.add(pool)
+    db.commit()
+
+    result = import_membership_csv(db, str(path))
+
+    assert result["parsed"] == 798
+    entry = result["pools"]["000300"]
+    assert "rejected_periods" not in entry and not entry.get("rejected")
+    assert entry["imported"] == 798
+    periods = (db.query(StockPoolMembership.effective_from)
+               .filter(StockPoolMembership.pool_id == pool.id).distinct().all())
+    assert len(periods) == 39
 
 
 def test_period_row_guard_rejects_oversized_period(db):
