@@ -5375,10 +5375,12 @@ def test_run_backtest_allows_participation_with_exact(db_session, monkeypatch):
     assert called.get("hit") is True
 
 
-def _exit_trade(sid, code, tt, name, price, qty, dt, commission=Decimal("0")):
+def _exit_trade(sid, code, tt, name, price, qty, dt, commission=Decimal("0"),
+                amount=None):
     return SimpleNamespace(
         strategy_id=sid, stock_code=code, trade_type=tt, signal_name=name,
         price=Decimal(str(price)), quantity=qty, bar_time=dt,
+        amount=None if amount is None else Decimal(str(amount)),
         commission=Decimal(str(commission)), stamp_duty=Decimal("0"),
         transfer_fee=Decimal("0"),
     )
@@ -5451,10 +5453,70 @@ def test_exit_reason_stats_merged_fields_and_fifo_split():
     assert r["closed_lots"] == 2
     assert r["share_of_realized_pnl"] == 1.0
     assert stats["total_trigger_events"] == 3
+    assert stats["all_gate_events"] == 3
     assert stats["total_sell_fills"] == 1
     assert stats["total_closed_lots"] == 2
     assert stats["total_realized_pnl"] == round(r["realized_pnl"], 2)
     assert stats["total_avg_holding_days"] == r["avg_holding_days"]
+
+
+def test_exit_reason_stats_uses_trade_amount_not_quantized_price():
+    """价格超过 3 位小数时，已实现净利按成交金额复算，不用被量化的 3 位单价。
+
+    backtest_trades.price 是 NUMERIC(10,3)：45.08031 读回即 45.080、46.12345
+    读回即 46.123；若继续用「量化单价 × 股数」，本笔会少算 0.14 元（1100+ 笔
+    累计可达数百元）。amount 是成交时按未量化价格 × 股数一次取整到分的成交额。
+    """
+    d0 = datetime(2026, 4, 1)
+    d1 = datetime(2026, 4, 9)
+    buy_amt = Decimal("45080.31")    # 45.08031 × 1000，成交时一次取整到分
+    sell_amt = Decimal("46123.45")   # 46.12345 × 1000
+    trades = [
+        _exit_trade(1, "600000.SH", "BUY", "动量1号", "45.080", 1000, d0,
+                    commission="5.00", amount=buy_amt),
+        _exit_trade(1, "600000.SH", "SELL", "take_profit", "46.123", 1000, d1,
+                    commission="5.00", amount=sell_amt),
+    ]
+    stats = svc.build_exit_reason_stats(trades)
+    # 逐笔复算：卖出净额 − 买入成本（含两端费用）
+    expected = (sell_amt - Decimal("5.00")) - (buy_amt + Decimal("5.00"))
+    assert Decimal(str(stats["total_realized_pnl"])) == expected
+    assert stats["reasons"][0]["realized_pnl"] == float(expected)
+    # 量化单价口径会低估 —— 确认没有走回老路径
+    quantized = (Decimal("46.123") - Decimal("45.080")) * 1000 - Decimal("10.00")
+    assert Decimal(str(stats["total_realized_pnl"])) != quantized
+    # 收益率分母 = 买入成本额（金额 + 买入费用）
+    assert stats["reasons"][0]["avg_return"] == round(
+        float(expected / (buy_amt + Decimal("5.00"))), 6)
+
+
+def test_exit_reason_stats_total_trigger_only_exit_gates():
+    """合计行触发次数只累加四个出货方向，可逐行相加；全部闸门事件单列。"""
+    d0 = datetime(2026, 5, 6)
+    d1 = datetime(2026, 5, 12)
+    trades = [
+        _exit_trade(1, "000004.SZ", "BUY", "动量1号", 10, 1000, d0),
+        _exit_trade(1, "000004.SZ", "SELL", "stop_loss", 9, 100, d1),
+        _exit_trade(1, "000004.SZ", "SELL", "take_profit", 11, 100, d1),
+        _exit_trade(1, "000004.SZ", "SELL", "trailing_stop", 9, 200, d1),
+        _exit_trade(1, "000004.SZ", "SELL", "time_stop", 10, 300, d1),
+    ]
+    decisions = (
+        [SimpleNamespace(gate="stop_loss")] * 2
+        + [SimpleNamespace(gate="take_profit")] * 3
+        + [SimpleNamespace(gate="trailing_stop")] * 4
+        + [SimpleNamespace(gate="time_stop")] * 5
+        + [SimpleNamespace(gate="volume_gate")] * 10
+        + [SimpleNamespace(gate="intercept")] * 5
+    )
+    stats = svc.build_exit_reason_stats(trades, decisions)
+    rows = sum(r["trigger_events"] for r in stats["reasons"])
+    assert rows == 2 + 3 + 4 + 5
+    # 合计行 = 各出货方向之和（不含 volume_gate / intercept 等拦截类事件）
+    assert stats["total_trigger_events"] == rows == 14
+    # 全部闸门事件总数单列，等于 backtest_decision_events 全部事件数
+    assert stats["all_gate_events"] == len(decisions) == 29
+    assert stats["all_gate_events"] - stats["total_trigger_events"] == 15
 
 # ---------------------------------------------------------------------------
 # XB-1：来源=外部文件的公式（engine=external）回测不计算 + 明确标注

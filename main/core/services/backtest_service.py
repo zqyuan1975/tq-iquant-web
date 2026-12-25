@@ -4420,6 +4420,11 @@ def _serialize_trade_with_name(t: BacktestTrade, name_map: dict) -> dict:
     return d
 
 
+#: 有「出货方向」语义、且每次触发都对应一笔卖出的四个闸门（时间止损按实际开启计）。
+#: 合计行触发次数只累加这四类；其余闸门（成交量/名额/拦截等）计入 all_gate_events。
+_EXIT_DIRECTION_GATES = ("stop_loss", "take_profit", "trailing_stop", "time_stop")
+
+
 def build_exit_reason_stats(trades: list, decisions: list | None = None) -> dict:
     """退出原因统计（每次回测都算，与 exit_mode 无关，供四模式横向对比）。
 
@@ -4427,8 +4432,10 @@ def build_exit_reason_stats(trades: list, decisions: list | None = None) -> dict
     买入批次，避免「闸门事件 → 成交」时间窗口匹配带来的漏归因/重复归因。
     统计各退出原因的：闸门触发次数、归因成交笔数、FIFO 平仓批次、
     已实现净利/占比、平均净收益率、平均持仓天数。
-    - 净收益 = (卖价 − 买价 − 买入费用/股 − 卖出费用/股) × 股数，与 Evaluator
-      FIFO 同口径；收益率分母 = 买入成本额（含买入费用）。
+    - 净收益 = (卖出成交金额 − 卖出费用) − (买入成交金额 + 买入费用)，按 FIFO
+      批次股数比例分摊；成交金额取库内 amount，不用 NUMERIC(10,3) 的 price
+      （ORM 读回已量化，乘股数会二次舍入压低已实现净利）。
+      收益率分母 = 买入成本额（含买入费用）。
     - 持仓天数 = (卖出时间 − 买入时间).days，与自然日一致（Evaluator 同口径）。
     - 公式 CLOSE 退出记为 signal_name（如「动量2号」）；风控退出记为
       stop_loss / take_profit / trailing_stop / time_stop / corporate_action。
@@ -4436,12 +4443,26 @@ def build_exit_reason_stats(trades: list, decisions: list | None = None) -> dict
     """
     from collections import deque
 
-    def _cost_ps(tr) -> Decimal:
-        fees = ((getattr(tr, "commission", None) or Decimal("0"))
+    def _fees(tr) -> Decimal:
+        return ((getattr(tr, "commission", None) or Decimal("0"))
                 + (getattr(tr, "stamp_duty", None) or Decimal("0"))
                 + (getattr(tr, "transfer_fee", None) or Decimal("0")))
-        qty = int(getattr(tr, "quantity", 0) or 0)
-        return fees / Decimal(qty) if qty > 0 else Decimal("0")
+
+    def _gross(tr, qty: int) -> Decimal:
+        """成交金额（不含费用）：优先用库内 amount，缺列才退回 price × 股数。
+
+        backtest_trades.price 是 NUMERIC(10,3)，ORM 读回已被量化到 3 位小数；
+        用它乘股数会把每笔成交额再舍入一次（1100+ 笔累计偏低数百元）。
+        amount 是 Numeric(15,2) 的成交额，成交时按未量化价格 × 股数一次取整，
+        用它反推净额可避免二次舍入。
+        """
+        amt = getattr(tr, "amount", None)
+        if amt is not None:
+            amt = Decimal(str(amt))
+            if amt != 0:
+                return amt
+        price = getattr(tr, "price", None)
+        return Decimal(str(price)) * Decimal(qty) if price is not None else Decimal("0")
 
     def _fill_id(tr) -> object:
         tid = getattr(tr, "id", None)
@@ -4467,24 +4488,32 @@ def build_exit_reason_stats(trades: list, decisions: list | None = None) -> dict
         fifo.setdefault(key, deque())
         tt = _tt(tr)
         if tt in ("BUY", "SPLIT"):
-            bp = Decimal("0") if tt == "SPLIT" else (tr.price or Decimal("0"))
-            fifo[key].append((bp, int(tr.quantity or 0), tr.bar_time,
-                              Decimal("0") if tt == "SPLIT" else _cost_ps(tr)))
+            buy_qty = int(tr.quantity or 0)
+            # SPLIT 是零成本送转批次；其余成交按「成交金额 + 买入费用」记成本。
+            cost = Decimal("0") if tt == "SPLIT" else _gross(tr, buy_qty) + _fees(tr)
+            fifo[key].append((cost, buy_qty, tr.bar_time))
         elif tt == "SELL":
             reason = getattr(tr, "signal_name", None) or "unknown"
-            sell_cost = _cost_ps(tr)
+            sell_qty = int(tr.quantity or 0)
+            # 卖出净额 = 成交金额 − 卖出费用；按成交额（而非量化单价×股数）计算，
+            # 避免 3 位小数价格二次舍入把已实现净利压低。
+            proceeds = _gross(tr, sell_qty) - _fees(tr)
             sell_id = _fill_id(tr)
             all_sell_ids.add(sell_id)
             b = buckets.setdefault(reason, {"count": 0, "pnl": Decimal("0"),
                                             "ret_sum": Decimal("0"), "ret_n": 0,
                                             "hold_sum": 0, "sell_ids": set()})
             b["sell_ids"].add(sell_id)
-            remaining = int(tr.quantity or 0)
+            remaining = sell_qty
             while remaining > 0 and fifo[key]:
-                bp, bq, bt, bc = fifo[key][0]
+                lot_cost, bq, bt = fifo[key][0]
                 taken = min(remaining, bq)
-                pnl = ((tr.price or Decimal("0")) - bp - bc - sell_cost) * Decimal(taken)
-                basis = (bp + bc) * Decimal(taken)
+                cost_taken = (lot_cost * Decimal(taken) / Decimal(bq)
+                              if bq > 0 else Decimal("0"))
+                proceeds_taken = (proceeds * Decimal(taken) / Decimal(sell_qty)
+                                  if sell_qty > 0 else Decimal("0"))
+                pnl = proceeds_taken - cost_taken
+                basis = cost_taken
                 ret = pnl / basis if basis > 0 else None
                 hold = ((tr.bar_time - bt).days
                         if tr.bar_time is not None and bt is not None else 0)
@@ -4502,7 +4531,7 @@ def build_exit_reason_stats(trades: list, decisions: list | None = None) -> dict
                 if taken >= bq:
                     fifo[key].popleft()
                 else:
-                    fifo[key][0] = (bp, bq - taken, bt, bc)
+                    fifo[key][0] = (lot_cost - cost_taken, bq - taken, bt)
 
     trigger_counts: dict = {}
     if decisions is not None:
@@ -4525,9 +4554,18 @@ def build_exit_reason_stats(trades: list, decisions: list | None = None) -> dict
             "share_of_realized_pnl": round(float(b["pnl"] / total_pnl), 6) if total_pnl else None,
         })
     reasons.sort(key=lambda r: r["closed_lots"], reverse=True)
+    # 合计行触发次数只累加四个「出货方向」闸门（止损/止盈/移动止损/时间止损），
+    # 与上面各行可列相加；全部闸门事件（含成交量/拦截/名额等非退出事件）单列
+    # all_gate_events，避免读者把拦截类事件当成退出触发次数。
+    exit_trigger_total = (
+        sum(trigger_counts.get(r, 0) for r in _EXIT_DIRECTION_GATES)
+        if decisions is not None else None)
+    all_gate_events = sum(trigger_counts.values()) if decisions is not None else None
     return {
         "version": "exit_reason_v1",
-        "total_trigger_events": sum(trigger_counts.values()) if decisions is not None else None,
+        "total_trigger_events": exit_trigger_total,
+        "all_gate_events": all_gate_events,
+        "exit_direction_gates": list(_EXIT_DIRECTION_GATES),
         "total_sell_fills": len(all_sell_ids),
         "total_closed_lots": sum(r["closed_lots"] for r in reasons),
         "total_avg_return": round(float(total_ret_sum / total_ret_n), 6) if total_ret_n else None,

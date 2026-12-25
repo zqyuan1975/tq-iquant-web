@@ -1156,8 +1156,16 @@ def _exit_reason_section(detail: dict) -> str:
         "成交做时间窗口匹配），已实现净利按 FIFO 逐笔匹配（佣金/印花税/过户费按股"
         "分摊到买卖两端），与「已实现净利」指标同源；各原因之和 = 合计 = 100.00%。"
         "触发次数只统计风控闸门事件（公式 CLOSE 等退出显示「—」），归因成交笔数按"
-        "SELL 成交笔数计，FIFO 平仓批次按买入批次拆分计，两者不必相等。</p>",
+        "SELL 成交笔数计，FIFO 平仓批次按买入批次拆分计，两者不必相等。"
+        "合计行的触发次数只累加上述出货方向（止损/止盈/移动止损/时间止损），"
+        "可逐行相加。</p>",
     ]
+    if stats.get("all_gate_events") is not None:
+        # 全部闸门事件单列：避免读者把拦截类（成交量/名额/风控拦截）事件当成退出触发
+        body.append(
+            f'<p class="note">全部闸门事件 {int(stats.get("all_gate_events") or 0)} 条'
+            "（含拦截类事件，如成交量闸门/名额分配/风控拦截），不计入上表「触发次数」"
+            "合计；该数等于本记录 backtest_decision_events 中带闸门标记的事件数。</p>")
     return _section("退出归因", "".join(body))
 
 
@@ -1365,7 +1373,11 @@ def _overview(detail: dict) -> str:
             "<span>（回测已完成，但可能存在行情数据或信号问题）</span></div>"
             f"<ul>{items}</ul></div>"
         )
-    return meta + warning_block + '<div class="kpi-grid">' + "".join(cards) + "</div>"
+    return meta + warning_block + '<div class="kpi-grid">' + "".join(cards) + "</div>" + (
+        '<p class="note">口径：年化收益/最大回撤/卡玛按日历天折算（365.25 天/年），'
+        "夏普/索提诺按「年化收益扣减 2% 无风险利率 ÷ 年化波动率」计算；与按 252 "
+        "交易日折算的结果会有小幅差异（示例：同一条记录年化 34.03% 对 34.25%）。</p>"
+    )
 
 
 def _ca_nav_chart(d: dict) -> Optional[Tuple[str, dict]]:

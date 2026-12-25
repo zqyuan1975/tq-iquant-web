@@ -185,6 +185,40 @@ def test_tr19_2_core_numbers_match_detail_payload():
     assert "热点精选" in html
 
 
+def test_overview_note_documents_annualization_and_sharpe_caliber():
+    """指标区须写明年化（日历天 365.25）与夏普（扣减 2% 无风险）口径及差异示例。"""
+    html = build_html_report(_detail())
+    assert "365.25" in html
+    assert "无风险利率" in html
+    assert "252" in html
+    assert "34.03% 对 34.25%" in html
+
+
+def test_exit_reason_section_separates_all_gate_events():
+    """合计行触发次数只含出货方向；全部闸门事件（含拦截类）另起一行标注。"""
+    detail = _detail(exit_reason_stats={
+        "version": "exit_reason_v1",
+        "total_trigger_events": 6,
+        "all_gate_events": 29,
+        "total_sell_fills": 2,
+        "total_closed_lots": 3,
+        "total_avg_return": 0.01,
+        "total_avg_holding_days": 4.0,
+        "total_realized_pnl": 1234.56,
+        "reasons": [
+            {"reason": "stop_loss", "trigger_events": 2, "sell_fills": 1,
+             "closed_lots": 1, "avg_return": -0.02, "avg_holding_days": 3.0,
+             "realized_pnl": -200.0, "share_of_realized_pnl": -0.16},
+            {"reason": "trailing_stop", "trigger_events": 4, "sell_fills": 1,
+             "closed_lots": 2, "avg_return": 0.03, "avg_holding_days": 5.0,
+             "realized_pnl": 1434.56, "share_of_realized_pnl": 1.16},
+        ],
+    })
+    html = build_html_report(detail)
+    assert "全部闸门事件 29 条" in html
+    assert "含拦截类事件" in html
+
+
 def test_annual_crisis_alpha_without_down_weeks_shows_no_sample():
     detail = _detail()
     detail["crisis_alpha"]["data"]["annual"] = [{
