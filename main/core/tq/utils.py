@@ -13,13 +13,16 @@ from .gate import (  # noqa: F401 — 统一出口，既有 `from core.tq.utils 
     P0,
     P1,
     P2,
+    P3,
     TDXConnectionError,
     TDXLockTimeout,
+    TdxFetchTimeout,
     TdxTaskBlocked,
     current_priority,
     gate_config,
     gate_status,
     parse_priority,
+    p2_fetch_timeout_seconds,
     tdx_priority,
 )
 

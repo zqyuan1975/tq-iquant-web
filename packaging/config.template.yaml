@@ -43,6 +43,12 @@ tq_gate:
   p3_max_per_minute: 30
   p2_chunk_size: 60
   override_max_minutes: 120
+  # 持闸时长看门狗（秒）：单次持闸超该时长只打一条 WARNING（线程名/线程号/
+  # priority），不强制释放；用于定位 TQ DLL 卡死、后台任务独占总闸。
+  hold_warn_seconds: 60
+  # P2/P3 重取数单次调用的 Python 侧总时限（秒）：DLL 调用不可中断，超时后
+  # 放弃等待并释放闸（抛 TdxFetchTimeout 由上层重试）；P0 等闸语义不变。
+  p2_fetch_timeout_seconds: 120
 
 # 通达信链路自愈：09:00 前后客户端初始化/重启、盘中断网重连后，tqcenter 断连时
 # 不抛异常而返回空 → 平台表现为「通达信未登录」需重启。守护线程按 tdx_path 精确
@@ -388,7 +394,9 @@ tq_trade:
 # 接缝续跑式增量回测
 incremental_backtest:
   enabled: true
-  daily_at: "15:15"
+  # 每日续跑时刻：18:30 挪出实盘时段（避开 15:05 收盘收口与保护窗）；
+  # P2 全量取数曾卡死独占通道闸，拖垮实盘 P0。
+  daily_at: "18:30"
   max_catchup_days: 5
   anchor_on_live_start: true
   validate_weekday: 5

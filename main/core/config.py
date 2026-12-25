@@ -244,6 +244,13 @@ def _defaults() -> dict:
             "p2_max_per_minute": 600,
             "p2_chunk_size": 60,
             "override_max_minutes": 120,
+            # 持闸时长看门狗（秒）：单次持闸超阈值只打一条 WARNING（线程名/线程号/
+            # priority），不强制释放。用于定位「TQ DLL 调用卡死、后台任务独占总闸
+            # 导致实盘 P0 全部等闸超时」；<=0 关闭。
+            "hold_warn_seconds": 60,
+            # P2/P3 重取数单次调用的 Python 侧总时限（秒）：DLL 调用不可中断，超时
+            # 后放弃等待并释放闸，抛 TdxFetchTimeout 由上层重试；P0 等闸语义不变。
+            "p2_fetch_timeout_seconds": 120,
         },
         # 通达信链路自愈（core/tq/utils.py + core/tq/link_watchdog.py，2026-12-14）：
         # 通达信交易日 08:50–09:15 会初始化/重启，盘中网络抖动也会断连；tqcenter
@@ -730,11 +737,11 @@ def _defaults() -> dict:
         # 每天只跑新交易日，与实盘逐日对照；结果按特征级容差与全量重跑对齐。
         "incremental_backtest": {
             "enabled": True,
-            # 每日续跑触发时刻（Asia/Shanghai）：晚于 DailyCloser 的 15:05 日线取数，
-            # 直接复用那轮已取到的日线，不再额外卡通达信行情。
-            # 15:15 = TQ 通道闸对 P2 放开的最早时刻（15:05 收盘轮次实测 52–64s，
-            # 15:10–15:15 为缓冲）；被闸拒绝时调度每分钟重试，不当作失败。
-            "daily_at": "15:15",
+            # 每日续跑触发时刻（Asia/Shanghai）。默认 18:30：**挪出实盘时段**，
+            # 避开 15:05 收盘收口与 14:55–15:10 保护窗（原 15:15 虽在 P2 放行窗，
+            # 但单次 count=-1 全量取数曾卡死 >12 分钟并独占通道闸，拖垮 P0 实盘）。
+            # 被闸拒绝时调度每分钟重试，不当作失败。
+            "daily_at": "18:30",
             # 后端某天没开/续跑失败时，下次启动从最后 checkpoint 逐日补齐的上限
             # （交易日）。超过上限标「断档」并在对照表标红，同时从接缝日重建。
             "max_catchup_days": 5,

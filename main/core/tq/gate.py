@@ -77,6 +77,15 @@ DEFAULT_GATE_CONFIG: Dict = {
     "p2_chunk_size": 60,
     # 手工紧急放开的最长有效期（分钟）
     "override_max_minutes": 120,
+    # 持闸时长看门狗（秒）：单次持闸超过该时长只打一条 WARNING（线程名/线程号/
+    # priority），**不强制释放**——闸必须有明确 owner，不能引入可抢占语义。
+    # 用途：定位「TQ DLL 调用卡死、P2 独占总闸导致 P0 全部等闸超时」类故障
+    # （2026-12-25 实证单次 get_market_data 卡 >12 分钟）。<=0 关闭。
+    "hold_warn_seconds": 60,
+    # P2/P3 重取数单次调用的 Python 侧总时限（秒）：TQ DLL 调用不可中断，超时后
+    # 放弃等待并释放闸，抛 TdxFetchTimeout 由上层按「取数失败」重试。
+    # 主要用于兜住「复位/放锁之外的残余风险」，不改变 P0 的 30s 等闸语义。
+    "p2_fetch_timeout_seconds": 120,
 }
 
 
@@ -125,6 +134,17 @@ class TdxTaskBlocked(TDXConnectionError):
             ),
             "message": str(self),
         }
+
+
+class TdxFetchTimeout(TDXLockTimeout):
+    """P2/P3 重取数单次调用超过 Python 侧总时限（``p2_fetch_timeout_seconds``）。
+
+    与 :class:`TDXLockTimeout` 的区别：闸是**拿到了**，只是 TQ DLL 调用迟迟不返回
+    （2026-12-25 实证单次 ``get_market_data`` 卡 >12 分钟）。超时后调用方放弃等待
+    并在 ``with get_tdx_lock(...)`` 的 finally 里释放闸，上层按「本轮取数失败」
+    走既有重试（如增量回测当日最多 3 次）。继承 TDXLockTimeout 以复用「本轮通道
+    不可用」的上层语义，但 reason 上可区分（type 不同）。
+    """
 
 
 # ---------------------------------------------------------------- 配置/时钟
@@ -180,6 +200,27 @@ def now_shanghai() -> datetime:
     if _clock is not None:
         return _clock()
     return datetime.now(_SH_TZ)
+
+
+def hold_warn_seconds(cfg: Optional[Dict] = None) -> float:
+    """持闸看门狗阈值（秒）：超阈值只告警一次；``<=0`` 关闭。"""
+    raw = (cfg if cfg is not None else gate_config()).get("hold_warn_seconds", 60)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        value = 60.0
+    return value if value > 0 else 0.0
+
+
+def p2_fetch_timeout_seconds(cfg: Optional[Dict] = None) -> float:
+    """P2/P3 重取数单次调用的 Python 侧总时限（秒）；``<=0`` 表示不限（旧行为）。"""
+    raw = (cfg if cfg is not None else gate_config()).get(
+        "p2_fetch_timeout_seconds", 120)
+    try:
+        value = float(raw)
+    except (TypeError, ValueError):
+        value = 120.0
+    return value if value > 0 else 0.0
 
 
 def reset_for_tests(
@@ -514,6 +555,20 @@ class TdxChannelGate:
             "low_priority_granted": 0,
             "low_priority_yielded_to_p0": 0,
         }
+        # 持闸看门狗（2026-12-25）：记录当前持有者，超阈值只打一条 WARNING，
+        # 不强制释放（闸必须有明确 owner，不能引入可抢占语义）。
+        self._held_at: Optional[float] = None          # time.monotonic()
+        self._held_priority: int = P1
+        self._held_thread_ident: Optional[int] = None
+        self._held_thread_name: str = ""
+        self._hold_warned = False
+        self._watchdog_thread: Optional[threading.Thread] = None
+        self._watchdog_lock = threading.Lock()
+        # 新一轮持闸时唤醒看门狗重新取阈值（避免上一次的 5s 采样间隔延误告警）
+        self._hold_wakeup = threading.Event()
+        # 近 1 小时 P0 等闸超时时刻（monotonic 滚动窗口），供状态接口定位
+        # 「实盘被后台任务堵住」的时段（2026-12-25 实盘阻断的观测依据）。
+        self._p0_timeout_times: list = []
 
     # -- 配置同步 ------------------------------------------------------
     def _sync_buckets(self, cfg: Dict) -> None:
@@ -608,12 +663,22 @@ class TdxChannelGate:
                                     self._stats["max_wait_ms"][level], round(waited_ms, 1))
                                 if level != P0:
                                     self._stats["low_priority_granted"] += 1
+                                self._held_at = time.monotonic()
+                                self._held_priority = level
+                                self._held_thread_ident = me
+                                self._held_thread_name = threading.current_thread().name
+                                self._hold_warned = False
+                                self._ensure_hold_watchdog(cfg)
                                 return True
                     if not blocking:
                         return False
                     remaining = None if deadline is None else deadline - time.monotonic()
                     if remaining is not None and remaining <= 0:
                         self._stats["timeouts"][level] += 1
+                        if level == P0:
+                            # 只记时刻不刷日志：P0 超时次数是「实盘是否被堵」的
+                            # 直接证据，由 status() 汇总成近 1 小时计数。
+                            self._p0_timeout_times.append(time.monotonic())
                         return False
                     self._cv.wait(min(remaining, 0.05) if remaining is not None else 0.05)
             except TdxTaskBlocked:
@@ -622,11 +687,86 @@ class TdxChannelGate:
             finally:
                 self._waiters[level] -= 1
 
+    # -- 持闸看门狗 ----------------------------------------------------
+    def _ensure_hold_watchdog(self, cfg: Dict) -> None:
+        """首次拿到闸时惰性启动看门狗线程（daemon，进程内仅一条）。"""
+        if hold_warn_seconds(cfg) <= 0:
+            return
+        with self._watchdog_lock:
+            thread = self._watchdog_thread
+            if thread is not None and thread.is_alive():
+                self._hold_wakeup.set()   # 让看门狗立即按新持闸/新阈值重新采样
+                return
+            thread = threading.Thread(
+                target=self._hold_watch_loop, name="tq-gate-hold-watchdog",
+                daemon=True)
+            self._watchdog_thread = thread
+            thread.start()
+
+    def _hold_watch_loop(self) -> None:
+        """持闸超阈值打一条 WARNING（含 time_ident/线程名/priority），不释放闸。
+
+        采样间隔取 ``min(5s, 阈值/2)``：默认阈值 60s 时 5s 一采；测试把阈值调到
+        几十毫秒时也能在 0.1s 量级内触发，避免用例依赖长时间 sleep。每轮都重读
+        阈值，且新持闸会用 ``_hold_wakeup`` 打断等待立即重采样。
+        """
+        while True:
+            limit = hold_warn_seconds()
+            interval = 5.0 if limit <= 0 else min(5.0, max(0.02, limit / 2.0))
+            self._hold_wakeup.wait(interval)
+            self._hold_wakeup.clear()
+            limit = hold_warn_seconds()
+            if limit <= 0:
+                continue
+            with self._cv:
+                started = self._held_at
+                if started is None or self._hold_warned or self._owner is None:
+                    continue
+                held = time.monotonic() - started
+                if held < limit:
+                    continue
+                self._hold_warned = True   # 每个持闸周期只告警一次
+                ident = self._held_thread_ident
+                name = self._held_thread_name
+                priority = PRIORITY_NAMES.get(self._held_priority,
+                                              str(self._held_priority))
+            logger.warning(
+                "TQ 通道闸单次持闸 %.0fs 已超阈值 %.0fs（只告警、不强制释放）："
+                "线程=%s(time_ident=%s) priority=%s；若持续增长说明 TQ DLL 调用"
+                "卡死，实盘 P0 将因等闸超时失败",
+                held, limit, name, ident, priority)
+
+    def hold_info(self) -> Optional[Dict]:
+        """当前持闸快照（无人持有时 None）：时长/线程名/线程号/priority。"""
+        with self._cv:
+            if self._owner is None or self._held_at is None:
+                return None
+            return {
+                "seconds": round(time.monotonic() - self._held_at, 1),
+                "thread": self._held_thread_name,
+                "thread_ident": self._held_thread_ident,
+                "priority": PRIORITY_NAMES.get(self._held_priority,
+                                               str(self._held_priority)),
+                "warned": self._hold_warned,
+            }
+
+    def p0_timeouts_last_hour(self) -> int:
+        """近 1 小时 P0 等闸超时次数（滚动窗口，供状态接口）。"""
+        cutoff = time.monotonic() - 3600.0
+        with self._cv:
+            self._p0_timeout_times = [
+                t for t in self._p0_timeout_times if t >= cutoff]
+            return len(self._p0_timeout_times)
+
     def release(self) -> None:
         with self._cv:
             if self._owner is None:
                 raise RuntimeError("TQ 通道闸 release 但无人持有（调用方未 acquire）")
             self._owner = None
+            self._held_at = None
+            self._held_thread_ident = None
+            self._held_thread_name = ""
+            self._hold_warned = False
             self._cv.notify_all()
 
     def locked(self) -> bool:
@@ -643,6 +783,11 @@ class TdxChannelGate:
         cfg = gate_config()
         with self._cv:
             self._owner = None
+            self._held_at = None
+            self._held_thread_ident = None
+            self._held_thread_name = ""
+            self._hold_warned = False
+            self._p0_timeout_times = []
             for level in (P0, P1, P2, P3):
                 self._waiters[level] = 0
                 for key in ("granted", "blocked", "timeouts"):
@@ -699,10 +844,16 @@ def status() -> Dict:
             "p2_max_per_minute": cfg.get("p2_max_per_minute"),
             "p3_max_per_minute": cfg.get("p3_max_per_minute"),
             "p2_chunk_size": cfg.get("p2_chunk_size"),
+            "hold_warn_seconds": cfg.get("hold_warn_seconds"),
+            "p2_fetch_timeout_seconds": cfg.get("p2_fetch_timeout_seconds"),
         },
         "policy": policy,
         "override": override_info(),
         "channel_held": GATE.locked(),
+        # 持闸时长/线程名/priority：谁把通道占住了、占了多久（无人持有为 null）
+        "channel_hold": GATE.hold_info(),
+        # 近 1 小时 P0 等闸超时次数：>0 即说明实盘主链被堵过
+        "p0_timeouts_last_hour": GATE.p0_timeouts_last_hour(),
         "stats": GATE.stats(),
     }
 

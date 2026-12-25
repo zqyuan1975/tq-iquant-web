@@ -1,15 +1,54 @@
 import json
 import logging
+import threading
 
 import pandas as pd
 import polars as pl
 from typing import Any, Dict, List, Callable, Optional
 from .utils import (
-    get_tdx_lock, get_tq, P2, current_priority, gate_config, parse_priority,
-    TDXConnectionError, TDXLockTimeout,
+    get_tdx_lock, get_tq, P2, P3, current_priority, gate_config,
+    p2_fetch_timeout_seconds, parse_priority,
+    TDXConnectionError, TDXLockTimeout, TdxFetchTimeout,
 )
 
 logger = logging.getLogger(__name__)
+
+
+def _call_with_time_limit(fn: Callable[[], Any], timeout: float, what: str) -> Any:
+    """在独立线程里执行一次 P2/P3 取数，超过 ``timeout`` 秒抛 ``TdxFetchTimeout``。
+
+    背景（2026-12-25 实盘阻断）：``tqcenter.get_market_data(count=-1, 60 只/片)``
+    单次 RPC 卡死 >12 分钟不返回（tqcenter 侧 timeout_ms 实测不生效），P2 一直
+    持着不可重入的通道闸 → 全部 P0（会话启动/心跳/持仓/委托查询）等闸 30s 后
+    ``TDXLockTimeout``。TQ DLL 调用**不可中断**，Python 侧只能在总时限到达后
+    放弃等待：异常抛出后由 ``with get_tdx_lock(...)`` 的 finally 释放闸，上层按
+    「本轮取数失败」走既有重试（增量回测当日最多 3 次）。
+
+    ``timeout <= 0`` 退回同步调用（旧行为）；P0 路径**不经过**本函数，30s 等闸
+    语义不变。残余风险：卡死的调用仍可能留在 DLL 内（无法回收），故这是兜底，
+    真正的隔离靠「重任务挪出实盘时段」。
+    """
+    if timeout <= 0:
+        return fn()
+    box: Dict[str, Any] = {}
+
+    def _run() -> None:
+        try:
+            box["value"] = fn()
+        except BaseException as exc:  # noqa: BLE001 — 原样回抛给调用方
+            box["error"] = exc
+
+    worker = threading.Thread(target=_run, name="tq-fetch-%s" % what, daemon=True)
+    worker.start()
+    worker.join(timeout)
+    if worker.is_alive():
+        raise TdxFetchTimeout(
+            "TQ 取数（%s）超过总时限 %.0fs 仍未返回：已放弃等待并释放通道闸，"
+            "本轮按取数失败处理" % (what, timeout))
+    error = box.get("error")
+    if error is not None:
+        raise error
+    return box.get("value")
 
 
 def _is_connection_error(exc: BaseException) -> bool:
@@ -433,6 +472,12 @@ class TQData:
             return self._history_raw_chunked(
                 stocks, periods, start, end, dividend_type, count, chunk)
         with get_tdx_lock(priority=level):
+            if level in (P2, P3):
+                # 重任务兜底总时限：DLL 卡死不返回时放弃等待并释放闸（P0 不受影响）
+                return _call_with_time_limit(
+                    lambda: self._load_history_raw(
+                        stocks, periods, start, end, dividend_type, count),
+                    p2_fetch_timeout_seconds(cfg), "P2/P3 批量行情")
             return self._load_history_raw(stocks, periods, start, end, dividend_type, count)
 
     def _history_raw_chunked(
@@ -443,14 +488,21 @@ class TQData:
         合并口径与批量一次取数一致（同构 {period: {field: DataFrame}}，列=股票），
         列序保持入参 ``stocks`` 顺序；某片异常时沿用 ``_load_history_raw`` 的逐股兜底
         与 ``skipped_stocks`` 语义，最终一次性回填。
+
+        每片另有 Python 侧总时限（``tq_gate.p2_fetch_timeout_seconds``）：DLL 卡死
+        不返回时抛 :class:`TdxFetchTimeout`，由 ``with`` 的 finally 释放闸，避免
+        后台任务独占通道导致实盘 P0 全部等闸超时（2026-12-25 实盘阻断根因）。
         """
         merged: Dict[str, dict] = {}
         skipped: List[str] = []
+        timeout = p2_fetch_timeout_seconds(gate_config())
         for i in range(0, len(stocks), chunk):
             part = stocks[i:i + chunk]
             with get_tdx_lock(priority=P2):
-                one = self._load_history_raw(
-                    part, periods, start, end, dividend_type, count)
+                one = _call_with_time_limit(
+                    lambda part=part: self._load_history_raw(
+                        part, periods, start, end, dividend_type, count),
+                    timeout, "P2 行情分片")
             skipped.extend(self.skipped_stocks)
             for period, fields in (one or {}).items():
                 bucket = merged.setdefault(period, {})
