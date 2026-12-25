@@ -42,6 +42,10 @@ from core.config import load_config
 from core.db import SessionLocal
 from core.runtime import process_tag
 from core.services import trade_mutex
+# 组合池集合解析唯一出口（仅依赖 core.models，无循环导入）：build_engine 的 PIT
+# 分支与 resolve_stock_codes 等多处消费点共用，放模块级避免函数内漏 import
+# 触发 NameError（曾致 PIT 组合启动 500）。
+from core.services.portfolio_pool_service import portfolio_pool_ids
 from core.models import (
     LiveSession, LiveSessionPortfolio, PortfolioStrategy, Strategy,
     StockPoolStock, StockPoolMembership, Formula, FormulaSignal, LiveOrder, LiveTrade, LiveDecisionEvent,
@@ -2123,7 +2127,6 @@ def resolve_stock_codes(db: Session, portfolio_strategy_id: int) -> list:
     ps = db.query(PortfolioStrategy).filter_by(id=portfolio_strategy_id).first()
     if ps is None:
         return []
-    from core.services.portfolio_pool_service import portfolio_pool_ids
     stocks = (
         db.query(StockPoolStock)
         .filter(StockPoolStock.pool_id.in_(portfolio_pool_ids(db, ps)))
@@ -5909,7 +5912,6 @@ def record_out_of_pool_decision(
               .filter(PortfolioStrategy.id == portfolio_id).first())
         if link is None or ps is None:
             return None, "组合不在该会话中"
-        from core.services.portfolio_pool_service import portfolio_pool_ids
         pool_ids = portfolio_pool_ids(db, ps)
         if not pool_ids:
             return None, "组合未绑定股票池，无法纳入"

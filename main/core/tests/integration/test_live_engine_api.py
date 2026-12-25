@@ -4,7 +4,7 @@
 → recover → start），/stop 停引擎，registry 按状态切换。
 B4b：/orders、/trades、/positions 三个历史查询端点。
 """
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 import json
 import logging
@@ -23,7 +23,7 @@ from core.models import (
     Base, StockPool, StockPoolStock, Formula, FormulaSignal,
     PortfolioStrategy, Strategy, LiveOrder, LiveTrade, LiveSessionPortfolio,
     LiveDecisionEvent, LiveSession, CapitalPairingPlan,
-    LiveAccountSnapshot,
+    LiveAccountSnapshot, StockPoolMembership,
 )
 from core.engine.position import Position
 import core.api.live as live_api
@@ -1310,6 +1310,71 @@ def test_build_engine_picks_bridge_by_mode(client, monkeypatch):
     finally:
         db3.close()
     assert captured["base_url"] == sim_url, "unknown mode 应兜底仿真桥，实际 %s" % captured["base_url"]
+
+
+def test_build_engine_pit_pool_enabled_includes_historical_members(client, monkeypatch):
+    """回归（PIT 启动 NameError）：组合 pool_pit_enabled=1 时 build_engine 不得抛
+    NameError: portfolio_pool_ids。
+
+    修复前 PIT 分支里的 portfolio_pool_ids 未在 build_engine 作用域导入（只有
+    函数内 import），组合开启时点股票池即启动失败，被全局 handler 转成 500
+    「服务器内部错误」（QMT/掘金/通达信三种通道同时挂掉）。此处同时校验该分支
+    的语义：历史成分（已不在当日池）也并入行情订阅范围。
+    """
+    c, Session = client
+    db = Session()
+    ps_id = _seed(db)
+    db.query(PortfolioStrategy).filter_by(id=ps_id).update(
+        {"pool_pit_enabled": True})
+    pool_id = db.query(PortfolioStrategy).filter_by(id=ps_id).first().stock_pool_id
+    db.add(StockPoolMembership(
+        pool_id=pool_id, stock_code="600519.SH",
+        effective_from=date(2026, 1, 5), effective_to=date(2026, 3, 5),
+        source="manual",
+    ))
+    db.commit()
+    db.close()
+
+    real_cls = live_api.HttpBridgeDispatcher
+
+    def fake_constructor(base_url="http://127.0.0.1:8790", **kw):
+        client_ = httpx.Client(transport=httpx.MockTransport(
+            lambda req: httpx.Response(200, json={"ok": True})))
+        return real_cls(base_url=base_url, client=client_, channel=kw.get("channel"))
+
+    monkeypatch.setattr(live_api, "HttpBridgeDispatcher", fake_constructor)
+    monkeypatch.setattr(live_api, "_dispatcher_cls", lambda: fake_constructor)
+
+    sid = _create_session(c, portfolio_ids=(ps_id,), engine="goldminer")
+    db2 = Session()
+    try:
+        engine = live_api._build_engine(sid, db2, "simulation")
+    finally:
+        db2.close()
+
+    poller = getattr(engine, "_bar_poller", None)
+    assert poller is not None
+    codes = set(poller.stock_codes)
+    assert "600000.SH" in codes, "当日成分必须在订阅范围"
+    assert "600519.SH" in codes, "历史成分（PIT）必须在订阅范围"
+
+
+def test_start_session_with_pit_portfolio_not_500(client, mock_bridge):
+    """回归：pool_pit_enabled=1 的组合启动会话返回成功，不再 500（PIT NameError）。"""
+    c, Session = client
+    db = Session()
+    ps_id = _seed(db)
+    db.query(PortfolioStrategy).filter_by(id=ps_id).update(
+        {"pool_pit_enabled": True})
+    db.commit()
+    db.close()
+
+    sid = _create_session(c, portfolio_ids=(ps_id,), engine="goldminer")
+    resp = c.post("/api/live/sessions/%d/start" % sid)
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["code"] == 0, body.get("message")
+    c.post("/api/live/sessions/%d/stop" % sid)
 
 
 def test_start_session_routes_engine_to_bridge(client, monkeypatch):
