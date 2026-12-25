@@ -23,7 +23,7 @@ import threading
 from datetime import datetime
 from typing import Callable, Dict, Iterable, List, Optional
 
-from core.engine.bar_poller import parse_bar_time
+from core.engine.bar_poller import BAR_CLOSED_FLAG, parse_bar_time
 from core.engine.live.minute_labels import fold_lunch_labels
 from core.engine.live.native_minute import closed_bars
 from core.engine.live.snapshot_bars import default_in_session
@@ -52,8 +52,6 @@ def _parse_updated_at(value) -> Optional[datetime]:
 
 class StoreFirstMinuteDispatcher:
     """``NativeMinuteDispatcher`` 的优先读包装（默认关闭，可无残留回退）。"""
-
-    bars_explicitly_completed = True
 
     def __init__(
         self,
@@ -93,6 +91,23 @@ class StoreFirstMinuteDispatcher:
             "stale": 0,
             "last_error": "",
         }
+
+    @property
+    def bars_explicitly_completed(self) -> bool:
+        """如实转述内层「返回窗口内每根都已是闭合 bar」的能力声明。
+
+        本层自有库路径返回的每一根都由 :meth:`_judgeable_bars` 证明已闭合
+        （标签 <= 墙钟 且 ``updated_at >= 标签``），并逐根标 ``bar_closed``
+        （``core.engine.bar_poller.BAR_CLOSED_FLAG``）；委托给内层的那部分仍是
+        内层原样返回——QMT 掘金桥（``HttpBridgeDispatcher``）/ 通达信 TQ 的最后一根
+        很可能是**仍在形成中**的 bar。
+
+        此前硬写 ``True`` 的后果：内层最后一根未闭合 bar 被 BarPoller 当已闭合，
+        直接进入公式信号与风控判定（未收盘的部分数据当当前 bar 用）。整批能力只能
+        取内层声明：内层没有该属性或为 False → 本层必须 False，逐根闭合信息由
+        ``bar_closed`` 标记传递，不靠整批声明「以偏概全」。
+        """
+        return bool(getattr(self._inner, "bars_explicitly_completed", False))
 
     @property
     def supports_batch_quote(self) -> bool:
@@ -252,6 +267,9 @@ class StoreFirstMinuteDispatcher:
                 continue
             bar = dict(bar)
             bar.pop("updated_at", None)
+            # 逐根声明「该 bar 已闭合」（标签 <= 墙钟 且已定型）：BarPoller 据此
+            # 把最新一根也纳入完成集合，不必等下一根确认，也不会收盘丢最后一根。
+            bar[BAR_CLOSED_FLAG] = True
             # 来源标注：判定价/事件可据此区分「自有库」与内层快照/本地。
             bar["price_source"] = "store"
             out.append(bar)

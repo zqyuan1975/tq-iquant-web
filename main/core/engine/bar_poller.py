@@ -51,6 +51,13 @@ _BAR_YEAR_MAX = 2100
 # 越界告警去重：(字段名, 原始值前缀) —— 同一错误形态只报一次，避免刷屏
 _BAR_TIME_WARNED: set = set()
 
+#: bar 级「已闭合」标记键：数据源能**逐根**证明该 bar 已收盘（自有库读取层已验
+#: 标签 <= 墙钟且落库晚于标签）时在 bar 上标 ``True``。「整批都已闭合」仍用
+#: ``bars_explicitly_completed`` 声明；未标注的 bar 一律沿用相对变化规则
+#: （最新一根按进行中处理，不参与信号/风控判定）。
+BAR_CLOSED_FLAG = "bar_closed"
+
+
 def expected_minute_labels(start: Optional[datetime],
                            end: Optional[datetime]) -> List[datetime]:
     """``(start, end)`` 之间应存在的 1m 标签（不含两端）；跨日/逆序 → 空。
@@ -510,12 +517,16 @@ class BarPoller:
             # 该 code 的 stime -> ohlcv
             stime_map: Dict[datetime, dict] = {}
             stimes: List[datetime] = []
+            # 数据源逐根标注「已闭合」的标签（见 BAR_CLOSED_FLAG）
+            closed_stimes: set = set()
             for bar in bars:
                 bt = parse_bar_time(bar)
                 if bt is None:
                     continue
                 stimes.append(bt)
                 stime_map[bt] = to_ohlcv(bar)
+                if bar.get(BAR_CLOSED_FLAG):
+                    closed_stimes.add(bt)
                 stale_age = provable_stale_seconds(bar)
                 if stale_age is not None:
                     stale_by_time.setdefault(bt, {})[code] = stale_age
@@ -531,8 +542,13 @@ class BarPoller:
                 # 幂等仍由下方 per-code _last_completed + `t > last` 保证。
                 completed = list(stime_map)
             else:
-                # 相对变化规则：最新一根视为进行中（可能仍在合成/未收盘）
-                completed = [t for t in stimes if t < latest]
+                # 相对变化规则：最新一根视为进行中（可能仍在合成/未收盘）。
+                # 例外：数据源**逐根**标注已闭合的 bar 直接算完成——自有库读取层
+                # 返回的每根都已证明闭合，若还按「最新一根进行中」丢掉，就会凭空
+                # 晚一根、收盘最后一根永不触发；未标注的最新一根（QMT 桥/TQ 的
+                # forming bar）仍排除在判定之外，只留在 features 里当最新价来源。
+                completed = [t for t in stimes
+                             if t < latest or t in closed_stimes]
 
             # 暂停→恢复首轮：隔夜/历史 bar 不参与触发（只认恢复当日及以后），
             # 防止窗口里残留的昨日尾盘 bar 被当成盘中信号（见 mark_resume_boundary）

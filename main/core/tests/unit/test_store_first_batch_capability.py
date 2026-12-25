@@ -161,10 +161,12 @@ def test_bar_poller_goes_per_code_without_batch_warning(tmp_path, caplog):
 
     with caplog.at_level(logging.WARNING, logger="core.engine.bar_poller"):
         poller.poll()                       # 基线
-        result = poller.poll()              # 10:10 触发
+        result = poller.poll()              # 10:09 退居第二 → 触发
 
     assert dispatcher.supports_batch_quote is False
-    assert [b.bar_time for b in result] == [datetime(2026, 11, 20, 10, 10)]
+    # 包装层不再谎报「每根都已闭合」：内层最后一根（10:10）仍在形成中，
+    # 按相对变化规则不参与判定，只有退居第二的 10:09 触发。
+    assert [b.bar_time for b in result] == [datetime(2026, 11, 20, 10, 9)]
     assert fired == result
     assert [c[0] for c in inner.quote_calls] == ["600000.SH", "600000.SH"]
     assert not [r for r in caplog.records if "批量行情不可用" in r.getMessage()]
@@ -188,7 +190,8 @@ def test_runtime_batch_failure_still_falls_back_per_code(tmp_path, caplog):
         poller.poll()
         result = poller.poll()
 
-    assert [b.bar_time for b in result] == [datetime(2026, 11, 20, 10, 10)]
+    # 内层未声明整批闭合 → 10:10（forming）不判定，10:09 触发
+    assert [b.bar_time for b in result] == [datetime(2026, 11, 20, 10, 9)]
     assert len(fired) == 1
     # 批量先试（每轮一次），失败后逐只补齐
     assert len(inner.batch_calls) == 2
