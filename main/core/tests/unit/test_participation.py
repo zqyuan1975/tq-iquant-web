@@ -1007,3 +1007,43 @@ def test_upper_limit_skipped_without_prev_close(tmp_path):
 
     assert book.reader.last_rejected_bars == 0
     assert book.reader.last_rejected_above == 0
+
+
+# --------------------------------------------------------------------------
+# 11. 成交天数口径（2026-12-25）：按交易日去重，不按 fill() 调用次数
+# --------------------------------------------------------------------------
+
+def test_same_day_multi_fill_counts_one_day_for_minute_strategy(tmp_path):
+    """5m 策略同一交易日多次成交只计 1 天（成交天数/平均成交天数同口径）。
+
+    背景：此前 ``fill_days`` 每调用一次 fill() 就 +1，分钟周期下同一交易日会被
+    多根 bar 反复驱动（残量回队后逐 bar 重试），「成交天数」被当成 bar 数放大，
+    「平均成交天数」随之虚高。现改为按交易日去重，与 ``days_used``（顺延天数
+    一天只扣一天）同口径。
+
+    夹具：同日 48 根 5m、前 5 日均量 10000 → 当日额度 1000 股；同一信号（同策略
+    + 同代码 + 同首日 + 同方向）分两笔单在**同一交易日**各成交 500 股。
+    """
+    write_minute_file(tmp_path, CODE, five_min_rows(D2), "lc5")
+    book = _book(tmp_path, ref={(CODE, D2): 10000})
+    log = _FillLog()
+
+    first = _order(500)
+    first.participation_first_day = D2
+    out1 = book.fill(order=first, day=D2, day_volume=48000, day_open=None,
+                     lot=100, fill_fn=log, bar_time=datetime(2026, 7, 30, 9, 40))
+    assert out1.filled_qty == 500
+
+    second = _order(500)
+    second.participation_first_day = D2
+    out2 = book.fill(order=second, day=D2, day_volume=48000, day_open=None,
+                     lot=100, fill_fn=log, bar_time=datetime(2026, 7, 30, 9, 45))
+    assert out2.filled_qty == 500
+
+    res = book.result()
+    assert res["filled_qty"] == 1000
+    assert res["fill_trades"] >= 2
+    # 同一天成交两次 → 成交天数仍是 1、平均成交天数 1.0（旧口径会是 2）
+    assert res["fill_days"] == 1
+    assert res["avg_fill_days"] == 1.0
+

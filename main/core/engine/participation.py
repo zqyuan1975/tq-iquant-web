@@ -544,6 +544,11 @@ class ParticipationBook:
                                   or order.quantity),
                 "filled_qty": 0,
                 "fill_days": 0,
+                # 该信号**实际成交过的交易日集合**（2026-12-25）：分钟周期策略同一
+                # 交易日会被多根 bar 反复调用 fill()，按调用次数计天会把「平均成交
+                # 天数」抬高（5m 一天 48 根 → 一天算成几十天）。这里按交易日去重，
+                # 与 days_used（顺延天数只按交易日扣）同口径。
+                "fill_day_set": set(),
                 "last_day": day,
                 "status": "open",
             }
@@ -869,9 +874,16 @@ class ParticipationBook:
         self._stats[pre + "fill_trades"] += trades
         self._stats[pre + "filled_qty"] += filled
         if filled > 0:
-            self._stats[pre + "fill_days"] += 1
             item["filled_qty"] += filled
-            item["fill_days"] += 1
+            # 成交天数按**交易日去重**（2026-12-25）：同一交易日多根 bar 各自成交
+            # 只算 1 天，与 days_used 的「一天只扣一天」同口径。此前按 fill() 调用
+            # 次数累加，分钟周期下「成交天数/平均成交天数」会虚高（5m 一天 48 根
+            # bar → 单个信号能记几十天）。
+            day_set = item.setdefault("fill_day_set", set())
+            if day not in day_set:
+                day_set.add(day)
+                item["fill_days"] = len(day_set)
+                self._stats[pre + "fill_days"] += 1
             if day_vol > 0:
                 (self._sell_daily_rates if is_sell
                  else self._daily_rates).append(filled / float(day_vol))
