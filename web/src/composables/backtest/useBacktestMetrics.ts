@@ -90,18 +90,30 @@ const drawdownCurve = computed(() => {
 })
 
 // 策略净值曲线（归一化到百分比收益率，便于与组合同轴比较）
+// x 轴是组合的 equityDates（category），曲线作用下标贴轴；只有日期序列与组合
+// 逐点完全一致的策略才能安全叠加。后端已剔除「0 成交且无持仓」的策略（其净值
+// 只是组合共享现金的分摊，会画成 ±100% 锯齿），这里再兜底一次：日期对不齐
+// 宁可不画，也不画一条整体平移的错位线。
 const strategyCurves = computed(() => {
+  const dates = equityDates.value
   const sSnaps = detail.value?.strategy_snapshots || []
-  return sSnaps.map((s) => {
-    const curve = s.curve || []
-    // 用首日为基准算累计收益率%
-    const base = Number(curve[0]?.total_value) || 0
-    return {
-      name: s.strategy_name,
-      data: curve.map((p) => base > 0 ? ((Number(p.total_value) - base) / base) * 100 : 0),
-      dates: curve.map((p) => p.snap_date),
-    }
-  })
+  return sSnaps
+    .filter((s) => {
+      const curve = s.curve || []
+      return curve.length > 1
+        && curve.length === dates.length
+        && curve.every((p, i) => p.snap_date === dates[i])
+    })
+    .map((s) => {
+      const curve = s.curve || []
+      // 用首日为基准算累计收益率%
+      const base = Number(curve[0]?.total_value) || 0
+      return {
+        name: s.strategy_name,
+        data: curve.map((p) => base > 0 ? ((Number(p.total_value) - base) / base) * 100 : 0),
+        dates: curve.map((p) => p.snap_date),
+      }
+    })
 })
 
 // 组合净值也归一化为累计收益率%，与策略曲线同轴

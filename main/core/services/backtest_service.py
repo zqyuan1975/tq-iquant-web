@@ -6218,20 +6218,49 @@ def get_record_detail(
 
     # 按策略聚合快照曲线
     curves_by_sid: dict = {}
+    held_sids: set = set()
     for s in strategy_snaps_rows:
         curves_by_sid.setdefault(s.target_id, []).append({
             "snap_date": s.snap_date.isoformat() if s.snap_date else None,
             "total_value": _f(s.total_value),
         })
+        # 有任意一天持仓市值非 0 → 该策略确有持仓（停牌日市值沿用昨收，不会误判）
+        if s.market_value is not None and float(s.market_value) != 0:
+            held_sids.add(s.target_id)
 
-    strategy_evaluations = [
-        {"strategy_id": r.target_id, "strategy_name": strat_name_map.get(r.target_id, f"策略{r.target_id}"),
-         **_serialize_evaluation(r)}
-        for r in strategy_evals_rows
-    ]
-    strategy_snapshots = [
+    # 区间内 0 成交且全程无持仓的策略：其 total_value 只是组合共享现金按
+    # capital_ratio 的固定分摊（引擎 _strategy_snapshots），随组合现金起落形成
+    # ±100% 锯齿，既不是策略权益曲线，也不能派生任何指标（实测波动率 769、
+    # 最大回撤 99.99%）。这类策略曲线不下发、指标统一置空（前端显示「—」）；
+    # 有真实成交的策略口径完全不变。
+    trade_count_by_sid: dict = {}
+    for t in trades:
+        if t.strategy_id is not None:
+            trade_count_by_sid[t.strategy_id] = trade_count_by_sid.get(t.strategy_id, 0) + 1
+    stateless_sids = {
+        sid for sid in (set(curves_by_sid) | {r.target_id for r in strategy_evals_rows})
+        if trade_count_by_sid.get(sid, 0) == 0 and sid not in held_sids
+    }
+
+    strategy_evaluations = []
+    for r in strategy_evals_rows:
+        entry = {
+            "strategy_id": r.target_id,
+            "strategy_name": strat_name_map.get(r.target_id, f"策略{r.target_id}"),
+            **_serialize_evaluation(r),
+        }
+        if r.target_id in stateless_sids:
+            for f in _EVALUATION_FIELDS:
+                entry[f] = None
+            entry["no_equity_curve"] = True
+        strategy_evaluations.append(entry)
+    strategy_snapshots_all = [
         {"strategy_id": sid, "strategy_name": strat_name_map.get(sid, f"策略{sid}"), "curve": curve}
         for sid, curve in curves_by_sid.items()
+    ]
+    # 展示用清单剔除无权益曲线的策略；勾稽自检仍用全量（Σ策略 == 组合）不变。
+    strategy_snapshots = [
+        s for s in strategy_snapshots_all if s["strategy_id"] not in stateless_sids
     ]
 
     # ---- 决策闸门事件（调参可观测性）：聚合统计 + 原始明细 ----
@@ -6426,7 +6455,7 @@ def get_record_detail(
         # P4 回撤段归因与资金/指标勾稽（现算，只读）
         "drawdown_episodes": build_drawdown_episodes(snaps, trades),
         "reconciliation": build_reconciliation(
-            snaps, trades, rec.params_snapshot, evals_dict, strategy_snapshots,
+            snaps, trades, rec.params_snapshot, evals_dict, strategy_snapshots_all,
             decision_payload),
         # 0021 D4：门控释放/召回时间轴（None=未启用），只读
         "gate_release": (

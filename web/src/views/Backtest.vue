@@ -3375,13 +3375,17 @@ const strategyCards = computed(() => {
     // 检测缺失指标组（增强A：帮助用户理解为何显示「—」）
     const hasBenchmark = metrics.some(m => m.label === 'Beta' && m.value !== '—')
     const hasPosition = metrics.some(m => m.label === '最大单票权重' && m.value !== '—')
+    // 区间内 0 成交且无持仓的策略：后端不下发指标/曲线（指标全空 = 前端「—」），
+    // 此时不能套用「缺基准/缺持仓」提示，否则会误导成可重算修复。
+    const noEquity = s.no_equity_curve === true
     return {
       strategy_id: s.strategy_id,
       strategy_name: s.strategy_name,
       metrics,
-      hasMissing: !hasBenchmark || !hasPosition,
-      missingBenchmark: !hasBenchmark,
-      missingPosition: !hasPosition,
+      noEquity,
+      hasMissing: !noEquity && (!hasBenchmark || !hasPosition),
+      missingBenchmark: !noEquity && !hasBenchmark,
+      missingPosition: !noEquity && !hasPosition,
     }
   })
 })
@@ -8014,7 +8018,10 @@ watch(theme, () => {
             </template>
           </div>
           <!-- 缺失指标提示（增强A）-->
-          <div v-if="sc.hasMissing" class="metric-missing-note">
+          <div v-if="sc.noEquity" class="metric-missing-note">
+            <p class="note-line">💡 该策略在回测区间内 0 成交且无持仓，净值仅为组合现金的按比例分摊，不产出策略级曲线与指标。</p>
+          </div>
+          <div v-else-if="sc.hasMissing" class="metric-missing-note">
             <p v-if="sc.missingBenchmark" class="note-line">💡 策略卡缺少基准相对指标（Beta/Alpha/IR/捕获率等），因策略级评估未传基准数据；已修复（v1.9.2+）。</p>
             <p v-if="sc.missingPosition" class="note-line">💡 缺少持仓结构指标（最大单票权重/HHI），因回测未保存每日持仓明细（positions_json）；仅影响老记录。</p>
           </div>

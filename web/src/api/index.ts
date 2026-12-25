@@ -516,6 +516,8 @@ export interface BacktestEvaluationItem {
 export interface BacktestStrategyEvaluationItem extends BacktestEvaluationItem {
   strategy_id: number
   strategy_name: string
+  // 区间内 0 成交且无持仓：指标全部为 null（前端渲染「—」），且不下发净值曲线
+  no_equity_curve?: boolean
 }
 
 // 策略净值曲线（详情内嵌）— 对齐 backtest get_record strategy_snapshots

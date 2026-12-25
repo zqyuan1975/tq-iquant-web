@@ -2409,6 +2409,108 @@ def test_get_record_detail_crisis_alpha_is_null_without_row(db_session):
     assert detail["crisis_alpha"] is None
 
 
+def _seed_strategy_detail_pair(db):
+    """组合 + 两条策略：sid=1 有成交有持仓；sid=2 全程 0 成交 0 持仓。
+
+    策略级 total_value 按引擎口径 = 本策略持股市值 + 组合现金 × 50%：
+    sid=2 的净值因此随组合现金 5万→1万→5万 起落（正是 ±100% 锯齿的数据形态）。
+    """
+    rec, ps = _seed_record(db)
+    days = [date(2024, 1, 2), date(2024, 1, 3), date(2024, 1, 4)]
+    port = [(100000, 100000, 0), (100000, 20000, 80000), (100000, 100000, 0)]
+    live = [(50000, 50000, 0), (90000, 10000, 80000), (50000, 50000, 0)]
+    dead = [(50000, 50000, 0), (10000, 10000, 0), (50000, 50000, 0)]
+    for d, (tv, cash, mv) in zip(days, port):
+        db.add(BacktestDailySnapshot(
+            backtest_record_id=rec.id, target_type="portfolio", target_id=ps.id,
+            snap_date=d, total_value=Decimal(str(tv)), cash=Decimal(str(cash)),
+            market_value=Decimal(str(mv)), benchmark_value=Decimal("2000")))
+    for sid, series in ((1, live), (2, dead)):
+        for d, (tv, cash, mv) in zip(days, series):
+            db.add(BacktestDailySnapshot(
+                backtest_record_id=rec.id, target_type="strategy", target_id=sid,
+                snap_date=d, total_value=Decimal(str(tv)), cash=Decimal(str(cash)),
+                market_value=Decimal(str(mv))))
+    db.add(BacktestTrade(
+        backtest_record_id=rec.id, strategy_id=1, signal_name="open_sig",
+        signal_type="OPEN", stock_code="000001.SZ", trade_type="BUY",
+        price=Decimal("10"), quantity=1000, amount=Decimal("10000"),
+        commission=Decimal("5"), stamp_duty=Decimal("0"),
+        bar_time=datetime(2024, 1, 3, 10, 0)))
+    db.add(BacktestEvaluation(
+        backtest_record_id=rec.id, target_type="strategy", target_id=1,
+        total_return=Decimal("0.12"), annual_return=Decimal("0.30"),
+        volatility=Decimal("0.33"), max_drawdown=Decimal("0.05"),
+        sharpe_ratio=Decimal("0.9"), total_trades=1, win_rate=Decimal("1")))
+    # 0 成交策略落库的指标：均由现金分摊噪声派生（实测同型：波动率 769、回撤 99.99%）
+    db.add(BacktestEvaluation(
+        backtest_record_id=rec.id, target_type="strategy", target_id=2,
+        total_return=Decimal("-0.5214"), annual_return=Decimal("-0.7275"),
+        volatility=Decimal("769.0118"), max_drawdown=Decimal("0.9999"),
+        beta=Decimal("124.66"), total_trades=0))
+    db.commit()
+    return rec, ps
+
+
+def test_detail_drops_metrics_and_curve_for_zero_trade_strategy(db_session):
+    """0 成交且无持仓的策略：曲线缺席、指标全空（前端「—」）；有成交策略逐位不变。"""
+    rec, _ps = _seed_strategy_detail_pair(db_session)
+    detail = svc.get_record_detail(db_session, rec.id)
+
+    curves = {c["strategy_id"]: c for c in detail["strategy_snapshots"]}
+    assert 1 in curves and 2 not in curves
+    assert len(curves[1]["curve"]) == 3
+
+    evals = {e["strategy_id"]: e for e in detail["strategy_evaluations"]}
+    dead = evals[2]
+    assert dead["strategy_name"]  # 卡片保留，只清指标
+    assert dead["no_equity_curve"] is True
+    for f in svc._EVALUATION_FIELDS:
+        assert dead[f] is None, f
+
+    # 有成交策略：沿用落库值，修复前后逐位一致
+    live = evals[1]
+    assert live["total_return"] == 0.12
+    assert live["annual_return"] == 0.30
+    assert live["volatility"] == 0.33
+    assert live["max_drawdown"] == 0.05
+    assert live["sharpe_ratio"] == 0.9
+    assert live["total_trades"] == 1
+    assert "no_equity_curve" not in live
+
+    # 勾稽仍用全量曲线，不能因隐藏展示曲线而误报「策略净值之和 ≠ 组合净值」
+    checks = {c["key"]: c for c in detail["reconciliation"]["checks"]}
+    assert checks["strategy_sum"]["passed"] is not False
+
+
+def test_detail_keeps_cash_only_strategy_with_trades(db_session):
+    """有成交但每日 market_value 均为 0 的策略仍是真实权益，不能被当作零成交剔除。"""
+    rec, _ps = _seed_record(db_session)
+    for d in (date(2024, 1, 2), date(2024, 1, 3)):
+        db_session.add(BacktestDailySnapshot(
+            backtest_record_id=rec.id, target_type="strategy", target_id=3,
+            snap_date=d, total_value=Decimal("50000"), cash=Decimal("50000"),
+            market_value=Decimal("0")))
+    db_session.add(BacktestTrade(
+        backtest_record_id=rec.id, strategy_id=3, signal_name="open_sig",
+        signal_type="OPEN", stock_code="000001.SZ", trade_type="BUY",
+        price=Decimal("10"), quantity=1000, amount=Decimal("10000"),
+        commission=Decimal("5"), stamp_duty=Decimal("0"),
+        bar_time=datetime(2024, 1, 2, 10, 0)))
+    db_session.add(BacktestEvaluation(
+        backtest_record_id=rec.id, target_type="strategy", target_id=3,
+        total_return=Decimal("0.01"), volatility=Decimal("0.2"), total_trades=1))
+    db_session.commit()
+
+    detail = svc.get_record_detail(db_session, rec.id)
+    curves = {c["strategy_id"]: c for c in detail["strategy_snapshots"]}
+    assert 3 in curves and len(curves[3]["curve"]) == 2
+    evals = {e["strategy_id"]: e for e in detail["strategy_evaluations"]}
+    assert evals[3]["total_return"] == 0.01
+    assert evals[3]["volatility"] == 0.2
+    assert "no_equity_curve" not in evals[3]
+
+
 def test_detail_oos_refreshed_from_later_walk_forward(db_session):
     """回测完成时未跑 WF（validation.oos 冻结为 None）→ 之后补跑 WF，
     详情页必须显示该 WF 结果，而不是永久"未执行"。"""
