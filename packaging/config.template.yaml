@@ -363,6 +363,8 @@ tq_trade:
   external_signal_poll_interval_seconds: 5
   # 同代码 + 同日 + 同方向是否只认第一条预警
   external_signal_daily_dedup: true
+  # 外部信号台账按策略分槽（第三步开关；保持 false = 会话级槽，既有语义）
+  external_slot_per_strategy: false
 
 # 接缝续跑式增量回测
 incremental_backtest:

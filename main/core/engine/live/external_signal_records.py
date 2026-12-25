@@ -53,33 +53,43 @@ def touch_slot(
     signal_time: datetime,
     price,
     count_trigger: bool = True,
+    strategy_id: Optional[int] = None,
+    slot_strategy_id: Optional[int] = None,
 ) -> Optional[Dict]:
     """获取/创建信号槽并累加本次触发；返回槽状态快照（失败返回 None）。
 
     执行前每次触发：trigger_count+1、last_time=本次、latest_price=本次；
     first_time 保持首次不变。已注入的槽：superseded_count+1，其余不变。
     ``count_trigger=False``（同一行被重复读取）只取快照，不改变任何计数。
+
+    分槽第 1+2 步（2026-12-25）：
+    - ``slot_strategy_id``：新槽行落库的归属策略（同组多策略共槽时为 None）。
+      只写不读——判重仍按旧键（会话+代码+交易日+方向+公式/周期）。
+    - ``strategy_id``：**读键**（第三步按策略分槽用）。默认 None = 只用旧键，
+      查询与改动前逐字一致；第三步开关打开后才追加 ``strategy_id`` 过滤。
     """
     db = db_factory()
     try:
-        slot = (
-            db.query(LiveExternalSignalSlot)
-            .filter(
-                LiveExternalSignalSlot.live_session_id == session_id,
-                LiveExternalSignalSlot.code == symbol,
-                LiveExternalSignalSlot.trade_date == trade_date,
-                LiveExternalSignalSlot.direction == direction,
-                LiveExternalSignalSlot.formula_name == formula_name,
-                LiveExternalSignalSlot.period == period,
-            )
-            .first()
+        q = db.query(LiveExternalSignalSlot).filter(
+            LiveExternalSignalSlot.live_session_id == session_id,
+            LiveExternalSignalSlot.code == symbol,
+            LiveExternalSignalSlot.trade_date == trade_date,
+            LiveExternalSignalSlot.direction == direction,
+            LiveExternalSignalSlot.formula_name == formula_name,
+            LiveExternalSignalSlot.period == period,
         )
+        if strategy_id is not None:
+            # 第三步启用后才走到这里（开关默认关闭 → strategy_id 恒为 None）
+            q = q.filter(LiveExternalSignalSlot.strategy_id == int(strategy_id))
+        slot = q.first()
         dec_price = _as_decimal(price)
         if slot is None:
             slot = LiveExternalSignalSlot(
                 live_session_id=session_id, code=symbol,
                 trade_date=trade_date, direction=direction,
                 formula_name=formula_name, period=period,
+                strategy_id=(None if slot_strategy_id is None
+                             else int(slot_strategy_id)),
                 first_time=signal_time, last_time=signal_time,
                 trigger_count=1, latest_price=dec_price,
                 status="pending", superseded_count=0, drift_alerted=False,
@@ -254,11 +264,14 @@ def record_dropped(
 
 def trigger_status(
     db_factory, session_id: int, sig: dict, period: Optional[str],
-    direction: str,
+    direction: str, strategy_id: Optional[int] = None,
 ) -> Optional[str]:
     """同一行（同槽+同信号分钟）已入库的处置状态；未入库/失败返回 None。
 
     用于区分「重复读取同一行」（不重复处理、不重复计数）与「同槽新一次触发」。
+
+    ``strategy_id`` 是分槽第三步的读键（默认 None = 只用旧键，查询口径与改动前
+    逐字一致；含 strategy_id 为 NULL 的存量行也能正常命中）。
     """
     code = str(sig.get("code") or "")
     formula = str(sig.get("formula_name") or "")
@@ -267,18 +280,18 @@ def trigger_status(
         return None
     db = db_factory()
     try:
-        row = (
-            db.query(LiveExternalSignal.status)
-            .filter(
-                LiveExternalSignal.live_session_id == session_id,
-                LiveExternalSignal.code == code,
-                LiveExternalSignal.formula_name == formula,
-                LiveExternalSignal.period == period,
-                LiveExternalSignal.signal_time == signal_time,
-                LiveExternalSignal.direction == direction,
-            )
-            .first()
+        q = db.query(LiveExternalSignal.status).filter(
+            LiveExternalSignal.live_session_id == session_id,
+            LiveExternalSignal.code == code,
+            LiveExternalSignal.formula_name == formula,
+            LiveExternalSignal.period == period,
+            LiveExternalSignal.signal_time == signal_time,
+            LiveExternalSignal.direction == direction,
         )
+        if strategy_id is not None:
+            # 第三步启用后才走到这里（开关默认关闭 → strategy_id 恒为 None）
+            q = q.filter(LiveExternalSignal.strategy_id == int(strategy_id))
+        row = q.first()
         return row[0] if row else None
     except SQLAlchemyError:
         logger.warning("外部信号重复行查询失败（按新行处理）", exc_info=True)
@@ -299,8 +312,15 @@ def record_trigger(
     reason: Optional[str] = None,
     order_ids: Optional[Sequence[int]] = None,
     slot_id: Optional[int] = None,
+    strategy_id: Optional[int] = None,
+    row_strategy_id: Optional[int] = None,
 ) -> None:
-    """写入/更新一次触发的原始行与处置结果（同槽同分钟重复读取覆盖）。"""
+    """写入/更新一次触发的原始行与处置结果（同槽同分钟重复读取覆盖）。
+
+    分槽第 1+2 步（2026-12-25）：``row_strategy_id`` 只是**新增行**的归属策略
+    （存量行与多策略共槽保持 NULL）；``strategy_id`` 是第三步的读键，默认 None
+    → 查询只用旧键，口径与改动前逐字一致。
+    """
     code = str(sig.get("code") or "")
     formula = str(sig.get("formula_name") or "")
     signal_time = sig.get("time")
@@ -309,18 +329,18 @@ def record_trigger(
     ids = ",".join(str(i) for i in (order_ids or []) if i) or None
     db = db_factory()
     try:
-        row = (
-            db.query(LiveExternalSignal)
-            .filter(
-                LiveExternalSignal.live_session_id == session_id,
-                LiveExternalSignal.code == code,
-                LiveExternalSignal.formula_name == formula,
-                LiveExternalSignal.period == period,
-                LiveExternalSignal.signal_time == signal_time,
-                LiveExternalSignal.direction == direction,
-            )
-            .first()
+        q = db.query(LiveExternalSignal).filter(
+            LiveExternalSignal.live_session_id == session_id,
+            LiveExternalSignal.code == code,
+            LiveExternalSignal.formula_name == formula,
+            LiveExternalSignal.period == period,
+            LiveExternalSignal.signal_time == signal_time,
+            LiveExternalSignal.direction == direction,
         )
+        if strategy_id is not None:
+            # 第三步启用后才走到这里（开关默认关闭 → strategy_id 恒为 None）
+            q = q.filter(LiveExternalSignal.strategy_id == int(strategy_id))
+        row = q.first()
         raw = str(sig.get("raw") or "")[:1000] or None
         price = _as_decimal(sig.get("price"))
         name = str(sig.get("name") or "")[:50] or None
@@ -331,6 +351,8 @@ def record_trigger(
                 formula_name=formula, period=period, signal_time=signal_time,
                 price=price, direction=direction, status=status,
                 reason=(reason or None), order_ids=ids,
+                strategy_id=(None if row_strategy_id is None
+                             else int(row_strategy_id)),
             )
             db.add(row)
         else:

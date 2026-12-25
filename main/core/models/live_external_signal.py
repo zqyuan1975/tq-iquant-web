@@ -17,7 +17,7 @@
 """
 from sqlalchemy import (
     Boolean, Column, Date, DateTime, ForeignKey, Index, Integer, Numeric,
-    String, UniqueConstraint,
+    String, UniqueConstraint, text,
 )
 from sqlalchemy.sql import func
 
@@ -61,6 +61,10 @@ class LiveExternalSignalSlot(Base):
     trade_date = Column(Date, nullable=False)
     # buy / sell
     direction = Column(String(10), nullable=False)
+    # 槽归属策略（可空，与 portfolio_strategies.id 同类型）。第二步起写入侧带
+    # 值（多策略共槽写 NULL），但**去重/槽锁仍按旧键**（见 __table_args__ 里
+    # 新旧两个唯一索引并存的说明）；旧库存量为 NULL。
+    strategy_id = Column(Integer, nullable=True)
     formula_name = Column(String(100), nullable=False)
     period = Column(String(10), nullable=False)
     # 首次/末次触发时间与累计触发次数（本次触发前尚未执行时以最新一条为准）
@@ -89,6 +93,12 @@ class LiveExternalSignalSlot(Base):
         UniqueConstraint("live_session_id", "code", "trade_date", "direction",
                          "formula_name", "period",
                          name="uq_less_slot"),
+        # 分槽第 1 步（2026-12-25，只加结构不切换）：旧键 + COALESCE(strategy_id,'')
+        # 的新唯一索引。它是旧键的**超集**（只能更宽松），配合旧约束保留不动 →
+        # 判重/冲突行为与改动前逐字一致；第三步切读后才会真正按策略分槽。
+        Index("uq_less_slot_strategy", "live_session_id", "code", "trade_date",
+              "direction", "formula_name", "period",
+              text("COALESCE(strategy_id, '')"), unique=True),
         Index("ix_less_session_date", "live_session_id", "trade_date"),
         Index("ix_less_session_status", "live_session_id", "status"),
     )
@@ -110,6 +120,8 @@ class LiveExternalSignal(Base):
     raw_line = Column(String(1000), nullable=True)
     code = Column(String(20), nullable=False)
     name = Column(String(50), nullable=True)
+    # 触发行的归属策略（可空；口径同信号槽，旧库存量为 NULL）
+    strategy_id = Column(Integer, nullable=True)
     formula_name = Column(String(100), nullable=False)
     period = Column(String(10), nullable=True)
     signal_time = Column(DateTime, nullable=False)
@@ -126,6 +138,10 @@ class LiveExternalSignal(Base):
         UniqueConstraint("live_session_id", "code", "formula_name", "period",
                          "signal_time", "direction",
                          name="uq_les_trigger_row"),
+        # 同上：旧键 + COALESCE(strategy_id,'') 的新唯一索引（超集，旧约束保留）
+        Index("uq_les_trigger_row_strategy", "live_session_id", "code",
+              "formula_name", "period", "signal_time", "direction",
+              text("COALESCE(strategy_id, '')"), unique=True),
         Index("ix_les_session_time", "live_session_id", "signal_time"),
         Index("ix_les_session_status", "live_session_id", "status"),
     )

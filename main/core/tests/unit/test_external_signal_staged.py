@@ -21,7 +21,7 @@ from core.engine.bar_poller import BarPoller
 from core.engine.http_bridge_dispatcher import HttpBridgeDispatcher
 from core.engine.live.external_signal_source import preview_signal_text
 from core.engine.live.external_signal_records import (
-    mark_slot_injected, touch_slot,
+    mark_slot_injected, record_trigger, touch_slot, trigger_status,
 )
 from core.engine.live_engine import LiveEngine
 from core.engine.portfolio import Portfolio
@@ -454,3 +454,108 @@ def test_board_service_exposes_rows_and_reasons(tmp_path, monkeypatch):
         assert "动态 K 线" in data["risk_notice"]
     finally:
         db.close()
+
+
+# --------------------------------------------------------------------------
+# 分槽第 1+2 步（2026-12-25）：台账写 strategy_id，但去重/槽锁仍走旧键
+# --------------------------------------------------------------------------
+
+def test_new_rows_carry_strategy_id_dedup_still_old_key(tmp_path):
+    """新增槽/行带 strategy_id；判重仍按旧键，行为与改前一致。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio(pool={"600000.SH"})
+    eng, path = _engine(tmp_path, factory, port)
+    # 开关默认关闭：读键不含 strategy_id（判重/槽锁保持旧键）
+    assert eng._ext_slot_per_strategy is False
+    assert eng._ext_slot_read_strategy_id(1) is None
+
+    _append(path, _row("600000", "浦发银行", "2026-11-20 09:50", "9.30"))
+    eng._tick_external_signals()
+    assert len(_orders(factory)) == 1
+    db = factory()
+    try:
+        slot = db.query(LiveExternalSignalSlot).one()
+        assert slot.strategy_id == 1, "新增槽行必须带归属策略"
+        row = db.query(LiveExternalSignal).one()
+        assert row.strategy_id == 1, "新增触发行必须带归属策略"
+    finally:
+        db.close()
+
+    # 同槽后到一条：旧键（会话+代码+交易日+方向+公式/周期）判重照旧
+    _append(path, _row("600000", "浦发银行", "2026-11-20 09:51", "9.30"))
+    eng._tick_external_signals()
+    assert len(_orders(factory)) == 1
+    db = factory()
+    try:
+        assert db.query(LiveExternalSignalSlot).one().superseded_count == 1
+        rows = db.query(LiveExternalSignal).order_by(LiveExternalSignal.id).all()
+        assert [r.status for r in rows] == ["injected", "superseded"]
+        assert all(r.strategy_id == 1 for r in rows)
+    finally:
+        db.close()
+
+
+def test_legacy_null_strategy_rows_still_dedup_on_old_key(tmp_path):
+    """升级前存量行 strategy_id 为 NULL：旧键判重必须照旧命中。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio(pool={"600000.SH"})
+    eng, path = _engine(tmp_path, factory, port)
+    sig_time = datetime(2026, 11, 20, 9, 50)
+    slot = touch_slot(
+        factory, 1, symbol="600000.SH", trade_date=sig_time.date(),
+        direction="buy", formula_name="分时突击", period="1m",
+        signal_time=sig_time, price=Decimal("9.30"))
+    mark_slot_injected(factory, slot["id"], Decimal("9.30"), sig_time)
+    # 存量原始行：strategy_id 为 NULL（模拟升级前落库的数据）。代码按文件原文
+    # 落库（未归一），与引擎写入口径一致。
+    db = factory()
+    try:
+        db.add(LiveExternalSignal(
+            live_session_id=1, slot_id=slot["id"], source="file",
+            raw_line="存量行", code="600000", name="浦发银行",
+            formula_name="分时突击", period="1m", signal_time=sig_time,
+            price=Decimal("9.30"), direction="buy", status="injected",
+            reason="存量行", order_ids=None, strategy_id=None))
+        db.commit()
+        assert db.query(LiveExternalSignalSlot).one().strategy_id is None
+    finally:
+        db.close()
+
+    _append(path, _row("600000", "浦发银行", "2026-11-20 09:50", "9.30"))
+    eng._tick_external_signals()
+    # 同一物理行（旧键命中存量行）→ 判重：不再注入、不新增行、不重复计数
+    assert _orders(factory) == []
+    db = factory()
+    try:
+        rows = db.query(LiveExternalSignal).all()
+        assert len(rows) == 1
+        assert rows[0].status == "injected"
+        assert rows[0].strategy_id is None
+        slot_row = db.query(LiveExternalSignalSlot).one()
+        assert slot_row.trigger_count == 1
+        assert slot_row.superseded_count == 0
+    finally:
+        db.close()
+
+
+def test_slot_read_key_only_narrows_when_switch_on(tmp_path):
+    """开关关闭时任何查询结果不变；打开（第三步）才按 strategy_id 收窄。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio(pool={"600000.SH"})
+    eng, _path = _engine(tmp_path, factory, port)
+    assert eng._ext_slot_read_strategy_id(7) is None
+    sig = {"code": "600000.SH", "formula_name": "分时突击",
+           "time": datetime(2026, 11, 20, 9, 50)}
+    record_trigger(
+        factory, 1, sig, source="file", direction="buy", period="1m",
+        status="injected", row_strategy_id=1)
+    # 默认读口径（旧键）：带 strategy_id 的行、NULL 行都能命中
+    assert trigger_status(factory, 1, sig, "1m", "buy") == "injected"
+    assert trigger_status(factory, 1, sig, "1m", "buy",
+                          strategy_id=1) == "injected"
+    # 只有显式传了别的策略（第三步开关打开后才会发生）才查不到
+    assert trigger_status(factory, 1, sig, "1m", "buy",
+                          strategy_id=99) is None
+    eng._ext_slot_per_strategy = True
+    assert eng._ext_slot_read_strategy_id(7) == 7
+

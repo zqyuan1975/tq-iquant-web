@@ -676,6 +676,11 @@ def _defaults() -> dict:
             "approval_exempt_sells": True,
             # 同代码 + 同日 + 同方向是否只认第一条外部信号预警（默认 true）
             "external_signal_daily_dedup": True,
+            # 外部信号台账「按策略分槽」（默认 false = 会话级槽，既有语义）。
+            # 台账已能落 strategy_id（列与唯一索引已就位），但去重/槽锁仍按
+            # 「会话+代码+交易日+方向+公式/周期」判定；本键只在第三步启用后才
+            # 让读键追加 strategy_id。**保持 false 期间行为与改动前逐字一致**。
+            "external_slot_per_strategy": False,
             # 涨跌停「兜底幅度」表（2026-12-01）：主路径用行情直给的当日涨停价/
             # 跌停价（TQ more_info 的 ZTPrice/DTPrice），**不做百分比推导**；只有
             # 行情缺字段/未滚动到今日时才按本表兜底，并在事件里标注「使用了兜底

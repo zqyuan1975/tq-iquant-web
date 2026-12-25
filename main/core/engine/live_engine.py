@@ -968,6 +968,11 @@ class LiveEngine:
         # True=不允许，后续同槽只留档 superseded）。False 时同槽新一分钟触发
         # 会再次注入（可能重复加仓/重复卖出），仅特殊场景由配置显式打开。
         external_signal_daily_dedup: bool = True,
+        # 外部信号台账「按策略分槽」开关（tq_trade.external_slot_per_strategy）。
+        # 默认 False = 旧口径：去重/槽锁仍按「会话+代码+交易日+方向+公式/周期」
+        # 这一**会话级槽**判定，台账只写 strategy_id 不读。True 为第三步启用后的
+        # 口径（本轮只留读取分支骨架，见 _ext_slot_read_strategy_id）。
+        external_slot_per_strategy: bool = False,
         # 14:50 提前收盘价（B，可选增强，仅 1d）：默认关 → 1d/1w/1mon 都在 15:05
         # 收盘落定后用完整 bar 算信号、次日开盘执行。开启后仅 1d 提前：用快照合成
         # 14:50 1m bar 收盘价定信号，委托价取 14:52 起始 1m bar 开盘价（14:51 兜底），
@@ -1383,6 +1388,10 @@ class LiveEngine:
         # 方向级去重开关：True（默认）= 同代码同日同方向只认第一条；False 时
         # 每次预警都注入。仅外部信号链路使用，默认关闭增强不影响既有行为。
         self._ext_daily_dedup = bool(external_signal_daily_dedup)
+        # 分槽开关（第三步才启用）：默认 False → 台账只写 strategy_id、不参与
+        # 任何判重/槽锁；True 时才让读键（trigger_status/touch_slot 查询）追加
+        # strategy_id（见 _ext_slot_read_strategy_id）。
+        self._ext_slot_per_strategy = bool(external_slot_per_strategy)
         self._signal_task: Optional[asyncio.Task] = None
         self._signal_executor: Optional[ThreadPoolExecutor] = None
         # TQ 盘中 1m 主备探测（只留痕，不切换数据源）：仅快照合成通道启动。
@@ -5336,6 +5345,30 @@ class LiveEngine:
             and ctx.formula_name and ctx.formula_name == formula_name
         ]
 
+    @staticmethod
+    def _ext_common_strategy_id(contexts) -> Optional[int]:
+        """一组策略的归属 strategy_id：唯一 → 该 id；多个/空 → None。
+
+        台账只写不读（分槽第 1+2 步）：同槽多策略共用一行时无法归属单一策略，
+        写 NULL 比随便挑一个更诚实；第三步按策略拆槽后这里恒为具体 id。
+        """
+        sids = {int(ctx.strategy_id) for ctx in contexts}
+        return sids.pop() if len(sids) == 1 else None
+
+    def _ext_slot_read_strategy_id(
+            self, strategy_id: Optional[int]) -> Optional[int]:
+        """台账读键的 strategy_id（分槽第三步骨架，**当前不生效**）。
+
+        开关 ``tq_trade.external_slot_per_strategy`` 默认 False → 恒返回 None：
+        ``trigger_status`` / ``touch_slot`` / ``record_trigger`` 的查询**只用
+        旧键**（会话+代码+交易日+方向+公式/周期），连存量 strategy_id 为 NULL
+        的行也能正常命中判重，行为与改动前逐字一致。True（第三步启用后）才
+        追加 strategy_id 过滤，实现按策略分槽。本轮不切换默认值。
+        """
+        if not self._ext_slot_per_strategy:
+            return None
+        return strategy_id
+
     def _note_unbound_formula(self, formula_name: str, symbol: str) -> bool:
         """未绑定公式告警（每公式每交易日一次 + risk 事件）；返回是否新发。"""
         key = (formula_name, now_shanghai().date())
@@ -5439,13 +5472,16 @@ class LiveEngine:
 
         def _row(status: str, direction: str = "unknown",
                  period: Optional[str] = None, reason: str = "",
-                 order_ids=None, slot_id=None):
+                 order_ids=None, slot_id=None, strategy_id=None):
+            """写一行台账。``strategy_id`` 只落库（归属），读键仍由开关决定。"""
             try:
                 record_trigger(
                     self._db_session_factory, self.session_id, sig,
                     source=source, direction=direction, period=period,
                     status=status, reason=reason, order_ids=order_ids,
-                    slot_id=slot_id)
+                    slot_id=slot_id,
+                    strategy_id=self._ext_slot_read_strategy_id(strategy_id),
+                    row_strategy_id=strategy_id)
             except Exception:  # noqa: BLE001 — 台账失败绝不影响信号处理
                 logger.warning(
                     "external signal record write failed (ignored) session=%s",
@@ -5533,7 +5569,9 @@ class LiveEngine:
                 symbol, sig.get("time"), formula_name, self.session_id)
             return _row(
                 STATUS_OUT_OF_SCOPE,
-                reason="代码不在本会话任何目标策略股票池内，且无持仓")
+                reason="代码不在本会话任何目标策略股票池内，且无持仓",
+                strategy_id=self._ext_common_strategy_id(
+                    ctx for _p, ctx in targets))
         # 逐目标策略按方向拆分公式信号配置（未知动作忽略 + 节流告警）。
         # 分阶段去重（2026-11-30）：槽 = 会话+代码+交易日+方向+周期/公式；
         # 未注入前同槽以最新一条为准，已注入后同槽只留档（superseded）。
@@ -5595,13 +5633,17 @@ class LiveEngine:
             logger.info(
                 "external signal not injected (no executable direction): %s %s "
                 "(session %s)", symbol, sig.get("time"), self.session_id)
+            targets_strategy_id = self._ext_common_strategy_id(
+                ctx for _p, ctx in targets)
             if has_sell_possible and not any_holding and not has_buy_possible:
                 return _row(
                     STATUS_NO_POSITION,
-                    reason="卖出类信号但本会话无该股持仓（不得卖空）")
+                    reason="卖出类信号但本会话无该股持仓（不得卖空）",
+                    strategy_id=targets_strategy_id)
             return _row(
                 STATUS_GATE_BLOCKED,
-                reason="；".join(dict.fromkeys(notes)) or "闸门拦截，未注入")
+                reason="；".join(dict.fromkeys(notes)) or "闸门拦截，未注入",
+                strategy_id=targets_strategy_id)
         # 按 (周期, 方向) 分组 = 信号槽；同组多策略共用一个槽、一次注入。
         groups: dict = {}
         for port, ctx, direction, cfgs in entries:
@@ -5609,16 +5651,23 @@ class LiveEngine:
                 (port, ctx, cfgs))
         results: list = []
         for (period, direction), items in groups.items():
+            # 台账归属策略（只写不读）：组内策略唯一 → 该 id，多策略共槽 → NULL。
+            # 注意：它只作为新行的 strategy_id 落库；**判重/槽锁仍按旧键**。
+            group_strategy_id = self._ext_common_strategy_id(
+                ctx for _p, ctx, _c in items)
             # 同一行被重复读取（文件未变/源重复投递）：不重复处理、不重复计数。
             dup_status = trigger_status(
                 self._db_session_factory, self.session_id, sig, period,
-                direction)
+                direction,
+                strategy_id=self._ext_slot_read_strategy_id(group_strategy_id))
             slot = touch_slot(
                 self._db_session_factory, self.session_id,
                 symbol=symbol, trade_date=trade_date, direction=direction,
                 formula_name=formula_name, period=period,
                 signal_time=bar_time, price=price,
                 count_trigger=dup_status is None,
+                strategy_id=self._ext_slot_read_strategy_id(group_strategy_id),
+                slot_strategy_id=group_strategy_id,
             )
             slot_id = (slot or {}).get("id")
             if dup_status in (STATUS_INJECTED, STATUS_SUPERSEDED):
@@ -5629,7 +5678,8 @@ class LiveEngine:
                     "formula=%s (session %s)", symbol, bar_time, direction,
                     formula_name, self.session_id)
                 results.append(_row(dup_status, direction, period, reason,
-                                    slot_id=slot_id))
+                                    slot_id=slot_id,
+                                    strategy_id=group_strategy_id))
                 continue
             already_injected = bool(
                 slot and slot.get("status") == SLOT_INJECTED
@@ -5660,7 +5710,7 @@ class LiveEngine:
                     "slot=%s (session %s)", symbol, bar_time, direction,
                     formula_name, slot_id, self.session_id)
                 res = _row(STATUS_SUPERSEDED, direction, period, reason,
-                           slot_id=slot_id)
+                           slot_id=slot_id, strategy_id=group_strategy_id)
                 results.append(res)
                 continue
             # P0-1：上一轮「注入后零委托」的重试次数已达上限 → 当日不再重复驱动
@@ -5678,7 +5728,8 @@ class LiveEngine:
                     "(session %s)", symbol, bar_time, direction, slot_id,
                     self.session_id)
                 results.append(_row(STATUS_GATE_BLOCKED, direction, period,
-                                    reason, slot_id=slot_id))
+                                    reason, slot_id=slot_id,
+                                    strategy_id=group_strategy_id))
                 continue
             # 规范 2026-11-23：1w/1mon 的外部预警信号不得进入下单链。
             if period in ps.DYNAMIC_PERIODS:
@@ -5723,7 +5774,8 @@ class LiveEngine:
                         self._db_session_factory, slot_id, "alert_only",
                         "1w/1mon 外部信号只进预警，不下单")
                     res = _row(STATUS_ALERT_ONLY, direction, period,
-                               "1w/1mon 外部信号只进预警，不下单", slot_id=slot_id)
+                               "1w/1mon 外部信号只进预警，不下单", slot_id=slot_id,
+                               strategy_id=group_strategy_id)
                 else:
                     mark_slot_status(
                         self._db_session_factory, slot_id, "pending",
@@ -5731,7 +5783,7 @@ class LiveEngine:
                     res = _row(
                         STATUS_PERIOD_IGNORED, direction, period,
                         "1w/1mon period_close 模式：非周期末信号忽略（不交易）",
-                        slot_id=slot_id)
+                        slot_id=slot_id, strategy_id=group_strategy_id)
                 results.append(res)
                 continue
             # 周期映射：bar.period 直接取目标子策略周期（30m 组合收到 1m/level2
@@ -5751,7 +5803,7 @@ class LiveEngine:
                     self._db_session_factory, slot_id, "pending", block_reason)
                 results.append(_row(
                     STATUS_GATE_BLOCKED, direction, period, block_reason,
-                    slot_id=slot_id))
+                    slot_id=slot_id, strategy_id=group_strategy_id))
                 continue
             # 买入类原闸门（一行不改）：槽位口径同 _submit_one_order。
             allowed_items = []
@@ -5784,7 +5836,7 @@ class LiveEngine:
                     self._db_session_factory, slot_id, "pending", block_reason)
                 results.append(_row(
                     STATUS_GATE_BLOCKED, direction, period, block_reason,
-                    slot_id=slot_id))
+                    slot_id=slot_id, strategy_id=group_strategy_id))
                 continue
             reduce_ratio = (
                 allowed_items[0][1].reduce_position_ratio
@@ -5852,7 +5904,7 @@ class LiveEngine:
                     block_reason, self.session_id)
                 results.append(_row(
                     STATUS_GATE_BLOCKED, direction, period, reason,
-                    slot_id=slot_id))
+                    slot_id=slot_id, strategy_id=group_strategy_id))
                 continue
             reason = ("已注入交易链路（方向 %s，实际产生 %d 笔委托；后续仍受"
                       "资金/审批/在途/T+1 等闸门约束）"
@@ -5870,7 +5922,8 @@ class LiveEngine:
                 len(allowed_items), len(order_ids), self.session_id)
             results.append(_row(
                 STATUS_INJECTED, direction, period, reason,
-                order_ids=order_ids, slot_id=slot_id))
+                order_ids=order_ids, slot_id=slot_id,
+                strategy_id=group_strategy_id))
         if not results:
             return None
         if len(results) == 1:
