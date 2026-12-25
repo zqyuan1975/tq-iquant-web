@@ -446,11 +446,58 @@ const minuteLivePeriods = computed(() => {
   }
   return Array.from(hit).sort()
 })
-const minuteNoticeDismissed = ref(false)
+// ---- 顶部提示区（2026-12-25）：提示/说明类内容压成「单行摘要条 + 可折叠面板」，
+// 让核心观察区（实盘工作台 / 实时事件日志）回到首屏。折叠与关闭状态统一落 localStorage，
+// 刷新后保持；面板展开时按原顺序展示全部提示卡（卡内文案与按钮行为不变）。
+const NOTICE_PANEL_KEY = 'live.notice.panelOpen'
+const NOTICE_MINUTE_DISMISSED_KEY = 'live.notice.minuteLiveDismissed'
+const NOTICE_RISK_EXPANDED_KEY = 'live.notice.riskSuggestionExpanded'
+function readUiFlag(key: string, fallback = false): boolean {
+  try {
+    const v = localStorage.getItem(key)
+    return v === null ? fallback : v === '1'
+  } catch { return fallback }
+}
+function writeUiFlag(key: string, value: boolean): void {
+  // 无痕模式/配额异常下 localStorage 可能抛错：此时降级为仅内存生效，不影响操作
+  try { localStorage.setItem(key, value ? '1' : '0') } catch { /* noop */ }
+}
+const noticePanelOpen = ref(readUiFlag(NOTICE_PANEL_KEY))
+function toggleNoticePanel(): void {
+  noticePanelOpen.value = !noticePanelOpen.value
+  writeUiFlag(NOTICE_PANEL_KEY, noticePanelOpen.value)
+}
+const minuteNoticeDismissed = ref(readUiFlag(NOTICE_MINUTE_DISMISSED_KEY))
+function dismissMinuteNotice(): void {
+  minuteNoticeDismissed.value = true
+  writeUiFlag(NOTICE_MINUTE_DISMISSED_KEY, true)
+}
+// 会话列表密度（2026-12-25）：资金基准 / 随系统启动 / 存量仓代卖 三列属次要信息，
+// 默认按视口宽度决定显隐（宽屏展开、1366 收起），手动切换后落 localStorage 保持。
+const SESSION_DETAIL_KEY = 'live.sessions.showDetail'
+const showSessionDetail = ref(readUiFlag(
+  SESSION_DETAIL_KEY,
+  typeof window !== 'undefined' && window.innerWidth >= 1500,
+))
+function toggleSessionDetail(): void {
+  showSessionDetail.value = !showSessionDetail.value
+  writeUiFlag(SESSION_DETAIL_KEY, showSessionDetail.value)
+}
+// 行内次级操作（存取款/分红、通道守护、停止审计、编辑、删除…）收进「更多」菜单；
+// 菜单用 v-show 收放，按钮节点与 @click 逻辑保持不变，同一时刻只开一行。
+const sessionMenuId = ref<number | null>(null)
+function toggleSessionMenu(id: number): void {
+  sessionMenuId.value = sessionMenuId.value === id ? null : id
+}
 // 逐 1m 错周期风控：分钟策略 + 字段未设置 → 仅界面建议「可考虑开启」。
 // 未设置＝关闭；不写库、不影响 effective，只有点按钮才固化为显式值。
 // 该建议卡默认折叠（长说明常驻太占地）：折叠态保留会话行与固化按钮，只收起说明文字。
-const riskSuggestionExpanded = ref(false)
+// 展开状态落 localStorage（live.notice.riskSuggestionExpanded），刷新后保持。
+const riskSuggestionExpanded = ref(readUiFlag(NOTICE_RISK_EXPANDED_KEY))
+function toggleRiskSuggestion(): void {
+  riskSuggestionExpanded.value = !riskSuggestionExpanded.value
+  writeUiFlag(NOTICE_RISK_EXPANDED_KEY, riskSuggestionExpanded.value)
+}
 const riskSavingId = ref<number | null>(null)
 const riskAutoSessions = computed(() =>
   sessions.value.filter((s) =>
@@ -858,6 +905,48 @@ const minutePoolText = computed(() => {
   return Number.isFinite(n) && n > 0
     ? `（${n} 只，仅在股票池变更时才需更新）`
     : '（仅在股票池变更时才需更新）'
+})
+// 顶部提示条摘要：只回答「有哪几类提示」，正文全部收进下方可折叠面板。
+type NoticeChip = { key: string; label: string; tone: string }
+const minuteSourceChip = computed<NoticeChip>(() => {
+  if (minuteSourceAlert.value) {
+    return { key: 'minute-source', label: '末级分钟源停滞 · 自有库偏弱', tone: 'red' }
+  }
+  if (minuteSourceWarn.value) {
+    return { key: 'minute-source', label: '末级分钟源停滞（自有库/快照正常）', tone: 'orange' }
+  }
+  if (minuteSource.value === null) {
+    return { key: 'minute-source', label: '分钟观测待会话启动', tone: 'gray' }
+  }
+  if (minuteSourceIdle.value) {
+    return { key: 'minute-source', label: '原生分钟源未参与取数', tone: 'gray' }
+  }
+  if (minuteSource.value?.enabled === false) {
+    return { key: 'minute-source', label: '末级本地源未启用', tone: 'gray' }
+  }
+  return { key: 'minute-source', label: '分钟数据源正常', tone: 'gray' }
+})
+const noticeChips = computed<NoticeChip[]>(() => {
+  const chips: NoticeChip[] = []
+  if (minuteLivePeriods.value.length && !minuteNoticeDismissed.value) {
+    chips.push({ key: 'minute-live', label: '分钟级回测≠实盘（三类差异）', tone: 'orange' })
+  }
+  if (riskAutoSessions.value.length) {
+    chips.push({
+      key: 'risk-auto',
+      label: `逐 1m 风控建议 ${riskAutoSessions.value.length} 个会话`,
+      tone: 'orange',
+    })
+  }
+  if (riskOffMinuteSessions.value.length) {
+    chips.push({
+      key: 'risk-off',
+      label: `逐 1m 风控已显式关闭 ${riskOffMinuteSessions.value.length} 个会话`,
+      tone: 'gray',
+    })
+  }
+  chips.push(minuteSourceChip.value)
+  return chips
 })
 let bridgeTimer: ReturnType<typeof setInterval> | null = null
 // 会话列表状态同步定时器（轻量轮询）：开机自启在后端启动约 5~15s 后才把会话置
@@ -3080,6 +3169,31 @@ onUnmounted(() => {
     <button @click="openCreate" class="btn btn-primary">+ 新建实盘</button>
   </PageHeader>
 
+  <!-- A1 新建会话软告警（如目标引擎已被其它会话占用）：不阻断，但必须可见（不进折叠面板） -->
+  <div v-if="createWarnings.length" class="card create-warning-banner" data-test="create-warnings">
+    <div v-for="w in createWarnings" :key="w">{{ w }}</div>
+    <button class="btn btn-sm" @click="createWarnings = []">关闭</button>
+  </div>
+
+  <!-- 提示/说明区（2026-12-25 布局主次）：入口压成一行摘要条，长文全部收进下方
+       可折叠面板。实盘页核心是「工作台 / 实时事件日志」，说明类内容不得占住首屏。 -->
+  <div class="live-notice-bar" :class="{ 'has-alert': minuteSourceAlert }" data-test="live-notice-bar">
+    <span class="live-notice-title">提示</span>
+    <span class="live-notice-chips">
+      <span
+        v-for="c in noticeChips" :key="c.key"
+        class="badge" :class="`badge-${c.tone}`" :data-notice-chip="c.key"
+      >{{ c.label }}</span>
+    </span>
+    <button
+      class="btn btn-sm live-notice-toggle" data-test="live-notice-toggle"
+      :aria-expanded="noticePanelOpen ? 'true' : 'false'"
+      title="展开/收起数据源与风控说明（状态本地保存，刷新后保持）"
+      @click="toggleNoticePanel"
+    >{{ noticePanelOpen ? '收起说明' : '展开说明' }}</button>
+  </div>
+  <div v-show="noticePanelOpen" class="live-notice-panel" data-test="live-notice-panel">
+
   <!-- 盘中数据轮询常驻提示（不可关闭）：默认开启；本层未启用时给出启用方式与差异，
        开启后展示最后前进时刻，minute_source.stalled 时升级为醒目告警。 -->
   <div class="card minute-source-banner"
@@ -3147,12 +3261,6 @@ onUnmounted(() => {
     </div>
   </div>
 
-  <!-- A1 新建会话软告警（如目标引擎已被其它会话占用）：不阻断，但必须可见 -->
-  <div v-if="createWarnings.length" class="card create-warning-banner" data-test="create-warnings">
-    <div v-for="w in createWarnings" :key="w">{{ w }}</div>
-    <button class="btn btn-sm" @click="createWarnings = []">关闭</button>
-  </div>
-
   <!-- 分钟级口径提示：不阻断任何操作，可关闭；只提示不改装配 -->
   <div v-if="minuteLivePeriods.length && !minuteNoticeDismissed" class="card minute-live-banner"
        data-test="minute-live-banner">
@@ -3168,7 +3276,7 @@ onUnmounted(() => {
         <p>注：风控评估时点由策略周期 + 会话「盘中逐 1m 风控」开关决定，与数据源无关。</p>
       </div>
     </div>
-    <button class="btn btn-sm" @click="minuteNoticeDismissed = true">关闭</button>
+    <button class="btn btn-sm" @click="dismissMinuteNotice">关闭</button>
   </div>
 
   <!-- 逐 1m 风控建议提示：分钟策略 + 未显式设置时只给建议（不阻断、不写库） -->
@@ -3178,7 +3286,7 @@ onUnmounted(() => {
       <div class="risk-auto-head">
         <strong>分钟策略：可考虑开启「盘中逐 1m 风控」</strong>
         <button class="btn btn-sm" data-test="risk-auto-toggle"
-                @click="riskSuggestionExpanded = !riskSuggestionExpanded">
+                @click="toggleRiskSuggestion">
           {{ riskSuggestionExpanded ? '收起说明' : '展开说明' }}
         </button>
       </div>
@@ -3210,6 +3318,7 @@ onUnmounted(() => {
       请在会话设置里改为「强制开启」。
     </div>
   </div>
+  </div><!-- /live-notice-panel -->
 
   <!-- C4 多账户并行提示：不阻断任何操作，可关闭 -->
   <div v-if="multiAccountBanner && !bannerDismissed" class="card multi-account-banner" data-test="multi-account-banner">
@@ -3272,8 +3381,12 @@ onUnmounted(() => {
       v-if="channelTestMsg"
       :style="{ color: channelTestMsg.ok ? 'var(--green)' : 'var(--red)', fontSize: '13px' }"
     >{{ channelTestMsg.text }}</span>
-    <span class="channel-hint">自动模式可在「新建实盘」时另选引擎；默认引擎在 系统配置 → 通达信 TQ 通道 修改</span>
-    <span class="channel-hint">支持跨引擎多会话并行（不同账户）；同一引擎类型同时仅一个会话；同一实盘账户跨引擎也仅一个会话；同时运行键鼠通道（通达信/同花顺）需二次确认风险</span>
+    <!-- 说明类文字默认收起（一行摘要），不占首屏主线的纵向空间 -->
+    <details class="channel-hints">
+      <summary>通道规则 / 默认引擎说明</summary>
+      <div class="channel-hint">自动模式可在「新建实盘」时另选引擎；默认引擎在 系统配置 → 通达信 TQ 通道 修改</div>
+      <div class="channel-hint">支持跨引擎多会话并行（不同账户）；同一引擎类型同时仅一个会话；同一实盘账户跨引擎也仅一个会话；同时运行键鼠通道（通达信/同花顺）需二次确认风险</div>
+    </details>
     <!-- M2 全局暂停/恢复（新开仓闸）：暂停只挡买入，卖出/止损/风控/回填照常 -->
     <span
       class="badge"
@@ -3320,17 +3433,32 @@ onUnmounted(() => {
     <router-link to="/system" style="margin-left:auto;font-size:13px">通道配置 →</router-link>
   </div>
 
+  <!-- 主次布局（2026-12-25）：会话列表压密后，观察区（工作台 + 实时事件日志）紧随其后，
+       宽屏并排两列 → 首屏同时看到「正在发生什么」，窄屏自动堆叠。 -->
   <div v-if="loading" class="card" style="padding:12px"><p>加载中…</p></div>
   <div v-else class="card table-wrap sessions-wrap">
+    <!-- 列表头：一行摘要 + 详细列开关（次要列默认按视口收起，1366 下不横向滚动） -->
+    <div class="sessions-head" data-test="sessions-head">
+      <strong>实盘会话</strong>
+      <span class="sessions-head-sub">
+        共 {{ sessions.length }} 个 · 运行中 {{ runningSessions.length }}
+      </span>
+      <label class="sessions-detail-toggle"
+        title="显示/隐藏「资金基准 / 随系统启动 / 存量仓代卖」三列（状态本地保存）">
+        <input type="checkbox" :checked="showSessionDetail" data-test="sessions-detail-toggle"
+          @change="toggleSessionDetail" />
+        <span>详细列</span>
+      </label>
+    </div>
     <table class="sessions-table">
       <thead>
         <tr>
           <th class="col-id">ID · 名称</th>
-          <th class="col-strategy">组合策略<span class="th-sub">执行模式 · 引擎 · 模式</span></th>
-          <th class="col-baseline">资金基准</th>
+          <th class="col-strategy">组合策略<span class="th-sub">执行模式 · 引擎 · 模式 · 退出</span></th>
+          <th v-show="showSessionDetail" class="col-baseline">资金基准</th>
           <th class="col-status">状态</th>
-          <th class="col-autostart">随系统启动</th>
-          <th class="col-scope">存量仓代卖</th>
+          <th v-show="showSessionDetail" class="col-autostart">随系统启动</th>
+          <th v-show="showSessionDetail" class="col-scope">存量仓代卖</th>
           <th class="col-actions">操作</th>
         </tr>
       </thead>
@@ -3391,7 +3519,7 @@ onUnmounted(() => {
               >影子对照 {{ shadowOpen.has(s.id) ? '▴' : '▾' }}</button>
             </div>
           </td>
-          <td class="col-baseline" data-label="资金基准">
+          <td v-show="showSessionDetail" class="col-baseline" data-label="资金基准">
             <div class="baseline-cell">
               <span
                 class="baseline-value num"
@@ -3433,7 +3561,7 @@ onUnmounted(() => {
               </div>
             </div>
           </td>
-          <td class="col-autostart" data-label="随系统启动">
+          <td v-show="showSessionDetail" class="col-autostart" data-label="随系统启动">
             <label
               class="autostart-cell"
               :title="s.autostart
@@ -3449,7 +3577,7 @@ onUnmounted(() => {
               <span>{{ s.autostart ? '已开启' : '手动' }}</span>
             </label>
           </td>
-          <td class="col-scope" data-label="存量仓代卖">
+          <td v-show="showSessionDetail" class="col-scope" data-label="存量仓代卖">
             <div class="scope-cell">
               <!-- 存量/外部持仓是否代卖（风控计算常开，此开关只决定下单量是否收窄）：会话级开关，默认关闭 -->
               <span
@@ -3475,8 +3603,16 @@ onUnmounted(() => {
                 <button v-if="s.status === 'stopping'" class="btn btn-sm" disabled
                   title="引擎正在退出中，停止完成后才会释放引擎/账户占用">停止中…</button>
                 <button v-if="s.status === 'running' && s.id !== watchedSessionId" @click="watchSession(s.id)" class="btn btn-sm">监控</button>
+                <button
+                  class="btn btn-sm op-more" data-test="session-more"
+                  :aria-expanded="sessionMenuId === s.id ? 'true' : 'false'"
+                  :title="sessionMenuId === s.id
+                    ? '收起次级操作'
+                    : '展开次级操作：存取款/分红、通道守护、停止审计、补发拆单、编辑、删除'"
+                  @click="toggleSessionMenu(s.id)"
+                >{{ sessionMenuId === s.id ? '更多 ▴' : '更多 ▾' }}</button>
               </div>
-              <div class="op-secondary">
+              <div v-show="sessionMenuId === s.id" class="op-secondary">
                 <button
                   v-if="s.status !== 'stopping'"
                   @click="openCashFlows(s)"
@@ -3567,12 +3703,14 @@ onUnmounted(() => {
     <div v-if="sessions.length === 0" class="empty-state"><p>暂无实盘 session</p></div>
   </div>
 
+  <!-- 观察区：工作台整行在上，实时事件日志整行在下（日志有高度上限、内部滚动）。 -->
+  <div class="live-observe">
   <!-- B4b: 工作台（持仓/委托/成交） -->
-  <div class="card" style="margin-top:16px">
+  <div class="card live-workbench">
     <div class="wb-head">
-      <h3 style="margin:0">
+      <h3>
         实盘工作台
-        <span v-if="watchedSessionId" style="font-size:13px;color:var(--ink-soft);font-weight:normal;margin-left:8px">
+        <span v-if="watchedSessionId" class="wb-head-sub">
           聚焦：#{{ watchedSessionId }} {{ sessions.find((s) => s.id === watchedSessionId)?.name }}
           <!-- 详情（工作台聚焦）同样恒显示模式徽标 -->
           <span class="badge" style="margin-left:6px"
@@ -4936,9 +5074,9 @@ onUnmounted(() => {
   </div>
 
   <!-- B4a: 实时事件日志（多会话合并流，带会话前缀 + 过滤） -->
-  <div class="card" style="margin-top:16px">
+  <div class="card live-eventlog">
     <div class="wb-head">
-      <h3 style="margin:0">实时事件日志</h3>
+      <h3>实时事件日志</h3>
       <div style="display:flex;align-items:center;gap:8px">
         <select
           v-if="runningSessions.length > 1"
@@ -4960,6 +5098,7 @@ onUnmounted(() => {
       </div>
     </div>
   </div>
+  </div><!-- /live-observe -->
 
   <!-- N2/K7 理论 vs 实际对照 -->
   <div v-if="showTvl" class="modal-overlay modal-lg" @click.self="showTvl = false">
@@ -6475,6 +6614,60 @@ onUnmounted(() => {
   border-left: 4px solid var(--orange, #e67e22);
   background: rgba(230, 126, 34, 0.08);
 }
+/* 顶部提示摘要条 + 折叠面板（2026-12-25）：说明类内容不占首屏主线，只留一行摘要 */
+.live-notice-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 12px;
+  margin-bottom: 10px;
+  font-size: 12px;
+  line-height: 1.6;
+  border-left: 4px solid var(--line, #555);
+  border-radius: 4px;
+  background: rgba(140, 140, 140, 0.08);
+}
+.live-notice-bar.has-alert { border-left-color: var(--red, #d93026); }
+.live-notice-title { font-weight: 600; color: var(--ink-soft); }
+.live-notice-chips {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  flex: 1 1 320px;
+  min-width: 0;
+}
+.live-notice-toggle { margin-left: auto; }
+/* 面板本身不再额外加边距，内部沿用各卡原有间距；窄屏下只允许内部换行 */
+.live-notice-panel { min-width: 0; max-width: 100%; }
+/* 观察区（2026-12-25 二次调整）：上下结构——工作台整行宽度，实时事件日志整行放在其下方。
+   工作台页签多、内容多，右侧挤 348px 会把表格压窄并拉长页面，故不再并排。 */
+.live-observe {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  margin-top: 16px;
+}
+/* 观察区两卡自带内边距：标题与表格不再贴边（列表卡靠单元格内边距，这两张需要显式给） */
+.live-observe > .card { margin: 0; min-width: 0; padding: 12px 14px 14px; }
+/* 日志给上限 + 内部滚动，行数再多也不把整页无限拉长（覆盖 max-height:820px 的全局上限） */
+.live-observe .live-eventlog .event-log { max-height: min(420px, 46vh); }
+/* 通道说明（规则/默认引擎）默认收起成一行 summary，展开才占纵向空间 */
+.channel-hints {
+  flex-basis: 100%;
+  min-width: 0;
+  font-size: 12px;
+  color: var(--ink-faint);
+}
+.channel-hints summary {
+  cursor: pointer;
+  width: fit-content;
+  font-size: 12px;
+  color: var(--ink-faint);
+}
+.channel-hints summary:hover { color: var(--ink-soft); }
+.channel-hints .channel-hint { flex-basis: auto; margin-top: 2px; }
 /* 分钟级实盘口径提示：与回测不等价（只提示，不改装配） */
 .minute-live-banner {
   display: flex;
@@ -6753,19 +6946,63 @@ onUnmounted(() => {
   font-weight: 400;
 }
 /* 工作台标题行与小屏适配：标题与标签/下拉/按钮允许换行，按钮不被挤出可视区 */
+/* 区块标题（2026-12-25）：工作台 / 实时事件日志统一为二级标题——
+   比页头（22/800 + 红色竖条）小一档，比卡片内小标题（13/600）大一档；
+   左侧短竖条 + 一条细分隔线，与页头同一视觉语言但明显更弱，不抢表格主体。 */
 .wb-head {
   display: flex;
   justify-content: space-between;
   align-items: center;
   gap: 8px;
   flex-wrap: wrap;
-  margin-bottom: 8px;
+  min-height: 30px;
+  margin-bottom: 10px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid var(--line);
 }
-.wb-tabs { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; margin-left: auto; }
+.wb-head h3 {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.35;
+  letter-spacing: .04em;
+  color: var(--ink);
+}
+/* 竖条用伪元素而非 border-left：标题后缀换行时，竖条仍只与首行对齐 */
+.wb-head h3::before {
+  content: '';
+  flex: 0 0 auto;
+  align-self: center;
+  width: 3px;
+  height: 13px;
+  border-radius: 2px;
+  background: var(--accent);
+}
+/* 「聚焦：#3 名称」= 标题后缀：小一号 + 常规字重，不抢标题 */
+.wb-head-sub {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+  max-width: 100%;
+  font-size: 12px;
+  font-weight: 400;
+  letter-spacing: 0;
+  color: var(--ink-soft);
+}
+.wb-head-sub .badge { flex: 0 0 auto; }
+/* 右栏日志较窄：标题行右侧（筛选 + 连接态）允许换行右对齐，不挤出横向滚动 */
+.live-eventlog .wb-head > div:last-child { flex-wrap: wrap; justify-content: flex-end; min-width: 0; }
+.live-eventlog .wb-head select { max-width: 100%; }
+/* 页签/工具条固定另起一行：标题行只放标题，分隔线在两张卡上始终与标题同高 */
+.wb-tabs { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; flex: 1 0 100%; margin: 2px 0 0; }
 .wb-tabs select { margin-right: 8px; }
 @media (max-width: 1180px) {
   .channel-hint { flex-basis: 100%; }
-  .wb-tabs { margin-left: 0; }
 }
 /* 视口高度不足时事件日志不再霸占过多高度（其余内容在 .content 内滚动） */
 @media (max-height: 820px) {
@@ -6781,15 +7018,36 @@ onUnmounted(() => {
    4) 状态主徽标与次要徽标分行，行内用 gap 分隔；
    5) 操作分主操作（启动/停止/监控）与次级入口两行。
    所有按钮、可见性条件、接口调用与权限判定均保持原样。 */
-.sessions-table { min-width: 1200px; }
+.sessions-table { min-width: 0; width: 100%; }
 .sessions-table thead th { white-space: normal; line-height: 1.3; }
-.sessions-table thead th.col-id { width: 128px; }
-.sessions-table thead th.col-strategy { width: 250px; }
-.sessions-table thead th.col-baseline { width: 132px; }
-.sessions-table thead th.col-status { width: 210px; }
-.sessions-table thead th.col-autostart { width: 96px; }
+.sessions-table thead th.col-id { width: 150px; }
+.sessions-table thead th.col-strategy { width: auto; }
+.sessions-table thead th.col-baseline { width: 128px; }
+.sessions-table thead th.col-status { width: 186px; }
+.sessions-table thead th.col-autostart { width: 92px; }
 .sessions-table thead th.col-scope { width: 132px; }
-.sessions-table thead th.col-actions { width: 236px; }
+.sessions-table thead th.col-actions { width: 158px; }
+/* 列表头：一行摘要 + 详细列开关 */
+.sessions-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 8px 12px 2px;
+  font-size: 13px;
+}
+.sessions-head-sub { font-size: 12px; color: var(--ink-faint); }
+.sessions-detail-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  margin-left: auto;
+  font-size: 12px;
+  color: var(--ink-soft);
+  cursor: pointer;
+  white-space: nowrap;
+}
+.sessions-detail-toggle input { width: auto; cursor: pointer; }
 .autostart-cell {
   display: inline-flex;
   align-items: center;
@@ -6800,7 +7058,7 @@ onUnmounted(() => {
   white-space: nowrap;
 }
 .autostart-cell input { width: auto; cursor: pointer; }
-.sessions-table tbody td { vertical-align: top; padding: 10px 12px; }
+.sessions-table tbody td { vertical-align: top; padding: 8px 10px; }
 .sessions-table .th-sub {
   display: block;
   margin-top: 2px;
@@ -6834,8 +7092,8 @@ onUnmounted(() => {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
-  margin-top: 7px;
+  gap: 5px;
+  margin-top: 5px;
 }
 /* 14:50 提前轮影子对照可展开块（只读记录，按日可查） */
 .shadow-row > td { background: var(--surface-alt, var(--hover-bg)); }
@@ -6858,8 +7116,14 @@ onUnmounted(() => {
 .status-cell { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
 .status-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 5px; }
 .scope-cell { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
-.op-cell { display: flex; flex-direction: column; align-items: flex-start; gap: 7px; }
+.op-cell { display: flex; flex-direction: column; align-items: flex-start; gap: 6px; }
 .op-primary, .op-secondary { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+/* 次级操作默认收进「更多」：主线只留启动/停止/监控，行高降一档 */
+.op-more { border-color: var(--line); color: var(--ink-soft); }
+.op-secondary {
+  padding-top: 6px;
+  border-top: 1px dashed var(--line);
+}
 /* 次级入口弱化边框与文字，仍保持可点；删除保留危险色 */
 .op-secondary .btn:not(.btn-danger) {
   border-color: var(--line);

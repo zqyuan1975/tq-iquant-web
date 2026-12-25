@@ -55,6 +55,12 @@ function portfolioFieldLabel(fld: FieldMeta): string {
   }
   return fld.label
 }
+/** 子策略弹窗：该字段的说明是否另起一行。
+ *  switch（复选框）与 hintBelow（长说明的 select/number）都不与控件同行——
+ *  同行会把说明挤成窄条并撑出横向溢出（风控评估周期此前就是这样被裁断的）。 */
+function rowHasBelowHint(fld: FieldMeta): boolean {
+  return !!fld.hint && (!!fld.hintBelow || fld.type === 'switch')
+}
 const editingStrategyId = ref<number | null>(null)
 const strategyForm = ref<Record<string, any>>(emptyStrategyForm())
 // 单仓占比联动：新建/编辑初次打开时处于“自动”态；用户手工改过 single_open_ratio
@@ -1593,16 +1599,18 @@ onMounted(loadPortfolios)
             </div>
             <div v-if="g.title === '资金参数' && positionFitHint" class="position-fit-hint"
                  data-test="position-fit-hint">{{ positionFitHint }}</div>
-            <div class="field-grid">
+            <div class="field-grid strategy-fields">
               <div
                 v-for="fld in g.fields" :key="fld.key"
                 v-show="fieldVisible(fld, strategyForm)"
-                class="field-row" :class="fld.span === 2 ? 'field-span-2' : ''"
+                class="field-row"
+                :class="[fld.span === 2 ? 'field-span-2' : '', rowHasBelowHint(fld) ? 'field-row--hinted' : '']"
               >
                 <FieldLabel :text="strategyFieldLabel(fld)" />
+                <!-- 复选框只跟一个短状态词，长说明一律另起一行（下方 field-hint--below） -->
                 <label v-if="fld.type === 'switch'" class="switch-row">
                   <input type="checkbox" :data-field="fld.key" v-model="strategyForm[fld.key]" />
-                  <span v-if="fld.hint" class="field-hint">{{ fld.hint }}</span>
+                  <span class="switch-text">{{ strategyForm[fld.key] ? '已开启' : '未开启' }}</span>
                 </label>
                 <input
                   v-else-if="fld.type === 'text' || fld.type === 'number' || fld.type === 'percent'"
@@ -1619,9 +1627,8 @@ onMounted(loadPortfolios)
                   <option v-for="o in optionsOf(fld.options, strategyPortfolioId!)" :key="o.value ?? 'null'" :value="o.value">{{ o.label }}</option>
                 </select>
                 <span v-if="fld.type === 'percent'" class="field-suffix">%</span>
-                <!-- select/number 的字段说明（hintBelow）：策略弹窗此前只渲染 switch 的 hint，
-                     风控评估周期/风控评估时点这类需要解释的项必须可见 -->
-                <span v-if="fld.hintBelow && fld.hint" class="field-hint field-hint--below">{{ fld.hint }}</span>
+                <!-- 字段说明：独立一行小字（switch 与 hintBelow 都走这里），与输入框左缘对齐 -->
+                <span v-if="rowHasBelowHint(fld)" class="field-hint field-hint--below">{{ fld.hint }}</span>
               </div>
             </div>
           </div>
@@ -1744,6 +1751,21 @@ onMounted(loadPortfolios)
 /* 带说明/行内错误的字段：说明与错误各占一行，避免挤占输入框宽度 */
 .field-row--hinted { flex-wrap: wrap; }
 .field-hint--below { flex: 1 0 100%; margin-top: -2px; }
+/* 子策略弹窗：说明行缩进到输入框左缘（标签列 108 + 间距 6；≤760px 时 92 + 6）。
+   宽度用 calc 扣掉缩进量，避免 flex-basis:100% + margin 造成横向溢出。 */
+.strategy-fields .field-hint--below {
+  flex: 0 0 auto;
+  width: calc(100% - 114px);
+  margin-left: 114px;
+}
+@media (max-width: 760px) {
+  .strategy-fields .field-hint--below {
+    width: calc(100% - 98px);
+    margin-left: 98px;
+  }
+}
+/* 开关字段只跟一个短状态词，长说明走下方说明行 */
+.switch-text { font-size: 12px; color: var(--ink-soft); white-space: nowrap; }
 .field-error { flex: 1 0 100%; font-size: 11px; color: var(--red); line-height: 1.3; }
 /* 单仓占比联动提示：不改参数，仅说明 Dynamically-computed 值与不匹配时的双端口径 */
 .position-fit-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }

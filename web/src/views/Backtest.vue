@@ -65,6 +65,19 @@ const MINUTE_PERIODS = ['1m', '5m', '15m', '30m', '1h']
 const hasMinutePeriod = computed(() =>
   portfolios.value.some(p => (p.strategies || []).some(s => MINUTE_PERIODS.includes(s.period))),
 )
+// 分钟级口径提示（2026-12-25）：与实盘页「提示」条同形态——一行摘要 + 可展开正文，
+// 展开状态落 localStorage（backtest.minuteParityOpen），刷新后保持。
+const MINUTE_PARITY_OPEN_KEY = 'backtest.minuteParityOpen'
+function readMinuteParityOpen(): boolean {
+  try { return localStorage.getItem(MINUTE_PARITY_OPEN_KEY) === '1' } catch { return false }
+}
+const minuteParityOpen = ref(readMinuteParityOpen())
+function toggleMinuteParity(): void {
+  minuteParityOpen.value = !minuteParityOpen.value
+  try {
+    localStorage.setItem(MINUTE_PARITY_OPEN_KEY, minuteParityOpen.value ? '1' : '0')
+  } catch { /* 无痕/配额异常：仅本次会话内存生效 */ }
+}
 
 // ===== 发起弹窗 =====
 const showForm = ref(false)
@@ -4450,9 +4463,25 @@ watch(theme, () => {
     </div>
 
     <!-- 分钟级口径提示：仅存在分钟策略时显示；回测用 TQ 原生，实盘按 自有库 → 快照 → 原生 三级取数（默认开启） -->
-    <div v-if="hasMinutePeriod" class="card minute-parity-note" data-test="minute-parity-note">
-      <strong>分钟级（日线以下）回测 ≠ 实盘：三类结构性差异</strong>
-      <div>
+    <!-- 2026-12-25：改成「一行摘要 + 可展开正文」，与实盘页提示条同形态；正文文案原样保留 -->
+    <div
+      v-if="hasMinutePeriod"
+      class="card minute-parity-note"
+      :class="{ 'is-open': minuteParityOpen }"
+      data-test="minute-parity-note"
+    >
+      <div class="minute-parity-bar">
+        <span class="minute-parity-label">提示</span>
+        <strong>分钟级（日线以下）回测 ≠ 实盘：三类结构性差异</strong>
+        <span class="badge badge-gray minute-parity-tag">取数 / 成交 / 绑定 / 风控时点</span>
+        <button
+          class="btn btn-sm minute-parity-toggle" data-test="minute-parity-toggle"
+          :aria-expanded="minuteParityOpen ? 'true' : 'false'"
+          title="展开/收起三类结构性差异说明（状态本地保存，刷新后保持）"
+          @click="toggleMinuteParity"
+        >{{ minuteParityOpen ? '收起说明' : '展开说明' }}</button>
+      </div>
+      <div v-show="minuteParityOpen" class="minute-parity-body" data-test="minute-parity-body">
         <p>回测按「完整分钟 bar + 下一根开盘必成交」算，实盘受取数、限价成交、参数不继承影响，收益/回撤不能线性外推。</p>
         <ol>
           <li><b>取数</b>：回测 TQ 原生分钟线；实盘三级取数（自有库→快照→原生，默认全开，自有库与回测同源）。原生依赖外部 TDX 工具持续写盘，停写 &gt;180s 自动回落快照并留痕；快照可能丢 bar、首根不全、成交量串位。下载器仅在实盘会话运行时拉数。</li>
@@ -8565,9 +8594,10 @@ watch(theme, () => {
 </template>
 
 <style scoped>
-/* 分钟级口径提示：标注回测与实盘不等价、绑定不继承 */
+/* 分钟级口径提示：标注回测与实盘不等价、绑定不继承。
+   2026-12-25：改为「一行摘要条 + 可展开正文」，与实盘页提示条同形态，正文默认不占版面。 */
 .minute-parity-note {
-  padding: 10px 14px;
+  padding: 6px 12px;
   margin-bottom: 12px;
   font-size: 12px;
   line-height: 1.6;
@@ -8575,7 +8605,28 @@ watch(theme, () => {
   border-left: 4px solid var(--amber, #d48806);
   background: rgba(212, 136, 6, 0.08);
 }
-.minute-parity-note strong { display: block; margin-bottom: 4px; color: var(--ink); }
+/* 摘要行：只有「提示 + 标题 + 类别 + 展开」一行，窄屏允许换行但不挤控件 */
+.minute-parity-bar {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  min-width: 0;
+}
+.minute-parity-label { font-weight: 600; color: var(--ink-soft); }
+.minute-parity-bar strong { font-weight: 600; color: var(--ink); }
+.minute-parity-tag { flex: 0 0 auto; }
+.minute-parity-toggle { margin-left: auto; }
+/* 展开态：摘要与正文之间用一条细线分隔，收起态保持纯一行 */
+.minute-parity-note.is-open .minute-parity-bar {
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+}
+.minute-parity-body { margin-top: 6px; }
+.minute-parity-body p { margin: 4px 0 0; }
+.minute-parity-body ol { margin: 4px 0 0; padding-left: 18px; }
+.minute-parity-body li { margin-top: 2px; }
+.minute-parity-note strong { color: var(--ink); }
 /* 弹窗内版本：更紧凑，与表单栅格留白一致 */
 .minute-parity-note--form {
   margin: 2px 0 10px;
@@ -8583,6 +8634,7 @@ watch(theme, () => {
   font-size: 11.5px;
   line-height: 1.55;
 }
+.minute-parity-note--form strong { display: block; margin-bottom: 4px; }
 .minute-parity-note--form p { margin: 0; }
 .report-page {
   max-width: 1400px;
