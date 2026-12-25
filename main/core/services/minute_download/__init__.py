@@ -22,6 +22,9 @@ from .observability import gap_summary, health_snapshot, session_gap_status
 from .protocol import BarRecord, TdxClient, normalize_code
 from .store import MinuteStore, default_store_path
 from .store_source import StoreFirstMinuteDispatcher
+from .snapshot_persist import (
+    SnapshotBarPersister, resolve_snapshot_persist_config,
+)
 
 #: 默认开启（与 core.config._defaults() / packaging/config.template.yaml 一致）。
 #: 注意：开启只代表「会话运行时可下载」，下载线程仅在实盘会话启动后创建。
@@ -65,8 +68,9 @@ def build_service(
 __all__ = [
     "BarRecord", "DownloadConfig", "HostPool", "MinuteDownloadService",
     "MinuteStore", "PERIOD", "RateLimiter", "SOURCE",
-    "StoreFirstMinuteDispatcher", "TdxClient", "build_service",
-    "default_store_path", "gap_summary", "health_snapshot", "is_enabled",
-    "load_host_pool", "normalize_code", "planned_missing_days",
-    "session_gap_status", "store_first_enabled",
+    "SnapshotBarPersister", "StoreFirstMinuteDispatcher", "TdxClient",
+    "build_service", "default_store_path", "gap_summary", "health_snapshot",
+    "is_enabled", "load_host_pool", "normalize_code", "planned_missing_days",
+    "resolve_snapshot_persist_config", "session_gap_status",
+    "store_first_enabled",
 ]

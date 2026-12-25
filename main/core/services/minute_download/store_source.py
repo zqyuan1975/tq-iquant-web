@@ -3,7 +3,8 @@
 **不改** ``NativeMinuteDispatcher`` 的任何既有语义——本类只做包装：
 
 - ``query_quotes_batch`` 先查自有存储（只取 ``label <= now`` 且已定型的已闭合
-  bar；``updated_at < 标签`` 的最后一根视为未写完，等下一轮落库定型再判定）；
+  bar；``updated_at < 标签`` 的最后一根视为未写完，等下一轮落库定型再判定；
+  ``quality < 1`` 的快照合成行一律不取——快照 bar 只补缺口/影子对照，不进判定）；
 - 只有当该票最新已闭合标签不落后于「当前期望闭合桶」超过
   ``frontier_max_lag`` 根时才采用存储结果；
 - 其余情况（空、落后、存储异常、非 1m 周期）整批/逐票**原样委托 inner**，
@@ -29,7 +30,7 @@ from core.engine.live.native_minute import closed_bars
 from core.engine.live.snapshot_bars import default_in_session
 from core.engine.live.timing import now_shanghai
 
-from .store import MinuteStore
+from .store import MIN_JUDGEABLE_QUALITY, MinuteStore
 
 logger = logging.getLogger(__name__)
 
@@ -253,7 +254,11 @@ class StoreFirstMinuteDispatcher:
            这里只做兜底剔除——正常路径不会命中；
         3. 剔除未定型根：``updated_at < 标签`` 说明该行最后一次落库发生在该分钟
            结束之前（盘前预置 / 形成中），内容可能只有前半段，等下一轮写入定型
-           后再判定——不能让「标签已到墙钟」冒充「数据已完整」。
+           后再判定——不能让「标签已到墙钟」冒充「数据已完整」；
+        4. 剔除低质量根：``quality < MIN_JUDGEABLE_QUALITY``（快照合成行为 0）。
+           快照 bar 无 ``amount``、close 是最后采样价且可能整段冻结，只能补缺口/
+           影子对照——若放进来会被 ``updated_at >= 标签`` 误判成「真 bar 已定型」
+           直接送进信号与风控。老库行（迁移前）读出来是 2，不受影响。
         """
         out: List[dict] = []
         for bar in closed_bars(raw or [], now):
@@ -265,8 +270,12 @@ class StoreFirstMinuteDispatcher:
             updated_at = _parse_updated_at(bar.get("updated_at"))
             if updated_at is not None and updated_at < label:
                 continue
+            quality = bar.get("quality")
+            if quality is not None and int(quality) < MIN_JUDGEABLE_QUALITY:
+                continue
             bar = dict(bar)
             bar.pop("updated_at", None)
+            bar.pop("quality", None)
             # 逐根声明「该 bar 已闭合」（标签 <= 墙钟 且已定型）：BarPoller 据此
             # 把最新一根也纳入完成集合，不必等下一根确认，也不会收盘丢最后一根。
             bar[BAR_CLOSED_FLAG] = True

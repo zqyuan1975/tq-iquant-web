@@ -225,6 +225,13 @@ class SnapshotBarSynthesizer:
         self.freeze_min_bars = max(int(freeze_min_bars or 0), 2)
         # 冻结事件回调（引擎注入）：payload 见 _freeze_unlocked。
         self.on_frozen: Callable[[dict], None] = lambda payload: None
+        # 「分钟完成」批量回调（旁路装配，如快照 bar 保守落库）：参数为
+        # ``({code: [bar, ...]}, 完成时刻)``，bar 为对外口径（volume 已转股）。
+        # 默认空操作 → 未装配时行为与旧版完全一致。
+        self.on_bars_completed: Callable[[Dict[str, List[dict]], datetime], None] = (
+            lambda bars, now: None)
+        # 丢弃回调（仅冻结根）：payload 与 on_frozen 同构，供旁路做冻结计数审计。
+        self.on_bars_dropped: Callable[[dict], None] = lambda payload: None
         self._lock = threading.Lock()
         self._reset_all_unlocked()
 
@@ -232,49 +239,58 @@ class SnapshotBarSynthesizer:
 
     def sample(self, now: datetime) -> None:
         """采样一轮：先滚动完成到期 forming bar（无论门控），门控开放时
-        拉快照并入 forming。快照拉取失败仅告警跳过，不破坏既有状态。"""
-        with self._lock:
-            self._rollover_unlocked(now)
-            if not self._in_session(now):
-                return
-            try:
-                snaps = self._fetch(self._codes) or {}
-            except Exception as e:  # noqa: BLE001
-                logger.warning("快照拉取失败，跳过本采样：%s", e)
-                return
-            # 跨日：重置差分基线与 forming（已完成 bar 保留——BarPoller
-            # 基线跨日连续，次日不回放昨日 bar）。「最后一次价量变化」基线
-            # 同样重置：否则次日首根平价 bar 会按隔夜时长判成可证陈旧。
-            if self._last_date is not None and now.date() != self._last_date:
-                self._forming = {c: None for c in self._codes}
-                self._last_volume = {c: None for c in self._codes}
-                self._last_change = {c: None for c in self._codes}
-                logger.info("快照合成跨交易日重置差分基线（%s → %s）",
-                            self._last_date, now.date())
-            self._last_date = now.date()
-            for code in self._codes:
-                # 单只股票的字段异常不得打断整轮采样（否则后续 code 本分钟全部丢失）
+        拉快照并入 forming。快照拉取失败仅告警跳过，不破坏既有状态。
+
+        本轮新完成的 bar 在**锁外**交 ``on_bars_completed``（落库等旁路可能
+        慢，不能占着采样锁）；早退（非交易时段/拉取失败）同样交付。
+        """
+        newly: Dict[str, List[dict]] = {}
+        try:
+            with self._lock:
+                newly = self._rollover_unlocked(now)
+                if not self._in_session(now):
+                    return
                 try:
-                    snap = snaps.get(code)
-                    if not isinstance(snap, dict):
-                        continue
-                    price = _f(snap.get("Now"))
-                    vol = _f(snap.get("Volume"))
-                    if price is None or price <= 0:
-                        continue
-                    last_vol = self._last_volume.get(code)
-                    # Volume 由数值变 None（快照字段缺失）：本分钟量 clamp 到 0，
-                    # 并保留原差分基线（下次有量时把缺口累计回来），避免
-                    # int(None - last) 抛 TypeError 中断整轮采样。
-                    if vol is None or last_vol is None:
-                        delta = 0
-                    else:
-                        delta = max(0, int(vol - last_vol))
-                    if vol is not None:
-                        self._last_volume[code] = vol
-                    self._update_forming_unlocked(code, now, price, delta)
+                    snaps = self._fetch(self._codes) or {}
                 except Exception as e:  # noqa: BLE001
-                    logger.warning("快照合成跳过 %s：%s", code, e)
+                    logger.warning("快照拉取失败，跳过本采样：%s", e)
+                    return
+                # 跨日：重置差分基线与 forming（已完成 bar 保留——BarPoller
+                # 基线跨日连续，次日不回放昨日 bar）。「最后一次价量变化」基线
+                # 同样重置：否则次日首根平价 bar 会按隔夜时长判成可证陈旧。
+                if self._last_date is not None and now.date() != self._last_date:
+                    self._forming = {c: None for c in self._codes}
+                    self._last_volume = {c: None for c in self._codes}
+                    self._last_change = {c: None for c in self._codes}
+                    logger.info("快照合成跨交易日重置差分基线（%s → %s）",
+                                self._last_date, now.date())
+                self._last_date = now.date()
+                for code in self._codes:
+                    # 单只股票的字段异常不得打断整轮采样（否则后续 code 本分钟全部丢失）
+                    try:
+                        snap = snaps.get(code)
+                        if not isinstance(snap, dict):
+                            continue
+                        price = _f(snap.get("Now"))
+                        vol = _f(snap.get("Volume"))
+                        if price is None or price <= 0:
+                            continue
+                        last_vol = self._last_volume.get(code)
+                        # Volume 由数值变 None（快照字段缺失）：本分钟量 clamp 到 0，
+                        # 并保留原差分基线（下次有量时把缺口累计回来），避免
+                        # int(None - last) 抛 TypeError 中断整轮采样。
+                        if vol is None or last_vol is None:
+                            delta = 0
+                        else:
+                            delta = max(0, int(vol - last_vol))
+                        if vol is not None:
+                            self._last_volume[code] = vol
+                        self._update_forming_unlocked(code, now, price, delta)
+                    except Exception as e:  # noqa: BLE001
+                        logger.warning("快照合成跳过 %s：%s", code, e)
+        finally:
+            if newly:
+                self._emit_completed(newly, now)
 
     def completed_bars(
         self, codes: Optional[List[str]] = None, count: int = 10,
@@ -405,12 +421,16 @@ class SnapshotBarSynthesizer:
         with self._lock:
             return self._last_completed_at
 
-    def _rollover_unlocked(self, now: datetime) -> None:
+    def _rollover_unlocked(self, now: datetime) -> Dict[str, List[dict]]:
         """forming bar 的分钟已结束 → 移入 completed（门控无关，跨午休/隔日补完成）。
 
         冻结根（连续 ≥``freeze_min_bars`` 根同价零量）不进 ``_completed``、不推进
         ``_last_completed_at``：既不得进入判定，也不能让 watchdog 把冻结当新鲜。
+
+        返回本轮**实际进入** ``_completed`` 的 bar（``{code: [bar, ...]}``），
+        供 :meth:`_emit_completed` 在锁外交给旁路消费。
         """
+        completed: Dict[str, List[dict]] = {}
         for code in self._codes:
             f = self._forming.get(code)
             if f is None or f["label"] > now:
@@ -424,6 +444,26 @@ class SnapshotBarSynthesizer:
             if len(lst) > _MAX_COMPLETED_BARS:
                 del lst[:len(lst) - _MAX_COMPLETED_BARS]
             self._last_completed_at = f["label"]
+            completed.setdefault(code, []).append(f)
+        return completed
+
+    def _emit_completed(self, newly: Dict[str, List[dict]],
+                        now: datetime) -> None:
+        """把本轮完成的 bar 交 ``on_bars_completed``（对外口径，volume=股）。
+
+        旁路（如快照落库）异常只告警，绝不影响采样与判定链路。
+        """
+        fn = self.on_bars_completed
+        if fn is None:
+            return
+        payload = {code: [_to_bar_dict(b) for b in bars]
+                   for code, bars in newly.items() if bars}
+        if not payload:
+            return
+        try:
+            fn(payload, now)
+        except Exception:  # noqa: BLE001
+            logger.warning("快照完成回调失败（不影响采样）", exc_info=True)
 
     def _mark_staleness_unlocked(self, code: str, bar: dict) -> None:
         """给已完成 bar 打「可证陈旧」标记（就地写 ``flat`` / ``stale_seconds``）。
@@ -511,6 +551,10 @@ class SnapshotBarSynthesizer:
             self.on_frozen(payload)
         except Exception:
             logger.warning("快照冻结事件投递失败", exc_info=True)
+        try:
+            self.on_bars_dropped(payload)
+        except Exception:
+            logger.warning("快照丢弃回调投递失败", exc_info=True)
 
     def _update_forming_unlocked(
         self, code: str, now: datetime, price: float, delta: int,

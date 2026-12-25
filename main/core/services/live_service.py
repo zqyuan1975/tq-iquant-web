@@ -184,11 +184,41 @@ def wrap_store_first_minute(dispatcher, live_cfg: Optional[dict] = None,
         return dispatcher
 
 
+def build_snapshot_persist_hooks(section: Optional[dict]):
+    """按开关组装快照合成 bar 落库回调（默认全关 → 返回空操作，零写入）。
+
+    返回 ``(on_bars_completed, on_bars_dropped)`` 两个回调，由会话装配处直接挂到
+    ``SnapshotBarSynthesizer`` 上（不碰 ``live_engine``）。关闭/导入失败/构建失败
+    一律返回空操作：不建库、不写表，行为与未实现该功能前完全一致。
+    """
+    noop = lambda *_a, **_k: None  # noqa: E731 — 空操作回调
+    try:
+        from core.services.minute_download import (
+            MinuteStore, SnapshotBarPersister, resolve_snapshot_persist_config,
+        )
+    except Exception:  # pragma: no cover - 模块缺失时不影响会话
+        logger.exception("快照落库模块导入失败（保持关闭）")
+        return noop, noop
+    section = section if isinstance(section, dict) else {}
+    cfg = resolve_snapshot_persist_config(section)
+    if not cfg["enabled"]:
+        return noop, noop
+    try:
+        persister = SnapshotBarPersister(
+            MinuteStore(section.get("store_path") or None), **cfg)
+    except Exception:
+        logger.exception("快照 bar 落库器构建失败（保持关闭，零写入）")
+        return noop, noop
+    logger.info(
+        "[snapshot-persist] 快照 bar 落库已启用（shadow_only=%s "
+        "only_when_gap=%s 每 %.0fs 一批；quality=0 永不覆盖真 bar，读层不认）",
+        cfg["shadow_only"], cfg["only_when_gap"], cfg["flush_interval_seconds"])
+    return persister.on_bars_completed, persister.note_dropped
+
+
 def _collect_position_codes(port, codes: set) -> None:
     for ctx in list(getattr(port, "strategies", None) or []):
         codes.update(list(getattr(ctx, "positions", {}) or {}))
-
-
 def _portfolio_eval_periods(db: Session, portfolio_strategy_id: int) -> set:
     """某组合下全部子策略的「生效评估周期」并集。
 
@@ -2824,6 +2854,9 @@ def build_engine(
                 fetch_snapshot=_snapshot_fallback,
             )
             _snapshot_dispatcher = SnapshotQuoteDispatcher(snapshot_synth)
+            # 快照合成 bar 保守落库（默认关）：只补缺口/影子对照，不进信号链。
+            (snapshot_synth.on_bars_completed,
+             snapshot_synth.on_bars_dropped) = build_snapshot_persist_hooks(_md_cfg)
             # 盘中判定用价取源顺序（2026-11-25 定案）：
             #   自有库（外层 wrap_store_first_minute）→ 盘中快照 → 通达信本地。
             # 通达信本地的新鲜度依赖外部数据下载工具（可能忘开），降为末级兜底

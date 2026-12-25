@@ -28,8 +28,32 @@ from typing import Dict, Iterable, List, Optional, Sequence
 logger = logging.getLogger(__name__)
 
 STORE_FILE_NAME = "minute_store.sqlite3"
-#: 3 = 增加 ``minute_day_stats``（按票×日计数，供 /health 低成本读「今天几行」）。
-SCHEMA_VERSION = "3"
+#: 3 = 增加 ``minute_day_stats``（按票×日计数，供 /health 低成本读「今天几行」）；
+#: 4 = ``minute_bars`` 增列 ``quality``（bar 质量档，低质量永不覆盖高质量）。
+SCHEMA_VERSION = "4"
+
+#: bar 质量档（数值越大越可信）：0=快照合成 / 1=通达信本地 .lc1 / 2=tdx7709。
+#: 快照 bar 无 amount、close 是该分钟最后采样价，且存在源端冻结问题 → 只做
+#: 缺口填补/影子对照，不得承担 1m/5m 信号。
+QUALITY_SNAPSHOT = 0
+QUALITY_NATIVE_LC1 = 1
+QUALITY_TDX7709 = 2
+#: 既有写入路径（7709 下载器/回补）缺省质量；老库迁移回填同值。
+DEFAULT_QUALITY = QUALITY_TDX7709
+#: 读层最低可判定质量：低于该值的行不得当作定型 bar 参与判定。
+MIN_JUDGEABLE_QUALITY = QUALITY_NATIVE_LC1
+#: 快照落库行 ``source`` 标注（与 quality=0 同口径，便于库内区分来源）。
+SNAPSHOT_SOURCE = "snapshot_synth"
+
+#: 条件覆盖：低质量永不覆盖高质量（幂等键不变，重放安全）。
+_QUALITY_GUARDED_UPDATE = (
+    "ON CONFLICT(code, period, bar_time) DO UPDATE SET "
+    "open=excluded.open, high=excluded.high, low=excluded.low, "
+    "close=excluded.close, volume=excluded.volume, "
+    "amount=excluded.amount, source=excluded.source, "
+    "quality=excluded.quality, updated_at=excluded.updated_at "
+    "WHERE excluded.quality >= minute_bars.quality"
+)
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS minute_bars (
@@ -43,6 +67,7 @@ CREATE TABLE IF NOT EXISTS minute_bars (
     volume     INTEGER,
     amount     REAL,
     source     TEXT NOT NULL,
+    quality    INTEGER NOT NULL DEFAULT 2,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (code, period, bar_time)
 ) WITHOUT ROWID;
@@ -155,6 +180,7 @@ class MinuteStore:
             conn = self._connect()
             try:
                 conn.executescript(_SCHEMA)
+                self._migrate_quality_column(conn)
                 conn.execute(
                     "INSERT INTO minute_meta(k, v) VALUES('schema_version', ?) "
                     "ON CONFLICT(k) DO UPDATE SET v=excluded.v",
@@ -165,6 +191,23 @@ class MinuteStore:
             finally:
                 conn.close()
         self._schema_ready = True
+
+    @staticmethod
+    def _migrate_quality_column(conn: sqlite3.Connection) -> None:
+        """老库（schema 3）补 ``quality`` 列，既有行回填 ``2``（tdx7709）。
+
+        主键 ``(code, period, bar_time)`` 不变；``ALTER TABLE ADD COLUMN`` 带
+        常量默认值，SQLite 直接给既有行填 2，不需要额外全表 UPDATE（该表量级
+        数百万行，回填写一遍代价不小）。
+        """
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(minute_bars)")}
+        if "quality" in cols:
+            return
+        conn.execute(
+            "ALTER TABLE minute_bars ADD COLUMN quality INTEGER NOT NULL "
+            "DEFAULT %d" % DEFAULT_QUALITY)
+        logger.info("分钟库已迁移：minute_bars 增列 quality（既有行回填 %d）",
+                    DEFAULT_QUALITY)
 
     def _bootstrap_day_stats(self, conn: sqlite3.Connection) -> None:
         """一次性把历史数据聚合成「票×日」计数（升级后只做一次）。
@@ -210,6 +253,16 @@ class MinuteStore:
             (name,)).fetchone()
         return row is not None
 
+    @staticmethod
+    def _has_column(conn: sqlite3.Connection, table: str,
+                    column: str) -> bool:
+        """列是否存在（老库未迁移时读路径据此降级，不抛「no such column」）。"""
+        try:
+            return any(row[1] == column
+                       for row in conn.execute("PRAGMA table_info(%s)" % table))
+        except sqlite3.Error:
+            return False
+
     def _refresh_day_stats(self, conn: sqlite3.Connection, code: str,
                            period: str, days: Sequence[str],
                            now: str) -> None:
@@ -240,38 +293,35 @@ class MinuteStore:
     # ------------------------------------------------------------------
 
     def upsert_bars(self, code: str, period: str,
-                    bars: Iterable[dict]) -> int:
-        """幂等写入；返回实际提交的行数。单次调用一个事务。
+                    bars: Iterable[dict], *,
+                    quality: Optional[int] = None,
+                    only_when_gap: bool = False,
+                    source: Optional[str] = None) -> int:
+        """幂等写入；返回实际变更的行数。单次调用一个事务。
 
         午休折叠在此统一出口完成（:func:`_fold_lunch_items`）：调用方（7709
         解析、快照合成、缺日/缺根回补）只管把拿到的 bar 交进来，不需要各自
         处理 11:30 / 13:00 两种标签。
+
+        质量闸（2026-12-25）：``quality`` 缺省取 :data:`DEFAULT_QUALITY`
+        （tdx7709=2），冲突更新带 ``WHERE excluded.quality >= minute_bars.quality``
+        —— 低质量永不覆盖高质量（快照合成行抹不掉真 bar），同质量重放幂等。
+        ``only_when_gap=True`` 时冲突直接 ``DO NOTHING``（只填缺口、不刷新已有行）。
         """
+        q = DEFAULT_QUALITY if quality is None else int(quality)
+        src = str(source or self.source)
+        items = _prepare_items(bars)
+        if not items:
+            return 0
+        conflict = ("ON CONFLICT(code, period, bar_time) DO NOTHING"
+                    if only_when_gap else _QUALITY_GUARDED_UPDATE)
+        sql = ("INSERT INTO minute_bars"
+               "(code, period, bar_time, open, high, low, close, volume,"
+               " amount, source, quality, updated_at) "
+               "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) " + conflict)
         now = _now_iso()
         code6 = str(code or "").strip()[:6]
         period = str(period or "1m")
-        items: List[dict] = []
-        for bar in bars or []:
-            bt = normalize_bar_time(bar)
-            if not bt:
-                continue
-            try:
-                close = float(bar.get("close"))
-            except (TypeError, ValueError):
-                continue
-            if close <= 0:
-                continue
-            items.append({
-                "bar_time": bt,
-                "open": _num(bar.get("open")),
-                "high": _num(bar.get("high")),
-                "low": _num(bar.get("low")),
-                "close": close,
-                "volume": int(_num(bar.get("volume")) or 0),
-                "amount": _num(bar.get("amount")),
-            })
-        if not items:
-            return 0
         self.ensure_schema()
         with _LOCK:
             conn = self._connect()
@@ -281,20 +331,12 @@ class MinuteStore:
                 rows = [
                     (code6, period, it["bar_time"],
                      it["open"], it["high"], it["low"], it["close"],
-                     it["volume"], it["amount"], self.source, now)
+                     it["volume"], it["amount"], src, q, now)
                     for it in items
                 ]
-                conn.executemany(
-                    "INSERT INTO minute_bars"
-                    "(code, period, bar_time, open, high, low, close, volume,"
-                    " amount, source, updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?) "
-                    "ON CONFLICT(code, period, bar_time) DO UPDATE SET "
-                    "open=excluded.open, high=excluded.high, low=excluded.low, "
-                    "close=excluded.close, volume=excluded.volume, "
-                    "amount=excluded.amount, source=excluded.source, "
-                    "updated_at=excluded.updated_at",
-                    rows,
-                )
+                before = conn.total_changes
+                conn.executemany(sql, rows)
+                written = conn.total_changes - before
                 self._refresh_day_stats(
                     conn, code6, period, sorted({row[2][:10] for row in rows}),
                     now)
@@ -304,7 +346,72 @@ class MinuteStore:
                 raise
             finally:
                 conn.close()
-        return len(rows)
+        return int(written)
+
+    def upsert_snapshot_bars(self, bars_by_code: Dict[str, Iterable[dict]], *,
+                             period: str = "1m",
+                             only_when_gap: bool = True) -> dict:
+        """快照合成 bar 批量落库（单事务、多票，质量恒为 ``QUALITY_SNAPSHOT``）。
+
+        与 :meth:`upsert_bars` 同一套校验与午休折叠（13:00 → 11:30，不加量），
+        差异只有三点：跨多票共用一个事务（合成器每批一次提交）；``source`` 固定
+        标 ``snapshot_synth``；``only_when_gap=True``（默认）时冲突 DO NOTHING，
+        只补缺口、不动任何已有行（已有行可能是质量更高的真 bar）。
+
+        返回 ``{"written": 实际写入行数, "skipped_existing": 已存在跳过行数,
+        "codes": 涉及票数}``。
+        """
+        stats = {"written": 0, "skipped_existing": 0, "codes": 0}
+        prepared: Dict[str, List[dict]] = {}
+        for code, bars in (bars_by_code or {}).items():
+            code6 = str(code or "").strip()[:6]
+            if not code6:
+                continue
+            items = _prepare_items(bars)
+            if items:
+                prepared.setdefault(code6, []).extend(items)
+        if not prepared:
+            return stats
+        conflict = ("ON CONFLICT(code, period, bar_time) DO NOTHING"
+                    if only_when_gap else _QUALITY_GUARDED_UPDATE)
+        sql = ("INSERT INTO minute_bars"
+               "(code, period, bar_time, open, high, low, close, volume,"
+               " amount, source, quality, updated_at) "
+               "VALUES(?,?,?,?,?,?,?,?,?,?,?,?) " + conflict)
+        now = _now_iso()
+        period = str(period or "1m")
+        self.ensure_schema()
+        with _LOCK:
+            conn = self._connect()
+            try:
+                before = conn.total_changes
+                submitted = 0
+                days: Dict[str, List[str]] = {}
+                for code6, items in prepared.items():
+                    items, folded = _fold_lunch_items(conn, code6, period, items)
+                    _log_lunch_fold(code6, folded)
+                    submitted += len(items)
+                    rows = [
+                        (code6, period, it["bar_time"],
+                         it["open"], it["high"], it["low"], it["close"],
+                         it["volume"], it["amount"], SNAPSHOT_SOURCE,
+                         QUALITY_SNAPSHOT, now)
+                        for it in items
+                    ]
+                    conn.executemany(sql, rows)
+                    days[code6] = sorted({row[2][:10] for row in rows})
+                stats["written"] = conn.total_changes - before
+                stats["skipped_existing"] = max(0, submitted - stats["written"])
+                stats["codes"] = len(prepared)
+                for code6, day_list in days.items():
+                    self._refresh_day_stats(conn, code6, period, day_list, now)
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
+        return stats
 
     # ------------------------------------------------------------------
     # 读
@@ -342,19 +449,23 @@ class MinuteStore:
                     with_meta: bool = False) -> List[dict]:
         """最近 ``count`` 根（升序）。
 
-        ``with_meta=True`` 时额外带 ``updated_at``（该行最后一次落库时刻）——
-        实盘优先读层据它判断「标签 <= 墙钟」的最后一根是否已定型（写入发生在
-        分钟结束前说明可能只含前半段数据）。
+        ``with_meta=True`` 时额外带 ``updated_at``（该行最后一次落库时刻）与
+        ``quality``（bar 质量档）——实盘优先读层据前者判断「标签 <= 墙钟」的最后
+        一根是否已定型（写入发生在分钟结束前说明可能只含前半段数据），据后者把
+        快照合成行（0）挡在判定之外。老库没迁移出 ``quality`` 列时按 ``2`` 兜底，
+        读路径不因未迁移而失败。
         """
         if not self.path.exists():
             return []
         n = max(int(count or 0), 1)
         conn = self._connect()
         try:
+            has_quality = self._has_column(conn, "minute_bars", "quality")
+            cols = "bar_time, open, high, low, close, volume, amount"
+            if with_meta:
+                cols += ", updated_at" + (", quality" if has_quality else "")
             rows = conn.execute(
-                "SELECT bar_time, open, high, low, close, volume, amount"
-                + (", updated_at" if with_meta else "") +
-                " FROM minute_bars WHERE code=? AND period=? "
+                "SELECT " + cols + " FROM minute_bars WHERE code=? AND period=? "
                 "ORDER BY bar_time DESC LIMIT ?",
                 (str(code)[:6], str(period), n),
             ).fetchall()
@@ -364,6 +475,9 @@ class MinuteStore:
         if with_meta:
             for bar, row in zip(bars, reversed(rows)):
                 bar["updated_at"] = row["updated_at"]
+                bar["quality"] = (
+                    int(row["quality"]) if "quality" in row.keys()
+                    else DEFAULT_QUALITY)
         return bars
 
     def bars_between(self, code: str, period: str, start: str,
@@ -869,6 +983,31 @@ def _num(value) -> Optional[float]:
     return v if v == v else None
 
 
+def _prepare_items(bars: Iterable[dict]) -> List[dict]:
+    """bar dict → 可写行（校验 stime/close；缺字段留 None / 0）。"""
+    items: List[dict] = []
+    for bar in bars or []:
+        bt = normalize_bar_time(bar)
+        if not bt:
+            continue
+        try:
+            close = float(bar.get("close"))
+        except (TypeError, ValueError):
+            continue
+        if close <= 0:
+            continue
+        items.append({
+            "bar_time": bt,
+            "open": _num(bar.get("open")),
+            "high": _num(bar.get("high")),
+            "low": _num(bar.get("low")),
+            "close": close,
+            "volume": int(_num(bar.get("volume")) or 0),
+            "amount": _num(bar.get("amount")),
+        })
+    return items
+
+
 def _row_to_bar(row: sqlite3.Row) -> dict:
     bt = str(row["bar_time"])
     stime = bt.replace("-", "").replace(" ", "").replace(":", "") + "00"
@@ -892,6 +1031,8 @@ def _range_bound(value: str, *, upper: bool) -> str:
 
 
 __all__ = [
-    "MinuteStore", "default_store_path", "normalize_bar_time",
-    "STORE_FILE_NAME",
+    "DEFAULT_QUALITY", "MIN_JUDGEABLE_QUALITY", "MinuteStore",
+    "QUALITY_NATIVE_LC1", "QUALITY_SNAPSHOT", "QUALITY_TDX7709",
+    "SNAPSHOT_SOURCE", "STORE_FILE_NAME", "default_store_path",
+    "normalize_bar_time",
 ]
