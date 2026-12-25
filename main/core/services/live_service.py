@@ -225,6 +225,8 @@ def session_minute_codes_provider(session_id: int, engine):
 
     成功时返回 ``{"codes": [...], "tiers": {code: "t0"/"t1"/"t2"}}``：档位与
     清单同一 DB 会话内一次算完，随清单同轮刷新（最迟 1 个 interval 生效）。
+    本轮拿不到策略周期（查询异常、或组合有票却读到空周期集合）时 ``tiers``
+    为 ``None``：下载器沿用上一轮档位，不把 unknown 当成「必须 60 秒」。
     **不**用引擎内存的 ``ctx.stock_pool`` 推代码集——PIT 下它会被放宽成历史
     全域，分层会直接失效。
     """
@@ -235,6 +237,10 @@ def session_minute_codes_provider(session_id: int, engine):
         positions: set = set()
         db = None
         pool_ok = True
+        # 本轮「策略周期是否拿得到」：拿不到（查询异常/空周期集合）时返回
+        # ``tiers: None``，下载器据此沿用上一轮档位，而不是把整池算成 unknown
+        # （= 必须 60 秒）。2026-12-25 14:15:57 一轮实测 unknown=506 即此类。
+        periods_ok = True
         try:
             db = SessionLocal()
             links = (
@@ -246,8 +252,20 @@ def session_minute_codes_provider(session_id: int, engine):
                 pool_codes = set(resolve_stock_codes(
                     db, link.portfolio_strategy_id))
                 codes.update(pool_codes)
-                rows.append((_portfolio_eval_periods(
-                    db, link.portfolio_strategy_id), pool_codes))
+                try:
+                    periods = _portfolio_eval_periods(
+                        db, link.portfolio_strategy_id)
+                except Exception:
+                    periods = None
+                    logger.warning(
+                        "分钟下载：取策略周期失败 (session %s portfolio %s)，"
+                        "本轮沿用上一轮档位", session_id,
+                        link.portfolio_strategy_id, exc_info=True)
+                if not periods and pool_codes:
+                    # 组合有票却一个周期都读不到：按「本轮不可用」处理，
+                    # 不能当成「所有策略都是 t0」。
+                    periods_ok = False
+                rows.append((periods or (), pool_codes))
         except Exception:
             pool_ok = False
             logger.warning(
@@ -274,12 +292,15 @@ def session_minute_codes_provider(session_id: int, engine):
                     "分钟下载：读会话持仓失败 (session %s)", session_id,
                     exc_info=True)
         codes.update(positions)
+        if not periods_ok:
+            return {"codes": sorted(codes), "tiers": None}
         try:
             from core.services.minute_download.tiers import build_tier_map
             tiers = build_tier_map(rows, positions)
-        except Exception:  # noqa: BLE001 — 档位只观测，失败按全 t0 兜底
-            logger.debug("分钟下载：档位计算失败，本轮按 t0 处理", exc_info=True)
-            tiers = {}
+        except Exception:  # noqa: BLE001 — 档位只观测，失败交给下载器沿用上一轮
+            logger.warning("分钟下载：档位计算失败，本轮沿用上一轮档位",
+                           exc_info=True)
+            tiers = None
         return {"codes": sorted(codes), "tiers": tiers}
 
     return _provider

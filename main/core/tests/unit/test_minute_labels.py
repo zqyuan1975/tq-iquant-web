@@ -7,11 +7,13 @@
 - 2026-11-24 `.lc1`：240 = 早盘 **119**（09:31..11:29）+ 午盘 **121**（13:00..15:00），
   13:00 承载 11:29–11:30；
 - 同日 TQ 1m：239 = 119 + 120，11:30 真缺（未落到 13:00）；
-- 同日自有库：241 = 120 + 121，11:30 与 13:00 是同一根的孪生。
+- 同日自有库：241 = 120 + 121，11:30 与 13:00 是同一根的孪生（修复前写入侧
+  不做归一；2026-12-25 复现：当日 196 根 = 119 + 13:00 起 77 根，缺 11:30）。
 
 这些用例锁住「不得按上午 120 + 下午 120 对称假设」「13:00 不丢根、不复制」
-「真缺要报缺口」「台账记录源级可解释缺口」四条口径。
+「写入侧唯一出口折叠」「真缺要报缺口」「台账记录源级可解释缺口」五条口径。
 """
+import sqlite3
 from datetime import date, datetime
 
 from core.engine.live.minute_labels import (
@@ -33,6 +35,25 @@ def _bar(text, close=10.0, volume=1000):
         "bar_time": text, "open": close, "high": close, "low": close,
         "close": close, "volume": volume, "amount": 0.0,
     }
+
+
+def _insert_raw(store, code, bars):
+    """绕过写侧归一直接插行（模拟修复前的存量：含 13:00 孪生行）。"""
+    store.ensure_schema()
+    con = sqlite3.connect(str(store.path))
+    try:
+        con.executemany(
+            "INSERT INTO minute_bars(code, period, bar_time, open, high, low,"
+            " close, volume, amount, source, updated_at)"
+            " VALUES(?,?,?,?,?,?,?,?,?,?,?)"
+            " ON CONFLICT(code, period, bar_time) DO UPDATE SET"
+            " close=excluded.close, volume=excluded.volume",
+            [(code, "1m", b["bar_time"], b["open"], b["high"], b["low"],
+              b["close"], b["volume"], b["amount"], "tdx7709",
+              "2026-11-24T15:00:00") for b in bars])
+        con.commit()
+    finally:
+        con.close()
 
 
 def _canonical(day=DAY, close=10.0, volume=1000):
@@ -96,6 +117,55 @@ def test_fold_keeps_both_when_1130_differs_and_flags_placeholder():
     assert len(out) == 240
     assert [b for b in out if b["bar_time"] == "2026-11-24 11:30"][0]["close"] == 10.0
     assert info["dropped"][0]["reason"] == "placeholder"
+
+
+# ---------------------------------------------------------------------------
+# 写入侧唯一出口：任何来源落库前都把 13:00 折叠成 11:30
+# ---------------------------------------------------------------------------
+
+def _labels_1m(store, code, day=DAY):
+    return [b["bar_time"][11:16] for b in
+            store.bars_between(code, "1m", day.isoformat(), day.isoformat())]
+
+
+def test_write_drops_1300_twin_and_keeps_1130(tmp_path):
+    """同批同时有 11:30 与 13:00 孪生 → 只落 11:30，量不累加（不多算一根）。"""
+    store = MinuteStore(tmp_path / "minute.sqlite3")
+    written = store.upsert_bars(
+        "688825", "1m", _canonical() + [_bar("2026-11-24 13:00")])
+    labels = _labels_1m(store, "688825")
+    assert len(labels) == 240 and written == 240
+    assert "13:00" not in labels and "11:30" in labels
+    assert labels.index("11:30") + 1 == labels.index("13:01")
+    day = store.day_stats("2026-11-24")
+    assert day["bars"] == 240          # 日统计同步（/health 读这张物化表）
+
+
+def test_write_relabels_lonely_1300_and_keeps_volume(tmp_path):
+    """只有 13:00（无 11:30）→ 改标为 11:30 保留，价/量原样。"""
+    store = MinuteStore(tmp_path / "minute.sqlite3")
+    assert store.upsert_bars("688825", "1m", _lc1_day()) == 240
+    labels = _labels_1m(store, "688825")
+    assert len(labels) == 240
+    assert "13:00" not in labels and labels.count("11:30") == 1
+    moved = [b for b in
+             store.bars_between("688825", "1m", "2026-11-24", "2026-11-24")
+             if b["bar_time"] == "2026-11-24 11:30"][0]
+    assert moved["close"] == 10.5 and moved["volume"] == 1168900
+
+
+def test_write_drops_lonely_1300_when_1130_already_stored(tmp_path):
+    """库内已有 11:30，后续轮只带来 13:00 → 丢 13:00，已存的 11:30 不被覆盖。"""
+    store = MinuteStore(tmp_path / "minute.sqlite3")
+    store.upsert_bars("688825", "1m", _canonical())
+    assert store.upsert_bars(
+        "688825", "1m", [_bar("2026-11-24 13:00", 10.9, 2000)]) == 0
+    rows = store.bars_between("688825", "1m", "2026-11-24", "2026-11-24")
+    assert len(rows) == 240
+    assert "13:00" not in [b["bar_time"][11:16] for b in rows]
+    kept = [b for b in rows if b["bar_time"] == "2026-11-24 11:30"][0]
+    assert kept["close"] == 10.0 and kept["volume"] == 1000
+
 
 
 # ---------------------------------------------------------------------------
@@ -191,8 +261,11 @@ def test_ledger_roundtrip_and_judgment_alignment(tmp_path):
 
 def test_downloader_scan_records_lunch_mapping_and_true_gap(tmp_path):
     store = MinuteStore(tmp_path / "minute.sqlite3")
-    store.upsert_bars("688825", "1m", _lc1_day())
+    # 688825：修复前的存量形态（13:00 承载 11:30），读侧/扫描必须识别为
+    # 「源级可解释缺口」而不是真缺。
+    _insert_raw(store, "688825", _lc1_day())
     store.upsert_bars("600000", "1m", _tq_day())
+
     svc = MinuteDownloadService(
         store=store,
         config=DownloadConfig(max_req_per_second=0),
@@ -223,14 +296,15 @@ def test_downloader_scan_records_lunch_mapping_and_true_gap(tmp_path):
 # ---------------------------------------------------------------------------
 
 def test_qc_aggregate_folds_twin_before_summing(tmp_path):
+    """读侧对「修复前存量」仍要折叠：13:00 孪生不得让 Σvolume 多算一根。"""
     store = MinuteStore(tmp_path / "minute.sqlite3")
-    store.upsert_bars("688825", "1m",
-                      _canonical() + [_bar("2026-11-24 13:00")])
+    _insert_raw(store, "688825", _canonical() + [_bar("2026-11-24 13:00")])
     agg = aggregate_1m_day(store, "688825", DAY)
     assert agg["bars"] == 240
     assert agg["volume"] == 240_000  # 孪生只算一次
     assert agg["folded"] == 1
     assert agg["last"] == "15:00"
+
 
 
 def test_qc_matches_daily_and_reports_both_sides_on_mismatch(tmp_path):

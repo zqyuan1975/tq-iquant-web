@@ -364,6 +364,7 @@ class MinuteDownloadService:
         self._tier_stats: dict = {}
         self._last_empty_warn = 0.0
         self._last_unavailable_warn = 0.0
+        self._last_tiers_warn = 0.0
         self._stats = {"requests": 0, "failed_requests": 0, "bars_written": 0}
         self._rounds = 0
         # 当日是否已跑过「历史缺口回填」轮（每日首轮做一次，其余轮只取最新 N 根）。
@@ -1028,14 +1029,22 @@ class MinuteDownloadService:
             return list(self._codes)
         # provider 契约二选一：``[code...]``（旧）或 ``{"codes": [...],
         # "tiers": {code: tier}}``（带档位）。缺 ``codes`` 视为本轮不可用。
+        # ``tiers`` 缺失/为空/``None`` 视为「本轮拿不到策略周期」：沿用上一轮
+        # 档位，不能把空档位当成「全 unknown（必须 60 秒）」（2026-12-25 实测
+        # 14:15:57 一轮 unknown=506 需60秒=100%，下一轮即恢复）。
         tiers: Optional[dict] = None
+        tiers_available = False
         if isinstance(raw, dict):
-            tiers = raw.get("tiers") if isinstance(raw.get("tiers"), dict) \
-                else {}
+            raw_tiers = raw.get("tiers")
             raw = raw.get("codes")
             if raw is None:
                 self._warn_codes_unavailable()
                 return list(self._codes)
+            if isinstance(raw_tiers, dict) and raw_tiers:
+                tiers = raw_tiers
+                tiers_available = True
+            else:
+                self._warn_tiers_unavailable()
         raw = list(raw)
         seen = set()
         codes = []
@@ -1054,8 +1063,10 @@ class MinuteDownloadService:
             return list(self._codes)
         self._codes = codes
         # 档位与清单同一轮一次性替换（不做跨轮缓存）：策略周期/池成分的改动
-        # 最迟 1 个 interval 生效，不需重启会话。
-        if tiers is not None:
+        # 最迟 1 个 interval 生效，不需重启会话。例外：本轮档位不可用（空/缺
+        # 键）时保留上一轮——空表会把整池算成 unknown（=必须 60 秒），是瞬时
+        # 故障被放大成口径错误的路径。
+        if tiers_available:
             self._tiers = tiers
         if not codes:
             self._warn_empty_codes()
@@ -1094,6 +1105,19 @@ class MinuteDownloadService:
         logger.warning(
             "分钟下载：本轮标的清单不可用（DB 未取到），沿用上一轮 %d 只",
             len(self._codes))
+
+    def _warn_tiers_unavailable(self) -> None:
+        """本轮拿不到策略周期 → 沿用上一轮档位（节流告警）。"""
+        now = time.monotonic()
+        if now - self._last_tiers_warn < 60:
+            return
+        self._last_tiers_warn = now
+        if self._tiers:
+            logger.warning(
+                "分钟下载：本轮策略周期不可用，档位沿用上一轮 %d 只（不按 "
+                "unknown/必须 60 秒重算）", len(self._tiers))
+        else:
+            logger.info("分钟下载：首次运行尚无档位历史，本轮按 t0 兜底")
 
     # ------------------------------------------------------------------
     # 单票下载

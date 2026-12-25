@@ -158,6 +158,57 @@ def test_session_provider_returns_codes_tiers(monkeypatch):
     }
 
 
+def test_session_provider_marks_tiers_unavailable_when_periods_fail(monkeypatch):
+    """周期查询异常 / 有票却读到空周期集合 → ``tiers: None``（沿用上一轮）。"""
+    from core.services import live_service
+
+    links = [SimpleNamespace(portfolio_strategy_id=1)]
+    engine = SimpleNamespace(portfolios=[])
+    monkeypatch.setattr(live_service, "SessionLocal", lambda: _FakeSession(links))
+    monkeypatch.setattr(
+        live_service, "resolve_stock_codes", lambda db, pid: {"600000"})
+
+    def _boom(db, pid):
+        raise RuntimeError("strategy table locked")
+
+    monkeypatch.setattr(live_service, "_portfolio_eval_periods", _boom)
+    payload = live_service.session_minute_codes_provider(1, engine)()
+    assert payload["codes"] == ["600000"]
+    assert payload["tiers"] is None
+
+    monkeypatch.setattr(live_service, "_portfolio_eval_periods",
+                        lambda db, pid: set())
+    payload = live_service.session_minute_codes_provider(1, engine)()
+    assert payload["codes"] == ["600000"]
+    assert payload["tiers"] is None
+
+    # 周期正常时仍按原契约给档位（不能把「瞬时不可用」写成常态）
+    monkeypatch.setattr(live_service, "_portfolio_eval_periods",
+                        lambda db, pid: {"15m"})
+    payload = live_service.session_minute_codes_provider(1, engine)()
+    assert payload["tiers"] == {"600000": TIER_T1}
+
+
+def test_transient_missing_tiers_keeps_previous_round_stats(tmp_path):
+    """瞬时失败那一轮的观测不得塌成 unknown（=必须 60 秒）。"""
+    codes = ["600000", "600001"]
+    feeds = [
+        {"codes": list(codes), "tiers": {"600000": "t0", "600001": "t1"}},
+        {"codes": list(codes), "tiers": {}},        # 瞬时拿不到周期
+        {"codes": list(codes), "tiers": None},      # provider 明确标记不可用
+    ]
+    svc = _service(tmp_path, lambda *a: [], codes=())
+    svc.codes_provider = \
+        lambda: feeds.pop(0) if feeds else {"codes": list(codes)}
+    first = svc.run_once()
+    assert (first["tiers"]["t0"], first["tiers"]["t1"],
+            first["tiers"]["unknown"]) == (1, 1, 0)
+    for _ in (0, 1):
+        summary = svc.run_once()
+        assert summary["tiers"]["unknown"] == 0
+        assert (summary["tiers"]["t0"], summary["tiers"]["t1"]) == (1, 1)
+
+
 def test_refresh_codes_parses_tiers_and_keeps_them_on_failure(tmp_path):
     svc = _service(tmp_path, lambda *a: [])
     payload = {"codes": ["600000", "600001"],
@@ -172,6 +223,42 @@ def test_refresh_codes_parses_tiers_and_keeps_them_on_failure(tmp_path):
     svc.codes_provider = lambda: None
     assert svc._refresh_codes() == ["600000", "600001"]
     assert svc._tier_of("600000") == "t2"
+
+
+def test_refresh_codes_keeps_previous_tiers_when_round_lacks_any(tmp_path):
+    """本轮拿不到策略周期（tiers 空/None/缺键）→ 沿用上一轮，不整池 unknown。
+
+    实测事故（2026-12-25 14:15:57）：一轮 ``t0=0 t1=0 t2=0 unknown=506
+    需60秒=100%``，下一轮即恢复——瞬时失败被放大成「全池必须 60 秒」。
+    """
+    svc = _service(tmp_path, lambda *a: [])
+    svc.codes_provider = lambda: {
+        "codes": ["600000", "600001"],
+        "tiers": {"600000": "t2", "600001": "t1"},
+    }
+    assert svc._refresh_codes() == ["600000", "600001"]
+    for payload in (
+        {"codes": ["600000", "600001"], "tiers": {}},
+        {"codes": ["600000", "600001"], "tiers": None},
+        ["600000", "600001"],                     # 旧契约：压根没有档位
+    ):
+        svc.codes_provider = lambda p=payload: p
+        assert svc._refresh_codes() == ["600000", "600001"]
+        assert svc._tier_of("600000") == "t2"
+        assert svc._tier_of("600001") == "t1"
+        stats = tier_plan(svc._codes, svc._tiers, 60)
+        assert (stats["t0"], stats["t1"], stats["unknown"]) == (0, 1, 0)
+        assert stats["must60"] == 0
+
+
+def test_first_run_without_history_falls_back_to_t0(tmp_path):
+    """真正首次运行且无历史档位时才按 t0 兜底（保守：宁可多拉）。"""
+    svc = _service(tmp_path, lambda *a: [])
+    svc.codes_provider = lambda: {"codes": ["600000"], "tiers": None}
+    assert svc._refresh_codes() == ["600000"]
+    assert svc._tier_of("600000") == TIER_T0
+    assert tier_plan(svc._codes, svc._tiers, 60)["unknown"] == 1
+
 
 
 # ----------------------------------------------------------------------

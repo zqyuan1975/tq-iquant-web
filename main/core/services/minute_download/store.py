@@ -4,7 +4,9 @@
 - 主键 ``(code, period, bar_time)``，``bar_time`` 为 ``YYYY-MM-DD HH:MM``；
 - 价格为**不复权原始价**；``volume`` 单位为**股**；
 - 只写本库，绝不触碰通达信 ``vipdoc``；
-- 5m 一律由 1m 聚合（``aggregate_5m``），不双写，避免两套真值。
+- 5m 一律由 1m 聚合（``aggregate_5m``），不双写，避免两套真值；
+- 13:00 不是 A 股有效 1m 标签：``upsert_bars`` 写入前统一折叠成 11:30
+  （见 :func:`_fold_lunch_items`），任何来源都不应把 13:00 落库。
 
 路径解析优先级：``TQ_MINUTE_STORE_PATH`` 环境变量 > 配置
 ``live.minute_download.store_path`` > ``<app_base>/data/minute_store.sqlite3``。
@@ -239,11 +241,16 @@ class MinuteStore:
 
     def upsert_bars(self, code: str, period: str,
                     bars: Iterable[dict]) -> int:
-        """幂等写入；返回实际提交的行数。单次调用一个事务。"""
-        rows = []
+        """幂等写入；返回实际提交的行数。单次调用一个事务。
+
+        午休折叠在此统一出口完成（:func:`_fold_lunch_items`）：调用方（7709
+        解析、快照合成、缺日/缺根回补）只管把拿到的 bar 交进来，不需要各自
+        处理 11:30 / 13:00 两种标签。
+        """
         now = _now_iso()
         code6 = str(code or "").strip()[:6]
         period = str(period or "1m")
+        items: List[dict] = []
         for bar in bars or []:
             bt = normalize_bar_time(bar)
             if not bt:
@@ -254,20 +261,29 @@ class MinuteStore:
                 continue
             if close <= 0:
                 continue
-            rows.append((
-                code6, period, bt,
-                _num(bar.get("open")), _num(bar.get("high")),
-                _num(bar.get("low")), close,
-                int(_num(bar.get("volume")) or 0),
-                _num(bar.get("amount")),
-                self.source, now,
-            ))
-        if not rows:
+            items.append({
+                "bar_time": bt,
+                "open": _num(bar.get("open")),
+                "high": _num(bar.get("high")),
+                "low": _num(bar.get("low")),
+                "close": close,
+                "volume": int(_num(bar.get("volume")) or 0),
+                "amount": _num(bar.get("amount")),
+            })
+        if not items:
             return 0
         self.ensure_schema()
         with _LOCK:
             conn = self._connect()
             try:
+                items, folded = _fold_lunch_items(conn, code6, period, items)
+                _log_lunch_fold(code6, folded)
+                rows = [
+                    (code6, period, it["bar_time"],
+                     it["open"], it["high"], it["low"], it["close"],
+                     it["volume"], it["amount"], self.source, now)
+                    for it in items
+                ]
                 conn.executemany(
                     "INSERT INTO minute_bars"
                     "(code, period, bar_time, open, high, low, close, volume,"
@@ -754,6 +770,95 @@ def _bucket_start(t: datetime) -> datetime:
     elapsed = int((t - anchor).total_seconds() // 60)
     idx = max((elapsed - 1) // 5, 0)
     return anchor + timedelta(minutes=idx * 5)
+
+
+#: 午休边界：13:00 不是有效 1m 标签（下午首根是 13:01），只可能承载
+#: 「11:29–11:30」这一分钟；11:30 才是该分钟的标准标签。
+LUNCH_BOUNDARY_HHMM = "13:00"
+MORNING_END_HHMM = "11:30"
+
+
+def _fold_lunch_items(conn: sqlite3.Connection, code6: str, period: str,
+                      items: List[dict]) -> tuple[List[dict], dict]:
+    """把 13:00 行折叠成 11:30 —— 写入侧的唯一归一出口。
+
+    规则（与读取侧 ``minute_labels.fold_lunch_labels`` 同口径）::
+
+    1. 13:00 从来不是 A 股有效 1m 标签，它只承载「11:29–11:30」这一分钟；
+    2. 同日已有 11:30（本批或库内）→ **丢弃 13:00，成交量不累加**：两者是同一
+       根的孪生，相加会多算一根（历史事故：2026-11-24 实测 Σvolume 多算
+       1,168,900 股，见 ``qc.py`` 模块注释）；
+    3. 同日没有 11:30 → 把 13:00 **改标为 11:30 保留**（价/量就是该分钟的），
+       不能丢根。
+
+    返回 ``(折叠后的 items, {"dropped": [...], "relabeled": [...]})``。
+    """
+    slots: Dict[str, Dict[str, int]] = {}
+    for idx, item in enumerate(items):
+        hhmm = item["bar_time"][11:16]
+        if hhmm in (MORNING_END_HHMM, LUNCH_BOUNDARY_HHMM):
+            slots.setdefault(item["bar_time"][:10], {})[hhmm] = idx
+    out = list(items)
+    skip: set = set()
+    dropped: List[dict] = []
+    relabeled: List[dict] = []
+    for day in sorted(slots):
+        day_slots = slots[day]
+        lunch_idx = day_slots.get(LUNCH_BOUNDARY_HHMM)
+        if lunch_idx is None:
+            continue
+        lunch = items[lunch_idx]
+        morning_idx = day_slots.get(MORNING_END_HHMM)
+        if morning_idx is not None:
+            reason = ("duplicate_1130"
+                      if _same_ohlcv(items[morning_idx], lunch) else "placeholder")
+        elif _bar_exists(conn, code6, period,
+                         "%s %s" % (day, MORNING_END_HHMM)):
+            reason = "existing_1130"
+        else:
+            out[lunch_idx] = dict(
+                lunch, bar_time="%s %s" % (day, MORNING_END_HHMM))
+            relabeled.append({"day": day, "from": LUNCH_BOUNDARY_HHMM,
+                              "to": MORNING_END_HHMM})
+            continue
+        skip.add(lunch_idx)
+        dropped.append({"day": day, "reason": reason,
+                        "volume": lunch["volume"]})
+    return ([it for idx, it in enumerate(out) if idx not in skip],
+            {"dropped": dropped, "relabeled": relabeled})
+
+
+def _log_lunch_fold(code6: str, info: dict) -> None:
+    """折叠结果落日志：改标是补回真根（info），丢行只在异常值时告警。"""
+    for item in info.get("relabeled") or []:
+        logger.info("分钟 13:00 改标为 11:30：code=%s day=%s",
+                    code6, item["day"])
+    for item in info.get("dropped") or []:
+        if item["reason"] == "placeholder":
+            logger.warning(
+                "分钟 13:00 与 11:30 并存但值不同，按口径丢 13:00："
+                "code=%s day=%s 丢弃量=%s", code6, item["day"], item["volume"])
+        else:
+            logger.debug("分钟 13:00 已按口径丢弃：code=%s %s",
+                         code6, item)
+
+
+def _bar_exists(conn: sqlite3.Connection, code6: str, period: str,
+                bar_time: str) -> bool:
+    row = conn.execute(
+        "SELECT 1 FROM minute_bars WHERE code=? AND period=? AND bar_time=? "
+        "LIMIT 1", (code6, period, bar_time)).fetchone()
+    return row is not None
+
+
+def _same_ohlcv(a: dict, b: dict) -> bool:
+    """两根 1m 是否同一根（价 4 位、量整数容差 1 股）。"""
+    for key in ("open", "high", "low", "close"):
+        left = a.get(key) or 0.0
+        right = b.get(key) or 0.0
+        if abs(float(left) - float(right)) > 1e-4:
+            return False
+    return abs(float(a.get("volume") or 0) - float(b.get("volume") or 0)) <= 1.0
 
 
 def _num(value) -> Optional[float]:
