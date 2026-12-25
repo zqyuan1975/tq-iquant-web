@@ -178,6 +178,13 @@ live:
   execution_stall_seconds: 180
   bridge_timeout_seconds: 90
   market_data_stall_seconds: 180
+  # 通道离线（行情停滞超过 market_data_stall_seconds / 客户端掉线 / 桥不可达，
+  # 由 EngineWatchdog 判定）期间「停买不停卖」：买入方向（开仓/加仓/信号/外部文件/
+  # 14:50 提前轮）一律不提交，只落一条 offline_buy_blocked 决策事件；卖出方向
+  # （风控止损/止盈/移动止损/时间止损/公式卖出）不受影响照常报单。通道恢复
+  # （channel_recovered）后自动放行，无需人工干预。false = 与改动前一致（只告警）。
+  channel_offline:
+    block_buys: true
   # 信号判定维度：period_close（默认，周期末根确认）/ dynamic（仅 1w/1mon，只预警不下单）
   period_signal_mode: period_close
   # 提前信号残量次日续做（默认关）。false = 与回测对齐的现有语义：14:50 提前轮

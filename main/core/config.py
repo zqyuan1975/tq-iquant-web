@@ -433,6 +433,13 @@ def _defaults() -> dict:
             "execution_stall_seconds": 180,
             "bridge_timeout_seconds": 90,
             "market_data_stall_seconds": 180,
+            # 方案 B（2026-12-25）：通道离线（行情停滞/客户端掉线/桥不可达，
+            # 由 EngineWatchdog 判定）期间**停买不停卖**。block_buys 默认开：
+            # 买入（开仓/加仓/信号/外部文件/14:50 提前轮）一律不提交，只落一条
+            # offline_buy_blocked 决策事件；卖出（风控止损/止盈/移动止损/时间止损/
+            # 公式卖出）不受影响照常报单。通道恢复后自动放行，无需人工干预。
+            # 显式 false = 行为与改动前一致（只告警，照常下单）。
+            "channel_offline": {"block_buys": True},
             # 2026-11-26（方案 B）：盘后对账重锚。交易日收盘后把基准/昨收/末值对齐到
             # 当日真实总资产，峰值取 max(旧峰值, 当前净值) 不回撤，用于把人工干预或
             # 外部成交造成的真实-虚拟偏差每天归零。默认关闭；仅当当日账户快照存在且
@@ -1191,6 +1198,29 @@ def pending_risk_close_enabled(cfg: Optional[dict] = None) -> bool:
         return bool(value)
     except Exception:  # noqa: BLE001 — 配置坏了也不阻断（按关闭处理）
         return False
+
+
+def channel_offline_block_buys(cfg: Optional[dict] = None) -> bool:
+    """通道离线期间「停买不停卖」开关（``config.live.channel_offline.block_buys``）。
+
+    方案 B（2026-12-25）：``EngineWatchdog`` 判定行情停滞/客户端掉线/桥不可达时，
+    买入方向（开仓/加仓/信号/外部文件/14:50 提前轮）一律不提交，卖出照常报单。
+    **默认 True，键缺失按开启处理**；显式 false 时行为与改动前一致（只告警）。
+    """
+    try:
+        cfg = load_config() if cfg is None else cfg
+        live = (cfg or {}).get("live") or {}
+        section = live.get("channel_offline") if isinstance(live, dict) else None
+        if not isinstance(section, dict):
+            return True  # 整段缺失：默认开
+        value = section.get("block_buys", True)
+        if value is None:
+            return True
+        if isinstance(value, str):
+            return value.strip().lower() not in ("0", "false", "no", "off")
+        return bool(value)
+    except Exception:  # noqa: BLE001 — 配置坏了不阻断交易（按默认开处理）
+        return True
 
 
 def iquant_live_port_mismatch(cfg: Optional[dict] = None) -> Optional[str]:

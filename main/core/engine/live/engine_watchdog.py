@@ -434,6 +434,8 @@ class EngineWatchdog:
     def _scan_one(self, now: datetime, session_id: int, engine: object) -> None:
         if not getattr(engine, "_running", False):
             self._clear_session(session_id)
+            # 会话已停：清降级标志（先清告警态，否则「仍有规则告警」会阻止清除）
+            self._clear_engine_offline(engine, session_id, "session_stopped")
             self._owner_mismatch.pop(session_id, None)
             return
         started = getattr(engine, "_started_at", None)
@@ -936,6 +938,11 @@ class EngineWatchdog:
         state = self._states.setdefault(
             key, {"alerted": False, "last_alert_mono": 0.0})
         mono = self._mono()
+        # 方案 B（2026-12-25）：把通道离线态写到引擎实例（``_channel_offline``），
+        # 下单侧据此「停买不停卖」。每轮扫描都用最新停滞时长刷新（重复周期内
+        # 不再告警，但引擎读到的秒数不能停在首次判定那一刻）。
+        if signal.rule in _CHANNEL_RULES:
+            self._set_engine_offline(engine, session_id, channel, signal)
         if state["alerted"] and mono - state["last_alert_mono"] < self._repeat:
             return
         first = not state["alerted"]
@@ -978,6 +985,59 @@ class EngineWatchdog:
                 message=("通道离线：%s（会话 %s，判据=%s，已持续 %d 秒）%s"
                          % (channel, session_id, signal.rule,
                             int(signal.seconds), signal.message)))
+
+    def _set_engine_offline(self, engine: object, session_id: int, channel: str,
+                            signal: StallSignal) -> None:
+        """把「通道离线/行情停滞」态写到引擎实例（方案 B：停买不停卖）。
+
+        只写内存态（引擎下单侧读 ``_channel_offline``），落库/外发仍由
+        ``_persist_channel_event``/``notify`` 负责；写失败只记日志，绝不影响
+        监控与交易。同一规则持续离线时保留首次 ``since``，只刷新停滞秒数。
+        """
+        try:
+            prev = getattr(engine, "_channel_offline", None)
+            since = self._now()
+            if (isinstance(prev, dict) and prev.get("active")
+                    and prev.get("rule") == signal.rule):
+                since = prev.get("since") or since
+            setattr(engine, "_channel_offline", {
+                "active": True,
+                "rule": signal.rule,
+                "channel": channel,
+                "seconds": float(signal.seconds),
+                "since": since,
+                "message": signal.message,
+            })
+        except Exception:  # noqa: BLE001 — 观测/降级标志写失败不影响扫描
+            logger.exception(
+                "engine watchdog: 写引擎离线降级标志失败 (session %s)", session_id)
+
+    def _clear_engine_offline(self, engine: object, session_id: int,
+                              rule: str) -> None:
+        """清除引擎上的通道离线降级标志（恢复即自动放行买入）。
+
+        同一会话仍有其它通道类规则在告警时保留标志——仍属离线，不能提前解除
+        「停买」。``engine`` 已不在注册表（会话停止）时也照常清，避免下次误判。
+        """
+        try:
+            state = getattr(engine, "_channel_offline", None)
+            if not isinstance(state, dict) or not state.get("active"):
+                return
+            if self._session_channel_alerted(session_id):
+                return
+            setattr(engine, "_channel_offline", None)
+            logger.info(
+                "通道离线降级解除（规则 %s，会话 %s）：买入恢复放行", rule, session_id)
+        except Exception:  # noqa: BLE001
+            logger.exception(
+                "engine watchdog: 清引擎离线降级标志失败 (session %s)", session_id)
+
+    def _session_channel_alerted(self, session_id: int) -> bool:
+        """该会话是否仍有任一通道类规则处于告警态。"""
+        return any(
+            key[0] == session_id and key[1] in _CHANNEL_RULES
+            and bool(state.get("alerted"))
+            for key, state in list(self._states.items()))
 
     def _persist_channel_event(self, session_id: int, channel: str, rule: str,
                                *, online: bool, seconds: float = 0.0,
@@ -1022,6 +1082,9 @@ class EngineWatchdog:
                 session_id, channel, rule, online=True, seconds=seconds,
                 message=("通道恢复：%s（会话 %s，判据=%s，已持续 %d 秒）"
                          % (channel, session_id, rule, int(seconds))))
+            # 方案 B：恢复即清引擎离线降级标志，买入自动放行（无需人工干预）。
+            # 同会话其它通道规则仍在告警时保留标志（不提前解除停买）。
+            self._clear_engine_offline(engine, session_id, rule)
         # 告警外发（旁路）：通道恢复（warn 级别，默认 min_level 下可见）
         notify(
             "warn", "通道恢复", message,

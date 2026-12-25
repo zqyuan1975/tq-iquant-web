@@ -179,7 +179,7 @@ from .capital_shadow import build_shadow_payload
 from .capital_enforce import portfolio_delta, release_all
 from .capital_reconcile import reconcile as reconcile_capital
 from .regime import CausalRegimeTracker
-from ..config import load_config, pending_risk_close_enabled
+from ..config import load_config, pending_risk_close_enabled, channel_offline_block_buys
 from ..services.notify_service import notify
 from core.models import (
     LiveAccountPositionSnapshot, LiveAccountSnapshot, LiveCashFlow,
@@ -1358,6 +1358,13 @@ class LiveEngine:
         # M1 半自动审批队列（2026-11-18）：manual 模式下开仓类新单不直接下发，
         # 先入 live_approval_queue 等人工批准。配置惰性读取（缺键回退默认）。
         self._approval_cfg_cache: Optional[dict] = None
+        # 方案 B（2026-12-25）：通道离线（行情停滞/客户端掉线/桥不可达）期间
+        # 「停买不停卖」的会话级降级标志。由 EngineWatchdog 判定离线时写入本实例、
+        # 判定恢复（channel_recovered）时置 None——买入自动放行，无需人工干预。
+        # 结构：{active, rule, channel, seconds, since, message}；None = 在线。
+        self._channel_offline: Optional[dict] = None
+        # 开关 live.channel_offline.block_buys（默认开；惰性读取并缓存）
+        self._channel_offline_block_cfg: Optional[bool] = None
         # 批准路径最近一次真正提交的 live_orders.id（None=被闸门拦下）
         self._approval_submitted_id: Optional[int] = None
         # 人工操作节流：action_type -> 上次成功时刻（monotonic）
@@ -16559,6 +16566,64 @@ class LiveEngine:
                 return True
         return False
 
+    def _offline_blocks_buys(self) -> bool:
+        """通道离线期间是否拦截买入（``live.channel_offline.block_buys``，默认开）。"""
+        if self._channel_offline_block_cfg is None:
+            self._channel_offline_block_cfg = channel_offline_block_buys()
+        return bool(self._channel_offline_block_cfg)
+
+    @staticmethod
+    def _order_origin(order: OrderEvent) -> str:
+        """买入来源标签（离线拦截事件用）：外部文件/人工/拆单/续做/审批/信号。"""
+        if getattr(order, "_external_signal", False):
+            return "external_file"
+        if getattr(order, "_manual_order", False):
+            return "manual"
+        if getattr(order, "_split_child", False):
+            return "split_child"
+        if (getattr(order, "_requote", False)
+                or getattr(order, "_requeued_for_retry", False)
+                or int(getattr(order, "_deferred_retry_count", 0) or 0) > 0):
+            return "retry"
+        if getattr(order, "_approval_passed", False):
+            return "approval"
+        return "signal"
+
+    def _block_buy_when_offline(self, portfolio: Portfolio,
+                                order: OrderEvent) -> bool:
+        """方案 B：通道离线期间**停买不停卖**（返回 True = 已拦下并留痕）。
+
+        判据由 ``EngineWatchdog`` 写到本实例（``_channel_offline``；判定离线时写、
+        ``channel_recovered`` 时清），行情停滞/客户端掉线/桥不可达都算离线：此时
+        最新价不可信，买入（开仓/加仓/信号/外部文件/14:50 提前轮）一律不提交，
+        只落一条 ``offline_buy_blocked`` 决策事件（代码/方向/来源/停滞秒数）。
+        **卖出方向不受影响**（风控止损/止盈/移动止损/时间止损/公式卖出照常报单）：
+        行情停滞时阻断卖出等于让风控失效，比按陈旧价成交更危险。
+        开关 ``live.channel_offline.block_buys`` 默认开，键缺失按开处理。
+        """
+        if order.trade_type != TradeType.BUY:
+            return False
+        state = getattr(self, "_channel_offline", None)
+        if not isinstance(state, dict) or not state.get("active"):
+            return False
+        if not self._offline_blocks_buys():
+            return False
+        rule = str(state.get("rule") or "channel_offline")
+        stalled = int(float(state.get("seconds") or 0.0))
+        message = (
+            "通道离线期间买入不提交（停买不停卖）：%s %s 来源=%s 判据=%s 停滞=%ds"
+            % (order.stock_code, order.trade_type.value, self._order_origin(order),
+               rule, stalled))
+        self._rec_live(
+            "offline_buy_blocked", "block", portfolio, order,
+            param_name=("channel_offline:%s" % rule)[:40],
+            param_value=float(stalled),
+            message=message,
+        )
+        logger.warning("%s (session %s)", message, self.session_id)
+        order._submit_reason = "通道离线（%s）期间停买" % rule
+        return True
+
     def _submit_one_order(
         self,
         db: Session,
@@ -16595,6 +16660,11 @@ class LiveEngine:
         # 此后任何闸门/拆单/残量 chunk 都保留该值不覆盖；落库到 orig_quantity。
         if not int(getattr(order, "target_quantity", 0) or 0):
             order.target_quantity = int(order.quantity)
+        # 方案 B（2026-12-25）：通道离线（行情停滞/客户端掉线/桥不可达）期间
+        # **停买不停卖**——买入一律不提交（只落 offline_buy_blocked 事件），
+        # 卖出照常走完后续闸门提交；watchdog 恢复后标志自动清除即放行。
+        if self._block_buy_when_offline(portfolio, order):
+            return
         # 每单价型覆盖（P4）：deferred 放行按单下发 limit，未显式传参时取订单上
         # 的标记（None = 通道按配置默认，盘中单不受影响）。
         if price_type is None:
