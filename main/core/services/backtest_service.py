@@ -7400,6 +7400,20 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
     else:
         accounting_mode = signal_mode = dividend_mode
 
+    # 每日参与率 × 复权口径互斥（2026-12-25）：参与率的切片价来自**原始分钟文件**
+    # （.lc1/.lc5 恒为不复权），而 prev_close 来自本次回测的复权 K 线；front/back/
+    # dual 会把「前收」与「成交价」放进两个价格空间——脏根上下限（前收×0.5、
+    # 前收×(1+涨跌停)）、涨跌停夹取、冲击成本参与率全部错配且不会报错。
+    # 故参与率开启时只允许 exact；非 exact 在取数/落库之前直接拒绝（路由层转 400），
+    # 绝不静默按错配口径跑出一份看似正常的账面结果。
+    _p_cfg = resolve_participation(req, ps)
+    if _p_cfg["enabled"] and dividend_mode != "exact":
+        raise ValueError(
+            "每日参与率模型只支持 dividend_mode=exact（不复权真实价 + 公司行为记账）："
+            "参与率按原始分钟成交价切片，而 %s 复权 K 线给出的前收不在同一价格空间，"
+            "脏根过滤/涨跌停校验/冲击成本会全部错配。请改用 exact 重跑，"
+            "或关闭「每日参与率」开关（回退常规成交）" % dividend_mode)
+
     # B6 考核口径：读请求参数，非法值回退 absolute（保持默认行为 + 防脏数据）
     evaluation_profile = getattr(req, "evaluation_profile", "absolute") or "absolute"
     if evaluation_profile not in ACCEPTANCE_PROFILES:
@@ -7809,7 +7823,7 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
             portfolio.capacity_impact_k = capacity_impact_k
         # 每日参与率 + 跨日累积（2026-12-23，默认关）：run 级显式 > 组合级新列。
         # 关闭时不改任何字段 → 引擎不建 book、不读分钟文件，撮合逐位等于旧行为。
-        _p_cfg = resolve_participation(req, ps)
+        # ``_p_cfg`` 已在取数前算好（参与率 × 复权口径互斥校验），此处直接复用。
         portfolio.daily_participation_enabled = bool(_p_cfg["enabled"])
         # B（2026-12-25，默认关）：T+1 待平仓状态机（config.tq_trade.
         # pending_risk_close_enabled）。关闭时引擎不写不读状态，逐字等于旧行为。

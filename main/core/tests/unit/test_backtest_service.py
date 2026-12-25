@@ -5338,6 +5338,43 @@ def test_run_backtest_rejects_hybrid_without_time_stop_bars(db_session):
     assert db_session.query(BacktestRecord).count() == 0
 
 
+def test_run_backtest_rejects_participation_with_non_exact_dividend(db_session):
+    """参与率 × 非 exact 复权：入口拒绝（路由层 400），不落 running 记录。
+
+    参与率切片价来自原始分钟文件（不复权），prev_close 来自复权 K 线 →
+    front/back/dual 下脏根过滤/涨跌停/冲击成本全部错配，必须显式拒绝。
+    """
+    ps, _ = _seed(db_session)
+    ps.daily_participation_enabled = True
+    db_session.commit()
+    for mode in ("front", "back", "dual"):
+        with pytest.raises(ValueError) as err:
+            svc.run_backtest(db_session, ps, _req(dividend_mode=mode))
+        assert "exact" in str(err.value) and "参与率" in str(err.value)
+    assert db_session.query(BacktestRecord).count() == 0
+
+
+def test_run_backtest_allows_participation_with_exact(db_session, monkeypatch):
+    """参与率 + exact（默认复权）不触发互斥拒绝，主链继续走到取数。"""
+    ps, _ = _seed(db_session)
+    ps.daily_participation_enabled = True
+    db_session.commit()
+    called = {}
+
+    class _Reached(RuntimeError):
+        pass
+
+    def _stop(*args, **kwargs):
+        called["hit"] = True
+        raise _Reached()
+
+    monkeypatch.setattr(svc, "build_klines", _stop)
+    monkeypatch.setattr(svc, "resolve_minute_root", lambda: None)
+    with pytest.raises(_Reached):
+        svc.run_backtest(db_session, ps, _req(dividend_mode="exact"))
+    assert called.get("hit") is True
+
+
 def _exit_trade(sid, code, tt, name, price, qty, dt, commission=Decimal("0")):
     return SimpleNamespace(
         strategy_id=sid, stock_code=code, trade_type=tt, signal_name=name,
