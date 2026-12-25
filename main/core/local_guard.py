@@ -16,6 +16,10 @@
 """
 from typing import Iterable, Optional
 
+import threading
+import time
+from pathlib import Path
+
 from starlette.responses import JSONResponse
 
 #: 允许的主机名（不含端口）
@@ -63,6 +67,55 @@ def guard_enabled(config: Optional[dict] = None) -> bool:
     return bool(section.get("local_only_guard"))
 
 
+#: 配置缓存 TTL（秒）：取不到配置文件 mtime/size 时的兜底失效间隔。
+GUARD_CACHE_TTL_SECONDS = 5.0
+_CACHE_LOCK = threading.Lock()
+#: {"checked_at": monotonic 时刻, "stamp": 配置文件 (路径, mtime_ns, size), "enabled": bool}
+_CACHE: dict = {"checked_at": None, "stamp": None, "enabled": True}
+
+
+def _config_stamp():
+    """当前配置文件的 (路径, mtime_ns, size)；取不到返回 None。"""
+    try:
+        from core.config import _default_config_path
+
+        path = Path(_default_config_path())
+        stat = path.stat()
+        return (str(path), int(stat.st_mtime_ns), int(stat.st_size))
+    except Exception:  # noqa: BLE001 — 无配置文件/属性不可用 → 交给 TTL 兜底
+        return None
+
+
+def reset_guard_cache() -> None:
+    """清空配置缓存（测试与热重载用）。"""
+    with _CACHE_LOCK:
+        _CACHE.update(checked_at=None, stamp=None, enabled=True)
+
+
+def guard_enabled_cached(*, ttl: float = GUARD_CACHE_TTL_SECONDS,
+                         now: Optional[float] = None) -> bool:
+    """带缓存的 :func:`guard_enabled`（中间件每请求调用，避免重复解析 YAML）。
+
+    中间件此前每个 HTTP 请求都 ``load_config()``：读盘 + YAML 解析 + 与默认值
+    深度合并，SSE/health 轮询下是纯浪费。这里按「配置文件 mtime_ns + size」失效
+    ——改配置后**立刻**重新解析；取不到文件属性时退回 ``ttl`` 兜底（默认 5s），
+    保证「改配置后能及时生效」且不会永久用旧值。配置内容未变时只解析一次。
+    """
+    ttl = float(GUARD_CACHE_TTL_SECONDS if ttl is None else ttl)
+    now_value = time.monotonic() if now is None else float(now)
+    stamp = _config_stamp()
+    with _CACHE_LOCK:
+        checked_at = _CACHE["checked_at"]
+        if (checked_at is not None
+                and now_value - float(checked_at) < ttl
+                and (stamp is None or stamp == _CACHE["stamp"])):
+            return bool(_CACHE["enabled"])
+    enabled = guard_enabled()
+    with _CACHE_LOCK:
+        _CACHE.update(checked_at=now_value, stamp=stamp, enabled=enabled)
+    return enabled
+
+
 def _reject(message: str) -> JSONResponse:
     return JSONResponse(
         status_code=403,
@@ -98,7 +151,11 @@ def check_request(method: str, headers: Iterable, *,
 
 
 class LocalOnlyGuardMiddleware:
-    """ASGI 中间件：本机 Host / 同源写请求之外一律 403。"""
+    """ASGI 中间件：本机 Host / 同源写请求之外一律 403。
+
+    开关读 ``guard_enabled_cached``（配置解析结果按「文件 mtime/size + 短 TTL」
+    缓存），每请求不再重复解析 config.yaml；改配置仍会立即生效。
+    """
 
     def __init__(self, app):
         self.app = app
@@ -108,7 +165,7 @@ class LocalOnlyGuardMiddleware:
             return await self.app(scope, receive, send)
         response = check_request(
             scope.get("method", ""), scope.get("headers") or [],
-            enabled=guard_enabled())
+            enabled=guard_enabled_cached())
         if response is None:
             return await self.app(scope, receive, send)
         await response(scope, receive, send)

@@ -76,6 +76,100 @@ def test_guard_enabled_reads_config_with_default_on():
     assert local_guard.guard_enabled({"server": None}) is True
 
 
+def _counting_load(monkeypatch):
+    """把 config.load_config 换成计数器（统计真实解析次数）。"""
+    from core import config as cfgmod
+
+    calls = []
+    real = cfgmod.load_config
+
+    def counting(*args, **kwargs):
+        calls.append(1)
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(cfgmod, "load_config", counting)
+    return calls
+
+
+def test_guard_enabled_cached_reuses_parse(monkeypatch, tmp_path):
+    """命中缓存时不再重复解析配置（此前每请求一次 load_config）。"""
+    from core import config as cfgmod
+
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("server:\n  local_only_guard: false\n", encoding="utf-8")
+    monkeypatch.setattr(cfgmod, "_default_config_path", lambda: cfg)
+    calls = _counting_load(monkeypatch)
+    local_guard.reset_guard_cache()
+
+    assert local_guard.guard_enabled_cached(now=100.0) is False
+    assert local_guard.guard_enabled_cached(now=101.0) is False
+    assert local_guard.guard_enabled_cached(now=102.0) is False
+    assert len(calls) == 1
+    local_guard.reset_guard_cache()
+
+
+def test_guard_enabled_cached_invalidated_by_config_change(monkeypatch, tmp_path):
+    """改配置文件（mtime/size 变）→ 立即失效重读，不等到 TTL。"""
+    import os
+
+    from core import config as cfgmod
+
+    cfg = tmp_path / "config.yaml"
+    cfg.write_text("server:\n  local_only_guard: true\n", encoding="utf-8")
+    monkeypatch.setattr(cfgmod, "_default_config_path", lambda: cfg)
+    calls = _counting_load(monkeypatch)
+    local_guard.reset_guard_cache()
+
+    assert local_guard.guard_enabled_cached(now=200.0) is True
+    assert len(calls) == 1
+
+    cfg.write_text("server:\n  local_only_guard: false\n", encoding="utf-8")
+    os.utime(cfg, (1_900_000_000, 1_900_000_000))
+    assert local_guard.guard_enabled_cached(now=200.5) is False
+    assert len(calls) == 2
+    local_guard.reset_guard_cache()
+
+
+def test_guard_enabled_cached_ttl_fallback_without_config_file(monkeypatch):
+    """取不到配置文件属性时退回 TTL：TTL 内不重复解析，超时后重读。"""
+    from core import config as cfgmod
+
+    monkeypatch.setattr(cfgmod, "_default_config_path",
+                        lambda: __import__("pathlib").Path("/nonexistent/c.yaml"))
+    calls = _counting_load(monkeypatch)
+    local_guard.reset_guard_cache()
+
+    assert local_guard.guard_enabled_cached(now=300.0, ttl=5.0) is True
+    assert local_guard.guard_enabled_cached(now=302.0, ttl=5.0) is True
+    assert len(calls) == 1
+    assert local_guard.guard_enabled_cached(now=306.0, ttl=5.0) is True
+    assert len(calls) == 2
+    local_guard.reset_guard_cache()
+
+
+@pytest.mark.anyio
+async def test_middleware_uses_cached_switch(monkeypatch):
+    """中间件走缓存开关：连续两个请求只解析一次配置。"""
+    from core import config as cfgmod
+
+    calls = _counting_load(monkeypatch)
+    local_guard.reset_guard_cache()
+
+    async def app(scope, receive, send):
+        return None
+
+    mw = local_guard.LocalOnlyGuardMiddleware(app)
+
+    async def send(message):
+        return None
+
+    for _ in range(2):
+        await mw({"type": "http", "method": "GET", "path": "/health",
+                  "headers": _h(host="127.0.0.1:8001")}, None, send)
+    assert len(calls) == 1
+    local_guard.reset_guard_cache()
+
+
 @pytest.mark.anyio
 async def test_middleware_rejects_before_app():
     """403 直接返回，不进入应用：写请求的副作用一次都不会发生。"""
