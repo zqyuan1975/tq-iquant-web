@@ -308,6 +308,12 @@ def apply_day(portfolio, timeline: Optional[CorporateActionTimeline], day: date,
                     continue
                 # 分红现金入组合账户（实盘与回测同一处落账；实盘另有台账持久化）
                 portfolio.account.add_cash(amount)
+                # 策略级独立现金账同口径入账（2026-12-26 策略净值口径改造）：
+                # 分红归「持仓的那个策略」，不参与组合级按比例分摊。方法缺失
+                # （测试桩/旧装配）时跳过，不影响任何既有行为。
+                _credit = getattr(portfolio, "credit_strategy_cash", None)
+                if _credit is not None:
+                    _credit(getattr(ctx, "strategy_id", None), amount)
                 # 除息基准调整（2026-11-25）：不复权价空间下除息日价格下跳≈每股
                 # 派息，若成本/峰值不随之同减，"分红"会被算成"亏损/回撤"而凭空
                 # 触发固定止损/移动止损。前复权/后复权序列在除息日本就连续，

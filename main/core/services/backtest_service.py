@@ -6228,11 +6228,10 @@ def get_record_detail(
         if s.market_value is not None and float(s.market_value) != 0:
             held_sids.add(s.target_id)
 
-    # 区间内 0 成交且全程无持仓的策略：其 total_value 只是组合共享现金按
-    # capital_ratio 的固定分摊（引擎 _strategy_snapshots），随组合现金起落形成
-    # ±100% 锯齿，既不是策略权益曲线，也不能派生任何指标（实测波动率 769、
-    # 最大回撤 99.99%）。这类策略曲线不下发、指标统一置空（前端显示「—」）；
-    # 有真实成交的策略口径完全不变。
+    # 区间内 0 成交且全程无持仓的策略：没有自己的资金流，其净值只是期初现金的
+    # 水平线（2026-12-26 前是「组合共享现金按 capital_ratio 分摊」的锯齿），既不是
+    # 策略权益曲线，也不能派生任何指标。这类策略曲线不下发、指标统一置空（前端
+    # 显示「—」）；有真实成交的策略口径完全不变。
     trade_count_by_sid: dict = {}
     for t in trades:
         if t.strategy_id is not None:

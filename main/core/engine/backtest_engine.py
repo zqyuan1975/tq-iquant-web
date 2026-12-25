@@ -873,7 +873,8 @@ class BacktestEngine:
             )
         # 执行统计（唯一买单 / 金额上限与预算守卫命中订单）→ 服务层告警与审计
         run_stats: dict = {"limit_fill_enabled": bool(_limit_fill)}
-        # 策略层快照：strategy_id → 快照序列。共享现金按 capital_ratio 归一化分摊。
+        # 策略层快照：strategy_id → 快照序列。口径 = 策略独立现金账 + 本策略持仓
+        # 市值（见 _strategy_snapshots）；不再按组合现金比例切分。
         strategy_snapshots: Dict[int, List[dict]] = {
             ctx.strategy_id: [] for ctx in portfolio.strategies
         }
@@ -1798,8 +1799,8 @@ class BacktestEngine:
                     if summary is not None:
                         snap["gate_release"] = dict(summary)
 
-                # 4b. 策略层快照：共享现金按 capital_ratio 归一化分摊，保证可加性
-                #     Σ(策略总净值) == 组合总净值。供策略层独立净值曲线与评估。
+                # 4b. 策略层快照：策略独立现金账 + 本策略持仓市值（Σ策略净值 ==
+                #     组合净值）。供策略层独立净值曲线与评估。
                 #     注入与组合同日的 benchmark_value，使策略层相对指标（FR-1）可算。
                 day_strategy_snaps = self._strategy_snapshots(portfolio, bar, t.date())
                 for s_snap in day_strategy_snaps:
@@ -4056,45 +4057,72 @@ class BacktestEngine:
 
     @staticmethod
     def _strategy_initial_capitals(portfolio: Portfolio) -> Dict[int, Decimal]:
-        """策略初始权益与 _strategy_snapshots 的现金分摊权重完全一致。"""
-        total = portfolio.account.initial_capital
-        sum_ratio = sum((ctx.capital_ratio for ctx in portfolio.strategies), Decimal("0"))
-        n = max(len(portfolio.strategies), 1)
-        return {
-            ctx.strategy_id: (
-                total * (ctx.capital_ratio / sum_ratio) if sum_ratio > 0 else total / n
-            )
-            for ctx in portfolio.strategies
-        }
+        """策略期初权益 = 该策略期初现金（口径见 Portfolio.strategy_initial_cash）。
+
+        与新策略层净值序列同源，保证「初始权益」与「首日净值」不打架。
+        """
+        return portfolio.strategy_initial_cash()
+
+    @staticmethod
+    def _residual_cash_shares(strategies, residual: Decimal) -> Dict[int, Decimal]:
+        """未归属到策略的组合现金流按 capital_ratio 分摊（末位吸收舍入残差）。
+
+        ``residual = 组合现金 − Σ策略现金``，正常情况下恒为 0（每笔成交都记到
+        所属策略）。非 0 只出现在非策略归属的流水上（equity_cap 出金、资金池
+        跨组合拆借、外部手工改动账户现金）。为保证「Σ策略净值 == 组合净值」的
+        勾稽约束，这部分必须分摊下去；末位吸收残差是为了让分摊之和**精确**等于
+        residual（Decimal 除法可能除不尽）。
+        """
+        if not strategies or residual == 0:
+            return {}
+        sum_ratio = sum((ctx.capital_ratio for ctx in strategies), Decimal("0"))
+        n = len(strategies)
+        shares: Dict[int, Decimal] = {}
+        acc = Decimal("0")
+        for ctx in strategies[:-1]:
+            share = (residual * (ctx.capital_ratio / sum_ratio)
+                     if sum_ratio > 0 else residual / Decimal(n))
+            shares[ctx.strategy_id] = share
+            acc += share
+        shares[strategies[-1].strategy_id] = residual - acc
+        return shares
 
     def _strategy_snapshots(
         self, portfolio: Portfolio, bar: BarEvent, snap_date: date
     ) -> List[dict]:
-        """各策略日终快照。共享现金按 capital_ratio 归一化分摊，保证可加性：
-        Σ(策略总净值) == 组合总净值。
-        策略总净值 = 策略持股市值 + 分摊现金；分摊现金 = 组合现金 × (该 ratio / Σratio)。
-        Σratio=0（极端情况）退化为均分，避免除零。
+        """各策略日终快照（2026-12-26 起为策略独立现金账口径）。
+
+        策略净值 = **本策略现金余额** + **本策略持仓市值**：
+        - 现金余额取 ``Portfolio.strategy_cash_ledger()``（期初 = capital_ratio ×
+          组合初始资金，买入扣减、卖出回流、费用归属本策略），不再用「组合现金
+          × 比例」切分——后者在组合一买入时会把只占 50% 的策略净值从 470 万砸到
+          878 元，算出 227% 的假波动与 41.8% 的假回撤。
+        - 允许为负（跨策略共用组合现金时本策略可能透支），如实记录、不截断。
+        - 可加性：组合现金与 Σ策略现金的差额（非策略归属流水）按 capital_ratio
+          分摊（``_residual_cash_shares``），保证 Σ(策略净值) == 组合净值。
+        - 持仓市值走 ``holdings_value``：与组合层同口径（刷新价快照后按最近已知价，
+          缺席沿用昨收），保证 Σ策略市值 == 组合市值。
         """
-        sum_ratio = sum((ctx.capital_ratio for ctx in portfolio.strategies), Decimal("0"))
-        cash = portfolio.account.cash
-        # 与组合层 total_value 同口径：刷新价格快照后按最近已知价估每策略持仓市值，
-        # 缺席（停牌/缺 bar）沿用昨收而非按 0，保证 Σ策略市值 == 组合市值。
         portfolio._refresh_price_snapshot(bar)
+        strategies = portfolio.strategies
+        ledger = portfolio.strategy_cash_ledger()
+        cash_total = portfolio.account.cash
+        ledger_sum = sum(
+            (ledger.get(ctx.strategy_id, Decimal("0")) for ctx in strategies),
+            Decimal("0"),
+        )
+        residual_shares = self._residual_cash_shares(strategies, cash_total - ledger_sum)
         snaps: List[dict] = []
-        for ctx in portfolio.strategies:
+        for ctx in strategies:
+            cash = (ledger.get(ctx.strategy_id, Decimal("0"))
+                    + residual_shares.get(ctx.strategy_id, Decimal("0")))
             market_value = portfolio.holdings_value(ctx)
-            if sum_ratio > 0:
-                allocated_cash = cash * (ctx.capital_ratio / sum_ratio)
-            else:
-                n = max(len(portfolio.strategies), 1)
-                allocated_cash = cash / Decimal(n)
-            total_value = market_value + allocated_cash
             snaps.append({
                 "target_type": "strategy",
                 "target_id": ctx.strategy_id,
                 "snap_date": snap_date,
-                "total_value": total_value,
-                "cash": allocated_cash,
+                "total_value": market_value + cash,
+                "cash": cash,
                 "market_value": market_value,
                 # 策略层持仓明细（只含本策略，供 strategy 维度 positions_json）
                 "positions": portfolio.positions_detail(snap_date, ctx=ctx),

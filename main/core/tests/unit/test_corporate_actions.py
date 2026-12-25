@@ -107,6 +107,30 @@ def test_dividend_backtest_uses_pct_times_prev_close():
     assert [a.cash for a in actions if a.kind == KIND_DIVIDEND_CASH] == [Decimal("100")]
 
 
+def test_dividend_credits_strategy_cash_ledger():
+    """分红现金同时记入「持仓策略」的独立现金账（2026-12-26 策略净值口径改造）。
+
+    分红是非成交流水：只进组合账户的话，策略级净值会漏掉这笔收益（曾实测某记录
+    24 个分红日合计 10.98 万元留在组合层按比例分摊）。这里锁定归属口径：
+    组合现金 +100 的同时，策略 1 现金账也 +100，且 Σ策略现金 == 组合现金。
+    """
+    port = _portfolio()
+    _hold(port)
+    sid = port.strategies[0].strategy_id
+    before = port.strategy_cash_ledger()[sid]
+    tl = CorporateActionTimeline([
+        CorporateActionEvent(code=STOCK, event_type="dividend",
+                             ex_date=date(2026, 7, 20),
+                             cash_pct=Decimal("0.01")),
+    ])
+    apply_day(port, tl, date(2026, 7, 20), mode="backtest",
+              price_resolver=lambda code: Decimal("10"),
+              last_action_date=date(2026, 7, 17))
+    assert port.strategy_cash_ledger()[sid] == before + Decimal("100")
+    assert (sum(port.strategy_cash_ledger().values(), Decimal("0"))
+            == port.account.cash)
+
+
 def test_dividend_live_uses_per_share_amount():
     port = _portfolio()
     cash0 = port.account.cash

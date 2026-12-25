@@ -490,6 +490,146 @@ def test_strategy_snapshots_additivity_with_suspended_stock():
     assert port.total_value(suspended) == Decimal("100000")
 
 
+def test_strategy_equity_equals_portfolio_for_single_strategy():
+    """单策略组合：策略级净值序列必须与组合级逐位相同（新口径下唯一策略拥有全部现金）。
+
+    旧口径下这也成立，但只在「现金按比例切分」这一种情形下；本用例锁定新口径
+    （策略独立现金账）不改变单策略语义。
+    """
+    stock = "000001.SZ"
+    klines = _klines(stock, [
+        (datetime(2026, 7, 29), Decimal("10"), Decimal("10.3"), Decimal("9.9"), Decimal("10.2"), 1000),
+        (datetime(2026, 7, 30), Decimal("10.2"), Decimal("10.5"), Decimal("9.8"), Decimal("10.4"), 1000),
+        (datetime(2026, 7, 31), Decimal("10.4"), Decimal("10.8"), Decimal("10.1"), Decimal("10.6"), 1000),
+    ])
+    port, ctx = _portfolio_with_strategy(stop_loss=Decimal("0.5"))
+    cache = {
+        (1, stock, datetime(2026, 7, 29)): [{"name": "open_sig", "value": 1}],
+        (1, stock, datetime(2026, 7, 30)): [{"name": "open_sig", "value": -1}],
+        (1, stock, datetime(2026, 7, 31)): [{"name": "open_sig", "value": -1}],
+    }
+    result = BacktestEngine().run(port, klines=klines, signal_cache=cache)
+
+    s_snaps = result["strategy_snapshots"][1]
+    p_snaps = result["snapshots"]
+    assert len(s_snaps) == len(p_snaps) == 3
+    for s, p in zip(s_snaps, p_snaps):
+        assert s["total_value"] == p["total_value"]
+        assert s["cash"] == p["cash"]
+        assert s["market_value"] == p["market_value"]
+    # 指标同源：策略级总收益 == 组合级总收益
+    assert (result["strategy_evaluations"][1]["total_return"]
+            == result["evaluations"]["total_return"])
+
+
+def _portfolio_two_strategies_equal():
+    """两策略组合各 50%（initial_capital=100000 → 各 50000 期初现金）。"""
+    pm = PortfolioRiskManager(max_drawdown=Decimal("0.5"), daily_loss_limit=Decimal("0.5"))
+    port = Portfolio(portfolio_id=1, initial_capital=Decimal("100000"), risk_manager=pm)
+    for sid in (1, 2):
+        ctx = StrategyContext(
+            strategy_id=sid, period="1d",
+            capital_ratio=Decimal("0.5"), max_positions=5,
+        )
+        ctx.formula_signals = [
+            {"signal_name": "open_sig", "signal_type": SignalType.OPEN, "trigger_value": 1},
+        ]
+        ctx.strategy_risk = StrategyRiskManager(
+            stop_loss_ratio=Decimal("0.5"), take_profit_ratio=Decimal("0.5"),
+            trailing_stop_ratio=Decimal("0"),
+        )
+        port.strategies.append(ctx)
+    return port
+
+
+def test_two_strategy_ledger_additive_and_metrics_sane():
+    """双策略各 50%：Σ策略净值 == 组合净值；有交易的策略波动率合理（非旧口径的 227%）。
+
+    旧口径（组合现金按比例切分）在组合一买入后，50% 策略的净值从 4.7 万塌到几百元，
+    波动率 227%、回撤 41.83%；新口径下 s1 用自有现金买入，净值曲线随持仓价格波动。
+    """
+    stock = "000001.SZ"
+    klines = _klines(stock, [
+        (datetime(2026, 7, 29), Decimal("10"), Decimal("10.2"), Decimal("9.8"), Decimal("10"), 1000),
+        (datetime(2026, 7, 30), Decimal("10"), Decimal("10.1"), Decimal("9.7"), Decimal("9.9"), 1000),
+        (datetime(2026, 7, 31), Decimal("9.9"), Decimal("10.3"), Decimal("9.8"), Decimal("10.1"), 1000),
+    ])
+    port = _portfolio_two_strategies_equal()
+    cache = {
+        (1, stock, datetime(2026, 7, 29)): [{"name": "open_sig", "value": 1}],
+        (1, stock, datetime(2026, 7, 30)): [{"name": "open_sig", "value": -1}],
+        (1, stock, datetime(2026, 7, 31)): [{"name": "open_sig", "value": -1}],
+        (2, stock, datetime(2026, 7, 29)): [{"name": "open_sig", "value": -1}],
+        (2, stock, datetime(2026, 7, 30)): [{"name": "open_sig", "value": -1}],
+        (2, stock, datetime(2026, 7, 31)): [{"name": "open_sig", "value": -1}],
+    }
+    result = BacktestEngine().run(port, klines=klines, signal_cache=cache)
+
+    s1 = result["strategy_snapshots"][1]
+    s2 = result["strategy_snapshots"][2]
+    p_snaps = result["snapshots"]
+    assert len(s1) == len(s2) == len(p_snaps) == 3
+    # 可加性：每日 Σ策略净值 == 组合净值（精确相等）
+    for a, b, p in zip(s1, s2, p_snaps):
+        assert a["total_value"] + b["total_value"] == p["total_value"]
+    # 首日各策略净值 = 自有期初现金各 5 万（不再被组合买入拖到几百元）
+    assert s1[0]["total_value"] == Decimal("50000")
+    assert s2[0]["total_value"] == Decimal("50000")
+    # 无交易的 s2 现金恒定 5 万、持仓恒 0（不会随组合现金起落）
+    assert {x["cash"] for x in s2} == {Decimal("50000")}
+    assert {x["market_value"] for x in s2} == {Decimal("0")}
+    # 有交易的 s1：现金 + 持仓 == 策略净值；波动率在合理量级（旧口径 227%）
+    for x in s1:
+        assert x["cash"] + x["market_value"] == x["total_value"]
+    vol = result["strategy_evaluations"][1]["volatility"]
+    assert vol is not None and float(vol) < 1.0, vol
+
+
+def test_strategy_cash_may_go_negative_on_cross_strategy_borrow():
+    """跨策略共用组合现金：某策略花超本策略期初现金 → 本策略现金为负，如实入账。
+
+    约束：不截断成 0（截断会破坏 Σ策略现金 == 组合现金），且策略净值仍可算
+    （= 负现金 + 持仓市值），Σ策略净值仍等于组合净值。
+    """
+    from core.engine.event import TradeEvent
+
+    stock = "000001.SZ"
+    port = _portfolio_two_strategies_equal()
+    ctx1 = port.find_strategy(1)
+    # s1 买入 9000 股 @10（9 万元），但其期初现金只有 5 万 → 本策略现金透支 4 万+
+    trade = TradeEvent(
+        strategy_id=1, portfolio_id=1, stock_code=stock,
+        trade_type=TradeType.BUY, price=Decimal("10"), quantity=9000,
+        amount=Decimal("90000"), commission=Decimal("5"),
+        stamp_duty=Decimal("0"), transfer_fee=Decimal("0"),
+        ref_price=Decimal("10"), trade_time=datetime(2026, 7, 29, 9, 30),
+        signal_type=SignalType.OPEN,
+    )
+    pos = Position(stock)
+    pos.apply_trade(trade)
+    ctx1.positions[stock] = pos
+    # 与引擎成交步同序：先记组合账户，再 note_trade（内部记策略现金账）
+    port.account.apply_trade(trade)
+    port.note_trade(trade)
+
+    bar = BarEvent(stocks={
+        stock: {"open": Decimal("10"), "high": Decimal("10.2"),
+                "low": Decimal("9.9"), "close": Decimal("10"), "volume": 1000},
+    }, bar_time=datetime(2026, 7, 29))
+    snaps = BacktestEngine()._strategy_snapshots(port, bar, date(2026, 7, 29))
+    by_id = {s["target_id"]: s for s in snaps}
+
+    # s1 现金 = 50000 - 90000 - 5（佣金）= -40005，不截断
+    assert by_id[1]["cash"] == Decimal("-40005")
+    assert by_id[1]["market_value"] == Decimal("90000")
+    assert by_id[1]["total_value"] == Decimal("49995")
+    # s2 未被扣现金（组合现金被 s1 借用，但账面上仍是 s2 的）
+    assert by_id[2]["cash"] == Decimal("50000")
+    # 可加性仍成立
+    total = sum((s["total_value"] for s in snaps), Decimal("0"))
+    assert total == port.total_value(bar)
+
+
 def test_run_first_day_signal_burst_respects_max_positions():
     """首日 10 只股票齐发 OPEN（回测 id7 实测场景）：max_positions=5 → 次日只成交 5 笔。
 

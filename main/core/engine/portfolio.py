@@ -118,6 +118,13 @@ class Portfolio:
         self.account = Account(initial_capital)
         self.risk_manager = risk_manager
         self.strategies: List[StrategyContext] = []
+        # 策略级独立现金账（2026-12-26）：strategy_id → 本策略现金余额。
+        # 期初 = 组合初始资金 × capital_ratio / Σcapital_ratio（见
+        # ``strategy_initial_cash``），之后按成交逐笔增减（买入扣减、卖出回流、
+        # 交易费用归属本策略）。只供策略层净值口径消费（回测策略快照/评估）；
+        # 组合层唯一购买力口径仍是 ``account.cash``。跨策略共用组合现金时本账
+        # 可为负——如实记录、不截断（截断会破坏 Σ策略现金 == 组合现金）。
+        self._strategy_cash: Dict[int, Decimal] = {}
         self.benchmark_value: Optional[Decimal] = None
         # W2 仓位模型：dynamic（默认）按组合当前总净值分配策略资金；fixed 按初始资金。
         self.position_sizing: str = position_sizing
@@ -525,20 +532,92 @@ class Portfolio:
         self.risk_manager.recorder = self.recorder
         self.risk_manager.portfolio_id = self.portfolio_id
 
+    # ---------------- 策略级独立现金账（2026-12-26） ----------------
+
+    def strategy_initial_cash(self) -> Dict[int, Decimal]:
+        """每策略期初现金 = 组合初始资金 × capital_ratio / Σcapital_ratio。
+
+        与历史策略层资金分配口径逐字一致（Σratio=0 的极端配置退化为均分），
+        区别只在后续：本策略的买卖只动本策略现金，不再按比例切分组合现金。
+        """
+        total = self.account.initial_capital
+        sum_ratio = sum((ctx.capital_ratio for ctx in self.strategies), Decimal("0"))
+        n = max(len(self.strategies), 1)
+        return {
+            ctx.strategy_id: (
+                total * (ctx.capital_ratio / sum_ratio) if sum_ratio > 0
+                else total / Decimal(n)
+            )
+            for ctx in self.strategies
+        }
+
+    def strategy_cash_ledger(self) -> Dict[int, Decimal]:
+        """策略级现金账（懒初始化 + 幂等）：返回内部字典本身，调用方只读。
+
+        首次访问（或策略晚于账本创建被追加）时按 ``strategy_initial_cash``
+        补齐缺失策略的期初现金；之后只由 ``_apply_strategy_cash`` 增减。
+        """
+        for sid, amount in self.strategy_initial_cash().items():
+            self._strategy_cash.setdefault(sid, amount)
+        return self._strategy_cash
+
+    def _apply_strategy_cash(self, trade) -> None:
+        """把一笔成交的现金影响记入所属策略的独立现金账。
+
+        口径与 ``Account.apply_trade`` 完全一致（买入扣 金额+佣金+印花税+过户费，
+        卖出加 金额−各项费用），保证「Σ策略现金变动 == 组合现金变动」；不属于
+        本组合任何策略的成交（跨组合/外部流水）不记账，差异由快照残差口径补齐。
+        """
+        sid = getattr(trade, "strategy_id", None)
+        if sid is None:
+            return
+        ledger = self.strategy_cash_ledger()
+        if sid not in ledger:
+            return
+        amount = getattr(trade, "amount", None)
+        if amount is None:
+            return
+        fees = (getattr(trade, "commission", Decimal("0"))
+                + getattr(trade, "stamp_duty", Decimal("0"))
+                + getattr(trade, "transfer_fee", Decimal("0")))
+        if getattr(trade, "trade_type", None) == TradeType.BUY:
+            ledger[sid] -= amount + fees
+        else:
+            ledger[sid] += amount - fees
+
+    def credit_strategy_cash(self, strategy_id, amount) -> None:
+        """非成交流水（现金分红等）记入所属策略的独立现金账。
+
+        与 ``_apply_strategy_cash`` 同一本账：组合现金由调用方（公司行为/台账）
+        先行落账，这里只做策略归属，保证策略层净值不受组合级按比例分摊影响。
+        """
+        if strategy_id is None or amount is None:
+            return
+        ledger = self.strategy_cash_ledger()
+        if strategy_id not in ledger:
+            return
+        ledger[strategy_id] += Decimal(str(amount))
+
     def note_trade(self, trade) -> None:
-        """成交回填钩子：风控类卖出成交后登记冷静期起算日（回测/实盘共用）。
+        """成交回填钩子（回测/实盘共用），两件事：
 
-        只登记止损/止盈/移动止损（``_RISK_PRIORITY`` 三类）；公式 CLOSE/REDUCE
-        不触发冷静期（属策略主动调仓，不是风控出场）。登记粒度 = (策略, 代码)，
-        与开仓闸 ``_risk_cooldown_block`` 同键。
+        1. 把成交现金影响记入该策略的独立现金账（``_apply_strategy_cash``，
+           买扣/卖加/费用归属本策略）——策略层净值口径的唯一数据源；
+        2. 风控类卖出成交后登记冷静期起算日。只登记止损/止盈/移动止损
+           （``_RISK_PRIORITY`` 三类）；公式 CLOSE/REDUCE 不触发冷静期（属策略
+           主动调仓，不是风控出场）。登记粒度 = (策略, 代码)，与开仓闸
+           ``_risk_cooldown_block`` 同键。
 
-        调用点（三处，均为「成交已记账」之后）：
+        调用点（均为「成交已记账」之后）：
         - ``BacktestEngine.run`` 成交步 ``engine.execute`` 返回成交后；
         - 实盘 ``OrderMachine._apply_fill`` 回填后；
         - ``LiveEngine.recover`` 从 ``live_trades`` 重放时（重启后冷静期不丢）。
         """
         if trade is None:
             return
+        # 策略级独立现金账：任何方向的成交都先记到所属策略（买扣/卖加/费用归属），
+        # 策略层净值 = 本策略现金 + 本策略持仓市值，不再由组合现金按比例派生。
+        self._apply_strategy_cash(trade)
         if getattr(trade, "trade_type", None) != TradeType.SELL:
             return
         # B（2026-12-25）：持仓已归零 → 待平仓状态随之清除（成交/撤单/外部清仓同口径，
