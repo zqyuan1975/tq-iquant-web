@@ -314,6 +314,46 @@ def test_guard_accepts_full_section(db, monkeypatch):
     assert db.query(PoolChangeAlert).count() == 0
 
 
+def test_guard_alerts_resolved_by_next_successful_sync(db, monkeypatch):
+    """手动 sync 成功后按池消解 source=index_guard 的 pending 告警。
+
+    拒绝时挂起的待确认告警必须能被「下一次成功同步」收掉（与 pool_member_guard
+    的 docstring 一致）；其它来源的告警与其它池的告警都不受影响。
+    """
+    monkeypatch.setattr(
+        svc, "fetch_tq_index_constituents", _fake_fetch_counts({"000300": 300}))
+    svc.sync_index_pools(db, ["000300"])
+    monkeypatch.setattr(
+        svc, "fetch_tq_index_constituents", _fake_fetch_counts({"000300": 25}))
+    rejected = svc.sync_index_pools(db, ["000300"])
+    assert rejected[0]["status"] == "rejected"
+    pool = db.query(StockPool).filter_by(index_code="000300").one()
+    assert db.query(PoolChangeAlert).filter_by(
+        pool_id=pool.id, source="index_guard", status="pending").count() == 1
+    # 同池另一来源的告警（tdx_detect）不应被指数同步顺手消解
+    other = PoolChangeAlert(pool_id=pool.id, source="tdx_detect",
+                            status="pending", added=[], removed=[])
+    db.add(other)
+    db.commit()
+
+    monkeypatch.setattr(
+        svc, "fetch_tq_index_constituents", _fake_fetch_counts({"000300": 300}))
+    ok = svc.sync_index_pools(db, ["000300"])
+
+    assert ok[0]["status"] == "applied"
+    assert ok[0]["guard_alerts_resolved"] == 1
+    assert db.query(PoolChangeAlert).filter_by(
+        pool_id=pool.id, source="index_guard", status="pending").count() == 0
+    assert db.query(PoolChangeAlert).filter_by(
+        pool_id=pool.id, source="tdx_detect", status="pending").count() == 1
+    # 拒绝路径不消解（下一次成功同步才收）：再截断一次验证告警重新挂起
+    monkeypatch.setattr(
+        svc, "fetch_tq_index_constituents", _fake_fetch_counts({"000300": 25}))
+    svc.sync_index_pools(db, ["000300"])
+    assert db.query(PoolChangeAlert).filter_by(
+        pool_id=pool.id, source="index_guard", status="pending").count() == 1
+
+
 def test_guard_rejects_truncated_section_and_keeps_old(db, monkeypatch, caplog):
     """源端截面从 300 截断到 25 → 拒绝写入、旧成分/旧快照原样保留 + 待确认告警。"""
     monkeypatch.setattr(

@@ -155,11 +155,17 @@ def resolve_alert(db: Session, alert_id: int) -> bool:
     return True
 
 
-def resolve_alerts_for_pool(db: Session, pool_id: int) -> int:
-    """落地成功后消解该池全部 pending 告警，返回消解条数。"""
-    rows = (db.query(PoolChangeAlert)
-            .filter(PoolChangeAlert.pool_id == pool_id,
-                    PoolChangeAlert.status == "pending").all())
+def resolve_alerts_for_pool(db: Session, pool_id: int,
+                            *, source: Optional[str] = None) -> int:
+    """落地成功后消解该池 pending 告警，返回消解条数。
+
+    ``source``：只消解该来源的告警（``None`` = 全部来源，旧行为）。
+    """
+    q = db.query(PoolChangeAlert).filter(PoolChangeAlert.pool_id == pool_id,
+                                        PoolChangeAlert.status == "pending")
+    if source is not None:
+        q = q.filter(PoolChangeAlert.source == source)
+    rows = q.all()
     for a in rows:
         a.status = "resolved"
         a.resolved_at = datetime.now()

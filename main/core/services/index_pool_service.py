@@ -223,6 +223,10 @@ def sync_index_pools(
     不写库**（快照/当前成分/成员区间全部保留旧值），写 WARNING + 一条 pending
     告警 ``source='index_guard'``，结果里 ``status='rejected'``；其它池照常落地。
     数据正常（截面完整）时结论与改前一致；无名义值的池不做判定。
+
+    告警消解：某池**落地成功**时，按池把 ``source='index_guard'`` 的 pending 告警
+    标记 resolved（``guard_alerts_resolved`` 给出条数）；被拒的池不清（本次没有
+    落地任何事实，待确认状态必须保留给人看）。其它来源的告警不受影响。
     """
     ensure_index_pools(db)
     pools = (db.query(StockPool)
@@ -289,13 +293,26 @@ def sync_index_pools(
                          quality="tq_snapshot",
                          note=f"TQ指数同步，生效日 {day.isoformat()}")
         p.synced_at = func.now()
-        results.append({
+        # 守卫告警消解（2026-12-25）：该池本次已落地事实，此前因截面截断挂起的
+        # pending 告警（source=index_guard）随之消解——与池成员守卫 docstring
+        # 「下次成功同步时按池消解」一致。只消解本来源，不碰 tdx_detect 等其它告警。
+        guarded = 0
+        try:
+            from core.services.pool_change_detect import resolve_alerts_for_pool
+            guarded = resolve_alerts_for_pool(
+                db, p.id, source=pool_member_guard.GUARD_ALERT_SOURCE)
+        except Exception:  # noqa: BLE001 — 告警收尾失败不影响成分落地
+            logger.warning("指数池 %s 守卫告警消解失败（忽略）", p.code, exc_info=True)
+        entry = {
             "id": p.id, "code": p.code, "name": p.name,
             "index_code": p.index_code, "stock_count": len(payload),
             "effective_day": day.isoformat(), "status": "applied",
             "version": change["version"], "changed": change["changed"],
             "added": change["added"], "removed": change["removed"],
-        })
+        }
+        if guarded:
+            entry["guard_alerts_resolved"] = guarded
+        results.append(entry)
     db.commit()
     return results
 

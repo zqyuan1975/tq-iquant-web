@@ -8,8 +8,9 @@
 2. 本次截面数比该池现有开放区间行数下降超过 ``max_drop_ratio``（默认 5%）→ 拒绝。
 
 拒绝 = **不写库**（快照/当前成分/成员区间全部保留旧值）+ WARNING 日志 + 一条
-pending 告警（``source='index_guard'``，带说明）。告警不由拒绝路径自动消解，
-下次成功同步时由 ``probe_index_pools`` 按池正常消解。
+pending 告警（``source='index_guard'``，带说明）。拒绝路径不自动消解自己写的告警；
+该池**下一次成功同步**（手动 ``sync_index_pools`` / 调度 ``probe_index_pools``）时
+按池消解该来源的 pending 告警。
 
 名义值取 ``stock_pools.member_count``（迁移 v1a2b3c4d5e6 新增，由
 ``ensure_index_pools`` / ``_ensure_snapshot_pools`` 从源码元数据回填）；列为空时
