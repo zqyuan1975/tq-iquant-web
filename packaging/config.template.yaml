@@ -260,9 +260,18 @@ live:
     intraday_count: 10
     # 分层取数总开关（默认 false = 与接入前逐字一致）：关闭时只记录档位观测
     # （各档代码数、必须 60 秒级的比例、需求 rps vs 实际 rps），不改请求量与
-    # 周期；打开后才按档位筛选本轮标的（t0=1m/5m 策略+持仓，t1=15m/30m/1h，
-    # t2=1d/1w/1mon）。
+    # 周期；打开后按档位派发：t0（1m/5m 策略覆盖 + 全部持仓）每轮 60 秒、
+    # t1（15m/30m/1h）每 300 秒、t2（1d/1w/1mon）只在 14:47 拉一根。
+    # 当日首轮永远全池回填，任何档位都不会被裁掉（t0 红线）。
     tiering_enabled: false
+    # 盘后补全（默认 false，独立于 tiering）：15:00–15:10 对全池分批补当日 1m，
+    # 每轮最多 post_close_fill_batch 只；失败最多 2 轮重试，仍失败记缺口台账，
+    # 由次日首轮回补。
+    post_close_fill_enabled: false
+    post_close_fill_batch: 400
+    # 缺根台账扫描时点（HH:MM；空串 = 默认 15:05，盘后补全开启时自动后移到
+    # 补全结束 +1 分钟，避免把「还没补」记成真缺口）。
+    gap_scan_time: ""
     # 按池规模自适应（默认）：留空 connections / max_req_per_second 即由映射
     # 决定（251→4/12、621→6/18、2000→8/24、5581→10/30）；显式填写=人工覆盖。
     adaptive_enabled: true

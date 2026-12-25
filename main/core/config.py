@@ -558,8 +558,20 @@ def _defaults() -> dict:
                 "intraday_count": 10,
                 # 分层取数总开关（默认关闭 = 与接入前逐字一致）：关闭时只按
                 # 组合策略的生效评估周期记录档位观测（t0/t1/t2 代码数与需求
-                # rps），不改变任何请求量/周期；打开后才按档位筛选本轮标的。
+                # rps），不改变任何请求量/周期；打开后按档位派发：t0（1m/5m
+                # 策略覆盖 + 全部持仓）每轮、t1（15m/30m/1h）每 300 秒、
+                # t2（1d/1w/1mon）只在 14:47 拉一根。
                 "tiering_enabled": False,
+                # 盘后补全（默认关闭，独立于 tiering）：15:00–15:10 对全池分批
+                # 补当日 1m（每轮 post_close_fill_batch 只），复用盘中当日缺口
+                # 补齐的数据面；失败 ≤2 轮重试，仍失败进 gap_scan_time 的缺口
+                # 台账并由次日首轮回补。
+                "post_close_fill_enabled": False,
+                # 盘后补全每轮最多派发的票数（2000 只约 5 轮跑完）。
+                "post_close_fill_batch": 400,
+                # 缺根台账扫描时点（HH:MM；空串 = 默认 15:05，盘后补全开启时
+                # 自动后移到补全结束 +1 分钟，避免把「还没补」记成真缺口）。
+                "gap_scan_time": "",
                 "adaptive_enabled": True,
                 "connections_max": 12,
                 "max_req_per_second_max": 36.0,

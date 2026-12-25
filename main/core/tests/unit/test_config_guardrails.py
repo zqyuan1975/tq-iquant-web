@@ -67,6 +67,37 @@ def test_minute_download_quality_keys_defaults_and_template_agree():
     assert tmpl_md["cross_check"] == md["cross_check"]
 
 
+def test_minute_download_tiering_and_post_close_defaults_agree():
+    """分层/盘后补全的新键：代码默认值 = 封装模板 = 保守（关闭）。
+
+    读取点：``DownloadConfig.from_section``。默认 release 口径是「分层关、
+    盘后补全关、补全批量 400、缺口扫描时点交给代码推导（空串）」。
+    """
+    md = cfg_mod._defaults()["live"]["minute_download"]
+    assert md["tiering_enabled"] is False
+    assert md["post_close_fill_enabled"] is False
+    assert md["post_close_fill_batch"] == 400
+    assert md["gap_scan_time"] == ""
+    template = REPO_ROOT / "packaging" / "config.template.yaml"
+    if not template.is_file():
+        pytest.skip("封装模板不存在（精简部署）")
+    import yaml
+
+    tmpl_md = yaml.safe_load(template.read_text(encoding="utf-8"))[
+        "live"]["minute_download"]
+    for key in ("tiering_enabled", "post_close_fill_enabled",
+                "post_close_fill_batch", "gap_scan_time"):
+        assert tmpl_md[key] == md[key], key
+    # 解析口径同样保守：缺省 = 关 / 400 / 空串（时点交代码推导）
+    from core.services.minute_download.downloader import DownloadConfig
+
+    cfg = DownloadConfig.from_section(tmpl_md)
+    assert cfg.tiering_enabled is False
+    assert cfg.post_close_fill_enabled is False
+    assert cfg.post_close_fill_batch == 400
+    assert cfg.gap_scan_time == ""
+
+
 def test_misplaced_price_cage_keys_detected():
     cfg = {
         "live": {"price_cage_ratios": {"main": 0.02}},

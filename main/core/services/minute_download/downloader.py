@@ -19,10 +19,11 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from collections import deque
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
 from datetime import date, datetime, time as dt_time, timedelta
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple
+from typing import Callable, Deque, Dict, Iterable, List, Optional, Sequence, Set, Tuple
 
 from core.services import kline_coverage_ledger as ledger
 from core.engine.live.minute_labels import (
@@ -34,7 +35,9 @@ from .protocol import (
     MAX_PAGE, BarRecord, normalize_code, records_to_bars,
 )
 from .store import MinuteStore, normalize_bar_time
-from .tiers import TIER_T0, tier_plan
+from .tiers import (
+    T1_INTERVAL_SECONDS, TIER_T0, TIER_T1, TIER_T2, tier_plan,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -43,8 +46,18 @@ PERIOD = "1m"
 DEFAULT_LOOKBACK_TRADING_DAYS = 15
 #: 收盘后（含边界）才把当天登记为已覆盖。
 _CLOSE_TIME = dt_time(15, 0)
-#: 缺根台账扫描时点：收盘清扫之后（当日 1m 已全部落库）。
+#: 缺根台账扫描时点：收盘清扫之后（当日 1m 已全部落库）。盘后补全开启时
+#: 由 ``gap_scan_time`` 后移到补全结束之后（见 ``MinuteDownloadService.__init__``）。
 _GAP_SCAN_TIME = dt_time(15, 5)
+#: t2（1d/1w/1mon）盘前预拉窗口：只在该区间拉一根当日数据（14:50 判定价不受
+#: 影响，见 0025 方案 §5.1 R1，故不做 60 秒级升级）。
+_T2_PRECLOSE_START = dt_time(14, 47)
+_T2_PRECLOSE_END = dt_time(14, 50)
+#: 盘后补全窗口（含两端）：15:00–15:10 分批补当日，只补不拉盘中增量。
+_POST_CLOSE_FILL_START = dt_time(15, 0)
+_POST_CLOSE_FILL_END = dt_time(15, 10)
+#: 单票盘后补全的最大尝试轮数（用尽后交给缺口台账 + 次日回补）。
+_POST_CLOSE_MAX_ATTEMPTS = 2
 #: 默认拉取窗口：收盘后仍多留 5 分钟，保证「收盘后那一轮」能落在 15:00 之后。
 DEFAULT_WINDOW_START = "09:15"
 DEFAULT_WINDOW_END = "15:05"
@@ -114,12 +127,20 @@ class DownloadConfig:
     #: 「当日首轮回填」（补昨日及更早缺口），不做 intraday 轮询；空串/None 关闭。
     pre_open_backfill_start: str = DEFAULT_PRE_OPEN_BACKFILL_START
     #: 分层取数总开关（默认关）：关闭时**只记录**档位观测，请求量/周期一律不变；
-    #: 打开后才按档位筛选本轮标的（后续步骤落地，见 0025 方案）。
+    #: 打开后才按档位筛选本轮标的（t0 每轮、t1 每 300 秒、t2 只在 14:47 一根）。
     tiering_enabled: bool = False
+    #: 盘后补全开关（默认关，独立于 tiering）：15:00–15:10 全池分批补当日。
+    post_close_fill_enabled: bool = False
+    #: 盘后补全每轮最多派发的票数（2000 只约 5 轮跑完）。
+    post_close_fill_batch: int = 400
+    #: 缺根台账扫描时点（``HH:MM``，空串 = 默认：15:05，盘后补全开启时
+    #: 后移到补全结束 +1 分钟，避免把「还没补」记成真缺口）。
+    gap_scan_time: str = ""
 
     @classmethod
     def from_section(cls, section: Optional[dict]) -> "DownloadConfig":
         section = section if isinstance(section, dict) else {}
+        tiering = _bool(section.get("tiering_enabled"), False)
         return cls(
             lookback_trading_days=_int(
                 section.get("lookback_trading_days"),
@@ -164,7 +185,12 @@ class DownloadConfig:
                 section.get("pre_open_backfill_start")
                 if section.get("pre_open_backfill_start") is not None
                 else DEFAULT_PRE_OPEN_BACKFILL_START),
-            tiering_enabled=_bool(section.get("tiering_enabled"), False),
+            tiering_enabled=tiering,
+            post_close_fill_enabled=_bool(
+                section.get("post_close_fill_enabled"), False),
+            post_close_fill_batch=min(max(
+                _int(section.get("post_close_fill_batch"), 400), 1), 5000),
+            gap_scan_time=str(section.get("gap_scan_time") or ""),
         )
 
 
@@ -362,6 +388,22 @@ class MinuteDownloadService:
         # 分层档位（只观测）：随 ``_codes`` 同轮刷新，缺省/未知一律 t0。
         self._tiers: Dict[str, str] = {}
         self._tier_stats: dict = {}
+        # 分层派发节拍（tiering 开启才用）：t1 上次派发时刻、t2 当日是否已预拉。
+        self._last_lowfreq_at: Optional[datetime] = None
+        self._preclose_day: Optional[date] = None
+        # 盘后补全（15:00–15:10 全池分批补当日）：待补队列 / 已完成 / 尝试次数。
+        #   claim 与盘中补齐（``_today_fill_codes``）**分开**：t2 在 14:47 走过
+        #   盘中路径时不能把 15:00 的补全「claim 掉」。
+        self._post_close_lock = threading.Lock()
+        self._post_close_day: Optional[date] = None
+        self._post_close_pending: Deque[str] = deque()
+        self._post_close_done: Set[str] = set()
+        self._post_close_attempts: Dict[str, int] = {}
+        self._post_close_fill_codes: Set[str] = set()
+        self._post_close_stats: dict = {
+            "attempted": 0, "filled": 0, "failed": 0,
+            "last_at": None, "sample_failed": [], "pending": 0,
+        }
         self._last_empty_warn = 0.0
         self._last_unavailable_warn = 0.0
         self._last_tiers_warn = 0.0
@@ -435,6 +477,18 @@ class MinuteDownloadService:
                 self._pre_open_backfill_start.strftime("%H:%M"),
                 self._window_start.strftime("%H:%M"))
             self._pre_open_backfill_start = None
+        #: 缺根台账扫描时点：显式配置优先；否则 15:05，盘后补全开启时后移到
+        #: 补全结束 +1 分钟（否则会把「还没补」记成真缺口，见 0025 方案 §3.3）。
+        _gap_scan_raw = str(
+            getattr(self.config, "gap_scan_time", "") or "").strip()
+        if _gap_scan_raw:
+            self._gap_scan_time = _parse_hhmm(_gap_scan_raw, _GAP_SCAN_TIME)
+        else:
+            self._gap_scan_time = _GAP_SCAN_TIME
+            if self.config.post_close_fill_enabled:
+                after_fill = _shift_hhmm(_POST_CLOSE_FILL_END, 1)
+                if after_fill > self._gap_scan_time:
+                    self._gap_scan_time = after_fill
         self._last_gate_state: Optional[str] = None
         # 交易日历可用性："calendar" / "fallback"（仅状态切换时记日志）。
         self._calendar_mode: Optional[str] = None
@@ -474,7 +528,8 @@ class MinuteDownloadService:
         self._thread.start()
         logger.info(
             "分钟下载器已启动：lookback=%d 交易日 interval=%.0fs qps=%.1f "
-            "connections=%d 自适应=%s 窗口=%s-%s 盘前回填=%s 分层=%s",
+            "connections=%d 自适应=%s 窗口=%s-%s 盘前回填=%s 分层=%s "
+            "盘后补全=%s 缺口扫描=%s",
             self.config.lookback_trading_days, self.config.interval_seconds,
             self._effective_rps, self._connections(),
             "on" if self.config.adaptive_enabled else "off",
@@ -482,9 +537,15 @@ class MinuteDownloadService:
             self._window_end.strftime("%H:%M"),
             (self._pre_open_backfill_start.strftime("%H:%M")
              if self._pre_open_backfill_start else "off"),
-            # 分层开关已接线但本轮次只做观测（分流在后续步骤落地）。
-            "on（当前仅观测）" if self.config.tiering_enabled
-            else "off（仅观测）")
+            # 分层开关：关闭时请求量与周期逐字不变（只观测）。
+            ("on（t1 每 %.0fs）" % float(T1_INTERVAL_SECONDS)
+             if self.config.tiering_enabled else "off（仅观测）"),
+            ("on（%s-%s 每轮 %d 只）" % (
+                _POST_CLOSE_FILL_START.strftime("%H:%M"),
+                _POST_CLOSE_FILL_END.strftime("%H:%M"),
+                int(self.config.post_close_fill_batch))
+             if self.config.post_close_fill_enabled else "off"),
+            self._gap_scan_time.strftime("%H:%M"))
         return True
 
     def stop(self, timeout: float = 5.0) -> None:
@@ -568,12 +629,17 @@ class MinuteDownloadService:
         标的清单在本函数内去重（``_refresh_codes``），每只票只提交一次任务；
         单票的多页仍在该工作线程内顺序拉取，不会重复抓取或乱序覆盖。
         ``connections<=1`` 走单线程顺序路径，行为与旧实现逐字一致。
+
+        分层（``tiering_enabled``）只筛选**本轮派发集合**：
+        - 当日首轮（``backfill``）永远全池，不能被分档裁掉；
+        - t0 每轮、t1 每 ``T1_INTERVAL_SECONDS``、t2 只在 ``[14:47,14:50)``；
+        - ``_codes`` 始终是全池（台账/缺口扫描/自适应都用它）。
         """
         with self._round_lock:
             now = self._now()
             state = self._gate_state_at(now)
             self._note_gate(state)
-            pullable = state in ("active", "pre_open_backfill")
+            pullable = state in ("active", "pre_open_backfill", "post_close")
             if pullable:
                 # 站点健康复测：隔离中/探活失败/长期未成功的站先探活，
                 # 通过才回轮换池，避免真实请求反复撞死站或单站长期硬扛。
@@ -589,6 +655,9 @@ class MinuteDownloadService:
                 # 安静等到 09:15 再进入常规轮询。
                 codes = []
             mode = self._round_mode(now) if codes else "idle"
+            if state == "post_close" and codes and mode != "backfill":
+                # 收盘后没有新分钟：该窗口只跑补全，不再跑 intraday。
+                mode = "post_close"
             summary = {
                 "codes": len(codes), "bars": 0, "requests": 0,
                 "failures": 0, "empty_days": 0, "mode": mode,
@@ -599,26 +668,35 @@ class MinuteDownloadService:
                     # 计划——整天缺日由 planned_missing_days 负责，同日缺口只能
                     # 靠标签级回补闭环（12-11 14:50–15:00 那类永不回补的尾部）。
                     self._load_gap_repair_plan(now)
-                # 档位永远按**全池**算，不按本轮实际派发的子集：分层后 t1/t2 轮
-                # 的 due 集合会显著小于全池，用 len(due) 会把档位算成小池
-                # （rps 降档 → t0 轮变慢），且回落逻辑也依赖全池口径。
-                self._apply_adaptive(len(self._codes))
-                started = time.monotonic()
-                if self._connections() <= 1:
-                    self._run_sequential(codes, summary, mode)
-                else:
-                    self._run_pool(codes, summary, mode)
-                elapsed = time.monotonic() - started
-                self._observe_utilization(summary, elapsed, state)
-                # 分层只观测：各档代码数/必须 60 秒的比例/需求 rps vs 实际 rps。
+                due = self._round_due(codes, mode, now)
+                summary["codes"] = len(due)
+                elapsed = 0.0
+                if due:
+                    # 档位永远按**全池**算，不按本轮实际派发的子集：分层后
+                    # t1/t2 轮的 due 集合会显著小于全池，用 len(due) 会把档位
+                    # 算成小池（rps 降档 → t0 轮变慢），回落逻辑也依赖全池口径。
+                    self._apply_adaptive(len(self._codes))
+                    started = time.monotonic()
+                    if self._connections() <= 1:
+                        self._run_sequential(due, summary, mode)
+                    else:
+                        self._run_pool(due, summary, mode)
+                    elapsed = time.monotonic() - started
+                    self._observe_utilization(summary, elapsed, state)
+                    if mode == "post_close":
+                        # 三层记账之二：本书 + status().post_close。
+                        summary["post_close"] = self._settle_post_close(
+                            due, summary)
+                    # 回填轮整轮失败（全票失败/零写入）→ 撤销当日「已回填」
+                    # 标记，下一轮重试，避免开盘首轮断网导致全天没有历史补齐。
+                    if mode == "backfill" and summary["bars"] == 0 \
+                            and summary["failures"]:
+                        self._backfill_day = None
+                # 分层观测：各档代码数/必须 60 秒的比例/需求 rps vs 实际 rps。
                 self._observe_tiers(summary, elapsed)
-                # 回填轮整轮失败（全票失败/零写入）→ 撤销当日「已回填」标记，
-                # 下一轮重试，避免开盘首轮断网导致全天没有历史补齐。
-                if mode == "backfill" and summary["bars"] == 0 \
-                        and summary["failures"]:
-                    self._backfill_day = None
             # 收盘后一次：把当日 1m 标签缺口写入台账（源级可解释缺口）。
-            self._maybe_scan_label_gaps(now)
+            # 用当前时刻而非轮次起点：盘后补全轮可能跨过扫描时点边界。
+            self._maybe_scan_label_gaps(self._now())
             self._rounds += 1
             # 记「轮次结束」时刻：status 的 last_round_age_seconds 是「最近一轮
             # 多久前完成的」，用起点会把 45s 的健康轮报成 60–105s（2026-12-01）。
@@ -650,10 +728,17 @@ class MinuteDownloadService:
         2026-11-26 新增 ``pre_open_backfill``：盘前回填窗口 [start, 09:15) 只允许
         执行「当日首轮回填」（补昨日及更早的历史缺口），让缺失分钟在集合竞价前
         补齐；该窗口内不做 intraday 轮询，回填完成后空闲等待 09:15。
+
+        ``post_close``（``post_close_fill_enabled`` 开启时）：[15:00, 15:10] 只跑
+        盘后补全。优先级高于 ``after_window``，因此即使 ``window_end=15:05`` 也能
+        在 15:05–15:10 继续补当日。
         """
         if not self._is_trading_day(now.date()):
             return "non_trading_day"
         t = now.time()
+        if (self.config.post_close_fill_enabled
+                and _POST_CLOSE_FILL_START <= t <= _POST_CLOSE_FILL_END):
+            return "post_close"
         if (self._pre_open_backfill_start is not None
                 and self._pre_open_backfill_start <= t < self._window_start):
             return "pre_open_backfill"
@@ -662,6 +747,139 @@ class MinuteDownloadService:
         if t > self._window_end:
             return "after_window"
         return "active"
+
+    # ------------------------------------------------------------------
+    # 分层派发（tiering 关闭时逐字等于全池）
+    # ------------------------------------------------------------------
+
+    def _round_due(self, codes: Sequence[str], mode: str,
+                   now: datetime) -> List[str]:
+        """本轮要请求的代码集合（分层开关关闭 = 全池，与接入前逐字一致）。"""
+        if mode == "post_close":
+            return self._post_close_pending_slice(now)
+        if not self.config.tiering_enabled:
+            return list(codes)
+        if mode == "backfill":
+            # 首轮必须全池回填：分层不得裁掉 t1/t2 的当日早段（0025 §3.1）。
+            # 同时把 t1 节拍起点设在首轮，避免「首轮刚拉完、次轮又拉 t1」。
+            self._last_lowfreq_at = now
+            return list(codes)
+        due = [code for code in codes if self._tier_of(code) == TIER_T0]
+        if self._lowfreq_due(now):
+            due.extend(code for code in codes
+                       if self._tier_of(code) == TIER_T1)
+        due.extend(self._preclose_due(codes, now))
+        return due
+
+    def _lowfreq_due(self, now: datetime) -> bool:
+        """t1 是否到了派发节拍（距上次 ≥ ``t1_interval - interval/2``）。
+
+        首次返回 ``True``；不用 ``minute % 5 == 0`` 判定——轮次被拉长会漏拍。
+        """
+        interval = float(self.config.interval_seconds or 0)
+        last = self._last_lowfreq_at
+        if last is None:
+            self._last_lowfreq_at = now
+            return True
+        gap = max(float(T1_INTERVAL_SECONDS) - interval / 2.0, 0.0)
+        if (now - last).total_seconds() >= gap:
+            self._last_lowfreq_at = now
+            return True
+        return False
+
+    def _preclose_due(self, codes: Sequence[str],
+                      now: datetime) -> List[str]:
+        """t2 的盘前预拉：``[14:47,14:50)`` 内每票一根，当日一次。"""
+        if not self.config.tiering_enabled:
+            return []
+        t = now.time()
+        if t < _T2_PRECLOSE_START or t >= _T2_PRECLOSE_END:
+            return []
+        if self._preclose_day == now.date():
+            return []
+        self._preclose_day = now.date()
+        return [code for code in codes if self._tier_of(code) == TIER_T2]
+
+    # ------------------------------------------------------------------
+    # 盘后补全（15:00–15:10 全池分批补当日）
+    # ------------------------------------------------------------------
+
+    def _post_close_pending_slice(self, now: datetime) -> List[str]:
+        """取本轮补全批次（全池装 deque，每轮最多 ``post_close_fill_batch``）。"""
+        today = now.date()
+        batch = max(int(self.config.post_close_fill_batch or 0), 1)
+        with self._post_close_lock:
+            if self._post_close_day != today:
+                self._post_close_day = today
+                self._post_close_pending = deque(self._codes)
+                self._post_close_done = set()
+                self._post_close_attempts = {}
+                self._post_close_fill_codes = set()
+                self._post_close_stats = {
+                    "attempted": 0, "filled": 0, "failed": 0,
+                    "last_at": None, "sample_failed": [],
+                    "pending": len(self._post_close_pending),
+                }
+            out: List[str] = []
+            while self._post_close_pending and len(out) < batch:
+                code = self._post_close_pending.popleft()
+                if code in self._post_close_done:
+                    continue
+                out.append(code)
+            return out
+
+    def _settle_post_close(self, attempted: Sequence[str],
+                           summary: dict) -> dict:
+        """一轮补全后的记账：成功入 done，失败按尝试次数回队/放弃。
+
+        单票异常已由 ``_note_failure`` 记入 ``summary["failures"]`` 与
+        ``_last_error``（第一层）；这里累计 ``_post_close_stats``（第二层）；
+        尝试次数用尽仍失败的票留给 ``gap_scan_time`` 的缺口台账 + 次日回补
+        （第三层）。
+        """
+        failed: Set[str] = set()
+        for raw in summary.get("failed_codes") or ():
+            try:
+                _market, code6 = normalize_code(raw)
+            except ValueError:
+                continue
+            failed.add(code6)
+        attempted6: List[str] = []
+        for raw in attempted:
+            try:
+                _market, code6 = normalize_code(raw)
+            except ValueError:
+                continue
+            if code6 in attempted6:
+                continue
+            attempted6.append(code6)
+        failed &= set(attempted6)
+        with self._post_close_lock:
+            for code6 in attempted6:
+                if code6 in failed:
+                    tries = int(self._post_close_attempts.get(code6) or 0) + 1
+                    self._post_close_attempts[code6] = tries
+                    if tries < _POST_CLOSE_MAX_ATTEMPTS:
+                        self._post_close_pending.append(code6)
+                else:
+                    self._post_close_done.add(code6)
+            stats = self._post_close_stats
+            stats["attempted"] = int(stats.get("attempted") or 0) \
+                + len(attempted6)
+            stats["failed"] = int(stats.get("failed") or 0) + len(failed)
+            stats["filled"] = int(stats.get("filled") or 0) \
+                + (len(attempted6) - len(failed))
+            stats["pending"] = len(self._post_close_pending)
+            stats["last_at"] = self._now().strftime("%Y-%m-%d %H:%M:%S")
+            if failed:
+                stats["sample_failed"] = sorted(failed)[:5]
+            snapshot = dict(stats)
+        if failed:
+            logger.warning(
+                "盘后补全本轮失败 %d/%d 只（剩余待补 %d，示例 %s）",
+                len(failed), len(attempted6), snapshot["pending"],
+                snapshot["sample_failed"])
+        return snapshot
 
     def _is_trading_day(self, day: date) -> bool:
         """交易日判定：周末硬规则 + 项目内置休市表；拿不到日历退化为工作日。
@@ -711,6 +929,13 @@ class MinuteDownloadService:
                 (self._pre_open_backfill_start.strftime("%H:%M")
                  if self._pre_open_backfill_start else window),
                 self._window_start.strftime("%H:%M"))
+        elif state == "post_close":
+            logger.info(
+                "分钟下载器已进入盘后补全窗口（%s-%s），只补当日、"
+                "不再拉盘中增量；缺口扫描在 %s",
+                _POST_CLOSE_FILL_START.strftime("%H:%M"),
+                _POST_CLOSE_FILL_END.strftime("%H:%M"),
+                self._gap_scan_time.strftime("%H:%M"))
         elif state == "before_window":
             logger.info("分钟下载器已就绪，等待开盘窗口（%s）", window)
         elif state == "after_window":
@@ -764,6 +989,8 @@ class MinuteDownloadService:
 
     def _note_failure(self, code: str, exc: Exception, summary: dict) -> None:
         summary["failures"] += 1
+        # 本轮失败代码：盘后补全据此决定「回队重试 / 放弃交给缺口台账」。
+        summary.setdefault("failed_codes", []).append(str(code))
         self._set_last_error("%s: %s" % (code, exc))
         logger.warning("分钟下载失败 code=%s：%s", code, exc)
 
@@ -1124,6 +1351,15 @@ class MinuteDownloadService:
     # ------------------------------------------------------------------
 
     def _download_code(self, code: str, mode: str = "backfill") -> dict:
+        if mode == "post_close":
+            # 盘后补全：数据面全部复用 ``_fill_today_gap``（不复用整日回填 ——
+            # 后者每票都查 15 交易日缺日台账并按页重写，2000 只时纯浪费）。
+            _market, code6 = normalize_code(code)
+            now = self._now()
+            result = self._fill_today_gap(
+                code6, now.date(), now, claim="post_close")
+            result.setdefault("repaired", 0)
+            return result
         if mode == "intraday" and self.config.intraday_count:
             result = self._download_intraday(code)
             result["repaired"] = self._repair_for_code(code)
@@ -1190,7 +1426,7 @@ class MinuteDownloadService:
                 "repaired": repaired}
 
     def _fill_today_gap(self, code6: str, today: date,
-                        now: datetime) -> dict:
+                        now: datetime, claim: str = "today") -> dict:
         """补齐「今天 09:30 → 当前」的缺口（每票每日一次，计入 rps 限速）。
 
         只看「缺哪天」会漏掉当日缺口：会话在中途启动时，今日早段从来没被请求
@@ -1199,14 +1435,16 @@ class MinuteDownloadService:
         请求（最新 N 根即覆盖今日已闭合段），幂等由 ``upsert_bars`` 的
         ``ON CONFLICT DO UPDATE`` 保证，重复拉只覆盖不重复。
 
-        只做一次：``_today_fill_codes`` 按「票 + 交易日」记账；请求失败（含
-        停止信号）时撤销记账，让后续回填轮重试，成功/无需补齐则不再回头。
+        只做一次：``claim`` 指定记在哪个集合（``"today"`` 盘中补齐 /
+        ``"post_close"`` 盘后补全，两个集合互不干扰 —— t2 在 14:47 走过盘中
+        路径时不能把 15:00 的补全 claim 掉）；请求失败（含停止信号）时撤销
+        记账，让后续回填/补全轮重试，成功/无需补齐则不再回头。
         """
-        if not self._claim_today_fill(code6, today):
-            return {"bars": 0, "requests": 0, "filled": 0}
+        if not self._claim_today_fill(code6, today, claim=claim):
+            return {"bars": 0, "requests": 0, "filled": 0, "empty_days": 0}
         deficit = self._today_missing_labels(code6, today, now)
         if deficit <= 0:
-            return {"bars": 0, "requests": 0, "filled": 0}
+            return {"bars": 0, "requests": 0, "filled": 0, "empty_days": 0}
         expected = len(expected_today_labels(today, now))
         # 多取 _TODAY_FILL_MARGIN 根：源侧最新一根可能正在形成，标签晚于当前分钟。
         count = min(max(expected + _TODAY_FILL_MARGIN, deficit),
@@ -1215,14 +1453,14 @@ class MinuteDownloadService:
         try:
             records = self._query(market, code6, 0, count)
         except DownloadCancelled:
-            self._release_today_fill(code6, today)
+            self._release_today_fill(code6, today, claim=claim)
             raise
         except Exception as exc:  # noqa: BLE001 — 计为单票失败，整轮失败会重试
             # 撤销记账后抛给调用方：本轮记为该票失败，若整轮零写入会被
             # ``run_once`` 撤销当日的「已回填」标记 → 下一轮回填再补一次。
-            self._release_today_fill(code6, today)
+            self._release_today_fill(code6, today, claim=claim)
             logger.warning(
-                "分钟当日缺口补齐失败（回填轮重试）code=%s 缺 %d 根：%s",
+                "分钟当日缺口补齐失败（下一轮重试）code=%s 缺 %d 根：%s",
                 code6, deficit, exc)
             raise
         bars = records_to_bars([rec for rec in records if rec.day == today])
@@ -1234,7 +1472,8 @@ class MinuteDownloadService:
         logger.info(
             "分钟当日缺口已补齐：code=%s 缺 %d 根，请求 %d 根（start=0），写入 %d 根",
             code6, deficit, count, written)
-        return {"bars": written, "requests": 1, "filled": deficit}
+        return {"bars": written, "requests": 1, "filled": deficit,
+                "empty_days": 0}
 
     def _today_missing_labels(self, code6: str, today: date,
                               now: datetime) -> int:
@@ -1253,31 +1492,62 @@ class MinuteDownloadService:
         present = {label_of(bar) for bar in bars or []}
         return sum(1 for label in expected if label not in present)
 
-    def _claim_today_fill(self, code6: str, today: date) -> bool:
-        """占位「该票今日的缺口补齐」（每票每日只允许一次）。"""
+    def _claim_today_fill(self, code6: str, today: date,
+                          claim: str = "today") -> bool:
+        """占位「该票今日的缺口补齐」（每票每日、每个 claim 集合只允许一次）。"""
         with self._today_fill_lock:
             if self._today_fill_day != today:
                 self._today_fill_day = today
                 self._today_fill_codes = set()
-            if code6 in self._today_fill_codes:
+                self._post_close_fill_codes = set()
+            codes = (self._post_close_fill_codes if claim == "post_close"
+                     else self._today_fill_codes)
+            if code6 in codes:
                 return False
-            self._today_fill_codes.add(code6)
+            codes.add(code6)
             return True
 
-    def _release_today_fill(self, code6: str, today: date) -> None:
+    def _release_today_fill(self, code6: str, today: date,
+                            claim: str = "today") -> None:
         with self._today_fill_lock:
             if self._today_fill_day == today:
-                self._today_fill_codes.discard(code6)
+                codes = (self._post_close_fill_codes if claim == "post_close"
+                         else self._today_fill_codes)
+                codes.discard(code6)
 
-    def _download_intraday(self, code: str) -> dict:
+    def _intraday_count_for(self, code6: str) -> int:
+        """本轮该票取多少根：t0 用 ``intraday_count``，t1 覆盖 5 分钟空档，
+        t2 只需今日全量（14:47 一次）。
+
+        分层关闭时逐字等于 ``intraday_count``（与接入前一致）。
+        """
+        base = int(self.config.intraday_count or 0)
+        if not self.config.tiering_enabled:
+            return base
+        tier = self._tier_of(code6)
+        if tier == TIER_T1:
+            # 一次请求覆盖两次轮询之间的分钟，避免「轮询之间的分钟没人拉」。
+            return max(base, int(T1_INTERVAL_SECONDS // 60) + 2)
+        if tier == TIER_T2:
+            now = self._now()
+            expected = len(expected_today_labels(now.date(), now))
+            return min(max(expected + _TODAY_FILL_MARGIN, base),
+                       self.config.page_size)
+        return base
+
+    def _download_intraday(self, code: str,
+                           count: Optional[int] = None) -> dict:
         """盘中轻量轮：单请求取最新 ``intraday_count`` 根，不查缺日台账。
 
         只登记「已收盘日」的覆盖（当日 15:00 后那一轮），盘中当日不标覆盖——
         覆盖语义仍是「已定型」，与 ``_coverable_days`` 一致。
+        ``count`` 缺省按档位计算（t0=``intraday_count``，t1/t2 见
+        :meth:`_intraday_count_for`；分层关闭时等于旧口径）。
         """
         market, code6 = normalize_code(code)
-        count = min(max(int(self.config.intraday_count), 1),
-                    self.config.page_size)
+        if count is None:
+            count = self._intraday_count_for(code6)
+        count = min(max(int(count), 1), self.config.page_size)
         records = self._query(market, code6, 0, count)
         if not records:
             return {"bars": 0, "requests": 1, "empty_days": 0}
@@ -1353,8 +1623,11 @@ class MinuteDownloadService:
         ``force=True``（停止会话前）跳过「收盘后 15:05」的时间门，但保留
         「每交易日只扫一次」的幂等：会话在收盘前停止时，末尾那段缺口必须留档，
         否则永远不会被回补计划看到（2026-12-11 14:50–15:00 事故）。
+
+        时点读 ``gap_scan_time``（默认 15:05）：盘后补全开启时默认后移到补全
+        结束 +1 分钟，避免把「还没补」记成真缺口。
         """
-        if not force and now.time() < _GAP_SCAN_TIME:
+        if not force and now.time() < self._gap_scan_time:
             return
         today = now.date()
         if self._gap_scan_day == today or not self._is_trading_day(today):
@@ -1888,6 +2161,15 @@ class MinuteDownloadService:
             repairs = dict(self._repair_stats)
             pending = len(self._pending_repairs)
             plan_days = sum(len(v) for v in self._gap_repair_plan.values())
+        with self._post_close_lock:
+            post_close = dict(self._post_close_stats)
+            post_close.update({
+                "done": len(self._post_close_done),
+                "pending": len(self._post_close_pending),
+                "day": (self._post_close_day.isoformat()
+                        if self._post_close_day else None),
+                "enabled": bool(self.config.post_close_fill_enabled),
+            })
         alive = self.running
         now = self._now()
         last_round_age = self._seconds_since_last_round(now)
@@ -1932,6 +2214,8 @@ class MinuteDownloadService:
             "pool_codes": list(self._codes),
             # 分层观测（只读）：最近一轮的各档代码数与估算需求 rps。
             "tiers": dict(self._tier_stats),
+            # 盘后补全记账（三层记账之二）：本轮/累计 attempted/filled/failed。
+            "post_close": post_close,
             "last_summary": dict(self._last_summary),
             "store": str(self.store.path),
             "ledger": str(self.ledger_db_path) if self.ledger_db_path else None,
@@ -1974,6 +2258,11 @@ class MinuteDownloadService:
                 "max_req_per_second_max": cfg.max_req_per_second_max,
                 "window_start": cfg.window_start,
                 "window_end": cfg.window_end,
+                # 分层/盘后补全（默认关闭）：只在打开后才改变派发集合。
+                "tiering_enabled": bool(cfg.tiering_enabled),
+                "post_close_fill_enabled": bool(cfg.post_close_fill_enabled),
+                "post_close_fill_batch": int(cfg.post_close_fill_batch),
+                "gap_scan_time": self._gap_scan_time.strftime("%H:%M"),
             },
             "utilization": util,
             "sizing": {
@@ -2021,6 +2310,12 @@ def _parse_hhmm(value, default: dt_time) -> dt_time:
         except ValueError:
             continue
     return default
+
+
+def _shift_hhmm(value: dt_time, minutes: int) -> dt_time:
+    """``HH:MM`` 时刻平移若干分钟（跨午夜回绕）。"""
+    return (datetime.combine(date.min, value)
+            + timedelta(minutes=int(minutes))).time()
 
 
 def _hhmm_dt(day: date, hhmm: str) -> datetime:
