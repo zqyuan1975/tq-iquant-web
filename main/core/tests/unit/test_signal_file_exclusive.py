@@ -36,11 +36,13 @@ def _factory():
 
 
 def _seed(db, sid: int, *, status: str = "stopped",
-          signal_file_path: str = _SIGNAL, name: str = ""):
+          signal_file_path: str = _SIGNAL, name: str = "",
+          allow_shared: bool = False):
     """一条最小可启动会话：非空股票池 + 公式 + 组合 + 策略。"""
     db.add(LiveSession(id=sid, name=name or ("s%d" % sid), mode="simulation",
                        status=status, engine="tdx", execution_mode="alert",
-                       signal_file_path=signal_file_path))
+                       signal_file_path=signal_file_path,
+                       allow_shared_signal_file=(True if allow_shared else None)))
     pool = StockPool(code="P%d" % sid, name="p")
     db.add(pool)
     db.flush()
@@ -149,6 +151,64 @@ def test_start_allows_shared_signal_file_with_ack(start_env):
         db, 2, {}, "simulation", db_session_factory=factory,
         allow_shared_signal_file=True)
     assert err2 is None and engine2 is not None
+    db.close()
+
+
+def test_start_reads_persisted_allow_shared_flag(start_env):
+    """落库的 allow_shared_signal_file=True：重启（含开机自启，无请求体）也放行。"""
+    factory = _factory()
+    db = factory()
+    _seed(db, 1, name="first")
+    _seed(db, 2, name="second", allow_shared=True)
+    engine1, _s1, err1 = live_service.start_session(
+        db, 1, {}, "simulation", db_session_factory=factory)
+    assert err1 is None and engine1 is not None
+    _mark_running(db, 1)
+
+    # 不带任何 ack 参数（等价于开机自启的 {} 请求体）→ 已落库的确认生效
+    engine2, _s2, err2 = live_service.start_session(
+        db, 2, {}, "simulation", db_session_factory=factory)
+    assert err2 is None and engine2 is not None
+    db.close()
+
+
+def test_start_rejects_when_persisted_flag_not_set(start_env):
+    """未置该列（NULL=未确认）的会话仍按旧口径 409 被拒。"""
+    factory = _factory()
+    db = factory()
+    _seed(db, 1, name="first")
+    _seed(db, 2, name="second")            # allow_shared_signal_file 为 NULL
+    engine1, _s1, err1 = live_service.start_session(
+        db, 1, {}, "simulation", db_session_factory=factory)
+    assert err1 is None and engine1 is not None
+    _mark_running(db, 1)
+
+    engine2, _s2, err2 = live_service.start_session(
+        db, 2, {}, "simulation", db_session_factory=factory)
+    assert engine2 is None and err2 is not None and err2[0] == 409
+    assert err2[2]["rule"] == "signal_file_exclusive"
+    db.close()
+
+
+def test_create_and_edit_persist_allow_shared_flag():
+    """创建/编辑带 allow_shared_signal_file 时落库（True），取消确认写回 NULL。"""
+    factory = _factory()
+    db = factory()
+    _seed(db, 1, status="running")
+    created = live_service.create_session(
+        db, {"name": "shared", "engine": "tdx",
+             "signal_file_path": _SIGNAL,
+             "allow_shared_signal_file": True}, "simulation")
+    sid = created["id"]
+    row = db.query(LiveSession).filter(LiveSession.id == sid).one()
+    assert row.allow_shared_signal_file is True
+
+    ok, _ = live_service.update_session(
+        db, sid, {"allow_shared_signal_file": False}, {})
+    assert ok
+    db.expire_all()
+    row = db.query(LiveSession).filter(LiveSession.id == sid).one()
+    assert row.allow_shared_signal_file is None
     db.close()
 
 

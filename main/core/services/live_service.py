@@ -2821,6 +2821,15 @@ def build_engine(
             "0", "false", "off", "no", "")
     else:
         _sig_dedup = bool(_sig_dedup_raw)
+    # 外部信号台账「按策略分槽」开关（分槽第三步，默认关闭）：关闭时去重/槽锁
+    # 仍按会话级槽（会话+代码+交易日+方向+公式/周期），台账只写 strategy_id 不读。
+    _sig_slot_per_strategy_raw = _tq_cfg.get(
+        "external_slot_per_strategy", False)
+    if isinstance(_sig_slot_per_strategy_raw, str):
+        _sig_slot_per_strategy = _sig_slot_per_strategy_raw.strip().lower() not in (
+            "0", "false", "off", "no", "")
+    else:
+        _sig_slot_per_strategy = bool(_sig_slot_per_strategy_raw)
     # G2：会话级盘前参数覆盖（NULL=跟随全局；非空=本会话覆盖）。
     _pre_open_cfg, _pre_open_overrides = resolve_pre_open_auction_config(
         session_row, _tq_cfg)
@@ -3000,6 +3009,7 @@ def build_engine(
         signal_file_path=signal_file_path,
         signal_poll_interval=_sig_poll,
         external_signal_daily_dedup=_sig_dedup,
+        external_slot_per_strategy=_sig_slot_per_strategy,
         advance_close_enabled=bool(advance_close_enabled),
         advance_close_time=advance_close_time or "14:51",
         formula_id_by_strategy=strategy_formula,
@@ -4115,6 +4125,10 @@ def create_session(db: Session, data: dict, mode: str) -> dict:
         adopt_inherited_positions=bool(data.get("adopt_inherited_positions", True)),
         # 外部信号注入（0011）：None=不启用；非空=通达信条件预警输出文件路径
         signal_file_path=signal_file_path,
+        # P1-5（2026-12-25）：预警文件共享的二次确认落库（NULL=未确认，默认）。
+        # 让共享会话重启/开机自启不必再被 409 拒（启动时读本列，仍落 WARNING）。
+        allow_shared_signal_file=(
+            True if data.get("allow_shared_signal_file") else None),
         # 14:50 提前收盘价（仅 1d）：默认关 + 14:51
         advance_close_enabled=advance_close_enabled,
         advance_close_time=advance_close_time,
@@ -4432,6 +4446,9 @@ SESSION_EDIT_FIELDS = (
     "pre_open_auction_price_bias_pct",
     # 随系统一起启动（只影响启动时机，运行中改也不影响当前引擎）
     "autostart",
+    # P1-5：预警文件共享二次确认落库（NULL=未确认）。运行中改入待生效队列
+    # （下一次启动才读），不改变当前引擎的任何消费语义。
+    "allow_shared_signal_file",
 )
 #: 运行中立即生效的字段（纯展示/观测，不影响已加载的交易配置）。
 #: G1 例外：capital_enforce_enabled 是安全开关，运行中必须即时生效（关闭即释放
@@ -4571,6 +4588,11 @@ def _normalize_session_patch(db: Session, data: dict,
     if "autostart" in data:
         # 随系统一起启动：只影响后端启动时的自动拉起，不改交易语义
         patch["autostart"] = bool(data.get("autostart"))
+    if "allow_shared_signal_file" in data:
+        # P1-5：共享预警文件的二次确认落库——确认才写 True，取消确认写回 NULL
+        # （列语义：NULL/False = 不允许共享，启动时仍 409）。
+        patch["allow_shared_signal_file"] = (
+            True if data.get("allow_shared_signal_file") else None)
     # F1 绑定三选一：单记录 / 运行组 / 拼盘（可空=解除绑定）。合并会话当前值
     # 后校验，避免「只改其中一个」绕过互斥。
     binding_patch: dict = {}
@@ -7194,11 +7216,15 @@ def _start_session_locked(
     # 会话消费同一预警文件」；两个 stopped 会话可以先后创建，等真正启动时占用方
     # 才确定。这里在启动前再查一次，否则两个会话同时读同一预警文件 → 同一预警被
     # 重复下单。allow_shared_signal_file=true 时放行并落 WARNING（二次确认语义）。
+    # 二次确认有两个来源：本次请求显式带了 ack，或会话级已落库（创建/编辑时确认过，
+    # 含开机自启这条没有请求体的路径）——只要有过确认就仍放行并落 WARNING。
+    allow_shared = bool(allow_shared_signal_file) or bool(
+        getattr(session, "allow_shared_signal_file", False))
     signal_path = normalize_signal_file_path(
         getattr(session, "signal_file_path", None))
     signal_info = signal_file_conflict_info(
         db, signal_path, exclude_session_id=session_id)
-    if signal_info is not None and not allow_shared_signal_file:
+    if signal_info is not None and not allow_shared:
         signal_msg = signal_file_conflict_message(signal_path, signal_info)
         logger.warning("会话 %s 启动被拒（预警文件独占）：%s", session_id, signal_msg)
         _record_decision_event(

@@ -53,6 +53,11 @@ class LiveSession(Base):
     # 外部信号注入（0011）：通达信条件预警输出文件路径。NULL=不启用（走 TQ 公式）；
     # 配置后信号来源替换为文件，TQ 公式链路停用（两条路径互斥）。
     signal_file_path = Column(String(500), nullable=True)
+    # P1-5（2026-12-25）：预警文件共享的二次确认是否落库。
+    # NULL（默认）= 未确认 → 启动时同文件已被 running/stopping 会话消费即 409；
+    # True = 已确认共享 → 启动/开机自启直接放行（仍落 WARNING，不改变消费语义）。
+    # 只在启动时读取；创建/编辑会话带 allow_shared_signal_file 时写入本列。
+    allow_shared_signal_file = Column(Boolean, nullable=True)
     # 14:50 提前收盘价（仅 1d 日线层，会话级开关，B 口径）：默认 False 表示
     # 1d/1w/1mon 都在**周期收盘价落定后**（15:05 轮次）用完整 bar 算信号、次日开盘
     # 执行。True 时仅 1d 提前：用快照合成 14:50 1m bar 收盘价定信号，委托价取
