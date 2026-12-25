@@ -358,6 +358,9 @@ tq_trade:
   # 次日盘前放行闸只认 final，缺失（未裁定）则该持仓风控单当日不放行并告警。
   daily_risk_precheck_time: "15:05"
   daily_risk_final_time: "16:00"
+  # 日终调度单步预算（秒）：每步超过该时长立即收尾，剩余步骤留待下一轮 tick 续跑
+  # （各步骤幂等标记支持中途续跑）。默认 90；<=0 表示不限。
+  daily_schedule_step_budget_seconds: 90
   # 顺延单积压告警（0=关闭）
   deferred_backlog_warn_count: 0
   deferred_backlog_warn_days: 0

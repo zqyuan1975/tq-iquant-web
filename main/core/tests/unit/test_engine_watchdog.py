@@ -115,6 +115,25 @@ def test_startup_grace_silences_alerts():
     assert eng.events == []
 
 
+def test_engine_stale_uses_tick_even_when_account_snapshot_is_fresh():
+    """2026-12-25：tick 卡死但账户快照每 5s 新鲜时，仍必须告警。
+
+    旧判据取 ``max(_last_tick_at, 账户快照)`` ⇒ 日终调度占死主循环 452s 期间
+    监控一直显示健康。现在以 ``_last_tick_at`` 为准，快照只作辅证。
+    """
+    eng = _Engine(channel="unknown",
+                  started=NOW - timedelta(seconds=900),
+                  tick=NOW - timedelta(seconds=452))
+    wd = _watchdog({1: eng}, timeout_seconds=90,
+                   snapshot_fn=lambda sid: NOW - timedelta(seconds=5))
+    wd.scan()
+    alerts = _risk(eng, "engine_stale")
+    assert len(alerts) == 1
+    assert alerts[0]["seconds"] >= 452
+    assert alerts[0]["basis"] == "tick"
+    assert alerts[0]["snapshot_age_s"] == "5s"
+
+
 def test_out_of_session_does_not_alert_engine_stale():
     eng = _Engine(channel="unknown",
                   started=NOW - timedelta(seconds=900),

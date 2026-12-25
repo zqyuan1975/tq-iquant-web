@@ -1137,6 +1137,16 @@ class LiveEngine:
             _trade_cfg.get("daily_risk_precheck_time") or "15:05")
         self._daily_risk_final_time = _parse_hhmm(
             _trade_cfg.get("daily_risk_final_time"), (16, 0))
+        # 日终调度单步预算（秒，2026-12-25）：_run_daily_schedule 每一步最多占用
+        # 这么久，超预算立即收尾、剩余步骤留待下一轮续跑（各步骤幂等标记已支持
+        # 中途续跑）。默认 90s；显式配 <=0 = 不限（退回「一段跑完」的旧时延特征）。
+        try:
+            self._daily_step_budget_seconds = float(
+                _trade_cfg.get("daily_schedule_step_budget_seconds", 90) or 90)
+        except (TypeError, ValueError):
+            self._daily_step_budget_seconds = 90.0
+        if self._daily_step_budget_seconds < 0:
+            self._daily_step_budget_seconds = 0.0
         # 终审幂等标记（跨重启）：live_sessions.daily_risk_final_done_date
         self._daily_risk_final_done_date = None
         # 放行闸缓存：(strategy_id, code, trade_date) → allow/drop/block
@@ -1410,6 +1420,16 @@ class LiveEngine:
         self._warmup_executor: Optional[ThreadPoolExecutor] = None
         self._warmup_future: Optional[object] = None
         self._warmup_lock = threading.Lock()
+        # 日终调度独立单 worker 池（2026-12-25）：14:30–16:30 的六段日终重活
+        # （估值/日线轮次/终审/提前轮）原先在 _tick_main 里同步串行，一次
+        # 1780 只逐只取日线就把主循环占死 452s（心跳仍走账户快照 → 监控看不出）。
+        # 现在 _tick_main 只「提交」，由本池单独执行；当日幂等标记/在途锁防重复。
+        self._daily_executor: Optional[ThreadPoolExecutor] = None
+        self._daily_future: Optional[object] = None
+        self._daily_submit_lock = threading.Lock()
+        # 本轮日终调度的单步耗时留档（最近一轮；供工作台/排障读取）
+        self._daily_step_profile: Dict[str, int] = {}
+        self._daily_last_run: Optional[Dict[str, object]] = None
         self._warmup_started_at: Optional[datetime] = None
         self._warmup_done_at: Optional[datetime] = None
         self._warmup_completed = False
@@ -2236,6 +2256,18 @@ class LiveEngine:
         self._warmup_future = self._loop_ref.run_in_executor(
             self._warmup_executor, self._run_warmup
         )
+        # 日终调度独立单 worker 池（2026-12-25）：日终六段不再占主循环 worker。
+        # 同 _warmup_executor 的收尾方式：stop() 里 shutdown(wait=False)，在途一轮
+        # 靠各步骤内部的 stop 探针尽快退出（不阻塞 engine.stop 收尾）。
+        if self._daily_executor is not None:
+            try:
+                self._daily_executor.shutdown(wait=False)
+            except Exception:  # noqa: BLE001
+                pass
+        self._daily_future = None
+        self._daily_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="live-daily"
+        )
         # 通道价格模式声明（盘前强制 approval 时记一条决策事件，工作台可见）
         self._announce_pre_open_price_mode()
         # G2：盘前参数生效值（含会话级来源）只公告一次
@@ -2732,6 +2764,12 @@ class LiveEngine:
             self._signal_executor.shutdown(wait=False)
         if self._warmup_executor is not None:
             self._warmup_executor.shutdown(wait=False)
+        # 日终调度池（2026-12-25）：同 warmup 口径 wait=False——在途那一轮靠各步骤
+        # 的 stop 探针（_stop_requested）与 fetch 循环里的停止检查尽快收尾，绝不让
+        # engine.stop() 等整个全池取数跑完。
+        if self._daily_executor is not None:
+            self._daily_executor.shutdown(wait=False)
+        self._daily_future = None
         if self._tq_probe_executor is not None:
             self._tq_probe_executor.shutdown(wait=False)
         logger.info(
@@ -2898,6 +2936,77 @@ class LiveEngine:
             "message": message,
         })
 
+    # ---------------- 日终调度（独立单 worker 池，2026-12-25）----------------
+    def _maybe_submit_daily_schedule(self) -> None:
+        """到点且当日未跑完 → 把 _run_daily_schedule 提交给 live_daily 池。
+
+        ``_tick_main`` 只做这一步（毫秒级），不再把「6 段日终同步串行」挂在主
+        循环线程上：2026-12-25 16:26 单轮 tick 453s（其中 daily_schedule=452s，
+        98% 是 1780 只逐只取日线）把心跳/行情/成交回填一起卡死。
+
+        防重复提交（两条闸，语义与旧实现等价）：
+        1. **在途锁**：上一轮还没跑完就不再提交（单 worker 池本身串行，这里只是
+           避免队列堆积＋让日志一轮一条）；
+        2. **当日幂等**：六段全部落了各自的「当日已完成」标记后不再提交。
+
+        注意：这里**不碰**任何步骤的时点闸/幂等标记——没跑完（例如日线还没落盘、
+        桥短暂离线）时下一轮 tick 照旧再次提交，与旧的「每 60s 一轮重试」一致。
+        """
+        if self._stop_requested or not self._running:
+            return
+        executor = self._daily_executor
+        if executor is None:
+            # 未启动过（测试直连 _tick_main）→ 退回旧行为：本线程同步跑一轮，
+            # 保证「未启动也照常日终」的既有语义不丢。
+            self._run_daily_schedule()
+            return
+        now = now_shanghai()
+        if self._daily_schedule_settled(now):
+            return
+        with self._daily_submit_lock:
+            fut = self._daily_future
+            if fut is not None and not fut.done():
+                return
+            try:
+                self._daily_future = executor.submit(self._run_daily_schedule)
+            except RuntimeError:
+                # 池已 shutdown（stop 收尾中）：本轮不提交，收尾任务优先
+                self._daily_future = None
+                logger.info(
+                    "daily schedule submit skipped: pool closed (session %s)",
+                    self.session_id)
+
+    def _daily_schedule_settled(self, now: datetime) -> bool:
+        """当日六段是否都已落「当日已完成」标记（只读内存标记，不读库）。
+
+        全部落定 → 不必再提交（本日不会再有任何动作）。任一标记读不到/未落
+        → 返回 False（继续按 tick 提交，保持旧的「未完成即重试」语义）。
+        """
+        today = now.date()
+        closer = self._closer
+        try:
+            if getattr(closer, "last_daily_date", None) != today:
+                return False
+            if getattr(closer, "last_daily_bar_date", None) != today:
+                return False
+            if self._daily_risk_final_done_date != today:
+                return False
+            if today not in self._ex_div_loaded:
+                return False
+            if self._corporate_action_specs:
+                for pid in self._corporate_action_specs:
+                    if self._ca_applied.get(pid) != today:
+                        return False
+            if getattr(closer, "advance_enabled", False):
+                # 提前轮：14:57 后不再提交（硬截止，整轮已完成/或转 15:05 补跑），
+                # 之前只在「当日已执行」时算落定。
+                if (now.hour, now.minute) < (14, 57):
+                    if getattr(closer, "last_advance_close_date", None) != today:
+                        return False
+        except Exception:  # noqa: BLE001 — 标记读取异常按「未落定」处理（继续提交）
+            return False
+        return True
+
     def _run_daily_schedule(self) -> None:
         """日终估值 / 15:05 日线级别轮次 / B 提前收盘价轮次（心跳门控之外）。
 
@@ -2905,16 +3014,33 @@ class LiveEngine:
         原先挂在心跳成功之后，桥一离线（QMT/掘金桥断）当天就整段跳过，1d/1w/1mon
         信号与 daily_loss/熔断推进静默丢失一整天。现在照常执行，逐段兜异常：
         某段取数时桥刚断（BridgeUnavailableError）只跳过该段，不影响其余段与下轮。
+
+        2026-12-25：本方法在 live_daily 独立单 worker 池执行（见
+        ``_maybe_submit_daily_schedule``）。账本安全：``_handle_bar`` 现在恒取
+        ``_handle_bar_lock``（日终轮次驱动的 bar 与 poll 驱动的 bar 不并发），
+        提交链自身持 ``_book_lock``；另对**快**步骤（除权/公司行为/日终估值）整段
+        持 ``_handle_bar_lock``——这三段直接改熔断器/组合估值，不经 ``_handle_bar``。
+        取数重的三步（日线/终审/提前轮）不整段持锁，避免一次全池取数把外部信号与
+        主循环 bar 全挡住（其账本写入仍逐笔走上面两把锁）。
+        每段 start/end/耗时/已处理数都留痕，单段超预算
+        （``daily_schedule_step_budget_seconds``，默认 90s）即收尾、剩余段留待
+        下一轮续跑（各段幂等标记天然支持）。
         """
-        for name, fn in (
+        now = now_shanghai()
+        budget = float(getattr(self, "_daily_step_budget_seconds", 90.0) or 0.0)
+        prof: Dict[str, int] = {}
+        processed_map: Dict[str, object] = {}
+        over_budget = ""
+        t_schedule = time.monotonic()
+        for name, fn, hold_bar_lock in (
             ("ex_dividend", lambda: self._maybe_load_ex_dividend_day(
-                now_shanghai())),
+                now_shanghai()), True),
             ("corporate_actions", lambda: self._maybe_apply_corporate_actions(
-                now_shanghai())),
-            ("daily_close", self._maybe_daily_close),
-            ("daily_bars", self._maybe_daily_bars),
-            ("daily_risk_final", self._maybe_daily_risk_final),
-            ("advance_close", self._maybe_advance_daily_close),
+                now_shanghai()), True),
+            ("daily_close", self._maybe_daily_close, True),
+            ("daily_bars", self._maybe_daily_bars, False),
+            ("daily_risk_final", self._maybe_daily_risk_final, False),
+            ("advance_close", self._maybe_advance_daily_close, False),
         ):
             # stop 已同步置 _running=False/_stop_requested=True：剩余段不再执行，
             # 否则引擎主线程会让 engine.stop() 的收尾任务一直排队。
@@ -2923,14 +3049,67 @@ class LiveEngine:
                     "stop requested, skip remaining daily schedule from %s (session %s)",
                     name, self.session_id)
                 break
+            t0 = time.monotonic()
+            logger.info(
+                "[daily-step] %s begin (session %s, %s)",
+                name, self.session_id, now_shanghai().strftime("%H:%M:%S"))
+            processed = None
             try:
-                fn()
+                if hold_bar_lock:
+                    with self._handle_bar_lock:
+                        processed = fn()
+                else:
+                    processed = fn()
             except BridgeUnavailableError as e:
                 self._mark_bridge_offline(now_shanghai())
                 logger.warning("%s skipped: bridge unavailable: %s (session %s)",
                                name, e, self.session_id)
             except Exception:  # noqa: BLE001 — 单段失败不阻断其余段与下一轮
                 logger.exception("%s error (session %s)", name, self.session_id)
+            elapsed = time.monotonic() - t0
+            elapsed_ms = int(elapsed * 1000)
+            prof[name] = prof.get(name, 0) + elapsed_ms
+            if processed is not None:
+                processed_map[name] = processed
+            logger.info(
+                "[daily-step] %s end: %dms, processed=%s (budget=%.0fs) "
+                "(session %s)",
+                name, elapsed_ms,
+                "-" if processed is None else processed,
+                budget, self.session_id)
+            if budget > 0 and elapsed > budget:
+                over_budget = name
+                logger.warning(
+                    "[daily-step] %s 超单步预算（%.0fs > %.0fs），本轮收尾、"
+                    "剩余步骤留待下一轮续跑（各步骤幂等）(session %s)",
+                    name, elapsed, budget, self.session_id)
+                break
+        total_ms = int((time.monotonic() - t_schedule) * 1000)
+        self._daily_step_profile = prof
+        top = ""
+        if prof:
+            top_name, top_ms = max(prof.items(), key=lambda kv: kv[1])
+            top = "%s=%dms" % (top_name, top_ms)
+        self._daily_last_run = {
+            "at": now.strftime("%Y-%m-%d %H:%M:%S"),
+            "total_ms": total_ms,
+            "steps": dict(prof),
+            "processed": dict(processed_map),
+            "over_budget": over_budget,
+        }
+        if over_budget:
+            logger.warning(
+                "[daily-schedule] 收尾：total=%dms, top1=%s, 超预算步骤=%s, "
+                "steps=%s (session %s)",
+                total_ms, top or "-", over_budget,
+                ", ".join("%s=%dms" % kv for kv in prof.items()),
+                self.session_id)
+        else:
+            logger.info(
+                "[daily-schedule] done: total=%dms, top1=%s, steps=%s (session %s)",
+                total_ms, top or "-",
+                ", ".join("%s=%dms" % kv for kv in prof.items()) or "-",
+                self.session_id)
 
     # ---------------- P2-6 桥离线缺口恢复 ----------------
     def _mark_bridge_offline(self, now: datetime, reason: Optional[str] = None) -> None:
@@ -3921,7 +4100,8 @@ class LiveEngine:
                 # P1（2026-11-09）：桥离线 ≠ 当日收盘任务可跳过。日终估值与日线级别
                 # 轮次只依赖本地快照/DB（tdx/ths/预警走 TQ 本地数据），照常执行，
                 # 否则当天 1d/1w/1mon 信号与 daily_loss/熔断推进被静默吞掉一整天。
-                self._run_daily_schedule()
+                # 2026-12-25：改为提交给 live_daily 独立池，本线程不再承担日终重活。
+                _seg("daily_schedule_submit", self._maybe_submit_daily_schedule)
                 return
             self._mark_bridge_online(now)
             if not was_online:
@@ -4024,7 +4204,8 @@ class LiveEngine:
                 db_tick.close()
             # E5/E6 日终估值 + 15:05 日线级别轮次 + B 14:52 提前收盘价轮次，
             # 合并为心跳门控外的调度段（见 _run_daily_schedule：单段失败不影响其余段）。
-            _seg("daily_schedule", self._run_daily_schedule)
+            # 2026-12-25：本 tick 只提交（毫秒级），实际执行在 live_daily 独立池。
+            _seg("daily_schedule_submit", self._maybe_submit_daily_schedule)
             # 15:05 收盘清扫：交易日收盘后对仍未完结的单做确定性兜底（成交回填 +
             # 终态同步 + 剩余按 A 股收盘未成交=撤单标 canceled）。实时轮询的权威收口。
             _seg("close_sweep", self._maybe_close_sweep)
@@ -10940,17 +11121,22 @@ class LiveEngine:
     # core.engine.live.daily_closer.DailyCloser。下列 _maybe_* 保留为薄委托（_tick_main
     # 与测试直连 engine._maybe_*(now=...) 穿透）；三个幂等日期标记经 property 委托到
     # DailyCloser，测试对 engine._last_daily_date 等的直接读写穿透到同一份状态。
-    def _maybe_daily_close(self, now: Optional[datetime] = None) -> None:
-        self._closer.maybe_daily_close(now)
+    def _maybe_daily_close(self, now: Optional[datetime] = None):
+        """薄委托；返回值=本轮已处理组合数（仅单步埋点用）。"""
+        return self._closer.maybe_daily_close(now)
 
-    def _maybe_daily_bars(self, now: Optional[datetime] = None) -> None:
-        self._closer.maybe_daily_bars(now)
+    def _maybe_daily_bars(self, now: Optional[datetime] = None):
+        """薄委托；返回值=本轮已处理代码数（仅单步埋点用）。"""
+        return self._closer.maybe_daily_bars(now)
 
-    def _maybe_advance_daily_close(self, now: Optional[datetime] = None) -> None:
-        """14:50 提前收盘价轮次（薄委托 → DailyCloser；仅 1d，会话级开关）。"""
+    def _maybe_advance_daily_close(self, now: Optional[datetime] = None):
+        """14:50 提前收盘价轮次（薄委托 → DailyCloser；仅 1d，会话级开关）。
+
+        返回值=本轮驱动的代码数（仅单步埋点用）。
+        """
         now = now or now_shanghai()
         self._maybe_notify_advance_ignored(now)
-        self._closer.maybe_advance_daily_close(now)
+        return self._closer.maybe_advance_daily_close(now)
 
     def _maybe_notify_capital_baseline_fallback(self, now: datetime) -> None:
         """资金基准未设置（回落各组合 initial_capital）时，每交易日落一条事件。
@@ -11130,35 +11316,36 @@ class LiveEngine:
             db.rollback()
         return False
 
-    def _maybe_daily_risk_final(self, now: Optional[datetime] = None) -> None:
+    def _maybe_daily_risk_final(self, now: Optional[datetime] = None):
         """16:00 日线风控终审（可配）：重判 → 落 final → 生成/校正次日风控单。
 
         与 15:05 预判用**同一 close 口径**（当日已完成日线 bar 的 close，禁止
         high/low）；取数新鲜度校验同 15:05。16:00 的选择依据：通达信本地日线
         收盘已落盘，判据与回测日线同源，且避开 15:05–15:30 盘后固定价格交易。
         缺数 → 不写 final（次日放行闸按「未裁定」告警并拦单）。
+        返回值=本轮参与终审的代码数（仅单步埋点用）。
         """
         now = now or now_shanghai()
         if (now.hour, now.minute) < self._daily_risk_final_time:
-            return
+            return 0
         if self.execution_mode not in ("auto", "shadow"):
-            return
+            return 0
         today = now.date()
         if not self._calendar.is_trading_day(today):
-            return
+            return 0
         if self._stop_requested or not self._running:
-            return
+            return 0
         db = self._db_session_factory()
         try:
             if self._daily_risk_final_done(db, today):
-                return
+                return 0
             stocks, daily_time = self._closer.fetch_daily_risk_stocks(today)
             if not stocks:
                 if (now.hour, now.minute) < _DAILY_RISK_FINAL_GIVEUP:
                     logger.warning(
                         "daily risk final: 日线不新鲜/取数失败，下轮重试 (session=%s date=%s)",
                         self.session_id, today)
-                    return
+                    return 0
                 # 宽限过后仍无新鲜日线 → 当日「未裁定」：逐票记事件 + 告警，并标记
                 # 当日终审已收口，避免整夜每 60s 全池重拉。次日放行闸无 final → 拦单。
                 logger.error(
@@ -11172,7 +11359,7 @@ class LiveEngine:
                     row.daily_risk_final_done_date = today.isoformat()
                 db.commit()
                 self._daily_risk_final_done_date = today
-                return
+                return 0
             # 16:00 终审附加对账：日线 close/volume vs 当日 1m 汇总（只告警）。
             # 放在取数成功之后、裁量之前：对账结果不参与任何判定。
             self._cross_check_daily_vs_1m(today, stocks)
@@ -11213,6 +11400,8 @@ class LiveEngine:
             logger.info(
                 "daily risk final done: session=%s date=%s periods=%s stocks=%s",
                 self.session_id, today, periods, len(stocks))
+            # 返回值只供引擎单步埋点（本轮参与终审的代码数）；无交易语义。
+            return len(stocks)
         finally:
             db.close()
 
@@ -12645,10 +12834,11 @@ class LiveEngine:
                 .all())
         return {(r[0], r[1], r[2]) for r in rows}
 
-    def _maybe_apply_corporate_actions(self, now: datetime) -> None:
+    def _maybe_apply_corporate_actions(self, now: datetime):
         """公司行为：每组合每交易日一次（分红入账 / 送转事件 / 退市停牌处置）。
 
         **默认关闭**：未配置任何组合时第一行即返回，不读库、不改账、不发事件。
+        返回值=本轮已应用组合数（仅单步埋点用）。
         落账分工（与方案 §2.4 一致）：
         - 送转：**不手工改虚拟持仓**，柜台镜面 ``Position.mirror_bridge`` 已按真实
           数量覆盖（``_is_share_count_change`` 识别"数量增但总成本未增"），只记事件；
@@ -12667,8 +12857,9 @@ class LiveEngine:
             return
         day = now.date() if isinstance(now, datetime) else now
         if not self._calendar.is_trading_day(day):
-            return
+            return 0
         after = self._ca_prev_trading_day(day)
+        applied_count = 0
         for portfolio in self.portfolios:
             pid = portfolio.portfolio_id
             spec = self._corporate_action_specs.get(pid)
@@ -12705,26 +12896,29 @@ class LiveEngine:
                 self._dispatch_ca_actions(db, portfolio, actions, now)
                 db.commit()
                 self._ca_applied[pid] = day
+                applied_count += 1
             except Exception:  # noqa: BLE001 — 公司行为失败不影响交易主链路
                 db.rollback()
                 logger.exception("组合 %s 公司行为应用失败", pid)
             finally:
                 db.close()
+        return applied_count
 
-    def _maybe_load_ex_dividend_day(self, now: datetime) -> None:
+    def _maybe_load_ex_dividend_day(self, now: datetime):
         """加载当日除权除息清单（DB 读取，零 TDX 调用）：只拦 OPEN/ADD。
 
         数据源是 F 组 ``corporate_action_sync`` 回填的 ``corporate_actions`` 表
         （与回测 exact 档同一张表、同一套 ex_date）。读不到 / 表为空 →
         ``ex_dividend_data_ok=False``，Portfolio 闸 **fail-open 放行**，并每日最多
         记一条 ``ex_dividend_data_unavailable``，保证不误拦、也不静默。
+        返回值=当日除权除息代码数（仅单步埋点用）。
         """
         factory = self._db_session_factory
         if factory is None:
-            return
+            return 0
         day = now.date() if isinstance(now, datetime) else now
         if day in self._ex_div_loaded:
-            return
+            return 0
         self._ex_div_loaded.add(day)
         info = {"ok": False, "codes": {}}
         db = factory()
@@ -12741,6 +12935,7 @@ class LiveEngine:
             portfolio.ex_dividend_data_ok = bool(info.get("ok"))
         if codes:
             logger.info("当日除权除息代码 %s：%s", day, sorted(codes))
+        return len(codes)
 
     def _ca_live_price(self, portfolio: Portfolio, code: str) -> Optional[Decimal]:
         for ctx in portfolio.strategies:
@@ -13950,15 +14145,12 @@ class LiveEngine:
     ) -> None:
         """_handle_bar 串行化入口（0011 外部信号独立轮询后新增）。
 
-        源未启用 → 直接执行（默认路径不取任何新锁，与接线前逐字一致）；
-        源启用 → 主循环 bar 与信号线程注入共用同一把 RLock，组合账本/信号
-        评估/下单闸门不并发执行（信号线程只做一条信号的整套处理，不加其它锁）。
+        2026-12-25：日终调度挪到 live_daily 独立池后，本入口**恒取** RLock——
+        否则日终轮次驱动的 bar 会和主循环 poll 驱动的 bar 并发改组合账本。
+        未启用外部信号源时该锁恒无争用（RLock 未争用开销可忽略），行为与
+        接线前一致；启用时主循环 bar / 信号线程注入 / 日终轮次三者互斥
+        （日终调度每段也持同一把锁，见 _run_daily_schedule）。
         """
-        if self._signal_source is None:
-            return self._handle_bar_impl(
-                portfolio, bar, bars_by_code=bars_by_code, df_cache=df_cache,
-                raw_cache=raw_cache, mismatched_risk=mismatched_risk,
-            )
         with self._handle_bar_lock:
             return self._handle_bar_impl(
                 portfolio, bar, bars_by_code=bars_by_code, df_cache=df_cache,

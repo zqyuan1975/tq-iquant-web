@@ -683,35 +683,52 @@ class EngineWatchdog:
     # ---------------------------------------------------------------- 引擎层
     def _check_engine_heartbeat(self, now: datetime, session_id: int, engine: object,
                                 started: Optional[datetime], channel: str) -> None:
-        last = self._last_activity(session_id, engine, started)
-        if last is None:
+        """引擎存活判据：**以 ``_last_tick_at`` 为准**，账户快照只作辅证。
+
+        2026-12-25：旧判据取 ``max(_last_tick_at, 账户快照时间)``，而快照由 deals
+        池每 5s 刷新 ⇒ 主循环被日终调度占死 452s（2026-12-25 16:26 实测）时，
+        tick 早已停摆、监控却一直显示健康。现在 tick 静默超阈值即告警；快照时间
+        只写进 detail/文案，用来说明「采集线程还活着，卡的是主循环」。
+        无 ``_last_tick_at``（旧实例/测试）时退回「快照 → 启动时刻」的旧兜底。
+        """
+        tick = getattr(engine, "_last_tick_at", None)
+        snap = self._snapshot_at(session_id)
+        basis = tick if tick is not None else (snap or started)
+        if basis is None:
             return
-        silence = (now - last).total_seconds()
+        silence = (now - basis).total_seconds()
         if silence <= self._timeout:
             self._recover_rule(engine, session_id, channel, "engine_stale")
             return
+        snap_note = "-"
+        if snap is not None:
+            snap_note = "%.0fs" % max((now - snap).total_seconds(), 0.0)
+        tick_source = "tick" if tick is not None else (
+            "快照" if snap is not None else "启动时刻")
         self._maybe_alert(engine, session_id, channel, StallSignal(
             rule="engine_stale",
             seconds=silence,
             message=(
-                "实盘引擎卡死：会话 %s 已静默 %.0f 秒（最后活动 %s，阈值 %.0f 秒）"
-                % (session_id, silence, last.strftime("%H:%M:%S"), self._timeout)),
-            detail={"last_activity": last.strftime("%Y-%m-%d %H:%M:%S"),
+                "实盘引擎卡死：会话 %s 主循环已静默 %.0f 秒（最后 tick %s，阈值 %.0f 秒；"
+                "账户快照 %.0f 秒前，仅作辅证）"
+                % (session_id, silence, basis.strftime("%H:%M:%S"),
+                   self._timeout,
+                   max((now - snap).total_seconds(), 0.0) if snap else 0.0)),
+            detail={"last_tick": (tick or basis).strftime("%Y-%m-%d %H:%M:%S"),
+                    "basis": tick_source,
+                    "snapshot_age_s": snap_note,
                     "threshold": int(self._timeout)},
         ))
 
-    def _last_activity(self, session_id: int, engine: object,
-                       started: Optional[datetime]) -> Optional[datetime]:
-        tick = getattr(engine, "_last_tick_at", None)
-        snap = None
+    def _snapshot_at(self, session_id: int) -> Optional[datetime]:
+        """读账户快照时间（辅证）：失败只告警，不参与 engine_stale 判定。"""
         try:
-            snap = self._snapshot(session_id)
-        except Exception:  # noqa: BLE001 — DB 抖动不应误判，另一信号仍可用
+            return self._snapshot(session_id)
+        except Exception:  # noqa: BLE001 — DB 抖动不应误判
             logger.warning(
                 "engine watchdog: 读取账户快照时间失败 (session %s)", session_id,
                 exc_info=True)
-        candidates = [v for v in (tick, snap) if v is not None]
-        return max(candidates) if candidates else started
+            return None
 
     # ---------------------------------------------------------------- 通道探针
     def _probe(self, channel: str, now: datetime, session_id: int,

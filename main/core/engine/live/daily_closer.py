@@ -112,6 +112,9 @@ _ADVANCE_SUBMIT_CUTOFF = (14, 57)
 _ADVANCE_TIME_MAX = (14, 55)
 # 收盘清扫时点（15:05）：交易所已收盘、QMT 自动撤单已落定后做确定性兜底。
 _MARKET_CLOSE_SWEEP_TIME = (15, 5)
+# 日线批量取数单片只数（2026-12-25）：一次 query_quotes_batch 取多少只。片间
+# 放锁让 P0 其它调用插队；100 只/片与分钟链批量取数同量级，不显著拉长单次持闸。
+_DAILY_BARS_BATCH_SIZE = 100
 
 
 class DailyCloser:
@@ -155,6 +158,8 @@ class DailyCloser:
         # 14:50 提前收盘价（仅 1d）：开关 + 执行时点 + 快照合成器（拿 14:50 1m bar）。
         # 会话级开关默认关；开启后 1d 日线轮次由 15:05 移到该时点（周线/月线不动）。
         self._advance_enabled = bool(advance_close_enabled)
+        # 最近一轮 _fetch_1d_bars 的取数构成（批量/逐只只数），供引擎单步埋点读。
+        self.last_fetch_stats: Dict[str, int] = {}
         self._advance_time = self._parse_hhmm(advance_close_time, _ADVANCE_BAR_LABEL)
         # B 的委托价取「14:52 起始 1m bar 的开盘价」，故有效轮次不早于 14:52：
         # 配置仍允许 14:51（语义=轮次不早于该时点），这里只把下限抬到 14:52。
@@ -239,6 +244,11 @@ class DailyCloser:
     def _calendar(self):
         return self._get_calendar()
 
+    @property
+    def advance_enabled(self) -> bool:
+        """14:50 提前轮次是否对本会话生效（供引擎判断日终调度是否还有待办）。"""
+        return self._advance_enabled
+
     def _next_trading_day(self, today: date) -> date:
         """次一交易日（跳过周末 + 日历非交易日，最多探 15 天）。
 
@@ -302,6 +312,8 @@ class DailyCloser:
                 logger.warning(
                     "daily portfolio snapshot failed (session %s, %s)",
                     self._ctx.session_id, today, exc_info=True)
+        # 返回值只供引擎单步埋点（已处理组合数）；无任何交易语义。
+        return len(self._ctx.portfolios)
 
     # ---------------- 15:05 日线级别轮次（1d/1w/1mon，收盘落定后）----------------
     def _note_daily_freshness_skip(self, today, *, stale: int, total: int) -> None:
@@ -685,6 +697,8 @@ class DailyCloser:
             self._ctx.session_id, daily_time, "+".join(periods) or "-",
             len(bars_by_code), reinjected,
         )
+        # 返回值只供引擎单步埋点（已处理代码数）；无任何交易语义。
+        return len(bars_by_code)
 
     # ---------------- 日线风控两段式：终审取数（16:00）----------------
     def daily_risk_periods(self, today: date) -> list:
@@ -1688,6 +1702,14 @@ class DailyCloser:
         保护窗内，dispatcher.query_quote 默认 P1 会被自家闸拒绝（2026-11-23
         15:05:26 实测「日线取数为空」），本轮回合因此整天不执行。保护窗只应
         挡看板/回测类任务，不挡实盘自己的日线轮次。
+
+        批量优先（2026-12-25）：1780 只逐只 ``query_quote(period="1d")`` 单轮
+        452s（每只一次加锁 + DLL 调用）把主循环占死。现在声明
+        ``supports_batch_quote`` 的通道优先走 ``query_quotes_batch``
+        （``_DAILY_BARS_BATCH_SIZE`` 只/片，片间放锁让 P0 其它调用插队）；某片
+        批量失败/返回空则该片回退逐只，**逐只语义与旧实现逐字一致**（含停止探针
+        与桥离线整轮返回空）。批量/逐只只数记在 ``self.last_fetch_stats`` 并打
+        一行 INFO 给出比例。
         """
         md = self._market_data
         bars_by_code: Dict[str, list] = {}
@@ -1695,29 +1717,119 @@ class DailyCloser:
             codes = list(md._bar_poller.stock_codes)
         else:
             codes = list(codes)
+        dispatcher = self._ctx.dispatcher
+        batch_call = getattr(dispatcher, "query_quotes_batch", None)
+        use_batch = (bool(getattr(dispatcher, "supports_batch_quote", False))
+                     and callable(batch_call))
+        batch_codes = 0
+        single_codes = 0
+        chunks_failed = 0
         with tdx_priority(P0):
-            for idx, code in enumerate(codes):
-                # 停止中不再遍历全池：单只 /quote 最坏可等满桥超时（掘金 ~8s/只），
-                # 496 只全池会让 engine.stop() 排队数十分钟、状态永远停在 stopping。
-                if self._stop_requested():
-                    logger.info(
-                        "stop requested, abort daily bars fetch (session %s): %d/%d code(s)",
-                        self._ctx.session_id, idx, len(codes))
-                    break
-                count = self._ctx.code_period_count.get(
-                    (code, "1d"), md._period_count.get("1d", md._formula_count)
-                )
-                try:
-                    bars = self._ctx.dispatcher.query_quote(
-                        code, period="1d", count=count
+            for start in range(0, len(codes), _DAILY_BARS_BATCH_SIZE):
+                chunk = codes[start:start + _DAILY_BARS_BATCH_SIZE]
+                if use_batch:
+                    got, status = self._fetch_1d_bars_batch(chunk, batch_call, md)
+                    if status == "bridge_offline":
+                        self._record_fetch_stats(
+                            codes, bars_by_code, batch_codes, single_codes,
+                            chunks_failed)
+                        return {}
+                    if status == "ok":
+                        batch_codes += len(got)
+                        bars_by_code.update(got)
+                        continue
+                    chunks_failed += 1
+                # 逐只（原路径）：批量不可用/本片失败时对本片完全复用旧语义。
+                for idx, code in enumerate(chunk):
+                    # 停止中不再遍历全池：单只 /quote 最坏可等满桥超时（掘金 ~8s/只），
+                    # 496 只全池会让 engine.stop() 排队数十分钟、状态永远停在 stopping。
+                    if self._stop_requested():
+                        logger.info(
+                            "stop requested, abort daily bars fetch (session %s): "
+                            "%d/%d code(s)", self._ctx.session_id,
+                            start + idx, len(codes))
+                        self._record_fetch_stats(
+                            codes, bars_by_code, batch_codes, single_codes,
+                            chunks_failed)
+                        return bars_by_code
+                    count = self._ctx.code_period_count.get(
+                        (code, "1d"), md._period_count.get("1d", md._formula_count)
                     )
-                except BridgeUnavailableError:
-                    self._set_bridge_offline()
-                    logger.warning("bridge offline on daily bars (session %s)", self._ctx.session_id)
-                    return {}
-                if bars:
-                    bars_by_code[code] = md._sort_and_cap(bars, count)
+                    try:
+                        bars = dispatcher.query_quote(
+                            code, period="1d", count=count
+                        )
+                    except BridgeUnavailableError:
+                        self._set_bridge_offline()
+                        logger.warning("bridge offline on daily bars (session %s)", self._ctx.session_id)
+                        self._record_fetch_stats(
+                            codes, bars_by_code, batch_codes, single_codes,
+                            chunks_failed)
+                        return {}
+                    single_codes += 1
+                    if bars:
+                        bars_by_code[code] = md._sort_and_cap(bars, count)
+        self._record_fetch_stats(
+            codes, bars_by_code, batch_codes, single_codes, chunks_failed)
         return bars_by_code
+
+    def _fetch_1d_bars_batch(self, codes, batch_call, md):
+        """批量取一片日线：``(bars_by_code, status)``。
+
+        status：
+        - ``ok``：批量成功（返回非空 dict），未覆盖的 code 视为「该片无数据」；
+        - ``failed``：批量不可用/异常/返回空 → 调用方对**本片**回退逐只；
+        - ``bridge_offline``：桥离线（已标记）→ 调用方整轮返回空（旧逐只语义）。
+        """
+        counts = [
+            self._ctx.code_period_count.get(
+                (code, "1d"), md._period_count.get("1d", md._formula_count))
+            for code in codes
+        ]
+        count = max(counts) if counts else md._period_count.get(
+            "1d", md._formula_count)
+        try:
+            batch = batch_call(codes, "1d", count)
+        except BridgeUnavailableError:
+            self._set_bridge_offline()
+            logger.warning(
+                "bridge offline on daily bars batch (session %s)",
+                self._ctx.session_id)
+            return {}, "bridge_offline"
+        except Exception as e:  # noqa: BLE001 — 批量不可用 → 本片回退逐只
+            logger.warning(
+                "daily bars batch failed, fallback to per-code (session %s): %s",
+                self._ctx.session_id, e)
+            return {}, "failed"
+        if not isinstance(batch, dict) or not batch:
+            # 通道声明支持批量但本次返回空（如快照合成链不支持 1d）：回退逐只
+            return {}, "failed"
+        out: Dict[str, list] = {}
+        for code, per_code_count in zip(codes, counts):
+            rows = batch.get(code)
+            if not rows:
+                continue
+            out[code] = md._sort_and_cap(rows, per_code_count)
+        return out, "ok"
+
+    def _record_fetch_stats(self, codes, bars_by_code, batch_codes, single_codes,
+                            chunks_failed) -> None:
+        """留档本轮取数构成并在批量生效时打一行「批量/逐只」比例（观测）。"""
+        self.last_fetch_stats = {
+            "codes": len(codes),
+            "batch": batch_codes,
+            "single": single_codes,
+            "chunks_failed": chunks_failed,
+            "fetched": len(bars_by_code),
+        }
+        total = batch_codes + single_codes
+        if total <= 0:
+            return
+        logger.info(
+            "[daily-bars] batch=%d, per_code=%d (batch %.0f%%), chunk_failed=%d, "
+            "fetched=%d/%d (session %s)",
+            batch_codes, single_codes, 100.0 * batch_codes / total,
+            chunks_failed, len(bars_by_code), len(codes), self._ctx.session_id)
 
     def maybe_advance_daily_close(self, now: Optional[datetime] = None) -> None:
         """14:50 提前收盘价轮次（仅 1d，会话级开关，B 口径）。
@@ -1915,6 +2027,8 @@ class DailyCloser:
             self._ctx.session_id, daily_time, len(adv_stocks), skipped,
             now.strftime("%H:%M:%S"),
         )
+        # 返回值只供引擎单步埋点（本轮驱动的代码数）；无任何交易语义。
+        return len(adv_stocks)
 
     def _native_snapshot(self):
         """返回 ``(chain, live)``：盘中 1m 取数链与「是否可整链取数」。
