@@ -324,6 +324,30 @@ def maybe_start_minute_download(session_id: int, engine) -> None:
         return
     if not is_enabled(section):
         return
+    # 启动顺序（2026-12-25）：预热仍在后台跑时先不启动，避免与全池预热并行抢
+    # TQ 锁（实测把启动拖成行情停滞 277s）。预热完成后由引擎回调再起；延后原因
+    # 打日志，实际启动时间由引擎记第 4 个启动时间戳。
+    runner = getattr(engine, "run_when_warmup_done", None)
+    if callable(runner) and not getattr(engine, "_warmup_completed", False):
+        try:
+            engine._minute_download_deferred = True
+        except Exception:  # noqa: BLE001
+            pass
+        logger.info(
+            "内置分钟下载器延后启动：预热未完成，预热完成后自动启动 (session %s)",
+            session_id)
+        runner(lambda: _start_minute_download_now(
+            session_id, engine, section, build_service))
+        return
+    _start_minute_download_now(session_id, engine, section, build_service)
+
+
+def _start_minute_download_now(session_id: int, engine, section,
+                               build_service) -> None:
+    """真正启动分钟下载 daemon（预热完成后、或通道无需预热时调用）。"""
+    if session_id not in ENGINES:
+        logger.info("未运行实盘会话，分钟下载不启动 (session %s)", session_id)
+        return
     # 新会话启动：清空上一轮监督计数（不动仍在运行的旧服务引用）。
     _MINUTE_SUPERVISION.pop(session_id, None)
     existing = MINUTE_DOWNLOADERS.get(session_id)
@@ -346,6 +370,9 @@ def maybe_start_minute_download(session_id: int, engine) -> None:
         if service.start():
             MINUTE_DOWNLOADERS[session_id] = service
             logger.info("内置分钟下载器已随会话启动 (session %s)", session_id)
+            note = getattr(engine, "note_minute_download_started", None)
+            if callable(note):
+                note()
         else:
             logger.warning("内置分钟下载器未能启动 (session %s)", session_id)
     except Exception:

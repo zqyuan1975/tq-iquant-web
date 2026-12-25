@@ -16022,3 +16022,142 @@ def test_t1_fail_open_cap_config_default_and_zero_means_unlimited():
     assert chk._fail_open_max_qty is None
     chk.set_fail_open_max_qty(50000)
     assert chk.get_available_shares(pos, datetime(2026, 8, 5).date()) == 50000
+
+
+# ===========================================================================
+# 启动顺序（2026-12-25）：start 不等全池预热；分钟下载器延后到预热完成；
+# 预热期间外部信号排队并在预热完成后补处理（不静默丢）。
+# ===========================================================================
+
+def test_start_returns_before_warmup_finishes():
+    """预热阻塞时 start 仍立即返回，主循环已创建；预热完成后置位。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio_single()
+    disp, _ = _make_dispatcher(_Recorder())
+    engine = _make_engine(disp, factory, port)
+    gate = threading.Event()
+    entered = threading.Event()
+
+    def slow_startup():
+        entered.set()
+        gate.wait(10.0)
+
+    engine._sync_startup = slow_startup
+
+    async def drive():
+        loop = asyncio.get_running_loop()
+        t0 = loop.time()
+        await engine.start()
+        elapsed = loop.time() - t0
+        assert engine._task is not None and not engine._task.done()
+        assert engine._warmup_completed is False
+        assert entered.wait(5.0), "预热未在后台线程启动"
+        assert elapsed < 1.0, "start 仍被预热阻塞（%.2fs）" % elapsed
+        gate.set()
+        deadline = loop.time() + 5.0
+        while not engine._warmup_completed and loop.time() < deadline:
+            await asyncio.sleep(0.01)
+        assert engine._warmup_completed is True
+        assert "start_requested" in engine._startup_timeline
+        assert "main_loop_ready" in engine._startup_timeline
+        assert "warmup_done" in engine._startup_timeline
+        await engine.stop()
+
+    asyncio.run(drive())
+
+
+def test_run_when_warmup_done_defers_and_then_fires():
+    """预热未完成 → 回调排队；预热完成 → 触发；已完成 → 立即触发一次。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio_single()
+    disp, _ = _make_dispatcher(_Recorder())
+    engine = _make_engine(disp, factory, port)
+    engine._running = True
+    engine._sync_startup = lambda: None
+    calls = []
+    engine.run_when_warmup_done(lambda: calls.append("deferred"))
+    assert calls == []
+    t = threading.Thread(target=engine._run_warmup)
+    t.start()
+    t.join(5.0)
+    assert engine._warmup_completed is True
+    assert calls == ["deferred"]
+    engine.run_when_warmup_done(lambda: calls.append("immediate"))
+    assert calls == ["deferred", "immediate"]
+
+
+def test_maybe_start_minute_download_deferred_until_warmup(monkeypatch):
+    """预热未完成：分钟下载器延后（不启动）；预热完成回调后才真正启动。"""
+    import core.services.live_service as ls
+    import core.services.minute_download as md
+
+    calls = []
+
+    class _Eng:
+        _warmup_completed = False
+        _minute_download_deferred = False
+
+        def run_when_warmup_done(self, cb):
+            self.cb = cb
+
+    eng = _Eng()
+    monkeypatch.setattr(ls, "ENGINES", {7: eng})
+    monkeypatch.setattr(ls, "minute_download_section", lambda: {})
+    monkeypatch.setattr(md, "is_enabled", lambda section: True)
+    monkeypatch.setattr(
+        ls, "_start_minute_download_now",
+        lambda sid, e, section, build: calls.append(("start", sid)))
+
+    ls.maybe_start_minute_download(7, eng)
+    assert calls == []
+    assert eng._minute_download_deferred is True
+    eng.cb()
+    assert calls == [("start", 7)]
+
+
+class _FakeExtSource:
+    def __init__(self, signals):
+        self._signals = list(signals)
+        self.last_dropped = []
+        self.last_unmatched = []
+
+    def reset_daily(self):
+        pass
+
+    def read_new_signals(self):
+        signals, self._signals = self._signals, []
+        return signals
+
+
+def test_external_signals_queue_during_warmup_then_flush():
+    """预热期间到达的外部信号排队且不下单，事件可见；预热完成后补处理。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio_single()
+    disp, _ = _make_dispatcher(_Recorder())
+    engine = _make_engine(disp, factory, port)
+    engine._signal_source = _FakeExtSource([
+        {"code": "600000.SH", "formula_name": "f"},
+        {"code": "600001.SH", "formula_name": "f"},
+    ])
+    engine._signal_tick_active = lambda now: True
+    engine._warmup_future = object()  # 模拟 start 已排入后台预热
+    engine._warmup_completed = False
+    engine._warmup_started_at = now_shanghai()
+    processed = []
+    engine._process_external_signal = lambda sig: processed.append(sig)
+    events = []
+    engine._emit = lambda kind, payload: events.append((kind, payload))
+
+    engine._tick_external_signals()
+    assert processed == []
+    assert len(engine._warmup_signal_queue) == 2
+    assert any(p.get("rule") == "external_signal_warmup_queued"
+               for _, p in events)
+
+    engine._warmup_completed = True
+    engine._tick_external_signals()
+    assert len(processed) == 2
+    assert engine._warmup_signal_queue == []
+    assert any(p.get("rule") == "external_signal_warmup_flushed"
+               for _, p in events)
+

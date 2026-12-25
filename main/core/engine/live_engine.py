@@ -1404,6 +1404,22 @@ class LiveEngine:
         self._ext_slot_per_strategy = bool(external_slot_per_strategy)
         self._signal_task: Optional[asyncio.Task] = None
         self._signal_executor: Optional[ThreadPoolExecutor] = None
+        # 启动时序 + 异步预热（2026-12-25）：start() 不再 await 全池预热，主循环/
+        # 心跳/信号轮询先起，预热在独立单 worker 池后台跑；内置分钟下载器延后到
+        # 预热完成再启动，避免两者并行抢 TQ 锁把启动拖成「行情停滞数分钟」。
+        self._warmup_executor: Optional[ThreadPoolExecutor] = None
+        self._warmup_future: Optional[object] = None
+        self._warmup_lock = threading.Lock()
+        self._warmup_started_at: Optional[datetime] = None
+        self._warmup_done_at: Optional[datetime] = None
+        self._warmup_completed = False
+        self._warmup_failed = False
+        self._warmup_callbacks: list = []
+        # 预热期间到达的外部信号先排队（不丢、不下单），预热完成后自动补处理。
+        self._warmup_signal_queue: list = []
+        self._startup_timeline: Dict[str, datetime] = {}
+        self._minute_download_started_at: Optional[datetime] = None
+        self._minute_download_deferred = False
         # TQ 盘中 1m 主备探测（只留痕，不切换数据源）：仅快照合成通道启动。
         # 独立单 worker 池 + 独立循环，不参与 BarPoller/Dispatcher 装配。
         self._tq_probe: Optional[TqMinuteProbe] = None
@@ -2126,6 +2142,18 @@ class LiveEngine:
         if self._running:
             return
         self._running = True
+        # 启动时序重置（重启支持）：四个时间戳各自一行日志，供事后对齐。
+        with self._warmup_lock:
+            self._warmup_completed = False
+            self._warmup_failed = False
+            self._warmup_callbacks = []
+            self._warmup_signal_queue = []
+            self._startup_timeline = {}
+            self._warmup_started_at = None
+            self._warmup_done_at = None
+            self._minute_download_started_at = None
+            self._minute_download_deferred = False
+        self._note_startup_stage("start_requested")
         self._started_at = now_shanghai()
         self._last_tick_at = self._started_at
         self._stop_requested = False  # 重启支持：清掉上次 stop 的拒单闸
@@ -2184,10 +2212,21 @@ class LiveEngine:
                 interval_seconds=_TQ_PROBE_INTERVAL,
             )
             self._tq_probe_task = asyncio.create_task(self._tq_probe_loop())
-        # I-6（audit）：启动一次性同步重活（通达信 1w/1mon 注入 + 全量预热拉取）
-        # 经 executor 执行——事件循环不被 TDX 计算/桥拉取阻塞（SSE/HTTP 保持响应）。
-        # await 等其完成再起循环，时序语义与原同步内联一致。
-        await self._loop_ref.run_in_executor(self._executor, self._sync_startup)
+        # I-6（audit）：启动一次性同步重活（1w/1mon 注入 + 全量预热拉取）改为
+        # 后台异步执行：不再 await，主循环/心跳/信号轮询先起来。预热期间未预热标的
+        # 的取数走 market_data 既有逐只兜底（cache miss 时按 code 拉取），预热期间
+        # 到达的外部信号进 _warmup_signal_queue 排队，预热完成后补处理（不静默丢）。
+        if self._warmup_executor is not None:
+            try:
+                self._warmup_executor.shutdown(wait=False)
+            except Exception:  # noqa: BLE001
+                pass
+        self._warmup_executor = ThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="live-warmup"
+        )
+        self._warmup_future = self._loop_ref.run_in_executor(
+            self._warmup_executor, self._run_warmup
+        )
         # 通道价格模式声明（盘前强制 approval 时记一条决策事件，工作台可见）
         self._announce_pre_open_price_mode()
         # G2：盘前参数生效值（含会话级来源）只公告一次
@@ -2200,6 +2239,19 @@ class LiveEngine:
         # 快照源冻结审计：冻结根已被合成器丢弃，这里出 risk 事件（可回放对账）
         if self._snapshot_synth is not None:
             self._snapshot_synth.on_frozen = self._on_snapshot_frozen
+        # 首采与首个主循环 tick 都会写同一份 DB：先等首采（最多 5s）再起主循环，
+        # 避免两线程同时用 SQLite 单连接写触发 savepoint 冲突；预热仍完全异步。
+        # 首采失败/超时不影响 start（任务内部已兜异常）。
+        if self._first_acct_task is not None:
+            try:
+                await asyncio.wait_for(
+                    asyncio.shield(self._first_acct_task), timeout=5.0)
+            except asyncio.TimeoutError:
+                logger.warning(
+                    "首采 5s 未完成，主循环先起（采集继续后台执行）(session %s)",
+                    self.session_id)
+            except Exception:  # noqa: BLE001 — 首采异常不阻断启动
+                pass
         self._task = asyncio.create_task(self._loop())
         self._task.add_done_callback(functools.partial(self._on_loop_done, "main"))
         # G5：独立 /deals 回填轮询（5s 节拍，不随主循环 60s 拉 bar 一起）
@@ -2212,6 +2264,8 @@ class LiveEngine:
                 self._signal_task = asyncio.create_task(self._signal_loop())
                 self._signal_task.add_done_callback(
                     functools.partial(self._on_loop_done, "signals"))
+        # 主循环/信号轮询已创建（start 不再等预热）：时间戳 2/4。
+        self._note_startup_stage("main_loop_ready")
 
     def _on_loop_done(self, name: str, task: asyncio.Task) -> None:
         """循环任务死亡监控（防 2026-11-03 08:54 式静默僵死）。
@@ -2271,13 +2325,12 @@ class LiveEngine:
             self._signal_task = new_task
 
     def _sync_startup(self) -> None:
-        """start() 的一次性同步重活（I-6：在主 executor worker 线程执行）。
+        """start() 的一次性同步重活（现由 live-warmup 后台线程执行）。
 
         C6(C)：启动时通达信注入 1w/1mon 策略信号（桥端 xtdata 拉不到，仅此通路），
         一次同步 TDX 计算（get_tdx_lock 串行）；随后预热 1m/5m/15m/30m/1h 历史 bar
-        到 _preheat_cache（运行期增量拼接，省每 bar/每边界全量重拉）。必须在 _loop
-        起来前完成（否则首个 bar 触发时缓存未就绪）；单 (code,period) 失败不阻断，
-        运行期自愈。
+        到 _preheat_cache（运行期增量拼接，省每 bar/每边界全量重拉）。单
+        (code,period) 失败不阻断，运行期自愈。
         """
         # 外部信号文件模式：1w/1mon 的 TQ 启动注入同样停用（信号只来自预警文件，
         # 避免启动即有 TQ 预填信号与文件路径并存）。预热保留（行情/风控仍需历史）。
@@ -2299,6 +2352,105 @@ class LiveEngine:
         # 日线风控终审缺失体检（问题 K，2026-12-23）：上一交易日只有 15:05 预判、
         # 没有 16:00 终审 → 显式告警（不改「无 final 不执行卖出」的安全语义）。
         self._warn_missing_daily_risk_final_prev_day()
+
+    # ---------------- 启动时序 / 异步预热（2026-12-25） ----------------
+
+    def _note_startup_stage(self, stage: str) -> None:
+        """记录并打印启动四阶段时间戳：start_requested → main_loop_ready →
+        warmup_done → minute_downloader_started（各一行 INFO，带距启动请求的秒数）。"""
+        now = now_shanghai()
+        self._startup_timeline[stage] = now
+        req = self._startup_timeline.get("start_requested") or now
+        logger.info(
+            "[启动时序] %s at %s（距启动请求 %.1fs）(session %s)",
+            stage, now.strftime("%H:%M:%S.%f")[:-3],
+            (now - req).total_seconds(), self.session_id)
+
+    def _run_warmup(self) -> None:
+        """后台全池预热（live-warmup 单 worker）：不阻塞 start/主循环/信号轮询。
+
+        预热期间未预热标的的取数走 market_data 既有逐只兜底；外部信号排队见
+        _tick_external_signals。预热失败只告警并打 risk 事件，不阻断会话。
+        """
+        self._warmup_started_at = now_shanghai()
+        logger.info(
+            "[启动时序] warmup_started at %s (session %s)",
+            self._warmup_started_at.strftime("%H:%M:%S.%f")[:-3],
+            self.session_id)
+        failed = False
+        try:
+            self._sync_startup()
+        except Exception:  # noqa: BLE001 — 预热失败不阻断主循环
+            failed = True
+            logger.exception(
+                "全池预热失败（不阻断主循环；未预热标的按需逐只兜底取数）"
+                " (session %s)", self.session_id)
+        finally:
+            self._warmup_done_at = now_shanghai()
+            with self._warmup_lock:
+                self._warmup_completed = True
+                self._warmup_failed = failed
+                callbacks = list(self._warmup_callbacks)
+                self._warmup_callbacks.clear()
+            self._note_startup_stage("warmup_done")
+            if failed:
+                try:
+                    self._emit("risk", {
+                        "session_id": self.session_id,
+                        "rule": "startup_warmup_failed",
+                        "level": "warning",
+                        "message": "全池预热失败，已降级为按需逐只取数；"
+                                   "预热期间排队的外部信号仍会补处理",
+                    })
+                except Exception:  # noqa: BLE001
+                    logger.debug("预热失败事件投递失败", exc_info=True)
+            for cb in callbacks:
+                self._invoke_in_loop(cb)
+
+    def _invoke_in_loop(self, callback) -> None:
+        """把预热完成回调投回事件循环线程执行（无循环/已关闭则直接执行）。"""
+        loop = getattr(self, "_loop_ref", None)
+        if loop is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(self._safe_warmup_callback, callback)
+                return
+            except RuntimeError:
+                pass
+        self._safe_warmup_callback(callback)
+
+    def _safe_warmup_callback(self, callback) -> None:
+        if not self._running:
+            return
+        try:
+            callback()
+        except Exception:  # noqa: BLE001 — 回调失败不影响引擎
+            logger.exception("预热完成回调失败 (session %s)", self.session_id)
+
+    def run_when_warmup_done(self, callback) -> None:
+        """预热完成后执行 callback；已预热完成则立即执行（不重复排队）。
+
+        供 live_service 把「启动内置分钟下载器」延后到预热完成之后，避免两者
+        并行抢 TQ 锁。
+        """
+        with self._warmup_lock:
+            if not self._warmup_completed:
+                self._warmup_callbacks.append(callback)
+                return
+        self._invoke_in_loop(callback)
+
+    def note_minute_download_started(self) -> None:
+        """由 live_service 在分钟下载器实际启动后调用，落第 4 个时间戳。"""
+        self._minute_download_started_at = now_shanghai()
+        self._note_startup_stage("minute_downloader_started")
+
+    def warmup_status(self) -> dict:
+        return {
+            "completed": bool(self._warmup_completed),
+            "failed": bool(self._warmup_failed),
+            "deferred_minute_download": bool(self._minute_download_deferred),
+            "timeline": {k: v.isoformat() for k, v in
+                         self._startup_timeline.items()},
+        }
 
     def _dispatcher_close_safe(self) -> None:
         """TQ 1.3.1：释放 dispatcher 资源（best-effort，可安全重复调用）。
@@ -2569,6 +2721,8 @@ class LiveEngine:
             self._deals_executor.shutdown(wait=False)
         if self._signal_executor is not None:
             self._signal_executor.shutdown(wait=False)
+        if self._warmup_executor is not None:
+            self._warmup_executor.shutdown(wait=False)
         if self._tq_probe_executor is not None:
             self._tq_probe_executor.shutdown(wait=False)
         logger.info(
@@ -5273,12 +5427,49 @@ class LiveEngine:
             logger.info(
                 "external signal source reset for new day %s (session %s)",
                 today, self.session_id)
+        # 预热已完成 → 先补处理启动预热期间排队的信号（排队期间不下单，不丢行）。
+        self._drain_warmup_signal_queue()
         try:
             signals = self._signal_source.read_new_signals()
         except Exception:  # noqa: BLE001 — 读文件异常不阻断主循环
             logger.exception(
                 "external signal read error (session %s)", self.session_id)
             return
+        if signals and self._warmup_future is not None \
+                and not self._warmup_completed:
+            # 预热未完成：排队而不是注入下单（避免预热期拿半份历史算信号），
+            # 日志 + risk 事件可见；预热完成后由 _drain_warmup_signal_queue 补处理。
+            with self._warmup_lock:
+                self._warmup_signal_queue.extend(signals)
+                queued = len(self._warmup_signal_queue)
+            started = self._warmup_started_at or now_shanghai()
+            message = (
+                "启动预热未完成（已 %.1fs），%d 条外部信号先排队，预热完成后"
+                "自动补处理（排队期间不下单）"
+                % ((now_shanghai() - started).total_seconds(), len(signals)))
+            logger.warning("[external-signal] %s (session %s)",
+                           message, self.session_id)
+            try:
+                self._emit("risk", {
+                    "session_id": self.session_id,
+                    "rule": "external_signal_warmup_queued",
+                    "level": "warning",
+                    "count": queued,
+                    "message": message,
+                })
+            except Exception:  # noqa: BLE001
+                logger.debug("预热排队事件投递失败", exc_info=True)
+        else:
+            self._process_external_signal_batch(signals)
+        # P1-5（2026-12-24）：本轮被丢弃的行（lookback 挡掉的 stale / 不可解析的
+        # not_read）留台账 + 计数，面板「今日丢弃 N 条」据此展示；只写观测，任何
+        # 失败都不得影响交易链路。
+        self._flush_dropped_external_signals()
+        # XB-2：未绑定公式告警（仅配置了外部信号绑定的会话生效）
+        self._flush_unmatched_external_signals()
+
+    def _process_external_signal_batch(self, signals) -> None:
+        """逐条注入外部信号；单条失败不阻断其余信号。"""
         for sig in signals:
             try:
                 self._process_external_signal(sig)
@@ -5287,12 +5478,30 @@ class LiveEngine:
             except Exception:  # noqa: BLE001 — 单条信号失败不阻断其余信号
                 logger.exception(
                     "external signal process error (session %s)", self.session_id)
-        # P1-5（2026-12-24）：本轮被丢弃的行（lookback 挡掉的 stale / 不可解析的
-        # not_read）留台账 + 计数，面板「今日丢弃 N 条」据此展示；只写观测，任何
-        # 失败都不得影响交易链路。
-        self._flush_dropped_external_signals()
-        # XB-2：未绑定公式告警（仅配置了外部信号绑定的会话生效）
-        self._flush_unmatched_external_signals()
+
+    def _drain_warmup_signal_queue(self) -> None:
+        """预热完成后补处理预热期间排队的外部信号（顺序不变，失败不阻断）。"""
+        if not self._warmup_completed:
+            return
+        with self._warmup_lock:
+            queued = list(self._warmup_signal_queue)
+            self._warmup_signal_queue.clear()
+        if not queued:
+            return
+        message = "预热完成，补处理启动预热期间排队的 %d 条外部信号" % len(queued)
+        logger.info("[external-signal] %s (session %s)",
+                    message, self.session_id)
+        try:
+            self._emit("risk", {
+                "session_id": self.session_id,
+                "rule": "external_signal_warmup_flushed",
+                "level": "info",
+                "count": len(queued),
+                "message": message,
+            })
+        except Exception:  # noqa: BLE001
+            logger.debug("预热补处理事件投递失败", exc_info=True)
+        self._process_external_signal_batch(queued)
 
     def _flush_dropped_external_signals(self) -> None:
         """P1-5：把源本轮丢弃的预警行写台账（stale / not_read）并节流告警。
