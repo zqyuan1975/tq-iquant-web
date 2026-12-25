@@ -397,3 +397,97 @@ def test_ensure_index_pools_backfills_member_count(db):
     pool = db.query(StockPool).filter_by(index_code="000300").one()
     assert pool.member_count == 300
     assert db.query(StockPoolStock).count() == 0
+
+
+# ---------------------------------------------------------------------------
+# 存量名义成分数启动回填（2026-12-25）：启动后不再留 NULL
+# ---------------------------------------------------------------------------
+
+def test_backfill_member_counts_only_fills_null(db):
+    """只补 NULL：已有名义值（含被人工校准过的）一律不动。"""
+    db.add_all([
+        StockPool(code="000300", name="沪深300成分股", source="tq_index",
+                  index_code="000300", dynamic_membership=True),
+        # 已有值：即使与元数据不同也不覆盖
+        StockPool(code="399376", name="小盘成长成分股", source="tq_index",
+                  index_code="399376", dynamic_membership=True,
+                  member_count=999),
+        # 非指数池（通达信用户板块）：无编制口径，不得被写值
+        StockPool(code="TDX1", name="用户板块", member_count=None),
+    ])
+    db.commit()
+
+    result = svc.backfill_member_counts(db)
+
+    assert result["filled"] == 1
+    assert db.query(StockPool).filter_by(index_code="000300").one().member_count == 300
+    assert db.query(StockPool).filter_by(index_code="399376").one().member_count == 999
+    assert db.query(StockPool).filter_by(code="TDX1").one().member_count is None
+    # 只动池元数据，不碰成分
+    assert db.query(StockPoolStock).count() == 0
+
+
+def test_backfill_member_counts_is_idempotent(db):
+    """重复执行（含启动期因子进程/多服务重复跑）无副作用。"""
+    db.add(StockPool(code="000905", name="中证500成分股", source="tq_index",
+                     index_code="000905", dynamic_membership=True))
+    db.commit()
+
+    first = svc.backfill_member_counts(db)
+    second = svc.backfill_member_counts(db)
+
+    assert first["filled"] == 1
+    assert second["filled"] == 0
+    assert db.query(StockPool).filter_by(index_code="000905").one().member_count == 500
+
+
+def test_backfill_member_counts_keeps_unknown_nominal_null(db):
+    """无编制口径的池保留 NULL 并列入 unresolved（不按现有成分数硬填）。"""
+    db.add(StockPool(code="999999", name="未知指数池", source="tq_index",
+                     index_code="999999", dynamic_membership=True))
+    db.add_all([StockPoolStock(pool_id=1, stock_code=f"{600000 + i:06d}.SH")
+                for i in range(7)])
+    db.commit()
+
+    result = svc.backfill_member_counts(db)
+
+    assert result["filled"] == 0
+    assert [p["code"] for p in result["unresolved"]] == ["999999"]
+    assert db.query(StockPool).filter_by(index_code="999999").one().member_count is None
+
+
+def test_startup_backfill_fills_snapshot_pools(db):
+    """权重快照池（无 TQ 块）同样按元数据回填，启动后不留 NULL。"""
+    db.add(StockPool(code="930955", name="红利低波100成分股", source="tq_index",
+                     index_code="930955", dynamic_membership=True))
+    db.commit()
+
+    svc.startup_backfill_member_counts(session_factory=sessionmaker(
+        bind=db.get_bind()))
+
+    db.expire_all()
+    assert db.query(StockPool).filter_by(index_code="930955").one().member_count == 100
+
+
+def test_backfilled_nominal_feeds_guard(db):
+    """回填后守卫拿得到名义值：截断截面被拒、完整截面放行。"""
+    db.add_all([
+        StockPool(code="399376", name="小盘成长成分股", source="tq_index",
+                  index_code="399376", dynamic_membership=True),
+        StockPool(code="000300", name="沪深300成分股", source="tq_index",
+                  index_code="000300", dynamic_membership=True),
+    ])
+    db.commit()
+    svc.backfill_member_counts(db)
+
+    small = db.query(StockPool).filter_by(index_code="399376").one()
+    assert small.member_count == 166
+    rejected = pool_member_guard.evaluate_section(db, small, 25)
+    assert rejected["nominal"] == 166
+    assert rejected["allowed"] is False
+
+    broad = db.query(StockPool).filter_by(index_code="000300").one()
+    accepted = pool_member_guard.evaluate_section(db, broad, 300)
+    assert accepted["nominal"] == 300
+    assert accepted["allowed"] is True
+

@@ -253,6 +253,21 @@ async def lifespan(app: FastAPI):
         except Exception:  # noqa: BLE001 — 核对失败不得阻断启动
             logger.warning("公司行为启动只读核对异常（已忽略，不影响启动）",
                            exc_info=True)
+    # 名义成分数启动回填（2026-12-25）：``stock_pools.member_count`` 是由迁移新增
+    # 的列，老库全为 NULL；回填原先只挂在同步路径与管理页列表里，启动后存量池一直
+    # 是 NULL → 成分截面守卫/CSV 逐期校验拿不到参照值而空转。这里启动即幂等补齐
+    # （只补 NULL、不覆盖已有值），口径取自源码元数据，无口径的池保留 NULL。
+    if os.environ.get("TQ_POOL_MEMBER_COUNT_BACKFILL_DISABLED") == "1":
+        logger.info("指数池名义成分数启动回填已禁用"
+                    "（TQ_POOL_MEMBER_COUNT_BACKFILL_DISABLED=1）")
+    else:
+        try:
+            from core.services.index_pool_service import (
+                startup_backfill_member_counts)
+            startup_backfill_member_counts()
+        except Exception:  # noqa: BLE001 — 回填失败不得阻断启动
+            logger.warning("指数池名义成分数启动回填异常（已忽略，不影响启动）",
+                           exc_info=True)
     # 股票池成分/PIT 区间只读一致性检查（2026-12-22）：池里有票却没有任何
     # 开放区间时，PIT 闸门会永久拦住该票且无报错（静默失效）。这里只读 +
     # WARNING，不改库；修复由池同步路径 backfill_open_memberships 或数据阶段重导。

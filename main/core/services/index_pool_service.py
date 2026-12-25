@@ -4,6 +4,7 @@
 既不会被「推送到通达信」当作 SEL_ 板块处理，也不参与 getTdxPools 的板块比对。
 """
 from datetime import date, datetime
+import logging
 import time
 from typing import Any, Dict, List, Optional
 
@@ -26,6 +27,8 @@ from core.services.stock_pool_service import sync_memberships
 #: PIT），绝不能进入 TQ 扫描路径——否则「同步全部」会因取不到成分而整批
 #: ProviderError。管理列表展示全部池，靠 syncable 字段区分。
 TQ_MANAGED_CODES = frozenset(m["index_code"] for m in INDEX_POOLS)
+
+logger = logging.getLogger(__name__)
 
 
 def ensure_index_pools(db: Session) -> None:
@@ -53,6 +56,85 @@ def ensure_index_pools(db: Session) -> None:
             changed = True
     if added or changed:
         db.commit()
+
+
+def nominal_member_count_sources() -> Dict[str, int]:
+    """名义成分数的**权威来源**：指数编制口径（TQ 扫描池 + 权重快照池元数据）。
+
+    只读源码元数据，不猜、不按现有成分数反推——截断守卫的参照值必须来自编制
+    口径，否则「源端少给几只」会被当成新的名义值而永不报警。
+    """
+    out: Dict[str, int] = {}
+    for meta in INDEX_POOLS:
+        if meta.get("member_count"):
+            out[str(meta["index_code"])] = int(meta["member_count"])
+    try:
+        from core.services.snapshot_pool_refresh import SNAPSHOT_POOLS
+    except Exception:  # noqa: BLE001 — 快照模块不可用时只按 TQ 元数据回填
+        logger.debug("快照池元数据不可用，本次只回填 TQ 扫描池", exc_info=True)
+    else:
+        for meta in SNAPSHOT_POOLS:
+            if meta.get("member_count"):
+                out.setdefault(str(meta["index_code"]), int(meta["member_count"]))
+    return out
+
+
+def backfill_member_counts(db: Session, *, commit: bool = True) -> Dict[str, Any]:
+    """存量回填 ``stock_pools.member_count``：**只补 NULL、不覆盖已有值**（幂等）。
+
+    背景（2026-12-25）：该列由迁移新增时全库为 NULL，而回填原先只挂在
+    ``ensure_index_pools``（同步路径 / 管理页列表）与快照池刷新里，进程启动后
+    存量池一直是 NULL，截断守卫与 CSV 逐期校验拿不到名义值 → 实际空转。
+
+    口径：只处理 ``source='tq_index'`` 的指数池；名义值取自
+    ``nominal_member_count_sources()``（编制口径）。给不出口径的池保留 NULL 并
+    在 ``unresolved`` 里列明，绝不按现有成分数硬填——那会把截断固化成"正常"。
+    """
+    sources = nominal_member_count_sources()
+    pools = (db.query(StockPool)
+             .filter(StockPool.source == "tq_index",
+                     StockPool.member_count.is_(None)).all())
+    filled: List[dict] = []
+    unresolved: List[dict] = []
+    for pool in pools:
+        key = str(getattr(pool, "index_code", None) or pool.code or "").strip()
+        nominal = sources.get(key)
+        if not nominal:
+            unresolved.append({"id": pool.id, "code": pool.code,
+                               "index_code": key})
+            continue
+        pool.member_count = int(nominal)
+        filled.append({"id": pool.id, "code": pool.code,
+                       "member_count": int(nominal)})
+    if commit and filled:
+        db.commit()
+    return {"filled": len(filled), "pools": filled, "unresolved": unresolved}
+
+
+def startup_backfill_member_counts(session_factory=None) -> Dict[str, Any]:
+    """启动期一次性补齐存量池名义成分数（幂等，只补 NULL）。
+
+    不阻断启动：任何异常都由调用方兜住；已有值一律不动，重复启动无副作用。
+    """
+    factory = session_factory
+    if factory is None:
+        from core.db import SessionLocal
+        factory = SessionLocal
+    with factory() as db:
+        result = backfill_member_counts(db)
+    if result["filled"]:
+        logger.warning(
+            "启动回填：%d 个指数池补齐名义成分数 member_count（%s）",
+            result["filled"],
+            "、".join(f"{p['code']}={p['member_count']}" for p in result["pools"]))
+    else:
+        logger.info("启动回填：指数池名义成分数已就绪（无需回填）")
+    if result["unresolved"]:
+        logger.warning(
+            "启动回填：%d 个指数池无从拿到编制口径，member_count 保留 NULL：%s",
+            len(result["unresolved"]),
+            "、".join(str(p["code"]) for p in result["unresolved"]))
+    return result
 
 
 def is_index_pool(pool: StockPool) -> bool:
