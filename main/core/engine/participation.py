@@ -39,8 +39,17 @@ logger = logging.getLogger(__name__)
 #: 「ratio × 该 bar 量」——旧口径把 10% 乘了两次（日内实际只有全天约 0.21%）。
 #: v3（2026-12-23 深夜）：补上 bar 级**物理上限**（k × 该切片自身成交量）、
 #: bar_share 默认大幅下调（0.10 → 0.004）、max_days 默认下调为 2（旧默认 3）。
-#: v3 之前的结果（记录 23/25/27/28）与新口径不可混比。
-PARTICIPATION_MODEL_VERSION = "daily_participation_v3"
+#: v4（2026-12-25，两处口径缺陷修正）——**v4 之前的结果不可与新结果直接对比**：
+#:   1) ``bar_share`` 恢复「单根 bar 上限」语义：v2~v3 的实现用 ``max()`` 把它当成了
+#:      下限，单根 bar 允许量可以超过 ``bar_share × 当日额度``。现改为
+#:      ``min(上限, 当日剩余额度, 剩余股数)``；上限过紧（按上限逐 bar 做不完）时
+#:      提升为「剩余需要量 ÷ 剩余槽位」并计 ``bar_cap_raised_count``；
+#:   2) ``min_slice_amount`` 不再把不足最小金额的切片直接丢弃（低价小量股的残量
+#:      会被逐 bar 跳过、静默作废并虚增 ``expired_qty``）：改为把剩余量合并到当前
+#:      这一片一次做完（仍受物理上限 ``k × bar 量`` 与当日剩余额度约束），
+#:      并计 ``min_slice_amount_bypassed_count`` / ``min_slice_amount_bypassed_qty``。
+#: v3 之前的结果（记录 23/25/27/28）与 v4 结果同样不可混比。
+PARTICIPATION_MODEL_VERSION = "daily_participation_v4"
 
 DEFAULT_RATIO = Decimal("0.10")
 DEFAULT_GRANULARITY = "5m"
@@ -49,10 +58,13 @@ DEFAULT_GRANULARITY = "5m"
 #: 2 = 信号次日 + 再顺延一个交易日（默认）；3 = 最多三个交易日，依此类推。
 #: 超出后作废并计 expired_signals，不再占用次日现金。
 DEFAULT_MAX_DAYS = 2
-#: 单根 bar 最多吃掉「当日剩余额度」的比例。默认 0.4%（≈1/240 当日额度）：
-#: 单切片参与率 ≈ bar_share × ratio × 48 ≈ 1.9%，冲击 ≈ 0.2% + 0.1×1.9% ≈ 0.39%，
-#: 与日线口径（记录 5/26 的 0.24%~0.39%）同量级。旧默认 10% 会让单根 5m bar
-#: 吃掉 4.8 倍自身成交量（实测记录 27 买均滑点 2.29%、年化 −2.4%）。
+#: 单根 bar 最多吃掉「当日额度」的比例（**上限**，v4 修正语义）。默认 0.4%
+#: （≈1/240 当日额度）：单切片参与率 ≈ bar_share × ratio × 48 ≈ 1.9%，
+#: 冲击 ≈ 0.2% + 0.1×1.9% ≈ 0.39%，与日线口径（记录 5/26 的 0.24%~0.39%）
+#: 同量级。旧默认 10% 会让单根 5m bar 吃掉 4.8 倍自身成交量（实测记录 27
+#: 买均滑点 2.29%、年化 −2.4%）。
+#: v4：该比例是**单根 bar 允许量的上限**，不再是「当日剩余额度均摊」的下限；
+#: 上限过紧导致残量在剩余 bar 内做不完时按「剩余需要量 ÷ 剩余槽位」提升。
 DEFAULT_BAR_SHARE = Decimal("0.004")
 #: 单根 bar 的物理上限系数 k：单切片 ≤ k × 该切片自身成交量（默认 1.0 = 最多
 #: 吃掉该 bar 全部成交量；0 = 关闭该物理上限，退回 v2 行为）。
@@ -103,7 +115,7 @@ class ParticipationConfig:
     granularity: str = DEFAULT_GRANULARITY
     max_days: int = DEFAULT_MAX_DAYS
     min_slice_amount: Decimal = DEFAULT_MIN_SLICE_AMOUNT
-    #: 单根 bar 可吃「当日剩余额度」的比例（0,1]（v2 分层参数）。
+    #: 单根 bar 相对「当日额度」的**上限**比例（0,1]（v4：上限语义）。
     bar_share: Decimal = DEFAULT_BAR_SHARE
     #: bar 级物理上限系数 k：单切片 ≤ k × 该切片自身成交量（0=关闭，v3 参数）。
     bar_volume_factor: Decimal = DEFAULT_BAR_VOLUME_FACTOR
@@ -492,6 +504,15 @@ class ParticipationBook:
             #: 被 bar 级物理上限（k × 该 bar 量）裁掉的股数与切片数（v3）
             "bar_volume_capped_qty": 0,
             "bar_volume_capped_slices": 0,
+            #: bar_share 上限过紧、被提升为「剩余需要量 ÷ 剩余槽位」的切片数（v4）。
+            #: 上限本身仍是上限：只有「按上限逐 bar 做不完」时才提升，避免残量
+            #: 永远做不完；为 0 说明 bar_share 没有把残量卡死。
+            "bar_cap_raised_count": 0,
+            #: min_slice_amount 被绕过的切片数与被合并进来的股数（v4，买卖两侧合计）。
+            #: 绕过 = 该片金额本不足最小金额，但不丢片，而是把剩余量合并到本片一次
+            #: 做完（受物理上限与当日剩余额度约束）。
+            "min_slice_amount_bypassed_count": 0,
+            "min_slice_amount_bypassed_qty": 0,
         }
         self._fallback_dates: List[str] = []
         #: 成交价来源（逐切片计数）：vwap=金额/量；ohlc4=缺金额时用
@@ -793,6 +814,10 @@ class ParticipationBook:
                     break
                 if sl.volume <= 0:
                     continue          # 零量 bar 不成交（停牌/无成交分钟）
+                vol_cap = None
+                if cfg.bar_volume_factor > 0:
+                    vol_cap = int(
+                        Decimal(int(sl.volume)) * cfg.bar_volume_factor) // lot * lot
                 if day_cap is not None:
                     left = day_cap - cap_used
                     if left <= 0:
@@ -802,14 +827,21 @@ class ParticipationBook:
                         self._stats["sell_day_cap_exhausted" if is_sell
                                     else "day_cap_exhausted"] += 1
                         break
-                    # v2 分层（2026-12-23 修）：**日级额度是唯一约束**。单根 bar
-                    # 的成交上限 = 当日剩余额度在剩余可交易 bar 上均摊（下限，
-                    # 避免尾部几根挤爆）× 单根 bar 可吃比例 bar_share（上限），
-                    # 再与剩余额度/剩余股数取小。旧口径「ratio × 该 bar 量」把
-                    # 同一个 10% 乘了两次（5m 粒度下日内实际仅剩全天约 0.21%）。
+                    # v4 修（2026-12-25）：**bar_share 是单根 bar 的上限**。v2~v3 用
+                    # ``max(剩余额度÷剩余 bar 数, bar_share×day_cap)`` 让它变成了下限，
+                    # 单根 bar 允许量可以超过 ``bar_share × 当日额度``。现口径：
+                    #   单根允许量 = min(bar_share × 当日额度, 当日剩余额度, 剩余股数)
+                    # 上限过紧时（按上限逐 bar 成交在剩余槽位内做不完，或上限不足一手）
+                    # 残量会永远做不完，故允许提升为「剩余需要量 ÷ 剩余槽位」（按手向下
+                    # 取整，取保守侧），并计 ``bar_cap_raised_count``。
                     slots_left = max(n_slices - idx, 1)
-                    bar_cap = max(left // slots_left,
-                                  int(day_cap * cfg.bar_share))
+                    need = min(left, remaining)
+                    bar_cap = min(int(Decimal(day_cap) * cfg.bar_share), need)
+                    if bar_cap < lot or bar_cap * slots_left < need:
+                        raised = need // slots_left           # 剩余 / 剩余槽位
+                        raised = max(raised // lot * lot, lot)   # 按手向下取整，至少一手
+                        bar_cap = max(bar_cap, min(raised, need))
+                        self._stats_extra["bar_cap_raised_count"] += 1
                     bar_cap = min(bar_cap, left)
                 else:
                     # 无前 5 日历史（新股/区间首日）：无日级额度可摊，退回
@@ -819,30 +851,27 @@ class ParticipationBook:
                 # 没有这一层时，日级额度可以在**一根** 5m bar 里被吃干（bar_share=0.10
                 # 时最多吃掉 4.8 倍单 bar 量），线性冲击随即把参与率推到 15%~98%、
                 # 单笔滑点 2.29%（记录 27 实测），年化被拖到 −2.4%。k=0 关闭该上限。
-                if cfg.bar_volume_factor > 0:
-                    vol_cap = int(
-                        Decimal(int(sl.volume)) * cfg.bar_volume_factor) // lot * lot
-                    if vol_cap < bar_cap:
-                        _cut = bar_cap - vol_cap
-                        bar_cap = vol_cap
-                        self._stats_extra["bar_volume_capped_qty"] += _cut
-                        self._stats_extra["bar_volume_capped_slices"] += 1
-                        self.recorder.record(
-                            gate="participation_bar_volume_capped",
-                            layer="execution", action="clamp",
-                            portfolio_id=int(order.portfolio_id or 0),
-                            strategy_id=order.strategy_id, stock_code=code,
-                            bar_time=bar_time, requested_qty=bar_cap + _cut,
-                            final_qty=bar_cap,
-                            param_name="participation_bar_volume_factor",
-                            param_value=float(cfg.bar_volume_factor),
-                            actual_value=float(int(sl.volume)),
-                            message=("单根 bar 物理上限：本切片最多 %d 股 = %s × 该 bar "
-                                     "成交量 %d 股，裁掉 %d 股（继续顺延到后续 bar，不在"
-                                     "本 bar 成交）"
-                                     % (bar_cap, cfg.bar_volume_factor,
-                                        int(sl.volume), _cut)),
-                        )
+                if vol_cap is not None and vol_cap < bar_cap:
+                    _cut = bar_cap - vol_cap
+                    bar_cap = vol_cap
+                    self._stats_extra["bar_volume_capped_qty"] += _cut
+                    self._stats_extra["bar_volume_capped_slices"] += 1
+                    self.recorder.record(
+                        gate="participation_bar_volume_capped",
+                        layer="execution", action="clamp",
+                        portfolio_id=int(order.portfolio_id or 0),
+                        strategy_id=order.strategy_id, stock_code=code,
+                        bar_time=bar_time, requested_qty=bar_cap + _cut,
+                        final_qty=bar_cap,
+                        param_name="participation_bar_volume_factor",
+                        param_value=float(cfg.bar_volume_factor),
+                        actual_value=float(int(sl.volume)),
+                        message=("单根 bar 物理上限：本切片最多 %d 股 = %s × 该 bar "
+                                 "成交量 %d 股，裁掉 %d 股（继续顺延到后续 bar，不在"
+                                 "本 bar 成交）"
+                                 % (bar_cap, cfg.bar_volume_factor,
+                                    int(sl.volume), _cut)),
+                    )
                 bar_cap = bar_cap // lot * lot
                 if bar_cap <= 0:
                     continue
@@ -852,10 +881,40 @@ class ParticipationBook:
                 if day_cap is not None and qty < remaining:
                     self._stats_extra["bar_cap_limited_slices"] += 1
                 notional = Decimal(qty) * sl.price
-                # 切片过碎保护：本可切更多但单笔金额过小 → 本 bar 不切（攒到后续
-                # bar）；若剩余量本身就不足最小金额，则一次性成交（无可再分）。
+                # 切片过碎保护（v4 修，2026-12-25）：旧实现在「本可切更多但单笔金额
+                # 过小」时直接 continue，低价小量股的残量会被逐 bar 跳过、静默作废
+                # （``expired_qty`` 因此虚增）。现改为**不丢片**：把剩余量合并到当前
+                # 这一片一次做完（仍受物理上限 k×bar 量 与当日剩余额度约束）；受物理
+                # 上限约束一次做不完时按物理上限切，并计
+                # ``min_slice_amount_bypassed_count`` / ``_qty``。
+                # 剩余量本身就不足最小金额（qty == remaining）时无需绕过，直接成交。
                 if notional < cfg.min_slice_amount and qty < remaining:
-                    continue
+                    merged = (min(remaining, left) if day_cap is not None
+                              else remaining)
+                    if vol_cap is not None:
+                        merged = min(merged, vol_cap)
+                    merged = max(merged // lot * lot, qty)
+                    self._stats_extra["min_slice_amount_bypassed_count"] += 1
+                    if merged > qty:
+                        self._stats_extra["min_slice_amount_bypassed_qty"] += (
+                            merged - qty)
+                        self.recorder.record(
+                            gate="participation_min_slice_bypassed",
+                            layer="execution", action="allow",
+                            portfolio_id=int(order.portfolio_id or 0),
+                            strategy_id=order.strategy_id, stock_code=code,
+                            bar_time=bar_time, requested_qty=remaining,
+                            final_qty=merged,
+                            param_name="participation_min_slice_amount",
+                            param_value=float(cfg.min_slice_amount),
+                            actual_value=float(notional),
+                            message=("单笔切片金额 %s 元低于最小切片 %s 元：不丢片，"
+                                     "把剩余量合并到本 bar 一次做完 %d 股（受物理上限 "
+                                     "k×bar 量 与当日剩余额度约束）"
+                                     % (notional.quantize(Decimal("0.01")),
+                                        cfg.min_slice_amount, merged)),
+                        )
+                    qty = merged
                 trade = fill_fn(qty, sl.price, int(sl.volume))
                 if trade is None:
                     continue
@@ -1058,16 +1117,21 @@ class ParticipationBook:
             "fallback_days_list": list(self._fallback_dates),
             "missing_files": dict(self.reader.missing),
             "open_reservations": len(self._reserved),
-            "note": ("v3 分层：日级参与率是唯一总量约束（当日累计上限 = ratio × 前 5 个"
-                     "交易日日均量，不含当日，无前视）；单根 bar 上限 = 当日剩余额度"
-                     "在剩余 bar 上均摊 与 participation_bar_share × 当日额度 取大，"
-                     "再与剩余额度/剩余股数取小，最后受 bar 级物理上限 "
-                     "k × 该 bar 自身成交量（participation_bar_volume_factor）封顶，"
-                     "超出部分不在该 bar 成交、继续顺延。注意：bar_share 小于 1/当日"
-                     "bar 数（5m 约 48）时不起作用，均摊项才是实际约束。成交价取该 bar "
-                     "量加权均价，缺金额时用 (O+H+L+C)/4 并以 price_source 标注；"
-                     "无分钟数据退化为按当日开盘价单笔成交时记 price_source=open。"
-                     "卖出（SELL）走同一套量规则与 max_days，但额度独立（不占买入当日"
-                     "额度）、不预留现金，不可卖时留痕 participation_sell_blocked"),
+            "note": ("v4 分层：日级参与率是唯一总量约束（当日累计上限 = ratio × 前 5 个"
+                     "交易日日均量，不含当日，无前视）；单根 bar 允许量 = "
+                     "min(participation_bar_share × 当日额度, 当日剩余额度, 剩余股数)"
+                     "——bar_share 是**上限**（v4 修正，此前被当成下限）；上限过紧导致"
+                     "残量在剩余 bar 内做不完时，按「剩余需要量 ÷ 剩余槽位」提升并计 "
+                     "bar_cap_raised_count。最后受 bar 级物理上限 k × 该 bar 自身成交量"
+                     "（participation_bar_volume_factor）封顶，超出部分不在该 bar 成交、"
+                     "继续顺延。最小切片金额不足时**不丢片**：把剩余量合并到当前片一次"
+                     "做完（受物理上限与当日剩余额度约束），计 "
+                     "min_slice_amount_bypassed_count/_qty，故 expired_qty 只含真正到期的"
+                     "残量。成交价取该 bar 量加权均价，缺金额时用 (O+H+L+C)/4 并以 "
+                     "price_source 标注；无分钟数据退化为按当日开盘价单笔成交时记 "
+                     "price_source=open。卖出（SELL）走同一套量规则与 max_days，但额度"
+                     "独立（不占买入当日额度）、不预留现金，不可卖时留痕 "
+                     "participation_sell_blocked。注意：v4 与 v3 及更早的参与率结果是"
+                     "不同口径，不可直接对比"),
         })
         return out

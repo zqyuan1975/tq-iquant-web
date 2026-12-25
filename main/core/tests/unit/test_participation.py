@@ -5,7 +5,8 @@
   2. 跨日累积——残量逐日顺延，满 ``participation_max_days`` 后作废留痕；
   3. 停牌/零量——volume==0 的 bar 不成交，整日零量不计入顺延天数；
   4. 单位换算——TDX volume 是**股**，ratio×volume 直接得股数（不乘 100）；
-  5. 切片过碎保护——单笔金额低于 min_slice_amount 不切（余量本身不足时一次成交）；
+  5. 切片过碎保护——单笔金额低于 min_slice_amount **不再丢片**，而是把剩余量
+     合并到当前片一次做完（v4）；余量本身不足时同样一次成交；
   6. 现金预留与失效作废——残量占住现金，卖出信号到达即释放并留痕；
   7. 开关默认关闭等价性——同一份数据，开关关/显式 False 结果逐位一致。
 """
@@ -81,9 +82,10 @@ CODE = "000001.SZ"
 
 
 def _cfg(**kw) -> ParticipationConfig:
-    # 夹具沿用 v2 分层口径（bar_share=0.10、物理上限关闭），使各用例的「日级额度
-    # 是唯一约束」断言保持可比；v3 新行为（默认 0.004 / k=1.0 / max_days=1）
-    # 由文件末尾「8. v3 物理上限与默认值」一节单独覆盖。
+    # 夹具沿用「日级额度是唯一总量约束」的口径（bar_share=0.10、物理上限关闭），
+    # 使各用例的额度断言保持可比。注意 v4 起 bar_share 是**单根 bar 上限**（不再是
+    # 均摊下限）：上限过紧时会按「剩余需要量 ÷ 剩余槽位」提升并计 bar_cap_raised_count，
+    # 相关新增行为由文件末尾「12. v4 上限语义与最小切片绕过」一节单独覆盖。
     params = dict(enabled=True, ratio=Decimal("0.10"), granularity="5m",
                   max_days=3, min_slice_amount=Decimal("0"),
                   bar_share=Decimal("0.10"),
@@ -295,8 +297,10 @@ def test_zero_volume_bars_inside_day_are_skipped(tmp_path):
                     lot=100, fill_fn=log, bar_time=datetime(2026, 7, 30))
     assert out.filled_qty == 500          # 全额成交（后 5 根有量的 bar 承担）
     assert out.status == "filled"
-    # 零量 bar 一根都没成交；有量的 bar 按 v2 分摊（额度 1000 / 剩余 5 根 = 200/片）
-    assert [q for q, _p, _v in log.calls] == [200, 200, 100]
+    # 零量 bar 一根都没成交；有量的 bar 各自只能吃到 bar_share 上限
+    # （day_cap 1000 × 0.10 = 100 股/根）。v4 起 bar_share 是**上限**，不再按
+    # 「剩余额度 ÷ 剩余 bar 数」（旧口径 1000÷5 = 200）均摊抬高单根量。
+    assert [q for q, _p, _v in log.calls] == [100, 100, 100, 100, 100]
 
 
 def test_missing_granularity_falls_back_to_daily_open(tmp_path):
@@ -380,6 +384,48 @@ def test_normal_order_completes_in_one_or_two_slices(tmp_path):
     assert len(log.calls) <= 2
 
 
+def test_bar_share_is_upper_bound_not_floor(tmp_path):
+    """v4：``bar_share`` 是**单根 bar 上限**；可完成时不会被提升。
+
+    夹具：day_cap 20000 股、bar_share 0.05 → 单根上限 1000 股；48 根 bar 足以在上限
+    内完成 20000 股，故每片恰好 1000 股（20 片），且 ``bar_cap_raised_count`` = 0
+    ——上限没有被当成下限抬高（v3 及更早的 ``max()`` 实现遇到更小的 bar_share 时会
+    让单根允许量超过 ``bar_share × 当日额度``）。
+    """
+    write_minute_file(tmp_path, CODE, five_min_rows(D2, volume=1000), "lc5")
+    book = _book(tmp_path, ref={(CODE, D2): 200000},
+                 cfg=_cfg(bar_share=Decimal("0.05")))
+    log = _FillLog()
+    out = book.fill(order=_order(20000), day=D2, day_volume=48000, day_open=None,
+                    lot=100, fill_fn=log, bar_time=datetime(2026, 7, 30))
+
+    ceiling = 20000 * 5 // 100                    # day_cap(20000) × bar_share(0.05)
+    assert out.filled_qty == 20000
+    assert len(log.calls) == 20
+    assert all(q == ceiling for q, _p, _v in log.calls)   # 每片都吃到上限、但不超过
+    assert book.result()["bar_cap_raised_count"] == 0
+
+
+def test_bar_share_too_tight_raises_cap_and_counts(tmp_path):
+    """上限过紧做不完时，按「剩余需要量 ÷ 剩余槽位」提升并计 bar_cap_raised_count。
+
+    夹具：day_cap 20000 股、bar_share 0.001 → 单根上限仅 20 股；4 根 bar 按上限最多
+    做 80 股，残量永远做不完。现口径提升为 20000 ÷ 4 = 5000 股/片（按手向下取整），
+    4 片做满当日额度，每一次提升都计入 ``bar_cap_raised_count``。
+    """
+    write_minute_file(tmp_path, CODE, five_min_rows(D2, volume=1000, bars=4), "lc5")
+    book = _book(tmp_path, ref={(CODE, D2): 200000},
+                 cfg=_cfg(bar_share=Decimal("0.001")))
+    log = _FillLog()
+    out = book.fill(order=_order(20000), day=D2, day_volume=4000, day_open=None,
+                    lot=100, fill_fn=log, bar_time=datetime(2026, 7, 30))
+
+    assert out.status == "filled" and out.filled_qty == 20000
+    assert [q for q, _p, _v in log.calls] == [5000, 5000, 5000, 5000]
+    assert all(q > 20 for q, _p, _v in log.calls)          # 确实被提升到上限之上
+    assert book.result()["bar_cap_raised_count"] == 4
+
+
 def test_day_cap_exhausted_and_carried_counters(tmp_path):
     """当日额度用尽 → 残量跨日；统计 day_cap_exhausted 与 carried_signals。"""
     write_minute_file(tmp_path, CODE,
@@ -395,7 +441,7 @@ def test_day_cap_exhausted_and_carried_counters(tmp_path):
     assert res["day_cap_exhausted"] >= 1
     assert res["carried_signals"] == 1 and res["carried_ratio"] == 1.0
     assert res["participation_bar_share"] == 0.1
-    assert res["model_version"] == "daily_participation_v3"
+    assert res["model_version"] == "daily_participation_v4"
 
 
 def test_total_cap_limits_parent_order(tmp_path):
@@ -467,16 +513,52 @@ def test_reader_accepts_suffixed_code_form(tmp_path):
 # 5. 切片过碎保护
 # --------------------------------------------------------------------------
 
-def test_min_slice_amount_blocks_too_small_slices(tmp_path):
-    """100 股 × 10 元 = 1000 元 < 2 万元下限 → 不切（避免 5 元最低佣金打爆成本）。"""
+def test_min_slice_amount_is_bypassed_instead_of_dropped(tmp_path):
+    """单笔金额低于 min_slice_amount 时**不再丢片**，而是把剩余量合并到本片一次做完。
+
+    夹具：day_cap 1000 股、bar_share 0.10 → 单根上限 100 股（100 × 10 元 = 1000 元
+    < 2 万元下限）。旧实现（v3 及更早）对该片直接 ``continue``：48 根 bar 一根都不
+    成交，残量在 max_days 到期后静默作废、``expired_qty`` 虚增。现口径不丢片：
+    把当日剩余额度 1000 股合并到当前片一次做完（无法一次做完时按物理上限切）。
+    """
     write_minute_file(tmp_path, CODE, five_min_rows(D2, volume=1000), "lc5")
     book = _book(tmp_path, cfg=_cfg(min_slice_amount=Decimal("20000")))
     log = _FillLog()
     out = book.fill(order=_order(5000), day=D2, day_volume=100000, day_open=None,
                     lot=100, fill_fn=log, bar_time=datetime(2026, 7, 30))
-    assert log.calls == []
-    assert out.filled_qty == 0
+    assert out.filled_qty == 1000
     assert out.status == "deferred"
+    assert [q for q, _p, _v in log.calls] == [1000]     # 合并成一片，不是逐 bar 丢弃
+    res = book.result()
+    assert res["min_slice_amount_bypassed_count"] == 1
+    assert res["min_slice_amount_bypassed_qty"] == 900  # 由 100 股合并到 1000 股
+    assert res["expired_qty"] == 0
+
+
+def test_low_price_small_qty_residual_is_not_expired(tmp_path):
+    """低价小量股：残量不再被 min_slice_amount 静默作废，``expired_qty`` 不虚增。
+
+    夹具：单价 2.00 元、day_cap 10000 股、bar_share 0.05 → 单根上限 500 股
+    （500 × 2 元 = 1000 元 < 2 万元下限），物理上限 k=1.0 → 该 bar 自身量 1000 股。
+    订单 1200 股、max_days=1：旧实现 48 根 bar 全部因金额不足跳过 → 当日 0 成交、
+    1200 股全部过期作废（expired_qty=1200）。现口径：第 1 片合并到物理上限
+    1000 股一次成交，第 2 片把剩余 200 股做完（余量本身不足最小金额，直接成交）。
+    """
+    write_minute_file(tmp_path, CODE, five_min_rows(D2, price=2.0, volume=1000), "lc5")
+    book = _book(tmp_path, ref={(CODE, D2): 100000},
+                 cfg=_cfg(min_slice_amount=Decimal("20000"),
+                          bar_share=Decimal("0.05"),
+                          bar_volume_factor=Decimal("1.0"), max_days=1))
+    log = _FillLog()
+    out = book.fill(order=_order(1200), day=D2, day_volume=48000, day_open=None,
+                    lot=100, fill_fn=log, bar_time=datetime(2026, 7, 30))
+
+    assert out.status == "filled" and out.filled_qty == 1200
+    assert [q for q, _p, _v in log.calls] == [1000, 200]
+    res = book.result()
+    assert res["expired_qty"] == 0 and res["expired_signals"] == 0
+    assert res["min_slice_amount_bypassed_count"] == 1
+    assert res["min_slice_amount_bypassed_qty"] == 500  # 由 500 股合并到 1000 股
 
 
 def test_remaining_below_min_slice_amount_fills_in_one_shot(tmp_path):
