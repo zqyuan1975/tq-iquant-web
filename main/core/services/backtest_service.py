@@ -108,7 +108,7 @@ from core.engine.strategy_context import parse_risk_eval_periods
 from core.tq.data import TQData, no_trade_bar_mask
 from core.tq.kline_cache import KlineCache
 from core.tq.formula import TQFormula
-from core.tq.utils import P2, TDXConnectionError, TDXLockTimeout, TdxFetchTimeout, TdxTaskBlocked
+from core.tq.utils import P2, TDXConnectionError, TDXLockTimeout, TdxTaskBlocked
 from core.engine.tdx_formula import (
     FormulaEvalError,
     cross_periods_of,
@@ -122,6 +122,14 @@ logger = logging.getLogger(__name__)
 logger = logging.getLogger(__name__)
 
 
+#: 回测数据完整性闸（2026-12-25）：落盘股票数 / 请求股票数 低于该比例即判 failed。
+#: 阈值与文案集中在此，便于日后调（不新增配置键，避免 config.yaml /
+#: core/config.py::_defaults() / packaging/config.template.yaml 三处对齐）。
+MIN_DATA_COMPLETENESS_RATIO = 0.9
+#: 完整性闸失败文案（口径固定：请求 N 只 / 落盘 M 只 / 勿用于对比）。
+DATA_INCOMPLETE_MESSAGE = "行情数据不完整（请求 %d 只，落盘 %d 只），请勿用于对比"
+
+
 def tdx_connection_failed_message(exc: BaseException) -> str:
     """通达信通道故障的回测失败文案：明确指向通道，不误导用户查股票池/日期。
 
@@ -133,12 +141,6 @@ def tdx_connection_failed_message(exc: BaseException) -> str:
         # 通道闸策略拒绝（实盘占用/时段/保护窗）：原因本身就是给用户看的文案，
         # 不能再套「通道不可用/正在重启」的帽子。
         return detail
-    if isinstance(exc, TdxFetchTimeout):
-        # 取数预算超限（2026-12-25）：不是通道掉线，是 P2 单片闸内预算用尽。
-        return (
-            f"本次回测在 TQ 取数阶段被中止：{detail}。这不是股票池或日期区间问题；"
-            f"重跑前请确认通达信客户端未卡死（隔离解除后通道自动恢复）。"
-        )
     return (
         f"通达信行情通道不可用/正在重启，本次回测未能取数（{detail}）。"
         f"这不是股票池或日期区间问题：请确认通达信已启动并登录行情后重试。"
@@ -895,17 +897,22 @@ def build_klines(ps, start: date, end: date, db: Session = None,
     for p in sorted(extra_periods - set(periods)):
         periods.append(p)
     warmup_counts = warmup_counts_by_period(ps, db)
-    # W-A：start 前推覆盖预热窗口（按周期估算自然日，保守上限）
-    fetch_start = start
-    if warmup_counts:
-        span = max(
-            (_warmup_span_days(p, cnt) for p, cnt in warmup_counts.items()
-             if p in periods),
-            default=0,
-        )
-        if span > 0:
-            fetch_start = start - timedelta(days=span)
-    start_str = fetch_start.strftime("%Y%m%d")
+    # 预热窗口**按周期分别前推**（2026-12-25 修正）：旧实现取
+    # max(_warmup_span_days(p, cnt)) 套给所有周期，日线 300 根的预热窗口（640 天）
+    # 被套到了 1m 上 → get_market_data(period="1m", count=-1, 848 天, 60 只) 实测
+    # 单次 317–342s（8.4M 根 bar），P2 每片都超时 → 通道隔离、回测必失败。
+    # 每个周期只前推自己需要的天数（1m 约 11 天、1d 约 640 天）。
+    fetch_start_by_period: Dict[str, date] = {}
+    for period in periods:
+        cnt = int(warmup_counts.get(period) or 0)
+        span = _warmup_span_days(period, cnt) if cnt > 0 else 0
+        fetch_start_by_period[period] = (
+            start - timedelta(days=span)) if span > 0 else start
+    # 同一前推起点的周期合并为一次取数（减少 TQ 往返）；不同起点的周期分开取，
+    # 由 TQData 内部按票分片、分钟周期再按自然月分段（片/段间必释放闸）。
+    fetch_groups: Dict[date, List[str]] = {}
+    for period in periods:
+        fetch_groups.setdefault(fetch_start_by_period[period], []).append(period)
     end_str = end.strftime("%Y%m%d")
     # J4 exact 档：不复权取数（公司行为由 corporate_actions 显式记账）
     fetch_mode = _fetch_adjust_mode(dividend_mode)
@@ -915,27 +922,79 @@ def build_klines(ps, start: date, end: date, db: Session = None,
         cached: Dict[str, dict] = {}
         for period in periods:
             raw = cache.load_period(
-                stocks, period, start_str, end_str, fetch_mode)
+                stocks, period,
+                fetch_start_by_period[period].strftime("%Y%m%d"), end_str,
+                fetch_mode)
             if raw is None:
                 cached = None  # type: ignore[assignment]
                 break
             cached[period] = raw
         raw_by_period = cached
     if raw_by_period is None:
-        raw_by_period = TQData().get_history_raw(
-            stocks=stocks, periods=periods,
-            start=start_str, end=end_str, dividend_type=fetch_mode, count=-1,
-        )
-        if cache is not None:
-            for period, raw in raw_by_period.items():
-                cache.store_period(
-                    raw, stocks, period, start_str, end_str, fetch_mode)
+        tq = TQData()
+        raw_by_period = {}
+        for group_start in sorted(fetch_groups):
+            start_str = group_start.strftime("%Y%m%d")
+            raw_group = tq.get_history_raw(
+                stocks=stocks, periods=fetch_groups[group_start],
+                start=start_str, end=end_str, dividend_type=fetch_mode, count=-1,
+            )
+            for period, raw in (raw_group or {}).items():
+                raw_by_period[period] = raw
+                if cache is not None:
+                    cache.store_period(
+                        raw, stocks, period, start_str, end_str, fetch_mode)
     result = _convert_market_data_multi(
         raw_by_period, stocks, stats=stats, window=(start, end))
+    # 预热覆盖计数：不足只告警留痕，不补拉（补拉会把窗口重新拉长，见上）
+    _warn_warmup_shortfall(raw_by_period, fetch_start_by_period, start, warmup_counts)
     # P1-4：取数成功后的旁路台账登记。默认关闭（backtest.kline_ledger.enabled），
     # 关闭时此处直接 return，取数行为/返回结构与改动前逐字一致；失败只告警。
-    _record_kline_ledger(raw_by_period, stocks, periods, fetch_start, end)
+    _record_kline_ledger(
+        raw_by_period, stocks, periods,
+        min(fetch_start_by_period.values()), end)
     return result
+
+
+def _warn_warmup_shortfall(
+    raw_by_period: dict, fetch_start_by_period: Dict[str, date], start: date,
+    warmup_counts: Dict[str, int],
+) -> None:
+    """预热覆盖可观测计数：某周期在 ``start`` 之前取到的 bar 少于公式需要根数时告警。
+
+    只告警不改行为（补拉会再次把窗口拉长，正是本次要禁掉的形态）：公式预热不足
+    会让首根 bar 的公式值无效，属于「静默错信号」风险，必须留痕。停牌/次新股
+    常见，所以按股票计数而不是直接失败。
+    """
+    for period, need in (warmup_counts or {}).items():
+        if not need or period not in (raw_by_period or {}):
+            continue
+        close = ((raw_by_period or {}).get(period) or {}).get("Close")
+        if not isinstance(close, pd.DataFrame) or close.empty:
+            continue
+        start_ts = pd.Timestamp(datetime(start.year, start.month, start.day))
+        before = close.loc[close.index < start_ts]
+        counts = before.notna().sum()
+        counts = counts[counts > 0]
+        if counts.empty:
+            logger.warning(
+                "[warmup] 预热不足：period=%s 需要 %d 根，全部 %d 只股票在 %s 之前"
+                " 都没有 bar（窗口起点=%s）；公式首根值可能无效",
+                period, need, int(close.shape[1]), start.strftime("%Y%m%d"),
+                fetch_start_by_period.get(period, start).strftime("%Y%m%d"))
+            continue
+        short = int((counts < need).sum())
+        logger.info(
+            "[warmup] 预热覆盖 period=%s 需要=%d 根 达标=%d/%d 只 最短=%d 根"
+            "（窗口起点=%s）",
+            period, need, int(len(counts) - short), int(counts.size),
+            int(counts.min()), fetch_start_by_period.get(period, start).strftime("%Y%m%d"))
+        if short:
+            logger.warning(
+                "[warmup] 预热不足：period=%s 需要 %d 根，%d/%d 只不足（最短 %d 根）；"
+                "相关股票首根 bar 的公式值可能无效，如需完整预热请加大公式预热根数"
+                "或检查该周期停牌/上市日",
+                period, need, short, int(counts.size), int(counts.min()))
 
 
 _KLINE_LEDGER_FIELDS = ("Open", "High", "Low", "Close", "Volume", "Amount")
@@ -3997,6 +4056,30 @@ def _pool_stock_names(ps, db: Session) -> dict:
     return names
 
 
+def _backtest_signal_excluded_ids(strategies, db: Session) -> set:
+    """回测中必然不产生信号的策略 id 集合（唯一判据：公式来源=外部文件）。
+
+    XB-1：``formulas.engine == 'external'`` 的公式由实盘预警文件注入信号，
+    回测在 ``build_signal_cache`` 里直接跳过其信号计算（零信号/零成交），
+    因此它的 period / risk_eval_periods 不应驱动取数——否则分钟周期会把整个
+    回测区间（数百天 × 上百只）拉一遍，白跑且单片超 P2 预算。
+    db 无 ``get``（测试桩）或缺公式时一律不排除，行为与改动前一致。
+    """
+    excluded: set = set()
+    get_formula = getattr(db, "get", None)
+    if get_formula is None:
+        return excluded
+    for s in strategies or []:
+        sid = getattr(s, "id", None)
+        formula_id = getattr(s, "formula_id", None)
+        if sid is None or formula_id is None:
+            continue
+        formula = get_formula(Formula, formula_id)
+        if formula is not None and is_external_formula(formula):
+            excluded.add(sid)
+    return excluded
+
+
 def _strategy_periods(ps, db: Session) -> list:
     """所有策略的 period 去重（保持顺序）。
 
@@ -4004,16 +4087,28 @@ def _strategy_periods(ps, db: Session) -> list:
     period）一并并入取数周期——否则日线策略设 5m/1m 风控时时间轴上没有对应 bar，
     风控永远等不到评估时点。**默认（全部 NULL）返回与改动前逐字一致**。
     注意 1m 数据量约为日线的 240 倍：只有显式配置时才扩容取数。
+
+    XB-2（2026-12-25）：来源=外部文件的策略在回测中零信号（见
+    ``_backtest_signal_excluded_ids``），其周期不驱动取数；全部策略都是外部
+    文件驱动时兜底为 1d（引擎照常跑、结果 warnings 仍逐策略标注「未参与回测」）。
     """
     if db is None:
         return ["1d"]
     strats = _portfolio_strategies(ps, db)
+    excluded = _backtest_signal_excluded_ids(strats, db)
     seen: list = []
     for s in strats:
+        if getattr(s, "id", None) in excluded:
+            continue
         for p in [s.period, *parse_risk_eval_periods(
                 getattr(s, "risk_eval_periods", None))]:
             if p not in seen:
                 seen.append(p)
+    if not seen and excluded:
+        logger.warning(
+            "[回测] 组合 %s 的全部策略均由外部文件驱动（engine=external），"
+            "回测不产生任何信号；取数周期兜底为 1d，避免空周期导致回测崩溃。",
+            getattr(ps, "id", "?"))
     return seen or ["1d"]
 
 
@@ -7943,6 +8038,9 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         if _p_cfg["enabled"]:
             exec_flags["minute_root"] = _minute_root
         t1 = datetime.now()
+        # 请求股票口径（完整性闸的分母）：时点池开则用历史全域，否则用池成分
+        pool_codes = _pool_stocks(ps, db)
+        _requested_stocks = sorted(_signal_universe) if pit_enabled else pool_codes
         # klines 含公式预热段（早于 start，保证首根 bar 公式有效值）
         # 时点池关闭（默认）时不传 pool_codes：取数口径与改动前逐字一致
         _kl_kwargs = {}
@@ -7955,6 +8053,26 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
             stats=dq_stats,
             **_kl_kwargs,
         )
+        # 数据完整性闸（2026-12-25 回测#2 事故：请求 1929 只、落盘仅 9 只，并以
+        # completed 落库产出「看似可用」的收益曲线）。取数占比不足即判 failed；
+        # 完全无数据（落盘 0 只）交给下方既有「空行情保护」给更准确的文案。
+        _missing_sample = [c for c in _requested_stocks
+                           if c not in (klines_full or {})]
+        _got_count = len(_requested_stocks) - len(_missing_sample)
+        if _requested_stocks and _got_count and \
+                _got_count / len(_requested_stocks) < MIN_DATA_COMPLETENESS_RATIO:
+            _msg = DATA_INCOMPLETE_MESSAGE % (len(_requested_stocks), _got_count)
+            if _missing_sample:
+                _shown = "、".join(_missing_sample[:20])
+                _more = (f" 等 {len(_missing_sample)} 只"
+                         if len(_missing_sample) > 20 else "")
+                _msg += f"；缺失样例：{_shown}{_more}"
+            logger.error("[回测#%s] %s", record_id, _msg)
+            rec.status = "failed"
+            rec.error_message = _msg
+            db.commit()
+            return {"record_id": record_id, "trades_count": 0,
+                    "snapshots_count": 0, "evaluations": {}}
         t2 = datetime.now()
         # P1-5：把数据指纹并入快照['data']（只写元数据，不参与计算）。
         try:
@@ -7980,7 +8098,6 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         )
         # 数据告警：个别股票行情取不到（通达信返回非法日期被逐股兜底跳过）→
         # 该股票不会出现在 klines_full 中。非致命，回测仍 completed 并落库告警。
-        pool_codes = _pool_stocks(ps, db)
         skipped_stocks = [c for c in pool_codes if c not in klines_full]
         data_warnings: List[str] = []
         if skipped_stocks:

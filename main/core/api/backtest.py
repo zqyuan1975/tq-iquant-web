@@ -352,7 +352,6 @@ from core.tq.formula import TQFormula  # noqa: E402  re-export（同上）
 from core.tq.gate import (  # noqa: E402
     P2,
     TDXLockTimeout,
-    TdxFetchTimeout,
     TdxTaskBlocked,
     tdx_priority,
 )
@@ -375,14 +374,8 @@ _TQ_CHANNEL_BUSY_MESSAGE = (
 
 
 def _tq_channel_busy_error(exc: TDXLockTimeout):
-    """把 TDXLockTimeout 转成统一 409 业务提示（两个回测入口共用）。
-
-    取数预算超限（``TdxFetchTimeout``）/ 通道隔离（``TdxChannelQuarantined``）自带
-    可操作文案（哪一片、多少秒、已隔离），原样回给用户，避免被统一文案吞掉。
-    """
+    """把 TDXLockTimeout 转成统一 409 业务提示（两个回测入口共用）。"""
     logger.warning("回测因 TQ 通道占用被拒：%s", exc)
-    if isinstance(exc, TdxFetchTimeout):
-        return err(409, str(exc))
     return err(409, _TQ_CHANNEL_BUSY_MESSAGE)
 
 
@@ -963,7 +956,7 @@ def run_walk_forward(req: WalkForwardRequest, db: Session = Depends(get_db)):
             return err(409, payload["error"])
         return ok(payload)
     except TDXLockTimeout as exc:
-        # 通道隔离 / 取数预算超限：与单组合回测同一 409 语义
+        # 通道被其它任务占用：与单组合回测同一 409 语义
         return _tq_channel_busy_error(exc)
     except TdxTaskBlocked as exc:
         # 实盘占用 / 时段策略拒绝（含子回测发起前拒绝、运行中才启动实盘）
@@ -1049,7 +1042,7 @@ def run_param_perturb(req: ParamPerturbRequest, db: Session = Depends(get_db)):
             return err(409, payload["error"])
         return ok(payload)
     except TDXLockTimeout as exc:
-        # 通道隔离 / 取数预算超限：与单组合回测同一 409 语义
+        # 通道被其它任务占用：与单组合回测同一 409 语义
         return _tq_channel_busy_error(exc)
     except TdxTaskBlocked as exc:
         # 实盘占用 / 时段策略拒绝（含基准轮或扰动轮发起前拒绝、运行中才启动实盘）

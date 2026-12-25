@@ -243,19 +243,13 @@ def _defaults() -> dict:
             "p1_max_per_minute": 600,
             "p2_max_per_minute": 600,
             "p2_chunk_size": 60,
-            # P2 分片取数的单片闸内预算（秒，默认 10）：每片持闸不超过该时长，
-            # 片间必释放闸。超预算即放弃该片、中止本轮取数，并把通道置为隔离——
-            # 原生 DLL 调用返回前不放行任何调用（含 P0）。必须显著小于
-            # tq_lock_timeout_seconds(30) 才有抢占点。
-            "p2_chunk_budget_seconds": 10,
             "override_max_minutes": 120,
             # 持闸时长看门狗（秒）：单次持闸超阈值只打一条 WARNING（线程名/线程号/
             # priority），不强制释放。用于定位「TQ DLL 调用卡死、后台任务独占总闸
             # 导致实盘 P0 全部等闸超时」；<=0 关闭。
             "hold_warn_seconds": 60,
-            # P3 保护窗分钟兜底单次调用的 Python 侧总时限（秒）：DLL 调用不可中断，
-            # 超时后放弃等待并释放闸，抛 TdxFetchTimeout；P2 改用 p2_chunk_budget_seconds。
-            # P0 等闸语义不变。
+            # P2/P3 重取数单次调用的 Python 侧总时限（秒）：DLL 调用不可中断，
+            # 超时后放弃等待并释放闸，抛 TdxFetchTimeout；P0 等闸语义不变。
             "p2_fetch_timeout_seconds": 120,
         },
         # 通达信链路自愈（core/tq/utils.py + core/tq/link_watchdog.py，2026-12-14）：

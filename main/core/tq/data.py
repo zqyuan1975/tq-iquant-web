@@ -1,17 +1,151 @@
 import json
 import logging
 import threading
+import time
+from datetime import date, timedelta
 
 import pandas as pd
 import polars as pl
-from typing import Any, Dict, List, Callable, Optional
+from typing import Any, Dict, List, Callable, Optional, Tuple
 from .utils import (
-    GATE, get_tdx_lock, get_tq, P2, P3, current_priority, gate_config,
-    p2_chunk_budget_seconds, p2_fetch_timeout_seconds, parse_priority,
+    GATE, get_tdx_lock, get_tq, P2, P3, PRIORITY_NAMES, current_priority,
+    gate_config, p2_fetch_timeout_seconds, parse_priority,
     TDXConnectionError, TDXLockTimeout, TdxFetchTimeout,
 )
 
 logger = logging.getLogger(__name__)
+
+#: 需要「按自然周分段」取数的分钟周期。分钟级数据量 ∝ 时间跨度 × 股票数：
+#: 2026-12-25 py-spy 实测 ``get_market_data(period="1m", count=-1, start=20240830,
+#: end=20261225)`` 60 只 = 8.4M 根 bar，单次 317–342s；同日根因是 1m 被套用了
+#: 日线的 640 天预热窗口 → 窗口越长越慢。仅按自然月分段后单片仍要 21–39s（60 只
+#: × 1 个月）；故改为「时间跨度按自然周 + 股票分片按周期收紧」双重限制
+#: （见 :func:`minute_stock_chunk`），段与段、片与片之间释放闸。
+#: 日线/周线/月线不参与分段（数据量小两个量级，分片规则保持不变）。
+_SEGMENTED_PERIODS = frozenset({"1m", "5m", "15m", "30m", "1h"})
+
+#: 分钟周期单片目标 bar 数：单片耗时 ≈ bar 数 × 单根成本。2026-12-25 实测
+#: **208–387µs/根**（旧模型 38µs/根是 848 天长窗口的摊薄值，短窗口实测高一个
+#: 量级）。取上限 387µs/根，按「单片 10s 级」留余量 → 约 25,000 根/片。
+_MINUTE_UNIT_TARGET_BARS = 25_000
+
+#: 分钟周期每交易日 bar 数（1h=4 根），用于把目标根数反推成股票分片大小。
+_MINUTE_BARS_PER_DAY = {"1m": 240, "5m": 48, "15m": 16, "30m": 8, "1h": 4}
+
+_YMD_FMT = "%Y%m%d"
+
+
+def _parse_ymd(raw: str) -> Optional[date]:
+    """``YYYYMMDD`` → date；空/非法返回 None（分段退化为不分段）。"""
+    text = str(raw or "").strip()
+    if len(text) != 8 or not text.isdigit():
+        return None
+    try:
+        return date(int(text[:4]), int(text[4:6]), int(text[6:]))
+    except ValueError:
+        return None
+
+
+def week_segments(start: date, end: date) -> List[Tuple[date, date]]:
+    """把 [start, end] 按**自然周**（周一–周日）切成闭区间段（无空隙、无重叠）。
+
+    例：2026-07-29（周三）~2026-08-11 → [(07-29, 08-02), (08-03, 08-09),
+    (08-10, 08-11)]。分段只影响「几次 TQ 调用」，合并由 :func:`merge_time_axis`
+    还原为连续时间轴。
+    """
+    if end < start:
+        return [(start, end)]
+    out: List[Tuple[date, date]] = []
+    cur = start
+    while cur <= end:
+        week_end = cur + timedelta(days=6 - cur.weekday())
+        seg_end = min(week_end, end)
+        out.append((cur, seg_end))
+        cur = seg_end + timedelta(days=1)
+    return out
+
+
+def minute_stock_chunk(period: str, cap: int) -> int:
+    """分钟周期的股票分片大小：按「单片目标 bar 数」反推，并受 ``cap`` 上限约束。
+
+    每只每段根数 = 每交易日根数 × 5 个交易日（自然周）；``cap`` 为
+    ``tq_gate.p2_chunk_size``（0/负数 = 不分片）。推算（2026-12-25 实测
+    208–387µs/根，取上限）：
+    - 1m：25,000 / (240×5) = 20 只 → 20×1200 = 24,000 根 ≈ 5.0–9.3s；
+    - 5m：25,000 / (48×5) = 104 → 受 cap=60 限制，60×240 ≈ 3.0–5.6s；
+    - 15m/30m/1h 同理命中 cap=60（每片根数更少，均 < 5s）。
+    """
+    if not cap or cap <= 0:
+        return 0
+    per_day = _MINUTE_BARS_PER_DAY.get(period)
+    if not per_day:
+        return cap
+    size = _MINUTE_UNIT_TARGET_BARS // max(1, per_day * 5)
+    return max(1, min(int(cap), int(size)))
+
+
+class TdxFetchIncompleteError(RuntimeError):
+    """分片取数合并后股票列数与请求不一致（静默截断防护）。
+
+    只在「某代码在分片响应里出现过、合并后却消失」时抛：这说明合并把整列丢了
+    （2026-12-25 回测#2：1929 只按时间轴去重后只剩末尾 9 只，日志仍打印 1929）。
+    请求了但任何分片都没返回的股票（新股/停牌/退市）不抛，保留既有「逐股跳过」
+    契约，由回测入口的完整性闸兜底。
+    """
+
+
+def merge_time_axis(acc: Dict[str, Any], one: Dict[str, Any]) -> None:
+    """把同一批股票、相邻时间段的原始行情按时间轴并入 ``acc``（原地）。
+
+    口径：``pd.concat`` → index 去重保留后到值 → 按时间升序。分段边界可能被两端
+    各返回一次（如同时含当月末日与次月首日前收），去重避免重复 bar。
+
+    **只用于「同一批股票、不同时间段」**。跨股票分片必须用
+    :func:`merge_stock_axis`：分片的列（股票）不同，按 index 去重会把先到的
+    股票整列丢掉。
+    """
+    for field, df in (one or {}).items():
+        prev = acc.get(field)
+        if not isinstance(df, pd.DataFrame):
+            acc.setdefault(field, df)
+            continue
+        if not isinstance(prev, pd.DataFrame) or prev.empty:
+            acc[field] = df
+            continue
+        comb = pd.concat([prev, df])
+        acc[field] = comb[~comb.index.duplicated(keep="last")].sort_index()
+
+
+def merge_stock_axis(acc: Dict[str, Any], one: Dict[str, Any]) -> None:
+    """把同一时间段、不同股票分片的原始行情按列（股票）并入 ``acc``（原地）。
+
+    口径：``pd.concat(axis=1)``，与 ``_build`` / 汇总路径同形；各分片股票互不
+    重叠，行索引取并集（某片缺的日期该片股票为 NaN，不影响其它股票）。
+    """
+    for field, df in (one or {}).items():
+        if df is None:
+            # 保留「该字段为空」的事实；已有值时不覆盖
+            acc.setdefault(field, None)
+            continue
+        prev = acc.get(field)
+        acc[field] = df if not isinstance(prev, pd.DataFrame) \
+            else pd.concat([prev, df], axis=1)
+
+
+def _frame_codes(fields: Optional[dict]) -> set:
+    """{field: DataFrame} 里**有数据**的股票列（任一字段该列存在非空值即计入）。
+
+    只数「列存在」不够：按时间轴误合并（concat 行对齐）时列会保留，但先到分片的
+    整列在去重后全是 NaN，上层转换才把整只股票丢掉——2026-12-25 回测#2 落盘
+    9/1929 就是这个形态，日志与列数都看不出截断。
+    """
+    codes = set()
+    for df in (fields or {}).values():
+        if not isinstance(df, pd.DataFrame) or df.empty:
+            continue
+        has = df.notna().any()
+        codes.update(str(c) for c in has.index[has.to_numpy()])
+    return codes
 
 
 def _call_with_time_limit(fn: Callable[[], Any], timeout: float, what: str) -> Any:
@@ -22,14 +156,8 @@ def _call_with_time_limit(fn: Callable[[], Any], timeout: float, what: str) -> A
     不可重入的通道闸 → 全部 P0（会话启动/心跳/持仓/委托查询）等闸 30s 后
     ``TDXLockTimeout``，通道被判离线并停买。
 
-    **红线（本次修复核心）**：TQ DLL 调用**不可中断**，``join(timeout)`` 超时只是
-    Python 侧放弃等待，原生线程还在 DLL 里。若此时把闸交出去（含交给 P0），就会
-    有两个线程同时进同一个 DLL。所以超预算时必须：
-
-    1. 先 ``GATE.quarantine(worker, ...)`` 把通道置为隔离——隔离期间任何 acquire
-       （含 P0）都快速失败，而不是拿到闸；
-    2. 再抛 ``TdxFetchTimeout``；``with get_tdx_lock()`` 的 finally 照常 release，
-       但隔离态挡住所有后来者，直到该 worker 线程**真正返回**时由它自己解除。
+    TQ DLL 调用**不可中断**，Python 侧只能在总时限到达后放弃等待：异常抛出后由
+    ``with get_tdx_lock(...)`` 的 finally 释放闸，上层按「本轮取数失败」处理。
 
     ``timeout <= 0`` 退回同步调用（旧行为，仅应急）；P0 路径不经过本函数，
     30s 等闸语义不变。
@@ -43,22 +171,14 @@ def _call_with_time_limit(fn: Callable[[], Any], timeout: float, what: str) -> A
             box["value"] = fn()
         except BaseException as exc:  # noqa: BLE001 — 原样回抛给调用方
             box["error"] = exc
-        finally:
-            # 原生调用真正返回（或抛错）后才解除隔离：这是「DLL 已不再被占用」
-            # 的唯一确证。卡死的调用永不返回 → 隔离一直生效（通道判不可用）。
-            GATE.release_quarantine(worker)
 
     worker = threading.Thread(target=_run, name="tq-fetch-%s" % what, daemon=True)
     worker.start()
     worker.join(timeout)
     if worker.is_alive():
-        GATE.quarantine(
-            worker, reason="%s 超过闸内预算 %.0fs 未返回" % (what, timeout))
         raise TdxFetchTimeout(
-            "TQ 取数预算超限（%s）：闸内预算 %.0fs 已用尽而原生调用仍未返回，"
-            "已放弃该片并中止本轮取数；通道进入隔离，卡住的原生调用返回前不再"
-            "放行任何 TQ 调用（含 P0），避免两个线程并发进入 DLL"
-            % (what, timeout))
+            "TQ 取数（%s）超过总时限 %.0fs 仍未返回：已放弃等待并释放通道闸，"
+            "本轮按取数失败处理" % (what, timeout))
     error = box.get("error")
     if error is not None:
         raise error
@@ -370,26 +490,26 @@ class TQData:
     def _selection_fetch(self, fetch, stocks, level: int, chunk: int) -> pd.DataFrame:
         """按片调用 ``fetch(part)`` 并纵向合并；空片跳过，全空返回空表。
 
-        P2 每片额外套闸内预算（``tq_gate.p2_chunk_budget_seconds``，默认 10s）：
-        财务/GP 取数同属 P2 后台重任务，不设上限同样会把 P0 等闸打穿；超预算即
-        放弃该片并中止本轮（通道进入隔离，见 ``_call_with_time_limit``）。
+        P2 每片额外套 ``tq_gate.p2_fetch_timeout_seconds``（默认 120s）总时限：
+        财务/GP 取数同属 P2 后台重任务，DLL 卡死不返回时放弃等待并释放闸
+        （见 ``_call_with_time_limit``）。
         """
         if chunk <= 0:
             with get_tdx_lock(priority=level):
                 if level == P2:
                     df = _call_with_time_limit(
                         lambda: fetch(list(stocks)),
-                        p2_chunk_budget_seconds(gate_config()), "P2 选股取数")
+                        p2_fetch_timeout_seconds(gate_config()), "P2 选股取数")
                 else:
                     df = fetch(list(stocks))
             return df if isinstance(df, pd.DataFrame) else pd.DataFrame()
         frames = []
-        budget = p2_chunk_budget_seconds(gate_config())
+        timeout = p2_fetch_timeout_seconds(gate_config())
         for i in range(0, len(stocks), chunk):
             part = list(stocks[i:i + chunk])
             with get_tdx_lock(priority=P2):
                 df = _call_with_time_limit(
-                    lambda part=part: fetch(part), budget, "P2 选股分片")
+                    lambda part=part: fetch(part), timeout, "P2 选股分片")
             if isinstance(df, pd.DataFrame) and not df.empty:
                 frames.append(df)
         if not frames:
@@ -484,14 +604,29 @@ class TQData:
         field ∈ Open/High/Low/Close/Volume/Amount，DataFrame.index=时间戳，columns=股票代码。
         一次调用 = 单周期多股票。转换由调用方（_convert_market_data）负责，便于单测。
 
-        P2（后台重任务）且股票数超过 ``tq_gate.p2_chunk_size`` 时**按票分片**：
-        每片一次独立的加锁/放锁，片间 P0 实盘调用可插队——避免一次
-        ``count=-1`` 全量取数长时间独占通道（2026-11-19 实测 >2 分钟）。
+        取数计划 = 「股票分片 × 周期 × 时间段」三元组的笛卡尔积，每个三元组一次独立
+        加锁/放锁，片间 P0 实盘调用可插队：
 
-        P2 的**单片闸内预算**为 ``tq_gate.p2_chunk_budget_seconds``（默认 10s）：
-        分片与非分片两条路都套同一预算，保证 P2 任何一次持闸都短于 P0 的 30s
-        等闸上限（2026-12-25 18:23 事故即单片 120s 打穿 P0）。超预算即中止本轮，
-        通道隔离到卡住的原生调用返回（见 ``_call_with_time_limit``）。
+        - **股票分片**：P2 且票数超 ``tq_gate.p2_chunk_size``（默认 60）时按票分片，
+          片间按列（股票）合并——避免一次 ``count=-1`` 全量取数长时间独占通道
+          （2026-11-19 实测 >2 分钟）。分钟周期在此基础上再按「单片目标 bar 数」
+          收紧（:func:`minute_stock_chunk`，1m 默认 20 只/片）。
+        - **时间段**：``_SEGMENTED_PERIODS`` 里的分钟周期按**自然周**切段
+          （:func:`week_segments`），段间释放闸、段间按行（时间）合并。分钟级
+          数据量 ∝ 时间跨度 × 股票数：2026-12-25 实测 60 只 × 1 个自然月 1m 单片
+          仍要 21–39s（208–387µs/根）→ 改为「自然周 × 更小股票分片」，单片回到
+          数秒级（推算见 :func:`minute_stock_chunk`）。
+
+        P2/P3 的每个「股票分片 × 周期 × 时间段」各套一次
+        ``tq_gate.p2_fetch_timeout_seconds``（默认 120s）Python 侧总时限：DLL 卡死
+        不返回时放弃等待并释放闸，抛 :class:`TdxFetchTimeout`（见
+        :func:`_call_with_time_limit`）。
+
+        **两种合并语义不可混用**：同一批股票的相邻时间段按**行**（时间轴）合并
+        （:func:`merge_time_axis`）；同一时间段的不同股票分片按**列**（股票）合并
+        （:func:`merge_stock_axis`）。把后者送进前者会按时间索引去重、整列丢掉先前
+        的股票（2026-12-25 回测#2：请求 1929 只只落 9 只）。收尾用
+        :meth:`_audit_fetch_completeness` 校验列完整性。
         """
         level = current_priority() if priority is None else parse_priority(priority)
         cfg = gate_config()
@@ -499,56 +634,171 @@ class TQData:
             chunk = int(cfg.get("p2_chunk_size") or 0)
         except (TypeError, ValueError):
             chunk = 0
-        if level == P2 and cfg.get("enabled", True) and chunk > 0 and len(stocks) > chunk:
-            return self._history_raw_chunked(
-                stocks, periods, start, end, dividend_type, count, chunk)
-        with get_tdx_lock(priority=level):
-            if level == P2:
-                return _call_with_time_limit(
-                    lambda: self._load_history_raw(
-                        stocks, periods, start, end, dividend_type, count),
-                    p2_chunk_budget_seconds(cfg), "P2 批量行情")
-            if level == P3:
-                return _call_with_time_limit(
-                    lambda: self._load_history_raw(
-                        stocks, periods, start, end, dividend_type, count),
-                    p2_fetch_timeout_seconds(cfg), "P3 分钟兜底")
-            return self._load_history_raw(stocks, periods, start, end, dividend_type, count)
 
-    def _history_raw_chunked(
-        self, stocks, periods, start, end, dividend_type, count, chunk,
-    ) -> Dict[str, dict]:
-        """P2 分片取数：逐片持闸，片间放闸；按字段 ``pd.concat(axis=1)`` 合并。
+        def _stock_groups(period: str) -> List[List[str]]:
+            """该周期的股票分片（P2 才分片；分钟周期额外按目标 bar 数收紧）。"""
+            size = minute_stock_chunk(period, chunk) \
+                if period in _SEGMENTED_PERIODS else chunk
+            if not (level == P2 and cfg.get("enabled", True) and size > 0
+                    and len(stocks) > size):
+                return [list(stocks)]
+            return [list(stocks[i:i + size]) for i in range(0, len(stocks), size)]
 
-        合并口径与批量一次取数一致（同构 {period: {field: DataFrame}}，列=股票），
-        列序保持入参 ``stocks`` 顺序；某片异常时沿用 ``_load_history_raw`` 的逐股兜底
-        与 ``skipped_stocks`` 语义，最终一次性回填。
-
-        每片的闸内预算 = ``tq_gate.p2_chunk_budget_seconds``（默认 10s，必须小于
-        P0 等闸上限）：某片超预算即放弃该片、**停止本轮取数**并抛
-        :class:`TdxFetchTimeout`（回测据此如实 failed）。超预算时原生调用仍在
-        DLL 内，通道随之进入隔离，不会把闸交给 P0（2026-12-25 红线）。
-        """
+        if level == P2:
+            timeout, what = p2_fetch_timeout_seconds(cfg), "P2 行情分片"
+        elif level == P3:
+            timeout, what = p2_fetch_timeout_seconds(cfg), "P3 分钟兜底"
+        else:
+            timeout, what = 0.0, ""
         merged: Dict[str, dict] = {}
         skipped: List[str] = []
-        budget = p2_chunk_budget_seconds(gate_config())
-        for i in range(0, len(stocks), chunk):
-            part = stocks[i:i + chunk]
-            with get_tdx_lock(priority=P2):
-                one = _call_with_time_limit(
-                    lambda part=part: self._load_history_raw(
-                        part, periods, start, end, dividend_type, count),
-                    budget, "P2 行情分片")
-            skipped.extend(self.skipped_stocks)
-            for period, fields in (one or {}).items():
-                bucket = merged.setdefault(period, {})
-                for field, df in (fields or {}).items():
-                    if df is None:
-                        continue
-                    prev = bucket.get(field)
-                    bucket[field] = df if prev is None else pd.concat([prev, df], axis=1)
+        unit_seconds: List[float] = []
+        seen_codes: set = set()
+        for period in periods:
+            groups = _stock_groups(period)
+            unit_what = ("P2 行情分片" if len(groups) > 1 else "P2 批量行情") \
+                if level == P2 else what
+            period_fields: Dict[str, dict] = {}
+            for part in groups:
+                # 分片内部：同一批股票、不同时间段 → 按时间轴（行）合并
+                part_fields: Dict[str, dict] = {}
+                for seg_start, seg_end in self._segments(period, start, end):
+                    began = time.monotonic()
+                    with get_tdx_lock(priority=level):
+                        def load(period=period, seg_start=seg_start,
+                                 seg_end=seg_end, part=part):
+                            return self._load_history_raw(
+                                part, [period], seg_start, seg_end,
+                                dividend_type, count)
+                        one = _call_with_time_limit(load, timeout, unit_what) \
+                            if timeout > 0 else load()
+                    elapsed = time.monotonic() - began
+                    unit_seconds.append(elapsed)
+                    unit_codes = _frame_codes((one or {}).get(period))
+                    seen_codes |= unit_codes
+                    self._log_unit(level, period, seg_start, seg_end, len(part),
+                                   elapsed, timeout, len(unit_codes))
+                    skipped.extend(self.skipped_stocks)
+                    for p, fields in (one or {}).items():
+                        merge_time_axis(part_fields.setdefault(p, {}), fields or {})
+                # 分片之间：同一时间段、不同股票 → 按列（股票）合并。
+                # 这里绝不能退回 merge_time_axis：分片的股票列不同，按时间索引
+                # 去重会把先前的股票整列丢掉（2026-12-25 回测#2 只剩 9/1929）。
+                for p, fields in part_fields.items():
+                    merge_stock_axis(period_fields.setdefault(p, {}), fields)
+            for p, fields in period_fields.items():
+                merge_stock_axis(merged.setdefault(p, {}), fields)
         self.skipped_stocks = skipped
+        actual_codes: set = set()
+        for _fields in merged.values():
+            actual_codes |= _frame_codes(_fields)
+        self._audit_fetch_completeness(
+            level, periods, stocks, actual_codes, seen_codes,
+            multi_unit=len(unit_seconds) > 1)
+        self._log_fetch_summary(level, periods, len(stocks), unit_seconds,
+                                len(actual_codes))
         return merged
+
+    @staticmethod
+    def _audit_fetch_completeness(
+        level, periods: List[str], stocks: List[str], actual: set, seen: set,
+        multi_unit: bool,
+    ) -> None:
+        """分片取数收尾校验：落盘股票列必须与请求一致，不一致必须可见。
+
+        两级判据（口径差异见 :class:`TdxFetchIncompleteError`）：
+
+        1. ``seen - actual`` 非空 = 某代码在分片响应里**有数据**、合并后却没有
+           （整列被 NaN 化或整列丢失）→ 合并把数据丢了。**打 ERROR 并抛错**，
+           不允许静默产出半截数据。
+        2. ``请求 - actual`` 非空（且本轮确实分了多个取数单元）= 该批代码在任何
+           分片里都没返回（新股/停牌/退市）。打 ERROR 带请求数/落盘数/缺失样例，
+           但**不抛**：这是既有「逐股跳过」契约（``skipped_stocks`` + 回测告警），
+           大面积缺失由回测入口的 90% 完整性闸拦下。
+        """
+        requested = {str(c) for c in (stocks or [])}
+        if not requested:
+            return
+        lost = seen - actual
+        if lost:
+            sample = "、".join(sorted(lost)[:10])
+            logger.error(
+                "[tq-fetch] 分片合并丢数据：%s periods=%s 请求=%d 落盘=%d 丢失=%d"
+                " 样例=%s（合并口径错误，必须先修合并再取数）",
+                PRIORITY_NAMES.get(level, level), ",".join(periods),
+                len(requested), len(actual), len(lost), sample)
+            raise TdxFetchIncompleteError(
+                "行情分片合并后股票数不一致（请求 %d 只，落盘 %d 只，丢失 %d 只，"
+                "样例：%s）：分片结果被按时间轴去重会把先到的股票整列置空，"
+                "已中止本轮取数" % (len(requested), len(actual), len(lost), sample))
+        missing = requested - actual
+        if multi_unit and missing:
+            logger.error(
+                "[tq-fetch] 股票列不全：%s periods=%s 请求=%d 落盘=%d 缺失=%d"
+                " 样例=%s（该批代码在任何分片里都未返回，按既有口径跳过）",
+                PRIORITY_NAMES.get(level, level), ",".join(periods),
+                len(requested), len(actual), len(missing),
+                "、".join(sorted(missing)[:10]))
+
+    @staticmethod
+    def _segments(period: str, start: str, end: str) -> List[Tuple[str, str]]:
+        """该周期的取数时间段列表：分钟周期按自然周切段，其余原样单段。"""
+        if period not in _SEGMENTED_PERIODS:
+            return [(start, end)]
+        first, last = _parse_ymd(start), _parse_ymd(end)
+        if first is None or last is None or last < first:
+            return [(start, end)]   # 无区间（count 语义）→ 不分段
+        return [(a.strftime(_YMD_FMT), b.strftime(_YMD_FMT))
+                for a, b in week_segments(first, last)]
+
+    @staticmethod
+    def _log_unit(level, period: str, seg_start: str, seg_end: str,
+                  stock_count: int, elapsed: float, budget: float,
+                  actual_count: Optional[int] = None) -> None:
+        """单个「股票分片 × 周期 × 时间段」的耗时与列数。
+
+        ``股票=`` 是**该单元实际返回的股票列数**，``请求=`` 是该单元请求的股票数
+        （两者不等 = 该单元有股票没取到，原日志只打请求数会掩盖缺失）。
+
+        分钟周期单元数可达数百（500 只 × 30 周 × 多个周期），逐单元打 INFO 会
+        淹没日志；因此只在**耗时超过总时限 60%**（距超时最近的高危信号）时打
+        WARNING，其余留 DEBUG。整轮画像仍由 :meth:`_log_fetch_summary` 的 INFO
+        （单段 p50/max/合计）给出，可据此判断慢在哪一段/哪个周期。
+        """
+        got = stock_count if actual_count is None else actual_count
+        if budget > 0 and elapsed > 0.6 * budget:
+            logger.warning(
+                "[tq-fetch] 慢单元 %s period=%s 窗口=%s~%s 股票=%d 请求=%d"
+                " 耗时=%.2fs（总时限 %.0fs 的 60%% 以上）",
+                PRIORITY_NAMES.get(level, level), period, seg_start, seg_end,
+                got, stock_count, elapsed, budget)
+        else:
+            logger.debug(
+                "[tq-fetch] %s period=%s 窗口=%s~%s 股票=%d 请求=%d 耗时=%.2fs",
+                PRIORITY_NAMES.get(level, level), period, seg_start, seg_end,
+                got, stock_count, elapsed)
+
+    @staticmethod
+    def _log_fetch_summary(level, periods, stock_count, unit_seconds,
+                           got_count: Optional[int] = None) -> None:
+        """一次取数完成后的耗时画像（p50/max/合计），供实测核对单片是否秒级。
+
+        ``股票=`` 是**合并后实际落盘的股票列数**，``请求=`` 是入参股票数：
+        2026-12-25 回测#2 的日志只打请求数（1929），掩盖了实际只落 9 只的截断。
+
+        只对 P2/P3 重取数打日志：P0/P1 是热路径（行情轮询、快照、自选同步），
+        每个来回打一条会淹没日志。
+        """
+        if not unit_seconds or level not in (P2, P3):
+            return
+        ordered = sorted(unit_seconds)
+        logger.info(
+            "[tq-fetch] %s 取数完成：periods=%s 股票=%d 请求=%d 片/段=%d "
+            "单段 p50=%.1fs max=%.1fs 合计=%.1fs",
+            PRIORITY_NAMES.get(level, level), ",".join(periods),
+            stock_count if got_count is None else got_count, stock_count,
+            len(ordered), ordered[len(ordered) // 2], ordered[-1],
+            sum(ordered))
 
     def subscribe_bars(
         self, stocks: List[str], periods: List[str],
