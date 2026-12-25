@@ -1127,12 +1127,14 @@ class MinuteDownloadService:
         except DownloadCancelled:
             self._release_today_fill(code6, today)
             raise
-        except Exception as exc:  # noqa: BLE001 — 当日补齐失败不拖垮整轮
+        except Exception as exc:  # noqa: BLE001 — 计为单票失败，整轮失败会重试
+            # 撤销记账后抛给调用方：本轮记为该票失败，若整轮零写入会被
+            # ``run_once`` 撤销当日的「已回填」标记 → 下一轮回填再补一次。
             self._release_today_fill(code6, today)
             logger.warning(
-                "分钟当日缺口补齐失败（后续回填轮重试）code=%s 缺 %d 根：%s",
+                "分钟当日缺口补齐失败（回填轮重试）code=%s 缺 %d 根：%s",
                 code6, deficit, exc)
-            return {"bars": 0, "requests": 0, "filled": 0}
+            raise
         bars = records_to_bars([rec for rec in records if rec.day == today])
         written = self.store.upsert_bars(code6, PERIOD, bars) if bars else 0
         with self._stats_lock:

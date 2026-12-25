@@ -240,7 +240,7 @@ def test_today_fill_request_goes_through_rate_limiter(tmp_path):
 
 def test_today_fill_failure_is_retried_by_next_backfill(
         tmp_path, caplog):
-    """补齐失败（源不可用）撤销记账：后续回填轮重试，不白丢当天。"""
+    """补齐失败（源不可用）撤销记账并计为单票失败：次轮回填自动重试。"""
     caplog.set_level(logging.WARNING, logger=DLOGGER)
     now_box = {"now": datetime(2026, 12, 25, 11, 12, 30)}
     source = _Source(_day_records(DAY, time(9, 31), time(11, 12)),
@@ -251,12 +251,14 @@ def test_today_fill_failure_is_retried_by_next_backfill(
 
     first = svc.run_once()
     assert first["requests"] == 0
+    assert first["failures"] == 1
     assert any("当日缺口补齐失败" in r.getMessage() for r in caplog.records)
     assert "09:31" not in _today_labels_in_store(svc.store, "600000", DAY)
 
+    # 整轮零写入 + 有失败 → 当日「已回填」标记被撤销，下一轮仍是回填轮
     now_box["now"] = datetime(2026, 12, 25, 11, 13, 30)
-    svc._backfill_day = None                     # 模拟回填轮重试
     second = svc.run_once()
+    assert second["mode"] == "backfill"
     assert second["requests"] == 1
     assert "09:31" in _today_labels_in_store(svc.store, "600000", DAY)
 
