@@ -2437,6 +2437,43 @@ def test_fill_signal_cache_populates_cache():
     assert out_map["open_sig"] == 1
 
 
+def test_fill_signal_cache_skips_external_signal_strategy():
+    """来源=外部文件（signal_source=external）的策略不参与 TQ 重算。
+
+    回测侧对 engine=external 的公式「不计算、不产生信号」（XB-1）；实盘若继续用
+    TQ 重算同一策略，文件注入信号与 TQ 计算结果会叠加（同一策略两套信号源）。
+    """
+    from core.engine.live.external_binding import SOURCE_EXTERNAL_FILE
+
+    factory, _ = _db_factory()
+    port, ctx = _portfolio_single()
+    stock = "600000.SH"
+    bar_time = datetime(2026, 8, 5, 10, 2)
+    rec = _Recorder()
+    disp, _ = _make_dispatcher(rec)
+    bars = _quote_bars(stock, [datetime(2026, 8, 5, 10, i) for i in range(3)])
+    _mock_dispatcher_with_quote(rec, stock, bars)
+
+    engine = _make_engine_with_formula(disp, factory, {1: "MACROSSPRO"})
+    engine.portfolios = [port]
+    calls = []
+    engine._tq_formula.compute_injected_batch = lambda **kw: calls.append(kw) or {
+        "ErrorId": "0",
+        stock: {"open_sig": [{"Date": "202608051002", "Value": 1.0}]},
+    }
+
+    ctx.signal_source = SOURCE_EXTERNAL_FILE
+    engine._fill_signal_cache(port, _bar(stock, "9.3", bar_time))
+    assert calls == []                       # 完全没有调用 TQ 公式
+    assert (1, stock, bar_time) not in engine.signal_cache
+
+    # 对照：内部公式策略照常计算并回填（默认行为不变）
+    ctx.signal_source = "internal_formula"
+    engine._fill_signal_cache(port, _bar(stock, "9.3", bar_time))
+    assert len(calls) == 1
+    assert (1, stock, bar_time) in engine.signal_cache
+
+
 def test_fill_signal_cache_logs_inject_timing_summary(caplog):
     """fill_signal_cache 末尾打一条 INFO 汇总：注入 codes 数 + tq/fetch/total 耗时。
 

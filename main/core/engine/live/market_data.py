@@ -32,6 +32,7 @@ from ..bar_poller import parse_bar_time, to_ohlcv, latest_completed_bar
 from .native_minute import latest_closed_bar
 from ..portfolio import Portfolio
 from .context import EngineContext
+from .external_binding import SOURCE_EXTERNAL_FILE
 from .timing import _to_int, now_shanghai
 
 logger = logging.getLogger("core.engine.live.market_data")
@@ -705,6 +706,12 @@ class MarketDataService:
         for ctx in portfolio.strategies:
             formula_name = self._formula_by_strategy.get(ctx.strategy_id)
             if not formula_name:
+                continue
+            # XB-1（2026-12-25）：来源=外部文件的公式（formula.engine=external）由
+            # 预警文件注入驱动，实盘不再用 TQ 重算同一策略——回测侧已跳过（不计算、
+            # 不产生信号），这里保持同口径：否则 TQ 计算结果会与文件注入叠加，
+            # 同一策略在两套信号源之间摇摆（且白耗一次 TQ 公式求值）。
+            if getattr(ctx, "signal_source", "") == SOURCE_EXTERNAL_FILE:
                 continue
             # C6：该 bar 只注入匹配周期的策略
             if bar.period is not None and ctx.period != bar.period:
