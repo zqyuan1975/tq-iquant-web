@@ -272,6 +272,15 @@ live:
     # 缺根台账扫描时点（HH:MM；空串 = 默认 15:05，盘后补全开启时自动后移到
     # 补全结束 +1 分钟，避免把「还没补」记成真缺口）。
     gap_scan_time: ""
+    # 快照合成 bar 保守落库（默认全关 = 零写入）：开启后只补缺口（only_when_gap），
+    # 写入质量恒 quality=0，永不覆盖 native_lc1/tdx7709 真 bar；优先读层只认
+    # quality>=1 → 不进信号判定链，仅做缺口填补/影子对照。shadow_only 为影子标注
+    # （本版恒按影子写入）；flush_interval_seconds 为攒批提交间隔（秒）。
+    snapshot_persist:
+      enabled: false
+      shadow_only: true
+      only_when_gap: true
+      flush_interval_seconds: 60
     # 按池规模自适应（默认）：留空 connections / max_req_per_second 即由映射
     # 决定（251→4/12、621→6/18、2000→8/24、5581→10/30）；显式填写=人工覆盖。
     adaptive_enabled: true

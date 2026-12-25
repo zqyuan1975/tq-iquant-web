@@ -572,6 +572,19 @@ def _defaults() -> dict:
                 # 缺根台账扫描时点（HH:MM；空串 = 默认 15:05，盘后补全开启时
                 # 自动后移到补全结束 +1 分钟，避免把「还没补」记成真缺口）。
                 "gap_scan_time": "",
+                # 快照合成 bar 保守落库（2026-12-25，默认全关 = 零写入）：
+                # 开启后只把快照合成 bar 补进缺口（only_when_gap），写入质量恒
+                # quality=0，永不覆盖 native_lc1(1)/tdx7709(2) 真 bar；优先读层
+                # 只认 quality>=1 → **不进信号判定链**，只做缺口填补/影子对照。
+                # shadow_only 为影子对照标注（本版恒按影子写入）；flush_interval
+                # _seconds 为攒批提交间隔。读取点：services/minute_download/
+                # snapshot_persist.resolve_snapshot_persist_config（缺键有兜底）。
+                "snapshot_persist": {
+                    "enabled": False,
+                    "shadow_only": True,
+                    "only_when_gap": True,
+                    "flush_interval_seconds": 60,
+                },
                 "adaptive_enabled": True,
                 "connections_max": 12,
                 "max_req_per_second_max": 36.0,

@@ -98,6 +98,42 @@ def test_minute_download_tiering_and_post_close_defaults_agree():
     assert cfg.gap_scan_time == ""
 
 
+def test_snapshot_persist_defaults_and_template_agree():
+    """快照合成 bar 落库的四个键：代码默认值 = 封装模板 = 保守（全关/影子）。
+
+    读取点：``services/minute_download/snapshot_persist.resolve_snapshot_persist_config``
+    （入参是 ``live.minute_download`` 段，键为其下 ``snapshot_persist``）。写入
+    quality=0、只补缺口，读层只认 quality>=1 → 不进信号判定链。
+    """
+    md = cfg_mod._defaults()["live"]["minute_download"]
+    expected = {
+        "enabled": False,
+        "shadow_only": True,
+        "only_when_gap": True,
+        "flush_interval_seconds": 60,
+    }
+    assert md["snapshot_persist"] == expected
+    template = REPO_ROOT / "packaging" / "config.template.yaml"
+    if not template.is_file():
+        pytest.skip("封装模板不存在（精简部署）")
+    import yaml
+
+    tmpl_md = yaml.safe_load(template.read_text(encoding="utf-8"))[
+        "live"]["minute_download"]
+    assert tmpl_md["snapshot_persist"] == md["snapshot_persist"]
+    # 解析口径一致：模板段喂给读取函数得到同样的保守值
+    from core.services.minute_download.snapshot_persist import (
+        resolve_snapshot_persist_config,
+    )
+
+    assert resolve_snapshot_persist_config(tmpl_md) == {
+        "enabled": False,
+        "shadow_only": True,
+        "only_when_gap": True,
+        "flush_interval_seconds": 60.0,
+    }
+
+
 def test_misplaced_price_cage_keys_detected():
     cfg = {
         "live": {"price_cage_ratios": {"main": 0.02}},
