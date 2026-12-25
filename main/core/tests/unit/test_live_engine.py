@@ -16115,6 +16115,142 @@ def test_maybe_start_minute_download_deferred_until_warmup(monkeypatch):
     assert calls == [("start", 7)]
 
 
+class _FakeMinuteService:
+    """假分钟下载服务：只记账，不启线程、不连 TQ。"""
+
+    running = False
+
+    def __init__(self):
+        self.start_count = 0
+
+    def start(self):
+        self.start_count += 1
+        self.running = True
+        return True
+
+    def stop(self, timeout=0.5):
+        self.running = False
+
+
+def _patch_minute_download(monkeypatch, engine, session_id=1):
+    """把 live_service 的分钟下载启动路径换成假 service（返回记账列表）。"""
+    import core.services.live_service as ls
+    import core.services.minute_download as md
+
+    holder = []
+
+    def _build(**kwargs):
+        svc = _FakeMinuteService()
+        holder.append(svc)
+        return svc
+
+    monkeypatch.setattr(ls, "ENGINES", {session_id: engine})
+    monkeypatch.setattr(ls, "MINUTE_DOWNLOADERS", {})
+    monkeypatch.setattr(ls, "minute_download_section", lambda: {})
+    monkeypatch.setattr(md, "is_enabled", lambda section: True)
+    monkeypatch.setattr(md, "build_service", _build)
+    return holder
+
+
+def _wait_until(loop, predicate, timeout=5.0):
+    async def _inner():
+        deadline = loop.time() + timeout
+        while not predicate() and loop.time() < deadline:
+            await asyncio.sleep(0.01)
+    return _inner()
+
+
+def test_minute_download_starts_when_registered_before_start_runs(monkeypatch):
+    """竞态回归（2026-12-25）：api 层先 create_task(engine.start()) 未 await，再同步
+    登记「预热完成起分钟下载」回调——start() 内的启动时序重置不得把该回调丢掉，
+    预热完成后下载器必须启动一次。"""
+    import core.services.live_service as ls
+
+    factory, _ = _db_factory()
+    port, _ = _portfolio_single()
+    disp, _ = _make_dispatcher(_Recorder())
+    engine = _make_engine(disp, factory, port)
+    engine._sync_startup = lambda: None
+    holder = _patch_minute_download(monkeypatch, engine)
+
+    async def drive():
+        loop = asyncio.get_running_loop()
+        task = asyncio.create_task(engine.start())  # api 层：建任务未 await
+        ls.maybe_start_minute_download(1, engine)   # api 层：同步登记延后启动
+        await task
+        await _wait_until(loop, lambda: bool(holder))
+        await engine.stop()
+
+    asyncio.run(drive())
+    assert len(holder) == 1, "预热完成后分钟下载器未启动（回调被 start 重置丢弃）"
+    assert holder[0].start_count == 1
+    assert "minute_downloader_started" in engine._startup_timeline
+
+
+def test_warmup_callback_registered_after_start_reset_still_fires(monkeypatch):
+    """回归：start() 重置（预热仍在跑）之后再登记延后启动同样生效。"""
+    import core.services.live_service as ls
+
+    factory, _ = _db_factory()
+    port, _ = _portfolio_single()
+    disp, _ = _make_dispatcher(_Recorder())
+    engine = _make_engine(disp, factory, port)
+    gate = threading.Event()
+    entered = threading.Event()
+
+    def slow_startup():
+        entered.set()
+        gate.wait(10.0)
+
+    engine._sync_startup = slow_startup
+    holder = _patch_minute_download(monkeypatch, engine)
+
+    async def drive():
+        loop = asyncio.get_running_loop()
+        await asyncio.create_task(engine.start())
+        assert entered.wait(5.0), "预热未在后台线程启动"
+        assert engine._warmup_completed is False
+        ls.maybe_start_minute_download(1, engine)  # 重置之后登记
+        assert engine._minute_download_deferred is True
+        assert holder == [], "预热未完成不应启动下载器"
+        gate.set()
+        await _wait_until(loop, lambda: bool(holder))
+        await engine.stop()
+
+    asyncio.run(drive())
+    assert len(holder) == 1
+    assert holder[0].start_count == 1
+
+
+def test_minute_download_start_idempotent_across_duplicate_registrations(monkeypatch):
+    """幂等：重复登记/重复触发只启动一个下载器（不起第二个线程）。"""
+    import core.services.live_service as ls
+
+    factory, _ = _db_factory()
+    port, _ = _portfolio_single()
+    disp, _ = _make_dispatcher(_Recorder())
+    engine = _make_engine(disp, factory, port)
+    engine._sync_startup = lambda: None
+    holder = _patch_minute_download(monkeypatch, engine)
+
+    async def drive():
+        loop = asyncio.get_running_loop()
+        task = asyncio.create_task(engine.start())
+        ls.maybe_start_minute_download(1, engine)
+        ls.maybe_start_minute_download(1, engine)  # 重复登记
+        await task
+        await _wait_until(loop, lambda: bool(holder))
+        assert holder, "预热完成后分钟下载器未启动"
+        # 预热完成后再触发一次（已有下载器 → 跳过，不建第二个线程）
+        ls.maybe_start_minute_download(1, engine)
+        await asyncio.sleep(0.05)
+        await engine.stop()
+
+    asyncio.run(drive())
+    assert len(holder) == 1
+    assert holder[0].start_count == 1
+
+
 class _FakeExtSource:
     def __init__(self, signals):
         self._signals = list(signals)

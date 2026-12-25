@@ -2143,16 +2143,25 @@ class LiveEngine:
             return
         self._running = True
         # 启动时序重置（重启支持）：四个时间戳各自一行日志，供事后对齐。
+        # 竞态修复（2026-12-25）：api 层是 ``asyncio.create_task(engine.start())``
+        # 后**同步**调 maybe_start_minute_download 的——本方法尚未执行时「预热完成
+        # 起分钟下载」的回调已登记进 _warmup_callbacks。原样清空会把它连同
+        # _minute_download_deferred 一起丢掉：预热完成时列表为空 → 下载器永不启动
+        # （minute_downloader_started 埋点永不落）。故这里保留「start 之前已登记」
+        # 的回调/延后标记（属于本次启动），只重置其余启动时序字段 → 回调登记与
+        # 重置之间不再有可被覆盖的窗口。
         with self._warmup_lock:
+            pending_callbacks = list(self._warmup_callbacks)
+            pending_minute_deferred = bool(self._minute_download_deferred)
             self._warmup_completed = False
             self._warmup_failed = False
-            self._warmup_callbacks = []
+            self._warmup_callbacks = pending_callbacks
             self._warmup_signal_queue = []
             self._startup_timeline = {}
             self._warmup_started_at = None
             self._warmup_done_at = None
             self._minute_download_started_at = None
-            self._minute_download_deferred = False
+            self._minute_download_deferred = pending_minute_deferred
         self._note_startup_stage("start_requested")
         self._started_at = now_shanghai()
         self._last_tick_at = self._started_at
