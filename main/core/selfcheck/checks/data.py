@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import sqlite3
 import struct
 from pathlib import Path
 from typing import Dict, Iterable, List, Optional, Sequence, Tuple
@@ -145,6 +146,35 @@ def check_minute_schema(paths) -> List[Finding]:
     return []
 
 
+#: ``minute_bars.quality`` 列探测缓存（key: 路径 + mtime + 大小）
+_QUALITY_COLUMN_CACHE: Dict[Tuple[str, int, int], bool] = {}
+
+
+def _minute_has_quality(conn, path) -> bool:
+    """``minute_bars`` 是否已有 ``quality`` 列（老库未迁移 → False）。
+
+    探测等价于 ``minute_download.store.MinuteStore._has_column``：这里刻意只走
+    sqlite，不为一次列探测 import 下载器整包（会连带载入引擎与通道闸）。
+    结果按「路径 + mtime + 大小」缓存，同一份库一轮自检只打一次 pragma；库被
+    迁移/替换后元信息变化会自动重新探测。
+    """
+    try:
+        stat = Path(path).stat()
+    except OSError:
+        stat = None
+    key = (str(path), stat.st_mtime_ns, stat.st_size) if stat else None
+    if key is not None and key in _QUALITY_COLUMN_CACHE:
+        return _QUALITY_COLUMN_CACHE[key]
+    try:
+        has = any(str(row[1]) == "quality"
+                  for row in conn.execute("pragma table_info(minute_bars)"))
+    except sqlite3.Error:
+        has = False
+    if key is not None:
+        _QUALITY_COLUMN_CACHE[key] = has
+    return has
+
+
 def check_minute_gap_ledger(paths) -> List[Finding]:
     conn = open_readonly(paths.minute_store_path)
     try:
@@ -178,11 +208,18 @@ def check_minute_gap_ledger(paths) -> List[Finding]:
             "coalesce(sum(expected_total),0), coalesce(sum(actual_total),0) "
             "from minute_label_gaps where trade_date=? group by source "
             "order by source", (latest_ledger,))
+        # 已迁移库（schema 4 起有 quality）：quality=0 是快照合成行，不是真 bar，
+        # 既不计入覆盖统计，也不该报「库内有数据但台账无记录」；老库无该列时沿用
+        # 旧口径，绝不因缺列抛 no such column。
+        quality_clause = (
+            " and quality >= 1"
+            if _minute_has_quality(conn, paths.minute_store_path) else "")
         actual = {
             row[0]: int(row[1]) for row in query(
                 conn,
                 "select source, count(distinct code) from minute_bars "
-                "where period='1m' and substr(bar_time,1,10)=? group by source",
+                "where period='1m' and substr(bar_time,1,10)=?" +
+                quality_clause + " group by source",
                 (latest_ledger,))
         }
         affected_total = 0

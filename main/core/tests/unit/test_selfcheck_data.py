@@ -32,6 +32,24 @@ CREATE TABLE IF NOT EXISTS minute_label_gaps (
     PRIMARY KEY (source, trade_date, code, period)) WITHOUT ROWID;
 """
 
+MINUTE_SCHEMA_WITH_QUALITY = """
+CREATE TABLE IF NOT EXISTS minute_bars (
+    code TEXT NOT NULL, period TEXT NOT NULL, bar_time TEXT NOT NULL,
+    open REAL, high REAL, low REAL, close REAL, volume INTEGER, amount REAL,
+    source TEXT NOT NULL, quality INTEGER NOT NULL DEFAULT 2,
+    updated_at TEXT NOT NULL,
+    PRIMARY KEY (code, period, bar_time)) WITHOUT ROWID;
+CREATE TABLE IF NOT EXISTS minute_meta (k TEXT PRIMARY KEY, v TEXT);
+CREATE TABLE IF NOT EXISTS minute_label_gaps (
+    source TEXT NOT NULL, trade_date TEXT NOT NULL, code TEXT NOT NULL,
+    period TEXT NOT NULL, missing_labels TEXT NOT NULL,
+    expected_total INTEGER NOT NULL, actual_total INTEGER NOT NULL,
+    morning_count INTEGER NOT NULL, afternoon_count INTEGER NOT NULL,
+    known_lunch_mapping INTEGER NOT NULL, affects_judgment INTEGER NOT NULL,
+    detail TEXT, updated_at TEXT NOT NULL,
+    PRIMARY KEY (source, trade_date, code, period)) WITHOUT ROWID;
+"""
+
 DEV_SCHEMA = """
 CREATE TABLE live_account_snapshots (
     id INTEGER PRIMARY KEY, live_session_id INTEGER, engine TEXT,
@@ -112,6 +130,40 @@ def _make_minute_store(path, version="3", codes=("000001", "600000"),
     conn.close()
 
 
+def _make_migrated_minute_store(path, day="2026-11-30",
+                                real_codes=("000001", "600000"),
+                                snapshot_codes=("300750",)):
+    """已迁移到 schema 4 的分钟库：有 ``quality`` 列，快照合成行 quality=0。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path)
+    conn.executescript(MINUTE_SCHEMA_WITH_QUALITY)
+    conn.execute("insert into minute_meta(k, v) values('schema_version', '4')")
+    for code in real_codes:
+        for minute in ("09:31", "09:32"):
+            conn.execute(
+                "insert into minute_bars values(?,?,?,?,?,?,?,?,?,?,?,?)",
+                (code, "1m", f"{day} {minute}", 10.0, 10.1, 9.9, 10.0,
+                 100, 1000.0, "tdx7709", 2, "2026-11-30T15:05:00"))
+    for code in snapshot_codes:
+        conn.execute(
+            "insert into minute_bars values(?,?,?,?,?,?,?,?,?,?,?,?)",
+            (code, "1m", f"{day} 09:31", 10.0, 10.1, 9.9, 10.0,
+             100, None, "snapshot_synth", 0, "2026-11-30T09:32:00"))
+    conn.commit()
+    conn.close()
+
+
+def _insert_ledger_row(path, source="tdx7709", code="000001",
+                       day="2026-11-30"):
+    conn = sqlite3.connect(path)
+    conn.execute(
+        "insert into minute_label_gaps values(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        (source, day, code, "1m", f'["{day} 11:30"]',
+         240, 239, 119, 120, 1, 0, None, "2026-11-30T15:05:00"))
+    conn.commit()
+    conn.close()
+
+
 def _make_devdb(path):
     path.parent.mkdir(parents=True, exist_ok=True)
     conn = sqlite3.connect(path)
@@ -183,6 +235,69 @@ def test_minute_store_stale_is_hint(tmp_path):
     _make_minute_store(store, day="2020-01-02")
     findings = db.check_minute_freshness(_paths(tmp_path))
     assert [f.code for f in findings] == ["minute_store_stale"]
+
+
+# ---------------------------------------------------------------------------
+# quality 列探测：快照合成行（quality=0）不算真 bar（2026-12-25）
+# ---------------------------------------------------------------------------
+
+def test_gap_ledger_ignores_snapshot_rows_on_migrated_store(tmp_path):
+    """已迁移库：quality=0 的快照行不进覆盖统计，也不报「未登记缺口源」。"""
+    store = tmp_path / "data" / "minute_store.sqlite3"
+    _make_migrated_minute_store(store)  # 真 bar 000001/600000 + 快照行 300750
+    _insert_ledger_row(store)           # 台账只登记 000001 一只
+
+    findings = db.check_minute_gap_ledger(_paths(tmp_path))
+    codes = [f.code for f in findings]
+
+    assert "minute_ledger_missing_source" not in codes
+    # 真 bar 计数与改动前逐字一致：库内 2 只 vs 台账 1 只 → 缺 1 只
+    incomplete = [f for f in findings if f.code == "minute_ledger_incomplete"]
+    assert len(incomplete) == 1
+    assert incomplete[0].count == 1
+    assert all("snapshot_synth" not in f.subject for f in findings)
+
+
+def test_gap_ledger_without_quality_column_keeps_old_semantics(tmp_path):
+    """未迁移库（无 quality 列）：不抛异常，快照源照旧算「未登记缺口源」。"""
+    store = tmp_path / "data" / "minute_store.sqlite3"
+    _make_minute_store(store)
+    conn = sqlite3.connect(store)
+    conn.execute(
+        "insert into minute_bars values(?,?,?,?,?,?,?,?,?,?,?)",
+        ("300750", "1m", "2026-11-30 09:31", 10.0, 10.1, 9.9, 10.0,
+         100, None, "snapshot_synth", "2026-11-30T09:32:00"))
+    conn.commit()
+    conn.close()
+    _insert_ledger_row(store)
+
+    findings = db.check_minute_gap_ledger(_paths(tmp_path))
+    codes = [f.code for f in findings]
+
+    assert "minute_ledger_missing_source" in codes
+    missing = [f for f in findings
+               if f.code == "minute_ledger_missing_source"][0]
+    assert missing.subject.endswith(":snapshot_synth")
+
+
+def test_quality_column_probe_caches_pragma(tmp_path):
+    """同一份库连续探测只打一次 pragma（探测结果缓存）。"""
+    store = tmp_path / "data" / "minute_store.sqlite3"
+    _make_migrated_minute_store(store)
+    db._QUALITY_COLUMN_CACHE.clear()
+    conn = open_readonly(store)
+    statements = []
+    conn.set_trace_callback(statements.append)
+    try:
+        assert db._minute_has_quality(conn, store) is True
+        assert db._minute_has_quality(conn, store) is True
+    finally:
+        conn.set_trace_callback(None)
+        conn.close()
+
+    pragmas = [sql for sql in statements if "pragma" in sql.lower()]
+    assert len(pragmas) == 1
+    assert list(db._QUALITY_COLUMN_CACHE.values()) == [True]
 
 
 def test_snapshot_time_semantics_flags_skew(tmp_path):
