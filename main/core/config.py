@@ -1283,19 +1283,89 @@ def _warn_misplaced_price_cage(cfg: dict, path: Path) -> None:
         logger.warning("%s", _price_cage_misplacement_message(fresh))
 
 
+#: 原子替换的重试间隔（秒）。Windows 上 ``os.replace`` 只在「目标/源文件没有任何
+#: 别的句柄占用」时才成功；别的进程正在读 config.yaml、杀毒与索引服务扫描刚写好
+#: 的 tmp，都会让它抛 ``PermissionError: [WinError 5] 拒绝访问``。这不是权限配置
+#: 错误（ACL 正常、tmp 已完整落盘），等一个扫描周期就能替换成功，故短暂重试：
+#: 首次失败后再试 2 次，间隔 ~200ms。
+_SAVE_REPLACE_RETRY_DELAYS = (0.2, 0.2)
+#: 值得重试的 Windows 错误码：5=ERROR_ACCESS_DENIED、32=ERROR_SHARING_VIOLATION。
+_SAVE_RETRY_WINERRORS = (5, 32)
+
+
+class ConfigSaveError(RuntimeError):
+    """配置写盘失败（重试后仍失败）：调用方据此回 4xx + 可读原因，绝不允许 500。"""
+
+
+def _save_error_retryable(exc: OSError) -> bool:
+    """是否为 Windows 文件占用类错误（可重试）；磁盘满/路径不存在等不重试。"""
+    if isinstance(exc, PermissionError):
+        return True
+    return getattr(exc, "winerror", None) in _SAVE_RETRY_WINERRORS
+
+
+def _save_error_message(path: Path, exc: OSError) -> str:
+    return (
+        "配置保存失败：写回 %s 失败（%s）。原配置未被修改。"
+        "配置文件被占用，请关闭编辑器/杀毒/同步盘等占用该文件的程序后重试。"
+        % (path.name, exc)
+    )
+
+
 def save_config(cfg: dict, config_path: Optional[str] = None) -> None:
     """原子写配置（临时文件 + os.replace）并串行化并发写。
 
     直接 open("w") 会先截断原文件：进程在写入中崩溃/被强杀，config.yaml
     变成空文件，下次加载静默回退全默认（tdx_path/iquant_path 等丢失）。
     保存路由跑在线程池，并发请求互相截断还会写出错乱内容 → 进程内写锁。
+
+    2026-12-25 现场（PUT /api/system/configs 连打 8 次 500）：堆栈是 ``os.replace``
+    抛 ``PermissionError: [WinError 5]``——目标文件被其它句柄短暂占用时 Windows
+    拒绝替换（写入侧本身没事，tmp 已完整落盘）。这里改成短重试；仍失败则抛
+    :class:`ConfigSaveError`（带可读原因），由路由层翻成 4xx，绝不裸抛成 500，
+    且失败时清掉 tmp、原 config.yaml 一个字节都不动。
     """
     path = Path(config_path) if config_path else _default_config_path()
     text = yaml.dump(cfg, default_flow_style=False, allow_unicode=True)
     with _CONFIG_WRITE_LOCK:
         tmp = path.with_name(path.name + ".tmp")
-        with open(tmp, "w", encoding="utf-8") as f:
-            f.write(text)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
+        # 上次写盘被占用会残留同规则的 tmp（2026-12-25 现场：config.yaml.tmp 9493B
+        # 留在仓库根）。写前先清掉它，避免再拿一个可能被扫描锁定的旧文件去替换；
+        # 只删本函数命名规则下的临时文件，不碰别的 *.tmp。
+        if tmp.exists():
+            logger.warning("发现上次写盘残留的临时配置，写前清理：%s", tmp)
+            _discard_config_tmp(tmp)
+        attempts = 1 + len(_SAVE_REPLACE_RETRY_DELAYS)
+        for attempt in range(1, attempts + 1):
+            if attempt > 1:
+                _time.sleep(_SAVE_REPLACE_RETRY_DELAYS[attempt - 2])
+            try:
+                with open(tmp, "w", encoding="utf-8") as f:
+                    f.write(text)
+                    f.flush()
+                    os.fsync(f.fileno())
+                os.replace(tmp, path)
+            except OSError as exc:
+                if not _save_error_retryable(exc):
+                    logger.warning("配置写盘失败（不可重试）：%s", exc, exc_info=True)
+                    _discard_config_tmp(tmp)
+                    raise ConfigSaveError(_save_error_message(path, exc)) from exc
+                if attempt >= attempts:
+                    logger.warning("配置写盘重试 %d 次仍失败：%s", attempts, exc)
+                    _discard_config_tmp(tmp)
+                    raise ConfigSaveError(_save_error_message(path, exc)) from exc
+                logger.warning("配置写盘第 %d/%d 次被占用（%s），稍后重试",
+                               attempt, attempts, exc)
+                continue
+            if attempt > 1:
+                logger.warning("配置写盘第 %d 次尝试成功（前 %d 次目标文件被占用）",
+                               attempt, attempt - 1)
+            return
+
+
+def _discard_config_tmp(tmp: Path) -> None:
+    """删掉本次写盘的临时文件（失败时尽力清理；被占用删不掉也不影响原配置）。"""
+    try:
+        tmp.unlink()
+    except OSError:
+        logger.warning("临时配置文件清理失败（可忽略）：%s", tmp, exc_info=True)

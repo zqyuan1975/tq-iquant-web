@@ -1,8 +1,12 @@
-from fastapi import APIRouter
+import logging
+
+from fastapi import APIRouter, HTTPException
 
 from core.api.response import err, ok
 from core.services.system_service import get_config, update_config
 from core.services import auto_shutdown, backup_service, health_service, upgrade_service
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(prefix="/api/system", tags=["system"])
 
@@ -47,7 +51,20 @@ def get_config_route():
 
 @router.put("/configs")
 def update_config_route(data: dict):
-    update_config(data)
+    """保存系统配置：要么成功，要么 4xx + 可读原因，**不允许 500**。
+
+    2026-12-25 现场（系统配置 → 通达信 TQ 通道，填资金账号 11297321 后保存）：
+    连续 8 次 500，前端只显示 "Request failed with status code 500"。堆栈是
+    ``core.config.save_config`` 的 ``os.replace`` 抛 ``PermissionError``
+    （[WinError 5] 目标文件被其它句柄短暂占用）——与 account 的取值/类型无关。
+    写盘侧已加短重试；这里再把任何保存异常翻成 400 + detail，并在日志留完整堆栈
+    （traceback 不返回给前端，只给可读原因）。
+    """
+    try:
+        update_config(data)
+    except Exception as exc:  # noqa: BLE001 — 保存失败必须回 4xx，不允许兜成 500
+        logger.exception("保存系统配置失败（PUT /api/system/configs）")
+        raise HTTPException(status_code=400, detail=str(exc) or "配置保存失败") from exc
     return ok()
 
 

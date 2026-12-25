@@ -28,6 +28,22 @@ api.interceptors.response.use((response) => {
     lastApiWarnings = body.warnings
   }
   return response
+}, (error) => {
+  // 真实 HTTP 4xx/5xx：后端要么是 HTTPException(400, detail=可读原因)（如保存配置
+  // 失败），要么是统一 envelope {code,message}（500 兜底）。axios 默认只给
+  // "Request failed with status code 500"，页面就只剩状态码；这里把可读原因提到
+  // error.message（取不到就保持 axios 原文，不吞掉原始错误对象）。
+  const data = error?.response?.data
+  const readable = typeof data === 'string'
+    ? data
+    : (data && typeof data === 'object'
+        ? (typeof data.detail === 'string' ? data.detail
+          : (typeof data.message === 'string' ? data.message : ''))
+        : '')
+  if (readable && error instanceof Error && !error.message.includes(readable)) {
+    error.message = readable
+  }
+  return Promise.reject(error)
 })
 
 export interface ApiResponse<T> {
