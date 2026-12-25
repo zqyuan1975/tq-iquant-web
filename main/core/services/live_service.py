@@ -2261,6 +2261,10 @@ def _smoke_formula_outputs(db: Session, session_id: int):
         f = db.query(Formula).filter_by(id=st.formula_id).first()
         if f is None:
             return (503, "策略 %s 引用的公式不存在" % st.name)
+        # 来源=外部文件的公式不参与 TQ 计算（信号由预警文件注入），跳过输出线试算：
+        # 否则 alert 启动会按名 compute 一个通达信里不存在的公式而 503。
+        if is_external_formula(f):
+            continue
         signals = db.query(FormulaSignal).filter_by(formula_id=f.id).all()
         if not signals:
             return (503, "公式 %s 未配置信号输出线" % f.name)
@@ -2311,8 +2315,11 @@ def preflight_signal_config(db: Session, session_id: int, execution_mode: str):
         f = db.query(Formula).filter_by(id=st.formula_id).first()
         if f is None:
             return (503, "策略 %s 引用的公式不存在" % st.name)
-        if f.engine != "tq":
-            return (503, "实盘只支持通达信导入公式（%s.engine=%s）" % (
+        # 实盘公式来源白名单：tq=通达信导入公式（按名计算）；external=来源=外部文件
+        # （不参与 TQ 计算，只作外部信号绑定载体，信号由预警文件注入）。其余
+        # engine（如 builtin=内置解释器，仅回测）仍拒绝，避免实盘跑到不存在的计算链。
+        if f.engine not in ("tq", EXTERNAL_FORMULA_ENGINE):
+            return (503, "实盘只支持通达信导入公式或外部文件公式（%s.engine=%s）" % (
                 f.name, f.engine))
         msg = validate_signal_config(
             st.period, st.signal_frequency, st.signal_at,

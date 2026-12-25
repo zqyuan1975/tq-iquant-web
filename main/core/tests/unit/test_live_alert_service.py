@@ -115,6 +115,106 @@ def test_preflight_alert_returns_503_when_formula_smoke_raises(monkeypatch):
     assert "试算失败" in msg
 
 
+# ---------------- 外部文件公式（engine=external）随实盘启动 ----------------
+
+def _seed_external(db, execution_mode="alert", engine="external"):
+    """外部信号绑定：engine=external 公式 + 1m 专用子策略。
+
+    与 XB-1 口径一致：external 公式不参与 TQ 计算，只作为预警文件绑定的载体；
+    策略 period=1m、无 signal_frequency（默认跟随 period）。
+    """
+    db.add(LiveSession(id=11, name="x", mode="simulation", status="stopped",
+                       engine="tdx", execution_mode=execution_mode))
+    pool = StockPool(code="X", name="x")
+    db.add(pool)
+    db.flush()
+    db.add(StockPoolStock(pool_id=pool.id, stock_code="000001.SZ"))
+    f = Formula(id=11, name="extbuy", content="", engine=engine)
+    db.add(f)
+    db.flush()
+    db.add(FormulaSignal(formula_id=11, signal_name="BUY",
+                         signal_type="OPEN", trigger_value=1))
+    port = PortfolioStrategy(id=11, name="x", stock_pool_id=pool.id,
+                             initial_capital=Decimal("100000"))
+    db.add(port)
+    db.add(LiveSessionPortfolio(session_id=11, portfolio_strategy_id=11))
+    db.add(Strategy(id=11, portfolio_id=11, name="x1", formula_id=11,
+                    period="1m", role="independent"))
+    db.commit()
+
+
+def test_preflight_allows_external_formula_alert(monkeypatch):
+    """alert 启动：external 公式放行，且不做 TQ 试算（compute 一次都不该被调）。"""
+    db = _db()
+    _seed_external(db)
+    monkeypatch.setattr(live_service, "_preflight_tq_alert", lambda: None)
+    calls = {"n": 0}
+
+    def boom(*args, **kwargs):
+        calls["n"] += 1
+        raise AssertionError("external formula must not be TQ-computed")
+
+    monkeypatch.setattr(live_service.TQFormula, "compute", boom)
+    assert live_service.preflight_signal_config(db, 11, "alert") is None
+    assert calls["n"] == 0
+
+
+def test_preflight_allows_external_formula_auto():
+    db = _db()
+    _seed_external(db, execution_mode="auto")
+    assert live_service.preflight_signal_config(db, 11, "auto") is None
+
+
+def test_preflight_rejects_builtin_with_engine_detail():
+    """非外部/非 tq 的 engine（builtin）仍被拒，文案区分来源并带 engine 值。"""
+    db = _db()
+    _seed_external(db, engine="builtin")
+    status, msg = live_service.preflight_signal_config(db, 11, "alert")
+    assert status == 503
+    assert "通达信导入公式或外部文件公式" in msg
+    assert "engine=builtin" in msg
+
+
+def test_start_session_with_external_binding_starts(monkeypatch):
+    """external 公式 + 绑定策略 → 会话可启动，绑定清单可见（绑定生效）。"""
+    factory = _factory()
+    db = factory()
+    _seed_external(db)
+
+    class FakeDispatcher:
+        channel = "alert"
+        supports_remark = False
+        supports_batch_quote = True
+
+        def __init__(self, **kwargs):
+            self.last_error = ""
+
+        def heartbeat(self):
+            return True
+
+        def query_calendar(self):
+            return []
+
+        def query_quote(self, code, period="1m", count=10):
+            return []
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(live_service, "AlertDataDispatcher", FakeDispatcher)
+    monkeypatch.setattr(live_service, "_preflight_tq_alert", lambda: None)
+    engine, session, error = live_service.start_session(
+        db, 11, {}, "simulation", db_session_factory=factory)
+    assert error is None
+    assert engine is not None
+    bindings = live_service.session_external_bindings(db, 11)
+    assert len(bindings) == 1
+    assert bindings[0]["formula_name"] == "extbuy"
+    assert bindings[0]["strategy_id"] == 11
+    db.close()
+
+
+
 def test_start_session_rejects_empty_stock_pool_alert():
     factory = _factory()
     db = factory()
