@@ -1,20 +1,23 @@
-"""J6：回测 K 线本地 parquet 缓存（默认关闭，开启后对回测透明）。
+"""J6：回测 K 线本地 parquet 增量缓存（默认关闭，开启后对回测透明）。
 
-背景：每次回测都对股票池全量 ``get_market_data`` 拉历史日线/分钟线（W-A 后含
-公式预热段），同一区间重复跑（参数试验、双跑校验、失败重跑）反复打满通达信
-取数链路。这里按 ``(code, period, 复权, 区间)`` 把**原始行情**落到 parquet，
-命中直接重建 ``TQData.get_history_raw`` 的返回结构，取数/转换代码零改动。
+2026-12-26 重构为「按 (code, period, dividend) 存全序列、区间按需切片」：
+旧版 key 含 start/end，改区间或预热窗口即全 miss，且每次按股票写 3957 个
+小 parquet、_frames_to_raw 逐字段逐列 reindex，直接开启收益有限甚至反效果。
+新版每个 (code, period, dividend) 只有一个全序列文件：
+- 取数后按 code 增量合并（新值覆盖同 dt，区间外历史行保留）；
+- 读取时按 [start, end] 切片；所有股票时间轴一致时直接构造 DataFrame，
+  无需逐列 reindex，仅在停牌/上市导致时间轴不一致时走向量化 reindex；
+- 改回测区间、改资金/仓位/风控参数、改预热根数不再导致全量 miss。
 
-失效策略（与区间是否含当日相关）：
+失效策略（与 FormulaCache / 旧版同口径）：
 - 闭区间（``end < 今天``）：行情已定型，长期有效，不设过期；
 - 含当日（``end >= 今天``）：当日数据仍在变化，按 ``today_ttl_seconds``
-  （默认 300 秒）按文件 mtime 失效，过期即重拉并覆盖。
+  （默认 300 秒）按文件 mtime 失效，过期即重拉并增量覆盖。
 
 安全边界：
 - 任何读写失败只记 warning 并视为未命中（回测回退 TQ 实时取数，绝不让缓存
   故障中断回测）；
-- 写文件走临时文件 + ``os.replace`` 原子替换，多回测线程并发写同一 key 不会
-  读到半截文件；
+- 写文件走每 key 线程锁 + 临时文件 + ``os.replace`` 原子替换；
 - 值按字符串原样保存（TQ 真机 Volume/Amount 可能是 str、价格为 Decimal），
   重建后仍由既有 ``_to_decimal`` / ``_to_int`` 规整，口径与不缓存逐字一致。
 
@@ -45,12 +48,12 @@ logger = logging.getLogger(__name__)
 
 FIELDS = ("Open", "High", "Low", "Close", "Volume", "Amount")
 
-# 临时文件后缀：同 key 并发写互不覆盖（进程内线程 + 进程名隔离由 pid 提供）。
+# 临时文件后缀：同 key 并发写互不覆盖（进程内线程 + pid 隔离由调用方提供）。
 _TMP_SUFFIX = ".tmp"
 
 
 class KlineCache:
-    """原始行情 parquet 缓存：``(code, period, dividend, start, end)`` → 单文件。"""
+    """全序列 parquet 缓存：``(code, period, dividend_type)`` → 单文件。"""
 
     def __init__(
         self,
@@ -63,6 +66,7 @@ class KlineCache:
         self.today_ttl_seconds = max(0.0, float(today_ttl_seconds))
         self._clock = clock or datetime.now
         self._lock = threading.Lock()
+        self._key_locks: Dict[str, threading.Lock] = {}
 
     @classmethod
     def from_config(cls, cfg: Optional[dict] = None) -> Optional["KlineCache"]:
@@ -96,17 +100,26 @@ class KlineCache:
         end: str,
         dividend_type: str,
     ) -> Optional[dict]:
-        """读一个周期的全部股票；任一股票缺失/过期/损坏 → None（该周期整体重拉）。
+        """读一个周期的指定区间；任一股票缺失/过期/切片为空 → None（整体重拉）。
 
         返回结构与 ``TQData.get_history_raw`` 的单个周期一致：
         ``{field: pandas.DataFrame(index=时间戳, columns=股票代码)}``。
         """
+        start_dt, end_dt = _parse_day(start), _parse_day(end)
+        if start_dt is None or end_dt is None or end_dt < start_dt:
+            return None
         frames: Dict[str, pl.DataFrame] = {}
         for code in stocks:
-            frame = self._read(code, period, start, end, dividend_type)
-            if frame is None or frame.height == 0:
+            frame = self._read(code, period, dividend_type)
+            if frame is None:
                 return None
-            frames[code] = frame
+            if not self._fresh(code, period, dividend_type, end):
+                return None
+            sliced = frame.filter(
+                (pl.col("dt") >= start_dt) & (pl.col("dt") <= end_dt))
+            if sliced.height == 0:
+                return None
+            frames[code] = sliced
         if not frames:
             return None
         return _frames_to_raw(frames)
@@ -120,7 +133,7 @@ class KlineCache:
         end: str,
         dividend_type: str,
     ) -> None:
-        """把一个周期的原始行情按股票拆写 parquet（失败只告警）。"""
+        """把本次取数按 (code, period, dividend) 增量合并落盘（失败只告警）。"""
         close_df = (raw or {}).get("Close")
         if close_df is None or len(getattr(close_df, "index", [])) == 0:
             return
@@ -139,24 +152,29 @@ class KlineCache:
                 columns[field] = [_cell(v) for v in frame.loc[timestamps, code].tolist()]
             if not usable:
                 continue
-            self._write(code, period, start, end, dividend_type,
-                        pl.DataFrame(columns, schema_overrides={"dt": pl.Datetime("us")}))
+            new_frame = pl.DataFrame(
+                columns, schema_overrides={"dt": pl.Datetime("us")})
+            self._merge_write(code, period, dividend_type, new_frame)
 
     # ---------------- 内部：路径/有效期 ----------------
-    def _key(self, code: str, period: str, start: str, end: str,
-             dividend_type: str) -> str:
-        raw = "|".join([str(code), str(period), str(dividend_type),
-                        str(start), str(end)])
+    def _key(self, code: str, period: str, dividend_type: str) -> str:
+        raw = "|".join([str(code), str(period), str(dividend_type)])
         return hashlib.sha1(raw.encode("utf-8")).hexdigest()
 
-    def _path(self, code: str, period: str, start: str, end: str,
-              dividend_type: str) -> Path:
-        return self.base_dir / (self._key(code, period, start, end,
-                                          dividend_type) + ".parquet")
+    def _path(self, code: str, period: str, dividend_type: str) -> Path:
+        return self.base_dir / (self._key(code, period, dividend_type) + ".parquet")
 
-    def _fresh(self, path: Path, end: str) -> bool:
+    def _key_lock(self, path: Path) -> threading.Lock:
+        with self._lock:
+            lock = self._key_locks.get(str(path))
+            if lock is None:
+                lock = threading.Lock()
+                self._key_locks[str(path)] = lock
+            return lock
+
+    def _fresh(self, code: str, period: str, dividend_type: str, end: str) -> bool:
         try:
-            mtime = path.stat().st_mtime
+            mtime = self._path(code, period, dividend_type).stat().st_mtime
         except OSError:
             return False
         if not self._includes_today(end):
@@ -172,10 +190,9 @@ class KlineCache:
         return end_date >= self._clock().date()
 
     # ---------------- 内部：读写 ----------------
-    def _read(self, code: str, period: str, start: str, end: str,
-              dividend_type: str) -> Optional[pl.DataFrame]:
-        path = self._path(code, period, start, end, dividend_type)
-        if not path.is_file() or not self._fresh(path, end):
+    def _read(self, code: str, period: str, dividend_type: str) -> Optional[pl.DataFrame]:
+        path = self._path(code, period, dividend_type)
+        if not path.is_file():
             return None
         try:
             frame = pl.read_parquet(path)
@@ -186,22 +203,40 @@ class KlineCache:
             return None
         return frame
 
-    def _write(self, code: str, period: str, start: str, end: str,
-               dividend_type: str, frame: pl.DataFrame) -> None:
-        path = self._path(code, period, start, end, dividend_type)
-        tmp = path.with_name(
-            "%s.%d%s" % (path.name, os.getpid(), _TMP_SUFFIX))
-        try:
-            with self._lock:
+    def _merge_write(self, code: str, period: str, dividend_type: str,
+                     new_frame: pl.DataFrame) -> None:
+        """读旧全序列 → 按 dt 合并（新值覆盖旧值）→ 原子替换。"""
+        path = self._path(code, period, dividend_type)
+        key_lock = self._key_lock(path)
+        with key_lock:
+            old = self._read(code, period, dividend_type)
+            if old is None or old.height == 0:
+                frame = new_frame.unique(subset=["dt"], keep="last").sort("dt")
+            else:
+                # 纵向拼接后按 dt 去重保留最后一次（= 本次新取数），再排序。
+                # 旧文件中本次未覆盖的历史 dt 完整保留 → 增量补全。
+                frame = pl.concat([old, new_frame], how="vertical_relaxed")
+                frame = frame.unique(subset=["dt"], keep="last", maintain_order=False)
+                frame = frame.sort("dt")
+            tmp = path.with_name(
+                "%s.%d.%d%s" % (path.stem, os.getpid(), threading.get_ident(), _TMP_SUFFIX))
+            try:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 frame.write_parquet(tmp)
                 os.replace(tmp, path)
-        except Exception:  # noqa: BLE001 — 缓存写失败不影响回测
-            logger.warning("kline cache: 写入失败 %s", path, exc_info=True)
-            try:
-                tmp.unlink(missing_ok=True)
-            except OSError:
-                pass
+            except Exception:  # noqa: BLE001 — 缓存写失败不影响回测
+                logger.warning("kline cache: 写入失败 %s", path, exc_info=True)
+                try:
+                    tmp.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+
+def _parse_day(s: str) -> Optional[datetime]:
+    try:
+        return datetime.strptime(str(s), "%Y%m%d")
+    except (TypeError, ValueError):
+        return None
 
 
 def _to_datetime(ts) -> datetime:
@@ -228,8 +263,22 @@ def _cell(value) -> Optional[str]:
 
 
 def _frames_to_raw(frames: Dict[str, pl.DataFrame]) -> dict:
-    """{code: parquet frame} → TQ 原始结构 {field: DataFrame(index, columns)}。"""
-    all_dt = sorted({d for frame in frames.values() for d in frame["dt"].to_list()})
+    """{code: 区间切片 frame} → TQ 原始结构 {field: DataFrame(index, columns)}。
+
+    所有股票时间轴一致时（同批取数的常态）直接按列构造，不做逐列 reindex；
+    仅当停牌/上市导致时间轴不同才走向量化 reindex 补齐缺失日。
+    """
+    dts_by_code = {code: frame["dt"].to_list() for code, frame in frames.items()}
+    uniform = len({tuple(v) for v in dts_by_code.values()}) == 1
+    if uniform:
+        index = pd.to_datetime(next(iter(dts_by_code.values())))
+        return {
+            field: pd.DataFrame(
+                {code: frame[field].to_list() for code, frame in frames.items()},
+                index=index)
+            for field in FIELDS
+        }
+    all_dt = sorted(set().union(*(set(v) for v in dts_by_code.values())))
     index = pd.to_datetime(all_dt)
     raw: dict = {}
     for field in FIELDS:

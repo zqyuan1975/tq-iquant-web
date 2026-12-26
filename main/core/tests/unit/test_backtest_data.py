@@ -1974,3 +1974,17 @@ def test_summarize_data_quality_sums_dropped_counts():
     assert dq["summary"]["dropped_no_trade_bars"] == 2
     assert dq["summary"]["kept_bars"] == 2
     assert dq["summary"]["coverage_ratio"] == 1.0
+
+
+def test_warmup_buffer_ratio_default_and_config(monkeypatch):
+    """预热缓冲默认 1.5（不缩窗口），可配置 1.1 且非法值回落 1.5。"""
+    assert svc._warmup_span_days("1d", 300) == 640
+    assert svc._warmup_span_days("1d", 300, 1.1) == 472
+    monkeypatch.setattr(svc, "load_config", lambda: {})
+    assert svc._warmup_buffer_ratio() == 1.5
+    monkeypatch.setattr(svc, "load_config",
+                        lambda: {"backtest": {"warmup_buffer_ratio": 1.1}})
+    assert svc._warmup_buffer_ratio() == 1.1
+    monkeypatch.setattr(svc, "load_config",
+                        lambda: {"backtest": {"warmup_buffer_ratio": "bad"}})
+    assert svc._warmup_buffer_ratio() == 1.5

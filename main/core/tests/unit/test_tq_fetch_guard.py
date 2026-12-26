@@ -448,3 +448,14 @@ def test_incremental_backtest_daily_at_default_moved_to_1830():
 
         raw = yaml.safe_load(repo_cfg.read_text(encoding="utf-8")) or {}
         assert (raw.get("incremental_backtest") or {}).get("daily_at") == "18:30"
+
+
+def test_long_tail_unit_warns_about_external_channel_contention(caplog):
+    """多数片秒级、个别片突发长耗时 → 告警指向同机外部进程争用。"""
+    from core.tq import data as data_mod
+
+    caplog.set_level(logging.INFO, logger="core.tq.data")
+    td = data_mod.TQData()
+    td._log_fetch_summary(g.P2, ["1d"], 200, [1.0, 1.1, 1.2, 1.3, 42.0])
+    warns = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    assert any("单段长尾" in m and "P2 为进程内闸" in m for m in warns)

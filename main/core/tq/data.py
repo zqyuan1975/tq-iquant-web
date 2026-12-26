@@ -138,13 +138,31 @@ def _frame_codes(fields: Optional[dict]) -> set:
     只数「列存在」不够：按时间轴误合并（concat 行对齐）时列会保留，但先到分片的
     整列在去重后全是 NaN，上层转换才把整只股票丢掉——2026-12-25 回测#2 落盘
     9/1929 就是这个形态，日志与列数都看不出截断。
+
+    2026-12-26 瘦身：用 ``df.count()``（C 级非空计数）按列累加替代 ``notna()``
+    布尔矩阵，且只在**合并后调用一次**，每个取数单元不再全表扫描。
     """
-    codes = set()
+    total = None
     for df in (fields or {}).values():
         if not isinstance(df, pd.DataFrame) or df.empty:
             continue
-        has = df.notna().any()
-        codes.update(str(c) for c in has.index[has.to_numpy()])
+        count = df.count()
+        total = count if total is None else total.add(count, fill_value=0)
+    if total is None:
+        return set()
+    return {str(c) for c, v in total.items() if v > 0}
+
+
+def _column_codes(fields: Optional[dict]) -> set:
+    """{field: DataFrame} 里出现的股票列（只看列名，零单元格扫描）。
+
+    用于每个取数单元的记录与「合并丢列」审计；非空值统计统一延后到合并后
+    由 :func:`_frame_codes` 做一次，避免每单元全表 ``notna()``。
+    """
+    codes: set = set()
+    for df in (fields or {}).values():
+        if isinstance(df, pd.DataFrame) and not df.empty:
+            codes.update(str(c) for c in df.columns)
     return codes
 
 
@@ -674,7 +692,7 @@ class TQData:
                             if timeout > 0 else load()
                     elapsed = time.monotonic() - began
                     unit_seconds.append(elapsed)
-                    unit_codes = _frame_codes((one or {}).get(period))
+                    unit_codes = _column_codes((one or {}).get(period))
                     seen_codes |= unit_codes
                     self._log_unit(level, period, seg_start, seg_end, len(part),
                                    elapsed, timeout, len(unit_codes))
@@ -689,12 +707,13 @@ class TQData:
             for p, fields in period_fields.items():
                 merge_stock_axis(merged.setdefault(p, {}), fields)
         self.skipped_stocks = skipped
+        # 合并后一次统计非空列；每单元只记列存在性（零单元格扫描）。
         actual_codes: set = set()
         for _fields in merged.values():
             actual_codes |= _frame_codes(_fields)
         self._audit_fetch_completeness(
             level, periods, stocks, actual_codes, seen_codes,
-            multi_unit=len(unit_seconds) > 1)
+            multi_unit=len(unit_seconds) > 1, skipped=skipped)
         self._log_fetch_summary(level, periods, len(stocks), unit_seconds,
                                 len(actual_codes))
         return merged
@@ -702,24 +721,25 @@ class TQData:
     @staticmethod
     def _audit_fetch_completeness(
         level, periods: List[str], stocks: List[str], actual: set, seen: set,
-        multi_unit: bool,
+        multi_unit: bool, skipped: Optional[List[str]] = None,
     ) -> None:
         """分片取数收尾校验：落盘股票列必须与请求一致，不一致必须可见。
 
         两级判据（口径差异见 :class:`TdxFetchIncompleteError`）：
 
-        1. ``seen - actual`` 非空 = 某代码在分片响应里**有数据**、合并后却没有
-           （整列被 NaN 化或整列丢失）→ 合并把数据丢了。**打 ERROR 并抛错**，
-           不允许静默产出半截数据。
+        1. ``seen - actual - skipped`` 非空 = 某代码在分片响应里出现过、合并后
+           却无有效数据，且不在 TQ 逐股跳过名单里（按时间轴误合并把先到分片
+           整列 NaN 化或丢掉）→ 合并把数据丢了。**打 ERROR 并抛错**，不允许
+           静默产出半截数据。已由 TQ 报跳过的新股/停牌股不误报。
         2. ``请求 - actual`` 非空（且本轮确实分了多个取数单元）= 该批代码在任何
-           分片里都没返回（新股/停牌/退市）。打 ERROR 带请求数/落盘数/缺失样例，
-           但**不抛**：这是既有「逐股跳过」契约（``skipped_stocks`` + 回测告警），
-           大面积缺失由回测入口的 90% 完整性闸拦下。
+           分片里都没返回有效数据（新股/停牌/退市）。打 ERROR 带请求数/落盘数/
+           缺失样例，但**不抛**：这是既有「逐股跳过」契约（``skipped_stocks``
+           + 回测告警），大面积缺失由回测入口的 90% 完整性闸拦下。
         """
         requested = {str(c) for c in (stocks or [])}
         if not requested:
             return
-        lost = seen - actual
+        lost = seen - actual - {str(c) for c in (skipped or [])}
         if lost:
             sample = "、".join(sorted(lost)[:10])
             logger.error(
@@ -792,13 +812,23 @@ class TQData:
         if not unit_seconds or level not in (P2, P3):
             return
         ordered = sorted(unit_seconds)
+        p50, slowest = ordered[len(ordered) // 2], ordered[-1]
         logger.info(
             "[tq-fetch] %s 取数完成：periods=%s 股票=%d 请求=%d 片/段=%d "
             "单段 p50=%.1fs max=%.1fs 合计=%.1fs",
             PRIORITY_NAMES.get(level, level), ",".join(periods),
             stock_count if got_count is None else got_count, stock_count,
-            len(ordered), ordered[len(ordered) // 2], ordered[-1],
-            sum(ordered))
+            len(ordered), p50, slowest, sum(ordered))
+        # 外部争锁诊断：大多数片秒级、个别片突发长耗时，是同机另一进程直连
+        # 通达信 DLL 的典型形态。P2 是进程内闸，管不到外部本地脚本，必须靠
+        # 流程约束（回测期间不并行跑大批 P2 脚本）避免。
+        if len(ordered) >= 4 and slowest > max(8.0, 4.0 * max(p50, 0.1)):
+            logger.warning(
+                "[tq-fetch] 单段长尾（max=%.1fs vs p50=%.1fs）：疑似同机其它进程"
+                "并行访问通达信通道（本地脚本/第二个后端）。P2 为进程内闸，"
+                "无法约束外部进程；回测期间请勿并行跑大批 P2 取数。"
+                "可查 GET /api/system/tdx-gate 的 channel_hold 与 p0_timeouts_last_hour",
+                slowest, p50)
 
     def subscribe_bars(
         self, stocks: List[str], periods: List[str],

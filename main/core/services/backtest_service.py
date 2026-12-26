@@ -796,12 +796,31 @@ _PERIOD_BARS_PER_TRADING_DAY = {
 }
 
 
-def _warmup_span_days(period: str, count: int) -> int:
+#: 预热窗口缓冲系数默认 1.5（1d 300 根 → 640 自然日 ≈ 426 交易日）。
+#: 1.1 仅 472 天 ≈ 314 交易日，余量不足 5%，遇长假/停牌易扩大预热不足面；
+#: 因此保持 1.5 默认，可通过 config.yaml 的 backtest.warmup_buffer_ratio 试验，
+#: 任何下调都会由 _warn_warmup_shortfall 按股票计数告警留痕。
+_DEFAULT_WARMUP_BUFFER_RATIO = 1.5
+
+
+def _warmup_buffer_ratio() -> float:
+    """读 backtest.warmup_buffer_ratio；缺失/非法回落 1.5，夹取 [1.0, 3.0]。"""
+    try:
+        raw = ((load_config() or {}).get("backtest") or {}).get(
+            "warmup_buffer_ratio", _DEFAULT_WARMUP_BUFFER_RATIO)
+        value = float(raw)
+    except (TypeError, ValueError):
+        return _DEFAULT_WARMUP_BUFFER_RATIO
+    return min(3.0, max(1.0, value))
+
+
+def _warmup_span_days(period: str, count: int,
+                      buffer_ratio: float = _DEFAULT_WARMUP_BUFFER_RATIO) -> int:
     """估算覆盖 count 根该周期 bar 所需自然日（交易日→自然日 ×7/5，加缓冲）。"""
     per_day = _PERIOD_BARS_PER_TRADING_DAY.get(period, 1)
     trading_days = count / per_day if per_day else count
     calendar_days = trading_days * 7 / 5
-    return int(calendar_days * 1.5) + 10
+    return int(calendar_days * buffer_ratio) + 10
 
 
 def _merge_raw_by_period(main_raw: dict, warm_raw: dict) -> dict:
@@ -903,9 +922,15 @@ def build_klines(ps, start: date, end: date, db: Session = None,
     # 单次 317–342s（8.4M 根 bar），P2 每片都超时 → 通道隔离、回测必失败。
     # 每个周期只前推自己需要的天数（1m 约 11 天、1d 约 640 天）。
     fetch_start_by_period: Dict[str, date] = {}
+    warmup_ratio = _warmup_buffer_ratio()
+    if warmup_ratio < _DEFAULT_WARMUP_BUFFER_RATIO:
+        logger.warning(
+            "[warmup] 预热缓冲系数下调为 %.2f（默认 %.2f）：取数窗口收窄，"
+            "预热不足股票数可能上升，请关注后续 [warmup] 预热不足告警",
+            warmup_ratio, _DEFAULT_WARMUP_BUFFER_RATIO)
     for period in periods:
         cnt = int(warmup_counts.get(period) or 0)
-        span = _warmup_span_days(period, cnt) if cnt > 0 else 0
+        span = _warmup_span_days(period, cnt, warmup_ratio) if cnt > 0 else 0
         fetch_start_by_period[period] = (
             start - timedelta(days=span)) if span > 0 else start
     # 同一前推起点的周期合并为一次取数（减少 TQ 往返）；不同起点的周期分开取，

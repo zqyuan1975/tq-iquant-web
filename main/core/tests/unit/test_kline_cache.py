@@ -1,4 +1,10 @@
-"""J6：回测 K 线 parquet 缓存单测。"""
+"""J6：回测 K 线全序列增量 parquet 缓存单测（2026-12-26 重构）。
+
+锁定「按 (code, period, dividend) 存全序列、区间按需切片」：
+- 不同区间 / 不同预热窗口复用同一份全序列文件，不再全 miss；
+- 增量合并保留旧历史行、同 dt 新值覆盖；
+- 含当日 TTL / 闭区间长期有效 / 部分缺失整体回退 / 损坏降级等不变。
+"""
 import os
 from datetime import datetime
 from decimal import Decimal
@@ -43,10 +49,10 @@ def _cache(tmp_path, *, ttl=300):
 def test_store_then_load_roundtrip(tmp_path):
     cache = _cache(tmp_path)
     raw = _sample_raw()
-    cache.store_period(raw, ["600000.SH"], "1d", "20260101", "20260110", "front")
+    cache.store_period(raw, ["600000.SH"], "1d", "20261101", "20261118", "front")
 
     loaded = cache.load_period(
-        ["600000.SH"], "1d", "20260101", "20260110", "front")
+        ["600000.SH"], "1d", "20261101", "20261118", "front")
     assert loaded is not None
     assert set(loaded) == set(FIELDS)
     assert list(loaded["Close"].columns) == ["600000.SH"]
@@ -55,21 +61,79 @@ def test_store_then_load_roundtrip(tmp_path):
     assert loaded["Close"].index[0] == pd.Timestamp("2026-11-16")
 
 
+def test_different_range_and_warmup_reuse_same_full_series(tmp_path):
+    """改查询区间/预热窗口不再全 miss：同一全序列文件按需切片。"""
+    cache = _cache(tmp_path)
+    cache.store_period(_sample_raw(), ["600000.SH"], "1d",
+                       "20261101", "20261118", "front")
+    path = cache._path("600000.SH", "1d", "front")
+    assert path.is_file()
+
+    only_17 = cache.load_period(
+        ["600000.SH"], "1d", "20261117", "20261118", "front")
+    assert only_17 is not None
+    assert list(only_17["Close"].index) == [pd.Timestamp("2026-11-17")]
+    assert path.is_file()  # 未新建第二个文件
+
+
+def test_incremental_merge_keeps_history_and_overwrites_same_dt(tmp_path):
+    """新区间增量合并：旧历史行保留，同 dt 以新取数覆盖。"""
+    cache = _cache(tmp_path)
+    cache.store_period(_sample_raw(), ["600000.SH"], "1d",
+                       "20261101", "20261118", "front")
+    new_raw = _raw(["600000.SH"], ["2026-11-17 00:00:00", "2026-11-18 00:00:00"],
+                   {"Open": [Decimal("11.00"), Decimal("12.00")],
+                    "High": [Decimal("11.50"), Decimal("12.50")],
+                    "Low": [Decimal("10.50"), Decimal("11.50")],
+                    "Close": [Decimal("11.20"), Decimal("12.20")],
+                    "Volume": ["3000", "4000"],
+                    "Amount": ["3360000", "4880000"]})
+    cache.store_period(new_raw, ["600000.SH"], "1d",
+                       "20261117", "20261118", "front")
+
+    loaded = cache.load_period(
+        ["600000.SH"], "1d", "20261101", "20261118", "front")
+    assert loaded is not None
+    assert len(loaded["Close"]) == 3
+    assert [str(v) for v in loaded["Close"]["600000.SH"].tolist()] == [
+        "10.30", "11.20", "12.20"]
+    assert [str(v) for v in loaded["Volume"]["600000.SH"].tolist()] == [
+        "1000", "3000", "4000"]
+
+
+def test_unaligned_stock_timelines_are_reindexed(tmp_path):
+    """不同股票时间轴不一致（停牌/上市晚）→ 向量化 reindex 补齐 NaN。"""
+    cache = _cache(tmp_path)
+    early = _raw(["600000.SH"], ["2026-11-16 00:00:00", "2026-11-17 00:00:00"],
+                 {f: [1.0, 2.0] for f in FIELDS})
+    late = _raw(["000001.SZ"], ["2026-11-17 00:00:00"],
+                {f: [9.0] for f in FIELDS})
+    cache.store_period(early, ["600000.SH"], "1d", "20261101", "20261118", "front")
+    cache.store_period(late, ["000001.SZ"], "1d", "20261101", "20261118", "front")
+
+    loaded = cache.load_period(
+        ["600000.SH", "000001.SZ"], "1d", "20261101", "20261118", "front")
+    assert loaded is not None
+    assert len(loaded["Close"]) == 2
+    assert str(loaded["Close"].loc["2026-11-16", "000001.SZ"]) == "nan"
+    assert str(loaded["Close"].loc["2026-11-17", "000001.SZ"]) == "9.0"
+
+
 def test_closed_interval_never_expires(tmp_path):
     cache = _cache(tmp_path, ttl=1)
     cache.store_period(_sample_raw(), ["600000.SH"], "1d",
-                       "20260101", "20260110", "front")
-    path = cache._path("600000.SH", "1d", "20260101", "20260110", "front")
+                       "20261101", "20261117", "front")
+    path = cache._path("600000.SH", "1d", "front")
     os.utime(path, (0, 0))  # 极旧 mtime
     assert cache.load_period(
-        ["600000.SH"], "1d", "20260101", "20260110", "front") is not None
+        ["600000.SH"], "1d", "20261101", "20261117", "front") is not None
 
 
 def test_today_range_expires_by_ttl(tmp_path):
     cache = _cache(tmp_path, ttl=300)
     cache.store_period(_sample_raw(), ["600000.SH"], "1d",
                        "20260101", "20261118", "front")
-    path = cache._path("600000.SH", "1d", "20260101", "20261118", "front")
+    path = cache._path("600000.SH", "1d", "front")
     assert cache.load_period(
         ["600000.SH"], "1d", "20260101", "20261118", "front") is not None
     os.utime(path, (0, 0))
@@ -80,29 +144,29 @@ def test_today_range_expires_by_ttl(tmp_path):
 def test_partial_stocks_is_miss(tmp_path):
     cache = _cache(tmp_path)
     cache.store_period(_sample_raw(), ["600000.SH"], "1d",
-                       "20260101", "20260110", "front")
+                       "20261101", "20261118", "front")
     assert cache.load_period(
-        ["600000.SH", "000001.SZ"], "1d", "20260101", "20260110", "front") is None
+        ["600000.SH", "000001.SZ"], "1d", "20261101", "20261118", "front") is None
 
 
 def test_corrupted_file_falls_back(tmp_path):
     cache = _cache(tmp_path)
     cache.store_period(_sample_raw(), ["600000.SH"], "1d",
-                       "20260101", "20260110", "front")
-    path = cache._path("600000.SH", "1d", "20260101", "20260110", "front")
+                       "20261101", "20261118", "front")
+    path = cache._path("600000.SH", "1d", "front")
     path.write_bytes(b"not parquet")
     assert cache.load_period(
-        ["600000.SH"], "1d", "20260101", "20260110", "front") is None
+        ["600000.SH"], "1d", "20261101", "20261118", "front") is None
 
 
-def test_dividend_and_range_are_part_of_key(tmp_path):
+def test_dividend_and_period_are_part_of_key(tmp_path):
     cache = _cache(tmp_path)
     raw = _sample_raw()
-    cache.store_period(raw, ["600000.SH"], "1d", "20260101", "20260110", "front")
+    cache.store_period(raw, ["600000.SH"], "1d", "20261101", "20261118", "front")
     assert cache.load_period(
-        ["600000.SH"], "1d", "20260101", "20260110", "back") is None
+        ["600000.SH"], "1d", "20261101", "20261118", "back") is None
     assert cache.load_period(
-        ["600000.SH"], "1d", "20260102", "20260110", "front") is None
+        ["600000.SH"], "5m", "20261101", "20261118", "front") is None
 
 
 def test_from_config_disabled_returns_none():

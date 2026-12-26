@@ -25,6 +25,15 @@
 
 时间窗全部来自 ``config.yaml`` 的 ``tq_gate`` 段（见 ``DEFAULT_GATE_CONFIG``），
 不在代码里硬编码。闸在进程内，改代码或放开/收紧默认值需重启 Core。
+
+边界（2026-12-26 澄清）
+----
+P0/P1/P2 是**进程内**``threading.Condition`` 门闩，只协调 Core 后端进程里的线程。
+本机另起的本地脚本/第二个后端若直接调用 ``tqcenter``，不经过本闸，仍会与平台
+争用同一个通达信实例/DLL 并表现为单段耗时长尾、等锁超时。**流程约束**：
+回测期间不要并行运行本地大批 P2 取数脚本；诊断可查
+``GET /api/system/tdx-gate`` 的 ``channel_hold`` / ``p0_timeouts_last_hour``
+与 ``[tq-fetch] 单段长尾`` 告警。
 """
 from __future__ import annotations
 
