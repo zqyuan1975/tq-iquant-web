@@ -388,6 +388,43 @@ describe('SystemConfig.vue', () => {
     expect(w.text()).not.toContain('备份完成')
     w.unmount()
   })
+  it('数据任务分组：指数池周度同步四参数回显、可编辑并随保存提交', async () => {
+    ;(getSystemConfigs as any).mockResolvedValue({
+      ...mockConfig,
+      pool_change_detect: {
+        enabled: true, snapshot_enabled: true, daily_at: '16:30',
+        index_enabled: true, index_weekday: 4,
+        index_retry_minutes: 30, index_effective_day: '',
+      },
+    })
+    const w = mount(SystemConfig)
+    await flushPromises()
+
+    expect(w.text()).toContain('启用指数池周度 TQ 自动同步')
+    expect(w.text()).toContain('指数池自动同步日')
+    expect(w.text()).toContain('失败补跑冷却（分钟）')
+    expect(w.text()).toContain('调样生效日覆盖（选填）')
+    expect(w.text()).not.toContain('指数池同步仍需在管理页手动确认')
+
+    const weekday = w.find('[data-test="pool-index-weekday"]')
+    expect(weekday.findAll('option').map(o => o.element.value))
+      .toEqual(['0', '1', '2', '3', '4'])
+    await weekday.setValue('1')
+    await w.find('[data-test="pool-index-retry"]').setValue('45')
+    await w.find('[data-test="pool-index-effective-day"]').setValue('2026-12-15')
+
+    await w.findAll('button').find(b => b.text().includes('保存'))!.trigger('click')
+    await flushPromises()
+    expect(updateSystemConfigs).toHaveBeenCalledWith(expect.objectContaining({
+      pool_change_detect: expect.objectContaining({
+        enabled: true, snapshot_enabled: true,
+        index_enabled: true, index_weekday: 1,
+        index_retry_minutes: 45, index_effective_day: '2026-12-15',
+      }),
+    }))
+    w.unmount()
+  })
+
   it('渲染实盘风控分组：T+1 fail-open 单票最大放行股数可编辑并随保存提交', async () => {
     const w = mount(SystemConfig)
     await flushPromises()

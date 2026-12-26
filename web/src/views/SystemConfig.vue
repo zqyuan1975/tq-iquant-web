@@ -58,7 +58,15 @@ const DEFAULTS: SystemConfig = {
   },
   corporate_action_sync: { enabled: true, daily_at: '16:30', on_startup: false },
   corporate_action_audit: { enabled: true },
-  pool_change_detect: { enabled: false, snapshot_enabled: false, daily_at: '16:30' },
+  pool_change_detect: {
+    enabled: false,
+    snapshot_enabled: false,
+    daily_at: '16:30',
+    index_enabled: true,
+    index_weekday: 4,
+    index_retry_minutes: 30,
+    index_effective_day: '',
+  },
   live: { t1_fail_open_max_qty: 100000 },
 }
 
@@ -164,6 +172,18 @@ onMounted(async () => {
         daily_at:
           data.pool_change_detect?.daily_at
           ?? DEFAULTS.pool_change_detect!.daily_at,
+        index_enabled:
+          data.pool_change_detect?.index_enabled
+          ?? DEFAULTS.pool_change_detect!.index_enabled,
+        index_weekday:
+          data.pool_change_detect?.index_weekday
+          ?? DEFAULTS.pool_change_detect!.index_weekday,
+        index_retry_minutes:
+          data.pool_change_detect?.index_retry_minutes
+          ?? DEFAULTS.pool_change_detect!.index_retry_minutes,
+        index_effective_day:
+          data.pool_change_detect?.index_effective_day
+          ?? DEFAULTS.pool_change_detect!.index_effective_day,
       },
       live: {
         t1_fail_open_max_qty:
@@ -711,9 +731,9 @@ function testTdx() { return testChannel('tdx_tq') }
 
             <h3 class="cfg-h">股票池成分刷新</h3>
             <p class="cfg-desc">
-              <b>总开关</b>控制交易日 16:30 后的池探测与快照刷新；关闭后两者都不动作。
-              「权重快照池」开关只控制本地 parquet 月末截面刷新（不调用 TQ、不占通道），
-              作用于没有 TQ 指数块的快照池；其余指数池仍按周度 TQ 探测策略执行。
+              <b>总开关</b>控制交易日 16:30 后的池探测、快照刷新与指数池周度 TQ 同步；关闭后全部不动作。
+              指数池按「客观调样」自动落地成分区间（写 stock_pool_memberships，受成分截面守卫保护）；
+              通达信主观池只探告警、需人工在管理页确认同步。
             </p>
             <div class="field">
               <label class="cfg-check">
@@ -723,12 +743,46 @@ function testTdx() { return testChannel('tdx_tq') }
             </div>
             <div class="field">
               <label class="cfg-check">
+                <input v-model="config.pool_change_detect.index_enabled" type="checkbox"
+                  data-test="pool-index-enabled" />
+                启用指数池周度 TQ 自动同步
+              </label>
+              <p class="cfg-hint">
+                开启后在交易日指定星期 16:30 后自动扫描并写成分区间；TQ 不可用或守卫拒绝时不写成功标记，
+                后续交易日（含跨周首日）自动补跑。关闭则指数池仅在管理页手动同步。
+              </p>
+            </div>
+            <div class="field">
+              <label>指数池自动同步日</label>
+              <select v-model.number="config.pool_change_detect.index_weekday" data-test="pool-index-weekday">
+                <option :value="0">周一</option>
+                <option :value="1">周二</option>
+                <option :value="2">周三</option>
+                <option :value="3">周四</option>
+                <option :value="4">周五（推荐）</option>
+              </select>
+              <p class="cfg-hint">仅在交易日生效；设为周末会被后端自动归一化到周五，避免写非交易日生效区间。</p>
+            </div>
+            <div class="field">
+              <label>失败补跑冷却（分钟）</label>
+              <input v-model.number="config.pool_change_detect.index_retry_minutes" type="number" min="1"
+                style="max-width:180px" data-test="pool-index-retry" />
+              <p class="cfg-hint">同步失败或守卫拒绝后的重试间隔，防止 TQ 离线时逐分钟刷日志。</p>
+            </div>
+            <div class="field">
+              <label>调样生效日覆盖（选填）</label>
+              <input v-model="config.pool_change_detect.index_effective_day" placeholder="留空 = 同步当天交易日，如 2026-12-15"
+                style="max-width:240px" data-test="pool-index-effective-day" />
+              <p class="cfg-hint">仅当调样公告生效日与同步日不一致时填写 YYYY-MM-DD；日常留空即可，避免写错 PIT 区间。</p>
+            </div>
+            <div class="field">
+              <label class="cfg-check">
                 <input v-model="config.pool_change_detect.snapshot_enabled" type="checkbox" />
                 启用权重快照池每日刷新
               </label>
               <p class="cfg-hint">
-                关闭时快照池只在管理页手动「刷新快照池」；指数池同步仍需在管理页手动确认，
-                不会因本开关自动写入。
+                作用于没有 TQ 指数块的快照池：交易日 16:30 后重读本地 index_weight_all.parquet，
+                digest 变化才写入；不调用 TQ。关闭时只能在管理页手动「刷新快照池」。
               </p>
             </div>
             <p class="cfg-hint">以上配置随下方「保存」生效；调度线程每轮重新读取配置。</p>

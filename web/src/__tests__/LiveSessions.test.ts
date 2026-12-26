@@ -4023,6 +4023,29 @@ describe('LiveSessions — 会话级退出模式（与回测四模式同口径�
     }))
     w.unmount()
   })
+
+  it('编辑弹窗回填并可保存 G1 资金池强制约束开关（原仅 PUT API）', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([{
+      ...stoppedSession,
+      capital_enforce_enabled: false,
+    }])
+    ;(getPortfolios as any).mockResolvedValue(mockPortfolios)
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    await w.find('[data-test="session-edit-open"]').trigger('click')
+    await flushPromises()
+    const enforce = w.find('input[data-test="edit-capital-enforce"]')
+    expect(enforce.exists()).toBe(true)
+    expect((enforce.element as HTMLInputElement).checked).toBe(false)
+    await enforce.setValue(true)
+    await w.find('[data-test="session-edit-save"]').trigger('click')
+    await flushPromises()
+    expect(updateLiveSession).toHaveBeenCalledWith(stoppedSession.id, expect.objectContaining({
+      capital_enforce_enabled: true,
+    }))
+    w.unmount()
+  })
 })
 
 describe('LiveSessions — 盘前参数生效值可见性（P2-7）', () => {

@@ -2898,6 +2898,8 @@ const editForm = ref({
   signal_file_path: '',
   capital_pool_mode: 'off' as 'off' | 'equal' | 'risk_budget' | 'priority',
   capital_pool_rebalance_enabled: false,
+  // G1 资金强制 kill switch（与绑定拼盘配合；运行中即时生效）
+  capital_enforce_enabled: false,
   gate_recheck_on_execute: false,
   // G2：盘前参数会话级覆盖（null / '' = 跟随全局）
   pre_open_auction_enabled: null as boolean | null,
@@ -2957,6 +2959,7 @@ function openEdit(s: LiveSessionItem) {
     signal_file_path: s.signal_file_path || '',
     capital_pool_mode: (s.capital_pool_mode || 'off') as 'off' | 'equal' | 'risk_budget' | 'priority',
     capital_pool_rebalance_enabled: !!s.capital_pool_rebalance_enabled,
+    capital_enforce_enabled: !!s.capital_enforce_enabled,
     gate_recheck_on_execute: !!s.gate_recheck_on_execute,
     // G2：原始三态回填（null=跟随全局）
     pre_open_auction_enabled: s.pre_open_auction_enabled ?? null,
@@ -3013,6 +3016,7 @@ async function submitEdit() {
       signal_file_path: editForm.value.signal_file_path,
       capital_pool_mode: editForm.value.capital_pool_mode,
       capital_pool_rebalance_enabled: editForm.value.capital_pool_rebalance_enabled,
+      capital_enforce_enabled: editForm.value.capital_enforce_enabled,
       gate_recheck_on_execute: editForm.value.gate_recheck_on_execute,
       // G2：空串/null = 清除覆盖（跟随全局）
       pre_open_auction_enabled: editForm.value.pre_open_auction_enabled,
@@ -5976,8 +5980,16 @@ onUnmounted(() => {
           </option>
         </select>
         <p style="font-size:12px;color:var(--ink-faint);margin:2px 0 8px">
-          绑定拼盘会同时清空「理论基准」的单回测绑定（三选一）。只影响对照与影子记录，
-          不改下单/数量/审批；阶段 G 前不执行强制借贷。
+          绑定拼盘会同时清空「理论基准」的单回测绑定（三选一）；本身只影响对照与影子记录，
+          不自动改变下单可用资金。需勾选下方开关才启用拼盘借据净额对买入可用与资金占比的强制约束。
+        </p>
+        <label style="display:flex;gap:6px;align-items:center;margin:6px 0">
+          <input v-model="editForm.capital_enforce_enabled" type="checkbox" data-test="edit-capital-enforce" />
+          启用资金池强制约束（G1，需已批准拼盘）
+        </label>
+        <p style="font-size:12px;color:var(--ink-faint);margin:2px 0 8px">
+          开启后拼盘借据净额影响买入可用与资金占比并触发对账阻断；关闭即释放借据、回到原资金口径。
+          属安全 kill switch，运行中即时生效（不需重启会话）。
         </p>
         <p v-if="editError" class="form-error" data-test="session-edit-error">{{ editError }}</p>
         <p v-if="editResult" class="baseline-preview" data-test="session-edit-result">

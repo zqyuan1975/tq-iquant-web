@@ -3714,6 +3714,8 @@ export interface LiveSessionItem {
   // A1 资金池（列表/详情回显）
   capital_pool_mode?: 'off' | 'equal' | 'risk_budget' | 'priority'
   capital_pool_rebalance_enabled?: boolean
+  // G1 资金强制 kill switch（默认关；需绑定已批准拼盘，运行中即时生效）
+  capital_enforce_enabled?: boolean
   // 外部信号文件注入：null/空 = 走 TQ 公式计算
   signal_file_path?: string | null
   // B2 主备通道（后续批次使用；旧数据缺省）
@@ -4833,6 +4835,14 @@ export interface SystemConfig {
     enabled: boolean
     snapshot_enabled: boolean
     daily_at?: string
+    /** 指数池客观调样自动落地开关 */
+    index_enabled?: boolean
+    /** 指数池自动同步星期（0=周一…4=周五；周末值由后端归一化到 4） */
+    index_weekday?: number
+    /** 同步失败或守卫拒绝后的补跑冷却分钟（防刷日志） */
+    index_retry_minutes?: number
+    /** 调样生效日覆盖 YYYY-MM-DD；空 = 同步当天交易日 */
+    index_effective_day?: string
   }
 }
 
