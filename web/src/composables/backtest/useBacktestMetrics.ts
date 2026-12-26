@@ -116,6 +116,35 @@ const strategyCurves = computed(() => {
     })
 })
 
+// 策略级收益贡献曲线（主口径，2026-12-26）：
+// 累计贡献额相对首日组合净值的增量%，逐点 Σ策略贡献线 == 组合收益率% 曲线。
+// 卡片上的「贡献收益率」按初始本金计（Σ = 组合总收益率）；此处同轴按首日净值
+// 归零，与 portfolioReturnPct 严格点对齐，不画「含跨策略融资」的伪策略收益率。
+const strategyContributionSummary = computed(() => detail.value?.strategy_contribution_summary ?? null)
+const strategyContributionCurves = computed(() => {
+  const dates = equityDates.value
+  const base = Number(portfolioCurve.value[0]) || 0
+  const items = detail.value?.strategy_contributions || []
+  return items
+    .filter((s) => {
+      const curve = s.curve || []
+      return curve.length > 1
+        && curve.length === dates.length
+        && curve.every((p, i) => p.snap_date === dates[i])
+    })
+    .map((s) => {
+      const curve = s.curve || []
+      const first = Number(curve[0]?.contribution_amount || 0)
+      return {
+        name: `${s.strategy_name}（贡献）`,
+        data: curve.map((p) => base > 0
+          ? Number(((Number(p.contribution_amount || 0) - first) / base * 100).toFixed(4))
+          : 0),
+        dates: curve.map((p) => p.snap_date),
+      }
+    })
+})
+
 // 组合净值也归一化为累计收益率%，与策略曲线同轴
 const portfolioReturnPct = computed(() => {
   const vals = portfolioCurve.value
@@ -316,6 +345,8 @@ return {
   benchmarkCurve,
   drawdownCurve,
   strategyCurves,
+  strategyContributionCurves,
+  strategyContributionSummary,
   portfolioReturnPct,
   excessCurve,
   returnsBuckets,

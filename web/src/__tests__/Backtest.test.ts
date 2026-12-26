@@ -4617,3 +4617,43 @@ describe('Backtest.vue — 成交模型统计（每日参与率 + 跨日累积�
     w2.unmount()
   })
 })
+
+describe('Backtest.vue — 策略级收益贡献主口径与负现金警示', () => {
+  it('策略卡展示贡献收益率并提示分账透支，分账指标折叠为辅助视图', async () => {
+    const dates = mockDetail.snapshots.map((s) => s.snap_date)
+    const w = await mountDetail({
+      ...mockDetail,
+      strategy_evaluations: [
+        { strategy_id: 1, strategy_name: '动量策略', total_return: 0.3611, volatility: 0.2107 },
+      ],
+      strategy_snapshots: [{
+        strategy_id: 1, strategy_name: '动量策略',
+        curve: dates.map((d, i) => ({ snap_date: d, total_value: 6000000 + i * 1000, cash: -5000000 })),
+      }],
+      strategy_contributions: [{
+        strategy_id: 1, strategy_name: '动量策略',
+        contribution_rate: 0.1806, contribution_amount: 180600,
+        initial_allocation: 6000000, ending_ledger_value: 6180000,
+        ending_ledger_cash: -5998000, min_ledger_cash: -5998000,
+        peak_overdraft: -5998000, overdrawn: true, no_equity_curve: false,
+        curve: dates.map((d, i) => ({
+          snap_date: d, contribution_amount: i * 90300,
+          contribution_rate: i * 0.0903,
+        })),
+      }],
+      strategy_contribution_summary: {
+        caliber: 'pnl_contribution', portfolio_initial: 100000,
+        portfolio_total_return: 0.1806, contribution_sum_rate: 0.1806,
+        max_daily_reconciliation_error: 0, normalized_days: 0, has_overdrawn: true,
+      },
+    })
+    const block = w.find('[data-test="strategy-contribution"]')
+    expect(block.exists()).toBe(true)
+    expect(block.text()).toContain('收益贡献（主口径）')
+    expect(block.text()).toContain('+18.06%')
+    expect(w.find('.overdraft-warn').text()).toContain('透支')
+    expect(w.find('[data-test="strategy-ledger-details"]').exists()).toBe(true)
+    expect(w.find('[data-test="contribution-caliber-note"]').exists()).toBe(true)
+    w.unmount()
+  })
+})

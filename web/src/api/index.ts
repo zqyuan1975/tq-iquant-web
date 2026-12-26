@@ -513,18 +513,52 @@ export interface BacktestEvaluationItem {
 }
 
 // 策略评估（详情内嵌，含 strategy_id/name）— 对齐 backtest get_record strategy_evaluations
+// 注意：除 contribution_* 外，其余指标来自「分账现金账」辅助口径（允许负现金=
+// 跨策略无息融资），不是该策略自有资金的独立绩效，不可与组合收益直接比较。
 export interface BacktestStrategyEvaluationItem extends BacktestEvaluationItem {
   strategy_id: number
   strategy_name: string
   // 区间内 0 成交且无持仓：指标全部为 null（前端渲染「—」），且不下发净值曲线
   no_equity_curve?: boolean
+  // 主口径：对组合日 P&L 的贡献（Σ贡献率 = 组合总收益率）
+  contribution_amount?: number | null
+  contribution_rate?: number | null
+  overdrawn?: boolean
+  min_ledger_cash?: number | null
+  ledger_caliber?: string
 }
 
 // 策略净值曲线（详情内嵌）— 对齐 backtest get_record strategy_snapshots
 export interface BacktestStrategySnapshotItem {
   strategy_id: number
   strategy_name: string
-  curve: { snap_date: string | null; total_value: number | null }[]
+  curve: { snap_date: string | null; total_value: number | null; cash?: number | null }[]
+}
+
+// 策略级收益贡献归因（2026-12-26 主口径；Σ贡献 == 组合 P&L）
+export interface BacktestStrategyContributionItem {
+  strategy_id: number
+  strategy_name: string
+  contribution_amount: number
+  contribution_rate: number
+  initial_allocation: number
+  ending_ledger_value: number
+  ending_ledger_cash: number
+  min_ledger_cash: number
+  peak_overdraft: number
+  overdrawn: boolean
+  no_equity_curve: boolean
+  curve: { snap_date: string | null; contribution_amount: number; contribution_rate: number }[]
+}
+
+export interface BacktestStrategyContributionSummary {
+  caliber: string
+  portfolio_initial: number
+  portfolio_total_return: number
+  contribution_sum_rate: number
+  max_daily_reconciliation_error: number
+  normalized_days: number
+  has_overdrawn: boolean
 }
 
 // 决策闸门事件（回测/实盘同口径）— 对齐 decision_event 序列化
@@ -975,6 +1009,8 @@ export interface BacktestDetailItem {
   evaluations: BacktestEvaluationItem | null
   strategy_evaluations: BacktestStrategyEvaluationItem[]
   strategy_snapshots: BacktestStrategySnapshotItem[]
+  strategy_contributions?: BacktestStrategyContributionItem[]
+  strategy_contribution_summary?: BacktestStrategyContributionSummary | null
   decision_summary: DecisionSummaryItem[]  // 风控与拦截统计（调参可观测性）
   signal_funnel: SignalFunnelResult | null  // P2 OPEN 名额漏斗与反事实
   execution_audit: ExecutionAuditResult | null  // P3 成交假设审计

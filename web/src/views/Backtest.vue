@@ -3378,11 +3378,18 @@ const strategyCards = computed(() => {
     // 区间内 0 成交且无持仓的策略：后端不下发指标/曲线（指标全空 = 前端「—」），
     // 此时不能套用「缺基准/缺持仓」提示，否则会误导成可重算修复。
     const noEquity = s.no_equity_curve === true
+    const c = (detail.value?.strategy_contributions || []).find(x => x.strategy_id === s.strategy_id)
     return {
       strategy_id: s.strategy_id,
       strategy_name: s.strategy_name,
       metrics,
       noEquity,
+      contributionRate: c?.contribution_rate ?? s.contribution_rate ?? null,
+      contributionAmount: c?.contribution_amount ?? s.contribution_amount ?? null,
+      initialAllocation: c?.initial_allocation ?? null,
+      endingLedgerValue: c?.ending_ledger_value ?? null,
+      minLedgerCash: c?.min_ledger_cash ?? s.min_ledger_cash ?? null,
+      overdrawn: c?.overdrawn ?? s.overdrawn === true,
       hasMissing: !noEquity && (!hasBenchmark || !hasPosition),
       missingBenchmark: !noEquity && !hasBenchmark,
       missingPosition: !noEquity && !hasPosition,
@@ -3417,7 +3424,19 @@ const summaryCards = computed(() => {
 })
 
 // 整体表现 8 渐变卡
-const { overallStats, subtitle, equityDates, portfolioCurve, capitalCaliber, drawdownEpisodes, reconciliation, hasBenchmark, benchmarkCurve, drawdownCurve, strategyCurves, portfolioReturnPct, excessCurve, returnsBuckets, hasReturnsBuckets, dailyBoxRows, monthlyBoxRows, fmtPp, signColor, tradesTable, fmtGateVal, qtyPair, fmtBarTime, layerLabel, actionLabel, EXIT_GATES, FILL_MATCH_TRADE_DAYS, fnum, tradeTypeLabel, reconResultLabel, reconResultTone, computeExitFills } = useBacktestMetrics({ detail, ca, num, pct, pct1, signalTypeLabel })
+const { overallStats, subtitle, equityDates, portfolioCurve, capitalCaliber, drawdownEpisodes, reconciliation, hasBenchmark, benchmarkCurve, drawdownCurve, strategyCurves, strategyContributionCurves, strategyContributionSummary, portfolioReturnPct, excessCurve, returnsBuckets, hasReturnsBuckets, dailyBoxRows, monthlyBoxRows, fmtPp, signColor, tradesTable, fmtGateVal, qtyPair, fmtBarTime, layerLabel, actionLabel, EXIT_GATES, FILL_MATCH_TRADE_DAYS, fnum, tradeTypeLabel, reconResultLabel, reconResultTone, computeExitFills } = useBacktestMetrics({ detail, ca, num, pct, pct1, signalTypeLabel })
+
+// 策略曲线口径：默认「收益贡献归因」（Σ贡献率 = 组合收益率）；
+// 勾选后切换为「分账净值口径」（含跨策略融资，仅辅助参考）。
+const showLedgerCurves = ref(false)
+const activeStrategyCurves = computed(() =>
+  showLedgerCurves.value || strategyContributionCurves.value.length === 0
+    ? strategyCurves.value
+    : strategyContributionCurves.value)
+const contributionReconciled = computed(() => {
+  const s = strategyContributionSummary.value
+  return !!s && Math.abs(s.contribution_sum_rate - s.portfolio_total_return) < 1e-6
+})
 const tradingCalendar = computed<string[]>(() => {
   const d = detail.value as any
   const set = new Set<string>()
@@ -3773,8 +3792,8 @@ function initEquityChart() {
       label: { show: false },
     },
   }]
-  // 策略曲线
-  for (const sc of strategyCurves.value) {
+  // 策略曲线（默认收益贡献归因，可切换分账净值辅助口径）
+  for (const sc of activeStrategyCurves.value) {
     series.push({
       name: sc.name, type: 'line', data: sc.data, smooth: true,
       lineStyle: { width: 1.5 },
@@ -3799,7 +3818,7 @@ function initEquityChart() {
     })
   }
 
-  const legendData = ['组合', ...strategyCurves.value.map((s) => s.name)]
+  const legendData = ['组合', ...activeStrategyCurves.value.map((s) => s.name)]
   if (hasBenchmark.value) {
     legendData.push('基准')
     legendData.push('超额收益（相对基准）')
@@ -8008,21 +8027,53 @@ watch(theme, () => {
       <div class="strategy-comparison">
         <div v-for="sc in strategyCards" :key="sc.strategy_id" class="strategy-card">
           <h3>{{ sc.strategy_name }}</h3>
-          <div class="risk-metrics">
-            <template v-for="m in sc.metrics" :key="m.group ?? m.label">
-              <div v-if="m.group" class="metric-group">{{ m.group }}</div>
-              <div v-else class="metric-row" :title="m.hint">
-                <span class="metric-label">{{ m.label }}</span>
-                <span :class="m.cls">{{ m.value }}</span>
-              </div>
-            </template>
+          <!-- 主口径：收益贡献归因（Σ贡献率 = 组合总收益率） -->
+          <div class="strategy-contrib-block" data-test="strategy-contribution">
+            <div class="contrib-title">收益贡献（主口径）</div>
+            <div class="metric-row">
+              <span class="metric-label">贡献收益率</span>
+              <span :class="valueClass(sc.contributionRate)">{{ sc.contributionRate == null ? '—' : pctSigned(sc.contributionRate) }}</span>
+            </div>
+            <div class="metric-row">
+              <span class="metric-label">贡献金额</span>
+              <span :class="valueClass(sc.contributionAmount)">{{ sc.contributionAmount == null ? '—' : wan(sc.contributionAmount) }}</span>
+            </div>
+            <div class="metric-row">
+              <span class="metric-label">期初分账资金</span>
+              <span>{{ sc.initialAllocation == null ? '—' : wan(sc.initialAllocation) }}</span>
+            </div>
+            <div class="metric-row">
+              <span class="metric-label">期末分账净值</span>
+              <span>{{ sc.endingLedgerValue == null ? '—' : wan(sc.endingLedgerValue) }}</span>
+            </div>
+            <div class="metric-row">
+              <span class="metric-label">分账现金最低值</span>
+              <span :class="sc.overdrawn ? 'text-red' : ''">{{ sc.minLedgerCash == null ? '—' : wan(sc.minLedgerCash) }}</span>
+            </div>
           </div>
+          <div v-if="sc.overdrawn" class="overdraft-warn">
+            ⚠ 分账现金曾透支至 {{ wan(sc.minLedgerCash) }}：该策略占用了其他策略的现金（无息融资），
+            已产生隐含杠杆；下方「分账净值口径」指标含杠杆放大，不可作为该策略独立绩效或与组合收益直接比较。
+          </div>
+          <!-- 辅助视图：分账现金账口径（默认收起） -->
+          <details class="ledger-details" data-test="strategy-ledger-details">
+            <summary>分账净值口径指标（辅助参考，含跨策略融资）</summary>
+            <div class="risk-metrics">
+              <template v-for="m in sc.metrics" :key="m.group ?? m.label">
+                <div v-if="m.group" class="metric-group">{{ m.group }}</div>
+                <div v-else class="metric-row" :title="m.hint">
+                  <span class="metric-label">{{ m.label }}</span>
+                  <span :class="m.cls">{{ m.value }}</span>
+                </div>
+              </template>
+            </div>
+          </details>
           <!-- 缺失指标提示（增强A）-->
           <div v-if="sc.noEquity" class="metric-missing-note">
-            <p class="note-line">💡 该策略在回测区间内 0 成交且无持仓，净值仅为组合现金的按比例分摊，不产出策略级曲线与指标。</p>
+            <p class="note-line">💡 该策略在回测区间内 0 成交且无持仓，对组合收益贡献为 0，不产出策略级曲线与指标。</p>
           </div>
           <div v-else-if="sc.hasMissing" class="metric-missing-note">
-            <p v-if="sc.missingBenchmark" class="note-line">💡 策略卡缺少基准相对指标（Beta/Alpha/IR/捕获率等），因策略级评估未传基准数据；已修复（v1.9.2+）。</p>
+            <p v-if="sc.missingBenchmark" class="note-line">💡 分账口径缺少基准相对指标（Beta/Alpha/IR/捕获率等），因策略级评估未传基准数据；已修复（v1.9.2+）。</p>
             <p v-if="sc.missingPosition" class="note-line">💡 缺少持仓结构指标（最大单票权重/HHI），因回测未保存每日持仓明细（positions_json）；仅影响老记录。</p>
           </div>
         </div>
@@ -8049,6 +8100,13 @@ watch(theme, () => {
 
     <!-- 净值曲线 -->
     <div class="section-title">净值曲线</div>
+    <div v-if="strategyContributionSummary" class="ca-note strategy-contrib-note" data-test="contribution-caliber-note">
+      <span>策略线默认展示「收益贡献」（逐点 Σ策略贡献率 = 组合收益率，勾稽{{ contributionReconciled ? '通过' : '归一化' }}）；组合级风险收益统计不变。</span>
+      <label class="ledger-toggle">
+        <input v-model="showLedgerCurves" type="checkbox" data-test="ledger-curves-toggle" />
+        切换为分账净值曲线（含跨策略融资，仅辅助参考）
+      </label>
+    </div>
     <div class="chart-box">
       <div ref="equityChartEl" class="chart-container"></div>
     </div>
@@ -8843,6 +8901,57 @@ watch(theme, () => {
   margin: 4px 0;
   color: var(--gold);
   line-height: 1.5;
+}
+/* 策略级收益贡献主口径（2026-12-26）与分账口径辅助视图 */
+.strategy-contrib-block {
+  display: grid;
+  grid-template-columns: 1fr;
+  gap: 5px;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-left: 3px solid var(--accent);
+  border-radius: var(--radius);
+  background: var(--card-bg);
+  margin-bottom: 10px;
+}
+.contrib-title {
+  font-size: 12px;
+  font-weight: 700;
+  color: var(--accent);
+}
+.overdraft-warn {
+  margin-bottom: 10px;
+  padding: 8px 10px;
+  background: var(--gold-wash);
+  border-left: 3px solid var(--gold);
+  border-radius: 4px;
+  font-size: 12px;
+  color: var(--gold);
+  line-height: 1.5;
+}
+.ledger-details {
+  font-size: 12px;
+}
+.ledger-details > summary {
+  cursor: pointer;
+  color: var(--ink-soft);
+  padding: 4px 0;
+  user-select: none;
+}
+.ledger-details .risk-metrics { margin-top: 8px; }
+.strategy-contrib-note {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+  align-items: center;
+  margin: -4px 0 8px;
+}
+.ledger-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  cursor: pointer;
+  color: var(--ink);
 }
 
 /* 稳健性体检紧凑布局：半年矩阵 + 滚动分布 两栏并排 */

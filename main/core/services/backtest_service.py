@@ -6195,6 +6195,145 @@ def build_reconciliation(snaps: list, trades: list, params_snapshot,
     })
 
 
+def build_strategy_contributions(
+    portfolio_snaps: list,
+    strategy_snaps_rows: list,
+    initial_capital=None,
+    strategy_params: Optional[list] = None,
+    stateless_sids: Optional[set] = None,
+    strat_name_map: Optional[dict] = None,
+) -> Tuple[list, dict]:
+    """策略级**收益贡献归因**（2026-12-26 主口径；组合级统计零改动）。
+
+    账务背景：``613bac0`` 的策略分账现金账只做事后记账、不参与下单审批（组合
+    层 ``account.cash`` 才是唯一购买力闸门），因此允许负现金 = 向其他策略的
+    无息借款。分账净值可加（``Σ策略净值 == 组合净值``），但其收益率因借入资金
+    被杠杆放大，不能作为「该策略自有资金的独立绩效」。
+
+    本函数把组合每日 P&L 精确分解到各策略：
+    - 每日 ``contribution_i(t) = V_i(t) - V_i(t-1)``（首日相对期初分账资金，
+      与 ``Portfolio.strategy_initial_cash`` 同式）；
+    - 正常无外部流时 ``Σ_i contribution_i(t) == 组合当日 P&L`` 逐日成立；
+    - 有 equity_cap 出金/资金池拆借等非 P&L 现金流时，分账残差按 ratio 分摊
+      会混入 ``ΔV_i``，此时按各策略 ``ΔV_i`` 比例归一到组合当日 P&L，
+      保证 ``Σ贡献 == 组合 P&L``、``Σ累计贡献率 == 组合总收益率``；
+    - 0 成交且无持仓的策略贡献恒为 0（``no_equity_curve=True``）。
+
+    分账净值、现金余额、最低现金（负现金/透支额）作为**辅助视图字段**一并下发，
+    供前端标注「含跨策略融资，不可作为独立绩效」。不改库、不改引擎、不改组合级。
+    """
+    p_snaps = sorted(portfolio_snaps or [], key=lambda s: s.snap_date)
+    stateless = set(stateless_sids or ())
+    names = strat_name_map or {}
+    if not p_snaps:
+        return [], {"caliber": "pnl_contribution", "portfolio_initial": 0.0,
+                    "portfolio_total_return": 0.0, "contribution_sum_rate": 0.0,
+                    "max_daily_reconciliation_error": 0.0, "normalized_days": 0,
+                    "has_overdrawn": False}
+
+    dates = [s.snap_date for s in p_snaps]
+    p_values = [float(s.total_value or 0) for s in p_snaps]
+    initial = float(initial_capital) if initial_capital and float(initial_capital) > 0 else p_values[0]
+
+    # 期初分账资金（与 Portfolio.strategy_initial_cash / _strategy_initial_capitals 同式）
+    params = [p for p in (strategy_params or []) if p and p.get("strategy_id") is not None]
+    sids = sorted({r.target_id for r in (strategy_snaps_rows or [])} | {p["strategy_id"] for p in params})
+    ratios = {}
+    for p in params:
+        try:
+            ratios[int(p["strategy_id"])] = max(float(p.get("capital_ratio") or 0), 0.0)
+        except (TypeError, ValueError):
+            ratios[int(p["strategy_id"])] = 0.0
+    sum_ratio = sum(ratios.get(sid, 0.0) for sid in sids)
+    init_by_sid = {}
+    for sid in sids:
+        if sum_ratio > 0:
+            init_by_sid[sid] = initial * (ratios.get(sid, 0.0) / sum_ratio)
+        else:
+            init_by_sid[sid] = initial / max(len(sids), 1)
+
+    by_sid_date = {}
+    for r in (strategy_snaps_rows or []):
+        by_sid_date[(r.target_id, r.snap_date)] = r
+
+    # 每策略逐日值（缺失日沿用前值，保证曲线与组合日期逐点对齐）
+    series: dict = {}
+    for sid in sids:
+        vals, last = [], init_by_sid.get(sid, 0.0)
+        for d in dates:
+            row = by_sid_date.get((sid, d))
+            if row is not None:
+                last = float(row.total_value or 0)
+            vals.append(last)
+        series[sid] = vals
+
+    cum = {sid: 0.0 for sid in sids}
+    curves = {sid: [] for sid in sids}
+    active = [sid for sid in sids if sid not in stateless]
+    max_err = 0.0
+    normalized_days = 0
+    for i, d in enumerate(dates):
+        pnl = p_values[i] - (initial if i == 0 else p_values[i - 1])
+        delta = {}
+        for sid in sids:
+            prev = init_by_sid.get(sid, 0.0) if i == 0 else series[sid][i - 1]
+            delta[sid] = 0.0 if sid in stateless else series[sid][i] - prev
+        raw_sum = sum(delta.get(sid, 0.0) for sid in active)
+        # 落库金额保留两位小数：Σ策略与组合的舍入上界约 0.01 × 策略数；
+        # 超过该上界才认为是外部现金流/缺日，按比例归一到组合 P&L。
+        round_tol = max(0.02, 0.01 * max(len(active), 1))
+        if active and abs(raw_sum - pnl) > round_tol:
+            normalized_days += 1
+            if abs(raw_sum) > 1e-9:
+                alloc = {sid: pnl * (delta[sid] / raw_sum) for sid in active}
+            else:
+                act_init = sum(init_by_sid.get(sid, 0.0) for sid in active)
+                alloc = {sid: pnl * (init_by_sid.get(sid, 0.0) / act_init) if act_init > 0
+                         else pnl / len(active) for sid in active}
+        else:
+            alloc = {sid: delta.get(sid, 0.0) for sid in active}
+        max_err = max(max_err, abs(sum(alloc.values()) - pnl))
+        for sid in sids:
+            c = alloc.get(sid, 0.0)
+            cum[sid] += c
+            curves[sid].append({
+                "snap_date": d.isoformat() if hasattr(d, "isoformat") else str(d),
+                "contribution_amount": cum[sid],
+                "contribution_rate": (cum[sid] / initial) if initial > 0 else 0.0,
+            })
+
+    out = []
+    for sid in sids:
+        rows = [by_sid_date[(sid, d)] for d in dates if (sid, d) in by_sid_date]
+        cashes = [float(r.cash or 0) for r in rows]
+        min_cash = min(cashes) if cashes else init_by_sid.get(sid, 0.0)
+        last_row = rows[-1] if rows else None
+        out.append({
+            "strategy_id": sid,
+            "strategy_name": names.get(sid, f"策略{sid}"),
+            "contribution_amount": cum[sid],
+            "contribution_rate": (cum[sid] / initial) if initial > 0 else 0.0,
+            "initial_allocation": init_by_sid.get(sid, 0.0),
+            "ending_ledger_value": series[sid][-1],
+            "ending_ledger_cash": float(last_row.cash or 0) if last_row else init_by_sid.get(sid, 0.0),
+            "min_ledger_cash": min_cash,
+            "peak_overdraft": min(0.0, min_cash),
+            "overdrawn": min_cash < -0.005,
+            "no_equity_curve": sid in stateless,
+            "curve": curves[sid],
+        })
+    summary = {
+        "caliber": "pnl_contribution",
+        "portfolio_initial": initial,
+        "portfolio_total_return": ((p_values[-1] - initial) / initial) if initial > 0 else 0.0,
+        "contribution_sum_rate": sum(c["contribution_rate"] for c in out),
+        "max_daily_reconciliation_error": max_err,
+        "normalized_days": normalized_days,
+        "has_overdrawn": any(c["overdrawn"] for c in out),
+    }
+    return out, summary
+
+
 def get_record_detail(
     db: Session, record_id: int, profile_override: Optional[str] = None,
 ) -> Optional[dict]:
@@ -6248,6 +6387,7 @@ def get_record_detail(
         curves_by_sid.setdefault(s.target_id, []).append({
             "snap_date": s.snap_date.isoformat() if s.snap_date else None,
             "total_value": _f(s.total_value),
+            "cash": _f(s.cash),  # 辅助视图：负值 = 跨策略融资透支
         })
         # 有任意一天持仓市值非 0 → 该策略确有持仓（停牌日市值沿用昨收，不会误判）
         if s.market_value is not None and float(s.market_value) != 0:
@@ -6286,6 +6426,35 @@ def get_record_detail(
     strategy_snapshots = [
         s for s in strategy_snapshots_all if s["strategy_id"] not in stateless_sids
     ]
+
+    # 策略级收益贡献归因（主口径；组合级统计与落库零改动）：
+    # Σ贡献 == 组合日 P&L、Σ累计贡献率 == 组合总收益率；分账净值与负现金
+    # 仅作辅助视图，避免把「含跨策略融资的分账收益率」误读成独立绩效。
+    try:
+        _detail_params = json.loads(rec.params_snapshot or "{}")
+    except (TypeError, ValueError):
+        _detail_params = {}
+    if not isinstance(_detail_params, dict):
+        _detail_params = {}
+    _init_cap = _detail_params.get("initial_capital")
+    if _init_cap is None and snaps:
+        _init_cap = snaps[0].total_value
+    strategy_contributions, strategy_contribution_summary = build_strategy_contributions(
+        snaps, strategy_snaps_rows,
+        initial_capital=_init_cap,
+        strategy_params=_detail_params.get("strategies") or [],
+        stateless_sids=stateless_sids,
+        strat_name_map=strat_name_map,
+    )
+    _contrib_by_sid = {c["strategy_id"]: c for c in strategy_contributions}
+    for entry in strategy_evaluations:
+        _c = _contrib_by_sid.get(entry["strategy_id"])
+        if _c is not None:
+            entry["contribution_amount"] = _c["contribution_amount"]
+            entry["contribution_rate"] = _c["contribution_rate"]
+            entry["overdrawn"] = _c["overdrawn"]
+            entry["min_ledger_cash"] = _c["min_ledger_cash"]
+            entry["ledger_caliber"] = "notional_cash_ledger"
 
     # ---- 决策闸门事件（调参可观测性）：聚合统计 + 原始明细 ----
     decision_rows = (
@@ -6460,6 +6629,8 @@ def get_record_detail(
         "evaluations": evals_dict,
         "strategy_evaluations": strategy_evaluations,
         "strategy_snapshots": strategy_snapshots,
+        "strategy_contributions": strategy_contributions,
+        "strategy_contribution_summary": strategy_contribution_summary,
         "decision_summary": decision_summary,
         "decision_yearly": decision_yearly,
         "decisions": decision_payload,
