@@ -527,7 +527,12 @@ pool_change_detect:
   enabled: true
   daily_at: '16:30'
   index_enabled: true
-  index_weekday: 6
+  # 0=周一…4=周五（交易日，建议 4）；周末值自动归一化为 4。
+  # 仅同步成功写本周判重标记，失败/守卫拒绝冷却 index_retry_minutes 分钟后
+  # 于后续交易日补跑；index_effective_day 可显式指定调样公告生效日（默认空=当天）。
+  index_weekday: 4
+  index_retry_minutes: 30
+  index_effective_day: ''
   index_stale_days: 10
   # 无 TQ 指数块的 3 个权重快照池：按交易日读本地权重文件增量刷新（不占 TQ）
   # 留空 = 使用项目内置 core/resources/index_weight_all.parquet（无桌面外部依赖）

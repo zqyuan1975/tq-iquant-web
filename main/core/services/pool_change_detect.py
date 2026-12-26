@@ -5,8 +5,10 @@
 * **通达信池**（用户主观调整）：交易日 ``daily_at`` 后只读探测 TQ 源头成分，
   与平台现成分 digest 比对；变了写一条 pending ``PoolChangeAlert``（只提示，
   **不改成分表、不改 stock_pools.digest**），由用户点「同步」确认落地后消解。
-* **指数池**（客观调样）：每周 ``index_weekday`` 探测，调 ``sync_index_pools``
-  自动落地（客观事件无需人工确认），落地成功即消解对应 pending 告警。
+* **指数池**（客观调样）：每周指定**交易日** ``index_weekday`` 16:30 后探测，
+  调 ``sync_index_pools`` 自动落地（客观事件无需人工确认），落地成功即消解对应
+  pending 告警。仅在成功时写本周判重标记；失败/守卫拒绝留冷却，后续交易日
+  （含跨周补跑）可重试，不再「一次失败跳过整周」。
 * **权重快照池**（无 TQ 指数块的 3 个池）：交易日 ``daily_at`` 后重读本地
   ``index_weight_all.parquet`` 最新截面，digest 变了才升级版本/写成员区间；
   不占 TQ 通道、不触发全市场扫描。
@@ -15,15 +17,20 @@
 - enabled: false
 - daily_at: "16:30"
 - index_enabled: false
-- index_weekday: 6（0=周一…6=周日）
+- index_weekday: 4（0=周一…4=周五，交易日；配 5/6 周末自动归一化为 4）
+- index_retry_minutes: 30（失败/拒绝后的最小重试冷却，防分钟级刷日志）
+- index_effective_day: ""（可选 YYYY-MM-DD，调样公告日与同步日不一致时覆盖
+  成分区间生效日；留空 = 同步当天交易日，与 ``sync_index_pools`` 默认一致）
 - snapshot_enabled: false
 - snapshot_parquet: ""（空 = 自动发现桌面最新 指数权重数据_* 目录）
 
 本模块默认不写任何业务表，只有显式 enable 且到点才动作；daemon 线程由
 lifespan 挂载，任何异常都不阻断主服务。
 """
+import inspect
 import logging
-from datetime import datetime
+import time
+from datetime import date, datetime
 from typing import Callable, Dict, List, Optional
 
 from sqlalchemy.orm import Session
@@ -37,7 +44,9 @@ DEFAULT_DETECT_CONFIG = {
     "enabled": False,
     "daily_at": "16:30",
     "index_enabled": False,
-    "index_weekday": 6,
+    "index_weekday": 4,  # 周五交易日；周日 TQ 常离线且非交易日，不能写生效区间
+    "index_retry_minutes": 30,
+    "index_effective_day": "",
     # 指数池 synced_at 陈旧阈值（自然日）：周度同步下 10 天足够宽；
     # /health 与自检共用这一口径（同时给「从未同步」留独立告警）。
     "index_stale_days": 10,
@@ -46,7 +55,8 @@ DEFAULT_DETECT_CONFIG = {
     "snapshot_parquet": "",
 }
 
-# 进程内当日判重（daemon 单实例）；单测用 reset_probe_state 清理。
+# 进程内判重（daemon 单实例）：tdx/snapshot 按当日、index 按成功周并带失败冷却；
+# 单测用 reset_probe_state 清理。
 _probe_state: Dict[str, str] = {}
 
 
@@ -82,11 +92,25 @@ def detect_settings(overrides: Optional[dict] = None) -> dict:
     cfg["daily_at_hm"] = _parse_hm(cfg["daily_at"], "16:30")
     cfg["index_enabled"] = bool(overrides.get("index_enabled", False))
     try:
-        cfg["index_weekday"] = int(overrides.get("index_weekday", 6))
+        cfg["index_weekday"] = int(overrides.get(
+            "index_weekday", DEFAULT_DETECT_CONFIG["index_weekday"]))
     except (TypeError, ValueError):
-        cfg["index_weekday"] = 6
+        cfg["index_weekday"] = DEFAULT_DETECT_CONFIG["index_weekday"]
     if not 0 <= cfg["index_weekday"] <= 6:
-        cfg["index_weekday"] = 6
+        cfg["index_weekday"] = DEFAULT_DETECT_CONFIG["index_weekday"]
+    if cfg["index_weekday"] >= 5:
+        # 周末不是交易日：TQ 多不在线，且 sync_index_pools 默认生效日会写成
+        # 非交易日，污染 PIT 成分区间。旧配置留 6 也自动纠偏到周五。
+        logger.warning("pool_change_detect.index_weekday=%s 为非交易日，"
+                       "已归一化为 4（周五 16:30）", cfg["index_weekday"])
+        cfg["index_weekday"] = 4
+    try:
+        cfg["index_retry_minutes"] = max(1, int(overrides.get(
+            "index_retry_minutes", DEFAULT_DETECT_CONFIG["index_retry_minutes"])))
+    except (TypeError, ValueError):
+        cfg["index_retry_minutes"] = DEFAULT_DETECT_CONFIG["index_retry_minutes"]
+    cfg["index_effective_day"] = str(
+        overrides.get("index_effective_day") or "").strip()
     try:
         cfg["index_stale_days"] = max(1, int(overrides.get(
             "index_stale_days", DEFAULT_DETECT_CONFIG["index_stale_days"])))
@@ -225,21 +249,43 @@ def probe_tdx_pools(
     return {"probed": probed, "alerts": alerts}
 
 
+def _iso_week_key(day: date) -> str:
+    """ISO 年周键（如 2026-W52），用于「每周一次成功同步」判重。"""
+    iso = day.isocalendar()
+    return f"{iso.year}-W{iso.week:02d}"
+
+
 def probe_index_pools(
-    db: Session, *, index_sync_fn=None,
+    db: Session, *, index_sync_fn=None, effective_day=None,
 ) -> dict:
     """指数池客观调样：调同步自动落地，成功后消解该池 pending 告警。
 
     被截面守卫拒绝（``status='rejected'``）的池**不消解**告警：本次没有落地任何
     事实，旧成分仍在，待确认状态必须保留给人看。
+
+    ``effective_day`` 透传给 ``sync_index_pools``（调样公告日与同步日不一致时
+    写真实生效日）；注入的同步函数不接受该关键字时自动退回旧签名。
+    返回 ``ok``：全部池落地（或空结果）为 True，任一池被守卫拒绝为 False，
+    供调度器决定本周判重 / 允许补跑。
     """
     if index_sync_fn is None:
         from core.services.index_pool_service import sync_index_pools
         index_sync_fn = sync_index_pools
-    results = index_sync_fn(db)  # 内部已 commit
+    try:
+        sig = inspect.signature(index_sync_fn)
+        accepts = ("effective_day" in sig.parameters
+                   or any(p.kind == inspect.Parameter.VAR_KEYWORD
+                          for p in sig.parameters.values()))
+    except (TypeError, ValueError):
+        accepts = False
+    results = (index_sync_fn(db, effective_day=effective_day)
+               if accepts else index_sync_fn(db))  # 内部已 commit
     resolved = 0
     rejected = 0
+    effective_days = set()
     for r in results or []:
+        if r.get("effective_day"):
+            effective_days.add(r["effective_day"])
         if r.get("status") == "rejected":
             rejected += 1
             continue
@@ -247,14 +293,25 @@ def probe_index_pools(
         if pid:
             resolved += resolve_alerts_for_pool(db, pid)
     db.commit()
-    return {"synced": len(results or []) - rejected,
-            "resolved": resolved, "rejected": rejected}
+    synced = len(results or []) - rejected
+    return {"synced": synced, "resolved": resolved, "rejected": rejected,
+            "ok": rejected == 0,
+            "effective_day": sorted(effective_days)[0] if len(effective_days) == 1
+            else None}
 
 
 # ------------------------------------------------------------------ 调度器
 
 class PoolChangeDetectScheduler:
-    """进程内 daemon（60s 轮询）：交易日 16:30 后探通达信池/刷新快照池，周日探指数池。"""
+    """进程内 daemon（60s 轮询）：交易日 16:30 后探通达信池/刷新快照池，
+    每周指定交易日（默认周五）探指数池；失败/守卫拒绝允许后续交易日补跑。
+
+    指数分支状态（均在 ``_probe_state``，由 ``reset_probe_state`` 清理）：
+    - ``index``：最近一次**成功**同步的 ISO 周键，仅成功时写入；
+    - ``index_pending``：存在未成功的调度尝试，允许跨周补跑，成功时清除；
+    - ``index_fail_ts``：最近失败/拒绝的 monotonic 时间，用于 ``index_retry_minutes``
+      冷却，避免 TQ 不可用时每分钟刷日志。
+    """
 
     def __init__(self, *, cfg_provider=None, session_factory=None, now_fn=None,
                  is_trading_day_fn=None, probe=None, index_sync_fn=None,
@@ -353,18 +410,57 @@ class PoolChangeDetectScheduler:
             finally:
                 _probe_state["snapshot"] = today
 
-        # 指数池：指定星期几探测（客观调样自动落地）
-        if (cfg["index_enabled"]
-                and now.weekday() == cfg["index_weekday"]
-                and (now.hour, now.minute) >= cfg["daily_at_hm"]
-                and _probe_state.get("index") != today):
-            try:
-                with self._session_factory() as db:
-                    out["index"] = probe_index_pools(
-                        db, index_sync_fn=self._index_sync_fn)
-            except Exception:  # noqa: BLE001
-                logger.warning("指数池变更探测失败（不影响其它分支）", exc_info=True)
-            finally:
-                _probe_state["index"] = today
+        # 指数池：交易日 + 指定星期（默认周五）后探测，失败允许补跑
+        week = self._index_due(cfg, now, trading_day)
+        if week is not None:
+            self._run_index(cfg, week, out)
 
         return out or None
+
+    def _index_due(self, cfg: dict, now: datetime, trading_day: bool) -> Optional[str]:
+        """返回本周 ISO 周键表示「该跑」，否则 None。"""
+        if not cfg["index_enabled"] or not trading_day:
+            return None
+        wd = now.weekday()
+        if wd > 4 or (now.hour, now.minute) < cfg["daily_at_hm"]:
+            return None  # 周末 / 未到点永不触发
+        week = _iso_week_key(now.date())
+        if _probe_state.get("index") == week:
+            return None  # 本周已成功同步过
+        if wd < cfg["index_weekday"] and _probe_state.get("index_pending") != "1":
+            return None  # 未到本周指定交易日，且无未成功尝试需补跑
+        last_fail = _probe_state.get("index_fail_ts")
+        if last_fail is not None:
+            cooldown = cfg["index_retry_minutes"] * 60.0
+            if time.monotonic() - float(last_fail) < cooldown:
+                return None
+        return week
+
+    def _run_index(self, cfg: dict, week: str, out: dict) -> None:
+        """执行指数同步：仅落地成功写本周判重标记，失败/拒绝留待补跑。"""
+        _probe_state["index_pending"] = "1"
+        effective_day = cfg.get("index_effective_day") or None
+        if effective_day is not None:
+            try:
+                date.fromisoformat(effective_day)
+            except ValueError:
+                logger.warning("pool_change_detect.index_effective_day=%r 非法，"
+                               "回退同步当天交易日", effective_day)
+                effective_day = None
+        ok = False
+        try:
+            with self._session_factory() as db:
+                out["index"] = probe_index_pools(
+                    db, index_sync_fn=self._index_sync_fn,
+                    effective_day=effective_day)
+                ok = bool((out.get("index") or {}).get("ok"))
+        except Exception:  # noqa: BLE001
+            logger.warning("指数池变更探测失败（不影响其它分支，后续交易日可补跑）",
+                           exc_info=True)
+            out["index"] = {"ok": False, "error": "exception"}
+        if ok:
+            _probe_state["index"] = week
+            _probe_state.pop("index_pending", None)
+            _probe_state.pop("index_fail_ts", None)
+        else:
+            _probe_state["index_fail_ts"] = time.monotonic()
