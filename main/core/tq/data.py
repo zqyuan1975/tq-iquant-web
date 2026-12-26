@@ -7,6 +7,7 @@ from datetime import date, timedelta
 import pandas as pd
 import polars as pl
 from typing import Any, Dict, List, Callable, Optional, Tuple
+from .kline_cache import default_cache
 from .utils import (
     GATE, get_tdx_lock, get_tq, P2, P3, PRIORITY_NAMES, current_priority,
     gate_config, p2_fetch_timeout_seconds, parse_priority,
@@ -674,6 +675,11 @@ class TQData:
         merged: Dict[str, dict] = {}
         skipped: List[str] = []
         unit_seconds: List[float] = []
+        # 断点续跑检查点：只在 P2/P3 + 显式区间的每个成功单元后增量落盘。
+        # 中途 DLL 卡死/超时抛错时，已取到的分片已留存，重跑只补剩余股票。
+        resume_cache = default_cache() if (level in (P2, P3) and start and end) else None
+        if resume_cache is not None and not resume_cache.resume_enabled:
+            resume_cache = None
         seen_codes: set = set()        # 单元响应里**有有效数据**的股票列
         seen_columns: set = set()      # 单元响应的列名（含全 NaN 空壳列）
         for period in periods:
@@ -705,6 +711,16 @@ class TQData:
                     self._log_unit(level, period, seg_start, seg_end, len(part),
                                    elapsed, timeout, len(unit_columns))
                     skipped.extend(self.skipped_stocks)
+                    if resume_cache is not None:
+                        try:
+                            resume_cache.store_period(
+                                (one or {}).get(period), part, period,
+                                seg_start, seg_end, str(dividend_type))
+                        except Exception:  # noqa: BLE001 — 检查点失败绝不中断取数
+                            logger.warning(
+                                "[tq-fetch] 断点检查点落盘失败 %s %s %s~%s（%d 只）",
+                                period, level, seg_start, seg_end, len(part),
+                                exc_info=True)
                     for p, fields in (one or {}).items():
                         merge_time_axis(part_fields.setdefault(p, {}), fields or {})
                 # 分片之间：同一时间段、不同股票 → 按列（股票）合并。

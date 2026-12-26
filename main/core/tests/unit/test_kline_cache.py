@@ -169,10 +169,15 @@ def test_dividend_and_period_are_part_of_key(tmp_path):
         ["600000.SH"], "5m", "20261101", "20261118", "front") is None
 
 
-def test_from_config_disabled_returns_none():
+def test_from_config_read_through_disabled_but_resume_on_by_default(tmp_path):
+    """默认关闭读穿透、开启断点续跑检查点；两项全关才返回 None。"""
+    c = KlineCache.from_config({})
+    assert isinstance(c, KlineCache)
+    assert c.read_through_enabled is False
+    assert c.resume_enabled is True
     assert KlineCache.from_config(
-        {"backtest": {"kline_cache": {"enabled": False}}}) is None
-    assert KlineCache.from_config({}) is None
+        {"backtest": {"kline_cache": {
+            "enabled": False, "resume_enabled": False}}}) is None
 
 
 def test_from_config_enabled(tmp_path):
@@ -182,3 +187,39 @@ def test_from_config_enabled(tmp_path):
     })
     assert isinstance(cache, KlineCache)
     assert cache.today_ttl_seconds == pytest.approx(60.0)
+
+
+def test_load_period_partial_returns_cached_subset_and_missing(tmp_path):
+    """断点续跑：按股票粒度返回已落盘部分与待补清单，不再一缺全 miss。"""
+    cache = _cache(tmp_path)
+    raw = _sample_raw()
+    cache.store_period(raw, ["600000.SH"], "1d", "20261101", "20261118", "front")
+
+    loaded, missing = cache.load_period_partial(
+        ["600000.SH", "000001.SZ", "600036.SH"], "1d",
+        "20261101", "20261118", "front")
+    assert list(loaded["Close"].columns) == ["600000.SH"]
+    assert missing == ["000001.SZ", "600036.SH"]
+
+
+def test_store_period_skips_all_blank_column(tmp_path):
+    """通道残缺返回的全 NaN 空壳列不入缓存，避免污染续跑。"""
+    cache = _cache(tmp_path)
+    raw = _sample_raw()
+    blank = {f: df.copy() for f, df in raw.items()}
+    for f in FIELDS:
+        blank[f]["000001.SZ"] = float("nan")
+    cache.store_period(blank, ["000001.SZ"], "1d", "20261101", "20261118", "front")
+    assert not cache._path("000001.SZ", "1d", "front").exists()
+    _, missing = cache.load_period_partial(
+        ["000001.SZ"], "1d", "20261101", "20261118", "front")
+    assert missing == ["000001.SZ"]
+
+
+def test_default_cache_singleton_and_reset(tmp_path):
+    from core.tq import kline_cache as kc
+    c = _cache(tmp_path)
+    kc.set_default_cache(c)
+    assert kc.default_cache() is c
+    kc.set_default_cache(None)
+    assert kc.default_cache() is None

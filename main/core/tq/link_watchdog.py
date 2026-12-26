@@ -251,6 +251,10 @@ class TdxLinkWatchdog:
             self._backoff = 0.0
             self._transition(tq_utils.LINK_CONNECTED, "")
             return tq_utils.LINK_CONNECTED
+        if tq_utils.RECONNECT_DEFERRED_TAG in (error or ""):
+            # 通道正被在途回测/取数占用：不判断线、不加退避，下一轮继续探活
+            logger.warning("通达信通道仍有在途任务，延后本轮重连（不判断线）：%s", error)
+            return "skipped"
         self._grow_backoff(conf)
         self._transition(tq_utils.LINK_OFFLINE, error)
         return tq_utils.LINK_OFFLINE

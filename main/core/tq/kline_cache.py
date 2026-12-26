@@ -21,11 +21,13 @@
 - 值按字符串原样保存（TQ 真机 Volume/Amount 可能是 str、价格为 Decimal），
   重建后仍由既有 ``_to_decimal`` / ``_to_int`` 规整，口径与不缓存逐字一致。
 
-配置（``config.yaml``，缺省关闭 = 行为与接入前完全一致）::
+配置（``config.yaml``）::
 
     backtest:
       kline_cache:
-        enabled: false
+        enabled: false            # 读穿透（全量复用）：默认关闭，正常回测每次取新数据
+        resume_enabled: true      # 断点续跑检查点：默认开启，取数每成功单元即落盘，
+                                  # 通道中断后重跑只补缺失股票；不改变正常回测取数口径
         dir: data/kline_cache
         today_ttl_seconds: 300
 """
@@ -61,16 +63,20 @@ class KlineCache:
         *,
         today_ttl_seconds: float = 300.0,
         clock=None,
+        read_through_enabled: bool = True,
+        resume_enabled: bool = True,
     ) -> None:
         self.base_dir = Path(base_dir)
         self.today_ttl_seconds = max(0.0, float(today_ttl_seconds))
         self._clock = clock or datetime.now
+        self.read_through_enabled = bool(read_through_enabled)
+        self.resume_enabled = bool(resume_enabled)
         self._lock = threading.Lock()
         self._key_locks: Dict[str, threading.Lock] = {}
 
     @classmethod
     def from_config(cls, cfg: Optional[dict] = None) -> Optional["KlineCache"]:
-        """读配置构造；未启用/配置异常 → None（调用方按无缓存处理）。"""
+        """读配置构造；读穿透与续跑检查点全关/配置异常 → None。"""
         if cfg is None:
             try:
                 cfg = load_config()
@@ -78,7 +84,11 @@ class KlineCache:
                 logger.warning("kline cache: 配置读取失败，按未启用处理", exc_info=True)
                 return None
         section = ((cfg or {}).get("backtest") or {}).get("kline_cache") or {}
-        if not isinstance(section, dict) or not bool(section.get("enabled", False)):
+        if not isinstance(section, dict):
+            return None
+        read_through = bool(section.get("enabled", False))
+        resume = bool(section.get("resume_enabled", True))
+        if not (read_through or resume):
             return None
         base_dir = str(section.get("dir") or "data/kline_cache")
         # 相对目录统一锚到运行期数据目录（源码=main/data，打包=app_root/data），
@@ -89,7 +99,8 @@ class KlineCache:
             ttl = float(section.get("today_ttl_seconds", 300))
         except (TypeError, ValueError):
             ttl = 300.0
-        return cls(base_dir, today_ttl_seconds=ttl)
+        return cls(base_dir, today_ttl_seconds=ttl,
+                   read_through_enabled=read_through, resume_enabled=resume)
 
     # ---------------- 取数入口 ----------------
     def load_period(
@@ -100,29 +111,40 @@ class KlineCache:
         end: str,
         dividend_type: str,
     ) -> Optional[dict]:
-        """读一个周期的指定区间；任一股票缺失/过期/切片为空 → None（整体重拉）。
+        """读一个周期的指定区间；任一股票缺失/过期/切片为空 → None（整体重拉）。"""
+        raw, missing = self.load_period_partial(
+            stocks, period, start, end, dividend_type)
+        return None if missing else raw
 
-        返回结构与 ``TQData.get_history_raw`` 的单个周期一致：
-        ``{field: pandas.DataFrame(index=时间戳, columns=股票代码)}``。
+    def load_period_partial(
+        self,
+        stocks: list,
+        period: str,
+        start: str,
+        end: str,
+        dividend_type: str,
+    ) -> tuple:
+        """按股票粒度读缓存，返回 ``(raw, missing_codes)``。
+
+        ``raw`` 结构与 ``TQData.get_history_raw`` 单周期一致：
+        ``{field: pandas.DataFrame(index=时间戳, columns=股票代码)}``；
+        ``missing_codes`` 是未缓存/过期/切片为空的代码，供断点续跑只补这些股票。
         """
         start_dt, end_dt = _parse_day(start), _parse_day(end)
         if start_dt is None or end_dt is None or end_dt < start_dt:
-            return None
+            return {}, [str(c) for c in (stocks or [])]
         frames: Dict[str, pl.DataFrame] = {}
+        missing: list = []
         for code in stocks:
             frame = self._read(code, period, dividend_type)
-            if frame is None:
-                return None
-            if not self._fresh(code, period, dividend_type, end):
-                return None
-            sliced = frame.filter(
-                (pl.col("dt") >= start_dt) & (pl.col("dt") <= end_dt))
-            if sliced.height == 0:
-                return None
-            frames[code] = sliced
-        if not frames:
-            return None
-        return _frames_to_raw(frames)
+            if frame is not None and self._fresh(code, period, dividend_type, end):
+                sliced = frame.filter(
+                    (pl.col("dt") >= start_dt) & (pl.col("dt") <= end_dt))
+                if sliced.height > 0:
+                    frames[str(code)] = sliced
+                    continue
+            missing.append(str(code))
+        return (_frames_to_raw(frames) if frames else {}), missing
 
     def store_period(
         self,
@@ -144,13 +166,17 @@ class KlineCache:
         for code in stocks:
             columns = {"dt": dt_values}
             usable = True
+            has_value = False
             for field in FIELDS:
                 frame = raw.get(field)
                 if frame is None or code not in getattr(frame, "columns", []):
                     usable = False
                     break
-                columns[field] = [_cell(v) for v in frame.loc[timestamps, code].tolist()]
-            if not usable:
+                cells = [_cell(v) for v in frame.loc[timestamps, code].tolist()]
+                columns[field] = cells
+                has_value = has_value or any(c is not None for c in cells)
+            # 通道争用/停牌返回的全 NaN 空壳列不入缓存，否则续跑会误认已取到
+            if not usable or not has_value:
                 continue
             new_frame = pl.DataFrame(
                 columns, schema_overrides={"dt": pl.Datetime("us")})
@@ -230,6 +256,27 @@ class KlineCache:
                     tmp.unlink(missing_ok=True)
                 except OSError:
                     pass
+
+
+# 进程内缓存单例：取数层每单元增量落盘需要反复获取，避免每单元重读 YAML。
+_default_cache: Optional[KlineCache] = None
+_default_loaded = False
+
+
+def default_cache() -> Optional[KlineCache]:
+    """返回进程内默认 KlineCache（配置缓存一次，与 gate_config 同口径）。"""
+    global _default_cache, _default_loaded
+    if not _default_loaded:
+        _default_cache = KlineCache.from_config()
+        _default_loaded = True
+    return _default_cache
+
+
+def set_default_cache(cache: Optional[KlineCache]) -> None:
+    """注入/重置进程内默认缓存（供单测与运行期切换）。"""
+    global _default_cache, _default_loaded
+    _default_cache = cache
+    _default_loaded = True
 
 
 def _parse_day(s: str) -> Optional[datetime]:

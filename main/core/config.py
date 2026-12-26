@@ -826,6 +826,9 @@ def _defaults() -> dict:
         "backtest": {
             "kline_cache": {
                 "enabled": False,
+                # 断点续跑检查点：取数每成功单元即增量落盘，通道中断后重跑只补
+                # 缺失股票；不改变正常回测取数口径（读穿透仍由 enabled 控制）
+                "resume_enabled": True,
                 "dir": "data/kline_cache",
                 "today_ttl_seconds": 300,
             },

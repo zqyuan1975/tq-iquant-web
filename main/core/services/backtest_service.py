@@ -106,9 +106,11 @@ from core.engine.portfolio_builder import (
 )
 from core.engine.strategy_context import parse_risk_eval_periods
 from core.tq.data import TQData, no_trade_bar_mask
-from core.tq.kline_cache import KlineCache
+from core.tq.kline_cache import default_cache
 from core.tq.formula import TQFormula
-from core.tq.utils import P2, TDXConnectionError, TDXLockTimeout, TdxTaskBlocked
+from core.tq.utils import (
+    P2, TDXConnectionError, TDXLockTimeout, TdxFetchTimeout, TdxTaskBlocked,
+)
 from core.engine.tdx_formula import (
     FormulaEvalError,
     cross_periods_of,
@@ -941,34 +943,72 @@ def build_klines(ps, start: date, end: date, db: Session = None,
     end_str = end.strftime("%Y%m%d")
     # J4 exact 档：不复权取数（公司行为由 corporate_actions 显式记账）
     fetch_mode = _fetch_adjust_mode(dividend_mode)
-    cache = KlineCache.from_config()
-    raw_by_period: Optional[dict] = None
-    if cache is not None:
-        cached: Dict[str, dict] = {}
+    cache = default_cache()
+    read_through = cache is not None and cache.read_through_enabled
+    resume_on = cache is not None and cache.resume_enabled
+    raw_by_period: Dict[str, dict] = {}
+    missing_by_period: Dict[str, List[str]] = {p: list(stocks) for p in periods}
+
+    def _merge_columns(cur: dict, addition: dict) -> None:
+        """按股票列合并同一周期的原始字段，不覆盖已有列、不产生重复列。"""
+        for field, df in (addition or {}).items():
+            if not isinstance(df, pd.DataFrame):
+                cur.setdefault(field, None)
+                continue
+            prev = cur.get(field)
+            if not isinstance(prev, pd.DataFrame):
+                cur[field] = df
+                continue
+            extra = [c for c in df.columns if c not in prev.columns]
+            if extra:
+                cur[field] = pd.concat([prev, df[extra]], axis=1)
+
+    def _load_cached() -> None:
+        """按股票粒度从检查点重建已取数据并刷新待补清单。"""
+        assert cache is not None
         for period in periods:
-            raw = cache.load_period(
-                stocks, period,
-                fetch_start_by_period[period].strftime("%Y%m%d"), end_str,
-                fetch_mode)
-            if raw is None:
-                cached = None  # type: ignore[assignment]
-                break
-            cached[period] = raw
-        raw_by_period = cached
-    if raw_by_period is None:
-        tq = TQData()
-        raw_by_period = {}
+            start_str = fetch_start_by_period[period].strftime("%Y%m%d")
+            cached, miss = cache.load_period_partial(
+                stocks, period, start_str, end_str, fetch_mode)
+            _merge_columns(raw_by_period.setdefault(period, {}), cached)
+            missing_by_period[period] = miss
+
+    def _fetch_missing(client: TQData) -> None:
         for group_start in sorted(fetch_groups):
+            group_periods = fetch_groups[group_start]
+            group_stocks = sorted({
+                c for p in group_periods for c in missing_by_period.get(p, [])})
+            if not group_stocks:
+                continue
             start_str = group_start.strftime("%Y%m%d")
-            raw_group = tq.get_history_raw(
-                stocks=stocks, periods=fetch_groups[group_start],
+            raw_group = client.get_history_raw(
+                stocks=group_stocks, periods=group_periods,
                 start=start_str, end=end_str, dividend_type=fetch_mode, count=-1,
             )
             for period, raw in (raw_group or {}).items():
-                raw_by_period[period] = raw
-                if cache is not None:
-                    cache.store_period(
-                        raw, stocks, period, start_str, end_str, fetch_mode)
+                _merge_columns(raw_by_period.setdefault(period, {}), raw)
+
+    if read_through:
+        _load_cached()
+        logger.info(
+            "[回测] K线读穿透：请求=%d 已缓存=%d 待补=%d periods=%s",
+            len(stocks), len(stocks) - len(missing_by_period.get(periods[0], [])),
+            len(missing_by_period.get(periods[0], [])), ",".join(periods))
+    tq = TQData()
+    try:
+        _fetch_missing(tq)
+    except TdxFetchTimeout as e:
+        if not resume_on:
+            raise
+        logger.warning(
+            "[回测] 取数超时，每成功单元已落盘检查点，按股票粒度只补缺失：%s", e)
+        # 超时前成功的分片已由 get_history_raw 增量写入 KlineCache
+        _load_cached()
+        try:
+            _fetch_missing(tq)
+        except (TdxFetchTimeout, TdxTaskBlocked, TDXConnectionError) as e2:
+            logger.error(
+                "[回测] 断点续跑补取仍失败，按已取到数据交 0.9 完整性闸裁定：%s", e2)
     result = _convert_market_data_multi(
         raw_by_period, stocks, stats=stats, window=(start, end))
     # 预热覆盖计数：不足只告警留痕，不补拉（补拉会把窗口重新拉长，见上）

@@ -448,6 +448,8 @@ backtest:
   # 回测 K 线本地 parquet 缓存（默认关闭；开启后结果与不开缓存一致）
   kline_cache:
     enabled: false
+    # 断点续跑检查点（默认开）：每成功单元增量落盘，通道中断后只补缺失股票
+    resume_enabled: true
     dir: data/kline_cache
     today_ttl_seconds: 300
   # K 线覆盖台账（默认关闭，只旁路登记，不跳过取数）

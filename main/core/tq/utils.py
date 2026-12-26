@@ -208,6 +208,11 @@ LINK_OFFLINE = "offline"
 
 _PROBE_FAIL_THRESHOLD_DEFAULT = 2
 _PROBE_TIMEOUT_SECONDS = 2.0
+# close() 在通达信重启/卡死期间可能阻塞数分钟；持 P0 闸无限等它会把回测锁死
+# （2026-12-26 11:43 实证 244s），故给 close 加超时，超时即释放通道闸。
+_RECONNECT_CLOSE_TIMEOUT = 20.0
+#: 重连因通道忙而延后的错误标记（watchdog 据此不误判 offline）
+RECONNECT_DEFERRED_TAG = "延后本轮重连"
 #: 失效连接时等闸的时长：等不到就本轮不动单例（不与在途调用并发 close/initialize）。
 _INVALIDATE_LOCK_TIMEOUT = 5.0
 _PROBE_MARKETS = (0, "5")
@@ -382,24 +387,63 @@ def _link_settings() -> dict:
     return _link_settings_cache
 
 
+def _channel_busy_for_reconnect() -> str:
+    """通道是否仍有在途任务（持闸或排队等待者）；空闲返回空串。"""
+    if GATE.locked():
+        info = GATE.hold_info() or {}
+        return "持闸线程=%s priority=%s 已 %.1fs" % (
+            info.get("thread") or info.get("thread_ident") or "?",
+            info.get("priority") or "?", float(info.get("seconds") or 0))
+    waiters = {k: v for k, v in (GATE.stats().get("waiters") or {}).items() if v}
+    if waiters:
+        return "排队等待者=%s" % waiters
+    return ""
+
+
+def _bounded_close(timeout: float) -> bool:
+    """在 ``timeout`` 秒内执行 ``close_tq()``；超时返回 False，避免无限占闸。"""
+    done = threading.Event()
+
+    def run():
+        try:
+            close_tq()
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=run, name="tdx-close", daemon=True)
+    worker.start()
+    if done.wait(max(0.05, float(timeout))):
+        return True
+    logger.error(
+        "通达信 close() 阻塞超过 %.0fs，已释放 P0 通道闸（DLL 句柄仍可能挂起，"
+        "延后下一轮重连）", timeout)
+    return False
+
+
 def invalidate_link(reason: str) -> bool:
     """就地失效 TQ 单例：置重连中并释放连接，交由 ``get_tq()`` 重新 initialize。
 
     ``_tq.close()`` 会作用在 DLL 句柄上，必须与在途 TQ 调用互斥——否则可能一边
     在 close、一边还有线程用同一句柄。所以这里先拿 TQ 闸：
-    - 本线程已持闸（如 data.py 持闸期间触发探活）→ 直接关（此时不可能有别的
-      线程在调用 DLL）；
-    - 闸被长任务占着（等不到）→ 本轮**不动单例**，只标记状态，下一轮再试
-      （并发 close 或并发重新 initialize 都会和在途调用抢同一句柄）。
+    - 通道仍有在途任务（持闸/排队）→ 本轮直接**延后**，不抢 P0 闸、不 close；
+    - 本线程已持闸（如 data.py 持闸期间触发探活）→ 直接关；
+    - 闸被长任务占着（等不到）→ 本轮**不动单例**，只标记状态，下一轮再试；
+    - close() 本身卡死于 DLL → 按 ``_RECONNECT_CLOSE_TIMEOUT`` 超时释放闸，
+      不再让重连守护把 P0 闸占死数分钟（2026-12-26 244s 事故）。
 
-    返回 ``True``=已执行 close（句柄已丢弃）；``False``=等闸超时未重置（调用方
-    不得当作已重连）。
-
+    返回 ``True``=已执行 close（句柄已丢弃）；``False``=本轮未重置。
     状态在等闸/close **之前**就置 ``reconnecting``：``close()`` 在通达信重启期间
     可能阻塞很久（2026-12-15 实证约 10 分钟），若等 close 返回才改状态，/health
     和左下角徽标会继续显示「在线」而实际所有 TQ 调用都在超时。
     """
     reason = str(reason or "链路探活失败")
+    busy = "" if GATE.held_by_current_thread() else _channel_busy_for_reconnect()
+    if busy:
+        logger.warning("通达信通道仍有在途任务，延后本轮重连（%s）：%s", busy, reason)
+        _set_link_state(LINK_RECONNECTING,
+                        "TQ 通道被占用（在途任务），%s：%s" % (
+                            RECONNECT_DEFERRED_TAG, reason))
+        return False
     _set_link_state(LINK_RECONNECTING, reason)
     closed = False
     if GATE.held_by_current_thread():
@@ -408,12 +452,12 @@ def invalidate_link(reason: str) -> bool:
     else:
         try:
             with get_tdx_lock(timeout=_INVALIDATE_LOCK_TIMEOUT, priority=P0):
-                close_tq()
-                closed = True
+                if _bounded_close(_RECONNECT_CLOSE_TIMEOUT):
+                    closed = True
         except (TDXLockTimeout, TdxTaskBlocked):
             logger.warning(
-                "通达信通道被占用（等闸 %.0fs 超时），本轮不重置连接，下一轮重试：%s",
-                _INVALIDATE_LOCK_TIMEOUT, reason)
+                "通达信通道被占用（等闸 %.0fs 超时），%s，本轮不重置连接：%s",
+                _INVALIDATE_LOCK_TIMEOUT, RECONNECT_DEFERRED_TAG, reason)
     if closed:
         logger.warning("通达信链路失效，已重置 tqcenter 连接（下次调用自动重连）：%s",
                        reason)
@@ -428,7 +472,8 @@ def reconnect_link(reason: str = "") -> tuple:
     if not invalidate_link(reason or "链路探活失败"):
         # 旧实现在等闸超时后仍继续 get_tq→probe→skipped→mark_link_ok，会假报
         # 「已恢复」并清掉失败计数；这里直接按未恢复返回，交给下一轮重试。
-        error = "TQ 通道被占用，等待下一轮重试：%s" % (reason or "链路探活失败")
+        error = "TQ 通道被占用，%s：%s" % (
+            RECONNECT_DEFERRED_TAG, reason or "链路探活失败")
         _set_link_state(LINK_RECONNECTING, error)
         return False, error
     try:

@@ -9,6 +9,7 @@
 - 无后台守护：早盘 08:45–09:15 没有 TQ 调用就没人探活。
 """
 import threading
+import time
 from datetime import datetime
 
 import pytest
@@ -430,3 +431,74 @@ def test_dispatcher_drops_account_handle_on_generation_change(monkeypatch):
     assert dispatcher._account_id == -1
     assert dispatcher._connected is False
     assert dispatcher._link_generation == 2
+
+
+def test_invalidate_link_defers_when_channel_held_by_p2(monkeypatch):
+    """通道正被在途取数占用时，重连不抢 P0 闸、不 close 单例。"""
+    fake = FakeTQ([["600000.SH"]])
+    _install(monkeypatch, fake)
+    utils._set_link_state(utils.LINK_CONNECTED, "")
+    started, release = threading.Event(), threading.Event()
+
+    def holder():
+        with get_tdx_lock(timeout=2, priority="P2"):
+            started.set()
+            release.wait(3)
+
+    thread = threading.Thread(target=holder)
+    thread.start()
+    assert started.wait(2)
+    try:
+        assert utils.invalidate_link("探活返回空列表") is False
+    finally:
+        release.set()
+        thread.join(3)
+    assert fake.closed is False
+    assert "延后" in utils.link_state()["last_error"]
+
+
+def test_invalidate_link_bounds_slow_close_holding_p0_gate(monkeypatch):
+    """close() 卡死时按超时释放 P0 闸，不再把回测锁死数分钟。"""
+    release_close = threading.Event()
+    close_done = threading.Event()
+
+    class WedgedCloseTQ(FakeTQ):
+        def close(self):
+            release_close.wait(5)
+            super().close()
+            close_done.set()
+
+    fake = WedgedCloseTQ()
+    _install(monkeypatch, fake)
+    utils._set_link_state(utils.LINK_CONNECTED, "")
+    monkeypatch.setattr(utils, "_RECONNECT_CLOSE_TIMEOUT", 0.2)
+    t0 = time.monotonic()
+    try:
+        assert utils.invalidate_link("探活返回空列表") is False
+        assert time.monotonic() - t0 < 2
+        # P0 闸已释放：其它线程可以立即拿到通道
+        got = threading.Event()
+        def probe_gate():
+            with get_tdx_lock(timeout=1, priority="P0"):
+                got.set()
+        checker = threading.Thread(target=probe_gate)
+        checker.start()
+        checker.join(2)
+        assert got.is_set()
+    finally:
+        release_close.set()
+        close_done.wait(2)
+
+
+def test_watchdog_defers_reconnect_without_marking_offline(monkeypatch):
+    """延后重连不算断线：不转 offline、不加深退避，下一轮继续探活。"""
+    fake = FakeTQ([None, None])
+    _install(monkeypatch, fake)
+    utils._set_link_state(utils.LINK_CONNECTED, "")
+    monkeypatch.setattr(utils, "reconnect_link", lambda reason=(
+        ""): (False, "TQ 通道被占用（在途任务），延后本轮重连：" + reason))
+    dog = link_watchdog.TdxLinkWatchdog()
+    assert dog.run_once() == "suspect"
+    assert dog.run_once() == "skipped"
+    assert dog.next_sleep_seconds() == link_watchdog.DEFAULT_SETTINGS[
+        "watchdog_interval_seconds"]
