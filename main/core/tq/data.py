@@ -85,12 +85,15 @@ def minute_stock_chunk(period: str, cap: int) -> int:
 
 
 class TdxFetchIncompleteError(RuntimeError):
-    """分片取数合并后股票列数与请求不一致（静默截断防护）。
+    """分片合并把某只股票的有效数据整列弄丢（静默截断防护）。
 
-    只在「某代码在分片响应里出现过、合并后却消失」时抛：这说明合并把整列丢了
+    只在「某代码在单元响应里**有有效数据**、合并后却无有效数据」时抛：说明误用了
+    ``merge_time_axis`` 合并跨股票分片，按时间轴去重把先到分片整列 NaN 化
     （2026-12-25 回测#2：1929 只按时间轴去重后只剩末尾 9 只，日志仍打印 1929）。
-    请求了但任何分片都没返回的股票（新股/停牌/退市）不抛，保留既有「逐股跳过」
-    契约，由回测入口的完整性闸兜底。
+
+    注意区分「单元本来就没有效数据」（停牌/退市/通道争用返回全 NaN 空壳列）与
+    「合并弄丢」：前者不抛本异常，走定向补取 + 告警 + 回测入口完整性闸
+    （2026-12-26 11:41 误判事故）。
     """
 
 
@@ -671,7 +674,8 @@ class TQData:
         merged: Dict[str, dict] = {}
         skipped: List[str] = []
         unit_seconds: List[float] = []
-        seen_codes: set = set()
+        seen_codes: set = set()        # 单元响应里**有有效数据**的股票列
+        seen_columns: set = set()      # 单元响应的列名（含全 NaN 空壳列）
         for period in periods:
             groups = _stock_groups(period)
             unit_what = ("P2 行情分片" if len(groups) > 1 else "P2 批量行情") \
@@ -692,10 +696,14 @@ class TQData:
                             if timeout > 0 else load()
                     elapsed = time.monotonic() - began
                     unit_seconds.append(elapsed)
-                    unit_codes = _column_codes((one or {}).get(period))
-                    seen_codes |= unit_codes
+                    one_period = (one or {}).get(period)
+                    unit_columns = _column_codes(one_period)
+                    seen_columns |= unit_columns
+                    # df.count() 是 C 级非空计数（无 notna() 布尔矩阵），每单元累加，
+                    # 用于区分「单元有数据却被合并 NaN 化」与「TQ 返回全空列」。
+                    seen_codes |= _frame_codes(one_period)
                     self._log_unit(level, period, seg_start, seg_end, len(part),
-                                   elapsed, timeout, len(unit_codes))
+                                   elapsed, timeout, len(unit_columns))
                     skipped.extend(self.skipped_stocks)
                     for p, fields in (one or {}).items():
                         merge_time_axis(part_fields.setdefault(p, {}), fields or {})
@@ -707,58 +715,155 @@ class TQData:
             for p, fields in period_fields.items():
                 merge_stock_axis(merged.setdefault(p, {}), fields)
         self.skipped_stocks = skipped
-        # 合并后一次统计非空列；每单元只记列存在性（零单元格扫描）。
+        # 合并后一次统计有效数据列（C 级 count）。
         actual_codes: set = set()
         for _fields in merged.values():
             actual_codes |= _frame_codes(_fields)
+        # 1) 先拦「真·合并丢数据」：单元里有有效数据、合并后却没了 → 合并口径错，硬停。
+        self._assert_no_merge_loss(
+            level, periods, stocks, actual_codes, seen_codes, skipped=skipped)
+        # 2) 大面积未取到有效数据（通道争用/残缺）→ 只对缺失代码补取一次；
+        #    真丢列与结构性停牌都已排除，补取失败也不中断主结果。
+        actual_codes = self._retry_missing_codes(
+            level, periods, stocks, actual_codes,
+            merged, start, end, dividend_type, count, timeout, what, skipped)
+        # 3) 最终软告警：剩余缺失按既有「逐股跳过」契约放行，由回测入口闸兜底。
         self._audit_fetch_completeness(
             level, periods, stocks, actual_codes, seen_codes,
-            multi_unit=len(unit_seconds) > 1, skipped=skipped)
+            multi_unit=len(unit_seconds) > 1, skipped=skipped,
+            seen_columns=seen_columns, check_hard=False)
         self._log_fetch_summary(level, periods, len(stocks), unit_seconds,
                                 len(actual_codes))
         return merged
 
     @staticmethod
-    def _audit_fetch_completeness(
+    def _assert_no_merge_loss(
         level, periods: List[str], stocks: List[str], actual: set, seen: set,
-        multi_unit: bool, skipped: Optional[List[str]] = None,
+        skipped: Optional[List[str]] = None,
     ) -> None:
-        """分片取数收尾校验：落盘股票列必须与请求一致，不一致必须可见。
+        """真·合并丢数据门禁：单元响应里有有效数据、合并后却无有效数据 → ERROR + 抛错。
 
-        两级判据（口径差异见 :class:`TdxFetchIncompleteError`）：
-
-        1. ``seen - actual - skipped`` 非空 = 某代码在分片响应里出现过、合并后
-           却无有效数据，且不在 TQ 逐股跳过名单里（按时间轴误合并把先到分片
-           整列 NaN 化或丢掉）→ 合并把数据丢了。**打 ERROR 并抛错**，不允许
-           静默产出半截数据。已由 TQ 报跳过的新股/停牌股不误报。
-        2. ``请求 - actual`` 非空（且本轮确实分了多个取数单元）= 该批代码在任何
-           分片里都没返回有效数据（新股/停牌/退市）。打 ERROR 带请求数/落盘数/
-           缺失样例，但**不抛**：这是既有「逐股跳过」契约（``skipped_stocks``
-           + 回测告警），大面积缺失由回测入口的 90% 完整性闸拦下。
+        ``seen`` 是各单元**有有效数据**的列并集；「单元本来返回的就是全 NaN 列」
+        （停牌/退市/通道残缺）不进入 ``seen``，不会误报为合并口径错误。
         """
         requested = {str(c) for c in (stocks or [])}
         if not requested:
             return
         lost = seen - actual - {str(c) for c in (skipped or [])}
-        if lost:
-            sample = "、".join(sorted(lost)[:10])
-            logger.error(
-                "[tq-fetch] 分片合并丢数据：%s periods=%s 请求=%d 落盘=%d 丢失=%d"
-                " 样例=%s（合并口径错误，必须先修合并再取数）",
-                PRIORITY_NAMES.get(level, level), ",".join(periods),
-                len(requested), len(actual), len(lost), sample)
-            raise TdxFetchIncompleteError(
-                "行情分片合并后股票数不一致（请求 %d 只，落盘 %d 只，丢失 %d 只，"
-                "样例：%s）：分片结果被按时间轴去重会把先到的股票整列置空，"
-                "已中止本轮取数" % (len(requested), len(actual), len(lost), sample))
+        if not lost:
+            return
+        sample = "、".join(sorted(lost)[:10])
+        logger.error(
+            "[tq-fetch] 分片合并丢数据：%s periods=%s 请求=%d 落盘=%d 丢失=%d"
+            " 样例=%s（合并口径错误，必须先修合并再取数）",
+            PRIORITY_NAMES.get(level, level), ",".join(periods),
+            len(requested), len(actual), len(lost), sample)
+        raise TdxFetchIncompleteError(
+            "行情分片合并后股票数不一致（请求 %d 只，落盘 %d 只，丢失 %d 只，"
+            "样例：%s）：分片结果被按时间轴去重会把先到的股票整列置空，"
+            "已中止本轮取数" % (len(requested), len(actual), len(lost), sample))
+
+    @staticmethod
+    def _audit_fetch_completeness(
+        level, periods: List[str], stocks: List[str], actual: set, seen: set,
+        multi_unit: bool, skipped: Optional[List[str]] = None,
+        seen_columns: Optional[set] = None, check_hard: bool = True,
+    ) -> None:
+        """分片取数收尾校验：区分「合并丢数据」（硬错）与「未取到有效数据」（告警）。
+
+        1. 硬错：``seen - actual - skipped`` 非空 = 某代码在单元响应里有有效数据、
+           合并后却没有（按时间轴误合并把整列 NaN 化）→ 合并口径错误，抛
+           :class:`TdxFetchIncompleteError`。
+        2. 软告警：``请求 - actual`` 非空（且多单元）= 未取到有效数据，细分为
+           「列存在但全 NaN」（停牌/退市/通道争用残缺）与「完全未返回」；
+           按既有「逐股跳过」契约放行，大面积缺失由回测入口 90% 完整性闸拦下。
+        """
+        requested = {str(c) for c in (stocks or [])}
+        if not requested:
+            return
+        if check_hard:
+            TQData._assert_no_merge_loss(
+                level, periods, stocks, actual, seen, skipped=skipped)
         missing = requested - actual
         if multi_unit and missing:
+            columns = seen if seen_columns is None else (seen_columns | seen)
+            blank = missing & columns
+            absent = missing - columns
             logger.error(
                 "[tq-fetch] 股票列不全：%s periods=%s 请求=%d 落盘=%d 缺失=%d"
-                " 样例=%s（该批代码在任何分片里都未返回，按既有口径跳过）",
+                "（列存在但无有效数据=%d / 完全未返回=%d）样例=%s"
+                "（按既有口径跳过，大面积缺失由回测入口完整性闸拦截）",
                 PRIORITY_NAMES.get(level, level), ",".join(periods),
                 len(requested), len(actual), len(missing),
-                "、".join(sorted(missing)[:10]))
+                len(blank), len(absent), "、".join(sorted(missing)[:10]))
+
+    def _retry_missing_codes(
+        self, level, periods: List[str], stocks: List[str], actual: set,
+        merged: Dict[str, dict], start: str, end: str,
+        dividend_type: int, count: int, timeout: float, what: str,
+        skipped: Optional[List[str]] = None,
+    ) -> set:
+        """大面积未取到有效数据时，对缺失股票做**一次**定向补取。
+
+        只针对 P2 且有显式区间的大面积缺失（≥10 只且 ≥5%），按 ``p2_chunk_size``
+        分片补取，等闸上限 5s、单段时限 30s，不递归。捕获所有通道异常只告警，
+        绝不破坏主取数结果（通道仍被占死时直接降级）。
+        """
+        requested = {str(c) for c in (stocks or [])}
+        missing = sorted(requested - actual - {str(c) for c in (skipped or [])})
+        if level != P2 or not (start and end) or len(missing) < 2 \
+                or len(missing) / max(1, len(requested)) < 0.05 or not periods:
+            return actual
+        try:
+            cfg = gate_config()
+            chunk = max(1, int(cfg.get("p2_chunk_size") or 50))
+        except (TypeError, ValueError):
+            chunk = 50
+        budget = min(timeout if timeout > 0 else 30.0, 30.0)
+        t0 = time.monotonic()
+        recovered: set = set()
+        groups = [missing[i:i + chunk] for i in range(0, len(missing), chunk)]
+        for part in groups:
+            began = time.monotonic()
+            try:
+                with get_tdx_lock(priority=level, timeout=5.0):
+                    def load(part=part):
+                        return self._load_history_raw(
+                            part, periods, start, end, dividend_type, count)
+                    one = _call_with_time_limit(load, budget, "P2 缺失补取")
+            except Exception as e:  # noqa: BLE001 — 补取属尽力而为，不得中断回测
+                logger.warning(
+                    "[tq-fetch] 缺失补取失败（%d 只，%.1fs）：%s",
+                    len(part), time.monotonic() - began, e)
+                continue
+            for p, period_fields in (one or {}).items():
+                target = merged.setdefault(p, {})
+                for field, df in (period_fields or {}).items():
+                    prev = target.get(field)
+                    if isinstance(prev, pd.DataFrame) and isinstance(df, pd.DataFrame):
+                        overlap = [c for c in df.columns if c in prev.columns]
+                        extra = [c for c in df.columns if c not in prev.columns]
+                        # 同列用补取值替换主取数的全 NaN 旧列，保持原列序、不生重复列
+                        replaced = prev.copy()
+                        for c in overlap:
+                            replaced[c] = df[c]
+                        target[field] = pd.concat([replaced, df[extra]], axis=1) \
+                            if extra else replaced
+                    elif df is None:
+                        target.setdefault(field, None)
+                    else:
+                        target[field] = df
+                recovered |= _frame_codes(period_fields)
+        if recovered:
+            logger.info(
+                "[tq-fetch] 缺失补取：缺失=%d 救回=%d periods=%s 耗时=%.1fs",
+                len(missing), len(recovered), ",".join(periods),
+                time.monotonic() - t0)
+        else:
+            logger.warning(
+                "[tq-fetch] 缺失补取：缺失=%d 救回=0 periods=%s（按既有口径跳过）",
+                len(missing), ",".join(periods))
+        return actual | recovered
 
     @staticmethod
     def _segments(period: str, start: str, end: str) -> List[Tuple[str, str]]:

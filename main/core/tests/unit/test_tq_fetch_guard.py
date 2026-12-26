@@ -459,3 +459,104 @@ def test_long_tail_unit_warns_about_external_channel_contention(caplog):
     td._log_fetch_summary(g.P2, ["1d"], 200, [1.0, 1.1, 1.2, 1.3, 42.0])
     warns = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert any("单段长尾" in m and "P2 为进程内闸" in m for m in warns)
+
+
+def test_blank_columns_and_unreturned_stocks_never_raise_merge_loss(caplog):
+    """列存在但全 NaN / 完全未返回都属「请求未返回有效数据」，不得抛硬错。
+
+    复现 2026-12-26 11:41 事故：请求 4184、落盘 3957、227 只全空列，
+    被误判为「分片合并丢数据」中断回测；真实合并丢列的形态是**合并后连列都没了**。
+    """
+    from core.tq import data as data_mod
+
+    caplog.set_level(logging.INFO, logger="core.tq.data")
+    requested = {f"{600000 + i}.SH" for i in range(14)}
+    seen = requested - {"600012.SH", "600013.SH"}  # 2 只完全未返回
+    actual = seen - {"600010.SH", "600011.SH"}     # 2 只列在但全 NaN
+    data_mod.TQData._audit_fetch_completeness(
+        g.P2, ["1d"], sorted(requested), actual, actual,
+        multi_unit=True, seen_columns=seen, skipped=[])
+    errs = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    assert not any("分片合并丢数据" in m for m in errs)
+    assert any("股票列不全" in m and "列存在但无有效数据=2" in m
+               and "完全未返回=2" in m for m in errs)
+
+
+def test_true_merge_column_loss_still_raises(caplog):
+    """某代码在单元响应里有有效数据、合并后被整列 NaN 化 → 仍是合并口径硬错。"""
+    from core.tq import data as data_mod
+
+    caplog.set_level(logging.ERROR, logger="core.tq.data")
+    requested = {f"{600000 + i}.SH" for i in range(6)}
+    seen = requested
+    actual = requested - {"600000.SH", "600001.SH"}
+    with pytest.raises(data_mod.TdxFetchIncompleteError) as ei:
+        data_mod.TQData._audit_fetch_completeness(
+            g.P2, ["1d"], sorted(requested), actual, seen,
+            multi_unit=True, seen_columns=requested, skipped=[])
+    assert "请求 6 只" in str(ei.value) and "落盘 4 只" in str(ei.value)
+    assert any("分片合并丢数据" in r.getMessage() for r in caplog.records)
+
+
+def test_large_missing_triggers_single_targeted_retry(monkeypatch, caplog):
+    """大面积缺失：只补取缺失股票一次，成功则并入结果，不再重取全池。"""
+    import pandas as pd
+    from core.tq import data as data_mod
+
+    caplog.set_level(logging.INFO, logger="core.tq.data")
+    monkeypatch.setattr(data_mod, "gate_config", lambda: {
+        "enabled": True, "p2_chunk_size": 3})
+    td = data_mod.TQData()
+    stocks = [f"{600000 + i}.SH" for i in range(12)]
+    calls = []
+
+    def fake_load(part, periods, start, end, dividend_type, count):
+        td.skipped_stocks = []
+        calls.append(list(part))
+        # 首轮最后 2 只全 NaN，补取轮恢复有效值
+        blank = end == "20260116" and len(calls) <= 4
+        cols = {}
+        for c in part:
+            is_blank = blank and c in stocks[-2:]
+            cols[c] = [float("nan"), float("nan")] if is_blank else [1.0, 2.0]
+        return {"1d": {"Close": pd.DataFrame(
+            cols, index=pd.to_datetime(["2026-01-12", "2026-01-13"]))}}
+
+    monkeypatch.setattr(td, "_load_history_raw", fake_load)
+    raw = td.get_history_raw(stocks, ["1d"], start="20260112",
+                             end="20260116", priority="P2")
+    assert len(raw["1d"]["Close"].columns) == 12
+    assert raw["1d"]["Close"][stocks[-1]].notna().all()
+    # 主取数 4 片 + 补取 1 片（只含 2 只）
+    assert len(calls) == 5 and calls[-1] == stocks[-2:]
+    assert any("缺失补取" in r.getMessage() for r in caplog.records)
+
+
+def test_targeted_retry_failure_does_not_break_fetch(monkeypatch, caplog):
+    """补取抛 TDXLockTimeout / 仍无数据时只告警降级，不中断回测。"""
+    import pandas as pd
+    from core.tq import data as data_mod
+    from core.tq.utils import TDXLockTimeout
+
+    caplog.set_level(logging.INFO, logger="core.tq.data")
+    monkeypatch.setattr(data_mod, "gate_config", lambda: {
+        "enabled": True, "p2_chunk_size": 3})
+    td = data_mod.TQData()
+    stocks = [f"{600000 + i}.SH" for i in range(12)]
+    calls = []
+
+    def fake_load(part, periods, start, end, dividend_type, count):
+        td.skipped_stocks = []
+        calls.append(list(part))
+        if len(calls) > 4:
+            raise TDXLockTimeout("通道被占用")
+        cols = {c: ([float("nan"), float("nan")] if c in stocks[-2:] else [1.0, 2.0])
+                for c in part}
+        return {"1d": {"Close": pd.DataFrame(
+            cols, index=pd.to_datetime(["2026-01-12", "2026-01-13"]))}}
+
+    monkeypatch.setattr(td, "_load_history_raw", fake_load)
+    raw = td.get_history_raw(stocks, ["1d"], start="20260112",
+                             end="20260116", priority="P2")
+    assert int(raw["1d"]["Close"].notna().any().sum()) == 10
+    assert any("缺失补取失败" in r.getMessage() for r in caplog.records)
