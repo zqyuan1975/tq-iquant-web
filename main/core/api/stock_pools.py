@@ -1,3 +1,5 @@
+from datetime import date as _date
+
 from fastapi import APIRouter, Depends
 from pydantic import BaseModel
 from sqlalchemy.exc import IntegrityError
@@ -303,4 +305,41 @@ def delete_membership(membership_id: int, db: Session = Depends(get_db)):
     if not _svc_delete_membership(db, membership_id):
         return err(404, "成分记录不存在")
     return ok()
+
+
+# ---------------------------------------------------------------------------
+# PIT 覆盖只读查询：发起回测 / 构建组合时快速定位正确起点
+# ---------------------------------------------------------------------------
+@router.get("/pit-coverage")
+def pit_coverage(
+    portfolio_strategy_id: int | None = None,
+    pool_ids: str | None = None,
+    start_date: _date | None = None,
+    db: Session = Depends(get_db),
+):
+    """组合或待选股池的 PIT 覆盖起点与建议回测起点（与引擎同源，纯只读）。
+
+    ``portfolio_strategy_id`` 与 ``pool_ids`` 二选一；``pool_ids`` 为逗号分隔整数。
+    """
+    from core.services.pool_pit_coverage import pool_pit_coverage as _svc_pit_coverage
+
+    ids: list[int] | None = None
+    if pool_ids:
+        ids = []
+        for part in pool_ids.split(","):
+            part = part.strip()
+            if not part:
+                continue
+            try:
+                ids.append(int(part))
+            except ValueError:
+                return err(400, f"pool_ids 含非法整数：{part}")
+    if portfolio_strategy_id is None and not ids:
+        return err(400, "请提供 portfolio_strategy_id 或 pool_ids")
+    try:
+        return ok(_svc_pit_coverage(
+            db, portfolio_strategy_id=portfolio_strategy_id,
+            pool_ids=ids, start_date=start_date))
+    except LookupError as exc:
+        return err(404, str(exc))
 

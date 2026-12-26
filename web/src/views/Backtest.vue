@@ -42,6 +42,7 @@ import { deriveBlockCode } from '../utils/blockCode'
 import { MARKET_GATE_OVERRIDES } from '../utils/marketGate'
 import PageHeader from '../components/PageHeader.vue'
 import ParameterGuide from '../components/ParameterGuide.vue'
+import PitCoverageHint from '../components/PitCoverageHint.vue'
 import { fmtMoney, fmtPrice, fmtQty, fmtPct, fmtSignedPct } from '../utils/format'
 import { useTable } from '../composables/useTable'
 import TableToolbar from '../components/TableToolbar.vue'
@@ -1744,6 +1745,17 @@ const multiBtStart = ref('')
 const multiBtEnd = ref('')
 const multiBtName = ref('')
 const multiBtSelected = ref<number[]>([])
+/** 多组合回测所选组合的池并集，用于 PIT 覆盖提示（与 pool_ids 查询同源） */
+const multiBtPoolIds = computed<number[]>(() => {
+  const ids: number[] = []
+  for (const pid of multiBtSelected.value) {
+    const p = portfolios.value.find(x => x.id === pid)
+    for (const poolId of p?.stock_pool_ids?.length ? p.stock_pool_ids : [p?.stock_pool_id]) {
+      if (typeof poolId === 'number' && poolId > 0 && !ids.includes(poolId)) ids.push(poolId)
+    }
+  }
+  return ids
+})
 const multiBtMsg = ref('')
 const multiBtParams = reactive({
   dividend_mode: 'exact' as '' | 'front' | 'back' | 'dual' | 'exact',
@@ -4382,6 +4394,9 @@ watch(theme, () => {
         <label>结束 <input v-model="multiBtEnd" type="date" class="field-select" data-field="multi_end" /></label>
         <label>名称 <input v-model="multiBtName" class="field-select" placeholder="可选" data-field="multi_name" /></label>
       </div>
+      <PitCoverageHint :pool-ids="multiBtPoolIds" :start-date="multiBtStart" :show-apply="true"
+                       :pit-enabled="multiBtParams.pool_pit_enabled === 'off' ? false : null"
+                       @apply-start="multiBtStart = $event" />
       <div style="display:flex;flex-wrap:wrap;gap:10px;margin-top:10px;align-items:flex-end">
         <label style="font-size:12px">复权模式
           <select v-model="multiBtParams.dividend_mode" class="field-select" data-field="multi_dividend_mode">
@@ -5054,6 +5069,9 @@ watch(theme, () => {
                 </span>
               </div>
             </div>
+            <PitCoverageHint :portfolio-strategy-id="form.portfolio_strategy_id || null"
+                             :start-date="form.start_date" :show-apply="true"
+                             @apply-start="form.start_date = $event" />
           </div>
 
           <!-- 分钟级口径提示（弹窗内）：仅当本次所选组合含日线以下周期策略时显示 -->

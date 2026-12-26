@@ -11,6 +11,7 @@ import PageHeader from '../components/PageHeader.vue'
 import PoolSelect from '../components/PoolSelect.vue'
 import PoolMultiSelect from '../components/PoolMultiSelect.vue'
 import FieldLabel from '../components/FieldLabel.vue'
+import PitCoverageHint from '../components/PitCoverageHint.vue'
 import ParameterGuide from '../components/ParameterGuide.vue'
 import { BENCHMARKS, DEFAULT_BENCHMARK } from '../utils/benchmarks'
 import { MARKET_GATE_ENGINES, MARKET_GATE_MODES, MARKET_GATE_VOTE_MODES } from '../utils/marketGate'
@@ -1178,6 +1179,10 @@ function onPoolDeleted(id: number) {
   if (strategyForm.value.stock_pool_id === id) strategyForm.value.stock_pool_id = null
 }
 
+/** 组合表单已选股池（用于 PIT 覆盖即时提示） */
+const portfolioPoolIds = computed<number[]>(() =>
+  (portfolioForm.value.stock_pool_ids || []).filter((v: unknown) => typeof v === 'number' && v > 0))
+
 // 下拉选项源
 function optionsOf(src: string | undefined, pid?: number) {
   if (!src) return []
@@ -1379,6 +1384,8 @@ onMounted(loadPortfolios)
                 <span v-if="portfolioFieldErrors[fld.key]" class="field-error" data-test="portfolio-field-error">{{ portfolioFieldErrors[fld.key] }}</span>
               </div>
             </div>
+            <PitCoverageHint v-if="g.title === '基本信息'" :pool-ids="portfolioPoolIds"
+                             :pit-enabled="!!portfolioForm.pool_pit_enabled" />
             <div v-if="g.title.startsWith('每日参与率') && participationLegacyHint(portfolioForm)"
                  class="participation-legacy-hint" data-test="participation-legacy-hint">
               <span>

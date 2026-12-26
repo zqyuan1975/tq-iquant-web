@@ -7230,6 +7230,42 @@ export async function deleteMembership(mid: number) {
   return res.data.data
 }
 
+// ---- PIT 覆盖查询（发起回测 / 构建组合时快速定位正确起点，与引擎同源） ----
+export interface PitCoveragePoolItem {
+  pool_id: number; code: string; name: string
+  coverage_from: string | null; periods: number; membership_rows: number
+  selection_coverage_from: string | null; quality: string
+}
+export interface PitCoverageInfo {
+  source: 'portfolio' | 'pool_query'
+  portfolio_strategy_id: number | null
+  pool_ids: number[]
+  pit_enabled: boolean
+  data_ready: boolean
+  coverage_from: string | null
+  earliest_safe_start: string | null
+  recommended_start: string | null
+  buffer_days: number
+  interval_count: number
+  quality: string
+  quality_counts: Record<string, number>
+  uncovered: boolean
+  note: string
+  pools: PitCoveragePoolItem[]
+}
+export async function getPitCoverage(params: {
+  portfolio_strategy_id?: number | null
+  pool_ids?: number[]
+  start_date?: string
+}): Promise<PitCoverageInfo> {
+  const query: Record<string, string | number> = {}
+  if (params.portfolio_strategy_id) query.portfolio_strategy_id = params.portfolio_strategy_id
+  if (params.pool_ids?.length) query.pool_ids = params.pool_ids.join(',')
+  if (params.start_date) query.start_date = params.start_date
+  const res = await api.get<ApiResponse<PitCoverageInfo>>('/stock-pools/pit-coverage', { params: query })
+  return res.data.data
+}
+
 // ---- 指数增强：ETF 核心 + hybrid 卫星组合配置与回测编排 ----
 export type IndexEnhanceRebalanceMode = 'threshold' | 'daily' | 'weekly' | 'buy_hold'
 
