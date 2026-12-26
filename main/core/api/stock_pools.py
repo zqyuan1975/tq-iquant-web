@@ -343,3 +343,8 @@ def pit_coverage(
     except LookupError as exc:
         return err(404, str(exc))
 
+
+# 短路径别名：与 /api/stock-pools/pit-coverage 共用同一处理函数，零逻辑副本
+pools_alias_router = APIRouter(prefix="/api/pools", tags=["stock_pools"])
+pools_alias_router.add_api_route("/pit-coverage", pit_coverage, methods=["GET"])
+

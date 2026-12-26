@@ -34,13 +34,20 @@
           </tr>
         </tbody>
       </table>
-      <div class="pit-coverage-doc">完整口径见 docs/组合PIT与回测起点设置说明.md</div>
+      <div class="pit-coverage-doc">
+        <a href="#" class="pit-coverage-doc-link" data-test="pit-coverage-doc"
+           @click.prevent="docOpen = !docOpen">{{ docOpen ? '收起完整 PIT 说明' : '完整 PIT 说明' }}</a>
+        <span> · docs/组合PIT与回测起点设置说明.md</span>
+      </div>
+      <div v-if="docOpen" class="pit-coverage-doc-body" data-test="pit-coverage-doc-body" v-html="docHtml"></div>
     </div>
   </div>
 </template>
 
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
+import { marked } from 'marked'
+import pitDocSource from '../../../docs/组合PIT与回测起点设置说明.md?raw'
 import { getPitCoverage, type PitCoverageInfo } from '../api'
 
 const props = withDefaults(defineProps<{
@@ -56,6 +63,10 @@ const emit = defineEmits<{ 'apply-start': [date: string] }>()
 
 const info = ref<PitCoverageInfo | null>(null)
 const expanded = ref(false)
+const docOpen = ref(false)
+// 与 Guide.vue 同源：构建时打进仓库文档，不在页面内维护第二份口径副本
+marked.setOptions({ gfm: true, breaks: false })
+const docHtml = marked.parse(pitDocSource.replace(/^\uFEFF/, '')) as string
 let seq = 0
 
 const QUALITY_LABEL: Record<string, string> = {
@@ -75,7 +86,7 @@ const isUncovered = computed(() =>
 const warn = computed(() => !displayPitEnabled.value || isUncovered.value || !info.value?.data_ready)
 const warnText = computed(() => {
   if (!info.value?.data_ready) return '该股池没有历史成分区间；开启 PIT 后回测将回落当前成分（存在前视）'
-  if (!displayPitEnabled.value) return '当前未启用时点股票池；以上为开启 PIT 后的覆盖参考，按静态成分回测（存在前视）'
+  if (!displayPitEnabled.value) return '当前为静态成分（未启用时点股票池）；以上为开启 PIT 后的覆盖参考，按静态成分回测（存在前视）'
   if (isUncovered.value) return `所选起点早于覆盖起点 ${info.value.coverage_from}，该段将 fail-open 回落当前成分（等同旧口径）`
   return info.value.note
 })
@@ -112,6 +123,17 @@ watch(() => [props.portfolioStrategyId, (props.poolIds || []).join(',')], refres
 .pit-coverage-tag.off { background: var(--ink-faint); color: var(--ink-soft); }
 .pit-coverage-main { color: var(--ink); }
 .pit-coverage-caliber, .pit-coverage-doc { color: var(--ink-soft); }
+.pit-coverage-doc-link { color: var(--accent); text-decoration: underline; cursor: pointer; }
+.pit-coverage-doc-body {
+  max-height: 420px; overflow: auto; margin-top: 8px; padding: 10px 12px;
+  background: var(--card-bg); border: 1px solid var(--line); border-radius: 4px;
+  color: var(--ink); font-size: 12px; line-height: 1.65;
+}
+.pit-coverage-doc-body :deep(table) { width: 100%; border-collapse: collapse; margin: 6px 0; }
+.pit-coverage-doc-body :deep(th), .pit-coverage-doc-body :deep(td) {
+  text-align: left; padding: 3px 6px; border-bottom: 1px solid var(--line);
+}
+.pit-coverage-doc-body :deep(code) { background: var(--ink-faint); padding: 0 3px; border-radius: 2px; }
 .pit-coverage-btn {
   border: 1px solid var(--line); background: var(--card-bg); color: var(--accent);
   border-radius: 3px; padding: 1px 7px; font-size: 11px; cursor: pointer;

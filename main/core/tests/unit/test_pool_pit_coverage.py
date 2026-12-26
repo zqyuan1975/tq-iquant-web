@@ -108,7 +108,12 @@ def test_api_endpoint(client, db):
     assert r.status_code == 200
     assert r.json()["data"]["uncovered"] is False
 
+    # 短路径别名与长路径同源同参
+    alias = client.get("/api/pools/pit-coverage", params={"pool_ids": "1,2"})
+    assert alias.status_code == 200 and alias.json()["data"] == r.json()["data"]
+
     # 统一响应格式：HTTP 200 + body.code 非 0 表示错误
+    assert client.get("/api/pools/pit-coverage").json()["code"] == 400
     assert client.get("/api/stock-pools/pit-coverage").json()["code"] == 400
     assert client.get("/api/stock-pools/pit-coverage", params={"pool_ids": "1,abc"}).json()["code"] == 400
     assert client.get("/api/stock-pools/pit-coverage", params={"portfolio_strategy_id": 999}).json()["code"] == 404

@@ -8,7 +8,7 @@ import os
 from core.db import init_db, SessionLocal
 from core.config import ensure_shanghai_timezone, load_config
 from core.version import APP_VERSION
-from core.api.stock_pools import router as stock_pools_router
+from core.api.stock_pools import pools_alias_router, router as stock_pools_router
 from core.api.corporate_actions import router as corporate_actions_router
 from core.api.formulas import router as formulas_router
 from core.api.strategies import router as strategies_router
@@ -477,6 +477,7 @@ from core.local_guard import LocalOnlyGuardMiddleware  # noqa: E402
 app.add_middleware(LocalOnlyGuardMiddleware)
 
 app.include_router(stock_pools_router)
+app.include_router(pools_alias_router)
 app.include_router(formulas_router)
 app.include_router(strategies_router)
 app.include_router(backtest_router)
