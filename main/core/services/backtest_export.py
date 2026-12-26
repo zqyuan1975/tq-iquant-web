@@ -97,6 +97,45 @@ class PdfExportUnavailable(RuntimeError):
     """离线环境找不到可用的 Chromium 内核浏览器（Edge/Chrome）。"""
 
 
+def _contribution_csv_rows(detail: dict) -> list:
+    """策略级收益贡献（主口径）附加行：与详情页/HTML 报告同源，追加在指标汇总末尾。
+
+    - 优先 ``strategy_contributions``（含期初分账/期末分账净值），兼容仅含
+      ``strategy_evaluations`` 注入贡献字段的详情 payload；
+    - 不新增导出类型、不改既有组合级行的顺序与数值；
+    - 策略名清洗逗号/换行，保证两列 CSV 结构不被破坏。
+    """
+    contribs = detail.get("strategy_contributions") or []
+    if not contribs:
+        contribs = [
+            s for s in (detail.get("strategy_evaluations") or [])
+            if s.get("contribution_rate") is not None
+            or s.get("contribution_amount") is not None
+        ]
+    rows = []
+    for c in contribs:
+        sid = c.get("strategy_id")
+        name = str(c.get("strategy_name") or f"策略{sid}")
+        name = name.replace(",", " ").replace("\r", " ").replace("\n", " ")
+        prefix = f"策略 #{sid} {name}"
+        rows.extend([
+            (f"{prefix} · 贡献收益率(%)", _as_pct(c.get("contribution_rate"))),
+            (f"{prefix} · 贡献金额(元)", c.get("contribution_amount")),
+            (f"{prefix} · 期初分账资金(元)", c.get("initial_allocation")),
+            (f"{prefix} · 期末分账净值(元)", c.get("ending_ledger_value")),
+            (f"{prefix} · 分账现金最低值(元)", c.get("min_ledger_cash")),
+            (f"{prefix} · 分账现金透支",
+             "是" if c.get("overdrawn") is True else "否"),
+        ])
+    summary = detail.get("strategy_contribution_summary") or {}
+    if summary.get("contribution_sum_rate") is not None:
+        rows.append(("收益贡献归因 · 贡献收益率合计(%)",
+                     _as_pct(summary["contribution_sum_rate"])))
+    if summary.get("has_overdrawn"):
+        rows.append(("收益贡献归因 · 存在跨策略融资透支", "是"))
+    return rows
+
+
 def build_csv(detail: dict, kind: str) -> str:
     """详情 payload → CSV 文本（含 UTF-8 BOM，Excel 直接可读）。
 
@@ -181,6 +220,7 @@ def build_csv(detail: dict, kind: str) -> str:
             ("大额成交额占比(%)", _as_pct(cap.get("large_trade_amount_ratio"))),
             ("单笔仓位集中度", cap.get("pressure_level")),
         ]
+        rows.extend(_contribution_csv_rows(detail))
         writer.writerow(["指标", "数值"])
         for label, value in rows:
             writer.writerow([label, "" if value is None else value])

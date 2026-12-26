@@ -3327,16 +3327,80 @@ def _eval_rows(ev: dict) -> List[List[str]]:
     return out
 
 
+def _contribution_map(detail: dict) -> dict:
+    """策略级收益贡献归因字段（主口径，与详情页 strategyCards 同源）。
+
+    优先取 ``strategy_contributions``（含期初分账/期末分账净值等全字段），
+    再用 ``strategy_evaluations`` 中 get_record_detail 注入的贡献字段补齐，
+    兼容只含评估条目的详情 payload。
+    """
+    out: dict = {}
+    for c in detail.get("strategy_contributions") or []:
+        sid = c.get("strategy_id")
+        if sid is not None:
+            out[sid] = dict(c)
+    for s in detail.get("strategy_evaluations") or []:
+        sid = s.get("strategy_id")
+        if sid is None:
+            continue
+        entry = dict(out.get(sid) or {})
+        for k in ("strategy_name", "contribution_rate", "contribution_amount",
+                  "overdrawn", "min_ledger_cash", "no_equity_curve"):
+            if entry.get(k) is None and s.get(k) is not None:
+                entry[k] = s[k]
+        entry.setdefault("strategy_name", s.get("strategy_name"))
+        out[sid] = entry
+    return out
+
+
+def _contribution_block(c: dict) -> str:
+    """单个策略的「收益贡献（主口径）」表 + 负现金透支警示（与详情页同文案）。"""
+    if not c:
+        return ""
+    rate = c.get("contribution_rate")
+    amount = c.get("contribution_amount")
+    min_cash = c.get("min_ledger_cash")
+    overdrawn = c.get("overdrawn") is True
+    rows = [
+        ["贡献收益率", pct_signed(rate) if rate is not None else "—"],
+        ["贡献金额(元)", money(amount)],
+        ["期初分账资金(元)", money(c.get("initial_allocation"))],
+        ["期末分账净值(元)", money(c.get("ending_ledger_value"))],
+        ["分账现金最低值(元)", money(min_cash)],
+    ]
+    classes = [[None, cls(rate)], [None, cls(amount)], [None, None],
+               [None, None], [None, "fail" if overdrawn else None]]
+    parts = ['<div class="sub-h">收益贡献（主口径）</div>',
+             _table(["指标", "数值"], rows, classes)]
+    if overdrawn:
+        parts.append(
+            '<div class="spb"><div class="spb-t">⚠ 分账现金曾透支'
+            + (f'至 {money(min_cash)} 元' if min_cash is not None else '')
+            + '</div><ul><li>该策略占用了其他策略的现金（无息融资），已产生隐含杠杆；'
+            '下方「分账净值口径」指标含杠杆放大，不可作为该策略独立绩效或与组合收益直接比较。'
+            '</li></ul></div>')
+    if c.get("no_equity_curve"):
+        parts.append('<p class="note">该策略在回测区间内 0 成交且无持仓，'
+                     '对组合收益贡献为 0，不产出策略级曲线与指标。</p>')
+    return "".join(parts)
+
+
 def _strategy_eval_section(detail: dict) -> str:
     ev = detail.get("evaluations")
     sevs = detail.get("strategy_evaluations") or []
-    if not ev and not sevs:
+    cmap = _contribution_map(detail)
+    if not ev and not sevs and not cmap:
         return ""
     title = "六、策略绩效评估"
     body = [
         '<p class="note">总收益、累计收益与回撤从回测初始权益起算，包含首日盈亏；'
         '超额最大回撤采用几何相对净值 (1+策略日收益)/(1+基准日收益) 累乘。</p>'
     ]
+    if cmap:
+        body.append(
+            '<p class="note">策略绩效以<b>收益贡献（主口径）</b>为准：把组合每日盈亏精确分解到各策略'
+            '（Σ贡献收益率 = 组合总收益率）；<b>分账净值口径</b>含跨策略融资（负现金=无息借款），'
+            '仅作辅助参考，不可作为独立绩效或与组合收益直接比较。</p>')
     if ev:
         cards = "".join([
             _kpi("总收益", pct(ev.get("total_return")), value_cls=cls(ev.get("total_return"))),
@@ -3353,11 +3417,24 @@ def _strategy_eval_section(detail: dict) -> str:
         body.append(_table(["指标", "数值"], rows, [[None, c] for _, _, c in evs]))
     if sevs:
         for s in sevs:
-            body.append(f"<h3>策略 #{s.get('strategy_id')}：{esc(s.get('strategy_name'))}</h3>")
+            sid = s.get("strategy_id")
+            body.append(f"<h3>策略 #{sid}：{esc(s.get('strategy_name'))}</h3>")
+            c = cmap.get(sid)
+            if c:
+                body.append(_contribution_block(c))
             srows = _eval_rows(s)
-            rows = [[label, value] for label, value, _ in srows]
-            body.append(_table(["指标", "数值"], rows,
-                               [[None, c] for _, _, c in srows]) if srows else _empty("无评估数据"))
+            if srows:
+                body.append('<div class="sub-h">分账净值口径指标（辅助参考，含跨策略融资）</div>')
+                rows = [[label, value] for label, value, _ in srows]
+                body.append(_table(["指标", "数值"], rows,
+                                   [[None, c2] for _, _, c2 in srows]))
+            elif not c:
+                body.append(_empty("无评估数据"))
+    elif cmap:
+        for c in detail.get("strategy_contributions") or []:
+            sid = c.get("strategy_id")
+            body.append(f"<h3>策略 #{sid}：{esc(c.get('strategy_name'))}</h3>")
+            body.append(_contribution_block(cmap.get(sid, c)))
     return _section(title, "".join(body))
 
 
@@ -3397,6 +3474,7 @@ body{font-family:-apple-system,'Segoe UI','Microsoft YaHei',sans-serif;margin:0;
 .wrap{max-width:1080px;margin:0 auto;padding:24px 28px 64px}
 h1{font-size:22px;margin:0 0 6px} h2{font-size:17px;border-left:4px solid #4a7ec4;padding-left:10px;margin:28px 0 12px}
 h3{font-size:14px;color:#374151;margin:18px 0 8px}
+.sub-h{font-size:13px;color:#374151;font-weight:700;margin:10px 0 6px}
 section{background:#fff;border:1px solid #e5e7eb;border-radius:8px;padding:16px 20px;margin-top:18px}
 .meta{font-size:13px;color:#4b5563;line-height:1.9;margin-bottom:14px}.gen{color:#9ca3af;font-size:12px}
 .kpi-grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(150px,1fr));gap:10px;margin:10px 0}

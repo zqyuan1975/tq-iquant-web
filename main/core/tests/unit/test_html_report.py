@@ -1418,3 +1418,77 @@ def test_report_participation_section_tolerates_missing_keys():
     body = _hr._participation_section(detail)
     assert "每日参与率成交模型" in body
     assert "NaN" not in body and "undefined" not in body and "None" not in body
+
+
+def _detail_with_contributions():
+    """与详情页 strategyCards 同源的贡献归因 payload（含透支策略与无权益曲线策略）。"""
+    detail = _detail()
+    detail["strategy_contributions"] = [
+        {
+            "strategy_id": 1, "strategy_name": "动量",
+            "contribution_rate": 0.0801, "contribution_amount": 80100.0,
+            "initial_allocation": 500000.0, "ending_ledger_value": 580100.0,
+            "min_ledger_cash": -12345.67, "overdrawn": True,
+            "no_equity_curve": False,
+        },
+        {
+            "strategy_id": 2, "strategy_name": "空仓策略",
+            "contribution_rate": 0.0, "contribution_amount": 0.0,
+            "initial_allocation": 500000.0, "ending_ledger_value": 500000.0,
+            "min_ledger_cash": 500000.0, "overdrawn": False,
+            "no_equity_curve": True,
+        },
+    ]
+    detail["strategy_contribution_summary"] = {
+        "caliber": "pnl_contribution", "contribution_sum_rate": 0.0801,
+        "has_overdrawn": True,
+    }
+    detail["strategy_evaluations"] = [
+        {
+            "strategy_id": 1, "strategy_name": "动量", "total_return": 0.16,
+            "contribution_rate": 0.0801, "contribution_amount": 80100.0,
+            "overdrawn": True, "min_ledger_cash": -12345.67,
+            "ledger_caliber": "notional_cash_ledger",
+        },
+        {
+            "strategy_id": 2, "strategy_name": "空仓策略", "total_return": None,
+            "contribution_rate": 0.0, "contribution_amount": 0.0,
+            "overdrawn": False, "min_ledger_cash": 500000.0,
+        },
+    ]
+    return detail
+
+
+@pytest.mark.parametrize("for_pdf", [False, True])
+def test_strategy_eval_section_syncs_contribution_caliber(for_pdf):
+    """HTML/PDF 同源报告同步「收益贡献（主口径）」、透支警示与辅助分账口径标签。"""
+    html = build_html_report(_detail_with_contributions(), for_pdf=for_pdf)
+    section = html.split("六、策略绩效评估", 1)[1].split("</section>", 1)[0]
+    for token in [
+        "收益贡献（主口径）", "贡献收益率", "贡献金额(元)", "期初分账资金(元)",
+        "期末分账净值(元)", "分账现金最低值(元)",
+        "+8.01%", "80,100.00", "500,000.00", "580,100.00", "-12,345.67",
+        "分账现金曾透支至 -12,345.67 元", "无息融资", "隐含杠杆",
+        "0 成交且无持仓",
+        "分账净值口径指标（辅助参考，含跨策略融资）",
+        "Σ贡献收益率 = 组合总收益率",
+        "16.00%",  # 原分账口径指标未丢失，仅降级为辅助参考
+    ]:
+        assert token in section, f"报告缺少 {token!r} (for_pdf={for_pdf})"
+    # 负现金最低值用 fail 强调色
+    assert 'class="fail">-12,345.67' in section
+
+
+def test_strategy_eval_section_contribution_fallback_from_evaluations():
+    """老 payload 无 strategy_contributions 时，从 strategy_evaluations 注入字段回显。"""
+    detail = _detail()
+    detail["strategy_evaluations"] = [{
+        "strategy_id": 3, "strategy_name": "回退策略", "total_return": 0.25,
+        "contribution_rate": 0.125, "contribution_amount": 12500.0,
+        "overdrawn": False, "min_ledger_cash": 1000.0,
+    }]
+    section = build_html_report(detail).split("六、策略绩效评估", 1)[1].split("</section>", 1)[0]
+    assert "收益贡献（主口径）" in section
+    assert "+12.50%" in section and "12,500.00" in section
+    assert "期初分账资金(元)" in section and "—" in section  # 缺项不编造
+    assert "分账净值口径指标（辅助参考，含跨策略融资）" in section

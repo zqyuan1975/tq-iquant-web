@@ -88,6 +88,62 @@ def test_build_csv_snapshots_and_metrics():
     assert "交易成本合计" in joined and "10.6" in joined
 
 
+def test_build_csv_metrics_appends_strategy_contributions():
+    """指标汇总 CSV 末尾追加策略级收益贡献（主口径），既有组合级行逐字不变。"""
+    base = _detail()
+    baseline = be.build_csv(base, "metrics").lstrip("\ufeff").splitlines()
+    detail = _detail()
+    detail["strategy_contributions"] = [
+        {
+            "strategy_id": 1, "strategy_name": "动量,增强",
+            "contribution_rate": 0.0801, "contribution_amount": 80100.0,
+            "initial_allocation": 500000.0, "ending_ledger_value": 580100.0,
+            "min_ledger_cash": -12345.67, "overdrawn": True,
+        },
+        {
+            "strategy_id": 2, "strategy_name": "空仓策略",
+            "contribution_rate": 0.0, "contribution_amount": 0.0,
+            "initial_allocation": 500000.0, "ending_ledger_value": 500000.0,
+            "min_ledger_cash": 500000.0, "overdrawn": False,
+        },
+    ]
+    detail["strategy_contribution_summary"] = {
+        "contribution_sum_rate": 0.0801, "has_overdrawn": True,
+    }
+    lines = be.build_csv(detail, "metrics").lstrip("\ufeff").splitlines()
+    # 既有组合级行顺序与数值逐字不变，贡献行只追加在末尾
+    assert lines[:len(baseline)] == baseline
+    assert lines[0] == "指标,数值"
+    kv = dict(line.split(",", 1) for line in lines)
+    p1 = "策略 #1 动量 增强"
+    assert kv[f"{p1} · 贡献收益率(%)"] == "8.01"
+    assert kv[f"{p1} · 贡献金额(元)"] == "80100.0"
+    assert kv[f"{p1} · 期初分账资金(元)"] == "500000.0"
+    assert kv[f"{p1} · 期末分账净值(元)"] == "580100.0"
+    assert kv[f"{p1} · 分账现金最低值(元)"] == "-12345.67"
+    assert kv[f"{p1} · 分账现金透支"] == "是"
+    assert kv["策略 #2 空仓策略 · 分账现金透支"] == "否"
+    assert kv["收益贡献归因 · 贡献收益率合计(%)"] == "8.01"
+    assert kv["收益贡献归因 · 存在跨策略融资透支"] == "是"
+    assert all(len(line.split(",")) == 2 for line in lines)  # 策略名中的逗号已清洗
+
+
+def test_build_csv_metrics_contribution_fallback_from_evaluations():
+    """无 strategy_contributions 时，从 strategy_evaluations 注入字段回显，不报错。"""
+    detail = _detail()
+    detail["strategy_evaluations"] = [{
+        "strategy_id": 9, "strategy_name": "回退策略", "total_return": 0.25,
+        "contribution_rate": 0.125, "contribution_amount": 12500.0,
+        "overdrawn": False, "min_ledger_cash": 1000.0,
+    }]
+    kv = dict(line.split(",", 1)
+              for line in be.build_csv(detail, "metrics").lstrip("\ufeff").splitlines())
+    assert kv["策略 #9 回退策略 · 贡献收益率(%)"] == "12.5"
+    assert kv["策略 #9 回退策略 · 贡献金额(元)"] == "12500.0"
+    assert kv["策略 #9 回退策略 · 期初分账资金(元)"] == ""
+    assert kv["策略 #9 回退策略 · 分账现金透支"] == "否"
+
+
 def test_build_csv_rejects_unknown_kind():
     with pytest.raises(ValueError):
         be.build_csv(_detail(), "pdf")
