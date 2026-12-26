@@ -11,6 +11,19 @@ import {
 import PageHeader from '../components/PageHeader.vue'
 import { gatePauseText } from '../utils/tqGatePause'
 
+// 页面口径说明折叠条（与回测管理页提示条同形态）：默认收起不占版面，展开态落本地保存
+const POOL_GUIDE_KEY = 'stockpools.guideOpen'
+const guideOpen = ref(false)
+try {
+  guideOpen.value = localStorage.getItem(POOL_GUIDE_KEY) === '1'
+} catch { /* localStorage 不可用时保持默认收起 */ }
+function toggleGuide() {
+  guideOpen.value = !guideOpen.value
+  try {
+    localStorage.setItem(POOL_GUIDE_KEY, guideOpen.value ? '1' : '0')
+  } catch { /* 忽略存储异常 */ }
+}
+
 const pools = ref<TdxPoolItem[]>([])
 const localIdByCode = ref<Record<string, number>>({})  // 删除用：code → 本地池 id
 const loading = ref(true)
@@ -463,21 +476,34 @@ function poolSourceLabel(src?: string | null): string {
   </PageHeader>
 
   <!-- 市场多空状态卡与统一市场状态面板已迁移至「投资看板」(/investment-board) -->
-  <p class="hint" style="margin:-4px 0 12px">
-    「同步」只把通达信用户板块<b>导入</b>到本平台，不会反向写入通达信；
-    「已同步 / 未同步 / 通达信已删除」为本地与通达信板块的实时比对结果。
-    SEL_ 前缀为条件选股生成的<b>平台内部池</b>，不参与通达信同步，默认<b>折叠</b>（点表格中的「展开平台内部池」查看）；
-    每个选股风格<b>只列最近一期</b>（带「最新一期」日期），历史期数不铺开——回测时按日期自动取用对应的历史成分（PIT），
-    保证历史信号用的是当时的股池而不是今天的成分；
-    需要看盘/手工下单时点该行「推送到通达信」，只写平台自己的 SEL_ 板块（写入前自动备份，
-    不动你原有的自选与板块）。
-    <b>指数成分股池</b>、<b>国证系列组合</b>与<b>权重快照指数池</b>均默认折叠，各自独立展开：
-    18 只宽基/主题/策略 + 8 只国证风格指数（399370~399377）的成分来自通达信免费指数块，
-    其中上证180/380、中证A100、深证成指、创业板指、国证2000、红利低波已于 2026-12-14 接入，
-    一次全市场扫描同时归类 26 池（首次同步约 2–4 分钟），查看只读已落库清单，不触发扫描；
-    <b>权重快照指数池</b>（3 只：红利低波100、中证国企红利、基本面50）因通达信无对应指数块，
-    由本地权重月末快照回填并支持 digest 增量刷新，历史成分支持 PIT 回测，不参与 TQ 扫描。
-  </p>
+  <!-- 口径说明：一行摘要 + 可展开正文，默认收起不占页面空间（参照回测管理页提示条） -->
+  <div class="card pool-guide-note" :class="{ 'is-open': guideOpen }" data-test="pool-guide-note">
+    <div class="pool-guide-bar">
+      <span class="pool-guide-label">说明</span>
+      <strong>同步方向 / 平台内部池 / PIT 与指数成分口径</strong>
+      <button
+        class="btn btn-sm pool-guide-toggle" data-test="pool-guide-toggle"
+        :aria-expanded="guideOpen ? 'true' : 'false'"
+        title="展开/收起备选股池口径说明（状态本地保存，刷新后保持）"
+        @click="toggleGuide"
+      >{{ guideOpen ? '收起说明' : '展开说明' }}</button>
+    </div>
+    <div v-show="guideOpen" class="pool-guide-body" data-test="pool-guide-body">
+      <p>「同步」只把通达信用户板块<b>导入</b>到本平台，不会反向写入通达信；
+        「已同步 / 未同步 / 通达信已删除」为本地与通达信板块的实时比对结果。
+        SEL_ 前缀为条件选股生成的<b>平台内部池</b>，不参与通达信同步，默认<b>折叠</b>（点表格中的「展开平台内部池」查看）；
+        每个选股风格<b>只列最近一期</b>（带「最新一期」日期），历史期数不铺开——回测时按日期自动取用对应的历史成分（PIT），
+        保证历史信号用的是当时的股池而不是今天的成分；
+        需要看盘/手工下单时点该行「推送到通达信」，只写平台自己的 SEL_ 板块（写入前自动备份，
+        不动你原有的自选与板块）。</p>
+      <p><b>指数成分股池</b>、<b>国证系列组合</b>与<b>权重快照指数池</b>均默认折叠，各自独立展开：
+        18 只宽基/主题/策略 + 8 只国证风格指数（399370~399377）的成分来自通达信免费指数块，
+        其中上证180/380、中证A100、深证成指、创业板指、国证2000、红利低波已于 2026-12-14 接入，
+        一次全市场扫描同时归类 26 池（首次同步约 2–4 分钟），查看只读已落库清单，不触发扫描；
+        <b>权重快照指数池</b>（3 只：红利低波100、中证国企红利、基本面50）因通达信无对应指数块，
+        由本地权重月末快照回填并支持 digest 增量刷新，历史成分支持 PIT 回测，不参与 TQ 扫描。</p>
+    </div>
+  </div>
 
   <div v-if="errorMsg" class="card" style="padding:12px;color:var(--red);margin-bottom:12px">
     {{ errorMsg }}
@@ -726,6 +752,27 @@ function poolSourceLabel(src?: string | null): string {
 </template>
 
 <style scoped>
+/* 口径说明折叠条：与回测管理页「一行摘要 + 可展开正文」同形态，默认收起不占版面 */
+.pool-guide-note {
+  padding: 6px 12px;
+  margin: -4px 0 12px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: var(--ink-soft);
+  border-left: 4px solid var(--amber, #d48806);
+  background: rgba(212, 136, 6, 0.08);
+}
+.pool-guide-bar { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.pool-guide-label { font-weight: 600; color: var(--ink-soft); }
+.pool-guide-bar strong { font-weight: 600; color: var(--ink); }
+.pool-guide-toggle { margin-left: auto; }
+.pool-guide-note.is-open .pool-guide-bar {
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+}
+.pool-guide-body { margin-top: 6px; }
+.pool-guide-body p { margin: 4px 0 0; }
+.pool-guide-note strong { color: var(--ink); }
 /* 平台内部池分组头：占满整行、与表行同高，点击展开/收起（默认折叠） */
 .pool-group-header td { padding: 0; background: var(--hover-bg); }
 .pool-group-header:hover td { background: var(--hover-bg); }
