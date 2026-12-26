@@ -108,6 +108,7 @@ from core.engine.strategy_context import parse_risk_eval_periods
 from core.tq.data import TQData, no_trade_bar_mask
 from core.tq.kline_cache import default_cache
 from core.tq.formula import TQFormula
+from core.tq.signal_cache import default_signal_cache
 from core.tq.utils import (
     P2, TDXConnectionError, TDXLockTimeout, TdxFetchTimeout, TdxTaskBlocked,
 )
@@ -539,9 +540,51 @@ def _to_decimal(val) -> Decimal:
     return Decimal(str(val))
 
 
+# 公式输出转换的无损加速缓存（TQ 返回中 Date/Value 高重复、str 值占绝大多数）
+_DATE_PARSE_CACHE: Dict[str, datetime] = {}
+_INT_STR_CACHE: Dict[str, int] = {}
+_ENTRY_INTERN_CACHE: Dict[tuple, dict] = {}
+
+
+def _int_from_decimal_str(s: str) -> Optional[int]:
+    """严格等价于 int(Decimal(s)) 的十进制字符串快速路径；非定点十进制返回 None。"""
+    sign = 1
+    body = s
+    if body[:1] in ("+", "-"):
+        if body[0] == "-":
+            sign = -1
+        body = body[1:]
+    if "." in body:
+        head, frac = body.split(".", 1)
+        if not (head.isascii() and head.isdigit()) or not (frac.isascii() and frac.isdigit()):
+            return None
+        return sign * (int(head) if head else 0)
+    if body.isascii() and body.isdigit():
+        return sign * int(body)
+    return None
+
+
 def _to_int(val) -> int:
     """数值转 int（Volume/公式 trigger_value）；NaN/None/无法解析 → 0。
-    注意：int(NaN) 直接抛 ValueError，故先 _is_nan 拦截。"""
+    注意：int(NaN) 直接抛 ValueError，故先 _is_nan 拦截。
+    TQ 公式输出 Value 为定点十进制字符串（如 '0.00'/'1.00'），走无损快路径
+    避免每条目构造 Decimal；科学计数/非法串仍回落 Decimal 原逻辑。"""
+    if isinstance(val, str):
+        s = val.strip()
+        if not s:
+            return 0
+        hit = _INT_STR_CACHE.get(s)
+        if hit is not None:
+            return hit
+        fast = _int_from_decimal_str(s)
+        if fast is None:
+            try:
+                fast = int(Decimal(s))
+            except (ValueError, ArithmeticError):
+                return 0
+        if len(_INT_STR_CACHE) < 8192:
+            _INT_STR_CACHE[s] = fast
+        return fast
     if _is_nan(val):
         return 0
     if isinstance(val, bool):
@@ -552,6 +595,18 @@ def _to_int(val) -> int:
         return int(Decimal(str(val)))
     except (ValueError, ArithmeticError):
         return 0
+
+
+def _shared_entry(var_name: str, value: int) -> dict:
+    """只读输出条目的有界驻留：公式输出中 99%+ 条目为 (线名, 0)，
+    共享同一只读 dict 可省去千万级小对象分配。调用方不得修改返回 dict。"""
+    key = (var_name, value)
+    entry = _ENTRY_INTERN_CACHE.get(key)
+    if entry is None:
+        entry = {"name": var_name, "value": value}
+        if len(_ENTRY_INTERN_CACHE) < 4096:
+            _ENTRY_INTERN_CACHE[key] = entry
+    return entry
 
 
 def _convert_market_data_multi(raw_by_period: dict, stocks: list,
@@ -3166,10 +3221,16 @@ def recompute_evaluation(db: Session, record_id: int) -> Union[None, str, dict]:
 _FORMULA_META_KEYS = ("Date", "ErrorId", "Error", "Time")
 
 
+def _new_entry(var_name: str, value: int) -> dict:
+    return {"name": var_name, "value": value}
+
+
 def _convert_formula_output(
     raw: dict, strategy_id: int, stocks: list,
     bar_times_by_code: Optional[Dict[str, List[datetime]]] = None,
     align_sink: Optional[List[dict]] = None,
+    start_ts: Optional[datetime] = None,
+    share_entries: bool = False,
 ) -> dict:
     """TQ 公式输出（formula_process_mul_zb）→ signal_cache 条目。
 
@@ -3195,6 +3256,10 @@ def _convert_formula_output(
     if err is not None and str(err) != "0":
         return {}
     entries: dict = {}
+    entry_builder = _shared_entry if share_entries else _new_entry
+    start_day = start_ts.date() if start_ts is not None else None
+    # 常见 YYYYMMDD 格式用字符串比较先滤掉预热段，省去绝大多数条目的解析与建键
+    start_str8 = start_ts.strftime("%Y%m%d") if start_ts is not None else None
     for code in stocks:
         stock_data = raw.get(code)
         if not isinstance(stock_data, dict):
@@ -3229,23 +3294,31 @@ def _convert_formula_output(
                     v = entry.get("Value")
                     if v is None:
                         continue
-                    d = _parse_date_str(entry.get("Date"))
+                    d_raw = entry.get("Date")
+                    if (start_str8 is not None and isinstance(d_raw, str)
+                            and len(d_raw) == 8 and d_raw.isascii() and d_raw < start_str8):
+                        continue
+                    d = _parse_date_str(d_raw)
                     if d is None:
                         continue
-                    bars = bars_by_date.get(d.date())
+                    day = d.date()
+                    if start_day is not None and day < start_day:
+                        continue
+                    bars = bars_by_date.get(day)
                     if not bars:
                         # 该日 klines 无真实 bar（停牌/新股上市前）→ 公式输出丢弃
                         continue
-                    j = day_counter.get(d.date(), 0)
-                    day_counter[d.date()] = j + 1
+                    j = day_counter.get(day, 0)
+                    day_counter[day] = j + 1
                     if j >= len(bars):
                         # 输出条数超过该日 bar 数 → 多余丢弃
                         continue
                     key = (strategy_id, code, bars[j])
                     by_time.setdefault(key, []).append(
-                        {"name": var_name, "value": _to_int(v)})
+                        entry_builder(var_name, _to_int(v)))
         else:
-            # 日线：按 Date 转午夜 datetime
+            # 日线：按 Date 转午夜 datetime；预热段条目直接跳过（与 build_signal_cache
+            # 末尾 start 过滤逐值等价），避免千万级无效日期解析与 dict 构造。
             for var_name, val_list in stock_data.items():
                 if var_name in _FORMULA_META_KEYS or not isinstance(val_list, list):
                     continue
@@ -3258,25 +3331,44 @@ def _convert_formula_output(
                     d = entry.get("Date")
                     if not d:
                         continue
+                    if (start_str8 is not None and isinstance(d, str)
+                            and len(d) == 8 and d.isascii() and d < start_str8):
+                        continue
                     bar_time = _parse_date_str(d)
                     if bar_time is None:
                         continue
+                    if start_ts is not None and bar_time < start_ts:
+                        continue
                     key = (strategy_id, code, bar_time)
                     by_time.setdefault(key, []).append(
-                        {"name": var_name, "value": _to_int(v)})
+                        entry_builder(var_name, _to_int(v)))
         entries.update(by_time)
     return entries
 
 
 def _parse_date_str(d: str):
-    """YYYYMMDD 或 YYYY-MM-DD → datetime。无法解析返回 None。"""
+    """YYYYMMDD 或 YYYY-MM-DD → datetime。无法解析返回 None。
+    全历史公式输出中日期仅数千个、条目千万级，按字符串有界缓存 + 8 位快速构造。"""
     s = str(d).strip()
-    for fmt in ("%Y%m%d", "%Y-%m-%d"):
+    hit = _DATE_PARSE_CACHE.get(s)
+    if hit is not None:
+        return hit
+    res = None
+    if len(s) == 8 and s.isascii() and s.isdigit():
         try:
-            return datetime.strptime(s, fmt)
+            res = datetime(int(s[:4]), int(s[4:6]), int(s[6:8]))
         except ValueError:
-            continue
-    return None
+            res = None
+    if res is None:
+        for fmt in ("%Y%m%d", "%Y-%m-%d"):
+            try:
+                res = datetime.strptime(s, fmt)
+                break
+            except ValueError:
+                continue
+    if res is not None and len(_DATE_PARSE_CACHE) < 16384:
+        _DATE_PARSE_CACHE[s] = res
+    return res
 
 
 def formula_align_mode() -> str:
@@ -3682,6 +3774,8 @@ def build_signal_cache(
         f.name.upper(): f for f in db.query(Formula).all()
         if f.engine == "builtin"} if hasattr(db, "query") else {}
     _xref_memo: Dict[tuple, dict] = {}
+    start_ts = datetime(start.year, start.month, start.day) if start is not None else None
+    _diag_memo: Dict[tuple, tuple] = {}
     for (formula_id, period), members in groups.items():
         formula = db.get(Formula, formula_id)
         if formula is None:
@@ -3722,25 +3816,76 @@ def build_signal_cache(
                 if code not in seen:
                     seen.add(code)
                     union.append(code)
+        _sig_cache = default_signal_cache()
+        _div_type = _FORMULA_DIVIDEND_TYPE.get(dividend_mode, 0)
+        _key_payload = None
+        if _sig_cache is not None:
+            # 公式内容指纹入键：同名公式改写后自动失效，不误命中旧信号
+            _key_payload = {
+                "schema": 1,
+                "formula_name": formula.name, "formula_arg": "",
+                "formula_content": hashlib.sha1(
+                    str(getattr(formula, "content", "") or "").encode("utf-8")
+                ).hexdigest(),
+                "stocks": union, "period": period, "count": -1,
+                "dividend_type": _div_type,
+                "start_time": start_str, "end_time": end_str,
+                "start": str(start) if start is not None else None,
+                "align_mode": _align_mode,
+                "members": [[int(strat.id), list(ss)] for strat, ss in members],
+            }
+            _hit = _sig_cache.load(_key_payload, end_str)
+            if _hit is not None:
+                _entries_by_strat = _hit["entries"]
+                _diag_by_strat = _hit["diag"]
+                _align_sink.extend(_hit["align_sink"])
+                if diagnostics is not None:
+                    for _sid, _msg in (_diag_by_strat.get("errors") or {}).items():
+                        diagnostics.setdefault("errors", {})[int(_sid)] = _msg
+                    for _sid, _lines in (_diag_by_strat.get("output_lines") or {}).items():
+                        diagnostics.setdefault("output_lines", {})[int(_sid)] = set(_lines)
+                for strat, _ in members:
+                    entries = _entries_by_strat.get(strat.id) or {}
+                    if _align_mode == "block" and _align_sink:
+                        bad_codes = {d["code"] for d in _align_sink
+                                     if d.get("strategy_id") == strat.id}
+                        if bad_codes:
+                            entries = {k: v for k, v in entries.items()
+                                       if k[1] not in bad_codes}
+                    cache.update(entries)
+                logger.info(
+                    "signal cache: hit formula=%s period=%s stocks=%d",
+                    formula.name, period, len(union))
+                continue
         raw = tq_formula.compute(
             formula_name=formula.name, formula_arg="",
             stocks=union, period=period,
-            count=-1, dividend_type=_FORMULA_DIVIDEND_TYPE.get(dividend_mode, 0),
+            count=-1, dividend_type=_div_type,
             start_time=start_str, end_time=end_str,
         )
         # 分钟级传 bar_times 按索引对齐；日线不传走 Date 匹配
         # 按策略周期过滤时间轴，避免多周期并集导致索引串位
         bt = _bar_times_by_period(klines, period) if period in _MINUTE_PERIODS else None
+        _group_align_start = len(_align_sink)
+        _entries_by_strat: Dict[int, dict] = {}
+        _group_diag: Dict[str, dict] = {"errors": {}, "output_lines": {}}
         for strat, strat_stocks in members:
-            if diagnostics is not None:
-                err_msg, lines = _formula_diagnostics(raw, strat_stocks)
-                if err_msg:
+            _dk = tuple(strat_stocks)
+            if _dk not in _diag_memo:
+                _diag_memo[_dk] = _formula_diagnostics(raw, strat_stocks)
+            err_msg, lines = _diag_memo[_dk]
+            if err_msg:
+                _group_diag["errors"][strat.id] = err_msg
+                if diagnostics is not None:
                     diagnostics.setdefault("errors", {})[strat.id] = err_msg
-                else:
+            else:
+                _group_diag["output_lines"][strat.id] = lines
+                if diagnostics is not None:
                     diagnostics.setdefault("output_lines", {})[strat.id] = lines
             entries = _convert_formula_output(
                 raw, strat.id, strat_stocks, bar_times_by_code=bt,
                 align_sink=_align_sink if _align_mode != "off" else None,
+                start_ts=start_ts, share_entries=True,
             )
             if _align_mode == "block" and _align_sink:
                 bad_codes = {d["code"] for d in _align_sink
@@ -3748,11 +3893,15 @@ def build_signal_cache(
                 if bad_codes:
                     entries = {k: v for k, v in entries.items()
                                if k[1] not in bad_codes}
+            _entries_by_strat[strat.id] = entries
             cache.update(entries)
+        if _sig_cache is not None and _key_payload is not None and not _group_diag["errors"]:
+            _sig_cache.store(
+                _key_payload, end_str, _entries_by_strat, _group_diag,
+                _align_sink[_group_align_start:])
     if diagnostics is not None and _align_sink:
         diagnostics["align_errors"] = _align_sink
-    if start is not None:
-        start_ts = datetime(start.year, start.month, start.day)
+    if start_ts is not None:
         cache = {k: v for k, v in cache.items() if k[2] >= start_ts}
     return cache
 

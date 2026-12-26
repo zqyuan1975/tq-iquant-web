@@ -6,6 +6,9 @@ from pathlib import Path
 # 测试环境禁用内嵌备份调度：集成测试用 `with TestClient(app)` 会触发 lifespan，
 # 否则 15:10 之后会真的 VACUUM 真实 dev.db 并写备份记录/文件（测试不应有副作用）。
 os.environ.setdefault("TQ_BACKUP_SCHEDULER_DISABLED", "1")
+# 回测信号字典缓存（2026-12-26）：测试进程统一关闭，避免同公式/同区间的 mock
+# 返回结果跨用例命中磁盘缓存；缓存功能由 test_signal_cache.py 显式注入验证。
+os.environ.setdefault("TQ_SIGNAL_CACHE_ENABLED", "0")
 # P0-1（2026-11-23）：公司行为审计在回测启动/15:05 轮次后台自动触发，
 # 会卡通道取数并写诊断表。测试进程统一关闭自动触发，避免异步写库与取数。
 os.environ.setdefault("TQ_AUTO_CA_AUDIT_DISABLED", "1")

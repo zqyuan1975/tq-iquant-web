@@ -452,6 +452,14 @@ backtest:
     resume_enabled: true
     dir: data/kline_cache
     today_ttl_seconds: 300
+  # 回测信号字典缓存（默认开启）：缓存转换后的 signal_cache 与诊断，
+  # 同池同区间重跑跳过 TQ 原始返回反序列与千万级字典重建；公式/股票集/区间/口径任一变化自动 miss
+  signal_cache:
+    enabled: true
+    dir: data/signal_cache
+    today_ttl_seconds: 300
+    max_entries: 60
+    max_size_mb: 4096
   # K 线覆盖台账（默认关闭，只旁路登记，不跳过取数）
   kline_ledger:
     enabled: false
