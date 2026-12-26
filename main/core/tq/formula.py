@@ -1,6 +1,7 @@
 import logging
 import time
 from typing import Dict, List, Optional
+from .formula_cache import FormulaCache
 from .utils import get_tdx_lock, get_tq
 
 logger = logging.getLogger(__name__)
@@ -9,6 +10,9 @@ logger = logging.getLogger(__name__)
 # 完全加载），且每次返回的股票子集可能不同，导致回测不可复现。按 50 只分批
 # 执行；若单批仍返回 19 则继续二分，直到成功或单只股票仍失败。
 _FORMULA_STOCK_CHUNK = 50
+# 二分深度护栏：50 → 25 → 12 → 6 → 3 → 1 需 6 层，8 层不影响任何合法批次，
+# 只防 SDK 异常返回导致无限递归。
+_MAX_SPLIT_DEPTH = 8
 _FORMULA_META_KEYS = ("ErrorId", "Error", "Date", "Time")
 
 
@@ -17,6 +21,21 @@ def _chunks(items: List[str], size: int):
 
 
 class TQFormula:
+    def __init__(self, cache=None):
+        # cache=None → 按配置构造；cache=False/None 显式禁用（测试或排障）。
+        if cache is None:
+            self._cache = self._default_cache()
+        else:
+            self._cache = cache or None
+
+    @staticmethod
+    def _default_cache() -> Optional[FormulaCache]:
+        try:
+            return FormulaCache.from_config()
+        except Exception:  # noqa: BLE001 — 缓存构造失败不影响公式计算
+            logger.warning("formula cache: 初始化失败，按未启用处理", exc_info=True)
+            return None
+
     def compute(
         self, formula_name: str, formula_arg: str,
         stocks: List[str], period: str = "1d",
@@ -24,19 +43,58 @@ class TQFormula:
         start_time: str = "", end_time: str = "",
         return_count: int = -1, return_date: bool = True,
     ) -> Optional[dict]:
-        return self._run_chunked(
-            formula_name, formula_arg, list(stocks), period,
-            count, dividend_type, start_time, end_time,
-            return_count, return_date,
+        t0 = time.perf_counter()
+        stocks = list(stocks)
+        cache_args = (formula_name, formula_arg, stocks, period, count,
+                      dividend_type, start_time, end_time,
+                      return_count, return_date)
+        # 仅显式时间区间启用磁盘缓存：实盘/API 试算不传时间，绝不读旧行情。
+        cache_state = "off"
+        if self._cache is not None and start_time and end_time:
+            try:
+                cached = self._cache.load(*cache_args)
+            except Exception:  # noqa: BLE001 — 缓存故障不影响公式计算
+                logger.warning("formula cache: load 异常，按未命中处理", exc_info=True)
+                cached = None
+            if cached is not None:
+                logger.info(
+                    "TQFormula.compute formula=%s period=%s stocks=%d "
+                    "calls=0 empty_retry=0 err19_retry=0 max_depth=0 "
+                    "cache=hit elapsed=%.3fs",
+                    formula_name, period, len(stocks), time.perf_counter() - t0)
+                return cached
+            cache_state = "miss"
+        stats = {"calls": 0, "empty_retry": 0, "err19_retry": 0, "max_depth": 0}
+        raw = self._run_chunked(
+            *cache_args, stats=stats,
         )
+        if cache_state == "miss":
+            try:
+                stored = self._cache.store(raw, *cache_args)
+            except Exception:  # noqa: BLE001 — 缓存故障不影响公式计算
+                logger.warning("formula cache: store 异常，忽略", exc_info=True)
+                stored = False
+            cache_state = "store" if stored else "miss(write-failed)"
+        logger.info(
+            "TQFormula.compute formula=%s period=%s stocks=%d batches=%d "
+            "calls=%d empty_retry=%d err19_retry=%d max_depth=%d "
+            "cache=%s elapsed=%.3fs",
+            formula_name, period, len(stocks),
+            len(_chunks(stocks, _FORMULA_STOCK_CHUNK)),
+            stats["calls"], stats["empty_retry"], stats["err19_retry"],
+            stats["max_depth"], cache_state, time.perf_counter() - t0,
+        )
+        return raw
 
     def _run_chunked(
         self, formula_name, formula_arg, stocks, period,
         count, dividend_type, start_time, end_time,
-        return_count, return_date,
+        return_count, return_date, stats=None,
     ) -> dict:
         if not stocks:
             return {"ErrorId": "0"}
+        stats = stats if stats is not None else {
+            "calls": 0, "empty_retry": 0, "err19_retry": 0, "max_depth": 0}
         merged: dict = {}
         errors: List[str] = []
         for chunk in _chunks(stocks, _FORMULA_STOCK_CHUNK):
@@ -47,7 +105,7 @@ class TQFormula:
                 data, err = self._run_split(
                     formula_name, formula_arg, chunk, period,
                     count, dividend_type, start_time, end_time,
-                    return_count, return_date,
+                    return_count, return_date, stats,
                 )
             merged.update(data)
             if err:
@@ -63,8 +121,12 @@ class TQFormula:
     def _run_split(
         self, formula_name, formula_arg, chunk, period,
         count, dividend_type, start_time, end_time,
-        return_count, return_date,
+        return_count, return_date, stats=None, depth=0,
     ):
+        stats = stats if stats is not None else {
+            "calls": 0, "empty_retry": 0, "err19_retry": 0, "max_depth": 0}
+        stats["calls"] += 1
+        stats["max_depth"] = max(stats["max_depth"], depth)
         raw = self._run_formula(
             formula_name, formula_arg, chunk, period,
             count, dividend_type, start_time, end_time,
@@ -75,42 +137,32 @@ class TQFormula:
         # 一样二分重试，避免个别坏批吞掉整池信号（回测全现金零成交）。
         has_stock_data = isinstance(raw, dict) and any(
             k not in _FORMULA_META_KEYS for k in raw)
-        err19 = isinstance(raw, dict) and str(raw.get("ErrorId")) == "19"
+        err = raw.get("ErrorId") if isinstance(raw, dict) else None
+        err19 = str(err) == "19"
         if not has_stock_data or err19:
-            if len(chunk) > 1:
+            if err19:
+                stats["err19_retry"] += 1
+            else:
+                stats["empty_retry"] += 1
+            if len(chunk) > 1 and depth < _MAX_SPLIT_DEPTH:
                 mid = len(chunk) // 2
                 left, left_err = self._run_split(
                     formula_name, formula_arg, chunk[:mid], period,
                     count, dividend_type, start_time, end_time,
-                    return_count, return_date,
+                    return_count, return_date, stats, depth + 1,
                 )
                 right, right_err = self._run_split(
                     formula_name, formula_arg, chunk[mid:], period,
                     count, dividend_type, start_time, end_time,
-                    return_count, return_date,
+                    return_count, return_date, stats, depth + 1,
                 )
                 errs = [e for e in (left_err, right_err) if e]
                 return {**left, **right}, "；".join(errs) or None
             if err19:
                 return {}, f"公式数据过多无法完全加载：{chunk[0]}"
+            if err is not None and str(err) != "0":
+                return {}, f"ErrorId={err} Error={raw.get('Error')}"
             return {}, f"股票 {chunk[0]} 公式执行无返回"
-        err = raw.get("ErrorId")
-        if str(err) == "19":
-            if len(chunk) > 1:
-                mid = len(chunk) // 2
-                left, left_err = self._run_split(
-                    formula_name, formula_arg, chunk[:mid], period,
-                    count, dividend_type, start_time, end_time,
-                    return_count, return_date,
-                )
-                right, right_err = self._run_split(
-                    formula_name, formula_arg, chunk[mid:], period,
-                    count, dividend_type, start_time, end_time,
-                    return_count, return_date,
-                )
-                errs = [e for e in (left_err, right_err) if e]
-                return {**left, **right}, "；".join(errs) or None
-            return {}, f"公式数据过多无法完全加载：{chunk[0]}"
         if err is not None and str(err) != "0":
             return {}, f"ErrorId={err} Error={raw.get('Error')}"
         return {
