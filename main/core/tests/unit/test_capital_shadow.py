@@ -129,3 +129,95 @@ def test_shadow_failure_is_swallowed():
     LiveEngine._maybe_record_capital_shadow(
         engine, db, portfolio, SimpleNamespace(bar_time=None))
     assert db.query(LiveCapitalShadow).count() == 0
+
+
+# ---------------------------------------------------------------- A4 预算影子
+from decimal import Decimal  # noqa: E402
+from core.models import Formula, PortfolioStrategy, Strategy, StockPool  # noqa: E402
+
+
+def _a4_engine_stub(enabled, g1_net="0"):
+    class Stub:
+        session_id = 11
+        _a4_budget_shadow_enabled = enabled
+        _a4_shadow_bar_seen = {}
+        events = []
+
+        def _capital_enforce_net(self, pid):
+            return Decimal(g1_net)
+
+        def _reserved_buy_cash(self, pid=None, since=None):
+            return Decimal("0")
+
+        def _emit_risk_safe(self, payload, persist=False):
+            self.events.append((payload, persist))
+
+    return Stub()
+
+
+def _a4_seed(db):
+    pool = StockPool(code="TQCS", name="tq自选")
+    db.add(pool)
+    db.flush()
+    formula = Formula(name="F1", content="REF(CLOSE,1)")
+    db.add(formula)
+    db.flush()
+    ps = PortfolioStrategy(
+        name="PS1", stock_pool_id=pool.id,
+        initial_capital=Decimal("2000000"), max_holdings=10,
+    )
+    db.add(ps)
+    db.flush()
+    db.add(Strategy(
+        portfolio_id=ps.id, name="S1", formula_id=formula.id,
+        period="1d", role="independent", capital_ratio=Decimal("1"),
+        max_positions=20, single_open_ratio=Decimal("0.05"),
+    ))
+    db.commit()
+    return ps.id
+
+
+def test_a4_budget_shadow_off_by_default():
+    db = _db()
+    pid = _a4_seed(db)
+    engine = _a4_engine_stub(False)
+    LiveEngine._maybe_shadow_a4_budget(
+        engine, db, _portfolio_stub(), SimpleNamespace(bar_time=datetime(2026, 12, 27)))
+    assert engine.events == []
+
+
+def test_a4_budget_shadow_takes_min_and_throttles():
+    db = _db()
+    pid = _a4_seed(db)
+    engine = _a4_engine_stub(True, g1_net="50000")
+    portfolio = _portfolio_stub(cash="2000000", total="2000000")
+    bar = SimpleNamespace(bar_time=datetime(2026, 12, 27, 10, 0))
+    portfolio.portfolio_id = pid
+    LiveEngine._maybe_shadow_a4_budget(engine, db, portfolio, bar)
+    assert len(engine.events) == 1
+    payload, persist = engine.events[0]
+    assert persist is True
+    assert payload["rule"] == "a4_budget_shadow"
+    assert payload["orders_unchanged"] is True and payload["fail_open"] is True
+    assert Decimal(payload["derived_entitlement"]) == Decimal("1000000")
+    assert Decimal(payload["actual_budget"]) == Decimal("2050000")
+    assert Decimal(payload["shadow_cap"]) == Decimal("1000000")
+    assert Decimal(payload["budget_gap"]) == Decimal("1050000")
+    assert Decimal(payload["g1_net"]) == Decimal("50000")
+    # 同 bar 不重复记
+    LiveEngine._maybe_shadow_a4_budget(engine, db, portfolio, bar)
+    assert len(engine.events) == 1
+
+
+def test_a4_budget_shadow_fail_open_on_derivation_error():
+    db = _db()
+    engine = _a4_engine_stub(True)
+    portfolio = _portfolio_stub(cash="1000", total="1800")
+    portfolio.portfolio_id = 99999  # 组合不存在 → 推导异常
+    LiveEngine._maybe_shadow_a4_budget(
+        engine, db, portfolio, SimpleNamespace(bar_time=datetime(2026, 12, 27, 10, 1)))
+    assert len(engine.events) == 1
+    payload, persist = engine.events[0]
+    assert payload["rule"] == "a4_budget_shadow_error"
+    assert payload["orders_unchanged"] is True and payload["fail_open"] is True
+    assert persist is False

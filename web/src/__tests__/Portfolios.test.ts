@@ -1892,3 +1892,92 @@ describe('Portfolios.vue — 外部信号绑定区（XB）', () => {
     w.unmount()
   })
 })
+
+describe('Portfolios.vue — sqrt 容量模型参数（组合级默认，可选）', () => {
+  it('新建默认全部留空 → payload 全为 null；填写后按百分比/bps 换算并下发', async () => {
+    ;(createPortfolio as any).mockResolvedValue({ id: 99 })
+    const w = mount(Portfolios)
+    await flushPromises()
+    await w.find('button.btn-primary').trigger('click')
+
+    expect(w.text()).toContain('总冲击 = 组合滑点 + impact_base + k×√参与率')
+    for (const key of [
+      'capacity_impact_k', 'capacity_daily_ratio_small', 'capacity_daily_ratio_large',
+      'capacity_5d_ratio_small', 'capacity_5d_ratio_large', 'capacity_large_turnover',
+      'capacity_impact_base', 'capacity_impact_cap', 'capacity_slice_ttl_bars',
+      'capacity_volume_caliber',
+    ]) {
+      expect(w.find(`[data-field="${key}"]`).exists()).toBe(true)
+    }
+
+    await w.find('input[data-field="name"]').setValue('SQRT_PORT')
+    await selectPool(w, 1)
+    await w.find('.modal-actions button.btn-primary').trigger('click')
+    await flushPromises()
+
+    const baseArg = (createPortfolio as any).mock.calls[0][0]
+    for (const key of [
+      'capacity_impact_k', 'capacity_daily_ratio_small', 'capacity_daily_ratio_large',
+      'capacity_5d_ratio_small', 'capacity_5d_ratio_large', 'capacity_large_turnover',
+      'capacity_impact_base', 'capacity_impact_cap', 'capacity_slice_ttl_bars',
+    ]) {
+      expect(baseArg[key]).toBeNull()
+    }
+    expect(baseArg.capacity_volume_caliber).toBeNull()
+    w.unmount()
+  })
+
+  it('百分比/bps 换算正确，配置指南含 v3 口径', async () => {
+    ;(createPortfolio as any).mockResolvedValue({ id: 100 })
+    const w = mount(Portfolios)
+    await flushPromises()
+    await w.find('button.btn-primary').trigger('click')
+
+    await w.find('input[data-field="name"]').setValue('SQRT_PORT_2')
+    await selectPool(w, 1)
+    await w.find('input[data-field="capacity_impact_k"]').setValue('0.02')
+    await w.find('input[data-field="capacity_daily_ratio_small"]').setValue('1.5')
+    await w.find('input[data-field="capacity_5d_ratio_small"]').setValue('4')
+    await w.find('input[data-field="capacity_impact_base"]').setValue('5')
+    await w.find('input[data-field="capacity_impact_cap"]').setValue('3')
+    await w.find('input[data-field="capacity_slice_ttl_bars"]').setValue('2')
+    await w.find('select[data-field="capacity_volume_caliber"]').setValue('prev5d_avg')
+    await w.find('[data-field="guide-toggle"]').trigger('click')
+    expect(w.find('[data-test="sqrt-capacity-guide"]').text()).toContain('v3 因果')
+    await w.find('.modal-actions button.btn-primary').trigger('click')
+    await flushPromises()
+
+    const arg = (createPortfolio as any).mock.calls[0][0]
+    expect(arg.capacity_impact_k).toBe(0.02)
+    expect(arg.capacity_daily_ratio_small).toBeCloseTo(0.015)
+    expect(arg.capacity_5d_ratio_small).toBeCloseTo(0.04)
+    expect(arg.capacity_impact_base).toBeCloseTo(0.0005)
+    expect(arg.capacity_impact_cap).toBeCloseTo(0.03)
+    expect(arg.capacity_slice_ttl_bars).toBe(2)
+    expect(arg.capacity_volume_caliber).toBe('prev5d_avg')
+    w.unmount()
+  })
+
+  it('编辑回显：小数→百分比/bps，NULL 保持留空', async () => {
+    ;(getPortfolioDetail as any).mockResolvedValue({
+      ...mockPortfolios[0],
+      capacity_impact_k: 0.03,
+      capacity_daily_ratio_small: 0.01,
+      capacity_impact_base: 0.0005,
+      capacity_slice_ttl_bars: 4,
+      capacity_volume_caliber: 'prev5d_avg',
+    })
+    const w = mount(Portfolios)
+    await flushPromises()
+    await w.findAll('button.btn-sm').find(b => b.text().includes('编辑'))!.trigger('click')
+    await flushPromises()
+
+    expect((w.find('input[data-field="capacity_impact_k"]').element as HTMLInputElement).value).toBe('0.03')
+    expect((w.find('input[data-field="capacity_daily_ratio_small"]').element as HTMLInputElement).value).toBe('1')
+    expect((w.find('input[data-field="capacity_impact_base"]').element as HTMLInputElement).value).toBe('5')
+    expect((w.find('input[data-field="capacity_slice_ttl_bars"]').element as HTMLInputElement).value).toBe('4')
+    expect((w.find('input[data-field="capacity_daily_ratio_large"]').element as HTMLInputElement).value).toBe('')
+    expect((w.find('select[data-field="capacity_volume_caliber"]').element as HTMLSelectElement).value).toBe('prev5d_avg')
+    w.unmount()
+  })
+})

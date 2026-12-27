@@ -441,4 +441,62 @@ describe('SystemConfig.vue', () => {
     }))
     w.unmount()
   })
+
+  it('实盘风控分组可编辑通道离线停买与外部信号豁免开关', async () => {
+    const w = mount(SystemConfig)
+    await flushPromises()
+    const exempt = w.find('[data-test="cfg-channel-offline-exempt-external"]')
+    expect(exempt.exists()).toBe(true)
+    expect((exempt.element as HTMLInputElement).checked).toBe(true)
+    await exempt.setValue(false)
+    await w.findAll('button').find(b => b.text().includes('保存'))!.trigger('click')
+    await flushPromises()
+    expect(updateSystemConfigs).toHaveBeenCalledWith(expect.objectContaining({
+      live: expect.objectContaining({
+        channel_offline: expect.objectContaining({
+          block_buys: true, exempt_external_signals: false,
+        }),
+      }),
+    }))
+    w.unmount()
+  })
+
+  it('数据任务分组：公司行为同步与漏记检测全部可调参数回显、可编辑并随保存提交', async () => {
+    ;(getSystemConfigs as any).mockResolvedValue({
+      ...mockConfig,
+      corporate_action_sync: {
+        enabled: true, daily_at: '16:30', on_startup: true,
+        retry_cooldown_minutes: 30, startup_delay_minutes: 5, startup_throttle_ms: 200,
+      },
+      corporate_action_audit: {
+        enabled: true, lookback_days: 250, match_tolerance_days: 5,
+        min_drop_pct: 1.0, max_codes: 0,
+      },
+    })
+    const w = mount(SystemConfig)
+    await flushPromises()
+
+    expect((w.find('[data-test="ca-retry-cooldown"]').element as HTMLInputElement).value).toBe('30')
+    expect((w.find('[data-test="ca-audit-lookback"]').element as HTMLInputElement).value).toBe('250')
+    await w.find('[data-test="ca-retry-cooldown"]').setValue('45')
+    await w.find('[data-test="ca-startup-delay"]').setValue('8')
+    await w.find('[data-test="ca-startup-throttle"]').setValue('100')
+    await w.find('[data-test="ca-audit-lookback"]').setValue('180')
+    await w.find('[data-test="ca-audit-tolerance"]').setValue('3')
+    await w.find('[data-test="ca-audit-min-drop"]').setValue('1.5')
+    await w.find('[data-test="ca-audit-max-codes"]').setValue('300')
+
+    await w.findAll('button').find(b => b.text().includes('保存'))!.trigger('click')
+    await flushPromises()
+    expect(updateSystemConfigs).toHaveBeenCalledWith(expect.objectContaining({
+      corporate_action_sync: expect.objectContaining({
+        retry_cooldown_minutes: 45, startup_delay_minutes: 8, startup_throttle_ms: 100,
+      }),
+      corporate_action_audit: expect.objectContaining({
+        lookback_days: 180, match_tolerance_days: 3,
+        min_drop_pct: 1.5, max_codes: 300,
+      }),
+    }))
+    w.unmount()
+  })
 })

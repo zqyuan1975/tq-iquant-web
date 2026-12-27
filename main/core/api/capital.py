@@ -10,6 +10,7 @@
 推导口径与 ``core.engine.capital_quota`` 同源（纯函数），本模块只做 DB 只读装配。
 """
 import logging
+from dataclasses import replace
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Optional
@@ -26,9 +27,12 @@ from core.engine.capital_contracts import (
     STATUS_DISABLED,
     STATUS_NOT_DERIVABLE,
     build_capital_pool_version,
+    dec_str,
+    to_decimal,
 )
 from core.engine.capital_quota import (
     derive_portfolio_quota,
+    derive_risk_factor,
     portfolio_quota_input_from_orm,
 )
 from core.engine.capital_reserve import (
@@ -60,6 +64,68 @@ def _disabled_payload(reasons) -> dict:
     }
 
 
+def _risk_factor_comparison(
+    cfg, ps, *, peak_equity, max_drawdown, daily_loss_limit, day_loss,
+    breaker_triggered, baseline_data,
+) -> dict:
+    """A3 风控因子只读对照：主口径不变，另给一份「若叠加 Rd」的推导结果。
+
+    不写库、不改变 ``_loan_quota_input`` 或任何交易链路；``applied=False``
+    明确表示当前生产/回测口径未启用风控因子压降。
+    """
+    rf = derive_risk_factor(
+        equity=cfg.equity,
+        peak_equity=peak_equity,
+        max_drawdown=(max_drawdown
+                      if max_drawdown is not None
+                      else getattr(ps, "max_drawdown", None)),
+        daily_loss_limit=(daily_loss_limit
+                          if daily_loss_limit is not None
+                          else getattr(ps, "daily_loss_limit", None)),
+        day_loss=day_loss,
+        breaker_triggered=breaker_triggered,
+    )
+    try:
+        alt = derive_portfolio_quota(
+            replace(cfg, risk_factor=rf.risk_factor), enabled=True)
+        alt_data = alt.to_dict()
+    except Exception:  # noqa: BLE001 — 对照失败不影响主返回
+        logger.exception("风控因子对照推导失败 portfolio_id=%s", cfg.portfolio_id)
+        return {
+            "applied": False,
+            "read_only": True,
+            "error": "风控因子对照推导失败，请查看服务日志",
+            "risk_factor_result": rf.to_dict(),
+        }
+
+    def _diff(key: str):
+        base = to_decimal(baseline_data.get(key))
+        new = to_decimal(alt_data.get(key))
+        if base is None or new is None:
+            return None
+        return dec_str(new - base)
+
+    base_ent = to_decimal(baseline_data.get("entitlement"))
+    alt_ent = to_decimal(alt_data.get("entitlement"))
+    ratio = None
+    if base_ent is not None and base_ent > 0 and alt_ent is not None:
+        ratio = dec_str(alt_ent / base_ent)
+
+    return {
+        "applied": False,
+        "read_only": True,
+        "note": "只读对照：主口径仍按 risk_factor=1.0 返回；尚未接入回测与实盘",
+        "risk_factor_result": rf.to_dict(),
+        "with_risk_factor": alt_data,
+        "delta": {
+            "gross_limit": _diff("gross_limit"),
+            "entitlement": _diff("entitlement"),
+            "headroom": _diff("headroom"),
+            "entitlement_ratio": ratio,
+        },
+    }
+
+
 @router.get("/derive")
 def capital_derive(
     portfolio_id: int = Query(..., ge=1, description="组合 ID"),
@@ -67,6 +133,18 @@ def capital_derive(
         None, gt=0, description="当前总权益；缺省用组合 initial_capital（仅按配置推导）"),
     gross_exposure: Optional[float] = Query(
         None, ge=0, description="当前毛敞口；提供时计算可用缺口 headroom"),
+    include_risk_factor: bool = Query(
+        False, description="只读对照：另给一份叠加 A3 风控因子的推导结果，主口径不变"),
+    peak_equity: Optional[float] = Query(
+        None, gt=0, description="风控因子对照用的权益峰值；缺省触发 drawdown_unknown 降级"),
+    max_drawdown: Optional[float] = Query(
+        None, ge=0, description="风控因子对照用的最大回撤；缺省取组合 max_drawdown 或 0.15"),
+    daily_loss_limit: Optional[float] = Query(
+        None, gt=0, description="风控因子对照用的日亏上限；缺省取组合 daily_loss_limit 或 0.05"),
+    day_loss: Optional[float] = Query(
+        None, ge=0, description="风控因子对照用的当日亏损额；缺省按 0（降级）"),
+    breaker_triggered: bool = Query(
+        False, description="风控因子对照用：组合/会话是否处于熔断状态"),
     db: Session = Depends(get_db),
 ):
     switches = CapitalPoolSwitches.from_config(load_config() or {})
@@ -91,6 +169,12 @@ def capital_derive(
 
     data = result.to_dict()
     data["enabled"] = True
+    if include_risk_factor:
+        data["risk_factor_comparison"] = _risk_factor_comparison(
+            cfg, ps, peak_equity=peak_equity, max_drawdown=max_drawdown,
+            daily_loss_limit=daily_loss_limit, day_loss=day_loss,
+            breaker_triggered=breaker_triggered, baseline_data=data,
+        )
     if result.status == STATUS_NOT_DERIVABLE:
         return err(422, "；".join(result.reasons) or "无法推导额度", data)
     return ok(data)
@@ -501,6 +585,20 @@ def reconcile_cash_outlet_ops(db: Session = Depends(get_db)):
     if not _outlet_switches().cash_outlet_enabled:
         return _outlet_disabled()
     return ok(cash_outlet_service.reconcile_ops(db))
+
+
+@router.get("/outlet-ops/reconcile-account")
+def reconcile_cash_outlet_against_account(
+    live_session_id: int = Query(..., ge=1, description="实盘会话 ID"),
+    db: Session = Depends(get_db),
+):
+    """台账与真实账户可用现金快照的只读核对（不下单、不划转、不改账）。"""
+    if not _outlet_switches().cash_outlet_enabled:
+        return _outlet_disabled()
+    if db.get(LiveSession, live_session_id) is None:
+        return err(404, f"实盘会话不存在：{live_session_id}")
+    return ok(cash_outlet_service.reconcile_ops_against_account(
+        db, live_session_id=live_session_id))
 
 
 @router.post("/outlet-ops")

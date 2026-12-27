@@ -239,10 +239,6 @@ def sync_corporate_actions(db: Session, codes: Iterable[str],
             logger.warning("公司行为写库失败 %s：%s", code, exc)
             _mark_coverage(code, "failed", window=(start, end))
             continue
-            failed.append(code)
-            logger.exception("公司行为写入失败 %s", code)
-            _mark_coverage(code, "failed", window=(start, end))
-            continue
         covered.append(code)
         _mark_coverage(code, "covered" if wrote else "no_events", window=(start, end))
         if not wrote:
@@ -379,6 +375,8 @@ UPSTREAM_CAPABILITY: dict = {
     "provider": "tdx:get_divid_factors",
     "event_types": ["dividend", "split", "rights"],
     "not_provided": ["suspend", "delist", "seasoned_issue"],
+    "not_provided_note": "停复牌/退市/增发不在上游数据契约内，平台不做推断入账，需手工登记或另接数据源",
+    "rights_policy": "配股按弃配处理：只落 rights 事件并标记 rights_unhandled，不入账、不推断认配损益",
     "paged": False,
     "per_code_call": True,
     "per_10_share": "Bonus/ShareBonus/Allotment 为每 10 股，落库时 ÷10 换算成每股",
@@ -541,13 +539,21 @@ _CLOCK = datetime.now
 def _last_settled_trade_day(now_fn=None) -> date:
     """最近一个已收盘的交易日（15:05 后含今天，否则回退上一交易日）。
 
+    与定时调度同源复用 ``core.tq.gate.is_trading_day``（内置官方休市表），
+    避免法定节假日只按周末回退导致的新鲜度假阳性。最多回退 30 天，
+    以防交易日判定异常（如单测全返回 False）时无限循环。
+
     ``now_fn`` 可注入（测试时钟）；缺省用模块级 ``_CLOCK``（可 monkeypatch）。
     """
+    from core.tq.gate import is_trading_day
+
     now = (now_fn or _CLOCK)()
     day = now.date()
     if (now.hour, now.minute) < (15, 5):
         day -= timedelta(days=1)
-    while day.weekday() >= 5:
+    for _ in range(30):
+        if is_trading_day(day):
+            return day
         day -= timedelta(days=1)
     return day
 
@@ -1195,8 +1201,9 @@ class CorporateActionSyncScheduler:
       不写业务表；但**不会吞掉当日定时任务**——启动晚于 ``daily_at`` 且当日
       尚未成功时，定时线程下一轮仍补跑（只补缺失/过期票）。
     * **定时**：交易日 ``daily_at``（默认 16:30，收盘后上游数据已落地）只补
-      ``missing_coverage_codes``；非交易日不跑；任何失败（单票失败或范围解析/
-      DB 等异常）都按 ``retry_cooldown_minutes`` 冷却重试并留痕。
+      ``missing_coverage_codes``，完成（或确认无缺失）后异步派发一轮自动漏记
+      检测（覆盖无回测、无实盘会话的交易日）；非交易日不跑；任何失败（单票
+      失败或范围解析/DB 等异常）都按 ``retry_cooldown_minutes`` 冷却重试并留痕。
     * **启动补数**（默认关闭）：``on_startup=true`` 时延迟
       ``startup_delay_minutes`` 后只补缺口，逐票按 ``startup_throttle_ms``
       限速；交易时段（09:15–15:05）禁止写库。
@@ -1339,11 +1346,15 @@ class CorporateActionSyncScheduler:
             return None
         today = now.date().isoformat()
         state = read_sync_state()
-        same_day_success = state.get("last_success_date") == today
+        # 当日早些时候成功过、随后手工同步出现单票失败（状态文件 status=failed）
+        # 时不能短路，须让调度器在同日冷却后只补失败票；record_sync_state 的
+        # last_success_date 语义不变（仅无 failed 时推进）。
+        same_day_success = (state.get("last_success_date") == today
+                            and state.get("status") != "failed")
         same_day_attempt_ok = (self._last_attempt_ok
                                and self._last_attempt_at is not None
                                and self._last_attempt_at.date() == now.date())
-        if same_day_success or same_day_attempt_ok:
+        if (same_day_success or same_day_attempt_ok) and state.get("status") != "failed":
             if not self._scope_changed(state.get("scope_digest")):
                 return None
         if self._next_attempt_at is not None and now < self._next_attempt_at:
@@ -1371,6 +1382,8 @@ class CorporateActionSyncScheduler:
         from core.tq.gate import P2, TdxTaskBlocked, tdx_priority
 
         started_mono = time.monotonic()
+        outcome: Optional[dict] = None
+        audit_codes = None
         try:
             with self._session_factory() as db:
                 scope = resolve_backfill_codes(db, pool_ids=all_pool_ids(db))
@@ -1383,7 +1396,9 @@ class CorporateActionSyncScheduler:
                         duration_seconds=time.monotonic() - started_mono)
                     self._last_attempt_at = now
                     self._last_attempt_ok = True
-                    return {"status": "skipped", "missing": 0}
+                    audit_codes = scope.get("codes") or ()
+                    outcome = {"status": "skipped", "missing": 0}
+                    return outcome
                 logger.info("开始公司行为自动同步：缺失 %d 只（%s）",
                             len(missing), now.strftime("%Y-%m-%d %H:%M"))
                 try:
@@ -1406,11 +1421,14 @@ class CorporateActionSyncScheduler:
                 if status == "failed":
                     self._next_attempt_at = now + timedelta(
                         minutes=settings["retry_cooldown_minutes"])
+                else:
+                    audit_codes = scope.get("codes") or ()
                 logger.info("公司行为自动同步完成：requested=%d added=%d "
                             "updated=%d failed=%d", result["requested"],
                             result["added"], result["updated"],
                             len(result["failed"]))
-                return dict(result, status=status)
+                outcome = dict(result, status=status)
+                return outcome
         except Exception as exc:  # noqa: BLE001 — 基础设施类失败也必须走冷却
             # 旧实现只有 sync_corporate_actions 内部的单票失败才写状态/冷却；
             # 范围解析、DB 读写等异常会直接冒到 _loop，下一轮 60s 后又重撞（等于
@@ -1432,6 +1450,21 @@ class CorporateActionSyncScheduler:
             return {"status": "failed", "reason": str(exc)}
         finally:
             release_sync()
+            # 定时补数成功/无缺失后顺带跑一轮漏记检测；无回测且无实盘会话的
+            # 交易日也能覆盖。必须在 release_sync() 与 P2 上下文退出后派发。
+            if (outcome is not None
+                    and outcome.get("status") in ("success", "skipped")
+                    and audit_codes):
+                self._dispatch_auto_audit(outcome["status"], audit_codes)
+
+    @staticmethod
+    def _dispatch_auto_audit(status: str, codes) -> None:
+        """异步派发自动漏记检测（内部有 _AUDIT_LOCK 防重，失败只告警）。"""
+        try:
+            from core.services.data_observability import trigger_auto_audit
+            trigger_auto_audit(codes, reason="scheduled_sync:%s" % status)
+        except Exception:  # noqa: BLE001 — 审计派发绝不影响定时补数链路
+            logger.warning("公司行为定时审计派发失败（忽略）", exc_info=True)
 
     # ------------------------------------------------------------ 启动补数
     def run_startup_backfill(self) -> Optional[dict]:

@@ -189,8 +189,11 @@ live:
   # 14:50 提前轮）一律不提交，只落一条 offline_buy_blocked 决策事件；卖出方向
   # （风控止损/止盈/移动止损/时间止损/公式卖出）不受影响照常报单。通道恢复
   # （channel_recovered）后自动放行，无需人工干预。false = 与改动前一致（只告警）。
+  # XB-3：外部文件信号自带触发价与时间，豁免「尚无已闭合 1m bar」时的行情停滞兜底误判；
+  # 客户端掉线 / 桥不可达 / 执行停滞仍照常停买。false = 恢复旧行为（外部信号也停买）。
   channel_offline:
     block_buys: true
+    exempt_external_signals: true
   # 信号判定维度：period_close（默认，周期末根确认）/ dynamic（仅 1w/1mon，只预警不下单）
   period_signal_mode: period_close
   # 提前信号残量次日续做（默认关）。false = 与回测对齐的现有语义：14:50 提前轮

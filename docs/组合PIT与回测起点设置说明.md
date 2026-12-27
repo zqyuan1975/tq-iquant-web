@@ -42,6 +42,19 @@
 
 查看位置：回测详情页口径标签 `时点股票池：开（N 段…，覆盖自 …，质量口径）`；导出 HTML 报告口径段；`params_snapshot.pool_timeline.quality` 与 `quality_counts`。
 
+### 2.3 页面一行覆盖查询（2026-12-26）
+
+设置回测起点时**不必手算或翻库**：回测表单「起始日期」下方、组合策略「股票池」下方各嵌入一行 PIT 覆盖小组件（同源 `GET /api/pools/pit-coverage`，短路径 `/api/pools/pit-coverage`），展示：
+
+| 字段 | 含义 |
+|---|---|
+| `pit_enabled` / `coverage_from` | 是否开 PIT、组合最早成分覆盖日（未覆盖段会 fail-open 回落当前成分） |
+| `earliest_safe_start` / `recommended_start` | 最早安全起点、综合 `month_end_snapshot` 等时滞后给出的建议起点 |
+| `interval_count` / `quality` / `quality_counts` | 区间段数、主标签与各口径期次数（与 `build_pool_pit_snapshot()` 同源） |
+| `uncovered` / `pools` | 未覆盖明细与逐池覆盖表 |
+
+一行内可点「**设为起点**」把建议起点直接填入日期框、「**展开明细**」查看逐池覆盖、「**完整 PIT 说明**」就地内联展示本文全文（**不新增侧栏栏目**）。PIT 关闭时只显示「当前为静态成分」。
+
 ---
 
 ## 3. 当前已建组合的 PIT 对照表
@@ -110,6 +123,7 @@
 
 | 想确认什么 | 怎么查 |
 |---|---|
+| 设起点前先查组合当前覆盖与建议起点 | 回测起始日期下 / 组合股票池下的一行 PIT 覆盖组件，或 `GET /api/pools/pit-coverage?portfolio_id=N`（`pit_enabled / coverage_from / earliest_safe_start / recommended_start / interval_count / quality / quality_counts / uncovered / pools`） |
 | 本次回测是否开 PIT、覆盖到哪天、什么口径 | 回测详情页口径标签，或 `GET /api/backtest/records/{id}` → `data.pool_timeline`（`enabled / coverage_from / quality / quality_counts / interval_count / digest`） |
 | 有没有落在未覆盖段（fail-open） | `coverage_from > start_date` 即存在未覆盖段；详情页提示「覆盖自 …」，事件表可查 `gate=signal_gate`、`param_name=pool_pit_enabled` 的 `pool_pit_uncovered` |
 | 是否误用了当前成分 | 检查 `signal_universe_count`（PIT 历史全域）与当前池成员数是否不同；若 `interval_count=0` 或 `enabled=false`，则等同旧口径 |

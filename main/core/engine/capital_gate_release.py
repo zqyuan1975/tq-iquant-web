@@ -161,6 +161,11 @@ class GateReleaseBook:
         self._states: Dict[Owner, ReleaseState] = {}
 
     # ---- 查询 -----------------------------------------------------------
+    def restore_states(self, states: Dict[Owner, ReleaseState]) -> None:
+        """注入持久化恢复的状态（D4 实盘持久化入口）；不改动既有推进逻辑。"""
+        for owner, st in states.items():
+            self._states[owner] = st
+
     def state(self, owner: Owner) -> ReleaseState:
         return self._states.setdefault(owner, ReleaseState(owner=owner))
 

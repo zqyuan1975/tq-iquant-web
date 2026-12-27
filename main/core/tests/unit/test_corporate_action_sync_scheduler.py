@@ -202,6 +202,75 @@ def test_failed_code_retried_after_cooldown(scheduler):
     assert cas.read_sync_state()["last_success_date"] == "2026-11-24"
 
 
+def test_scheduled_sync_dispatches_auto_audit(scheduler, monkeypatch):
+    """定时补数完成后派发漏记检测；无回测/无实盘会话的交易日也能覆盖。"""
+    make, _ = scheduler
+    calls = []
+    monkeypatch.setattr(
+        "core.services.data_observability.trigger_auto_audit",
+        lambda codes, **kw: calls.append((list(codes), kw)) or True)
+    _mark("000001.SZ", "covered")
+    _mark("300286.SZ", "no_events")
+    _FakeTQ.table = {"600211.SH": _frame([
+        {"Date": "2026-06-11", "Type": "1", "Bonus": 2.5,
+         "AllotPrice": 0, "ShareBonus": 0, "Allotment": 0},
+    ])}
+
+    assert make().maybe_run()["status"] == "success"
+    assert len(calls) == 1
+    assert calls[0][1]["reason"] == "scheduled_sync:success"
+    assert set(calls[0][0]) >= {"000001.SZ", "600211.SH", "300286.SZ"}
+
+
+def test_scheduled_skip_also_dispatches_auto_audit(scheduler, monkeypatch):
+    """无缺失票（skipped）也要跑漏记检测，否则覆盖全的交易日反而不审计。"""
+    make, _ = scheduler
+    calls = []
+    monkeypatch.setattr(
+        "core.services.data_observability.trigger_auto_audit",
+        lambda codes, **kw: calls.append((list(codes), kw)) or True)
+    for code in ("000001.SZ", "600211.SH", "300286.SZ"):
+        _mark(code, "covered")
+
+    assert make().maybe_run() == {"status": "skipped", "missing": 0}
+    assert len(calls) == 1
+    assert calls[0][1]["reason"] == "scheduled_sync:skipped"
+    assert _FakeTQ.calls == []
+
+
+def test_manual_partial_failure_after_same_day_success_retries_on_schedule(scheduler):
+    """当天手工成功过、随后手工同步单票失败 → 定时调度同日冷却后自动补失败票。"""
+    make, clock = scheduler
+    _mark("000001.SZ", "covered")
+    _mark("300286.SZ", "no_events")
+    cas.record_sync_state("manual", "success", now=datetime(2026, 11, 24, 15, 0))
+    cas.record_sync_state(
+        "manual", "failed", result={"requested": 1, "failed": ["600211.SH"]},
+        now=datetime(2026, 11, 24, 15, 10))
+    state = cas.read_sync_state()
+    assert state["last_success_date"] == "2026-11-24"
+    assert state["status"] == "failed"
+
+    _FakeTQ.fail = {"600211.SH"}
+    sched = make()
+    assert sched.maybe_run()["status"] == "failed"
+    assert _FakeTQ.calls == ["600211.SH"]
+
+    clock["now"] += timedelta(minutes=5)
+    assert sched.maybe_run() is None
+    assert _FakeTQ.calls == ["600211.SH"]
+
+    _FakeTQ.fail = set()
+    _FakeTQ.table = {"600211.SH": _frame([
+        {"Date": "2026-09-15", "Type": "1", "Bonus": 11.46,
+         "AllotPrice": 0, "ShareBonus": 0, "Allotment": 0},
+    ])}
+    clock["now"] += timedelta(minutes=30)
+    assert sched.maybe_run()["status"] == "success"
+    assert _FakeTQ.calls == ["600211.SH", "600211.SH"]
+    assert cas.read_sync_state()["status"] == "success"
+
+
 # ---------------------------------------------------------------- 启动/定时拆分
 
 def test_started_after_daily_at_still_runs_when_today_not_done(scheduler):

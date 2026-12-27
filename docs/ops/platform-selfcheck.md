@@ -107,6 +107,7 @@ logs/selfcheck/<YYYYmmdd-HHMMSS>/
 | `external_signal_ledger` | `status='injected'` 但 `order_ids` 为空 → 提示；槽位 pending → 提示；槽位 injected 但 `injected_at` 为空 → 风险 |
 | `order_sheet_ledger` | `chan_order_sheet` 中 `submitted` 超过 60 分钟 → 风险；`approved` 超过 1 天 → 提示；存在 rejected → 提示 |
 | `deferred_orders` | `live_orders` 中 `deferred` 超过 30 分钟 → 提示 |
+| `index_pool_coverage`（2026-12-25） | 按期次（`effective_from`）统计当日仍在池行数 < 名义成分数 × `pool_member_guard.min_ratio`（默认 95%）→ `index_pool_period_short`（最新一期为风险、历史期为提示）；最后一期区间全部闭合且超 `period_gap_days`（默认 30）无新期次 → `index_pool_period_gap`（风险）。守卫关闭或无名义成分数则跳过。详见 `docs/用户使用说明.md` §15.5 |
 
 时间口径：`live_orders` / `chan_order_sheet` 的时间列是 UTC，按 SQLite
 `datetime('now')` 比较；`live_account_snapshots` 是上海墙钟 naive，按本地时间比较。

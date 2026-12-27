@@ -6,6 +6,7 @@ import {
   getCashOutlet, updateCashOutlet, verifyCashOutlet,
   listCashOutletOps, createCashOutletOp, confirmCashOutletOp,
   rejectCashOutletOp, returnCashOutletOp, reconcileCashOutletOps,
+  reconcileCashOutletAccount,
 } from '../api'
 import type {
   CashOutletItem, CashOutletEvaluation, CashOutletUpdatePayload,
@@ -245,6 +246,22 @@ async function checkOps() {
     const result = await reconcileCashOutletOps()
     opsError.value = result.ok ? '台账对账通过：无逾期、无未说明短款'
       : `对账异常：${JSON.stringify(result.overdue || [])} ${JSON.stringify(result.anomalies || [])}`
+  } catch (e) {
+    opsError.value = errMsg(e)
+  }
+}
+
+const accountRecon = ref<Record<string, unknown> | null>(null)
+
+async function checkAccount() {
+  const sid = Number(opSessionId.value)
+  if (!Number.isInteger(sid) || sid < 1) {
+    opsError.value = '账户只读核对需先填写上方「会话 ID」'
+    return
+  }
+  try {
+    accountRecon.value = await reconcileCashOutletAccount(sid)
+    opsError.value = ''
   } catch (e) {
     opsError.value = errMsg(e)
   }
@@ -593,7 +610,16 @@ onMounted(load)
               登记计划
             </button>
             <button class="btn" @click="checkOps">台账对账</button>
+            <button class="btn" data-test="account-recon-btn" @click="checkAccount">
+              账户只读核对
+            </button>
           </div>
+        </div>
+        <div v-if="accountRecon" class="muted mode-help" data-test="account-recon-result">
+          <div><b>账户只读核对（{{ accountRecon.status }}）</b>：{{ accountRecon.message }}</div>
+          <div>在途本金 {{ accountRecon.outstanding_principal }} · 账户可用
+            {{ accountRecon.account_available_cash ?? '无快照' }} · 差额
+            {{ accountRecon.diff ?? '—' }}（只读，不下单、不划转、不改台账）</div>
         </div>
         <div v-if="!items.length" class="muted ops-empty">
           暂无可用标的：需先登记并验证现金管理标的，才可登记计划。
@@ -603,6 +629,7 @@ onMounted(load)
           <div><b>P1 · 人工确认</b>：登记后进入「待确认」，人工确认后才投放。</div>
           <div><b>P2 · 半自动</b>：登记后同样需人工确认；差别在实盘会话授权档位，会话档位需 ≥ P2 才允许。</div>
           <div><b>P3 · 自动放行</b>：须绑定 P3 会话，且标的已验证、通道可下单、T+0 或期限 ≤7 天、结算与回流确定，才自动放行；任一条不满足则转人工确认。</div>
+          <div><b>账户只读核对</b>：填上方「会话 ID」后点该按钮，只读比较「已投放未回流本金」与真实账户可用现金（不下单、不划转、不改台账），与「台账对账」互补。</div>
           <div>台账不划转、不下单；现金管理收益单独统计，不进入策略归因。</div>
         </div>
       </div>
@@ -672,9 +699,9 @@ onMounted(load)
             <ol>
               <li><b>选代码</b>：填 6 位代码，系统会校验格式并确认通达信能取到行情。</li>
               <li><b>选通道与流动性</b>：要走程序化/自动放行就选 tq/qmt/gj 并勾选程序化下单；只人工登记就选 manual。</li>
-              <li><b>点「登记」</b>：列表立即刷新并自动选中，可马上登记计划。</li>
+              <li><b>点「登记」</b>：列表立即刷新并自动选中，可登记计划；要启用 P3 自动放行，再在该行点「核验 C8」登记验证证据。</li>
             </ol>
-            <p>登记后为「未验证」：P1/P2 可人工确认后投放；P3 需先完成 C8 小额实盘验证才会自动放行。</p>
+            <p>登记后为「未验证」：P1/P2 可人工确认后投放；P3 需先完成 C8 小额实盘验证并在「核验 C8」弹窗登记金额/结果/有效期（只留痕、不发起交易）才会自动放行。</p>
             <p>详细说明见项目文档 <code>docs/cash-management-guide.md</code>。</p>
           </details>
           <div class="reg-grid">

@@ -14,6 +14,7 @@ def test_default_config_switches_all_off(tmp_path):
         "pairing_enabled": False,
         "loan_model_enabled": False,
         "cash_outlet_enabled": False,
+        "a4_budget_shadow_enabled": False,
     }
 
 
@@ -37,6 +38,10 @@ def test_switch_accepts_bool_and_string_true_only():
     assert s.pairing_enabled is False
     assert s.loan_model_enabled is False
     assert s.cash_outlet_enabled is False
+    assert s.a4_budget_shadow_enabled is False
+    assert CapitalPoolSwitches.from_config({"capital_pool": {
+        "a4_budget_shadow_enabled": "on",
+    }}).a4_budget_shadow_enabled is True
 
 
 def test_invalid_block_is_all_off():

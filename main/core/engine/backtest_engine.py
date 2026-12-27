@@ -604,6 +604,21 @@ def _slippage_volume_basis(t, code_rows, current_volumes, volume_ref_by_day,
     }
 
 
+def _capacity_carry_decision(order, t, ttl_days: int) -> tuple:
+    """层 1 sqrt 残量顺延的**交易日**计数（同日多 bar 不重复消耗 TTL）。
+
+    返回 ``(expired, next_carry_bars, next_last_date)``：
+    ``expired=True`` 表示该单在该交易日已用满 ttl_days，应作废。
+    """
+    day = t.date() if hasattr(t, "date") else t
+    last = getattr(order, "capacity_carry_last_date", None)
+    used = int(getattr(order, "capacity_carry_bars", 0) or 0)
+    if last == day:
+        return used >= max(1, int(ttl_days)), used, last
+    nxt = used + 1
+    return nxt >= max(1, int(ttl_days)), nxt, day
+
+
 class BacktestEngine:
     def run(
         self,
@@ -762,7 +777,8 @@ class BacktestEngine:
         volume_ref_by_day = (
             build_volume_ref_by_day(klines)
             if ("prev5d_avg" in (_liquidity_caliber, _slippage_caliber)
-                or _participation_on)
+                or _participation_on
+                or getattr(portfolio, "capacity_model", "linear") == "sqrt")
             else {})
         pending_orders: List[OrderEvent] = list(initial_pending_orders or [])
         # 参与率模型买卖仲裁（2026-12-24）：当日已触发卖出的 (策略, 代码) 集合——
@@ -1086,9 +1102,10 @@ class BacktestEngine:
                              for code, ohlcv
                              in price_index.get((t, period), {}).items()},
                             volume_ref_by_day,
-                            # 层 1 容量模型有自己的冲击口径，不随滑点口径变化
+                            # 层 1 容量模型有自己的冲击分母口径（v3 默认前 5 日均量）
                             (_slippage_caliber if capacity is None
-                             else "same_day_bar"),
+                             else getattr(portfolio, "capacity_volume_caliber",
+                                          "prev5d_avg")),
                         )
                         if _use_impact else None
                     ),
@@ -1339,7 +1356,7 @@ class BacktestEngine:
                                 final_qty=_allowed,
                                 param_name=_why,
                                 message="容量约束（%s）：请求 %d 股，本 bar 可成交 %d 股，"
-                                        "残量顺延（TTL %d 根 bar）"
+                                        "残量顺延（TTL %d 个交易日）"
                                         % ({"bar": "本 bar 成交量",
                                             "day": "当日累计成交量",
                                             "5d": "5 日累计成交量",
@@ -1348,8 +1365,10 @@ class BacktestEngine:
                                            portfolio.capacity_slice_ttl_bars),
                             )
                             if _allowed <= 0:
-                                if (order.capacity_carry_bars + 1
-                                        >= portfolio.capacity_slice_ttl_bars):
+                                _expired, _carry_days, _carry_last = (
+                                    _capacity_carry_decision(
+                                        order, t, portfolio.capacity_slice_ttl_bars))
+                                if _expired:
                                     recorder.record(
                                         gate="capacity_slice_expired",
                                         layer="execution", action="cancel",
@@ -1361,13 +1380,14 @@ class BacktestEngine:
                                         param_name="capacity_slice_ttl_bars",
                                         param_value=float(
                                             portfolio.capacity_slice_ttl_bars),
-                                        message="容量约束顺延超过 %d 根 bar 仍未成交，"
+                                        message="容量约束顺延超过 %d 个交易日仍未成交，"
                                                 "订单作废" % portfolio.capacity_slice_ttl_bars,
                                     )
                                     continue
                                 deferred.append(replace(
                                     order,
-                                    capacity_carry_bars=order.capacity_carry_bars + 1,
+                                    capacity_carry_bars=_carry_days,
+                                    capacity_carry_last_date=_carry_last,
                                 ))
                                 continue
                             if _is_risk_sell_order(order):
@@ -1593,8 +1613,10 @@ class BacktestEngine:
                         capacity.consume(order.stock_code, t,
                                          int(getattr(trade, "quantity", 0) or 0))
                     if capacity_residual > 0 and trade is not None:
-                        if (order.capacity_carry_bars + 1
-                                >= portfolio.capacity_slice_ttl_bars):
+                        _expired, _carry_days, _carry_last = (
+                            _capacity_carry_decision(
+                                order, t, portfolio.capacity_slice_ttl_bars))
+                        if _expired:
                             recorder.record(
                                 gate="capacity_slice_expired", layer="execution",
                                 action="cancel",
@@ -1605,14 +1627,15 @@ class BacktestEngine:
                                 requested_qty=capacity_residual,
                                 param_name="capacity_slice_ttl_bars",
                                 param_value=float(portfolio.capacity_slice_ttl_bars),
-                                message="容量切片残量 %d 股顺延超过 %d 根 bar，作废"
+                                message="容量切片残量 %d 股顺延超过 %d 个交易日，作废"
                                         % (capacity_residual,
                                            portfolio.capacity_slice_ttl_bars),
                             )
                         else:
                             deferred.append(replace(
                                 order, quantity=capacity_residual,
-                                capacity_carry_bars=order.capacity_carry_bars + 1,
+                                capacity_carry_bars=_carry_days,
+                                capacity_carry_last_date=_carry_last,
                             ))
                             recorder.record(
                                 gate="capacity_slice", layer="execution",
@@ -2080,7 +2103,9 @@ class BacktestEngine:
         # （与实盘同口径，无前视）。默认口径不预计算，保持旧行为与耗时。
         volume_ref_by_day = (
             build_volume_ref_by_day(klines)
-            if ("prev5d_avg" in (_liquidity_caliber, _slippage_caliber))
+            if ("prev5d_avg" in (_liquidity_caliber, _slippage_caliber)
+                or any(getattr(p, "capacity_model", "linear") == "sqrt"
+                       for p in portfolios))
             else {})
         first_bar_date: Dict[str, date] = {}
         for _code, _periods in klines.items():
@@ -2457,9 +2482,10 @@ class BacktestEngine:
                     bar_volumes=(
                         _slippage_volume_basis(
                             t, bar_volumes, bar_volumes, volume_ref_by_day,
-                            # 层 1 容量模型有自己的冲击口径，不随滑点口径变化
+                            # 层 1 容量模型有自己的冲击分母口径（v3 默认前 5 日均量）
                             (_slippage_caliber if _pf_capacity is None
-                             else "same_day_bar"),
+                             else getattr(portfolio, "capacity_volume_caliber",
+                                          "prev5d_avg")),
                         )
                         if (portfolio.adaptive_slippage_enabled
                             or _pf_capacity is not None) else None),
@@ -2582,7 +2608,7 @@ class BacktestEngine:
                                 final_qty=_allowed,
                                 param_name=_why,
                                 message="容量约束（%s）：请求 %d 股，本 bar 可成交 %d 股，"
-                                        "残量顺延（TTL %d 根 bar）"
+                                        "残量顺延（TTL %d 个交易日）"
                                         % ({"bar": "本 bar 成交量",
                                             "day": "当日累计成交量",
                                             "5d": "5 日累计成交量",
@@ -2591,8 +2617,10 @@ class BacktestEngine:
                                            portfolio.capacity_slice_ttl_bars),
                             )
                             if _allowed <= 0:
-                                if (order.capacity_carry_bars + 1
-                                        >= portfolio.capacity_slice_ttl_bars):
+                                _expired, _carry_days, _carry_last = (
+                                    _capacity_carry_decision(
+                                        order, t, portfolio.capacity_slice_ttl_bars))
+                                if _expired:
                                     recorder.record(
                                         gate="capacity_slice_expired",
                                         layer="execution", action="cancel",
@@ -2604,13 +2632,14 @@ class BacktestEngine:
                                         param_name="capacity_slice_ttl_bars",
                                         param_value=float(
                                             portfolio.capacity_slice_ttl_bars),
-                                        message="容量约束顺延超过 %d 根 bar 仍未成交，"
+                                        message="容量约束顺延超过 %d 个交易日仍未成交，"
                                                 "订单作废" % portfolio.capacity_slice_ttl_bars,
                                     )
                                     continue
                                 deferred.append(replace(
                                     order,
-                                    capacity_carry_bars=order.capacity_carry_bars + 1,
+                                    capacity_carry_bars=_carry_days,
+                                    capacity_carry_last_date=_carry_last,
                                 ))
                                 continue
                             if _is_risk_sell_order(order):
@@ -2748,8 +2777,10 @@ class BacktestEngine:
                             order.stock_code, t,
                             int(getattr(trade, "quantity", 0) or 0))
                     if capacity_residual > 0 and trade is not None:
-                        if (order.capacity_carry_bars + 1
-                                >= portfolio.capacity_slice_ttl_bars):
+                        _expired, _carry_days, _carry_last = (
+                            _capacity_carry_decision(
+                                order, t, portfolio.capacity_slice_ttl_bars))
+                        if _expired:
                             recorder.record(
                                 gate="capacity_slice_expired", layer="execution",
                                 action="cancel",
@@ -2760,14 +2791,15 @@ class BacktestEngine:
                                 requested_qty=capacity_residual,
                                 param_name="capacity_slice_ttl_bars",
                                 param_value=float(portfolio.capacity_slice_ttl_bars),
-                                message="容量切片残量 %d 股顺延超过 %d 根 bar，作废"
+                                message="容量切片残量 %d 股顺延超过 %d 个交易日，作废"
                                         % (capacity_residual,
                                            portfolio.capacity_slice_ttl_bars),
                             )
                         else:
                             deferred.append(replace(
                                 order, quantity=capacity_residual,
-                                capacity_carry_bars=order.capacity_carry_bars + 1,
+                                capacity_carry_bars=_carry_days,
+                                capacity_carry_last_date=_carry_last,
                             ))
                             recorder.record(
                                 gate="capacity_slice", layer="execution",
@@ -3520,7 +3552,7 @@ class BacktestEngine:
             five_day_small=portfolio.capacity_5d_ratio_small,
             five_day_large=portfolio.capacity_5d_ratio_large,
             large_turnover=portfolio.capacity_large_turnover,
-            ttl_bars=portfolio.capacity_slice_ttl_bars,
+            ttl_days=portfolio.capacity_slice_ttl_bars,
         )
 
     # ------------------------------------------------------------------

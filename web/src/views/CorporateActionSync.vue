@@ -95,6 +95,8 @@ interface CoverageBoundary {
     provider: string
     event_types: string[]
     not_provided: string[]
+    not_provided_note?: string
+    rights_policy?: string
     paged: boolean
     per_code_call: boolean
     per_10_share: string
@@ -510,6 +512,12 @@ async function doBatch() {
             <div>接口 <code>{{ boundary.upstream.provider }}</code>，逐票调用{{ boundary.upstream.paged ? '、有分页' : '、无分页' }}</div>
             <div>可提供：{{ typeText(boundary.upstream.event_types) }}</div>
             <div class="ca-warn">不提供：{{ typeText(boundary.upstream.not_provided) }}（这类事件只能手工登记）</div>
+            <div v-if="boundary.upstream.not_provided_note" class="ca-dim" data-test="ca-not-provided-note">
+              {{ boundary.upstream.not_provided_note }}
+            </div>
+            <div v-if="boundary.upstream.rights_policy" class="ca-dim" data-test="ca-rights-policy">
+              {{ boundary.upstream.rights_policy }}
+            </div>
             <div class="ca-dim">{{ boundary.upstream.per_10_share }}</div>
           </div>
           <div class="ca-boundary-item">
@@ -587,7 +595,8 @@ async function doBatch() {
         <p class="form-hint" style="margin:8px 0 0">
           「待刷新」= 上次核对早于最近一个收盘交易日，只有重同步才能把新公告的分红/送转补进来；
           从未同步/待刷新为 0 且诊断为空，才说明「补齐了」。同步范围 = 全部股票池 ∪ 回测涉及池 ∪
-          各会话最新持仓，范围外的票不会被同步；上游不提供的停复牌/退市/增发也不在此列。
+          各会话最新持仓，范围外的票不会被同步；上游不提供的停复牌/退市/增发不做推断入账，
+          配股按弃配处理（只标记 rights_unhandled，不接入账）。
         </p>
       </template>
     </div>
@@ -814,7 +823,7 @@ async function doBatch() {
       </div>
       <p class="form-hint" style="margin:8px 0 0">
         requested = 本次实际打 TQ 的票数（只补缺失时已过滤）；covered / no_events = 取到事件 /
-        取数成功但无事件；added / updated = 新增 / 变更的事件行数；rights = 其中的配股行数（只标记不接入账）。
+        取数成功但无事件；added / updated = 新增 / 变更的事件行数；rights = 其中的配股行数（按弃配处理，只标记 rights_unhandled、不接入账）。
       </p>
     </div>
   </div>

@@ -96,7 +96,7 @@ const { p2Blocked: tqP2Blocked, p2Reason: tqP2Reason, refresh: refreshTqGate } =
 // 不传就是 API 缺省——两入口口径不同，比较结果前先确认实际生效值（快照
 // params_snapshot.cost_caliber 会写明来源）。后端默认值属产品默认语义，勿改。
 const showAdvanced = ref(false)
-const form = ref({ portfolio_strategy_id: 0, name: '', start_date: '', end_date: '', dividend_mode: 'exact', evaluation_profile: 'absolute', is_oos_gate_enabled: true, oos_gate_min_ratio: 0.3, fee_reserve_enabled: true, bond_t0_enabled: false, bond_lot_enabled: false, adaptive_slippage_enabled: true as boolean | undefined, slippage_impact_coef: undefined as string | undefined, volume_limit_enabled: true as boolean | undefined, volume_limit_ratio: undefined as string | undefined, equity_cap: undefined as string | undefined, capacity_model: '' as '' | 'linear' | 'sqrt', capacity_impact_k: '0.1' as string, liquidity_caliber: '' as '' | 'same_day_bar' | 'prev5d_avg', slippage_caliber: '' as '' | 'same_day_bar' | 'prev5d_avg', max_order_amount: undefined as string | undefined, daily_close_peak_enabled: false, limit_fill_enabled: false, daily_participation_enabled: '' as '' | 'on' | 'off', daily_participation_ratio: 10 as number | undefined, participation_bar_share: 0.4 as number | undefined, participation_bar_volume_factor: 1 as number | undefined, intraday_granularity: '5m' as '5m' | '1m', participation_max_days: 2, participation_min_slice_amount: 20000, pool_pit_enabled: '' as '' | 'on' | 'off', daily_loss_basis: '' as '' | 'equity' | 'initial', exit_mode: 'live' as 'live' | 'signal' | 'trailing' | 'hybrid', time_stop_bars: undefined as string | undefined, market_gate_enabled: '' as '' | 'true' | 'false', industry_override: '' as '' | 'ab' | 'off' | 'all_relief' | 'all_strict', open_rank_mode: '' as '' | 'code_order' | 'random' | 'industry' | 'signal_strength', loan_model_plan: undefined as Record<string, unknown> | undefined, pairing_plan_id: undefined as number | undefined })
+const form = ref({ portfolio_strategy_id: 0, name: '', start_date: '', end_date: '', dividend_mode: 'exact', evaluation_profile: 'absolute', is_oos_gate_enabled: true, oos_gate_min_ratio: 0.3, fee_reserve_enabled: true, bond_t0_enabled: false, bond_lot_enabled: false, adaptive_slippage_enabled: true as boolean | undefined, slippage_impact_coef: undefined as string | undefined, volume_limit_enabled: true as boolean | undefined, volume_limit_ratio: undefined as string | undefined, equity_cap: undefined as string | undefined, capacity_model: '' as '' | 'linear' | 'sqrt', capacity_impact_k: '0.1' as string, capacity_daily_ratio_small: '' as string, capacity_daily_ratio_large: '' as string, capacity_5d_ratio_small: '' as string, capacity_5d_ratio_large: '' as string, capacity_large_turnover: '' as string, capacity_impact_base: '' as string, capacity_impact_cap: '' as string, capacity_slice_ttl_bars: '' as string, capacity_volume_caliber: '' as '' | 'prev5d_avg' | 'same_day_bar', liquidity_caliber: '' as '' | 'same_day_bar' | 'prev5d_avg', slippage_caliber: '' as '' | 'same_day_bar' | 'prev5d_avg', max_order_amount: undefined as string | undefined, daily_close_peak_enabled: false, limit_fill_enabled: false, daily_participation_enabled: '' as '' | 'on' | 'off', daily_participation_ratio: 10 as number | undefined, participation_bar_share: 0.4 as number | undefined, participation_bar_volume_factor: 1 as number | undefined, intraday_granularity: '5m' as '5m' | '1m', participation_max_days: 2, participation_min_slice_amount: 20000, participation_zero_volume_policy: '' as '' | 'fallback_open' | 'reject', pool_pit_enabled: '' as '' | 'on' | 'off', daily_loss_basis: '' as '' | 'equity' | 'initial', exit_mode: 'live' as 'live' | 'signal' | 'trailing' | 'hybrid', time_stop_bars: undefined as string | undefined, market_gate_enabled: '' as '' | 'true' | 'false', industry_override: '' as '' | 'ab' | 'off' | 'all_relief' | 'all_strict', open_rank_mode: '' as '' | 'code_order' | 'random' | 'industry' | 'signal_strength', loan_model_plan: undefined as Record<string, unknown> | undefined, pairing_plan_id: undefined as number | undefined })
 
 // 发起弹窗内的同口径提示：只按「本次所选组合」判定，避免弹窗里看到与所选无关的告警
 const formHasMinutePeriod = computed(() => {
@@ -1738,6 +1738,54 @@ function healthStateText(state: string): string {
 // ---- 0021 E5：多组合回测批（运行组）折叠与钻取 ----
 const runGroups = ref<BacktestRunGroupSummary[]>([])
 const runGroupsError = ref('')
+
+const capacityExclusiveNotice = ref('')
+
+/** sqrt 与每日参与率二选一：选 sqrt 时自动把本次参与率置 off。 */
+function onCapacityModelChange() {
+  if (form.value.capacity_model === 'sqrt' && form.value.daily_participation_enabled === 'on') {
+    form.value.daily_participation_enabled = 'off'
+    capacityExclusiveNotice.value = '已自动将「每日参与率」设为本次关闭：sqrt 与参与率二选一、不可叠加双预算。'
+  } else {
+    capacityExclusiveNotice.value = ''
+  }
+}
+
+/** 选「每日参与率=开」时自动把容量模型切回默认 linear。 */
+function onParticipationEnabledChange() {
+  if (form.value.daily_participation_enabled === 'on' && form.value.capacity_model === 'sqrt') {
+    form.value.capacity_model = ''
+    capacityExclusiveNotice.value = '已自动将「容量模型」切回默认：sqrt 与参与率二选一、不可叠加双预算。'
+  } else {
+    capacityExclusiveNotice.value = ''
+  }
+}
+
+/** 层 1 sqrt 容量模型 run 级可选参数：留空=跟随组合/引擎 v3 默认，不下发。 */
+function sqrtCapacityPayload(f: Record<string, any>): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  const numFields: Array<[string, string, number]> = [
+    ['capacity_impact_k', 'capacity_impact_k', 1],
+    ['capacity_daily_ratio_small', 'capacity_daily_ratio_small', 100],
+    ['capacity_daily_ratio_large', 'capacity_daily_ratio_large', 100],
+    ['capacity_5d_ratio_small', 'capacity_5d_ratio_small', 100],
+    ['capacity_5d_ratio_large', 'capacity_5d_ratio_large', 100],
+    ['capacity_large_turnover', 'capacity_large_turnover', 1],
+    ['capacity_impact_base', 'capacity_impact_base', 10000], // bps → 小数
+    ['capacity_impact_cap', 'capacity_impact_cap', 100],
+    ['capacity_slice_ttl_bars', 'capacity_slice_ttl_bars', 1],
+  ]
+  for (const [src, dst, div] of numFields) {
+    const v = f[src]
+    if (v !== '' && v !== undefined && v !== null) {
+      const n = Number(v)
+      if (Number.isFinite(n)) out[dst] = n / div
+    }
+  }
+  if (f.capacity_volume_caliber) out.capacity_volume_caliber = f.capacity_volume_caliber
+  return out
+}
+
 // ---- N1 多组合回测表单（2026-11-28 前端接通） ----
 const showMultiBt = ref(false)
 const multiBtBusy = ref(false)
@@ -1764,6 +1812,10 @@ const multiBtParams = reactive({
   execution_profile: '' as '' | 'legacy' | 'realistic',
   capacity_model: '' as '' | 'linear' | 'sqrt',
   capacity_impact_k: '0.1',
+  capacity_daily_ratio_small: '', capacity_daily_ratio_large: '',
+  capacity_5d_ratio_small: '', capacity_5d_ratio_large: '',
+  capacity_large_turnover: '', capacity_impact_base: '', capacity_impact_cap: '',
+  capacity_slice_ttl_bars: '', capacity_volume_caliber: '',
   liquidity_caliber: '' as '' | 'same_day_bar' | 'prev5d_avg',
   slippage_caliber: '' as '' | 'same_day_bar' | 'prev5d_avg',
   market_gate_enabled: '' as '' | 'true' | 'false',
@@ -1803,9 +1855,7 @@ async function submitMultiBt() {
       ...(p.capacity_model
         ? {
             capacity_model: p.capacity_model,
-            ...(p.capacity_model === 'sqrt'
-              ? { capacity_impact_k: Number(p.capacity_impact_k) || 0.1 }
-              : {}),
+            ...(p.capacity_model === 'sqrt' ? sqrtCapacityPayload(p) : {}),
           }
         : {}),
       ...(p.liquidity_caliber ? { liquidity_caliber: p.liquidity_caliber } : {}),
@@ -2082,6 +2132,7 @@ async function checkEligibility() {
 }
 
 function openForm() {
+  capacityExclusiveNotice.value = ''
   const today = new Date()
   const fmt = (d: Date) => {
     const m = String(d.getMonth() + 1).padStart(2, '0')
@@ -2107,6 +2158,16 @@ function openForm() {
     volume_limit_ratio: undefined,
     capacity_model: '',
     capacity_impact_k: '0.1',
+    // sqrt 高级参数：留空=跟随组合/引擎 v3 默认（不写 run 级覆盖）
+    capacity_daily_ratio_small: '',   // %（默认 0.5%）
+    capacity_daily_ratio_large: '',   // %（默认 1%）
+    capacity_5d_ratio_small: '',      // %（默认 1.5%）
+    capacity_5d_ratio_large: '',      // %（默认 2%）
+    capacity_large_turnover: '',      // 元（默认 50 亿）
+    capacity_impact_base: '',         // bps（默认 0；与组合 slippage 合并）
+    capacity_impact_cap: '',          // %（默认 5%）
+    capacity_slice_ttl_bars: '',      // 交易日（默认 3）
+    capacity_volume_caliber: '' as '' | 'prev5d_avg' | 'same_day_bar',
     liquidity_caliber: '',
     slippage_caliber: '',
     limit_fill_enabled: false,
@@ -2119,6 +2180,7 @@ function openForm() {
     intraday_granularity: '5m' as '5m' | '1m',
     participation_max_days: 2,
     participation_min_slice_amount: 20000,
+    participation_zero_volume_policy: '',
     // 时点股票池（成分调整表）：''=跟随组合设置；'on'/'off' 仅本次回测覆盖
     pool_pit_enabled: '' as '' | 'on' | 'off',
     equity_cap: undefined,
@@ -2239,7 +2301,7 @@ async function submit() {
             ? {
                 capacity_model: form.value.capacity_model as 'linear' | 'sqrt',
                 ...(form.value.capacity_model === 'sqrt'
-                  ? { capacity_impact_k: Number(form.value.capacity_impact_k) }
+                  ? sqrtCapacityPayload(form.value)
                   : {}),
               }
             : {}),
@@ -2269,6 +2331,9 @@ async function submit() {
                 intraday_granularity: form.value.intraday_granularity,
                 participation_max_days: Number(form.value.participation_max_days),
                 participation_min_slice_amount: Number(form.value.participation_min_slice_amount),
+                ...(form.value.participation_zero_volume_policy
+                  ? { participation_zero_volume_policy: form.value.participation_zero_volume_policy }
+                  : {}),
               }
             : form.value.daily_participation_enabled === 'off'
               ? { daily_participation_enabled: false }
@@ -4440,11 +4505,30 @@ watch(theme, () => {
         </label>
         <label v-if="multiBtParams.capacity_model === 'sqrt'" style="font-size:12px">sqrt 系数 k
           <select v-model="multiBtParams.capacity_impact_k" class="field-select" data-field="multi_capacity_impact_k">
+            <option value="0.02">0.02</option>
             <option value="0.05">0.05</option>
             <option value="0.1">0.10</option>
             <option value="0.2">0.20</option>
           </select>
         </label>
+        <details v-if="multiBtParams.capacity_model === 'sqrt'" style="flex:1 1 100%;font-size:12px">
+          <summary style="cursor:pointer;color:var(--accent)">sqrt 高级参数（可选，留空=跟随组合/引擎默认）</summary>
+          <div style="display:flex;flex-wrap:wrap;gap:8px;margin-top:6px">
+            <label>单日·中小盘 %<input type="number" step="0.1" v-model="multiBtParams.capacity_daily_ratio_small" placeholder="0.5" data-field="multi_capacity_daily_ratio_small" style="width:72px" /></label>
+            <label>单日·大盘 %<input type="number" step="0.1" v-model="multiBtParams.capacity_daily_ratio_large" placeholder="1" data-field="multi_capacity_daily_ratio_large" style="width:72px" /></label>
+            <label>5日·中小盘 %<input type="number" step="0.1" v-model="multiBtParams.capacity_5d_ratio_small" placeholder="1.5" data-field="multi_capacity_5d_ratio_small" style="width:72px" /></label>
+            <label>5日·大盘 %<input type="number" step="0.1" v-model="multiBtParams.capacity_5d_ratio_large" placeholder="2" data-field="multi_capacity_5d_ratio_large" style="width:72px" /></label>
+            <label>大盘日均额(元)<input type="number" step="100000000" v-model="multiBtParams.capacity_large_turnover" placeholder="5000000000" data-field="multi_capacity_large_turnover" style="width:130px" /></label>
+            <label>impact_base(bps)<input type="number" step="1" v-model="multiBtParams.capacity_impact_base" placeholder="0" data-field="multi_capacity_impact_base" style="width:72px" /></label>
+            <label>impact_cap %<input type="number" step="0.5" v-model="multiBtParams.capacity_impact_cap" placeholder="5" data-field="multi_capacity_impact_cap" style="width:72px" /></label>
+            <label>TTL(交易日)<input type="number" step="1" v-model="multiBtParams.capacity_slice_ttl_bars" placeholder="3" data-field="multi_capacity_slice_ttl_bars" style="width:72px" /></label>
+            <label>冲击分母<select v-model="multiBtParams.capacity_volume_caliber" class="field-select" data-field="multi_capacity_volume_caliber">
+              <option value="">跟随组合（prev5d_avg）</option>
+              <option value="prev5d_avg">prev5d_avg（无前视）</option>
+              <option value="same_day_bar">same_day_bar（旧）</option>
+            </select></label>
+          </div>
+        </details>
         <label style="font-size:12px">流动性口径
           <select v-model="multiBtParams.liquidity_caliber" class="field-select" data-field="multi_liquidity_caliber">
             <option value="">默认（当日 bar 量，含当日，旧）</option>
@@ -5223,7 +5307,8 @@ watch(theme, () => {
               <div class="field-row field-span-2">
                 <span class="field-label">每日参与率</span>
                 <div class="field-control">
-                  <select v-model="form.daily_participation_enabled" data-field="daily_participation_enabled">
+                  <select v-model="form.daily_participation_enabled" data-field="daily_participation_enabled"
+                          @change="onParticipationEnabledChange">
                     <option value="">默认（跟随组合设置）</option>
                     <option value="on">本次开启：日级参与率额度 + 日内 bar 分摊</option>
                     <option value="off">本次关闭：撮合与旧口径一致</option>
@@ -5231,6 +5316,16 @@ watch(theme, () => {
                   <span class="field-hint">「跟随组合」不再静默覆盖组合级开关：组合里开着，
                     从新建回测跑出来就是开着的；快照 participation.source 会写明本次口径
                     来自 run 覆盖还是组合设置</span>
+                </div>
+              </div>
+              <div class="field-row field-span-2" data-field="participation-howto">
+                <span class="field-label">使用方式</span>
+                <div class="participation-howto">
+                  <b>发起回测 → 每日参与率选「开」→「缺分钟切片处置」选 <code>reject</code>（可选严格档）
+                    → 若希望完全由分钟容量派生单笔，本次「单笔上限」填 <code>0</code>。</b>
+                  <br />「单笔上限」与参与率二选一、不并行：填 0 后由「集合竞价首片 + 分钟 VWAP 参与率」唯一派生，
+                  不叠加固定单笔上限；留空或正数仍按单笔上限裁剪。以上均为本次回测 run 级覆盖，不改组合与实盘；
+                  详细口径见「📖 配置指南」第四节。
                 </div>
               </div>
               <div class="field-row" v-if="form.daily_participation_enabled === 'on'">
@@ -5256,7 +5351,18 @@ watch(theme, () => {
                     <option value="1m">1 分钟（.lc1）</option>
                   </select>
                 </div>
-                <span class="field-suffix">缺该日分钟文件时退化为当日开盘价单笔成交并告警</span>
+                <span class="field-suffix">缺该日分钟文件时的处置见下一项；可切 1m 减少缺日</span>
+              </div>
+              <div class="field-row" v-if="form.daily_participation_enabled === 'on'">
+                <span class="field-label">缺分钟切片处置</span>
+                <div class="field-control">
+                  <select v-model="form.participation_zero_volume_policy" data-field="participation_zero_volume_policy">
+                    <option value="">跟随组合（默认开盘价兜底）</option>
+                    <option value="fallback_open">开盘价单笔兜底（旧行为）</option>
+                    <option value="reject">拒绝开盘价兜底，残量顺延（可选严格档）</option>
+                  </select>
+                </div>
+                <span class="field-suffix">可选增强，默认不改旧行为；选「拒绝」时无有效分钟切片不按开盘价单笔成交，留痕并顺延</span>
               </div>
               <div class="field-row" v-if="form.daily_participation_enabled === 'on'">
                 <span class="field-label">残量最大顺延</span>
@@ -5276,30 +5382,100 @@ watch(theme, () => {
               <div class="field-row">
                 <span class="field-label">单笔上限</span>
                 <input type="number" step="10000" min="0" v-model="form.max_order_amount" placeholder="跟随组合" data-field="max_order_amount" />
-                <span class="field-suffix">元（仅本次回测生效，不改组合与实盘；留空=跟随组合，0=本次不限额）</span>
+                <span class="field-suffix">元（仅本次回测生效，不改组合与实盘；留空=跟随组合，0=本次不限额、参与率接管时由分钟容量唯一派生单笔）</span>
+              </div>
+              <div class="field-row field-span-2" v-if="capacityExclusiveNotice" data-field="capacity-exclusive-notice">
+                <span class="field-label"></span>
+                <div class="participation-howto">{{ capacityExclusiveNotice }}</div>
               </div>
               <div class="field-row field-span-2">
                 <span class="field-label">容量模型</span>
                 <div class="field-control">
-                  <select v-model="form.capacity_model" data-field="capacity_model">
+                  <select v-model="form.capacity_model" data-field="capacity_model"
+                          @change="onCapacityModelChange">
                     <option value="">默认（linear 旧口径）</option>
                     <option value="linear">linear（4% 成交量闸门）</option>
-                    <option value="sqrt">sqrt（参与率 + 冲击 + 残量顺延）</option>
+                    <option value="sqrt">sqrt（v3 因果参与率 + 冲击 + 残量顺延）</option>
                   </select>
-                  <span class="field-hint">改模型会改变结果数值，写入 capacity_model_version</span>
+                  <span class="field-hint">改模型会改变结果数值，写入 capacity_model_version；与「每日参与率」二选一，不可同时开启</span>
                 </div>
               </div>
-              <div class="field-row field-span-2" v-if="form.capacity_model === 'sqrt'">
-                <span class="field-label">sqrt 冲击系数 k</span>
-                <div class="field-control">
-                  <select v-model="form.capacity_impact_k" data-field="capacity_impact_k">
-                    <option value="0.05">0.05（低敏感）</option>
-                    <option value="0.1">0.10（默认）</option>
-                    <option value="0.2">0.20（高敏感）</option>
-                  </select>
-                  <span class="field-hint">冲击 = 20bps + k×√参与率（>5% 判不可成交）</span>
+              <template v-if="form.capacity_model === 'sqrt'">
+                <div class="field-row field-span-2">
+                  <span class="field-label">sqrt 冲击系数 k</span>
+                  <div class="field-control">
+                    <select v-model="form.capacity_impact_k" data-field="capacity_impact_k">
+                      <option value="0.02">0.02（推荐校准起点）</option>
+                      <option value="0.05">0.05（低敏感）</option>
+                      <option value="0.1">0.10（旧默认，偏保守）</option>
+                      <option value="0.2">0.20（高敏感）</option>
+                    </select>
+                    <span class="field-hint">总冲击 = 组合滑点 + impact_base + k×√参与率（&gt; impact_cap 判不可成交）；默认 impact_base=0，避免双计</span>
+                  </div>
                 </div>
-              </div>
+                <div class="field-row field-span-2" data-field="sqrt-howto">
+                  <span class="field-label">使用方式</span>
+                  <div class="participation-howto">
+                    <b>sqrt 为「大资金容量风险压测档」，与「每日参与率」二选一、不并行。</b>
+                    v3 因果口径：日线按前 5 日均量定预算、冲击分母取前 5 日均量、大盘按前 5 日均成交额判定、残量按交易日顺延。
+                    调参建议从 <code>k=0.02~0.03</code>、<code>impact_base=0</code>、<code>单日 1%~2%</code>、<code>5日 3%~5%</code> 起步；
+                    详细口径见「📖 配置指南」第七节。
+                  </div>
+                </div>
+                <details class="field-row field-span-2" data-field="sqrt-advanced">
+                  <summary class="sqrt-summary">sqrt 高级参数（可选，留空=跟随组合/引擎默认）</summary>
+                  <div class="field-grid sqrt-advanced-grid">
+                    <div class="field-row">
+                      <span class="field-label">单日参与率·中小盘</span>
+                      <input type="number" step="0.1" min="0.01" max="100" v-model="form.capacity_daily_ratio_small" placeholder="0.5" data-field="capacity_daily_ratio_small" />
+                      <span class="field-suffix">%（默认 0.5）</span>
+                    </div>
+                    <div class="field-row">
+                      <span class="field-label">单日参与率·大盘</span>
+                      <input type="number" step="0.1" min="0.01" max="100" v-model="form.capacity_daily_ratio_large" placeholder="1" data-field="capacity_daily_ratio_large" />
+                      <span class="field-suffix">%（默认 1）</span>
+                    </div>
+                    <div class="field-row">
+                      <span class="field-label">5日参与率·中小盘</span>
+                      <input type="number" step="0.1" min="0.01" max="100" v-model="form.capacity_5d_ratio_small" placeholder="1.5" data-field="capacity_5d_ratio_small" />
+                      <span class="field-suffix">%（默认 1.5）</span>
+                    </div>
+                    <div class="field-row">
+                      <span class="field-label">5日参与率·大盘</span>
+                      <input type="number" step="0.1" min="0.01" max="100" v-model="form.capacity_5d_ratio_large" placeholder="2" data-field="capacity_5d_ratio_large" />
+                      <span class="field-suffix">%（默认 2）</span>
+                    </div>
+                    <div class="field-row">
+                      <span class="field-label">大盘日均成交额</span>
+                      <input type="number" step="100000000" min="1" v-model="form.capacity_large_turnover" placeholder="5000000000" data-field="capacity_large_turnover" />
+                      <span class="field-suffix">元（默认 50 亿）</span>
+                    </div>
+                    <div class="field-row">
+                      <span class="field-label">冲击基数 impact_base</span>
+                      <input type="number" step="1" min="0" max="50" v-model="form.capacity_impact_base" placeholder="0" data-field="capacity_impact_base" />
+                      <span class="field-suffix">bps（默认 0）</span>
+                    </div>
+                    <div class="field-row">
+                      <span class="field-label">冲击上限 impact_cap</span>
+                      <input type="number" step="0.5" min="0.01" max="50" v-model="form.capacity_impact_cap" placeholder="5" data-field="capacity_impact_cap" />
+                      <span class="field-suffix">%（默认 5）</span>
+                    </div>
+                    <div class="field-row">
+                      <span class="field-label">残量顺延 TTL</span>
+                      <input type="number" step="1" min="1" max="30" v-model="form.capacity_slice_ttl_bars" placeholder="3" data-field="capacity_slice_ttl_bars" />
+                      <span class="field-suffix">交易日（默认 3）</span>
+                    </div>
+                    <div class="field-row field-span-2">
+                      <span class="field-label">冲击分母口径</span>
+                      <select v-model="form.capacity_volume_caliber" data-field="capacity_volume_caliber">
+                        <option value="">跟随组合（默认 prev5d_avg）</option>
+                        <option value="prev5d_avg">前 5 日均量（无前视，推荐）</option>
+                        <option value="same_day_bar">当日 bar 量（旧口径，含当日）</option>
+                      </select>
+                    </div>
+                  </div>
+                </details>
+              </template>
               <div class="field-row field-span-2">
                 <span class="field-label">流动性口径</span>
                 <div class="field-control">
@@ -5713,7 +5889,8 @@ watch(theme, () => {
                 <b>已持仓被调出只留痕（决策事件 pool_exit_holding），卖出与风控照旧，不强制清仓</b>。
                 需要先导入该指数的成分调整表，缺表时按当前成分 fail-open 并在快照标注来源。
                 开关、段数、digest、来源会写进 params_snapshot.pool_timeline，详情页口径行与导出报告都会显示；
-                PIT 与旧口径结果不可混比。</p>
+                PIT 与旧口径结果不可混比。设置起始日期前可看日期框下方的一行 PIT 覆盖组件，直接查覆盖区间与建议起点
+                （「设为起点」/「展开明细」/「完整 PIT 说明」，不新增侧栏栏目）。</p>
               <p class="guide-step"><b>限价成交模型</b>：勾选后仅当下一根 bar 的 low（买）/ high（卖）穿越委托价才成交，
                 否则顺延并记 limit_not_filled；默认关＝开盘直接成交，与既有结果逐字一致。</p>
               <p class="guide-step"><b>日内亏损口径 / 市场多空门控 / 行业门控 / 名额分配口径</b>：均为 run 级覆盖，
@@ -5732,7 +5909,7 @@ watch(theme, () => {
               <p class="guide-note">· 收益衰减是正常的：加约束后收益下降但更真实；若收益暴跌，检查约束是否过严。</p>
               <p class="guide-note">· 做 PIT 对照时只改「时点股票池」一项，其余参数、区间、复权保持一致；
                 两条记录的期末净值差异才是成分调整本身的影响。</p>
-              <p class="guide-note">· 需要与他人/历史记录横向比较时，先看详情页口径标签是否一致（容量模型、流动性、滑点、
+              <p class="guide-note">· 需要与他人/历史记录横向比较时，先看详情页口径摘要是否一致（容量模型、流动性、滑点、
                 名额分配、PIT）；标「口径待更新」的旧记录不可直接混比。</p>
             </div>
           </div>
@@ -5747,13 +5924,13 @@ watch(theme, () => {
                       <td>≥0；留空</td><td>跟随组合（默认 300,000，定稿建议 1,000,000）</td>
                       <td>策略字段双端继承；run 级覆盖不落库，不改组合与实盘。增量回测指纹不含该字段，改后需全量重跑</td></tr>
                   <tr><td><code>capacity_model</code>（容量模型）</td>
-                      <td>linear=4% 成交量闸门 + 线性冲击；sqrt=参与率切单 + sqrt 冲击 + 残量顺延</td>
+                      <td>linear=4% 成交量闸门 + 线性冲击；sqrt（v3）=前 5 日均量因果参与率预算 + sqrt 冲击 + 残量按交易日顺延，与每日参与率二选一</td>
                       <td>默认 / linear / sqrt</td><td>跟随组合（linear）</td>
-                      <td>linear 为组合默认、双端口径一致；sqrt 仅 run 级、不落库</td></tr>
+                      <td>linear 为组合默认、双端口径一致；sqrt 支持组合级 + run 级覆盖，版本串由实际生效参数生成（见第七节）</td></tr>
                   <tr><td><code>slippage_impact_coef</code>（冲击系数）</td>
-                      <td>自适应滑点的冲击系数：有效滑点 = 基础滑点 + 系数×订单量/当日量，封顶 10%</td>
+                      <td>自适应滑点的冲击系数：linear 有效滑点 = 基础滑点 + 系数×订单量/当日量（封顶 10%）；sqrt（v3）总冲击 = 组合滑点 + impact_base（默认 0）+ k×√参与率</td>
                       <td>0~1（界面按 % 输入 1~100）</td><td>跟随组合（0.10）</td>
-                      <td>双端继承；run 级覆盖不落库；sqrt 下强制启用冲击，勾不勾都生效</td></tr>
+                      <td>双端继承；run 级覆盖不落库；sqrt 下与每日参与率二选一，k 建议从 0.02~0.03 起</td></tr>
                   <tr><td><code>volume_limit_ratio</code>（参与率/成交量占比）</td>
                       <td>单笔成交量 ≤ 成交量分母 × 该比例</td>
                       <td>(0, 1]</td><td>跟随组合（模型默认 0.10，本组合 0.04）</td>
@@ -5766,6 +5943,10 @@ watch(theme, () => {
                       <td>自适应滑点冲击参与率的分母：<b>当日 bar 量</b>（same_day_bar）= 成交当根 bar 全天量（含当日，分母偏大、冲击偏低，旧）；<b>前5日均量</b>（prev5d_avg）= 成交日前 5 个有效交易日均量（不含当日）</td>
                       <td>默认：当日 bar 量（旧） / 前5日均量（新）</td><td>组合级可保存默认；回测弹窗 run 级覆盖</td>
                       <td>只影响自适应滑点（不改成交量闸门）；口径写入快照，新旧结果不可混比</td></tr>
+                  <tr><td><code>participation_zero_volume_policy</code>（缺分钟切片处置）</td>
+                      <td>参与率开启后，某日无有效分钟切片但日线有量时：<code>fallback_open</code>=退化为当日开盘价单笔成交（旧行为）；<code>reject</code>=拒绝开盘价兜底、留痕并顺延残量（可选严格档）</td>
+                      <td>fallback_open（默认） / reject</td><td>跟随组合（fallback_open）</td>
+                      <td>仅参与率开启时生效；run 级覆盖不落库，写入参数快照</td></tr>
                   <tr><td><code>pool_pit_enabled</code>（时点股票池）</td>
                       <td>按成分调整表区间判当日成分；持仓被调出只留痕、不强制卖出</td>
                       <td>默认（跟随组合）/ 开 / 关</td><td>跟随组合</td>
@@ -5780,6 +5961,14 @@ watch(theme, () => {
                       <td>run 级覆盖不落库；详情页与报告标注实际口径</td></tr>
                 </tbody>
               </table>
+              <p class="guide-step"><b>使用方式（每日参与率 + 分钟容量派生单笔）</b>：
+                发起回测 → 展开「高级选项」→「每日参与率」选「开」（本次开启：日级参与率额度 + 日内 bar 分摊）
+                →「缺分钟切片处置」按需选 <code>reject</code>（可选严格档，拒绝开盘价兜底；默认 <code>fallback_open</code> 保持旧行为）
+                → 若希望完全由分钟容量派生单笔，把本次「单笔上限」填 <code>0</code>。
+                「单笔上限」与参与率<b>二选一、不并行</b>：填 0 后 <code>cap_quantity</code> 单片金额闸与
+                <code>_fill_participation_day</code> 父订单累计裁剪同时失效，不叠加固定单笔上限（如 50 万）；
+                留空或正数仍按单笔上限裁剪。卖出侧走同一套分钟切片（额度独立、无前视），可摊薄止盈等大额卖单冲击。
+                以上均为 run 级覆盖，不改组合与实盘；写入参数快照，新旧口径不可混比。</p>
               <p class="guide-note"><b>送转零成本批次</b>：公司行为产生的送转股按 <code>SPLIT</code> 类型单独记录，
                 不产生佣金/印花税，也不计入成本卡的成交笔数；成交表、报告与成交 CSV 均显示为「送转」。</p>
               <p class="guide-note"><b>成交匹配窗口</b>：决策事件与成交的匹配窗口为 5 个交易日（触发值 ≠ 交易收益，
@@ -5811,19 +6000,47 @@ watch(theme, () => {
             <label class="group-label">六、导出与报告</label>
             <div class="guide-block">
               <p class="guide-step"><b>HTML 报告</b>：离线单文件、数字与详情接口同源，包含概览、采纳验收、净值/回撤、
-                资金效率双口径、主要回撤段、勾稽、成本与单笔仓位、市场状态、稳健性、持续性、策略绩效、收益分布、
-                信号漏斗、执行审计、风控拦截、门控释放/召回时间轴、交易明细与参数附录；头部口径行含时点股票池
+                资金效率双口径、主要回撤段、勾稽、成本与单笔仓位、市场状态、稳健性、持续性、策略绩效
+                （先「收益贡献（主口径）」五字段与负现金透支警示，原分账净值表标为「辅助参考，含跨策略融资」）、
+                收益分布、信号漏斗、执行审计、风控拦截、门控释放/召回时间轴、交易明细与参数附录；头部口径行含时点股票池
                 （段数/digest/来源）与旧口径提示。</p>
               <p class="guide-step"><b>PDF</b>：与 HTML 同源，但属<b>印刷版</b>——成交明细只列最近 300 笔、
-                逐闸门下钻每类前 40 条（最多 8 类），完整数据请看 HTML 或 CSV。依赖本机 Edge/Chrome
+                逐闸门下钻每类前 40 条（最多 8 类），含收益贡献主口径段，完整数据请看 HTML 或 CSV。依赖本机 Edge/Chrome
                 （自动发现，含 EdgeCore 安装形态），找不到时页面会直接给出原因而不是下载一个坏文件。</p>
               <p class="guide-step"><b>CSV</b>：成交 CSV 的送转记为「送转」（不是 SPLIT）；快照 CSV 的比例列已换算成百分数；
                 指标 CSV 含成本/成交额 bps、初始本金、累计出金、成本拖累占比、配置滑点、实现滑点、最大单笔成交额、最大单笔与平均单笔占当日总资产、
-                大额成交笔数与占比、集中度。</p>
+                大额成交笔数与占比、集中度，末尾追加策略收益贡献行与汇总（原有行不变）。</p>
               <p class="guide-step"><b>同步持仓股到通达信自选</b>：优先取期末快照的真实持仓（数量&gt;0），
                 没有快照时才回退为本次成交涉及的股票去重；按钮提示会写明当前口径。</p>
               <p class="guide-note">· 回测未完成（运行中/失败）时导出入口禁用，避免生成空壳报告。
                 旧记录若显示「口径待更新」，导出报告会同样标注，不要把新旧口径混在一张表里比。</p>
+            </div>
+          </div>
+          <div class="form-group">
+            <label class="group-label">七、sqrt 容量模型（v3 因果口径，可选压测档）</label>
+            <div class="guide-block">
+              <p class="guide-step"><b>定位与二选一</b>：默认 <code>linear</code>（v1，旧口径逐位不变）。
+                <code>sqrt</code> 是「大资金容量风险压测档」，与「每日参与率」<b>二选一、不并行</b>
+                （弹窗自动互斥，服务端同时开启会直接 400），避免两套容量预算叠乘压制。</p>
+              <p class="guide-step"><b>使用方式</b>：发起回测 → 高级选项 →「容量模型」选 <code>sqrt</code>
+                → 选冲击系数 <code>k</code> → 需要自定义时展开「sqrt 高级参数」（留空=跟随组合/引擎默认，非 run 级覆盖）
+                → 提交后参数快照 <code>capacity_model_version</code> 写入 <code>v3-sqrt-…</code>，含全部生效参数，
+                任一改动即版本变化、不可与旧记录混比。</p>
+              <p class="guide-step"><b>v3 口径修正（相对旧 v2）</b>：① 日线/更粗周期按<b>严格早于当日的前 5 日均量</b>
+                定预算（分钟周期按时间戳因果累计），消除当日全天量前视；② 总冲击 =
+                <code>组合 slippage + impact_base + k×√参与率</code>，<code>impact_base</code> 默认 0，
+                消除与组合滑点双重基础计费；超过 <code>impact_cap</code>（默认 5%）判不可成交；
+                ③ 残量 TTL 单位由「根 bar」改为<b>交易日</b>（同日多 bar 不重复计数）；
+                ④ 大盘/中小盘由<b>前 5 日均成交额</b> ≥ <code>capacity_large_turnover</code>（默认 50 亿）判定，
+                分钟周期不再恒判中小盘；⑤ 冲击参与率分母默认 <code>prev5d_avg</code>（前 5 日均量，无前视）。</p>
+              <p class="guide-step"><b>默认参数与整定建议</b>：单日 0.5%/1%、5 日 1.5%/2%、k=0.10、impact_base=0、
+                冲击上限 5%、TTL=3 交易日、大盘 50 亿。旧默认 k=0.10 配 0.5% 预算往返冲击约 2.2%（约 A/C 固定成本 5.5 倍），
+                适合压测不宜直接当生产口径。大资金建议起点：<code>k=0.02~0.03</code>、<code>impact_base=0</code>、
+                <code>单日 1%~2%</code>、<code>5 日 3%~5%</code>、<code>prev5d_avg</code>、TTL=3 交易日。
+                解除 50 万单笔封顶应优先用「比例化单笔」（<code>max_order_amount=0</code> +
+                策略 <code>max_order_pct_equity=1%</code>）；需要分钟级真实执行则走「每日参与率」底座。</p>
+              <p class="guide-note">· 组合侧「sqrt 容量模型参数」分组可保存组合级默认；前端留空即不覆盖，
+                优先级为 run 级 &gt; 组合级 &gt; 引擎默认。全部参数仅在 <code>capacity_model=sqrt</code> 时生效。</p>
             </div>
           </div>
         </div>
@@ -5869,50 +6086,67 @@ watch(theme, () => {
         该记录 {{ currentRecord.caliber_stale_reason }}，不可与新口径结果直接比较。
       </p>
       <p class="subtitle">{{ currentRecord.start_date }} ~ {{ currentRecord.end_date }} · {{ subtitle }}</p>
-      <p class="subtitle" v-if="detail" data-test="caliber-summary">
-        容量模型版本 <code>{{ detail.capacity_model_version || 'v1' }}</code>
-        <span v-if="caliberV1">（线性闸门 + 固定单笔上限，旧）</span>
-        <span v-else>（参与率 + sqrt 冲击 + 残量顺延）</span>
-        <span class="caliber-tag" :class="detail.liquidity_caliber === 'prev5d_avg' ? 'caliber-new' : 'caliber-old'"
-              :title="detail.liquidity_caliber === 'prev5d_avg'
-                ? '成交量分母 = 成交日之前 5 个有效交易日日均量（无前视），与实盘同口径'
-                : '成交量分母 = 成交当根 bar 的成交量（日线含当日未来信息），旧口径'">
-          流动性口径 {{ detail.liquidity_caliber === 'prev5d_avg' ? '前5日均量（不含当日）' : '当日 bar 量（含当日，旧）' }}
-        </span>
-        <span class="caliber-tag" :class="detail.slippage_caliber === 'prev5d_avg' ? 'caliber-new' : 'caliber-old'"
-              :title="detail.slippage_caliber === 'prev5d_avg'
-                ? '滑点分母 = 成交日之前 5 个有效交易日日均量（无前视），与实盘同口径'
-                : '滑点分母 = 成交当根 bar 全天量（日线含当日），旧口径'">
-          滑点口径 {{ detail.slippage_caliber === 'prev5d_avg' ? '前5日均量（不含当日）' : '当日 bar 量（含当日，旧）' }}
-        </span>
-        <span class="caliber-tag" :class="detail.open_rank_stale ? 'caliber-old' : 'caliber-new'"
-              data-test="open-rank-tag"
-              :title="detail.open_rank_stale
-                ? '旧记录没有名额分配口径记录（P0 之前：代码升序先到先得，且 max_holdings 不数同 bar 已分配）→ 与修复后结果不可混比'
-                : '同一 bar 多个 OPEN 抢有限名额时的排序口径；名额不超开/被拒回补对三档都生效'">
-          名额分配 {{ openRankLabel }}
-        </span>
-        <span class="caliber-tag" :class="exitMode === 'live' ? 'caliber-new' : 'caliber-old'"
-              data-test="exit-mode-tag" :title="exitModeTip">
-          退出模式 {{ exitModeLabel }}
-        </span>
-        <span v-if="detail.pool_timeline" class="caliber-tag"
-              :class="detail.pool_timeline.enabled && detail.pool_timeline.interval_count ? 'caliber-new' : 'caliber-old'"
-              data-test="pool-pit-tag"
-              :title="detail.pool_timeline.enabled
-                ? `按成分调整表区间判定当日成分（${detail.pool_timeline.interval_count || 0} 段${detail.pool_timeline.coverage_from ? `，覆盖自 ${detail.pool_timeline.coverage_from}` : ''}；source=${detail.pool_timeline.source === 'run_override' ? '本次回测覆盖' : '跟随组合'}；digest ${(detail.pool_timeline.digest || '').slice(0, 8) || '—'}）：持仓被调出只留痕、不强制卖出；无区间覆盖的日期回落到当前成分`
-                : '按当前成分回测（未启用时点股票池，存在前视）'">
-          时点股票池 {{ pitTimelineText }}
-        </span>
-        <span v-else class="caliber-tag caliber-old" data-test="pool-pit-tag"
-              title="该记录生成时尚未记录时点股票池口径（PIT 功能之前）">
-          时点股票池 未记录
-        </span>
-        <span v-if="strategySizingText" class="caliber-tag caliber-new" data-test="strategy-sizing-tag"
-              title="按 params_snapshot 冻结参数 × 初始资金静态估算；实际下单还受动态净值、现金/敞口闸、单笔上限与实盘集中度约束">
-          生效定量 {{ strategySizingText }}
-        </span>
-      </p>
+      <!-- 口径摘要：分「成交与容量」「结构与风控」两行等宽网格，避免标签混排换行错乱 -->
+      <div v-if="detail" class="caliber-panel" data-test="caliber-summary">
+        <div class="caliber-panel-head">
+          <span class="caliber-panel-title">口径摘要</span>
+          <span class="caliber-panel-sub">同色同档可比 · 悬停卡片查看口径说明</span>
+        </div>
+        <div class="caliber-row">
+          <div class="caliber-row-label">成交与容量</div>
+          <div class="caliber-row-grid caliber-row-grid--4">
+            <div class="caliber-tag" :class="caliberV1 ? 'caliber-old' : 'caliber-new'"
+                 title="容量模型版本：v1 为固定单笔上限线性闸门；v2 为参与率 + sqrt 冲击 + 残量顺延">
+              <span class="caliber-key">容量模型版本</span> <span class="caliber-val"><code>{{ detail.capacity_model_version || 'v1' }}</code>
+                <em>{{ caliberV1 ? '线性闸门 + 固定单笔上限，旧' : '参与率 + sqrt 冲击 + 残量顺延' }}</em></span>
+            </div>
+            <div class="caliber-tag" :class="detail.liquidity_caliber === 'prev5d_avg' ? 'caliber-new' : 'caliber-old'"
+                 :title="detail.liquidity_caliber === 'prev5d_avg'
+                   ? '成交量分母 = 成交日之前 5 个有效交易日日均量（无前视），与实盘同口径'
+                   : '成交量分母 = 成交当根 bar 的成交量（日线含当日未来信息），旧口径'">
+              <span class="caliber-key">流动性口径</span> <span class="caliber-val">{{ detail.liquidity_caliber === 'prev5d_avg' ? '前5日均量（不含当日）' : '当日 bar 量（含当日，旧）' }}</span>
+            </div>
+            <div class="caliber-tag" :class="detail.slippage_caliber === 'prev5d_avg' ? 'caliber-new' : 'caliber-old'"
+                 :title="detail.slippage_caliber === 'prev5d_avg'
+                   ? '滑点分母 = 成交日之前 5 个有效交易日日均量（无前视），与实盘同口径'
+                   : '滑点分母 = 成交当根 bar 全天量（日线含当日），旧口径'">
+              <span class="caliber-key">滑点口径</span> <span class="caliber-val">{{ detail.slippage_caliber === 'prev5d_avg' ? '前5日均量（不含当日）' : '当日 bar 量（含当日，旧）' }}</span>
+            </div>
+            <div class="caliber-tag" :class="detail.open_rank_stale ? 'caliber-old' : 'caliber-new'"
+                 data-test="open-rank-tag"
+                 :title="detail.open_rank_stale
+                   ? '旧记录没有名额分配口径记录（P0 之前：代码升序先到先得，且 max_holdings 不数同 bar 已分配）→ 与修复后结果不可混比'
+                   : '同一 bar 多个 OPEN 抢有限名额时的排序口径；名额不超开/被拒回补对三档都生效'">
+              <span class="caliber-key">名额分配</span> <span class="caliber-val">{{ openRankLabel }}</span>
+            </div>
+          </div>
+        </div>
+        <div class="caliber-row">
+          <div class="caliber-row-label">结构与风控</div>
+          <div class="caliber-row-grid caliber-row-grid--3">
+            <div class="caliber-tag" :class="exitMode === 'live' ? 'caliber-new' : 'caliber-old'"
+                 data-test="exit-mode-tag" :title="exitModeTip">
+              <span class="caliber-key">退出模式</span> <span class="caliber-val">{{ exitModeLabel }}</span>
+            </div>
+            <div v-if="detail.pool_timeline" class="caliber-tag"
+                 :class="detail.pool_timeline.enabled && detail.pool_timeline.interval_count ? 'caliber-new' : 'caliber-old'"
+                 data-test="pool-pit-tag"
+                 :title="detail.pool_timeline.enabled
+                   ? `按成分调整表区间判定当日成分（${detail.pool_timeline.interval_count || 0} 段${detail.pool_timeline.coverage_from ? `，覆盖自 ${detail.pool_timeline.coverage_from}` : ''}；source=${detail.pool_timeline.source === 'run_override' ? '本次回测覆盖' : '跟随组合'}；digest ${(detail.pool_timeline.digest || '').slice(0, 8) || '—'}）：持仓被调出只留痕、不强制卖出；无区间覆盖的日期回落到当前成分`
+                   : '按当前成分回测（未启用时点股票池，存在前视）'">
+              <span class="caliber-key">时点股票池</span> <span class="caliber-val">{{ pitTimelineText }}</span>
+            </div>
+            <div v-else class="caliber-tag caliber-old" data-test="pool-pit-tag"
+                 title="该记录生成时尚未记录时点股票池口径（PIT 功能之前）">
+              <span class="caliber-key">时点股票池</span> <span class="caliber-val">未记录</span>
+            </div>
+            <div v-if="strategySizingText" class="caliber-tag caliber-new" data-test="strategy-sizing-tag"
+                 title="按 params_snapshot 冻结参数 × 初始资金静态估算；实际下单还受动态净值、现金/敞口闸、单笔上限与实盘集中度约束">
+              <span class="caliber-key">生效定量</span> <span class="caliber-val">{{ strategySizingText }}</span>
+            </div>
+          </div>
+        </div>
+      </div>
       <p class="subtitle caliber-warn" v-if="detail && caliberOldDims.length" data-test="caliber-mix-warn"
          style="margin-left:0">
         口径待更新：{{ caliberOldDims.join(' / ') }}，不可与新口径结果混比；需可比请用「前5日均量」口径重跑。
@@ -8769,16 +9003,59 @@ watch(theme, () => {
   font-size: 13px;
   color: var(--ink-soft);
 }
-/* 流动性口径标记（2026-11-19）：新旧口径结果不可混看 */
+/* 口径摘要卡（2026-12-26 重排）：两行分组等宽网格，键/值上下分层，避免标记混排换行错乱 */
+.caliber-panel {
+  max-width: 1180px;
+  margin: 12px auto 0;
+  padding: 10px 14px;
+  text-align: left;
+  background: var(--bg-soft);
+  border: 1px solid var(--line);
+  border-radius: 6px;
+}
+.caliber-panel-head {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+.caliber-panel-title { font-size: 12px; font-weight: 700; color: var(--ink); }
+.caliber-panel-sub { font-size: 11px; color: var(--ink-faint); }
+.caliber-row { display: flex; align-items: stretch; gap: 12px; }
+.caliber-row + .caliber-row {
+  margin-top: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--line);
+}
+.caliber-row-label {
+  flex: 0 0 84px;
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--ink-soft);
+  white-space: nowrap;
+}
+.caliber-row-grid { flex: 1; display: grid; gap: 8px; min-width: 0; }
+.caliber-row-grid--4 { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.caliber-row-grid--3 { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+/* 新旧口径结果不可混看 */
 .caliber-tag {
-  display: inline-block;
-  margin-left: 10px;
-  padding: 1px 8px;
-  border-radius: 10px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  padding: 6px 10px;
+  border-radius: 5px;
   font-size: 12px;
+  line-height: 1.45;
   border: 1px solid transparent;
   cursor: help;
 }
+.caliber-key { font-size: 11px; font-weight: 600; color: var(--ink-soft); }
+.caliber-val { color: inherit; font-weight: 600; overflow-wrap: anywhere; }
+.caliber-val em { font-style: normal; font-weight: 400; margin-left: 4px; opacity: .9; }
 .caliber-tag.caliber-new {
   color: var(--green);
   background: var(--green-wash);
@@ -8790,7 +9067,8 @@ watch(theme, () => {
   border-color: var(--gold);
 }
 .caliber-warn {
-  margin-left: 8px;
+  margin: 8px auto 0;
+  max-width: 1180px;
   font-size: 12px;
   color: var(--gold);
 }
@@ -9398,12 +9676,16 @@ watch(theme, () => {
   .summary-section { grid-template-columns: 1fr; }
   .risk-metrics { grid-template-columns: 1fr; }
   .ca-kpi-grid { grid-template-columns: 1fr; }
+  .caliber-row { flex-direction: column; gap: 6px; }
+  .caliber-row-label { justify-content: flex-start; flex: none; }
+  .caliber-row-grid--4, .caliber-row-grid--3 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 }
 /* 小尺寸笔记本（1366×768 / 1280×720，125% 缩放后可视宽约 1093px）：
    报告页不再限宽居中留白，标题区左对齐避免「返回」按钮压住标题 */
 @media (max-width: 1180px) {
   .report-page { max-width: 100%; }
   .report-header { text-align: left; padding-top: 4px; }
+  .caliber-panel, .caliber-warn { margin-left: 0; }
   .back-link { position: static; display: inline-block; margin-bottom: 8px; }
   .ca-hit-row { grid-template-columns: 1fr; }
   .chart-container { height: 320px; }

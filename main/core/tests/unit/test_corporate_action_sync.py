@@ -263,6 +263,17 @@ def test_missing_coverage_rechecks_auto_rows_after_expiry(db_session, monkeypatc
     assert cas.missing_coverage_codes(db_session, ["603187.SH"]) == ["603187.SH"]
 
 
+def test_last_settled_trade_day_uses_holiday_calendar(monkeypatch):
+    """法定休市日回退到最近交易日（与定时调度同源），避免新鲜度假阳性。"""
+    holidays = {date(2026, 10, 1) + timedelta(days=i) for i in range(7)}
+    monkeypatch.setattr("core.tq.gate.is_trading_day",
+                        lambda d: d.weekday() < 5 and d not in holidays)
+    monkeypatch.setattr(cas, "_CLOCK", lambda: datetime(2026, 10, 8, 10, 0))
+    assert cas._last_settled_trade_day() == date(2026, 9, 30)
+    monkeypatch.setattr(cas, "_CLOCK", lambda: datetime(2026, 10, 9, 15, 10))
+    assert cas._last_settled_trade_day() == date(2026, 10, 9)
+
+
 def test_sync_does_not_overwrite_manual_rows(db_session):
     """手工录入/修正的事件行优先：自动同步只更新自己写过的 auto 行。"""
     db_session.add(CorporateAction(code="603187.SH", event_type="dividend",
@@ -302,6 +313,8 @@ def test_coverage_boundary_reports_db_range_and_sync_freshness(db_session):
     boundary = summary["boundary"]
 
     assert boundary["upstream"]["provider"] == "tdx:get_divid_factors"
+    assert "停复牌/退市/增发" in boundary["upstream"]["not_provided_note"]
+    assert "弃配" in boundary["upstream"]["rights_policy"]
     assert boundary["events"]["total"] == 2
     assert boundary["events"]["first_ex_date"] == "1991-05-02"
     assert boundary["events"]["by_type"] == {"dividend": 1, "split": 1}

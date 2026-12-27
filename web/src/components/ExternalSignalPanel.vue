@@ -161,6 +161,7 @@ const STATUS_LABEL: Record<string, string> = {
   no_position: '无持仓不卖', gate_blocked: '闸门拦截',
   period_ignored: '周期忽略', invalid: '代码无效',
   pending: '待注入', unbound: '未绑定公式',
+  stale: '晚到丢弃(超新鲜度)', not_read: '坏行丢弃(不可解析)',
 }
 const PREVIEW_LABEL: Record<string, string> = {
   ok: '可导入', blank: '空行', header: '表头', parse_error: '解析失败',

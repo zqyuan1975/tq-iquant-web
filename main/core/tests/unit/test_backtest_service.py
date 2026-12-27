@@ -2596,7 +2596,7 @@ _SNAPSHOT_KEYS = {
     "cash_enhance_position_ratio_threshold", "equity_cap",
     # 层 2（2026-11-19）：上限处理模式（cap 默认 / distribute 日终出金）
     "equity_cap_mode",
-    # 层 1（2026-11-19）：容量模型版本（v1 旧口径 / v2-sqrt-…）
+    # 层 1（2026-11-19，v3 2026-12-27）：容量模型版本（v1 旧口径 / v3-sqrt-…）
     "capacity_model_version",
     "fee_reserve_enabled",
     "bond_t0_enabled", "bond_lot_enabled",
@@ -5818,3 +5818,18 @@ def test_build_signal_warnings_external_note_absent_when_no_binding(db_session):
     ps, strat = _seed_strat(db_session)
     diagnostics = {"errors": {}, "output_lines": {}}
     assert svc.build_signal_warnings(db_session, [strat], {}, diagnostics) == []
+
+
+def test_resolve_participation_zero_volume_policy_default_and_override():
+    """缺分钟切片处置默认 fallback_open（逐位旧行为）；run 级显式覆盖、非法回落。"""
+    from types import SimpleNamespace
+
+    req = SimpleNamespace()
+    ps = SimpleNamespace()
+    assert svc.resolve_participation(req, ps)["zero_volume_policy"] == "fallback_open"
+    ps.participation_zero_volume_policy = "reject"
+    assert svc.resolve_participation(req, ps)["zero_volume_policy"] == "reject"
+    req.participation_zero_volume_policy = "fallback_open"
+    assert svc.resolve_participation(req, ps)["zero_volume_policy"] == "fallback_open"
+    req.participation_zero_volume_policy = "bogus"
+    assert svc.resolve_participation(req, ps)["zero_volume_policy"] == "fallback_open"

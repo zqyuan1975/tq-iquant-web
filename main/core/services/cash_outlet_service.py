@@ -15,7 +15,7 @@ from typing import Any, Dict, List, Optional
 
 from sqlalchemy.orm import Session
 
-from core.models import CashOutlet, CashOutletOp
+from core.models import CashOutlet, CashOutletOp, LiveAccountSnapshot
 
 logger = logging.getLogger(__name__)
 
@@ -723,5 +723,58 @@ def reconcile_ops(db: Session, *, today: Optional[date] = None) -> Dict[str, Any
         "overdue": overdue,
         "shortfalls": shortfalls,
         "anomalies": anomalies,
+        "checked_at": datetime.now().isoformat(sep=" ", timespec="seconds"),
+    }
+
+
+def reconcile_ops_against_account(
+    db: Session, *, live_session_id: int,
+) -> Dict[str, Any]:
+    """G4 只读核对：台账在途本金 vs 会话最新真实账户可用现金快照。
+
+    **绝对只读**：不下单、不划转、不修改任何现金/账本/净值，也不改台账状态。
+    仅比较 ``OP_EXECUTED``（已投放未回流）本金之和与快照 ``available_cash``；
+    ``OP_PENDING`` 仅是计划、尚未划转，单列展示不参与差额。快照缺失或可用
+    现金为空时返回 ``no_account_snapshot``，不误报为通过。
+    """
+    snap = (db.query(LiveAccountSnapshot)
+            .filter(LiveAccountSnapshot.live_session_id == live_session_id)
+            .order_by(LiveAccountSnapshot.captured_at.desc(),
+                      LiveAccountSnapshot.id.desc())
+            .first())
+    rows = (db.query(CashOutletOp)
+            .filter(CashOutletOp.live_session_id == live_session_id).all())
+    outstanding = sum((op.amount or Decimal("0") for op in rows
+                       if op.status == OP_EXECUTED), Decimal("0"))
+    pending = sum((op.amount or Decimal("0") for op in rows
+                   if op.status == OP_PENDING), Decimal("0"))
+    avail = (Decimal(str(snap.available_cash))
+             if snap is not None and snap.available_cash is not None else None)
+    diff = (avail - outstanding) if avail is not None else None
+    if diff is None:
+        status = "no_account_snapshot"
+        message = "无真实账户可用现金快照：仅可核对台账，不推断资金是否到位"
+    elif diff < 0:
+        status = "warning"
+        message = ("台账在途本金 %s 高于真实账户可用现金 %s（差 %s）："
+                   "请人工核实是否已有划转/回流未登记"
+                   % (_num_str(outstanding), _num_str(avail), _num_str(diff)))
+    else:
+        status = "ok"
+        message = ("台账在途本金 %s ≤ 真实账户可用现金 %s（余量 %s）：只读核对通过"
+                   % (_num_str(outstanding), _num_str(avail), _num_str(diff)))
+    return {
+        "version": OUTLET_OPS_VERSION,
+        "read_only": True,
+        "orders_unchanged": True,
+        "live_session_id": live_session_id,
+        "outstanding_principal": _num_str(outstanding) or "0",
+        "pending_principal": _num_str(pending) or "0",
+        "account_available_cash": _num_str(avail),
+        "captured_at": (snap.captured_at.isoformat(sep=" ")
+                        if snap is not None else None),
+        "diff": _num_str(diff),
+        "status": status,
+        "message": message,
         "checked_at": datetime.now().isoformat(sep=" ", timespec="seconds"),
     }

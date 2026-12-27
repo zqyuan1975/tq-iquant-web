@@ -20,6 +20,7 @@ const mocks = vi.hoisted(() => ({
   runIndexEnhance: vi.fn(),
   getPortfolios: vi.fn(),
   getIndexEnhancePresets: vi.fn(),
+  getIndexEnhanceCatalog: vi.fn(),
   ensureIndexEnhancePresets: vi.fn(),
   runIndexEnhanceBatch: vi.fn(),
   takeLastApiWarnings: vi.fn(),

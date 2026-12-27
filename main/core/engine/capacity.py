@@ -1,10 +1,12 @@
 """容量预算（层 1）：单笔参与率 + 5 日累计 + 同日同票跨策略聚合。
 
-设计口径（保守值，均可由组合/run 参数覆盖）：
+设计口径（v3 因果口径，均可由组合/run 参数覆盖）：
 
-- 单日参与率：中小盘 0.5%、超大市值 1%（当日成交额 ≥ 50 亿视作超大市值代理）；
-- 5 日累计：中小盘 1.5%、超大市值 2%（含当日已累计成交量，因果）；
-- 三重预算取最小：本 bar 成交量、当日累计成交量、最近 5 个交易日累计成交量；
+- 单日参与率：中小盘 0.5%、大盘 1%（前 5 日日均成交额 ≥ 50 亿）；
+- 5 日累计：中小盘 1.5%、大盘 2%；
+- 日线/更粗周期用**严格早于当日**的前 5 日均量作当日预算代理（开盘前不可知当日量），
+  分钟周期用截至当前 bar 的因果累计量；三重预算取最小；
+- 残量顺延按**交易日**计 TTL；
 - 三个账本共用**同一个实例**：多组合回测里同一 code 同一天的所有策略订单
   自动聚合，避免「每个策略各占 1%」变相放大到 N%。
 
@@ -25,6 +27,17 @@ _SERIES_PERIODS = ("1d", "1w", "1mon", "1h", "60m", "30m", "15m", "5m", "1m")
 
 
 class CapacityBudget:
+    """因果容量预算（v3 口径，2026-12-27）：
+
+    - **日线或更粗周期**：下单发生在 bar open，当日全天成交量当时未知，故
+      「当日/本 bar 预算」用**严格早于当日的最近 5 个交易日日均量**作无前视代理，
+      「5 日累计」只用这 5 个历史日全量；缺历史时 fail-open 到当前 bar 量。
+    - **分钟周期**：按时间戳前缀因果累计当日成交量，5 日窗口含当日已累计部分。
+    - **大盘判定**：用前 5 个交易日**日均成交额**（不含当日），不再用单根 bar
+      成交额（分钟周期下几乎恒判中小盘）。
+    - ``ttl_days`` 单位为交易日（同日多根 bar 不重复消耗残量寿命）。
+    """
+
     def __init__(
         self,
         klines: Optional[dict] = None,
@@ -35,7 +48,8 @@ class CapacityBudget:
         five_day_large: Decimal = Decimal("0.02"),
         large_turnover: Decimal = Decimal("5000000000"),
         window_days: int = 5,
-        ttl_bars: int = 3,
+        ttl_days: int = 3,
+        ttl_bars: Optional[int] = None,
     ):
         self._klines = klines or {}
         self.daily_small = daily_small
@@ -44,106 +58,143 @@ class CapacityBudget:
         self.five_day_large = five_day_large
         self.large_turnover = large_turnover
         self.window_days = max(1, int(window_days))
-        self.ttl_bars = max(1, int(ttl_bars))
-        # code -> (交易日列表, {交易日: (时间戳列表, 累计成交量列表)})
+        self.ttl_days = max(1, int(ttl_bars if ttl_bars is not None else ttl_days))
+        # code -> (交易日列表, {交易日: (times, cumulative, closes, day_vol, day_turnover)}, is_daily)
         self._series: Dict[str, tuple] = {}
         # 本 bar 已成交（code, bar_time）→ 股数；同日跨策略聚合
         self._used_bar: Dict[tuple, int] = {}
-        # 当日已成交（code, date）→ 股数；5 日窗口用
+        # 当日已成交（code, date）→ 股数；窗口扣减用
         self._day_used: Dict[tuple, int] = {}
 
     # ---------- 逐日成交量索引（懒加载） ----------
 
-    def _load_series(self, code: str) -> Tuple[list, dict]:
+    def _load_series(self, code: str) -> Tuple[list, dict, bool]:
         cached = self._series.get(code)
         if cached is not None:
             return cached
         periods = self._klines.get(code) or {}
         rows = []
+        is_daily = True
         for period in _SERIES_PERIODS:
             df = periods.get(period)
             if df is None or "datetime" not in df.columns or "Volume" not in df.columns:
                 continue
-            rows = list(zip(df["datetime"].to_list(), df["Volume"].to_list()))
+            is_daily = period in ("1d", "1w", "1mon")
+            has_close = "Close" in df.columns
+            vols = df["Volume"].to_list()
+            closes = df["Close"].to_list() if has_close else [None] * len(vols)
+            rows = list(zip(df["datetime"].to_list(), vols, closes))
             break
         by_day: Dict[date, list] = {}
-        for ts, volume in rows:
+        for ts, volume, close in rows:
             if ts is None:
                 continue
             day = ts.date() if hasattr(ts, "date") else ts
-            by_day.setdefault(day, []).append((ts, int(volume or 0)))
+            by_day.setdefault(day, []).append((ts, int(volume or 0), close))
         days = sorted(by_day)
         detail: Dict[date, tuple] = {}
         for day in days:
             items = sorted(by_day[day], key=lambda item: item[0])
             times = [item[0] for item in items]
             cumulative = []
+            closes = []
+            bars_turnover = Decimal("0")
             total = 0
-            for _, volume in items:
+            for _, volume, close in items:
                 total += volume
                 cumulative.append(total)
-            detail[day] = (times, cumulative)
-        value = (days, detail)
+                closes.append(close)
+                if close is not None:
+                    try:
+                        bars_turnover += Decimal(str(close)) * Decimal(volume)
+                    except Exception:  # noqa: BLE001 — 脏收盘价不阻断
+                        pass
+            detail[day] = (times, cumulative, closes, total, bars_turnover)
+        value = (days, detail, is_daily)
         self._series[code] = value
         return value
 
-    def _day_volume_so_far(self, code: str, bar_time) -> int:
-        """当日截至 bar_time 的累计成交量（日线即当日总量；分钟线为因果累计）。"""
-        days, detail = self._load_series(code)
-        if not days:
-            return 0
-        day = bar_time.date() if hasattr(bar_time, "date") else bar_time
-        entry = detail.get(day)
-        if entry is None:
-            return 0
-        times, cumulative = entry
-        idx = bisect_right(times, bar_time) - 1
-        return cumulative[idx] if idx >= 0 else 0
+    def _prior_days(self, code: str, bar_time, is_daily: bool) -> list:
+        """预算窗口包含的交易日。
 
-    def _window(self, code: str, bar_time) -> list:
-        """最近 window_days 个交易日（含当日，按 code 自身的数据日历）。"""
-        days, _ = self._load_series(code)
+        日线/更粗周期严格不含当日（无前视）；分钟周期含当日（已有因果累计量）。
+        """
+        days, _, _ = self._load_series(code)
         if not days:
             return []
         day = bar_time.date() if hasattr(bar_time, "date") else bar_time
         idx = bisect_right(days, day) - 1
         if idx < 0:
             return []
+        if is_daily:
+            # 严格早于当日的最近 window_days 个交易日
+            return days[max(0, idx - self.window_days): idx]
         return days[max(0, idx - self.window_days + 1): idx + 1]
 
-    def _window_volume(self, code: str, bar_time) -> int:
-        """5 日窗口成交量：历史日取全日量，当日取截至当前 bar 的累计量（无前视）。"""
-        days, detail = self._load_series(code)
+    def _day_volume_so_far(self, code: str, bar_time, is_daily: bool,
+                           fallback_volume: int) -> int:
+        """当日可用成交量代理（严格因果）。"""
+        days, detail, _ = self._load_series(code)
+        if not days:
+            return fallback_volume
+        day = bar_time.date() if hasattr(bar_time, "date") else bar_time
+        if is_daily:
+            prior = self._prior_days(code, bar_time, True)
+            vols = [detail[d][3] for d in prior]
+            if vols:
+                return int(sum(vols) / len(vols))
+            return fallback_volume  # 无历史：fail-open 到当前 bar 量
+        entry = detail.get(day)
+        if entry is None:
+            return fallback_volume
+        times, cumulative = entry[0], entry[1]
+        idx = bisect_right(times, bar_time) - 1
+        return cumulative[idx] if idx >= 0 else 0
+
+    def _window_volume(self, code: str, bar_time, is_daily: bool,
+                       fallback_volume: int) -> int:
+        """预算窗口成交量：历史日取全日量，分钟周期当日取截至当前 bar 的累计量。"""
+        days, detail, _ = self._load_series(code)
+        if not days:
+            return fallback_volume * self.window_days
         total = 0
         today = bar_time.date() if hasattr(bar_time, "date") else bar_time
-        for day in self._window(code, bar_time):
+        window = self._prior_days(code, bar_time, is_daily)
+        for day in window:
             entry = detail.get(day)
             if entry is None:
                 continue
-            if day == today:
-                times, cumulative = entry
+            if not is_daily and day == today:
+                times, cumulative = entry[0], entry[1]
                 idx = bisect_right(times, bar_time) - 1
                 total += cumulative[idx] if idx >= 0 else 0
             else:
-                total += entry[1][-1]
-        return total
+                total += entry[3]
+        return total if window else fallback_volume * self.window_days
 
-    def _window_used(self, code: str, bar_time) -> int:
+    def _window_used(self, code: str, bar_time, is_daily: bool) -> int:
         return sum(
             self._day_used.get((code, day), 0)
-            for day in self._window(code, bar_time)
+            for day in self._prior_days(code, bar_time, is_daily)
         )
 
     # ---------- 预算 ----------
 
-    def _is_large(self, bar_close, bar_volume: int) -> bool:
-        if bar_close is None:
-            return False
-        try:
-            turnover = Decimal(str(bar_close)) * Decimal(int(bar_volume))
-        except Exception:  # noqa: BLE001 — 脏数据不阻断回测，按中小盘保守处理
-            return False
-        return turnover >= self.large_turnover
+    def _is_large(self, code: str, bar_time, bar_close, bar_volume: int) -> bool:
+        """前 5 个交易日日均成交额 ≥ large_turnover 视作大盘（无前视）。"""
+        _, detail, _ = self._load_series(code)
+        prior = self._prior_days(code, bar_time, True)
+        turnovers = [detail[d][4] for d in prior if detail.get(d) and detail[d][4] > 0]
+        if turnovers:
+            avg_turnover = sum(turnovers) / len(turnovers)
+        else:
+            # 无历史：fail-open 到当前 bar 成交额（无法判定时保守按中小盘/当前量）
+            try:
+                avg_turnover = (Decimal(str(bar_close)) * Decimal(int(bar_volume))
+                                if bar_close is not None else Decimal("0"))
+            except Exception:  # noqa: BLE001 — 脏数据不阻断回测，按中小盘保守处理
+                avg_turnover = Decimal("0")
+        return avg_turnover >= self.large_turnover
 
     def allow(self, code: str, bar_time, bar_volume, bar_close,
               requested: int, lot: int = 1) -> Tuple[int, str]:
@@ -156,17 +207,20 @@ class CapacityBudget:
         if bar_volume is None or int(bar_volume) <= 0:
             return 0, "no_volume"
         volume = int(bar_volume)
-        large = self._is_large(bar_close, volume)
+        _, _, is_daily = self._load_series(code)
+        large = self._is_large(code, bar_time, bar_close, volume)
         daily = self.daily_large if large else self.daily_small
         five_day = self.five_day_large if large else self.five_day_small
         day = bar_time.date() if hasattr(bar_time, "date") else bar_time
 
         bar_budget = int(daily * Decimal(volume)) - self._used_bar.get(
             (code, bar_time), 0)
-        day_budget = int(daily * Decimal(self._day_volume_so_far(code, bar_time))) \
+        day_budget = int(daily * Decimal(
+            self._day_volume_so_far(code, bar_time, is_daily, volume))) \
             - self._day_used.get((code, day), 0)
-        five_budget = int(five_day * Decimal(self._window_volume(code, bar_time))) \
-            - self._window_used(code, bar_time)
+        five_budget = int(five_day * Decimal(
+            self._window_volume(code, bar_time, is_daily, volume))) \
+            - self._window_used(code, bar_time, is_daily)
 
         allowed, reason = min(
             ((bar_budget, "bar"), (day_budget, "day"), (five_budget, "5d")),
@@ -191,21 +245,75 @@ class CapacityBudget:
 
 def capacity_model_version(model: str, *, daily_small: Decimal, daily_large: Decimal,
                            five_day_small: Decimal, five_day_large: Decimal,
-                           impact_k: Decimal) -> str:
+                           impact_k: Decimal,
+                           impact_base: Decimal = Decimal("0"),
+                           impact_cap: Decimal = Decimal("0.05"),
+                           ttl_days: int = 3,
+                           volume_caliber: str = "prev5d_avg") -> str:
     """写进 ``params_snapshot.capacity_model_version`` 的可读版本串。
 
-    linear（旧口径）固定 ``v1``；sqrt 形如
-    ``v2-sqrt-p0.5%/1%-5d1.5%/2%-k0.10``，k 变化即新旧结果不可直接混比。
+    linear（旧口径）固定 ``v1``；sqrt 为 v3 因果口径，包含全部生效参数
+    （参与率、冲击 k / 额外 base / 上限、分母口径、顺延交易日），
+    任一参数变化即版本串变化，避免不同口径结果混比。
     """
     if model != "sqrt":
         return "v1"
+
     def pct(value: Decimal) -> str:
         return ("%s" % (Decimal(str(value)) * 100).normalize()) + "%"
-    return "v2-sqrt-p%s/%s-5d%s/%s-k%s" % (
+
+    def dec(value: Decimal) -> str:
+        return ("%s" % Decimal(str(value)).normalize())
+
+    return "v3-sqrt-p%s/%s-5d%s/%s-k%s-b%s-cap%s-cal%s-ttl%dd" % (
         pct(daily_small), pct(daily_large),
         pct(five_day_small), pct(five_day_large),
-        Decimal(str(impact_k)).normalize(),
+        dec(impact_k), dec(impact_base), pct(impact_cap),
+        volume_caliber, max(1, int(ttl_days)),
     )
+
+
+# 全部 sqrt 容量参数（组合级 DB 列 / run 级请求字段同名）
+CAPACITY_PARAM_FIELDS = (
+    "capacity_impact_k",
+    "capacity_daily_ratio_small", "capacity_daily_ratio_large",
+    "capacity_5d_ratio_small", "capacity_5d_ratio_large",
+    "capacity_large_turnover",
+    "capacity_impact_base", "capacity_impact_cap",
+    "capacity_slice_ttl_bars", "capacity_volume_caliber",
+)
+
+
+def validate_capacity_params(req) -> Optional[str]:
+    """组合配置 / 回测请求共用的 sqrt 容量参数合法性校验（None=合法）。"""
+    _ranges = {
+        "capacity_impact_k": (0, 1, False, True),
+        "capacity_daily_ratio_small": (0, 1, False, True),
+        "capacity_daily_ratio_large": (0, 1, False, True),
+        "capacity_5d_ratio_small": (0, 1, False, True),
+        "capacity_5d_ratio_large": (0, 1, False, True),
+        "capacity_large_turnover": (0, None, False, False),
+        "capacity_impact_base": (0, 0.05, True, True),
+        "capacity_impact_cap": (0, 0.5, False, True),
+        "capacity_slice_ttl_bars": (1, 30, True, True),
+    }
+    for name, (lo, hi, lo_inc, hi_inc) in _ranges.items():
+        val = getattr(req, name, None)
+        if val is None:
+            continue
+        try:
+            num = float(val)
+        except (TypeError, ValueError):
+            return f"{name} 必须为数值，收到 {val!r}"
+        if not (num >= lo if lo_inc else num > lo):
+            return f"{name} 须 {'≥' if lo_inc else '>'}{lo}，收到 {val}"
+        if hi is not None and not (num <= hi if hi_inc else num < hi):
+            return f"{name} 须 {'≤' if hi_inc else '<'}{hi}，收到 {val}"
+    cal = getattr(req, "capacity_volume_caliber", None)
+    if cal not in (None, "", "prev5d_avg", "same_day_bar"):
+        return (f"capacity_volume_caliber 仅支持 prev5d_avg/same_day_bar"
+                f"（None=prev5d_avg），收到 {cal!r}")
+    return None
 
 
 # ---------------------------------------------------------------------------

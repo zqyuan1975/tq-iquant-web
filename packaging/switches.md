@@ -8,9 +8,9 @@
 
 | 项 | 数量 | 说明 |
 |---|---|---|
-| 布尔开关总数 | 67 | 与源码版逐项对齐后的生效值 |
-| 已开启 | 48 | 与源码版相同，无需干预 |
-| 已关闭 | 19 | 7 项**故意留关**（见第 2 节）+ 12 项源码本已关闭（见第 3 节） |
+| 布尔开关总数 | 89 | `_defaults() ⊕ packaging/config.template.yaml` 生效值中的全部布尔键（2026-12-27 实测） |
+| 已开启 | 60 | 与源码版相同，无需干预 |
+| 已关闭 | 29 | 7 项**故意留关**（见第 2 节）+ 13 项源码本已关闭（见第 3 节）+ 其余运行/业务布尔 |
 | 凭据/路径留空 | 6 | 见第 4 节，不填等于该通道不可用 |
 
 ## 2. 故意留关的 7 项（封装版与源码版都为 false）
@@ -30,14 +30,15 @@
 安全前提（开 2/3/7 之前必须满足）：`chan.execution_mode` 与账户已核对、`chan.preflight_enabled=true`（默认）、
 `chan.preflight_position_check=true`（默认）、通达信/同花顺客户端已登录正确账号。
 
-## 3. 源码本已关闭的 12 项（封装版保持关闭，不是封装改的）
+## 3. 源码本已关闭的 13 项（封装版保持关闭，不是封装改的）
 
 | 开关 | 说明 / 为什么保持关闭 |
 |---|---|
-| `backtest.kline_cache.enabled` | 回测 K 线 parquet 缓存（可选加速，默认关） |
+| `backtest.kline_cache.enabled` | 回测 K 线 parquet 缓存（读穿透；`resume_enabled=true` 仅落检查点，默认关） |
 | `backtest.kline_ledger.enabled` | K 线覆盖台账（只旁路登记，默认关） |
 | `capital_pool.pairing_enabled` | 资金池配对模型未上线 |
 | `capital_pool.loan_model_enabled` | 资金池贷款模型未上线 |
+| `capital_pool.a4_budget_shadow_enabled` | A4 实盘预算影子（默认 `false`，配置未列即关闭；只落决策事件不拦单，见 `docs/用户使用说明.md` §8.17） |
 | `health.business_probe_enabled` | 业务心跳探针（/health 附加 business）；默认关避免误判 kill |
 | `live.cross_check.enabled` | 收盘后抽样交叉校验（只观测，默认关） |
 | `logging.daily_rotate` | 日志按日切割；默认走 10MB×5 轮转 |

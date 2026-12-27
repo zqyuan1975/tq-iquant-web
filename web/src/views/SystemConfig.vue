@@ -56,8 +56,14 @@ const DEFAULTS: SystemConfig = {
     token: '',
     account_id: '',
   },
-  corporate_action_sync: { enabled: true, daily_at: '16:30', on_startup: false },
-  corporate_action_audit: { enabled: true },
+  corporate_action_sync: {
+    enabled: true, daily_at: '16:30', on_startup: false,
+    retry_cooldown_minutes: 30, startup_delay_minutes: 5, startup_throttle_ms: 200,
+  },
+  corporate_action_audit: {
+    enabled: true, lookback_days: 250, match_tolerance_days: 5,
+    min_drop_pct: 1.0, max_codes: 0,
+  },
   pool_change_detect: {
     enabled: false,
     snapshot_enabled: false,
@@ -67,7 +73,10 @@ const DEFAULTS: SystemConfig = {
     index_retry_minutes: 30,
     index_effective_day: '',
   },
-  live: { t1_fail_open_max_qty: 100000 },
+  live: {
+    t1_fail_open_max_qty: 100000,
+    channel_offline: { block_buys: true, exempt_external_signals: true },
+  },
 }
 
 const config = ref<SystemConfig>(JSON.parse(JSON.stringify(DEFAULTS)))
@@ -156,11 +165,32 @@ onMounted(async () => {
         on_startup:
           data.corporate_action_sync?.on_startup
           ?? DEFAULTS.corporate_action_sync!.on_startup,
+        retry_cooldown_minutes:
+          data.corporate_action_sync?.retry_cooldown_minutes
+          ?? DEFAULTS.corporate_action_sync!.retry_cooldown_minutes,
+        startup_delay_minutes:
+          data.corporate_action_sync?.startup_delay_minutes
+          ?? DEFAULTS.corporate_action_sync!.startup_delay_minutes,
+        startup_throttle_ms:
+          data.corporate_action_sync?.startup_throttle_ms
+          ?? DEFAULTS.corporate_action_sync!.startup_throttle_ms,
       },
       corporate_action_audit: {
         enabled:
           data.corporate_action_audit?.enabled
           ?? DEFAULTS.corporate_action_audit!.enabled,
+        lookback_days:
+          data.corporate_action_audit?.lookback_days
+          ?? DEFAULTS.corporate_action_audit!.lookback_days,
+        match_tolerance_days:
+          data.corporate_action_audit?.match_tolerance_days
+          ?? DEFAULTS.corporate_action_audit!.match_tolerance_days,
+        min_drop_pct:
+          data.corporate_action_audit?.min_drop_pct
+          ?? DEFAULTS.corporate_action_audit!.min_drop_pct,
+        max_codes:
+          data.corporate_action_audit?.max_codes
+          ?? DEFAULTS.corporate_action_audit!.max_codes,
       },
       pool_change_detect: {
         enabled:
@@ -189,6 +219,12 @@ onMounted(async () => {
         t1_fail_open_max_qty:
           data.live?.t1_fail_open_max_qty
           ?? DEFAULTS.live.t1_fail_open_max_qty,
+        channel_offline: {
+          block_buys: data.live?.channel_offline?.block_buys
+            ?? DEFAULTS.live.channel_offline!.block_buys,
+          exempt_external_signals: data.live?.channel_offline?.exempt_external_signals
+            ?? DEFAULTS.live.channel_offline!.exempt_external_signals,
+        },
       },
     }
   } catch (e) {
@@ -624,6 +660,22 @@ function testTdx() { return testChannel('tdx_tq') }
                 在实盘会话创建/重启时读取（已运行会话需停止后重新启动，或重启后端生效）。
               </p>
             </div>
+            <div class="field">
+              <label>通道离线期间停买不停卖（live.channel_offline.block_buys）</label>
+              <input v-model="config.live.channel_offline!.block_buys" type="checkbox"
+                     data-test="cfg-channel-offline-block-buys" />
+              <p class="cfg-hint">
+                默认开：watchdog 判行情停滞 / 客户端掉线 / 桥不可达时买入（含外部文件信号）一律不提交，卖出照常；关＝只告警照常下单。
+              </p>
+            </div>
+            <div class="field">
+              <label>外部信号豁免行情停滞误判（exempt_external_signals）</label>
+              <input v-model="config.live.channel_offline!.exempt_external_signals" type="checkbox"
+                     data-test="cfg-channel-offline-exempt-external" />
+              <p class="cfg-hint">
+                默认开（XB-3）：外部预警文件自带价格与时间，不依赖 TQ 行情；「尚无已闭合 1m bar」时的启动时刻兜底停滞误判不拦截 external_file 买单，真实客户端掉线/桥不可达仍停买。
+              </p>
+            </div>
           </section>
 
           <section v-show="activeGroup === 'preopen'">
@@ -716,17 +768,57 @@ function testTdx() { return testChannel('tdx_tq') }
                 缺口较大时会占用一段启动时间，通常无需开启。
               </p>
             </div>
+            <div class="field">
+              <label>失败重试冷却（分钟）</label>
+              <input v-model.number="config.corporate_action_sync.retry_cooldown_minutes" type="number" min="1"
+                     style="max-width:180px" data-test="ca-retry-cooldown" />
+              <p class="cfg-hint">取数/写库失败的票在本轮标记为缺失，冷却后由定时线程再次补跑（默认 30 分钟）。</p>
+            </div>
+            <div class="field">
+              <label>启动补数延迟 / 限速</label>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <input v-model.number="config.corporate_action_sync.startup_delay_minutes" type="number" min="0"
+                       style="width:110px" data-test="ca-startup-delay" />
+                <span class="cfg-hint">分钟后启动</span>
+                <input v-model.number="config.corporate_action_sync.startup_throttle_ms" type="number" min="0"
+                       style="width:110px" data-test="ca-startup-throttle" />
+                <span class="cfg-hint">毫秒 / 票</span>
+              </div>
+              <p class="cfg-hint">仅 <code>on_startup=true</code> 时生效；交易时段 09:15–15:05 不写库。</p>
+            </div>
 
             <h3 class="cfg-h">公司行为异常检测</h3>
             <p class="cfg-desc">
               按相邻交易日价格跳变推测「有除权但未登记」的事件，只写诊断、绝不入账；
-              每个交易日收盘后与回测启动时自动触发。
+              定时补数完成后（含「无缺失」跳过）在 P2 上下文之外自动派发，无回测且无实盘会话的交易日同样覆盖；
+              回测启动与实盘 15:05 日终轮也会触发。
             </p>
             <div class="field">
               <label class="cfg-check">
                 <input v-model="config.corporate_action_audit.enabled" type="checkbox" />
                 启用自动异常检测
               </label>
+            </div>
+            <div class="field">
+              <label>检测回看 / 容差 / 阈值</label>
+              <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+                <input v-model.number="config.corporate_action_audit.lookback_days" type="number" min="1"
+                       style="width:96px" data-test="ca-audit-lookback" />
+                <span class="cfg-hint">日回看</span>
+                <input v-model.number="config.corporate_action_audit.match_tolerance_days" type="number" min="0"
+                       style="width:96px" data-test="ca-audit-tolerance" />
+                <span class="cfg-hint">天容差</span>
+                <input v-model.number="config.corporate_action_audit.min_drop_pct" type="number" min="0" step="0.1"
+                       style="width:96px" data-test="ca-audit-min-drop" />
+                <span class="cfg-hint">% 隐含跌幅</span>
+              </div>
+              <p class="cfg-hint">以不复权/前复权收盘比值跳变反推漏记；阈值过低会把复权价舍入噪声当事件，只写诊断不入账。</p>
+            </div>
+            <div class="field">
+              <label>单次检测上限（0 = 不限）</label>
+              <input v-model.number="config.corporate_action_audit.max_codes" type="number" min="0"
+                     style="max-width:180px" data-test="ca-audit-max-codes" />
+              <p class="cfg-hint">控制每轮最多扫描股票数；自动触发按当前回测/日终持仓范围，诊断可手动按池补跑。</p>
             </div>
 
             <h3 class="cfg-h">股票池成分刷新</h3>

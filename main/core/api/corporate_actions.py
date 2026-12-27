@@ -113,13 +113,18 @@ def _scope_view(scope: Optional[dict], missing: Optional[int] = None) -> dict:
 @router.post("/sync")
 def sync_from_tdx(req: SyncReq, db: Session = Depends(get_db)):
     """从通达信批量回填公司行为（逐票独立成败，不阻塞其它票）。"""
+    from core.engine.live.timing import now_shanghai
     from core.services.corporate_action_sync import (
-        missing_coverage_codes, record_sync_state, release_sync,
-        resolve_backfill_codes, sync_corporate_actions, try_acquire_sync,
+        in_trading_blackout, missing_coverage_codes, record_sync_state,
+        release_sync, resolve_backfill_codes, sync_corporate_actions,
+        try_acquire_sync,
     )
     from core.tq import gate as tq_gate
     from core.tq.gate import P2, tdx_priority
 
+    # 与定时/启动补数同口径：交易时段（09:15–15:05）禁止写公司行为业务表
+    if in_trading_blackout(now_shanghai()):
+        return err(409, "公司行为回填在交易时段（09:15–15:05）禁止写库，收盘后可再试")
     policy = tq_gate.evaluate_policy()
     if not policy["p2_allowed"]:
         nxt = policy.get("next_p2_open_at")
@@ -205,10 +210,13 @@ def list_corporate_action_diagnostics(code: Optional[str] = None,
 @router.post("/audit")
 def audit_corporate_actions(req: AuditReq, db: Session = Depends(get_db)):
     """检测「有显著除权断点但未登记事件」，只写诊断、绝不入账或改事件。"""
+    from core.engine.live.timing import now_shanghai
     from core.services.corporate_action_audit import (
         audit_config, audit_corporate_actions as run_audit,
     )
-    from core.services.corporate_action_sync import resolve_backfill_codes
+    from core.services.corporate_action_sync import (
+        in_trading_blackout, resolve_backfill_codes,
+    )
     from core.tq import gate as tq_gate
     from core.tq.gate import P2, tdx_priority
 
@@ -224,6 +232,9 @@ def audit_corporate_actions(req: AuditReq, db: Session = Depends(get_db)):
     if not codes:
         return err(400, "检测范围为空：请显式传 codes 或先导入股票池")
 
+    # 盘中实时价/前复权比值会扰动断点判定，与手动回填同样避开交易时段
+    if in_trading_blackout(now_shanghai()):
+        return err(409, "公司行为检测在交易时段（09:15–15:05）暂停，收盘后可再试")
     policy = tq_gate.evaluate_policy()
     if not policy["p2_allowed"]:
         nxt = policy.get("next_p2_open_at")

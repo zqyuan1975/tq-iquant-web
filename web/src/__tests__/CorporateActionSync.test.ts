@@ -282,4 +282,38 @@ describe('CorporateActionSync — 除权事件诊断入口（2026-11-30 体检�
     expect(years.text()).toContain('5')
     w.unmount()
   })
+
+  it('覆盖边界明确上游能力缺口与配股弃配口径', async () => {
+    mockApiGet.mockResolvedValue({
+      data: {
+        data: {
+          ...coverage,
+          boundary: {
+            upstream: {
+              provider: 'tdx:get_divid_factors', paged: false,
+              event_types: ['dividend', 'split', 'rights'],
+              not_provided: ['suspend', 'delist', 'seasoned_issue'],
+              not_provided_note: '停复牌/退市/增发不在上游数据契约内，平台不做推断入账',
+              rights_policy: '配股按弃配处理：只落 rights 事件并标记 rights_unhandled，不入账',
+              per_10_share: '每 10 股',
+            },
+            events: {
+              first_ex_date: null, last_ex_date: null, total: 0, codes: 0,
+              by_type: {}, first_by_type: {}, by_year: [],
+            },
+            sync: {
+              scope: 251, never_synced: 0, stale: 0, fresh: 251,
+              window_note: '全历史', last_checked_at: '2026-11-30T09:00:00',
+            },
+          },
+        },
+      },
+    })
+    const w = mount(CorporateActionSync)
+    await flushPromises()
+
+    expect(w.find('[data-test="ca-not-provided-note"]').text()).toContain('不做推断入账')
+    expect(w.find('[data-test="ca-rights-policy"]').text()).toContain('弃配')
+    w.unmount()
+  })
 })

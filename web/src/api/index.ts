@@ -206,7 +206,21 @@ export interface PortfolioIndexSatellite {
   satellite_time_stop_bars: number | null
 }
 
-export interface PortfolioItem {
+// 层 1 sqrt 容量模型可选参数（全部可空=跟随引擎默认；仅 capacity_model=sqrt 生效）
+export interface SqrtCapacityParams {
+  capacity_impact_k?: number | null
+  capacity_daily_ratio_small?: number | null
+  capacity_daily_ratio_large?: number | null
+  capacity_5d_ratio_small?: number | null
+  capacity_5d_ratio_large?: number | null
+  capacity_large_turnover?: number | null
+  capacity_impact_base?: number | null
+  capacity_impact_cap?: number | null
+  capacity_slice_ttl_bars?: number | null
+  capacity_volume_caliber?: 'prev5d_avg' | 'same_day_bar' | null
+}
+
+export interface PortfolioItem extends SqrtCapacityParams {
   id: number
   name: string
   stock_pool_id: number
@@ -242,6 +256,7 @@ export interface PortfolioItem {
   intraday_granularity?: '5m' | '1m'         // 日内成交粒度（默认 5m 读 .lc5）
   participation_max_days?: number            // 残量最多顺延交易日（v3 默认 2；0=不限）
   participation_min_slice_amount?: number    // 单笔切片最小金额元（默认 20000）
+  participation_zero_volume_policy?: 'fallback_open' | 'reject'  // 无分钟切片处置（可选，默认 fallback_open 旧行为；reject=拒绝开盘价单笔并顺延）
   position_sizing: string             // W2 仓位模型：dynamic（默认）|fixed
   daily_loss_basis: string            // 日内亏损熔断分母：equity（默认，昨收净值）|initial（初始资金）
   cash_enhance_enabled: boolean       // W2 现金管理增强（预留，默认关）
@@ -989,7 +1004,7 @@ export interface CapitalCaliberResult {
 
 export interface BacktestDetailItem {
   record: BacktestRecordItem
-  capacity_model_version: string  // 容量模型版本：v1=旧口径，v2-sqrt-…=参与率+冲击+残量顺延
+  capacity_model_version: string  // 容量模型版本：v1=旧口径，v3-sqrt-…=因果参与率+冲击+残量顺延
   liquidity_caliber: string       // 流动性口径：same_day_bar=旧口径（当日 bar 量），prev5d_avg=前 5 日均量
   slippage_caliber: string        // 滑点冲击分母口径：same_day_bar=旧口径（当日 bar 量），prev5d_avg=前 5 日均量
   slippage_caliber_source: string // run / portfolio / default
@@ -1902,7 +1917,7 @@ export interface StrategyItem {
   } | null
 }
 
-export interface PortfolioRequest {
+export interface PortfolioRequest extends SqrtCapacityParams {
   name: string
   stock_pool_id: number
   stock_pool_ids?: number[] | null
@@ -2155,7 +2170,7 @@ export async function getBacktestRecords() {
   return res.data.data
 }
 
-export interface BacktestRequest {
+export interface BacktestRequest extends SqrtCapacityParams {
   portfolio_strategy_id: number
   name: string
   start_date: string  // YYYY-MM-DD
@@ -4822,6 +4837,11 @@ export interface SystemConfig {
   live: {
     /** 桥 /positions 刷新失败/缺 available 时单票最大放行股数；<=0=不限 */
     t1_fail_open_max_qty: number
+    /** 通道离线期间「停买不停卖」及外部信号行情停滞误判豁免 */
+    channel_offline?: {
+      block_buys: boolean
+      exempt_external_signals: boolean
+    }
   }
   incremental_backtest?: IncrementalBacktestConfig
   // 数据任务（config.yaml 同名字段；页面只暴露这几项，其余键深合并保留）
@@ -4829,8 +4849,24 @@ export interface SystemConfig {
     enabled: boolean
     daily_at: string
     on_startup: boolean
+    /** 失败冷却分钟（定时补数）；默认 30 */
+    retry_cooldown_minutes?: number
+    /** 启动补数延迟分钟（on_startup=true 时生效）；默认 5 */
+    startup_delay_minutes?: number
+    /** 启动补数逐票限速毫秒；默认 200 */
+    startup_throttle_ms?: number
   }
-  corporate_action_audit: { enabled: boolean }
+  corporate_action_audit: {
+    enabled: boolean
+    /** 漏记检测回看天数；默认 250 */
+    lookback_days?: number
+    /** 断点与已登记事件的匹配容差天数；默认 5 */
+    match_tolerance_days?: number
+    /** 触发诊断的隐含跌幅阈值 %；默认 1.0 */
+    min_drop_pct?: number
+    /** 单次最多扫描票数，0=不限；默认 0 */
+    max_codes?: number
+  }
   pool_change_detect: {
     enabled: boolean
     snapshot_enabled: boolean
@@ -6081,6 +6117,14 @@ export async function reconcileCashOutletOps() {
   return res.data.data
 }
 
+// G4 只读核对：台账在途本金 vs 实盘会话最新账户可用现金快照（不下单、不划转）
+export async function reconcileCashOutletAccount(liveSessionId: number) {
+  const res = await api.get<ApiResponse<Record<string, unknown>>>(
+    '/capital/outlet-ops/reconcile-account',
+    { params: { live_session_id: liveSessionId } })
+  return res.data.data
+}
+
 // 0021 C2：历史利用率分位（只读，可复算）
 export interface CapitalUtilizationSeriesPoint {
   date: string | null
@@ -7029,7 +7073,7 @@ export async function discardPendingChange(sessionId: number, changeId: number) 
 }
 
 // ---- N1 多组合回测（与运行组统一类型，旧 RunGroupSummary/Detail 已移除） ----
-export interface MultiBacktestRequestPayload {
+export interface MultiBacktestRequestPayload extends SqrtCapacityParams {
   portfolio_strategy_ids: number[]
   name?: string
   start_date: string
@@ -7302,6 +7346,7 @@ export interface IndexEnhanceConfig {
 export interface IndexEnhanceConfigInput {
   name: string
   portfolio_strategy_id: number
+  index_code?: string | null
   etf_code?: string
   benchmark_index?: string
   total_return_index?: string | null
@@ -7374,11 +7419,33 @@ export interface IndexEnhanceMetrics {
   tier?: string
   satellite_reused?: boolean
   caliber?: string
+  index_category?: string | null
+  index_category_name?: string | null
+  benchmark_fallback_reason?: string | null
+  warnings?: string[]
+}
+
+export interface IndexEnhanceCatalog {
+  categories: IndexEnhanceCategory[]
+  unsupported: { index_code: string; name: string; reason: string }[]
+  benchmark_caliber: 'price' | 'total_return'
+  note: string
+}
+
+export interface IndexEnhanceCategory {
+  index_code: string
+  name: string
+  benchmark_index: string
+  default_etf: string
+  note: string
+  etfs: { code: string; name: string; corr: number; te: number }[]
+  pool?: { pool_id: number; pool_name: string; member_count: number | null; synced_at: string | null } | null
 }
 
 export interface IndexEnhancePreset {
   tier: string
   name: string
+  index_code?: string
   core_weight: number
   etf_code: string
   benchmark_index: string
@@ -7463,13 +7530,18 @@ export async function runIndexEnhance(req: { config_id: number; start_date: stri
     { timeout: 1800000 })
   return res.data.data
 }
-export async function getIndexEnhancePresets() {
-  const res = await api.get<ApiResponse<IndexEnhancePreset[]>>('/index-enhancement/presets')
+export async function getIndexEnhanceCatalog() {
+  const res = await api.get<ApiResponse<IndexEnhanceCatalog>>('/index-enhancement/catalog')
   return res.data.data
 }
-export async function ensureIndexEnhancePresets(portfolio_strategy_id?: number) {
+export async function getIndexEnhancePresets(index_code?: string) {
+  const res = await api.get<ApiResponse<IndexEnhancePreset[]>>('/index-enhancement/presets',
+    { params: index_code ? { index_code } : undefined })
+  return res.data.data
+}
+export async function ensureIndexEnhancePresets(portfolio_strategy_id?: number, index_code?: string) {
   const res = await api.post<ApiResponse<IndexEnhanceConfig[]>>('/index-enhancement/presets/ensure',
-    { portfolio_strategy_id })
+    { portfolio_strategy_id, index_code })
   return res.data.data
 }
 export async function runIndexEnhanceBatch(req: {

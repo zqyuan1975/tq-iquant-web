@@ -14,6 +14,7 @@ from sqlalchemy.orm import Session
 
 from core.api.response import err, ok
 from core.db import get_db
+from core.engine.index_enhancement_catalog import get_category
 from core.services import index_enhancement as svc
 
 router = APIRouter(prefix="/api/index-enhancement", tags=["index-enhancement"])
@@ -22,9 +23,11 @@ router = APIRouter(prefix="/api/index-enhancement", tags=["index-enhancement"])
 class ConfigBody(BaseModel):
     name: str
     portfolio_strategy_id: int
-    etf_code: str = "512500.SH"
-    benchmark_index: str = "000905.SH"
-    total_return_index: str | None = "H00905.CSI"
+    # 指数类别（000905 / 000300 / 000852 …）：留空时沿用显式代码或中证500默认
+    index_code: str | None = None
+    etf_code: str | None = None
+    benchmark_index: str | None = None
+    total_return_index: str | None = None
     core_weight: float = 0.8
     rebalance_mode: str = "threshold"
     rebalance_threshold: float = 0.02
@@ -43,6 +46,7 @@ class RunBody(BaseModel):
 
 class PresetBody(BaseModel):
     portfolio_strategy_id: int | None = None
+    index_code: str = "000905"
 
 
 class BatchRunBody(BaseModel):
@@ -51,17 +55,33 @@ class BatchRunBody(BaseModel):
     end_date: date
 
 
+def _config_payload(body: ConfigBody) -> dict:
+    data = body.model_dump()
+    if data.get("index_code") is None:
+        data.pop("index_code", None)
+    return data
+
+
+@router.get("/catalog")
+def list_catalog(db: Session = Depends(get_db)):
+    """可选的指增指数类别 + 经 TQ 实测核验的对应 ETF 品种 + 平台指数池匹配。"""
+    return ok(svc.index_catalog(db))
+
+
 @router.get("/presets")
-def list_presets():
-    """讨论定稿的四档核心:卫星预设参数（9:1 / 8:2 / 7.5:2.5 / 7:3）。"""
-    return ok(svc.preset_configs())
+def list_presets(index_code: str = "000905"):
+    """指定指数类别的四档核心:卫星预设参数（9:1 / 8:2 / 7.5:2.5 / 7:3）。"""
+    if get_category(index_code) is None:
+        return err(400, "指数类别 %s 暂无可核验的场内 ETF 映射" % index_code)
+    return ok(svc.preset_configs(index_code))
 
 
 @router.post("/presets/ensure")
 def deploy_presets(body: PresetBody, db: Session = Depends(get_db)):
-    """幂等部署四档预设配置；同名配置对齐 daily 再平衡与 hybrid 卫星口径。"""
+    """幂等部署指定指数类别的四档预设；同名配置对齐 daily 再平衡与 hybrid 卫星口径。"""
     try:
-        return ok(svc.ensure_preset_configs(db, body.portfolio_strategy_id))
+        return ok(svc.ensure_preset_configs(
+            db, body.portfolio_strategy_id, body.index_code))
     except ValueError as exc:
         return err(400, str(exc))
 
@@ -79,13 +99,13 @@ def get_config(config_id: int, db: Session = Depends(get_db)):
 
 @router.post("/configs")
 def create_config(body: ConfigBody, db: Session = Depends(get_db)):
-    data, error = svc.create_config(db, body.model_dump())
+    data, error = svc.create_config(db, _config_payload(body))
     return err(*error) if error else ok(data)
 
 
 @router.put("/configs/{config_id}")
 def update_config(config_id: int, body: ConfigBody, db: Session = Depends(get_db)):
-    data, error = svc.update_config(db, config_id, body.model_dump())
+    data, error = svc.update_config(db, config_id, _config_payload(body))
     return err(*error) if error else ok(data)
 
 

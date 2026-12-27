@@ -18,11 +18,24 @@
       <div class="ie-preset-head">
         <div>
           <div class="ie-card-title" style="margin-bottom:4px">建议四档 · 核心 ETF : 公式1动态卫星</div>
-          <p class="ie-hint">512500.SH 核心（daily 再平衡防漂移）+ 公式1 hybrid 卫星；档位来自研究风险预算（docs/plans/0024 §7.4，TE≤5%），线上真实表现以批量回测对比为准。</p>
+          <p class="ie-hint">
+            {{ presetCategory?.default_etf || '512500.SH' }} 核心（daily 再平衡防漂移）+
+            {{ presetCategory?.name || '中证500' }} 基准 + hybrid 卫星；档位来自研究风险预算（docs/plans/0024 §7.4，TE≤5%），线上真实表现以批量回测对比为准。
+          </p>
+          <p class="ie-hint" data-test="ie-catalog-note">{{ catalog?.note || '价格指数基准（不含分红再投）；ETF 后复权含分红，主动收益含股息差。' }}</p>
         </div>
-        <button class="btn btn-primary" data-test="ie-deploy-presets" :disabled="deploying" @click="deployPresets">
-          {{ deploying ? '部署中…' : '一键部署四档' }}
-        </button>
+        <div class="ie-preset-actions">
+          <label class="ie-inline-label">指增指数类别
+            <select v-model="presetIndexCode" data-test="ie-preset-index" @change="reloadPresets()">
+              <option v-for="c in categories" :key="c.index_code" :value="c.index_code">
+                {{ c.name }}（{{ c.default_etf }}）
+              </option>
+            </select>
+          </label>
+          <button class="btn btn-primary" data-test="ie-deploy-presets" :disabled="deploying" @click="deployPresets">
+            {{ deploying ? '部署中…' : '一键部署四档' }}
+          </button>
+        </div>
       </div>
       <div class="ie-preset-grid">
         <div v-for="p in presets" :key="p.tier" class="ie-preset-card" :class="{ ready: deployedTiers.has(p.tier) }"
@@ -253,6 +266,9 @@
           <p v-if="benchmarkTruncated" class="ie-hint">
             主口径基准（全收益）仅有效至 {{ m.benchmark_valid_until }}，本次区间在该日截断；价格指数对照见上。
           </p>
+          <p v-if="m.warnings?.length" class="ie-warn" data-test="ie-metrics-warnings">
+            {{ m.warnings.join('；') }}
+          </p>
           <p class="ie-hint">口径：{{ m.caliber }}。累计超额 = 组合累计收益 − 基准累计收益；超额净值 = 归一组合净值 ÷ 归一基准净值。卫星回测记录 #{{ detail.satellite_record_id }} 可在「回测管理」中查看成交与退出原因统计。</p>
         </div>
 
@@ -285,6 +301,13 @@
         <div class="ie-card-title">{{ editingId ? '编辑指增配置' : '新建指增配置' }}</div>
         <div class="ie-form">
           <label>配置名称<input v-model="configForm.name" data-test="ie-cfg-name" placeholder="如：中证500指增" /></label>
+          <label>指增指数类别（平台指数池 + 已核验 ETF）
+            <select v-model="configForm.index_code" data-test="ie-cfg-index" @change="onCategoryChange">
+              <option v-for="c in categories" :key="c.index_code" :value="c.index_code">
+                {{ c.name }}（{{ c.benchmark_index }} · {{ c.default_etf }}）
+              </option>
+            </select>
+          </label>
           <label>卫星组合（既有组合策略）
             <select v-model.number="configForm.portfolio_strategy_id" data-test="ie-cfg-ps">
               <option :value="0">请选择</option>
@@ -292,10 +315,21 @@
             </select>
           </label>
           <div class="ie-inline">
-            <label>核心 ETF<input v-model="configForm.etf_code" data-test="ie-cfg-etf" placeholder="512500.SH" /></label>
+            <label>核心 ETF
+              <select v-model="configForm.etf_code" data-test="ie-cfg-etf" @change="onEtfChange">
+                <option v-for="e in configEtfOptions" :key="e.code" :value="e.code">
+                  {{ e.name }}（{{ e.code }} · TE {{ (e.te * 100).toFixed(2) }}%）
+                </option>
+                <option v-if="!configEtfOptions.some((e) => e.code === configForm.etf_code)" :value="configForm.etf_code">
+                  自定义（{{ configForm.etf_code }}）
+                </option>
+              </select>
+            </label>
             <label>主基准<input v-model="configForm.benchmark_index" placeholder="000905.SH" /></label>
-            <label>全收益对照<input v-model="configForm.total_return_index" placeholder="H00905.CSI（可空）" /></label>
+            <label>全收益对照（可空）<input v-model="configForm.total_return_index" placeholder="留空=价格指数基准" /></label>
           </div>
+          <p v-if="configCategory?.note" class="ie-hint" data-test="ie-cfg-cat-note">{{ configCategory.note }}</p>
+          <p v-if="poolMismatchWarning" class="ie-warn" data-test="ie-cfg-pool-warn">{{ poolMismatchWarning }}</p>
           <div class="ie-inline">
             <label>核心目标权重 (0~1)<input v-model.number="configForm.core_weight" type="number" step="0.05" min="0" max="1" data-test="ie-cfg-weight" /></label>
             <div class="ie-quick-tier">
@@ -348,9 +382,10 @@ import { computed, onMounted, reactive, ref } from 'vue'
 import { useRoute } from 'vue-router'
 import {
   createIndexEnhanceConfig, deleteIndexEnhanceConfig, ensureIndexEnhancePresets,
-  getIndexEnhanceConfigs, getIndexEnhancePresets, getIndexEnhanceRun,
+  getIndexEnhanceCatalog, getIndexEnhanceConfigs, getIndexEnhancePresets, getIndexEnhanceRun,
   getIndexEnhanceRuns, getPortfolios, runIndexEnhance, runIndexEnhanceBatch,
   takeLastApiWarnings, updateIndexEnhanceConfig,
+  type IndexEnhanceCatalog, type IndexEnhanceCategory,
   type IndexEnhanceConfig, type IndexEnhanceConfigInput, type IndexEnhancePreset,
   type IndexEnhanceRun, type PortfolioItem,
 } from '../api'
@@ -378,6 +413,23 @@ const route = useRoute()
 
 const configs = ref<IndexEnhanceConfig[]>([])
 const presets = ref<IndexEnhancePreset[]>([])
+const catalog = ref<IndexEnhanceCatalog | null>(null)
+const categories = computed<IndexEnhanceCategory[]>(() => catalog.value?.categories || [])
+const presetIndexCode = ref('000905')
+const presetCategory = computed(() => categories.value.find(
+  (c) => c.index_code === presetIndexCode.value) || null)
+const configCategory = computed(() => categories.value.find(
+  (c) => c.index_code === configForm.index_code) || null)
+const configEtfOptions = computed(() => configCategory.value?.etfs || [])
+const poolMismatchWarning = computed(() => {
+  const cat = configCategory.value
+  const psId = configForm.portfolio_strategy_id
+  if (!cat || !psId) return ''
+  const p = portfolios.value.find((x) => Number(x.id) === Number(psId)) as any
+  const poolCode = String(p?.stock_pool_code || p?.pool_code || p?.index_code || '').toUpperCase()
+  if (!poolCode || poolCode.slice(0, 6) === cat.index_code) return ''
+  return `卫星组合「${p?.name || psId}」的股票池（${poolCode}）与所选指数 ${cat.name}（${cat.index_code}）不一致，合成结果含风格/成分偏离。`
+})
 const portfolios = ref<PortfolioItem[]>([])
 const runs = ref<IndexEnhanceRun[]>([])
 const detail = ref<IndexEnhanceRun | null>(null)
@@ -396,13 +448,35 @@ const runForm = reactive({
   end_date: '2026-12-18',
 })
 const emptyConfig = (): IndexEnhanceConfigInput => ({
-  name: '', portfolio_strategy_id: 0, etf_code: '512500.SH',
+  name: '', portfolio_strategy_id: 0, index_code: '000905',
+  etf_code: '512500.SH',
   benchmark_index: '000905.SH', total_return_index: 'H00905.CSI',
   core_weight: 0.8, rebalance_mode: 'daily', rebalance_threshold: 0.02,
   satellite_exit_mode: 'hybrid', satellite_time_stop_bars: 20,
   etf_commission_rate: 0.00025, etf_slippage: 0.0002, enabled: true,
 })
 const configForm = reactive<IndexEnhanceConfigInput>(emptyConfig())
+
+function onCategoryChange() {
+  const cat = configCategory.value
+  if (!cat) return
+  configForm.benchmark_index = cat.benchmark_index
+  configForm.etf_code = cat.default_etf
+  // 仅中证500 保留历史 H00905.CSI 默认（本地无该序列时编排层会自动回退）；
+  // 其它类别留空，避免把 500 的全收益指数错配到别的指数上
+  configForm.total_return_index = cat.index_code === '000905' ? 'H00905.CSI' : null
+  if (!configForm.name || /指增\s*\d/.test(configForm.name)) {
+    configForm.name = `${cat.name}指增 8:2（核心:卫星）`
+  }
+}
+function onEtfChange() {
+  // 用户手选 ETF 后不清空指数类别；仅在 ETF 不属于当前类别时提示
+}
+async function reloadPresets(code?: string) {
+  try {
+    presets.value = await getIndexEnhancePresets(code || presetIndexCode.value) || []
+  } catch { /* 下拉切换失败不阻断页面 */ }
+}
 // 停用的历史口径配置不占栏目（其运行记录仍保留在下方历史列表中）
 const sortedConfigs = computed(() => configs.value
   .filter((c) => c.enabled !== false)
@@ -416,13 +490,16 @@ async function loadAll() {
   error.value = ''
   warnings.value = takeLastApiWarnings()
   try {
-    const [cs, ps, rs, pres] = await Promise.all([
-      getIndexEnhanceConfigs(), getPortfolios(), getIndexEnhanceRuns(), getIndexEnhancePresets(),
+    const [cs, ps, rs, pres, cat] = await Promise.all([
+      getIndexEnhanceConfigs(), getPortfolios(), getIndexEnhanceRuns(),
+      getIndexEnhancePresets(presetIndexCode.value),
+      typeof getIndexEnhanceCatalog === 'function' ? getIndexEnhanceCatalog() : Promise.resolve(null),
     ])
     configs.value = cs || []
     portfolios.value = ps || []
     runs.value = rs || []
     presets.value = pres || []
+    catalog.value = cat
     if (!selectedConfigId.value && configs.value.length) {
       selectedConfigId.value = sortedConfigs.value[0].id
     }
@@ -440,7 +517,14 @@ onMounted(loadAll)
 
 function openConfig(c?: IndexEnhanceConfig) {
   editingId.value = c?.id ?? null
-  Object.assign(configForm, c ? { ...c } : emptyConfig())
+  const base = c ? { ...c } : emptyConfig()
+  if (c) {
+    // 由基准/ETF 反查指数类别，保证编辑弹窗的下拉与既有配置一致
+    const matched = categories.value.find((x) => x.benchmark_index === c.benchmark_index)
+      || categories.value.find((x) => x.etfs.some((e) => e.code === c.etf_code))
+    base.index_code = matched?.index_code || '000905'
+  }
+  Object.assign(configForm, base)
   configModal.value = true
 }
 
@@ -465,7 +549,8 @@ async function deployPresets() {
   deploying.value = true
   try {
     const psId = configs.value[0]?.portfolio_strategy_id || portfolios.value[0]?.id
-    await ensureIndexEnhancePresets(psId)
+    await ensureIndexEnhancePresets(psId, presetIndexCode.value)
+    await reloadPresets(presetIndexCode.value)
     await loadAll()
     if (presetConfigIds.value.length) selectedConfigId.value = presetConfigIds.value[0]
   } catch (e: any) {
@@ -670,6 +755,9 @@ const tone = (v: number | null | undefined) => v === null || v === undefined ? '
 .ie-warn { background: var(--hover-bg); color: var(--ink); padding: 8px 14px; border-radius: 8px; margin-bottom: 14px; font-size: 12px; }
 .ie-presets { border-left: 3px solid var(--accent); }
 .ie-preset-head { display: flex; justify-content: space-between; align-items: flex-start; gap: 12px; flex-wrap: wrap; margin-bottom: 10px; }
+.ie-preset-actions { display: flex; align-items: flex-end; gap: 10px; flex-wrap: wrap; }
+.ie-inline-label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--ink-faint); }
+.ie-inline-label select { min-width: 240px; }
 .ie-preset-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(190px, 1fr)); gap: 10px; }
 .ie-preset-card { border: 1px solid var(--border); border-radius: 8px; padding: 10px 12px; background: var(--card-bg); }
 .ie-preset-card.ready { border-color: var(--accent); background: var(--accent-light); }

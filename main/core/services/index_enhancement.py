@@ -24,6 +24,10 @@ from core.engine.index_enhancement import (
     PRESET_TIERS, compose_core_satellite, derive_relative_metrics,
     normalize_config, tier_label,
 )
+from core.engine.index_enhancement_catalog import (
+    catalog, category_of_benchmark, get_category, resolve_category_defaults,
+    unsupported_categories,
+)
 from core.models import (
     BacktestRecord, IndexEnhancementConfig, IndexEnhancementRun, PortfolioStrategy,
 )
@@ -131,17 +135,47 @@ def create_config(db: Session, data: dict) -> tuple[Optional[dict], Optional[tup
     return serialize_config(row), None
 
 
-def preset_configs() -> list[dict]:
-    """研究定稿四档「核心 ETF : 公式1动态卫星」模板（不写库）。"""
+def index_catalog(db: Session) -> dict:
+    """指数增强可选指数类别与 ETF 目录（附平台股池匹配状态，只读）。"""
+    from core.models import StockPool
+
+    pools = {
+        str(r.index_code or r.code): {
+            "pool_id": r.id, "pool_name": r.name,
+            "member_count": r.member_count,
+            "synced_at": r.synced_at.isoformat() if r.synced_at else None,
+        }
+        for r in db.query(StockPool).filter(
+            StockPool.index_code.isnot(None), StockPool.dynamic_membership == 1
+        ).all()
+    }
+    cats = catalog()
+    for c in cats:
+        c["pool"] = pools.get(c["index_code"])
+    return {
+        "categories": cats,
+        "unsupported": unsupported_categories(),
+        "benchmark_caliber": "price",
+        "note": "TQ 本地 vipdoc 无 H*.CSI 全收益序列，主基准为价格指数；"
+                "ETF 核心按后复权含分红再投，主动收益含约 2%~3%/年股息差。",
+    }
+
+
+def preset_configs(index_code: str = "000905") -> list[dict]:
+    """研究定稿四档「核心 ETF : 动态卫星」模板（不写库），可指定指数类别。"""
+    defaults = resolve_category_defaults(index_code)
+    cat = get_category(index_code)
+    index_name = (cat or {}).get("name", "中证500")
     out = []
     for label, w in PRESET_TIERS:
         out.append({
             "tier": label,
-            "name": "中证500指增 %s（核心:卫星）" % label,
+            "index_code": defaults["index_code"],
+            "name": "%s指增 %s（核心:卫星）" % (index_name, label),
             "core_weight": w,
-            "etf_code": "512500.SH",
-            "benchmark_index": "000905.SH",
-            "total_return_index": "H00905.CSI",
+            "etf_code": defaults["etf_code"],
+            "benchmark_index": defaults["benchmark_index"],
+            "total_return_index": defaults["total_return_index"],
             "rebalance_mode": "daily",
             "rebalance_threshold": 0.02,
             "satellite_exit_mode": "hybrid",
@@ -163,17 +197,20 @@ def _default_preset_portfolio_id(db: Session) -> Optional[int]:
     return first.id if first is not None else None
 
 
-def ensure_preset_configs(db: Session, portfolio_strategy_id: Optional[int] = None) -> list[dict]:
-    """幂等部署四档指增预设（9:1 / 8:2 / 7.5:2.5 / 7:3）。
+def ensure_preset_configs(db: Session, portfolio_strategy_id: Optional[int] = None,
+                          index_code: str = "000905") -> list[dict]:
+    """幂等部署指定指数类别的四档指增预设（9:1 / 8:2 / 7.5:2.5 / 7:3）。
 
     同名配置只校正研究口径参数（特别是把老 buy_hold 切到 daily 防核心权重漂移），
     不改动其卫星组合绑定与历史运行记录；新档位按指定/现有卫星组合创建。
     """
+    if get_category(index_code) is None:
+        raise ValueError("指数类别 %s 暂无可核验的场内 ETF 映射" % index_code)
     ps_id = portfolio_strategy_id or _default_preset_portfolio_id(db)
     if not ps_id or db.get(PortfolioStrategy, ps_id) is None:
         raise ValueError("卫星组合不存在，无法部署四档指增预设")
-    for preset in preset_configs():
-        data = {k: v for k, v in preset.items() if k != "tier"}
+    for preset in preset_configs(index_code):
+        data = {k: v for k, v in preset.items() if k not in ("tier", "index_code")}
         data["portfolio_strategy_id"] = ps_id
         row = (db.query(IndexEnhancementConfig)
                .filter_by(name=data["name"])
@@ -186,7 +223,8 @@ def ensure_preset_configs(db: Session, portfolio_strategy_id: Optional[int] = No
                     setattr(row, k, v)
     db.commit()
     by_name = {c["name"]: c for c in list_configs(db)}
-    return [by_name[p["name"]] for p in preset_configs() if p["name"] in by_name]
+    return [by_name[p["name"]] for p in preset_configs(index_code)
+            if p["name"] in by_name]
 
 
 def _satellite_params_key(raw: Optional[str]) -> str:
@@ -366,6 +404,29 @@ def _satellite_turnover(trades: list, equity: dict[date, float], years: float) -
     return sell_amount / avg / max(years, 1.0 / 365.25) if avg > 0 else 0.0
 
 
+def _satellite_pool_mismatch(db: Session, ps: PortfolioStrategy,
+                             cfg: IndexEnhancementConfig) -> Optional[str]:
+    """卫星组合股池与指增所选指数不一致时显式告警（不硬拦，保留自定义灵活性）。"""
+    from core.models import StockPool
+
+    cat = category_of_benchmark(cfg.benchmark_index, cfg.etf_code)
+    if cat is None or not ps.stock_pool_id:
+        return None
+    pool = db.get(StockPool, ps.stock_pool_id)
+    if pool is None:
+        return None
+    pool_code = str(pool.index_code or pool.code or "").upper()
+    if not pool_code:
+        return None
+    pool_code6 = pool_code[:6]
+    if pool_code6 == cat["index_code"]:
+        return None
+    return ("卫星组合「%s」绑定股池为 %s（%s），与所选指增指数 %s（%s）不一致："
+            "合成结果含风格/成分偏离，不等同于纯 %s 指数增强"
+            % (ps.name, pool.name, pool_code, cat["name"], cat["index_code"],
+               cat["name"]))
+
+
 def run_index_enhancement(db: Session, config_id: int,
                           start_date: date, end_date: date) -> dict:
     """同步编排一次指增回测（复用 run_backtest 主链路，返回 run dict）。
@@ -449,6 +510,18 @@ def run_index_enhancement(db: Session, config_id: int,
             bench_close = _truncate_stale_index(
                 closes.get(bench_code, {}),
                 price_close if cfg.total_return_index else None)
+            # 本地 vipdoc 不含 H*.CSI 全收益序列（如 H00905.CSI 在 2024/2025
+            # 均为空）：全收益基准无有效行情时透明回退价格指数并留痕，避免
+            # 中证500 默认四档预设一跑就报「ETF 或基准行情缺失」。
+            benchmark_fallback = None
+            if cfg.total_return_index and len(bench_close) < 2:
+                bench_code = cfg.benchmark_index
+                bench_close = price_close
+                benchmark_fallback = (
+                    "全收益基准 %s 无有效行情（TQ 本地数据不含该序列），"
+                    "已回退价格指数 %s；主动收益含约 2%%~3%%/年股息差"
+                    % (cfg.total_return_index, cfg.benchmark_index))
+                logger.warning("index enhancement: %s", benchmark_fallback)
             if not etf_open or not etf_close or not bench_close:
                 raise RuntimeError("ETF 或基准行情缺失，请检查代码与日期区间")
 
@@ -472,27 +545,36 @@ def run_index_enhancement(db: Session, config_id: int,
             )
             if not rows or "error" in metrics:
                 raise RuntimeError(metrics.get("error") or "核心-卫星合成失败")
+            has_tr = bool(cfg.total_return_index) and benchmark_fallback is None
+            cat = category_of_benchmark(cfg.benchmark_index, cfg.etf_code)
+            pool_mismatch = _satellite_pool_mismatch(db, ps, cfg)
             metrics.update({
                 "config_id": cfg.id,
                 "config_name": cfg.name,
                 "tier": tier_label(float(cfg.core_weight)),
+                "index_category": cat["index_code"] if cat else None,
+                "index_category_name": cat["name"] if cat else None,
                 "satellite_reused": satellite_reused,
                 "etf_code": cfg.etf_code,
-                # 主口径基准 = 全收益指数（未配置全收益代码时退回价格指数并标明口径）；
+                # 主口径基准 = 全收益指数（未配置/不可用则回退价格指数并标明口径）；
                 # 价格指数单列对照（老 run 的 benchmark_index 是价格指数，跨新旧
                 # run 比较先看 benchmark_caliber）
                 "benchmark_index": bench_code,
-                "benchmark_caliber": (
-                    "total_return" if cfg.total_return_index else "price"),
+                "benchmark_caliber": "total_return" if has_tr else "price",
                 "benchmark_source": (
-                    "total_return_index" if cfg.total_return_index else "benchmark_index"),
+                    "total_return_index" if has_tr else "benchmark_index"),
                 "benchmark_valid_until": dates[-1].isoformat(),
-                "compare_index": cfg.benchmark_index if cfg.total_return_index else None,
-                "compare_caliber": "price" if cfg.total_return_index else None,
+                "benchmark_fallback_reason": benchmark_fallback,
+                "compare_index": cfg.benchmark_index if has_tr else None,
+                "compare_caliber": "price" if has_tr else None,
                 "satellite_record_id": sat_record_id,
-                "caliber": "ETF 后复权含分红再投 + 卫星 exact 不复权公司行为记账；"
-                           "主基准为全收益指数（价格指数见对照）；"
-                           "T 日收盘决策、T+1 开盘再平衡；卫星账户按比例缩放",
+                "warnings": ([benchmark_fallback] if benchmark_fallback else [])
+                            + ([pool_mismatch] if pool_mismatch else []),
+                "caliber": (
+                    "ETF 后复权含分红再投 + 卫星 exact 不复权公司行为记账；"
+                    + ("主基准为全收益指数（价格指数见对照）" if has_tr
+                       else "主基准为价格指数（不含分红再投，主动收益含约 2%~3%/年股息差）")
+                    + "；T 日收盘决策、T+1 开盘再平衡；卫星账户按比例缩放"),
             })
 
             run = db.get(IndexEnhancementRun, run_id)

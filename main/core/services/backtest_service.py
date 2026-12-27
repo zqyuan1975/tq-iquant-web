@@ -425,6 +425,55 @@ PARTICIPATION_DEFAULT_BAR_SHARE = 0.004
 #: v3 物理上限：单切片 ≤ k × 该 bar 自身成交量（0=关闭）
 PARTICIPATION_DEFAULT_BAR_VOLUME_FACTOR = 1.0
 
+# 层 1 sqrt 容量模型生效默认值（v3 因果口径，仅 capacity_model=sqrt 使用）
+CAPACITY_DEFAULTS = {
+    "capacity_impact_k": Decimal("0.10"),
+    "capacity_daily_ratio_small": Decimal("0.005"),
+    "capacity_daily_ratio_large": Decimal("0.01"),
+    "capacity_5d_ratio_small": Decimal("0.015"),
+    "capacity_5d_ratio_large": Decimal("0.02"),
+    "capacity_large_turnover": Decimal("5000000000"),
+    "capacity_impact_base": Decimal("0"),
+    "capacity_impact_cap": Decimal("0.05"),
+    "capacity_slice_ttl_bars": 3,
+    "capacity_volume_caliber": "prev5d_avg",
+}
+_CAPACITY_DECIMAL_FIELDS = frozenset(k for k, v in CAPACITY_DEFAULTS.items()
+                                     if isinstance(v, Decimal))
+
+
+def resolve_capacity_effective(req, ps=None) -> dict:
+    """sqrt 容量模型生效参数：run 级显式 > 组合级列 > v3 默认。
+
+    仅 ``capacity_model == "sqrt"`` 时作用于 Portfolio；linear 路径完全不读。
+    """
+    def _get(name):
+        rv = getattr(req, name, None)
+        if rv is not None:
+            return rv
+        return getattr(ps, name, None) if ps is not None else None
+
+    out = {}
+    for name, default in CAPACITY_DEFAULTS.items():
+        val = _get(name)
+        if name in _CAPACITY_DECIMAL_FIELDS:
+            try:
+                dec = Decimal(str(val)) if val is not None else default
+            except (TypeError, ValueError, ArithmeticError):
+                dec = default
+            if not dec.is_finite():
+                dec = default
+            out[name] = dec
+        elif name == "capacity_slice_ttl_bars":
+            try:
+                out[name] = max(1, min(30, int(val))) if val is not None else default
+            except (TypeError, ValueError):
+                out[name] = default
+        else:
+            cal = str(val or "").strip().lower()
+            out[name] = cal if cal in ("prev5d_avg", "same_day_bar") else default
+    return out
+
 
 def resolve_participation(req, ps=None) -> dict:
     """参与率模型生效参数：run 级显式 > 组合级新列 > 关闭。
@@ -485,6 +534,12 @@ def resolve_participation(req, ps=None) -> dict:
         PARTICIPATION_DEFAULT_BAR_VOLUME_FACTOR)
     if not (0 <= bar_volume_factor <= 10):
         bar_volume_factor = PARTICIPATION_DEFAULT_BAR_VOLUME_FACTOR
+    policy_raw = (getattr(req, "participation_zero_volume_policy", None)
+                  if getattr(req, "participation_zero_volume_policy", None) is not None
+                  else getattr(ps, "participation_zero_volume_policy", None))
+    zero_volume_policy = str(policy_raw or "fallback_open").strip().lower()
+    if zero_volume_policy not in ("fallback_open", "reject"):
+        zero_volume_policy = "fallback_open"
     return {
         "enabled": enabled,
         "source": source,
@@ -494,6 +549,7 @@ def resolve_participation(req, ps=None) -> dict:
         "min_slice_amount": max(0.0, min_slice),
         "bar_share": bar_share,
         "bar_volume_factor": bar_volume_factor,
+        "zero_volume_policy": zero_volume_policy,
     }
 
 
@@ -1897,7 +1953,8 @@ def build_params_snapshot(ps, dividend_mode: str = "exact",
     payload["equity_cap_mode"] = (
         equity_cap_mode if equity_cap_mode in ("cap", "distribute") else "cap")
     # 容量模型版本（2026-11-19 层 1）：v1=旧口径（4% 成交量闸门/固定单笔上限）；
-    # v2-sqrt-…=参与率 + sqrt 冲击 + 残量顺延。改模型/改 k 都会改变结果数值，
+    # v3-sqrt-…=因果预算 + sqrt 冲击 + 残量按交易日顺延（含全部生效参数）。
+    # 改模型/改任一 sqrt 参数都会改变结果数值，
     # 老记录缺该键即 v1，跨记录比较先看此项。
     payload["capacity_model_version"] = capacity_model_version or "v1"
     for name, val in (
@@ -7583,6 +7640,9 @@ def _cap_advice(binding: dict, max_equity, position_sizing: str,
             suggestions.append(
                 "或把 single_open_ratio 降到 ≤ %s（按区间最高权益 %s 元计）"
                 % (_fmt_pct(new_ratio * 100, 2), _fmt_cap_yuan(max_equity)))
+    suggestions.append(
+        "可选：启用参与率模型并把本次 max_order_amount 置 0，"
+        "由分钟 VWAP 参与率派生单笔容量（不再按固定金额封顶）")
     return suggestions
 
 
@@ -8017,6 +8077,11 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
     # 故参与率开启时只允许 exact；非 exact 在取数/落库之前直接拒绝（路由层转 400），
     # 绝不静默按错配口径跑出一份看似正常的账面结果。
     _p_cfg = resolve_participation(req, ps)
+    if _p_cfg["enabled"] and getattr(req, "capacity_model", None) == "sqrt":
+        raise ValueError(
+            "capacity_model=sqrt 与每日参与率二选一，不可同时开启："
+            "请关闭每日参与率（本次 daily_participation_enabled=false），"
+            "或把容量模型设为 linear")
     if _p_cfg["enabled"] and dividend_mode != "exact":
         raise ValueError(
             "每日参与率模型只支持 dividend_mode=exact（不复权真实价 + 公司行为记账）："
@@ -8060,22 +8125,20 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
     # 版本串写入 params_snapshot；k 变化也会改变结果数值。
     _cap_model_req = getattr(req, "capacity_model", None)
     capacity_model = _cap_model_req if _cap_model_req in ("linear", "sqrt") else "linear"
-    _cap_k_req = getattr(req, "capacity_impact_k", None)
-    try:
-        capacity_impact_k = (Decimal(str(_cap_k_req))
-                             if _cap_k_req is not None else None)
-    except (TypeError, ValueError, ArithmeticError):
-        capacity_impact_k = None
+    capacity_params = resolve_capacity_effective(req, ps)
     capacity_version = "v1"
     if capacity_model == "sqrt":
         capacity_version = capacity_version_of(
             "sqrt",
-            daily_small=Decimal("0.005"),
-            daily_large=Decimal("0.01"),
-            five_day_small=Decimal("0.015"),
-            five_day_large=Decimal("0.02"),
-            impact_k=(capacity_impact_k
-                      if capacity_impact_k is not None else Decimal("0.10")),
+            daily_small=capacity_params["capacity_daily_ratio_small"],
+            daily_large=capacity_params["capacity_daily_ratio_large"],
+            five_day_small=capacity_params["capacity_5d_ratio_small"],
+            five_day_large=capacity_params["capacity_5d_ratio_large"],
+            impact_k=capacity_params["capacity_impact_k"],
+            impact_base=capacity_params["capacity_impact_base"],
+            impact_cap=capacity_params["capacity_impact_cap"],
+            ttl_days=capacity_params["capacity_slice_ttl_bars"],
+            volume_caliber=capacity_params["capacity_volume_caliber"],
         )
     # 日末 peak 保护（默认关；纯 1d 行为不变）
     daily_close_peak_enabled = bool(
@@ -8429,8 +8492,9 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         # 层 1 容量模型（run 级，仅本轮内存生效）：sqrt 时启用参与率预算 +
         # sqrt 冲击 + 残量顺延，并停用旧 4% 成交量闸门的双重约束（引擎内互斥）。
         portfolio.capacity_model = capacity_model
-        if capacity_impact_k is not None:
-            portfolio.capacity_impact_k = capacity_impact_k
+        if capacity_model == "sqrt":
+            for _k, _v in capacity_params.items():
+                setattr(portfolio, _k, _v)
         # 每日参与率 + 跨日累积（2026-12-23，默认关）：run 级显式 > 组合级新列。
         # 关闭时不改任何字段 → 引擎不建 book、不读分钟文件，撮合逐位等于旧行为。
         # ``_p_cfg`` 已在取数前算好（参与率 × 复权口径互斥校验），此处直接复用。
@@ -8446,6 +8510,8 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         portfolio.participation_max_days = int(_p_cfg["max_days"])
         portfolio.participation_min_slice_amount = Decimal(
             str(_p_cfg["min_slice_amount"]))
+        if _p_cfg["enabled"]:
+            portfolio.participation_zero_volume_policy = _p_cfg["zero_volume_policy"]
         _minute_root = resolve_minute_root() if _p_cfg["enabled"] else None
         portfolio.minute_root = _minute_root
         if _p_cfg["enabled"]:
@@ -9088,22 +9154,20 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
     # 层 1 容量模型 run 级覆盖（None/非法 → linear=旧口径）
     _cap_model_req = getattr(req, "capacity_model", None)
     capacity_model = _cap_model_req if _cap_model_req in ("linear", "sqrt") else "linear"
-    _cap_k_req = getattr(req, "capacity_impact_k", None)
-    try:
-        capacity_impact_k = (Decimal(str(_cap_k_req))
-                             if _cap_k_req is not None else None)
-    except (TypeError, ValueError, ArithmeticError):
-        capacity_impact_k = None
+    capacity_params = resolve_capacity_effective(req, portfolios[0] if portfolios else None)
     capacity_version = "v1"
     if capacity_model == "sqrt":
         capacity_version = capacity_version_of(
             "sqrt",
-            daily_small=Decimal("0.005"),
-            daily_large=Decimal("0.01"),
-            five_day_small=Decimal("0.015"),
-            five_day_large=Decimal("0.02"),
-            impact_k=(capacity_impact_k
-                      if capacity_impact_k is not None else Decimal("0.10")),
+            daily_small=capacity_params["capacity_daily_ratio_small"],
+            daily_large=capacity_params["capacity_daily_ratio_large"],
+            five_day_small=capacity_params["capacity_5d_ratio_small"],
+            five_day_large=capacity_params["capacity_5d_ratio_large"],
+            impact_k=capacity_params["capacity_impact_k"],
+            impact_base=capacity_params["capacity_impact_base"],
+            impact_cap=capacity_params["capacity_impact_cap"],
+            ttl_days=capacity_params["capacity_slice_ttl_bars"],
+            volume_caliber=capacity_params["capacity_volume_caliber"],
         )
 
     # 每个组合的策略列表 / 装配 / 口径组件（全在写库前完成：取数或门控失败
@@ -9186,8 +9250,9 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
             _industry_enabled = True
         # 层 1 容量模型（run 级；各组合共享同一 CapacityBudget 实现跨策略聚合）
         portfolio.capacity_model = capacity_model
-        if capacity_impact_k is not None:
-            portfolio.capacity_impact_k = capacity_impact_k
+        if capacity_model == "sqrt":
+            for _k, _v in resolve_capacity_effective(req, ps).items():
+                setattr(portfolio, _k, _v)
         # 市场多空门控：run 级三态覆盖（None=跟随组合；策略 on 可单独启用）
         _gate_req = getattr(req, "market_gate_enabled", None)
         gate_enabled = gate_enabled_for(ps, strategies, _gate_req)

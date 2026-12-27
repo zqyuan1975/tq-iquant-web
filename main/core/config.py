@@ -446,7 +446,11 @@ def _defaults() -> dict:
             # offline_buy_blocked 决策事件；卖出（风控止损/止盈/移动止损/时间止损/
             # 公式卖出）不受影响照常报单。通道恢复后自动放行，无需人工干预。
             # 显式 false = 行为与改动前一致（只告警，照常下单）。
-            "channel_offline": {"block_buys": True},
+            # exempt_external_signals（XB-3，默认 True）：外部文件信号不依赖 TQ
+            # 行情生成，watchdog 在「尚无已闭合 1m bar」时用启动时刻兜底算出的
+            # market_data_stalled 不应把 external_file 买单全灭；客户端掉线 /
+            # 桥不可达 / 执行停滞等真实离线仍照常停买。显式 false = 旧行为。
+            "channel_offline": {"block_buys": True, "exempt_external_signals": True},
             # 2026-11-26（方案 B）：盘后对账重锚。交易日收盘后把基准/昨收/末值对齐到
             # 当日真实总资产，峰值取 max(旧峰值, 当前净值) 不回撤，用于把人工干预或
             # 外部成交造成的真实-虚拟偏差每天归零。默认关闭；仅当当日账户快照存在且
@@ -1266,6 +1270,32 @@ def channel_offline_block_buys(cfg: Optional[dict] = None) -> bool:
             return value.strip().lower() not in ("0", "false", "no", "off")
         return bool(value)
     except Exception:  # noqa: BLE001 — 配置坏了不阻断交易（按默认开处理）
+        return True
+
+
+def channel_offline_exempt_external_signals(cfg: Optional[dict] = None) -> bool:
+    """外部文件信号买单是否豁免「行情停滞」误判（``live.channel_offline.exempt_external_signals``）。
+
+    XB-3 口径：外部预警文件自带价格与触发时间，信号链路不依赖 TQ 行情；
+    ``EngineWatchdog`` 用会话启动时刻兜底推导的 ``market_data_stalled`` 属于
+    行情新鲜度假警，不能据此拦掉全部 ``external_file`` 买单。
+    **默认 True，键缺失按豁免处理**；显式 false 恢复旧行为（全部停买）。
+    真实通道故障（client_offline / bridge_unreachable / execution_stalled）
+    不受豁免影响，仍由 ``block_buys`` 停买。
+    """
+    try:
+        cfg = load_config() if cfg is None else cfg
+        live = (cfg or {}).get("live") or {}
+        section = live.get("channel_offline") if isinstance(live, dict) else None
+        if not isinstance(section, dict):
+            return True
+        value = section.get("exempt_external_signals", True)
+        if value is None:
+            return True
+        if isinstance(value, str):
+            return value.strip().lower() not in ("0", "false", "no", "off")
+        return bool(value)
+    except Exception:  # noqa: BLE001 — 配置坏了按默认豁免，避免误杀外部信号
         return True
 
 

@@ -22,7 +22,9 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
-from core.config import channel_offline_block_buys
+from core.config import (
+    channel_offline_block_buys, channel_offline_exempt_external_signals,
+)
 from core.engine.bar_poller import BarPoller
 from core.engine.event import OrderEvent, TradeEvent
 from core.engine.live.engine_watchdog import EngineWatchdog
@@ -153,6 +155,7 @@ def _engine(factory, port, disp):
     engine._snapshot_synth = SimpleNamespace(last_completed_at=NOW)
     # 开关不读用户真实 config.yaml：显式固定，避免环境差异
     engine._channel_offline_block_cfg = True
+    engine._channel_offline_exempt_cfg = False  # 本文件旧用例锁定「全部停买」口径
     return engine
 
 
@@ -333,3 +336,72 @@ def test_config_accessor_defaults_to_blocking_when_key_missing():
         {"live": {"channel_offline": {"block_buys": False}}}) is False
     assert channel_offline_block_buys(
         {"live": {"channel_offline": {"block_buys": "false"}}}) is False
+
+
+# ---------------------------------------------------------------- 5. XB-3 外部信号豁免
+
+def test_external_buy_exempt_from_market_data_stalled_false_alarm():
+    """外部预警文件自带价格与时间，行情停滞误判不得拦掉 external_file 买单。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio()
+    disp = _StubDispatcher()
+    engine = _engine(factory, port, disp)
+    engine._channel_offline_exempt_cfg = True
+    engine._channel_offline = {
+        "active": True, "rule": "market_data_stalled", "channel": "tdx_tq",
+        "seconds": STALL_SECONDS, "since": NOW, "message": "行情停滞",
+    }
+    db = factory()
+
+    engine._submit_one_order(db, port, _order(external=True), "1m", emit_signal=False)
+    assert [o.trade_type for o in disp.placed] == [TradeType.BUY]
+    engine._drain_decisions(db, port)
+    assert _offline_rows(db) == []
+    db.close()
+
+
+def test_external_buy_still_blocked_on_real_channel_offline():
+    """真实通道故障（客户端掉线/桥不可达）仍停买，豁免只针对行情停滞假警。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio()
+    disp = _StubDispatcher()
+    engine = _engine(factory, port, disp)
+    engine._channel_offline_exempt_cfg = True
+    engine._channel_offline = {
+        "active": True, "rule": "client_offline", "channel": "tdx_tq",
+        "seconds": STALL_SECONDS, "since": NOW, "message": "客户端掉线",
+    }
+    db = factory()
+
+    engine._submit_one_order(db, port, _order(external=True), "1m", emit_signal=False)
+    assert disp.placed == []
+    engine._drain_decisions(db, port)
+    rows = _offline_rows(db)
+    assert len(rows) == 1 and "来源=external_file" in (rows[0].message or "")
+    db.close()
+
+
+def test_watchdog_uptime_basis_not_false_alarm_for_external_signal_session():
+    """外部信号会话「尚无已闭合 1m bar」时不得用启动时刻兜底判停滞。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio()
+    engine = _engine(factory, port, _StubDispatcher())
+    engine._signal_source = SimpleNamespace(formula_names={"批量测试-外部买入"})
+    engine._snapshot_synth = SimpleNamespace(last_completed_at=None)
+    rec = _Recorder()
+    wd = _watchdog(engine, persist_fn=rec)
+
+    wd.scan()
+    assert engine._channel_offline is None
+    assert rec.rows == []
+
+
+def test_exempt_config_defaults_to_true_and_honors_false():
+    assert channel_offline_exempt_external_signals({}) is True
+    assert channel_offline_exempt_external_signals({"live": {}}) is True
+    assert channel_offline_exempt_external_signals(
+        {"live": {"channel_offline": {}}}) is True
+    assert channel_offline_exempt_external_signals(
+        {"live": {"channel_offline": {"exempt_external_signals": False}}}) is False
+    assert channel_offline_exempt_external_signals(
+        {"live": {"channel_offline": {"exempt_external_signals": "0"}}}) is False

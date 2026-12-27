@@ -17,6 +17,7 @@ SWITCH_CAPITAL_POOL = "capital_pool_enabled"
 SWITCH_PAIRING = "pairing_enabled"
 SWITCH_LOAN_MODEL = "loan_model_enabled"
 SWITCH_CASH_OUTLET = "cash_outlet_enabled"
+SWITCH_A4_BUDGET_SHADOW = "a4_budget_shadow_enabled"
 
 # ---- 版本（0021 A5 将写入快照/事件；A1 先定义常量）-----------------------
 CAPITAL_POOL_VERSION = "capital-pool-a1"
@@ -61,6 +62,8 @@ class CapitalPoolSwitches:
     pairing_enabled: bool = False
     loan_model_enabled: bool = False
     cash_outlet_enabled: bool = False
+    # A4 实盘影子模式（默认关）：只观测推导额度与实际预算差异，不拦单
+    a4_budget_shadow_enabled: bool = False
 
     @classmethod
     def from_config(cls, cfg: Optional[Dict[str, Any]]) -> "CapitalPoolSwitches":
@@ -81,6 +84,7 @@ class CapitalPoolSwitches:
             pairing_enabled=_on("pairing_enabled"),
             loan_model_enabled=_on("loan_model_enabled"),
             cash_outlet_enabled=_on("cash_outlet_enabled"),
+            a4_budget_shadow_enabled=_on(SWITCH_A4_BUDGET_SHADOW),
         )
 
     def to_dict(self) -> Dict[str, bool]:
@@ -89,6 +93,7 @@ class CapitalPoolSwitches:
             "pairing_enabled": self.pairing_enabled,
             "loan_model_enabled": self.loan_model_enabled,
             "cash_outlet_enabled": self.cash_outlet_enabled,
+            "a4_budget_shadow_enabled": self.a4_budget_shadow_enabled,
         }
 
 

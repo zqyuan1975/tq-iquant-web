@@ -14,9 +14,13 @@
 from __future__ import annotations
 
 import math
+import re
 from datetime import date
 from typing import Optional
 
+from core.engine.index_enhancement_catalog import (
+    extract_index_code, get_category, resolve_category_defaults,
+)
 from core.engine.risk_manager import EXIT_MODES, is_time_stop_mode
 
 REBALANCE_MODES = ("threshold", "daily", "weekly", "buy_hold")
@@ -50,10 +54,19 @@ def normalize_config(data: dict) -> tuple[dict, Optional[tuple[int, str]]]:
 
     返回含默认值的完整字段集，供新建配置直接落库；缺字段不报错、非法值 400。
     """
+    # 指数类别可选（默认中证500，保持历史行为）；选中类别时自动带出主基准与核心 ETF
+    cat_code = extract_index_code(data.get("index_code")) if "index_code" in data else None
+    if "index_code" in data and not cat_code:
+        return None, (400, "index_code 无法识别（如 000905 / 000300 / 000852）")
+    if "index_code" in data and cat_code and get_category(cat_code) is None:
+        return None, (400, "index_code=%s 暂无可核验的场内 ETF 映射，见 /api/index-enhancement/catalog" % cat_code)
+    defaults = resolve_category_defaults(cat_code or "000905")
     patch: dict = {
-        "etf_code": "512500.SH",
-        "benchmark_index": "000905.SH",
-        "total_return_index": "H00905.CSI",
+        "etf_code": defaults["etf_code"],
+        "benchmark_index": defaults["benchmark_index"],
+        # 中证500 沿用历史默认 H00905.CSI（编排层无行情时透明回退价格指数）；
+        # 其它指数类别默认 None，不猜测全收益代码
+        "total_return_index": defaults["total_return_index"],
         "core_weight": 0.8,
         "rebalance_mode": "threshold",
         "rebalance_threshold": 0.02,
@@ -67,6 +80,13 @@ def normalize_config(data: dict) -> tuple[dict, Optional[tuple[int, str]]]:
         if key in data:
             v = data.get(key)
             patch[key] = str(v).strip() if v is not None else (None if key == "total_return_index" else "")
+    # 基础代码格式校验：避免把空串或中文写进 TQ 行情请求
+    for key in ("etf_code", "benchmark_index"):
+        if not patch.get(key) or extract_index_code(patch[key]) is None:
+            return None, (400, "%s 格式无效（如 512500.SH / 000905.SH）" % key)
+    if patch.get("total_return_index") and \
+            not re.match(r"^[A-Za-z0-9]+\.(?:CSI|SH|SZ)$", patch["total_return_index"]):
+        return None, (400, "total_return_index 格式无效（如 H00905.CSI，可留空）")
     if "portfolio_strategy_id" in data:
         try:
             patch["portfolio_strategy_id"] = int(data["portfolio_strategy_id"])

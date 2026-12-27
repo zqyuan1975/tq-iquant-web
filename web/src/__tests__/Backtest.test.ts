@@ -3789,7 +3789,7 @@ describe('Backtest.vue — 口径标记与资金池折叠', () => {
   it('三维度全为新时不显示混比警告', async () => {
     ;(getBacktestDetail as any).mockResolvedValue({
       ...mockDetail,
-      capacity_model_version: 'v2-sqrt-p0.5%-k0.10',
+      capacity_model_version: 'v3-sqrt-p0.5%/1%-5d1.5%/2%-k0.1-b0-cap5%-calprev5d_avg-ttl3d',
       liquidity_caliber: 'prev5d_avg',
       slippage_caliber: 'prev5d_avg',
     })
@@ -3859,6 +3859,22 @@ describe('Backtest.vue — 口径标记与资金池折叠', () => {
     await flushPromises()
     await w.find('button.btn-primary').trigger('click')
     expect(w.find('[data-test="minute-parity-note-form"]').exists()).toBe(false)
+    w.unmount()
+  })
+
+  it('参与率区与配置指南均给出使用方式（reject + 单笔上限填 0）', async () => {
+    const w = mount(Backtest)
+    await flushPromises()
+    await w.find('button.btn-primary').trigger('click')
+    await w.find('[data-field="advanced-toggle"]').trigger('click')
+    const howto = w.find('[data-field="participation-howto"]')
+    expect(howto.exists()).toBe(true)
+    expect(howto.text()).toContain('每日参与率选「开」')
+    expect(howto.text()).toContain('reject')
+    expect(howto.text()).toContain('单笔上限」填 0')
+    await w.find('[data-field="backtest-guide-toggle"]').trigger('click')
+    expect(w.text()).toContain('使用方式（每日参与率 + 分钟容量派生单笔）')
+    expect(w.text()).toContain('二选一、不并行')
     w.unmount()
   })
 
@@ -4399,6 +4415,27 @@ describe('回测详情 — 退出模式说明与时间止损下钻', () => {
     w2.unmount()
   })
 
+  it('口径摘要重排为两行分组等宽卡，键/值分层且全部口径与悬停说明不丢', async () => {
+    const w = await mountDetail({
+      ...mockDetail,
+      pool_timeline: { enabled: true, interval_count: 12, source: 'portfolio', quality: 'complete' },
+      params_snapshot: { initial_capital: 1000000, max_holdings: 3, strategies: [{ capital_ratio: 0.9, max_positions: 3, single_open_ratio: 0.3 }] },
+    })
+    const panel = w.find('[data-test="caliber-summary"]')
+    expect(panel.exists()).toBe(true)
+    expect(panel.findAll('.caliber-row')).toHaveLength(2)
+    expect(panel.findAll('.caliber-row-grid--4')).toHaveLength(1)
+    expect(panel.findAll('.caliber-row-grid--3')).toHaveLength(1)
+    expect(panel.findAll('.caliber-tag')).toHaveLength(7)
+    expect(panel.findAll('.caliber-row-label').map(n => n.text())).toEqual(['成交与容量', '结构与风控'])
+    for (const key of ['容量模型版本', '流动性口径', '滑点口径', '名额分配', '退出模式', '时点股票池', '生效定量']) {
+      expect(panel.text()).toContain(key)
+    }
+    expect(panel.find('[data-test="pool-pit-tag"]').text()).toContain('时点股票池 开（12 段，完整区间）')
+    expect(panel.find('[data-test="exit-mode-tag"]').attributes('title')).toContain('止损')
+    w.unmount()
+  })
+
   it('time_stop 闸门下钻显示成交时间/价格/净盈亏而非全为空', async () => {
     const w = await mountDetail({
       ...mockDetail,
@@ -4654,6 +4691,105 @@ describe('Backtest.vue — 策略级收益贡献主口径与负现金警示', ()
     expect(w.find('.overdraft-warn').text()).toContain('透支')
     expect(w.find('[data-test="strategy-ledger-details"]').exists()).toBe(true)
     expect(w.find('[data-test="contribution-caliber-note"]').exists()).toBe(true)
+    w.unmount()
+  })
+})
+
+describe('Backtest.vue — sqrt 容量模型 v3（可选压测档）', () => {
+  it('弹窗显示 v3 口径/公式/使用方式，高级参数按单位换算下发且与每日参与率互斥', async () => {
+    ;(runBacktest as any).mockResolvedValue({ record_id: 101 })
+    vi.stubGlobal('alert', () => {})
+    const w = mount(Backtest)
+    await flushPromises()
+    await w.find('button.btn-primary').trigger('click')
+
+    await w.find('select[data-field="capacity_model"]').setValue('sqrt')
+    expect(w.find('[data-field="sqrt-howto"]').text()).toContain('v3 因果口径')
+    expect(w.text()).toContain('总冲击 = 组合滑点 + impact_base + k×√参与率')
+    expect(w.find('details[data-field="sqrt-advanced"]').exists()).toBe(true)
+
+    // 先开参与率：自动互斥，容量模型回到默认
+    await w.find('select[data-field="daily_participation_enabled"]').setValue('on')
+    expect((w.find('select[data-field="capacity_model"]').element as HTMLSelectElement).value).toBe('')
+    // 再选 sqrt：参与率自动关闭
+    await w.find('select[data-field="capacity_model"]').setValue('sqrt')
+    expect((w.find('select[data-field="daily_participation_enabled"]').element as HTMLSelectElement).value).toBe('off')
+
+    await w.find('input[placeholder*="回测"]').setValue('SQRT_V3_TEST')
+    const dateInputs = w.findAll('input[type="date"]')
+    await dateInputs[0].setValue('2026-07-01')
+    await dateInputs[1].setValue('2026-07-31')
+    await w.find('select[data-field="capacity_impact_k"]').setValue('0.02')
+    await w.find('input[data-field="capacity_daily_ratio_small"]').setValue('1.5')
+    await w.find('input[data-field="capacity_daily_ratio_large"]').setValue('2')
+    await w.find('input[data-field="capacity_5d_ratio_small"]').setValue('4')
+    await w.find('input[data-field="capacity_5d_ratio_large"]').setValue('5')
+    await w.find('input[data-field="capacity_large_turnover"]').setValue('5000000000')
+    await w.find('input[data-field="capacity_impact_base"]').setValue('5')
+    await w.find('input[data-field="capacity_impact_cap"]').setValue('3')
+    await w.find('input[data-field="capacity_slice_ttl_bars"]').setValue('2')
+    await w.find('select[data-field="capacity_volume_caliber"]').setValue('prev5d_avg')
+
+    await w.find('.modal-actions button.btn-primary').trigger('click')
+    await flushPromises()
+
+    expect(runBacktest).toHaveBeenCalledTimes(1)
+    const arg = (runBacktest as any).mock.calls[0][0]
+    expect(arg.capacity_model).toBe('sqrt')
+    expect(arg.daily_participation_enabled).toBe(false)
+    expect(arg.capacity_impact_k).toBe(0.02)
+    expect(arg.capacity_daily_ratio_small).toBeCloseTo(0.015)
+    expect(arg.capacity_daily_ratio_large).toBeCloseTo(0.02)
+    expect(arg.capacity_5d_ratio_small).toBeCloseTo(0.04)
+    expect(arg.capacity_5d_ratio_large).toBeCloseTo(0.05)
+    expect(arg.capacity_large_turnover).toBe(5000000000)
+    expect(arg.capacity_impact_base).toBeCloseTo(0.0005)
+    expect(arg.capacity_impact_cap).toBeCloseTo(0.03)
+    expect(arg.capacity_slice_ttl_bars).toBe(2)
+    expect(arg.capacity_volume_caliber).toBe('prev5d_avg')
+    w.unmount()
+  })
+
+  it('配置指南含第七节 sqrt v3 口径与二选一说明', async () => {
+    const w = mount(Backtest)
+    await flushPromises()
+    await w.find('button.btn-primary').trigger('click')
+    await w.find('[data-field="backtest-guide-toggle"]').trigger('click')
+    const guide = w.text()
+    expect(guide).toContain('七、sqrt 容量模型')
+    expect(guide).toContain('v3 因果')
+    expect(guide).toContain('二选一')
+    expect(guide).toContain('impact_base=0')
+    w.unmount()
+  })
+
+  it('多组合回测弹窗高级参数按单位换算下发', async () => {
+    ;(runMultiBacktest as any).mockResolvedValue({
+      run_group_id: 79, records: [], aggregate: null,
+    })
+    ;(listBacktestRunGroups as any).mockResolvedValue([])
+    const w = mount(Backtest)
+    await flushPromises()
+    await w.findAll('button').find(b => b.text().includes('多组合回测'))!.trigger('click')
+    const form = w.find('[data-test="multi-bt-form"]')
+    await form.find('[data-field="multi_start"]').setValue('2026-07-01')
+    await form.find('[data-field="multi_end"]').setValue('2026-07-31')
+    await form.find('[data-field="multi_name"]').setValue('MULTI_SQRT_V3')
+    const boxes = form.findAll('input[data-field="multi_portfolio"]')
+    await boxes[0].setValue(true)
+    await boxes[1].setValue(true)
+    await form.find('select[data-field="multi_capacity_model"]').setValue('sqrt')
+    await form.find('input[data-field="multi_capacity_daily_ratio_small"]').setValue('1')
+    await form.find('input[data-field="multi_capacity_impact_base"]').setValue('3')
+    await form.find('input[data-field="multi_capacity_slice_ttl_bars"]').setValue('4')
+    await form.find('select[data-field="multi_capacity_volume_caliber"]').setValue('prev5d_avg')
+    await form.findAll('button').find(b => b.text().includes('运行多组合回测'))!.trigger('click')
+    await flushPromises()
+    const arg = (runMultiBacktest as any).mock.calls[0][0]
+    expect(arg.capacity_daily_ratio_small).toBeCloseTo(0.01)
+    expect(arg.capacity_impact_base).toBeCloseTo(0.0003)
+    expect(arg.capacity_slice_ttl_bars).toBe(4)
+    expect(arg.capacity_volume_caliber).toBe('prev5d_avg')
     w.unmount()
   })
 })

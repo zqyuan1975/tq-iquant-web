@@ -125,6 +125,19 @@ class PortfolioStrategy(Base):
         Integer, default=2, server_default="2", nullable=False)
     participation_min_slice_amount = Column(
         Numeric(15, 2), default=20000, server_default="20000.00", nullable=False)
+    # 层 1 sqrt 容量模型可选参数（2026-12-27，全部 NULL=跟随引擎默认；仅
+    # capacity_model=sqrt 时生效，linear 旧口径逐位不变）。组合级默认值，
+    # 回测弹窗 run 级显式值优先。与每日参与率二选一，不叠加双预算。
+    capacity_impact_k = Column(Numeric(6, 4), nullable=True)
+    capacity_daily_ratio_small = Column(Numeric(6, 5), nullable=True)
+    capacity_daily_ratio_large = Column(Numeric(6, 5), nullable=True)
+    capacity_5d_ratio_small = Column(Numeric(6, 5), nullable=True)
+    capacity_5d_ratio_large = Column(Numeric(6, 5), nullable=True)
+    capacity_large_turnover = Column(Numeric(18, 2), nullable=True)
+    capacity_impact_base = Column(Numeric(6, 5), nullable=True)
+    capacity_impact_cap = Column(Numeric(6, 5), nullable=True)
+    capacity_slice_ttl_bars = Column(Integer, nullable=True)
+    capacity_volume_caliber = Column(String(16), nullable=True)
     # W2 仓位模型：dynamic=按组合当前总净值分配策略资金（默认，随盈亏伸缩）；
     # fixed=按 initial_capital 固定名义（旧行为，风险调整指标被系统性低估）。
     position_sizing = Column(String(10), default="dynamic", server_default="dynamic", nullable=False)

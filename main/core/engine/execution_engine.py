@@ -113,7 +113,8 @@ class SimulatedDispatcher(OrderDispatcher):
         slippage_impact_coef: Optional[Decimal] = None,
         price_limits: dict = None,
         impact_model: str = "linear",
-        impact_base: Decimal = Decimal("0.002"),
+        # v3 口径：默认 0，避免与组合 slippage 双计；需要 20bps 时显式传。
+        impact_base: Decimal = Decimal("0"),
         impact_cap: Decimal = Decimal("0.05"),
         stochastic_slippage_bps: Optional[Decimal] = None,
         stochastic_seed: int = 20261209,
@@ -124,8 +125,9 @@ class SimulatedDispatcher(OrderDispatcher):
         时有效滑点 = slippage + coef×订单股数/bar成交量(股)，封顶 0.10；
         任一缺失或该票无量时回退固定 slippage（原行为）。bar_volumes 值为
         TQ Volume（单位=股，与实盘合成 bar 出口同量纲，直接按股数占比计算）。
-        impact_model（层 1）：``linear``=旧口径逐位不变；``sqrt``=20bps 基础 +
-        k×√参与率，冲击 > impact_cap 判「不可成交」（返回 None，不下单）。
+        impact_model（层 1）：``linear``=旧口径逐位不变；``sqrt``=总冲击按
+        ``slippage + impact_base + k×√参与率``（impact_base 默认 0，避免与 slippage
+        双计），冲击 > impact_cap 判「不可成交」（返回 None，不下单）。
         price_limits：{(code): (跌停价, 涨停价)}，可选。提供时把**含滑点的成交价**
         夹进该区间（2026-11-16 修复滑点越板：闸门只比 open 与涨跌停，开盘贴板时
         含滑点成交价可越板）；未提供（涨跌停校验关闭/无前收/新股窗口）不夹取。
@@ -178,7 +180,8 @@ class SimulatedDispatcher(OrderDispatcher):
         """#4 自适应滑点：线性（旧口径）/ sqrt（层 1）两档。
 
         linear：冲击 = k×订单股数/bar 成交量，与固定滑点相加，封顶 0.10。
-        sqrt：冲击 = 20bps + k×√参与率；超过 impact_cap（默认 5%）返回 None，
+        sqrt：总冲击 = 组合 slippage + impact_base（默认 0）+ k×√参与率；
+        impact_base+k×√参与率 超过 impact_cap（默认 5%）返回 None，
         由 ``place_order`` 视为「不可成交」不下单（容量切片把量压到参与率以内后
         一般不会命中，此闸门用于兜底异常大单）。
         bar_volumes 值为 TQ Volume（单位=股），直接按股数占比计算。

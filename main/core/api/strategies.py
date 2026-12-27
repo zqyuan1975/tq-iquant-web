@@ -19,6 +19,7 @@ import re
 from core.api.response import err, ok
 from core.db import get_db
 from core.engine import period_semantics as period_sem
+from core.engine.capacity import validate_capacity_params
 from core.engine.industry_gate import INDUSTRY_MODES
 from core.engine.portfolio import OPEN_RANK_MODES
 from core.models import (
@@ -239,6 +240,17 @@ class PortfolioCreate(BaseModel):
     intraday_granularity: str | None = None
     participation_max_days: int | None = None
     participation_min_slice_amount: float | None = None
+    # 层 1 sqrt 容量模型可选参数（None=未携带/不改；仅回测 capacity_model=sqrt 生效）
+    capacity_impact_k: float | None = None
+    capacity_daily_ratio_small: float | None = None
+    capacity_daily_ratio_large: float | None = None
+    capacity_5d_ratio_small: float | None = None
+    capacity_5d_ratio_large: float | None = None
+    capacity_large_turnover: float | None = None
+    capacity_impact_base: float | None = None
+    capacity_impact_cap: float | None = None
+    capacity_slice_ttl_bars: int | None = None
+    capacity_volume_caliber: str | None = None
     # W2 仓位模型：dynamic=动态净资产（默认）/ fixed=固定名义
     position_sizing: str = "dynamic"
     # 日内亏损熔断分母：equity=上一交易日收盘净值（默认）/ initial=初始资金（旧口径）
@@ -664,6 +676,10 @@ def _validate_portfolio(req: PortfolioCreate, db: Session) -> str | None:
     _p_min = getattr(req, "participation_min_slice_amount", None)
     if _p_min is not None and _p_min < 0:
         return f"participation_min_slice_amount 不能为负，收到 {_p_min}"
+    # 层 1 sqrt 容量模型可选参数（None=不改；范围与回测 run 级同一口径）
+    _cap_err = validate_capacity_params(req)
+    if _cap_err:
+        return _cap_err
     # 行业门控（组合 JSON 侧）：模式三态；比例 0~1；同行业上限 0~100
     if req.industry_gate_mode not in (None, "off", *INDUSTRY_MODES):
         return (f"industry_gate_mode 仅支持 off/{'/'.join(INDUSTRY_MODES)}"

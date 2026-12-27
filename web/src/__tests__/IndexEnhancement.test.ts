@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   runIndexEnhance: vi.fn(),
   getPortfolios: vi.fn(),
   getIndexEnhancePresets: vi.fn(),
+  getIndexEnhanceCatalog: vi.fn(),
   ensureIndexEnhancePresets: vi.fn(),
   runIndexEnhanceBatch: vi.fn(),
   takeLastApiWarnings: vi.fn(),
@@ -67,6 +68,20 @@ const presets = [
   { tier: '7:3', name: '中证500指增 7:3（核心:卫星）', core_weight: 0.7 },
 ]
 
+const catalog = {
+  categories: [
+    { index_code: '000905', name: '中证500', benchmark_index: '000905.SH',
+      default_etf: '512500.SH', note: '研究定稿基准',
+      etfs: [{ code: '512500.SH', name: '华夏中证500ETF', corr: 0.9945, te: 0.0207 }] },
+    { index_code: '000300', name: '沪深300', benchmark_index: '000300.SH',
+      default_etf: '510300.SH', note: '大盘宽基',
+      etfs: [{ code: '510300.SH', name: '华泰柏瑞沪深300ETF', corr: 0.9919, te: 0.0193 }] },
+  ],
+  unsupported: [],
+  benchmark_caliber: 'price',
+  note: '价格指数基准（含股息差）',
+}
+
 beforeEach(() => {
   vi.clearAllMocks()
   routeState.query = {}
@@ -79,6 +94,7 @@ beforeEach(() => {
   mocks.deleteIndexEnhanceConfig.mockResolvedValue(null)
   mocks.runIndexEnhance.mockResolvedValue({ ...run, id: 2, status: 'completed' })
   mocks.getIndexEnhancePresets.mockResolvedValue(presets)
+  mocks.getIndexEnhanceCatalog.mockResolvedValue(catalog)
   mocks.ensureIndexEnhancePresets.mockResolvedValue([cfg])
   mocks.runIndexEnhanceBatch.mockResolvedValue([])
   mocks.takeLastApiWarnings.mockReturnValue([])
@@ -229,7 +245,7 @@ describe('IndexEnhancement — 指增配置与编排', () => {
     expect(cards[1].text()).toContain('已部署') // 现有 8:2 配置
     await w.find('[data-test="ie-deploy-presets"]').trigger('click')
     await flushPromises()
-    expect(mocks.ensureIndexEnhancePresets).toHaveBeenCalledWith(1)
+    expect(mocks.ensureIndexEnhancePresets).toHaveBeenCalledWith(1, '000905')
     await w.find('[data-test="ie-config-new"]').trigger('click')
     await w.find('[data-test="ie-pick-7_3"]').trigger('click')
     expect((w.find('[data-test="ie-cfg-weight"]').element as HTMLInputElement).value).toBe('0.7')
@@ -257,6 +273,29 @@ describe('IndexEnhancement — 指增配置与编排', () => {
     expect(cmp.text()).toContain('9:1')
     expect(cmp.text()).toContain('7:3')
     expect(cmp.text()).toContain('复用')
+    w.unmount()
+  })
+
+  it('自定义指增指数类别自动带出基准与 ETF，且一键部署按所选类别', async () => {
+    const w = mount(IndexEnhancement)
+    await flushPromises()
+    expect(w.find('[data-test="ie-catalog-note"]').text()).toContain('价格指数基准')
+
+    await w.find('[data-test="ie-preset-index"]').setValue('000300')
+    await w.find('[data-test="ie-deploy-presets"]').trigger('click')
+    await flushPromises()
+    expect(mocks.ensureIndexEnhancePresets).toHaveBeenCalledWith(1, '000300')
+
+    await w.find('[data-test="ie-config-new"]').trigger('click')
+    await w.find('[data-test="ie-cfg-index"]').setValue('000300')
+    expect((w.find('[data-test="ie-cfg-etf"]').element as HTMLSelectElement).value).toBe('510300.SH')
+    expect(mocks.createIndexEnhanceConfig).not.toHaveBeenCalled()
+    await w.find('[data-test="ie-cfg-save"]').trigger('click')
+    await flushPromises()
+    expect(mocks.createIndexEnhanceConfig).toHaveBeenCalledWith(expect.objectContaining({
+      index_code: '000300', benchmark_index: '000300.SH',
+      etf_code: '510300.SH', total_return_index: null,
+    }))
     w.unmount()
   })
 })

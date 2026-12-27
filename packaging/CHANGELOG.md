@@ -1,3 +1,19 @@
+## 1.0.20（2026-12-28）
+
+### 容量与回测
+- sqrt 容量模型 v3 口径修复：冲击分母改前 5 日均成交额（无前视）、消除与组合滑点双计、TTL 按交易日、大盘判定改用前 5 日均成交额、与每日参与率二选一
+- 新增 10 项 run 级/组合级可选容量参数（`capacity_impact_k` / `capacity_daily_ratio_*` / `capacity_5d_ratio_*` / `capacity_large_turnover` / `capacity_impact_base` / `capacity_impact_cap` / `capacity_slice_ttl_bars` / `capacity_volume_caliber`，Alembic `p5q6r7s8t9u0`），默认 NULL 零行为变更，版本串由实际生效参数生成；前端回测表单折叠区、「缺分钟切片处置」与配置指南同步
+- 回测信号转换无损加速与 `signal_cache` 磁盘复用；HTML/PDF/CSV 导出同步收益贡献主口径与透支警示；组合 PIT 覆盖提示组件与 `/api/pools/pit-coverage` 短路径
+
+### 指数增强
+- 指数增强栏目支持自定义指增指数类别：按本机 TQ 2025 全年实测相关性/跟踪误差收录 12 个类别及对应 ETF 映射（中证500/沪深300/中证1000/中证A500/中证800/上证50/科创50/科创100/创业板指/创业板50/国证2000/上证180），全部命中平台已有成分股池；16 个不推荐类别列明失真原因
+- 四档预设按所选类别一键部署；价格指数基准与股息差显式披露，全收益基准无行情时透明回退；卫星股池错配告警与运行详情警告展示
+
+### 外部信号与实盘
+- XB-3：外部信号在「尚无已闭合 1m bar」时的行情停滞假警豁免（`live.channel_offline.exempt_external_signals` 默认 true），真实 `client_offline / bridge_unreachable / execution_stalled` 仍停买不停卖；系统配置页新增停买与豁免双开关、坏行状态标签
+- 三引擎 50 股批量报单实测工具 `main/tools/three_engine_batch_test.py`（只读核查 / dry-run / 生成 GBK 预警文本 / JSON 导入），沿用 `docs/plans/0026-三引擎批量报单实测方案.md`
+- 指数池周度同步改交易日 + 失败补跑；系统配置与实盘会话参数 UI 补齐；A4 风控因子只读对照与实盘影子、D4 门控释放状态持久化（`d4g5h6i7j8k9`）、G4 台账与真实余额只读核对，默认关闭、零资金动作
+
 ## 1.0.19（2026-12-25）
 
 ### 数据与时点股票池
@@ -72,6 +88,7 @@
 | 1.0.15 | 2026-12-20 | 缠论复盘结果库 + 口径三选一：①新增 `chan_review_run`/`chan_review_signal` 两表（Alembic `crv1d2e3f4a5b`），复盘报告与行级信号入库，三档 strict/loose/doc 按指纹并存不再互相覆盖；②指纹=数据签名+配置+代码版本，命中即毫秒返回、重算跳过子进程；当日 realtime 与盘后 postmarket 调用禁止短路（实盘行为逐字不变）；③复盘报告第三步结论文案与真实入池结果对齐；④出池口径从循环按钮改为三选一直接点选（审计仍在服务端强制操作人+原因） | 全量重编（core Python + 前端均改动，必须重编 exe；full-incremental 保留导入缓存、完整 C 编译）；历史 34 份复盘 + 1692 行信号随业务种子回灌（首启秒开）；code_version 只用随包明文 vendored 文件保证源码库/封装版指纹一致 |
 | 1.0.16 | 待出包 | 修复 1.0.11→1.0.15 核查 9 项 + 增量 PIT 导入 + 二次复核残留：①业务种子按 code 重映射策略级独立池、覆盖全 BUSINESS_TABLES 空库判定与 changes() 计数；②补建池成分回填改为第二连接只读种子分批 INSERT（事务内 DETACH 报 locked 的死代码、遗留 GB 级临时目录一并修复）；③`db_probe` GROUPS 与运行时数据组清单一致性闸门；④安装清单勾选在 LOCALAPPDATA 数据根下的安装根兜底；⑤复盘 realtime 不短路、skipped 种子防护；⑥`incremental_backtest` 的 `build_pool_timeline` 改从 `backtest_service` 导入三参数读库版（`pool_pit_enabled` 开启时 TypeError）；⑦校正脚本收敛至源码种子池 id、备份改 `VACUUM INTO` 一致性快照。版本号升 1.0.16，`packaging/db_probe.py` 随包清单同步 | 全量出包待执行：当前 `dist/tq-iquant` 仍为 12-20 旧 exe + 12-21 新种子，须重编 exe + 重导两份种子后出 1.0.16 包；旧安装库需先 dry-run 再 `--apply` 校正脚本 |
 | 1.0.19 | 2026-12-25 | 指数池截面守卫 `pool_member_guard`（默认开）/ CSV 导入默认不删增量行 + 逐期行数 95%~105% / 成分口径新增 `tq_snapshot` / 自检新增 `index_pool_coverage` / 策略风控评估周期 `risk_eval_periods` 与 `risk_timing` 改名「风控评估时点」/ T+1 待平仓 `pending_risk_close_enabled`（默认 false）/ 14:50 提前轮时点收窄 14:51–14:55 + 14:57 硬截止 + 两个 `live.advance_close_*` 开关 / 外部信号绑定（`formulas.engine=external`）/ 新建会话默认 `mode=live` / `server.local_only_guard`（默认开） | 仅文档与配置口径同步，不动代码与模板默认值；CHANGELOG 去 BOM |
+| 1.0.20 | 2026-12-28 | sqrt 容量模型 v3 口径修复与 10 项可选参数化（`p5q6r7s8t9u0`）/ 指数增强 12 类别自定义与 ETF 映射及按类别四档预设 / 外部信号 XB-3 行情停滞假警豁免与系统配置双开关 / 三引擎 50 股批量实测工具 / A4-D4-G4 只读影子与状态持久化（`d4g5h6i7j8k9`）/ PIT 覆盖提示与导出口径同步 / 信号缓存加速 | 全量编译；按新 head 重导选股与业务两种种子 |
 
 ## 出包记录怎么写
 

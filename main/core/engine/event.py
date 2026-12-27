@@ -91,10 +91,14 @@ class OrderEvent:
     # 交易日累计「已顺延天数」，超过 pending_order_max_days 作废（防停牌/连板
     # 无限顺延后凭空补做）。随增量 checkpoint 序列化，跨段续跑仍受同一上限约束。
     pending_since: Optional[date] = None
-    # 容量切片顺延次数（层 1）：sqrt 容量模型下，参与率不足导致整单/残量回队时
-    # +1；达到 capacity_slice_ttl_bars 即作废。与 pending_since 的 20 日上限独立，
+    # 容量切片顺延交易日数（层 1）：sqrt 容量模型下，参与率不足导致整单/残量
+    # 回队时按**交易日** +1（同日多根 bar 不重复计数），达到
+    # capacity_slice_ttl_bars 即作废。与 pending_since 的 20 日上限独立，
     # 专门限制「流动性不足」造成的长期挂单。
     capacity_carry_bars: int = 0
+    # 最近一次计入 capacity_carry_bars 的交易日（避免日内多 bar 重复消耗天数；
+    # None=旧在途单/未顺延过，首日按 1 个交易日计）。
+    capacity_carry_last_date: Optional[date] = None
     # 信号目标股数（2026-11-19 达成率埋点）：订单首次进入提交链时的数量，此后
     # 不再被任何闸门/切片修改。实盘落 live_orders.orig_quantity，用于逐笔
     # 「目标股数 / 累计成交股数」复现误差对照；0 = 未采集（回测/旧路径）。

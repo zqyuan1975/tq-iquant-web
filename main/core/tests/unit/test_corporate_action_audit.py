@@ -275,3 +275,18 @@ def test_api_audit_then_list_diagnostics(client, monkeypatch):
     assert listed["data"]["total"] == 1
     assert listed["data"]["items"][0]["suspected_event_type"] == "dividend"
 
+
+def test_api_sync_and_audit_blocked_in_trading_blackout(client, monkeypatch):
+    """手工同步/检测与定时补数同一交易时段闸门（09:15–15:05 禁止写库/盘中取数）。"""
+    monkeypatch.setattr("core.services.corporate_action_sync.in_trading_blackout",
+                        lambda now: True)
+    r_sync = client.post("/api/corporate-actions/sync", json={"codes": ["600211.SH"]})
+    assert r_sync.status_code == 200
+    assert r_sync.json()["code"] == 409
+    assert "禁止写库" in r_sync.json()["message"]
+
+    r_audit = client.post("/api/corporate-actions/audit", json={"codes": ["600211.SH"]})
+    assert r_audit.status_code == 200
+    assert r_audit.json()["code"] == 409
+    assert "交易时段" in r_audit.json()["message"]
+

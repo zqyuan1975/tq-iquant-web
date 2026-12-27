@@ -324,6 +324,42 @@ def test_missing_granularity_falls_back_to_daily_open(tmp_path):
     assert res["price_source"]["ohlc4"] == 0
 
 
+def test_zero_volume_policy_reject_blocks_open_fallback(tmp_path):
+    """可选严格档：无分钟切片时拒绝按开盘价单笔成交，留痕并顺延，不占现金。"""
+    rec = DecisionRecorder()
+    book = _book(tmp_path, cfg=_cfg(zero_volume_policy="reject"), recorder=rec)
+    log = _FillLog()
+    out = book.fill(order=_order(5000), day=D2, day_volume=100000,
+                    day_open=Decimal("10.00"), lot=100, fill_fn=log,
+                    bar_time=datetime(2026, 7, 30))
+    assert out.status == "deferred"
+    assert out.filled_qty == 0
+    assert out.remaining == 5000
+    assert log.calls == []
+    gates = [e.gate for e in rec.drain()]
+    assert "participation_zero_volume_reject" in gates
+    assert "participation_daily_fallback" not in gates
+    res = book.result()
+    assert res["zero_volume_rejected_days"] == 1
+    assert res["fallback_days_list"] == []
+    assert res["price_source"].get("open", 0) == 0
+    assert res["open_reservations"] == 0
+
+
+def test_zero_volume_policy_from_portfolio_default_and_validation():
+    """策略默认 fallback_open（逐位旧行为）；仅显式 reject 生效，非法值回落默认。"""
+    class _P:
+        participation_zero_volume_policy = None
+
+    assert ParticipationConfig.from_portfolio(_P()).zero_volume_policy == "fallback_open"
+    _P.participation_zero_volume_policy = "reject"
+    cfg = ParticipationConfig.from_portfolio(_P())
+    assert cfg.zero_volume_policy == "reject"
+    assert cfg.to_dict()["participation_zero_volume_policy"] == "reject"
+    _P.participation_zero_volume_policy = "bogus"
+    assert ParticipationConfig.from_portfolio(_P()).zero_volume_policy == "fallback_open"
+
+
 # --------------------------------------------------------------------------
 # 4. 单位换算（股 vs 手）
 # --------------------------------------------------------------------------

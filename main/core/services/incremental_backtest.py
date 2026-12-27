@@ -248,6 +248,10 @@ def _order_to_dict(o: OrderEvent) -> dict:
         "period": o.period,
         # 在途单寿命起点（B1）：随 checkpoint 跨段传递，续跑后仍受同一交易日上限约束。
         "pending_since": _dt(getattr(o, "pending_since", None)),
+        # 层 1 sqrt 容量切片顺延（按交易日）：跨段续跑同样保持 TTL 计数不丢。
+        "capacity_carry_bars": int(getattr(o, "capacity_carry_bars", 0) or 0),
+        "capacity_carry_last_date": _dt(
+            getattr(o, "capacity_carry_last_date", None)),
     }
 
 
@@ -265,6 +269,8 @@ def _order_from_dict(d: dict) -> OrderEvent:
         signal_bar_date=_pdate(d.get("signal_bar_date")),
         period=d.get("period"),
         pending_since=_pdate(d.get("pending_since")),
+        capacity_carry_bars=int(d.get("capacity_carry_bars") or 0),
+        capacity_carry_last_date=_pdate(d.get("capacity_carry_last_date")),
     )
 
 

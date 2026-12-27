@@ -176,10 +176,17 @@ from . import period_semantics as ps
 from .market_rules import session_allows_bar, tick_size
 from .decision import DecisionRecorder
 from .capital_shadow import build_shadow_payload
+from .capital_contracts import CapitalPoolSwitches, to_decimal
+from .capital_quota import (
+    derive_portfolio_quota, portfolio_quota_input_from_orm,
+)
 from .capital_enforce import portfolio_delta, release_all
 from .capital_reconcile import reconcile as reconcile_capital
 from .regime import CausalRegimeTracker
-from ..config import load_config, pending_risk_close_enabled, channel_offline_block_buys
+from ..config import (
+    load_config, pending_risk_close_enabled, channel_offline_block_buys,
+    channel_offline_exempt_external_signals,
+)
 from ..services.notify_service import notify
 from core.models import (
     LiveAccountPositionSnapshot, LiveAccountSnapshot, LiveCashFlow,
@@ -1271,6 +1278,11 @@ class LiveEngine:
         self._capital_pool_day: Optional[date] = None
         # F3 影子：None=关闭（默认路径不取任何新数据、不写库）。
         self._capital_shadow = capital_shadow if isinstance(capital_shadow, dict) else None
+        # A4 实盘预算影子（默认关）：只落决策事件/预算差异，不拦单、不改任何预算挂点。
+        self._a4_budget_shadow_enabled = bool(
+            CapitalPoolSwitches.from_config(load_config() or {})
+            .a4_budget_shadow_enabled)
+        self._a4_shadow_bar_seen: Dict[int, object] = {}
         # G1 资金强制：配置只在绑定拼盘时构建；开关默认 False（零行为变化），
         # 运行中由会话列 30s 节流刷新 + API 写入即时同步，关闭即释放全部借据。
         self._capital_enforce = (
@@ -1381,6 +1393,8 @@ class LiveEngine:
         self._channel_offline: Optional[dict] = None
         # 开关 live.channel_offline.block_buys（默认开；惰性读取并缓存）
         self._channel_offline_block_cfg: Optional[bool] = None
+        # XB-3：external_file 买单对「行情停滞」假警的豁免开关（惰性读配置）
+        self._channel_offline_exempt_cfg: Optional[bool] = None
         # 批准路径最近一次真正提交的 live_orders.id（None=被闸门拦下）
         self._approval_submitted_id: Optional[int] = None
         # 人工操作节流：action_type -> 上次成功时刻（monotonic）
@@ -14731,6 +14745,8 @@ class LiveEngine:
                 self._record_advance_close_orders(portfolio, bar, db, orders)
             # F3 影子（默认关）：只追加 live_capital_shadow，失败不影响交易。
             self._maybe_record_capital_shadow(db, portfolio, bar)
+            # A4 预算影子（默认关）：只记推导额度 vs 实盘预算差异，不拦单。
+            self._maybe_shadow_a4_budget(db, portfolio, bar)
             # G2（2026-11-20）：资金对账（仅强开时，30s 节流）；阻断类失败停新增买入。
             self._maybe_reconcile_capital(bar)
         except Exception:
@@ -14790,6 +14806,90 @@ class LiveEngine:
                 self.session_id, getattr(portfolio, "portfolio_id", None),
                 getattr(bar, "bar_time", None),
             )
+
+    def _maybe_shadow_a4_budget(self, db, portfolio: Portfolio,
+                                bar: BarEvent) -> None:
+        """A4 实盘预算影子（默认关）：推导额度 vs 实际预算，只记差异不拦单。
+
+        口径：``shadow_cap = min(推导额度, 账本可用 + G1 借据净额)``——
+        与 G1 借据净额取小而非叠加，避免同一笔额度双算。推导失败 fail-open
+        （不拦单）并记告警事件。节流：每 (组合, bar_time) 最多一条。
+        """
+        if not self._a4_budget_shadow_enabled:
+            return
+        pid = portfolio.portfolio_id
+        bt = getattr(bar, "bar_time", None)
+        seen_key = bt if bt is not None else id(bar)
+        if self._a4_shadow_bar_seen.get(pid) == seen_key:
+            return
+        if len(self._a4_shadow_bar_seen) >= 64:
+            self._a4_shadow_bar_seen.clear()
+        self._a4_shadow_bar_seen[pid] = seen_key
+        try:
+            ps = db.get(PortfolioStrategy, pid)
+            if ps is None:
+                raise ValueError("组合配置不存在：%s" % pid)
+            strategies = (db.query(Strategy)
+                          .filter(Strategy.portfolio_id == pid).all())
+            equity = to_decimal(portfolio.total_value(bar))
+            cfg = portfolio_quota_input_from_orm(
+                ps, strategies, equity=equity)
+            quota = derive_portfolio_quota(cfg, enabled=True)
+            entitlement = to_decimal(quota.entitlement)
+            if entitlement is None:
+                raise ValueError("推导额度不可得：%s"
+                                 % "；".join(quota.reasons or []))
+            cash = to_decimal(getattr(portfolio.account, "cash", None))
+            if cash is None:
+                cash = Decimal("0")
+            g1_net = to_decimal(self._capital_enforce_net(pid)) or Decimal("0")
+            reserved = to_decimal(self._reserved_buy_cash(pid)) or Decimal("0")
+            base_budget = max(Decimal("0"), cash - reserved + g1_net)
+            shadow_cap = min(entitlement, base_budget)
+            gap = max(Decimal("0"), base_budget - shadow_cap)
+            payload = {
+                "rule": "a4_budget_shadow",
+                "gate": "a4_budget_shadow",
+                "layer": "shadow",
+                "action": "observe",
+                "session_id": self.session_id,
+                "portfolio_id": pid,
+                "bar_time": bt,
+                "orders_unchanged": True,
+                "fail_open": True,
+                "derived_entitlement": str(entitlement),
+                "actual_budget": str(base_budget),
+                "shadow_cap": str(shadow_cap),
+                "budget_gap": str(gap),
+                "g1_net": str(g1_net),
+                "risk_factor": str(quota.risk_factor),
+                "quota_status": quota.status,
+                "message": ("A4 影子（不拦单）：推导额度 %s，实盘预算(含 G1 %s) %s，"
+                            "取小上限 %s，差异 %s"
+                            % (entitlement, g1_net, base_budget,
+                               shadow_cap, gap)),
+            }
+            self._emit_risk_safe(payload, persist=True)
+        except Exception as exc:  # noqa: BLE001 — fail-open，绝不影响交易
+            logger.warning(
+                "A4 budget shadow failed (orders unaffected): session=%s "
+                "portfolio=%s bar=%s err=%s",
+                self.session_id, pid, bt, exc)
+            try:
+                self._emit_risk_safe({
+                    "rule": "a4_budget_shadow_error",
+                    "gate": "a4_budget_shadow",
+                    "layer": "shadow",
+                    "action": "warn",
+                    "session_id": self.session_id,
+                    "portfolio_id": pid,
+                    "bar_time": bt,
+                    "orders_unchanged": True,
+                    "fail_open": True,
+                    "message": "A4 推导失败，影子模式 fail-open（不拦单）：%s" % exc,
+                })
+            except Exception:  # noqa: BLE001
+                pass
 
     def _restore_released_orders(self, released) -> None:
         """放行单提交过程异常时回滚队列（幂等：已在队列/已提交的不重复放回）。"""
@@ -17076,6 +17176,12 @@ class LiveEngine:
         **卖出方向不受影响**（风控止损/止盈/移动止损/时间止损/公式卖出照常报单）：
         行情停滞时阻断卖出等于让风控失效，比按陈旧价成交更危险。
         开关 ``live.channel_offline.block_buys`` 默认开，键缺失按开处理。
+
+        XB-3 豁免（``live.channel_offline.exempt_external_signals``，默认开）：
+        外部预警文件自带触发价与时间，信号不依赖 TQ 行情；watchdog 在
+        「尚无已闭合 1m bar」时以启动时刻兜底推出的 ``market_data_stalled``
+        属于行情新鲜度假警，不拦截 ``external_file`` 买单。客户端掉线、桥不可达、
+        执行停滞等真实离线仍照常停买；显式关掉豁免即恢复旧行为。
         """
         if order.trade_type != TradeType.BUY:
             return False
@@ -17085,6 +17191,13 @@ class LiveEngine:
         if not self._offline_blocks_buys():
             return False
         rule = str(state.get("rule") or "channel_offline")
+        if (self._order_origin(order) == "external_file"
+                and rule == "market_data_stalled"):
+            if self._channel_offline_exempt_cfg is None:
+                self._channel_offline_exempt_cfg = \
+                    channel_offline_exempt_external_signals()
+            if self._channel_offline_exempt_cfg:
+                return False
         stalled = int(float(state.get("seconds") or 0.0))
         message = (
             "通道离线期间买入不提交（停买不停卖）：%s %s 来源=%s 判据=%s 停滞=%ds"

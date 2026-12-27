@@ -164,6 +164,11 @@ const INTRADAY_GRANULARITIES = [
   { value: '5m', label: '5 分钟（读取 .lc5，默认）' },
   { value: '1m', label: '1 分钟（读取 .lc1）' },
 ]
+// sqrt 容量模型 v3 冲击分母口径：前 5 日均量严格不含当日（无前视）
+const CAPACITY_VOLUME_CALIBERS = [
+  { value: 'prev5d_avg', label: '前 5 日均量（无前视，默认）' },
+  { value: 'same_day_bar', label: '当日 bar 量（旧口径，含当日）' },
+]
 // 行业门控放行模式（默认 off=完全不读取行业数据，行为与旧版逐位一致）
 const INDUSTRY_GATE_MODES = [
   { value: 'off', label: '关闭（默认，不读取行业数据）' },
@@ -203,6 +208,9 @@ const PORTFOLIO_RATIO_FIELDS = new Set([
   'volume_limit_ratio', 'cash_enhance_position_ratio_threshold',
   'slippage_impact_coef', 'minute_volume_limit_ratio',
   'daily_participation_ratio', 'participation_bar_share',
+  // sqrt 容量模型 v3：比例字段（后台存小数，前台输入百分比）
+  'capacity_daily_ratio_small', 'capacity_daily_ratio_large',
+  'capacity_5d_ratio_small', 'capacity_5d_ratio_large', 'capacity_impact_cap',
   'max_single_position_pct', 'min_cash_reserve_pct',
   'target_utilization',
   'market_gate_bear_reduce_ratio',
@@ -239,7 +247,13 @@ const NULLABLE_NUMERIC_FIELDS = new Set([
   'minute_volume_limit_ratio',
   // 固定种子：留空=不写入，后端按默认 20261207 解释（仅 random 档生效）
   'open_rank_seed',
+  // sqrt 容量模型 v3：全部可空，留空=不写入（后端按生效默认解析）
+  'capacity_impact_k', 'capacity_daily_ratio_small', 'capacity_daily_ratio_large',
+  'capacity_5d_ratio_small', 'capacity_5d_ratio_large', 'capacity_large_turnover',
+  'capacity_impact_base', 'capacity_impact_cap', 'capacity_slice_ttl_bars',
 ])
+// 前台按 bps 输入、后台按小数存储的字段（与回测弹窗单位保持一致）
+const PORTFOLIO_BPS_FIELDS = new Set(['capacity_impact_base'])
 
 // 表单字段元数据：key/名称/一行几个（≤2 保证不溢出）。分组用于弹窗分区。
 interface FieldMeta {
@@ -337,6 +351,18 @@ const PORTFOLIO_GROUPS: { title: string; hint?: string; fields: FieldMeta[] }[] 
     { key: 'industry_divergence_hint', label: '大盘-行业背离看板提示', span: 2, type: 'switch',
       tag: { text: '仅展示', tone: 'neutral' },
       hint: '仅在看板展示「大盘-行业背离」提示，不参与任何开仓/卖出决策，不改回测结果。注意：开启后引擎会按行业门控同口径取 881 行业日线（有取数开销）；行业数据缺失时只隐藏提示，交易不受影响。默认关闭。' },
+  ]},
+  { title: 'sqrt 容量模型参数（仅回测压测档，默认不启用）', hint: '仅在回测弹窗「容量模型」选 sqrt 时生效；linear 路径完全不读，留空=引擎默认（与每日参与率二选一、不并行）。v3 因果口径：日线预算按严格早于当日的前 5 日均量，冲击分母默认前 5 日均量，大盘按前 5 日均成交额判定，残量按交易日顺延。总冲击 = 组合滑点 + impact_base + k×√参与率（impact_base 默认 0，避免与 slippage 双计）。作为组合级默认值保存，发起回测时可在弹窗「sqrt 高级参数」按次覆盖；版本串由实际生效参数生成。', fields: [
+    { key: 'capacity_impact_k', label: '冲击系数 k', span: 1, type: 'number', placeholder: '留空=默认 0.10', hint: '总冲击 = 组合滑点 + impact_base + k×√参与率；压测整定建议从 0.02~0.03 起步，0.10 压制过重。' },
+    { key: 'capacity_impact_base', label: '冲击基数 impact_base', span: 1, type: 'number', placeholder: '留空=默认 0', hint: '单位 bps（1bp=0.01%）；默认 0 与组合 slippage 合并，避免双重叠加。' },
+    { key: 'capacity_daily_ratio_small', label: '单日参与率·中小盘', span: 1, type: 'percent', placeholder: '留空=默认 0.5%', hint: '中小盘单日成交量预算占比（前 5 日均量为分母，无前视）；整定建议 1%~2%。' },
+    { key: 'capacity_daily_ratio_large', label: '单日参与率·大盘', span: 1, type: 'percent', placeholder: '留空=默认 1%', hint: '大盘单日成交量预算占比（前 5 日均量为分母，无前视）。' },
+    { key: 'capacity_5d_ratio_small', label: '5日参与率·中小盘', span: 1, type: 'percent', placeholder: '留空=默认 1.5%', hint: '5 日滚动窗口预算占比；整定建议 3%~5%。' },
+    { key: 'capacity_5d_ratio_large', label: '5日参与率·大盘', span: 1, type: 'percent', placeholder: '留空=默认 2%', hint: '5 日滚动窗口预算占比（大盘）。' },
+    { key: 'capacity_large_turnover', label: '大盘日均成交额门槛', span: 1, type: 'number', placeholder: '留空=默认 50 亿', hint: '单位元；用前 5 日均成交额判大盘（分钟周期不再被单 bar 成交额带偏）。' },
+    { key: 'capacity_impact_cap', label: '冲击上限', span: 1, type: 'percent', placeholder: '留空=默认 5%', hint: '总冲击超过该上限时拒绝下单；单位 %。' },
+    { key: 'capacity_slice_ttl_bars', label: '残量顺延 TTL', span: 1, type: 'number', placeholder: '留空=默认 3', hint: '单位交易日（同日多根分钟 bar 不重复消耗 TTL）；默认 3 个交易日。' },
+    { key: 'capacity_volume_caliber', label: '冲击分母口径', span: 1, type: 'select', options: 'capacityVolumeCalibers', hint: '前 5 日均量严格不含当日（默认，无前视）；旧口径含当日仅用于对照实验。' },
   ]},
 ]
 
@@ -478,6 +504,17 @@ function emptyPortfolioForm(): Record<string, any> {
     intraday_granularity: '5m',
     participation_max_days: 2,
     participation_min_slice_amount: 20000,
+    // sqrt 容量模型 v3（仅回测压测档）：留空=组合不覆盖，后端按生效默认解析
+    capacity_impact_k: null,
+    capacity_daily_ratio_small: null,
+    capacity_daily_ratio_large: null,
+    capacity_5d_ratio_small: null,
+    capacity_5d_ratio_large: null,
+    capacity_large_turnover: null,
+    capacity_impact_base: null,
+    capacity_impact_cap: null,
+    capacity_slice_ttl_bars: null,
+    capacity_volume_caliber: null,
     position_sizing: 'dynamic', daily_loss_basis: 'equity', cash_enhance_enabled: false,
     cash_enhance_equity_threshold: null, cash_enhance_position_ratio_threshold: null,
     equity_cap: null,
@@ -516,6 +553,11 @@ function toPercent(v: string | number | null | undefined, isRatio: boolean) {
   // -1 是 add_position_threshold 的"任何价都加"特殊标记，不做 ×100
   if (n === -1) return v
   return n * 100
+}
+function toBps(v: string | number | null | undefined) {
+  if (v === null || v === undefined || v === '') return v
+  const n = Number(v)
+  return Number.isFinite(n) ? Number((n * 10000).toFixed(6)) : v
 }
 function fromPercent(v: string | number | null | undefined, fld: { type: string; key: string }) {
   // select 字段（trading_session/period/role/stock_pool_id 等）原值透传，
@@ -595,6 +637,10 @@ function masterOptions(pid: number, excludeId: number | null = null) {
 function payloadValue(fld: FieldMeta, f: Record<string, any>) {
   const v = fromPercent(f[fld.key], fld)
   if (v === '' && NULLABLE_NUMERIC_FIELDS.has(fld.key)) return null
+  if (PORTFOLIO_BPS_FIELDS.has(fld.key) && v !== null && v !== undefined && v !== '') {
+    const n = Number(v)
+    return Number.isFinite(n) ? Number((n / 10000).toFixed(8)) : v
+  }
   return v
 }
 
@@ -874,9 +920,12 @@ function openCreatePortfolio() {
   portfolioHasEqw.value = false
   industryRecommendationApplied.value = false
   showParamGuide.value = false
-  // 把比例默认值转成百分比显示
+  // 把比例默认值转成百分比显示；bps 字段小数→bps
   for (const k of PORTFOLIO_RATIO_FIELDS) {
     portfolioForm.value[k] = toPercent(portfolioForm.value[k], true)
+  }
+  for (const k of PORTFOLIO_BPS_FIELDS) {
+    portfolioForm.value[k] = toBps(portfolioForm.value[k])
   }
   showPortfolioForm.value = true
 }
@@ -927,6 +976,17 @@ async function openEditPortfolio(p: PortfolioItem) {
     intraday_granularity: detail.intraday_granularity || '5m',
     participation_max_days: detail.participation_max_days ?? 2,
     participation_min_slice_amount: detail.participation_min_slice_amount ?? 20000,
+    // sqrt 容量模型 v3：NULL 原样回显为空（留空=不覆盖），老后端无字段亦为空
+    capacity_impact_k: detail.capacity_impact_k ?? null,
+    capacity_daily_ratio_small: detail.capacity_daily_ratio_small ?? null,
+    capacity_daily_ratio_large: detail.capacity_daily_ratio_large ?? null,
+    capacity_5d_ratio_small: detail.capacity_5d_ratio_small ?? null,
+    capacity_5d_ratio_large: detail.capacity_5d_ratio_large ?? null,
+    capacity_large_turnover: detail.capacity_large_turnover ?? null,
+    capacity_impact_base: detail.capacity_impact_base ?? null,
+    capacity_impact_cap: detail.capacity_impact_cap ?? null,
+    capacity_slice_ttl_bars: detail.capacity_slice_ttl_bars ?? null,
+    capacity_volume_caliber: detail.capacity_volume_caliber || null,
     position_sizing: detail.position_sizing || 'dynamic',
     daily_loss_basis: detail.daily_loss_basis || 'equity',
     cash_enhance_enabled: detail.cash_enhance_enabled,
@@ -960,9 +1020,12 @@ async function openEditPortfolio(p: PortfolioItem) {
     open_rank_seed: detail.industry_settings?.open_rank_seed ?? 20261207,
     strategies: [],
   }
-  // 比例字段转百分比显示
+  // 比例字段转百分比显示；bps 字段小数→bps
   for (const k of PORTFOLIO_RATIO_FIELDS) {
     portfolioForm.value[k] = toPercent(portfolioForm.value[k], true)
+  }
+  for (const k of PORTFOLIO_BPS_FIELDS) {
+    portfolioForm.value[k] = toBps(portfolioForm.value[k])
   }
   showPortfolioForm.value = true
 }
@@ -1216,6 +1279,7 @@ function optionsOf(src: string | undefined, pid?: number) {
   if (src === 'liquidityCalibers') return LIQUIDITY_CALIBERS.map(s => ({ value: s.value, label: s.label }))
   if (src === 'slippageCalibers') return SLIPPAGE_CALIBERS.map(s => ({ value: s.value, label: s.label }))
   if (src === 'intradayGranularities') return INTRADAY_GRANULARITIES.map(s => ({ value: s.value, label: s.label }))
+  if (src === 'capacityVolumeCalibers') return CAPACITY_VOLUME_CALIBERS.map(s => ({ value: s.value, label: s.label }))
   if (src === 'industryGateModes') return INDUSTRY_GATE_MODES.map(s => ({ value: s.value, label: s.label }))
   if (src === 'openRankModes') return [
     { value: 'code_order', label: '到达顺序（池内代码升序，确定性）' },
@@ -1563,6 +1627,18 @@ onMounted(loadPortfolios)
               </table>
               <p class="guide-note">· 行业分类数据缺失时门控 fail-open（不拦），不阻断交易；基准指数日线不足时门控状态右移一日，避免前视。</p>
               <p class="guide-note">· 怎么选、为什么、反例与实测记录 id，见「行业门控」区上方的「参数怎么设？」。</p>
+            </div>
+            <div class="guide-block" data-test="sqrt-capacity-guide">
+              <p class="guide-step"><b>sqrt 容量模型（v3 因果口径，仅回测、可选压测档）</b>：
+                本组 10 个参数留空＝不覆盖（按引擎默认），只要回测弹窗「容量模型」未选 <code>sqrt</code> 就完全不读。
+                使用方式：组合表单「sqrt 容量模型参数」填默认值（可选）→ 发起回测 → 容量模型选 <code>sqrt</code>（v3）→
+                如需按次调整，展开弹窗「sqrt 高级参数」覆盖；与「每日参与率」二选一、不并行。</p>
+              <p class="guide-step"><b>v3 口径</b>：日线预算用严格早于当日的前 5 日均量/均成交额（分钟周期用因果累计），
+                冲击分母默认 <code>prev5d_avg</code>，大盘按前 5 日均成交额判定，残量按交易日顺延（同日多 bar 不重复消耗 TTL）。
+                总冲击 = <code>组合滑点 + impact_base + k×√参与率</code>，<code>impact_base</code> 默认 0 以避免与 slippage 双计。</p>
+              <p class="guide-step"><b>整定起点（非生产默认）</b>：<code>k=0.02~0.03</code>、<code>impact_base=0</code>、
+                单日中小盘 1%~2%、5 日中小盘 3%~5%、<code>volume_caliber=prev5d_avg</code>、TTL=3 交易日。
+                版本串由实际生效参数生成（<code>v3-sqrt-…</code>），不同参数的结果不可直接混比。</p>
             </div>
           </div>
         </div>

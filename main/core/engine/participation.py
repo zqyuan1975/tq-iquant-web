@@ -121,6 +121,11 @@ class ParticipationConfig:
     bar_volume_factor: Decimal = DEFAULT_BAR_VOLUME_FACTOR
     #: 分钟根目录（``vipdoc`` 或其父目录）；None = 由 reader 用引擎配置推导。
     minute_root: Optional[str] = None
+    #: 无可用分钟切片、但日线有量时的处置（可选；默认旧行为逐位不变）：
+    #: ``fallback_open`` = 退化为当日开盘价单笔成交（旧行为）；
+    #: ``reject`` = 拒绝开盘价单笔，留痕并顺延残量（防止名义盘中拆单、
+    #:              实际仍在开盘集中成交）。
+    zero_volume_policy: str = "fallback_open"
 
     @classmethod
     def from_portfolio(cls, portfolio, minute_root: Optional[str] = None
@@ -156,6 +161,10 @@ class ParticipationConfig:
         if k_vol is None or k_vol < 0:
             k_vol = DEFAULT_BAR_VOLUME_FACTOR
         root = minute_root or getattr(portfolio, "minute_root", None)
+        policy = str(getattr(portfolio, "participation_zero_volume_policy", None)
+                     or "fallback_open").strip().lower()
+        if policy not in ("fallback_open", "reject"):
+            policy = "fallback_open"
         return cls(
             enabled=bool(getattr(portfolio, "daily_participation_enabled", False)),
             ratio=ratio,
@@ -165,6 +174,7 @@ class ParticipationConfig:
             bar_share=share,
             bar_volume_factor=k_vol,
             minute_root=str(root) if root else None,
+            zero_volume_policy=policy,
         )
 
     def to_dict(self) -> dict:
@@ -178,6 +188,7 @@ class ParticipationConfig:
             "participation_bar_share": float(self.bar_share),
             "participation_bar_volume_factor": float(self.bar_volume_factor),
             "minute_root": self.minute_root,
+            "participation_zero_volume_policy": self.zero_volume_policy,
         }
 
 
@@ -766,6 +777,23 @@ class ParticipationBook:
                     )
                     self._reserve(key, remaining, last_price or day_open)
                 return FillOutcome("suspended", 0, remaining, days_used, 0)
+            if cfg.zero_volume_policy == "reject":
+                # 可选严格档（默认关闭）：无有效分钟切片时拒绝按当日开盘价
+                # 单笔成交，残量顺延、不预留现金、不虚构成交，并显式留痕。
+                # 避免「名义参与率盘中拆单、实际仍在开盘集中竞价买入」。
+                self._stats_extra["zero_volume_rejected_days"] = (
+                    self._stats_extra.get("zero_volume_rejected_days", 0) + 1)
+                self.recorder.record(
+                    gate="participation_zero_volume_reject", layer="execution",
+                    action="block",
+                    portfolio_id=int(order.portfolio_id or 0),
+                    strategy_id=order.strategy_id, stock_code=code,
+                    bar_time=bar_time, requested_qty=remaining,
+                    message=("无 %s 有效分钟切片，且已启用拒绝开盘价兜底："
+                             "不按当日开盘价单笔成交，残量 %d 股顺延"
+                             % (cfg.granularity, remaining)),
+                )
+                return FillOutcome("deferred", 0, remaining, days_used, 0)
             self._stats["no_data_days"] += 1
             self._stats_extra["fallback_order_days"] += 1
             _iso = day.isoformat()

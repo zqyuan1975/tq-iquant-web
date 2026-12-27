@@ -16,6 +16,7 @@ from core.api.response import err, ok
 from core.config import load_config
 from core.db import get_db
 from core.models import BacktestRecord, PortfolioStrategy
+from core.engine.capacity import validate_capacity_params
 from core.engine.market_gate import MarketGateUnavailableError
 from core.services import backtest_cancel
 from core.services.html_report import build_html_report
@@ -102,6 +103,16 @@ class BacktestRequest(BaseModel):
     # 残量顺延切片（v2）。k 为 sqrt 冲击系数（0.05/0.10/0.20 做敏感性对照）。
     capacity_model: str | None = None
     capacity_impact_k: float | None = None
+    # 层 1 sqrt 容量模型其余可选参数（None=跟随组合/引擎默认；仅 sqrt 生效）
+    capacity_daily_ratio_small: float | None = None
+    capacity_daily_ratio_large: float | None = None
+    capacity_5d_ratio_small: float | None = None
+    capacity_5d_ratio_large: float | None = None
+    capacity_large_turnover: float | None = None
+    capacity_impact_base: float | None = None
+    capacity_impact_cap: float | None = None
+    capacity_slice_ttl_bars: int | None = None
+    capacity_volume_caliber: str | None = None
     # 成交量闸门流动性口径（2026-11-19，默认 None=same_day_bar 旧口径）：
     # same_day_bar=成交当根 bar 量（改动前行为）；prev5d_avg=前 5 个交易日
     # 日均量（显式选择才启用，与实盘同口径、无前视）。
@@ -125,6 +136,9 @@ class BacktestRequest(BaseModel):
     intraday_granularity: str | None = None
     participation_max_days: int | None = None
     participation_min_slice_amount: float | None = None
+    # 无有效分钟切片、但日线有量时的处置（可选，默认 fallback_open 旧行为）：
+    # reject=拒绝退化为当日开盘价单笔，显式留痕并顺延残量。
+    participation_zero_volume_policy: str | None = None
     # 日末 peak 保护（默认关）：开启后 peak/max_drawdown 只在当日最后一根 bar 更新，
     # 避免混合周期粗 bar 的周期末 close 污染峰值；纯 1d 行为不变
     daily_close_peak_enabled: bool = False
@@ -197,6 +211,16 @@ class MultiBacktestRequest(BaseModel):
     # 层 1 容量模型 run 级覆盖（None=linear 旧口径）
     capacity_model: str | None = None
     capacity_impact_k: float | None = None
+    # 层 1 sqrt 容量模型其余可选参数（None=跟随组合/引擎默认；仅 sqrt 生效）
+    capacity_daily_ratio_small: float | None = None
+    capacity_daily_ratio_large: float | None = None
+    capacity_5d_ratio_small: float | None = None
+    capacity_5d_ratio_large: float | None = None
+    capacity_large_turnover: float | None = None
+    capacity_impact_base: float | None = None
+    capacity_impact_cap: float | None = None
+    capacity_slice_ttl_bars: int | None = None
+    capacity_volume_caliber: str | None = None
     # 成交量闸门流动性口径（None=same_day_bar 旧口径；prev5d_avg 需显式选择）
     liquidity_caliber: str | None = None
     # 自适应滑点分母口径（None=same_day_bar 旧口径；prev5d_avg 需显式选择）
@@ -687,9 +711,13 @@ def _validate_backtest_request(req: BacktestRequest) -> Optional[str]:
     if req.capacity_model not in (None, "linear", "sqrt"):
         return (f"capacity_model 仅支持 linear/sqrt（None=linear），"
                 f"收到 {req.capacity_model!r}")
-    if (req.capacity_impact_k is not None
-            and not (0 < req.capacity_impact_k <= 1)):
-        return f"capacity_impact_k 须在 (0,1]，收到 {req.capacity_impact_k}"
+    _cap_err = validate_capacity_params(req)
+    if _cap_err:
+        return _cap_err
+    if (req.capacity_model == "sqrt"
+            and getattr(req, "daily_participation_enabled", None) is True):
+        return ("capacity_model=sqrt 与每日参与率二选一，不可同时开启："
+                "请关闭每日参与率，或把容量模型设为 linear")
     if req.liquidity_caliber not in (None, "", "same_day_bar", "prev5d_avg"):
         return (f"liquidity_caliber 仅支持 same_day_bar/prev5d_avg"
                 f"（None=same_day_bar），收到 {req.liquidity_caliber!r}")
@@ -718,6 +746,11 @@ def run_backtest(req: BacktestRequest, db: Session = Depends(get_db)):
     err_msg = _validate_backtest_request(req)
     if err_msg:
         return err(400, err_msg)
+    if (req.capacity_model == "sqrt"
+            and req.daily_participation_enabled is None
+            and ps.daily_participation_enabled):
+        return err(400, "组合已开启每日参与率，与 capacity_model=sqrt 二选一："
+                        "请本次传 daily_participation_enabled=false，或把容量模型设为 linear")
 
     if not _try_acquire_slot():
         # 有意保留真实 HTTP 409（非 body-code）：并发契约 + 测试断言 status_code==409
@@ -791,9 +824,13 @@ def _validate_multi_request(req: MultiBacktestRequest) -> Optional[str]:
     if req.capacity_model not in (None, "linear", "sqrt"):
         return (f"capacity_model 仅支持 linear/sqrt（None=linear），"
                 f"收到 {req.capacity_model!r}")
-    if (req.capacity_impact_k is not None
-            and not (0 < req.capacity_impact_k <= 1)):
-        return f"capacity_impact_k 须在 (0,1]，收到 {req.capacity_impact_k}"
+    _cap_err = validate_capacity_params(req)
+    if _cap_err:
+        return _cap_err
+    if (req.capacity_model == "sqrt"
+            and getattr(req, "daily_participation_enabled", None) is True):
+        return ("capacity_model=sqrt 与每日参与率二选一，不可同时开启："
+                "请关闭每日参与率，或把容量模型设为 linear")
     if req.liquidity_caliber not in (None, "", "same_day_bar", "prev5d_avg"):
         return (f"liquidity_caliber 仅支持 same_day_bar/prev5d_avg"
                 f"（None=same_day_bar），收到 {req.liquidity_caliber!r}")

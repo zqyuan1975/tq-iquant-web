@@ -232,7 +232,7 @@ const PLAYBOOK: PlaybookItem[] = [
     symptom: '回测提示 corporate_actions_missing，或持仓分红/送转/配股未被账务识别。',
     checks: [
       { label: '同步新鲜度', detail: '健康总览「公司行为同步」与公司行为页「覆盖边界」同口径：上次成功日早于最近收盘交易日即「待重同步」；从未同步/待刷新为 0 且诊断为空，才说明补齐了。', to: '/corporate-action', linkText: '查看覆盖边界' },
-      { label: '定时补数', detail: '交易日 16:30 后自动只补缺失/过期票；交易时段 09:15–15:05 走 TQ 闸 P2 暂停写库，失败按冷却时间重试。健康总览显示最近成功日、失败数与计划时间。', to: '/corporate-action', linkText: '查看调度状态' },
+      { label: '定时补数', detail: '交易日 16:30 后自动只补缺失/过期票；交易时段 09:15–15:05 走 TQ 闸 P2 暂停写库，失败按冷却时间重试（当天手工成功过、随后手工单票失败时由定时器只补失败票）。补数后自动派发漏记检测，无回测/实盘会话的交易日也覆盖。健康总览显示最近成功日、失败数与计划时间。', to: '/corporate-action', linkText: '查看调度状态' },
       { label: '手工补数', detail: '在覆盖状态区选「全部池/指定池」后点「同步公司行为」，只补缺失、幂等 upsert；单票失败记 failed，下轮自动重试。', to: '/corporate-action', linkText: '立即补数' },
       { label: '除权诊断', detail: '「除权事件诊断」按相邻交易日价格跳变推测未登记事件；确认后到台账新增/批量导入。诊断只提示，不改账。', to: '/corporate-action', linkText: '查看诊断' },
       { label: '上游没有的事件', detail: '停复牌/退市/增发不在 TQ get_divid_factors 返回内，只能在台账手工登记；这类缺口不是同步失败。', to: '/corporate-action', linkText: '手工登记' },

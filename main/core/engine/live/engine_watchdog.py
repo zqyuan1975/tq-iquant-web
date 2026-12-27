@@ -853,6 +853,13 @@ class EngineWatchdog:
                 basis_name = "uptime"
         if basis is None:
             return None
+        # XB-3（外部文件信号）：外部预警行自带价格与时间，不依赖 TQ 行情生成信号；
+        # 合成器尚无已闭合 1m bar 时用会话启动时刻兜底（basis_name="uptime"）
+        # 会把启动后前几分钟误判成 market_data_stalled，进而触发停买把批量外部
+        # 信号全灭。此处只豁免「uptime 兜底」这一假警口径；已有真实 last bar
+        # 长时间不推进时仍照常报停滞。
+        if basis_name == "uptime" and getattr(engine, "_signal_source", None) is not None:
+            return None
         # 午休/隔夜不计入停滞（否则 13:00 与 09:30 开盘首分钟必报假警）
         silence = _tradable_seconds(basis, now)
         if silence <= self._market_stall:

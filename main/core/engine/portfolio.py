@@ -304,22 +304,25 @@ class Portfolio:
         # 不受影响；builder 从组合表字段装配。
         self.adaptive_slippage_enabled: bool = False
         self.slippage_impact_coef: Decimal = Decimal("0.10")
-        # 层 1 容量模型（默认 linear=旧口径）：sqrt 启用「参与率 + sqrt 冲击 +
-        # 残量顺延切片」，替代 4% 成交量闸门与固定单笔金额闸门。参数取保守值，
-        # 可由 run 级请求覆盖；capacity_model != "sqrt" 时全部不生效（行为逐位一致）。
+        # 层 1 容量模型（默认 linear=旧口径）：sqrt 启用 v3 因果参与率预算 +
+        # sqrt 冲击 + 残量按交易日顺延，替代 4% 成交量闸门。下列参数均可由
+        # 组合表/run 请求覆盖；capacity_model != "sqrt" 时全部不生效（v1 逐位一致）。
         self.capacity_model: str = "linear"
-        # 单日参与率：中小盘 0.5% / 超大市值 1%（当日成交额 ≥ capacity_large_turnover）
+        # 单日参与率：中小盘 0.5% / 大盘 1%（前 5 日均成交额 ≥ capacity_large_turnover）
         self.capacity_daily_ratio_small: Decimal = Decimal("0.005")
         self.capacity_daily_ratio_large: Decimal = Decimal("0.01")
-        # 最近 5 个交易日累计参与率：中小盘 1.5% / 超大市值 2%
+        # 最近 5 个交易日累计参与率：中小盘 1.5% / 大盘 2%
         self.capacity_5d_ratio_small: Decimal = Decimal("0.015")
         self.capacity_5d_ratio_large: Decimal = Decimal("0.02")
         self.capacity_large_turnover: Decimal = Decimal("5000000000")
-        # sqrt 冲击：20bps + k×√参与率，> 上限判不可成交
-        self.capacity_impact_base: Decimal = Decimal("0.002")
+        # sqrt 冲击 = 组合 slippage + impact_base + k×√参与率；
+        # impact_base 默认 0（消除与组合 slippage 的双重基础滑点），> impact_cap 判不可成交
+        self.capacity_impact_base: Decimal = Decimal("0")
         self.capacity_impact_k: Decimal = Decimal("0.10")
         self.capacity_impact_cap: Decimal = Decimal("0.05")
-        # 残量顺延切片 TTL（根 bar）：超期作废，不整单拒绝
+        # 冲击参与率分母口径（仅 sqrt）：prev5d_avg=前 5 日均量（无前视，默认）
+        self.capacity_volume_caliber: str = "prev5d_avg"
+        # 残量顺延 TTL（交易日）：超期作废，不整单拒绝
         self.capacity_slice_ttl_bars: int = 3
         # 每日参与率 + 跨日累积成交模型（2026-12-23，全部默认关闭）：开启后 BUY
         # 按「日级参与率额度 + 日内 bar 分摊」切成多笔成交，残量跨交易日累积。

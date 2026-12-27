@@ -4,13 +4,16 @@ from decimal import Decimal
 
 import polars as pl
 
-from core.engine.backtest_engine import BacktestEngine
-from core.engine.capacity import CapacityBudget, capacity_model_version
+from core.engine.backtest_engine import BacktestEngine, _capacity_carry_decision
+from core.engine.capacity import (
+    CapacityBudget, capacity_model_version, validate_capacity_params,
+)
 from core.engine.event import OrderEvent
 from core.engine.execution_engine import SimulatedDispatcher
 from core.engine.portfolio import Portfolio
 from core.engine.risk_manager import PortfolioRiskManager, StrategyRiskManager
 from core.engine.strategy_context import StrategyContext
+from core.services.backtest_service import CAPACITY_DEFAULTS, resolve_capacity_effective
 from tq_iquant_shared.constants import SignalType, TradeType
 
 STOCK = "000001.SZ"
@@ -76,27 +79,34 @@ def test_five_day_cumulative_participation():
 
 
 def test_capacity_model_version_tracks_k():
-    """版本串：linear=v1；sqrt 带参与率与 k，k 变化即不可混比。"""
-    assert capacity_model_version(
-        "linear", daily_small=Decimal("0.005"), daily_large=Decimal("0.01"),
-        five_day_small=Decimal("0.015"), five_day_large=Decimal("0.02"),
-        impact_k=Decimal("0.10"),
-    ) == "v1"
-    v2 = capacity_model_version(
-        "sqrt", daily_small=Decimal("0.005"), daily_large=Decimal("0.01"),
+    """版本串：linear=v1；sqrt=v3 且带全部生效参数，任一变化即不可混比。"""
+    base = dict(
+        daily_small=Decimal("0.005"), daily_large=Decimal("0.01"),
         five_day_small=Decimal("0.015"), five_day_large=Decimal("0.02"),
         impact_k=Decimal("0.10"),
     )
-    assert v2.startswith("v2-sqrt-p0.5%/1%-5d1.5%/2%-k0.1")
+    assert capacity_model_version("linear", **base) == "v1"
+    v3 = capacity_model_version("sqrt", **base)
+    assert v3 == "v3-sqrt-p0.5%/1%-5d1.5%/2%-k0.1-b0-cap5%-calprev5d_avg-ttl3d"
+    for field, value in (
+        ("impact_k", Decimal("0.02")),
+        ("impact_base", Decimal("0.0002")),
+        ("impact_cap", Decimal("0.03")),
+        ("ttl_days", 5),
+        ("volume_caliber", "same_day_bar"),
+        ("daily_small", Decimal("0.01")),
+    ):
+        assert capacity_model_version("sqrt", **{**base, field: value}) != v3
 
 
 def test_sqrt_impact_slippage_formula_and_cap():
-    """sqrt 冲击 = 20bps + k×√参与率；> 5% 判不可成交（None）。"""
+    """sqrt 冲击 = 组合滑点 + impact_base + k×√参与率；> 5% 判不可成交（None）。"""
     dispatcher = SimulatedDispatcher(
         open_prices={STOCK: Decimal("10")},
         bar_volumes={STOCK: 1_000_000},
         slippage_impact_coef=Decimal("0.10"),
         impact_model="sqrt",
+        impact_base=Decimal("0.002"),
     )
     order = _order(10_000, datetime(2026, 1, 5))  # 参与率 1% → 0.2% + 1% = 1.2%
     trade = dispatcher.place_order(order)
@@ -106,6 +116,21 @@ def test_sqrt_impact_slippage_formula_and_cap():
 
     too_large = _order(1_000_000, datetime(2026, 1, 5))  # 参与率 100% → 10.2%
     assert dispatcher.place_order(too_large) is None
+
+
+def test_sqrt_impact_base_default_zero_no_double_count():
+    """v3 默认 impact_base=0：仅 k×√参与率，不与组合 slippage 双计。"""
+    dispatcher = SimulatedDispatcher(
+        open_prices={STOCK: Decimal("10")},
+        bar_volumes={STOCK: 1_000_000},
+        slippage=Decimal("0.002"),
+        slippage_impact_coef=Decimal("0.02"),
+        impact_model="sqrt",
+    )
+    trade = dispatcher.place_order(_order(10_000, datetime(2026, 1, 5)))
+    assert trade is not None
+    # 0.2%（组合滑点）+ 0.02×√1% = 0.2% + 0.2% = 0.4%
+    assert trade.price == Decimal("10.04")
 
 
 def test_linear_impact_unchanged_by_default():
@@ -198,3 +223,95 @@ def test_engine_expires_after_ttl_without_whole_reject():
     gates = [d["gate"] for d in result["decisions"]]
     assert "capacity_slice" in gates
     assert "capacity_slice_expired" in gates
+
+
+def test_daily_budget_uses_prior_5d_avg_no_lookahead():
+    """日线口径：当日预算只取严格早于当日的前 5 日均量，不含当日量。"""
+    days = [datetime(2026, 1, d) for d in (5, 6, 7, 8, 9, 12)]
+    rows = [(d, 1_000_000) for d in days[:-1]] + [(days[-1], 100_000_000)]
+    budget = _budget(rows, daily_small=Decimal("0.01"),
+                     five_day_small=Decimal("0.5"))
+    # 前 5 日均量 100 万 × 1% = 1 万股；若错用当日 1 亿会变成 100 万股
+    allowed, _why = budget.allow(STOCK, days[-1], 100_000_000,
+                                 Decimal("10"), 1_000_000, lot=1)
+    assert allowed == 10_000
+    assert budget._prior_days(STOCK, days[-1], True) == [d.date() for d in days[:-1]]
+
+
+def test_is_large_uses_prior_5d_avg_turnover():
+    """大盘判定用前 5 日均成交额（不含当日单 bar），分钟周期不再失真。"""
+    days = [datetime(2026, 1, d) for d in (5, 6, 7, 8, 9, 12)]
+    # 前 5 日：10 元 × 10 亿股 = 100 亿/日；当日 bar 成交额只有 10 元 × 100 股
+    rows = [(d, 1_000_000_000, Decimal("10")) for d in days[:-1]]
+    rows.append((days[-1], 100, Decimal("10")))
+    df = pl.DataFrame({
+        "datetime": [r[0] for r in rows],
+        "Close": [r[2] for r in rows],
+        "Volume": [r[1] for r in rows],
+    })
+    budget = CapacityBudget({STOCK: {"1d": df}})
+    assert budget._is_large(STOCK, days[-1], Decimal("10"), 100) is True
+    # 9000 亿阈值下的同一序列应判中小盘
+    strict = CapacityBudget({STOCK: {"1d": df}},
+                            large_turnover=Decimal("900000000000"))
+    assert strict._is_large(STOCK, days[-1], Decimal("10"), 100) is False
+
+
+def test_validate_capacity_params_bounds_and_caliber():
+    """统一参数校验：范围、枚举、None 放行。"""
+    class Req:
+        def __init__(self, **kw):
+            self.__dict__.update(kw)
+
+    assert validate_capacity_params(Req()) is None
+    assert validate_capacity_params(Req(capacity_impact_base=0,
+                                        capacity_slice_ttl_bars=3,
+                                        capacity_volume_caliber="prev5d_avg")) is None
+    assert validate_capacity_params(Req(capacity_impact_k=1.5)) is not None
+    assert validate_capacity_params(Req(capacity_impact_base=-0.001)) is not None
+    assert validate_capacity_params(Req(capacity_slice_ttl_bars=0)) is not None
+    assert validate_capacity_params(Req(capacity_volume_caliber="bad")) is not None
+
+
+def test_resolve_capacity_effective_precedence():
+    """生效参数：run 级 > 组合级 > v3 默认；非法口径/TTL 回落默认。"""
+    class Obj:
+        def __init__(self, **kw):
+            self.__dict__.update(kw)
+
+    defaults = resolve_capacity_effective(Obj())
+    assert defaults == CAPACITY_DEFAULTS
+    assert defaults["capacity_impact_base"] == Decimal("0")
+    assert defaults["capacity_volume_caliber"] == "prev5d_avg"
+
+    ps = Obj(capacity_impact_k=Decimal("0.03"),
+             capacity_daily_ratio_small=Decimal("0.02"),
+             capacity_slice_ttl_bars=5,
+             capacity_volume_caliber="same_day_bar")
+    req = Obj(capacity_impact_k=Decimal("0.02"),
+              capacity_slice_ttl_bars=99,
+              capacity_volume_caliber="bad")
+    eff = resolve_capacity_effective(req, ps)
+    assert eff["capacity_impact_k"] == Decimal("0.02")       # run 覆盖组合
+    assert eff["capacity_daily_ratio_small"] == Decimal("0.02")  # 组合覆盖默认
+    assert eff["capacity_slice_ttl_bars"] == 30              # 越界夹取 [1,30]
+    assert resolve_capacity_effective(Obj(capacity_slice_ttl_bars=0))[
+        "capacity_slice_ttl_bars"] == 1
+    assert eff["capacity_volume_caliber"] == "prev5d_avg"    # 非法口径回落默认
+
+
+def test_capacity_carry_ttl_counts_trading_days_not_bars():
+    """残量 TTL 按交易日计：同日多根分钟 bar 不重复消耗寿命。"""
+    from datetime import date
+
+    order = _order(100, datetime(2026, 1, 5, 9, 35))
+    # 同日后续 bar 不计新的一天
+    expired, used, last = _capacity_carry_decision(order, datetime(2026, 1, 5, 9, 40), 2)
+    assert (expired, used, last) == (False, 1, date(2026, 1, 5))
+    order.capacity_carry_bars = used
+    order.capacity_carry_last_date = last
+    expired, used, last = _capacity_carry_decision(order, datetime(2026, 1, 5, 10, 0), 2)
+    assert (expired, used, last) == (False, 1, date(2026, 1, 5))
+    # 次日计第 2 天 → 达 TTL 作废
+    expired, used, last = _capacity_carry_decision(order, datetime(2026, 1, 6, 9, 35), 2)
+    assert (expired, used, last) == (True, 2, date(2026, 1, 6))

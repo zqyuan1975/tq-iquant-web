@@ -112,6 +112,53 @@ def test_derive_enabled_returns_structured_quota(client, monkeypatch):
         assert lim["source"] and lim["formula"]
 
 
+def test_derive_risk_factor_comparison_is_read_only_and_off_by_default(
+        client, monkeypatch):
+    """A3 风控因子只读对照：显式开启才附加对照，主口径一字不变。"""
+    c, Session = client
+    db = Session()
+    pid = _seed(db)
+    db.close()
+    _enable(monkeypatch)
+
+    base = c.get("/api/capital/derive", params={"portfolio_id": pid}).json()["data"]
+    assert "risk_factor_comparison" not in base
+    assert Decimal(base["entitlement"]) == Decimal("1000000")
+
+    # 权益 160 万 / 峰值 200 万 = 回撤 20%，超过组合 max_drawdown=0.2
+    # 按 A3 公式 dd_factor=0、日亏未知降级 → 对照额度应被压降
+    cmp_body = c.get("/api/capital/derive", params={
+        "portfolio_id": pid,
+        "include_risk_factor": "true",
+        "equity": 1600000,
+        "peak_equity": 2000000,
+    }).json()
+    assert cmp_body["code"] == 0
+    data = cmp_body["data"]
+    same_equity_base = c.get("/api/capital/derive", params={
+        "portfolio_id": pid, "equity": 1600000,
+    }).json()["data"]
+    assert Decimal(data["entitlement"]) == Decimal(same_equity_base["entitlement"])
+    assert "risk_factor_comparison" not in same_equity_base
+    cmp = data["risk_factor_comparison"]
+    assert cmp["applied"] is False and cmp["read_only"] is True
+    assert cmp["risk_factor_result"]["status"] == "degraded"
+    assert "drawdown_unknown" not in cmp["risk_factor_result"]["degraded"]
+    alt_ent = Decimal(cmp["with_risk_factor"]["entitlement"])
+    assert alt_ent < Decimal(data["entitlement"])
+    assert Decimal(cmp["delta"]["entitlement"]) == alt_ent - Decimal(same_equity_base["entitlement"])
+    assert Decimal(cmp["delta"]["entitlement_ratio"]) == alt_ent / Decimal(same_equity_base["entitlement"])
+
+    # 熔断对照：Rd=0 → 对照额度为 0，主口径仍不变
+    breaker = c.get("/api/capital/derive", params={
+        "portfolio_id": pid, "include_risk_factor": "true",
+        "breaker_triggered": "true",
+    }).json()["data"]
+    assert Decimal(breaker["entitlement"]) == Decimal("1000000")
+    assert breaker["risk_factor_comparison"]["risk_factor_result"]["risk_factor"] == "0"
+    assert Decimal(breaker["risk_factor_comparison"]["with_risk_factor"]["entitlement"]) == 0
+
+
 def test_derive_missing_portfolio_returns_404(client, monkeypatch):
     c, _ = client
     _enable(monkeypatch)
@@ -277,3 +324,60 @@ def test_outlet_ops_p1_confirm_return_flow(client, monkeypatch):
         "idempotency_key": "api-op-1"}).json()
     assert body["data"]["id"] == op["id"]
     assert body["data"]["deduplicated"] is True
+
+
+def test_outlet_ops_reconcile_account_is_read_only(client, monkeypatch):
+    """G4 账户余额只读核对：无快照 / 足额 / 不足三态，绝不改台账或账本。"""
+    from datetime import datetime
+    from core.models import LiveAccountSnapshot, LiveSession
+    c, Session = client
+    oid = _seed_outlet(Session)
+    _enable_outlet(monkeypatch)
+    db = Session()
+    sess = LiveSession(name="账户核对会话", mode="simulation", status="running",
+                       engine="tdx", execution_mode="alert",
+                       cash_outlet_mode="P1")
+    db.add(sess)
+    db.commit()
+    sid = sess.id
+    db.close()
+
+    assert c.get("/api/capital/outlet-ops/reconcile-account",
+                 params={"live_session_id": 99999}).json()["code"] == 404
+    no_snap = c.get("/api/capital/outlet-ops/reconcile-account",
+                    params={"live_session_id": sid}).json()["data"]
+    assert no_snap["status"] == "no_account_snapshot"
+    assert no_snap["read_only"] is True and no_snap["orders_unchanged"] is True
+
+    op = c.post("/api/capital/outlet-ops", json={
+        "outlet_id": oid, "amount": "10000", "mode": "P1",
+        "live_session_id": sid, "idempotency_key": "recon-acct-1",
+    }).json()["data"]
+    c.post(f"/api/capital/outlet-ops/{op['id']}/confirm",
+           json={"approved_by": "tester"})
+
+    def _snap(cash):
+        db2 = Session()
+        db2.add(LiveAccountSnapshot(
+            live_session_id=sid, engine="tdx",
+            captured_at=datetime(2026, 12, 27, 10, 0),
+            available_cash=Decimal(cash)))
+        db2.commit()
+        db2.close()
+
+    _snap("50000")
+    ok_res = c.get("/api/capital/outlet-ops/reconcile-account",
+                   params={"live_session_id": sid}).json()["data"]
+    assert ok_res["status"] == "ok"
+    assert Decimal(ok_res["outstanding_principal"]) == Decimal("10000")
+    assert Decimal(ok_res["account_available_cash"]) == Decimal("50000")
+    assert Decimal(ok_res["diff"]) == Decimal("40000")
+
+    _snap("8000")
+    warn = c.get("/api/capital/outlet-ops/reconcile-account",
+                 params={"live_session_id": sid}).json()["data"]
+    assert warn["status"] == "warning"
+    assert Decimal(warn["diff"]) == Decimal("-2000")
+    # 只读：台账状态仍为 EXECUTED，未回流、未改账
+    assert c.get("/api/capital/outlet-ops",
+                 params={"live_session_id": sid}).json()["data"]["summary"]["executed_count"] == 1

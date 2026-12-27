@@ -143,3 +143,7 @@ main/vendor/chan_v12/reports/report_*_2*.html
 
 # 本地备份产物（1.38GB，每日一份，仅本机留存，不入库）
 /backup/
+
+# 隔离实验库与临时回测参数快照（运行期产物，不得入库或随包）
+/.tmp_probe/
+/bt.yaml

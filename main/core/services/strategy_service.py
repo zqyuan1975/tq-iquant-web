@@ -260,6 +260,36 @@ def serialize_portfolio(
             getattr(p, "participation_min_slice_amount", 20000)
             if getattr(p, "participation_min_slice_amount", None) is not None
             else 20000),
+        # 层 1 sqrt 容量模型可选参数：NULL=不覆盖引擎默认，原样回给前端
+        "capacity_impact_k": (
+            float(p.capacity_impact_k)
+            if getattr(p, "capacity_impact_k", None) is not None else None),
+        "capacity_daily_ratio_small": (
+            float(p.capacity_daily_ratio_small)
+            if getattr(p, "capacity_daily_ratio_small", None) is not None else None),
+        "capacity_daily_ratio_large": (
+            float(p.capacity_daily_ratio_large)
+            if getattr(p, "capacity_daily_ratio_large", None) is not None else None),
+        "capacity_5d_ratio_small": (
+            float(p.capacity_5d_ratio_small)
+            if getattr(p, "capacity_5d_ratio_small", None) is not None else None),
+        "capacity_5d_ratio_large": (
+            float(p.capacity_5d_ratio_large)
+            if getattr(p, "capacity_5d_ratio_large", None) is not None else None),
+        "capacity_large_turnover": (
+            float(p.capacity_large_turnover)
+            if getattr(p, "capacity_large_turnover", None) is not None else None),
+        "capacity_impact_base": (
+            float(p.capacity_impact_base)
+            if getattr(p, "capacity_impact_base", None) is not None else None),
+        "capacity_impact_cap": (
+            float(p.capacity_impact_cap)
+            if getattr(p, "capacity_impact_cap", None) is not None else None),
+        "capacity_slice_ttl_bars": (
+            int(p.capacity_slice_ttl_bars)
+            if getattr(p, "capacity_slice_ttl_bars", None) is not None else None),
+        "capacity_volume_caliber": (
+            getattr(p, "capacity_volume_caliber", None) or None),
         # 行业门控（组合 JSON 侧配置，缺省全关=旧行为）
         "industry_settings": portfolio_settings.get_industry_settings(p.id),
         # 实盘单票上限 / 现金下限：NULL=不限制，原样回给前端（百分比由前端换算）
@@ -371,6 +401,11 @@ def _apply_portfolio_fields(p: PortfolioStrategy, req) -> None:
                   "participation_max_days", "participation_min_slice_amount"):
         if _field_sent(req, _name) and getattr(req, _name, None) is not None:
             setattr(p, _name, getattr(req, _name))
+    # 层 1 sqrt 容量模型可选参数（None=未携带→不动已有值；显式值按值落库）
+    from core.engine.capacity import CAPACITY_PARAM_FIELDS
+    for _name in CAPACITY_PARAM_FIELDS:
+        if _field_sent(req, _name):
+            setattr(p, _name, getattr(req, _name, None))
     # W2 仓位模型 + 现金管理（请求携带默认值，按值落库）
     if getattr(req, "position_sizing", None) is not None:
         p.position_sizing = req.position_sizing
