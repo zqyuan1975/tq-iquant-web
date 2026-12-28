@@ -183,6 +183,17 @@ _DEALS_STALE_MARKER = "bridge_deals_stale:"
 # 撤单未确认（桥返回 pending、有限复查后仍未观察到终态）标记前缀。
 # 不判已撤：订单保持 submitted，由终态同步（53/54）或超时兜底收敛。
 _CANCEL_UNCONFIRMED_MARKER = "cancel_unconfirmed:"
+# 「回执 ok 但柜台委托号为空」标记（2026-12-28 真机 id85/86）：TDX 批量确认返回
+# ok = 已点击『发送』且该委托行已从「交易信号」窗口消失，即**确已报出**，ref 为空
+# 只表示委托表当时尚未回显委托号。旧逻辑把它当「未提交」：180s 后判 rejected →
+# unclaimed-retry 回 deferred 重报，而柜台早已成交，同一笔买入在台账里留下
+# 「deferred 孤儿 + filled 补记」两行，且 deferred 单后续放行会重复买入。
+# 带本标记的单保持 submitted（同向在途门继续挡新单），只等成交/撤单回报认领
+# （见 claim_sent_unclaimed_deals），超过 grace 仍无回报则打 grace 标记 + 风险
+# 告警交人工核对，**绝不判废、绝不自动重发**。
+_SENT_UNCLAIMED_TAG = "sent_unclaimed"
+_SENT_UNCLAIMED_MARKER = _SENT_UNCLAIMED_TAG + ":"
+_SENT_UNCLAIMED_GRACE_MARKER = _SENT_UNCLAIMED_TAG + "_grace:"
 # 未知方向外部成交的日志抑制：同一 (code, direction, 委托号) 首次 ERROR + risk
 # 事件一次性，之后按分钟聚合计数（原实现每 5s 刷一条，整日刷屏）。
 _UNKNOWN_DEAL_DIR_INTERVAL = 60.0
@@ -782,6 +793,112 @@ class OrderStateMachine:
             ),
         })
 
+    #: 「回执 ok 但 ref 为空」成交认领的已认领单号检索窗口（小时）。
+    _SENT_UNCLAIMED_CLAIM_LOOKBACK_HOURS = 36
+
+    def claim_sent_unclaimed_deals(
+            self, db: Session, deals: list, claimed_refs=None) -> set:
+        """把「回执 ok 但柜台委托号未回显」的单按成交回报认领回原行（2026-12-28）。
+
+        背景（真机 id85/86）：批量确认 ok ref=- 的单 180s 后被判 rejected → 回 deferred
+        重报；成交回报因没有平台单绑定 order_ref，被 ``record_external_deals`` 当成
+        「柜台成交无对应平台委托」补记成 ext 行——同一笔买入在台账里出现两行
+        （deferred 孤儿 + filled 补记），且 deferred 单后续放行会重复买入。
+
+        认领口径（宁可不绑，绝不误绑）：
+        - 只认带 ``sent_unclaimed`` 标记、无 order_ref、submitted/partial 的本会话单；
+        - 成交回报的**代码 + 方向**必须与委托一致（方向判不出的行不参与）；
+        - 累计成交量 ≤ 委托量，且委托号未被任何入口（含其它会话）认领；
+        - 候选委托号**唯一**才绑定；无候选（回报未到）或多候选（歧义）保持原状。
+        认领后走正常 ``backfill_order``（apply=True），原行直接转 filled/partial，
+        不会再产生 ext 补记行。
+
+        返回本轮新绑定的委托号集合（调用方并入 claimed_refs 防重复补记）。
+        """
+        session_id = self._ctx.session_id
+        rows = (
+            db.query(LiveOrder)
+            .filter(
+                LiveOrder.live_session_id == session_id,
+                LiveOrder.order_ref.is_(None),
+                LiveOrder.status.in_(["submitted", "partial"]),
+                LiveOrder.error_message.like("%" + _SENT_UNCLAIMED_TAG + "%"),
+            )
+            .order_by(LiveOrder.id)
+            .all()
+        )
+        if not rows or not deals:
+            return set()
+        claimed = set(claimed_refs or ())
+        # 跨入口已认领的柜台委托号：一张柜台单只能属于一个入口。外部补记行
+        # （bridge_order_id=ext:*）不算已认领——它们恰恰是「成交没被平台单认领」的
+        # 补记，把其 ref 当已占用会挡住本方法认领（真机 id87/88 即此形态）。
+        cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(
+            hours=self._SENT_UNCLAIMED_CLAIM_LOOKBACK_HOURS)
+        try:
+            for (ref,) in (
+                db.query(LiveOrder.order_ref)
+                .filter(
+                    LiveOrder.order_ref.isnot(None),
+                    LiveOrder.created_at >= cutoff,
+                    or_(
+                        LiveOrder.bridge_order_id.is_(None),
+                        ~LiveOrder.bridge_order_id.like(
+                            _EXTERNAL_KEY_PREFIX + "%"),
+                    ),
+                )
+                .all()
+            ):
+                text = str(ref or "").strip()
+                if text:
+                    claimed.add(text)
+        except Exception:  # noqa: BLE001 — 辅助查询失败：退化按本会话已认领判定
+            logger.warning(
+                "sent-unclaimed claim: 读取已认领柜台委托号失败，退化按本会话判定 "
+                "(session %s)", session_id, exc_info=True)
+        groups: Dict[str, list] = {}
+        for d in deals:
+            if not isinstance(d, dict):
+                continue
+            ref = str(d.get("order_ref") or "").strip()
+            if not ref or ref in claimed:
+                continue
+            groups.setdefault(ref, []).append(d)
+        if not groups:
+            return set()
+        bound: set = set()
+        for lo in rows:
+            want_side = str(lo.trade_type or "").strip().lower()
+            code = str(lo.stock_code or "")
+            qty = int(lo.quantity or 0)
+            if not code or qty <= 0:
+                continue
+            cands = []
+            for ref, group in groups.items():
+                if ref in bound:
+                    continue
+                if any(_deal_code(d) != code for d in group):
+                    continue
+                sides = {_deal_trade_type(d) for d in group}
+                if sides != {want_side}:
+                    continue
+                vol = sum(int(d.get("volume") or 0) for d in group)
+                if vol <= 0 or vol > qty:
+                    continue
+                cands.append(ref)
+            if len(cands) != 1:
+                continue  # 无候选（回报未到）/ 歧义（宁可不绑）→ 保持待认领
+            ref = cands[0]
+            lo.order_ref = ref
+            lo.error_message = None
+            self.backfill_order(db, lo, groups[ref])
+            bound.add(ref)
+            logger.warning(
+                "sent-unclaimed claim: order %s %s %s 按成交回报认领柜台委托号 ref=%s"
+                "（原行直接回填，不补记外部成交、不重报）(session %s)",
+                lo.id, lo.trade_type, code, ref, session_id)
+        return bound
+
     def record_external_deals(self, db: Session, deals: list) -> int:
         """补记柜台侧没有平台委托的成交（人工/外部下单），按幂等键去重入库。
 
@@ -820,6 +937,11 @@ class OrderStateMachine:
         claimed_remarks = set(
             str(r[1])[:20] for r in rows
             if r[1] and not str(r[1]).startswith(_EXTERNAL_KEY_PREFIX))
+
+        # 2026-12-28：先把成交回报认领给「回执 ok 但 ref 为空」的平台单——否则同一笔
+        # 买入会被当成外部成交补记成 ext 行，与仍在途（甚至已回 deferred）的原单
+        # 形成两行台账。认领成功即从 claimed_refs 里剔除，下面不会再补记。
+        claimed_refs |= self.claim_sent_unclaimed_deals(db, deals, claimed_refs)
 
         groups: Dict[str, list] = {}
         for d in deals:
@@ -1330,6 +1452,50 @@ class OrderStateMachine:
                     matched_deals = [d for d in by_ref if d.get("remark") == remark]
         return bool(rows), matched_deals, query_ok
 
+    def _hold_sent_unclaimed(
+            self, lo: LiveOrder, age: timedelta, grace: int) -> None:
+        """「回执 ok 但 ref 为空」的单：保持 submitted，禁止判废与自动重发。
+
+        2026-12-28 事故（000785/000898）：批量确认 ok ref=- 被判「无委托号」rejected，
+        unclaimed-retry 随即回 deferred 重报；柜台其实已成交（成交回填又补记一行），
+        于是同一笔买入出现 deferred 孤儿 + filled 补记两行，且 deferred 单后续放行
+        会再买一次。
+
+        本方法只做一件事：超过 grace 仍无成交/撤单回报时，一次性打 grace 标记 +
+        风险告警（明确交人工核对）；其余情况原样保持，等待
+        ``claim_sent_unclaimed_deals`` 按成交回报认领，或 60s 复核按柜台委托认领。
+        绝不改判 rejected、绝不回 deferred。
+        """
+        msg = str(lo.error_message or "")
+        if age < timedelta(seconds=grace) or msg.startswith(
+                _SENT_UNCLAIMED_GRACE_MARKER):
+            return
+        lo.error_message = (_SENT_UNCLAIMED_GRACE_MARKER + (
+            "回执 ok 但柜台委托号未回显已超 %d 秒（平台单号 %s，%s %s %s 股，"
+            "提交于 %s）；已保留在途并禁止自动重发，请人工核对柜台后补录或撤单"
+            % (int(age.total_seconds()), getattr(lo, "id", None), lo.stock_code,
+               (lo.trade_type or "").upper(), lo.quantity,
+               lo.created_at.isoformat() if lo.created_at else "-")))[:500]
+        logger.error(
+            "expire: order %s %s %s sent_unclaimed past grace %ds — keep pending, "
+            "block auto re-post for manual review",
+            lo.id, lo.trade_type, lo.stock_code, int(age.total_seconds()))
+        self._emit("risk", {
+            "session_id": self._ctx.session_id,
+            "rule": "sent_unclaimed_manual_review",
+            "order_id": lo.id,
+            "broker_order_id": lo.order_ref,
+            "stock_code": lo.stock_code,
+            "trade_type": (lo.trade_type or "").upper(),
+            "quantity": lo.quantity,
+            "submitted_at": lo.created_at.isoformat() if lo.created_at else None,
+            "grace_seconds": grace,
+            "message": (
+                "委托回执 ok 但柜台委托号始终未回显（平台单号 %s，%s %s %s 股）："
+                "已保留在途并禁止自动重发，请人工核对柜台成交/委托后再决定补录或撤单"
+                % (lo.id, lo.stock_code, (lo.trade_type or "").upper(), lo.quantity)),
+        })
+
     def expire_stale_orders(self, db: Session, pending: Optional[list] = None) -> None:
         """陈旧单失效：始终匹配不到 order_ref 且超过阈值的 submitted/partial 单 → rejected。
 
@@ -1384,6 +1550,13 @@ class OrderStateMachine:
                 continue
             age = now_utc - lo.created_at
             if age < _ORDER_REF_MATCH_TIMEOUT:
+                continue
+            if _SENT_UNCLAIMED_TAG in str(lo.error_message or ""):
+                # 「回执 ok 但 ref 为空」：确已报出，只是委托表未回显委托号。判废会
+                # 释放同股同向门 → 已成交的单被后续信号重报 = 重复成交（2026-12-28
+                # 000785/000898 事故）。保持 submitted + 标记，等成交回报认领
+                # （claim_sent_unclaimed_deals）或 60s 复核的柜台委托认领收口。
+                self._hold_sent_unclaimed(lo, age, grace)
                 continue
             # 超时单：先尝试 remark 兜底（修复 A+）。无 bridge_order_id 跳过兜底直接 reject。
             if lo.bridge_order_id:

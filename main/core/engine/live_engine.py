@@ -168,6 +168,9 @@ from .live.order_machine import (
     _ORDER_STATUS_TERMINAL_REJECTED,
     _UNTRACEABLE_MARKER,
     _MANUAL_REVIEW_MARKER,
+    _SENT_UNCLAIMED_TAG,
+    _SENT_UNCLAIMED_MARKER,
+    _EXTERNAL_KEY_PREFIX,
 )
 from .live.breaker import BreakerService
 from .live.account_risk import AccountRiskService
@@ -6937,6 +6940,12 @@ class LiveEngine:
 
         只读辅助查询，复用调用方会话（两个调用点都在写入之前）；查询失败回滚并
         按空集合处理（退化为旧行为：仍可能认领别处的单，但不会中断交易主链路）。
+
+        2026-12-28：排除外部成交补记行（``bridge_order_id=ext:*``）。它们带的
+        order_ref 恰恰是「这笔柜台成交通知时平台没有任何单认领它」的足迹（真机
+        id87/88）。把这类 ref 算作「已认领」会让 ``_unclaimed_filled_orphan`` 的
+        双卖闸失效：明明柜台已有同码同向同量成交单，却因为 ext 行占着 ref 而看不出
+        来，未认领单照旧被回 deferred 重报（重复买入）。
         """
         cutoff = datetime.now(timezone.utc).replace(tzinfo=None) - timedelta(
             hours=self._CLAIMED_REF_LOOKBACK_HOURS)
@@ -6944,7 +6953,10 @@ class LiveEngine:
         try:
             for (ref,) in (db.query(LiveOrder.order_ref)
                            .filter(LiveOrder.order_ref.isnot(None),
-                                   LiveOrder.created_at >= cutoff)
+                                   LiveOrder.created_at >= cutoff,
+                                   or_(LiveOrder.bridge_order_id.is_(None),
+                                       ~LiveOrder.bridge_order_id.like(
+                                           _EXTERNAL_KEY_PREFIX + "%")))
                            .all()):
                 text = str(ref or "").strip()
                 if text:
@@ -21136,7 +21148,8 @@ class LiveEngine:
 
     def _adopt_late_broker_order(self, lo: LiveOrder,
                                  orders: Optional[list],
-                                 taken_refs: Optional[set] = None) -> bool:
+                                 taken_refs: Optional[set] = None,
+                                 *, include_terminal: bool = False) -> bool:
         """把「迟到出现在柜台的同码同向同量活单」认领回本单（2026-11-26）。
 
         事故：order 35（风控卖出 603281 2400 @15.33）在通达信界面 09:30:41 点击
@@ -21148,6 +21161,12 @@ class LiveEngine:
         这里做保守认领：代码 + 方向 + 委托量完全相等、状态为柜台活单、ref 未被本批
         其他单占用；**唯一候选**才绑定，歧义不绑（宁可下轮再看）。认领后回写
         order_ref、恢复 submitted，交由 poll_deals 正常跟踪成交/撤单。
+
+        ``include_terminal``（2026-12-28）：只给「回执 ok 但 ref 为空」的单用——这类
+        单确已报出，若柜台随后把它撤单/废单（无成交），也要能绑回 ref 让终态同步
+        收敛为 canceled/rejected，否则它会永远停在 submitted 占着同向门。为此额外
+        接受 53/54/57，但要求**零成交**（有成交的走成交回报认领），且柜台插入时间
+        落在本单创建之后（防绑到同码同向同量的历史旧单）。
         """
         if getattr(lo, "order_ref", None):
             return False
@@ -21157,6 +21176,9 @@ class LiveEngine:
             return False
         want_dir = 48 if str(getattr(lo, "trade_type", "")).upper() == "BUY" else 49
         taken = taken_refs if taken_refs is not None else set()
+        allowed = self._BROKER_LIVE_STATUS
+        if include_terminal:
+            allowed = allowed + (53, 54, 57)
         cands = []
         for o in orders or []:
             if int(o.get("direction") or 0) != want_dir:
@@ -21165,8 +21187,15 @@ class LiveEngine:
                 continue
             if int(o.get("volume") or 0) != qty:
                 continue
-            if int(o.get("status") or 0) not in self._BROKER_LIVE_STATUS:
+            if int(o.get("status") or 0) not in allowed:
                 continue
+            if include_terminal and int(
+                    o.get("status") or 0) not in self._BROKER_LIVE_STATUS:
+                if int(o.get("traded_volume") or 0) > 0:
+                    continue  # 有成交的撤单/废单：交成交回报认领，这里不抢
+                if not self._order_inserted_in_window(
+                        o, getattr(lo, "created_at", None)):
+                    continue
             ref = str(o.get("order_ref") or "").strip()
             if not ref or ref in taken:
                 continue
@@ -21177,8 +21206,8 @@ class LiveEngine:
         ref = str(o.get("order_ref"))
         lo.order_ref = ref
         lo.status = "submitted"
-        if (lo.error_message or "").startswith(
-                "order match timeout:"):
+        msg = str(lo.error_message or "")
+        if msg.startswith("order match timeout:") or _SENT_UNCLAIMED_TAG in msg:
             lo.error_message = None
         logger.warning(
             "late-claim: order %s %s %s 柜台出现同码同向同量活单 ref=%s"
@@ -21186,6 +21215,22 @@ class LiveEngine:
             getattr(lo, "id", None), lo.trade_type, code, ref,
             o.get("insert_fabricated"))
         return True
+
+    @staticmethod
+    def _order_inserted_in_window(o: dict, created_at) -> bool:
+        """柜台委托插入时间是否落在本单创建之后（容忍 ``_ORDER_INSERT_TOLERANCE``）。
+
+        ``insert_fabricated``（通达信对陌生 ref 补记的 now，非柜台真实插入时间）与
+        无法解析的时间一律放行——调用方仍要求**唯一候选**才绑定。
+        """
+        if o.get("insert_fabricated") or not isinstance(created_at, datetime):
+            return True
+        insert_utc = _parse_insert_utc(o.get("insert_date"), o.get("insert_time"))
+        if insert_utc is None:
+            return True
+        created_naive = (created_at.replace(tzinfo=None)
+                         if created_at.tzinfo else created_at)
+        return insert_utc >= created_naive - _ORDER_INSERT_TOLERANCE
 
     def _consume_tdx_batch_confirm_results(self) -> None:
         """消费 TDX 批量推送模式（batch_row / batch_auto）逐笔确认结果（2026-12-15）。
@@ -21221,6 +21266,46 @@ class LiveEngine:
                 watch.pop(key, None)
                 ok = bool(rec.get("ok"))
                 clicks = int(rec.get("clicks") or 0)
+                if ok and not str(rec.get("ref") or "").strip():
+                    # 2026-12-28（id85/86 事故）：ok = 已点击『发送』且该行已从「交易
+                    # 信号」窗口消失 = **确已报出**；ref 为空只表示委托表当时未回显
+                    # 委托号。绝不能按「未提交」判废重报（旧行为：180s 后 rejected →
+                    # unclaimed-retry 回 deferred，而柜台已成交 → 重复买入 + 两行台账）。
+                    # 转「已报出待认领」态：保持 submitted（同向门继续挡新单），等成交/
+                    # 撤单回报认领；每次结果只消费一次，标记不会反复重写。
+                    if db is None:
+                        db = self._db_session_factory()
+                    lo = (db.query(LiveOrder)
+                          .filter(LiveOrder.live_session_id == self.session_id,
+                                  LiveOrder.id == info.get("live_order_id"))
+                          .first())
+                    if (lo is not None and not lo.order_ref
+                            and str(getattr(lo, "status", "") or "")
+                            in ("submitted", "partial")):
+                        lo.error_message = (
+                            _SENT_UNCLAIMED_MARKER
+                            + "批量确认回执 ok（已点击『发送』且该行已消失 = 确已报出）"
+                              "但委托表未回显委托号；保持 submitted 等成交/撤单回报"
+                              "认领，禁止自动重发")[:500]
+                        db.commit()
+                        logger.warning(
+                            "[tdx-batch] order_id=%s 回执 ok 但 ref 为空 → 转"
+                            "「已报出待认领」（保持 submitted，绝不判废/重报）(session %s)",
+                            lo.id, self.session_id)
+                        self._emit("risk", {
+                            "session_id": self.session_id,
+                            "rule": "tdx_batch_ok_unclaimed",
+                            "order_id": lo.id,
+                            "stock_code": lo.stock_code,
+                            "trade_type": (lo.trade_type or "").upper(),
+                            "quantity": lo.quantity,
+                            "message": (
+                                "批量确认回执 ok 但柜台委托号未回显（平台单号 %s，"
+                                "%s %s %s 股）：已按「确已报出」保持 submitted，等待成交/"
+                                "撤单回报认领，禁止自动重发"
+                                % (lo.id, lo.stock_code,
+                                   (lo.trade_type or "").upper(), lo.quantity)),
+                        })
                 if ok or clicks > 0:
                     logger.info(
                         "[tdx-batch] order_id=%s 批量确认=%s ref=%s clicks=%d "
@@ -21382,6 +21467,16 @@ class LiveEngine:
                 taken_refs = self._claimed_broker_refs(db)
             if self._adopt_late_broker_order(lo, broker_orders, taken_refs):
                 taken_refs.add(str(lo.order_ref))
+                continue
+            if _SENT_UNCLAIMED_TAG in str(
+                    getattr(lo, "error_message", "") or ""):
+                # 2026-12-28：回执 ok 但 ref 为空的单**确已报出**，不得再按「行仍待
+                # 发送」判未报出/回 deferred（会重复买入）。这里只补一次柜台委托
+                # 认领：已撤/废单（无成交）也允许认领，绑 ref 后交终态同步收敛；
+                # 有成交的走成交回报认领（claim_sent_unclaimed_deals）。
+                if self._adopt_late_broker_order(
+                        lo, broker_orders, taken_refs, include_terminal=True):
+                    taken_refs.add(str(lo.order_ref))
                 continue
             try:
                 state = state_fn(lo)
