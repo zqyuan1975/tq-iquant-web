@@ -255,9 +255,14 @@ def post_refresh(req: RefreshReq, db: Session = Depends(get_db)):
         return err(409, "看板全量刷新在交易时段暂停（实盘优先），%s 后可用"
                    % (nxt.strftime("%m-%d %H:%M") if nxt else "收盘后"),
                    {"next_available_at": nxt.isoformat(timespec="seconds") if nxt else None})
+    from core.db import MAINTENANCE_GATE
+    if not MAINTENANCE_GATE.acquire(blocking=False):
+        _refresh_lock.release()
+        return err(409, "其它长耗时维护任务正在运行，请稍后再试")
     try:
         run = svc.create_run(db, p, scope, trigger="manual")
     except Exception:
+        MAINTENANCE_GATE.release()
         _refresh_lock.release()
         raise
     _cache.clear()
@@ -268,6 +273,7 @@ def post_refresh(req: RefreshReq, db: Session = Depends(get_db)):
             with tdx_priority(P2):
                 svc.execute_run(run_id, p, scope)
         finally:
+            MAINTENANCE_GATE.release()
             _refresh_lock.release()
 
     threading.Thread(target=_worker, args=(run.id,), daemon=True,

@@ -716,6 +716,11 @@ class SelectionWideBuildScheduler:
             return None
         if not try_acquire_build():
             return None
+        from core.db import MAINTENANCE_GATE
+        if not MAINTENANCE_GATE.acquire(blocking=False):
+            release_build()
+            logger.info("宽库构建调度：维护任务互斥闸被占用，本轮跳过（下轮重试）")
+            return None
         try:
             result = run_build(
                 mode="incremental", run_id=run_id, trigger="scheduled",
@@ -727,6 +732,7 @@ class SelectionWideBuildScheduler:
                     (result or {}).get("as_of"))
             return result
         finally:
+            MAINTENANCE_GATE.release()
             release_build()
 
     def deliver_selection(self, as_of_text: Optional[str]) -> Dict[str, Any]:

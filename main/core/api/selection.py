@@ -163,7 +163,12 @@ def warehouse_build(req: WarehouseBuildReq):
     if not wide_build.try_acquire_build():
         return ok({"status": "busy", "running": True,
                    "run_id": wide_build.today_run_id()})
+    from core.db import MAINTENANCE_GATE
     run_id = wide_build.today_run_id()
+    if not MAINTENANCE_GATE.acquire(blocking=False):
+        wide_build.release_build()
+        return ok({"status": "busy", "reason": "maintenance_gate_busy",
+                   "running": False, "run_id": run_id})
 
     def _worker() -> None:
         try:
@@ -171,6 +176,7 @@ def warehouse_build(req: WarehouseBuildReq):
                 mode=req.mode, run_id=run_id, as_of=req.as_of,
                 daily_start=req.daily_start, trigger="api")
         finally:
+            MAINTENANCE_GATE.release()
             wide_build.release_build()
 
     threading.Thread(target=_worker, name="selection-wide-build",

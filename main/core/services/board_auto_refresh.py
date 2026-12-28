@@ -329,6 +329,11 @@ class BoardAutoRefreshScheduler:
         if not svc.REFRESH_LOCK.acquire(blocking=False):
             logger.info("投资看板自动刷新：已有刷新任务运行，稍后重试")
             return None
+        from core.db import MAINTENANCE_GATE
+        if not MAINTENANCE_GATE.acquire(blocking=False):
+            svc.REFRESH_LOCK.release()
+            logger.info("投资看板自动刷新：维护任务互斥闸被占用，稍后重试")
+            return None
         as_of = now.date() if track.get("as_of_today") else None
         try:
             logger.info("投资看板自动刷新开始：trigger=%s period=%s scope=%s as_of=%s",
@@ -341,6 +346,7 @@ class BoardAutoRefreshScheduler:
             self._report(trigger, period, track["scope"], status, result)
             return result
         finally:
+            MAINTENANCE_GATE.release()
             svc.REFRESH_LOCK.release()
 
     def _report(self, trigger: str, period: str, scope: str,
