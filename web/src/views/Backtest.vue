@@ -5853,7 +5853,10 @@ watch(theme, () => {
       <div class="modal-content">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
           <h3 style="margin:0">发起回测配置指南</h3>
-          <button class="btn btn-sm" @click="showBacktestGuide = false">关闭</button>
+          <div style="display:flex;gap:8px">
+            <router-link class="btn btn-sm" to="/backtest-cases" data-field="cases-link">回测案例</router-link>
+            <button class="btn btn-sm" @click="showBacktestGuide = false">关闭</button>
+          </div>
         </div>
         <div class="modal-body" style="margin-top:12px">
           <div class="form-group">

@@ -125,6 +125,7 @@ function backToTop() {
   <div class="guide-page">
     <div class="guide-bar">
       <router-link class="btn btn-sm" to="/dashboard">← 返回总览</router-link>
+      <router-link class="btn btn-sm" to="/backtest-cases" data-test="guide-to-cases">回测案例</router-link>
       <button class="btn btn-sm" @click="backToTop">回到顶部</button>
     </div>
 
