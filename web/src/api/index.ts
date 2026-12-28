@@ -4791,7 +4791,7 @@ export interface ThsUiConfig {
 /** 通达信报单弹窗确认推送模式（config.tq_trade.tdx_push_mode）：
  *  serial     = 逐笔推送后立即确认（旧行为）
  *  batch_row  = 同批全部推入后一次 OCR 批量定位、逐行点行尾「发送」（默认）
- *  batch_auto = 整窗预检通过才点底栏「全部发送」，否则回退 batch_row
+ *  batch_auto = 整批推入 + 推送前队列为空 → 点一次底栏「全部发送」，按队列清空判定成功
  */
 export type TdxPushMode = 'serial' | 'batch_row' | 'batch_auto'
 

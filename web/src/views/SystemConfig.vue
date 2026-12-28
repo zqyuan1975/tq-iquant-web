@@ -621,12 +621,12 @@ function testTdx() { return testChannel('tdx_tq') }
               <select v-model="config.tq_trade!.tdx_push_mode">
                 <option value="serial">逐笔确认（serial，旧行为）</option>
                 <option value="batch_row">批量推送 · 逐行点发送（batch_row，默认）</option>
-                <option value="batch_auto">批量推送 · 预检通过点全部发送（batch_auto）</option>
+                <option value="batch_auto">批量推送 · 整批点全部发送（batch_auto）</option>
               </select>
               <p class="cfg-hint">
                 serial：每笔推送后立即 OCR 定位并点该行行尾「发送」后认领；
                 batch_row：同批信号先全部推入「交易信号」窗口，一轮 OCR 批量定位后逐行点各自行尾「发送」（不碰底栏「全部发送」，不连带窗口内残留行）；
-                batch_auto：仅当整窗预检通过（待发送行集合等于本批目标行、已滚到底、可定位底栏「全部发送」）才点一次底栏「全部发送」，任一不满足自动回退 batch_row。
+                batch_auto：整批推入后只要推送前队列为空（无历史残留待发送行）就点一次底栏「全部发送」，再按队列是否清空判定整批是否发出（不要求逐行都能 OCR 定位）；基线非空/未知、底栏按钮定位不到、点击后队列未清空自动回退 batch_row。
                 修改后需重启实盘会话（新配置在下一次创建调度器时生效）。
               </p>
             </div>

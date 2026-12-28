@@ -8,10 +8,13 @@ from core.engine.live import tdx_signal_confirm as mod
 from core.engine.live.tdx_signal_confirm import (
     BatchConfirmOutcome,
     Cell,
+    QUEUE_BASELINE_EMPTY,
+    QUEUE_BASELINE_RESIDUAL,
+    QUEUE_BASELINE_UNKNOWN,
     SignalSpec,
     TdxSignalConfirmer,
     WindowRef,
-    _all_send_precheck,
+    _all_send_queue_precheck,
     _build_rows,
     _match_batch_rows,
     _match_row,
@@ -1037,32 +1040,64 @@ def test_match_batch_rows_matches_distinct_rows_and_rejects_conflict():
     assert matched2 == {}
 
 
-def test_all_send_precheck_requires_pending_set_equals_batch():
+def test_all_send_queue_precheck_requires_empty_baseline_and_no_residual():
+    """2026-12-28 判据：只看「队列基线为空 + 无残留」，不再要求逐行唯一定位。"""
     rows_ab = _rows(_row_words("0020S6", "300", "14", "52", "42", 70), _row_b())
     specs = [SPEC, SPEC_B]
-    matched = _match_batch_rows(rows_ab, specs, baseline=())
-    ok, why = _all_send_precheck(rows_ab, specs, matched, baseline=())
-    assert ok is True and "2 笔" in why
-    # 多出一条非本批待发送行（残留单）→ 不通过（不能点全部发送）
-    extra = _rows(_row_words("600841", "20500", "09", "30", "44", 270,
-                             direction="买入", name="动力新科", price="4.79"))
-    ok2, why2 = _all_send_precheck(list(rows_ab) + list(extra), specs, matched,
-                                   baseline=())
-    assert ok2 is False and "非本批待发送行" in why2
-    # 新增行已明确『已发送』或『已取消』→ 不会被全部发送再次发出 → 通过
+    # 基线为空 + 两行都在本批 → 通过（不关心能否唯一匹配到 spec）
+    ok, why = _all_send_queue_precheck(
+        rows_ab, specs, baseline=(), baseline_state=QUEUE_BASELINE_EMPTY)
+    assert ok is True and "2 笔" in why and "不要求逐行定位" in why
+    # 只读出一行、另一行 OCR 没读出来 → 仍然通过（旧判据在这里会拒绝）
+    only_one = _rows(_row_words("0020S6", "300", "14", "52", "42", 70))
+    ok_one, why_one = _all_send_queue_precheck(
+        only_one, specs, baseline=(), baseline_state=QUEUE_BASELINE_EMPTY)
+    assert ok_one is True and "可读待发送行 1 行" in why_one
+    # 推送前队列已有历史待发送行 → 一律不点底栏『全部发送』
+    ok2, why2 = _all_send_queue_precheck(
+        rows_ab, specs, baseline=(), baseline_state=QUEUE_BASELINE_RESIDUAL)
+    assert ok2 is False and "基线非空" in why2
+    # 当前帧里存在「推送前就已在」的待发送行（指纹命中基线）→ 残留 → 不通过
     sent = _rows(_sent_words("600841", "20500", "09", "30", "44", 270,
                              direction="买入", name="动力新科", price="4.79"))
-    ok3, _ = _all_send_precheck(list(rows_ab) + list(sent), specs, matched,
-                                baseline=())
-    assert ok3 is True
-    # 新增行读不出按钮也读不出已发送（无法分类）→ fail-closed 不通过
-    blank = _rows([("?", 300, 400, 10, 11)])
-    ok4, why4 = _all_send_precheck(list(rows_ab) + list(blank), specs, matched,
-                                   baseline=())
-    assert ok4 is False and "无法分类" in why4
-    # 有 spec 未唯一命中 → 不通过
-    ok5, why5 = _all_send_precheck(rows_ab, specs, {0: matched[0]}, baseline=())
-    assert ok5 is False and "未唯一命中" in why5
+    old_pending = _rows(_row_words("600841", "20500", "09", "30", "44", 270,
+                                   direction="买入", name="动力新科", price="4.79"))
+    base = tuple(_row_fingerprint(r) for r in old_pending)
+    ok3, why3 = _all_send_queue_precheck(
+        list(rows_ab) + list(old_pending), specs, baseline=base,
+        baseline_state=QUEUE_BASELINE_EMPTY)
+    assert ok3 is False and "残留" in why3
+    # 已发送/已取消的行不算待发送 → 不影响判定
+    ok4, _ = _all_send_queue_precheck(
+        list(rows_ab) + list(sent), specs, baseline=(),
+        baseline_state=QUEUE_BASELINE_EMPTY)
+    assert ok4 is True
+    # 待发送行数多于本批笔数 → 必有残留 → 不通过
+    ok5, why5 = _all_send_queue_precheck(
+        list(rows_ab) + list(old_pending), [SPEC], baseline=(),
+        baseline_state=QUEUE_BASELINE_EMPTY)
+    assert ok5 is False and "多于本批" in why5
+    # 窗口读不到任何待发送行（未入队/OCR 全盲）→ 不点（无从验证）
+    ok6, why6 = _all_send_queue_precheck(
+        _rows(_sent_words("0020S6", "300", "14", "52", "42", 70)), specs,
+        baseline=(), baseline_state=QUEUE_BASELINE_EMPTY)
+    assert ok6 is False and "未识别到待发送行" in why6
+
+
+def test_all_send_queue_precheck_time_fallback_when_baseline_unknown():
+    """基线没拍到（窗口刚建/空壳）→ 用「行时间不早于本批推送时间」兜底。"""
+    rows_ab = _rows(_row_words("0020S6", "300", "14", "52", "42", 70), _row_b())
+    specs = [SPEC, SPEC_B]          # sent_at 14:52:42 / 09:35:44
+    ok, why = _all_send_queue_precheck(
+        rows_ab, specs, baseline=(), baseline_state=QUEUE_BASELINE_UNKNOWN)
+    assert ok is True and "基线=unknown" in why
+    # 窗口里有明显早于本批推送时间的待发送行 → 无法排除残留 → 不点
+    stale = _rows(_row_words("600841", "20500", "09", "10", "00", 270,
+                            direction="买入", name="动力新科", price="4.79"))
+    ok2, why2 = _all_send_queue_precheck(
+        list(stale) + list(_rows(_row_b())), specs, baseline=(),
+        baseline_state=QUEUE_BASELINE_UNKNOWN)
+    assert ok2 is False and "早于本批推送时间" in why2
 
 
 def test_parse_all_send_cell_reads_split_chars_and_rejects_cancel():
@@ -1177,6 +1212,118 @@ def test_confirm_batch_auto_falls_back_when_all_send_unlocatable(monkeypatch, tm
     assert out.ok is True and out.mode_used == "row"
     assert "未能定位底栏" in out.detail
     assert len(clicks) == 2
+
+
+def test_confirm_batch_auto_all_send_when_batch_exceeds_one_screen(monkeypatch,
+                                                                  tmp_path):
+    """26 笔只读出 3 行（一屏放不下）→ 仍点一次底栏『全部发送』，靠队列清空判成功。
+
+    2026-12-28 实测回放：旧判据要求 26 行全部唯一定位，只认出 10~11 行 → 预检
+    不通过 → 回退逐行点 → 只点出一部分导致丢单。新判据只看「基线为空 + 无残留」，
+    点击后队列清空即判整批发出（不依赖逐行 OCR，也不依赖委托表回显）。
+    """
+    specs = [SignalSpec(code6="%06d" % (600000 + i), direction="buy",
+                        volume=100 + i, price=10.0 + i,
+                        sent_at=datetime(2026, 12, 28, 9, 35, 44))
+             for i in range(26)]
+    readable = _rows(
+        _row_words("600000", "100", "09", "35", "44", 70, direction="买入",
+                   name="甲", price="10.00"),
+        _row_words("600001", "101", "09", "35", "44", 170, direction="买入",
+                   name="乙", price="11.00"),
+        _row_words("600002", "102", "09", "35", "44", 270, direction="买入",
+                   name="丙", price="12.00"))
+    after = _rows(_sent_words("600000", "100", "09", "35", "44", 70,
+                              direction="买入", name="甲", price="10.00"))
+    c, clicks = _batch_confirmer(monkeypatch, readable, dump_dir=str(tmp_path),
+                                 after_click_rows=after)
+    c._locate_all_send_cell = lambda _w: Cell("全部发送", 680.0, 430.0, 40.0, 14.0)
+    out = c.confirm_batch(
+        specs, is_submitted_list=[lambda: False] * 26,
+        deadline=_time.time() + 3.0, baseline=(), mode="auto",
+        baseline_state=QUEUE_BASELINE_EMPTY)
+    assert out.mode_used == "all" and out.ok is True
+    assert len(clicks) == 1, "整批只点一次底栏『全部发送』"
+    assert clicks[0] == (700.0, 437.0)
+    assert all(o.ok for o in out.per_spec) and len(out.per_spec) == 26
+    assert "队列已清空" in out.detail and "26" in out.detail
+
+
+def test_confirm_batch_auto_all_send_even_when_no_row_matches(monkeypatch,
+                                                             tmp_path):
+    """一行都没匹配上（真机 15 笔 0/15 现场）→ 仍点『全部发送』，靠队列清空判成功。"""
+    specs = [SignalSpec(code6="%06d" % (600000 + i), direction="buy",
+                        volume=100 + i, price=10.0 + i,
+                        sent_at=datetime(2026, 12, 28, 9, 35, 44))
+             for i in range(15)]
+    # 代码全被 OCR 读错（与本批任何一笔都对不上）→ 逐行点路径无从下手
+    readback = _rows(
+        _row_words("688999", "888", "09", "35", "44", 70, direction="买入",
+                   name="错", price="1.00"))
+    after = _rows(_sent_words("688999", "888", "09", "35", "44", 70,
+                              direction="买入", name="错", price="1.00"))
+    c, clicks = _batch_confirmer(monkeypatch, readback, dump_dir=str(tmp_path),
+                                 after_click_rows=after)
+    c._locate_all_send_cell = lambda _w: Cell("全部发送", 680.0, 430.0, 40.0, 14.0)
+    out = c.confirm_batch(
+        specs, is_submitted_list=[lambda: False] * 15,
+        deadline=_time.time() + 3.0, baseline=(), mode="auto",
+        baseline_state=QUEUE_BASELINE_EMPTY)
+    assert out.mode_used == "all" and out.ok is True
+    assert len(clicks) == 1 and clicks[0] == (700.0, 437.0)
+    assert all(o.ok for o in out.per_spec)
+
+
+def test_confirm_batch_auto_queue_cleared_when_rows_removed(monkeypatch, tmp_path):
+    """发送后客户端整表移除（行数从 n 变为 0）→ 仍判整批发出（连续两帧读空）。"""
+    rows = _rows(_row_words("0020S6", "300", "14", "52", "42", 70), _row_b())
+    c, clicks = _batch_confirmer(monkeypatch, rows, dump_dir=str(tmp_path),
+                                 after_click_rows=[])
+    c._locate_all_send_cell = lambda _w: Cell("全部发送", 680.0, 430.0, 40.0, 14.0)
+    out = c.confirm_batch(
+        [SPEC, SPEC_B], is_submitted_list=[lambda: False, lambda: False],
+        deadline=_time.time() + 3.0, baseline=(), mode="auto",
+        baseline_state=QUEUE_BASELINE_EMPTY)
+    assert out.mode_used == "all" and out.ok is True
+    assert len(clicks) == 1
+    assert "队列已清空" in out.detail
+
+
+def test_confirm_batch_auto_refuses_all_send_when_baseline_not_empty(
+        monkeypatch, tmp_path):
+    """推送前队列已有历史待发送行（基线非空）→ 绝不点底栏『全部发送』。"""
+    rows = _rows(_row_words("0020S6", "300", "14", "52", "42", 70), _row_b())
+    sent_rows = _rows(_sent_words("0020S6", "300", "14", "52", "42", 70),
+                      _sent_words("603171", "2500", "09", "35", "44", 170,
+                                  direction="买入", name="税友股份", price="38.14"))
+    c, clicks = _batch_confirmer(monkeypatch, rows, dump_dir=str(tmp_path),
+                                 after_click_rows=sent_rows)
+    c._locate_all_send_cell = lambda _w: pytest.fail(
+        "队列基线非空时不得定位/点击底栏『全部发送』")
+    out = c.confirm_batch(
+        [SPEC, SPEC_B], is_submitted_list=[lambda: True, lambda: True],
+        deadline=_time.time() + 2.0, baseline=(), mode="auto",
+        baseline_state=QUEUE_BASELINE_RESIDUAL)
+    assert out.mode_used == "row" and out.ok is True
+    assert "基线非空" in out.detail
+    assert len(clicks) == 2, "回退逐行点两道『发送』"
+
+
+def test_confirm_batch_auto_falls_back_when_queue_not_cleared(monkeypatch,
+                                                             tmp_path):
+    """点完『全部发送』队列仍未清空 → 不重复点底栏，只对仍待发送的行补点一次。"""
+    pending = _rows(_row_words("0020S6", "300", "14", "52", "42", 70), _row_b())
+    c, clicks = _batch_confirmer(monkeypatch, pending, dump_dir=str(tmp_path),
+                                 after_click_rows=pending)
+    c._locate_all_send_cell = lambda _w: Cell("全部发送", 680.0, 430.0, 40.0, 14.0)
+    out = c.confirm_batch(
+        [SPEC, SPEC_B], deadline=_time.time() + 2.0, baseline=(), mode="auto",
+        baseline_state=QUEUE_BASELINE_EMPTY)
+    assert out.mode_used == "all" and out.ok is False
+    assert "队列仍有" in out.detail
+    assert clicks[0] == (700.0, 437.0), "首次是底栏『全部发送』"
+    assert len(clicks) == 3, "1 次全部发送 + 2 行各补点 1 次（上限 1）"
+    assert all(o.ok is False for o in out.per_spec)
 
 
 def test_confirm_batch_single_spec_delegates_to_single_confirm(monkeypatch, tmp_path):

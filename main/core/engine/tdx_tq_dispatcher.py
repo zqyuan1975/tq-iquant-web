@@ -83,8 +83,11 @@ _POPUP_WAIT_INTERVAL = 0.5
 #: - batch_row  ：方案5（默认）——同批先全部推入「交易信号」窗口，一次截窗/OCR
 #:                批量定位后连续逐行点各行行尾『发送』（不碰底栏『全部发送』，
 #:                不连带窗口内残留待发送行）；
-#: - batch_auto ：整窗预检通过时点一次底栏『全部发送』，预检不通过/OCR 定位不到
-#:                底栏按钮则回退 batch_row 逐行点。
+#: - batch_auto ：整批推入 + 推送前队列基线为空（无历史残留待发送行）→ 点一次
+#:                底栏『全部发送』，**用点击后队列是否清空判定整批是否发出**
+#:                （2026-12-28 改版：不再要求本批每行都能在一屏内唯一定位）；
+#:                基线非空/未知、底栏按钮 OCR 定位不到、点击后队列未清空 →
+#:                回退逐行点（同 batch_row）。
 TDX_PUSH_MODE_SERIAL = "serial"
 TDX_PUSH_MODE_BATCH_ROW = "batch_row"
 TDX_PUSH_MODE_BATCH_AUTO = "batch_auto"
@@ -382,6 +385,8 @@ class TdxTqDispatcher(OrderDispatcher):
         self._batch_cond = threading.Condition(threading.Lock())
         self._batch_pending: List[Dict[str, Any]] = []
         self._batch_baseline: Optional[Sequence[tuple]] = None
+        #: 批基线时的队列状态（empty/residual/unknown）：batch_auto『全部发送』闸门
+        self._batch_baseline_state: str = "unknown"
         self._batch_first_ts = 0.0
         self._batch_last_ts = 0.0
         self._batch_flushing = False
@@ -1928,8 +1933,17 @@ class TdxTqDispatcher(OrderDispatcher):
             take_baseline = self._batch_needs_baseline()
         else:
             take_baseline = bool(self._auto_confirm_dialog)
-        baseline = (self._get_confirmer().snapshot_rows()
-                    if take_baseline else ())
+        # batch_auto 的『全部发送』闸门要求「推送前队列为空」：拍基线时同时记录
+        # 窗口内历史待发送行数（empty/residual/unknown）。其它档只取指纹不变。
+        baseline: Sequence[tuple] = ()
+        queue_baseline_state = "unknown"
+        if take_baseline:
+            confirmer = self._get_confirmer()
+            snap_queue = getattr(confirmer, "snapshot_queue_baseline", None)
+            if self.push_mode == TDX_PUSH_MODE_BATCH_AUTO and callable(snap_queue):
+                baseline, queue_baseline_state = snap_queue()
+            else:
+                baseline = confirmer.snapshot_rows()
         try:
             res = _call(
                 self._tq().order_stock,
@@ -2034,7 +2048,8 @@ class TdxTqDispatcher(OrderDispatcher):
                 order=order, symbol=symbol, code6=code6, direction=direction,
                 price=price, vol=vol, sent_at=sent_at, baseline=baseline,
                 dialog_before=dialog_before, popup_state=popup_state,
-                res=res, msg=msg, order_stock_request=order_stock_request)
+                res=res, msg=msg, order_stock_request=order_stock_request,
+                queue_baseline_state=queue_baseline_state)
         if pending and self._auto_confirm_dialog:
             ref, confirm_detail, clicked = self._confirm_pending_order(
                 symbol, direction, price, vol, code6, sent_at,
@@ -2140,7 +2155,8 @@ class TdxTqDispatcher(OrderDispatcher):
 
     def _enqueue_batch_order(self, *, order, symbol, code6, direction, price,
                              vol, sent_at, baseline, dialog_before,
-                             popup_state, res, msg, order_stock_request):
+                             popup_state, res, msg, order_stock_request,
+                             queue_baseline_state="unknown"):
         """把已推送到「交易信号」窗口的一笔登记进批量确认队列（返回 None）。
 
         返回 None 与「已受理未认领」同形：引擎保持 submitted、不判拒单；批量
@@ -2173,6 +2189,7 @@ class TdxTqDispatcher(OrderDispatcher):
         with self._batch_cond:
             if not self._batch_pending:
                 self._batch_baseline = baseline
+                self._batch_baseline_state = str(queue_baseline_state or "unknown")
                 self._batch_first_ts = nowm
             self._batch_pending.append(item)
             self._batch_last_ts = nowm
@@ -2190,6 +2207,7 @@ class TdxTqDispatcher(OrderDispatcher):
             "price": price, "sent_at": sent_at.isoformat(timespec="seconds"),
             "window_ready": True, "dry_run": self._dry_run_reason,
             "popup_state": popup_state, "push_mode": self.push_mode,
+            "queue_baseline": str(queue_baseline_state or "unknown"),
             "batch_key": key, "batch_size": batch_n,
             "order_stock": _order_stock_trace(order_stock_request, res,
                                               at=sent_at),
@@ -2216,6 +2234,7 @@ class TdxTqDispatcher(OrderDispatcher):
         while True:
             items: List[Dict[str, Any]] = []
             baseline: Optional[Sequence[tuple]] = None
+            baseline_state = "unknown"
             with self._batch_cond:
                 while True:
                     if self._batch_closed and not self._batch_pending:
@@ -2231,13 +2250,15 @@ class TdxTqDispatcher(OrderDispatcher):
                         items = list(self._batch_pending)
                         self._batch_pending.clear()
                         baseline = self._batch_baseline
+                        baseline_state = self._batch_baseline_state
                         self._batch_baseline = None
+                        self._batch_baseline_state = "unknown"
                         self._batch_flushing = True
                         break
                     self._batch_cond.wait(
                         max(0.01, min(quiet_left, hard_left, 0.1)))
             try:
-                self._flush_batch_items(items, baseline)
+                self._flush_batch_items(items, baseline, baseline_state)
             except Exception:  # noqa: BLE001
                 logger.exception(
                     "tdx 批量确认 flush 异常（%d 笔，交 expire/复核路径收口）",
@@ -2258,11 +2279,13 @@ class TdxTqDispatcher(OrderDispatcher):
             items = list(self._batch_pending)
             self._batch_pending.clear()
             baseline = self._batch_baseline
+            baseline_state = self._batch_baseline_state
             self._batch_baseline = None
+            self._batch_baseline_state = "unknown"
             self._batch_flushing = True
         try:
             if items:
-                self._flush_batch_items(items, baseline)
+                self._flush_batch_items(items, baseline, baseline_state)
             return len(items)
         finally:
             with self._batch_cond:
@@ -2270,7 +2293,8 @@ class TdxTqDispatcher(OrderDispatcher):
                 self._batch_cond.notify_all()
 
     def _flush_batch_items(self, items: List[Dict[str, Any]],
-                           baseline: Optional[Sequence[tuple]]) -> None:
+                           baseline: Optional[Sequence[tuple]],
+                           baseline_state: str = "unknown") -> None:
         """对一批已推送委托执行一次批量确认，并逐笔记录结果供引擎消费。"""
         if not items:
             return
@@ -2326,7 +2350,8 @@ class TdxTqDispatcher(OrderDispatcher):
         elif hasattr(confirmer, "confirm_batch"):
             bout = confirmer.confirm_batch(
                 specs, is_submitted_list=subs, baseline=baseline,
-                mode=mode, on_clicked=_on_clicked)
+                mode=mode, on_clicked=_on_clicked,
+                baseline_state=baseline_state)
             per = list(getattr(bout, "per_spec", []) or [])
             used = str(getattr(bout, "mode_used", mode) or mode)
             batch_detail = str(getattr(bout, "detail", "") or "")

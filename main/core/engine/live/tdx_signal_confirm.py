@@ -100,6 +100,16 @@ _READY_INTERVAL = 0.3
 _READY_GRACE = 10.0
 #: 点击后复核仍为「发送」时的补点次数上限（绝不多点，防重复报单）
 _CLICK_RETRY_MAX = 1
+#: batch_auto「全部发送」后队列清空验证：重读帧数与帧间隔（2026-12-28）。
+#: 队列清空是整批是否真发出的唯一判据，读不到（空白帧/全盲）一律判未知，
+#: 退委托表认领，绝不当成功。
+_QUEUE_CLEAR_FRAMES = 3
+_QUEUE_CLEAR_INTERVAL = 0.45
+#: 「交易信号」队列基线状态（batch_auto 闸门）：推送前窗口内的历史待发送行
+#: 必须为 0 才允许点底栏『全部发送』，否则会连带发出无关单。
+QUEUE_BASELINE_EMPTY = "empty"        #: 拍到帧且窗口内无待发送行
+QUEUE_BASELINE_RESIDUAL = "residual"  #: 拍到帧且已有 ≥1 条历史待发送行
+QUEUE_BASELINE_UNKNOWN = "unknown"    #: 没拍到（无窗口/空壳/OCR 无文本/异常）
 #: 同一行的 y 向容差（窗口坐标，px）
 _ROW_TOL = 10.0
 #: 订单发出时间与信号行时间的允许偏差（秒）。引擎按 bar 节奏下单（~60s/次），
@@ -973,41 +983,64 @@ def _row_is_canceled(row: Row) -> bool:
     return any("已取消" in c.text.replace(" ", "") for c in row.cells)
 
 
-def _all_send_precheck(rows: Sequence[Row],
-                       specs: Sequence[SignalSpec],
-                       matched: Dict[int, Row],
-                       baseline: Optional[Sequence[tuple]] = None
-                       ) -> Tuple[bool, str]:
-    """点击底栏『全部发送』前的整窗预检（2026-12-15，fail-closed）。
+def _row_is_pending(row: Row) -> bool:
+    """行是否仍「待发送」：读得到『发送』按钮、未转『已发送』、未显示『已取消』。"""
+    return row.send is not None and not row.sent and not _row_is_canceled(row)
 
-    只有「窗口内所有待发送行 == 本批目标行」才允许整批发送：
-    - 本批全部 spec 都唯一命中且互不共用同一行；目标行必须仍待发送
-      （带『发送』按钮且未显示『已发送』）；
-    - 扣除基线后的**每一条新增行**：要么正是本批目标行，要么已明确
-      「已发送/已取消」（不会再被『全部发送』发出）；
-    - 其余任何新增行（多出来的待发送行、只读出『取消』的残留行、OCR 完全
-      读不出按钮/文字无法分类的行）一律判不通过——读不出就当「可能有残留」，
-      宁可不点『全部发送』、退回逐行点『发送』。
+
+def _all_send_queue_precheck(rows: Sequence[Row],
+                             specs: Sequence[SignalSpec],
+                             baseline: Optional[Sequence[tuple]] = None,
+                             baseline_state: str = QUEUE_BASELINE_UNKNOWN
+                             ) -> Tuple[bool, str]:
+    """点击底栏『全部发送』前的整批预检（2026-12-28 判据改版，fail-closed）。
+
+    旧判据（2026-12-15）要求「本批每行都在同一屏内被唯一 OCR 定位，且窗口
+    待发送行集合 == 本批目标行」——真机 26 笔实测只读出 10~11 行，预检必然
+    不通过 → 回退逐行点『发送』→ 鼠键速度跟不上只点出一部分，成批丢单。
+    队列推送本身是可靠的（45/45 都能进窗口），故新判据不再依赖逐行可见，
+    只要求两件事：
+
+    1. **队列基线为空**（``baseline_state == empty``：推送前窗口内无历史待发送
+       行）；没拍到基线（窗口未开/空壳/OCR 全盲）时用「当前待发送行时间不早于
+       本批最早推送时间」兜底；
+    2. 当前帧仍待发送的行里**没有推送前就已存在的行**（基线指纹多重集扣除后
+       无残留），且待发送行数不多于本批笔数（多出来只能是残留）。
+
+    两条都满足即认为「窗口里只有本批」→ 点一次『全部发送』安全。成功与否
+    改由点击后的队列清空验证（``_wait_queue_cleared``）判定，不再要求逐行定位。
     """
-    if len(matched) != len(specs):
-        return False, "有 %d 笔未唯一命中待发送行" % (len(specs) - len(matched))
-    if len({id(r) for r in matched.values()}) != len(specs):
-        return False, "多笔命中同一行（歧义）"
-    targets = {id(r) for r in matched.values()}
-    for row in matched.values():
-        if row.send is None or row.sent:
-            return False, "目标行已非待发送状态"
-    for row in _subtract_baseline(rows, baseline or ()):
-        if id(row) in targets:
-            continue
-        if row.sent or _row_is_canceled(row):
-            continue  # 已报出/已取消的行不会被『全部发送』再次发出
-        if row.send is not None or row.cancel is not None:
-            return False, ("窗口存在非本批待发送行（代码 %s 数量 %s）"
-                           % (row.code or "?", row.volume or "?"))
-        return False, ("窗口存在无法分类的新增行（OCR 读不出按钮，"
-                       "不能排除残留待发送单）")
-    return True, "窗口待发送行集合 == 本批目标行（%d 笔）" % len(specs)
+    pending_rows = [r for r in rows if _row_is_pending(r)]
+    if not pending_rows:
+        return False, "窗口未识别到待发送行（无法确认本批已入队）"
+    if baseline_state == QUEUE_BASELINE_RESIDUAL:
+        return False, "推送前队列已有历史待发送行（基线非空），不得整批发送"
+    residual = len(pending_rows) - len(_subtract_baseline(pending_rows,
+                                                          baseline or ()))
+    if residual > 0:
+        return False, "窗口有 %d 行推送前已存在的待发送行（残留）" % residual
+    if len(pending_rows) > len(specs):
+        return False, ("窗口待发送行 %d 行多于本批 %d 笔，疑似有历史残留"
+                       % (len(pending_rows), len(specs)))
+    if baseline_state != QUEUE_BASELINE_EMPTY:
+        # 基线没拍到：只能按「行时间不早于本批最早推送时间 - 时间容差」兜底
+        floor = min((s.seconds for s in specs if s.seconds is not None),
+                    default=None)
+        if floor is None:
+            return False, "基线未采集且本批无推送时间，无法排除历史残留"
+        early = [r for r in pending_rows
+                 if r.seconds is not None
+                 and r.seconds < floor - _TIME_TOL_SECONDS]
+        if early:
+            return False, ("基线未采集，窗口有 %d 行早于本批推送时间"
+                           "（推送前残留）" % len(early))
+        blind = [r for r in pending_rows if r.seconds is None]
+        if blind:
+            return False, ("基线未采集，且有 %d 行读不出时间，"
+                           "无法排除推送前残留" % len(blind))
+    return True, ("队列无历史残留（基线=%s），本批 %d 笔已入队"
+                  "（可读待发送行 %d 行，不要求逐行定位）"
+                  % (baseline_state, len(specs), len(pending_rows)))
 
 
 def _parse_all_send_cell(cells: Sequence[Cell]) -> Optional[Cell]:
@@ -1946,26 +1979,34 @@ class TdxSignalConfirmer:
                       deadline: Optional[float] = None,
                       on_clicked: Optional[Callable[[], None]] = None,
                       baseline: Optional[Sequence[tuple]] = None,
-                      mode: str = "row") -> BatchConfirmOutcome:
+                      mode: str = "row",
+                      baseline_state: str = QUEUE_BASELINE_UNKNOWN
+                      ) -> BatchConfirmOutcome:
         """批量确认本批 N 笔委托（不向上抛异常）。
 
         ``mode="row"``（方案5，默认）：一次截窗/一轮 OCR 在同一帧里批量定位全部
         目标行 → **连续逐行点各自行尾『发送』**（不触碰底栏『全部发送』，不会
         连带窗口内其它残留待发送行）→ 统一复核一次。
-        ``mode="auto"``：先整窗预检（``_all_send_precheck`` + 确认已滚动到底 +
-        OCR 定位底栏『全部发送』按钮）；全部满足才点一次『全部发送』，任一条件
-        不满足即回退逐行点『发送』。
+        ``mode="auto"``：整批已推入队列 + 推送前队列基线为空 → 点一次底栏
+        『全部发送』，**用点击后队列是否清空判定整批是否发出**（2026-12-28 改版：
+        不再要求本批每行都能在一屏内唯一定位）；队列基线非空/未知、底栏按钮
+        OCR 定位不到、点击后队列未清空 → 回退逐行点『发送』并等委托表认领。
+
+        ``baseline_state`` 由调用方在 ``order_stock`` 之前用
+        :meth:`snapshot_queue_baseline` 拍得（empty/residual/unknown）。
 
         N==1 直接复用既有 ``confirm``（单笔行为与串行模式逐字一致）。
         """
         with _dpi_ctx():
             return self._confirm_batch_impl(
                 list(specs), is_submitted_list, deadline, on_clicked,
-                baseline, mode)
+                baseline, mode, baseline_state)
 
     def _confirm_batch_impl(self, specs: List[SignalSpec],
                             is_submitted_list, deadline, on_clicked,
-                            baseline, mode) -> BatchConfirmOutcome:
+                            baseline, mode,
+                            baseline_state: str = QUEUE_BASELINE_UNKNOWN
+                            ) -> BatchConfirmOutcome:
         n = len(specs)
         if n == 0:
             return BatchConfirmOutcome(True, "空批次", [], "row")
@@ -1990,6 +2031,13 @@ class TdxSignalConfirmer:
         click_counts = [0] * n
         mode_used = "row"
         precheck_note = ""
+        precheck_logged = ""
+        #: 底栏『全部发送』是否已点过（整批语义；一批只点一次，绝不重复点）
+        all_send_clicked = False
+        #: 点击后队列清空验证结果（True=已清空 / False=仍有待发送行 / None=读不到）
+        queue_cleared: Optional[bool] = None
+        queue_left: Optional[int] = None
+        queue_note = ""
         ready_waited = False
         self._price_probe = None
         last_rows: Sequence[Row] = ()
@@ -2033,29 +2081,19 @@ class TdxSignalConfirmer:
                         last_rows = alt_rows
                         if len(matched) == len(rem_specs):
                             break
-            if not matched:
-                if self._scroll_down(window, rows):
-                    detail = "待发送行不在可视区，已向下滚动列表"
-                    continue
-                detail = ("可视区未见本批待发送行（已排除基线 %d 行；"
-                          "代码/方向/数量/价格/时间均需一致，等待渲染）"
-                          % len(baseline or ()))
-                time.sleep(0.35)
-                continue
             for row in matched.values():
                 row.profile = used_profile or _OCR_PROFILES[0]
 
-            # ---- auto：整窗预检通过才点底栏『全部发送』（仅本批首轮全命中时）----
-            if (mode == "auto" and not clicked_rows and len(pending) == n
-                    and len(matched) == n):
-                order_matched = {i: matched[k] for k, i in enumerate(pending)}
-                if self._scroll_down(window, rows):
-                    # 列表还有更多内容（可视区外可能藏着残留/本批待发送行）：
-                    # 必须重新读帧确认到底后再判定，绝不在未确认时点『全部发送』
-                    detail = "整批发送预检：列表已向下滚动，重新读取窗口"
-                    continue
-                ok_pre, why_pre = _all_send_precheck(
-                    rows, specs, order_matched, baseline)
+            # ---- auto：基线为空 + 无残留 → 点一次底栏『全部发送』----
+            # 2026-12-28：不再要求「本批每行都在同一屏内唯一定位」（真机 26 笔
+            # 只读出 10~11 行 → 旧预检必然不通过 → 回退逐行点 → 只点出一部分、
+            # 成批丢单）。队列推送可靠，故只要队列可确认无历史残留就整批发。
+            if (mode == "auto" and not all_send_clicked and not clicked_rows
+                    and len(pending) == n):
+                order_matched = {i: matched[k] for k, i in enumerate(pending)
+                                 if k in matched}
+                ok_pre, why_pre = _all_send_queue_precheck(
+                    rows, specs, baseline, baseline_state)
                 if ok_pre:
                     cell = self._locate_all_send_cell(window)
                     if cell is not None:
@@ -2068,15 +2106,19 @@ class TdxSignalConfirmer:
                             continue
                         if method:
                             logger.info(
-                                "tdx 交易信号批量确认：整窗预检通过（%s），点击底栏"
-                                "『全部发送』一次（%d 笔，坐标 %.0f,%.0f，%s）",
+                                "tdx 交易信号批量确认：整批发送预检通过（%s），点击"
+                                "底栏『全部发送』一次（%d 笔，坐标 %.0f,%.0f，%s）",
                                 why_pre, n, sx, sy, method)
                             mode_used = "all"
+                            all_send_clicked = True
                             for i in range(n):
-                                clicked_rows[i] = order_matched[i]
                                 click_counts[i] = 1
+                            # 已定位到的行仅用于「队列未清空」时的逐行复核/补点
+                            for i, row in order_matched.items():
+                                clicked_rows[i] = row
                             pending = []
-                            detail = "已点击底栏『全部发送』（%d 笔）" % n
+                            detail = ("已点击底栏『全部发送』（%d 笔；%s）"
+                                      % (n, why_pre))
                             break
                         detail = "底栏『全部发送』点击被遮挡/置顶失败，未点击"
                         time.sleep(0.35)
@@ -2086,7 +2128,19 @@ class TdxSignalConfirmer:
                 else:
                     precheck_note = ("整批发送预检未通过（%s），退回逐行点『发送』"
                                      % why_pre)
-                logger.warning("tdx 交易信号批量确认：%s", precheck_note)
+                if precheck_note != precheck_logged:
+                    precheck_logged = precheck_note
+                    logger.warning("tdx 交易信号批量确认：%s", precheck_note)
+
+            if not matched:
+                if self._scroll_down(window, rows):
+                    detail = "待发送行不在可视区，已向下滚动列表"
+                    continue
+                detail = ("可视区未见本批待发送行（已排除基线 %d 行；"
+                          "代码/方向/数量/价格/时间均需一致，等待渲染）"
+                          % len(baseline or ()))
+                time.sleep(0.35)
+                continue
 
             # ---- 逐行点各自『发送』（方案5 / auto 预检失败回退）----
             progressed = False
@@ -2123,19 +2177,40 @@ class TdxSignalConfirmer:
 
         # ---- 点击后统一复核（同一档位重读一帧）+ 委托表认领 ----
         verify_states: Dict[int, Optional[bool]] = {}
-        if clicked_rows and window is not None:
+        if (all_send_clicked or clicked_rows) and window is not None:
             time.sleep(0.5)
             if on_clicked:
                 try:
                     on_clicked()
                 except Exception:  # noqa: BLE001
                     logger.exception("tdx 批量确认后置确认钩子异常")
+            hit_profile: Optional[Tuple[int, int]] = (
+                next(iter(clicked_rows.values())).profile if clicked_rows
+                else None)
+            if all_send_clicked:
+                # 改版后的成功判据：一次『全部发送』后队列是否清空（行数归零）
+                queue_cleared, queue_left = self._wait_queue_cleared(
+                    window, hit_profile, rows_before=last_rows)
+                if queue_cleared:
+                    for i in range(n):
+                        verify_states[i] = True
+                    queue_note = "队列已清空（0 行待发送）"
+                    logger.info("tdx 交易信号批量确认：%s", queue_note)
+                elif queue_cleared is False:
+                    queue_note = ("点击『全部发送』后队列仍有 %d 行待发送"
+                                  "（部分未发出）" % (queue_left or 0))
+                    logger.warning("tdx 交易信号批量确认：%s", queue_note)
+                else:
+                    queue_note = ("点击『全部发送』后 OCR 读不到队列，"
+                                  "改由委托表认领复核")
+                    logger.warning("tdx 交易信号批量确认：%s", queue_note)
             try:
-                rows_after = self._read_rows_for_profile(
-                    window, next(iter(clicked_rows.values())).profile)
+                rows_after = self._read_rows_for_profile(window, hit_profile)
             except Exception:  # noqa: BLE001
                 rows_after = []
             for i, row in clicked_rows.items():
+                if verify_states.get(i) is True:
+                    continue
                 verify_states[i] = (self._row_clicked_state(rows_after, row)
                                     if rows_after else None)
             # 复核仍读作『发送』→ 同串行语义：按同一行补点一次（上限 1 次）
@@ -2158,8 +2233,11 @@ class TdxSignalConfirmer:
                         verify_states[i] = None
 
         submitted_flags = [False] * n
-        waiting = [i for i in clicked_rows
-                   if verify_states.get(i) is not True and subs[i] is not None]
+        # 整批已点『全部发送』时，未单独定位到的行同样要等委托表认领
+        waiting = [i for i in range(n)
+                   if (i in clicked_rows or all_send_clicked)
+                   and verify_states.get(i) is not True
+                   and subs[i] is not None]
         while waiting and time.time() < end:
             done_now = []
             for i in waiting:
@@ -2176,12 +2254,18 @@ class TdxSignalConfirmer:
 
         per_spec: List[ConfirmOutcome] = []
         for i in range(n):
-            if i not in clicked_rows:
+            st = verify_states.get(i)
+            if all_send_clicked and st is True:
+                per_spec.append(ConfirmOutcome(
+                    True,
+                    "底栏『全部发送』已点击且队列已清空（本批 %d 笔整批发出）" % n,
+                    click_counts[i]))
+                continue
+            if i not in clicked_rows and not all_send_clicked:
                 per_spec.append(ConfirmOutcome(
                     False, "未定位到本单唯一待发送行（未点击）；%s" % detail,
                     click_counts[i]))
                 continue
-            st = verify_states.get(i)
             if st is True:
                 per_spec.append(ConfirmOutcome(
                     True, "已点击『发送』，该委托行已消失/已发送",
@@ -2193,14 +2277,18 @@ class TdxSignalConfirmer:
                 why = ("已点击『发送』，但该行仍为待发送状态，且超时内委托表未出现该单"
                        if st is False else
                        "已点击『发送』，但超时内委托表仍未出现该单（行状态无法核验）")
+                if all_send_clicked:
+                    why = "已点击底栏『全部发送』，但%s，且超时内委托表未出现该单" % (
+                        queue_note or "队列状态无法核验")
                 per_spec.append(ConfirmOutcome(False, why, click_counts[i]))
 
         ok_n = sum(1 for o in per_spec if o.ok)
         clicks_total = sum(int(o.clicks or 0) for o in per_spec)
         detail_batch = (
-            "批内 %d/%d 笔确认成功（mode=%s%s，点击 %d 次）"
+            "批内 %d/%d 笔确认成功（mode=%s%s%s，点击 %d 次）"
             % (ok_n, n, mode_used,
-               ("；" + precheck_note) if precheck_note else "", clicks_total))
+               ("；" + precheck_note) if precheck_note else "",
+               ("；" + queue_note) if queue_note else "", clicks_total))
         if ok_n < n:
             first_bad = next((k for k, o in enumerate(per_spec) if not o.ok), 0)
             try:
@@ -2264,6 +2352,54 @@ class TdxSignalConfirmer:
         except Exception:  # noqa: BLE001
             logger.exception("tdx 交易信号批量确认：底栏按钮定位异常")
             return None
+
+    def _wait_queue_cleared(self, window: WindowRef,
+                            profile: Optional[Tuple[int, int]] = None,
+                            rows_before: Sequence[Row] = ()
+                            ) -> Tuple[Optional[bool], Optional[int]]:
+        """点击底栏『全部发送』后，用「队列待发送行数归零」验证整批是否发出。
+
+        最可靠的一种口径（相对逐行可见）：整批发送成功后，本批行会同时离开
+        待发送队列。重读 ``_QUEUE_CLEAR_FRAMES`` 帧（间隔 ``_QUEUE_CLEAR_INTERVAL``），
+        满足下面任一条即判整批发出：
+
+        - **行数归零**：某帧有内容但 0 行待发送（行还在表里，已全变『已发送』）；
+        - **行数从 n 变为 0**：点击前 ``rows_before`` 读到过内容，而点击后连续
+          两帧都读不到任何行（客户端把已发出的行整表移除）。要求连续两帧是
+          为了防止单帧 OCR 全盲被当成「已清空」——单帧全盲仍按未知处理。
+
+        返回 ``(cleared, pending_left)``：True=队列已清空；False=仍读到 N>0 行
+        待发送（点击未生效/只发出一部分）；None=读不到（空白帧/全盲/异常）——
+        None 绝不等于成功，调用方退委托表认领（``is_submitted``）复核。
+        """
+        left_last: Optional[int] = None
+        blank_frames = 0
+        for attempt in range(_QUEUE_CLEAR_FRAMES):
+            try:
+                rows = self._read_rows_for_profile(window, profile)
+            except Exception:  # noqa: BLE001
+                logger.warning("tdx 交易信号批量确认：队列清空验证读帧异常，按未知处理")
+                return None, left_last
+            if rows:
+                blank_frames = 0
+                left = sum(1 for r in rows if _row_is_pending(r))
+                if left == 0:
+                    logger.info(
+                        "tdx 交易信号批量确认：整批『全部发送』后队列已清空"
+                        "（第 %d 帧 0 行待发送）", attempt + 1)
+                    return True, 0
+                left_last = left
+            else:
+                blank_frames += 1
+                if rows_before and blank_frames >= 2:
+                    logger.info(
+                        "tdx 交易信号批量确认：整批『全部发送』后队列已清空"
+                        "（第 %d 帧起连续 %d 帧读不到行：行数从 %d 变为 0）",
+                        attempt + 1, blank_frames, len(rows_before))
+                    return True, 0
+            if attempt + 1 < _QUEUE_CLEAR_FRAMES:
+                time.sleep(_QUEUE_CLEAR_INTERVAL)
+        return (False, left_last) if left_last is not None else (None, None)
 
     def pending_row_state(self, spec: SignalSpec) -> str:
         """该委托在「交易信号」窗口里是否仍停在待发送（2026-11-18）。
@@ -2334,6 +2470,42 @@ class TdxSignalConfirmer:
             self._force_show(window)
             time.sleep(0.2)
         return tuple(_row_fingerprint(r) for r in self._read_rows(window))
+
+    def snapshot_queue_baseline(self) -> Tuple[Tuple[tuple, ...], str]:
+        """``order_stock`` 之前拍基线，并判定**推送前队列是否为空**。
+
+        返回 ``(旧行指纹, 队列基线状态)``；状态取 ``QUEUE_BASELINE_EMPTY``
+        （拍到帧且无待发送行）/ ``QUEUE_BASELINE_RESIDUAL``（已有历史待发送
+        行）/ ``QUEUE_BASELINE_UNKNOWN``（没拍到）。batch_auto 的『全部发送』
+        闸门只看前两种：非空或未知都不点底栏按钮，避免把历史残留单一起发出。
+        """
+        try:
+            with _dpi_ctx():
+                return self._snapshot_queue_baseline_impl()
+        except Exception:  # noqa: BLE001
+            logger.exception("tdx 交易信号队列基线采集失败")
+            return (), QUEUE_BASELINE_UNKNOWN
+
+    def _snapshot_queue_baseline_impl(self) -> Tuple[Tuple[tuple, ...], str]:
+        window = self._pick_window()
+        if window is None or not window.has_cef:
+            return (), QUEUE_BASELINE_UNKNOWN
+        if not window.visible:
+            self._force_show(window)
+            time.sleep(0.2)
+        rows = self._read_rows(window)
+        if not rows:
+            # 读不到内容无法区分「队列真空」与「OCR 全盲」→ 一律未知（fail-closed）
+            return (), QUEUE_BASELINE_UNKNOWN
+        prints = tuple(_row_fingerprint(r) for r in rows)
+        pending = sum(1 for r in rows if _row_is_pending(r))
+        state = QUEUE_BASELINE_RESIDUAL if pending else QUEUE_BASELINE_EMPTY
+        if state == QUEUE_BASELINE_RESIDUAL:
+            logger.warning(
+                "tdx 交易信号：推送前队列已有 %d 行待发送（基线非空），"
+                "本批不点底栏『全部发送』（改逐行点『发送』，避免连带发出残留单）",
+                pending)
+        return prints, state
 
     def _verify_clicked_row(self, window: Optional[WindowRef],
                             hit: Row) -> Optional[bool]:

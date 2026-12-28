@@ -1876,7 +1876,8 @@ class _BatchConfirmer:
         return SimpleNamespace(ok=ok, detail="单笔确认", clicks=1, stale=0)
 
     def confirm_batch(self, specs, is_submitted_list=None, deadline=None,
-                      on_clicked=None, baseline=None, mode="row"):
+                      on_clicked=None, baseline=None, mode="row",
+                      baseline_state="unknown"):
         self.batch_calls.append((list(specs), mode))
         for idx, spec in enumerate(specs):
             ref = self.refs[idx] if idx < len(self.refs) else "W%03d" % (900 + idx)
@@ -1950,6 +1951,55 @@ def test_batch_auto_mode_passes_auto_to_confirmer(fake, no_quote):
     assert confirmer.batch_calls[0][1] == "auto"
 
 
+def test_batch_auto_passes_queue_baseline_state_to_confirmer(fake, no_quote):
+    """batch_auto：推送前拍的「队列基线状态」必须传到 confirm_batch（整批发闸门）。"""
+    fake.msg = "已发送信号至客户端，待用户确认！"
+
+    class _QueueBaselineConfirmer(_BatchConfirmer):
+        def __init__(self, *a, **kw):
+            super().__init__(*a, **kw)
+            self.queue_snaps = 0
+            self.baseline_states = []
+
+        def snapshot_queue_baseline(self):
+            self.queue_snaps += 1
+            return (), "empty"
+
+        def confirm_batch(self, specs, is_submitted_list=None, deadline=None,
+                          on_clicked=None, baseline=None, mode="row",
+                          baseline_state="unknown"):
+            self.baseline_states.append(baseline_state)
+            return super().confirm_batch(
+                specs, is_submitted_list=is_submitted_list, deadline=deadline,
+                on_clicked=on_clicked, baseline=baseline, mode=mode,
+                baseline_state=baseline_state)
+
+    confirmer = _QueueBaselineConfirmer(fake.orders, refs=("W931", "W932"))
+    d = TdxTqDispatcher(confirmer=confirmer, push_mode="batch_auto",
+                        batch_auto_flush=False)
+    d.price_limit_bounds = lambda _s: None
+    d.place_order(_order_event("000001", 1000, "10.5"))
+    d.place_order(_order_event("600000", 500, "12.0"))
+    assert confirmer.queue_snaps == 1, "批内只在首笔入批前拍一次队列基线"
+    d.flush_batch_now()
+    assert confirmer.baseline_states == ["empty"]
+
+
+def test_batch_row_mode_does_not_probe_queue_baseline(fake, no_quote):
+    """batch_row 语义不变：只拍行指纹基线，不做队列基线探测。"""
+    fake.msg = "已发送信号至客户端，待用户确认！"
+    confirmer = _BatchConfirmer(fake.orders, refs=("W941", "W942"))
+    confirmer.snapshot_queue_baseline = lambda: pytest.fail(
+        "batch_row 不得探测队列基线")
+    d = TdxTqDispatcher(confirmer=confirmer, push_mode="batch_row",
+                        batch_auto_flush=False)
+    d.price_limit_bounds = lambda _s: None
+    d.place_order(_order_event("000001", 1000, "10.5"))
+    d.place_order(_order_event("600000", 500, "12.0"))
+    d.flush_batch_now()
+    assert confirmer.batch_calls[0][1] == "row"
+
+
 def test_batch_single_item_uses_single_confirm_path(fake, no_quote):
     """批量模式下的单笔批次（N==1）复用单笔 confirm（与串行一致）。"""
     fake.msg = "已发送信号至客户端，待用户确认！"
@@ -1971,7 +2021,8 @@ def test_batch_confirm_failure_recorded_zero_clicks(fake, no_quote):
 
     class _FailBatch(_BatchConfirmer):
         def confirm_batch(self, specs, is_submitted_list=None, deadline=None,
-                          on_clicked=None, baseline=None, mode="row"):
+                          on_clicked=None, baseline=None, mode="row",
+                          baseline_state="unknown"):
             self.batch_calls.append((list(specs), mode))
             per = [SimpleNamespace(ok=False, detail="未定位到待发送行", clicks=0, stale=0)
                    for _ in specs]
