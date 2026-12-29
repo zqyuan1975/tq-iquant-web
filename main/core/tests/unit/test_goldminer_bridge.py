@@ -33,7 +33,10 @@ def _fake_order(cl_ord_id="cl-1", status=10, volume=100, price=7.52,
 
 
 @pytest.fixture()
-def bridge(monkeypatch):
+def bridge(monkeypatch, tmp_path):
+    # 台账持久化（生产级）：测试必须隔离到临时文件，避免读到上次运行残留
+    # 或污染 live/bridge/data/ 下的真实台账。
+    monkeypatch.setenv("TQ_GM_LEDGER_PATH", str(tmp_path / "gm_bridge_ledger.json"))
     gm = types.ModuleType("gm")
     gm.__path__ = []
     api = types.ModuleType("gm.api")

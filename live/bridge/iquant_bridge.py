@@ -450,9 +450,15 @@ def _confirm_order_arrival(remark, account):
     then polls /orders forever finding no order_ref, only timing out at 180s.
     This function closes that gap: after passorder returns 0, sleep briefly and
     re-query the ORDER detail table by remark (m_strRemark == the passorder
-    userOrderId we set). If the row is there -> True; if not -> False, so _do_place
-    returns ok=False and Core marks the order rejected immediately (its existing
-    BridgeOrderRejected path) instead of waiting 180s.
+    userOrderId we set).
+
+    THREE-STATE RESULT (production guard):
+      True  -> order row confirmed by a successful query
+      False -> query succeeded at least once, row definitely absent (accept-then-drop)
+      None  -> verification unavailable (fn missing or every query raised);
+               do NOT reject an order that passorder already accepted. Core's
+               180s /orders review + deal claim will converge it instead.
+    This mirrors goldminer_bridge._confirm_reject (query failure -> unknown).
 
     Sleep 0.3s first (passorder->ORDER row usually <200ms; verified 24-39ms
     backfill), then retry up to 2 times (total <=~1s) -- keeps the place chain
@@ -464,18 +470,20 @@ def _confirm_order_arrival(remark, account):
     """
     fn = _iq("get_trade_detail_data")
     if fn is None:
-        return True  # cannot verify -> do not block the order (let 180s timeout backstop)
+        return None  # cannot verify -> unknown, do not block the accepted order
     time.sleep(0.3)
+    query_ok = False
     for _ in range(2):
         try:
             rows = fn(account, ACCOUNT_TYPE, "ORDER") or []
+            query_ok = True
             for o in rows:
                 if getattr(o, "m_strRemark", None) == remark:
                     return True
         except Exception:
-            pass  # query failed -> retry once more, else treat as not-arrived
+            pass  # query failed -> retry once more; never treat as "dropped"
         time.sleep(0.3)
-    return False
+    return False if query_ok else None
 
 
 # ---------------- price type (passorder prType) ----------------
@@ -610,7 +618,8 @@ def _do_place(params):
         # created (accept-then-drop, real-machine 2026-08-14 id36-39). Re-query the
         # ORDER table by remark; if no row, report ok=False so Core marks rejected
         # immediately instead of waiting 180s for order_ref that will never appear.
-        if not _confirm_order_arrival(remark, account):
+        arrival = _confirm_order_arrival(remark, account)
+        if arrival is False:
             return {"ok": False,
                     "error": "passorder accepted but no order record (dropped)",
                     "pr_type": pr_type, "price_type": price_type_name}
@@ -857,9 +866,10 @@ def query_orders(params):
                 "order_sysid": getattr(o, "m_strOrderSysID", None),
                 "instrument": getattr(o, "m_strInstrumentID", None),
                 "exchange": getattr(o, "m_strExchangeID", None),
-                # direction kept in legacy shape (48 buy / 49 sell) but derived
-                # from offset_flag; direction_raw keeps the raw m_nDirection.
-                "direction": (48 if side == "BUY" else 49) if side else raw_dir,
+                # direction kept in legacy shape (48 buy / 49 sell) derived from
+                # offset_flag; unknown side -> None (never fake raw 48 as BUY),
+                # direction_raw keeps the raw m_nDirection.
+                "direction": (48 if side == "BUY" else 49) if side else None,
                 "direction_raw": raw_dir,
                 "offset_flag": _safe_num(offset),
                 "side": side,
@@ -907,9 +917,10 @@ def query_deals(params):
                 "trade_id": getattr(o, "m_strTradeID", None),
                 "instrument": getattr(o, "m_strInstrumentID", None),
                 "exchange": getattr(o, "m_strExchangeID", None),
-                # direction kept in legacy shape (48 buy / 49 sell) but derived
-                # from offset_flag; direction_raw keeps the raw m_nDirection.
-                "direction": (48 if side == "BUY" else 49) if side else raw_dir,
+                # direction kept in legacy shape (48 buy / 49 sell) derived from
+                # offset_flag; unknown side -> None (never fake raw 48 as BUY),
+                # direction_raw keeps the raw m_nDirection.
+                "direction": (48 if side == "BUY" else 49) if side else None,
                 "direction_raw": raw_dir,
                 "offset_flag": _safe_num(offset),
                 "side": side,

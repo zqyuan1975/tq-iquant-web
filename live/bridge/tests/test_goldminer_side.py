@@ -267,3 +267,77 @@ def test_price_limit_exrights_unavailable_fails_open_and_labels(bridge,
     assert out["pre_close_source"] == "unavailable"
     assert "除权信息不可得" in out["notice"]
 
+
+# ---------------- 桥重启后台账持久化（幂等 / 成交认领闭合） ----------------
+def test_ledger_survives_bridge_restart(monkeypatch, tmp_path):
+    """put/update 落盘，重载桥模块后 _LEDGER / _LEDGER_SEQ / _PLATFORM_INDEX
+    全部恢复：桥重启不再丢失幂等去重与 /deals 认领能力。
+    """
+    import datetime
+    import json
+
+    path = tmp_path / "gm_bridge_ledger.json"
+    monkeypatch.setenv("TQ_GM_LEDGER_PATH", str(path))
+    m1 = _load_bridge()
+    monkeypatch.setattr(m1, "_LEDGER_PATH", str(path))
+    m1._LEDGER.clear()
+    m1._LEDGER_SEQ.clear()
+    m1._PLATFORM_INDEX.clear()
+
+    rec = m1._make_record("cl-1", "000001.SZ", "buy", 100, 10.0,
+                          "New", "", platform_order_id="plat-1", remark="rem-1")
+    m1._ledger_put(rec)
+    m1._ledger_update("cl-1", status_text="Filled", status=56)
+    assert path.exists()
+    data = json.loads(path.read_text(encoding="utf-8"))
+    assert data["ledger"]["cl-1"]["status"] == 56
+
+    m2 = _load_bridge()
+    monkeypatch.setattr(m2, "_LEDGER_PATH", str(path))
+    assert m2._ledger_get("cl-1")["status_text"] == "Filled"
+    assert m2._ledger_by_platform(order_id="plat-1")["cl_ord_id"] == "cl-1"
+    assert m2._ledger_by_platform(remark="rem-1")["cl_ord_id"] == "cl-1"
+    assert "cl-1" in m2._LEDGER_SEQ
+
+
+def test_bridge_start_filter_allows_restarted_ledger_orders(monkeypatch, tmp_path):
+    """桥重启后，台账内 cl_ord_id 的当日旧回报必须放行（供 /deals 认领）；
+    非台账单仍按 _BRIDGE_START 过滤，防同账户他策略/手工单串单。
+    """
+    import datetime
+
+    path = tmp_path / "gm_bridge_ledger.json"
+    monkeypatch.setenv("TQ_GM_LEDGER_PATH", str(path))
+    m = _load_bridge()
+    monkeypatch.setattr(m, "_LEDGER_PATH", str(path))
+    m._LEDGER.clear()
+    m._LEDGER_SEQ.clear()
+    m._PLATFORM_INDEX.clear()
+
+    m._ledger_put(m._make_record("cl-from-before-restart", "000001.SZ", "buy",
+                                 100, 10.0, "New", "",
+                                 platform_order_id="plat-old", remark="rem-old"))
+    before = m._BRIDGE_START - datetime.timedelta(minutes=5)
+    after = m._BRIDGE_START + datetime.timedelta(minutes=1)
+
+    class Rep:
+        def __init__(self, cl, created_at):
+            self.cl_ord_id = cl
+            self.created_at = created_at
+            self.exec_type = 15
+            self.symbol = "SZSE.000001"
+            self.side = 1
+            self.price = 10.0
+            self.volume = 100
+
+    monkeypatch.setattr(m, "_gm_call", lambda fn: [
+        Rep("cl-from-before-restart", before),
+        Rep("cl-foreign-old", before),
+        Rep("cl-foreign-new", after),
+    ])
+    rows = m._today_reports()
+    cls = [getattr(r, "cl_ord_id", None) for r in rows]
+    assert "cl-from-before-restart" in cls, "重启前本桥已下台账必须可认领"
+    assert "cl-foreign-old" not in cls, "他策略旧回报仍须过滤"
+    assert "cl-foreign-new" in cls
+

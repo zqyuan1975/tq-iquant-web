@@ -100,6 +100,13 @@ _LEDGER_LOCK = threading.RLock()
 _LEDGER = {}
 _LEDGER_SEQ = []
 _PLATFORM_INDEX = {}
+# 台账持久化（生产级：桥重启不丢幂等去重 / 成交认领）：
+# 默认落在桥同目录 data/gm_bridge_ledger.json（可用环境变量 TQ_GM_LEDGER_PATH
+# 覆盖）；落盘失败仅告警降级为内存模式，不阻塞下单主路径。
+_LEDGER_PATH = os.environ.get("TQ_GM_LEDGER_PATH") or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "data", "gm_bridge_ledger.json")
+_LEDGER_RETAIN_DAYS = 7
+_LEDGER_PERSIST_OK = True
 
 # gm OrderStatus（数值，pb_to_dict 默认把枚举转 int）-> 文本
 _ORDER_STATUS_TEXT = {
@@ -292,19 +299,90 @@ def _warn_unknown_side(where, symbol, ref, raw):
           % (where, symbol or "", ref or "", raw))
 
 
-def _is_bridge_time(dt):
-    """是否属于「桥启动之后的当日」回报（过滤同账户他策略/手工单）。"""
+def _is_bridge_time(dt, cl_ord_id=None):
+    """是否属于「桥启动之后的当日」回报（过滤同账户他策略/手工单）。
+
+    持久化台账内的 cl_ord_id 是桥自己下的单：桥重启后其旧回报仍须放行
+    （供 /deals 认领），只要求是当日；非台账单才按 _BRIDGE_START 过滤。
+    """
     if dt is None:
         return True
     try:
         if hasattr(dt, "date") and dt.date() != datetime.date.today():
             return False
+        if cl_ord_id:
+            with _LEDGER_LOCK:
+                if cl_ord_id in _LEDGER:
+                    return True
         return dt >= _BRIDGE_START
     except Exception:  # noqa: BLE001
         return True
 
 
 # ---------------- 台账操作 ----------------
+
+def _ledger_load():
+    """启动时从磁盘恢复台账；缺失/损坏按空台账启动（只告警，不阻塞桥）。"""
+    path = _LEDGER_PATH
+    if not path or not os.path.exists(path):
+        return
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            data = json.load(f) or {}
+        ledger = data.get("ledger") or {}
+        seq = data.get("seq") or list(ledger.keys())
+        cutoff = (datetime.datetime.now()
+                  - datetime.timedelta(days=_LEDGER_RETAIN_DAYS)
+                  ).strftime("%Y-%m-%d %H:%M:%S")
+        restored = 0
+        with _LEDGER_LOCK:
+            for cl in seq:
+                rec = ledger.get(cl)
+                if not isinstance(rec, dict):
+                    continue
+                stamp = rec.get("updated_at") or rec.get("created_at") or ""
+                if stamp and stamp < cutoff:
+                    continue
+                _LEDGER[cl] = rec
+                _LEDGER_SEQ.append(cl)
+                for key in (rec.get("platform_order_id"), rec.get("remark")):
+                    if key:
+                        _PLATFORM_INDEX[str(key)] = cl
+                restored += 1
+        if restored:
+            print("[bridge] ledger restored: %d records from %s" % (restored, path))
+    except Exception as e:  # noqa: BLE001
+        print("[bridge] ledger load failed (start empty): %s" % e)
+
+
+def _ledger_persist():
+    """原子落盘台账（tmp + os.replace）。失败只告警一次，降级内存模式。"""
+    global _LEDGER_PERSIST_OK
+    path = _LEDGER_PATH
+    if not path:
+        return
+    try:
+        with _LEDGER_LOCK:
+            payload = {
+                "version": 1,
+                "saved_at": _now_str(),
+                "seq": list(_LEDGER_SEQ),
+                "ledger": {cl: dict(_LEDGER[cl])
+                           for cl in _LEDGER_SEQ if cl in _LEDGER},
+            }
+        directory = os.path.dirname(path)
+        if directory and not os.path.isdir(directory):
+            os.makedirs(directory)
+        tmp = path + ".tmp"
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(payload, f, ensure_ascii=False)
+        os.replace(tmp, path)
+        _LEDGER_PERSIST_OK = True
+    except Exception as e:  # noqa: BLE001
+        if _LEDGER_PERSIST_OK:
+            print("[bridge] ledger persist failed (memory-only for now): %s" % e)
+        _LEDGER_PERSIST_OK = False
+
 
 def _ledger_put(rec):
     with _LEDGER_LOCK:
@@ -316,7 +394,9 @@ def _ledger_put(rec):
         for key in (rec.get("platform_order_id"), rec.get("remark")):
             if key:
                 _PLATFORM_INDEX[str(key)] = cl
-        return rec
+        result = rec
+    _ledger_persist()
+    return result
 
 
 def _ledger_update(cl_ord_id, **fields):
@@ -326,7 +406,9 @@ def _ledger_update(cl_ord_id, **fields):
             return None
         rec.update(fields)
         rec["updated_at"] = _now_str()
-        return dict(rec)
+        out = dict(rec)
+    _ledger_persist()
+    return out
 
 
 def _ledger_get(cl_ord_id):
@@ -350,6 +432,9 @@ def _ledger_by_platform(order_id=None, remark=None):
 def _ledger_all():
     with _LEDGER_LOCK:
         return [dict(_LEDGER[cl]) for cl in _LEDGER_SEQ if cl in _LEDGER]
+
+
+_ledger_load()
 
 
 def _make_record(cl_ord_id, code, op, volume, price, status_text, reason,
@@ -694,8 +779,14 @@ def _today_reports():
         ca = getattr(r, "created_at", None)
         if ca is not None and getattr(ca, "date", lambda: today)() != today:
             continue
+        cl = str(getattr(r, "cl_ord_id", "") or "")
         if ca is not None and ca < _BRIDGE_START:
-            continue   # 桥启动前的回报（其他策略/手工单）不得混入认领
+            # 桥启动前的回报（其他策略/手工单）不得混入认领；但持久化台账内
+            # 的 cl_ord_id 是本桥自己的单（桥重启后仍在途），必须放行。
+            with _LEDGER_LOCK:
+                known = bool(cl) and cl in _LEDGER
+            if not known:
+                continue
         rows.append(r)
     return rows
 
@@ -715,7 +806,8 @@ def _collect_order_states():
 
     for o in gm_orders:
         cl = str(_s(o, "cl_ord_id", default="") or "")
-        if not cl or not _is_bridge_time(_s(o, "created_at", default=None)):
+        if not cl or not _is_bridge_time(_s(o, "created_at", default=None),
+                                         cl_ord_id=cl):
             continue
         status_text = _status_text(_s(o, "status", default=None))
         states[cl] = {

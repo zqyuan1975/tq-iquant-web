@@ -51,6 +51,8 @@ Thumbs.db
 
 # iQuant bridge (loopback, no auth token; account file stays local if used)
 live/bridge/.bridge_account
+# goldminer bridge persisted order ledger (runtime state, never commit)
+live/bridge/data/
 
 # Runtime
 logs/

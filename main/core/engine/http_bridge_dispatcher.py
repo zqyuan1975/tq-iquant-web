@@ -1090,7 +1090,19 @@ class HttpBridgeDispatcher(OrderDispatcher):
         )
         return "failed"
 
-    def _get_json(self, path: str) -> list:
+    def _get_json(self, path: str, strict_non_json: bool = False) -> list:
+        """桥 GET 查询统一解析；区分「查询成功无数据」与「桥查询失败」。
+
+        生产级护栏（QMT/掘金）：两桥在交易服务断连/取数异常时返回 HTTP 200
+        + ``{"ok": false, "error": "query_orders: ..."}``。若把它当 `data=[]`，
+        ``order_machine.expire`` 会把「查询失败」误判为「查询成功、无此单」，
+        180s 后把真实在途单标 rejected 并释放同向门 → 孤儿单/重复单。
+        因此除 /quote 的 ``no data`` 属合法空行情外，任何 ``ok:false`` 带
+        error 一律抛 BridgeUnavailableError（保持 pending，不判废）。
+
+        ``strict_non_json=True``（委托/成交查询）：非 JSON 坏网关页同样抛错，
+        不退化为空表；行情/持仓的既有「告警 + 空」兼容口径保持不变。
+        """
         try:
             r = self._do_request("GET", path)
         except Exception as e:
@@ -1098,13 +1110,27 @@ class HttpBridgeDispatcher(OrderDispatcher):
         if r.status_code != 200:
             raise BridgeUnavailableError("bridge returned HTTP %s" % r.status_code)
         try:
-            return (r.json() or {}).get("data", [])
+            body = r.json() or {}
         except Exception as e:
-            # #24：非 JSON 不静默吞——返回 [] 会被上层当无持仓/无订单，掩盖桥故障。
             logger.warning(
                 "bridge %s returned non-JSON body, returning empty list: %s", path, e
             )
+            if strict_non_json:
+                raise BridgeUnavailableError(
+                    "bridge %s returned non-JSON body: %s" % (path, e)
+                ) from e
             return []
+        if not isinstance(body, dict):
+            if strict_non_json:
+                raise BridgeUnavailableError(
+                    "bridge %s returned non-object JSON body" % path
+                )
+            return []
+        if body.get("ok") is False:
+            err = str(body.get("error") or body.get("reason") or "").strip()
+            if err and not (path.startswith("/quote") and err.startswith("no data")):
+                raise BridgeUnavailableError("bridge %s error: %s" % (path, err))
+        return body.get("data", [])
 
     def query_positions(self) -> list:
         return self._get_json("/positions")
@@ -1132,13 +1158,13 @@ class HttpBridgeDispatcher(OrderDispatcher):
         path = "/orders"
         if order_id:
             path += "?order_id=%s" % order_id
-        return self._get_json(path)
+        return self._get_json(path, strict_non_json=True)
 
     def query_deals(self, order_id: Optional[str] = None) -> list:
         path = "/deals"
         if order_id:
             path += "?order_id=%s" % order_id
-        return self._get_json(path)
+        return self._get_json(path, strict_non_json=True)
 
     def query_calendar(self) -> list:
         """拉权威交易日历（桥 xtdata.get_trading_dates）。

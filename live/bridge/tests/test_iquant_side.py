@@ -319,3 +319,146 @@ def test_price_limit_exrights_unavailable_fails_open_and_labels(name):
     assert out["ex_rights"] is None
     assert "unadjusted" in out["notice"]
 
+
+# ---------------- _confirm_order_arrival 三态（生产级：查询失败不判拒单） ----------------
+@pytest.mark.parametrize("name", _BOTH)
+def test_confirm_order_arrival_query_failure_is_unknown(name, monkeypatch):
+    """委托表查询异常 → 返回 None（未知），绝不返回 False 让 Core 即时判拒单。
+    passorder 已受理但柜台查询瞬时故障，交由 180s /orders 与成交认领收敛。
+    """
+    mod = _load(name)
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+
+    def boom(*_a, **_kw):
+        raise RuntimeError("QMT trade service temporarily unavailable")
+
+    monkeypatch.setattr(mod, "_iq", lambda key: boom if key == "get_trade_detail_data" else None)
+    assert mod._confirm_order_arrival("remark-1", "410038214257") is None
+
+
+@pytest.mark.parametrize("name", _BOTH)
+def test_confirm_order_arrival_confirmed_dropped_and_missing_fn(name, monkeypatch):
+    """查询成功命中 remark → True；查询成功但无该行 → False（真 dropped 才拒单）。"""
+    mod = _load(name)
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+
+    class Row:
+        def __init__(self, remark):
+            self.m_strRemark = remark
+
+    monkeypatch.setattr(
+        mod, "_iq",
+        lambda key: (lambda *_a, **_kw: [Row("other")]) if key == "get_trade_detail_data" else None,
+    )
+    assert mod._confirm_order_arrival("remark-1", "410038214257") is False
+
+    monkeypatch.setattr(
+        mod, "_iq",
+        lambda key: (lambda *_a, **_kw: [Row("remark-1")]) if key == "get_trade_detail_data" else None,
+    )
+    assert mod._confirm_order_arrival("remark-1", "410038214257") is True
+
+    monkeypatch.setattr(mod, "_iq", lambda key: None)
+    assert mod._confirm_order_arrival("remark-1", "410038214257") is None
+
+
+@pytest.mark.parametrize("name", _BOTH)
+def test_do_place_arrival_unknown_does_not_reject(name, monkeypatch):
+    """_confirm_order_arrival 返回 None（查询失败/未知）→ /order 仍回 ok:true，
+    避免把已受理真单误判为 dropped 并即时 rejected。
+    """
+    mod = _load(name)
+    monkeypatch.setattr(mod, "DRY_RUN", False)
+    monkeypatch.setattr(mod, "_confirm_order_arrival", lambda *_a, **_kw: None)
+
+    def fake_iq(key):
+        if key == "passorder":
+            return lambda *_a, **_kw: 0
+        return None
+
+    monkeypatch.setattr(mod, "_iq", fake_iq)
+    out = mod._do_place({
+        "order_id": "oid-confirm-unknown", "op": "buy", "code": "000001.SZ",
+        "volume": 100, "price": 10.0, "price_type": "limit",
+        "account": "410038214257", "remark": "remark-1",
+    })
+    assert out.get("ok") is True
+    assert "dropped" not in str(out.get("error"))
+
+    monkeypatch.setattr(mod, "_confirm_order_arrival", lambda *_a, **_kw: False)
+    out2 = mod._do_place({
+        "order_id": "oid-confirm-dropped", "op": "buy", "code": "000001.SZ",
+        "volume": 100, "price": 10.0, "price_type": "limit",
+        "account": "410038214257", "remark": "remark-2",
+    })
+    assert out2.get("ok") is False
+    assert "no order record (dropped)" in out2.get("error", "")
+
+
+# ---------------- 未知方向不猜（与掘金桥同口径：不写 direction） ----------------
+def _qw_row(**kw):
+    from types import SimpleNamespace
+    base = dict(
+        m_strOrderRef="", m_strOrderSysID="", m_strTradeID="T1",
+        m_strInstrumentID="000001", m_strExchangeID="SZ",
+        m_nOffsetFlag=None, m_nDirection=48,
+        m_dPrice=10.0, m_nVolume=100, m_dTradeAmount=1000.0,
+        m_dCommission=0.0, m_strTradeTime="093001", m_strTradeDate="20261229",
+        m_strSource=0, m_strOrderStrategyType="", m_strRemark="",
+        m_nOrderStatus=56, m_nVolumeTotalOriginal=100, m_nVolumeTraded=100,
+        m_dLimitPrice=10.0, m_dTradedPrice=10.0, m_dCancelAmount=0.0,
+        m_strInsertTime="093001", m_strInsertDate="20261229",
+    )
+    base.update(kw)
+    return SimpleNamespace(**base)
+
+
+@pytest.mark.parametrize("name", _BOTH)
+def test_query_deals_and_orders_unknown_side_omits_direction(name, monkeypatch):
+    """offset_flag 缺失且 raw direction=48（股票恒 48 不可用）→ side=None 时
+    direction 输出 None（绝不把未知伪造成 48 买入），direction_raw 保留原始值。
+    """
+    mod = _load(name)
+    monkeypatch.setattr(
+        mod, "_iq",
+        lambda key: (lambda *a, **kw: [_qw_row()]) if key == "get_trade_detail_data" else None,
+    )
+    deals = mod.query_deals({})
+    assert deals["ok"] is True
+    drow = deals["data"][0]
+    assert drow.get("side") is None
+    assert drow.get("direction") is None
+    assert drow.get("direction_raw") == 48
+
+    monkeypatch.setattr(
+        mod, "_iq",
+        lambda key: (lambda *a, **kw: [_qw_row()]) if key == "get_trade_detail_data" else None,
+    )
+    orders = mod.query_orders({})
+    assert orders["ok"] is True
+    orow = orders["data"][0]
+    assert orow.get("side") is None
+    assert orow.get("direction") is None
+    assert orow.get("direction_raw") == 48
+
+
+@pytest.mark.parametrize("name", _BOTH)
+def test_query_deals_and_orders_known_side_keeps_direction(name, monkeypatch):
+    """offset_flag 可判定时照常输出 side + direction（48 买 / 49 卖）。"""
+    mod = _load(name)
+    monkeypatch.setattr(
+        mod, "_iq",
+        lambda key: (lambda *a, **kw: [_qw_row(m_nOffsetFlag=48)]) if key == "get_trade_detail_data" else None,
+    )
+    drow = mod.query_deals({})["data"][0]
+    assert drow.get("side") == "BUY"
+    assert drow.get("direction") == 48
+
+    monkeypatch.setattr(
+        mod, "_iq",
+        lambda key: (lambda *a, **kw: [_qw_row(m_nOffsetFlag=49)]) if key == "get_trade_detail_data" else None,
+    )
+    orow = mod.query_orders({})["data"][0]
+    assert orow.get("side") == "SELL"
+    assert orow.get("direction") == 49
+

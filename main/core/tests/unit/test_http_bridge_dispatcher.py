@@ -1160,3 +1160,57 @@ def test_place_order_same_order_retry_allowed():
     disp.place_order(_make_order())
     disp.place_order(_make_order())  # 同 oid 同 claim → 放行
     assert len([r for r in rec.requests if r.url.path == "/order"]) == 2
+
+
+@pytest.mark.parametrize(
+    "path,err,call",
+    [
+        ("/orders", "query_orders: gm disconnected", lambda d: d.query_orders()),
+        ("/deals", "query_deals: get_trade_detail_data failed", lambda d: d.query_deals()),
+        ("/positions", "query_positions: QMT trade server down", lambda d: d.query_positions()),
+        ("/account", "query_account: gm disconnected", lambda d: d.query_account()),
+        ("/calendar", "get_trading_dates failed: timeout", lambda d: d.query_calendar()),
+    ],
+)
+def test_query_ok_false_with_error_raises_bridge_unavailable(path, err, call):
+    """生产级护栏：桥 HTTP 200 + {ok:false,error} 不是『查询成功无数据』，
+    必须抛 BridgeUnavailableError，避免 order_machine.expire 把真实在途单
+    在 180s 后误判 rejected 并释放同向门（QMT/掘金查询失败均为此形状）。
+    """
+    rec = _Recorder(respond=lambda req: httpx.Response(
+        200, json={"ok": False, "error": err}))
+    disp, _ = _make_dispatcher(rec)
+    with pytest.raises(BridgeUnavailableError, match=err):
+        call(disp)
+
+
+def test_query_orders_non_json_raises_bridge_unavailable(caplog):
+    """委托查询返回 HTML 坏网关页 → 抛 BridgeUnavailableError + 保留 warning，
+    绝不退化为空委托表（会让在途单被误判无踪迹而 rejected）。
+    """
+    import logging
+
+    rec = _Recorder(respond=lambda req: httpx.Response(
+        200, text="<html>502 Bad Gateway</html>",
+        headers={"content-type": "text/html"}))
+    disp, _ = _make_dispatcher(rec)
+    with caplog.at_level(logging.WARNING, logger="core.engine.http_bridge_dispatcher"):
+        with pytest.raises(BridgeUnavailableError, match="non-JSON"):
+            disp.query_orders()
+    assert any("non-JSON" in r.message for r in caplog.records)
+
+
+def test_query_deals_non_json_raises_bridge_unavailable():
+    """成交查询返回非 JSON → 抛 BridgeUnavailableError（不退化为空成交表）。"""
+    rec = _Recorder(respond=lambda req: httpx.Response(200, text="<html>504</html>"))
+    disp, _ = _make_dispatcher(rec)
+    with pytest.raises(BridgeUnavailableError, match="non-JSON"):
+        disp.query_deals()
+
+
+def test_query_quote_no_data_still_returns_empty():
+    """行情『无数据』是合法空结果（非桥故障），维持返回 []。"""
+    rec = _Recorder(respond=lambda req: httpx.Response(
+        200, json={"ok": False, "error": "no data for 600000.SH 1m"}))
+    disp, _ = _make_dispatcher(rec)
+    assert disp.query_quote("600000.SH") == []
