@@ -1161,11 +1161,23 @@ def reset_capital_baseline_from_account(session_id: int,
 
 
 @router.get("/channel")
-def channel_info(engine: Optional[str] = None):
+def channel_info(engine: Optional[str] = None, db: Session = Depends(get_db)):
     """交易引擎清单 + 当前生效通道与在线状态。
 
     engine（可选，session.engine）决定 active/label；不传沿用旧默认（ths_ui.enabled → 同花顺）。
+    该通道最近会话的 mode 透传给探活：iquant live 模式探 8791 实盘桥而非 8790。
     """
+    mode = None
+    if engine:
+        q = db.query(LiveSession).filter(LiveSession.engine == engine)
+        latest = (q.filter(LiveSession.status == "running")
+                  .order_by(LiveSession.id.desc()).first())
+        if latest is None:
+            latest = q.order_by(LiveSession.id.desc()).first()
+        if latest is not None:
+            mode = getattr(latest, "mode", None)
+    if str(mode or "").strip().lower() == "live":
+        return ok(svc.channel_status(engine_key=engine, mode=mode))
     return ok(svc.channel_status(engine_key=engine))
 
 

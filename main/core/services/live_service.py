@@ -1935,11 +1935,15 @@ class _WindowProbe:
         return _window_present(self._engine_key)
 
 
-def _probe_dispatcher_for(engine_key: Optional[str]):
+def _probe_dispatcher_for(engine_key: Optional[str], mode: Optional[str] = None):
     """无运行引擎时该通道的探针对象；依赖缺失/未支持返回 None。
 
     - tdx / ths：本机客户端窗口存在性（不碰 TQ / UI 自动化）；
     - goldminer / iquant：对应 HTTP 桥 /ping（常驻服务，与会话无关）。
+
+    iquant 按会话 ``mode`` 选桥：``live`` 探真实资金桥（8791），其余
+    （simulation/未知）一律探仿真桥（8790）——与 ``make_dispatcher`` 同口径，
+    未知 mode 绝不落到真实资金桥。
 
     HTTP 探针**按 (通道, base_url) 复用**：``HttpBridgeDispatcher`` 构造时建
     ``httpx.Client``，Windows 下加载证书链实测 0.77–0.83s；若每次探活都新建，
@@ -1951,8 +1955,12 @@ def _probe_dispatcher_for(engine_key: Optional[str]):
         return _WindowProbe(engine_key)
     if engine_key not in ("goldminer", "iquant") or HttpBridgeDispatcher is None:
         return None
-    base_url = (goldminer_config()["base_url"] if engine_key == "goldminer"
-                else iquant_config()["simulation"])
+    if engine_key == "goldminer":
+        base_url = goldminer_config()["base_url"]
+    else:
+        q = iquant_config()
+        base_url = (q["live"] if str(mode or "").strip().lower() == "live"
+                    else q["simulation"])
     cache_key = (engine_key, base_url)
     with _PROBE_DISPATCHERS_LOCK:
         probe = _PROBE_DISPATCHERS.get(cache_key)
@@ -1970,7 +1978,8 @@ def _probe_timeout_for(engine_key: Optional[str]) -> float:
 
 
 def _probe_online_quick(engine_key: str, dispatcher,
-                        deadline: Optional[float] = None
+                        deadline: Optional[float] = None,
+                        cache_key: Optional[str] = None
                         ) -> Tuple[Optional[bool], bool, str]:
     """兜底探活：TTL 缓存 + 按通道匹配的硬超时，返回 (online, stale, note)。
 
@@ -1991,16 +2000,17 @@ def _probe_online_quick(engine_key: str, dispatcher,
     """
     def _remember(online: Optional[bool], degraded: bool, note: str) -> None:
         with _PROBE_CACHE_LOCK:
-            _PROBE_CACHE[engine_key] = {
+            _PROBE_CACHE[cache_id] = {
                 "ts": time.monotonic(),
                 "online": online,
                 "degraded": degraded,
                 "note": note,
             }
 
+    cache_id = cache_key or engine_key
     now = time.monotonic()
     with _PROBE_CACHE_LOCK:
-        cached = _PROBE_CACHE.get(engine_key)
+        cached = _PROBE_CACHE.get(cache_id)
     if cached is not None:
         ttl = (_PROBE_DEGRADED_TTL_SECONDS if cached.get("degraded")
                else _PROBE_TTL_SECONDS)
@@ -2095,7 +2105,8 @@ def _ths_ocr_status(running: Optional[LiveEngine] = None) -> dict:
 def channel_status(engine: Optional[LiveEngine] = None,
                    engine_key: Optional[str] = None,
                    engines: Optional[Dict[int, LiveEngine]] = None,
-                   probe_deadline: Optional[float] = None) -> dict:
+                   probe_deadline: Optional[float] = None,
+                   mode: Optional[str] = None) -> dict:
     """当前生效的下单通道 + 在线状态（实盘页顶部通道条 / 状态总览通道卡）。
 
     在线语义（2026-11-04 修正，2026-11-05 探活脱钩）：
@@ -2141,13 +2152,17 @@ def channel_status(engine: Optional[LiveEngine] = None,
         # 无运行引擎也必须真实探测——「在线/离线」不能靠会话是否启动推断，更不能
         # 默认亮绿。tdx/ths 看客户端窗口是否在，goldminer/iquant 探对应 HTTP 桥；
         # 探不到（依赖缺失/异常）一律判离线。复用 30s TTL + 按通道硬超时。
+        # iquant 按会话 mode 选桥（live→8791 / 其余→8790），缓存键同步隔离。
         try:
-            probe = _probe_dispatcher_for(engine_key)
+            probe = _probe_dispatcher_for(engine_key, mode=mode)
         except Exception:  # noqa: BLE001 - 配置读取失败只影响在线展示
             probe = None
         if probe is not None:
+            live_mode = (engine_key == "iquant"
+                         and str(mode or "").strip().lower() == "live")
             online, stale, probe_note = _probe_online_quick(
-                engine_key, probe, probe_deadline)
+                engine_key, probe, probe_deadline,
+                cache_key=("%s:live" % engine_key) if live_mode else None)
         else:
             online, stale = False, False
         source = "probe"
@@ -2176,8 +2191,11 @@ def channel_status(engine: Optional[LiveEngine] = None,
             # 桥能看到就说明通道可用；没有引擎只是「会话没启动」，不是通道故障。
             detail += "（桥在线，无运行引擎）"
     elif key == "iquant":
-        # 只报生产的 8790 仿真桥；8791 信用腿非生产、未启用，不进状态卡
-        detail = "HTTP 桥 %s" % iquant_config()["simulation"]
+        # 默认只报生产 8790 仿真桥；显式 live 模式会话才报 8791 实盘桥
+        if str(mode or "").strip().lower() == "live":
+            detail = "HTTP 桥 %s（实盘模式）" % iquant_config()["live"]
+        else:
+            detail = "HTTP 桥 %s" % iquant_config()["simulation"]
         if running is None and online:
             detail += "（桥在线，无运行引擎）"
     data["detail"] = detail
@@ -5106,11 +5124,15 @@ def update_session(db: Session, session_id: int, data: dict,
 
 def _channel_health_one(engine_key: Optional[str],
                         engines: Optional[Dict[int, LiveEngine]],
-                        probe_deadline: Optional[float] = None) -> Optional[dict]:
+                        probe_deadline: Optional[float] = None,
+                        mode: Optional[str] = None) -> Optional[dict]:
     if not engine_key:
         return None
-    data = channel_status(engine_key=engine_key, engines=engines,
-                          probe_deadline=probe_deadline)
+    kwargs = {"engine_key": engine_key, "engines": engines,
+              "probe_deadline": probe_deadline}
+    if str(mode or "").strip().lower() == "live":
+        kwargs["mode"] = mode
+    data = channel_status(**kwargs)
     out = {
         "engine": engine_key,
         "label": data.get("label") or ENGINES_META.get(engine_key, (None, engine_key))[1],
@@ -5148,10 +5170,13 @@ def session_channel_health(db: Session, session_id: int,
         return None
     primary = session_engine(session)
     backup = getattr(session, "backup_engine", None)
+    mode = getattr(session, "mode", None)
     return {
         "session_id": session_id,
-        "primary": _channel_health_one(primary, engines, probe_deadline),
-        "backup": _channel_health_one(backup, engines, probe_deadline),
+        "primary": _channel_health_one(primary, engines, probe_deadline,
+                                       mode=mode),
+        "backup": _channel_health_one(backup, engines, probe_deadline,
+                                      mode=mode),
         "failover_enabled": bool(getattr(session, "failover_enabled", False)),
         "advice": ("主通道离线时可一键切换备用通道；运行中切换于下次启动生效"
                    if backup else "未配置备用通道（编辑会话可设置）"),
@@ -5408,14 +5433,23 @@ _MANUAL_CHANNEL_HINT = {
 }
 
 
-def _force_channel_probe(engine_key: str) -> Tuple[Optional[bool], bool, str]:
-    """清掉 30s 探活缓存后强制探一次（B3「一键重新探活」）。"""
+def _force_channel_probe(engine_key: str,
+                         mode: Optional[str] = None
+                         ) -> Tuple[Optional[bool], bool, str]:
+    """清掉 30s 探活缓存后强制探一次（B3「一键重新探活」）。
+
+    iquant 按会话 ``mode`` 选桥（live→8791 / 其余→8790），两种缓存一并清。
+    """
+    live_mode = (engine_key == "iquant"
+                 and str(mode or "").strip().lower() == "live")
+    cache_key = ("%s:live" % engine_key) if live_mode else None
     with _PROBE_CACHE_LOCK:
         _PROBE_CACHE.pop(engine_key, None)
-    dispatcher = _probe_dispatcher_for(engine_key)
+        _PROBE_CACHE.pop("%s:live" % engine_key, None)
+    dispatcher = _probe_dispatcher_for(engine_key, mode=mode)
     if dispatcher is None:
         return None, False, ""
-    return _probe_online_quick(engine_key, dispatcher)
+    return _probe_online_quick(engine_key, dispatcher, cache_key=cache_key)
 
 
 def session_channel_guard(db: Session, session_id: int,
@@ -5515,7 +5549,12 @@ def reconnect_session_channel(db: Session, session_id: int,
     if session is None:
         return False, (404, "资源不存在")
     engine_key = session_engine(session)
-    online, stale, probe_note = _force_channel_probe(engine_key)
+    session_mode = getattr(session, "mode", None)
+    if str(session_mode or "").strip().lower() == "live":
+        online, stale, probe_note = _force_channel_probe(
+            engine_key, mode=session_mode)
+    else:
+        online, stale, probe_note = _force_channel_probe(engine_key)
     hint = "" if online else _MANUAL_CHANNEL_HINT.get(
         engine_key, "确认交易终端已启动并登录")
     return True, {

@@ -1200,3 +1200,96 @@ def test_session_detail_engine_running_follows_engine_registry():
     assert running["engine_running"] is running_health["engine_running"]
     assert stopped["engine_running"] is False
     assert stopped["engine_running"] is stopped_health["engine_running"]
+
+
+# ---------------- 探活按会话 mode 选桥（生产级：live 不再误探仿真桥） ----------------
+def test_probe_dispatcher_iquant_live_mode_uses_live_url_and_isolates_cache(monkeypatch):
+    """mode=live 探 8791 真实资金桥；simulation 与 live 探针按 URL 隔离不串用。"""
+    monkeypatch.setattr(svc, "load_config", lambda: _cfg(False))
+    made = []
+
+    class _Bridge:
+        def __init__(self, base_url=None, **kw):
+            made.append(base_url)
+
+        def heartbeat(self):
+            return True
+
+    monkeypatch.setattr(svc, "HttpBridgeDispatcher", _Bridge)
+    sim = svc._probe_dispatcher_for("iquant")
+    live = svc._probe_dispatcher_for("iquant", mode="live")
+    assert sim is not live
+    assert made == ["http://127.0.0.1:8790", "http://127.0.0.1:8791"]
+    # 未知 mode 绝不落到真实资金桥
+    assert svc._probe_dispatcher_for("iquant", mode="bogus") is sim
+
+
+def test_channel_status_iquant_live_mode_probes_live_bridge(monkeypatch):
+    monkeypatch.setattr(svc, "load_config", lambda: _cfg(False))
+    seen = {}
+
+    class _Bridge:
+        def __init__(self, base_url=None, **kw):
+            seen["base_url"] = base_url
+
+        def heartbeat(self):
+            return True
+
+    monkeypatch.setattr(svc, "HttpBridgeDispatcher", _Bridge)
+    data = svc.channel_status(engine_key="iquant", engines={}, mode="live")
+    assert seen["base_url"] == "http://127.0.0.1:8791"
+    assert data["online"] is True
+    assert "8791" in data["detail"]
+    assert "实盘" in data["detail"]
+
+
+def test_channel_status_simulation_and_live_probe_cache_isolated(monkeypatch):
+    """两模式探活缓存互不覆盖：sim 离线不影响 live 在线判定。"""
+    monkeypatch.setattr(svc, "load_config", lambda: _cfg(False))
+    state = {"heartbeat": False}
+
+    class _Bridge:
+        def __init__(self, base_url=None, **kw):
+            self.base_url = base_url
+
+        def heartbeat(self):
+            if self.base_url.endswith("8791"):
+                return True
+            return state["heartbeat"]
+
+    monkeypatch.setattr(svc, "HttpBridgeDispatcher", _Bridge)
+    sim = svc.channel_status(engine_key="iquant", engines={}, mode="simulation")
+    live = svc.channel_status(engine_key="iquant", engines={}, mode="live")
+    assert sim["online"] is False
+    assert live["online"] is True
+
+
+def test_session_channel_health_passes_session_mode_to_probe(monkeypatch):
+    """会话级健康检查把 session.mode 传给探活：live 会话主通道探 live 桥。"""
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from core.models import Base, LiveSession
+
+    db = sessionmaker(bind=create_engine("sqlite:///:memory:"))()
+    Base.metadata.create_all(db.get_bind())
+    s = LiveSession(name="live-mode-ch", engine="iquant", mode="live",
+                    status="stopped")
+    db.add(s)
+    db.commit()
+    seen = []
+
+    class _Bridge:
+        def __init__(self, base_url=None, **kw):
+            seen.append(base_url)
+
+        def heartbeat(self):
+            return True
+
+    monkeypatch.setattr(svc, "load_config", lambda: _cfg(False))
+    monkeypatch.setattr(svc, "HttpBridgeDispatcher", _Bridge)
+    out = svc.session_channel_health(db, s.id, engines={})
+    db.close()
+    assert out is not None
+    assert seen and seen[0] == "http://127.0.0.1:8791", \
+        "live 会话探活必须探 live 桥，不能误报仿真桥在线"
