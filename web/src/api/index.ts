@@ -6188,6 +6188,7 @@ export interface TdxGatePolicy {
 
 export interface TdxGateStatus {
   enabled: boolean
+  config?: { override_max_minutes?: number; [key: string]: unknown }
   policy: TdxGatePolicy
   override: {
     minutes: number

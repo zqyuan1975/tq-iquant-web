@@ -40,6 +40,11 @@ const gateMinutes = ref<number | string>(30)
 const gateReason = ref('')
 const gateBusy = ref(false)
 const gateModalError = ref('')
+// 前端上限跟随后端 tq_gate.override_max_minutes（默认 120），避免文案/校验与夹紧值漂移
+const gateMaxMinutes = computed(() => {
+  const raw = Number(gate.value?.config?.override_max_minutes)
+  return Number.isInteger(raw) && raw >= 1 ? raw : 120
+})
 
 async function loadGate() {
   gateLoading.value = true
@@ -54,7 +59,7 @@ async function loadGate() {
 }
 
 function openGateModal() {
-  gateMinutes.value = 30
+  gateMinutes.value = Math.min(30, gateMaxMinutes.value)
   gateReason.value = ''
   gateModalError.value = ''
   gateModal.value = true
@@ -63,8 +68,8 @@ function openGateModal() {
 async function submitGateOverride() {
   if (gateBusy.value) return
   const minutes = Number(gateMinutes.value)
-  if (!Number.isInteger(minutes) || minutes < 1 || minutes > 240) {
-    gateModalError.value = '覆盖时长须为 1–240 分钟的整数'; return
+  if (!Number.isInteger(minutes) || minutes < 1 || minutes > gateMaxMinutes.value) {
+    gateModalError.value = `覆盖时长须为 1–${gateMaxMinutes.value} 分钟的整数`; return
   }
   if (!gateReason.value.trim()) {
     gateModalError.value = '必须填写覆盖原因（写审计事件）'; return
@@ -76,8 +81,8 @@ async function submitGateOverride() {
       confirm: true, reason: gateReason.value.trim(), minutes,
     })
     gateModal.value = false
-    // 回显用响应里的实际值（后端按 tq_gate.override_max_minutes 默认 120 夹紧，
-    // 请求 240 实际只放开 120——2026-11-28 审计修复：原实现写死请求值误导操作者）
+    // 回显用响应里的实际值（后端按 tq_gate.override_max_minutes 夹紧；
+    // 2026-11-28 审计修复：原实现写死请求值误导操作者，前端上限也已同步该配置）
     const respMinutes = Number((gateResp?.override as any)?.minutes
       ?? (gateResp?.override as any)?.override_minutes ?? minutes)
     const effective = Number.isFinite(respMinutes) && respMinutes > 0 ? respMinutes : minutes
@@ -499,8 +504,8 @@ onUnmounted(() => {
           到期自动恢复；变更写审计事件。
         </p>
         <div class="form-group">
-          <label>覆盖时长（分钟，1–240）</label>
-          <input v-model="gateMinutes" type="number" min="1" max="240" data-test="gate-minutes" />
+          <label>覆盖时长（分钟，1–{{ gateMaxMinutes }}）</label>
+          <input v-model="gateMinutes" type="number" min="1" :max="gateMaxMinutes" data-test="gate-minutes" />
         </div>
         <div class="form-group">
           <label>原因（必填，写审计）</label>

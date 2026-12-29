@@ -22,9 +22,10 @@ vi.mock('../api', () => ({
   getLiveEngineRegistry: mockGetLiveEngineRegistry,
 }))
 
-function _gate(override: any = null) {
+function _gate(override: any = null, maxMinutes: number | null = 120) {
   return {
     enabled: true,
+    config: maxMinutes === null ? undefined : { override_max_minutes: maxMinutes },
     policy: {
       now: '2026-11-23T20:00:00+08:00', trading_day: false, live_running: true,
       window: 'after_close', override: !!override, protected: false,
@@ -115,6 +116,52 @@ describe('故障向导：高危运维入口（二次确认 + 结果反馈）', (
       { confirm: true, reason: '盘后补算', minutes: 30 })
     expect(w.find('[data-test="ops-feedback"]').text()).toContain('TQ 闸已临时覆盖 30 分钟')
     w.unmount()
+  })
+
+  it('TQ 闸覆盖：弹窗上限跟随后端 override_max_minutes（默认 120），超限拦在本地', async () => {
+    mockSetTdxGateOverride.mockResolvedValue({ override: { minutes: 120 }, decision_event_id: 2 })
+    const w = mount(Troubleshooting, {
+      global: { stubs: { RouterLink: RouterLinkStub } },
+    })
+    await flushPromises()
+    await w.find('[data-test="gate-override-open"]').trigger('click')
+    expect(w.find('[data-test="gate-modal"]').text()).toContain('覆盖时长（分钟，1–120）')
+    expect(w.find('[data-test="gate-minutes"]').attributes('max')).toBe('120')
+
+    await w.find('[data-test="gate-minutes"]').setValue(121)
+    await w.find('[data-test="gate-reason"]').setValue('盘后补算')
+    await w.find('[data-test="gate-confirm"]').trigger('click')
+    await flushPromises()
+    expect(mockSetTdxGateOverride).not.toHaveBeenCalled()
+    expect(w.find('[data-test="gate-modal-error"]').text()).toContain('1–120')
+
+    await w.find('[data-test="gate-minutes"]').setValue(120)
+    await w.find('[data-test="gate-confirm"]').trigger('click')
+    await flushPromises()
+    expect(mockSetTdxGateOverride).toHaveBeenCalledWith(
+      { confirm: true, reason: '盘后补算', minutes: 120 })
+    w.unmount()
+  })
+
+  it('TQ 闸覆盖：后端自定义上限时文案同步，缺失时兜底 120', async () => {
+    mockGetTdxGateStatus.mockResolvedValue(_gate(null, 90))
+    const w = mount(Troubleshooting, {
+      global: { stubs: { RouterLink: RouterLinkStub } },
+    })
+    await flushPromises()
+    await w.find('[data-test="gate-override-open"]').trigger('click')
+    expect(w.find('[data-test="gate-modal"]').text()).toContain('覆盖时长（分钟，1–90）')
+    expect(w.find('[data-test="gate-minutes"]').attributes('max')).toBe('90')
+    w.unmount()
+
+    mockGetTdxGateStatus.mockResolvedValue(_gate(null, null))
+    const w2 = mount(Troubleshooting, {
+      global: { stubs: { RouterLink: RouterLinkStub } },
+    })
+    await flushPromises()
+    await w2.find('[data-test="gate-override-open"]').trigger('click')
+    expect(w2.find('[data-test="gate-modal"]').text()).toContain('覆盖时长（分钟，1–120）')
+    w2.unmount()
   })
 
   it('紧急全平：未输入 LIQUIDATE 不调接口；确认后展示每会话受理/被拦/顺延数', async () => {
