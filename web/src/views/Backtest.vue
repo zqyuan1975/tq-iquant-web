@@ -5183,7 +5183,7 @@ watch(theme, () => {
               </div>
               <div class="field-row field-span-2">
                 <span class="field-label"></span>
-                <span class="form-hint" style="margin:0">
+                <span class="form-hint">
                   默认 exact：不复权真实价 + 显式公司行为记账，与实盘信号同口径（公式不复权）；
                   长周期对账建议 exact，前复权只作历史对照。
                   回测成本为模型口径（佣金含最低 5 元、卖出印花税、双边过户费）；实盘成本取柜台

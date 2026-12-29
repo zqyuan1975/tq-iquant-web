@@ -1413,7 +1413,7 @@ onMounted(loadPortfolios)
             <div v-if="g.title.startsWith('行业门控') && showParamGuide" class="industry-param-guide" data-test="industry-param-guide">
               <ParameterGuide />
             </div>
-            <div class="field-grid">
+            <div class="field-grid portfolio-fields">
               <div
                 v-for="fld in g.fields" :key="fld.key"
                 v-show="fieldVisible(fld, portfolioForm)"
@@ -1834,15 +1834,22 @@ onMounted(loadPortfolios)
 /* 带说明/行内错误的字段：说明与错误各占一行，避免挤占输入框宽度 */
 .field-row--hinted { flex-wrap: wrap; }
 .field-hint--below { flex: 1 0 100%; margin-top: -2px; }
-/* 子策略弹窗：说明行缩进到输入框左缘（标签列 108 + 间距 6；≤760px 时 92 + 6）。
+/* 组合/子策略弹窗：说明行与字段证据/行内错误统一缩进到输入框左缘
+   （标签列 108 + 间距 6；≤760px 时 92 + 6），避免长灰字贴左淹没表单。
    宽度用 calc 扣掉缩进量，避免 flex-basis:100% + margin 造成横向溢出。 */
-.strategy-fields .field-hint--below {
+.strategy-fields .field-hint--below,
+.portfolio-fields .field-hint--below,
+.portfolio-fields .field-evidence,
+.portfolio-fields .field-error {
   flex: 0 0 auto;
   width: calc(100% - 114px);
   margin-left: 114px;
 }
 @media (max-width: 760px) {
-  .strategy-fields .field-hint--below {
+  .strategy-fields .field-hint--below,
+  .portfolio-fields .field-hint--below,
+  .portfolio-fields .field-evidence,
+  .portfolio-fields .field-error {
     width: calc(100% - 98px);
     margin-left: 98px;
   }
