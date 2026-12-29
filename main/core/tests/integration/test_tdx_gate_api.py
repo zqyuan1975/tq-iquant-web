@@ -43,6 +43,8 @@ def test_status_reports_trading_block(test_client):
     assert data["policy"]["window"] == "trading"
     assert data["policy"]["p2_allowed"] is False
     assert data["policy"]["p1_allowed"] is True
+    # 前端覆盖上限须与后端夹紧值同源，避免文案与生效分钟数漂移
+    assert data["config"]["override_max_minutes"] == _BASE_CFG["override_max_minutes"]
 
 
 def test_override_requires_confirm_and_reason(test_client):

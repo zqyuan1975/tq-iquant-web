@@ -852,6 +852,7 @@ def status() -> Dict:
             "p2_max_per_minute": cfg.get("p2_max_per_minute"),
             "p3_max_per_minute": cfg.get("p3_max_per_minute"),
             "p2_chunk_size": cfg.get("p2_chunk_size"),
+            "override_max_minutes": cfg.get("override_max_minutes"),
             "hold_warn_seconds": cfg.get("hold_warn_seconds"),
             "p2_fetch_timeout_seconds": cfg.get("p2_fetch_timeout_seconds"),
         },
