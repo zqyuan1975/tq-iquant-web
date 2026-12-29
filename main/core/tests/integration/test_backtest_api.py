@@ -779,6 +779,28 @@ def test_post_backtest_run_override_invalid_ranges_rejected(client):
         assert resp.json()["code"] == 400, over
 
 
+def test_post_backtest_equity_cap_magnitude_rejected(client):
+    """equity_cap 量级防呆：<1 万或 ≤ 初始资金 × 1% → 400，避免单笔买不起 1 手全程空仓。"""
+    c, Session = client
+    db = Session()
+    ps_id, _, _ = _seed(db)
+    db.get(PortfolioStrategy, ps_id).initial_capital = Decimal("12000000")
+    db.commit()
+    db.close()
+
+    base = {"portfolio_strategy_id": ps_id, "name": "cap_too_small",
+            "start_date": "2026-07-29", "end_date": "2026-07-31"}
+    cases = [
+        (1000, "10,000 元"),         # 误触 number 输入框 min=1000 的典型值
+        (50000, "初始资金 × 1%"),     # >1 万但 ≤ 12 万（初始资金 1%）
+        (120000, "初始资金 × 1%"),    # 恰好等于边界也应拒绝
+    ]
+    for cap, expect in cases:
+        resp = c.post("/api/backtest", json={**base, "equity_cap": cap})
+        assert resp.json()["code"] == 400, (cap, resp.json())
+        assert expect in resp.json()["message"], (cap, resp.json()["message"])
+
+
 def test_post_backtest_empty_klines_marks_failed_not_completed(client, monkeypatch):
     """TQ 返回空行情（区间无交易日/股票池无数据）→ 标 failed 并写明原因，
     而非静默标 completed（这正是"启动了但没运行直接完成"的根因）。"""

@@ -3880,7 +3880,7 @@ def test_run_backtest_zero_signal_persists_warning(db_session, monkeypatch):
 
 
 def test_run_backtest_triggered_signal_has_no_warning(db_session, monkeypatch):
-    """信号正常触发时 warnings_json 为 NULL，详情 warnings 为空列表。"""
+    """信号正常触发时无信号预检/行情跳过告警；0 成交则按新契约写零成交预警。"""
     ps, strat = _seed_strat(db_session, trigger=2)
     _patch_common_backtest_deps(monkeypatch)
 
@@ -3915,9 +3915,11 @@ def test_run_backtest_triggered_signal_has_no_warning(db_session, monkeypatch):
     result = svc.run_backtest(db_session, ps, _req())
 
     rec = db_session.get(BacktestRecord, result["record_id"])
-    assert rec.warnings_json is None
+    warns = json.loads(rec.warnings_json or "[]")
+    assert not any(("零信号" in w or "公式" in w or "行情跳过" in w) for w in warns)
+    assert any("0 笔成交（全程空仓）" in w for w in warns)
     detail = svc.get_record_detail(db_session, rec.id)
-    assert detail["record"]["warnings"] == []
+    assert detail["record"]["warnings"] == warns
 
 
 def test_run_backtest_missing_pool_stock_persists_data_warning(db_session, monkeypatch):

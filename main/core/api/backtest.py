@@ -666,10 +666,11 @@ def export_record_pdf(record_id: int, db: Session = Depends(get_db)):
     )
 
 
-def _validate_backtest_request(req: BacktestRequest) -> Optional[str]:
+def _validate_backtest_request(req: BacktestRequest,
+                               ps: PortfolioStrategy | None = None) -> Optional[str]:
     """回测请求基础校验，返回错误消息或 None（通过）。
     校验日期区间：start < end，且 start 不在未来（TQ 拉不到未来行情）。
-    校验复权模式取值。"""
+    校验复权模式取值；ps 非空时校验 equity_cap 与组合初始资金的量级。"""
     if req.start_date >= req.end_date:
         return f"开始日期必须早于结束日期，收到 {req.start_date} ~ {req.end_date}"
     today = date.today()
@@ -692,9 +693,19 @@ def _validate_backtest_request(req: BacktestRequest) -> Optional[str]:
     # 成交量约束 run 级覆盖：占比须在 (0,1]
     if req.volume_limit_ratio is not None and not (0 < req.volume_limit_ratio <= 1):
         return f"volume_limit_ratio 须在 (0,1]，收到 {req.volume_limit_ratio}"
-    # 容量上限 run 级覆盖：必须 > 0
-    if req.equity_cap is not None and req.equity_cap <= 0:
-        return f"equity_cap 必须 > 0（None=不设上限/用组合默认），收到 {req.equity_cap}"
+    # 容量上限 run 级覆盖：必须 > 0，且量级不得小到单笔买不起 1 手（防呆）
+    if req.equity_cap is not None:
+        if req.equity_cap <= 0:
+            return f"equity_cap 必须 > 0（None=不设上限/用组合默认），收到 {req.equity_cap}"
+        if req.equity_cap < 10000:
+            return ("equity_cap 过小（%s 元 < 10,000 元）：单笔开仓买不起 1 手会导致全程空仓；"
+                    "请留空用组合默认或调高" % req.equity_cap)
+        if ps is not None and ps.initial_capital is not None:
+            floor = float(ps.initial_capital) * 0.01
+            if floor > 0 and req.equity_cap <= floor:
+                return ("equity_cap 过小（%s 元 ≤ 初始资金 × 1%% = %s 元）："
+                        "单笔 1%% 开仓买不起 1 手会导致全程空仓；"
+                        "请留空用组合默认或调高" % (req.equity_cap, floor))
     # 上限处理模式：None=跟随组合；显式值仅限 cap/distribute
     if req.equity_cap_mode not in (None, "cap", "distribute"):
         return (f"equity_cap_mode 仅支持 cap/distribute（None=跟随组合），"
@@ -743,7 +754,7 @@ def run_backtest(req: BacktestRequest, db: Session = Depends(get_db)):
     if ps is None:
         return err(404, "组合策略不存在")
 
-    err_msg = _validate_backtest_request(req)
+    err_msg = _validate_backtest_request(req, ps)
     if err_msg:
         return err(400, err_msg)
     if (req.capacity_model == "sqrt"

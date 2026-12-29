@@ -8806,6 +8806,11 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         # db.rollback()，若成交/快照/记录字段尚未提交会被一并回滚掉。
         rec.error_message = None
         # 告警：行情跳过 + 信号预检（公式报错/输出线缺失/区间零信号）：非致命，回测仍 completed
+        if not result.get("trades"):
+            warnings.append(
+                "本次回测 0 笔成交（全程空仓）：请检查容量上限 equity_cap、"
+                "单笔金额上限与初始资金是否过小（单笔目标不足 1 手会被拒单），"
+                "或股票池/信号在区间内无有效买入信号。")
         rec.warnings_json = (
             json.dumps(warnings, ensure_ascii=False) if warnings else None
         )
@@ -8894,6 +8899,7 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         payload = json.loads(rb_row.payload_json) if rb_row and rb_row.payload_json else None
         verdict = evaluate_oos_gate(
             (payload or {}).get("oos"), float(rec.oos_gate_min_ratio or 0.5),
+            zero_trades=not bool(result.get("trades")),
         )
         rec.gate_status = verdict["status"]
         rec.gate_reasons = (
@@ -9526,6 +9532,11 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
                         f"回测结束时仍有 {res['pending_order_count']} 笔信号未成交")
                 if _cap_warning:
                     _rec_warnings.append(_cap_warning)
+                if not res.get("trades"):
+                    _rec_warnings.append(
+                        "本次回测 0 笔成交（全程空仓）：请检查容量上限 equity_cap、"
+                        "单笔金额上限与初始资金是否过小（单笔目标不足 1 手会被拒单），"
+                        "或股票池/信号在区间内无有效买入信号。")
                 _missing = e.get("ca_missing") or []
                 if _missing:
                     _rec_warnings.append(

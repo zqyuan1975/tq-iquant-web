@@ -19,12 +19,17 @@ def _pct(v: float) -> str:
     return f"{v * 100:.1f}%"
 
 
-def evaluate_oos_gate(oos: Optional[dict], min_ratio: float = 0.5) -> dict:
+def evaluate_oos_gate(oos: Optional[dict], min_ratio: float = 0.5,
+                      zero_trades: bool = False) -> dict:
     """评估 IS/OOS 门槛。oos 为 None 或结构缺失时返回 status=None。
 
+    zero_trades=True（零成交/全程空仓）→ 直接 rejected，并给出与「样本内年化为负」
+    区分的明确原因，避免把参数误设导致的空仓误报成策略亏损。
     W5-O4b：样本内年化 ≤0 → 直接 rejected（样本内收益为负无采纳意义）；
     基准缺失 → status=None（未评估），不再静默跳过通过。
     """
+    if zero_trades:
+        return {"status": "rejected", "reasons": ["零成交/全程空仓，不采纳"]}
     if not oos:
         return {"status": None,
                 "reasons": ["样本外数据不足（回测需跨越至少 2 个日历年），未评估"]}

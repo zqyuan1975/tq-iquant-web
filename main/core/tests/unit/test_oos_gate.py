@@ -81,3 +81,16 @@ class TestEvaluateOosGate:
         assert evaluate_oos_gate(_oos(0.248, 0.08), 0.3)["status"] == "passed"
         # 80% 门槛：0.8×24.8%=19.84%，OOS 16.6% → 拒
         assert evaluate_oos_gate(_oos(0.248, 0.166), 0.8)["status"] == "rejected"
+
+    def test_zero_trades_distinguished_from_negative_cagr(self):
+        """零成交/空仓与「样本内年化为负」文案分开，且优先于 oos 缺失判定。"""
+        v = evaluate_oos_gate(None, 0.5, zero_trades=True)
+        assert v["status"] == "rejected"
+        assert v["reasons"] == ["零成交/全程空仓，不采纳"]
+        assert "样本内年化为负" not in v["reasons"][0]
+        # 即使 oos 完整且表面健康，零成交也应独立否决
+        v2 = evaluate_oos_gate(_oos(0.248, 0.166), 0.5, zero_trades=True)
+        assert v2["status"] == "rejected"
+        assert v2["reasons"] == ["零成交/全程空仓，不采纳"]
+        # 默认保持旧行为
+        assert evaluate_oos_gate(None, 0.5)["status"] is None
