@@ -332,8 +332,13 @@ async function loadRegistry() {
   try {
     registry.value = await getLiveEngineRegistry()
   } catch (e) {
-    registryError.value = '读取引擎注册表失败：'
-      + (e instanceof Error ? e.message : String(e))
+    const raw = e instanceof Error ? e.message : String(e)
+    // 后端重启/短暂不可达时 axios 只给 "Network Error"；清掉上一轮 pid，
+    // 避免旧进程号与红色报错同时显示让人误以为当前进程异常。
+    registry.value = null
+    registryError.value = raw === 'Network Error'
+      ? '读取引擎注册表失败：Network Error（后端可能正在重启或短暂不可达，下一轮自动重试；可点击「刷新」立即重读）'
+      : '读取引擎注册表失败：' + raw
   } finally {
     registryLoading.value = false
   }
@@ -534,6 +539,16 @@ onUnmounted(() => {
                    data-test="liquidate-mode-counter" />
             一键清仓（按柜台可卖量：跳过虚拟 T+1 / 在途门，不报废单）
           </label>
+          <div class="liquidate-mode-help" data-test="liquidate-mode-help">
+            <div class="liquidate-mode-current" data-test="liquidate-mode-current">
+              当前选择：{{ liquidateClearMode === 'counter_available'
+                ? '一键清仓（柜台可卖量口径）' : '按交易规则提交（紧急全平口径）' }}
+            </div>
+            <div><b>如何选：</b>常规风控紧急降险用默认「按交易规则提交」；通道异常、或需按柜台真实可卖量立刻降险时用「一键清仓」。</div>
+            <div><b>按交易规则提交：</b>走日常卖出完整闸门（虚拟 T+1 / 在途单 / 二次审批 / 幂等），当日买入会被平台拦下并计入「被拦」。</div>
+            <div><b>一键清仓：</b>按最近一次账户快照的柜台可卖量定量，跳过虚拟 T+1 / 在途 / 审批门，避免对当日买入或账本虚增持仓报出废单；可卖量 = 0 或无快照的票计入「跳过」。</div>
+            <div><b>共同边界：</b>均保留交易日历、非交易时段顺延次日 09:15、发桥与成交认领，逐票写审计；<b>不保证成交</b>，以柜台回报为准，提交后请核对「受理 / 被拦 / 顺延 / 跳过」清单。</div>
+          </div>
         </div>
         <div class="form-group">
           <label>确认口令</label>
@@ -666,4 +681,12 @@ onUnmounted(() => {
 .ts-link:hover { color: var(--link-hover); text-decoration: underline; }
 .gate-line { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; font-size: 12px; color: var(--ink-soft); }
 .gate-actions { display: flex; gap: 8px; margin-top: 8px; }
+.liquidate-mode-help {
+  margin-top: 8px; padding: 8px 10px; border-left: 2px solid var(--accent);
+  background: var(--bg-soft);
+  border-radius: 4px; display: grid; gap: 4px;
+  font-size: 12px; line-height: 1.6; color: var(--ink-soft);
+}
+.liquidate-mode-help b { color: var(--ink); }
+.liquidate-mode-current { color: var(--ink); font-weight: 600; }
 </style>

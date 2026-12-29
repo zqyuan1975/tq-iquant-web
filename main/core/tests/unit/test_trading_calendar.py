@@ -6,7 +6,7 @@
 - 桥离线/无数据时 fail-open：工作日默认交易日（绝不因日历过期误挡真实交易日），
   仅记录一次告警。资金安全靠 is_trading_allowed 的时段门 + 15:00 收盘守卫兜底。
 """
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import pytest
 
@@ -375,24 +375,34 @@ def test_builtin_half_day_table_covers_2026_2027_without_warning(caplog):
 # ---------------- 2027 年休市表 ----------------
 
 def test_builtin_2027_matches_official_schedule():
-    """2027 年内置休市表与国办发明电〔2026〕10号一致（工作日休市逐项抽查）。"""
+    """2027 年内置休市表与上交所上证函〔2026〕4229号全量一致（2026-12-23 发布）。"""
     closed = BUILTIN_CLOSURES[2027]
-    for d in (date(2027, 1, 1),                                   # 元旦
-              date(2027, 2, 5), date(2027, 2, 8), date(2027, 2, 12),  # 春节
-              date(2027, 4, 5),                                   # 清明
-              date(2027, 5, 3), date(2027, 5, 5),                 # 劳动节
-              date(2027, 6, 9),                                   # 端午
-              date(2027, 9, 15),                                  # 中秋
-              date(2027, 10, 1), date(2027, 10, 7)):              # 国庆
-        assert d in closed
+    expected = frozenset({
+        date(2027, 1, 1),                                         # 元旦
+        date(2027, 2, 5), date(2027, 2, 8), date(2027, 2, 9),
+        date(2027, 2, 10), date(2027, 2, 11), date(2027, 2, 12),   # 春节
+        date(2027, 4, 5),                                         # 清明
+        date(2027, 5, 3), date(2027, 5, 4), date(2027, 5, 5),     # 劳动节
+        date(2027, 6, 9),                                         # 端午
+        date(2027, 9, 15),                                        # 中秋
+        date(2027, 10, 1), date(2027, 10, 4), date(2027, 10, 5),
+        date(2027, 10, 6), date(2027, 10, 7),                     # 国庆
+    })
+    assert closed == expected
     # 复市日/节前最后一个交易日不是休市
     for d in (date(2027, 1, 4), date(2027, 2, 4), date(2027, 2, 15),
               date(2027, 4, 6), date(2027, 5, 6), date(2027, 6, 10),
               date(2027, 9, 16), date(2027, 10, 8)):
         assert d not in closed
-    # 周末不重复收录（由周末硬规则覆盖）
+    # 周末不重复收录（由周末硬规则覆盖）；2027 全年 243 个交易日
     for d in closed:
         assert d.weekday() < 5
+    cal = TradingCalendar(_provider([]))
+    d, trading = date(2027, 1, 1), 0
+    while d.year == 2027:
+        trading += int(cal.is_trading_day(d))
+        d += timedelta(days=1)
+    assert trading == 243
 
 
 def test_2027_holiday_closed_and_normal_workday_open():

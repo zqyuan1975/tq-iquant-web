@@ -4,13 +4,14 @@ import Troubleshooting from '../views/Troubleshooting.vue'
 
 const {
   mockGetHealthOverview, mockGetTdxGateStatus, mockSetTdxGateOverride,
-  mockClearTdxGateOverride, mockLiquidateAllSessions,
+  mockClearTdxGateOverride, mockLiquidateAllSessions, mockGetLiveEngineRegistry,
 } = vi.hoisted(() => ({
   mockGetHealthOverview: vi.fn(),
   mockGetTdxGateStatus: vi.fn(),
   mockSetTdxGateOverride: vi.fn(),
   mockClearTdxGateOverride: vi.fn(),
   mockLiquidateAllSessions: vi.fn(),
+  mockGetLiveEngineRegistry: vi.fn(),
 }))
 vi.mock('../api', () => ({
   getHealthOverview: mockGetHealthOverview,
@@ -18,6 +19,7 @@ vi.mock('../api', () => ({
   setTdxGateOverride: mockSetTdxGateOverride,
   clearTdxGateOverride: mockClearTdxGateOverride,
   liquidateAllSessions: mockLiquidateAllSessions,
+  getLiveEngineRegistry: mockGetLiveEngineRegistry,
 }))
 
 function _gate(override: any = null) {
@@ -53,6 +55,9 @@ describe('故障向导：可修复与观察项分开', () => {
   beforeEach(() => {
     vi.clearAllMocks()
     mockGetTdxGateStatus.mockResolvedValue(_gate())
+    mockGetLiveEngineRegistry.mockResolvedValue({
+      pid: 23680, port: 8001, engines: [], db_active_without_engine: [],
+    })
   })
 
   it('只有带 fix 的进故障列表且动作可点击；外部处理项归观察', async () => {
@@ -185,6 +190,43 @@ describe('故障向导：高危运维入口（二次确认 + 结果反馈）', (
     expect(fb).toContain('受理 5 笔')
     expect(fb).toContain('跳过 4 笔')
     expect(fb).toContain('柜台可卖量=0')
+    w.unmount()
+  })
+
+  it('清仓口径两选项带可见说明并随选择切换当前口径', async () => {
+    const w = mount(Troubleshooting, {
+      global: { stubs: { RouterLink: RouterLinkStub } },
+    })
+    await flushPromises()
+    await w.find('[data-test="liquidate-open"]').trigger('click')
+    const help = w.find('[data-test="liquidate-mode-help"]').text()
+    expect(help).toContain('如何选')
+    expect(help).toContain('按交易规则提交')
+    expect(help).toContain('一键清仓')
+    expect(help).toContain('柜台可卖量')
+    expect(help).toContain('虚拟 T+1')
+    expect(help).toContain('不保证成交')
+    expect(w.find('[data-test="liquidate-mode-current"]').text()).toContain('按交易规则提交')
+    await w.find('[data-test="liquidate-mode-counter"]').setValue()
+    expect(w.find('[data-test="liquidate-mode-current"]').text()).toContain('一键清仓')
+    w.unmount()
+  })
+
+  it('引擎注册表 Network Error：清掉旧 pid 并提示重启可重试', async () => {
+    mockGetLiveEngineRegistry.mockResolvedValueOnce({
+      pid: 45732, port: 8001, engines: [], db_active_without_engine: [],
+    }).mockRejectedValueOnce(new Error('Network Error'))
+    const w = mount(Troubleshooting, {
+      global: { stubs: { RouterLink: RouterLinkStub } },
+    })
+    await flushPromises()
+    expect(w.find('[data-test="engine-registry"]').text()).toContain('pid 45732')
+    await w.find('[data-test="engine-registry"] button').trigger('click')
+    await flushPromises()
+    const text = w.find('[data-test="engine-registry"]').text()
+    expect(text).toContain('Network Error')
+    expect(text).toContain('后端可能正在重启')
+    expect(text).not.toContain('pid 45732')
     w.unmount()
   })
 
