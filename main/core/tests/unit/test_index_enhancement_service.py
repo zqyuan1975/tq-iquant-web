@@ -461,3 +461,263 @@ def test_satellite_record_reused_across_four_tiers(monkeypatch):
     # 旧实现在每次调仓日注入伪跳变，才呈现相反方向。
     assert (results[0]["metrics"]["te_annual"] > results[-1]["metrics"]["te_annual"])
 
+
+def test_satellite_reuse_rejects_strategy_param_change(monkeypatch):
+    """策略/公式参数在上次卫星回测后改动，不得复用旧 BacktestRecord。"""
+    from core.models import Formula, Strategy, IndexEnhancementConfig
+    from core.services.backtest_service import _strategy_snapshot_rows
+
+    db, ps = _db()
+    ds = _dates(6)
+    formula = Formula(name="创懿动量模型", content="A:", engine="tq")
+    db.add(formula)
+    db.commit()
+    db.refresh(formula)
+    st = Strategy(portfolio_id=ps.id, name="卫星策略", formula_id=formula.id,
+                  period="1d", role="independent", max_positions=50)
+    db.add(st)
+    db.commit()
+    db.refresh(st)
+
+    old_snap = _strategy_snapshot_rows([st])
+    # 旧回测时的策略最大持仓 = 30，随后被改成 50
+    old_snap[0]["max_positions"] = 30
+    rec = BacktestRecord(
+        portfolio_strategy_id=ps.id, name="旧参数卫星",
+        start_date=ds[0], end_date=ds[-1], status="completed",
+        params_snapshot=json.dumps({
+            "exit_mode": "hybrid", "time_stop_bars": 20,
+            "dividend_mode": "exact", "initial_capital": 10_000_000,
+            "pool_timeline": {"enabled": True},
+            "strategies": old_snap,
+        }),
+    )
+    db.add(rec)
+    db.commit()
+    db.refresh(rec)
+    cfg = IndexEnhancementConfig(
+        name="指增", portfolio_strategy_id=ps.id, core_weight=0.8,
+        rebalance_mode="daily", satellite_exit_mode="hybrid",
+        satellite_time_stop_bars=20,
+    )
+    db.add(cfg)
+    db.commit()
+    db.refresh(cfg)
+
+    calls = {"run": 0}
+
+    def fake_run(db_arg, ps_arg, req):
+        calls["run"] += 1
+        return {"record_id": rec.id}
+
+    def fake_detail(db_arg, record_id):
+        return {
+            "record": {"warnings": []},
+            "snapshots": [{"snap_date": d.isoformat(), "total_value": 2_000_000.0}
+                          for d in ds],
+            "trades": [],
+        }
+
+    def fake_fetch(codes, start, end):
+        opens = {c: {d: 10.0 for d in ds} for c in codes}
+        closes = {c: {d: 10.0 for d in ds} for c in codes}
+        closes["000905.SH"] = {d: 1000.0 + i for i, d in enumerate(ds)}
+        closes["H00905.CSI"] = {d: 1000.0 + i for i, d in enumerate(ds)}
+        return opens, closes
+
+    monkeypatch.setattr(svc, "run_backtest", fake_run)
+    monkeypatch.setattr(svc, "get_record_detail", fake_detail)
+    monkeypatch.setattr(svc, "_fetch_market", fake_fetch)
+    res = svc.run_index_enhancement(db, cfg.id, ds[0], ds[-1])
+    assert res["status"] == "completed"
+    assert calls["run"] == 1
+    assert res["metrics"]["satellite_reused"] is False
+
+
+def test_satellite_reuse_rejects_formula_update(monkeypatch):
+    """公式内容在卫星回测后被修改，不得复用旧记录。"""
+    from core.models import Formula, Strategy, IndexEnhancementConfig
+    from core.services.backtest_service import _strategy_snapshot_rows
+
+    db, ps = _db()
+    ds = _dates(6)
+    formula = Formula(name="创懿动量模型", content="OLD:", engine="tq")
+    db.add(formula)
+    db.commit()
+    db.refresh(formula)
+    st = Strategy(portfolio_id=ps.id, name="卫星策略", formula_id=formula.id,
+                  period="1d", role="independent")
+    db.add(st)
+    db.commit()
+    db.refresh(st)
+    snap = _strategy_snapshot_rows([st])
+    rec = BacktestRecord(
+        portfolio_strategy_id=ps.id, name="旧公式卫星",
+        start_date=ds[0], end_date=ds[-1], status="completed",
+        params_snapshot=json.dumps({
+            "exit_mode": "hybrid", "time_stop_bars": 20,
+            "dividend_mode": "exact", "initial_capital": 10_000_000,
+            "pool_timeline": {"enabled": True}, "strategies": snap,
+        }),
+    )
+    db.add(rec)
+    db.commit()
+    db.refresh(rec)
+    formula.content = "NEW:"
+    db.commit()
+    cfg = IndexEnhancementConfig(
+        name="指增", portfolio_strategy_id=ps.id, core_weight=0.8,
+        rebalance_mode="daily", satellite_exit_mode="hybrid",
+        satellite_time_stop_bars=20,
+    )
+    db.add(cfg)
+    db.commit()
+    db.refresh(cfg)
+
+    calls = {"run": 0}
+
+    def fake_run(db_arg, ps_arg, req):
+        calls["run"] += 1
+        return {"record_id": rec.id}
+
+    def fake_detail(db_arg, record_id):
+        return {
+            "record": {"warnings": []},
+            "snapshots": [{"snap_date": d.isoformat(), "total_value": 2_000_000.0}
+                          for d in ds],
+            "trades": [],
+        }
+
+    def fake_fetch(codes, start, end):
+        opens = {c: {d: 10.0 for d in ds} for c in codes}
+        closes = {c: {d: 10.0 for d in ds} for c in codes}
+        closes["000905.SH"] = {d: 1000.0 + i for i, d in enumerate(ds)}
+        closes["H00905.CSI"] = {d: 1000.0 + i for i, d in enumerate(ds)}
+        return opens, closes
+
+    monkeypatch.setattr(svc, "run_backtest", fake_run)
+    monkeypatch.setattr(svc, "get_record_detail", fake_detail)
+    monkeypatch.setattr(svc, "_fetch_market", fake_fetch)
+    res = svc.run_index_enhancement(db, cfg.id, ds[0], ds[-1])
+    assert res["status"] == "completed"
+    assert calls["run"] == 1
+    assert res["metrics"]["satellite_reused"] is False
+
+
+
+def test_satellite_params_wired_frozen_and_guard_default(monkeypatch):
+    """自定义卫星参数透传 run_backtest、冻结在配置快照并显式告警；默认配置零覆盖。"""
+    db, ps = _db()
+    ds = _dates(6)
+    overrides = {
+        "fee_reserve_enabled": True,
+        "capacity_model": "sqrt",
+        "capacity_impact_k": 0.1,
+        "limit_fill_enabled": True,
+        "oos_gate_min_ratio": 0.3,
+    }
+    cfg, err = svc.create_config(db, {
+        "name": "指增自定义卫星", "portfolio_strategy_id": ps.id,
+        "satellite_params": overrides,
+    })
+    assert err is None and cfg["satellite_params"] == overrides
+    captured = {}
+
+    def fake_run(db_arg, ps_arg, req):
+        captured["req"] = req
+        return {"record_id": 1}
+
+    def fake_detail(db_arg, record_id):
+        return {
+            "record": {"warnings": []},
+            "snapshots": [{"snap_date": d.isoformat(), "total_value": 2_000_000.0}
+                          for d in ds],
+            "trades": [],
+        }
+
+    def fake_fetch(codes, start, end):
+        opens = {c: {d: 10.0 for d in ds} for c in codes}
+        closes = {c: {d: 10.0 + 0.01 * i for i, d in enumerate(ds)} for c in codes}
+        closes["000905.SH"] = {d: 1000.0 + i for i, d in enumerate(ds)}
+        closes["H00905.CSI"] = {d: 1000.0 + i for i, d in enumerate(ds)}
+        return opens, closes
+
+    monkeypatch.setattr(svc, "run_backtest", fake_run)
+    monkeypatch.setattr(svc, "get_record_detail", fake_detail)
+    monkeypatch.setattr(svc, "_fetch_market", fake_fetch)
+    res = svc.run_index_enhancement(db, cfg["id"], ds[0], ds[-1])
+    assert res["status"] == "completed"
+    req = captured["req"]
+    assert req.fee_reserve_enabled is True
+    assert req.capacity_model == "sqrt"
+    assert req.capacity_impact_k == pytest.approx(0.1)
+    assert req.limit_fill_enabled is True
+    assert req.oos_gate_min_ratio == pytest.approx(0.3)
+    # 指增专属口径不被卫星覆盖篡改（防漂移）
+    assert req.dividend_mode == "exact"
+    assert req.pool_pit_enabled is True
+    assert req.exit_mode == "hybrid"
+    assert req.time_stop_bars == 20
+    m = res["metrics"]
+    assert m["satellite_params_customized"] is True
+    assert m["satellite_params"] == overrides
+    assert res["config_snapshot"]["satellite_params"] == overrides
+    assert any("自定义回测参数" in str(w) for w in m["warnings"])
+    # 默认配置：零覆盖、无告警
+    cfg2, _ = svc.create_config(db, {"name": "默认", "portfolio_strategy_id": ps.id})
+    res2 = svc.run_index_enhancement(db, cfg2["id"], ds[0], ds[-1])
+    req2 = captured["req"]
+    assert req2.capacity_model is None and req2.fee_reserve_enabled is False
+    assert req2.limit_fill_enabled is False
+    assert res2["metrics"]["satellite_params_customized"] is False
+    assert not any("自定义回测参数" in str(w) for w in res2["metrics"]["warnings"])
+
+
+def test_satellite_reuse_rejects_override_mismatch(monkeypatch):
+    """卫星覆盖参数与旧记录快照不一致时，不得复用旧 BacktestRecord。"""
+    db, ps = _db()
+    ds = _dates(6)
+    rec = BacktestRecord(
+        portfolio_strategy_id=ps.id, name="旧默认卫星",
+        start_date=ds[0], end_date=ds[-1], status="completed",
+        params_snapshot=json.dumps({
+            "exit_mode": "hybrid", "time_stop_bars": 20,
+            "dividend_mode": "exact", "initial_capital": 10_000_000,
+            "pool_timeline": {"enabled": True},
+        }),
+    )
+    db.add(rec)
+    db.commit()
+    db.refresh(rec)
+    cfg, _ = svc.create_config(db, {
+        "name": "指增", "portfolio_strategy_id": ps.id,
+        "satellite_params": {"capacity_model": "sqrt"},
+    })
+    calls = {"run": 0}
+
+    def fake_run(db_arg, ps_arg, req):
+        calls["run"] += 1
+        return {"record_id": rec.id}
+
+    def fake_detail(db_arg, record_id):
+        return {
+            "record": {"warnings": []},
+            "snapshots": [{"snap_date": d.isoformat(), "total_value": 2_000_000.0}
+                          for d in ds],
+            "trades": [],
+        }
+
+    def fake_fetch(codes, start, end):
+        opens = {c: {d: 10.0 for d in ds} for c in codes}
+        closes = {c: {d: 10.0 + 0.01 * i for i, d in enumerate(ds)} for c in codes}
+        closes["000905.SH"] = {d: 1000.0 + i for i, d in enumerate(ds)}
+        closes["H00905.CSI"] = {d: 1000.0 + i for i, d in enumerate(ds)}
+        return opens, closes
+
+    monkeypatch.setattr(svc, "run_backtest", fake_run)
+    monkeypatch.setattr(svc, "get_record_detail", fake_detail)
+    monkeypatch.setattr(svc, "_fetch_market", fake_fetch)
+    res = svc.run_index_enhancement(db, cfg["id"], ds[0], ds[-1])
+    assert res["status"] == "completed"
+    assert calls["run"] == 1
+    assert res["metrics"]["satellite_reused"] is False

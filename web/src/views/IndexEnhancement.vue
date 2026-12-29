@@ -32,6 +32,11 @@
               </option>
             </select>
           </label>
+          <label class="ie-inline-label">卫星组合
+            <select v-model.number="deployPortfolioId" data-test="ie-deploy-ps">
+              <option v-for="p in portfolios" :key="p.id" :value="p.id">{{ p.name }}</option>
+            </select>
+          </label>
           <button class="btn btn-primary" data-test="ie-deploy-presets" :disabled="deploying" @click="deployPresets">
             {{ deploying ? '部署中…' : '一键部署四档' }}
           </button>
@@ -62,12 +67,27 @@
             <span class="ie-tag ie-tier">{{ tierOf(c.core_weight) }}</span>
             <span class="ie-tag">{{ c.etf_code }} · 核心 {{ (c.core_weight * 100).toFixed(0) }}%</span>
             <span class="ie-tag">{{ c.rebalance_mode }} · 卫星 {{ c.satellite_exit_mode }}/{{ c.satellite_time_stop_bars ?? '—' }}日</span>
+            <span v-if="c.satellite_params && Object.keys(c.satellite_params).length" class="ie-tag ie-custom" :title="JSON.stringify(c.satellite_params)">卫星参数已覆盖</span>
+            <span v-if="c.enabled === false" class="ie-tag ie-off">已停用</span>
           </div>
           <div class="ie-row-actions" @click.stop>
             <button class="btn btn-sm" @click="openConfig(c)">编辑</button>
+            <button class="btn btn-sm" data-test="ie-toggle-enabled" @click="toggleEnabled(c)">{{ c.enabled === false ? '启用' : '停用' }}</button>
             <button class="btn btn-sm ie-danger" @click="removeConfig(c)">删除</button>
           </div>
         </div>
+        <details v-if="disabledConfigs.length" class="ie-disabled" data-test="ie-disabled-configs">
+          <summary>已停用配置（{{ disabledConfigs.length }}）</summary>
+          <div v-for="c in disabledConfigs" :key="c.id" class="ie-config-row">
+            <div class="ie-row-main">
+              <strong>{{ c.name }}</strong>
+              <span class="ie-tag ie-off">已停用</span>
+            </div>
+            <div class="ie-row-actions" @click.stop>
+              <button class="btn btn-sm" data-test="ie-enable-config" @click="toggleEnabled(c)">启用</button>
+            </div>
+          </div>
+        </details>
       </section>
 
       <!-- 运行编排 -->
@@ -266,10 +286,16 @@
           <p v-if="benchmarkTruncated" class="ie-hint">
             主口径基准（全收益）仅有效至 {{ m.benchmark_valid_until }}，本次区间在该日截断；价格指数对照见上。
           </p>
+          <p v-if="m.satellite_params_customized" class="ie-warn" data-test="ie-sat-customized">
+            卫星腿自定义回测参数：{{ Object.entries(m.satellite_params || {}).map(([k, v]) => `${k}=${v}`).join(' · ') }}。与默认四档口径不完全可比，跨档对照请先统一卫星参数。
+          </p>
           <p v-if="m.warnings?.length" class="ie-warn" data-test="ie-metrics-warnings">
             {{ m.warnings.join('；') }}
           </p>
-          <p class="ie-hint">口径：{{ m.caliber }}。累计超额 = 组合累计收益 − 基准累计收益；超额净值 = 归一组合净值 ÷ 归一基准净值。卫星回测记录 #{{ detail.satellite_record_id }} 可在「回测管理」中查看成交与退出原因统计。</p>
+          <p class="ie-hint">口径：{{ m.caliber }}。累计超额 = 组合累计收益 − 基准累计收益；超额净值 = 归一组合净值 ÷ 归一基准净值。</p>
+          <button v-if="detail.satellite_record_id" class="btn btn-sm" data-test="ie-open-satellite" @click="openSatelliteRecord">
+            查看卫星回测 #{{ detail.satellite_record_id }}（成交与退出原因统计）
+          </button>
         </div>
 
         <details>
@@ -367,6 +393,127 @@
             <label>ETF 佣金率<input v-model.number="configForm.etf_commission_rate" type="number" step="0.00005" /></label>
             <label>ETF 滑点<input v-model.number="configForm.etf_slippage" type="number" step="0.0001" /></label>
           </div>
+          <label class="ie-check-row"><input v-model="configForm.enabled" type="checkbox" data-test="ie-cfg-enabled" /> 启用该配置（停用后不占预设与批量运行，历史运行记录保留）</label>
+          <details class="ie-sat-params" data-test="ie-sat-params">
+            <summary>卫星腿回测参数（高级，可选覆盖；留空＝默认口径不漂移）</summary>
+            <p class="ie-hint">卫星腿复用真实 run_backtest 主链路（PIT + 创懿动量模型 + 真实撮合）。仅 run 级白名单参数可覆盖；退出模式、最长持有天数、PIT 与基准口径由指增配置唯一控制，防口径漂移。</p>
+            <div class="ie-sat-group">
+              <div class="ie-sat-title">口径与采纳门槛</div>
+              <div class="ie-inline">
+                <label>卫星复权口径
+                  <select v-model="satForm.dividend_mode" data-test="ie-sat-dividend">
+                    <option value="">默认 exact（不复权真实价+公司行为入账）</option>
+                    <option value="exact">exact</option><option value="front">front</option>
+                    <option value="back">back</option><option value="dual">dual</option>
+                  </select>
+                </label>
+                <label>评估口径
+                  <select v-model="satForm.evaluation_profile">
+                    <option value="">跟随默认 absolute</option>
+                    <option value="absolute">absolute</option><option value="relative">relative</option>
+                  </select>
+                </label>
+                <label>OOS 门槛比例<input v-model="satForm.oos_gate_min_ratio" type="number" step="0.05" min="0.1" max="2" data-test="ie-sat-oos-ratio" placeholder="不启用" /></label>
+                <label class="ie-check-row"><input v-model="satForm.is_oos_gate_enabled" type="checkbox" /> 启用 IS/OOS 采纳门槛</label>
+              </div>
+            </div>
+            <div class="ie-sat-group">
+              <div class="ie-sat-title">费用、风控与门控</div>
+              <div class="ie-inline">
+                <label class="ie-check-row"><input v-model="satForm.fee_reserve_enabled" type="checkbox" data-test="ie-sat-fee-reserve" /> 费用预留</label>
+                <label class="ie-check-row"><input v-model="satForm.daily_close_peak_enabled" type="checkbox" /> 日末 peak 保护</label>
+                <label class="ie-check-row"><input v-model="satForm.limit_fill_enabled" type="checkbox" /> 限价穿越撮合</label>
+                <label>日内亏损分母
+                  <select v-model="satForm.daily_loss_basis">
+                    <option value="">跟随组合</option><option value="equity">equity</option><option value="initial">initial</option>
+                  </select>
+                </label>
+                <label>市场多空门控
+                  <select v-model="satForm.market_gate_enabled">
+                    <option value="">跟随组合</option><option value="true">强制开启</option><option value="false">强制关闭</option>
+                  </select>
+                </label>
+                <label>单笔上限（元，0=不限）<input v-model="satForm.max_order_amount" type="number" min="0" placeholder="跟随策略" /></label>
+              </div>
+            </div>
+            <div class="ie-sat-group">
+              <div class="ie-sat-title">滑点、成交量与执行档位</div>
+              <div class="ie-inline">
+                <label>自适应滑点
+                  <select v-model="satForm.adaptive_slippage_enabled">
+                    <option value="">跟随组合</option><option value="true">开启</option><option value="false">关闭</option>
+                  </select>
+                </label>
+                <label>冲击系数<input v-model="satForm.slippage_impact_coef" type="number" step="0.01" placeholder="跟随" /></label>
+                <label>成交量约束
+                  <select v-model="satForm.volume_limit_enabled">
+                    <option value="">跟随组合</option><option value="true">开启</option><option value="false">关闭</option>
+                  </select>
+                </label>
+                <label>成交量比例<input v-model="satForm.volume_limit_ratio" type="number" step="0.01" placeholder="跟随" /></label>
+                <label>流动性口径
+                  <select v-model="satForm.liquidity_caliber">
+                    <option value="">跟随组合</option><option value="same_day_bar">same_day_bar</option><option value="prev5d_avg">prev5d_avg</option>
+                  </select>
+                </label>
+                <label>滑点分母口径
+                  <select v-model="satForm.slippage_caliber">
+                    <option value="">跟随组合</option><option value="same_day_bar">same_day_bar</option><option value="prev5d_avg">prev5d_avg</option>
+                  </select>
+                </label>
+                <label>执行档位
+                  <select v-model="satForm.execution_profile">
+                    <option value="">跟随组合</option><option value="legacy">legacy</option><option value="realistic">realistic</option>
+                  </select>
+                </label>
+                <label class="ie-check-row"><input v-model="satForm.partial_fill_enabled" type="checkbox" /> 部分成交顺延</label>
+                <label class="ie-check-row"><input v-model="satForm.first_bar_no_fill" type="checkbox" /> 首根 bar 不成交</label>
+              </div>
+            </div>
+            <div class="ie-sat-group">
+              <div class="ie-sat-title">容量模型（v1 linear / v3 sqrt 因果口径）与日级参与率</div>
+              <div class="ie-inline">
+                <label>容量模型
+                  <select v-model="satForm.capacity_model" data-test="ie-sat-capacity-model">
+                    <option value="">默认 linear</option><option value="linear">linear（v1）</option><option value="sqrt">sqrt（v3 因果压测档）</option>
+                  </select>
+                </label>
+                <label>冲击系数 k<input v-model="satForm.capacity_impact_k" type="number" step="0.01" placeholder="0.10" /></label>
+                <label>单日参与率 中小盘<input v-model="satForm.capacity_daily_ratio_small" type="number" step="0.001" placeholder="0.005" /></label>
+                <label>单日参与率 大盘<input v-model="satForm.capacity_daily_ratio_large" type="number" step="0.001" placeholder="0.01" /></label>
+                <label>5日参与率 中小盘<input v-model="satForm.capacity_5d_ratio_small" type="number" step="0.001" placeholder="0.015" /></label>
+                <label>5日参与率 大盘<input v-model="satForm.capacity_5d_ratio_large" type="number" step="0.001" placeholder="0.02" /></label>
+                <label>大盘成交额阈值（元）<input v-model="satForm.capacity_large_turnover" type="number" step="100000000" placeholder="50亿" /></label>
+                <label>冲击 base<input v-model="satForm.capacity_impact_base" type="number" step="0.0001" placeholder="0" /></label>
+                <label>冲击上限 cap<input v-model="satForm.capacity_impact_cap" type="number" step="0.01" placeholder="0.05" /></label>
+                <label>残量顺延交易日<input v-model="satForm.capacity_slice_ttl_bars" type="number" min="0" placeholder="3" /></label>
+                <label>冲击分母口径
+                  <select v-model="satForm.capacity_volume_caliber">
+                    <option value="">跟随默认 prev5d_avg</option><option value="prev5d_avg">prev5d_avg</option><option value="same_day_bar">same_day_bar</option>
+                  </select>
+                </label>
+                <label>资金封顶（元）<input v-model="satForm.equity_cap" type="number" min="0" placeholder="跟随" /></label>
+                <label>封顶处理
+                  <select v-model="satForm.equity_cap_mode">
+                    <option value="">跟随组合</option><option value="cap">cap</option><option value="distribute">distribute</option>
+                  </select>
+                </label>
+                <label>日级参与率
+                  <select v-model="satForm.daily_participation_enabled">
+                    <option value="">跟随组合</option><option value="true">开启</option><option value="false">关闭</option>
+                  </select>
+                </label>
+                <label>日级参与率比例<input v-model="satForm.daily_participation_ratio" type="number" step="0.01" placeholder="跟随" /></label>
+                <label>分钟粒度
+                  <select v-model="satForm.intraday_granularity">
+                    <option value="">跟随组合</option><option value="5m">5m</option><option value="1m">1m</option>
+                  </select>
+                </label>
+                <label class="ie-check-row"><input v-model="satForm.bond_t0_enabled" type="checkbox" /> 可转债 T+0</label>
+                <label class="ie-check-row"><input v-model="satForm.bond_lot_enabled" type="checkbox" /> 可转债 10 张最小单位</label>
+              </div>
+            </div>
+          </details>
           <div class="ie-modal-actions">
             <button class="btn" @click="configModal = false">取消</button>
             <button class="btn btn-primary" data-test="ie-cfg-save" @click="saveConfig">保存</button>
@@ -379,7 +526,7 @@
 
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { useRoute } from 'vue-router'
+import { useRoute, useRouter } from 'vue-router'
 import {
   createIndexEnhanceConfig, deleteIndexEnhanceConfig, ensureIndexEnhancePresets,
   getIndexEnhanceCatalog, getIndexEnhanceConfigs, getIndexEnhancePresets, getIndexEnhanceRun,
@@ -410,12 +557,14 @@ function tierOf(w?: number | null): string {
 // ?run=<id> 深链：必须在 setup 顶层取 route（在 loadAll 等异步回调里调用
 // useRoute() 拿不到当前组件实例的注入上下文，深链会静默失效）。
 const route = useRoute()
+const router = useRouter()
 
 const configs = ref<IndexEnhanceConfig[]>([])
 const presets = ref<IndexEnhancePreset[]>([])
 const catalog = ref<IndexEnhanceCatalog | null>(null)
 const categories = computed<IndexEnhanceCategory[]>(() => catalog.value?.categories || [])
 const presetIndexCode = ref('000905')
+const deployPortfolioId = ref(0)
 const presetCategory = computed(() => categories.value.find(
   (c) => c.index_code === presetIndexCode.value) || null)
 const configCategory = computed(() => categories.value.find(
@@ -426,9 +575,10 @@ const poolMismatchWarning = computed(() => {
   const psId = configForm.portfolio_strategy_id
   if (!cat || !psId) return ''
   const p = portfolios.value.find((x) => Number(x.id) === Number(psId)) as any
-  const poolCode = String(p?.stock_pool_code || p?.pool_code || p?.index_code || '').toUpperCase()
+  const poolCode = String(p?.stock_pool_code || p?.pool_code || p?.index_code ||
+    p?.benchmark_index || '').toUpperCase()
   if (!poolCode || poolCode.slice(0, 6) === cat.index_code) return ''
-  return `卫星组合「${p?.name || psId}」的股票池（${poolCode}）与所选指数 ${cat.name}（${cat.index_code}）不一致，合成结果含风格/成分偏离。`
+  return `卫星组合「${p?.name || psId}」的股票池/基准（${poolCode}）与所选指数 ${cat.name}（${cat.index_code}）不一致，合成结果含风格/成分偏离。`
 })
 const portfolios = ref<PortfolioItem[]>([])
 const runs = ref<IndexEnhanceRun[]>([])
@@ -452,10 +602,63 @@ const emptyConfig = (): IndexEnhanceConfigInput => ({
   etf_code: '512500.SH',
   benchmark_index: '000905.SH', total_return_index: 'H00905.CSI',
   core_weight: 0.8, rebalance_mode: 'daily', rebalance_threshold: 0.02,
-  satellite_exit_mode: 'hybrid', satellite_time_stop_bars: 20,
+  satellite_exit_mode: 'hybrid', satellite_time_stop_bars: 20, satellite_params: {},
   etf_commission_rate: 0.00025, etf_slippage: 0.0002, enabled: true,
 })
 const configForm = reactive<IndexEnhanceConfigInput>(emptyConfig())
+
+// 卫星腿回测参数覆盖（默认全部空 = 不覆盖，口径零漂移）
+const SAT_BOOL_FIELDS = [
+  'is_oos_gate_enabled', 'fee_reserve_enabled', 'daily_close_peak_enabled',
+  'limit_fill_enabled', 'partial_fill_enabled', 'first_bar_no_fill',
+  'bond_t0_enabled', 'bond_lot_enabled',
+] as const
+const SAT_TRISTATE_FIELDS = [
+  'market_gate_enabled', 'adaptive_slippage_enabled',
+  'volume_limit_enabled', 'daily_participation_enabled',
+] as const
+const SAT_NUM_FIELDS = [
+  'oos_gate_min_ratio', 'max_order_amount', 'slippage_impact_coef', 'volume_limit_ratio',
+  'capacity_impact_k', 'capacity_daily_ratio_small', 'capacity_daily_ratio_large',
+  'capacity_5d_ratio_small', 'capacity_5d_ratio_large', 'capacity_large_turnover',
+  'capacity_impact_base', 'capacity_impact_cap', 'capacity_slice_ttl_bars',
+  'equity_cap', 'daily_participation_ratio',
+] as const
+const SAT_STR_FIELDS = [
+  'dividend_mode', 'evaluation_profile', 'daily_loss_basis', 'liquidity_caliber',
+  'slippage_caliber', 'execution_profile', 'capacity_model', 'capacity_volume_caliber',
+  'equity_cap_mode', 'intraday_granularity',
+] as const
+const satForm = reactive<Record<string, any>>(
+  [...SAT_BOOL_FIELDS, ...SAT_TRISTATE_FIELDS, ...SAT_NUM_FIELDS, ...SAT_STR_FIELDS]
+    .reduce((acc, k) => { acc[k] = ''; return acc }, {} as Record<string, any>))
+
+function resetSatForm(params?: Record<string, unknown> | null) {
+  for (const k of Object.keys(satForm)) satForm[k] = ''
+  const p = params || {}
+  for (const k of SAT_BOOL_FIELDS) satForm[k] = p[k] === true
+  for (const k of SAT_TRISTATE_FIELDS) {
+    satForm[k] = p[k] === undefined || p[k] === null ? '' : String(Boolean(p[k]))
+  }
+  for (const k of [...SAT_NUM_FIELDS, ...SAT_STR_FIELDS]) {
+    if (p[k] !== undefined && p[k] !== null) satForm[k] = String(p[k])
+  }
+}
+function collectSatParams(): Record<string, unknown> {
+  const out: Record<string, unknown> = {}
+  for (const k of SAT_BOOL_FIELDS) if (satForm[k] === true) out[k] = true
+  for (const k of SAT_TRISTATE_FIELDS) {
+    if (satForm[k] === 'true') out[k] = true
+    else if (satForm[k] === 'false') out[k] = false
+  }
+  for (const k of SAT_NUM_FIELDS) {
+    if (satForm[k] !== '' && satForm[k] !== null && Number.isFinite(Number(satForm[k]))) {
+      out[k] = Number(satForm[k])
+    }
+  }
+  for (const k of SAT_STR_FIELDS) if (satForm[k] !== '' && satForm[k] != null) out[k] = satForm[k]
+  return out
+}
 
 function onCategoryChange() {
   const cat = configCategory.value
@@ -473,18 +676,46 @@ function onEtfChange() {
   // 用户手选 ETF 后不清空指数类别；仅在 ETF 不属于当前类别时提示
 }
 async function reloadPresets(code?: string) {
+  const target = code || presetIndexCode.value
+  autoPickDeployPortfolio(target)
   try {
-    presets.value = await getIndexEnhancePresets(code || presetIndexCode.value) || []
+    presets.value = await getIndexEnhancePresets(target) || []
   } catch { /* 下拉切换失败不阻断页面 */ }
 }
 // 停用的历史口径配置不占栏目（其运行记录仍保留在下方历史列表中）
 const sortedConfigs = computed(() => configs.value
   .filter((c) => c.enabled !== false)
   .sort((a, b) => b.core_weight - a.core_weight))
-const deployedTiers = computed(() => new Set(sortedConfigs.value.map((c) => c.tier || tierOf(c.core_weight))))
+const disabledConfigs = computed(() => configs.value
+  .filter((c) => c.enabled === false)
+  .sort((a, b) => a.id - b.id))
+// 按「预设名称 → ETF+基准+权重 → 类别基准+权重」精确匹配，避免切换指数类别后
+// 批量运行串到旧指数类别的同权重配置上。
+function matchPresetConfig(p: IndexEnhancePreset): IndexEnhanceConfig | undefined {
+  const byName = sortedConfigs.value.find((c) => c.name === p.name)
+  if (byName) return byName
+  const byEtf = sortedConfigs.value.find((c) => c.core_weight === p.core_weight
+    && (!p.etf_code || c.etf_code === p.etf_code)
+    && (!p.benchmark_index || c.benchmark_index === p.benchmark_index))
+  if (byEtf) return byEtf
+  const cat = presetCategory.value
+  return cat ? sortedConfigs.value.find((c) => c.core_weight === p.core_weight
+    && c.benchmark_index === cat.benchmark_index) : undefined
+}
+const deployedTiers = computed(() => new Set(presets.value
+  .map((p) => matchPresetConfig(p))
+  .filter((c): c is IndexEnhanceConfig => !!c)
+  .map((c) => c.tier || tierOf(c.core_weight))))
 const presetConfigIds = computed(() => presets.value
-  .map((p) => sortedConfigs.value.find((c) => c.core_weight === p.core_weight)?.id)
+  .map((p) => matchPresetConfig(p)?.id)
   .filter((id): id is number => id !== undefined))
+
+function autoPickDeployPortfolio(code: string) {
+  const cat = categories.value.find((c) => c.index_code === code)
+  if (!cat) return
+  const hit = portfolios.value.find((p) => p.name.includes(`${cat.name}绝对收益`))
+  if (hit) deployPortfolioId.value = hit.id
+}
 
 async function loadAll() {
   error.value = ''
@@ -500,6 +731,10 @@ async function loadAll() {
     runs.value = rs || []
     presets.value = pres || []
     catalog.value = cat
+    if (!deployPortfolioId.value) {
+      deployPortfolioId.value = configs.value[0]?.portfolio_strategy_id || portfolios.value[0]?.id || 0
+    }
+    autoPickDeployPortfolio(presetIndexCode.value)
     if (!selectedConfigId.value && configs.value.length) {
       selectedConfigId.value = sortedConfigs.value[0].id
     }
@@ -525,16 +760,18 @@ function openConfig(c?: IndexEnhanceConfig) {
     base.index_code = matched?.index_code || '000905'
   }
   Object.assign(configForm, base)
+  resetSatForm(c?.satellite_params)
   configModal.value = true
 }
 
 async function saveConfig() {
   error.value = ''
   try {
+    const payload = { ...configForm, satellite_params: collectSatParams() }
     if (editingId.value) {
-      await updateIndexEnhanceConfig(editingId.value, configForm)
+      await updateIndexEnhanceConfig(editingId.value, payload)
     } else {
-      const created = await createIndexEnhanceConfig(configForm)
+      const created = await createIndexEnhanceConfig(payload)
       selectedConfigId.value = created.id
     }
     configModal.value = false
@@ -548,7 +785,7 @@ async function deployPresets() {
   error.value = ''
   deploying.value = true
   try {
-    const psId = configs.value[0]?.portfolio_strategy_id || portfolios.value[0]?.id
+    const psId = deployPortfolioId.value || configs.value[0]?.portfolio_strategy_id || portfolios.value[0]?.id
     await ensureIndexEnhancePresets(psId, presetIndexCode.value)
     await reloadPresets(presetIndexCode.value)
     await loadAll()
@@ -584,8 +821,18 @@ async function submitBatch() {
   }
 }
 
+async function toggleEnabled(c: IndexEnhanceConfig) {
+  error.value = ''
+  try {
+    await updateIndexEnhanceConfig(c.id, { ...c, enabled: c.enabled === false })
+    await loadAll()
+  } catch (e: any) {
+    error.value = e?.response?.data?.message || e?.message || '切换启用状态失败'
+  }
+}
+
 async function removeConfig(c: IndexEnhanceConfig) {
-  if (!window.confirm(`确认删除配置「${c.name}」？历史运行记录保留。`)) return
+  if (!window.confirm(`确认删除配置「${c.name}」？若已有历史运行记录将被拒绝，可改用「停用」保留全部历史。`)) return
   try {
     await deleteIndexEnhanceConfig(c.id)
     if (selectedConfigId.value === c.id) selectedConfigId.value = null
@@ -615,6 +862,11 @@ async function submitRun() {
   } finally {
     running.value = false
   }
+}
+
+function openSatelliteRecord() {
+  const id = detail.value?.satellite_record_id
+  if (id) router?.push({ path: '/backtest', query: { record: String(id) } })
 }
 
 async function openRun(id: number) {
@@ -784,6 +1036,17 @@ const tone = (v: number | null | undefined) => v === null || v === undefined ? '
 .ie-tag { font-size: 11px; color: var(--ink-faint); background: var(--hover-bg); padding: 2px 7px; border-radius: 4px; }
 .ie-row-actions { display: flex; gap: 6px; }
 .ie-danger { color: var(--red); }
+.ie-off { color: var(--ink-faint); opacity: 0.8; }
+.ie-disabled { margin-top: 10px; font-size: 12px; color: var(--ink-faint); }
+.ie-disabled summary { cursor: pointer; padding: 6px 10px; }
+.ie-check-row { display: flex; flex-direction: row !important; align-items: center; gap: 8px; }
+.ie-check-row input { width: auto !important; }
+.ie-custom { color: var(--accent); }
+.ie-sat-params { border: 1px solid var(--border); border-radius: 8px; padding: 8px 10px; }
+.ie-sat-params > summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--ink); }
+.ie-sat-group { margin-top: 10px; padding-top: 8px; border-top: 1px dashed var(--border); }
+.ie-sat-title { font-size: 12px; font-weight: 600; margin-bottom: 6px; color: var(--ink); }
+.ie-sat-params .ie-hint { margin-top: 6px; }
 .ie-form { display: flex; flex-direction: column; gap: 10px; }
 .ie-form label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--ink-faint); flex: 1; }
 .ie-form input, .ie-form select { padding: 7px 9px; border: 1px solid var(--border); border-radius: 6px; background: var(--card-bg); color: var(--ink); font-size: 13px; width: 100%; box-sizing: border-box; }

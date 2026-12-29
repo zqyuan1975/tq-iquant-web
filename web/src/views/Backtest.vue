@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { ref, reactive, computed, onMounted, onUnmounted, nextTick, watch } from 'vue'
 import * as echarts from 'echarts'
+import { useRoute } from 'vue-router'
 import { useTdxGate } from '../composables/useTdxGate'
 import {
   getBacktestRecords, getBacktestDetail, runBacktest, getPortfolios,
@@ -4379,9 +4380,16 @@ function handleResize() {
 }
 
 let disposeNavReselect: (() => void) | null = null
+// 指增运行详情 → 卫星回测记录深链（?record=<id>）；setup 顶层取 route 保证注入上下文
+const ieRoute = useRoute()
 
 onMounted(() => {
-  load()
+  void load().then(() => {
+    const satId = Number(ieRoute?.query?.record)
+    if (Number.isInteger(satId) && satId > 0) {
+      void openDetail(satId)
+    }
+  })
   window.addEventListener('resize', handleResize)
   // 左侧导航在当前路由重复点击「回测管理」→ 从详情回列表（顶部「返回」行为不变）
   disposeNavReselect = onNavReselect((to) => {

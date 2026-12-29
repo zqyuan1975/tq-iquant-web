@@ -11,6 +11,7 @@ from core.engine.index_enhancement import (
     compose_core_satellite,
     derive_relative_metrics,
     normalize_config,
+    normalize_satellite_params,
 )
 
 
@@ -210,3 +211,36 @@ def test_relative_risk_metrics_and_yearly_breakdown():
     derived = derive_relative_metrics(rows, initial_capital=10_000_000.0)
     for key, val in derived.items():
         assert metrics[key] == val
+
+
+def test_satellite_params_whitelist_and_drift_guard():
+    """卫星覆盖参数白名单校验：默认不漂移、非法/越界字段一律 400。"""
+    assert normalize_satellite_params(None) == ({}, None)
+    assert normalize_satellite_params({}) == ({}, None)
+    ok, err = normalize_satellite_params({
+        "fee_reserve_enabled": True,
+        "capacity_model": "sqrt",
+        "capacity_impact_k": 0.1,
+        "limit_fill_enabled": True,
+        "oos_gate_min_ratio": 0.3,
+    })
+    assert err is None and ok["capacity_model"] == "sqrt"
+    # 未知字段、指增专属字段、资金池实验字段均不得透传
+    for bad in ({"bogus": 1}, {"pool_pit_enabled": False}, {"exit_mode": "signal"},
+                {"time_stop_bars": 10}, {"loan_model_plan": {}}, {"pairing_plan_id": 3}):
+        cleaned, err = normalize_satellite_params(bad)
+        assert err is not None and err[0] == 400, bad
+    # 枚举与类型校验
+    for bad in ({"capacity_model": "bogus"}, {"oos_gate_min_ratio": "abc"},
+                {"industry_settings": [1, 2]}):
+        cleaned, err = normalize_satellite_params(bad)
+        assert err is not None and err[0] == 400, bad
+    # normalize_config 落库列名与快照冻结
+    patch, err = normalize_config({
+        "name": "指增", "portfolio_strategy_id": 1,
+        "satellite_params": {"fee_reserve_enabled": True},
+    })
+    assert err is None
+    assert "\"fee_reserve_enabled\": true" in patch["satellite_params_json"]
+    patch2, err2 = normalize_config({"name": "指增", "portfolio_strategy_id": 1})
+    assert err2 is None and "satellite_params_json" not in patch2

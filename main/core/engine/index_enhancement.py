@@ -13,6 +13,7 @@
 """
 from __future__ import annotations
 
+import json
 import math
 import re
 from datetime import date
@@ -25,6 +26,88 @@ from core.engine.risk_manager import EXIT_MODES, is_time_stop_mode
 
 REBALANCE_MODES = ("threshold", "daily", "weekly", "buy_hold")
 LOT_SIZE = 100
+
+#: 卫星腿允许从「指数绝对收益」回测接入的 run 级参数白名单。
+#: 刻意排除 start_date/end_date/portfolio_strategy_id/name（编排层控制）、
+#: exit_mode/time_stop_bars（由 satellite_exit_mode / satellite_time_stop_bars 唯一控制）、
+#: pool_pit_enabled（指增 PIT 前提，恒 True，禁止关闭造成幸存偏差）以及
+#: loan_model_plan / cash_outlet_plan / gate_release_plan / pairing_plan_id
+#: （资金池拼盘实验链路，与核心-卫星指增口径不兼容）。
+SATELLITE_OVERRIDE_FIELDS: tuple[str, ...] = (
+    # 口径与采纳门槛
+    "dividend_mode", "evaluation_profile", "is_oos_gate_enabled", "oos_gate_min_ratio",
+    # 成本、风控与门控
+    "fee_reserve_enabled", "daily_close_peak_enabled", "daily_loss_basis",
+    "market_gate_enabled", "industry_settings", "max_order_amount",
+    # 滑点、成交量与流动性口径
+    "adaptive_slippage_enabled", "slippage_impact_coef",
+    "volume_limit_enabled", "volume_limit_ratio",
+    "liquidity_caliber", "slippage_caliber",
+    # 执行档位与撮合
+    "limit_fill_enabled", "execution_profile", "partial_fill_enabled", "first_bar_no_fill",
+    # 容量模型（v1 linear / v3 sqrt）与日级参与率
+    "capacity_model", "capacity_impact_k",
+    "capacity_daily_ratio_small", "capacity_daily_ratio_large",
+    "capacity_5d_ratio_small", "capacity_5d_ratio_large",
+    "capacity_large_turnover", "capacity_impact_base", "capacity_impact_cap",
+    "capacity_slice_ttl_bars", "capacity_volume_caliber",
+    "equity_cap", "equity_cap_mode",
+    "daily_participation_enabled", "daily_participation_ratio",
+    "participation_bar_share", "participation_bar_volume_factor",
+    "intraday_granularity", "participation_max_days",
+    "participation_min_slice_amount", "participation_zero_volume_policy",
+    # 可转债交易开关
+    "bond_t0_enabled", "bond_lot_enabled",
+)
+
+#: 枚举取值约束（与 backtest_service / capacity / risk_manager 同源）
+SATELLITE_OVERRIDE_ENUMS: dict[str, tuple] = {
+    "dividend_mode": ("front", "back", "dual", "exact"),
+    "evaluation_profile": ("absolute", "relative"),
+    "daily_loss_basis": ("equity", "initial"),
+    "liquidity_caliber": ("same_day_bar", "prev5d_avg"),
+    "slippage_caliber": ("same_day_bar", "prev5d_avg"),
+    "capacity_model": ("linear", "sqrt"),
+    "capacity_volume_caliber": ("prev5d_avg", "same_day_bar"),
+    "equity_cap_mode": ("cap", "distribute"),
+    "execution_profile": ("legacy", "realistic"),
+    "intraday_granularity": ("1m", "5m"),
+    "participation_zero_volume_policy": ("fallback_open", "reject"),
+}
+
+
+def normalize_satellite_params(raw) -> tuple[dict, Optional[tuple[int, str]]]:
+    """校验并清洗卫星腿回测覆盖参数 → (白名单 dict, (400, message) | None)。
+
+    ``None``/``{}`` 归一为空 dict（默认口径，零行为变更）；未知键、非法枚举、
+    类型错配一律 400，不允许静默忽略，避免指增卫星结果口径悄悄漂移。
+    """
+    if raw is None or raw == {}:
+        return {}, None
+    if not isinstance(raw, dict):
+        return None, (400, "satellite_params 须为对象")
+    unknown = sorted(set(str(k) for k in raw) - set(SATELLITE_OVERRIDE_FIELDS))
+    if unknown:
+        return None, (400, "satellite_params 含不支持字段：%s" % ", ".join(unknown))
+    cleaned = {str(k): v for k, v in raw.items() if v is not None and v != ""}
+    for key, allowed in SATELLITE_OVERRIDE_ENUMS.items():
+        if key in cleaned and cleaned[key] not in allowed:
+            return None, (400, "satellite_params.%s 仅支持 %s" % (key, "/".join(allowed)))
+    if "industry_settings" in cleaned and not isinstance(cleaned["industry_settings"], dict):
+        return None, (400, "satellite_params.industry_settings 须为对象")
+    # 借用 BacktestRequest 的 pydantic 类型校验（延迟导入避免模块级循环依赖）
+    from core.api.backtest import BacktestRequest
+    from datetime import date as _date
+    try:
+        BacktestRequest.model_validate({
+            "portfolio_strategy_id": 1, "name": "probe",
+            "start_date": _date(2026, 1, 1), "end_date": _date(2026, 1, 2),
+            **cleaned,
+        })
+    except Exception as exc:  # noqa: BLE001 — 校验失败转 400
+        return None, (400, "satellite_params 参数非法：%s" % str(exc)[:180])
+    return cleaned, None
+
 TRADING_DAYS_PER_YEAR = 252
 DAYS_PER_YEAR = 365.25
 VERSION = "idx_enh_v1"
@@ -140,6 +223,12 @@ def normalize_config(data: dict) -> tuple[dict, Optional[tuple[int, str]]]:
             patch["satellite_time_stop_bars"] = bars
     if "enabled" in data:
         patch["enabled"] = bool(data.get("enabled"))
+    if "satellite_params" in data:
+        cleaned, sat_err = normalize_satellite_params(data.get("satellite_params"))
+        if sat_err:
+            return None, sat_err
+        patch["satellite_params_json"] = (
+            json.dumps(cleaned, sort_keys=True, ensure_ascii=False) if cleaned else None)
     # 卫星退出模式与最长持有天数必须成对（2026-12-22，与实盘/回测同口径）：
     # signal/hybrid 缺天数会静默退化成纯公式退出，直接 400 拒绝。
     if is_time_stop_mode(patch["satellite_exit_mode"]) and not (

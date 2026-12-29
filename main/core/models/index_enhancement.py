@@ -43,6 +43,10 @@ class IndexEnhancementConfig(Base):
                                  server_default="hybrid", nullable=False)
     satellite_time_stop_bars = Column(Integer, default=20,
                                       server_default="20", nullable=True)
+    # 卫星腿「指数绝对收益」回测 run 级覆盖参数（JSON，NULL/空 = 默认口径不漂移）。
+    # 仅存白名单字段，由 normalize_satellite_params 校验；不覆盖 exit_mode /
+    # time_stop_bars / pool_pit_enabled（由指增专属字段与 PIT 前提强制控制）。
+    satellite_params_json = Column(Text, nullable=True)
     # 核心 ETF 交易成本（无印花税；ETF 流动性优于个股）
     etf_commission_rate = Column(Numeric(8, 6), default=0.000250,
                                  server_default="0.000250", nullable=False)

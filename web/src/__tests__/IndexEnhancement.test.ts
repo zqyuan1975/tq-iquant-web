@@ -19,8 +19,14 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('../api', () => mocks)
 
-const routeState = vi.hoisted(() => ({ query: {} as Record<string, string> }))
-vi.mock('vue-router', () => ({ useRoute: () => routeState }))
+const routeState = vi.hoisted(() => ({
+  query: {} as Record<string, string>,
+  push: vi.fn(),
+}))
+vi.mock('vue-router', () => ({
+  useRoute: () => routeState,
+  useRouter: () => ({ push: routeState.push }),
+}))
 
 import IndexEnhancement from '../views/IndexEnhancement.vue'
 
@@ -296,6 +302,112 @@ describe('IndexEnhancement — 指增配置与编排', () => {
       index_code: '000300', benchmark_index: '000300.SH',
       etf_code: '510300.SH', total_return_index: null,
     }))
+    w.unmount()
+  })
+
+  it('切换指数类别后批量运行只选当前指数类别的四档，不串到旧指数配置', async () => {
+    const cfg300 = { ...cfg, id: 20, name: '沪深300指增 8:2（核心:卫星）',
+      etf_code: '510300.SH', benchmark_index: '000300.SH', total_return_index: null }
+    const batch300 = [
+      { ...cfg300, id: 21, name: '沪深300指增 9:1（核心:卫星）', core_weight: 0.9 },
+      cfg300,
+      { ...cfg300, id: 22, name: '沪深300指增 7.5:2.5（核心:卫星）', core_weight: 0.75 },
+      { ...cfg300, id: 23, name: '沪深300指增 7:3（核心:卫星）', core_weight: 0.7 },
+    ]
+    const presets300 = presets.map((p) => ({
+      ...p, name: `沪深300指增 ${p.tier}（核心:卫星）`,
+      etf_code: '510300.SH', benchmark_index: '000300.SH', total_return_index: null,
+    }))
+    mocks.getIndexEnhanceConfigs.mockResolvedValue([cfg, ...batch300])
+    mocks.getIndexEnhancePresets.mockImplementation(async (code: string) =>
+      code === '000300' ? presets300 : presets)
+    const w = mount(IndexEnhancement)
+    await flushPromises()
+    await w.find('[data-test="ie-preset-index"]').setValue('000300')
+    await flushPromises()
+    await w.find('[data-test="ie-run-batch"]').trigger('click')
+    await flushPromises()
+    expect(mocks.runIndexEnhanceBatch).toHaveBeenCalledWith({
+      config_ids: [21, 20, 22, 23], start_date: '2021-01-04', end_date: '2026-12-18',
+    })
+    w.unmount()
+  })
+
+  it('已有运行记录的配置可停用并在已停用区重新启用，形成闭环', async () => {
+    const w = mount(IndexEnhancement)
+    await flushPromises()
+    // 停用后从活动列表移入「已停用」折叠区，可重新启用
+    mocks.getIndexEnhanceConfigs.mockResolvedValue([{ ...cfg, enabled: false }])
+    await w.findAll('[data-test="ie-config-row"] [data-test="ie-toggle-enabled"]')[0].trigger('click')
+    await flushPromises()
+    expect(mocks.updateIndexEnhanceConfig).toHaveBeenCalledWith(1, expect.objectContaining({ enabled: false }))
+    await w.find('[data-test="ie-disabled-configs"] summary').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-test="ie-disabled-configs"]').text()).toContain('中证500指增')
+    await w.find('[data-test="ie-enable-config"]').trigger('click')
+    await flushPromises()
+    expect(mocks.updateIndexEnhanceConfig).toHaveBeenLastCalledWith(1, expect.objectContaining({ enabled: true }))
+    w.unmount()
+  })
+
+  it('卫星组合股池与所选指数不一致时在配置弹窗显式告警', async () => {
+    mocks.getPortfolios.mockResolvedValue([
+      { id: 1, name: '中证500卫星', benchmark_index: '000905.SH' },
+    ])
+    const w = mount(IndexEnhancement)
+    await flushPromises()
+    await w.find('[data-test="ie-config-new"]').trigger('click')
+    await w.find('[data-test="ie-cfg-ps"]').setValue('1')
+    await w.find('[data-test="ie-cfg-index"]').setValue('000300')
+    expect(w.find('[data-test="ie-cfg-pool-warn"]').exists()).toBe(true)
+    w.unmount()
+  })
+
+  it('运行详情可一键跳转到卫星回测记录深链', async () => {
+    const w = mount(IndexEnhancement)
+    await flushPromises()
+    await w.find('[data-test="ie-open-satellite"]').trigger('click')
+    expect(routeState.push).toHaveBeenCalledWith({
+      path: '/backtest', query: { record: '11' },
+    })
+    w.unmount()
+  })
+
+  it('卫星腿高级参数面板可配置自定义回测参数并在保存时下发，默认不漂移', async () => {
+    const w = mount(IndexEnhancement)
+    await flushPromises()
+    await w.find('[data-test="ie-config-new"]').trigger('click')
+    await w.find('[data-test="ie-sat-params"] summary').trigger('click')
+    // 默认不传覆盖：保存的 satellite_params 为空对象
+    await w.find('[data-test="ie-cfg-save"]').trigger('click')
+    await flushPromises()
+    expect(mocks.createIndexEnhanceConfig).toHaveBeenLastCalledWith(
+      expect.objectContaining({ satellite_params: {} }))
+
+    await w.find('[data-test="ie-config-new"]').trigger('click')
+    await w.find('[data-test="ie-sat-params"] summary').trigger('click')
+    await w.find('[data-test="ie-sat-capacity-model"]').setValue('sqrt')
+    await w.find('[data-test="ie-sat-fee-reserve"]').setValue(true)
+    await w.find('[data-test="ie-sat-oos-ratio"]').setValue('0.3')
+    await w.find('[data-test="ie-cfg-save"]').trigger('click')
+    await flushPromises()
+    expect(mocks.createIndexEnhanceConfig).toHaveBeenLastCalledWith(
+      expect.objectContaining({ satellite_params: {
+        capacity_model: 'sqrt', fee_reserve_enabled: true, oos_gate_min_ratio: 0.3,
+      } }))
+    w.unmount()
+  })
+
+  it('运行详情显式标注卫星自定义回测参数，避免与默认四档混比', async () => {
+    mocks.getIndexEnhanceRun.mockResolvedValue({
+      ...run,
+      metrics: { ...metrics, satellite_params_customized: true,
+        satellite_params: { capacity_model: 'sqrt', fee_reserve_enabled: true } },
+    })
+    const w = mount(IndexEnhancement)
+    await flushPromises()
+    expect(w.find('[data-test="ie-sat-customized"]').exists()).toBe(true)
+    expect(w.find('[data-test="ie-sat-customized"]').text()).toContain('capacity_model')
     w.unmount()
   })
 })

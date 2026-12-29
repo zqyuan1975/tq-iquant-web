@@ -29,9 +29,13 @@ from core.engine.index_enhancement_catalog import (
     unsupported_categories,
 )
 from core.models import (
-    BacktestRecord, IndexEnhancementConfig, IndexEnhancementRun, PortfolioStrategy,
+    BacktestRecord, Formula, IndexEnhancementConfig, IndexEnhancementRun,
+    PortfolioStrategy, Strategy,
 )
-from core.services.backtest_service import get_record_detail, run_backtest
+from core.services.backtest_service import (
+    PARAMS_SNAPSHOT_FIELDS, _snapshot_value, _strategy_snapshot_rows,
+    get_record_detail, run_backtest,
+)
 from core.tq.data import TQData
 
 logger = logging.getLogger(__name__)
@@ -71,6 +75,7 @@ def serialize_config(row: IndexEnhancementConfig) -> dict:
         "rebalance_threshold": float(row.rebalance_threshold),
         "satellite_exit_mode": row.satellite_exit_mode,
         "satellite_time_stop_bars": row.satellite_time_stop_bars,
+        "satellite_params": _loads(row.satellite_params_json) or {},
         "etf_commission_rate": float(row.etf_commission_rate),
         "etf_slippage": float(row.etf_slippage),
         "enabled": bool(row.enabled),
@@ -239,7 +244,55 @@ def _satellite_params_key(raw: Optional[str]) -> str:
     return json.dumps(d, sort_keys=True, ensure_ascii=False, default=str)
 
 
-def _find_reusable_satellite(db: Session, ps: PortfolioStrategy, req) -> Optional[int]:
+def _satellite_snapshot_unchanged(db: Session, ps: PortfolioStrategy,
+                                  rec: BacktestRecord, params: dict) -> bool:
+    """卫星组合 / 子策略 / 公式在上次回测后是否被改动。
+
+    新记录（params_snapshot 含 strategies）按回测冻结字段逐项严格比对，能捕获
+    子策略参数与组合字段变化；老记录（缺 strategies 键）沿用时间戳近似判据。
+    公式内容/引擎的更新不触碰 Strategy.updated_at，因此额外核对 Formula.updated_at。
+    """
+    if "strategies" in params:
+        for key in PARAMS_SNAPSHOT_FIELDS:
+            if key in params and params[key] != _snapshot_value(getattr(ps, key, None)):
+                return False
+        rows = (db.query(Strategy).filter(Strategy.portfolio_id == ps.id)
+                .order_by(Strategy.id).all())
+        if params.get("strategies") != _strategy_snapshot_rows(rows):
+            return False
+    stamps = [ps.updated_at] if ps.updated_at is not None else []
+    strategies = db.query(Strategy).filter(Strategy.portfolio_id == ps.id).all()
+    for st in strategies:
+        if st.updated_at is not None:
+            stamps.append(st.updated_at)
+        formula = db.get(Formula, st.formula_id)
+        if formula is not None and formula.updated_at is not None:
+            stamps.append(formula.updated_at)
+    if rec.created_at is None:
+        return False
+    return all(str(rec.created_at) >= str(stamp) for stamp in stamps)
+
+
+def _override_value_equal(a, b) -> bool:
+    """卫星覆盖参数与回测 params_snapshot 中落库值的等价比较（允许数值类型差异）。"""
+    if a == b:
+        return True
+    if isinstance(a, dict) or isinstance(b, dict):
+        try:
+            return json.loads(json.dumps(a, sort_keys=True, default=str)) == \
+                json.loads(json.dumps(b, sort_keys=True, default=str))
+        except (TypeError, ValueError):
+            return False
+    try:
+        if isinstance(a, (int, float, bool)) and isinstance(b, (int, float, bool, str)):
+            return abs(float(a) - float(b)) <= 1e-9
+    except (TypeError, ValueError):
+        return False
+    return False
+
+
+def _find_reusable_satellite(db: Session, ps: PortfolioStrategy, req,
+                             overrides: Optional[dict] = None) -> Optional[int]:
     """同卫星组合 + 同窗口 + 同退出/复权/PIT 口径的已完成 BacktestRecord 直接复用。
 
     四档指增仅核心权重不同，卫星腿完全一致；复用可把四档编排从 4 次 TQ 公式全量
@@ -264,11 +317,14 @@ def _find_reusable_satellite(db: Session, ps: PortfolioStrategy, req) -> Optiona
             continue
         if bool((params.get("pool_timeline") or {}).get("enabled")) != bool(req.pool_pit_enabled):
             continue
+        # 卫星腿自定义 run 级参数必须逐项命中快照，否则不得复用旧记录（防口径漂移）
+        if any(key not in params or not _override_value_equal(params[key], val)
+               for key, val in (overrides or {}).items()):
+            continue
         if abs(float(params.get("initial_capital") or 0) - float(ps.initial_capital)) > 1e-6:
             continue
-        # 策略/组合参数若在上次卫星回测后被改动，不得复用旧记录
-        if ps.updated_at is not None and (rec.created_at is None
-                                          or str(rec.created_at) < str(ps.updated_at)):
+        # 策略/组合/公式参数若在上次卫星回测后被改动，不得复用旧记录
+        if not _satellite_snapshot_unchanged(db, ps, rec, params):
             continue
         if baseline is None:
             baseline = raw_key
@@ -462,6 +518,10 @@ def run_index_enhancement(db: Session, config_id: int,
 
         try:
             # 1) 卫星腿：真实回测主链路（PIT / TQ 公式 / hybrid 退出 / 真实撮合）
+            # 卫星覆盖参数为空时，req 与默认口径逐字一致（零行为变更）；
+            # 非空时仅透传白名单字段，exit_mode/time_stop_bars/dividend_mode/
+            # pool_pit_enabled 仍由指增专属字段与 PIT 前提唯一控制。
+            sat_overrides = _loads(cfg.satellite_params_json) or {}
             req = BacktestRequest(
                 portfolio_strategy_id=ps.id,
                 name="%s·卫星" % cfg.name,
@@ -471,8 +531,9 @@ def run_index_enhancement(db: Session, config_id: int,
                 pool_pit_enabled=True,
                 exit_mode=cfg.satellite_exit_mode,
                 time_stop_bars=cfg.satellite_time_stop_bars,
+                **sat_overrides,
             )
-            sat_record_id = _find_reusable_satellite(db, ps, req)
+            sat_record_id = _find_reusable_satellite(db, ps, req, sat_overrides)
             satellite_reused = sat_record_id is not None
             if not sat_record_id:
                 sat_result = run_backtest(db, ps, req)
@@ -568,8 +629,13 @@ def run_index_enhancement(db: Session, config_id: int,
                 "compare_index": cfg.benchmark_index if has_tr else None,
                 "compare_caliber": "price" if has_tr else None,
                 "satellite_record_id": sat_record_id,
+                "satellite_params": sat_overrides,
+                "satellite_params_customized": bool(sat_overrides),
                 "warnings": ([benchmark_fallback] if benchmark_fallback else [])
-                            + ([pool_mismatch] if pool_mismatch else []),
+                            + ([pool_mismatch] if pool_mismatch else [])
+                            + (["卫星腿已启用 %d 项自定义回测参数（%s），与默认四档口径不完全可比"
+                                % (len(sat_overrides), ", ".join(sorted(sat_overrides)))]
+                               if sat_overrides else []),
                 "caliber": (
                     "ETF 后复权含分红再投 + 卫星 exact 不复权公司行为记账；"
                     + ("主基准为全收益指数（价格指数见对照）" if has_tr

@@ -33,6 +33,8 @@ class ConfigBody(BaseModel):
     rebalance_threshold: float = 0.02
     satellite_exit_mode: str = "hybrid"
     satellite_time_stop_bars: int | None = 20
+    # 卫星腿「指数绝对收益」回测 run 级覆盖参数；None/空 = 默认口径不漂移
+    satellite_params: dict | None = None
     etf_commission_rate: float = 0.00025
     etf_slippage: float = 0.0002
     enabled: bool = True

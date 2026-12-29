@@ -7357,6 +7357,7 @@ export interface IndexEnhanceConfigInput {
   rebalance_threshold?: number
   satellite_exit_mode?: LiveExitMode
   satellite_time_stop_bars?: number | null
+  satellite_params?: Record<string, unknown> | null
   etf_commission_rate?: number
   etf_slippage?: number
   enabled?: boolean
@@ -7425,6 +7426,9 @@ export interface IndexEnhanceMetrics {
   index_category_name?: string | null
   benchmark_fallback_reason?: string | null
   warnings?: string[]
+  /** 卫星腿自定义回测参数（白名单 run 级覆盖；空=默认口径不漂移） */
+  satellite_params?: Record<string, unknown>
+  satellite_params_customized?: boolean
 }
 
 export interface IndexEnhanceCatalog {
