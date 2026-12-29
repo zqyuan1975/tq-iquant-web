@@ -3,6 +3,7 @@ from __future__ import annotations
 import asyncio
 import ctypes
 import io
+import json
 import logging
 import os
 import re
@@ -243,6 +244,12 @@ class ThsUiDispatcher(OrderDispatcher):
         # THS 委托表有「委托时间」列，_submit_times 主要供 recover 补记/对账口径统一。
         self._submit_times: Dict[str, tuple] = {}
         self._known_refs: set = set()
+        # 生产级：本平台合同号白名单当日持久化（跨调度器重启仍认得本平台单，
+        # 避免撤单 unknown 守卫把重启前在途单全部误拒）。按 work_dir 落盘，
+        # 隔日残留不加载；写失败只告警不阻塞下单。
+        self._known_refs_path = os.path.join(
+            self._work_dir or "data/ths", "ths_known_refs.json")
+        self._load_known_refs()
         self._claimed_refs: set = set()
         # file 模式执行器记账：order_id -> {"error","ts","entry"}（诊断 + 引擎
         # execution_receipts 消费源——file 拒单即时可见，不必等 180s expire）。
@@ -269,6 +276,49 @@ class ThsUiDispatcher(OrderDispatcher):
         if self.execute_mode == "file_builtin":
             from .live.file_handoff import FileHandoff
             self._handoff = FileHandoff(self._work_dir, self._session_id)
+
+    # ---------------- 合同号白名单（撤单 unknown 守卫）当日持久化 ----------------
+
+    def _known_refs_today(self) -> str:
+        return now_shanghai().strftime("%Y-%m-%d")
+
+    def _load_known_refs(self) -> None:
+        """启动时加载当日白名单；文件缺失/损坏/隔日一律按空启动（只告警）。"""
+        try:
+            if not os.path.exists(self._known_refs_path):
+                return
+            with open(self._known_refs_path, "r", encoding="utf-8") as f:
+                data = json.load(f) or {}
+            if str(data.get("date") or "") != self._known_refs_today():
+                return
+            refs = data.get("refs") or []
+            self._known_refs.update(
+                str(r).strip() for r in refs if str(r).strip())
+        except Exception as e:  # noqa: BLE001
+            logger.warning("ths known_refs load failed: %s", e)
+
+    def _save_known_refs(self) -> None:
+        """原子落盘当日白名单（tmp + os.replace）；写失败只告警。"""
+        path = self._known_refs_path
+        try:
+            directory = os.path.dirname(path)
+            if directory and not os.path.isdir(directory):
+                os.makedirs(directory)
+            tmp = path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump({"date": self._known_refs_today(),
+                           "refs": sorted(self._known_refs)}, f)
+            os.replace(tmp, path)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("ths known_refs save failed: %s", e)
+
+    def _remember_known_ref(self, ref: str) -> None:
+        """记入本平台合同号白名单并落盘（空 ref 忽略）。"""
+        ref = str(ref or "").strip()
+        if not ref:
+            return
+        self._known_refs.add(ref)
+        self._save_known_refs()
 
     @staticmethod
     def _get_ocr_engine():
@@ -1542,12 +1592,20 @@ class ThsUiDispatcher(OrderDispatcher):
             code = self._cell(cells, idx, "symbol")
             if not self._CODE_RE.match(code):
                 continue
-            bs = self._cell(cells, idx, "bs")
+            bs_text = str(self._cell(cells, idx, "bs") or "").strip()
+            if "卖" in bs_text:
+                direction = "sell"
+            elif "买" in bs_text:
+                direction = "buy"
+            else:
+                # 未知方向不猜（与 QMT/掘金桥同口径）：操作列缺失/无法识别时
+                # 留空，由下游 fail-closed 跳过，绝不默认判买入。
+                direction = ""
             out.append({
                 "order_id": self._cell(cells, idx, "order_id"),
                 "symbol": code,
                 "name": self._cell(cells, idx, "name"),
-                "direction": "sell" if "卖" in bs else "buy",
+                "direction": direction,
                 "price": self._f(self._cell(cells, idx, "price")),
                 "trade_price": self._f(self._cell(cells, idx, "trade_price")),
                 "volume": self._i(self._cell(cells, idx, "volume")),
@@ -1940,13 +1998,19 @@ class ThsUiDispatcher(OrderDispatcher):
             filled = int(o.get("filled_volume") or 0)
             cancelled = int(o.get("cancelled_volume") or 0)
             insert_date, insert_time = self._split_time(o.get("time"))
+            side_val = o.get("direction")
+            if side_val not in ("buy", "sell"):
+                side_val = ""
             out.append({
                 "source": "BRIDGE",
                 "remark": "",
                 "order_ref": ref,
                 "instrument": code,
                 "exchange": self._exchange_for(code, o.get("market")),
-                "direction": 49 if o.get("direction") == "sell" else 48,
+                # 未知方向不写 48（不伪造成买入），side 留空由平台 fail-closed
+                "direction": 48 if side_val == "buy" else (
+                    49 if side_val == "sell" else None),
+                "side": side_val,
                 "volume": volume,
                 "traded_volume": filled,
                 "filled_volume": filled,
@@ -1956,6 +2020,9 @@ class ThsUiDispatcher(OrderDispatcher):
                 "status": self._order_status_code(
                     o.get("note") or "", filled, volume, cancelled),
             })
+        if order_id:
+            target = str(order_id).strip()
+            out = [r for r in out if r["order_ref"] == target]
         return out
 
     def query_deals(self, order_id: Optional[str] = None) -> list:
@@ -1999,12 +2066,18 @@ class ThsUiDispatcher(OrderDispatcher):
                         "同花顺成交回报缺少成交价，order_ref=%s 用委托价 %s "
                         "顶替成交价（已标注 price_source）", ref, price)
             trade_date, trade_time = self._split_time(o.get("time"))
+            side_val = o.get("direction")
+            if side_val not in ("buy", "sell"):
+                side_val = ""
             out.append({
                 "order_ref": ref,
                 "remark": "",
                 "instrument": code,
                 "exchange": self._exchange_for(code, o.get("market")),
-                "direction": 49 if o.get("direction") == "sell" else 48,
+                # 未知方向不写 48（不伪造成买入），side 留空由平台 fail-closed
+                "direction": 48 if side_val == "buy" else (
+                    49 if side_val == "sell" else None),
+                "side": side_val,
                 "volume": filled,
                 "price": price,
                 "amount": price * filled,
@@ -2014,6 +2087,9 @@ class ThsUiDispatcher(OrderDispatcher):
                 "trade_time": trade_time,
                 "price_source": price_source,
             })
+        if order_id:
+            target = str(order_id).strip()
+            out = [r for r in out if r["order_ref"] == target]
         return out
 
     def query_calendar(self) -> list:
@@ -2233,7 +2309,7 @@ class ThsUiDispatcher(OrderDispatcher):
 
         ref = str(self._last_submit_ref or "")
         if ref:
-            self._known_refs.add(ref)
+            self._remember_known_ref(ref)
             if ref not in self._submit_times:
                 self._submit_times[ref] = self._last_submit_time or (
                     now_shanghai().strftime("%Y%m%d"),
@@ -2814,7 +2890,7 @@ class ThsUiDispatcher(OrderDispatcher):
             # direct 模式唯一入基线处（file 执行器 _execute_entry 另有幂等 add）：
             # 不入 _known_refs 则 direct 模式 cancel_order 的 unknown 守卫恒拒
             # → 超时撤单/价格闭环撤单全部失效。
-            self._known_refs.add(ref)
+            self._remember_known_ref(ref)
         # 委托价格校验闭环（真机实证：键入价被 THS 异步填充覆盖 → 委托价 4.415
         # ≠ 键入 4.153）：柜台委托价格 ≠ 审批价 → 自动撤单 + 拒单（调用方重试），
         # 防止以非审批价格真实成交。容差 0.001（ETF 3 位小数/股票 2 位均覆盖）。
@@ -2829,7 +2905,7 @@ class ThsUiDispatcher(OrderDispatcher):
             # 自身 ref 豁免 unknown 守卫（语义正确：该单是本平台下的）——file 模式
             # _execute_via_ui 返回后才入 _known_refs、direct 模式刚由上方补记前
             # 未必覆盖（异常路径），撤单前显式补记防守卫误拒 → 错价单残留柜台。
-            self._known_refs.add(ref)
+            self._remember_known_ref(ref)
             canceled = False
             try:
                 canceled = bool(self.cancel_order(ref, code))

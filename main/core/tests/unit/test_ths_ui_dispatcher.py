@@ -1769,3 +1769,64 @@ def test_execute_via_ui_types_platform_price_in_pre_open_window(monkeypatch):
     # 价格键入序列存在（approval 路径），不是 latest 的「不碰价格框」
     assert "1700.55" in kb_transcript
     assert d._last_submit_ref == "200001"
+
+
+# ---------------- 生产级边界：未知方向不猜 / 查单过滤 / 白名单持久化 ----------------
+def test_parse_orders_unknown_direction_never_defaults_buy():
+    """「操作」列缺失/无法识别 → 方向留空（未知不猜），不得默认判买入。"""
+    text = ORDER_HEADER + "\n".join([
+        _order_row(bs="买入", ref="1"),
+        _order_row(bs="卖出", ref="2"),
+        _order_row(bs="--", ref="3"),
+        _order_row(bs="", ref="4"),
+    ])
+    parsed = _FakeThs(text)._parse_orders(text)
+    by_ref = {r["order_id"]: r["direction"] for r in parsed}
+    assert by_ref == {"1": "buy", "2": "sell", "3": "", "4": ""}
+
+    rows = _FakeThs(text).query_orders()
+    by_ref = {r["order_ref"]: r for r in rows}
+    assert by_ref["1"]["side"] == "buy" and by_ref["1"]["direction"] == 48
+    assert by_ref["2"]["side"] == "sell" and by_ref["2"]["direction"] == 49
+    # 未知方向：不写 direction（不伪造成买入），side 留空由平台 fail-closed
+    assert by_ref["3"].get("side") == ""
+    assert by_ref["3"].get("direction") is None
+    assert by_ref["4"].get("direction") is None
+
+    deals_text = ORDER_HEADER + "\n".join([
+        _order_row(bs="--", filled=100, trade_price=10.0, ref="5"),
+        _order_row(bs="卖出", filled=100, trade_price=10.0, ref="6"),
+    ])
+    deals = {d["order_ref"]: d for d in _FakeThs(deals_text).query_deals()}
+    assert deals["5"].get("side") == ""
+    assert deals["5"].get("direction") is None
+    assert deals["6"]["side"] == "sell" and deals["6"]["direction"] == 49
+
+
+def test_query_orders_order_id_filters_rows():
+    """GET /orders?order_id= 必须真实按合同编号过滤，而非返回整张委托表。"""
+    text = ORDER_HEADER + "\n".join([
+        _order_row(ref="100001"), _order_row(ref="100002"),
+    ])
+    d = _FakeThs(text)
+    assert [r["order_ref"] for r in d.query_orders(order_id="100002")] == ["100002"]
+    assert d.query_orders(order_id="999999") == []
+
+
+def test_known_refs_persist_same_day_across_restart(tmp_path):
+    """_known_refs 当日持久化：调度器重启后仍认得本平台单，撤单守卫不误拒；
+    隔日残留不加载（避免陈旧 ref 永久放宽白名单）。"""
+    d1 = ThsUiDispatcher(work_dir=str(tmp_path))
+    d1._remember_known_ref("300001")
+    assert "300001" in d1._known_refs
+    d2 = ThsUiDispatcher(work_dir=str(tmp_path))
+    assert "300001" in d2._known_refs
+
+    path = tmp_path / "ths_known_refs.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    data["date"] = "2000-01-01"
+    path.write_text(json.dumps(data), encoding="utf-8")
+    d3 = ThsUiDispatcher(work_dir=str(tmp_path))
+    assert "300001" not in d3._known_refs
+
+
