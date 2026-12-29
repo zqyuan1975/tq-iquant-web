@@ -49,13 +49,13 @@ describe('App.vue — 图标渲染', () => {
     localStorage.clear()
   })
 
-  it('侧边栏 20 个导航项各渲染一个内联 SVG 图标（非 Emoji 文本节点）', async () => {
+  it('侧边栏 19 个导航项各渲染一个内联 SVG 图标（非 Emoji 文本节点）', async () => {
     const w = mount(App)
     await flushPromises()
     const items = w.findAll('.sidebar-nav .nav-item')
-    // 新增「回测案例」导航后由 19 → 20
-    expect(items).toHaveLength(20)
-    expect(items.some((i) => i.text().includes('回测案例'))).toBe(true)
+    // 「回测案例」已下沉为「回测管理」页内子栏目，由 20 → 19
+    expect(items).toHaveLength(19)
+    expect(items.some((i) => i.text().includes('回测案例'))).toBe(false)
     items.forEach((it) => {
       const svg = it.find('svg.icon')
       expect(svg.exists()).toBe(true)

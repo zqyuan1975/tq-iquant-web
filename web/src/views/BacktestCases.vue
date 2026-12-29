@@ -17,6 +17,9 @@ function slugify(text: string): string {
 
 interface TocItem { id: string; num: string; title: string }
 
+// 嵌入「回测管理」子栏目时隐藏独立页的导航条；/backtest-cases 直链仍保留完整页头。
+defineProps<{ embedded?: boolean }>()
+
 const html = marked.parse(caseSource.replace(/^\uFEFF/, '')) as string
 const bodyRef = ref<HTMLElement | null>(null)
 const toc = ref<TocItem[]>([])
@@ -119,7 +122,7 @@ function backToTop() {
 
 <template>
   <div class="guide-page" data-test="backtest-cases-page">
-    <div class="guide-bar">
+    <div v-if="!embedded" class="guide-bar">
       <router-link class="btn btn-sm" to="/dashboard">← 返回总览</router-link>
       <div class="guide-bar-actions">
         <router-link class="btn btn-sm" to="/backtest" data-test="cases-to-backtest">去回测管理</router-link>

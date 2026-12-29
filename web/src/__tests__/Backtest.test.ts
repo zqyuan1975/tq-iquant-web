@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
+import { nextTick } from 'vue'
 import { readFileSync } from 'node:fs'
 import { useTheme } from '../composables/useTheme'
 import { deriveBlockCode } from '../utils/blockCode'
@@ -158,6 +159,26 @@ describe('Backtest.vue — 列表视图', () => {
     await flushPromises()
     expect(w.text()).toContain('已完成')
     expect(w.text()).toContain('失败')
+  })
+
+  it('「回测案例」作为子栏目位于「多组合回测批」之后，可展开阅读案例文档', async () => {
+    const w = mount(Backtest)
+    await flushPromises()
+
+    const groups = w.find('[data-test="run-groups"]')
+    const cases = w.find('[data-test="backtest-cases-section"]')
+    expect(groups.exists()).toBe(true)
+    expect(cases.exists()).toBe(true)
+    expect(groups.element.compareDocumentPosition(cases.element) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy()
+    expect(cases.text()).toContain('回测案例')
+    expect(cases.find('[data-test="backtest-cases-page"]').exists()).toBe(false)
+
+    await cases.find('[data-test="cases-toggle"]').trigger('click')
+    await nextTick()
+    expect(cases.find('[data-test="backtest-cases-page"]').exists()).toBe(true)
+    expect(cases.find('.guide-md h1').text()).toContain('回测案例：中证1000容量矩阵')
+    expect(cases.find('.guide-bar').exists()).toBe(false)
+    w.unmount()
   })
 
   it('对比所选：数据返回后先退出 loading 再初始化图表（容器已挂载）', async () => {
@@ -521,6 +542,31 @@ describe('Backtest.vue — 发起回测', () => {
     expect(arg.volume_limit_enabled).toBe(true)
     expect(arg.volume_limit_ratio).toBeCloseTo(0.2)
     expect(arg.equity_cap).toBe(500000)
+    vi.unstubAllGlobals()
+  })
+
+  it('容量上限量级防呆：min 提至 10000 且过小值拦截提交', async () => {
+    const alerts: string[] = []
+    vi.stubGlobal('alert', (msg: string) => alerts.push(msg))
+    ;(runBacktest as any).mockResolvedValue({ record_id: 101 })
+    const w = mount(Backtest)
+    await flushPromises()
+    await w.find('button.btn-primary').trigger('click')
+
+    await w.find('input[placeholder*="回测"]').setValue('CAP_GUARD')
+    const dateInputs = w.findAll('input[type="date"]')
+    await dateInputs[0].setValue('2026-07-01')
+    await dateInputs[1].setValue('2026-07-31')
+    await w.find('[data-field="advanced-toggle"]').trigger('click')
+    const capInput = w.find('input[data-field="equity_cap"]')
+    expect(capInput.attributes('min')).toBe('10000')
+    expect(w.text()).toContain('初始资金 × 1%')
+    await capInput.setValue('1000')
+    await w.find('.modal-actions button.btn-primary').trigger('click')
+    await flushPromises()
+
+    expect(alerts.some(m => m.includes('10,000 元'))).toBe(true)
+    expect((runBacktest as any).mock.calls.length).toBe(0)
     vi.unstubAllGlobals()
   })
 

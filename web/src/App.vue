@@ -42,7 +42,6 @@ const NAV_GROUPS: NavGroup[] = [
     label: '交易',
     items: [
       { to: '/backtest', label: '回测管理', icon: 'backtest' },
-      { to: '/backtest-cases', label: '回测案例', icon: 'backtest' },
       { to: '/backtest/analysis', label: '回归验证', icon: 'backtest' },
       { to: '/incremental', label: '增量回测', icon: 'backtest' },
       { to: '/index-enhancement', label: '指数增强', icon: 'backtest' },

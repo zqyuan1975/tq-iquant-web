@@ -41,6 +41,7 @@ import { pairScopeLabel, pairPlanStatusLabel, pairEvalStatusLabel, pairEdgeStatu
 import { deriveBlockCode } from '../utils/blockCode'
 import { MARKET_GATE_OVERRIDES } from '../utils/marketGate'
 import PageHeader from '../components/PageHeader.vue'
+import BacktestCases from './BacktestCases.vue'
 import ParameterGuide from '../components/ParameterGuide.vue'
 import PitCoverageHint from '../components/PitCoverageHint.vue'
 import { fmtMoney, fmtPrice, fmtQty, fmtPct, fmtSignedPct } from '../utils/format'
@@ -102,6 +103,13 @@ const form = ref({ portfolio_strategy_id: 0, name: '', start_date: '', end_date:
 const formHasMinutePeriod = computed(() => {
   const p = portfolios.value.find(x => x.id === form.value.portfolio_strategy_id)
   return (p?.strategies || []).some(s => MINUTE_PERIODS.includes(s.period))
+})
+
+// 容量上限最小建议量级（防呆）：须大于初始资金 × 1%，否则单笔 1% 开仓买不起 1 手
+const formEquityCapFloor = computed(() => {
+  const p = portfolios.value.find(x => x.id === form.value.portfolio_strategy_id)
+  const init = Number(p?.initial_capital || 0)
+  return init > 0 ? Math.ceil(init * 0.01) : 0
 })
 
 // 行业门控 run 级覆盖预设（2026-11-22）：仅本次回测生效，不写组合配置。
@@ -1877,6 +1885,8 @@ async function submitMultiBt() {
   } finally { multiBtBusy.value = false }
 }
 const runGroupOpen = ref(false)
+/** 「回测案例」子栏目折叠状态（位于多组合回测批之后，默认收起以保持列表页紧凑） */
+const casesOpen = ref(false)
 const runGroupExpandedId = ref<number | null>(null)
 const runGroupDetail = ref<BacktestRunGroupDetail | null>(null)
 const runGroupDetailBusy = ref(false)
@@ -2231,6 +2241,11 @@ async function submit() {
   if (form.value.equity_cap !== undefined && form.value.equity_cap !== '') {
     const e = Number(form.value.equity_cap)
     if (!(e > 0)) { alert('容量上限必须大于 0（留空=用组合默认）'); return }
+    if (e < 10000) { alert('容量上限不得低于 10,000 元（量级过小会导致单笔买不起 1 手）'); return }
+    if (formEquityCapFloor.value > 0 && e <= formEquityCapFloor.value) {
+      alert(`容量上限须大于初始资金 × 1%（${formEquityCapFloor.value.toLocaleString()} 元），否则单笔开仓买不起 1 手；建议留空用组合默认`)
+      return
+    }
   }
   if (form.value.max_order_amount !== undefined && form.value.max_order_amount !== '') {
     const m = Number(form.value.max_order_amount)
@@ -4721,6 +4736,21 @@ watch(theme, () => {
       </div>
     </div>
 
+    <!-- 回测案例（子栏目）：紧随多组合回测批，复用同一份 Markdown 文档源 -->
+    <div class="card" style="padding:12px;margin-bottom:12px" data-test="backtest-cases-section">
+      <div style="display:flex;align-items:center;justify-content:space-between;gap:8px">
+        <strong>回测案例（中证1000容量矩阵）</strong>
+        <button class="btn btn-sm" data-test="cases-toggle"
+                :aria-expanded="casesOpen ? 'true' : 'false'"
+                @click="casesOpen = !casesOpen">
+          {{ casesOpen ? '收起' : '展开' }}
+        </button>
+      </div>
+      <div v-if="casesOpen" style="margin-top:8px">
+        <BacktestCases embedded />
+      </div>
+    </div>
+
     <div v-if="loading" class="card" style="padding:12px"><p>加载中…</p></div>
     <div v-else class="card table-wrap">
       <table>
@@ -5376,8 +5406,8 @@ watch(theme, () => {
               </div>
               <div class="field-row">
                 <span class="field-label">容量上限</span>
-                <input type="number" step="10000" min="1000" v-model="form.equity_cap" placeholder="用组合默认" data-field="equity_cap" />
-                <span class="field-suffix">元（留空=用组合默认）</span>
+                <input type="number" step="10000" min="10000" v-model="form.equity_cap" placeholder="用组合默认" data-field="equity_cap" />
+                <span class="field-suffix">元（留空=用组合默认；须 &gt; 初始资金 × 1%<template v-if="formEquityCapFloor">，当前 {{ formEquityCapFloor.toLocaleString() }} 元</template>，否则单笔买不起 1 手）</span>
               </div>
               <div class="field-row">
                 <span class="field-label">单笔上限</span>
