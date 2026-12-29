@@ -4392,4 +4392,27 @@ describe('LiveSessions — 模式可见性（P2-8）', () => {
     confirmSpy.mockRestore()
     w.unmount()
   })
+
+  it('新建实盘弹窗长说明折叠排版：表单控件直达、说明可按需展开', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([stoppedSession])
+    ;(getPortfolios as any).mockResolvedValue([])
+    const w = mount(LiveSessions)
+    await flushPromises()
+    await w.findAll('button').find((b) => b.text().includes('新建实盘'))!.trigger('click')
+    await flushPromises()
+
+    const modal = w.find('[data-test="session-create-modal"]')
+    expect(modal.exists()).toBe(true)
+    const details = modal.findAll('details.form-help-details')
+    expect(details.length).toBeGreaterThanOrEqual(3)
+    // 默认折叠，避免长段技术说明淹没表单控件
+    expect(details.every((d) => !d.attributes('open'))).toBe(true)
+    expect(details.map((d) => d.find('summary').text()).join(' | ')).toContain('买卖方向')
+    expect(modal.find('select[data-field="intraday_mismatched_risk_enabled"]').exists()).toBe(true)
+    expect(modal.find('select[data-field="exit_mode"]').exists()).toBe(true)
+    expect(modal.find('input[data-field="gate_recheck_on_execute"]').exists()).toBe(true)
+    await details[0].find('summary').trigger('click')
+    expect(details[0].attributes('open')).toBeDefined()
+    w.unmount()
+  })
 })

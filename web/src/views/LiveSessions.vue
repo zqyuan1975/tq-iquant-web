@@ -5353,7 +5353,7 @@ onUnmounted(() => {
     </div>
   </div>
 
-  <div v-if="showCreate" class="modal-overlay modal-lg modal-dense" @click.self="showCreate = false">
+  <div v-if="showCreate" data-test="session-create-modal" class="modal-overlay modal-lg modal-dense" @click.self="showCreate = false">
     <div class="modal-content">
       <h3>新建实盘</h3>
       <div class="modal-body">
@@ -5401,7 +5401,7 @@ onUnmounted(() => {
         <span>{{ item.engine.label }} 已被 会话 #{{ item.occ.session_id }}「{{ item.occ.name }}」占用（{{ opponentAccountText(item.occ) }}，{{ occupiedSinceText(item.occ) }}，{{ item.occ.status === 'stopping' ? '停止中' : '运行中' }}）。</span>
         <button class="btn btn-sm" :disabled="item.occ.status === 'stopping'" @click="stopSession(item.occ.session_id)">先停止该会话</button>
       </div>
-      <p style="font-size:12px;color:var(--ink-faint);margin:2px 0 12px">
+      <p class="form-help">
         模式只对 QMT 通道选桥：simulation / live 两个模式位当前都指向 8790（410038214257，STOCK；
         该账户是 QMT 仿真账户、账户内为仿真资金）。8791 信用账户桥位保留但未启用。其它引擎的账户由通道自身决定，模式不改变下单账户。
         <span v-if="form.execution_mode === 'alert'">
@@ -5413,7 +5413,7 @@ onUnmounted(() => {
       </p>
       <label>实盘资金基准<span class="label-note">（元）</span></label>
       <input v-model="form.live_capital" type="number" min="0" placeholder="留空 = 以真实通道总资产为基准" data-field="live-capital" />
-      <p style="font-size:12px;color:var(--ink-faint);margin:2px 0 12px">
+      <p class="form-help">
         默认取真实通道总资产，<b>只缩不放</b>：填写值只能小于当前真实总资产（超过会被拒绝保存）；留空 = 直接以真实总资产为基准。
         起账现金 = 基准 × 组合资金占比 − 该组合继承仓成本（起账按成本估值，首日浮亏即真实持仓浮亏）；
         多组合共享同一真实账户、各自独立记账，池外持仓只展示/对账，不进虚拟现金与净值。
@@ -5429,17 +5429,23 @@ onUnmounted(() => {
       <p v-if="createError" class="form-error" data-test="baseline-error">{{ createError }}</p>
       <label>外部信号文件路径<span class="label-note">（通达信条件预警输出，可选）</span></label>
       <input v-model="form.signal_file_path" placeholder="留空 = 走 TQ 公式计算信号；示例 D:\TDX\T0002\export\BDXH.txt" />
-      <p style="font-size:12px;color:var(--ink-faint);margin:2px 0 12px">
-        填写后（如 D:\project\分时突击.txt）引擎每 5 秒（<code>tq_trade.external_signal_poll_interval_seconds</code>，1–60s）检查该文件是否有新增行并注入交易链路——绕过 TQ 公式引擎的周期限制（如 1m 级别）。文件由通达信「条件预警」动态输出（<strong>GBK + CRLF + Tab 分隔，追加写入</strong>），每行形如 <code>300456	赛微电子	2026-09-08 23:08	37.61	-2.77%	5387	波段加仓</code>（行尾多余 Tab 可容忍；旧版带行号列的文件也兼容）。公式名必须与该会话组合策略里的公式名一致，否则该行被忽略。填写即<strong>替换信号来源</strong>：该会话不再跑 TQ 公式计算（风控/仓位/资金等限制条件仍沿用回测口径）；仅自动模式生效，预警模式不读取该文件。路径不存在不会静默失效——启动日志会报错并持续轮询等待文件出现。
-      </p>
-      <p style="font-size:12px;color:var(--ink-faint);margin:2px 0 12px">
-        <strong>买卖方向</strong>：信号动作分买入类（OPEN / ADD）与卖出类（REDUCE / CLOSE），方向由该策略公式信号配置的 <code>signal_type</code> 决定（预警文件本身不含方向列）。<br />
-        ① <strong>买入类</strong>：沿用原有开仓闸门（资金占比 / 最大持仓数 / 单仓金额 / 敞口上限 / 可用现金），满槽或已持仓跳过；槽位上限取各组合自己的 <code>strategies.max_positions</code>（缺失则跳过槽位闸并告警，不写死 5）。<br />
-        ② <strong>卖出类</strong>：不做仓位与资金检查，但受两条硬约束——<strong>无持仓不卖</strong>（不得卖空）、<strong>T+1 实际可用为 0 时拒绝</strong>（沿用实盘 T+1 可用股数校验，不绕过）。<br />
-        ③ <strong>归属过滤</strong>：代码不在该会话任何目标策略的股票池内且无持仓 → 不产生委托，留 <code>external signal out of scope</code> 日志。<br />
-        ④ <strong>减仓比例</strong>：预警文件没有数量/比例列，<strong>REDUCE 未给出比例时按清仓执行</strong>（日志与风控事件明确标注「未给出比例，按清仓执行」，不静默猜测百分比）；CLOSE 恒清仓。<br />
-        ⑤ <strong>去重</strong>：同代码 + 同日 + 同方向各认第一条（买卖互不吞并；同方向重复推送不重复下单）。去重键 = 代码 + 交易日 + 方向（会话内生效，跨会话不共享）。未知/不可解析的动作一律忽略并节流告警，绝不猜测方向或默认成买入。
-      </p>
+      <details class="form-help-details" data-test="signal-format-help">
+        <summary>外部信号文件格式与信号来源说明（点击展开）</summary>
+        <div class="form-help">
+          填写后（如 D:\project\分时突击.txt）引擎每 5 秒（<code>tq_trade.external_signal_poll_interval_seconds</code>，1–60s）检查该文件是否有新增行并注入交易链路——绕过 TQ 公式引擎的周期限制（如 1m 级别）。文件由通达信「条件预警」动态输出（<strong>GBK + CRLF + Tab 分隔，追加写入</strong>），每行形如 <code>300456	赛微电子	2026-09-08 23:08	37.61	-2.77%	5387	波段加仓</code>（行尾多余 Tab 可容忍；旧版带行号列的文件也兼容）。公式名必须与该会话组合策略里的公式名一致，否则该行被忽略。填写即<strong>替换信号来源</strong>：该会话不再跑 TQ 公式计算（风控/仓位/资金等限制条件仍沿用回测口径）；仅自动模式生效，预警模式不读取该文件。路径不存在不会静默失效——启动日志会报错并持续轮询等待文件出现。
+        </div>
+      </details>
+      <details class="form-help-details" data-test="signal-direction-help">
+        <summary>买卖方向与去重规则（点击展开）</summary>
+        <div class="form-help">
+          <strong>买卖方向</strong>：信号动作分买入类（OPEN / ADD）与卖出类（REDUCE / CLOSE），方向由该策略公式信号配置的 <code>signal_type</code> 决定（预警文件本身不含方向列）。<br />
+          ① <strong>买入类</strong>：沿用原有开仓闸门（资金占比 / 最大持仓数 / 单仓金额 / 敞口上限 / 可用现金），满槽或已持仓跳过；槽位上限取各组合自己的 <code>strategies.max_positions</code>（缺失则跳过槽位闸并告警，不写死 5）。<br />
+          ② <strong>卖出类</strong>：不做仓位与资金检查，但受两条硬约束——<strong>无持仓不卖</strong>（不得卖空）、<strong>T+1 实际可用为 0 时拒绝</strong>（沿用实盘 T+1 可用股数校验，不绕过）。<br />
+          ③ <strong>归属过滤</strong>：代码不在该会话任何目标策略的股票池内且无持仓 → 不产生委托，留 <code>external signal out of scope</code> 日志。<br />
+          ④ <strong>减仓比例</strong>：预警文件没有数量/比例列，<strong>REDUCE 未给出比例时按清仓执行</strong>（日志与风控事件明确标注「未给出比例，按清仓执行」，不静默猜测百分比）；CLOSE 恒清仓。<br />
+          ⑤ <strong>去重</strong>：同代码 + 同日 + 同方向各认第一条（买卖互不吞并；同方向重复推送不重复下单）。去重键 = 代码 + 交易日 + 方向（会话内生效，跨会话不共享）。未知/不可解析的动作一律忽略并节流告警，绝不猜测方向或默认成买入。
+        </div>
+      </details>
       <div class="opt-block">
         <div class="opt-grid">
           <input v-model="form.advance_close_enabled" type="checkbox" class="opt-check"
@@ -5464,12 +5470,15 @@ onUnmounted(() => {
                 <strong>硬截止 14:57</strong>：14:57 起不再提交任何委托（日线单不受 15:00 墙钟守卫），
                 未提交的整轮转 15:05 收盘落定轮次按完整日线补跑（次日开盘执行），并落
                 <code>advance_close_skipped</code>（submit_deadline）留档。</p>
-              <p class="opt-desc-text">
+              <details class="form-help-details" data-test="advance-close-help">
+                <summary>提前收盘价完整执行口径与收盘复核规则（点击展开）</summary>
+                <div class="form-help">
                 <strong>信号判定维度（三选一，互斥）</strong>：<code>period_close</code>（默认，周期末根收盘后判定：日线 15:05 / 周线本周最后交易日 / 月线本月最后交易日）＜<code>dynamic</code>（1w/1mon 可选，周期内逐日滚动，<b>只进预警、不生成委托</b>）＜本开关 <code>pre_close_1450</code>（仅 1d，14:50 实时价代理收盘价，可当日尾盘报单）。同一策略只能选一个；周线/月线与日线策略各自独立，不互相触发出单。<br />
                 <strong>默认（不勾选 = 关闭，显式 true/false 永远优先）</strong>：1d/1w/1mon 都等周期收盘价落定后（15:05）用完整 bar 算信号，次一交易日开盘执行；14:30 只做日终估值/日亏/熔断恢复，不再产生日线级信号。周线/月线仅在周期最后一个交易日的 15:05 轮次计算。<br />
                 <strong>勾选后（仅 1d 提前）</strong>：14:50 用快照合成 1m bar 的收盘价定信号，<strong>委托价取 14:52 起始 1m bar 的开盘价</strong>（考虑报价时延，取不到回退 14:51 起始 bar 的开盘价并推送 fallback 风控事件；两者都取不到则该股本日不下单），该轮 1d 信号<strong>当日尾盘提交成交</strong>（不受 risk_timing=next_day 的次日顺延）。<strong>周线/月线不受影响</strong>（仍收盘落定 + 次日执行）。<br />
                 <strong>双留档与收盘复核</strong>：14:50 判定时记录判定价与信号方向；15:05 用最终收盘价复核并记录 <code>final_close</code> 与 <code>reversed</code>。<strong>反转的真实处置取决于策略配置 <code>reversal_disposition</code></strong>：默认 <code>close_next_open</code> = 次日开盘自动减仓（生成次日 deferred 卖单，T+1 次日首根 bar 放行，不是"只标记"）；<code>hold</code> = 只标记告警、不自动反向或撤单。同日已有该标的卖单时按三源去重（风控 &gt; 策略 &gt; 反转）不再重复生成。14:50 轮次与 15:05 同为 <code>tdx_priority(P0)</code>，避免被收盘保护窗挤掉。<strong>补齐（2026-11-30）</strong>：个别 code 若「14:52/14:51 开盘价都取不到 / 日线陈旧」被跳过，15:05 只对这些 code 按收盘价补跑（次日开盘执行），不会因提前轮次已执行而丢掉当日信号；同时 15:05 仍用 <code>risk_only</code> 补写日线风控 <code>preliminary</code> 留档（不产信号、不下单，终审仍在 16:00）。数量/资金/仓位仍按 14:50 收盘价计算；成本价以柜台成交回填为准。外部信号文件模式下 1d 信号仍来自文件，本时点只补跑日线风控。仅 auto/shadow 生效（alert 模式勾选会被忽略并落 <code>advance_close_ignored</code> 事件）；当日只执行一次（重启不重复）；会话须在 14:50 前启动。
-              </p>
+                </div>
+              </details>
             </template>
           </div>
         </div>
@@ -5481,7 +5490,7 @@ onUnmounted(() => {
           <option :value="true">强制开启（任意 bar 都跑风控）</option>
           <option :value="false">强制关闭</option>
         </select>
-        <p class="opt-desc-text">
+        <p class="form-help">
           「未显式设置」＝<b>关闭</b>：不因会话内存在分钟策略自动开启，默认继承回测的次日执行
           （日线策略止损在 15:05 收盘落定、次日首根 bar 提交）。显式 true/false 直接生效，永远优先。
           自动推导仅用于界面建议（有分钟策略时提示「可考虑开启」），不写库、不影响生效值。
@@ -5499,14 +5508,17 @@ onUnmounted(() => {
           <input v-model="form.time_stop_bars" type="number" min="1" max="1000"
             placeholder="例如 20（交易日，按持有周期自定）" data-field="time_stop_bars" />
         </div>
-        <p class="opt-desc-text">
+        <details class="form-help-details" data-test="exit-mode-help">
+          <summary>个股退出模式口径说明（点击展开）</summary>
+          <div class="form-help">
           只切换个股退出风控开关，<b>不改</b>入场信号、备选池、最大持仓、个股仓位、组合级熔断与门控。
           <code>signal</code> 会关闭止损/止盈/移动止损、仅按固定交易日平仓，实盘建议先用 <code>alert</code> 观察；
           <code>time_stop</code> 用 CLOSE 全平，不进风控冷静期，柜台导入存量仓无买入时间时不触发（安全降级），
           卖出仍走 T+1/涨跌停/审批全套闸门。运行中会话改动<b>下次启动生效</b>。
           <b>signal / hybrid 必须同时填写最长持有交易日（正整数，按持有周期自定）</b>，留空不允许提交、后端也会拒绝保存。
           历史会话若缺该值会被标记「配置不完整」并拒绝启动，需在编辑弹窗补齐（可按需填入示例值）。
-        </p>
+          </div>
+        </details>
       </div>
       <div class="opt-block">
         <div class="opt-grid">
@@ -5523,7 +5535,7 @@ onUnmounted(() => {
         <option :value="true">本会话开启</option>
         <option :value="false">本会话关闭（走次日首根 1m bar 放行）</option>
       </select>
-      <p style="font-size:12px;color:var(--ink-faint);margin:2px 0 8px">
+      <p class="form-help">
         仅覆盖本会话，不改全局 config.yaml。关闭后该会话日线级信号不再报集合竞价，统一等次一交易日首根完成 1m bar（约 09:31）放行。
       </p>
       <label>盘前窗口结束时间<span class="label-note">（HH:MM，留空跟随全局 09:20）</span></label>
@@ -5552,7 +5564,7 @@ onUnmounted(() => {
           #{{ p.id }} {{ p.name }}（{{ pairScopeLabel(p.scope) }} · {{ pairStatusLabel(p.status) }}）
         </option>
       </select>
-      <p style="font-size:12px;color:var(--ink-faint);margin:2px 0 8px">
+      <p class="form-help">
         绑定后仅用于理论 vs 实盘按成员对照与影子健康记录；不改下单、数量、拆单或审批。
         与「理论基准」单回测绑定三选一，绑定拼盘会清空单回测绑定。阶段 G 前不执行强制借贷。
       </p>
@@ -6812,6 +6824,70 @@ onUnmounted(() => {
 }
 [data-test="session-edit-modal"] .opt-check{margin-top:3px}
 .edit-push-mode-hint{margin:-2px 0 12px;padding:6px 10px;border-left:2px solid var(--accent);background:var(--hover-bg)}
+/* 新建实盘弹窗：长技术说明折叠，统一帮助块排版与自绘勾选框（与编辑弹窗同口径），
+   避免密集灰字淹没表单控件、滚动裁切左边框。 */
+[data-test="session-create-modal"] .modal-body { padding: 2px 14px 4px 12px; }
+[data-test="session-create-modal"] input[type=checkbox]{
+  appearance:none;-webkit-appearance:none;
+  width:16px;height:16px;min-width:16px;flex:0 0 16px;
+  border:1.5px solid var(--line-strong);
+  border-radius:3px;
+  background:var(--card-bg);
+  margin:0;padding:0;
+  display:inline-grid;place-content:center;
+  cursor:pointer;
+  vertical-align:middle;
+}
+[data-test="session-create-modal"] input[type=checkbox]:checked::before{
+  content:'';width:8px;height:4px;
+  border-left:2px solid var(--accent);border-bottom:2px solid var(--accent);
+  transform:rotate(-45deg) translate(.5px,-.5px);
+}
+[data-test="session-create-modal"] .opt-grid{
+  grid-template-columns:18px minmax(0,1fr);column-gap:10px;padding-left:2px;
+}
+[data-test="session-create-modal"] .opt-check{margin-top:3px}
+[data-test="session-create-modal"] .opt-block{
+  margin:12px 0 16px;padding:10px 12px;
+  border:1px solid var(--line, #ddd);border-radius:6px;
+  background:var(--hover-bg, transparent);
+}
+[data-test="session-create-modal"] .opt-block--field{padding-left:14px}
+.form-help {
+  margin: 4px 0 12px;
+  padding: 8px 10px;
+  border-left: 2px solid var(--line-strong, #aab);
+  border-radius: 0 4px 4px 0;
+  background: var(--hover-bg, rgba(127, 127, 127, .06));
+  font-size: 12px;
+  line-height: 1.7;
+  color: var(--ink-soft);
+  max-width: 86ch;
+  white-space: normal;
+  overflow-wrap: anywhere;
+}
+.form-help-details {
+  margin: 4px 0 12px;
+  border: 1px solid var(--line, #ddd);
+  border-radius: 5px;
+  background: var(--hover-bg, transparent);
+}
+.form-help-details > summary {
+  cursor: pointer;
+  padding: 6px 10px;
+  font-size: 12px;
+  line-height: 1.5;
+  color: var(--ink-soft);
+  user-select: none;
+}
+.form-help-details > summary:hover { color: var(--accent); }
+.form-help-details > .form-help {
+  margin: 0;
+  border-left: none;
+  border-top: 1px dashed var(--line, #ddd);
+  border-radius: 0 0 5px 5px;
+  max-width: none;
+}
 /* 新建弹窗勾选项统一网格：勾选框 / 标题 / 说明三列对齐。
    说明文字与标题同列左对齐，避免相邻勾选项的说明被误读成下一项的注解。 */
 .opt-block { margin: 4px 0 12px; }

@@ -24,6 +24,15 @@ from core.engine.ths_ui_dispatcher import ThsPriceNotApplied, ThsUiDispatcher
 from tq_iquant_shared.constants import SignalType, TradeType
 
 
+@pytest.fixture(autouse=True)
+def _isolated_ths_work_dir(tmp_path, monkeypatch):
+    """单测隔离合同号白名单落盘目录，避免串读运行会话的 data/ths/ths_known_refs.json。"""
+    defaults = list(ThsUiDispatcher.__init__.__defaults__ or ())
+    if len(defaults) > 5:  # __defaults__[5] == work_dir
+        defaults[5] = str(tmp_path)
+        monkeypatch.setattr(ThsUiDispatcher.__init__, "__defaults__", tuple(defaults))
+
+
 ORDER_HEADER = (
     "委托时间\t证券代码\t证券名称\t操作\t备注\t委托数量\t成交数量\t"
     "委托价格\t成交均价\t撤消数量\t合同编号\t交易市场\n"
