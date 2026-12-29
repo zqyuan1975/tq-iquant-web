@@ -12276,6 +12276,7 @@ class LiveEngine:
 
     def _dry_run_submit_outcome(
         self, db, portfolio: Portfolio, order: OrderEvent, period: str,
+        bypass_ledger_gates: bool = False,
     ) -> Tuple[str, str]:
         """dry-run 闸门判定：复用真实提交链同一批只读闸门，不写任何行。
 
@@ -12301,10 +12302,11 @@ class LiveEngine:
         if (bt is not None and not deferred_by_close
                 and not self._trading_allowed_for(bt, period)):
             return _SUBMIT_BLOCKED, "非交易日/非交易时段"
-        if deferred_by_close or self._should_defer_order(portfolio, order):
+        if deferred_by_close or (not bypass_ledger_gates
+                                 and self._should_defer_order(portfolio, order)):
             return _SUBMIT_DEFERRED, "顺延至次一交易日"
         op = "buy" if order.trade_type == TradeType.BUY else "sell"
-        if bt is not None:
+        if bt is not None and not bypass_ledger_gates:
             dup = db.query(LiveOrder).filter(
                 LiveOrder.live_session_id == self.session_id,
                 LiveOrder.portfolio_strategy_id == order.portfolio_id,
@@ -12316,11 +12318,11 @@ class LiveEngine:
             ).first()
             if dup is not None:
                 return _SUBMIT_BLOCKED, "同 bar 同向单已存在（order=%s）" % dup.id
-        if not getattr(order, "_requote", False):
+        if not getattr(order, "_requote", False) and not bypass_ledger_gates:
             prev_mark = self._bar_already_processed(db, order)
             if prev_mark is not None:
                 return _SUBMIT_BLOCKED, "该 bar 已处理（幂等跳过）"
-        inflight = db.query(LiveOrder).filter(
+        inflight = (db.query(LiveOrder).filter(
             LiveOrder.live_session_id == self.session_id,
             LiveOrder.portfolio_strategy_id == order.portfolio_id,
             LiveOrder.strategy_id == order.strategy_id,
@@ -12331,10 +12333,10 @@ class LiveEngine:
                 LiveOrder.error_message.is_(None),
                 ~LiveOrder.error_message.like(_UNTRACEABLE_MARKER + "%"),
             ),
-        ).first()
+        ).first()) if not bypass_ledger_gates else None
         if inflight is not None:
             return _SUBMIT_BLOCKED, "同向在途单未确认（order=%s）" % inflight.id
-        review = db.query(LiveOrder).filter(
+        review = (db.query(LiveOrder).filter(
             LiveOrder.live_session_id == self.session_id,
             LiveOrder.portfolio_strategy_id == order.portfolio_id,
             LiveOrder.strategy_id == order.strategy_id,
@@ -12343,20 +12345,23 @@ class LiveEngine:
             LiveOrder.status.in_(["submitted", "partial"]),
             LiveOrder.error_message.startswith(_MANUAL_REVIEW_MARKER,
                                               autoescape=True),
-        ).first()
+        ).first()) if not bypass_ledger_gates else None
         if review is not None:
             return _SUBMIT_BLOCKED, "同向委托 %s 待人工核对" % review.id
         pos = ctx.positions.get(order.stock_code)
-        if pos is None:
+        if pos is None and not bypass_ledger_gates:
             return _SUBMIT_BLOCKED, "无持仓（无可卖数量）"
         # 资金/T+1 审批只算不下单；SELL 走 T+1 可卖量。
+        # bypass_ledger_gates（柜台可卖量清仓）：数量已按柜台 available_quantity
+        # 定死，跳过平台虚拟 T+1/仓位审批，真实 T+1 与持仓由柜台最终校验。
         cash_cap = (self._buy_available_cash(portfolio)
                     if order.trade_type == TradeType.BUY else None)
-        capped = self._engine.cap_quantity(
-            order, portfolio.account, pos,
-            available_cash_cap=cash_cap,
-            **self._exposure_kwargs(portfolio, ctx, order),
-        )
+        capped = (int(order.quantity) if bypass_ledger_gates
+                  else self._engine.cap_quantity(
+                      order, portfolio.account, pos,
+                      available_cash_cap=cash_cap,
+                      **self._exposure_kwargs(portfolio, ctx, order),
+                  ))
         if capped is None:
             return _SUBMIT_BLOCKED, "资金/T+1/仓位审批未通过"
         order.quantity = capped
@@ -12365,41 +12370,93 @@ class LiveEngine:
     def emergency_liquidate_all(
         self, reason: Optional[str] = None,
         operator: Optional[str] = None, dry_run: bool = False,
+        clear_mode: str = "rules",
     ) -> dict:
-        """M2 一键全平：逐组合逐持仓生成 SELL CLOSE，走既有提交闸门链。
+        """M2 一键全平/一键清仓：逐组合逐持仓生成 SELL CLOSE。
 
-        不绕过熔断/时点/T+1/在途门；任一单失败只记日志不中断其它组合。
-        返回三态计数（受理 / 被拦 / 顺延）+ 逐票明细，计数取自提交链真实返回值，
-        不再把「闸门静默拦截」算成提交成功。
+        ``clear_mode="rules"``（默认，原「紧急全平」语义）：按虚拟持仓整仓，走
+        既有完整提交闸门链，不绕过熔断/时点/T+1/在途门。
+        ``clear_mode="counter_available"``（「一键清仓」选项）：按柜台账户快照的
+        ``available_quantity``（真实 T+1 可卖量）定量，跳过平台虚拟 T+1、D6 去重、
+        bar 幂等、在途/人工核对/外部覆盖与拆单门；交易日历、收盘顺延、发桥与成交
+        认领等安全链完全保留。真实 T+1 与可卖性由柜台最终校验，避免当日买入/账本
+        虚增持仓报出废单并形成 sent_unclaimed 孤儿在途单。柜台可卖=0 或无快照的票
+        直接跳过（计入 ``skipped``，不算被拦）。
 
-        ``dry_run=True``：走同一套遍历、整仓取量与闸门判定，但**不提交、不写
+        任一单失败只记日志不中断其它组合；返回三态计数（受理 / 被拦 / 顺延）+
+        skipped + 逐票明细，计数取自提交链真实返回值。
+
+        ``dry_run=True``：走同一套遍历、取量与闸门判定，但**不提交、不写
         live_orders、不改持仓与资金**；三态语义为「真跑会发生什么」。审计照写，
-        但 gate 标 `global_emergency_dry_run` 且 archived_at 已置（不计待处理告警）。
+        但 gate 标 `_dry_run` 且 archived_at 已置（不计待处理告警）。
         """
+        clear_mode = str(clear_mode or "rules").strip().lower()
+        if clear_mode not in ("rules", "counter_available"):
+            clear_mode = "rules"
+        counter = clear_mode == "counter_available"
         db = self._db_session_factory()
         if db is None:
             return {"submitted": 0, "blocked": 0, "deferred": 0,
-                    "errors": 0, "details": [], "error": "db unavailable"}
+                    "errors": 0, "skipped": 0, "details": [],
+                    "error": "db unavailable"}
         operator = (operator or "").strip() or _SUBMIT_OPERATOR_UNKNOWN
         submitted = 0
         blocked = 0
         deferred = 0
         errors = 0
+        skipped = 0
         details: List[dict] = []
         try:
             now = self.ctx.clock()
+            counter_positions: Dict[str, LiveAccountPositionSnapshot] = {}
+            if counter:
+                last_snap = (
+                    db.query(LiveAccountSnapshot)
+                    .filter(LiveAccountSnapshot.live_session_id == self.session_id)
+                    .order_by(LiveAccountSnapshot.captured_at.desc(),
+                              LiveAccountSnapshot.id.desc())
+                    .first()
+                )
+                if last_snap is not None:
+                    for cp in (last_snap.positions or []):
+                        counter_positions[cp.stock_code] = cp
             for portfolio in list(self.ctx.portfolios or []):
                 price_snapshot = getattr(portfolio, "_price_snapshot", {}) or {}
                 for strat in list(getattr(portfolio, "strategies", None) or []):
                     strategy_id = getattr(strat, "strategy_id", None)
                     positions = getattr(strat, "positions", None) or {}
                     for code, pos in list(positions.items()):
-                        qty = int(getattr(pos, "quantity", 0) or 0)
-                        if qty <= 0 or strategy_id is None:
+                        if strategy_id is None:
                             continue
-                        price = price_snapshot.get(code)
-                        if price is None:
-                            price = getattr(pos, "avg_cost", None)
+                        qty = int(getattr(pos, "quantity", 0) or 0)
+                        if counter:
+                            cp = counter_positions.get(code)
+                            avail = int(getattr(cp, "available_quantity", 0) or 0) \
+                                if cp is not None else 0
+                            if avail <= 0:
+                                skipped += 1
+                                details.append({
+                                    "code": code, "quantity": qty,
+                                    "status": "skipped",
+                                    "reason": "柜台可卖量=%d（T+1/无真实持仓），跳过"
+                                              % avail,
+                                })
+                                continue
+                            qty = avail
+                            price = None
+                            if cp is not None and cp.current_price is not None \
+                                    and cp.current_price > 0:
+                                price = cp.current_price
+                            if price is None:
+                                price = price_snapshot.get(code)
+                            if price is None:
+                                price = getattr(pos, "avg_cost", None)
+                        else:
+                            if qty <= 0:
+                                continue
+                            price = price_snapshot.get(code)
+                            if price is None:
+                                price = getattr(pos, "avg_cost", None)
                         order = None
                         final_qty = 0
                         if price is None:
@@ -12413,19 +12470,23 @@ class LiveEngine:
                                 stock_code=code, trade_type=TradeType.SELL,
                                 signal_type=SignalType.CLOSE, quantity=qty,
                                 price=Decimal(str(price)), bar_time=now,
-                                signal_name="emergency_liquidate", period="1d",
+                                signal_name=("emergency_clear" if counter
+                                             else "emergency_liquidate"),
+                                period="1d",
                             )
                             try:
                                 if dry_run:
                                     outcome, reason_txt = \
                                         self._dry_run_submit_outcome(
-                                            db, portfolio, order, "1d")
+                                            db, portfolio, order, "1d",
+                                            bypass_ledger_gates=counter)
                                 else:
                                     # 三态以提交链写入 order 的 outcome 为准（提前
                                     # return 的路径无法靠返回值区分顺延/拦截）。
                                     self._submit_one_order(
                                         db, portfolio, order, "1d",
-                                        emit_signal=False)
+                                        emit_signal=False,
+                                        bypass_ledger_gates=counter)
                                     outcome = getattr(
                                         order, "_submit_outcome", None) \
                                         or _SUBMIT_BLOCKED
@@ -12459,11 +12520,20 @@ class LiveEngine:
                         try:
                             db.add(LiveDecisionEvent(
                                 live_session_id=self.session_id,
-                                gate=("global_emergency_dry_run" if dry_run
-                                      else "global_emergency"),
+                                gate=(
+                                    ("global_emergency_clear_dry_run" if dry_run
+                                     else "global_emergency_clear")
+                                    if counter else
+                                    ("global_emergency_dry_run" if dry_run
+                                     else "global_emergency")),
                                 layer="global",
-                                action=("liquidate_dry_run" if dry_run
-                                        else "liquidate"),
+                                action=(
+                                    ("liquidate_counter_available_dry_run"
+                                     if dry_run
+                                     else "liquidate_counter_available")
+                                    if counter else
+                                    ("liquidate_dry_run" if dry_run
+                                     else "liquidate")),
                                 bar_time=now,
                                 portfolio_id=portfolio.portfolio_id,
                                 strategy_id=strategy_id,
@@ -12476,7 +12546,8 @@ class LiveEngine:
                                 archived_at=(now if dry_run else None),
                                 archive_reason=("dry-run" if dry_run else None),
                                 message=(("[dry-run] " if dry_run else "")
-                                         + "应急全平 %s %s x%s [%s]：%s" % (
+                                         + ("一键清仓" if counter else "应急全平")
+                                         + " %s %s x%s [%s]：%s" % (
                                              portfolio.portfolio_id, code, qty,
                                              outcome, reason or reason_txt
                                              or ""))[:200],
@@ -12487,6 +12558,7 @@ class LiveEngine:
             return {
                 "submitted": submitted, "blocked": blocked,
                 "deferred": deferred, "errors": errors,
+                "skipped": skipped,
                 "details": details,
             }
         finally:
@@ -17234,8 +17306,14 @@ class LiveEngine:
         emit_signal: bool = True,
         post_close: bool = False,
         price_type: Optional[str] = None,
+        bypass_ledger_gates: bool = False,
     ) -> None:
         """提交单笔订单走完整闸门链（_handle_bar 与撤单追价重下共用，批次1 3a）。
+
+        ``bypass_ledger_gates=True`` 仅供「柜台可卖量一键清仓」：跳过平台账本侧
+        B-1 顺延 / D6 去重 / bar 幂等 / 在途 / 人工核对 / 外部覆盖 / 虚拟 T+1 与
+        仓位审批，数量由柜台快照 ``available_quantity`` 定死；交易日历、收盘顺延、
+        发桥与成交认领等安全链完全保留。默认 False，所有常规路径逐字不变。
 
         闸门序（与原 _handle_bar 内联段逐字等价，continue→return）：
         1w/1mon signal SSE → 收盘后守卫（bar_time/墙钟 ≥15:00 转 deferred）→
@@ -17390,7 +17468,9 @@ class LiveEngine:
         # 当日直接提交；next_day（默认）维持次日执行。
         # post_close（15:05 收盘落定轮次）无条件 defer：收盘后报单报不进交易所，
         # 只会成为待报/废单，immediate 策略也不例外。
-        if self._should_defer_order(portfolio, order, post_close=post_close):
+        if deferred_by_close or (not bypass_ledger_gates
+                                 and self._should_defer_order(
+                                     portfolio, order, post_close=post_close)):
             # A 源头幂等（长期防护）：同一 deferred 键只保留一行。2026-11-04 实证
             # 日线轮被重复驱动 → 同股同向 deferred 重复落库（重复止损卖单）。已存在
             # 同键行 → 跳过落库，打可读日志指出已存在行 id（不静默）；仅作用在
@@ -17490,7 +17570,7 @@ class LiveEngine:
         # 同组合多策略同 bar 同股各自开仓不被误拦，仅「同策略重驱到同 bar 同方向」才拦。
         # BUY/SELL 对称去重：重复 SELL 危害不亚于重复 BUY（已卖完再卖 → 超卖/桥拒单噪音）。
         # 分钟策略不同 bar 的合法平仓不受影响（bar_time 不同即不拦）。
-        if order.bar_time is not None:
+        if order.bar_time is not None and not bypass_ledger_gates:
             op = "buy" if order.trade_type == TradeType.BUY else "sell"
             dup = db.query(LiveOrder).filter(
                 LiveOrder.live_session_id == self.session_id,
@@ -17519,7 +17599,7 @@ class LiveEngine:
         # 同一根 bar（1d/1w/1mon 典型）会再次下单，只能靠持仓/资金/在途闸兜底。
         # 豁免：追价重下（同一张单的加价重报，不是新决策）；盘前 deferred 放行会把
         # bar_time 改写成当日（新键，自然通过）；拆单子单按 _split_seq 带序号区分。
-        if not getattr(order, "_requote", False):
+        if not getattr(order, "_requote", False) and not bypass_ledger_gates:
             prev_mark = self._bar_already_processed(db, order)
             if prev_mark is not None:
                 logger.info(
@@ -17552,7 +17632,7 @@ class LiveEngine:
         # 180s 内 /orders 与 /deals 双双查不到，几乎只能是「没报到柜台」，而真在途
         # 的单会在 /orders 里被 order_ref 追平（那时不打标记、继续占门）。
         op = "buy" if order.trade_type == TradeType.BUY else "sell"
-        inflight = db.query(LiveOrder).filter(
+        inflight = (db.query(LiveOrder).filter(
             LiveOrder.live_session_id == self.session_id,
             LiveOrder.portfolio_strategy_id == order.portfolio_id,
             LiveOrder.strategy_id == order.strategy_id,
@@ -17563,7 +17643,7 @@ class LiveEngine:
                 LiveOrder.error_message.is_(None),
                 ~LiveOrder.error_message.like(_UNTRACEABLE_MARKER + "%"),
             ),
-        ).first()
+        ).first()) if not bypass_ledger_gates else None
         if inflight is not None:
             logger.info(
                 "skip inflight %s %s %s bar=%s (order %s still %s)",
@@ -17583,7 +17663,7 @@ class LiveEngine:
         # 同 (组合策略, 策略, 代码, 方向) 的自动重报，直到人工核对或柜台回读终态——
         # 防止「旧单还在柜台 + 平台又报一张」的双份成交。只拦同向：反向单是独立决策，
         # 仍走各自的资金/持仓/槽位闸。
-        review = db.query(LiveOrder).filter(
+        review = (db.query(LiveOrder).filter(
             LiveOrder.live_session_id == self.session_id,
             LiveOrder.portfolio_strategy_id == order.portfolio_id,
             LiveOrder.strategy_id == order.strategy_id,
@@ -17592,7 +17672,7 @@ class LiveEngine:
             LiveOrder.status.in_(["submitted", "partial"]),
             LiveOrder.error_message.startswith(_MANUAL_REVIEW_MARKER,
                                               autoescape=True),
-        ).first()
+        ).first()) if not bypass_ledger_gates else None
         if review is not None:
             logger.error(
                 "block %s %s %s: order %s awaits manual review "
@@ -17619,9 +17699,9 @@ class LiveEngine:
         cover_day = (
             order.signal_bar_date
             or (order.bar_time.date() if order.bar_time is not None else None))
-        ext_cover = self._external_trade_cover(
+        ext_cover = (0 if bypass_ledger_gates else self._external_trade_cover(
             db, order.portfolio_id, order.strategy_id, order.stock_code, op,
-            cover_day)
+            cover_day))
         if ext_cover is None:
             logger.warning(
                 "skip %s %s %s: external cover query failed → treat as covered "
@@ -17825,7 +17905,8 @@ class LiveEngine:
         # _book_lock 为 RLock，_requote_* / _maybe_split_order / _reserved_buy_cash
         # 在锁内二次进入安全；锁序仍为 _book_lock → get_tdx_lock，无反向获取。
         registered = self._approve_split_and_register(
-            db, portfolio, order, ctx, period)
+            db, portfolio, order, ctx, period,
+            bypass_ledger_gates=bypass_ledger_gates)
         if registered is None:
             # 审批/成交量/幂等/拆单队列拦截：reason 已在 _approve_split_and_register
             # 或默认值里给出，这里只保证 outcome 为 blocked。
@@ -17894,6 +17975,7 @@ class LiveEngine:
                 order, portfolio.account, pos, apply=False,
                 buy_fee_cfg=self._buy_fee_cfg(portfolio),
                 price_type=price_type,
+                bypass_cap=bypass_ledger_gates,
                 **self._exposure_kwargs(portfolio, ctx, order),
             )
         except BridgeUnavailableError:
@@ -18190,7 +18272,7 @@ class LiveEngine:
 
     def _approve_split_and_register(
         self, db: Session, portfolio: Portfolio, order: OrderEvent, ctx,
-        period: Optional[str],
+        period: Optional[str], bypass_ledger_gates: bool = False,
     ) -> Optional[tuple]:
         """审批 + 拆单 + submitted 落库注册，整段持 ``_book_lock``（P1#5）。
 
@@ -18228,11 +18310,14 @@ class LiveEngine:
             cash_cap = None
             if order.trade_type == TradeType.BUY:
                 cash_cap = self._buy_available_cash(portfolio)
-            capped = self._engine.cap_quantity(
-                order, portfolio.account, pos,
-                available_cash_cap=cash_cap,
-                **self._exposure_kwargs(portfolio, ctx, order),
-            )
+            # bypass_ledger_gates（柜台可卖量一键清仓）：数量已按柜台真实可卖量
+            # 定死，跳过平台虚拟 T+1/仓位审批与拆单，真实可卖性由柜台兜底。
+            capped = (int(order.quantity) if bypass_ledger_gates
+                      else self._engine.cap_quantity(
+                          order, portfolio.account, pos,
+                          available_cash_cap=cash_cap,
+                          **self._exposure_kwargs(portfolio, ctx, order),
+                      ))
             if capped is None:
                 logger.info(
                     "skip order %s %s %s: cap_quantity None（资金/持仓上限拦截，不下单）",
@@ -18269,7 +18354,8 @@ class LiveEngine:
             order.quantity = capped
             # 成交量约束（实盘化，对齐回测 #2）：快照合成 bar 量 × volume_limit_ratio。
             # BUY 薄量拒单标 _volume_capped_out → 不落库不进在途（量足后的信号重试）。
-            self._apply_volume_cap(order, portfolio)
+            if not bypass_ledger_gates:
+                self._apply_volume_cap(order, portfolio)
             if getattr(order, "_volume_capped_out", False):
                 # 薄量拒单由「量足后的新信号」重试，不是 deferred 重排：不放行 _safe_to_retry
                 order._submit_reason = "成交量上限（薄量）拒单"
@@ -18282,7 +18368,8 @@ class LiveEngine:
             # 重启重驱同一信号由 D6 去重挡住，不会重复下单。
             # 残量顺延 chunk 是「同一逻辑单的补量」，已由闸门算过量；跳过拆单，
             # 避免残量 chunk 再被拆成子单队列（两套队列互相等待 → 死锁式停滞）。
-            if (not getattr(order, "_volume_residual_chunk", False)
+            if (not bypass_ledger_gates
+                    and not getattr(order, "_volume_residual_chunk", False)
                     and self._maybe_split_order(db, portfolio, order, ctx, period)):
                 return None
             # ① 先写 submitted + commit（I4 命门窗口闭合）；计入在途集合（G7 计数）

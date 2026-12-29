@@ -806,6 +806,7 @@ class ExecutionEngine:
         buy_fee_cfg: Optional[tuple] = None,
         price_type: Optional[str] = None,
         available_cash_cap: Optional[Decimal] = None,
+        bypass_cap: bool = False,
     ) -> Optional[TradeEvent]:
         """执行订单。
 
@@ -841,14 +842,17 @@ class ExecutionEngine:
         实盘用于「账户全仓可用资金」钳制虚拟现金；回测用于**参与率模型的残量现金
         预留**（残量必须显式占住现金，不能被其他信号挪用）。None = 旧行为。
         """
-        capped = self.cap_quantity(
+        # bypass_cap（柜台可卖量一键清仓专用）：数量已由柜台真实可卖量定死，
+        # 跳过平台虚拟 T+1/资金/仓位二次审批；真实可卖性由柜台最终校验。
+        # 默认 False，回测与常规实盘审批链逐字不变。
+        capped = (int(order.quantity) if bypass_cap else self.cap_quantity(
             order, account, position,
             strategy_position_value=strategy_position_value,
             strategy_capital_limit=strategy_capital_limit,
             max_order_amount=max_order_amount,
             single_open_budget=single_open_budget,
             available_cash_cap=available_cash_cap,
-        )
+        ))
         if capped is None:
             return None
         order.quantity = capped

@@ -9450,29 +9450,44 @@ def set_global_halt(db: Session, halted: bool, reason: Optional[str],
 def liquidate_all(db: Session, confirm: Optional[str], reason: Optional[str],
                   engines: Dict[int, LiveEngine],
                   operator: Optional[str] = None,
-                  dry_run: bool = False):
-    """M2 一键全平：需显式 confirm=LIQUIDATE；仅运行中会话。
+                  dry_run: bool = False,
+                  clear_mode: str = "rules"):
+    """M2 一键全平 / 一键清仓：需显式 confirm=LIQUIDATE；仅运行中会话。
 
+    `clear_mode="rules"`（默认）：既有「紧急全平」，按虚拟持仓整仓走完整闸门链；
+    `clear_mode="counter_available"`：「一键清仓」，按柜台快照真实可卖量定量并
+    跳过平台虚拟 T+1/在途等账本闸门（交易日历/收盘顺延/发桥/认领保留）。
     `dry_run=True` 只算不报单（不写 live_orders、不改持仓资金），返回结构不变；
     口令校验对 dry-run 同样生效，避免被当无害探针滥用。
-    返回的每个会话明细含 submitted / blocked / deferred / errors / details，
-    计数来自提交链三态真实返回值（闸门拦截与顺延不再算作提交成功）。
+    返回的每个会话明细含 submitted / blocked / deferred / errors / skipped /
+    details，计数来自提交链三态真实返回值（闸门拦截与顺延不再算作提交成功）。
     """
     if str(confirm or "") != "LIQUIDATE":
         return False, (400, "高危操作：需 confirm=LIQUIDATE 显式确认")
+    mode = str(clear_mode or "rules").strip().lower()
+    # 非法清仓口径必须显式拒绝：静默回退 rules 会让拼错参数的一次点击
+    # 按「按规则紧急全平」执行，与操作者意图相反且没有提示。
+    if mode not in ("rules", "counter_available"):
+        return False, (400, "非法 clear_mode=%r（仅支持 rules / counter_available）"
+                       % clear_mode)
     results = []
     for session_id, engine in list((engines or {}).items()):
         fn = getattr(engine, "emergency_liquidate_all", None)
         if fn is None:
             continue
         try:
-            detail = fn(reason=reason, operator=operator, dry_run=dry_run)
+            if mode == "counter_available":
+                detail = fn(reason=reason, operator=operator, dry_run=dry_run,
+                            clear_mode=mode)
+            else:
+                detail = fn(reason=reason, operator=operator, dry_run=dry_run)
         except Exception as exc:  # noqa: BLE001 — 单会话失败不影响其它会话
             logger.exception("emergency liquidate failed (session %s)",
                              session_id)
             detail = {"error": str(exc)}
         results.append(dict(detail, session_id=session_id))
-    return True, {"results": results, "reason": reason, "dry_run": dry_run}
+    return True, {"results": results, "reason": reason,
+                  "dry_run": dry_run, "clear_mode": mode}
 
 
 def bridge_status(session_id: int, status: str, engine: Optional[LiveEngine]) -> dict:

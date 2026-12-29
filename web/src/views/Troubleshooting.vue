@@ -110,11 +110,12 @@ async function clearGate() {
   }
 }
 
-// 紧急全平（全部运行中会话；后端要求 confirm=LIQUIDATE）
+// 紧急全平 / 一键清仓（全部运行中会话；后端要求 confirm=LIQUIDATE）
 const liquidateModal = ref(false)
 const liquidateConfirmText = ref('')
 const liquidateReason = ref('')
 const liquidateOperator = ref('')
+const liquidateClearMode = ref<'rules' | 'counter_available'>('rules')
 const liquidating = ref(false)
 const liquidateError = ref('')
 
@@ -122,6 +123,7 @@ function openLiquidateModal() {
   liquidateConfirmText.value = ''
   liquidateReason.value = ''
   liquidateOperator.value = ''
+  liquidateClearMode.value = 'rules'
   liquidateError.value = ''
   liquidateModal.value = true
 }
@@ -135,9 +137,18 @@ async function submitLiquidate() {
   liquidateError.value = ''
   try {
     const op = liquidateOperator.value.trim() || undefined
-    const res = op
-      ? await liquidateAllSessions('LIQUIDATE', liquidateReason.value.trim() || undefined, op)
-      : await liquidateAllSessions('LIQUIDATE', liquidateReason.value.trim() || undefined)
+    const clear = liquidateClearMode.value === 'counter_available'
+      ? 'counter_available' : undefined
+    // 默认「按规则」保持原有两参/三参调用；仅选「柜台可卖量一键清仓」时追加第 4 参
+    const args: Parameters<typeof liquidateAllSessions> = [
+      'LIQUIDATE', liquidateReason.value.trim() || undefined,
+    ]
+    if (op) args.push(op)
+    if (clear) {
+      if (!op) args.push(undefined)
+      args.push(clear)
+    }
+    const res = await liquidateAllSessions(...args)
     liquidateModal.value = false
     const lines = (res.results || []).map((r) => {
       const sid = r.session_id
@@ -146,12 +157,14 @@ async function submitLiquidate() {
       const sub = Number((r as Record<string, unknown>).submitted ?? 0)
       const blocked = Number((r as Record<string, unknown>).blocked ?? 0)
       const deferred = Number((r as Record<string, unknown>).deferred ?? 0)
+      const skipped = Number((r as Record<string, unknown>).skipped ?? 0)
       const details = ((r as Record<string, unknown>).details || []) as Array<Record<string, unknown>>
       const skippedReasons = details
         .filter((d) => d.status !== 'submitted')
         .map((d) => `${String(d.code)} ${String(d.reason || d.status)}`)
         .slice(0, 3)
       return `#${sid} 受理 ${sub} 笔 / 被拦 ${blocked} 笔 / 顺延 ${deferred} 笔`
+        + (skipped ? ` / 跳过 ${skipped} 笔` : '')
         + (skippedReasons.length ? `（${skippedReasons.join('；')}${details.filter((d) => d.status !== 'submitted').length > 3 ? '…' : ''}）` : '')
     })
     opsFeedback.value = {
@@ -455,9 +468,10 @@ onUnmounted(() => {
     <div class="ts-section">
       <div class="ts-section-title" style="color:var(--red)">紧急全平</div>
       <p class="ts-src">
-        对<b>全部运行中会话</b>的持仓按整仓提交卖单（不受 sell_scope / 代卖授权限制），
-        仍走既有提交闸门（T+1 / 时点）；<b>非交易时段将顺延至次日 09:15 集合竞价</b>。
-        需输入 LIQUIDATE 确认，动作写审计事件。
+        对<b>全部运行中会话</b>的持仓按整仓提交卖单（不受 sell_scope / 代卖授权限制）。
+        「按规则提交」仍走既有 T+1 / 在途 / 时点闸门；「一键清仓」改按<b>柜台真实可卖量</b>定量，
+        跳过平台虚拟 T+1 与在途门，能卖的全部报出且不产生当日买入废单（真实可卖性由柜台兜底）。
+        <b>非交易时段将顺延至次日 09:15 集合竞价</b>。需输入 LIQUIDATE 确认，动作写审计事件。
       </p>
       <button
         class="btn btn-sm" style="color:var(--red);border-color:var(--red)"
@@ -508,6 +522,19 @@ onUnmounted(() => {
           <b>非交易时段提交将顺延至次日 09:15 集合竞价，不会立即成交</b>，仅用于紧急处置；
           后端写审计事件。
         </p>
+        <div class="form-group">
+          <label>清仓口径</label>
+          <label style="display:flex;align-items:center;gap:8px;font-weight:400;margin-bottom:6px">
+            <input v-model="liquidateClearMode" type="radio" value="rules"
+                   data-test="liquidate-mode-rules" />
+            按交易规则提交（紧急全平：走 T+1 / 在途 / 时点闸门）
+          </label>
+          <label style="display:flex;align-items:center;gap:8px;font-weight:400">
+            <input v-model="liquidateClearMode" type="radio" value="counter_available"
+                   data-test="liquidate-mode-counter" />
+            一键清仓（按柜台可卖量：跳过虚拟 T+1 / 在途门，不报废单）
+          </label>
+        </div>
         <div class="form-group">
           <label>确认口令</label>
           <input v-model="liquidateConfirmText" type="text" placeholder="键入 LIQUIDATE 以确认"

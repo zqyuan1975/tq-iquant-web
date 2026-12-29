@@ -161,6 +161,33 @@ describe('故障向导：高危运维入口（二次确认 + 结果反馈）', (
     w.unmount()
   })
 
+  it('一键清仓：选柜台可卖量口径时传第 4 参并展示跳过数', async () => {
+    mockLiquidateAllSessions.mockResolvedValue({
+      results: [{
+        session_id: 3, submitted: 5, blocked: 0, deferred: 0, skipped: 4,
+        details: [{ code: '000001', quantity: 300, status: 'skipped',
+                    reason: '柜台可卖量=0（T+1/无真实持仓），跳过' }],
+      }],
+    })
+    const w = mount(Troubleshooting, {
+      global: { stubs: { RouterLink: RouterLinkStub } },
+    })
+    await flushPromises()
+    await w.find('[data-test="liquidate-open"]').trigger('click')
+    expect(w.find('[data-test="liquidate-mode-rules"]').element.checked).toBe(true)
+    await w.find('[data-test="liquidate-mode-counter"]').setValue()
+    await w.find('[data-test="liquidate-confirm-text"]').setValue('LIQUIDATE')
+    await w.find('[data-test="liquidate-confirm"]').trigger('click')
+    await flushPromises()
+    expect(mockLiquidateAllSessions).toHaveBeenCalledWith(
+      'LIQUIDATE', undefined, undefined, 'counter_available')
+    const fb = w.find('[data-test="ops-feedback"]').text()
+    expect(fb).toContain('受理 5 笔')
+    expect(fb).toContain('跳过 4 笔')
+    expect(fb).toContain('柜台可卖量=0')
+    w.unmount()
+  })
+
   it('TQ 闸覆盖失败时给出原因', async () => {
     mockGetTdxGateStatus.mockResolvedValue(_gate({
       minutes: 30, reason: '旧覆盖', operator: 'ops',

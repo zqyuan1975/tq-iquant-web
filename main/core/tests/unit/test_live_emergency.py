@@ -86,3 +86,43 @@ def test_liquidate_passes_dry_run_flag(db_session):
     assert engine.dry_run is True
     assert data["dry_run"] is True
     assert data["results"][0]["submitted"] == 1
+
+
+def test_liquidate_passes_counter_available_mode(db_session):
+    class _LiquidEngine:
+        def __init__(self):
+            self.clear_mode = None
+
+        def emergency_liquidate_all(self, reason=None, operator=None,
+                                    dry_run=False, clear_mode="rules"):
+            self.clear_mode = clear_mode
+            return {"submitted": 3, "blocked": 0, "deferred": 0,
+                    "errors": 0, "skipped": 2, "details": []}
+
+    engine = _LiquidEngine()
+    ok, data = live_service.liquidate_all(
+        db_session, "LIQUIDATE", "柜台清仓", {3: engine}, "tester",
+        clear_mode="counter_available")
+    assert ok is True
+    assert engine.clear_mode == "counter_available"
+    assert data["clear_mode"] == "counter_available"
+    assert data["results"][0]["skipped"] == 2
+
+
+def test_liquidate_rejects_unknown_clear_mode(db_session):
+    """非法 clear_mode 必须显式 400，不得静默回退按 rules 档执行。"""
+    called = []
+
+    class _LiquidEngine:
+        def emergency_liquidate_all(self, **kwargs):
+            called.append(kwargs)
+            return {"submitted": 0, "blocked": 0, "deferred": 0,
+                    "errors": 0, "skipped": 0, "details": []}
+
+    ok, err = live_service.liquidate_all(
+        db_session, "LIQUIDATE", "typo", {3: _LiquidEngine()},
+        clear_mode="counter_availble")
+    assert ok is False
+    assert err[0] == 400
+    assert "clear_mode" in err[1]
+    assert called == []

@@ -26,7 +26,10 @@ from core.engine.portfolio import Portfolio
 from core.engine.position import Position
 from core.engine.risk_manager import PortfolioRiskManager, StrategyRiskManager
 from core.engine.strategy_context import StrategyContext
-from core.models import Base, LiveDecisionEvent, LiveOrder
+from core.models import (
+    Base, LiveAccountPositionSnapshot, LiveAccountSnapshot,
+    LiveDecisionEvent, LiveOrder,
+)
 
 STOCK_A = "600000.SH"
 STOCK_B = "000001.SZ"
@@ -375,3 +378,139 @@ def test_dry_run_after_close_reports_deferred():
     assert _live_order_count(factory) == 0
     ev = _events(factory, gate="global_emergency_dry_run")[0]
     assert ev.result == "deferred" and ev.final_qty == 0
+
+
+# ---- 柜台可卖量一键清仓（clear_mode="counter_available"）--------------------
+
+def _seed_counter_snapshot(factory, rows):
+    """写入一份最新柜台账户快照：rows = [(code, quantity, available, price), ...]。"""
+    db = factory()
+    try:
+        snap = LiveAccountSnapshot(
+            live_session_id=1, engine="fake_bridge",
+            captured_at=CLOCK, created_at=CLOCK,
+            total_asset=Decimal("100000"), available_cash=Decimal("50000"),
+        )
+        for code, qty, avail, price in rows:
+            snap.positions.append(LiveAccountPositionSnapshot(
+                stock_code=code, quantity=qty, available_quantity=avail,
+                cost_price=Decimal("10"), current_price=Decimal(str(price)),
+            ))
+        db.add(snap)
+        db.commit()
+    finally:
+        db.close()
+
+
+def test_counter_available_uses_broker_qty_and_bypasses_virtual_t1():
+    """虚拟 T+1 可卖=0 但柜台真实可卖=300 → 按 300 整仓报出（非虚拟 1000）。"""
+    factory = _db_factory()
+    _seed_counter_snapshot(factory, [
+        (STOCK_A, 300, 300, 10.5),
+        (STOCK_B, 700, 700, 20.0),
+    ])
+    port, ctx = _portfolio()
+    ctx.positions[STOCK_A] = _position(STOCK_A, 1000)
+    ctx.positions[STOCK_B] = _position(STOCK_B, 700, cost=Decimal("20"))
+    engine, disp = _engine(factory, port)
+    engine._t1_checker.set_available_map({STOCK_A: 0, STOCK_B: 700})
+
+    result = engine.emergency_liquidate_all(
+        clear_mode="counter_available", reason="柜台清仓", operator="李四")
+
+    assert result["submitted"] == 2
+    assert {o.stock_code: o.quantity for o in disp.orders} == {
+        STOCK_A: 300, STOCK_B: 700}
+    events = _events(factory, gate="global_emergency_clear")
+    assert len(events) == 2
+    for ev in events:
+        assert ev.operator == "李四"
+        assert ev.result == "submitted"
+        assert ev.action == "liquidate_counter_available"
+        assert ev.final_qty == ev.requested_qty
+
+
+def test_counter_available_bypasses_inflight_and_dup_gates():
+    """清仓跨过平台在途/幂等门：仍有同向在途单时按柜台可卖量照常报出。"""
+    factory = _db_factory()
+    _seed_counter_snapshot(factory, [(STOCK_A, 200, 200, 10.0)])
+    port, ctx = _portfolio()
+    ctx.positions[STOCK_A] = _position(STOCK_A, 200)
+    engine, disp = _engine(factory, port)
+    db = factory()
+    try:
+        db.add(LiveOrder(
+            live_session_id=1, portfolio_strategy_id=1, strategy_id=1,
+            stock_code=STOCK_A, trade_type="sell", order_type="limit",
+            price=Decimal("10"), quantity=100, status="submitted",
+            bar_time=CLOCK,
+        ))
+        db.commit()
+    finally:
+        db.close()
+
+    result = engine.emergency_liquidate_all(clear_mode="counter_available")
+
+    assert result["submitted"] == 1
+    assert [o.quantity for o in disp.orders] == [200]
+
+
+def test_counter_available_skips_zero_or_missing_broker_qty():
+    """柜台可卖=0 或无快照的票跳过、不计入被拦，也不报单。"""
+    factory = _db_factory()
+    _seed_counter_snapshot(factory, [(STOCK_A, 200, 200, 10.0),
+                                     (STOCK_B, 700, 0, 20.0)])
+    port, ctx = _portfolio()
+    ctx.positions[STOCK_A] = _position(STOCK_A, 200)
+    ctx.positions[STOCK_B] = _position(STOCK_B, 700)
+    engine, disp = _engine(factory, port)
+
+    result = engine.emergency_liquidate_all(clear_mode="counter_available")
+
+    assert result["submitted"] == 1
+    assert result["blocked"] == 0
+    assert result["skipped"] == 1
+    assert [o.stock_code for o in disp.orders] == [STOCK_A]
+    status = {d["code"]: d for d in result["details"]}
+    assert status[STOCK_B]["status"] == "skipped"
+    assert "柜台可卖" in status[STOCK_B]["reason"]
+
+
+def test_counter_available_dry_run_zero_side_effects():
+    """清仓预演：按柜台可卖量判定但不发桥、不写单，审计标 dry-run。"""
+    factory = _db_factory()
+    _seed_counter_snapshot(factory, [(STOCK_A, 300, 300, 10.5)])
+    port, ctx = _portfolio()
+    ctx.positions[STOCK_A] = _position(STOCK_A, 1000)
+    engine, disp = _engine(factory, port)
+    engine._t1_checker.set_available_map({STOCK_A: 0})
+
+    result = engine.emergency_liquidate_all(
+        clear_mode="counter_available", dry_run=True, operator="王五")
+
+    assert result["submitted"] == 1
+    assert result["details"][0]["quantity"] == 300
+    assert disp.orders == []
+    assert _live_order_count(factory) == 0
+    evs = _events(factory, gate="global_emergency_clear_dry_run")
+    assert len(evs) == 1
+    assert evs[0].operator == "王五"
+    assert evs[0].action == "liquidate_counter_available_dry_run"
+    assert evs[0].archived_at is not None
+    assert _events(factory, gate="global_emergency_clear") == []
+
+
+def test_counter_available_after_close_is_deferred():
+    """非交易时段清仓同样顺延，不会报出废单。"""
+    factory = _db_factory()
+    _seed_counter_snapshot(factory, [(STOCK_A, 200, 200, 10.0)])
+    port, ctx = _portfolio()
+    ctx.positions[STOCK_A] = _position(STOCK_A, 200)
+    engine, disp = _engine(factory, port, clock=CLOCK_AFTER_CLOSE)
+
+    result = engine.emergency_liquidate_all(clear_mode="counter_available")
+
+    assert result["deferred"] == 1
+    assert result["submitted"] == 0
+    assert disp.orders == []
+    assert "顺延" in result["details"][0]["reason"]

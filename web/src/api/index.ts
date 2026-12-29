@@ -3065,13 +3065,15 @@ export interface EmergencyLiquidateResult {
   reason?: string | null
 }
 
-/** M2 一键全平（全部运行中会话；需 confirm=LIQUIDATE；operator 写审计）。 */
+/** M2 一键全平 / 一键清仓（全部运行中会话；需 confirm=LIQUIDATE；operator 写审计）。 */
 export async function liquidateAllSessions(
   confirm: string, reason?: string, operator?: string,
+  clearMode?: 'rules' | 'counter_available',
 ) {
   const res = await api.post<ApiResponse<EmergencyLiquidateResult>>(
     '/live/emergency/liquidate-all',
-    { confirm, ...(reason ? { reason } : {}), ...(operator ? { operator } : {}) })
+    { confirm, ...(reason ? { reason } : {}), ...(operator ? { operator } : {}),
+      ...(clearMode ? { clear_mode: clearMode } : {}) })
   return res.data.data
 }
 

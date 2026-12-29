@@ -1015,7 +1015,8 @@ def liquidate_all(data: Optional[dict] = None, db: Session = Depends(get_db)):
     payload = data or {}
     ok_flag, result = svc.liquidate_all(
         db, payload.get("confirm"), payload.get("reason"), _ENGINES,
-        payload.get("operator"), bool(payload.get("dry_run")))
+        payload.get("operator"), bool(payload.get("dry_run")),
+        payload.get("clear_mode") or "rules")
     if not ok_flag:
         return err(result[0], result[1])
     return ok(result)
