@@ -4024,6 +4024,27 @@ describe('LiveSessions — 会话级退出模式（与回测四模式同口径�
     w.unmount()
   })
 
+  it('编辑弹窗给出系统级「报单推送确认模式」入口，且勾选行统一排版', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([stoppedSession])
+    ;(getPortfolios as any).mockResolvedValue(mockPortfolios)
+    const w = mount(LiveSessions, {
+      global: { stubs: { RouterLink: { template: '<a :href="to"><slot /></a>', props: ['to'] } } },
+    })
+    await flushPromises()
+
+    await w.find('[data-test="session-edit-open"]').trigger('click')
+    await flushPromises()
+    const hint = w.find('[data-test="edit-push-mode-hint"]')
+    expect(hint.exists()).toBe(true)
+    expect(hint.text()).toContain('系统配置')
+    expect(hint.text()).toContain('batch_auto')
+    expect(hint.find('a').attributes('href')).toBe('/system')
+    // 三个普通勾选行统一用 .edit-check-row（避免勾选框贴滚动裁切边被吃左边框）
+    expect(w.findAll('[data-test="session-edit-modal"] .edit-check-row').length).toBeGreaterThanOrEqual(3)
+    expect(w.find('[data-test="session-edit-modal"] .opt-check').exists()).toBe(true)
+    w.unmount()
+  })
+
   it('编辑弹窗回填并可保存 G1 资金池强制约束开关（原仅 PUT API）', async () => {
     ;(getLiveSessions as any).mockResolvedValue([{
       ...stoppedSession,

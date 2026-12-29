@@ -5791,6 +5791,10 @@ onUnmounted(() => {
           会话运行中：名称立即生效；引擎 / 执行模式 / 资金池 / 外部信号 / 组合增删将在下次启动前应用，
           不影响当前正在跑的策略与持仓。
         </p>
+        <p class="baseline-preview edit-push-mode-hint" data-test="edit-push-mode-hint">
+          通达信「全部发送」报单模式属系统级配置（非会话字段）：<router-link to="/system">系统配置 → 报单推送确认模式</router-link>
+          选 <code>batch_auto</code> 后保存，再重启会话生效。
+        </p>
         <label>名称</label>
         <input v-model="editForm.name" data-field="edit-name" />
         <label>交易引擎</label>
@@ -5813,9 +5817,9 @@ onUnmounted(() => {
             {{ e.label }}
           </option>
         </select>
-        <label style="display:flex;align-items:center;gap:8px">
-          <input v-model="editForm.failover_enabled" type="checkbox" style="width:auto" data-field="edit-failover-enabled" />
-          主通道离线时提示切换备用通道（默认仅提示，实际切换需人工确认）
+        <label class="edit-check-row">
+          <input v-model="editForm.failover_enabled" type="checkbox" data-field="edit-failover-enabled" />
+          <span>主通道离线时提示切换备用通道（默认仅提示，实际切换需人工确认）</span>
         </label>
         <div v-if="editHealth" class="baseline-preview" data-test="channel-health">
           主通道 {{ editHealth.primary?.label || '—' }}：
@@ -5866,9 +5870,9 @@ onUnmounted(() => {
           <option value="risk_budget">风险预算（按 1/最大回撤分配）</option>
           <option value="priority">优先级池（按组合下单优先级分配）</option>
         </select>
-        <label v-if="editForm.capital_pool_mode !== 'off'" style="display:flex;align-items:center;gap:8px">
-          <input v-model="editForm.capital_pool_rebalance_enabled" type="checkbox" style="width:auto" />
-          每交易日首 bar 再平衡（只挪虚拟现金，不强制卖出）
+        <label v-if="editForm.capital_pool_mode !== 'off'" class="edit-check-row">
+          <input v-model="editForm.capital_pool_rebalance_enabled" type="checkbox" />
+          <span>每交易日首 bar 再平衡（只挪虚拟现金，不强制卖出）</span>
         </label>
         <label>外部信号文件路径<span class="label-note">（可选）</span></label>
         <input v-model="editForm.signal_file_path" placeholder="留空 = 走 TQ 公式计算信号；示例 D:\TDX\T0002\export\BDXH.txt" data-field="edit-signal-path" />
@@ -5934,9 +5938,9 @@ onUnmounted(() => {
             启动会被拒绝；请补齐后保存。
           </p>
         </template>
-        <label style="display:flex;align-items:center;gap:8px">
-          <input v-model="editForm.gate_recheck_on_execute" type="checkbox" style="width:auto" data-field="edit-gate-recheck" />
-          执行前重判门控（顺延次日单 / 盘前竞价单提交前再判一次，默认关）
+        <label class="edit-check-row">
+          <input v-model="editForm.gate_recheck_on_execute" type="checkbox" data-field="edit-gate-recheck" />
+          <span>执行前重判门控（顺延次日单 / 盘前竞价单提交前再判一次，默认关）</span>
         </label>
         <label>盘前集合竞价参数<span class="label-note">（会话级覆盖）</span></label>
         <select v-model="editForm.pre_open_auction_enabled" data-field="edit-pre-open-enabled">
@@ -5983,9 +5987,9 @@ onUnmounted(() => {
           绑定拼盘会同时清空「理论基准」的单回测绑定（三选一）；本身只影响对照与影子记录，
           不自动改变下单可用资金。需勾选下方开关才启用拼盘借据净额对买入可用与资金占比的强制约束。
         </p>
-        <label style="display:flex;gap:6px;align-items:center;margin:6px 0">
+        <label class="edit-check-row">
           <input v-model="editForm.capital_enforce_enabled" type="checkbox" data-test="edit-capital-enforce" />
-          启用资金池强制约束（G1，需已批准拼盘）
+          <span>启用资金池强制约束（G1，需已批准拼盘）</span>
         </label>
         <p style="font-size:12px;color:var(--ink-faint);margin:2px 0 8px">
           开启后拼盘借据净额影响买入可用与资金占比并触发对账阻断；关闭即释放借据、回到原资金口径。
@@ -6740,8 +6744,12 @@ onUnmounted(() => {
   color: var(--ink-soft);
 }
 /* 新建弹窗真实总资产预览 / 内联校验错误 */
-.baseline-preview { font-size: 12px; color: var(--ink-soft); margin: -6px 0 12px; }
+.baseline-preview { font-size: 12px; line-height: 1.6; color: var(--ink-soft); margin: -6px 0 12px; }
 .baseline-preview.warn { color: var(--orange, #e67e22); }
+/* 弹窗内容区首行提示/错误条不能带负 margin-top：会被 .modal-body 滚动容器上沿裁掉半行文字 */
+.modal-dense .modal-body > .baseline-preview:first-child,
+.modal-dense .modal-body > .form-error:first-child,
+.modal-dense .modal-body > .edit-push-mode-hint:first-child { margin-top: 0; }
 /* 资金基准来源横幅（2026-12-01）：回落组合 initial_capital 时红字显式提示 */
 .baseline-banner {
   display: flex; align-items: flex-start; justify-content: space-between; gap: 12px;
@@ -6772,7 +6780,38 @@ onUnmounted(() => {
 }
 .capability-chip.off { color: var(--ink-faint); opacity: .65; text-decoration: line-through; }
 .capability-hint { font-size: 12px; color: var(--ink-faint); margin: 2px 0 10px; }
-.form-error { font-size: 12px; color: var(--red); margin: -6px 0 12px; }
+.form-error { font-size: 12px; line-height: 1.6; color: var(--red); margin: -6px 0 12px; }
+/* 编辑会话弹窗：勾选框自绘四边完整（原生 UA 勾选框在弹窗滚动裁切边上左边框会被吃掉），
+   统一 16×16 方框 + 勾选态，且所有勾选行左边距一致，不与滚动容器边缘贴死。 */
+[data-test="session-edit-modal"] .modal-body { padding: 0 10px 0 6px; }
+[data-test="session-edit-modal"] input[type=checkbox]{
+  appearance:none;-webkit-appearance:none;
+  width:16px;height:16px;min-width:16px;flex:0 0 16px;
+  border:1.5px solid var(--line-strong);
+  border-radius:3px;
+  background:var(--card-bg);
+  margin:0;padding:0;
+  display:inline-grid;place-content:center;
+  cursor:pointer;
+  vertical-align:middle;
+}
+[data-test="session-edit-modal"] input[type=checkbox]:checked::before{
+  content:'';width:8px;height:4px;
+  border-left:2px solid var(--accent);border-bottom:2px solid var(--accent);
+  transform:rotate(-45deg) translate(.5px,-.5px);
+}
+[data-test="session-edit-modal"] .edit-check-row{
+  display:flex;align-items:flex-start;gap:10px;
+  margin:10px 0;padding-left:2px;
+  font-size:13px;line-height:1.5;color:var(--ink-soft);
+  cursor:pointer;
+}
+[data-test="session-edit-modal"] .edit-check-row input[type=checkbox]{margin-top:2px}
+[data-test="session-edit-modal"] .opt-grid{
+  grid-template-columns:18px minmax(0,1fr);column-gap:10px;padding-left:2px;
+}
+[data-test="session-edit-modal"] .opt-check{margin-top:3px}
+.edit-push-mode-hint{margin:-2px 0 12px;padding:6px 10px;border-left:2px solid var(--accent);background:var(--hover-bg)}
 /* 新建弹窗勾选项统一网格：勾选框 / 标题 / 说明三列对齐。
    说明文字与标题同列左对齐，避免相邻勾选项的说明被误读成下一项的注解。 */
 .opt-block { margin: 4px 0 12px; }
