@@ -315,6 +315,10 @@ export interface BacktestRecordItem {
   data_quality: DataQuality | null
   // 0021 E5：所属多组合回测批（拼盘成员），单组合为 null
   run_group_id: number | null
+  // walk-forward / 参数扰动子回测归属；列表接口不返回子记录，
+  // 显式输出 null 供续跑按钮门控（旧响应可能缺键，前端按 == null 判空）
+  walk_forward_run_id?: number | null
+  param_perturb_run_id?: number | null
   // 指增编排生成的卫星腿 → 关联指增运行 ID（可一键跳相对收益视图）
   index_enhancement_run_id?: number | null
   // 口径已过期（派生，不改历史数据）：非 exact 或参数快照缺 price_caliber_version
@@ -2271,6 +2275,89 @@ export async function deleteBacktestRecord(id: number) {
 export async function cancelBacktestRecord(id: number) {
   const res = await api.post<ApiResponse<{ record_id: number; cancel_requested: boolean }>>(
     `/backtest/records/${id}/cancel`)
+  return res.data.data
+}
+
+// ===== 回测续跑：起始日期不变、截止日期后调，只跑新增时期并接上原记录 =====
+export interface BacktestResumePrecheck {
+  ok: boolean
+  reason: string | null
+  info?: {
+    record_id: number
+    name: string
+    portfolio_strategy_id: number
+    start_date: string
+    end_date: string
+    cutoff_date: string
+    replay_trading_days: number
+    mode: 'checkpoint' | 'bounded_replay'
+    snapshot_count: number
+    trade_count: number
+  }
+}
+
+export interface BacktestResumeResult {
+  status: string
+  record_id: number
+  resume_mode: 'checkpoint' | 'bounded_replay'
+  start_date: string
+  from_end_date: string
+  end_date: string
+  cutoff_date: string
+  engine_start: string
+  seed_date: string | null
+  appended_snapshots: number
+  appended_trades: number
+  elapsed_seconds: number
+  warnings: string[]
+}
+
+export interface BacktestResumeStage {
+  key: string
+  label: string
+  status: 'pending' | 'running' | 'done' | 'skipped'
+  elapsed_seconds: number | null
+  percent: number | null
+  detail: string
+}
+
+export interface BacktestResumeProgress {
+  record_id: number
+  status: 'idle' | 'running' | 'completed' | 'failed'
+  mode?: 'checkpoint' | 'bounded_replay'
+  cutoff_date?: string
+  engine_start?: string
+  new_end_date?: string
+  started_at?: string
+  elapsed_seconds: number
+  error: string | null
+  stages: BacktestResumeStage[]
+}
+
+export async function precheckBacktestResume(id: number, endDate?: string) {
+  const res = await api.get<ApiResponse<BacktestResumePrecheck>>(
+    `/backtest/records/${id}/resume/precheck`, { params: end_date_param(endDate) })
+  return res.data.data
+}
+
+function end_date_param(endDate?: string) {
+  return endDate ? { end_date: endDate } : undefined
+}
+
+export async function resumeBacktestRecord(
+  id: number, endDate: string, replayTradingDays?: number,
+) {
+  const res = await api.post<ApiResponse<BacktestResumeResult>>(
+    `/backtest/records/${id}/resume`,
+    { end_date: endDate, replay_trading_days: replayTradingDays },
+    { timeout: 1800000 },
+  )
+  return res.data.data
+}
+
+export async function getBacktestResumeProgress(id: number) {
+  const res = await api.get<ApiResponse<BacktestResumeProgress>>(
+    `/backtest/records/${id}/resume/progress`)
   return res.data.data
 }
 

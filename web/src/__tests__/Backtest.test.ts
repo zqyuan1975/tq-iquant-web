@@ -68,6 +68,9 @@ vi.mock('../api', () => ({
   cancelBacktestRunGroup: vi.fn(),
   deleteBacktestRunGroup: vi.fn(),
   runMultiBacktest: vi.fn(),
+  precheckBacktestResume: vi.fn(),
+  resumeBacktestRecord: vi.fn(),
+  getBacktestResumeProgress: vi.fn(),
 }))
 
 // echarts 在 jsdom 下无真实 canvas，init 会失败 → mock 成最小桩
@@ -92,7 +95,8 @@ import {
   recomputePersistenceAnalysis, getStockPools, compareBacktestPools,
   compareBacktestRecords, sendUserBlock, replaySignals,
   listBacktestRunGroups, getBacktestRunGroupAggregate, runMultiBacktest,
-  deleteBacktestRunGroup,
+  deleteBacktestRunGroup, precheckBacktestResume, resumeBacktestRecord,
+  getBacktestResumeProgress,
 } from '../api'
 
 const scrollTargets: any[] = []
@@ -241,6 +245,122 @@ describe('Backtest.vue — 列表视图', () => {
     const w = mount(Backtest)
     await flushPromises()
     expect(w.findAll('button').filter(b => b.text().includes('查看')).length).toBe(2)
+  })
+
+  it('已完成单记录显示[续跑]按钮（旧响应缺子回测字段也能渲染）', async () => {
+    ;(precheckBacktestResume as any).mockResolvedValue({
+      ok: true, reason: null,
+      info: { record_id: 1, name: '回测A', portfolio_strategy_id: 1,
+        start_date: '2026-07-01', end_date: '2026-07-31', cutoff_date: '2026-07-30',
+        replay_trading_days: 60, mode: 'bounded_replay', snapshot_count: 3, trade_count: 2 },
+    })
+    const w = mount(Backtest)
+    await flushPromises()
+    const btns = w.findAll('[data-test="resume-backtest"]')
+    expect(btns.length).toBe(1)  // 仅 completed 的 #1，failed 的 #2 不显示
+    await btns[0].trigger('click')
+    await flushPromises()
+    expect(precheckBacktestResume).toHaveBeenCalledWith(1)
+    expect(w.find('[data-test="resume-modal"]').exists()).toBe(true)
+    expect(resumeBacktestRecord).toBeDefined()
+  })
+
+  it('续跑进行中显示分阶段进度与百分比', async () => {
+    ;(precheckBacktestResume as any).mockResolvedValue({
+      ok: true, reason: null,
+      info: { record_id: 1, name: '回测A', portfolio_strategy_id: 1,
+        start_date: '2026-07-01', end_date: '2026-07-31', cutoff_date: '2026-07-30',
+        replay_trading_days: 60, mode: 'bounded_replay', snapshot_count: 3, trade_count: 2 },
+    })
+    ;(getBacktestResumeProgress as any).mockResolvedValue({
+      record_id: 1, status: 'running', mode: 'bounded_replay',
+      cutoff_date: '2026-07-30', engine_start: '2026-05-06', new_end_date: '2026-08-05',
+      elapsed_seconds: 12.3, error: null,
+      stages: [
+        { key: 'guard', label: '口径守卫与接缝恢复', status: 'done', elapsed_seconds: 0.1, percent: null, detail: 'bounded_replay' },
+        { key: 'klines', label: '行情取数', status: 'done', elapsed_seconds: 8.0, percent: null, detail: '100 只' },
+        { key: 'signals', label: '信号缓存 / 基准 / 门控', status: 'done', elapsed_seconds: 1.2, percent: null, detail: '' },
+        { key: 'engine', label: '引擎回放（含新增段）', status: 'running', elapsed_seconds: null, percent: 42, detail: '2026-05-06 ~ 2026-08-05' },
+        { key: 'persist', label: '新增结果落库', status: 'pending', elapsed_seconds: null, percent: null, detail: '' },
+        { key: 'evaluation', label: '全期评估与派生分析', status: 'pending', elapsed_seconds: null, percent: null, detail: '' },
+      ],
+    })
+    let resolveResume: (v: any) => void = () => {}
+    ;(resumeBacktestRecord as any).mockImplementation(() => new Promise((r) => { resolveResume = r }))
+    vi.stubGlobal('confirm', () => true)
+    const w = mount(Backtest)
+    await flushPromises()
+    await w.find('[data-test="resume-backtest"]').trigger('click')
+    await flushPromises()
+    await w.find('[data-test="confirm-resume"]').trigger('click')
+    await flushPromises()
+    expect(getBacktestResumeProgress).toHaveBeenCalledWith(1)
+    const prog = w.find('[data-test="resume-progress"]')
+    expect(prog.exists()).toBe(true)
+    expect(prog.text()).toContain('42%')
+    expect(prog.text()).toContain('行情取数')
+    resolveResume({ status: 'completed', record_id: 1, resume_mode: 'bounded_replay',
+      start_date: '2026-07-01', from_end_date: '2026-07-31', end_date: '2026-08-05',
+      cutoff_date: '2026-07-30', engine_start: '2026-05-06', seed_date: null,
+      appended_snapshots: 4, appended_trades: 10, elapsed_seconds: 30, warnings: [] })
+    await flushPromises()
+    expect(w.find('[data-test="resume-progress"]').text()).toContain('行情取数')
+  })
+
+  it('续跑完成后列表截止日同步为新日期', async () => {
+    ;(precheckBacktestResume as any).mockResolvedValue({
+      ok: true, reason: null,
+      info: { record_id: 1, name: '回测A', portfolio_strategy_id: 1,
+        start_date: '2026-07-01', end_date: '2026-07-31', cutoff_date: '2026-07-30',
+        replay_trading_days: 60, mode: 'bounded_replay', snapshot_count: 3, trade_count: 2 },
+    })
+    ;(getBacktestResumeProgress as any).mockResolvedValue({
+      record_id: 1, status: 'idle', elapsed_seconds: 0, error: null, stages: [],
+    })
+    ;(resumeBacktestRecord as any).mockResolvedValue({
+      status: 'completed', record_id: 1, resume_mode: 'bounded_replay',
+      start_date: '2026-07-01', from_end_date: '2026-07-31', end_date: '2026-08-05',
+      cutoff_date: '2026-07-30', engine_start: '2026-05-06', seed_date: null,
+      appended_snapshots: 4, appended_trades: 10, elapsed_seconds: 30, warnings: [],
+    })
+    ;(getBacktestRecords as any).mockResolvedValue(
+      mockRecords.map(r => r.id === 1 ? { ...r, end_date: '2026-08-05' } : r))
+    vi.stubGlobal('confirm', () => true)
+    const w = mount(Backtest)
+    await flushPromises()
+    await w.find('[data-test="resume-backtest"]').trigger('click')
+    await flushPromises()
+    await w.find('.resume-modal input[type="date"]').setValue('2026-08-05')
+    await w.find('[data-test="confirm-resume"]').trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('2026-07-01 ~ 2026-08-05')
+    expect(w.text()).not.toContain('2026-07-01 ~ 2026-07-31')
+  })
+
+  it('续跑长连接断开但后端已完成时，刷新列表并按成功收尾', async () => {
+    ;(precheckBacktestResume as any).mockResolvedValue({
+      ok: true, reason: null,
+      info: { record_id: 1, name: '回测A', portfolio_strategy_id: 1,
+        start_date: '2026-07-01', end_date: '2026-07-31', cutoff_date: '2026-07-30',
+        replay_trading_days: 60, mode: 'bounded_replay', snapshot_count: 3, trade_count: 2 },
+    })
+    ;(getBacktestResumeProgress as any).mockResolvedValue({
+      record_id: 1, status: 'idle', elapsed_seconds: 0, error: null, stages: [],
+    })
+    ;(resumeBacktestRecord as any).mockRejectedValue(new Error('Network Error'))
+    ;(getBacktestRecords as any).mockResolvedValue(
+      mockRecords.map(r => r.id === 1 ? { ...r, end_date: '2026-08-05' } : r))
+    vi.stubGlobal('confirm', () => true)
+    const w = mount(Backtest)
+    await flushPromises()
+    await w.find('[data-test="resume-backtest"]').trigger('click')
+    await flushPromises()
+    await w.find('.resume-modal input[type="date"]').setValue('2026-08-05')
+    await w.find('[data-test="confirm-resume"]').trigger('click')
+    await flushPromises()
+    expect(w.text()).toContain('2026-07-01 ~ 2026-08-05')
+    expect(w.text()).toContain('续跑已在后端完成')
+    expect(w.text()).not.toContain('续跑失败')
   })
 
   it('每行含[删除]按钮，点击确认后调 deleteBacktestRecord 并刷新列表', async () => {

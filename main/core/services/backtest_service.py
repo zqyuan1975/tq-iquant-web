@@ -3205,7 +3205,8 @@ def recompute_evaluation(db: Session, record_id: int) -> Union[None, str, dict]:
     row = (
         db.query(BacktestEvaluation)
         .filter_by(backtest_record_id=record_id, target_type="portfolio")
-        .one_or_none()
+        .order_by(BacktestEvaluation.id)
+        .first()
     )
     if row is None:
         row = BacktestEvaluation(
@@ -3256,7 +3257,8 @@ def recompute_evaluation(db: Session, record_id: int) -> Union[None, str, dict]:
         ser = (
             db.query(BacktestEvaluation)
             .filter_by(backtest_record_id=record_id, target_type="strategy", target_id=sid)
-            .one_or_none()
+            .order_by(BacktestEvaluation.id)
+            .first()
         )
         if ser is None:
             ser = BacktestEvaluation(
@@ -4465,7 +4467,7 @@ def _with_returns(snaps: list, initial_capital=None) -> list:
 
 def _persist_result(
     db: Session, record_id: int, ps_id: int, result: dict, strategies: list,
-    initial_capital=None,
+    initial_capital=None, write_evaluations: bool = True,
 ) -> None:
     strategy_initials = _strategy_initial_capitals(strategies, initial_capital)
     for trade in result["trades"]:
@@ -4516,12 +4518,13 @@ def _persist_result(
             loan_model_version=snap.get("loan_model_version"),
         ))
     ev = result.get("evaluations") or {}
-    db.add(BacktestEvaluation(
-        backtest_record_id=record_id,
-        target_type="portfolio",
-        target_id=ps_id,
-        **{f: ev.get(f) for f in _EVALUATION_FIELDS},
-    ))
+    if write_evaluations:
+        db.add(BacktestEvaluation(
+            backtest_record_id=record_id,
+            target_type="portfolio",
+            target_id=ps_id,
+            **{f: ev.get(f) for f in _EVALUATION_FIELDS},
+        ))
 
     # ---- 策略层快照 + 评估 ----
     strategy_snaps = result.get("strategy_snapshots") or {}
@@ -4546,13 +4549,14 @@ def _persist_result(
                     if snap.get("positions") is not None else None
                 ),
             ))
-    for sid, sev in strategy_evals.items():
-        db.add(BacktestEvaluation(
-            backtest_record_id=record_id,
-            target_type="strategy",
-            target_id=sid,
-            **{f: sev.get(f) for f in _EVALUATION_FIELDS},
-        ))
+    if write_evaluations:
+        for sid, sev in strategy_evals.items():
+            db.add(BacktestEvaluation(
+                backtest_record_id=record_id,
+                target_type="strategy",
+                target_id=sid,
+                **{f: sev.get(f) for f in _EVALUATION_FIELDS},
+            ))
 
     # ---- 决策闸门事件（止损/止盈/熔断/资金不足/超仓…逐触发一条，调参可观测性）----
     for d in result.get("decisions") or []:
@@ -4741,6 +4745,10 @@ def _serialize_record(r: BacktestRecord) -> dict:
         "completed_at": r.completed_at.isoformat() if r.completed_at else None,
         # 0021 E5：拼盘/多组合批成员标记，供前端折叠与对比默认排除
         "run_group_id": getattr(r, "run_group_id", None),
+        # 回测续跑按钮门控：显式输出子回测归属（列表接口已过滤非空，
+        # 仍输出 None 以保持前后端字段契约稳定，避免前端 undefined === null 失配）
+        "walk_forward_run_id": getattr(r, "walk_forward_run_id", None),
+        "param_perturb_run_id": getattr(r, "param_perturb_run_id", None),
     }
     # 运行中进度（2026-12-14）：引擎逐 bar 上报 → 进程内表；仅 running 时输出，
     # 供前端显示「运行中 42%」。无进度（刚启动/非本进程发起的运行）时不出该键。
@@ -8912,6 +8920,21 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
             "reasons": verdict["reasons"],
             "min_ratio": float(rec.oos_gate_min_ratio),
         }
+
+    # 回测续跑检查点（2026-12-30）：落完整引擎状态，供下次「回测续跑」精确恢复，
+    # 只跑新增日期。失败只告警，绝不影响已完成回测结果。
+    try:
+        from core.services.backtest_resume import save_checkpoint
+        _last_snap = _dedup_daily_by_date(result.get("snapshots") or [])
+        if _last_snap:
+            _ckpt_params = json.loads(rec.params_snapshot or "{}")
+            save_checkpoint(
+                db, record_id, portfolio, _last_snap[-1]["snap_date"],
+                _ckpt_params, dividend_mode,
+                pending_orders=result.get("pending_orders"),
+                benchmark_data=benchmark_data)
+    except Exception:  # noqa: BLE001 - 检查点只为续跑提速，不影响结果
+        logger.warning("[回测#%s] 续跑检查点落盘失败（忽略）", record_id, exc_info=True)
 
     return {
         "record_id": record_id,

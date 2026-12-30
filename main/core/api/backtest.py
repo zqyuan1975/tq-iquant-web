@@ -483,6 +483,65 @@ def cancel_record(record_id: int, db: Session = Depends(get_db)):
     return ok({"record_id": record_id, "cancel_requested": True})
 
 
+class ResumeBacktestRequest(BaseModel):
+    """回测续跑请求：起始日期不变，截止日期后调；只跑新增时期并接上原记录。"""
+    end_date: date
+    # 可选：历史无检查点时有界回放的交易日数（None=跟随 config 默认 60）
+    replay_trading_days: Optional[int] = None
+
+
+@router.get("/records/{record_id}/resume/precheck")
+def preview_resume(record_id: int, end_date: Optional[date] = None,
+                   db: Session = Depends(get_db)):
+    """续跑只读预检：口径守卫、接续模式、预计回放天数、当前截止日与快照数。"""
+    from core.services.backtest_resume import check_resume_eligibility
+    return ok(check_resume_eligibility(db, record_id, end_date))
+
+
+@router.get("/records/{record_id}/resume/progress")
+def resume_progress(record_id: int):
+    """续跑分阶段进度（进程内内存态，仅供前端弹窗展示；不影响回测结果）。"""
+    from core.services.backtest_resume import get_resume_progress
+    return ok(get_resume_progress(record_id))
+
+
+@router.post("/records/{record_id}/resume")
+def resume_record(record_id: int, req: ResumeBacktestRequest,
+                  db: Session = Depends(get_db)):
+    """原地延长已完成回测的截止日：只计算新增时期并追加到原记录。
+
+    与全量回测共用并发槽（默认 1）；口径/配置变化或实盘占用返回 409，
+    失败/取消不写任何部分结果，原记录保持 completed + 原 end_date。
+    """
+    from core.services.backtest_resume import check_resume_eligibility, run_resume
+    pre = check_resume_eligibility(db, record_id, req.end_date)
+    if not pre["ok"]:
+        return err(409, pre["reason"])
+    if req.replay_trading_days is not None and not (1 <= req.replay_trading_days <= 250):
+        return err(400, "replay_trading_days 须在 [1, 250] 区间")
+    if not _try_acquire_slot():
+        raise HTTPException(
+            status_code=409,
+            detail="回测正在进行中，请等待当前回测完成后再续跑（已达并发上限）",
+        )
+    try:
+        payload = _run_p2(run_resume, db, record_id, req.end_date,
+                          req.replay_trading_days)
+        if isinstance(payload, dict) and payload.get("status") == "failed":
+            return err(409, payload.get("error") or "续跑失败")
+        return ok(payload)
+    except TDXLockTimeout as exc:
+        return _tq_channel_busy_error(exc)
+    except TdxTaskBlocked as exc:
+        return err(409, str(exc))
+    except MarketGateUnavailableError as exc:
+        return err(400, str(exc))
+    except ValueError as exc:
+        return err(400, str(exc))
+    finally:
+        _release_slot()
+
+
 @router.post("/records/{record_id}/crisis-alpha/recompute")
 def recompute_record_crisis_alpha(record_id: int, db: Session = Depends(get_db)):
     result = _run_p2(_svc_recompute_crisis_alpha, db, record_id)

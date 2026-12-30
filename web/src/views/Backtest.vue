@@ -6,7 +6,8 @@ import { useTdxGate } from '../composables/useTdxGate'
 import {
   getBacktestRecords, getBacktestDetail, runBacktest, getPortfolios,
   deleteBacktestRecord, recomputeCrisisAlpha, recomputeMarketRegime,
-  cancelBacktestRecord,
+  cancelBacktestRecord, precheckBacktestResume, resumeBacktestRecord,
+  getBacktestResumeProgress,
   recomputeRobustness, getStockPools, compareBacktestPools,
   recomputeValidation, recomputeEvaluation,
   compareBacktestRecords,
@@ -22,6 +23,7 @@ import {
   runMultiBacktest,
 } from '../api'
 import type {
+  BacktestResumePrecheck, BacktestResumeResult, BacktestResumeProgress,
   BacktestRecordItem, BacktestDetailItem, PortfolioItem,
   BacktestCompareResult,
   BacktestCompareItem,
@@ -845,20 +847,29 @@ function poolName(id: number) {
   return portfolios.value.find(p => p.id === id)?.name || `#${id}`
 }
 
+let loadSeq = 0
+function syncRecordRow(id: number, patch: Partial<BacktestRecordItem>) {
+  const idx = records.value.findIndex((r) => r.id === id)
+  if (idx >= 0) records.value[idx] = { ...records.value[idx], ...patch }
+}
+
 async function load() {
   errorMsg.value = ''
+  const seq = ++loadSeq
   try {
     const [recs, ps] = await Promise.all([
       getBacktestRecords(),
       getPortfolios().catch(() => []),
     ])
-    records.value = recs
+    if (seq !== loadSeq) return
+    records.value = [...recs]
     portfolios.value = ps
   } catch (e) {
+    if (seq !== loadSeq) return
     errorMsg.value = '加载失败：' + errMsg(e)
     records.value = []
   } finally {
-    loading.value = false
+    if (seq === loadSeq) loading.value = false
   }
 }
 
@@ -870,7 +881,10 @@ function syncRunPoll() {
   const running = records.value.some(r => r.status === 'running')
   if (running && !runPollTimer) {
     runPollTimer = setInterval(() => {
-      getBacktestRecords().then(r => { records.value = r }).catch(() => {})
+      const seq = loadSeq
+      getBacktestRecords().then(r => {
+        if (seq === loadSeq) records.value = [...r]
+      }).catch(() => {})
     }, 5000)
   } else if (!running && runPollTimer) {
     clearInterval(runPollTimer)
@@ -884,7 +898,7 @@ const recordCompareSelected = ref<number[]>([])
 // 0021 E5：拼盘/多组合批成员默认不参与单记录对比，避免成员与聚合重复计数
 const recordCompareIncludeMembers = ref(false)
 const memberRecordIds = computed(() => new Set(
-  records.value.filter(r => r.run_group_id !== null).map(r => r.id)))
+  records.value.filter(r => r.run_group_id != null).map(r => r.id)))
 watch(recordCompareIncludeMembers, (include) => {
   if (include) return
   recordCompareSelected.value = recordCompareSelected.value
@@ -2413,6 +2427,9 @@ async function openDetail(id: number) {
     }
   }
   currentRecord.value = detail.value?.record || null
+  if (currentRecord.value?.end_date) {
+    syncRecordRow(id, { end_date: currentRecord.value.end_date })
+  }
   capitalDerive.value = null
   capitalDeriveError.value = ''
   capitalDeriveNotDerivable.value = ''
@@ -3245,6 +3262,133 @@ async function onCancel(id: number) {
     const next = { ...canceling.value }
     delete next[id]
     canceling.value = next
+  }
+}
+
+// ===== 回测续跑：起始日期不变、截止日期后调，只跑新增时期并接上原记录 =====
+const showResumeModal = ref(false)
+const resumeRecordId = ref<number | null>(null)
+const resumePrecheck = ref<BacktestResumePrecheck | null>(null)
+const resumePrecheckErr = ref('')
+const resumeEndDate = ref('')
+const resumeBusy = ref(false)
+const resumeResult = ref<BacktestResumeResult | null>(null)
+const resumeProgress = ref<BacktestResumeProgress | null>(null)
+const resumeNotice = ref('')
+const resumeErr = ref('')
+let resumePollTimer: ReturnType<typeof setInterval> | null = null
+
+function stopResumeProgressPoll() {
+  if (resumePollTimer) { clearInterval(resumePollTimer); resumePollTimer = null }
+}
+
+function resumeStageText(status: string): string {
+  return status === 'done' ? '完成'
+    : status === 'running' ? '进行中'
+      : status === 'skipped' ? '未执行' : '等待'
+}
+
+function resumeSecText(v: number | null | undefined): string {
+  return v === null || v === undefined ? '' : `${Number(v).toFixed(1)}s`
+}
+
+function todayIso(): string {
+  const d = new Date()
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+}
+
+function nextDayIso(iso: string): string {
+  const d = new Date(iso + 'T00:00:00')
+  d.setDate(d.getDate() + 1)
+  const p = (n: number) => String(n).padStart(2, '0')
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`
+}
+
+async function openResumeModal(r: BacktestRecordItem) {
+  stopResumeProgressPoll()
+  showResumeModal.value = true
+  resumeRecordId.value = r.id
+  resumePrecheck.value = null
+  resumePrecheckErr.value = ''
+  resumeResult.value = null
+  resumeProgress.value = null
+  resumeNotice.value = ''
+  resumeErr.value = ''
+  const endIso = r.end_date || todayIso()
+  resumeEndDate.value = todayIso() > endIso ? todayIso() : nextDayIso(endIso)
+  try {
+    resumePrecheck.value = await precheckBacktestResume(r.id)
+  } catch (e) {
+    resumePrecheckErr.value = errMsg(e)
+  }
+}
+
+function closeResumeModal() {
+  if (resumeBusy.value) return
+  stopResumeProgressPoll()
+  showResumeModal.value = false
+  resumeRecordId.value = null
+  resumePrecheck.value = null
+  resumeResult.value = null
+  resumeProgress.value = null
+  resumeNotice.value = ''
+}
+
+async function submitResume() {
+  if (resumeRecordId.value === null || !resumePrecheck.value?.ok) return
+  const info = resumePrecheck.value.info
+  if (!resumeEndDate.value || (info && resumeEndDate.value <= info.end_date)) {
+    resumeErr.value = '新截止日期必须晚于原截止日期'
+    return
+  }
+  if (!confirm(
+    `确认续跑 #${resumeRecordId.value}「${info?.name || ''}」？\n\n`
+    + `起始日 ${info?.start_date || ''} 不变，截止日 ${info?.end_date || ''} → ${resumeEndDate.value}。\n`
+    + '只在原记录末尾追加新增日期的快照/成交/决策，并重算全期评估与派生分析；失败不改动原记录。'
+  )) return
+  resumeBusy.value = true
+  resumeErr.value = ''
+  resumeResult.value = null
+  resumeProgress.value = null
+  resumeNotice.value = ''
+  const rid = resumeRecordId.value
+  stopResumeProgressPoll()
+  const pollProgress = async () => {
+    try {
+      const p = await getBacktestResumeProgress(rid)
+      if (resumeRecordId.value === rid) resumeProgress.value = p
+    } catch { /* 进度轮询失败不影响续跑主请求 */ }
+  }
+  void pollProgress()
+  resumePollTimer = setInterval(pollProgress, 2000)
+  let resumeSent = false
+  try {
+    resumeSent = true
+    const result = await resumeBacktestRecord(rid, resumeEndDate.value)
+    resumeResult.value = result
+    // 先按返回结果同步列表行，再刷新全表；即便全表刷新失败，列表也立即是新的
+    syncRecordRow(rid, { end_date: result.end_date, status: 'completed' })
+    await load()
+    if (currentRecord.value?.id === rid) {
+      await openDetail(rid)
+    }
+  } catch (e) {
+    resumeErr.value = errMsg(e)
+    if (resumeSent) {
+      // 长耗时 POST 可能因连接中断丢失响应，但后端往往已提交成功；
+      // 主动刷新列表核对，截止日已更新则按成功收尾，避免列表/详情不一致。
+      await load()
+      const row = records.value.find((r) => r.id === rid)
+      if (row?.end_date === resumeEndDate.value) {
+        resumeErr.value = ''
+        resumeNotice.value = `续跑已在后端完成：截止日已更新为 ${resumeEndDate.value}，列表已同步。`
+      }
+    }
+  } finally {
+    stopResumeProgressPoll()
+    await pollProgress()
+    resumeBusy.value = false
   }
 }
 
@@ -4402,6 +4546,7 @@ onUnmounted(() => {
   disposeNavReselect = null
   stopPRefresh()
   if (runPollTimer) { clearInterval(runPollTimer); runPollTimer = null }
+  stopResumeProgressPoll()
   disposeAllCharts()
 })
 
@@ -4767,13 +4912,13 @@ watch(theme, () => {
           <tr v-for="r in records" :key="r.id">
             <td>
               <input type="checkbox" :value="r.id" v-model="recordCompareSelected"
-                     :disabled="r.status !== 'completed' || (!recordCompareIncludeMembers && r.run_group_id !== null)"
-                     :title="r.run_group_id !== null ? '拼盘成员默认不参与对比，可勾选上方「含拼盘成员」' : '勾选参与横向对比'" />
+                     :disabled="r.status !== 'completed' || (!recordCompareIncludeMembers && r.run_group_id != null)"
+                     :title="r.run_group_id != null ? '拼盘成员默认不参与对比，可勾选上方「含拼盘成员」' : '勾选参与横向对比'" />
             </td>
             <td style="color:var(--ink-faint)">#{{ r.id }}</td>
             <td>
               {{ r.name }}
-              <span v-if="r.run_group_id !== null" class="badge badge-blue" style="margin-left:6px"
+              <span v-if="r.run_group_id != null" class="badge badge-blue" style="margin-left:6px"
                     :title="`所属运行组 #${r.run_group_id}`">拼盘成员</span>
               <span v-if="r.caliber_stale" class="badge badge-red" style="margin-left:6px"
                     :title="r.caliber_stale_reason || '口径已过期'">口径已过期</span>
@@ -4810,6 +4955,10 @@ watch(theme, () => {
             </td>
             <td>
               <button @click="openDetail(r.id)" class="btn btn-sm btn-primary" :disabled="r.status !== 'completed'">查看</button>
+              <button v-if="r.status === 'completed' && r.run_group_id == null && r.walk_forward_run_id == null && r.param_perturb_run_id == null"
+                      @click="openResumeModal(r)" class="btn btn-sm" style="margin-left:6px"
+                      data-test="resume-backtest"
+                      title="起始日期不变、截止日期后调，只跑新增时期并接上原记录">续跑</button>
               <RouterLink v-if="r.index_enhancement_run_id"
                           :to="{ path: '/index-enhancement', query: { run: String(r.index_enhancement_run_id) } }"
                           class="btn btn-sm" style="margin-left:6px"
@@ -4824,6 +4973,88 @@ watch(theme, () => {
         </tbody>
       </table>
       <div v-if="records.length === 0" class="empty-state"><p>暂无回测记录，点右上[+发起回测]</p></div>
+    </div>
+
+    <!-- 回测续跑 Modal -->
+    <div v-if="showResumeModal" class="modal-overlay resume-modal" @click.self="closeResumeModal" data-test="resume-modal">
+      <div class="modal-content">
+        <div class="rs-head">
+          <h3>回测续跑（延长截止日）</h3>
+          <span class="rs-sub">起始日期不变，只补算新增区间</span>
+        </div>
+        <div class="modal-body">
+          <div v-if="resumePrecheckErr" class="rs-alert rs-alert--err">预检失败：{{ resumePrecheckErr }}</div>
+          <template v-else-if="resumePrecheck">
+            <div v-if="!resumePrecheck.ok" class="rs-alert rs-alert--err">
+              <b>不可续跑</b>：{{ resumePrecheck.reason }}
+            </div>
+            <template v-else-if="resumePrecheck.info">
+              <div class="rs-card">
+                <div class="rs-card-title">原回测信息</div>
+                <table class="rs-kv">
+                  <tbody>
+                    <tr><th>记录</th><td>#{{ resumePrecheck.info.record_id }} {{ resumePrecheck.info.name }}</td></tr>
+                    <tr><th>起始日期</th><td>{{ resumePrecheck.info.start_date }}<span class="rs-tag">锁定不变</span></td></tr>
+                    <tr><th>原截止日</th><td>{{ resumePrecheck.info.end_date }}</td></tr>
+                    <tr><th>末个快照日</th><td>{{ resumePrecheck.info.cutoff_date }}<span class="rs-hint">新增段从次一交易日起</span></td></tr>
+                    <tr><th>接续模式</th><td>
+                      {{ resumePrecheck.info.mode === 'checkpoint' ? '严格检查点（精确恢复，只跑新增段）'
+                        : `有界回放（按历史快照+成交重建账本，尾部回放 ${resumePrecheck.info.replay_trading_days} 个交易日恢复在途单/风控状态，回放段不落库）` }}
+                    </td></tr>
+                    <tr><th>原结果</th><td>{{ resumePrecheck.info.snapshot_count }} 个交易日快照 / {{ resumePrecheck.info.trade_count }} 笔成交</td></tr>
+                  </tbody>
+                </table>
+              </div>
+              <div class="rs-end">
+                <label>新截止日期</label>
+                <input v-model="resumeEndDate" type="date" :min="nextDayIso(resumePrecheck.info.end_date)" :max="todayIso()" />
+                <button class="btn btn-sm" @click="resumeEndDate = todayIso()">到今天</button>
+              </div>
+              <p class="rs-note">
+                原地延长原记录：历史快照/成交/决策保持不变，只追加截止日之后的新增结果，随后按全期重算评估、日收益与派生分析。
+                若策略参数、池成分或口径已变化，后端会直接拒绝续跑并要求整段重跑；异常/取消不写任何部分结果。
+              </p>
+              <div v-if="resumeProgress && resumeProgress.stages.length && resumeProgress.status !== 'idle'"
+                   class="rs-progress" data-test="resume-progress">
+                <div class="rs-progress-head">
+                  <span>执行进度 · {{ resumeProgress.mode === 'checkpoint' ? '严格检查点' : '有界回放' }}</span>
+                  <span class="rs-progress-elapsed">累计 {{ resumeSecText(resumeProgress.elapsed_seconds) }}</span>
+                </div>
+                <div v-if="resumeProgress.engine_start" class="rs-progress-sub">
+                  引擎区间 {{ resumeProgress.engine_start }} ~ {{ resumeProgress.new_end_date }}（回放段不落库）
+                </div>
+                <ol class="rs-stages">
+                  <li v-for="s in resumeProgress.stages" :key="s.key"
+                      class="rs-stage" :class="'rs-stage--' + s.status">
+                    <div class="rs-stage-row">
+                      <span class="rs-stage-dot"></span>
+                      <span class="rs-stage-label">{{ s.label }}</span>
+                      <span v-if="s.percent !== null && s.status === 'running'" class="rs-stage-pct">{{ s.percent }}%</span>
+                      <span v-if="s.elapsed_seconds !== null" class="rs-stage-sec">{{ resumeSecText(s.elapsed_seconds) }}</span>
+                      <span class="rs-stage-state">{{ resumeStageText(s.status) }}</span>
+                    </div>
+                    <div v-if="s.detail && (s.status === 'running' || s.status === 'done')" class="rs-stage-detail">{{ s.detail }}</div>
+                  </li>
+                </ol>
+              </div>
+              <div v-if="resumeErr" class="rs-alert rs-alert--err">续跑失败：{{ resumeErr }}</div>
+              <div v-if="resumeResult" class="rs-alert rs-alert--ok">
+                续跑完成（{{ resumeResult.resume_mode }}）：新增 {{ resumeResult.appended_snapshots }} 个交易日 /
+                {{ resumeResult.appended_trades }} 笔成交，耗时 {{ resumeResult.elapsed_seconds }}s；区间现已延至 {{ resumeResult.end_date }}。
+              </div>
+              <div v-if="resumeNotice" class="rs-alert rs-alert--ok">{{ resumeNotice }}</div>
+              <div class="rs-actions">
+                <button class="btn" @click="closeResumeModal" :disabled="resumeBusy">关闭</button>
+                <button class="btn btn-primary" data-test="confirm-resume"
+                        @click="submitResume" :disabled="resumeBusy || !resumeEndDate || resumeEndDate <= resumePrecheck.info.end_date">
+                  {{ resumeBusy ? '续跑中（只算新增段，请等待）…' : '确认续跑' }}
+                </button>
+              </div>
+            </template>
+          </template>
+          <div v-else class="rs-loading">正在核验口径守卫…</div>
+        </div>
+      </div>
     </div>
 
     <!-- K2 多记录横向对比 Modal -->
@@ -9772,4 +10003,95 @@ watch(theme, () => {
 .participation-row--warn { margin-top: 8px; color: var(--gold); }
 .participation-table { margin-top: 4px; }
 .participation-table td, .participation-table th { font-variant-numeric: tabular-nums; }
+/* 回测续跑弹窗：定宽两列键值卡 + 行内日期控件。
+   全局 .modal-content input{width:100%} 会把日期输入撑满整行，挤得「到今天」按钮竖排；
+   独立作用域仅作用于续跑弹窗，不影响其他弹窗与回放摘要 .rs-label。 */
+.resume-modal .modal-content { width: min(600px, 100%); }
+.resume-modal .rs-head {
+  display: flex; align-items: baseline; justify-content: space-between; gap: 10px;
+  padding-bottom: 10px; border-bottom: 1px solid var(--line);
+}
+.resume-modal .rs-head h3 { margin: 0; }
+.resume-modal .rs-sub { font-size: 12px; color: var(--ink-soft); white-space: nowrap; }
+.resume-modal .rs-card {
+  border: 1px solid var(--line); border-radius: var(--radius);
+  background: var(--hover-bg); padding: 6px 14px 10px; margin-bottom: 14px;
+}
+.resume-modal .rs-card-title {
+  font-size: 12px; font-weight: 600; color: var(--ink-soft); padding: 4px 0 2px;
+}
+.resume-modal .rs-kv { width: 100%; border-collapse: collapse; font-size: 13px; }
+.resume-modal .rs-kv th, .resume-modal .rs-kv td {
+  padding: 7px 0; border-top: 1px solid var(--line);
+  text-align: left; vertical-align: top; line-height: 1.55;
+}
+.resume-modal .rs-kv tr:first-child th, .resume-modal .rs-kv tr:first-child td { border-top: none; }
+.resume-modal .rs-kv th {
+  width: 96px; white-space: nowrap; color: var(--ink-soft);
+  font-weight: 500; padding-right: 12px;
+}
+.resume-modal .rs-kv td { color: var(--ink); font-variant-numeric: tabular-nums; }
+.resume-modal .rs-tag {
+  display: inline-block; margin-left: 8px; padding: 1px 6px;
+  border: 1px solid var(--line); border-radius: 4px;
+  font-size: 11px; color: var(--ink-soft); vertical-align: 1px;
+}
+.resume-modal .rs-hint { margin-left: 8px; font-size: 12px; color: var(--ink-soft); }
+.resume-modal .rs-end { display: flex; align-items: center; gap: 10px; padding: 2px 0; }
+.resume-modal .rs-end > label {
+  margin: 0; flex: 0 0 auto; white-space: nowrap;
+  font-size: 13px; font-weight: 500; color: var(--ink-soft);
+}
+.resume-modal .rs-end > input[type=date] {
+  flex: 1 1 auto; min-width: 0; width: auto; margin: 0;
+}
+.resume-modal .rs-end > .btn { flex: 0 0 auto; white-space: nowrap; }
+.resume-modal .rs-note {
+  margin: 12px 0; padding: 9px 12px; border-radius: var(--radius);
+  background: var(--hover-bg); font-size: 12px; line-height: 1.7; color: var(--ink-soft);
+}
+.resume-modal .rs-alert {
+  margin: 10px 0; padding: 9px 12px; border-radius: var(--radius);
+  background: var(--hover-bg); font-size: 13px; line-height: 1.6;
+}
+.resume-modal .rs-alert--err { color: var(--red); }
+.resume-modal .rs-alert--ok { color: var(--green); }
+.resume-modal .rs-loading { padding: 16px 0; color: var(--ink-soft); font-size: 13px; }
+.resume-modal .rs-progress {
+  border: 1px solid var(--line); border-radius: var(--radius);
+  background: var(--hover-bg); padding: 10px 14px; margin: 12px 0;
+}
+.resume-modal .rs-progress-head {
+  display: flex; justify-content: space-between; align-items: baseline;
+  font-size: 13px; font-weight: 600; color: var(--ink);
+}
+.resume-modal .rs-progress-elapsed {
+  font-size: 12px; font-weight: 500; color: var(--ink-soft);
+  font-variant-numeric: tabular-nums;
+}
+.resume-modal .rs-progress-sub { margin-top: 4px; font-size: 12px; color: var(--ink-soft); }
+.resume-modal .rs-stages { list-style: none; margin: 8px 0 0; padding: 0; }
+.resume-modal .rs-stage { border-top: 1px solid var(--line); padding: 5px 0; }
+.resume-modal .rs-stage:first-child { border-top: none; }
+.resume-modal .rs-stage-row { display: flex; align-items: baseline; gap: 8px; font-size: 12px; }
+.resume-modal .rs-stage-dot {
+  width: 7px; height: 7px; border-radius: 50%; flex: 0 0 auto;
+  background: var(--ink-soft); opacity: .45; align-self: center;
+}
+.resume-modal .rs-stage--running .rs-stage-dot { background: var(--accent); opacity: 1; }
+.resume-modal .rs-stage--done .rs-stage-dot { background: var(--green); opacity: 1; }
+.resume-modal .rs-stage-label { flex: 1 1 auto; color: var(--ink); }
+.resume-modal .rs-stage--pending .rs-stage-label,
+.resume-modal .rs-stage--skipped .rs-stage-label { color: var(--ink-soft); }
+.resume-modal .rs-stage-pct { color: var(--accent); font-variant-numeric: tabular-nums; }
+.resume-modal .rs-stage-sec {
+  color: var(--ink-soft); font-variant-numeric: tabular-nums;
+  min-width: 42px; text-align: right;
+}
+.resume-modal .rs-stage-state { color: var(--ink-soft); width: 42px; text-align: right; }
+.resume-modal .rs-stage-detail { margin: 2px 0 0 15px; font-size: 11px; color: var(--ink-soft); }
+.resume-modal .rs-actions {
+  display: flex; justify-content: flex-end; gap: 8px;
+  margin-top: 14px; padding-top: 12px; border-top: 1px solid var(--line);
+}
 </style>

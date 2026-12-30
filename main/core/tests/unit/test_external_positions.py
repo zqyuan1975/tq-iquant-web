@@ -163,7 +163,11 @@ def test_external_positions_drops_unnormalizable_symbol():
     assert live_service.engine_external_positions(eng) == []
 
 
-def test_session_positions_stopped_replay_strategy_only():
+def test_session_positions_stopped_replay_strategy_only(monkeypatch):
+    # 隔离本机运行态快照文件（data/runtime/live_session_positions_2.json 等），
+    # 本例只验证无快照时的 live_trades 离线重放口径。
+    monkeypatch.setattr(live_service, "load_session_position_snapshot",
+                        lambda *a, **kw: None)
     db = _db()
     db.add(LiveSession(id=2, name="s2", mode="simulation", status="stopped",
                        engine="tdx"))

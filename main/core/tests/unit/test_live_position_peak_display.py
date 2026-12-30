@@ -2,6 +2,7 @@
 from datetime import datetime
 from decimal import Decimal
 
+import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
@@ -10,6 +11,13 @@ from core.engine.position import Position
 from core.models import Base, LivePositionPeak, LiveSession, LiveTrade
 from core.services import live_service
 from tq_iquant_shared.constants import TradeType
+
+
+@pytest.fixture(autouse=True)
+def _isolate_runtime_position_snapshot(monkeypatch):
+    """不读取本机运行态快照文件（data/runtime/live_session_positions_*.json）。"""
+    monkeypatch.setattr(live_service, "load_session_position_snapshot",
+                        lambda *a, **kw: None)
 
 
 def _db():
