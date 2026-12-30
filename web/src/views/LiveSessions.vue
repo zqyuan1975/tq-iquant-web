@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { ref, computed, onMounted, onUnmounted, watch } from 'vue'
+import { ref, reactive, computed, onMounted, onUnmounted, watch } from 'vue'
 import { formatEvent, nextEventId, EVENT_TYPE_COLOR, EVENT_TYPE_LABEL, tradeTypeLabel, ORDER_STATUS_LABEL, gateLabel, LAYER_LABEL, ACTION_LABEL, channelStateLabel, channelBadgeState, RECOVERY_EVENT_TYPES, type LiveEvent } from '../utils/liveEvents'
 import {
   orderHistoryToRows, upsertOrderRow,
@@ -17,6 +17,7 @@ import {
 } from '../utils/liveWorkbench'
 import {
   getLiveOrders, getLiveTrades, getLivePositions, getLiveDecisions, getLiveSignals, getPortfolios,
+  getCounterPositionSync, forceCounterPositionSync, type CounterPositionSyncState,
   getDailyRiskJudgements, type DailyRiskJudgementData,
   adjustLivePosition, getLiveReconciliationDiffs, resolveLiveReconciliationDiff,
   getEmergencyState, pauseAllSessions, resumeAllSessions, type EmergencyState,
@@ -54,6 +55,7 @@ import {
 } from '../api'
 import PageHeader from '../components/PageHeader.vue'
 import ApprovalPanel from '../components/ApprovalPanel.vue'
+import ListFoldBar from '../components/ListFoldBar.vue'
 import MinuteObservability from '../components/MinuteObservability.vue'
 import { deriveBlockCode } from '../utils/blockCode'
 import ExternalSignalPanel from '../components/ExternalSignalPanel.vue'
@@ -656,6 +658,32 @@ const LOG_CAP = 200
 
 // ---- B4b: 工作台（持仓/委托/成交/决策拦截/预警信号）----
 const positions = ref<PositionRow[]>([])
+// 投资平台 ↔ 交易引擎柜台持仓对照（3 分钟定时 + 委托前强制 + 15:35 盘后强制写回；仅运行中在线引擎）
+const counterSync = ref<CounterPositionSyncState | null>(null)
+const counterSyncBusy = ref(false)
+async function loadCounterSync(id: number) {
+  try {
+    if (activeSessionId !== id) return
+    counterSync.value = await getCounterPositionSync(id)
+  } catch { counterSync.value = null }
+}
+async function triggerCounterSync() {
+  const id = activeSessionId
+  if (id === null || counterSyncBusy.value) return
+  counterSyncBusy.value = true
+  try {
+    const res = await forceCounterPositionSync(id)
+    if (res.state) counterSync.value = res.state
+    await loadHistory(id)
+    if (res.ok === false) {
+      window.alert(res.reason || '柜台持仓对照未执行（引擎未启动或读取失败）')
+    }
+  } catch (e: any) {
+    window.alert(e?.response?.data?.message || e?.message || '立即对照失败，请确认后端已重启到最新版本')
+  } finally {
+    counterSyncBusy.value = false
+  }
+}
 // 池外仓单列（②「池外（不参与业绩）」）：out_of_pool=true 的柜台外部仓只进展示/对账，
 // 不进虚拟现金、不进净值、不进回撤分母——与参与业绩的策略持仓分表渲染，避免市值被
 // 误读为组合净值的一部分。
@@ -995,6 +1023,16 @@ function snapshotHint(engine: string | null | undefined): string {
 type WbTab = 'positions' | 'orders' | 'approvals' | 'trades' | 'decisions' | 'signals' | 'gate' | 'diffs' | 'pending' | 'manual' | 'risk' | 'reports' | 'netvalue' | 'extsignal'
 const wbTab = ref<WbTab>('positions')
 let initialTabFromQuery = false
+
+// ---- 工作台明细列表统一折叠：默认只展示前 5 笔，避免数十笔持仓把页面拉长 ----
+const FOLD_PREVIEW = 5
+const foldExpanded = reactive<Record<string, boolean>>({})
+function isFoldExpanded(key: string): boolean { return !!foldExpanded[key] }
+function toggleFold(key: string): void { foldExpanded[key] = !foldExpanded[key] }
+function foldRows<T>(rows: readonly T[] | null | undefined, key: string): T[] {
+  const src = rows ? Array.from(rows) : []
+  return foldExpanded[key] || src.length <= FOLD_PREVIEW ? src : src.slice(0, FOLD_PREVIEW)
+}
 const TAB_LABEL: Record<WbTab, string> = {
   positions: '持仓', orders: '委托', approvals: '待审批', trades: '成交', decisions: '决策/拦截',
   signals: '预警信号', gate: '门控快照', diffs: '差异核销', pending: '待生效', manual: '人工操作',
@@ -1411,6 +1449,13 @@ function fmtMoney(v: number | null | undefined): string {
   if (v === null || v === undefined || !Number.isFinite(Number(v))) return '—'
   return Number(v).toFixed(2)
 }
+// 后端 Decimal 定点字符串（如 "954742.51"）展示：千分位 + 2 位小数。
+// 后端已用 dec_str 去掉 Decimal 运算尾零；前端再兜底一层，避免旧值裸露 28 位小尾。
+function fmtDecMoney(v: unknown): string {
+  if (v === null || v === undefined || v === '') return '—'
+  const n = Number(v)
+  return Number.isFinite(n) ? formatMoney2(n) : '—'
+}
 
 // ---- 1.3.1 预警信号股同步到通达信自选板块（当前信号列表股票代码去重）----
 async function syncSignalsBlock() {
@@ -1620,6 +1665,8 @@ async function loadHistory(id: number) {
     // 预警信号：alert 模式主产物；auto 模式下也可能有信号落库
     signals.value = sig?.items ?? []
     signalsTotal.value = sig?.total ?? 0
+    // 柜台持仓对照状态（独立端点；失败静默）
+    loadCounterSync(id)
     // G1：待放行顺延委托（独立端点；失败静默，不阻塞主工作台）
     loadDeferredOrders(id)
     // G4：盘前效果统计（与委托同屏，失败静默）
@@ -3880,9 +3927,9 @@ onUnmounted(() => {
           >{{ calendarInfoText(calendarStatus[s.id]) }}</p>
           <template v-if="accountSnapshots[s.id]">
             <div style="display:flex;gap:16px;flex-wrap:wrap;margin-top:4px">
-              <span>总资产 <b>{{ accountSnapshots[s.id].total_asset ?? '—' }}</b></span>
-              <span>可用资金 <b>{{ accountSnapshots[s.id].available_cash ?? '—' }}</b></span>
-              <span>持仓市值 <b>{{ accountSnapshots[s.id].market_value ?? '—' }}</b></span>
+              <span>总资产 <b>{{ fmtDecMoney(accountSnapshots[s.id].total_asset) }}</b></span>
+              <span>可用资金 <b>{{ fmtDecMoney(accountSnapshots[s.id].available_cash) }}</b></span>
+              <span>持仓市值 <b>{{ fmtDecMoney(accountSnapshots[s.id].market_value) }}</b></span>
             </div>
             <p style="margin:4px 0 0;color:var(--ink-soft);font-size:12px">
               采集于 {{ accountSnapshots[s.id].captured_at }}；BUY 审批额度 = min(虚拟现金, 真实可用 × 0.98)
@@ -3893,14 +3940,14 @@ onUnmounted(() => {
             data-test="equity-check"
             style="display:flex;gap:16px;flex-wrap:wrap;margin-top:4px;font-size:13px"
           >
-            <span>虚拟净值 <b>{{ equityChecks[s.id].virtual_total }}</b></span>
-            <span>真实总资产 <b>{{ equityChecks[s.id].real_total ?? '—' }}</b></span>
+            <span>虚拟净值 <b>{{ fmtDecMoney(equityChecks[s.id].virtual_total) }}</b></span>
+            <span>真实总资产 <b>{{ fmtDecMoney(equityChecks[s.id].real_total) }}</b></span>
             <span
               v-if="equityChecks[s.id].deviation_pct !== null"
               :style="{ color: Math.abs(Number(equityChecks[s.id].deviation_pct)) > 0.2 ? 'var(--red)' : 'var(--ink-soft)' }"
             >偏差 <b>{{ (Number(equityChecks[s.id].deviation_pct) * 100).toFixed(2) }}%</b></span>
             <span style="color:var(--ink-soft)">
-              （真实侧已剔除池外 {{ equityChecks[s.id].out_of_pool_value ?? '—' }}；偏差 &gt;20% 需人工核对账本）
+              （真实侧已剔除池外 {{ fmtDecMoney(equityChecks[s.id].out_of_pool_value) }}；偏差 &gt;20% 需人工核对账本）
             </span>
           </div>
           <p v-if="!accountSnapshots[s.id]" style="margin:4px 0 0;color:var(--ink-soft);font-size:12px">
@@ -3915,6 +3962,24 @@ onUnmounted(() => {
 
     <!-- 持仓（序号 + 组合/子策略归属，同票多子策略分多行；来源分级：策略/原有持仓） -->
     <div v-if="wbTab === 'positions'" class="table-wrap">
+      <div class="counter-sync-bar" data-test="counter-position-sync"
+           style="display:flex;flex-wrap:wrap;align-items:center;gap:10px;margin:0 0 8px;padding:8px 10px;border:1px solid var(--line);border-radius:6px;background:var(--hover-bg);font-size:12px">
+        <strong>柜台持仓对照</strong>
+        <span class="badge" :class="counterSync?.status === 'ok' ? 'badge-green' : 'badge-orange'">
+          {{ counterSync?.status === 'ok' ? '已对照' : counterSync?.status === 'unavailable' ? '读取失败（不按空仓）' : counterSync?.status === 'offline' ? '引擎未启动' : '待对照' }}
+        </span>
+        <span>上次：<b>{{ counterSync?.at ? String(counterSync.at).replace('T', ' ').slice(0, 19) : '—' }}</b></span>
+        <span>柜台真实：<b>{{ counterSync?.summary?.real_count ?? '—' }}</b> 笔 / <b>{{ counterSync?.summary?.real_quantity ?? '—' }}</b> 股（成本可读 {{ counterSync?.summary?.real_cost_known ?? '—' }}）</span>
+        <span>平台台账：<b>{{ counterSync?.summary?.virtual_count ?? '—' }}</b> 笔 / <b>{{ counterSync?.summary?.virtual_quantity ?? '—' }}</b> 股</span>
+        <span>差异：<b>{{ counterSync?.summary?.diff_count ?? '—' }}</b></span>
+        <span v-if="counterSync?.trigger" class="badge">
+          {{ ({ periodic: '定时对照', pre_submit: '委托前强制', close_forced: '盘后强制写回', manual: '手动对照' } as Record<string, string>)[counterSync.trigger] || counterSync.trigger }}
+        </span>
+        <span v-if="counterSync?.reason" style="color:var(--ink-soft)">{{ counterSync.reason }}</span>
+        <span style="color:var(--ink-soft)">自动：3 分钟定时 + 委托前强制比对 + 15:35 盘后强制写回（数量/成本价以柜台为准）；仍可手动立即对照</span>
+        <button class="btn btn-sm" data-test="counter-sync-now" :disabled="counterSyncBusy"
+                @click="triggerCounterSync">{{ counterSyncBusy ? '对照中…' : '立即对照' }}</button>
+      </div>
       <p class="opt-desc-text" data-test="slot-metric-hint" style="margin:0 0 8px">
         <strong>名额口径</strong>：平台仓 <b>{{ platformHeldCount }}</b> / 上限
         <code>max_positions</code>（按各组合策略分别判定；账户全仓
@@ -3926,7 +3991,7 @@ onUnmounted(() => {
       <table>
         <thead><tr><th>序号</th><th>组合策略</th><th>子策略</th><th>代码</th><th>数量</th><th>平台仓/全仓</th><th>成本价</th><th>市值</th><th>峰值</th><th>峰值日期</th><th>峰值来源</th><th>来源</th><th>代卖授权</th></tr></thead>
         <tbody>
-          <tr v-for="(p, i) in poolPositions" :key="positionRowKey(p)">
+          <tr v-for="(p, i) in foldRows(poolPositions, 'positions.pool')" :key="positionRowKey(p)">
             <td style="color:var(--ink-soft)">{{ i + 1 }}</td>
             <td>{{ p.portfolio_id !== null && p.portfolio_id !== undefined ? portfolioName(p.portfolio_id) : '—' }}</td>
             <td>{{ strategyName(p.portfolio_id, p.strategy_id) }}</td>
@@ -3966,6 +4031,7 @@ onUnmounted(() => {
           </tr>
         </tbody>
       </table>
+      <ListFoldBar :total="poolPositions.length" :expanded="isFoldExpanded('positions.pool')" test-id="fold-positions-pool" @toggle="toggleFold('positions.pool')" />
       <p v-if="scopeFeedback" style="margin:8px 0 0;font-size:12px"
          :style="{ color: scopeFeedback.ok ? 'var(--ink-soft)' : 'var(--red)' }">
         {{ scopeFeedback.text }}
@@ -3984,7 +4050,7 @@ onUnmounted(() => {
       <table>
         <thead><tr><th>序号</th><th>代码</th><th>数量</th><th>成本价</th><th>市值（参考）</th><th>说明</th><th>处置</th></tr></thead>
         <tbody>
-          <tr v-for="(p, i) in outOfPoolPositions" :key="positionRowKey(p)">
+          <tr v-for="(p, i) in foldRows(outOfPoolPositions, 'positions.oop')" :key="positionRowKey(p)">
             <td style="color:var(--ink-soft)">{{ i + 1 }}</td>
             <td>{{ p.stock_code }}</td><td>{{ p.quantity }}</td><td>{{ fmtCost(p.avg_cost) }}</td><td>{{ fmtMoney(p.market_value) }}</td>
             <td>
@@ -4000,6 +4066,7 @@ onUnmounted(() => {
           </tr>
         </tbody>
       </table>
+      <ListFoldBar :total="outOfPoolPositions.length" :expanded="isFoldExpanded('positions.oop')" test-id="fold-positions-oop" @toggle="toggleFold('positions.oop')" />
       <p style="margin:8px 0 0;color:var(--ink-soft);font-size:12px">
         这些代码不在本会话任何组合股票池：不计入虚拟净值、不参与风控、不占槽位、平台不代卖。
         可点「处置」纳入某个组合股票池（下一轮采集按池内继承仓入账），或永久忽略该告警（仓位仍仅展示）。
@@ -4020,7 +4087,7 @@ onUnmounted(() => {
           <table v-else style="margin-top:6px">
             <thead><tr><th>代码</th><th>处置</th><th>目标组合</th><th>备注</th><th>时间</th></tr></thead>
             <tbody>
-              <tr v-for="a in oopActions" :key="a.id">
+              <tr v-for="a in foldRows(oopActions, 'positions.oopActions')" :key="a.id">
                 <td>{{ a.stock_code }}</td>
                 <td>
                   <span class="badge" :class="a.action === 'include' ? 'badge-blue' : 'badge-gray'">
@@ -4032,6 +4099,7 @@ onUnmounted(() => {
                 <td style="color:var(--ink-soft)">{{ a.updated_at || a.created_at || '—' }}</td>
               </tr>
             </tbody>
+          <ListFoldBar :total="oopActions.length" :expanded="isFoldExpanded('positions.oopActions')" test-id="fold-positions-oop-actions" unit="条" @toggle="toggleFold('positions.oopActions')" />
           </table>
         </template>
       </div>
@@ -4057,7 +4125,7 @@ onUnmounted(() => {
         <table v-else style="margin-top:6px">
           <thead><tr><th>代码</th><th>类型</th><th>除权日</th><th>生效日</th><th>金额</th><th>股数变动</th><th>组合</th><th>备注</th></tr></thead>
           <tbody>
-            <tr v-for="c in corpActions" :key="c.id">
+            <tr v-for="c in foldRows(corpActions, 'positions.corp')" :key="c.id">
               <td>{{ c.code }}</td>
               <td>{{ CORP_EVENT_LABEL[c.event_type] || c.event_type }}</td>
               <td>{{ c.ex_date || '—' }}</td>
@@ -4069,6 +4137,7 @@ onUnmounted(() => {
             </tr>
           </tbody>
         </table>
+      <ListFoldBar :total="corpActions.length" :expanded="isFoldExpanded('positions.corp')" test-id="fold-positions-corp" unit="条" @toggle="toggleFold('positions.corp')" />
       </template>
     </div>
 
@@ -4087,7 +4156,7 @@ onUnmounted(() => {
         <table v-if="deferredOrders.length">
           <thead><tr><th>信号日</th><th>代码</th><th>方向</th><th>数量</th><th>限价</th><th>重试</th><th>队列</th><th>说明</th><th>操作</th></tr></thead>
           <tbody>
-            <tr v-for="o in deferredOrders" :key="o.id">
+            <tr v-for="o in foldRows(deferredOrders, 'orders.deferred')" :key="o.id">
               <td>{{ o.signal_bar_date || '—' }}</td>
               <td>{{ o.stock_code }}</td>
               <td>{{ tradeTypeLabel(o.trade_type) }}</td>
@@ -4135,6 +4204,7 @@ onUnmounted(() => {
         <div v-else class="empty-state" style="padding:6px 0">
           <p style="margin:0">当前没有待放行的顺延委托</p>
         </div>
+        <ListFoldBar :total="deferredOrders.length" :expanded="isFoldExpanded('orders.deferred')" test-id="fold-orders-deferred" @toggle="toggleFold('orders.deferred')" />
       </div>
       <!-- G4：盘前效果统计（只读；报出/成交/越价撤单/重排/积压） -->
       <div style="border:1px solid var(--line);border-radius:6px;padding:10px;margin-bottom:14px" data-test="pre-open-stats">
@@ -4188,7 +4258,7 @@ onUnmounted(() => {
       <table>
         <thead><tr><th>时间（北京时间）</th><th>方向</th><th>代码</th><th>状态</th><th>数量</th><th>价格</th><th>已成交</th><th>进度</th><th>状态说明</th><th>错误</th></tr></thead>
         <tbody>
-          <tr v-for="o in filteredOrders" :key="o.key">
+          <tr v-for="o in foldRows(filteredOrders, 'orders.list')" :key="o.key">
             <td style="color:var(--ink-soft)">{{ o.time || '—' }}</td>
             <td>{{ tradeTypeLabel(o.trade_type) }}</td>
             <td>{{ o.stock_code }}</td>
@@ -4224,6 +4294,7 @@ onUnmounted(() => {
           </tr>
         </tbody>
       </table>
+      <ListFoldBar :total="filteredOrders.length" :expanded="isFoldExpanded('orders.list')" test-id="fold-orders-list" @toggle="toggleFold('orders.list')" />
       <div v-if="filteredOrders.length === 0" class="empty-state">
         <p>{{ orderRange === 'today' ? '今日暂无委托' : '该时间范围暂无委托' }}</p>
       </div>
@@ -4251,7 +4322,7 @@ onUnmounted(() => {
       <table>
         <thead><tr><th>时间（北京时间）</th><th>方向</th><th>代码</th><th>价格</th><th>数量</th><th>金额</th></tr></thead>
         <tbody>
-          <tr v-for="t in filteredTrades" :key="t.key">
+          <tr v-for="t in foldRows(filteredTrades, 'trades.list')" :key="t.key">
             <td style="color:var(--ink-soft)">
               <span v-if="t.day" style="color:var(--ink-faint)">{{ t.day }} </span>{{ t.time }}
             </td>
@@ -4261,6 +4332,7 @@ onUnmounted(() => {
           </tr>
         </tbody>
       </table>
+      <ListFoldBar :total="filteredTrades.length" :expanded="isFoldExpanded('trades.list')" test-id="fold-trades-list" @toggle="toggleFold('trades.list')" />
       <div v-if="filteredTrades.length === 0" class="empty-state">
         <p>{{ tradeRange === 'today' ? '今日暂无成交（历史成交请切「全部」查看）' : '该时间范围暂无成交' }}</p>
       </div>
@@ -4321,7 +4393,7 @@ onUnmounted(() => {
             未授权代卖·仅记录（{{ riskWarnings.length }}）：止损/止盈/移动止损/时间止损已触发，但 live_sell_scope=platform_only 且平台仓=0，不下单
           </div>
           <ul style="margin:4px 0 0;padding-left:18px;font-size:12px">
-            <li v-for="w in riskWarnings" :key="w.trade_date + w.stock_code">
+            <li v-for="w in foldRows(riskWarnings, 'decisions.riskWarnings')" :key="w.trade_date + w.stock_code">
               <b>{{ w.trade_date }}</b> · <b>{{ w.stock_code }}</b> · {{ w.condition_cn || w.condition }}
               （{{ fmtRiskTrigger(w) }} / 阈值 {{ fmtRiskThreshold(w) }}，收盘 {{ w.close_price ?? '—' }}<template
                 v-if="w.condition === 'trailing_stop'"
@@ -4329,6 +4401,7 @@ onUnmounted(() => {
               <span v-if="w.reason" style="color:var(--ink-soft)" :title="w.reason">· {{ w.reason }}</span>
             </li>
           </ul>
+        <ListFoldBar :total="riskWarnings.length" :expanded="isFoldExpanded('decisions.riskWarnings')" test-id="fold-decisions-warnings" unit="条" @toggle="toggleFold('decisions.riskWarnings')" />
         </div>
 
         <table v-if="riskJudgementRows.length" data-test="risk-rows" style="margin-top:8px">
@@ -4337,7 +4410,7 @@ onUnmounted(() => {
             <th>收盘</th><th>成本</th><th>峰值</th><th>幅度</th><th>执行结果</th><th>委托/说明</th>
           </tr></thead>
           <tbody>
-            <tr v-for="it in riskJudgementRows" :key="it.id" :data-execution="it.execution">
+            <tr v-for="it in foldRows(riskJudgementRows, 'decisions.risk')" :key="it.id" :data-execution="it.execution">
               <td>{{ it.trade_date }}</td>
               <td>{{ it.stock_code }}</td>
               <td>
@@ -4394,6 +4467,7 @@ onUnmounted(() => {
           v-else-if="!riskJudgementsLoading && !riskJudgementsError"
           style="margin:6px 0 0;font-size:12px;color:var(--ink-faint)"
         >{{ riskDate || `最近 ${riskDays} 天` }}没有符合筛选的风控判定行（判定只在 15:05 预判 / 16:00 终审两个日线轮次落库）。</p>
+        <ListFoldBar :total="riskJudgementRows.length" :expanded="isFoldExpanded('decisions.risk')" test-id="fold-decisions-risk" unit="行" @toggle="toggleFold('decisions.risk')" />
       </div>
       <div style="display:flex;align-items:center;gap:8px;margin:0 0 8px">
         <span style="font-size:12px;color:var(--ink-soft)">时间范围</span>
@@ -4489,7 +4563,7 @@ onUnmounted(() => {
       <table>
         <thead><tr><th>时间（北京时间）</th><th>闸门</th><th>层</th><th>代码</th><th>策略</th><th>阈值</th><th>实际</th><th>请求/实发</th><th>原因</th><th>确认</th></tr></thead>
         <tbody>
-          <tr v-for="d in decisionRowsView" :key="d.key">
+          <tr v-for="d in foldRows(decisionRowsView, 'decisions.events')" :key="d.key">
             <td style="color:var(--ink-soft)">{{ d.time || '—' }}</td>
             <td>
               <span class="badge badge-purple">{{ gateLabel(d.gate) }}</span>
@@ -4524,6 +4598,7 @@ onUnmounted(() => {
           </tr>
         </tbody>
       </table>
+      <ListFoldBar :total="decisionRowsView.length" :expanded="isFoldExpanded('decisions.events')" test-id="fold-decisions-events" unit="条" @toggle="toggleFold('decisions.events')" />
       <div v-if="decisionRowsView.length === 0" class="empty-state">
         <p v-if="decOnlyDeferred">当前时间范围内没有顺延待次日提交的事件。</p>
         <p v-else-if="decRange === 'today'">今日暂无决策事件。止损/止盈/熔断/资金不足/超仓/收盘拦单等事件会实时显示在这里。</p>
@@ -4548,7 +4623,7 @@ onUnmounted(() => {
           <th>数据截至</th><th>引擎</th>
         </tr></thead>
         <tbody>
-          <tr v-for="g in gateSnapshots" :key="g.id" :data-test="`gate-snapshot-${g.id}`">
+          <tr v-for="g in foldRows(gateSnapshots, 'gate.list')" :key="g.id" :data-test="`gate-snapshot-${g.id}`">
             <td>{{ g.snap_date || '—' }}</td>
             <td>{{ portfolioName(g.portfolio_id) }}</td>
             <td>{{ g.benchmark_index || '—' }}</td>
@@ -4562,6 +4637,7 @@ onUnmounted(() => {
       <div v-else class="empty-state">
         <p>暂无门控快照：仅启用市场门控的组合会在每个交易日首根 bar 落一条记录（最近 30 天）。</p>
       </div>
+      <ListFoldBar :total="gateSnapshots.length" :expanded="isFoldExpanded('gate.list')" test-id="fold-gate-list" unit="条" @toggle="toggleFold('gate.list')" />
     </div>
 
     <!-- C4 每日对账日报：列表 + 立即生成（需运行中：以柜台快照为准） -->
@@ -4588,7 +4664,7 @@ onUnmounted(() => {
           <th>现金差</th><th>净值偏差</th><th>委托/成交</th><th>更新时间</th>
         </tr></thead>
         <tbody>
-          <tr v-for="r in reports" :key="r.id" :data-test="`report-row-${r.id}`">
+          <tr v-for="r in foldRows(reports, 'reports.list')" :key="r.id" :data-test="`report-row-${r.id}`">
             <td>{{ r.report_date || '—' }}</td>
             <td>{{ r.engine ? engineLabel(r.engine) : '—' }}</td>
             <td>
@@ -4609,6 +4685,7 @@ onUnmounted(() => {
       <div v-else-if="!reportsLoading" class="empty-state">
         <p>暂无对账日报：可在会话运行中点「生成当日日报」，或等日终自动落库（最近 30 天）。</p>
       </div>
+      <ListFoldBar :total="reports.length" :expanded="isFoldExpanded('reports.list')" test-id="fold-reports-list" unit="条" @toggle="toggleFold('reports.list')" />
     </div>
 
     <!-- A3 组合日净值：日终 14:30 落库的组合资金日序列 + 合计净值曲线 -->
@@ -4655,7 +4732,7 @@ onUnmounted(() => {
             <th>风控口径市值</th><th>仓位权重</th><th>持仓数</th>
           </tr></thead>
           <tbody>
-            <tr v-for="r in portfolioDaily" :key="`${r.trade_date}-${r.portfolio_strategy_id}`"
+            <tr v-for="r in foldRows(portfolioDaily, 'netvalue.list')" :key="`${r.trade_date}-${r.portfolio_strategy_id}`"
                 :data-test="`netvalue-row-${r.trade_date}-${r.portfolio_strategy_id}`">
               <td>{{ r.trade_date }}</td>
               <td>{{ portfolioName(r.portfolio_strategy_id) }}</td>
@@ -4668,6 +4745,7 @@ onUnmounted(() => {
             </tr>
           </tbody>
         </table>
+      <ListFoldBar :total="portfolioDaily.length" :expanded="isFoldExpanded('netvalue.list')" test-id="fold-netvalue-list" unit="条" @toggle="toggleFold('netvalue.list')" />
       </div>
     </div>
 
@@ -4692,7 +4770,7 @@ onUnmounted(() => {
           <th>实际</th><th>差额</th><th>状态</th><th>时间</th><th>操作</th>
         </tr></thead>
         <tbody>
-          <tr v-for="d in diffs" :key="d.id">
+          <tr v-for="d in foldRows(diffs, 'diffs.list')" :key="d.id">
             <td>{{ d.id }}</td>
             <td>{{ diffTypeLabel(d.diff_type) }}</td>
             <td>{{ d.portfolio_id ?? '—' }}</td>
@@ -4723,6 +4801,7 @@ onUnmounted(() => {
           </tr>
         </tbody>
       </table>
+    <ListFoldBar :total="diffs.length" :expanded="isFoldExpanded('diffs.list')" test-id="fold-diffs-list" unit="条" @toggle="toggleFold('diffs.list')" />
     </div>
 
     <!-- 桥连通状态 + 账户级风控线（2026-11-30 体检补齐入口） -->
@@ -4960,7 +5039,7 @@ onUnmounted(() => {
             <th>数量</th><th>价格</th><th>现金变动</th><th>结果</th><th>说明</th>
           </tr></thead>
           <tbody>
-            <tr v-for="r in manualRows" :key="r.id">
+            <tr v-for="r in foldRows(manualRows, 'manual.list')" :key="r.id">
               <td>{{ r.id }}</td>
               <td>{{ r.created_at || '—' }}</td>
               <td>{{ manualActionLabel(r.action_type) }}</td>
@@ -4980,6 +5059,7 @@ onUnmounted(() => {
             </tr>
           </tbody>
         </table>
+      <ListFoldBar :total="manualRows.length" :expanded="isFoldExpanded('manual.list')" test-id="fold-manual-list" unit="条" @toggle="toggleFold('manual.list')" />
       </div>
     </div>
 
@@ -4998,7 +5078,7 @@ onUnmounted(() => {
           <th>ID</th><th>组合策略</th><th>变更内容</th><th>状态</th><th>创建时间</th><th>操作</th>
         </tr></thead>
         <tbody>
-          <tr v-for="pc in pendingChanges" :key="pc.id">
+          <tr v-for="pc in foldRows(pendingChanges, 'pending.list')" :key="pc.id">
             <td class="num">{{ pc.id }}</td>
             <td class="num">{{ pc.portfolio_strategy_id ?? '—' }}</td>
             <td><code style="font-size:11px">{{ JSON.stringify(pc.changes) }}</code></td>
@@ -5016,6 +5096,7 @@ onUnmounted(() => {
           </tr>
         </tbody>
       </table>
+    <ListFoldBar :total="pendingChanges.length" :expanded="isFoldExpanded('pending.list')" test-id="fold-pending-list" unit="条" @toggle="toggleFold('pending.list')" />
     </div>
 
     <!-- 预警信号：alert 模式主产物（半自动）；auto 模式信号同样落库并默认经 send_warn 推送（审计旁路） -->
@@ -5034,7 +5115,7 @@ onUnmounted(() => {
           <th>信号状态</th><th>预警推送</th><th>推送时间</th><th>错误</th>
         </tr></thead>
         <tbody>
-          <tr v-for="s in signals" :key="s.id">
+          <tr v-for="s in foldRows(signals, 'signals.list')" :key="s.id">
             <td style="color:var(--ink-soft)">{{ fmtTime(s.bar_time) }}</td>
             <td style="color:var(--ink-soft);font-size:12px">
               {{ portfolioName(s.portfolio_id) }} / {{ strategyName(s.portfolio_id, s.strategy_id) }}
@@ -5063,6 +5144,7 @@ onUnmounted(() => {
           </tr>
         </tbody>
       </table>
+      <ListFoldBar :total="signals.length" :expanded="isFoldExpanded('signals.list')" test-id="fold-signals-list" unit="条" @toggle="toggleFold('signals.list')" />
       <div v-if="signals.length === 0" class="empty-state">
         <p>暂无预警信号。alert（半自动）模式信号触发后落库并经通达信 send_warn 推送；auto（全自动）模式默认同样推送（审计旁路），信号均落库供本页查看。TQ 收盘保护窗（14:55–15:10）内推送被闸拦下时记为「保护窗暂缓」，15:10 后自动补推，不是发送失败。</p>
       </div>
@@ -5095,11 +5177,12 @@ onUnmounted(() => {
     </div>
     <div class="event-log" data-test="event-log">
       <div v-if="filteredEvents.length === 0" class="empty-state"><p>运行中 session 的信号 / 委托 / 成交 / 持仓 / 风控事件将实时显示在这里（多会话并行时事件带 [#id 名称] 前缀）</p></div>
-      <div v-for="ev in filteredEvents" :key="ev.id" class="event-row">
+      <div v-for="ev in foldRows(filteredEvents, 'extsignal.events')" :key="ev.id" class="event-row">
         <span class="event-time">{{ ev.time }}</span>
         <span class="badge" :class="`badge-${EVENT_TYPE_COLOR[ev.type] || 'gray'}`">{{ EVENT_TYPE_LABEL[ev.type] || ev.type }}</span>
         <span class="event-text">{{ ev.text }}</span>
       </div>
+    <ListFoldBar :total="filteredEvents.length" :expanded="isFoldExpanded('extsignal.events')" test-id="fold-extsignal-events" unit="条" @toggle="toggleFold('extsignal.events')" />
     </div>
   </div>
   </div><!-- /live-observe -->

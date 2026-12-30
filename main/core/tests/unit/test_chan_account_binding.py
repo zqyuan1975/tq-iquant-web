@@ -163,6 +163,14 @@ def test_make_dispatcher_shared_account_keeps_popup_switch(monkeypatch):
     _cfg(monkeypatch)
     from core.services import live_service
     from core.chan import chan_broker
+    # 2026-12-30 起 popup_cfg 默认 auto_send=True（batch_auto 一次『全部发送』），
+    # 本例专测「共用账户时显式设 false 不被平台工厂绕过」，故显式注入 false。
+    monkeypatch.setattr(
+        chan_broker, "_chan_cfg",
+        lambda: {"default_engine": "tdx_tq", "execution_mode": "live",
+                 "preflight_enabled": True, "preflight_position_check": True,
+                 "account": {"allow_shared_platform": True},
+                 "tdx_popup": {"enabled": True, "auto_send": False}})
 
     class Recorder:
         def __init__(self, **kw):

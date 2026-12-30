@@ -661,15 +661,17 @@ def _defaults() -> dict:
             # 通达信报单推送模式（2026-12-15，三档可选；改后重启会话/进程生效）：
             #   serial     = 现状保留：每笔 order_stock 推送后立即逐笔 OCR/点
             #                行尾『发送』/认领；
-            #   batch_row  = 方案5（默认）：同批先全部推入窗口，一次截窗/一轮 OCR
+            #   batch_row  = 方案5：同批先全部推入窗口，一次截窗/一轮 OCR
             #                批量定位后连续逐行点各自行尾『发送』（不碰底栏
             #                『全部发送』，不连带窗口内残留待发送行）；单笔批次
             #                复用既有单笔 confirm 流程；
-            #   batch_auto = 整批推入 + 推送前队列基线为空（无历史残留待发送行）
-            #                → 点一次底栏『全部发送』，以点击后队列清空判定整批
-            #                发出（不要求本批每行都在一屏内唯一定位）；基线非空/
-            #                未知、底栏按钮定位不到、队列未清空回退 batch_row。
-            "tdx_push_mode": "batch_row",
+            #   batch_auto = 默认档：整批推入 + 预检通过后点一次底栏『全部发送』，
+            #                以点击后队列清空判定整批发出（不要求本批每行都在一屏
+            #                内唯一定位）。推送前残留行若能归属本引擎近期已推送/
+            #                已报出单（指纹命中且账号一致），先点行尾『取消』去重
+            #                再点『全部发送』；仅对无法归属的陌生行 fail-closed
+            #                回退 batch_row。底栏按钮定位不到/队列未清空亦回退。
+            "tdx_push_mode": "batch_auto",
             # 盘前委托价的**可选让价上限**（%，相对信号价；None/缺省 = 不设上限）。
             # 默认 None：委托价直接取「涨跌停内收 1 跳」（买=涨停−1 跳 / 卖=跌停
             # +1 跳），竞价单一价撮合不会买贵/卖低，只把漏单率压到最低。
@@ -1035,13 +1037,14 @@ def _defaults() -> dict:
             "order_timeout_seconds": 180,     # submitted 超时撤单阈值（与主链同默认）
             "requote_max_attempts": 2,        # 撤单收敛后追价重下次数上限
             "order_poll_seconds": 5,          # 生命周期守护轮询间隔
-            # 通达信「弹窗填单 + 人点发送」（2026-12-01 缠论实盘）：
-            # 14:30 确认通过后把代码/价格/数量推到客户端「交易信号」窗口，
-            # **默认不自动点『发送』**（人只点发送），是否自动由 auto_send 决定。
+            # 通达信「弹窗填单 + 队列完整后一次『全部发送』」（2026-12-30 与平台
+            # 主链 batch_auto 同口径）：14:30 确认通过后推入「交易信号」翻页队列，
+            # 推送前清窗 + 连续两帧稳定 → 点一次底栏『全部发送』二次确认；
+            # auto_send=False 时退回「只填单、人点发送」。
             "tdx_popup": {
                 "enabled": True,             # 走弹窗填单（False 退回平台自动确认口径）
-                "auto_send": False,          # 默认关：绝不自动点发送
-                "confirm_timeout": 12.0,     # 自动点发送/人工确认等待时限（秒）
+                "auto_send": True,           # 默认开：与平台 batch_auto 单次『全部发送』一致
+                "confirm_timeout": 30.0,     # 自动点发送/人工确认等待时限（秒）
             },
             # 14:31–14:50 自动成交价口径（2026-12-01 定稿，实盘唯一出口）：
             #   基准价 = 14:30 那根 30 分钟 bar 收盘（等价 14:31 首分钟开盘）
@@ -1297,6 +1300,32 @@ def channel_offline_exempt_external_signals(cfg: Optional[dict] = None) -> bool:
             return value.strip().lower() not in ("0", "false", "no", "off")
         return bool(value)
     except Exception:  # noqa: BLE001 — 配置坏了按默认豁免，避免误杀外部信号
+        return True
+
+
+def channel_offline_exempt_explicit_batch(cfg: Optional[dict] = None) -> bool:
+    """显式给价批量测试单是否豁免「行情停滞」停买（``live.channel_offline.exempt_explicit_batch``）。
+
+    2026-12-30 批量报单通道：显式给价的批量测试单自带权威委托价（如涨停保护价），
+    定价不依赖 1m 行情推进；watchdog 以 ``snapshot_1m.last_completed_at`` 180s
+    未推进判出的 ``market_data_stalled`` 属于行情新鲜度假警，不应把整批测试单
+    全部拦截。只豁免「显式给价批量单 × market_data_stalled」且非 ``market_offline``
+    （桥心跳断）的场景；客户端掉线、桥不可达、执行停滞等真实离线仍停买。
+    **默认 True，键缺失按豁免处理**；显式 false 恢复严格全停买。
+    """
+    try:
+        cfg = load_config() if cfg is None else cfg
+        live = (cfg or {}).get("live") or {}
+        section = live.get("channel_offline") if isinstance(live, dict) else None
+        if not isinstance(section, dict):
+            return True
+        value = section.get("exempt_explicit_batch", True)
+        if value is None:
+            return True
+        if isinstance(value, str):
+            return value.strip().lower() not in ("0", "false", "no", "off")
+        return bool(value)
+    except Exception:  # noqa: BLE001 — 配置坏了按默认豁免，避免误杀批量单
         return True
 
 

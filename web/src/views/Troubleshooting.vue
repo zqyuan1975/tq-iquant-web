@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { RouterLink } from 'vue-router'
 import PageHeader from '../components/PageHeader.vue'
 import {
@@ -115,22 +115,90 @@ async function clearGate() {
   }
 }
 
-// 紧急全平 / 一键清仓（全部运行中会话；后端要求 confirm=LIQUIDATE）
+// 紧急全平 / 一键清仓（后端要求 confirm=LIQUIDATE）
 const liquidateModal = ref(false)
 const liquidateConfirmText = ref('')
 const liquidateReason = ref('')
 const liquidateOperator = ref('')
 const liquidateClearMode = ref<'rules' | 'counter_available'>('rules')
+// 集合竞价清仓：09:15 前提交时先挂顺延队列，09:15 以保护价报入当日集合竞价
+const liquidateAuction = ref(false)
 const liquidating = ref(false)
 const liquidateError = ref('')
+const selectedEngines = ref<number[]>([])
+
+const ENGINE_LABELS: Record<string, string> = {
+  tdx: '通达信 TQ 交易',
+  ths: '同花顺独立交易',
+  iquant: 'QMT / 迅投',
+  goldminer: '掘金量化',
+}
+
+interface LiquidateTarget {
+  sessionId: number
+  name: string
+  engine: string
+  engineLabel: string
+  online: boolean
+  offlineReason: string
+}
+
+// 在线判别与健康总览同源（同一份 30s 快照，打开弹窗时再刷一次）：
+// 会话必须运行中 + 主通道明确在线 + 未配置/桥心跳未报离线；离线会话不可勾选。
+const liquidateTargets = computed<LiquidateTarget[]>(() =>
+  (overview.value?.sessions || []).map((s) => {
+    const primary = s.channel?.primary
+    const bridgeOnline = s.bridge?.online
+    const running = s.status === 'running'
+    let offlineReason = ''
+    if (!running) offlineReason = '会话未运行'
+    else if (primary?.configured === false) offlineReason = '通道未配置'
+    else if (bridgeOnline === false) offlineReason = '桥心跳离线'
+    else if (primary?.online === false) offlineReason = '通道离线'
+    else if (primary?.online !== true) offlineReason = '在线状态未知'
+    return {
+      sessionId: s.id,
+      name: s.name,
+      engine: s.engine || '—',
+      engineLabel: ENGINE_LABELS[s.engine || ''] || s.engine || '未知引擎',
+      online: !offlineReason,
+      offlineReason,
+    }
+  }))
+
+const onlineEngineIds = computed(() =>
+  liquidateTargets.value.filter((t) => t.online).map((t) => t.sessionId))
+
+// 在线状态轮询变化后，自动剔除已掉线的勾选，避免把指令推向离线引擎
+watch(onlineEngineIds, (ids) => {
+  const valid = new Set(ids)
+  selectedEngines.value = selectedEngines.value.filter((id) => valid.has(id))
+})
+
+function toggleEngine(sessionId: number) {
+  const target = liquidateTargets.value.find((t) => t.sessionId === sessionId)
+  if (!target || !target.online) return
+  selectedEngines.value = selectedEngines.value.includes(sessionId)
+    ? selectedEngines.value.filter((id) => id !== sessionId)
+    : [...selectedEngines.value, sessionId]
+}
+
+function selectAllOnlineEngines() {
+  selectedEngines.value = [...onlineEngineIds.value]
+}
 
 function openLiquidateModal() {
   liquidateConfirmText.value = ''
   liquidateReason.value = ''
   liquidateOperator.value = ''
   liquidateClearMode.value = 'rules'
+  liquidateAuction.value = false
   liquidateError.value = ''
+  selectedEngines.value = [...onlineEngineIds.value]
   liquidateModal.value = true
+  // 打开弹窗即刷新一次健康总览，保证「在线」判别不是 30s 前的旧快照
+  void load()
+  void loadRegistry()
 }
 
 async function submitLiquidate() {
@@ -138,20 +206,41 @@ async function submitLiquidate() {
   if (liquidateConfirmText.value.trim() !== 'LIQUIDATE') {
     liquidateError.value = '请输入 LIQUIDATE 以确认全平'; return
   }
+  if (liquidateClearMode.value === 'counter_available') {
+    if (!selectedEngines.value.length) {
+      liquidateError.value = '请至少勾选一个在线交易引擎后再确认执行'; return
+    }
+    const stale = selectedEngines.value.filter(
+      (id) => !onlineEngineIds.value.includes(id))
+    if (stale.length) {
+      liquidateError.value = `所选引擎已离线（会话 ${stale.join('、')}），请刷新在线状态后重选`
+      return
+    }
+  }
   liquidating.value = true
   liquidateError.value = ''
   try {
+    const reason = liquidateReason.value.trim() || undefined
     const op = liquidateOperator.value.trim() || undefined
     const clear = liquidateClearMode.value === 'counter_available'
       ? 'counter_available' : undefined
-    // 默认「按规则」保持原有两参/三参调用；仅选「柜台可卖量一键清仓」时追加第 4 参
-    const args: Parameters<typeof liquidateAllSessions> = [
-      'LIQUIDATE', liquidateReason.value.trim() || undefined,
-    ]
-    if (op) args.push(op)
-    if (clear) {
-      if (!op) args.push(undefined)
+    const auction = liquidateAuction.value ? true : undefined
+    // 一键清仓时把勾选的在线引擎 ID 定向下发；未选口径保持全部运行中会话
+    const sessionIds = clear ? [...selectedEngines.value] : undefined
+    // 按尾位按需补齐 undefined 占位，既兼容旧的两参/三参调用，
+    // 又避免只勾 auction 时把 true 错放进 clearMode 槽位。
+    const args: Parameters<typeof liquidateAllSessions> = ['LIQUIDATE', reason]
+    if (op !== undefined || clear !== undefined || auction !== undefined || sessionIds !== undefined) {
+      args.push(op)
+    }
+    if (clear !== undefined || auction !== undefined || sessionIds !== undefined) {
       args.push(clear)
+    }
+    if (auction !== undefined || sessionIds !== undefined) {
+      args.push(auction)
+    }
+    if (sessionIds !== undefined) {
+      args.push(sessionIds)
     }
     const res = await liquidateAllSessions(...args)
     liquidateModal.value = false
@@ -172,9 +261,13 @@ async function submitLiquidate() {
         + (skipped ? ` / 跳过 ${skipped} 笔` : '')
         + (skippedReasons.length ? `（${skippedReasons.join('；')}${details.filter((d) => d.status !== 'submitted').length > 3 ? '…' : ''}）` : '')
     })
+    const auctionPending = (res.results || []).some(
+      (r) => (r as Record<string, unknown>).auction_pending === true)
     opsFeedback.value = {
       ok: true,
-      text: lines.length ? `紧急全平：${lines.join('；')}` : '紧急全平：无运行中会话',
+      text: lines.length
+        ? `${auctionPending ? '集合竞价清仓（已排入 09:15 集合竞价放行队列）' : '紧急全平'}：${lines.join('；')}`
+        : '紧急全平：无运行中会话',
     }
   } catch (e: any) {
     liquidateError.value = e?.response?.data?.message || e?.message || '紧急全平失败'
@@ -480,8 +573,9 @@ onUnmounted(() => {
       <p class="ts-src">
         对<b>全部运行中会话</b>的持仓按整仓提交卖单（不受 sell_scope / 代卖授权限制）。
         「按规则提交」仍走既有 T+1 / 在途 / 时点闸门；「一键清仓」改按<b>柜台真实可卖量</b>定量，
-        跳过平台虚拟 T+1 与在途门，能卖的全部报出且不产生当日买入废单（真实可卖性由柜台兜底）。
-        <b>非交易时段将顺延至次日 09:15 集合竞价</b>。需输入 LIQUIDATE 确认，动作写审计事件。
+        跳过平台虚拟 T+1 与在途门，能卖的全部报出且不产生当日买入废单（真实可卖性由柜台兜底），
+        并可勾选<b>在线交易引擎</b>定向推送。非交易时段按既有顺延规则处理；盘前 09:15 前
+        可勾选「集合竞价清仓」以保护价报入当日集合竞价。需输入 LIQUIDATE 确认，动作写审计事件。
       </p>
       <button
         class="btn btn-sm" style="color:var(--red);border-color:var(--red)"
@@ -528,9 +622,9 @@ onUnmounted(() => {
       <h3 style="color:var(--red)">紧急全平</h3>
       <div class="modal-body">
         <p class="ts-src" style="color:var(--red)">
-          将对<b>全部运行中会话</b>的持仓按整仓提交卖单（不受 sell_scope / 代卖授权限制）。
-          <b>非交易时段提交将顺延至次日 09:15 集合竞价，不会立即成交</b>，仅用于紧急处置；
-          后端写审计事件。
+          按交易规则对<b>全部运行中会话</b>的持仓提交卖单；选「一键清仓」则按<b>柜台当日可卖量</b>
+          仅向勾选的<b>在线交易引擎</b>推送全平指令（不受 sell_scope / 代卖授权限制）。
+          非交易时段按既有顺延规则处理，盘前亦可勾选集合竞价清仓；均不保证立即成交，后端写审计事件。
         </p>
         <div class="form-group">
           <label>清仓口径</label>
@@ -552,7 +646,56 @@ onUnmounted(() => {
             <div><b>如何选：</b>常规风控紧急降险用默认「按交易规则提交」；通道异常、或需按柜台真实可卖量立刻降险时用「一键清仓」。</div>
             <div><b>按交易规则提交：</b>走日常卖出完整闸门（虚拟 T+1 / 在途单 / 二次审批 / 幂等），当日买入会被平台拦下并计入「被拦」。</div>
             <div><b>一键清仓：</b>按最近一次账户快照的柜台可卖量定量，跳过虚拟 T+1 / 在途 / 审批门，避免对当日买入或账本虚增持仓报出废单；可卖量 = 0 或无快照的票计入「跳过」。</div>
-            <div><b>共同边界：</b>均保留交易日历、非交易时段顺延次日 09:15、发桥与成交认领，逐票写审计；<b>不保证成交</b>，以柜台回报为准，提交后请核对「受理 / 被拦 / 顺延 / 跳过」清单。</div>
+            <div><b>共同边界：</b>均保留交易日历、非交易时段顺延、发桥与成交认领，逐票写审计；<b>不保证成交</b>，以柜台回报为准，提交后请核对「受理 / 被拦 / 顺延 / 跳过」清单。</div>
+          </div>
+        </div>
+        <div class="form-group">
+          <label style="display:flex;align-items:center;gap:8px;font-weight:400">
+            <input v-model="liquidateAuction" type="checkbox"
+                   data-test="liquidate-auction" />
+            集合竞价清仓（交易日 09:15 前提交：先挂顺延队列，09:15 以保护价报入当日集合竞价）
+          </label>
+          <div class="liquidate-mode-help" data-test="liquidate-auction-help">
+            勾选后盘前提交不立即报单（柜台尚未开始接收集合竞价申报），而是排入 09:15
+            集合竞价放行队列（保护价 = 跌停 + 2 跳）；集合竞价单一价撮合，成交价 = 开盘价。
+            09:15 窗口结束后提交等同常规即时报单。
+          </div>
+        </div>
+        <div v-if="liquidateClearMode === 'counter_available'" class="form-group"
+             data-test="liquidate-engines">
+          <div class="liquidate-engine-head">
+            <label>勾选交易引擎（仅在线可勾选）</label>
+            <div class="liquidate-engine-actions">
+              <button class="btn btn-sm" :disabled="loading" @click="load">
+                {{ loading ? '刷新中…' : '刷新在线状态' }}
+              </button>
+              <button class="btn btn-sm" :disabled="!onlineEngineIds.length"
+                      data-test="liquidate-select-all" @click="selectAllOnlineEngines">
+                全选在线（{{ onlineEngineIds.length }}）
+              </button>
+            </div>
+          </div>
+          <div v-if="!liquidateTargets.length" class="liquidate-mode-help" data-test="liquidate-engine-empty">
+            当前没有可清仓的会话，请先启动交易会话。
+          </div>
+          <div v-else class="liquidate-engine-list">
+            <label v-for="t in liquidateTargets" :key="t.sessionId"
+                   class="liquidate-engine-item" :class="{ offline: !t.online }"
+                   :data-test="'liquidate-engine-' + t.sessionId">
+              <input type="checkbox" :checked="selectedEngines.includes(t.sessionId)"
+                     :disabled="!t.online || liquidating"
+                     :data-test="'liquidate-engine-check-' + t.sessionId"
+                     @change="toggleEngine(t.sessionId)" />
+              <span class="liquidate-engine-name">#{{ t.sessionId }} {{ t.name }} · {{ t.engineLabel }}</span>
+              <span class="badge" :class="t.online ? 'badge-green' : 'badge-gray'">
+                {{ t.online ? '在线' : t.offlineReason }}
+              </span>
+            </label>
+          </div>
+          <div class="liquidate-mode-help" data-test="liquidate-engine-help">
+            在线判据与健康总览同源：会话运行中 + 主通道明确在线（且桥心跳未报离线）。
+            一键清仓按各引擎柜台快照的当日可卖量定量，跳过平台虚拟 T+1 / 在途门，
+            把当日可卖个股全部推送报出；推送前服务端再次复核在线心跳，离线会话拒发。
           </div>
         </div>
         <div class="form-group">
@@ -573,9 +716,16 @@ onUnmounted(() => {
         <p v-if="liquidateError" class="form-error" data-test="liquidate-error">{{ liquidateError }}</p>
       </div>
       <div class="modal-actions">
-        <button class="btn btn-primary" style="background:var(--red);border-color:var(--red)"
+        <button v-if="liquidateClearMode === 'rules'" class="btn btn-primary"
+                style="background:var(--red);border-color:var(--red)"
                 :disabled="liquidating" data-test="liquidate-confirm" @click="submitLiquidate">
           {{ liquidating ? '提交中…' : '确认全平' }}
+        </button>
+        <button v-else class="btn btn-primary"
+                style="background:var(--red);border-color:var(--red)"
+                :disabled="liquidating || !selectedEngines.length"
+                data-test="liquidate-execute" @click="submitLiquidate">
+          {{ liquidating ? '推送中…' : `确认执行（推送 ${selectedEngines.length} 个在线引擎）` }}
         </button>
         <button class="btn" :disabled="liquidating" @click="liquidateModal = false">取消</button>
       </div>
@@ -694,4 +844,19 @@ onUnmounted(() => {
 }
 .liquidate-mode-help b { color: var(--ink); }
 .liquidate-mode-current { color: var(--ink); font-weight: 600; }
+.liquidate-engine-head {
+  display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap;
+}
+.liquidate-engine-actions { display: flex; gap: 8px; align-items: center; }
+.liquidate-engine-list {
+  margin-top: 8px; display: grid; gap: 6px;
+  max-height: 180px; overflow-y: auto;
+  border: 1px solid var(--border); border-radius: 4px; padding: 8px;
+}
+.liquidate-engine-item {
+  display: flex; align-items: center; gap: 8px; font-weight: 400;
+  font-size: 13px; cursor: pointer;
+}
+.liquidate-engine-item.offline { color: var(--ink-soft); cursor: not-allowed; }
+.liquidate-engine-name { flex: 1; }
 </style>

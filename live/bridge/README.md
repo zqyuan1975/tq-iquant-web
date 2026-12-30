@@ -132,6 +132,7 @@ Core 按 `session.mode` 选桥：当前 `simulation` 与 `live` 都指向 8790 �
   在成交回填时核对偏离，不靠猜。
 - **平台侧配置**：`config.yaml` 的 `iquant_bridge.price_type`（默认 `opponent`）只是盘中普通单的缺省价型；**盘前集合竞价单不依赖该配置**——Core 按单显式下发 `price_type=limit`。
   只要桥 `/ping` 自述支持 `limit`（或提供 `/price_limit`）即可，**无需把会话级价型改成 `limit`**；若本会话盘前单 `/order` 回执的 `price_type` 不是 `limit`，平台直接拦下该单。改配置只影响 Core 下发的字段，桥代码须重新粘贴才生效。
+- **版本核验（换机/升级必查）**：当前镜像 `BRIDGE_BUILD = "2026-12-30a"`，`/ping` 必须同时返回 `build=2026-12-30a` 与 `price_types=["opponent","limit","market_best5"]`（掘金桥返回 `price_types=["limit"]`）。QMT 为客户端内粘贴式部署，磁盘文件更新不会重载已运行策略，必须在 QMT 策略编辑器停止并重跑；若 `/ping` 缺 `price_types`，Core 的 `supports_price_type("limit")` 为未知，显式价单不会下发 `price_type=limit`，桥按缺省 `opponent`（prType=14）成交。
 - 定位说明（不是通用滑点保护）：通达信侧价格本就由平台决定（`PRICE_MY`）且提交前有
   OCR 价格比对；掘金桥限价原样下发；同花顺现网 `latest` 模式**根本不键入价格**，其
   ±让价参数是空转。QMT 盘前单按单 `limit` 时与它们同口径——**审批价即委托价**。

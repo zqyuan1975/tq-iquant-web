@@ -31,6 +31,7 @@
 import hashlib
 import logging
 import time
+from contextlib import contextmanager
 from datetime import datetime
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from typing import Callable, Dict, Optional, Tuple
@@ -287,6 +288,28 @@ class HttpBridgeDispatcher(OrderDispatcher):
         # 认领键护栏：remark（oid 前 REMARK_MAX_LEN 位）-> 完整 oid。同键不同 oid
         # 意味着柜台 remark 会把两笔单认成同一笔，必须拒绝下单而不是静默放过。
         self._claim_keys: Dict[str, str] = {}
+        # 批量快速通道（2026-12-30）：批量期间 place_order 拿到 ref 只记线索，
+        # 跳过逐笔 /orders 回查（桥全局锁排队 20–30s/笔）；尾段由引擎调一次
+        # claim_fast_batch() 全表对账，把整批委托一次性认领。默认逐笔路径不变。
+        self._fast_batch = False
+        self.fast_batch_refs: Dict[str, str] = {}
+
+    @contextmanager
+    def fast_batch(self):
+        """批量快速通道上下文：连续 push，尾段一次 /orders 对账认领。"""
+        prev_active = self._fast_batch
+        prev_refs = self.fast_batch_refs
+        self._fast_batch = True
+        self.fast_batch_refs = {}
+        try:
+            yield self
+        finally:
+            self.fast_batch_refs = prev_refs
+            self._fast_batch = prev_active
+
+    def claim_fast_batch(self) -> list:
+        """尾段一次拉全量委托表（不带 order_id），供引擎批量认领在途单。"""
+        return self.query_orders()
 
     @property
     def last_unconfirmed_message(self) -> Optional[str]:
@@ -489,6 +512,18 @@ class HttpBridgeDispatcher(OrderDispatcher):
         self._price_type_resolved = raw
         return raw
 
+    def native_limit_price(self) -> bool:
+        """本通道是否**原生限价**（审批价原样下发、桥内无自动价型匹配）。
+
+        掘金桥（goldminer_bridge）硬编码 ``OrderType_Limit`` 且要求 price>0，
+        不读取 ``/order.price_type`` 字段；因此 QMT 侧「缺省对手价会吞掉审批价」
+        的保护逻辑（``_protect_buy_amount_cap`` 刷保护限价、按单下发 limit）
+        对它无意义，反而会把显式审批价覆盖成实时价、多一次 TQ 抢锁取价。
+        QMT 桥（iquant_bridge）缺省 ``price_type=opponent``（prType=14 对手价），
+        只有显式 ``limit``（prType=11）才按审批价报，故返回 False。
+        """
+        return self.channel == "goldminer_bridge"
+
     def supports_price_type(self, price_type: str = "limit") -> Optional[bool]:
         """桥进程是否确认支持指定价（``price_type=<price_type>``）。
 
@@ -567,7 +602,8 @@ class HttpBridgeDispatcher(OrderDispatcher):
         }
         # 按单覆盖优先（盘前单显式 limit：prType=11、审批价原样下发），否则用
         # 配置解析值（盘中默认 opponent→prType=14，与既有行为一致）。
-        if effective_price_type:
+        # 掘金桥原生限价、不读取该字段，不下发，避免无意义 payload 漂移。
+        if effective_price_type and not self.native_limit_price():
             payload["price_type"] = effective_price_type
         try:
             r = self._do_request("POST", "/order", json=payload)
@@ -604,8 +640,11 @@ class HttpBridgeDispatcher(OrderDispatcher):
             data = {}
         # 桥实际生效的委托价类型（新桥每笔应答都回显；老桥没有该字段 -> None）。
         # 盘前竞价据此发现「请求 limit 但桥回退成 opponent」——价格已不在平台手里。
+        # 掘金桥原生限价：桥回显优先，老版桥未回显时按原生语义补 limit，
+        # 使盘前回执核对与成交偏离监控拥有与实际一致的价型口径。
         echo = str(data.get("price_type") or "").strip().lower()
-        self.last_order_price_type = echo or None
+        self.last_order_price_type = echo or (
+            "limit" if self.native_limit_price() else None)
         if not data.get("ok"):
             # 桥业务拒绝（白名单/限额/重复/废单）→ 抛 BridgeOrderRejected，上层回显真实原因。
             # 拒单原文可能在 error / reason / rejected=true 的 message 上（掘金桥实测
@@ -640,6 +679,17 @@ class HttpBridgeDispatcher(OrderDispatcher):
                 "桥受理应答无可识别委托标识（%s），已按在途处理，等待委托回查认领"
                 % self._short_body(data),
             )
+        if self._fast_batch:
+            # 快速通道：本笔 /order 已拿到柜台委托标识，逐笔 /orders 回查推迟到
+            # 整批推送结束后的唯一一次 claim_fast_batch()，避免 100 笔 × 20–30s
+            # 串行排队。返回 None 走引擎既有「已受理未认领」分支保持 submitted。
+            self.fast_batch_refs[oid] = str(ref)
+            self.last_unconfirmed_order_id = oid
+            self._last_error = (
+                "批量快速通道已受理（ref=%s），尾段统一一次 /orders 对账认领"
+                % ref
+            )
+            return None
         try:
             rows = self.query_orders(order_id=ref)
         except Exception as e:  # noqa: BLE001

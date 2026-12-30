@@ -664,13 +664,14 @@ chan:
   # 通达信「弹窗填单 + 人点发送」（2026-12-01）：14:30 确认通过后按 1.2 纪律算
   # 总仓/单仓股数/委托价，把代码/价格/数量推到客户端「交易信号」窗口。
   #   enabled  ：true（默认）=走弹窗填单；false=退回平台口径（自动确认按 tq_trade）
-  #   auto_send：默认 false＝程序不点『发送』，由人点；窗口被遮挡/点不中时
-  #              只回报原因，不静默当成功
+  #   auto_send：默认 true＝推送前清窗 → 队列连续两帧稳定 → 点一次底栏『全部发送』
+  #              二次确认（batch_auto）；窗口被遮挡/预检失败一律 fail-closed，
+  #              不静默当成功。改 false 可退回「只填单、人点发送」。
   #   confirm_timeout：自动点发送/人工确认等待时限（秒）
   tdx_popup:
     enabled: true
-    auto_send: false                 # 【故意留关 3/7】自动点『发送』，见 switches.md
-    confirm_timeout: 12.0
+    auto_send: true                  # 与平台 tq_trade.tdx_push_mode=batch_auto 同口径，见 switches.md
+    confirm_timeout: 30.0
   # 14:31–14:50 自动成交价口径（2026-12-01 定稿）：基准价 = 14:30 那根 30 分钟 bar
   # 收盘（等价 14:31 首分钟开盘）；买 +1 最小价位 / 卖 −1；未成交 ±1 tick 追价，
   # 最多 2 次；14:50 未成交撤单（只作放弃时点，不作定价依据）。

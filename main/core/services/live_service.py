@@ -40,7 +40,7 @@ from sqlalchemy.orm import Session
 
 from core.config import load_config
 from core.db import SessionLocal
-from core.runtime import process_tag
+from core.runtime import process_tag, runtime_dir
 from core.services import trade_mutex
 # 组合池集合解析唯一出口（仅依赖 core.models，无循环导入）：build_engine 的 PIT
 # 分支与 resolve_stock_codes 等多处消费点共用，放模块级避免函数内漏 import
@@ -86,7 +86,7 @@ from core.engine.live.breaker import manual_reset_reanchor_enabled
 from core.engine.live.order_status import (
     order_status_note, signal_status_note, strip_status_markers)
 from core.engine.position import Position
-from core.engine.format import dec_money
+from core.engine.format import dec_money, dec_str
 from core.engine.decision import summarize_decisions
 from core.engine.crisis_alpha import DEFAULT_BENCHMARK_CODE
 from core.engine.market_gate import gate_enabled_for
@@ -502,6 +502,35 @@ def stop_minute_download(session_id: int, timeout: float = 0.5) -> None:
 _MINUTE_SUPERVISION: Dict[int, dict] = {}
 _MINUTE_SUPERVISE_WINDOW_SECONDS = 600.0
 _MINUTE_SUPERVISE_MAX_ATTEMPTS = 3
+#: 批量报单窗口暂停内置分钟下载：错开 7709 / SQLite / CPU 争抢，不停止下载线程
+#: （避免触发监督重建），仅让 downloader._loop 暂不执行新轮次。
+_BATCH_PAUSE_LOCK = threading.Lock()
+_BATCH_PAUSED_DOWNLOADERS: set = set()
+
+
+def pause_minute_download(session_id: int) -> None:
+    """批量报单开始时暂停该会话的内置分钟下载轮次（幂等）。"""
+    sid = int(session_id)
+    with _BATCH_PAUSE_LOCK:
+        _BATCH_PAUSED_DOWNLOADERS.add(sid)
+    service = MINUTE_DOWNLOADERS.get(sid)
+    if service is not None:
+        setattr(service, "batch_paused", True)
+
+
+def resume_minute_download(session_id: int) -> None:
+    """批量报单结束后恢复该会话的内置分钟下载轮次（幂等）。"""
+    sid = int(session_id)
+    with _BATCH_PAUSE_LOCK:
+        _BATCH_PAUSED_DOWNLOADERS.discard(sid)
+    service = MINUTE_DOWNLOADERS.get(sid)
+    if service is not None:
+        setattr(service, "batch_paused", False)
+
+
+def is_minute_download_paused(session_id: int) -> bool:
+    with _BATCH_PAUSE_LOCK:
+        return int(session_id) in _BATCH_PAUSED_DOWNLOADERS
 
 
 def supervise_minute_download(session_id: int) -> None:
@@ -509,7 +538,10 @@ def supervise_minute_download(session_id: int) -> None:
 
     只在 ``live.minute_download.enabled`` 已建服务时生效；重建失败只告警，
     绝不阻断会话主循环。线程存活时不做事（卡死由 ``status().stalled`` 暴露）。
+    批量报单窗口内不重建，避免与快速通道争资源。
     """
+    if is_minute_download_paused(session_id):
+        return
     service = MINUTE_DOWNLOADERS.get(session_id)
     if service is None:
         return
@@ -948,12 +980,13 @@ def tq_trade_config() -> dict:
     cfg = load_config()
     tq = cfg.get("tq_trade", {}) if isinstance(cfg, dict) else {}
     tq = tq if isinstance(tq, dict) else {}
-    # 通达信报单推送模式（2026-12-15，config.tq_trade.tdx_push_mode）：
-    #   serial（保留现状）/ batch_row（默认：同批一次 OCR 批量定位+逐行点发送）
-    #   / batch_auto（预检通过点底栏『全部发送』，否则回退逐行）。非法值回落默认。
-    push_mode = str(tq.get("tdx_push_mode") or "batch_row").strip().lower()
+    # 通达信报单推送模式（2026-12-30，config.tq_trade.tdx_push_mode）：
+    #   batch_auto（默认：归属去重后点底栏『全部发送』一次）/ batch_row（同批
+    #   一次 OCR 批量定位+逐行点发送，支持滚动定位）/ serial（逐笔确认，保留）。
+    #   非法值回落默认档 batch_auto。
+    push_mode = str(tq.get("tdx_push_mode") or "batch_auto").strip().lower()
     if push_mode not in ("serial", "batch_row", "batch_auto"):
-        push_mode = "batch_row"
+        push_mode = "batch_auto"
     return {
         "available": TdxTqDispatcher is not None,
         "account": tq.get("account") or "",
@@ -965,6 +998,10 @@ def tq_trade_config() -> dict:
         "tdx_push_mode": push_mode,
         # 「交易信号」自动确认单笔总时限（秒）：定位窗口+OCR+点击+等委托表认领。
         "confirm_timeout": float(tq.get("confirm_timeout") or 12.0),
+        # batch_auto 批合并窗口（2026-12-30）：翻页队列 50 行需一次『全部发送』，
+        # quiet 容忍逐笔入队间隔，max_wait 限定整批最长汇集时间。
+        "tdx_batch_quiet_seconds": float(tq.get("tdx_batch_quiet_seconds") or 1.5),
+        "tdx_batch_max_wait_seconds": float(tq.get("tdx_batch_max_wait_seconds") or 30.0),
     }
 
 
@@ -1587,7 +1624,9 @@ def make_dispatcher(engine: str, mode: str = "simulation", session_id: int = 0):
             price_mode=cfg["price_mode"], client_path=cfg["client_path"],
             auto_confirm_dialog=cfg["auto_confirm_dialog"],
             confirm_timeout=cfg["confirm_timeout"],
-            push_mode=cfg.get("tdx_push_mode", "batch_row"),
+            push_mode=cfg.get("tdx_push_mode", "batch_auto"),
+            batch_quiet=cfg.get("tdx_batch_quiet_seconds", 1.5),
+            batch_max_wait=cfg.get("tdx_batch_max_wait_seconds", 30.0),
         )
         # 确认器观测（2026-12-01）：tdx_confirm/meta.txt 记录会话号，便于定位
         # 「哪个会话/哪个入口在下单」。属性缺失时忽略（不影响下单）。
@@ -2266,7 +2305,7 @@ def test_channel(channel: str = "ths_ui", mode: str = "simulation") -> dict:
             price_mode=cfg["price_mode"], client_path=cfg["client_path"],
             auto_confirm_dialog=cfg["auto_confirm_dialog"],
             confirm_timeout=cfg["confirm_timeout"],
-            push_mode=cfg.get("tdx_push_mode", "batch_row"),
+            push_mode=cfg.get("tdx_push_mode", "batch_auto"),
         )
         try:
             if not dispatcher.heartbeat():
@@ -2587,7 +2626,7 @@ def build_engine(
             account=cfg["account"], account_type=cfg["account_type"],
             price_mode=cfg["price_mode"], client_path=cfg["client_path"],
             auto_confirm_dialog=cfg["auto_confirm_dialog"],
-            push_mode=cfg.get("tdx_push_mode", "batch_row"),
+            push_mode=cfg.get("tdx_push_mode", "batch_auto"),
         )
     else:
         br = bridge_config()
@@ -3314,6 +3353,8 @@ def build_engine(
         backup_engine=getattr(session_row, "backup_engine", None),
         failover_enabled=bool(getattr(session_row, "failover_enabled", False)),
     )
+    # 柜台对照成功后刷新停止态持仓快照（展示缓存，不参与交易/风控）
+    eng._position_snapshot_sink = save_engine_position_snapshot
     # 原生分钟数据源回落/恢复 → risk 事件留痕（回落不能静默）。引擎刚创建，
     # 回调在此挂；开关关闭时为 None，零行为变化。
     if _native_minute_health is not None:
@@ -4799,7 +4840,7 @@ def get_session(db: Session, session_id: int, engine: Optional[LiveEngine] = Non
     if check is None:
         snap_total = (data.get("account_snapshot") or {}).get("total_asset")
         check = {
-            "real_total": None if snap_total is None else str(snap_total),
+            "real_total": None if snap_total is None else dec_str(snap_total),
             "out_of_pool_value": None,
             "expected_total": None,
             "virtual_total": None,
@@ -7942,6 +7983,15 @@ def stop_session(
     if not session:
         return None
     engine = engines.pop(session_id, None)
+    # 停止瞬间落最后一次运行态虚拟持仓快照：柜台对照修正只改内存账本，
+    # 停止态若回到 live_trades 纯重放会重新显示已清仓幽灵仓。
+    if engine is not None:
+        try:
+            save_session_position_snapshot(
+                session_id, engine_virtual_positions(engine))
+        except Exception:  # noqa: BLE001 — 展示缓存失败不得阻断停会话
+            logger.warning("停止态持仓快照写入失败（session %s）",
+                           session_id, exc_info=True)
     # 内置分钟下载：会话停止即随之停止（daemon + 停止事件 + 短 join）。
     stop_minute_download(session_id)
     # stopping 中间态（2026-11-16）：有引擎时先置 stopping（仍算占用，防「刚停就
@@ -9490,12 +9540,22 @@ def liquidate_all(db: Session, confirm: Optional[str], reason: Optional[str],
                   engines: Dict[int, LiveEngine],
                   operator: Optional[str] = None,
                   dry_run: bool = False,
-                  clear_mode: str = "rules"):
+                  clear_mode: str = "rules",
+                  auction: bool = False,
+                  session_ids=None):
     """M2 一键全平 / 一键清仓：需显式 confirm=LIQUIDATE；仅运行中会话。
 
     `clear_mode="rules"`（默认）：既有「紧急全平」，按虚拟持仓整仓走完整闸门链；
     `clear_mode="counter_available"`：「一键清仓」，按柜台快照真实可卖量定量并
     跳过平台虚拟 T+1/在途等账本闸门（交易日历/收盘顺延/发桥/认领保留）。
+    `auction=True`：盘前（交易日 09:15 前）调用时把这批清仓卖单挂成「上一交易日
+    收盘后顺延的日线卖单」，由 09:15 盘前集合竞价以跌停保护价放行；09:15 后调用
+    等同常规即时提交。
+    `session_ids`：可选会话 ID 数组（定向推送到勾选的交易引擎）。缺省/None 保持
+    原有「全部运行中会话」语义。**传数组时服务端逐一复核**：会话须在引擎注册表
+    （运行中）且引擎在线态为 True（`_live_bridge_online`，只读内存心跳、不新发
+    阻塞探针），离线/未知会话返回明确 error 不推送，防止前端在线状态过期后误发。
+    空数组视为非法参数，绝不回退成「全平全部会话」。
     `dry_run=True` 只算不报单（不写 live_orders、不改持仓资金），返回结构不变；
     口令校验对 dry-run 同样生效，避免被当无害探针滥用。
     返回的每个会话明细含 submitted / blocked / deferred / errors / skipped /
@@ -9509,24 +9569,59 @@ def liquidate_all(db: Session, confirm: Optional[str], reason: Optional[str],
     if mode not in ("rules", "counter_available"):
         return False, (400, "非法 clear_mode=%r（仅支持 rules / counter_available）"
                        % clear_mode)
+    selected = None
+    if session_ids is not None:
+        if isinstance(session_ids, (str, bytes)) or not isinstance(
+                session_ids, (list, tuple, set)):
+            return False, (400, "session_ids 须为会话 ID 数组")
+        try:
+            selected = {int(x) for x in session_ids}
+        except (TypeError, ValueError):
+            return False, (400, "session_ids 含非法会话 ID")
+        if not selected:
+            return False, (400, "请至少勾选一个在线交易引擎（session_ids 不能为空）")
+    registry = engines or {}
     results = []
-    for session_id, engine in list((engines or {}).items()):
+    if selected is not None:
+        for sid in sorted(selected):
+            if sid not in registry:
+                results.append({
+                    "session_id": sid, "submitted": 0, "blocked": 0,
+                    "deferred": 0, "errors": 0, "skipped": 0,
+                    "error": "会话未运行（无运行态引擎），未推送清仓指令",
+                })
+    for session_id, engine in list(registry.items()):
+        if selected is not None:
+            if session_id not in selected:
+                continue
+            # 定向推送必须服务端复核在线：前端 30s 轮询的在线徽章可能已过期，
+            # 引擎离线时宁可显式拒绝并回报，不把清仓指令推给不可用通道。
+            if _live_bridge_online(engine) is not True:
+                results.append({
+                    "session_id": session_id, "submitted": 0, "blocked": 0,
+                    "deferred": 0, "errors": 0, "skipped": 0,
+                    "error": "交易引擎离线或在线状态未知，未推送清仓指令",
+                })
+                continue
         fn = getattr(engine, "emergency_liquidate_all", None)
         if fn is None:
             continue
         try:
+            kwargs = dict(reason=reason, operator=operator, dry_run=dry_run)
             if mode == "counter_available":
-                detail = fn(reason=reason, operator=operator, dry_run=dry_run,
-                            clear_mode=mode)
-            else:
-                detail = fn(reason=reason, operator=operator, dry_run=dry_run)
+                kwargs["clear_mode"] = mode
+            if auction:
+                kwargs["auction"] = True
+            detail = fn(**kwargs)
         except Exception as exc:  # noqa: BLE001 — 单会话失败不影响其它会话
             logger.exception("emergency liquidate failed (session %s)",
                              session_id)
             detail = {"error": str(exc)}
         results.append(dict(detail, session_id=session_id))
     return True, {"results": results, "reason": reason,
-                  "dry_run": dry_run, "clear_mode": mode}
+                  "dry_run": dry_run, "clear_mode": mode,
+                  "auction": bool(auction),
+                  "session_ids": sorted(selected) if selected is not None else None}
 
 
 def bridge_status(session_id: int, status: str, engine: Optional[LiveEngine]) -> dict:
@@ -9668,14 +9763,22 @@ def _display_money(value) -> float:
     return float(d) if d is not None else 0.0
 
 
-def aggregate_positions_from_trades(trades: List[LiveTrade]) -> List[dict]:
+def aggregate_positions_from_trades(
+        trades: List[LiveTrade], excluded_order_ids: Optional[set] = None) -> List[dict]:
     """从 live_trades 重放聚合虚拟持仓（与 recover/Position.apply_trade 同口径）。
 
     按 trade_time 顺序：BUY 加权累加持仓+均价，SELL 减仓均价不变。按 (组合策略, 子策略, 股票)
     分组，同票被多个子策略持有时各成一行。返回按 (股票, 组合, 子策略) 排序。
+
+    ``excluded_order_ids``：``external_deal`` / ``bridge_unmatched`` 补记流水对应的
+    LiveOrder.id。这些成交在运行时是 ``backfill_order(..., apply=False)`` 只留痕、
+    不动虚拟持仓（数量/成本由柜台镜面覆盖），离线重放必须用同一口径排除。
     """
     agg: Dict[tuple, Position] = {}
+    skip = excluded_order_ids or set()
     for tr in trades:
+        if skip and getattr(tr, "live_order_id", None) in skip:
+            continue
         key = (tr.portfolio_strategy_id, tr.strategy_id, tr.stock_code)
         pos = agg.get(key)
         if pos is None:
@@ -9752,20 +9855,97 @@ def engine_virtual_positions(engine: LiveEngine) -> List[dict]:
     return sorted(rows, key=lambda r: (r["stock_code"], r["portfolio_id"], r["strategy_id"]))
 
 
+# ---------------------------------------------------------------- 停止态持仓快照
+def _session_position_snapshot_path(session_id: int) -> Path:
+    """运行态最后已知虚拟持仓快照（data/runtime/，与 server.json 同目录）。"""
+    return runtime_dir() / ("live_session_positions_%d.json" % int(session_id))
+
+
+def save_session_position_snapshot(session_id: int,
+                                   positions: List[dict]) -> None:
+    """原子落盘当前运行态虚拟持仓，供停止态展示（不改 live_trades、无需迁移）。
+
+    柜台持仓对照修正只改引擎内存账本 + 审计事件，不回写成交流水；若停止后
+    从 live_trades 全量重放，已按柜台口径清零的历史买入会重新显示成幽灵仓。
+    快照是「最后一次已知运行态」的展示缓存，绝不参与交易/风控/对账。
+    """
+    rows = [
+        dict(r) for r in (positions or [])
+        if isinstance(r, dict) and int(r.get("quantity") or 0) > 0
+    ]
+    payload = {
+        "session_id": int(session_id),
+        "at": datetime.now().isoformat(timespec="seconds"),
+        "positions": rows,
+    }
+    path = _session_position_snapshot_path(session_id)
+    tmp = path.with_name(path.name + ".tmp.%d" % os.getpid())
+    try:
+        tmp.write_text(
+            json.dumps(payload, ensure_ascii=False,
+                       default=lambda o: float(o) if isinstance(o, Decimal) else str(o)),
+            encoding="utf-8",
+        )
+        os.replace(tmp, path)
+    except Exception:  # noqa: BLE001 — 展示缓存失败不得影响运行态
+        logger.warning("保存停止态持仓快照失败（session %s）", session_id, exc_info=True)
+        try:
+            tmp.unlink(missing_ok=True)
+        except Exception:
+            pass
+
+
+def load_session_position_snapshot(session_id: int) -> Optional[List[dict]]:
+    """读停止态持仓快照；缺失/损坏/会话不匹配返回 None（由调用方降级重放）。"""
+    try:
+        data = json.loads(_session_position_snapshot_path(session_id).read_text(
+            encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(data, dict) or data.get("session_id") != int(session_id):
+        return None
+    rows = data.get("positions")
+    if not isinstance(rows, list):
+        return None
+    out = []
+    for r in rows:
+        if (not isinstance(r, dict)
+                or "stock_code" not in r or "quantity" not in r):
+            return None
+        out.append(dict(r))
+    return out
+
+
+def save_engine_position_snapshot(engine) -> None:
+    """LiveEngine 柜台对照成功后的回调（引擎层不反向 import service）。"""
+    try:
+        save_session_position_snapshot(
+            getattr(engine, "session_id"), engine_virtual_positions(engine))
+    except Exception:  # noqa: BLE001 — 展示缓存失败不得影响对照写回
+        logger.warning("刷新停止态持仓快照失败（session %s）",
+                       getattr(engine, "session_id"), exc_info=True)
+
+
 # 外部持仓（真实账户原有持仓）读回缓存 TTL：THS UI 读回慢（约 3~10s，含验证码
 # 流水线），60s 内复用上次读回，避免工作台每次刷新都重走 UI 自动化。
 _EXTERNAL_POS_TTL_SECONDS = 60.0
 
 
 def _normalize_external_symbol(code) -> str:
-    """外部持仓代码归一：带后缀原样返回；6 位数字按首位推断交易所补后缀
+    """外部持仓代码归一：带后缀走统一交易所别名（SHSE/SZSE/BJSE→SH/SZ/BJ）；
+    6 位数字按首位推断交易所补后缀
     （92→BJ（北交所新股段）、6/5/9→SH、4/8→BJ、其余→SZ，与 tdx_tq_dispatcher._exchange_for 同口径）。
 
-    无法归一（非 6 位数字且无后缀）返回空串，调用方丢弃该行。
+    掘金桥 `/positions` 行用 ``instrument=601865`` + ``exchange=SHSE``，展示层拼成
+    ``601865.SHSE``；不归一会让同一笔真实持仓既进主持仓（.SH）又在「池外」表
+    误报一次（2026-12-30 实证 87 笔误报），且与 `position_sync.canonical_code`
+    口径不一致。无法归一（非 6 位数字且无后缀）返回空串，调用方丢弃该行。
     """
+    from core.engine.live.position_sync import canonical_code
+
     text = str(code or "").strip()
     if "." in text:
-        return text
+        return canonical_code(text)
     digits = re.sub(r"\D", "", text)[:6]
     if len(digits) != 6:
         return ""
@@ -10184,7 +10364,8 @@ def attach_peak_info(db: Session, session_id: int,
 def session_positions(db: Session, session_id: int, engine: Optional[LiveEngine]) -> Optional[List[dict]]:
     """持仓分级（策略持仓/原有持仓）。运行中读引擎内存态虚拟持仓（含未落库当日
     变动，标 source=strategy）+ dispatcher 真实持仓差集（原有持仓，source=external）；
-    停止后从 live_trades 重放聚合（无外部数据可得，全部标 source=strategy）。
+    停止后优先显示最后一次运行态持仓快照（与停止前柜台对照后的内存账本一致），
+    快照缺失才从 live_trades 重放并排除 external_deal 补记留痕流水。
 
     session 不存在返回 None。返回 List[dict]，前端按 source 分级渲染。
     """
@@ -10198,17 +10379,59 @@ def session_positions(db: Session, session_id: int, engine: Optional[LiveEngine]
         rows.extend(engine_external_positions(engine))
         attach_peak_info(db, session_id, engine, rows)
         return rows
+    snap = load_session_position_snapshot(session_id)
+    if snap is not None:
+        rows = snap
+        for r in rows:
+            r["source"] = "strategy"
+        attach_peak_info(db, session_id, None, rows)
+        return rows
     trades = (
         db.query(LiveTrade)
         .filter(LiveTrade.live_session_id == session_id)
         .order_by(LiveTrade.trade_time, LiveTrade.id)
         .all()
     )
-    rows = aggregate_positions_from_trades(trades)
+    excluded_order_ids = {
+        row[0] for row in db.query(LiveOrder.id).filter(
+            LiveOrder.live_session_id == session_id,
+            or_(
+                LiveOrder.order_type == "external",
+                LiveOrder.signal_name == "external_deal",
+                LiveOrder.error_message.like("bridge_unmatched:%"),
+            ),
+        ).all()
+    }
+    rows = aggregate_positions_from_trades(
+        trades, excluded_order_ids=excluded_order_ids)
     for r in rows:
         r["source"] = "strategy"
     attach_peak_info(db, session_id, None, rows)
     return rows
+
+
+def counter_position_sync_state(session_id: int,
+                                engine: Optional[LiveEngine]) -> dict:
+    """投资平台 ↔ 交易引擎柜台持仓对照状态（三引擎同逻辑，仅运行中在线引擎）。"""
+    if engine is None:
+        return {
+            "status": "offline", "at": None, "engine": None,
+            "reason": "会话未运行（引擎未启动，不执行柜台持仓拉取）",
+            "interval_seconds": 180, "pre_submit_precheck": False,
+            "summary": {}, "positions": [],
+        }
+    return dict(getattr(engine, "_last_counter_position_sync", {}) or {})
+
+
+def force_counter_position_sync(session_id: int, db: Session,
+                                engine: Optional[LiveEngine]) -> dict:
+    """立即强制拉一次柜台真实持仓（含数量/成本价）并对照镜面覆盖。"""
+    if engine is None:
+        return {"ok": False, "reason": "会话未运行（引擎未启动）"}
+    ok = engine._counter_position_sync(db, trigger="manual")
+    engine._last_counter_position_sync_at = time.monotonic()
+    return {"ok": bool(ok),
+            "state": counter_position_sync_state(session_id, engine)}
 
 
 def serialize_decision(d: LiveDecisionEvent) -> dict:

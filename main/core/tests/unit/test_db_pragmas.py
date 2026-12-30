@@ -5,7 +5,7 @@ from core.db import engine, pool_status
 def test_sqlite_pragmas_wal_and_busy_timeout():
     with engine.connect() as conn:
         assert conn.exec_driver_sql("PRAGMA journal_mode").scalar().lower() == "wal"
-        assert int(conn.exec_driver_sql("PRAGMA busy_timeout").scalar()) == 5000
+        assert int(conn.exec_driver_sql("PRAGMA busy_timeout").scalar()) == 30000
         assert int(conn.exec_driver_sql("PRAGMA foreign_keys").scalar()) == 1
 
 

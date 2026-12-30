@@ -43,7 +43,7 @@
 #       DRY_RUN     (dev print switch, keep False for real trading)
 # 4. Start the strategy and watch the client console. Expected, in order:
 #       [BRIDGE-LIVE] 2026-11-06 09:30:00 bind ok 127.0.0.1:8791 account=... type=CREDIT dry_run=False
-#       [BRIDGE-LIVE] 2026-11-06 09:30:00 init done: build=2026-11-13c
+#       [BRIDGE-LIVE] 2026-11-06 09:30:00 init done: build=2026-12-30a
 #                 dividend=none bindwait=60s; tick scheduled every 1.0s (tag=...)
 #       [BRIDGE-LIVE] 2026-11-06 09:30:01 tick#1 alive listen=127.0.0.1:8791 served_total=0 conns=0
 #    /ping also echoes "build", so you never have to guess which code is live.
@@ -198,7 +198,9 @@ DEFAULT_DIVIDEND_TYPE = "none"     # explicit unadjusted; never "follow" (see ab
 # actually running" is self-evident instead of being guessed from behaviour.
 # Bump it on every behavioural change to this file.
 #   2026-11-13c = bind-first + fast-fail on half-dead sockets (no probe storm)
-BRIDGE_BUILD = "2026-11-13c"
+#   2026-12-30a = /ping declares price_types, three-state arrival confirm,
+#                 unknown side -> direction None (never fake raw 48 as BUY)
+BRIDGE_BUILD = "2026-12-30a"
 HISTORY_DAYS = 30                 # history depth floor (calendar days) for downloads
 CTX_DAILY_DAYS = 90               # interval window for 1d reads (count is unreliable)
 # Fields requested from ContextInfo.get_market_data_ex. MUST be explicit: with
@@ -1965,6 +1967,7 @@ def _handle(method, path, headers, body):
                       # rows in the last /positions reply without a usable cost
                       "pos_missing_cost": _POS_COST_STAT["missing"],
                       "endpoints": list(ENDPOINTS),
+                      "price_types": ["opponent", "limit", "market_best5"],
                       "tick": _tick_count, "served": _tick_served})
 
     if method == "POST" and path == "/order":

@@ -262,26 +262,57 @@ def allow_shared_platform() -> bool:
 
 
 def popup_cfg() -> Dict[str, Any]:
-    """缠论通达信「弹窗填单 + 人点发送」开关（config.chan.tdx_popup）。
+    """缠论通达信「弹窗填单 + 队列完整后一次『全部发送』」开关（config.chan.tdx_popup）。
 
-    - ``enabled``（默认 True）：下单走「推送委托行 → 人工点『发送』」；
+    - ``enabled``（默认 True）：下单走「推送委托行 → 队列稳定后点一次底栏『全部发送』」；
       False 时退回平台口径（``tq_trade.auto_confirm_dialog`` 决定是否自动点）。
-    - ``auto_send``（默认 **False**）：是否由程序自动点『发送』。
-      默认关——窗口被遮挡/点不中时程序只回报原因，绝不静默当成功。
-    - ``confirm_timeout``：自动点发送/人工确认的等待时限（秒）。
+    - ``auto_send``（默认 **True**，2026-12-30 与平台 ``batch_auto`` 对齐）：
+      是否由程序在队列完整后点一次底栏『全部发送』二次确认；沿用推送前清窗、
+      连续两帧稳定与 fail-closed，识别不到按钮/未清空绝不逐行坐标点击。
+      设为 False 时退回「只填单、人点发送」（``pending_send``）。
+    - ``confirm_timeout``：自动点发送/人工确认的等待时限（秒，默认 30.0）。
     """
     raw = _chan_cfg().get("tdx_popup")
     raw = raw if isinstance(raw, dict) else {}
     try:
-        timeout = float(raw.get("confirm_timeout") or 12.0)
+        timeout = float(raw.get("confirm_timeout") or 30.0)
     except (TypeError, ValueError):
-        timeout = 12.0
+        timeout = 30.0
     return {
         "enabled": bool(raw.get("enabled", True)),
-        "auto_send": bool(raw.get("auto_send", False)),
+        "auto_send": bool(raw.get("auto_send", True)),
         "confirm_timeout": max(3.0, timeout),
     }
 
+
+def _tdx_dispatch_kwargs(cfg: Dict[str, Any], pcfg: Dict[str, Any],
+                         live: bool, account_type: Any = None) -> Dict[str, Any]:
+    """TDX 建连参数单一来源（校验 / 执行共用），与平台 make_dispatcher 同口径。
+
+    2026-12-30：显式透传 ``push_mode``（默认 ``batch_auto``）与批合并窗口，
+    避免缠论侧落到构造器默认的 ``serial`` 逐行档、绕过推送前清窗与一次
+    『全部发送』二次确认。
+
+    ``TdxTqDispatcher._batch_enabled()`` 要求 ``auto_confirm_dialog`` 且
+    ``not manual_send``：因此 ``auto_send=True`` 时 ``manual_send=False``
+    才能真启用批量链路；``auto_send=False`` 才开 ``manual_send=True``
+    走「只填单、人点发送」三态与 ``pending_send``。
+    """
+    popup = live and bool(pcfg["enabled"])
+    auto_send = bool(pcfg["auto_send"])
+    return {
+        "account_type": account_type if account_type is not None else cfg["account_type"],
+        "price_mode": cfg["price_mode"],
+        "client_path": cfg["client_path"],
+        "auto_confirm_dialog": (auto_send if popup
+                                else bool(cfg["auto_confirm_dialog"])),
+        "confirm_timeout": pcfg["confirm_timeout"],
+        "manual_send": popup and not auto_send,
+        "push_mode": cfg.get("tdx_push_mode", "batch_auto"),
+        "batch_quiet": cfg.get("tdx_batch_quiet_seconds", 1.5),
+        "batch_max_wait": cfg.get("tdx_batch_max_wait_seconds", 30.0),
+        "batch_auto_flush": True,
+    }
 
 
 def lock_key(engine_key: str, mode: str = "live") -> str:
@@ -556,15 +587,7 @@ def verify_account(engine_key: str, account: str, mode: str = "live") -> Dict[st
             cfg = live_service.tq_trade_config()
             pcfg = popup_cfg()
             live = str(mode or "").lower() == "live"
-            if live and pcfg["enabled"]:
-                manual, auto_confirm = True, bool(pcfg["auto_send"])
-            else:
-                manual, auto_confirm = False, bool(cfg["auto_confirm_dialog"])
-            d = cls(account=value, account_type=cfg["account_type"],
-                    price_mode=cfg["price_mode"], client_path=cfg["client_path"],
-                    auto_confirm_dialog=auto_confirm,
-                    confirm_timeout=pcfg["confirm_timeout"],
-                    manual_send=manual)
+            d = cls(account=value, **_tdx_dispatch_kwargs(cfg, pcfg, live))
         else:
             cls = live_service.ThsUiDispatcher
             if cls is None:
@@ -645,20 +668,11 @@ def make_dispatcher(engine_key: str, mode: str = "live", session_id: int = 0):
         # 弹窗填单只作用于实盘（live）：simulation 或关闭开关时保持平台原口径
         # （auto_confirm_dialog 仍取 tq_trade 配置），绝不无声改平台行为。
         # 注意：**即使账户与平台共用**（未配置 chan.account.tdx）也必须在这里
-        # 构造，不能直接委托平台工厂——平台工厂读的是 tq_trade.auto_confirm_dialog
-        # （默认 true），会把 chan.tdx_popup.auto_send=false 的「人工点发送」绕过，
-        # 变成程序自动点『发送』。参数仍全部取自同一份 tq_trade 配置，不产生漂移。
-        if live and pcfg["enabled"]:
-            manual, auto_confirm = True, bool(pcfg["auto_send"])
-        else:
-            manual, auto_confirm = False, bool(cfg["auto_confirm_dialog"])
-        dis = dis(
-            account=b["account"], account_type=b["account_type"],
-            price_mode=cfg["price_mode"], client_path=cfg["client_path"],
-            auto_confirm_dialog=auto_confirm,
-            confirm_timeout=pcfg["confirm_timeout"],
-            manual_send=manual,
-        )
+        # 构造，不能直接委托平台工厂——平台工厂不读 chan.tdx_popup.auto_send，
+        # 会把缠论侧的「人工点发送」开关绕过。参数仍全部取自同一份 tq_trade 配置，
+        # 并显式透传 batch_auto 与合并窗口，与平台主链不产生漂移。
+        dis = dis(account=b["account"],
+                  **_tdx_dispatch_kwargs(cfg, pcfg, live, b["account_type"]))
         # 与平台工厂同口径：确认器观测（tdx_confirm/meta.txt）记录会话号。
         try:
             dis.session_id = session_id

@@ -80,29 +80,37 @@ _POPUP_WAIT_INTERVAL = 0.5
 
 #: 通达信报单推送模式（2026-12-15，config.tq_trade.tdx_push_mode）：
 #: - serial     ：现状（保留）——每笔 place_order 推送后立即逐笔 OCR/点『发送』/认领；
-#: - batch_row  ：方案5（默认）——同批先全部推入「交易信号」窗口，一次截窗/OCR
+#: - batch_row  ：方案5——同批先全部推入「交易信号」窗口，一次截窗/OCR
 #:                批量定位后连续逐行点各行行尾『发送』（不碰底栏『全部发送』，
-#:                不连带窗口内残留待发送行）；
-#: - batch_auto ：整批推入 + 推送前队列基线为空（无历史残留待发送行）→ 点一次
-#:                底栏『全部发送』，**用点击后队列是否清空判定整批是否发出**
-#:                （2026-12-28 改版：不再要求本批每行都能在一屏内唯一定位）；
-#:                基线非空/未知、底栏按钮 OCR 定位不到、点击后队列未清空 →
-#:                回退逐行点（同 batch_row）。
+#:                不连带窗口内残留待发送行）；支持滚动定位可视区外行；
+#: - batch_auto ：**默认档**，推送前先清窗（底栏『全部取消』）→ 整批推入 +
+#:                连续两帧稳定 + 预检通过后点一次底栏『全部发送』，**用点击后
+#:                队列是否清空判定整批是否发出**。严格 fail-closed：预检失败、
+#:                底栏按钮 OCR 定位不到、队列未清空时绝不回退逐行坐标点击
+#:                （2026-12-30 13:16 回退逐行曾致行上移串列、20009 废单），
+#:                整批留 deferred 等清窗后重推；逐行模式仅显式 batch_row 档使用。
 TDX_PUSH_MODE_SERIAL = "serial"
 TDX_PUSH_MODE_BATCH_ROW = "batch_row"
 TDX_PUSH_MODE_BATCH_AUTO = "batch_auto"
 TDX_PUSH_MODES = (TDX_PUSH_MODE_SERIAL, TDX_PUSH_MODE_BATCH_ROW,
                   TDX_PUSH_MODE_BATCH_AUTO)
 #: 批量确认合并窗口：末笔入批后静默 *_QUIET 秒（或首笔入批后 *_MAX_WAIT 秒）flush。
-_BATCH_QUIET_SECONDS = 0.35
-_BATCH_MAX_WAIT_SECONDS = 2.0
+#: 2026-12-30：交易信号窗为翻页式队列（50 行可全部入队但分多屏显示），50 笔
+#: 连续推送要求合并成 1 批、只点一次『全部发送』；0.35s/2.0s 会把逐笔入队切成
+#: 多小批，故默认放宽到 1.5s/30s，配置可调（live_service 透传），大批量人工单
+#: 再由 batch_window() 临时放宽至覆盖整批推送时长。
+_BATCH_QUIET_SECONDS = 1.5
+_BATCH_MAX_WAIT_SECONDS = 30.0
 _BATCH_RESULTS_MAX = 200
+#: 本引擎近期推送指纹保留时长/条数（batch_auto 归属残留行判据）
+_OWNED_PUSH_TTL_SECONDS = 900.0
+_OWNED_PUSH_MAX = 200
 
 
 def normalize_push_mode(value: Any) -> str:
-    """规范化 tq_trade.tdx_push_mode（非法/缺省 → batch_row 默认档）。"""
+    """规范化 tq_trade.tdx_push_mode（非法/缺省 → batch_auto 默认档）。"""
     mode = str(value or "").strip().lower()
-    return mode if mode in TDX_PUSH_MODES else TDX_PUSH_MODE_BATCH_ROW
+    return mode if mode in TDX_PUSH_MODES else TDX_PUSH_MODE_BATCH_AUTO
 
 # 涨跌停价：**行情直给优先**（2026-12-01 用户口径）。
 # 只读探测实测（TQ get_more_info_batch）：ZTPrice=涨停价、DTPrice=跌停价、
@@ -375,9 +383,9 @@ class TdxTqDispatcher(OrderDispatcher):
         self._account_type = str(account_type or "stock")
         self._price_mode = str(price_mode or "my")
         self._client_path = str(client_path or "")
-        # 2026-12-15：通达信报单推送三档（serial 保留 / batch_row 默认 / batch_auto）。
+        # 2026-12-15：通达信报单推送三档（serial 保留 / batch_row / batch_auto 默认）。
         # 默认 serial 保持构造侧兼容（单测/其它调用方不传时行为不变）；平台实盘
-        # 会话由 live_service 按 config.tq_trade.tdx_push_mode（缺省 batch_row）传入。
+        # 会话由 live_service 按 config.tq_trade.tdx_push_mode（缺省 batch_auto）传入。
         self.push_mode = normalize_push_mode(push_mode)
         self._batch_quiet = max(0.0, float(batch_quiet))
         self._batch_max_wait = max(self._batch_quiet, float(batch_max_wait))
@@ -393,6 +401,8 @@ class TdxTqDispatcher(OrderDispatcher):
         self._batch_thread: Optional[threading.Thread] = None
         self._batch_closed = False
         self._batch_results: "OrderedDict[str, Dict[str, Any]]" = OrderedDict()
+        #: 本引擎近期推送行指纹 → 推送 epoch 秒（batch_auto 归属残留行判据）
+        self._owned_push_history: "OrderedDict[tuple, float]" = OrderedDict()
         #: 本次 place_order 是否以「批量待确认」返回（引擎据此识别提交态）
         self.last_batch_order_key: Optional[str] = None
         # 「弹窗填单 + 人点发送」（缠论实盘，2026-12-01）：order_stock 把代码/价格/
@@ -1933,8 +1943,10 @@ class TdxTqDispatcher(OrderDispatcher):
             take_baseline = self._batch_needs_baseline()
         else:
             take_baseline = bool(self._auto_confirm_dialog)
-        # batch_auto 的『全部发送』闸门要求「推送前队列为空」：拍基线时同时记录
-        # 窗口内历史待发送行数（empty/residual/unknown）。其它档只取指纹不变。
+        # batch_auto 的『全部发送』闸门要求「推送前队列已空」：清窗基线与
+        # order_stock 之前拍（empty/cleared/residual/unknown）。推送前本批
+        # 一笔未入队，一次底栏『全部取消』即可无差别清历史行，避免事后靠 OCR
+        # 区分新旧行；清窗失败则回退逐行安全路径。其它档只取指纹不变。
         baseline: Sequence[tuple] = ()
         queue_baseline_state = "unknown"
         if take_baseline:
@@ -2153,6 +2165,30 @@ class TdxTqDispatcher(OrderDispatcher):
         with self._batch_cond:
             return not self._batch_pending
 
+    def _remember_owned_push(self, spec) -> None:
+        """登记本引擎已推送行指纹（batch_auto 归属窗口内残留行的主证据）。"""
+        fp = (str(spec.code6), str(spec.direction), int(spec.volume),
+              round(float(spec.price or 0.0), 2), spec.seconds)
+        now = time.time()
+        with self._batch_cond:
+            hist = self._owned_push_history
+            hist[fp] = now
+            while len(hist) > _OWNED_PUSH_MAX:
+                hist.popitem(last=False)
+            for k in [k for k, ts in hist.items()
+                      if now - ts > _OWNED_PUSH_TTL_SECONDS]:
+                hist.pop(k, None)
+
+    def _owned_baseline_fingerprints(self) -> Tuple[tuple, ...]:
+        """返回仍在有效期内的本引擎推送指纹。"""
+        now = time.time()
+        with self._batch_cond:
+            hist = self._owned_push_history
+            for k in [k for k, ts in hist.items()
+                      if now - ts > _OWNED_PUSH_TTL_SECONDS]:
+                hist.pop(k, None)
+            return tuple(hist.keys())
+
     def _enqueue_batch_order(self, *, order, symbol, code6, direction, price,
                              vol, sent_at, baseline, dialog_before,
                              popup_state, res, msg, order_stock_request,
@@ -2178,7 +2214,9 @@ class TdxTqDispatcher(OrderDispatcher):
             price=float(price), sent_at=sent_at, limit_up=float(limit_up),
             limit_down=float(limit_down), pid=os.getpid(),
             entry=self.entry_tag(), session_id=getattr(self, "session_id", None),
+            account_id=str(self._account_id),
         )
+        self._remember_owned_push(spec)
         key = self.order_id(order)
         nowm = time.monotonic()
         item = {
@@ -2228,6 +2266,31 @@ class TdxTqDispatcher(OrderDispatcher):
                                  name="tdx-batch-confirm", daemon=True)
             self._batch_thread = t
         t.start()
+
+    @contextlib.contextmanager
+    def batch_window(self, *, quiet: float, max_wait: float):
+        """临时放宽批量合并窗口（大批量人工单），退出即恢复，不污染常规档位。
+
+        `_batch_loop` 每次循环实时读取 `_batch_quiet` / `_batch_max_wait`，因此
+        推送前放宽即可让整批 50 笔自然汇入同一批；退出时立即唤醒 flush 线程。
+        """
+        with self._batch_cond:
+            old_quiet, old_wait = self._batch_quiet, self._batch_max_wait
+            self._batch_quiet = max(old_quiet, float(quiet))
+            self._batch_max_wait = max(self._batch_quiet, float(max_wait))
+            self._batch_cond.notify_all()
+        try:
+            yield
+        finally:
+            with self._batch_cond:
+                self._batch_quiet, self._batch_max_wait = old_quiet, old_wait
+                self._batch_cond.notify_all()
+
+    def _confirm_timeout_for_batch(self, n: int) -> float:
+        """大批量翻页队列渲染需要更长的定位窗口，按笔数线性放宽、上限 30s。"""
+        if n <= 10:
+            return float(self._confirm_timeout)
+        return max(float(self._confirm_timeout), min(30.0, 6.0 + 0.4 * n))
 
     def _batch_loop(self) -> None:
         """合并窗口 flush 线程：末笔入批静默 quiet 秒（或首笔后 max_wait 秒）执行一批。"""
@@ -2348,10 +2411,26 @@ class TdxTqDispatcher(OrderDispatcher):
             per: List[Any] = [outcome]
             used = "single"
         elif hasattr(confirmer, "confirm_batch"):
-            bout = confirmer.confirm_batch(
-                specs, is_submitted_list=subs, baseline=baseline,
-                mode=mode, on_clicked=_on_clicked,
-                baseline_state=baseline_state)
+            # 50 行翻页队列渲染/连续两帧稳定需要更长定位窗口；按批量临时放宽，
+            # 结束即恢复，避免后续小批次/单笔等待被永久拉长。
+            timeout_need = self._confirm_timeout_for_batch(len(items))
+            old_timeout = getattr(confirmer, "timeout", None)
+            if isinstance(old_timeout, (int, float)) and timeout_need > old_timeout:
+                confirmer.timeout = timeout_need
+            deadline = time.time() + timeout_need
+            try:
+                bout = confirmer.confirm_batch(
+                    specs, is_submitted_list=subs, baseline=baseline,
+                    mode=mode, on_clicked=_on_clicked,
+                    baseline_state=baseline_state,
+                    owned_baseline=(self._owned_baseline_fingerprints()
+                                    if mode == "auto" else ()),
+                    account_id=(str(self._account_id)
+                                if mode == "auto" else ""),
+                    deadline=deadline)
+            finally:
+                if isinstance(old_timeout, (int, float)):
+                    confirmer.timeout = old_timeout
             per = list(getattr(bout, "per_spec", []) or [])
             used = str(getattr(bout, "mode_used", mode) or mode)
             batch_detail = str(getattr(bout, "detail", "") or "")

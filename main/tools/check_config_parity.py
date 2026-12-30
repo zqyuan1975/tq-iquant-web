@@ -5,7 +5,7 @@
 - 封装版值   = ``_defaults() ⊕ packaging/config.template.yaml``（装到目标机的生效值）；
 - 两者**逐项一致**：全部布尔开关 + ENUM_PATHS 里的短枚举；
 - 例外只有三类：
-  1) ``REQUIRED_OFF``：7 项故意留关，两侧都必须为 false（红线 2 项 + 执行语义 5 项）；
+  1) ``REQUIRED_OFF``：6 项故意留关，两侧都必须为 false（红线 1 项 + 执行语义 5 项）；
   2) ``MUST_BE_EMPTY``：6 项凭据/路径，封装侧必须为空（不得把构建机账号带进安装包）；
   3) ``RELEASE_DEFAULT_ONLY``：运行时热切换键，模板必须等于代码默认值，
      不跟随 config.yaml 里的临时对比值（如 entry_profile）。
@@ -32,12 +32,13 @@ sys.path.insert(0, str(REPO / "main"))
 DEFAULT_SOURCE = REPO / "config.yaml"
 DEFAULT_TEMPLATE = REPO / "packaging" / "config.template.yaml"
 
-#: 故意留关（两侧都必须 false）。前 2 项是红线，后 5 项是执行语义保护。
+#: 故意留关（两侧都必须 false）。第 1 项是红线，后 5 项是执行语义保护。
+#: 注：chan.tdx_popup.auto_send 于 2026-12-30 移出本集合——TDX 已升级为
+#: batch_auto（推送前清窗 → 连续两帧稳定 → 一次『全部发送』+ fail-closed），
+#: 与平台主链同口径，源码与封装模板统一为 true/30s，见 packaging/switches.md。
 REQUIRED_OFF: Dict[str, str] = {
     "chan.auto_trade_enabled":
         "红线：开机自动批准并执行命令单，装到别人机器上不可接受",
-    "chan.tdx_popup.auto_send":
-        "红线：程序自动点『发送』，绕过人工确认",
     "backup.restore_enabled":
         "破坏性入口：用备份覆盖当前库，误触即丢当日数据",
     "chan.universe.enabled":

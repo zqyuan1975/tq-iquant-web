@@ -16297,3 +16297,120 @@ def test_external_signals_queue_during_warmup_then_flush():
     assert any(p.get("rule") == "external_signal_warmup_flushed"
                for _, p in events)
 
+
+
+# ---- 2026-12-30：QMT（可选价型/缺省对手价）与掘金（原生限价）两桥价型语义 ----
+
+def test_goldminer_native_limit_dispatcher_does_not_send_price_type():
+    """掘金桥原生限价：不下发 price_type 字段，回执按 limit 口径回显，审批价原样。"""
+    def respond(request):
+        if request.url.path == "/ping":
+            return httpx.Response(200, json={
+                "ok": True, "price_types": ["limit"],
+                "endpoints": ["/ping", "/order", "/price_limit"]})
+        if request.url.path == "/order":
+            return httpx.Response(200, json={"ok": True,
+                                             "data": {"cl_ord_id": "cl-gm-1"}})
+        if request.url.path == "/orders":
+            return httpx.Response(200, json={"ok": True, "data": []})
+        return httpx.Response(404, json={"ok": False})
+
+    rec = _Recorder(respond=respond)
+    client = httpx.Client(transport=httpx.MockTransport(rec.handler))
+    disp = HttpBridgeDispatcher(base_url="http://127.0.0.1:7801", client=client,
+                                channel="goldminer_bridge")
+    assert disp.native_limit_price() is True
+    assert disp.supports_price_type("limit") is True
+    order = OrderEvent(
+        strategy_id=1, portfolio_id=1, stock_code="600000.SH",
+        trade_type=TradeType.BUY, signal_type=SignalType.OPEN,
+        quantity=100, price=Decimal("10.50"),
+        bar_time=datetime(2026, 8, 5, 10, 0))
+    disp.place_order(order, price_type="limit")
+    payload = json.loads(next(
+        r for r in rec.requests if r.url.path == "/order").content)
+    assert "price_type" not in payload
+    assert payload["price"] == 10.5
+    assert disp.last_order_price_type == "limit"
+
+
+def test_goldminer_native_limit_skips_price_refresh(monkeypatch):
+    """原生限价桥不做提交前刷价（免 TQ 抢锁），审批价即委托价。"""
+    factory, _ = _db_factory()
+    port, ctx = _portfolio_single(period="1m")
+    ctx.max_order_amount = Decimal("1000")
+    stock = "600000.SH"
+    bar_time = datetime(2026, 8, 5, 10, 0)
+
+    def respond(request):
+        path = request.url.path
+        if path == "/ping":
+            return httpx.Response(200, json={
+                "ok": True, "price_types": ["limit"],
+                "endpoints": ["/order", "/price_limit"]})
+        if path == "/order":
+            return httpx.Response(200, json={"ok": True, "price_type": "limit"})
+        if path == "/positions":
+            return httpx.Response(200, json={"ok": True, "data": []})
+        return httpx.Response(404, json={"ok": False})
+
+    rec = _Recorder(respond=respond)
+    client = httpx.Client(transport=httpx.MockTransport(rec.handler))
+    disp = HttpBridgeDispatcher(base_url="http://127.0.0.1:7801", client=client,
+                                channel="goldminer_bridge")
+    engine = _make_engine(disp, factory, port)
+    monkeypatch.setattr(engine, "_refresh_submit_price",
+                        lambda _o: pytest.fail("原生限价通道不得刷价"))
+    engine.signal_cache = {(1, stock, bar_time): [
+        {"name": "open_sig", "value": 1}]}
+    engine._handle_bar(port, _bar(stock, "9.3", bar_time))
+
+    db = factory()
+    row = db.query(LiveOrder).one()
+    db.close()
+    assert row.price == Decimal("9.3")
+    payload = json.loads(next(
+        r for r in rec.requests if r.url.path == "/order").content)
+    assert "price_type" not in payload and payload["price"] == 9.3
+
+
+def test_manual_explicit_price_sends_limit_on_qmt_without_refresh(monkeypatch):
+    """QMT 人工单显式给价：按单切 limit(prType=11)、不刷价，审批价原样下发。"""
+    factory, _ = _db_factory()
+    port, _ctx = _portfolio_single(period="1m")
+
+    def respond(request):
+        path = request.url.path
+        if path == "/ping":
+            return httpx.Response(200, json={
+                "ok": True,
+                "price_types": ["opponent", "limit", "market_best5"],
+                "endpoints": ["/order", "/price_limit"]})
+        if path == "/order":
+            return httpx.Response(200, json={"ok": True, "price_type": "limit"})
+        if path == "/positions":
+            return httpx.Response(200, json={"ok": True, "data": []})
+        return httpx.Response(404, json={"ok": False})
+
+    rec = _Recorder(respond=respond)
+    disp, _ = _make_dispatcher(rec)
+    engine = _make_engine(disp, factory, port)
+    engine.execution_mode = "manual"
+    # 固定到连续交易时段，避免午休/盘后墙钟让本用例变成时段守卫测试
+    engine.ctx.clock = lambda: datetime(2026, 10, 30, 10, 0)
+    monkeypatch.setattr(engine, "_refresh_submit_price",
+                        lambda _o: pytest.fail("显式价不得刷成实时价"))
+    engine._approval_cfg_cache = {
+        "ttl_seconds": 900.0, "exempt_sells": True,
+        "manual_max_amount": Decimal("0"), "min_interval_ms": 0,
+    }
+    result = engine.submit_manual_order(1, "600000.SH", "BUY", 100,
+                                        price=Decimal("10.50"))
+    assert result["status"] == "accepted"
+    db = factory()
+    row = db.query(LiveOrder).one()
+    db.close()
+    assert row.price == Decimal("10.50")
+    payload = json.loads(next(
+        r for r in rec.requests if r.url.path == "/order").content)
+    assert payload["price_type"] == "limit" and payload["price"] == 10.5

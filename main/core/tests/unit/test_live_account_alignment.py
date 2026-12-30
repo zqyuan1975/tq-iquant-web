@@ -2008,6 +2008,35 @@ def test_equity_deviation_excludes_out_of_pool_positions():
     assert events == []
 
 
+def test_equity_deviation_outputs_plain_decimal_strings():
+    """API 展示字段不得裸露 Decimal 运算尾零（954742.5100000000000000000000）。"""
+    factory, _ = _db_factory()
+    port, _ = _portfolio_single()
+    engine = _mk_engine(_AcctDispatcher(), factory, port)
+    events = []
+    engine._emit = lambda ev, data: events.append((ev, data))
+    engine.virtual_equity = lambda: Decimal("954742.5100000000000000000000")
+    engine._note_equity_deviation(Decimal("976418.59"), [])
+    check = engine._latest_equity_check
+    assert check["virtual_total"] == "954742.51"
+    assert check["real_total"] == "976418.59"
+    assert check["out_of_pool_value"] == "0"
+    assert len(check["deviation_pct"].split(".")[-1]) <= 8
+    assert events == []
+
+    # 触发告警时事件字段同样不得带尾零
+    engine._latest_equity_check = None
+    engine._equity_deviation_warned = False
+    engine.virtual_equity = lambda: Decimal("100000.0000000000000000000000")
+    engine._note_equity_deviation(Decimal("130000"), [])
+    hits = [d for ev, d in events
+            if ev == "risk" and d.get("rule") == "equity_deviation"]
+    assert len(hits) == 1
+    assert hits[0]["virtual_total"] == "100000"
+    assert hits[0]["real_total"] == "130000"
+    assert len(hits[0]["deviation_pct"].split(".")[-1]) <= 8
+
+
 # ---- ⑦ 重启 = 只重读账本：起账锚点（seam）不受当日总资产/当日现价影响 ----
 
 def test_recover_uses_seam_anchor_and_ignores_daily_price_drift():

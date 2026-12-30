@@ -9,25 +9,28 @@
 | 项 | 数量 | 说明 |
 |---|---|---|
 | 布尔开关总数 | 89 | `_defaults() ⊕ packaging/config.template.yaml` 生效值中的全部布尔键（2026-12-27 实测） |
-| 已开启 | 60 | 与源码版相同，无需干预 |
-| 已关闭 | 29 | 7 项**故意留关**（见第 2 节）+ 13 项源码本已关闭（见第 3 节）+ 其余运行/业务布尔 |
+| 已开启 | 61 | 与源码版相同，无需干预（含 2026-12-30 放开的 `chan.tdx_popup.auto_send`） |
+| 已关闭 | 28 | 6 项**故意留关**（见第 2 节）+ 13 项源码本已关闭（见第 3 节）+ 其余运行/业务布尔 |
 | 凭据/路径留空 | 6 | 见第 4 节，不填等于该通道不可用 |
 
-## 2. 故意留关的 7 项（封装版与源码版都为 false）
+## 2. 故意留关的 6 项（封装版与源码版都为 false）
 
-这 7 项不是封装改的，源码版运行配置里同样是关闭。封装版不替使用者做有实盘后果的决定。
+这 6 项不是封装改的，源码版运行配置里同样是关闭。封装版不替使用者做有实盘后果的决定。
 
 | # | 开关（config.yaml 路径） | 默认 | 怎么开 | 开了会怎样 |
 |---|---|---|---|---|
 | 1 | `backup.restore_enabled` | false | 改 `true` 后重启；或在「系统设置 → 数据备份」里用恢复入口 | **破坏性**：用备份覆盖当前库，误触即丢当日数据。开启后仍需前端二次确认、无运行中会话、备份校验通过，并在替换前自动备份当前库 |
 | 2 | `chan.auto_trade_enabled` | false | 改 `true` 后重启 | 缠论调度器生成的 draft 单**自动批准并执行**（纪律闸/时段/互斥仍生效）。装机即自报单不可接受，必须由使用者显式开启；建议先在影子盘跑通再开 |
-| 3 | `chan.tdx_popup.auto_send` | false | 改 `true` 后重启 | 通达信弹窗填单后**程序自动点『发送』**，跳过人工确认。必须先把 `chan.tdx_popup.enabled` 与通道调通、确认窗口标题/坐标稳定，否则会误点 |
-| 4 | `chan.universe.enabled` | false | 改 `true` 并把 `chan.universe.source` 设为 `tq_full_market` | 票池从「冻结缓存」改为「盘后按原包口径全市场重建」，出池结果与缓存池不一致、历史回测不可复现；需本机 TQ 在线且盘后窗口充足 |
-| 5 | `live.quote_fallback.enabled` | false | 改 `true` 后重启 | 实盘 1m 行情改走降级链（tq → iquant → goldminer），切源会改变行情来源与新鲜度，必须按装机环境逐台确认；默认单源失败即告警，不静默换源 |
-| 6 | `live.baseline_auto_reset.enabled` | false | 改 `true` 后重启 | 交易日 15:05 把实盘基准/昨收/末值**自动对齐到当日真实总资产**（峰值不回撤）。属资金口径动作，会每天归零真实-虚拟偏差；仅在账户快照存在且日期=今天时执行 |
-| 7 | `chan.account.allow_shared_platform` | false | 改 `true` 后重启 | 缠论未锁定专用账户时**静默共用平台账户**下单。默认要求显式锁定（`chan.account.tdx` 等），未锁定会被 preflight 以 `account_unlocked` 拦下 |
+| 3 | `chan.universe.enabled` | false | 改 `true` 并把 `chan.universe.source` 设为 `tq_full_market` | 票池从「冻结缓存」改为「盘后按原包口径全市场重建」，出池结果与缓存池不一致、历史回测不可复现；需本机 TQ 在线且盘后窗口充足 |
+| 4 | `live.quote_fallback.enabled` | false | 改 `true` 后重启 | 实盘 1m 行情改走降级链（tq → iquant → goldminer），切源会改变行情来源与新鲜度，必须按装机环境逐台确认；默认单源失败即告警，不静默换源 |
+| 5 | `live.baseline_auto_reset.enabled` | false | 改 `true` 后重启 | 交易日 15:05 把实盘基准/昨收/末值**自动对齐到当日真实总资产**（峰值不回撤）。属资金口径动作，会每天归零真实-虚拟偏差；仅在账户快照存在且日期=今天时执行 |
+| 6 | `chan.account.allow_shared_platform` | false | 改 `true` 后重启 | 缠论未锁定专用账户时**静默共用平台账户**下单。默认要求显式锁定（`chan.account.tdx` 等），未锁定会被 preflight 以 `account_unlocked` 拦下 |
 
-安全前提（开 2/3/7 之前必须满足）：`chan.execution_mode` 与账户已核对、`chan.preflight_enabled=true`（默认）、
+> 2026-12-30 变更：`chan.tdx_popup.auto_send` 从「故意留关」移出，源码与封装模板统一 `true` / `confirm_timeout=30.0`。
+> 通达信弹窗已升级 `batch_auto`（推送前清窗 → 连续两帧稳定 → 一次点底栏『全部发送』，预检失败 fail-closed，不回退逐行坐标点击），
+> 与平台 `tq_trade.tdx_push_mode=batch_auto` 同口径；改 `false` 仍可退回只填单、人工逐行点『发送』。
+
+安全前提（开 2/6 之前必须满足）：`chan.execution_mode` 与账户已核对、`chan.preflight_enabled=true`（默认）、
 `chan.preflight_position_check=true`（默认）、通达信/同花顺客户端已登录正确账号。
 
 ## 3. 源码本已关闭的 13 项（封装版保持关闭，不是封装改的）

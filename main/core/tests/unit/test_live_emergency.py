@@ -126,3 +126,78 @@ def test_liquidate_rejects_unknown_clear_mode(db_session):
     assert err[0] == 400
     assert "clear_mode" in err[1]
     assert called == []
+
+
+def test_liquidate_passes_auction_flag(db_session):
+    """auction=True 透传引擎（盘前集合竞价清仓）并回显在结果里。"""
+    class _LiquidEngine:
+        def __init__(self):
+            self.auction = None
+
+        def emergency_liquidate_all(self, reason=None, operator=None,
+                                    dry_run=False, clear_mode="rules",
+                                    auction=False):
+            self.auction = auction
+            return {"submitted": 0, "blocked": 0, "deferred": 2,
+                    "errors": 0, "skipped": 0, "auction_pending": True,
+                    "details": []}
+
+    engine = _LiquidEngine()
+    ok, data = live_service.liquidate_all(
+        db_session, "LIQUIDATE", "集合竞价清仓", {3: engine}, "tester",
+        clear_mode="counter_available", auction=True)
+    assert ok is True
+    assert engine.auction is True
+    assert data["auction"] is True
+    assert data["results"][0]["deferred"] == 2
+    assert data["results"][0]["auction_pending"] is True
+
+
+def test_liquidate_session_ids_targets_only_selected_online_engine(db_session):
+    """勾选在线引擎时只向目标推送，服务端复核在线态并回放逐会话结果。"""
+    called = []
+
+    class _LiquidEngine:
+        def __init__(self, online):
+            self.bridge_online = online
+
+        def emergency_liquidate_all(self, **kwargs):
+            called.append(kwargs)
+            return {"submitted": 4, "blocked": 0, "deferred": 0,
+                    "errors": 0, "skipped": 0, "details": []}
+
+    engines = {1: _LiquidEngine(True), 2: _LiquidEngine(True),
+               3: _LiquidEngine(False)}
+    ok, data = live_service.liquidate_all(
+        db_session, "LIQUIDATE", "一键清仓", engines, "tester",
+        clear_mode="counter_available", session_ids=[1, 3, 99])
+    assert ok is True
+    assert data["session_ids"] == [1, 3, 99]
+    assert len(called) == 1
+    assert called[0]["clear_mode"] == "counter_available"
+    by_sid = {r["session_id"]: r for r in data["results"]}
+    assert by_sid[1]["submitted"] == 4
+    assert "离线" in by_sid[3]["error"]
+    assert by_sid[3]["submitted"] == 0
+    assert "未运行" in by_sid[99]["error"]
+    assert 2 not in by_sid
+
+
+def test_liquidate_rejects_empty_or_invalid_session_ids(db_session):
+    """空数组绝不回退成全平全部会话；非法类型显式 400。"""
+    called = []
+
+    class _LiquidEngine:
+        bridge_online = True
+
+        def emergency_liquidate_all(self, **kwargs):
+            called.append(kwargs)
+            return {"submitted": 1}
+
+    engines = {1: _LiquidEngine()}
+    for bad in ([], "1", [None], ["abc"]):
+        ok, err = live_service.liquidate_all(
+            db_session, "LIQUIDATE", None, engines, session_ids=bad)
+        assert ok is False
+        assert err[0] == 400
+    assert called == []

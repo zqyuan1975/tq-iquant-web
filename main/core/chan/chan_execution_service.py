@@ -522,19 +522,33 @@ def _transition(r, target: str) -> bool:
     return True
 
 
-def _supports_price_type(dispatcher) -> bool:
-    """桥通道支持显式 price_type；tdx/ths 的 place_order(order) 无该参数。"""
+def _bridge_order_kwargs(dispatcher, price: Optional[float]) -> Dict[str, Any]:
+    """按桥 /ping price_types 选本单 price_type；无价绝不发双桥均不支持的 market。"""
+    if price is None or float(price) <= 0:
+        return {}
+    wanted = "limit"
+    return {"price_type": wanted} if _supports_price_type(dispatcher, wanted) else {}
+
+
+def _supports_price_type(dispatcher, price_type: str = "limit") -> bool:
+    """桥通道是否支持**实际要下发**的 price_type；tdx/ths 的 place_order 无该参数。
+
+    按 /ping price_types 逐价型核验（2026-12-30 双桥契约）：QMT 支持
+    ``opponent/limit/market_best5``、掘金仅支持 ``limit``；两者均**不支持**
+    ``market``，绝不能再像旧版那样无价时硬传 ``price_type="market"``。
+    """
     st = getattr(dispatcher, "supports_price_type", None)
     if st is None:
         return False
     try:
-        return bool(st("limit"))
+        return bool(st(price_type))
     except Exception:  # noqa: BLE001
         return False
 
 
 #: 必须显式给价的通道：TDX 下单框结构上必须有价（price<=0 直接拒单），
-#: THS 的 place_order 也按委托价填单。桥通道支持市价（price_type=market）。
+#: THS 的 place_order 也按委托价填单。桥通道按自身价型契约：QMT 缺省对手价
+#: opponent（有显式价切 limit），掘金原生限价 limit，均不接受 market。
 _PRICE_REQUIRED_ENGINES = frozenset({"tdx_tq", "ths_ui"})
 
 #: 基准价来源 → 下单记录里的 price_source（复盘时能看出「这一单挂的是哪根价」）
@@ -566,7 +580,8 @@ def _resolve_price(engine: str, code: str, price: Optional[float],
 
     优先级：调用方显式价 > 命令单 ``snapshot.signal_price``（判定当时的价，
     持仓止盈止损建单时写入）> 纪律计算的计划入场价 ``entry_price``。
-    桥通道（iquant/goldminer）无价时保持市价单，语义不变。
+    桥通道（iquant/goldminer）无价时不传 price_type，按各自价型契约处理
+    （QMT 缺省 opponent、掘金原生 limit 且本地拒无价单），不再是 market。
 
     TDX/THS **不接受**无价委托（TDX 直接 ``invalid order price``），此前这里
     恒为 None → 手动/自动执行在默认引擎 tdx_tq 上必然失败，属「阻断成交」，
@@ -853,12 +868,18 @@ def _execute_reserved(db, r, code: str, eng: str, mode: str,
             quantity=qty, price=Decimal(str(price)) if price else None,
             bar_time=datetime.now(), signal_name=r.signal_name,
         )
-        result = dispatcher.place_order(order, price_type="limit" if price else "market") \
-            if _supports_price_type(dispatcher) else dispatcher.place_order(order)
-        # 弹窗填单（缠论实盘）：委托行已推到「交易信号」窗口、等人工点『发送』。
-        # 这不是「已提交柜台」，必须落到 pending_send 等守护认领；窗口不可用/
-        # 自动点发送失败同样带原因回到这里，不静默当成功。
-        if str(getattr(dispatcher, "last_submit_state", "") or "") == "pending_send":
+        # 2026-12-30 双桥价型契约：仅按**实际下发的价型**查 /ping price_types。
+        # 有显式价 → limit（QMT prType=11 按审批价、掘金原生限价）；
+        # 无价 → 不传 price_type，由桥缺省处理（QMT opponent / 掘金本地拒无价 limit），
+        # 绝不发双桥均不支持的 price_type="market"。
+        result = dispatcher.place_order(order, **_bridge_order_kwargs(dispatcher, price))
+        # 弹窗填单（缠论实盘）：
+        # - pending_send：auto_send=false / 自动点发送失败，委托行已在「交易信号」
+        #   窗口、等人工点『发送』，不是「已提交柜台」，落 pending_send 等守护认领；
+        # - batch_queued：batch_auto 已推入翻页队列、等待一次底栏『全部发送』
+        #   二次确认，此刻尚未报柜台，命令单进 submitted 由守护按柜台委托回填。
+        submit_state = str(getattr(dispatcher, "last_submit_state", "") or "")
+        if submit_state == "pending_send":
             return _record_pending_send(
                 db, r, eng, mode, code, direction, qty, price, price_source,
                 snap, acct, dict(getattr(dispatcher, "last_pending_detail", {}) or {}),
@@ -866,6 +887,10 @@ def _execute_reserved(db, r, code: str, eng: str, mode: str,
         if not _transition(r, "submitted"):
             return {"ok": False, "error": f"状态 {r.status} 不可提交"}
         r.engine = eng
+        if submit_state == "batch_queued":
+            note = ("通达信批量队列已入队：待队列稳定后点一次底栏『全部发送』"
+                    "二次确认（此刻尚未报柜台）")
+            r.note = f"{note}｜{r.note}" if r.note else note
         if isinstance(result, str) and result:
             # 桥通道：place_order 返回认领键字符串 → 存 order_ref 供守护精确匹配。
             # TDX 通道返回 TradeEvent（即时成交）或 None——order_ref 留空，由

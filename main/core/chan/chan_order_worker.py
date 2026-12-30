@@ -378,7 +378,12 @@ def sweep_buy_window(db, now: Optional[datetime] = None) -> Dict[str, Any]:
 
 
 def _place(dispatcher, order: OrderEvent, limit: bool):
-    """桥通道支持 price_type 时显式传参；tdx/ths 的 place_order(order) 不接受该参数。"""
+    """仅当桥 /ping 明确声明 limit 且本单要限价时传 price_type="limit"。
+
+    2026-12-30 双桥契约：QMT 声明 opponent/limit/market_best5，掘金仅 limit；
+    两者都不支持 market，无价/追价不显式传价型，按桥缺省处理。
+    tdx/ths 的 place_order(order) 不接受该参数。
+    """
     st = getattr(dispatcher, "supports_price_type", None)
     supports = False
     if st is not None:

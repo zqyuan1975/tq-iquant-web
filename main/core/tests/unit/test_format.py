@@ -1,6 +1,6 @@
 from decimal import Decimal
 
-from core.engine.format import fmt_money, fmt_price, fmt_qty, fmt_pct
+from core.engine.format import dec_str, fmt_money, fmt_price, fmt_qty, fmt_pct
 
 
 def test_fmt_money_rounds_and_thousands():
@@ -30,3 +30,15 @@ def test_none_and_garbage_return_dash():
     assert fmt_qty(None) == "—"
     assert fmt_pct(None) == "—"
     assert fmt_money("not-a-number") == "—"
+
+
+def test_dec_str_strips_decimal_operation_tail_zeros():
+    # Decimal 乘除运算带 28 位精度尾零：API 展示字段必须输出干净定点串
+    assert dec_str(Decimal("954742.5100000000000000000000")) == "954742.51"
+    assert dec_str(Decimal("100000.0000")) == "100000"
+    assert dec_str(Decimal("0.0000")) == "0"
+    assert dec_str(Decimal("-0.001"), 2) == "0"
+    assert dec_str(Decimal("1.005"), 2) == "1.01"
+    assert dec_str(Decimal("-0.35957136"), 8) == "-0.35957136"
+    assert dec_str(None) is None
+    assert dec_str("not-a-number") is None

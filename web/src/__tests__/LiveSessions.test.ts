@@ -4416,3 +4416,92 @@ describe('LiveSessions — 模式可见性（P2-8）', () => {
     w.unmount()
   })
 })
+
+describe('LiveSessions.vue 账户全貌金额展示', () => {
+  it('虚拟净值等 Decimal 字符串去尾零并按分格式展示（不裸露 28 位小尾）', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([runningSession])
+    ;(getLiveSession as any).mockResolvedValue({
+      account_snapshot: {
+        total_asset: 976418.59,
+        available_cash: 456087.59,
+        market_value: 520331,
+        captured_at: '2026-12-30 08:00:40',
+      },
+      equity_check: {
+        virtual_total: '954742.5100000000000000000000',
+        real_total: '976418.59',
+        deviation_pct: '-0.35957136',
+        out_of_pool_value: '364964.00',
+      },
+      trading_calendar: null,
+    })
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    const box = w.find('[data-test="equity-check"]')
+    expect(box.exists()).toBe(true)
+    expect(box.text()).toContain('954,742.51')
+    expect(box.text()).not.toContain('954742.5100000000000000000000')
+    expect(box.text()).toContain('976,418.59')
+    expect(box.text()).toContain('364,964.00')
+    expect(box.text()).toContain('-35.96%')
+    w.unmount()
+  })
+})
+
+describe('LiveSessions.vue 实盘工作台明细列表统一折叠（默认 5 笔）', () => {
+  it('持仓超过 5 笔时默认只渲染前 5 行，展开/收起切换不丢数据', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([runningSession])
+    ;(getLivePositions as any).mockResolvedValue(
+      Array.from({ length: 8 }, (_, i) => ({
+        stock_code: `60000${i}.SH`, quantity: 100, avg_cost: 10,
+        market_value: 1000, portfolio_id: 1, strategy_id: 1, source: 'strategy',
+      })),
+    )
+    ;(getPortfolios as any).mockResolvedValue([
+      { id: 1, name: '稳健组合', strategies: [{ id: 1, name: '日线趋势', portfolio_id: 1 }] },
+    ])
+    const w = mount(LiveSessions)
+    await flushPromises()
+
+    const posTable = w.findAll('table').find((t) => t.text().includes('来源'))!
+    expect(posTable.findAll('tbody tr').length).toBe(5)
+    const bar = w.find('[data-test="fold-positions-pool"]')
+    expect(bar.exists()).toBe(true)
+    expect(bar.text()).toContain('展开全部 8 笔')
+    expect(bar.text()).toContain('默认仅显示前 5 笔')
+
+    await bar.find('button').trigger('click')
+    expect(posTable.findAll('tbody tr').length).toBe(8)
+    expect(w.find('[data-test="fold-positions-pool"]').text()).toContain('收起')
+
+    await w.find('[data-test="fold-positions-pool-toggle"]').trigger('click')
+    expect(posTable.findAll('tbody tr').length).toBe(5)
+    w.unmount()
+  })
+
+  it('委托子栏目同样默认折叠到 5 笔，可展开查看全部', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([runningSession])
+    ;(getLiveOrders as any).mockResolvedValue(
+      Array.from({ length: 7 }, (_, i) => ({
+        id: i + 1, created_at: '2026-12-30 10:00:00', trade_type: 'BUY',
+        stock_code: `00000${i}.SZ`, status: 'filled', quantity: 100, price: 10,
+      })),
+    )
+    const w = mount(LiveSessions)
+    await flushPromises()
+    const tab = w.findAll('button').find((b) => b.text() === '委托')!
+    await tab.trigger('click')
+    await flushPromises()
+
+    const bar = w.find('[data-test="fold-orders-list"]')
+    expect(bar.exists()).toBe(true)
+    expect(bar.text()).toContain('展开全部 7 笔')
+    expect(w.find('[data-test="order-progress"]').exists()).toBe(true)
+    const orderRows = () => w.findAll('[data-test="order-progress"]').length
+    expect(orderRows()).toBe(5)
+    await w.find('[data-test="fold-orders-list-toggle"]').trigger('click')
+    expect(orderRows()).toBe(7)
+    w.unmount()
+  })
+})

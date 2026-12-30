@@ -586,6 +586,11 @@ class MinuteDownloadService:
     def _loop(self) -> None:
         try:
             while not self._stop.is_set():
+                if getattr(self, "batch_paused", False):
+                    # 批量报单快速通道窗口：暂缓新一轮 7709 抓取，错开资源争抢；
+                    # 线程保持存活，结束即恢复，不触发监督重建。
+                    self._wait(0.5)
+                    continue
                 started = time.monotonic()
                 try:
                     summary = self.run_once()

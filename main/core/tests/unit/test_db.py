@@ -9,10 +9,10 @@ from core.db import _enable_sqlite_fk
 
 
 def test_sqlite_pragmas_on_connect(tmp_path):
-    """每连接开启外键约束 + WAL 日志模式 + busy_timeout（写锁等待 5s）。"""
+    """每连接开启外键约束 + WAL 日志模式 + busy_timeout（写锁等待 30s）。"""
     eng = create_engine(f"sqlite:///{(tmp_path / 't.db').as_posix()}")
     event.listen(eng, "connect", _enable_sqlite_fk)
     with eng.connect() as conn:
         assert conn.exec_driver_sql("PRAGMA foreign_keys").scalar() == 1
         assert str(conn.exec_driver_sql("PRAGMA journal_mode").scalar()).lower() == "wal"
-        assert conn.exec_driver_sql("PRAGMA busy_timeout").scalar() == 5000
+        assert conn.exec_driver_sql("PRAGMA busy_timeout").scalar() == 30000

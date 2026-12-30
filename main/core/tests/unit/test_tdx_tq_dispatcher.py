@@ -1867,8 +1867,9 @@ class _BatchConfirmer:
     def confirm(self, spec, is_submitted=None, deadline=None,
                 on_clicked=None, baseline=None):
         self.single_calls += 1
+        ref = self.refs[(self.single_calls - 1) % len(self.refs)]
         self.orders_holder.append(_order(
-            code=spec.code6, flag=0, ref=self.refs[0],
+            code=spec.code6, flag=0, ref=ref,
             price=float(spec.price), vol=int(spec.volume)))
         if on_clicked:
             on_clicked()
@@ -1877,8 +1878,15 @@ class _BatchConfirmer:
 
     def confirm_batch(self, specs, is_submitted_list=None, deadline=None,
                       on_clicked=None, baseline=None, mode="row",
-                      baseline_state="unknown"):
+                      baseline_state="unknown", owned_baseline=None,
+                      account_id=""):
         self.batch_calls.append((list(specs), mode))
+        self.batch_kwargs = getattr(self, "batch_kwargs", []) + [{
+            "baseline_state": baseline_state,
+            "owned_baseline": tuple(owned_baseline or ()),
+            "account_id": account_id,
+            "deadline": deadline,
+        }]
         for idx, spec in enumerate(specs):
             ref = self.refs[idx] if idx < len(self.refs) else "W%03d" % (900 + idx)
             self.orders_holder.append(_order(
@@ -1899,9 +1907,9 @@ class _BatchConfirmer:
 
 def test_normalize_push_mode_defaults_and_values():
     from core.engine.tdx_tq_dispatcher import normalize_push_mode
-    assert normalize_push_mode(None) == "batch_row"
-    assert normalize_push_mode("") == "batch_row"
-    assert normalize_push_mode("bogus") == "batch_row"
+    assert normalize_push_mode(None) == "batch_auto"
+    assert normalize_push_mode("") == "batch_auto"
+    assert normalize_push_mode("bogus") == "batch_auto"
     assert normalize_push_mode("serial") == "serial"
     assert normalize_push_mode("BATCH_AUTO") == "batch_auto"
     assert normalize_push_mode(" batch_row ") == "batch_row"
@@ -1967,7 +1975,8 @@ def test_batch_auto_passes_queue_baseline_state_to_confirmer(fake, no_quote):
 
         def confirm_batch(self, specs, is_submitted_list=None, deadline=None,
                           on_clicked=None, baseline=None, mode="row",
-                          baseline_state="unknown"):
+                          baseline_state="unknown", owned_baseline=None,
+                          account_id=""):
             self.baseline_states.append(baseline_state)
             return super().confirm_batch(
                 specs, is_submitted_list=is_submitted_list, deadline=deadline,
@@ -2022,7 +2031,8 @@ def test_batch_confirm_failure_recorded_zero_clicks(fake, no_quote):
     class _FailBatch(_BatchConfirmer):
         def confirm_batch(self, specs, is_submitted_list=None, deadline=None,
                           on_clicked=None, baseline=None, mode="row",
-                          baseline_state="unknown"):
+                          baseline_state="unknown", owned_baseline=None,
+                          account_id=""):
             self.batch_calls.append((list(specs), mode))
             per = [SimpleNamespace(ok=False, detail="未定位到待发送行", clicks=0, stale=0)
                    for _ in specs]
@@ -2040,3 +2050,97 @@ def test_batch_confirm_failure_recorded_zero_clicks(fake, no_quote):
     for o in (o1, o2):
         rec = d.pop_batch_result(d.order_id(o))
         assert rec and rec["ok"] is False and rec["clicks"] == 0
+
+
+# ---- 2026-12-30：三档报单模式核查 + 归属残留主证据透传 ----
+
+def test_serial_push_mode_confirms_each_order_immediately(fake, no_quote):
+    """serial 档：每笔推送后立即单笔确认并同步返回 TradeEvent，不入批。"""
+    fake.msg = "已发送信号至客户端，待用户确认！"
+    confirmer = _BatchConfirmer(fake.orders, refs=("W801", "W802"))
+    d = TdxTqDispatcher(confirmer=confirmer, push_mode="serial")
+    d.price_limit_bounds = lambda _s: None
+    first = d.place_order(_order_event("000001", 1000, "10.5"))
+    d.place_order(_order_event("600000", 500, "12.0"))
+    assert first is not None, "首笔应立即单笔确认并返回 TradeEvent"
+    assert confirmer.single_calls == 2 and confirmer.batch_calls == []
+    assert d.last_submit_state == "submitted"
+
+
+def test_batch_row_mode_passes_no_owned_baseline(fake, no_quote):
+    """batch_row 档：逐行点『发送』，不探测队列基线、不传归属残留证据。"""
+    fake.msg = "已发送信号至客户端，待用户确认！"
+    confirmer = _BatchConfirmer(fake.orders, refs=("W821", "W822"))
+    confirmer.snapshot_queue_baseline = lambda: pytest.fail(
+        "batch_row 不得探测队列基线")
+    d = TdxTqDispatcher(confirmer=confirmer, push_mode="batch_row",
+                        batch_auto_flush=False)
+    d.price_limit_bounds = lambda _s: None
+    d.place_order(_order_event("000001", 1000, "10.5"))
+    d.place_order(_order_event("600000", 500, "12.0"))
+    d.flush_batch_now()
+    assert confirmer.batch_calls[0][1] == "row"
+    kw = confirmer.batch_kwargs[-1]
+    assert kw["owned_baseline"] == () and kw["account_id"] == ""
+
+
+def test_batch_auto_mode_passes_owned_baseline_and_account(fake, no_quote):
+    """batch_auto 默认档：本引擎近期推送指纹与账号透传，用于归属残留先取消去重。"""
+    fake.msg = "已发送信号至客户端，待用户确认！"
+    confirmer = _BatchConfirmer(fake.orders, refs=("W831", "W832"))
+    d = TdxTqDispatcher(confirmer=confirmer, push_mode="batch_auto",
+                        batch_auto_flush=False)
+    d.price_limit_bounds = lambda _s: None
+    d.place_order(_order_event("000001", 1000, "10.5"))
+    d.place_order(_order_event("600000", 500, "12.0"))
+    owned = d._owned_baseline_fingerprints()
+    assert len(owned) == 2, "两笔已推送行指纹均登记在本引擎历史中"
+    d.flush_batch_now()
+    assert confirmer.batch_calls[0][1] == "auto"
+    kw = confirmer.batch_kwargs[-1]
+    assert kw["owned_baseline"] == owned
+    assert kw["account_id"] == str(d._account_id)
+
+
+def test_batch_auto_50_orders_merge_into_one_all_send(fake, no_quote):
+    """50 笔翻页队列：一次 flush → 一次 confirm_batch(mode=auto)，单次『全部发送』。"""
+    fake.msg = "已发送信号至客户端，待用户确认！"
+    confirmer = _BatchConfirmer(fake.orders,
+                                refs=tuple("W%04d" % i for i in range(500, 600)))
+    d = TdxTqDispatcher(confirmer=confirmer, push_mode="batch_auto",
+                        batch_auto_flush=False)
+    d.price_limit_bounds = lambda _s: None
+    for i in range(50):
+        d.place_order(_order_event("%06d.SH" % (600000 + i), 100, "10.50"))
+    assert d._batch_quiet >= 1.0 and d._batch_max_wait >= 30.0, \
+        "默认窗口须足以合并 50 笔连续入队"
+    assert d.flush_batch_now() == 50
+    assert len(confirmer.batch_calls) == 1, "50 笔应合并为 1 批，只点一次『全部发送』"
+    specs, mode = confirmer.batch_calls[0]
+    assert mode == "auto" and len(specs) == 50
+    assert d.last_batch_order_key
+
+
+def test_batch_window_temporary_override_restores_defaults():
+    """手工大批量临时放宽合并窗口，退出即恢复，不影响常规单笔/策略信号。"""
+    d = TdxTqDispatcher(batch_auto_flush=False)
+    q0, w0 = d._batch_quiet, d._batch_max_wait
+    with d.batch_window(quiet=2.0, max_wait=90.0):
+        assert d._batch_quiet >= 2.0 and d._batch_max_wait >= 90.0
+    assert (d._batch_quiet, d._batch_max_wait) == (q0, w0)
+
+
+def test_large_batch_extends_confirm_timeout_and_restores(fake, no_quote):
+    """50 笔翻页渲染确认时限自动加长，flush 后恢复原值。"""
+    fake.msg = "已发送信号至客户端，待用户确认！"
+    confirmer = _BatchConfirmer(fake.orders,
+                                refs=tuple("W%04d" % i for i in range(600, 700)))
+    confirmer.timeout = 12.0
+    d = TdxTqDispatcher(confirmer=confirmer, push_mode="batch_auto",
+                        batch_auto_flush=False)
+    d.price_limit_bounds = lambda _s: None
+    for i in range(50):
+        d.place_order(_order_event("%06d.SH" % (601000 + i), 100, "10.50"))
+    d.flush_batch_now()
+    assert confirmer.timeout == 12.0, "确认时限必须复原，防止后续批次无限等待"
+    assert confirmer.batch_kwargs[-1].get("deadline") is not None

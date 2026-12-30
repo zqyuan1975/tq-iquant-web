@@ -341,3 +341,25 @@ def test_bridge_start_filter_allows_restarted_ledger_orders(monkeypatch, tmp_pat
     assert "cl-foreign-old" not in cls, "他策略旧回报仍须过滤"
     assert "cl-foreign-new" in cls
 
+
+
+def test_ping_payload_declares_limit_only_price_types():
+    """掘金桥自述仅 limit：平台据此走原生限价口径，不误当对手价通道。"""
+    m = _load_bridge()
+    body = m.ping_payload()
+    assert body["ok"] is True
+    assert body.get("price_types") == ["limit"]
+    assert "/price_limit" in body["endpoints"]
+
+
+def test_place_order_rejects_non_limit_price_type():
+    """显式 price_type=opponent/market_best5 一律 fail-closed，绝不静默按限价承接。"""
+    m = _load_bridge()
+    for pt in ("opponent", "market_best5", "bogus"):
+        out = m.place_order({"code": "000001.SZ", "op": "buy", "volume": 100,
+                             "price": 10.0, "price_type": pt,
+                             "order_id": "pt-reject-%s" % pt,
+                             "remark": "pt-reject-%s" % pt})
+        assert out["ok"] is False
+        assert "limit-only" in out["error"]
+        assert out["data"]["status"] == "Invalid"

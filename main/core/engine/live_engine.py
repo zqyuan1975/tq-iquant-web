@@ -22,7 +22,7 @@ import threading
 import time
 from collections import OrderedDict
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal, InvalidOperation, ROUND_CEILING, ROUND_HALF_UP
@@ -39,7 +39,7 @@ from sqlalchemy.orm.exc import DetachedInstanceError
 from .portfolio import Portfolio
 from .position import Position
 from core.runtime import process_tag
-from .format import dec_money, dec_price, fmt_money, fmt_pct, fmt_price
+from .format import dec_money, dec_price, dec_str, fmt_money, fmt_pct, fmt_price
 from .execution_engine import ExecutionEngine, LiveT1Checker
 from .cash_allocator import (
     REASON_INSUFFICIENT_CASH,
@@ -170,8 +170,10 @@ from .live.order_machine import (
     _MANUAL_REVIEW_MARKER,
     _SENT_UNCLAIMED_TAG,
     _SENT_UNCLAIMED_MARKER,
+    _SENT_UNCLAIMED_GRACE_MARKER,
     _EXTERNAL_KEY_PREFIX,
 )
+from .live import position_sync as counter_position_sync
 from .live.breaker import BreakerService
 from .live.account_risk import AccountRiskService
 from .live.daily_closer import DailyCloser
@@ -189,6 +191,7 @@ from .regime import CausalRegimeTracker
 from ..config import (
     load_config, pending_risk_close_enabled, channel_offline_block_buys,
     channel_offline_exempt_external_signals,
+    channel_offline_exempt_explicit_batch,
 )
 from ..services.notify_service import notify
 from core.models import (
@@ -538,18 +541,19 @@ def _position_code(row) -> str:
     """真实持仓行的代码归一：symbol 优先，桥通道回退 instrument+exchange。
 
     TDX/THS 的 get_positions 返回带后缀 symbol；QMT/掘金桥 /positions 行
-    没有 symbol，只有 instrument（601827）与 exchange（SH）。只认 symbol
-    会让导入/快照把全部行静默丢掉（2026-11-06 实证：桥 15 只持仓、导入 0 只、
-    工作台持仓表为空）。口径与 _intraday_reconcile_diffs/_reconcile_positions
-    一致：instrument.exchange。
+    没有 symbol，只有 instrument（601827）与 exchange（SH / SHSE / SZSE）。
+    只认 symbol 会让导入/快照把全部行静默丢掉（2026-11-06 实证：桥 15 只持仓、
+    导入 0 只、工作台持仓表为空）。交易所后缀统一经
+    ``counter_position_sync.canonical_exchange`` 归一到 SH/SZ/BJ，与平台股票池
+    及柜台对照同源（2026-12-30 实证：掘金 SHSE/SZSE 未归一导致 87 笔全判池外）。
     """
     if not isinstance(row, dict):
         return ""
     code = str(row.get("symbol") or "").strip()
     if code:
-        return code
+        return counter_position_sync.canonical_code(code)
     inst = str(row.get("instrument") or "").strip()
-    exch = str(row.get("exchange") or "").strip()
+    exch = counter_position_sync.canonical_exchange(row.get("exchange"))
     if inst and exch:
         return "%s.%s" % (inst, exch)
     return ""
@@ -1173,6 +1177,20 @@ class LiveEngine:
         self._engine_key = engine_key
         self._acct_snap_interval = account_snapshot_interval
         self._last_acct_capture = 0.0
+        # 投资平台 ↔ 交易引擎柜台持仓定时对照（默认 3 分钟，仅引擎在线运行时执行）
+        self._counter_position_sync_interval = 180.0
+        self._last_counter_position_sync_at = 0.0
+        self._last_counter_position_sync: dict = {
+            "status": "pending", "at": None, "reason": "尚未首次对照",
+            "summary": {}, "positions": [],
+        }
+        self._counter_position_sync_lock = threading.Lock()
+        # 盘后强制一次柜台持仓对照并写回平台台账（默认 15:35，每交易日一次；
+        # 收盘清扫 + 盘后固定价格交易结束后执行，读取失败不落标记、下轮重试）。
+        # 可由 config.yaml tq_trade.counter_position_close_sync_time 覆盖。
+        self._counter_position_close_sync_time = _parse_hhmm(
+            _trade_cfg.get("counter_position_close_sync_time"), (15, 35))
+        self._counter_position_close_sync_date = None
         # 账户快照采集互斥（2026-12-25）：会话启动的首采与 deals 节拍定时轮
         # 可能在不同线程同时到期，非阻塞抢锁保证同一时刻只有一份快照在写。
         self._acct_capture_lock = threading.Lock()
@@ -1398,6 +1416,8 @@ class LiveEngine:
         self._channel_offline_block_cfg: Optional[bool] = None
         # XB-3：external_file 买单对「行情停滞」假警的豁免开关（惰性读配置）
         self._channel_offline_exempt_cfg: Optional[bool] = None
+        # 显式给价批量测试单对「行情停滞」假警的豁免开关（惰性读配置）
+        self._channel_offline_exempt_batch_cfg: Optional[bool] = None
         # 批准路径最近一次真正提交的 live_orders.id（None=被闸门拦下）
         self._approval_submitted_id: Optional[int] = None
         # 人工操作节流：action_type -> 上次成功时刻（monotonic）
@@ -5049,7 +5069,9 @@ class LiveEngine:
                             db, portfolio, order,
                             self._order_period(portfolio, order) or "1d",
                             emit_signal=False,
-                            price_type=pre_open_price_type)
+                            price_type=pre_open_price_type,
+                            bypass_ledger_gates=bool(getattr(
+                                order, "_bypass_ledger_on_release", False)))
                     finally:
                         if pre_open_price_type is not None:
                             echo = getattr(
@@ -7517,6 +7539,10 @@ class LiveEngine:
                 self._deals_executor,
                 functools.partial(self._capture_account_snapshot_tick, True),
             )
+            await asyncio.get_running_loop().run_in_executor(
+                self._deals_executor,
+                functools.partial(self._counter_position_sync_tick, True),
+            )
         except asyncio.CancelledError:
             raise
         except Exception:  # noqa: BLE001 — 辅助链路失败不得反噬 start
@@ -7924,6 +7950,12 @@ class LiveEngine:
                     logger.exception(
                         "account snapshot capture error (session %s)",
                         self.session_id)
+            # 投资平台 ↔ 交易引擎柜台持仓定时对照（默认 3 分钟，仅运行中在线引擎）
+            try:
+                self._counter_position_sync_tick()
+            except Exception:  # noqa: BLE001 — 辅助对照不阻断成交回填
+                logger.exception(
+                    "counter position sync error (session %s)", self.session_id)
             with self._book_lock:
                 self._consume_execution_receipts()
                 converged_ids = self._poll_deals() or []
@@ -7956,6 +7988,14 @@ class LiveEngine:
                 # 方案 E：成交回填可能已清仓 → 峰值表按「当前持仓」收敛（删已归零行）
                 # 此处持仓账本已按成交更新、集合完整，允许清仓删行。
                 self._flush_position_peaks(allow_delete=True)
+            # 盘后强制柜台持仓对照（15:35，每交易日一次）：成交/撤单全部落定后
+            # 把柜台真实持仓最终写回平台台账；读取失败不落幂等标记、下轮重试。
+            try:
+                self._maybe_counter_position_close_sync()
+            except Exception:  # noqa: BLE001 — 辅助对照不阻断成交回填
+                logger.exception(
+                    "counter position close sync error (session %s)",
+                    self.session_id)
             # 资金释放补放：成交回填已更新持仓/现金，按 30s 节流复核一次
             # 待资金释放买单；异常由本函数内部兜底，绝不打断成交回填主职责。
             nowm = time.monotonic()
@@ -8442,11 +8482,11 @@ class LiveEngine:
         if virtual > 0:
             pct = (expected - virtual) / virtual
         self._latest_equity_check = {
-            "real_total": str(real_total),
-            "out_of_pool_value": str(out_value),
-            "expected_total": str(expected),
-            "virtual_total": str(virtual),
-            "deviation_pct": str(pct) if pct is not None else None,
+            "real_total": dec_str(real_total),
+            "out_of_pool_value": dec_str(out_value),
+            "expected_total": dec_str(expected),
+            "virtual_total": dec_str(virtual),
+            "deviation_pct": dec_str(pct, 8) if pct is not None else None,
             "computed_at": now_shanghai().strftime("%Y-%m-%d %H:%M:%S"),
         }
         if self._equity_deviation_warned or pct is None:
@@ -8462,10 +8502,10 @@ class LiveEngine:
         self._emit_risk_safe({
             "gate": "equity_deviation", "rule": "equity_deviation",
             "action": "notice", "session_id": self.session_id,
-            "real_total": str(real_total),
-            "virtual_total": str(virtual),
-            "out_of_pool_value": str(out_value),
-            "deviation_pct": str(pct),
+            "real_total": dec_str(real_total),
+            "virtual_total": dec_str(virtual),
+            "out_of_pool_value": dec_str(out_value),
+            "deviation_pct": dec_str(pct, 8),
             "message": ("真实账户总资产 %s（剔除池外 %s）与虚拟净值 %s 偏差 %+.2f%%。"
                         "虚拟净值按组合配置资金起账，与柜台真实总资产不直接可比"
                         "（长期偏差属口径差）；如需对齐请调整组合资金配置，"
@@ -8486,7 +8526,8 @@ class LiveEngine:
         # C1（2026-11-18）：差异台账（默认关闭）。净值差只确认口径，不改账。
         self._note_reconciliation_diff(
             "equity", expected=expected, actual=real_total,
-            detail="virtual=%s;deviation_pct=%s" % (virtual, pct))
+            detail="virtual=%s;deviation_pct=%s" % (
+                dec_str(virtual), dec_str(pct, 8)))
 
     # ---------------- 外部现金流（③） ----------------
     def apply_cash_flow(self, portfolio_id: int, amount: Decimal) -> bool:
@@ -8518,6 +8559,199 @@ class LiveEngine:
                         "剔除累计净流入口径）" % (fmt_money(amount), portfolio_id)),
         })
         return True
+
+    def _counter_position_sync_tick(
+        self, force: bool = False, trigger: str = "periodic",
+    ) -> bool:
+        """投资平台 ↔ 交易引擎柜台持仓定时对照（默认 180s，仅运行中的在线引擎）。
+
+        与账户快照同节拍（deals 线程）触发，独立节流 + 非阻塞互斥；启动首采 /
+        盘后强制 / 手动入口 ``force=True`` 立即对照一次。读取真实持仓（含数量/
+        可卖量/成本价）后：镜面覆盖虚拟账本 → 导入池内真实仓 → 连续确认清幽灵仓
+        → 落对照状态供工作台展示与委托前排重。任何读取失败均 fail-closed，
+        绝不把失败当空仓。
+        """
+        if not getattr(self, "_running", False) or self._stop_requested:
+            return False
+        nowm = time.monotonic()
+        if (not force
+                and nowm - self._last_counter_position_sync_at
+                < self._counter_position_sync_interval):
+            return False
+        if not self._counter_position_sync_lock.acquire(blocking=False):
+            return False
+        try:
+            self._last_counter_position_sync_at = nowm
+            db = self._db_session_factory()
+            try:
+                return self._counter_position_sync(db, trigger=trigger)
+            finally:
+                db.close()
+        finally:
+            self._counter_position_sync_lock.release()
+
+    def _maybe_counter_position_close_sync(
+        self, now: Optional[datetime] = None,
+    ) -> bool:
+        """盘后强制一次柜台持仓对照并写回平台台账（每交易日一次，默认 15:35）。
+
+        盘中已有 180s 定时 + 委托前强制比对；收盘清扫与盘后固定价格交易结束后
+        再执行不可跳过的 force 对照，把柜台真实数量/可卖/成本价最终写回平台
+        台账（镜面覆盖 + 导入池内真实仓 + 清幽灵仓），保证当日账本与柜台闭合。
+        读取失败 / 非交易日 / 会话已停 → 不落当日标记，下轮继续重试。
+        """
+        if not getattr(self, "_running", False) or self._stop_requested:
+            return False
+        now = now or now_shanghai()
+        today = now.date()
+        if self._counter_position_close_sync_date == today:
+            return False
+        if (now.hour, now.minute) < self._counter_position_close_sync_time:
+            return False
+        if not self._calendar.is_trading_day(today):
+            return False
+        ok = self._counter_position_sync_tick(
+            force=True, trigger="close_forced")
+        if ok:
+            self._counter_position_close_sync_date = today
+        return bool(ok)
+
+    def _counter_position_sync(
+        self, db: Session, trigger: str = "periodic",
+        raw: Optional[List[dict]] = None,
+    ) -> bool:
+        """执行一次柜台持仓对照（含真实数量与成本价）；返回是否成功。
+
+        ``raw`` 可由委托前预检传入刚拉到的同一份柜台原始持仓，避免一次提交
+        重复读 TQ / 桥两次；None 时自行拉取。
+        """
+        now = now_shanghai()
+        if raw is None:
+            raw = counter_position_sync.fetch_counter_positions_raw(
+                getattr(self, "_dispatcher", None))
+        if raw is None:
+            self._last_counter_position_sync = {
+                "status": "unavailable", "at": now.isoformat(),
+                "engine": self._engine_key, "trigger": trigger,
+                "reason": "引擎未启动/离线或柜台持仓读取失败（未做任何对照）",
+                "summary": {}, "positions": [],
+            }
+            self._emit("decision", {
+                "session_id": self.session_id,
+                "gate": "counter_position_sync_unavailable",
+                "engine": self._engine_key, "trigger": trigger,
+                "message": "柜台持仓对照跳过：引擎未启动/读取失败（不按空仓处理）",
+            })
+            return False
+        norm = counter_position_sync.normalize_positions(raw)
+        with _ambient_write_session(db):
+            try:
+                self._mirror_bridge_positions(db, raw, now)
+            except Exception:  # noqa: BLE001 — 镜像失败不阻断对照展示
+                logger.exception("counter sync mirror failed (session %s)",
+                                 self.session_id, exc_info=True)
+            try:
+                self._import_external_positions(db, raw, now)
+            except Exception:  # noqa: BLE001
+                logger.exception("counter sync import failed (session %s)",
+                                 self.session_id, exc_info=True)
+            try:
+                self._detect_counter_cleared_holdings(db, raw, now)
+            except Exception:  # noqa: BLE001
+                logger.exception("counter sync clear failed (session %s)",
+                                 self.session_id, exc_info=True)
+        summary = counter_position_sync.summarize_positions(
+            norm, counter_position_sync.virtual_holdings_of(self))
+        self._last_counter_position_sync = {
+            "status": "ok", "at": now.isoformat(),
+            "engine": self._engine_key, "trigger": trigger,
+            "reason": ("盘后强制对照：柜台真实持仓（数量/可卖/成本价）已最终写回平台台账"
+                       if trigger == "close_forced"
+                       else "柜台真实持仓（数量/可卖/成本价）已对照并镜面覆盖虚拟账本"),
+            "interval_seconds": self._counter_position_sync_interval,
+            "pre_submit_precheck": True,
+            "summary": summary, "positions": norm,
+        }
+        self._emit("decision", {
+            "session_id": self.session_id,
+            "gate": "counter_position_sync",
+            "engine": self._engine_key, "trigger": trigger,
+            "real_count": summary["real_count"],
+            "real_quantity": summary["real_quantity"],
+            "real_cost_known": summary["real_cost_known"],
+            "virtual_count": summary["virtual_count"],
+            "diff_count": summary["diff_count"],
+            "message": ("柜台持仓对照：真实 %d 笔/%d 股（成本可读 %d）"
+                        " vs 平台台账 %d 笔，差异 %d"
+                        % (summary["real_count"], summary["real_quantity"],
+                           summary["real_cost_known"],
+                           summary["virtual_count"], summary["diff_count"])),
+        })
+        # 刷新停止态持仓快照：柜台对照修正只改内存账本、不回写 live_trades，
+        # 停止后若纯重放会复现已清零的历史幽灵仓（展示缓存，不参与交易/风控）。
+        sink = getattr(self, "_position_snapshot_sink", None)
+        if callable(sink):
+            try:
+                sink(self)
+            except Exception:  # noqa: BLE001 — 展示缓存失败不得影响对照写回
+                logger.warning("position snapshot sink failed (session %s)",
+                               self.session_id, exc_info=True)
+        return True
+
+    def _pre_submit_counter_position_check(self, items) -> dict:
+        """委托前强制调 TQ / 桥刷新平台持仓 → 写回 → 逐笔比对确认指令。
+
+        顺序（2026-12-30 最终口径，三引擎共用）：
+        1. 调运行引擎柜台持仓接口拉一次真实持仓（TDX `query_stock_positions` /
+           QMT·掘金桥 `/positions`），同一次读取复用于写回与比对；
+        2. ``_counter_position_sync(..., trigger="pre_submit", raw=raw)`` 把柜台
+           真实数量/可卖/成本价镜面覆盖平台虚拟账本 → 导入池内真实仓 → 连续确认
+           清幽灵仓，准确信息先写回投资平台；
+        3. 再拉柜台在途委托（TDX `query_stock_orders` / 桥 `/orders`），用写回后
+           的同一份真实持仓对整批指令逐笔比对排重：BUY 命中已持有/同向在途即拦，
+           SELL 不在柜台持仓或超可卖量即拦/收窄，确认准确后才进入推送链。
+
+        读取失败 fail-closed 留可见告警，由主提交链既有资金/T+1/同码闸门兜底，
+        绝不把失败当「柜台零持仓」。
+        """
+        if not getattr(self, "_running", False) or self._stop_requested:
+            return {"available": False, "overrides": [None] * len(items),
+                    "reasons": [""] * len(items), "reason": "引擎未运行"}
+        dispatcher = getattr(self, "_dispatcher", None)
+        raw = counter_position_sync.fetch_counter_positions_raw(dispatcher)
+        if raw is None:
+            self._emit("decision", {
+                "session_id": self.session_id,
+                "gate": "counter_position_precheck_unavailable",
+                "message": "委托前柜台持仓强制比对失败（未把失败当空仓）",
+            })
+            return {"available": False, "overrides": [None] * len(items),
+                    "reasons": [""] * len(items),
+                    "reason": "柜台持仓读取失败"}
+        real = counter_position_sync.normalize_positions(raw)
+        # 先把柜台准确持仓写回投资平台台账，再基于同一份数据比对指令
+        db = self._db_session_factory()
+        try:
+            self._counter_position_sync(db, trigger="pre_submit", raw=raw)
+        except Exception:  # noqa: BLE001 — 写回异常不中断比对，主链闸门仍生效
+            logger.exception("pre-submit counter position writeback failed "
+                             "(session %s)", self.session_id)
+        finally:
+            db.close()
+        opens = counter_position_sync.fetch_counter_open_orders(dispatcher)
+        overrides, reasons = counter_position_sync.pre_submit_filter(
+            items, real, opens)
+        blocked_n = sum(1 for r in reasons if r)
+        self._emit("decision", {
+            "session_id": self.session_id,
+            "gate": "counter_position_precheck",
+            "engine": self._engine_key,
+            "items": len(items), "blocked": blocked_n,
+            "message": ("委托前柜台持仓写回并强制比对：%d 笔，排重拦截 %d 笔"
+                        % (len(items), blocked_n)),
+        })
+        return {"available": True, "overrides": overrides,
+                "reasons": reasons, "reason": ""}
 
     def _capture_account_snapshot_tick(self, force: bool = False) -> bool:
         """单次账户快照采集（节流 + 非阻塞互斥）；返回本轮是否真正执行采集。
@@ -9138,6 +9372,7 @@ class LiveEngine:
                 LiveOrder.status.in_(["submitted", "partial"]),
             ).all()
         }
+        inflight -= self._stale_sent_unclaimed_inflight_codes(db, set(real))
         query_date = now.date() if hasattr(now, "date") else now
         changed = 0
         with self._book_lock:
@@ -9243,6 +9478,43 @@ class LiveEngine:
                     })
         return changed
 
+    def _stale_sent_unclaimed_inflight_codes(self, db: Session,
+                                             real_codes: Set[str]) -> Set[str]:
+        """识别「平台留在途但柜台已无真实未终结委托」的陈旧单代码。
+
+        2026-12-30 真机实证：09:34 清仓的 12 笔卖单回执 ok 但柜台委托号未回显，
+        600s 后打 ``sent_unclaimed_grace:`` 标记并永久停在 submitted。若把它们
+        一律当在途，`_detect_counter_cleared_holdings` / `_mirror_bridge_positions`
+        会永久跳过这 7 个代码，柜台已 0 持仓的幽灵台账再也清不掉，并继续占
+        max_positions 名额。这里只在**柜台委托表读取成功且该代码/方向无真实
+        未终结委托**时，才把这些陈旧单排除出 inflight（读失败一律保守不排除）。
+        """
+        rows = db.query(LiveOrder).filter(
+            LiveOrder.live_session_id == self.session_id,
+            LiveOrder.status.in_(["submitted", "partial"]),
+        ).all()
+        stale = [r for r in rows
+                 if str(getattr(r, "error_message", "") or "").startswith(
+                     _SENT_UNCLAIMED_GRACE_MARKER)
+                 and getattr(r, "stock_code", "") not in real_codes]
+        if not stale:
+            return set()
+        opens = counter_position_sync.fetch_counter_open_orders(
+            getattr(self, "_dispatcher", None))
+        if opens is None:
+            return set()
+        out: Set[str] = set()
+        for r in stale:
+            side = str(getattr(r, "trade_type", "") or "").lower()
+            if (r.stock_code, side) not in opens:
+                out.add(r.stock_code)
+        if out:
+            logger.info(
+                "柜台对照：%d 个代码的 sent_unclaimed_grace 陈旧单在柜台无未终结委托，"
+                "解除其清账/镜面在途锁（session %s）：%s",
+                len(out), self.session_id, sorted(out))
+        return out
+
     def _detect_counter_cleared_holdings(
         self, db: Session, positions: list, now, account_ok: bool = True
     ) -> int:
@@ -9282,6 +9554,8 @@ class LiveEngine:
                 LiveOrder.status.in_(["submitted", "partial"]),
             ).all()
         }
+        if account_ok:
+            inflight -= self._stale_sent_unclaimed_inflight_codes(db, real_codes)
         query_date = now.date() if hasattr(now, "date") else now
         cleared = 0
         for port in self.ctx.portfolios:
@@ -12370,7 +12644,7 @@ class LiveEngine:
     def emergency_liquidate_all(
         self, reason: Optional[str] = None,
         operator: Optional[str] = None, dry_run: bool = False,
-        clear_mode: str = "rules",
+        clear_mode: str = "rules", auction: bool = False,
     ) -> dict:
         """M2 一键全平/一键清仓：逐组合逐持仓生成 SELL CLOSE。
 
@@ -12382,6 +12656,15 @@ class LiveEngine:
         认领等安全链完全保留。真实 T+1 与可卖性由柜台最终校验，避免当日买入/账本
         虚增持仓报出废单并形成 sent_unclaimed 孤儿在途单。柜台可卖=0 或无快照的票
         直接跳过（计入 ``skipped``，不算被拦）。
+
+        ``auction=True``（盘前集合竞价清仓）：交易日 09:15 前提交时，不立即发桥
+        （柜台/交易所尚未开始接收集合竞价申报，立即报单会被判非交易时间废单），
+        而是把这批卖单等价为「上一交易日收盘后生成的 deferred 日线卖单」入队：
+        ``bar_time`` 置上一交易日 15:00 → 提交链写入 ``signal_bar_date=上一交易日``
+        并落 deferred 行；当日 09:15 由 ``_maybe_pre_open_auction`` → 
+        ``_pre_open_release`` 以「跌停+2 跳」保护价放行参与集合竞价（单一价撮合，
+        成交价=开盘价）。放行时订单带 ``_bypass_ledger_on_release`` 继续按柜台可卖量
+        口径跳过账本闸门。09:15 后调用则退回常规即时提交流程。
 
         任一单失败只记日志不中断其它组合；返回三态计数（受理 / 被拦 / 顺延）+
         skipped + 逐票明细，计数取自提交链真实返回值。
@@ -12406,20 +12689,150 @@ class LiveEngine:
         errors = 0
         skipped = 0
         details: List[dict] = []
+        dispatcher = getattr(self, "_dispatcher", None)
+        batch_window_ctx = None
         try:
             now = self.ctx.clock()
-            counter_positions: Dict[str, LiveAccountPositionSnapshot] = {}
+            # auction=True 且当前为交易日 09:15 前：把清仓卖单价等价为「上一交易日
+            # 收盘后顺延的日线卖单」，交给 09:15 的盘前集合竞价放行路径。
+            auction_pre_open = False
+            auction_bar_time: Optional[datetime] = None
+            if auction:
+                try:
+                    if (self._calendar.is_trading_day(now.date())
+                            and (now.hour, now.minute) < (9, 15)):
+                        auction_pre_open = True
+                        prev_day = self._prev_trading_day(now.date())
+                        auction_bar_time = datetime.combine(
+                            prev_day, datetime.min.time()
+                        ).replace(hour=15, minute=0, second=0)
+                except Exception:  # noqa: BLE001 — 日历异常不阻断清仓判定
+                    auction_pre_open = False
+            counter_positions: Dict[str, dict] = {}
+            counter_open_sells: Set[str] = set()
             if counter:
-                last_snap = (
-                    db.query(LiveAccountSnapshot)
-                    .filter(LiveAccountSnapshot.live_session_id == self.session_id)
-                    .order_by(LiveAccountSnapshot.captured_at.desc(),
-                              LiveAccountSnapshot.id.desc())
-                    .first()
-                )
-                if last_snap is not None:
-                    for cp in (last_snap.positions or []):
-                        counter_positions[cp.stock_code] = cp
+                dispatcher = getattr(self, "_dispatcher", None)
+                # 与批量报单同口径：推送前先实时调 TQ / 桥拉一次柜台真实持仓，
+                # 镜面写回平台台账，再以同一份数据定量清仓并比对在途委托。
+                raw = counter_position_sync.fetch_counter_positions_raw(dispatcher)
+                if raw is not None:
+                    if not dry_run:
+                        self._counter_position_sync(
+                            db, trigger="pre_submit", raw=raw)
+                    opens = counter_position_sync.fetch_counter_open_orders(
+                        dispatcher)
+                    counter_open_sells = {
+                        code for code, side in (opens or set()) if side == "sell"}
+                    src_by_code = {
+                        counter_position_sync.normalize_code(s): s
+                        for s in raw if isinstance(s, dict)
+                    }
+                    for row in counter_position_sync.normalize_positions(raw):
+                        code = row["code"]
+                        if not code:
+                            continue
+                        price = None
+                        src = src_by_code.get(code) or {}
+                        for key in ("current_price", "price", "last_price"):
+                            v = _finite_or_none(src.get(key))
+                            if v is not None and v > 0:
+                                price = float(v)
+                                break
+                        if price is None and row["cost"] is not None:
+                            price = row["cost"]
+                        counter_positions[code] = {
+                            "available_quantity": row["available"],
+                            "current_price": price,
+                            "cost": row["cost"],
+                        }
+                    self._emit("decision", {
+                        "session_id": self.session_id,
+                        "gate": "counter_position_precheck",
+                        "engine": self._engine_key,
+                        "trigger": "clear_pre_submit",
+                        "message": ("一键清仓前柜台持仓实时写回并比对：真实持仓 %d 笔，"
+                                    "在途卖出 %d 笔" % (
+                                        len(counter_positions),
+                                        len(counter_open_sells))),
+                    })
+                else:
+                    # 读取失败 fail-closed：绝不把失败当空仓，也绝不拿陈旧快照
+                    # 盲报；仅 180s 内新鲜快照可作保守兜底。
+                    self._emit("decision", {
+                        "session_id": self.session_id,
+                        "gate": "counter_position_precheck_unavailable",
+                        "engine": self._engine_key,
+                        "trigger": "clear_pre_submit",
+                        "message": "一键清仓前柜台持仓读取失败（不按空仓处理）",
+                    })
+                    last_snap = (
+                        db.query(LiveAccountSnapshot)
+                        .filter(
+                            LiveAccountSnapshot.live_session_id == self.session_id)
+                        .order_by(LiveAccountSnapshot.captured_at.desc(),
+                                  LiveAccountSnapshot.id.desc())
+                        .first()
+                    )
+                    snap_at = getattr(last_snap, "captured_at", None)
+                    fresh = (
+                        last_snap is not None and snap_at is not None
+                        and abs((now - snap_at).total_seconds()) <= 180.0)
+                    if fresh:
+                        for cp in (last_snap.positions or []):
+                            counter_positions[cp.stock_code] = {
+                                "available_quantity": int(
+                                    getattr(cp, "available_quantity", 0) or 0),
+                                "current_price": getattr(cp, "current_price", None),
+                                "cost": getattr(cp, "cost", None),
+                            }
+            # 同代码被多策略/多组合同时持有时，柜台可卖量按各自虚拟持仓占比分摊：
+            # 每行都按整份柜台可卖量定量会重复报出（如 150+150 持仓、柜台可卖 300
+            # → 两行各报 300 共 600，合计超卖）。单行时仍按柜台可卖量全量卖出。
+            counter_alloc: Dict[tuple, int] = {}
+            if counter and counter_positions:
+                holders: Dict[str, List[tuple]] = {}
+                for pf in list(self.ctx.portfolios or []):
+                    for st in list(getattr(pf, "strategies", None) or []):
+                        sid = getattr(st, "strategy_id", None)
+                        if sid is None:
+                            continue
+                        for c, pos in (getattr(st, "positions", None) or {}).items():
+                            q = int(getattr(pos, "quantity", 0) or 0)
+                            if q > 0:
+                                holders.setdefault(c, []).append(
+                                    (pf.portfolio_id, sid, c, q))
+                for c, entries in holders.items():
+                    cp = counter_positions.get(c)
+                    avail = int((cp or {}).get("available_quantity", 0) or 0)
+                    if avail <= 0:
+                        continue
+                    if len(entries) == 1:
+                        counter_alloc[(entries[0][0], entries[0][1], c)] = avail
+                        continue
+                    total_q = sum(e[3] for e in entries)
+                    parts = []
+                    allocated = 0
+                    for pid, sid, ccode, q in entries:
+                        num = avail * q
+                        base = num // total_q
+                        allocated += base
+                        parts.append([pid, sid, ccode, base, num % total_q])
+                    remainder = avail - allocated
+                    for part in sorted(parts, key=lambda x: -x[4])[:remainder]:
+                        part[3] += 1
+                    for pid, sid, ccode, part_qty, _rem in parts:
+                        counter_alloc[(pid, sid, ccode)] = part_qty
+            # 一键清仓多笔同样汇成一批：TDX batch_auto 临时放宽合并窗口，
+            # 保证整批推入弹窗队列后只点一次「全部发送」，退出即恢复。
+            batch_window_ctx = None
+            if counter and callable(getattr(dispatcher, "batch_window", None)):
+                n_est = sum(
+                    len(getattr(st, "positions", None) or {})
+                    for pf in list(self.ctx.portfolios or [])
+                    for st in list(getattr(pf, "strategies", None) or []))
+                batch_window_ctx = dispatcher.batch_window(
+                    quiet=1.5, max_wait=max(60.0, 1.2 * n_est))
+                batch_window_ctx.__enter__()
             for portfolio in list(self.ctx.portfolios or []):
                 price_snapshot = getattr(portfolio, "_price_snapshot", {}) or {}
                 for strat in list(getattr(portfolio, "strategies", None) or []):
@@ -12428,11 +12841,20 @@ class LiveEngine:
                     for code, pos in list(positions.items()):
                         if strategy_id is None:
                             continue
+                        if counter and code in counter_open_sells:
+                            skipped += 1
+                            details.append({
+                                "code": code,
+                                "quantity": int(getattr(pos, "quantity", 0) or 0),
+                                "status": "skipped",
+                                "reason": "柜台已有未终结卖出委托，一键清仓跳过",
+                            })
+                            continue
                         qty = int(getattr(pos, "quantity", 0) or 0)
                         if counter:
                             cp = counter_positions.get(code)
-                            avail = int(getattr(cp, "available_quantity", 0) or 0) \
-                                if cp is not None else 0
+                            avail = counter_alloc.get(
+                                (portfolio.portfolio_id, strategy_id, code), 0)
                             if avail <= 0:
                                 skipped += 1
                                 details.append({
@@ -12444,9 +12866,9 @@ class LiveEngine:
                                 continue
                             qty = avail
                             price = None
-                            if cp is not None and cp.current_price is not None \
-                                    and cp.current_price > 0:
-                                price = cp.current_price
+                            if cp is not None and cp.get("current_price") is not None \
+                                    and cp.get("current_price") > 0:
+                                price = cp.get("current_price")
                             if price is None:
                                 price = price_snapshot.get(code)
                             if price is None:
@@ -12469,11 +12891,19 @@ class LiveEngine:
                                 portfolio_id=portfolio.portfolio_id,
                                 stock_code=code, trade_type=TradeType.SELL,
                                 signal_type=SignalType.CLOSE, quantity=qty,
-                                price=Decimal(str(price)), bar_time=now,
+                                price=Decimal(str(price)),
+                                bar_time=(auction_bar_time
+                                          if auction_bar_time is not None
+                                          else now),
                                 signal_name=("emergency_clear" if counter
                                              else "emergency_liquidate"),
                                 period="1d",
                             )
+                            if auction_pre_open:
+                                order._auction_clear = True
+                                # 放行时与本次提交同口径：柜台可卖量清仓才跳过
+                                # 账本侧闸门（rules 档仍走完整闸门链）
+                                order._bypass_ledger_on_release = bool(counter)
                             try:
                                 if dry_run:
                                     outcome, reason_txt = \
@@ -12559,9 +12989,12 @@ class LiveEngine:
                 "submitted": submitted, "blocked": blocked,
                 "deferred": deferred, "errors": errors,
                 "skipped": skipped,
+                "auction_pending": bool(auction_pre_open),
                 "details": details,
             }
         finally:
+            if batch_window_ctx is not None:
+                batch_window_ctx.__exit__(None, None, None)
             db.close()
 
     # ---------------- bar 驱动 ----------------
@@ -15627,8 +16060,15 @@ class LiveEngine:
                 "组合 %s 内没有可用策略，无法归因人工单" % portfolio.portfolio_id, 409)
         return strategies[0]
 
-    def _manual_throttle(self, key: str) -> None:
-        """同名人工操作最小间隔（`manual_action_min_interval_ms`，<=0 不限制）。"""
+    def _manual_throttle(self, key: str, batch: bool = False) -> None:
+        """同名人工操作最小间隔（`manual_action_min_interval_ms`，<=0 不限制）。
+
+        `batch=True`（批量快速通道）跳过单槽 1000ms 节流：100 笔同组合连续推送
+        不应被「同一操作最小间隔」打成 89 笔 429；批量入口自身在整批首尾留审计，
+        逐笔仍走完整资金/T+1/去重闸门与 `live_manual_actions` 留痕。
+        """
+        if batch:
+            return
         interval_ms = int(self._approval_cfg().get("min_interval_ms") or 0)
         if interval_ms <= 0:
             return
@@ -15915,13 +16355,15 @@ class LiveEngine:
     def submit_manual_order(self, portfolio_id: int, stock_code: str,
                             trade_type, quantity: int,
                             price=None, strategy_id: Optional[int] = None,
-                            note: Optional[str] = None) -> dict:
+                            note: Optional[str] = None,
+                            batch: bool = False) -> dict:
         """I1 人工补单：走与策略单相同的提交链（闸门/去重/资金/T+1 全生效）。
 
         仅在 `execution_mode=manual` 的会话开放（半自动会话的「人工补一手」）；
         单笔金额上限 `tq_trade.manual_order_max_amount`（<=0 不限），同名操作
         最小间隔 `tq_trade.manual_action_min_interval_ms`。人工单不参与
         bought_today 信号级排重、不让价（`_manual_order` 标记）。
+        `batch=True` 由批量快速通道调用：跳过单槽节流并标记显式价批量单。
         """
         if not self._is_manual_mode():
             raise ManualActionError(
@@ -15954,7 +16396,7 @@ class LiveEngine:
             raise ManualActionError(
                 "人工单金额 %s 超过上限 %s（tq_trade.manual_order_max_amount）"
                 % (px * Decimal(qty), max_amount), 400)
-        self._manual_throttle("order:%s" % portfolio_id)
+        self._manual_throttle("order:%s" % portfolio_id, batch=batch)
         order = OrderEvent(
             strategy_id=ctx.strategy_id,
             portfolio_id=portfolio_id,
@@ -15969,6 +16411,29 @@ class LiveEngine:
             period=None,
         )
         order._manual_order = True
+        order._explicit_price = price is not None
+        order._batch_submit = bool(batch)
+        # 显式给价的批量测试单：定价自带权威价、不依赖 1m 行情推进，可豁免
+        # market_data_stalled 误判（真实桥/客户端离线仍照常停买）。
+        order._batch_explicit_price = bool(batch and price is not None)
+        # 显式价批量快速通道：价格由名单/操作者给定（如涨停保护价），柜台会做
+        # 最终涨跌停校验；跳过逐笔 /price_limit（掘金桥首字节 8–13s，100 只不同
+        # 股票 = 100 次慢请求，会毁掉批量通道）。逐笔人工单与常规信号仍全量校验。
+        order._skip_price_limit_check = bool(batch and price is not None)
+        # 显式传价的人工单：QMT 桥缺省 price_type=opponent（prType=14 对手价）会
+        # 忽略 price，导致「填了涨停保护价却按对手价成交」。桥自述支持按单 limit
+        # 时切 prType=11，保证显式价原样下发；未传价/原生限价通道保持原语义。
+        if price is not None:
+            dispatcher = getattr(self, "_dispatcher", None)
+            native = bool(getattr(dispatcher, "native_limit_price",
+                                  lambda: False)())
+            supports = getattr(dispatcher, "supports_price_type", None)
+            if not native and callable(supports):
+                try:
+                    if supports("limit") is True:
+                        order._price_type_override = "limit"
+                except Exception:  # noqa: BLE001 — 探测失败按通道默认，不阻断
+                    pass
         db = self._db_session_factory()
         try:
             self._submit_one_order(db, portfolio, order, period=None,
@@ -15999,6 +16464,142 @@ class LiveEngine:
             "quantity": qty,
             "price": str(px),
             "strategy_id": ctx.strategy_id,
+        }
+
+    def _reconcile_fast_batch(self) -> int:
+        """批量尾段一次 /orders 全表回查，按已落库 order_ref 精确认领整批在途单。
+
+        使用 `_try_match_order_ref(orders=rows)` 注入已拉回的委托行，不再对每笔
+        单发一次 `/orders?order_id=...`。认领到的 ref 立即加入 claimed_refs，
+        防止同码同向等量的后续单误绑前单委托行。失败只告警，不改变已发单结果。
+        """
+        dispatcher = getattr(self, "_dispatcher", None)
+        claim = getattr(dispatcher, "claim_fast_batch", None)
+        if not callable(claim):
+            return 0
+        try:
+            rows = claim()
+        except Exception:  # noqa: BLE001 — 尾段回查失败交给后续 deals 轮询兜底
+            logger.warning("batch tail /orders failed (session %s)",
+                           self.session_id, exc_info=True)
+            return 0
+        db = self._db_session_factory()
+        if db is None:
+            return 0
+        claimed = 0
+        try:
+            claimed_refs = {r[0] for r in db.query(LiveOrder.order_ref).filter(
+                LiveOrder.live_session_id == self.session_id,
+                LiveOrder.order_ref.isnot(None),
+            ).all()}
+            pending = db.query(LiveOrder).filter(
+                LiveOrder.live_session_id == self.session_id,
+                LiveOrder.status == "submitted",
+                LiveOrder.order_ref.is_(None),
+            ).all()
+            for lo in pending:
+                before = lo.order_ref
+                self._try_match_order_ref(lo, claimed_refs=claimed_refs, orders=rows)
+                if lo.order_ref and lo.order_ref != before:
+                    claimed_refs.add(str(lo.order_ref))
+                    claimed += 1
+            db.commit()
+        except Exception:  # noqa: BLE001
+            db.rollback()
+            logger.warning("batch tail reconcile failed (session %s)",
+                           self.session_id, exc_info=True)
+        finally:
+            db.close()
+        return claimed
+
+    def submit_manual_batch(self, items, note: Optional[str] = None) -> dict:
+        """批量快速通道：连续推送全部显式价人工单，尾段一次对账认领。
+
+        与逐笔 `submit_manual_order` 只在三处不同（其余资金/T+1/去重/涨跌停/
+        发桥与逐笔审计链完全等价）：
+        1. 跳过 `_manual_throttle` 单槽 1000ms 节流（否则 100 笔同组合 89 笔 429）；
+        2. `fast_batch()` 内每笔 /order 拿到 ref 只记线索、不逐笔 /orders 回查
+           （原 20–30s/笔 的主因）；尾段一次 `claim_fast_batch()` 全表回查 +
+           `_try_match_order_ref(orders=rows)` 认领，最后做一次账户采样；
+        3. 整批期间暂停内置 minute_download 轮次错开资源争抢，且显式价批量单
+           豁免 `market_data_stalled` 停买假警（真实桥/客户端离线仍停买）。
+
+        `items`: [{portfolio_strategy_id, stock_code, trade_type, quantity,
+                   price, strategy_id?, note?}, ...]；单批上限 500 笔。
+        """
+        if not self._is_manual_mode():
+            raise ManualActionError(
+                "批量报单仅在 execution_mode=manual 的会话可用", 409)
+        if not isinstance(items, (list, tuple)) or not items:
+            raise ManualActionError("items 须为非空订单数组")
+        if len(items) > 500:
+            raise ManualActionError(
+                "单批最多 500 笔（收到 %d）" % len(items), 400)
+        from ..services.live_service import (
+            pause_minute_download, resume_minute_download)
+        # 委托前强制拉一次柜台真实持仓/在途委托，排重并收窄 SELL 可卖量
+        pre = self._pre_submit_counter_position_check(items)
+        pause_minute_download(self.session_id)
+        dispatcher = getattr(self, "_dispatcher", None)
+        fast_ctx = (dispatcher.fast_batch()
+                    if hasattr(dispatcher, "fast_batch") else nullcontext())
+        # 通达信 batch_auto：临时放宽批合并窗口，让整批 50 笔连续入队汇成 1 批、
+        # 只点一次『全部发送』（翻页队列容纳 50 行，但不要求一屏排满）；退出即恢复。
+        window_ctx = (dispatcher.batch_window(
+            quiet=1.5, max_wait=max(60.0, 1.2 * len(items)))
+            if callable(getattr(dispatcher, "batch_window", None))
+            else nullcontext())
+        results: List[dict] = []
+        try:
+            with fast_ctx, window_ctx:
+                for idx, raw in enumerate(items):
+                    try:
+                        row = dict(raw or {})
+                        why_pre = pre["reasons"][idx] if idx < len(pre["reasons"]) else ""
+                        if why_pre:
+                            results.append({
+                                "ok": False, "index": idx, "status": "blocked",
+                                "error": "counter_position_precheck: " + why_pre,
+                            })
+                            continue
+                        qty_override = (pre["overrides"][idx]
+                                        if idx < len(pre["overrides"]) else None)
+                        qty = qty_override if qty_override is not None else row.get("quantity")
+                        pid = int(row.get("portfolio_strategy_id")
+                                  or row.get("portfolio_id"))
+                        r = self.submit_manual_order(
+                            pid, row.get("stock_code"), row.get("trade_type"),
+                            qty, price=row.get("price"),
+                            strategy_id=row.get("strategy_id"),
+                            note=(row.get("note") or note), batch=True)
+                        results.append(dict(r, ok=r.get("status") == "accepted",
+                                            index=idx))
+                    except ManualActionError as exc:
+                        results.append({"ok": False, "index": idx,
+                                        "error": str(exc), "status": "blocked"})
+                    except Exception as exc:  # noqa: BLE001 — 单笔异常不中断整批
+                        logger.exception(
+                            "batch order failed (session %s, index %s)",
+                            self.session_id, idx)
+                        results.append({
+                            "ok": False, "index": idx, "status": "blocked",
+                            "error": "%s: %s" % (type(exc).__name__, exc),
+                        })
+            claimed = self._reconcile_fast_batch()
+            if callable(getattr(dispatcher, "query_account", None)):
+                try:
+                    dispatcher.query_account()
+                except Exception:  # noqa: BLE001 — 账户采样失败不改批量结果
+                    logger.warning("batch tail account sample failed (session %s)",
+                                   self.session_id, exc_info=True)
+        finally:
+            resume_minute_download(self.session_id)
+        submitted = sum(1 for r in results if r.get("status") == "accepted")
+        return {
+            "submitted": submitted,
+            "blocked": len(results) - submitted,
+            "claimed": claimed,
+            "items": results,
         }
 
     def force_close_position(self, portfolio_id: int, stock_code: str,
@@ -17282,6 +17883,18 @@ class LiveEngine:
                     channel_offline_exempt_external_signals()
             if self._channel_offline_exempt_cfg:
                 return False
+        # 显式给价批量测试单豁免：只豁免 snapshot_1m 180s 未推进这类行情新鲜度
+        # 假警（且必须 bridge_online 正常，非 market_offline）；客户端掉线、
+        # 桥不可达、执行停滞等真实离线仍停买。
+        detail = state.get("detail") if isinstance(state.get("detail"), dict) else {}
+        if (getattr(order, "_batch_explicit_price", False)
+                and rule == "market_data_stalled"
+                and str(detail.get("reason") or "") != "market_offline"):
+            if self._channel_offline_exempt_batch_cfg is None:
+                self._channel_offline_exempt_batch_cfg = \
+                    channel_offline_exempt_explicit_batch()
+            if self._channel_offline_exempt_batch_cfg:
+                return False
         stalled = int(float(state.get("seconds") or 0.0))
         message = (
             "通道离线期间买入不提交（停买不停卖）：%s %s 来源=%s 判据=%s 停滞=%ds"
@@ -17527,6 +18140,13 @@ class LiveEngine:
                     "after_close_defer", "defer", portfolio, order,
                     message="收盘后信号次日执行：bar %s 已过 15:00，延至次一交易日"
                             "首根 1m bar 按当日开盘价限价提交" % (order.bar_time,),
+                )
+            elif getattr(order, "_auction_clear", False):
+                self._rec_live(
+                    "pre_open_auction_clear", "defer", portfolio, order,
+                    message="盘前集合竞价清仓：已排入 09:15 集合竞价放行队列"
+                            "（保护价=跌停+%d 跳，单一价按开盘价撮合）"
+                            % int(_RELEASE_LIMIT_SAFETY_TICKS),
                 )
             else:
                 self._rec_live(
@@ -17957,7 +18577,9 @@ class LiveEngine:
             # 通道未实现该校验（测试替身/未来新通道）→ 视为 fail-open 放行。
             check_price_limit = getattr(
                 self._dispatcher, "check_price_limit", None)
-            if portfolio.price_limit_check_enabled and check_price_limit is not None:
+            if (portfolio.price_limit_check_enabled
+                    and check_price_limit is not None
+                    and not getattr(order, "_skip_price_limit_check", False)):
                 reason = check_price_limit(
                     order.stock_code,
                     "buy" if order.trade_type == TradeType.BUY else "sell",
@@ -20112,6 +20734,10 @@ class LiveEngine:
         """
         if not _is_buy_trade_type(order.trade_type):
             return price_type
+        if getattr(order, "_explicit_price", False):
+            # 显式委托价（人工补单/涨停价保护测试单）：审批价即权威委托价，
+            # 任何通道都不得再刷成实时价 —— 免 TQ 抢锁取价，也不覆盖用户价。
+            return price_type
         max_amount = self._exposure_kwargs(portfolio, ctx, order).get("max_order_amount")
         if max_amount is None or max_amount <= 0:
             return price_type
@@ -20131,6 +20757,21 @@ class LiveEngine:
             except Exception:  # noqa: BLE001
                 capable = False
             if capable:
+                # 原生限价通道（掘金桥 OrderType_Limit）：审批价即委托价，桥不改写、
+                # 不存在「对手价吞价」风险。再调 _refresh_submit_price 只会覆盖显式
+                # 委托价（如涨停保护价）并多一次 TQ 抢锁取价 → 直接保留 order.price。
+                if getattr(dispatcher, "native_limit_price", None) and \
+                        dispatcher.native_limit_price():
+                    self._rec_live(
+                        "order_amount_cap_price", "native_limit", portfolio, order,
+                        param_name="max_order_amount",
+                        param_value=float(max_amount),
+                        message=("原生限价通道（审批价即委托价）：沿用当前委托价 %s，"
+                                 "不做提交前刷价；实际买价不高于限价"
+                                 % (fmt_price(order.price)
+                                    if order.price is not None else "N/A")),
+                    )
+                    return price_type
                 source = self._refresh_submit_price(order)
                 # 仅新鲜盘口（quote/snapshot）才设保护限价：陈旧价
                 # （snapshot_stale / quote_stale_fallback / signal）作限价会与回测

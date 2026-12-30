@@ -8,6 +8,7 @@ from core.engine.live import tdx_signal_confirm as mod
 from core.engine.live.tdx_signal_confirm import (
     BatchConfirmOutcome,
     Cell,
+    QUEUE_BASELINE_CLEARED,
     QUEUE_BASELINE_EMPTY,
     QUEUE_BASELINE_RESIDUAL,
     QUEUE_BASELINE_UNKNOWN,
@@ -16,12 +17,15 @@ from core.engine.live.tdx_signal_confirm import (
     WindowRef,
     _all_send_queue_precheck,
     _build_rows,
+    _classify_residual_rows,
     _match_batch_rows,
     _match_row,
     _norm_digits,
     _parse_all_send_cell,
+    _parse_bottom_label,
     _pick_window_impl,
     _row_fingerprint,
+    _row_is_pending,
 )
 
 
@@ -1084,20 +1088,28 @@ def test_all_send_queue_precheck_requires_empty_baseline_and_no_residual():
     assert ok6 is False and "未识别到待发送行" in why6
 
 
-def test_all_send_queue_precheck_time_fallback_when_baseline_unknown():
-    """基线没拍到（窗口刚建/空壳）→ 用「行时间不早于本批推送时间」兜底。"""
+def test_all_send_queue_precheck_when_baseline_unknown_uses_stability():
+    """基线没拍到（窗口刚建/空壳）→ 不再要求逐行时间可读，交连续两帧稳定判据。"""
     rows_ab = _rows(_row_words("0020S6", "300", "14", "52", "42", 70), _row_b())
     specs = [SPEC, SPEC_B]          # sent_at 14:52:42 / 09:35:44
     ok, why = _all_send_queue_precheck(
         rows_ab, specs, baseline=(), baseline_state=QUEUE_BASELINE_UNKNOWN)
-    assert ok is True and "基线=unknown" in why
-    # 窗口里有明显早于本批推送时间的待发送行 → 无法排除残留 → 不点
-    stale = _rows(_row_words("600841", "20500", "09", "10", "00", 270,
-                            direction="买入", name="动力新科", price="4.79"))
+    assert ok is True and "基线=unknown" in why and "连续两帧队列稳定" in why
+    # 行时间读不出不再 fail-closed（2026-12-30 09:15 故障根因）
+    blind = _rows(_row_words("0020S6", "300", "??", "??", "??", 70))
+    assert blind[0].seconds is None
+    ok_b, why_b = _all_send_queue_precheck(
+        blind, [SPEC], baseline=(), baseline_state=QUEUE_BASELINE_UNKNOWN)
+    assert ok_b is True and "时间全可读" in why_b
+    # 但基线非空且残留行无法归属本引擎 → 仍 fail-closed
+    stranger = _rows(_row_words("600841", "20500", "09", "10", "00", 270,
+                                direction="买入", name="动力新科", price="4.79"))
+    fp_s = _row_fingerprint(stranger[0])
     ok2, why2 = _all_send_queue_precheck(
-        list(stale) + list(_rows(_row_b())), specs, baseline=(),
-        baseline_state=QUEUE_BASELINE_UNKNOWN)
-    assert ok2 is False and "早于本批推送时间" in why2
+        list(rows_ab) + list(stranger), specs, baseline=(fp_s,),
+        baseline_state=QUEUE_BASELINE_RESIDUAL, owned_baseline=(),
+        account_id="11297321")
+    assert ok2 is False and "无法归属" in why2
 
 
 def test_parse_all_send_cell_reads_split_chars_and_rejects_cancel():
@@ -1117,8 +1129,11 @@ def test_parse_all_send_cell_reads_split_chars_and_rejects_cancel():
 
 
 def _batch_confirmer(monkeypatch, rows, dump_dir=None, click_method="mouse",
-                     after_click_rows=None):
-    """批量确认假窗口：_click 记录坐标；可选点击后切到「已发送」帧。"""
+                     after_click_rows=None, on_click_rows=None):
+    """批量确认假窗口：_click 记录坐标；可选点击后切到「已发送」帧。
+
+    ``on_click_rows(click_count)`` 可在每次点击后返回新帧（用于模拟行上移重定位）。
+    """
     c = TdxSignalConfirmer(timeout=0.5, dump_dir=dump_dir)
     win = WindowRef(100, "交易信号", (0, 0, 800, 500), True, True)
     state = {"rows": rows}
@@ -1129,7 +1144,9 @@ def _batch_confirmer(monkeypatch, rows, dump_dir=None, click_method="mouse",
 
     def _click(window, sx, sy, hit):
         clicks.append((sx, sy))
-        if after_click_rows is not None and len(clicks) == 1:
+        if on_click_rows is not None:
+            state["rows"] = on_click_rows(len(clicks))
+        elif after_click_rows is not None and len(clicks) == 1:
             state["rows"] = after_click_rows
         return click_method
 
@@ -1138,24 +1155,49 @@ def _batch_confirmer(monkeypatch, rows, dump_dir=None, click_method="mouse",
     return c, clicks
 
 
-def test_confirm_batch_row_mode_clicks_each_row_in_one_frame(monkeypatch, tmp_path):
-    """方案5：同帧批量定位两行 → 连续逐行点各自行尾『发送』，不碰底栏按钮。"""
+def test_confirm_batch_row_mode_clicks_each_row_with_refresh(monkeypatch, tmp_path):
+    """row 档：每点一行后重读帧重定位，再点下一行『发送』，不碰底栏按钮。"""
     rows = _rows(_row_words("0020S6", "300", "14", "52", "42", 70), _row_b())
-    sent_rows = _rows(_sent_words("0020S6", "300", "14", "52", "42", 70),
-                      _sent_words("603171", "2500", "09", "35", "44", 170,
-                                  direction="买入", name="税友股份", price="38.14"))
-    c, clicks = _batch_confirmer(monkeypatch, rows, dump_dir=str(tmp_path),
-                                 after_click_rows=sent_rows)
+    first_sent = _rows(_sent_words("0020S6", "300", "14", "52", "42", 70),
+                       _row_b())
+    all_sent = _rows(_sent_words("0020S6", "300", "14", "52", "42", 70),
+                     _sent_words("603171", "2500", "09", "35", "44", 170,
+                                 direction="买入", name="税友股份", price="38.14"))
+    c, clicks = _batch_confirmer(
+        monkeypatch, rows, dump_dir=str(tmp_path),
+        on_click_rows=lambda n: first_sent if n == 1 else all_sent)
     c._locate_all_send_cell = lambda _w: pytest.fail("row 模式不得定位底栏按钮")
     out = c.confirm_batch(
         [SPEC, SPEC_B], is_submitted_list=[lambda: True, lambda: True],
         deadline=_time.time() + 2.0, baseline=(), mode="row")
     assert out.ok is True and out.mode_used == "row"
     assert [o.ok for o in out.per_spec] == [True, True]
-    # 两笔各点一次（首轮连续两击），坐标分别是两行各自『发送』按钮中心
+    # 两笔各点一次，坐标分别是两行各自『发送』按钮中心
     assert len(clicks) == 2
     assert 670 <= clicks[0][0] <= 700 and 60 <= clicks[0][1] <= 90
     assert 670 <= clicks[1][0] <= 700 and 160 <= clicks[1][1] <= 190
+
+
+def test_confirm_batch_row_repositions_after_row_shift(monkeypatch, tmp_path):
+    """row 档：点击首行后剩余行整体上移 → 第二击必须用新 y 坐标，不串列。"""
+    first = _rows(_row_words("0020S6", "300", "14", "52", "42", 70),
+                  _row_b(y=170))
+    # 首行点击后转『已发送』留在原 y=170，第二行整体上移到 y=70
+    shifted = _rows(_sent_words("0020S6", "300", "14", "52", "42", 170),
+                    _row_b(y=70))
+    both_sent = _rows(_sent_words("0020S6", "300", "14", "52", "42", 170),
+                      _sent_words("603171", "2500", "09", "35", "44", 70,
+                                  direction="买入", name="税友股份",
+                                  price="38.14"))
+    c, clicks = _batch_confirmer(
+        monkeypatch, first, dump_dir=str(tmp_path),
+        on_click_rows=lambda n: shifted if n == 1 else both_sent)
+    out = c.confirm_batch(
+        [SPEC, SPEC_B], is_submitted_list=[lambda: True, lambda: True],
+        deadline=_time.time() + 2.0, baseline=(), mode="row")
+    assert out.ok is True and len(clicks) == 2
+    assert 60 <= clicks[0][1] <= 90, "首击在首行 y≈70"
+    assert 60 <= clicks[1][1] <= 90, "第二击用行上移后的新 y≈70，而非旧帧 y≈170"
 
 
 def test_confirm_batch_auto_clicks_all_send_when_precheck_passes(monkeypatch, tmp_path):
@@ -1174,44 +1216,34 @@ def test_confirm_batch_auto_clicks_all_send_when_precheck_passes(monkeypatch, tm
     assert clicks == [(700.0, 437.0)]     # 只点一次底栏『全部发送』中心
 
 
-def test_confirm_batch_auto_falls_back_to_row_clicks_when_precheck_fails(
+def test_confirm_batch_auto_fail_closed_when_precheck_fails(
         monkeypatch, tmp_path):
-    """auto 模式：窗口有残留待发送行 → 预检不通过 → 退回逐行点各行『发送』。"""
+    """auto 模式：窗口有残留待发送行 → 预检不通过 → fail-closed，绝不逐行点击。"""
     rows = _rows(_row_words("0020S6", "300", "14", "52", "42", 70), _row_b(),
                  _row_words("600841", "20500", "09", "30", "44", 270,
                             direction="买入", name="动力新科", price="4.79"))
-    sent_rows = _rows(_sent_words("0020S6", "300", "14", "52", "42", 70),
-                      _sent_words("603171", "2500", "09", "35", "44", 170,
-                                  direction="买入", name="税友股份", price="38.14"))
-    c, clicks = _batch_confirmer(monkeypatch, rows, dump_dir=str(tmp_path),
-                                 after_click_rows=sent_rows)
+    c, clicks = _batch_confirmer(monkeypatch, rows, dump_dir=str(tmp_path))
     c._locate_all_send_cell = lambda _w: pytest.fail("预检不通过不得定位/点击底栏按钮")
     out = c.confirm_batch(
         [SPEC, SPEC_B], is_submitted_list=[lambda: True, lambda: True],
-        deadline=_time.time() + 2.0, baseline=(), mode="auto")
-    assert out.ok is True and out.mode_used == "row"
-    assert "预检未通过" in out.detail
-    # 只点两笔目标行，未点残留的 600841 行
-    assert len(clicks) == 2
-    assert 670 <= clicks[0][0] <= 700 and 60 <= clicks[0][1] <= 90
-    assert 670 <= clicks[1][0] <= 700 and 160 <= clicks[1][1] <= 190
+        deadline=_time.time() + 0.6, baseline=(), mode="auto")
+    assert out.ok is False and out.mode_used == "all"
+    assert "fail-closed" in out.detail and "预检未通过" in out.detail
+    assert clicks == [], "auto 预检失败绝不退回逐行坐标点击"
 
 
-def test_confirm_batch_auto_falls_back_when_all_send_unlocatable(monkeypatch, tmp_path):
-    """auto 模式：预检通过但底栏 OCR 读不出『全部发送』→ 退回逐行点。"""
+def test_confirm_batch_auto_fail_closed_when_all_send_unlocatable(
+        monkeypatch, tmp_path):
+    """auto 模式：预检通过但底栏 OCR 读不出『全部发送』→ fail-closed，不逐行点。"""
     rows = _rows(_row_words("0020S6", "300", "14", "52", "42", 70), _row_b())
-    sent_rows = _rows(_sent_words("0020S6", "300", "14", "52", "42", 70),
-                      _sent_words("603171", "2500", "09", "35", "44", 170,
-                                  direction="买入", name="税友股份", price="38.14"))
-    c, clicks = _batch_confirmer(monkeypatch, rows, dump_dir=str(tmp_path),
-                                 after_click_rows=sent_rows)
+    c, clicks = _batch_confirmer(monkeypatch, rows, dump_dir=str(tmp_path))
     c._locate_all_send_cell = lambda _w: None
     out = c.confirm_batch(
         [SPEC, SPEC_B], is_submitted_list=[lambda: True, lambda: True],
-        deadline=_time.time() + 2.0, baseline=(), mode="auto")
-    assert out.ok is True and out.mode_used == "row"
-    assert "未能定位底栏" in out.detail
-    assert len(clicks) == 2
+        deadline=_time.time() + 0.6, baseline=(), mode="auto")
+    assert out.ok is False and out.mode_used == "all"
+    assert "fail-closed" in out.detail and "未能定位底栏" in out.detail
+    assert clicks == []
 
 
 def test_confirm_batch_auto_all_send_when_batch_exceeds_one_screen(monkeypatch,
@@ -1291,38 +1323,33 @@ def test_confirm_batch_auto_queue_cleared_when_rows_removed(monkeypatch, tmp_pat
 
 def test_confirm_batch_auto_refuses_all_send_when_baseline_not_empty(
         monkeypatch, tmp_path):
-    """推送前队列已有历史待发送行（基线非空）→ 绝不点底栏『全部发送』。"""
+    """推送前队列已有历史待发送行（基线非空）→ fail-closed，不点底栏也不逐行。"""
     rows = _rows(_row_words("0020S6", "300", "14", "52", "42", 70), _row_b())
-    sent_rows = _rows(_sent_words("0020S6", "300", "14", "52", "42", 70),
-                      _sent_words("603171", "2500", "09", "35", "44", 170,
-                                  direction="买入", name="税友股份", price="38.14"))
-    c, clicks = _batch_confirmer(monkeypatch, rows, dump_dir=str(tmp_path),
-                                 after_click_rows=sent_rows)
+    c, clicks = _batch_confirmer(monkeypatch, rows, dump_dir=str(tmp_path))
     c._locate_all_send_cell = lambda _w: pytest.fail(
         "队列基线非空时不得定位/点击底栏『全部发送』")
     out = c.confirm_batch(
         [SPEC, SPEC_B], is_submitted_list=[lambda: True, lambda: True],
-        deadline=_time.time() + 2.0, baseline=(), mode="auto",
+        deadline=_time.time() + 0.6, baseline=(), mode="auto",
         baseline_state=QUEUE_BASELINE_RESIDUAL)
-    assert out.mode_used == "row" and out.ok is True
-    assert "基线非空" in out.detail
-    assert len(clicks) == 2, "回退逐行点两道『发送』"
+    assert out.mode_used == "all" and out.ok is False
+    assert "fail-closed" in out.detail and "基线非空" in out.detail
+    assert clicks == [], "基线非空时绝不回退逐行点『发送』"
 
 
-def test_confirm_batch_auto_falls_back_when_queue_not_cleared(monkeypatch,
-                                                             tmp_path):
-    """点完『全部发送』队列仍未清空 → 不重复点底栏，只对仍待发送的行补点一次。"""
+def test_confirm_batch_auto_fail_closed_when_queue_not_cleared(monkeypatch,
+                                                              tmp_path):
+    """点完『全部发送』队列仍未清空 → 不重复点底栏，也不退回逐行补点。"""
     pending = _rows(_row_words("0020S6", "300", "14", "52", "42", 70), _row_b())
     c, clicks = _batch_confirmer(monkeypatch, pending, dump_dir=str(tmp_path),
                                  after_click_rows=pending)
     c._locate_all_send_cell = lambda _w: Cell("全部发送", 680.0, 430.0, 40.0, 14.0)
     out = c.confirm_batch(
-        [SPEC, SPEC_B], deadline=_time.time() + 2.0, baseline=(), mode="auto",
+        [SPEC, SPEC_B], deadline=_time.time() + 0.6, baseline=(), mode="auto",
         baseline_state=QUEUE_BASELINE_EMPTY)
     assert out.mode_used == "all" and out.ok is False
     assert "队列仍有" in out.detail
-    assert clicks[0] == (700.0, 437.0), "首次是底栏『全部发送』"
-    assert len(clicks) == 3, "1 次全部发送 + 2 行各补点 1 次（上限 1）"
+    assert clicks == [(700.0, 437.0)], "只点一次底栏，绝不逐行补点"
     assert all(o.ok is False for o in out.per_spec)
 
 
@@ -1341,3 +1368,424 @@ def test_confirm_batch_single_spec_delegates_to_single_confirm(monkeypatch, tmp_
     assert out.ok is True and out.mode_used == "single"
     assert len(out.per_spec) == 1 and out.per_spec[0].ok is True
     assert len(clicks) == 2      # 与 test_confirm_clicks_and_waits_for_submission 同口径
+
+
+# ---- 2026-12-30：归属残留先取消去重，再点一次『全部发送』 ----
+
+def _row_words_acct(code, vol, hh, mm, ss, y, account="11297321",
+                    direction="卖出", name="测试", price="17.05"):
+    """带账号列的合成行（时间列右侧、代码列左侧的 8 位账号）。"""
+    return [((account, *w[1:]) if w[0] == "28500208" else w)
+            for w in _row_words(code, vol, hh, mm, ss, y,
+                                direction=direction, name=name, price=price)]
+
+
+def test_row_account_parses_between_time_and_code():
+    rows = _rows(_row_words_acct("0020S6", "300", "14", "52", "42", 70))
+    assert rows[0].account == "11297321"
+
+
+def test_classify_residual_rows_owned_vs_stranger():
+    old = _rows(_row_words_acct("600841", "20500", "09", "30", "44", 270,
+                                direction="买入", name="动力新科", price="4.79"))
+    fp_old = _row_fingerprint(old[0])
+    owned, unknown = _classify_residual_rows(
+        old, baseline=(fp_old,), owned_baseline=(fp_old,),
+        account_id="11297321", baseline_state=QUEUE_BASELINE_EMPTY)
+    assert len(owned) == 1 and not unknown
+    # 行账号读出但与本引擎账号不一致 → 属他人单，绝不放行
+    owned, unknown = _classify_residual_rows(
+        old, baseline=(fp_old,), owned_baseline=(fp_old,),
+        account_id="99999999", baseline_state=QUEUE_BASELINE_EMPTY)
+    assert not owned and len(unknown) == 1
+    # 未命中本引擎近期推送指纹 → 陌生残留
+    owned, unknown = _classify_residual_rows(
+        old, baseline=(fp_old,), owned_baseline=(),
+        account_id="11297321", baseline_state=QUEUE_BASELINE_EMPTY)
+    assert not owned and len(unknown) == 1
+
+
+def test_all_send_queue_precheck_allows_owned_residual_and_refuses_stranger():
+    old = _rows(_row_words_acct("600841", "20500", "09", "30", "44", 270,
+                                direction="买入", name="动力新科", price="4.79"))
+    fp_old = _row_fingerprint(old[0])
+    rows_ab = _rows(_row_words_acct("0020S6", "300", "14", "52", "42", 70),
+                    _row_words_acct("603171", "2500", "09", "35", "44", 170,
+                                    direction="买入", name="税友股份",
+                                    price="38.14"))
+    specs = [SPEC, SPEC_B]
+    # 归属残留：允许放『全部发送』，但预检文案必须提示先取消去重
+    ok, why = _all_send_queue_precheck(
+        list(rows_ab) + list(old), specs, baseline=(fp_old,),
+        baseline_state=QUEUE_BASELINE_RESIDUAL,
+        owned_baseline=(fp_old,), account_id="11297321")
+    assert ok is True and "取消" in why
+    # 陌生残留（非本引擎已推送）→ fail-closed
+    ok2, why2 = _all_send_queue_precheck(
+        list(rows_ab) + list(old), specs, baseline=(fp_old,),
+        baseline_state=QUEUE_BASELINE_RESIDUAL,
+        owned_baseline=(), account_id="11297321")
+    assert ok2 is False and "无法归属" in why2
+
+
+def test_confirm_batch_auto_cancels_owned_residual_before_all_send(
+        monkeypatch, tmp_path):
+    """归属残留先点『取消』去重，确认清干净后才点底栏『全部发送』一次。"""
+    old = _rows(_row_words_acct("600841", "20500", "09", "30", "44", 270,
+                                direction="买入", name="动力新科", price="4.79"))
+    fp_old = _row_fingerprint(old[0])
+    batch_rows = _rows(_row_words_acct("0020S6", "300", "14", "52", "42", 70),
+                       _row_words_acct("603171", "2500", "09", "35", "44", 170,
+                                       direction="买入", name="税友股份",
+                                       price="38.14"))
+    sent_rows = _rows(_sent_words("0020S6", "300", "14", "52", "42", 70),
+                      _sent_words("603171", "2500", "09", "35", "44", 170,
+                                  direction="买入", name="税友股份",
+                                  price="38.14"))
+    c = TdxSignalConfirmer(timeout=0.5, dump_dir=str(tmp_path))
+    win = WindowRef(100, "交易信号", (0, 0, 800, 500), True, True)
+    state = {"rows": list(batch_rows) + list(old), "clicks": []}
+    monkeypatch.setattr(c, "_pick_window", lambda: win)
+    monkeypatch.setattr(c, "_read_rows", lambda _w, **_kw: state["rows"])
+    monkeypatch.setattr(c, "_scroll_down", lambda _w, _r: False)
+    monkeypatch.setattr(c, "_wait_queue_cleared", lambda *_a, **_kw: (True, 0))
+
+    def _click(_window, sx, sy, _hit):
+        state["clicks"].append((sx, sy))
+        if len(state["clicks"]) == 1:
+            state["rows"] = list(batch_rows)   # 残留行取消后从窗口消失
+        else:
+            state["rows"] = list(sent_rows)
+        return "mouse"
+
+    monkeypatch.setattr(c, "_click", _click)
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+    c._locate_all_send_cell = lambda _w: Cell("全部发送", 680.0, 430.0, 40.0, 14.0)
+    out = c.confirm_batch(
+        [SPEC, SPEC_B], is_submitted_list=[lambda: True, lambda: True],
+        deadline=_time.time() + 2.0, baseline=(fp_old,), mode="auto",
+        baseline_state=QUEUE_BASELINE_RESIDUAL,
+        owned_baseline=(fp_old,), account_id="11297321")
+    assert out.ok is True and out.mode_used == "all"
+    assert len(state["clicks"]) == 2
+    assert 720 <= state["clicks"][0][0] <= 750 and 265 <= state["clicks"][0][1] <= 285, \
+        "首次应点残留行的『取消』按钮"
+    assert state["clicks"][1] == (700.0, 437.0), "第二次才点底栏『全部发送』"
+
+
+def test_confirm_batch_auto_refuses_all_send_when_residual_cancel_fails(
+        monkeypatch, tmp_path):
+    """归属残留取消失败（行仍在）→ fail-closed，不点『全部发送』也不逐行点。"""
+    old = _rows(_row_words_acct("600841", "20500", "09", "30", "44", 270,
+                                direction="买入", name="动力新科", price="4.79"))
+    fp_old = _row_fingerprint(old[0])
+    batch_rows = _rows(_row_words_acct("0020S6", "300", "14", "52", "42", 70),
+                       _row_words_acct("603171", "2500", "09", "35", "44", 170,
+                                       direction="买入", name="税友股份",
+                                       price="38.14"))
+    c = TdxSignalConfirmer(timeout=0.6, dump_dir=str(tmp_path))
+    win = WindowRef(100, "交易信号", (0, 0, 800, 500), True, True)
+    state = {"rows": list(batch_rows) + list(old), "clicks": []}
+    monkeypatch.setattr(c, "_pick_window", lambda: win)
+    monkeypatch.setattr(c, "_read_rows", lambda _w, **_kw: state["rows"])
+    monkeypatch.setattr(c, "_scroll_down", lambda _w, _r: False)
+    monkeypatch.setattr(c, "_click", lambda _w, sx, sy, _h: (
+        state["clicks"].append((sx, sy)) or "mouse"))
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+    c._locate_all_send_cell = lambda _w: pytest.fail(
+        "归属残留取消失败时不得点底栏『全部发送』")
+    out = c.confirm_batch(
+        [SPEC, SPEC_B], is_submitted_list=[lambda: True, lambda: True],
+        deadline=_time.time() + 2.0, baseline=(fp_old,), mode="auto",
+        baseline_state=QUEUE_BASELINE_RESIDUAL,
+        owned_baseline=(fp_old,), account_id="11297321")
+    assert out.mode_used == "all" and out.ok is False
+    assert "fail-closed" in out.detail
+    assert state["clicks"] == [(739.5, 275.5)], \
+        "仅点一次残留行『取消』；取消失败后既不点『全部发送』也不逐行点『发送』"
+
+
+def test_confirm_batch_row_scrolls_for_offscreen_pending(monkeypatch, tmp_path):
+    """row 档：只点中可视区行时向下滚动，继续定位并点剩余行（不再成批丢单）。"""
+    first = _rows(_row_words_acct("0020S6", "300", "14", "52", "42", 70))
+    first_sent = _rows(_sent_words("0020S6", "300", "14", "52", "42", 70))
+    second = _rows(_row_words_acct("603171", "2500", "09", "35", "44", 170,
+                                   direction="买入", name="税友股份",
+                                   price="38.14"))
+    second_sent = _rows(_sent_words("603171", "2500", "09", "35", "44", 170,
+                                    direction="买入", name="税友股份",
+                                    price="38.14"))
+    c = TdxSignalConfirmer(timeout=0.6, dump_dir=str(tmp_path))
+    win = WindowRef(100, "交易信号", (0, 0, 800, 500), True, True)
+    state = {"rows": first, "clicks": [], "scrolls": 0}
+    monkeypatch.setattr(c, "_pick_window", lambda: win)
+    monkeypatch.setattr(c, "_read_rows", lambda _w, **_kw: state["rows"])
+
+    def _scroll(_w, _r):
+        state["scrolls"] += 1
+        if state["scrolls"] == 1:
+            state["rows"] = second
+            return True
+        return False
+
+    def _click(_window, sx, sy, _hit):
+        state["clicks"].append((sx, sy))
+        state["rows"] = second_sent if len(state["clicks"]) >= 2 else first_sent
+        return "mouse"
+
+    monkeypatch.setattr(c, "_scroll_down", _scroll)
+    monkeypatch.setattr(c, "_click", _click)
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+    out = c.confirm_batch(
+        [SPEC, SPEC_B], is_submitted_list=[lambda: True, lambda: True],
+        deadline=_time.time() + 2.0, baseline=(), mode="row")
+    assert out.ok is True and out.mode_used == "row"
+    assert state["scrolls"] >= 1 and len(state["clicks"]) == 2
+    assert [o.ok for o in out.per_spec] == [True, True]
+
+
+def test_confirm_batch_auto_waits_for_stable_queue_and_ignores_unreadable_time(
+        monkeypatch, tmp_path):
+    """窗口首开基线 unknown + 1 行时间读不出：等连续两帧稳定后点一次『全部发送』。"""
+    rows = _rows(_row_words("0020S6", "300", "??", "??", "??", 70), _row_b())
+    assert rows[0].seconds is None
+    sent_rows = _rows(_sent_words("0020S6", "300", "14", "52", "42", 70),
+                      _sent_words("603171", "2500", "09", "35", "44", 170,
+                                  direction="买入", name="税友股份",
+                                  price="38.14"))
+    c, clicks = _batch_confirmer(monkeypatch, rows, dump_dir=str(tmp_path),
+                                 after_click_rows=sent_rows)
+    c._locate_all_send_cell = lambda _w: Cell("全部发送", 680.0, 430.0, 40.0, 14.0)
+    out = c.confirm_batch(
+        [SPEC, SPEC_B], is_submitted_list=[lambda: True, lambda: True],
+        deadline=_time.time() + 2.0, baseline=(), mode="auto",
+        baseline_state=QUEUE_BASELINE_UNKNOWN)
+    assert out.ok is True and out.mode_used == "all"
+    assert clicks == [(700.0, 437.0)], "只点一次底栏『全部发送』，不退回逐行"
+
+
+def test_confirm_batch_auto_does_not_click_before_queue_stabilizes(
+        monkeypatch, tmp_path):
+    """队列仍在增长（帧1→帧2 指纹不同）时不得提前点『全部发送』。"""
+    r1 = _rows(_row_words("0020S6", "300", "14", "52", "42", 70))
+    r2 = _rows(_row_words("0020S6", "300", "14", "52", "42", 70), _row_b())
+    sent_rows = _rows(_sent_words("0020S6", "300", "14", "52", "42", 70),
+                      _sent_words("603171", "2500", "09", "35", "44", 170,
+                                  direction="买入", name="税友股份",
+                                  price="38.14"))
+    c = TdxSignalConfirmer(timeout=0.8, dump_dir=str(tmp_path))
+    win = WindowRef(100, "交易信号", (0, 0, 800, 500), True, True)
+    state = {"frames": 0, "clicks": [], "done": False}
+    monkeypatch.setattr(c, "_pick_window", lambda: win)
+    monkeypatch.setattr(c, "_scroll_down", lambda _w, _r: False)
+
+    def _read(_w, **_kw):
+        state["frames"] += 1
+        if state["done"]:
+            return sent_rows
+        return r2 if state["frames"] >= 2 else r1
+
+    def _click(_w, sx, sy, _hit):
+        state["clicks"].append((sx, sy))
+        state["done"] = True
+        return "mouse"
+
+    monkeypatch.setattr(c, "_read_rows", _read)
+    monkeypatch.setattr(c, "_click", _click)
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+    c._locate_all_send_cell = lambda _w: Cell("全部发送", 680.0, 430.0, 40.0, 14.0)
+    out = c.confirm_batch(
+        [SPEC, SPEC_B], is_submitted_list=[lambda: True, lambda: True],
+        deadline=_time.time() + 2.0, baseline=(), mode="auto",
+        baseline_state=QUEUE_BASELINE_UNKNOWN)
+    assert out.ok is True and out.mode_used == "all"
+    assert state["frames"] >= 3, "至少读到连续两帧一致才点击"
+    assert state["clicks"] == [(700.0, 437.0)]
+
+
+def test_row_is_pending_when_send_button_ocr_missing():
+    """2026-12-30 真机 50 笔：行尾『发送』全档漏读，仍须判为待发送。"""
+    no_send = _rows(_row_words_no_send("0020S6", "300", "14", "52", "42", 70))
+    assert no_send[0].send is None and no_send[0].cancel is not None
+    assert _row_is_pending(no_send[0]) is True
+    sent = _rows(_sent_words("0020S6", "300", "14", "52", "42", 70))
+    assert _row_is_pending(sent[0]) is False
+    header = _rows([("编号", 30, 36, 20, 11), ("买卖", 600, 36, 20, 11)])
+    assert _row_is_pending(header[0]) is False
+    ok, why = _all_send_queue_precheck(
+        no_send, [SPEC], baseline=(), baseline_state=QUEUE_BASELINE_EMPTY)
+    assert ok is True and "可读待发送行 1 行" in why
+
+
+def test_confirm_batch_auto_clicks_all_send_when_send_button_ocr_missing(
+        monkeypatch, tmp_path):
+    """OCR 全档漏读行尾『发送』→ 连续两帧指纹一致后仍点一次底栏『全部发送』。"""
+    rows = _rows(_row_words_no_send("0020S6", "300", "14", "52", "42", 70),
+                 _row_words_no_send("603171", "2500", "09", "35", "44", 170,
+                                    direction="买入", name="税友股份",
+                                    price="38.14"))
+    sent_rows = _rows(_sent_words("0020S6", "300", "14", "52", "42", 70),
+                      _sent_words("603171", "2500", "09", "35", "44", 170,
+                                  direction="买入", name="税友股份",
+                                  price="38.14"))
+    c, clicks = _batch_confirmer(monkeypatch, rows, dump_dir=str(tmp_path),
+                                 after_click_rows=sent_rows)
+    c._locate_all_send_cell = lambda _w: Cell("全部发送", 680.0, 430.0, 40.0, 14.0)
+    out = c.confirm_batch(
+        [SPEC, SPEC_B], is_submitted_list=[lambda: True, lambda: True],
+        deadline=_time.time() + 2.0, baseline=(), mode="auto",
+        baseline_state=QUEUE_BASELINE_UNKNOWN)
+    assert out.ok is True and out.mode_used == "all"
+    assert clicks == [(700.0, 437.0)], "只点一次底栏『全部发送』"
+
+
+def _row_words_garbled_cancel(code, vol, hh, mm, ss, y, **kwargs):
+    """真机 13:16 形态：行尾『发送』漏读、『已取消』被 OCR 读成「口|三」。"""
+    words = _row_words_no_send(code, vol, hh, mm, ss, y, **kwargs)
+    out = []
+    for w in words:
+        if w[0] == "取":
+            out.append(("口",) + w[1:])
+        elif w[0] == "消":
+            out.append(("三",) + w[1:])
+        else:
+            out.append(w)
+    return out
+
+
+def test_all_send_precheck_excludes_garbled_history_by_batch_time_window():
+    """历史已取消行 OCR 读成「口|三」→ 按本批时间窗排除，不误当待发送残留。"""
+    history = _rows(*[_row_words_garbled_cancel("300100", "300", "13", "06", str(19 + i), 74 + 24 * i)
+                      for i in range(12)])
+    current = _rows(_row_words_no_send("000009", "1500", "13", "16", "05", 363),
+                    _row_words_no_send("000039", "800", "13", "16", "05", 387))
+    assert all(not _row_is_pending(r) for r in history), "历史已取消行不算待发送"
+    assert all(_row_is_pending(r) for r in current), "本批行有『取消』按钮即待发送"
+    ok, why = _all_send_queue_precheck(
+        list(history) + list(current), [SPEC, SPEC_B],
+        baseline=(), baseline_state=QUEUE_BASELINE_EMPTY)
+    assert ok is True and "可读待发送行 2 行" in why
+
+
+def test_confirm_batch_auto_clicks_all_send_with_garbled_history_rows(
+        monkeypatch, tmp_path):
+    """窗口累积历史已取消行（OCR 不可读）→ 仍点一次底栏『全部发送』且判清空。"""
+    history = _rows(*[_row_words_garbled_cancel("300100", "300", "13", "06", str(19 + i), 74 + 24 * i)
+                      for i in range(12)])
+    current = _rows(_row_words_no_send("000009", "1500", "13", "16", "05", 363,
+                                       direction="买入", name="中国宝安",
+                                       price="6.49"),
+                    _row_words_no_send("000039", "800", "13", "16", "06", 387,
+                                       direction="买入", name="中集集团",
+                                       price="11.46"))
+    sent_current = _rows(_sent_words("000009", "1500", "13", "16", "05", 363,
+                                     direction="买入", name="中国宝安",
+                                     price="6.49"),
+                         _sent_words("000039", "800", "13", "16", "06", 387,
+                                     direction="买入", name="中集集团",
+                                     price="11.46"))
+    specs_now = [
+        SignalSpec(code6="000009", direction="buy", volume=1500, price=6.49,
+                   sent_at=datetime(2026, 12, 30, 13, 16, 5)),
+        SignalSpec(code6="000039", direction="buy", volume=800, price=11.46,
+                   sent_at=datetime(2026, 12, 30, 13, 16, 6)),
+    ]
+    c, clicks = _batch_confirmer(monkeypatch, list(history) + list(current),
+                                 dump_dir=str(tmp_path),
+                                 after_click_rows=list(history) + list(sent_current))
+    c._locate_all_send_cell = lambda _w: Cell("全部发送", 680.0, 430.0, 40.0, 14.0)
+    out = c.confirm_batch(
+        specs_now, is_submitted_list=[lambda: True, lambda: True],
+        deadline=_time.time() + 2.0, baseline=(), mode="auto",
+        baseline_state=QUEUE_BASELINE_UNKNOWN)
+    assert out.ok is True and out.mode_used == "all"
+    assert clicks == [(700.0, 437.0)], "只点一次底栏『全部发送』，不退回逐行"
+
+
+def test_parse_bottom_label_distinguishes_send_and_cancel():
+    """底栏 OCR 拆字识别：『全部发送』与『全部取消』严格区分，绝不互认。"""
+    send_cells = [Cell(t, 680.0 + 10 * i, 430.0, 10.0, 14.0)
+                  for i, t in enumerate("全部发送")]
+    cancel_cells = [Cell(t, 680.0 + 10 * i, 430.0, 10.0, 14.0)
+                    for i, t in enumerate("全部取消")]
+    assert _parse_bottom_label(send_cells, "全部发送") is not None
+    assert _parse_bottom_label(send_cells, "全部取消") is None
+    assert _parse_bottom_label(cancel_cells, "全部取消") is not None
+    assert _parse_bottom_label(cancel_cells, "全部发送") is None
+
+
+def test_snapshot_queue_baseline_clears_before_push(monkeypatch):
+    """推送前清窗：一次底栏『全部取消』清空历史行 → cleared；定位不到则 fail-closed。"""
+    win = WindowRef(100, "交易信号", (0, 0, 800, 500), True, True)
+    history = _rows(_row_words_no_send("000009", "1500", "13", "06", "19", 70))
+    c = TdxSignalConfirmer(timeout=0.5)
+    monkeypatch.setattr(c, "_pick_window", lambda: win)
+    monkeypatch.setattr(c, "_locate_all_cancel_cell",
+                        lambda _w: Cell("全部取消", 680.0, 430.0, 40.0, 14.0))
+    monkeypatch.setattr(c, "_locate_all_send_cell",
+                        lambda _w: pytest.fail("推送前不得点『全部发送』"))
+    monkeypatch.setattr(mod.time, "sleep", lambda _s: None)
+    clicks = []
+
+    state = {"rows": history}
+
+    def _click(_w, sx, sy, _hit):
+        clicks.append((sx, sy))
+        state["rows"] = []          # 点『全部取消』后窗口待发送队列清空
+        return "mouse"
+
+    monkeypatch.setattr(c, "_click", _click)
+    monkeypatch.setattr(c, "_read_rows", lambda _w, **_kw: state["rows"])
+    prints, st = c.snapshot_queue_baseline()
+    assert st == QUEUE_BASELINE_CLEARED and prints == ()
+    assert clicks == [(700.0, 437.0)], "只点一次底栏『全部取消』"
+
+    # 定位不到「全部取消」→ 绝不盲点，返回 residual 走旧逐行安全路径
+    clicks.clear()
+    state["rows"] = history
+    c._locate_all_cancel_cell = lambda _w: None
+    prints2, st2 = c.snapshot_queue_baseline()
+    assert st2 == QUEUE_BASELINE_RESIDUAL and prints2
+    assert clicks == []
+
+
+def test_confirm_batch_auto_cleared_skips_residual_cancel(monkeypatch, tmp_path):
+    """推送前已清窗（cleared）→ 不做推送后归属分类/逐行取消，直接一次『全部发送』。"""
+    rows = _rows(_row_words_no_send("000009", "1500", "13", "16", "05", 363,
+                                    direction="买入", name="中国宝安",
+                                    price="6.49"),
+                 _row_words_no_send("000039", "800", "13", "16", "06", 387,
+                                    direction="买入", name="中集集团",
+                                    price="11.46"))
+    sent_rows = _rows(_sent_words("000009", "1500", "13", "16", "05", 363,
+                                  direction="买入", name="中国宝安",
+                                  price="6.49"),
+                      _sent_words("000039", "800", "13", "16", "06", 387,
+                                  direction="买入", name="中集集团",
+                                  price="11.46"))
+    specs_now = [
+        SignalSpec(code6="000009", direction="buy", volume=1500, price=6.49,
+                   sent_at=datetime(2026, 12, 30, 13, 16, 5)),
+        SignalSpec(code6="000039", direction="buy", volume=800, price=11.46,
+                   sent_at=datetime(2026, 12, 30, 13, 16, 6)),
+    ]
+    c, clicks = _batch_confirmer(monkeypatch, rows, dump_dir=str(tmp_path),
+                                 after_click_rows=sent_rows)
+    c._locate_all_send_cell = lambda _w: Cell("全部发送", 680.0, 430.0, 40.0, 14.0)
+    c._cancel_owned_residual_rows = lambda _w, _r: pytest.fail(
+        "推送前已清窗，不得在推送后逐行取消残留")
+    out = c.confirm_batch(
+        specs_now, is_submitted_list=[lambda: True, lambda: True],
+        deadline=_time.time() + 2.0, baseline=(), mode="auto",
+        baseline_state=QUEUE_BASELINE_CLEARED,
+        owned_baseline=(_row_fingerprint(rows[0]),), account_id="11297321")
+    assert out.ok is True and out.mode_used == "all"
+    assert clicks == [(700.0, 437.0)], "只点一次底栏『全部发送』"
+
+    ok, why = _all_send_queue_precheck(
+        rows, specs_now, baseline=(), baseline_state=QUEUE_BASELINE_CLEARED)
+    assert ok is True and "推送前已清窗" in why
+    ok_more, why_more = _all_send_queue_precheck(
+        list(rows) * 2, specs_now, baseline=(),
+        baseline_state=QUEUE_BASELINE_CLEARED)
+    assert ok_more is False and "多于本批" in why_more

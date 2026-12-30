@@ -15,6 +15,7 @@ import {
 } from '../api/approvals'
 import { formatMoney2, parseBeijingTime } from '../utils/liveWorkbench'
 import { chanSignalTypeLabel } from '../utils/uiLabels'
+import ListFoldBar from './ListFoldBar.vue'
 
 const props = defineProps<{
   sessionId: number | null
@@ -25,6 +26,10 @@ const loading = ref(false)
 const loadError = ref('')
 const manualMode = ref(true)
 const items = ref<LiveApprovalItem[]>([])
+// 默认只展示前 5 单，避免审批队列过长；展开/收起只影响展示，不改动队列数据
+const FOLD_PREVIEW = 5
+const foldExpanded = ref(false)
+const visibleItems = computed(() => foldExpanded.value ? items.value : items.value.slice(0, FOLD_PREVIEW))
 const notice = ref('')
 const actionError = ref('')
 const busyId = ref<number | null>(null)
@@ -230,7 +235,7 @@ onUnmounted(() => {
         </tr>
       </thead>
       <tbody>
-        <tr v-for="item in items" :key="item.id" :class="{ 'approval-expired': isExpired(item) }">
+        <tr v-for="item in visibleItems" :key="item.id" :class="{ 'approval-expired': isExpired(item) }">
           <td>
             <b>{{ item.stock_code }}</b>
             <div class="approval-sub">{{ item.signal_name || (item.signal_type ? chanSignalTypeLabel(item.signal_type) : '—') }}</div>
@@ -287,6 +292,14 @@ onUnmounted(() => {
         </tr>
       </tbody>
     </table>
+    <ListFoldBar
+      :total="items.length"
+      :expanded="foldExpanded"
+      :preview="FOLD_PREVIEW"
+      test-id="fold-approvals-list"
+      unit="单"
+      @toggle="foldExpanded = !foldExpanded"
+    />
   </div>
 </template>
 

@@ -117,13 +117,111 @@ class TrackedQueuePool(QueuePool):
 
 engine = create_engine(
     SQLALCHEMY_DATABASE_URL,
-    connect_args={"check_same_thread": False, "timeout": 5},
+    # 30s busy_timeout：跨进程/独立 sqlite3 连接（备份/迁移）兜底等待；
+    # 进程内多会话并发写由下方 SQLITE_WRITE_GATE 串行化，不会打穿此阈值。
+    connect_args={"check_same_thread": False, "timeout": 30},
     poolclass=TrackedQueuePool,
     pool_size=_POOL_CFG["pool_size"],
     max_overflow=_POOL_CFG["max_overflow"],
     pool_pre_ping=_POOL_CFG["pool_pre_ping"],
 )
 SessionLocal = sessionmaker(bind=engine)
+
+#: 进程内 SQLite 写事务串行化闸门（2026-12-30 QMT + 掘金并发批量报单实测）。
+#: WAL 让读写不互斥，但 SQLite 全局仍只允许一个写者；两个独立交易会话在不同
+#: 线程里并发写 live_orders / live_manual_actions 时，若各自持写事务超过对方的
+#: busy_timeout，就会报 `database is locked` 并安全丢单（当日 QMT 3/100 笔）。
+#: 本闸门在「写 SQL 执行 → commit/rollback」这段毫秒级临界区串行化，
+#: **不串行化网络下单、不做跨会话/跨账户/跨标的去重**（不同账户报同一只股照常
+#: 并发推送）；读事务不拿锁，WAL 读并发不变。锁位于引擎最内层，不反向获取
+#: `_book_lock` / `get_tdx_lock`，无死锁风险。
+SQLITE_WRITE_GATE = threading.RLock()
+_GATE_HELD_DBAPI_IDS = set()
+_GATE_LOCK = threading.Lock()
+_WRITE_SQL_KEYWORDS = frozenset((
+    "INSERT", "UPDATE", "DELETE", "REPLACE", "CREATE", "ALTER", "DROP",
+    "VACUUM", "REINDEX", "ATTACH", "DETACH",
+))
+
+
+def _is_sqlite_write_sql(statement: str) -> bool:
+    """识别需要 SQLite 写锁的 SQL（只读 SELECT/PRAGMA 查询不拦）。"""
+    s = (statement or "").lstrip()
+    while True:
+        if s.startswith("--"):
+            nl = s.find("\n")
+            s = s[nl + 1:].lstrip() if nl >= 0 else ""
+        elif s.startswith("/*"):
+            end = s.find("*/")
+            s = s[end + 2:].lstrip() if end >= 0 else ""
+        else:
+            break
+    head = s.split(None, 1)[0].upper().rstrip(";(") if s else ""
+    if head in _WRITE_SQL_KEYWORDS:
+        return True
+    if head == "PRAGMA":
+        return s[6:].lstrip().lower().startswith("wal_checkpoint")
+    if head == "WITH":
+        up = " " + s.upper() + " "
+        return any(k in up for k in (" INSERT ", " UPDATE ", " DELETE "))
+    return False
+
+
+_GATE_LOCAL = threading.local()
+#: 等写闸门上限（秒）：超时抛 OperationalError 而非永久挂起，避免异常路径
+#: 事务未 commit/rollback 时锁泄漏把整个引擎主循环与批量提交一起卡死。
+_GATE_ACQUIRE_TIMEOUT = 30.0
+
+
+def _release_sqlite_write_gate() -> None:
+    """事务结束释放进程内写闸门（按持有线程本地标记，绝不跨线程误释放）。"""
+    if not getattr(_GATE_LOCAL, "held", False):
+        return
+    _GATE_LOCAL.held = False
+    try:
+        SQLITE_WRITE_GATE.release()
+    except RuntimeError:  # pragma: no cover - 防御性
+        pass
+
+
+def _release_sqlite_write_gate_by_key(key: int) -> None:
+    """兼容旧调用：连接归还按 key 释放时只作用于当前持有线程。"""
+    _release_sqlite_write_gate()
+
+
+@event.listens_for(engine, "before_cursor_execute")
+def _serialize_sqlite_writes(conn, cursor, statement, parameters, context, executemany):
+    if not _is_sqlite_write_sql(statement):
+        return
+    # 2026-12-30 13:16 死锁复盘：旧实现按 DBAPI 连接 id 去重，连接被池复用给
+    # 别的线程时会「未 acquire 却误 release」或「持闸门等 _book_lock，而
+    # _book_lock 持有者正在等闸门」形成 AB-BA 全进程卡死。改为线程本地持有
+    # + RLock，同线程重入安全，且 acquire 带超时绝不无限阻塞。
+    if getattr(_GATE_LOCAL, "held", False):
+        return
+    if not SQLITE_WRITE_GATE.acquire(timeout=_GATE_ACQUIRE_TIMEOUT):
+        from sqlalchemy.exc import OperationalError
+        raise OperationalError(
+            "(sqlite3) database is locked: write gate timeout %.0fs"
+            % _GATE_ACQUIRE_TIMEOUT, None, None)
+    _GATE_LOCAL.held = True
+
+
+@event.listens_for(engine, "commit")
+def _sqlite_write_gate_on_commit(conn):
+    _release_sqlite_write_gate()
+
+
+@event.listens_for(engine, "rollback")
+def _sqlite_write_gate_on_rollback(conn):
+    _release_sqlite_write_gate()
+
+
+@event.listens_for(engine, "checkin")
+def _sqlite_write_gate_on_checkin(dbapi_conn, connection_record):
+    """异常路径兜底：连接归还时若本线程仍持写闸门，释放以免泄漏。"""
+    _release_sqlite_write_gate()
+
 
 #: 进程内「长耗时库任务」互斥闸：自动备份（VACUUM INTO 长读事务）、增量回测
 #: （跨计算的写事务）、宽库构建（selection_wide_build 批量写宽库）与投资看板
@@ -142,12 +240,13 @@ def _enable_sqlite_fk(dbapi_conn, connection_record):
 
     foreign_keys=ON 让 ondelete CASCADE/RESTRICT 生效（默认关闭）；
     journal_mode=WAL 读写不互斥，SSE 推送/轮询读与回测写并发时不再互相阻塞；
-    busy_timeout=5000ms 写锁冲突时等待 5s 再报 database is locked。
+    busy_timeout=30000ms 写锁冲突时等待 30s 再报 database is locked（跨进程兜底；
+    同进程多会话写事务已由 SQLITE_WRITE_GATE 串行化）。
     """
     cursor = dbapi_conn.cursor()
     cursor.execute("PRAGMA foreign_keys=ON")
     cursor.execute("PRAGMA journal_mode=WAL")
-    cursor.execute("PRAGMA busy_timeout=5000")
+    cursor.execute("PRAGMA busy_timeout=30000")
     cursor.close()
 
 

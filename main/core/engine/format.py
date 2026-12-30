@@ -30,6 +30,25 @@ def fmt_money(v) -> str:
     return DASH if d is None else "{:,}".format(d)
 
 
+def dec_str(v, places: int = 2) -> Optional[str]:
+    """Decimal → 无尾零、无千分位的定点字符串（API 展示字段用）。
+
+    Decimal 经乘除运算会带 28 位精度尾零（如 ``954742.5100000000000000000000``），
+    直接 ``str()`` 输出会污染接口与前端展示。这里按分（默认 2 位）四舍五入后去掉
+    无意义尾零（``100000.00`` → ``100000``、``954742.5100…`` → ``954742.51``）。
+    只用于展示字段，不改变计算/存储用的 Decimal 原值。
+    """
+    d = _quantize(v, places)
+    if d is None:
+        return None
+    if d == 0:
+        d = Decimal(0).quantize(Decimal(1).scaleb(-places))
+    s = format(d, "f")
+    if "." in s:
+        s = s.rstrip("0").rstrip(".")
+    return s or "0"
+
+
 def fmt_price(v) -> str:
     d = _quantize(v, 3)
     return DASH if d is None else format(d, "f")

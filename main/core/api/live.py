@@ -1011,12 +1011,16 @@ def liquidate_all(data: Optional[dict] = None, db: Session = Depends(get_db)):
 
     `operator` 可选，写入 live_decision_events 审计；缺省记「无鉴权，无法识别操作者」。
     `dry_run=true` 只算不报单（返回三态结构，零副作用），口令校验同样必填。
+    `session_ids` 可选会话 ID 数组：指定时只向勾选的在线交易引擎推送，服务端复核
+    运行态与在线心跳；缺省保持「全部运行中会话」语义。
     """
     payload = data or {}
     ok_flag, result = svc.liquidate_all(
         db, payload.get("confirm"), payload.get("reason"), _ENGINES,
         payload.get("operator"), bool(payload.get("dry_run")),
-        payload.get("clear_mode") or "rules")
+        payload.get("clear_mode") or "rules",
+        auction=bool(payload.get("auction")),
+        session_ids=payload.get("session_ids"))
     if not ok_flag:
         return err(result[0], result[1])
     return ok(result)
@@ -1264,6 +1268,18 @@ def session_positions(session_id: int, db: Session = Depends(get_db)):
     return ok(rows)
 
 
+@router.get("/sessions/{session_id}/counter-position-sync")
+def get_counter_position_sync(session_id: int):
+    """投资平台 ↔ 交易引擎柜台持仓对照状态（三引擎同逻辑，仅运行中在线引擎执行）。"""
+    return ok(svc.counter_position_sync_state(session_id, _ENGINES.get(session_id)))
+
+
+@router.post("/sessions/{session_id}/counter-position-sync")
+def post_counter_position_sync(session_id: int, db: Session = Depends(get_db)):
+    """立即强制拉一次柜台真实持仓（含真实数量/可卖/成本价）并对照镜面覆盖。"""
+    return ok(svc.force_counter_position_sync(session_id, db, _ENGINES.get(session_id)))
+
+
 @router.get("/sessions/{session_id}/cash-flows")
 def session_cash_flows(
     session_id: int,
@@ -1458,6 +1474,34 @@ def manual_order(session_id: int, data: dict):
             strategy_id=data.get("strategy_id"),
             note=data.get("note"),
         )
+    except Exception as exc:  # noqa: BLE001 — ManualActionError 带状态码
+        if hasattr(exc, "http_status"):
+            return _manual_error(exc)
+        raise
+    return ok(result)
+
+
+@router.post("/sessions/{session_id}/manual/batch-orders")
+def manual_batch_order(session_id: int, data: dict):
+    """显式价批量快速通道（100 单秒级推送）：连续提交 + 尾段一次对账认领。
+
+    需 `confirm="BATCH"` 二次确认；items 最多 500 笔，每笔须带显式 `price`
+    （不依赖 1m 行情推进，且只豁免 `market_data_stalled` 假警，真实离线仍停买）。
+    逐笔仍走资金/T+1/去重/涨跌停与 `live_manual_actions` 审计链。
+    """
+    eng, error = _running_engine(session_id)
+    if error is not None:
+        return error
+    if str(data.get("confirm") or "") != "BATCH":
+        return err(400, "高危批量操作：需 confirm=BATCH 显式确认")
+    items = data.get("items")
+    if not isinstance(items, list) or not items:
+        return err(400, "items 须为非空数组")
+    for i, it in enumerate(items):
+        if not isinstance(it, dict) or it.get("price") is None:
+            return err(400, "items[%d] 须给出显式 price（批量快速通道只接受显式价）" % i)
+    try:
+        result = eng.submit_manual_batch(items, note=data.get("note"))
     except Exception as exc:  # noqa: BLE001 — ManualActionError 带状态码
         if hasattr(exc, "http_status"):
             return _manual_error(exc)

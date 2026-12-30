@@ -43,10 +43,23 @@ const RouterLinkStub = {
   template: '<a :href="to"><slot /></a>',
 }
 
-function _overview(problems: any[]) {
+function _overview(problems: any[], sessions: any[] = [
+  {
+    id: 1, name: '01', engine: 'iquant', status: 'running', registered: true,
+    bridge: { online: true, status: 'running' },
+    channel: { primary: { online: true, configured: true }, backup: null },
+    channel_ok: true, channel_guard: { available: true, ok: true, failed: [] },
+  },
+  {
+    id: 2, name: '02', engine: 'goldminer', status: 'stopped', registered: false,
+    bridge: { online: null, status: 'stopped' },
+    channel: { primary: { online: false, configured: true }, backup: null },
+    channel_ok: false, channel_guard: { available: true, ok: false, failed: ['client_online'] },
+  },
+]) {
   return {
     generated_at: '2026-11-23T20:03:23+08:00',
-    level: 'warn', problems, sessions: [], channels: {},
+    level: 'warn', problems, sessions, channels: {},
     core: {}, watchdog: {}, tasks: {}, disk: {}, backup: {}, notify: {},
     alert_totals: { open_decisions: 0, deferred_orders: 0, pending_approvals: 0 },
   }
@@ -213,10 +226,10 @@ describe('故障向导：高危运维入口（二次确认 + 结果反馈）', (
     w.unmount()
   })
 
-  it('一键清仓：选柜台可卖量口径时传第 4 参并展示跳过数', async () => {
+  it('一键清仓：选柜台可卖量口径时仅向勾选的在线引擎推送并展示跳过数', async () => {
     mockLiquidateAllSessions.mockResolvedValue({
       results: [{
-        session_id: 3, submitted: 5, blocked: 0, deferred: 0, skipped: 4,
+        session_id: 1, submitted: 5, blocked: 0, deferred: 0, skipped: 4,
         details: [{ code: '000001', quantity: 300, status: 'skipped',
                     reason: '柜台可卖量=0（T+1/无真实持仓），跳过' }],
       }],
@@ -228,15 +241,103 @@ describe('故障向导：高危运维入口（二次确认 + 结果反馈）', (
     await w.find('[data-test="liquidate-open"]').trigger('click')
     expect(w.find('[data-test="liquidate-mode-rules"]').element.checked).toBe(true)
     await w.find('[data-test="liquidate-mode-counter"]').setValue()
+    expect(w.find('[data-test="liquidate-confirm"]').exists()).toBe(false)
     await w.find('[data-test="liquidate-confirm-text"]').setValue('LIQUIDATE')
-    await w.find('[data-test="liquidate-confirm"]').trigger('click')
+    await w.find('[data-test="liquidate-execute"]').trigger('click')
     await flushPromises()
     expect(mockLiquidateAllSessions).toHaveBeenCalledWith(
-      'LIQUIDATE', undefined, undefined, 'counter_available')
+      'LIQUIDATE', undefined, undefined, 'counter_available', undefined, [1])
     const fb = w.find('[data-test="ops-feedback"]').text()
     expect(fb).toContain('受理 5 笔')
     expect(fb).toContain('跳过 4 笔')
     expect(fb).toContain('柜台可卖量=0')
+    w.unmount()
+  })
+
+  it('一键清仓引擎在线判别：离线引擎禁选，未勾选时不推送，取消勾选后只推所选', async () => {
+    mockLiquidateAllSessions.mockResolvedValue({ results: [] })
+    const w = mount(Troubleshooting, {
+      global: { stubs: { RouterLink: RouterLinkStub } },
+    })
+    await flushPromises()
+    await w.find('[data-test="liquidate-open"]').trigger('click')
+    await w.find('[data-test="liquidate-mode-counter"]').setValue()
+    const block = w.find('[data-test="liquidate-engines"]').text()
+    expect(block).toContain('QMT / 迅投')
+    expect(block).toContain('在线')
+    expect(block).toContain('会话未运行')
+    expect(w.find('[data-test="liquidate-engine-check-1"]').attributes('disabled')).toBeUndefined()
+    expect(w.find('[data-test="liquidate-engine-check-2"]').attributes('disabled')).toBeDefined()
+    expect((w.find('[data-test="liquidate-engine-check-1"]').element as HTMLInputElement).checked).toBe(true)
+
+    // 取消唯一在线勾选 → 确认执行禁用
+    await w.find('[data-test="liquidate-engine-check-1"]').setValue(false)
+    expect(w.find('[data-test="liquidate-execute"]').attributes('disabled')).toBeDefined()
+    // 全选在线恢复
+    await w.find('[data-test="liquidate-select-all"]').trigger('click')
+    expect(w.find('[data-test="liquidate-execute"]').attributes('disabled')).toBeUndefined()
+    await w.find('[data-test="liquidate-confirm-text"]').setValue('LIQUIDATE')
+    await w.find('[data-test="liquidate-execute"]').trigger('click')
+    await flushPromises()
+    expect(mockLiquidateAllSessions).toHaveBeenCalledWith(
+      'LIQUIDATE', undefined, undefined, 'counter_available', undefined, [1])
+    w.unmount()
+  })
+
+  it('一键清仓刷新后引擎掉线：自动剔除已离线勾选，不把指令推向离线引擎', async () => {
+    const offline = _overview([], [{
+      id: 1, name: '01', engine: 'iquant', status: 'running', registered: true,
+      bridge: { online: false, status: 'running' },
+      channel: { primary: { online: false, configured: true }, backup: null },
+      channel_ok: false,
+    }])
+    // onMounted / 打开弹窗时在线；手动刷新在线状态后变离线
+    mockGetHealthOverview.mockResolvedValueOnce(_overview([]))
+      .mockResolvedValueOnce(_overview([]))
+      .mockResolvedValue(offline)
+    const w = mount(Troubleshooting, {
+      global: { stubs: { RouterLink: RouterLinkStub } },
+    })
+    await flushPromises()
+    await w.find('[data-test="liquidate-open"]').trigger('click')
+    await w.find('[data-test="liquidate-mode-counter"]').setValue()
+    expect((w.find('[data-test="liquidate-engine-check-1"]').element as HTMLInputElement).checked).toBe(true)
+    await w.find('[data-test="liquidate-engines"] button').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-test="liquidate-engine-1"]').text()).toContain('桥心跳离线')
+    expect((w.find('[data-test="liquidate-engine-check-1"]').element as HTMLInputElement).checked).toBe(false)
+    expect(w.find('[data-test="liquidate-execute"]').attributes('disabled')).toBeDefined()
+    await w.find('[data-test="liquidate-confirm-text"]').setValue('LIQUIDATE')
+    await w.find('[data-test="liquidate-execute"]').trigger('click')
+    expect(mockLiquidateAllSessions).not.toHaveBeenCalled()
+    w.unmount()
+  })
+
+  it('集合竞价清仓：勾选后作为第 5 参传 auction=true 并提示已排入 09:15 队列', async () => {
+    mockLiquidateAllSessions.mockResolvedValue({
+      results: [{
+        session_id: 1, submitted: 0, blocked: 0, deferred: 30, skipped: 0,
+        auction_pending: true, details: [],
+      }],
+      auction: true,
+    })
+    const w = mount(Troubleshooting, {
+      global: { stubs: { RouterLink: RouterLinkStub } },
+    })
+    await flushPromises()
+    await w.find('[data-test="liquidate-open"]').trigger('click')
+    expect(w.find('[data-test="liquidate-auction"]').element.checked).toBe(false)
+    await w.find('[data-test="liquidate-mode-counter"]').setValue()
+    await w.find('[data-test="liquidate-auction"]').setValue(true)
+    await w.find('[data-test="liquidate-confirm-text"]').setValue('LIQUIDATE')
+    await w.find('[data-test="liquidate-execute"]').trigger('click')
+    await flushPromises()
+    expect(mockLiquidateAllSessions).toHaveBeenCalledWith(
+      'LIQUIDATE', undefined, undefined, 'counter_available', true, [1])
+    const fb = w.find('[data-test="ops-feedback"]').text()
+    expect(fb).toContain('集合竞价清仓')
+    expect(fb).toContain('09:15 集合竞价放行队列')
+    expect(fb).toContain('顺延 30 笔')
     w.unmount()
   })
 

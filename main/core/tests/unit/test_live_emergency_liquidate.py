@@ -11,7 +11,7 @@
 - 收盘后转 deferred（22:35 触发）
 - 部分成功计数（submitted / blocked 各自准确）
 """
-from datetime import datetime
+from datetime import date, datetime
 from decimal import Decimal
 
 from sqlalchemy import create_engine
@@ -58,6 +58,8 @@ class _FakeDispatcher:
 
     def __init__(self):
         self.orders = []
+        self.positions = []
+        self.open_orders = []
 
     def heartbeat(self):
         return True
@@ -85,13 +87,16 @@ class _FakeDispatcher:
         )
 
     def query_orders(self, order_id=None):
-        return []
+        return self.open_orders
 
     def query_deals(self, order_id=None):
         return []
 
+    def get_positions(self):
+        return self.positions
+
     def query_positions(self):
-        return []
+        return self.positions
 
     def query_account(self):
         return []
@@ -139,6 +144,24 @@ def _engine(factory, port, disp=None, clock=CLOCK):
         execution_mode="auto",
     )
     engine.ctx.clock = lambda: clock
+    # 测试夹具与真实链路对齐：快照里的柜台持仓同步注入 dispatcher 实时读接口
+    db = factory()
+    try:
+        snap = (db.query(LiveAccountSnapshot)
+                .filter(LiveAccountSnapshot.live_session_id == 1)
+                .order_by(LiveAccountSnapshot.captured_at.desc(),
+                          LiveAccountSnapshot.id.desc())
+                .first())
+        if snap is not None and hasattr(disp, "positions"):
+            disp.positions = [{
+                "symbol": cp.stock_code, "volume": int(cp.quantity or 0),
+                "available": int(cp.available_quantity or 0),
+                "cost": float(cp.cost_price) if cp.cost_price is not None else None,
+                "current_price": (float(cp.current_price)
+                                  if cp.current_price is not None else None),
+            } for cp in (snap.positions or [])]
+    finally:
+        db.close()
     return engine, disp
 
 
@@ -514,3 +537,189 @@ def test_counter_available_after_close_is_deferred():
     assert result["submitted"] == 0
     assert disp.orders == []
     assert "顺延" in result["details"][0]["reason"]
+
+
+def test_counter_available_splits_broker_qty_across_strategies():
+    """同代码多策略持仓：柜台可卖量按虚拟持仓分摊，不得每行各报整份（合计超卖）。"""
+    factory = _db_factory()
+    _seed_counter_snapshot(factory, [
+        (STOCK_A, 300, 300, 10.0),
+        (STOCK_B, 500, 500, 20.0),
+    ])
+    port, ctx1 = _portfolio()
+    ctx1.positions[STOCK_A] = _position(STOCK_A, 150)
+    ctx1.positions[STOCK_B] = _position(STOCK_B, 500, cost=Decimal("20"))
+    ctx2 = StrategyContext(
+        strategy_id=2, period="1d",
+        capital_ratio=Decimal("0.4"), max_positions=5,
+        single_open_ratio=Decimal("1"),
+    )
+    ctx2.strategy_risk = StrategyRiskManager(
+        stop_loss_ratio=Decimal("0.05"),
+        take_profit_ratio=Decimal("0.2"),
+        trailing_stop_ratio=Decimal("0"),
+    )
+    ctx2.positions[STOCK_A] = _position(STOCK_A, 150)
+    port.strategies.append(ctx2)
+    engine, disp = _engine(factory, port)
+
+    result = engine.emergency_liquidate_all(clear_mode="counter_available")
+
+    assert result["submitted"] == 3
+    by_code = {}
+    for o in disp.orders:
+        by_code.setdefault(o.stock_code, []).append(o.quantity)
+    assert sorted(by_code[STOCK_A]) == [150, 150]
+    assert by_code[STOCK_B] == [500]
+    assert sum(by_code[STOCK_A]) == 300
+
+
+# ---- 盘前集合竞价清仓（auction=True）---------------------------------------
+
+PRE_OPEN = datetime(2026, 11, 18, 9, 5)       # 交易日 09:15 前
+AUCTION_WINDOW = datetime(2026, 11, 18, 9, 16)  # 09:15–09:20 盘前竞价窗口内
+PREV_CLOSE_BAR = datetime(2026, 11, 17, 15, 0)
+
+
+def test_auction_pre_open_stages_deferred_and_releases_at_0915():
+    """09:15 前：不发桥、落 deferred 行（等价上一交易日 15:00 日线卖单）；
+    09:15 窗口：按集合竞价保护价报出，虚拟 T+1 可卖=0 不拦（柜台可卖量口径）。"""
+    factory = _db_factory()
+    _seed_counter_snapshot(factory, [(STOCK_A, 300, 300, 10.5)])
+    port, ctx = _portfolio()
+    ctx.positions[STOCK_A] = _position(STOCK_A, 1000)
+    engine, disp = _engine(factory, port, clock=PRE_OPEN)
+    engine._t1_checker.set_available_map({STOCK_A: 0})
+
+    result = engine.emergency_liquidate_all(
+        clear_mode="counter_available", auction=True,
+        reason="集合竞价清仓", operator="张三")
+
+    assert result["submitted"] == 0
+    assert result["deferred"] == 1
+    assert result["auction_pending"] is True
+    assert disp.orders == []
+    assert len(engine._signal_bar_deferred) == 1
+    staged = engine._signal_bar_deferred[0]
+    assert staged.signal_bar_date == date(2026, 11, 17)
+    assert staged.bar_time == PREV_CLOSE_BAR
+    assert staged.quantity == 300
+    assert staged._auction_clear is True
+    assert staged._bypass_ledger_on_release is True
+    db = factory()
+    try:
+        rows = db.query(LiveOrder).all()
+        assert [(r.status, r.stock_code, r.quantity, r.trade_type)
+                for r in rows] == [("deferred", STOCK_A, 300, "sell")]
+        assert rows[0].bar_time == PREV_CLOSE_BAR
+    finally:
+        db.close()
+
+    engine._maybe_pre_open_auction(AUCTION_WINDOW)
+
+    assert engine._signal_bar_deferred == []
+    assert [o.stock_code for o in disp.orders] == [STOCK_A]
+    assert disp.orders[0].quantity == 300
+    db = factory()
+    try:
+        statuses = sorted(r.status for r in db.query(LiveOrder).all())
+    finally:
+        db.close()
+    assert statuses == ["submitted"]
+
+
+def test_auction_rules_mode_keeps_full_gate_chain_on_release():
+    """rules 档挂竞价清仓：放行时不跳过账本闸门（仅 counter 档受益）。"""
+    factory = _db_factory()
+    port, ctx = _portfolio()
+    ctx.positions[STOCK_A] = _position(STOCK_A, 400)
+    engine, disp = _engine(factory, port, clock=PRE_OPEN)
+
+    result = engine.emergency_liquidate_all(auction=True, reason="规则清仓")
+
+    assert result["deferred"] == 1
+    assert result["submitted"] == 0
+    assert result["auction_pending"] is True
+    assert disp.orders == []
+    staged = engine._signal_bar_deferred[0]
+    assert staged._auction_clear is True
+    assert staged._bypass_ledger_on_release is False
+
+
+def test_auction_flag_after_window_falls_back_to_immediate_submit():
+    """09:15 后调用 auction=True 退回常规即时提交，不再顺延。"""
+    factory = _db_factory()
+    _seed_counter_snapshot(factory, [(STOCK_A, 300, 300, 10.5)])
+    port, ctx = _portfolio()
+    ctx.positions[STOCK_A] = _position(STOCK_A, 1000)
+    engine, disp = _engine(factory, port, clock=AUCTION_WINDOW)
+    engine._t1_checker.set_available_map({STOCK_A: 0})
+
+    result = engine.emergency_liquidate_all(
+        clear_mode="counter_available", auction=True)
+
+    assert result["submitted"] == 1
+    assert result["deferred"] == 0
+    assert result["auction_pending"] is False
+    assert [o.quantity for o in disp.orders] == [300]
+    assert engine._signal_bar_deferred == []
+
+
+def test_auction_dry_run_zero_side_effects():
+    """盘前竞价清仓预演：三态照算但不发桥、不写单、不入队。"""
+    factory = _db_factory()
+    _seed_counter_snapshot(factory, [(STOCK_A, 300, 300, 10.5)])
+    port, ctx = _portfolio()
+    ctx.positions[STOCK_A] = _position(STOCK_A, 1000)
+    engine, disp = _engine(factory, port, clock=PRE_OPEN)
+    engine._t1_checker.set_available_map({STOCK_A: 0})
+
+    result = engine.emergency_liquidate_all(
+        clear_mode="counter_available", auction=True, dry_run=True,
+        operator="王五")
+
+    assert result["deferred"] == 1
+    assert result["submitted"] == 0
+    assert result["auction_pending"] is True
+    assert disp.orders == []
+    assert engine._signal_bar_deferred == []
+    assert _live_order_count(factory) == 0
+    evs = _events(factory, gate="global_emergency_clear_dry_run")
+    assert [e.result for e in evs] == ["deferred"]
+
+
+def test_counter_available_refreshes_platform_ledger_and_skips_counter_open_sell():
+    """一键清仓与批量报单同口径：推送前实时写回平台台账 + 柜台在途卖单排重。"""
+    factory = _db_factory()
+    _seed_counter_snapshot(factory, [(STOCK_A, 300, 300, 10.5)])
+    port, ctx = _portfolio()
+    ctx.positions[STOCK_A] = _position(STOCK_A, 1000)
+    engine, disp = _engine(factory, port)
+    # 柜台已有同向未终结卖单 → 不重复清仓
+    disp.open_orders = [{"symbol": STOCK_A, "direction": "sell",
+                         "status": "submitted"}]
+
+    result = engine.emergency_liquidate_all(clear_mode="counter_available")
+
+    assert result["submitted"] == 0 and result["skipped"] == 1
+    assert disp.orders == []
+    # 推送前已把平台台账数量/成本写回为柜台真实值
+    assert ctx.positions[STOCK_A].quantity == 300
+    assert ctx.positions[STOCK_A].avg_cost == Decimal("10")
+    assert engine._last_counter_position_sync["trigger"] == "pre_submit"
+
+
+def test_counter_available_fail_closed_when_counter_read_fails(monkeypatch):
+    """柜台读取失败不按空仓盲报；仅新鲜快照兜底，陈旧快照一律跳过。"""
+    factory = _db_factory()
+    _seed_counter_snapshot(factory, [(STOCK_A, 300, 300, 10.5)])
+    port, ctx = _portfolio()
+    ctx.positions[STOCK_A] = _position(STOCK_A, 300)
+    engine, disp = _engine(factory, port, clock=CLOCK_AFTER_CLOSE)
+    monkeypatch.setattr(
+        "core.engine.live_engine.counter_position_sync.fetch_counter_positions_raw",
+        lambda _d: None)
+    # CLOCK_AFTER_CLOSE 与快照 CLOCK 相差超过 180s → 陈旧快照不得使用
+    result = engine.emergency_liquidate_all(clear_mode="counter_available")
+    assert result["submitted"] == 0 and result["skipped"] == 1
+    assert disp.orders == []

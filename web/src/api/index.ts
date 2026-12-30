@@ -3063,17 +3063,29 @@ export async function resolveLiveReconciliationDiff(
 export interface EmergencyLiquidateResult {
   results: Array<Record<string, unknown> & { session_id: number }>
   reason?: string | null
+  dry_run?: boolean
+  clear_mode?: 'rules' | 'counter_available'
+  auction?: boolean
+  session_ids?: number[] | null
 }
 
-/** M2 一键全平 / 一键清仓（全部运行中会话；需 confirm=LIQUIDATE；operator 写审计）。 */
+/** M2 一键全平 / 一键清仓（需 confirm=LIQUIDATE；operator 写审计）。
+ *  auction=true：盘前（交易日 09:15 前）提交时把这批卖单挂为「上一交易日收盘后
+ *  顺延的日线卖单」，由 09:15 盘前集合竞价放行（保护价=跌停+2 跳）；09:15 后
+ *  调用退回常规即时提交。
+ *  sessionIds：定向推送到勾选的在线交易引擎；服务端复核运行态与在线心跳。 */
 export async function liquidateAllSessions(
   confirm: string, reason?: string, operator?: string,
   clearMode?: 'rules' | 'counter_available',
+  auction?: boolean,
+  sessionIds?: number[],
 ) {
   const res = await api.post<ApiResponse<EmergencyLiquidateResult>>(
     '/live/emergency/liquidate-all',
     { confirm, ...(reason ? { reason } : {}), ...(operator ? { operator } : {}),
-      ...(clearMode ? { clear_mode: clearMode } : {}) })
+      ...(clearMode ? { clear_mode: clearMode } : {}),
+      ...(auction ? { auction: true } : {}),
+      ...(sessionIds && sessionIds.length ? { session_ids: sessionIds } : {}) })
   return res.data.data
 }
 
@@ -3443,6 +3455,39 @@ export async function getLiveTrades(
 
 export async function getLivePositions(sessionId: number) {
   const res = await api.get<ApiResponse<LivePositionItem[]>>(`/live/sessions/${sessionId}/positions`)
+  return res.data.data
+}
+
+/** 投资平台 ↔ 交易引擎柜台持仓对照状态（3 分钟定时 + 委托前强制比对）。 */
+export interface CounterPositionSyncState {
+  status: 'ok' | 'unavailable' | 'offline' | 'pending'
+  at: string | null
+  engine: string | null
+  trigger?: 'periodic' | 'pre_submit' | 'close_forced' | 'manual' | string
+  reason?: string
+  interval_seconds?: number
+  pre_submit_precheck?: boolean
+  summary?: {
+    real_count?: number
+    real_quantity?: number
+    real_cost_known?: number
+    virtual_count?: number
+    virtual_quantity?: number
+    diff_count?: number
+    diffs?: Array<{ code: string; real: number; virtual: number }>
+  }
+  positions?: Array<{ code: string; volume: number; available: number; cost: number | null; market_value: number | null }>
+}
+
+export async function getCounterPositionSync(sessionId: number) {
+  const res = await api.get<ApiResponse<CounterPositionSyncState>>(
+    `/live/sessions/${sessionId}/counter-position-sync`)
+  return res.data.data
+}
+
+export async function forceCounterPositionSync(sessionId: number) {
+  const res = await api.post<ApiResponse<{ ok: boolean; reason?: string; state?: CounterPositionSyncState }>>(
+    `/live/sessions/${sessionId}/counter-position-sync`)
   return res.data.data
 }
 

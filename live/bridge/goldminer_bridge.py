@@ -531,6 +531,14 @@ def place_order(p):
     if volume <= 0:
         return _invalid_order("volume must be > 0: %r" % (p.get("volume"),),
                               oid, remark)
+    # 掘金桥只有 OrderType_Limit 一档：显式 price_type 非 limit 一律 fail-closed
+    # 拒单，绝不静默按限价承接「以为是对手价/市价」的请求（QMT 桥缺省 opponent
+    # 才支持自动对手价，两引擎语义不可混淆）。
+    req_pt = str(p.get("price_type") or "").strip().lower()
+    if req_pt and req_pt not in ("limit", "fix", "fixed"):
+        return _invalid_order(
+            "unsupported price_type: %r (goldminer bridge is limit-only)"
+            % (p.get("price_type"),), oid, remark)
     try:
         price = float(p.get("price"))
     except (TypeError, ValueError):
@@ -550,7 +558,7 @@ def place_order(p):
         _ledger_put(rec)
         data = _result_data(rec)
         data["dry_run"] = True
-        return {"ok": True, "dry_run": True, "data": data}
+        return {"ok": True, "dry_run": True, "price_type": "limit", "data": data}
 
     # 幂等：同一平台 order_id/remark 已下过单 → 回放台账，不重复提交
     prev = _ledger_by_platform(oid, remark)
@@ -605,7 +613,7 @@ def place_order(p):
                               % (cl, rec.get("status_text"))}
 
     rec = _ledger_get(cl) or rec
-    return {"ok": True, "data": _result_data(rec),
+    return {"ok": True, "price_type": "limit", "data": _result_data(rec),
             "result": "cl_ord_id=%s status=%s" % (cl, rec.get("status_text"))}
 
 
@@ -1298,6 +1306,7 @@ def ping_payload():
     """
     body = {"ok": True, "service": "goldminer-bridge", "port": PORT,
             "account": ACCOUNT, "dry_run": DRY_RUN,
+            "price_types": ["limit"],
             "endpoints": list(ENDPOINTS)}
     body.update(_gm_health())
     return body
