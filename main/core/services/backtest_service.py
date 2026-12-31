@@ -7926,16 +7926,23 @@ def build_amount_cap_warning(strategies, execution_stats, snapshots=None,
 #: 回测结束即不再可见，因此不落库（旧 progress 列已随迁移 f7a8b9c0d1e2 删除）。
 _RUN_PROGRESS: dict = {}
 _RUN_PROGRESS_LOCK = threading.Lock()
-#: 当前主链路正在运行的 record_id（供「基础回测进度条」独立轮询）。
+#: 当前主链路正在运行的 record_id 与起始单调时钟（供「基础回测进度条」独立轮询）。
 _ACTIVE_RUN_ID: Optional[int] = None
+_ACTIVE_STARTED: Optional[float] = None
 
 
 def _begin_run_progress(record_id, name: str = "") -> None:
-    """回测记录落库即登记进度，引擎启动前的取数/缓存阶段也有进度可看。"""
-    global _ACTIVE_RUN_ID
+    """回测记录落库即登记进度，引擎启动前的取数/缓存阶段也有进度可看。
+
+    首次登记即记下 ``_ACTIVE_STARTED``：数据准备阶段（K 线拉取 / 公式计算，
+    真机曾耗 788.5s）尚无引擎 on_progress 回调，读秒由 ``active_run_progress``
+    按该时钟实时计算，不再恒显 0.0s 造成「卡住」误判。
+    """
+    global _ACTIVE_RUN_ID, _ACTIVE_STARTED
     now = datetime.now()
     with _RUN_PROGRESS_LOCK:
         _ACTIVE_RUN_ID = int(record_id)
+        _ACTIVE_STARTED = time.monotonic()
         _RUN_PROGRESS[int(record_id)] = {
             "record_id": int(record_id),
             "name": str(name or ""),
@@ -7945,6 +7952,19 @@ def _begin_run_progress(record_id, name: str = "") -> None:
             "eta_seconds": 0.0,
             "updated_at": now.isoformat(timespec="seconds"),
         }
+
+
+def _set_run_stage(record_id, stage: str) -> None:
+    """仅更新准备阶段文案（不改 pct，避免进入引擎后百分比回跳）。"""
+    with _RUN_PROGRESS_LOCK:
+        payload = _RUN_PROGRESS.get(int(record_id))
+        if payload is None:
+            return
+        payload["stage"] = str(stage)
+        if _ACTIVE_STARTED is not None:
+            payload["elapsed_seconds"] = round(
+                time.monotonic() - _ACTIVE_STARTED, 1)
+        payload["updated_at"] = datetime.now().isoformat(timespec="seconds")
 
 
 def _set_run_progress(record_id, pct: int, started: float,
@@ -7972,12 +7992,13 @@ def _set_run_progress(record_id, pct: int, started: float,
 
 def _clear_run_progress(record_id) -> None:
     """回测结束清理进程内进度，避免下一次轮询读到过期状态。"""
-    global _ACTIVE_RUN_ID
+    global _ACTIVE_RUN_ID, _ACTIVE_STARTED
     rid = int(record_id)
     with _RUN_PROGRESS_LOCK:
         _RUN_PROGRESS.pop(rid, None)
         if _ACTIVE_RUN_ID == rid:
             _ACTIVE_RUN_ID = None
+            _ACTIVE_STARTED = None
 
 
 def active_run_progress() -> dict:
@@ -7985,13 +8006,19 @@ def active_run_progress() -> dict:
 
     与续跑进度 ``get_resume_progress`` 分离：基础回测 POST 保持同步返回契约，
     前端在等待 POST 期间轮询本接口即可获得阶段/百分比/已用/预计剩余。
+    读秒按 ``_ACTIVE_STARTED`` 实时计算，与是否有引擎回调解耦。
     """
     with _RUN_PROGRESS_LOCK:
         rid = _ACTIVE_RUN_ID
         payload = dict(_RUN_PROGRESS.get(int(rid))) if rid is not None else None
+        started = _ACTIVE_STARTED
     if not payload:
         return {"status": "idle", "record_id": None, "name": "", "pct": 0,
                 "stage": "", "elapsed_seconds": 0.0, "eta_seconds": 0.0}
+    if started is not None:
+        payload["elapsed_seconds"] = round(
+            max(float(payload.get("elapsed_seconds") or 0.0),
+                time.monotonic() - started), 1)
     return {"status": "running", **payload}
 
 
@@ -8474,8 +8501,25 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
     record_id = rec.id
     # 基础回测进度条：落库即登记 0%「数据准备与信号缓存」，POST 等待期可轮询
     _begin_run_progress(record_id, req.name)
-    # K1 协作式取消：登记取消令牌（API 取消接口按 record_id 置位，引擎逐 bar 检查）
+    # K1 协作式取消：登记取消令牌（API 取消接口按 record_id 置位，
+    # 数据准备各重阶段与引擎逐 bar 均检查）
     cancel_event = backtest_cancel.register([record_id])
+
+    def _check_prep_cancel(stage_name: str) -> bool:
+        """数据准备阶段协作式取消：避免取消请求一直等到 13 分钟取数/公式算完才生效。
+
+        与引擎内取消同口径：只标 canceled、不落部分成交/快照/评估；
+        finally 负责释放取消令牌与清理进度表。
+        """
+        if not cancel_event.is_set():
+            return False
+        rec.status = "canceled"
+        rec.error_message = "用户取消：%s（尚未进入逐bar撮合）" % stage_name
+        rec.completed_at = datetime.now(timezone.utc).replace(tzinfo=None)
+        db.commit()
+        _log_timing(f"[回测#{record_id}] 用户取消（{stage_name}），已中止")
+        return True
+
     # 单笔金额上限参数一致性校验（启动即告警；只写日志，不改参数与结果）。
     try:
         _cap_precheck = build_amount_cap_precheck(
@@ -8578,6 +8622,10 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         if _p_cfg["enabled"]:
             exec_flags["minute_root"] = _minute_root
         t1 = datetime.now()
+        _set_run_stage(record_id, "TQ K线拉取")
+        if _check_prep_cancel("组合装配后"):
+            return {"record_id": record_id, "trades_count": 0,
+                    "snapshots_count": 0, "evaluations": {}, "canceled": True}
         # 请求股票口径（完整性闸的分母）：时点池开则用历史全域，否则用池成分
         pool_codes = _pool_stocks(ps, db)
         _requested_stocks = sorted(_signal_universe) if pit_enabled else pool_codes
@@ -8614,6 +8662,10 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
             return {"record_id": record_id, "trades_count": 0,
                     "snapshots_count": 0, "evaluations": {}}
         t2 = datetime.now()
+        _set_run_stage(record_id, "TQ 公式计算与信号缓存")
+        if _check_prep_cancel("K线拉取后"):
+            return {"record_id": record_id, "trades_count": 0,
+                    "snapshots_count": 0, "evaluations": {}, "canceled": True}
         # P1-5：把数据指纹并入快照['data']（只写元数据，不参与计算）。
         try:
             attach_data_fingerprint(
@@ -8657,6 +8709,10 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
                 f"{shown_missing}{more_missing}。exact 档对这批票的除权日附近结果"
                 f"可能偏差，请补跑公司行为同步后重跑。")
         t3 = datetime.now()
+        _set_run_stage(record_id, "基准数据构建与数据校验")
+        if _check_prep_cancel("公式计算后"):
+            return {"record_id": record_id, "trades_count": 0,
+                    "snapshots_count": 0, "evaluations": {}, "canceled": True}
         # 引擎视野切回主区间：预热段不进时间轴/成交/快照/熔断
         klines = _slice_klines_from(klines_full, req.start_date)
         # W-B 基准取数去重：任一策略启用 regime_filter_enabled 时，本就会拉取
@@ -8691,6 +8747,10 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         _log_timing(f"[回测#{record_id}] TQ 公式计算: {(t3-t2).total_seconds():.1f}s")
         _log_timing(f"[回测#{record_id}] TQ 基准指数: {(t4-t3).total_seconds():.1f}s")
         _log_timing(f"[回测#{record_id}] 数据准备合计: {(t4-t0).total_seconds():.1f}s")
+        _set_run_stage(record_id, "逐日撮合（准备完成）")
+        if _check_prep_cancel("基准数据后"):
+            return {"record_id": record_id, "trades_count": 0,
+                    "snapshots_count": 0, "evaluations": {}, "canceled": True}
 
         # 空行情保护：TQ 在该区间/股票池拉不到任何 K 线 → 标 failed 而非静默 completed。
         # 这正是"启动了但没运行直接完成"的根因（日期填反/未来日/股票池空等）。
@@ -8725,7 +8785,9 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         # ① INFO 日志（每 ≥10% 一条，含已用/预计剩余，节流不刷屏）；
         # ② 进程内进度表 → GET /api/backtest/records[/{id}] 的 progress 字段，
         #    前端据此显示「运行中 42%」。两者都零 commit、零 DB 写。
-        _prog_started = time.monotonic()
+        # 与数据准备共享同一起点：进入逐日撮合后「已用」连续，不回跳到 0
+        with _RUN_PROGRESS_LOCK:
+            _prog_started = _ACTIVE_STARTED or time.monotonic()
         _prog_last = {"pct": -10}
 
         def _on_progress(pct):

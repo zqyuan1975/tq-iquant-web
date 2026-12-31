@@ -2251,6 +2251,7 @@ export interface BacktestRunResult {
   warnings: string[]
   gate: BacktestGateResult | null
   gate_release?: GateReleaseResult | null
+  canceled?: boolean
 }
 
 export async function runBacktest(req: BacktestRequest) {

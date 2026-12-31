@@ -508,8 +508,12 @@ describe('Backtest.vue — 发起回测', () => {
 
     expect(getBacktestRunProgress).toHaveBeenCalled()
     expect(w.find('[data-test="run-progress-modal"]').exists()).toBe(true)
+    // 非模态浮卡：不铺全屏遮罩，等待期仍可操作其它栏目；文案统一「取消回测」
+    expect(w.find('[data-test="run-progress-modal"].modal-overlay').exists()).toBe(false)
+    expect(w.find('[data-test="run-progress-modal"]').text()).toContain('取消回测')
     expect(w.find('[data-test="run-progress-modal"]').text()).toContain('42%')
     expect(w.find('[data-test="run-progress-modal"]').text()).toContain('逐日撮合')
+    expect(w.find('[data-test="run-progress-modal"]').text()).toContain('已用 30.0s')
     release({ record_id: 108 })
     await flushPromises()
     expect(w.find('[data-test="run-progress-modal"]').exists()).toBe(false)

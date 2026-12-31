@@ -921,9 +921,15 @@ function stopRunProgressPoll() {
 async function cancelRunningBacktest() {
   const rid = runProgress.value?.record_id
   if (!rid || runProgressCanceling.value) return
-  if (!window.confirm(`确认中止回测 #${rid}？引擎将在下一根 bar 前退出，记录标记为已取消。`)) return
+  if (!window.confirm(`确认取消回测 #${rid}？取消请求在数据准备各阶段立即检查，进入撮合后于下一根 bar 前退出；已跑部分不保留。`)) return
   runProgressCanceling.value = true
-  try { await cancelBacktestRecord(rid) } catch { /* POST 返回时会展示真实结果 */ }
+  try {
+    await cancelBacktestRecord(rid)
+  } catch (e) {
+    alert(`取消请求失败：${errMsg(e)}`)
+  } finally {
+    runProgressCanceling.value = false
+  }
 }
 
 // ---- K2 多记录横向对比 ----
@@ -2422,6 +2428,7 @@ async function submit() {
     showForm.value = false
     gateBanner.value = res?.gate ?? null
     await load()
+    if (res?.canceled) alert('回测已取消，未保留部分结果。')
     if (res?.record_id) await openDetail(res.record_id)
   } catch (e) {
     const paused = gatePauseText(e)
@@ -4582,6 +4589,7 @@ onUnmounted(() => {
   disposeNavReselect = null
   stopPRefresh()
   if (runPollTimer) { clearInterval(runPollTimer); runPollTimer = null }
+  stopRunProgressPoll()
   stopResumeProgressPoll()
   disposeAllCharts()
 })
@@ -5839,24 +5847,25 @@ watch(theme, () => {
       </div>
     </div>
 
-    <!-- 基础回测执行进度弹窗（与续跑进度体验一致；POST 同步等待期展示） -->
-    <div v-if="runProgress" class="modal-overlay run-progress-modal" data-test="run-progress-modal">
-      <div class="modal-content">
-        <h3 style="margin:0">回测执行进度</h3>
-        <div class="rp-head">
-          <span>{{ runProgress.name || `回测 #${runProgress.record_id ?? '—'}` }}</span>
-          <span>{{ runProgress.pct }}%</span>
-        </div>
-        <div class="rp-bar"><div class="rp-bar-fill" :style="{ width: Math.max(2, Math.min(100, runProgress.pct)) + '%' }"></div></div>
-        <div class="rp-meta">
-          <span>阶段：{{ runProgress.stage || '执行中' }}</span>
-          <span>已用 {{ resumeSecText(runProgress.elapsed_seconds) }}<template v-if="runProgress.eta_seconds"> · 预计剩余 {{ resumeSecText(runProgress.eta_seconds) }}</template></span>
-        </div>
-        <div class="modal-actions">
-          <button class="btn" :disabled="!runProgress.record_id || runProgressCanceling"
-                  @click="cancelRunningBacktest">{{ runProgressCanceling ? '中止请求已发…' : '中止回测' }}</button>
-          <span style="color:var(--ink-soft);font-size:12px">完成前请勿关闭页面；结果将在完成后自动展开。</span>
-        </div>
+    <!-- 基础回测执行进度浮卡：非模态、不遮挡其他栏目，等待期间可继续查看/操作 -->
+    <div v-if="runProgress" class="run-progress-dock" data-test="run-progress-modal">
+      <h3 style="margin:0">回测执行进度</h3>
+      <div class="rp-head">
+        <span>{{ runProgress.name || `回测 #${runProgress.record_id ?? '—'}` }}</span>
+        <span>{{ runProgress.pct > 0 ? `${runProgress.pct}%` : '准备中' }}</span>
+      </div>
+      <div class="rp-bar">
+        <div class="rp-bar-fill" :class="{ indeterminate: runProgress.pct <= 0 }"
+             :style="runProgress.pct > 0 ? { width: Math.min(100, runProgress.pct) + '%' } : undefined"></div>
+      </div>
+      <div class="rp-meta">
+        <span>阶段：{{ runProgress.stage || '执行中' }}</span>
+        <span>已用 {{ resumeSecText(runProgress.elapsed_seconds) }}<template v-if="runProgress.eta_seconds"> · 预计剩余 {{ resumeSecText(runProgress.eta_seconds) }}</template></span>
+      </div>
+      <div class="modal-actions">
+        <button class="btn" :disabled="!runProgress.record_id || runProgressCanceling"
+                @click="cancelRunningBacktest">{{ runProgressCanceling ? '取消请求已发…' : '取消回测' }}</button>
+        <span style="color:var(--ink-soft);font-size:12px">期间可继续操作其他功能；完成后自动展开结果。</span>
       </div>
     </div>
 
@@ -10127,23 +10136,43 @@ watch(theme, () => {
   font-variant-numeric: tabular-nums;
 }
 .resume-modal .rs-progress-sub { margin-top: 4px; font-size: 12px; color: var(--ink-soft); }
-.run-progress-modal .modal-content { max-width: 460px; }
-.run-progress-modal .rp-head {
+/* 回测执行进度浮卡：不铺全屏遮罩，等待期间其它栏目/按钮均可正常点击 */
+.run-progress-dock {
+  position: fixed; right: 20px; bottom: 20px; z-index: 1200;
+  width: 380px; max-width: calc(100vw - 32px);
+  background: var(--card-bg); border: 1px solid var(--border);
+  border-radius: var(--radius); padding: 16px 18px;
+  box-shadow: var(--shadow-pop);
+}
+.run-progress-dock .rp-head {
   display: flex; justify-content: space-between; align-items: baseline; gap: 12px;
-  margin: 16px 0 8px; font-size: 13px; font-weight: 600; color: var(--ink);
+  margin: 12px 0 8px; font-size: 13px; font-weight: 600; color: var(--ink);
   font-variant-numeric: tabular-nums;
 }
-.run-progress-modal .rp-bar {
+.run-progress-dock .rp-bar {
   height: 10px; border-radius: 6px; background: var(--hover-bg);
   border: 1px solid var(--line); overflow: hidden;
 }
-.run-progress-modal .rp-bar-fill {
+.run-progress-dock .rp-bar-fill {
   height: 100%; background: var(--primary, var(--blue)); transition: width .4s ease;
 }
-.run-progress-modal .rp-meta {
+.run-progress-dock .rp-bar-fill.indeterminate {
+  width: 100%; opacity: .55;
+  background: linear-gradient(90deg, transparent, var(--primary, var(--blue)), transparent);
+  animation: rp-sweep 1.6s linear infinite;
+}
+@keyframes rp-sweep {
+  0% { transform: translateX(-100%); }
+  100% { transform: translateX(100%); }
+}
+.run-progress-dock .rp-meta {
   display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap;
   margin-top: 8px; font-size: 12px; color: var(--ink-soft);
   font-variant-numeric: tabular-nums;
+}
+.run-progress-dock .modal-actions {
+  display: flex; flex-direction: column; align-items: flex-start; gap: 8px;
+  margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--border);
 }
 .resume-modal .rs-stages { list-style: none; margin: 8px 0 0; padding: 0; }
 .resume-modal .rs-stage { border-top: 1px solid var(--line); padding: 5px 0; }
