@@ -53,7 +53,7 @@ from gm.enum import (OrderSide_Buy, OrderSide_Sell, OrderType_Limit,
 # ====== 按你的掘金账户预填（长线法宝 · 仿真）======
 TOKEN = "ab689f1e127e2b5e684e30a6b07c9585f088d44a"
 ACCOUNT = "0e5343e4-765b-11ee-871e-00163e022aa6"
-STRATEGY_ID = "填入终端分配的策略ID"      # ← 掘金终端新建策略后替换
+STRATEGY_ID = "5d76af9c-d8eb-11f1-8c32-e073e7b517ad"      # ← 掘金终端新建策略后替换
 HOST = "127.0.0.1"
 PORT = 7801                              # 平台 goldminer.base_url 指向此端口
 DRY_RUN = False
