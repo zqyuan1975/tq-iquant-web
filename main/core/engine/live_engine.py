@@ -12991,6 +12991,11 @@ class LiveEngine:
                                              else "emergency_liquidate"),
                                 period="1d",
                             )
+                            # 一键清仓显式定价（柜台快照/成本价），与 submit_manual_batch
+                            # 显式价批量单同口径：最终涨跌停由柜台校验，跳过逐笔
+                            # /price_limit（掘金桥首字节 8–13s 且全局锁串行，84 笔
+                            # 叠加 /order 查询排队会把桥压到 SYN_SENT 假死）。
+                            order._skip_price_limit_check = True
                             if auction_pre_open:
                                 order._auction_clear = True
                                 # 放行时与本次提交同口径：柜台可卖量清仓才跳过

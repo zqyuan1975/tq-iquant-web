@@ -761,3 +761,29 @@ def test_multi_position_clear_uses_fast_batch_and_tail_reconcile():
 
     assert result["submitted"] == 2
     assert calls == {"enter": 1, "exit": 1, "claim": 1}
+
+
+def test_multi_position_clear_skips_per_order_price_limit_probe():
+    """一键清仓显式定价、柜台做最终涨跌停校验，不得逐笔调桥 /price_limit。
+
+    2026-12-31 掘金 84 笔真机实证：/price_limit 首字节 8–13s 且桥全局锁串行，
+    叠加 /order 排队把 ThreadingHTTPServer backlog 打满，桥 SYN_SENT 假死。
+    与 submit_manual_batch 显式价批量单同口径跳过该前置探测。
+    """
+    factory = _db_factory()
+    _seed_counter_snapshot(factory, [(STOCK_A, 300, 300, 10.5),
+                                     (STOCK_B, 200, 200, 12.0)])
+    port, ctx = _portfolio()
+    ctx.positions[STOCK_A] = _position(STOCK_A, 300)
+    ctx.positions[STOCK_B] = _position(STOCK_B, 200)
+    engine, disp = _engine(factory, port)
+    probes = []
+
+    def probe(stock_code, direction, price):
+        probes.append((stock_code, direction, price))
+        return None
+
+    disp.check_price_limit = probe
+    result = engine.emergency_liquidate_all(clear_mode="counter_available")
+    assert result["submitted"] == 2
+    assert probes == [], "清仓单不得逐笔探测桥 /price_limit"
