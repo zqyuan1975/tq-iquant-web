@@ -1141,14 +1141,40 @@ def _all_send_queue_precheck(rows: Sequence[Row],
     return True, note
 
 
+def _group_by_baseline(cells: Sequence[Cell], tol: float = 4.0) -> List[Cell]:
+    """把同一视觉行的 OCR 字框先按 cy 聚类、再按 x 升序返回。
+
+    2026-12-31 真机 50 笔批量实证：底栏『全部发送』四字的 OCR 框高差 0.1px，
+    直接按 ``(cy, x)`` 排序会把『部』排到『全』之前，导致按 x 累积拼不出
+    『全部发送』、整批 fail-closed 回 deferred。先做行带聚类再行内按 x 排序，
+    即可稳定还原同排按钮文字，仍保留「严格顺序 + 紧邻间隙」防误点边界。
+    """
+    ws = sorted((c for c in cells if c.text and c.text.strip()), key=lambda c: c.cy)
+    bands: List[List[Cell]] = []
+    for c in ws:
+        placed = False
+        for b in bands:
+            mean_cy = sum(x.cy for x in b) / len(b)
+            if abs(c.cy - mean_cy) <= max(tol, max(x.h for x in b) * 0.6):
+                b.append(c)
+                placed = True
+                break
+        if not placed:
+            bands.append([c])
+    out: List[Cell] = []
+    for b in bands:
+        b.sort(key=lambda c: c.x)
+        out.extend(b)
+    return out
+
+
 def _parse_bottom_label(cells: Sequence[Cell], label: str) -> Optional[Cell]:
     """从底栏 OCR 单元里解析指定按钮（字符常被拆字，如「全」「部」「发」「送」）。
 
     要求按 x 顺序紧邻（间隙 ≤ ~0.9 字高）累积出的文本**恰好**等于 ``label``；
     读到其它组合（如把「全部取消」当「全部发送」）一律返回 None，绝不盲点。
     """
-    ws = sorted((c for c in cells if c.text and c.text.strip()),
-                key=lambda c: (c.cy, c.x))
+    ws = _group_by_baseline(cells)
     for i, first in enumerate(ws):
         acc = first.text.replace(" ", "").strip()
         if not label.startswith(acc):

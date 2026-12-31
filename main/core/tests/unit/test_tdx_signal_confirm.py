@@ -1714,6 +1714,29 @@ def test_parse_bottom_label_distinguishes_send_and_cancel():
     assert _parse_bottom_label(cancel_cells, "全部发送") is None
 
 
+def test_parse_bottom_label_survives_subpixel_cy_jitter():
+    """2026-12-31 真机 50 笔实证：同排字框高差 0.1px 也不得打乱 x 顺序。
+
+    旧实现按 (cy, x) 精确排序会把『部』(cy=427.45) 排到『全』(cy=427.55)
+    之前，导致『全部发送』拼不出来、批量 fail-closed 全回 deferred。
+    """
+    bottom = [
+        Cell("全", 649.2, 422.2, 10.8, 10.8),
+        Cell("部", 660.0, 422.2, 12.8, 10.5),
+        Cell("发", 673.2, 422.2, 11.2, 10.8),
+        Cell("送", 685.2, 422.2, 11.2, 10.8),
+        Cell("全", 723.5, 422.2, 11.0, 10.8),
+        Cell("部", 734.0, 422.2, 12.8, 10.5),
+        Cell("取", 747.2, 422.2, 11.5, 10.5),
+        Cell("消", 759.5, 422.5, 10.8, 10.5),
+    ]
+    send = _parse_bottom_label(bottom, "全部发送")
+    cancel = _parse_bottom_label(bottom, "全部取消")
+    assert send is not None and abs(send.cx - 673.2) < 1.0
+    assert cancel is not None and abs(cancel.cx - 747.2) < 1.0
+    assert _parse_bottom_label(bottom[:4], "全部取消") is None
+
+
 def test_snapshot_queue_baseline_clears_before_push(monkeypatch):
     """推送前清窗：一次底栏『全部取消』清空历史行 → cleared；定位不到则 fail-closed。"""
     win = WindowRef(100, "交易信号", (0, 0, 800, 500), True, True)
