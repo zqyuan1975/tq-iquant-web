@@ -1394,6 +1394,12 @@ class LiveEngine:
                 _initial_scope = _s
                 break
         self._sell_scope = _initial_scope
+        # 会话级「计划使用资金」（独立批量报单，2026-12-31）：默认 None 不改行为；
+        # 设定后同时封顶真实下单量基准（Portfolio._strategy_fund）与预览算量。
+        from core.services.batch_order import get_planned_capital as _load_planned_capital
+        self._planned_capital = _load_planned_capital(session_id)
+        for _p in portfolios:
+            _p.planned_capital = self._planned_capital
         # B（2026-12-25，默认关）：T+1 待平仓状态机开关（config.tq_trade.
         # pending_risk_close_enabled）注入各组合。关闭时 Portfolio 全程不写不读
         # 待平仓状态 → 与改动前逐字段一致。
@@ -1764,6 +1770,11 @@ class LiveEngine:
         # 表/行缺失按关闭处理，关闭时订单列表零变化。
         self._global_halt = False
         self._global_switch_checked_at = 0.0
+        # G1 一键清仓联动停买（会话级运行态，2026-12-31）：清仓下发前即停
+        # 外部信号文件轮询与所有来源 BUY，SELL/风控/回填照常；由显式接口解除。
+        self._clear_buy_halt = False
+        self._clear_buy_halt_at: Optional[datetime] = None
+        self._clear_buy_halt_reason: Optional[str] = None
         # 日终/收盘时点编排协作者（0010 步骤 5）：14:30 日终估值（转 breaker）、
         # 15:05 日线级别轮次（1d/1w/1mon 完整 bar；转 market_data，经 on_bar 驱动）、
         # 15:05 收盘清扫（转 orders 回填/终态同步/兜底 cancel）。持有幂等日期标记。
@@ -1977,6 +1988,12 @@ class LiveEngine:
     @portfolios.setter
     def portfolios(self, value: List[Portfolio]) -> None:
         self.ctx.portfolios = value
+
+    def set_planned_capital(self, value: Optional[Decimal]) -> None:
+        """运行中热更新会话级计划使用资金（None=恢复按组合净值全额算量）。"""
+        self._planned_capital = value
+        for _p in self.portfolios:
+            _p.planned_capital = value
         # 构造后替换组合列表（测试直连 / recover 重建）也要注入决策采集器与账本锁
         rec = getattr(self, "_recorder", None)
         if rec is not None:
@@ -6122,6 +6139,25 @@ class LiveEngine:
                 (port, ctx, cfgs))
         results: list = []
         for (period, direction), items in groups.items():
+            # G1 清仓联动停买：买入方向信号在触碰信号槽之前直接拦截并留台账，
+            # 不占用 slot/injected 名额；解除停买后同分钟信号仍可正常触发。
+            if direction == "buy" and self._clear_buy_halt:
+                results.append(_row(
+                    STATUS_GATE_BLOCKED, direction, period,
+                    "一键清仓联动停买中：已停外部买入信号源，"
+                    "请在「批量报单」页解除停买后恢复",
+                    strategy_id=self._ext_common_strategy_id(
+                        ctx for _p, ctx, _c in items)))
+                self._emit("decision", {
+                    "session_id": self.session_id,
+                    "gate": "clear_linked_halt",
+                    "engine": self._engine_key,
+                    "action": "block_external_buy",
+                    "code": symbol,
+                    "message": "清仓联动停买中，拒绝外部买入信号 %s（%s）"
+                               % (symbol, formula_name),
+                })
+                continue
             # 台账归属策略（只写不读）：组内策略唯一 → 该 id，多策略共槽 → NULL。
             # 注意：它只作为新行的 strategy_id 落库；**判重/槽锁仍按旧键**。
             group_strategy_id = self._ext_common_strategy_id(
@@ -6592,11 +6628,15 @@ class LiveEngine:
                         bar_time=sig.get("time"), period=ctx.period,
                     ))
                     if port.position_sizing == "fixed":
-                        fund = ctx.capital_ratio * port.account.initial_capital
+                        base = port.account.initial_capital
                     else:
                         cap = getattr(port, "equity_cap", None)
-                        fund = ctx.capital_ratio * (
-                            min(equity, cap) if cap is not None else equity)
+                        base = min(equity, cap) if cap is not None else equity
+                    # 与 Portfolio._strategy_fund 同口径接入计划使用资金
+                    planned = getattr(self, "_planned_capital", None)
+                    if planned is not None:
+                        base = min(base, planned)
+                    fund = ctx.capital_ratio * base
                     buy_qty = int(
                         ctx.single_open_ratio * fund / price / lot) * lot
                     sell_qty = int(pos.quantity) if holding else 0
@@ -6609,6 +6649,8 @@ class LiveEngine:
                         "max_positions": limit,
                         "positions_used": held_count,
                         "strategy_fund": float(fund),
+                        "fund_base": float(base),
+                        "planned_capital": float(planned) if planned is not None else None,
                         "buy_quantity": buy_qty,
                         "buy_amount": float(price * buy_qty),
                         "sell_quantity": sell_qty,
@@ -7602,8 +7644,9 @@ class LiveEngine:
             await asyncio.sleep(delay if delay > 0 else 0.0)
 
     def _signal_tick_active(self, now: datetime) -> bool:
-        """本轮是否读取信号文件：stop 闸 / alert 模式 / 行情轮询窗口外 → 不读。"""
-        if self._stop_requested or self.execution_mode == "alert":
+        """本轮是否读取信号文件：stop 闸 / 清仓联动停买 / alert 模式 / 窗口外 → 不读。"""
+        if (self._stop_requested or self._clear_buy_halt
+                or self.execution_mode == "alert"):
             return False
         return self._quote_poll_active(now)
 
@@ -12255,6 +12298,8 @@ class LiveEngine:
         rules = []
         if self._global_halt:
             rules.append(("global_emergency", "全局应急开关"))
+        if self._clear_buy_halt:
+            rules.append(("clear_linked_halt", "一键清仓联动停买"))
         if self._account_risk.halted:
             rule = ("max_drawdown" if self._account_risk.breaker_active
                     else "daily_loss")
@@ -12301,6 +12346,43 @@ class LiveEngine:
         """M2：API 写入后即时同步内存态（无需等下一轮刷新）。"""
         self._global_halt = bool(halted)
         self._global_switch_checked_at = time.monotonic()
+
+    def set_clear_buy_halt(self, halted: bool,
+                           reason: Optional[str] = None) -> None:
+        """G1：一键清仓联动停买（停信号源 + 剥 BUY），显式解除才恢复。
+
+        与全局应急开关 ``_global_halt`` 独立：只作用于本会话，不写
+        ``live_global_switches``，也不影响其它会话；运行态内存，会话重启即清零。
+        """
+        halted = bool(halted)
+        prev = self._clear_buy_halt
+        self._clear_buy_halt = halted
+        if halted:
+            self._clear_buy_halt_at = now_shanghai()
+            self._clear_buy_halt_reason = (reason or "").strip() or "一键清仓联动停买"
+        else:
+            self._clear_buy_halt_at = None
+            self._clear_buy_halt_reason = None
+        if halted != prev:
+            self._emit("decision", {
+                "session_id": self.session_id,
+                "gate": "clear_linked_halt",
+                "engine": self._engine_key,
+                "action": "halt_buy" if halted else "resume_buy",
+                "message": ("一键清仓联动停买：已停止外部信号源与全部 BUY（%s），"
+                            "SELL/风控照常；需手动解除停买后恢复"
+                            % self._clear_buy_halt_reason) if halted else
+                           "已解除一键清仓联动停买：恢复外部信号源与买入",
+            })
+
+    def clear_halt_status(self) -> dict:
+        """G1：供前端展示的联动停买状态。"""
+        at = self._clear_buy_halt_at
+        return {
+            "halted": bool(self._clear_buy_halt),
+            "reason": self._clear_buy_halt_reason,
+            "halted_at": at.isoformat(timespec="seconds") if at is not None else None,
+        }
 
     def _refresh_capital_enforce_switch(self, force: bool = False) -> None:
         """G1：会话级资金强制开关（30s 节流；读取失败保持旧值，不阻断交易）。"""

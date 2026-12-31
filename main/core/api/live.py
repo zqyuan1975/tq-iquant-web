@@ -1026,6 +1026,22 @@ def liquidate_all(data: Optional[dict] = None, db: Session = Depends(get_db)):
     return ok(result)
 
 
+@router.get("/sessions/{session_id}/clear-halt")
+def session_clear_halt(session_id: int):
+    """G1：查询一键清仓联动停买状态（停信号源 + 停 BUY，需手动解除）。"""
+    return ok(svc.get_clear_halt(session_id, _ENGINES))
+
+
+@router.post("/sessions/{session_id}/clear-halt/resume")
+def resume_session_clear_halt(session_id: int, data: Optional[dict] = None):
+    """G1：解除一键清仓联动停买，恢复外部信号源与买入。"""
+    ok_flag, result = svc.resume_clear_halt(
+        session_id, _ENGINES, (data or {}).get("reason"))
+    if not ok_flag:
+        return err(result[0], result[1])
+    return ok(result)
+
+
 @router.get("/sessions/{session_id}/params-drift")
 def session_params_drift(session_id: int, db: Session = Depends(get_db)):
     """H2 参数漂移（A7）：返回当前参数与回测快照的差异。
@@ -2108,3 +2124,83 @@ def import_session_external_signals(session_id: int, data: dict,
     if not ok_flag:
         return err(result[0], result[1])
     return ok(result)
+
+
+# ---- 独立批量报单（平台自动取价 + 按计划使用资金算量 + 同格式样本导出） ----
+
+@router.get("/sessions/{session_id}/batch-order/budget")
+def get_batch_order_budget(session_id: int):
+    """读取会话级「计划使用资金」（None=按组合净值全额自动算量）。"""
+    from core.services import batch_order
+    v = batch_order.get_planned_capital(session_id)
+    return ok({"session_id": session_id,
+               "planned_capital": float(v) if v is not None else None})
+
+
+@router.put("/sessions/{session_id}/batch-order/budget")
+def put_batch_order_budget(session_id: int, data: dict):
+    """设置/清除计划使用资金；运行中引擎即时生效，不改任何策略参数。"""
+    from core.services import batch_order
+    try:
+        v = batch_order.set_planned_capital(
+            session_id, (data or {}).get("planned_capital"), _ENGINES)
+    except ValueError as exc:
+        return err(400, str(exc))
+    return ok({"session_id": session_id,
+               "planned_capital": float(v) if v is not None else None})
+
+
+@router.post("/sessions/{session_id}/batch-order/preview")
+def preview_batch_order(session_id: int, data: dict,
+                        db: Session = Depends(get_db)):
+    """代码清单 → 自动取现价 → 按计划使用资金自动算股数 → 复用外部信号预览。
+
+    不写任何文件/数据库，不覆盖 ``batch_signal.txt`` 源本；返回值含 ``content``
+    可直接用于 ``POST /external-signals/import`` 或样本导出。
+    """
+    from core.services import batch_order
+    try:
+        result = batch_order.generate_batch_preview(
+            db, session_id, _ENGINES, data or {})
+    except ValueError as exc:
+        return err(400, str(exc))
+    if result is None:
+        return err(404, "资源不存在")
+    return ok(result)
+
+
+@router.post("/sessions/{session_id}/batch-order/submit")
+def submit_batch_order(session_id: int, data: dict,
+                       db: Session = Depends(get_db)):
+    """G2 提交前重算：按提交瞬间现价/预算重新算量后导入，保证预览股数 == 实报股数。"""
+    from core.services import batch_order
+    ok_flag, result = batch_order.submit_batch_order(
+        db, session_id, _ENGINES, data or {})
+    if not ok_flag:
+        return err(result[0], result[1])
+    return ok(result)
+
+
+@router.post("/sessions/{session_id}/batch-order/export")
+def export_batch_order_sample(session_id: int, data: dict):
+    """导出与 ``batch_signal.txt`` 完全同格式的样本（GBK / CRLF / 7 列 + 行尾 TAB）。"""
+    from fastapi.responses import Response
+    from core.engine.live.timing import now_shanghai
+
+    content = str((data or {}).get("content") or "")
+    if not content.strip():
+        return err(400, "没有可导出的信号内容")
+    lines = content.replace("\r\n", "\n").split("\n")
+    lines = [x for x in lines if x.strip()]
+    if len(lines) > 200 or len(content) > 5 * 1024 * 1024:
+        return err(400, "样本内容过大（上限 200 行 / 5MB）")
+    normalized = "\r\n".join(
+        (x if x.endswith("\t") else x + "\t") for x in lines) + "\r\n"
+    try:
+        raw = normalized.encode("gbk")
+    except UnicodeEncodeError:
+        return err(400, "样本含 GBK 无法编码的字符，请使用平台生成的信号文本")
+    fname = "batch_signal_%s.txt" % now_shanghai().strftime("%Y%m%d_%H%M")
+    return Response(
+        content=raw, media_type="text/plain; charset=gbk",
+        headers={"Content-Disposition": 'attachment; filename="%s"' % fname})

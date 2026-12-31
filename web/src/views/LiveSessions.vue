@@ -59,6 +59,7 @@ import ListFoldBar from '../components/ListFoldBar.vue'
 import MinuteObservability from '../components/MinuteObservability.vue'
 import { deriveBlockCode } from '../utils/blockCode'
 import ExternalSignalPanel from '../components/ExternalSignalPanel.vue'
+import BatchOrderPanel from '../components/BatchOrderPanel.vue'
 import { useLiveCashFlowActions } from '../composables/live/useLiveCashFlowActions'
 import { useLiveAuditReports } from '../composables/live/useLiveAuditReports'
 import { useLiveScopeAndOps } from '../composables/live/useLiveScopeAndOps'
@@ -1020,7 +1021,7 @@ function snapshotHint(engine: string | null | undefined): string {
   }
   return '后台每 60s 采集一次，无需打开下单窗口'
 }
-type WbTab = 'positions' | 'orders' | 'approvals' | 'trades' | 'decisions' | 'signals' | 'gate' | 'diffs' | 'pending' | 'manual' | 'risk' | 'reports' | 'netvalue' | 'extsignal'
+type WbTab = 'positions' | 'orders' | 'approvals' | 'trades' | 'decisions' | 'signals' | 'gate' | 'diffs' | 'pending' | 'manual' | 'risk' | 'reports' | 'netvalue' | 'extsignal' | 'batchorder'
 const wbTab = ref<WbTab>('positions')
 let initialTabFromQuery = false
 
@@ -1037,6 +1038,7 @@ const TAB_LABEL: Record<WbTab, string> = {
   positions: '持仓', orders: '委托', approvals: '待审批', trades: '成交', decisions: '决策/拦截',
   signals: '预警信号', gate: '门控快照', diffs: '差异核销', pending: '待生效', manual: '人工操作',
   risk: '桥/风控', reports: '对账日报', netvalue: '净值曲线', extsignal: '外部信号单',
+  batchorder: '批量报单',
 }
 
 import { listPendingChanges, discardPendingChange,
@@ -2129,7 +2131,7 @@ async function load() {
     const validTabs: WbTab[] = ['positions', 'decisions', 'orders',
                                'approvals', 'trades', 'gate', 'signals', 'diffs',
                                'pending', 'manual', 'risk', 'reports', 'netvalue',
-                               'extsignal']
+                               'extsignal', 'batchorder']
     if (q && (validTabs as string[]).includes(q)) {
       wbTab.value = q as WbTab
       if (q === 'pending') void loadPendingChanges()
@@ -5153,6 +5155,14 @@ onUnmounted(() => {
     <!-- 外部信号单：通达信条件预警文件 / 手动粘贴导入（解析预览 + 闸门原因 + 动态 K 线风险） -->
     <div v-if="wbTab === 'extsignal'">
       <ExternalSignalPanel
+        :session-id="watchedSessionId != null ? Number(watchedSessionId) : null"
+        :sessions="sessions"
+      />
+    </div>
+
+    <!-- 独立批量报单：只给代码清单+计划使用资金，平台自动取价/算股数/生成同格式样本 -->
+    <div v-if="wbTab === 'batchorder'">
+      <BatchOrderPanel
         :session-id="watchedSessionId != null ? Number(watchedSessionId) : null"
         :sessions="sessions"
       />

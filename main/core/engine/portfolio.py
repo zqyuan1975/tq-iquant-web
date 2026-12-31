@@ -139,6 +139,10 @@ class Portfolio:
         # 净值超上限后仓位封顶、超额现金闲置（等价"超容量撤回/封盘"），
         # 封堵 20%×增长净值 在长周期复利下开出不可实现的天文仓位。fixed 不受影响。
         self.equity_cap: Optional[Decimal] = None
+        # 会话级「计划使用资金」（可选，默认 None）：实盘批量报单等场景下用户先设定
+        # 计划动用的资金（如账户 97 万、计划用 50 万），与 equity_cap 一起封顶
+        # 下单量基准；None 时本属性不参与任何计算，行为与改动前逐字一致。
+        self.planned_capital: Optional[Decimal] = None
         # 资金池（0021 B3）：组合级目标利用率（None=按 0.95 缺省），仅被额度推导
         # 读取，不参与任何现有交易/风控计算；未注入时行为与改动前逐位一致。
         self.target_utilization: Optional[Decimal] = None
@@ -1948,12 +1952,17 @@ class Portfolio:
         _bar_equity 为 None（未处理 bar，如直接调 _signal_to_order 的单测）→ 回落初始资金。
         """
         if self.position_sizing == "fixed":
-            return ctx.capital_ratio * self.account.initial_capital
-        equity = self._bar_equity
-        if equity is None:
             equity = self.account.initial_capital
-        if self.equity_cap is not None:
-            equity = min(equity, self.equity_cap)
+        else:
+            equity = self._bar_equity
+            if equity is None:
+                equity = self.account.initial_capital
+            if self.equity_cap is not None:
+                equity = min(equity, self.equity_cap)
+        # 计划使用资金（实盘会话级）：与容量上限共同封顶算量基数，
+        # 保证批量报单预览股数与真实下单股数完全一致。
+        if self.planned_capital is not None:
+            equity = min(equity, self.planned_capital)
         return ctx.capital_ratio * equity
 
     def _note_eqw_limits_skipped(self, ctx: StrategyContext,

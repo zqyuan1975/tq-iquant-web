@@ -3153,7 +3153,15 @@ export interface EmergencyLiquidateResult {
   dry_run?: boolean
   clear_mode?: 'rules' | 'counter_available'
   auction?: boolean
+  clear_halt_linked?: boolean
   session_ids?: number[] | null
+}
+
+export interface ClearHaltState {
+  halted: boolean
+  reason?: string | null
+  halted_at?: string | null
+  running: boolean
 }
 
 /** M2 一键全平 / 一键清仓（需 confirm=LIQUIDATE；operator 写审计）。
@@ -4284,6 +4292,127 @@ export async function importExternalSignals(
     content != null ? { content } : {},
   )
   return res.data.data
+}
+
+// ---- 独立批量报单：自动取价 + 按计划使用资金自动算股数 ----
+export interface BatchOrderPreview {
+  content: string
+  formula_name: string
+  planned_capital: number | null
+  price_source: string
+  price_failed: string[]
+  budget_skipped: string[]
+  generated_at: string
+  generated_epoch: number
+  expires_at: string
+  freshness_seconds: number
+  signature: string
+  bindings: Array<Record<string, any>>
+  status: 'running' | 'stopped'
+  risk_notice: string
+  rows: ExternalSignalPreviewRow[]
+  summary: {
+    total: number
+    ok: number
+    rejected: number
+    code_count: number
+    priced: number
+    estimated_amount: number
+    max_single_amount: number
+  }
+}
+
+export async function getBatchOrderBudget(sessionId: number) {
+  const res = await api.get<ApiResponse<{
+    session_id: number
+    planned_capital: number | null
+  }>>(`/live/sessions/${sessionId}/batch-order/budget`)
+  return res.data.data
+}
+
+export async function setBatchOrderBudget(
+  sessionId: number, plannedCapital: number | null,
+) {
+  const res = await api.put<ApiResponse<{
+    session_id: number
+    planned_capital: number | null
+  }>>(`/live/sessions/${sessionId}/batch-order/budget`,
+    { planned_capital: plannedCapital })
+  return res.data.data
+}
+
+/** 代码清单 → 自动生成当日 7 列信号并复用策略自动算量预览（不落盘、不覆盖源本）。 */
+export async function previewBatchOrder(
+  sessionId: number, codes: string, formulaName?: string,
+) {
+  const res = await api.post<ApiResponse<BatchOrderPreview>>(
+    `/live/sessions/${sessionId}/batch-order/preview`,
+    { codes, ...(formulaName ? { formula_name: formulaName } : {}) },
+  )
+  return res.data.data
+}
+
+/** G2 提交前重算：按提交瞬间现价/预算重新算量后导入，避免过期预览直报。 */
+export async function submitBatchOrder(
+  sessionId: number, body: {
+    codes: string
+    formula_name?: string
+    previous_prices?: Record<string, number>
+  },
+) {
+  const res = await api.post<ApiResponse<{
+    preview: BatchOrderPreview
+    import: Record<string, any>
+    recalculated: boolean
+    price_changes: Array<{ code: string; old_price: number; new_price: number; change_pct: number }>
+  }>>(`/live/sessions/${sessionId}/batch-order/submit`, body)
+  return res.data.data
+}
+
+/** G1 一键清仓联动停买状态查询 / 解除。 */
+export async function getClearHalt(sessionId: number) {
+  const res = await api.get<ApiResponse<ClearHaltState>>(
+    `/live/sessions/${sessionId}/clear-halt`)
+  return res.data.data
+}
+
+export async function resumeClearHalt(sessionId: number, reason?: string) {
+  const res = await api.post<ApiResponse<ClearHaltState>>(
+    `/live/sessions/${sessionId}/clear-halt/resume`, { reason })
+  return res.data.data
+}
+
+/** 下载与 batch_signal.txt 完全同格式的 GBK / CRLF / 7 列 + 行尾 TAB 样本。 */
+export async function downloadBatchOrderSample(
+  sessionId: number, content: string,
+): Promise<string> {
+  const res = await fetch(`/api/live/sessions/${sessionId}/batch-order/export`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ content }),
+  })
+  const ct = res.headers.get('content-type') || ''
+  if (!res.ok || !ct.includes('text/plain')) {
+    let msg = `导出失败（HTTP ${res.status}）`
+    try {
+      const j = await res.json()
+      msg = j?.message || msg
+    } catch { /* 保留默认文案 */ }
+    throw new Error(msg)
+  }
+  const blob = await res.blob()
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  const cd = res.headers.get('content-disposition') || ''
+  const fname = /filename="?([^"]+)"?/i.exec(cd)?.[1]
+    || `batch_signal_${new Date().toISOString().slice(0, 10).replace(/-/g, '')}.txt`
+  a.href = url
+  a.download = fname
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  URL.revokeObjectURL(url)
+  return a.download
 }
 
 export async function getLiveSessions() {

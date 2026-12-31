@@ -9606,6 +9606,18 @@ def liquidate_all(db: Session, confirm: Optional[str], reason: Optional[str],
         fn = getattr(engine, "emergency_liquidate_all", None)
         if fn is None:
             continue
+        # G1 清仓联动停买：先停信号源与所有来源 BUY，再下发清仓卖单，
+        # 防止清仓过程中/清完后外部信号文件继续买入形成「清完又买」；
+        # SELL/风控/成交回填照常。dry_run 零副作用，不触发联动。
+        if not dry_run:
+            halt_fn = getattr(engine, "set_clear_buy_halt", None)
+            if halt_fn is not None:
+                try:
+                    halt_fn(True, reason=reason or "一键清仓联动停买")
+                except Exception:  # noqa: BLE001 — 联动失败不阻断清仓卖单
+                    logger.warning(
+                        "clear-linked halt failed (session %s)", session_id,
+                        exc_info=True)
         try:
             kwargs = dict(reason=reason, operator=operator, dry_run=dry_run)
             if mode == "counter_available":
@@ -9621,7 +9633,31 @@ def liquidate_all(db: Session, confirm: Optional[str], reason: Optional[str],
     return True, {"results": results, "reason": reason,
                   "dry_run": dry_run, "clear_mode": mode,
                   "auction": bool(auction),
+                  "clear_halt_linked": bool(not dry_run and results),
                   "session_ids": sorted(selected) if selected is not None else None}
+
+
+def get_clear_halt(session_id: int, engines: Dict[int, LiveEngine]) -> dict:
+    """G1：查询会话的清仓联动停买状态（未运行 = 未停）。"""
+    eng = (engines or {}).get(int(session_id))
+    status_fn = getattr(eng, "clear_halt_status", None)
+    if eng is None or status_fn is None:
+        return {"halted": False, "reason": None, "halted_at": None,
+                "running": False}
+    return dict(status_fn(), running=True)
+
+
+def resume_clear_halt(session_id: int, engines: Dict[int, LiveEngine],
+                      reason: Optional[str] = None) -> tuple:
+    """G1：解除一键清仓联动停买，恢复外部信号源与买入。"""
+    eng = (engines or {}).get(int(session_id))
+    if eng is None:
+        return False, (409, "会话未运行：无需解除停买")
+    setter = getattr(eng, "set_clear_buy_halt", None)
+    if setter is None:
+        return False, (409, "当前引擎不支持清仓联动停买")
+    setter(False, reason=reason)
+    return True, get_clear_halt(session_id, engines)
 
 
 def bridge_status(session_id: int, status: str, engine: Optional[LiveEngine]) -> dict:
@@ -12369,6 +12405,9 @@ def import_external_signals(
     if getattr(engine, "_signal_source", None) is None:
         return False, (400, "会话未启用外部信号文件模式（signal_file_path 为空）；"
                             "手动导入会与 TQ 公式信号双触发，已拒绝")
+    if getattr(engine, "_clear_buy_halt", False):
+        return False, (409, "一键清仓联动停买中：外部信号源与批量报单已停止，"
+                            "请先在「批量报单」页解除停买后再导入")
     now = now_shanghai()
     try:
         if not engine._quote_poll_active(now):
