@@ -8159,7 +8159,7 @@ def test_handle_bar_bridge_dropped_order_marks_rejected_immediately():
 
 
 # ---------------- 超时检查移主循环（修复3）----------------
-def test_tick_main_expires_stale_order_without_order_ref():
+def test_tick_main_expires_stale_order_without_order_ref(monkeypatch):
     """修复3：order_ref 始终匹配不到且超过 180s 的陈旧 submitted 单 → _tick_main 保持 pending。
 
     根因：超时检查原在 _poll_deals（deals 循环 5s 节拍），但 deals 循环被 60s 主循环饿死
@@ -8173,14 +8173,13 @@ def test_tick_main_expires_stale_order_without_order_ref():
     _mock_orders_deals(rec, orders=[], deals=[])  # 桥侧无任何匹配委托
     disp, _ = _make_dispatcher(rec)
     engine = _make_engine(disp, factory, port)
-    # 注入"今日非交易日"日历：隔离 expire 路径——_maybe_daily_close/bars 与
-    # _maybe_close_sweep 都因非交易日提前返回，避免收盘后（墙钟≥15:05）清扫把
-    # fresh 单标 canceled 污染本测试（时间敏感，收盘后跑会误失败）。
-    # 覆盖范围含今日但不含今日（日历对"覆盖外日期"退回内置表/放行，故须显式覆盖）。
-    from core.engine.trading_calendar import TradingCalendar
-    _today = now_shanghai().date()
-    engine._calendar = TradingCalendar(
-        lambda: [_today - timedelta(days=1), _today + timedelta(days=1)])
+    # 隔离 expire 路径：_maybe_daily_close/bars 与 _maybe_close_sweep 都因
+    # 非交易日提前返回，避免收盘后（墙钟≥15:05）清扫把未完结单标 canceled
+    # 污染本测试（时间敏感，收盘后跑会误失败）。直接覆盖日历判定而非换源：
+    # TradingCalendar 对「覆盖上界之外」的日期会退化为内置休市表/放行，
+    # 12/31 当年已无更晚日期可把今日纳入覆盖范围，换源无法隔离。
+    # DailyCloser 的 _calendar property 经 provider 读同一实例，同步生效。
+    monkeypatch.setattr(engine._calendar, "is_trading_day", lambda d: False)
     db = factory()
     stale = _submitted_order(db, quantity=600)
     # 5 分钟：超 180s 但未到 600s 兜底窗 → pending

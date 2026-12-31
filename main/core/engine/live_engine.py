@@ -5718,12 +5718,22 @@ class LiveEngine:
         self._flush_unmatched_external_signals()
 
     def _process_external_signal_batch(self, signals) -> None:
-        """逐条注入外部信号；单条失败不阻断其余信号。"""
+        """逐条注入外部信号；单条失败不阻断其余信号。
+
+        掘金实盘固化规则同样适用：按真实产出的委托笔数累计，每 15 笔停顿
+        30s 让桥/柜台排空，避免一次导入 40+ 条信号把单通道打假死。
+        """
+        attempted = 0
         for sig in signals:
             try:
-                self._process_external_signal(sig)
+                res = self._process_external_signal(sig)
                 self._ext_consumed_count += 1
                 self._ext_last_consumed_at = now_shanghai()
+                n_orders = len((res or {}).get("order_ids") or []) \
+                    if isinstance(res, dict) else 0
+                for k in range(attempted + 1, attempted + n_orders + 1):
+                    self._goldminer_batch_throttle(k)
+                attempted += n_orders
             except Exception:  # noqa: BLE001 — 单条信号失败不阻断其余信号
                 logger.exception(
                     "external signal process error (session %s)", self.session_id)
@@ -12723,6 +12733,43 @@ class LiveEngine:
         order.quantity = capped
         return _SUBMIT_SUBMITTED, ""
 
+    def _goldminer_batch_throttle(self, attempted: int,
+                                  sleep_fn=None) -> float:
+        """掘金单通道批量下单固化规则：每 15 笔停顿 30s 让桥/柜台排空。
+
+        2026-12-31 真机实证：掘金桥 `7801` 的 gm SDK 无原生批量下单 API、
+        桥内 `_GM_LOCK` 全局串行、柜台单笔吞吐约 14s（慢时 30–45s）。
+        40+ 笔连续压上会把桥内 RPC 队列与 ThreadingHTTPServer backlog 打满，
+        即使 backlog 扩到 64、平台侧 `/order` 完全串行，仍会在十余笔后触发
+        `ReadTimeout` 与桥假死；而每批 ≤15 笔、批间停顿的 15 笔实测
+        15/15 受理、0 被拦、零 SYN_SENT、心跳稳定。
+
+        该规则对**所有走掘金通道的批量入口**（一键清仓、批量报单、外部信号
+        批量注入）统一生效，且只按真实发桥成功的笔数计数（dry-run、集合竞价
+        顺延、被拦/跳过均不计数、不睡眠）。可通过
+        `live.goldminer_batch_chunk_size` / `goldminer_batch_pause_seconds`
+        调整；非掘金通道（TDX/QMT）返回 0，不改变既有行为。
+        """
+        if str(getattr(self, "_engine_key", "") or "") != "goldminer":
+            return 0.0
+        live_cfg = (load_config() or {}).get("live") or {}
+        try:
+            chunk = max(1, int(live_cfg.get("goldminer_batch_chunk_size", 15)))
+        except (TypeError, ValueError):
+            chunk = 15
+        try:
+            pause = max(0.0, float(
+                live_cfg.get("goldminer_batch_pause_seconds", 30.0)))
+        except (TypeError, ValueError):
+            pause = 30.0
+        if attempted <= 0 or attempted % chunk != 0 or pause <= 0:
+            return 0.0
+        logger.info(
+            "掘金实盘批量规则：已连续提交 %d 笔，停顿 %.0fs 让桥/柜台排空"
+            "（session %s，chunk=%d）", attempted, pause, self.session_id, chunk)
+        (sleep_fn or time.sleep)(pause)
+        return pause
+
     def emergency_liquidate_all(
         self, reason: Optional[str] = None,
         operator: Optional[str] = None, dry_run: bool = False,
@@ -12770,6 +12817,7 @@ class LiveEngine:
         deferred = 0
         errors = 0
         skipped = 0
+        attempted = 0
         details: List[dict] = []
         dispatcher = getattr(self, "_dispatcher", None)
         batch_window_ctx = None
@@ -13047,6 +13095,12 @@ class LiveEngine:
                             "code": code, "quantity": qty,
                             "status": outcome, "reason": reason_txt or "",
                         })
+                        # 掘金实盘固化规则：仅按真实发桥成功笔数计数，
+                        # 每 15 笔停顿 30s，避免连续压垮桥；dry-run/顺延不睡眠
+                        if (not dry_run and not auction_pre_open
+                                and outcome == _SUBMIT_SUBMITTED):
+                            attempted += 1
+                            self._goldminer_batch_throttle(attempted)
                         # 审计：成功/被拦/顺延/异常都落行，含操作者与结构化数量。
                         # dry-run 行用独立 gate 且 archived_at 已置（不进待处理告警）。
                         try:
@@ -16633,7 +16687,9 @@ class LiveEngine:
            （原 20–30s/笔 的主因）；尾段一次 `claim_fast_batch()` 全表回查 +
            `_try_match_order_ref(orders=rows)` 认领，最后做一次账户采样；
         3. 整批期间暂停内置 minute_download 轮次错开资源争抢，且显式价批量单
-           豁免 `market_data_stalled` 停买假警（真实桥/客户端离线仍停买）。
+           豁免 `market_data_stalled` 停买假警（真实桥/客户端离线仍停买）；
+        4. 掘金通道每真实提交 15 笔停顿 30s 让桥/柜台排空（见
+           `_goldminer_batch_throttle`），TDX/QMT 不受影响。
 
         `items`: [{portfolio_strategy_id, stock_code, trade_type, quantity,
                    price, strategy_id?, note?}, ...]；单批上限 500 笔。
@@ -16661,6 +16717,7 @@ class LiveEngine:
             if callable(getattr(dispatcher, "batch_window", None))
             else nullcontext())
         results: List[dict] = []
+        attempted = 0
         try:
             with fast_ctx, window_ctx:
                 for idx, raw in enumerate(items):
@@ -16685,6 +16742,10 @@ class LiveEngine:
                             note=(row.get("note") or note), batch=True)
                         results.append(dict(r, ok=r.get("status") == "accepted",
                                             index=idx))
+                        # 掘金实盘固化规则：按真实发桥成功笔数每 15 笔停顿 30s
+                        if r.get("status") == "accepted":
+                            attempted += 1
+                            self._goldminer_batch_throttle(attempted)
                     except ManualActionError as exc:
                         results.append({"ok": False, "index": idx,
                                         "error": str(exc), "status": "blocked"})

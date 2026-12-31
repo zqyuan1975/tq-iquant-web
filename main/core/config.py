@@ -451,6 +451,14 @@ def _defaults() -> dict:
             # market_data_stalled 不应把 external_file 买单全灭；客户端掉线 /
             # 桥不可达 / 执行停滞等真实离线仍照常停买。显式 false = 旧行为。
             "channel_offline": {"block_buys": True, "exempt_external_signals": True},
+            # 掘金实盘单通道批量下单固化规则（2026-12-31 真机实证）：
+            # gm SDK 无原生批量下单 API、桥内 _GM_LOCK 全局串行、柜台单笔吞吐
+            # 约 14s（慢时 30–45s）；40+ 笔连续压上会把桥 RPC 队列打满并触发
+            # ReadTimeout/桥假死。所有走掘金通道的批量入口（一键清仓、批量报单、
+            # 外部信号批量注入）每提交 chunk 笔停顿 pause_seconds 让桥/柜台排空。
+            # 非掘金通道（TDX/QMT）不受影响。
+            "goldminer_batch_chunk_size": 15,
+            "goldminer_batch_pause_seconds": 30.0,
             # 2026-11-26（方案 B）：盘后对账重锚。交易日收盘后把基准/昨收/末值对齐到
             # 当日真实总资产，峰值取 max(旧峰值, 当前净值) 不回撤，用于把人工干预或
             # 外部成交造成的真实-虚拟偏差每天归零。默认关闭；仅当当日账户快照存在且
