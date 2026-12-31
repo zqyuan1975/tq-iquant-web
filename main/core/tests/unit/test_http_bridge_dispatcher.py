@@ -1214,3 +1214,42 @@ def test_query_quote_no_data_still_returns_empty():
         200, json={"ok": False, "error": "no data for 600000.SH 1m"}))
     disp, _ = _make_dispatcher(rec)
     assert disp.query_quote("600000.SH") == []
+
+
+def test_place_order_serialized_per_session_to_protect_bridge_backlog():
+    """同一会话并发 /order 必须串行，防止桥 backlog 丢 SYN 假死。
+
+    2026-12-31 掘金 84 笔清仓实证：平台后台与清仓线程并发发 /order，
+    ThreadingHTTPServer 默认 5 槽 backlog 满后内核丢 SYN（WinError 10061）。
+    """
+    import threading
+    import time
+
+    state = {"active": 0, "peak": 0}
+    lock = threading.Lock()
+
+    def respond(req):
+        if req.url.path != "/order":
+            return httpx.Response(200, json={"ok": True, "data": []})
+        with lock:
+            state["active"] += 1
+            state["peak"] = max(state["peak"], state["active"])
+        time.sleep(0.05)
+        with lock:
+            state["active"] -= 1
+        return httpx.Response(200, json={
+            "ok": True, "data": {"cl_ord_id": "serial-1",
+                                 "accepted": True, "rejected": False,
+                                 "status": "Filled", "reason": ""}})
+
+    rec = _Recorder(respond=respond)
+    disp, _ = _make_dispatcher(rec)
+    threads = [threading.Thread(target=disp.place_order,
+                                args=(_make_order(stock_code="60000%d.SH" % i),))
+               for i in range(4)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert state["peak"] == 1
+    assert sum(1 for r in rec.requests if r.url.path == "/order") == 4

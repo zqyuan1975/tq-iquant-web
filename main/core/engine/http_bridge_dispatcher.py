@@ -30,6 +30,7 @@
 """
 import hashlib
 import logging
+import threading
 import time
 from contextlib import contextmanager
 from datetime import datetime
@@ -234,6 +235,10 @@ class HttpBridgeDispatcher(OrderDispatcher):
         self.last_probe_error: Optional[str] = None
         # 最近一次成功 /ping 的应答体（含 account/account_type），C2 账户键用。
         self.last_ping: Optional[dict] = None
+        # 同一会话的 /order 请求串行锁：桥内 gm/passorder 全局锁串行且
+        # ThreadingHTTPServer backlog 有限，并发下单会被内核丢 SYN 并触发
+        # WinError 10061/10053 假死；串行化下单请求，查询端点不受影响。
+        self._order_lock = threading.RLock()
         # 慢响应阈值（秒，<=0 关闭）与告警窗口（秒）：桥内查询排队时单次调用会
         # 排到数秒~十数秒，超阈值即告警；节流按会话（本实例）维度——每窗口最多
         # 一条，窗口内后续慢请求只累计计数与最慢值，窗口过期后的首条带上汇总。
@@ -606,7 +611,8 @@ class HttpBridgeDispatcher(OrderDispatcher):
         if effective_price_type and not self.native_limit_price():
             payload["price_type"] = effective_price_type
         try:
-            r = self._do_request("POST", "/order", json=payload)
+            with self._order_lock:
+                r = self._do_request("POST", "/order", json=payload)
         except self._INFLIGHT_ERRORS as e:
             # 请求已发出但未拿到应答（桥全局锁排队导致的读超时/连接中断）：
             # 按「在途未确认」处理，绝不判拒单——否则真实委托脱跟踪（无 ref、
