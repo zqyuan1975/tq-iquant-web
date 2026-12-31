@@ -563,8 +563,8 @@ onUnmounted(() => {
                     {{ p }}：陈旧 {{ v.stale }} / 空 {{ v.empty }} / 共 {{ v.total }}
                   </div>
                 </td>
-                <td class="num">{{ s.today.orders }} / {{ s.today.trades }}</td>
-                <td class="num">
+                <td class="num t-right">{{ s.today.orders }} / {{ s.today.trades }}</td>
+                <td class="num t-right">
                   <RouterLink
                     v-if="s.alerts.open_decisions"
                     :to="`/events?ack_status=open&session_id=${s.id}`"
@@ -573,7 +573,7 @@ onUnmounted(() => {
                   >{{ s.alerts.open_decisions }}</RouterLink>
                   <span v-else>0</span>
                 </td>
-                <td class="num">
+                <td class="num t-right">
                   <RouterLink
                     v-if="s.alerts.deferred_orders"
                     to="/live?tab=orders"
@@ -582,7 +582,7 @@ onUnmounted(() => {
                   >{{ s.alerts.deferred_orders }}</RouterLink>
                   <span v-else>0</span>
                 </td>
-                <td class="num">
+                <td class="num t-right">
                   <RouterLink
                     v-if="s.alerts.pending_approvals"
                     to="/live?tab=approvals"

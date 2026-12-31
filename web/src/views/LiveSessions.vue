@@ -4541,7 +4541,9 @@ onUnmounted(() => {
       <table v-if="decisionSummaryView.length > 0" style="margin-bottom:14px">
         <thead><tr>
           <th>闸门</th><th>层</th><th>动作</th><th>参数</th><th>阈值</th>
-          <th>次数</th><th>成交笔数</th><th>转化率</th><th>首次</th><th>末次</th><th>股票数</th><th>请求/实发</th>
+          <th style="text-align:right">次数</th><th style="text-align:right">成交笔数</th>
+          <th style="text-align:right">转化率</th><th>首次</th><th>末次</th>
+          <th style="text-align:right">股票数</th><th style="text-align:right">请求/实发</th>
         </tr></thead>
         <tbody>
           <tr v-for="(s, i) in decisionSummaryView" :key="s.gate + (s.param_name || '') + i">
@@ -4563,7 +4565,7 @@ onUnmounted(() => {
 
       <!-- 逐事件流 -->
       <table>
-        <thead><tr><th>时间（北京时间）</th><th>闸门</th><th>层</th><th>代码</th><th>策略</th><th>阈值</th><th>实际</th><th>请求/实发</th><th>原因</th><th>确认</th></tr></thead>
+        <thead><tr><th>时间（北京时间）</th><th>闸门</th><th>层</th><th>代码</th><th>策略</th><th>阈值</th><th>实际</th><th style="text-align:right">请求/实发</th><th>原因</th><th>确认</th></tr></thead>
         <tbody>
           <tr v-for="d in foldRows(decisionRowsView, 'decisions.events')" :key="d.key">
             <td style="color:var(--ink-soft)">{{ d.time || '—' }}</td>

@@ -302,6 +302,50 @@ export const GATE_LABEL: Record<string, string> = {
   minute_slice_rejected: '分钟脏根整根跳过',
   // 容量模型替代成交量闸（2026-12-23）
   volume_limit_ignored_by_capacity_model: '量闸被容量模型替代',
+  // 2026-12-31 全局核验：与最新后端事件门类对齐，避免实时日志 / 决策表露出英文 key
+  clear_linked_halt: '清仓联动停买',
+  counter_position_precheck: '委托前柜台持仓核对',
+  counter_position_precheck_unavailable: '柜台持仓核对不可用',
+  counter_position_sync: '柜台持仓对照',
+  counter_position_sync_unavailable: '柜台持仓对照不可用',
+  offline_buy_blocked: '通道离线停买',
+  signal_file_exclusive: '预警文件独占',
+  exit_mode: '退出模式校验',
+  external_signal_dropped: '外部信号丢弃',
+  external_signal_dropped_rows: '外部信号行丢弃',
+  external_signal_formula_mismatch: '外部信号公式不匹配',
+  external_signal_unbound_formula: '外部信号未绑定公式',
+  external_signal_warmup_queued: '外部信号预热排队',
+  external_signal_warmup_flushed: '外部信号预热放行',
+  startup_warmup_failed: '启动预热失败',
+  sent_unclaimed_manual_review: '已报未认领人工复核',
+  tdx_batch_ok_unclaimed: '通达信整批未认领',
+  pre_open_auction_clear: '盘前竞价清仓',
+  pending_risk_close: '待风控平仓',
+  a4_budget_shadow: 'A4 额度影子',
+  a4_budget_shadow_error: 'A4 额度影子异常',
+  account_exclusive_degraded: '账户独占降级',
+  advance_close_summary: '提前收盘汇总',
+  advance_close_daily_summary: '提前收盘日汇总',
+  advance_close_residual: '提前收盘残量',
+  advance_close_residual_requeue: '提前收盘残量重排',
+  advance_close_submit_deadline: '提前收盘提交截止',
+  advance_close_volume_untrusted: '提前收盘量能不可信',
+  cash_snapshot: '现金快照',
+  cash_snapshot_missing: '现金快照缺失',
+  daily_risk_final_missing: '日线终审缺失',
+  external_cover_attribution: '外部仓归因',
+  external_cover_query_failed: '外部仓查询失败',
+  judge_price_stale: '判定价过期',
+  volume_columns_partial: '量能列部分可用',
+  equal_weight_add_disabled: '等权加仓禁用',
+  equal_weight_limits_skipped: '等权上限跳过',
+  // 真实事件表 gate 对账补齐（2026-12-31）
+  risk_skip_stale_price: '过期价跳过风控',
+  global_emergency_clear: '全局应急全平',
+  global_emergency_clear_dry_run: '全局应急全平预演',
+  tdx_link: '通达信链路',
+  account_key: '账户键',
 }
 
 // 闸门层 → 中文
@@ -430,6 +474,13 @@ export const ACTION_LABEL: Record<string, string> = {
   fill: '成交',
   price_drift: '价格漂移',
   buy_stacking: '买入叠加',
+  // 真实事件表 action 对账补齐（2026-12-31）
+  liquidate_counter_available: '按柜台可卖量清仓',
+  liquidate_counter_available_dry_run: '按柜台可卖量清仓预演',
+  liquidate_dry_run: '清仓预演',
+  missing_final: '缺少终审',
+  clamp_cage: '区间钳制',
+  degraded: '降级',
 }
 
 /** 闸门代码 → 中文标签（未知 gate 回退原代码）。 */
@@ -490,6 +541,8 @@ export const ORDER_STATUS_LABEL: Record<string, string> = {
 }
 
 export const RISK_RULE_LABEL: Record<string, string> = {
+  // 闸门表全量作为风控 rule 兜底，下方专用文案优先覆盖
+  ...GATE_LABEL,
   max_drawdown: '最大回撤熔断',
   daily_loss: '日内亏损熔断',
   reconcile_mismatch: '持仓对账差异',
