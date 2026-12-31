@@ -490,6 +490,13 @@ class ResumeBacktestRequest(BaseModel):
     replay_trading_days: Optional[int] = None
 
 
+@router.get("/run-progress")
+def get_active_run_progress():
+    """基础回测进度（进程内内存态，POST 同步等待期供前端进度弹窗轮询）。"""
+    from core.services.backtest_service import active_run_progress
+    return ok(active_run_progress())
+
+
 @router.get("/records/{record_id}/resume/precheck")
 def preview_resume(record_id: int, end_date: Optional[date] = None,
                    db: Session = Depends(get_db)):

@@ -2258,6 +2258,23 @@ export async function runBacktest(req: BacktestRequest) {
   return res.data.data
 }
 
+/** 基础回测进行中的进度快照（POST 同步等待期前端轮询展示进度条）。 */
+export interface BacktestRunProgress {
+  status: 'idle' | 'running'
+  record_id: number | null
+  name?: string
+  pct: number
+  stage?: string
+  elapsed_seconds: number
+  eta_seconds: number
+  updated_at?: string
+}
+
+export async function getBacktestRunProgress() {
+  const res = await api.get<ApiResponse<BacktestRunProgress>>('/backtest/run-progress')
+  return res.data.data
+}
+
 // B6：详情可按 profile 临时切换验收口径（不改记录存储值）
 export async function getBacktestDetail(id: number, profile?: 'absolute' | 'relative') {
   const res = await api.get<ApiResponse<BacktestDetailItem>>(`/backtest/records/${id}`, {
@@ -7600,6 +7617,7 @@ export interface IndexEnhanceConfig {
   rebalance_threshold: number
   satellite_exit_mode: LiveExitMode
   satellite_time_stop_bars: number | null
+  satellite_params?: Record<string, unknown> | null
   etf_commission_rate: number
   etf_slippage: number
   enabled: boolean

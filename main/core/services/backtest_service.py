@@ -7926,9 +7926,29 @@ def build_amount_cap_warning(strategies, execution_stats, snapshots=None,
 #: 回测结束即不再可见，因此不落库（旧 progress 列已随迁移 f7a8b9c0d1e2 删除）。
 _RUN_PROGRESS: dict = {}
 _RUN_PROGRESS_LOCK = threading.Lock()
+#: 当前主链路正在运行的 record_id（供「基础回测进度条」独立轮询）。
+_ACTIVE_RUN_ID: Optional[int] = None
 
 
-def _set_run_progress(record_id, pct: int, started: float) -> None:
+def _begin_run_progress(record_id, name: str = "") -> None:
+    """回测记录落库即登记进度，引擎启动前的取数/缓存阶段也有进度可看。"""
+    global _ACTIVE_RUN_ID
+    now = datetime.now()
+    with _RUN_PROGRESS_LOCK:
+        _ACTIVE_RUN_ID = int(record_id)
+        _RUN_PROGRESS[int(record_id)] = {
+            "record_id": int(record_id),
+            "name": str(name or ""),
+            "pct": 0,
+            "stage": "数据准备与信号缓存",
+            "elapsed_seconds": 0.0,
+            "eta_seconds": 0.0,
+            "updated_at": now.isoformat(timespec="seconds"),
+        }
+
+
+def _set_run_progress(record_id, pct: int, started: float,
+                      stage: Optional[str] = None) -> None:
     """更新进程内进度（引擎 on_progress 回调，约 100 次/回测）。"""
     elapsed = time.monotonic() - started
     now = datetime.now()
@@ -7940,8 +7960,39 @@ def _set_run_progress(record_id, pct: int, started: float) -> None:
         ),
         "updated_at": now.isoformat(timespec="seconds"),
     }
+    if stage:
+        payload["stage"] = stage
     with _RUN_PROGRESS_LOCK:
+        old = _RUN_PROGRESS.get(int(record_id)) or {}
+        payload.setdefault("record_id", int(record_id))
+        payload.setdefault("name", old.get("name", ""))
+        payload.setdefault("stage", old.get("stage", ""))
         _RUN_PROGRESS[int(record_id)] = payload
+
+
+def _clear_run_progress(record_id) -> None:
+    """回测结束清理进程内进度，避免下一次轮询读到过期状态。"""
+    global _ACTIVE_RUN_ID
+    rid = int(record_id)
+    with _RUN_PROGRESS_LOCK:
+        _RUN_PROGRESS.pop(rid, None)
+        if _ACTIVE_RUN_ID == rid:
+            _ACTIVE_RUN_ID = None
+
+
+def active_run_progress() -> dict:
+    """当前运行中的基础回测进度快照（供 POST 同步等待时的进度弹窗轮询）。
+
+    与续跑进度 ``get_resume_progress`` 分离：基础回测 POST 保持同步返回契约，
+    前端在等待 POST 期间轮询本接口即可获得阶段/百分比/已用/预计剩余。
+    """
+    with _RUN_PROGRESS_LOCK:
+        rid = _ACTIVE_RUN_ID
+        payload = dict(_RUN_PROGRESS.get(int(rid))) if rid is not None else None
+    if not payload:
+        return {"status": "idle", "record_id": None, "name": "", "pct": 0,
+                "stage": "", "elapsed_seconds": 0.0, "eta_seconds": 0.0}
+    return {"status": "running", **payload}
 
 
 def _mark_run_stage(record_id, stage: str) -> None:
@@ -8421,6 +8472,8 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
     db.commit()
     db.refresh(rec)
     record_id = rec.id
+    # 基础回测进度条：落库即登记 0%「数据准备与信号缓存」，POST 等待期可轮询
+    _begin_run_progress(record_id, req.name)
     # K1 协作式取消：登记取消令牌（API 取消接口按 record_id 置位，引擎逐 bar 检查）
     cancel_event = backtest_cancel.register([record_id])
     # 单笔金额上限参数一致性校验（启动即告警；只写日志，不改参数与结果）。
@@ -8676,7 +8729,7 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         _prog_last = {"pct": -10}
 
         def _on_progress(pct):
-            _set_run_progress(record_id, pct, _prog_started)
+            _set_run_progress(record_id, pct, _prog_started, stage="逐日撮合")
             if pct >= 100 or pct - _prog_last["pct"] >= 10:
                 _prog_last["pct"] = pct
                 elapsed = time.monotonic() - _prog_started
@@ -8894,6 +8947,7 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
         raise
     finally:
         backtest_cancel.release([record_id])
+        _clear_run_progress(record_id)
 
     # 派生分析已在上方「翻 completed 之前」同步完成（post_rows）；此处只复用
     # 稳健性行做 OOS 门槛，不再补算（否则又落回「已完成才开始算」的旧时序）。

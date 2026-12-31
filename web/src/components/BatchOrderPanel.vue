@@ -260,7 +260,7 @@ async function doClear() {
       'LIQUIDATE', '批量报单测试收尾', 'web', 'counter_available', false,
       [Number(props.sessionId)])
     const mine = (r?.results || []).find(
-      (x: any) => Number(x.session_id) === Number(props.sessionId)) || {}
+      (x: any) => Number(x.session_id) === Number(props.sessionId)) || ({} as any)
     notice.value = mine.error
       ? `一键清仓未下发：${mine.error}`
       : `一键清仓已下发：提交 ${mine.submitted ?? '—'} 笔，跳过 ${mine.skipped ?? '—'} 笔；`

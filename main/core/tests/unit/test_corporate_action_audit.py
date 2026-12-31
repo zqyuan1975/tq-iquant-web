@@ -261,6 +261,10 @@ def client():
 def test_api_audit_then_list_diagnostics(client, monkeypatch):
     fake = _FakeTQ({"600211.SH": RAW}, {"600211.SH": FRONT})
     monkeypatch.setattr("core.tq.data.TQData", lambda: fake)
+    # 正常路径用例显式放开交易时段写库闸门（闸门本身由下方 blackout 用例覆盖），
+    # 否则 09:15–15:05 运行全量单测时本用例会被 409 拦下。
+    monkeypatch.setattr("core.services.corporate_action_sync.in_trading_blackout",
+                        lambda now: False)
 
     resp = client.post("/api/corporate-actions/audit", json={
         "codes": ["600211.SH"], "start": "2026-06-01", "end": "2026-06-30"})

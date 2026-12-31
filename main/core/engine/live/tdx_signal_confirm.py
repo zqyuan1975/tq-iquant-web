@@ -1531,7 +1531,8 @@ class TdxSignalConfirmer:
             window = self._pick_window()
             if window is None:
                 detail = ("未找到标题含「交易信号」的 tdxw.exe 窗口"
-                          "（客户端未打开交易信号窗口？）")
+                          "（客户端未打开交易信号窗口？）"
+                          + self._strategy_signal_window_hint())
                 time.sleep(0.35)
                 continue
             if not window.visible:
@@ -1699,6 +1700,25 @@ class TdxSignalConfirmer:
         return ConfirmOutcome(False, detail, clicked, stale=stale)
 
     # ---- 窗口
+
+    def _strategy_signal_window_hint(self) -> str:
+        """区分「TO策略信号」（条件预警逐条闪电交易）与「交易信号」（批量队列）。
+
+        2026-12-31 实测：通达信条件预警弹出的是「TO策略信号 条数:50」窗口，
+        点单只才会弹「闪电交易」；本确认器只接管「交易信号」批量队列（底栏
+        『全部发送』）。若只见到前者，给出明确提示，绝不误点逐行闪电交易。
+        """
+        try:
+            enum = _WindowEnumProc()
+            titles = [title for _hwnd, title, _pid, _vis in enum.run()
+                      if "TO策略信号" in title or "策略信号" in title]
+        except Exception:  # noqa: BLE001
+            return ""
+        if not titles:
+            return ""
+        return ("；当前可见「%s」为条件预警策略信号窗口（逐行闪电交易），"
+                "非批量下单队列。请走平台批量报单 /manual/batch-orders 通道，"
+                "不要在此窗口逐条点击" % titles[0])
 
     def _pick_window(self) -> Optional[WindowRef]:
         try:
@@ -2197,7 +2217,8 @@ class TdxSignalConfirmer:
             window = self._pick_window()
             if window is None:
                 detail = ("未找到标题含「交易信号」的 tdxw.exe 窗口"
-                          "（客户端未打开交易信号窗口？）")
+                          "（客户端未打开交易信号窗口？）"
+                          + self._strategy_signal_window_hint())
                 time.sleep(0.35)
                 continue
             if not window.visible:

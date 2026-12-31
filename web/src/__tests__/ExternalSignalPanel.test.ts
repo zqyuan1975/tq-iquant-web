@@ -75,6 +75,34 @@ describe('ExternalSignalPanel', () => {
     vi.clearAllMocks()
   })
 
+  it('历史日期源本全被拒时给出明确提示并可跳转批量报单', async () => {
+    mockBoard.mockResolvedValue(board())
+    mockPreview.mockResolvedValue({
+      summary: { total: 2, ok: 0, rejected: 2 },
+      rows: [
+        { line_no: 1, code: '000009', status: 'stale',
+          signal_time: '2026-12-28 13:50', reason: '非当日信号（2026-12-28），不导入' },
+        { line_no: 2, code: '000021', status: 'stale',
+          signal_time: '2026-12-28 13:50', reason: '非当日信号（2026-12-28），不导入' },
+      ],
+    } as any)
+    const w = mount(ExternalSignalPanel, {
+      props: { sessionId: 3, sessions: [{ id: 3, name: '实盘A', status: 'running' }] },
+    })
+    await flushPromises()
+    const btn = w.findAll('button')
+      .find(b => b.text() === '读取当前信号文件预览')
+    await btn!.trigger('click')
+    await flushPromises()
+    const hint = w.find('[data-test="external-signal-stale-hint"]')
+    expect(hint.exists()).toBe(true)
+    expect(hint.text()).toContain('2026-12-28 13:50')
+    expect(hint.text()).toContain('不覆盖源本')
+    await hint.find('button').trigger('click')
+    expect(w.emitted('go-batch-order')).toBeTruthy()
+    w.unmount()
+  })
+
   it('展示风险声明、信号槽、逐行原因与预计股数/名额', async () => {
     mockBoard.mockResolvedValue(board())
     const w = mount(ExternalSignalPanel, {

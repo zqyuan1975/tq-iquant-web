@@ -457,12 +457,20 @@ function shanghaiNow(): string {
   return local.toTimeString().slice(0, 5)
 }
 
+// 投研信号 → 实盘建单深链预填（window.location.search，不依赖路由注入，兼容单测挂载）
+const _prefill = Object.fromEntries(
+  typeof window !== 'undefined'
+    ? new URLSearchParams(window.location.search || '').entries()
+    : [])
+const _prefillSignal = String(_prefill.signal || '')
 const form = ref({
-  trade_date: new Date().toISOString().slice(0, 10),
+  trade_date: String(_prefill.date || new Date().toISOString().slice(0, 10)),
   now_time: shanghaiNow(),  // 铁律买入时段闸：仅 OPEN/ADD 校验
-  code: '', name: '',
-  signal_name: 'CHAN_B2', signal_type: 'OPEN',
-  entry_price: 0, stop_price: 0, atr: 0,
+  code: String(_prefill.code || ''), name: String(_prefill.name || ''),
+  signal_name: ['CHAN_B1', 'CHAN_B2', 'CHAN_B2C', 'CHAN_B3'].includes(_prefillSignal)
+    ? _prefillSignal : 'CHAN_B2',
+  signal_type: 'OPEN',
+  entry_price: Number(_prefill.close || 0) || 0, stop_price: 0, atr: 0,
   sell_qty: 0,                 // REDUCE/CLOSE：卖出/减仓股数（整手 ≥100）
   total_asset: 0, market_state: '',  // 留空＝服务端从 vendored 上证缓存自动取数
   monthly_dd: 0, yearly_dd: 0,

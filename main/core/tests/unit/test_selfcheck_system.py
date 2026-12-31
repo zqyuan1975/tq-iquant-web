@@ -260,19 +260,27 @@ def _write_build(tmp_path, dirty=False, packaged="新前端", source="旧前端"
     (web_dist / "index.html").write_text(source, encoding="utf-8")
 
 
-def test_build_frontend_hash_mismatch_is_risk(tmp_path):
+def _stub_head_matching_build(monkeypatch):
+    """_write_build 固定 git_commit=abc1234，隔离真实仓库 HEAD（否则多出 build_commit_drift HINT）。"""
+    monkeypatch.setattr(sc, "_git_short_head", lambda root: "abc1234")
+
+
+def test_build_frontend_hash_mismatch_is_risk(tmp_path, monkeypatch):
+    _stub_head_matching_build(monkeypatch)
     _write_build(tmp_path)
     findings = sc.check_build_parity(_paths(tmp_path))
     assert [f.code for f in findings] == ["build_frontend_mismatch"]
     assert findings[0].severity == RISK
 
 
-def test_build_same_source_has_no_finding(tmp_path):
+def test_build_same_source_has_no_finding(tmp_path, monkeypatch):
+    _stub_head_matching_build(monkeypatch)
     _write_build(tmp_path, packaged="同一份", source="同一份")
     assert sc.check_build_parity(_paths(tmp_path)) == []
 
 
-def test_build_dirty_workspace_is_risk(tmp_path):
+def test_build_dirty_workspace_is_risk(tmp_path, monkeypatch):
+    _stub_head_matching_build(monkeypatch)
     _write_build(tmp_path, dirty=True, packaged="同一份", source="同一份")
     findings = sc.check_build_parity(_paths(tmp_path))
     assert [f.code for f in findings] == ["build_dirty"]

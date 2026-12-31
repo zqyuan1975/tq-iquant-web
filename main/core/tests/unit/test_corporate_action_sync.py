@@ -254,9 +254,15 @@ def test_missing_coverage_rechecks_auto_rows_after_expiry(db_session, monkeypatc
 
     # 跨到下一个交易日：清单过期 → 即便表里已有 auto 行也必须重同步。
     # 日期必须相对「同步发生的当天」动态推算，写死 2026-12-08 会在当天及之后
-    # 变成「同一天」（_last_settled_trade_day 15:05 后含今天）而误判为未过期。
+    # 变成「同一天」（_last_settled_trade_day 15:05 后含今天）而误判为未过期；
+    # 同时必须复用官方休市表（is_trading_day），仅跳周末会在元旦等法定休市日
+    # 落到非交易日并回退到今天，导致假阴性。
+    from core.tq.gate import is_trading_day
+
     next_day = datetime.now() + timedelta(days=1)
-    while next_day.weekday() >= 5:  # 跳过周末，落到下一交易日
+    for _ in range(30):
+        if is_trading_day(next_day.date()):
+            break
         next_day += timedelta(days=1)
     clock = next_day.replace(hour=16, minute=0, second=0, microsecond=0)
     monkeypatch.setattr(cas, "_CLOCK", lambda: clock)

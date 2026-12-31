@@ -7,7 +7,7 @@ import {
   getBacktestRecords, getBacktestDetail, runBacktest, getPortfolios,
   deleteBacktestRecord, recomputeCrisisAlpha, recomputeMarketRegime,
   cancelBacktestRecord, precheckBacktestResume, resumeBacktestRecord,
-  getBacktestResumeProgress,
+  getBacktestResumeProgress, getBacktestRunProgress,
   recomputeRobustness, getStockPools, compareBacktestPools,
   recomputeValidation, recomputeEvaluation,
   compareBacktestRecords,
@@ -24,6 +24,7 @@ import {
 } from '../api'
 import type {
   BacktestResumePrecheck, BacktestResumeResult, BacktestResumeProgress,
+  BacktestRunProgress,
   BacktestRecordItem, BacktestDetailItem, PortfolioItem,
   BacktestCompareResult,
   BacktestCompareItem,
@@ -90,6 +91,10 @@ const showBacktestGuide = ref(false)
 // 参数设定使用指南：与组合编辑弹窗内联面板同一组件、同一内容
 const showParamGuide = ref(false)
 const submitting = ref(false)
+// 基础回测进度弹窗（POST 同步等待期轮询后端进程内进度，保留原同步返回契约）
+const runProgress = ref<BacktestRunProgress | null>(null)
+const runProgressCanceling = ref(false)
+let runProgressTimer: ReturnType<typeof setInterval> | null = null
 // TQ 通道闸：交易时段后台重任务（P2）被后端直接拒绝 → 提前置灰并说明原因
 const { p2Blocked: tqP2Blocked, p2Reason: tqP2Reason, refresh: refreshTqGate } = useTdxGate()
 // 高级选项默认折叠；但面板内四项默认勾选（IS/OOS 门槛 0.3 / 费用预留 / 自适应滑点 / 成交量约束）。
@@ -892,6 +897,34 @@ function syncRunPoll() {
   }
 }
 watch(records, syncRunPoll)
+
+// 基础回测进度条：发起 POST 期间每 1.5s 拉一次阶段/百分比/已用/预计剩余。
+// POST 返回后立刻停表并关闭弹窗；轮询异常静默忽略，绝不影响回测结果。
+function startRunProgressPoll() {
+  stopRunProgressPoll()
+  runProgress.value = {
+    status: 'running', record_id: null, name: form.value.name || '', pct: 0,
+    stage: '正在启动回测…', elapsed_seconds: 0, eta_seconds: 0,
+  }
+  const poll = () => {
+    getBacktestRunProgress().then(p => {
+      if (p?.status === 'running') runProgress.value = p
+    }).catch(() => {})
+  }
+  poll()
+  runProgressTimer = setInterval(poll, 1500)
+}
+function stopRunProgressPoll() {
+  if (runProgressTimer) { clearInterval(runProgressTimer); runProgressTimer = null }
+  runProgressCanceling.value = false
+}
+async function cancelRunningBacktest() {
+  const rid = runProgress.value?.record_id
+  if (!rid || runProgressCanceling.value) return
+  if (!window.confirm(`确认中止回测 #${rid}？引擎将在下一根 bar 前退出，记录标记为已取消。`)) return
+  runProgressCanceling.value = true
+  try { await cancelBacktestRecord(rid) } catch { /* POST 返回时会展示真实结果 */ }
+}
 
 // ---- K2 多记录横向对比 ----
 const recordCompareSelected = ref<number[]>([])
@@ -2271,6 +2304,7 @@ async function submit() {
     if (!(k > 0 && k <= 1)) { alert('sqrt 冲击系数 k 须在 (0,1]'); return }
   }
   submitting.value = true
+  startRunProgressPoll()
   try {
     const res = await runBacktest({
       portfolio_strategy_id: form.value.portfolio_strategy_id,
@@ -2399,6 +2433,8 @@ async function submit() {
       alert(`发起失败：${errMsg(e)}`)
     }
   } finally {
+    stopRunProgressPoll()
+    runProgress.value = null
     submitting.value = false
   }
 }
@@ -5799,6 +5835,27 @@ watch(theme, () => {
                   :disabled="submitting || tqP2Blocked"
                   :title="tqP2Blocked ? tqP2Reason : ''">{{ submitting ? '运行中...' : (tqP2Blocked ? '实盘优先，暂不可用' : '确定') }}</button>
           <button @click="showForm = false" class="btn" :disabled="submitting">取消</button>
+        </div>
+      </div>
+    </div>
+
+    <!-- 基础回测执行进度弹窗（与续跑进度体验一致；POST 同步等待期展示） -->
+    <div v-if="runProgress" class="modal-overlay run-progress-modal" data-test="run-progress-modal">
+      <div class="modal-content">
+        <h3 style="margin:0">回测执行进度</h3>
+        <div class="rp-head">
+          <span>{{ runProgress.name || `回测 #${runProgress.record_id ?? '—'}` }}</span>
+          <span>{{ runProgress.pct }}%</span>
+        </div>
+        <div class="rp-bar"><div class="rp-bar-fill" :style="{ width: Math.max(2, Math.min(100, runProgress.pct)) + '%' }"></div></div>
+        <div class="rp-meta">
+          <span>阶段：{{ runProgress.stage || '执行中' }}</span>
+          <span>已用 {{ resumeSecText(runProgress.elapsed_seconds) }}<template v-if="runProgress.eta_seconds"> · 预计剩余 {{ resumeSecText(runProgress.eta_seconds) }}</template></span>
+        </div>
+        <div class="modal-actions">
+          <button class="btn" :disabled="!runProgress.record_id || runProgressCanceling"
+                  @click="cancelRunningBacktest">{{ runProgressCanceling ? '中止请求已发…' : '中止回测' }}</button>
+          <span style="color:var(--ink-soft);font-size:12px">完成前请勿关闭页面；结果将在完成后自动展开。</span>
         </div>
       </div>
     </div>
@@ -10070,6 +10127,24 @@ watch(theme, () => {
   font-variant-numeric: tabular-nums;
 }
 .resume-modal .rs-progress-sub { margin-top: 4px; font-size: 12px; color: var(--ink-soft); }
+.run-progress-modal .modal-content { max-width: 460px; }
+.run-progress-modal .rp-head {
+  display: flex; justify-content: space-between; align-items: baseline; gap: 12px;
+  margin: 16px 0 8px; font-size: 13px; font-weight: 600; color: var(--ink);
+  font-variant-numeric: tabular-nums;
+}
+.run-progress-modal .rp-bar {
+  height: 10px; border-radius: 6px; background: var(--hover-bg);
+  border: 1px solid var(--line); overflow: hidden;
+}
+.run-progress-modal .rp-bar-fill {
+  height: 100%; background: var(--primary, var(--blue)); transition: width .4s ease;
+}
+.run-progress-modal .rp-meta {
+  display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  margin-top: 8px; font-size: 12px; color: var(--ink-soft);
+  font-variant-numeric: tabular-nums;
+}
 .resume-modal .rs-stages { list-style: none; margin: 8px 0 0; padding: 0; }
 .resume-modal .rs-stage { border-top: 1px solid var(--line); padding: 5px 0; }
 .resume-modal .rs-stage:first-child { border-top: none; }

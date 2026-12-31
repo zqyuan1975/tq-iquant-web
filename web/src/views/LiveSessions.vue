@@ -5157,6 +5157,7 @@ onUnmounted(() => {
       <ExternalSignalPanel
         :session-id="watchedSessionId != null ? Number(watchedSessionId) : null"
         :sessions="sessions"
+        @go-batch-order="wbTab = 'batchorder'"
       />
     </div>
 

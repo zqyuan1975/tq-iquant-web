@@ -71,18 +71,18 @@ afterEach(() => { vi.clearAllMocks(); vi.unstubAllGlobals() })
 describe('BatchOrderPanel 独立批量报单', () => {
   it('加载会话计划使用资金与柜台对照', async () => {
     mBudget.mockResolvedValue({ session_id: 3, planned_capital: 500000 })
-    mSync.mockResolvedValue({ real_count: 0, virtual_count: 0, diff_count: 0 })
+    mSync.mockResolvedValue({ real_count: 0, virtual_count: 0, diff_count: 0 } as any)
     mPools.mockResolvedValue([])
     const w = mountPanel()
     await flushPromises()
-    expect(w.find('[data-test="batch-budget"]').element.value).toBe('500000')
+    expect((w.find('[data-test="batch-budget"]').element as HTMLInputElement).value).toBe('500000')
     expect(w.text()).toContain('差异 0 只')
     expect(w.find('[data-test="batch-running"]').text()).toContain('会话运行中')
   })
 
   it('保存计划使用资金并调用预算接口', async () => {
     mBudget.mockResolvedValue({ session_id: 3, planned_capital: null })
-    mSync.mockResolvedValue({})
+    mSync.mockResolvedValue({ status: 'ok', at: null, engine: null })
     mPools.mockResolvedValue([])
     mSetBudget.mockResolvedValue({ session_id: 3, planned_capital: 500000 })
     const w = mountPanel()
@@ -96,7 +96,7 @@ describe('BatchOrderPanel 独立批量报单', () => {
 
   it('生成预览展示平台自动算量股数与金额', async () => {
     mBudget.mockResolvedValue({ session_id: 3, planned_capital: 500000 })
-    mSync.mockResolvedValue({})
+    mSync.mockResolvedValue({ status: 'ok', at: null, engine: null })
     mPools.mockResolvedValue([])
     mPreview.mockResolvedValue(PREVIEW as any)
     const w = mountPanel()
@@ -111,7 +111,7 @@ describe('BatchOrderPanel 独立批量报单', () => {
 
   it('一键报单走提交前重算接口并展示现价变动', async () => {
     mBudget.mockResolvedValue({ session_id: 3, planned_capital: 500000 })
-    mSync.mockResolvedValue({})
+    mSync.mockResolvedValue({ status: 'ok', at: null, engine: null })
     mPools.mockResolvedValue([])
     mClearHalt.mockResolvedValue({ halted: false, running: true })
     mPreview.mockResolvedValue(PREVIEW as any)
@@ -139,7 +139,7 @@ describe('BatchOrderPanel 独立批量报单', () => {
 
   it('导出同格式样本不覆盖源本', async () => {
     mBudget.mockResolvedValue({ session_id: 3, planned_capital: null })
-    mSync.mockResolvedValue({})
+    mSync.mockResolvedValue({ status: 'ok', at: null, engine: null })
     mPools.mockResolvedValue([])
     mPreview.mockResolvedValue(PREVIEW as any)
     mExport.mockResolvedValue('batch_signal_20261231.txt')
@@ -156,8 +156,8 @@ describe('BatchOrderPanel 独立批量报单', () => {
 
   it('从指数池快填代码，且一键清仓走柜台可卖量口径', async () => {
     mBudget.mockResolvedValue({ session_id: 3, planned_capital: null })
-    mSync.mockResolvedValue({})
-    mPools.mockResolvedValue([{ id: 1, name: '中证500' }])
+    mSync.mockResolvedValue({ status: 'ok', at: null, engine: null })
+    mPools.mockResolvedValue([{ id: 1, name: '中证500' }] as any)
     mClearHalt.mockResolvedValue({ halted: false, running: true })
     mPoolStocks.mockResolvedValue([{ code: '000009.SZ' }, { code: '000021.SZ' }] as any)
     mLiquidate.mockResolvedValue({
@@ -170,7 +170,7 @@ describe('BatchOrderPanel 独立批量报单', () => {
     await w.find('[data-test="batch-pool"]').setValue('1')
     await w.findAll('button').find(b => b.text().includes('填入前 N 只'))!.trigger('click')
     await flushPromises()
-    expect(w.find('[data-test="batch-codes"]').element.value).toBe('000009\n000021')
+    expect((w.find('[data-test="batch-codes"]').element as HTMLTextAreaElement).value).toBe('000009\n000021')
     await w.find('[data-test="batch-clear"]').trigger('click')
     await flushPromises()
     expect(mLiquidate).toHaveBeenCalledWith(
@@ -181,7 +181,7 @@ describe('BatchOrderPanel 独立批量报单', () => {
 
   it('G1 清仓联动停买态展示并可一键解除恢复信号源', async () => {
     mBudget.mockResolvedValue({ session_id: 3, planned_capital: null })
-    mSync.mockResolvedValue({})
+    mSync.mockResolvedValue({ status: 'ok', at: null, engine: null })
     mPools.mockResolvedValue([])
     mClearHalt.mockResolvedValue({
       halted: true, reason: '一键清仓联动停买', halted_at: '2026-12-31 09:30:00',
@@ -199,7 +199,7 @@ describe('BatchOrderPanel 独立批量报单', () => {
 
   it('G2 预览超过 300s 时效或输入变更时提示提交前重算', async () => {
     mBudget.mockResolvedValue({ session_id: 3, planned_capital: 500000 })
-    mSync.mockResolvedValue({})
+    mSync.mockResolvedValue({ status: 'ok', at: null, engine: null })
     mPools.mockResolvedValue([])
     mClearHalt.mockResolvedValue({ halted: false, running: true })
     mPreview.mockResolvedValue({

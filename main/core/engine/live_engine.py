@@ -12773,6 +12773,7 @@ class LiveEngine:
         details: List[dict] = []
         dispatcher = getattr(self, "_dispatcher", None)
         batch_window_ctx = None
+        fast_ctx = nullcontext()
         try:
             now = self.ctx.clock()
             # auction=True 且当前为交易日 09:15 前：把清仓卖单价等价为「上一交易日
@@ -12915,6 +12916,15 @@ class LiveEngine:
                 batch_window_ctx = dispatcher.batch_window(
                     quiet=1.5, max_wait=max(60.0, 1.2 * n_est))
                 batch_window_ctx.__enter__()
+            # HTTP 桥（QMT/掘金）多笔清仓同样走批量快速通道：逐笔 /order 连续
+            # 推送，跳过每笔 /orders 回查（桥全局锁排队 20–30s/笔，实测两笔卖单
+            # 间隔 72s 并触发 /quote WinError 10053 与账本文件争锁），末尾一次
+            # 全表对账认领。dry-run 零副作用不开。
+            fast_ctx = (dispatcher.fast_batch()
+                        if (not dry_run and dispatcher is not None
+                            and hasattr(dispatcher, "fast_batch"))
+                        else nullcontext())
+            fast_ctx.__enter__()
             for portfolio in list(self.ctx.portfolios or []):
                 price_snapshot = getattr(portfolio, "_price_snapshot", {}) or {}
                 for strat in list(getattr(portfolio, "strategies", None) or []):
@@ -13067,6 +13077,9 @@ class LiveEngine:
                             db.commit()
                         except Exception:  # noqa: BLE001
                             db.rollback()
+            if not dry_run and submitted > 0 \
+                    and callable(getattr(dispatcher, "claim_fast_batch", None)):
+                self._reconcile_fast_batch()
             return {
                 "submitted": submitted, "blocked": blocked,
                 "deferred": deferred, "errors": errors,
@@ -13075,6 +13088,7 @@ class LiveEngine:
                 "details": details,
             }
         finally:
+            fast_ctx.__exit__(None, None, None)
             if batch_window_ctx is not None:
                 batch_window_ctx.__exit__(None, None, None)
             db.close()

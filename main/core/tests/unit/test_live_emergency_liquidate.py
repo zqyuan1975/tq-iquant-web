@@ -723,3 +723,41 @@ def test_counter_available_fail_closed_when_counter_read_fails(monkeypatch):
     result = engine.emergency_liquidate_all(clear_mode="counter_available")
     assert result["submitted"] == 0 and result["skipped"] == 1
     assert disp.orders == []
+
+
+def test_multi_position_clear_uses_fast_batch_and_tail_reconcile():
+    """HTTP 桥多笔清仓须连续推送、尾段一次对账，不得逐笔 /orders 串行回查。
+
+    实测掘金桥逐笔回查全局锁排队 20–30s/笔，两笔卖单间隔 72s 并触发 /quote
+    WinError 10053；与批量报单 submit_manual_batch 同走 fast_batch 快速通道。
+    """
+    from contextlib import contextmanager
+
+    factory = _db_factory()
+    _seed_counter_snapshot(factory, [(STOCK_A, 300, 300, 10.5),
+                                     (STOCK_B, 200, 200, 12.0)])
+    port, ctx = _portfolio()
+    ctx.positions[STOCK_A] = _position(STOCK_A, 300)
+    ctx.positions[STOCK_B] = _position(STOCK_B, 200)
+    engine, disp = _engine(factory, port)
+    calls = {"enter": 0, "exit": 0, "claim": 0}
+
+    @contextmanager
+    def fast_batch():
+        calls["enter"] += 1
+        try:
+            yield disp
+        finally:
+            calls["exit"] += 1
+
+    def claim_fast_batch():
+        calls["claim"] += 1
+        return []
+
+    disp.fast_batch = fast_batch
+    disp.claim_fast_batch = claim_fast_batch
+
+    result = engine.emergency_liquidate_all(clear_mode="counter_available")
+
+    assert result["submitted"] == 2
+    assert calls == {"enter": 1, "exit": 1, "claim": 1}

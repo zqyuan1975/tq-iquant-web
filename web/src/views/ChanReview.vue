@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { marked } from 'marked'
+import { useRouter } from 'vue-router'
 import * as echarts from 'echarts'
 import PageHeader from '../components/PageHeader.vue'
 import TableToolbar from '../components/TableToolbar.vue'
@@ -1471,6 +1472,22 @@ function gotoSignals(code: string) {
 // 同一只不重复加载；后端另有历史日期 HTML 缓存（按 code+date）。
 const chartCode = ref('')
 let chartTimer: number | null = null
+/** 投研信号 → 实盘命令单深链：把日期/代码/买点/收盘价带到「缠论实盘」预填，
+ *  执行仍走实盘侧纪律闸与引擎校验，不绕过任何风控。 */
+function toChanLive(r: ChanSignalRow) {
+  const router = useRouter()
+  if (!router) return
+  const sig = String(r.buy_signal || r.buy_action || '')
+  router.push({
+    path: '/chan-live',
+    query: {
+      code: r.code, name: r.name || '', date: r.date,
+      signal: /^CHAN_B[123]/i.test(sig) ? sig.toUpperCase() : 'CHAN_B2',
+      close: String(r.close ?? ''),
+    },
+  })
+}
+
 function openChart(code: string) {
   if (chartTimer != null) window.clearTimeout(chartTimer)
   if (code === chartCode.value) return
@@ -2434,6 +2451,7 @@ void renderedMarkdown
                 :class="{ 't-right': ['close', 'ma_score', 'volume', 'limit_up_count_20',
                   'amplitude_20_pct', 'chg_60_pct', 'ma20_bias_pct'].includes(c.key) }">{{ c.label }}</th>
             <th style="width:70px">结构图</th>
+            <th style="width:76px">实盘建单</th>
           </tr></thead>
           <tbody>
             <tr v-for="r in pagedRows" :key="r.code">
@@ -2458,8 +2476,10 @@ void renderedMarkdown
               </td>
               <td class="num t-right">{{ fmtVolume(r.volume) }}</td>
               <td><button class="btn btn-sm" @click="openChart(r.code)">图</button></td>
+              <td><button class="btn btn-sm" data-test="chan-to-live"
+                          @click="toChanLive(r)">建单</button></td>
             </tr>
-            <tr v-if="!pagedRows.length"><td colspan="15" class="empty-state">该日无信号</td></tr>
+            <tr v-if="!pagedRows.length"><td colspan="16" class="empty-state">该日无信号</td></tr>
           </tbody>
         </table>
       </div>

@@ -51,6 +51,8 @@ vi.mock('../api', () => ({
   getBacktestRecords: vi.fn(),
   getBacktestDetail: vi.fn(),
   runBacktest: vi.fn(),
+  getBacktestRunProgress: vi.fn(),
+  cancelBacktestRecord: vi.fn(),
   getPortfolios: vi.fn(),
   deleteBacktestRecord: vi.fn(),
   recomputeCrisisAlpha: vi.fn(),
@@ -96,7 +98,7 @@ import {
   compareBacktestRecords, sendUserBlock, replaySignals,
   listBacktestRunGroups, getBacktestRunGroupAggregate, runMultiBacktest,
   deleteBacktestRunGroup, precheckBacktestResume, resumeBacktestRecord,
-  getBacktestResumeProgress,
+  getBacktestResumeProgress, getBacktestRunProgress,
 } from '../api'
 
 const scrollTargets: any[] = []
@@ -145,6 +147,10 @@ beforeEach(() => {
   ;(getBacktestRecords as any).mockResolvedValue(mockRecords)
   ;(getPortfolios as any).mockResolvedValue(mockPortfolios)
   ;(getBacktestDetail as any).mockResolvedValue(mockDetail)
+  ;(getBacktestRunProgress as any).mockResolvedValue({
+    status: 'idle', record_id: null, name: '', pct: 0, stage: '',
+    elapsed_seconds: 0, eta_seconds: 0,
+  })
 })
 
 describe('Backtest.vue — 列表视图', () => {
@@ -479,6 +485,34 @@ describe('Backtest.vue — 发起回测', () => {
     expect(arg.volume_limit_enabled).toBe(true)
     expect(arg.daily_close_peak_enabled).toBe(false)
     expect(arg.limit_fill_enabled).toBeUndefined()
+    vi.unstubAllGlobals()
+  })
+
+  it('基础回测运行期展示进度条弹窗，POST 返回后关闭', async () => {
+    let release!: (v: any) => void
+    ;(runBacktest as any).mockImplementation(() => new Promise(r => { release = r }))
+    ;(getBacktestRunProgress as any).mockResolvedValue({
+      status: 'running', record_id: 108, name: 'PROGRESS_BT', pct: 42,
+      stage: '逐日撮合', elapsed_seconds: 30, eta_seconds: 40,
+    })
+    vi.stubGlobal('alert', () => {})
+    const w = mount(Backtest)
+    await flushPromises()
+    await w.find('button.btn-primary').trigger('click')
+    await w.find('input[placeholder*="回测"]').setValue('PROGRESS_BT')
+    const dates = w.findAll('input[type="date"]')
+    await dates[0].setValue('2026-07-01')
+    await dates[1].setValue('2026-07-31')
+    await w.find('.modal-actions button.btn-primary').trigger('click')
+    await flushPromises()
+
+    expect(getBacktestRunProgress).toHaveBeenCalled()
+    expect(w.find('[data-test="run-progress-modal"]').exists()).toBe(true)
+    expect(w.find('[data-test="run-progress-modal"]').text()).toContain('42%')
+    expect(w.find('[data-test="run-progress-modal"]').text()).toContain('逐日撮合')
+    release({ record_id: 108 })
+    await flushPromises()
+    expect(w.find('[data-test="run-progress-modal"]').exists()).toBe(false)
     vi.unstubAllGlobals()
   })
 

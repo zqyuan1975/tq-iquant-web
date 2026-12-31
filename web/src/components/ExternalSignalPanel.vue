@@ -24,6 +24,7 @@ const props = defineProps<{
   sessionId: number | null
   sessions: any[]
 }>()
+const emit = defineEmits<{ (e: 'go-batch-order'): void }>()
 
 const selectedId = ref<number | null>(props.sessionId)
 const board = ref<ExternalSignalBoard | null>(null)
@@ -209,6 +210,18 @@ function previewSizingText(row: any): string {
   if (!row.sizing?.length) return '—'
   return row.sizing.map((s: ExternalSignalSizing) => sizingText(s)).join('；')
 }
+
+/** 源本为历史日期导致整批被「非当日信号」拦下 → 明确告知原因并引导到当日批量报单。 */
+const staleSignalHint = computed(() => {
+  const rows = (preview.value?.rows || []).filter(
+    r => r.status !== 'blank' && r.status !== 'header')
+  if (!rows.length || (preview.value?.summary?.ok || 0) > 0) return ''
+  const stale = rows.filter(
+    r => r.status === 'stale' || String(r.reason || '').includes('非当日信号'))
+  if (stale.length !== rows.length) return ''
+  const firstTime = stale[0]?.signal_time || '历史日期'
+  return `当前信号源时间停留在 ${firstTime}，${stale.length} 行全部被「非当日信号」新鲜度闸门拦下（这是防旧单重下的保护，不是故障）。平台不覆盖源本；如需当日批量买入，请改用「批量报单」页签自动生成当日信号。`
+})
 
 onMounted(() => {
   if (selectedId.value == null && sessionOptions.value.length) {
@@ -450,6 +463,10 @@ onUnmounted(() => {
       导入完成：可导入 {{ importResult.summary?.ok ?? 0 }} 行，拒绝
       {{ importResult.summary?.rejected ?? 0 }} 行；逐行结果见下方预览与今日记录。
     </div>
+    <div v-if="staleSignalHint" class="ext-stale-hint" data-test="external-signal-stale-hint">
+      <span>{{ staleSignalHint }}</span>
+      <button class="btn btn-sm btn-primary" @click="emit('go-batch-order')">前往批量报单</button>
+    </div>
 
     <div v-if="preview" class="table-wrap" style="margin-top:8px">
       <table>
@@ -527,5 +544,11 @@ onUnmounted(() => {
   background: var(--bg); color: var(--ink);
 }
 .ext-import-result { margin: 6px 0; font-size: 12px; color: var(--green); }
+.ext-stale-hint {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;
+  margin: 6px 0; padding: 8px 10px; font-size: 12px; line-height: 1.5;
+  color: var(--ink); border: 1px solid var(--warn); border-radius: 6px;
+  background: var(--warn-wash);
+}
 .num { text-align: right; }
 </style>

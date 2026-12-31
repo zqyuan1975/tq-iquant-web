@@ -661,6 +661,38 @@ describe('ChanReview.vue — 缠论投研页', () => {
     expect(hitBadges.length).toBe(1)
   })
 
+  it('信号明细行提供「建单」入口，打通投研→实盘深链', async () => {
+    const w = mount(ChanReview)
+    await flushPromises()
+    await w.findAll('.tabs .btn')[1].trigger('click')
+    await flushPromises()
+    const btn = w.find('[data-test="chan-to-live"]')
+    expect(btn.exists()).toBe(true)
+    expect(btn.text()).toBe('建单')
+  })
+
+  it('缠论实盘页按 URL 查询参数预填投研信号', async () => {
+    const orig = window.location.search
+    Object.defineProperty(window, 'location', {
+      value: { ...window.location, search: '?code=600000&name=测试股&date=2026-11-25&signal=CHAN_B2&close=12.34' },
+      writable: true, configurable: true,
+    })
+    try {
+      const w = mount(ChanLive)
+      await flushPromises()
+      const codeLabel = w.findAll('label').find(l => l.text().startsWith('代码'))
+      expect((codeLabel!.find('input').element as HTMLInputElement).value).toBe('600000')
+      const nameLabel = w.findAll('label').find(l => l.text().startsWith('名称'))
+      expect((nameLabel!.find('input').element as HTMLInputElement).value).toBe('测试股')
+      w.unmount()
+    } finally {
+      Object.defineProperty(window, 'location', {
+        value: { ...window.location, search: orig },
+        writable: true, configurable: true,
+      })
+    }
+  })
+
   it('信号明细：评级列可按强弱档位排序', async () => {
     vi.mocked(getChanSignals).mockResolvedValueOnce({
       date: '2026-11-25',
