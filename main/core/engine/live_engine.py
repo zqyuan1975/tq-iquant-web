@@ -12925,6 +12925,11 @@ class LiveEngine:
                             and hasattr(dispatcher, "fast_batch"))
                         else nullcontext())
             fast_ctx.__enter__()
+            # 与 submit_manual_batch 同口径：整批清仓期间暂停内置分钟下载轮次，
+            # 错开桥 /quote /history_n 与 /order 争抢（dry-run 同样不干扰）。
+            from ..services.live_service import (
+                pause_minute_download, resume_minute_download)
+            pause_minute_download(self.session_id)
             for portfolio in list(self.ctx.portfolios or []):
                 price_snapshot = getattr(portfolio, "_price_snapshot", {}) or {}
                 for strat in list(getattr(portfolio, "strategies", None) or []):
@@ -13093,6 +13098,11 @@ class LiveEngine:
                 "details": details,
             }
         finally:
+            try:
+                from ..services.live_service import resume_minute_download
+                resume_minute_download(self.session_id)
+            except Exception:  # noqa: BLE001 — 恢复失败不掩盖主异常
+                logger.exception("一键清仓后恢复内置分钟下载失败")
             fast_ctx.__exit__(None, None, None)
             if batch_window_ctx is not None:
                 batch_window_ctx.__exit__(None, None, None)

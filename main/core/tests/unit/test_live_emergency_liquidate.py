@@ -787,3 +787,27 @@ def test_multi_position_clear_skips_per_order_price_limit_probe():
     result = engine.emergency_liquidate_all(clear_mode="counter_available")
     assert result["submitted"] == 2
     assert probes == [], "清仓单不得逐笔探测桥 /price_limit"
+
+
+def test_multi_position_clear_pauses_and_resumes_minute_download(monkeypatch):
+    """整批清仓期间暂停内置分钟下载轮次，结束（含异常）必恢复。"""
+    import core.services.live_service as ls
+
+    events = []
+    monkeypatch.setattr(ls, "pause_minute_download",
+                        lambda sid: events.append(("pause", sid)))
+    monkeypatch.setattr(ls, "resume_minute_download",
+                        lambda sid: events.append(("resume", sid)))
+
+    factory = _db_factory()
+    _seed_counter_snapshot(factory, [(STOCK_A, 300, 300, 10.5),
+                                     (STOCK_B, 200, 200, 12.0)])
+    port, ctx = _portfolio()
+    ctx.positions[STOCK_A] = _position(STOCK_A, 300)
+    ctx.positions[STOCK_B] = _position(STOCK_B, 200)
+    engine, _disp = _engine(factory, port)
+
+    result = engine.emergency_liquidate_all(clear_mode="counter_available")
+    assert result["submitted"] == 2
+    assert events == [("pause", engine.session_id),
+                      ("resume", engine.session_id)]
