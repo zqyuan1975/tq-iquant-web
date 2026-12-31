@@ -19,6 +19,11 @@
    - 将脚本内容粘贴/导入到掘金终端的策略里，在**掘金终端内**点击运行
    - 严禁用 uv / 项目虚拟环境启动掘金桥：gm SDK 必须在掘金终端所在解释器内
    - 平台侧只需保证桥在运行，Core 通过 http://127.0.0.1:7801 访问
+   - 本版已启用 ThreadingHTTPServer.request_queue_size=64（旧版默认 5 在大批量
+     连续下单时会被打满并丢 SYN），并预填 STRATEGY_ID；更换掘金终端时需改该 ID
+   - 掘金 SDK 无原生批量下单 API、柜台单笔吞吐约 14s：平台侧所有掘金批量入口
+     （一键清仓 / 批量报单 / 外部信号注入）按真实发桥成功笔数每 15 笔停顿 30s
+     分批执行（live.goldminer_batch_chunk_size / goldminer_batch_pause_seconds）
 
 平台侧配置：
    - 安装后首次启动会在数据根目录生成 config.yaml

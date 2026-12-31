@@ -1,5 +1,15 @@
 # -*- coding: utf-8 -*-
-"""掘金量化桥（goldminer_bridge）——标准掘金策略格式。
+"""掘金量化桥（goldminer_bridge）——生产 7801（v2 backlog=64）。
+
+2026-12-31 实测：84 笔一键清仓连续下单时，生产桥默认
+ThreadingHTTPServer.request_queue_size=5 被打满，新连接 SYN 被内核丢弃，
+平台只见 SYN_SENT / WinError 10061，桥假死。相对旧生产桥**唯一代码差异**
+是把监听 backlog 从 5 提到 64；PORT=7801、DRY_RUN=False、
+CONFIRM_REJECT=True、所有端点与返回契约逐字不变。
+
+部署：在掘金终端用本文件内容覆盖 7801 策略 main.py，停启一次策略即可生效；
+平台侧已同步加上 /order 单会话串行锁与「每 15 笔停顿 30s」批量分批规则，
+三者配合避免连续大批量压垮桥/柜台。备份文件 goldminer_bridge_v2.py 同内容。
 
 用途：桥接本平台（tq-iquant-web）与掘金终端。协议与 live/bridge/iquant_bridge.py
 一致（HTTP JSON），平台 HttpBridgeDispatcher 零改动接入。
@@ -44,7 +54,7 @@ from gm.enum import (OrderSide_Buy, OrderSide_Sell, OrderType_Limit,
 # ====== 按你的掘金账户预填（长线法宝 · 仿真）======
 TOKEN = "ab689f1e127e2b5e684e30a6b07c9585f088d44a"
 ACCOUNT = "0e5343e4-765b-11ee-871e-00163e022aa6"
-STRATEGY_ID = "填入终端分配的策略ID"      # ← 掘金终端新建策略后替换
+STRATEGY_ID = "5d76af9c-d8eb-11f1-8c32-e073e7b517ad"      # ← 掘金终端新建策略后替换
 HOST = "127.0.0.1"
 PORT = 7801                              # 平台 goldminer.base_url 指向此端口
 DRY_RUN = False
@@ -1518,7 +1528,11 @@ def init(context):
         context.on_error_fun = on_error
     except Exception:  # noqa: BLE001
         pass
-    server = ThreadingHTTPServer((HOST, PORT), _Handler)
+    class _Backlog64Server(ThreadingHTTPServer):
+        request_queue_size = 64
+        allow_reuse_address = True
+
+    server = _Backlog64Server((HOST, PORT), _Handler)
     server.daemon_threads = True
     t = threading.Thread(target=server.serve_forever, daemon=True)
     t.start()
