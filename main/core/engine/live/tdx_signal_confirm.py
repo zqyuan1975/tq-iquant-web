@@ -1102,7 +1102,7 @@ def _all_send_queue_precheck(rows: Sequence[Row],
        ``owned_baseline`` 且行账号与 ``account_id`` 一致）→ 允许放行，**先逐行
        点『取消』去重**，再点『全部发送』；
     2. 任一无法归属的陌生残留行（含账号读出但不一致）→ fail-closed，
-       退回逐行点『发送』（绝不连带发出他人单）；
+       fail-closed 整批不点（绝不连带发出他人单，也不退回逐行坐标点击）；
     3. 扣掉可归属残留后，待发送行数不得多于本批笔数。
 
     成功与否由点击后的队列清空验证（``_wait_queue_cleared``）判定。
@@ -2854,7 +2854,8 @@ class TdxSignalConfirmer:
         if left:
             logger.warning(
                 "tdx 交易信号：推送前点『全部取消』后仍有 %d 行待发送，"
-                "不清空不点『全部发送』（退回逐行点『发送』）", left)
+                "不清空也不点『全部发送』（fail-closed，等待清窗后重推；"
+                "绝不退回逐行点『发送』）", left)
             return (tuple(_row_fingerprint(r) for r in rows_after)
                     if rows_after else prints), QUEUE_BASELINE_RESIDUAL
         logger.info(
