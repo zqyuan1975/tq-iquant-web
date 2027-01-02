@@ -135,6 +135,37 @@ def dividend_codes(db) -> set:
     return {code for (code,) in db.query(SelectionWarehouseDividend.code).all()}
 
 
+def dividend_year_sums(db, codes) -> Dict[str, Dict[int, float]]:
+    """宽库分红行 → ``{code: {year: 年度合计}}``（解码 rows_blob）。
+
+    行格式与 ``fetch_dividends_from_actions`` 一致（``[ex_date, year, bonus]``，
+    bonus 已 round(6)），逐年合计不再二次舍入。供增量构建与 CA 侧
+    ``dividend_year_sums_from_actions`` 做年度合计对比。
+    """
+    codes = list(codes or [])
+    if not codes:
+        return {}
+    out: Dict[str, Dict[int, float]] = {}
+    for code, blob in (db.query(SelectionWarehouseDividend.code,
+                                SelectionWarehouseDividend.rows_blob)
+                       .filter(SelectionWarehouseDividend.code.in_(codes)).all()):
+        data = decode_json(blob) or []
+        sums: Dict[int, float] = {}
+        for item in data:
+            if not isinstance(item, (list, tuple)) or len(item) < 3:
+                continue
+            try:
+                year = int(item[1])
+                bonus = float(item[2])
+            except (TypeError, ValueError):
+                continue
+            if bonus > 0:
+                sums[year] = sums.get(year, 0.0) + bonus
+        if sums:
+            out[code] = sums
+    return out
+
+
 def fin_marks(db) -> Dict[str, tuple]:
     """code → (last_tag_time, last_announce_time)，供「财报是否需要重拉」判定。"""
     rows = (db.query(SelectionWarehouseFin.code,

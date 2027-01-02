@@ -240,6 +240,36 @@ def fetch_gp16(tq, codes: Sequence[str], as_of: date) -> Dict[str, Dict[str, flo
 
 
 # ---------------------------------------------------------------- dividend
+def dividend_year_sums_from_actions(db, as_of) -> Dict[str, Dict[int, float]]:
+    """``corporate_actions`` → ``{code: {year: 年度现金分红合计}}``。
+
+    与 ``fetch_dividends_from_actions`` 完全同口径（event_type=dividend、
+    ``ex_date<=as_of``、cash>0、按年聚合、round(6)），供增量构建判定
+    「哪些票的分红在 CA 侧有变化需要重拉」。一次全表聚合（数万行），
+    无变化的票零 TQ 取数开销。
+    """
+    from sqlalchemy import func  # noqa: F401 — 保留给潜在聚合改写
+    from core.models import CorporateAction
+
+    rows = (db.query(CorporateAction.code, CorporateAction.ex_date,
+                     CorporateAction.cash_per_share)
+            .filter(CorporateAction.event_type == "dividend",
+                    CorporateAction.cash_per_share.isnot(None),
+                    CorporateAction.ex_date <= as_of)
+            .order_by(CorporateAction.code, CorporateAction.ex_date).all())
+    events: Dict[str, Dict[int, float]] = {}
+    for code, ex_date, cash in rows:
+        value = _num(cash)
+        if value is None or value <= 0 or ex_date is None:
+            continue
+        by_year = events.setdefault(str(code), {})
+        by_year[ex_date.year] = by_year.get(ex_date.year, 0.0) + value
+    # 与 fetch_dividends_from_actions 相同：全年合计后一次 round(6)，
+    # 保证两边位级一致（中途逐步 round 会有 1e-6 级漂移）。
+    return {code: {year: round(total, 6) for year, total in by_year.items()}
+            for code, by_year in events.items()}
+
+
 def fetch_dividends_from_actions(db, codes: Sequence[str],
                                  as_of: date) -> List[Dict[str, Any]]:
     """从 ``corporate_actions`` 聚合现金分红 → ``selection_wh_dividend`` 行。

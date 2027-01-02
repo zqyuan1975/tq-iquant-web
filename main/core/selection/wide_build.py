@@ -109,6 +109,30 @@ def fin_needs_refresh(tag: Any, announce: Any, expected: str) -> bool:
     return (not _valid_day(tag)) or (not _valid_day(announce)) or str(tag) < expected
 
 
+def dividend_needs_refresh(code: str, *, mode: str, have: set,
+                           ca_year_sums: Optional[Dict[str, Dict[int, float]]] = None,
+                           wh_year_sums: Optional[Dict[str, Dict[int, float]]] = None
+                           ) -> bool:
+    """该票分红是否需要重拉（增量判据，2027-01-02 缺口修复）。
+
+    缺陷背景：旧判据是「宽库无分红行的票才拉」（``c not in have``）。
+    corporate_actions 由公司行为同步持续更新，但已有分红行的**老票新公告
+    分红后永远不会重拉**——红利池 div_streak/dp3 长期滞后，闸门按过期分红
+    判定。修复后判据升级为「CA 侧年度合计 != 宽库侧年度合计」（与
+    ``fetch_dividends_from_actions`` 同口径聚合），CA 无变化的票零取数开销。
+
+    ``ca_year_sums``/``wh_year_sums`` 缺省（None）时退回旧判据，保持向后兼容。
+    """
+    if mode == "full" or code not in have:
+        return True
+    if ca_year_sums is None:
+        return False
+    ca = ca_year_sums.get(code)
+    if ca is None:
+        return False
+    return ca != (wh_year_sums or {}).get(code)
+
+
 def expected_fin_tag(as_of: date) -> str:
     """按法定披露期限推算「此刻应已披露的最新报告期」（YYYYMMDD）。
 
@@ -376,7 +400,19 @@ def run_build(*, mode: str = DEFAULT_MODE,
 
             def phase_dividend() -> Dict[str, Any]:
                 have = set() if mode == "full" else store.dividend_codes(db)
-                slots = _slot_batches(universe, lambda c: c not in have, "dividend")
+                # 2027-01-02 缺口修复：增量判据从「无分红行」升级为「CA 年度
+                # 合计 != 宽库年度合计」。CA 侧一次全表聚合（不占 TQ），无变化
+                # 的票零取数开销；老票新公告分红当轮即重拉。
+                ca_sums = sources.dividend_year_sums_from_actions(db, as_of)
+                wh_sums = (store.dividend_year_sums(db, list(ca_sums))
+                           if ca_sums else {})
+
+                def need(code: str) -> bool:
+                    return dividend_needs_refresh(
+                        code, mode=mode, have=have,
+                        ca_year_sums=ca_sums, wh_year_sums=wh_sums)
+
+                slots = _slot_batches(universe, need, "dividend")
                 if slots:
                     store.plan_batches(
                         db, run_id=run_id, mode=mode, phase="dividend",
