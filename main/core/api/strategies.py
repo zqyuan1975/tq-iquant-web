@@ -240,6 +240,8 @@ class PortfolioCreate(BaseModel):
     intraday_granularity: str | None = None
     participation_max_days: int | None = None
     participation_min_slice_amount: float | None = None
+    # 缺有效分钟切片处置（None/fallback_open=旧行为；reject=拒绝开盘价兜底并顺延残量）
+    participation_zero_volume_policy: str | None = None
     # 层 1 sqrt 容量模型可选参数（None=未携带/不改；仅回测 capacity_model=sqrt 生效）
     capacity_impact_k: float | None = None
     capacity_daily_ratio_small: float | None = None
@@ -676,6 +678,10 @@ def _validate_portfolio(req: PortfolioCreate, db: Session) -> str | None:
     _p_min = getattr(req, "participation_min_slice_amount", None)
     if _p_min is not None and _p_min < 0:
         return f"participation_min_slice_amount 不能为负，收到 {_p_min}"
+    if getattr(req, "participation_zero_volume_policy", None) not in (
+            None, "fallback_open", "reject"):
+        return ("participation_zero_volume_policy 仅支持 fallback_open/reject"
+                "（None=不改），收到 %r" % getattr(req, "participation_zero_volume_policy", None))
     # 层 1 sqrt 容量模型可选参数（None=不改；范围与回测 run 级同一口径）
     _cap_err = validate_capacity_params(req)
     if _cap_err:

@@ -260,6 +260,9 @@ def serialize_portfolio(
             getattr(p, "participation_min_slice_amount", 20000)
             if getattr(p, "participation_min_slice_amount", None) is not None
             else 20000),
+        # NULL=旧行为 fallback_open；run 级显式值仍优先于本组合默认
+        "participation_zero_volume_policy": getattr(
+            p, "participation_zero_volume_policy", None),
         # 层 1 sqrt 容量模型可选参数：NULL=不覆盖引擎默认，原样回给前端
         "capacity_impact_k": (
             float(p.capacity_impact_k)
@@ -398,7 +401,8 @@ def _apply_portfolio_fields(p: PortfolioStrategy, req) -> None:
     for _name in ("daily_participation_enabled", "daily_participation_ratio",
                   "participation_bar_share", "participation_bar_volume_factor",
                   "intraday_granularity",
-                  "participation_max_days", "participation_min_slice_amount"):
+                  "participation_max_days", "participation_min_slice_amount",
+                  "participation_zero_volume_policy"):
         if _field_sent(req, _name) and getattr(req, _name, None) is not None:
             setattr(p, _name, getattr(req, _name))
     # 层 1 sqrt 容量模型可选参数（None=未携带→不动已有值；显式值按值落库）

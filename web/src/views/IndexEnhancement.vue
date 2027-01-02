@@ -536,6 +536,7 @@ import {
   type IndexEnhanceConfig, type IndexEnhanceConfigInput, type IndexEnhancePreset,
   type IndexEnhanceRun, type PortfolioItem,
 } from '../api'
+import { shanghaiToday } from '../utils/shanghaiDate'
 
 const PRESET_TIERS: [string, number][] = [['9:1', 0.9], ['8:2', 0.8], ['7.5:2.5', 0.75], ['7:3', 0.7]]
 // 仅作风险预算定位说明，不展示探针收益数字（探针未含 PIT/涨跌停/仓位约束，不可作线上预期）
@@ -595,7 +596,7 @@ const editingId = ref<number | null>(null)
 
 const runForm = reactive({
   start_date: '2021-01-04',
-  end_date: '2026-12-18',
+  end_date: shanghaiToday(),
 })
 const emptyConfig = (): IndexEnhanceConfigInput => ({
   name: '', portfolio_strategy_id: 0, index_code: '000905',

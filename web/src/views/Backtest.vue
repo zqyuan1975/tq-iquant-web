@@ -54,6 +54,7 @@ import TableToolbar from '../components/TableToolbar.vue'
 import TablePager from '../components/TablePager.vue'
 import { onNavReselect } from '../utils/navReselect'
 import { gatePauseText } from '../utils/tqGatePause'
+import { shanghaiToday } from '../utils/shanghaiDate'
 import { useBacktestTheme } from '../composables/backtest/useBacktestTheme'
 import { useBacktestFormat } from '../composables/backtest/useBacktestFormat'
 import { useBacktestCapitalPool } from '../composables/backtest/useBacktestCapitalPool'
@@ -1762,7 +1763,7 @@ async function resumePairingHealthAction() {
   if (!detail) return
   const reason = prompt('恢复理由（必填）：')
   if (!reason || !reason.trim()) return
-  const validUntil = prompt('恢复有效期（可选，如 2026-12-31）：') || undefined
+  const validUntil = prompt(`恢复有效期（可选，如 ${shanghaiToday().slice(0, 4)}-12-31）：`) || undefined
   pairingHealthBusy.value = true
   try {
     pairingHealth.value = await resumePairingHealth(

@@ -111,6 +111,9 @@ class PortfolioStrategy(Base):
     #                                再顺延一个交易日；1 = 只在信号次日；0=不限）
     #   participation_min_slice_amount 单笔切片最小金额（默认 2 万元，避免最低佣金
     #                                把过碎切片的成本打爆）
+    #   participation_zero_volume_policy 缺有效分钟切片处置（NULL/fallback_open=
+    #                                旧行为按当日开盘价单笔兜底；reject=拒绝兜底、
+    #                                记事件并顺延残量；run 级显式值优先）
     daily_participation_enabled = Column(
         Boolean, default=False, server_default="0", nullable=False)
     daily_participation_ratio = Column(
@@ -125,6 +128,7 @@ class PortfolioStrategy(Base):
         Integer, default=2, server_default="2", nullable=False)
     participation_min_slice_amount = Column(
         Numeric(15, 2), default=20000, server_default="20000.00", nullable=False)
+    participation_zero_volume_policy = Column(String(20), nullable=True)
     # 层 1 sqrt 容量模型可选参数（2026-12-27，全部 NULL=跟随引擎默认；仅
     # capacity_model=sqrt 时生效，linear 旧口径逐位不变）。组合级默认值，
     # 回测弹窗 run 级显式值优先。与每日参与率二选一，不叠加双预算。

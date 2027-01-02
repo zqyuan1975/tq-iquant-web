@@ -164,6 +164,11 @@ const INTRADAY_GRANULARITIES = [
   { value: '5m', label: '5 分钟（读取 .lc5，默认）' },
   { value: '1m', label: '1 分钟（读取 .lc1）' },
 ]
+// 缺有效分钟切片处置（组合级默认；回测弹窗 run 级显式值优先）
+const ZERO_VOLUME_POLICIES = [
+  { value: 'fallback_open', label: '按当日开盘价单笔兜底（默认，旧行为）' },
+  { value: 'reject', label: '拒绝兜底并顺延残量（可选严格档）' },
+]
 // sqrt 容量模型 v3 冲击分母口径：前 5 日均量严格不含当日（无前视）
 const CAPACITY_VOLUME_CALIBERS = [
   { value: 'prev5d_avg', label: '前 5 日均量（无前视，默认）' },
@@ -313,6 +318,7 @@ const PORTFOLIO_GROUPS: { title: string; hint?: string; fields: FieldMeta[] }[] 
     { key: 'intraday_granularity', label: '日内成交粒度（仅回测）', span: 1, type: 'select', options: 'intradayGranularities', showIf: { key: 'daily_participation_enabled', equals: true }, hint: '5 分钟（.lc5，默认）/ 1 分钟（.lc1）。该日缺对应分钟文件时退化为「按当日开盘价单笔成交」并在回测告警里列出日期。仅回测生效，实盘会话不读。' },
     { key: 'participation_max_days', label: '残量最大顺延（交易日，仅回测）', span: 1, type: 'number', placeholder: '2', showIf: { key: 'daily_participation_enabled', equals: true }, hint: '按「信号产生后共成交几天」计：1=只在信号次日成交（当日没做完即作废）；2=信号次日 + 再顺延一个交易日（默认）；0=不限（仍受在途单 20 个交易日上限兜底）。只有整日零量（停牌）不计入天数；缺分钟数据的退化日与脏根日按正常交易日计入。仅回测生效，实盘会话不读。' },
     { key: 'participation_min_slice_amount', label: '单笔切片最小金额（元，仅回测）', span: 1, type: 'number', placeholder: '20000', showIf: { key: 'daily_participation_enabled', equals: true }, hint: '低于该金额的切片不切（攒到后续 bar）；剩余量本身不足该金额时一次成交。用途：避免切片过碎被「最低佣金 5 元」把成本打爆。默认 2 万元。仅回测生效，实盘会话不读。' },
+    { key: 'participation_zero_volume_policy', label: '缺分钟切片处置（仅回测）', span: 1, type: 'select', options: 'zeroVolumePolicies', showIf: { key: 'daily_participation_enabled', equals: true }, hint: '当日无有效分钟切片时：默认按当日开盘价单笔兜底（旧行为）；选「拒绝兜底」则不按开盘价名义拆单成交，落 participation_zero_volume_reject 事件并把残量顺延（超顺延天数作废）。回测弹窗 run 级显式值优先于本组合默认。仅回测生效，实盘会话不读。' },
   ]},
   { title: '仓位与现金管理', fields: [
     { key: 'position_sizing', label: '仓位模型', span: 2, type: 'select', options: 'positionSizings', hint: '动态=按组合当前总净值分配资金；固定=按初始资金（旧行为）' },
@@ -504,6 +510,7 @@ function emptyPortfolioForm(): Record<string, any> {
     intraday_granularity: '5m',
     participation_max_days: 2,
     participation_min_slice_amount: 20000,
+    participation_zero_volume_policy: 'fallback_open',
     // sqrt 容量模型 v3（仅回测压测档）：留空=组合不覆盖，后端按生效默认解析
     capacity_impact_k: null,
     capacity_daily_ratio_small: null,
@@ -976,6 +983,7 @@ async function openEditPortfolio(p: PortfolioItem) {
     intraday_granularity: detail.intraday_granularity || '5m',
     participation_max_days: detail.participation_max_days ?? 2,
     participation_min_slice_amount: detail.participation_min_slice_amount ?? 20000,
+    participation_zero_volume_policy: detail.participation_zero_volume_policy || 'fallback_open',
     // sqrt 容量模型 v3：NULL 原样回显为空（留空=不覆盖），老后端无字段亦为空
     capacity_impact_k: detail.capacity_impact_k ?? null,
     capacity_daily_ratio_small: detail.capacity_daily_ratio_small ?? null,
@@ -1279,6 +1287,7 @@ function optionsOf(src: string | undefined, pid?: number) {
   if (src === 'liquidityCalibers') return LIQUIDITY_CALIBERS.map(s => ({ value: s.value, label: s.label }))
   if (src === 'slippageCalibers') return SLIPPAGE_CALIBERS.map(s => ({ value: s.value, label: s.label }))
   if (src === 'intradayGranularities') return INTRADAY_GRANULARITIES.map(s => ({ value: s.value, label: s.label }))
+  if (src === 'zeroVolumePolicies') return ZERO_VOLUME_POLICIES.map(s => ({ value: s.value, label: s.label }))
   if (src === 'capacityVolumeCalibers') return CAPACITY_VOLUME_CALIBERS.map(s => ({ value: s.value, label: s.label }))
   if (src === 'industryGateModes') return INDUSTRY_GATE_MODES.map(s => ({ value: s.value, label: s.label }))
   if (src === 'openRankModes') return [

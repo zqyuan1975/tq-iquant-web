@@ -17,6 +17,7 @@ from core.config import load_config
 from core.db import get_db
 from core.models import BacktestRecord, PortfolioStrategy
 from core.engine.capacity import validate_capacity_params
+from core.engine.live.timing import today_shanghai
 from core.engine.market_gate import MarketGateUnavailableError
 from core.services import backtest_cancel
 from core.services.html_report import build_html_report
@@ -634,7 +635,7 @@ def compare_pool_robustness(req: PoolCompareRequest, db: Session = Depends(get_d
     if req.start_date >= req.end_date:
         return err(400, f"开始日期必须早于结束日期，收到 {req.start_date} ~ {req.end_date}")
     # 未来日期 TQ 拉不到行情：提前拦截，避免每池各跑一轮才失败（多池耗时放大）
-    today = date.today()
+    today = today_shanghai()
     if req.start_date > today:
         return err(400, f"开始日期不可在未来，收到 {req.start_date}（今天 {today}）")
     if req.end_date > today:
@@ -739,7 +740,7 @@ def _validate_backtest_request(req: BacktestRequest,
     校验复权模式取值；ps 非空时校验 equity_cap 与组合初始资金的量级。"""
     if req.start_date >= req.end_date:
         return f"开始日期必须早于结束日期，收到 {req.start_date} ~ {req.end_date}"
-    today = date.today()
+    today = today_shanghai()
     if req.start_date > today:
         return f"开始日期不可在未来，收到 {req.start_date}（今天 {today}）"
     if req.end_date > today:
@@ -883,7 +884,7 @@ def _validate_multi_request(req: MultiBacktestRequest) -> Optional[str]:
         return "portfolio_strategy_ids 不可重复"
     if req.start_date >= req.end_date:
         return f"开始日期必须早于结束日期，收到 {req.start_date} ~ {req.end_date}"
-    today = date.today()
+    today = today_shanghai()
     if req.start_date > today:
         return f"开始日期不可在未来，收到 {req.start_date}（今天 {today}）"
     if req.end_date > today:
@@ -1019,7 +1020,7 @@ def _validate_walk_forward_request(req: WalkForwardRequest) -> Optional[str]:
     """WF 请求校验，返回错误消息或 None（通过）。"""
     if req.start_date >= req.end_date:
         return f"开始日期必须早于结束日期，收到 {req.start_date} ~ {req.end_date}"
-    today = date.today()
+    today = today_shanghai()
     if req.start_date > today:
         return f"开始日期不可在未来，收到 {req.start_date}（今天 {today}）"
     if req.end_date > today:
@@ -1109,7 +1110,7 @@ def _validate_param_perturb_request(req: ParamPerturbRequest) -> Optional[str]:
     """微扰请求校验，返回错误消息或 None（通过）。"""
     if req.start_date >= req.end_date:
         return f"开始日期必须早于结束日期，收到 {req.start_date} ~ {req.end_date}"
-    today = date.today()
+    today = today_shanghai()
     if req.start_date > today:
         return f"开始日期不可在未来，收到 {req.start_date}（今天 {today}）"
     if req.end_date > today:

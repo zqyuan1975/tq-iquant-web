@@ -868,6 +868,14 @@ const signalsTotal = ref(0)
 const accountSnapshots = ref<Record<number, any>>({})
 // 交易日历来源/退化状态（详情接口 trading_calendar；仅聚焦会话拉取，不额外轮询）
 const calendarStatus = ref<Record<number, any>>({})
+/** 内置官方休市表已收录年份（来自后端 trading_calendar.builtin_years，不硬编码年份）。 */
+const builtinClosureYearsText = computed(() => {
+  const years = new Set<string>()
+  for (const cal of Object.values(calendarStatus.value || {})) {
+    for (const y of (cal?.builtin_years || [])) years.add(String(y))
+  }
+  return years.size ? [...years].sort().join('、') + ' 年' : ''
+})
 // 真实账户总资产 vs 虚拟净值（详情接口 equity_check；>20% 后端已告警一次）
 const equityChecks = ref<Record<number, any>>({})
 // 通道在线态（会话详情 bridge_online）：null=未知（未运行/未取到）。15s 轮询，
@@ -6645,8 +6653,8 @@ onUnmounted(() => {
             <p class="guide-note">· 同一资金账号禁止挂两个会话。</p>
             <p class="guide-note">· 同花顺真实账户操作请先小单验证。</p>
             <p class="guide-note">· 佣金/印花税按柜台真实回报记账；下单前费用为估算。</p>
-            <p class="guide-note">· 内置休市表目前只覆盖 2026 年；2027 年及以后无权威日历时按工作日 fail-open
-              并在启动时打 WARNING，需在交易所公布休市安排后补表。</p>
+            <p class="guide-note">· 交易日历优先取行情通道/掘金桥权威交易日，全部不可用时退化为内置官方休市表<template v-if="builtinClosureYearsText">（已收录 {{ builtinClosureYearsText }}）</template>；超出收录年份且无权威日历时按工作日 fail-open
+              并在启动时打 WARNING，需在交易所公布次年休市安排后补表。</p>
             <p class="guide-note">· <b>前端生效</b>：前端改动需 npm run build 重建 web/dist 才生效
               （FastAPI 直接托管 dist，无需重启后端）。</p>
           </div>

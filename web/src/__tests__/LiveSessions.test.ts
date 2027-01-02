@@ -4504,4 +4504,26 @@ describe('LiveSessions.vue 实盘工作台明细列表统一折叠（默认 5 �
     expect(orderRows()).toBe(7)
     w.unmount()
   })
+
+  it('配置指南风险提示按后端内置休市表年份动态展示，不误报 2027 无权威日历', async () => {
+    ;(getLiveSessions as any).mockResolvedValue([runningSession])
+    ;(getLiveSession as any).mockResolvedValue({
+      account_snapshot: null,
+      trading_calendar: {
+        degraded: false,
+        builtin_years: [2026, 2027],
+        builtin_half_day_years: [2026, 2027],
+        years: {},
+      },
+    })
+    const w = mount(LiveSessions)
+    await flushPromises()
+    await w.find('[data-field="live-guide-toggle"]').trigger('click')
+    await flushPromises()
+    const guide = w.text()
+    expect(guide).not.toContain('内置休市表目前只覆盖 2026 年')
+    expect(guide).not.toContain('2027 年及以后无权威日历')
+    expect(guide).toContain('已收录 2026、2027 年')
+    w.unmount()
+  })
 })

@@ -1981,3 +1981,50 @@ describe('Portfolios.vue — sqrt 容量模型参数（组合级默认，可选�
     w.unmount()
   })
 })
+
+describe('Portfolios.vue — 组合级缺分钟切片处置（严格档）', () => {
+  it('参与率开启时展示组合级默认下拉，选择 reject 后提交落库', async () => {
+    ;(getPortfolioDetail as any).mockResolvedValue({
+      ...mockPortfolios[0],
+      daily_participation_enabled: true,
+      participation_zero_volume_policy: 'reject',
+    })
+    ;(updatePortfolio as any).mockResolvedValue({ id: 1 })
+    const w = mount(Portfolios)
+    await flushPromises()
+    await w.findAll('button').find(b => b.text() === '编辑')!.trigger('click')
+    await flushPromises()
+
+    const sel = w.find('select[data-field="participation_zero_volume_policy"]')
+    expect(sel.exists()).toBe(true)
+    expect((sel.element as HTMLSelectElement).value).toBe('reject')
+
+    await sel.setValue('fallback_open')
+    await w.find('.modal-actions button.btn-primary').trigger('click')
+    await flushPromises()
+    const arg = (updatePortfolio as any).mock.calls[0][1]
+    expect(arg.participation_zero_volume_policy).toBe('fallback_open')
+    w.unmount()
+  })
+
+  it('老组合无该列时按默认 fallback_open 展示并回写', async () => {
+    ;(getPortfolioDetail as any).mockResolvedValue({
+      ...mockPortfolios[0],
+      daily_participation_enabled: true,
+      participation_zero_volume_policy: null,
+    })
+    ;(updatePortfolio as any).mockResolvedValue({ id: 1 })
+    const w = mount(Portfolios)
+    await flushPromises()
+    await w.findAll('button').find(b => b.text() === '编辑')!.trigger('click')
+    await flushPromises()
+
+    expect((w.find('select[data-field="participation_zero_volume_policy"]')
+      .element as HTMLSelectElement).value).toBe('fallback_open')
+    await w.find('.modal-actions button.btn-primary').trigger('click')
+    await flushPromises()
+    expect((updatePortfolio as any).mock.calls[0][1].participation_zero_volume_policy)
+      .toBe('fallback_open')
+    w.unmount()
+  })
+})

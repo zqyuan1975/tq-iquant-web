@@ -156,6 +156,23 @@ def test_pit_effective_day_defaults_to_shanghai_today(monkeypatch):
     assert sps._today() == _SHANGHAI_TODAY
 
 
+def test_backtest_future_date_check_uses_shanghai_today(monkeypatch):
+    """回测未来日期校验按上海自然日，UTC 部署机跨年零点不差一年。"""
+    from core.api import backtest as api_bt
+
+    monkeypatch.setattr(api_bt, "today_shanghai", lambda: _SHANGHAI_TODAY, raising=False)
+    req = api_bt.BacktestRequest(
+        portfolio_strategy_id=1, name="tz", start_date=date(2026, 12, 20),
+        end_date=_SHANGHAI_TODAY,
+    )
+    assert api_bt._validate_backtest_request(req) is None
+    req_future = api_bt.BacktestRequest(
+        portfolio_strategy_id=1, name="tz", start_date=date(2026, 12, 20),
+        end_date=_SHANGHAI_TODAY + timedelta(days=1),
+    )
+    assert "结束日期不可在未来" in (api_bt._validate_backtest_request(req_future) or "")
+
+
 def test_chan_holdings_evaluate_defaults_to_shanghai_today(db, monkeypatch):
     from core.chan import chan_holdings_service as chs
 

@@ -1,5 +1,6 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
+import { shanghaiToday } from '../utils/shanghaiDate'
 
 const mocks = vi.hoisted(() => ({
   getIndexEnhanceConfigs: vi.fn(),
@@ -272,7 +273,7 @@ describe('IndexEnhancement — 指增配置与编排', () => {
     await w.find('[data-test="ie-run-batch"]').trigger('click')
     await flushPromises()
     expect(mocks.runIndexEnhanceBatch).toHaveBeenCalledWith({
-      config_ids: [10, 11, 12, 13], start_date: '2021-01-04', end_date: '2026-12-18',
+      config_ids: [10, 11, 12, 13], start_date: '2021-01-04', end_date: shanghaiToday(),
     })
     const cmp = w.find('[data-test="ie-compare-panel"]')
     expect(cmp.exists()).toBe(true)
@@ -328,7 +329,7 @@ describe('IndexEnhancement — 指增配置与编排', () => {
     await w.find('[data-test="ie-run-batch"]').trigger('click')
     await flushPromises()
     expect(mocks.runIndexEnhanceBatch).toHaveBeenCalledWith({
-      config_ids: [21, 20, 22, 23], start_date: '2021-01-04', end_date: '2026-12-18',
+      config_ids: [21, 20, 22, 23], start_date: '2021-01-04', end_date: shanghaiToday(),
     })
     w.unmount()
   })

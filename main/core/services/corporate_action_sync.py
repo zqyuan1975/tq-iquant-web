@@ -33,6 +33,8 @@ from typing import Callable, Dict, Iterable, List, Optional, Set
 
 from sqlalchemy.orm import Session
 
+from core.engine.live.timing import now_shanghai
+
 logger = logging.getLogger(__name__)
 
 #: 配股标记：出现即代表「该事件存在但本批不接入账」，供报表/核对检索。
@@ -360,7 +362,7 @@ def _mark_coverage(code: str, status: str, window=("", ""),
         data[code] = {
             "status": status,
             "window": list(window or ("", "")),
-            "checked_at": datetime.now().isoformat(timespec="seconds"),
+            "checked_at": now_shanghai().isoformat(timespec="seconds"),
         }
         _write_coverage(data, path)
     except OSError:
@@ -533,7 +535,7 @@ def missing_coverage_codes(db: Session, codes: Iterable[str]) -> List[str]:
 
 
 #: 时钟（测试可 monkeypatch）：_last_settled_trade_day 的「当下」
-_CLOCK = datetime.now
+_CLOCK = now_shanghai
 
 
 def _last_settled_trade_day(now_fn=None) -> date:
@@ -702,7 +704,7 @@ def in_trading_blackout(now: Optional[datetime] = None) -> bool:
 
     非交易日没有实盘交易，允许补数；交易日判定失败时按交易时段处理（保守）。
     """
-    now = now or datetime.now()
+    now = now or now_shanghai()
     cur = now.hour * 60 + now.minute
     if not (TRADING_BLACKOUT_START_MIN <= cur <= TRADING_BLACKOUT_END_MIN):
         return False
@@ -721,7 +723,7 @@ def startup_readonly_check(session_factory=None,
     只读 ``corporate_actions`` / 覆盖清单，结果写 ``corporate_actions_startup_check.json``
     并打一条 INFO 日志；失败也只写状态文件，绝不阻断启动。
     """
-    now = now or datetime.now()
+    now = now or now_shanghai()
     factory = session_factory
     if factory is None:
         from core.db import SessionLocal
@@ -812,7 +814,7 @@ def _try_file_lock(owner: str) -> bool:
     token = "%d-%d" % (os.getpid(), int(time.time() * 1000))
     body = json.dumps({
         "pid": os.getpid(), "token": token, "owner": owner,
-        "at": datetime.now().isoformat(timespec="seconds"),
+        "at": now_shanghai().isoformat(timespec="seconds"),
     }, ensure_ascii=False)
     for attempt in range(2):
         try:
@@ -917,7 +919,7 @@ def record_sync_state(trigger: str, status: str, result: Optional[dict] = None,
     ``trigger``：startup（启动补数）/ scheduled（定时）/ manual（手工）；
     ``duration_seconds`` 与 ``reason`` 一并落状态与历史，满足「写入动作留审计」。
     """
-    now = now or datetime.now()
+    now = now or now_shanghai()
     prev = read_sync_state(path)
     result = result or {}
     failed = list(result.get("failed") or [])
@@ -1188,7 +1190,7 @@ def coverage_summary(db: Session, pool_ids: Optional[Iterable[int]] = None) -> d
         "startup_check": read_startup_check(),
         "history": read_sync_history(limit=10),
         "scheduler": scheduler_view,
-        "generated_at": datetime.now().isoformat(timespec="seconds"),
+        "generated_at": now_shanghai().isoformat(timespec="seconds"),
     }
 
 
