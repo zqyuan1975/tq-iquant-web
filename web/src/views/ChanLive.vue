@@ -223,10 +223,20 @@ async function refreshData() {
   }
 }
 
+/** 上海墙上时间（Asia/Shanghai）：本机时区无关，按 +08:00 折算后用本地 get* 读取 */
+function shanghaiDate(): Date {
+  const now = new Date()
+  return new Date(now.getTime() + (now.getTimezoneOffset() + 480) * 60000)
+}
+function shanghaiToday(): string {
+  const d = shanghaiDate()
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+
 const sheets = ref<ChanSheet[]>([])
 const holdings = ref<ChanHoldingRow[]>([])
 const holdingsMeta = ref<{ asof: string; market_drop: number | null; note?: string } | null>(null)
-const holdingsAsOf = ref(new Date().toISOString().slice(0, 10))
+const holdingsAsOf = ref(shanghaiToday())
 const fillTarget = ref<ChanSheet | null>(null)
 const fillForm = ref({ filled_qty: 0, filled_price: 0, broker_order_id: '' })
 const errorMsg = ref('')
@@ -451,10 +461,7 @@ watch([engine, mode], () => { loadEngineStatus() })
 
 // 生成端表单：数值全部由服务端按 vendored v1.2 重算，这里只是输入采集
 function shanghaiNow(): string {
-  // 中国用户本机时区即上海；浏览器按 UTC 显示时按 +8 换算，与后端 now_shanghai 同口径
-  const now = new Date()
-  const local = new Date(now.getTime() + (now.getTimezoneOffset() + 480) * 60000)
-  return local.toTimeString().slice(0, 5)
+  return shanghaiDate().toTimeString().slice(0, 5)
 }
 
 // 投研信号 → 实盘建单深链预填（window.location.search，不依赖路由注入，兼容单测挂载）
@@ -464,7 +471,7 @@ const _prefill = Object.fromEntries(
     : [])
 const _prefillSignal = String(_prefill.signal || '')
 const form = ref({
-  trade_date: String(_prefill.date || new Date().toISOString().slice(0, 10)),
+  trade_date: String(_prefill.date || shanghaiToday()),
   now_time: shanghaiNow(),  // 铁律买入时段闸：仅 OPEN/ADD 校验
   code: String(_prefill.code || ''), name: String(_prefill.name || ''),
   signal_name: ['CHAN_B1', 'CHAN_B2', 'CHAN_B2C', 'CHAN_B3'].includes(_prefillSignal)
@@ -571,11 +578,16 @@ async function doFix() {
   if (!fixTarget.value) return
   reconcileBusy.value = true
   try {
+    // 修正必须复读「产生该差异的那次对账」所用引擎/模式，否则会读错柜台持仓
+    const last = reconcile.value?.last_result as
+      { engine?: string; mode?: string } | null | undefined
     const r = await fixChanReconcile({
       code: fixTarget.value.code,
       operator: fixForm.value.operator.trim(),
       reason: fixForm.value.reason.trim(),
       price: fixForm.value.price ? Number(fixForm.value.price) : undefined,
+      engine: last?.engine || engine.value,
+      mode: last?.mode || mode.value,
     })
     notice.value = r.applied
       ? `已按柜台为准修正 ${r.code}：${r.chan_before} → ${r.broker_after} 股（命令单 #${r.sheet_id}）`

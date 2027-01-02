@@ -683,6 +683,7 @@ export async function runChanReconcile(req: { engine?: string; mode?: string } =
 
 export async function fixChanReconcile(req: {
   code: string; operator: string; reason: string; price?: number
+  engine?: string; mode?: string
 }) {
   const res = await api.post<ApiResponse<{
     ok: boolean; applied?: boolean; code?: string; sheet_id?: number

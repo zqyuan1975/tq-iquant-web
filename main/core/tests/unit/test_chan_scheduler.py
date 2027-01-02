@@ -578,3 +578,20 @@ def test_stop_line_persists_and_never_moves_down(monkeypatch, tmp_path):
              "entry_price": 80.0, "quantity": 400}]
     hs.run_holdings_stateful(pos3, asof="2026-11-30")
     assert seen2["stop_line"] == 0.0
+
+
+def test_signal_name_of_maps_class2_buy_before_plain_buy():
+    """中文买点→命令单信号名：类二买含「二买」子串，必须先匹配类二买。
+
+    后端自动建单与前端「投研→实盘」深链共用同一口径；CHAN_B2C 对应
+    chan_holdings_service._BUY_TYPE_CN 的「类二买」，降级成 CHAN_B2 会把
+    辅助买点错标为主买点。
+    """
+    from core.chan.chan_scheduler import _signal_name_of
+
+    assert _signal_name_of("一买+Spring") == "CHAN_B1"
+    assert _signal_name_of("二买+LPS") == "CHAN_B2"
+    assert _signal_name_of("类二买+SOS") == "CHAN_B2C"
+    assert _signal_name_of("三买") == "CHAN_B3"
+    assert _signal_name_of("CHAN_B2C") == "CHAN_B2C"
+    assert _signal_name_of(None) == "CHAN_B2"

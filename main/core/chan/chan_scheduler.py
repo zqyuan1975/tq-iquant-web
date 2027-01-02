@@ -51,8 +51,10 @@ MIN30_RETRY_TIMES: Tuple[Tuple[int, int], ...] = ((15, 20), (20, 30))
 #: 覆盖实盘订阅标的，不预热 → 当日无 30m 根 → 永远「无确认」。
 MIN30_PREWARM_TIMES: Tuple[Tuple[int, int], ...] = ((14, 15),)
 
-_BUY_SIGNAL_MAP = (("一买", "CHAN_B1"), ("二买", "CHAN_B2"),
-                   ("类二买", "CHAN_B2C"), ("三买", "CHAN_B3"))
+#: 中文买点 → 命令单 signal_name（顺序即优先级：「类二买」含「二买」子串，必须排在前面）
+_BUY_SIGNAL_MAP = (("类二买", "CHAN_B2C"), ("一买", "CHAN_B1"),
+                   ("二买", "CHAN_B2"), ("三买", "CHAN_B3"))
+_BUY_SIGNAL_CODES = frozenset({"CHAN_B1", "CHAN_B2", "CHAN_B2C", "CHAN_B3"})
 
 _lock = threading.Lock()
 _thread: Optional[threading.Thread] = None
@@ -348,8 +350,11 @@ def compute_candidates(now: datetime) -> List[Dict[str, Any]]:
 
 
 def _signal_name_of(buy_signal: str) -> str:
+    raw = str(buy_signal or "").strip()
+    if raw.upper() in _BUY_SIGNAL_CODES:
+        return raw.upper()
     for key, name in _BUY_SIGNAL_MAP:
-        if key in str(buy_signal or ""):
+        if key in raw:
             return name
     return "CHAN_B2"
 

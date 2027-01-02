@@ -1475,16 +1475,30 @@ function gotoSignals(code: string) {
 // 同一只不重复加载；后端另有历史日期 HTML 缓存（按 code+date）。
 const chartCode = ref('')
 let chartTimer: number | null = null
+/** 中文买点 → 命令单 signal_name：与后端 chan_scheduler._signal_name_of 同口径。
+ *  「类二买」含「二买」子串，必须排在「二买」之前，否则辅助买点会被降级为主买点。 */
+const BUY_SIGNAL_TO_CODE: ReadonlyArray<[string, string]> = [
+  ['类二买', 'CHAN_B2C'], ['一买', 'CHAN_B1'], ['二买', 'CHAN_B2'], ['三买', 'CHAN_B3'],
+]
+const BUY_SIGNAL_CODES = new Set(['CHAN_B1', 'CHAN_B2', 'CHAN_B2C', 'CHAN_B3'])
+function toChanSignalCode(raw: unknown): string {
+  const s = String(raw || '').trim()
+  if (BUY_SIGNAL_CODES.has(s.toUpperCase())) return s.toUpperCase()
+  for (const [key, code] of BUY_SIGNAL_TO_CODE) {
+    if (s.includes(key)) return code
+  }
+  return 'CHAN_B2'
+}
+
 /** 投研信号 → 实盘命令单深链：把日期/代码/买点/收盘价带到「缠论实盘」预填，
  *  执行仍走实盘侧纪律闸与引擎校验，不绕过任何风控。 */
 function toChanLive(r: ChanSignalRow) {
   if (!router) return
-  const sig = String(r.buy_signal || r.buy_action || '')
   router.push({
     path: '/chan-live',
     query: {
       code: r.code, name: r.name || '', date: r.date,
-      signal: /^CHAN_B[123]/i.test(sig) ? sig.toUpperCase() : 'CHAN_B2',
+      signal: toChanSignalCode(r.buy_signal || r.buy_action),
       close: String(r.close ?? ''),
     },
   })

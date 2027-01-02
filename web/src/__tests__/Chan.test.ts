@@ -191,6 +191,10 @@ vi.mock('../api/chan', () => ({
      failed_count: 0, by_reason_text: {}, elapsed_s: 0.1,
    }),
    getChanHoldingsCurve: vi.fn().mockResolvedValue({ rows: [] }),
+   getChanHoldings: vi.fn().mockResolvedValue({ rows: [], asof: '', note: '' }),
+   getChanReconcile: vi.fn().mockResolvedValue({ last_run_at: null, open: [], fix_min_days: 2 }),
+   runChanReconcile: vi.fn().mockResolvedValue({ ok: true, n_diff: 0 }),
+   fixChanReconcile: vi.fn().mockResolvedValue({ ok: true, applied: false }),
    // 复盘第七节：当前接入账户持仓（默认历史口径，避免影响既有用例）
    getChanAccountHoldings: vi.fn().mockResolvedValue({
      date: '2026-11-25', today: '2026-12-02', is_current: false, mode: 'archive',
@@ -681,6 +685,33 @@ describe('ChanReview.vue — 缠论投研页', () => {
       path: '/chan-live',
       query: expect.objectContaining({ code: '000001', signal: 'CHAN_B2' }),
     }))
+  })
+
+  it('「建单」深链保留中文买点语义（类二买不被降级为二买）', async () => {
+    const cases = [
+      ['一买+Spring', 'CHAN_B1'],
+      ['二买+LPS', 'CHAN_B2'],
+      ['类二买+SOS', 'CHAN_B2C'],
+      ['三买+突破', 'CHAN_B3'],
+    ] as const
+    for (const [buySignal, expected] of cases) {
+      routerMock.push.mockClear()
+      vi.mocked(getChanSignals).mockResolvedValueOnce({
+        date: '2026-11-25',
+        rows: [{ code: '000001', name: '平安银行', date: '2026-11-25', close: 11.2,
+                 buy_signal: buySignal, buy_action: '买入' }],
+      } as never)
+      const w = mount(ChanReview)
+      await flushPromises()
+      await w.findAll('.tabs .btn')[1].trigger('click')
+      await flushPromises()
+      await w.find('[data-test="chan-to-live"]').trigger('click')
+      expect(routerMock.push).toHaveBeenCalledWith(expect.objectContaining({
+        path: '/chan-live',
+        query: expect.objectContaining({ code: '000001', signal: expected }),
+      }))
+      w.unmount()
+    }
   })
 
   it('缠论实盘页按 URL 查询参数预填投研信号', async () => {
@@ -1402,6 +1433,51 @@ describe('ChanLive.vue — 缠论实盘页', () => {
     await flushPromises()
     expect((w.find('.drill-overlay').element as HTMLElement).style.display).not.toBe('none')
     expect(vi.mocked(getChanDrill).mock.calls.length).toBe(calls)
+  })
+
+  it('以柜台为准修正沿用对账时的引擎与模式（不回退默认引擎）', async () => {
+    const { getChanReconcile, fixChanReconcile } = await import('../api/chan')
+    vi.mocked(getChanReconcile).mockResolvedValue({
+      last_run_at: '2026-12-02T15:10:00', fix_min_days: 2,
+      last_result: { ok: true, engine: 'iquant', mode: 'live', n_diff: 1 },
+      open: [{ code: '000001', name: '平安银行', kind: 'missing_in_chan',
+               kind_text: '柜台多余', chan_qty: 0, broker_qty: 500, diff: 500,
+               days: 3, allow_fix: true }],
+    } as never)
+    vi.mocked(fixChanReconcile).mockResolvedValueOnce({
+      ok: true, applied: true, code: '000001',
+      chan_before: 0, broker_after: 500, sheet_id: 88,
+    } as never)
+    const w = mount(ChanLive)
+    await flushPromises()
+    await w.findAll('button').find(b => b.text() === '以柜台为准修正')!.trigger('click')
+    await flushPromises()
+    const inputs = w.findAll('.modal-mask input')
+    await inputs[0].setValue('张三')
+    await inputs[2].setValue('柜台已成交但回执未回填')
+    await w.findAll('.modal-mask button').find(b => b.text() === '确认修正')!.trigger('click')
+    await flushPromises()
+    expect(fixChanReconcile).toHaveBeenCalledWith(expect.objectContaining({
+      code: '000001', operator: '张三', reason: '柜台已成交但回执未回填',
+      engine: 'iquant', mode: 'live',
+    }))
+    w.unmount()
+  })
+
+  it('建单默认交易日与持仓查询日按上海时间（UTC 16:30 已是次日）', async () => {
+    const { getChanHoldings } = await import('../api/chan')
+    vi.useFakeTimers({ shouldAdvanceTime: true })
+    vi.setSystemTime(new Date('2027-01-01T16:30:00Z')) // 上海 2027-01-02 00:30
+    try {
+      const w = mount(ChanLive)
+      await flushPromises()
+      const dayLabel = w.findAll('label').find(l => l.text().startsWith('交易日'))!
+      expect((dayLabel.find('input').element as HTMLInputElement).value).toBe('2027-01-02')
+      expect(vi.mocked(getChanHoldings).mock.calls.some(c => c[0] === '2027-01-02')).toBe(true)
+      w.unmount()
+    } finally {
+      vi.useRealTimers()
+    }
   })
 })
 
