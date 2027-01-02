@@ -14,6 +14,7 @@
 """
 from __future__ import annotations
 
+import atexit
 import json
 import logging
 import os
@@ -103,6 +104,117 @@ CREATE INDEX IF NOT EXISTS idx_minute_day_stats_day
 _LOCK = threading.Lock()
 
 
+# ----------------------------------------------------------------------
+# WAL 锚连接
+# ----------------------------------------------------------------------
+# 2026-01-02 实证（logs/core.log 2026-12-31 14:41:25~26）：实盘盘中 7709 下载器与
+# ``_record_gap_ledger`` 并发写本库，同一秒内写入成功/失败交替，失败一律
+# ``attempt to write a readonly database``（下载器 6 只票回补失败 + 缺根台账写入失败）。
+#
+# 根因：``MinuteStore`` 的 18 处 ``_connect()`` 全是「开→用→关」短连接。SQLite WAL
+# 模式规定**最后一个连接关闭时 checkpoint 并删除 -wal/-shm**（本机实测：短连接
+# 关闭后 sidecar 立即消失）。高并发下线程 A 的短连接关闭（自认最后连接 → 删 -shm）
+# 与线程 B 新建连接（打开 -shm）竞争；Windows 删除延迟生效，待删除文件不能以读写
+# 方式重新打开 → SQLite 降级只读打开 shm → 该连接标记只读 → 其后所有写报
+# ``SQLITE_READONLY``。只读探测进程（selfcheck ``mode=ro``、外部核查）的开关
+# 同样会触发「最后连接」清理，放大竞争窗口。
+#
+# 修法（SQLite 对这类问题的标准解法）：进程级 **WAL 锚连接**——首次访问某库时建
+# 一个永不参与事务的空闲长连接并持有到进程退出。任何短连接关闭时都不再是「最后
+# 连接」，WAL 文件不被删除/重建，竞争源头消失。空闲连接不持有任何读/写锁，不阻塞
+# 他人；WAL 增长由 SQLite 自动 checkpoint（默认 1000 页/commit）约束，不会无限涨。
+# 进程退出由 ``atexit`` 关锚 → 正常 checkpoint 清理；被强杀未执行时 WAL 残留，
+# 下次首连接自动恢复，这是 SQLite 标准行为。
+_ANCHOR_LOCK = threading.Lock()
+_WAL_ANCHORS: Dict[str, sqlite3.Connection] = {}
+
+
+def _anchor_key(path: Path) -> str:
+    return os.path.normcase(str(Path(path).resolve()))
+
+
+def _ensure_wal_anchor(path: Path) -> None:
+    """保证本进程对 ``path`` 始终持有一个空闲长连接（幂等、线程安全）。"""
+    key = _anchor_key(path)
+    if key in _WAL_ANCHORS:
+        return
+    with _ANCHOR_LOCK:
+        if key in _WAL_ANCHORS:  # 双检：并发首次访问只建一个
+            return
+        anchor = sqlite3.connect(str(path), timeout=5.0, check_same_thread=False)
+        anchor.execute("PRAGMA journal_mode=WAL")
+        anchor.execute("PRAGMA busy_timeout=5000")
+        _WAL_ANCHORS[key] = anchor
+        logger.debug("分钟库 WAL 锚连接已建立：%s", path)
+        _touch_anchor_locked(anchor)
+
+
+def _touch_anchor_locked(anchor: sqlite3.Connection) -> None:
+    """让锚连接实际打开 -wal/-shm 句柄（调用方须已持 ``_ANCHOR_LOCK``）。
+
+    关键细节（本机实证）：只有**持有 -wal 文件句柄**才能阻止其它连接关闭时
+    checkpoint 并删除 WAL；空闲连接不持读锁，本身挡不住。而对**空库**执行
+    ``PRAGMA journal_mode=WAL`` 只设内存标志、不创建 -wal，锚此时没有句柄。
+    因此锚建立后读一次；库为 WAL 时这次读会打开并一直持有 -wal/-shm 句柄。
+    读语句跑完即释放读标记，锚回到空闲态，不阻塞他人 checkpoint。
+    """
+    try:
+        cur = anchor.execute("SELECT count(*) FROM sqlite_master")
+        cur.fetchall()
+        cur.close()
+    except sqlite3.Error:  # pragma: no cover - 库损坏/句柄异常时降级为普通锚
+        logger.debug("WAL 锚 touch 失败（忽略）", exc_info=True)
+
+
+def _touch_wal_anchor(path: Path) -> None:
+    """库刚完成首次写入（此时才持久化为 WAL）后，让锚补开 -wal 句柄。"""
+    key = _anchor_key(path)
+    if key not in _WAL_ANCHORS:
+        return
+    with _ANCHOR_LOCK:
+        anchor = _WAL_ANCHORS.get(key)
+        if anchor is not None:
+            _touch_anchor_locked(anchor)
+
+
+def _db_initialized(path: Path) -> bool:
+    """库是否已有内容（主文件非空，或尚有未 checkpoint 的 -wal）。
+
+    只对**已初始化**的库建锚：未建 schema 时读路径 ``_connect()`` 创建的 0 字节
+    空库，会在短连接关闭时被 SQLite 自动删除——多条读路径以 ``path.exists()``
+    作为「schema 已建」的守卫。若此时就建锚，空文件被锚持久化，后续读会误判
+    为已初始化去读空表（``no such table``）。WAL 模式下刚建库、未 checkpoint 时
+    主文件仍为 0 字节而数据全在 -wal，故 -wal 存在亦视为已初始化。
+    """
+    try:
+        if path.stat().st_size > 0:
+            return True
+    except OSError:
+        return False
+    return Path(str(path) + "-wal").exists()
+
+
+def wal_anchor_count() -> int:
+    """当前持有的 WAL 锚数量（测试/诊断用）。"""
+    return len(_WAL_ANCHORS)
+
+
+def close_wal_anchors() -> int:
+    """关闭全部 WAL 锚并返回关闭数量（幂等）。进程退出 / 测试清理时调用。"""
+    with _ANCHOR_LOCK:
+        n = len(_WAL_ANCHORS)
+        for conn in _WAL_ANCHORS.values():
+            try:
+                conn.close()
+            except sqlite3.Error:  # pragma: no cover - 已关闭/解释器收尾
+                pass
+        _WAL_ANCHORS.clear()
+        return n
+
+
+atexit.register(close_wal_anchors)
+
+
 def _app_base_dir() -> Path:
     """相对路径锚定目录，规则与 ``kline_coverage_ledger._app_base_dir`` 一致。"""
     try:
@@ -167,6 +279,11 @@ class MinuteStore:
 
     def _connect(self) -> sqlite3.Connection:
         self.path.parent.mkdir(parents=True, exist_ok=True)
+        # 已初始化的库先保证 WAL 锚在位，再开短连接：短连接关闭时不再是「最后连接」，
+        # 不会触发 checkpoint + 删除 -wal/-shm，消除并发重建 sidecar 的 readonly 竞争。
+        # 未初始化（首次建库前）不建锚，保持读路径「空库自删」的既有语义。
+        if _db_initialized(self.path):
+            _ensure_wal_anchor(self.path)
         conn = sqlite3.connect(str(self.path), timeout=5.0)
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA busy_timeout=5000")
@@ -190,6 +307,10 @@ class MinuteStore:
                 conn.commit()
             finally:
                 conn.close()
+        # schema 首写刚把库持久化为 WAL 模式：此刻建锚（无条件）并 touch，让锚真正
+        # 打开 -wal/-shm 句柄；之后所有短连接关闭都不再是「最后连接」。
+        _ensure_wal_anchor(self.path)
+        _touch_wal_anchor(self.path)
         self._schema_ready = True
 
     @staticmethod
@@ -418,31 +539,37 @@ class MinuteStore:
     # ------------------------------------------------------------------
 
     def count(self, code: str, period: str = "1m") -> int:
-        if not self.path.exists():
+        if not _db_initialized(self.path):
             return 0
-        conn = self._connect()
-        try:
-            row = conn.execute(
-                "SELECT COUNT(1) AS n FROM minute_bars WHERE code=? AND period=?",
-                (str(code)[:6], str(period)),
-            ).fetchone()
-            return int(row["n"]) if row else 0
-        finally:
-            conn.close()
+        # 守卫只判「库已初始化」；进 _LOCK 等待可能正在进行的 ensure_schema
+        # 建表事务完成，杜绝读到 0 字节 / 未提交库（no such table）。
+        with _LOCK:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT COUNT(1) AS n FROM minute_bars WHERE code=? AND period=?",
+                    (str(code)[:6], str(period)),
+                ).fetchone()
+                return int(row["n"]) if row else 0
+            finally:
+                conn.close()
 
     def latest_bar_time(self, code: str, period: str = "1m") -> Optional[str]:
-        if not self.path.exists():
+        if not _db_initialized(self.path):
             return None
-        conn = self._connect()
-        try:
-            row = conn.execute(
-                "SELECT MAX(bar_time) AS t FROM minute_bars "
-                "WHERE code=? AND period=?",
-                (str(code)[:6], str(period)),
-            ).fetchone()
-            return row["t"] if row and row["t"] else None
-        finally:
-            conn.close()
+        # 守卫只判「库已初始化」；进 _LOCK 等待可能正在进行的 ensure_schema
+        # 建表事务完成，杜绝读到 0 字节 / 未提交库（no such table）。
+        with _LOCK:
+            conn = self._connect()
+            try:
+                row = conn.execute(
+                    "SELECT MAX(bar_time) AS t FROM minute_bars "
+                    "WHERE code=? AND period=?",
+                    (str(code)[:6], str(period)),
+                ).fetchone()
+                return row["t"] if row and row["t"] else None
+            finally:
+                conn.close()
 
     def recent_bars(self, code: str, period: str = "1m",
                     count: int = 10, *,
@@ -455,22 +582,25 @@ class MinuteStore:
         快照合成行（0）挡在判定之外。老库没迁移出 ``quality`` 列时按 ``2`` 兜底，
         读路径不因未迁移而失败。
         """
-        if not self.path.exists():
+        if not _db_initialized(self.path):
             return []
         n = max(int(count or 0), 1)
-        conn = self._connect()
-        try:
-            has_quality = self._has_column(conn, "minute_bars", "quality")
-            cols = "bar_time, open, high, low, close, volume, amount"
-            if with_meta:
-                cols += ", updated_at" + (", quality" if has_quality else "")
-            rows = conn.execute(
-                "SELECT " + cols + " FROM minute_bars WHERE code=? AND period=? "
-                "ORDER BY bar_time DESC LIMIT ?",
-                (str(code)[:6], str(period), n),
-            ).fetchall()
-        finally:
-            conn.close()
+        # 守卫只判「库已初始化」；进 _LOCK 等待可能正在进行的 ensure_schema
+        # 建表事务完成，杜绝读到 0 字节 / 未提交库（no such table）。
+        with _LOCK:
+            conn = self._connect()
+            try:
+                has_quality = self._has_column(conn, "minute_bars", "quality")
+                cols = "bar_time, open, high, low, close, volume, amount"
+                if with_meta:
+                    cols += ", updated_at" + (", quality" if has_quality else "")
+                rows = conn.execute(
+                    "SELECT " + cols + " FROM minute_bars WHERE code=? AND period=? "
+                    "ORDER BY bar_time DESC LIMIT ?",
+                    (str(code)[:6], str(period), n),
+                ).fetchall()
+            finally:
+                conn.close()
         bars = [_row_to_bar(r) for r in reversed(rows)]
         if with_meta:
             for bar, row in zip(bars, reversed(rows)):
@@ -483,35 +613,41 @@ class MinuteStore:
     def bars_between(self, code: str, period: str, start: str,
                      end: str) -> List[dict]:
         """区间读取（含端点，``YYYY-MM-DD HH:MM`` 或 ``YYYY-MM-DD``）。"""
-        if not self.path.exists():
+        if not _db_initialized(self.path):
             return []
         lo = _range_bound(start, upper=False)
         hi = _range_bound(end, upper=True)
-        conn = self._connect()
-        try:
-            rows = conn.execute(
-                "SELECT bar_time, open, high, low, close, volume, amount "
-                "FROM minute_bars WHERE code=? AND period=? "
-                "AND bar_time>=? AND bar_time<=? ORDER BY bar_time ASC",
-                (str(code)[:6], str(period), lo, hi),
-            ).fetchall()
-        finally:
-            conn.close()
+        # 守卫只判「库已初始化」；进 _LOCK 等待可能正在进行的 ensure_schema
+        # 建表事务完成，杜绝读到 0 字节 / 未提交库（no such table）。
+        with _LOCK:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT bar_time, open, high, low, close, volume, amount "
+                    "FROM minute_bars WHERE code=? AND period=? "
+                    "AND bar_time>=? AND bar_time<=? ORDER BY bar_time ASC",
+                    (str(code)[:6], str(period), lo, hi),
+                ).fetchall()
+            finally:
+                conn.close()
         return [_row_to_bar(r) for r in rows]
 
     def available_days(self, code: str, period: str = "1m") -> List[date]:
         """已落库的交易日（去重升序）。"""
-        if not self.path.exists():
+        if not _db_initialized(self.path):
             return []
-        conn = self._connect()
-        try:
-            rows = conn.execute(
-                "SELECT DISTINCT substr(bar_time, 1, 10) AS d FROM minute_bars "
-                "WHERE code=? AND period=? ORDER BY d ASC",
-                (str(code)[:6], str(period)),
-            ).fetchall()
-        finally:
-            conn.close()
+        # 守卫只判「库已初始化」；进 _LOCK 等待可能正在进行的 ensure_schema
+        # 建表事务完成，杜绝读到 0 字节 / 未提交库（no such table）。
+        with _LOCK:
+            conn = self._connect()
+            try:
+                rows = conn.execute(
+                    "SELECT DISTINCT substr(bar_time, 1, 10) AS d FROM minute_bars "
+                    "WHERE code=? AND period=? ORDER BY d ASC",
+                    (str(code)[:6], str(period)),
+                ).fetchall()
+            finally:
+                conn.close()
         out: List[date] = []
         for row in rows:
             try:
@@ -607,7 +743,7 @@ class MinuteStore:
         读路径不做 ``ensure_schema``：/health 与会话详情会高频读，建表/写 meta
         属于写操作，只在写入时做。
         """
-        if not self.path.exists():
+        if not _db_initialized(self.path):
             return []
         clauses = []
         params: List[object] = []
@@ -630,19 +766,22 @@ class MinuteStore:
             clauses.append("period=?")
             params.append(str(period))
         where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
-        conn = self._connect()
-        try:
-            if not self._table_exists(conn, "minute_label_gaps"):
-                return []
-            rows = conn.execute(
-                "SELECT source, trade_date, code, period, missing_labels,"
-                " expected_total, actual_total, morning_count,"
-                " afternoon_count, known_lunch_mapping, affects_judgment,"
-                " detail, updated_at FROM minute_label_gaps" + where +
-                " ORDER BY trade_date ASC, code ASC", params,
-            ).fetchall()
-        finally:
-            conn.close()
+        # 守卫只判「库已初始化」；进 _LOCK 等待可能正在进行的 ensure_schema
+        # 建表事务完成，杜绝读到 0 字节 / 未提交库（no such table）。
+        with _LOCK:
+            conn = self._connect()
+            try:
+                if not self._table_exists(conn, "minute_label_gaps"):
+                    return []
+                rows = conn.execute(
+                    "SELECT source, trade_date, code, period, missing_labels,"
+                    " expected_total, actual_total, morning_count,"
+                    " afternoon_count, known_lunch_mapping, affects_judgment,"
+                    " detail, updated_at FROM minute_label_gaps" + where +
+                    " ORDER BY trade_date ASC, code ASC", params,
+                ).fetchall()
+            finally:
+                conn.close()
         out: List[dict] = []
         for row in rows:
             try:
@@ -687,7 +826,7 @@ class MinuteStore:
                           source: Optional[str] = None,
                           period: Optional[str] = None) -> int:
         """删除已修好的缺口行（回补闭环：干净日不留噪声行）。"""
-        if not self.path.exists():
+        if not _db_initialized(self.path):
             return 0
         clauses = ["trade_date=?"]
         params: List[object] = [str(trade_date)[:10]]
@@ -700,20 +839,23 @@ class MinuteStore:
         if period:
             clauses.append("period=?")
             params.append(str(period))
-        conn = self._connect()
-        try:
-            if not self._table_exists(conn, "minute_label_gaps"):
-                return 0
-            cur = conn.execute(
-                "DELETE FROM minute_label_gaps WHERE " + " AND ".join(clauses),
-                params)
-            conn.commit()
-            return int(cur.rowcount or 0)
-        except sqlite3.Error:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+        # 守卫只判「库已初始化」；进 _LOCK 等待可能正在进行的 ensure_schema
+        # 建表事务完成，杜绝读到 0 字节 / 未提交库（no such table）。
+        with _LOCK:
+            conn = self._connect()
+            try:
+                if not self._table_exists(conn, "minute_label_gaps"):
+                    return 0
+                cur = conn.execute(
+                    "DELETE FROM minute_label_gaps WHERE " + " AND ".join(clauses),
+                    params)
+                conn.commit()
+                return int(cur.rowcount or 0)
+            except sqlite3.Error:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
 
     def mark_label_gap_repaired(self, trade_date: str, code: str, *,
                                 source: Optional[str] = None,
@@ -724,7 +866,7 @@ class MinuteStore:
 
         不新增列、不做迁移：detail 本来就是 JSON 扩展位（设计如此）。
         """
-        if not self.path.exists():
+        if not _db_initialized(self.path):
             return False
         clauses = ["trade_date=?", "code=?"]
         params: List[object] = [str(trade_date)[:10], str(code)[:6]]
@@ -734,53 +876,59 @@ class MinuteStore:
         if period:
             clauses.append("period=?")
             params.append(str(period))
-        conn = self._connect()
-        try:
-            if not self._table_exists(conn, "minute_label_gaps"):
-                return False
-            row = conn.execute(
-                "SELECT detail FROM minute_label_gaps WHERE "
-                + " AND ".join(clauses), params).fetchone()
-            if row is None:
-                return False
+        # 守卫只判「库已初始化」；进 _LOCK 等待可能正在进行的 ensure_schema
+        # 建表事务完成，杜绝读到 0 字节 / 未提交库（no such table）。
+        with _LOCK:
+            conn = self._connect()
             try:
-                detail = json.loads(row["detail"] or "{}")
-            except ValueError:
-                detail = {}
-            if not isinstance(detail, dict):
-                detail = {}
-            detail["repaired_at"] = at or _now_iso()
-            detail["repaired_labels"] = list(labels or [])
-            conn.execute(
-                "UPDATE minute_label_gaps SET detail=?, updated_at=? WHERE "
-                + " AND ".join(clauses),
-                [json.dumps(detail, ensure_ascii=False), _now_iso()] + params)
-            conn.commit()
-            return True
-        except sqlite3.Error:
-            conn.rollback()
-            raise
-        finally:
-            conn.close()
+                if not self._table_exists(conn, "minute_label_gaps"):
+                    return False
+                row = conn.execute(
+                    "SELECT detail FROM minute_label_gaps WHERE "
+                    + " AND ".join(clauses), params).fetchone()
+                if row is None:
+                    return False
+                try:
+                    detail = json.loads(row["detail"] or "{}")
+                except ValueError:
+                    detail = {}
+                if not isinstance(detail, dict):
+                    detail = {}
+                detail["repaired_at"] = at or _now_iso()
+                detail["repaired_labels"] = list(labels or [])
+                conn.execute(
+                    "UPDATE minute_label_gaps SET detail=?, updated_at=? WHERE "
+                    + " AND ".join(clauses),
+                    [json.dumps(detail, ensure_ascii=False), _now_iso()] + params)
+                conn.commit()
+                return True
+            except sqlite3.Error:
+                conn.rollback()
+                raise
+            finally:
+                conn.close()
 
     def latest_gap_day(self, source: Optional[str] = None) -> Optional[str]:
         """缺口台账里最近一个交易日（无行 → None）。"""
-        if not self.path.exists():
+        if not _db_initialized(self.path):
             return None
-        conn = self._connect()
-        try:
-            if not self._table_exists(conn, "minute_label_gaps"):
-                return None
-            if source:
-                row = conn.execute(
-                    "SELECT MAX(trade_date) FROM minute_label_gaps WHERE source=?",
-                    (str(source),)).fetchone()
-            else:
-                row = conn.execute(
-                    "SELECT MAX(trade_date) FROM minute_label_gaps").fetchone()
-            return str(row[0]) if row and row[0] else None
-        finally:
-            conn.close()
+        # 守卫只判「库已初始化」；进 _LOCK 等待可能正在进行的 ensure_schema
+        # 建表事务完成，杜绝读到 0 字节 / 未提交库（no such table）。
+        with _LOCK:
+            conn = self._connect()
+            try:
+                if not self._table_exists(conn, "minute_label_gaps"):
+                    return None
+                if source:
+                    row = conn.execute(
+                        "SELECT MAX(trade_date) FROM minute_label_gaps WHERE source=?",
+                        (str(source),)).fetchone()
+                else:
+                    row = conn.execute(
+                        "SELECT MAX(trade_date) FROM minute_label_gaps").fetchone()
+                return str(row[0]) if row and row[0] else None
+            finally:
+                conn.close()
 
     # ------------------------------------------------------------------
     # 日统计（票×日行数，供 /health 低成本读「今天几行」）
@@ -794,17 +942,20 @@ class MinuteStore:
         """
         day = str(trade_date or "")[:10] or datetime.now().strftime("%Y-%m-%d")
         empty = {"trade_date": day, "bars": 0, "codes": 0, "updated_at": None}
-        if not self.path.exists():
+        if not _db_initialized(self.path):
             return empty
-        conn = self._connect()
-        try:
-            if not self._table_exists(conn, "minute_day_stats"):
-                return empty
-            row = conn.execute(
-                "SELECT COALESCE(SUM(bars), 0), COUNT(1), MAX(updated_at) "
-                "FROM minute_day_stats WHERE trade_date=?", (day,)).fetchone()
-        finally:
-            conn.close()
+        # 守卫只判「库已初始化」；进 _LOCK 等待可能正在进行的 ensure_schema
+        # 建表事务完成，杜绝读到 0 字节 / 未提交库（no such table）。
+        with _LOCK:
+            conn = self._connect()
+            try:
+                if not self._table_exists(conn, "minute_day_stats"):
+                    return empty
+                row = conn.execute(
+                    "SELECT COALESCE(SUM(bars), 0), COUNT(1), MAX(updated_at) "
+                    "FROM minute_day_stats WHERE trade_date=?", (day,)).fetchone()
+            finally:
+                conn.close()
         if row is None:
             return empty
         return {
@@ -816,19 +967,22 @@ class MinuteStore:
 
     def latest_stats_day(self) -> Optional[Dict[str, object]]:
         """最近一个「有日统计」的交易日（库内最新数据日的低成本代理）。"""
-        if not self.path.exists():
+        if not _db_initialized(self.path):
             return None
-        conn = self._connect()
-        try:
-            if not self._table_exists(conn, "minute_day_stats"):
-                return None
-            row = conn.execute(
-                "SELECT trade_date, COALESCE(SUM(bars), 0), COUNT(1), "
-                "MAX(updated_at) FROM minute_day_stats "
-                "GROUP BY trade_date ORDER BY trade_date DESC LIMIT 1",
-            ).fetchone()
-        finally:
-            conn.close()
+        # 守卫只判「库已初始化」；进 _LOCK 等待可能正在进行的 ensure_schema
+        # 建表事务完成，杜绝读到 0 字节 / 未提交库（no such table）。
+        with _LOCK:
+            conn = self._connect()
+            try:
+                if not self._table_exists(conn, "minute_day_stats"):
+                    return None
+                row = conn.execute(
+                    "SELECT trade_date, COALESCE(SUM(bars), 0), COUNT(1), "
+                    "MAX(updated_at) FROM minute_day_stats "
+                    "GROUP BY trade_date ORDER BY trade_date DESC LIMIT 1",
+                ).fetchone()
+            finally:
+                conn.close()
         if row is None or not row[0]:
             return None
         return {
@@ -1033,6 +1187,6 @@ def _range_bound(value: str, *, upper: bool) -> str:
 __all__ = [
     "DEFAULT_QUALITY", "MIN_JUDGEABLE_QUALITY", "MinuteStore",
     "QUALITY_NATIVE_LC1", "QUALITY_SNAPSHOT", "QUALITY_TDX7709",
-    "SNAPSHOT_SOURCE", "STORE_FILE_NAME", "default_store_path",
-    "normalize_bar_time",
+    "SNAPSHOT_SOURCE", "STORE_FILE_NAME", "close_wal_anchors",
+    "default_store_path", "normalize_bar_time", "wal_anchor_count",
 ]

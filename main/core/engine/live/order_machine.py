@@ -74,6 +74,36 @@ def _aggregate_deals(matched_deals: list) -> Tuple[int, Decimal, bool]:
     return total_qty, total_amount, price_fallback
 
 
+# 在途单生命周期内**不可变**的字段：订单类型 / 所属策略 / 标的代码在创建时确定，
+# 之后任何状态推进（submitted→partial→filled、回填、撤单）都不会改写。
+INFLIGHT_IMMUTABLE_FIELDS = ("trade_type", "strategy_id", "stock_code")
+_SNAPSHOT_KEY = "_inflight_snapshot"
+
+
+def snapshot_inflight(obj) -> None:
+    """把不可变字段快照到实例上（非映射属性，不受 expire 影响）。"""
+    try:
+        snap = {name: getattr(obj, name) for name in INFLIGHT_IMMUTABLE_FIELDS}
+        object.__setattr__(obj, _SNAPSHOT_KEY, snap)
+    except Exception:  # noqa: BLE001 — 属性不可读时不写快照，读取处回退正常路径
+        logger.debug("snapshot inflight order skipped: %r", obj, exc_info=True)
+
+
+def inflight_attr(obj, name):
+    """读在途单的不可变字段：优先 detach 时的快照，**绝不触发 ORM 惰性加载**。
+
+    2026-12-31 14:19:08 实证（QMT 桥不可用期间）：``_handle_bar_impl`` 在途注入读
+    ``lo.trade_type`` 时对象为 bound+expired，惰性重载与另一线程共用同一 Session →
+    ``InvalidRequestError: This session is provisioning a new connection`` → 整根
+    bar 信号评估被打断。不可变字段读快照后不再触碰 Session；OPEN 闸也不会因
+    「跳过该单」而在途 BUY 少计 → 超开。无快照（测试直塞 / 旧对象）回退正常读取。
+    """
+    snap = getattr(obj, _SNAPSHOT_KEY, None)
+    if snap is not None and name in snap:
+        return snap[name]
+    return getattr(obj, name)
+
+
 def detach_loaded(db: Session, *objs) -> None:
     """把已提交的 ORM 单刷成「已加载」并从 session 摘出。
 
@@ -83,6 +113,9 @@ def detach_loaded(db: Session, *objs) -> None:
     实证：``_reserved_buy_cash`` 读在途单 trade_type 抛错，整批 deferred 放行
     只报出 1 笔，另 2 笔完全未提交）。在途集合必须始终是「已加载的 detached
     对象」：先 refresh 重新加载标量，再 expunge 摘出 session。
+
+    同时快照不可变字段（见 :func:`inflight_attr`）：即便日后某条路径又把对象
+    弄成 bound+expired（2026-12-31 再现实证），不可变字段的读取也不依赖 ORM 状态。
     """
     for obj in objs:
         try:
@@ -92,6 +125,7 @@ def detach_loaded(db: Session, *objs) -> None:
         except Exception:  # noqa: BLE001
             logger.warning("detach loaded live order failed: %r", obj,
                            exc_info=True)
+        snapshot_inflight(obj)
 
 # submitted 但始终匹配不到桥 order_ref 的单的失效阈值（秒）。
 # passorder 受理后桥侧若从未出现该委托（被 QMT 静默丢弃/拒单），order_ref 永远为 None，

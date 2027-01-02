@@ -38,6 +38,25 @@ def _isolate_stop_audit(tmp_path, monkeypatch):
     return audit
 
 
+@pytest.fixture(autouse=True)
+def _isolate_runtime_dir(tmp_path, monkeypatch):
+    """runtime_dir 隔离到测试临时目录（不读写真实 main/data/runtime/）。
+
+    停止态持仓快照落在 runtime 目录（live_session_positions_{id}.json）。本机
+    真实目录有历史会话残留（id=1/2/3），测试库的 session id 又从 1 开始自增
+    ——停止态 /positions 会读到真实快照（非 None）而不走 live_trades 重放，
+    返回无关数据导致重放聚合断言失败。live_service 是
+    `from core.runtime import runtime_dir`，须 patch 其命名空间绑定。
+    """
+    fake_rt = tmp_path / "runtime"
+
+    def _fake_runtime_dir():
+        fake_rt.mkdir(parents=True, exist_ok=True)
+        return fake_rt
+
+    monkeypatch.setattr(live_svc, "runtime_dir", _fake_runtime_dir)
+
+
 @pytest.fixture
 def client(tmp_path):
     """tmp 文件 SQLite（每会话独立连接）+ TestClient，覆盖 get_db。

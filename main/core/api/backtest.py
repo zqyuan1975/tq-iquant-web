@@ -13,6 +13,11 @@ from sqlalchemy.orm import Session
 logger = logging.getLogger(__name__)
 
 from core.api.response import err, ok
+from core.api.tq_errors import (
+    TQ_CHANNEL_BUSY_MESSAGE,
+    tq_channel_busy_error,
+    tq_offline_error,
+)
 from core.config import load_config
 from core.db import get_db
 from core.models import BacktestRecord, PortfolioStrategy
@@ -376,6 +381,7 @@ from core.tq.data import TQData  # noqa: E402  re-export（测试 monkeypatch bt
 from core.tq.formula import TQFormula  # noqa: E402  re-export（同上）
 from core.tq.gate import (  # noqa: E402
     P2,
+    TDXConnectionError,
     TDXLockTimeout,
     TdxTaskBlocked,
     tdx_priority,
@@ -388,20 +394,16 @@ def _run_p2(fn, *args, **kwargs):
         return fn(*args, **kwargs)
 
 
-# TQ 通道被其它任务占用时的统一业务提示。此前 TDXLockTimeout 未被回测入口捕获，
-# 直接外抛 → uvicorn 500「服务器内部错误」；对用户无信息量，且易被误判为封装/数据问题。
-# 与 MarketGateUnavailableError 一样属「可操作的通道状态问题」：body-code 409（HTTP 200），
-# 前端拦截器读 code!=0 即弹 message。
-_TQ_CHANNEL_BUSY_MESSAGE = (
-    "TQ 通道正被其它任务占用，回测取数超时。这不是数据缺失，请稍后重试；"
-    "若正在运行实盘或分钟下载，请待其释放通道后再发起回测。"
-)
-
-
-def _tq_channel_busy_error(exc: TDXLockTimeout):
-    """把 TDXLockTimeout 转成统一 409 业务提示（两个回测入口共用）。"""
-    logger.warning("回测因 TQ 通道占用被拒：%s", exc)
-    return err(409, _TQ_CHANNEL_BUSY_MESSAGE)
+# TQ 通道状态类异常的统一业务口径：单一事实来源在 core.api.tq_errors，
+# 与全局异常处理器（main.tdx_connection_error_handler）、增量回测入口共用，
+# 防止文案与语义分叉。本处仅保留历史别名（五个回测入口 + 测试 monkeypatch 引用）。
+#
+# 历史背景：此前 TDXLockTimeout / TDXConnectionError 均未被回测入口捕获，直接外抛
+# → uvicorn 500「服务器内部错误」；对用户无信息量，且易被误判为封装/数据问题。
+# 2027-01-02 实证：通达信未打开时 POST /records/{id}/resume 溢出 Unhandled exception。
+_TQ_CHANNEL_BUSY_MESSAGE = TQ_CHANNEL_BUSY_MESSAGE
+_tq_channel_busy_error = tq_channel_busy_error
+_tq_offline_error = tq_offline_error
 
 
 # ---------------------------------------------------------------------------
@@ -542,6 +544,9 @@ def resume_record(record_id: int, req: ResumeBacktestRequest,
         return _tq_channel_busy_error(exc)
     except TdxTaskBlocked as exc:
         return err(409, str(exc))
+    except TDXConnectionError as exc:
+        # 通达信未启动/未登录：兜底转可读业务错误，不暴露为 500
+        return _tq_offline_error(exc)
     except MarketGateUnavailableError as exc:
         return err(400, str(exc))
     except ValueError as exc:
@@ -861,6 +866,9 @@ def run_backtest(req: BacktestRequest, db: Session = Depends(get_db)):
         # 通道闸策略拒绝（实盘占用 / 时段 / 保护窗）：未发起任何 TQ 调用，
         # 直接回可读原因（2026-12-25：实盘 running 时回测一律拒绝）
         return err(409, str(exc))
+    except TDXConnectionError as exc:
+        # 通达信未启动/未登录：兜底转可读业务错误，不暴露为 500
+        return _tq_offline_error(exc)
     except MarketGateUnavailableError as exc:
         # 门控基准取数/公式无输出：属可操作的配置/数据问题，明确回 400
         # （不落 record，service 层在写库前抛出）。其它异常保持 500 语义不变。
@@ -957,6 +965,9 @@ def run_multi_backtest(req: MultiBacktestRequest, db: Session = Depends(get_db))
     except TdxTaskBlocked as exc:
         # 实盘占用 / 时段策略拒绝：未发起 TQ 调用，直接回可读原因
         return err(409, str(exc))
+    except TDXConnectionError as exc:
+        # 通达信未启动/未登录：兜底转可读业务错误，不暴露为 500
+        return _tq_offline_error(exc)
     except MarketGateUnavailableError as exc:
         return err(400, str(exc))
     except ValueError as exc:
@@ -1076,6 +1087,9 @@ def run_walk_forward(req: WalkForwardRequest, db: Session = Depends(get_db)):
     except TdxTaskBlocked as exc:
         # 实盘占用 / 时段策略拒绝（含子回测发起前拒绝、运行中才启动实盘）
         return err(409, str(exc))
+    except TDXConnectionError as exc:
+        # 通达信未启动/未登录：兜底转可读业务错误，不暴露为 500
+        return _tq_offline_error(exc)
     finally:
         _release_slot()
 
@@ -1162,6 +1176,9 @@ def run_param_perturb(req: ParamPerturbRequest, db: Session = Depends(get_db)):
     except TdxTaskBlocked as exc:
         # 实盘占用 / 时段策略拒绝（含基准轮或扰动轮发起前拒绝、运行中才启动实盘）
         return err(409, str(exc))
+    except TDXConnectionError as exc:
+        # 通达信未启动/未登录：兜底转可读业务错误，不暴露为 500
+        return _tq_offline_error(exc)
     finally:
         _release_slot()
 

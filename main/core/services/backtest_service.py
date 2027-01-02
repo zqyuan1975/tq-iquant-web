@@ -17,6 +17,7 @@ import hashlib
 import json
 import logging
 import math
+import struct
 import threading
 import time
 from bisect import bisect_left
@@ -7654,6 +7655,77 @@ def _cap_advice(binding: dict, max_equity, position_sizing: str,
     return suggestions
 
 
+_MINUTE_TAIL_DIRS = {"5m": ("fzline", ".lc5"), "1m": ("minline", ".lc1")}
+
+
+def minute_file_tail_date(minute_root, granularity="5m"):
+    """本地 ``vipdoc`` 分钟文件的最大数据日（逐文件只读最后 32 字节，秒级）。
+
+    参与率模型只读该目录且平台不写、无自动更新入口（通达信客户端/外部工具负责
+    落盘），尾部日期即「本地分钟数据实际覆盖到哪里」。取不到返回 None。
+    """
+    from pathlib import Path as _Path
+
+    if not minute_root:
+        return None
+    sub, ext = _MINUTE_TAIL_DIRS.get(str(granularity or "5m").lower(),
+                                     _MINUTE_TAIL_DIRS["5m"])
+    root = _Path(str(minute_root))
+    best = None
+    for mkt in ("sh", "sz", "bj"):
+        d = root / mkt / sub
+        if not d.is_dir():
+            continue
+        for f in d.glob("*" + ext):
+            try:
+                size = f.stat().st_size
+                if size < 32:
+                    continue
+                with open(f, "rb") as fh:
+                    fh.seek(((size - 1) // 32) * 32)
+                    raw = struct.unpack_from("<H", fh.read(32), 0)[0]
+                md = raw % 2048  # 低 11 位 = 月*100 + 日
+                day = date(raw // 2048 + 2004, md // 100, md % 100)
+            except (OSError, struct.error, ValueError):
+                continue  # 损坏文件/非法日期：跳过该文件
+            if best is None or day > best:
+                best = day
+    return best
+
+
+def build_participation_minute_precheck(enabled, end_date, granularity="5m",
+                                        minute_root=None):
+    """参与率启用时的本地分钟数据覆盖预检（只返回提示文本，不改参数与结果）。
+
+    与单笔金额上限预检同一管道：启动即比对「本地分钟数据尾部日期」与回测截止日，
+    缺失即提示先补数据或调整区间——避免白跑几小时后才发现尾部时段全部退化。
+    """
+    if not enabled:
+        return None
+    tail = minute_file_tail_date(minute_root, granularity)
+    if tail is None:
+        return (
+            "每日参与率已启用，但未在本地分钟根目录（%s）找到 %s 分钟数据文件"
+            "（%s）；区间内全部交易日将按「缺分钟切片处置」执行"
+            "（fallback_open=开盘价单笔成交 / reject=顺延不成交）。"
+            "请先在通达信客户端补下分钟数据，或核对 chan.backtest.minute_root 配置。"
+            % (minute_root or "<未配置>", granularity,
+               _MINUTE_TAIL_DIRS.get(granularity, _MINUTE_TAIL_DIRS["5m"])[0]))
+    try:
+        end = date.fromisoformat(str(end_date))
+    except (TypeError, ValueError):
+        return None  # 截止日非法另有校验管，此处不重复报
+    if end <= tail:
+        return None
+    return (
+        "每日参与率已启用，但本地通达信分钟数据（%s，%s）最新仅到 %s，"
+        "晚于该日的交易日（含回测截止日 %s）将按「缺分钟切片处置」执行："
+        "fallback_open=按开盘价单笔成交（旧行为）/ reject=顺延不成交。"
+        "建议先用通达信客户端补下分钟数据后再跑，或将回测截止日提前至 %s。"
+        % (minute_root, granularity, tail.isoformat(), end.isoformat(),
+           tail.isoformat()))
+
+
 def build_amount_cap_precheck(strategies, position_sizing="dynamic",
                               equity_cap=None, initial_capital=None):
     """回测启动时的参数一致性校验（只返回提示文本，不改任何参数）。"""
@@ -8530,6 +8602,19 @@ def run_backtest(db: Session, ps: PortfolioStrategy, req,
     except Exception:  # noqa: BLE001 — 预检失败不得影响回测
         logger.debug("单笔金额上限预检失败（忽略，不影响回测）", exc_info=True)
 
+    # 参与率分钟数据覆盖预检（2027-01-02）：本地 vipdoc 分钟文件（参与率唯一输入，
+    # 平台只读不写、无自动更新入口）尾部早于回测截止日时，启动即告警——避免跑完
+    # 才发现尾部时段全部按「缺分钟切片处置」。同一管道：只写日志，不改参数与结果。
+    try:
+        _pm_precheck = build_participation_minute_precheck(
+            _p_cfg.get("enabled"), req.end_date,
+            _p_cfg.get("granularity", "5m"),
+            minute_root=resolve_minute_root())
+        if _pm_precheck:
+            logger.warning("[回测#%s] %s", record_id, _pm_precheck)
+    except Exception:  # noqa: BLE001 — 预检失败不得影响回测
+        logger.debug("参与率分钟覆盖预检失败（忽略，不影响回测）", exc_info=True)
+
     try:
         t0 = datetime.now()
         portfolio = _assemble_portfolio(
@@ -9322,6 +9407,24 @@ def run_multi_backtest(db: Session, portfolios: list, req) -> dict:
     industry_tracker = None
     _industry_enabled = False
     ca_timeline = None
+    # 参与率分钟数据覆盖预检（2027-01-02）：任一组合启用参与率即检查一次本地
+    # vipdoc 分钟尾部（逐组合告警会重复扫同一目录，取「任一启用」口径）。
+    # 同一管道：只写日志，不改参数与结果。
+    try:
+        _multi_p_enabled = (
+            any(bool(getattr(p, "daily_participation_enabled", False))
+                for p in portfolios)
+            or bool(getattr(req, "daily_participation_enabled", None)))
+        if _multi_p_enabled:
+            _multi_gran = (getattr(req, "intraday_granularity", None)
+                           or getattr(portfolios[0], "intraday_granularity", None)
+                           or "5m")
+            _multi_precheck = build_participation_minute_precheck(
+                True, req.end_date, _multi_gran, minute_root=resolve_minute_root())
+            if _multi_precheck:
+                logger.warning("[回测组合x%d] %s", len(portfolios), _multi_precheck)
+    except Exception:  # noqa: BLE001 — 预检失败不得影响回测
+        logger.debug("参与率分钟覆盖预检失败（忽略，不影响回测）", exc_info=True)
     for ps in portfolios:
         strategies = (
             db.query(Strategy).filter_by(portfolio_id=ps.id)

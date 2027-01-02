@@ -132,6 +132,24 @@ def _reset_tq_gate_state():
         pass
 
 
+@pytest.fixture(autouse=True)
+def _release_minute_wal_anchors():
+    """用例结束后释放分钟库的进程级 WAL 锚连接。
+
+    锚按库路径缓存、进程生命周期内常驻（生产语义，见
+    ``minute_download.store._ensure_wal_anchor``）。测试里各用例的 tmp 库各不相同，
+    不清理会让锚跨用例累积：既持有 tmp 文件句柄妨碍 pytest 清理，也让
+    ``wal_anchor_count()`` 全局计数在用例间失真。生产代码不调用本清理。
+    """
+    yield
+    try:
+        from core.services.minute_download.store import close_wal_anchors
+
+        close_wal_anchors()
+    except Exception:  # noqa: BLE001 — 清理失败不改变用例结论
+        pass
+
+
 # ---------------------------------------------------------------- 全局态隔离
 # 「逐文件单跑全绿、全量串跑成批变红」= 进程级全局态在用例之间泄漏。这里统一做
 # 「用例前快照 → 用例后还原」（只还原，不放宽断言、不跳过），覆盖已实证的泄漏点：

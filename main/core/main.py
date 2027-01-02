@@ -31,7 +31,7 @@ from core.api.live_position_scope import router as live_position_scope_router
 from core.api.chan import router as chan_router
 from core.api.chan_timetable import router as chan_timetable_router
 from core.api.index_enhancement import router as index_enhancement_router
-from core.tq.gate import TdxTaskBlocked
+from core.tq.gate import TDXConnectionError, TDXLockTimeout, TdxTaskBlocked
 from core.logging_config import setup_logging
 from core.services.backtest_service import (
     recover_stale_running_backtests, recover_stale_running_batch_runs,
@@ -511,6 +511,24 @@ async def tdx_task_blocked_handler(request: Request, exc: TdxTaskBlocked):
     from core.api.response import err as _err
 
     return JSONResponse(status_code=200, content=_err(409, str(exc), exc.to_dict()))
+
+
+@app.exception_handler(TDXConnectionError)
+async def tdx_connection_error_handler(request: Request, exc: TDXConnectionError):
+    """TQ 通道不可用的全局兜底（HTTP 200 + body-code），口径见 ``core.api.tq_errors``。
+
+    2027-01-02 实证：此前只注册 TdxTaskBlocked，通达信未启动时的
+    TDXConnectionError 落入下方 Exception 处理器 → HTTP 500「服务器内部错误」
+    + ``Unhandled exception`` 日志，对用户无信息量。按子类分流：
+    ``TDXLockTimeout`` → 409 通道占用；其它 → 503 通达信未连接。
+    路由层已显式捕获的入口（回测五入口、增量回测）优先，不受本兜底影响；
+    ``TdxTaskBlocked`` 有专用处理器（409 + 下次可用时刻），同样不被抢走。
+    """
+    from core.api.tq_errors import tq_channel_busy_error, tq_offline_error
+
+    if isinstance(exc, TDXLockTimeout):
+        return JSONResponse(status_code=200, content=tq_channel_busy_error(exc))
+    return JSONResponse(status_code=200, content=tq_offline_error(exc))
 
 
 @app.exception_handler(Exception)

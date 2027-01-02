@@ -16,6 +16,7 @@ import httpx
 import pytest
 from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
+from sqlalchemy.orm.exc import DetachedInstanceError
 
 from core.engine.account import Account
 from core.engine.bar_poller import parse_bar_time
@@ -39,6 +40,23 @@ from tq_iquant_shared.constants import SignalType, TradeType
 
 
 # ---------------- 共用辅助 ----------------
+def _oid(obj):
+    """读 ORM 对象主键，兼容 commit+close 后的 detached+expired 对象。
+
+    生产口径 ``expire_on_commit=True`` 下，测试自己 ``db.commit(); db.close()``
+    之后的对象读 ``obj.id`` 会抛 ``DetachedInstanceError``；``inspect().identity``
+    不受 expire 影响，恒可读。仅用于测试断言（引擎代码用 ``detach_loaded``）。
+    """
+    try:
+        return obj.id
+    except DetachedInstanceError:
+        from sqlalchemy import inspect as _sa_inspect
+        ident = _sa_inspect(obj).identity
+        if ident is None:
+            raise
+        return ident[0]
+
+
 def _db_factory():
     """内存 SQLite Session 工厂：返回 () -> Session，引擎每根 bar 取一个独立 Session。
 
@@ -54,8 +72,13 @@ def _db_factory():
         poolclass=StaticPool,
     )
     Base.metadata.create_all(engine)
-    # expire_on_commit=False：commit 后对象属性仍可访问（测试断言方便，不触发 refresh）
-    SessionLocal = sessionmaker(bind=engine, expire_on_commit=False)
+    # expire_on_commit=True：**与生产 `core.db.SessionLocal` 同口径**（默认即 True）。
+    # 此前夹具用 False「方便断言」，但那让实盘引擎整套测试跑在与生产不同的 Session
+    # 语义下——commit 后对象永不过期，生产中「在途单 detached/expired 读属性抛错」
+    # 的缺陷在测试里根本不可能复现（2026-11-10 DetachedInstanceError、2026-12-31
+    # InvalidRequestError 两次实证均被掩盖）。2026-01-02 切回生产口径：32 处测试
+    # 在 commit+close 后直接读 `lo.id` 的断言改用 `_oid()`，引擎代码零改动全绿。
+    SessionLocal = sessionmaker(bind=engine, expire_on_commit=True)
 
     def factory():
         return SessionLocal()
@@ -2704,7 +2727,7 @@ def test_order_status_transitions_submitted_to_filled():
     engine._poll_deals()
 
     db = factory()
-    lo2 = db.get(LiveOrder, lo.id)
+    lo2 = db.get(LiveOrder, _oid(lo))
     assert lo2.status == "filled"
     assert lo2.order_ref == "ref-abc-123"
     assert lo2.filled_quantity == 600
@@ -2746,7 +2769,7 @@ def test_order_status_transitions_partial_fill():
     engine._poll_deals()
 
     db = factory()
-    lo2 = db.get(LiveOrder, lo.id)
+    lo2 = db.get(LiveOrder, _oid(lo))
     assert lo2.status == "partial"
     assert lo2.filled_quantity == 300
     trades = db.query(LiveTrade).all()
@@ -3115,8 +3138,8 @@ def test_poll_deals_expires_stale_order_without_order_ref():
     engine._poll_deals()
 
     db = factory()
-    stale2 = db.get(LiveOrder, stale.id)
-    fresh2 = db.get(LiveOrder, fresh.id)
+    stale2 = db.get(LiveOrder, _oid(stale))
+    fresh2 = db.get(LiveOrder, _oid(fresh))
     # HTTP 桥（supports_remark=True）：无法追溯时保持 pending，绝不自动驳回
     assert stale2.status == "submitted"
     assert stale2.order_ref is None
@@ -3126,7 +3149,7 @@ def test_poll_deals_expires_stale_order_without_order_ref():
         LiveOrder.live_session_id == 1,
         LiveOrder.status.in_(["submitted", "partial"]),
     ).all()
-    assert {o.id for o in pending} == {stale.id, fresh.id}
+    assert {o.id for o in pending} == {_oid(stale), _oid(fresh)}
     db.close()
 
 
@@ -3162,7 +3185,7 @@ def test_poll_deals_backfills_via_remark_when_order_ref_missing():
     engine._poll_deals()
 
     db = factory()
-    lo2 = db.get(LiveOrder, lo.id)
+    lo2 = db.get(LiveOrder, _oid(lo))
     # 修复 A：order_ref 匹配不上，但按 remark 从 /deals 直连回填 → filled
     assert lo2.status == "filled"
     assert lo2.filled_quantity == 600
@@ -3209,7 +3232,7 @@ def test_poll_deals_remark_backfill_partial_then_filled_across_rounds():
     # 第1轮：partial（300/600），不 apply
     engine._poll_deals()
     db = factory()
-    lo2 = db.get(LiveOrder, lo.id)
+    lo2 = db.get(LiveOrder, _oid(lo))
     assert lo2.status == "partial"
     assert lo2.filled_quantity == 300
     assert ctx.positions.get(stock) is None or ctx.positions[stock].quantity == 0
@@ -3219,7 +3242,7 @@ def test_poll_deals_remark_backfill_partial_then_filled_across_rounds():
     _mock_orders_deals(rec, orders=[], deals=deals_round2)
     engine._poll_deals()
     db = factory()
-    lo3 = db.get(LiveOrder, lo.id)
+    lo3 = db.get(LiveOrder, _oid(lo))
     assert lo3.status == "filled"
     assert lo3.filled_quantity == 600
     assert ctx.positions[stock].quantity == 600
@@ -3259,7 +3282,7 @@ def test_poll_deals_bridge_offline_skips():
     engine._poll_deals()
 
     db = factory()
-    lo2 = db.get(LiveOrder, lo.id)
+    lo2 = db.get(LiveOrder, _oid(lo))
     assert lo2.status == "submitted"  # 未回填，下轮重试
     assert db.query(LiveTrade).count() == 0
     db.close()
@@ -3703,7 +3726,7 @@ def test_handle_bar_sell_allowed_when_inflight_untraceable():
     orders = db.query(LiveOrder).all()
     assert len(orders) == 2  # 不可追溯单（仍 submitted）+ 新止损卖单
     assert sorted(o.trade_type for o in orders) == ["sell", "sell"]
-    assert {o.status for o in orders if o.id != lo.id} == {"submitted"}
+    assert {o.status for o in orders if o.id != _oid(lo)} == {"submitted"}
     placed = [r for r in rec.requests if r.url.path == "/order"]
     assert len(placed) == 1
     db.close()
@@ -3842,7 +3865,7 @@ def test_backfill_updates_last_backfill_time_and_clears_pending():
     assert engine.last_backfill_time is not None
     assert engine.pending_orders_count == 0  # filled 后不在途
     db = factory()
-    lo2 = db.get(LiveOrder, lo.id)
+    lo2 = db.get(LiveOrder, _oid(lo))
     assert lo2.status == "filled"
     db.close()
 
@@ -7291,7 +7314,7 @@ def test_close_sweep_unfilled_order_marked_canceled():
     engine._maybe_close_sweep(now=datetime(2026, 8, 24, 15, 5))
 
     db = factory()
-    lo2 = db.get(LiveOrder, lo.id)
+    lo2 = db.get(LiveOrder, _oid(lo))
     assert lo2.status == "canceled"
     assert "close sweep" in (lo2.error_message or "")
     # 无成交 → 不写 LiveTrade、不 apply
@@ -7326,7 +7349,7 @@ def test_close_sweep_partial_fill_applied_then_canceled():
     engine._maybe_close_sweep(now=datetime(2026, 8, 24, 15, 5))
 
     db = factory()
-    lo2 = db.get(LiveOrder, lo.id)
+    lo2 = db.get(LiveOrder, _oid(lo))
     assert lo2.status == "canceled"          # 剩余收盘撤
     assert int(lo2.filled_quantity) == 300   # 成交部分保留
     assert db.query(LiveTrade).count() == 1
@@ -7355,7 +7378,7 @@ def test_close_sweep_terminal_status_54_canceled():
     engine._maybe_close_sweep(now=datetime(2026, 8, 24, 15, 5))
 
     db = factory()
-    assert db.get(LiveOrder, lo.id).status == "canceled"
+    assert db.get(LiveOrder, _oid(lo)).status == "canceled"
     db.close()
 
 
@@ -7378,7 +7401,7 @@ def test_close_sweep_junk_57_marked_rejected():
     engine._maybe_close_sweep(now=datetime(2026, 8, 24, 15, 5))
 
     db = factory()
-    assert db.get(LiveOrder, lo.id).status == "rejected"
+    assert db.get(LiveOrder, _oid(lo)).status == "rejected"
     db.close()
 
 
@@ -7405,7 +7428,7 @@ def test_close_sweep_defers_when_traded_volume_ahead_of_filled():
     engine._maybe_close_sweep(now=datetime(2026, 8, 24, 15, 5))
 
     db = factory()
-    lo2 = db.get(LiveOrder, lo.id)
+    lo2 = db.get(LiveOrder, _oid(lo))
     assert lo2.status == "submitted"          # 未 cancel（延后）
     assert int(lo2.filled_quantity) == 0       # /deals 没回报，不凭空 apply
     db.close()
@@ -7438,7 +7461,7 @@ def test_close_sweep_deferred_then_completes_after_deals_catch_up():
     engine._maybe_close_sweep(now=datetime(2026, 8, 24, 15, 6))
 
     db = factory()
-    lo2 = db.get(LiveOrder, lo.id)
+    lo2 = db.get(LiveOrder, _oid(lo))
     assert lo2.status == "canceled"
     assert int(lo2.filled_quantity) == 300
     db.close()
@@ -7467,7 +7490,7 @@ def test_close_sweep_idempotent_same_day():
     engine._maybe_close_sweep(now=datetime(2026, 8, 24, 15, 10))
 
     db = factory()
-    assert db.get(LiveOrder, lo2.id).status == "submitted"  # 同日二次不清扫
+    assert db.get(LiveOrder, _oid(lo2)).status == "submitted"  # 同日二次不清扫
     db.close()
 
 
@@ -8192,8 +8215,8 @@ def test_tick_main_expires_stale_order_without_order_ref(monkeypatch):
     engine._tick_main()
 
     db = factory()
-    stale2 = db.get(LiveOrder, stale.id)
-    fresh2 = db.get(LiveOrder, fresh.id)
+    stale2 = db.get(LiveOrder, _oid(stale))
+    fresh2 = db.get(LiveOrder, _oid(fresh))
     assert stale2.status == "submitted"   # 桥通道：无法追溯保持 pending
     assert (stale2.error_message or "").startswith("bridge_order_untraceable:")
     assert fresh2.status == "submitted"  # 未超时不动
@@ -8243,7 +8266,7 @@ def test_expire_stale_backfills_via_remark_before_rejecting():
     db.close()
 
     db = factory()
-    lo2 = db.get(LiveOrder, stale.id)
+    lo2 = db.get(LiveOrder, _oid(stale))
     # 修复 A+：超时但 /deals 有 remark 成交 → 回填 filled，不 rejected
     assert lo2.status == "filled"
     assert lo2.filled_quantity == 600
@@ -8284,7 +8307,7 @@ def test_expire_stale_rejects_when_no_deals_match():
     db.close()
 
     db = factory()
-    lo2 = db.get(LiveOrder, stale.id)
+    lo2 = db.get(LiveOrder, _oid(stale))
     assert lo2.status == "submitted"  # 桥通道：查不到不驳回
     assert (lo2.error_message or "").startswith("bridge_order_untraceable:")
     db.close()
@@ -8319,7 +8342,7 @@ def test_expire_stale_backfill_skips_order_without_bridge_order_id():
     db.close()
 
     db = factory()
-    lo2 = db.get(LiveOrder, stale.id)
+    lo2 = db.get(LiveOrder, _oid(stale))
     assert lo2.status == "submitted"  # 无 remark 键，兜底跳过，仍保持 pending
     assert (lo2.error_message or "").startswith("bridge_order_untraceable:")
     db.close()
@@ -8355,7 +8378,7 @@ def test_expire_stale_backfill_tolerates_bridge_offline():
     db.close()
 
     db = factory()
-    lo2 = db.get(LiveOrder, stale.id)
+    lo2 = db.get(LiveOrder, _oid(stale))
     assert lo2.status == "submitted"  # 桥离线无法兜底，保持 pending
     db.close()
 
@@ -8388,7 +8411,7 @@ def test_poll_deals_does_not_reject_when_deals_has_remark_fill():
     engine._poll_deals()
 
     db = factory()
-    lo2 = db.get(LiveOrder, stale.id)
+    lo2 = db.get(LiveOrder, _oid(stale))
     assert lo2.status == "filled"  # 走全链路也不被 reject
     assert lo2.filled_quantity == 600
     assert ctx.positions[stock].quantity == 600
@@ -8440,7 +8463,7 @@ def test_poll_deals_marks_fully_canceled_order():
     engine._poll_deals()
 
     db = factory()
-    lo2 = db.get(LiveOrder, lo.id)
+    lo2 = db.get(LiveOrder, _oid(lo))
     assert lo2.status == "canceled"
     assert lo2.filled_quantity == 0
     assert db.query(LiveTrade).count() == 0
@@ -8472,7 +8495,7 @@ def test_poll_deals_partial_cancel_applies_fills_then_cancels():
     engine._poll_deals()
 
     db = factory()
-    lo2 = db.get(LiveOrder, lo.id)
+    lo2 = db.get(LiveOrder, _oid(lo))
     assert lo2.status == "canceled"          # 部撤终态
     assert lo2.filled_quantity == 300        # 部分成交真实落账
     trades = db.query(LiveTrade).all()
@@ -8503,7 +8526,7 @@ def test_poll_deals_cancel_defers_when_deals_lag():
     engine._poll_deals()
 
     db = factory()
-    lo2 = db.get(LiveOrder, lo.id)
+    lo2 = db.get(LiveOrder, _oid(lo))
     assert lo2.status == "submitted"         # 不提前 cancel，等 /deals
     assert db.query(LiveTrade).count() == 0
     db.close()
@@ -8531,7 +8554,7 @@ def test_poll_deals_filled_not_canceled_by_status_sync():
     engine._poll_deals()
 
     db = factory()
-    lo2 = db.get(LiveOrder, lo.id)
+    lo2 = db.get(LiveOrder, _oid(lo))
     assert lo2.status == "filled"
     assert ctx.positions["600000.SH"].quantity == 600
     db.close()
@@ -8555,7 +8578,7 @@ def test_poll_deals_inflight_status_stays_submitted():
     engine._poll_deals()
 
     db = factory()
-    lo2 = db.get(LiveOrder, lo.id)
+    lo2 = db.get(LiveOrder, _oid(lo))
     assert lo2.status == "submitted"
     db.close()
 
@@ -8581,13 +8604,13 @@ def test_deals_down_filled_order_advances_from_orders_row():
 
     engine._poll_deals()  # 第 1 轮：/deals 失败 1 次，未达阈值 → 不动
     db = factory()
-    assert db.get(LiveOrder, lo.id).status == "submitted"
+    assert db.get(LiveOrder, _oid(lo)).status == "submitted"
     db.close()
 
     engine._poll_deals()  # 第 2 轮：连续失败 2 次 → 按 /orders 复核全成
 
     db = factory()
-    lo2 = db.get(LiveOrder, lo.id)
+    lo2 = db.get(LiveOrder, _oid(lo))
     assert lo2.status == "filled"
     assert lo2.filled_quantity == 600
     assert lo2.filled_price == Decimal("9.24")
@@ -8619,7 +8642,7 @@ def test_deals_down_unconfirmable_fill_alerts_and_stays_submitted():
     engine._poll_deals()   # 第 3 轮：告警不刷屏
 
     db = factory()
-    lo2 = db.get(LiveOrder, lo.id)
+    lo2 = db.get(LiveOrder, _oid(lo))
     assert lo2.status == "submitted"          # 绝不假装成交
     assert lo2.filled_quantity == 0
     assert (lo2.error_message or "").startswith("bridge_deals_stale:")
@@ -8661,7 +8684,7 @@ def test_poll_deals_status_55_part_succ_stays_alive():
     engine._poll_deals()
 
     db = factory()
-    lo2 = db.get(LiveOrder, lo.id)
+    lo2 = db.get(LiveOrder, _oid(lo))
     # 仍是在途状态，绝不 canceled
     assert lo2.status in ("submitted", "partial")
     assert lo2.status != "canceled"
@@ -8689,7 +8712,7 @@ def test_poll_deals_status_57_junk_marks_rejected():
     engine._poll_deals()
 
     db = factory()
-    lo2 = db.get(LiveOrder, lo.id)
+    lo2 = db.get(LiveOrder, _oid(lo))
     assert lo2.status == "rejected"
     assert lo2.filled_quantity == 0
     assert db.query(LiveTrade).count() == 0
@@ -8714,7 +8737,7 @@ def test_poll_deals_cancel_missing_from_orders_stays_submitted():
     engine._poll_deals()
 
     db = factory()
-    lo2 = db.get(LiveOrder, lo.id)
+    lo2 = db.get(LiveOrder, _oid(lo))
     assert lo2.status == "submitted"
     db.close()
 
@@ -8734,7 +8757,7 @@ def test_poll_deals_cancel_bridge_offline_stays_submitted():
     engine._poll_deals()  # 不应抛异常
 
     db = factory()
-    lo2 = db.get(LiveOrder, lo.id)
+    lo2 = db.get(LiveOrder, _oid(lo))
     assert lo2.status == "submitted"
     db.close()
 

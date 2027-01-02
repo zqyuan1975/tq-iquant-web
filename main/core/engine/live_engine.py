@@ -32,9 +32,17 @@ from typing import (
 from uuid import uuid4
 
 from sqlalchemy import case, func, or_
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.dialects.sqlite import insert as sqlite_insert
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.exc import DetachedInstanceError
+
+# 在途单属性不可读的全部形态。此前只兜 DetachedInstanceError（detached+expired，
+# 2026-11-10 实证）；2026-12-31 14:19:08 再现实证：对象为 **bound+expired** 时读属性
+# 触发惰性重载，与另一线程共用同一 Session → InvalidRequestError「concurrent
+# operations are not permitted」漏过兜底，整根 bar 信号评估被打断。
+# DetachedInstanceError 是 SQLAlchemyError 的子类，统一按父类兜底。
+_INFLIGHT_READ_ERRORS = (SQLAlchemyError,)
 
 from .portfolio import Portfolio
 from .position import Position
@@ -158,6 +166,7 @@ from .live.market_data import (
 from .live.order_machine import (
     OrderStateMachine,
     detach_loaded,
+    inflight_attr,
     _ORDER_REF_MATCH_TIMEOUT,
     _ORDER_INSERT_TOLERANCE,
     _ORDER_STATUS_FILLED,
@@ -14391,7 +14400,7 @@ class LiveEngine:
                             or err.startswith(_MANUAL_REVIEW_MARKER)):
                         continue
                     remaining = int(lo.quantity or 0) - int(lo.filled_quantity or 0)
-                except DetachedInstanceError:
+                except _INFLIGHT_READ_ERRORS:
                     # 与 inflight_opens 同口径：属性不可读的单跳过，不打断整批
                     logger.warning(
                         "在途卖单属性不可读（detached+expired），inflight_sell 去重跳过该单")
@@ -15267,14 +15276,17 @@ class LiveEngine:
                 try:
                     # P1#8（2026-11-16）：大小写归一化判定——直接比较 "buy" 时一条
                     # 大写回执行会让在途 BUY 漏计 → OPEN 闸少算 → 超开一仓。
-                    if _is_buy_trade_type(lo.trade_type):
-                        inflight_opens.setdefault(lo.strategy_id, set()).add(
-                            lo.stock_code)
-                except DetachedInstanceError:
+                    # 不可变字段读 detach 时的快照（inflight_attr），不触发 ORM 惰性
+                    # 加载：2026-12-31 实证 bound+expired 对象的重载与并发线程冲突。
+                    if _is_buy_trade_type(inflight_attr(lo, "trade_type")):
+                        inflight_opens.setdefault(
+                            inflight_attr(lo, "strategy_id"), set()).add(
+                            inflight_attr(lo, "stock_code"))
+                except _INFLIGHT_READ_ERRORS:
                     # 兜底：在途集合应只存已加载对象（见 order_machine.detach_loaded），
-                    # 万一残留 expired 实例，跳过该单而不是打断整根 bar 的信号评估。
+                    # 万一残留异常态且无快照，跳过该单而不是打断整根 bar 的信号评估。
                     logger.warning(
-                        "在途单属性不可读（detached+expired），in-flight 注入跳过该单")
+                        "在途单属性不可读（detached/expired），in-flight 注入跳过该单")
         # B5：每日首 bar 更新组合市场状态（未启用策略/provider 缺省 → 跳过，行为不变）
         if not baseline:
             self._maybe_update_regime(portfolio, bar.bar_time.date())
@@ -17106,7 +17118,7 @@ class LiveEngine:
                     if qty <= 0 or lo.price is None:
                         continue
                     total += Decimal(str(lo.price)) * qty
-                except DetachedInstanceError:
+                except _INFLIGHT_READ_ERRORS:
                     # 兜底：在途集合应只存已加载对象（order_machine.detach_loaded）。
                     # 残留 expired 实例时跳过该单并告警——绝不能因预留口径把整批
                     # 提交打断（2026-11-10 实证：此处的 DetachedInstanceError 直接

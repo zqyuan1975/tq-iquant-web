@@ -13,9 +13,16 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session
 
 from core.api.response import err, ok
+from core.api.tq_errors import tq_channel_busy_error, tq_offline_error
 from core.db import get_db
 from core.services import incremental_backtest as svc
-from core.tq.gate import P2, TdxTaskBlocked, tdx_priority
+from core.tq.gate import (  # noqa: F401 — 类型标注用
+    P2,
+    TDXConnectionError,
+    TDXLockTimeout,
+    TdxTaskBlocked,
+    tdx_priority,
+)
 
 router = APIRouter(prefix="/api/incremental", tags=["incremental"])
 
@@ -54,6 +61,12 @@ def post_rebuild(body: RebuildRequest, db: Session = Depends(get_db)):
                 force_rebuild=True)
     except TdxTaskBlocked:
         raise  # 交给全局处理器：返回 409 + 下次可用时刻
+    except TDXLockTimeout as exc:
+        # 通道被其它任务占用：与回测入口同一 409 语义，不被下方 500 吞掉
+        return tq_channel_busy_error(exc)
+    except TDXConnectionError as exc:
+        # 通达信未启动/未登录：与回测入口同一 503 语义，不暴露为「重建接缝失败」500
+        return tq_offline_error(exc)
     except Exception as exc:  # noqa: BLE001
         return err(500, "重建接缝失败：%s" % exc)
     if result.get("status") == "error":
@@ -70,6 +83,12 @@ def post_validate(body: ValidateRequest, db: Session = Depends(get_db)):
                 from_date=body.from_date, to_date=body.to_date)
     except TdxTaskBlocked:
         raise
+    except TDXLockTimeout as exc:
+        # 通道被其它任务占用：与回测入口同一 409 语义，不被下方 500 吞掉
+        return tq_channel_busy_error(exc)
+    except TDXConnectionError as exc:
+        # 通达信未启动/未登录：与回测入口同一 503 语义，不暴露为「双跑校验失败」500
+        return tq_offline_error(exc)
     except Exception as exc:  # noqa: BLE001
         return err(500, "双跑校验失败：%s" % exc)
     if result.get("status") == "error":
