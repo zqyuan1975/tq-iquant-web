@@ -44,6 +44,9 @@ import {
 marked.setOptions({ gfm: true, breaks: false })
 
 const { theme } = useTheme()
+// Vue Router 的 useRouter() 只能在 setup() 期间注入；事件回调里再调用会拿到
+// undefined 并静默失败（「建单」深链点击无反应的根因）。在 setup 顶层取一次。
+const router = useRouter()
 
 const tab = ref<'review' | 'signals' | 'backtest'>('review')
 const TABS = [
@@ -1475,7 +1478,6 @@ let chartTimer: number | null = null
 /** 投研信号 → 实盘命令单深链：把日期/代码/买点/收盘价带到「缠论实盘」预填，
  *  执行仍走实盘侧纪律闸与引擎校验，不绕过任何风控。 */
 function toChanLive(r: ChanSignalRow) {
-  const router = useRouter()
   if (!router) return
   const sig = String(r.buy_signal || r.buy_action || '')
   router.push({

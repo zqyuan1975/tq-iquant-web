@@ -321,8 +321,11 @@ def test_block_persists_all_fields_and_reads_back_after_restart(db, _state):
     """阻断写入后：代码/原因/操作人/有效期/创建时间落盘；重新读文件仍一致。"""
     from core.chan import chan_blacklist_service as bl
 
+    # 动态未来到期日：写死日期会在跨年后被「到期日不能早于今天」拒绝
+    from datetime import date as _date, timedelta as _timedelta
+    until_day = (_date.today() + _timedelta(days=30)).isoformat()
     out = bl.block(db, "000001.SZ", "业绩预亏公告，预亏 3–5 亿", "张三工号8899",
-                   until_mode=bl.UNTIL_DATE, until_date="2026-12-31")
+                   until_mode=bl.UNTIL_DATE, until_date=until_day)
     assert out["ok"] is True and out["code"] == "000001"
 
     # 1) 磁盘原始行（data/chan/blacklist.json → entries[]）
@@ -330,7 +333,7 @@ def test_block_persists_all_fields_and_reads_back_after_restart(db, _state):
     row = [e for e in raw if e["code"] == "000001"][0]
     assert row["reason"] == "业绩预亏公告，预亏 3–5 亿"
     assert row["operator"] == "张三工号8899"
-    assert row["until_mode"] == "date" and row["until_date"] == "2026-12-31"
+    assert row["until_mode"] == "date" and row["until_date"] == until_day
     assert row["created_at"]
     assert row["released_at"] is None
 
@@ -339,8 +342,8 @@ def test_block_persists_all_fields_and_reads_back_after_restart(db, _state):
     e = [x for x in st["entries"] if x["code"] == "000001"][0]
     assert e["operator"] == "张三工号8899"
     assert e["reason"] == "业绩预亏公告，预亏 3–5 亿"
-    assert e["expires_at"] == "2026-12-31"
-    assert e["until_text"] == "至 2026-12-31"
+    assert e["expires_at"] == until_day
+    assert e["until_text"] == f"至 {until_day}"
     assert e["status"] == bl.ST_ACTIVE
     assert st["n_active"] == 1
 

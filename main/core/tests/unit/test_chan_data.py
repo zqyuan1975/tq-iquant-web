@@ -812,3 +812,65 @@ def test_cache_guard_flags_nonfinite_ohlcv(tmp_path):
     problems = guard.check_one("000001")
     assert any("非法 OHLCV/amount 1 行" in p for p in problems)
 
+
+def _stub_tq_with_counts(monkeypatch, bars_by_count):
+    """按 count 返回不同长度的 1d 日K；30m 返回空（本组只测日线口径）。"""
+    calls = []
+
+    class StubTQ:
+        def get_history_raw(self, stocks, periods, start="", end="",
+                            dividend_type="none", count=100, priority=None):
+            calls.append((tuple(stocks), periods[0], int(count)))
+            n = bars_by_count.get(int(count), 0)
+            idx = pd.bdate_range(end="2026-11-27", periods=n) if n else pd.DatetimeIndex([])
+            fields = {
+                "Open": [10.0] * n, "High": [10.2] * n,
+                "Low": [9.9] * n, "Close": [10.1] * n,
+                "Volume": [1_000_000.0] * n, "Amount": [10_000.0] * n,
+            }
+            return {periods[0]: {k: pd.DataFrame({s: v for s in stocks}, index=idx)
+                                 for k, v in fields.items()}}
+
+    from core.chan import chan_data_service as svc
+    monkeypatch.setattr(svc, "TQData", StubTQ)
+    monkeypatch.setattr(svc, "_merge_min30_from_minutes",
+                        lambda code, market, day: {"ok": False, "added": 0, "reason": "stub"})
+    return calls
+
+
+def test_refresh_short_cache_refetches_400_bars_instead_of_rebuilding_from_15(cache_dir, monkeypatch):
+    """缓存不足 60 行触发全量重建时，须单独补拉 400 根，不能复用 15 根增量。"""
+    _seed(cache_dir, "301660", end_date="2026-11-25", n=39)
+    calls = _stub_tq_with_counts(monkeypatch, {15: 15, 400: 80})
+
+    out = _svc_refresh(monkeypatch, codes=["301660"])
+    assert out["ok"] is True, out
+    assert (("301660.SZ",), "1d", 400) in calls, "短缓存票必须用 400 根补拉后重建"
+    row = out["results"][0]
+    assert row["ok"] is True and "全量重建" in row["msg"]
+    payload = json.loads((cache_dir / "A_301660_day.json").read_text(encoding="utf-8"))
+    assert len(payload["rows"]) == 80
+    assert payload["rows"][-1]["date"] == "2026-11-27"
+
+
+def test_refresh_insufficient_new_listing_is_skipped_not_counted_as_failure(cache_dir, monkeypatch):
+    """新股即使拉满 400 根仍不足 60 根时，显式跳过、不把整批标为数据错误。"""
+    _seed(cache_dir, "301660", end_date="2026-11-25", n=39)
+    _seed(cache_dir, "000001", end_date="2026-11-25", n=80)
+    calls = _stub_tq_with_counts(monkeypatch, {15: 15, 400: 15})
+
+    out = _svc_refresh(monkeypatch, codes=["301660", "000001"])
+    assert out["ok"] is True, out
+    assert out["insufficient_history"] == ["301660"]
+    assert out["failed_codes"] == []
+    assert "完成 1/1" in out["message"]
+    assert "新股历史不足60根跳过1只（301660）" in out["message"]
+    assert (("301660.SZ",), "1d", 400) in calls
+
+
+def _svc_refresh(monkeypatch, **kwargs):
+    from core.chan import chan_data_service as svc
+    monkeypatch.setattr(svc, "_now_shanghai", lambda: datetime(2026, 11, 27, 15, 30))
+    monkeypatch.setattr(svc, "expected_latest_trading_day", lambda: date(2026, 11, 27))
+    return svc.refresh(**kwargs)
+

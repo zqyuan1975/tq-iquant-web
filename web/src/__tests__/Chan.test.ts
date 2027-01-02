@@ -1,9 +1,14 @@
 import { describe, it, expect, vi, beforeEach } from 'vitest'
 import { mount, flushPromises } from '@vue/test-utils'
-import { reactive } from 'vue'
+import { getCurrentInstance, reactive } from 'vue'
+
+const routerMock = vi.hoisted(() => ({ push: vi.fn() }))
 
 vi.mock('vue-router', () => ({
+  // 还原 Vue Router 真实注入语义：useRouter() 只在 setup() 期间返回 router，
+  // 事件回调里调用返回 undefined（防止「建单」深链再次把 useRouter 写进回调）。
   useRoute: () => reactive({ path: '/chan-review', name: 'chan-review' }),
+  useRouter: () => getCurrentInstance() ? routerMock : undefined,
   RouterLink: { props: ['to'], template: '<a><slot /></a>' },
 }))
 
@@ -662,6 +667,7 @@ describe('ChanReview.vue — 缠论投研页', () => {
   })
 
   it('信号明细行提供「建单」入口，打通投研→实盘深链', async () => {
+    routerMock.push.mockClear()
     const w = mount(ChanReview)
     await flushPromises()
     await w.findAll('.tabs .btn')[1].trigger('click')
@@ -669,6 +675,12 @@ describe('ChanReview.vue — 缠论投研页', () => {
     const btn = w.find('[data-test="chan-to-live"]')
     expect(btn.exists()).toBe(true)
     expect(btn.text()).toBe('建单')
+    await btn.trigger('click')
+    expect(routerMock.push).toHaveBeenCalledTimes(1)
+    expect(routerMock.push).toHaveBeenCalledWith(expect.objectContaining({
+      path: '/chan-live',
+      query: expect.objectContaining({ code: '000001', signal: 'CHAN_B2' }),
+    }))
   })
 
   it('缠论实盘页按 URL 查询参数预填投研信号', async () => {

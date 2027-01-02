@@ -140,6 +140,12 @@ def _validate_rows(code: str, rows: List[dict], target: str) -> List[str]:
     return problems
 
 
+def _is_insufficient_history(problems: List[str]) -> bool:
+    """仅因总根数不足 60（新股/上市时间短）而校验不通过，与数据损坏区分。"""
+    return bool(problems) and all(
+        p.startswith("行数 ") and "< 60" in p for p in problems)
+
+
 # A 股 30 分钟K的 8 个收线刻度（HHMMSS）。min30 缓存只允许出现这些秒键；
 # 其余（如 10:05、10:35 这类取数时钟/快照时刻）属伪行，落盘前一律丢弃。
 M30_SECONDS = {"100000", "103000", "110000", "113000",
@@ -649,6 +655,35 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
         if "Close" in fields and len(getattr(fields["Close"], "index", [])):
             by_symbol[sym] = fields
 
+    # 缓存不足 60 行会触发全量重建（_validate_rows 要求 ≥60 根），但默认
+    # count=15 只拉 15 根增量——旧实现用 15 根重建必然「行数 15 < 60」，
+    # 让新股/短缓存票永久卡在旧日期并把整批刷新标成失败（2027-01-02
+    # 301660 粤芯半导-U 实证）。按文档口径对这类标的单独补拉 400 根；
+    # 补拉失败不阻断原 15 根结果，后续仍按「历史不足 60 根」显式跳过。
+    short_syms: List[str] = []
+    if not full and int(count) < 60:
+        for code, market, sym in scope:
+            if market == "A" and len(_load_rows(code, market)) < 60:
+                short_syms.append(sym)
+        short_syms = list(dict.fromkeys(short_syms))
+    if short_syms:
+        try:
+            raw_short = TQData().get_history_raw(
+                stocks=short_syms, periods=["1d"], start="", end="",
+                dividend_type="none", count=400,
+            )
+            frames_short = (raw_short or {}).get("1d") or {}
+            for sym in short_syms:
+                fields = {}
+                for name in ("Open", "High", "Low", "Close", "Volume", "Amount"):
+                    col = frames_short.get(name)
+                    if col is not None and sym in getattr(col, "columns", []):
+                        fields[name] = col[sym]
+                if "Close" in fields and len(getattr(fields["Close"], "index", [])):
+                    by_symbol[sym] = fields
+        except Exception:  # noqa: BLE001 — 保留首轮结果，无法补足时按不足 60 根显式跳过
+            pass
+
     # 30 分钟K（盘中入场确认的数据源）：A 股标的随同一次「同步最新K线」增量补齐，
     # 替代 vendored fetch_min30.py 的 127.0.0.1:17709 端口路径（连接器红线）。
     min30_by_symbol: Dict[str, Dict[str, Any]] = {}
@@ -677,8 +712,11 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
 
     results = []
     n_ok = 0
+    insufficient_codes: List[str] = []   # 上市/缓存历史 <60 根：不落盘，也不计入刷新失败
+    failed_codes: List[str] = []         # 真实失败：计入刷新失败并上屏
     for code, market, sym in scope:
         if sym not in by_symbol:
+            failed_codes.append(code)
             results.append({"code": code, "market": market, "ok": False,
                             "msg": "TQ 返回空", "added": 0, "repaired": 0})
             continue
@@ -688,6 +726,7 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
 
         incoming = _extract_bars(by_symbol[sym], minute=False)
         if not incoming:
+            failed_codes.append(code)
             results.append({"code": code, "market": market, "ok": False,
                             "msg": "TQ 返回空", "added": 0, "repaired": 0})
             continue
@@ -705,9 +744,14 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
             target = merged[-1]["date"]
             problems = _validate_rows(code, merged, target)
             if problems:
+                if _is_insufficient_history(problems):
+                    insufficient_codes.append(code)
+                    msg = f"历史不足60根({len(merged)}根)，新股暂不落盘"
+                else:
+                    failed_codes.append(code)
+                    msg = f"校验失败未落盘: {'; '.join(problems)}"
                 day_row = {"code": code, "market": market, "ok": False,
-                           "msg": f"校验失败未落盘: {'; '.join(problems)}",
-                           "added": 0, "repaired": 0}
+                           "msg": msg, "added": 0, "repaired": 0}
             else:
                 payload = {
                     "code": code, "period": "day", "market": market,
@@ -759,9 +803,14 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
                 target = merged[-1]["date"]
                 problems = _validate_rows(code, merged, target)
                 if problems:
+                    if _is_insufficient_history(problems):
+                        insufficient_codes.append(code)
+                        msg = f"历史不足60根({len(merged)}根)，新股暂不落盘"
+                    else:
+                        failed_codes.append(code)
+                        msg = f"校验失败未落盘: {'; '.join(problems)}"
                     day_row = {"code": code, "market": market, "ok": False,
-                               "msg": f"校验失败未落盘: {'; '.join(problems)}",
-                               "added": 0, "repaired": 0}
+                               "msg": msg, "added": 0, "repaired": 0}
                 else:
                     payload = {
                         "code": code, "period": "day", "market": market,
@@ -881,9 +930,21 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
         if src:
             min30_written += 1
 
-    out = {"ok": n_ok == len(scope) and n_ok > 0, "reason_code": None,
-           "message": f"完成 {n_ok}/{len(scope)}" + (
-               f"（30分钟K失败：{min30_error}）" if min30_error else ""),
+    # 历史不足 60 根的新股属「不适用 60 根门槛」，不计入刷新失败分母；
+    # 由此整批 ok 只取决于可判定标的，清洗计数与真实失败分开表述，避免误报数据错误。
+    eligible = len(scope) - len(insufficient_codes)
+    parts = [f"完成 {n_ok}/{eligible}"]
+    if insufficient_codes:
+        parts.append(f"新股历史不足60根跳过{len(insufficient_codes)}只"
+                     f"（{','.join(insufficient_codes[:5])}）")
+    if failed_codes:
+        parts.append(f"失败{len(failed_codes)}只（{','.join(failed_codes[:5])}）")
+    if min30_error:
+        parts.append(f"30分钟K失败：{min30_error}")
+    out = {"ok": n_ok == eligible and n_ok > 0, "reason_code": None,
+           "message": "；".join(parts),
+           "insufficient_history": insufficient_codes,
+           "failed_codes": failed_codes,
            "minute": bool(minute),
            "min30_ok": (min30_error is None) if minute else None,
            "results": results}
@@ -895,12 +956,10 @@ def refresh(codes: Optional[List[str]] = None, count: int = 15,
             "min30_placeholder_dropped": placeholder_total,
         })
         detail = [f"30分钟K写入{min30_written}只"]
-        if min30_error:
-            detail.append(f"整批失败({min30_error})")
         if offgrid_total:
-            detail.append(f"丢弃非整刻度{offgrid_total}行")
+            detail.append(f"清洗非整刻度{offgrid_total}行")
         if placeholder_total:
-            detail.append(f"丢弃占位{placeholder_total}日")
+            detail.append(f"清洗占位{placeholder_total}日")
         out["message"] += "；" + "，".join(detail)
     if min30_error:
         out["min30_error"] = min30_error
