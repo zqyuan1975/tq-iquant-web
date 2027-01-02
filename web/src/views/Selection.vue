@@ -10,6 +10,7 @@ import {
   createSelectionScheme,
   createSelectionVersion,
   deliverSelection,
+  fetchSelectionTqFinance,
   freezeSelectionSnapshot,
   getSelectionDataStatus,
   getSelectionBuildStatus,
@@ -32,6 +33,7 @@ import {
   getSelectionSessionBinding,
   getSelectionSnapshot,
   getSelectionSnapshots,
+  getSelectionTqFinanceCatalog,
   getSelectionWideDbStatus,
   importSelectionWarehouse,
   publishSelectionSnapshot,
@@ -71,6 +73,8 @@ import {
   type SelectionStats,
   type SelectionStockRow,
   type SelectionVersionItem,
+  type TqFinanceCatalog,
+  type TqFinanceFetchResult,
   type WideDbStatus,
 } from '../api'
 import {
@@ -205,6 +209,68 @@ const importing = ref(false)
 const importResult = ref<SelectionImportResult | null>(null)
 const gpAuditDay = ref(new Date().toISOString().slice(0, 10))
 const gpAudit = ref<Record<string, unknown> | null>(null)
+
+// TQ 全量财务按需取数（只读诊断，与内置宽库/打分字段集隔离）
+const tqCatalog = ref<TqFinanceCatalog | null>(null)
+const tqSource = ref('fn')
+const tqFieldsText = ref('FN1, FN197')
+const tqCodesText = ref('000001.SZ, 600519.SH')
+const tqKeyword = ref('')
+const tqMatches = ref<{ family: string; code: string; name: string; type: string }[]>([])
+const tqStart = ref('')
+const tqEnd = ref('')
+const tqReportType = ref('tag_time')
+const tqYear = ref(0)
+const tqMmdd = ref(0)
+const tqBusy = ref(false)
+const tqResult = ref<TqFinanceFetchResult | null>(null)
+const tqErr = ref('')
+const tqSourceOptions = computed(() =>
+  Object.entries(tqCatalog.value?.sources || {}).map(([key, v]) => ({ key, ...v })))
+const tqActiveSource = computed(() => tqCatalog.value?.sources?.[tqSource.value] || null)
+
+function splitTokens(text: string): string[] {
+  return String(text || '')
+    .split(/[\s,，;；\n]+/)
+    .map((s) => s.trim())
+    .filter(Boolean)
+}
+async function loadTqCatalog() {
+  try {
+    tqCatalog.value = await getSelectionTqFinanceCatalog()
+  } catch { /* 目录加载失败不阻塞其它数据体检功能 */ }
+}
+async function searchTqFields() {
+  try {
+    const r = await getSelectionTqFinanceCatalog(
+      tqKeyword.value, tqActiveSource.value?.field_family || '')
+    tqMatches.value = r.matches || []
+  } catch (e: any) { tqErr.value = `字段搜索失败：${e?.message || e}` }
+}
+function appendTqField(code: string) {
+  const cur = splitTokens(tqFieldsText.value)
+  if (!cur.includes(code)) cur.push(code)
+  tqFieldsText.value = cur.join(', ')
+}
+async function doTqFetch() {
+  tqBusy.value = true
+  tqErr.value = ''
+  tqResult.value = null
+  try {
+    tqResult.value = await fetchSelectionTqFinance({
+      source: tqSource.value,
+      codes: splitTokens(tqCodesText.value),
+      fields: splitTokens(tqFieldsText.value),
+      start_time: tqStart.value.trim(),
+      end_time: tqEnd.value.trim(),
+      report_type: tqReportType.value,
+      year: Number(tqYear.value) || 0,
+      mmdd: Number(tqMmdd.value) || 0,
+    })
+    if (tqResult.value?.error) tqErr.value = tqResult.value.error
+  } catch (e: any) { tqErr.value = `取数失败：${e?.message || e}` }
+  finally { tqBusy.value = false }
+}
 // 宽库字段级完整性：某关键列缺失率 > 20% 就显式标出（整列为空 = 该因子已失效）
 const weakColumns = computed(() =>
   Object.entries(dataStatus.value?.column_null_rates || {})
@@ -1011,6 +1077,7 @@ onMounted(() => {
   loadStockPools()
   loadBuildStatus()
   loadReplayWarnings()
+  loadTqCatalog()
 })
 onUnmounted(() => {
   if (buildTimer !== undefined) window.clearInterval(buildTimer)
@@ -2131,6 +2198,82 @@ async function delMember(mid: number) {
           </p>
         </template>
         <p v-else class="hint">未获取到构建状态（后端未加载新路由时需重启后端）。</p>
+      </div>
+
+      <div class="card" style="padding:12px;margin-bottom:12px" data-test="tq-finance-panel">
+        <h3 style="margin-top:0">TQ 全量财务取数（只读按需）</h3>
+        <p class="hint" style="margin-top:0">
+          内置宽库只取固定 22 个 FN（21 个 REQUIRED_FN + 公告日）+ GP16，供打分与冻结快照使用；此处按 TQ 手册任意字段直接取数，
+          <b>不写宽库、不改选股权重</b>，走 P2 通道闸与分片。
+        </p>
+        <div v-if="tqCatalog" class="stat-grid" style="margin-bottom:10px" data-test="tq-finance-catalog">
+          <div><span class="hint">FN 手册 / 内置</span><b>{{ tqCatalog.counts.fn }} / {{ tqCatalog.builtin_covered.fn }}</b></div>
+          <div><span class="hint">GO 手册 / 内置</span><b>{{ tqCatalog.counts.go }} / {{ tqCatalog.builtin_covered.go }}</b></div>
+          <div><span class="hint">GP 手册 / 内置</span><b>{{ tqCatalog.counts.gp }} / {{ tqCatalog.builtin_covered.gp }}</b></div>
+          <div><span class="hint">目录版本</span><b>{{ tqCatalog.version }}</b></div>
+        </div>
+        <div class="form-row">
+          <select v-model="tqSource" data-test="tq-finance-source" style="width:240px">
+            <option v-for="s in tqSourceOptions" :key="s.key" :value="s.key">
+              {{ s.label }}（{{ s.api }}）
+            </option>
+          </select>
+          <button class="btn btn-sm" :disabled="tqBusy" data-test="tq-finance-search" @click="searchTqFields">
+            搜索字段目录
+          </button>
+        </div>
+        <p v-if="tqActiveSource" class="hint" style="margin:6px 0">{{ tqActiveSource.note }}</p>
+        <div class="form-row" style="margin-top:6px">
+          <input v-model="tqKeyword" placeholder="按编号或中文搜索，如 净资产收益率 / FN197" style="max-width:360px" />
+          <span v-if="tqMatches.length" class="hint">
+            点击追加：
+            <button v-for="m in tqMatches.slice(0, 8)" :key="m.code"
+                    class="btn btn-sm" style="margin:0 4px 4px 0" @click="appendTqField(m.code)">
+              {{ m.code }} {{ m.name.slice(0, 14) }}
+            </button>
+          </span>
+        </div>
+        <div class="form-row" style="margin-top:6px">
+          <input v-model="tqFieldsText" placeholder="字段列表，逗号分隔，如 FN1, FN197" style="max-width:360px" data-test="tq-finance-fields" />
+          <input v-model="tqCodesText" placeholder="股票代码，逗号分隔" style="max-width:360px" data-test="tq-finance-codes" />
+        </div>
+        <div class="form-row" style="margin-top:6px">
+          <template v-if="tqSource === 'fn' || tqSource === 'gp'">
+            <input v-model="tqStart" placeholder="起始时间 YYYYMMDD" style="max-width:180px" />
+            <input v-model="tqEnd" placeholder="结束时间 YYYYMMDD" style="max-width:180px" />
+          </template>
+          <select v-if="tqSource === 'fn'" v-model="tqReportType" style="width:180px">
+            <option value="tag_time">tag_time（按报告期）</option>
+            <option value="announce_time">announce_time（按公告日）</option>
+          </select>
+          <template v-if="tqSource === 'fn_by_date' || tqSource === 'gp_by_date'">
+            <input v-model.number="tqYear" type="number" placeholder="year (0=最新)" style="max-width:160px" />
+            <input v-model.number="tqMmdd" type="number" placeholder="mmdd (0=最新/期数)" style="max-width:180px" />
+          </template>
+          <button class="btn btn-primary btn-sm" :disabled="tqBusy" data-test="tq-finance-fetch" @click="doTqFetch">
+            {{ tqBusy ? '取数中…' : '按需取数（只读）' }}
+          </button>
+        </div>
+        <p v-if="tqErr" class="hint" style="color:var(--red)" data-test="tq-finance-error">{{ tqErr }}</p>
+        <template v-if="tqResult && !tqResult.error">
+          <p class="hint" data-test="tq-finance-result">
+            接口 {{ tqResult.api }} · 请求 {{ tqResult.requested }} 只 · 覆盖 {{ tqResult.covered ?? 0 }} 只
+            （{{ ((tqResult.coverage ?? 0) * 100).toFixed(0) }}%）· {{ tqResult.row_count ?? 0 }} 行 ·
+            {{ tqResult.elapsed_seconds ?? 0 }}s
+            <span v-if="tqResult.truncated_codes">（代码超过单次上限已截断）</span>
+            <span v-if="tqResult.missing_count"> · 缺失 {{ tqResult.missing_count }} 只：{{ (tqResult.missing_codes || []).join('、') }}</span>
+          </p>
+          <div v-if="(tqResult.rows || []).length" class="card table-wrap" style="max-height:360px;overflow:auto">
+            <table>
+              <thead><tr><th v-for="c in tqResult.columns" :key="c">{{ c }}</th></tr></thead>
+              <tbody>
+                <tr v-for="(r, i) in (tqResult.rows || []).slice(0, 30)" :key="i">
+                  <td v-for="c in tqResult.columns" :key="c">{{ r[c] ?? '—' }}</td>
+                </tr>
+              </tbody>
+            </table>
+          </div>
+        </template>
       </div>
 
       <div class="card" style="padding:12px;margin-bottom:12px">

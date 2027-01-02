@@ -28,6 +28,22 @@ const H = vi.hoisted(() => {
       phases: [],
     }),
     getSelectionRecalls: fn([]),
+    getSelectionTqFinanceCatalog: fn({
+      version: 'tq-1.3.1-manual-20261125',
+      counts: { fn: 463, go: 47, gp: 52 },
+      total: 562,
+      builtin_used: { fn: ['FN1'], go: [], gp: ['GP16'] },
+      builtin_covered: { fn: 21, go: 0, gp: 3 },
+      sources: {
+        fn: { api: 'get_financial_data', label: '专业财务序列（FN）', field_family: 'fn',
+              pit_safe: true, params: [], note: '按报告期', catalog_key: 'fn' },
+      },
+      matches: [],
+    }),
+    fetchSelectionTqFinance: fn({ ok: true, api: 'get_financial_data',
+      fields: ['FN1'], requested: 1, covered: 1, coverage: 1, row_count: 1,
+      columns: ['Code', 'FN1'], rows: [{ Code: '000001.SZ', FN1: 1 }],
+      elapsed_seconds: 0.1 }),
     getSelectionAsOf: fn({}),
     getSelectionGpSnapshots: fn([]),
     recomputeSelectionSchemes: fn({}),
@@ -147,6 +163,24 @@ describe('Selection.vue 回放与运维交互（2026-12-05）', () => {
     await btn.trigger('click')
     await flushPromises()
     expect(H.recomputeSelectionFactorValidation).toHaveBeenCalled()
+    w.unmount()
+  })
+
+  it('TQ 全量财务面板展示目录覆盖并按字段/代码按需取数', async () => {
+    const w = await mountPage()
+    await findTab(w, '数据体检').trigger('click')
+    await flushPromises()
+    expect(w.find('[data-test="tq-finance-catalog"]').text()).toContain('463 / 21')
+    await w.find('[data-test="tq-finance-fields"]').setValue('FN1, FN197')
+    await w.find('[data-test="tq-finance-codes"]').setValue('000001.SZ, 600519.SH')
+    await w.find('[data-test="tq-finance-fetch"]').trigger('click')
+    await flushPromises()
+    expect(H.fetchSelectionTqFinance).toHaveBeenCalledWith(expect.objectContaining({
+      source: 'fn',
+      codes: ['000001.SZ', '600519.SH'],
+      fields: ['FN1', 'FN197'],
+    }))
+    expect(w.find('[data-test="tq-finance-result"]').text()).toContain('覆盖 1 只')
     w.unmount()
   })
 })

@@ -6959,6 +6959,68 @@ export async function getSelectionBuildStatus() {
   return res.data.data
 }
 
+// TQ 全量财务字段目录与按需取数（只读，不写宽库、不改打分）
+export interface TqFinanceSourceSpec {
+  api: string
+  field_family: 'fn' | 'go' | 'gp'
+  label: string
+  pit_safe: boolean
+  params: string[]
+  note: string
+  catalog_key: string
+}
+
+export interface TqFinanceCatalog {
+  version: string | null
+  source_manual: string | null
+  counts: Record<string, number>
+  total: number
+  builtin_used: Record<string, string[]>
+  builtin_covered: Record<string, number>
+  sources: Record<string, TqFinanceSourceSpec>
+  matches?: { family: string; code: string; name: string; type: string }[]
+}
+
+export interface TqFinanceFetchResult {
+  ok: boolean
+  source: string
+  api: string
+  fields: string[]
+  requested: number
+  covered?: number
+  coverage?: number
+  missing_codes?: string[]
+  missing_count?: number
+  row_count?: number
+  columns?: string[]
+  rows?: Record<string, unknown>[]
+  preview_truncated?: boolean
+  truncated_codes?: boolean
+  elapsed_seconds?: number
+  error?: string
+}
+
+export async function getSelectionTqFinanceCatalog(keyword = '', family = '') {
+  const res = await api.get<ApiResponse<TqFinanceCatalog>>(
+    '/selection/tq-finance/catalog', { params: { keyword, family, limit: 60 } })
+  return res.data.data
+}
+
+export async function fetchSelectionTqFinance(req: {
+  source: string
+  codes: string[]
+  fields: string[]
+  start_time?: string
+  end_time?: string
+  report_type?: string
+  year?: number
+  mmdd?: number
+}) {
+  const res = await api.post<ApiResponse<TqFinanceFetchResult>>(
+    '/selection/tq-finance/fetch', req)
+  return res.data.data
+}
+
 export async function startSelectionBuild(
   req: { mode?: 'incremental' | 'full'; as_of?: string; daily_start?: string } = {},
 ) {

@@ -21,7 +21,8 @@ from core.api.response import err, ok
 from core.db import get_db
 from core.models.selection import SelectionScheme
 from core.selection import (engine, field_dict, recall as recall_svc,
-                            replay as replay_svc, wide_build, wide_db,
+                            replay as replay_svc, tq_finance,
+                            tq_field_catalog, wide_build, wide_db,
                             warehouse)
 from core.selection.field_dict import UnregisteredField
 from core.services import selection_pool_service as pool_svc
@@ -91,6 +92,18 @@ class WarehouseBuildReq(BaseModel):
     mode: str = "incremental"
     as_of: Optional[date] = None
     daily_start: Optional[date] = None
+
+
+class TQFinanceFetchReq(BaseModel):
+    """TQ 全量财务按需取数（只读，不写宽库、不改选股权重）。"""
+    source: str
+    codes: List[str]
+    fields: List[str]
+    start_time: str = ""
+    end_time: str = ""
+    report_type: str = "tag_time"
+    year: int = 0
+    mmdd: int = 0
 
 
 def _bad(exc: Exception):
@@ -195,6 +208,33 @@ def warehouse_build_status(db: Session = Depends(get_db)):
 def wide_db_status():
     """外部宽库探针（A0-2）：不可用只报 ready=false，不抛 500。"""
     return ok(wide_db.probe())
+
+
+@router.get("/tq-finance/catalog")
+def tq_finance_catalog(keyword: str = "", family: str = "", limit: int = 100):
+    """TQ 1.3.1 全量财务字段目录（463 FN / 47 GO / 52 GP）与内置覆盖差距。"""
+    data = tq_field_catalog.summary()
+    if keyword or family:
+        data["matches"] = tq_field_catalog.search(
+            keyword, family or None, min(max(limit, 1), 600))
+    return ok(data)
+
+
+@router.post("/tq-finance/fetch")
+def tq_finance_fetch(req: TQFinanceFetchReq):
+    """按任意手册字段通过 TQ 取数（P2 通道）；只读诊断，不触碰宽库。"""
+    if wide_build.build_running():
+        return err(409, "内置宽库构建正在占用 TQ 通道，请稍后重试")
+    try:
+        result = tq_finance.fetch(
+            req.source, req.codes, req.fields,
+            start_time=req.start_time, end_time=req.end_time,
+            report_type=req.report_type, year=req.year, mmdd=req.mmdd)
+    except (tq_finance.TQFinanceError, tq_field_catalog.FieldCatalogError) as exc:
+        return err(400, str(exc))
+    if not result.get("ok"):
+        return err(502, result.get("error") or "TQ 取数失败")
+    return ok(result)
 
 
 @router.get("/schemes")

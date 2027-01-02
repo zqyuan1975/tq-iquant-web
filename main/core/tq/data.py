@@ -527,11 +527,19 @@ class TQData:
             return df if isinstance(df, pd.DataFrame) else pd.DataFrame()
         frames = []
         timeout = p2_fetch_timeout_seconds(gate_config())
+        total = (len(stocks) + chunk - 1) // chunk
         for i in range(0, len(stocks), chunk):
             part = list(stocks[i:i + chunk])
-            with get_tdx_lock(priority=P2):
-                df = _call_with_time_limit(
-                    lambda part=part: fetch(part), timeout, "P2 选股分片")
+            try:
+                with get_tdx_lock(priority=P2):
+                    df = _call_with_time_limit(
+                        lambda part=part: fetch(part), timeout, "P2 选股分片")
+            except Exception as exc:  # noqa: BLE001 — 原样上抛，只补分片诊断
+                logger.error(
+                    "P2 选股取数分片失败 %d/%d（代码 %s..%s，共 %d 只）：%s: %s",
+                    i // chunk + 1, total, part[0], part[-1], len(part),
+                    type(exc).__name__, str(exc)[:300])
+                raise
             if isinstance(df, pd.DataFrame) and not df.empty:
                 frames.append(df)
         if not frames:
@@ -539,13 +547,35 @@ class TQData:
         return frames[0] if len(frames) == 1 else pd.concat(frames, axis=0)
 
     @staticmethod
-    def _dict_frames(data: Any) -> pd.DataFrame:
-        """SDK 的 ``Dict[code, DataFrame]`` → 带 Code 列的纵向表。"""
+    def _as_frame(payload: Any) -> pd.DataFrame:
+        """把单只票的 SDK 返回值统一成 DataFrame。
+
+        手册数据样本里 ``get_gp_one_data`` / ``get_gpjy_value_by_date`` /
+        ``get_financial_data_by_date`` 返回 ``{code: {字段: 值}}``（标量或等长
+        列表），而 ``get_financial_data`` 返回 ``{code: DataFrame}``。旧实现只认
+        DataFrame，会把 dict 载荷静默丢成空表。
+        """
+        if isinstance(payload, pd.DataFrame):
+            return payload
+        if not isinstance(payload, dict) or not payload:
+            return pd.DataFrame()
+        vals = list(payload.values())
+        if all(not isinstance(v, (list, tuple, pd.Series)) for v in vals):
+            return pd.DataFrame([payload])
+        try:
+            return pd.DataFrame(payload)
+        except ValueError:
+            return pd.DataFrame()
+
+    @classmethod
+    def _dict_frames(cls, data: Any) -> pd.DataFrame:
+        """SDK 的 ``Dict[code, DataFrame|dict]`` → 带 Code 列的纵向表。"""
         if not isinstance(data, dict):
             return data if isinstance(data, pd.DataFrame) else pd.DataFrame()
         frames = []
-        for code, frame in data.items():
-            if not isinstance(frame, pd.DataFrame) or frame.empty:
+        for code, payload in data.items():
+            frame = cls._as_frame(payload)
+            if frame.empty:
                 continue
             part = frame.copy()
             part.columns = [str(c).strip() for c in part.columns]
@@ -605,6 +635,42 @@ class TQData:
         return self._selection_fetch(
             lambda part: self._dict_frames(get_tq().get_gp_one_data(
                 stock_list=part, field_list=list(table_list))),
+            codes, level, chunk)
+
+    def get_financial_data_by_date(
+        self, stocks: List[str], table_list: List[str],
+        year: int = 0, mmdd: int = 0, priority=None,
+    ) -> pd.DataFrame:
+        """按指定日期取专业财务（FN）；与 get_financial_data 同 P2 分片语义。
+
+        手册语义：year=mmdd=0 取最新；year=0 且 mmdd<300 表示向前推 mmdd 期；
+        mmdd=0 且 year 为数字表示向前推 year 年同期。
+        """
+        codes = [c for c in (stocks or []) if c]
+        if not codes or not table_list:
+            return pd.DataFrame()
+        level = current_priority() if priority is None else parse_priority(priority)
+        chunk = self._selection_chunk(level, len(codes))
+        return self._selection_fetch(
+            lambda part: self._dict_frames(get_tq().get_financial_data_by_date(
+                stock_list=part, field_list=list(table_list),
+                year=int(year), mmdd=int(mmdd))),
+            codes, level, chunk)
+
+    def get_gpjy_value(
+        self, stocks: List[str], table_list: List[str],
+        start_time: str = "", end_time: str = "", priority=None,
+    ) -> pd.DataFrame:
+        """按时间段取股票逐日指标（GP 序列）；与 get_gpjy_value_by_date 同 P2 语义。"""
+        codes = [c for c in (stocks or []) if c]
+        if not codes or not table_list:
+            return pd.DataFrame()
+        level = current_priority() if priority is None else parse_priority(priority)
+        chunk = self._selection_chunk(level, len(codes))
+        return self._selection_fetch(
+            lambda part: self._dict_frames(get_tq().get_gpjy_value(
+                stock_list=part, field_list=list(table_list),
+                start_time=start_time, end_time=end_time)),
             codes, level, chunk)
 
     def get_history(

@@ -1,0 +1,2822 @@
+{
+ "version": "tq-1.3.1-manual-20261125",
+ "source_manual": "通达信TQ量化平台完整使用手册.html",
+ "fields": {
+  "fn": [
+   {
+    "code": "FN1",
+    "type": "double",
+    "name": "基本每股收益"
+   },
+   {
+    "code": "FN2",
+    "type": "double",
+    "name": "扣除非经常性损益每股收益"
+   },
+   {
+    "code": "FN3",
+    "type": "double",
+    "name": "每股未分配利润"
+   },
+   {
+    "code": "FN4",
+    "type": "double",
+    "name": "每股净资产"
+   },
+   {
+    "code": "FN5",
+    "type": "double",
+    "name": "每股资本公积金"
+   },
+   {
+    "code": "FN6",
+    "type": "double",
+    "name": "净资产收益率"
+   },
+   {
+    "code": "FN7",
+    "type": "double",
+    "name": "每股经营现金流量"
+   },
+   {
+    "code": "FN8",
+    "type": "double",
+    "name": "货币资金"
+   },
+   {
+    "code": "FN9",
+    "type": "double",
+    "name": "交易性金融资产"
+   },
+   {
+    "code": "FN10",
+    "type": "double",
+    "name": "应收票据"
+   },
+   {
+    "code": "FN11",
+    "type": "double",
+    "name": "应收账款"
+   },
+   {
+    "code": "FN12",
+    "type": "double",
+    "name": "预付款项"
+   },
+   {
+    "code": "FN13",
+    "type": "double",
+    "name": "其他应收款"
+   },
+   {
+    "code": "FN14",
+    "type": "double",
+    "name": "应收关联公司款"
+   },
+   {
+    "code": "FN15",
+    "type": "double",
+    "name": "应收利息"
+   },
+   {
+    "code": "FN16",
+    "type": "double",
+    "name": "应收股利"
+   },
+   {
+    "code": "FN17",
+    "type": "double",
+    "name": "存货"
+   },
+   {
+    "code": "FN18",
+    "type": "double",
+    "name": "其中：消耗性生物资产"
+   },
+   {
+    "code": "FN19",
+    "type": "double",
+    "name": "一年内到期的非流动资产"
+   },
+   {
+    "code": "FN20",
+    "type": "double",
+    "name": "其他流动资产"
+   },
+   {
+    "code": "FN21",
+    "type": "double",
+    "name": "流动资产合计"
+   },
+   {
+    "code": "FN22",
+    "type": "double",
+    "name": "可供出售金融资产"
+   },
+   {
+    "code": "FN23",
+    "type": "double",
+    "name": "持有至到期投资"
+   },
+   {
+    "code": "FN24",
+    "type": "double",
+    "name": "长期应收款"
+   },
+   {
+    "code": "FN25",
+    "type": "double",
+    "name": "长期股权投资"
+   },
+   {
+    "code": "FN26",
+    "type": "double",
+    "name": "投资性房地产"
+   },
+   {
+    "code": "FN27",
+    "type": "double",
+    "name": "固定资产"
+   },
+   {
+    "code": "FN28",
+    "type": "double",
+    "name": "在建工程"
+   },
+   {
+    "code": "FN29",
+    "type": "double",
+    "name": "工程物资"
+   },
+   {
+    "code": "FN30",
+    "type": "double",
+    "name": "固定资产清理"
+   },
+   {
+    "code": "FN31",
+    "type": "double",
+    "name": "生产性生物资产"
+   },
+   {
+    "code": "FN32",
+    "type": "double",
+    "name": "油气资产"
+   },
+   {
+    "code": "FN33",
+    "type": "double",
+    "name": "无形资产"
+   },
+   {
+    "code": "FN34",
+    "type": "double",
+    "name": "开发支出"
+   },
+   {
+    "code": "FN35",
+    "type": "double",
+    "name": "商誉"
+   },
+   {
+    "code": "FN36",
+    "type": "double",
+    "name": "长期待摊费用"
+   },
+   {
+    "code": "FN37",
+    "type": "double",
+    "name": "递延所得税资产"
+   },
+   {
+    "code": "FN38",
+    "type": "double",
+    "name": "其他非流动资产"
+   },
+   {
+    "code": "FN39",
+    "type": "double",
+    "name": "非流动资产合计"
+   },
+   {
+    "code": "FN40",
+    "type": "double",
+    "name": "资产总计"
+   },
+   {
+    "code": "FN41",
+    "type": "double",
+    "name": "短期借款"
+   },
+   {
+    "code": "FN42",
+    "type": "double",
+    "name": "交易性金融负债"
+   },
+   {
+    "code": "FN43",
+    "type": "double",
+    "name": "应付票据"
+   },
+   {
+    "code": "FN44",
+    "type": "double",
+    "name": "应付账款"
+   },
+   {
+    "code": "FN45",
+    "type": "double",
+    "name": "预收款项"
+   },
+   {
+    "code": "FN46",
+    "type": "double",
+    "name": "应付职工薪酬"
+   },
+   {
+    "code": "FN47",
+    "type": "double",
+    "name": "应交税费"
+   },
+   {
+    "code": "FN48",
+    "type": "double",
+    "name": "应付利息"
+   },
+   {
+    "code": "FN49",
+    "type": "double",
+    "name": "应付股利"
+   },
+   {
+    "code": "FN50",
+    "type": "double",
+    "name": "其他应付款"
+   },
+   {
+    "code": "FN51",
+    "type": "double",
+    "name": "应付关联公司款"
+   },
+   {
+    "code": "FN52",
+    "type": "double",
+    "name": "一年内到期的非流动负债"
+   },
+   {
+    "code": "FN53",
+    "type": "double",
+    "name": "其他流动负债"
+   },
+   {
+    "code": "FN54",
+    "type": "double",
+    "name": "流动负债合计"
+   },
+   {
+    "code": "FN55",
+    "type": "double",
+    "name": "长期借款"
+   },
+   {
+    "code": "FN56",
+    "type": "double",
+    "name": "应付债券"
+   },
+   {
+    "code": "FN57",
+    "type": "double",
+    "name": "长期应付款"
+   },
+   {
+    "code": "FN58",
+    "type": "double",
+    "name": "专项应付款"
+   },
+   {
+    "code": "FN59",
+    "type": "double",
+    "name": "预计负债 （非流动负债）"
+   },
+   {
+    "code": "FN60",
+    "type": "double",
+    "name": "递延所得税负债"
+   },
+   {
+    "code": "FN61",
+    "type": "double",
+    "name": "其他非流动负债"
+   },
+   {
+    "code": "FN62",
+    "type": "double",
+    "name": "非流动负债合计"
+   },
+   {
+    "code": "FN63",
+    "type": "double",
+    "name": "负债合计"
+   },
+   {
+    "code": "FN64",
+    "type": "double",
+    "name": "实收资本（或股本）"
+   },
+   {
+    "code": "FN65",
+    "type": "double",
+    "name": "资本公积"
+   },
+   {
+    "code": "FN66",
+    "type": "double",
+    "name": "盈余公积"
+   },
+   {
+    "code": "FN67",
+    "type": "double",
+    "name": "减：库存股"
+   },
+   {
+    "code": "FN68",
+    "type": "double",
+    "name": "未分配利润"
+   },
+   {
+    "code": "FN69",
+    "type": "double",
+    "name": "少数股东权益"
+   },
+   {
+    "code": "FN70",
+    "type": "double",
+    "name": "外币报表折算价差"
+   },
+   {
+    "code": "FN71",
+    "type": "double",
+    "name": "非正常经营项目收益调整"
+   },
+   {
+    "code": "FN72",
+    "type": "double",
+    "name": "所有者权益（或股东权益）合计"
+   },
+   {
+    "code": "FN73",
+    "type": "double",
+    "name": "负债和所有者（或股东权益）合计"
+   },
+   {
+    "code": "FN74",
+    "type": "double",
+    "name": "其中：营业收入"
+   },
+   {
+    "code": "FN75",
+    "type": "double",
+    "name": "其中：营业成本"
+   },
+   {
+    "code": "FN76",
+    "type": "double",
+    "name": "营业税金及附加"
+   },
+   {
+    "code": "FN77",
+    "type": "double",
+    "name": "销售费用"
+   },
+   {
+    "code": "FN78",
+    "type": "double",
+    "name": "管理费用"
+   },
+   {
+    "code": "FN79",
+    "type": "double",
+    "name": "勘探费用"
+   },
+   {
+    "code": "FN80",
+    "type": "double",
+    "name": "财务费用"
+   },
+   {
+    "code": "FN81",
+    "type": "double",
+    "name": "资产减值损失"
+   },
+   {
+    "code": "FN82",
+    "type": "double",
+    "name": "加：公允价值变动净收益"
+   },
+   {
+    "code": "FN83",
+    "type": "double",
+    "name": "投资收益"
+   },
+   {
+    "code": "FN84",
+    "type": "double",
+    "name": "其中：对联营企业和合营企业的投资收益"
+   },
+   {
+    "code": "FN85",
+    "type": "double",
+    "name": "影响营业利润的其他科目"
+   },
+   {
+    "code": "FN86",
+    "type": "double",
+    "name": "三、营业利润"
+   },
+   {
+    "code": "FN87",
+    "type": "double",
+    "name": "加：补贴收入"
+   },
+   {
+    "code": "FN88",
+    "type": "double",
+    "name": "营业外收入"
+   },
+   {
+    "code": "FN89",
+    "type": "double",
+    "name": "减：营业外支出"
+   },
+   {
+    "code": "FN90",
+    "type": "double",
+    "name": "其中：非流动资产处置净损失"
+   },
+   {
+    "code": "FN91",
+    "type": "double",
+    "name": "加：影响利润总额的其他科目"
+   },
+   {
+    "code": "FN92",
+    "type": "double",
+    "name": "四、利润总额"
+   },
+   {
+    "code": "FN93",
+    "type": "double",
+    "name": "减：所得税"
+   },
+   {
+    "code": "FN94",
+    "type": "double",
+    "name": "加：影响净利润的其他科目"
+   },
+   {
+    "code": "FN95",
+    "type": "double",
+    "name": "五、净利润"
+   },
+   {
+    "code": "FN96",
+    "type": "double",
+    "name": "归属于母公司所有者的净利润"
+   },
+   {
+    "code": "FN97",
+    "type": "double",
+    "name": "少数股东损益"
+   },
+   {
+    "code": "FN98",
+    "type": "double",
+    "name": "销售商品、提供劳务收到的现金"
+   },
+   {
+    "code": "FN99",
+    "type": "double",
+    "name": "收到的税费返还"
+   },
+   {
+    "code": "FN100",
+    "type": "double",
+    "name": "收到其他与经营活动有关的现金"
+   },
+   {
+    "code": "FN101",
+    "type": "double",
+    "name": "经营活动现金流入小计"
+   },
+   {
+    "code": "FN102",
+    "type": "double",
+    "name": "购买商品、接受劳务支付的现金"
+   },
+   {
+    "code": "FN103",
+    "type": "double",
+    "name": "支付给职工以及为职工支付的现金"
+   },
+   {
+    "code": "FN104",
+    "type": "double",
+    "name": "支付的各项税费"
+   },
+   {
+    "code": "FN105",
+    "type": "double",
+    "name": "支付其他与经营活动有关的现金"
+   },
+   {
+    "code": "FN106",
+    "type": "double",
+    "name": "经营活动现金流出小计"
+   },
+   {
+    "code": "FN107",
+    "type": "double",
+    "name": "经营活动产生的现金流量净额"
+   },
+   {
+    "code": "FN108",
+    "type": "double",
+    "name": "收回投资收到的现金"
+   },
+   {
+    "code": "FN109",
+    "type": "double",
+    "name": "取得投资收益收到的现金"
+   },
+   {
+    "code": "FN110",
+    "type": "double",
+    "name": "处置固定资产、无形资产和其他长期资产收回的现金净额"
+   },
+   {
+    "code": "FN111",
+    "type": "double",
+    "name": "处置子公司及其他营业单位收到的现金净额"
+   },
+   {
+    "code": "FN112",
+    "type": "double",
+    "name": "收到其他与投资活动有关的现金"
+   },
+   {
+    "code": "FN113",
+    "type": "double",
+    "name": "投资活动现金流入小计"
+   },
+   {
+    "code": "FN114",
+    "type": "double",
+    "name": "购建固定资产、无形资产和其他长期资产支付的现金"
+   },
+   {
+    "code": "FN115",
+    "type": "double",
+    "name": "投资支付的现金"
+   },
+   {
+    "code": "FN116",
+    "type": "double",
+    "name": "取得子公司及其他营业单位支付的现金净额"
+   },
+   {
+    "code": "FN117",
+    "type": "double",
+    "name": "支付其他与投资活动有关的现金"
+   },
+   {
+    "code": "FN118",
+    "type": "double",
+    "name": "投资活动现金流出小计"
+   },
+   {
+    "code": "FN119",
+    "type": "double",
+    "name": "投资活动产生的现金流量净额"
+   },
+   {
+    "code": "FN120",
+    "type": "double",
+    "name": "吸收投资收到的现金"
+   },
+   {
+    "code": "FN121",
+    "type": "double",
+    "name": "取得借款收到的现金"
+   },
+   {
+    "code": "FN122",
+    "type": "double",
+    "name": "收到其他与筹资活动有关的现金"
+   },
+   {
+    "code": "FN123",
+    "type": "double",
+    "name": "筹资活动现金流入小计"
+   },
+   {
+    "code": "FN124",
+    "type": "double",
+    "name": "偿还债务支付的现金"
+   },
+   {
+    "code": "FN125",
+    "type": "double",
+    "name": "分配股利、利润或偿付利息支付的现金"
+   },
+   {
+    "code": "FN126",
+    "type": "double",
+    "name": "支付其他与筹资活动有关的现金"
+   },
+   {
+    "code": "FN127",
+    "type": "double",
+    "name": "筹资活动现金流出小计"
+   },
+   {
+    "code": "FN128",
+    "type": "double",
+    "name": "筹资活动产生的现金流量净额"
+   },
+   {
+    "code": "FN129",
+    "type": "double",
+    "name": "四、汇率变动对现金的影响"
+   },
+   {
+    "code": "FN130",
+    "type": "double",
+    "name": "四(2)、其他原因对现金的影响"
+   },
+   {
+    "code": "FN131",
+    "type": "double",
+    "name": "五、现金及现金等价物净增加额"
+   },
+   {
+    "code": "FN132",
+    "type": "double",
+    "name": "期初现金及现金等价物余额"
+   },
+   {
+    "code": "FN133",
+    "type": "double",
+    "name": "期末现金及现金等价物余额"
+   },
+   {
+    "code": "FN134",
+    "type": "double",
+    "name": "净利润"
+   },
+   {
+    "code": "FN135",
+    "type": "double",
+    "name": "加：资产减值准备"
+   },
+   {
+    "code": "FN136",
+    "type": "double",
+    "name": "固定资产折旧、油气资产折耗、生产性生物资产折旧"
+   },
+   {
+    "code": "FN137",
+    "type": "double",
+    "name": "无形资产摊销"
+   },
+   {
+    "code": "FN138",
+    "type": "double",
+    "name": "长期待摊费用摊销"
+   },
+   {
+    "code": "FN139",
+    "type": "double",
+    "name": "处置固定资产、无形资产和其他长期资产的损失"
+   },
+   {
+    "code": "FN140",
+    "type": "double",
+    "name": "固定资产报废损失"
+   },
+   {
+    "code": "FN141",
+    "type": "double",
+    "name": "公允价值变动损失"
+   },
+   {
+    "code": "FN142",
+    "type": "double",
+    "name": "财务费用"
+   },
+   {
+    "code": "FN143",
+    "type": "double",
+    "name": "投资损失"
+   },
+   {
+    "code": "FN144",
+    "type": "double",
+    "name": "递延所得税资产减少"
+   },
+   {
+    "code": "FN145",
+    "type": "double",
+    "name": "递延所得税负债增加"
+   },
+   {
+    "code": "FN146",
+    "type": "double",
+    "name": "存货的减少"
+   },
+   {
+    "code": "FN147",
+    "type": "double",
+    "name": "经营性应收项目的减少"
+   },
+   {
+    "code": "FN148",
+    "type": "double",
+    "name": "经营性应付项目的增加"
+   },
+   {
+    "code": "FN149",
+    "type": "double",
+    "name": "其他"
+   },
+   {
+    "code": "FN150",
+    "type": "double",
+    "name": "经营活动产生的现金流量净额2"
+   },
+   {
+    "code": "FN151",
+    "type": "double",
+    "name": "债务转为资本"
+   },
+   {
+    "code": "FN152",
+    "type": "double",
+    "name": "一年内到期的可转换公司债券"
+   },
+   {
+    "code": "FN153",
+    "type": "double",
+    "name": "融资租入固定资产"
+   },
+   {
+    "code": "FN154",
+    "type": "double",
+    "name": "现金的期末余额"
+   },
+   {
+    "code": "FN155",
+    "type": "double",
+    "name": "减：现金的期初余额"
+   },
+   {
+    "code": "FN156",
+    "type": "double",
+    "name": "加：现金等价物的期末余额"
+   },
+   {
+    "code": "FN157",
+    "type": "double",
+    "name": "减：现金等价物的期初余额"
+   },
+   {
+    "code": "FN158",
+    "type": "double",
+    "name": "现金及现金等价物净增加额"
+   },
+   {
+    "code": "FN159",
+    "type": "double",
+    "name": "流动比率(非金融类指标)"
+   },
+   {
+    "code": "FN160",
+    "type": "double",
+    "name": "速动比率(非金融类指标)"
+   },
+   {
+    "code": "FN161",
+    "type": "double",
+    "name": "现金比率(%)(非金融类指标)"
+   },
+   {
+    "code": "FN162",
+    "type": "double",
+    "name": "利息保障倍数(非金融类指标)"
+   },
+   {
+    "code": "FN163",
+    "type": "double",
+    "name": "非流动负债比率(%)(非金融类指标)"
+   },
+   {
+    "code": "FN164",
+    "type": "double",
+    "name": "流动负债比率(%)(非金融类指标)"
+   },
+   {
+    "code": "FN166",
+    "type": "double",
+    "name": "有形资产净值债务率(%)"
+   },
+   {
+    "code": "FN167",
+    "type": "double",
+    "name": "权益乘数(%)"
+   },
+   {
+    "code": "FN168",
+    "type": "double",
+    "name": "股东的权益/负债合计(%)"
+   },
+   {
+    "code": "FN169",
+    "type": "double",
+    "name": "有形资产/负债合计(%)"
+   },
+   {
+    "code": "FN170",
+    "type": "double",
+    "name": "经营活动产生的现金流量净额/负债合计(%)(非金融类指标)"
+   },
+   {
+    "code": "FN171",
+    "type": "double",
+    "name": "EBITDA/负债合计(%)(非金融类指标)"
+   },
+   {
+    "code": "FN172",
+    "type": "double",
+    "name": "应收帐款周转率(非金融类指标)"
+   },
+   {
+    "code": "FN173",
+    "type": "double",
+    "name": "存货周转率(非金融类指标)"
+   },
+   {
+    "code": "FN174",
+    "type": "double",
+    "name": "运营资金周转率(非金融类指标)"
+   },
+   {
+    "code": "FN175",
+    "type": "double",
+    "name": "总资产周转率(非金融类指标)"
+   },
+   {
+    "code": "FN176",
+    "type": "double",
+    "name": "固定资产周转率(非金融类指标)"
+   },
+   {
+    "code": "FN177",
+    "type": "double",
+    "name": "应收帐款周转天数(非金融类指标)"
+   },
+   {
+    "code": "FN178",
+    "type": "double",
+    "name": "存货周转天数(非金融类指标)"
+   },
+   {
+    "code": "FN179",
+    "type": "double",
+    "name": "流动资产周转率(非金融类指标)"
+   },
+   {
+    "code": "FN180",
+    "type": "double",
+    "name": "流动资产周转天数(非金融类指标)"
+   },
+   {
+    "code": "FN181",
+    "type": "double",
+    "name": "总资产周转天数(非金融类指标)"
+   },
+   {
+    "code": "FN182",
+    "type": "double",
+    "name": "股东权益周转率(非金融类指标)"
+   },
+   {
+    "code": "FN183",
+    "type": "double",
+    "name": "营业收入增长率(%)"
+   },
+   {
+    "code": "FN184",
+    "type": "double",
+    "name": "净利润增长率(%)"
+   },
+   {
+    "code": "FN185",
+    "type": "double",
+    "name": "净资产增长率(%)"
+   },
+   {
+    "code": "FN186",
+    "type": "double",
+    "name": "固定资产增长率(%)"
+   },
+   {
+    "code": "FN187",
+    "type": "double",
+    "name": "总资产增长率(%)"
+   },
+   {
+    "code": "FN188",
+    "type": "double",
+    "name": "投资收益增长率(%)"
+   },
+   {
+    "code": "FN189",
+    "type": "double",
+    "name": "营业利润增长率(%)"
+   },
+   {
+    "code": "FN190",
+    "type": "double",
+    "name": "扣非每股收益同比(%)"
+   },
+   {
+    "code": "FN191",
+    "type": "double",
+    "name": "扣非净利润同比(%)"
+   },
+   {
+    "code": "FN192",
+    "type": "double",
+    "name": "暂无"
+   },
+   {
+    "code": "FN193",
+    "type": "double",
+    "name": "成本费用利润率(%)"
+   },
+   {
+    "code": "FN194",
+    "type": "double",
+    "name": "营业利润率(非金融类指标)"
+   },
+   {
+    "code": "FN195",
+    "type": "double",
+    "name": "营业税金率(非金融类指标)"
+   },
+   {
+    "code": "FN196",
+    "type": "double",
+    "name": "营业成本率(非金融类指标)"
+   },
+   {
+    "code": "FN197",
+    "type": "double",
+    "name": "净资产收益率"
+   },
+   {
+    "code": "FN198",
+    "type": "double",
+    "name": "投资收益率"
+   },
+   {
+    "code": "FN199",
+    "type": "double",
+    "name": "销售净利率(%)"
+   },
+   {
+    "code": "FN200",
+    "type": "double",
+    "name": "总资产净利率"
+   },
+   {
+    "code": "FN201",
+    "type": "double",
+    "name": "净利润率(非金融类指标)"
+   },
+   {
+    "code": "FN202",
+    "type": "double",
+    "name": "销售毛利率(%)(非金融类指标)"
+   },
+   {
+    "code": "FN203",
+    "type": "double",
+    "name": "三费比重(非金融类指标)"
+   },
+   {
+    "code": "FN204",
+    "type": "double",
+    "name": "管理费用率(非金融类指标)"
+   },
+   {
+    "code": "FN205",
+    "type": "double",
+    "name": "财务费用率(非金融类指标)"
+   },
+   {
+    "code": "FN206",
+    "type": "double",
+    "name": "扣除非经常性损益后的净利润"
+   },
+   {
+    "code": "FN207",
+    "type": "double",
+    "name": "息税前利润(EBIT)"
+   },
+   {
+    "code": "FN208",
+    "type": "double",
+    "name": "息税折旧摊销前利润(EBITDA)"
+   },
+   {
+    "code": "FN209",
+    "type": "double",
+    "name": "EBITDA/营业总收入(%)(非金融类指标)"
+   },
+   {
+    "code": "FN210",
+    "type": "double",
+    "name": "资产负债率(%)"
+   },
+   {
+    "code": "FN211",
+    "type": "double",
+    "name": "流动资产比率(非金融类指标)"
+   },
+   {
+    "code": "FN212",
+    "type": "double",
+    "name": "货币资金比率(非金融类指标)"
+   },
+   {
+    "code": "FN213",
+    "type": "double",
+    "name": "存货比率(非金融类指标)"
+   },
+   {
+    "code": "FN214",
+    "type": "double",
+    "name": "固定资产比率"
+   },
+   {
+    "code": "FN215",
+    "type": "double",
+    "name": "负债结构比(非金融类指标)"
+   },
+   {
+    "code": "FN216",
+    "type": "double",
+    "name": "归属于母公司股东权益/全部投入资本(%)"
+   },
+   {
+    "code": "FN217",
+    "type": "double",
+    "name": "股东的权益/带息债务(%)"
+   },
+   {
+    "code": "FN218",
+    "type": "double",
+    "name": "有形资产/净债务(%)"
+   },
+   {
+    "code": "FN219",
+    "type": "double",
+    "name": "每股经营性现金流(元)"
+   },
+   {
+    "code": "FN220",
+    "type": "double",
+    "name": "营业收入现金含量(%)(非金融类指标)"
+   },
+   {
+    "code": "FN221",
+    "type": "double",
+    "name": "经营活动产生的现金流量净额/经营活动净收益(%)"
+   },
+   {
+    "code": "FN222",
+    "type": "double",
+    "name": "销售商品提供劳务收到的现金/营业收入(%)"
+   },
+   {
+    "code": "FN223",
+    "type": "double",
+    "name": "经营活动产生的现金流量净额/营业收入"
+   },
+   {
+    "code": "FN224",
+    "type": "double",
+    "name": "资本支出/折旧和摊销"
+   },
+   {
+    "code": "FN225",
+    "type": "double",
+    "name": "每股现金流量净额(元)"
+   },
+   {
+    "code": "FN226",
+    "type": "double",
+    "name": "经营净现金比率（短期债务）(非金融类指标)"
+   },
+   {
+    "code": "FN227",
+    "type": "double",
+    "name": "经营净现金比率（全部债务）"
+   },
+   {
+    "code": "FN228",
+    "type": "double",
+    "name": "经营活动现金净流量与净利润比率"
+   },
+   {
+    "code": "FN229",
+    "type": "double",
+    "name": "全部资产现金回收率"
+   },
+   {
+    "code": "FN230",
+    "type": "double",
+    "name": "营业收入"
+   },
+   {
+    "code": "FN231",
+    "type": "double",
+    "name": "营业利润"
+   },
+   {
+    "code": "FN232",
+    "type": "double",
+    "name": "归属于母公司所有者的净利润"
+   },
+   {
+    "code": "FN233",
+    "type": "double",
+    "name": "扣除非经常性损益后的净利润"
+   },
+   {
+    "code": "FN234",
+    "type": "double",
+    "name": "经营活动产生的现金流量净额"
+   },
+   {
+    "code": "FN235",
+    "type": "double",
+    "name": "投资活动产生的现金流量净额"
+   },
+   {
+    "code": "FN236",
+    "type": "double",
+    "name": "筹资活动产生的现金流量净额"
+   },
+   {
+    "code": "FN237",
+    "type": "double",
+    "name": "现金及现金等价物净增加额"
+   },
+   {
+    "code": "FN238",
+    "type": "double",
+    "name": "总股本"
+   },
+   {
+    "code": "FN239",
+    "type": "double",
+    "name": "已上市流通A股"
+   },
+   {
+    "code": "FN240",
+    "type": "double",
+    "name": "已上市流通B股"
+   },
+   {
+    "code": "FN241",
+    "type": "double",
+    "name": "已上市流通H股"
+   },
+   {
+    "code": "FN242",
+    "type": "double",
+    "name": "股东人数(户)"
+   },
+   {
+    "code": "FN243",
+    "type": "double",
+    "name": "第一大股东的持股数量"
+   },
+   {
+    "code": "FN244",
+    "type": "double",
+    "name": "十大流通股东持股数量合计(股)"
+   },
+   {
+    "code": "FN245",
+    "type": "double",
+    "name": "十大股东持股数量合计(股)"
+   },
+   {
+    "code": "FN246",
+    "type": "double",
+    "name": "机构总量（家）"
+   },
+   {
+    "code": "FN247",
+    "type": "double",
+    "name": "机构持股总量(股)"
+   },
+   {
+    "code": "FN248",
+    "type": "double",
+    "name": "QFII机构数"
+   },
+   {
+    "code": "FN249",
+    "type": "double",
+    "name": "QFII持股量"
+   },
+   {
+    "code": "FN250",
+    "type": "double",
+    "name": "券商机构数"
+   },
+   {
+    "code": "FN251",
+    "type": "double",
+    "name": "券商持股量"
+   },
+   {
+    "code": "FN252",
+    "type": "double",
+    "name": "保险机构数"
+   },
+   {
+    "code": "FN253",
+    "type": "double",
+    "name": "保险持股量"
+   },
+   {
+    "code": "FN254",
+    "type": "double",
+    "name": "基金机构数"
+   },
+   {
+    "code": "FN255",
+    "type": "double",
+    "name": "基金持股量"
+   },
+   {
+    "code": "FN256",
+    "type": "double",
+    "name": "社保机构数"
+   },
+   {
+    "code": "FN257",
+    "type": "double",
+    "name": "社保持股量"
+   },
+   {
+    "code": "FN258",
+    "type": "double",
+    "name": "私募机构数"
+   },
+   {
+    "code": "FN259",
+    "type": "double",
+    "name": "私募持股量"
+   },
+   {
+    "code": "FN260",
+    "type": "double",
+    "name": "财务公司机构数"
+   },
+   {
+    "code": "FN261",
+    "type": "double",
+    "name": "财务公司持股量"
+   },
+   {
+    "code": "FN262",
+    "type": "double",
+    "name": "年金机构数"
+   },
+   {
+    "code": "FN263",
+    "type": "double",
+    "name": "年金持股量"
+   },
+   {
+    "code": "FN264",
+    "type": "double",
+    "name": "十大流通股东持有的流通A股合计(股)[ 注：2019半年报之前，季度报告中，若股东持股除了流通A股、还有流通B股或流通H股，指标264取的是包含流通B股或流通H股的流通股数]"
+   },
+   {
+    "code": "FN265",
+    "type": "double",
+    "name": "第一大流通股东持股量(股)"
+   },
+   {
+    "code": "FN266",
+    "type": "double",
+    "name": "自由流通股(股)[注：1.自由流通股=已流通A股-持股5%以上股东的流通A股（一致行动人算一起）；2.指标按报告期展示，新股在上市日的下个报告期才有数据]"
+   },
+   {
+    "code": "FN267",
+    "type": "double",
+    "name": "受限流通A股(股)"
+   },
+   {
+    "code": "FN268",
+    "type": "double",
+    "name": "一般风险准备(金融类)"
+   },
+   {
+    "code": "FN269",
+    "type": "double",
+    "name": "其他综合收益(利润表)"
+   },
+   {
+    "code": "FN270",
+    "type": "double",
+    "name": "综合收益总额(利润表)"
+   },
+   {
+    "code": "FN271",
+    "type": "double",
+    "name": "归属于母公司股东权益(资产负债表)"
+   },
+   {
+    "code": "FN272",
+    "type": "double",
+    "name": "银行机构数(家)(机构持股)"
+   },
+   {
+    "code": "FN273",
+    "type": "double",
+    "name": "银行持股量(股)(机构持股)"
+   },
+   {
+    "code": "FN274",
+    "type": "double",
+    "name": "一般法人机构数(家)(机构持股)"
+   },
+   {
+    "code": "FN275",
+    "type": "double",
+    "name": "一般法人持股量(股)(机构持股)"
+   },
+   {
+    "code": "FN276",
+    "type": "double",
+    "name": "近一年净利润(元)"
+   },
+   {
+    "code": "FN277",
+    "type": "double",
+    "name": "信托机构数(家)(机构持股)"
+   },
+   {
+    "code": "FN278",
+    "type": "double",
+    "name": "信托持股量(股)(机构持股)"
+   },
+   {
+    "code": "FN279",
+    "type": "double",
+    "name": "特殊法人机构数(家)(机构持股)"
+   },
+   {
+    "code": "FN280",
+    "type": "double",
+    "name": "特殊法人持股量(股)(机构持股)"
+   },
+   {
+    "code": "FN281",
+    "type": "double",
+    "name": "加权净资产收益率(每股指标)"
+   },
+   {
+    "code": "FN282",
+    "type": "double",
+    "name": "扣非每股收益(单季度财务指标)"
+   },
+   {
+    "code": "FN283",
+    "type": "double",
+    "name": "最近一年营业收入(万元)"
+   },
+   {
+    "code": "FN284",
+    "type": "double",
+    "name": "国家队持股数量（万股)[注：本指标统计包含汇金公司、证金公司、外汇管理局旗下投资平台、国家队基金、国开、养老金以及中科汇通等国家队机构持股数量]"
+   },
+   {
+    "code": "FN285",
+    "type": "double",
+    "name": "业绩预告-本期归母净利润同比增幅下限%[注：指标285至294展示未来一个报告期的数据。例，3月31日至6月29日这段时间内展示的是中报的数据；如果最新的财务报告后面有多个报告期的业绩预告/快报，只能展示最新的财务报告后面的一个报告期的业绩预告/快报]"
+   },
+   {
+    "code": "FN286",
+    "type": "double",
+    "name": "业绩预告-本期归母净利润同比增幅上限%"
+   },
+   {
+    "code": "FN287",
+    "type": "double",
+    "name": "业绩快报-归母净利润"
+   },
+   {
+    "code": "FN288",
+    "type": "double",
+    "name": "业绩快报-扣非净利润"
+   },
+   {
+    "code": "FN289",
+    "type": "double",
+    "name": "业绩快报-总资产"
+   },
+   {
+    "code": "FN290",
+    "type": "double",
+    "name": "业绩快报-净资产"
+   },
+   {
+    "code": "FN291",
+    "type": "double",
+    "name": "业绩快报-每股收益"
+   },
+   {
+    "code": "FN292",
+    "type": "double",
+    "name": "业绩快报-摊薄净资产收益率"
+   },
+   {
+    "code": "FN293",
+    "type": "double",
+    "name": "业绩快报-加权净资产收益率"
+   },
+   {
+    "code": "FN294",
+    "type": "double",
+    "name": "业绩快报-每股净资产"
+   },
+   {
+    "code": "FN295",
+    "type": "double",
+    "name": "应付票据及应付账款(资产负债表)"
+   },
+   {
+    "code": "FN296",
+    "type": "double",
+    "name": "应收票据及应收账款(资产负债表)"
+   },
+   {
+    "code": "FN297",
+    "type": "double",
+    "name": "递延收益(资产负债表-非流动负债)"
+   },
+   {
+    "code": "FN298",
+    "type": "double",
+    "name": "其他综合收益(资产负债表)"
+   },
+   {
+    "code": "FN299",
+    "type": "double",
+    "name": "其他权益工具(资产负债表)"
+   },
+   {
+    "code": "FN300",
+    "type": "double",
+    "name": "其他收益(利润表)"
+   },
+   {
+    "code": "FN301",
+    "type": "double",
+    "name": "资产处置收益(利润表)"
+   },
+   {
+    "code": "FN302",
+    "type": "double",
+    "name": "持续经营净利润(利润表)"
+   },
+   {
+    "code": "FN303",
+    "type": "double",
+    "name": "终止经营净利润(利润表)"
+   },
+   {
+    "code": "FN304",
+    "type": "double",
+    "name": "研发费用(利润表)"
+   },
+   {
+    "code": "FN305",
+    "type": "double",
+    "name": "其中:利息费用(利润表-财务费用)"
+   },
+   {
+    "code": "FN306",
+    "type": "double",
+    "name": "其中:利息收入(利润表-财务费用)"
+   },
+   {
+    "code": "FN307",
+    "type": "double",
+    "name": "近一年经营活动现金流净额"
+   },
+   {
+    "code": "FN308",
+    "type": "double",
+    "name": "近一年归母净利润(万元)"
+   },
+   {
+    "code": "FN309",
+    "type": "double",
+    "name": "近一年扣非净利润(万元)"
+   },
+   {
+    "code": "FN310",
+    "type": "double",
+    "name": "近一年现金净流量(万元)"
+   },
+   {
+    "code": "FN311",
+    "type": "double",
+    "name": "基本每股收益（单季度）"
+   },
+   {
+    "code": "FN312",
+    "type": "double",
+    "name": "营业总收入(单季度)(万元)"
+   },
+   {
+    "code": "FN313",
+    "type": "double",
+    "name": "业绩预告公告日期 [注：本指标展示未来一个报告期的数据。例,3月31日至6月29日这段时间内展示的是中报的数据；如果最新的财务报告后面有多个报告期的业绩预告/快报，只能展示最新的财务报告后面的一个报告期的业绩预告/快报的数据；公告日期格式为YYMMDD，例：190101代表2019年1月1日]"
+   },
+   {
+    "code": "FN314",
+    "type": "double",
+    "name": "财报公告日期 [注：日期格式为YYMMDD,例：190101代表2019年1月1日]"
+   },
+   {
+    "code": "FN315",
+    "type": "double",
+    "name": "业绩快报公告日期 [注：本指标展示未来一个报告期的数据。例,3月31日至6月29日这段时间内展示的是中报的数据；如果最新的财务报告后面有多个报告期的业绩预告/快报，只能展示最新的财务报告后面的一个报告期的业绩预告/快报的数据；公告日期格式为YYMMDD，例：190101代表2019年1月1日]"
+   },
+   {
+    "code": "FN316",
+    "type": "double",
+    "name": "近一年投资活动现金流净额(万元)"
+   },
+   {
+    "code": "FN317",
+    "type": "double",
+    "name": "业绩预告-本期归母净利润下限(万元)[注：指标317至318展示未来一个报告期的数据。例，3月31日至6月29日这段时间内展示的是中报的数据；如果最新的财务报告后面有多个报告期的业绩预告/快报，只能展示最新的财务报告后面的一个报告期的业绩预告/快报]"
+   },
+   {
+    "code": "FN318",
+    "type": "double",
+    "name": "业绩预告-本期归母净利润上限(万元)"
+   },
+   {
+    "code": "FN319",
+    "type": "double",
+    "name": "营业总收入TTM(万元)"
+   },
+   {
+    "code": "FN320",
+    "type": "double",
+    "name": "员工总数(人)"
+   },
+   {
+    "code": "FN321",
+    "type": "double",
+    "name": "每股企业自由现金流"
+   },
+   {
+    "code": "FN322",
+    "type": "double",
+    "name": "每股股东自由现金流"
+   },
+   {
+    "code": "FN323",
+    "type": "double",
+    "name": "近一年营业利润(万元)"
+   },
+   {
+    "code": "FN324",
+    "type": "double",
+    "name": "净利润（单季度）(万元)"
+   },
+   {
+    "code": "FN325",
+    "type": "double",
+    "name": "北上资金数（家）(机构持股）"
+   },
+   {
+    "code": "FN326",
+    "type": "double",
+    "name": "北上资金持股量（股）(机构持股）"
+   },
+   {
+    "code": "FN327",
+    "type": "double",
+    "name": "有息负债率"
+   },
+   {
+    "code": "FN328",
+    "type": "double",
+    "name": "营业成本（单季度）(万元)"
+   },
+   {
+    "code": "FN329",
+    "type": "double",
+    "name": "投入资本回报率（ROIC）(获利能力分析)"
+   },
+   {
+    "code": "FN330",
+    "type": "double",
+    "name": "业绩快报-营业收入（本期）"
+   },
+   {
+    "code": "FN331",
+    "type": "double",
+    "name": "业绩快报-营业收入（上期）"
+   },
+   {
+    "code": "FN332",
+    "type": "double",
+    "name": "业绩快报-营业利润（本期）"
+   },
+   {
+    "code": "FN333",
+    "type": "double",
+    "name": "业绩快报-营业利润（上期）"
+   },
+   {
+    "code": "FN334",
+    "type": "double",
+    "name": "业绩快报-利润总额（本期）"
+   },
+   {
+    "code": "FN335",
+    "type": "double",
+    "name": "业绩快报-利润总额（上期）"
+   },
+   {
+    "code": "FN336",
+    "type": "double",
+    "name": "审计意见 [注：0-未审计,1-无保留意见,2-带强调事项段的无保留意见,3-保留意见,4-无法表示意见,5-否定意见及其他]"
+   },
+   {
+    "code": "FN337",
+    "type": "double",
+    "name": "股利支付率（%）"
+   },
+   {
+    "code": "FN338",
+    "type": "double",
+    "name": "近一年营业成本-非金融类(万元)"
+   },
+   {
+    "code": "FN339",
+    "type": "double",
+    "name": "近一年营业成本-金融类(万元)"
+   },
+   {
+    "code": "FN340",
+    "type": "double",
+    "name": "业绩预告-本期扣非后净利润下限(万元)"
+   },
+   {
+    "code": "FN341",
+    "type": "double",
+    "name": "业绩预告-本期扣非后净利润上限(万元)"
+   },
+   {
+    "code": "FN342",
+    "type": "double",
+    "name": "业绩预告-本期扣非后净利润同比增长下限（%）"
+   },
+   {
+    "code": "FN343",
+    "type": "double",
+    "name": "业绩预告-本期扣非后净利润同比增长上限（%）"
+   },
+   {
+    "code": "FN344",
+    "type": "double",
+    "name": "业绩预告-预告基本每股收益下限(元)"
+   },
+   {
+    "code": "FN345",
+    "type": "double",
+    "name": "业绩预告-预告基本每股收益上限(元)"
+   },
+   {
+    "code": "FN346",
+    "type": "double",
+    "name": "业绩预告-预告基本每股收益同比增长下限（%）"
+   },
+   {
+    "code": "FN347",
+    "type": "double",
+    "name": "业绩预告-预告基本每股收益同比增长上限（%）"
+   },
+   {
+    "code": "FN348",
+    "type": "double",
+    "name": "业绩预告-预告扣非后基本每股收益下限(元)"
+   },
+   {
+    "code": "FN349",
+    "type": "double",
+    "name": "业绩预告-预告扣非后基本每股收益上限(元)"
+   },
+   {
+    "code": "FN350",
+    "type": "double",
+    "name": "业绩预告-预告扣非后基本每股收益同比增长下限（%）"
+   },
+   {
+    "code": "FN351",
+    "type": "double",
+    "name": "业绩预告-预告扣非后基本每股收益同比增长上限（%）"
+   },
+   {
+    "code": "FN352",
+    "type": "double",
+    "name": "业绩预告-预告营业收入下限(万元)"
+   },
+   {
+    "code": "FN353",
+    "type": "double",
+    "name": "业绩预告-预告营业收入上限(万元)"
+   },
+   {
+    "code": "FN354",
+    "type": "double",
+    "name": "业绩预告-预告营业收入同比增长下限（%）"
+   },
+   {
+    "code": "FN355",
+    "type": "double",
+    "name": "业绩预告-预告营业收入同比增长上限（%）"
+   },
+   {
+    "code": "FN356",
+    "type": "double",
+    "name": "业绩预告-预告扣除后营业收入下限(万元)"
+   },
+   {
+    "code": "FN357",
+    "type": "double",
+    "name": "业绩预告-预告扣除后营业收入上限(万元)"
+   },
+   {
+    "code": "FN358",
+    "type": "double",
+    "name": "主营业务收入(内销)(万元)"
+   },
+   {
+    "code": "FN359",
+    "type": "double",
+    "name": "主营业务收入(外销)(万元)"
+   },
+   {
+    "code": "FN360",
+    "type": "double",
+    "name": "资管计划机构数(家)"
+   },
+   {
+    "code": "FN361",
+    "type": "double",
+    "name": "资管计划持股量(股)"
+   },
+   {
+    "code": "FN362",
+    "type": "double",
+    "name": "财务总评分"
+   },
+   {
+    "code": "FN363",
+    "type": "double",
+    "name": "研发人员(人)"
+   },
+   {
+    "code": "FN401",
+    "type": "double",
+    "name": "专项储备(万元)"
+   },
+   {
+    "code": "FN402",
+    "type": "double",
+    "name": "结算备付金(万元)"
+   },
+   {
+    "code": "FN403",
+    "type": "double",
+    "name": "拆出资金(万元)"
+   },
+   {
+    "code": "FN404",
+    "type": "double",
+    "name": "发放贷款及垫款(万元)(流动资产科目)"
+   },
+   {
+    "code": "FN405",
+    "type": "double",
+    "name": "衍生金融资产(万元)"
+   },
+   {
+    "code": "FN406",
+    "type": "double",
+    "name": "应收保费(万元)"
+   },
+   {
+    "code": "FN407",
+    "type": "double",
+    "name": "应收分保账款(万元)"
+   },
+   {
+    "code": "FN408",
+    "type": "double",
+    "name": "应收分保合同准备金(万元)"
+   },
+   {
+    "code": "FN409",
+    "type": "double",
+    "name": "买入返售金融资产(万元)"
+   },
+   {
+    "code": "FN410",
+    "type": "double",
+    "name": "划分为持有待售的资产(万元)"
+   },
+   {
+    "code": "FN411",
+    "type": "double",
+    "name": "发放贷款及垫款(万元)(非流动资产科目)"
+   },
+   {
+    "code": "FN412",
+    "type": "double",
+    "name": "向中央银行借款(万元)"
+   },
+   {
+    "code": "FN413",
+    "type": "double",
+    "name": "吸收存款及同业存放(万元)"
+   },
+   {
+    "code": "FN414",
+    "type": "double",
+    "name": "拆入资金(万元)"
+   },
+   {
+    "code": "FN415",
+    "type": "double",
+    "name": "衍生金融负债(万元)"
+   },
+   {
+    "code": "FN416",
+    "type": "double",
+    "name": "卖出回购金融资产款(万元)"
+   },
+   {
+    "code": "FN417",
+    "type": "double",
+    "name": "应付手续费及佣金(万元)"
+   },
+   {
+    "code": "FN418",
+    "type": "double",
+    "name": "应付分保账款(万元)"
+   },
+   {
+    "code": "FN419",
+    "type": "double",
+    "name": "保险合同准备金(万元)"
+   },
+   {
+    "code": "FN420",
+    "type": "double",
+    "name": "代理买卖证券款(万元)"
+   },
+   {
+    "code": "FN421",
+    "type": "double",
+    "name": "代理承销证券款(万元)"
+   },
+   {
+    "code": "FN422",
+    "type": "double",
+    "name": "划分为持有待售的负债(万元)"
+   },
+   {
+    "code": "FN423",
+    "type": "double",
+    "name": "预计负债(万元) （流动负债）"
+   },
+   {
+    "code": "FN424",
+    "type": "double",
+    "name": "递延收益(万元)（流动负债科目，公告此科目的股票较少，大部分公司没有此数据）"
+   },
+   {
+    "code": "FN425",
+    "type": "double",
+    "name": "其中:优先股(万元)(非流动负债科目)"
+   },
+   {
+    "code": "FN426",
+    "type": "double",
+    "name": "永续债(万元)(非流动负债科目)"
+   },
+   {
+    "code": "FN427",
+    "type": "double",
+    "name": "长期应付职工薪酬(万元)"
+   },
+   {
+    "code": "FN428",
+    "type": "double",
+    "name": "其中:优先股(万元)(所有者权益科目)"
+   },
+   {
+    "code": "FN429",
+    "type": "double",
+    "name": "永续债(万元)(所有者权益科目)"
+   },
+   {
+    "code": "FN430",
+    "type": "double",
+    "name": "债权投资(万元)"
+   },
+   {
+    "code": "FN431",
+    "type": "double",
+    "name": "其他债权投资(万元)"
+   },
+   {
+    "code": "FN432",
+    "type": "double",
+    "name": "其他权益工具投资(万元)"
+   },
+   {
+    "code": "FN433",
+    "type": "double",
+    "name": "其他非流动金融资产(万元)"
+   },
+   {
+    "code": "FN434",
+    "type": "double",
+    "name": "合同负债(万元)"
+   },
+   {
+    "code": "FN435",
+    "type": "double",
+    "name": "合同资产(万元)"
+   },
+   {
+    "code": "FN436",
+    "type": "double",
+    "name": "其他资产(万元)"
+   },
+   {
+    "code": "FN437",
+    "type": "double",
+    "name": "应收款项融资(万元)"
+   },
+   {
+    "code": "FN438",
+    "type": "double",
+    "name": "使用权资产(万元)"
+   },
+   {
+    "code": "FN439",
+    "type": "double",
+    "name": "租赁负债(万元)"
+   },
+   {
+    "code": "FN440",
+    "type": "double",
+    "name": "发放贷款及垫款(万元) [注：金融类科目]"
+   },
+   {
+    "code": "FN441",
+    "type": "double",
+    "name": "应收款项(万元) [注：证券类指标]"
+   },
+   {
+    "code": "FN442",
+    "type": "double",
+    "name": "存出保证金(万元) [注：证券类指标]"
+   },
+   {
+    "code": "FN443",
+    "type": "double",
+    "name": "现金及存放中央银行款项(万元) [注：金融类科目]"
+   },
+   {
+    "code": "FN444",
+    "type": "double",
+    "name": "贵金属(万元) [注：金融类科目]"
+   },
+   {
+    "code": "FN445",
+    "type": "double",
+    "name": "以公允价值计量且其变动计入当期损益的金融资产(万元) [注：金融类科目]"
+   },
+   {
+    "code": "FN446",
+    "type": "double",
+    "name": "代理业务资产(万元) [注：金融类科目]"
+   },
+   {
+    "code": "FN447",
+    "type": "double",
+    "name": "应收款项类投资(万元) [注：金融类科目]"
+   },
+   {
+    "code": "FN448",
+    "type": "double",
+    "name": "同业及其它金融机构存放款项(万元) [注：金融类科目]"
+   },
+   {
+    "code": "FN449",
+    "type": "double",
+    "name": "以公允价值计量且其变动计入当期损益的金融负债(万元) [注：金融类科目]"
+   },
+   {
+    "code": "FN450",
+    "type": "double",
+    "name": "吸收存款(万元) [注：金融类科目]"
+   },
+   {
+    "code": "FN451",
+    "type": "double",
+    "name": "代理业务负债(万元) [注：金融类科目]"
+   },
+   {
+    "code": "FN452",
+    "type": "double",
+    "name": "其他负债(万元) [注：金融类科目]"
+   },
+   {
+    "code": "FN453",
+    "type": "double",
+    "name": "发放贷款及垫款(万元) [注：金融类科目]"
+   },
+   {
+    "code": "FN501",
+    "type": "double",
+    "name": "稀释每股收益(元)"
+   },
+   {
+    "code": "FN502",
+    "type": "double",
+    "name": "营业总收入(万元)"
+   },
+   {
+    "code": "FN503",
+    "type": "double",
+    "name": "汇兑收益(万元)"
+   },
+   {
+    "code": "FN504",
+    "type": "double",
+    "name": "其中:归属于母公司综合收益(万元)"
+   },
+   {
+    "code": "FN505",
+    "type": "double",
+    "name": "其中:归属于少数股东综合收益(万元)"
+   },
+   {
+    "code": "FN506",
+    "type": "double",
+    "name": "利息收入(万元)"
+   },
+   {
+    "code": "FN507",
+    "type": "double",
+    "name": "已赚保费(万元)"
+   },
+   {
+    "code": "FN508",
+    "type": "double",
+    "name": "手续费及佣金收入(万元)"
+   },
+   {
+    "code": "FN509",
+    "type": "double",
+    "name": "利息支出(万元)"
+   },
+   {
+    "code": "FN510",
+    "type": "double",
+    "name": "手续费及佣金支出(万元)"
+   },
+   {
+    "code": "FN511",
+    "type": "double",
+    "name": "退保金(万元)"
+   },
+   {
+    "code": "FN512",
+    "type": "double",
+    "name": "赔付支出净额(万元)"
+   },
+   {
+    "code": "FN513",
+    "type": "double",
+    "name": "提取保险合同准备金净额(万元)"
+   },
+   {
+    "code": "FN514",
+    "type": "double",
+    "name": "保单红利支出(万元)"
+   },
+   {
+    "code": "FN515",
+    "type": "double",
+    "name": "分保费用(万元)"
+   },
+   {
+    "code": "FN516",
+    "type": "double",
+    "name": "其中:非流动资产处置利得(万元)"
+   },
+   {
+    "code": "FN517",
+    "type": "double",
+    "name": "信用减值损失(万元)"
+   },
+   {
+    "code": "FN518",
+    "type": "double",
+    "name": "净敞口套期收益(万元)"
+   },
+   {
+    "code": "FN519",
+    "type": "double",
+    "name": "营业总成本(万元)"
+   },
+   {
+    "code": "FN520",
+    "type": "double",
+    "name": "信用减值损失(万元、2019格式)"
+   },
+   {
+    "code": "FN521",
+    "type": "double",
+    "name": "资产减值损失(万元、2019格式)"
+   },
+   {
+    "code": "FN522",
+    "type": "double",
+    "name": "其他业务收入(万元) [注：金融类科目]"
+   },
+   {
+    "code": "FN523",
+    "type": "double",
+    "name": "业务及管理费(万元) [注：金融类科目]"
+   },
+   {
+    "code": "FN524",
+    "type": "double",
+    "name": "其他业务成本(万元) [注：金融类科目]"
+   },
+   {
+    "code": "FN561",
+    "type": "double",
+    "name": "加:其他原因对现金的影响2(万元)(现金的期末余额科目)"
+   },
+   {
+    "code": "FN562",
+    "type": "double",
+    "name": "客户存款和同业存放款项净增加额(万元)"
+   },
+   {
+    "code": "FN563",
+    "type": "double",
+    "name": "向中央银行借款净增加额(万元)"
+   },
+   {
+    "code": "FN564",
+    "type": "double",
+    "name": "向其他金融机构拆入资金净增加额(万元)"
+   },
+   {
+    "code": "FN565",
+    "type": "double",
+    "name": "收到原保险合同保费取得的现金(万元)"
+   },
+   {
+    "code": "FN566",
+    "type": "double",
+    "name": "收到再保险业务现金净额(万元)"
+   },
+   {
+    "code": "FN567",
+    "type": "double",
+    "name": "保户储金及投资款净增加额(万元)"
+   },
+   {
+    "code": "FN568",
+    "type": "double",
+    "name": "处置以公允价值计量且其变动计入当期损益的金融资产净增加额(万元)"
+   },
+   {
+    "code": "FN569",
+    "type": "double",
+    "name": "收取利息、手续费及佣金的现金(万元)"
+   },
+   {
+    "code": "FN570",
+    "type": "double",
+    "name": "拆入资金净增加额(万元)"
+   },
+   {
+    "code": "FN571",
+    "type": "double",
+    "name": "回购业务资金净增加额(万元)"
+   },
+   {
+    "code": "FN572",
+    "type": "double",
+    "name": "客户贷款及垫款净增加额(万元)"
+   },
+   {
+    "code": "FN573",
+    "type": "double",
+    "name": "存放中央银行和同业款项净增加额(万元)"
+   },
+   {
+    "code": "FN574",
+    "type": "double",
+    "name": "支付原保险合同赔付款项的现金(万元)"
+   },
+   {
+    "code": "FN575",
+    "type": "double",
+    "name": "支付利息、手续费及佣金的现金(万元)"
+   },
+   {
+    "code": "FN576",
+    "type": "double",
+    "name": "支付保单红利的现金(万元)"
+   },
+   {
+    "code": "FN577",
+    "type": "double",
+    "name": "其中:子公司吸收少数股东投资收到的现金(万元)"
+   },
+   {
+    "code": "FN578",
+    "type": "double",
+    "name": "其中:子公司支付给少数股东的股利、利润(万元)"
+   },
+   {
+    "code": "FN579",
+    "type": "double",
+    "name": "投资性房地产的折旧及摊销(万元)"
+   },
+   {
+    "code": "FN580",
+    "type": "double",
+    "name": "信用减值损失(万元)"
+   },
+   {
+    "code": "FN581",
+    "type": "double",
+    "name": "使用权资产折旧（万元）"
+   },
+   {
+    "code": "FN582",
+    "type": "double",
+    "name": "收取利息和手续费净增加额(万元) [注：金融类科目]"
+   },
+   {
+    "code": "FN583",
+    "type": "double",
+    "name": "支付手续费的现金(万元) [注：金融类科目]"
+   },
+   {
+    "code": "FN584",
+    "type": "double",
+    "name": "发行债券支付的现金(万元) [注：金融类科目]"
+   }
+  ],
+  "go": [
+   {
+    "code": "GO1",
+    "type": "double",
+    "name": "发行价(元)"
+   },
+   {
+    "code": "GO2",
+    "type": "double",
+    "name": "总发行数量(万股)"
+   },
+   {
+    "code": "GO3",
+    "type": "double",
+    "name": "一致预期目标价(元)[注：一致预期值均为近半年内各家机构预测数值的平均值]"
+   },
+   {
+    "code": "GO4",
+    "type": "double",
+    "name": "一致预期T年度"
+   },
+   {
+    "code": "GO5",
+    "type": "double",
+    "name": "一致预期T年每股收益"
+   },
+   {
+    "code": "GO6",
+    "type": "double",
+    "name": "一致预期T+1年每股收益"
+   },
+   {
+    "code": "GO7",
+    "type": "double",
+    "name": "一致预期T+2年每股收益"
+   },
+   {
+    "code": "GO8",
+    "type": "double",
+    "name": "一致预期T年净利润(万元)"
+   },
+   {
+    "code": "GO9",
+    "type": "double",
+    "name": "一致预期T+1年净利润(万元)"
+   },
+   {
+    "code": "GO10",
+    "type": "double",
+    "name": "一致预期T+2年净利润(万元)"
+   },
+   {
+    "code": "GO11",
+    "type": "double",
+    "name": "一致预期T年营业收入(万元)"
+   },
+   {
+    "code": "GO12",
+    "type": "double",
+    "name": "一致预期T+1年营业收入(万元)"
+   },
+   {
+    "code": "GO13",
+    "type": "double",
+    "name": "一致预期T+2年营业收入(万元)"
+   },
+   {
+    "code": "GO14",
+    "type": "double",
+    "name": "一致预期T年营业利润(万元)"
+   },
+   {
+    "code": "GO15",
+    "type": "double",
+    "name": "一致预期T+1年营业利润(万元)"
+   },
+   {
+    "code": "GO16",
+    "type": "double",
+    "name": "一致预期T+2年营业利润(万元)"
+   },
+   {
+    "code": "GO17",
+    "type": "double",
+    "name": "一致预期T年每股净资产(元)"
+   },
+   {
+    "code": "GO18",
+    "type": "double",
+    "name": "一致预期T+1年每股净资产(元)"
+   },
+   {
+    "code": "GO19",
+    "type": "double",
+    "name": "一致预期T+2年每股净资产(元)"
+   },
+   {
+    "code": "GO20",
+    "type": "double",
+    "name": "一致预期T年净资产收益率(%)"
+   },
+   {
+    "code": "GO21",
+    "type": "double",
+    "name": "一致预期T+1年净资产收益率(%)"
+   },
+   {
+    "code": "GO22",
+    "type": "double",
+    "name": "一致预期T+2年净资产收益率(%)"
+   },
+   {
+    "code": "GO23",
+    "type": "double",
+    "name": "一致预期T年PE"
+   },
+   {
+    "code": "GO24",
+    "type": "double",
+    "name": "一致预期T+1年PE"
+   },
+   {
+    "code": "GO25",
+    "type": "double",
+    "name": "一致预期T+2年PE"
+   },
+   {
+    "code": "GO26",
+    "type": "double",
+    "name": "最新解禁日(YYMMDD格式)"
+   },
+   {
+    "code": "GO27",
+    "type": "double",
+    "name": "最新解禁数量（万股）"
+   },
+   {
+    "code": "GO28",
+    "type": "double",
+    "name": "下一报告期的预约披露时间"
+   },
+   {
+    "code": "GO29",
+    "type": "double",
+    "name": "最新持股机构家数"
+   },
+   {
+    "code": "GO30",
+    "type": "double",
+    "name": "最新机构持股总量（万股）"
+   },
+   {
+    "code": "GO31",
+    "type": "double",
+    "name": "最新持股基金家数"
+   },
+   {
+    "code": "GO32",
+    "type": "double",
+    "name": "最新基金持股量（万股）"
+   },
+   {
+    "code": "GO33",
+    "type": "double",
+    "name": "最新总股本（万股）"
+   },
+   {
+    "code": "GO34",
+    "type": "double",
+    "name": "最新实际流通A股（万股）"
+   },
+   {
+    "code": "GO35",
+    "type": "double",
+    "name": "最新业绩预告 报告期(YYMMDD格式)"
+   },
+   {
+    "code": "GO36",
+    "type": "double",
+    "name": "最新业绩预告 本期归母净利润下限（万元）"
+   },
+   {
+    "code": "GO37",
+    "type": "double",
+    "name": "最新业绩预告 本期归母净利润上限（万元）"
+   },
+   {
+    "code": "GO38",
+    "type": "double",
+    "name": "最新业绩预告 本期归母净利润预计同比增减幅下限%"
+   },
+   {
+    "code": "GO39",
+    "type": "double",
+    "name": "最新业绩预告 本期归母净利润预计同比增减幅上限%"
+   },
+   {
+    "code": "GO40",
+    "type": "double",
+    "name": "最新业绩快报 报告期"
+   },
+   {
+    "code": "GO41",
+    "type": "double",
+    "name": "最新业绩快报 归母净利润（万元）"
+   },
+   {
+    "code": "GO42",
+    "type": "double",
+    "name": "分红募资 派现总额（万元）"
+   },
+   {
+    "code": "GO43",
+    "type": "double",
+    "name": "分红募资 募资总额（万元）"
+   },
+   {
+    "code": "GO44",
+    "type": "double",
+    "name": "最新业绩预告 本期扣非净利润下限(万元)"
+   },
+   {
+    "code": "GO45",
+    "type": "double",
+    "name": "最新业绩预告 本期扣非净利润上限(万元)"
+   },
+   {
+    "code": "GO46",
+    "type": "double",
+    "name": "最新业绩预告 本期扣非净利润预计同比增减幅下限%"
+   },
+   {
+    "code": "GO47",
+    "type": "double",
+    "name": "最新业绩预告 本期扣非净利润预计同比增减幅上限%"
+   }
+  ],
+  "gp": [
+   {
+    "code": "GP01",
+    "type": "double",
+    "name": "股东人数 股东户数(户)"
+   },
+   {
+    "code": "GP02",
+    "type": "double",
+    "name": "龙虎榜 买入总计(万元) 卖出总计(万元)[注：该指标展示20230717日之后的数据]"
+   },
+   {
+    "code": "GP03",
+    "type": "double",
+    "name": "融资融券1 融资余额(万元) 融券余量(股)"
+   },
+   {
+    "code": "GP04",
+    "type": "double",
+    "name": "大宗交易 成交均价(元) 成交额(万元)"
+   },
+   {
+    "code": "GP05",
+    "type": "double",
+    "name": "增减持1 成交均价(元) 变动股数(股)"
+   },
+   {
+    "code": "GP06",
+    "type": "double",
+    "name": "陆股通持股量 持股数量(股)[注：该指标展示20170317日之后的数据]"
+   },
+   {
+    "code": "GP07",
+    "type": "double",
+    "name": "陆股通市场成交净额 陆股通市场净买入(万元)[注：官方只公布了每日的前十名数据]"
+   },
+   {
+    "code": "GP08",
+    "type": "double",
+    "name": "龙虎榜机构(卖方)数据 卖方机构个数 机构卖出金额(万元)"
+   },
+   {
+    "code": "GP09",
+    "type": "double",
+    "name": "龙虎榜机构(买方)数据 买方机构个数 机构买入金额(万元)"
+   },
+   {
+    "code": "GP10",
+    "type": "double",
+    "name": "近3月机构调研情况 近3月机构调研次数 近3月调研机构数量"
+   },
+   {
+    "code": "GP11",
+    "type": "double",
+    "name": "融资融券2 融资买入额(万元) 融资偿还额(万元)"
+   },
+   {
+    "code": "GP12",
+    "type": "double",
+    "name": "融资融券3 融券卖出量(股) 融券偿还量(股)"
+   },
+   {
+    "code": "GP13",
+    "type": "double",
+    "name": "融资融券4 融资净买入(万元) 融券净卖出(股)"
+   },
+   {
+    "code": "GP14",
+    "type": "double",
+    "name": "涨停数据 涨停金额(即板上成交,万元) 开板次数[注：该指标展示20180319日之后的数据]"
+   },
+   {
+    "code": "GP15",
+    "type": "double",
+    "name": "涨跌停 涨跌停状态 封单金额(万元)[注：涨停取2,曾涨停取1,跌停取-2,曾跌停取-1;跌停和曾跌停时,封单金额取负值 该指标展示20160926日之后的数据]"
+   },
+   {
+    "code": "GP16",
+    "type": "double",
+    "name": "总市值 总市值(万元)"
+   },
+   {
+    "code": "GP17",
+    "type": "double",
+    "name": "龙虎榜营业部数据 买入金额(万元) 卖出金额(万元)"
+   },
+   {
+    "code": "GP18",
+    "type": "double",
+    "name": "龙虎榜沪深股通数据 买入金额(万元) 卖出金额(万元)"
+   },
+   {
+    "code": "GP19",
+    "type": "double",
+    "name": "每周股票质押数量 无限售股份质押数(万) 有限售股份质押数(万)[注：该指标展示20180316日之后的数据]"
+   },
+   {
+    "code": "GP20",
+    "type": "double",
+    "name": "每周股票质押比例 质押比例(%)[注：该指标展示20180316日之后的数据]"
+   },
+   {
+    "code": "GP21",
+    "type": "double",
+    "name": "股息率 股息率(%)"
+   },
+   {
+    "code": "GP22",
+    "type": "double",
+    "name": "涨跌停 封成比 封流比[注：该指标展示20180319日之后的数据]"
+   },
+   {
+    "code": "GP23",
+    "type": "double",
+    "name": "拟增减持 拟增持数量(万股) 拟减持数量(万股)"
+   },
+   {
+    "code": "GP24",
+    "type": "double",
+    "name": "涨停 首次涨停时间 涨停最大封单额(万) [注：首次涨停时间展示20160301之后的数据，涨停最大封单额展示20200730之后的数据]"
+   },
+   {
+    "code": "GP25",
+    "type": "double",
+    "name": "盘前盘后成交量 开盘成交量(手) 盘后固定成交量(手) [注：盘后固定成交量只包含科创板和创业板]"
+   },
+   {
+    "code": "GP26",
+    "type": "double",
+    "name": "拟增减持金额 拟增持金额(万元) 拟减持金额(万元)"
+   },
+   {
+    "code": "GP27",
+    "type": "double",
+    "name": "人气排名 市场人气排名 行业人气排名 [注：行业排名为通达信二级研究行业排名]"
+   },
+   {
+    "code": "GP28",
+    "type": "double",
+    "name": "股票回购 回购均价(元) 回购数量(万股)"
+   },
+   {
+    "code": "GP29",
+    "type": "double",
+    "name": "证券信息 是否复牌日 是否更名日[注：是否复牌日：0-不是复牌日，n-停牌n个交易日之后的复牌日；是否更名日：0-未更名，1-常规更名，2-加ST，3-加*ST，4-摘帽，5-其他]"
+   },
+   {
+    "code": "GP30",
+    "type": "double",
+    "name": "分红送转 派息金额(万元) 送转数量(股) [注：对应展示日期为除权除息日]"
+   },
+   {
+    "code": "GP31",
+    "type": "double",
+    "name": "转融券 期初余量(股) 期末余量(股)"
+   },
+   {
+    "code": "GP32",
+    "type": "double",
+    "name": "转融券 融出数量(股) 融出市值(元)"
+   },
+   {
+    "code": "GP33",
+    "type": "double",
+    "name": "跌停数据 跌停金额(万元) 开板次数 [注：该指标展示20180319日之后的数据,暂无跌停金额数据]"
+   },
+   {
+    "code": "GP34",
+    "type": "double",
+    "name": "跌停 首次跌停时间 跌停最大封单额(万) [注：首次跌停时间展示20160301之后的数据，跌停最大封单额展示20200730之后的数据]"
+   },
+   {
+    "code": "GP35",
+    "type": "double",
+    "name": "增减持2 增持数量(股) 减持数量(股)"
+   },
+   {
+    "code": "GP36",
+    "type": "double",
+    "name": "竞价涨停买 买入金额(万元) [注：该指标展示20241101日之后的数据]"
+   },
+   {
+    "code": "GP37",
+    "type": "double",
+    "name": "龙虎榜2 上榜类型连续交易日(天) [注：该指标展示上榜类型中指代的连续交易日类型]"
+   },
+   {
+    "code": "GP38",
+    "type": "double",
+    "name": "涨停相关1 近1年涨停次数 近1年溢价5%次数"
+   },
+   {
+    "code": "GP39",
+    "type": "double",
+    "name": "涨停相关2 近1年首板封板率(%) 近1年次日红盘率(%)"
+   },
+   {
+    "code": "GP40",
+    "type": "double",
+    "name": "涨停相关3 近1年连板率(%) 最后涨停时间"
+   },
+   {
+    "code": "GP41",
+    "type": "double",
+    "name": "股权登记日 配股股权登记日"
+   },
+   {
+    "code": "GP42",
+    "type": "double",
+    "name": "龙虎榜专业机构买卖净额 买方成交净额(万元) 卖方成交净额(万元)"
+   },
+   {
+    "code": "GP43",
+    "type": "double",
+    "name": "配股实施 配股价格(元) 配股数量(万股)"
+   },
+   {
+    "code": "GP44",
+    "type": "double",
+    "name": "股票评分 综合评分"
+   },
+   {
+    "code": "GP45",
+    "type": "double",
+    "name": "评级系数 评级系数"
+   },
+   {
+    "code": "GP46",
+    "type": "double",
+    "name": "拟询价转让 拟转让股数(万股) 拟转让占总股本(%)"
+   },
+   {
+    "code": "GP47",
+    "type": "double",
+    "name": "ETF基金申购 申购净流入(万元)"
+   },
+   {
+    "code": "GP48",
+    "type": "double",
+    "name": "资金得分 资金得分"
+   },
+   {
+    "code": "GP49",
+    "type": "double",
+    "name": "分红送转 A股股权登记日 A股除权除息日"
+   },
+   {
+    "code": "GP50",
+    "type": "double",
+    "name": "盘前盘后成交额 开盘成交额(万元) 盘后固定成交额(万元)"
+   },
+   {
+    "code": "GP51",
+    "type": "double",
+    "name": "ETF基金净值数据 单位净值 累计净值"
+   },
+   {
+    "code": "GP52",
+    "type": "double",
+    "name": "ETF基金规模数据 基金份额(万份) 基金规模(万元)"
+   }
+  ]
+ }
+}
